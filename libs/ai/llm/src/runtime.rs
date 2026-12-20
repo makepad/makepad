@@ -91,6 +91,7 @@ impl CompiledLogitsProbeMetal {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
 pub enum LogitsProbeInput<'a> {
     TokenIds(&'a [i32]),
     EmbeddingsF32 { data: &'a [f32], n_tokens: usize },
@@ -104,9 +105,27 @@ pub struct LogitsProbeRun {
 }
 
 #[derive(Clone, Debug)]
+pub struct BlockSparseAttentionSpec {
+    pub block_size: u32,
+    pub top_blocks: u32,
+    pub sink_blocks: u32,
+    pub local_window: u32,
+    pub dense_threshold: u32,
+    pub indexer_q_proj_name: Option<String>,
+    pub indexer_k_proj_name: Option<String>,
+    pub indexer_head_dim: u32,
+}
+
+#[derive(Clone, Debug)]
 pub enum AttentionQueryLayout {
     Plain,
-    InterleavedQueryGate { gate_activation: UnaryOp },
+    InterleavedQueryGate {
+        gate_activation: UnaryOp,
+    },
+    BlockSparse {
+        gate_activation: Option<UnaryOp>,
+        sparse: BlockSparseAttentionSpec,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -712,7 +731,7 @@ pub struct DenseLayerFfnSpec {
 }
 
 #[derive(Clone, Debug)]
-pub struct HybridPerLayerInputProjectSpec {
+pub struct HybridDensePerLayerInputSpec {
     pub token_embedding_name: String,
     pub token_embedding_scale: Option<f32>,
     pub model_proj_name: String,
@@ -721,6 +740,58 @@ pub struct HybridPerLayerInputProjectSpec {
     pub hidden_size: u32,
     pub layer_count: u32,
     pub combine_scale: Option<f32>,
+}
+
+/// N-gram Per-Layer Embedding (PLE) spec: supports zero-copy `HostMmap` CPU
+/// gather (default, `in_vram == false`, zero GPU table upload) or device-resident
+/// GPU `GetRows` + mean (`in_vram == true`, `--ple-vram`).
+#[derive(Clone, Debug)]
+pub struct HybridNgramPleSpec {
+    pub table_name: String,
+    pub ple_dim: u32,
+    pub ngram_buckets: u32,
+    pub ngram_order: u32,
+    pub hashes_per_ngram: u32,
+    pub inject_layer: u32,
+    pub in_vram: bool,
+    pub proj_name: Option<String>,
+    pub proj_scale_name: Option<String>,
+    pub gate_name: Option<String>,
+    pub post_norm: Option<RmsNormSpec>,
+    pub combine_scale: Option<f32>,
+}
+
+/// Manifold-Constrained Hyper-Connections (mHC) weights for one sublayer.
+#[derive(Clone, Debug)]
+pub struct HybridMhcSublayerSpec {
+    pub h_pre_name: String,
+    pub h_post_name: String,
+    pub h_res_name: String,
+    pub dyn_proj_name: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct HybridLayerMhcSpec {
+    pub attn: Option<HybridMhcSublayerSpec>,
+    pub ffn: Option<HybridMhcSublayerSpec>,
+}
+
+/// Model-wide mHC n-stream manifold-constrained hyper-connection spec.
+#[derive(Clone, Debug)]
+pub struct HybridMhcSpec {
+    pub streams: u32,
+    pub sinkhorn_iters: u32,
+    pub collapse_scale: f32,
+    pub layers: BTreeMap<u32, HybridLayerMhcSpec>,
+}
+
+#[derive(Clone, Debug)]
+pub enum HybridPerLayerInputProjectSpec {
+    Dense(HybridDensePerLayerInputSpec),
+    Extended {
+        ngram_ple: Option<HybridNgramPleSpec>,
+        mhc: Option<HybridMhcSpec>,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -1703,6 +1774,7 @@ pub fn execute_logits_probe_graph_metal_cached(
     compiled.execute(&weights.ctx, input, output_ids)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_attention_mha_output(
     ctx: &mut Context,
     q: TensorId,
@@ -1713,6 +1785,7 @@ fn build_attention_mha_output(
     attention_scale: f32,
     n_tokens: usize,
     allow_flash_attention: bool,
+    sparse_spec: Option<&BlockSparseAttentionSpec>,
     prefix: &str,
 ) -> Result<TensorId> {
     let v_trans = {
@@ -1783,6 +1856,19 @@ fn build_attention_mha_output(
             .map_err(LlamaError::format)?;
         ctx.flash_attn_ext_set_prec(attn, Prec::F32)
             .map_err(LlamaError::format)?;
+        if let Some(sparse) = sparse_spec {
+            let k_len = require_tensor(ctx, k)?.ne[1];
+            if k_len > i64::from(sparse.dense_threshold) {
+                if let Some(t) = ctx.tensor_mut(attn) {
+                    t.set_op_param_i32(4, sparse.block_size as i32);
+                    t.set_op_param_i32(5, sparse.top_blocks as i32);
+                    t.set_op_param_i32(6, sparse.sink_blocks as i32);
+                    t.set_op_param_i32(7, sparse.local_window as i32);
+                    t.set_op_param_i32(8, sparse.dense_threshold as i32);
+                    t.set_op_param_i32(9, sparse.indexer_head_dim as i32);
+                }
+            }
+        }
         let attn_tensor = require_tensor(ctx, attn)?.clone();
         let attn = ctx
             .reshape(
@@ -1973,8 +2059,12 @@ pub fn build_attention_block_graph(
         .and_then(|v| v.checked_mul(std::mem::size_of::<f32>()))
         .ok_or_else(|| LlamaError::format("overflow computing gate offset"))?;
 
-    let (mut q_states, gate) = match spec.q_layout {
-        AttentionQueryLayout::Plain => {
+    let (mut q_states, gate) = match &spec.q_layout {
+        AttentionQueryLayout::Plain
+        | AttentionQueryLayout::BlockSparse {
+            gate_activation: None,
+            ..
+        } => {
             let q = ctx
                 .reshape(
                     q_proj,
@@ -1987,7 +2077,12 @@ pub fn build_attention_block_graph(
                 .map_err(LlamaError::format)?;
             (q, None)
         }
-        AttentionQueryLayout::InterleavedQueryGate { gate_activation } => {
+        AttentionQueryLayout::InterleavedQueryGate { gate_activation }
+        | AttentionQueryLayout::BlockSparse {
+            gate_activation: Some(gate_activation),
+            ..
+        } => {
+            let gate_activation = *gate_activation;
             let q = ctx
                 .view_3d(
                     q_proj,
@@ -2234,6 +2329,10 @@ pub fn build_attention_block_graph(
     ctx.set_tensor_name(v_store, "attn.v_store")
         .map_err(LlamaError::format)?;
 
+    let sparse_spec = match &spec.q_layout {
+        AttentionQueryLayout::BlockSparse { sparse, .. } => Some(sparse),
+        _ => None,
+    };
     let mut attn = build_attention_mha_output(
         ctx,
         q_states,
@@ -2244,6 +2343,7 @@ pub fn build_attention_block_graph(
         spec.attention_scale,
         n_tokens,
         true,
+        sparse_spec,
         "attn",
     )?;
 
@@ -2580,8 +2680,12 @@ fn build_attention_decode_from_hidden(
         .and_then(|v| v.checked_mul(std::mem::size_of::<f32>()))
         .ok_or_else(|| LlamaError::format("overflow computing gate offset"))?;
 
-    let (mut q_states, gate) = match block.q_layout {
-        AttentionQueryLayout::Plain => {
+    let (mut q_states, gate) = match &block.q_layout {
+        AttentionQueryLayout::Plain
+        | AttentionQueryLayout::BlockSparse {
+            gate_activation: None,
+            ..
+        } => {
             let q = ctx
                 .reshape(
                     q_proj,
@@ -2594,7 +2698,12 @@ fn build_attention_decode_from_hidden(
                 .map_err(LlamaError::format)?;
             (q, None)
         }
-        AttentionQueryLayout::InterleavedQueryGate { gate_activation } => {
+        AttentionQueryLayout::InterleavedQueryGate { gate_activation }
+        | AttentionQueryLayout::BlockSparse {
+            gate_activation: Some(gate_activation),
+            ..
+        } => {
+            let gate_activation = *gate_activation;
             let q = ctx
                 .view_3d(
                     q_proj,
@@ -2962,6 +3071,10 @@ fn build_attention_decode_from_hidden(
 
     let allow_flash_attention =
         !(shared_cache.is_some() && !spec.write_kv && block.causal_window.is_none());
+    let sparse_spec = match &block.q_layout {
+        AttentionQueryLayout::BlockSparse { sparse, .. } => Some(sparse),
+        _ => None,
+    };
     let mut attn = build_attention_mha_output(
         ctx,
         q_states,
@@ -2972,6 +3085,7 @@ fn build_attention_decode_from_hidden(
         block.attention_scale,
         n_tokens,
         allow_flash_attention,
+        sparse_spec,
         prefix,
     )?;
 
@@ -5799,7 +5913,7 @@ fn build_hybrid_per_layer_inputs(
     input: &ProbeInputKind,
     input_per_layer_primary: TensorId,
     input_embed: TensorId,
-    spec: &HybridPerLayerInputProjectSpec,
+    spec: &HybridDensePerLayerInputSpec,
     n_tokens: usize,
     prefix: &str,
 ) -> Result<TensorId> {
@@ -5974,6 +6088,381 @@ fn build_hybrid_per_layer_residual(
     Ok(residual)
 }
 
+/// Build the `[ple_dim, n_tokens]` F32 vector for Qwen4 n-gram PLE:
+/// - `HostMmap` (`!spec.in_vram`): directly uses the staged F32 input tensor gathered on host.
+/// - `--ple-vram` (`spec.in_vram`): runs GPU `GetRows` + mean over `k_hashes` per token.
+fn build_ngram_ple_vector(
+    ctx: &mut Context,
+    tensor_ids: &BTreeMap<String, TensorId>,
+    input_ple: TensorId,
+    spec: &HybridNgramPleSpec,
+    n_tokens: usize,
+    prefix: &str,
+) -> Result<TensorId> {
+    if !spec.in_vram {
+        return Ok(input_ple);
+    }
+    let k_hashes = spec
+        .ngram_order
+        .max(1)
+        .checked_mul(spec.hashes_per_ngram.max(1))
+        .ok_or_else(|| LlamaError::format("overflow computing PLE hashes per token"))?;
+    let table_id = require_tensor_id(tensor_ids, &spec.table_name)?;
+    let gathered = ctx
+        .get_rows(table_id, input_ple, BufferUsage::Activations)
+        .map_err(LlamaError::format)?;
+    ctx.set_tensor_name(gathered, format!("{prefix}.vram_gather"))
+        .map_err(LlamaError::format)?;
+    let reshaped = ctx
+        .reshape(
+            gathered,
+            &[
+                i64::from(spec.ple_dim),
+                i64::from(k_hashes),
+                i64::try_from(n_tokens)
+                    .map_err(|_| LlamaError::format("n_tokens does not fit in i64"))?,
+            ],
+        )
+        .map_err(LlamaError::format)?;
+    let permuted = ctx
+        .permute(reshaped, [1, 0, 2, 3])
+        .map_err(LlamaError::format)?;
+    let permuted = ctx.cont(permuted).map_err(LlamaError::format)?;
+    let summed = ctx
+        .sum_rows(permuted, BufferUsage::Activations)
+        .map_err(LlamaError::format)?;
+    let averaged = ctx
+        .scale(summed, 1.0 / k_hashes as f32, BufferUsage::Activations)
+        .map_err(LlamaError::format)?;
+    let out = ctx
+        .reshape(
+            averaged,
+            &[
+                i64::from(spec.ple_dim),
+                i64::try_from(n_tokens)
+                    .map_err(|_| LlamaError::format("n_tokens does not fit in i64"))?,
+            ],
+        )
+        .map_err(LlamaError::format)?;
+    ctx.set_tensor_name(out, format!("{prefix}.vram_mean"))
+        .map_err(LlamaError::format)?;
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_ngram_ple_injection(
+    ctx: &mut Context,
+    tensor_ids: &BTreeMap<String, TensorId>,
+    ple_vec: TensorId,
+    target_hidden: TensorId,
+    spec: &HybridNgramPleSpec,
+    narrow_output_ids: Option<TensorId>,
+    prefix: &str,
+) -> Result<TensorId> {
+    let mut delta = ple_vec;
+    if let Some(output_ids) = narrow_output_ids {
+        delta = ctx
+            .get_rows(delta, output_ids, BufferUsage::Activations)
+            .map_err(LlamaError::format)?;
+        ctx.set_tensor_name(delta, format!("{prefix}.out_ids"))
+            .map_err(LlamaError::format)?;
+    }
+    if let Some(proj_name) = &spec.proj_name {
+        let proj_w = require_tensor_id(tensor_ids, proj_name)?;
+        delta = ctx
+            .mul_mat(proj_w, delta, BufferUsage::Activations)
+            .map_err(LlamaError::format)?;
+        delta = apply_optional_proj_scale(
+            ctx,
+            tensor_ids,
+            delta,
+            &spec.proj_scale_name,
+            &format!("{prefix}.proj_scaled"),
+        )?;
+        ctx.set_tensor_name(delta, format!("{prefix}.proj"))
+            .map_err(LlamaError::format)?;
+    }
+    if let Some(norm) = &spec.post_norm {
+        delta = build_rms_norm_mul(
+            ctx,
+            tensor_ids,
+            delta,
+            norm.epsilon,
+            &norm.weight_name,
+            &format!("{prefix}.norm"),
+        )?;
+    }
+    if let Some(gate_name) = &spec.gate_name {
+        let gate_w = require_tensor_id(tensor_ids, gate_name)?;
+        let gate = ctx
+            .mul_mat(gate_w, target_hidden, BufferUsage::Activations)
+            .map_err(LlamaError::format)?;
+        let gate = ctx
+            .unary(gate, UnaryOp::Silu, BufferUsage::Activations)
+            .map_err(LlamaError::format)?;
+        delta = ctx
+            .binary_like_a(Op::Mul, delta, gate, BufferUsage::Activations)
+            .map_err(LlamaError::format)?;
+        ctx.set_tensor_name(delta, format!("{prefix}.gated"))
+            .map_err(LlamaError::format)?;
+    }
+    delta = apply_optional_input_scale(
+        ctx,
+        delta,
+        spec.combine_scale,
+        &format!("{prefix}.scaled"),
+    )?;
+    Ok(delta)
+}
+
+/// Portable Sinkhorn-Knopp Birkhoff polytope projection (`[n, n]` or `[n, n, T]` F32).
+fn build_mhc_sinkhorn_graph(
+    ctx: &mut Context,
+    logits: TensorId,
+    iters: u32,
+    prefix: &str,
+) -> Result<TensorId> {
+    let mut p = ctx
+        .soft_max(logits, BufferUsage::Activations)
+        .map_err(LlamaError::format)?;
+    ctx.set_tensor_name(p, format!("{prefix}.sk_init"))
+        .map_err(LlamaError::format)?;
+    for it in 0..iters.max(1) {
+        if it > 0 {
+            let rsum = ctx
+                .sum_rows(p, BufferUsage::Activations)
+                .map_err(LlamaError::format)?;
+            let rsum = ctx
+                .clamp(rsum, 1e-6, f32::INFINITY, BufferUsage::Activations)
+                .map_err(LlamaError::format)?;
+            p = ctx
+                .binary_like_a(Op::Div, p, rsum, BufferUsage::Activations)
+                .map_err(LlamaError::format)?;
+        }
+        let t = ctx
+            .permute(p, [1, 0, 2, 3])
+            .map_err(LlamaError::format)?;
+        let t = ctx.cont(t).map_err(LlamaError::format)?;
+        let csum = ctx
+            .sum_rows(t, BufferUsage::Activations)
+            .map_err(LlamaError::format)?;
+        let csum = ctx
+            .clamp(csum, 1e-6, f32::INFINITY, BufferUsage::Activations)
+            .map_err(LlamaError::format)?;
+        let t = ctx
+            .binary_like_a(Op::Div, t, csum, BufferUsage::Activations)
+            .map_err(LlamaError::format)?;
+        let p_next = ctx
+            .permute(t, [1, 0, 2, 3])
+            .map_err(LlamaError::format)?;
+        p = ctx.cont(p_next).map_err(LlamaError::format)?;
+    }
+    ctx.set_tensor_name(p, format!("{prefix}.h_res"))
+        .map_err(LlamaError::format)?;
+    Ok(p)
+}
+
+struct BuiltMhcCoeffs {
+    h_pre: Vec<TensorId>,
+    h_post: Vec<TensorId>,
+    h_res: Vec<TensorId>,
+}
+
+fn build_mhc_sublayer_coeffs(
+    ctx: &mut Context,
+    tensor_ids: &BTreeMap<String, TensorId>,
+    streams: &[TensorId],
+    sub: &HybridMhcSublayerSpec,
+    n: usize,
+    sinkhorn_iters: u32,
+    n_tokens: usize,
+    prefix: &str,
+) -> Result<BuiltMhcCoeffs> {
+    let n_i64 = i64::try_from(n).map_err(|_| LlamaError::format("mHC streams overflow i64"))?;
+    let nn_i64 = n_i64 * n_i64;
+    let t_i64 =
+        i64::try_from(n_tokens).map_err(|_| LlamaError::format("n_tokens does not fit in i64"))?;
+
+    let b_pre = require_tensor_id(tensor_ids, &sub.h_pre_name)?;
+    let b_post = require_tensor_id(tensor_ids, &sub.h_post_name)?;
+    let b_res = require_tensor_id(tensor_ids, &sub.h_res_name)?;
+
+    let (pre_raw, post_raw, res_raw, per_token) = if let Some(dyn_name) = &sub.dyn_proj_name {
+        let mut cat = streams[0];
+        for &s in &streams[1..] {
+            cat = ctx
+                .concat(cat, s, 0, BufferUsage::Activations)
+                .map_err(LlamaError::format)?;
+        }
+        let proj_w = require_tensor_id(tensor_ids, dyn_name)?;
+        let dyn_all = ctx
+            .mul_mat(proj_w, cat, BufferUsage::Activations)
+            .map_err(LlamaError::format)?;
+        let row_bytes = usize::try_from((2 * n + n * n) * 4)
+            .map_err(|_| LlamaError::format("mHC dyn row bytes overflow"))?;
+        let d_pre_v = ctx
+            .view_2d(dyn_all, n_i64, t_i64, row_bytes, 0)
+            .map_err(LlamaError::format)?;
+        let d_pre = ctx.cont(d_pre_v).map_err(LlamaError::format)?;
+        let d_post_v = ctx
+            .view_2d(dyn_all, n_i64, t_i64, row_bytes, n * 4)
+            .map_err(LlamaError::format)?;
+        let d_post = ctx.cont(d_post_v).map_err(LlamaError::format)?;
+        let d_res_v = ctx
+            .view_2d(dyn_all, nn_i64, t_i64, row_bytes, 2 * n * 4)
+            .map_err(LlamaError::format)?;
+        let d_res = ctx.cont(d_res_v).map_err(LlamaError::format)?;
+        let pre_l = ctx
+            .binary_like_a(Op::Add, d_pre, b_pre, BufferUsage::Activations)
+            .map_err(LlamaError::format)?;
+        let post_l = ctx
+            .binary_like_a(Op::Add, d_post, b_post, BufferUsage::Activations)
+            .map_err(LlamaError::format)?;
+        let d_res_3d = ctx
+            .reshape(d_res, &[n_i64, n_i64, t_i64])
+            .map_err(LlamaError::format)?;
+        let b_res_2d = ctx
+            .reshape(b_res, &[n_i64, n_i64])
+            .map_err(LlamaError::format)?;
+        let res_l = ctx
+            .binary_like_a(Op::Add, d_res_3d, b_res_2d, BufferUsage::Activations)
+            .map_err(LlamaError::format)?;
+        (pre_l, post_l, res_l, true)
+    } else {
+        let b_res_2d = ctx
+            .reshape(b_res, &[n_i64, n_i64])
+            .map_err(LlamaError::format)?;
+        (b_pre, b_post, b_res_2d, false)
+    };
+
+    let h_pre_mat = ctx
+        .unary(pre_raw, UnaryOp::Sigmoid, BufferUsage::Activations)
+        .map_err(LlamaError::format)?;
+    let h_post_sig = ctx
+        .unary(post_raw, UnaryOp::Sigmoid, BufferUsage::Activations)
+        .map_err(LlamaError::format)?;
+    let h_post_mat = ctx
+        .scale(h_post_sig, 2.0, BufferUsage::Activations)
+        .map_err(LlamaError::format)?;
+    let h_res_mat = build_mhc_sinkhorn_graph(ctx, res_raw, sinkhorn_iters, prefix)?;
+
+    let extract_slices = |ctx: &mut Context, mat: TensorId, count: usize| -> Result<Vec<TensorId>> {
+        let mut out = Vec::with_capacity(count);
+        if per_token {
+            let flat = ctx
+                .reshape(mat, &[count as i64, t_i64])
+                .map_err(LlamaError::format)?;
+            let perm = ctx
+                .permute(flat, [1, 0, 2, 3])
+                .map_err(LlamaError::format)?;
+            let trans = ctx.cont(perm).map_err(LlamaError::format)?;
+            for i in 0..count {
+                let v = ctx
+                    .view_2d(trans, 1, t_i64, 4, i * n_tokens * 4)
+                    .map_err(LlamaError::format)?;
+                out.push(ctx.cont(v).map_err(LlamaError::format)?);
+            }
+        } else {
+            let flat = ctx
+                .reshape(mat, &[count as i64])
+                .map_err(LlamaError::format)?;
+            for i in 0..count {
+                let v = ctx
+                    .view_1d(flat, 1, i * 4)
+                    .map_err(LlamaError::format)?;
+                out.push(ctx.cont(v).map_err(LlamaError::format)?);
+            }
+        }
+        Ok(out)
+    };
+
+    let h_pre = extract_slices(ctx, h_pre_mat, n)?;
+    let h_post = extract_slices(ctx, h_post_mat, n)?;
+    let h_res = extract_slices(ctx, h_res_mat, n * n)?;
+    Ok(BuiltMhcCoeffs {
+        h_pre,
+        h_post,
+        h_res,
+    })
+}
+
+fn build_mhc_pre_mix(
+    ctx: &mut Context,
+    streams: &[TensorId],
+    h_pre: &[TensorId],
+    prefix: &str,
+) -> Result<TensorId> {
+    let mut acc = ctx
+        .binary_like_a(Op::Mul, streams[0], h_pre[0], BufferUsage::Activations)
+        .map_err(LlamaError::format)?;
+    for i in 1..streams.len() {
+        let term = ctx
+            .binary_like_a(Op::Mul, streams[i], h_pre[i], BufferUsage::Activations)
+            .map_err(LlamaError::format)?;
+        acc = ctx
+            .binary_like_a(Op::Add, acc, term, BufferUsage::Activations)
+            .map_err(LlamaError::format)?;
+    }
+    ctx.set_tensor_name(acc, format!("{prefix}.pre_mix"))
+        .map_err(LlamaError::format)?;
+    Ok(acc)
+}
+
+fn build_mhc_post_scatter(
+    ctx: &mut Context,
+    streams: &[TensorId],
+    block_out: TensorId,
+    coeffs: &BuiltMhcCoeffs,
+    prefix: &str,
+) -> Result<Vec<TensorId>> {
+    let n = streams.len();
+    let mut next_streams = Vec::with_capacity(n);
+    for i in 0..n {
+        let mut acc = ctx
+            .binary_like_a(Op::Mul, block_out, coeffs.h_post[i], BufferUsage::Activations)
+            .map_err(LlamaError::format)?;
+        for j in 0..n {
+            let term = ctx
+                .binary_like_a(
+                    Op::Mul,
+                    streams[j],
+                    coeffs.h_res[i * n + j],
+                    BufferUsage::Activations,
+                )
+                .map_err(LlamaError::format)?;
+            acc = ctx
+                .binary_like_a(Op::Add, acc, term, BufferUsage::Activations)
+                .map_err(LlamaError::format)?;
+        }
+        ctx.set_tensor_name(acc, format!("{prefix}.stream{i}"))
+            .map_err(LlamaError::format)?;
+        next_streams.push(acc);
+    }
+    Ok(next_streams)
+}
+
+fn build_mhc_collapse(
+    ctx: &mut Context,
+    streams: &[TensorId],
+    collapse_scale: f32,
+    prefix: &str,
+) -> Result<TensorId> {
+    let mut acc = streams[0];
+    for &s in &streams[1..] {
+        acc = ctx
+            .binary_like_a(Op::Add, acc, s, BufferUsage::Activations)
+            .map_err(LlamaError::format)?;
+    }
+    if (collapse_scale - 1.0).abs() > 1e-7 {
+        acc = ctx
+            .scale(acc, collapse_scale, BufferUsage::Activations)
+            .map_err(LlamaError::format)?;
+    }
+    ctx.set_tensor_name(acc, format!("{prefix}.collapse"))
+        .map_err(LlamaError::format)?;
+    Ok(acc)
+}
+
 fn build_hybrid_decode_graph_impl(
     ctx: &mut Context,
     tensor_ids: &BTreeMap<String, TensorId>,
@@ -6040,25 +6529,63 @@ fn build_hybrid_decode_graph_impl(
             .map_err(LlamaError::format)?,
     };
     mark_input(ctx, input_primary)?;
-    let input_per_layer_primary = if spec.per_layer_input.is_some() {
-        match &spec.input {
-            ProbeInputKind::TokenIds { .. } => {
-                let per_layer_primary = ctx
-                    .new_named_tensor(
-                        "hybrid_decode.inp_per_layer_tokens",
-                        TensorType::I32,
-                        1,
-                        &[n_tokens as i64],
-                        BufferUsage::Activations,
-                    )
-                    .map_err(LlamaError::format)?;
-                mark_input(ctx, per_layer_primary)?;
-                Some(per_layer_primary)
-            }
-            ProbeInputKind::Embeddings { .. } => None,
+    let input_per_layer_primary = match (&spec.per_layer_input, &spec.input) {
+        (Some(HybridPerLayerInputProjectSpec::Dense(_)), ProbeInputKind::TokenIds { .. }) => {
+            let per_layer_primary = ctx
+                .new_named_tensor(
+                    "hybrid_decode.inp_per_layer_tokens",
+                    TensorType::I32,
+                    1,
+                    &[n_tokens as i64],
+                    BufferUsage::Activations,
+                )
+                .map_err(LlamaError::format)?;
+            mark_input(ctx, per_layer_primary)?;
+            Some(per_layer_primary)
         }
-    } else {
-        None
+        (
+            Some(HybridPerLayerInputProjectSpec::Extended {
+                ngram_ple: Some(ple),
+                ..
+            }),
+            ProbeInputKind::TokenIds { .. },
+        ) => {
+            let t = if ple.in_vram {
+                let k_hashes = ple
+                    .ngram_order
+                    .max(1)
+                    .checked_mul(ple.hashes_per_ngram.max(1))
+                    .ok_or_else(|| LlamaError::format("overflow computing PLE hashes per token"))?;
+                let total = n_tokens
+                    .checked_mul(k_hashes as usize)
+                    .ok_or_else(|| LlamaError::format("overflow computing PLE bucket input len"))?;
+                ctx.new_named_tensor(
+                    "hybrid_decode.inp_ple_ids",
+                    TensorType::I32,
+                    1,
+                    &[i64::try_from(total)
+                        .map_err(|_| LlamaError::format("PLE bucket input len overflows i64"))?],
+                    BufferUsage::Activations,
+                )
+                .map_err(LlamaError::format)?
+            } else {
+                ctx.new_named_tensor(
+                    "hybrid_decode.inp_ple_embd",
+                    TensorType::F32,
+                    2,
+                    &[
+                        i64::from(ple.ple_dim),
+                        i64::try_from(n_tokens)
+                            .map_err(|_| LlamaError::format("n_tokens does not fit in i64"))?,
+                    ],
+                    BufferUsage::Activations,
+                )
+                .map_err(LlamaError::format)?
+            };
+            mark_input(ctx, t)?;
+            Some(t)
+        }
+        _ => None,
     };
     let input_output_ids = ctx
         .new_named_tensor(
@@ -6319,28 +6846,48 @@ fn build_hybrid_decode_graph_impl(
             .map_err(LlamaError::format)?;
     }
 
-    let shared_per_layer_inputs = spec
-        .per_layer_input
-        .as_ref()
-        .map(|per_layer_input| {
+    let shared_per_layer_inputs = match &spec.per_layer_input {
+        Some(HybridPerLayerInputProjectSpec::Dense(dense_spec)) => {
             let per_layer_input_hidden = ctx.cont(hidden).map_err(LlamaError::format)?;
             ctx.set_tensor_name(
                 per_layer_input_hidden,
                 "hybrid_decode.input_embed.per_layer_copy",
             )
             .map_err(LlamaError::format)?;
-            build_hybrid_per_layer_inputs(
+            Some(build_hybrid_per_layer_inputs(
                 ctx,
                 tensor_ids,
                 &spec.input,
                 input_per_layer_primary.unwrap_or(input_primary),
                 per_layer_input_hidden,
-                per_layer_input,
+                dense_spec,
                 n_tokens,
                 "hybrid_decode.per_layer_input",
-            )
-        })
-        .transpose()?;
+            )?)
+        }
+        _ => None,
+    };
+
+    let (ngram_ple_spec, mhc_spec) = match &spec.per_layer_input {
+        Some(HybridPerLayerInputProjectSpec::Extended { ngram_ple, mhc }) => {
+            (ngram_ple.as_ref(), mhc.as_ref())
+        }
+        _ => (None, None),
+    };
+    let ngram_ple_vector = match (ngram_ple_spec, input_per_layer_primary) {
+        (Some(ple), Some(input_ple)) => Some(build_ngram_ple_vector(
+            ctx,
+            tensor_ids,
+            input_ple,
+            ple,
+            n_tokens,
+            "hybrid_decode.ngram_ple",
+        )?),
+        _ => None,
+    };
+    let mut mhc_streams: Option<Vec<TensorId>> = mhc_spec
+        .filter(|m| m.streams > 1)
+        .map(|m| vec![hidden; m.streams as usize]);
 
     let mut attention_cache_views = Vec::new();
     let mut moe_selected_experts = Vec::new();
@@ -6351,10 +6898,10 @@ fn build_hybrid_decode_graph_impl(
     })?;
 
     for (layer_offset, layer) in spec.layers.iter().enumerate() {
-        // With a hidden carry the narrowing moves past the final norm so
-        // every batch position produces a hidden row; only the LM head runs
-        // at `n_outputs` width.
-        let is_last_layer = layer_offset == last_layer && spec.hidden_carry.is_none();
+        // With a hidden carry or active mHC stream bank, narrowing moves past the
+        // layer loop so every stream / carry row runs at full `n_tokens` width.
+        let is_last_layer =
+            layer_offset == last_layer && spec.hidden_carry.is_none() && mhc_streams.is_none();
         match layer {
             HybridLayerSpec::Attention {
                 layer_index,
@@ -6368,6 +6915,27 @@ fn build_hybrid_decode_graph_impl(
                 let prefix = format!("hybrid_decode.layer{layer_index}");
                 let mut decode = decode.clone();
                 decode.block.residual = false;
+                let layer_mhc = mhc_spec.and_then(|m| m.layers.get(layer_index));
+                let attn_mhc_coeffs = match (&mhc_streams, mhc_spec, layer_mhc.and_then(|m| m.attn.as_ref())) {
+                    (Some(streams), Some(mhc), Some(sub)) => Some(build_mhc_sublayer_coeffs(
+                        ctx,
+                        tensor_ids,
+                        streams,
+                        sub,
+                        mhc.streams as usize,
+                        mhc.sinkhorn_iters,
+                        n_tokens,
+                        &format!("{prefix}.mhc_attn"),
+                    )?),
+                    _ => None,
+                };
+                let attn_input = match (&mhc_streams, &attn_mhc_coeffs) {
+                    (Some(streams), Some(coeffs)) => {
+                        build_mhc_pre_mix(ctx, streams, &coeffs.h_pre, &format!("{prefix}.mhc_attn"))?
+                    }
+                    (Some(streams), None) => streams[0],
+                    _ => hidden,
+                };
                 let positions = input_positions.ok_or_else(|| {
                     LlamaError::format(format!(
                         "attention layer {} requires position input",
@@ -6398,7 +6966,7 @@ fn build_hybrid_decode_graph_impl(
                     current_shared_attention
                         .as_ref()
                         .and_then(|cache| cache.get(&decode.cache_layer_index)),
-                    hidden,
+                    attn_input,
                     positions,
                     input_attention_write_indices.ok_or_else(|| {
                         LlamaError::format(format!(
@@ -6468,21 +7036,61 @@ fn build_hybrid_decode_graph_impl(
                         &format!("{prefix}.attn_post_norm"),
                     )?;
                 }
-                let residual = ctx
-                    .binary_like_a(
-                        Op::Add,
-                        layer_output,
-                        residual_input,
-                        BufferUsage::Activations,
-                    )
-                    .map_err(LlamaError::format)?;
-                ctx.set_tensor_name(residual, format!("{prefix}.attn_residual"))
-                    .map_err(LlamaError::format)?;
+                let residual = if let Some(streams) = mhc_streams.as_mut() {
+                    if let Some(coeffs) = &attn_mhc_coeffs {
+                        *streams = build_mhc_post_scatter(
+                            ctx,
+                            streams,
+                            layer_output,
+                            coeffs,
+                            &format!("{prefix}.mhc_attn"),
+                        )?;
+                    } else {
+                        for s in streams.iter_mut() {
+                            *s = ctx
+                                .binary_like_a(Op::Add, layer_output, *s, BufferUsage::Activations)
+                                .map_err(LlamaError::format)?;
+                        }
+                    }
+                    streams[0]
+                } else {
+                    let residual = ctx
+                        .binary_like_a(
+                            Op::Add,
+                            layer_output,
+                            residual_input,
+                            BufferUsage::Activations,
+                        )
+                        .map_err(LlamaError::format)?;
+                    ctx.set_tensor_name(residual, format!("{prefix}.attn_residual"))
+                        .map_err(LlamaError::format)?;
+                    residual
+                };
+                let ffn_mhc_coeffs = match (&mhc_streams, mhc_spec, layer_mhc.and_then(|m| m.ffn.as_ref())) {
+                    (Some(streams), Some(mhc), Some(sub)) => Some(build_mhc_sublayer_coeffs(
+                        ctx,
+                        tensor_ids,
+                        streams,
+                        sub,
+                        mhc.streams as usize,
+                        mhc.sinkhorn_iters,
+                        n_tokens,
+                        &format!("{prefix}.mhc_ffn"),
+                    )?),
+                    _ => None,
+                };
+                let ffn_input = match (&mhc_streams, &ffn_mhc_coeffs) {
+                    (Some(streams), Some(coeffs)) => {
+                        build_mhc_pre_mix(ctx, streams, &coeffs.h_pre, &format!("{prefix}.mhc_ffn"))?
+                    }
+                    (Some(streams), None) => streams[0],
+                    _ => residual,
+                };
                 let ffn = build_hybrid_layer_ffn_from_hidden(
                     ctx,
                     tensor_ids,
                     ffn,
-                    residual,
+                    ffn_input,
                     if is_last_layer { n_outputs } else { n_tokens },
                     &format!("{prefix}.ffn"),
                 )?;
@@ -6505,11 +7113,55 @@ fn build_hybrid_decode_graph_impl(
                 } else {
                     ffn.result_output
                 };
-                hidden = ctx
-                    .binary_like_a(Op::Add, ffn_output, residual, BufferUsage::Activations)
-                    .map_err(LlamaError::format)?;
+                if let Some(streams) = mhc_streams.as_mut() {
+                    if let Some(coeffs) = &ffn_mhc_coeffs {
+                        *streams = build_mhc_post_scatter(
+                            ctx,
+                            streams,
+                            ffn_output,
+                            coeffs,
+                            &format!("{prefix}.mhc_ffn"),
+                        )?;
+                    } else {
+                        for s in streams.iter_mut() {
+                            *s = ctx
+                                .binary_like_a(Op::Add, ffn_output, *s, BufferUsage::Activations)
+                                .map_err(LlamaError::format)?;
+                        }
+                    }
+                    hidden = streams[0];
+                } else {
+                    hidden = ctx
+                        .binary_like_a(Op::Add, ffn_output, residual, BufferUsage::Activations)
+                        .map_err(LlamaError::format)?;
+                }
                 ctx.set_tensor_name(hidden, format!("{prefix}.pe_in"))
                     .map_err(LlamaError::format)?;
+                if let (Some(ple_spec), Some(ple_vec)) = (ngram_ple_spec, ngram_ple_vector) {
+                    if ple_spec.inject_layer == *layer_index {
+                        let ple_delta = apply_ngram_ple_injection(
+                            ctx,
+                            tensor_ids,
+                            ple_vec,
+                            hidden,
+                            ple_spec,
+                            is_last_layer.then_some(input_output_ids),
+                            &format!("{prefix}.ngram_ple"),
+                        )?;
+                        if let Some(streams) = mhc_streams.as_mut() {
+                            for s in streams.iter_mut() {
+                                *s = ctx
+                                    .binary_like_a(Op::Add, *s, ple_delta, BufferUsage::Activations)
+                                    .map_err(LlamaError::format)?;
+                            }
+                            hidden = streams[0];
+                        } else {
+                            hidden = ctx
+                                .binary_like_a(Op::Add, hidden, ple_delta, BufferUsage::Activations)
+                                .map_err(LlamaError::format)?;
+                        }
+                    }
+                }
                 if let Some(per_layer_input) = per_layer_input {
                     let shared_per_layer_inputs =
                         shared_per_layer_inputs.as_ref().ok_or_else(|| {
@@ -6553,6 +7205,30 @@ fn build_hybrid_decode_graph_impl(
                 let prefix = format!("hybrid_decode.layer{layer_index}");
                 let mut decode = decode.clone();
                 decode.block.residual = false;
+                let layer_mhc = mhc_spec.and_then(|m| m.layers.get(layer_index));
+                let recur_mhc_coeffs = match (&mhc_streams, mhc_spec, layer_mhc.and_then(|m| m.attn.as_ref())) {
+                    (Some(streams), Some(mhc), Some(sub)) => Some(build_mhc_sublayer_coeffs(
+                        ctx,
+                        tensor_ids,
+                        streams,
+                        sub,
+                        mhc.streams as usize,
+                        mhc.sinkhorn_iters,
+                        n_tokens,
+                        &format!("{prefix}.mhc_recur"),
+                    )?),
+                    _ => None,
+                };
+                let recur_input = match (&mhc_streams, &recur_mhc_coeffs) {
+                    (Some(streams), Some(coeffs)) => build_mhc_pre_mix(
+                        ctx,
+                        streams,
+                        &coeffs.h_pre,
+                        &format!("{prefix}.mhc_recur"),
+                    )?,
+                    (Some(streams), None) => streams[0],
+                    _ => hidden,
+                };
                 let recur = build_delta_net_recurrent_decode_from_hidden(
                     ctx,
                     tensor_ids,
@@ -6564,7 +7240,7 @@ fn build_hybrid_decode_graph_impl(
                             layer_index
                         ))
                     })?,
-                    hidden,
+                    recur_input,
                     n_tokens,
                     recurrent_checkpoints,
                     n_seqs,
@@ -6586,21 +7262,61 @@ fn build_hybrid_decode_graph_impl(
                     ctx.set_tensor_name(residual_input, format!("{prefix}.residual_in.out_ids"))
                         .map_err(LlamaError::format)?;
                 }
-                let residual = ctx
-                    .binary_like_a(
-                        Op::Add,
-                        layer_output,
-                        residual_input,
-                        BufferUsage::Activations,
-                    )
-                    .map_err(LlamaError::format)?;
-                ctx.set_tensor_name(residual, format!("{prefix}.attn_residual"))
-                    .map_err(LlamaError::format)?;
+                let residual = if let Some(streams) = mhc_streams.as_mut() {
+                    if let Some(coeffs) = &recur_mhc_coeffs {
+                        *streams = build_mhc_post_scatter(
+                            ctx,
+                            streams,
+                            layer_output,
+                            coeffs,
+                            &format!("{prefix}.mhc_recur"),
+                        )?;
+                    } else {
+                        for s in streams.iter_mut() {
+                            *s = ctx
+                                .binary_like_a(Op::Add, layer_output, *s, BufferUsage::Activations)
+                                .map_err(LlamaError::format)?;
+                        }
+                    }
+                    streams[0]
+                } else {
+                    let residual = ctx
+                        .binary_like_a(
+                            Op::Add,
+                            layer_output,
+                            residual_input,
+                            BufferUsage::Activations,
+                        )
+                        .map_err(LlamaError::format)?;
+                    ctx.set_tensor_name(residual, format!("{prefix}.attn_residual"))
+                        .map_err(LlamaError::format)?;
+                    residual
+                };
+                let ffn_mhc_coeffs = match (&mhc_streams, mhc_spec, layer_mhc.and_then(|m| m.ffn.as_ref())) {
+                    (Some(streams), Some(mhc), Some(sub)) => Some(build_mhc_sublayer_coeffs(
+                        ctx,
+                        tensor_ids,
+                        streams,
+                        sub,
+                        mhc.streams as usize,
+                        mhc.sinkhorn_iters,
+                        n_tokens,
+                        &format!("{prefix}.mhc_ffn"),
+                    )?),
+                    _ => None,
+                };
+                let ffn_input = match (&mhc_streams, &ffn_mhc_coeffs) {
+                    (Some(streams), Some(coeffs)) => {
+                        build_mhc_pre_mix(ctx, streams, &coeffs.h_pre, &format!("{prefix}.mhc_ffn"))?
+                    }
+                    (Some(streams), None) => streams[0],
+                    _ => residual,
+                };
                 let ffn = build_hybrid_layer_ffn_from_hidden(
                     ctx,
                     tensor_ids,
                     ffn,
-                    residual,
+                    ffn_input,
                     if is_last_layer { n_outputs } else { n_tokens },
                     &format!("{prefix}.ffn"),
                 )?;
@@ -6611,17 +7327,77 @@ fn build_hybrid_decode_graph_impl(
                         expert_used_count,
                     });
                 }
-                hidden = ctx
-                    .binary_like_a(
-                        Op::Add,
-                        ffn.result_output,
-                        residual,
-                        BufferUsage::Activations,
-                    )
-                    .map_err(LlamaError::format)?;
+                if let Some(streams) = mhc_streams.as_mut() {
+                    if let Some(coeffs) = &ffn_mhc_coeffs {
+                        *streams = build_mhc_post_scatter(
+                            ctx,
+                            streams,
+                            ffn.result_output,
+                            coeffs,
+                            &format!("{prefix}.mhc_ffn"),
+                        )?;
+                    } else {
+                        for s in streams.iter_mut() {
+                            *s = ctx
+                                .binary_like_a(
+                                    Op::Add,
+                                    ffn.result_output,
+                                    *s,
+                                    BufferUsage::Activations,
+                                )
+                                .map_err(LlamaError::format)?;
+                        }
+                    }
+                    hidden = streams[0];
+                } else {
+                    hidden = ctx
+                        .binary_like_a(
+                            Op::Add,
+                            ffn.result_output,
+                            residual,
+                            BufferUsage::Activations,
+                        )
+                        .map_err(LlamaError::format)?;
+                }
+                if let (Some(ple_spec), Some(ple_vec)) = (ngram_ple_spec, ngram_ple_vector) {
+                    if ple_spec.inject_layer == *layer_index {
+                        let ple_delta = apply_ngram_ple_injection(
+                            ctx,
+                            tensor_ids,
+                            ple_vec,
+                            hidden,
+                            ple_spec,
+                            is_last_layer.then_some(input_output_ids),
+                            &format!("{prefix}.ngram_ple"),
+                        )?;
+                        if let Some(streams) = mhc_streams.as_mut() {
+                            for s in streams.iter_mut() {
+                                *s = ctx
+                                    .binary_like_a(Op::Add, *s, ple_delta, BufferUsage::Activations)
+                                    .map_err(LlamaError::format)?;
+                            }
+                            hidden = streams[0];
+                        } else {
+                            hidden = ctx
+                                .binary_like_a(Op::Add, hidden, ple_delta, BufferUsage::Activations)
+                                .map_err(LlamaError::format)?;
+                        }
+                    }
+                }
                 ctx.set_tensor_name(hidden, format!("{prefix}.post_ffn"))
                     .map_err(LlamaError::format)?;
             }
+        }
+    }
+
+    if let (Some(streams), Some(mhc)) = (&mhc_streams, mhc_spec) {
+        hidden = build_mhc_collapse(ctx, streams, mhc.collapse_scale, "hybrid_decode.mhc")?;
+        if spec.hidden_carry.is_none() {
+            hidden = ctx
+                .get_rows(hidden, input_output_ids, BufferUsage::Activations)
+                .map_err(LlamaError::format)?;
+            ctx.set_tensor_name(hidden, "hybrid_decode.mhc.out_ids")
+                .map_err(LlamaError::format)?;
         }
     }
 
@@ -6901,8 +7677,27 @@ pub fn create_metal_context_buffer_with_runtime(
     ctx: &Context,
 ) -> Result<MetalContextBuffers> {
     // Two-region (mapped weight) contexts get a read-only no-copy buffer
-    // over the mapping plus a no-copy dirty buffer over the arena.
-    let ro_buffer = create_context_ro_buffer(runtime, ctx).map_err(LlamaError::format)?;
+    // over a single mapping, or a shared buffer stitched from multiple
+    // device-resident mapped shards (e.g. split-GGUF with `--ple-vram`),
+    // plus a no-copy dirty buffer over the arena.
+    let mut ro_buffer = create_context_ro_buffer(runtime, ctx).map_err(LlamaError::format)?;
+    if ro_buffer.is_none() && ctx.ro_split() > 0 {
+        let buf = runtime
+            .create_buffer(ctx.ro_split(), BufferStorageMode::Shared)
+            .map_err(LlamaError::format)?;
+        for region in ctx.device_ro_regions() {
+            let Some(base) = region.logical_base else {
+                continue;
+            };
+            let bytes = region.region.as_slice();
+            if !bytes.is_empty() {
+                runtime
+                    .write_buffer(&buf, base, bytes)
+                    .map_err(LlamaError::format)?;
+            }
+        }
+        ro_buffer = Some(buf);
+    }
     let ro_split = if ro_buffer.is_some() { ctx.ro_split() } else { 0 };
     // Zero-copy shared weights on unified memory (one resident copy
     // instead of CPU arena + private GPU duplicate).
@@ -7021,6 +7816,32 @@ pub(crate) fn import_hybrid_graph_context(
             import_hybrid_shared_cache_aliases(&mut ctx, &weights.ctx, &mut imported_ids, cache)
         })
         .transpose()?;
+
+    // Forward zero-copy HostMmap regions & tensor descriptors (Arc clone, zero GPU bytes)
+    // so `build_hybrid_decode_writes` can gather HostMmap PLE n-gram rows directly.
+    if !weights.ctx.host_tensors().is_empty() {
+        let mut region_map: BTreeMap<usize, usize> = BTreeMap::new();
+        for (src_idx, region) in weights.ctx.ro_regions().iter().enumerate() {
+            if region.placement == crate::context::TensorPlacement::HostMmap {
+                let dst_idx =
+                    ctx.add_host_ro_region(std::sync::Arc::clone(&region.region), region.shard_index);
+                region_map.insert(src_idx, dst_idx);
+            }
+        }
+        for host_t in weights.ctx.host_tensors() {
+            if let Some(&dst_region) = region_map.get(&host_t.ro_region_index) {
+                ctx.register_host_mmap_tensor(
+                    host_t.name.clone(),
+                    host_t.ty,
+                    host_t.n_dims,
+                    &host_t.ne[..host_t.n_dims],
+                    dst_region,
+                    host_t.region_offset,
+                )
+                .map_err(LlamaError::format)?;
+            }
+        }
+    }
 
     Ok(ImportedHybridGraphContext {
         ctx,
@@ -7704,7 +8525,69 @@ pub(crate) fn build_hybrid_decode_writes(
 
     let mut writes: Vec<(TensorId, Vec<u8>)> = Vec::new();
     if let Some(input_per_layer_primary) = decode.input_per_layer_primary {
-        writes.push((input_per_layer_primary, input_primary.clone()));
+        match (&spec.per_layer_input, input) {
+            (
+                Some(HybridPerLayerInputProjectSpec::Extended {
+                    ngram_ple: Some(ple),
+                    ..
+                }),
+                LogitsProbeInput::TokenIds(token_ids),
+            ) => {
+                if ple.in_vram {
+                    let buckets = crate::qwen4::with_current_ple_token_history(|history| {
+                        crate::qwen4::ple_batch_bucket_indices(
+                            history,
+                            token_ids,
+                            ple.ngram_order,
+                            ple.hashes_per_ngram,
+                            ple.ngram_buckets as usize,
+                        )
+                    });
+                    let ids: Vec<i32> = buckets
+                        .into_iter()
+                        .map(|b| {
+                            i32::try_from(b).map_err(|_| {
+                                LlamaError::format("PLE bucket index does not fit in i32")
+                            })
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    writes.push((input_per_layer_primary, i32_slice_as_bytes(&ids).to_vec()));
+                } else {
+                    let mut gatherer = crate::qwen4::Qwen4PleGather::new(
+                        ple.table_name.clone(),
+                        ple.ple_dim as usize,
+                        ple.ngram_buckets as usize,
+                        ple.ngram_order,
+                        ple.hashes_per_ngram,
+                    )?;
+                    let mut ple_vec = vec![0.0f32; token_ids.len() * ple.ple_dim as usize];
+                    crate::qwen4::with_current_ple_token_history(|history| {
+                        gatherer.gather_from_context_into(ctx, history, token_ids, &mut ple_vec)
+                    })?;
+                    writes.push((
+                        input_per_layer_primary,
+                        f32_slice_as_bytes(&ple_vec).to_vec(),
+                    ));
+                }
+            }
+            (
+                Some(HybridPerLayerInputProjectSpec::Extended {
+                    ngram_ple: Some(ple),
+                    ..
+                }),
+                LogitsProbeInput::EmbeddingsF32 { n_tokens, .. },
+            ) => {
+                let bytes_len = if ple.in_vram {
+                    n_tokens * (ple.ngram_order.max(1) * ple.hashes_per_ngram.max(1)) as usize * 4
+                } else {
+                    n_tokens * ple.ple_dim as usize * 4
+                };
+                writes.push((input_per_layer_primary, vec![0u8; bytes_len]));
+            }
+            _ => {
+                writes.push((input_per_layer_primary, input_primary.clone()));
+            }
+        }
     }
     writes.insert(0, (decode.input_primary, input_primary));
     writes.push((

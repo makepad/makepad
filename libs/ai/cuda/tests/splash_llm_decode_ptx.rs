@@ -196,6 +196,12 @@ mod reference {
             5 => (136, 256),
             6 => (18, 32),
             7 => (110, 256),
+            8 => (98, 256),
+            9 => (82, 256),
+            10 => (74, 256),
+            11 => (17, 32),
+            12 => (84, 256),
+            13 => (66, 256),
             _ => unreachable!(),
         }
     }
@@ -218,6 +224,11 @@ mod reference {
                 }
                 2 => put_half(b, 208, d),
                 4 => put_half(b, 108, d),
+                11 => b[0] = 120 + (rng.next() % 7) as u8,
+                12 => {
+                    put_half(b, 80, d);
+                    put_half(b, 82, d * 0.5);
+                }
                 _ => put_half(b, 0, d),
             }
         }
@@ -370,6 +381,40 @@ mod reference {
                         s += 4;
                     }
                 }
+            }
+            8..=10 => {
+                use makepad_ai_loader::quant_iq;
+                let mut values = [0.0; 256];
+                match kind {
+                    8 => quant_iq::dequantize_iq3_xxs(b, &mut values),
+                    9 => quant_iq::dequantize_iq2_s(b, &mut values),
+                    _ => quant_iq::dequantize_iq2_xs(b, &mut values),
+                }
+                y.extend(values.map(f64::from));
+            }
+            11 => {
+                const KVALUES_MXFP4: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
+                let d = if b[0] < 2 {
+                    f32::from_bits(0x0020_0000u32 << b[0])
+                } else {
+                    f32::from_bits(((b[0] as u32) - 1) << 23)
+                } as f64;
+                let mut out = [0.0; 32];
+                for j in 0..16 {
+                    out[j] = d * KVALUES_MXFP4[(b[1 + j] & 0xF) as usize] as f64;
+                    out[j + 16] = d * KVALUES_MXFP4[(b[1 + j] >> 4) as usize] as f64;
+                }
+                y.extend(out);
+            }
+            12 => {
+                let mut values = [0.0; 256];
+                makepad_ai_loader::quant_iq::dequantize_q2_k(b, &mut values);
+                y.extend(values.map(f64::from));
+            }
+            13 => {
+                let mut values = [0.0; 256];
+                makepad_ai_loader::quant_iq::dequantize_iq2_xxs(b, &mut values);
+                y.extend(values.map(f64::from));
             }
             _ => unreachable!(),
         }
@@ -761,6 +806,93 @@ mod gpu {
     }
 
     #[test]
+    fn parity_iq_dense_batches() {
+        #[cfg(makepad_ai_cuda_kernels)]
+        use makepad_ai_cuda::{driver as cuda, splash_llm::decode};
+        let f = Fixture::new();
+        let mut rng = Rng(0x3312);
+        let (k, n) = (512usize, 7usize);
+        #[cfg(makepad_ai_cuda_kernels)]
+        decode::preload_decode_kernels(0).unwrap();
+        for kind in [llm_ops::QUANT_IQ3XXS, llm_ops::QUANT_IQ2S, llm_ops::QUANT_IQ2XS] {
+            let row_bytes = block_shape(kind).0 * (k / 256);
+            for m in [1usize, 2, 4, 8, 16, 64] {
+                let rows = m.max(n * 2);
+                let weights = random_rows(&mut rng, kind, rows, k);
+                let values = dequant_rows(kind, &weights, rows, k, &[]);
+                let w = f.bytes(&weights);
+                let gate = w.ptr().wrapping_byte_add(n * row_bytes);
+                let (q, x) = quantize_q81(&activations(&mut rng, k * m));
+                let y = f.bytes(&q);
+                let ids: Vec<_> = (0..m).map(|i| (rows - 1 - i) as i32).collect();
+                let idx = f.i32s(&ids);
+                let bf = f.zeros(m * k * 2);
+                let gathered = f.zeros(m * k * 4);
+                let plain = f.zeros(m * n * 4);
+                let fused = f.zeros(m * n * 4);
+                // MMVQ specializes on at most eight columns per launch.
+                let cols = m.min(8);
+                let step = |stream| unsafe {
+                    assert_eq!(llm_ops::dequant_rows_bf16(
+                        kind, w.ptr(), bf.ptr(), m as i32, k as i32, row_bytes, stream,
+                    ), 0);
+                    assert_eq!(llm_ops::get_rows_quant(
+                        kind, w.ptr(), idx.ptr().cast(), gathered.ptr(), k as i32, m as i32, row_bytes, k * 4, stream,
+                    ), 0);
+                    for j in (0..m).step_by(cols) {
+                        let src = y.ptr().wrapping_byte_add(j * (k / 32) * 36);
+                        assert_eq!(llm_ops::mmv_quant_q81(
+                            kind, w.ptr(), src, plain.ptr().wrapping_byte_add(j * n * 4).cast(),
+                            k as i32, n as i32, cols as i32, row_bytes, n, stream,
+                        ), 0);
+                        assert_eq!(llm_ops::mmv_quant_q81_swiglu_with_limit(
+                            kind, w.ptr(), gate, src, fused.ptr().wrapping_byte_add(j * n * 4).cast(),
+                            k as i32, n as i32, cols as i32, row_bytes, row_bytes, 10.0, stream,
+                        ), 0);
+                    }
+                };
+                #[cfg(not(makepad_ai_cuda_kernels))]
+                step(null_mut());
+                #[cfg(makepad_ai_cuda_kernels)]
+                {
+                    decode::preload_mmvq_batch(0, kind, cols as i32).unwrap();
+                    let stream = cuda::create_non_blocking_stream().unwrap();
+                    cuda::begin_stream_capture(stream, cuda::CUDA_STREAM_CAPTURE_MODE_THREAD_LOCAL).unwrap();
+                    step(stream);
+                    let graph = cuda::end_stream_capture(stream).unwrap().instantiate().unwrap();
+                    graph.launch(stream).unwrap();
+                    cuda::synchronize_stream(stream).unwrap();
+                    drop(graph);
+                    cuda::destroy_stream(stream).unwrap();
+                }
+                let what = format!("IQ kind={kind} m={m}");
+                let bf = u16s_of(&bf.read());
+                let gathered = gathered.f32s();
+                let plain = plain.f32s();
+                let fused = fused.f32s();
+                for j in 0..m {
+                    for l in 0..k {
+                        assert_eq!(bf[j * k + l], f32_to_bf16(values[j * k + l] as f32), "{what}");
+                        assert_eq!(gathered[j * k + l], values[ids[j] as usize * k + l] as f32, "{what}");
+                    }
+                    let dot = |r: usize| -> f64 {
+                        (0..k).map(|l| values[r * k + l] * x[j * k + l]).sum()
+                    };
+                    for r in 0..n {
+                        let u = dot(r);
+                        let g = dot(r + n).min(10.0);
+                        let expected = u.clamp(-10.0, 10.0) * g / (1.0 + (-g).exp());
+                        for (got, want) in [(plain[j * n + r], u), (fused[j * n + r], expected)] {
+                            assert!((f64::from(got) - want).abs() <= 2e-4 + 2e-5 * want.abs(),
+                                "{what} [{j},{r}] got {got} expected {want}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn parity_device_info_and_quant_kind_tables() {
         let _f = Fixture::new();
         let mut name = [0u8; 256];
@@ -770,7 +902,7 @@ mod gpu {
         let len = name.iter().position(|&c| c == 0).unwrap();
         assert!(len > 0 && major >= 5 && mem > 0 && sms > 0, "device_info: {len} {major}.{minor} {mem} {sms}");
         // The kind tables: routes, block bytes, bytes per 256 values, MMQ DS4 layout.
-        let want: [(i32, i32, i32, i32); 10] = [
+        let want: [(i32, i32, i32, i32); 16] = [
             (-1, 0, 0, -1),
             (3, 144, 144, 1),
             (3, 176, 176, 1),
@@ -780,6 +912,12 @@ mod gpu {
             (3, 136, 136, 0),
             (3, 18, 144, 0),
             (0, 110, 110, 0),
+            (1, 98, 98, 0),
+            (1, 82, 82, 0),
+            (1, 74, 74, 0),
+            (1, 17, 136, 0),
+            (1, 84, 84, 0),
+            (1, 66, 66, 0),
             (-1, 0, 0, -1),
         ];
         for (i, w) in want.iter().enumerate() {
@@ -797,14 +935,14 @@ mod gpu {
     }
 
     #[test]
-    fn parity_dequant_and_get_rows_all_8_formats() {
+    fn parity_dequant_and_get_rows_all_formats() {
         let f = Fixture::new();
         let mut rng = Rng(0xde90);
         let grid = makepad_ai_cuda::splash_llm::decode::IQ3S_GRID;
         let (rows, k) = (3usize, 512usize);
         let idx = [2i32, 0, 2, 1];
         let ib = f.i32s(&idx);
-        for kind in 0..8 {
+        for kind in 0..llm_ops::QUANT_COUNT {
             let (bytes, per) = block_shape(kind);
             let row_bytes = k / per * bytes;
             let w = random_rows(&mut rng, kind, rows, k);

@@ -1,0 +1,447 @@
+// Graph-capturable Splash mHC (Manifold-Constrained Hyper-Connections) kernels
+// for CUDA (PTX, sm_89 & sm_120, zero .local spills):
+//   - mhc_sinkhorn_f32: Sinkhorn-Knopp doubly-stochastic Birkhoff polytope
+//     projection on n x n residual mixing matrices (n <= 8, default n = 4).
+//   - mhc_coeffs_f32: fused dynamic/static H_pre (sigmoid), H_post (2*sigmoid),
+//     and Sinkhorn-projected H_res coefficient generator.
+//   - mhc_pre_mix_f32: pre-block stream gather x_in[d, t] = sum_i H_pre[i, t] * S[d, i, t].
+//   - mhc_post_scatter_f32: post-block doubly-stochastic residual scatter
+//     S'[d, i, t] = sum_j H_res[i, j, t] * S[d, j, t] + H_post[i, t] * y[d, t].
+//   - mhc_collapse_f32: stream collapse out[d, t] = scale * sum_i S[d, i, t].
+//
+// Constants are decimal: Splash has no hex literals.
+
+let MhcHelpers = {
+    sigmoid: fn(x) {
+        return 1.0 / (1.0 + exp(-x))
+    }
+}
+
+// Four streams, one CTA per token. Keep the mixed row in shared memory until
+// its f32 RMS is known. Each thread owns all four streams for its channels.
+let MhcSinglePass = {
+    workgroup_size: 256
+    scatter: 0
+    streams_in: shader.buffer(f32)
+    block_out: shader.buffer(f32)
+    h_res: shader.buffer(f32)
+    h_post: shader.buffer(f32)
+    h_pre: shader.buffer(f32)
+    norm_w: shader.buffer(f32)
+    streams_out: shader.buffer_rw(f32)
+    out: shader.buffer_rw(f32)
+    d: shader.uniform(u32)
+    eps: shader.uniform(f32)
+    pre: shader.workgroup(f32, 4)
+    post: shader.workgroup(f32, 4)
+    res: shader.workgroup(f32, 16)
+    mixed: shader.workgroup(f32, 5120)
+    partial: shader.workgroup(f32, 8)
+    main: fn() {
+        let tok = u64(group_id().x)
+        let tid = local_id().x
+        let lane = tid & 31u
+        let d = u64(self.d)
+        let base = tok * d
+        if tid < 4u {
+            let i = tok * u64(4u) + u64(tid)
+            self.pre[tid] = self.h_pre[i]
+            if self.scatter == 1 { self.post[tid] = self.h_post[i] }
+        }
+        if self.scatter == 1 {
+            if tid < 16u { self.res[tid] = self.h_res[tok * u64(16u) + u64(tid)] }
+        }
+        workgroup_barrier()
+        var ss = 0.0
+        var c = tid
+        while c < self.d {
+            let at = base * u64(4u) + u64(c)
+            let s0 = self.streams_in[at]
+            let s1 = self.streams_in[at + d]
+            let s2 = self.streams_in[at + d + d]
+            let s3 = self.streams_in[at + d + d + d]
+            var x = 0.0
+            if self.scatter == 1 {
+                let y = self.block_out[base + u64(c)]
+                var i = 0u
+                while i < 4u {
+                    let row = i * 4u
+                    var v = self.post[i] * y
+                    v = fma(self.res[row], s0, v)
+                    v = fma(self.res[row + 1u], s1, v)
+                    v = fma(self.res[row + 2u], s2, v)
+                    v = fma(self.res[row + 3u], s3, v)
+                    self.streams_out[at + u64(i) * d] = v
+                    x = fma(self.pre[i], v, x)
+                    i += 1u
+                }
+            } else {
+                x = fma(self.pre[0u], s0, x)
+                x = fma(self.pre[1u], s1, x)
+                x = fma(self.pre[2u], s2, x)
+                x = fma(self.pre[3u], s3, x)
+            }
+            self.mixed[c] = x
+            ss = fma(x, x, ss)
+            c += 256u
+        }
+        let warp_ss = subgroup_add(ss)
+        if lane == 0u { self.partial[tid >> 5] = warp_ss }
+        workgroup_barrier()
+        var part = 0.0
+        if lane < 8u { part = self.partial[lane] }
+        let inv = inverseSqrt(subgroup_add(part) / float(self.d) + self.eps)
+        c = tid
+        while c < self.d {
+            self.out[base + u64(c)] = self.mixed[c] * inv * self.norm_w[c]
+            c += 256u
+        }
+    }
+}
+
+{
+    mhc_single_pass_pre_rms_f32: MhcSinglePass{scatter: 0}
+    mhc_single_pass_post_next_pre_f32: MhcSinglePass{scatter: 1}
+
+    // Sinkhorn-Knopp projection onto the Birkhoff polytope (doubly stochastic).
+    // Grid: [n_tokens, 1, 1], 1 warp per token. Supports 1 <= n <= 8.
+    mhc_sinkhorn_f32: MhcHelpers{
+        workgroup_size: 32
+        logits: shader.buffer(f32)
+        out: shader.buffer_rw(f32)
+        n: shader.uniform(u32)
+        n_tokens: shader.uniform(u32)
+        iters: shader.uniform(u32)
+        eps: shader.uniform(f32)
+        s_mat: shader.workgroup(f32, 64)
+        s_row: shader.workgroup(f32, 8)
+        s_col: shader.workgroup(f32, 8)
+        s_mx: shader.workgroup(f32, 1)
+        main: fn() {
+            let tid = local_id().x
+            let tok = group_id().x
+            if tok >= self.n_tokens {
+                return
+            }
+            let n = self.n
+            let nn = n * n
+            let base = u64(tok) * u64(nn)
+            var v = 0.0
+            if tid < nn {
+                v = self.logits[base + u64(tid)]
+                self.s_mat[tid] = v
+            }
+            workgroup_barrier()
+            if tid == 0u {
+                var mx = self.s_mat[0u]
+                var idx = 1u
+                while idx < nn {
+                    mx = max(mx, self.s_mat[idx])
+                    idx += 1u
+                }
+                self.s_mx[0u] = mx
+            }
+            workgroup_barrier()
+            let mx = self.s_mx[0u]
+            if tid < nn {
+                self.s_mat[tid] = exp(self.s_mat[tid] - mx)
+            }
+            workgroup_barrier()
+            var it = 0u
+            while it < self.iters {
+                if tid < n {
+                    var rsum = 0.0
+                    var c = 0u
+                    let roff = tid * n
+                    while c < n {
+                        rsum += self.s_mat[roff + c]
+                        c += 1u
+                    }
+                    self.s_row[tid] = 1.0 / max(rsum, self.eps)
+                }
+                workgroup_barrier()
+                if tid < nn {
+                    let r = tid / n
+                    self.s_mat[tid] = self.s_mat[tid] * self.s_row[r]
+                }
+                workgroup_barrier()
+                if tid < n {
+                    var csum = 0.0
+                    var r = 0u
+                    while r < n {
+                        csum += self.s_mat[r * n + tid]
+                        r += 1u
+                    }
+                    self.s_col[tid] = 1.0 / max(csum, self.eps)
+                }
+                workgroup_barrier()
+                if tid < nn {
+                    let c = tid - (tid / n) * n
+                    self.s_mat[tid] = self.s_mat[tid] * self.s_col[c]
+                }
+                workgroup_barrier()
+                it += 1u
+            }
+            if tid < nn {
+                self.out[base + u64(tid)] = self.s_mat[tid]
+            }
+        }
+    }
+
+    // Fused mHC coefficient projection:
+    //   H_pre[i]   = sigmoid(alpha_pre * dyn_pre[i] + bias_pre[i])
+    //   H_post[i]  = 2 * sigmoid(alpha_post * dyn_post[i] + bias_post[i])
+    //   H_res[i,j] = Sinkhorn(alpha_res * dyn_res[i,j] + bias_res[i,j], iters)
+    // dyn_logits layout per token: [n pre | n post | n*n res].
+    // Grid: [n_tokens, 1, 1], 1 warp per token. Supports 1 <= n <= 8.
+    mhc_coeffs_f32: MhcHelpers{
+        workgroup_size: 32
+        dyn_logits: shader.buffer(f32)
+        bias_pre: shader.buffer(f32)
+        bias_post: shader.buffer(f32)
+        bias_res: shader.buffer(f32)
+        h_pre: shader.buffer_rw(f32)
+        h_post: shader.buffer_rw(f32)
+        h_res: shader.buffer_rw(f32)
+        n: shader.uniform(u32)
+        n_tokens: shader.uniform(u32)
+        iters: shader.uniform(u32)
+        has_dyn: shader.uniform(u32)
+        alpha_pre: shader.uniform(f32)
+        alpha_post: shader.uniform(f32)
+        alpha_res: shader.uniform(f32)
+        eps: shader.uniform(f32)
+        s_mat: shader.workgroup(f32, 64)
+        s_row: shader.workgroup(f32, 8)
+        s_col: shader.workgroup(f32, 8)
+        s_mx: shader.workgroup(f32, 1)
+        main: fn() {
+            let tid = local_id().x
+            let tok = group_id().x
+            if tok >= self.n_tokens {
+                return
+            }
+            let n = self.n
+            let nn = n * n
+            let dyn_stride = u64(2u * n + nn)
+            let dbase = u64(tok) * dyn_stride
+            if tid < n {
+                var lp = self.bias_pre[tid]
+                var lq = self.bias_post[tid]
+                if self.has_dyn != 0u {
+                    lp = fma(self.alpha_pre, self.dyn_logits[dbase + u64(tid)], lp)
+                    lq = fma(self.alpha_post, self.dyn_logits[dbase + u64(n + tid)], lq)
+                }
+                self.h_pre[u64(tok) * u64(n) + u64(tid)] = self.sigmoid(lp)
+                self.h_post[u64(tok) * u64(n) + u64(tid)] = 2.0 * self.sigmoid(lq)
+            }
+            var idx = tid
+            while idx < nn {
+                var lr = self.bias_res[idx]
+                if self.has_dyn != 0u {
+                    lr = fma(self.alpha_res, self.dyn_logits[dbase + u64(2u * n + idx)], lr)
+                }
+                self.s_mat[idx] = lr
+                idx += 32u
+            }
+            workgroup_barrier()
+            if tid == 0u {
+                var mx = self.s_mat[0u]
+                var k = 1u
+                while k < nn {
+                    mx = max(mx, self.s_mat[k])
+                    k += 1u
+                }
+                self.s_mx[0u] = mx
+            }
+            workgroup_barrier()
+            let mx = self.s_mx[0u]
+            idx = tid
+            while idx < nn {
+                self.s_mat[idx] = exp(self.s_mat[idx] - mx)
+                idx += 32u
+            }
+            workgroup_barrier()
+            var it = 0u
+            while it < self.iters {
+                if tid < n {
+                    var rsum = 0.0
+                    var c = 0u
+                    let roff = tid * n
+                    while c < n {
+                        rsum += self.s_mat[roff + c]
+                        c += 1u
+                    }
+                    self.s_row[tid] = 1.0 / max(rsum, self.eps)
+                }
+                workgroup_barrier()
+                idx = tid
+                while idx < nn {
+                    let r = idx / n
+                    self.s_mat[idx] = self.s_mat[idx] * self.s_row[r]
+                    idx += 32u
+                }
+                workgroup_barrier()
+                if tid < n {
+                    var csum = 0.0
+                    var r = 0u
+                    while r < n {
+                        csum += self.s_mat[r * n + tid]
+                        r += 1u
+                    }
+                    self.s_col[tid] = 1.0 / max(csum, self.eps)
+                }
+                workgroup_barrier()
+                idx = tid
+                while idx < nn {
+                    let c = idx - (idx / n) * n
+                    self.s_mat[idx] = self.s_mat[idx] * self.s_col[c]
+                    idx += 32u
+                }
+                workgroup_barrier()
+                it += 1u
+            }
+            let rbase = u64(tok) * u64(nn)
+            idx = tid
+            while idx < nn {
+                self.h_res[rbase + u64(idx)] = self.s_mat[idx]
+                idx += 32u
+            }
+        }
+    }
+
+    // Pre-block stream gather:
+    //   x_in[col, tok] = sum_{i=0..n-1} H_pre[i, tok] * streams[col, i, tok]
+    // Grid: [ceil(d / 256), n_tokens, 1].
+    mhc_pre_mix_f32: {
+        workgroup_size: 256
+        streams: shader.buffer(f32)
+        h_pre: shader.buffer(f32)
+        x_in: shader.buffer_rw(f32)
+        d: shader.uniform(u32)
+        n: shader.uniform(u32)
+        n_tokens: shader.uniform(u32)
+        per_token: shader.uniform(u32)
+        s_w: shader.workgroup(f32, 8)
+        main: fn() {
+            let tid = local_id().x
+            let tok = group_id().y
+            if tok >= self.n_tokens {
+                return
+            }
+            let n = self.n
+            if tid < n {
+                var h_off = u64(tid)
+                if self.per_token != 0u {
+                    h_off = u64(tok) * u64(n) + u64(tid)
+                }
+                self.s_w[tid] = self.h_pre[h_off]
+            }
+            workgroup_barrier()
+            let col = group_id().x * 256u + tid
+            if col >= self.d {
+                return
+            }
+            let d64 = u64(self.d)
+            let sbase = u64(tok) * u64(n) * d64 + u64(col)
+            var acc = 0.0
+            var i = 0u
+            while i < n {
+                acc = fma(self.s_w[i], self.streams[sbase + u64(i) * d64], acc)
+                i += 1u
+            }
+            self.x_in[u64(tok) * d64 + u64(col)] = acc
+        }
+    }
+
+    // Post-block doubly-stochastic residual scatter:
+    //   streams_out[col, i, tok] = sum_{j=0..n-1} H_res[i, j, tok] * streams_in[col, j, tok]
+    //                            + H_post[i, tok] * block_out[col, tok]
+    // Grid: [ceil(d / 256), n_tokens, 1].
+    mhc_post_scatter_f32: {
+        workgroup_size: 256
+        streams_in: shader.buffer(f32)
+        block_out: shader.buffer(f32)
+        h_res: shader.buffer(f32)
+        h_post: shader.buffer(f32)
+        streams_out: shader.buffer_rw(f32)
+        d: shader.uniform(u32)
+        n: shader.uniform(u32)
+        n_tokens: shader.uniform(u32)
+        per_token: shader.uniform(u32)
+        s_hr: shader.workgroup(f32, 64)
+        s_hp: shader.workgroup(f32, 8)
+        main: fn() {
+            let tid = local_id().x
+            let tok = group_id().y
+            if tok >= self.n_tokens {
+                return
+            }
+            let n = self.n
+            let nn = n * n
+            if tid < nn {
+                var r_off = u64(tid)
+                if self.per_token != 0u {
+                    r_off = u64(tok) * u64(nn) + u64(tid)
+                }
+                self.s_hr[tid] = self.h_res[r_off]
+            }
+            if tid < n {
+                var p_off = u64(tid)
+                if self.per_token != 0u {
+                    p_off = u64(tok) * u64(n) + u64(tid)
+                }
+                self.s_hp[tid] = self.h_post[p_off]
+            }
+            workgroup_barrier()
+            let col = group_id().x * 256u + tid
+            if col >= self.d {
+                return
+            }
+            let d64 = u64(self.d)
+            let sbase = u64(tok) * u64(n) * d64 + u64(col)
+            let y = self.block_out[u64(tok) * d64 + u64(col)]
+            var i = 0u
+            while i < n {
+                var acc = self.s_hp[i] * y
+                let roff = i * n
+                var j = 0u
+                while j < n {
+                    acc = fma(self.s_hr[roff + j], self.streams_in[sbase + u64(j) * d64], acc)
+                    j += 1u
+                }
+                self.streams_out[sbase + u64(i) * d64] = acc
+                i += 1u
+            }
+        }
+    }
+
+    // Collapse n parallel streams back to one hidden vector per token:
+    //   out[col, tok] = scale * sum_{i=0..n-1} streams[col, i, tok]
+    // Grid: [ceil(d / 256), n_tokens, 1].
+    mhc_collapse_f32: {
+        workgroup_size: 256
+        streams: shader.buffer(f32)
+        out: shader.buffer_rw(f32)
+        d: shader.uniform(u32)
+        n: shader.uniform(u32)
+        n_tokens: shader.uniform(u32)
+        scale: shader.uniform(f32)
+        main: fn() {
+            let col = group_id().x * 256u + local_id().x
+            let tok = group_id().y
+            if col >= self.d || tok >= self.n_tokens {
+                return
+            }
+            let d64 = u64(self.d)
+            let sbase = u64(tok) * u64(self.n) * d64 + u64(col)
+            var acc = 0.0
+            var i = 0u
+            while i < self.n {
+                acc += self.streams[sbase + u64(i) * d64]
+                i += 1u
+            }
+            self.out[u64(tok) * d64 + u64(col)] = acc * self.scale
+        }
+    }
+}

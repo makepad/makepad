@@ -1,0 +1,326 @@
+// FP8 FlashAttention-2. A warp keeps 16 queries and their F32 output in
+// registers. All warps share a 32-key tile. Each K or V head starts with
+// its own F32 scale followed by D E4M3 bytes (the LLM KV cache layout).
+let E4M3 = {
+    head_scale: fn(x) {
+        let peak = max(max(abs(x.x), abs(x.y)), max(abs(x.z), abs(x.w)))
+        var s = subgroup_max(peak) / 448.0
+        if s == 0.0 { s = 1.0 }
+        return s
+    }
+    pack: fn(x, scale) {
+        return pack_f8e4m3x2(x.xy / scale) | (pack_f8e4m3x2(x.zw / scale) << 16)
+    }
+    halves: fn(a, b) {
+        let lo = unpack_half2(a)
+        let hi = unpack_half2(b)
+        return vec4f(lo.x, lo.y, hi.x, hi.y)
+    }
+}
+
+// One warp per token and head. Pack K/V once, independent of query count
+// and GQA ratio. The two planes are adjacent in caller-owned workspace.
+let PackKv = E4M3{
+    workgroup_size: 256
+    precise_math: true
+    k16: shader.buffer(u32)
+    v16: shader.buffer(u32)
+    packed: shader.buffer_rw(u32)
+    words: shader.uniform(u32)
+    heads: shader.uniform(u32)
+    rows: shader.uniform(u32)
+    main: fn() {
+        let lane = subgroup_lane()
+        let token = group_id().x * 8u + (local_id().x >> 5u)
+        if token >= self.rows { return }
+        let row = u64(token) * u64(self.heads) + u64(group_id().y)
+        let src = (row * u64(self.words) + u64(lane)) * u64(2)
+        var k = vec4f(0.0)
+        var v = vec4f(0.0)
+        if lane < self.words {
+            k = self.halves(self.k16[src], self.k16[src + u64(1)])
+            v = self.halves(self.v16[src], self.v16[src + u64(1)])
+        }
+        let ks = self.head_scale(k)
+        let vs = self.head_scale(v)
+        let pitch = u64(self.words + 1u)
+        let kb = row * pitch
+        let vb = kb + u64(self.rows) * u64(self.heads) * pitch
+        if lane == 0u {
+            self.packed[kb] = asuint(ks)
+            self.packed[vb] = asuint(vs)
+        }
+        if lane < self.words {
+            self.packed[kb + u64(1u + lane)] = self.pack(k, ks)
+            self.packed[vb + u64(1u + lane)] = self.pack(v, vs)
+        }
+    }
+}
+
+let Fa2 = E4M3{
+    q_f32: 0
+    S: shader.coopmat(f32, 16, 32, shader.matrix_accumulator)
+    P: shader.coopmat(shader.f8e4m3, 16, 32, shader.matrix_a)
+    q16: shader.buffer(u32)
+    q32: shader.buffer(f32)
+    k: shader.buffer(u32)
+    v: shader.buffer(u32)
+    mask16: shader.buffer(u16)
+    mask32: shader.buffer(f32)
+    dst: shader.buffer_rw(f32)
+    kvs: shader.workgroup(vec2f, 32)
+    seq: shader.uniform(u32)
+    kc: shader.uniform(u32)
+    heads: shader.uniform(u32)
+    gqa: shader.uniform(u32)
+    causal: shader.uniform(u32)
+    mask_bytes: shader.uniform(u32)
+    scale: shader.uniform(f32)
+    q1: shader.uniform(u64)
+    q2: shader.uniform(u64)
+    k1: shader.uniform(u64)
+    v1: shader.uniform(u64)
+    m1: shader.uniform(u64)
+
+    query: fn(row, head, lane) {
+        var x = vec4f(0.0)
+        if row < self.seq && lane < (u32(self.dim) >> 2u) {
+            let at = u64(row) * self.q1 + u64(head) * self.q2
+            if self.q_f32 != 0 {
+                let i = at + u64(lane * 4u)
+                x = vec4f(self.q32[i], self.q32[i + u64(1)], self.q32[i + u64(2)], self.q32[i + u64(3)])
+            } else {
+                let i = at + u64(lane * 2u)
+                x = self.halves(self.q16[i], self.q16[i + u64(1)])
+            }
+        }
+        return x
+    }
+    // Four consecutive tokens and four channels per thread. Transpose
+    // the 4x4 byte block with PRMT so V can be loaded column-major too.
+    copy_row: fn(row, r, col, head) {
+        var kw = 0u
+        var vw = 0u
+        var scales = vec2f(0.0)
+        if row < self.kc {
+            let kb = u64(row) * self.k1 + head
+            let vb = u64(row) * self.v1 + head
+            kw = self.k[kb + u64(1u + col)]
+            vw = self.v[vb + u64(1u + col)]
+            if col == 0u { scales = vec2f(asfloat(self.k[kb]), asfloat(self.v[vb])) }
+        }
+        // A zero head stores scale one. Exclude it from the P range or
+        // that sentinel can round away small, nonzero neighboring heads.
+        var active = subgroup_ballot((vw & 2139062143u) != 0u)
+        if self.dim == 64 { active = active & (65535u << (subgroup_lane() & 16u)) }
+        if col == 0u {
+            if active == 0u { scales.y = 0.0 }
+            self.kvs[r] = scales
+        }
+        self.tile[r * 36u + col] = kw
+        return vw
+    }
+    copy_kv: fn(start, head) {
+        let words = u32(self.dim) >> 2u
+        let tid = local_id().x
+        let col = tid % words
+        let r = (tid / words) * 4u
+        let row = start + r
+        // Rotate the four channel stores across lanes. Otherwise the
+        // 48-word stride maps every store in a warp to just two banks.
+        let rot = (col >> 1u) & 3u
+        let perm = 839922192u >> (rot * 4u)
+        let a = byte_perm(self.copy_row(row, r, col, head), 0u, perm)
+        let b = byte_perm(self.copy_row(row + 1u, r + 1u, col, head), 0u, perm)
+        let c = byte_perm(self.copy_row(row + 2u, r + 2u, col, head), 0u, perm)
+        let d = byte_perm(self.copy_row(row + 3u, r + 3u, col, head), 0u, perm)
+        let ab0 = byte_perm(a, b, 20800u)
+        let ab1 = byte_perm(a, b, 29538u)
+        let cd0 = byte_perm(c, d, 20800u)
+        let cd1 = byte_perm(c, d, 29538u)
+        let i = 1152u + col * 48u + (r >> 2u)
+        self.tile[i + rot * 12u] = byte_perm(ab0, cd0, 21520u)
+        self.tile[i + ((rot + 1u) & 3u) * 12u] = byte_perm(ab0, cd0, 30258u)
+        self.tile[i + ((rot + 2u) & 3u) * 12u] = byte_perm(ab1, cd1, 21520u)
+        self.tile[i + ((rot + 3u) & 3u) * 12u] = byte_perm(ab1, cd1, 30258u)
+    }
+    bias: fn(row, key) {
+        var x = asfloat(4286578688u)
+        if row < self.seq && key < self.kc && (self.causal == 0u || key <= row) {
+            let i = u64(row) * self.m1 + u64(key)
+            x = 0.0
+            if self.mask_bytes == 4u { x = self.mask32[i] }
+            if self.mask_bytes == 2u { x = unpack_half2(u32(self.mask16[i])).x }
+        }
+        return x
+    }
+    bias4: fn(row, key) {
+        return vec4f(self.bias(row, key), self.bias(row, key + 1u),
+                     self.bias(row + 8u, key), self.bias(row + 8u, key + 1u))
+    }
+    row_max: fn(a, b, c, d) {
+        let x = max(max(a, b), max(c, d))
+        let pair = vec2f(max(x.x, x.y), max(x.z, x.w))
+        let y = max(pair, subgroup_shuffle_xor(pair, 1u))
+        return max(y, subgroup_shuffle_xor(y, 2u))
+    }
+    row_sum: fn(x) {
+        let pair = vec2f(x.x + x.y, x.z + x.w)
+        let y = pair + subgroup_shuffle_xor(pair, 1u)
+        return y + subgroup_shuffle_xor(y, 2u)
+    }
+    put_p: fn(i, x) {
+        self.prob[i] = u16(pack_f8e4m3x2(x.xy))
+        self.prob[i + 192u] = u16(pack_f8e4m3x2(x.zw))
+    }
+    main: fn() {
+        let dim = u32(self.dim)
+        let head = group_id().y
+        let kv_head = u64(head / self.gqa) * u64(1u + (dim >> 2u))
+        let warp = local_id().x >> 5u
+        let lane = subgroup_lane()
+        let block = group_id().x * dim
+        let first = block + warp * 16u
+        for r in 0u..16u {
+            let x = self.query(first + r, head, lane)
+            let s = self.head_scale(x)
+            let row = warp * 16u + r
+            if lane == 0u { self.qs[row] = s }
+            if lane < (dim >> 2u) { self.tile[row * 36u + lane] = self.pack(x, s) }
+        }
+        subgroup_barrier()
+        let q = coopmat_load(self.A, self.tile[warp * 576u], 36u, shader.row_major)
+        let row = lane >> 2u
+        let lo = first + row
+        let i = warp * 16u + row
+        let qs = vec2f(self.qs[i], self.qs[i + 8u]) * self.scale
+        workgroup_barrier()
+
+        let col = (lane & 3u) * 2u
+        let pi = i * 24u + (lane & 3u)
+        let ninf = asfloat(4286578688u)
+        var m = vec2f(ninf)
+        var l = vec2f(0.0)
+        var unit = vec2f(0.0)
+        var o = coopmat_fill(self.O, 0.0)
+        var end = self.kc
+        if self.causal != 0u { end = min(end, block + dim) }
+        var start = 0u
+        while start < end {
+            self.copy_kv(start, kv_head)
+            workgroup_barrier()
+            let k = coopmat_load(self.B, self.tile[0], 36u, shader.column_major)
+            let s = coopmat_row_scale(coopmat_mul_add(q, k, coopmat_fill(self.S, 0.0)), qs)
+            let s0 = vec4f(coopmat_get(s, 0u), coopmat_get(s, 1u), coopmat_get(s, 2u), coopmat_get(s, 3u))
+            let s1 = vec4f(coopmat_get(s, 4u), coopmat_get(s, 5u), coopmat_get(s, 6u), coopmat_get(s, 7u))
+            let s2 = vec4f(coopmat_get(s, 8u), coopmat_get(s, 9u), coopmat_get(s, 10u), coopmat_get(s, 11u))
+            let s3 = vec4f(coopmat_get(s, 12u), coopmat_get(s, 13u), coopmat_get(s, 14u), coopmat_get(s, 15u))
+            let a = self.kvs[col]
+            let b = self.kvs[col + 1u]
+            let c = self.kvs[col + 8u]
+            let d = self.kvs[col + 9u]
+            let e = self.kvs[col + 16u]
+            let f = self.kvs[col + 17u]
+            let g = self.kvs[col + 24u]
+            let h = self.kvs[col + 25u]
+            var x0 = s0 * vec4f(a.x, b.x, a.x, b.x)
+            var x1 = s1 * vec4f(c.x, d.x, c.x, d.x)
+            var x2 = s2 * vec4f(e.x, f.x, e.x, f.x)
+            var x3 = s3 * vec4f(g.x, h.x, g.x, h.x)
+            if self.mask_bytes != 0u || start + 32u > end || (self.causal != 0u && start + 31u > first) {
+                let key = start + col
+                x0 += self.bias4(lo, key)
+                x1 += self.bias4(lo, key + 8u)
+                x2 += self.bias4(lo, key + 16u)
+                x3 += self.bias4(lo, key + 24u)
+            }
+            // An empty row retains -inf as its maximum. Use a finite
+            // exponent base even on the first fully masked tile.
+            let prev = m
+            m = max(m, self.row_max(x0, x1, x2, x3))
+            var base = m
+            if m.x == ninf { base.x = 0.0 }
+            if m.y == ninf { base.y = 0.0 }
+            let center = vec4f(base.x, base.x, base.y, base.y)
+            let p0 = exp(x0 - center)
+            let p1 = exp(x1 - center)
+            let p2 = exp(x2 - center)
+            let p3 = exp(x3 - center)
+            let corr = exp(prev - base)
+            l = l * corr + self.row_sum((p0 + p1) + (p2 + p3))
+
+            // Fold the independent V scales into P *after* the unrounded
+            // sum. A row unit of peak/448 keeps the largest weighted P
+            // representable. Change O's units along with the online max.
+            let w0 = p0 * vec4f(a.y, b.y, a.y, b.y)
+            let w1 = p1 * vec4f(c.y, d.y, c.y, d.y)
+            let w2 = p2 * vec4f(e.y, f.y, e.y, f.y)
+            let w3 = p3 * vec4f(g.y, h.y, g.y, h.y)
+            let old = unit * corr
+            // The smallest normal F32 keeps the reciprocal finite even
+            // for empty rows or a nearly underflowed exp times V scale.
+            let peak = self.row_max(w0, w1, w2, w3)
+            unit = max(max(old, peak * (1.0 / 448.0)), vec2f(asfloat(8388608u)))
+            let gain = 1.0 / unit
+            let mul = vec4f(gain.x, gain.x, gain.y, gain.y)
+            self.put_p(pi, w0 * mul)
+            self.put_p(pi + 4u, w1 * mul)
+            self.put_p(pi + 8u, w2 * mul)
+            self.put_p(pi + 12u, w3 * mul)
+            subgroup_barrier()
+            let p = coopmat_load(self.P, self.prob[warp * 384u], 24u, shader.row_major)
+            let v = coopmat_load(self.V, self.tile[1152], 12u, shader.column_major)
+            o = coopmat_mul_add(p, v, coopmat_row_scale(o, old * gain))
+            workgroup_barrier()
+            start += 32u
+        }
+
+        // A nonempty row has sum >= 1. An empty row has O = sum = 0.
+        o = coopmat_row_scale(o, unit / max(l, vec2f(1.0)))
+        let stride = self.heads * dim
+        let out = u64(first) * u64(stride) + u64(head * dim)
+        if first + 16u <= self.seq {
+            coopmat_store(o, self.dst[out], stride, shader.row_major)
+        } else if first < self.seq {
+            // At most one warp owns a partial output tile.
+            coopmat_store(o, self.tail[0], dim, shader.row_major)
+            subgroup_barrier()
+            var j = lane
+            while j < (self.seq - first) * dim {
+                self.dst[out + u64(j / dim) * u64(stride) + u64(j % dim)] = self.tail[j]
+                j += 32u
+            }
+        }
+    }
+}
+
+{
+    fa2_fp8_pack: PackKv{}
+    // Each block has D query rows. Stage Q in tile, then K at word 0
+    // and transposed V at word 1152. The padded strides keep every
+    // ldmatrix address aligned to 16 bytes.
+    fa2_fp8_d64: Fa2{
+        workgroup_size: 128
+        dim: 64
+        A: shader.coopmat(shader.f8e4m3, 16, 64, shader.matrix_a)
+        B: shader.coopmat(shader.f8e4m3, 64, 32, shader.matrix_b)
+        V: shader.coopmat(shader.f8e4m3, 32, 64, shader.matrix_b)
+        O: shader.coopmat(f32, 16, 64, shader.matrix_accumulator)
+        tile: shader.workgroup(u32, 2304)
+        qs: shader.workgroup(f32, 64)
+        prob: shader.workgroup(u16, 1536)
+        tail: shader.workgroup(f32, 1024)
+    }
+    fa2_fp8_d128: Fa2{
+        workgroup_size: 256
+        dim: 128
+        A: shader.coopmat(shader.f8e4m3, 16, 128, shader.matrix_a)
+        B: shader.coopmat(shader.f8e4m3, 128, 32, shader.matrix_b)
+        V: shader.coopmat(shader.f8e4m3, 32, 128, shader.matrix_b)
+        O: shader.coopmat(f32, 16, 128, shader.matrix_accumulator)
+        tile: shader.workgroup(u32, 4608)
+        qs: shader.workgroup(f32, 128)
+        prob: shader.workgroup(u16, 3072)
+        tail: shader.workgroup(f32, 2048)
+    }
+}

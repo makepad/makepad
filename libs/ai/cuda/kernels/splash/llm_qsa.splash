@@ -1,0 +1,491 @@
+// Graph-capturable Splash QSA (Qwen Sparse Attention) kernels for 1M context on
+// CUDA (PTX, sm_89 & sm_120, zero .local spills):
+//   - qsa_update_block_keys_f32: updates MQA compressed KV block key summaries
+//     K_blk[d_idx, b] by mean-pooling tokens in each block across KV heads
+//     (supports F32, F16, scaled E4M3, and Q8_0 KV caches via `kv_format`).
+//   - qsa_score_blocks_f32: MQA block-level sparse indexer scoring compressed
+//     KV block keys against query with causal + slot lower-bound masking.
+//   - qsa_select_blocks_i32: streaming exact bitonic top-K block selector
+//     retaining sink blocks + top-K scored middle blocks + local window
+//     (exact dense fallback when causal blocks fit within budget; O(1) shared
+//     memory up to 1M+ context, zero .local spills).
+//   - qsa_fattn_sparse: O(K) sparse FlashAttention-2 decode & prefill reading
+//     ONLY selected KV blocks across F32 / F16 / Q8_0 / scaled E4M3 KV caches.
+//
+// Constants are decimal: Splash has no hex literals.
+
+let QsaKvDecode = {
+    // 0 = F32, 1 = F16, 2 = Q8_0, 3 = scaled E4M3.
+    kv_format: 0
+    kf: shader.buffer(f32)
+    vf: shader.buffer(f32)
+    k16: shader.buffer(u16)
+    v16: shader.buffer(u16)
+    load_k: fn(row_base, col) {
+        if self.kv_format == 3 {
+            let word = asuint(self.kf[row_base + u64(1u + (col >> 2))])
+            return self.kf[row_base] * unpack_f8e4m3x2(word >> ((col & 3u) * 8u)).x
+        }
+        if self.kv_format == 0 {
+            return self.kf[row_base + u64(col)]
+        }
+        if self.kv_format == 1 {
+            return unpack_half2(u32(self.k16[row_base + u64(col)])).x
+        }
+        let blk = col >> 5
+        let elem = col & 31u
+        let b_base = row_base + u64(blk * 17u)
+        let d = unpack_half2(u32(self.k16[b_base])).x
+        let hw = i32(u32(self.k16[b_base + u64(1u + (elem >> 1))]))
+        let q = extract_bits(hw, (elem & 1u) * 8u, 8u)
+        return d * float(q)
+    }
+    load_v: fn(row_base, col) {
+        if self.kv_format == 3 {
+            let word = asuint(self.vf[row_base + u64(1u + (col >> 2))])
+            return self.vf[row_base] * unpack_f8e4m3x2(word >> ((col & 3u) * 8u)).x
+        }
+        if self.kv_format == 0 {
+            return self.vf[row_base + u64(col)]
+        }
+        if self.kv_format == 1 {
+            return unpack_half2(u32(self.v16[row_base + u64(col)])).x
+        }
+        let blk = col >> 5
+        let elem = col & 31u
+        let b_base = row_base + u64(blk * 17u)
+        let d = unpack_half2(u32(self.v16[b_base])).x
+        let hw = i32(u32(self.v16[b_base + u64(1u + (elem >> 1))]))
+        let q = extract_bits(hw, (elem & 1u) * 8u, 8u)
+        return d * float(q)
+    }
+}
+
+{
+    // Compress KV cache blocks into MQA block key summaries K_blk[d_idx, b].
+    // Grid: [num_blocks_to_update, 1, 1], workgroup_size = 256 (1 thread per dim <= 256).
+    qsa_update_block_keys_f32: QsaKvDecode{
+        workgroup_size: 256
+        k_blk: shader.buffer_rw(f32)
+        d_idx: shader.uniform(u32)
+        h_kv: shader.uniform(u32)
+        n_kv: shader.uniform(u32)
+        block_size: shader.uniform(u32)
+        start_block: shader.uniform(u32)
+        k_s1: shader.uniform(u64)
+        k_s2: shader.uniform(u64)
+        main: fn() {
+            let col = local_id().x
+            if col >= self.d_idx {
+                return
+            }
+            let b = self.start_block + group_id().x
+            let tok_start = b * self.block_size
+            if tok_start >= self.n_kv {
+                return
+            }
+            let tok_end = min(tok_start + self.block_size, self.n_kv)
+            let count = tok_end - tok_start
+            var acc = 0.0
+            var pos = tok_start
+            while pos < tok_end {
+                var h = 0u
+                while h < self.h_kv {
+                    let row_base = u64(pos) * self.k_s1 + u64(h) * self.k_s2
+                    acc += self.load_k(row_base, col)
+                    h += 1u
+                }
+                pos += 1u
+            }
+            let inv = 1.0 / float(count * self.h_kv)
+            self.k_blk[u64(b) * u64(self.d_idx) + u64(col)] = acc * inv
+        }
+    }
+
+    // MQA block-level sparse indexer: scores every compressed block key against q_idx.
+    // Grid: [ceil(n_blocks / 8), n_q, 1], workgroup_size = 256 (8 warps = 8 blocks/CTA).
+    qsa_score_blocks_f32: {
+        workgroup_size: 256
+        q_idx: shader.buffer(f32)
+        k_blk: shader.buffer(f32)
+        q_pos: shader.buffer(i32)
+        q_lower: shader.buffer(i32)
+        scores: shader.buffer_rw(f32)
+        d_idx: shader.uniform(u32)
+        q_tok_stride: shader.uniform(u32)
+        n_q: shader.uniform(u32)
+        n_blocks: shader.uniform(u32)
+        block_size: shader.uniform(u32)
+        scale: shader.uniform(f32)
+        has_lower: shader.uniform(u32)
+        main: fn() {
+            let tid = local_id().x
+            let lane = tid & 31u
+            let warp = tid >> 5
+            let blk = group_id().x * 8u + warp
+            let tok = group_id().y
+            if blk >= self.n_blocks || tok >= self.n_q {
+                return
+            }
+            let neg_inf = asfloat(4286578688u)
+            let upper = self.q_pos[tok]
+            var lower = 0
+            if self.has_lower != 0u {
+                lower = self.q_lower[tok]
+            }
+            let min_blk = u32(max(lower, 0)) / self.block_size
+            if upper < lower || blk < min_blk || blk > (u32(max(upper, 0)) / self.block_size) {
+                if lane == 0u {
+                    self.scores[u64(tok) * u64(self.n_blocks) + u64(blk)] = neg_inf
+                }
+                return
+            }
+            let qbase = u64(tok) * u64(self.q_tok_stride)
+            let kbase = u64(blk) * u64(self.d_idx)
+            var dot = 0.0
+            var i = lane
+            while i < self.d_idx {
+                dot = fma(self.q_idx[qbase + u64(i)], self.k_blk[kbase + u64(i)], dot)
+                i += 32u
+            }
+            dot = subgroup_add(dot)
+            if lane == 0u {
+                self.scores[u64(tok) * u64(self.n_blocks) + u64(blk)] = dot * self.scale
+            }
+        }
+    }
+
+    // Exact streaming bitonic top-K block selector per query token:
+    //   Selected blocks = [sink blocks] U [top-K scored middle blocks] U [local window blocks].
+    //   Falls back directly to all causal blocks when total_causal <= sink + top + local.
+    // Pipeline constant `topk_cap` in {64, 128, 256, 512} bounds the shared merge buffer
+    // to 2 * topk_cap <= 1024 entries (8 KB shared, zero .local spills).
+    // Grid: [n_q, 1, 1], workgroup_size = 256.
+    qsa_select_blocks_i32: {
+        workgroup_size: 256
+        topk_cap: 512
+        scores: shader.buffer(f32)
+        q_pos: shader.buffer(i32)
+        q_lower: shader.buffer(i32)
+        selected_blocks: shader.buffer_rw(i32)
+        selected_counts: shader.buffer_rw(i32)
+        n_q: shader.uniform(u32)
+        n_blocks: shader.uniform(u32)
+        block_size: shader.uniform(u32)
+        sink_blocks: shader.uniform(u32)
+        top_blocks: shader.uniform(u32)
+        local_blocks: shader.uniform(u32)
+        max_selected: shader.uniform(u32)
+        has_lower: shader.uniform(u32)
+        s_val: shader.workgroup(f32, 1024)
+        s_idx: shader.workgroup(u32, 1024)
+        // Returns true if (va, ia) should come AFTER (vb, ib) in descending score order
+        // (tie-breaking on smaller block index first).
+        cmp_after: fn(va, ia, vb, ib) {
+            if va != vb {
+                return va < vb
+            }
+            return ia > ib
+        }
+        main: fn() {
+            let tid = local_id().x
+            let tok = group_id().x
+            if tok >= self.n_q {
+                return
+            }
+            let out_base = u64(tok) * u64(self.max_selected)
+            let upper = self.q_pos[tok]
+            var lower = 0
+            if self.has_lower != 0u {
+                lower = self.q_lower[tok]
+            }
+            if upper < lower || self.n_blocks == 0u {
+                if tid == 0u {
+                    self.selected_counts[tok] = 0
+                }
+                var z = tid
+                while z < self.max_selected {
+                    self.selected_blocks[out_base + u64(z)] = -1
+                    z += 256u
+                }
+                return
+            }
+            let min_blk = min(u32(max(lower, 0)) / self.block_size, self.n_blocks - 1u)
+            let max_blk = min(u32(max(upper, 0)) / self.block_size, self.n_blocks - 1u)
+            let total_causal = max_blk - min_blk + 1u
+            let budget = min(
+                self.sink_blocks + self.top_blocks + self.local_blocks,
+                self.max_selected
+            )
+
+            // Exact dense fallback: every causal block fits within budget.
+            if total_causal <= budget {
+                var i = tid
+                while i < self.max_selected {
+                    if i < total_causal {
+                        self.selected_blocks[out_base + u64(i)] = i32(min_blk + i)
+                    } else {
+                        self.selected_blocks[out_base + u64(i)] = -1
+                    }
+                    i += 256u
+                }
+                if tid == 0u {
+                    self.selected_counts[tok] = i32(total_causal)
+                }
+                return
+            }
+
+            // Partition [min_blk ..= max_blk] into disjoint sink, middle, and local ranges.
+            let sink_end = min(min_blk + self.sink_blocks, max_blk + 1u)
+            let sink_count = sink_end - min_blk
+            var local_start = sink_end
+            if max_blk + 1u > self.local_blocks {
+                local_start = max(sink_end, max_blk + 1u - self.local_blocks)
+            }
+            let local_count = max_blk + 1u - local_start
+            let mid_start = sink_end
+            let mid_end = local_start
+            let mid_avail = mid_end - mid_start
+            let keep_mid = min(min(self.top_blocks, mid_avail), self.max_selected - sink_count - local_count)
+
+            let cap = u32(self.topk_cap)
+            let sort_n = cap * 2u
+            let neg_inf = asfloat(4286578688u)
+            let sbase = u64(tok) * u64(self.n_blocks)
+
+            // Initialize top-K accumulator in s_val[0..cap].
+            var p = tid
+            while p < cap {
+                self.s_val[p] = neg_inf
+                self.s_idx[p] = 4294967295u
+                p += 256u
+            }
+            workgroup_barrier()
+
+            // Stream middle blocks in chunks of `cap`, merging with bitonic sort.
+            var chunk_off = 0u
+            while chunk_off < mid_avail {
+                p = tid
+                while p < cap {
+                    let pos = chunk_off + p
+                    if pos < mid_avail {
+                        let b_id = mid_start + pos
+                        self.s_val[cap + p] = self.scores[sbase + u64(b_id)]
+                        self.s_idx[cap + p] = b_id
+                    } else {
+                        self.s_val[cap + p] = neg_inf
+                        self.s_idx[cap + p] = 4294967295u
+                    }
+                    p += 256u
+                }
+                workgroup_barrier()
+
+                var kk = 2u
+                while kk <= sort_n {
+                    var j = kk >> 1
+                    while j > 0u {
+                        var idx = tid
+                        while idx < sort_n {
+                            let ixj = idx ^ j
+                            if ixj > idx {
+                                let va = self.s_val[idx]
+                                let ia = self.s_idx[idx]
+                                let vb = self.s_val[ixj]
+                                let ib = self.s_idx[ixj]
+                                let asc = (idx & kk) == 0u
+                                var swap = false
+                                if asc {
+                                    swap = self.cmp_after(va, ia, vb, ib)
+                                } else {
+                                    swap = self.cmp_after(vb, ib, va, ia)
+                                }
+                                if swap {
+                                    self.s_val[idx] = vb
+                                    self.s_idx[idx] = ib
+                                    self.s_val[ixj] = va
+                                    self.s_idx[ixj] = ia
+                                }
+                            }
+                            idx += 256u
+                        }
+                        workgroup_barrier()
+                        j = j >> 1
+                    }
+                    kk = kk << 1
+                }
+                chunk_off += cap
+            }
+
+            // Sort the kept middle block indices ascending for cache-friendly KV reads.
+            p = tid
+            while p < cap {
+                if p >= keep_mid {
+                    self.s_idx[p] = 4294967295u
+                }
+                p += 256u
+            }
+            workgroup_barrier()
+            var kk2 = 2u
+            while kk2 <= cap {
+                var j2 = kk2 >> 1
+                while j2 > 0u {
+                    var idx = tid
+                    while idx < cap {
+                        let ixj = idx ^ j2
+                        if ixj > idx {
+                            let ia = self.s_idx[idx]
+                            let ib = self.s_idx[ixj]
+                            let asc = (idx & kk2) == 0u
+                            var swap = false
+                            if asc {
+                                swap = ia > ib
+                            } else {
+                                swap = ib > ia
+                            }
+                            if swap {
+                                self.s_idx[idx] = ib
+                                self.s_idx[ixj] = ia
+                            }
+                        }
+                        idx += 256u
+                    }
+                    workgroup_barrier()
+                    j2 = j2 >> 1
+                }
+                kk2 = kk2 << 1
+            }
+
+            // Emit [sink | sorted middle | local | -1 padding].
+            let total_out = sink_count + keep_mid + local_count
+            var out_i = tid
+            while out_i < self.max_selected {
+                if out_i < sink_count {
+                    self.selected_blocks[out_base + u64(out_i)] = i32(min_blk + out_i)
+                } else if out_i < sink_count + keep_mid {
+                    self.selected_blocks[out_base + u64(out_i)] = i32(self.s_idx[out_i - sink_count])
+                } else if out_i < total_out {
+                    self.selected_blocks[out_base + u64(out_i)] = i32(local_start + (out_i - sink_count - keep_mid))
+                } else {
+                    self.selected_blocks[out_base + u64(out_i)] = -1
+                }
+                out_i += 256u
+            }
+            if tid == 0u {
+                self.selected_counts[tok] = i32(total_out)
+            }
+        }
+    }
+
+    // O(K) Sparse FlashAttention-2 (decode and prefill) over selected KV blocks.
+    // Reads ONLY the blocks listed in `selected_blocks[0..selected_counts[tok]]`.
+    // Grid: [h_q, n_q, 1], workgroup_size = 256 (supports head dim D <= 256).
+    // Output layout: [D, h_q, n_q] contiguous F32.
+    qsa_fattn_sparse: QsaKvDecode{
+        workgroup_size: 256
+        q: shader.buffer(f32)
+        selected_blocks: shader.buffer(i32)
+        selected_counts: shader.buffer(i32)
+        q_pos: shader.buffer(i32)
+        q_lower: shader.buffer(i32)
+        dst: shader.buffer_rw(f32)
+        d: shader.uniform(u32)
+        h_q: shader.uniform(u32)
+        h_kv: shader.uniform(u32)
+        n_q: shader.uniform(u32)
+        n_kv: shader.uniform(u32)
+        block_size: shader.uniform(u32)
+        max_selected: shader.uniform(u32)
+        scale: shader.uniform(f32)
+        has_lower: shader.uniform(u32)
+        q_s1: shader.uniform(u64)
+        q_s2: shader.uniform(u64)
+        k_s1: shader.uniform(u64)
+        k_s2: shader.uniform(u64)
+        v_s1: shader.uniform(u64)
+        v_s2: shader.uniform(u64)
+        s_warp: shader.workgroup(f32, 8)
+        s_score: shader.workgroup(f32, 1)
+        main: fn() {
+            let tid = local_id().x
+            let lane = tid & 31u
+            let warp = tid >> 5
+            let hq = group_id().x
+            let tok = group_id().y
+            if hq >= self.h_q || tok >= self.n_q {
+                return
+            }
+            let active = tid < self.d
+            let gqa = self.h_q / self.h_kv
+            let hkv = hq / gqa
+            var q_val = 0.0
+            if active {
+                q_val = self.q[u64(tok) * self.q_s2 + u64(hq) * self.q_s1 + u64(tid)]
+            }
+            let count = max(self.selected_counts[tok], 0)
+            let upper = self.q_pos[tok]
+            var lower = 0
+            if self.has_lower != 0u {
+                lower = self.q_lower[tok]
+            }
+            let sel_base = u64(tok) * u64(self.max_selected)
+            var m_cur = asfloat(4286578688u)
+            var l_cur = 0.0
+            var o_val = 0.0
+
+            var bi = 0
+            while bi < count {
+                let blk_id = self.selected_blocks[sel_base + u64(bi)]
+                if blk_id >= 0 {
+                    let k_start = u32(blk_id) * self.block_size
+                    var off = 0u
+                    while off < self.block_size {
+                        let k_pos = k_start + off
+                        let k_i32 = i32(k_pos)
+                        if k_pos < self.n_kv && k_i32 >= lower && k_i32 <= upper {
+                            var prod = 0.0
+                            if active {
+                                let k_row = u64(k_pos) * self.k_s1 + u64(hkv) * self.k_s2
+                                prod = q_val * self.load_k(k_row, tid)
+                            }
+                            let wsum = subgroup_add(prod)
+                            if lane == 0u {
+                                self.s_warp[warp] = wsum
+                            }
+                            workgroup_barrier()
+                            if tid == 0u {
+                                var tot = 0.0
+                                var w = 0u
+                                while w < 8u {
+                                    tot += self.s_warp[w]
+                                    w += 1u
+                                }
+                                self.s_score[0u] = tot * self.scale
+                            }
+                            workgroup_barrier()
+                            let score = self.s_score[0u]
+                            let m_new = max(m_cur, score)
+                            let alpha = exp(m_cur - m_new)
+                            let p = exp(score - m_new)
+                            l_cur = fma(l_cur, alpha, p)
+                            m_cur = m_new
+                            if active {
+                                let v_row = u64(k_pos) * self.v_s1 + u64(hkv) * self.v_s2
+                                o_val = fma(o_val, alpha, p * self.load_v(v_row, tid))
+                            }
+                        }
+                        off += 1u
+                    }
+                }
+                bi += 1
+            }
+            if active {
+                var out_v = 0.0
+                if l_cur > 0.0 {
+                    out_v = o_val / l_cur
+                }
+                let out_idx = (u64(tok) * u64(self.h_q) + u64(hq)) * u64(self.d) + u64(tid)
+                self.dst[out_idx] = out_v
+            }
+        }
+    }
+}

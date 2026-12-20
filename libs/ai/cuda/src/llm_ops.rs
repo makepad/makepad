@@ -52,11 +52,9 @@ pub mod names {
 
 /// GGUF block kind passed to quantized MMV/MMQ launchers.
 ///
-/// 0..=3 are the "legacy" kinds. 4..=7 are served by the MMQ, MMVQ and row
-/// dequant ported from llama.cpp (`kernels/splash/llm_mmq.splash`,
-/// `llm_mmvq.splash`); they exist because unsloth's Dynamic (UD-) GGUFs mix
-/// these tensor types into otherwise-K-quant files. The Splash kernels are
-/// specialised on these numbers.
+/// 0..=3 are the legacy kinds. Mixed GGUF files can also use 4..=10.
+/// The Splash kernels specialize on these numbers. See `quant_kind_routes`
+/// for the matmul paths available for each kind.
 pub const QUANT_Q4K: i32 = 0;
 pub const QUANT_Q5K: i32 = 1;
 pub const QUANT_Q6K: i32 = 2;
@@ -65,7 +63,13 @@ pub const QUANT_Q3K: i32 = 4;
 pub const QUANT_IQ4XS: i32 = 5;
 pub const QUANT_IQ4NL: i32 = 6;
 pub const QUANT_IQ3S: i32 = 7;
-pub const QUANT_COUNT: i32 = 8;
+pub const QUANT_IQ3XXS: i32 = 8;
+pub const QUANT_IQ2S: i32 = 9;
+pub const QUANT_IQ2XS: i32 = 10;
+pub const QUANT_MXFP4: i32 = 11;
+pub const QUANT_Q2K: i32 = 12;
+pub const QUANT_IQ2XXS: i32 = 13;
+pub const QUANT_COUNT: i32 = 14;
 
 /// Kinds whose weights the MMQ/MMVQ ported from llama.cpp serve but the
 /// float-activation kernels (`mmv_quant`, `get_rows_quant`'s per-element
@@ -173,6 +177,21 @@ splash_forward!(mmv_quant_q81_swiglu(
     stream: Stream,
 ) -> CudaError { decode::try_mmv_quant_q81_swiglu });
 
+splash_forward!(mmv_quant_q81_swiglu_with_limit(
+    kind: i32,
+    up: *const c_void,
+    gate: *const c_void,
+    y: *const c_void,
+    dst: *mut f32,
+    k: i32,
+    n: i32,
+    m: i32,
+    up_row_bytes: usize,
+    gate_row_bytes: usize,
+    swiglu_limit: f32,
+    stream: Stream,
+) -> CudaError { decode::try_mmv_quant_q81_swiglu_with_limit });
+
 splash_forward!(mmvf_f32_m1(
     src0: *const f32,
     src1: *const f32,
@@ -224,12 +243,13 @@ pub unsafe fn quantize_mmq_ds4(x: *const f32, y: *mut c_void, k: i32, m: i32, st
 pub const unsafe fn quant_kind_routes(kind: i32) -> i32 {
     match kind {
         QUANT_Q4K | QUANT_Q5K | QUANT_Q6K | QUANT_Q3K | QUANT_IQ4NL | QUANT_IQ4XS => ROUTE_MMVQ | ROUTE_MMQ,
+        QUANT_IQ3XXS | QUANT_IQ2S | QUANT_IQ2XS | QUANT_MXFP4 | QUANT_Q2K | QUANT_IQ2XXS => ROUTE_MMVQ,
         QUANT_IQ3S | QUANT_Q80 => 0,
         _ => -1,
     }
 }
 
-/// Bytes per GGUF storage block (q8_0 and iq4_nl are 32-value blocks); 0 for an
+/// Bytes per GGUF storage block (q8_0, iq4_nl and mxfp4 are 32-value blocks); 0 for an
 /// unknown kind.
 pub const unsafe fn quant_kind_block_bytes(kind: i32) -> i32 {
     match kind {
@@ -241,6 +261,12 @@ pub const unsafe fn quant_kind_block_bytes(kind: i32) -> i32 {
         QUANT_IQ4XS => 136,
         QUANT_IQ4NL => 18,
         QUANT_IQ3S => 110,
+        QUANT_IQ3XXS => 98,
+        QUANT_IQ2S => 82,
+        QUANT_IQ2XS => 74,
+        QUANT_MXFP4 => 17,
+        QUANT_Q2K => 84,
+        QUANT_IQ2XXS => 66,
         _ => 0,
     }
 }
@@ -250,6 +276,7 @@ pub const unsafe fn quant_kind_bytes_per_256(kind: i32) -> i32 {
     match kind {
         QUANT_Q80 => 272,
         QUANT_IQ4NL => 144,
+        QUANT_MXFP4 => 136,
         other => quant_kind_block_bytes(other),
     }
 }
@@ -259,7 +286,8 @@ pub const unsafe fn quant_kind_bytes_per_256(kind: i32) -> i32 {
 pub const unsafe fn quant_kind_mmq_ds4(kind: i32) -> i32 {
     match kind {
         QUANT_Q4K | QUANT_Q5K => 1,
-        QUANT_Q6K | QUANT_Q3K | QUANT_IQ4XS | QUANT_IQ4NL | QUANT_IQ3S => 0,
+        QUANT_Q6K | QUANT_Q3K | QUANT_IQ4XS | QUANT_IQ4NL | QUANT_IQ3S | QUANT_IQ3XXS | QUANT_IQ2S | QUANT_IQ2XS
+        | QUANT_MXFP4 | QUANT_Q2K | QUANT_IQ2XXS => 0,
         _ => -1,
     }
 }

@@ -9,8 +9,7 @@
 //! - `backend`: the `ContentBackend` trait; `testpattern` (procedural PNG, no
 //!   GPU) always ships, `flux` is behind the `flux` cargo feature and calls
 //!   libs/diffusion's `FluxPipeline`.
-//! - `jobs`: async job model — generations take seconds to minutes, one GPU
-//!   runs one job at a time (FIFO queue with a queue-or-reject policy).
+//! - `jobs`: priority queues and independent speech, chat and heavy workers.
 //! - `server`: the HTTP endpoints, built on the in-repo `makepad-network`
 //!   `HttpServer` (same pattern as studio/hub gateway.rs).
 //! - `client`: the `ContentProvider` abstraction the sandbox integrates
@@ -45,6 +44,7 @@ mod chat_shorten;
 pub mod chat_wire;
 pub mod claude_cli;
 pub mod claude_cli_calls;
+pub mod codex_hub;
 pub mod intake_scope;
 pub use makepad_base64;
 pub mod client;
@@ -80,6 +80,8 @@ pub mod program_client;
 #[cfg(feature = "kernel")]
 pub mod program_serve;
 pub mod gpu;
+pub mod gpu_pacing_shm;
+pub mod gpu_qos;
 pub mod gpu_yield;
 pub mod home;
 pub mod node_conf;
@@ -120,6 +122,8 @@ pub mod segment_backend;
 #[cfg(feature = "server")]
 pub mod upscale_backend;
 #[cfg(feature = "server")]
+pub mod sr_backend;
+#[cfg(feature = "server")]
 pub mod vision_backend;
 #[cfg(feature = "server")]
 pub mod ocr_backend;
@@ -136,6 +140,8 @@ pub mod paint_backend;
 pub mod page_gate;
 pub mod peer;
 pub mod pipe;
+#[cfg(feature = "llm")]
+pub mod pipe_worker;
 pub mod peer_fetch;
 #[cfg(feature = "server")]
 pub mod peer_serve;

@@ -7,6 +7,7 @@
 // decodes value `l` (0..256) of the 256-value unit at byte `bo` (q6_K and
 // q8_0 in their repacked layouts, see vulkan_exec.rs `repack`).
 let deq = {
+    blk_elems: 256
     w: shader.buffer(u32)
     byte: fn(o) {
         return (self.w[o >> 2] >> ((o & 3) * 8)) & 255
@@ -145,6 +146,261 @@ let deq_q80 = deq{
         let d = self.half(bo + 2 * j)
         return vec4(d, d, 0.0, 128.0)
     }
+}
+let deq_q80_raw = deq{
+    unit_bytes: 34
+    blk_elems: 32
+    value_at: fn(bo, l) {
+        return self.half(bo) * self.signed(self.byte(bo + 2 + l))
+    }
+}
+let deq_q3k = deq{
+    unit_bytes: 110
+    blk_elems: 256
+    value_at: fn(bo, l) {
+        let half_n = l >> 7
+        let rem = l & 127
+        let j = rem >> 5
+        let sub = (rem >> 4) & 1
+        let idx = rem & 31
+        let m = u32(1) << (half_n * 4 + j)
+        let q = (self.byte(bo + 32 + half_n * 32 + idx) >> (j * 2)) & 3
+        var qv = float(q)
+        if (self.byte(bo + idx) & m) == 0 {
+            qv -= 4.0
+        }
+        let sc_idx = half_n * 8 + j * 2 + sub
+        let kb = sc_idx & 3
+        let quad = sc_idx >> 2
+        let lo4 = (self.byte(bo + 96 + (quad & 1) * 4 + kb) >> ((quad >> 1) * 4)) & 15
+        let hi2 = (self.byte(bo + 104 + kb) >> (quad * 2)) & 3
+        let sc = float(lo4 | (hi2 << 4)) - 32.0
+        return self.half(bo + 108) * sc * qv
+    }
+}
+let deq_iq4_base = deq{
+    iq4nl_val: fn(q) {
+        var w = u32(3215825025)
+        if q >= 12 {
+            w = u32(1901675829)
+        } else if q >= 8 {
+            w = u32(639175937)
+        } else if q >= 4 {
+            w = u32(4142587343)
+        }
+        return self.signed((w >> ((q & 3) * 8)) & 255)
+    }
+}
+let deq_iq4xs = deq_iq4_base{
+    unit_bytes: 136
+    blk_elems: 256
+    value_at: fn(bo, l) {
+        let ib = l >> 5
+        let r = l & 31
+        let j = r & 15
+        let d = self.half(bo)
+        let sh = self.byte(bo + 2) | (self.byte(bo + 3) << 8)
+        let sl = (self.byte(bo + 4 + (ib >> 1)) >> ((ib & 1) * 4)) & 15
+        let ls = sl | (((sh >> (2 * ib)) & 3) << 4)
+        let q = self.byte(bo + 8 + 16 * ib + j)
+        var nib = q & 15
+        if r >= 16 {
+            nib = q >> 4
+        }
+        return d * (float(ls) - 32.0) * self.iq4nl_val(nib)
+    }
+}
+let deq_iq4nl = deq_iq4_base{
+    unit_bytes: 18
+    blk_elems: 32
+    value_at: fn(bo, l) {
+        let d = self.half(bo)
+        let q = self.byte(bo + 2 + (l & 15))
+        var nib = q & 15
+        if l >= 16 {
+            nib = q >> 4
+        }
+        return d * self.iq4nl_val(nib)
+    }
+}
+let deq_iq3s = deq{
+    unit_bytes: 110
+    blk_elems: 256
+    grid: shader.buffer(u32)
+    value_at: fn(bo, l) {
+        let ib32 = l >> 5
+        let r = l & 31
+        let ll = r >> 3
+        let sub4 = (r >> 2) & 1
+        let j = r & 3
+        let d = self.half(bo)
+        let nib = (self.byte(bo + 106 + (ib32 >> 1)) >> ((ib32 & 1) * 4)) & 15
+        let db = d * (1.0 + 2.0 * float(nib))
+        let h = self.byte(bo + 66 + ib32)
+        let qs_b = self.byte(bo + 2 + 8 * ib32 + 2 * ll + sub4)
+        let hb = (h >> (2 * ll + sub4)) & 1
+        let g_word = self.grid[qs_b | (hb << 8)]
+        var gv = float((g_word >> (j * 8)) & 255)
+        let sg = self.byte(bo + 74 + 4 * ib32 + ll)
+        if ((sg >> (sub4 * 4 + j)) & 1) != 0 {
+            gv = -gv
+        }
+        return db * gv
+    }
+}
+let deq_f8e4m3 = deq{
+    unit_bytes: 1
+    blk_elems: 1
+    value_at: fn(bo, l) {
+        let b = self.byte(bo + l)
+        let sign = (b & 128) << 24
+        let exp = (b >> 3) & 15
+        let man = b & 7
+        if exp == 0 {
+            if man == 0 {
+                return asfloat(sign)
+            }
+            var v = float(man) * 0.001953125
+            if sign != 0 {
+                v = -v
+            }
+            return v
+        }
+        if exp == 15 && man == 7 {
+            return asfloat(sign | u32(2143289344))
+        }
+        return asfloat(sign | ((exp + 120) << 23) | (man << 20))
+    }
+}
+let deq_bf16 = deq{
+    unit_bytes: 2
+    blk_elems: 1
+    value_at: fn(bo, l) {
+        let o = bo + l * 2
+        let h = self.byte(o) | (self.byte(o + 1) << 8)
+        return asfloat(h << 16)
+    }
+}
+let deq_f16 = deq{
+    unit_bytes: 2
+    blk_elems: 1
+    value_at: fn(bo, l) {
+        return self.half(bo + l * 2)
+    }
+}
+let deq_f32 = deq{
+    unit_bytes: 4
+    blk_elems: 1
+    value_at: fn(bo, l) {
+        return asfloat(self.w[(bo >> 2) + l])
+    }
+}
+
+// Indexed-expert matrix-vector product (Op::MulMatId): 4 output rows per
+// workgroup (64 lanes per row), shared-memory reduction, zero subgroup
+// assumptions. Grid: [ceil(n / 4), top_k, m].
+let mul_mat_id_main = fn() {
+    let tid = local_id().x
+    let lane = tid & 63
+    let r_loc = tid >> 6
+    let row = group_id().x * 4 + r_loc
+    let slot = group_id().y
+    let tok = group_id().z
+    var acc = 0.0
+    if row < self.n {
+        let eid = u32(self.ids[tok * self.ids_s1 + slot])
+        let row_bo = eid * self.w_exp + row * self.w_row
+        let x_base = tok * self.x_s2 + (slot % self.ne11) * self.x_s1
+        var l = lane
+        while l < self.k {
+            let bo = row_bo + (l / self.blk_elems) * self.unit_bytes
+            acc += self.value_at(bo, l % self.blk_elems) * self.x[x_base + l]
+            l += 64
+        }
+    }
+    self.partial[tid] = acc
+    workgroup_barrier()
+    if lane < 32 { self.partial[tid] = self.partial[tid] + self.partial[tid + 32] }
+    workgroup_barrier()
+    if lane < 16 { self.partial[tid] = self.partial[tid] + self.partial[tid + 16] }
+    workgroup_barrier()
+    if lane < 8 { self.partial[tid] = self.partial[tid] + self.partial[tid + 8] }
+    workgroup_barrier()
+    if lane < 4 { self.partial[tid] = self.partial[tid] + self.partial[tid + 4] }
+    workgroup_barrier()
+    if lane < 2 { self.partial[tid] = self.partial[tid] + self.partial[tid + 2] }
+    workgroup_barrier()
+    if lane == 0 && row < self.n {
+        self.dst[tok * self.d_s2 + slot * self.d_s1 + row] = self.partial[tid] + self.partial[tid + 1]
+    }
+}
+
+// 2D dequantizing matrix-vector/matrix product (Op::MulMat fallback for
+// BF16, F8_E4M3, Q3_K, IQ4_XS, IQ4_NL, IQ3_S). Grid: [ceil(n / 4), m, 1].
+let mul_mat_deq_main = fn() {
+    let tid = local_id().x
+    let lane = tid & 63
+    let r_loc = tid >> 6
+    let row = group_id().x * 4 + r_loc
+    let col = group_id().y
+    var acc = 0.0
+    if row < self.n {
+        let row_bo = row * self.w_row
+        let x_base = col * self.x_s1
+        var l = lane
+        while l < self.k {
+            let bo = row_bo + (l / self.blk_elems) * self.unit_bytes
+            acc += self.value_at(bo, l % self.blk_elems) * self.x[x_base + l]
+            l += 64
+        }
+    }
+    self.partial[tid] = acc
+    workgroup_barrier()
+    if lane < 32 { self.partial[tid] = self.partial[tid] + self.partial[tid + 32] }
+    workgroup_barrier()
+    if lane < 16 { self.partial[tid] = self.partial[tid] + self.partial[tid + 16] }
+    workgroup_barrier()
+    if lane < 8 { self.partial[tid] = self.partial[tid] + self.partial[tid + 8] }
+    workgroup_barrier()
+    if lane < 4 { self.partial[tid] = self.partial[tid] + self.partial[tid + 4] }
+    workgroup_barrier()
+    if lane < 2 { self.partial[tid] = self.partial[tid] + self.partial[tid + 2] }
+    workgroup_barrier()
+    if lane == 0 && row < self.n {
+        self.dst[col * self.d_s1 + row] = self.partial[tid] + self.partial[tid + 1]
+    }
+}
+
+let mul_mat_id_base = deq_iq4_base{
+    workgroup_size: 256
+    x: shader.buffer(f32)
+    ids: shader.buffer(i32)
+    dst: shader.buffer_rw(f32)
+    k: shader.uniform(u32)
+    n: shader.uniform(u32)
+    ne11: shader.uniform(u32)
+    w_row: shader.uniform(u32)
+    w_exp: shader.uniform(u32)
+    x_s1: shader.uniform(u32)
+    x_s2: shader.uniform(u32)
+    ids_s1: shader.uniform(u32)
+    d_s1: shader.uniform(u32)
+    d_s2: shader.uniform(u32)
+    partial: shader.workgroup(f32, 256)
+    main: mul_mat_id_main
+}
+
+let mul_mat_deq_base = deq_iq4_base{
+    workgroup_size: 256
+    x: shader.buffer(f32)
+    dst: shader.buffer_rw(f32)
+    k: shader.uniform(u32)
+    n: shader.uniform(u32)
+    w_row: shader.uniform(u32)
+    x_s1: shader.uniform(u32)
+    d_s1: shader.uniform(u32)
+    partial: shader.workgroup(f32, 256)
+    main: mul_mat_deq_main
 }
 
 // Quantised rows: dst[r, :] = dequant(src[rows[r], :]) — the token
@@ -3203,5 +3459,413 @@ let LayerNormReduce = SubgroupReduce{
         xd_s: shader.workgroup(f32, 32)
         main: gemm_main
     }
+
+    // ---- MoE routing, supporting ops, and indexed-expert MulMatId -------
+
+    moe_argsort_f32: {
+        workgroup_size: 256
+        src: shader.buffer(f32)
+        dst: shader.buffer_rw(i32)
+        ne0: shader.uniform(u32)
+        sort_n: shader.uniform(u32)
+        order: shader.uniform(u32)
+        s_s1: shader.uniform(u32)
+        s_s2: shader.uniform(u32)
+        s_s3: shader.uniform(u32)
+        d_s1: shader.uniform(u32)
+        d_s2: shader.uniform(u32)
+        d_s3: shader.uniform(u32)
+        s_val: shader.workgroup(f32, 2048)
+        s_idx: shader.workgroup(u32, 2048)
+        main: fn() {
+            let tid = local_id().x
+            let i1 = group_id().x
+            let i2 = group_id().y
+            let i3 = group_id().z
+            let s_base = i1 * self.s_s1 + i2 * self.s_s2 + i3 * self.s_s3
+            let d_base = i1 * self.d_s1 + i2 * self.d_s2 + i3 * self.d_s3
+            var i = tid
+            while i < self.sort_n {
+                if i < self.ne0 {
+                    self.s_val[i] = self.src[s_base + i]
+                    self.s_idx[i] = i
+                } else {
+                    self.s_val[i] = 0.0
+                    self.s_idx[i] = u32(2147483647)
+                }
+                i += 256
+            }
+            workgroup_barrier()
+            var k_sz = u32(2)
+            while k_sz <= self.sort_n {
+                var j = k_sz >> 1
+                while j > 0 {
+                    var p = tid
+                    while p < self.sort_n {
+                        let partner = p ^ j
+                        if partner > p {
+                            let va = self.s_val[p]
+                            let vb = self.s_val[partner]
+                            let ia = self.s_idx[p]
+                            let ib = self.s_idx[partner]
+                            let a_pad = ia >= self.ne0
+                            let b_pad = ib >= self.ne0
+                            var a_before_b = false
+                            if a_pad && b_pad {
+                                a_before_b = ia < ib
+                            } else if a_pad {
+                                a_before_b = false
+                            } else if b_pad {
+                                a_before_b = true
+                            } else if self.order == 0 {
+                                a_before_b = (va < vb) || (va == vb && ia < ib)
+                            } else {
+                                a_before_b = (va > vb) || (va == vb && ia < ib)
+                            }
+                            let dir_asc = (p & k_sz) == 0
+                            let swap = (dir_asc && !a_before_b) || (!dir_asc && a_before_b)
+                            if swap {
+                                self.s_val[p] = vb
+                                self.s_val[partner] = va
+                                self.s_idx[p] = ib
+                                self.s_idx[partner] = ia
+                            }
+                        }
+                        p += 256
+                    }
+                    workgroup_barrier()
+                    j = j >> 1
+                }
+                k_sz = k_sz << 1
+            }
+            i = tid
+            while i < self.ne0 {
+                self.dst[d_base + i] = i32(self.s_idx[i])
+                i += 256
+            }
+        }
+    }
+
+    moe_topk_f32: {
+        workgroup_size: 256
+        src: shader.buffer(f32)
+        dst: shader.buffer_rw(i32)
+        ne0: shader.uniform(u32)
+        top_k: shader.uniform(u32)
+        s_s1: shader.uniform(u32)
+        s_s2: shader.uniform(u32)
+        s_s3: shader.uniform(u32)
+        d_s1: shader.uniform(u32)
+        d_s2: shader.uniform(u32)
+        d_s3: shader.uniform(u32)
+        s_v: shader.workgroup(f32, 256)
+        s_i: shader.workgroup(u32, 256)
+        s_top_i: shader.workgroup(u32, 64)
+        main: fn() {
+            let tid = local_id().x
+            let i1 = group_id().x
+            let i2 = group_id().y
+            let i3 = group_id().z
+            let s_base = i1 * self.s_s1 + i2 * self.s_s2 + i3 * self.s_s3
+            let d_base = i1 * self.d_s1 + i2 * self.d_s2 + i3 * self.d_s3
+            let invalid = u32(4294967295)
+            var pick = u32(0)
+            while pick < self.top_k {
+                var best_v = 0.0
+                var best_i = invalid
+                var idx = tid
+                while idx < self.ne0 {
+                    var taken = false
+                    var prev = u32(0)
+                    while prev < pick {
+                        if self.s_top_i[prev] == idx {
+                            taken = true
+                        }
+                        prev += 1
+                    }
+                    if !taken {
+                        let v = self.src[s_base + idx]
+                        if best_i == invalid || v > best_v || (v == best_v && idx < best_i) {
+                            best_v = v
+                            best_i = idx
+                        }
+                    }
+                    idx += 256
+                }
+                self.s_v[tid] = best_v
+                self.s_i[tid] = best_i
+                workgroup_barrier()
+                var stride = u32(128)
+                while stride > 0 {
+                    if tid < stride {
+                        let ia = self.s_i[tid]
+                        let ib = self.s_i[tid + stride]
+                        let va = self.s_v[tid]
+                        let vb = self.s_v[tid + stride]
+                        if ib != invalid && (ia == invalid || vb > va || (vb == va && ib < ia)) {
+                            self.s_v[tid] = vb
+                            self.s_i[tid] = ib
+                        }
+                    }
+                    workgroup_barrier()
+                    stride = stride >> 1
+                }
+                if tid == 0 {
+                    self.s_top_i[pick] = self.s_i[0]
+                }
+                workgroup_barrier()
+                pick += 1
+            }
+            if tid < self.top_k {
+                self.dst[d_base + tid] = i32(self.s_top_i[tid])
+            }
+        }
+    }
+
+    moe_sum_rows_f32: {
+        workgroup_size: 256
+        src: shader.buffer(f32)
+        dst: shader.buffer_rw(f32)
+        ne0: shader.uniform(u32)
+        s_s0: shader.uniform(u32)
+        s_s1: shader.uniform(u32)
+        s_s2: shader.uniform(u32)
+        s_s3: shader.uniform(u32)
+        d_s1: shader.uniform(u32)
+        d_s2: shader.uniform(u32)
+        d_s3: shader.uniform(u32)
+        partial: shader.workgroup(f32, 256)
+        main: fn() {
+            let tid = local_id().x
+            let i1 = group_id().x
+            let i2 = group_id().y
+            let i3 = group_id().z
+            let s_base = i1 * self.s_s1 + i2 * self.s_s2 + i3 * self.s_s3
+            var sum = 0.0
+            var i0 = tid
+            while i0 < self.ne0 {
+                sum += self.src[s_base + i0 * self.s_s0]
+                i0 += 256
+            }
+            self.partial[tid] = sum
+            workgroup_barrier()
+            var stride = u32(128)
+            while stride > 0 {
+                if tid < stride {
+                    self.partial[tid] = self.partial[tid] + self.partial[tid + stride]
+                }
+                workgroup_barrier()
+                stride = stride >> 1
+            }
+            if tid == 0 {
+                self.dst[i1 * self.d_s1 + i2 * self.d_s2 + i3 * self.d_s3] = self.partial[0]
+            }
+        }
+    }
+
+    moe_clamp_f32: {
+        workgroup_size: 256
+        src: shader.buffer(f32)
+        dst: shader.buffer_rw(f32)
+        ne0: shader.uniform(u32)
+        ne1: shader.uniform(u32)
+        ne2: shader.uniform(u32)
+        total: shader.uniform(u32)
+        groups_x: shader.uniform(u32)
+        min_v: shader.uniform(f32)
+        max_v: shader.uniform(f32)
+        s_s0: shader.uniform(u32)
+        s_s1: shader.uniform(u32)
+        s_s2: shader.uniform(u32)
+        s_s3: shader.uniform(u32)
+        d_s0: shader.uniform(u32)
+        d_s1: shader.uniform(u32)
+        d_s2: shader.uniform(u32)
+        d_s3: shader.uniform(u32)
+        main: fn() {
+            let g = group_id()
+            let idx = (g.y * self.groups_x + g.x) * self.workgroup_size + local_id().x
+            if idx < self.total {
+                let i0 = idx % self.ne0
+                let r1 = idx / self.ne0
+                let i1 = r1 % self.ne1
+                let r2 = r1 / self.ne1
+                let i2 = r2 % self.ne2
+                let i3 = r2 / self.ne2
+                let v = self.src[i0 * self.s_s0 + i1 * self.s_s1 + i2 * self.s_s2 + i3 * self.s_s3]
+                self.dst[i0 * self.d_s0 + i1 * self.d_s1 + i2 * self.d_s2 + i3 * self.d_s3] = min(max(v, self.min_v), self.max_v)
+            }
+        }
+    }
+
+    moe_scale_f32: {
+        workgroup_size: 256
+        src: shader.buffer(f32)
+        dst: shader.buffer_rw(f32)
+        ne0: shader.uniform(u32)
+        ne1: shader.uniform(u32)
+        ne2: shader.uniform(u32)
+        total: shader.uniform(u32)
+        groups_x: shader.uniform(u32)
+        scale_v: shader.uniform(f32)
+        s_s0: shader.uniform(u32)
+        s_s1: shader.uniform(u32)
+        s_s2: shader.uniform(u32)
+        s_s3: shader.uniform(u32)
+        d_s0: shader.uniform(u32)
+        d_s1: shader.uniform(u32)
+        d_s2: shader.uniform(u32)
+        d_s3: shader.uniform(u32)
+        main: fn() {
+            let g = group_id()
+            let idx = (g.y * self.groups_x + g.x) * self.workgroup_size + local_id().x
+            if idx < self.total {
+                let i0 = idx % self.ne0
+                let r1 = idx / self.ne0
+                let i1 = r1 % self.ne1
+                let r2 = r1 / self.ne1
+                let i2 = r2 % self.ne2
+                let i3 = r2 / self.ne2
+                let v = self.src[i0 * self.s_s0 + i1 * self.s_s1 + i2 * self.s_s2 + i3 * self.s_s3]
+                self.dst[i0 * self.d_s0 + i1 * self.d_s1 + i2 * self.d_s2 + i3 * self.d_s3] = v * self.scale_v
+            }
+        }
+    }
+
+    moe_repeat_f32: {
+        workgroup_size: 256
+        src: shader.buffer(f32)
+        dst: shader.buffer_rw(f32)
+        ne0: shader.uniform(u32)
+        ne1: shader.uniform(u32)
+        ne2: shader.uniform(u32)
+        total: shader.uniform(u32)
+        groups_x: shader.uniform(u32)
+        s_ne0: shader.uniform(u32)
+        s_ne1: shader.uniform(u32)
+        s_ne2: shader.uniform(u32)
+        s_ne3: shader.uniform(u32)
+        s_s0: shader.uniform(u32)
+        s_s1: shader.uniform(u32)
+        s_s2: shader.uniform(u32)
+        s_s3: shader.uniform(u32)
+        d_s0: shader.uniform(u32)
+        d_s1: shader.uniform(u32)
+        d_s2: shader.uniform(u32)
+        d_s3: shader.uniform(u32)
+        main: fn() {
+            let g = group_id()
+            let idx = (g.y * self.groups_x + g.x) * self.workgroup_size + local_id().x
+            if idx < self.total {
+                let i0 = idx % self.ne0
+                let r1 = idx / self.ne0
+                let i1 = r1 % self.ne1
+                let r2 = r1 / self.ne1
+                let i2 = r2 % self.ne2
+                let i3 = r2 / self.ne2
+                let v = self.src[(i0 % self.s_ne0) * self.s_s0 + (i1 % self.s_ne1) * self.s_s1 + (i2 % self.s_ne2) * self.s_s2 + (i3 % self.s_ne3) * self.s_s3]
+                self.dst[i0 * self.d_s0 + i1 * self.d_s1 + i2 * self.d_s2 + i3 * self.d_s3] = v
+            }
+        }
+    }
+
+    moe_get_rows_f32_4d: {
+        workgroup_size: 256
+        src: shader.buffer(f32)
+        rows: shader.buffer(i32)
+        dst: shader.buffer_rw(f32)
+        ne0: shader.uniform(u32)
+        r_ne1: shader.uniform(u32)
+        s_ne2: shader.uniform(u32)
+        s_ne3: shader.uniform(u32)
+        s_s1: shader.uniform(u32)
+        s_s2: shader.uniform(u32)
+        s_s3: shader.uniform(u32)
+        r_s0: shader.uniform(u32)
+        r_s1: shader.uniform(u32)
+        r_s2: shader.uniform(u32)
+        d_s1: shader.uniform(u32)
+        d_s2: shader.uniform(u32)
+        d_s3: shader.uniform(u32)
+        main: fn() {
+            let i0 = global_id().x
+            let i1 = group_id().y
+            let z = group_id().z
+            let i2 = z % self.r_ne1
+            let i3 = z / self.r_ne1
+            if i0 < self.ne0 {
+                let row = u32(self.rows[i1 * self.r_s0 + i2 * self.r_s1 + i3 * self.r_s2])
+                let si2 = i2 % self.s_ne2
+                let si3 = i3 % self.s_ne3
+                self.dst[i0 + i1 * self.d_s1 + i2 * self.d_s2 + i3 * self.d_s3] =
+                    self.src[i0 + row * self.s_s1 + si2 * self.s_s2 + si3 * self.s_s3]
+            }
+        }
+    }
+
+    moe_glu_strided: {
+        workgroup_size: 256
+        a: shader.buffer(f32)
+        b: shader.buffer(f32)
+        dst: shader.buffer_rw(f32)
+        op: shader.uniform(u32)
+        ne0: shader.uniform(u32)
+        ne2: shader.uniform(u32)
+        a_s0: shader.uniform(u32)
+        a_s1: shader.uniform(u32)
+        a_s2: shader.uniform(u32)
+        a_s3: shader.uniform(u32)
+        b_s0: shader.uniform(u32)
+        b_s1: shader.uniform(u32)
+        b_s2: shader.uniform(u32)
+        b_s3: shader.uniform(u32)
+        d_s0: shader.uniform(u32)
+        d_s1: shader.uniform(u32)
+        d_s2: shader.uniform(u32)
+        d_s3: shader.uniform(u32)
+        main: fn() {
+            let i0 = global_id().x
+            let i1 = group_id().y
+            let z = group_id().z
+            let i2 = z % self.ne2
+            let i3 = z / self.ne2
+            if i0 < self.ne0 {
+                let x = self.a[i0 * self.a_s0 + i1 * self.a_s1 + i2 * self.a_s2 + i3 * self.a_s3]
+                let y = self.b[i0 * self.b_s0 + i1 * self.b_s1 + i2 * self.b_s2 + i3 * self.b_s3]
+                var act = x / (1.0 + exp(-x))
+                if self.op == 0 {
+                    act = max(x, 0.0)
+                } else if self.op == 1 {
+                    act = 0.5 * x * (1.0 + tanh(0.7978845608 * (x + 0.044715 * x * x * x)))
+                } else if self.op == 4 {
+                    act = 0.5 * x * (1.0 + erf(x * 0.7071067811865476))
+                } else if self.op == 5 {
+                    act = x / (1.0 + exp(-1.702 * x))
+                }
+                self.dst[i0 * self.d_s0 + i1 * self.d_s1 + i2 * self.d_s2 + i3 * self.d_s3] = act * y
+            }
+        }
+    }
+
+    mul_mat_id_q4k: mul_mat_id_base{ unit_bytes: 144 blk_elems: 256 value_at: deq_q4k.value_at }
+    mul_mat_id_q5k: mul_mat_id_base{ unit_bytes: 176 blk_elems: 256 value_at: deq_q5k.value_at }
+    mul_mat_id_q6k: mul_mat_id_base{ unit_bytes: 224 blk_elems: 256 value_at: deq_q6k.value_at }
+    mul_mat_id_q80: mul_mat_id_base{ unit_bytes: 272 blk_elems: 256 value_at: deq_q80.value_at }
+    mul_mat_id_q80_raw: mul_mat_id_base{ unit_bytes: 34 blk_elems: 32 value_at: deq_q80_raw.value_at }
+    mul_mat_id_q3k: mul_mat_id_base{ unit_bytes: 110 blk_elems: 256 value_at: deq_q3k.value_at }
+    mul_mat_id_iq4xs: mul_mat_id_base{ unit_bytes: 136 blk_elems: 256 value_at: deq_iq4xs.value_at }
+    mul_mat_id_iq4nl: mul_mat_id_base{ unit_bytes: 18 blk_elems: 32 value_at: deq_iq4nl.value_at }
+    mul_mat_id_iq3s: mul_mat_id_base{ unit_bytes: 110 blk_elems: 256 grid: shader.buffer(u32) value_at: deq_iq3s.value_at }
+    mul_mat_id_f8_e4m3: mul_mat_id_base{ unit_bytes: 1 blk_elems: 1 value_at: deq_f8e4m3.value_at }
+    mul_mat_id_bf16: mul_mat_id_base{ unit_bytes: 2 blk_elems: 1 value_at: deq_bf16.value_at }
+    mul_mat_id_f16: mul_mat_id_base{ unit_bytes: 2 blk_elems: 1 value_at: deq_f16.value_at }
+    mul_mat_id_f32: mul_mat_id_base{ unit_bytes: 4 blk_elems: 1 value_at: deq_f32.value_at }
+
+    mul_mat_deq_q3k: mul_mat_deq_base{ unit_bytes: 110 blk_elems: 256 value_at: deq_q3k.value_at }
+    mul_mat_deq_iq4xs: mul_mat_deq_base{ unit_bytes: 136 blk_elems: 256 value_at: deq_iq4xs.value_at }
+    mul_mat_deq_iq4nl: mul_mat_deq_base{ unit_bytes: 18 blk_elems: 32 value_at: deq_iq4nl.value_at }
+    mul_mat_deq_iq3s: mul_mat_deq_base{ unit_bytes: 110 blk_elems: 256 grid: shader.buffer(u32) value_at: deq_iq3s.value_at }
+    mul_mat_deq_f8_e4m3: mul_mat_deq_base{ unit_bytes: 1 blk_elems: 1 value_at: deq_f8e4m3.value_at }
+    mul_mat_deq_bf16: mul_mat_deq_base{ unit_bytes: 2 blk_elems: 1 value_at: deq_bf16.value_at }
 
 }

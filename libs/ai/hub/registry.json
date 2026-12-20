@@ -1217,6 +1217,435 @@
    ]
   },
   {
+   "id": "qwen4-35b-a3b-q8",
+   "domain": "text",
+   "backend": "llm",
+   "host_load": "maps",
+   "available": true,
+   "gated": false,
+   "license": {
+    "name": "Apache License 2.0",
+    "url": "https://huggingface.co/Qwen/Qwen4-35B-A3B",
+    "summary": "Qwen4-35B-A3B (and the Unsloth GGUF used here) is Apache-2.0. Permissive use, including commercial, subject to Apache-2.0 conditions.",
+    "restriction": "none"
+   },
+   "vram_gb": 56.0,
+   "min_vram_gb": 60.0,
+   "note": "Qwen4-35B-A3B Q8_0 tier for 96 GB-class discrete GPUs and high-memory unified-memory workstations. Sparse MoE (35B total / 3B active, 256+1 experts) + 2B MTP speculative head with 1M context (Gated DeltaNet + Qwen Sparse Attention) and configurable reasoning_effort (off|low|high|xhigh). The 20.5B Per-Layer Embedding (PLE) table stays zero-copy host-RAM mmap'd (HostMmap, ~21 GB host DDR5 recommended) so GPU VRAM holds active trunk weights (~39 GB) plus multi-slot KV/DeltaNet headroom (~56 GB working budget). Optional mmproj tower is fetched on demand for inline chat images. Apache-2.0.",
+   "files": [
+    {
+     "role": "llm-gguf",
+     "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+     "path": "Qwen4-35B-A3B-Q8_0.gguf",
+     "cache_as": "llm/Qwen4-35B-A3B-Q8_0.gguf"
+    },
+    {
+     "role": "mmproj",
+     "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+     "path": "mmproj-F16.gguf",
+     "cache_as": "llm/Qwen4-35B-A3B-mmproj-F16.gguf",
+     "optional": true,
+     "on_demand": true
+    }
+   ]
+  },
+  {
+   "id": "qwen4-35b-a3b-fp8",
+   "domain": "text",
+   "backend": "llm",
+   "host_load": "maps",
+   "available": true,
+   "gated": false,
+   "license": {
+    "name": "Apache License 2.0",
+    "url": "https://huggingface.co/Qwen/Qwen4-35B-A3B",
+    "summary": "Qwen4-35B-A3B (and the Unsloth GGUF used here) is Apache-2.0. Permissive use, including commercial, subject to Apache-2.0 conditions.",
+    "restriction": "none"
+   },
+   "vram_gb": 52.0,
+   "min_vram_gb": 60.0,
+   "note": "Qwen4-35B-A3B FP8 tier for 96 GB-class discrete GPUs and high-memory unified-memory workstations. Same 35B MoE (3B active) + 2B MTP + 1M context + configurable reasoning_effort (off|low|high|xhigh) as qwen4-35b-a3b-q8 using FP8 (F8_E4M3) weights. The 20.5B PLE n-gram table stays host-RAM mmap'd (HostMmap) to reserve VRAM for concurrent decode slots. Optional mmproj tower is fetched on demand for inline chat images. Apache-2.0.",
+   "files": [
+    {
+     "role": "llm-gguf",
+     "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+     "path": "Qwen4-35B-A3B-FP8.gguf",
+     "cache_as": "llm/Qwen4-35B-A3B-FP8.gguf"
+    },
+    {
+     "role": "mmproj",
+     "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+     "path": "mmproj-F16.gguf",
+     "cache_as": "llm/Qwen4-35B-A3B-mmproj-F16.gguf",
+     "optional": true,
+     "on_demand": true
+    }
+   ]
+  },
+  {
+   "id": "qwen4-35b-a3b-q4",
+   "domain": "text",
+   "backend": "llm",
+   "host_load": "maps",
+   "available": true,
+   "gated": false,
+   "license": {
+    "name": "Apache License 2.0",
+    "url": "https://huggingface.co/Qwen/Qwen4-35B-A3B",
+    "summary": "Qwen4-35B-A3B (and the Unsloth GGUF used here) is Apache-2.0. Permissive use, including commercial, subject to Apache-2.0 conditions.",
+    "restriction": "none"
+   },
+   "vram_gb": 26.0,
+   "min_vram_gb": 28.0,
+   "note": "Qwen4-35B-A3B Q4_K_M tier for 32 GB-class discrete GPUs and unified-memory workstations. Active trunk + 2B MTP (~21.5 GB) fits comfortably in 32 GB VRAM with multi-slot KV/DeltaNet headroom while the 20.5B PLE table stays host-RAM mmap'd (HostMmap, ~13 GB host RAM). Supports 1M context and configurable reasoning_effort (off|low|high|xhigh). Rejects 24 GB discrete GPUs (use qwen4-35b-a3b-iq4xs there). Apache-2.0.",
+   "files": [
+    {
+     "role": "llm-gguf",
+     "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+     "path": "Qwen4-35B-A3B-Q4_K_M.gguf",
+     "cache_as": "llm/Qwen4-35B-A3B-Q4_K_M.gguf"
+    },
+    {
+     "role": "mmproj",
+     "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+     "path": "mmproj-F16.gguf",
+     "cache_as": "llm/Qwen4-35B-A3B-mmproj-F16.gguf",
+     "optional": true,
+     "on_demand": true
+    }
+   ]
+  },
+  {
+   "id": "qwen4-35b-a3b-iq4xs",
+   "domain": "text",
+   "backend": "llm",
+   "host_load": "maps",
+   "available": true,
+   "gated": false,
+   "license": {
+    "name": "Apache License 2.0",
+    "url": "https://huggingface.co/Qwen/Qwen4-35B-A3B",
+    "summary": "Qwen4-35B-A3B (and the Unsloth GGUF used here) is Apache-2.0. Permissive use, including commercial, subject to Apache-2.0 conditions.",
+    "restriction": "none"
+   },
+   "vram_gb": 20.0,
+   "min_vram_gb": 22.0,
+   "note": "Qwen4-35B-A3B IQ4_XS tier for 24 GB-class discrete GPUs and unified-memory workstations. Active trunk (~18.5 GB without MTP) fits in 24 GB VRAM with room for 2x 64K KV/DeltaNet slots when the 20.5B PLE table stays host-RAM mmap'd (HostMmap, ~12 GB host RAM). Shares its language GGUF and mmproj tower with qwen4-35b-a3b-vision. Supports configurable reasoning_effort (off|low|high|xhigh). Apache-2.0.",
+   "files": [
+    {
+     "role": "llm-gguf",
+     "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+     "path": "Qwen4-35B-A3B-IQ4_XS.gguf",
+     "cache_as": "llm/Qwen4-35B-A3B-IQ4_XS.gguf"
+    },
+    {
+     "role": "mmproj",
+     "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+     "path": "mmproj-F16.gguf",
+     "cache_as": "llm/Qwen4-35B-A3B-mmproj-F16.gguf",
+     "optional": true,
+     "on_demand": true
+    }
+   ]
+  },
+  {
+   "id": "deepseek-v4.1-flash-ud-iq2m",
+   "domain": "text",
+   "backend": "llm",
+   "host_load": "maps",
+   "available": true,
+   "gated": false,
+   "license": {
+    "name": "DeepSeek-V4.1-Flash model terms",
+    "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash",
+    "summary": "Review the upstream model terms and the terms of the supplied GGUF conversion before use or redistribution.",
+    "restriction": "restricted"
+   },
+   "vram_gb": 195.2,
+   "note": "DeepSeek-V4.1-Flash UD-IQ2_M for CED pipeline execution. The estimate covers the distributed backbone. Engram tables stay mapped on their host stages. Supply both local GGUF shards.",
+   "files": [
+    {
+     "role": "llm-gguf",
+     "repo": "",
+     "path": "",
+     "cache_as": "llm/DeepSeek-V4.1-Flash-UD-IQ2_M-00001-of-00002.gguf",
+     "local": true
+    },
+    {
+     "role": "llm-gguf-2",
+     "repo": "",
+     "path": "",
+     "cache_as": "llm/DeepSeek-V4.1-Flash-UD-IQ2_M-00002-of-00002.gguf",
+     "local": true
+    }
+   ]
+  },
+  {
+   "id": "deepseek-v4.1-flash-iq3xxs",
+   "domain": "text",
+   "backend": "llm",
+   "host_load": "maps",
+   "available": true,
+   "gated": false,
+   "license": {
+    "name": "DeepSeek-V4.1-Flash model terms",
+    "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash",
+    "summary": "Review the upstream model terms and the terms of the supplied GGUF conversion before use or redistribution.",
+    "restriction": "restricted"
+   },
+   "vram_gb": 215.6,
+   "note": "DeepSeek-V4.1-Flash IQ3_XXS for CED pipeline execution. The estimate covers the distributed backbone. Engram tables stay mapped on their host stages. Supply both local GGUF shards.",
+   "files": [
+    {
+     "role": "llm-gguf",
+     "repo": "",
+     "path": "",
+     "cache_as": "llm/DeepSeek-V4.1-Flash-IQ3_XXS-00001-of-00002.gguf",
+     "local": true
+    },
+    {
+     "role": "llm-gguf-2",
+     "repo": "",
+     "path": "",
+     "cache_as": "llm/DeepSeek-V4.1-Flash-IQ3_XXS-00002-of-00002.gguf",
+     "local": true
+    }
+   ]
+  },
+  {
+   "id": "nemochonk-nano-mxfp4",
+   "domain": "text",
+   "backend": "llm",
+   "host_load": "maps",
+   "available": true,
+   "gated": false,
+   "license": {
+    "name": "Mistral 5 Ecosystem Open-Weight License",
+    "url": "https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/main/LICENSE.md",
+    "summary": "Attribution to Mistral (2026) is required. Model-as-a-Service operators and organizations with over $1 billion in annual revenue need a separate commercial agreement, with an exception for temporary internal testing and evaluation. Review the license before deployment.",
+    "restriction": "community"
+   },
+   "vram_gb": 54.0,
+   "min_vram_gb": 60.0,
+   "note": "NemoChonk Nano 95B A7B Preview MXFP4 text model with a 1M-token context limit. Available context depends on memory reserved for the recurrent state and attention cache.",
+   "files": [
+    {
+     "role": "llm-gguf",
+     "repo": "ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+     "revision": "f3fb9c7ea5b4f026692ac12c81666e7692a6ed2b",
+     "path": "NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf",
+     "cache_as": "llm/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf",
+     "size": 53382640032,
+     "sha256": "ddd9c24d20d8d7b0d7c0a0f20a57f547eb09296ad45817645e0c3a2baa1d6347"
+    }
+   ]
+  },
+  {
+   "id": "nemochonk-nano-ud-iq2xxs",
+   "domain": "text",
+   "backend": "llm",
+   "host_load": "maps",
+   "available": true,
+   "gated": false,
+   "license": {
+    "name": "Mistral 5 Ecosystem Open-Weight License",
+    "url": "https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/main/LICENSE.md",
+    "summary": "Attribution to Mistral (2026) is required. Model-as-a-Service operators and organizations with over $1 billion in annual revenue need a separate commercial agreement, with an exception for temporary internal testing and evaluation. Review the license before deployment.",
+    "restriction": "community"
+   },
+   "vram_gb": 28.0,
+   "min_vram_gb": 30.0,
+   "note": "NemoChonk Nano 95B A7B Preview UD-IQ2_XXS text model with a 1M-token context limit. Available context depends on memory reserved for the recurrent state and attention cache.",
+   "files": [
+    {
+     "role": "llm-gguf",
+     "repo": "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+     "revision": "230bd63684ec5070de38c6feecec8ce2767de429",
+     "path": "NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf",
+     "cache_as": "llm/NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf",
+     "size": 26760020512,
+     "sha256": "72a642e0b534291b6af359d08813d31d674d33cd0c5312ee035c0dc081b55839"
+    }
+   ]
+  },
+  {
+   "id": "nemochonk-nano-ud-q4kxl",
+   "domain": "text",
+   "backend": "llm",
+   "host_load": "maps",
+   "available": true,
+   "gated": false,
+   "license": {
+    "name": "Mistral 5 Ecosystem Open-Weight License",
+    "url": "https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/main/LICENSE.md",
+    "summary": "Attribution to Mistral (2026) is required. Model-as-a-Service operators and organizations with over $1 billion in annual revenue need a separate commercial agreement, with an exception for temporary internal testing and evaluation. Review the license before deployment.",
+    "restriction": "community"
+   },
+   "vram_gb": 54.0,
+   "min_vram_gb": 60.0,
+   "note": "NemoChonk Nano 95B A7B Preview UD-Q4_K_XL text model with a 1M-token context limit. Available context depends on memory reserved for the recurrent state and attention cache.",
+   "files": [
+    {
+     "role": "llm-gguf",
+     "repo": "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+     "revision": "230bd63684ec5070de38c6feecec8ce2767de429",
+     "path": "UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf",
+     "cache_as": "llm/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf",
+     "size": 49524185280,
+     "sha256": "acaa1922b5c5ec587179a7781ae1d144a985b7929406e9a21c4d59dc0a594c8d"
+    },
+    {
+     "role": "llm-gguf-2",
+     "repo": "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+     "revision": "230bd63684ec5070de38c6feecec8ce2767de429",
+     "path": "UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00002-of-00002.gguf",
+     "cache_as": "llm/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00002-of-00002.gguf",
+     "size": 3858659584,
+     "sha256": "c874ab8b2eac25887ac94889ef1bf966f91945e35f107f020d1f1b84b94ff5c4"
+    }
+   ]
+  },
+  {
+   "id": "nemochonk-flash-q2k",
+   "domain": "text",
+   "backend": "llm",
+   "host_load": "maps",
+   "available": true,
+   "gated": false,
+   "license": {
+    "name": "Mistral 5 Ecosystem Open-Weight License",
+    "url": "https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview/blob/main/LICENSE.md",
+    "summary": "Attribution to Mistral (2026) is required. Model-as-a-Service operators and organizations with over $1 billion in annual revenue need a separate commercial agreement, with an exception for temporary internal testing and evaluation. Review the license before deployment.",
+    "restriction": "community"
+   },
+   "vram_gb": 185.0,
+   "note": "NemoChonk Flash 422B A24B Preview Q2_K text model with a 1M-token context limit. Pipeline placement requires room for each stage's weights and caches.",
+   "files": [
+    {
+     "role": "llm-gguf",
+     "repo": "ggml-org/NemoChonk-Flash-422B-A24B-Preview-GGUF",
+     "revision": "0ae3ff0111b4c61970dbc979d863cb626a465179",
+     "path": "NemoChonk-Flash-422B-A24B-Preview-Q2_K-00001-of-00003.gguf",
+     "cache_as": "llm/NemoChonk-Flash-422B-A24B-Preview-Q2_K-00001-of-00003.gguf",
+     "size": 80524656384,
+     "sha256": "5dbf8a2bd69c76e66c10c4ef4713d6e5aea3de5aefd300ba8e0fbed161f8b51f"
+    },
+    {
+     "role": "llm-gguf-2",
+     "repo": "ggml-org/NemoChonk-Flash-422B-A24B-Preview-GGUF",
+     "revision": "0ae3ff0111b4c61970dbc979d863cb626a465179",
+     "path": "NemoChonk-Flash-422B-A24B-Preview-Q2_K-00002-of-00003.gguf",
+     "cache_as": "llm/NemoChonk-Flash-422B-A24B-Preview-Q2_K-00002-of-00003.gguf",
+     "size": 79360428800,
+     "sha256": "449483bdc904891abcd1753f243c6c767764fd66445abcbae4b9383fd8983022"
+    },
+    {
+     "role": "llm-gguf-3",
+     "repo": "ggml-org/NemoChonk-Flash-422B-A24B-Preview-GGUF",
+     "revision": "0ae3ff0111b4c61970dbc979d863cb626a465179",
+     "path": "NemoChonk-Flash-422B-A24B-Preview-Q2_K-00003-of-00003.gguf",
+     "cache_as": "llm/NemoChonk-Flash-422B-A24B-Preview-Q2_K-00003-of-00003.gguf",
+     "size": 32237982304,
+     "sha256": "1db5c5ee083e4f97c24599c4f020ee9968fbbb75cba424b4261341b18bf552f7"
+    }
+   ]
+  },
+  {
+   "id": "nemochonk-flash-mxfp4",
+   "domain": "text",
+   "backend": "llm",
+   "host_load": "maps",
+   "available": true,
+   "gated": false,
+   "license": {
+    "name": "Mistral 5 Ecosystem Open-Weight License",
+    "url": "https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview/blob/main/LICENSE.md",
+    "summary": "Attribution to Mistral (2026) is required. Model-as-a-Service operators and organizations with over $1 billion in annual revenue need a separate commercial agreement, with an exception for temporary internal testing and evaluation. Review the license before deployment.",
+    "restriction": "community"
+   },
+   "vram_gb": 222.0,
+   "note": "NemoChonk Flash 422B A24B Preview MXFP4 text model with a 1M-token context limit. Pipeline placement requires room for each stage's weights and caches.",
+   "files": [
+    {
+     "role": "llm-gguf",
+     "repo": "ggml-org/NemoChonk-Flash-422B-A24B-Preview-GGUF",
+     "revision": "0ae3ff0111b4c61970dbc979d863cb626a465179",
+     "path": "NemoChonk-Flash-422B-A24B-Preview-MXFP4-00001-of-00003.gguf",
+     "cache_as": "llm/NemoChonk-Flash-422B-A24B-Preview-MXFP4-00001-of-00003.gguf",
+     "size": 98845376256,
+     "sha256": "b99aee8b758e19103b687a1f8404d747ce7c7a60214745b8b0235cc3b8cbc4e9"
+    },
+    {
+     "role": "llm-gguf-2",
+     "repo": "ggml-org/NemoChonk-Flash-422B-A24B-Preview-GGUF",
+     "revision": "0ae3ff0111b4c61970dbc979d863cb626a465179",
+     "path": "NemoChonk-Flash-422B-A24B-Preview-MXFP4-00002-of-00003.gguf",
+     "cache_as": "llm/NemoChonk-Flash-422B-A24B-Preview-MXFP4-00002-of-00003.gguf",
+     "size": 98826193664,
+     "sha256": "7e22b353c5f738161ba0a637bef88ecda761139e3ab076f176ceeb63828cbed6"
+    },
+    {
+     "role": "llm-gguf-3",
+     "repo": "ggml-org/NemoChonk-Flash-422B-A24B-Preview-GGUF",
+     "revision": "0ae3ff0111b4c61970dbc979d863cb626a465179",
+     "path": "NemoChonk-Flash-422B-A24B-Preview-MXFP4-00003-of-00003.gguf",
+     "cache_as": "llm/NemoChonk-Flash-422B-A24B-Preview-MXFP4-00003-of-00003.gguf",
+     "size": 35673117280,
+     "sha256": "b26ae2e422fd06e88257489a2d2ae50cda6ad30cd44469837f7098b9dd18e8b8"
+    }
+   ]
+  },
+  {
+   "id": "minimax-m3-iq4xs",
+   "domain": "text",
+   "backend": "llm",
+   "host_load": "maps",
+   "available": true,
+   "gated": false,
+   "license": {
+    "name": "MiniMax Community License",
+    "url": "https://huggingface.co/MiniMaxAI/MiniMax-M3",
+    "summary": "MiniMax-M3 community license. Local generation is the intended use of this OSS stack. Review MiniMax's acceptable-use and any commercial-authorization terms on the model card before shipping a product on these weights.",
+    "restriction": "community"
+   },
+   "vram_gb": 213.0,
+   "min_vram_gb": 220.0,
+   "note": "MiniMax-M3 IQ4_XS frontier sparse MoE tier (~428B total / ~23B active, 60 layers, MiniMax Sparse Attention, 1M context, DSpark MTP) for 248 GB multi-GPU pipeline-parallel clusters or 256 GB unified-memory workstations. Weights (~213 GB) stay fully resident in device/unified memory with zero host-RAM spill. Multi-shard GGUF entry point (shard 00001-of-00005). Community license.",
+   "files": [
+    {
+     "role": "llm-gguf",
+     "repo": "unsloth/MiniMax-M3-GGUF",
+     "path": "IQ4_XS/MiniMax-M3-IQ4_XS-00001-of-00005.gguf",
+     "cache_as": "llm/MiniMax-M3-IQ4_XS-00001-of-00005.gguf"
+    }
+   ]
+  },
+  {
+   "id": "minimax-m3-iq3s",
+   "domain": "text",
+   "backend": "llm",
+   "host_load": "maps",
+   "available": true,
+   "gated": false,
+   "license": {
+    "name": "MiniMax Community License",
+    "url": "https://huggingface.co/MiniMaxAI/MiniMax-M3",
+    "summary": "MiniMax-M3 community license. Local generation is the intended use of this OSS stack. Review MiniMax's acceptable-use and any commercial-authorization terms on the model card before shipping a product on these weights.",
+    "restriction": "community"
+   },
+   "vram_gb": 164.0,
+   "min_vram_gb": 180.0,
+   "note": "MiniMax-M3 IQ3_S frontier sparse MoE tier (~428B total / ~23B active, 60 layers, MiniMax Sparse Attention, 1M context, DSpark MTP) for 200 GB multi-GPU pipeline-parallel clusters or high-memory unified workstations. Weights (~164 GB) fit within a 200 GB aggregate VRAM budget with zero host-RAM spill. Multi-shard GGUF entry point (shard 00001-of-00004). Community license.",
+   "files": [
+    {
+     "role": "llm-gguf",
+     "repo": "unsloth/MiniMax-M3-GGUF",
+     "path": "IQ3_S/MiniMax-M3-IQ3_S-00001-of-00004.gguf",
+     "cache_as": "llm/MiniMax-M3-IQ3_S-00001-of-00004.gguf"
+    }
+   ]
+  },
+  {
    "id": "qwen3.5-9b-vision",
    "domain": "vision",
    "backend": "vision",
@@ -1303,7 +1732,7 @@
    },
    "vram_gb": 21.0,
    "min_vram_gb": 22.0,
-   "note": "The vision serving entry the text 'qwen3.8-27b' note anticipated: the SAME language GGUF (identical repo/revision/size/digest, so a box that already holds the text model downloads only the tower) paired with the mmproj vision tower. Image + prompt -> text answer. Sheet tier is chosen at load from free VRAM: a 512 px sheet (1024 patches / 256 image tokens, max_context 4096) where >= 30 GB is free, else a 256 px sheet with max_context 2048 - measured 24.6 GB peak and 21.0 GB peak respectively, which is why vram_gb records the small tier (a 24 GB card must stay admissible) and min_vram_gb the hard floor. Apache-2.0. NOTE: min_vram_gb fails closed on a box whose total VRAM is unknown, which includes every Metal machine - a Mac serves this through a cache-dir registry override that drops the field.",
+   "note": "The vision serving entry the text 'qwen3.8-27b' note anticipated: the SAME language GGUF (identical repo/revision/size/digest, so a box that already holds the text model downloads only the tower) paired with the mmproj vision tower. Image + prompt -> text answer. Sheet tier is chosen at load from free VRAM: a 512 px sheet (1024 patches / 256 image tokens, max_context 4096) where >= 30 GB is free, else a 256 px sheet with max_context 2048 - measured 24.6 GB peak and 21.0 GB peak respectively, which is why vram_gb records the small tier (a 24 GB card must stay admissible) and min_vram_gb the hard floor on discrete GPUs (unified-memory Metal hosts are admitted directly). Apache-2.0.",
    "files": [
     {
      "role": "llm-gguf",
@@ -1322,6 +1751,37 @@
      "cache_as": "llm/Qwen3.8-27B-mmproj-F16.gguf",
      "size": 927607488,
      "sha256": "cbb841a9ee0636b2ec172f5bb8df2ea8dfeb01e90fe7c6126581d662a0b4e43e"
+    }
+   ]
+  },
+  {
+   "id": "qwen4-35b-a3b-vision",
+   "domain": "vision",
+   "backend": "vision",
+   "host_load": "maps",
+   "available": true,
+   "gated": false,
+   "license": {
+    "name": "Apache License 2.0",
+    "url": "https://huggingface.co/Qwen/Qwen4-35B-A3B",
+    "summary": "Qwen4-35B-A3B (and the Unsloth GGUF used here) is Apache-2.0. Permissive use, including commercial, subject to Apache-2.0 conditions.",
+    "restriction": "none"
+   },
+   "vram_gb": 21.0,
+   "min_vram_gb": 22.0,
+   "note": "Qwen4-35B-A3B multimodal vision serving entry: shares the exact IQ4_XS language GGUF with qwen4-35b-a3b-iq4xs and the shared F16 mmproj tower (identical repo/path/cache_as, so a node that already holds the text model downloads only the tower). Image/video-frame + prompt -> text answer with 3D M-RoPE support and host-RAM mmap'd PLE table. Admits 24 GB+ discrete GPUs and unified-memory hosts. Apache-2.0.",
+   "files": [
+    {
+     "role": "llm-gguf",
+     "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+     "path": "Qwen4-35B-A3B-IQ4_XS.gguf",
+     "cache_as": "llm/Qwen4-35B-A3B-IQ4_XS.gguf"
+    },
+    {
+     "role": "mmproj",
+     "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+     "path": "mmproj-F16.gguf",
+     "cache_as": "llm/Qwen4-35B-A3B-mmproj-F16.gguf"
     }
    ]
   },
@@ -2870,6 +3330,43 @@
      "cache_as": "upscale/realesrgan-x4plus/RealESRGAN_x4plus.safetensors",
      "size": 66857836,
      "sha256": "37f9a931c215f040aa6d50f711f2cb115f713c46df1d0d6469a8bd7bfe9a60bb"
+    }
+   ]
+  },
+  {
+   "id": "kandinsky-imagesr-2",
+   "domain": "upscale",
+   "backend": "kandinsky-sr",
+   "host_load": "maps",
+   "available": true,
+   "gated": false,
+   "explicit_only": true,
+   "license": {
+    "name": "MIT License",
+    "url": "https://huggingface.co/kandinskylab/Kandinsky-ImageSR-2.0",
+    "summary": "Kandinsky ImageSR 2.0 (Kandinsky Lab): transformer and pipeline MIT. Its autoencoder is FLUX.1-schnell's (Black Forest Labs), Apache-2.0. Permissive use, including commercial, subject to the MIT and Apache-2.0 notice conditions. This stack does not host the weights.",
+    "restriction": "none"
+   },
+   "vram_gb": 12.0,
+   "note": "Kandinsky ImageSR 2.0 enhances a PNG at its original resolution or enlarges it 2x or 4x (default). Choose creativity from 0 to 8 (default 4). Alpha is preserved at 1x and resized with bicubic filtering at 2x or 4x. GPU memory use is estimated.",
+   "files": [
+    {
+     "role": "sr-transformer",
+     "repo": "kandinskylab/Kandinsky-ImageSR-2.0",
+     "path": "transformer/diffusion_pytorch_model.safetensors",
+     "revision": "44f95143faaac940723baba66e82ad01e8f0cba7",
+     "cache_as": "upscale/kandinsky-imagesr-2/transformer.safetensors",
+     "size": 7929931224,
+     "sha256": "ec04f8d456b197bb0281d0ea7bb263f096d4ba3899233fa5c2ff8aceea8796af"
+    },
+    {
+     "role": "sr-vae",
+     "repo": "kandinskylab/Kandinsky-ImageSR-2.0",
+     "path": "vae/diffusion_pytorch_model.safetensors",
+     "revision": "44f95143faaac940723baba66e82ad01e8f0cba7",
+     "cache_as": "upscale/kandinsky-imagesr-2/vae.safetensors",
+     "size": 167666902,
+     "sha256": "f5b59a26851551b67ae1fe58d32e76486e1e812def4696a4bea97f16604d40a3"
     }
    ]
   },

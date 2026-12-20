@@ -79,7 +79,7 @@ impl BeatsWorker {
                             events,
                         } => {
                             let mut hook = |done: usize, total: usize| {
-                                if cancel.is_cancelled() {
+                                if cancel.yield_if_preempted().is_err() {
                                     return Err(DiffusionError::Cancelled);
                                 }
                                 events.send(WorkerEvent::Progress(done, total)).map_err(|_| {

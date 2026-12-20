@@ -1,6 +1,6 @@
 //! The STT session worker: choose an engine once, then serve utterances.
 
-use super::remote::RemotePipe;
+use super::remote::{RemotePipe, RemoteStream};
 use super::{SpeechReach, SttConfig, SttEngine, SttEngineInfo, SttEvent, SttMsg, Transcript};
 use crate::client::RequestPolicy;
 use crate::pipe::PipeId;
@@ -56,9 +56,10 @@ pub(super) fn run(
 
     let mut listening: Option<Listening> = None;
     let mut stream = StreamBuffer::new(config.partial_interval_ms);
+    let mut remote = None;
+    let mut active = generation.load(Ordering::Relaxed);
     let mut last_partial = String::new();
-    // Messages taken off the channel out of order while coalescing fed PCM.
-    let mut backlog: std::collections::VecDeque<SttMsg> = std::collections::VecDeque::new();
+    let mut pending = None;
     loop {
         if let Some(live) = listening.as_mut() {
             let mut ended = false;
@@ -81,17 +82,33 @@ pub(super) fn run(
             }
         }
 
-        let next = match backlog.pop_front() {
+        let next = match pending.take() {
             Some(msg) => Ok(msg),
             None => msg_rx.recv_timeout(Duration::from_millis(20)),
         };
+        let current = generation.load(Ordering::Relaxed);
+        if active != current {
+            active = current;
+            stream.take();
+            last_partial.clear();
+            remote = None;
+        }
+        let cancelled = || active != generation.load(Ordering::Relaxed);
+        let mut partial = |text: String| {
+            if config.partial_results && !cancelled() && !text.is_empty() && text != last_partial {
+                last_partial = text.clone();
+                send(SttEvent::Partial(text));
+            }
+        };
         match next {
             Ok(SttMsg::Transcribe { utterance, generation: mine, samples }) => {
-                if mine != generation.load(Ordering::Relaxed) {
+                if mine != active || cancelled() {
                     continue;
                 }
+                // An interleaved file job can need the very same model. Free
+                // the stream first and keep its PCM for a full-buffer final.
+                remote = None;
                 let started = Instant::now();
-                let cancelled = || mine != generation.load(Ordering::Relaxed);
                 match engine.transcribe(&samples, &config, &cancelled) {
                     _ if cancelled() => {}
                     Ok(transcript) => send(SttEvent::Final { utterance, transcript, secs: started.elapsed().as_secs_f64() }),
@@ -99,43 +116,69 @@ pub(super) fn run(
                 }
             }
             Ok(SttMsg::Feed { generation: mine, samples }) => {
-                if mine != generation.load(Ordering::Relaxed) {
+                if mine != active || samples.is_empty() {
                     continue;
                 }
+                if stream.samples.is_empty() {
+                    remote = engine.open_stream(&config).unwrap_or_else(|why| {
+                        eprintln!("[hub-stt] stream unavailable, using /generate: {why}");
+                        None
+                    });
+                }
                 stream.push(&samples);
-                // Take every chunk already waiting before spending time on a
-                // partial: a worker that falls behind skips ahead, it does not
-                // read the same utterance once per chunk.
-                let mut ended = None;
+                // Coalesce only contiguous PCM in this generation. Never read
+                // past a cancellation, a final, or an unrelated command.
                 while let Ok(next) = msg_rx.try_recv() {
                     match next {
-                        SttMsg::Feed { generation: g, samples } if g == generation.load(Ordering::Relaxed) => stream.push(&samples),
-                        SttMsg::Feed { .. } => {}
-                        SttMsg::EndUtterance { utterance, generation: g } => {
-                            ended = Some((utterance, g));
+                        SttMsg::Feed { generation: g, samples } if g == active => stream.push(&samples),
+                        other => {
+                            pending = Some(other);
                             break;
                         }
-                        other => backlog.push_back(other),
                     }
                 }
-                if let Some((utterance, g)) = ended {
-                    finish_utterance(&mut *engine, &config, &mut stream, utterance, g, &generation, &send);
-                    last_partial.clear();
-                } else if config.partial_results && stream.partial_due() {
-                    let window = stream.partial_window();
-                    if let Ok(transcript) = engine.transcribe(window, &config, &|| mine != generation.load(Ordering::Relaxed)) {
-                        stream.mark_partial();
-                        let text = transcript.text();
-                        if mine == generation.load(Ordering::Relaxed) && text != last_partial && !text.is_empty() {
-                            last_partial = text.clone();
-                            send(SttEvent::Partial(text));
+                if cancelled() {
+                    continue;
+                }
+                if let Some(socket) = remote.as_mut() {
+                    if let Err(why) = socket.push(&stream.samples, false, &cancelled) {
+                        if cancelled() {
+                            continue;
                         }
+                        eprintln!("[hub-stt] stream send failed, using /generate: {why}");
+                        remote = None;
+                    }
+                }
+                if pending.is_none() && remote.is_none() && config.partial_results && stream.partial_due() {
+                    if let Ok(transcript) = engine.transcribe(stream.partial_window(), &config, &cancelled) {
+                        let (confirmed, tentative) = stream.stabilize(&transcript.text());
+                        partial(format!("{confirmed}{tentative}"));
                     }
                 }
             }
             Ok(SttMsg::EndUtterance { utterance, generation: mine }) => {
-                finish_utterance(&mut *engine, &config, &mut stream, utterance, mine, &generation, &send);
+                if mine != active || cancelled() || stream.samples.is_empty() {
+                    continue;
+                }
+                let samples = stream.take();
+                let started = Instant::now();
+                let result = match remote.take() {
+                    Some(socket) => socket.finish(&samples, &cancelled, &mut partial).or_else(|why| {
+                        if cancelled() {
+                            return Err(why);
+                        }
+                        eprintln!("[hub-stt] stream ended early, retrying utterance with /generate: {why}");
+                        engine.transcribe(&samples, &config, &cancelled)
+                    }),
+                    None => engine.transcribe(&samples, &config, &cancelled),
+                };
                 last_partial.clear();
+                match result {
+                    _ if cancelled() => {}
+                    Ok(transcript) => send(SttEvent::Final { utterance, transcript, secs: started.elapsed().as_secs_f64() }),
+                    Err(message) => send(SttEvent::Error { utterance: Some(utterance), message }),
+                }
+                continue;
             }
             Ok(SttMsg::Listen) => {
                 if listening.is_some() {
@@ -158,29 +201,23 @@ pub(super) fn run(
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
-    }
-}
-
-/// Recognise what was fed and send it as the utterance's `Final`.
-fn finish_utterance(
-    engine: &mut dyn Engine,
-    config: &SttConfig,
-    stream: &mut StreamBuffer,
-    utterance: u64,
-    mine: u64,
-    generation: &AtomicU64,
-    send: &dyn Fn(SttEvent),
-) {
-    let samples = stream.take();
-    if mine != generation.load(Ordering::Relaxed) || samples.is_empty() {
-        return;
-    }
-    let started = Instant::now();
-    let cancelled = || mine != generation.load(Ordering::Relaxed);
-    match engine.transcribe(&samples, config, &cancelled) {
-        _ if cancelled() => {}
-        Ok(transcript) => send(SttEvent::Final { utterance, transcript, secs: started.elapsed().as_secs_f64() }),
-        Err(message) => send(SttEvent::Error { utterance: Some(utterance), message }),
+        // Replies can arrive while the microphone is quiet. Do not wait
+        // for the next chunk before publishing them.
+        if pending.is_none() && !cancelled() {
+            if let Some(socket) = remote.as_mut() {
+                match socket.receive(&mut partial) {
+                    Ok(None) => {}
+                    Ok(Some(_)) => {
+                        eprintln!("[hub-stt] premature final, using /generate");
+                        remote = None;
+                    }
+                    Err(why) => {
+                        eprintln!("[hub-stt] stream interrupted, using /generate: {why}");
+                        remote = None;
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -190,6 +227,7 @@ pub(crate) struct StreamBuffer {
     /// `samples.len()` when the last partial was read.
     read_upto: usize,
     interval: usize,
+    agreement: super::LocalAgreement2,
 }
 
 /// Whisper reads 30 s at a time: a partial over a longer utterance reads the
@@ -198,8 +236,8 @@ const PARTIAL_WINDOW_SECS: usize = 28;
 
 impl StreamBuffer {
     pub(crate) fn new(interval_ms: u32) -> Self {
-        let interval = (interval_ms.max(100) as usize) * super::STT_SAMPLE_RATE as usize / 1000;
-        Self { samples: Vec::new(), read_upto: 0, interval }
+        let interval = (interval_ms.max(100) as usize).saturating_mul(super::STT_SAMPLE_RATE as usize / 1000);
+        Self { samples: Vec::new(), read_upto: 0, interval, agreement: Default::default() }
     }
 
     pub(crate) fn push(&mut self, samples: &[f32]) {
@@ -208,7 +246,7 @@ impl StreamBuffer {
 
     /// Enough new audio has come in since the last partial.
     pub(crate) fn partial_due(&self) -> bool {
-        self.samples.len() >= self.read_upto + self.interval
+        self.samples.len() >= self.read_upto.saturating_add(self.interval)
     }
 
     pub(crate) fn partial_window(&self) -> &[f32] {
@@ -216,20 +254,48 @@ impl StreamBuffer {
         &self.samples[self.samples.len().saturating_sub(max)..]
     }
 
-    pub(crate) fn mark_partial(&mut self) {
+    pub(crate) fn stabilize(&mut self, text: &str) -> (&str, &str) {
+        // Once the window slides, its first word is no longer the same prefix.
+        if self.samples.len() > self.partial_window().len() {
+            self.agreement.reset();
+        }
         self.read_upto = self.samples.len();
+        self.agreement.update(text)
     }
 
     /// The whole utterance; the buffer starts the next one empty.
     pub(crate) fn take(&mut self) -> Vec<f32> {
         self.read_upto = 0;
+        self.agreement.reset();
         std::mem::take(&mut self.samples)
     }
 }
 
 #[cfg(test)]
-mod stream_tests {
+mod tests {
     use super::*;
+
+    #[cfg(feature = "stt")]
+    #[test]
+    fn utterance_ctx_scales_proportionally_and_clamps() {
+        assert_eq!(utterance_ctx(0), 256);
+        assert_eq!(utterance_ctx(40_000), 256);
+        assert_eq!(utterance_ctx(207 * 320), 320);
+        assert_eq!(utterance_ctx(10 * 16_000), 576);
+        assert_eq!(transcription_ctx(24 * 16_000, false), 1280);
+        assert_eq!(transcription_ctx(24 * 16_000 + 1, false), 1500);
+        assert_eq!(transcription_ctx(25 * 16_000, true), 1344);
+        assert_eq!(utterance_ctx(30 * 16_000), 1500);
+
+        let config = SttConfig { prompt: "Notes, Finder".into(), ..SttConfig::os_voice_control() };
+        let params = whisper_params(&config);
+        assert_eq!(config.engine, SttEngine::Whisper);
+        assert!(config.partial_results && params.single_segment && params.no_timestamps);
+        assert_eq!(config.partial_interval_ms, 280);
+        assert_eq!(params.max_tokens, 96);
+        assert_eq!(params.no_speech_thold, 0.60);
+        assert_eq!(params.prompt, "Notes, Finder");
+    }
 
     #[test]
     fn a_partial_is_due_each_interval_of_new_audio() {
@@ -238,7 +304,7 @@ mod stream_tests {
         assert!(!b.partial_due());
         b.push(&[0.0]);
         assert!(b.partial_due());
-        b.mark_partial();
+        assert_eq!(b.stabilize("hello"), ("", "hello"));
         assert!(!b.partial_due());
         b.push(&vec![0.0; 8_000]);
         assert!(b.partial_due());
@@ -263,6 +329,9 @@ struct Listening {
 }
 
 trait Engine {
+    fn open_stream(&self, _config: &SttConfig) -> Result<Option<RemoteStream>, String> {
+        Ok(None)
+    }
     fn info(&self) -> SttEngineInfo;
     fn transcribe(&mut self, samples_16k: &[f32], config: &SttConfig, cancelled: &dyn Fn() -> bool) -> Result<Transcript, String>;
     fn listen(&mut self, config: &SttConfig) -> Result<Listening, String>;
@@ -379,6 +448,10 @@ struct RemoteStt {
 }
 
 impl Engine for RemoteStt {
+    fn open_stream(&self, config: &SttConfig) -> Result<Option<RemoteStream>, String> {
+        self.pipe.open_stream(config)
+    }
+
     fn info(&self) -> SttEngineInfo {
         SttEngineInfo {
             pipe: PipeId::new("stt.whisper"),
@@ -398,6 +471,48 @@ impl Engine for RemoteStt {
 }
 
 // ------------------------------------------------------- in-process whisper
+
+/// One encoder position covers 20 ms. Leave one second of margin and
+/// round up to a whole block, within the model's 30-second context.
+#[cfg(feature = "stt")]
+fn utterance_ctx(samples: usize) -> usize {
+    (samples / 320 + 50).next_multiple_of(64).clamp(256, 1500)
+}
+
+#[cfg(feature = "stt")]
+pub(crate) fn transcription_ctx(samples: usize, single_segment: bool) -> usize {
+    if single_segment || samples <= 24 * super::STT_SAMPLE_RATE as usize {
+        utterance_ctx(samples)
+    } else {
+        1500
+    }
+}
+
+/// Whisper's override is process-wide. Only recognition workers enter here.
+/// Keep concurrent hub sessions from changing one another's window, and
+/// restore the model default even when a decode unwinds.
+#[cfg(feature = "stt")]
+pub(crate) fn with_audio_ctx<T>(positions: usize, decode: impl FnOnce() -> T) -> T {
+    static CONTEXT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            makepad_ai_speech::whisper::set_audio_ctx(0);
+        }
+    }
+    let _guard = CONTEXT.lock().unwrap_or_else(|e| e.into_inner());
+    makepad_ai_speech::whisper::set_audio_ctx(positions);
+    let _reset = Reset;
+    decode()
+}
+
+#[cfg(feature = "stt")]
+pub(crate) fn language_code(language: &str) -> String {
+    language.trim().split(['-', '_']).next().filter(|s| !s.is_empty()).unwrap_or("en").to_ascii_lowercase()
+}
+
+#[cfg(feature = "stt")]
+pub(crate) use whisper::whisper_params;
 
 #[cfg(feature = "stt")]
 mod whisper {
@@ -431,13 +546,9 @@ mod whisper {
         }
 
         fn transcribe(&mut self, samples_16k: &[f32], config: &SttConfig, _cancelled: &dyn Fn() -> bool) -> Result<Transcript, String> {
-            // The encoder's cost scales with its audio context: on a phone
-            // encode the utterance plus a second of margin, not 30 s of
-            // padding (a 4 s turn: ~1.8 s instead of ~8.8 s on the Pixel).
-            #[cfg(target_os = "android")]
-            makepad_ai_speech::whisper::set_audio_ctx(utterance_ctx(samples_16k.len()));
             let params = whisper_params(config);
-            let segments = self.state.transcribe(&self.model, samples_16k, &params);
+            let ctx = transcription_ctx(samples_16k.len(), params.single_segment);
+            let segments = with_audio_ctx(ctx, || self.state.transcribe(&self.model, samples_16k, &params));
             Ok(Transcript {
                 segments: segments
                     .into_iter()
@@ -452,23 +563,10 @@ mod whisper {
         }
     }
 
-    /// Encoder positions (20 ms each) for `samples` at 16 kHz plus one
-    /// second, in steps of 64, at least 256 (shorter contexts lose accuracy),
-    /// at most the model's 1500.
-    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
-    fn utterance_ctx(samples: usize) -> usize {
-        (samples / 320 + 50).next_multiple_of(64).clamp(256, 1500)
-    }
-
-    fn whisper_params(config: &SttConfig) -> WhisperParams {
+    pub(crate) fn whisper_params(config: &SttConfig) -> WhisperParams {
         let mut params = WhisperParams::default();
         // Whisper wants the bare language code; a BCP-47 tag loses its region.
-        params.language = config
-            .language
-            .split(['-', '_'])
-            .next()
-            .unwrap_or("en")
-            .to_ascii_lowercase();
+        params.language = language_code(&config.language);
         params.prompt = config.prompt.clone();
         params.no_timestamps = !config.timestamps;
         params.single_segment = config.single_segment;

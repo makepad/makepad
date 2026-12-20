@@ -36,4 +36,5 @@ pub use formats::safetensors::{MlxDType, MlxRtError, MlxSafetensorsHeader, MlxTe
 pub use formats::safetensors::MlxRtError as LoaderError;
 
 pub use bulk_read::{read_placed, Placement};
+pub use formats::gguf::{GgufShard, GgufTensorLocation};
 pub use mmap::MappedRegion;

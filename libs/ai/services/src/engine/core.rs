@@ -15,7 +15,7 @@ use crate::card::Card;
 use crate::engine::pictures::{self as kept, NewPicture, PictureWrite, SentPicture};
 use crate::engine::registry::{RegistryUp, ServiceRegistry};
 use crate::pictures::PictureRef;
-use crate::engine::{Model, ModelEvent, ModelImage, PictureRoom, ToolDefinition};
+use crate::engine::{Model, ModelAudio, ModelEvent, ModelImage, PictureRoom, ToolDefinition};
 use crate::state::*;
 use crate::wire::*;
 use makepad_micro_serde::*;
@@ -2107,6 +2107,13 @@ impl EngineCore {
                 text.push_str(&format!("\n[the pictures of this result did not reach you: {why}]"));
             }
         }
+        if result.outcome.is_ok() && !result.data.is_empty() && self.model.takes_audio() {
+            if let Some(clip) = ModelAudio::from_tool_data(&result.data) {
+                if let Err(why) = self.model.attach_audio(vec![clip]) {
+                    text.push_str(&format!("\n[the audio of this result did not reach you: {why}]"));
+                }
+            }
+        }
         self.model.send_tool_result(call_id, &text, !result.outcome.is_ok());
         match result.disposition {
             Disposition::Continue => {}
@@ -2149,6 +2156,8 @@ mod tests {
         resets: usize,
         fail_configure_once: bool,
         sees_images: bool,
+        hears_audio: bool,
+        clips: Vec<ModelAudio>,
         /// The most pictures one input takes, as the hub's validator allows four.
         max_images: usize,
         attached: Vec<ModelImage>,
@@ -2167,6 +2176,8 @@ mod tests {
                 resets: 0,
                 fail_configure_once: false,
                 sees_images: false,
+                hears_audio: false,
+                clips: Vec::new(),
                 max_images: usize::MAX,
                 attached: Vec::new(),
                 received: Vec::new(),
@@ -2205,6 +2216,11 @@ mod tests {
             let mut m = self.0.lock().unwrap();
             m.tool_results.push((call_id.to_string(), text.to_string(), is_error));
             m.received_input(call_id);
+        }
+        fn takes_audio(&self) -> bool { self.0.lock().unwrap().hears_audio }
+        fn attach_audio(&mut self, audio: Vec<ModelAudio>) -> Result<(), String> {
+            self.0.lock().unwrap().clips.extend(audio);
+            Ok(())
         }
         fn picture_room(&self) -> PictureRoom {
             let m = self.0.lock().unwrap();
@@ -2808,6 +2824,32 @@ mod tests {
         assert!(matches!(&entries[0], Entry::User { .. }));
         assert!(matches!(&entries[1], Entry::Tool(t) if t.title.starts_with("Files · list_dir") && matches!(t.status, ToolStatus::Done { outcome: ToolOutcome::Ok, .. })));
         assert!(matches!(&entries[2], Entry::Assistant { text, streaming: false } if text == "Three folders."));
+    }
+
+    #[test]
+    fn result_audio_reaches_only_a_listening_model_and_stays_out_of_the_transcript() {
+        let clip = ModelAudio { label: "excerpt".into(), wav: b"binary".as_slice().into() };
+        for hears in [false, true] {
+            let (mut core, model, mut port, _) = setup(vec![
+                vec![call("files.list_dir", r#"{"path":"~"}"#), ModelEvent::TurnDone { tool_calls: 1 }],
+                done("OK"),
+            ]);
+            model.lock().unwrap().hears_audio = hears;
+            model.lock().unwrap().sees_images = true;
+            core.send("inspect", 0.0);
+            core.pump(0.1);
+            let PortEvent::Call(call) = port.test_drain().remove(0) else { panic!("missing call") };
+            let mut result = ToolResult::ok(&call.call_id, "measurements", "done");
+            result.data = clip.tool_data();
+            result.images.push("AQ==".into());
+            port.reply(result);
+            core.pump(0.2);
+            let m = model.lock().unwrap();
+            assert_eq!(m.clips, if hears { vec![clip.clone()] } else { Vec::new() });
+            assert_eq!(m.received.last().unwrap().1.len(), 1);
+            assert_eq!(m.tool_results[0].1, "measurements");
+            assert!(!core.saved_chat().contains("audio/wav"));
+        }
     }
 
     #[test]

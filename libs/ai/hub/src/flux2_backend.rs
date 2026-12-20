@@ -204,7 +204,7 @@ impl ContentBackend for Flux2Backend {
                     out_h as usize,
                     img2img_strength,
                 )?;
-                cancel.check()?;
+                cancel.yield_if_preempted()?;
                 progress("edit", 0.1);
                 let request = Flux2EditRequest {
                     prompt: params.prompt.clone(),
@@ -230,7 +230,7 @@ impl ContentBackend for Flux2Backend {
                         };
                         progress(stage, fraction);
                     };
-                    pipe.edit_with_hooks(&request, guidance, Some(&mut on_stage), &|| cancel.is_cancelled())
+                    pipe.edit_with_hooks(&request, guidance, Some(&mut on_stage), &|| cancel.yield_if_preempted().is_err())
                 }
                 .map_err(|err| match err {
                     // A cancel between denoise steps (the client's, or local use): job state "cancelled".
@@ -258,7 +258,7 @@ impl ContentBackend for Flux2Backend {
                     .max(16)
                     / 16
                     * 16;
-                cancel.check()?;
+                cancel.yield_if_preempted()?;
                 progress("generate", 0.1);
                 let request = Flux2GenerateRequest {
                     prompt: params.prompt.clone(),
@@ -282,7 +282,7 @@ impl ContentBackend for Flux2Backend {
                         };
                         progress(stage, fraction);
                     };
-                    pipe.generate_with_hooks(&request, Some(&mut on_stage), &|| cancel.is_cancelled())
+                    pipe.generate_with_hooks(&request, Some(&mut on_stage), &|| cancel.yield_if_preempted().is_err())
                 }
                 .map_err(|err| match err {
                     // A cancel between denoise steps (the client's, or local use): job state "cancelled".
@@ -323,7 +323,7 @@ impl ContentBackend for Flux2Backend {
                     out_h as usize,
                     img2img_strength,
                 )?;
-                cancel.check()?;
+                cancel.yield_if_preempted()?;
                 progress("edit", 0.15);
                 let request = Flux2EditRequest {
                     prompt: params.prompt.clone(),
@@ -388,7 +388,7 @@ impl ContentBackend for Flux2Backend {
                 "flux2 requires CUDA; refusing CPU/Metal fallback".into(),
             ));
         }
-        cancel.check()?;
+        cancel.yield_if_preempted()?;
         let start = std::time::Instant::now();
         let Self { pipeline, live_embeds, live_anchor_tokens, warned_strength_cliff, model_id, .. } = self;
         let pipe = pipeline
@@ -446,7 +446,7 @@ impl ContentBackend for Flux2Backend {
                 );
             }
         }
-        cancel.check()?;
+        cancel.yield_if_preempted()?;
         // img2img: the init frame is the sampler's start at `config.strength`
         // (ComfyUI CONST semantics — start at sigma index floor((1-strength)*
         // steps), run the remaining steps; strength 1.0 = the full Klein edit

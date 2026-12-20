@@ -1158,7 +1158,7 @@ mod trellis_gen {
             // partially populated device cache. Mark it resident before the
             // first upload so the service will call `unload` on every unwind.
             self.resident = true;
-            let cancelled = || cancel.is_cancelled();
+            let cancelled = || cancel.yield_if_preempted().is_err();
 
             // TRELLIS requires a segmented subject. Key plain backgrounds on
             // this worker before loading BiRefNet for photos/complex scenes.
@@ -1255,7 +1255,7 @@ mod trellis_gen {
             // ticks "load dino block k/24" with a cancel boundary each.
             let dino = {
                 let mut dino_hook = |label: &str, fraction: f64| -> Result<(), DiffusionError> {
-                    if cancel.is_cancelled() {
+                    if cancel.yield_if_preempted().is_err() {
                         return Err(DiffusionError::Cancelled);
                     }
                     progress(label, 0.03 + 0.01 * fraction.clamp(0.0, 1.0));
@@ -1324,11 +1324,11 @@ mod trellis_gen {
             progress("cond 1/2", 0.095);
             let input_512 = t2_cond_input(&pre, 512).map_err(trellis_err)?;
             let cond_512_host = dino.forward_rgb(&input_512, 512).map_err(trellis_err)?;
-            cancel.check()?;
+            cancel.yield_if_preempted()?;
             progress("cond 2/2", 0.10);
             let input_1024 = t2_cond_input(&pre, 1024).map_err(trellis_err)?;
             let cond_1024_host = dino.forward_rgb(&input_1024, 1024).map_err(trellis_err)?;
-            cancel.check()?;
+            cancel.yield_if_preempted()?;
             let cond_512 = t2_upload_cond(&cond_512_host).map_err(trellis_err)?;
             let neg_512 = t2_upload_cond(&vec![0.0; cond_512_host.len()]).map_err(trellis_err)?;
             let cond_1024 = t2_upload_cond(&cond_1024_host).map_err(trellis_err)?;
@@ -1431,7 +1431,7 @@ mod trellis_gen {
             denorm(&mut lr);
 
             // Cascade upsample -> HR token coords.
-            cancel.check()?;
+            cancel.yield_if_preempted()?;
             progress("upsample", 0.29);
             let hr_grid_coords = shape_dec
                 .upsample(&lr, ss.coords.clone(), 4)
@@ -1444,7 +1444,7 @@ mod trellis_gen {
             }
 
             // HR shape flow at the requested cascade resolution.
-            cancel.check()?;
+            cancel.yield_if_preempted()?;
             let hr_config=if self.pixal {makepad_ai_trellis::trellis::T2SamplerConfig{steps:options.shape_steps.unwrap_or(20) as usize,..T2_SHAPE_SAMPLER}} else {T2_SHAPE_SAMPLER};
             let hr_forwards:usize=makepad_ai_trellis::trellis_pipeline::t2_step_plan(&hr_config)
                 .iter().map(|(_,_,_,cfg)|if *cfg {2} else {1}).sum();
@@ -1486,7 +1486,7 @@ mod trellis_gen {
             // VRAM ceiling) — same dance as trellis-generate. The cap is
             // restored on EVERY exit path (incl. cancel) before the error
             // maps out.
-            cancel.check()?;
+            cancel.yield_if_preempted()?;
             progress("decode 0/5", 0.52);
             gpu_pool_cap_override(Some(3072 * 1024 * 1024));
             let decode_result = shape_dec.decode_ctl(
@@ -1510,7 +1510,7 @@ mod trellis_gen {
             // subdivision masks instead of predicting its own).
             let voxel_pbr: Option<Vec<f32>> = match (&tex, hr_normalized) {
                 (Some((tex_dit, tex_dec)), Some(concat_cond)) => {
-                    cancel.check()?;
+                    cancel.yield_if_preempted()?;
                     progress("tex 0/12", 0.63);
                     let mut x = stage_noise(hr_coords.len() * T2_SLAT_CHANNELS,options.texture_seed.unwrap_or(job.seed.wrapping_add(1)));
                     let tex_projection=project(&hr_coords,resolution/16,3)?;
@@ -1544,7 +1544,7 @@ mod trellis_gen {
                             *value = *value * std + mean;
                         }
                     }
-                    cancel.check()?;
+                    cancel.yield_if_preempted()?;
                     progress("tex decode 0/5", 0.75);
                     gpu_pool_cap_override(Some(3072 * 1024 * 1024));
                     let tex_result = tex_dec.decode_ctl(
@@ -1581,7 +1581,7 @@ mod trellis_gen {
             };
 
             // Dual-grid mesh (one vertex per voxel — colors pair by row).
-            cancel.check()?;
+            cancel.yield_if_preempted()?;
             progress("mesh", 0.87);
             let fields = t2_fdg_fields(&feats).map_err(trellis_err)?;
             let mesh = t2_dual_grid_to_mesh(&voxel_coords, &fields, resolution).map_err(trellis_err)?;

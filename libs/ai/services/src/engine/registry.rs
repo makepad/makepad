@@ -309,6 +309,15 @@ impl ServiceRegistry {
         }
     }
 
+    /// The volatile context of an instance whose frames this host makes
+    /// itself (the desktop's own service): a port sends its own.
+    pub fn set_context(&self, endpoint: &EndpointId, text: &str) {
+        if let Some(e) = self.inner.lock().unwrap().entries.get_mut(endpoint) {
+            e.context = text.to_string();
+            truncate_to_char_boundary(&mut e.context, MAX_CONTEXT_BYTES);
+        }
+    }
+
     /// The process an instance runs in, when it is not this one.
     pub fn set_pid(&self, endpoint: &EndpointId, pid: u32) {
         if let Some(e) = self.inner.lock().unwrap().entries.get_mut(endpoint) {
@@ -570,6 +579,16 @@ impl ServiceRegistry {
     pub fn dynamic_context(&self) -> String {
         let inner = self.inner.lock().unwrap();
         let mut out = String::new();
+        // The instance of the latest focus, so "this file" and "close this"
+        // resolve. Focus on a window with no service leaves no such entry.
+        if let Some((endpoint, entry)) = inner
+            .order
+            .iter()
+            .map(|e| (e, &inner.entries[e]))
+            .find(|(_, entry)| inner.next_focus != 0 && entry.meta.focus_epoch == inner.next_focus)
+        {
+            out.push_str(&format!("Focused now: {} ({}, app={})\n", entry.meta.display_name, endpoint.as_str(), entry.manifest.id));
+        }
         // What can be called right now, at a glance: each running app with
         // its tool names, then the apps that need an os.launch first — so
         // the model never launches what is already up.
@@ -732,6 +751,8 @@ impl ServiceRegistry {
                         dead.push(endpoint.clone());
                         break;
                     }
+                    // Focus is the host's word ([`ServiceRegistry::focus`]), never a service's.
+                    ServiceUp::Focused => {}
                 }
             }
         }
@@ -832,6 +853,27 @@ mod tests {
         assert!(matches!(&ups[1], RegistryUp::Result(ep, r) if ep == &e && r.call_id == "c1"));
         assert_eq!(reg.dynamic_context(), "Running now — call their tools directly: Files (files.stat)\n[Files] cwd=~\n");
         assert!(!reg.send(&EndpointId("nope".into()), ServiceDown::ChatOpen { open: true }));
+    }
+
+    #[test]
+    fn focus_is_named_first_and_only_the_host_can_set_it() {
+        let reg = ServiceRegistry::new();
+        let (files, files_host) = ServiceLink::pair(app("files", "Files", &["stat"]));
+        let (notes, notes_host) = ServiceLink::pair(app("notes", "Notes", &["open"]));
+        let files = reg.register(files, "", None).unwrap();
+        let notes = reg.register(notes, "", None).unwrap();
+        assert!(!reg.dynamic_context().contains("Focused now:"), "nothing has had focus");
+        reg.focus(&files);
+        assert!(reg.dynamic_context().starts_with(&format!("Focused now: Files ({}, app=files)\n", files.as_str())));
+        // A service cannot claim the focus for itself.
+        notes_host.up.send(HostedUp { from: Some(notes.clone()), msg: ServiceUp::Focused }).unwrap();
+        reg.pump();
+        assert!(reg.dynamic_context().starts_with("Focused now: Files ("));
+        reg.focus(&notes);
+        assert!(reg.dynamic_context().starts_with("Focused now: Notes ("));
+        reg.set_context(&notes, "view=editor");
+        assert!(reg.dynamic_context().contains("[Notes] view=editor\n"));
+        drop(files_host);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! The HTTP service: endpoint routing on top of the in-repo
 //! `makepad-network` `HttpServer` (same structure as studio/hub gateway.rs),
-//! plus the single worker thread that executes jobs (one GPU = one job).
+//! plus workers for realtime speech, heavy GPU jobs, local decode and cloud chat.
 
 use crate::backend::{
     backend_live_supported, create_backend, list_loras, lora_dir, model_availability,
@@ -9,6 +9,7 @@ use crate::backend::{
 use crate::download::{DownloadProgress, Downloader};
 use crate::error::AssetAiError;
 use crate::gpu::GpuCache;
+use crate::gpu_pacing_shm::{monotonic_ns, PacingMap, SharedGpuPacing, ACTIVE_NS};
 use crate::jobs::{JobParams, QueuePolicy, SharedJobs};
 use crate::protocol::*;
 use crate::realtime::RealtimeSession;
@@ -188,7 +189,74 @@ pub struct ArtifactMeta {
     pub byte_len: u64,
 }
 
+// Model runtimes can own their own execution threads. Register a process-wide
+// probe once, before any worker opens a device. No dependency back on the hub.
+#[derive(Default)]
+struct HostPacing {
+    mapping: Option<PacingMap>,
+    local: SharedGpuPacing,
+    ai_first: std::sync::atomic::AtomicBool,
+}
+
+impl HostPacing {
+    fn page(&self) -> &SharedGpuPacing {
+        self.mapping.as_deref().unwrap_or(&self.local)
+    }
+
+    fn active(&self) -> bool {
+        !self.ai_first.load(std::sync::atomic::Ordering::Relaxed) && self.page().is_ui_active(monotonic_ns())
+    }
+
+    fn speech_burst<'a>(&'a self, gate: &'a crate::gpu_qos::PreemptGate) -> SpeechBurst<'a> {
+        let guard = gate.acquire_realtime();
+        let page = self.page();
+        page.realtime_ai_active.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        page.seq.fetch_add(1, std::sync::atomic::Ordering::Release);
+        SpeechBurst { page, _guard: guard }
+    }
+}
+
+struct SpeechBurst<'a> {
+    page: &'a SharedGpuPacing,
+    _guard: crate::gpu_qos::RealtimeGuard<'a>,
+}
+
+impl Drop for SpeechBurst<'_> {
+    fn drop(&mut self) {
+        self.page.realtime_ai_active.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        self.page.seq.fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+}
+
+fn host_pacing() -> &'static Arc<HostPacing> {
+    static HOST: OnceLock<Arc<HostPacing>> = OnceLock::new();
+    HOST.get_or_init(|| {
+        let mapping = PacingMap::open().map_err(|e| {
+            eprintln!("[gpu] pacing page unavailable, using /control/pacing: {e}");
+        }).ok();
+        Arc::new(HostPacing { mapping, ..Default::default() })
+    })
+}
+
+#[cfg(target_os = "macos")]
+thread_local! {
+    static REALTIME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn install_gpu_pacing() -> Arc<HostPacing> {
+    let pacing = host_pacing().clone();
+    pacing.ai_first.store(false, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(all(target_os = "macos", feature = "stt"))]
+    makepad_ai_speech::whisper::GpuPacing::follow_ui(|| host_pacing().active(), || REALTIME.get());
+    #[cfg(all(target_os = "macos", not(feature = "stt"), feature = "ai-common"))]
+    makepad_ai_common::backend::metal::install_gpu_pacing(|| host_pacing().active(), || REALTIME.get());
+    #[cfg(all(any(target_os = "linux", windows), feature = "cuda"))]
+    makepad_ai_cuda::install_gpu_pacing(|| host_pacing().active());
+    pacing
+}
+
 pub struct ServiceShared {
+    pacing: Arc<HostPacing>,
     #[cfg(all(test, feature = "llm"))]
     payload_gates: lifecycle_tests::PayloadGates,
     // The owner and HTTP callers share partial updates to activity and the UI reserve.
@@ -231,6 +299,8 @@ pub struct ServiceShared {
     /// Models clients hold resident for a while (`POST /control/model
     /// {"action": "hold"}`): kept like pins until released or run out.
     pub holds: residency::Holds,
+    /// Set by the desktop while Voice Control is enabled.
+    voice_pinned: std::sync::atomic::AtomicBool,
     /// Last time each model's backend ran a job (LRU input for eviction).
     pub last_used: Mutex<HashMap<String, Instant>>,
     /// Partition advertised on `/health` and LAN beacons.
@@ -255,6 +325,9 @@ pub struct ServiceShared {
     /// id rather than a single `Option` so a session mid-teardown never
     /// collides with a new one for a different job id.
     pub realtime_sessions: Mutex<HashMap<String, Arc<RealtimeSession>>>,
+    /// The `stt_stream` utterances queued or running, keyed by job id.
+    #[cfg(feature = "stt")]
+    stt_sessions: Mutex<HashMap<String, Arc<crate::realtime::SttStreamSession>>>,
     /// `web_socket_id -> job_id`, populated on `ConnectWebSocket` so a later
     /// `BinaryMessage`/`TextMessage`/`DisconnectWebSocket` (which only carry
     /// the socket id) can find the right session.
@@ -267,10 +340,12 @@ pub struct ServiceShared {
     /// One map behind one lock because **residency is a whole-device
     /// decision**: admitting a model may evict another, and two threads each
     /// keeping their own map would each believe they owned the GPU and would
-    /// evict out from under one another. The lock is held for preparation,
-    /// admission and load — never for generation, which runs through
-    /// [`crate::backend::ConcurrentBackend`] with the lock released.
+    /// evict out from under one another. During generation a worker owns
+    /// the synchronous backend or uses a concurrent handle. Neither holds
+    /// the map lock while waiting for a speech burst to finish.
     pub backends: Mutex<HashMap<String, Box<dyn ContentBackend>>>,
+    /// Models temporarily owned by synchronous workers still occupy the device.
+    exclusive_backends: std::sync::atomic::AtomicUsize,
     /// Set by [`ServiceHandle::stop`]: the worker loops and the lease reaper end.
     pub stopped: std::sync::atomic::AtomicBool,
     /// The address this hub's own routed work reaches it at (`/talk`'s stages, routed
@@ -329,6 +404,11 @@ pub fn start_service(mut config: ServiceConfig) -> Result<ServiceHandle, AssetAi
     if config.registry.models.iter().any(|spec| spec.backend == crate::claude_cli::BACKEND) {
         crate::claude_cli::check_serving(addr).map_err(AssetAiError::Io)?;
     }
+    if config.registry.models.iter().any(|spec| spec.backend == crate::codex_hub::MODEL_ID) {
+        crate::codex_hub::check_serving(addr).map_err(AssetAiError::Io)?;
+    }
+
+    let pacing = install_gpu_pacing();
 
     // Initial model states from what is already in the cache. Use the same
     // full hardware snapshot as request/discovery availability so an empty-
@@ -404,6 +484,7 @@ pub fn start_service(mut config: ServiceConfig) -> Result<ServiceHandle, AssetAi
         peer.env_sources.len()
     );
     let shared = Arc::new(ServiceShared {
+        pacing,
         #[cfg(all(test, feature = "llm"))]
         payload_gates: Default::default(),
         local_use: Mutex::new(()),
@@ -431,13 +512,17 @@ pub fn start_service(mut config: ServiceConfig) -> Result<ServiceHandle, AssetAi
         started_ms: crate::jobs::now_ms(),
         residency: ResidencyConfig::from_env(),
         holds: residency::Holds::default(),
+        voice_pinned: Default::default(),
         last_used: Mutex::new(HashMap::new()),
         fleet: crate::discovery::normalize_fleet(&config.fleet),
         peer,
         realtime_sessions: Mutex::new(HashMap::new()),
+        #[cfg(feature = "stt")]
+        stt_sessions: Default::default(),
         ws_sessions: Mutex::new(HashMap::new()),
         web_sockets: Mutex::new(Some(HashMap::new())),
         backends: Mutex::new(HashMap::new()),
+        exclusive_backends: Default::default(),
         stopped: std::sync::atomic::AtomicBool::new(false),
         routing_home: std::sync::OnceLock::new(),
     });
@@ -499,7 +584,7 @@ pub fn start_service(mut config: ServiceConfig) -> Result<ServiceHandle, AssetAi
     // session's queue where the job protocol cannot see it, and a lane with no
     // worker to feed it is capacity nobody can reach.
     //
-    // None at one lane: nothing is ever admitted into the chat class there
+    // No local chat worker at one lane: local turns use the heavy class there
     // (see `route_post`), so a worker would be a thread that only ever times
     // out. A box that has not opted into lanes stays exactly as it was.
     #[cfg(not(target_arch = "wasm32"))]
@@ -512,18 +597,38 @@ pub fn start_service(mut config: ServiceConfig) -> Result<ServiceHandle, AssetAi
     shared
         .jobs
         .with(|store| store.set_chat_slots(chat_lanes.max(1)));
-    let chat_threads: Vec<JoinHandle<()>> = (0..chat_lanes)
+    let mut lane_threads: Vec<JoinHandle<()>> = (0..chat_lanes)
         .map(|index| {
             let chat_shared = shared.clone();
             std::thread::Builder::new()
                 .name(format!("asset-ai-chat-{index}"))
-                .spawn(move || chat_worker_loop(chat_shared))
+                .spawn(move || lane_worker_loop(chat_shared, crate::jobs::JobClass::Chat))
                 .expect("spawn chat worker")
         })
         .collect();
 
+    if shared.registry.models.iter().any(|spec| matches!(spec.domain, crate::registry::Domain::Stt | crate::registry::Domain::Speech)) {
+        for index in 0..shared.jobs.with(|store| store.speech_slots()) {
+            let worker = shared.clone();
+            lane_threads.push(std::thread::Builder::new().name(format!("asset-ai-speech-{index}"))
+                .spawn(move || lane_worker_loop(worker, crate::jobs::JobClass::SpeechRealtime))
+                .expect("spawn speech worker"));
+        }
+    }
+
+    if shared.registry.models.iter().any(|spec| spec.backend == crate::codex_hub::BACKEND) {
+        let lanes = crate::codex_hub::worker_count();
+        shared.jobs.with(|store| store.set_codex_slots(lanes));
+        for index in 0..lanes {
+            let worker = shared.clone();
+            lane_threads.push(std::thread::Builder::new().name(format!("asset-ai-codex-{index}"))
+                .spawn(move || lane_worker_loop(worker, crate::jobs::JobClass::Codex))
+                .expect("spawn Codex worker"));
+        }
+    }
+
     let worker_shared = shared.clone();
-    let worker_thread = std::thread::spawn(move || worker_loop(worker_shared, chat_threads));
+    let worker_thread = std::thread::spawn(move || worker_loop(worker_shared, lane_threads));
 
     Ok(ServiceHandle {
         activity_monitor,
@@ -652,7 +757,7 @@ impl FleetMode {
             tls: server(self.identity)?,
             verifier: self.verifier.clone(),
             front_secret: self.front_secret.clone(),
-            policy: std::sync::Arc::new(|peer: &makepad_network::fleet::id::Peer, method: &str, path: &str| crate::fleet_routes::route_allowed(peer, false, method, path)),
+            policy: std::sync::Arc::new(|peer: &makepad_network::fleet::id::Peer, method: &str, path: &str| crate::fleet_routes::route_allowed(peer, false, method, control_policy_path(path))),
             max_total: makepad_network::fleet::front::LAN_MAX_TOTAL,
             max_per_ip: makepad_network::fleet::front::LAN_MAX_PER_IP,
             label: "front",
@@ -664,7 +769,11 @@ impl FleetMode {
         // the TLS front is (the front still wants a fleet credential), and the
         // fleet's apps find the hub's Claude the way they find its Qwen. No
         // automatic route ever picks claude-cli (fleet::is_explicit_only).
-        run.beacon = crate::discovery::start_fleet_beacon(node_id, self.listen.port(), self.fleet.clone(), shared.node_key.clone());
+        let bind_ip = match self.listen.ip() {
+            std::net::IpAddr::V4(ip) if !ip.is_unspecified() => Some(ip),
+            _ => None,
+        };
+        run.beacon = crate::discovery::start_fleet_beacon_bound(bind_ip, node_id, self.listen.port(), self.fleet.clone(), shared.node_key.clone());
         Ok((self.listen, run))
     }
 }
@@ -848,7 +957,7 @@ fn route_loop(shared: Arc<ServiceShared>, request_rx: mpsc::Receiver<HttpServerR
                         continue;
                     }
                     match std::str::from_utf8(&body).map_err(|e| e.to_string()).and_then(|text|
-                        ChatRoomRequest::deserialize_json_lenient(text).map_err(|e| e.to_string())
+                        crate::protocol::deserialize_chat_room_request_lenient(text).map_err(|e| e.to_string())
                     ) {
                         Ok(request) => room.dispatch(room_job(request), response),
                         Err(e) => { let _ = response.send(error_json(400, format!("bad chat room request: {e}"))); }
@@ -897,6 +1006,10 @@ fn route_loop(shared: Arc<ServiceShared>, request_rx: mpsc::Receiver<HttpServerR
                     let _ = response_sender.send(WebSocketOut::Close);
                     continue;
                 }
+                #[cfg(feature = "stt")]
+                if stt::connect(&shared, &headers.path, web_socket_id, &response_sender) {
+                    continue;
+                }
                 let session = headers
                     .path
                     .strip_prefix("/realtime/")
@@ -924,6 +1037,10 @@ fn route_loop(shared: Arc<ServiceShared>, request_rx: mpsc::Receiver<HttpServerR
                     crate::program_serve::service().stream_frame(web_socket_id, data);
                     continue;
                 }
+                #[cfg(feature = "stt")]
+                if stt::binary(&shared, web_socket_id, &data) {
+                    continue;
+                }
                 if let Some(session) = realtime_session_for_socket(&shared, web_socket_id) {
                     if let Err(e) = session.handle_binary(&data) {
                         let _ = response_sender
@@ -936,6 +1053,10 @@ fn route_loop(shared: Arc<ServiceShared>, request_rx: mpsc::Receiver<HttpServerR
                 response_sender,
                 string,
             } => {
+                #[cfg(feature = "stt")]
+                if stt::text(&shared, web_socket_id, &string) {
+                    continue;
+                }
                 if let Some(session) = realtime_session_for_socket(&shared, web_socket_id) {
                     if let Err(e) = session.handle_text(&string) {
                         let _ = response_sender
@@ -952,6 +1073,11 @@ fn route_loop(shared: Arc<ServiceShared>, request_rx: mpsc::Receiver<HttpServerR
                 if let Some(job_id) = shared.ws_sessions.lock().unwrap().remove(&web_socket_id) {
                     if let Some(session) = shared.realtime_sessions.lock().unwrap().get(&job_id).cloned() {
                         session.remove_socket(web_socket_id);
+                    }
+                    // An utterance has one socket: without it nobody hears the answer.
+                    #[cfg(feature = "stt")]
+                    if shared.stt_sessions.lock().unwrap().contains_key(&job_id) {
+                        cancel_job_with_teardown(&shared, &job_id);
                     }
                 }
             }
@@ -1051,6 +1177,12 @@ pub(crate) fn machine_app(front_secret: Option<&str>, headers: &HttpServerHeader
 /// not a credential name (those are `a-z 0-9 - _`), so it is no fleet machine's.
 const MACHINE_APP_CLIENT: &str = "this.machine";
 
+// Pacing has exactly the same host-only policy at the LAN front and
+// the machine-token surface as the WM's other activity report.
+fn control_policy_path(path: &str) -> &str {
+    if path == "/control/pacing" { "/control/local-use" } else { path }
+}
+
 /// Who sent a request, or None when it is not allowed in at all.
 fn caller_of(shared: &ServiceShared, headers: &HttpServerHeaders) -> Option<makepad_network::fleet::front::Caller> {
     let mut caller = match shared.front_secret.as_deref() {
@@ -1059,7 +1191,7 @@ fn caller_of(shared: &ServiceShared, headers: &HttpServerHeaders) -> Option<make
             Some(caller) => caller,
             // An app on this machine by the machine token: this machine, not the admin, on the
             // routes this machine's own credential reaches through the front.
-            None if crate::fleet_routes::this_machine_route_allowed(&headers.verb, &headers.path) && machine_app(Some(secret), headers) => {
+            None if crate::fleet_routes::this_machine_route_allowed(&headers.verb, control_policy_path(&headers.path)) && machine_app(Some(secret), headers) => {
                 makepad_network::fleet::front::Caller {
                     client_id: MACHINE_APP_CLIENT.to_string(),
                     role: makepad_network::fleet::id::Role::Device,
@@ -1095,10 +1227,10 @@ fn post_caller(
     headers: &HttpServerHeaders,
 ) -> Result<makepad_network::fleet::front::Caller, HttpServerResponse> {
     let caller = caller_of(shared, headers).ok_or_else(unauthorized_response)?;
-    if headers.path == "/control/local-use" {
+    if control_policy_path(&headers.path) == "/control/local-use" {
         // Only the WM hosting this hub sets its mode and local use.
         if !caller.this_machine {
-            return Err(error_json(403, "local-use is set by this machine's window manager only".to_string()));
+            return Err(error_json(403, format!("{} is set by this machine's window manager only", headers.path)));
         }
     } else if crate::intake_scope::is_intake(&caller.client_id)
         && !crate::intake_scope::route_allowed("POST", &headers.path)
@@ -1131,7 +1263,7 @@ fn post_payload(
 pub fn control_post(shared: &Arc<ServiceShared>, path: &str, body: &[u8]) -> Result<String, String> {
     let response = if path == "/control/local-use" {
         control_local_use(shared, body)
-    } else if matches!(path, "/control/model" | "/control/yield" | "/llm/context") {
+    } else if matches!(path, "/control/model" | "/control/yield" | "/control/pacing" | "/llm/context") {
         route_post_by(shared, &makepad_network::fleet::front::Caller::local(), path, body)
     } else {
         return Err(format!("{path} is not a control route"));
@@ -1139,6 +1271,18 @@ pub fn control_post(shared: &Arc<ServiceShared>, path: &str, body: &[u8]) -> Res
     let text = String::from_utf8_lossy(&response.body).to_string();
     let ok = response.header.split_whitespace().nth(1).is_some_and(|code| code.starts_with('2'));
     if ok { Ok(text) } else { Err(text) }
+}
+
+/// Use a relative duration so a container need not share the WM's clock epoch.
+fn control_pacing(pacing: &HostPacing, body: &[u8]) -> HttpServerResponse {
+    let Some(ns) = json::parse(body).ok().and_then(|v| v.get("active_ns")?.as_u64())
+        .filter(|&ns| ns <= ACTIVE_NS) else {
+        return error_json(400, format!("active_ns must be between 0 and {ACTIVE_NS}"));
+    };
+    let page = pacing.page();
+    page.ui_active_until_ns.store(monotonic_ns().saturating_add(ns), std::sync::atomic::Ordering::Relaxed);
+    page.seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    ok_json(json::obj(vec![("active", Value::Bool(pacing.active()))]).to_json())
 }
 
 /// `POST /control/local-use {"mode": "auto"|"ui-first"|"ai-first"|"unavailable", "use": "gaming"|""}`:
@@ -1188,6 +1332,7 @@ fn control_local_use(shared: &Arc<ServiceShared>, body: &[u8]) -> HttpServerResp
     let gaming = req_gaming.unwrap_or(was_gaming);
     if req_mode.is_some() || req_gaming.is_some() {
         shared.activity.set_local_use(mode, gaming);
+        shared.pacing.ai_first.store(mode == crate::activity::ComputeMode::AiFirst, std::sync::atomic::Ordering::Relaxed);
     }
     let was_quiet = shared.activity.quiet_holder();
     let ended = quiet.as_deref().and_then(|holder| shared.activity.set_quiet(holder));
@@ -1317,6 +1462,8 @@ fn cancel_job_with_teardown(
 ) -> crate::jobs::CancelOutcome {
     use crate::jobs::CancelOutcome;
     let outcome = shared.jobs.with(|store| store.cancel(job_id));
+    #[cfg(feature = "stt")]
+    stt::cancelled(shared, job_id, outcome);
     if outcome == CancelOutcome::Cancelled {
         // A queued (not yet running) job was dropped outright — if it
         // was a live session, its `RealtimeSession` was created back at
@@ -1581,7 +1728,7 @@ fn fitting_variant(shared: &Arc<ServiceShared>, spec: &ModelSpec, gpu: &crate::g
         let resident = backends.get(&spec.id).is_some_and(|b| b.is_resident());
         let idle_mb: u64 = backends
             .iter()
-            .filter(|(id, b)| *id != &spec.id && b.is_resident() && !busy.iter().any(|m| m == *id))
+            .filter(|(id, b)| *id != &spec.id && b.is_resident() && !voice_pinned(shared, id) && !busy.iter().any(|m| m == *id))
             .map(|(id, _)| crate::control::model_mb(id).unwrap_or(0))
             .sum();
         (resident, idle_mb)
@@ -1696,9 +1843,14 @@ fn holder_name(caller: &makepad_network::fleet::front::Caller) -> String {
     }
 }
 
+fn voice_pinned(shared: &ServiceShared, model: &str) -> bool {
+    shared.voice_pinned.load(std::sync::atomic::Ordering::Relaxed)
+        && shared.registry.find(model).is_some_and(|spec| spec.backend == "whisper")
+}
+
 /// Kept through an ordinary model switch and idle eviction: pinned, or held.
 fn kept(shared: &ServiceShared, model: &str) -> bool {
-    shared.residency.pins.contains(model) || shared.holds.held(model)
+    voice_pinned(shared, model) || shared.residency.pins.contains(model) || shared.holds.held(model)
 }
 
 /// `POST /control/yield {"mb": N, "unload": bool, "reserve_mb": R}`: the
@@ -1707,13 +1859,28 @@ fn kept(shared: &ServiceShared, model: &str) -> bool {
 /// from now on: no later load may eat into it. Queued on the model worker
 /// like a load; answers `{"job_id"}`, and the job's text is the report
 /// (what was done, MB freed, MB free now).
+/// `"voice_pinned": true|false` can also be sent alone to change Whisper residency.
 /// `"mb": 0` says the UI's shortage is over: the chat model grows back
 /// (`run_relief`) at its next idle moment.
 fn control_yield(shared: &Arc<ServiceShared>, caller: &makepad_network::fleet::front::Caller, body: &[u8]) -> HttpServerResponse {
     let Ok(value) = json::parse(body) else {
         return error_json(400, "need {\"mb\": <MB wanted>, \"unload\": bool, \"reserve_mb\": <MB>}".to_string());
     };
-    let Some(mb) = value.get("mb").and_then(Value::as_u64) else {
+    let mb = value.get("mb").and_then(Value::as_u64);
+    if value.get("mb").is_some() && mb.is_none() {
+        return error_json(400, "need a nonnegative MB count".to_string());
+    }
+    if let Some(value) = value.get("voice_pinned") {
+        let Some(pin) = value.as_bool() else {
+            return error_json(400, "voice_pinned must be a boolean".to_string());
+        };
+        shared.voice_pinned.store(pin, std::sync::atomic::Ordering::Relaxed);
+        crate::control::changed();
+        if mb.is_none() {
+            return ok_json(json::obj(vec![("voice_pinned", Value::Bool(pin))]).to_json());
+        }
+    }
+    let Some(mb) = mb else {
         return error_json(400, "need \"mb\"".to_string());
     };
     let unload = value.get("unload").and_then(Value::as_bool).unwrap_or(false);
@@ -1814,26 +1981,18 @@ fn run_relief_with(
     }
 }
 
-/// Runs a yield on the model worker: plan from what is resident, carry the
-/// steps out (each eviction verified by fresh free-memory reads), and queue
-/// the chat model's reload at its smaller window when the plan cut it.
-fn run_yield(
+fn yield_plan(
     shared: &Arc<ServiceShared>,
-    backends: &mut HashMap<String, Box<dyn ContentBackend>>,
-    mb: u64,
-    free_when_asked: Option<u64>,
+    job_id: &str,
+    backends: &HashMap<String, Box<dyn ContentBackend>>,
+    wanted: u64,
     allow_unload: bool,
-    progress: &mut dyn FnMut(&str),
-) -> Result<String, AssetAiError> {
-    use crate::gpu_yield::{ChatFacts, Resident, Step};
-    let free_before = residency::fresh_free_mb();
-    // What came free since the UI asked counts toward its ask.
-    let wanted = crate::gpu_yield::still_wanted_mb(mb, free_when_asked, free_before);
-    let busy: Vec<String> = shared.jobs.with(|store| store.running_models());
+) -> (crate::gpu_yield::Plan, bool) {
+    use crate::gpu_yield::{ChatFacts, Resident};
+    // The yield job can borrow any model's ID on a hub without chat.
+    let busy = shared.jobs.with(|store| store.running_models_except(Some(job_id)));
     let chat_id = chat_model_id(shared).filter(|id| backends.get(id).is_some_and(|b| b.is_resident()));
-    // The yield job itself runs under the chat model's id; a second job on it
-    // is a chat turn in progress, and its session is not torn down under it.
-    let chat_busy = chat_id.as_ref().is_some_and(|id| busy.iter().filter(|m| *m == id).count() > 1);
+    let chat_busy = chat_id.as_ref().is_some_and(|id| busy.contains(id));
     let memory = crate::gpu_yield::llm_memory();
     let chat = chat_id.as_ref().filter(|_| !chat_busy).map(|id| {
         let m = memory.as_ref().filter(|m| &m.model == id);
@@ -1848,14 +2007,39 @@ fn run_yield(
     let residents: Vec<Resident> = backends
         .iter()
         .filter(|(id, b)| Some(*id) != chat_id.as_ref() && b.is_resident())
-        .map(|(id, _)| Resident {
-            model: id.clone(),
-            mb: crate::control::model_mb(id).unwrap_or(0),
-            busy: busy.iter().any(|m| m == id),
-            held: shared.holds.held(id),
+        .map(|(id, _)| {
+            let voice_pinned = voice_pinned(shared, id);
+            let mb = crate::control::model_mb(id).unwrap_or(0);
+            // A hard yield must still reach Whisper without a device probe.
+            let mb = if voice_pinned && mb == 0 {
+                shared.registry.find(id).map(residency::estimated_peak_mb).unwrap_or(0)
+            } else {
+                mb
+            };
+            Resident { model: id.clone(), mb, busy: busy.contains(id), held: shared.holds.held(id), voice_pinned }
         })
         .collect();
     let plan = crate::gpu_yield::plan(chat.as_ref(), &residents, wanted, allow_unload);
+    (plan, chat_busy)
+}
+
+/// Runs a yield on the model worker: plan from what is resident, carry the
+/// steps out (each eviction verified by fresh free-memory reads), and queue
+/// the chat model's reload at its smaller window when the plan cut it.
+fn run_yield(
+    shared: &Arc<ServiceShared>,
+    job_id: &str,
+    backends: &mut HashMap<String, Box<dyn ContentBackend>>,
+    mb: u64,
+    free_when_asked: Option<u64>,
+    allow_unload: bool,
+    progress: &mut dyn FnMut(&str),
+) -> Result<String, AssetAiError> {
+    use crate::gpu_yield::Step;
+    let free_before = residency::fresh_free_mb();
+    // What came free since the UI asked counts toward its ask.
+    let wanted = crate::gpu_yield::still_wanted_mb(mb, free_when_asked, free_before);
+    let (plan, chat_busy) = yield_plan(shared, job_id, backends, wanted, allow_unload);
     if !plan.steps.is_empty() {
         crate::gpu_yield::note_yield();
     }
@@ -1871,7 +2055,7 @@ fn run_yield(
                 evict_resident(shared, backends, model, progress)?;
                 reload = Some(model.clone());
             }
-            Step::Unload { model, .. } => {
+            Step::Unload { model, .. } | Step::UnloadVoice { model, .. } => {
                 evict_resident(shared, backends, model, progress)?;
             }
             Step::UnloadHeld { model, .. } => {
@@ -1985,9 +2169,9 @@ fn control_json(shared: &Arc<ServiceShared>) -> String {
         _ => None,
     };
 
-    let (running, queued, active, recent) = shared.jobs.with(|store| {
+    let (running, queued, active, recent, gate) = shared.jobs.with(|store| {
         let (running, queued) = store.counts();
-        (running, queued, store.active_status_json(), store.recent_finished(crate::control::RECENT))
+        (running, queued, store.active_status_json(), store.recent_finished(crate::control::RECENT), store.preempt_gate.clone())
     });
     let mut active_by_model: HashMap<String, usize> = HashMap::new();
     let mut swapping: Vec<String> = Vec::new();
@@ -2177,6 +2361,9 @@ fn control_json(shared: &Arc<ServiceShared>) -> String {
                 ("used_mb", num(used)),
                 ("free_mb", num(gpu.vram_free_mb)),
                 ("hub_mb", num(hub_mb)),
+                ("voice_pinned", Value::Bool(shared.voice_pinned.load(std::sync::atomic::Ordering::Relaxed))),
+                ("preempt_count", Value::Int(gate.preempt_count() as i64)),
+                ("total_pause_us", Value::Int(gate.total_pause_us() as i64)),
                 // What the desktop's UI keeps free (POST /control/yield); 0 = none.
                 ("ui_reserve_mb", Value::Int(crate::gpu_yield::ui_reserve_mb() as i64)),
             ]),
@@ -2225,6 +2412,9 @@ fn route_post_by(shared: &Arc<ServiceShared>, caller: &makepad_network::fleet::f
     // chat job applies it at once); persisted.
     if path == "/llm/context" {
         return set_llm_context(shared, caller, body);
+    }
+    if path == "/control/pacing" {
+        return control_pacing(&shared.pacing, body);
     }
     if path == "/control/model" {
         return control_model(shared, caller, body);
@@ -2357,6 +2547,10 @@ fn route_post_by(shared: &Arc<ServiceShared>, caller: &makepad_network::fleet::f
         };
     }
     if path == "/realtime" {
+        #[cfg(feature = "stt")]
+        if let Some(reply) = stt::open(shared, caller, body) {
+            return reply;
+        }
         return route_realtime_post(shared, body);
     }
     if let Some(parsed) = generate {
@@ -2366,18 +2560,42 @@ fn route_post_by(shared: &Arc<ServiceShared>, caller: &makepad_network::fleet::f
 }
 
 mod routed;
+#[cfg(feature = "stt")]
+mod stt;
 
 /// A `/generate` body, or the 400 that answers it.
 fn parse_generate(body: &[u8]) -> Result<GenerateRequestJson, HttpServerResponse> {
     let text = std::str::from_utf8(body).map_err(|_| error_json(400, "request body is not utf-8".to_string()))?;
     // Lenient: unknown fields are allowed so params can grow without
     // breaking older services.
-    GenerateRequestJson::deserialize_json_lenient(text).map_err(|e| error_json(400, format!("bad generate request: {e:?}")))
+    crate::protocol::deserialize_generate_request_lenient(text)
+        .map_err(|e| error_json(400, format!("bad generate request: {e:?}")))
 }
 
 #[cfg(test)]
 fn route_generate(shared: &Arc<ServiceShared>, caller: &makepad_network::fleet::front::Caller, body: &[u8]) -> HttpServerResponse {
     route_parsed_generate(shared, caller, parse_generate(body))
+}
+
+fn is_codex_turn(spec: &ModelSpec, params: &GenerateParams) -> bool {
+    spec.backend == crate::codex_hub::BACKEND && params.target_domain == "chat" && !params.pull_only && params.control.is_none()
+}
+
+/// A Codex chat has its own cloud process. Local decode shares lanes only when the GPU
+/// operator enabled them. Pulls and Codex model controls stay on the ordinary worker.
+fn generate_class(spec: &ModelSpec, params: &GenerateParams, llm_lanes: usize) -> crate::jobs::JobClass {
+    use crate::jobs::JobClass;
+    use crate::registry::Domain;
+    if !params.pull_only && params.control.is_none()
+        && (spec.domain == Domain::Stt || (spec.domain == Domain::Speech && params.stream)) {
+        JobClass::SpeechRealtime
+    } else if is_codex_turn(spec, params) {
+        JobClass::Codex
+    } else if spec.backend == "llm" && llm_lanes > 1 && !params.pull_only {
+        JobClass::Chat
+    } else {
+        JobClass::Heavy
+    }
 }
 
 fn route_parsed_generate(shared: &Arc<ServiceShared>, caller: &makepad_network::fleet::front::Caller, parsed: Result<GenerateRequestJson, HttpServerResponse>) -> HttpServerResponse {
@@ -2442,7 +2660,7 @@ fn route_parsed_generate(shared: &Arc<ServiceShared>, caller: &makepad_network::
     }
     // Validate before submission: a bad picture gets a 400 and leaves the resident session alone.
     if !params.chat_images.is_empty() {
-        let sees = (spec.backend == "llm" && spec.file_by_role("mmproj").is_some()) || spec.backend == crate::claude_cli::BACKEND;
+        let sees = (spec.backend == "llm" && spec.file_by_role("mmproj").is_some()) || crate::chat_wire::is_fleet_cli(&spec.backend);
         if !sees {
             return error_json(400, format!("model {} cannot look at pictures", spec.id));
         }
@@ -2466,28 +2684,7 @@ fn route_parsed_generate(shared: &Arc<ServiceShared>, caller: &makepad_network::
             return error_json(400, e);
         }
     }
-    // Admission class. Chat rides the lane worker, which serves several turns
-    // from one resident model, so those turns admit alongside each other and
-    // alongside heavy work. Everything else keeps one-at-a-time.
-    //
-    // `pull_only` is HEAVY even for the llm backend: it downloads and verifies
-    // gigabytes and never reaches a lane, so admitting it as chat would let a
-    // pull occupy a lane slot a conversation is waiting for.
-    //
-    // And only on a box configured for lanes. At one lane there is nothing to
-    // batch, so the only thing the split would buy is running a chat turn
-    // CONCURRENTLY with a heavy generation on a GPU sized for one of them —
-    // a VRAM decision an operator should opt into, not one a default should
-    // make. `MAKEPAD_ASSET_AI_LLM_LANES` unset therefore keeps exactly today's
-    // behaviour, everywhere.
-    let class = if spec.backend == "llm"
-        && !params.pull_only
-        && crate::llm_backend::configured_lane_count() > 1
-    {
-        crate::jobs::JobClass::Chat
-    } else {
-        crate::jobs::JobClass::Heavy
-    };
+    let class = generate_class(spec, &params, crate::llm_backend::configured_lane_count());
     let origin = request.origin_key.clone().map(|node_key| crate::lease::Origin {
         node_key: scoped_origin(caller, &node_key),
         epoch: request.origin_epoch.unwrap_or(0),
@@ -2500,13 +2697,14 @@ fn route_parsed_generate(shared: &Arc<ServiceShared>, caller: &makepad_network::
     );
     use crate::jobs::QueueClass;
     let chat_reply = !params.pull_only && params.target_domain == "chat"
-        && (spec.backend == "llm" || spec.backend == crate::claude_cli::BACKEND);
+        && (spec.backend == "llm" || crate::chat_wire::is_fleet_cli(&spec.backend));
     let queue_class = match request.queue_class.as_deref() {
+        Some("realtime") => QueueClass::Realtime,
         Some("interactive") => QueueClass::Interactive,
         None if chat_reply => QueueClass::Interactive,
         Some("batch") | None => QueueClass::Batch,
         Some(other) => {
-            return error_json(400, format!("unknown queue_class {other:?} (expected \"interactive\" or \"batch\")"));
+            return error_json(400, format!("unknown queue_class {other:?} (expected \"realtime\", \"interactive\" or \"batch\")"));
         }
     };
     match shared.jobs.with(|store| store.enqueue(JobParams::Generate(params), policy, class, queue_class)) {
@@ -2661,7 +2859,7 @@ fn health_json(shared: &Arc<ServiceShared>) -> HealthJson {
                         .is_none()
                 }))
         })
-        .map(|spec| crate::claude_cli::advertised_domain(spec).to_string())
+        .map(|spec| spec.advertised_domain().to_string())
         .collect();
     // Same llm weights serve conversational chat; advertise it so FleetQwen
     // stops treating every turn as a text-expander fallback.
@@ -2706,10 +2904,16 @@ fn health_json(shared: &Arc<ServiceShared>) -> HealthJson {
         // trip it is on (see `crate::realtime_wire::SeedOutputMessageJson`).
         // `audio_stream`: this build has an audio live backend (`mrt3`), whose
         // sessions stream PCM16/F32 frames both ways (`crate::realtime_audio`).
+        // `stt_stream`: an utterance's PCM goes up a socket as it is spoken and
+        // partial and final transcripts come back (`crate::speech::remote`).
         realtime: Some({
             let mut realtime = vec!["seed_output".to_string(), "anchor_follow".to_string()];
             if cfg!(feature = "audio") {
                 realtime.push("audio_stream".to_string());
+            }
+            #[cfg(feature = "stt")]
+            if shared.registry.models.iter().any(|spec| spec.backend == "whisper") {
+                realtime.push(crate::speech::remote::STT_STREAM.to_string());
             }
             realtime
         }),
@@ -2801,7 +3005,7 @@ fn models_json(shared: &Arc<ServiceShared>) -> ModelsJson {
             let host = crate::ram::host_estimate(spec);
             ModelInfoJson {
                 id: spec.id.clone(),
-                domain: crate::claude_cli::advertised_domain(spec).to_string(),
+                domain: spec.advertised_domain().to_string(),
                 backend: spec.backend.clone(),
                 available,
                 gated: spec.gated,
@@ -2888,30 +3092,41 @@ fn model_revision(spec: &ModelSpec) -> Option<String> {
 // Worker: executes one job at a time, keeps backends alive across jobs
 // ---------------------------------------------------------------------------
 
-/// The chat admission class: one turn per lane, all of them in flight at once.
-///
-/// It runs the SAME `execute_job` as the heavy worker. The whole difference is
-/// which class it takes from — and that `execute_job` releases the backend
-/// registry before generating whenever the backend hands out a concurrent
-/// handle, which the resident LLM does and nothing else does.
+/// One worker per speech, local decode or Codex slot. Each pool takes jobs
+/// from its own admission class with shared job status and cancellation.
 ///
 /// It never sweeps for idle eviction. Retiring a resident is the heavy
 /// worker's business, and a chat worker doing it between turns could evict the
 /// model its own next turn needs.
-fn chat_worker_loop(shared: Arc<ServiceShared>) {
+fn lane_worker_loop(shared: Arc<ServiceShared>, class: crate::jobs::JobClass) {
+    #[cfg(target_os = "macos")]
+    REALTIME.set(class == crate::jobs::JobClass::SpeechRealtime);
+    #[cfg(all(any(target_os = "linux", windows), feature = "cuda"))]
+    {
+        use makepad_ai_cuda::CudaStreamPriority;
+        makepad_ai_cuda::set_worker_priority(match class {
+            crate::jobs::JobClass::SpeechRealtime => CudaStreamPriority::Realtime,
+            crate::jobs::JobClass::Chat => CudaStreamPriority::Interactive,
+            _ => CudaStreamPriority::Background,
+        });
+    }
     while !shared.stopped.load(std::sync::atomic::Ordering::SeqCst) {
         let Some(job_id) = shared
             .jobs
-            .wait_take_next_of(crate::jobs::JobClass::Chat, Duration::from_millis(500))
+            .wait_take_next_of(class, Duration::from_millis(500))
         else {
             continue;
         };
         let is_live = shared.jobs.with(|store| store.is_live(&job_id));
+        // An utterance's record is not kept: nobody polls it, and at one per utterance it
+        // would push other jobs' results out of retention.
+        #[cfg(feature = "stt")]
+        let utterance = shared.stt_sessions.lock().unwrap().contains_key(&job_id);
         let result = if is_live {
             // A live session owns the device frame by frame; it is not a chat
             // turn and must not have been admitted here.
             Err(AssetAiError::Backend(
-                "a live session cannot run in the chat admission class".to_string(),
+                "a live session requires the heavy admission class".to_string(),
             ))
         } else {
             execute_job(&shared, &job_id)
@@ -2919,16 +3134,22 @@ fn chat_worker_loop(shared: Arc<ServiceShared>) {
         match result {
             Ok(artifacts) => shared.jobs.with(|store| store.finish(&job_id, artifacts)),
             Err(AssetAiError::Cancelled) => {
-                free_after_cancel(&shared, &job_id);
+                if class != crate::jobs::JobClass::Codex { free_after_cancel(&shared, &job_id); }
                 shared.jobs.with(|store| store.cancelled(&job_id))
             }
             Err(e) => shared.jobs.with(|store| store.fail(&job_id, e.to_string())),
+        }
+        #[cfg(feature = "stt")]
+        if utterance {
+            if let Some(job) = shared.jobs.with(|store| store.discard_finished(&job_id)) {
+                purge_jobs(&shared, std::slice::from_ref(&job));
+            }
         }
         apply_finished_retention(&shared);
     }
 }
 
-fn worker_loop(shared: Arc<ServiceShared>, chat_threads: Vec<JoinHandle<()>>) {
+fn worker_loop(shared: Arc<ServiceShared>, lane_threads: Vec<JoinHandle<()>>) {
     let mut last_empty_vram_refresh = Instant::now();
     // Whether the device caches this thread owns have already been released
     // for the current idle stretch. Cleared the moment a job runs, so the
@@ -2988,7 +3209,7 @@ fn worker_loop(shared: Arc<ServiceShared>, chat_threads: Vec<JoinHandle<()>>) {
     }
     // Chat turns can still access the backend map after their concurrent handle
     // drops. Join the lanes before unloading and clearing it on this worker.
-    for thread in chat_threads {
+    for thread in lane_threads {
         let _ = thread.join();
     }
     with_backends(&shared, |backends| {
@@ -3040,7 +3261,7 @@ fn release_for_local_use(shared: &Arc<ServiceShared>) {
                 Err(error) => { released = false; set_model_state(shared, id, ModelTrack::Error(format!("local-use unload failed: {error}"))); }
             }
         }
-        if released && !any_backend_resident(backends) {
+        if released && !any_backend_resident(shared, backends) {
             trim_worker_thread_cached_pool(shared, backends, &mut |_| {});
             shared.activity.retirement_finished();
         }
@@ -3093,7 +3314,7 @@ fn release_orphaned_device_caches(
     let before = trimmed.before_free_mb;
     let after = trimmed.after_free_mb();
     with_backends(shared, |backends| {
-        if !any_backend_resident(backends) {
+        if !any_backend_resident(shared, backends) {
             shared.vram_usable.refresh_from_gpu(&trimmed.after_gpu);
         }
     });
@@ -3171,12 +3392,14 @@ fn idle_evict_sweep(shared: &Arc<ServiceShared>) {
         return;
     };
     let idle: Vec<String> = with_backends(shared, |backends| {
+        let busy = shared.jobs.with(|store| store.running_models());
         let last_used = shared.last_used.lock().unwrap();
         backends
             .iter()
             .filter(|(model_id, backend)| {
                 backend.is_resident()
                     && !kept(shared, model_id)
+                    && !busy.contains(model_id)
                     && last_used
                         .get(*model_id)
                         .map(|at| at.elapsed() >= window)
@@ -3191,6 +3414,9 @@ fn idle_evict_sweep(shared: &Arc<ServiceShared>) {
         // be slow, and a chat turn waiting to LOAD behind an eviction of a
         // model it does not care about is the queue this whole change removes.
         let result = with_backends(shared, |backends| {
+            if kept(shared, &model_id) || shared.jobs.with(|store| store.running_models().contains(&model_id)) {
+                return Ok(None);
+            }
             evict_resident(shared, backends, &model_id, &mut |_| {})
         });
         match result {
@@ -3213,12 +3439,32 @@ fn with_backends<R>(
     f(&mut guard)
 }
 
+/// The running slot keeps this model exclusive and off eviction lists.
+/// Return it on both success and error before handling cancellation or OOM.
+/// Holding the registry across a paused step would also block speech.
+fn with_exclusive_backend<R>(
+    shared: &ServiceShared,
+    model: &str,
+    run: impl FnOnce(&mut dyn ContentBackend) -> R,
+) -> R {
+    let (id, mut backend) = with_backends(shared, |backends| {
+        let entry = backends.remove_entry(model).unwrap();
+        shared.exclusive_backends.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        entry
+    });
+    let result = run(backend.as_mut());
+    with_backends(shared, |backends| {
+        let previous = backends.insert(id, backend);
+        shared.exclusive_backends.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        debug_assert!(previous.is_none());
+    });
+    result
+}
+
 fn execute_job(
     shared: &Arc<ServiceShared>,
     job_id: &str,
 ) -> Result<Vec<ArtifactRefJson>, AssetAiError> {
-    // Where the job's time goes, logged once it is done (`[job]`).
-    let began = Instant::now();
     let params = match shared.jobs.with(|store| store.take_params(job_id)) {
         Some(JobParams::Generate(params)) => params,
         Some(JobParams::Live(_)) => {
@@ -3226,8 +3472,20 @@ fn execute_job(
                 "job {job_id} is a live session, not an ordinary generate job"
             )))
         }
+        #[cfg(feature = "stt")]
+        Some(JobParams::Stt { .. }) => return stt::execute(shared, job_id),
         None => return Err(AssetAiError::Backend(format!("job {job_id} has no params"))),
     };
+    run_generate(shared, job_id, params)
+}
+
+fn run_generate(
+    shared: &Arc<ServiceShared>,
+    job_id: &str,
+    params: GenerateParams,
+) -> Result<Vec<ArtifactRefJson>, AssetAiError> {
+    // Where the job's time goes, logged once it is done (`[job]`).
+    let began = Instant::now();
     let memory_only = params.memory_only;
     let spec = shared
         .registry
@@ -3238,7 +3496,7 @@ fn execute_job(
     let gpu = shared.gpu.get();
     // A generation the model cannot fit next to the UI runs on the same family's
     // quantised variant when it is on disk; the job then reports that model.
-    let spec = match (params.control.is_none() && !params.pull_only).then(|| fitting_variant(shared, &spec, &gpu)).flatten() {
+    let spec = match (spec.backend != crate::codex_hub::BACKEND && params.control.is_none() && !params.pull_only).then(|| fitting_variant(shared, &spec, &gpu)).flatten() {
         Some((variant, why)) => {
             crate::gpu_yield::note_policy(format!("ran {} for {}: {why}", variant.id, spec.id));
             shared.jobs.with(|store| {
@@ -3255,10 +3513,10 @@ fn execute_job(
 
     // Cancellation participates in every lifecycle stage, including a
     // multi-gigabyte first pull and conversion. Fetch it before preparation.
-    let cancel = shared
-        .jobs
-        .with(|store| store.cancel_token(job_id))
-        .unwrap_or_default();
+    let (cancel, speech_gate) = shared.jobs.with(|store| {
+        let speech = store.class_of(job_id) == crate::jobs::JobClass::SpeechRealtime;
+        (store.cancel_token(job_id).unwrap_or_default(), speech.then(|| store.preempt_gate.clone()))
+    });
     cancel.check()?;
 
     // The UI asked for GPU memory: give it back in steps (`crate::gpu_yield`).
@@ -3270,7 +3528,7 @@ fn execute_job(
             // moment -- never under a generation (this job runs under the chat
             // model's id; any other job on it is a turn in progress).
             let chat = chat_model_id(shared);
-            while chat.as_ref().is_some_and(|id| shared.jobs.with(|store| store.running_models().iter().filter(|m| *m == id).count() > 1)) {
+            while chat.as_ref().is_some_and(|id| shared.jobs.with(|store| store.running_models_except(Some(job_id)).contains(id))) {
                 cancel.check()?;
                 shared.jobs.with(|store| store.set_progress(job_id, "relief: waiting for the chat model to be idle", 0.2));
                 std::thread::sleep(Duration::from_millis(250));
@@ -3284,7 +3542,7 @@ fn execute_job(
             return Ok(Vec::new());
         }
         let report = with_backends(shared, |backends| {
-            run_yield(shared, backends, mb, free_mb, unload, &mut |stage| {
+            run_yield(shared, job_id, backends, mb, free_mb, unload, &mut |stage| {
                 progress_shared.jobs.with(|store| store.set_progress(&job, stage, 0.5))
             })
         })?;
@@ -3298,10 +3556,7 @@ fn execute_job(
     // A control-panel unload: retire the resident on this thread (its device
     // caches live here) and verify the memory came back.
     if params.control == Some(crate::backend::ModelControl::Unload) {
-        let others = shared.jobs.with(|store| {
-            store.running_models().iter().filter(|m| **m == spec.id).count()
-        });
-        if others > 1 {
+        if shared.jobs.with(|store| store.running_models_except(Some(job_id)).contains(&spec.id)) {
             return Err(AssetAiError::Busy);
         }
         let job = job_id.to_string();
@@ -3320,6 +3575,13 @@ fn execute_job(
         }
         shared.jobs.with(|store| store.set_progress(job_id, "unloaded", 1.0));
         return Ok(Vec::new());
+    }
+
+    // A Codex process owns no device or resident model and skips the registry.
+    if is_codex_turn(&spec, &params) {
+        let backend = create_backend(&spec)?.concurrent().ok_or_else(||
+            AssetAiError::Backend("Codex backend did not supply an independent turn".into()))?;
+        return execute_codex_turn(shared, job_id, &spec, &params, backend.as_ref(), &cancel, began);
     }
 
     // Backend construction is required only to select a backend-specific
@@ -3414,10 +3676,16 @@ fn execute_job(
         cancel: &cancel,
         progress: &mut load_progress,
     };
-    let (prepare, resident) = with_backends(shared, |backends| {
-        let backend = backends.get_mut(&spec.id).unwrap();
+    // A long download must not lock speech out of a warm backend. Only
+    // the LLM can have multiple lanes preparing the same resident.
+    let mut prepare = |backend: &mut dyn ContentBackend| {
         (backend.prepare_artifacts(&mut ctx), backend.is_resident())
-    });
+    };
+    let (prepare, resident) = if spec.backend == "llm" {
+        with_backends(shared, |backends| prepare(backends.get_mut(&spec.id).unwrap().as_mut()))
+    } else {
+        with_exclusive_backend(shared, &spec.id, prepare)
+    };
     match prepare {
         Ok(()) => set_model_state(
             shared,
@@ -3460,17 +3728,10 @@ fn execute_job(
         return Ok(Vec::new());
     }
 
-    // One service owns one GPU execution lane. Before a different resident
-    // runtime loads, the admission gate deterministically retires other
-    // residents (LRU first, pins last), VERIFIES each teardown's freed VRAM
-    // through fresh NVML reads, and only then admits the load when free
-    // memory covers the model's registry estimate plus the safety reserve.
-    // Disk artifacts remain Ready, so switching back is a warm-from-disk
-    // load, not a pull. See crate::residency for the policy contract.
+    // All workers share device admission. Eviction skips running models
+    // and checks fresh free memory before admitting the next load.
     cancel.check()?;
-    with_backends(shared, |backends| {
-        admit_for_load(shared, backends, &spec, job_id, &cancel)
-    })?;
+    admit_for_load(shared, &spec, job_id, &cancel)?;
     admit_host(shared, &spec, job_id, &cancel)?;
     cancel.check()?;
     let admitted = began.elapsed();
@@ -3494,11 +3755,7 @@ fn execute_job(
     // Host memory the model takes: its peak over the load and this first job.
     let mut host_window = if cold { crate::ram::PeakWindow::open() } else { None };
     let generated: Vec<crate::backend::ArtifactData> = loop {
-        // Load under the lock; GENERATE outside it. `concurrent()` is taken
-        // here, while the registry is still held, and used after it is
-        // released — that is the whole seam. A backend that returns None keeps
-        // exactly today's behaviour: generation re-takes the lock and holds it
-        // for the duration, so the device stays one-job-at-a-time for it.
+        // Load under the registry lock. Each generation below runs outside it.
         let load_started = Instant::now();
         let model_mb_before = crate::control::model_mb(&spec.id);
         let (load_error, concurrent) = with_backends(shared, |backends| {
@@ -3613,16 +3870,13 @@ fn execute_job(
                     store.update_serving(&serving_job, |serving| update.apply(serving));
                 });
             };
+            cancel.yield_if_preempted()?;
             match &concurrent {
-                Some(handle) => handle.generate_streamed(
-                    &params,
-                    &mut progress_sink,
-                    &mut text_sink,
-                    &mut serving_sink,
-                    &cancel,
-                ),
-                None => with_backends(shared, |backends| {
-                    let backend = backends.get_mut(&spec.id).unwrap();
+                Some(handle) => {
+                    let _voice = speech_gate.as_ref().map(|gate| shared.pacing.speech_burst(gate));
+                    handle.generate_streamed(&params, &mut progress_sink, &mut text_sink, &mut serving_sink, &cancel)
+                }
+                None => with_exclusive_backend(shared, &spec.id, |backend| {
                     cancel.check()?;
                     // A streaming job publishes each finished piece (a speech clause)
                     // as a partial artifact the moment it exists.
@@ -3637,6 +3891,9 @@ fn execute_job(
                             index += 1;
                         })));
                     }
+                    // Hold priority only for the burst, outside the backend
+                    // registry, memory admission and artifact storage.
+                    let _voice = speech_gate.as_ref().map(|gate| shared.pacing.speech_burst(gate));
                     let result = backend.generate_streamed_serving(
                         &params,
                         &mut progress_sink,
@@ -3743,6 +4000,72 @@ fn execute_job(
         .unwrap()
         .insert(spec.id.clone(), Instant::now());
 
+    let refs = persist_generated(shared, job_id, generated, memory_only)?;
+    log_job_times(shared, job_id, &spec.id, began.elapsed(), JobTimes {
+        prepare: prepared, admit: admitted.saturating_sub(prepared), load: loading,
+        generate: generating, store: began.elapsed().saturating_sub(generated_at),
+    });
+    Ok(refs)
+}
+
+struct JobTimes {
+    prepare: Duration,
+    admit: Duration,
+    load: Duration,
+    generate: Duration,
+    store: Duration,
+}
+
+fn log_job_times(shared: &ServiceShared, job_id: &str, model: &str, total: Duration, times: JobTimes) {
+    let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+    let caller = match crate::control::job_meta(job_id) {
+        Some(meta) => match meta.app {
+            Some(app) => format!("{} (app {app})", meta.client),
+            None => meta.client,
+        },
+        None => "?".to_string(),
+    };
+    eprintln!(
+        "[job] {job_id} {} for {caller}: queued {} ms, prepare {:.0} ms, admit {:.0} ms, load {:.0} ms, generate {:.0} ms, store {:.0} ms; {:.0} ms",
+        model,
+        shared.jobs.with(|store| store.waited_ms(job_id)).map_or("?".to_string(), |w| w.to_string()),
+        ms(times.prepare),
+        ms(times.admit),
+        ms(times.load),
+        ms(times.generate),
+        ms(times.store),
+        ms(total),
+    );
+}
+
+fn execute_codex_turn(
+    shared: &Arc<ServiceShared>, job_id: &str, spec: &ModelSpec, params: &GenerateParams,
+    backend: &dyn crate::backend::ConcurrentBackend, cancel: &crate::backend::CancelToken, began: Instant,
+) -> Result<Vec<ArtifactRefJson>, AssetAiError> {
+    let prepared = began.elapsed();
+    admit_host(shared, spec, job_id, cancel)?;
+    cancel.check()?;
+    let admitted = began.elapsed();
+    set_model_state(shared, &spec.id, ModelTrack::Ready);
+    let result = backend.generate_streamed(params,
+        &mut |stage, fraction| shared.jobs.with(|store| store.set_progress(job_id, stage, fraction)),
+        &mut |text| shared.jobs.with(|store| store.set_partial_text(job_id, text.to_string())),
+        &mut |update| shared.jobs.with(|store| store.update_serving(job_id, |serving| update.apply(serving))),
+        cancel)?;
+    cancel.check()?;
+    let generated = began.elapsed();
+    shared.last_used.lock().unwrap().insert(spec.id.clone(), Instant::now());
+    let refs = persist_generated(shared, job_id, result, params.memory_only)?;
+    let total = began.elapsed();
+    log_job_times(shared, job_id, &spec.id, total, JobTimes {
+        prepare: prepared, admit: admitted - prepared, load: Duration::ZERO,
+        generate: generated - admitted, store: total - generated,
+    });
+    Ok(refs)
+}
+
+fn persist_generated(shared: &Arc<ServiceShared>, job_id: &str, generated: Vec<crate::backend::ArtifactData>, memory_only: bool)
+    -> Result<Vec<ArtifactRefJson>, AssetAiError> {
     // Persist artifacts and hand out ids: files, or for a memory-only job
     // bytes in this map alone.
     let dir = shared.cache_dir.join("artifacts").join(job_id);
@@ -3799,25 +4122,6 @@ fn execute_job(
             byte_len: Some(byte_len),
         });
     }
-    let ms = |d: Duration| d.as_secs_f64() * 1000.0;
-    let caller = match crate::control::job_meta(job_id) {
-        Some(meta) => match meta.app {
-            Some(app) => format!("{} (app {app})", meta.client),
-            None => meta.client,
-        },
-        None => "?".to_string(),
-    };
-    eprintln!(
-        "[job] {job_id} {} for {caller}: queued {} ms, prepare {:.0} ms, admit {:.0} ms, load {:.0} ms, generate {:.0} ms, store {:.0} ms; {:.0} ms",
-        spec.id,
-        shared.jobs.with(|store| store.waited_ms(job_id)).map_or("?".to_string(), |w| w.to_string()),
-        ms(prepared),
-        ms(admitted.saturating_sub(prepared)),
-        ms(loading),
-        ms(generating),
-        ms(began.elapsed().saturating_sub(generated_at)),
-        ms(began.elapsed()),
-    );
     Ok(refs)
 }
 
@@ -3898,6 +4202,10 @@ fn execute_live_job(
                 "job {job_id} is an ordinary generate job, not a live session"
             )))
         }
+        #[cfg(feature = "stt")]
+        Some(JobParams::Stt { .. }) => {
+            return Err(AssetAiError::Backend(format!("job {job_id} is an STT stream, not a live session")))
+        }
         None => return Err(AssetAiError::Backend(format!("job {job_id} has no params"))),
     };
     let spec = shared
@@ -3918,18 +4226,14 @@ fn execute_live_job(
         .with(|store| store.cancel_token(job_id))
         .unwrap_or_default();
 
-    // Host memory first: a wait for it holds no lock. The session then holds the backends
-    // for as long as it runs.
-    let host = admit_host(shared, &spec, job_id, &cancel);
-    let mut guard = shared.backends.lock().unwrap();
-    let backends = &mut *guard;
     let result: Result<(), AssetAiError> = (|| {
-        host?;
+        admit_host(shared, &spec, job_id, &cancel)?;
         model_availability(&spec, &shared.gpu.get(), shared.residency.reserve_mb)
             .map_err(|reason| AssetAiError::Unavailable(format!("model {}: {reason}", spec.id)))?;
         crate::disk_space::check_model(&spec, &shared.cache_dir)?;
         cancel.check()?;
 
+        let mut backends = shared.backends.lock().unwrap();
         if !backends.contains_key(&spec.id) {
             backends.insert(spec.id.clone(), create_backend(&spec)?);
         }
@@ -4006,16 +4310,15 @@ fn execute_live_job(
             cancel: &cancel,
             progress: &mut load_progress,
         };
-        {
-            let backend = backends.get_mut(&spec.id).unwrap();
-            backend.prepare_artifacts(&mut ctx)?;
-        }
+        drop(backends);
+        with_exclusive_backend(shared, &spec.id, |backend| backend.prepare_artifacts(&mut ctx))?;
         cancel.check()?;
 
-        admit_for_load(shared, backends, &spec, job_id, &cancel)?;
+        admit_for_load(shared, &spec, job_id, &cancel)?;
         cancel.check()?;
         shared.last_used.lock().unwrap().insert(spec.id.clone(), Instant::now());
 
+        let mut backends = shared.backends.lock().unwrap();
         let mut oom_retried = false;
         loop {
             let load_error = {
@@ -4043,7 +4346,7 @@ fn execute_live_job(
             let Some(error) = load_error else { break };
             if !oom_retried && residency::error_is_oom(&error) && residency::fresh_free_mb().is_some() {
                 oom_retried = true;
-                oom_evict_all_others(shared, backends, &spec.id, job_id, &error)?;
+                oom_evict_all_others(shared, &mut backends, &spec.id, job_id, &error)?;
                 continue;
             }
             set_model_state(
@@ -4070,8 +4373,8 @@ fn execute_live_job(
                 .jobs
                 .with(|store| store.set_live_progress(&progress_job, stage, frames_in, frames_out, fps));
         };
-        let backend = backends.get_mut(&spec.id).unwrap();
-        cancel.check()?;
+        drop(backends);
+        cancel.yield_if_preempted()?;
         // A live loop runs the same phases frame after frame on this thread:
         // their GPU working memory stays between them for the session and is
         // freed when it ends (said in the log), rather than freed and taken
@@ -4079,7 +4382,9 @@ fn execute_live_job(
         // allocation runs short (`gpu_pool_give_back`).
         #[cfg(feature = "ai-common")]
         let _keep = makepad_ai_common::backend::gpu_pool_keep();
-        crate::realtime::run_live(&session, backend.as_mut(), &cancel, &mut progress_sink)
+        with_exclusive_backend(shared, &spec.id, |backend| {
+            crate::realtime::run_live(&session, backend, &cancel, &mut progress_sink)
+        })
     })();
 
     // Tell every connected client why the session ended, then close their
@@ -4098,6 +4403,7 @@ fn execute_live_job(
     session.finish_and_close(terminal);
     shared.realtime_sessions.lock().unwrap().remove(job_id);
 
+    let mut backends = shared.backends.lock().unwrap();
     if let Some(backend) = backends.get_mut(&spec.id) {
         if let Err(error) = &result {
             if !backend.resident_is_healthy_after_error(error) {
@@ -4209,6 +4515,7 @@ fn resident_others_lru(
         .filter(|(model_id, backend)| {
             model_id.as_str() != keep
                 && backend.is_resident()
+                && !voice_pinned(shared, model_id)
                 && !busy.iter().any(|running| running == *model_id)
         })
         .map(|(model_id, _)| (model_id.clone(), last_used.get(model_id).copied()))
@@ -4222,22 +4529,18 @@ fn resident_others_lru(
     out.into_iter().map(|(model_id, _)| model_id).collect()
 }
 
-/// True while ANY backend still admits to holding model state. Deliberately
-/// the same self-report `resident_others_lru` trusts: this is the guard on
-/// flushing the worker thread's shared device caches, and flushing those while
-/// a model that DOES report residency is live would pull the buffers out from
-/// under it. Under-reporting backends only make this answer `false` sooner,
-/// which is the safe direction — it means the flush happens, and a model that
-/// lied about residency has nothing left to invalidate anyway.
-fn any_backend_resident(backends: &HashMap<String, Box<dyn ContentBackend>>) -> bool {
-    backends.values().any(|backend| backend.is_resident())
+/// Workers transfer exclusive models under this same registry lock, so
+/// an empty map alone does not mean we can flush the device caches.
+fn any_backend_resident(shared: &ServiceShared, backends: &HashMap<String, Box<dyn ContentBackend>>) -> bool {
+    shared.exclusive_backends.load(std::sync::atomic::Ordering::Relaxed) != 0
+        || backends.values().any(|backend| backend.is_resident())
 }
 
 fn refresh_usable_vram_if_idle(
     shared: &Arc<ServiceShared>,
     backends: &HashMap<String, Box<dyn ContentBackend>>,
 ) {
-    if !any_backend_resident(backends)
+    if !any_backend_resident(shared, backends)
         && shared.jobs.with(|store| store.running_models().is_empty())
     {
         shared.vram_usable.refresh();
@@ -4255,7 +4558,7 @@ fn trim_worker_thread_cached_pool(
     let trimmed = residency::trim_cached_pool_with(crate::gpu::query_gpu, || {
         release_worker_thread_device_caches(progress);
     });
-    if !any_backend_resident(backends) {
+    if !any_backend_resident(shared, backends) {
         shared.vram_usable.refresh_from_gpu(&trimmed.after_gpu);
     }
     trimmed
@@ -4316,7 +4619,7 @@ fn evict_resident(
     // invalidate, and re-uploading on the next miss is exactly what the cache
     // is designed for. This is the step whose absence left the card full while
     // the service reported it empty.
-    let pool_trim = (!any_backend_resident(backends))
+    let pool_trim = (!any_backend_resident(shared, backends))
         .then(|| trim_worker_thread_cached_pool(shared, backends, progress));
     if let (Some(before), true) = (before, est_mb > 0) {
         // Expect at least a quarter of the estimate back (estimates are
@@ -4356,7 +4659,7 @@ fn evict_resident(
         // post-wait reading when nothing is resident, or the node keeps
         // advertising a card that "can free 2 GB" until its next restart and
         // lists a model it is running as too small.
-        if !any_backend_resident(backends) {
+        if !any_backend_resident(shared, backends) {
             shared.vram_usable.refresh();
         }
         // A retire that frees almost nothing is the failure this whole path
@@ -4465,7 +4768,8 @@ fn admit_host(
 ) -> Result<(), AssetAiError> {
     let estimate = crate::ram::host_estimate(spec);
     if estimate.mb == 0
-        || with_backends(shared, |backends| backends.get(&spec.id).is_some_and(|backend| backend.is_resident()))
+        || (spec.backend != crate::codex_hub::BACKEND
+            && with_backends(shared, |backends| backends.get(&spec.id).is_some_and(|backend| backend.is_resident())))
     {
         return Ok(());
     }
@@ -4515,7 +4819,7 @@ fn admit_host(
         return Ok(());
     }
     // While this job waits, it is no reason for another waiting job to wait.
-    let _waiting = HostWaiter::enter(&spec.id);
+    let _waiting = MemoryWaiter::enter(&spec.id);
     let mut said = None;
     loop {
         cancel.check()?;
@@ -4536,7 +4840,7 @@ fn admit_host(
             }
         }
         let running = shared.jobs.with(|store| store.running_models());
-        let others: Vec<String> = running.into_iter().filter(|model| model != &spec.id && !HostWaiter::waits(model)).collect();
+        let others: Vec<String> = running.into_iter().filter(|model| model != &spec.id && !MemoryWaiter::waits(model)).collect();
         if others.is_empty() {
             let instead = host_fits_instead(shared, spec, facts.free_mb, reserve);
             eprintln!(
@@ -4563,29 +4867,28 @@ fn admit_host(
     }
 }
 
-/// The models whose jobs wait in [`admit_host`] (a waiting job holds no memory: it never keeps
-/// another waiting).
-struct HostWaiter(String);
+/// Models queued for host or GPU memory must not wait on one another.
+struct MemoryWaiter(String);
 
-fn host_waiters() -> &'static Mutex<Vec<String>> {
+fn memory_waiters() -> &'static Mutex<Vec<String>> {
     static WAITERS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
     WAITERS.get_or_init(Default::default)
 }
 
-impl HostWaiter {
+impl MemoryWaiter {
     fn enter(model: &str) -> Self {
-        host_waiters().lock().unwrap_or_else(|e| e.into_inner()).push(model.to_string());
+        memory_waiters().lock().unwrap_or_else(|e| e.into_inner()).push(model.to_string());
         Self(model.to_string())
     }
 
     fn waits(model: &str) -> bool {
-        host_waiters().lock().unwrap_or_else(|e| e.into_inner()).iter().any(|waiting| waiting == model)
+        memory_waiters().lock().unwrap_or_else(|e| e.into_inner()).iter().any(|waiting| waiting == model)
     }
 }
 
-impl Drop for HostWaiter {
+impl Drop for MemoryWaiter {
     fn drop(&mut self) {
-        let mut waiters = host_waiters().lock().unwrap_or_else(|e| e.into_inner());
+        let mut waiters = memory_waiters().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(at) = waiters.iter().position(|waiting| *waiting == self.0) {
             waiters.remove(at);
         }
@@ -4672,7 +4975,6 @@ fn host_never_fits(shared: &ServiceShared, spec: &ModelSpec) -> Option<AssetAiEr
 /// visible to pollers as "queued-for-memory" stages.
 fn admit_for_load(
     shared: &Arc<ServiceShared>,
-    backends: &mut HashMap<String, Box<dyn ContentBackend>>,
     spec: &ModelSpec,
     job_id: &str,
     cancel: &crate::backend::CancelToken,
@@ -4690,11 +4992,18 @@ fn admit_for_load(
             .jobs
             .with(|store| store.set_progress(job_id, stage, 0.0))
     };
+    let mut guard = shared.backends.lock().unwrap();
+    let backends = &mut *guard;
     let already_resident = backends
         .get(&spec.id)
         .map(|backend| backend.is_resident())
         .unwrap_or(false);
     let mut pool_trim = None;
+    // A warm speech burst needs no new residency. In particular it should
+    // never retire the previous model before transcribing a short utterance.
+    if already_resident && shared.jobs.with(|store| store.class_of(job_id) == crate::jobs::JobClass::SpeechRealtime) {
+        return Ok(());
+    }
 
     // A model switch always retires ordinary residents, including models
     // whose own estimate is zero. Pins survive this first pass and are only
@@ -4805,15 +5114,20 @@ fn admit_for_load(
     progress(&format!(
         "queued-for-memory: waiting for {need} MB free (have {free} MB)"
     ));
-    let others_active = || shared.jobs.with(|store| store.running_models().len() > 1);
+    // A running generation needs the registry to return its backend. Do
+    // not wait for it while holding that registry or count other waiters.
+    drop(guard);
+    let _waiting = MemoryWaiter::enter(&spec.id);
+    let others_active = || shared.jobs.with(|store| store.running_models()).iter()
+        .any(|model| !MemoryWaiter::waits(model));
     match residency::wait_for_admission(need, others_active, cancel, &mut progress)? {
         None => Ok(()),
         Some(seen) if seen >= need => {
-            refresh_usable_vram_if_idle(shared, backends);
+            with_backends(shared, |backends| refresh_usable_vram_if_idle(shared, backends));
             Ok(())
         }
         Some(seen) => {
-            refresh_usable_vram_if_idle(shared, backends);
+            with_backends(shared, |backends| refresh_usable_vram_if_idle(shared, backends));
             Err(AssetAiError::Backend(residency::insufficient_vram_message(
                 &spec.id,
                 est_mb,
@@ -4825,7 +5139,7 @@ fn admit_for_load(
     }
 }
 
-/// The one OOM recovery step: evict EVERY other resident (pins included),
+/// The one OOM recovery step: evict idle residents except voice pins,
 /// verified, so the retry runs against a maximally free card. Called at
 /// most once per job.
 fn oom_evict_all_others(
@@ -5093,6 +5407,132 @@ pub(crate) mod lifecycle_tests {
     }
 
     #[test]
+    fn generate_classifies_stt_and_streaming_speech_as_realtime() {
+        use crate::jobs::JobClass::{Heavy, SpeechRealtime};
+        let mut shared = activity_shared();
+        let models = &mut Arc::get_mut(&mut shared).unwrap().registry.models;
+        for (id, domain) in [("recognizer", Domain::Stt), ("synth", Domain::Speech)] {
+            models.push(ModelSpec { id: id.into(), domain, ..models[0].clone() });
+        }
+        let submit = |body: &[u8]| {
+            let response = route_post(&shared, "/generate", body);
+            let body = String::from_utf8(response.body).unwrap();
+            assert!(response.header.starts_with("HTTP/1.1 200"), "{body}");
+            GenerateResponseJson::deserialize_json(&body).unwrap().job_id.unwrap()
+        };
+        let batch = submit(br#"{"model":"synth"}"#);
+        let interactive = submit(br#"{"model":"testpattern","queue_class":"interactive"}"#);
+        let stt = submit(br#"{"model":"recognizer","queue_class":"batch"}"#);
+        let tts = submit(br#"{"model":"synth","stream":true}"#);
+        let priority = submit(br#"{"model":"testpattern","queue_class":"realtime"}"#);
+        let bad = route_post(&shared, "/generate", br#"{"model":"recognizer","queue_class":"unknown"}"#);
+        assert!(bad.header.starts_with("HTTP/1.1 400"));
+        shared.jobs.with(|store| {
+            assert_eq!(store.class_of(&stt), SpeechRealtime);
+            assert_eq!(store.class_of(&tts), SpeechRealtime);
+            assert_eq!(store.class_of(&batch), Heavy);
+            assert_eq!(store.class_of(&priority), Heavy);
+            let order: Vec<_> = store.active_status_json().into_iter().map(|j| j.job_id).collect();
+            assert_eq!(order, [stt, tts, priority, interactive, batch]);
+        });
+    }
+
+    #[test]
+    fn speech_burst_pauses_a_synchronous_generation_without_owning_the_registry() {
+        use crate::jobs::JobClass;
+        use crate::gpu_qos::PreemptGate;
+        enum Burst {
+            Heavy(mpsc::Sender<()>, mpsc::Receiver<()>),
+            Voice(mpsc::Sender<()>, Arc<PreemptGate>),
+        }
+        impl ContentBackend for Burst {
+            fn model_id(&self) -> &str {
+                match self { Self::Heavy(..) => "testpattern", Self::Voice(..) => "voice" }
+            }
+            fn ensure_loaded(&mut self, _: &mut BackendCtx) -> Result<(), AssetAiError> { Ok(()) }
+            fn is_resident(&self) -> bool { true }
+            fn generate(&mut self, _: &GenerateParams, _: ProgressSink, cancel: &CancelToken) -> Result<Vec<ArtifactData>, AssetAiError> {
+                match self {
+                    Self::Heavy(ready, step) => {
+                        ready.send(()).unwrap();
+                        step.recv_timeout(Duration::from_millis(500)).unwrap();
+                        cancel.yield_if_preempted()?;
+                    }
+                    Self::Voice(step, gate) => {
+                        assert!(gate.is_preempted());
+                        step.send(()).unwrap();
+                        crate::gpu_qos::tests::wait_for_pause(gate);
+                    }
+                }
+                Ok(Vec::new())
+            }
+        }
+        let mut shared = activity_shared();
+        let models = &mut Arc::get_mut(&mut shared).unwrap().registry.models;
+        models.push(ModelSpec { id: "voice".into(), domain: Domain::Stt, ..models[0].clone() });
+        let gate = shared.jobs.with(|store| store.preempt_gate.clone());
+        let (ready, entered) = mpsc::channel();
+        let (step, resume) = mpsc::channel();
+        with_backends(&shared, |backends| {
+            backends.insert("testpattern".into(), Box::new(Burst::Heavy(ready, resume)));
+            backends.insert("voice".into(), Box::new(Burst::Voice(step, gate.clone())));
+        });
+        let start = |model: &str, class| {
+            let body = GenerateRequestJson { model: model.into(), memory_only: Some(true), ..Default::default() };
+            let response = route_post(&shared, "/generate", body.serialize_json().as_bytes());
+            assert!(response.header.starts_with("HTTP/1.1 200"));
+            shared.jobs.with(|store| store.take_next_of(class).unwrap())
+        };
+        let heavy = start("testpattern", JobClass::Heavy);
+        let voice = start("voice", JobClass::SpeechRealtime);
+        let worker = shared.clone();
+        let running = std::thread::spawn(move || execute_job(&worker, &heavy));
+        entered.recv_timeout(Duration::from_millis(500)).unwrap();
+        execute_job(&shared, &voice).unwrap();
+        running.join().unwrap().unwrap();
+        assert!(!gate.is_preempted());
+        assert_eq!(gate.preempt_count(), 1);
+        let page = shared.pacing.page();
+        assert_eq!(page.seq.load(std::sync::atomic::Ordering::Acquire), 2);
+        assert_eq!(page.realtime_ai_active.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(shared.backends.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn voice_pin_survives_model_switches_until_the_desktop_releases_it() {
+        let mut shared = activity_shared();
+        let models = &mut Arc::get_mut(&mut shared).unwrap().registry.models;
+        models.push(ModelSpec { id: "voice".into(), domain: Domain::Stt, backend: "whisper".into(), ..models[0].clone() });
+        let backends = HashMap::from([("voice".into(), fixture(true)), ("other".into(), fixture(true))]);
+        let post = |body| route_post(&shared, "/control/yield", body);
+        assert!(post(br#"{"voice_pinned":true}"#).header.starts_with("HTTP/1.1 200"));
+        assert!(kept(&shared, "voice"));
+        assert_eq!(resident_others_lru(&shared, &backends, "testpattern"), ["other"]);
+        assert!(post(br#"{"voice_pinned":false}"#).header.starts_with("HTTP/1.1 200"));
+        assert!(!kept(&shared, "voice"));
+        assert_eq!(resident_others_lru(&shared, &backends, "testpattern"), ["other", "voice"]);
+    }
+
+    #[test]
+    fn hard_yield_can_reclaim_the_only_model_on_a_voice_hub() {
+        let mut shared = activity_shared();
+        let spec = &mut Arc::get_mut(&mut shared).unwrap().registry.models[0];
+        spec.id = "voice-only".into();
+        spec.backend = "whisper".into();
+        spec.domain = Domain::Stt;
+        spec.vram_gb = Some(1.5);
+        let backends = HashMap::from([("voice-only".into(), fixture(true))]);
+        let request = br#"{"mb":500,"unload":true,"voice_pinned":true}"#;
+        let reply = route_post(&shared, "/control/yield", request);
+        assert!(reply.header.starts_with("HTTP/1.1 200"));
+        let job = shared.jobs.with(|store| store.take_next().unwrap());
+        let (soft, _) = yield_plan(&shared, &job, &backends, 500, false);
+        assert_eq!(soft.short_mb, 500);
+        let (hard, _) = yield_plan(&shared, &job, &backends, 500, true);
+        assert_eq!(hard.steps, [crate::gpu_yield::Step::UnloadVoice { model: "voice-only".into(), frees_mb: 1536 }]);
+    }
+
+    #[test]
     fn activity_refuses_generate_and_realtime_without_accepting_any_job() {
         let shared = activity_shared();
         shared.activity.test_publish(false);
@@ -5296,6 +5736,7 @@ pub(crate) mod lifecycle_tests {
             ..Default::default()
         };
         Arc::new(ServiceShared {
+            pacing: Default::default(),
             #[cfg(all(test, feature = "llm"))]
             payload_gates: Default::default(),
             local_use: Mutex::new(()),
@@ -5322,6 +5763,7 @@ pub(crate) mod lifecycle_tests {
             started_ms: 0,
             residency,
             holds: residency::Holds::default(),
+            voice_pinned: Default::default(),
             last_used: Mutex::new(HashMap::new()),
             fleet: crate::discovery::DEFAULT_FLEET.to_string(),
             leases: Mutex::new(crate::lease::LeaseTable::new()),
@@ -5332,9 +5774,12 @@ pub(crate) mod lifecycle_tests {
                 &std::env::temp_dir(),
             ),
             realtime_sessions: Mutex::new(HashMap::new()),
+            #[cfg(feature = "stt")]
+            stt_sessions: Default::default(),
             ws_sessions: Mutex::new(HashMap::new()),
             web_sockets: Mutex::new(Some(HashMap::new())),
             backends: Mutex::new(HashMap::new()),
+            exclusive_backends: Default::default(),
             stopped: std::sync::atomic::AtomicBool::new(false),
             routing_home: std::sync::OnceLock::new(),
         })
@@ -5365,11 +5810,15 @@ pub(crate) mod lifecycle_tests {
         post(br#"{"mode":"ai-first","ui_reserve_mb":1536}"#, 200, 0);
         post(br#"{"use":"","ui_reserve_mb":2048}"#, 200, 0);
         assert_eq!(shared.activity.mode(), ComputeMode::AiFirst);
+        shared.pacing.page().stamp(monotonic_ns());
+        assert!(!shared.pacing.active());
         gy::set_ui_reserve_mb(1536);
         assert_eq!(gy::ui_reserve_mb(), 0);
         post(br#"{"mode":"auto"}"#, 200, 1536);
         post(br#"{"mode":"ai-first","ui_reserve_mb":"bad"}"#, 400, 1536);
         assert_eq!(shared.activity.mode(), ComputeMode::Automatic);
+        shared.pacing.page().stamp(monotonic_ns());
+        assert!(shared.pacing.active());
 
         gy::set_ui_reserve_state_for_test(2048, 0, false);
         post(br#"{"use":"","ui_reserve_mb":1536}"#, 200, 2048);
@@ -5610,6 +6059,26 @@ pub(crate) mod lifecycle_tests {
     }
 
     #[test]
+    fn pacing_is_host_only_bounded_and_obeys_ai_first() {
+        let shared = fixture_shared_with_secret(&[], Some("s3cret"));
+        let path = "/control/pacing";
+        let remote = request_headers("POST", path, Some(("s3cret", "peer-node")));
+        let wm = request_headers("POST", path, Some(("s3cret", "wm")));
+        let body = br#"{"active_ns":250000000}"#;
+        assert!(route_post_request(&shared, &remote, body).header.starts_with("HTTP/1.1 403"));
+        for bad in [b"{}".as_slice(), br#"{"active_ns":250000001}"#, br#"{"active_ns":-1}"#] {
+            assert!(route_post_request(&shared, &wm, bad).header.starts_with("HTTP/1.1 400"));
+        }
+        assert!(!shared.pacing.active());
+        assert!(route_post_request(&shared, &wm, body).header.starts_with("HTTP/1.1 200"));
+        assert!(shared.pacing.active());
+        shared.pacing.ai_first.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(!shared.pacing.active());
+        assert!(control_post(&shared, path, br#"{"active_ns":0}"#).is_ok());
+        assert!(!shared.pacing.page().is_ui_active(monotonic_ns()));
+    }
+
+    #[test]
     fn local_use_is_set_from_this_machine_only() {
         let shared = fixture_shared_with_secret(&[], Some("s3cret"));
         let body = br#"{"mode":"unavailable","use":""}"#;
@@ -5778,7 +6247,7 @@ pub(crate) mod lifecycle_tests {
 
     /// A real listener with the route loop behind it: `run` gets its port and a function that
     /// sends one raw request and returns the whole answer. Both stop when `run` returns.
-    fn with_served(shared: &Arc<ServiceShared>, run: impl FnOnce(u16, &dyn Fn(&str) -> String)) {
+    pub(super) fn with_served(shared: &Arc<ServiceShared>, run: impl FnOnce(u16, &dyn Fn(&str) -> String)) {
         use std::io::{Read, Write};
         // A port probed and released can be taken before the server binds it: try again on a fresh one.
         let (addr, request_rx, server) = (0..50)
@@ -6177,7 +6646,7 @@ pub(crate) mod lifecycle_tests {
     #[test]
     fn admission_retires_every_other_truthful_resident() {
         let shared = fixture_shared(&[]);
-        let mut backends = HashMap::from([
+        let backends = HashMap::from([
             ("keep".to_string(), fixture(true)),
             ("old-a".to_string(), fixture(true)),
             ("old-b".to_string(), fixture(true)),
@@ -6197,7 +6666,9 @@ pub(crate) mod lifecycle_tests {
             files: Vec::new(),
         };
         let cancel = crate::backend::CancelToken::new();
-        admit_for_load(&shared, &mut backends, &spec, "job-x", &cancel).unwrap();
+        *shared.backends.lock().unwrap() = backends;
+        admit_for_load(&shared, &spec, "job-x", &cancel).unwrap();
+        let backends = shared.backends.lock().unwrap();
         assert!(backends["keep"].is_resident());
         assert!(!backends["old-a"].is_resident());
         assert!(!backends["old-b"].is_resident());
@@ -6420,6 +6891,102 @@ pub(crate) mod lifecycle_tests {
         }
     }
 
+    #[test]
+    fn codex_turns_have_their_own_slots_alongside_local_chat_and_heavy_jobs() {
+        use crate::jobs::{JobClass, JobParams, QueuePolicy};
+        let spec = crate::codex_hub::model_spec();
+        let mut params = crate::jobs::tests::generate_params(&spec.id);
+        params.target_domain = "chat".into();
+        assert_eq!(generate_class(&spec, &params, 1), JobClass::Codex);
+        params.pull_only = true;
+        assert_eq!(generate_class(&spec, &params, 8), JobClass::Heavy);
+        params.pull_only = false;
+        params.control = Some(crate::backend::ModelControl::Unload);
+        assert_eq!(generate_class(&spec, &params, 8), JobClass::Heavy);
+        params.control = None;
+
+        let mut store = crate::jobs::JobStore::default();
+        store.set_codex_slots(8);
+        for class in [JobClass::Heavy, JobClass::Chat] {
+            store.submit_as(JobParams::Generate(params.clone()), QueuePolicy::Queue, class).unwrap();
+            assert!(store.take_next_of(class).is_some());
+        }
+        let ids: Vec<_> = (0..9).map(|_| store.submit_as(JobParams::Generate(params.clone()), QueuePolicy::Queue, JobClass::Codex).unwrap()).collect();
+        for id in &ids[..8] {
+            assert_eq!(store.take_next_of(JobClass::Codex).as_ref(), Some(id));
+        }
+        assert!(store.take_next_of(JobClass::Codex).is_none());
+        assert_eq!(store.counts(), (10, 1));
+        assert_eq!(store.status_json(&ids[8]).unwrap().state, JOB_STATE_QUEUED);
+        assert!(matches!(store.submit_as(JobParams::Generate(params), QueuePolicy::Reject, JobClass::Codex), Err(AssetAiError::Busy)));
+        store.cancel(&ids[0]);
+        assert!(store.cancel_token(&ids[0]).unwrap().is_cancelled());
+        assert!(!store.cancel_token(&ids[1]).unwrap().is_cancelled());
+        store.cancelled(&ids[0]);
+        assert_eq!(store.take_next_of(JobClass::Codex).as_ref(), Some(&ids[8]));
+    }
+
+    #[test]
+    fn independent_codex_turns_overlap_while_a_device_worker_holds_the_registry() {
+        use crate::backend::{ArtifactData, CancelToken, ConcurrentBackend, ProgressSink, ServingSink};
+        use crate::jobs::{JobClass, JobParams, QueuePolicy};
+
+        struct TestTurn {
+            entered: mpsc::Sender<()>,
+            release: mpsc::Receiver<()>,
+        }
+
+        impl ConcurrentBackend for TestTurn {
+            fn generate_streamed(&self, params: &GenerateParams, progress: ProgressSink,
+                on_text: &mut dyn FnMut(&str), _serving: ServingSink, cancel: &CancelToken,
+            ) -> Result<Vec<ArtifactData>, AssetAiError> {
+                progress("running", 0.5);
+                on_text(&params.prompt);
+                self.entered.send(()).unwrap();
+                self.release.recv_timeout(Duration::from_secs(3)).unwrap();
+                cancel.check()?;
+                Ok(vec![ArtifactData { content_type: "text/plain", ext: "txt", bytes: params.prompt.as_bytes().to_vec() }])
+            }
+        }
+
+        let shared = fixture_shared(&[]);
+        shared.jobs.with(|store| store.set_codex_slots(2));
+        let device = shared.backends.lock().unwrap();
+        let (entered, ready) = mpsc::channel();
+        let mut turns = Vec::new();
+        for prompt in ["first room", "second room"] {
+            let spec = crate::codex_hub::model_spec();
+            let mut params = crate::jobs::tests::generate_params(&spec.id);
+            params.prompt = prompt.into();
+            params.memory_only = true;
+            let (id, cancel) = shared.jobs.with(|store| {
+                let id = store.submit_as(JobParams::Generate(params.clone()), QueuePolicy::Queue, JobClass::Codex).unwrap();
+                assert_eq!(store.take_next_of(JobClass::Codex).as_ref(), Some(&id));
+                let cancel = store.cancel_token(&id).unwrap();
+                (id, cancel)
+            });
+            let (release, wait) = mpsc::channel();
+            let backend = TestTurn { entered: entered.clone(), release: wait };
+            let (worker, job) = (shared.clone(), id.clone());
+            let task = std::thread::spawn(move || execute_codex_turn(&worker, &job, &spec, &params, &backend, &cancel, Instant::now()));
+            turns.push((id, release, task));
+        }
+        for _ in 0..2 { ready.recv_timeout(Duration::from_secs(2)).unwrap(); }
+        let (second, finish_second, task_second) = turns.pop().unwrap();
+        let (first, finish_first, task_first) = turns.pop().unwrap();
+        shared.jobs.with(|store| {
+            assert_eq!(store.status_json(&first).unwrap().partial_text.as_deref(), Some("first room"));
+            assert_eq!(store.status_json(&second).unwrap().partial_text.as_deref(), Some("second room"));
+            store.cancel(&first);
+        });
+        finish_first.send(()).unwrap();
+        finish_second.send(()).unwrap();
+        assert!(matches!(task_first.join().unwrap(), Err(AssetAiError::Cancelled)));
+        assert_eq!(task_second.join().unwrap().unwrap().len(), 1);
+        assert_eq!(shared.jobs.with(|store| store.status_json(&second).unwrap().text).as_deref(), Some("second room"));
+        drop(device);
+    }
+
     /// The ordinary case, which must NOT be a refusal: more chat turns than
     /// lanes. They wait, they keep their job ids, and they say where they are
     /// in the line — that is the difference between a busy box and a lost
@@ -6483,7 +7050,7 @@ pub(crate) mod lifecycle_tests {
     #[test]
     fn admission_keeps_pinned_and_held_residents_through_ordinary_switches() {
         let mut shared = fixture_shared(&["hot-pin"]);
-        let mut backends = HashMap::from([
+        let backends = HashMap::from([
             ("keep".to_string(), fixture(true)),
             ("hot-pin".to_string(), fixture(true)),
             ("held".to_string(), fixture(true)),
@@ -6514,14 +7081,18 @@ pub(crate) mod lifecycle_tests {
         assert!(String::from_utf8(hold.body).unwrap().contains("\"for_s\":60"), "a hold answers at once with its time");
         assert_eq!(shared.holds.holders("held"), vec!["an app (box)".to_string()], "held by the app, by name");
         let cancel = crate::backend::CancelToken::new();
-        admit_for_load(&shared, &mut backends, &spec, "job-x", &cancel).unwrap();
+        *shared.backends.lock().unwrap() = backends;
+        admit_for_load(&shared, &spec, "job-x", &cancel).unwrap();
+        let backends = shared.backends.lock().unwrap();
         assert!(backends["keep"].is_resident());
         assert!(backends["hot-pin"].is_resident(), "pins survive a switch");
         assert!(backends["held"].is_resident(), "a held model survives a switch");
         assert!(!backends["old"].is_resident());
         let release = route_post_by(&shared, &app, "/control/model", br#"{"model":"held","action":"release"}"#);
         assert!(String::from_utf8(release.body).unwrap().contains("\"released\":true"));
-        admit_for_load(&shared, &mut backends, &spec, "job-y", &cancel).unwrap();
+        drop(backends);
+        admit_for_load(&shared, &spec, "job-y", &cancel).unwrap();
+        let backends = shared.backends.lock().unwrap();
         assert!(!backends["held"].is_resident(), "released, it goes at the next switch");
     }
 

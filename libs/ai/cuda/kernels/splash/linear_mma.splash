@@ -1,0 +1,221 @@
+// One warp owns one or more 16x16 fragments. K is a multiple of one atom.
+// The last tile slides back inside each matrix. Only its new outputs
+// are written, including when a projection has an odd column offset.
+let Linear = {
+    workgroup_size: 32
+    x: shader.buffer(u32)
+    w: shader.buffer(u32)
+    dst: shader.buffer_rw(f32)
+    m: shader.uniform(u32)
+    n: shader.uniform(u32)
+    atoms: shader.uniform(u32)
+    ldc: shader.uniform(u32)
+    C: shader.coopmat(f32, 16, 16, shader.matrix_accumulator)
+    store: fn(r, c, rmin, cmin, value) {
+        if r >= rmin && c >= cmin {
+            self.dst[u64(r)*u64(self.ldc)+u64(c)] = value
+        }
+    }
+    // Each lane owns the same element in four adjacent fragments.
+    store_tile: fn(r, c, y, x, v) {
+        let r0 = min(r, self.m-16u)
+        let r1 = min(r+16u, self.m-16u)
+        let c0 = min(c, self.n-16u)
+        let c1 = min(c+16u, self.n-16u)
+        self.store(r0+y,c0+x,r,c,v.x)
+        self.store(r0+y,c1+x,r,c+16u,v.y)
+        self.store(r1+y,c0+x,r+16u,c,v.z)
+        self.store(r1+y,c1+x,r+16u,c+16u,v.w)
+    }
+}
+let BlockScaled = Linear{
+    A: shader.coopmat(shader.f4e2m1, 16, 64, shader.matrix_a)
+    B: shader.coopmat(shader.f4e2m1, 64, 16, shader.matrix_b)
+    // Selectors {0,0}: lanes 4q and 4q+1 carry q and q+8 respectively.
+    scale_row: fn() {
+        let lane = subgroup_lane()
+        return (lane >> 2) + (lane & 1u)*8u
+    }
+    // Match loader magnitude decode, including reserved scale codes.
+    scales: fn(word) {
+        let s = word & 2139062143u
+        let high = (s + 16843009u) & 2155905152u
+        return s & (2139062143u ^ (high - (high >> 7)))
+    }
+}
+{
+    linear_fp8: Linear{
+        A: shader.coopmat(shader.f8e4m3, 16, 32, shader.matrix_a)
+        B: shader.coopmat(shader.f8e4m3, 32, 16, shader.matrix_b)
+        scale: shader.buffer(f32)
+        main: fn() {
+            // Reuse each fragment in two independent products.
+            let r = group_id().x*32u
+            let c = group_id().y*32u
+            let r0 = min(r, self.m-16u)
+            let r1 = min(r+16u, self.m-16u)
+            let c0 = min(c, self.n-16u)
+            let c1 = min(c+16u, self.n-16u)
+            let stride = self.atoms*8u
+            var acc00 = coopmat_fill(self.C, 0)
+            var acc01 = coopmat_fill(self.C, 0)
+            var acc10 = coopmat_fill(self.C, 0)
+            var acc11 = coopmat_fill(self.C, 0)
+            var t = 0u
+            while t < self.atoms {
+                let a0 = coopmat_load(self.A, self.x[r0*stride+t*8u], stride, shader.row_major)
+                let b0 = coopmat_load(self.B, self.w[c0*stride+t*8u], stride, shader.column_major)
+                let a1 = coopmat_load(self.A, self.x[r1*stride+t*8u], stride, shader.row_major)
+                let b1 = coopmat_load(self.B, self.w[c1*stride+t*8u], stride, shader.column_major)
+                acc00 = coopmat_mul_add(a0,b0,acc00)
+                acc01 = coopmat_mul_add(a0,b1,acc01)
+                acc10 = coopmat_mul_add(a1,b0,acc10)
+                acc11 = coopmat_mul_add(a1,b1,acc11)
+                t += 1u
+            }
+            let s = self.scale[0]
+            for i in 0..8 {
+                let y = coopmat_row_of(self.C,i)
+                let x = coopmat_col_of(self.C,i)
+                self.store_tile(r,c,y,x,vec4f(coopmat_get(acc00,i),coopmat_get(acc01,i),
+                    coopmat_get(acc10,i),coopmat_get(acc11,i))*s)
+            }
+        }
+    }
+    // H3 stores contiguous even/odd nibbles. Quantize four elements per
+    // lane, with one rounded UE4M3 absmax scale per four consecutive lanes.
+    pack_h3_acts: {
+        workgroup_size: 256
+        precise_math: true
+        src: shader.buffer(f32)
+        pre: shader.buffer(u32)
+        pairs: shader.buffer_rw(u32)
+        scales: shader.buffer_rw(u32)
+        count: shader.uniform(u32)
+        k: shader.uniform(u32)
+        prescale: shader.uniform(u32)
+        main: fn() {
+            let i = group_id().x*256u+local_id().x
+            let base = i*4u
+            var x = vec4f(0.0)
+            if base < self.count {
+                x = vec4f(self.src[base],self.src[base+1u],self.src[base+2u],self.src[base+3u])
+                if self.prescale != 0u {
+                    let p = (base % self.k) >> 1
+                    x *= vec4f(unpack_bf16x2(self.pre[p]),unpack_bf16x2(self.pre[p+1u]))
+                }
+            }
+            var peak = max(max(abs(x.x),abs(x.y)),max(abs(x.z),abs(x.w)))
+            peak = max(peak,subgroup_shuffle_xor(peak,1))
+            peak = max(peak,subgroup_shuffle_xor(peak,2))
+            let e = pack_f8e4m3x2(vec2f(peak/6.0,0.0)) & 127u
+            let d = unpack_f8e4m3x2(e).x
+            var q = 0u
+            if d > 0.0 {
+                let v = x/d
+                q = pack_f4e2m1x2(v.xy) | (pack_f4e2m1x2(v.zw) << 8)
+            }
+            let word = q | (subgroup_shuffle_xor(q,1) << 16)
+            let pair = e | (subgroup_shuffle_xor(e,4) << 8)
+            let scale = pair | (subgroup_shuffle_xor(pair,8) << 16)
+            if base < self.count {
+                if (i & 1u) == 0u { self.pairs[i >> 1] = word }
+                if (i & 15u) == 0u { self.scales[i >> 4] = scale }
+            }
+        }
+    }
+    linear_h3: BlockScaled{
+        sx: shader.buffer(u32)
+        sw: shader.buffer(u32)
+        scale2: shader.buffer(f32)
+        main: fn() {
+            // Reuse each fragment in two independent products.
+            let r = group_id().x*32u
+            let c = group_id().y*32u
+            let r0 = min(r, self.m-16u)
+            let r1 = min(r+16u, self.m-16u)
+            let c0 = min(c, self.n-16u)
+            let c1 = min(c+16u, self.n-16u)
+            let stride = self.atoms*8u
+            let j = self.scale_row()
+            var acc00 = coopmat_fill(self.C, 0)
+            var acc01 = coopmat_fill(self.C, 0)
+            var acc10 = coopmat_fill(self.C, 0)
+            var acc11 = coopmat_fill(self.C, 0)
+            var t = 0u
+            while t < self.atoms {
+                let a0 = coopmat_load(self.A, self.x[r0*stride+t*8u], stride, shader.row_major)
+                let b0 = coopmat_load(self.B, self.w[c0*stride+t*8u], stride, shader.column_major)
+                let ax0 = self.sx[(r0+j)*self.atoms+t]
+                let bw0 = self.scales(self.sw[(c0+j)*self.atoms+t])
+                let a1 = coopmat_load(self.A, self.x[r1*stride+t*8u], stride, shader.row_major)
+                let b1 = coopmat_load(self.B, self.w[c1*stride+t*8u], stride, shader.column_major)
+                let ax1 = self.sx[(r1+j)*self.atoms+t]
+                let bw1 = self.scales(self.sw[(c1+j)*self.atoms+t])
+                acc00 = coopmat_mul_add_scaled(a0,b0,acc00,ax0,bw0,shader.scale_ue4m3)
+                acc01 = coopmat_mul_add_scaled(a0,b1,acc01,ax0,bw1,shader.scale_ue4m3)
+                acc10 = coopmat_mul_add_scaled(a1,b0,acc10,ax1,bw0,shader.scale_ue4m3)
+                acc11 = coopmat_mul_add_scaled(a1,b1,acc11,ax1,bw1,shader.scale_ue4m3)
+                t += 1u
+            }
+            let s = self.scale2[0]
+            for i in 0..8 {
+                let y = coopmat_row_of(self.C,i)
+                let x = coopmat_col_of(self.C,i)
+                self.store_tile(r,c,y,x,vec4f(coopmat_get(acc00,i),coopmat_get(acc01,i),
+                    coopmat_get(acc10,i),coopmat_get(acc11,i))*s)
+            }
+        }
+    }
+    // GGML's interleaved 36-byte blocks pair elements j and j+8.
+    // Only the FP4 x FP4 API reaches this kernel. Q8_1 stays on IMMA.
+    linear_ggml_fp4: BlockScaled{
+        xt: shader.workgroup(u32,128)
+        wt: shader.workgroup(u32,128)
+        input_scale: shader.uniform(f32)
+        reorder: fn(a,b,half) {
+            let shift = half*4u
+            let lo = (a >> shift) & 252645135u
+            let hi = (b >> shift) & 252645135u
+            let x = byte_perm(lo,hi,25632u)
+            let y = byte_perm(lo,hi,30001u)
+            return x | (y << 4)
+        }
+        main: fn() {
+            let r = min(group_id().y*16u, self.m-16u)
+            let c = min(group_id().x*16u, self.n-16u)
+            let lane = subgroup_lane()
+            let j = self.scale_row()
+            var acc = coopmat_fill(self.C, 0)
+            var t = 0u
+            while t < self.atoms {
+                let rx = ((r+(lane >> 2))*self.atoms+t)*9u
+                let cw = ((c+(lane >> 2))*self.atoms+t)*9u
+                for h in 0..2 {
+                    let off = u32(h)*8u*self.atoms*9u+1u+(lane & 3u)*2u
+                    let a = self.x[rx+off]
+                    let b = self.x[rx+off+1u]
+                    let v = self.w[cw+off]
+                    let z = self.w[cw+off+1u]
+                    let at = u32(h)*64u+lane*2u
+                    self.xt[at] = self.reorder(a,b,0u)
+                    self.xt[at+1u] = self.reorder(a,b,1u)
+                    self.wt[at] = self.reorder(v,z,0u)
+                    self.wt[at+1u] = self.reorder(v,z,1u)
+                }
+                barrier()
+                let a = coopmat_load(self.A,self.xt[0],8,shader.row_major)
+                let b = coopmat_load(self.B,self.wt[0],8,shader.column_major)
+                let ax = self.scales(self.x[((r+j)*self.atoms+t)*9u])
+                let bw = self.scales(self.w[((c+j)*self.atoms+t)*9u])
+                acc = coopmat_mul_add_scaled(a,b,acc,ax,bw,shader.scale_ue4m3)
+                barrier()
+                t += 1u
+            }
+            for i in 0..8 {
+                self.store(r+coopmat_row_of(self.C,i),c+coopmat_col_of(self.C,i),
+                    group_id().y*16u,group_id().x*16u,coopmat_get(acc,i)*self.input_scale)
+            }
+        }
+    }
+}

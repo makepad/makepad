@@ -6,6 +6,7 @@
 //! into SPIR-V. The model runtimes (`makepad-ai-llm`, the speech models)
 //! execute their graphs and seams on it the way they do on Metal and CUDA.
 
+pub mod accel_adapter;
 pub mod device;
 pub mod gemm;
 pub mod gemm_int8;
@@ -15,6 +16,7 @@ pub mod library;
 pub mod memory;
 pub mod stream;
 
+pub use accel_adapter::VulkanAccelBackend;
 pub use device::{CooperativeMatrixShape, Device, DeviceFeatures, Result};
 pub use gemm::{ActivationType, Gemm, GemmCandidate, GemmMode, GEMM_CANDIDATES};
 pub use gemm_int8::{Int8Gemm, Int8GemmMode, Int8Weights};

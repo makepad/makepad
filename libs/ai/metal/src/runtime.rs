@@ -1,3 +1,5 @@
+pub const NEMOCHONK_METAL: &str = include_str!("../shaders/nemochonk.metal");
+
 #[cfg(not(target_os = "macos"))]
 mod imp {
     use crate::backend_kind::{BackendCapabilities, BackendInfo, BackendKind};
@@ -150,6 +152,12 @@ mod imp {
         pub fn compile_msl_pipeline(
             &self, _cache_key: &str, _msl_source: &str, _entry_name: &str, _smem_bytes: usize,
         ) -> MetalResult<MetalPipeline> {
+            Err("Metal is only available on macOS".into())
+        }
+
+        pub fn compile_msl_pipelines<'a>(
+            &self, _source: &str, _names: &[&'a str],
+        ) -> MetalResult<std::collections::HashMap<&'a str, MetalPipeline>> {
             Err("Metal is only available on macOS".into())
         }
 
@@ -528,6 +536,87 @@ mod imp {
         }
     }
 
+    struct PacingHooks {
+        ui_active: fn() -> bool,
+        realtime_worker: fn() -> bool,
+    }
+
+    static PACING: std::sync::OnceLock<PacingHooks> = std::sync::OnceLock::new();
+
+    /// Installed once by the host. Standalone callers keep their own queues
+    /// and any explicit speech pacing they selected.
+    pub fn install_gpu_pacing(ui_active: fn() -> bool, realtime_worker: fn() -> bool) {
+        let _ = PACING.set(PacingHooks { ui_active, realtime_worker });
+    }
+
+    pub fn gpu_pacing_ui_active() -> Option<bool> {
+        PACING.get().map(|hooks| (hooks.ui_active)())
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub enum MetalQueue {
+        Background,
+        Realtime,
+    }
+
+    impl MetalQueue {
+        pub(crate) fn worker() -> Self {
+            if PACING.get().is_some_and(|hooks| (hooks.realtime_worker)()) {
+                Self::Realtime
+            } else {
+                Self::Background
+            }
+        }
+    }
+
+    // SAFETY: MTLCommandQueue supports concurrent command buffer creation.
+    // Only the queue is shared. Encoders and command buffers stay with their callers.
+    struct SharedQueue(StrongId);
+    unsafe impl Send for SharedQueue {}
+    unsafe impl Sync for SharedQueue {}
+
+    /// Return a retained queue for a context's entire lifetime. Never
+    /// switch queues mid-batch: buffer reuse depends on submission order.
+    ///
+    /// # Safety
+    /// `device` must be a live MTLDevice. Release the returned object once.
+    pub unsafe fn new_model_command_queue(device: ObjcId, tier: MetalQueue) -> ObjcId {
+        if PACING.get().is_none() {
+            return msg_send![device, newCommandQueue];
+        }
+        shared_command_queue(device, tier)
+    }
+
+    unsafe fn shared_command_queue(device: ObjcId, tier: MetalQueue) -> ObjcId {
+        static BACKGROUND_COMMAND_QUEUE: std::sync::OnceLock<SharedQueue> = std::sync::OnceLock::new();
+        static REALTIME_COMMAND_QUEUE: std::sync::OnceLock<SharedQueue> = std::sync::OnceLock::new();
+        let slot = match tier {
+            MetalQueue::Background => &BACKGROUND_COMMAND_QUEUE,
+            MetalQueue::Realtime => &REALTIME_COMMAND_QUEUE,
+        };
+        if slot.get().is_none() {
+            let Some(queue) = StrongId::from_owned(msg_send![device, newCommandQueue]) else { return nil };
+            let _ = slot.set(SharedQueue(queue));
+        }
+        let queue = slot.get().unwrap().0.as_id();
+        let owner: ObjcId = msg_send![queue, device];
+        if device != owner { return msg_send![device, newCommandQueue]; }
+        msg_send![queue, retain]
+    }
+
+    #[test]
+    fn speech_and_background_keep_distinct_queues() {
+        let _pool = AutoreleasePool::new();
+        let device = MetalContext::create_device().expect("a working Metal backend is required");
+        // SAFETY: the retained device outlives each owned queue reference.
+        let queue = |tier| unsafe { StrongId::from_owned(shared_command_queue(device.as_id(), tier)).unwrap() };
+        let speech = queue(MetalQueue::Realtime);
+        let batch = queue(MetalQueue::Background);
+        assert_ne!(speech.as_id(), batch.as_id());
+        assert_eq!(speech.as_id(), queue(MetalQueue::Realtime).as_id());
+        assert_eq!(batch.as_id(), queue(MetalQueue::Background).as_id());
+    }
+
     struct AutoreleasePool(ObjcId);
 
     impl AutoreleasePool {
@@ -761,7 +850,7 @@ mod imp {
                 };
 
                 let command_queue_obj: ObjcId =
-                    unsafe { msg_send![device.as_id(), newCommandQueue] };
+                    unsafe { new_model_command_queue(device.as_id(), MetalQueue::worker()) };
                 let Some(command_queue) = (unsafe { StrongId::from_owned(command_queue_obj) })
                 else {
                     last_err = Some("newCommandQueue returned nil".to_string());
@@ -925,11 +1014,18 @@ mod imp {
             let mut ctx = self.ctx.borrow_mut();
             if let Some(pipeline) = ctx.splash_pipeline_cache.get(cache_key) { return Ok(pipeline.clone()) }
             let library = MetalContext::compile_library(ctx.device.as_id(), msl_source)?;
-            let obj = ctx.compile_pipeline(library.as_id(), entry_name, &[])?;
-            let max_threads_per_threadgroup = MetalContext::pipeline_max_threads(obj.as_id());
-            let pipeline = MetalPipeline { obj, smem_bytes, nr0: 0, nr1: 0, nsg: 0, max_threads_per_threadgroup };
+            let pipeline = ctx.msl_pipeline(&library, entry_name, smem_bytes)?;
             ctx.splash_pipeline_cache.insert(cache_key.to_owned(), pipeline.clone());
             Ok(pipeline)
+        }
+
+        /// Compile a multi-entry source once. The caller retains its pipelines.
+        pub fn compile_msl_pipelines<'a>(
+            &self, source: &str, names: &[&'a str],
+        ) -> MetalResult<HashMap<&'a str, MetalPipeline>> {
+            let ctx = self.ctx.borrow();
+            let library = MetalContext::compile_library(ctx.device.as_id(), source)?;
+            names.iter().map(|&name| Ok((name, ctx.msl_pipeline(&library, name, 0)?))).collect()
         }
 
         pub fn get_or_compile_pipeline(
@@ -2014,6 +2110,12 @@ mod imp {
                 bytes.len(),
             )?;
             Ok(())
+        }
+
+        fn msl_pipeline(&self, library: &StrongId, entry_name: &str, smem_bytes: usize) -> MetalResult<MetalPipeline> {
+            let obj = self.compile_pipeline(library.as_id(), entry_name, &[])?;
+            let max_threads_per_threadgroup = Self::pipeline_max_threads(obj.as_id());
+            Ok(MetalPipeline { obj, smem_bytes, nr0: 0, nr1: 0, nsg: 0, max_threads_per_threadgroup })
         }
 
         fn compile_pipeline(

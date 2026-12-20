@@ -450,9 +450,9 @@ impl ContentBackend for Mrt3Backend {
             .ok_or_else(|| AssetAiError::Params(format!("mrt3: a {pairs}-pair WAV is too large for this host")))?;
         reserve_offline(&mut wav, wav_len, "mrt3 output wav").map_err(|e| map_err("mrt3 output", e))?;
         wav.extend_from_slice(&header);
-        cancel.check()?;
+        cancel.yield_if_preempted()?;
         let mut hook = |done: usize, total: usize| -> makepad_ai_music::Result<()> {
-            if cancel.is_cancelled() {
+            if cancel.yield_if_preempted().is_err() {
                 return Err(DiffusionError::Cancelled);
             }
             progress(&format!("accompany {done}/{total}"), 0.05 + 0.9 * done as f64 / total as f64);
@@ -491,7 +491,7 @@ impl ContentBackend for Mrt3Backend {
     /// seed); `reset` restarts it. The output is 1920 stereo pairs at 48 kHz, -6 dB, through the
     /// session's `offset_ms` delay line.
     fn live_audio_step(&mut self, frame: LiveAudioIn<'_>, cancel: &CancelToken) -> Result<LiveAudioOut, AssetAiError> {
-        cancel.check()?;
+        cancel.yield_if_preempted()?;
         if frame.sample_rate_hz != MRT3_SAMPLE_RATE {
             return Err(AssetAiError::Params(format!(
                 "mrt3: live input is {} Hz, the model runs at {MRT3_SAMPLE_RATE} Hz",

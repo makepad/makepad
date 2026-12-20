@@ -804,6 +804,25 @@ mod imp {
     use std::ffi::{c_char, c_void, CStr};
     use std::ptr::NonNull;
 
+    impl crate::whisper::GpuPacing {
+        /// The speech-only hub also uses the Metal store, without ai-common.
+        pub fn follow_ui(ui_active: fn() -> bool, realtime_worker: fn() -> bool) {
+            makepad_ai_metal::install_gpu_pacing(ui_active, realtime_worker);
+        }
+
+        fn for_encoder() -> Self {
+            let current = crate::whisper::gpu_pacing();
+            let Some(active) = makepad_ai_metal::gpu_pacing_ui_active() else { return current };
+            let pacing = if active {
+                Self { pieces_per_layer: 2, duty: 0.85 }
+            } else {
+                Self { pieces_per_layer: 0, duty: 1.0 }
+            };
+            if current != pacing { crate::whisper::set_gpu_pacing(pacing); }
+            pacing
+        }
+    }
+
     const UTF8_ENCODING: u64 = 4;
     const MTL_RESOURCE_STORAGE_MODE_SHARED: u64 = 0;
     const MTL_RESOURCE_OPTIONS_STORAGE_MODE_PRIVATE: u64 = 32;
@@ -1740,7 +1759,10 @@ mod imp {
                     .to_string()
             })?;
 
-            let command_queue_obj: ObjcId = unsafe { msg_send![device.as_id(), newCommandQueue] };
+            // SAFETY: device is retained by this context, which takes ownership of the queue.
+            let command_queue_obj = unsafe {
+                makepad_ai_metal::new_model_command_queue(device.as_id(), makepad_ai_metal::MetalQueue::Realtime)
+            };
             let command_queue = unsafe { StrongId::from_owned(command_queue_obj) }
                 .ok_or_else(|| "newCommandQueue returned nil".to_string())?;
 
@@ -2582,9 +2604,9 @@ mod imp {
         /// the command buffer being recorded (the outermost batch only) and
         /// start the next, so other queues run between the two; with `duty`
         /// under 1, wait for this piece and rest in proportion.
-        fn pace_point(&mut self) -> Result<(), String> {
-            let pacing = crate::whisper::gpu_pacing();
-            if pacing.pieces_per_layer == 0 || self.batch_depth != 1 {
+        fn pace_point(&mut self, pieces: usize) -> Result<(), String> {
+            let pacing = crate::whisper::GpuPacing::for_encoder();
+            if pacing.pieces_per_layer < pieces || self.batch_depth != 1 {
                 return Ok(());
             }
             let since = self.piece_at.unwrap_or_else(std::time::Instant::now);
@@ -5294,9 +5316,7 @@ mod imp {
                 &x_shape,
                 &x_shape,
             )?;
-            if crate::whisper::gpu_pacing().pieces_per_layer >= 2 {
-                self.pace_point()?;
-            }
+            self.pace_point(2)?;
 
             // FFN sub-block
             let mlp_ln_w_id =
@@ -5476,7 +5496,7 @@ mod imp {
                 ctx.piece_at = Some(std::time::Instant::now());
                 for (at, layer) in layers.iter().enumerate() {
                     if at > 0 {
-                        ctx.pace_point()?;
+                        ctx.pace_point(1)?;
                     }
                     let tag_base = 160u8;
                     let cur_id = cur_buf.as_id();

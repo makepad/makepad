@@ -306,7 +306,7 @@ mod native {
                 ));
             }
             self.resident = true;
-            let cancelled = || cancel.is_cancelled();
+            let cancelled = || cancel.yield_if_preempted().is_err();
 
             // TripoSplat requires a segmented subject. Opaque inputs are
             // matted here, on the same CUDA worker, and BiRefNet is dropped

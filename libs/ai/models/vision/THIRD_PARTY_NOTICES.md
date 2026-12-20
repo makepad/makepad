@@ -192,3 +192,64 @@ This repository neither ships nor mirrors MapAnything weights. MapAnything
 publishes two checkpoints, licensed by their training data:
 `facebook/map-anything` (CC-BY-NC 4.0) and `facebook/map-anything-apache`
 (Apache 2.0). The operator installs one and accepts its license.
+
+---
+
+## Kandinsky ImageSR 2.0 — `src/kandinsky_sr.rs`, `src/kandinsky_sr_model.rs`, `src/kandinsky_sr_ref.rs`
+
+**Pipeline and baked transformer under the MIT License.**
+
+> `src/kandinsky_sr.rs`, `src/kandinsky_sr_model.rs` and `src/kandinsky_sr_ref.rs` are ported from
+> `kandinskylab/Kandinsky-ImageSR-2.0-Demo` @ f8635f60
+> (`kandinsky_image_sr/baked_transformer.py`, `pipeline.py`, `tiling.py`):
+>
+> > MIT License
+> >
+> > Copyright (c) 2026 gen-ai-team
+> >
+> > Permission is hereby granted, free of charge, to any person obtaining a copy
+> > of this software and associated documentation files (the "Software"), to deal
+> > in the Software without restriction, including without limitation the rights
+> > to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+> > copies of the Software, and to permit persons to whom the Software is
+> > furnished to do so, subject to the following conditions:
+> >
+> > The above copyright notice and this permission notice shall be included in all
+> > copies or substantial portions of the Software.
+> >
+> > THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+> > IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+> > FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+> > AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+> > LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+> > OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+> > SOFTWARE.
+
+---
+
+## Hugging Face diffusers — `src/kandinsky_sr_modules.rs`
+
+**Kandinsky 5 visual modules under the Apache License 2.0.**
+
+> `src/kandinsky_sr_modules.rs` is ported from Hugging Face diffusers v0.41.0,
+> <https://github.com/huggingface/diffusers/blob/v0.41.0/src/diffusers/models/transformers/transformer_kandinsky.py>
+> (`Kandinsky5VisualEmbeddings`, `Kandinsky5RoPE3D`, `Kandinsky5Attention`,
+> `Kandinsky5FeedForward`, `Kandinsky5Modulation`, `Kandinsky5OutLayer`;
+> regular attention only), whose copyright header reads:
+>
+> > Copyright 2025 The Kandinsky Team and The HuggingFace Team. All rights reserved.
+> > Licensed under the Apache License, Version 2.0 (the "License");
+> > you may not use this file except in compliance with the License.
+> > You may obtain a copy of the License at
+> > <http://www.apache.org/licenses/LICENSE-2.0>
+>
+> That file carries its own SPDX identifier (`Apache-2.0`) and states its
+> changes in its header.
+
+---
+
+## FLUX.1-schnell autoencoder — `makepad-ai-flux`'s `src/flux_vae.rs`
+
+Kandinsky ImageSR bundles the FLUX.1-schnell autoencoder from Black Forest Labs
+under the [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0).
+The loader maps diffusers tensor names to the existing FLUX implementation.

@@ -93,7 +93,7 @@ impl Catalogue {
 /// Whether `spec` is a downloadable local model at all (not the Claude CLI, not a
 /// box-provisioned backend without weights).
 fn is_local_model(spec: &ModelSpec) -> bool {
-    spec.backend != crate::claude_cli::BACKEND && !spec.files.is_empty()
+    !crate::chat_wire::is_fleet_cli(&spec.backend) && !spec.files.is_empty()
 }
 
 fn kind_order(kind: &str) -> u8 {
@@ -541,6 +541,67 @@ mod tests {
         assert!(!d.busy("chat-a"), "a failed download is not busy (delete may run)");
         d.request("chat-a");
         assert_eq!(d.rows()[0].state, DownloadState::Queued, "asking again retries");
+        let _ = std::fs::remove_dir_all(&cache);
+    }
+
+    #[cfg(feature = "llm")]
+    #[test]
+    fn nemochonk_catalogue_gates_the_discrete_memory_tiers() {
+        let registry = Registry::embedded().unwrap();
+        let cache = temp_cache("nemochonk");
+        for gb in [24, 29, 30, 32, 59, 60, 96, 185, 222] {
+            let catalogue = scan(&registry, &cache, &gpu(Some(gb * 1024)), false);
+            for (id, minimum) in [
+                ("nemochonk-nano-ud-iq2xxs", 30),
+                ("nemochonk-nano-mxfp4", 60),
+                ("nemochonk-nano-ud-q4kxl", 60),
+                ("nemochonk-flash-q2k", 185),
+                ("nemochonk-flash-mxfp4", 222),
+            ] {
+                assert_eq!(catalogue.find(id).is_some(), gb >= minimum, "{id} at {gb} GiB");
+            }
+        }
+        std::fs::remove_dir_all(cache).unwrap();
+    }
+
+    #[test]
+    fn catalogue_admits_high_vram_tiers_on_unified_metal_and_probed_makepados_gpus() {
+        if !crate::backend::backend_compiled("llm") {
+            return;
+        }
+        let cache = temp_cache("qwen4-tiers");
+        let reg = Registry::embedded().unwrap();
+
+        let unified = GpuInfo {
+            name: Some("Unified Metal GPU".into()),
+            vram_free_mb: Some(200 * 1024),
+            vram_total_mb: Some(256 * 1024),
+            compute_cap: None,
+            unified: true,
+        };
+        let cat_unified = scan(&reg, &cache, &unified, false);
+        for id in ["qwen4-35b-a3b-q8", "qwen4-35b-a3b-iq4xs", "minimax-m3-iq4xs"] {
+            assert!(cat_unified.find(id).is_some(), "unified host should list {id}");
+        }
+
+        // MakepadOS bare-metal 96 GB GPU (no nvidia-smi, probed via fallback) lists Qwen4 Q8.
+        let makepados_96g = crate::gpu::merge_fallback_gpu_info(
+            GpuInfo::default(),
+            Some((94 * 1024, 96 * 1024)),
+            Some("Bare-Metal 96 GB GPU".into()),
+            |_| None,
+            None,
+        );
+        let cat_96 = scan(&reg, &cache, &makepados_96g, false);
+        assert!(cat_96.find("qwen4-35b-a3b-q8").is_some());
+        assert!(cat_96.find("qwen4-35b-a3b-fp8").is_some());
+        assert!(cat_96.find("minimax-m3-iq4xs").is_none());
+
+        // 24 GB discrete card lists IQ4_XS but keeps Q8/Q4 in elsewhere.
+        let cat_24 = scan(&reg, &cache, &gpu(Some(24 * 1024)), false);
+        assert!(cat_24.find("qwen4-35b-a3b-iq4xs").is_some());
+        assert!(cat_24.find("qwen4-35b-a3b-q4").is_none());
+        assert!(cat_24.find("qwen4-35b-a3b-q8").is_none());
         let _ = std::fs::remove_dir_all(&cache);
     }
 }

@@ -579,7 +579,7 @@ mod fill_worker {
         let progress = |name: &str, fraction: f64| {
             let _ = events.send(WorkerEvent::Progress(name.to_string(), fraction));
         };
-        let is_cancelled = || cancel.is_cancelled();
+        let is_cancelled = || cancel.yield_if_preempted().is_err();
 
         crate::warm_slot::ensure(
             warm,
@@ -605,7 +605,7 @@ mod fill_worker {
             },
             |err| matches!(err, DiffusionError::Cancelled),
         ).map_err(worker_err)?;
-        if cancel.is_cancelled() {
+        if cancel.yield_if_preempted().is_err() {
             return Err(FluxFillWorkerError::Cancelled);
         }
 
@@ -624,7 +624,7 @@ mod fill_worker {
             crate::warm_slot::finish(warm, result, |err| matches!(err, DiffusionError::Cancelled))
                 .map_err(worker_err)?;
         }
-        if cancel.is_cancelled() {
+        if cancel.yield_if_preempted().is_err() {
             return Err(FluxFillWorkerError::Cancelled);
         }
 
@@ -736,6 +736,8 @@ mod tests {
             codec: String::new(),
             audio: None,
             chat_session: String::new(),
+            prefix_id: String::new(),
+            reasoning_effort: None,
             chat_system: String::new(),
             chat_messages: Vec::new(),
             claude_model: String::new(),

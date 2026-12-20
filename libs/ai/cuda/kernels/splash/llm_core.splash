@@ -54,14 +54,17 @@ let DequantRows = CoreHelpers{
     workgroup_size: 128
     precise_math: true
     // The GGUF kind: 0 q4_K, 1 q5_K, 2 q6_K, 3 q8_0, 4 q3_K, 5 iq4_xs,
-    // 6 iq4_nl, 7 iq3_s; `unit` its 256-value unit in buffer units.
+    // 6 iq4_nl, 7 iq3_s, 8 iq3_xxs, 9 iq2_s, 10 iq2_xs, 11 mxfp4,
+    // 12 q2_k, 13 iq2_xxs; `unit` its 256-value unit in buffer units.
     format: 0
     unit: 36
     // 1: dense bf16 rows; 0: gathered f32 rows.
     to_bf16: 1
+    w8: shader.buffer(u8)
     w32: shader.buffer(u32)
     w16: shader.buffer(u16)
     grid: shader.buffer(u32)
+    ksigns: shader.buffer(u32)
     rows: shader.buffer(i32)
     out32: shader.buffer_rw(u32)
     outf: shader.buffer_rw(f32)
@@ -186,21 +189,51 @@ let DequantRows = CoreHelpers{
         let s = (w >> 4) * 4u
         return vec2f(d * self.kv((qq >> s) & 15u), d * self.kv((qq >> (8u + s)) & 15u))
     }
-    iq3s: fn(base, l) {
+    iq_pair: fn(base, l) {
         let ib = l >> 5
         let w = l & 31u
         let il = w >> 3
         let jj = w & 7u
-        let sc = self.b16(base, 106u + (ib >> 1))
-        let d = self.half_lo(u32(self.w16[base])) * float(1u + 2u * ((sc >> (4u * (ib & 1u))) & 15u))
-        let qh = self.b16(base, 66u + ib)
-        var gi = self.b16(base, 2u + 8u * ib + 2u * il) | ((qh << (8u - 2u * il)) & 256u)
-        if jj >= 4u {
-            gi = self.b16(base, 3u + 8u * ib + 2u * il) | ((qh << (7u - 2u * il)) & 256u)
+        let i = l >> 3
+        let d = self.half_lo(u32(self.w16[base]))
+        var scale = d
+        var gi = 0u
+        var signs = 0u
+        if self.format == 7 {
+            let sc = self.b16(base, 106u + (ib >> 1))
+            scale = d * float(1u + 2u * ((sc >> (4u * (ib & 1u))) & 15u))
+            let qh = self.b16(base, 66u + ib)
+            gi = self.b16(base, 2u + (l >> 2)) | (((qh >> (w >> 2)) & 1u) << 8)
+            signs = self.b16(base, 74u + i)
+        } else if self.format == 8 {
+            let at = base + u64(33u + 2u * ib)
+            let aux = u32(self.w16[at]) | (u32(self.w16[at + u64(1)]) << 16)
+            scale = d * (0.5 + float(aux >> 28)) * 0.5
+            gi = self.b16(base, 2u + (l >> 2))
+            signs = self.ksigns[(aux >> (7u * il)) & 127u]
+        } else if self.format == 13 {
+            let at = base + u64(3u + 4u * ib)
+            let aux = u32(self.w16[at]) | (u32(self.w16[at + u64(1)]) << 16)
+            scale = d * (0.5 + float(aux >> 28)) * 0.25
+            gi = 2u * self.b16(base, 2u + 8u * ib + il) + (jj >> 2)
+            signs = self.ksigns[(aux >> (7u * il)) & 127u]
+        } else {
+            let sc = self.b16(base, u32(self.unit * 2 - 8) + ib)
+            scale = d * (0.5 + float((sc >> ((il & 2u) * 2u)) & 15u)) * 0.25
+            var idx = 0u
+            if self.format == 9 {
+                let qh = self.b16(base, 66u + ib)
+                idx = self.b16(base, 2u + i) | ((qh << (8u - 2u * il)) & 768u)
+                signs = self.b16(base, 34u + i)
+            } else {
+                let q = u32(self.w16[base + u64(1u + i)])
+                idx = q & 511u
+                signs = self.ksigns[q >> 9]
+            }
+            gi = 2u * idx + (jj >> 2)
         }
         let g = self.grid[gi]
         let gb = (jj & 3u) * 8u
-        let signs = self.b16(base, 74u + 4u * ib + il)
         var s0 = 1.0
         var s1 = 1.0
         if ((signs >> jj) & 1u) != 0u {
@@ -209,9 +242,34 @@ let DequantRows = CoreHelpers{
         if ((signs >> (jj + 1u)) & 1u) != 0u {
             s1 = -1.0
         }
-        return vec2f(d * float((g >> gb) & 255u) * s0, d * float((g >> (gb + 8u)) & 255u) * s1)
+        return vec2f(scale * float((g >> gb) & 255u) * s0, scale * float((g >> (gb + 8u)) & 255u) * s1)
+    }
+    mxfp4_value: fn(i) {
+        let v = byte_perm(50462976u, 201852420u, i & 7u)
+        let mag = float(v & 255u)
+        if i >= 8u { return -mag }
+        return mag
     }
     decode2: fn(base, l) {
+        if self.format == 11 {
+            let a = base + u64(17u * (l >> 5))
+            let e = u32(self.w8[a])
+            var d = asfloat((e - 1u) << 23)
+            if e < 2u { d = asfloat(2097152u << e) }
+            let at = a + u64(1u + (l & 15u))
+            let sh = (l >> 2) & 4u
+            let x = self.mxfp4_value((u32(self.w8[at]) >> sh) & 15u)
+            let y = self.mxfp4_value((u32(self.w8[at + u64(1)]) >> sh) & 15u)
+            return vec2f(x, y) * d
+        }
+        if self.format == 12 {
+            let sc = self.b16(base, l >> 4)
+            let d = self.half_lo(u32(self.w16[base + u64(40)])) * float(sc & 15u)
+            let m = self.half_lo(u32(self.w16[base + u64(41)])) * float(sc >> 4)
+            let off = 16u + (l >> 7) * 32u + (l & 31u)
+            let q = self.pair16(base, off) >> ((l >> 4) & 6u)
+            return vec2f(d * float(q & 3u) - m, d * float((q >> 8) & 3u) - m)
+        }
         if self.format == 0 { return self.q4k(base, l) }
         if self.format == 1 { return self.q5k(base, l) }
         if self.format == 2 { return self.q6k(base, l) }
@@ -219,7 +277,7 @@ let DequantRows = CoreHelpers{
         if self.format == 4 { return self.q3k(base, l) }
         if self.format == 5 { return self.iq4xs(base, l) }
         if self.format == 6 { return self.iq4nl(base, l) }
-        return self.iq3s(base, l)
+        return self.iq_pair(base, l)
     }
     main: fn() {
         let l = 2u * local_id().x
@@ -1879,6 +1937,12 @@ let GdnStateCacheV4 = {
     dequant_bf16_iq4xs: DequantRows{format: 5 unit: 34}
     dequant_bf16_iq4nl: DequantRows{format: 6 unit: 72}
     dequant_bf16_iq3s: DequantRows{format: 7 unit: 55}
+    dequant_bf16_iq3xxs: DequantRows{format: 8 unit: 49}
+    dequant_bf16_iq2s: DequantRows{format: 9 unit: 41}
+    dequant_bf16_iq2xs: DequantRows{format: 10 unit: 37}
+    dequant_bf16_mxfp4: DequantRows{format: 11 unit: 136}
+    dequant_bf16_q2k: DequantRows{format: 12 unit: 42}
+    dequant_bf16_iq2xxs: DequantRows{format: 13 unit: 33}
     get_rows_q4k: DequantRows{format: 0 unit: 36 to_bf16: 0}
     get_rows_q5k: DequantRows{format: 1 unit: 44 to_bf16: 0}
     get_rows_q6k: DequantRows{format: 2 unit: 105 to_bf16: 0}
@@ -1887,10 +1951,56 @@ let GdnStateCacheV4 = {
     get_rows_iq4xs: DequantRows{format: 5 unit: 34 to_bf16: 0}
     get_rows_iq4nl: DequantRows{format: 6 unit: 72 to_bf16: 0}
     get_rows_iq3s: DequantRows{format: 7 unit: 55 to_bf16: 0}
+    get_rows_iq3xxs: DequantRows{format: 8 unit: 49 to_bf16: 0}
+    get_rows_iq2s: DequantRows{format: 9 unit: 41 to_bf16: 0}
+    get_rows_iq2xs: DequantRows{format: 10 unit: 37 to_bf16: 0}
+    get_rows_mxfp4: DequantRows{format: 11 unit: 136 to_bf16: 0}
+    get_rows_q2k: DequantRows{format: 12 unit: 42 to_bf16: 0}
+    get_rows_iq2xxs: DequantRows{format: 13 unit: 33 to_bf16: 0}
     get_rows_f32: Rows{op: 0}
     get_rows_16: Rows{op: 1}
     set_rows: Rows{op: 2}
     set_rows_q8_0: SetRowsQ8{}
+
+    // One warp owns a head. The scale moves with its payload when a token
+    // row is copied, reset, or overwritten after a speculative rollback.
+    set_rows_fp8: {
+        workgroup_size: 32
+        precise_math: true
+        src: shader.buffer(f32)
+        rows: shader.buffer(i32)
+        dst: shader.buffer_rw(u32)
+        d: shader.uniform(u32)
+        heads: shader.uniform(u32)
+        src_row: shader.uniform(u64)
+        main: fn() {
+            let r = group_id().x / self.heads
+            let h = group_id().x % self.heads
+            let lane = local_id().x
+            let base = u64(r) * self.src_row + u64(h) * u64(self.d)
+            var peak = 0.0
+            var i = lane
+            while i < self.d {
+                peak = max(peak, abs(self.src[base + u64(i)]))
+                i += 32u
+            }
+            var scale = subgroup_max(peak) / 448.0
+            if scale == 0.0 { scale = 1.0 }
+            let words = self.d >> 2
+            let head = u64(self.rows[r]) * u64(self.heads) + u64(h)
+            let out = head * u64(words + 1u)
+            if lane == 0u { self.dst[out] = asuint(scale) }
+            i = lane
+            while i < words {
+                let at = base + u64(i * 4u)
+                let lo = vec2f(self.src[at], self.src[at + u64(1)]) / scale
+                let hi = vec2f(self.src[at + u64(2)], self.src[at + u64(3)]) / scale
+                // pack_f8e4m3x2 rounds to nearest even and clamps to +/-448.
+                self.dst[out + u64(1u + i)] = pack_f8e4m3x2(lo) | (pack_f8e4m3x2(hi) << 16)
+                i += 32u
+            }
+        }
+    }
     dequant_q8_0_f16: DequantQ80F16{}
     cast_f32_bf16: CastF32{split: 0}
     cast_f32_f16_split: CastF32{split: 1}

@@ -802,7 +802,7 @@ fn run_native(
         cancel.check()?;
         let chunk_views: Vec<_> = chunk.iter().map(|&view| views[view]).collect();
         let mut hook = |stage: &str, fraction: f64| {
-            if cancel.is_cancelled() {
+            if cancel.yield_if_preempted().is_err() {
                 return Err(DiffusionError::Cancelled);
             }
             progress.borrow_mut()(

@@ -24,6 +24,60 @@ pub struct ToolImage {
     /// PNG or JPEG bytes. The historical field name is kept for callers.
     pub png: std::sync::Arc<[u8]>,
 }
+
+/// A rendered clip for the next input. Keep the samples out of text history.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolAudio {
+    pub label: String,
+    pub wav: std::sync::Arc<[u8]>,
+}
+
+/// Room for twenty seconds of 24 kHz stereo PCM16, including the WAV header.
+pub const MAX_TOOL_AUDIO_BYTES: usize = 2 * 1024 * 1024;
+
+pub fn validate_tool_audio(clip: &ToolAudio) -> Result<(), String> {
+    if clip.label.len() > 128 {
+        return Err("Each audio label must be 128 bytes or shorter.".into());
+    }
+    let wav = &clip.wav;
+    if wav.len() > MAX_TOOL_AUDIO_BYTES {
+        return Err("Each WAV must fit in 2 MiB. Send a shorter excerpt or reduce the sample rate.".into());
+    }
+    // Walk the chunks, allowing e.g. LIST metadata and odd-length padding.
+    let invalid = "Expected a nonempty mono or stereo PCM16 WAV.";
+    if wav.len() < 12 || &wav[..4] != b"RIFF" || &wav[8..12] != b"WAVE"
+        || u32::from_le_bytes(wav[4..8].try_into().unwrap()) as usize != wav.len() - 8 {
+        return Err(invalid.into());
+    }
+    let mut chunks = &wav[12..];
+    let mut frame = 0;
+    while chunks.len() >= 8 {
+        let len = u32::from_le_bytes(chunks[4..8].try_into().unwrap()) as usize;
+        let body = chunks[8..].get(..len).ok_or(invalid)?;
+        match &chunks[..4] {
+            b"fmt " if len >= 16 => {
+                let channels = u16::from_le_bytes([body[2], body[3]]);
+                let hz = u32::from_le_bytes(body[4..8].try_into().unwrap());
+                let bytes_per_second = u32::from_le_bytes(body[8..12].try_into().unwrap());
+                if body[..2] != [1, 0] || !(1..=2).contains(&channels) || hz == 0
+                    || hz.checked_mul(channels as u32 * 2) != Some(bytes_per_second)
+                    || body[12..14] != (channels * 2).to_le_bytes() || body[14..16] != [16, 0] {
+                    return Err(invalid.into());
+                }
+                frame = channels as usize * 2;
+            }
+            b"data" if frame > 0 && len > 0 && len % frame == 0 => return Ok(()),
+            _ => {}
+        }
+        chunks = chunks.get(8 + len + len % 2..).ok_or(invalid)?;
+    }
+    Err(invalid.into())
+}
+
+pub fn validate_tool_audio_payloads(audio: &[ToolAudio]) -> Result<(), String> {
+    audio.iter().try_for_each(validate_tool_audio)
+}
+
 /// The most pixels a tool picture may have a side: a tool fits its pictures within it (and
 /// within its byte budget) before they come here.
 pub const MAX_TOOL_IMAGE_SIDE: u32 = 1024;
@@ -192,6 +246,13 @@ pub trait ChatProvider {
     /// providers explicitly refuse rather than pretending text is vision.
     fn attach_tool_images(&mut self, images: Vec<ToolImage>) -> Result<(), String> {
         if images.is_empty(){Ok(())}else{Err("this chat provider cannot receive rendered tool images".into())}
+    }
+
+    fn takes_audio(&self) -> bool { false }
+
+    /// Like pictures, clips belong to the next user message or tool continuation only.
+    fn attach_audio(&mut self, audio: Vec<ToolAudio>) -> Result<(), String> {
+        if audio.is_empty() { Ok(()) } else { Err("this model does not take audio".into()) }
     }
 
     /// Resume after a native function call with the exact provider
@@ -433,6 +494,12 @@ impl ChatProvider for ThreadedProvider {
 }
 
 #[cfg(test)]
+pub(super) fn test_clip() -> ToolAudio {
+    let wav = b"RIFF\x28\0\0\0WAVEfmt \x10\0\0\0\x01\0\x02\0\xc0\x5d\0\0\0\x77\x01\0\x04\0\x10\0data\x04\0\0\0\xff\x7f\0\x80";
+    ToolAudio { label: "stereo".into(), wav: wav.as_slice().into() }
+}
+
+#[cfg(test)]
 pub(super) fn six_cli_pictures() -> Vec<ToolImage> {
     (1..=6).map(|n| ToolImage {
         label: format!("view {n}"),
@@ -446,6 +513,22 @@ mod threaded_tests {
     use crate::chat_wire::ProviderAvailability;
     use std::sync::mpsc::{channel, Receiver, Sender};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn wav_requires_complete_pcm_frames_and_a_bounded_label_and_payload() {
+        let mut clip = test_clip();
+        validate_tool_audio(&clip).unwrap();
+        for at in [0, 4, 8, 16, 20, 22, 24, 28, 32, 34, 36, 40] {
+            let mut bad = clip.wav.to_vec();
+            bad[at] = 255;
+            assert!(validate_tool_audio(&ToolAudio { wav: bad.into(), ..clip.clone() }).is_err(), "offset {at}");
+        }
+        clip.label = "a".repeat(129);
+        assert!(validate_tool_audio(&clip).unwrap_err().contains("label"));
+        clip.label.clear();
+        clip.wav = vec![0; MAX_TOOL_AUDIO_BYTES + 1].into();
+        assert!(validate_tool_audio(&clip).unwrap_err().contains("shorter"));
+    }
 
     #[test]
     fn tool_pictures_accept_png_and_jpeg_and_check_dimensions() {

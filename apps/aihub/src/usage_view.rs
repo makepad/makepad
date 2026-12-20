@@ -1,35 +1,28 @@
-//! The panel's Usage section: per tool (Claude, Codex, Antigravity) a header with the read's
-//! state and a Reconnect button that ends the hub's warm CLI and starts a fresh one (for
-//! Antigravity, which keeps none, it reads again at once), then one line per account. The
-//! account signed in now comes first, then every other account the tool was seen signed in as,
-//! the most headroom first, so the person sees which account to switch to. A line names the
-//! account in a masked form (never the whole address; Antigravity's CLI names none, so its one
-//! line is "Account") and shows each limit (session, the week of all models, Fable's week,
-//! Neon's) as a small bar with its share and when it resets; a narrower panel drops words, then
-//! reset times, then bars, never wrapping to a second line.
-//! A click on a line opens its detail under it (each limit with its reset time, when it was
-//! read, its free resets, a week's trace); another click closes it.
-//!
-//! Codex's signed-in account carries a Reset limits button with its free resets left: a press
-//! asks in place ("Use 1 of 3 resets?") before one is spent, and the limits read again at once
-//! are the answer. A failed or stuck read says so; numbers from an earlier read are dimmed and
-//! dated, never shown as current.
+//! The Usage tab shows the signed-in account's limits and seven-day history directly in
+//! each provider card. Other accounts follow in headroom order. Selecting any account adds
+//! exact timestamps and a larger trace. Only a fresh, signed-in Codex account with credit
+//! can request a reset, and spending it takes a second click on that account's confirmation.
 
 use super::{Hit, HubAppView, ViewState};
 use crate::usage::{clock_label, countdown, plan_label, Busy, Limit, Provider, ProviderState, UsageWindow, POLL_SECONDS};
 use crate::usage_history::{AccountHistory, Sample, SampleWindow, LOCAL_ACCOUNT};
+use makepad_ai_hub_panel::style::{self, Button, CARD_GAP, INSET};
 use makepad_shell_kit::graph::{trace, Span};
 use makepad_shell_kit::ui::{cut_top, inset, rect, HAlign, Ico};
-use makepad_shell_kit::{alpha, darker, CtrlState, ShellTokens};
+use makepad_shell_kit::{alpha, ShellTokens};
 use makepad_widgets::*;
 
-const HEAD_H: f64 = 22.0;
-const LINE_H: f64 = 16.0;
-/// An account's line.
-const ROW_H: f64 = 20.0;
-const METER_LABEL_W: f64 = 52.0;
-const PCT_W: f64 = 38.0;
-const RESET_W: f64 = 170.0;
+const TOOLBAR_H: f64 = 46.0;
+const HEAD_H: f64 = 42.0;
+const NOTE_H: f64 = 22.0;
+const ACCOUNT_H: f64 = 30.0;
+const SAVED_H: f64 = 46.0;
+const CONFIRM_H: f64 = 38.0;
+const METER_H: f64 = 24.0;
+const SPARK_H: f64 = 44.0;
+const LARGE_SPARK_H: f64 = 78.0;
+const METER_LABEL_W: f64 = 56.0;
+const PCT_W: f64 = 40.0;
 /// The account's dot, before its name.
 const DOT_W: f64 = 14.0;
 /// The account's name keeps at least this much of its line.
@@ -39,25 +32,22 @@ const CHEVRON_W: f64 = 14.0;
 /// How long a reset that changed nothing (or failed) says so (s).
 const RESET_NOTE_SECS: u64 = 180;
 
-/// The level colours of a used share (Scope's: amber from 80 %, red from 90 %).
-fn level(used: f64, tok: &ShellTokens) -> Vec4f {
-    if used >= 90.0 {
-        vec4(0.90, 0.30, 0.26, 1.0)
+/// On narrow rows the percentage itself carries the bar's colour.
+fn level(used: f64, free: bool, tok: &ShellTokens) -> Vec4f {
+    let status = tok.status_text();
+    if free {
+        status.ok
+    } else if used >= 90.0 {
+        status.err
     } else if used >= 80.0 {
-        vec4(0.93, 0.62, 0.20, 1.0)
+        status.warn
     } else {
-        tok.controls.selected_color
+        status.req
     }
 }
 
-const AVAILABLE: Vec4f = Vec4f { x: 0.30, y: 0.78, z: 0.42, w: 1.0 };
-/// Fable's week in the traces (the week of all models is the theme's colour).
-const FABLE: Vec4f = Vec4f { x: 0.66, y: 0.52, z: 0.95, w: 1.0 };
-/// Antigravity Neon in the traces (distinct from Week blue and Fable purple).
-const NEON: Vec4f = Vec4f { x: 0.25, y: 0.75, z: 0.85, w: 1.0 };
 /// The traces show the last week.
 const TRACE_SECS: u64 = 7 * 86400;
-const WARN: Vec4f = Vec4f { x: 0.93, y: 0.62, z: 0.20, w: 1.0 };
 
 /// An account's limit as it stands now: a window whose reset passed is free again.
 fn effective(w: Option<&SampleWindow>, now: u64) -> Option<f64> {
@@ -70,8 +60,8 @@ fn effective(w: Option<&SampleWindow>, now: u64) -> Option<f64> {
 
 /// Every reset of the account's last reading passed (none unknown): it is fresh again.
 pub(super) fn available(sample: &Sample, now: u64) -> bool {
-    let resets: Vec<Option<u64>> = Limit::ALL.iter().filter_map(|l| sample.window(*l)).map(|w| w.reset_at).collect();
-    !resets.is_empty() && resets.iter().all(|r| r.is_some_and(|at| at <= now))
+    let mut windows = Limit::ALL.into_iter().filter_map(|limit| sample.window(limit)).peekable();
+    windows.peek().is_some() && windows.all(|w| w.reset_at.is_some_and(|at| at <= now))
 }
 
 /// The other accounts in the order to switch to: available ones, then the least used week,
@@ -162,9 +152,8 @@ pub(super) fn rows(state: &ProviderState, now: u64) -> Vec<Row> {
     if let Some(email) = &current {
         let history = state.accounts.iter().find(|a| &a.email == email);
         if let Some((at, reading)) = state.shown() {
-            let fresh = at == state.checked_at && state.latest.error.is_none();
+            let fresh = at == state.checked_at && state.latest.error.is_none() && state.latest.stuck.is_none() && !stale(state, now);
             let cells: Vec<Cell> = Limit::ALL.iter().filter_map(|l| reading.window(*l).map(|w| Cell::new(*l, w.used_percent, w.reset_at, w.reset_text.clone(), now))).collect();
-            let signed_in = state.latest.stuck.is_none();
             out.push(Row {
                 email: email.clone(),
                 plan: reading.plan.clone().or_else(|| history.and_then(|h| h.plan.clone())),
@@ -174,7 +163,7 @@ pub(super) fn rows(state: &ProviderState, now: u64) -> Vec<Row> {
                 available: !cells.is_empty() && cells.iter().all(|c| c.free),
                 cells,
                 reset_credits: reading.reset_credits,
-                can_reset: state.provider == Provider::Codex && signed_in && reading.reset_credits.is_some_and(|n| n > 0),
+                can_reset: state.provider == Provider::Codex && fresh && !busy(state) && reading.reset_credits.is_some_and(|n| n > 0),
             });
         } else if let Some((account, sample)) = history.and_then(|h| h.latest().map(|s| (h, s))) {
             out.push(history_row(account, sample, true, now));
@@ -226,9 +215,8 @@ pub(super) fn short_countdown(secs: u64, units: u8) -> String {
     if units == 1 || small == 0 { format!("{big}{b}") } else { format!("{big}{b} {small}{s}") }
 }
 
-/// How much of each limit a line shows, by its width: the limit's name, bar, share and reset
-/// (`Full`), a letter for the name and a shorter reset (`Compact`), bar and share (`Tight`),
-/// the share alone (`Bare`). The detail under the line always has everything.
+/// A full meter has a name, percentage and two-unit countdown over its bar. As space
+/// shrinks, shorten the countdown, drop it, then keep just the percentage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Fit {
     Full,
@@ -240,19 +228,28 @@ pub(super) enum Fit {
 impl Fit {
     const ALL: [Fit; 4] = [Fit::Full, Fit::Compact, Fit::Tight, Fit::Bare];
 
-    /// The widths of a limit's name, bar, share and reset at this fit.
-    fn parts(self) -> [f64; 4] {
+    /// Widths above the bar for the name, percentage and countdown.
+    fn parts(self) -> [f64; 3] {
         match self {
-            Fit::Full => [48.0, 46.0, 28.0, 46.0],
-            Fit::Compact => [11.0, 34.0, 25.0, 25.0],
-            Fit::Tight => [0.0, 30.0, 25.0, 0.0],
-            Fit::Bare => [0.0, 0.0, 26.0, 0.0],
+            Fit::Full => [48.0, 30.0, 55.0],
+            Fit::Compact => [40.0, 30.0, 27.0],
+            Fit::Tight => [13.0, 29.0, 0.0],
+            Fit::Bare => [0.0, 28.0, 0.0],
         }
     }
 
-    /// One limit's width, the gap after it included.
+    fn gap(self) -> f64 {
+        match self {
+            Fit::Full => 16.0,
+            Fit::Compact => 12.0,
+            Fit::Tight => 10.0,
+            Fit::Bare => 6.0,
+        }
+    }
+
+    /// One limit's width, the gap before it included.
     fn cell_w(self) -> f64 {
-        self.parts().iter().sum::<f64>() + 6.0
+        self.parts().iter().sum::<f64>() + self.gap()
     }
 }
 
@@ -285,8 +282,12 @@ impl Columns {
 
     /// Where the limits start on a line ending at `right`.
     fn start(&self, right: f64) -> f64 {
-        right - CHEVRON_W - Self::trailing(self.reset_w) - self.fit.cell_w() * self.limits.len() as f64 + 6.0
+        right - CHEVRON_W - Self::trailing(self.reset_w) - self.fit.cell_w() * self.limits.len() as f64
     }
+}
+
+fn stale(state: &ProviderState, now: u64) -> bool {
+    state.next_at != 0 && now > state.next_at
 }
 
 /// What a tool's header says about its last read.
@@ -294,14 +295,14 @@ pub(super) fn status_text(state: &ProviderState, now: u64) -> (String, bool) {
     match state.busy {
         Busy::Reconnecting => return ("reconnecting\u{2026}".into(), false),
         Busy::Resetting => return ("resetting the limits\u{2026}".into(), false),
-        Busy::Reading if state.checked_at == 0 => return ("reading\u{2026}".into(), false),
+        Busy::Reading => return ("reading\u{2026}".into(), false),
         _ => {}
-    }
-    if state.latest.error.is_none() && state.checked_at > 0 {
-        return (format!("read {}", ago(now.saturating_sub(state.checked_at))), false);
     }
     if let Some(stuck) = state.latest.stuck {
         return (stuck.label().into(), true);
+    }
+    if state.latest.error.is_none() && state.checked_at > 0 {
+        return (format!("Updated {}", ago(now.saturating_sub(state.checked_at))), stale(state, now));
     }
     let last_ok = state.last_ok.as_ref().map(|(at, _)| *at);
     match last_ok {
@@ -327,9 +328,9 @@ fn ago(secs: u64) -> String {
     if secs < 60 {
         "just now".into()
     } else if secs < 3600 {
-        format!("{} min ago", secs / 60)
+        format!("{}m ago", secs / 60)
     } else {
-        format!("{} h ago", secs / 3600)
+        format!("{}h ago", secs / 3600)
     }
 }
 
@@ -351,278 +352,344 @@ fn short_name(limit: Limit) -> &'static str {
     }
 }
 
+/// A visible account can contribute at most one graph, in its compact or expanded form.
+struct Account<'a> {
+    line: &'a Row,
+    expanded: bool,
+    confirming: bool,
+    samples: &'a [Sample],
+}
+
+impl<'a> Account<'a> {
+    fn new(line: &'a Row, state: &'a ProviderState, expanded: Option<&(Provider, String)>, confirm: Option<&(Provider, String)>) -> Self {
+        let matches = |(p, email): &(Provider, String)| *p == state.provider && *email == line.email;
+        let expanded = expanded.is_some_and(matches);
+        let confirming = line.can_reset && confirm.is_some_and(matches);
+        // Only look up traces for the signed-in and expanded accounts.
+        let samples = if expanded || line.current {
+            state.accounts.iter().find(|h| h.email == line.email).map(|h| h.samples.as_slice()).unwrap_or_default()
+        } else {
+            &[]
+        };
+        Self { line, expanded, confirming, samples }
+    }
+
+    fn title_h(&self) -> f64 {
+        if self.line.current { ACCOUNT_H } else { SAVED_H }
+    }
+
+    fn graph_h(&self) -> f64 {
+        if self.samples.len() < 2 { 0.0 } else if self.expanded { LARGE_SPARK_H } else { SPARK_H }
+    }
+
+    fn height(&self) -> f64 {
+        let meters = if self.line.current || self.expanded { self.line.cells.len() as f64 * METER_H } else { 0.0 };
+        let confirmation = if self.confirming { CONFIRM_H } else { 0.0 };
+        let note = if self.expanded { NOTE_H } else { 0.0 };
+        self.title_h() + meters + confirmation + note + self.graph_h()
+    }
+}
+
+fn centered(row: Rect, x: f64, w: f64, h: f64) -> Rect {
+    rect(x, row.pos.y + (row.size.y - h) * 0.5, w, h)
+}
+
+fn busy(state: &ProviderState) -> bool {
+    matches!(state.busy, Busy::Resetting | Busy::Reconnecting)
+}
+
 impl HubAppView {
-    /// The Usage section from `rest`'s top; returns what is left below it.
-    pub(super) fn draw_usage(&mut self, cx: &mut Cx2d, tok: &ShellTokens, fg: Vec4f, mut rest: Rect, st: &ViewState) -> Rect {
+    pub(super) fn draw_usage(&mut self, cx: &mut Cx2d, tok: &ShellTokens, fg: Vec4f, rest: Rect, st: &ViewState) -> Rect {
         self.rows.clear();
-        let (sep, r2) = cut_top(rest, 12.0);
-        rest = r2;
-        self.d.separator(cx, rect(sep.pos.x, sep.pos.y + 6.0, sep.size.x, 1.0), fg, 0.12);
-        let (head, r2) = cut_top(rest, 24.0);
-        rest = r2;
-        self.d.section_header(cx, rect(head.pos.x, head.pos.y + 4.0, head.size.x - 60.0, head.size.y - 4.0), tok, fg, "Usage");
+        let (head, mut rest) = cut_top(rest, TOOLBAR_H);
         let on = st.settings.usage;
-        let sw = self.d.toggle_switch(cx, dvec2(head.pos.x + head.size.x - super::SWITCH_W, head.pos.y + 1.0), tok, on, fg);
-        self.hits.push((Hit::Usage, inset(sw, -6.0)));
+        let sw = style::switch(cx, &mut self.d, tok, head, on, self.hot == Some(Hit::Usage));
+        self.hits.push((Hit::Usage, inset(sw, -5.0)));
+        let now = st.now_ms / 1000;
+        let mut end = sw.pos.x - 12.0;
+        if on && !st.usage.is_empty() {
+            let b = centered(head, end - 94.0, 94.0, 26.0);
+            if st.usage.iter().any(|s| busy(s)) {
+                self.d.label(cx, b, true, 11.0, style::muted_text(tok), HAlign::Center, "Updating…");
+            } else {
+                style::button(cx, &mut self.d, tok, b, "Refresh all", Button::Primary, self.hot == Some(Hit::RefreshAll));
+                self.hits.push((Hit::RefreshAll, b));
+            }
+            end = b.pos.x - 10.0;
+        }
+        let title = "CLI Model Usage";
+        let title_w = self.d.measure(cx, true, 13.0, title).ceil().min(end - head.pos.x);
+        style::heading(cx, &mut self.d, tok, rect(head.pos.x, head.pos.y, title_w, head.size.y), title);
+        let summary_x = head.pos.x + title_w + 10.0;
+        let summary = if !on {
+            "Paused".into()
+        } else if st.usage.is_empty() {
+            "Waiting for providers…".into()
+        } else {
+            let n = st.usage.len();
+            format!("{n} provider{}", if n == 1 { "" } else { "s" })
+        };
+        if end - summary_x >= self.d.measure(cx, false, 11.0, &summary) {
+            self.d.label(cx, rect(summary_x, head.pos.y, end - summary_x, head.size.y), false, 11.0, style::muted_text(tok), HAlign::Left, &summary);
+        }
         if !on {
             self.confirm = None;
-            let (row, r2) = cut_top(rest, LINE_H);
-            rest = r2;
-            self.d.label_elided(cx, row, false, tok.font.caption, darker(fg, 1.4), HAlign::Left, "Off: the hub reads no account's usage");
+            let (card, rest) = cut_top(rest, 52.0);
+            style::card(cx, &mut self.d, tok, card);
+            self.d.label_elided(cx, inset(card, INSET), false, 12.0, style::muted_text(tok), HAlign::Left, "Turn on usage to read limits and history from your CLIs.");
             return rest;
         }
-        let now = st.now_ms / 1000;
-        let mut confirm_shown = false;
+
+        // A confirmation belongs to one account and is discarded if its credit or identity changes.
+        let mut confirming = false;
+        let mut first = true;
         for provider in Provider::ALL {
             let Some(state) = st.usage.iter().find(|s| s.provider == provider) else { continue };
-            rest = self.draw_provider(cx, tok, fg, rest, state, now, &mut confirm_shown);
+            if !first {
+                rest = cut_top(rest, CARD_GAP).1;
+            }
+            first = false;
+            let lines = rows(state, now);
+            let accounts: Vec<_> = lines.iter()
+                .map(|line| Account::new(line, state, self.expanded.as_ref(), self.confirm.as_ref()))
+                .collect();
+            let read_error = state.latest.error.as_deref()
+                .filter(|_| state.latest.stuck.is_none() && state.checked_at > 0 && state.busy != Busy::Reconnecting)
+                .map(|e| (e, true));
+            let reset = reset_note(state, now);
+            let notes = [read_error, reset.as_ref().map(|(s, warn)| (s.as_str(), *warn)), state.history_error.as_deref().map(|e| (e, true))];
+            let h = HEAD_H + notes.iter().flatten().count() as f64 * NOTE_H + accounts.iter().map(Account::height).sum::<f64>();
+            let (card, next) = cut_top(rest, h + if h > HEAD_H { 10.0 } else { 0.0 });
+            rest = next;
+            style::card(cx, &mut self.d, tok, card);
+            let inner = rect(card.pos.x + INSET, card.pos.y, card.size.x - 2.0 * INSET, card.size.y);
+            let (row, mut body) = cut_top(inner, HEAD_H);
+            self.provider_header(cx, tok, row, state, now);
+            for (note, warn) in notes.into_iter().flatten() {
+                let (r, next) = cut_top(body, NOTE_H);
+                let ink = if warn { tok.status_text().warn } else { style::muted_text(tok) };
+                self.d.label_elided(cx, r, false, 11.0, ink, HAlign::Left, note);
+                body = next;
+            }
+
+            let columns = Columns::of(&lines, body.size.x, 0.0);
+            for account in accounts {
+                confirming |= account.confirming;
+                let i = self.rows.len();
+                self.rows.push((provider, account.line.email.clone()));
+                let (row, next) = cut_top(body, account.height());
+                body = next;
+                if !account.line.current {
+                    style::divider(cx, &mut self.d, tok, row);
+                }
+                let (title, mut details) = cut_top(row, account.title_h());
+                let hit = Hit::Row(i);
+                self.hits.push((hit, row));
+                if self.hot == Some(hit) {
+                    self.d.rounded(cx, centered(title, title.pos.x - 5.0, title.size.x + 10.0, title.size.y - 2.0), alpha(fg, 0.045), 7.0);
+                }
+                self.account_title(cx, tok, title, &account, i, &columns, now);
+                if account.confirming {
+                    let (banner, next) = cut_top(details, CONFIRM_H);
+                    details = next;
+                    self.reset_banner(cx, tok, banner, account.line.reset_credits.unwrap_or_default(), i);
+                }
+                if account.line.current || account.expanded {
+                    self.account_detail(cx, tok, details, &account, now);
+                }
+            }
         }
-        // a question whose line is gone (the account changed, its resets ran out) is dropped
-        if !confirm_shown {
+        if !confirming {
             self.confirm = None;
         }
         rest
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn draw_provider(&mut self, cx: &mut Cx2d, tok: &ShellTokens, fg: Vec4f, mut rest: Rect, state: &ProviderState, now: u64, confirm_shown: &mut bool) -> Rect {
-        let dim = darker(fg, 1.4);
-        // The header: the tool, the read's state, Reconnect.
-        let (row, r2) = cut_top(rest, HEAD_H);
-        rest = r2;
+    fn provider_header(&mut self, cx: &mut Cx2d, tok: &ShellTokens, row: Rect, state: &ProviderState, now: u64) {
         let (status, trouble) = status_text(state, now);
-        let button_w = self.d.button_width(cx, tok, false, "Reconnect", tok.font.caption) - 6.0;
-        let button = rect(row.pos.x + row.size.x - button_w, row.pos.y + 2.0, button_w, row.size.y - 4.0);
-        let hit = Hit::Reconnect(state.provider);
-        let busy = matches!(state.busy, Busy::Reconnecting | Busy::Resetting);
-        let button_state = if busy { CtrlState::Disabled } else if self.hot == Some(hit) { CtrlState::Hover } else if trouble { CtrlState::Selected } else { CtrlState::Normal };
-        self.d.button(cx, button, tok, button_state, None, "Reconnect", tok.font.caption, fg, true);
-        if !busy {
-            self.hits.push((hit, button));
+        let action = if trouble { "Reconnect" } else { "Refresh" };
+        let mut end = row.pos.x + row.size.x;
+        if !busy(state) {
+            let w = self.d.measure(cx, true, 11.0, action).ceil() + 24.0;
+            let b = centered(row, end - w, w, 24.0);
+            let hit = Hit::Reconnect(state.provider);
+            let kind = if trouble { Button::Primary } else { Button::Secondary };
+            style::button(cx, &mut self.d, tok, b, action, kind, self.hot == Some(hit));
+            self.hits.push((hit, b));
+            end = b.pos.x - 8.0;
         }
         let name = state.provider.label();
-        let name_w = self.d.measure(cx, true, tok.font.body, name);
-        self.d.label(cx, rect(row.pos.x, row.pos.y, name_w, row.size.y), true, tok.font.body, fg, HAlign::Left, name);
-        let status_x = row.pos.x + name_w + 10.0;
-        self.d.label_elided(cx, rect(status_x, row.pos.y, (button.pos.x - 8.0 - status_x).max(0.0), row.size.y), false, tok.font.caption, if trouble { WARN } else { dim }, HAlign::Left, &status);
-        // Why the last read failed (a stuck CLI says so in the header), what the last reset
-        // came to when it changed nothing, and a history that did not load or save.
-        let read_error = state.latest.error.as_ref().filter(|_| state.latest.stuck.is_none() && state.checked_at > 0 && state.busy != Busy::Reconnecting).map(|e| (e.clone(), true));
-        for (text, warn) in [read_error, reset_note(state, now), state.history_error.clone().map(|e| (e, true))].into_iter().flatten() {
-            let (row, r2) = cut_top(rest, LINE_H);
-            rest = r2;
-            self.d.label_elided(cx, rect(row.pos.x + DOT_W, row.pos.y, row.size.x - DOT_W, row.size.y), false, tok.font.caption, if warn { alpha(WARN, 0.85) } else { dim }, HAlign::Left, &text);
+        let name_w = self.d.measure(cx, true, 14.0, name).ceil().min(end - row.pos.x);
+        self.d.label_elided(cx, rect(row.pos.x, row.pos.y, name_w, row.size.y), true, 14.0, tok.popups.text, HAlign::Left, name);
+        let x = row.pos.x + name_w + 10.0;
+        let badge_w = (self.d.measure(cx, true, 10.5, &status).ceil() + 17.0).min(end - x);
+        if badge_w > 24.0 {
+            let color = if trouble { tok.status_text().warn } else if state.busy != Busy::Idle { tok.status_text().req } else { style::muted_text(tok) };
+            style::badge(cx, &mut self.d, tok, centered(row, x, badge_w, 20.0), &status, color, false);
         }
-        // One line per account, the one signed in now first; a click opens its detail.
-        let lines = rows(state, now);
-        let reset_w = match lines.iter().find(|l| l.can_reset) {
-            Some(l) => self.d.button_width(cx, tok, true, &l.reset_credits.unwrap_or(0).to_string(), tok.font.caption) - 6.0,
-            None => 0.0,
-        };
-        let columns = Columns::of(&lines, rest.size.x, reset_w);
-        for line in lines {
-            let i = self.rows.len();
-            self.rows.push((state.provider, line.email.clone()));
-            let (row, r2) = cut_top(rest, ROW_H);
-            rest = r2;
-            let open = self.expanded.as_ref().is_some_and(|(p, e)| *p == state.provider && *e == line.email);
-            *confirm_shown |= self.account_row(cx, tok, fg, row, &line, i, open, state, &columns, now);
-            if open {
-                let history = state.accounts.iter().find(|a| a.email == line.email);
-                rest = self.account_detail(cx, tok, fg, rest, &line, history, now);
-            }
-        }
-        cut_top(rest, 6.0).1
     }
 
-    /// One account on one line: its dot, its masked name (and plan where it fits), its limits as
-    /// bars, the reset button (or its question), the chevron. True when it asked the question.
-    #[allow(clippy::too_many_arguments)]
-    fn account_row(&mut self, cx: &mut Cx2d, tok: &ShellTokens, fg: Vec4f, r: Rect, line: &Row, i: usize, open: bool, state: &ProviderState, columns: &Columns, now: u64) -> bool {
-        let hit = Hit::Row(i);
-        if open || self.hot == Some(hit) {
-            self.d.solid(cx, r, alpha(fg, if open { 0.07 } else { 0.05 }));
-        }
-        self.hits.push((hit, r));
-        let ink = if line.current { fg } else { darker(fg, 1.15) };
-        let dim = darker(fg, 1.4);
-        let dot = if line.current { tok.controls.selected_color } else if line.available { AVAILABLE } else { alpha(fg, 0.25) };
-        self.d.icon_centered(cx, Ico::Dot, rect(r.pos.x, r.pos.y, DOT_W - 4.0, r.size.y), 6.0, dot);
+    fn account_title(&mut self, cx: &mut Cx2d, tok: &ShellTokens, r: Rect, account: &Account, i: usize, columns: &Columns, now: u64) {
+        let line = account.line;
+        let fg = tok.popups.text;
+        let dim = style::muted_text(tok);
+        let ink = if line.fresh { fg } else { dim };
+        let dot = if line.current && line.fresh || line.available { tok.status_colors().ok } else { style::subtle_text(tok) };
         let right = r.pos.x + r.size.x;
         let chevron = rect(right - CHEVRON_W, r.pos.y, CHEVRON_W, r.size.y);
-        self.d.icon_centered(cx, if open { Ico::ChevronDown } else { Ico::ChevronRight }, chevron, 10.0, alpha(fg, 0.45));
-        let mut end = chevron.pos.x - 2.0;
-        let label_x = r.pos.x + DOT_W;
-        let busy = matches!(state.busy, Busy::Resetting | Busy::Reconnecting);
-        let asking = line.can_reset && self.confirm.as_ref().is_some_and(|(p, e)| *p == state.provider && *e == line.email);
-        let font = tok.font.caption;
-        if asking {
-            // "Use 1 of 3 resets?  [Cancel] [Use]", in place of the limits
-            let n = line.reset_credits.unwrap_or(0);
-            for (text, hit, primary) in [("Use", Hit::ResetConfirm(i), true), ("Cancel", Hit::ResetCancel(i), false)] {
-                let w = self.d.button_width(cx, tok, false, text, font) - 6.0;
-                let b = rect(end - w, r.pos.y + 1.0, w, r.size.y - 2.0);
-                let state = if busy { CtrlState::Disabled } else if self.hot == Some(hit) { CtrlState::Hover } else if primary { CtrlState::Selected } else { CtrlState::Normal };
-                self.d.button(cx, b, tok, state, None, text, font, fg, true);
-                if !busy {
-                    self.hits.push((hit, b));
-                }
-                end = b.pos.x - 4.0;
-            }
-            let long = format!("Use 1 of {n} reset{}?", if n == 1 { "" } else { "s" });
-            let room = (end - 6.0 - (label_x + LABEL_MIN)).max(0.0);
-            let question = if self.d.measure(cx, false, font, &long) <= room { long } else { format!("1 of {n}?") };
-            let qw = self.d.measure(cx, false, font, &question).min(room);
-            self.d.label_elided(cx, rect(end - 6.0 - qw, r.pos.y, qw, r.size.y), false, font, fg, HAlign::Right, &question);
-            end -= 12.0 + qw;
-        } else {
-            if line.can_reset {
-                let text = line.reset_credits.unwrap_or(0).to_string();
-                let b = rect(end - columns.reset_w, r.pos.y + 1.0, columns.reset_w, r.size.y - 2.0);
-                let hit = Hit::Reset(i);
-                let state = if busy { CtrlState::Disabled } else if self.hot == Some(hit) { CtrlState::Hover } else { CtrlState::Normal };
-                self.d.button(cx, b, tok, state, Some(Ico::Refresh), &text, font, fg, true);
-                if !busy {
-                    self.hits.push((hit, b));
-                }
-            }
-            let x0 = columns.start(right);
-            let cw = columns.fit.cell_w();
-            for c in &line.cells {
-                let Some(k) = columns.limits.iter().position(|l| *l == c.limit) else { continue };
-                self.cell(cx, tok, ink, rect(x0 + k as f64 * cw, r.pos.y, cw - 6.0, r.size.y), c, columns.fit, line.fresh, now);
-            }
-            end = x0 - 8.0;
+        self.d.icon_centered(cx, if account.expanded { Ico::ChevronDown } else { Ico::ChevronRight }, chevron, 11.0, dim);
+        let mut end = chevron.pos.x - 8.0;
+        if line.can_reset && !account.confirming {
+            let text = format!("Reset limits ({})", line.reset_credits.unwrap_or_default());
+            let w = (self.d.measure(cx, true, 11.0, &text).ceil() + 20.0).min(end - r.pos.x - DOT_W - 24.0);
+            let b = centered(r, end - w, w, 23.0);
+            let hit = Hit::Reset(i);
+            self.d.rounded(cx, b, alpha(style::accent(tok), 0.10), 11.5);
+            style::button(cx, &mut self.d, tok, b, &text, Button::Ghost, self.hot == Some(hit));
+            self.hits.push((hit, b));
+            end = b.pos.x - 8.0;
         }
-        // the name, then the plan where it fits
+        if !line.current && !account.expanded {
+            let start = columns.start(right);
+            let cw = columns.fit.cell_w();
+            for cell in &line.cells {
+                let Some(k) = columns.limits.iter().position(|l| *l == cell.limit) else { continue };
+                let x = start + k as f64 * cw + columns.fit.gap() * 0.5;
+                self.cell(cx, tok, rect(x, r.pos.y, cw - columns.fit.gap(), r.size.y), cell, columns.fit, now);
+            }
+            end = start;
+        }
+        let x = r.pos.x + DOT_W;
+        let cap = (end - x).max(0.0);
         let name = account_label(&line.email);
-        let room = (end - label_x).max(0.0);
-        let name_w = self.d.measure(cx, line.current, font, &name).min(room);
-        self.d.label_elided(cx, rect(label_x, r.pos.y, name_w, r.size.y), line.current, font, ink, HAlign::Left, &name);
+        let w = self.d.measure(cx, line.current, 12.0, &name).ceil().min(cap);
+        let mut name_rect = rect(x, r.pos.y, w, r.size.y);
+        if !line.current {
+            name_rect = rect(x, r.pos.y + 5.0, w, 19.0);
+            let date = if line.available { "Available".to_string() } else { ago(now.saturating_sub(line.read_at)) };
+            self.d.label_elided(cx, rect(x, name_rect.pos.y + name_rect.size.y, cap, 16.0), false, 10.5, dim, HAlign::Left, &date);
+        }
+        self.d.rounded(cx, centered(name_rect, r.pos.x + 1.0, 7.0, 7.0), dot, 3.5);
+        self.d.label_elided(cx, name_rect, line.current, 12.0, ink, HAlign::Left, &name);
         if let Some(plan) = &line.plan {
             let plan = plan_label(plan);
-            let plan_w = self.d.measure(cx, false, font, &plan);
-            if name_w + 8.0 + plan_w <= room {
-                self.d.label(cx, rect(label_x + name_w + 8.0, r.pos.y, plan_w, r.size.y), false, font, dim, HAlign::Left, &plan);
+            let plan_w = self.d.measure(cx, true, 10.5, &plan).ceil() + 14.0;
+            if w + 8.0 + plan_w <= cap {
+                style::badge(cx, &mut self.d, tok, centered(name_rect, x + w + 8.0, plan_w, 18.0), &plan, tok.status_text().req, false);
             }
         }
-        asking
     }
 
-    /// One limit on an account's line: `W [====   ] 52% 6d`, as much of it as `fit` holds.
-    #[allow(clippy::too_many_arguments)]
-    fn cell(&mut self, cx: &mut Cx2d, tok: &ShellTokens, ink: Vec4f, r: Rect, c: &Cell, fit: Fit, fresh: bool, now: u64) {
-        let ink = if fresh { ink } else { darker(ink, 1.3) };
-        let dim = darker(ink, 1.4);
-        let font = tok.font.caption;
-        let [name_w, bar_w, pct_w, reset_w] = fit.parts();
-        let mut x = r.pos.x;
-        if name_w > 0.0 {
-            let name = if fit == Fit::Full { c.limit.label() } else { short_name(c.limit) };
-            self.d.label_elided(cx, rect(x, r.pos.y, name_w - 3.0, r.size.y), false, font, dim, HAlign::Left, name);
-            x += name_w;
+    fn account_detail(&mut self, cx: &mut Cx2d, tok: &ShellTokens, mut body: Rect, account: &Account, now: u64) {
+        for cell in &account.line.cells {
+            let (meter, next) = cut_top(body, METER_H);
+            self.meter(cx, tok, meter, cell, account, now);
+            body = next;
         }
-        let used = c.used.unwrap_or(0.0).clamp(0.0, 100.0);
-        let color = if c.free { AVAILABLE } else { level(used, tok) };
-        if bar_w > 0.0 {
-            let bar = rect(x, r.pos.y + r.size.y * 0.5 - 2.5, bar_w, 5.0);
-            self.d.solid(cx, bar, alpha(ink, 0.12));
-            if used > 0.0 {
-                self.d.solid(cx, rect(bar.pos.x, bar.pos.y, (bar_w * used / 100.0).max(2.0), bar.size.y), if fresh { color } else { alpha(color, 0.6) });
+        if account.expanded {
+            let (note, next) = cut_top(body, NOTE_H);
+            body = next;
+            let mut text = format!("Read {}", clock_label(account.line.read_at, now));
+            if let Some(n) = account.line.reset_credits {
+                let suffix = if n == 1 { "" } else { "s" };
+                text.push_str(&format!("  ·  {n} free reset{suffix} left"));
             }
-            x += bar_w;
+            self.d.label_elided(cx, note, false, 11.0, style::muted_text(tok), HAlign::Left, &text);
         }
-        let pct = match c.used {
-            Some(p) => format!("{p:.0}%"),
-            None => "\u{2014}".into(),
-        };
-        // a line without bars colours its share
-        let pct_color = if bar_w > 0.0 { ink } else if fresh { color } else { alpha(color, 0.7) };
-        self.d.label(cx, rect(x, r.pos.y, pct_w, r.size.y), false, font, if c.free { AVAILABLE } else { pct_color }, HAlign::Right, &pct);
-        x += pct_w;
-        if reset_w > 0.0 {
-            let text = match c.reset_at {
-                Some(at) if at > now => short_countdown(at - now, if fit == Fit::Full { 2 } else { 1 }),
-                _ => String::new(),
-            };
-            self.d.label_elided(cx, rect(x + 4.0, r.pos.y, reset_w - 4.0, r.size.y), false, font, dim, HAlign::Left, &text);
+        if account.graph_h() > 0.0 {
+            self.spark(cx, tok, body, account.samples, now);
         }
     }
 
-    /// An open line's detail: each limit with its reset time, when it was read and its free
-    /// resets, and its week's trace.
-    #[allow(clippy::too_many_arguments)]
-    fn account_detail(&mut self, cx: &mut Cx2d, tok: &ShellTokens, fg: Vec4f, mut rest: Rect, line: &Row, history: Option<&AccountHistory>, now: u64) -> Rect {
-        let dim = darker(fg, 1.4);
-        let inner = |r: Rect| rect(r.pos.x + DOT_W, r.pos.y, r.size.x - DOT_W, r.size.y);
-        for c in &line.cells {
-            let (row, r2) = cut_top(rest, LINE_H);
-            rest = r2;
-            self.meter(cx, tok, fg, inner(row), c.limit.label(), &c.window(), now, line.fresh);
+    fn reset_banner(&mut self, cx: &mut Cx2d, tok: &ShellTokens, row: Rect, n: u32, i: usize) {
+        let r = centered(row, row.pos.x, row.size.x, row.size.y - 4.0);
+        self.d.rounded(cx, r, alpha(tok.status_colors().warn, 0.10), 8.0);
+        let mut end = r.pos.x + r.size.x - 5.0;
+        for (text, hit, kind) in [("Use", Hit::ResetConfirm(i), Button::Primary), ("Cancel", Hit::ResetCancel(i), Button::Secondary)] {
+            let w = (self.d.measure(cx, true, 11.0, text).ceil() + 20.0).min(r.size.x * 0.29);
+            let b = centered(r, end - w, w, 24.0);
+            style::button(cx, &mut self.d, tok, b, text, kind, self.hot == Some(hit));
+            self.hits.push((hit, b));
+            end = b.pos.x - 6.0;
         }
-        let mut parts = Vec::new();
-        if let Some(plan) = &line.plan {
-            parts.push(plan_label(plan));
+        let suffix = if n == 1 { "" } else { "s" };
+        let room = end - r.pos.x - 10.0;
+        let mut question = format!("Use 1 of {n} reset{suffix}?");
+        if self.d.measure(cx, true, 11.0, &question) > room {
+            question = format!("1 of {n}?");
         }
-        parts.push(if line.fresh { format!("read {}", clock_label(line.read_at, now)) } else { format!("as read at {}", clock_label(line.read_at, now)) });
-        if let Some(n) = line.reset_credits.filter(|n| *n > 0) {
-            let s = if n == 1 { "" } else { "s" };
-            parts.push(if line.current { format!("{n} free full reset{s} of the limits") } else { format!("{n} free reset{s} (usable once signed in)") });
-        }
-        let (row, r2) = cut_top(rest, LINE_H);
-        rest = r2;
-        let row = inner(row);
-        self.d.label_elided(cx, rect(row.pos.x + 8.0, row.pos.y, row.size.x - 8.0, row.size.y), false, tok.font.caption, dim, HAlign::Left, &parts.join(" \u{b7} "));
-        if let Some(history) = history.filter(|h| h.samples.len() >= 2) {
-            let (row, r2) = cut_top(rest, 24.0);
-            rest = r2;
-            let row = inner(row);
-            self.spark(cx, tok, rect(row.pos.x + 8.0 + METER_LABEL_W, row.pos.y + 2.0, row.size.x - 8.0 - METER_LABEL_W, row.size.y - 4.0), &history.samples, now, 1.4);
-            self.d.label(cx, rect(row.pos.x + 8.0, row.pos.y, METER_LABEL_W, row.size.y), false, tok.font.caption, darker(dim, 1.2), HAlign::Left, "7 days");
-        }
-        cut_top(rest, 4.0).1
+        self.d.label_elided(cx, rect(r.pos.x + 10.0, r.pos.y, room, r.size.y), true, 11.0, tok.popups.text, HAlign::Left, &question);
     }
 
-    /// The last seven days of Week, Fable and Neon readings, or Session for a session-only history.
-    fn spark(&mut self, cx: &mut Cx2d, tok: &ShellTokens, plot: Rect, samples: &[Sample], now: u64, width: f32) {
-        let span = Span { t0: now.saturating_sub(TRACE_SECS) as f64, t1: now as f64, lo: 0.0, hi: 100.0 };
-        self.d.solid(cx, rect(plot.pos.x, plot.pos.y + plot.size.y - 1.0, plot.size.x, 1.0), alpha(tok.popups.text, 0.10));
-        let traces: &[_] = if samples.iter().any(|s| s.week.is_some() || s.fable.is_some() || s.neon.is_some()) {
-            &[(Limit::Fable, FABLE, 0.0), (Limit::Neon, NEON, 0.18), (Limit::Week, tok.controls.selected_color, 0.18)]
+    /// A compact meter on a saved account row, aligned with the same limit on other rows.
+    fn cell(&mut self, cx: &mut Cx2d, tok: &ShellTokens, r: Rect, c: &Cell, fit: Fit, now: u64) {
+        let dim = style::muted_text(tok);
+        let [name_w, pct_w, reset_w] = fit.parts();
+        let used = c.used.unwrap_or_default();
+        let color = level(used, c.free, tok);
+        let y = r.pos.y + (r.size.y - 27.0) * 0.5;
+        let label = if fit == Fit::Full { c.limit.label() } else { short_name(c.limit) };
+        let (y, h) = if fit != Fit::Bare {
+            style::bar(cx, &mut self.d, tok, rect(r.pos.x, y + 22.0, r.size.x, 5.0), used / 100.0, alpha(color, 0.74));
+            self.d.label_elided(cx, rect(r.pos.x, y, name_w, 18.0), false, 10.5, dim, HAlign::Left, label);
+            (y, 18.0)
         } else {
-            &[(Limit::Session, NEON, 0.18)]
+            (r.pos.y, r.size.y)
         };
-        for &(limit, color, fill) in traces {
-            let mut points = samples.iter().filter_map(|s| s.window(limit).map(|w| (s.at as f64, w.used.map_or(f32::NAN, |u| u as f32))));
-            trace(&mut self.g, cx, plot, &mut points, span, TRACE_SECS as f64, color, fill, width);
+        let pct = c.used.map_or_else(|| "—".into(), |p| format!("{p:.0}%"));
+        let ink = if c.free || fit == Fit::Bare { color } else { dim };
+        self.d.mono_label_elided(cx, rect(r.pos.x + name_w, y, pct_w, h), false, 10.5, ink, HAlign::Right, &pct);
+        if reset_w > 0.0 {
+            if let Some(at) = c.reset_at.filter(|at| *at > now) {
+                let text = short_countdown(at - now, if fit == Fit::Full { 2 } else { 1 });
+                self.d.mono_label_elided(cx, rect(r.pos.x + name_w + pct_w, y, reset_w, h), false, 10.5, dim, HAlign::Right, &text);
+            }
         }
     }
 
-    /// `Week [=====     ] 52%   Nov 23 17:00 · in 6 d 2 h`
-    #[allow(clippy::too_many_arguments)]
-    fn meter(&mut self, cx: &mut Cx2d, tok: &ShellTokens, fg: Vec4f, row: Rect, label: &str, w: &UsageWindow, now: u64, current: bool) {
-        let ink = if current { fg } else { darker(fg, 1.5) };
-        let dim = darker(ink, 1.4);
-        let x = row.pos.x + 8.0;
-        self.d.label(cx, rect(x, row.pos.y, METER_LABEL_W, row.size.y), false, tok.font.caption, dim, HAlign::Left, label);
-        let (reset, available) = reset_text(w, now);
-        let reset_w = RESET_W.min(row.size.x * 0.42);
-        let bar_x = x + METER_LABEL_W;
-        let bar_w = (row.pos.x + row.size.x - reset_w - 8.0 - PCT_W - bar_x).max(16.0);
-        let used = if available { 0.0 } else { w.used_percent.unwrap_or(0.0).clamp(0.0, 100.0) };
-        let bar = rect(bar_x, row.pos.y + row.size.y * 0.5 - 3.0, bar_w, 6.0);
-        self.d.solid(cx, bar, alpha(ink, 0.12));
-        let color = if available { AVAILABLE } else { level(used, tok) };
-        if used > 0.0 {
-            self.d.solid(cx, rect(bar.pos.x, bar.pos.y, (bar_w * used / 100.0).max(2.0), bar.size.y), if current { color } else { alpha(color, 0.5) });
-        }
-        let pct = match (available, w.used_percent) {
-            (true, _) => "0%".to_string(),
-            (false, Some(p)) => format!("{p:.0}%"),
-            (false, None) => "\u{2014}".into(),
+    /// The signed-in account and any expanded account use full-width meters. Expansion
+    /// makes room for exact reset times by shortening the bars.
+    fn meter(&mut self, cx: &mut Cx2d, tok: &ShellTokens, r: Rect, c: &Cell, account: &Account, now: u64) {
+        let dim = style::muted_text(tok);
+        let ink = if account.line.fresh { tok.popups.text } else { dim };
+        let used = c.used.unwrap_or_default();
+        let color = level(used, c.free, tok);
+        let reset = match c.reset_at {
+            Some(at) if !account.expanded && at > now => format!("resets in {}", short_countdown(at - now, 2)),
+            Some(_) if !account.expanded => "Available".to_string(),
+            _ => reset_text(&c.window(), now).0,
         };
-        self.d.label(cx, rect(bar_x + bar_w, row.pos.y, PCT_W, row.size.y), false, tok.font.caption, ink, HAlign::Right, &pct);
-        self.d.label_elided(cx, rect(row.pos.x + row.size.x - reset_w, row.pos.y, reset_w, row.size.y), false, tok.font.caption, if available { AVAILABLE } else { dim }, HAlign::Right, &reset);
+        let reset_w = if account.expanded {
+            // Leave room for dates across New Year and the UTC suffix on unzoned hosts.
+            193.0_f64.max(self.d.mono_measure(cx, false, 10.5, &reset).ceil() + 10.0)
+        } else { 118.0 };
+        let reset_w = reset_w.min((r.size.x - METER_LABEL_W - PCT_W - 40.0).max(0.0));
+        let bar_x = r.pos.x + METER_LABEL_W;
+        let bar_w = (r.size.x - METER_LABEL_W - PCT_W - reset_w).max(0.0);
+        let bar = centered(r, bar_x, bar_w, 7.0);
+        self.d.label_elided(cx, rect(r.pos.x, r.pos.y, METER_LABEL_W - 5.0, r.size.y), false, 11.5, dim, HAlign::Left, c.limit.label());
+        style::bar(cx, &mut self.d, tok, bar, used / 100.0, if account.line.fresh { color } else { alpha(color, 0.62) });
+        let pct = c.used.map_or_else(|| "—".into(), |p| format!("{p:.0}%"));
+        self.d.mono_label_elided(cx, rect(bar_x + bar_w, r.pos.y, PCT_W, r.size.y), true, 11.5, ink, HAlign::Right, &pct);
+        let countdown = rect(r.pos.x + r.size.x - reset_w + 6.0, r.pos.y, reset_w - 6.0, r.size.y);
+        self.d.mono_label_elided(cx, countdown, false, 10.5, if c.free { color } else { dim }, HAlign::Right, &reset);
+    }
+
+    fn spark(&mut self, cx: &mut Cx2d, tok: &ShellTokens, r: Rect, samples: &[Sample], now: u64) {
+        let plot = rect(r.pos.x + METER_LABEL_W, r.pos.y + 4.0, r.size.x - METER_LABEL_W, r.size.y - 8.0);
+        self.d.label(cx, rect(r.pos.x, r.pos.y, METER_LABEL_W, r.size.y), false, 11.0, style::muted_text(tok), HAlign::Left, "7 days");
+        style::divider(cx, &mut self.d, tok, rect(plot.pos.x, plot.pos.y + plot.size.y - 1.0, plot.size.x, 1.0));
+        let span = Span { t0: now.saturating_sub(TRACE_SECS) as f64, t1: now as f64, lo: 0.0, hi: 100.0 };
+        let colors = tok.status_colors();
+        let traces: &[_] = if samples.iter().any(|s| s.week.is_some() || s.fable.is_some() || s.neon.is_some()) {
+            &[(Limit::Fable, colors.warn), (Limit::Neon, colors.ok), (Limit::Week, style::accent(tok))]
+        } else {
+            &[(Limit::Session, colors.req)]
+        };
+        for &(limit, color) in traces {
+            let mut points = samples.iter().filter_map(|s| s.window(limit).map(|w| (s.at as f64, w.used.map_or(f32::NAN, |u| u as f32))));
+            trace(&mut self.g, cx, plot, &mut points, span, TRACE_SECS as f64, color, 0.20, 1.7);
+        }
     }
 }
 
@@ -631,6 +698,18 @@ mod tests {
     use super::*;
     use crate::usage::{Reading, ResetNote, ResetOutcome, Stuck, UsageWindow};
     use std::sync::Arc;
+
+    #[test]
+    fn usage_colours_follow_the_theme_and_limit_thresholds() {
+        for is_dark in [0.0, 1.0] {
+            let tok = ShellTokens { is_dark, ..ShellTokens::default() };
+            let status = tok.status_text();
+            assert_eq!(level(79.9, false, &tok), status.req);
+            assert_eq!(level(80.0, false, &tok), status.warn);
+            assert_eq!(level(90.0, false, &tok), status.err);
+            assert_eq!(level(0.0, true, &tok), status.ok);
+        }
+    }
 
     fn week(used: f64, reset_at: u64) -> Reading {
         Reading {
@@ -646,7 +725,7 @@ mod tests {
     fn a_failed_or_stuck_read_says_so_and_dates_the_last_numbers() {
         let t0 = 1_800_000_000;
         let mut s = ProviderState { provider: Provider::Codex, checked_at: t0, latest: week(40.0, t0 + 3600), last_ok: Some((t0, week(40.0, t0 + 3600))), ..Default::default() };
-        assert_eq!(status_text(&s, t0 + 120), ("read 2 min ago".into(), false));
+        assert_eq!(status_text(&s, t0 + 120), ("Updated 2m ago".into(), false));
         s.latest = Reading::failed(Some("user@example.com".into()), "timed out");
         s.checked_at = t0 + POLL_SECONDS;
         assert!(status_text(&s, t0 + POLL_SECONDS).0.starts_with("not read since "));
@@ -662,6 +741,42 @@ mod tests {
     fn account(email: &str, week: f64, reset_at: u64, checked: u64) -> AccountHistory {
         let w = SampleWindow { used: Some(week), reset_at: Some(reset_at), reset_text: None };
         AccountHistory { email: email.into(), last_checked_at: checked, samples: vec![Sample { at: checked, week: Some(w), ..Default::default() }], ..Default::default() }
+    }
+
+    #[test]
+    fn inline_history_expands_in_place_and_reset_confirmation_tracks_one_fresh_account() {
+        let now = 1_800_000_000;
+        let mut reading = week(40.0, now + 3600);
+        reading.reset_credits = Some(2);
+        let mut history = crate::usage_history::History::open(None, Provider::Codex);
+        history.observe(&reading, now - 60);
+        history.observe(&reading, now);
+        let mut state = ProviderState {
+            provider: Provider::Codex,
+            accounts: Arc::new(history.accounts),
+            checked_at: now,
+            next_at: now + POLL_SECONDS,
+            latest: reading,
+            ..Default::default()
+        };
+        let key = (Provider::Codex, "user@example.com".to_owned());
+        let other = (Provider::Codex, "other@example.com".to_owned());
+        let line = &rows(&state, now)[0];
+        let first = Account::new(line, &state, None, Some(&other));
+        assert!(first.line.can_reset && !first.confirming && !first.expanded);
+        assert_eq!(first.graph_h(), SPARK_H);
+        assert_eq!(first.height(), ACCOUNT_H + METER_H + SPARK_H);
+        let detail = Account::new(line, &state, Some(&key), Some(&key));
+        assert!(detail.confirming && detail.expanded);
+        assert_eq!(detail.height(), ACCOUNT_H + METER_H + NOTE_H + LARGE_SPARK_H + CONFIRM_H);
+
+        let late = state.next_at + 1;
+        assert!(status_text(&state, late).1);
+        let line = &rows(&state, late)[0];
+        assert!(!line.fresh && !line.can_reset);
+        assert!(!Account::new(line, &state, None, Some(&key)).confirming);
+        state.busy = Busy::Resetting;
+        assert!(!rows(&state, now)[0].can_reset);
     }
 
     /// The accounts to switch to: one whose reset passed is available and comes first, then

@@ -65,7 +65,37 @@ fn emit_all_5d1_kernels_clean_ptx() {
 }
 
 #[test]
+fn fp8_fa2_native_products() {
+    use makepad_ai_cuda::splash_diff_mma::FP8_FA2_SOURCES;
+    let mut lib = Library::new(FP8_FA2_SOURCES).unwrap();
+    for arch in [PtxArch::Sm89, PtxArch::Sm120] {
+        let pack = ptx_of(&mut lib, "fa2_fp8_pack", arch, &[]);
+        assert!(pack.contains("cvt.rn.satfinite.e4m3x2.f32"));
+        for (name, d) in [("fa2_fp8_d64", 64), ("fa2_fp8_d128", 128)] {
+            for q_f32 in [0, 1] {
+                let ptx = ptx_of(&mut lib, name, arch, &[("q_f32", q_f32)]);
+                let what = format!("{name} {arch:?} q_f32={q_f32}");
+                // QK has four N8 atoms per K32. PV has D/8 N8 atoms at K32.
+                let mma = "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32";
+                assert_eq!(ptx.matches(mma).count(), 4 * (d / 32) + d / 8, "{what}");
+                assert!(ptx.contains("cvt.rn.satfinite.e4m3x2.f32"), "{what}");
+                assert!(ptx.contains(&format!(".reqntid {}, 1, 1", d * 2)), "{what}");
+                assert!(!has_local(&ptx), "{what}");
+                assert_eq!(static_shared(&ptx), d * (36 * 4 + 4 + 24 * 2 + 16 * 4) + 32 * 8, "{what}");
+            }
+        }
+    }
+    assert!(lib.compile("fa2_fp8_d64", PtxArch::Sm86).is_err());
+}
+
+#[test]
 fn host_scratch_formulas() {
+    use makepad_ai_cuda::splash_diff_mma::fa2_fp8_workspace_bytes;
+    assert_eq!(fa2_fp8_workspace_bytes(17, 3, 64), Some(2 * 17 * 3 * 68));
+    assert_eq!(fa2_fp8_workspace_bytes(4096, 8, 128), Some(2 * 4096 * 8 * 132));
+    assert_eq!(fa2_fp8_workspace_bytes(1, 0, 64), None);
+    assert_eq!(fa2_fp8_workspace_bytes(1, 1, 96), None);
+    assert_eq!(fa2_fp8_workspace_bytes(u32::MAX, u32::MAX, 128), None);
     // The scratch sizes the launchers ask for.
     assert_eq!(fattn_mma_fixup_bytes(0), 0);
     assert_eq!(fattn_mma_fixup_bytes(-3), 0);
@@ -99,6 +129,34 @@ fn kc_tail_is_rejected() {
             unsafe { try_fattn_vec(p, p, p, p, dst, 128, 128, kc, 1, 8, 8, 1.0, 512, 4096, 256, 0, 256, 0, 0, 0, 0, 0, 0, tmp, null_mut()) };
         assert_eq!(vec, 1, "fattn_vec kc {kc}");
     }
+}
+
+// Independent nearest-even reference, using the loader's 127 finite
+// positive values including zero. No bit conversion shared with the writer.
+fn fp8_head(values: &[f32]) -> Vec<u8> {
+    use makepad_ai_loader::quant::f8_e4m3_to_f32;
+    let peak = values.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+    let mut scale = peak / 448.0;
+    if scale == 0.0 { scale = 1.0; }
+    let mut bytes = scale.to_le_bytes().to_vec();
+    let codes = std::array::from_fn::<_, 127, _>(|i| f8_e4m3_to_f32(i as u8));
+    for &value in values {
+        let v = value.abs() / scale;
+        let hi = codes.partition_point(|&x| x < v).min(126);
+        let lo = hi.saturating_sub(1);
+        let mid = (codes[lo] + codes[hi]) * 0.5;
+        let code = if v < mid || (v == mid && lo % 2 == 0) { lo } else { hi };
+        bytes.push(code as u8 | (u8::from(value.is_sign_negative()) << 7));
+    }
+    bytes
+}
+
+#[test]
+fn scaled_fp8_reference_covers_subnormals_ties_and_outliers() {
+    assert_eq!(&fp8_head(&[0.0; 4])[..4], &1.0f32.to_le_bytes());
+    let row = fp8_head(&[896.0, -896.0, 2.125, 2.375, 1.0 / 256.0, 0.0]);
+    assert_eq!(&row[..4], &2.0f32.to_le_bytes());
+    assert_eq!(&row[4..], &[126, 254, 56, 58, 1, 0]);
 }
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -521,27 +579,253 @@ mod gpu {
         Case { d, n_q, kc, h, hkv, q8, strided, stream_k, causal, masked_row }
     }
 
+    #[cfg(makepad_ai_cuda_kernels)]
+    fn check_cold_vec_capture(f: &Fixture, rng: &mut Rng) {
+        // Before any module is loaded, a launch inside a graph capture answers 900
+        // (cudaErrorStreamCaptureUnsupported) instead of compiling. Capture needs the
+        // CUDA runtime entry points.
+        static CHECK: std::sync::Once = std::sync::Once::new();
+        let c = case(128, 1, 256, 8, 8, false, false, false);
+        let inp = Inputs::new(f, rng, c, false);
+        CHECK.call_once(|| {
+            let stream = cuda::create_non_blocking_stream().unwrap();
+            let tmp = inp.tmp.as_ref().unwrap().ptr().cast();
+            cuda::begin_stream_capture(stream, cuda::CUDA_STREAM_CAPTURE_MODE_THREAD_LOCAL).unwrap();
+            let status = inp.run(f, false, tmp, stream);
+            drop(cuda::end_stream_capture(stream).unwrap());
+            assert_eq!(status, 900, "fattn_vec with no module under capture");
+            cuda::destroy_stream(stream).unwrap();
+        });
+    }
+
+    #[test]
+    fn fp8_fa2_strided_prefill() {
+        use makepad_ai_cuda::splash_diff_mma::fp8_fa2_enabled;
+        use makepad_ai_cuda::splash_llm_fattn::try_fattn_fp8;
+        use makepad_ai_loader::quant::f8_e4m3_to_f32;
+        let f = Fixture::new();
+        let native = fp8_fa2_enabled() && f.device.arch.supports_fp8_mma();
+        let mut rng = Rng(0x84a2);
+        for (d, nq, kc, wide) in [(64, 81, 115, false), (128, 137, 97, true)] {
+            let (h, hkv) = (4, 2);
+            let c = case(d, nq, kc, h, hkv, false, true, false);
+            let mut inp = Inputs::new(&f, &mut rng, c, false);
+            let pitch = hkv * (d + 4);
+            let pack = |values: &mut [f32], stride: usize| {
+                let mut bytes = vec![0xff; kc * stride];
+                for j in 0..kc {
+                    for g in 0..hkv {
+                        let head = &mut values[(g * kc + j) * d..][..d];
+                        let encoded = super::fp8_head(head);
+                        let off = j * stride + g * (d + 4);
+                        bytes[off..off + d + 4].copy_from_slice(&encoded);
+                        let scale = f32::from_le_bytes(encoded[..4].try_into().unwrap());
+                        for (x, &code) in head.iter_mut().zip(&encoded[4..]) {
+                            *x = scale * f8_e4m3_to_f32(code);
+                        }
+                    }
+                }
+                f.bytes(&bytes)
+            };
+            let k = pack(&mut inp.k_ref, pitch + 4);
+            let v = pack(&mut inp.v_ref, pitch + 12);
+            let mask = f.bytes(&inp.mask_host.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>());
+            inp.dst.fill(0xff);
+            // SAFETY: the two independently padded planes each contain kc
+            // complete rows. Prefill writes the contiguous output directly.
+            let run = |stream| unsafe {
+                try_fattn_fp8(inp.q.ptr(), k.ptr(), v.ptr(), if wide { mask.ptr() } else { inp.mask.ptr() },
+                    inp.dst.ptr(), d, d, kc, nq, h, hkv, inp.scale, inp.q_nb[0], inp.q_nb[1],
+                    pitch + 4, pitch + 12, if wide { kc * 4 } else { inp.m_nb1 }, wide, null_mut(), 0, stream)
+            };
+            assert_eq!(run(null_mut()), 0);
+            let got = inp.dst.f32s();
+            let (mut peak, mut error, mut energy) = (0.0f64, 0.0, 0.0);
+            for (row, result) in got.chunks_exact(d).enumerate() {
+                let want = inp.reference_row(row / h, row % h);
+                if inp.c.masked_row == Some(row / h) {
+                    assert!(result.iter().all(|&x| x == 0.0));
+                }
+                for (&x, y) in result.iter().zip(want) {
+                    let delta = f64::from(x) - y;
+                    peak = peak.max(delta.abs());
+                    error += delta * delta;
+                    energy += y * y;
+                }
+            }
+            let rel = (error / energy).sqrt();
+            eprintln!("FP8 prefill native={native} D={d} Q={nq} K={kc} max_abs={peak:.7} rel_l2={rel:.7}");
+            if native {
+                // Rounding Q and P is observable on these non-grid values.
+                assert!(peak > 1e-4 && peak < 0.1 && rel < 0.1);
+            } else {
+                assert!(peak < 2e-5 && rel < 2e-5);
+            }
+            #[cfg(makepad_ai_cuda_kernels)]
+            {
+                let stream = cuda::create_non_blocking_stream().unwrap();
+                cuda::begin_stream_capture(stream, cuda::CUDA_STREAM_CAPTURE_MODE_THREAD_LOCAL).unwrap();
+                assert_eq!(run(stream), 0);
+                let exec = cuda::end_stream_capture(stream).unwrap().instantiate().unwrap();
+                inp.dst.fill(0xff);
+                f.device.sync_stream(null_mut()).unwrap();
+                exec.launch(stream).unwrap();
+                cuda::synchronize_stream(stream).unwrap();
+                assert_eq!(got, inp.dst.f32s());
+                drop(exec);
+                cuda::destroy_stream(stream).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn scaled_fp8_scatter_attention_and_replay() {
+        use makepad_ai_cuda::splash_llm::decode::set_rows_fp8;
+        use makepad_ai_cuda::splash_llm_fattn::try_fattn_fp8;
+        use makepad_ai_loader::quant::f8_e4m3_to_f32;
+        let f = Fixture::new();
+        let mut rng = Rng(0x84e3);
+        let bench = std::env::var_os("MAKEPAD_BENCH_FP8_KV").is_some();
+        let mut cases = vec![
+            (64, 1, 1, 2, 2), (128, 23, 37, 6, 2), (256, 7, 513, 8, 1),
+            (128, 1, 1024, 8, 2), (256, 1, 8193, 6, 1),
+            (96, 7, 29, 4, 1), (576, 3, 31, 4, 1),
+        ];
+        if bench {
+            #[cfg(makepad_ai_cuda_kernels)]
+            check_cold_vec_capture(&f, &mut Rng(0x5d1));
+            cases.push((128, 1, 8192, 32, 8));
+        }
+        for (d, nq, kc, h, hkv) in cases {
+            let c = case(d, nq, kc, h, hkv, false, true, false);
+            let mut inp = Inputs::new(&f, &mut rng, c, false);
+            let measure = bench && nq == 1 && kc % 256 == 0;
+            let base = if measure { 0 } else { 3 };
+            let pitch = hkv * (d + 4);
+            let src_stride = hkv * d + 8;
+            let rows: Vec<_> = (0..kc).rev().flat_map(|i| ((i + base) as i32).to_le_bytes()).collect();
+            let indices = f.bytes(&rows);
+            if kc == 1 {
+                inp.k_ref[..d].fill(0.0);
+                inp.k_ref[d] = -1152.0;
+                inp.v_ref[0] = 1792.0;
+                inp.v_ref[d] = -896.0;
+                inp.v_ref[d + 1..d + 4].copy_from_slice(&[2.125, -2.375, 1.0 / 256.0]);
+            }
+            let original: Vec<_> = (0..nq).flat_map(|t| (0..h).map(move |hd| (t, hd)))
+                .map(|(t, hd)| inp.reference_row(t, hd)).collect();
+            let pack = |values: &mut [f32]| {
+                let mut src = Vec::with_capacity(kc * src_stride * 4);
+                let mut expected = vec![0; (base + kc) * pitch];
+                for j in (0..kc).rev() {
+                    for g in 0..hkv {
+                        let head = &mut values[(g * kc + j) * d..][..d];
+                        src.extend(head.iter().flat_map(|x| x.to_le_bytes()));
+                        let encoded = super::fp8_head(head);
+                        let off = (base + j) * pitch + g * (d + 4);
+                        expected[off..off + d + 4].copy_from_slice(&encoded);
+                        let scale = f32::from_le_bytes(encoded[..4].try_into().unwrap());
+                        for (x, &b) in head.iter_mut().zip(&encoded[4..]) {
+                            *x = scale * f8_e4m3_to_f32(b);
+                        }
+                    }
+                    src.extend_from_slice(&[0xff; 32]);
+                }
+                (f.bytes(&src), f.zeros(expected.len()), expected)
+            };
+            let (ks, k, kb) = pack(&mut inp.k_ref);
+            let (vs, v, vb) = pack(&mut inp.v_ref);
+            let mask32 = f.bytes(&inp.mask_host.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>());
+            let tmp = inp.tmp.as_ref().unwrap();
+            let write = |stream| {
+                for (src, dst) in [(&ks, &k), (&vs, &v)] {
+                    // SAFETY: indices permute the allocated interval base..base+kc.
+                    assert_eq!(unsafe {
+                        set_rows_fp8(src.ptr(), indices.ptr().cast(), dst.ptr(), d, hkv, kc, src_stride * 4, stream)
+                    }, 0);
+                }
+            };
+            let read = |stream| {
+                let wide = nq >= 20;
+                // SAFETY: both prefix offsets leave exactly kc complete rows.
+                unsafe {
+                    try_fattn_fp8(
+                        inp.q.ptr(), k.ptr().byte_add(base * pitch), v.ptr().byte_add(base * pitch),
+                        if wide { mask32.ptr() } else { inp.mask.ptr() }, inp.dst.ptr(),
+                        d, d, kc, nq, h, hkv, inp.scale, inp.q_nb[0], inp.q_nb[1], pitch, pitch,
+                        if wide { kc * 4 } else { inp.m_nb1 }, wide, tmp.ptr().cast(), tmp.len, stream,
+                    )
+                }
+            };
+            write(null_mut());
+            assert_eq!(read(null_mut()), 0);
+            let got = inp.dst.f32s();
+            for (cache, expected) in [(&k, &kb), (&v, &vb)] {
+                let actual = cache.read();
+                let mismatch = actual.iter().zip(expected).position(|(a, b)| a != b);
+                assert_eq!(mismatch, None, "{c:?} encoded byte");
+            }
+            for (row, result) in got.chunks_exact(d).enumerate() {
+                let want = inp.reference_row(row / h, row % h);
+                let mut error = 0.0;
+                let mut energy = 0.0;
+                for ((&x, &y), &z) in result.iter().zip(&want).zip(&original[row]) {
+                    assert!((x as f64 - y).abs() <= 2e-5 * (1.0 + y.abs()), "{c:?} {row}: {x} vs {y}");
+                    error += (x as f64 - z).powi(2);
+                    energy += z * z;
+                }
+                assert!(error <= 0.01 * energy + 1e-10, "{c:?} row {row} relative L2 {}", (error / energy).sqrt());
+            }
+            #[cfg(makepad_ai_cuda_kernels)]
+            {
+                let stream = cuda::create_non_blocking_stream().unwrap();
+                cuda::begin_stream_capture(stream, cuda::CUDA_STREAM_CAPTURE_MODE_THREAD_LOCAL).unwrap();
+                write(stream);
+                assert_eq!(read(stream), 0);
+                let exec = cuda::end_stream_capture(stream).unwrap().instantiate().unwrap();
+                for _ in 0..2 {
+                    k.fill(0);
+                    v.fill(0);
+                    inp.dst.fill(0xff);
+                    f.device.sync_stream(null_mut()).unwrap();
+                    exec.launch(stream).unwrap();
+                    cuda::synchronize_stream(stream).unwrap();
+                    assert_eq!(got, inp.dst.f32s());
+                }
+                drop(exec);
+                cuda::destroy_stream(stream).unwrap();
+            }
+            if measure {
+                let time = |launch: &dyn Fn() -> i32| {
+                    let start = f.device.create_event().unwrap();
+                    let end = f.device.create_event().unwrap();
+                    for _ in 0..10 { assert_eq!(launch(), 0); }
+                    let mut samples = [0.0f32; 7];
+                    for sample in &mut samples {
+                        f.device.record_event(&start, null_mut()).unwrap();
+                        for _ in 0..100 { assert_eq!(launch(), 0); }
+                        f.device.record_event(&end, null_mut()).unwrap();
+                        *sample = f.device.elapsed_ms(&start, &end).unwrap() * 10.0;
+                    }
+                    samples.sort_by(f32::total_cmp);
+                    samples[3]
+                };
+                let f16 = time(&|| inp.run(&f, false, tmp.ptr().cast(), null_mut()));
+                let fp8 = time(&|| read(null_mut()));
+                eprintln!("KV decode sm_{} D={d} H={h}/{hkv} keys={kc} F16={} B/token {f16:.3} us FP8={} B/token {fp8:.3} us",
+                    f.cc / 10, (inp.k.len + inp.v.len) / kc, (k.len + v.len) / kc);
+            }
+        }
+    }
+
     #[test]
     fn gpu_parity_and_graph_capture() {
         let f = Fixture::new();
         let mut rng = Rng(0x5d1);
         let fixup = f.zeros(fattn_mma_fixup_bytes(f.nsm));
 
-        // Before any module is loaded, a launch inside a graph capture answers 900
-        // (cudaErrorStreamCaptureUnsupported) instead of compiling. Capture needs the
-        // CUDA runtime entry points.
         #[cfg(makepad_ai_cuda_kernels)]
-        {
-            let stream = cuda::create_non_blocking_stream().unwrap();
-            let c = case(128, 1, 256, 8, 8, false, false, false);
-            let inp = Inputs::new(&f, &mut rng, c, false);
-            let tmp = inp.scratch(false, &fixup);
-            cuda::begin_stream_capture(stream, cuda::CUDA_STREAM_CAPTURE_MODE_THREAD_LOCAL).unwrap();
-            let status = inp.run(&f, false, tmp, stream);
-            drop(cuda::end_stream_capture(stream).unwrap());
-            assert_eq!(status, 900, "fattn_vec with no module under capture");
-            cuda::destroy_stream(stream).unwrap();
-        }
+        check_cold_vec_capture(&f, &mut rng);
 
         // fattn_vec: D x KV type, each against all four head splits and all four
         // context lengths (a Latin square), so parallel_blocks 1 and > 1 both run.

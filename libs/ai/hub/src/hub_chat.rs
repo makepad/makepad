@@ -398,7 +398,7 @@ impl ToolCheck {
     /// `None`: no verdict (the node failed, or the person stopped): nothing is
     /// held against the model.
     fn judge(&mut self, provider: impl FnOnce() -> FleetQwenChatProvider<RequestPolicy>, model: &str, thinking: Option<bool>, cancel: &Arc<AtomicBool>, send: &impl Fn(ChatEvent), mut wait: impl FnMut(Duration) -> bool) -> Option<bool> {
-        if model == crate::claude_cli::MODEL_ID || self.passed.iter().any(|m| m == model) {
+        if crate::chat_wire::is_fleet_cli(model) || self.passed.iter().any(|m| m == model) {
             return Some(true);
         }
         if self.failed.iter().any(|m| m == model) {
@@ -839,7 +839,7 @@ fn probe_fleet_nodes_with<T: FleetTransport + Clone + Send>(
         if !seen.insert(&probe.node_identity) { continue; }
         let offer = match model {
             Some(wanted) => probe.offers.iter().find(|o| o.model == wanted),
-            None => probe.offers.iter().filter(|o| o.backend != crate::claude_cli::BACKEND && o.model != crate::claude_cli::MODEL_ID)
+            None => probe.offers.iter().filter(|o| !crate::chat_wire::is_fleet_cli(&o.backend) && !crate::chat_wire::is_fleet_cli(&o.model))
                 .min_by_key(|o| (preferred_rank(&o.model), o.state != "loaded")),
         };
         if let Some(o) = offer {
@@ -1782,13 +1782,14 @@ mod tests {
             ("https://192.0.2.11:8123", "bbb", wanted, "loaded"),
             ("https://192.0.2.12:8123", "ccc", wanted, "ready"),
             ("https://192.0.2.13:8123", "ddd", "claude-cli", "loaded"),
+            ("https://192.0.2.14:8123", "eee", "codex-cli", "loaded"),
         ] {
             let health = json::obj(vec![("node_key", json::s(key)), ("node_id", Value::Int(1)), ("gpu", json::s(" GPU ")),
                 ("capabilities", Value::Arr(vec![json::s("chat")])),
                 ("lanes", json::obj(vec![("lanes_active", Value::Int(1)), ("slots_total", Value::Int(3))]))]);
             let row = |id, backend, state| json::obj(vec![("id", json::s(id)), ("domain", json::s("chat")),
                 ("backend", json::s(backend)), ("available", Value::Bool(true)), ("state", json::s(state))]);
-            let models = if model == "claude-cli" { vec![row(model, "claude-cli", state)] }
+            let models = if crate::chat_wire::is_fleet_cli(model) { vec![row(model, model, state)] }
                 else { vec![row("qwen3.6-27b", "llm", "loaded"), row(model, "llm", state)] };
             let mut replies = roster.0.lock().unwrap();
             replies.insert(format!("{base}/health"), health);
@@ -1805,6 +1806,7 @@ mod tests {
         assert!(nodes.iter().all(|o| o.model == wanted && o.backend == "llm" && o.gpu.as_deref() == Some("GPU") && o.lanes == Some((1, 3))));
         assert_eq!(sweep(None, &bases), nodes, "model rank precedes residency, and Claude requires an explicit filter");
         assert_eq!(sweep(Some("claude-cli"), &bases)[0].base, bases[4]);
+        assert_eq!(sweep(Some("codex-cli"), &bases)[0].base, bases[5]);
         assert!(roster.0.lock().unwrap().is_empty(), "every candidate should receive both inventory GETs");
     }
 

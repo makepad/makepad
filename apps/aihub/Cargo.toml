@@ -50,6 +50,7 @@ claude-stub = ["makepad-ai-hub/claude-stub"]
 makepad-widgets = { path = "../../widgets", default-features = false }
 makepad-large-alloc = { path = "../../libs/large_alloc" }
 makepad-shell-kit = { path = "../../libs/shell_kit" }
+makepad-ai-services = { path = "../../libs/ai/services" }
 makepad-ai-hub-panel = { path = "../../libs/ai/hub_panel" }
 makepad-ai-hub = { path = "../../libs/ai/hub", default-features = false, features = ["server", "kernel"] }
 makepad-compute-program-gpu = { path = "../../libs/compute_program_gpu" }
@@ -60,3 +61,6 @@ makepad-civil-time = { path = "../../libs/civil_time" }
 # The usage readers' warm Claude terminal: a PTY and a terminal emulator.
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 makepad-agents = { path = "../../tools/agents" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(makepad_os)'] }

@@ -26,6 +26,8 @@ pub use makepad_widgets;
 #[global_allocator]
 static ALLOC: makepad_large_alloc::LargeDirect<std::alloc::System> = makepad_large_alloc::LargeDirect(std::alloc::System);
 
+mod ai;
+mod demo;
 mod login;
 mod serve;
 mod settings;
@@ -37,11 +39,12 @@ mod usage_agy;
 mod usage_history;
 mod view;
 
+use makepad_ai_services::port::{AiServicePort, PortEvent};
 use makepad_ai_hub::node_conf::{NodeConf, NODE_CONF_ENV};
 use makepad_ai_hub_panel::hub_control::{parse_snapshot, HubCommand};
 use makepad_compute_program_gpu::GpuDevice;
 use std::path::PathBuf;
-use makepad_shell_kit::tray_app::TrayDropdown;
+use makepad_shell_kit::tray_app::{DropdownChange, TrayDropdown};
 use makepad_widgets::*;
 use serve::{Phase, Plan, Published, Serve};
 use settings::{apply_idle_offs, Backend, Settings};
@@ -49,7 +52,7 @@ use std::sync::Arc;
 use usage::{ProviderState, UsageWorker};
 use view::{HubAppAction, HubAppView, ViewState};
 
-app_main!(App);
+app_main!(App, font_assets: ["makepad_widgets/resources/jetbrains_mono_variable.ttf"]);
 
 script_mod! {
     use mod.prelude.widgets.*
@@ -60,7 +63,7 @@ script_mod! {
             main_window := Window{
                 create_on_start: false
                 window.title: "AI Hub"
-                window.inner_size: vec2(560, 860)
+                window.inner_size: vec2(560, 820)
                 body +: {
                     hub_view := mod.widgets.HubAppView{}
                 }
@@ -72,7 +75,9 @@ script_mod! {
                 chrome: WindowChrome.None
                 window.title: "AI Hub"
                 window.dropdown: true
-                window.inner_size: vec2(460, 700)
+                show_bg: false
+                pass +: {clear_color: #x00000000}
+                window.inner_size: vec2(500, 720)
                 body +: {
                     drop_view := mod.widgets.HubAppView{card: true}
                 }
@@ -96,10 +101,15 @@ pub struct App {
     /// on each signal.
     #[rust]
     gpu: Option<GpuDevice>,
+    #[rust]
+    ai_port: Option<AiServicePort>,
+    /// the context last published to the assistant
+    #[rust]
+    ai_context: String,
 }
 
 /// The dropdown's width.
-const DROPDOWN_W: f64 = 460.0;
+const DROPDOWN_W: f64 = 500.0;
 
 /// The app's state next to the UI: the settings, the hub owner, the clocks.
 struct Hub {
@@ -107,7 +117,7 @@ struct Hub {
     serve: Serve,
     timer: Timer,
     /// Unix ms each backend came on (or the app launched with it on).
-    on_since: [(Backend, u64); 3],
+    on_since: [(Backend, u64); Backend::ALL.len()],
     last_seq: u64,
     tray_key: String,
     /// A WM node's hub: its `ai-hub.conf` (path and what it said at start).
@@ -267,6 +277,10 @@ impl Hub {
         match backend {
             Backend::ClaudeLan => p.working(makepad_ai_hub::claude_cli::MODEL_ID).then_some(now).or(p.claude_used_ms(false)),
             Backend::ClaudeIntake => p.claude_used_ms(true),
+            Backend::CodexLan => {
+                let model = makepad_ai_hub::codex_hub::MODEL_ID;
+                p.working(model).then_some(now).or_else(|| p.last_used_ms(model))
+            }
             Backend::Local => p.local_models.iter().filter_map(|m| if p.working(m) { Some(now) } else { p.last_used_ms(m) }).max(),
         }
     }
@@ -337,6 +351,13 @@ impl App {
             return;
         }
         hub.last_seq = p.seq;
+        if let Some(port) = self.ai_port.as_ref() {
+            let context = ai::context_line(&hub.settings, &p);
+            if context != self.ai_context {
+                port.set_context(&context);
+                self.ai_context = context;
+            }
+        }
         let mut snapshot = p.control.as_ref().map(parse_snapshot).unwrap_or_default();
         // Every local model this machine can run, downloaded or not.
         snapshot.catalogue = Some(serve::panel_catalogue(&p));
@@ -345,7 +366,7 @@ impl App {
         if let Some((_, conf)) = &hub.node {
             settings.compute = conf.compute;
         }
-        let state = ViewState { settings, off_at: hub.off_at(&p), published: p, snapshot, now_ms: now_ms(), login: login::state(), usage: hub.usage_states.clone() };
+        let state = Arc::new(ViewState { settings, off_at: hub.off_at(&p), published: p, snapshot, now_ms: now_ms(), login: login::state(), usage: hub.usage_states.clone() });
         // only what shows draws; opening either refreshes it first
         if self.dropdown.is_open() {
             if let Some(mut v) = self.ui.widget(cx, ids!(drop_view)).borrow_mut::<HubAppView>() {
@@ -375,6 +396,9 @@ impl App {
         self.close_dropdown(cx, "open in window");
         cx.show_in_dock(true);
         self.window_shown = true;
+        if let Some(mut view) = self.ui.widget(cx, ids!(hub_view)).borrow_mut::<HubAppView>() {
+            view.open(view::Tab::Usage);
+        }
         self.ui.window(cx, ids!(main_window)).show(cx);
         self.refresh(cx, true);
     }
@@ -399,6 +423,36 @@ impl App {
         cx.quit();
     }
 
+    fn drain_ai_port(&mut self, cx: &mut Cx, event: &Event) {
+        let Some(port) = self.ai_port.as_mut() else { return };
+        for event in port.handle_event(cx, event) {
+            match event {
+                PortEvent::Registered(_) => {
+                    self.ai_context.clear();
+                    self.refresh(cx, true);
+                }
+                PortEvent::Call(call) => {
+                    let Some(hub) = self.hub.as_mut() else { continue };
+                    let (result, action) = ai::answer(&call, &hub.settings, &hub.serve.published());
+                    match action {
+                        Some(ai::Action::Enabled(on)) => hub.set_enabled(on),
+                        Some(ai::Action::Service(backend, on)) => hub.set_service(backend, on),
+                        Some(ai::Action::Compute(mode)) => hub.set_compute(mode),
+                        None => {}
+                    }
+                    if let Some(port) = self.ai_port.as_ref() {
+                        port.reply(result);
+                    }
+                    if action.is_some() {
+                        self.refresh(cx, true);
+                    }
+                }
+                PortEvent::Cancel { .. } | PortEvent::ChatOpen { .. } => {}
+                PortEvent::Subscribe { .. } | PortEvent::Unsubscribe { .. } => {}
+            }
+        }
+    }
+
     fn hub_command(&mut self, command: HubCommand) {
         let Some(hub) = self.hub.as_mut() else { return };
         match command {
@@ -420,6 +474,16 @@ impl App {
 
 impl MatchEvent for App {
     fn handle_startup(&mut self, cx: &mut Cx) {
+        if demo::enabled() {
+            if let Some(mut view) = self.ui.widget(cx, ids!(drop_view)).borrow_mut::<HubAppView>() {
+                view.preview(cx);
+            }
+            // Exercise the real card and content fitting without installing a tray icon.
+            self.dropdown.max = 1.0;
+            let window = self.ui.window(cx, ids!(dropdown_window));
+            self.dropdown.open(cx, &window, 0.0);
+            return;
+        }
         if let Some(conf) = node_agent_conf() {
             // On a box whose hub is its LaunchAgent's, this app serves nothing: one hub per box,
             // the node's. Its login item leaves the hub to that agent, which starts it at login
@@ -452,6 +516,7 @@ impl MatchEvent for App {
         }
         let hub = Hub::start(cx);
         self.hub = Some(hub);
+        self.ai_port = AiServicePort::open(cx, ai::manifest());
         // sets the tray
         self.refresh(cx, true);
         if cx.desktop_has_tray_dropdown() {
@@ -492,6 +557,13 @@ impl MatchEvent for App {
                         worker.reconnect(provider);
                     }
                 }
+                HubAppAction::RefreshAll => {
+                    if let Some(worker) = hub.usage.as_mut() {
+                        for provider in usage::Provider::ALL {
+                            worker.reconnect(provider);
+                        }
+                    }
+                }
                 HubAppAction::ResetLimits(provider, account) => {
                     if let Some(worker) = hub.usage.as_mut() {
                         worker.reset_limits(provider, account);
@@ -518,7 +590,7 @@ impl AppMain for App {
     /// (Not the login item's launch on a node's box: the node's hub then needs no panel opened
     /// at login, and that launch only ends, [`App::handle_startup`].)
     fn single_instance() -> bool {
-        !(login_launch() && node_agent_installed())
+        !demo::enabled() && !(login_launch() && node_agent_installed())
     }
 
     fn single_instance_across_builds() -> bool {
@@ -526,14 +598,18 @@ impl AppMain for App {
     }
 
     fn script_mod(vm: &mut ScriptVm) -> ScriptValue {
-        crate::makepad_widgets::script_mod(vm);
-        makepad_shell_kit::eval_default_theme(vm);
-        makepad_shell_kit::script_mod(vm);
+        if demo::enabled() {
+            let dark = std::env::var("MAKEPAD_AI_HUB_THEME").as_deref() != Ok("light");
+            desktop_style::install(vm, desktop_style::StyleSheet::load(desktop_style::DesktopStyle::Macos.sheet(dark)));
+        }
+        makepad_shell_kit::tray_app::script_mod(vm);
         crate::view::script_mod(vm);
         self::script_mod(vm)
     }
 
     fn handle_event(&mut self, cx: &mut Cx, event: &Event) {
+        makepad_shell_kit::tray_app::handle_appearance(cx, event);
+        self.drain_ai_port(cx, event);
         if let (Event::Signal, Some(gpu)) = (event, self.gpu.as_mut()) {
             gpu.handle(cx);
         }
@@ -549,6 +625,7 @@ impl AppMain for App {
                     id if id == tray::OPEN => self.open_window(cx),
                     id if id == tray::ENABLED => hub.set_enabled(!hub.settings.enabled),
                     id if id == tray::CLAUDE_LAN => hub.set_service(Backend::ClaudeLan, !hub.settings.claude_lan.on),
+                    id if id == tray::CODEX_LAN => hub.set_service(Backend::CodexLan, !hub.settings.codex_lan.on),
                     id if id == tray::CLAUDE_INTAKE => hub.set_service(Backend::ClaudeIntake, !hub.settings.claude_intake.on),
                     id if id == tray::LOCAL => hub.set_service(Backend::Local, !hub.settings.local.on),
                     id if id == tray::QUIT => return self.quit(cx),
@@ -560,7 +637,7 @@ impl AppMain for App {
             Event::TrayClick(e) if e.tray == tray::TRAY && !cx.has_tray_dropdown() => self.open_window(cx),
             // Closing the window keeps the hub in the tray where the desktop has one; where it
             // has none, closing is quitting (and quitting stops serving).
-            Event::WindowCloseRequested(e) if cx.has_tray() => {
+            Event::WindowCloseRequested(e) if self.hub.is_some() && cx.has_tray() => {
                 e.accept_close.set(false);
                 self.ui.window(cx, ids!(main_window)).set_visible(cx, false);
                 self.window_shown = false;
@@ -568,8 +645,8 @@ impl AppMain for App {
                 selftest_note("window closed: hidden, the hub stays in the tray");
             }
             Event::Shutdown => {
-                login::clear_pid();
                 if let Some(mut hub) = self.hub.take() {
+                    login::clear_pid();
                     hub.serve.quit();
                 }
             }
@@ -578,8 +655,15 @@ impl AppMain for App {
         // the icon's click toggles the dropdown; a click elsewhere or Esc closes it
         let window = self.ui.window(cx, ids!(dropdown_window));
         let content = self.content_height(cx);
-        if self.dropdown.handle_event(cx, event, &window, content) == Some(makepad_shell_kit::tray_app::DropdownChange::Opened) {
-            self.refresh(cx, true);
+        match self.dropdown.handle_event(cx, event, &window, content) {
+            Some(DropdownChange::Opened) => {
+                if let Some(mut view) = self.ui.widget(cx, ids!(drop_view)).borrow_mut::<HubAppView>() {
+                    view.open(view::Tab::Usage);
+                }
+                self.refresh(cx, true);
+            }
+            Some(DropdownChange::Closed) if demo::enabled() => cx.quit(),
+            _ => {}
         }
         self.match_event(cx, event);
         self.ui.handle_event(cx, event, &mut Scope::empty());

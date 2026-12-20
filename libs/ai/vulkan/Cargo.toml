@@ -6,5 +6,6 @@ description = "The AI runtime's Vulkan compute backend: device, device-address b
 license = "MIT"
 
 [dependencies]
+makepad-ai-accel = { path = "../accel" }
 makepad-vulkan = { path = "../../vulkan" }
 makepad-script = { path = "../../../platform/script" }

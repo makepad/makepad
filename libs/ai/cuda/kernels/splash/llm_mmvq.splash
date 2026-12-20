@@ -1,14 +1,14 @@
 // LLM decode mat-vecs against quantized GGUF weights, CUDA-only (PTX): the
 // activation quantizer to q8_1, the q8_1 x quant dp4a mat-vecs (MMVQ) for
-// seven GGUF kinds, and the float-activation mat-vec for the legacy kinds.
+// mixed GGUF kinds, and the float-activation mat-vec for the legacy kinds.
 // The algorithms follow llama.cpp's quantize.cu, mmvq.cu and vecdotq.cuh
 // (MIT, the ggml authors; see libs/ai/NOTICE).
 //
 // Layouts: a q8_1 block is 9 u32 words (word 0 the half2 (d, sum), words 1..8
 // the 32 signed bytes). Weights are read in their GGUF block encoding as u32
 // words where every block is 4-byte aligned (q4_K 144 B, q5_K 176 B, iq4_xs
-// 136 B) and as u16 halfwords otherwise (q6_K 210 B, q3_K 110 B, q8_0 34 B,
-// iq4_nl 18 B). Masks and table words are decimal: Splash has no hex literals.
+// 136 B), u8 bytes for MXFP4 (17 B), or u16 halfwords for the other kinds.
+// Masks and table words are decimal: Splash has no hex literals.
 
 let Q8Helpers = {
     // The 4 bytes at halfword `at` of the u16 view as one little-endian word.
@@ -29,10 +29,9 @@ let Q8Helpers = {
     // kvalues_iq4nl: the 16 signed codebook bytes of iq4_nl / iq4_xs at the
     // eight 4-bit indices of `q4`; .x the even nibbles, .y the odd ones.
     decode_iq4nl: fn(q4) {
-        let t0 = 3215825025u
-        let t1 = 4142587343u
-        let t2 = 639175937u
-        let t3 = 1901675829u
+        return self.lookup4(q4, 3215825025u, 4142587343u, 639175937u, 1901675829u)
+    }
+    lookup4: fn(q4, t0, t1, t2, t3) {
         // prmt reads bit 3 of a selector nibble as sign replication: keep the
         // three index bits, pick the table half with bit 3 below.
         let q7 = q4 & 2004318071u
@@ -89,8 +88,11 @@ let Mmvq = Q8Helpers{
     vdr: 2
     qv: 16
     qv_shift: 4
+    w8: shader.buffer(u8)
     w32: shader.buffer(u32)
     w16: shader.buffer(u16)
+    grid: shader.buffer(u32)
+    ksigns: shader.buffer(u32)
     y32: shader.buffer(u32)
     dst: shader.buffer_rw(f32)
     // Warps 1..3 hand warp 0 one total per (column, row): 16 floats each.
@@ -102,6 +104,7 @@ let Mmvq = Q8Helpers{
     // buffer units (the offset wraps: the gate may sit below the weights).
     row_units: shader.uniform(u64)
     gate_delta: shader.uniform(u64)
+    swiglu_limit: shader.uniform(f32)
 
     // The q8_1 block scale at word index b (a block is 9 words: half2 ds, 32 i8).
     d8: fn(b) {
@@ -559,7 +562,84 @@ let Mmvq = Q8Helpers{
     load_d16_ws: fn(rb) {
         return vec4f(self.half_lo(u32(self.w16[rb])), 0.0, 0.0, 0.0)
     }
+    // Spread four sign bits to the low bit of each byte. All codebook
+    // magnitudes are positive, so adding one never carries into a neighbor.
+    neg_grid4: fn(g, signs) {
+        let ones = ((signs & 15u) * 2113665u) & 16843009u
+        return (g ^ (ones * 255u)) + ones
+    }
+    b16: fn(rb, off) {
+        return (u32(self.w16[rb + u64(off >> 1)]) >> ((off & 1u) * 8u)) & 255u
+    }
+    // One lane per eight weights. IQ3_XXS uses two four-byte grids,
+    // IQ2_S and IQ2_XS use one eight-byte grid stored as two u32 words.
+    load_iq8: fn(rb, i) {
+        let ib = i >> 2
+        let l = i & 3u
+        var signs = 0u
+        var lo = 0u
+        var hi = 0u
+        if self.format == 8 {
+            let aux = self.ld_b2(rb + u64(33u + 2u * ib))
+            signs = self.ksigns[(aux >> (7u * l)) & 127u]
+            let q = u32(self.w16[rb + u64(1u + i)])
+            lo = self.grid[q & 255u]
+            hi = self.grid[q >> 8]
+        } else {
+            var idx = 0u
+            if self.format == 13 {
+                let aux = self.ld_b2(rb + u64(3u + 4u * ib))
+                idx = self.b16(rb, 2u + 8u * ib + l)
+                signs = self.ksigns[(aux >> (7u * l)) & 127u]
+            } else if self.format == 9 {
+                let qh = self.b16(rb, 66u + ib)
+                idx = self.b16(rb, 2u + i) | ((qh << (8u - 2u * l)) & 768u)
+                signs = self.b16(rb, 34u + i)
+            } else {
+                let q = u32(self.w16[rb + u64(1u + i)])
+                idx = q & 511u
+                signs = self.ksigns[q >> 9]
+            }
+            lo = self.grid[2u * idx]
+            hi = self.grid[2u * idx + 1u]
+        }
+        return vec4u(self.neg_grid4(lo, signs), self.neg_grid4(hi, signs >> 4), 0u, 0u)
+    }
+    load_iq8_ws: fn(rb, i) {
+        let d = self.half_lo(u32(self.w16[rb]))
+        let ib = i >> 2
+        if self.format == 8 {
+            let sc = u32(self.w16[rb + u64(34u + 2u * ib)]) >> 12
+            return vec4f(d * (0.5 + float(sc)) * 0.5, 0.0, 0.0, 0.0)
+        }
+        if self.format == 13 {
+            let sc = u32(self.w16[rb + u64(4u + 4u * ib)]) >> 12
+            return vec4f(d * (0.5 + float(sc)) * 0.25, 0.0, 0.0, 0.0)
+        }
+        let sc = self.b16(rb, u32(self.blk_units * 2 - 8) + ib)
+        let nib = (sc >> ((i & 2u) * 2u)) & 15u
+        return vec4f(d * (0.5 + float(nib)) * 0.25, 0.0, 0.0, 0.0)
+    }
+    // MXFP4 blocks have odd byte stride. Four lanes each take four
+    // low nibbles and their high partners 16 columns away.
+    load_mxfp4: fn(rb, i) {
+        let a = rb + u64(1u + 4u * i)
+        let q = u32(self.w8[a]) | (u32(self.w8[a + u64(1)]) << 8)
+            | (u32(self.w8[a + u64(2)]) << 16) | (u32(self.w8[a + u64(3)]) << 24)
+        // kvalues_mxfp4: signed E2M1 doubled for dp4a.
+        let v = self.lookup4(q, 50462976u, 201852420u, 4261347072u, 4109957884u)
+        return vec4u(v.x, v.y, 0u, 0u)
+    }
     load_w0: fn(rb, iqs) {
+        if self.format == 11 { return self.load_mxfp4(rb, iqs) }
+        if self.format == 12 {
+            let a = rb + u64(8u + (iqs & 16u) + 4u * (iqs & 3u))
+            let sh = (iqs >> 1) & 6u
+            let lo = (self.ld_b2(a) >> sh) & 50529027u
+            let hi = (self.ld_b2(a + u64(2)) >> sh) & 50529027u
+            return vec4u(lo, hi, 0u, 0u)
+        }
+        if self.format >= 8 { return self.load_iq8(rb, iqs) }
         if self.format == 0 { return self.load_q4k_w0(rb, iqs) }
         if self.format == 1 { return self.load_q5k_w0(rb, iqs) }
         if self.format == 2 { return self.load_q6k_w0(rb, iqs) }
@@ -574,6 +654,18 @@ let Mmvq = Q8Helpers{
         return vec4u(0u, 0u, 0u, 0u)
     }
     load_ws: fn(rb, iqs) {
+        if self.format == 11 {
+            let e = u32(self.w8[rb])
+            var d = asfloat((e - 1u) << 23)
+            if e < 2u { d = asfloat(2097152u << e) }
+            return vec4f(d, 0.0, 0.0, 0.0)
+        }
+        if self.format == 12 {
+            let sc = self.b16(rb, iqs >> 1)
+            let dm = unpack_half2(self.ld_b2(rb + u64(40)))
+            return vec4f(dm.x * float(sc & 15u), dm.y * float(sc >> 4), 0.0, 0.0)
+        }
+        if self.format >= 8 { return self.load_iq8_ws(rb, iqs) }
         if self.format < 2 { return self.load_k4_ws(rb, iqs) }
         if self.format == 2 { return self.load_q6k_ws(rb, iqs) }
         if self.format == 4 { return self.load_q3k_ws(rb, iqs) }
@@ -581,6 +673,23 @@ let Mmvq = Q8Helpers{
         return self.load_d16_ws(rb)
     }
     dot_w: fn(w0, w1, ws, yb, iqs) {
+        if self.format == 11 {
+            let b = yb * 9u
+            let at = b + 1u + iqs
+            let sum = dot4_i8(w0.x, self.y32[at]) + dot4_i8(w0.y, self.y32[at + 4u])
+            return ws.x * self.d8(b) * float(sum)
+        }
+        if self.format >= 8 {
+            let b = (yb + (iqs >> 2)) * 9u
+            let at = b + 1u + 2u * (iqs & 3u)
+            let sum = dot4_i8(w0.x, self.y32[at]) + dot4_i8(w0.y, self.y32[at + 1u])
+            if self.format == 12 {
+                let ones = 16843009u
+                let sy = dot4_i8(ones, self.y32[at]) + dot4_i8(ones, self.y32[at + 1u])
+                return self.d8(b) * (ws.x * float(sum) - ws.y * float(sy))
+            }
+            return ws.x * self.d8(b) * float(sum)
+        }
         if self.format < 2 { return self.dot_k4(w0, ws, yb, iqs) }
         if self.format == 2 { return self.dot_q6k(w0, ws, yb, iqs) }
         if self.format == 3 { return self.dot_q80(w0, ws, yb, iqs) }
@@ -597,7 +706,13 @@ let Mmvq = Q8Helpers{
         if lx < lanes && row < self.n {
             var v = r
             if self.fuse_swiglu == 1 {
-                v = v * (q / (1.0 + exp(-q)))
+                var gate = q
+                let lim = self.swiglu_limit
+                if lim > 0.0 {
+                    gate = min(gate, lim)
+                    v = clamp(v, -lim, lim)
+                }
+                v = v * (gate / (1.0 + exp(-gate)))
             }
             self.dst[u64(j) * u64(self.n) + u64(row)] = v
         }
@@ -1695,6 +1810,12 @@ let MmvQuant = {
     mmvq_q81_q3k: Mmvq{format: 4 blk_units: 55 ypb: 8 qk_shift: 8 vdr: 2 qv: 8 qv_shift: 3}
     mmvq_q81_iq4xs: Mmvq{format: 5 blk_units: 34 ypb: 8 qk_shift: 8 vdr: 4 qv: 8 qv_shift: 3}
     mmvq_q81_iq4nl: Mmvq{format: 6 blk_units: 9 ypb: 1 qk_shift: 5 vdr: 2 qv: 2 qv_shift: 1}
+    mmvq_q81_iq3xxs: Mmvq{format: 8 blk_units: 49 ypb: 8 qk_shift: 8 vdr: 1 qv: 32 qv_shift: 5}
+    mmvq_q81_iq2s: Mmvq{format: 9 blk_units: 41 ypb: 8 qk_shift: 8 vdr: 1 qv: 32 qv_shift: 5}
+    mmvq_q81_iq2xs: Mmvq{format: 10 blk_units: 37 ypb: 8 qk_shift: 8 vdr: 1 qv: 32 qv_shift: 5}
+    mmvq_q81_mxfp4: Mmvq{format: 11 blk_units: 17 ypb: 1 qk_shift: 5 vdr: 1 qv: 4 qv_shift: 2}
+    mmvq_q81_q2k: Mmvq{format: 12 blk_units: 42 ypb: 8 qk_shift: 8 vdr: 1 qv: 32 qv_shift: 5}
+    mmvq_q81_iq2xxs: Mmvq{format: 13 blk_units: 33 ypb: 8 qk_shift: 8 vdr: 1 qv: 32 qv_shift: 5}
 
     mmv_quant_q4k: MmvQuant{format: 0}
     mmv_quant_q5k: MmvQuant{format: 1}

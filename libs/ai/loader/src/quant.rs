@@ -442,6 +442,17 @@ pub fn f8_e4m3_to_f32(x: u8) -> f32 {
 
 const MXFP4_VALUES_X2: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
 
+/// GGML E8M0 scale divided by two for the doubled E2M1 table.
+/// The two smallest powers of two are subnormal in f32.
+#[inline]
+pub fn e8m0_to_f32_half(exponent: u8) -> f32 {
+    f32::from_bits(match exponent {
+        0 => 1 << 21, // 2^-128
+        1 => 1 << 22, // 2^-127
+        _ => (exponent as u32 - 1) << 23,
+    })
+}
+
 // ---- Dequantization for each block type ----
 
 /// Q4_0: 4-bit quantization, block = 2 bytes (f16 scale) + 16 bytes (32 nibbles)
@@ -523,6 +534,21 @@ pub fn dequantize_q8_0(block: &[u8], out: &mut [f32]) {
     }
 }
 
+#[inline]
+fn unpack_ggml_e2m1(qs: &[u8], half_scale: f32, out: &mut [f32]) {
+    for (j, &packed) in qs.iter().enumerate() {
+        out[j] = half_scale * MXFP4_VALUES_X2[(packed & 0x0f) as usize] as f32;
+        out[j + qs.len()] = half_scale * MXFP4_VALUES_X2[(packed >> 4) as usize] as f32;
+    }
+}
+
+/// MXFP4: one E8M0 scale and 16 bytes of split-half E2M1 nibbles.
+pub fn dequantize_mxfp4(block: &[u8], out: &mut [f32]) {
+    debug_assert!(block.len() >= 17);
+    debug_assert!(out.len() >= QK_MXFP4);
+    unpack_ggml_e2m1(&block[1..17], e8m0_to_f32_half(block[0]), out);
+}
+
 /// NVFP4: 4 UE4M3 sub-block scales + 32 packed 4-bit E2M1 values for 64 elements.
 pub fn dequantize_nvfp4(block: &[u8], out: &mut [f32]) {
     debug_assert!(block.len() >= 36);
@@ -533,12 +559,7 @@ pub fn dequantize_nvfp4(block: &[u8], out: &mut [f32]) {
         let d = ue4m3_to_f32(scale_byte);
         let yb = &mut out[sub * QK_NVFP4_SUB..(sub + 1) * QK_NVFP4_SUB];
         let qb = &qs[sub * (QK_NVFP4_SUB / 2)..(sub + 1) * (QK_NVFP4_SUB / 2)];
-        for (j, &packed) in qb.iter().enumerate() {
-            let v0 = MXFP4_VALUES_X2[(packed & 0x0f) as usize] as f32;
-            let v1 = MXFP4_VALUES_X2[(packed >> 4) as usize] as f32;
-            yb[j] = d * v0;
-            yb[j + QK_NVFP4_SUB / 2] = d * v1;
-        }
+        unpack_ggml_e2m1(qb, d, yb);
     }
 }
 
@@ -716,7 +737,7 @@ pub fn get_rows_ggml_bytes_cpu_into(
         GGML_TYPE_F16 | GGML_TYPE_BF16 => n_cols.checked_mul(2)?,
         GGML_TYPE_F8_E4M3 => n_cols,
         GGML_TYPE_Q4_0 | GGML_TYPE_Q4_1 | GGML_TYPE_Q5_0 | GGML_TYPE_Q5_1 | GGML_TYPE_Q8_0
-        | GGML_TYPE_Q4_K | GGML_TYPE_Q5_K | GGML_TYPE_Q6_K | GGML_TYPE_NVFP4 => {
+        | GGML_TYPE_Q4_K | GGML_TYPE_Q5_K | GGML_TYPE_Q6_K | GGML_TYPE_MXFP4 | GGML_TYPE_NVFP4 => {
             let block_elems = block_elements(src_ggml_type);
             if n_cols % block_elems != 0 {
                 return None;
@@ -766,6 +787,7 @@ pub fn get_rows_ggml_bytes_cpu_into(
             GGML_TYPE_Q4_K => dequantize_row_q4_k(row_src, n_cols, out),
             GGML_TYPE_Q5_K => dequantize_row_q5_k(row_src, n_cols, out),
             GGML_TYPE_Q6_K => dequantize_row_q6_k(row_src, n_cols, out),
+            GGML_TYPE_MXFP4 => dequantize_row_blocks(row_src, n_cols, 17, dequantize_mxfp4, out),
             GGML_TYPE_NVFP4 => {
                 dequantize_row_nvfp4(row_src, n_cols, out);
             }
@@ -1503,6 +1525,47 @@ mod kquant_tests {
         let gathered =
             get_rows_ggml_bytes_cpu(&block, GGML_TYPE_Q6_K, QK_K, 1, &[0]).unwrap();
         assert_eq!(&gathered[..], &out[..]);
+    }
+
+    #[test]
+    fn mxfp4_all_exponents_and_nibbles() {
+        let mut block = [0u8; 17];
+        for (i, byte) in block[1..].iter_mut().enumerate() {
+            *byte = i as u8 | ((15 - i) as u8) << 4;
+        }
+        for exponent in 0..=u8::MAX {
+            block[0] = exponent;
+            // Use the unscaled E2M1 values and a wider exponent range so
+            // even 2^128 is finite before rounding the product to f32.
+            let scale = 2f64.powi(exponent as i32 - 127);
+            assert_eq!(e8m0_to_f32_half(exponent), (scale * 0.5) as f32);
+            let mut out = [f32::NAN; QK_MXFP4];
+            dequantize_mxfp4(&block, &mut out);
+            for (i, &v) in E2M1_VALUES.iter().enumerate() {
+                // GGML's integer table maps both zero codes to positive zero.
+                let expected = if v == 0.0 { 0.0 } else { (v as f64 * scale) as f32 };
+                assert_eq!(out[i].to_bits(), expected.to_bits(), "low {i} exp {exponent}");
+                assert_eq!(out[31 - i].to_bits(), expected.to_bits(), "high {i} exp {exponent}");
+            }
+        }
+    }
+
+    #[test]
+    fn mxfp4_gathers_multiple_blocks_per_row() {
+        let ty = TensorType::MXFP4.ggml_type();
+        let mut src = [0xa1u8; 6 * 17]; // low 0.5, high -1.0
+        for (i, block) in src.chunks_exact_mut(17).enumerate() {
+            block[0] = 127 + i as u8;
+        }
+        let out = get_rows_ggml_bytes_cpu(&src, ty, 64, 3, &[2, 0, 2]).unwrap();
+        assert_eq!(out.len(), 3 * 64);
+        for (block, scale) in out.chunks_exact(32).zip([16.0f32, 32.0, 1.0, 2.0, 16.0, 32.0]) {
+            assert_eq!(&block[..16], &[0.5 * scale; 16]);
+            assert_eq!(&block[16..], &[-scale; 16]);
+        }
+        assert!(get_rows_ggml_bytes_cpu(&src, ty, 63, 3, &[0]).is_none());
+        assert!(get_rows_ggml_bytes_cpu(&src[1..], ty, 64, 3, &[0]).is_none());
+        assert!(get_rows_ggml_bytes_cpu(&src, ty, 64, 3, &[3]).is_none());
     }
 
     #[test]

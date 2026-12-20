@@ -12,8 +12,7 @@ pub mod server;
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub mod snapshot;
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-#[path = "../../../apps/terminal/src/term/mod.rs"]
-pub mod term;
+pub use makepad_term as term;
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub mod terminal;
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]

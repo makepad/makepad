@@ -61,11 +61,7 @@ impl CodexReader {
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             program: None,
             #[cfg(any(target_os = "macos", target_os = "linux"))]
-            auth_file: std::env::var_os("CODEX_HOME")
-                .filter(|p| !p.is_empty())
-                .map(PathBuf::from)
-                .or_else(|| std::env::var_os("HOME").filter(|p| !p.is_empty()).map(|p| PathBuf::from(p).join(".codex")))
-                .map(|p| p.join("auth.json")),
+            auth_file: makepad_ai_hub::codex_hub::auth_file(),
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             auth_modified: None,
             #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -99,7 +95,7 @@ impl CodexReader {
                 let program = self
                     .program
                     .clone()
-                    .or_else(makepad_ai_hub::providers::codex_cli::find_codex)
+                    .or_else(makepad_ai_hub::codex_hub::find_app_server)
                     .ok_or("Codex CLI not found (set CODEX_CLI_PATH or put codex on PATH)")?;
                 let server = native::CodexServer::start(&program, &cwd)?;
                 self.program = Some(program);

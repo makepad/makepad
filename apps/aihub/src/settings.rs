@@ -46,13 +46,13 @@ impl IdleOff {
         }
     }
 
-    /// The pill's segment: `15m`, `1h`, `4h`, `never`.
+    /// The pill's segment: `15m`, `1h`, `4h`, `∞`.
     pub fn short(self) -> &'static str {
         match self {
             IdleOff::Min15 => "15m",
             IdleOff::Hour1 => "1h",
             IdleOff::Hour4 => "4h",
-            IdleOff::Never => "never",
+            IdleOff::Never => "∞",
         }
     }
 
@@ -76,6 +76,8 @@ impl IdleOff {
 pub enum Backend {
     /// claude-cli for the fleet, through `/generate` (Sandbox, the asset tools).
     ClaudeLan,
+    /// Codex on this hub, shared with fleet chat clients.
+    CodexLan,
     /// claude-cli for the intake credential's PR reviews, through `/v1/messages`.
     ClaudeIntake,
     /// The local models this machine can run and has on disk.
@@ -83,11 +85,12 @@ pub enum Backend {
 }
 
 impl Backend {
-    pub const ALL: [Backend; 3] = [Backend::ClaudeLan, Backend::ClaudeIntake, Backend::Local];
+    pub const ALL: [Backend; 4] = [Backend::ClaudeLan, Backend::CodexLan, Backend::ClaudeIntake, Backend::Local];
 
     pub fn label(self) -> &'static str {
         match self {
             Backend::ClaudeLan => "Claude for the LAN",
+            Backend::CodexLan => "Use Codex for AIHub",
             Backend::ClaudeIntake => "Claude for PR reviews",
             Backend::Local => "Local models",
         }
@@ -101,6 +104,7 @@ impl Backend {
     fn key(self) -> &'static str {
         match self {
             Backend::ClaudeLan => "claude_lan",
+            Backend::CodexLan => "codex_lan",
             Backend::ClaudeIntake => "claude_intake",
             Backend::Local => "local",
         }
@@ -120,6 +124,7 @@ pub struct Settings {
     /// The master switch: off = nothing listens and nothing is announced.
     pub enabled: bool,
     pub claude_lan: Service,
+    pub codex_lan: Service,
     pub claude_intake: Service,
     pub local: Service,
     /// The LAN address to serve on; empty = this machine's first private address.
@@ -140,6 +145,7 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             enabled: true,
+            codex_lan: Service { on: false, idle_off: IdleOff::Hour1, auto_off_at: None },
             claude_lan: Service { on: false, idle_off: IdleOff::Hour1, auto_off_at: None },
             claude_intake: Service { on: false, idle_off: IdleOff::Hour1, auto_off_at: None },
             local: Service { on: false, idle_off: IdleOff::Never, auto_off_at: None },
@@ -196,6 +202,7 @@ impl Settings {
     pub fn service(&self, backend: Backend) -> &Service {
         match backend {
             Backend::ClaudeLan => &self.claude_lan,
+            Backend::CodexLan => &self.codex_lan,
             Backend::ClaudeIntake => &self.claude_intake,
             Backend::Local => &self.local,
         }
@@ -204,6 +211,7 @@ impl Settings {
     pub fn service_mut(&mut self, backend: Backend) -> &mut Service {
         match backend {
             Backend::ClaudeLan => &mut self.claude_lan,
+            Backend::CodexLan => &mut self.codex_lan,
             Backend::ClaudeIntake => &mut self.claude_intake,
             Backend::Local => &mut self.local,
         }
@@ -327,7 +335,7 @@ mod tests {
     #[test]
     fn defaults_serve_nothing_and_each_claude_switch_turns_off_after_an_hour() {
         let s = Settings::default();
-        assert!(s.enabled && !s.claude_lan.on && !s.claude_intake.on && !s.local.on, "everything starts off");
+        assert!(s.enabled && !s.claude_lan.on && !s.claude_intake.on && !s.codex_lan.on && !s.local.on, "everything starts off");
         assert!(s.offered().is_empty());
         assert_eq!((s.claude_lan.idle_off, s.claude_intake.idle_off), (IdleOff::Hour1, IdleOff::Hour1), "an hour each");
         assert_eq!(s.port, DEFAULT_PORT);
@@ -384,9 +392,9 @@ mod tests {
     #[test]
     fn the_claude_switches_idle_off_on_their_own_clocks() {
         let hour = 60 * 60 * 1000;
-        for (busy, idle) in [(Backend::ClaudeLan, Backend::ClaudeIntake), (Backend::ClaudeIntake, Backend::ClaudeLan)] {
+        for (busy, idle) in [(Backend::ClaudeLan, Backend::ClaudeIntake), (Backend::ClaudeIntake, Backend::ClaudeLan), (Backend::CodexLan, Backend::ClaudeLan), (Backend::ClaudeLan, Backend::CodexLan)] {
             let mut s = Settings::default();
-            for b in Backend::ALL {
+            for b in [busy, idle, Backend::Local] {
                 s.set_service(b, true);
             }
             s.local.idle_off = IdleOff::Never;

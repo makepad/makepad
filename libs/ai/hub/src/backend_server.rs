@@ -1236,7 +1236,7 @@ pub fn backend_compiled(name: &str) -> bool {
         "testpattern" => true,
         // Always compiled; served only when the hub enabled it (see
         // `backend_provisioned` and `crate::claude_cli`).
-        crate::claude_cli::BACKEND => true,
+        crate::claude_cli::BACKEND | crate::codex_hub::MODEL_ID => true,
         "flux" | "flux2" | "control" | "flux-fill" => cfg!(feature = "flux"),
         "llm" => cfg!(feature = "llm"),
         // The vision domain rides the same llama session + the mmproj tower,
@@ -1363,6 +1363,7 @@ pub fn backend_provisioned(name: &str) -> bool {
         #[cfg(not(feature = "python-backends"))]
         "flashworld" | "depth" | "rig-oracle" | "motion-oracle" => false,
         crate::claude_cli::BACKEND => crate::claude_cli::enabled(),
+        crate::codex_hub::MODEL_ID => crate::codex_hub::enabled(),
         _ => true,
     }
 }
@@ -1480,6 +1481,7 @@ pub fn create_backend(spec: &ModelSpec) -> Result<Box<dyn ContentBackend>, Asset
         #[cfg(feature = "paint")]
         "paint" | "paint-test" => Ok(Box::new(crate::paint_backend::PaintBackend::new(spec))),
         crate::claude_cli::BACKEND => crate::claude_cli::create_backend(&spec.id),
+        crate::codex_hub::MODEL_ID => crate::codex_hub::create_backend(&spec.id),
         "testpattern" => Ok(Box::new(crate::testpattern::TestPatternBackend::new(
             &spec.id,
         ))),
@@ -1913,6 +1915,59 @@ mod tests {
         )
         .expect_err("an unknown required compute capability must reject");
         assert!(missing_cap.contains("GPU is unknown"), "got: {missing_cap}");
+    }
+
+    #[test]
+    fn qwen4_and_minimax_m3_vram_tiers_admit_metal_makepados_and_reject_undersized_discrete_gpus() {
+        let registry = crate::registry::Registry::embedded().unwrap();
+        let unified_high_mem = GpuInfo {
+            name: Some("Unified GPU".into()),
+            vram_free_mb: Some(200 * 1024),
+            vram_total_mb: Some(256 * 1024),
+            unified: true,
+            compute_cap: None,
+        };
+        let gpu_96g = gpu(Some(96 * 1024), Some(12.0));
+        let gpu_32g = gpu(Some(32 * 1024), Some(12.0));
+        let gpu_24g = gpu(Some(24 * 1024), Some(8.9));
+        let gpu_16g = gpu(Some(16 * 1024), Some(8.9));
+
+        for id in [
+            "qwen4-35b-a3b-q8",
+            "qwen4-35b-a3b-fp8",
+            "qwen4-35b-a3b-q4",
+            "qwen4-35b-a3b-iq4xs",
+            "qwen4-35b-a3b-vision",
+            "minimax-m3-iq4xs",
+            "minimax-m3-iq3s",
+        ] {
+            let spec = registry.find(id).unwrap();
+            assert!(
+                super::check_gpu_requirements(&spec.id, spec.min_vram_gb, spec.min_compute_cap, &unified_high_mem).is_ok(),
+                "{id} must be admitted on a high-VRAM unified Metal host"
+            );
+        }
+
+        // 96 GB discrete/MakepadOS GPU runs all Qwen4 tiers but not 200+ GB single-card MiniMax-M3.
+        for id in ["qwen4-35b-a3b-q8", "qwen4-35b-a3b-fp8", "qwen4-35b-a3b-q4", "qwen4-35b-a3b-iq4xs", "qwen4-35b-a3b-vision"] {
+            let spec = registry.find(id).unwrap();
+            assert!(super::check_gpu_requirements(&spec.id, spec.min_vram_gb, spec.min_compute_cap, &gpu_96g).is_ok(), "{id}");
+        }
+        for id in ["minimax-m3-iq4xs", "minimax-m3-iq3s"] {
+            let spec = registry.find(id).unwrap();
+            assert!(super::check_gpu_requirements(&spec.id, spec.min_vram_gb, spec.min_compute_cap, &gpu_96g).is_err(), "{id}");
+        }
+
+        // 32 GB GPU runs Q4 / IQ4_XS / vision, rejects Q8 / FP8.
+        assert!(super::check_gpu_requirements("qwen4-35b-a3b-q8", registry.find("qwen4-35b-a3b-q8").unwrap().min_vram_gb, None, &gpu_32g).is_err());
+        assert!(super::check_gpu_requirements("qwen4-35b-a3b-q4", registry.find("qwen4-35b-a3b-q4").unwrap().min_vram_gb, None, &gpu_32g).is_ok());
+
+        // 24 GB GPU runs IQ4_XS / vision, rejects Q4 / Q8.
+        assert!(super::check_gpu_requirements("qwen4-35b-a3b-q4", registry.find("qwen4-35b-a3b-q4").unwrap().min_vram_gb, None, &gpu_24g).is_err());
+        assert!(super::check_gpu_requirements("qwen4-35b-a3b-iq4xs", registry.find("qwen4-35b-a3b-iq4xs").unwrap().min_vram_gb, None, &gpu_24g).is_ok());
+
+        // 16 GB discrete GPU rejects IQ4_XS.
+        assert!(super::check_gpu_requirements("qwen4-35b-a3b-iq4xs", registry.find("qwen4-35b-a3b-iq4xs").unwrap().min_vram_gb, None, &gpu_16g).is_err());
     }
 
     #[test]

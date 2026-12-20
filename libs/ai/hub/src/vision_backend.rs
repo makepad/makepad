@@ -741,7 +741,7 @@ mod resident {
             let stage = |name: &str, frac: f64| {
                 let _ = events.send(WorkerEvent::Stage(name.to_string(), frac));
             };
-            if cancel.is_cancelled() {
+            if cancel.yield_if_preempted().is_err() {
                 return Err(cancelled());
             }
             stage("preprocess image", 0.05);
@@ -751,7 +751,7 @@ mod resident {
             let embeddings = tower
                 .encode(&prepared)
                 .map_err(|e| format!("encode: {e:?}"))?;
-            if cancel.is_cancelled() {
+            if cancel.yield_if_preempted().is_err() {
                 return Err(cancelled());
             }
 
@@ -792,7 +792,7 @@ mod resident {
             session
                 .append_tokens(&suffix_ids)
                 .map_err(|e| format!("prefill prompt: {e:?}"))?;
-            if cancel.is_cancelled() {
+            if cancel.yield_if_preempted().is_err() {
                 return Err(cancelled());
             }
 
@@ -802,7 +802,7 @@ mod resident {
             let mut generated = 0usize;
             stage(&format!("decode 0/{max_new}"), 0.2);
             while generated < max_new {
-                if cancel.is_cancelled() {
+                if cancel.yield_if_preempted().is_err() {
                     return Err(cancelled());
                 }
                 let Some(token) = session

@@ -338,8 +338,40 @@ pub const MODEL_STATE_LOADED: &str = "loaded";
 pub const MODEL_STATE_ERROR: &str = "error";
 pub const MODEL_STATE_TOO_SMALL: &str = "too_small";
 
-#[derive(Clone, Debug, SerJson, DeJson)]
-pub struct ModelInfoJson {
+// Preserve the model record's literal constructors in providers and in
+// the server. Publish the selection policy alongside the same set of fields.
+macro_rules! model_info {
+    ($($(#[$attr:meta])* pub $field:ident: $kind:ident $(<$value:ident>)?,)*) => {
+        #[derive(Clone, Debug)]
+        pub struct ModelInfoJson {
+            $($(#[$attr])* pub $field: $kind $(<$value>)?,)*
+        }
+
+        #[derive(SerJson, DeJson)]
+        struct ModelInfoWire {
+            $($field: $kind $(<$value>)?,)*
+            explicit_only: Option<bool>,
+        }
+
+        impl SerJson for ModelInfoJson {
+            fn ser_json(&self, d: usize, s: &mut SerJsonState) {
+                ModelInfoWire {
+                    $($field: self.$field.clone(),)*
+                    explicit_only: self.explicit_only().then_some(true),
+                }.ser_json(d, s);
+            }
+        }
+
+        impl DeJson for ModelInfoJson {
+            fn de_json(s: &mut DeJsonState, i: &mut std::str::Chars) -> Result<Self, DeJsonErr> {
+                let info = ModelInfoWire::de_json(s, i)?;
+                Ok(Self { $($field: info.$field,)* })
+            }
+        }
+    };
+}
+
+model_info! {
     pub id: String,
     pub domain: String,
     pub backend: String,
@@ -386,6 +418,12 @@ pub struct ModelInfoJson {
     pub ram_measured_ms: Option<u64>,
 }
 
+impl ModelInfoJson {
+    pub fn explicit_only(&self) -> bool {
+        crate::registry::explicit_only(&self.id)
+    }
+}
+
 #[derive(Clone, Debug, SerJson, DeJson)]
 pub struct ModelsJson {
     pub models: Vec<ModelInfoJson>,
@@ -421,6 +459,11 @@ pub struct LorasJson {
 /// (the history is re-sent whole); the node identifies each picture by its
 /// bytes, so a conversation that keeps them stays a prefix hit and nothing is
 /// encoded twice.
+///
+/// Mistral accepts a leading `tools` row (JSON array), `reasoning` followed by
+/// `assistant` or `tool_call` (JSON object with `name` and `arguments`), and
+/// `tool` for the result. A verbatim assistant reply can also carry its own
+/// reasoning and tool calls, preserving the cached prefix.
 #[derive(Clone, Debug, Default, SerJson, DeJson)]
 pub struct ChatMessageJson {
     pub role: String,
@@ -437,6 +480,7 @@ pub struct ChatRoomRequest {
     pub chat_system: Option<String>,
     pub chat_messages: Option<Vec<ChatRoomRow>>,
     pub thinking: Option<bool>,
+    pub reasoning_effort: Option<ReasoningEffort>,
     pub max_tokens: Option<u32>,
 }
 
@@ -479,13 +523,166 @@ pub const CHAT_THINK_PREFILL: &str = "<think>\n\n</think>\n\n";
 /// `</think>` in the prefill makes 3.8 emit `<|im_end|>` immediately
 /// (empty expansion). Open the block and let `clean_expansion` strip it.
 pub const CHAT_THINK_PREFILL_OPEN: &str = "<think>\n";
-/// Official 3.8 `reasoning_effort=low` system line so an open think
-/// block does not eat the expander's token budget on `xhigh`.
+/// Official Qwen3.8 / Qwen4 `reasoning_effort=low` system line so an open think
+/// block stays brief without eating the token budget on `xhigh`.
 pub const QWEN38_LOW_EFFORT: &str = "Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration.";
+/// Qwen4 `reasoning_effort=high` system line.
+pub const QWEN4_HIGH_EFFORT: &str = "Reasoning effort is set to high. Think carefully through the problem step by step and verify key details before answering.";
+/// Qwen4 `reasoning_effort=xhigh` system line.
+pub const QWEN4_XHIGH_EFFORT: &str = "Reasoning effort is set to xhigh. Please think thoroughly through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.";
+
+/// Configurable reasoning effort for chat models (e.g. Qwen4 / Qwen3.8).
+///
+/// Serializes canonically as `"off"`, `"low"`, `"high"`, or `"xhigh"`.
+/// Deserialization accepts those strings (case-insensitive, plus `"none"` as
+/// an alias for `Off` and `"max"` for `XHigh`) as well as legacy booleans (`false` -> `Off`,
+/// `true` -> `High`) so callers can migrate without breaking wire compatibility.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReasoningEffort {
+    Off,
+    Low,
+    High,
+    XHigh,
+}
+
+impl ReasoningEffort {
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" | "false" => Some(Self::Off),
+            "low" => Some(Self::Low),
+            "high" | "true" => Some(Self::High),
+            "xhigh" | "extra_high" | "extra-high" | "max" => Some(Self::XHigh),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Low => "low",
+            Self::High => "high",
+            Self::XHigh => "xhigh",
+        }
+    }
+
+    pub fn from_bool(thinking: bool) -> Self {
+        if thinking {
+            Self::High
+        } else {
+            Self::Off
+        }
+    }
+
+    pub fn is_thinking_enabled(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+
+    pub fn system_instruction(self) -> Option<&'static str> {
+        match self {
+            Self::Off => None,
+            Self::Low => Some(QWEN38_LOW_EFFORT),
+            Self::High => Some(QWEN4_HIGH_EFFORT),
+            Self::XHigh => Some(QWEN4_XHIGH_EFFORT),
+        }
+    }
+
+    fn mistral_settings(self) -> &'static str {
+        match self {
+            Self::Off | Self::Low => r#"[MODEL_SETTINGS]{"reasoning_effort":"low"}[/MODEL_SETTINGS]"#,
+            Self::High => r#"[MODEL_SETTINGS]{"reasoning_effort":"high"}[/MODEL_SETTINGS]"#,
+            Self::XHigh => r#"[MODEL_SETTINGS]{"reasoning_effort":"max"}[/MODEL_SETTINGS]"#,
+        }
+    }
+}
+
+impl SerJson for ReasoningEffort {
+    fn ser_json(&self, d: usize, s: &mut SerJsonState) {
+        self.as_str().ser_json(d, s);
+    }
+}
+
+impl DeJson for ReasoningEffort {
+    fn de_json(s: &mut DeJsonState, i: &mut std::str::Chars) -> Result<Self, DeJsonErr> {
+        match s.tok {
+            DeJsonTok::Bool(b) => {
+                s.next_tok(i)?;
+                Ok(Self::from_bool(b))
+            }
+            DeJsonTok::Str => {
+                let raw = s.as_string()?;
+                s.next_tok(i)?;
+                Self::parse(&raw).ok_or_else(|| {
+                    s.err_msg(&format!(
+                        "invalid reasoning_effort {:?} (expected off|low|high|xhigh|max or bool)",
+                        raw
+                    ))
+                })
+            }
+            _ => Err(s.err_msg("expected reasoning_effort string (off|low|high|xhigh|max) or boolean")),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ChatFormat {
+    ChatMl,
+    MistralV15,
+}
+
+impl ChatFormat {
+    /// Admission and room measurement also work before the GGUF is resident.
+    pub fn for_model(model: &str) -> Self {
+        let family = model.rsplit('/').next().unwrap_or(model).split('-').next().unwrap_or("");
+        if family.eq_ignore_ascii_case("nemochonk") {
+            Self::MistralV15
+        } else {
+            Self::ChatMl
+        }
+    }
+
+    #[cfg(feature = "llm")]
+    pub fn for_architecture(arch: &makepad_ai_llm::LlamaArchitecture) -> Self {
+        match arch {
+            makepad_ai_llm::LlamaArchitecture::NemoChonk => Self::MistralV15,
+            _ => Self::ChatMl,
+        }
+    }
+
+    pub fn think_tags(self) -> (&'static str, &'static str) {
+        match self {
+            Self::ChatMl => ("<think>", "</think>"),
+            Self::MistralV15 => ("[THINK]", "[/THINK]"),
+        }
+    }
+
+    pub fn stop_marker(self) -> &'static str {
+        match self {
+            Self::ChatMl => "<|im_end|>",
+            Self::MistralV15 => "</s>",
+        }
+    }
+
+    pub(crate) fn generation_control(self, model: &str, effort: Option<ReasoningEffort>) -> &'static str {
+        if self == Self::MistralV15 {
+            return effort.unwrap_or(ReasoningEffort::High).mistral_settings();
+        }
+        if !model_uses_open_think(model) {
+            return CHAT_THINK_PREFILL;
+        }
+        match effort {
+            Some(ReasoningEffort::Off) => CHAT_THINK_PREFILL_BRIEF_38,
+            None if chat_think_mode() == "brief" => CHAT_THINK_PREFILL_BRIEF_38,
+            _ => CHAT_THINK_PREFILL_OPEN,
+        }
+    }
+}
 
 pub fn model_uses_open_think(model_id: &str) -> bool {
     let id = model_id.to_ascii_lowercase();
-    id.contains("qwen3.8") || id.contains("qwen38")
+    id.contains("qwen3.8")
+        || id.contains("qwen38")
+        || id.contains("qwen4")
+        || id.contains("minimax-m3")
 }
 
 /// A CLOSED one-line thought for chat, the same shape that already works for
@@ -521,15 +718,7 @@ pub fn chat_think_mode() -> &'static str {
 }
 
 pub fn think_prefill_for_model(model_id: &str) -> &'static str {
-    if model_uses_open_think(model_id) {
-        if chat_think_mode() == "brief" {
-            CHAT_THINK_PREFILL_BRIEF_38
-        } else {
-            CHAT_THINK_PREFILL_OPEN
-        }
-    } else {
-        CHAT_THINK_PREFILL
-    }
+    think_prefill_for_effort(model_id, None, None)
 }
 
 /// The prefill for one chat request: `thinking: Some(false)` closes the think block
@@ -537,10 +726,83 @@ pub fn think_prefill_for_model(model_id: &str) -> &'static str {
 /// keeps it open whatever the node's `MAKEPAD_ASSET_AI_CHAT_THINK` says, `None`
 /// leaves the node's setting.
 pub fn think_prefill_for_request(model_id: &str, thinking: Option<bool>) -> &'static str {
-    match thinking {
-        Some(false) if model_uses_open_think(model_id) => CHAT_THINK_PREFILL_BRIEF_38,
-        Some(true) if model_uses_open_think(model_id) => CHAT_THINK_PREFILL_OPEN,
-        _ => think_prefill_for_model(model_id),
+    think_prefill_for_effort(model_id, thinking, None)
+}
+
+/// Resolves the effective [`ReasoningEffort`] from explicit `reasoning_effort`
+/// and legacy boolean `thinking`. Explicit `reasoning_effort` takes precedence.
+pub fn effective_reasoning_effort(
+    thinking: Option<bool>,
+    reasoning_effort: Option<ReasoningEffort>,
+) -> Option<ReasoningEffort> {
+    reasoning_effort.or_else(|| thinking.map(ReasoningEffort::from_bool))
+}
+
+/// The prefill for one chat request carrying `thinking` and/or `reasoning_effort`.
+/// Explicit `reasoning_effort` takes precedence over legacy boolean `thinking`;
+/// `Off` closes the think block on open-think models, while `Low`/`High`/`XHigh`
+/// keep it open. Mistral encodes the effort in a settings block before the
+/// conversation. Its opening think tag is generated by the model.
+pub fn think_prefill_for_effort(
+    model_id: &str,
+    thinking: Option<bool>,
+    reasoning_effort: Option<ReasoningEffort>,
+) -> &'static str {
+    let effort = effective_reasoning_effort(thinking, reasoning_effort);
+    ChatFormat::for_model(model_id).generation_control(model_id, effort)
+}
+
+/// Rewrite a JSON object whose legacy `"thinking"` field holds a string
+/// reasoning effort (`"off"|"low"|"high"|"xhigh"`) into `reasoning_effort` so
+/// wire callers can send `"thinking": false`, `"thinking": "low"`, or
+/// `"reasoning_effort": "low"` interchangeably.
+fn normalize_string_thinking_field(text: &str) -> Option<String> {
+    let Ok(makepad_strict_json::Value::Obj(mut pairs)) =
+        makepad_strict_json::parse(text.as_bytes())
+    else {
+        return None;
+    };
+    let pos = pairs.iter().position(|(key, _)| key == "thinking")?;
+    let makepad_strict_json::Value::Str(raw) = &pairs[pos].1 else {
+        return None;
+    };
+    let effort = ReasoningEffort::parse(raw)?;
+    pairs.remove(pos);
+    if !pairs.iter().any(|(key, _)| key == "reasoning_effort") {
+        pairs.push((
+            "reasoning_effort".to_string(),
+            makepad_strict_json::Value::Str(effort.as_str().to_string()),
+        ));
+    }
+    Some(makepad_strict_json::Value::Obj(pairs).to_json())
+}
+
+/// Leniently deserialize a `/generate` request, accepting both boolean
+/// `thinking` and explicit string/boolean `reasoning_effort` (as well as
+/// string `"thinking": "off"|"low"|"high"|"xhigh"`).
+pub fn deserialize_generate_request_lenient(
+    text: &str,
+) -> Result<GenerateRequestJson, DeJsonErr> {
+    match GenerateRequestJson::deserialize_json_lenient(text) {
+        Ok(request) => Ok(request),
+        Err(err) => match normalize_string_thinking_field(text) {
+            Some(normalized) => GenerateRequestJson::deserialize_json_lenient(&normalized),
+            None => Err(err),
+        },
+    }
+}
+
+/// Leniently deserialize a `/chat/room` request with the same backwards-compatible
+/// `thinking` / `reasoning_effort` wire handling as `/generate`.
+pub fn deserialize_chat_room_request_lenient(
+    text: &str,
+) -> Result<ChatRoomRequest, DeJsonErr> {
+    match ChatRoomRequest::deserialize_json_lenient(text) {
+        Ok(request) => Ok(request),
+        Err(err) => match normalize_string_thinking_field(text) {
+            Some(normalized) => ChatRoomRequest::deserialize_json_lenient(&normalized),
+            None => Err(err),
+        },
     }
 }
 
@@ -552,6 +814,9 @@ pub const CHAT_THINK_PREFILL_EXPAND_38: &str =
     "<think>\nWrite the expanded generation prompt next.\n</think>\n\n";
 
 pub fn think_prefill_for_expand(model_id: &str) -> &'static str {
+    if ChatFormat::for_model(model_id) == ChatFormat::MistralV15 {
+        return ReasoningEffort::Low.mistral_settings();
+    }
     if model_uses_open_think(model_id) {
         CHAT_THINK_PREFILL_EXPAND_38
     } else {
@@ -694,8 +959,105 @@ pub fn assemble_chat_prompt_with_think(
     )
 }
 
+fn mistral_tool_call(out: &mut String, text: &str) {
+    out.push_str("[TOOL_CALLS]");
+    if let Ok(call) = makepad_strict_json::parse(text.as_bytes()) {
+        let function = call.get("function").unwrap_or(&call);
+        if let (Some(name), Some(args)) = (function.get("name").and_then(|v| v.as_str()), function.get("arguments")) {
+            out.push_str(name);
+            out.push_str("[ARGS]");
+            if let Some(json) = args.as_str() {
+                out.push_str(json);
+            } else {
+                args.write_into(out);
+            }
+            return;
+        }
+    }
+    // A client can also echo the original name[ARGS]json payload verbatim.
+    out.push_str(text.strip_prefix("[TOOL_CALLS]").unwrap_or(text));
+}
+
+fn render_mistral<'a, I: IntoIterator<Item = String>>(
+    system: &str,
+    mut rows: std::iter::Peekable<impl Iterator<Item = (&'a str, &'a str, I)>>,
+    settings: &str,
+    mut row_end: impl FnMut(usize),
+) -> String {
+    // The tokenizer adds BOS exactly once, including on a cold replay.
+    let format = ChatFormat::MistralV15;
+    let (open, close) = format.think_tags();
+    let mut out = String::new();
+    // Room measurement can supply the ChatML effort line. Only the settings
+    // block carries that instruction on Mistral.
+    let system = system.trim_end();
+    let system = ["/no_think", QWEN38_LOW_EFFORT, QWEN4_HIGH_EFFORT, QWEN4_XHIGH_EFFORT]
+        .into_iter().find_map(|line| system.strip_suffix(line)
+            .filter(|s| s.is_empty() || s.ends_with('\n'))).unwrap_or(system).trim_end();
+    if !system.is_empty() {
+        out.push_str("[SYSTEM_PROMPT]");
+        out.push_str(system);
+        out.push_str("[/SYSTEM_PROMPT]");
+    }
+    while let Some((role, text, _)) = rows.next_if(|(role, _, _)| matches!(*role, "system" | "tools" | "available_tools")) {
+        let (start, end) = if role == "system" {
+            ("[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]")
+        } else {
+            ("[AVAILABLE_TOOLS]", "[/AVAILABLE_TOOLS]")
+        };
+        out.push_str(start);
+        out.push_str(text);
+        out.push_str(end);
+    }
+    out.push_str(settings);
+    row_end(out.len());
+    while let Some((role, text, keys)) = rows.next() {
+        match role {
+            "assistant" | "tool_call" => {
+                let text = text.strip_suffix(format.stop_marker()).unwrap_or(text);
+                if role == "tool_call" {
+                    mistral_tool_call(&mut out, text);
+                } else {
+                    // A client may have stripped the opening block, or echoed
+                    // every generated byte. Never fabricate lost reasoning.
+                    let text = assistant_history_text(text);
+                    out.push_str(text.strip_prefix(close).unwrap_or(text));
+                }
+                if !matches!(rows.peek(), Some(("tool_call", _, _))) {
+                    out.push_str(format.stop_marker());
+                }
+            }
+            "reasoning" => {
+                out.push_str(open);
+                out.push_str(text);
+                out.push_str(close);
+            }
+            "tool" | "tool_results" => {
+                out.push_str("[TOOL_RESULTS]");
+                out.push_str(text);
+                out.push_str("[/TOOL_RESULTS]");
+            }
+            "system" => {
+                out.push_str("[SYSTEM_PROMPT]");
+                out.push_str(text);
+                out.push_str("[/SYSTEM_PROMPT]");
+            }
+            _ => {
+                out.push_str("[INST]");
+                for key in keys {
+                    out.push_str(&chat_image_marker(&key));
+                }
+                out.push_str(text);
+                out.push_str("[/INST]");
+            }
+        }
+        row_end(out.len());
+    }
+    out
+}
+
 /// Both job admission and room measurement render these bytes. The measure
-/// also uses each row boundary for memoizing text between ChatML controls.
+/// also uses each row boundary for memoizing text between control tokens.
 pub(crate) fn render_chat<'a, I: IntoIterator<Item = String>>(
     system: &str,
     rows: impl Iterator<Item = (&'a str, &'a str, I)>,
@@ -707,6 +1069,9 @@ pub(crate) fn render_chat<'a, I: IntoIterator<Item = String>>(
     if let Some(fallback) = fallback.filter(|_| rows.peek().is_none()) {
         row_end(fallback.len());
         return fallback.to_string();
+    }
+    if think_prefill.starts_with("[MODEL_SETTINGS]") {
+        return render_mistral(system, rows, think_prefill, row_end);
     }
     let history_prefill = history_think_prefill(think_prefill);
     let mut out = String::new();
@@ -878,10 +1243,14 @@ pub struct GenerateRequestJson {
     /// untouched. Any other value is refused.
     pub interpolate: Option<u32>,
 
-    // -- enhance domain (video-enhance backend) --
-    /// Resolution multiplier for the enhance stage: `2` or `4` (RealESRGAN
-    /// x4plus; x2 is the x4 pass box-downsampled). Absent or `1` = off.
+    // -- image upscale and video enhance --
+    /// Resolution multiplier (1, 2 or 4). ImageSR defaults to 4 and
+    /// enhances at 1. Video enhance treats an absent value or 1 as off.
     pub upscale: Option<u32>,
+    /// Explicit image factor, also accepted as `upscale`. If both are sent they must agree.
+    pub upscale_factor: Option<u32>,
+    /// ImageSR's detail strength, from 0 to 8 inclusive. Defaults to 4.
+    pub creativity: Option<u32>,
     /// Enhance stage: also compute a per-frame-pair RIFE motion field
     /// (flow + occlusion mask at t=0.5) and append it to the mp4 itself as
     /// a trailing `mkfl` box, for arbitrary-timestep playback warping.
@@ -909,7 +1278,8 @@ pub struct GenerateRequestJson {
     pub style: Option<String>,
     /// Cap on generated tokens per expansion. Default 512.
     pub max_tokens: Option<u32>,
-    /// 0 = greedy/deterministic; > 0 samples. Default 0.7.
+    /// Zero selects greedy generation. Sampling defaults to 1.0 for NemoChonk
+    /// and 0.7 for other models.
     pub temperature: Option<f64>,
     /// Number of alternative expansions (1..=8). When > 1 the job emits a
     /// second application/json artifact with all variants. Default 1.
@@ -923,6 +1293,9 @@ pub struct GenerateRequestJson {
     /// every conversation onto one identity and loses stickiness, exactly
     /// today's behavior.
     pub chat_session: Option<String>,
+    /// Optional shared-prefix identity for multi-worker swarm KV/DeltaNet
+    /// routing and warm prefix reuse across sessions sharing a system prompt.
+    pub prefix_id: Option<String>,
     /// Existing chat clients already send this (and `chat_messages`); the
     /// previous schema dropped the field, so every chat turn was wrapped as
     /// an image-expander job.
@@ -937,6 +1310,10 @@ pub struct GenerateRequestJson {
     /// Conversational reasoning control. Absent preserves the model/node
     /// default; `false` asks Qwen to answer without a generated think phase.
     pub thinking: Option<bool>,
+    /// Explicit reasoning effort level (`"off"|"low"|"high"|"xhigh"|"max"`, or
+    /// legacy booleans `false|true`). Takes precedence over `thinking` when both
+    /// are supplied.
+    pub reasoning_effort: Option<ReasoningEffort>,
     /// The Claude model a `claude-cli` chat turn runs (`claude_cli::CLAUDE_MODELS`, e.g.
     /// `claude-fable-5-2`). The claude-cli backend refuses a turn without one, or with one it
     /// does not list; other backends ignore it.
@@ -1669,6 +2046,65 @@ mod warm_history_tests {
         }
     }
 
+    #[test]
+    fn mistral_v15_effort_is_in_settings_and_never_a_qwen_system_line() {
+        let messages = [msg("user", "One?")];
+        for (requested, expected) in [
+            (None, "high"),
+            (Some(ReasoningEffort::Off), "low"),
+            (Some(ReasoningEffort::Low), "low"),
+            (Some(ReasoningEffort::High), "high"),
+            (Some(ReasoningEffort::XHigh), "max"),
+        ] {
+            let prefill = think_prefill_for_effort("nemochonk-nano-mxfp4", None, requested);
+            assert_eq!(assemble_chat_prompt_with_think("Help.", &messages, prefill),
+                format!(r#"[SYSTEM_PROMPT]Help.[/SYSTEM_PROMPT][MODEL_SETTINGS]{{"reasoning_effort":"{expected}"}}[/MODEL_SETTINGS][INST]One?[/INST]"#));
+        }
+        assert_eq!(think_prefill_for_request("nemochonk-flash-q2k", Some(false)),
+            r#"[MODEL_SETTINGS]{"reasoning_effort":"low"}[/MODEL_SETTINGS]"#);
+    }
+
+    #[test]
+    fn mistral_v15_preserves_echoed_reasoning_and_accepts_stripped_history() {
+        let prefill = think_prefill_for_model("nemochonk-nano-ud-q4kxl");
+        let user = msg("user", "One?");
+        let first = assemble_chat_prompt_with_think("Help.", std::slice::from_ref(&user), prefill);
+        let next = |reply: &str| assemble_chat_prompt_with_think("Help.", &[
+            user.clone(), msg("assistant", reply), msg("user", "Two?"),
+        ], prefill);
+        let reply = "[THINK]count[/THINK]1";
+        assert_eq!(next(reply), format!("{first}{reply}</s>[INST]Two?[/INST]"));
+        assert_eq!(next(&format!("{reply}</s>")), next(reply));
+        assert_eq!(next("[/THINK]1"), next("1"));
+        assert_eq!(next("1"), format!("{first}1</s>[INST]Two?[/INST]"));
+    }
+
+    #[test]
+    fn mistral_v15_renders_tools_in_order_and_closes_the_assistant_once() {
+        let prefill = think_prefill_for_effort("nemochonk-flash-mxfp4", Some(false), Some(ReasoningEffort::XHigh));
+        let messages = [
+            msg("tools", r#"[{"name":"lookup"}]"#),
+            msg("user", "Check A"),
+            msg("reasoning", "look up"),
+            msg("tool_call", r#"{"name":"lookup","arguments":{"q":"A"}}"#),
+            msg("tool", r#"{"answer":42}"#),
+        ];
+        let prompt = assemble_chat_prompt_with_think("Help.", &messages, prefill);
+        assert_eq!(prompt, concat!(
+            "[SYSTEM_PROMPT]Help.[/SYSTEM_PROMPT]",
+            r#"[AVAILABLE_TOOLS][{"name":"lookup"}][/AVAILABLE_TOOLS]"#,
+            r#"[MODEL_SETTINGS]{"reasoning_effort":"max"}[/MODEL_SETTINGS]"#,
+            "[INST]Check A[/INST][THINK]look up[/THINK]",
+            r#"[TOOL_CALLS]lookup[ARGS]{"q":"A"}</s>[TOOL_RESULTS]{"answer":42}[/TOOL_RESULTS]"#,
+        ));
+        let echoed = [
+            messages[0].clone(), messages[1].clone(),
+            msg("assistant", r#"[THINK]look up[/THINK][TOOL_CALLS]lookup[ARGS]{"q":"A"}"#),
+            messages[4].clone(),
+        ];
+        assert_eq!(assemble_chat_prompt_with_think("Help.", &echoed, prefill), prompt);
+    }
+
     /// A stored assistant turn exactly as the game client sends it.
     ///
     /// `libs/asset/chat/src/qwen.rs` strips reasoning before storing a reply
@@ -2119,4 +2555,114 @@ pub struct SongTimingJson {
     pub version: u32,
     pub seconds: f64,
     pub sections: Vec<SongSectionJson>,
+}
+
+#[cfg(test)]
+mod reasoning_effort_tests {
+    use super::*;
+
+    #[test]
+    fn reasoning_effort_round_trips_strings_and_booleans_and_rejects_invalid() {
+        for (variant, slug) in [
+            (ReasoningEffort::Off, "off"),
+            (ReasoningEffort::Low, "low"),
+            (ReasoningEffort::High, "high"),
+            (ReasoningEffort::XHigh, "xhigh"),
+        ] {
+            assert_eq!(variant.as_str(), slug);
+            assert_eq!(ReasoningEffort::parse(slug), Some(variant));
+            let json = variant.serialize_json();
+            assert_eq!(json, format!("\"{slug}\""));
+            assert_eq!(ReasoningEffort::deserialize_json(&json).unwrap(), variant);
+        }
+
+        // Case-insensitive and alias forms.
+        assert_eq!(ReasoningEffort::deserialize_json("\"NONE\"").unwrap(), ReasoningEffort::Off);
+        assert_eq!(ReasoningEffort::deserialize_json("\"LOW\"").unwrap(), ReasoningEffort::Low);
+        assert_eq!(ReasoningEffort::deserialize_json("\"Extra-High\"").unwrap(), ReasoningEffort::XHigh);
+        assert_eq!(ReasoningEffort::deserialize_json("\"MAX\"").unwrap(), ReasoningEffort::XHigh);
+
+        // Legacy boolean forms deserialize cleanly.
+        assert_eq!(ReasoningEffort::deserialize_json("false").unwrap(), ReasoningEffort::Off);
+        assert_eq!(ReasoningEffort::deserialize_json("true").unwrap(), ReasoningEffort::High);
+
+        // Invalid values fail closed.
+        assert!(ReasoningEffort::deserialize_json("\"medium\"").is_err());
+        assert!(ReasoningEffort::deserialize_json("42").is_err());
+    }
+
+    #[test]
+    fn generate_and_room_requests_accept_boolean_thinking_and_reasoning_effort() {
+        let bool_off = deserialize_generate_request_lenient(
+            r#"{"model":"qwen4-35b-a3b-q8","thinking":false}"#,
+        )
+        .unwrap();
+        assert_eq!(bool_off.thinking, Some(false));
+        assert_eq!(bool_off.reasoning_effort, None);
+        assert_eq!(
+            effective_reasoning_effort(bool_off.thinking, bool_off.reasoning_effort),
+            Some(ReasoningEffort::Off)
+        );
+
+        let explicit = deserialize_generate_request_lenient(
+            r#"{"model":"qwen4-35b-a3b-q8","reasoning_effort":"xhigh","prefix_id":"repo-v1"}"#,
+        )
+        .unwrap();
+        assert_eq!(explicit.reasoning_effort, Some(ReasoningEffort::XHigh));
+        assert_eq!(explicit.prefix_id.as_deref(), Some("repo-v1"));
+
+        // String sent in legacy `thinking` field normalizes into `reasoning_effort`.
+        let str_thinking = deserialize_generate_request_lenient(
+            r#"{"model":"qwen4-35b-a3b-q8","thinking":"low"}"#,
+        )
+        .unwrap();
+        assert_eq!(str_thinking.thinking, None);
+        assert_eq!(str_thinking.reasoning_effort, Some(ReasoningEffort::Low));
+
+        // Explicit `reasoning_effort` wins over legacy `thinking`.
+        let both = deserialize_generate_request_lenient(
+            r#"{"model":"qwen4-35b-a3b-q8","thinking":false,"reasoning_effort":"high"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            effective_reasoning_effort(both.thinking, both.reasoning_effort),
+            Some(ReasoningEffort::High)
+        );
+
+        // Invalid string in legacy `thinking` still errors cleanly.
+        assert!(deserialize_generate_request_lenient(
+            r#"{"model":"qwen4-35b-a3b-q8","thinking":"bogus"}"#,
+        )
+        .is_err());
+
+        // ChatRoomRequest accepts the same combinations.
+        let room = deserialize_chat_room_request_lenient(
+            r#"{"model":"qwen4-35b-a3b-q8","thinking":"low"}"#,
+        )
+        .unwrap();
+        assert_eq!(room.reasoning_effort, Some(ReasoningEffort::Low));
+    }
+
+    #[test]
+    fn open_think_and_prefill_cover_qwen4_and_minimax_m3() {
+        assert!(model_uses_open_think("qwen4-35b-a3b-q8"));
+        assert!(model_uses_open_think("qwen4-35b-a3b-iq4xs"));
+        assert!(model_uses_open_think("minimax-m3-iq4xs"));
+        assert!(!model_uses_open_think("qwen3.5-9b"));
+
+        assert_eq!(
+            think_prefill_for_effort("qwen4-35b-a3b-q8", None, Some(ReasoningEffort::Off)),
+            CHAT_THINK_PREFILL_BRIEF_38
+        );
+        for effort in [ReasoningEffort::Low, ReasoningEffort::High, ReasoningEffort::XHigh] {
+            assert_eq!(
+                think_prefill_for_effort("qwen4-35b-a3b-q8", Some(false), Some(effort)),
+                CHAT_THINK_PREFILL_OPEN
+            );
+        }
+        assert_eq!(
+            think_prefill_for_effort("qwen4-35b-a3b-q8", Some(false), None),
+            CHAT_THINK_PREFILL_BRIEF_38
+        );
+    }
 }

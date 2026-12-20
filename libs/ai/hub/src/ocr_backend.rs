@@ -1333,7 +1333,7 @@ mod resident {
             stage: &dyn Fn(&str, f64),
         ) -> Result<Encoded, String> {
             let cancelled = || "cancelled".to_string();
-            if cancel.is_cancelled() {
+            if cancel.yield_if_preempted().is_err() {
                 return Err(cancelled());
             }
 
@@ -1364,7 +1364,7 @@ mod resident {
             let t_encode = Instant::now();
             let embeddings = tower.encode(&prepared).map_err(|e| format!("encode: {e:?}"))?;
             let encode_s = t_encode.elapsed().as_secs_f64();
-            if cancel.is_cancelled() {
+            if cancel.yield_if_preempted().is_err() {
                 return Err(cancelled());
             }
 
@@ -1407,7 +1407,7 @@ mod resident {
                 let stage = |name: &str, frac: f64| {
                     let _ = events.send(WorkerEvent::Stage(name.to_string(), frac));
                 };
-                if cancel.is_cancelled() {
+                if cancel.yield_if_preempted().is_err() {
                     return Err(cancelled());
                 }
 
@@ -1460,7 +1460,7 @@ mod resident {
                 };
                 let attempts = 1 + retries;
                 for attempt in 0..attempts {
-                    if cancel.is_cancelled() {
+                    if cancel.yield_if_preempted().is_err() {
                         return Err(cancelled());
                     }
                     page.attempts = attempt + 1;
@@ -1503,7 +1503,7 @@ mod resident {
                     let mut looped = false;
                     stage(&format!("decode 0/{max_new}"), 0.15);
                     while generated < max_new {
-                        if cancel.is_cancelled() {
+                        if cancel.yield_if_preempted().is_err() {
                             return Err(cancelled());
                         }
                         let token = {
@@ -1895,7 +1895,7 @@ mod resident {
             let mut finished = 0usize;
 
             loop {
-                if cancel.is_cancelled() {
+                if cancel.yield_if_preempted().is_err() {
                     return Err(cancelled());
                 }
 

@@ -26,6 +26,7 @@ pub(crate) mod chat_measure;
 
 use crate::backend::{CancelToken, ArtifactData, BackendCtx, ContentBackend, GenerateParams, ProgressSink};
 use crate::error::AssetAiError;
+use crate::protocol::ChatFormat;
 use makepad_micro_serde::*;
 use std::path::{Path, PathBuf};
 
@@ -113,11 +114,24 @@ fn fnv1a(bytes: &[u8]) -> u64 {
     hash
 }
 
+fn mistral_history(prompt: &str) -> Option<(&str, &str)> {
+    if !prompt.starts_with('[') {
+        return None;
+    }
+    let start = prompt.find("[/MODEL_SETTINGS][INST]")? + "[/MODEL_SETTINGS]".len();
+    Some(prompt.split_at(start))
+}
+
 /// The prompt through the end of its first `user` turn — the part every turn
 /// of one conversation repeats. Falls back to the whole prompt when the
 /// transcript has no complete user turn yet (single-shot expander jobs).
 #[cfg_attr(not(feature = "llm"), allow(dead_code))]
 fn conversation_opening(prompt_text: &str) -> &str {
+    if let Some((opening, history)) = mistral_history(prompt_text) {
+        if let Some(end) = history.find("[/INST]") {
+            return &prompt_text[..opening.len() + end + "[/INST]".len()];
+        }
+    }
     const USER_OPEN: &str = "<|im_start|>user\n";
     const TURN_END: &str = "<|im_end|>";
     let Some(user_at) = prompt_text.find(USER_OPEN) else {
@@ -486,23 +500,49 @@ pub fn system_prompt_for(target_domain: &str, prompts_dir: Option<&Path>) -> Str
 // Prompt assembly (pure, unit-tested)
 // ---------------------------------------------------------------------------
 
-/// Apply the optional Qwen thinking control before the generic request parser
-/// renders ChatML. The wire field is additive: absent and `true` leave every
-/// existing prompt byte unchanged, while `false` adds Qwen's `/no_think`
-/// convention to the system message.
+/// Apply model defaults before the generic request parser renders chat.
+/// Mistral carries effort in its settings. For Qwen, absent and
+/// `thinking: Some(true)` (without an explicit `reasoning_effort`) leave every
+/// existing prompt byte unchanged; `thinking: Some(false)` or
+/// `reasoning_effort: Some(Off)` adds Qwen's `/no_think` convention, while
+/// `Low`/`High`/`XHigh` append the corresponding reasoning-effort instruction.
 pub(crate) fn apply_chat_thinking_control(
     request: &mut crate::protocol::GenerateRequestJson,
 ) {
-    if request.thinking != Some(false)
-        || !(request.domain.as_deref() == Some("chat")
-            || request
-                .chat_messages
-                .as_ref()
-                .is_some_and(|messages| !messages.is_empty()))
+    if ChatFormat::for_model(&request.model) == ChatFormat::MistralV15 {
+        request.temperature.get_or_insert(1.0);
+        return;
+    }
+    if !(request.domain.as_deref() == Some("chat")
+        || request
+            .chat_messages
+            .as_ref()
+            .is_some_and(|messages| !messages.is_empty()))
     {
         return;
     }
-    disable_thinking(&mut request.chat_system);
+    apply_reasoning_control(
+        &mut request.chat_system,
+        request.thinking,
+        request.reasoning_effort,
+    );
+}
+
+pub(crate) fn apply_reasoning_control(
+    system: &mut Option<String>,
+    thinking: Option<bool>,
+    reasoning_effort: Option<crate::protocol::ReasoningEffort>,
+) {
+    match reasoning_effort {
+        Some(crate::protocol::ReasoningEffort::Off) => disable_thinking(system),
+        Some(effort) => {
+            if let Some(line) = effort.system_instruction() {
+                append_system_line(system, line);
+            }
+        }
+        None if thinking == Some(false) => disable_thinking(system),
+        None => {}
+    }
 }
 
 fn disable_thinking(system: &mut Option<String>) {
@@ -514,6 +554,17 @@ fn disable_thinking(system: &mut Option<String>) {
         system.push('\n');
     }
     system.push_str("/no_think");
+}
+
+fn append_system_line(system: &mut Option<String>, line: &str) {
+    let system = system.get_or_insert_with(String::new);
+    if system.contains(line) {
+        return;
+    }
+    if !system.is_empty() && !system.ends_with('\n') {
+        system.push('\n');
+    }
+    system.push_str(line);
 }
 
 pub(crate) use crate::protocol::requested_tokens;
@@ -715,8 +766,13 @@ pub fn build_prompt_with_think(
 /// block (the prefill disables it, but be tolerant), surrounding quotes, and
 /// whitespace.
 pub fn clean_expansion(text: &str) -> String {
-    let after_think = text.split("</think>").last().unwrap_or(text).trim();
-    if text.contains("</think>") && !after_think.is_empty() {
+    clean_expansion_for(ChatFormat::ChatMl, text)
+}
+
+fn clean_expansion_for(format: ChatFormat, text: &str) -> String {
+    let (_, close) = format.think_tags();
+    let after_think = text.rsplit(close).next().unwrap_or(text).trim();
+    if text.contains(close) && !after_think.is_empty() {
         return strip_wrapping_quotes(after_think);
     }
     // Qwen3.8 often spends the whole decode inside <think> and drafts the
@@ -915,11 +971,12 @@ impl ContentBackend for LlmBackend {
                 }
                 if worker.is_none() {
                     let generation = crate::llm_context::generation();
-                    let load_cfg = llama_worker::LoadPlanConfig::snapshot();
-                    let kv_wanted = load_cfg.kv;
-                    let lanes = load_cfg.lanes;
                     let model = makepad_ai_llm::LlamaModel::load(&gguf)
                         .map_err(|e| AssetAiError::Backend(format!("load llm header: {e}")))?;
+                    let load_cfg = llama_worker::LoadPlanConfig::snapshot()
+                        .for_format(ChatFormat::for_architecture(&model.architecture));
+                    let kv_wanted = load_cfg.kv;
+                    let lanes = load_cfg.lanes;
                     let plan = model.plan_session_memory(load_cfg.session)
                         .map_err(|e| AssetAiError::Backend(format!("plan llm memory: {e}")))?;
                     let cold = LlmMemory::from_plan(self.model_id.clone(), kv_wanted.slug().into(), &plan);
@@ -1028,8 +1085,14 @@ impl ContentBackend for LlmBackend {
         let model_id = self.model_id.clone();
         let prompts_dir = self.prompts_dir.clone();
         let generator = &mut self.generator;
+        let format = match generator {
+            #[cfg(feature = "llm")]
+            Generator::Llama(Some(worker)) => worker.format,
+            _ => ChatFormat::for_model(&model_id),
+        };
         llm_generate_streamed(
             &model_id,
+            format,
             prompts_dir.as_deref(),
             &mut |job, cancel, on_token, on_stage, on_text| {
                 expand_with(generator, job, cancel, on_token, on_stage, on_text)
@@ -1091,6 +1154,7 @@ impl crate::backend::ConcurrentBackend for LlmConcurrent {
         let serving = std::cell::RefCell::new(serving);
         llm_generate_streamed(
             &self.model_id,
+            self.worker.format,
             self.prompts_dir.as_deref(),
             &mut |job, cancel, on_token, on_stage, on_text| {
                 expand_through(
@@ -1123,6 +1187,7 @@ impl crate::backend::ConcurrentBackend for LlmConcurrent {
 #[allow(clippy::too_many_arguments)]
 fn llm_generate_streamed(
     model_id: &str,
+    format: ChatFormat,
     prompts_dir: Option<&Path>,
     expand: &mut dyn FnMut(
         &ExpandJob,
@@ -1155,7 +1220,16 @@ fn llm_generate_streamed(
                 "identity_anchor must occur in the terse prompt".to_string(),
             ));
         }
-        let prompt_text = if is_chat {
+        let prompt_text = if is_chat && !params.chat_messages.is_empty()
+            && ChatFormat::for_model(&params.model) != format
+        {
+            // A custom registry alias can hide the architecture at admission.
+            crate::protocol::assemble_chat_prompt_with_think(
+                &params.chat_system,
+                &params.chat_messages,
+                format.generation_control(model_id, params.reasoning_effort),
+            )
+        } else if is_chat {
             params.prompt.clone()
         } else {
             let system = format!(
@@ -1185,7 +1259,10 @@ fn llm_generate_streamed(
                     role: "user".to_string(),
                     text: user,
                 }],
-                crate::protocol::think_prefill_for_expand(model_id),
+                match format {
+                    ChatFormat::MistralV15 => format.generation_control(model_id, Some(crate::protocol::ReasoningEffort::Low)),
+                    ChatFormat::ChatMl => crate::protocol::think_prefill_for_expand(model_id),
+                },
             )
         };
 
@@ -1257,15 +1334,18 @@ fn llm_generate_streamed(
             // one partial_text slot.
             let mut on_text_variant = |text: &str| {
                 if variants == 1 {
-                    on_text(text);
+                    on_text(text.strip_suffix(format.stop_marker()).unwrap_or(text));
                 }
             };
-            let raw =
+            let mut raw =
                 expand(&job, cancel, &mut on_token, &mut on_stage, &mut on_text_variant)?;
+            if raw.ends_with(format.stop_marker()) {
+                raw.truncate(raw.len() - format.stop_marker().len());
+            }
             let text = if is_chat {
                 raw
             } else {
-                clean_expansion(&raw)
+                clean_expansion_for(format, &raw)
             };
             if text.is_empty() {
                 return Err(AssetAiError::Backend(format!(
@@ -1324,8 +1404,9 @@ fn context_override(runtime: Option<u32>, configured: Option<&str>) -> Option<u3
 #[cfg(feature = "llm")]
 pub(crate) fn current_fit_window(model_id: &str) -> Option<u32> {
     let explicit = explicit_context_override();
+    let load = llama_worker::LoadPlanConfig::snapshot().for_format(ChatFormat::for_model(model_id));
     let Some(memory) = crate::gpu_yield::llm_memory_for(
-        model_id, crate::llm_context::kv_wanted().slug(), configured_lane_count() as u32,
+        model_id, load.kv.slug(), load.lanes,
     ) else { return explicit };
     let gpu = crate::gpu::query_gpu();
     crate::gpu_yield::fit_context_detailed(&memory, gpu.vram_free_mb,
@@ -1340,7 +1421,7 @@ pub(crate) fn current_fit_window(model_id: &str) -> Option<u32> {
 #[cfg_attr(not(feature = "llm"), allow(dead_code))]
 pub(crate) const DECODE_HEADROOM: usize = DECODE_RESERVE;
 
-/// Drop the oldest non-system turn from a rendered ChatML prompt.
+/// Drop the oldest non-system turn from a rendered chat prompt.
 ///
 /// Returns `None` when there is nothing left to drop — the system block and
 /// the trailing assistant opener are never candidates. The taught context IS
@@ -1353,6 +1434,11 @@ pub(crate) const DECODE_HEADROOM: usize = DECODE_RESERVE;
 /// found by their delimiters and the opener is whatever follows the last one.
 #[cfg_attr(not(feature = "llm"), allow(dead_code))]
 pub(crate) fn drop_oldest_turn(prompt: &str) -> Option<String> {
+    if let Some((header, history)) = mistral_history(prompt) {
+        // Drop a complete exchange, including any tool calls and results.
+        let next = history.find("</s>[INST]")? + "</s>".len();
+        return Some([header, &history[next..]].concat());
+    }
     const START: &str = "<|im_start|>";
     const END: &str = "<|im_end|>\n";
     // The system block is the first, and it stays.
@@ -1743,6 +1829,7 @@ mod stall_tests {
 #[cfg(feature = "llm")]
 pub(crate) mod llama_worker {
     use super::{DecodeStop, ExpandJob, ReplyBudget, TOO_LONG, finish_reply, overflow_message, plan_reply_budget};
+    use crate::protocol::ChatFormat;
     use super::chat_measure::resident::{self, Geometry};
     use std::sync::Arc;
     use crate::backend::CancelToken;
@@ -1751,6 +1838,78 @@ pub(crate) mod llama_worker {
     };
     use std::path::PathBuf;
     use std::sync::mpsc;
+
+    fn sampling(
+        format: ChatFormat,
+        job: &ExpandJob,
+        (presence_penalty, frequency_penalty, penalty_last_n): (f32, f32, usize),
+    ) -> LlamaSamplingParams {
+        LlamaSamplingParams {
+            temperature: job.temperature.max(0.0),
+            // The session applies NemoChonk's relative probability floor.
+            top_p: match format {
+                ChatFormat::ChatMl => 0.95,
+                ChatFormat::MistralV15 => 1.0,
+            },
+            top_k: 0,
+            seed: job.seed,
+            presence_penalty,
+            frequency_penalty,
+            penalty_last_n,
+        }
+    }
+
+    /// Count new pieces as they arrive, including the final chunk. Control
+    /// tags are ASCII, and may span several pieces in older vocabularies.
+    struct ThinkCounter {
+        tags: (&'static str, &'static str),
+        inside: bool,
+        matched: usize,
+        start: usize,
+        total: usize,
+        think: usize,
+    }
+
+    impl ThinkCounter {
+        fn new(format: ChatFormat, prompt: &str) -> Self {
+            let tags = format.think_tags();
+            let inside = prompt.trim_end().ends_with(tags.0);
+            Self { tags, inside, matched: 0, start: 0, total: 0, think: 0 }
+        }
+
+        fn observe(&mut self, piece: &str) {
+            let mut counted = self.inside;
+            for byte in piece.bytes() {
+                let tag = if self.inside { self.tags.1 } else { self.tags.0 }.as_bytes();
+                if byte != tag[self.matched] {
+                    self.matched = 0;
+                }
+                if byte == tag[self.matched] {
+                    if self.matched == 0 {
+                        self.start = self.total + usize::from(counted);
+                    }
+                    self.matched += 1;
+                    if self.matched == tag.len() {
+                        self.inside = !self.inside;
+                        if self.inside {
+                            self.think += self.total.saturating_sub(self.start);
+                            counted = true;
+                        }
+                        self.matched = 0;
+                    }
+                }
+            }
+            self.think += counted as usize;
+            self.total += 1;
+        }
+
+        fn update(&self) -> crate::backend::ServingUpdate {
+            crate::backend::ServingUpdate::Think {
+                think: self.think,
+                visible: (!self.inside).then_some(self.total - self.think),
+            }
+        }
+    }
 
     /// Batched prefill: measured 350-600 tok/s vs ~28 tok/s at batch 1 on
     /// the 9B (see libs/converse qwen_filter.rs).
@@ -1824,6 +1983,15 @@ pub(crate) mod llama_worker {
             )
         }
 
+        pub(super) fn for_format(self, format: ChatFormat) -> Self {
+            match format {
+                ChatFormat::ChatMl => self,
+                ChatFormat::MistralV15 => Self::new(
+                    crate::llm_context::KvPrecision::F16, self.lanes, self.session.prefill_batch_size,
+                ),
+            }
+        }
+
         pub(crate) fn for_context(self, max_context: u32) -> LlamaSessionConfig {
             LlamaSessionConfig { max_context: Some(max_context), ..self.session }
         }
@@ -1889,6 +2057,9 @@ pub(crate) mod llama_worker {
         let single = LoadPlanConfig::new(KvPrecision::Q8, 0, 512);
         assert_eq!(single.lanes, 1);
         assert_eq!(single.session.max_sequences, 1);
+        let nemo = single.for_format(ChatFormat::MistralV15);
+        assert_eq!(nemo.kv, KvPrecision::F16);
+        assert_eq!(nemo.session.attention_k_type, TensorType::F16);
     }
 
     /// Say ONCE why a long conversation keeps prefilling cold.
@@ -1966,19 +2137,10 @@ pub(crate) mod llama_worker {
             /// scheduler's verdict, not a guess — this is what tells a client
             /// its conversation stayed warm.
             warm: Option<(usize, bool)>,
-            /// Tokens generated before `</think>` closed, i.e. tokens the user
-            /// never sees.
-            ///
-            /// Counted because it is the difference between the rate the box
-            /// achieves and the rate a person perceives, and nothing upstream
-            /// can tell them apart: a turn that decodes at 96 tok/s of which
-            /// two thirds are reasoning reads as ~30 tok/s from the client's
-            /// seat, with a wait before ANY text appears. Without this number
-            /// that looks exactly like a slow box.
-            think_tokens: Option<usize>,
+            counter: ThinkCounter,
         }
 
-
+        let format = ChatFormat::for_architecture(&session.model().architecture);
         let lanes = config.max_sequences.max(1) as usize;
         let table = match session.new_slot_table() {
             Ok(table) => table,
@@ -2005,7 +2167,7 @@ pub(crate) mod llama_worker {
         // Read once for the life of the worker, so every turn on this box
         // samples the same way and a mid-session env change cannot make two
         // conversations disagree about what the model is.
-        let (presence_penalty, frequency_penalty, penalty_last_n) = super::sampling_penalties();
+        let penalties = super::sampling_penalties();
         // Per-slot ingest position at the last boundary. The one signal that
         // separates a prefill that is working from one that has stopped, and
         // the scheduler emits no event for it.
@@ -2193,15 +2355,7 @@ pub(crate) mod llama_worker {
                     // lane can be resumed, and it is the only thing that knows.
                     reset_first: false,
                     max_new: reply_budget.max_new,
-                    sampling: LlamaSamplingParams {
-                        temperature: job.temperature.max(0.0),
-                        top_p: 0.95,
-                        top_k: 0,
-                        seed: job.seed,
-                        presence_penalty,
-                        frequency_penalty,
-                        penalty_last_n,
-                    },
+                    sampling: sampling(format, &job, penalties),
                 };
                 exec.scheduler().submit(request);
                 jobs.insert(
@@ -2218,20 +2372,17 @@ pub(crate) mod llama_worker {
                         ingested: 0,
                         stage: String::new(),
                         warm: None,
-                        think_tokens: None,
-                        // Only a turn that went in ALONE can leave the
-                        // session's own state describing it. One that joined a
-                        // batch decodes through a slot and leaves that state
-                        // where it was, so it must not claim it.
+                        counter: ThinkCounter::new(format, &prompt_text),
                     },
                 );
                 }
             }
 
-            // Cancellations are honoured at the boundary, never mid-step.
+            // One scheduler step is one prefill chunk or a decode batch.
+            // Keep every lane's KV and sampling state intact across a pause.
             let cancelled: Vec<u64> = jobs
                 .iter()
-                .filter(|(_, lane)| lane.cancel.is_cancelled())
+                .filter(|(_, lane)| lane.cancel.yield_if_preempted().is_err())
                 .map(|(id, _)| *id)
                 .collect();
             for id in cancelled {
@@ -2244,7 +2395,7 @@ pub(crate) mod llama_worker {
                 .map(|index| exec.scheduler().is_lane_claimed(index))
                 .collect();
 
-            let events = match exec.step() {
+            let events = match exec.step_with_model_sampling() {
                 Ok(events) => events,
                 Err(err) => {
                     // A step failure is not one job's problem: the batch is
@@ -2325,7 +2476,7 @@ pub(crate) mod llama_worker {
                         // holds, and the divergence sits at the last token of
                         // the previous prompt — which is why the whole
                         // conversation is re-ingested rather than a tail of it.
-                        if !resumed && ingested > 1024 {
+                        if format == ChatFormat::ChatMl && !resumed && ingested > 1024 {
                             warn_open_think_is_never_warm();
                         }
                         if let Some(lane) = jobs.get_mut(&job) {
@@ -2344,6 +2495,7 @@ pub(crate) mod llama_worker {
                     }
                     LaneEvent::Token { job, token, produced } => {
                         let Some(lane) = jobs.get_mut(&job) else { continue };
+                        lane.counter.observe(exec.session().vocab().piece(token).unwrap_or_default());
                         lane.token_ids.push(token);
                         let _ =
                             lane.events
@@ -2373,13 +2525,7 @@ pub(crate) mod llama_worker {
                         // channel order is what makes this arrive at all.
                         {
                             let total = lane.token_ids.len();
-                            let think = lane.think_tokens.unwrap_or(0);
-                            let _ = lane.events.send(WorkerEvent::Serving(
-                                crate::backend::ServingUpdate::Think {
-                                    think,
-                                    visible: Some(total.saturating_sub(think)),
-                                },
-                            ));
+                            let _ = lane.events.send(WorkerEvent::Serving(lane.counter.update()));
                             let _ = lane.events.send(WorkerEvent::Serving(
                                 crate::backend::ServingUpdate::Decode { generated: total },
                             ));
@@ -2406,10 +2552,11 @@ pub(crate) mod llama_worker {
                                  as an empty expansion.",
                                 crate::protocol::chat_think_mode(),
                             );
-                        } else if let Some(think) = lane.think_tokens {
+                        } else if lane.counter.think > 0 {
+                            let think = lane.counter.think;
                             eprintln!(
                                 "[llm-worker] turn {job}: {total} tokens generated, {think} of \
-                                 them inside <think> ({:.0}% never shown to the user), \
+                                 them inside a reasoning block ({:.0}% never shown to the user), \
                                  {} visible",
                                 think as f64 / total.max(1) as f64 * 100.0,
                                 total.saturating_sub(think),
@@ -2463,32 +2610,7 @@ pub(crate) mod llama_worker {
                 let Ok(decoded) = exec.session().vocab().decode_tokens(&lane.token_ids) else {
                     continue;
                 };
-                if lane.think_tokens.is_none() && decoded.contains("</think>") {
-                    lane.think_tokens = Some(lane.token_ids.len());
-                }
-                // Reported every step, open block or not: a client showing
-                // "thinking, N" needs N to move, and it needs to learn the
-                // moment it stops.
-                // A reply with NO think block at all is all visible. Reporting
-                // the total as `think` with no `visible` would tell a client
-                // the user saw none of it, and it would show "thinking" for a
-                // turn that was answering the whole time.
-                let opened = decoded.contains("<think>");
-                let update = match (opened, lane.think_tokens) {
-                    (_, Some(think)) => crate::backend::ServingUpdate::Think {
-                        think,
-                        visible: Some(lane.token_ids.len().saturating_sub(think)),
-                    },
-                    (true, None) => crate::backend::ServingUpdate::Think {
-                        think: lane.token_ids.len(),
-                        visible: None,
-                    },
-                    (false, None) => crate::backend::ServingUpdate::Think {
-                        think: 0,
-                        visible: Some(lane.token_ids.len()),
-                    },
-                };
-                let _ = lane.events.send(WorkerEvent::Serving(update));
+                let _ = lane.events.send(WorkerEvent::Serving(lane.counter.update()));
                 // The generated count as a COUNT. It used to reach a client
                 // only through the `decode k/n` progress label, so any poll
                 // that landed while the label said something else handed the
@@ -2617,6 +2739,7 @@ pub(crate) mod llama_worker {
     /// That is what lets several turns be in flight at once.
     #[derive(Clone)]
     pub struct LlamaWorker {
+        pub(super) format: ChatFormat,
         tx: mpsc::Sender<WorkerMsg>,
         gone: std::sync::Arc<std::sync::Mutex<Option<mpsc::Receiver<()>>>>,
         memory: Option<makepad_ai_llm::SessionMemory>,
@@ -2632,6 +2755,7 @@ pub(crate) mod llama_worker {
             progress: crate::backend::ProgressSink,
         ) -> Result<Self, String> {
             use std::time::{Duration, Instant};
+            let format = ChatFormat::for_architecture(&model.architecture);
             enum BootEvt {
                 Progress(String, f64),
                 Ready(Result<(Option<makepad_ai_llm::SessionMemory>, u32), String>),
@@ -2769,7 +2893,7 @@ pub(crate) mod llama_worker {
                     }
                 }
             };
-            Ok(Self { tx, gone: std::sync::Arc::new(std::sync::Mutex::new(Some(gone_rx))), memory, max_context })
+            Ok(Self { format, tx, gone: std::sync::Arc::new(std::sync::Mutex::new(Some(gone_rx))), memory, max_context })
         }
 
         pub fn max_context(&self) -> u32 {
@@ -3203,6 +3327,7 @@ pub(crate) mod llama_worker {
     fn append_prompt(
         session: &mut LlamaSession,
         segs: &[PromptSeg],
+        cancel: &CancelToken,
         progress: &mut dyn FnMut(usize, usize),
     ) -> Result<(), String> {
         let total = prompt_len(segs);
@@ -3210,12 +3335,20 @@ pub(crate) mod llama_worker {
         for seg in segs {
             match seg {
                 PromptSeg::Tokens(tokens) => {
-                    session
-                        .append_tokens_with_progress(tokens, &mut |d, _| progress(done + d, total))
-                        .map_err(|e| format!("{e:?}"))?;
-                    done += tokens.len();
+                    // The session's progress callback cannot return an error.
+                    // Submit its normal batch size so a paused cancellation
+                    // can stop before the next chunk enters the session.
+                    let batch = session.config().prefill_batch_size.max(1);
+                    progress(done, total);
+                    for chunk in tokens.chunks(batch) {
+                        cancel.yield_if_preempted().map_err(|e| e.to_string())?;
+                        session.append_tokens(chunk).map_err(|e| format!("{e:?}"))?;
+                        done += chunk.len();
+                        progress(done, total);
+                    }
                 }
                 PromptSeg::Image(image) => {
+                    cancel.yield_if_preempted().map_err(|e| e.to_string())?;
                     session
                         .append_image_embeddings(&image.embeddings, image.tokens_w, image.tokens_h)
                         .map_err(|e| format!("picture: {e:?}"))?;
@@ -3233,6 +3366,39 @@ pub(crate) mod llama_worker {
     #[cfg(test)]
     mod overflow_tests {
         use super::*;
+
+        #[test]
+        fn nemochonk_uses_mistral_sampling_and_think_counts_across_chunk_edges() {
+            use crate::backend::ServingUpdate;
+            use makepad_ai_llm::LlamaArchitecture;
+            let format = ChatFormat::for_architecture(&LlamaArchitecture::NemoChonk);
+            assert_eq!(format, ChatFormat::MistralV15);
+            let job = ExpandJob {
+                prompt_text: "[INST]Question[/INST]".into(), tail_text: "Question".into(),
+                max_tokens: 32, temperature: 1.0, seed: 1, kind: "chat".into(),
+                session: String::new(), images: Vec::new(),
+            };
+            assert_eq!(sampling(format, &job, (0.0, 0.0, 0)).top_p, 1.0);
+            let mut counter = ThinkCounter::new(format, &job.prompt_text);
+            for piece in ["[THINK]", "think", "[/TH"] {
+                counter.observe(piece);
+            }
+            assert!(matches!(counter.update(), ServingUpdate::Think { think: 3, visible: None }));
+            for piece in ["INK]", "answer", "here"] {
+                counter.observe(piece);
+            }
+            assert!(matches!(counter.update(), ServingUpdate::Think { think: 4, visible: Some(2) }));
+            for arch in [LlamaArchitecture::Qwen4, LlamaArchitecture::DeepSeekV41, LlamaArchitecture::MiniMaxM3] {
+                let format = ChatFormat::for_architecture(&arch);
+                assert_eq!(format, ChatFormat::ChatMl);
+                assert_eq!(sampling(format, &job, (0.0, 0.0, 0)).top_p, 0.95);
+                let mut counter = ThinkCounter::new(format, "<think>\n");
+                for piece in ["a", "b", "</think>", "c"] {
+                    counter.observe(piece);
+                }
+                assert!(matches!(counter.update(), ServingUpdate::Think { think: 3, visible: Some(1) }));
+            }
+        }
 
         #[test]
         fn picture_headers_count_the_tower_grid_before_encoding() {
@@ -3478,6 +3644,7 @@ pub(crate) mod llama_worker {
             let worker = std::thread::spawn(move || {
                 llm_generate_streamed(
                     model,
+                    crate::protocol::ChatFormat::ChatMl,
                     None,
                     &mut |job, _, _, _, _| {
                         entered.send(()).unwrap();
@@ -3713,10 +3880,10 @@ pub(crate) mod llama_worker {
                 Some(delta) => match prepare_prompt(session, vision, delta, false, job, events, session.remaining_context(), room) {
                     Ok(extra) => {
                         prefilled = prompt_len(&extra);
-                        append_prompt(session, &extra, &mut |done, total| {
+                        append_prompt(session, &extra, cancel, &mut |done, total| {
                             let _ = events.send(WorkerEvent::Stage(format!("kv reuse {done}/{total} tok")));
                         })
-                        .map_err(|e| format!("prefill-continue: {e}"))?;
+                        .map_err(|e| if cancel.is_cancelled() { cancelled() } else { format!("prefill-continue: {e}") })?;
                     }
                     Err(e) if e.starts_with(TOO_LONG) => {
                         // A cold prefill may still fit. Keep the resident prefix until we know.
@@ -3740,11 +3907,11 @@ pub(crate) mod llama_worker {
             } else {
                 ""
             };
-            append_prompt(session, &pieces, &mut |done, total| {
+            append_prompt(session, &pieces, cancel, &mut |done, total| {
                 let _ = events
                     .send(WorkerEvent::Stage(format!("prefill {done}/{total} tok{why}")));
             })
-            .map_err(|e| format!("prefill: {e}"))?;
+            .map_err(|e| if cancel.is_cancelled() { cancelled() } else { format!("prefill: {e}") })?;
         }
         prefix.record(outcome, &owner, prefilled, started.elapsed());
         if outcome == PrefixOutcome::Interleaved {
@@ -3779,16 +3946,10 @@ pub(crate) mod llama_worker {
         // The SAME penalties the lane worker applies. A box whose answers
         // depend on whether it happened to be configured for lanes is a
         // difference nobody can reproduce from the outside.
-        let (presence_penalty, frequency_penalty, penalty_last_n) = super::sampling_penalties();
-        let sampling = LlamaSamplingParams {
-            temperature: job.temperature.max(0.0),
-            top_p: 0.95,
-            top_k: 0,
-            seed: job.seed,
-            presence_penalty,
-            frequency_penalty,
-            penalty_last_n,
-        };
+        let penalties = super::sampling_penalties();
+        let format = ChatFormat::for_architecture(&session.model().architecture);
+        let sampling = sampling(format, job, penalties);
+        let mut counter = ThinkCounter::new(format, &job.prompt_text);
         const CHUNK: usize = 24;
         // ONE RNG stream for the whole reply. `continue_sampled` seeds from
         // `params.seed` per call, so the chunk loop below used to restart the
@@ -3802,9 +3963,7 @@ pub(crate) mod llama_worker {
         let mut token_ids: Vec<i32> = Vec::new();
         let mut streamed = String::new();
         loop {
-            if cancel.is_cancelled() {
-                return Err(cancelled());
-            }
+            cancel.yield_if_preempted().map_err(|_| cancelled())?;
             let want = (max - token_ids.len()).min(CHUNK);
             if want == 0 {
                 break;
@@ -3815,6 +3974,10 @@ pub(crate) mod llama_worker {
                     prefix.invalidate();
                     format!("decode: {e:?}")
                 })?;
+            for &token in &generated.token_ids {
+                counter.observe(session.vocab().piece(token).unwrap_or_default());
+            }
+            let _ = events.send(WorkerEvent::Serving(counter.update()));
             token_ids.extend_from_slice(&generated.token_ids);
             let _ = events.send(WorkerEvent::Token(token_ids.len() as u32, max as u32));
             // The same count as a serving FACT, not only as a progress label
@@ -4047,6 +4210,39 @@ mod tests {
     }
 
     #[test]
+    fn nemochonk_admission_measurement_and_generation_share_a_template() {
+        let body = r#"{"model":"nemochonk-nano-mxfp4","chat_system":"Help.","reasoning_effort":"max",
+            "chat_messages":[{"role":"user","text":"One?"}]}"#;
+        let mut request = crate::protocol::deserialize_generate_request_lenient(body).unwrap();
+        apply_chat_thinking_control(&mut request);
+        let params = GenerateParams::from_request(&request).unwrap();
+        assert_eq!(params.temperature, 1.0);
+        assert_eq!(params.prompt, r#"[SYSTEM_PROMPT]Help.[/SYSTEM_PROMPT][MODEL_SETTINGS]{"reasoning_effort":"max"}[/MODEL_SETTINGS][INST]One?[/INST]"#);
+        #[cfg(feature = "llm")]
+        {
+            let mut room = crate::protocol::deserialize_chat_room_request_lenient(body).unwrap();
+            let measured = chat_measure::resident::render_request(&mut room, |_| {});
+            assert_eq!(measured, params.prompt);
+        }
+        request.temperature = Some(0.0);
+        apply_chat_thinking_control(&mut request);
+        assert_eq!(GenerateParams::from_request(&request).unwrap().temperature, 0.0);
+
+        let mut backend = LlmBackend::with_stub(&params.model, Box::new(|job| {
+            assert_eq!(job.temperature, 1.0);
+            assert!(job.prompt_text.ends_with("[INST]One?[/INST]"));
+            Ok("[THINK]count[/THINK]1</s>".into())
+        }));
+        let artifacts = backend.generate(&params, &mut |_, _| {}, &CancelToken::new()).unwrap();
+        assert_eq!(artifacts[0].bytes, b"[THINK]count[/THINK]1");
+        let next = format!("{}[THINK]count[/THINK]1</s>[INST]Two?[/INST]", params.prompt);
+        assert_eq!(conversation_opening(&next), params.prompt);
+        assert_eq!(drop_oldest_turn(&next), Some(params.prompt.replace("One?", "Two?")));
+        assert_eq!(drop_oldest_turn(&params.prompt), None);
+        assert_eq!(clean_expansion_for(ChatFormat::MistralV15, "[THINK]count[/THINK]1"), "1");
+    }
+
+    #[test]
     fn system_prompts_pick_domain() {
         assert!(default_system_prompt("image").contains("Flux"));
         assert!(default_system_prompt("video").contains("shot"));
@@ -4198,6 +4394,72 @@ mod tests {
         request.model = "qwen3.5-9b".to_string();
         request.thinking = Some(false);
         assert!(GenerateParams::from_request(&request).unwrap().prompt.ends_with("<think>\n\n</think>\n\n"));
+    }
+
+    #[test]
+    fn reasoning_effort_controls_qwen4_system_prompt_and_prefill_with_backwards_compat() {
+        use crate::protocol::{
+            ChatMessageJson, ChatRoomRequest, ChatRoomRow, GenerateRequestJson, ReasoningEffort,
+            QWEN38_LOW_EFFORT, QWEN4_HIGH_EFFORT, QWEN4_XHIGH_EFFORT,
+        };
+
+        let base = GenerateRequestJson {
+            model: "qwen4-35b-a3b-q8".to_string(),
+            domain: Some("chat".to_string()),
+            chat_system: Some("You are a concise Rust engineer.".to_string()),
+            chat_messages: Some(vec![ChatMessageJson {
+                images: None,
+                role: "user".to_string(),
+                text: "Explain borrowing.".to_string(),
+            }]),
+            ..GenerateRequestJson::default()
+        };
+
+        // Off closes the think block and adds /no_think.
+        let mut off = base.clone();
+        off.reasoning_effort = Some(ReasoningEffort::Off);
+        apply_chat_thinking_control(&mut off);
+        let off_prompt = GenerateParams::from_request(&off).unwrap().prompt;
+        assert!(off_prompt.contains("/no_think<|im_end|>"), "{off_prompt:?}");
+        assert!(off_prompt.ends_with("</think>\n\n"), "{off_prompt:?}");
+
+        // Low, High, and XHigh open <think>\n and inject their exact effort line idempotently.
+        for (effort, line) in [
+            (ReasoningEffort::Low, QWEN38_LOW_EFFORT),
+            (ReasoningEffort::High, QWEN4_HIGH_EFFORT),
+            (ReasoningEffort::XHigh, QWEN4_XHIGH_EFFORT),
+        ] {
+            let mut req = base.clone();
+            req.thinking = Some(false); // overridden by explicit reasoning_effort
+            req.reasoning_effort = Some(effort);
+            apply_chat_thinking_control(&mut req);
+            apply_chat_thinking_control(&mut req); // idempotent
+            let params = GenerateParams::from_request(&req).unwrap();
+            assert_eq!(params.reasoning_effort, Some(effort));
+            assert_eq!(params.prompt.matches(line).count(), 1, "{effort:?}: {:?}", params.prompt);
+            assert!(params.prompt.ends_with("<|im_start|>assistant\n<think>\n"), "{effort:?}");
+            assert!(!params.prompt.contains("/no_think"), "{effort:?}");
+
+            // Chat room measurement renders the exact same bytes when `llm` feature is active.
+            #[cfg(feature = "llm")]
+            {
+                let mut room = ChatRoomRequest {
+                    model: base.model.clone(),
+                    chat_system: base.chat_system.clone(),
+                    chat_messages: Some(vec![ChatRoomRow {
+                        role: "user".into(),
+                        text: "Explain borrowing.".into(),
+                        images: None,
+                    }]),
+                    thinking: Some(false),
+                    reasoning_effort: Some(effort),
+                    max_tokens: None,
+                    prompt: None,
+                };
+                let measured = crate::llm_backend::chat_measure::resident::render_request(&mut room, |_| {});
+                assert_eq!(measured, params.prompt, "room measure must match generate prompt for {effort:?}");
+            }
+        }
     }
 
     #[test]

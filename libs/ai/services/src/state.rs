@@ -48,6 +48,8 @@ pub enum ProviderChoice {
 /// The id a hub serves its own Claude Code under (the hub's
 /// `claude_cli::MODEL_ID`): a cloud model, whichever hub relays it.
 pub const HUB_CLAUDE_MODEL: &str = "claude-cli";
+/// The hub model id for its Codex account.
+pub const HUB_CODEX_MODEL: &str = "codex-cli";
 
 /// A `Hub` model id that is the hub's Claude: `claude-cli` (`Some(None)`, the default Claude
 /// model) or `claude-cli:<id>` (`Some(Some(id))`, that Claude model, as the CLI rows name theirs).
@@ -93,7 +95,7 @@ impl ProviderChoice {
     pub fn is_cloud(&self) -> bool {
         match self {
             ProviderChoice::Local => false,
-            ProviderChoice::Hub(model) => hub_claude_pick(model).is_some(),
+            ProviderChoice::Hub(model) => model == HUB_CODEX_MODEL || hub_claude_pick(model).is_some(),
             ProviderChoice::Cloud(slug) => slug != "none",
         }
     }
@@ -437,6 +439,7 @@ mod tests {
         assert_eq!(ProviderChoice::from_slug("hub:"), ProviderChoice::Local);
         assert!(ProviderChoice::Hub("claude-cli".into()).is_cloud() && ProviderChoice::Hub("claude-cli".into()).is_hub());
         assert!(!ProviderChoice::Hub("qwen3.5-4b".into()).is_cloud());
+        assert!(ProviderChoice::Hub("codex-cli".into()).is_cloud());
         // The hub's Claude with its model picked, as the CLI rows name theirs: still a cloud model.
         let fable = ProviderChoice::from_slug("hub:claude-cli:claude-fable-5-2");
         assert_eq!(fable, ProviderChoice::Hub("claude-cli:claude-fable-5-2".into()));

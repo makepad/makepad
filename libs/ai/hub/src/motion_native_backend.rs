@@ -1378,7 +1378,7 @@ fn run_generate(
     let clip_count = recipes.len();
     let mut clips = Vec::with_capacity(clip_count);
     for (index, (name, prompt, frames, close_cyclic)) in recipes.iter().enumerate() {
-        if cancel.is_cancelled() {
+        if cancel.yield_if_preempted().is_err() {
             return Err(WorkerError::Cancelled);
         }
         let mut on_phase = |phase: &str, done: usize, total: usize| {
@@ -1388,7 +1388,7 @@ fn run_generate(
                 clip_generation_progress(index, clip_count, local),
             ));
         };
-        let cancelled = || cancel.is_cancelled();
+        let cancelled = || cancel.yield_if_preempted().is_err();
         let mut control = HyMotionRunControl {
             on_phase: Some(&mut on_phase),
             cancel: Some(&cancelled),

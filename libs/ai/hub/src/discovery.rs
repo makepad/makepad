@@ -101,18 +101,34 @@ impl Drop for Beacon {
 }
 
 pub fn start_fleet_beacon(node_id: u64, tls_port: u16, fleet: String, node_key: String) -> Option<Beacon> {
+    start_fleet_beacon_bound(None, node_id, tls_port, fleet, node_key)
+}
+
+/// Announces this hub over UDP on the LAN. When the TLS front is bound to one
+/// specific IPv4 address (`bind`), bind the beacon socket to that address and
+/// target only its subnet broadcast (plus 255.255.255.255) so a multi-homed
+/// host never advertises an unlistening interface address.
+pub fn start_fleet_beacon_bound(
+    bind: Option<std::net::Ipv4Addr>,
+    node_id: u64,
+    tls_port: u16,
+    fleet: String,
+    node_key: String,
+) -> Option<Beacon> {
     if std::env::var_os("MAKEPAD_AI_NO_BEACON").is_some_and(|v| v == "1")
         || !makepad_network::lan::hub_service("ai-hub fleet beacon")
     {
         return None;
     }
+    let bind = bind.filter(|ip| !ip.is_unspecified());
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stopping = stop.clone();
     let thread = std::thread::Builder::new().name("ai-hub-beacon".into()).spawn(move || {
         if !makepad_network::lan::hub_service("ai-hub fleet beacon") {
             return;
         }
-        let Ok(socket) = UdpSocket::bind(("0.0.0.0", 0)) else {
+        let bind_addr = (bind.unwrap_or(std::net::Ipv4Addr::UNSPECIFIED), 0);
+        let Ok(socket) = UdpSocket::bind(bind_addr).or_else(|_| UdpSocket::bind(("0.0.0.0", 0))) else {
             eprintln!("discovery: beacon socket bind failed — no LAN announce");
             return;
         };
@@ -145,7 +161,7 @@ pub fn start_fleet_beacon(node_id: u64, tls_port: u16, fleet: String, node_key: 
                     // interface's directed broadcast reaches its own subnet too (a
                     // Wi-Fi hotspot this machine hosts). Interfaces are read every
                     // round: a hotspot may come up after the node.
-                    for target in beacon_targets() {
+                    for target in beacon_targets_for(bind) {
                         let _ = socket.send_to(&beacon, (target, DISCOVERY_PORT));
                     }
                 }
@@ -219,8 +235,17 @@ pub fn answers(host_port: &str, timeout: Duration) -> bool {
 /// Where a LAN broadcast goes (a beacon, a Sandbox room probe): the limited
 /// broadcast, then every up interface's directed broadcast.
 pub fn beacon_targets() -> Vec<std::net::Ipv4Addr> {
+    beacon_targets_for(None)
+}
+
+/// Broadcast targets for a hub optionally bound to one specific IPv4 address.
+pub fn beacon_targets_for(bind: Option<std::net::Ipv4Addr>) -> Vec<std::net::Ipv4Addr> {
+    let bind = bind.filter(|ip| !ip.is_unspecified());
     let mut out = vec![std::net::Ipv4Addr::BROADCAST];
     for interface in makepad_core_util::netif::interfaces() {
+        if bind.is_some_and(|ip| interface.addr != ip) {
+            continue;
+        }
         let target = interface.broadcast();
         if !out.contains(&target) {
             out.push(target);
@@ -263,13 +288,28 @@ pub struct DiscoveredNode {
     pub fleet: String,
 }
 
-/// Live set of discovered nodes, shared with the listener thread.
+/// Live set of discovered nodes, shared with the listener thread. Each node
+/// keeps every non-expired address its beacons arrived from so a multi-homed
+/// host's secondary broadcast cannot overwrite its listening address.
 #[derive(Clone, Default)]
 pub struct Discovered {
-    nodes: Arc<Mutex<HashMap<u64, (String, Instant)>>>,
+    nodes: Arc<Mutex<HashMap<u64, Vec<(String, Instant)>>>>,
 }
 
+const MAX_URLS_PER_NODE: usize = 8;
+
 impl Discovered {
+    fn record(&self, node_id: u64, base_url: String, now: Instant) {
+        let mut map = self.nodes.lock().unwrap();
+        let entries = map.entry(node_id).or_default();
+        entries.retain(|(_, seen)| now.saturating_duration_since(*seen) < BEACON_EXPIRY);
+        if let Some((_, seen)) = entries.iter_mut().find(|(u, _)| *u == base_url) {
+            *seen = now;
+        } else if entries.len() < MAX_URLS_PER_NODE {
+            entries.push((base_url, now));
+        }
+    }
+
     /// Currently-live discovered nodes (beacon seen within expiry).
     pub fn nodes(&self) -> Vec<DiscoveredNode> {
         self.nodes_with_age().into_iter().map(|(node, _)| node).collect()
@@ -278,14 +318,48 @@ impl Discovered {
     /// Age of the last signed beacon, for the hub's cached fleet view.
     pub fn nodes_with_age(&self) -> Vec<(DiscoveredNode, Duration)> {
         let mut map = self.nodes.lock().unwrap();
-        map.retain(|_, (_, seen)| seen.elapsed() < BEACON_EXPIRY);
+        map.retain(|_, entries| {
+            entries.retain(|(_, seen)| seen.elapsed() < BEACON_EXPIRY);
+            !entries.is_empty()
+        });
         map.iter()
-            .map(|(node_id, (base_url, seen))| (DiscoveredNode {
-                base_url: base_url.clone(),
-                node_id: *node_id,
-                fleet: wanted_fleet(),
-            }, seen.elapsed()))
+            .filter_map(|(node_id, entries)| {
+                let (base_url, _) = entries.first()?;
+                let newest = entries.iter().map(|(_, seen)| seen.elapsed()).min().unwrap_or_default();
+                Some((DiscoveredNode {
+                    base_url: base_url.clone(),
+                    node_id: *node_id,
+                    fleet: wanted_fleet(),
+                }, newest))
+            })
             .collect()
+    }
+
+    /// All non-expired URLs heard for `node_id`, preferred address first.
+    pub fn node_urls(&self, node_id: u64) -> Vec<String> {
+        let mut map = self.nodes.lock().unwrap();
+        let Some(entries) = map.get_mut(&node_id) else {
+            return Vec::new();
+        };
+        entries.retain(|(_, seen)| seen.elapsed() < BEACON_EXPIRY);
+        let urls = entries.iter().map(|(url, _)| url.clone()).collect();
+        if entries.is_empty() {
+            map.remove(&node_id);
+        }
+        urls
+    }
+
+    /// Marks `url` as the preferred reachable address for `node_id`.
+    pub fn promote_url(&self, node_id: u64, url: &str) {
+        let mut map = self.nodes.lock().unwrap();
+        if let Some(entries) = map.get_mut(&node_id) {
+            if let Some(pos) = entries.iter().position(|(u, _)| u == url) {
+                if pos > 0 {
+                    let entry = entries.remove(pos);
+                    entries.insert(0, entry);
+                }
+            }
+        }
     }
 }
 
@@ -309,6 +383,19 @@ impl Discovery {
         match self {
             Self::Available(discovered) => discovered.nodes(),
             Self::Unavailable { .. } => Vec::new(),
+        }
+    }
+
+    pub fn node_urls(&self, node_id: u64) -> Vec<String> {
+        match self {
+            Self::Available(discovered) => discovered.node_urls(node_id),
+            Self::Unavailable { .. } => Vec::new(),
+        }
+    }
+
+    pub fn promote_url(&self, node_id: u64, url: &str) {
+        if let Self::Available(discovered) = self {
+            discovered.promote_url(node_id, url);
         }
     }
 }
@@ -394,7 +481,6 @@ impl Listener {
     }
 
     fn spawn(discovered: Discovered, port: u16) -> Option<Listener> {
-        let nodes = discovered.nodes.clone();
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let socket = match makepad_core_util::udp::bind_reuse_udp(port) {
             Ok(socket) => socket,
@@ -449,10 +535,7 @@ impl Listener {
                     let Some(base_url) = accept_fleet_beacon(&beacon, from.ip(), &wanted_fleet()) else {
                         continue;
                     };
-                    nodes
-                        .lock()
-                        .unwrap()
-                        .insert(beacon.node_id, (base_url, Instant::now()));
+                    discovered.record(beacon.node_id, base_url, Instant::now());
                 }
             })
             .ok()?;
@@ -555,17 +638,41 @@ mod tests {
     #[test]
     fn discovered_set_expires_and_lists() {
         let discovered = Discovered::default();
-        discovered
-            .nodes
-            .lock()
-            .unwrap()
-            .insert(7, ("http://192.0.2.9:8767".to_string(), Instant::now()));
+        discovered.record(7, "http://192.0.2.9:8767".to_string(), Instant::now());
         let nodes = discovered.nodes();
         assert_eq!(nodes.len(), 1);
         assert_eq!(nodes[0].base_url, "http://192.0.2.9:8767");
         // Backdate past expiry: the node drops out.
-        discovered.nodes.lock().unwrap().get_mut(&7).unwrap().1 =
+        discovered.nodes.lock().unwrap().get_mut(&7).unwrap()[0].1 =
             Instant::now() - BEACON_EXPIRY - Duration::from_secs(1);
         assert!(discovered.nodes().is_empty());
+    }
+
+    #[test]
+    fn multi_homed_beacons_keep_all_addresses_and_promote_reachable() {
+        let discovered = Discovered::default();
+        let now = Instant::now();
+        discovered.record(42, "https://192.0.2.10:8124".into(), now);
+        discovered.record(42, "https://198.51.100.50:8124".into(), now);
+        // A later refresh of the secondary IP must not clobber the primary URL.
+        discovered.record(42, "https://198.51.100.50:8124".into(), now);
+        assert_eq!(
+            discovered.node_urls(42),
+            vec!["https://192.0.2.10:8124", "https://198.51.100.50:8124"]
+        );
+        assert_eq!(discovered.nodes()[0].base_url, "https://192.0.2.10:8124");
+        // Promoting the second address moves it to index 0 for subsequent lookups.
+        discovered.promote_url(42, "https://198.51.100.50:8124");
+        assert_eq!(discovered.nodes()[0].base_url, "https://198.51.100.50:8124");
+        assert_eq!(
+            discovered.node_urls(42),
+            vec!["https://198.51.100.50:8124", "https://192.0.2.10:8124"]
+        );
+    }
+
+    #[test]
+    fn bound_beacon_targets_never_include_unrelated_interfaces() {
+        let unrelated = std::net::Ipv4Addr::new(192, 0, 2, 254);
+        assert_eq!(beacon_targets_for(Some(unrelated)), vec![std::net::Ipv4Addr::BROADCAST]);
     }
 }

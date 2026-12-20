@@ -61,6 +61,9 @@ pub(super) fn claude_model_label(model: &str) -> &str {
 /// provider's default (the CLI's own, the API's [`DEFAULT_CLAUDE_MODEL`]).
 pub(super) fn cloud_selection(slug: &str) -> (&str, Option<&str>) {
     let (base, model) = slug.split_once(':').map_or((slug, None), |(base, model)| (base, Some(model)));
+    if base == "codex-cli" && matches!(model, Some("gpt-6.3" | makepad_ai_hub::codex_hub::CHAT_MODEL)) {
+        return (base, Some(makepad_ai_hub::codex_hub::CHAT_MODEL));
+    }
     let model = model.filter(|model| {
         (base == "claude-api" || CliKind::from_slug(base) == Some(CliKind::ClaudeCode))
             && CLAUDE_MODELS.iter().any(|(id, _)| id == model)
@@ -416,6 +419,7 @@ mod tests {
             assert_eq!(cloud_selection(base), (base, None));
             assert_eq!(cloud_selection(&format!("{base}:unknown")), (base, None));
         }
+        assert_eq!(cloud_selection("codex-cli:gpt-6.3"), ("codex-cli", Some("gpt-6.3-astra")));
         assert_eq!(cloud_selection("codex-cli:claude-fable-5-2"), ("codex-cli", None));
         assert_eq!(cloud_selection("agy-cli:claude-fable-5-2"), ("agy-cli", None));
         assert!(!CliModel::claude_provider(None).arguments("").iter().any(|arg| arg == "--model"));

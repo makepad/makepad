@@ -12,6 +12,7 @@
 
 use crate::download::{DownloadProgress, Downloader};
 use crate::error::AssetAiError;
+use crate::gpu_qos::PreemptGate;
 use crate::protocol::GenerateRequestJson;
 use crate::registry::{FileSpec, ModelSpec};
 use std::path::{Path, PathBuf};
@@ -70,9 +71,9 @@ pub struct GenerateParams {
     /// fps. Same clip duration, same audio; only the frame cadence changes.
     pub interpolate: Option<u32>,
 
-    // Enhance domain (video-enhance backend).
-    /// Resolution multiplier: `None`/`Some(1)` = off, `Some(2)` or
-    /// `Some(4)` = RealESRGAN x4plus (x2 = box-downsampled x4 pass).
+    // Image upscale and video enhance.
+    /// Resolution multiplier. For video, 1 means off. For ImageSR it means
+    /// enhance at the input resolution.
     pub upscale: Option<u32>,
     /// Append the per-pair RIFE motion field to the output mp4 as a
     /// trailing `mkfl` box (arbitrary-timestep playback warping).
@@ -84,6 +85,11 @@ pub struct GenerateParams {
     /// Conversation identity for KV stickiness (wire `chat_session`).
     /// Empty on legacy clients.
     pub chat_session: String,
+    /// Optional shared-prefix identity (wire `prefix_id`) for sticky swarm
+    /// routing and cross-slot prefix sharing.
+    pub prefix_id: String,
+    /// Explicit reasoning effort requested for chat generation, if any.
+    pub reasoning_effort: Option<crate::protocol::ReasoningEffort>,
     /// The chat request as sent (`chat_system`, `chat_messages`), for
     /// backends that take a structured conversation rather than the
     /// rendered prompt (the claude-cli backend). Empty for non-chat jobs.
@@ -273,11 +279,35 @@ impl std::fmt::Debug for GenerateParams {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ImageUpscale {
+    pub upscale_factor: Option<u32>,
+    pub creativity: Option<u32>,
+}
+
 impl GenerateParams {
+    /// ImageSR's nine discrete strength levels are exact eighths in the
+    /// normalized image strength stored by a generation.
+    pub fn image_upscale(&self) -> ImageUpscale {
+        ImageUpscale {
+            upscale_factor: self.upscale,
+            creativity: self.strength.map(|strength| (strength * 8.0) as u32),
+        }
+    }
+
     /// Builds params from the wire request. `input_b64` that fails to decode
     /// is an error (a chained stage relaying an artifact must not silently
     /// generate from nothing).
     pub fn from_request(request: &GenerateRequestJson) -> Result<Self, AssetAiError> {
+        if let (Some(a), Some(b)) = (request.upscale, request.upscale_factor) {
+            if a != b {
+                return Err(AssetAiError::Params("upscale and upscale_factor disagree".into()));
+            }
+        }
+        if let Some(level) = request.creativity.filter(|&level| level > 8) {
+            return Err(AssetAiError::Params(format!("creativity: expected 0 to 8, got {level}")));
+        }
+        let image_sr = request.model == "kandinsky-imagesr-2";
         let seed = request.seed.unwrap_or_else(|| {
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -363,7 +393,11 @@ impl GenerateParams {
                 request.chat_messages.iter().flatten().map(|m| (
                     m.role.as_str(), m.text.as_str(), m.images.iter().flatten().map(|b64| crate::protocol::chat_image_key(b64)),
                 )),
-                crate::protocol::think_prefill_for_request(&request.model, request.thinking),
+                crate::protocol::think_prefill_for_effort(
+                    &request.model,
+                    request.thinking,
+                    request.reasoning_effort,
+                ),
                 Some(request.prompt.as_deref().unwrap_or("")), |_| {},
             )
         } else {
@@ -397,10 +431,11 @@ impl GenerateParams {
                 .clone()
                 .unwrap_or_else(|| "image/png".to_string()),
             inputs,
-            strength: request
-                .strength
-                .filter(|v| v.is_finite())
-                .map(|v| v.clamp(0.0, 1.0)),
+            strength: if image_sr {
+                request.creativity.map(|level| level as f32 / 8.0)
+            } else {
+                request.strength.filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 1.0))
+            },
 
             frames: request.frames.map(|v| v.clamp(1, 1024)),
             codec: request.codec.clone().unwrap_or_default(),
@@ -414,12 +449,13 @@ impl GenerateParams {
                     )))
                 }
             },
-            upscale: match request.upscale {
-                None | Some(1) => None,
-                Some(factor @ (2 | 4)) => Some(factor),
+            upscale: match request.upscale_factor.or(request.upscale) {
+                Some(1) if !image_sr => None,
+                None => None,
+                Some(factor @ (1 | 2 | 4)) => Some(factor),
                 Some(other) => {
                     return Err(AssetAiError::Params(format!(
-                        "upscale: expected 1 (off), 2 or 4, got {other}"
+                        "upscale: expected 1, 2 or 4, got {other}"
                     )))
                 }
             },
@@ -427,6 +463,8 @@ impl GenerateParams {
 
             target_domain,
             chat_session: request.chat_session.clone().unwrap_or_default(),
+            prefix_id: request.prefix_id.clone().unwrap_or_default(),
+            reasoning_effort: request.reasoning_effort,
             chat_system: if is_chat { request.chat_system.clone().unwrap_or_default() } else { String::new() },
             chat_messages: if is_chat { request.chat_messages.clone().unwrap_or_default() } else { Vec::new() },
             claude_model: request.claude_model.as_deref().unwrap_or_default().trim().to_string(),
@@ -654,6 +692,9 @@ pub struct ArtifactData {
 /// opaque multi-second stage is a bug.
 pub type ProgressSink<'a> = &'a mut dyn FnMut(&str, f64);
 
+/// Backend checkpoints use the same error type as the hub's model APIs.
+pub type BackendError = AssetAiError;
+
 /// Shared cancel flag for one job: raised by `POST /job/<id>/cancel` while
 /// the job runs; backends check it at every natural boundary (between
 /// denoise steps, VAE tiles/clips, weight-load components, pipeline stages)
@@ -662,6 +703,7 @@ pub type ProgressSink<'a> = &'a mut dyn FnMut(&str, f64);
 #[derive(Clone, Debug, Default)]
 pub struct CancelToken {
     cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    preempt_gate: Option<std::sync::Arc<PreemptGate>>,
     activity: Option<(std::sync::Arc<crate::activity::ActivityGate>, u64)>,
 }
 
@@ -670,9 +712,31 @@ impl CancelToken {
         Self::default()
     }
 
+    /// Only workers that can yield share the gate. Speech never waits on itself.
+    pub fn with_preempt_gate(gate: std::sync::Arc<PreemptGate>) -> Self {
+        Self { preempt_gate: Some(gate), ..Self::default() }
+    }
+
+    /// A cancellation checkpoint that also yields the GPU at a safe boundary.
+    /// The idle path adds one atomic load to the ordinary cancellation check.
+    #[inline]
+    pub fn yield_if_preempted(&self) -> Result<(), BackendError> {
+        self.check()?;
+        if let Some(gate) = &self.preempt_gate {
+            if gate.is_preempted() {
+                return gate.pause(self);
+            }
+        }
+        Ok(())
+    }
+
     /// Raise the flag (idempotent).
     pub fn cancel(&self) {
-        self.cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+        if !self.cancelled.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            if let Some(gate) = &self.preempt_gate {
+                gate.wake_workers();
+            }
+        }
     }
 
     pub fn is_cancelled(&self) -> bool {
@@ -933,6 +997,21 @@ pub trait ContentBackend: Send {
         None
     }
 
+    /// One scheduling point of an `stt_stream` utterance (`POST /realtime`): the partial that
+    /// is due, or with `end` the final, as the JSON message for the socket. `gate` is held only
+    /// while decoding. Speech-to-text backends only.
+    #[cfg(feature = "stt")]
+    fn stt_stream(
+        &mut self,
+        stream: &mut crate::whisper_backend::SttStream,
+        end: bool,
+        cancel: &CancelToken,
+        gate: &PreemptGate,
+    ) -> Result<Option<String>, AssetAiError> {
+        let _ = (stream, end, cancel, gate);
+        Err(AssetAiError::Backend(format!("{} has no streaming speech-to-text", self.model_id())))
+    }
+
     /// Live-session capability (see [`LiveConfig`] / `crate::realtime`).
     /// Default: not supported — `POST /realtime` refuses such models with
     /// 400 before ever constructing a session.
@@ -1003,3 +1082,56 @@ mod server_only;
 pub use server_only::*;
 #[cfg(feature = "server")]
 pub(crate) use server_only::fetch_on_demand;
+
+#[cfg(feature = "server")]
+pub fn backend_compiled(name: &str) -> bool {
+    match name {
+        crate::sr_backend::BACKEND => cfg!(feature = "sr-native"),
+        _ => server_only::backend_compiled(name),
+    }
+}
+
+#[cfg(feature = "server")]
+pub fn backend_provisioned(name: &str) -> bool {
+    match name {
+        crate::sr_backend::BACKEND => crate::sr_backend::provisioned(),
+        _ => server_only::backend_provisioned(name),
+    }
+}
+
+#[cfg(feature = "server")]
+pub fn model_availability(
+    spec: &ModelSpec,
+    gpu: &crate::gpu::GpuInfo,
+    vram_reserve_mb: u64,
+) -> Result<(), String> {
+    if spec.backend != crate::sr_backend::BACKEND || !spec.available {
+        return server_only::model_availability(spec, gpu, vram_reserve_mb);
+    }
+    if !backend_compiled(&spec.backend) {
+        return Err("backend kandinsky-sr needs the sr-native cargo feature".into());
+    }
+    if !backend_provisioned(&spec.backend) {
+        return Err("backend kandinsky-sr needs a CUDA or Metal GPU and mapped model files".into());
+    }
+    check_gpu_requirements(&spec.id, spec.min_vram_gb, spec.min_compute_cap, gpu)?;
+    let estimate = crate::residency::estimated_peak_mb(spec);
+    if estimate > 0 && !gpu.unified {
+        let required = estimate.saturating_add(vram_reserve_mb);
+        if let Some(total) = gpu.vram_total_mb.filter(|&total| total < required) {
+            return Err(format!("requires {required} MB total VRAM (estimate {estimate} MB + reserve {vram_reserve_mb} MB), but this machine reports {total} MB"));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "server")]
+pub fn create_backend(spec: &ModelSpec) -> Result<Box<dyn ContentBackend>, AssetAiError> {
+    if spec.backend != crate::sr_backend::BACKEND {
+        return server_only::create_backend(spec);
+    }
+    #[cfg(feature = "sr-native")]
+    { Ok(Box::new(crate::sr_backend::SrBackend::new_native(&spec.id))) }
+    #[cfg(not(feature = "sr-native"))]
+    { Err(AssetAiError::Unavailable(format!("model {} needs the sr-native cargo feature", spec.id))) }
+}

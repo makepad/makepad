@@ -1,0 +1,18 @@
+[package]
+name = "makepad-ai-cpu-matrix"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Synchronous CPU matrix kernels for Makepad inference workers"
+
+[workspace]
+
+[features]
+default = ["std"]
+std = ["makepad-ai-accel/std"]
+
+[dependencies]
+makepad-ai-accel = { path = "../accel", default-features = false }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(makepad_os)'] }

@@ -369,7 +369,7 @@ impl ContentBackend for BodyNativeBackend {
         frame: LiveFrameIn<'_>,
         cancel: &CancelToken,
     ) -> Result<LiveFrameOut, AssetAiError> {
-        cancel.check()?;
+        cancel.yield_if_preempted()?;
         let start = Instant::now();
         let init = frame.init.ok_or_else(|| {
             AssetAiError::Params("sam3dbody live step requires an input frame".to_string())

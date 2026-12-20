@@ -1134,6 +1134,10 @@ pub enum ServiceUp {
     /// transport dies).
     Unregister,
     ConfirmAnswer { call_id: String, allow: bool },
+    /// The person is looking at the sender's instance now. Only a host makes
+    /// this frame, stamped with that instance's endpoint: it rejects one a
+    /// service sends.
+    Focused,
 }
 
 /// Engine → service.
@@ -1221,7 +1225,7 @@ impl ServiceUp {
                 Ok(())
             }
             ServiceUp::ConfirmAnswer { call_id, .. } if !is_opaque_id(call_id) => Err("confirm answer: bad call id".into()),
-            ServiceUp::ConfirmAnswer { .. } | ServiceUp::Unregister => Ok(()),
+            ServiceUp::ConfirmAnswer { .. } | ServiceUp::Unregister | ServiceUp::Focused => Ok(()),
         }
     }
 }
@@ -1607,6 +1611,7 @@ mod tests {
                 final_: false,
             },
             ServiceUp::Unregister,
+            ServiceUp::Focused,
         ];
         for msg in ups {
             let f = HostedUp { from: Some(ep("e9")), msg };

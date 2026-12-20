@@ -272,7 +272,7 @@ impl ContentBackend for DepthBackend {
                 for pixel in rgba.chunks_exact(4) {
                     rgb.extend_from_slice(&pixel[..3]);
                 }
-                let cancelled = || cancel.is_cancelled();
+                let cancelled = || cancel.yield_if_preempted().is_err();
                 let mut infer_progress = |stage: &str, fraction: f64| {
                     if cancelled() {
                         return Err(DiffusionError::Cancelled);

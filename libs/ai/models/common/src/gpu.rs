@@ -2718,7 +2718,14 @@ mod imp {
         _scale: &[f32],
         _eps: f32,
     ) -> Result<GpuTensor, String> {
-        Err(GPU_UNAVAILABLE.to_string())
+        #[cfg(target_os = "macos")]
+        {
+            return makepad_ai_metal::gpu_tensor::rms_norm_mul(_x, _group_cols, _scale, _eps);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Err(GPU_UNAVAILABLE.to_string())
+        }
     }
 
     pub fn gpu_rms_norm_mul_keyed(
@@ -3068,7 +3075,14 @@ mod imp {
         _mods: &GpuTensor,
         _gate_off: usize,
     ) -> Result<GpuTensor, String> {
-        Err(GPU_UNAVAILABLE.to_string())
+        #[cfg(target_os = "macos")]
+        {
+            return makepad_ai_metal::gpu_tensor::gated_residual_mod(_residual, _update, _mods, _gate_off);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Err(GPU_UNAVAILABLE.to_string())
+        }
     }
 
     pub fn gpu_add_bf16(_a: &GpuTensor, _b: &GpuTensor) -> Result<GpuTensor, String> {

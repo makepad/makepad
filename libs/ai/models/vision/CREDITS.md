@@ -34,3 +34,12 @@ and sha256 in `libs/ai/hub/registry.json`); we do not host or redistribute them.
 - `birefnet-hr`: https://huggingface.co/ZhengPeng7/BiRefNet_HR-matting, MIT License. Unmodified.
 - The splat models' matte is the general checkpoint, https://huggingface.co/ZhengPeng7/BiRefNet (MIT), fetched
   as TripoSplat's unmodified copy.
+
+## Kandinsky ImageSR 2.0 (`kandinsky-imagesr-2`)
+
+[Kandinsky Lab](https://huggingface.co/kandinskylab/Kandinsky-ImageSR-2.0) publishes
+the transformer and pipeline under the MIT License. The bundle includes the
+FLUX.1-schnell autoencoder by Black Forest Labs under the
+[Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0).
+The hub fetches both weight files unmodified at revision
+`44f95143faaac940723baba66e82ad01e8f0cba7`.

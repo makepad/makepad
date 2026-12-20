@@ -213,7 +213,7 @@ impl ContentBackend for SegmentBackend {
                 })?;
                 let (mut rgba, width, height) =
                     crate::trellis_backend::decode_png_rgba8(&params.input_bytes)?;
-                let cancelled = || cancel.is_cancelled();
+                let cancelled = || cancel.yield_if_preempted().is_err();
                 let mut infer_progress = |stage: &str, fraction: f64| {
                     if cancelled() {
                         return Err(DiffusionError::Cancelled);

@@ -525,7 +525,7 @@ mod control_worker {
         let progress = |name: &str, fraction: f64| {
             let _ = events.send(WorkerEvent::Progress(name.to_string(), fraction));
         };
-        let is_cancelled = || cancel.is_cancelled();
+        let is_cancelled = || cancel.yield_if_preempted().is_err();
 
         if !warm
             .as_ref()
@@ -562,7 +562,7 @@ mod control_worker {
                 return Err(worker_err(err));
             }
         }
-        if cancel.is_cancelled() {
+        if cancel.yield_if_preempted().is_err() {
             return Err(ControlWorkerError::Cancelled);
         }
 
@@ -583,7 +583,7 @@ mod control_worker {
                 }
             }
         };
-        if cancel.is_cancelled() {
+        if cancel.yield_if_preempted().is_err() {
             return Err(ControlWorkerError::Cancelled);
         }
 
@@ -674,6 +674,8 @@ mod tests {
             codec: String::new(),
             audio: None,
             chat_session: String::new(),
+            prefix_id: String::new(),
+            reasoning_effort: None,
             chat_system: String::new(),
             chat_messages: Vec::new(),
             claude_model: String::new(),

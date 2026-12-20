@@ -9,22 +9,23 @@
 //! A fused packed-quant MMQ kernel is compiled and kept available; it is
 //! not the production prefill path until it matches slab+cuBLAS speed.
 
+#[path = "fp8.rs"]
+mod fp8;
+
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::c_void;
 use std::rc::Rc;
 use std::time::Instant;
 
 use makepad_ai_cuda::{
-    begin_stream_capture, end_stream_capture, cublasCreate_v2, cublasDestroy_v2, cublasGemmEx,
-    cublasHandle_t, cublasSetStream_v2, cublasSgemm_v2, cudaFree, cudaGetDeviceCount,
+    begin_stream_capture, end_stream_capture, cudaFree, cudaGetDeviceCount,
     cudaFreeHost, cudaGetErrorString, cudaHostAlloc, cudaMalloc, cudaMemGetInfo, cudaMemcpyAsync,
     cudaDeviceSynchronize, cudaEventCreate, cudaEventDestroy, cudaEventElapsedTime, cudaEventRecord,
     cudaMemsetAsync, cudaSetDevice,
     cudaStreamCreateWithFlags, cudaStreamDestroy, cudaStreamSynchronize, cudaStream_t, CudaGraphExec,
-    CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP, CUBLAS_OP_N, CUBLAS_OP_T,
-    CUBLAS_STATUS_SUCCESS, CUDA_MEMCPY_DEVICE_TO_HOST, CUDA_MEMCPY_HOST_TO_DEVICE, CUDA_R_16BF,
-    CUDA_R_16F, CUDA_R_32F, CUDA_STREAM_CAPTURE_MODE_RELAXED, CUDA_STREAM_NON_BLOCKING, CUDA_SUCCESS,
+    CUDA_MEMCPY_DEVICE_TO_HOST, CUDA_MEMCPY_HOST_TO_DEVICE, CUDA_STREAM_CAPTURE_MODE_RELAXED,
+    CUDA_STREAM_NON_BLOCKING, CUDA_SUCCESS,
 };
 use makepad_ai_cuda::llm_ops::{
     binary, cast_contiguous, cast_f32_bf16, cast_f32_f16_split, copy_strided, dequant_rows_bf16, device_info, fattn_mma,
@@ -45,9 +46,23 @@ use makepad_ai_cuda::roformer_ops::{
     attn_head_dim_supported, roformer_attn_f32, roformer_attn_f32_tiled,
     roformer_rope_normal_f32, ATTN_TILED_MIN_KEYS,
 };
+use makepad_ai_cuda::splash_llm_moe::{
+    moe_group_scratch_bytes, moe_q81_scratch_bytes, try_argsort_f32, try_clamp_f32,
+    try_get_rows_f32_4d, try_glu_strided_f32, try_mmv_f8e4m3, try_moe_group_tokens,
+    try_moe_grouped_gemm_with_options, try_moe_quantize_q81, try_moe_router_topk_f32,
+    try_mul_mat_id_mmvq_fused, try_repeat_f32, try_scale_f32, try_sum_rows_f32, try_topk_f32,
+    MoeGatingMode, MoeGroupWorkspaceLayout, MoeWeightKind, ARGSORT_MAX_NE0, MOE_MAX_EXPERTS,
+    MOE_MAX_TOP_K,
+};
+use makepad_ai_cuda::splash_llm_qwen4::{
+    try_qsa_fattn_sparse, try_qsa_score_blocks_strided_f32, try_qsa_select_blocks_i32,
+    try_qsa_update_block_keys_f32, QsaKvFormat, QSA_MAX_HEAD_DIM, QSA_MAX_TOP_BLOCKS,
+};
+use makepad_ai_cuda::splash_quant::{dequant_f8_e4m3_bf16, get_rows_f8_e4m3_f32};
 use crate::{
-    ggml_row_size_for_type, ggml_type_size_for_type, Context, Op, Tensor, TensorId, TensorType, GGML_ROPE_TYPE_IMROPE,
-    GGML_ROPE_TYPE_MROPE, GGML_ROPE_TYPE_NEOX, GGML_ROPE_TYPE_NORMAL, GGML_ROPE_TYPE_VISION,
+    ggml_row_size_for_type, ggml_type_size_for_type, Context, Op, SortOrder, Tensor, TensorId,
+    TensorType, GGML_ROPE_TYPE_IMROPE, GGML_ROPE_TYPE_MROPE, GGML_ROPE_TYPE_NEOX,
+    GGML_ROPE_TYPE_NORMAL, GGML_ROPE_TYPE_VISION,
 };
 
 use super::{
@@ -55,6 +70,7 @@ use super::{
     GEMM_F16_MIN_COLUMNS, GEMM_SLAB_BYTES, GRAPH_ACT_SCRATCH, GRAPH_WEIGHT_SCRATCH,
 };
 use crate::error::{LlamaError, Result};
+use crate::gpu_exec::gemm::{ptx::CudaGemm, GemmInput};
 use crate::runtime::{
     build_hybrid_decode_graph_with_attention_key_count, build_hybrid_decode_graph_with_sequences,
     build_hybrid_decode_writes,
@@ -112,7 +128,7 @@ const VRAM_RESERVE_DEFAULT: u64 = 1 << 30;
 /// Free VRAM that must remain after the model's arena is placed (headroom for
 /// the desktop and other processes); `MAKEPAD_LLM_VRAM_RESERVE_MB` overrides the 1 GiB default,
 /// and the UI's reserve (`crate::set_ui_reserve_bytes`) raises it.
-fn vram_reserve_bytes() -> u64 {
+pub(super) fn vram_reserve_bytes() -> u64 {
     std::env::var("MAKEPAD_LLM_VRAM_RESERVE_MB")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
@@ -244,7 +260,7 @@ fn cuda_err_str(err: CudaErr) -> String {
     }
 }
 
-fn check(err: CudaErr, what: &str) -> Result<()> {
+pub(super) fn check(err: CudaErr, what: &str) -> Result<()> {
     if err != CUDA_SUCCESS {
         return Err(LlamaError::format(format!(
             "cuda {what} failed: {}",
@@ -256,8 +272,9 @@ fn check(err: CudaErr, what: &str) -> Result<()> {
 
 struct DeviceState {
     stream: cudaStream_t,
-    blas: cublasHandle_t,
+    gemm: CudaGemm,
     features: CudaDeviceFeatures,
+    grouped_fp8: bool,
     scratch_weights: RefCell<Scratch>,
     scratch_acts: RefCell<Scratch>,
     // llama-context.cpp:1943-1950: logits land in the device host buffer
@@ -385,7 +402,8 @@ impl Drop for DeviceState {
                     cudaEventDestroy(ev);
                 }
             }
-            cublasDestroy_v2(self.blas);
+            // SAFETY: DeviceState owns the GEMM handle and its stream.
+            self.gemm.destroy_blas();
             cudaStreamDestroy(self.stream);
         }
     }
@@ -441,6 +459,10 @@ impl Drop for Arena {
 
 impl Runtime {
     pub(super) fn new() -> Result<Self> {
+        Self::with_grouped_fp8(makepad_ai_cuda::native_mma_enabled())
+    }
+
+    fn with_grouped_fp8(grouped_fp8: bool) -> Result<Self> {
         unsafe {
             let mut count = 0;
             check(cudaGetDeviceCount(&mut count), "device count")?;
@@ -454,12 +476,13 @@ impl Runtime {
             check(cudaSetDevice(device), "set device")?;
             // The kernels are compiled for the device when they load, and the PTX driver
             // has no target below sm_80: such a device is refused here, as unsupported.
-            let kernel_arch = makepad_ai_cuda::ptx_driver::PtxDevice::primary(device)
-                .map_err(|error| LlamaError::unsupported(format!("CUDA device {device}: {error}")))?
-                .arch
+            let ptx_device = makepad_ai_cuda::ptx_driver::PtxDevice::primary(device)
+                .map_err(|error| LlamaError::unsupported(format!("CUDA device {device}: {error}")))?;
+            let kernel_arch = ptx_device.arch
                 .target_str()
                 .trim_start_matches("sm_");
             makepad_ai_cuda::splash_llm::preload_llm_kernels(device).map_err(LlamaError::format)?;
+            makepad_ai_cuda::splash_quant::preload_linear_kernels(device).map_err(LlamaError::format)?;
 
             let mut name = [0u8; 256];
             let (mut cc_major, mut cc_minor, mut sm_count) = (0i32, 0i32, 0i32);
@@ -487,25 +510,14 @@ impl Runtime {
                 cudaStreamCreateWithFlags(&mut stream, CUDA_STREAM_NON_BLOCKING),
                 "stream create",
             )?;
-            // cuBLAS split-K reductions are run-to-run nondeterministic by
-            // default. That jitters the logits (measured ±10 on Qwen3.8-27B
-            // prefill on sm120a) and flips borderline first tokens to EOS —
-            // the qwen-chat empty-reply bug. The workspace config forces the
-            // deterministic reduction paths (same mechanism PyTorch uses);
-            // it must be set before the handle is created.
-            if std::env::var_os("CUBLAS_WORKSPACE_CONFIG").is_none() {
-                std::env::set_var("CUBLAS_WORKSPACE_CONFIG", ":4096:8");
-            }
-            let mut blas: cublasHandle_t = std::ptr::null_mut();
-            if cublasCreate_v2(&mut blas) != CUBLAS_STATUS_SUCCESS {
-                cudaStreamDestroy(stream);
-                return Err(LlamaError::unsupported("cublas handle creation failed"));
-            }
-            if cublasSetStream_v2(blas, stream) != CUBLAS_STATUS_SUCCESS {
-                cublasDestroy_v2(blas);
-                cudaStreamDestroy(stream);
-                return Err(LlamaError::unsupported("cublas stream binding failed"));
-            }
+            // SAFETY: the stream belongs to the selected device and is destroyed last.
+            let gemm = match CudaGemm::new(&ptx_device, stream) {
+                Ok(gemm) => gemm,
+                Err(error) => {
+                    cudaStreamDestroy(stream);
+                    return Err(LlamaError::unsupported(error));
+                }
+            };
 
             let mut split_ev0 = std::ptr::null_mut();
             let mut split_ev1 = std::ptr::null_mut();
@@ -533,7 +545,8 @@ impl Runtime {
             Ok(Self {
                 state: Rc::new(DeviceState {
                     stream,
-                    blas,
+                    gemm,
+                    grouped_fp8,
                     features: CudaDeviceFeatures {
                         device_name,
                         compute_capability: (cc_major as u32, cc_minor as u32),
@@ -623,10 +636,11 @@ impl Runtime {
         let ImportedHybridGraphContext {
             mut ctx,
             tensor_ids,
-            shared_cache,
+            mut shared_cache,
         } = import_hybrid_graph_context(weights, shared_cache, false)?;
         let key_count = default_reserve_key_count(spec);
-        let decode = build_hybrid_decode_graph_with_attention_key_count(
+        fp8::import_cache(&mut ctx, spec, shared_cache.as_mut())?;
+        let mut decode = build_hybrid_decode_graph_with_attention_key_count(
             &mut ctx,
             &tensor_ids,
             spec,
@@ -640,7 +654,8 @@ impl Runtime {
             0,
             key_count,
         )?;
-        let plan = plan_graph(&ctx, &decode)?;
+        let qsa_bounds = fp8::prepare(&mut ctx, spec, &mut decode)?;
+        let plan = plan_graph(&ctx, &decode, qsa_bounds)?;
         Ok(plan.required_size)
     }
 
@@ -719,12 +734,13 @@ impl Runtime {
             progress(0, ro_split);
             while offset < ro_split {
                 let len = CHUNK.min(ro_split - offset);
-                let host = ctx.data_at(offset, len).map_err(LlamaError::format)?;
+                let host = ctx.ro_chunk_at(offset, len).map_err(LlamaError::format)?;
+                let step = host.len();
                 check(
                     cudaMemcpyAsync(
-                        arena.ptr_at(offset, len)?,
+                        arena.ptr_at(offset, step)?,
                         host.as_ptr() as *const c_void,
-                        len,
+                        step,
                         CUDA_MEMCPY_HOST_TO_DEVICE,
                         stream,
                     ),
@@ -732,7 +748,7 @@ impl Runtime {
                 )?;
                 // Bounded in-flight window: one chunk at a time.
                 check(cudaStreamSynchronize(stream), "weights upload sync")?;
-                offset += len;
+                offset += step;
                 progress(offset, ro_split);
             }
             check(
@@ -782,9 +798,10 @@ impl Runtime {
         let ImportedHybridGraphContext {
             mut ctx,
             tensor_ids,
-            shared_cache,
+            mut shared_cache,
         } = import_hybrid_graph_context(weights, Some(shared_cache), false)?;
-        let decode = build_hybrid_decode_graph_with_sequences(
+        fp8::import_cache(&mut ctx, spec, shared_cache.as_mut())?;
+        let mut decode = build_hybrid_decode_graph_with_sequences(
             &mut ctx,
             &tensor_ids,
             spec,
@@ -795,7 +812,8 @@ impl Runtime {
             attention_key_count,
             n_seqs,
         )?;
-        let plan = plan_graph(&ctx, &decode)?;
+        let qsa_bounds = fp8::prepare(&mut ctx, spec, &mut decode)?;
+        let plan = plan_graph(&ctx, &decode, qsa_bounds)?;
         if plan.required_size > ctx.mem_size() {
             return Err(LlamaError::format(format!(
                 "context out of memory allocating {} bytes for graph activations \
@@ -818,6 +836,7 @@ impl Runtime {
             },
             spec: spec.clone(),
             ctx,
+            qsa_bounds,
             decode,
             plan,
             graph_exec: RefCell::new(None),
@@ -1040,17 +1059,22 @@ fn default_reserve_key_count(spec: &HybridDecodeSpec) -> usize {
 enum KernelSel {
     Skip,
     GetRowsF32,
+    GetRowsF32_4d,
     GetRows16 { bf16: bool },
+    GetRowsF8E4M3,
     GetRowsQuant(i32),
     SetRows { f16: bool },
     /// Quantize f32 rows into a q8_0 KV cache.
     SetRowsQ8,
+    SetRowsFp8 { d: usize, heads: usize },
     /// q8_0 (strided view) -> contiguous f16, ahead of the f16 flash kernels.
     DequantQ8,
     SoftMaxMasked,
     FlashDecode,
     FlashMma,
     FlashVec,
+    FlashFp8,
+    QsaSparse { q_pos_id: TensorId },
     Norm { l2: bool },
     // ggml GGML_OP_NORM: mean/variance LayerNorm. `Norm` above is RMS/L2 math
     // and is not a substitute.
@@ -1074,7 +1098,33 @@ enum KernelSel {
     // llama.cpp ggml-cuda.cu:4012-4017 UNARY(SILU/SIGMOID/SOFTPLUS) + MUL
     UnaryMul(i32),
     Glu(i32),
+    GluStrided(i32),
     Binary(i32),
+    SumRows,
+    Clamp,
+    Scale,
+    Repeat,
+    Argsort { desc: bool },
+    TopK,
+    MoeRouterFused {
+        logits: TensorId,
+        selected_ids: TensorId,
+        out_weights: TensorId,
+        gating: MoeGatingMode,
+        normalize: bool,
+        weight_scale: f32,
+    },
+    MulMatId { kind: MoeWeightKind },
+    MulMatIdFusedSwiglu {
+        kind: MoeWeightKind,
+        up_w: TensorId,
+        gate_w: TensorId,
+        act: TensorId,
+        ids: TensorId,
+        merged: bool,
+    },
+    MmvF8E4M3,
+    GemmF8E4M3,
     MmvQuant(i32),
     MmvqFusedSwiglu { kind: i32 },
     GemmQuant(i32),
@@ -1109,11 +1159,14 @@ struct GraphPlan {
     nodes: Vec<PlannedNode>,
     bindings: BTreeMap<TensorId, usize>,
     required_size: usize,
+    moe_scratch_bytes: usize,
     fused_mmvq: usize,
     fused_rms: usize,
     fused_unary: usize,
     fused_ssm: usize,
     fused_gdn_state: usize,
+    fused_moe_router: usize,
+    fused_moe_swiglu: usize,
     /// Host time this plan took, printed with the capture: a pass that grows
     /// with the graph shows here first, as a stall on a new shape.
     plan_ms: f64,
@@ -1143,7 +1196,7 @@ fn resolve_root(tensors: &[Tensor], id: TensorId) -> Result<(TensorId, usize)> {
 /// the vendored official llama.cpp MMQ/MMVQ templates plus the ported row
 /// dequant, never on the hand-written legacy kernels — see
 /// `quant_kind_is_official_only`.
-fn quant_kind(ty: TensorType) -> Option<i32> {
+pub(super) fn quant_kind(ty: TensorType) -> Option<i32> {
     match ty {
         TensorType::Q4K => Some(MKLLM_QUANT_Q4K),
         TensorType::Q5K => Some(MKLLM_QUANT_Q5K),
@@ -1153,9 +1206,41 @@ fn quant_kind(ty: TensorType) -> Option<i32> {
         TensorType::IQ4Xs => Some(MKLLM_QUANT_IQ4XS),
         TensorType::IQ4Nl => Some(MKLLM_QUANT_IQ4NL),
         TensorType::IQ3S => Some(MKLLM_QUANT_IQ3S),
+        TensorType::IQ3Xxs => Some(makepad_ai_cuda::llm_ops::QUANT_IQ3XXS),
+        TensorType::IQ2S => Some(makepad_ai_cuda::llm_ops::QUANT_IQ2S),
+        TensorType::IQ2Xs => Some(makepad_ai_cuda::llm_ops::QUANT_IQ2XS),
+        TensorType::IQ2Xxs => Some(makepad_ai_cuda::llm_ops::QUANT_IQ2XXS),
+        TensorType::MXFP4 => Some(makepad_ai_cuda::llm_ops::QUANT_MXFP4),
+        TensorType::Q2K => Some(makepad_ai_cuda::llm_ops::QUANT_Q2K),
         _ => None,
     }
 }
+
+pub(super) fn moe_weight_kind(ty: TensorType) -> Option<MoeWeightKind> {
+    match ty {
+        TensorType::Q4K => Some(MoeWeightKind::Q4K),
+        TensorType::Q5K => Some(MoeWeightKind::Q5K),
+        TensorType::Q6K => Some(MoeWeightKind::Q6K),
+        TensorType::Q8_0 => Some(MoeWeightKind::Q80),
+        TensorType::Q3K => Some(MoeWeightKind::Q3K),
+        TensorType::IQ4Xs => Some(MoeWeightKind::Iq4Xs),
+        TensorType::IQ4Nl => Some(MoeWeightKind::Iq4Nl),
+        TensorType::IQ3S => Some(MoeWeightKind::Iq3S),
+        TensorType::IQ3Xxs => Some(MoeWeightKind::Iq3Xxs),
+        TensorType::IQ2S => Some(MoeWeightKind::Iq2S),
+        TensorType::IQ2Xs => Some(MoeWeightKind::Iq2Xs),
+        TensorType::IQ2Xxs => Some(MoeWeightKind::Iq2Xxs),
+        TensorType::MXFP4 => Some(MoeWeightKind::Mxfp4),
+        TensorType::Q2K => Some(MoeWeightKind::Q2K),
+        TensorType::F8E4M3 => Some(MoeWeightKind::F8E4M3),
+        TensorType::BF16 => Some(MoeWeightKind::Bf16),
+        TensorType::F16 => Some(MoeWeightKind::F16),
+        TensorType::F32 => Some(MoeWeightKind::F32),
+        _ => None,
+    }
+}
+
+const MOE_GROUPED_MIN_M: usize = 8;
 
 fn unsupported_node(t: &Tensor, why: &str) -> LlamaError {
     LlamaError::unsupported(format!(
@@ -1216,7 +1301,32 @@ fn select_kernel(
                 return Err(unsupported_node(t, "non-i32 row indices"));
             }
             match s.desc.ty {
-                TensorType::F32 => KernelSel::GetRowsF32,
+                TensorType::F32 => {
+                    if s.ne[2] > 1
+                        || s.ne[3] > 1
+                        || rows.ne[1] > 1
+                        || rows.ne[2] > 1
+                        || !rows.is_contiguous()
+                        || !t.is_contiguous()
+                    {
+                        if s.nb[0] != 4
+                            || t.nb[0] != 4
+                            || t.desc.ty != TensorType::F32
+                            || rows.ne[3] != 1
+                            || [
+                                s.nb[1], s.nb[2], s.nb[3], rows.nb[0], rows.nb[1], rows.nb[2],
+                                t.nb[1], t.nb[2], t.nb[3],
+                            ]
+                            .iter()
+                            .any(|&b| b % 4 != 0)
+                        {
+                            return Err(unsupported_node(t, "strided 4D f32 get_rows layout"));
+                        }
+                        KernelSel::GetRowsF32_4d
+                    } else {
+                        KernelSel::GetRowsF32
+                    }
+                }
                 TensorType::F16 | TensorType::BF16 => {
                     if s.nb[0] != 2 || s.ne[2] != 1 || s.ne[3] != 1
                         || !rows.is_contiguous() || !t.is_contiguous() || t.desc.ty != TensorType::F32
@@ -1224,6 +1334,19 @@ fn select_kernel(
                         return Err(unsupported_node(t, "16-bit get_rows requires a 2D source with contiguous rows"));
                     }
                     KernelSel::GetRows16 { bf16: s.desc.ty == TensorType::BF16 }
+                }
+                TensorType::F8E4M3 => {
+                    if s.nb[0] != 1
+                        || s.ne[2] != 1
+                        || s.ne[3] != 1
+                        || s.nb[1] != s.ne[0] as usize
+                        || !rows.is_contiguous()
+                        || !t.is_contiguous()
+                        || t.desc.ty != TensorType::F32
+                    {
+                        return Err(unsupported_node(t, "f8_e4m3 get_rows requires a contiguous 2D source"));
+                    }
+                    KernelSel::GetRowsF8E4M3
                 }
                 ty => match quant_kind(ty) {
                     Some(kind) => KernelSel::GetRowsQuant(kind),
@@ -1252,6 +1375,19 @@ fn select_kernel(
                 TensorType::F16 => KernelSel::SetRows { f16: true },
                 TensorType::F32 => KernelSel::SetRows { f16: false },
                 TensorType::Q8_0 if s.ne[0] % 32 == 0 => KernelSel::SetRowsQ8,
+                TensorType::F8E4M3 => {
+                    let width = s.ne[0] as usize;
+                    let headers = t.nb[1].saturating_sub(width);
+                    let heads = headers / 4;
+                    let (root, offset) = resolve_root(tensors, t.id)?;
+                    if heads == 0 || headers % 4 != 0 || width == 0 || width % (4 * heads) != 0
+                        || s.nb[0] != 4 || s.nb[1] % 4 != 0 || rows.nb[0] != 4
+                        || offset != 0 || tensors[root].nbytes() / t.nb[1] < t.ne[1] as usize
+                    {
+                        return Err(unsupported_node(t, "invalid scaled FP8 row layout"));
+                    }
+                    KernelSel::SetRowsFp8 { d: width / heads, heads }
+                }
                 other => {
                     return Err(unsupported_node(
                         t,
@@ -1328,13 +1464,36 @@ fn select_kernel(
                 }
                 return Ok(KernelSel::RoformerAttn);
             }
+            if k.desc.ty == TensorType::F8E4M3 && v.desc.ty == TensorType::F8E4M3 {
+                let mask = src(3)?;
+                if q.ne[3] != 1 || q.ne[0] != k.ne[0] || k.ne[1..] != v.ne[1..]
+                    || k.ne[3] != 1 || q.nb[0] != 4 || !t.is_contiguous()
+                    || !matches!(mask.desc.ty, TensorType::F16 | TensorType::F32)
+                    || mask.ne[0] < k.ne[1] || mask.ne[1] < q.ne[1]
+                    || t.nelements() != q.ne[1] * q.ne[2] * v.ne[0]
+                {
+                    return Err(unsupported_node(t, "invalid scaled FP8 attention shape"));
+                }
+                for cache in [k, v] {
+                    let (root, offset) = resolve_root(tensors, cache.id)?;
+                    if cache.ne[0] % 4 != 0 || cache.nb[0] != 1
+                        || cache.nb[2] != cache.ne[0] as usize + 4
+                        || cache.nb[1] < cache.nb[2] * cache.ne[2] as usize
+                        || offset.checked_add(cache.nbytes()).and_then(|n| n.checked_add(4))
+                            .is_none_or(|end| end > tensors[root].nbytes())
+                    {
+                        return Err(unsupported_node(t, "FP8 attention requires scaled KV heads"));
+                    }
+                }
+                return Ok(KernelSel::FlashFp8);
+            }
             // A q8_0 cache is attended in place: every kernel below reads
             // the blocks and works on the f16 values a q8_0 -> f16 copy
             // would hold, with the f16 kernel's own arithmetic.
             let kv_q8 = match (k.desc.ty, v.desc.ty) {
                 (TensorType::F16, TensorType::F16) => false,
                 (TensorType::Q8_0, TensorType::Q8_0) => true,
-                _ => return Err(unsupported_node(t, "flash K/V must both be f16 or both q8_0")),
+                _ => return Err(unsupported_node(t, "flash K/V must use matching f16, q8_0 or scaled E4M3")),
             };
             let q8_block = ggml_type_size_for_type(TensorType::Q8_0);
             if kv_q8 && (k.nb[0] != q8_block || v.nb[0] != q8_block) {
@@ -1524,10 +1683,169 @@ fn select_kernel(
             let op = t.op_param_i32(0);
             let s0 = src(0)?;
             let s1 = src(1)?;
-            if !s0.is_contiguous() || !s1.is_contiguous() || !t.is_contiguous() {
+            if s0.desc.ty != TensorType::F32
+                || s1.desc.ty != TensorType::F32
+                || t.desc.ty != TensorType::F32
+            {
+                return Err(unsupported_node(t, "non-f32 glu"));
+            }
+            if s0.is_contiguous() && s1.is_contiguous() && t.is_contiguous() {
+                KernelSel::Glu(op)
+            } else if matches!(op, 0 | 1 | 2 | 4 | 5)
+                && s0.ne == t.ne
+                && s1.ne == t.ne
+                && s0.nb.iter().chain(s1.nb.iter()).chain(t.nb.iter()).all(|&b| b % 4 == 0)
+            {
+                KernelSel::GluStrided(op)
+            } else {
                 return Err(unsupported_node(t, "strided glu"));
             }
-            KernelSel::Glu(op)
+        }
+        Op::SumRows => {
+            let s = src(0)?;
+            if s.desc.ty != TensorType::F32 || t.desc.ty != TensorType::F32 || t.ne[0] != 1 {
+                return Err(unsupported_node(t, "sum_rows requires f32 input/output with ne0=1"));
+            }
+            if s.ne[1..] != t.ne[1..]
+                || s.nb.iter().chain(t.nb[1..].iter()).any(|&b| b % 4 != 0)
+            {
+                return Err(unsupported_node(t, "sum_rows shape or stride mismatch"));
+            }
+            KernelSel::SumRows
+        }
+        Op::Clamp => {
+            let s = src(0)?;
+            if s.desc.ty != TensorType::F32 || t.desc.ty != TensorType::F32 || s.ne != t.ne {
+                return Err(unsupported_node(t, "clamp requires matching f32 tensors"));
+            }
+            if s.nb.iter().chain(t.nb.iter()).any(|&b| b % 4 != 0) {
+                return Err(unsupported_node(t, "clamp unaligned strides"));
+            }
+            KernelSel::Clamp
+        }
+        Op::Scale => {
+            let s = src(0)?;
+            if s.desc.ty != TensorType::F32 || t.desc.ty != TensorType::F32 || s.ne != t.ne {
+                return Err(unsupported_node(t, "scale requires matching f32 tensors"));
+            }
+            if t.op_param_f32(2) != 0.0 {
+                return Err(unsupported_node(t, "scale with non-zero bias"));
+            }
+            if s.nb.iter().chain(t.nb.iter()).any(|&b| b % 4 != 0) {
+                return Err(unsupported_node(t, "scale unaligned strides"));
+            }
+            KernelSel::Scale
+        }
+        Op::Repeat => {
+            let s = src(0)?;
+            if s.desc.ty != TensorType::F32 || t.desc.ty != TensorType::F32 {
+                return Err(unsupported_node(t, "repeat requires f32 tensors"));
+            }
+            if (0..4).any(|d| s.ne[d] <= 0 || t.ne[d] < 0 || t.ne[d] % s.ne[d] != 0)
+                || s.nb.iter().chain(t.nb.iter()).any(|&b| b % 4 != 0)
+            {
+                return Err(unsupported_node(t, "repeat shape or stride mismatch"));
+            }
+            KernelSel::Repeat
+        }
+        Op::Argsort => {
+            let s = src(0)?;
+            if s.desc.ty != TensorType::F32 || t.desc.ty != TensorType::I32 || s.ne != t.ne {
+                return Err(unsupported_node(t, "argsort requires f32 -> i32 with matching shape"));
+            }
+            if s.ne[0] <= 0 || s.ne[0] as usize > ARGSORT_MAX_NE0 {
+                return Err(unsupported_node(t, "argsort ne0 exceeds ARGSORT_MAX_NE0"));
+            }
+            if s.nb[0] != 4
+                || t.nb[0] != 4
+                || s.nb[1..].iter().chain(t.nb[1..].iter()).any(|&b| b % 4 != 0)
+            {
+                return Err(unsupported_node(t, "argsort unaligned strides"));
+            }
+            let order = t.op_param_i32(0);
+            let desc = if order == SortOrder::Asc as i32 {
+                false
+            } else if order == SortOrder::Desc as i32 {
+                true
+            } else {
+                return Err(unsupported_node(t, &format!("unknown argsort order {order}")));
+            };
+            KernelSel::Argsort { desc }
+        }
+        Op::TopK => {
+            let s = src(0)?;
+            if s.desc.ty != TensorType::F32 || t.desc.ty != TensorType::I32 {
+                return Err(unsupported_node(t, "top_k requires f32 -> i32"));
+            }
+            if t.ne[0] <= 0
+                || t.ne[0] > s.ne[0]
+                || t.ne[0] as usize > MOE_MAX_TOP_K
+                || t.ne[1..] != s.ne[1..]
+            {
+                return Err(unsupported_node(t, "top_k shape out of supported range"));
+            }
+            if s.nb[0] != 4
+                || t.nb[0] != 4
+                || s.nb[1..].iter().chain(t.nb[1..].iter()).any(|&b| b % 4 != 0)
+            {
+                return Err(unsupported_node(t, "top_k unaligned strides"));
+            }
+            KernelSel::TopK
+        }
+        Op::MulMatId => {
+            let a = src(0)?;
+            let b = src(1)?;
+            let ids = src(2)?;
+            let kind = moe_weight_kind(a.desc.ty).ok_or_else(|| {
+                unsupported_node(t, &format!("mul_mat_id with {} weights", a.desc.ty.name()))
+            })?;
+            if b.desc.ty != TensorType::F32
+                || ids.desc.ty != TensorType::I32
+                || t.desc.ty != TensorType::F32
+            {
+                return Err(unsupported_node(t, "mul_mat_id requires f32 activations/dst and i32 ids"));
+            }
+            if a.ne[3] != 1 || b.ne[3] != 1 || ids.ne[2] != 1 || ids.ne[3] != 1 || t.ne[3] != 1 {
+                return Err(unsupported_node(t, "4D mul_mat_id"));
+            }
+            let (blk_bytes, blk_elems, unit) = kind.layout();
+            let k = a.ne[0];
+            let n = a.ne[1];
+            let n_experts = a.ne[2];
+            let ne11 = b.ne[1];
+            let m = b.ne[2];
+            let top_k = ids.ne[0];
+            if k <= 0
+                || n <= 0
+                || n_experts <= 0
+                || ne11 <= 0
+                || m <= 0
+                || top_k <= 0
+                || b.ne[0] != k
+                || ids.ne[1] != m
+                || t.ne[0] != n
+                || t.ne[1] != top_k
+                || t.ne[2] != m
+                || top_k % ne11 != 0
+            {
+                return Err(unsupported_node(t, "mul_mat_id shape mismatch"));
+            }
+            if (k as usize) % blk_elems != 0
+                || a.nb[1] < (k as usize / blk_elems) * blk_bytes
+                || a.nb[1] % unit != 0
+                || a.nb[2] % unit != 0
+                || b.nb[0] != 4
+                || b.nb[1] % 4 != 0
+                || b.nb[2] % 4 != 0
+                || ids.nb[0] != 4
+                || ids.nb[1] % 4 != 0
+                || t.nb[0] != 4
+                || t.nb[1] % 4 != 0
+                || t.nb[2] % 4 != 0
+            {
+                return Err(unsupported_node(t, "mul_mat_id layout/alignment"));
+            }
+            KernelSel::MulMatId { kind }
         }
         Op::Add | Op::Sub | Op::Mul | Op::Div => {
             let s0 = src(0)?;
@@ -1553,6 +1871,27 @@ fn select_kernel(
             }
             let m_total = (b.ne[1] * b.ne[2] * b.ne[3]) as usize;
             match a.desc.ty {
+                TensorType::F8E4M3 => {
+                    if a.ne[2] != 1
+                        || a.ne[3] != 1
+                        || b.ne[2] != 1
+                        || b.ne[3] != 1
+                        || a.ne[0] != b.ne[0]
+                        || a.nb[0] != 1
+                        || b.nb[0] != 4
+                        || t.nb[0] != 4
+                        || t.desc.ty != TensorType::F32
+                    {
+                        return Err(unsupported_node(t, "f8_e4m3 matmul requires 2D tensors"));
+                    }
+                    if m_total <= MMV_MAX_COLUMNS {
+                        KernelSel::MmvF8E4M3
+                    } else if a.is_contiguous() && b.is_contiguous() && t.is_contiguous() {
+                        KernelSel::GemmF8E4M3
+                    } else {
+                        return Err(unsupported_node(t, "strided f8_e4m3 prefill matmul"));
+                    }
+                }
                 TensorType::BF16 => {
                     if a.ne[2] != 1 || a.ne[3] != 1 || !a.is_contiguous()
                         || !b.is_contiguous() || !t.is_contiguous()
@@ -2308,16 +2647,559 @@ fn fuse_set_rows_cpy(tensors: &[Tensor], nodes: &mut [PlannedNode]) {
     }
 }
 
-fn plan_graph(ctx: &Context, decode: &HybridDecodeGraph) -> Result<GraphPlan> {
+fn fuse_moe_router(
+    tensors: &[Tensor],
+    readers: &Readers,
+    pinned: &[TensorId],
+    nodes: &mut [PlannedNode],
+) -> usize {
+    let pin_set: HashSet<TensorId> = pinned.iter().copied().collect();
+    let idx_of: HashMap<TensorId, usize> = nodes
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.node_id, i))
+        .collect();
+    let mut fused = 0usize;
+    for i in 0..nodes.len() {
+        let KernelSel::Argsort { desc: true } = nodes[i].kernel else {
+            continue;
+        };
+        let argsort_id = nodes[i].node_id;
+        if pin_set.contains(&argsort_id) {
+            continue;
+        }
+        let argsort_t = &tensors[argsort_id];
+        let Some(probs_id) = argsort_t.src[0] else {
+            continue;
+        };
+        let probs_t = &tensors[probs_id];
+        if probs_t.desc.ty != TensorType::F32
+            || probs_t.ne[2] != 1
+            || probs_t.ne[3] != 1
+            || !probs_t.is_contiguous()
+        {
+            continue;
+        }
+        let n_experts = probs_t.ne[0];
+        let n_tokens = probs_t.ne[1];
+        if n_experts <= 0 || n_tokens <= 0 {
+            continue;
+        }
+
+        // Identify gating mode and upstream logits tensor.
+        let (gating, logits_id, skip_probs) = match probs_t.op {
+            Op::SoftMax
+                if probs_t.src[1].is_none()
+                    && probs_t.op_param_f32(0) == 1.0
+                    && probs_t.op_param_f32(1) == 0.0 =>
+            {
+                let Some(l) = probs_t.src[0] else { continue };
+                (MoeGatingMode::SoftMax, l, true)
+            }
+            Op::Unary if probs_t.op_param_i32(0) == UNARY_SIGMOID => {
+                let Some(l) = probs_t.src[0] else { continue };
+                (MoeGatingMode::Sigmoid, l, true)
+            }
+            _ => (MoeGatingMode::Identity, probs_id, false),
+        };
+        let logits_t = &tensors[logits_id];
+        if logits_t.desc.ty != TensorType::F32
+            || logits_t.ne != probs_t.ne
+            || !logits_t.is_contiguous()
+        {
+            continue;
+        }
+
+        // Argsort must feed only `selected_ids` (a offset-0 top_k view).
+        let Some(argsort_readers) = readers.0.get(&argsort_id) else {
+            continue;
+        };
+        if argsort_readers.len() != 1 {
+            continue;
+        }
+        let selected_ids = argsort_readers[0];
+        let selected_t = &tensors[selected_ids];
+        if selected_t.op != Op::View
+            || selected_t.view_src != Some(argsort_id)
+            || selected_t.view_offs != 0
+            || selected_t.ne[0] <= 0
+            || selected_t.ne[0] > n_experts
+            || selected_t.ne[0] as usize > MOE_MAX_TOP_K
+            || selected_t.ne[1] != n_tokens
+            || selected_t.ne[2] != 1
+            || selected_t.ne[3] != 1
+            || selected_t.nb[0] != 4
+            || selected_t.nb[1] % 4 != 0
+        {
+            continue;
+        }
+        let top_k = selected_t.ne[0];
+
+        // Find `weights_3d = GetRows(probs_3d, selected_ids)`.
+        let Some(sel_readers) = readers.0.get(&selected_ids) else {
+            continue;
+        };
+        let mut weights_3d_opt = None;
+        for &r in sel_readers {
+            let rt = &tensors[r];
+            if rt.op == Op::GetRows && rt.src[1] == Some(selected_ids) {
+                if let Some(p3d) = rt.src[0] {
+                    let p3d_t = &tensors[p3d];
+                    if p3d_t.op == Op::Reshape
+                        && p3d_t.view_src == Some(probs_id)
+                        && p3d_t.ne == [1, n_experts, n_tokens, 1]
+                    {
+                        weights_3d_opt = Some((r, p3d));
+                        break;
+                    }
+                }
+            }
+        }
+        let Some((weights_3d, probs_3d)) = weights_3d_opt else {
+            continue;
+        };
+        if pin_set.contains(&probs_3d) || readers.used_elsewhere(probs_3d, weights_3d) {
+            continue;
+        }
+        if skip_probs {
+            if pin_set.contains(&probs_id) {
+                continue;
+            }
+            let Some(pr) = readers.0.get(&probs_id) else {
+                continue;
+            };
+            if pr.iter().any(|&r| r != argsort_id && r != probs_3d) {
+                continue;
+            }
+        }
+        let Some(&w3d_idx) = idx_of.get(&weights_3d) else {
+            continue;
+        };
+
+        let mut to_skip: Vec<usize> = Vec::new();
+        if skip_probs {
+            if let Some(&pi) = idx_of.get(&probs_id) {
+                to_skip.push(pi);
+            } else {
+                continue;
+            }
+        }
+        let mut cur_id = weights_3d;
+        let mut cur_compute_idx = w3d_idx;
+
+        // Follow single-reader contiguous Reshape links (without skipping a pinned tensor).
+        let follow_reshapes = |mut id: TensorId| -> TensorId {
+            loop {
+                if pin_set.contains(&id) {
+                    return id;
+                }
+                let Some(rs) = readers.0.get(&id) else {
+                    return id;
+                };
+                if rs.len() == 1 {
+                    let next = rs[0];
+                    let nt = &tensors[next];
+                    if nt.op == Op::Reshape && nt.view_src == Some(id) && nt.is_contiguous() {
+                        id = next;
+                        continue;
+                    }
+                }
+                return id;
+            }
+        };
+
+        // Identity gating applies SoftMax AFTER selecting top_k weights.
+        if matches!(gating, MoeGatingMode::Identity) {
+            let shaped = follow_reshapes(cur_id);
+            if pin_set.contains(&shaped) {
+                continue;
+            }
+            let Some(rs) = readers.0.get(&shaped) else {
+                continue;
+            };
+            if rs.len() != 1 {
+                continue;
+            }
+            let sm_id = rs[0];
+            let sm_t = &tensors[sm_id];
+            if sm_t.op != Op::SoftMax
+                || sm_t.src[0] != Some(shaped)
+                || sm_t.src[1].is_some()
+                || sm_t.op_param_f32(0) != 1.0
+                || sm_t.op_param_f32(1) != 0.0
+                || sm_t.ne[0] != top_k
+                || sm_t.ne[1] != n_tokens
+            {
+                continue;
+            }
+            let Some(&sm_idx) = idx_of.get(&sm_id) else {
+                continue;
+            };
+            to_skip.push(cur_compute_idx);
+            cur_id = sm_id;
+            cur_compute_idx = sm_idx;
+        }
+
+        // Optional normalization: SumRows -> Clamp(2^-14, +inf) -> Div.
+        let mut normalize = false;
+        let norm_in = follow_reshapes(cur_id);
+        if !pin_set.contains(&norm_in) {
+            if let Some(rs) = readers.0.get(&norm_in) {
+                if rs.len() == 2 {
+                    let (sum_id, div_id) = if tensors[rs[0]].op == Op::SumRows
+                        && tensors[rs[1]].op == Op::Div
+                    {
+                        (Some(rs[0]), Some(rs[1]))
+                    } else if tensors[rs[1]].op == Op::SumRows && tensors[rs[0]].op == Op::Div {
+                        (Some(rs[1]), Some(rs[0]))
+                    } else {
+                        (None, None)
+                    };
+                    if let (Some(sum_id), Some(div_id)) = (sum_id, div_id) {
+                        if !pin_set.contains(&sum_id) {
+                            if let Some(sum_rs) = readers.0.get(&sum_id) {
+                                if sum_rs.len() == 1 {
+                                    let clamp_id = sum_rs[0];
+                                    let clamp_t = &tensors[clamp_id];
+                                    let div_t = &tensors[div_id];
+                                    if !pin_set.contains(&clamp_id)
+                                        && clamp_t.op == Op::Clamp
+                                        && clamp_t.src[0] == Some(sum_id)
+                                        && clamp_t.op_param_f32(4) == 6.103_515_6e-5
+                                        && clamp_t.op_param_f32(5) == f32::INFINITY
+                                        && !readers.used_elsewhere(clamp_id, div_id)
+                                        && div_t.src[0] == Some(norm_in)
+                                        && div_t.src[1] == Some(clamp_id)
+                                        && tensors[norm_in].ne[0] == top_k
+                                    {
+                                        if let (Some(&si), Some(&ci), Some(&di)) = (
+                                            idx_of.get(&sum_id),
+                                            idx_of.get(&clamp_id),
+                                            idx_of.get(&div_id),
+                                        ) {
+                                            to_skip.push(cur_compute_idx);
+                                            to_skip.push(si);
+                                            to_skip.push(ci);
+                                            cur_id = div_id;
+                                            cur_compute_idx = di;
+                                            normalize = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Optional trailing Scale(weight_scale).
+        let mut weight_scale = 1.0f32;
+        let scale_in = follow_reshapes(cur_id);
+        if !pin_set.contains(&scale_in) {
+            if let Some(rs) = readers.0.get(&scale_in) {
+                if rs.len() == 1 {
+                    let scale_id = rs[0];
+                    let scale_t = &tensors[scale_id];
+                    if scale_t.op == Op::Scale
+                        && scale_t.src[0] == Some(scale_in)
+                        && scale_t.op_param_f32(2) == 0.0
+                    {
+                        if let Some(&sci) = idx_of.get(&scale_id) {
+                            to_skip.push(cur_compute_idx);
+                            cur_id = scale_id;
+                            cur_compute_idx = sci;
+                            weight_scale = scale_t.op_param_f32(1);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Place MoeRouterFused at the Argsort node `i` (which always precedes every
+        // consumer of both `selected_ids` and `cur_id`), skipping the original
+        // downstream weight-computation nodes.
+        let out_t = &tensors[cur_id];
+        if out_t.desc.ty != TensorType::F32
+            || out_t.view_src.is_some()
+            || !out_t.is_contiguous()
+            || out_t.nelements() != top_k * n_tokens
+        {
+            continue;
+        }
+        to_skip.push(cur_compute_idx);
+        if to_skip.iter().any(|&si| si == i) {
+            continue;
+        }
+        if to_skip[..to_skip.len() - 1]
+            .iter()
+            .any(|&si| pin_set.contains(&nodes[si].node_id))
+        {
+            continue;
+        }
+
+        for si in to_skip {
+            nodes[si].kernel = KernelSel::Skip;
+        }
+        nodes[i].kernel = KernelSel::MoeRouterFused {
+            logits: logits_id,
+            selected_ids,
+            out_weights: cur_id,
+            gating,
+            normalize,
+            weight_scale,
+        };
+        fused += 1;
+    }
+    fused
+}
+
+/// Fuse MoE expert `MulMatId` + `Op::Glu(SwiGLU)` into a single
+/// `MulMatIdFusedSwiglu` launch — supporting both merged `gate_up` weight packs
+/// (`qwen35moe`, `Qwen4-35B-A3B`) and split `gate`/`up` packs (`MiniMax-M3`).
+fn fuse_moe_mul_mat_id_swiglu(
+    tensors: &[Tensor],
+    readers: &Readers,
+    pinned: &[TensorId],
+    nodes: &mut [PlannedNode],
+) -> usize {
+    let pin_set: HashSet<TensorId> = pinned.iter().copied().collect();
+    let idx_of: HashMap<TensorId, usize> = nodes
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.node_id, i))
+        .collect();
+    let mut fused = 0usize;
+    for k in 0..nodes.len() {
+        let glu_op = match nodes[k].kernel {
+            KernelSel::Glu(op) | KernelSel::GluStrided(op) => op,
+            _ => continue,
+        };
+        if glu_op != GLU_SWIGLU {
+            continue;
+        }
+        let glu_id = nodes[k].node_id;
+        let glu = &tensors[glu_id];
+        if glu.op_param_i32(1) != 0
+            || glu.desc.ty != TensorType::F32
+            || glu.ne[3] != 1
+            || glu.nb[0] != 4
+            || glu.nb[1] % 4 != 0
+            || glu.nb[2] % 4 != 0
+        {
+            continue;
+        }
+        let (Some(gate_id), Some(up_id)) = (glu.src[0], glu.src[1]) else {
+            continue;
+        };
+        let gate_t = &tensors[gate_id];
+        let up_t = &tensors[up_id];
+        let ff = glu.ne[0];
+
+        // Case A: merged `gate_up = MulMatId(merged_w, act, ids)` sliced via two views.
+        if gate_t.op == Op::View
+            && up_t.op == Op::View
+            && gate_t.view_src.is_some()
+            && gate_t.view_src == up_t.view_src
+        {
+            let mm_id = gate_t.view_src.unwrap();
+            let Some(&mm_idx) = idx_of.get(&mm_id) else {
+                continue;
+            };
+            let KernelSel::MulMatId { kind } = nodes[mm_idx].kernel else {
+                continue;
+            };
+            let mm_t = &tensors[mm_id];
+            if pin_set.contains(&mm_id)
+                || pin_set.contains(&gate_id)
+                || pin_set.contains(&up_id)
+                || mm_t.ne[0] != 2 * ff
+                || mm_t.ne[1] != glu.ne[1]
+                || mm_t.ne[2] != glu.ne[2]
+                || mm_t.ne[3] != 1
+                || gate_t.view_offs != 0
+                || up_t.view_offs != (ff as usize) * 4
+                || readers.used_elsewhere(gate_id, glu_id)
+                || readers.used_elsewhere(up_id, glu_id)
+            {
+                continue;
+            }
+            let mm_only_views = readers
+                .0
+                .get(&mm_id)
+                .is_some_and(|rs| rs.iter().all(|&r| r == gate_id || r == up_id));
+            if !mm_only_views {
+                continue;
+            }
+            let (Some(w_id), Some(act_id), Some(ids_id)) = (mm_t.src[0], mm_t.src[1], mm_t.src[2])
+            else {
+                continue;
+            };
+            nodes[mm_idx].kernel = KernelSel::Skip;
+            nodes[k].kernel = KernelSel::MulMatIdFusedSwiglu {
+                kind,
+                up_w: w_id,
+                gate_w: w_id,
+                act: act_id,
+                ids: ids_id,
+                merged: true,
+            };
+            fused += 1;
+            continue;
+        }
+
+        // Case B: split `gate = MulMatId(gate_w, act, ids)` and `up = MulMatId(up_w, act, ids)`.
+        let (Some(&gate_idx), Some(&up_idx)) = (idx_of.get(&gate_id), idx_of.get(&up_id)) else {
+            continue;
+        };
+        let (KernelSel::MulMatId { kind: k_gate }, KernelSel::MulMatId { kind: k_up }) =
+            (nodes[gate_idx].kernel, nodes[up_idx].kernel)
+        else {
+            continue;
+        };
+        if k_gate != k_up
+            || pin_set.contains(&gate_id)
+            || pin_set.contains(&up_id)
+            || readers.used_elsewhere(gate_id, glu_id)
+            || readers.used_elsewhere(up_id, glu_id)
+        {
+            continue;
+        }
+        let (Some(gate_w), Some(gate_act), Some(gate_ids)) =
+            (gate_t.src[0], gate_t.src[1], gate_t.src[2])
+        else {
+            continue;
+        };
+        let (Some(up_w), Some(up_act), Some(up_ids)) = (up_t.src[0], up_t.src[1], up_t.src[2])
+        else {
+            continue;
+        };
+        if gate_act != up_act
+            || gate_ids != up_ids
+            || tensors[gate_w].ne != tensors[up_w].ne
+            || tensors[gate_w].nb != tensors[up_w].nb
+        {
+            continue;
+        }
+        nodes[gate_idx].kernel = KernelSel::Skip;
+        nodes[up_idx].kernel = KernelSel::Skip;
+        nodes[k].kernel = KernelSel::MulMatIdFusedSwiglu {
+            kind: k_up,
+            up_w,
+            gate_w,
+            act: up_act,
+            ids: up_ids,
+            merged: false,
+        };
+        fused += 1;
+    }
+    fused
+}
+
+fn qsa_kv_format(ty: TensorType) -> Option<QsaKvFormat> {
+    match ty {
+        TensorType::F32 => Some(QsaKvFormat::F32),
+        TensorType::F16 => Some(QsaKvFormat::F16),
+        TensorType::Q8_0 => Some(QsaKvFormat::Q80),
+        TensorType::F8E4M3 => Some(QsaKvFormat::F8E4M3),
+        _ => None,
+    }
+}
+
+fn qsa_sparse_scratch_bytes(t: &Tensor, q: &Tensor, k: &Tensor) -> Option<usize> {
+    let block_size = usize::try_from(t.op_param_i32(4)).ok().filter(|&v| v > 0)?;
+    let top_blocks = usize::try_from(t.op_param_i32(5)).ok().filter(|&v| v > 0)?;
+    let sink_blocks = usize::try_from(t.op_param_i32(6)).ok()?;
+    let local_window = usize::try_from(t.op_param_i32(7)).ok()?;
+    let d = usize::try_from(q.ne[0]).ok()?;
+    let n_q = usize::try_from(q.ne[1]).ok()?;
+    let n_kv = usize::try_from(k.ne[1]).ok()?;
+    if d == 0 || d > QSA_MAX_HEAD_DIM || top_blocks > QSA_MAX_TOP_BLOCKS || n_q == 0 || n_kv == 0 {
+        return None;
+    }
+    let n_blocks = n_kv.div_ceil(block_size);
+    let local_blocks = local_window.div_ceil(block_size);
+    let max_sel = (sink_blocks + top_blocks + local_blocks).min(n_blocks).max(1);
+    let k_blk_bytes = align_256(n_blocks.checked_mul(d)?.checked_mul(4)?);
+    let scores_bytes = align_256(n_q.checked_mul(n_blocks)?.checked_mul(4)?);
+    let sel_bytes = align_256(n_q.checked_mul(max_sel)?.checked_mul(4)?);
+    let cnt_bytes = align_256(n_q.checked_mul(4)?);
+    k_blk_bytes
+        .checked_add(scores_bytes)?
+        .checked_add(sel_bytes)?
+        .checked_add(cnt_bytes)
+}
+
+fn can_use_qsa_sparse(tensors: &[Tensor], t: &Tensor) -> Option<usize> {
+    if t.op != Op::FlashAttnExt || t.op_param_i32(4) <= 0 {
+        return None;
+    }
+    let q = tensors.get(t.src[0]?)?;
+    let k = tensors.get(t.src[1]?)?;
+    let v = tensors.get(t.src[2]?)?;
+    if q.desc.ty != TensorType::F32
+        || q.ne[3] != 1
+        || v.ne[0] != q.ne[0]
+        || k.ne[1] != v.ne[1]
+        || k.ne[2] != v.ne[2]
+        || q.ne[2] % k.ne[2] != 0
+        || q.nb[0] != 4
+        || q.nb[1] % 4 != 0
+        || q.nb[2] % 4 != 0
+        || !t.is_contiguous()
+    {
+        return None;
+    }
+    let kv_fmt = qsa_kv_format(k.desc.ty)?;
+    if v.desc.ty != k.desc.ty {
+        return None;
+    }
+    let unit = kv_fmt.unit_bytes();
+    if (kv_fmt == QsaKvFormat::Q80 && q.ne[0] % 32 != 0)
+        || k.nb[1] % unit != 0
+        || k.nb[2] % unit != 0
+        || v.nb[1] % unit != 0
+        || v.nb[2] % unit != 0
+    {
+        return None;
+    }
+    qsa_sparse_scratch_bytes(t, q, k)
+}
+
+fn plan_graph(ctx: &Context, decode: &HybridDecodeGraph, qsa_bounds: Option<TensorId>) -> Result<GraphPlan> {
     let mut pinned = vec![decode.result_logits, decode.result_hidden];
     pinned.extend(decode.moe_selected_experts.iter().map(|s| s.selected_experts));
     pinned.extend(decode.state_updates.iter().copied());
-    plan_raw_graph(
+    let qsa_q_pos_id = decode.input_attention_write_indices;
+    pinned.extend(qsa_bounds);
+    if let Some(q_pos_id) = qsa_q_pos_id {
+        pinned.push(q_pos_id);
+    }
+    let mut plan = plan_raw_graph(
         ctx,
         &decode.graph,
         &pinned,
         super::CudaGraphOptions::default(),
-    )
+    )?;
+    if let Some(q_pos_id) = qsa_q_pos_id {
+        let tensors = ctx.tensors();
+        for node in &mut plan.nodes {
+            if matches!(
+                node.kernel,
+                KernelSel::FlashDecode | KernelSel::FlashMma | KernelSel::FlashVec | KernelSel::FlashFp8
+            ) {
+                let t = &tensors[node.node_id];
+                if let Some(scratch) = can_use_qsa_sparse(tensors, t) {
+                    let q_pos_id = if matches!(node.kernel, KernelSel::FlashFp8) {
+                        qsa_bounds.ok_or_else(|| LlamaError::format("missing FP8 QSA window bounds"))?
+                    } else { q_pos_id };
+                    node.kernel = KernelSel::QsaSparse { q_pos_id };
+                    plan.moe_scratch_bytes = plan.moe_scratch_bytes.max(scratch);
+                }
+            }
+        }
+    }
+    Ok(plan)
 }
 
 fn plan_raw_graph(
@@ -2345,12 +3227,56 @@ fn plan_raw_graph(
     let readers = Readers::new(tensors, &graph.nodes);
     let touches = Touches::new(tensors, &graph.nodes, pinned)?;
     let fused_mmvq = fuse_mmvq_swiglu(tensors, &readers, &mut nodes);
+    let fused_moe_router = fuse_moe_router(tensors, &readers, pinned, &mut nodes);
+    let fused_moe_swiglu = fuse_moe_mul_mat_id_swiglu(tensors, &readers, pinned, &mut nodes);
     let fused_rms = fuse_rms_norm_mul(tensors, &readers, &mut nodes);
     let fused_unary = fuse_unary_mul(tensors, &readers, &mut nodes);
     let fused_ssm = fuse_ssm_conv_silu(tensors, &readers, &mut nodes);
     let fused_gdn_state = fuse_gated_delta_state(tensors, &touches, &mut nodes)?;
     fuse_cont_set_rows(tensors, &readers, &mut nodes);
     fuse_set_rows_cpy(tensors, &mut nodes);
+
+    // Peak MoE scratch (q8_1 activation buffer + GPU token-grouping workspace)
+    // reserved ahead of CUDA Graph capture so zero reallocs occur during capture.
+    let mut moe_scratch_bytes = 0usize;
+    for node in &nodes {
+        let (kind, w_id, act_id, ids_id) = match node.kernel {
+            KernelSel::MulMatId { kind } => {
+                let t = &tensors[node.node_id];
+                let (Some(w), Some(a), Some(i)) = (t.src[0], t.src[1], t.src[2]) else {
+                    continue;
+                };
+                (kind, w, a, i)
+            }
+            KernelSel::MulMatIdFusedSwiglu {
+                kind,
+                up_w,
+                act,
+                ids,
+                ..
+            } => (kind, up_w, act, ids),
+            _ => continue,
+        };
+        let w = &tensors[w_id];
+        let act = &tensors[act_id];
+        let ids = &tensors[ids_id];
+        let k = w.ne[0] as usize;
+        let n_experts = w.ne[2] as usize;
+        let ne11 = act.ne[1] as usize;
+        let m = act.ne[2] as usize;
+        let top_k = ids.ne[0] as usize;
+        let q81_bytes = if kind.is_quantized() {
+            align_256(moe_q81_scratch_bytes(k, ne11, m))
+        } else {
+            0
+        };
+        let ws_bytes = if m >= MOE_GROUPED_MIN_M && n_experts <= MOE_MAX_EXPERTS {
+            align_256(moe_group_scratch_bytes(n_experts, m * top_k))
+        } else {
+            0
+        };
+        moe_scratch_bytes = moe_scratch_bytes.max(q81_bytes + ws_bytes);
+    }
 
     // Lifetimes over root storage: def = first producing node, last_use =
     // last reading node; graph outputs are pinned alive to the end.
@@ -2378,20 +3304,55 @@ fn plan_raw_graph(
         let (root, _) = resolve_root(tensors, pin)?;
         last_use.insert(root, end);
     }
-    // CopyViewTo reads the CONT source view at the SET_ROWS index.
+    // CopyViewTo reads the CONT source view at the SET_ROWS index; fused MoE
+    // nodes read upstream inputs (and write selected_ids) at the fused index.
     for (index, node) in nodes.iter().enumerate() {
-        if !matches!(node.kernel, KernelSel::CopyViewTo) {
-            continue;
+        match node.kernel {
+            KernelSel::CopyViewTo => {
+                let set = &tensors[node.node_id];
+                let Some(cont_id) = set.src[0] else {
+                    continue;
+                };
+                let Some(view_id) = tensors[cont_id].src[0] else {
+                    continue;
+                };
+                let (root, _) = resolve_root(tensors, view_id)?;
+                last_use.insert(root, index.max(last_use.get(&root).copied().unwrap_or(0)));
+            }
+            KernelSel::MoeRouterFused {
+                logits,
+                selected_ids,
+                out_weights,
+                ..
+            } => {
+                for id in [logits, selected_ids] {
+                    let (root, _) = resolve_root(tensors, id)?;
+                    last_use.insert(root, index.max(last_use.get(&root).copied().unwrap_or(0)));
+                }
+                // `out_weights` is now written at the fused argsort index `index`,
+                // so move its birth (`def`) up to `index` to allocate it before launch.
+                let (out_w_root, _) = resolve_root(tensors, out_weights)?;
+                let prev_def = def.get(&out_w_root).copied().unwrap_or(index);
+                def.insert(out_w_root, index.min(prev_def));
+                last_use.insert(
+                    out_w_root,
+                    index.max(last_use.get(&out_w_root).copied().unwrap_or(0)),
+                );
+            }
+            KernelSel::MulMatIdFusedSwiglu {
+                up_w,
+                gate_w,
+                act,
+                ids,
+                ..
+            } => {
+                for id in [up_w, gate_w, act, ids] {
+                    let (root, _) = resolve_root(tensors, id)?;
+                    last_use.insert(root, index.max(last_use.get(&root).copied().unwrap_or(0)));
+                }
+            }
+            _ => {}
         }
-        let set = &tensors[node.node_id];
-        let Some(cont_id) = set.src[0] else {
-            continue;
-        };
-        let Some(view_id) = tensors[cont_id].src[0] else {
-            continue;
-        };
-        let (root, _) = resolve_root(tensors, view_id)?;
-        last_use.insert(root, index.max(last_use.get(&root).copied().unwrap_or(0)));
     }
 
     // Offset assignment: resident tensors keep their logical offsets; leaf
@@ -2452,27 +3413,31 @@ fn plan_raw_graph(
         }
     }
 
-    // Expiry index: node index -> roots whose last use is that index.
+    // Birth and expiry indices: node index -> roots whose lifetime starts/ends there.
+    let mut defs_at: BTreeMap<usize, Vec<TensorId>> = BTreeMap::new();
+    for (&root, &start) in &def {
+        defs_at.entry(start).or_default().push(root);
+    }
     let mut expiry: BTreeMap<usize, Vec<TensorId>> = BTreeMap::new();
     for (&root, &use_end) in &last_use {
         expiry.entry(use_end).or_default().push(root);
     }
 
-    for (index, &node_id) in graph.nodes.iter().enumerate() {
-        let (out_root, _) = resolve_root(tensors, node_id)?;
-        let root_t = &tensors[out_root];
-        if root_t.data_offset.is_none()
-            && !planned.contains_key(&out_root)
-            && def.get(&out_root) == Some(&index)
-        {
-            allocate(
-                out_root,
-                root_t.nbytes(),
-                &mut free,
-                &mut cursor,
-                &mut max_end,
-                &mut planned,
-            );
+    for (index, &_node_id) in graph.nodes.iter().enumerate() {
+        if let Some(born) = defs_at.get(&index) {
+            for &out_root in born {
+                let root_t = &tensors[out_root];
+                if root_t.data_offset.is_none() && !planned.contains_key(&out_root) {
+                    allocate(
+                        out_root,
+                        root_t.nbytes(),
+                        &mut free,
+                        &mut cursor,
+                        &mut max_end,
+                        &mut planned,
+                    );
+                }
+            }
         }
         // Free blocks that die at this node (after its output allocation so
         // outputs never alias this node's own inputs).
@@ -2509,11 +3474,14 @@ fn plan_raw_graph(
         nodes,
         bindings,
         required_size: align_up(max_end),
+        moe_scratch_bytes,
         fused_mmvq,
         fused_rms,
         fused_unary,
         fused_ssm,
         fused_gdn_state,
+        fused_moe_router,
+        fused_moe_swiglu,
         plan_ms: started.elapsed().as_secs_f64() * 1e3,
         options,
     })
@@ -2858,6 +3826,7 @@ pub(super) struct Compiled {
     spec: HybridDecodeSpec,
     ctx: Context,
     decode: HybridDecodeGraph,
+    qsa_bounds: Option<TensorId>,
     plan: GraphPlan,
     graph_exec: RefCell<Option<CudaGraphExec>>,
     /// The scratch epoch `graph_exec` was captured at. The scratch buffers are
@@ -2872,6 +3841,31 @@ pub(super) struct Compiled {
 }
 
 impl Compiled {
+    fn input_writes(
+        &self, input: LogitsProbeInput<'_>, layout: &HybridDecodeBatchLayout,
+    ) -> Result<Vec<(TensorId, Vec<u8>)>> {
+        validate_hybrid_decode_layout(&self.ctx, &self.spec, &self.decode, layout)?;
+        let mut writes = build_hybrid_decode_writes(&self.ctx, &self.spec, &self.decode, input, layout)?;
+        if let Some(bounds) = self.qsa_bounds {
+            let base = i32::try_from(self.decode.attention_cache_views[0].graph_key_base)
+                .map_err(|_| LlamaError::format("QSA window base exceeds i32"))?;
+            let n = layout.attention_write_indices.len();
+            let mut rows = Vec::with_capacity(n * 8);
+            for &row in layout.attention_write_indices.iter().chain(&layout.attention_key_lower_bounds) {
+                if row < base { return Err(LlamaError::format("QSA row below attention window")) }
+                rows.extend_from_slice(&(row - base).to_le_bytes());
+            }
+            if layout.attention_key_lower_bounds.is_empty() {
+                rows.resize(n * 8, 0);
+            }
+            if rows.len() != self.ctx.tensors()[bounds].nbytes() {
+                return Err(LlamaError::format("QSA window bounds length mismatch"));
+            }
+            writes.push((bounds, rows));
+        }
+        Ok(writes)
+    }
+
     pub(super) fn decode(&self) -> &HybridDecodeGraph {
         &self.decode
     }
@@ -2886,8 +3880,7 @@ impl Compiled {
         let split = host_split_enabled();
         let t_wall = split.then(Instant::now);
         let t_pre = split.then(Instant::now);
-        validate_hybrid_decode_layout(&self.ctx, &self.spec, &self.decode, layout)?;
-        let writes = build_hybrid_decode_writes(&self.ctx, &self.spec, &self.decode, input, layout)?;
+        let writes = self.input_writes(input, layout)?;
         let host_pre_ms = t_pre
             .map(|start| start.elapsed().as_secs_f64() * 1e3)
             .unwrap_or(0.0);
@@ -2969,8 +3962,7 @@ impl Compiled {
         layout: &HybridDecodeBatchLayout,
         readout: &[RowReadout],
     ) -> Result<Vec<RowOut>> {
-        validate_hybrid_decode_layout(&self.ctx, &self.spec, &self.decode, layout)?;
-        let writes = build_hybrid_decode_writes(&self.ctx, &self.spec, &self.decode, input, layout)?;
+        let writes = self.input_writes(input, layout)?;
         let view = ExecView {
             state: &self.state,
             arena: &self.arena,
@@ -3029,7 +4021,11 @@ impl Compiled {
         self.state
             .scratch_acts
             .borrow_mut()
-            .ensure(act_scratch_bytes(self.state.features.sm_count, CudaScratchSpec::default()), "graph act scratch")?;
+            .ensure(
+                act_scratch_bytes(self.state.features.sm_count, CudaScratchSpec::default())
+                    .max(self.plan.moe_scratch_bytes),
+                "graph act scratch",
+            )?;
         self.state
             .scratch_weights
             .borrow_mut()
@@ -3131,6 +4127,7 @@ impl Compiled {
                                 | KernelSel::CopyViewTo
                                 | KernelSel::SetRows { .. }
                                 | KernelSel::SetRowsQ8
+                                | KernelSel::SetRowsFp8 { .. }
                                 | KernelSel::DequantQ8
                                 | KernelSel::Unary(_)
                                 | KernelSel::Glu(_)
@@ -3162,7 +4159,8 @@ impl Compiled {
                         eprintln!(
                             "cuda.graph: captured launched={} plan_nodes={} \
                              fused_mmvq={} fused_rms={} fused_unary={} fused_ssm={} \
-                             fused_gdn_state={} plan_ms={:.1} extras={:?} glu_prev={:?}",
+                             fused_gdn_state={} fused_moe_router={} fused_moe_swiglu={} \
+                             plan_ms={:.1} extras={:?} glu_prev={:?}",
                             launched,
                             self.plan.nodes.len(),
                             self.plan.fused_mmvq,
@@ -3170,6 +4168,8 @@ impl Compiled {
                             self.plan.fused_unary,
                             self.plan.fused_ssm,
                             self.plan.fused_gdn_state,
+                            self.plan.fused_moe_router,
+                            self.plan.fused_moe_swiglu,
                             self.plan.plan_ms,
                             extras,
                             glu_prev
@@ -3399,6 +4399,12 @@ impl ExecView<'_> {
         wanted: &[TensorId],
     ) -> Result<BTreeMap<TensorId, Vec<u8>>> {
         self.write_inputs_borrowed(writes)?;
+        if self.plan.moe_scratch_bytes > 0 {
+            self.state
+                .scratch_acts
+                .borrow_mut()
+                .ensure(self.plan.moe_scratch_bytes, "moe act scratch")?;
+        }
         for index in 0..self.plan.nodes.len() {
             self.dispatch_node(index)
                 .map_err(|err| LlamaError::format(format!("node {index}: {err:?}")))?;
@@ -3632,6 +4638,59 @@ impl ExecView<'_> {
                 };
                 check(err, "get_rows")
             }
+            KernelSel::GetRowsF32_4d => {
+                let s_id = self.src_id(&t, 0)?;
+                let rows_id = self.src_id(&t, 1)?;
+                let s = &tensors[s_id];
+                let rows = &tensors[rows_id];
+                check(
+                    unsafe {
+                        try_get_rows_f32_4d(
+                            self.ptr_of(s_id)? as *const f32,
+                            self.ptr_of(rows_id)? as *const i32,
+                            self.ptr_of(node_id)? as *mut f32,
+                            s.ne,
+                            rows.ne,
+                            s.nb,
+                            rows.nb,
+                            t.nb,
+                            stream,
+                        )
+                    },
+                    "get_rows_f32_4d",
+                )
+            }
+            KernelSel::GetRowsF8E4M3 => {
+                let s_id = self.src_id(&t, 0)?;
+                let rows_id = self.src_id(&t, 1)?;
+                let rows = &tensors[rows_id];
+                let nrows = (rows.ne[0] * rows.ne[1] * rows.ne[2]) as u32;
+                check(
+                    unsafe {
+                        get_rows_f8_e4m3_f32(
+                            self.ptr_of(s_id)?,
+                            self.ptr_of(rows_id)?,
+                            self.ptr_of(node_id)?,
+                            t.ne[0] as u32,
+                            nrows,
+                            stream,
+                        )
+                    },
+                    "get_rows_f8_e4m3",
+                )
+            }
+            KernelSel::SetRowsFp8 { d, heads } => {
+                let src = self.src_id(&t, 0)?;
+                let rows = self.src_id(&t, 1)?;
+                // SAFETY: the planner checked the scale headers and source
+                // stride. The session validates absolute scatter indices.
+                check(unsafe {
+                    makepad_ai_cuda::splash_llm::decode::set_rows_fp8(
+                        self.ptr_of(src)?, self.ptr_of(rows)?.cast(), self.ptr_of(node_id)?,
+                        d, heads, tensors[src].ne[1] as usize, tensors[src].nb[1], stream,
+                    )
+                }, "set_rows E4M3")
+            }
             KernelSel::SetRowsQ8 => {
                 let s_id = self.src_id(&t, 0)?;
                 let rows_id = self.src_id(&t, 1)?;
@@ -3778,6 +4837,26 @@ impl ExecView<'_> {
                     "fattn_mma",
                 )
             }
+            KernelSel::FlashFp8 => {
+                let q = &tensors[self.src_id(&t, 0)?];
+                let k = &tensors[self.src_id(&t, 1)?];
+                let v = &tensors[self.src_id(&t, 2)?];
+                let mask = &tensors[self.src_id(&t, 3)?];
+                let scratch = self.state.scratch_acts.borrow();
+                // SAFETY: the planner checked all shapes and window extents.
+                // The shared scratch allocation is stable throughout capture.
+                check(unsafe {
+                    makepad_ai_cuda::splash_llm_fattn::try_fattn_fp8(
+                        self.ptr_of(q.id)?, self.ptr_of(k.id)?, self.ptr_of(v.id)?,
+                        self.ptr_of(mask.id)?, self.ptr_of(node_id)?,
+                        q.ne[0] as usize, v.ne[0] as usize, k.ne[1] as usize,
+                        q.ne[1] as usize, q.ne[2] as usize, k.ne[2] as usize,
+                        t.op_param_f32(0), q.nb[1], q.nb[2], k.nb[1], v.nb[1],
+                        mask.nb[1], mask.desc.ty == TensorType::F32,
+                        scratch.ptr.cast(), scratch.size, stream,
+                    )
+                }, "fattn E4M3")
+            }
             KernelSel::FlashVec => {
                 let q_id = self.src_id(&t, 0)?;
                 let k_id = self.src_id(&t, 1)?;
@@ -3828,6 +4907,136 @@ impl ExecView<'_> {
                         )
                     },
                     "fattn_vec",
+                )
+            }
+            KernelSel::QsaSparse { q_pos_id } => {
+                let q_id = self.src_id(&t, 0)?;
+                let k_id = self.src_id(&t, 1)?;
+                let v_id = self.src_id(&t, 2)?;
+                let q = &tensors[q_id];
+                let k = &tensors[k_id];
+                let v = &tensors[v_id];
+                let scale = t.op_param_f32(0);
+                let block_size = t.op_param_i32(4).max(1) as usize;
+                let top_blocks = t.op_param_i32(5).max(1) as usize;
+                let sink_blocks = t.op_param_i32(6).max(0) as usize;
+                let local_window = t.op_param_i32(7).max(0) as usize;
+                let d = q.ne[0] as usize;
+                let n_q = q.ne[1] as usize;
+                let h_q = q.ne[2] as usize;
+                let n_kv = k.ne[1] as usize;
+                let h_kv = k.ne[2] as usize;
+                let n_blocks = n_kv.div_ceil(block_size);
+                let local_blocks = local_window.div_ceil(block_size);
+                let max_sel = (sink_blocks + top_blocks + local_blocks).min(n_blocks).max(1);
+                let kv_fmt = qsa_kv_format(k.desc.ty).ok_or_else(|| {
+                    LlamaError::format(format!("qsa unsupported KV format {}", k.desc.ty.name()))
+                })?;
+                let k_blk_bytes = align_256(n_blocks * d * 4);
+                let scores_bytes = align_256(n_q * n_blocks * 4);
+                let sel_bytes = align_256(n_q * max_sel * 4);
+                let cnt_bytes = align_256(n_q * 4);
+                let total_bytes = k_blk_bytes + scores_bytes + sel_bytes + cnt_bytes;
+                let base = self
+                    .state
+                    .scratch_acts
+                    .borrow_mut()
+                    .ensure(total_bytes.max(1), "qsa sparse scratch")?
+                    as *mut u8;
+                let k_blk_ptr = base as *mut c_void;
+                let scores_ptr = unsafe { base.add(k_blk_bytes) as *mut c_void };
+                let sel_ptr = unsafe { base.add(k_blk_bytes + scores_bytes) as *mut c_void };
+                let cnt_ptr =
+                    unsafe { base.add(k_blk_bytes + scores_bytes + sel_bytes) as *mut c_void };
+                let q_ptr = self.ptr_of(q_id)?;
+                let k_ptr = self.ptr_of(k_id)?;
+                let v_ptr = self.ptr_of(v_id)?;
+                let q_pos_ptr = self.ptr_of(q_pos_id)?;
+                let q_lower = if kv_fmt == QsaKvFormat::F8E4M3 {
+                    // SAFETY: the bounds input contains two n_q-element i32 arrays.
+                    unsafe { q_pos_ptr.byte_add(n_q * 4).cast_const() }
+                } else { std::ptr::null() };
+                let dst_ptr = self.ptr_of(node_id)?;
+                check(
+                    try_qsa_update_block_keys_f32(
+                        kv_fmt,
+                        k_ptr,
+                        k_blk_ptr,
+                        d,
+                        h_kv,
+                        n_kv,
+                        block_size,
+                        0,
+                        n_blocks,
+                        k.nb[1],
+                        k.nb[2],
+                        stream,
+                    ),
+                    "qsa_update_block_keys",
+                )?;
+                check(
+                    try_qsa_score_blocks_strided_f32(
+                        q_ptr,
+                        k_blk_ptr,
+                        q_pos_ptr,
+                        q_lower,
+                        scores_ptr,
+                        d,
+                        q.nb[1],
+                        n_q,
+                        n_blocks,
+                        block_size,
+                        scale,
+                        stream,
+                    ),
+                    "qsa_score_blocks",
+                )?;
+                check(
+                    try_qsa_select_blocks_i32(
+                        scores_ptr,
+                        q_pos_ptr,
+                        q_lower,
+                        sel_ptr,
+                        cnt_ptr,
+                        n_q,
+                        n_blocks,
+                        block_size,
+                        sink_blocks,
+                        top_blocks,
+                        local_blocks,
+                        max_sel,
+                        stream,
+                    ),
+                    "qsa_select_blocks",
+                )?;
+                check(
+                    try_qsa_fattn_sparse(
+                        kv_fmt,
+                        q_ptr,
+                        k_ptr,
+                        v_ptr,
+                        sel_ptr,
+                        cnt_ptr,
+                        q_pos_ptr,
+                        q_lower,
+                        dst_ptr,
+                        d,
+                        h_q,
+                        h_kv,
+                        n_q,
+                        n_kv,
+                        block_size,
+                        max_sel,
+                        scale,
+                        q.nb[2],
+                        q.nb[1],
+                        k.nb[1],
+                        k.nb[2],
+                        v.nb[1],
+                        v.nb[2],
+                        stream,
+                    ),
+                    "qsa_fattn_sparse",
                 )
             }
             KernelSel::FlashDecode => {
@@ -4288,6 +5497,233 @@ impl ExecView<'_> {
                     "glu",
                 )
             }
+            KernelSel::GluStrided(op) => {
+                let a_id = self.src_id(&t, 0)?;
+                let b_id = self.src_id(&t, 1)?;
+                let a = &tensors[a_id];
+                let b = &tensors[b_id];
+                check(
+                    unsafe {
+                        try_glu_strided_f32(
+                            self.ptr_of(a_id)? as *const f32,
+                            self.ptr_of(b_id)? as *const f32,
+                            self.ptr_of(node_id)? as *mut f32,
+                            op,
+                            t.ne,
+                            a.nb,
+                            b.nb,
+                            t.nb,
+                            stream,
+                        )
+                    },
+                    "glu_strided",
+                )
+            }
+            KernelSel::SumRows => {
+                let s_id = self.src_id(&t, 0)?;
+                let s = &tensors[s_id];
+                check(
+                    unsafe {
+                        try_sum_rows_f32(
+                            self.ptr_of(s_id)? as *const f32,
+                            self.ptr_of(node_id)? as *mut f32,
+                            s.ne[0] as i32,
+                            s.ne[1] as i32,
+                            s.ne[2] as i32,
+                            s.ne[3] as i32,
+                            s.nb[0],
+                            s.nb[1],
+                            s.nb[2],
+                            s.nb[3],
+                            t.nb[1],
+                            t.nb[2],
+                            t.nb[3],
+                            stream,
+                        )
+                    },
+                    "sum_rows",
+                )
+            }
+            KernelSel::Clamp => {
+                let s_id = self.src_id(&t, 0)?;
+                let s = &tensors[s_id];
+                check(
+                    unsafe {
+                        try_clamp_f32(
+                            self.ptr_of(s_id)? as *const f32,
+                            self.ptr_of(node_id)? as *mut f32,
+                            t.ne,
+                            t.op_param_f32(4),
+                            t.op_param_f32(5),
+                            s.nb,
+                            t.nb,
+                            stream,
+                        )
+                    },
+                    "clamp",
+                )
+            }
+            KernelSel::Scale => {
+                let s_id = self.src_id(&t, 0)?;
+                let s = &tensors[s_id];
+                check(
+                    unsafe {
+                        try_scale_f32(
+                            self.ptr_of(s_id)? as *const f32,
+                            self.ptr_of(node_id)? as *mut f32,
+                            t.ne,
+                            t.op_param_f32(1),
+                            s.nb,
+                            t.nb,
+                            stream,
+                        )
+                    },
+                    "scale",
+                )
+            }
+            KernelSel::Repeat => {
+                let s_id = self.src_id(&t, 0)?;
+                let s = &tensors[s_id];
+                check(
+                    unsafe {
+                        try_repeat_f32(
+                            self.ptr_of(s_id)? as *const f32,
+                            self.ptr_of(node_id)? as *mut f32,
+                            s.ne,
+                            t.ne,
+                            s.nb,
+                            t.nb,
+                            stream,
+                        )
+                    },
+                    "repeat",
+                )
+            }
+            KernelSel::Argsort { desc } => {
+                let s_id = self.src_id(&t, 0)?;
+                let s = &tensors[s_id];
+                check(
+                    unsafe {
+                        try_argsort_f32(
+                            self.ptr_of(s_id)? as *const f32,
+                            self.ptr_of(node_id)? as *mut i32,
+                            s.ne[0] as i32,
+                            s.ne[1] as i32,
+                            s.ne[2] as i32,
+                            s.ne[3] as i32,
+                            desc,
+                            s.nb[1],
+                            s.nb[2],
+                            s.nb[3],
+                            t.nb[1],
+                            t.nb[2],
+                            t.nb[3],
+                            stream,
+                        )
+                    },
+                    "argsort",
+                )
+            }
+            KernelSel::TopK => {
+                let s_id = self.src_id(&t, 0)?;
+                let s = &tensors[s_id];
+                check(
+                    unsafe {
+                        try_topk_f32(
+                            self.ptr_of(s_id)? as *const f32,
+                            self.ptr_of(node_id)? as *mut i32,
+                            s.ne[0] as i32,
+                            t.ne[0] as i32,
+                            s.ne[1] as i32,
+                            s.ne[2] as i32,
+                            s.ne[3] as i32,
+                            s.nb[1],
+                            s.nb[2],
+                            s.nb[3],
+                            t.nb[1],
+                            t.nb[2],
+                            t.nb[3],
+                            stream,
+                        )
+                    },
+                    "top_k",
+                )
+            }
+            KernelSel::MoeRouterFused {
+                logits,
+                selected_ids,
+                out_weights,
+                gating,
+                normalize,
+                weight_scale,
+            } => {
+                let logits_t = &tensors[logits];
+                let sel_t = &tensors[selected_ids];
+                let n_experts = logits_t.ne[0] as i32;
+                let n_tokens = logits_t.ne[1] as i32;
+                let top_k = sel_t.ne[0] as i32;
+                check(
+                    unsafe {
+                        try_moe_router_topk_f32(
+                            self.ptr_of(logits)? as *const f32,
+                            self.ptr_of(selected_ids)? as *mut i32,
+                            self.ptr_of(out_weights)? as *mut f32,
+                            n_experts,
+                            top_k,
+                            n_tokens,
+                            gating,
+                            normalize,
+                            weight_scale,
+                            logits_t.nb[1] / 4,
+                            sel_t.nb[1] / 4,
+                            top_k as usize,
+                            stream,
+                        )
+                    },
+                    "moe_router_topk",
+                )
+            }
+            KernelSel::MulMatId { kind } => {
+                let w_id = self.src_id(&t, 0)?;
+                let act_id = self.src_id(&t, 1)?;
+                let ids_id = self.src_id(&t, 2)?;
+                self.dispatch_mul_mat_id(&t, kind, w_id, None, act_id, ids_id, false)
+            }
+            KernelSel::MulMatIdFusedSwiglu {
+                kind,
+                up_w,
+                gate_w,
+                act,
+                ids,
+                merged,
+            } => self.dispatch_mul_mat_id(&t, kind, up_w, Some(gate_w), act, ids, merged),
+            KernelSel::MmvF8E4M3 => {
+                let a_id = self.src_id(&t, 0)?;
+                let b_id = self.src_id(&t, 1)?;
+                let a = &tensors[a_id];
+                let b = &tensors[b_id];
+                let k = a.ne[0] as i32;
+                let n = a.ne[1] as i32;
+                let m = (b.ne[1] * b.ne[2] * b.ne[3]) as i32;
+                check(
+                    unsafe {
+                        try_mmv_f8e4m3(
+                            self.ptr_of(a_id)?,
+                            self.ptr_of(b_id)? as *const f32,
+                            self.ptr_of(node_id)? as *mut f32,
+                            k,
+                            n,
+                            m,
+                            a.nb[1],
+                            b.nb[1] / 4,
+                            t.nb[1] / 4,
+                            stream,
+                        )
+                    },
+                    "mmv_f8e4m3",
+                )
+            }
+            KernelSel::GemmF8E4M3 => self.gemm_f8e4m3(&t),
             KernelSel::Binary(op) => {
                 let a_id = self.src_id(&t, 0)?;
                 let b_id = self.src_id(&t, 1)?;
@@ -4459,31 +5895,11 @@ impl ExecView<'_> {
                 let n_total = b.ne[1] * b.ne[2] * b.ne[3];
                 let n = i32::try_from(n_total)
                     .map_err(|_| LlamaError::format("f32 GEMM column count exceeds i32"))?;
-                let (m, k) = (a.ne[1] as i32, a.ne[0] as i32);
-                let alpha = 1.0f32;
-                let beta = 0.0f32;
-                let status = unsafe {
-                    cublasSgemm_v2(
-                        self.state.blas,
-                        CUBLAS_OP_T,
-                        CUBLAS_OP_N,
-                        m,
-                        n,
-                        k,
-                        &alpha,
-                        self.ptr_of(a_id)? as *const f32,
-                        k,
-                        self.ptr_of(b_id)? as *const f32,
-                        k,
-                        &beta,
-                        self.ptr_of(node_id)? as *mut f32,
-                        m,
-                    )
-                };
-                if status != CUBLAS_STATUS_SUCCESS {
-                    return Err(LlamaError::format(format!("cublas sgemm failed: {status}")));
-                }
-                Ok(())
+                let (m, k) = (a.ne[1] as usize, a.ne[0] as usize);
+                // SAFETY: the contiguous tensors cover M×K, N×K and N×M.
+                unsafe { self.state.gemm.run(stream, GemmInput::F32, m, n as usize, k, m,
+                    self.ptr_of(a_id)?, self.ptr_of(b_id)?, self.ptr_of(node_id)?, false) }
+                    .map_err(LlamaError::format)
             }
             KernelSel::GemmBf16 => {
                 let a_id = self.src_id(&t, 0)?;
@@ -4501,19 +5917,10 @@ impl ExecView<'_> {
                 check(unsafe {
                     cast_f32_bf16(self.ptr_of(b_id)?, scratch, k, n, b.nb[0], b.nb[1], stream)
                 }, "bf16 GEMM activation cast")?;
-                let alpha = 1.0f32;
-                let beta = 0.0f32;
-                let status = unsafe {
-                    cublasGemmEx(self.state.blas, CUBLAS_OP_T, CUBLAS_OP_N, m, n, k,
-                        &alpha as *const f32 as *const c_void, self.ptr_of(a_id)?, CUDA_R_16BF, k,
-                        scratch, CUDA_R_16BF, k, &beta as *const f32 as *const c_void,
-                        self.ptr_of(node_id)?, CUDA_R_32F, m, CUBLAS_COMPUTE_32F,
-                        CUBLAS_GEMM_DEFAULT_TENSOR_OP)
-                };
-                if status != CUBLAS_STATUS_SUCCESS {
-                    return Err(LlamaError::format(format!("cublas bf16 GEMM failed: {status}")));
-                }
-                Ok(())
+                // SAFETY: the scratch holds N cast rows of K packed bf16 values.
+                unsafe { self.state.gemm.run(stream, GemmInput::Bf16, m as usize, n as usize,
+                    k as usize, m as usize, self.ptr_of(a_id)?, scratch, self.ptr_of(node_id)?, false) }
+                    .map_err(LlamaError::format)
             }
             KernelSel::GemmF16 => {
                 let a_id = self.src_id(&t, 0)?;
@@ -4560,36 +5967,11 @@ impl ExecView<'_> {
                     },
                     "f16 GEMM activation cast",
                 )?;
-                let alpha = 1.0f32;
-                for (act_ptr, beta) in [(hi_ptr, 0.0f32), (lo_ptr, 1.0f32)] {
-                    let status = unsafe {
-                        cublasGemmEx(
-                            self.state.blas,
-                            CUBLAS_OP_T,
-                            CUBLAS_OP_N,
-                            m as i32,
-                            n as i32,
-                            k as i32,
-                            &alpha as *const f32 as *const c_void,
-                            self.ptr_of(a_id)?,
-                            CUDA_R_16F,
-                            k as i32,
-                            act_ptr,
-                            CUDA_R_16F,
-                            k as i32,
-                            &beta as *const f32 as *const c_void,
-                            self.ptr_of(node_id)?,
-                            CUDA_R_32F,
-                            m as i32,
-                            CUBLAS_COMPUTE_32F,
-                            CUBLAS_GEMM_DEFAULT_TENSOR_OP,
-                        )
-                    };
-                    if status != CUBLAS_STATUS_SUCCESS {
-                        return Err(LlamaError::format(format!(
-                            "cublas f16 gemm failed: {status}"
-                        )));
-                    }
+                for (act_ptr, accumulate) in [(hi_ptr, false), (lo_ptr, true)] {
+                    // SAFETY: each half of the scratch holds N×K packed f16s.
+                    unsafe { self.state.gemm.run(stream, GemmInput::F16, m, n, k, m,
+                        self.ptr_of(a_id)?, act_ptr, self.ptr_of(node_id)?, accumulate) }
+                        .map_err(LlamaError::format)?;
                 }
                 Ok(())
             }
@@ -5148,36 +6530,249 @@ impl ExecView<'_> {
                 },
                 "slab dequant",
             )?;
-            let alpha = 1.0f32;
-            let beta_scalar = 0.0f32;
-            let status = unsafe {
-                cublasGemmEx(
-                    self.state.blas,
-                    CUBLAS_OP_T,
-                    CUBLAS_OP_N,
-                    rc as i32,
-                    m as i32,
-                    k as i32,
-                    &alpha as *const f32 as *const c_void,
-                    slab_ptr,
-                    CUDA_R_16BF,
-                    k as i32,
-                    act_ptr,
-                    CUDA_R_16BF,
-                    k as i32,
-                    &beta_scalar as *const f32 as *const c_void,
-                    (d_base as *mut f32).add(r0) as *mut c_void,
-                    CUDA_R_32F,
-                    n as i32,
-                    CUBLAS_COMPUTE_32F,
-                    CUBLAS_GEMM_DEFAULT_TENSOR_OP,
-                )
-            };
-            if status != CUBLAS_STATUS_SUCCESS {
-                return Err(LlamaError::format(format!(
-                    "cublas quantized GEMM failed: {status}"
-                )));
+            // SAFETY: the slab covers rc×K, and each output column retains stride n.
+            unsafe { self.state.gemm.run(stream, GemmInput::Bf16, rc, m, k, n,
+                slab_ptr, act_ptr, (d_base as *mut f32).add(r0).cast(), false) }
+                .map_err(LlamaError::format)?;
+            r0 += rc;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_mul_mat_id(
+        &self,
+        dst: &Tensor,
+        kind: MoeWeightKind,
+        up_w_id: TensorId,
+        gate_w_id: Option<TensorId>,
+        act_id: TensorId,
+        ids_id: TensorId,
+        merged: bool,
+    ) -> Result<()> {
+        let tensors = self.ctx.tensors();
+        let up_w = &tensors[up_w_id];
+        let act = &tensors[act_id];
+        let ids = &tensors[ids_id];
+        let k = up_w.ne[0] as usize;
+        let n = dst.ne[0] as usize;
+        let n_experts = up_w.ne[2] as usize;
+        let ne11 = act.ne[1] as usize;
+        let m = act.ne[2] as usize;
+        let top_k = ids.ne[0] as usize;
+        let row_bytes = up_w.nb[1];
+        let expert_bytes = up_w.nb[2];
+        let stream = self.state.stream;
+
+        let (up_ptr, gate_ptr) = match gate_w_id {
+            Some(_) if merged => {
+                let base = self.ptr_of(up_w_id)?;
+                let up_shifted = unsafe { (base as *const u8).add(n * row_bytes) as *const c_void };
+                (up_shifted, base as *const c_void)
             }
+            Some(gw_id) => (self.ptr_of(up_w_id)? as *const c_void, self.ptr_of(gw_id)? as *const c_void),
+            None => (self.ptr_of(up_w_id)? as *const c_void, std::ptr::null()),
+        };
+
+        let use_grouped = m >= MOE_GROUPED_MIN_M && n_experts <= MOE_MAX_EXPERTS;
+        let q81_bytes = if kind.is_quantized() {
+            align_256(moe_q81_scratch_bytes(k, ne11, m))
+        } else {
+            0
+        };
+        let ws_layout = if use_grouped {
+            MoeGroupWorkspaceLayout::for_shape(n_experts, m * top_k)
+        } else {
+            MoeGroupWorkspaceLayout {
+                sorted_pairs_offset: 0,
+                expert_offsets_offset: 0,
+                expert_tile_offsets_offset: 0,
+                total_bytes: 0,
+            }
+        };
+        let total_scratch = q81_bytes + align_256(ws_layout.total_bytes);
+        let scratch_base = if total_scratch > 0 {
+            self.state
+                .scratch_acts
+                .borrow_mut()
+                .ensure(total_scratch, "moe scratch")? as *mut u8
+        } else {
+            std::ptr::null_mut()
+        };
+
+        let act_or_q81: *const c_void = if kind.is_quantized() {
+            check(
+                unsafe {
+                    try_moe_quantize_q81(
+                        self.ptr_of(act_id)? as *const f32,
+                        scratch_base as *mut c_void,
+                        k as i32,
+                        ne11 as i32,
+                        m as i32,
+                        act.nb[1],
+                        act.nb[2],
+                        stream,
+                    )
+                },
+                "moe_quantize_q81",
+            )?;
+            scratch_base as *const c_void
+        } else {
+            self.ptr_of(act_id)? as *const c_void
+        };
+
+        if use_grouped {
+            let ws_base = unsafe { scratch_base.add(q81_bytes) };
+            let sorted_pairs = unsafe { ws_base.add(ws_layout.sorted_pairs_offset) as *mut u32 };
+            let expert_offsets = unsafe { ws_base.add(ws_layout.expert_offsets_offset) as *mut u32 };
+            let expert_tile_offsets =
+                unsafe { ws_base.add(ws_layout.expert_tile_offsets_offset) as *mut u32 };
+            check(
+                unsafe {
+                    try_moe_group_tokens(
+                        self.ptr_of(ids_id)? as *const i32,
+                        sorted_pairs,
+                        expert_offsets,
+                        expert_tile_offsets,
+                        n_experts as i32,
+                        top_k as i32,
+                        m as i32,
+                        ids.nb[1] / 4,
+                        stream,
+                    )
+                },
+                "moe_group_tokens",
+            )?;
+            let grid_x = (self.state.features.sm_count.max(1) as u32) * 2;
+            check(
+                unsafe {
+                    try_moe_grouped_gemm_with_options(
+                        kind,
+                        up_ptr,
+                        gate_ptr,
+                        act_or_q81,
+                        sorted_pairs,
+                        expert_offsets,
+                        expert_tile_offsets,
+                        self.ptr_of(dst.id)? as *mut f32,
+                        k as i32,
+                        n as i32,
+                        n_experts as i32,
+                        ne11 as i32,
+                        top_k as i32,
+                        grid_x,
+                        row_bytes,
+                        expert_bytes,
+                        act.nb[1],
+                        act.nb[2],
+                        dst.nb[1],
+                        dst.nb[2],
+                        0.0,
+                        self.state.grouped_fp8,
+                        stream,
+                    )
+                },
+                "moe_grouped_gemm",
+            )
+        } else {
+            check(
+                unsafe {
+                    try_mul_mat_id_mmvq_fused(
+                        kind,
+                        up_ptr,
+                        gate_ptr,
+                        act_or_q81,
+                        self.ptr_of(ids_id)? as *const i32,
+                        self.ptr_of(dst.id)? as *mut f32,
+                        k as i32,
+                        n as i32,
+                        ne11 as i32,
+                        top_k as i32,
+                        m as i32,
+                        row_bytes,
+                        expert_bytes,
+                        act.nb[1],
+                        act.nb[2],
+                        ids.nb[1],
+                        dst.nb[1],
+                        dst.nb[2],
+                        stream,
+                    )
+                },
+                "mul_mat_id_mmvq_fused",
+            )
+        }
+    }
+
+    fn gemm_f8e4m3(&self, t: &Tensor) -> Result<()> {
+        let tensors = self.ctx.tensors();
+        let a_id = self.src_id(t, 0)?;
+        let b_id = self.src_id(t, 1)?;
+        let a = &tensors[a_id];
+        let b = &tensors[b_id];
+        let k = a.ne[0] as usize;
+        let n = a.ne[1] as usize;
+        let m = b.ne[1] as usize;
+        let stream = self.state.stream;
+
+        if let Some(plan) = makepad_ai_cuda::splash_quant::NativeLinear::select(
+            TensorType::F8E4M3 as u32, m, k, n,
+        ).map_err(LlamaError::format)?.filter(|plan| plan.supports_part(n)) {
+            let scratch = self.state.scratch_acts.borrow_mut()
+                .ensure(plan.scratch_bytes(), "FP8 activation scratch")?;
+            // SAFETY: selection requires contiguous 2D F32 activations and
+            // output, and a raw E4M3 matrix. The stream orders scratch reuse.
+            return unsafe { plan.project(self.ptr_of(b_id)?, self.ptr_of(a_id)?, n,
+                self.ptr_of(t.id)?.cast(), scratch, true, stream) }.map_err(LlamaError::format);
+        }
+
+        let act_bytes = k * m * 2;
+        let act_ptr = self
+            .state
+            .scratch_acts
+            .borrow_mut()
+            .ensure(act_bytes, "f8e4m3 activation scratch")?;
+        check(
+            unsafe {
+                cast_f32_bf16(
+                    self.ptr_of(b_id)?,
+                    act_ptr,
+                    k as i32,
+                    m as i32,
+                    b.nb[0],
+                    b.nb[1],
+                    stream,
+                )
+            },
+            "f8e4m3 activation cast",
+        )?;
+
+        let slab_rows = (GEMM_SLAB_BYTES / (k * 2)).clamp(1, n);
+        let slab_ptr = self
+            .state
+            .scratch_weights
+            .borrow_mut()
+            .ensure(slab_rows * k * 2, "f8e4m3 weight slab scratch")?;
+        let a_base = self.ptr_of(a_id)?;
+        let d_base = self.ptr_of(t.id)?;
+        let mut r0 = 0usize;
+        while r0 < n {
+            let rc = slab_rows.min(n - r0);
+            check(
+                unsafe {
+                    dequant_f8_e4m3_bf16(
+                        (a_base as *const u8).add(r0 * k) as *const c_void,
+                        slab_ptr,
+                        (rc * k) as u32,
+                        stream,
+                    )
+                },
+                "f8e4m3 slab dequant",
+            )?;
+            // SAFETY: the slab covers rc×K, and each output column retains stride n.
+            unsafe { self.state.gemm.run(stream, GemmInput::Bf16, rc, m, k, n,
+                slab_ptr, act_ptr, (d_base as *mut f32).add(r0).cast(), false) }
+                .map_err(LlamaError::format)?;
             r0 += rc;
         }
         Ok(())
@@ -5929,4 +7524,1247 @@ fn splash_preloaded_runtime_captures_llm_op() {
     drop(graph);
     device.free(data).unwrap();
     assert_eq!(f32::from_le_bytes(output), 9.0);
+}
+
+#[cfg(test)]
+mod moe_graph_tests {
+    use super::*;
+    use crate::cuda_exec::{CudaExecRuntime, CudaGraphOptions};
+    use crate::{BufferUsage, Context, GluOp, Graph, InitParams, SortOrder, TensorId, TensorType, UnaryOp};
+    use makepad_ai_loader::quant::{self, f16_to_f32, f32_to_f16, f32_to_f16_rn, f8_e4m3_to_f32};
+    use makepad_ai_loader::quant_iq;
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u32 {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (self.0 >> 33) as u32
+        }
+        fn unit(&mut self) -> f32 {
+            (self.next() % 2_000_001) as f32 / 1_000_000.0 - 1.0
+        }
+        fn bytes(&mut self, n: usize) -> Vec<u8> {
+            (0..n).map(|_| self.next() as u8).collect()
+        }
+    }
+
+    fn f32_to_bf16(v: f32) -> u16 {
+        let b = v.to_bits();
+        ((b + 0x7fff + ((b >> 16) & 1)) >> 16) as u16
+    }
+
+    fn put_half(b: &mut [u8], at: usize, v: f32) {
+        b[at..at + 2].copy_from_slice(&f32_to_f16(v).to_le_bytes());
+    }
+
+    fn random_weights(rng: &mut Rng, ty: TensorType, total_rows: usize, k: usize) -> (Vec<u8>, Vec<f32>) {
+        let kind = moe_weight_kind(ty).expect("supported MoE weight type");
+        let (blk_bytes, blk_elems, _) = kind.layout();
+        let row_bytes = (k / blk_elems) * blk_bytes;
+        let mut raw = vec![0u8; total_rows * row_bytes];
+        let mut deq = vec![0f32; total_rows * k];
+        for r in 0..total_rows {
+            let row_raw = &mut raw[r * row_bytes..(r + 1) * row_bytes];
+            let row_deq = &mut deq[r * k..(r + 1) * k];
+            match ty {
+                TensorType::F32 => {
+                    for c in 0..k {
+                        let v = rng.unit();
+                        row_raw[c * 4..(c + 1) * 4].copy_from_slice(&v.to_le_bytes());
+                        row_deq[c] = v;
+                    }
+                }
+                TensorType::F16 => {
+                    for c in 0..k {
+                        let h = f32_to_f16(rng.unit());
+                        row_raw[c * 2..(c + 1) * 2].copy_from_slice(&h.to_le_bytes());
+                        row_deq[c] = f16_to_f32(h);
+                    }
+                }
+                TensorType::BF16 => {
+                    for c in 0..k {
+                        let h = f32_to_bf16(rng.unit());
+                        row_raw[c * 2..(c + 1) * 2].copy_from_slice(&h.to_le_bytes());
+                        row_deq[c] = f32::from_bits(u32::from(h) << 16);
+                    }
+                }
+                TensorType::F8E4M3 => {
+                    for c in 0..k {
+                        let mut b = rng.next() as u8;
+                        if (b & 0x7f) == 0x7f {
+                            b ^= 1;
+                        }
+                        if (b & 0x78) > 0x48 {
+                            b = (b & 0x87) | 0x38;
+                        }
+                        row_raw[c] = b;
+                        row_deq[c] = f8_e4m3_to_f32(b);
+                    }
+                }
+                _ => {
+                    for bi in 0..k / blk_elems {
+                        let blk = &mut row_raw[bi * blk_bytes..(bi + 1) * blk_bytes];
+                        blk.copy_from_slice(&rng.bytes(blk_bytes));
+                        let d = 0.002 + (rng.next() % 1000) as f32 * 0.000008;
+                        let dmin = d * 0.5;
+                        match ty {
+                            TensorType::Q4K | TensorType::Q5K => {
+                                put_half(blk, 0, d);
+                                put_half(blk, 2, dmin);
+                            }
+                            TensorType::Q6K => put_half(blk, 208, d),
+                            TensorType::Q3K => put_half(blk, 108, d),
+                            TensorType::Q8_0
+                            | TensorType::IQ4Xs
+                            | TensorType::IQ4Nl
+                            | TensorType::IQ3S => put_half(blk, 0, d),
+                            _ => unreachable!(),
+                        }
+                        let dst = &mut row_deq[bi * blk_elems..(bi + 1) * blk_elems];
+                        match ty {
+                            TensorType::Q4K => quant::dequantize_q4_k(blk, dst),
+                            TensorType::Q5K => quant::dequantize_q5_k(blk, dst),
+                            TensorType::Q6K => quant::dequantize_q6_k(blk, dst),
+                            TensorType::Q8_0 => quant::dequantize_q8_0(blk, dst),
+                            TensorType::Q3K => quant_iq::dequantize_q3_k(blk, dst),
+                            TensorType::IQ4Xs => quant_iq::dequantize_iq4_xs(blk, dst),
+                            TensorType::IQ4Nl => quant_iq::dequantize_iq4_nl(blk, dst),
+                            TensorType::IQ3S => quant_iq::dequantize_iq3_s(blk, dst),
+                            _ => unreachable!(),
+                        }
+                    }
+                }
+            }
+        }
+        (raw, deq)
+    }
+
+    fn tensor_with(ctx: &mut Context, name: &str, ty: TensorType, dims: &[i64], bytes: &[u8]) -> TensorId {
+        let id = ctx
+            .new_named_tensor(name.to_string(), ty, dims.len(), dims, BufferUsage::Weights)
+            .expect("new weight tensor");
+        ctx.tensor_data_mut(id).expect("weight data")[..bytes.len()].copy_from_slice(bytes);
+        id
+    }
+
+    fn f32_bytes(v: &[f32]) -> Vec<u8> {
+        v.iter().flat_map(|x| x.to_le_bytes()).collect()
+    }
+
+    fn i32_bytes(v: &[i32]) -> Vec<u8> {
+        v.iter().flat_map(|x| x.to_le_bytes()).collect()
+    }
+
+    fn as_f32(b: &[u8]) -> Vec<f32> {
+        b.chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect()
+    }
+
+    fn as_i32(b: &[u8]) -> Vec<i32> {
+        b.chunks_exact(4)
+            .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+            .collect()
+    }
+
+    fn assert_close(label: &str, got: &[f32], want: &[f32], atol: f32, rtol: f32) {
+        assert_eq!(got.len(), want.len(), "{label}: length mismatch");
+        let mut worst = 0.0f32;
+        let mut worst_i = 0usize;
+        for (i, (&g, &w)) in got.iter().zip(want).enumerate() {
+            assert!(g.is_finite(), "{label}[{i}] non-finite: {g}");
+            let err = (g - w).abs();
+            let tol = atol + rtol * w.abs();
+            if err > tol && err > worst {
+                worst = err;
+                worst_i = i;
+            }
+        }
+        assert_eq!(
+            worst, 0.0,
+            "{label}[{worst_i}]: got {} want {} (diff {worst})",
+            got[worst_i], want[worst_i]
+        );
+    }
+
+    fn quantize_act_q81(act: &[f32]) -> Vec<f32> {
+        let mut out = vec![0.0f32; act.len()];
+        for (src, dst) in act.chunks_exact(32).zip(out.chunks_exact_mut(32)) {
+            let amax = src.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+            let d = amax / 127.0;
+            let d16 = f16_to_f32(f32_to_f16_rn(d));
+            for (i, &v) in src.iter().enumerate() {
+                let q = if amax != 0.0 {
+                    (v / d).round().clamp(-127.0, 127.0)
+                } else {
+                    0.0
+                };
+                dst[i] = q * d16;
+            }
+        }
+        out
+    }
+
+    fn cpu_mul_mat_id(
+        w: &[f32],
+        act: &[f32],
+        ids: &[i32],
+        k: usize,
+        n: usize,
+        ne11: usize,
+        top_k: usize,
+        m: usize,
+        ids_stride: usize,
+    ) -> Vec<f32> {
+        let mut out = vec![0.0f32; m * top_k * n];
+        for tok in 0..m {
+            for slot in 0..top_k {
+                let eid = ids[tok * ids_stride + slot] as usize;
+                let a = &act[(tok * ne11 + (slot % ne11)) * k..][..k];
+                for r in 0..n {
+                    let wr = &w[(eid * n + r) * k..][..k];
+                    out[(tok * top_k + slot) * n + r] =
+                        wr.iter().zip(a).map(|(x, y)| (*x as f64) * (*y as f64)).sum::<f64>() as f32;
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn cuda_raw_fp8_decode_and_prefill() {
+        let runtime = CudaExecRuntime::new().expect("CUDA runtime");
+        let (n,k) = (32usize,96usize);
+        let w: Vec<_> = (0..n*k).map(|i| [56,48,184,56][(i+i/k)%4]).collect();
+        let arch = makepad_ai_cuda::ptx_driver::PtxDevice::primary(
+            makepad_ai_cuda::ptx_driver::current_device_ordinal().unwrap()
+        ).unwrap().arch;
+        let native = makepad_ai_cuda::native_mma_enabled() && arch.supports_fp8_mma();
+        for m in [1, MMV_MAX_COLUMNS, MMV_MAX_COLUMNS+1, 19, 128] {
+            let mut ctx = Context::new(InitParams { mem_size: 1 << 20, mem_buffer: None, no_alloc: false });
+            let input: Vec<f32> = (0..m*k).map(|i| if i%32 == 0 { 7.0 }
+                else if (i+i/k)%3 == 0 { -2.0625 } else { 2.0625 }).collect();
+            let a = tensor_with(&mut ctx, "w", TensorType::F8E4M3, &[k as i64,n as i64], &w);
+            let b = tensor_with(&mut ctx, "x", TensorType::F32, &[k as i64,m as i64], &f32_bytes(&input));
+            let out = ctx.mul_mat(a,b,BufferUsage::Activations).unwrap();
+            let experts = tensor_with(&mut ctx, "experts", TensorType::F8E4M3, &[k as i64,n as i64,2], &w.repeat(2));
+            let x = tensor_with(&mut ctx, "tokens", TensorType::F32, &[k as i64,1,m as i64], &f32_bytes(&input));
+            let ids = tensor_with(&mut ctx, "ids", TensorType::I32, &[1,m as i64], &i32_bytes(&vec![1;m]));
+            let grouped = ctx.mul_mat_id(experts,x,ids,BufferUsage::Activations).unwrap();
+            let mut graph = Graph::new();
+            for id in [out,grouped] { graph.build_forward_expand(&ctx,id).unwrap(); }
+            let result = runtime.execute_raw_graph(&ctx,&graph,&[out,grouped],&[],&[out,grouped]).unwrap();
+            // Peak 7 gives scale 1/64 for both the whole tensor and each K32
+            // group. Only activation requantization rounds 2.0625 to 2.
+            for (id, round) in [(out, native && m >= 16), (grouped, native && m >= MOE_GROUPED_MIN_M)] {
+                let mut want = Vec::new();
+                for row in input.chunks_exact(k) {
+                    for col in w.chunks_exact(k) {
+                        want.push(row.iter().zip(col).map(|(&x,&q)| {
+                            let x = if round && x.abs() == 2.0625 { x.signum()*2.0 } else { x };
+                            x*f8_e4m3_to_f32(q)
+                        }).sum());
+                    }
+                }
+                assert_close("raw FP8 matmul", &as_f32(&result[&id]), &want, 2e-4, 2e-4);
+            }
+        }
+    }
+
+    #[test]
+    fn cuda_moe_ops_and_mul_mat_id_parity_across_formats_and_batches() {
+        // This reference uses unrounded F32 activations even in a process
+        // testing the separate E4M3 activation policy.
+        let runtime = Runtime::with_grouped_fp8(false).expect("CUDA runtime");
+        let mut rng = Rng(0x700e_c0da_0001);
+
+        // 1. Standalone Argsort (Asc & Desc), TopK, SumRows, Clamp, Scale, Repeat.
+        {
+            let mut ctx = Context::new(InitParams {
+                mem_size: 32 << 20,
+                mem_buffer: None,
+                no_alloc: false,
+            });
+            let (e, m, top_k) = (128usize, 6usize, 8usize);
+            let mut x = vec![0f32; e * m];
+            for v in &mut x {
+                *v = rng.unit() * 4.0;
+            }
+            // Inject deliberate ties on token 0 to verify deterministic tie-breaking.
+            x[3] = 2.5;
+            x[17] = 2.5;
+            x[99] = 2.5;
+            let x_id = tensor_with(&mut ctx, "x", TensorType::F32, &[e as i64, m as i64], &f32_bytes(&x));
+            let asc = ctx.argsort(x_id, BufferUsage::Activations).unwrap();
+            ctx.tensor_mut(asc).unwrap().set_op_param_i32(0, SortOrder::Asc as i32);
+            let desc = ctx.argsort(x_id, BufferUsage::Activations).unwrap();
+            ctx.tensor_mut(desc).unwrap().set_op_param_i32(0, SortOrder::Desc as i32);
+            let topk = ctx.top_k(x_id, top_k as i64, BufferUsage::Activations).unwrap();
+            let summed = ctx.sum_rows(x_id, BufferUsage::Activations).unwrap();
+            let clamped = ctx.clamp(x_id, -1.25, 1.5, BufferUsage::Activations).unwrap();
+            let scaled = ctx.scale(clamped, 0.75, BufferUsage::Activations).unwrap();
+            let rep_in = tensor_with(
+                &mut ctx,
+                "rep_in",
+                TensorType::F32,
+                &[1, 4, 1],
+                &f32_bytes(&[1.0, 2.0, 3.0, 4.0]),
+            );
+            let repeated = ctx.repeat_4d(rep_in, 2, 4, 3, 1, BufferUsage::Activations).unwrap();
+
+            let mut graph = Graph::new();
+            for out in [asc, desc, topk, summed, scaled, repeated] {
+                graph.build_forward_expand(&ctx, out).unwrap();
+            }
+            let pinned = [asc, desc, topk, summed, scaled, repeated];
+            let res = runtime
+                .execute_raw_graph(&ctx, &graph, &pinned, &[], &pinned)
+                .expect("execute MoE utility ops");
+
+            let got_asc = as_i32(&res[&asc]);
+            let got_desc = as_i32(&res[&desc]);
+            let got_topk = as_i32(&res[&topk]);
+            for tok in 0..m {
+                let row = &x[tok * e..(tok + 1) * e];
+                let mut idx_asc: Vec<i32> = (0..e as i32).collect();
+                idx_asc.sort_by(|&a, &b| {
+                    row[a as usize]
+                        .total_cmp(&row[b as usize])
+                        .then_with(|| a.cmp(&b))
+                });
+                let mut idx_desc: Vec<i32> = (0..e as i32).collect();
+                idx_desc.sort_by(|&a, &b| {
+                    row[b as usize]
+                        .total_cmp(&row[a as usize])
+                        .then_with(|| a.cmp(&b))
+                });
+                assert_eq!(&got_asc[tok * e..(tok + 1) * e], &idx_asc[..], "argsort asc tok {tok}");
+                assert_eq!(&got_desc[tok * e..(tok + 1) * e], &idx_desc[..], "argsort desc tok {tok}");
+                assert_eq!(&got_topk[tok * top_k..(tok + 1) * top_k], &idx_desc[..top_k], "topk tok {tok}");
+            }
+            let want_sum: Vec<f32> = (0..m).map(|t| x[t * e..(t + 1) * e].iter().sum()).collect();
+            assert_close("sum_rows", &as_f32(&res[&summed]), &want_sum, 1e-4, 1e-4);
+            let want_scaled: Vec<f32> = x.iter().map(|&v| v.clamp(-1.25, 1.5) * 0.75).collect();
+            assert_close("clamp+scale", &as_f32(&res[&scaled]), &want_scaled, 1e-6, 1e-6);
+            let got_rep = as_f32(&res[&repeated]);
+            assert_eq!(got_rep.len(), 2 * 4 * 3);
+            for i2 in 0..3 {
+                for i1 in 0..4 {
+                    for i0 in 0..2 {
+                        assert_eq!(got_rep[(i2 * 4 + i1) * 2 + i0], (i1 + 1) as f32);
+                    }
+                }
+            }
+        }
+
+        // 2. Op::MulMatId parity across formats (Q4K, Q8_0, IQ4Xs, IQ3S, F8E4M3, BF16, F16, F32)
+        //    and batch sizes m ∈ {1, 2, 4, 8, 16, 128} (hits both MMVQ and grouped GEMM).
+        let formats = [
+            (TensorType::Q4K, 2e-3f32, 1e-3f32),
+            (TensorType::Q8_0, 2e-3, 1e-3),
+            (TensorType::IQ4Xs, 2e-3, 1e-3),
+            (TensorType::IQ3S, 2e-3, 1e-3),
+            (TensorType::F8E4M3, 2e-4, 2e-4),
+            (TensorType::BF16, 2e-4, 2e-4),
+            (TensorType::F16, 2e-4, 2e-4),
+            (TensorType::F32, 2e-4, 2e-4),
+        ];
+        let (k, n, n_experts, top_k) = (256usize, 32usize, 16usize, 4usize);
+        for &(ty, atol, rtol) in &formats {
+            let is_q = moe_weight_kind(ty).unwrap().is_quantized();
+            let (w_raw, w_deq) = random_weights(&mut rng, ty, n_experts * n, k);
+            for &m in &[1usize, 2, 4, 8, 16, 128] {
+                // Only run m=128 on Q4K, IQ4Xs, IQ3S, F8E4M3 to keep test crisp (< 1s).
+                if m == 128
+                    && !matches!(
+                        ty,
+                        TensorType::Q4K | TensorType::IQ4Xs | TensorType::IQ3S | TensorType::F8E4M3
+                    )
+                {
+                    continue;
+                }
+                let act: Vec<f32> = (0..m * k).map(|_| rng.unit()).collect();
+                let mut ids = vec![0i32; m * top_k];
+                for tok in 0..m {
+                    for s in 0..top_k {
+                        ids[tok * top_k + s] = ((tok * 5 + s * 3 + (rng.next() as usize)) % n_experts) as i32;
+                    }
+                }
+                let mut ctx = Context::new(InitParams {
+                    mem_size: 32 << 20,
+                    mem_buffer: None,
+                    no_alloc: false,
+                });
+                let w_id = tensor_with(&mut ctx, "w", ty, &[k as i64, n as i64, n_experts as i64], &w_raw);
+                let act_id = tensor_with(&mut ctx, "act", TensorType::F32, &[k as i64, 1, m as i64], &f32_bytes(&act));
+                let ids_id = tensor_with(&mut ctx, "ids", TensorType::I32, &[top_k as i64, m as i64], &i32_bytes(&ids));
+                let out = ctx.mul_mat_id(w_id, act_id, ids_id, BufferUsage::Activations).unwrap();
+                let mut graph = Graph::new();
+                graph.build_forward_expand(&ctx, out).unwrap();
+                let res = runtime
+                    .execute_raw_graph(&ctx, &graph, &[out], &[], &[out])
+                    .expect("mul_mat_id graph");
+                let ref_act = if is_q { quantize_act_q81(&act) } else { act };
+                let want = cpu_mul_mat_id(&w_deq, &ref_act, &ids, k, n, 1, top_k, m, top_k);
+                assert_close(&format!("cuda mul_mat_id {} m={m}", ty.name()), &as_f32(&res[&out]), &want, atol, rtol);
+            }
+        }
+    }
+
+    #[test]
+    fn cuda_moe_ffn_qwen35_and_minimax_graphs_with_fusions_and_capture() {
+        let runtime = Runtime::with_grouped_fp8(false).expect("CUDA runtime");
+        let mut rng = Rng(0x9a11_cafe_2026);
+        let (n_embd, ff256, n_experts, top_k) = (256usize, 256usize, 16usize, 4usize);
+
+        // Case A: Merged gate_up (`qwen35moe` / `Qwen4-35B-A3B`) + SoftMax router + CUDA Graph capture!
+        for &m in &[1usize, 8, 16] {
+            let (router_raw, router_deq) = random_weights(&mut rng, TensorType::F32, n_experts, n_embd);
+            let (gu_raw, gu_deq) = random_weights(&mut rng, TensorType::IQ4Xs, n_experts * 2 * ff256, n_embd);
+            let (dn_raw, dn_deq) = random_weights(&mut rng, TensorType::Q4K, n_experts * n_embd, ff256);
+
+            let mut ctx = Context::new(InitParams {
+                mem_size: 128 << 20,
+                mem_buffer: None,
+                no_alloc: false,
+            });
+            let x_in = ctx
+                .new_named_tensor("x_in".to_string(), TensorType::F32, 2, &[n_embd as i64, m as i64], BufferUsage::Activations)
+                .unwrap();
+            let router_w = tensor_with(&mut ctx, "router_w", TensorType::F32, &[n_embd as i64, n_experts as i64], &router_raw);
+            let gu_w = tensor_with(&mut ctx, "gu_w", TensorType::IQ4Xs, &[n_embd as i64, (2 * ff256) as i64, n_experts as i64], &gu_raw);
+            let dn_w = tensor_with(&mut ctx, "dn_w", TensorType::Q4K, &[ff256 as i64, n_embd as i64, n_experts as i64], &dn_raw);
+
+            let logits = ctx.mul_mat(router_w, x_in, BufferUsage::Activations).unwrap();
+            let probs = ctx.soft_max(logits, BufferUsage::Activations).unwrap();
+            let sel_full = ctx.argsort(probs, BufferUsage::Activations).unwrap();
+            ctx.tensor_mut(sel_full).unwrap().set_op_param_i32(0, SortOrder::Desc as i32);
+            let sf_t = ctx.tensor(sel_full).unwrap().clone();
+            let sel = ctx
+                .view_4d(sel_full, top_k as i64, sf_t.ne[1], sf_t.ne[2], sf_t.ne[3], sf_t.nb[1], sf_t.nb[2], sf_t.nb[3], 0)
+                .unwrap();
+            let probs_3d = ctx.reshape(probs, &[1, n_experts as i64, m as i64]).unwrap();
+            let w_3d = ctx.get_rows(probs_3d, sel, BufferUsage::Activations).unwrap();
+            let w_2d = ctx.reshape(w_3d, &[top_k as i64, m as i64]).unwrap();
+            let w_sum = ctx.sum_rows(w_2d, BufferUsage::Activations).unwrap();
+            let w_clamped = ctx.clamp(w_sum, 6.103_515_6e-5, f32::INFINITY, BufferUsage::Activations).unwrap();
+            let w_norm = ctx.binary_like_a(Op::Div, w_2d, w_clamped, BufferUsage::Activations).unwrap();
+            let weights = ctx.reshape(w_norm, &[1, top_k as i64, m as i64]).unwrap();
+
+            let x_3d = ctx.reshape(x_in, &[n_embd as i64, 1, m as i64]).unwrap();
+            let gu = ctx.mul_mat_id(gu_w, x_3d, sel, BufferUsage::Activations).unwrap();
+            let gu_t = ctx.tensor(gu).unwrap().clone();
+            let gate = ctx.view_3d(gu, ff256 as i64, gu_t.ne[1], gu_t.ne[2], gu_t.nb[1], gu_t.nb[2], 0).unwrap();
+            let up = ctx.view_3d(gu, ff256 as i64, gu_t.ne[1], gu_t.ne[2], gu_t.nb[1], gu_t.nb[2], ff256 * 4).unwrap();
+            let hidden = ctx.glu_split(gate, up, GluOp::Swiglu, BufferUsage::Activations).unwrap();
+            let experts = ctx.mul_mat_id(dn_w, hidden, sel, BufferUsage::Activations).unwrap();
+            let weighted = ctx.binary_like_a(Op::Mul, experts, weights, BufferUsage::Activations).unwrap();
+            let wt = ctx.tensor(weighted).unwrap().clone();
+            let mut moe_out = ctx.view_2d(weighted, wt.ne[0], wt.ne[2], wt.nb[2], 0).unwrap();
+            for slot in 1..top_k {
+                let v = ctx.view_2d(weighted, wt.ne[0], wt.ne[2], wt.nb[2], slot * wt.nb[1]).unwrap();
+                moe_out = ctx.binary_like_a(Op::Add, moe_out, v, BufferUsage::Activations).unwrap();
+            }
+
+            let mut graph = Graph::new();
+            graph.build_forward_expand(&ctx, moe_out).unwrap();
+            let pinned = [sel, moe_out];
+            let plan = plan_raw_graph(&ctx, &graph, &pinned, CudaGraphOptions::default()).expect("plan merged MoE");
+            assert_eq!(plan.fused_moe_router, 1, "expected router fusion (m={m})");
+            assert_eq!(plan.fused_moe_swiglu, 1, "expected merged gate_up SwiGLU fusion (m={m})");
+
+            let arena = runtime.create_context_arena(&ctx).expect("arena");
+            let arena_ref = ArenaRef {
+                ro_dev: arena.ro_dev,
+                ro_split: arena.ro_split,
+                main_dev: arena.main_dev,
+                main_size: arena.main_size,
+                _keep: arena.state.clone(),
+            };
+            let view = ExecView {
+                state: &runtime.state,
+                arena: &arena_ref,
+                ctx: &ctx,
+                plan: &plan,
+            };
+
+            // Reserve MoE scratch ahead of capture, warm up once, then capture into a real CUDA Graph
+            // and replay twice with completely different hidden states (different dynamic routing)!
+            let need_acts = act_scratch_bytes(runtime.state.features.sm_count, CudaScratchSpec::default())
+                .max(plan.moe_scratch_bytes);
+            runtime.state.scratch_acts.borrow_mut().ensure(need_acts, "moe test act scratch").unwrap();
+            let x_warm: Vec<f32> = (0..m * n_embd).map(|_| rng.unit()).collect();
+            let _ = view.run(&[(x_in, f32_bytes(&x_warm))], &pinned).expect("eager warmup");
+
+            let stream = runtime.state.stream;
+            view.forget_quantized_activations();
+            begin_stream_capture(stream, CUDA_STREAM_CAPTURE_MODE_RELAXED).expect("begin MoE graph capture");
+            let guard = GraphCaptureGuard::open();
+            view.dispatch_all().expect("dispatch MoE graph under capture");
+            let graph_exec = end_stream_capture(stream)
+                .expect("end MoE graph capture")
+                .instantiate()
+                .expect("instantiate MoE graph");
+            drop(guard);
+
+            for replay in 0..2 {
+                let x_vec: Vec<f32> = (0..m * n_embd).map(|_| rng.unit()).collect();
+                view.write_inputs(&[(x_in, f32_bytes(&x_vec))]).unwrap();
+                graph_exec.launch(stream).expect("replay captured MoE graph");
+                let out = view.read_outputs(&pinned, None).expect("read MoE outputs");
+
+                // CPU reference for merged MoE FFN
+                let mut want_ids = vec![0i32; m * top_k];
+                let mut want_w = vec![0f32; m * top_k];
+                for tok in 0..m {
+                    let xv = &x_vec[tok * n_embd..(tok + 1) * n_embd];
+                    let mut l = vec![0f32; n_experts];
+                    for e in 0..n_experts {
+                        let rw = &router_deq[e * n_embd..(e + 1) * n_embd];
+                        l[e] = rw.iter().zip(xv).map(|(a, b)| (*a as f64) * (*b as f64)).sum::<f64>() as f32;
+                    }
+                    let mx = l.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                    let exps: Vec<f32> = l.iter().map(|&v| (v - mx).exp()).collect();
+                    let sm: f32 = exps.iter().sum();
+                    let probs_v: Vec<f32> = exps.iter().map(|&v| v / sm).collect();
+                    let mut idx: Vec<usize> = (0..n_experts).collect();
+                    idx.sort_by(|&a, &b| probs_v[b].total_cmp(&probs_v[a]).then_with(|| a.cmp(&b)));
+                    let sel_sm: f32 = idx[..top_k].iter().map(|&i| probs_v[i]).sum::<f32>().max(6.103_515_6e-5);
+                    for s in 0..top_k {
+                        want_ids[tok * top_k + s] = idx[s] as i32;
+                        want_w[tok * top_k + s] = probs_v[idx[s]] / sel_sm;
+                    }
+                }
+                let got_sel_raw = as_i32(&out[&sel]);
+                for tok in 0..m {
+                    let row = &got_sel_raw[tok * n_experts..tok * n_experts + top_k];
+                    assert_eq!(row, &want_ids[tok * top_k..(tok + 1) * top_k], "m={m} replay={replay} tok={tok} ids");
+                }
+                let mut want_out = vec![0f32; m * n_embd];
+                let x_q81 = quantize_act_q81(&x_vec);
+                let gu_out = cpu_mul_mat_id(&gu_deq, &x_q81, &want_ids, n_embd, 2 * ff256, 1, top_k, m, top_k);
+                let mut act_hidden = vec![0f32; m * top_k * ff256];
+                for p in 0..m * top_k {
+                    for j in 0..ff256 {
+                        let g = gu_out[p * 2 * ff256 + j];
+                        let u = gu_out[p * 2 * ff256 + ff256 + j];
+                        act_hidden[p * ff256 + j] = (g / (1.0 + (-g).exp())) * u;
+                    }
+                }
+                let act_q81 = quantize_act_q81(&act_hidden);
+                let dn_out = cpu_mul_mat_id(&dn_deq, &act_q81, &want_ids, ff256, n_embd, top_k, top_k, m, top_k);
+                for tok in 0..m {
+                    for d in 0..n_embd {
+                        let mut s = 0.0f32;
+                        for slot in 0..top_k {
+                            s += dn_out[(tok * top_k + slot) * n_embd + d] * want_w[tok * top_k + slot];
+                        }
+                        want_out[tok * n_embd + d] = s;
+                    }
+                }
+                assert_close(
+                    &format!("captured qwen35 MoE FFN m={m} replay={replay}"),
+                    &as_f32(&out[&moe_out]),
+                    &want_out,
+                    5e-3,
+                    3e-3,
+                );
+            }
+            drop(graph_exec);
+        }
+
+        // Case B: Split gate/up (`MiniMax-M3` style: Sigmoid + renorm + scale + IQ3_S gate/up + F8_E4M3 down)
+        {
+            let m = 8usize;
+            let ff256 = 256usize;
+            let (router_raw, router_deq) = random_weights(&mut rng, TensorType::F32, n_experts, n_embd);
+            let (gate_raw, gate_deq) = random_weights(&mut rng, TensorType::IQ3S, n_experts * ff256, n_embd);
+            let (up_raw, up_deq) = random_weights(&mut rng, TensorType::IQ3S, n_experts * ff256, n_embd);
+            let (dn_raw, dn_deq) = random_weights(&mut rng, TensorType::F8E4M3, n_experts * n_embd, ff256);
+            let x_vec: Vec<f32> = (0..m * n_embd).map(|_| rng.unit()).collect();
+
+            let mut ctx = Context::new(InitParams {
+                mem_size: 128 << 20,
+                mem_buffer: None,
+                no_alloc: false,
+            });
+            let x_in = tensor_with(&mut ctx, "x_in", TensorType::F32, &[n_embd as i64, m as i64], &f32_bytes(&x_vec));
+            let router_w = tensor_with(&mut ctx, "router_w", TensorType::F32, &[n_embd as i64, n_experts as i64], &router_raw);
+            let gate_w = tensor_with(&mut ctx, "gate_w", TensorType::IQ3S, &[n_embd as i64, ff256 as i64, n_experts as i64], &gate_raw);
+            let up_w = tensor_with(&mut ctx, "up_w", TensorType::IQ3S, &[n_embd as i64, ff256 as i64, n_experts as i64], &up_raw);
+            let dn_w = tensor_with(&mut ctx, "dn_w", TensorType::F8E4M3, &[ff256 as i64, n_embd as i64, n_experts as i64], &dn_raw);
+
+            let logits = ctx.mul_mat(router_w, x_in, BufferUsage::Activations).unwrap();
+            let probs = ctx.unary(logits, UnaryOp::Sigmoid, BufferUsage::Activations).unwrap();
+            let sel_full = ctx.argsort(probs, BufferUsage::Activations).unwrap();
+            ctx.tensor_mut(sel_full).unwrap().set_op_param_i32(0, SortOrder::Desc as i32);
+            let sf_t = ctx.tensor(sel_full).unwrap().clone();
+            let sel = ctx
+                .view_4d(sel_full, top_k as i64, sf_t.ne[1], sf_t.ne[2], sf_t.ne[3], sf_t.nb[1], sf_t.nb[2], sf_t.nb[3], 0)
+                .unwrap();
+            let probs_3d = ctx.reshape(probs, &[1, n_experts as i64, m as i64]).unwrap();
+            let w_3d = ctx.get_rows(probs_3d, sel, BufferUsage::Activations).unwrap();
+            let w_2d = ctx.reshape(w_3d, &[top_k as i64, m as i64]).unwrap();
+            let w_sum = ctx.sum_rows(w_2d, BufferUsage::Activations).unwrap();
+            let w_clamped = ctx.clamp(w_sum, 6.103_515_6e-5, f32::INFINITY, BufferUsage::Activations).unwrap();
+            let w_norm = ctx.binary_like_a(Op::Div, w_2d, w_clamped, BufferUsage::Activations).unwrap();
+            let weights = ctx.reshape(w_norm, &[1, top_k as i64, m as i64]).unwrap();
+            let weights = ctx.scale(weights, 1.25, BufferUsage::Activations).unwrap();
+
+            let x_3d = ctx.reshape(x_in, &[n_embd as i64, 1, m as i64]).unwrap();
+            let up = ctx.mul_mat_id(up_w, x_3d, sel, BufferUsage::Activations).unwrap();
+            let gate = ctx.mul_mat_id(gate_w, x_3d, sel, BufferUsage::Activations).unwrap();
+            let hidden = ctx.glu_split(gate, up, GluOp::Swiglu, BufferUsage::Activations).unwrap();
+            let experts = ctx.mul_mat_id(dn_w, hidden, sel, BufferUsage::Activations).unwrap();
+            let weighted = ctx.binary_like_a(Op::Mul, experts, weights, BufferUsage::Activations).unwrap();
+            let wt = ctx.tensor(weighted).unwrap().clone();
+            let mut moe_out = ctx.view_2d(weighted, wt.ne[0], wt.ne[2], wt.nb[2], 0).unwrap();
+            for slot in 1..top_k {
+                let v = ctx.view_2d(weighted, wt.ne[0], wt.ne[2], wt.nb[2], slot * wt.nb[1]).unwrap();
+                moe_out = ctx.binary_like_a(Op::Add, moe_out, v, BufferUsage::Activations).unwrap();
+            }
+
+            let mut graph = Graph::new();
+            graph.build_forward_expand(&ctx, moe_out).unwrap();
+            let pinned = [sel, moe_out];
+            let plan = plan_raw_graph(&ctx, &graph, &pinned, CudaGraphOptions::default()).expect("plan split MoE");
+            assert_eq!(plan.fused_moe_router, 1, "expected sigmoid+scale router fusion");
+            assert_eq!(plan.fused_moe_swiglu, 1, "expected split IQ3_S SwiGLU fusion");
+
+            let out = runtime
+                .execute_raw_graph(&ctx, &graph, &pinned, &[], &pinned)
+                .expect("execute split MoE graph");
+
+            let mut want_ids = vec![0i32; m * top_k];
+            let mut want_w = vec![0f32; m * top_k];
+            for tok in 0..m {
+                let xv = &x_vec[tok * n_embd..(tok + 1) * n_embd];
+                let mut probs_v = vec![0f32; n_experts];
+                for e in 0..n_experts {
+                    let rw = &router_deq[e * n_embd..(e + 1) * n_embd];
+                    let lv = rw.iter().zip(xv).map(|(a, b)| (*a as f64) * (*b as f64)).sum::<f64>() as f32;
+                    probs_v[e] = 1.0 / (1.0 + (-lv).exp());
+                }
+                let mut idx: Vec<usize> = (0..n_experts).collect();
+                idx.sort_by(|&a, &b| probs_v[b].total_cmp(&probs_v[a]).then_with(|| a.cmp(&b)));
+                let sel_sm: f32 = idx[..top_k].iter().map(|&i| probs_v[i]).sum::<f32>().max(6.103_515_6e-5);
+                for s in 0..top_k {
+                    want_ids[tok * top_k + s] = idx[s] as i32;
+                    want_w[tok * top_k + s] = (probs_v[idx[s]] / sel_sm) * 1.25;
+                }
+            }
+            let x_q81 = quantize_act_q81(&x_vec);
+            let g_out = cpu_mul_mat_id(&gate_deq, &x_q81, &want_ids, n_embd, ff256, 1, top_k, m, top_k);
+            let u_out = cpu_mul_mat_id(&up_deq, &x_q81, &want_ids, n_embd, ff256, 1, top_k, m, top_k);
+            let act_hidden: Vec<f32> = g_out
+                .iter()
+                .zip(&u_out)
+                .map(|(&g, &u)| (g / (1.0 + (-g).exp())) * u)
+                .collect();
+            let dn_out = cpu_mul_mat_id(&dn_deq, &act_hidden, &want_ids, ff256, n_embd, top_k, top_k, m, top_k);
+            let mut want_out = vec![0f32; m * n_embd];
+            for tok in 0..m {
+                for d in 0..n_embd {
+                    let mut s = 0.0f32;
+                    for slot in 0..top_k {
+                        s += dn_out[(tok * top_k + slot) * n_embd + d] * want_w[tok * top_k + slot];
+                    }
+                    want_out[tok * n_embd + d] = s;
+                }
+            }
+            assert_close("split MiniMax-style IQ3_S+F8E4M3 MoE FFN", &as_f32(&out[&moe_out]), &want_out, 5e-3, 3e-3);
+        }
+    }
+}
+
+// The CED schedule has two independently replayable graphs. Cache positions,
+// stage input and Engram rows change between launches, never their addresses.
+mod deepseek_v41 {
+    use super::*;
+    use std::ops::Range;
+    use crate::{Csa2Mode, DeepSeekV41Runtime, LlamaModel};
+    use crate::deepseek_v41_runtime::{Stage, StageBackend, Step, delta_payload};
+    use crate::pipeline::CedKvDeltaPayload;
+    use makepad_ai_cuda::splash_llm_csa2::*;
+    use makepad_ai_cuda::splash_llm_qwen4::{
+        try_mhc_collapse_f32, try_mhc_single_pass_pre_rms_f32,
+        try_mhc_single_pass_post_next_pre_f32, try_mhc_post_scatter_f32,
+    };
+    use makepad_ai_cuda::splash_llm_moe::{
+        try_moe_router_topk_f32_with_bias, try_mul_mat_id_mmvq_fused_with_limit,
+    };
+    use makepad_ai_cuda::llm_ops::mmv_quant_q81_swiglu_with_limit;
+
+    type Ptr = *mut c_void;
+
+    struct Anchor {
+        kv: Ptr,
+        index: Ptr,
+        rope: Ptr,
+        ids: Ptr,
+        count: Ptr,
+        len: usize,
+        selected_at: Option<usize>,
+    }
+
+    struct Buffers {
+        token: Ptr,
+        pos: Ptr,
+        streams: Ptr,
+        middle: Ptr,
+        x: Ptr,
+        y: Ptr,
+        low: Ptr,
+        q: Ptr,
+        attn: Ptr,
+        grouped: Ptr,
+        key: Ptr,
+        idx: Ptr,
+        idx_q: Ptr,
+        idx_w: Ptr,
+        scores: Ptr,
+        ids: Ptr,
+        count: Ptr,
+        packed: Ptr,
+        index: Ptr,
+        rotary: Ptr,
+        router: Ptr,
+        experts: Ptr,
+        weights: Ptr,
+        hidden: Ptr,
+        down: Ptr,
+        scaled: Ptr,
+        shared: Ptr,
+        q81: Ptr,
+        logits: Ptr,
+        engrams: BTreeMap<usize, Ptr>,
+        anchors: BTreeMap<usize, Anchor>,
+    }
+
+    impl Buffers {
+        // Lay out the same aligned byte ranges first for sizing and then
+        // relative to the final, address-stable device allocation.
+        fn layout(stage: &Stage, base: Ptr) -> (Self, usize) {
+            let c = &stage.cfg;
+            let (d, k, f, ctx) = (c.n_embd, c.top_k, c.n_ff, c.context_length);
+            let stride = c.index_topk + c.n_win;
+            let mut size = 0;
+            let mut bytes = |n| {
+                let ptr = base.wrapping_byte_add(size);
+                size += align_256(n);
+                ptr
+            };
+            let mut anchors = BTreeMap::new();
+            for i in stage.layers.clone() {
+                anchors.entry(stage.anchor(i)).or_insert_with(|| Anchor {
+                    kv: bytes(ctx * 288), index: bytes(ctx * 132),
+                    rope: bytes(if c.d_rope_separate { 128 * ctx } else { 0 }),
+                    ids: bytes(4 * stride), count: bytes(4), len: 0, selected_at: None,
+                });
+            }
+            let engram_width = c.engram_dim * 24;
+            let engrams = c.engram_layers.iter().filter(|i| stage.layers.contains(i))
+                .map(|&i| (i, bytes(4 * engram_width))).collect();
+            let max_k = [d, f, c.q_lora_rank, 32768 / c.o_groups, c.o_groups * c.o_lora_rank, engram_width]
+                .into_iter().max().unwrap();
+            let q81 = bytes(moe_q81_scratch_bytes(max_k, 1, 1).max(moe_q81_scratch_bytes(f, k, 1)));
+            let mut floats = |n| bytes(n * 4);
+            let b = Self {
+                token: floats(1), pos: floats(1), streams: floats(4 * d), middle: floats(4 * d),
+                x: floats(d), y: floats(d), low: floats(c.q_lora_rank), q: floats(64 * 576),
+                attn: floats(64 * 512), grouped: floats(c.o_groups * c.o_lora_rank),
+                key: floats(576.max(d)), idx: floats(128.max(d)), idx_q: floats(4096), idx_w: floats(32),
+                scores: floats(ctx.max(stride)), ids: floats(stride), count: floats(1),
+                packed: floats(72), index: floats(33), rotary: floats(32),
+                router: floats(c.n_experts), experts: floats(k), weights: floats(k),
+                hidden: floats(f * k), down: floats(d * k), scaled: floats(d * k), shared: floats(f),
+                logits: floats(c.n_vocab), engrams, anchors, q81,
+            };
+            (b, size)
+        }
+    }
+
+    struct Gpu {
+        ordinal: i32,
+        graphs: [Option<CudaGraphExec>; 2],
+        capture: bool,
+        arena: Arena,
+        b: Buffers,
+    }
+
+    // SAFETY: this private stage uniquely owns its arena, device state, stream
+    // and graphs. No Rc or device pointer escapes. Transfers finish before
+    // returning, and each entry point rebinds the primary context after a move.
+    unsafe impl Send for Gpu {}
+
+    impl Drop for Gpu {
+        fn drop(&mut self) {
+            let _ = self.bind();
+        }
+    }
+
+    impl DeepSeekV41Runtime {
+        /// Preload all Splash kernels and IQ tables before creating the stage.
+        /// With capture enabled, reuse one graph per phase across token positions.
+        pub fn cuda_stage(model: &LlamaModel, layers: Range<usize>, capture: bool) -> Result<Self> {
+            let mut rt = Self::load_stage(model, layers)?;
+            let c = rt.config();
+            if c.index_topk != 512 || c.n_embd > 5120 || c.top_k > MOE_MAX_TOP_K {
+                return Err(LlamaError::unsupported("unsupported DeepSeek CUDA geometry"));
+            }
+            let device = Runtime::new()?;
+            let ctx = &rt.weights().ctx;
+            let (_, size) = Buffers::layout(&rt.stage, std::ptr::null_mut());
+            let start = align_256(ctx.mem_size());
+            let arena = device.create_context_arena_sized(ctx, start + size, &mut |_, _| {})?;
+            let (b, _) = Buffers::layout(&rt.stage, arena.ptr_at(start, size)?);
+            let ordinal = makepad_ai_cuda::ptx_driver::current_device_ordinal().map_err(LlamaError::format)?;
+            drop(device);
+            assert_eq!(Rc::strong_count(&arena.state), 1);
+            rt.backend = Box::new(Gpu { ordinal, graphs: [None, None], capture, arena, b });
+            Ok(rt)
+        }
+    }
+
+    struct Launch<'a> {
+        gpu: &'a Gpu,
+        stage: &'a Stage,
+        stream: cudaStream_t,
+    }
+
+    impl Launch<'_> {
+        fn tensor(&self, name: &str) -> Result<(&Tensor, Ptr)> {
+            let t = &self.stage.weights.ctx.tensors()[self.stage.id(name)?];
+            let base = t.data_offset.ok_or_else(|| LlamaError::format("unallocated stage tensor"))?;
+            Ok((t, self.gpu.arena.ptr_at(base, t.nbytes())?))
+        }
+
+        fn weight(&self, name: &str) -> Result<Ptr> {
+            Ok(self.tensor(name)?.1)
+        }
+
+        fn mv(&self, name: &str, x: Ptr, y: Ptr) -> Result<()> {
+            self.group_mv(name, 0, x, y)
+        }
+
+        fn group_mv(&self, name: &str, group: usize, x: Ptr, y: Ptr) -> Result<()> {
+            let (t, p) = self.tensor(name)?;
+            let (k, n) = (t.ne[0] as usize, t.ne[1] as usize);
+            let w = p.wrapping_byte_add(group * t.nb[2]);
+            // SAFETY: inventory validates matrix extents, group and activation
+            // widths. The arena outlives all graph launches on this stream.
+            unsafe {
+                if t.desc.ty == TensorType::F32 {
+                    return check(mmv_f32(w.cast(), x.cast(), y.cast(), k as i32, n as i32, 1,
+                        k, k, n, self.stream), name);
+                }
+                let kind = quant_kind(t.desc.ty).ok_or_else(|| LlamaError::unsupported(name))?;
+                let tmp = self.gpu.b.q81;
+                check(quantize_q81(x.cast(), tmp, k as i32, self.stream), "DeepSeek Q8_1")?;
+                check(mmv_quant_q81(kind, w, tmp, y.cast(), k as i32, n as i32, 1,
+                    t.nb[1], n, self.stream), name)
+            }
+        }
+
+        fn rms(&self, x: Ptr, name: &str, n: usize) -> Result<()> {
+            let w = self.weight(name)?;
+            let row = n * 4;
+            // SAFETY: a single contiguous f32 row, reduced before in-place scaling.
+            check(unsafe { rms_norm_mul(x, w, std::ptr::null(), x, n as i32, 1, 1, 1,
+                self.stage.cfg.rms_norm_eps, row, row, row, row, row, row,
+                row, row, row, n as i32, 1, 1, 1, 0, 0, 0, 1, 1, 1, 1, self.stream) }, name)
+        }
+
+        fn rope(&self, x: Ptr, heads: usize) -> Result<()> {
+            let c = &self.stage.cfg;
+            let (start, stride) = if c.d_rope_separate { (heads * 512, 64) } else { (448, 512) };
+            let tail = x.wrapping_byte_add(start * 4);
+            let row = stride * 4;
+            let batch = heads * row;
+            // SAFETY: each lane rotates a distinct pair in the 64-channel suffix.
+            check(unsafe { rope_multi(tail, self.gpu.b.pos.cast(), tail, 64, heads as i32, 1, 1,
+                0, 64, 32, 0, 0, 0, c.rope_freq_base, 1., 0., 1., 0., 0.,
+                4, row, batch, batch, 4, row, batch, batch, self.stream) }, "DeepSeek RoPE")
+        }
+
+        fn append(&self, i: usize, a: &Anchor) -> Result<()> {
+            let b = &self.gpu.b;
+            self.mv(&format!("blk.{i}.attn_kv.weight"), b.x, b.key)?;
+            let norm = format!("blk.{i}.attn_kv_a_norm.weight");
+            if self.stage.tensors.get(&norm).is_some() { self.rms(b.key, &norm, 512)?; }
+            self.rope(b.key, 1)?;
+            self.mv(&format!("blk.{i}.attn_idx_k.weight"), b.x, b.idx)?;
+            let separate = self.stage.cfg.d_rope_separate;
+            let rotary = separate.then_some((b.key.wrapping_byte_add(2048).cast_const(), b.rotary));
+            check(try_csa2_quantize_kv_fp4(b.key, b.idx, b.packed, b.index, rotary, 1, self.stream), "CSA2 pack")?;
+            // SAFETY: set_rows mode 0 copies 32-bit words verbatim. Position
+            // is validated against all three cache capacities before launch.
+            let store = |src: Ptr, dst: Ptr, bytes: usize| check(unsafe {
+                set_rows(0, src, b.pos.cast(), dst, (bytes / 4) as i32, 1, bytes, bytes, self.stream)
+            }, "CSA2 append");
+            store(b.packed, a.kv, 288)?;
+            store(b.index, a.index, 132)?;
+            if separate { store(b.rotary, a.rope, 128)?; }
+            Ok(())
+        }
+
+        fn attention(&self, i: usize) -> Result<()> {
+            let b = &self.gpu.b;
+            let c = &self.stage.cfg;
+            let name = |part: &str| format!("blk.{i}.attn_{part}.weight");
+            let a = &b.anchors[&self.stage.anchor(i)];
+            let mode = c.csa2_modes[i];
+            if mode == Csa2Mode::Full && i != c.num_encoder_layers { self.append(i, a)?; }
+            self.mv(&name("q_a"), b.x, b.low)?;
+            self.rms(b.low, &name("q_a_norm"), c.q_lora_rank)?;
+            self.mv(&name("q_b"), b.low, b.q)?;
+            self.rope(b.q, 64)?;
+            let stride = (c.index_topk + c.n_win) as u32;
+            if mode != Csa2Mode::Reuse {
+                self.mv(&name("idx_q"), b.low, b.idx_q)?;
+                self.mv(&name("idx_w"), b.x, b.idx_w)?;
+                let pool = if mode == Csa2Mode::Full {
+                    Csa2Candidates::Full { capacity: c.context_length as u32 }
+                } else {
+                    Csa2Candidates::Reindex { indices: a.ids, counts: a.count, stride }
+                };
+                check(try_csa2_indexer_score_f32(b.idx_q, b.idx_w, a.index, b.pos, pool,
+                    b.scores, 1, self.stream), "CSA2 score")?;
+                check(try_csa2_select_topk_i32(b.scores, b.pos, pool, b.ids, b.count,
+                    c.n_win as u32, 1, self.stream), "CSA2 select")?;
+                // SAFETY: the parent remains intact until selection finishes.
+                for (src, dst, size) in [(b.ids, a.ids, stride as usize * 4), (b.count, a.count, 4)] {
+                    check(unsafe { cudaMemcpyAsync(dst, src, size, CUDA_MEMCPY_DEVICE_TO_DEVICE, self.stream) },
+                        "CSA2 selection")?;
+                }
+            }
+            let rotary = c.d_rope_separate.then_some((b.q.wrapping_byte_add(32768 * 4).cast_const(), a.rope.cast_const()));
+            let scale = (if c.d_rope_separate { 576f32 } else { 512f32 }).sqrt().recip();
+            check(try_csa2_sparse_attn_d512_fp4(b.q, a.kv, rotary, a.ids, a.count, stride,
+                scale, b.attn, 1, self.stream), "CSA2 sparse attention")?;
+            for g in 0..c.o_groups {
+                self.group_mv(&name("output_a"), g, b.attn.wrapping_byte_add(g * (32768 / c.o_groups) * 4),
+                    b.grouped.wrapping_byte_add(g * c.o_lora_rank * 4))?;
+            }
+            self.mv(&name("output_b"), b.grouped, b.y)
+        }
+
+        fn moe(&self, i: usize) -> Result<()> {
+            let b = &self.gpu.b;
+            let c = &self.stage.cfg;
+            let (d, f, k) = (c.n_embd, c.n_ff, c.top_k);
+            let name = |part: &str| format!("blk.{i}.ffn_{part}.weight");
+            self.mv(&name("gate_inp"), b.x, b.router)?;
+            let bias = self.weight(&format!("blk.{i}.exp_probs_b"))?;
+            let merged = self.stage.tensors.get(&name("gate_up_exps")).is_some();
+            let (up, up_ptr) = self.tensor(&name(if merged { "gate_up_exps" } else { "up_exps" }))?;
+            let (u, g) = if merged {
+                (up_ptr.wrapping_byte_add(f * up.nb[1]), up_ptr)
+            } else {
+                let (gate, ptr) = self.tensor(&name("gate_exps"))?;
+                if gate.desc.ty != up.desc.ty { return Err(LlamaError::unsupported("mixed routed gate/up types")); }
+                (up_ptr, ptr)
+            };
+            let (down, down_ptr) = self.tensor(&name("down_exps"))?;
+            let (shared, su) = self.tensor(&name("up_shexp"))?;
+            let (gate, sg) = self.tensor(&name("gate_shexp"))?;
+            if shared.desc.ty != gate.desc.ty { return Err(LlamaError::unsupported("mixed shared gate/up types")); }
+            let sk = quant_kind(shared.desc.ty).ok_or_else(|| LlamaError::unsupported("shared expert type"))?;
+            let s = self.stream;
+            // SAFETY: indices come from the router over exactly the resident
+            // expert count. The two projections use the tensor's own row and
+            // expert strides, including both halves of a merged gate/up.
+            unsafe {
+                check(try_moe_router_topk_f32_with_bias(b.router.cast(), b.experts.cast(), b.weights.cast(),
+                    c.n_experts as i32, k as i32, 1, MoeGatingMode::SqrtSoftplus, true,
+                    c.routed_scaling_factor, c.n_experts, k, k, bias.cast(), s), "DeepSeek router")?;
+                for (t, up, gate, x, out, width, n, rows) in [
+                    (up, u, g, b.x, b.hidden, d, f, 1),
+                    (down, down_ptr, std::ptr::null_mut(), b.hidden, b.down, f, d, k),
+                ] {
+                    let kind = moe_weight_kind(t.desc.ty).ok_or_else(|| LlamaError::unsupported("expert type"))?;
+                    let act = if kind.is_quantized() {
+                        check(try_moe_quantize_q81(x.cast(), b.q81, width as i32, rows as i32,
+                            1, width * 4, width * rows * 4, s), "DeepSeek expert quantization")?;
+                        b.q81
+                    } else { x };
+                    check(try_mul_mat_id_mmvq_fused_with_limit(kind, up, gate, act, b.experts.cast(),
+                        out.cast(), width as i32, n as i32, rows as i32, k as i32, 1,
+                        t.nb[1], t.nb[2], width * 4, width * rows * 4, k * 4, n * 4,
+                        n * k * 4, c.swiglu_limit, s), "DeepSeek routed expert")?;
+                }
+                check(quantize_q81(b.x.cast(), b.q81, d as i32, s), "DeepSeek shared Q8_1")?;
+                check(mmv_quant_q81_swiglu_with_limit(sk, su, sg, b.q81, b.shared.cast(),
+                    d as i32, f as i32, 1, shared.nb[1], gate.nb[1], c.swiglu_limit, s), "shared SwiGLU")?;
+                self.mv(&name("down_shexp"), b.shared, b.y)?;
+                let row = d * 4;
+                let batch = row * k;
+                check(binary(BIN_MUL, b.down, b.weights, b.scaled, d as i32, k as i32, 1, 1,
+                    1, k as i32, 1, 1, 4, row, batch, batch, 4, 4, k * 4, k * 4,
+                    4, row, batch, batch, s), "DeepSeek routed scaling")?;
+                check(try_sum_rows_f32(b.scaled.cast(), b.down.cast(), k as i32, d as i32,
+                    1, 1, row, 4, batch, batch, 4, row, row, s), "DeepSeek expert sum")?;
+                check(binary(BIN_ADD, b.down, b.y, b.y, d as i32, 1, 1, 1, d as i32, 1, 1, 1,
+                    4, row, row, row, 4, row, row, row, 4, row, row, row, s), "DeepSeek shared add")
+            }
+        }
+
+        fn dispatch(&self, step: &Step<'_>) -> Result<()> {
+            let c = &self.stage.cfg;
+            let b = &self.gpu.b;
+            let d = c.n_embd;
+            let s = self.stream;
+            if step.layers.start == 0 {
+                let (t, p) = self.tensor("token_embd.weight")?;
+                let row = d * 4;
+                // SAFETY: the token was checked against the vocabulary before
+                // upload. Each of the four streams receives one embedded row.
+                unsafe {
+                    let status = match t.desc.ty {
+                        TensorType::F32 => get_rows_f32(p, b.token.cast(), b.streams, d as i32, 1, t.nb[1], row, s),
+                        TensorType::F16 | TensorType::BF16 => get_rows_16(i32::from(t.desc.ty == TensorType::BF16),
+                            p, b.token.cast(), b.streams, d as i32, 1, t.nb[1], row, s),
+                        ty => get_rows_quant(quant_kind(ty).ok_or_else(|| LlamaError::unsupported("embedding type"))?,
+                            p, b.token.cast(), b.streams, d as i32, 1, t.nb[1], row, s),
+                    };
+                    check(status, "DeepSeek embed")?;
+                    for j in 1..4 {
+                        check(cudaMemcpyAsync(b.streams.wrapping_byte_add(j * row), b.streams, row,
+                            CUDA_MEMCPY_DEVICE_TO_DEVICE, s), "DeepSeek stream initialization")?;
+                    }
+                }
+            }
+            let collapse = || check(try_mhc_collapse_f32(b.streams, b.x, d, 4, 1, 0.25, s), "mHC collapse");
+            let mix = |i| check(try_mhc_single_pass_pre_rms_f32(b.streams,
+                self.weight(&format!("blk.{i}.hc_attn_pre.weight"))?,
+                self.weight(&format!("blk.{i}.attn_norm.weight"))?, b.x, d, 1, c.rms_norm_eps, s), "mHC pre");
+            for i in step.layers.clone() {
+                let w = |name: &str| self.weight(&format!("blk.{i}.{name}.weight"));
+                if let Some(&rows) = b.engrams.get(&i) {
+                    collapse()?;
+                    self.mv(&format!("blk.{i}.engram.k_proj.weight"), rows, b.key)?;
+                    self.mv(&format!("blk.{i}.engram.v_proj.weight"), rows, b.idx)?;
+                    check(try_engram_gate_inject_f32(b.x, b.key, b.idx, w("engram.q_norm")?,
+                        w("engram.k_norm")?, w("engram.post")?, b.streams, d as u32, 1,
+                        c.rms_norm_eps, s), "DeepSeek Engram")?;
+                }
+                mix(i)?;
+                self.attention(i)?;
+                check(try_mhc_single_pass_post_next_pre_f32(b.streams, b.y, w("hc_attn_res")?,
+                    w("hc_attn_post")?, w("hc_ffn_pre")?, w("ffn_norm")?, b.middle, b.x, d, 1,
+                    c.rms_norm_eps, s), "mHC attention to MoE")?;
+                self.moe(i)?;
+                check(try_mhc_post_scatter_f32(b.middle, b.y, w("hc_ffn_res")?,
+                    w("hc_ffn_post")?, b.streams, d, 4, 1, false, s), "mHC FFN post")?;
+            }
+            if step.project_bridge {
+                let i = c.num_encoder_layers;
+                if self.stage.tensors.get("enc_output_norm.weight").is_some() {
+                    collapse()?;
+                    self.rms(b.x, "enc_output_norm.weight", d)?;
+                } else {
+                    mix(i)?;
+                }
+                self.append(i, &b.anchors[&i])?;
+            }
+            if step.layers.end == c.n_layers() {
+                collapse()?;
+                self.rms(b.x, "output_norm.weight", d)?;
+                self.mv("output.weight", b.x, b.logits)?;
+            }
+            Ok(())
+        }
+    }
+
+    impl Gpu {
+        fn bind(&self) -> Result<()> {
+            // SAFETY: the ordinal is the primary context owning this arena.
+            check(unsafe { cudaSetDevice(self.ordinal) }, "DeepSeek device")
+        }
+
+        // Host transfers are confined to stage boundaries, outside capture.
+        fn upload<T: Copy>(&self, dst: Ptr, src: &[T]) -> Result<()> {
+            let s = self.arena.state.stream;
+            // SAFETY: callers transfer initialized scalar slices to their
+            // matching buffers. Finish the copy while the borrow is live.
+            unsafe {
+                check(cudaMemcpyAsync(dst, src.as_ptr().cast(), std::mem::size_of_val(src),
+                    CUDA_MEMCPY_HOST_TO_DEVICE, s), "DeepSeek upload")?;
+                check(cudaStreamSynchronize(s), "DeepSeek upload sync")
+            }
+        }
+
+        fn read<T: Copy + Default>(&self, src: Ptr, n: usize) -> Result<Vec<T>> {
+            let mut out = vec![T::default(); n];
+            let s = self.arena.state.stream;
+            // SAFETY: only f32, u8 and i32 outputs are read and all bit patterns
+            // are valid. The device range is checked before each transfer.
+            unsafe {
+                check(cudaMemcpyAsync(out.as_mut_ptr().cast(), src, n * std::mem::size_of::<T>(),
+                    CUDA_MEMCPY_DEVICE_TO_HOST, s), "DeepSeek download")?;
+                check(cudaStreamSynchronize(s), "DeepSeek download sync")?;
+            }
+            Ok(out)
+        }
+    }
+
+    impl StageBackend for Gpu {
+        fn run(&mut self, stage: &Stage, step: &Step<'_>) -> Result<Vec<f32>> {
+            let c = &stage.cfg;
+            self.bind()?;
+            let phase = usize::from(step.layers.start >= c.num_encoder_layers);
+            let s = self.arena.state.stream;
+            let pos = step.pos;
+            for (&i, a) in &self.b.anchors {
+                let append = if i == c.num_encoder_layers { step.project_bridge } else { step.layers.contains(&i) };
+                if append && a.len != pos {
+                    return Err(LlamaError::format("noncontiguous CUDA cache append"));
+                }
+            }
+            let first = step.layers.start;
+            let a = &self.b.anchors[&stage.anchor(first)];
+            if first == c.num_encoder_layers && a.len <= pos {
+                return Err(LlamaError::format("missing decoder cache row"));
+            }
+            if c.csa2_modes[first] != Csa2Mode::Full && (a.len <= pos || a.selected_at != Some(pos)) {
+                return Err(LlamaError::format("missing CUDA parent selection"));
+            }
+            self.upload(self.b.pos, &[pos as i32])?;
+            if first == 0 {
+                self.upload(self.b.token, &[step.token])?;
+            } else {
+                self.upload(self.b.streams, step.streams)?;
+            }
+            for (&i, rows) in &step.engrams { self.upload(self.b.engrams[&i], rows)?; }
+            let launch = Launch { gpu: self, stage, stream: s };
+            let err = |e| LlamaError::format(format!("DeepSeek graph: {e}"));
+            if self.capture {
+                if self.graphs[phase].is_none() {
+                    begin_stream_capture(s, CUDA_STREAM_CAPTURE_MODE_RELAXED).map_err(err)?;
+                    let guard = GraphCaptureGuard::open();
+                    let dispatch = launch.dispatch(step);
+                    let graph = end_stream_capture(s);
+                    drop(guard);
+                    dispatch?;
+                    self.graphs[phase] = Some(graph.and_then(makepad_ai_cuda::CudaGraph::instantiate).map_err(err)?);
+                }
+                self.graphs[phase].as_ref().unwrap().launch(s).map_err(err)?;
+            } else {
+                launch.dispatch(step)?;
+            }
+            let out = if step.layers.end == c.n_layers() { self.read(self.b.logits, c.n_vocab)? }
+                else { self.read(self.b.streams, 4 * c.n_embd)? };
+            for (&i, a) in &mut self.b.anchors {
+                if (i == c.num_encoder_layers && step.project_bridge)
+                    || (i != c.num_encoder_layers && step.layers.contains(&i)) { a.len += 1; }
+                if step.layers.clone().any(|j| stage.anchor(j) == i) { a.selected_at = Some(pos); }
+            }
+            Ok(out)
+        }
+
+        fn export(&self, stage: &Stage, anchor: usize, range: Range<usize>, selection: bool)
+            -> Result<CedKvDeltaPayload> {
+            self.bind()?;
+            let a = self.b.anchors.get(&anchor).ok_or_else(|| LlamaError::format("unknown CUDA anchor"))?;
+            if range.end > a.len || (selection && a.selected_at != Some(range.start)) {
+                return Err(LlamaError::format("missing CUDA cache or selection"));
+            }
+            let mut kv = self.read::<u8>(a.kv.wrapping_byte_add(288 * range.start), 288 * range.len())?;
+            if stage.cfg.d_rope_separate {
+                let rope = self.read::<u8>(a.rope.wrapping_byte_add(128 * range.start), 128 * range.len())?;
+                kv = kv.chunks_exact(288).zip(rope.chunks_exact(128)).flat_map(|(x, y)| x.iter().chain(y).copied()).collect();
+            }
+            let idx = self.read(a.index.wrapping_byte_add(132 * range.start), 132 * range.len())?;
+            let ids = if selection {
+                let n = self.read::<i32>(a.count, 1)?[0] as usize;
+                if n > 512 + stage.cfg.n_win { return Err(LlamaError::format("invalid CUDA selection")); }
+                self.read(a.ids, n)?
+            } else { Vec::new() };
+            Ok(delta_payload(anchor, stage.cfg.kv_stride_bytes(), kv, idx, ids))
+        }
+
+        fn import(&mut self, stage: &Stage, start: usize, delta: &CedKvDeltaPayload) -> Result<()> {
+            self.bind()?;
+            let i = delta.anchor_layer as usize;
+            let a = self.b.anchors.get(&i).ok_or_else(|| LlamaError::format("unknown CUDA anchor"))?;
+            if start > a.len || (start < a.len && delta.topk_count == 0) {
+                return Err(LlamaError::format("noncontiguous CUDA delta"));
+            }
+            let dst = a.kv.wrapping_byte_add(start * 288);
+            if start == a.len && stage.cfg.d_rope_separate {
+                let mut kv = Vec::new();
+                let mut rope = Vec::new();
+                for row in delta.fp4_kv_bytes.chunks_exact(416) {
+                    kv.extend_from_slice(&row[..288]);
+                    rope.extend_from_slice(&row[288..]);
+                }
+                self.upload(dst, &kv)?;
+                self.upload(a.rope.wrapping_byte_add(start * 128), &rope)?;
+            } else if start == a.len {
+                self.upload(dst, &delta.fp4_kv_bytes)?;
+            }
+            if start == a.len {
+                self.upload(a.index.wrapping_byte_add(start * 132), &delta.fp8_k_idx_bytes)?;
+            }
+            if delta.topk_count != 0 {
+                self.upload(a.ids, &delta.topk_indices)?;
+                self.upload(a.count, &[delta.topk_count as i32])?;
+            }
+            let a = self.b.anchors.get_mut(&i).unwrap();
+            if start == a.len { a.len += delta.token_count as usize; }
+            a.selected_at = (delta.topk_count != 0).then_some(start);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn deepseek_v41_cuda_graph_and_cpu_logits() -> Result<()> {
+        let fixture = crate::MiniDeepSeekV41::new()?;
+        let model = LlamaModel::load(fixture.path())?;
+        let mut cpu = DeepSeekV41Runtime::new(&model)?;
+        let mut eager = DeepSeekV41Runtime::cuda_stage(&model, 0..8, false)?;
+        let mut graph = DeepSeekV41Runtime::cuda_stage(&model, 0..8, true)?;
+        for rt in [&mut cpu, &mut eager, &mut graph] {
+            rt.encoder_prefill(&[3, 5, 7])?;
+            assert_eq!(rt.replay_rows().count(), 2);
+        }
+        let delta = eager.export_kv_delta(4, 0..3, false)?;
+        assert_eq!(graph.export_kv_delta(4, 0..3, false)?, delta);
+        assert!(delta.fp4_kv_bytes.iter().any(|&v| v != 0));
+        assert!(delta.fp8_k_idx_bytes.iter().any(|&v| v != 0));
+        let mut token = None;
+        let streams = cpu.replay_rows().last().unwrap().1.to_vec();
+        for step in 0..4 {
+            // Extend the cache past the dense boundary without re-running
+            // the entire encoder for hundreds of synthetic duplicate rows.
+            if step == 3 {
+                let extra = delta_payload(4, 288, delta.fp4_kv_bytes.repeat(170),
+                    delta.fp8_k_idx_bytes.repeat(170), Vec::new());
+                for rt in [&mut cpu, &mut eager, &mut graph] {
+                    rt.import_kv_delta(5, &extra)?;
+                }
+            }
+            let run = |rt: &mut DeepSeekV41Runtime| match step {
+                0 => rt.bounded_replay(),
+                3 => rt.decoder_step(514, &streams),
+                _ => rt.decode_step(token.unwrap()),
+            };
+            let expected = run(&mut cpu)?;
+            let actual = run(&mut eager)?;
+            assert_eq!(actual, run(&mut graph)?);
+            assert_eq!(expected.len(), actual.len());
+            assert!(expected.iter().chain(&actual).all(|x| x.is_finite()));
+            let max_abs = expected.iter().zip(&actual).map(|(a,b)| (a - b).abs()).fold(0., f32::max);
+            eprintln!("DeepSeek V4.1 CPU/CUDA logit max_abs={max_abs}");
+            assert!(max_abs < 2e-3, "max_abs={max_abs}, CPU {expected:?}, CUDA {actual:?}");
+            let best = |x: &[f32]| x.iter().enumerate().max_by(|a,b| a.1.total_cmp(b.1)).unwrap().0;
+            assert_eq!(best(&actual), best(&expected));
+            token = Some(best(&actual) as u32);
+        }
+        let sparse = graph.export_kv_delta(4, 514..515, true)?;
+        assert_eq!(sparse, eager.export_kv_delta(4, 514..515, true)?);
+        assert!((512..=514).contains(&sparse.topk_count));
+        assert!(sparse.topk_indices.contains(&513) && sparse.topk_indices.contains(&514));
+        Ok(())
+    }
 }

@@ -50,7 +50,7 @@ pub(crate) fn measure(request: ChatRoomRequest) -> Result<ChatMeasure, String> {
 #[cfg(feature = "llm")]
 pub(super) mod resident {
     use super::*;
-    use crate::protocol::{render_chat, split_chat_images, think_prefill_for_request, PromptPiece};
+    use crate::protocol::{render_chat, split_chat_images, think_prefill_for_effort, PromptPiece};
     use makepad_ai_llm::{GgufFile, LlamaVocab, VisionConfig};
     use std::collections::{hash_map::RandomState, HashMap};
     use std::hash::{BuildHasher, Hash};
@@ -178,15 +178,17 @@ pub(super) mod resident {
     }
 
     pub(crate) fn render_request(request: &mut ChatRoomRequest, row_end: impl FnMut(usize)) -> String {
-        if request.thinking == Some(false) {
-            super::super::disable_thinking(&mut request.chat_system);
-        }
+        super::super::apply_reasoning_control(
+            &mut request.chat_system,
+            request.thinking,
+            request.reasoning_effort,
+        );
         render_chat(
             request.chat_system.as_deref().unwrap_or_default(),
             request.chat_messages.iter().flatten().map(|row| {
                 (row.role.as_str(), row.text.as_str(), row.images.iter().flatten().map(|p| p.key.clone()))
             }),
-            think_prefill_for_request(&request.model, request.thinking),
+            think_prefill_for_effort(&request.model, request.thinking, request.reasoning_effort),
             Some(request.prompt.as_deref().unwrap_or_default()),
             row_end,
         )

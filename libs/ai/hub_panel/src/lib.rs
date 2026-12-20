@@ -4,6 +4,7 @@
 pub mod hub_control;
 pub mod hub_glow;
 mod panel;
+pub mod style;
 pub mod tray_glyph;
 
 pub use panel::{HubHit, HubPanel};

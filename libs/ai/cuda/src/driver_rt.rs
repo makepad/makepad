@@ -21,7 +21,7 @@
 //! answer: a zero-byte allocation is a null pointer and success, freeing null succeeds,
 //! and a copy or fill of zero bytes succeeds without a driver call.
 
-use crate::driver::cudaError_t;
+use crate::driver::{cudaError_t, CudaStreamPriority};
 use crate::ptx_driver::{primary_context, reset_generation, CUdevice, CUresult, DriverApi, CUDA_SUCCESS_DRV};
 use std::cell::Cell;
 use std::ptr::null_mut;
@@ -121,6 +121,79 @@ macro_rules! rt {
             Err(status) => return status,
         }
     };
+}
+
+#[cfg(makepad_ai_cuda_kernels)]
+type PriorityRange = unsafe extern "system" fn(*mut c_int, *mut c_int) -> CUresult;
+#[cfg(makepad_ai_cuda_kernels)]
+type PriorityStream = unsafe extern "system" fn(*mut cudaStream_t, c_uint, c_int) -> CUresult;
+#[cfg(makepad_ai_cuda_kernels)]
+type EventQuery = unsafe extern "system" fn(cudaEvent_t) -> CUresult;
+
+// Optional symbols must never make the required DriverApi fail to load.
+#[cfg(makepad_ai_cuda_kernels)]
+#[derive(Default)]
+struct Scheduling {
+    range: Option<PriorityRange>,
+    create: Option<PriorityStream>,
+    query: Option<EventQuery>,
+}
+
+#[cfg(makepad_ai_cuda_kernels)]
+fn scheduling() -> &'static Scheduling {
+    static API: std::sync::OnceLock<Scheduling> = std::sync::OnceLock::new();
+    API.get_or_init(|| {
+        use crate::dynlib::{load, sym};
+        // SAFETY: the same driver as DriverApi, retained for process lifetime.
+        // Each signature is the Driver API ABI. A null function means None.
+        unsafe {
+            let lib = load(if cfg!(windows) { "nvcuda.dll" } else { "libcuda.so.1" });
+            if lib.is_null() { return Scheduling::default(); }
+            Scheduling {
+                range: std::mem::transmute::<*mut c_void, Option<PriorityRange>>(sym(lib, "cuCtxGetStreamPriorityRange")),
+                create: std::mem::transmute::<*mut c_void, Option<PriorityStream>>(sym(lib, "cuStreamCreateWithPriority")),
+                query: std::mem::transmute::<*mut c_void, Option<EventQuery>>(sym(lib, "cuEventQuery")),
+            }
+        }
+    })
+}
+
+/// A worker-side yield at a group boundary, never during graph capture. Give
+/// back half the observed busy time, including the wait in the 4 ms budget.
+#[cfg(makepad_ai_cuda_kernels)]
+pub(crate) fn yield_background(stream: cudaStream_t) {
+    use std::time::{Duration, Instant};
+    const NOT_READY: CUresult = 600;
+    const DISABLE_TIMING: u32 = 2;
+    const BUDGET: Duration = Duration::from_millis(4);
+    let Some(query) = scheduling().query else { return };
+    let Ok(api) = enter() else { return };
+    let mut capturing = 0;
+    let mut event = null_mut();
+    // SAFETY: the caller just submitted on this stream. The event belongs
+    // to its current context and is destroyed even on timeout or query error.
+    unsafe {
+        if stream.is_null() || (api.stream_is_capturing)(stream, &mut capturing) != 0 || capturing != 0
+            || (api.event_create)(&mut event, DISABLE_TIMING) != 0 {
+            return;
+        }
+        if (api.event_record)(event, stream) == CUDA_SUCCESS_DRV {
+            let start = Instant::now();
+            let mut status = query(event);
+            while status == NOT_READY {
+                let busy = start.elapsed();
+                let remaining = BUDGET.saturating_sub(busy);
+                if remaining.is_zero() { break; }
+                std::thread::sleep(Duration::from_micros(100).min(remaining));
+                status = query(event);
+                if status == CUDA_SUCCESS_DRV {
+                    let elapsed = start.elapsed();
+                    std::thread::sleep((elapsed / 2).min(BUDGET.saturating_sub(elapsed)));
+                }
+            }
+        }
+        (api.event_destroy)(event);
+    }
 }
 
 cuda_rt! {
@@ -308,7 +381,28 @@ cuda_rt! {
     }
 
     pub unsafe fn cudaStreamCreateWithFlags(stream: *mut cudaStream_t, flags: c_uint) -> cudaError_t {
+        // The graph executor (chat) creates its stream through the raw
+        // runtime API. Dense model workers use create_non_blocking_stream.
+        if let Some(tier) = crate::driver::worker_priority(CudaStreamPriority::Interactive) {
+            return cudaStreamCreateForPriority(stream, flags, tier);
+        }
         let api = rt!(enter());
+        (api.stream_create)(stream, flags)
+    }
+
+    pub unsafe fn cudaStreamCreateForPriority(
+        stream: *mut cudaStream_t, flags: c_uint, tier: CudaStreamPriority,
+    ) -> cudaError_t {
+        let api = rt!(enter());
+        let optional = scheduling();
+        if let (Some(range), Some(create)) = (optional.range, optional.create) {
+            // Ranges belong to the current context, not the driver as a whole.
+            let (mut least, mut greatest) = (0, 0);
+            if range(&mut least, &mut greatest) == CUDA_SUCCESS_DRV && least != greatest {
+                let status = create(stream, flags, tier.in_range(least, greatest));
+                if status != 801 { return status; } // CUDA_ERROR_NOT_SUPPORTED
+            }
+        }
         (api.stream_create)(stream, flags)
     }
 

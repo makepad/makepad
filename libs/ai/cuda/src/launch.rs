@@ -40,6 +40,8 @@ pub struct GpuSamplingParams {
 
 #[cfg(all(any(target_os = "linux", target_os = "windows"), makepad_ai_cuda_kernels))]
 mod imp {
+    mod fp8_lt;
+
     use makepad_ai_loader::{WeightKey, WeightOwner, WeightOwnerTrace};
     use super::{GpuSamplingParams, WhisperEncLayerQ8};
     use crate::accel::{AffineQuantizedMatmulRowsSpec, AffineQuantizedMatmulSpec};
@@ -799,6 +801,26 @@ mod imp {
         }
     }
 
+    struct CachedWeight {
+        buffer: Rc<DeviceBuffer>,
+        // Only the dynamic FP8 uploader appends a device f32 to the payload.
+        fp8_shape: Option<(usize, usize)>,
+    }
+
+    impl From<DeviceBuffer> for CachedWeight {
+        fn from(buffer: DeviceBuffer) -> Self {
+            Self { buffer: Rc::new(buffer), fp8_shape: None }
+        }
+    }
+
+    impl std::ops::Deref for CachedWeight {
+        type Target = DeviceBuffer;
+
+        fn deref(&self) -> &DeviceBuffer {
+            &self.buffer
+        }
+    }
+
     /// Dense (unquantized) cached-weight linear backend for the diffusion
     /// lazy path: BF16/F16 safetensors weights stay resident on the device
     /// keyed by `namespace::key`, activations are converted to the weight's
@@ -812,7 +834,8 @@ mod imp {
         stream: cudaStream_t,
         blas: crate::cublasHandle_t,
         blas_lt: crate::cublasLtHandle_t,
-        weight_buffers: HashMap<String, DeviceBuffer>,
+        fp8_lt: fp8_lt::Cache,
+        weight_buffers: HashMap<String, CachedWeight>,
         dead_owners: makepad_ai_loader::DeadOwnerInbox,
         input_f32: Option<DeviceBuffer>,
         input_f32_capacity_bytes: usize,
@@ -883,6 +906,7 @@ mod imp {
                 stream,
                 blas,
                 blas_lt,
+                fp8_lt: fp8_lt::Cache::default(),
                 weight_buffers: HashMap::new(),
                 dead_owners: makepad_ai_loader::DeadOwnerInbox::register(),
                 input_f32: None,
@@ -955,11 +979,16 @@ mod imp {
                 return Ok(());
             }
             if let Some(existing) = self.weight_buffers.get(qualified_key) {
-                if existing.size_bytes == expected_bytes {
+                if existing.size_bytes == expected_bytes && existing.fp8_shape.is_none() {
                     return Ok(());
                 }
-                self.weight_buffers.remove(qualified_key);
             }
+            // A cold upload synchronizes the stream. Never attempt one in a
+            // capturing stream, including for the scalar FP8 scale buffers.
+            if GPU_GRAPH_CAPTURING.get() {
+                return Err(format!("CUDA weight {qualified_key} must be warmed before graph capture"));
+            }
+            self.weight_buffers.remove(qualified_key);
             let bytes = load_bytes()?;
             if bytes.len() != expected_bytes {
                 return Err(format!(
@@ -978,7 +1007,7 @@ mod imp {
             crate::synchronize_stream(self.stream).map_err(|err| err.to_string())?;
             self.dead_owners.holds(qualified_key);
             self.weight_buffers
-                .insert(qualified_key.to_owned(), buffer);
+                .insert(qualified_key.to_owned(), buffer.into());
             Ok(())
         }
 
@@ -1358,6 +1387,7 @@ mod imp {
 
     impl Drop for CudaDenseLinearBackend {
         fn drop(&mut self) {
+            self.fp8_lt.clear();
             let _ = crate::cublas_lt_destroy(self.blas_lt);
             let _ = crate::cublas_destroy(self.blas);
             let _ = crate::destroy_stream(self.stream);
@@ -1603,7 +1633,19 @@ mod imp {
         // to force a fresh allocation at every op during capture.
         static GPU_GRAPH_CURRENT: RefCell<std::collections::HashSet<usize>> =
             RefCell::new(std::collections::HashSet::new());
+        static GPU_GRAPH_RETAINED: RefCell<HashMap<usize, Rc<DeviceBuffer>>> =
+            RefCell::new(HashMap::new());
         static GPU_GRAPH_CAPTURING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    // Unlike pool scratch, caller-owned scratch and weights can go away
+    // independently of the pool. Hold the allocation even across key eviction.
+    fn gpu_graph_keep(buffer: &Rc<DeviceBuffer>) {
+        if GPU_GRAPH_CAPTURING.get() {
+            GPU_GRAPH_RETAINED.with_borrow_mut(|held| {
+                held.entry(buffer.ptr.as_ptr() as usize).or_insert_with(|| buffer.clone());
+            });
+        }
     }
 
     fn gpu_graph_live_pinned(buffer: &DeviceBuffer) -> bool {
@@ -1899,12 +1941,14 @@ mod imp {
     pub struct GpuStepGraph {
         exec: Option<crate::CudaGraphExec>,
         buffers: Vec<usize>,
+        retained: HashMap<usize, Rc<DeviceBuffer>>,
     }
 
     impl Drop for GpuStepGraph {
         fn drop(&mut self) {
             // Destroy the executable before releasing the addresses it uses.
             drop(self.exec.take());
+            self.retained.clear();
             // try_with: the graph state can be destroyed by TLS teardown
             // after the pinned set is already gone.
             let _ = GPU_GRAPH_PINNED.try_with(|set| {
@@ -1933,6 +1977,7 @@ mod imp {
             crate::splash_aux::preload_aux_kernels(backend.device)?;
             crate::splash_affine::preload_affine_kernels(backend.device)?;
             crate::splash_ops::preload_ops(backend.device)?;
+            crate::splash_quant::preload_linear_kernels(backend.device)?;
             crate::begin_stream_capture(
                 backend.stream,
                 crate::CUDA_STREAM_CAPTURE_MODE_RELAXED,
@@ -1947,13 +1992,14 @@ mod imp {
                 .map_err(|err| format!("graph capture end failed: {err}"))
         });
         let buffers: Vec<usize> = GPU_GRAPH_CURRENT.with(|set| set.borrow_mut().drain().collect());
+        let retained = GPU_GRAPH_RETAINED.take();
         match (result, graph) {
             (Ok(value), Ok(graph)) => {
                 let exec = graph
                     .instantiate()
                     .map_err(|err| format!("graph instantiate failed: {err}"))?;
                 GPU_GRAPH_PINNED.with(|set| set.borrow_mut().extend(buffers.iter().copied()));
-                Ok((GpuStepGraph { exec: Some(exec), buffers }, value))
+                Ok((GpuStepGraph { exec: Some(exec), buffers, retained }, value))
             }
             (Err(err), _) => Err(format!("graph capture run failed: {err}")),
             (Ok(_), Err(err)) => Err(err),
@@ -2569,8 +2615,8 @@ mod imp {
         precision: GpuLinearPrecision,
         input: GpuBf16Buf,
         output_half: Option<DeviceBuffer>,
-        fp8_scale: Option<DeviceBuffer>,
-        fp8_workspace: Option<DeviceBuffer>,
+        fp8_scale: Option<Rc<DeviceBuffer>>,
+        fp8_workspace: Option<Rc<DeviceBuffer>>,
     }
 
     pub fn gpu_linear_scratch(
@@ -2590,10 +2636,10 @@ mod imp {
                     Some(DeviceBuffer::new(output_bytes)?)
                 } else { None },
                 fp8_scale: if precision == GpuLinearPrecision::Fp8F32 {
-                    Some(DeviceBuffer::new(4)?)
+                    Some(Rc::new(DeviceBuffer::new(4)?))
                 } else { None },
                 fp8_workspace: if precision == GpuLinearPrecision::Fp8F32 {
-                    Some(DeviceBuffer::new(32 * 1024 * 1024)?)
+                    Some(Rc::new(DeviceBuffer::new(FP8_LINEAR_WORKSPACE)?))
                 } else { None },
             })
         })
@@ -2636,8 +2682,11 @@ mod imp {
                 });
             }
             let expected = values.checked_add(4).ok_or("FP8 weight size overflow")?;
-            if backend.weight_buffers.get(key).is_some_and(|b| b.size_bytes == expected) {
+            if backend.weight_buffers.get(key).is_some_and(|b| b.size_bytes == expected && b.fp8_shape == Some((n, k))) {
                 return Ok(());
+            }
+            if GPU_GRAPH_CAPTURING.get() {
+                return Err(format!("FP8 weight {key} must be warmed before CUDA graph capture"));
             }
             let count = u32::try_from(values).map_err(|_| "FP8 weight exceeds u32")?;
             let bytes = load()?;
@@ -2653,7 +2702,9 @@ mod imp {
             perf_count(&PERF_WEIGHT_STREAM_COUNT, 1);
             perf_count(&PERF_WEIGHT_STREAM_BYTES, bf16_bytes as u64);
             backend.dead_owners.holds(key);
-            backend.weight_buffers.insert(key.to_owned(), weight);
+            backend.weight_buffers.insert(key.to_owned(), CachedWeight {
+                buffer: Rc::new(weight), fp8_shape: Some((n, k)),
+            });
             Ok(())
         })
     }
@@ -2693,17 +2744,19 @@ mod imp {
                     x.device_ptr()?, input, count, backend.stream,
                 ) })?;
             } else {
+                let scale = scratch.fp8_scale.as_ref().ok_or("missing FP8 scale")?;
+                gpu_graph_keep(scale);
+                gpu_graph_keep(scratch.fp8_workspace.as_ref().ok_or("missing FP8 workspace")?);
+                gpu_graph_keep(scratch.input.buf.as_ref().ok_or("missing FP8 input scratch")?);
                 gpu_check(unsafe { crate::splash_quant::quant_scaled_f8_e4m3(
-                    x.device_ptr()?.cast(), input.cast(),
-                    scratch.fp8_scale.as_ref().ok_or("missing FP8 scale")?.ptr.as_ptr().cast(),
-                    count, 0, backend.stream,
+                    x.device_ptr()?.cast(), input.cast(), scale.ptr.as_ptr().cast(), count, 0, backend.stream,
                 ) })?;
             }
             let mut offset = 0;
             for &(key, width) in parts {
                 let key = key.as_str();
-                let (weight, bytes) = backend.weight_ptr(key)?;
                 if scratch.precision == GpuLinearPrecision::F16F16 {
+                    let (weight, bytes) = backend.weight_ptr(key)?;
                     if bytes != width * k * 2 { return Err(format!("f16 weight size: {key}")); }
                     let (alpha, beta) = (0x3c00u16, 0u16);
                     unsafe { crate::cublas_gemm_ex_raw(
@@ -2715,11 +2768,11 @@ mod imp {
                         crate::CUDA_R_16F, n as i32, crate::CUBLAS_COMPUTE_16F, crate::CUBLAS_GEMM_DEFAULT,
                     ) }.map_err(|e| format!("f16acc GEMM m={m} k={k} n={width}: {e}"))?;
                 } else {
-                    if bytes != width * k + 4 { return Err(format!("FP8 weight size: {key}")); }
-                    fp8_dynamic_linear_gemm(backend, weight, input.cast(),
+                    let shape = fp8_lt::Shape { m, k, n: width, ldc: n, out_type: crate::CUDA_R_32F };
+                    fp8_dynamic_linear_gemm(backend, key, input.cast(),
                         scratch.fp8_scale.as_ref().ok_or("missing FP8 input scale")?.ptr.as_ptr(),
                         scratch.fp8_workspace.as_ref().ok_or("missing FP8 workspace")?,
-                        m, k, width, n, unsafe { out.device_ptr()?.add(offset) }.cast(), crate::CUDA_R_32F)?;
+                        shape, unsafe { out.device_ptr()?.add(offset) }.cast())?;
                 }
                 offset += width;
             }
@@ -3879,6 +3932,7 @@ mod imp {
                 let part_bytes = part.bytes;
                 let needs_convert = f16acc && part.bt_ggml_type == GGML_TYPE_BF16;
                 backend.cached_weight_buffer(&qualified_key, weight_bytes, || {
+                    validate_pairs_header(part.bt_ggml_type, part.n, k, part_bytes)?;
                     if needs_convert {
                         // bf16 -> f16 (value-preserving over the weight range).
                         let mut converted = vec![0u8; part_bytes.len()];
@@ -3926,10 +3980,14 @@ mod imp {
                 out.device_ptr()?
             };
 
-            // Keyed linears use pooled staging so a graph owns its captured
+            let native = crate::splash_quant::NativeLinear::select(parts[0].bt_ggml_type, m, k, n_total)?
+                .filter(|plan| parts.iter().any(|p| plan.supports_part(p.n)));
+            let all_native = native.as_ref().is_some_and(|plan| parts.iter().all(|p| plan.supports_part(p.n)));
+            let native_input = native.as_ref().map(|plan| gpu_pool_acquire(plan.scratch_bytes())).transpose()?;
+            // Use pooled staging so a graph owns its captured
             // addresses. The backend's growable input_half could otherwise
             // be replaced by a later prefill while this graph is still live.
-            let keyed_input = if qualified_keys && !x.half {
+            let keyed_input = if (qualified_keys || GPU_GRAPH_CAPTURING.get()) && !x.half && !all_native {
                 Some(gpu_pool_acquire(input_len * size_of::<u16>())?)
             } else {
                 None
@@ -3939,7 +3997,9 @@ mod imp {
             // buffer, so nothing may allocate between the convert and the
             // gemms. An f16 tensor is consumed directly (the point of the
             // f16 spine); f32 activations convert into the staging buffer.
-            let b_operand: *const std::ffi::c_void = if x.half {
+            let b_operand: *const std::ffi::c_void = if all_native {
+                std::ptr::null()
+            } else if x.half {
                 x.device_ptr_u16()?.cast_const().cast::<std::ffi::c_void>()
             } else {
                 if keyed_input.is_none() {
@@ -3969,12 +4029,25 @@ mod imp {
                 input_half.ptr.as_ptr().cast_const()
             };
             let mut col_off = 0usize;
+            let mut first_native = true;
             for (index, part) in parts.iter().enumerate() {
                 let qualified_key = weight_key(index);
                 let weight = backend
                     .weight_buffers
                     .get(qualified_key.as_ref())
                     .ok_or_else(|| format!("missing cached CUDA weight buffer {qualified_key}"))?;
+                gpu_graph_keep(&weight.buffer);
+                if let (Some(plan), Some(scratch)) = (&native, &native_input) {
+                    if plan.supports_part(part.n) {
+                        // SAFETY: the cache validates this part's payload, and the
+                        // output allocation spans all parts at the full stride.
+                        unsafe { plan.project(x.device_ptr()?.cast(), weight.ptr.as_ptr(), part.n,
+                            out_ptr.add(col_off), scratch.ptr.as_ptr(), first_native, backend.stream)? };
+                        first_native = false;
+                        col_off += part.n;
+                        continue;
+                    }
+                }
                 // Quantized part: bulk-dequantize the cached payload into
                 // pooled bf16 scratch; the gemm below then reads the scratch
                 // as a regular bf16 weight. Scratch peaks at ONE part at a
@@ -4126,6 +4199,9 @@ mod imp {
                 }
                 col_off += part.n;
             }
+            if let Some(scratch) = native_input {
+                gpu_pool_release(scratch);
+            }
             // The bias is model-constant: device-cache it (keyed off the
             // first weight part) instead of a pageable upload per call.
             let bias_key = if bias.is_empty() {
@@ -4142,15 +4218,12 @@ mod imp {
                 Some(key)
             };
             let bias_ptr = match &bias_key {
-                Some(key) => Some(
-                    backend
-                        .weight_buffers
-                        .get(key.as_ref())
-                        .ok_or_else(|| format!("missing cached CUDA bias buffer {key}"))?
-                        .ptr
-                        .as_ptr()
-                        .cast::<f32>(),
-                ),
+                Some(key) => {
+                    let bias = backend.weight_buffers.get(key.as_ref())
+                        .ok_or_else(|| format!("missing cached CUDA bias buffer {key}"))?;
+                    gpu_graph_keep(&bias.buffer);
+                    Some(bias.ptr.as_ptr().cast::<f32>())
+                }
                 None => None,
             };
 
@@ -7676,6 +7749,11 @@ mod imp {
             .ok_or_else(|| "f8 mm weight size overflow".to_string())?;
         let weight_key = format!("{}::{}::f8", owner.namespace(), part.cache_key);
         backend.cached_weight_buffer(&weight_key, weight_bytes, || Ok(part.bytes.to_vec()))?;
+        if GPU_GRAPH_CAPTURING.get() {
+            let weight = backend.weight_buffers.get(&weight_key)
+                .ok_or("FP8 graph capture requires resident weights")?;
+            gpu_graph_keep(&weight.buffer);
+        }
 
         if let Some(input_scale) = input_scale.filter(|_| f8_scaled_mm_enabled()) {
             match f8_scaled_mm(
@@ -7847,18 +7925,18 @@ mod imp {
         n: usize,
         out_bf16_ptr: *const std::ffi::c_void,
     ) -> Result<(), String> {
-        use std::ffi::c_void;
         // Per-tensor f32 scales live in tiny cached device buffers (Lt wants
         // device pointers); keys ride beside the weight so eviction drops
         // them together.
-        let wscale_key = format!("{weight_key}::wscale");
+        let wscale_key = format!("{weight_key}::wscale::{:08x}", weight_scale.to_bits());
         backend.cached_weight_buffer(&wscale_key, 4, || Ok(weight_scale.to_le_bytes().to_vec()))?;
-        let iscale_key = format!("{weight_key}::iscale");
+        let iscale_key = format!("{weight_key}::iscale::{:08x}", input_scale.to_bits());
         backend.cached_weight_buffer(&iscale_key, 4, || Ok(input_scale.to_le_bytes().to_vec()))?;
 
         let input_values = m
             .checked_mul(k)
             .ok_or_else(|| "f8 scaled mm input size overflow".to_string())?;
+        let count = u32::try_from(input_values).map_err(|_| "f8 scaled mm input exceeds u32")?;
         let input_f8 = gpu_pool_acquire(input_values)?;
         let inv_input_scale = bf16_grid(1.0 / input_scale);
         let status = unsafe {
@@ -7866,7 +7944,7 @@ mod imp {
                 input_bf16_ptr,
                 input_f8.ptr.as_ptr(),
                 inv_input_scale,
-                input_values as u32,
+                count,
                 backend.stream,
             )
         };
@@ -7875,8 +7953,7 @@ mod imp {
             return Err(err);
         }
 
-        let workspace_size = 32usize * 1024 * 1024;
-        let workspace = match gpu_pool_acquire(workspace_size) {
+        let workspace = match gpu_pool_acquire(FP8_LINEAR_WORKSPACE) {
             Ok(buffer) => buffer,
             Err(err) => {
                 gpu_pool_release(input_f8);
@@ -7885,7 +7962,10 @@ mod imp {
         };
 
         let run = (|| -> Result<(), String> {
-            let (weight_ptr, _) = backend.weight_ptr(weight_key)?;
+            let (weight_ptr, bytes) = backend.weight_ptr(weight_key)?;
+            if n.checked_mul(k) != Some(bytes) {
+                return Err("raw FP8 weight size mismatch".into());
+            }
             let wscale = backend
                 .weight_buffers
                 .get(&wscale_key)
@@ -7895,194 +7975,47 @@ mod imp {
                 .get(&iscale_key)
                 .ok_or_else(|| "missing f8 input scale buffer".to_string())?;
 
-            let operation = crate::cublas_lt_matmul_desc_create(
-                crate::CUBLAS_COMPUTE_32F,
-                crate::CUDA_R_32F,
-            )
-            .map_err(|error| format!("f8 Lt desc create: {error}"))?;
-            let a_desc = crate::cublas_lt_matrix_layout_create(
-                crate::CUDA_R_8F_E4M3,
-                k as u64,
-                n as u64,
-                k as i64,
-            );
-            let b_desc = crate::cublas_lt_matrix_layout_create(
-                crate::CUDA_R_8F_E4M3,
-                k as u64,
-                m as u64,
-                k as i64,
-            );
-            let d_desc = crate::cublas_lt_matrix_layout_create(
-                crate::CUDA_R_16BF,
-                n as u64,
-                m as u64,
-                n as i64,
-            );
-            let preference = crate::cublas_lt_matmul_preference_create();
-            let inner = (|| -> Result<(), String> {
-                let a_desc = a_desc
-                    .as_ref()
-                    .map_err(|error| format!("f8 Lt A layout: {error}"))?;
-                let b_desc = b_desc
-                    .as_ref()
-                    .map_err(|error| format!("f8 Lt B layout: {error}"))?;
-                let d_desc = d_desc
-                    .as_ref()
-                    .map_err(|error| format!("f8 Lt D layout: {error}"))?;
-                let preference = preference
-                    .as_ref()
-                    .map_err(|error| format!("f8 Lt preference: {error}"))?;
-                let transpose_a = crate::CUBLAS_OP_T;
-                let transpose_b = crate::CUBLAS_OP_N;
-                crate::cublas_lt_matmul_desc_set_attribute(
-                    operation,
-                    crate::CUBLASLT_MATMUL_DESC_TRANSA,
-                    &transpose_a,
-                )
-                .map_err(|error| format!("f8 Lt transA: {error}"))?;
-                crate::cublas_lt_matmul_desc_set_attribute(
-                    operation,
-                    crate::CUBLASLT_MATMUL_DESC_TRANSB,
-                    &transpose_b,
-                )
-                .map_err(|error| format!("f8 Lt transB: {error}"))?;
-                let a_scale_ptr = wscale.ptr.as_ptr().cast::<c_void>();
-                let b_scale_ptr = iscale.ptr.as_ptr().cast::<c_void>();
-                crate::cublas_lt_matmul_desc_set_attribute(
-                    operation,
-                    crate::CUBLASLT_MATMUL_DESC_A_SCALE_POINTER,
-                    &a_scale_ptr,
-                )
-                .map_err(|error| format!("f8 Lt a_scale: {error}"))?;
-                crate::cublas_lt_matmul_desc_set_attribute(
-                    operation,
-                    crate::CUBLASLT_MATMUL_DESC_B_SCALE_POINTER,
-                    &b_scale_ptr,
-                )
-                .map_err(|error| format!("f8 Lt b_scale: {error}"))?;
-                crate::cublas_lt_matmul_preference_set_attribute(
-                    *preference,
-                    crate::CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
-                    &workspace_size,
-                )
-                .map_err(|error| format!("f8 Lt workspace pref: {error}"))?;
-                let heuristic = crate::cublas_lt_matmul_algo_get_heuristic(
-                    backend.blas_lt,
-                    operation,
-                    *a_desc,
-                    *b_desc,
-                    *d_desc,
-                    *d_desc,
-                    *preference,
-                )
-                .map_err(|error| format!("f8 Lt heuristic: {error}"))?
-                .ok_or_else(|| format!("f8 Lt no algorithm for m={m} k={k} n={n}"))?;
-                let alpha = 1.0f32;
-                let beta = 0.0f32;
-                unsafe {
-                    crate::cublas_lt_matmul(
-                        backend.blas_lt,
-                        operation,
-                        (&alpha as *const f32).cast::<c_void>(),
-                        weight_ptr,
-                        *a_desc,
-                        input_f8.ptr.as_ptr(),
-                        *b_desc,
-                        (&beta as *const f32).cast::<c_void>(),
-                        out_bf16_ptr,
-                        *d_desc,
-                        out_bf16_ptr.cast_mut(),
-                        *d_desc,
-                        &heuristic.algo,
-                        workspace.ptr.as_ptr(),
-                        workspace_size,
-                        backend.stream,
-                    )
-                }
-                .map_err(|error| format!("f8 Lt matmul m={m} k={k} n={n}: {error}"))
-            })();
-            if let Ok(desc) = preference {
-                let _ = crate::cublas_lt_matmul_preference_destroy(desc);
+            gpu_graph_keep(&wscale.buffer);
+            gpu_graph_keep(&iscale.buffer);
+            let shape = fp8_lt::Shape { m, k, n, ldc: n, out_type: crate::CUDA_R_16BF };
+            let op = fp8_lt::Operands {
+                weight: weight_ptr, input: input_f8.ptr.as_ptr(), out: out_bf16_ptr.cast_mut(),
+                scales: [wscale.ptr.as_ptr(), iscale.ptr.as_ptr()],
+            };
+            if fp8_lt::try_matmul(backend, shape, op, &workspace)? {
+                Ok(())
+            } else {
+                Err(format!("f8 Lt no algorithm for m={m} k={k} n={n}"))
             }
-            if let Ok(desc) = d_desc {
-                let _ = crate::cublas_lt_matrix_layout_destroy(desc);
-            }
-            if let Ok(desc) = b_desc {
-                let _ = crate::cublas_lt_matrix_layout_destroy(desc);
-            }
-            if let Ok(desc) = a_desc {
-                let _ = crate::cublas_lt_matrix_layout_destroy(desc);
-            }
-            let _ = crate::cublas_lt_matmul_desc_destroy(operation);
-            inner
         })();
         gpu_pool_release(workspace);
         gpu_pool_release(input_f8);
         run
     }
 
-    // Dynamic per-tensor FP8 twin. Descriptor setup/heuristic selection is
-    // deliberately included in the microbench, as in the existing scaled-mm
-    // path; neither activation absmax nor a tensor crosses to the host.
-    // `input_scale` is the device f32 the input's quantization wrote; `out`
-    // is f32 or bf16 (`out_type`), `ldc` apart.
-    #[allow(clippy::too_many_arguments)]
+    // Only the dynamic uploader owns this storage contract. Raw FP8 and
+    // ring-streamed weights supply their scales separately in f8_scaled_mm.
     fn fp8_dynamic_linear_gemm(
-        backend: &CudaDenseLinearBackend, weight: *const c_void, input: *const c_void,
-        input_scale: *const c_void, workspace: &DeviceBuffer, m: usize, k: usize, n: usize, ldc: usize,
-        out: *mut c_void, out_type: crate::cudaDataType,
+        backend: &mut CudaDenseLinearBackend, key: &str, input: *const c_void,
+        input_scale: *const c_void, workspace: &DeviceBuffer, shape: fp8_lt::Shape, out: *mut c_void,
     ) -> Result<(), String> {
-        let b_scale = input_scale;
-        let a_scale = unsafe { weight.cast::<u8>().add(n * k).cast::<c_void>() };
-        let operation = crate::cublas_lt_matmul_desc_create(crate::CUBLAS_COMPUTE_32F, crate::CUDA_R_32F)
-            .map_err(|e| e.to_string())?;
-        let a_desc = crate::cublas_lt_matrix_layout_create(crate::CUDA_R_8F_E4M3, k as u64, n as u64, k as i64);
-        let b_desc = crate::cublas_lt_matrix_layout_create(crate::CUDA_R_8F_E4M3, k as u64, m as u64, k as i64);
-        let d_desc = crate::cublas_lt_matrix_layout_create(out_type, n as u64, m as u64, ldc as i64);
-        let preference = crate::cublas_lt_matmul_preference_create();
-        let result = (|| -> Result<(), String> {
-            let a = *a_desc.as_ref().map_err(|e| e.to_string())?;
-            let b = *b_desc.as_ref().map_err(|e| e.to_string())?;
-            let d = *d_desc.as_ref().map_err(|e| e.to_string())?;
-            let pref = *preference.as_ref().map_err(|e| e.to_string())?;
-            crate::cublas_lt_matmul_desc_set_attribute(operation, crate::CUBLASLT_MATMUL_DESC_TRANSA, &crate::CUBLAS_OP_T)
-                .map_err(|e| e.to_string())?;
-            crate::cublas_lt_matmul_desc_set_attribute(operation, crate::CUBLASLT_MATMUL_DESC_TRANSB, &crate::CUBLAS_OP_N)
-                .map_err(|e| e.to_string())?;
-            crate::cublas_lt_matmul_desc_set_attribute(operation, crate::CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &a_scale)
-                .map_err(|e| e.to_string())?;
-            crate::cublas_lt_matmul_desc_set_attribute(operation, crate::CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &b_scale)
-                .map_err(|e| e.to_string())?;
-            crate::cublas_lt_matmul_preference_set_attribute(pref, crate::CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &workspace.size_bytes)
-                .map_err(|e| e.to_string())?;
-            for (attribute, pointer) in [
-                (crate::CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_A_BYTES, weight),
-                (crate::CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_B_BYTES, input),
-                (crate::CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_C_BYTES, out.cast_const().cast()),
-                (crate::CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_D_BYTES, out.cast_const().cast()),
-            ] {
-                crate::cublas_lt_matmul_preference_set_attribute(pref, attribute, &crate::cublas_lt_pointer_alignment(pointer))
-                    .map_err(|e| e.to_string())?;
-            }
-            let heuristic = crate::cublas_lt_matmul_algo_get_heuristic(backend.blas_lt, operation, a, b, d, d, pref)
-                .map_err(|e| e.to_string())?
-                .ok_or_else(|| format!("FP8 Lt no algorithm m={m} k={k} n={n} ldc={ldc}"))?;
-            if heuristic.state != crate::CUBLAS_STATUS_SUCCESS {
-                return Err(format!("FP8 Lt heuristic status {} for m={m} k={k} n={n}", heuristic.state));
-            }
-            let (alpha, beta) = (1.0f32, 0.0f32);
-            unsafe { crate::cublas_lt_matmul(
-                backend.blas_lt, operation, (&alpha as *const f32).cast(), weight, a,
-                input, b, (&beta as *const f32).cast(), out.cast(), d, out.cast(), d,
-                &heuristic.algo, workspace.ptr.as_ptr(), workspace.size_bytes, backend.stream,
-            ) }.map_err(|e| format!("FP8 Lt m={m} k={k} n={n}: {e}"))
-        })();
-        if let Ok(desc) = preference { let _ = crate::cublas_lt_matmul_preference_destroy(desc); }
-        if let Ok(desc) = d_desc { let _ = crate::cublas_lt_matrix_layout_destroy(desc); }
-        if let Ok(desc) = b_desc { let _ = crate::cublas_lt_matrix_layout_destroy(desc); }
-        if let Ok(desc) = a_desc { let _ = crate::cublas_lt_matrix_layout_destroy(desc); }
-        let _ = crate::cublas_lt_matmul_desc_destroy(operation);
-        result
+        let fp8_lt::Shape { n, k, .. } = shape;
+        let weight = backend.weight_buffers.get(key).ok_or_else(|| format!("missing FP8 weight {key}"))?;
+        let count = n.checked_mul(k).ok_or("FP8 weight size overflow")?;
+        if weight.fp8_shape != Some((n, k)) || count.checked_add(size_of::<f32>()) != Some(weight.size_bytes)
+            || count % size_of::<f32>() != 0
+        {
+            return Err(format!("expected {n}x{k} E4M3 weight with appended f32 scale: {key}"));
+        }
+        gpu_graph_keep(&weight.buffer);
+        let ptr = weight.ptr.as_ptr();
+        // SAFETY: the upload tag and exact allocation length cover this aligned scalar.
+        let weight_scale = unsafe { ptr.cast::<u8>().add(count).cast() };
+        let op = fp8_lt::Operands { weight: ptr, input, scales: [weight_scale, input_scale], out };
+        if !fp8_lt::try_matmul(backend, shape, op, workspace)? {
+            fp8_lt::reference(backend, shape, op)?;
+        }
+        Ok(())
     }
 
     fn require_one_f8_part<'a, 'b>(
@@ -8270,12 +8203,8 @@ mod imp {
         backend: &mut CudaDenseLinearBackend, input: *const c_void, key: &str, m: usize, k: usize,
         n: usize, out: *mut c_void,
     ) -> Result<(), String> {
-        let (weight, bytes) = backend.weight_ptr(key)?;
-        if bytes != n * k + 4 {
-            return Err(format!("FP8 weight {key} is {bytes} bytes, not {n}x{k} and its scale"));
-        }
-        let count = u32::try_from(m * k).map_err(|_| "FP8 linear input exceeds u32".to_string())?;
-        let quantized_bytes = (m * k).next_multiple_of(16);
+        let count = m.checked_mul(k).and_then(|v| u32::try_from(v).ok()).ok_or("FP8 linear input exceeds u32")?;
+        let quantized_bytes = (count as usize).next_multiple_of(16);
         let quantized = gpu_pool_acquire(quantized_bytes + 16)?;
         let workspace = match gpu_pool_acquire(FP8_LINEAR_WORKSPACE) {
             Ok(workspace) => workspace,
@@ -8291,8 +8220,8 @@ mod imp {
                 crate::splash_quant::quant_scaled_f8_e4m3(input, bytes, scale.cast(), count, 1, backend.stream)
             })?;
             fp8_dynamic_linear_gemm(
-                backend, weight, bytes.cast_const().cast(), scale.cast_const().cast(), &workspace,
-                m, k, n, n, out, crate::CUDA_R_16BF,
+                backend, key, bytes.cast_const().cast(), scale.cast_const().cast(), &workspace,
+                fp8_lt::Shape { m, k, n, ldc: n, out_type: crate::CUDA_R_16BF }, out,
             )
         })();
         gpu_pool_release(workspace);
@@ -8930,7 +8859,7 @@ mod imp {
                 return Err(format!("nonfinite Q8_0 source for {qualified_key}"));
             }
             backend.dead_owners.holds(qualified_key);
-            backend.weight_buffers.insert(qualified_key.to_owned(), buffer);
+            backend.weight_buffers.insert(qualified_key.to_owned(), buffer.into());
             Ok(())
         })
     }
@@ -8977,6 +8906,20 @@ mod imp {
         }
     }
 
+    fn validate_pairs_header(ty: u32, n: usize, k: usize, bytes: &[u8]) -> Result<(), String> {
+        let prescale = match ty {
+            GGML_TYPE_H3_NVFP4_PAIRS => 0,
+            GGML_TYPE_H3_NVFP4_PAIRS_PRESCALE => 1,
+            _ => return Ok(()),
+        };
+        let expected = [crate::quant::H3_NVFP4_PAIRS_MAGIC, u32::try_from(n).map_err(|_| "H3 row overflow")?,
+            u32::try_from(k).map_err(|_| "H3 column overflow")?, prescale];
+        if !bytes.iter().take(16).copied().eq(expected.into_iter().flat_map(u32::to_le_bytes)) {
+            return Err(format!("invalid H3 NVFP4 header for {n}x{k} prescale={prescale}"));
+        }
+        Ok(())
+    }
+
     fn quant_part_key(owner: &WeightOwner, cache_key: &str, ggml_type: u32) -> String {
         // The type rides in the key so a format change can never silently
         // reuse a stale same-size buffer cached under another layout.
@@ -9009,6 +8952,7 @@ mod imp {
                         raw.len()
                     ));
                 }
+                validate_pairs_header(bt_ggml_type, n, k, &raw)?;
                 Ok(raw)
             })
         })
@@ -9106,6 +9050,7 @@ mod imp {
                 ring.resident = [-1, -1];
                 ring.upload_waited = [true, true];
             }
+            backend.fp8_lt.clear();
             // cudaFree provides the final release barrier even when the
             // explicit stream sync reported an error. Clear every reusable
             // dense buffer before returning either result.

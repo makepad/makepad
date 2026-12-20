@@ -251,7 +251,7 @@ impl ContentBackend for FluxBackend {
         let default_steps = if self.model_id.contains("schnell") { 4 } else { 20 };
         let steps = params.steps.unwrap_or(default_steps);
         progress("prepare", 0.01);
-        cancel.check()?;
+        cancel.yield_if_preempted()?;
         let roots = ComfyModelRoots::new(&ready.cache_dir);
         let bundle = ready.files.bundle(&roots).map_err(diffusion_err)?;
         // LoRA adapters live in the operator drop-box next to the model
@@ -596,7 +596,7 @@ mod flux_worker {
         let progress = |name: &str, fraction: f64| {
             let _ = events.send(WorkerEvent::Progress(name.to_string(), fraction));
         };
-        let is_cancelled = || cancel.is_cancelled();
+        let is_cancelled = || cancel.yield_if_preempted().is_err();
 
         crate::warm_slot::ensure(
             warm,
@@ -623,7 +623,7 @@ mod flux_worker {
             },
             |err| matches!(err, DiffusionError::Cancelled),
         ).map_err(worker_err)?;
-        if cancel.is_cancelled() {
+        if cancel.yield_if_preempted().is_err() {
             return Err(FluxWorkerError::Cancelled);
         }
         let run = {

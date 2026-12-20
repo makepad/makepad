@@ -20,6 +20,7 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use makepad_ai_loader::quant_iq_tables::IQ3S_GRID;
 use makepad_ai_vulkan as vkx;
 
 use crate::error::{LlamaError, Result};
@@ -32,8 +33,8 @@ use crate::runtime::{
 };
 use crate::weights::LoadedGgufWeights;
 use crate::{
-    ggml_row_size_for_type, Context, Op, Tensor, TensorId, TensorType, GGML_ROPE_TYPE_IMROPE,
-    GGML_ROPE_TYPE_MROPE,
+    ggml_row_size_for_type, Context, Op, SortOrder, Tensor, TensorId, TensorType,
+    GGML_ROPE_TYPE_IMROPE, GGML_ROPE_TYPE_MROPE,
 };
 
 pub use vkx::DeviceFeatures as VulkanDeviceFeatures;
@@ -43,7 +44,8 @@ fn vk(e: String) -> LlamaError {
 }
 
 struct State {
-    // Drop pipelines before releasing the shared device reference.
+    // Drop pipelines and device buffers before releasing the shared device reference.
+    iq3s_grid: RefCell<Option<vkx::Buffer>>,
     library: RefCell<vkx::Library>,
     device: Arc<vkx::Device>,
 }
@@ -51,6 +53,22 @@ struct State {
 impl State {
     fn kernel(&self, name: &str) -> Result<Arc<vkx::Kernel>> {
         self.library.borrow_mut().get(&self.device, name).map_err(vk)
+    }
+
+    fn iq3s_grid_addr(&self) -> Result<u64> {
+        let mut slot = self.iq3s_grid.borrow_mut();
+        if let Some(buf) = slot.as_ref() {
+            return Ok(buf.address);
+        }
+        let bytes: Vec<u8> = IQ3S_GRID.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let buf = self
+            .device
+            .buffer(bytes.len() as u64, vkx::BufferKind::Device)
+            .map_err(vk)?;
+        self.device.upload(&buf, 0, &bytes).map_err(vk)?;
+        let addr = buf.address;
+        *slot = Some(buf);
+        Ok(addr)
     }
 }
 
@@ -154,7 +172,13 @@ impl VulkanExecRuntime {
     pub fn new() -> Result<Self> {
         let device = vkx::Device::shared().map_err(vk)?;
         let library = vkx::Library::new(vkx::KERNEL_SOURCES).map_err(vk)?;
-        Ok(Self { state: Rc::new(State { library: RefCell::new(library), device }) })
+        Ok(Self {
+            state: Rc::new(State {
+                iq3s_grid: RefCell::new(None),
+                library: RefCell::new(library),
+                device,
+            }),
+        })
     }
 
     pub fn features(&self) -> VulkanDeviceFeatures {
@@ -379,12 +403,13 @@ impl VulkanExecRuntime {
             let mut at = 0usize;
             while at < len {
                 let n = CHUNK.min(len - at);
-                let host = ctx.data_at(start + at, n).map_err(LlamaError::format)?;
+                let host = ctx.ro_chunk_at(start + at, n).map_err(LlamaError::format)?;
+                let step = host.len();
                 device.upload(&buffer, at as u64, host).map_err(vk)?;
                 // The device holds them now: the mapped file pages go.
-                ctx.release_ro_pages(start + at, n);
-                at += n;
-                done += n;
+                ctx.release_ro_pages(start + at, step);
+                at += step;
+                done += step;
                 progress(done, ro_split);
             }
             ro.push((start, len, buffer));
@@ -1090,6 +1115,7 @@ enum Sel {
     Copy,
     Concat,
     GetRowsF32,
+    GetRowsF32_4d,
     GetRowsQ(Quant),
     SetRows { f16: bool },
     Norm { l2: bool },
@@ -1106,7 +1132,16 @@ enum Sel {
     RopeMulti,
     Unary(u32),
     Glu(u32),
+    GluStrided(u32),
     Binary(u32),
+    SumRows,
+    Clamp,
+    Scale,
+    Repeat,
+    Argsort { desc: bool },
+    TopK,
+    MulMatId(MoeVkKind),
+    MulMatDeq(MoeVkKind),
     Gemv(Quant),
     SsmConv,
     GatedDeltaNet,
@@ -1117,6 +1152,109 @@ enum Sel {
     RopeVision,
     UpscaleBilinear { aa: bool },
     VisionAttn,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum MoeVkKind {
+    Q4K,
+    Q5K,
+    Q6K,
+    Q80,
+    Q80Raw,
+    Q3K,
+    Iq4Xs,
+    Iq4Nl,
+    Iq3S,
+    F8E4M3,
+    Bf16,
+    F16,
+    F32,
+}
+
+impl MoeVkKind {
+    fn of_mul_mat_id(t: &Tensor) -> Option<Self> {
+        Some(match t.desc.ty {
+            TensorType::Q4K => Self::Q4K,
+            TensorType::Q5K => Self::Q5K,
+            TensorType::Q6K => {
+                if repack_kind(t) == Some(Quant::Q6K) {
+                    Self::Q6K
+                } else {
+                    return None;
+                }
+            }
+            TensorType::Q8_0 => {
+                if repack_kind(t) == Some(Quant::Q80) {
+                    Self::Q80
+                } else {
+                    Self::Q80Raw
+                }
+            }
+            TensorType::Q3K => Self::Q3K,
+            TensorType::IQ4Xs => Self::Iq4Xs,
+            TensorType::IQ4Nl => Self::Iq4Nl,
+            TensorType::IQ3S => Self::Iq3S,
+            TensorType::F8E4M3 => Self::F8E4M3,
+            TensorType::BF16 => Self::Bf16,
+            TensorType::F16 => Self::F16,
+            TensorType::F32 => Self::F32,
+            _ => return None,
+        })
+    }
+
+    fn of_mul_mat_deq(ty: TensorType) -> Option<Self> {
+        Some(match ty {
+            TensorType::Q3K => Self::Q3K,
+            TensorType::IQ4Xs => Self::Iq4Xs,
+            TensorType::IQ4Nl => Self::Iq4Nl,
+            TensorType::IQ3S => Self::Iq3S,
+            TensorType::F8E4M3 => Self::F8E4M3,
+            TensorType::BF16 => Self::Bf16,
+            _ => return None,
+        })
+    }
+
+    fn blk_elems(self) -> usize {
+        match self {
+            Self::Q4K | Self::Q5K | Self::Q6K | Self::Q80 | Self::Q3K | Self::Iq4Xs | Self::Iq3S => 256,
+            Self::Q80Raw | Self::Iq4Nl => 32,
+            Self::F8E4M3 | Self::Bf16 | Self::F16 | Self::F32 => 1,
+        }
+    }
+
+    fn mul_mat_id_kernel(self) -> &'static str {
+        match self {
+            Self::Q4K => "mul_mat_id_q4k",
+            Self::Q5K => "mul_mat_id_q5k",
+            Self::Q6K => "mul_mat_id_q6k",
+            Self::Q80 => "mul_mat_id_q80",
+            Self::Q80Raw => "mul_mat_id_q80_raw",
+            Self::Q3K => "mul_mat_id_q3k",
+            Self::Iq4Xs => "mul_mat_id_iq4xs",
+            Self::Iq4Nl => "mul_mat_id_iq4nl",
+            Self::Iq3S => "mul_mat_id_iq3s",
+            Self::F8E4M3 => "mul_mat_id_f8_e4m3",
+            Self::Bf16 => "mul_mat_id_bf16",
+            Self::F16 => "mul_mat_id_f16",
+            Self::F32 => "mul_mat_id_f32",
+        }
+    }
+
+    fn mul_mat_deq_kernel(self) -> Option<&'static str> {
+        Some(match self {
+            Self::Q3K => "mul_mat_deq_q3k",
+            Self::Iq4Xs => "mul_mat_deq_iq4xs",
+            Self::Iq4Nl => "mul_mat_deq_iq4nl",
+            Self::Iq3S => "mul_mat_deq_iq3s",
+            Self::F8E4M3 => "mul_mat_deq_f8_e4m3",
+            Self::Bf16 => "mul_mat_deq_bf16",
+            _ => return None,
+        })
+    }
+
+    fn needs_iq3s_grid(self) -> bool {
+        matches!(self, Self::Iq3S)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1228,11 +1366,38 @@ fn select(tensors: &[Tensor], t: &Tensor) -> Result<Sel> {
             Sel::Concat
         }
         Op::GetRows => {
-            if src(1)?.desc.ty != TensorType::I32 {
+            let s = src(0)?;
+            let rows = src(1)?;
+            if rows.desc.ty != TensorType::I32 {
                 return Err(unsupported_node(t, "non-i32 row indices"));
             }
-            match src(0)?.desc.ty {
-                TensorType::F32 => Sel::GetRowsF32,
+            match s.desc.ty {
+                TensorType::F32 => {
+                    if s.ne[2] > 1
+                        || s.ne[3] > 1
+                        || rows.ne[1] > 1
+                        || rows.ne[2] > 1
+                        || !rows.is_contiguous()
+                        || !t.is_contiguous()
+                    {
+                        if s.nb[0] != 4
+                            || t.nb[0] != 4
+                            || t.desc.ty != TensorType::F32
+                            || rows.ne[3] != 1
+                            || [
+                                s.nb[1], s.nb[2], s.nb[3], rows.nb[0], rows.nb[1], rows.nb[2],
+                                t.nb[1], t.nb[2], t.nb[3],
+                            ]
+                            .iter()
+                            .any(|&b| b % 4 != 0)
+                        {
+                            return Err(unsupported_node(t, "strided 4D f32 get_rows layout"));
+                        }
+                        Sel::GetRowsF32_4d
+                    } else {
+                        Sel::GetRowsF32
+                    }
+                }
                 ty => match Quant::of(ty) {
                     Some(q) => Sel::GetRowsQ(q),
                     None => return Err(unsupported_node(t, &format!("get_rows from {}", ty.name()))),
@@ -1278,10 +1443,177 @@ fn select(tensors: &[Tensor], t: &Tensor) -> Result<Sel> {
             if t.src[1].is_none() {
                 return Err(unsupported_node(t, "fused-split glu"));
             }
-            if !src(0)?.is_contiguous() || !src(1)?.is_contiguous() || !t.is_contiguous() {
+            let op = t.op_param_i32(0);
+            let s0 = src(0)?;
+            let s1 = src(1)?;
+            if s0.desc.ty != TensorType::F32
+                || s1.desc.ty != TensorType::F32
+                || t.desc.ty != TensorType::F32
+            {
+                return Err(unsupported_node(t, "non-f32 glu"));
+            }
+            if s0.is_contiguous() && s1.is_contiguous() && t.is_contiguous() {
+                Sel::Glu(op as u32)
+            } else if matches!(op, 0 | 1 | 2 | 4 | 5)
+                && s0.ne == t.ne
+                && s1.ne == t.ne
+                && s0.nb.iter().chain(s1.nb.iter()).chain(t.nb.iter()).all(|&b| b % 4 == 0)
+            {
+                Sel::GluStrided(op as u32)
+            } else {
                 return Err(unsupported_node(t, "strided glu"));
             }
-            Sel::Glu(t.op_param_i32(0) as u32)
+        }
+        Op::SumRows => {
+            let s = src(0)?;
+            if s.desc.ty != TensorType::F32
+                || t.desc.ty != TensorType::F32
+                || t.ne[0] != 1
+                || s.ne[1..] != t.ne[1..]
+                || s.nb.iter().chain(t.nb[1..].iter()).any(|&b| b % 4 != 0)
+            {
+                return Err(unsupported_node(t, "sum_rows requires f32 input/output with ne0=1"));
+            }
+            Sel::SumRows
+        }
+        Op::Clamp => {
+            let s = src(0)?;
+            if s.desc.ty != TensorType::F32
+                || t.desc.ty != TensorType::F32
+                || s.ne != t.ne
+                || s.nb.iter().chain(t.nb.iter()).any(|&b| b % 4 != 0)
+            {
+                return Err(unsupported_node(t, "clamp requires matching f32 tensors"));
+            }
+            Sel::Clamp
+        }
+        Op::Scale => {
+            let s = src(0)?;
+            if s.desc.ty != TensorType::F32
+                || t.desc.ty != TensorType::F32
+                || s.ne != t.ne
+                || t.op_param_f32(2) != 0.0
+                || s.nb.iter().chain(t.nb.iter()).any(|&b| b % 4 != 0)
+            {
+                return Err(unsupported_node(t, "scale requires matching f32 tensors without bias"));
+            }
+            Sel::Scale
+        }
+        Op::Repeat => {
+            let s = src(0)?;
+            if s.desc.ty != TensorType::F32
+                || t.desc.ty != TensorType::F32
+                || (0..4).any(|d| s.ne[d] <= 0 || t.ne[d] < 0 || t.ne[d] % s.ne[d] != 0)
+                || s.nb.iter().chain(t.nb.iter()).any(|&b| b % 4 != 0)
+            {
+                return Err(unsupported_node(t, "repeat requires f32 tensors with integer tiling"));
+            }
+            Sel::Repeat
+        }
+        Op::Argsort => {
+            let s = src(0)?;
+            if s.desc.ty != TensorType::F32
+                || t.desc.ty != TensorType::I32
+                || s.ne != t.ne
+                || s.ne[0] <= 0
+                || s.ne[0] > 2048
+                || s.nb[0] != 4
+                || t.nb[0] != 4
+                || s.nb[1..].iter().chain(t.nb[1..].iter()).any(|&b| b % 4 != 0)
+            {
+                return Err(unsupported_node(t, "argsort requires f32 -> i32 with ne0 <= 2048"));
+            }
+            let order = t.op_param_i32(0);
+            let desc = if order == SortOrder::Asc as i32 {
+                false
+            } else if order == SortOrder::Desc as i32 {
+                true
+            } else {
+                return Err(unsupported_node(t, &format!("unknown argsort order {order}")));
+            };
+            Sel::Argsort { desc }
+        }
+        Op::TopK => {
+            let s = src(0)?;
+            if s.desc.ty != TensorType::F32
+                || t.desc.ty != TensorType::I32
+                || t.ne[0] <= 0
+                || t.ne[0] > s.ne[0]
+                || t.ne[0] > 64
+                || t.ne[1..] != s.ne[1..]
+                || s.nb[0] != 4
+                || t.nb[0] != 4
+                || s.nb[1..].iter().chain(t.nb[1..].iter()).any(|&b| b % 4 != 0)
+            {
+                return Err(unsupported_node(t, "top_k requires f32 -> i32 with 1 <= k <= 64"));
+            }
+            Sel::TopK
+        }
+        Op::MulMatId => {
+            let a = src(0)?;
+            let b = src(1)?;
+            let ids = src(2)?;
+            let kind = MoeVkKind::of_mul_mat_id(a).ok_or_else(|| {
+                unsupported_node(t, &format!("mul_mat_id with {} weights", a.desc.ty.name()))
+            })?;
+            if b.desc.ty != TensorType::F32
+                || ids.desc.ty != TensorType::I32
+                || t.desc.ty != TensorType::F32
+                || a.ne[3] != 1
+                || b.ne[3] != 1
+                || ids.ne[2] != 1
+                || ids.ne[3] != 1
+                || t.ne[3] != 1
+            {
+                return Err(unsupported_node(t, "mul_mat_id requires 3D f32 activations/dst and 2D i32 ids"));
+            }
+            let k = a.ne[0];
+            let n = a.ne[1];
+            let n_experts = a.ne[2];
+            let ne11 = b.ne[1];
+            let m = b.ne[2];
+            let top_k = ids.ne[0];
+            if k <= 0
+                || n <= 0
+                || n_experts <= 0
+                || ne11 <= 0
+                || m <= 0
+                || top_k <= 0
+                || b.ne[0] != k
+                || ids.ne[1] != m
+                || t.ne[0] != n
+                || t.ne[1] != top_k
+                || t.ne[2] != m
+                || top_k % ne11 != 0
+                || (k as usize) % kind.blk_elems() != 0
+                || b.nb[0] != 4
+                || b.nb[1] % 4 != 0
+                || b.nb[2] % 4 != 0
+                || ids.nb[0] != 4
+                || ids.nb[1] % 4 != 0
+                || t.nb[0] != 4
+                || t.nb[1] % 4 != 0
+                || t.nb[2] % 4 != 0
+            {
+                return Err(unsupported_node(t, "mul_mat_id shape or stride mismatch"));
+            }
+            let w_row = kernel_row_bytes(a.desc.ty, k)?;
+            let w_exp = if repack_kind(a) == Some(Quant::Q6K) {
+                if a.nb[1] == 0 || a.nb[2] % a.nb[1] != 0 {
+                    return Err(unsupported_node(t, "mul_mat_id repacked q6_k expert stride"));
+                }
+                (a.nb[2] / a.nb[1]) * w_row
+            } else {
+                a.nb[2]
+            };
+            if (matches!(kind, MoeVkKind::F32) && (a.nb[1] % 4 != 0 || a.nb[2] % 4 != 0))
+                || u32::try_from(w_row).is_err()
+                || u32::try_from(w_exp).is_err()
+                || w_exp.checked_mul(n_experts as usize).is_none_or(|b| u32::try_from(b).is_err())
+            {
+                return Err(unsupported_node(t, "mul_mat_id weight tensor exceeds u32 byte offset"));
+            }
+            Sel::MulMatId(kind)
         }
         Op::Add | Op::Sub | Op::Mul | Op::Div => {
             if t.desc.ty != TensorType::F32 || src(0)?.desc.ty != TensorType::F32 || src(1)?.desc.ty != TensorType::F32 {
@@ -1300,14 +1632,30 @@ fn select(tensors: &[Tensor], t: &Tensor) -> Result<Sel> {
             if b.desc.ty != TensorType::F32 || b.nb[0] != 4 {
                 return Err(unsupported_node(t, "activations must be f32 with a contiguous dim 0"));
             }
-            let q = Quant::of(a.desc.ty).ok_or_else(|| unsupported_node(t, &format!("matmul with {} weights", a.desc.ty.name())))?;
             if a.ne[2] != 1 || a.ne[3] != 1 || b.ne[2] != 1 || b.ne[3] != 1 {
                 return Err(unsupported_node(t, "batched quantized matmul"));
             }
-            if a.ne[0] % 256 != 0 {
-                return Err(unsupported_node(t, "K not a multiple of 256"));
+            if let Some(q) = Quant::of(a.desc.ty) {
+                if a.ne[0] % 256 != 0 {
+                    return Err(unsupported_node(t, "K not a multiple of 256"));
+                }
+                Sel::Gemv(q)
+            } else if let Some(kind) = MoeVkKind::of_mul_mat_deq(a.desc.ty) {
+                if t.desc.ty != TensorType::F32
+                    || t.nb[0] != 4
+                    || b.nb[1] % 4 != 0
+                    || t.nb[1] % 4 != 0
+                    || a.ne[0] != b.ne[0]
+                    || (a.ne[0] as usize) % kind.blk_elems() != 0
+                    || u32::try_from(a.nb[1]).is_err()
+                    || a.nb[1].checked_mul(a.ne[1] as usize).is_none_or(|n| u32::try_from(n).is_err())
+                {
+                    return Err(unsupported_node(t, "dequant matmul shape or stride mismatch"));
+                }
+                Sel::MulMatDeq(kind)
+            } else {
+                return Err(unsupported_node(t, &format!("matmul with {} weights", a.desc.ty.name())));
             }
-            Sel::Gemv(q)
         }
         Op::SsmConv => Sel::SsmConv,
         Op::GatedDeltaNet => {
@@ -2077,6 +2425,31 @@ impl ExecView<'_> {
                     .u32("ne0", n32(t.ne[0])).u32("src_row", el(src.nb[1], 4)?).u32("dst_row", el(t.nb[1], 4)?);
                 s.dispatch(&args, [n32(t.ne[0]).div_ceil(256), nrows, 1]);
             }
+            Sel::GetRowsF32_4d => {
+                let sid = self.src_id(&t, 0)?;
+                let rid = self.src_id(&t, 1)?;
+                let src = self.tensor(sid);
+                let rows = self.tensor(rid);
+                let k = self.state.kernel("moe_get_rows_f32_4d")?;
+                let args = k.args()
+                    .buffer("src", self.addr(sid)?)
+                    .buffer("rows", self.addr(rid)?)
+                    .buffer("dst", self.addr(node_id)?)
+                    .u32("ne0", n32(src.ne[0]))
+                    .u32("r_ne1", n32(rows.ne[1]))
+                    .u32("s_ne2", n32(src.ne[2]))
+                    .u32("s_ne3", n32(src.ne[3]))
+                    .u32("s_s1", el(src.nb[1], 4)?)
+                    .u32("s_s2", el(src.nb[2], 4)?)
+                    .u32("s_s3", el(src.nb[3], 4)?)
+                    .u32("r_s0", el(rows.nb[0], 4)?)
+                    .u32("r_s1", el(rows.nb[1], 4)?)
+                    .u32("r_s2", el(rows.nb[2], 4)?)
+                    .u32("d_s1", el(t.nb[1], 4)?)
+                    .u32("d_s2", el(t.nb[2], 4)?)
+                    .u32("d_s3", el(t.nb[3], 4)?);
+                s.dispatch(&args, [n32(src.ne[0]).div_ceil(256), n32(rows.ne[0]), n32(rows.ne[1] * rows.ne[2])]);
+            }
             Sel::GetRowsQ(q) => {
                 let sid = self.src_id(&t, 0)?;
                 let rid = self.src_id(&t, 1)?;
@@ -2197,6 +2570,222 @@ impl ExecView<'_> {
                 let args = k.args().buffer("a", self.addr(a)?).buffer("b", self.addr(b)?).buffer("dst", self.addr(node_id)?)
                     .u32("n", n as u32).u32("groups_x", gx).u32("op", op);
                 s.dispatch(&args, groups);
+            }
+            Sel::GluStrided(op) => {
+                let a_id = self.src_id(&t, 0)?;
+                let b_id = self.src_id(&t, 1)?;
+                let a = self.tensor(a_id);
+                let b = self.tensor(b_id);
+                let k = self.state.kernel("moe_glu_strided")?;
+                let args = k.args()
+                    .buffer("a", self.addr(a_id)?)
+                    .buffer("b", self.addr(b_id)?)
+                    .buffer("dst", self.addr(node_id)?)
+                    .u32("op", op)
+                    .u32("ne0", n32(t.ne[0]))
+                    .u32("ne2", n32(t.ne[2]))
+                    .u32("a_s0", el(a.nb[0], 4)?)
+                    .u32("a_s1", el(a.nb[1], 4)?)
+                    .u32("a_s2", el(a.nb[2], 4)?)
+                    .u32("a_s3", el(a.nb[3], 4)?)
+                    .u32("b_s0", el(b.nb[0], 4)?)
+                    .u32("b_s1", el(b.nb[1], 4)?)
+                    .u32("b_s2", el(b.nb[2], 4)?)
+                    .u32("b_s3", el(b.nb[3], 4)?)
+                    .u32("d_s0", el(t.nb[0], 4)?)
+                    .u32("d_s1", el(t.nb[1], 4)?)
+                    .u32("d_s2", el(t.nb[2], 4)?)
+                    .u32("d_s3", el(t.nb[3], 4)?);
+                s.dispatch(&args, [n32(t.ne[0]).div_ceil(256), n32(t.ne[1]), n32(t.ne[2] * t.ne[3])]);
+            }
+            Sel::SumRows => {
+                let sid = self.src_id(&t, 0)?;
+                let src = self.tensor(sid);
+                let k = self.state.kernel("moe_sum_rows_f32")?;
+                let args = k.args()
+                    .buffer("src", self.addr(sid)?)
+                    .buffer("dst", self.addr(node_id)?)
+                    .u32("ne0", n32(src.ne[0]))
+                    .u32("s_s0", el(src.nb[0], 4)?)
+                    .u32("s_s1", el(src.nb[1], 4)?)
+                    .u32("s_s2", el(src.nb[2], 4)?)
+                    .u32("s_s3", el(src.nb[3], 4)?)
+                    .u32("d_s1", el(t.nb[1], 4)?)
+                    .u32("d_s2", el(t.nb[2], 4)?)
+                    .u32("d_s3", el(t.nb[3], 4)?);
+                s.dispatch(&args, [n32(src.ne[1]), n32(src.ne[2]), n32(src.ne[3])]);
+            }
+            Sel::Clamp => {
+                let sid = self.src_id(&t, 0)?;
+                let src = self.tensor(sid);
+                let total = t.ne.iter().product::<i64>() as usize;
+                let (gx, groups) = groups_1d(total, 256);
+                let k = self.state.kernel("moe_clamp_f32")?;
+                let args = k.args()
+                    .buffer("src", self.addr(sid)?)
+                    .buffer("dst", self.addr(node_id)?)
+                    .u32("ne0", n32(t.ne[0]))
+                    .u32("ne1", n32(t.ne[1]))
+                    .u32("ne2", n32(t.ne[2]))
+                    .u32("total", total as u32)
+                    .u32("groups_x", gx)
+                    .f32("min_v", t.op_param_f32(4))
+                    .f32("max_v", t.op_param_f32(5))
+                    .u32("s_s0", el(src.nb[0], 4)?)
+                    .u32("s_s1", el(src.nb[1], 4)?)
+                    .u32("s_s2", el(src.nb[2], 4)?)
+                    .u32("s_s3", el(src.nb[3], 4)?)
+                    .u32("d_s0", el(t.nb[0], 4)?)
+                    .u32("d_s1", el(t.nb[1], 4)?)
+                    .u32("d_s2", el(t.nb[2], 4)?)
+                    .u32("d_s3", el(t.nb[3], 4)?);
+                s.dispatch(&args, groups);
+            }
+            Sel::Scale => {
+                let sid = self.src_id(&t, 0)?;
+                let src = self.tensor(sid);
+                let total = t.ne.iter().product::<i64>() as usize;
+                let (gx, groups) = groups_1d(total, 256);
+                let k = self.state.kernel("moe_scale_f32")?;
+                let args = k.args()
+                    .buffer("src", self.addr(sid)?)
+                    .buffer("dst", self.addr(node_id)?)
+                    .u32("ne0", n32(t.ne[0]))
+                    .u32("ne1", n32(t.ne[1]))
+                    .u32("ne2", n32(t.ne[2]))
+                    .u32("total", total as u32)
+                    .u32("groups_x", gx)
+                    .f32("scale_v", t.op_param_f32(1))
+                    .u32("s_s0", el(src.nb[0], 4)?)
+                    .u32("s_s1", el(src.nb[1], 4)?)
+                    .u32("s_s2", el(src.nb[2], 4)?)
+                    .u32("s_s3", el(src.nb[3], 4)?)
+                    .u32("d_s0", el(t.nb[0], 4)?)
+                    .u32("d_s1", el(t.nb[1], 4)?)
+                    .u32("d_s2", el(t.nb[2], 4)?)
+                    .u32("d_s3", el(t.nb[3], 4)?);
+                s.dispatch(&args, groups);
+            }
+            Sel::Repeat => {
+                let sid = self.src_id(&t, 0)?;
+                let src = self.tensor(sid);
+                let total = t.ne.iter().product::<i64>() as usize;
+                let (gx, groups) = groups_1d(total, 256);
+                let k = self.state.kernel("moe_repeat_f32")?;
+                let args = k.args()
+                    .buffer("src", self.addr(sid)?)
+                    .buffer("dst", self.addr(node_id)?)
+                    .u32("ne0", n32(t.ne[0]))
+                    .u32("ne1", n32(t.ne[1]))
+                    .u32("ne2", n32(t.ne[2]))
+                    .u32("total", total as u32)
+                    .u32("groups_x", gx)
+                    .u32("s_ne0", n32(src.ne[0]))
+                    .u32("s_ne1", n32(src.ne[1]))
+                    .u32("s_ne2", n32(src.ne[2]))
+                    .u32("s_ne3", n32(src.ne[3]))
+                    .u32("s_s0", el(src.nb[0], 4)?)
+                    .u32("s_s1", el(src.nb[1], 4)?)
+                    .u32("s_s2", el(src.nb[2], 4)?)
+                    .u32("s_s3", el(src.nb[3], 4)?)
+                    .u32("d_s0", el(t.nb[0], 4)?)
+                    .u32("d_s1", el(t.nb[1], 4)?)
+                    .u32("d_s2", el(t.nb[2], 4)?)
+                    .u32("d_s3", el(t.nb[3], 4)?);
+                s.dispatch(&args, groups);
+            }
+            Sel::Argsort { desc } => {
+                let sid = self.src_id(&t, 0)?;
+                let src = self.tensor(sid);
+                let sort_n = n32(src.ne[0]).next_power_of_two().max(2);
+                let k = self.state.kernel("moe_argsort_f32")?;
+                let args = k.args()
+                    .buffer("src", self.addr(sid)?)
+                    .buffer("dst", self.addr(node_id)?)
+                    .u32("ne0", n32(src.ne[0]))
+                    .u32("sort_n", sort_n)
+                    .u32("order", u32::from(desc))
+                    .u32("s_s1", el(src.nb[1], 4)?)
+                    .u32("s_s2", el(src.nb[2], 4)?)
+                    .u32("s_s3", el(src.nb[3], 4)?)
+                    .u32("d_s1", el(t.nb[1], 4)?)
+                    .u32("d_s2", el(t.nb[2], 4)?)
+                    .u32("d_s3", el(t.nb[3], 4)?);
+                s.dispatch(&args, [n32(src.ne[1]), n32(src.ne[2]), n32(src.ne[3])]);
+            }
+            Sel::TopK => {
+                let sid = self.src_id(&t, 0)?;
+                let src = self.tensor(sid);
+                let k = self.state.kernel("moe_topk_f32")?;
+                let args = k.args()
+                    .buffer("src", self.addr(sid)?)
+                    .buffer("dst", self.addr(node_id)?)
+                    .u32("ne0", n32(src.ne[0]))
+                    .u32("top_k", n32(t.ne[0]))
+                    .u32("s_s1", el(src.nb[1], 4)?)
+                    .u32("s_s2", el(src.nb[2], 4)?)
+                    .u32("s_s3", el(src.nb[3], 4)?)
+                    .u32("d_s1", el(t.nb[1], 4)?)
+                    .u32("d_s2", el(t.nb[2], 4)?)
+                    .u32("d_s3", el(t.nb[3], 4)?);
+                s.dispatch(&args, [n32(src.ne[1]), n32(src.ne[2]), n32(src.ne[3])]);
+            }
+            Sel::MulMatId(kind) => {
+                let a_id = self.src_id(&t, 0)?;
+                let b_id = self.src_id(&t, 1)?;
+                let ids_id = self.src_id(&t, 2)?;
+                let a = self.tensor(a_id);
+                let b = self.tensor(b_id);
+                let ids = self.tensor(ids_id);
+                let w_row = kernel_row_bytes(a.desc.ty, a.ne[0])?;
+                let w_exp = if repack_kind(a) == Some(Quant::Q6K) {
+                    (a.nb[2] / a.nb[1]) * w_row
+                } else {
+                    a.nb[2]
+                };
+                let k = self.state.kernel(kind.mul_mat_id_kernel())?;
+                let mut args = k.args()
+                    .buffer("w", self.addr(a_id)?)
+                    .buffer("x", self.addr(b_id)?)
+                    .buffer("ids", self.addr(ids_id)?)
+                    .buffer("dst", self.addr(node_id)?)
+                    .u32("k", n32(a.ne[0]))
+                    .u32("n", n32(a.ne[1]))
+                    .u32("ne11", n32(b.ne[1]))
+                    .u32("w_row", w_row as u32)
+                    .u32("w_exp", w_exp as u32)
+                    .u32("x_s1", el(b.nb[1], 4)?)
+                    .u32("x_s2", el(b.nb[2], 4)?)
+                    .u32("ids_s1", el(ids.nb[1], 4)?)
+                    .u32("d_s1", el(t.nb[1], 4)?)
+                    .u32("d_s2", el(t.nb[2], 4)?);
+                if kind.needs_iq3s_grid() {
+                    args = args.buffer("grid", self.state.iq3s_grid_addr()?);
+                }
+                s.dispatch(&args, [n32(a.ne[1]).div_ceil(4), n32(ids.ne[0]), n32(b.ne[2])]);
+            }
+            Sel::MulMatDeq(kind) => {
+                let a_id = self.src_id(&t, 0)?;
+                let b_id = self.src_id(&t, 1)?;
+                let a = self.tensor(a_id);
+                let b = self.tensor(b_id);
+                let kname = kind.mul_mat_deq_kernel().ok_or_else(|| {
+                    LlamaError::unsupported("missing dequant matmul kernel")
+                })?;
+                let k = self.state.kernel(kname)?;
+                let mut args = k.args()
+                    .buffer("w", self.addr(a_id)?)
+                    .buffer("x", self.addr(b_id)?)
+                    .buffer("dst", self.addr(node_id)?)
+                    .u32("k", n32(a.ne[0]))
+                    .u32("n", n32(a.ne[1]))
+                    .u32("w_row", a.nb[1] as u32)
+                    .u32("x_s1", el(b.nb[1], 4)?)
+                    .u32("d_s1", el(t.nb[1], 4)?);
+                if kind.needs_iq3s_grid() {
+                    args = args.buffer("grid", self.state.iq3s_grid_addr()?);
+                }
+                s.dispatch(&args, [n32(a.ne[1]).div_ceil(4), n32(b.ne[1]), 1]);
             }
             Sel::Binary(op) => {
                 let a_id = self.src_id(&t, 0)?;
@@ -2551,5 +3140,379 @@ impl ExecView<'_> {
             .f32("scale", t.op_param_f32(0));
         s.dispatch(&args, [n32(q.ne[1]).div_ceil(8), n32(q.ne[2]), n32(q.ne[3]) * panels]);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod moe_graph_tests {
+    use super::*;
+    use crate::{BufferUsage, Context, GluOp, Graph, InitParams, Op, SortOrder, TensorId, TensorType};
+    use makepad_ai_loader::quant::{self, f16_to_f32, f32_to_f16, f8_e4m3_to_f32};
+    use makepad_ai_loader::quant_iq;
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u32 {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (self.0 >> 33) as u32
+        }
+        fn unit(&mut self) -> f32 {
+            (self.next() % 2_000_001) as f32 / 1_000_000.0 - 1.0
+        }
+        fn bytes(&mut self, n: usize) -> Vec<u8> {
+            (0..n).map(|_| self.next() as u8).collect()
+        }
+    }
+
+    fn f32_to_bf16(v: f32) -> u16 {
+        let b = v.to_bits();
+        ((b + 0x7fff + ((b >> 16) & 1)) >> 16) as u16
+    }
+
+    fn put_half(b: &mut [u8], at: usize, v: f32) {
+        b[at..at + 2].copy_from_slice(&f32_to_f16(v).to_le_bytes());
+    }
+
+    fn random_weights(rng: &mut Rng, ty: TensorType, total_rows: usize, k: usize) -> (Vec<u8>, Vec<f32>) {
+        let row_bytes = ggml_row_size_for_type(ty, k as i64).expect("row size");
+        let blk_elems = crate::ggml_blck_size_for_type(ty);
+        let blk_bytes = crate::ggml_type_size_for_type(ty);
+        let mut raw = vec![0u8; total_rows * row_bytes];
+        let mut deq = vec![0f32; total_rows * k];
+        for r in 0..total_rows {
+            let row_raw = &mut raw[r * row_bytes..(r + 1) * row_bytes];
+            let row_deq = &mut deq[r * k..(r + 1) * k];
+            match ty {
+                TensorType::F32 => {
+                    for c in 0..k {
+                        let v = rng.unit();
+                        row_raw[c * 4..(c + 1) * 4].copy_from_slice(&v.to_le_bytes());
+                        row_deq[c] = v;
+                    }
+                }
+                TensorType::F16 => {
+                    for c in 0..k {
+                        let h = f32_to_f16(rng.unit());
+                        row_raw[c * 2..(c + 1) * 2].copy_from_slice(&h.to_le_bytes());
+                        row_deq[c] = f16_to_f32(h);
+                    }
+                }
+                TensorType::BF16 => {
+                    for c in 0..k {
+                        let h = f32_to_bf16(rng.unit());
+                        row_raw[c * 2..(c + 1) * 2].copy_from_slice(&h.to_le_bytes());
+                        row_deq[c] = f32::from_bits(u32::from(h) << 16);
+                    }
+                }
+                TensorType::F8E4M3 => {
+                    for c in 0..k {
+                        let mut b = rng.next() as u8;
+                        if (b & 0x7f) == 0x7f {
+                            b ^= 1;
+                        }
+                        if (b & 0x78) > 0x48 {
+                            b = (b & 0x87) | 0x38;
+                        }
+                        row_raw[c] = b;
+                        row_deq[c] = f8_e4m3_to_f32(b);
+                    }
+                }
+                _ => {
+                    for bi in 0..k / blk_elems {
+                        let blk = &mut row_raw[bi * blk_bytes..(bi + 1) * blk_bytes];
+                        blk.copy_from_slice(&rng.bytes(blk_bytes));
+                        let d = 0.01 + (rng.next() % 100) as f32 * 0.0005;
+                        let dmin = 0.005 + (rng.next() % 100) as f32 * 0.0003;
+                        match ty {
+                            TensorType::Q4K | TensorType::Q5K => {
+                                put_half(blk, 0, d);
+                                put_half(blk, 2, dmin);
+                            }
+                            TensorType::Q6K => put_half(blk, 208, d),
+                            TensorType::Q3K => put_half(blk, 108, d),
+                            TensorType::Q8_0
+                            | TensorType::IQ4Xs
+                            | TensorType::IQ4Nl
+                            | TensorType::IQ3S => put_half(blk, 0, d),
+                            _ => unreachable!(),
+                        }
+                        let dst = &mut row_deq[bi * blk_elems..(bi + 1) * blk_elems];
+                        match ty {
+                            TensorType::Q4K => quant::dequantize_q4_k(blk, dst),
+                            TensorType::Q5K => quant::dequantize_q5_k(blk, dst),
+                            TensorType::Q6K => quant::dequantize_q6_k(blk, dst),
+                            TensorType::Q8_0 => quant::dequantize_q8_0(blk, dst),
+                            TensorType::Q3K => quant_iq::dequantize_q3_k(blk, dst),
+                            TensorType::IQ4Xs => quant_iq::dequantize_iq4_xs(blk, dst),
+                            TensorType::IQ4Nl => quant_iq::dequantize_iq4_nl(blk, dst),
+                            TensorType::IQ3S => quant_iq::dequantize_iq3_s(blk, dst),
+                            _ => unreachable!(),
+                        }
+                    }
+                }
+            }
+        }
+        (raw, deq)
+    }
+
+    fn tensor_with(ctx: &mut Context, name: &str, ty: TensorType, dims: &[i64], bytes: &[u8]) -> TensorId {
+        let id = ctx
+            .new_named_tensor(name.to_string(), ty, dims.len(), dims, BufferUsage::Weights)
+            .expect("weight tensor");
+        ctx.tensor_data_mut(id).expect("weight data")[..bytes.len()].copy_from_slice(bytes);
+        id
+    }
+
+    fn f32_bytes(v: &[f32]) -> Vec<u8> {
+        v.iter().flat_map(|x| x.to_le_bytes()).collect()
+    }
+
+    fn i32_bytes(v: &[i32]) -> Vec<u8> {
+        v.iter().flat_map(|x| x.to_le_bytes()).collect()
+    }
+
+    fn as_f32(b: &[u8]) -> Vec<f32> {
+        b.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect()
+    }
+
+    fn as_i32(b: &[u8]) -> Vec<i32> {
+        b.chunks_exact(4).map(|c| i32::from_le_bytes(c.try_into().unwrap())).collect()
+    }
+
+    fn assert_close(label: &str, got: &[f32], want: &[f32], atol: f32, rtol: f32) {
+        assert_eq!(got.len(), want.len(), "{label}: length mismatch");
+        for (i, (&g, &w)) in got.iter().zip(want).enumerate() {
+            assert!(g.is_finite(), "{label}[{i}] non-finite: {g}");
+            let err = (g - w).abs();
+            let tol = atol + rtol * w.abs();
+            assert!(err <= tol, "{label}[{i}]: got {g} want {w} (err {err} > tol {tol})");
+        }
+    }
+
+    fn cpu_mul_mat_id(
+        w: &[f32],
+        act: &[f32],
+        ids: &[i32],
+        k: usize,
+        n: usize,
+        ne11: usize,
+        top_k: usize,
+        m: usize,
+        ids_stride: usize,
+    ) -> Vec<f32> {
+        let mut out = vec![0.0f32; m * top_k * n];
+        for tok in 0..m {
+            for slot in 0..top_k {
+                let eid = ids[tok * ids_stride + slot] as usize;
+                let a = &act[(tok * ne11 + (slot % ne11)) * k..][..k];
+                for r in 0..n {
+                    let wr = &w[(eid * n + r) * k..][..k];
+                    out[(tok * top_k + slot) * n + r] =
+                        wr.iter().zip(a).map(|(x, y)| (*x as f64) * (*y as f64)).sum::<f64>() as f32;
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn vulkan_moe_spirv_compile_and_push_limit() {
+        let mut lib = vkx::Library::new(vkx::KERNEL_SOURCES).expect("eval Vulkan Splash library");
+        let names = [
+            "moe_argsort_f32",
+            "moe_topk_f32",
+            "moe_sum_rows_f32",
+            "moe_clamp_f32",
+            "moe_scale_f32",
+            "moe_repeat_f32",
+            "moe_get_rows_f32_4d",
+            "moe_glu_strided",
+            "mul_mat_id_q4k",
+            "mul_mat_id_q5k",
+            "mul_mat_id_q6k",
+            "mul_mat_id_q80",
+            "mul_mat_id_q80_raw",
+            "mul_mat_id_q3k",
+            "mul_mat_id_iq4xs",
+            "mul_mat_id_iq4nl",
+            "mul_mat_id_iq3s",
+            "mul_mat_id_f8_e4m3",
+            "mul_mat_id_bf16",
+            "mul_mat_id_f16",
+            "mul_mat_id_f32",
+            "mul_mat_deq_q3k",
+            "mul_mat_deq_iq4xs",
+            "mul_mat_deq_iq4nl",
+            "mul_mat_deq_iq3s",
+            "mul_mat_deq_f8_e4m3",
+            "mul_mat_deq_bf16",
+        ];
+        for name in names {
+            let compiled = lib.compile(name).unwrap_or_else(|e| panic!("SPIR-V compile {name}: {e}"));
+            assert!(
+                compiled.layout.push_size <= 128,
+                "{name} push_size {} exceeds 128-byte Vulkan limit",
+                compiled.layout.push_size
+            );
+            let spirv = compiled.code.as_spirv().expect("SPIR-V words");
+            assert!(!spirv.is_empty(), "{name} emitted empty SPIR-V");
+        }
+    }
+
+    #[test]
+    fn vulkan_moe_ffn_and_mul_mat_id_parity() {
+        let Ok(runtime) = VulkanExecRuntime::new() else {
+            return;
+        };
+        let mut rng = Rng(0x701c_a10e_2026);
+        let (k, n, n_experts, top_k) = (256usize, 32usize, 16usize, 4usize);
+
+        // 1. Op::MulMatId parity across repacked Q6K/Q8_0, K-quants, IQ4_XS, IQ3_S, F8_E4M3, BF16, F16, F32.
+        for ty in [
+            TensorType::Q4K,
+            TensorType::Q5K,
+            TensorType::Q6K,
+            TensorType::Q8_0,
+            TensorType::IQ4Xs,
+            TensorType::IQ3S,
+            TensorType::F8E4M3,
+            TensorType::BF16,
+            TensorType::F16,
+            TensorType::F32,
+        ] {
+            let (w_raw, w_deq) = random_weights(&mut rng, ty, n_experts * n, k);
+            for &m in &[1usize, 4, 8] {
+                let act: Vec<f32> = (0..m * k).map(|_| rng.unit()).collect();
+                let mut ids = vec![0i32; m * top_k];
+                for tok in 0..m {
+                    for s in 0..top_k {
+                        ids[tok * top_k + s] = ((tok * 3 + s * 5 + rng.next() as usize) % n_experts) as i32;
+                    }
+                }
+                let mut ctx = Context::new(InitParams {
+                    mem_size: 32 << 20,
+                    mem_buffer: None,
+                    no_alloc: false,
+                });
+                let w_id = tensor_with(&mut ctx, "w", ty, &[k as i64, n as i64, n_experts as i64], &w_raw);
+                let act_id = tensor_with(&mut ctx, "act", TensorType::F32, &[k as i64, 1, m as i64], &f32_bytes(&act));
+                let ids_id = tensor_with(&mut ctx, "ids", TensorType::I32, &[top_k as i64, m as i64], &i32_bytes(&ids));
+                let out = ctx.mul_mat_id(w_id, act_id, ids_id, BufferUsage::Activations).unwrap();
+                let mut graph = Graph::new();
+                graph.build_forward_expand(&ctx, out).unwrap();
+                let session = runtime.create_raw_graph_session(&ctx, &graph, &[out]).expect("vk session");
+                let res = session.execute(&ctx, &[], &[out]).expect("vk execute");
+                let want = cpu_mul_mat_id(&w_deq, &act, &ids, k, n, 1, top_k, m, top_k);
+                assert_close(&format!("vk mul_mat_id {} m={m}", ty.name()), &as_f32(&res[&out]), &want, 2e-4, 2e-4);
+            }
+        }
+
+        // 2. Full end-to-end qwen35moe-style MoE FFN graph (router -> SoftMax -> Argsort -> strided view ->
+        //    3D GetRows -> SumRows -> Clamp -> Div -> merged IQ4_XS MulMatId -> strided Glu(SwiGLU) ->
+        //    Q4_K down MulMatId -> weighted sum + TopK check).
+        for &m in &[1usize, 8, 16] {
+            let ff = 256usize;
+            let (router_raw, router_deq) = random_weights(&mut rng, TensorType::F32, n_experts, k);
+            let (gu_raw, gu_deq) = random_weights(&mut rng, TensorType::IQ4Xs, n_experts * 2 * ff, k);
+            let (dn_raw, dn_deq) = random_weights(&mut rng, TensorType::Q4K, n_experts * k, ff);
+            let x_vec: Vec<f32> = (0..m * k).map(|_| rng.unit()).collect();
+
+            let mut ctx = Context::new(InitParams {
+                mem_size: 128 << 20,
+                mem_buffer: None,
+                no_alloc: false,
+            });
+            let x_in = tensor_with(&mut ctx, "x_in", TensorType::F32, &[k as i64, m as i64], &f32_bytes(&x_vec));
+            let router_w = tensor_with(&mut ctx, "router_w", TensorType::F32, &[k as i64, n_experts as i64], &router_raw);
+            let gu_w = tensor_with(&mut ctx, "gu_w", TensorType::IQ4Xs, &[k as i64, (2 * ff) as i64, n_experts as i64], &gu_raw);
+            let dn_w = tensor_with(&mut ctx, "dn_w", TensorType::Q4K, &[ff as i64, k as i64, n_experts as i64], &dn_raw);
+
+            let logits = ctx.mul_mat(router_w, x_in, BufferUsage::Activations).unwrap();
+            let probs = ctx.soft_max(logits, BufferUsage::Activations).unwrap();
+            let topk_out = ctx.top_k(probs, top_k as i64, BufferUsage::Activations).unwrap();
+            let sel_full = ctx.argsort(probs, BufferUsage::Activations).unwrap();
+            ctx.tensor_mut(sel_full).unwrap().set_op_param_i32(0, SortOrder::Desc as i32);
+            let sf_t = ctx.tensor(sel_full).unwrap().clone();
+            let sel = ctx
+                .view_4d(sel_full, top_k as i64, sf_t.ne[1], sf_t.ne[2], sf_t.ne[3], sf_t.nb[1], sf_t.nb[2], sf_t.nb[3], 0)
+                .unwrap();
+            let probs_3d = ctx.reshape(probs, &[1, n_experts as i64, m as i64]).unwrap();
+            let w_3d = ctx.get_rows(probs_3d, sel, BufferUsage::Activations).unwrap();
+            let w_2d = ctx.reshape(w_3d, &[top_k as i64, m as i64]).unwrap();
+            let w_sum = ctx.sum_rows(w_2d, BufferUsage::Activations).unwrap();
+            let w_clamped = ctx.clamp(w_sum, 6.103_515_6e-5, f32::INFINITY, BufferUsage::Activations).unwrap();
+            let w_norm = ctx.binary_like_a(Op::Div, w_2d, w_clamped, BufferUsage::Activations).unwrap();
+            let weights = ctx.reshape(w_norm, &[1, top_k as i64, m as i64]).unwrap();
+
+            let x_3d = ctx.reshape(x_in, &[k as i64, 1, m as i64]).unwrap();
+            let gu = ctx.mul_mat_id(gu_w, x_3d, sel, BufferUsage::Activations).unwrap();
+            let gu_t = ctx.tensor(gu).unwrap().clone();
+            let gate = ctx.view_3d(gu, ff as i64, gu_t.ne[1], gu_t.ne[2], gu_t.nb[1], gu_t.nb[2], 0).unwrap();
+            let up = ctx.view_3d(gu, ff as i64, gu_t.ne[1], gu_t.ne[2], gu_t.nb[1], gu_t.nb[2], ff * 4).unwrap();
+            let hidden = ctx.glu_split(gate, up, GluOp::Swiglu, BufferUsage::Activations).unwrap();
+            let experts = ctx.mul_mat_id(dn_w, hidden, sel, BufferUsage::Activations).unwrap();
+            let weighted = ctx.binary_like_a(Op::Mul, experts, weights, BufferUsage::Activations).unwrap();
+            let wt = ctx.tensor(weighted).unwrap().clone();
+            let mut moe_out = ctx.view_2d(weighted, wt.ne[0], wt.ne[2], wt.nb[2], 0).unwrap();
+            for slot in 1..top_k {
+                let v = ctx.view_2d(weighted, wt.ne[0], wt.ne[2], wt.nb[2], slot * wt.nb[1]).unwrap();
+                moe_out = ctx.binary_like_a(Op::Add, moe_out, v, BufferUsage::Activations).unwrap();
+            }
+
+            let mut graph = Graph::new();
+            graph.build_forward_expand(&ctx, topk_out).unwrap();
+            graph.build_forward_expand(&ctx, moe_out).unwrap();
+            let pinned = [topk_out, sel_full, moe_out];
+            let session = runtime.create_raw_graph_session(&ctx, &graph, &pinned).expect("vk moe session");
+            let out = session.execute(&ctx, &[], &pinned).expect("vk moe execute");
+
+            let mut want_ids = vec![0i32; m * top_k];
+            let mut want_w = vec![0f32; m * top_k];
+            for tok in 0..m {
+                let xv = &x_vec[tok * k..(tok + 1) * k];
+                let mut l = vec![0f32; n_experts];
+                for e in 0..n_experts {
+                    let rw = &router_deq[e * k..(e + 1) * k];
+                    l[e] = rw.iter().zip(xv).map(|(a, b)| (*a as f64) * (*b as f64)).sum::<f64>() as f32;
+                }
+                let mx = l.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let exps: Vec<f32> = l.iter().map(|&v| (v - mx).exp()).collect();
+                let sm: f32 = exps.iter().sum();
+                let probs_v: Vec<f32> = exps.iter().map(|&v| v / sm).collect();
+                let mut idx: Vec<usize> = (0..n_experts).collect();
+                idx.sort_by(|&a, &b| probs_v[b].total_cmp(&probs_v[a]).then_with(|| a.cmp(&b)));
+                let sel_sm: f32 = idx[..top_k].iter().map(|&i| probs_v[i]).sum::<f32>().max(6.103_515_6e-5);
+                for s in 0..top_k {
+                    want_ids[tok * top_k + s] = idx[s] as i32;
+                    want_w[tok * top_k + s] = probs_v[idx[s]] / sel_sm;
+                }
+            }
+            assert_eq!(as_i32(&out[&topk_out]), want_ids, "vk topk m={m}");
+            let got_sf = as_i32(&out[&sel_full]);
+            for tok in 0..m {
+                assert_eq!(&got_sf[tok * n_experts..tok * n_experts + top_k], &want_ids[tok * top_k..(tok + 1) * top_k], "vk argsort m={m} tok={tok}");
+            }
+            let gu_out = cpu_mul_mat_id(&gu_deq, &x_vec, &want_ids, k, 2 * ff, 1, top_k, m, top_k);
+            let mut act_hidden = vec![0f32; m * top_k * ff];
+            for p in 0..m * top_k {
+                for j in 0..ff {
+                    let g = gu_out[p * 2 * ff + j];
+                    let u = gu_out[p * 2 * ff + ff + j];
+                    act_hidden[p * ff + j] = (g / (1.0 + (-g).exp())) * u;
+                }
+            }
+            let dn_out = cpu_mul_mat_id(&dn_deq, &act_hidden, &want_ids, ff, k, top_k, top_k, m, top_k);
+            let mut want_out = vec![0f32; m * k];
+            for tok in 0..m {
+                for d in 0..k {
+                    let mut s = 0.0f32;
+                    for slot in 0..top_k {
+                        s += dn_out[(tok * top_k + slot) * k + d] * want_w[tok * top_k + slot];
+                    }
+                    want_out[tok * k + d] = s;
+                }
+            }
+            assert_close(&format!("vk qwen35 MoE FFN m={m}"), &as_f32(&out[&moe_out]), &want_out, 5e-3, 5e-3);
+        }
     }
 }

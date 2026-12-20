@@ -25,6 +25,9 @@ use std::collections::HashMap;
 
 #[derive(Default)]
 pub struct ServiceBus {
+    /// The window manager has spoken for itself (`os`): it hosts this chat,
+    /// and its voice serves the composer.
+    under_wm: bool,
     hosts: HashMap<EndpointId, ServiceLinkHost>,
     logged_rejection: bool,
     #[cfg(not(target_arch = "wasm32"))]
@@ -35,6 +38,10 @@ impl ServiceBus {
     pub fn set_context(&mut self, _cx: &Cx) {
         #[cfg(not(target_arch = "wasm32"))]
         { self.parent = _cx.hal_parent_sender(); }
+    }
+
+    pub fn under_window_manager(&self) -> bool {
+        self.under_wm
     }
 
     /// Consume an up-frame from the WM, including one the bus rejects.
@@ -68,6 +75,12 @@ impl ServiceBus {
             }
         };
         let Some(from) = frame.from.clone() else { return true };
+        // The WM's own word (it drops one a client sends).
+        self.under_wm |= from.as_str() == "os";
+        if frame.msg == ServiceUp::Focused {
+            registry.focus(&from);
+            return true;
+        }
         match (&frame.msg, self.hosts.get(&from)) {
             (ServiceUp::Register { manifest, .. }, None) => {
                 let (link, host) = ServiceLink::pair(manifest.clone());
@@ -203,6 +216,22 @@ mod tests {
             [RegistryUp::Message { endpoint: from, sub_id, message }]
                 if from == &endpoint && sub_id == "s1" && message.final_
         ));
+    }
+
+    #[test]
+    fn a_focus_frame_from_the_window_manager_names_the_focused_app() {
+        let registry = ServiceRegistry::new();
+        let mut bus = ServiceBus::default();
+        let w4 = EndpointId("w4".into());
+        let register = ServiceUp::Register { manifest: ServiceManifest::new("files", "Files", "The file browser."), port_tag: 4 };
+        assert!(bus.on_custom(&registry, &HostedUp { from: Some(w4.clone()), msg: register }.to_json()));
+        assert!(!registry.dynamic_context().contains("Focused now:"));
+        assert!(!bus.under_window_manager(), "an app's frame is not the desktop's");
+        assert!(bus.on_custom(&registry, &HostedUp { from: Some(w4), msg: ServiceUp::Focused }.to_json()));
+        assert!(registry.dynamic_context().starts_with("Focused now: Files (w4, app=files)\n"));
+        // A window with no service takes the focus: nothing is claimed.
+        assert!(bus.on_custom(&registry, &HostedUp { from: Some(EndpointId("w9".into())), msg: ServiceUp::Focused }.to_json()));
+        assert!(!registry.dynamic_context().contains("Focused now:"));
     }
 
     #[test]

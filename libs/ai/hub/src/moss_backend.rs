@@ -289,13 +289,13 @@ mod moss_gen {
             // "denoise k/N" (per step) and "dac-decode k/5" (per DAC
             // block); labels forward as-is, fractions remap onto the job.
             let mut gen_hook = |label: &str, fraction: f64| -> Result<(), DiffusionError> {
-                if cancel.is_cancelled() {
+                if cancel.yield_if_preempted().is_err() {
                     return Err(DiffusionError::Cancelled);
                 }
                 progress(label, super::gen_fraction(fraction));
                 Ok(())
             };
-            let cancel_flag = || cancel.check().is_err();
+            let cancel_flag = || cancel.yield_if_preempted().is_err();
             let audio = pipe
                 .generate_auto(
                     device.as_ref(),

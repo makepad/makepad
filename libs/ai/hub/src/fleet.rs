@@ -1116,8 +1116,9 @@ pub(crate) fn is_explicit_only(model: &ModelInfoJson) -> bool {
     // claude-cli runs on someone's own Claude account: only a client that
     // names it gets it (crate::claude_cli). MRT3 accompanies live input: an
     // unnamed music request (a song from a prompt) must never land on it.
-    model.backend.ends_with("-oracle")
-        || model.backend == crate::claude_cli::BACKEND
+    model.explicit_only()
+        || model.backend.ends_with("-oracle")
+        || crate::chat_wire::is_fleet_cli(&model.backend)
         || matches!(model.backend.as_str(), "mrt3" | "mrt3-test")
 }
 
@@ -1723,6 +1724,429 @@ pub fn unroutable_request_error(
             "no node can take this request for {target}: {}",
             reasons.join(", ")
         )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sticky-session fleet routing (multi-slot KV / DeltaNet affinity)
+// ---------------------------------------------------------------------------
+
+/// Default stickiness TTL for [`StickySessionRouter`].
+pub const DEFAULT_STICKY_SESSION_TTL: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+/// Live decode-slot headroom read from a node's `/health.lanes` snapshot.
+/// Nodes that omit `lanes` advertise single-lane capacity (1 free slot when
+/// idle, 0 when busy).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SlotHeadroom {
+    pub slots_free: u64,
+    pub lanes_active: u64,
+    pub slots_total: u64,
+    pub queue_depth: u64,
+}
+
+pub fn slot_headroom(snapshot: &BoxSnapshot) -> SlotHeadroom {
+    if let Some(lanes) = snapshot.health.as_ref().and_then(|h| h.lanes.as_ref()) {
+        let slots_free = if lanes.slots_free > 0 || lanes.slots_claimed > 0 {
+            lanes.slots_free.min(lanes.slots_total)
+        } else {
+            lanes.slots_total.saturating_sub(lanes.lanes_active)
+        };
+        return SlotHeadroom {
+            slots_free,
+            lanes_active: lanes.lanes_active,
+            slots_total: lanes.slots_total,
+            queue_depth: lanes.queue_depth.saturating_add(snapshot.jobs_pending()),
+        };
+    }
+    let pending = snapshot.jobs_pending();
+    SlotHeadroom {
+        slots_free: u64::from(pending == 0),
+        lanes_active: u64::from(pending > 0),
+        slots_total: 1,
+        queue_depth: pending,
+    }
+}
+
+/// Result of a sticky-session fleet route decision.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StickyRoute {
+    pub index: usize,
+    pub base_url: String,
+    pub model: String,
+    /// True when the request stayed pinned to its previous healthy node.
+    pub sticky_hit: bool,
+}
+
+fn normalized_base(base: &str) -> &str {
+    base.trim().trim_end_matches('/')
+}
+
+fn sticky_tiebreak_hash(key: &str, base_url: &str) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in key.as_bytes().iter().chain(b"|").chain(normalized_base(base_url).as_bytes()) {
+        hash ^= *byte as u64;
+        hash = hash.wrapping_mul(0x1000_0000_01b3);
+    }
+    hash
+}
+
+fn sticky_model_matches_domain(model: &ModelInfoJson, domain: &str) -> bool {
+    if model.domain == domain {
+        return true;
+    }
+    domain == "chat" && model.domain == "text" && model.backend == "llm"
+}
+
+fn sticky_candidate_on_snapshot<'a>(
+    snapshot: &'a BoxSnapshot,
+    model_id: Option<&str>,
+    domain: &str,
+    request: Option<&GenerateRequestJson>,
+) -> Option<(&'a ModelInfoJson, u32)> {
+    if !snapshot.is_up() || !snapshot.activity_admission_open() {
+        return None;
+    }
+    if let Some(id) = model_id.map(str::trim).filter(|id| !id.is_empty()) {
+        let model = snapshot.model(id)?;
+        if !role_allows(&snapshot.base_url, &model.domain)
+            || model.state == crate::protocol::MODEL_STATE_TOO_SMALL
+            || !candidate_admission(snapshot, model, request).is_admitted()
+        {
+            return None;
+        }
+        let score = affinity_of_model(model)?;
+        return Some((model, score));
+    }
+    let mut best: Option<(&ModelInfoJson, u32, bool)> = None;
+    for model in &snapshot.models {
+        if !sticky_model_matches_domain(model, domain)
+            || is_synthetic_fallback(model)
+            || is_explicit_only(model)
+            || !role_allows(&snapshot.base_url, &model.domain)
+            || model.state == crate::protocol::MODEL_STATE_TOO_SMALL
+        {
+            continue;
+        }
+        let Some(score) = affinity_of_model(model) else {
+            continue;
+        };
+        if !candidate_admission(snapshot, model, request).is_admitted() {
+            continue;
+        }
+        let pref = preferred_on_disk(model, score);
+        if best.is_none_or(|(_, best_score, best_pref)| (pref, score) > (best_pref, best_score)) {
+            best = Some((model, score, pref));
+        }
+    }
+    best.map(|(model, score, _)| (model, score))
+}
+
+/// Pure sticky-session picker over [`BoxSnapshot`]s.
+///
+/// 1. When `pinned_base` names a healthy, admitted worker that can serve the
+///    requested model/domain, stays pinned there (`sticky_hit: true`) to keep
+///    the conversation's KV / recurrent state warm on that card.
+/// 2. Otherwise (new session or failover from an unhealthy / closed / missing
+///    pinned worker), chooses the best eligible worker ranked by:
+///    role standing -> on-disk readiness (`loaded`/`ready`) -> has free decode
+///    slot -> highest `slots_free` -> lowest `lanes_active` -> shallowest
+///    queue -> faster GPU -> deterministic tiebreak (FNV-1a hash of
+///    `routing_key` when provided so concurrent sessions spread across
+///    identical cards, else config order).
+pub fn pick_sticky_box(
+    snapshots: &[BoxSnapshot],
+    model_id: Option<&str>,
+    domain: &str,
+    pinned_base: Option<&str>,
+    routing_key: Option<&str>,
+    request: Option<&GenerateRequestJson>,
+) -> Option<StickyRoute> {
+    if let Some(pinned) = pinned_base.map(normalized_base).filter(|s| !s.is_empty()) {
+        for (index, snapshot) in snapshots.iter().enumerate() {
+            if normalized_base(&snapshot.base_url) != pinned {
+                continue;
+            }
+            if let Some((model, _)) =
+                sticky_candidate_on_snapshot(snapshot, model_id, domain, request)
+            {
+                return Some(StickyRoute {
+                    index,
+                    base_url: snapshot.base_url.clone(),
+                    model: model.id.clone(),
+                    sticky_hit: true,
+                });
+            }
+        }
+    }
+
+    let routing_key = routing_key.map(str::trim).filter(|s| !s.is_empty());
+    let mut best: Option<(
+        (bool, bool, bool, bool), // role standing
+        bool,                     // weights on disk (loaded or ready)
+        u32,                      // affinity score
+        bool,                     // has at least one free decode slot
+        u64,                      // slots_free
+        std::cmp::Reverse<u64>,   // lanes_active
+        std::cmp::Reverse<u64>,   // queue_depth
+        u32,                      // gpu_rank
+        u64,                      // deterministic tiebreak
+        usize,
+        &BoxSnapshot,
+        &ModelInfoJson,
+    )> = None;
+
+    for (index, snapshot) in snapshots.iter().enumerate() {
+        let Some((model, affinity)) =
+            sticky_candidate_on_snapshot(snapshot, model_id, domain, request)
+        else {
+            continue;
+        };
+        let headroom = slot_headroom(snapshot);
+        let standing = role_standing(&snapshot.base_url, &model.domain, affinity);
+        let on_disk = affinity >= 3;
+        let has_free = headroom.slots_free > 0;
+        let speed = gpu_rank(snapshot);
+        let tiebreak = match routing_key {
+            Some(key) => sticky_tiebreak_hash(key, &snapshot.base_url),
+            None => u64::MAX - (index as u64),
+        };
+        let rank = (
+            standing,
+            on_disk,
+            affinity,
+            has_free,
+            headroom.slots_free,
+            std::cmp::Reverse(headroom.lanes_active),
+            std::cmp::Reverse(headroom.queue_depth),
+            speed,
+            tiebreak,
+        );
+        if best.as_ref().is_none_or(|current| {
+            rank > (
+                current.0, current.1, current.2, current.3, current.4, current.5, current.6,
+                current.7, current.8,
+            )
+        }) {
+            best = Some((
+                standing,
+                on_disk,
+                affinity,
+                has_free,
+                headroom.slots_free,
+                std::cmp::Reverse(headroom.lanes_active),
+                std::cmp::Reverse(headroom.queue_depth),
+                speed,
+                tiebreak,
+                index,
+                snapshot,
+                model,
+            ));
+        }
+    }
+
+    best.map(|(_, _, _, _, _, _, _, _, _, index, snapshot, model)| StickyRoute {
+        index,
+        base_url: snapshot.base_url.clone(),
+        model: model.id.clone(),
+        sticky_hit: false,
+    })
+}
+
+#[derive(Clone, Debug)]
+struct StickyBinding {
+    base_url: String,
+    updated_at: std::time::Instant,
+}
+
+#[derive(Default)]
+struct StickySessionState {
+    sessions: std::collections::HashMap<String, StickyBinding>,
+    prefixes: std::collections::HashMap<String, StickyBinding>,
+}
+
+/// Stateful sticky-session router for multi-turn swarms sharing a GPU fleet.
+///
+/// Keeps each `session_id` pinned to its chosen worker while that worker stays
+/// healthy and eligible, uses optional `prefix_id` affinity to place new
+/// sessions onto a warm prefix worker that still has free decode slots, and
+/// fails over deterministically to the healthiest worker with the most free
+/// slots / lowest load when a pinned worker becomes unhealthy or unavailable.
+pub struct StickySessionRouter {
+    ttl: std::time::Duration,
+    state: std::sync::Mutex<StickySessionState>,
+}
+
+impl Default for StickySessionRouter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StickySessionRouter {
+    pub fn new() -> Self {
+        Self::with_ttl(DEFAULT_STICKY_SESSION_TTL)
+    }
+
+    pub fn with_ttl(ttl: std::time::Duration) -> Self {
+        Self {
+            ttl,
+            state: std::sync::Mutex::new(StickySessionState::default()),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, StickySessionState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn pinned_node(&self, session_id: &str) -> Option<String> {
+        let key = session_id.trim();
+        if key.is_empty() {
+            return None;
+        }
+        let state = self.lock();
+        state
+            .sessions
+            .get(key)
+            .filter(|binding| binding.updated_at.elapsed() < self.ttl)
+            .map(|binding| binding.base_url.clone())
+    }
+
+    pub fn forget_session(&self, session_id: &str) {
+        let key = session_id.trim();
+        if !key.is_empty() {
+            self.lock().sessions.remove(key);
+        }
+    }
+
+    pub fn invalidate_node(&self, base_url: &str) {
+        let target = normalized_base(base_url);
+        if target.is_empty() {
+            return;
+        }
+        let mut state = self.lock();
+        state
+            .sessions
+            .retain(|_, binding| normalized_base(&binding.base_url) != target);
+        state
+            .prefixes
+            .retain(|_, binding| normalized_base(&binding.base_url) != target);
+    }
+
+    pub fn route(
+        &self,
+        snapshots: &[BoxSnapshot],
+        session_id: Option<&str>,
+        prefix_id: Option<&str>,
+        model_id: Option<&str>,
+        domain: &str,
+        request: Option<&GenerateRequestJson>,
+    ) -> Option<StickyRoute> {
+        let session = session_id.map(str::trim).filter(|s| !s.is_empty());
+        let prefix = prefix_id.map(str::trim).filter(|s| !s.is_empty());
+        let now = std::time::Instant::now();
+
+        let (pinned_session, pinned_prefix) = {
+            let state = self.lock();
+            let s = session
+                .and_then(|key| state.sessions.get(key))
+                .filter(|b| now.saturating_duration_since(b.updated_at) < self.ttl)
+                .map(|b| b.base_url.clone());
+            let p = prefix
+                .and_then(|key| state.prefixes.get(key))
+                .filter(|b| now.saturating_duration_since(b.updated_at) < self.ttl)
+                .map(|b| b.base_url.clone());
+            (s, p)
+        };
+
+        // 1. Honor existing healthy session pin unconditionally for KV/DeltaNet warmth.
+        if let Some(base) = pinned_session.as_deref() {
+            if let Some(route) =
+                pick_sticky_box(snapshots, model_id, domain, Some(base), session.or(prefix), request)
+            {
+                if route.sticky_hit {
+                    self.record_binding(session, prefix, &route.base_url, now, false);
+                    return Some(route);
+                }
+            }
+        }
+
+        // 2. For a cold session (or a prefix-only request), prefer a warm prefix
+        //    worker only while it still has free decode slots so many workers
+        //    sharing one repo prefix do not oversubscribe a small card.
+        if let Some(prefix_base) = pinned_prefix.as_deref() {
+            if let Some(mut route) = pick_sticky_box(
+                snapshots,
+                model_id,
+                domain,
+                Some(prefix_base),
+                session.or(prefix),
+                request,
+            ) {
+                if route.sticky_hit && slot_headroom(&snapshots[route.index]).slots_free > 0 {
+                    if session.is_some() {
+                        route.sticky_hit = false;
+                    }
+                    self.record_binding(session, prefix, &route.base_url, now, false);
+                    return Some(route);
+                }
+            }
+        }
+
+        // 3. Cold placement or failover from an unhealthy/closed/missing pinned worker.
+        let route =
+            pick_sticky_box(snapshots, model_id, domain, None, session.or(prefix), request)?;
+        self.record_binding(session, prefix, &route.base_url, now, true);
+        Some(route)
+    }
+
+    pub fn route_request(
+        &self,
+        snapshots: &[BoxSnapshot],
+        domain: &str,
+        request: &GenerateRequestJson,
+    ) -> Option<StickyRoute> {
+        let model_id = (!request.model.is_empty()).then_some(request.model.as_str());
+        self.route(
+            snapshots,
+            request.chat_session.as_deref(),
+            request.prefix_id.as_deref(),
+            model_id,
+            domain,
+            Some(request),
+        )
+    }
+
+    fn record_binding(
+        &self,
+        session: Option<&str>,
+        prefix: Option<&str>,
+        base_url: &str,
+        now: std::time::Instant,
+        replace_prefix: bool,
+    ) {
+        let mut state = self.lock();
+        state
+            .sessions
+            .retain(|_, b| now.saturating_duration_since(b.updated_at) < self.ttl);
+        state
+            .prefixes
+            .retain(|_, b| now.saturating_duration_since(b.updated_at) < self.ttl);
+        if let Some(key) = session {
+            state.sessions.insert(
+                key.to_string(),
+                StickyBinding { base_url: base_url.to_string(), updated_at: now },
+            );
+        }
+        if let Some(key) = prefix {
+            let should_insert = replace_prefix || !state.prefixes.contains_key(key);
+            if should_insert {
+                state.prefixes.insert(
+                    key.to_string(),
+                    StickyBinding { base_url: base_url.to_string(), updated_at: now },
+                );
+            }
+        }
     }
 }
 
@@ -2756,6 +3180,22 @@ mod tests {
         assert_eq!(pick_box(&snaps, "hy-motion-oracle"), Some(0));
     }
 
+    #[test]
+    fn explicit_only_never_auto_picked() {
+        let mut sr = model("kandinsky-imagesr-2", "upscale", MODEL_STATE_LOADED, true);
+        sr.backend = "kandinsky-sr".into();
+        let mut esr = model("realesrgan-x4plus", "upscale", MODEL_STATE_READY, true);
+        esr.backend = "upscale-native".into();
+        let snapshots = vec![snapshot("http://gpu", 0, vec![sr.clone(), esr.clone()])];
+        assert_eq!(pick_for_domain(&snapshots, "upscale"), Some((0, esr.id.clone())));
+        assert_eq!(installed_model(&snapshots, "upscale", ""), Some((esr.id.clone(), Vec::new())));
+        assert_eq!(pick_box(&snapshots, &sr.id), Some(0));
+        let missing = vec![snapshot("http://gpu", 0, vec![esr])];
+        assert_eq!(pick_box(&missing, &sr.id), None);
+        let alone = vec![snapshot("http://gpu", 0, vec![sr])];
+        assert_eq!(pick_for_domain(&alone, "upscale"), None);
+    }
+
     /// MRT3 accompanies live input: a resident `mrt3-base` must never take
     /// an unnamed music request (a song from a prompt), on any routing path,
     /// while a client that names it still gets it.
@@ -3246,5 +3686,123 @@ mod tests {
             pick_for_domain(&[legacy], "image"),
             Some((0, "flux1-schnell".to_string()))
         );
+    }
+
+    fn qwen4_worker(
+        url: &str,
+        model_id: &str,
+        vram_mb: u64,
+        slots_total: u64,
+        slots_claimed: u64,
+        lanes_active: u64,
+    ) -> BoxSnapshot {
+        let mut s = snap(url, vram_mb, vram_mb);
+        let mut info = model(model_id, "text", MODEL_STATE_LOADED, true);
+        info.vram_gb = Some(20.0);
+        info.backend = "llm".to_string();
+        s.models = vec![info];
+        let health = s.health.as_mut().unwrap();
+        health.lanes = Some(LanesJson {
+            model: model_id.to_string(),
+            slots_total,
+            slots_claimed,
+            slots_free: slots_total.saturating_sub(slots_claimed),
+            lanes_active,
+            context_per_slot: 65_536,
+            queue_depth: 0,
+        });
+        s
+    }
+
+    #[test]
+    fn sticky_session_router_pins_sessions_spreads_load_and_fails_over_on_unhealthy_node() {
+        let router = StickySessionRouter::new();
+        let mut fleet = vec![
+            qwen4_worker("http://192.0.2.10:8123", "qwen4-35b-a3b-q8", 96 * 1024, 12, 2, 1),
+            qwen4_worker("http://192.0.2.11:8123", "qwen4-35b-a3b-q4", 32 * 1024, 4, 1, 1),
+            qwen4_worker("http://192.0.2.12:8123", "qwen4-35b-a3b-iq4xs", 24 * 1024, 2, 0, 0),
+        ];
+
+        // Cold session lands on the worker with the highest free decode slots (10 free).
+        let turn1 = router
+            .route(&fleet, Some("agent-1"), Some("repo-prefix-a"), None, "chat", None)
+            .expect("route turn 1");
+        assert_eq!(turn1.base_url, "http://192.0.2.10:8123");
+        assert!(!turn1.sticky_hit);
+        assert_eq!(router.pinned_node("agent-1").as_deref(), Some("http://192.0.2.10:8123"));
+
+        // Even when the pinned worker gets busier than peers, turn 2 stays pinned to keep KV warm.
+        fleet[0].health.as_mut().unwrap().lanes.as_mut().unwrap().slots_claimed = 11;
+        fleet[0].health.as_mut().unwrap().lanes.as_mut().unwrap().slots_free = 1;
+        fleet[0].health.as_mut().unwrap().lanes.as_mut().unwrap().lanes_active = 4;
+        let turn2 = router
+            .route(&fleet, Some("agent-1"), Some("repo-prefix-a"), None, "chat", None)
+            .expect("route turn 2");
+        assert_eq!(turn2.base_url, "http://192.0.2.10:8123");
+        assert!(turn2.sticky_hit, "healthy pinned node must stay sticky across turns");
+
+        // A second cold session sharing the same prefix_id uses the warm prefix node while it still has free slots.
+        let agent2_turn1 = router
+            .route(&fleet, Some("agent-2"), Some("repo-prefix-a"), None, "chat", None)
+            .expect("agent-2 turn 1");
+        assert_eq!(agent2_turn1.base_url, "http://192.0.2.10:8123");
+
+        // Once the warm prefix node has 0 free slots, a third cold session spills to the next highest-free-slot worker.
+        fleet[0].health.as_mut().unwrap().lanes.as_mut().unwrap().slots_claimed = 12;
+        fleet[0].health.as_mut().unwrap().lanes.as_mut().unwrap().slots_free = 0;
+        let agent3_turn1 = router
+            .route(&fleet, Some("agent-3"), Some("repo-prefix-a"), None, "chat", None)
+            .expect("agent-3 turn 1");
+        assert_eq!(agent3_turn1.base_url, "http://192.0.2.11:8123", "3 free slots beats 2 free slots");
+
+        // Failover: if agent-1's pinned node goes offline, agent-1 fails over cleanly and re-pins.
+        fleet[0].health = None;
+        let failover = router
+            .route(&fleet, Some("agent-1"), Some("repo-prefix-a"), None, "chat", None)
+            .expect("failover route");
+        assert_ne!(failover.base_url, "http://192.0.2.10:8123");
+        assert!(!failover.sticky_hit);
+        assert_eq!(failover.base_url, "http://192.0.2.11:8123");
+        assert_eq!(router.pinned_node("agent-1").as_deref(), Some("http://192.0.2.11:8123"));
+
+        // Subsequent turn after failover stays sticky on the new node.
+        let turn4 = router
+            .route(&fleet, Some("agent-1"), None, None, "chat", None)
+            .expect("post-failover sticky turn");
+        assert_eq!(turn4.base_url, "http://192.0.2.11:8123");
+        assert!(turn4.sticky_hit);
+
+        // Local-use admission closure also triggers automatic failover.
+        fleet[1] = with_activity(fleet[1].clone(), "busy", false);
+        let failover_local_use = router
+            .route(&fleet, Some("agent-1"), None, None, "chat", None)
+            .expect("failover past local-use");
+        assert_eq!(failover_local_use.base_url, "http://192.0.2.12:8123");
+        assert!(!failover_local_use.sticky_hit);
+    }
+
+    #[test]
+    fn sticky_routing_spreads_cold_sessions_deterministically_across_identical_workers() {
+        let fleet: Vec<BoxSnapshot> = (1..=5)
+            .map(|i| {
+                qwen4_worker(
+                    &format!("http://192.0.2.{}:8123", 20 + i),
+                    "qwen4-35b-a3b-iq4xs",
+                    24 * 1024,
+                    2,
+                    0,
+                    0,
+                )
+            })
+            .collect();
+        let mut chosen = std::collections::HashSet::new();
+        for i in 0..20 {
+            let key = format!("swarm-worker-{i}");
+            let first = pick_sticky_box(&fleet, None, "chat", None, Some(&key), None).unwrap();
+            let second = pick_sticky_box(&fleet, None, "chat", None, Some(&key), None).unwrap();
+            assert_eq!(first.base_url, second.base_url, "deterministic tiebreak per session key");
+            chosen.insert(first.base_url);
+        }
+        assert!(chosen.len() >= 3, "distinct cold sessions should spread across identical workers, got {chosen:?}");
     }
 }

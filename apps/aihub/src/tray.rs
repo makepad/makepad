@@ -17,6 +17,7 @@ pub const TRAY: LiveId = live_id!(aihub_tray);
 pub const OPEN: LiveId = live_id!(open);
 pub const ENABLED: LiveId = live_id!(enabled);
 pub const CLAUDE_LAN: LiveId = live_id!(claude_lan);
+pub const CODEX_LAN: LiveId = live_id!(codex_lan);
 pub const CLAUDE_INTAKE: LiveId = live_id!(claude_intake);
 pub const LOCAL: LiveId = live_id!(local);
 pub const QUIT: LiveId = live_id!(quit_hub);
@@ -38,6 +39,7 @@ pub fn icon(settings: &Settings, glyph: Glyph, status: &str, window: bool) -> Tr
         TrayMenuItem::Line,
         TrayMenuItem::check(ENABLED, "Enabled", settings.enabled),
         svc(Backend::ClaudeLan, CLAUDE_LAN),
+        svc(Backend::CodexLan, CODEX_LAN),
         svc(Backend::ClaudeIntake, CLAUDE_INTAKE),
         svc(Backend::Local, LOCAL),
         TrayMenuItem::Line,

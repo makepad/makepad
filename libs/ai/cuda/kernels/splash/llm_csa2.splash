@@ -1,0 +1,376 @@
+// One warp per cache row. The FP4 nibbles are in channel order, low first.
+// The optional rotary key is separate so the base row always occupies 288 B.
+let Csa = {
+    absmax4: fn(v) {
+        return max(max(abs(v.x), abs(v.y)), max(abs(v.z), abs(v.w)))
+    }
+    pack4: fn(v) {
+        return pack_f4e2m1x2(v.xy) | (pack_f4e2m1x2(v.zw) << 8)
+    }
+    // PRMT uses selector bit 3 for sign replication. Look up both signs
+    // of twice the E2M1 magnitude, then use that bit to choose the table.
+    decode4: fn(w) {
+        let idx = w & 30583u
+        let pos = byte_perm(50462976u, 201852420u, idx)
+        let neg = byte_perm(4261347072u, 4109957884u, idx)
+        let b = i32(byte_perm(pos, neg, 12816u | ((w & 34952u) >> 1)))
+        return vec4f(float(extract_bits(b, 0u, 8u)), float(extract_bits(b, 8u, 8u)),
+                     float(extract_bits(b, 16u, 8u)), float(extract_bits(b, 24u, 8u)))
+    }
+}
+
+let Candidates = {
+    q_pos: shader.buffer(i32)
+    candidates: shader.buffer(i32)
+    counts: shader.buffer(i32)
+    reindex: shader.uniform(u32)
+    stride: shader.uniform(u32)
+    count: fn(t, end) {
+        if self.reindex != 0u {
+            return min(self.stride, u32(max(0, self.counts[t])))
+        }
+        return min(self.stride, end)
+    }
+    position: fn(base, c) {
+        if self.reindex != 0u {
+            return u32(self.candidates[base + u64(c)])
+        }
+        return c
+    }
+}
+
+{
+    csa2_quantize_kv_fp4: Csa{
+        workgroup_size: 32
+        kv: shader.buffer(vec4f)
+        k_idx: shader.buffer(vec4f)
+        k_pe: shader.buffer(vec2f)
+        packed: shader.buffer_rw(u8)
+        index: shader.buffer_rw(u32)
+        rope: shader.buffer_rw(u32)
+        separate: shader.uniform(u32)
+        main: fn() {
+            let t = group_id().x
+            let lane = local_id().x
+            let row = u64(t) * u64(288)
+            let base = u64(t) * u64(128) + u64(lane * 4u)
+            var peak = 0.0
+            var i = 0u
+            while i < 4u {
+                peak = max(peak, self.absmax4(self.kv[base + u64(i)]))
+                i += 1u
+            }
+            var code = pack_f8e4m3x2(vec2f(peak / 6.0, 0.0)) & 255u
+            if code == 127u { code = 0u }
+            self.packed[row + u64(256u + lane)] = u8(code)
+            let scale = unpack_f8e4m3x2(code).x
+            var inv = 0.0
+            if scale > 0.0 { inv = 1.0 / scale }
+            i = 0u
+            while i < 4u {
+                let w = self.pack4(self.kv[base + u64(i)] * inv)
+                let dst = row + u64(lane * 8u + i * 2u)
+                self.packed[dst] = u8(w)
+                self.packed[dst + u64(1)] = u8(w >> 8)
+                i += 1u
+            }
+
+            let at = u64(t) * u64(32) + u64(lane)
+            let k = self.k_idx[at]
+            let amax = subgroup_max(self.absmax4(k))
+            var d = amax / 448.0
+            if d == 0.0 { d = 1.0 }
+            let v = k / d
+            let ib = u64(t) * u64(33)
+            self.index[ib + u64(lane)] = pack_f8e4m3x2(v.xy) | (pack_f8e4m3x2(v.zw) << 16)
+            if lane == 0u { self.index[ib + u64(32)] = asuint(d) }
+            if self.separate != 0u { self.rope[at] = pack_half2(self.k_pe[at]) }
+        }
+    }
+
+    // One candidate per warp. Invalid trailing slots are never read by selection.
+    csa2_indexer_score_f32: Candidates{
+        workgroup_size: 256
+        q_idx: shader.buffer(vec4f)
+        weights: shader.buffer(f32)
+        index: shader.buffer(u32)
+        scores: shader.buffer_rw(f32)
+        main: fn() {
+            let t = group_id().y
+            let c = group_id().x * 8u + (local_id().x >> 5)
+            let lane = local_id().x & 31u
+            let end = u32(self.q_pos[t] + 1)
+            if c >= self.count(t, end) { return }
+            let base = u64(t) * u64(self.stride)
+            let p = self.position(base, c)
+            if p >= end { return }
+            let ib = u64(p) * u64(33)
+            let w = self.index[ib + u64(lane)]
+            let a = unpack_f8e4m3x2(w)
+            let b = unpack_f8e4m3x2(w >> 16)
+            let k = vec4f(a.x, a.y, b.x, b.y) * asfloat(self.index[ib + u64(32)])
+            var score = 0.0
+            var h = 0u
+            while h < 32u {
+                let head = t * 32u + h
+                let q = self.q_idx[head * 32u + lane]
+                let v = subgroup_add(dot(q, k))
+                score = fma(self.weights[head], max(v, 0.0), score)
+                h += 1u
+            }
+            if lane == 0u { self.scores[base + u64(c)] = score }
+        }
+    }
+
+    // Stream 512 new scores at a time through a bitonic network. The first
+    // half stays sorted after each merge. Ties prefer the lower KV position.
+    csa2_select_topk_i32: Candidates{
+        workgroup_size: 512
+        scores: shader.buffer(f32)
+        selected: shader.buffer_rw(i32)
+        selected_counts: shader.buffer_rw(i32)
+        window: shader.uniform(u32)
+        s_val: shader.workgroup(f32, 1024)
+        s_idx: shader.workgroup(u32, 1024)
+        main: fn() {
+            let tid = local_id().x
+            let t = group_id().x
+            let end = u32(self.q_pos[t] + 1)
+            let out_base = t * (512u + self.window)
+            if end <= 512u + self.window {
+                if tid < end { self.selected[out_base + tid] = i32(tid) }
+                if tid + 512u < end { self.selected[out_base + tid + 512u] = i32(tid + 512u) }
+                if tid == 0u { self.selected_counts[t] = i32(end) }
+                return
+            }
+            let n = self.count(t, end)
+            let base = u64(t) * u64(self.stride)
+            let invalid = 4294967295u
+            let low = asfloat(4286578688u)
+            self.s_val[tid] = low
+            self.s_idx[tid] = invalid
+            var off = 0u
+            while off < n {
+                let c = off + tid
+                var id = invalid
+                var value = low
+                if c < n {
+                    let p = self.position(base, c)
+                    if p < end {
+                        id = p
+                        value = self.scores[base + u64(c)]
+                        if isnan(value) { value = low }
+                    }
+                }
+                self.s_val[512u + tid] = value
+                self.s_idx[512u + tid] = id
+                workgroup_barrier()
+                var size = 2u
+                while size <= 1024u {
+                    var step = size >> 1
+                    while step > 0u {
+                        // Only the incoming half needs sorting before the merge.
+                        var pair = tid + 256u
+                        if size == 1024u { pair = tid }
+                        if pair < 512u {
+                            let a = pair * 2u - (pair & (step - 1u))
+                            let b = a + step
+                            let va = self.s_val[a]
+                            let vb = self.s_val[b]
+                            let ia = self.s_idx[a]
+                            let ib = self.s_idx[b]
+                            let after = va < vb || (va == vb && ia > ib)
+                            if after == ((a & size) == 0u) {
+                                self.s_val[a] = vb
+                                self.s_val[b] = va
+                                self.s_idx[a] = ib
+                                self.s_idx[b] = ia
+                            }
+                        }
+                        workgroup_barrier()
+                        step = step >> 1
+                    }
+                    size = size << 1
+                }
+                off += 512u
+            }
+            // Reuse the discarded half as a bitmap for the union with SWA.
+            self.s_idx[512u + tid] = 0u
+            workgroup_barrier()
+            let pos = self.s_idx[tid]
+            let start = end - self.window
+            if pos != invalid {
+                self.selected[out_base + tid] = i32(pos)
+                if pos >= start { self.s_idx[512u + pos - start] = 1u }
+            }
+            workgroup_barrier()
+            if tid == 0u {
+                var count = 0u
+                while count < 512u {
+                    if self.s_idx[count] == invalid { break }
+                    count += 1u
+                }
+                var j = 0u
+                while j < self.window {
+                    if self.s_idx[512u + j] == 0u {
+                        self.selected[out_base + count] = i32(start + j)
+                        count += 1u
+                    }
+                    j += 1u
+                }
+                self.selected_counts[t] = i32(count)
+            }
+        }
+    }
+
+    // Eight heads share each 16-row tile. A warp keeps the query and the
+    // running numerator in four vectors per lane, one entire scale group.
+    csa2_sparse_attn_d512_fp4: Csa{
+        workgroup_size: 256
+        q: shader.buffer(vec4f)
+        packed: shader.buffer(u32)
+        q_pe: shader.buffer(vec2f)
+        rope: shader.buffer(u32)
+        selected: shader.buffer(i32)
+        selected_counts: shader.buffer(i32)
+        out: shader.buffer_rw(vec4f)
+        stride: shader.uniform(u32)
+        separate: shader.uniform(u32)
+        scale: shader.uniform(f32)
+        tile: shader.workgroup(u32, 1152)
+        main: fn() {
+            let t = group_id().y
+            let tid = local_id().x
+            let lane = tid & 31u
+            let head = t * 64u + group_id().x * 8u + (tid >> 5)
+            let base = head * 128u + lane * 4u
+            let q0 = self.q[base]
+            let q1 = self.q[base + 1u]
+            let q2 = self.q[base + 2u]
+            let q3 = self.q[base + 3u]
+            var pe = vec2f(0.0)
+            if self.separate != 0u { pe = self.q_pe[head * 32u + lane] }
+            var o0 = vec4f(0.0)
+            var o1 = vec4f(0.0)
+            var o2 = vec4f(0.0)
+            var o3 = vec4f(0.0)
+            var m = asfloat(4286578688u)
+            var l = 0.0
+            let n = min(self.stride, u32(max(0, self.selected_counts[t])))
+            var off = 0u
+            while off < n {
+                let rows = min(n - off, 16u)
+                let ids = t * self.stride + off
+                var word = tid
+                while word < rows * 72u {
+                    let r = word / 72u
+                    let pos = u32(self.selected[ids + r])
+                    self.tile[word] = self.packed[u64(pos) * u64(72) + u64(word - r * 72u)]
+                    word += 256u
+                }
+                workgroup_barrier()
+                var i = 0u
+                while i < rows {
+                    let row = i * 72u
+                    let sc = self.tile[row + 64u + (lane >> 2)] >> ((lane & 3u) * 8u)
+                    let d = 0.5 * unpack_f8e4m3x2(sc).x
+                    let a = self.tile[row + lane * 2u]
+                    let b = self.tile[row + lane * 2u + 1u]
+                    let k0 = self.decode4(a) * d
+                    let k1 = self.decode4(a >> 16) * d
+                    let k2 = self.decode4(b) * d
+                    let k3 = self.decode4(b >> 16) * d
+                    var part = dot(q0, k0) + dot(q1, k1) + dot(q2, k2) + dot(q3, k3)
+                    if self.separate != 0u {
+                        let p = u32(self.selected[ids + i])
+                        part += dot(pe, unpack_half2(self.rope[u64(p) * u64(32) + u64(lane)]))
+                    }
+                    let score = subgroup_add(part) * self.scale
+                    let next = max(m, score)
+                    let old = exp(m - next)
+                    let prob = exp(score - next)
+                    o0 = o0 * old + k0 * prob
+                    o1 = o1 * old + k1 * prob
+                    o2 = o2 * old + k2 * prob
+                    o3 = o3 * old + k3 * prob
+                    l = fma(l, old, prob)
+                    m = next
+                    i += 1u
+                }
+                workgroup_barrier()
+                off += 16u
+            }
+            let inv = 1.0 / max(l, 1.0)
+            self.out[base] = o0 * inv
+            self.out[base + 1u] = o1 * inv
+            self.out[base + 2u] = o2 * inv
+            self.out[base + 3u] = o3 * inv
+        }
+    }
+
+    // Factor the two scalar RMS denominators out of the weighted dot.
+    engram_gate_inject_f32: {
+        workgroup_size: 256
+        h: shader.buffer(f32)
+        key: shader.buffer(f32)
+        value: shader.buffer(f32)
+        q_norm: shader.buffer(f32)
+        k_norm: shader.buffer(f32)
+        post: shader.buffer(f32)
+        streams: shader.buffer_rw(f32)
+        d: shader.uniform(u32)
+        eps: shader.uniform(f32)
+        sums: shader.workgroup(f32, 24)
+        main: fn() {
+            let tid = local_id().x
+            let lane = tid & 31u
+            let warp = tid >> 5
+            let base = u64(group_id().x) * u64(self.d)
+            var hh = 0.0
+            var kk = 0.0
+            var hk = 0.0
+            var c = tid
+            while c < self.d {
+                let x = self.h[base + u64(c)]
+                let k = self.key[base + u64(c)]
+                hh = fma(x, x, hh)
+                kk = fma(k, k, kk)
+                hk = fma(x * self.q_norm[c], k * self.k_norm[c], hk)
+                c += 256u
+            }
+            hh = subgroup_add(hh)
+            kk = subgroup_add(kk)
+            hk = subgroup_add(hk)
+            if lane == 0u {
+                self.sums[warp] = hh
+                self.sums[warp + 8u] = kk
+                self.sums[warp + 16u] = hk
+            }
+            workgroup_barrier()
+            hh = 0.0
+            kk = 0.0
+            hk = 0.0
+            if lane < 8u {
+                hh = self.sums[lane]
+                kk = self.sums[lane + 8u]
+                hk = self.sums[lane + 16u]
+            }
+            let dim = float(self.d)
+            let iq = inverseSqrt(subgroup_add(hh) / dim + self.eps)
+            let ik = inverseSqrt(subgroup_add(kk) / dim + self.eps)
+            let logit = subgroup_add(hk) * iq * ik * inverseSqrt(dim)
+            let gate = 1.0 / (1.0 + exp(-logit))
+            c = tid
+            while c < self.d {
+                let v = self.value[base + u64(c)]
+                var s = 0u
+                while s < 4u {
+                    let dst = base * u64(4) + u64(s) * u64(self.d) + u64(c)
+                    self.streams[dst] = fma(gate * self.post[s], v, self.streams[dst])
+                    s += 1u
+                }
+                c += 256u
+            }
+        }
+    }
+}

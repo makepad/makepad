@@ -91,6 +91,14 @@ mod gpu {
         sign|126
     }
 
+    fn encode_e2(v: f32) -> u8 {
+        use makepad_ai_loader::quant::E2M1_VALUES;
+        let err = |i: usize| (v.abs() - E2M1_VALUES[i]).abs();
+        let code = (0..8).min_by(|&a,&b| err(a).total_cmp(&err(b))
+            .then((a%2).cmp(&(b%2)))).unwrap();
+        code as u8 | (u8::from(v.is_sign_negative()) << 3)
+    }
+
     #[test]
     fn parity_kquants_nvfp4_pairs_and_fp8_bit_exact() {
         use makepad_ai_loader::quant as cpu;
@@ -317,7 +325,6 @@ mod gpu {
         use makepad_ai_loader::quant::{dequantize_nvfp4,f8_e4m3_to_f32,f32_to_f16_rn};
         let device = PtxDevice::primary(0).unwrap();
         device.make_current().unwrap();
-        let magnitudes = [0.,0.5,1.,1.5,2.,3.,4.,6.];
         for n in [64,256,4096] {
             let x: Vec<f32> = (0..n).map(|i| if i%16 == 0 { 6. } else { ((i*11%41) as f32-20.)/4. }).collect();
             for off in [0,4] {
@@ -339,9 +346,7 @@ mod gpu {
                             for (i,&v) in sub.iter().enumerate() {
                                 let value = if d == 0. {0.} else {v.abs()/d};
                                 // RN chooses the even encoding on a midpoint.
-                                let code = (0..8).min_by(|&a,&b| (value-magnitudes[a]).abs()
-                                    .total_cmp(&(value-magnitudes[b]).abs()).then((a%2).cmp(&(b%2)))).unwrap();
-                                packed[4+8*s+i%8] |= ((code as u8) | (u8::from(v<0.)<<3)) << ((i/8)*4);
+                                packed[4+8*s+i%8] |= (encode_e2(value) | (u8::from(v<0.)<<3)) << ((i/8)*4);
                             }
                         }
                         expected.extend(packed);
@@ -399,9 +404,9 @@ mod gpu {
         let blocks = 3;
         let mut xq = Vec::new();
         let mut xf = Vec::new();
-        let mut qrefs = [[0f32;3];5];
-        let mut frefs = [[0f32;3];5];
-        for m in 0..5 { for b in 0..blocks {
+        let mut qrefs = [[0f32;3];19];
+        let mut frefs = [[0f32;3];19];
+        for m in 0..19 { for b in 0..blocks {
             let block = fill(m+5,b);
             xf.extend(block);
             let mut fv = [0.;64];
@@ -432,7 +437,8 @@ mod gpu {
             let mut packed = Vec::new();
             for r in 0..n { for b in 0..blocks { packed.extend(fill(r%3,b)); } }
             let w = buffered(&device,&packed);
-            for m in [1,5] {
+            for m in [1,5,19] {
+                if m == 19 && n != 17 { continue }
                 let out = Buffer::new(&device,m*n*4);
                 for fp4 in [false,true] {
                     let status = unsafe { match (m,fp4) {
@@ -499,6 +505,119 @@ mod gpu {
             assert_eq!((timing.rows,timing.cols),(1,32));
             assert!(timing.microseconds.is_finite() && timing.microseconds >= 0.);
         }
+    }
+
+    #[cfg(makepad_ai_cuda_kernels)]
+    #[test]
+    fn dense_native_and_reference_projections() -> Result<(), String> {
+        use makepad_ai_cuda::{gpu_download, gpu_graph_capture, gpu_graph_launch, gpu_linear_nt_cached,
+            gpu_upload, gpu_weight_cache_evict_owner, native_mma_enabled, GpuLinearPart};
+        use makepad_ai_loader::{quant::*, WeightOwner};
+
+        let device = PtxDevice::primary(0)?;
+        device.make_current()?;
+        let (m,k) = (35usize,192usize);
+        let x: Vec<_> = (0..m*k).map(|i| {
+            if (i/16)%23 == 0 { 0.0 }
+            else if i%16 == 0 { 7.0 }
+            else { ((i*11+i/k*3)%77) as f32/8.0-4.75 }
+        }).collect();
+        let input = gpu_upload(&x,m,k)?;
+        // An odd output stride, an unaligned second projection and a small
+        // part that stays on the BF16 path even on a native-capable device.
+        let widths = [17,38,6];
+        let ldc: usize = widths.iter().sum();
+        let bias: Vec<_> = (0..ldc).map(|i| i as f32/16.0).collect();
+        for ty in [GGML_TYPE_F8_E4M3, GGML_TYPE_H3_NVFP4_PAIRS, GGML_TYPE_H3_NVFP4_PAIRS_PRESCALE] {
+            let raw = ty == GGML_TYPE_F8_E4M3;
+            let awq = ty == GGML_TYPE_H3_NVFP4_PAIRS_PRESCALE;
+            let native = native_mma_enabled() && if raw { device.arch.supports_fp8_mma() } else { device.arch.supports_fp4_mma() };
+            let plan = quant::NativeLinear::select(ty,m,k,ldc)?;
+            assert_eq!(native, plan.is_some());
+            assert!(quant::NativeLinear::select(ty,8,k,ldc)?.is_none());
+            assert!(quant::NativeLinear::select(ty,m,k-16,ldc)?.is_none());
+            let mut blobs = Vec::new();
+            let mut want = bias.repeat(m);
+            let mut offset = 0;
+            for (p,n) in widths.into_iter().enumerate() {
+                let mma = native && n >= 16;
+                let mut act = x.clone();
+                let mut weights = vec![0.0;n*k];
+                if raw {
+                    let codes: Vec<_> = (0..n*k).map(|i| [48,184,56,40,176][(i*7+i/k+p)%5]).collect();
+                    for (dst,&v) in weights.iter_mut().zip(&codes) { *dst = f8_e4m3_to_f32(v); }
+                    blobs.push(codes);
+                    if mma {
+                        for v in &mut act { *v = f8_e4m3_to_f32(encode_e4(*v*64.0))/64.0; }
+                    }
+                } else {
+                    let scales: Vec<_> = (0..n*k/16).map(|i| [0,48,56,60,64,127,184][(i+i/(k/16)*3+p)%7]).collect();
+                    let pairs: Vec<_> = (0..n*k/2).map(|i| (i*37+i/(k/2)*53+p) as u8).collect();
+                    let scale2 = [0.5,1.5,2.0][p];
+                    let pre: Vec<_> = (0..k).map(|i| [0.5,1.0,2.0][(i+p)%3]).collect();
+                    let bytes: Vec<_> = pre.iter().flat_map(|&v| bf16(v).to_le_bytes()).collect();
+                    blobs.push(h3_nvfp4_pairs_pack(n,k,scale2,&scales,&pairs,awq.then_some(&bytes)).unwrap());
+                    for (r,row) in weights.chunks_mut(k).enumerate() {
+                        dequantize_nvfp4_pairs_row(&pairs[r*k/2..(r+1)*k/2], &scales[r*k/16..(r+1)*k/16],
+                            scale2, (awq && !mma).then_some(&pre), row);
+                    }
+                    if mma {
+                        if awq { for (v,factor) in act.iter_mut().zip(pre.iter().cycle()) { *v *= factor; } }
+                        let mut packed = vec![0u8;m*k/2+m*k/16];
+                        for (b,group) in act.chunks_exact_mut(16).enumerate() {
+                            let e = encode_e4(group.iter().fold(0f32,|a,v| a.max(v.abs()))/6.0);
+                            packed[m*k/2+b] = e;
+                            let d = e4m3_scale_to_f32(e);
+                            for (i,v) in group.iter_mut().enumerate() {
+                                let q = if d == 0.0 { 0 } else { encode_e2(*v/d) };
+                                packed[b*8+i/2] |= q << (4*(i%2));
+                                *v = E2M1_VALUES[q as usize]*d;
+                            }
+                        }
+                        let plan = plan.as_ref().unwrap();
+                        assert_eq!(plan.scratch_bytes(), packed.len());
+                        let tmp = Buffer::new(&device,packed.len());
+                        let src = buffered(&device,&floats(&x));
+                        let w = buffered(&device,&blobs[p]);
+                        let dst = Buffer::new(&device,m*ldc*4);
+                        // SAFETY: the four allocations cover the exact spans selected above.
+                        unsafe { plan.project(src.1 as _,w.1 as _,n,dst.1 as _,tmp.1 as _,true,null_mut())?; }
+                        let got = tmp.read(packed.len());
+                        assert_eq!(got.iter().zip(packed).position(|(a,b)| *a != b),None,"activation byte {ty}/{p}");
+                    }
+                }
+                for (i,row) in act.chunks(k).enumerate() {
+                    for (j,w) in weights.chunks(k).enumerate() {
+                        want[i*ldc+offset+j] += row.iter().zip(w).map(|(a,b)| a*b).sum::<f32>();
+                    }
+                }
+                offset += n;
+            }
+            let owner = WeightOwner::new("quant-projections");
+            if !raw {
+                let mut bad = blobs[0].clone();
+                bad[12] ^= 1;
+                let part = GpuLinearPart { n: widths[0], bt_ggml_type: ty, cache_key: "bad", bytes: &bad };
+                assert!(gpu_linear_nt_cached(&input,&owner,&[part],&[]).err()
+                    .is_some_and(|e| e.contains("invalid H3 NVFP4 header")));
+            }
+            let parts = [0,1,2].map(|i| GpuLinearPart { n: widths[i], bt_ggml_type: ty,
+                cache_key: ["a","b","c"][i], bytes: &blobs[i] });
+            let run = || gpu_linear_nt_cached(&input,&owner,&parts,&bias);
+            let check = |got: Vec<f32>| {
+                assert_eq!(got.len(),want.len());
+                for (i,(&y,&v)) in got.iter().zip(&want).enumerate() {
+                    assert!((y-v).abs() <= 2e-4, "{ty} native={native} index {i}: {y} vs {v}");
+                }
+            };
+            check(gpu_download(&run()?)?);
+            let (graph,out) = gpu_graph_capture(run)?;
+            gpu_weight_cache_evict_owner(&owner)?;
+            makepad_ai_cuda::gpu_runtime_trim()?;
+            gpu_graph_launch(&graph)?;
+            check(gpu_download(&out)?);
+        }
+        Ok(())
     }
 
     #[cfg(makepad_ai_cuda_kernels)]
@@ -624,9 +743,13 @@ mod gpu {
 #[test]
 fn emit_all_quant_kernels_clean_ptx_sm89_and_sm120() {
     let mut library = Library::new(QUANT_SPLASH_SOURCES).unwrap();
-    assert_eq!(library.names().len(), 55);
+    assert_eq!(library.names().len(), 59);
     for arch in [PtxArch::Sm89, PtxArch::Sm120] {
         for name in library.names() {
+            if matches!(name.as_str(), "linear_h3" | "linear_ggml_fp4") && !arch.supports_fp4_mma() {
+                assert!(library.compile(&name, arch).is_err());
+                continue;
+            }
             let variants: &[&[(&str, u32)]] = if name.starts_with("nvfp4_mmq_fixup_") {
                 &[&[], &[("need_check", 1)]]
             } else if name.starts_with("nvfp4_mmq_") {
@@ -640,6 +763,12 @@ fn emit_all_quant_kernels_clean_ptx_sm89_and_sm120() {
                 let kernel = library.compile_constants(&name, arch, constants).unwrap();
                 let ptx = kernel.code.as_text().unwrap();
                 assert!(!ptx.contains(".local "), "{name} {arch:?} uses local memory");
+                if matches!(name.as_str(), "linear_h3" | "linear_ggml_fp4") {
+                    assert!(ptx.contains("m16n8k64") && ptx.contains(".f32.ue4m3"), "{name}");
+                }
+                if name == "linear_fp8" {
+                    assert!(ptx.contains("m16n8k32.row.col.f32.e4m3.e4m3.f32"));
+                }
                 if name.starts_with("q8_0_gemv_") && name.ends_with("_swiglu") {
                     for op in ["cp.async.cg.shared.global", "cp.async.commit_group;", "cp.async.wait_all;"] {
                         assert!(ptx.contains(op), "{name} {arch:?} missing {op}");

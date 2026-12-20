@@ -203,7 +203,7 @@ impl ContentBackend for UpscaleBackend {
                 // color type 4/6 both carry an alpha channel through the
                 // RGBA8 decode above.
                 let has_alpha = matches!(header.color_type, 4 | 6);
-                let cancelled = || cancel.is_cancelled();
+                let cancelled = || cancel.yield_if_preempted().is_err();
                 let mut infer_progress = |stage: &str, fraction: f64| {
                     if cancelled() {
                         return Err(DiffusionError::Cancelled);

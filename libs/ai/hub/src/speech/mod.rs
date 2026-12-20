@@ -26,12 +26,16 @@
 
 #[cfg(feature = "tts")]
 pub(crate) mod kokoro_bank;
-mod remote;
-mod stt_worker;
+pub mod pcm_ring;
+pub(crate) mod remote;
+pub mod stabilizer;
+pub(crate) mod stt_worker;
 mod tts_worker;
 pub mod weights;
 
 pub use makepad_system_speech::{Segment, SpeechAudio, SttCapabilities, Transcript, Voice, VoiceGender};
+pub use pcm_ring::{PcmSpscRing, RtMonoDecimator};
+pub use stabilizer::LocalAgreement2;
 
 use crate::pipe::PipeId;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -157,6 +161,21 @@ impl Default for SttConfig {
 }
 
 impl SttConfig {
+    /// Short spoken commands. Set `prompt` to the focused app and tab names
+    /// before starting the session to bias spelling towards those names.
+    pub fn os_voice_control() -> Self {
+        Self {
+            engine: SttEngine::Whisper,
+            partial_results: true,
+            partial_interval_ms: 280,
+            timestamps: false,
+            single_segment: true,
+            max_tokens: 96,
+            silence_threshold: Some(0.60),
+            ..Self::default()
+        }
+    }
+
     fn effective_reach(&self) -> SpeechReach {
         if self.on_device_only { self.reach.min(SpeechReach::Machine) } else { self.reach }
     }
@@ -257,7 +276,7 @@ pub enum SttEvent {
     Failed(String),
     /// `listen` mode: input level 0..1, when the engine reports one.
     Level(f32),
-    /// `listen` mode: running hypothesis, replacing the previous one.
+    /// Running hypothesis for `listen` or fed PCM, replacing the previous one.
     Partial(String),
     /// A finished utterance: the id [`SttSession::transcribe`] returned, or
     /// 0 for utterances the engine's own microphone session produced.

@@ -1374,6 +1374,14 @@ pub struct AiChatPanel {
     /// The microphone button's state, set by the host.
     #[rust]
     voice: VoiceUi,
+    /// The mic button asked the window manager's voice: what it hears goes
+    /// into the composer, not out as a request.
+    #[rust]
+    mic_asked: bool,
+    /// The calls awaiting the person that the window manager was told of, so
+    /// it can ask by voice; only these take its answer.
+    #[rust]
+    voice_confirms: Vec<String>,
     /// The buttons the host has set for each turn.
     #[rust]
     turn_actions: Vec<TurnActions>,
@@ -1510,19 +1518,21 @@ pub struct AiChatPanel {
 
 impl AiChatPanel {
     /// The pointer over an attachment chip, or off them: the host is told once per change
-    /// (`AttachmentHovered`), so it can light the thing up. Per event: a hit test per chip shown.
+    /// (`AttachmentHovered`), so it can light the thing up. Uses read-only rect containment
+    /// instead of `event.hits` so the chip never captures `FingerDown` away from `pick_remove`.
     fn hover_picks(&mut self, cx: &mut Cx, event: &Event) {
         if self.pick_ids.is_empty() && self.pick_hovered.is_none() {
             return;
         }
         let mut over = self.pick_hovered.clone();
-        for (slot, id) in PICK_CHIPS.iter().enumerate().take(self.pick_ids.len()) {
-            let area = self.view.view(cx, &[*id]).area();
-            match event.hits(cx, area) {
-                Hit::FingerHoverIn(_) | Hit::FingerHoverOver(_) => over = Some(self.pick_ids[slot].clone()),
-                Hit::FingerHoverOut(_) if over.as_ref() == Some(&self.pick_ids[slot]) => over = None,
-                _ => {}
+        match event {
+            Event::MouseMove(mm) => {
+                over = PICK_CHIPS.iter().enumerate().take(self.pick_ids.len())
+                    .find(|(_, id)| self.view.view(cx, &[**id]).area().rect(cx).contains(mm.abs))
+                    .map(|(slot, _)| self.pick_ids[slot].clone());
             }
+            Event::MouseLeave(_) => over = None,
+            _ => {}
         }
         if over.as_ref().is_some_and(|id| !self.pick_ids.contains(id)) {
             over = None;
@@ -1808,6 +1818,69 @@ impl AiChatPanel {
         if self.voice != voice {
             self.voice = voice;
             self.view.redraw(cx);
+        }
+    }
+
+    /// The window manager's voice: listening, or what was said. A request
+    /// spoken to the desktop is sent as a line; the draft stays.
+    fn heard(&mut self, cx: &mut Cx, text: &str, final_: bool) {
+        if !final_ {
+            self.set_voice(cx, VoiceUi::Listening);
+            return;
+        }
+        self.set_voice(cx, VoiceUi::Idle);
+        if std::mem::take(&mut self.mic_asked) {
+            self.dictate(cx, text);
+        } else if !text.trim().is_empty() {
+            let input = self.view.text_input(cx, ids!(input));
+            let draft = input.text();
+            self.send(cx, text.trim().to_string());
+            if !draft.is_empty() {
+                input.set_text(cx, &draft);
+            }
+        }
+    }
+
+    /// The window manager's answer, from the person at its pill, to a call it
+    /// was asked about. The desktop is the host: it refuses injected input.
+    fn voice_answered(&mut self, cx: &mut Cx, call_id: &str, allow: bool) {
+        if !self.voice_confirms.iter().any(|id| id == call_id) {
+            return;
+        }
+        let now = Self::now(cx);
+        self.ensure_engine().confirm(call_id, allow, now);
+        self.view.redraw(cx);
+    }
+
+    /// Tells the window manager which plain Run? rows wait, as that changes.
+    /// (A settings card's values are edited, and answered, in the chat.)
+    fn tell_voice_confirms(&mut self, cx: &mut Cx) {
+        if !self.bus.under_window_manager() {
+            return;
+        }
+        let Some(engine) = &self.engine else { return };
+        let waiting = || {
+            engine.state().entries.iter().filter_map(|e| match e {
+                Entry::Tool(t) if matches!(t.status, ToolStatus::Confirm) && t.card.is_none() => Some(t),
+                _ => None,
+            })
+        };
+        if waiting().map(|t| &t.call_id).eq(self.voice_confirms.iter()) {
+            return;
+        }
+        let asked: Vec<(String, String, String)> = waiting()
+            .filter(|t| !self.voice_confirms.contains(&t.call_id))
+            .map(|t| (t.call_id.clone(), format!("Run {}?", Self::tool_line(t)), t.args.clone()))
+            .collect();
+        let now_waiting: Vec<String> = waiting().map(|t| t.call_id.clone()).collect();
+        for call_id in std::mem::replace(&mut self.voice_confirms, now_waiting) {
+            if !self.voice_confirms.contains(&call_id) {
+                let gone = makepad_wm_api::WmRequest::VoiceConfirm { call_id, title: String::new(), detail: String::new() };
+                let _ = makepad_wm_api::send(cx, &gone);
+            }
+        }
+        for (call_id, title, detail) in asked {
+            let _ = makepad_wm_api::send(cx, &makepad_wm_api::WmRequest::VoiceConfirm { call_id, title, detail });
         }
     }
 
@@ -2768,14 +2841,22 @@ impl Widget for AiChatPanel {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
         self.bus.set_context(cx);
         if let Event::Custom(json) = event {
-            self.on_custom(json);
+            if !self.on_custom(json) {
+                match makepad_wm_api::WmEvent::parse(json) {
+                    Some(makepad_wm_api::WmEvent::VoiceDictate { text, final_ }) => self.heard(cx, &text, final_),
+                    Some(makepad_wm_api::WmEvent::VoiceConfirmed { call_id, allow }) => self.voice_answered(cx, &call_id, allow),
+                    _ => {}
+                }
+            }
+            if self.voice == VoiceUi::Hidden && self.bus.under_window_manager() {
+                self.set_voice(cx, VoiceUi::Idle);
+            }
         }
         cx.global::<DecodeQueue>().pump();
         self.handle_drop(cx, event);
         if self.attachments.reading != 0 {
             self.poll_loading(cx);
         }
-        self.hover_picks(cx, event);
         // Esc in the composer: stop a running turn; with nothing running
         // and an empty composer, ask the host to hide the pane. An Esc
         // meant for the host (leaving a presentation, a menu) is not ours.
@@ -2893,6 +2974,7 @@ impl Widget for AiChatPanel {
             }
             busy = engine.needs_pump() || engine.state().status.is_busy();
         }
+        self.tell_voice_confirms(cx);
         for (id, text, pictures) in returned {
             self.return_line(cx, id, text, pictures);
         }
@@ -2938,6 +3020,7 @@ impl Widget for AiChatPanel {
             cx.extend_actions(made);
         }
         self.widget_match_event(cx, event, scope);
+        self.hover_picks(cx, event);
         // A press's origin answers only the actions that follow it, never a later click.
         if matches!(event, Event::Actions(_)) { self.press_origin = None; }
         self.publish_unsaved(cx);
@@ -3450,7 +3533,12 @@ impl WidgetMatchEvent for AiChatPanel {
             self.pick_pictures(cx);
         }
         if self.view.button(cx, ids!(mic_button)).clicked(actions) || self.view.button(cx, ids!(mic_live_button)).clicked(actions) {
-            cx.widget_action(self.widget_uid(), AiChatPanelAction::VoiceToggled);
+            if self.bus.under_window_manager() {
+                self.mic_asked = true;
+                let _ = makepad_wm_api::send(cx, &makepad_wm_api::WmRequest::VoiceToggle);
+            } else {
+                cx.widget_action(self.widget_uid(), AiChatPanelAction::VoiceToggled);
+            }
         }
         for action in actions {
             match action.downcast_ref::<FileDialogAction>() {
@@ -3491,6 +3579,9 @@ impl WidgetMatchEvent for AiChatPanel {
             let target = self.ensure_engine().state().target.clone();
             if let Some(mut target) = target {
                 target.attachments.retain(|a| a.id != pick);
+                if target.attachments.is_empty() {
+                    self.view.view(cx, ids!(picks_row)).set_visible(cx, false);
+                }
                 self.ensure_engine().set_target(Some(target));
             }
             if self.pick_hovered.as_ref() == Some(&pick) {

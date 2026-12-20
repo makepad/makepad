@@ -1,0 +1,2176 @@
+// Graph-capturable Splash MoE kernels for CUDA (PTX, sm_89 & sm_120):
+//   - moe_router_topk_f32: fused router gating (softmax/sigmoid/identity/sqrtsoftplus), top-k
+//     selection with deterministic tie-breaking, optional renorm & weight scale,
+//     zero host readbacks.
+//   - argsort_f32 / topk_f32: general row-wise argsort (asc/desc) and top-k
+//     (desc) for arbitrary graphs (100% GPU-only, zero host syncs).
+//   - sum_rows_f32, clamp_f32, scale_f32, repeat_f32, get_rows_f32_4d,
+//     glu_strided_f32: MoE graph supporting ops with full 4D stride support.
+//   - moe_quantize_q81: 3D strided f32 -> q8_1 activation quantizer.
+//   - mul_mat_id_mmvq_{q4k,q5k,q6k,q80,q3k,iq4xs,iq4nl,iq3s,iq3xxs,iq2s,iq2xs,mxfp4,q2k,iq2xxs,f8e4m3,bf16,f16,f32}:
+//     indexed-expert decode GEMV (m = 1..8) with optional fused Gate+Up SwiGLU.
+//   - moe_group_tokens + persistent moe_grouped_gemm_*: GPU counting-sort token
+//     bucketing by expert ID + fixed-grid persistent grouped GEMM skipping empty
+//     experts with up to 8x weight reuse and zero host syncs.
+//   - mmv_f8e4m3: 2D FP8 E4M3FN mat-vec for decode.
+//
+// Masks and table words are decimal: Splash has no hex literals.
+
+let MoeHelpers = {
+    ld_b2: fn(at) {
+        return u32(self.w16[at]) | (u32(self.w16[at + u64(1)]) << 16)
+    }
+    b16: fn(base, byte_off) {
+        return (u32(self.w16[base + u64(byte_off >> 1)]) >> ((byte_off & 1u) * 8u)) & 255u
+    }
+    half_lo: fn(h) {
+        return unpack_half2(h).x
+    }
+    round_away: fn(x) {
+        let a = abs(x)
+        let t = trunc(a)
+        let r = t + step(0.5, a - t)
+        return asfloat(asuint(r) | (asuint(x) & 2147483648u))
+    }
+    sub32: fn(v) {
+        return (v + 1616928864u) ^ 2155905152u
+    }
+    silu: fn(x) {
+        return x / (1.0 + exp(-x))
+    }
+    act_mode: 0
+    relu_sqr_clamp: fn(x) {
+        // tanh.approx loses precision near x = 16 before the square.
+        let e = exp(-max(x, 0.0) * 0.125)
+        let v = 16.0 * (1.0 - e) / (1.0 + e)
+        return v * v
+    }
+    epilogue: fn(gate, up) {
+        if self.act_mode == 2 { return self.relu_sqr_clamp(up) }
+        if self.fuse_swiglu == 0 { return up }
+        let lim = self.swiglu_limit
+        if lim > 0.0 {
+            return self.silu(min(gate, lim)) * clamp(up, -lim, lim)
+        }
+        return self.silu(gate) * up
+    }
+    // kvalues_iq4nl codebook via prmt.b32 (matches llm_mmvq.splash).
+    decode_iq4nl: fn(q4) {
+        return self.lookup4(q4, 3215825025u, 4142587343u, 639175937u, 1901675829u)
+    }
+    lookup4: fn(q4, t0, t1, t2, t3) {
+        let q7 = q4 & 2004318071u
+        let pick = 839922192u | ((q4 & 2290649224u) >> 1)
+        let lo0 = byte_perm(t0, t1, q7)
+        let hi0 = byte_perm(t2, t3, q7)
+        let m0 = byte_perm(lo0, hi0, pick)
+        let q7h = q7 >> 16
+        let lo1 = byte_perm(t0, t1, q7h)
+        let hi1 = byte_perm(t2, t3, q7h)
+        let m1 = byte_perm(lo1, hi1, pick >> 16)
+        return vec2u(byte_perm(m0, m1, 25632u), byte_perm(m0, m1, 30001u))
+    }
+    // Spread four sign bits to the low bit of each byte. All codebook
+    // magnitudes are positive, so adding one never carries into a neighbor.
+    neg_grid4: fn(g, signs) {
+        let ones = ((signs & 15u) * 2113665u) & 16843009u
+        return (g ^ (ones * 255u)) + ones
+    }
+    pack4: fn(q) {
+        let p01 = q | (subgroup_shuffle_xor(q, 1u) << 8)
+        let p23 = subgroup_shuffle_xor(p01, 2u)
+        return p01 | (p23 << 16)
+    }
+}
+
+// Shared quantized-weight decode + q8_1 dp4a dot-product mixin used by both
+// mul_mat_id_mmvq_* and moe_grouped_gemm_*.
+let QuantMoeMixin = MoeHelpers{
+    format: 0
+    blk_units: 36
+    ypb: 8
+    qk_shift: 8
+    vdr: 2
+    qv: 16
+    qv_shift: 4
+    fuse_swiglu: 0
+    w8: shader.buffer(u8)
+    w32: shader.buffer(u32)
+    w16: shader.buffer(u16)
+    grid: shader.buffer(u32)
+    ksigns: shader.buffer(u32)
+    y32: shader.buffer(u32)
+    d8: fn(b) {
+        return unpack_half2(self.y32[b]).x
+    }
+    scales_k4: fn(rb, j) {
+        let h = (j & 1u) * 16u
+        let a = self.w32[rb + u64(1)] >> h
+        let b = self.w32[rb + u64(2)] >> h
+        let c = self.w32[rb + u64(3)] >> h
+        let sc0 = a & 16191u
+        let mn0 = b & 16191u
+        let sc1 = (c & 3855u) | ((a & 49344u) >> 2)
+        let mn1 = ((c >> 4) & 3855u) | ((b & 49344u) >> 2)
+        let hi = 0u - (j >> 1)
+        return vec2u((sc0 & (!hi)) | (sc1 & hi), (mn0 & (!hi)) | (mn1 & hi))
+    }
+    load_q4k_w0: fn(rb, iqs) {
+        let bq8 = (iqs >> 3) * 2u
+        let qo = (iqs >> 1) & 3u
+        let v0 = self.w32[rb + u64(4u + bq8 * 4u + qo)]
+        let v1 = self.w32[rb + u64(8u + bq8 * 4u + qo)]
+        return vec4u(v0 & 252645135u, v1 & 252645135u, (v0 >> 4) & 252645135u, (v1 >> 4) & 252645135u)
+    }
+    load_q5k_w0: fn(rb, iqs) {
+        let bq8 = (iqs >> 3) * 2u
+        let qo = (iqs >> 1) & 3u
+        let vl0 = self.w32[rb + u64(12u + bq8 * 4u + qo)]
+        let vl1 = self.w32[rb + u64(16u + bq8 * 4u + qo)]
+        let vh0 = self.w32[rb + u64(4u + qo)] >> bq8
+        let vh1 = self.w32[rb + u64(8u + qo)] >> bq8
+        return vec4u(
+            (vl0 & 252645135u) | ((vh0 << 4) & 269488144u),
+            (vl1 & 252645135u) | ((vh1 << 4) & 269488144u),
+            ((vl0 >> 4) & 252645135u) | ((vh0 << 3) & 269488144u),
+            ((vl1 >> 4) & 252645135u) | ((vh1 << 3) & 269488144u)
+        )
+    }
+    load_k4_ws: fn(rb, iqs) {
+        let s = self.scales_k4(rb, iqs >> 3)
+        let dm = unpack_half2(self.w32[rb])
+        return vec4f(dm.x * float(s.x & 255u), dm.x * float(s.x >> 8), dm.y * float(s.y & 255u), dm.y * float(s.y >> 8))
+    }
+    dot_k4: fn(w0, ws, yb, iqs) {
+        let bq8 = (iqs >> 3) * 2u
+        let qo = (iqs >> 1) & 3u
+        let b0 = (yb + u64(bq8)) * u64(9)
+        let b1 = b0 + u64(9)
+        let u0 = self.y32[b0 + u64(1u + qo)]
+        let u1 = self.y32[b0 + u64(5u + qo)]
+        let u2 = self.y32[b1 + u64(1u + qo)]
+        let u3 = self.y32[b1 + u64(5u + qo)]
+        var dot10 = dot4_i8(w0.x, u0)
+        dot10 += dot4_i8(w0.y, u1)
+        var dot20 = dot4_i8(16843009u, u0)
+        dot20 += dot4_i8(16843009u, u1)
+        var dot11 = dot4_i8(w0.z, u2)
+        dot11 += dot4_i8(w0.w, u3)
+        var dot21 = dot4_i8(16843009u, u2)
+        dot21 += dot4_i8(16843009u, u3)
+        let d80 = self.d8(b0)
+        let d81 = self.d8(b1)
+        return d80 * fma(float(dot10), ws.x, -(float(dot20) * ws.z)) + d81 * fma(float(dot11), ws.y, -(float(dot21) * ws.w))
+    }
+    load_q6k_w0: fn(rb, iqs) {
+        let hb = iqs >> 4
+        let r = iqs & 15u
+        let vh_shift = (r >> 3) * 2u
+        let vl_at = rb + u64(2u * iqs)
+        let vh_at = rb + u64(64u + 2u * (hb * 8u + (iqs & 7u)))
+        let vl0 = self.ld_b2(vl_at)
+        let vl1 = self.ld_b2(vl_at + u64(2))
+        let vh0 = self.ld_b2(vh_at) >> vh_shift
+        let vh1 = self.ld_b2(vh_at + u64(2)) >> vh_shift
+        let vi00 = self.sub32((vl0 & 252645135u) | ((vh0 << 4) & 808464432u))
+        let vi01 = self.sub32(((vl0 >> 4) & 252645135u) | (vh0 & 808464432u))
+        let vi10 = self.sub32((vl1 & 252645135u) | ((vh1 << 4) & 808464432u))
+        let vi11 = self.sub32(((vl1 >> 4) & 252645135u) | (vh1 & 808464432u))
+        return vec4u(vi00, vi01, vi10, vi11)
+    }
+    load_q6k_ws: fn(rb, iqs) {
+        let so = (iqs >> 4) * 8u + ((iqs & 15u) >> 2)
+        let sw0 = u32(self.w16[rb + u64(96u + (so >> 1))])
+        let sw1 = u32(self.w16[rb + u64(98u + (so >> 1))])
+        let sh = (so & 1u) * 8u
+        let d6 = self.half_lo(u32(self.w16[rb + u64(104)]))
+        return vec4f(d6 * float(extract_bits(i32(sw0), sh, 8u)), d6 * float(extract_bits(i32(sw1), sh, 8u)), 0.0, 0.0)
+    }
+    dot_q6k: fn(w0, ws, yb, iqs) {
+        let bq8 = (iqs >> 4) * 4u + ((iqs & 15u) >> 3)
+        let b0 = (yb + u64(bq8)) * u64(9)
+        let b1 = b0 + u64(18)
+        let q = iqs & 7u
+        var sumi0 = dot4_i8(w0.x, self.y32[b0 + u64(1u + q)])
+        sumi0 += dot4_i8(w0.z, self.y32[b0 + u64(2u + q)])
+        var sumi1 = dot4_i8(w0.y, self.y32[b1 + u64(1u + q)])
+        sumi1 += dot4_i8(w0.w, self.y32[b1 + u64(2u + q)])
+        let p1 = self.d8(b1) * ws.y * float(sumi1)
+        return fma(self.d8(b0) * ws.x, float(sumi0), p1)
+    }
+    load_q80_w0: fn(rb, iqs) {
+        return vec4u(self.ld_b2(rb + u64(1u + 2u * iqs)), self.ld_b2(rb + u64(3u + 2u * iqs)), 0u, 0u)
+    }
+    dot_q80: fn(w0, ws, yb, iqs) {
+        let b = yb * u64(9) + u64(iqs)
+        var sumi = dot4_i8(w0.x, self.y32[b + u64(1)])
+        sumi += dot4_i8(w0.y, self.y32[b + u64(2)])
+        return ws.x * self.d8(yb * u64(9)) * float(sumi)
+    }
+    load_q3k_w0: fn(rb, iqs) {
+        let bq8 = (iqs >> 3) * 4u
+        let vl = self.ld_b2(rb + u64(16u + 2u * iqs))
+        let vh = (!self.ld_b2(rb + u64(2u * (iqs & 7u)))) >> bq8
+        let m2 = 50529027u
+        let m4 = 67372036u
+        let m8 = 2155905152u
+        let vi0 = (((vl & m2) | m8) - ((vh << 2) & m4)) ^ m8
+        let vi1 = ((((vl >> 2) & m2) | m8) - ((vh << 1) & m4)) ^ m8
+        let vi2 = ((((vl >> 4) & m2) | m8) - (vh & m4)) ^ m8
+        let vi3 = ((((vl >> 6) & m2) | m8) - ((vh >> 1) & m4)) ^ m8
+        return vec4u(vi0, vi1, vi2, vi3)
+    }
+    load_q3k_ws: fn(rb, iqs) {
+        let s0 = self.ld_b2(rb + u64(48))
+        let s1 = self.ld_b2(rb + u64(50))
+        let s2 = self.ld_b2(rb + u64(52))
+        let d3 = self.half_lo(u32(self.w16[rb + u64(54)]))
+        let sh0 = ((iqs & 7u) >> 2) * 8u + (iqs >> 3) * 4u
+        let sh1 = sh0 + 16u
+        let sc0 = i32(((s0 >> sh0) & 15u) | (((s2 >> sh0) & 3u) << 4)) - 32
+        let sc1 = i32(((s0 >> sh1) & 15u) | (((s2 >> sh1) & 3u) << 4)) - 32
+        let sc2 = i32(((s1 >> sh0) & 15u) | (((s2 >> (sh0 + 2u)) & 3u) << 4)) - 32
+        let sc3 = i32(((s1 >> sh1) & 15u) | (((s2 >> (sh1 + 2u)) & 3u) << 4)) - 32
+        return vec4f(d3 * float(sc0), d3 * float(sc1), d3 * float(sc2), d3 * float(sc3))
+    }
+    dot_q3k: fn(w0, w1, ws, yb, iqs) {
+        let q = iqs & 7u
+        let b0 = (yb + u64((iqs >> 3) * 4u)) * u64(9)
+        let d0 = self.y32[b0]
+        let d1 = self.y32[b0 + u64(9)]
+        let d2 = self.y32[b0 + u64(18)]
+        let d3 = self.y32[b0 + u64(27)]
+        var s0 = dot4_i8(w0.x, self.y32[b0 + u64(1u + q)])
+        s0 += dot4_i8(w1.x, self.y32[b0 + u64(2u + q)])
+        var s1 = dot4_i8(w0.y, self.y32[b0 + u64(10u + q)])
+        s1 += dot4_i8(w1.y, self.y32[b0 + u64(11u + q)])
+        var s2 = dot4_i8(w0.z, self.y32[b0 + u64(19u + q)])
+        s2 += dot4_i8(w1.z, self.y32[b0 + u64(20u + q)])
+        var s3 = dot4_i8(w0.w, self.y32[b0 + u64(28u + q)])
+        s3 += dot4_i8(w1.w, self.y32[b0 + u64(29u + q)])
+        var sumf = unpack_half2(d0).x * ws.x * float(s0)
+        sumf = fma(unpack_half2(d1).x * ws.y, float(s1), sumf)
+        sumf = fma(unpack_half2(d2).x * ws.z, float(s2), sumf)
+        sumf = fma(unpack_half2(d3).x * ws.w, float(s3), sumf)
+        return sumf
+    }
+    load_iq4xs_w0: fn(rb, iqs) {
+        let v0 = self.decode_iq4nl(self.w32[rb + u64(2u + iqs)])
+        let v1 = self.decode_iq4nl(self.w32[rb + u64(3u + iqs)])
+        return vec4u(v0.x, v0.y, v1.x, v1.y)
+    }
+    load_iq4xs_w1: fn(rb, iqs) {
+        let v2 = self.decode_iq4nl(self.w32[rb + u64(4u + iqs)])
+        let v3 = self.decode_iq4nl(self.w32[rb + u64(5u + iqs)])
+        return vec4u(v2.x, v2.y, v3.x, v3.y)
+    }
+    load_iq4xs_ws: fn(rb, iqs) {
+        let w0 = self.w32[rb]
+        let w1 = self.w32[rb + u64(1)]
+        let ls = ((w1 >> ((iqs >> 3) * 8u + (iqs & 4u))) & 15u) | (((w0 >> (16u + (iqs >> 1))) & 3u) << 4)
+        return vec4f(unpack_half2(w0).x * float(i32(ls) - 32), 0.0, 0.0, 0.0)
+    }
+    dot_iq4xs: fn(w0, w1, ws, yb, iqs) {
+        let b = (yb + u64(iqs >> 2)) * u64(9)
+        var sumi = dot4_i8(w0.x, self.y32[b + u64(1)])
+        sumi += dot4_i8(w0.y, self.y32[b + u64(5)])
+        sumi += dot4_i8(w0.z, self.y32[b + u64(2)])
+        sumi += dot4_i8(w0.w, self.y32[b + u64(6)])
+        sumi += dot4_i8(w1.x, self.y32[b + u64(3)])
+        sumi += dot4_i8(w1.y, self.y32[b + u64(7)])
+        sumi += dot4_i8(w1.z, self.y32[b + u64(4)])
+        sumi += dot4_i8(w1.w, self.y32[b + u64(8)])
+        return ws.x * self.d8(b) * float(sumi)
+    }
+    load_iq4nl_w0: fn(rb, iqs) {
+        let v0 = self.decode_iq4nl(self.ld_b2(rb + u64(1u + 2u * iqs)))
+        let v1 = self.decode_iq4nl(self.ld_b2(rb + u64(3u + 2u * iqs)))
+        return vec4u(v0.x, v0.y, v1.x, v1.y)
+    }
+    dot_iq4nl: fn(w0, ws, yb, iqs) {
+        let b = yb * u64(9) + u64(iqs)
+        var sumi = dot4_i8(w0.x, self.y32[b + u64(1)])
+        sumi += dot4_i8(w0.y, self.y32[b + u64(5)])
+        sumi += dot4_i8(w0.z, self.y32[b + u64(2)])
+        sumi += dot4_i8(w0.w, self.y32[b + u64(6)])
+        return ws.x * self.d8(yb * u64(9)) * float(sumi)
+    }
+    // IQ3_S: iqs = ib32 (0..7), one 32-element sub-block = one q8_1 block.
+    load_iq3s_w0: fn(rb, ib32) {
+        let qh = self.b16(rb, 66u + ib32)
+        let q_lo = self.ld_b2(rb + u64(1u + 4u * ib32))
+        let sg = self.ld_b2(rb + u64(37u + 2u * ib32))
+        let i0 = (q_lo & 255u) | ((qh << 8) & 256u)
+        let i1 = ((q_lo >> 8) & 255u) | ((qh << 7) & 256u)
+        let i2 = ((q_lo >> 16) & 255u) | ((qh << 6) & 256u)
+        let i3 = ((q_lo >> 24) & 255u) | ((qh << 5) & 256u)
+        return vec4u(
+            self.neg_grid4(self.grid[i0], sg & 15u),
+            self.neg_grid4(self.grid[i1], (sg >> 4) & 15u),
+            self.neg_grid4(self.grid[i2], (sg >> 8) & 15u),
+            self.neg_grid4(self.grid[i3], (sg >> 12) & 15u)
+        )
+    }
+    load_iq3s_w1: fn(rb, ib32) {
+        let qh = self.b16(rb, 66u + ib32)
+        let q_hi = self.ld_b2(rb + u64(3u + 4u * ib32))
+        let sg = self.ld_b2(rb + u64(37u + 2u * ib32))
+        let i4 = (q_hi & 255u) | ((qh << 4) & 256u)
+        let i5 = ((q_hi >> 8) & 255u) | ((qh << 3) & 256u)
+        let i6 = ((q_hi >> 16) & 255u) | ((qh << 2) & 256u)
+        let i7 = ((q_hi >> 24) & 255u) | ((qh << 1) & 256u)
+        return vec4u(
+            self.neg_grid4(self.grid[i4], (sg >> 16) & 15u),
+            self.neg_grid4(self.grid[i5], (sg >> 20) & 15u),
+            self.neg_grid4(self.grid[i6], (sg >> 24) & 15u),
+            self.neg_grid4(self.grid[i7], (sg >> 28) & 15u)
+        )
+    }
+    load_iq3s_ws: fn(rb, ib32) {
+        let sc = self.b16(rb, 106u + (ib32 >> 1))
+        let nib = (sc >> ((ib32 & 1u) * 4u)) & 15u
+        let d = self.half_lo(u32(self.w16[rb]))
+        return vec4f(d * float(1u + 2u * nib), 0.0, 0.0, 0.0)
+    }
+    dot_iq3s: fn(w0, w1, ws, yb, ib32) {
+        let b = (yb + u64(ib32)) * u64(9)
+        var sumi = dot4_i8(w0.x, self.y32[b + u64(1)])
+        sumi += dot4_i8(w0.y, self.y32[b + u64(2)])
+        sumi += dot4_i8(w0.z, self.y32[b + u64(3)])
+        sumi += dot4_i8(w0.w, self.y32[b + u64(4)])
+        sumi += dot4_i8(w1.x, self.y32[b + u64(5)])
+        sumi += dot4_i8(w1.y, self.y32[b + u64(6)])
+        sumi += dot4_i8(w1.z, self.y32[b + u64(7)])
+        sumi += dot4_i8(w1.w, self.y32[b + u64(8)])
+        return ws.x * self.d8(b) * float(sumi)
+    }
+    load_d16_ws: fn(rb) {
+        return vec4f(self.half_lo(u32(self.w16[rb])), 0.0, 0.0, 0.0)
+    }
+    // One lane per eight weights. IQ3_XXS uses two four-byte grids,
+    // IQ2_S and IQ2_XS use one eight-byte grid stored as two u32 words.
+    load_iq8: fn(rb, i) {
+        let ib = i >> 2
+        let l = i & 3u
+        var signs = 0u
+        var lo = 0u
+        var hi = 0u
+        if self.format == 8 {
+            let aux = self.ld_b2(rb + u64(33u + 2u * ib))
+            signs = self.ksigns[(aux >> (7u * l)) & 127u]
+            let q = u32(self.w16[rb + u64(1u + i)])
+            lo = self.grid[q & 255u]
+            hi = self.grid[q >> 8]
+        } else {
+            var idx = 0u
+            if self.format == 13 {
+                let aux = self.ld_b2(rb + u64(3u + 4u * ib))
+                idx = self.b16(rb, 2u + 8u * ib + l)
+                signs = self.ksigns[(aux >> (7u * l)) & 127u]
+            } else if self.format == 9 {
+                let qh = self.b16(rb, 66u + ib)
+                idx = self.b16(rb, 2u + i) | ((qh << (8u - 2u * l)) & 768u)
+                signs = self.b16(rb, 34u + i)
+            } else {
+                let q = u32(self.w16[rb + u64(1u + i)])
+                idx = q & 511u
+                signs = self.ksigns[q >> 9]
+            }
+            lo = self.grid[2u * idx]
+            hi = self.grid[2u * idx + 1u]
+        }
+        return vec4u(self.neg_grid4(lo, signs), self.neg_grid4(hi, signs >> 4), 0u, 0u)
+    }
+    load_iq8_ws: fn(rb, i) {
+        let d = self.half_lo(u32(self.w16[rb]))
+        let ib = i >> 2
+        if self.format == 8 {
+            let sc = u32(self.w16[rb + u64(34u + 2u * ib)]) >> 12
+            return vec4f(d * (0.5 + float(sc)) * 0.5, 0.0, 0.0, 0.0)
+        }
+        if self.format == 13 {
+            let sc = u32(self.w16[rb + u64(4u + 4u * ib)]) >> 12
+            return vec4f(d * (0.5 + float(sc)) * 0.25, 0.0, 0.0, 0.0)
+        }
+        let sc = self.b16(rb, u32(self.blk_units * 2 - 8) + ib)
+        let nib = (sc >> ((i & 2u) * 2u)) & 15u
+        return vec4f(d * (0.5 + float(nib)) * 0.25, 0.0, 0.0, 0.0)
+    }
+    // MXFP4 blocks have odd byte stride. Four lanes each take four
+    // low nibbles and their high partners 16 columns away.
+    load_mxfp4: fn(rb, i) {
+        let a = rb + u64(1u + 4u * i)
+        let q = u32(self.w8[a]) | (u32(self.w8[a + u64(1)]) << 8)
+            | (u32(self.w8[a + u64(2)]) << 16) | (u32(self.w8[a + u64(3)]) << 24)
+        // kvalues_mxfp4: signed E2M1 doubled for dp4a.
+        let v = self.lookup4(q, 50462976u, 201852420u, 4261347072u, 4109957884u)
+        return vec4u(v.x, v.y, 0u, 0u)
+    }
+    load_w0: fn(rb, iqs) {
+        if self.format == 11 { return self.load_mxfp4(rb, iqs) }
+        if self.format == 12 {
+            let a = rb + u64(8u + (iqs & 16u) + 4u * (iqs & 3u))
+            let sh = (iqs >> 1) & 6u
+            let lo = (self.ld_b2(a) >> sh) & 50529027u
+            let hi = (self.ld_b2(a + u64(2)) >> sh) & 50529027u
+            return vec4u(lo, hi, 0u, 0u)
+        }
+        if self.format >= 8 { return self.load_iq8(rb, iqs) }
+        if self.format == 0 { return self.load_q4k_w0(rb, iqs) }
+        if self.format == 1 { return self.load_q5k_w0(rb, iqs) }
+        if self.format == 2 { return self.load_q6k_w0(rb, iqs) }
+        if self.format == 3 { return self.load_q80_w0(rb, iqs) }
+        if self.format == 4 { return self.load_q3k_w0(rb, iqs) }
+        if self.format == 5 { return self.load_iq4xs_w0(rb, iqs) }
+        if self.format == 6 { return self.load_iq4nl_w0(rb, iqs) }
+        return self.load_iq3s_w0(rb, iqs)
+    }
+    load_w1: fn(rb, iqs) {
+        if self.format == 4 { return self.load_q3k_w0(rb, iqs + 1u) }
+        if self.format == 5 { return self.load_iq4xs_w1(rb, iqs) }
+        if self.format == 7 { return self.load_iq3s_w1(rb, iqs) }
+        return vec4u(0u, 0u, 0u, 0u)
+    }
+    load_ws: fn(rb, iqs) {
+        if self.format == 11 {
+            let e = u32(self.w8[rb])
+            var d = asfloat((e - 1u) << 23)
+            if e < 2u { d = asfloat(2097152u << e) }
+            return vec4f(d, 0.0, 0.0, 0.0)
+        }
+        if self.format == 12 {
+            let sc = self.b16(rb, iqs >> 1)
+            let dm = unpack_half2(self.ld_b2(rb + u64(40)))
+            return vec4f(dm.x * float(sc & 15u), dm.y * float(sc >> 4), 0.0, 0.0)
+        }
+        if self.format >= 8 { return self.load_iq8_ws(rb, iqs) }
+        if self.format < 2 { return self.load_k4_ws(rb, iqs) }
+        if self.format == 2 { return self.load_q6k_ws(rb, iqs) }
+        if self.format == 4 { return self.load_q3k_ws(rb, iqs) }
+        if self.format == 5 { return self.load_iq4xs_ws(rb, iqs) }
+        if self.format == 7 { return self.load_iq3s_ws(rb, iqs) }
+        return self.load_d16_ws(rb)
+    }
+    dot_w: fn(w0, w1, ws, yb, iqs) {
+        if self.format == 11 {
+            let b = yb * u64(9)
+            let at = b + u64(1u + iqs)
+            let sum = dot4_i8(w0.x, self.y32[at]) + dot4_i8(w0.y, self.y32[at + u64(4)])
+            return ws.x * self.d8(b) * float(sum)
+        }
+        if self.format >= 8 {
+            let b = (yb + u64(iqs >> 2)) * u64(9)
+            let at = b + u64(1u + 2u * (iqs & 3u))
+            let sum = dot4_i8(w0.x, self.y32[at]) + dot4_i8(w0.y, self.y32[at + u64(1)])
+            if self.format == 12 {
+                let ones = 16843009u
+                let sy = dot4_i8(ones, self.y32[at]) + dot4_i8(ones, self.y32[at + u64(1)])
+                return self.d8(b) * (ws.x * float(sum) - ws.y * float(sy))
+            }
+            return ws.x * self.d8(b) * float(sum)
+        }
+        if self.format < 2 { return self.dot_k4(w0, ws, yb, iqs) }
+        if self.format == 2 { return self.dot_q6k(w0, ws, yb, iqs) }
+        if self.format == 3 { return self.dot_q80(w0, ws, yb, iqs) }
+        if self.format == 4 { return self.dot_q3k(w0, w1, ws, yb, iqs) }
+        if self.format == 5 { return self.dot_iq4xs(w0, w1, ws, yb, iqs) }
+        if self.format == 6 { return self.dot_iq4nl(w0, ws, yb, iqs) }
+        return self.dot_iq3s(w0, w1, ws, yb, iqs)
+    }
+}
+
+// Indexed-expert quantized GEMV (decode m = 1..8), 1 warp per output row,
+// 4 warps = 4 rows per CTA. Grid: [ceil(n / 4), top_k, m].
+// When fuse_swiglu == 1: w is up weights, w + gate_delta is gate weights,
+// output is silu(gate) * up.
+let MulMatIdMmvqQuant = QuantMoeMixin{
+    workgroup_size: 32
+    workgroup_size_y: 4
+    min_blocks_per_sm: 1
+    ids: shader.buffer(i32)
+    dst: shader.buffer_rw(f32)
+    k: shader.uniform(u32)
+    n: shader.uniform(u32)
+    ne11: shader.uniform(u32)
+    row_units: shader.uniform(u64)
+    expert_units: shader.uniform(u64)
+    gate_delta: shader.uniform(u64)
+    swiglu_limit: shader.uniform(f32)
+    ids_stride: shader.uniform(u64)
+    dst_s1: shader.uniform(u64)
+    dst_s2: shader.uniform(u64)
+    main: fn() {
+        let lane = local_id().x
+        let row = group_id().x * 4u + local_id().y
+        let slot = group_id().y
+        let tok = group_id().z
+        if row >= self.n {
+            return
+        }
+        let expert = u32(self.ids[u64(tok) * self.ids_stride + u64(slot)])
+        let base = u64(expert) * self.expert_units + u64(row) * self.row_units
+        let gd = self.gate_delta
+        let b_slot = slot % self.ne11
+        let b_col = u64(tok * self.ne11 + b_slot)
+        let yc = u64(self.k >> 5)
+        let y_base = b_col * yc
+        let blocks = self.k >> self.qk_shift
+        let step = 32u >> u32(self.qv_shift)
+        let kqs = (lane & (u32(self.qv) - 1u)) * u32(self.vdr)
+        var acc = 0.0
+        var gacc = 0.0
+        var kbx = lane >> u32(self.qv_shift)
+        while kbx < blocks {
+            let kby = y_base + u64(kbx * u32(self.ypb))
+            let rb = base + u64(kbx * u32(self.blk_units))
+            let w0 = self.load_w0(rb, kqs)
+            let w1 = self.load_w1(rb, kqs)
+            let ws = self.load_ws(rb, kqs)
+            acc += self.dot_w(w0, w1, ws, kby, kqs)
+            if self.fuse_swiglu == 1 {
+                let g0 = self.load_w0(rb + gd, kqs)
+                let g1 = self.load_w1(rb + gd, kqs)
+                let gs = self.load_ws(rb + gd, kqs)
+                gacc += self.dot_w(g0, g1, gs, kby, kqs)
+            }
+            kbx += step
+        }
+        acc = subgroup_add(acc)
+        if self.fuse_swiglu == 1 {
+            gacc = subgroup_add(gacc)
+        }
+        if lane == 0u {
+            let v = self.epilogue(gacc, acc)
+            self.dst[u64(tok) * self.dst_s2 + u64(slot) * self.dst_s1 + u64(row)] = v
+        }
+    }
+}
+
+// Indexed-expert FP8 / BF16 / F16 / F32 GEMV (direct f32 activations, zero q8_1 quant).
+// dtype: 0 = F8_E4M3, 1 = BF16, 2 = F16, 3 = F32.
+// Buffer unit: u8 for F8_E4M3 (row_units in bytes), u16 for BF16/F16, f32 for F32.
+// When aligned4 != 0, F8_E4M3/BF16/F16 load packed u32 words (4 FP8 or 2 halfs/load).
+let MulMatIdMmvqDense = MoeHelpers{
+    workgroup_size: 32
+    workgroup_size_y: 4
+    min_blocks_per_sm: 1
+    dtype: 0
+    fuse_swiglu: 0
+    w8: shader.buffer(u8)
+    w16: shader.buffer(u16)
+    w32: shader.buffer(u32)
+    wf: shader.buffer(f32)
+    x: shader.buffer(f32)
+    ids: shader.buffer(i32)
+    dst: shader.buffer_rw(f32)
+    k: shader.uniform(u32)
+    n: shader.uniform(u32)
+    ne11: shader.uniform(u32)
+    aligned4: shader.uniform(u32)
+    row_units: shader.uniform(u64)
+    expert_units: shader.uniform(u64)
+    gate_delta: shader.uniform(u64)
+    swiglu_limit: shader.uniform(f32)
+    x_s1: shader.uniform(u64)
+    x_s2: shader.uniform(u64)
+    ids_stride: shader.uniform(u64)
+    dst_s1: shader.uniform(u64)
+    dst_s2: shader.uniform(u64)
+    read_val: fn(base, i) {
+        if self.dtype == 0 {
+            return unpack_f8e4m3x2(u32(self.w8[base + u64(i)])).x
+        }
+        if self.dtype == 1 {
+            return asfloat(u32(self.w16[base + u64(i)]) << 16)
+        }
+        if self.dtype == 2 {
+            return self.half_lo(u32(self.w16[base + u64(i)]))
+        }
+        return self.wf[base + u64(i)]
+    }
+    read_vec4_aligned: fn(base, i) {
+        if self.dtype == 0 {
+            let w = self.w32[(base + u64(i)) >> u64(2)]
+            let lo = unpack_f8e4m3x2(w)
+            let hi = unpack_f8e4m3x2(w >> 16)
+            return vec4f(lo.x, lo.y, hi.x, hi.y)
+        }
+        if self.dtype == 1 {
+            let at = (base + u64(i)) >> u64(1)
+            let lo = unpack_bf16x2(self.w32[at])
+            let hi = unpack_bf16x2(self.w32[at + u64(1)])
+            return vec4f(lo.x, lo.y, hi.x, hi.y)
+        }
+        if self.dtype == 2 {
+            let at = (base + u64(i)) >> u64(1)
+            let lo = unpack_half2(self.w32[at])
+            let hi = unpack_half2(self.w32[at + u64(1)])
+            return vec4f(lo.x, lo.y, hi.x, hi.y)
+        }
+        return vec4f(
+            self.wf[base + u64(i)],
+            self.wf[base + u64(i + 1u)],
+            self.wf[base + u64(i + 2u)],
+            self.wf[base + u64(i + 3u)]
+        )
+    }
+    main: fn() {
+        let lane = local_id().x
+        let row = group_id().x * 4u + local_id().y
+        let slot = group_id().y
+        let tok = group_id().z
+        if row >= self.n {
+            return
+        }
+        let expert = u32(self.ids[u64(tok) * self.ids_stride + u64(slot)])
+        let base = u64(expert) * self.expert_units + u64(row) * self.row_units
+        let gd = self.gate_delta
+        let b_slot = slot % self.ne11
+        let xbase = u64(tok) * self.x_s2 + u64(b_slot) * self.x_s1
+        var acc = 0.0
+        var gacc = 0.0
+        var i = lane * 4u
+        if self.aligned4 != 0u {
+            while i + 3u < self.k {
+                let x0 = self.x[xbase + u64(i)]
+                let x1 = self.x[xbase + u64(i + 1u)]
+                let x2 = self.x[xbase + u64(i + 2u)]
+                let x3 = self.x[xbase + u64(i + 3u)]
+                let wv = self.read_vec4_aligned(base, i)
+                acc = fma(wv.x, x0, acc)
+                acc = fma(wv.y, x1, acc)
+                acc = fma(wv.z, x2, acc)
+                acc = fma(wv.w, x3, acc)
+                if self.fuse_swiglu == 1 {
+                    let gv = self.read_vec4_aligned(base + gd, i)
+                    gacc = fma(gv.x, x0, gacc)
+                    gacc = fma(gv.y, x1, gacc)
+                    gacc = fma(gv.z, x2, gacc)
+                    gacc = fma(gv.w, x3, gacc)
+                }
+                i += 128u
+            }
+        } else {
+            while i + 3u < self.k {
+                let x0 = self.x[xbase + u64(i)]
+                let x1 = self.x[xbase + u64(i + 1u)]
+                let x2 = self.x[xbase + u64(i + 2u)]
+                let x3 = self.x[xbase + u64(i + 3u)]
+                acc = fma(self.read_val(base, i), x0, acc)
+                acc = fma(self.read_val(base, i + 1u), x1, acc)
+                acc = fma(self.read_val(base, i + 2u), x2, acc)
+                acc = fma(self.read_val(base, i + 3u), x3, acc)
+                if self.fuse_swiglu == 1 {
+                    let gb = base + gd
+                    gacc = fma(self.read_val(gb, i), x0, gacc)
+                    gacc = fma(self.read_val(gb, i + 1u), x1, gacc)
+                    gacc = fma(self.read_val(gb, i + 2u), x2, gacc)
+                    gacc = fma(self.read_val(gb, i + 3u), x3, gacc)
+                }
+                i += 128u
+            }
+        }
+        var t = (self.k & 4294967292u) + lane
+        while t < self.k {
+            let xv = self.x[xbase + u64(t)]
+            acc = fma(self.read_val(base, t), xv, acc)
+            if self.fuse_swiglu == 1 {
+                gacc = fma(self.read_val(base + gd, t), xv, gacc)
+            }
+            t += 32u
+        }
+        acc = subgroup_add(acc)
+        if self.fuse_swiglu == 1 {
+            gacc = subgroup_add(gacc)
+        }
+        if lane == 0u {
+            let v = self.epilogue(gacc, acc)
+            self.dst[u64(tok) * self.dst_s2 + u64(slot) * self.dst_s1 + u64(row)] = v
+        }
+    }
+}
+
+// Persistent grouped quantized GEMM (TILE_M = 8, TILE_N = 4, fixed grid [num_sms*2, 1, 1]).
+// Pulls only non-empty (expert_id, m_tile, n_tile) tiles via expert_tile_offsets[0..=E]
+// and reuses each loaded weight row across all m_count (1..8) tokens in the tile.
+let MoeGroupedGemmQuant = QuantMoeMixin{
+    workgroup_size: 32
+    workgroup_size_y: 4
+    min_blocks_per_sm: 1
+    sorted_pairs: shader.buffer(u32)
+    expert_offsets: shader.buffer(u32)
+    expert_tile_offsets: shader.buffer(u32)
+    dst: shader.buffer_rw(f32)
+    // Shared tile metadata: [0]=expert_id, [1]=m_count, [2]=tok_begin.
+    s_meta: shader.workgroup(u32, 4)
+    s_bcol: shader.workgroup(u64, 8)
+    s_dcol: shader.workgroup(u64, 8)
+    k: shader.uniform(u32)
+    n: shader.uniform(u32)
+    n_experts: shader.uniform(u32)
+    top_k: shader.uniform(u32)
+    ne11: shader.uniform(u32)
+    grid_x: shader.uniform(u32)
+    row_units: shader.uniform(u64)
+    expert_units: shader.uniform(u64)
+    gate_delta: shader.uniform(u64)
+    swiglu_limit: shader.uniform(f32)
+    dst_s1: shader.uniform(u64)
+    dst_s2: shader.uniform(u64)
+    store_lane: fn(val, gval, slot_j, row) {
+        let v = self.epilogue(gval, val)
+        self.dst[self.s_dcol[slot_j] + u64(row)] = v
+    }
+    main: fn() {
+        let lane = local_id().x
+        let warp = local_id().y
+        let tid = warp * 32u + lane
+        let total_m_tiles = self.expert_tile_offsets[self.n_experts]
+        let n_tiles = (self.n + 3u) >> 2
+        let total_tiles = total_m_tiles * n_tiles
+        let yc = u64(self.k >> 5)
+        let blocks = self.k >> self.qk_shift
+        let step = 32u >> u32(self.qv_shift)
+        let kqs = (lane & (u32(self.qv) - 1u)) * u32(self.vdr)
+        let gd = self.gate_delta
+        var tile_id = group_id().x
+        while tile_id < total_tiles {
+            let m_tile_global = tile_id / n_tiles
+            let n_tile = tile_id - m_tile_global * n_tiles
+            if tid == 0u {
+                var lo = 0u
+                var hi = self.n_experts
+                while lo < hi {
+                    let mid = (lo + hi) >> 1
+                    if self.expert_tile_offsets[mid + 1u] <= m_tile_global {
+                        lo = mid + 1u
+                    } else {
+                        hi = mid
+                    }
+                }
+                let local_m = m_tile_global - self.expert_tile_offsets[lo]
+                let e_start = self.expert_offsets[lo]
+                let e_end = self.expert_offsets[lo + 1u]
+                let tok_begin = e_start + local_m * 8u
+                var mc = e_end - tok_begin
+                if mc > 8u {
+                    mc = 8u
+                }
+                self.s_meta[0u] = lo
+                self.s_meta[1u] = mc
+                self.s_meta[2u] = tok_begin
+            }
+            workgroup_barrier()
+            let expert = self.s_meta[0u]
+            let mc = self.s_meta[1u]
+            let tok_begin = self.s_meta[2u]
+            if tid < 8u {
+                var idx = tok_begin
+                if tid < mc {
+                    idx = tok_begin + tid
+                }
+                let pair = self.sorted_pairs[idx]
+                let tok = pair / self.top_k
+                let slot = pair - tok * self.top_k
+                let b_slot = slot % self.ne11
+                self.s_bcol[tid] = u64(tok * self.ne11 + b_slot) * yc
+                self.s_dcol[tid] = u64(tok) * self.dst_s2 + u64(slot) * self.dst_s1
+            }
+            workgroup_barrier()
+            let row = n_tile * 4u + warp
+            if row < self.n {
+                let base = u64(expert) * self.expert_units + u64(row) * self.row_units
+                let yb0 = self.s_bcol[0u]
+                let yb1 = self.s_bcol[1u]
+                let yb2 = self.s_bcol[2u]
+                let yb3 = self.s_bcol[3u]
+                let yb4 = self.s_bcol[4u]
+                let yb5 = self.s_bcol[5u]
+                let yb6 = self.s_bcol[6u]
+                let yb7 = self.s_bcol[7u]
+                var a0 = 0.0
+                var a1 = 0.0
+                var a2 = 0.0
+                var a3 = 0.0
+                var a4 = 0.0
+                var a5 = 0.0
+                var a6 = 0.0
+                var a7 = 0.0
+                var g0 = 0.0
+                var g1 = 0.0
+                var g2 = 0.0
+                var g3 = 0.0
+                var g4 = 0.0
+                var g5 = 0.0
+                var g6 = 0.0
+                var g7 = 0.0
+                var kbx = lane >> u32(self.qv_shift)
+                while kbx < blocks {
+                    let kby = u64(kbx * u32(self.ypb))
+                    let rb = base + u64(kbx * u32(self.blk_units))
+                    let w0 = self.load_w0(rb, kqs)
+                    let w1 = self.load_w1(rb, kqs)
+                    let ws = self.load_ws(rb, kqs)
+                    a0 += self.dot_w(w0, w1, ws, yb0 + kby, kqs)
+                    if mc > 1u { a1 += self.dot_w(w0, w1, ws, yb1 + kby, kqs) }
+                    if mc > 2u { a2 += self.dot_w(w0, w1, ws, yb2 + kby, kqs) }
+                    if mc > 3u { a3 += self.dot_w(w0, w1, ws, yb3 + kby, kqs) }
+                    if mc > 4u { a4 += self.dot_w(w0, w1, ws, yb4 + kby, kqs) }
+                    if mc > 5u { a5 += self.dot_w(w0, w1, ws, yb5 + kby, kqs) }
+                    if mc > 6u { a6 += self.dot_w(w0, w1, ws, yb6 + kby, kqs) }
+                    if mc > 7u { a7 += self.dot_w(w0, w1, ws, yb7 + kby, kqs) }
+                    if self.fuse_swiglu == 1 {
+                        let gw0 = self.load_w0(rb + gd, kqs)
+                        let gw1 = self.load_w1(rb + gd, kqs)
+                        let gws = self.load_ws(rb + gd, kqs)
+                        g0 += self.dot_w(gw0, gw1, gws, yb0 + kby, kqs)
+                        if mc > 1u { g1 += self.dot_w(gw0, gw1, gws, yb1 + kby, kqs) }
+                        if mc > 2u { g2 += self.dot_w(gw0, gw1, gws, yb2 + kby, kqs) }
+                        if mc > 3u { g3 += self.dot_w(gw0, gw1, gws, yb3 + kby, kqs) }
+                        if mc > 4u { g4 += self.dot_w(gw0, gw1, gws, yb4 + kby, kqs) }
+                        if mc > 5u { g5 += self.dot_w(gw0, gw1, gws, yb5 + kby, kqs) }
+                        if mc > 6u { g6 += self.dot_w(gw0, gw1, gws, yb6 + kby, kqs) }
+                        if mc > 7u { g7 += self.dot_w(gw0, gw1, gws, yb7 + kby, kqs) }
+                    }
+                    kbx += step
+                }
+                a0 = subgroup_add(a0)
+                if self.fuse_swiglu == 1 { g0 = subgroup_add(g0) }
+                if lane == 0u { self.store_lane(a0, g0, 0u, row) }
+                if mc > 1u {
+                    a1 = subgroup_add(a1)
+                    if self.fuse_swiglu == 1 { g1 = subgroup_add(g1) }
+                    if lane == 0u { self.store_lane(a1, g1, 1u, row) }
+                }
+                if mc > 2u {
+                    a2 = subgroup_add(a2)
+                    if self.fuse_swiglu == 1 { g2 = subgroup_add(g2) }
+                    if lane == 0u { self.store_lane(a2, g2, 2u, row) }
+                }
+                if mc > 3u {
+                    a3 = subgroup_add(a3)
+                    if self.fuse_swiglu == 1 { g3 = subgroup_add(g3) }
+                    if lane == 0u { self.store_lane(a3, g3, 3u, row) }
+                }
+                if mc > 4u {
+                    a4 = subgroup_add(a4)
+                    if self.fuse_swiglu == 1 { g4 = subgroup_add(g4) }
+                    if lane == 0u { self.store_lane(a4, g4, 4u, row) }
+                }
+                if mc > 5u {
+                    a5 = subgroup_add(a5)
+                    if self.fuse_swiglu == 1 { g5 = subgroup_add(g5) }
+                    if lane == 0u { self.store_lane(a5, g5, 5u, row) }
+                }
+                if mc > 6u {
+                    a6 = subgroup_add(a6)
+                    if self.fuse_swiglu == 1 { g6 = subgroup_add(g6) }
+                    if lane == 0u { self.store_lane(a6, g6, 6u, row) }
+                }
+                if mc > 7u {
+                    a7 = subgroup_add(a7)
+                    if self.fuse_swiglu == 1 { g7 = subgroup_add(g7) }
+                    if lane == 0u { self.store_lane(a7, g7, 7u, row) }
+                }
+            }
+            workgroup_barrier()
+            tile_id += self.grid_x
+        }
+    }
+}
+
+// Persistent grouped dense GEMM (F8_E4M3, BF16, F16, F32), TILE_M = 8, TILE_N = 4.
+let MoeGroupedGemmDense = MoeHelpers{
+    workgroup_size: 32
+    workgroup_size_y: 4
+    min_blocks_per_sm: 1
+    dtype: 0
+    fuse_swiglu: 0
+    w8: shader.buffer(u8)
+    w16: shader.buffer(u16)
+    wf: shader.buffer(f32)
+    x: shader.buffer(f32)
+    sorted_pairs: shader.buffer(u32)
+    expert_offsets: shader.buffer(u32)
+    expert_tile_offsets: shader.buffer(u32)
+    dst: shader.buffer_rw(f32)
+    s_meta: shader.workgroup(u32, 4)
+    s_xcol: shader.workgroup(u64, 8)
+    s_dcol: shader.workgroup(u64, 8)
+    k: shader.uniform(u32)
+    n: shader.uniform(u32)
+    n_experts: shader.uniform(u32)
+    top_k: shader.uniform(u32)
+    ne11: shader.uniform(u32)
+    grid_x: shader.uniform(u32)
+    row_units: shader.uniform(u64)
+    expert_units: shader.uniform(u64)
+    gate_delta: shader.uniform(u64)
+    swiglu_limit: shader.uniform(f32)
+    x_s1: shader.uniform(u64)
+    x_s2: shader.uniform(u64)
+    dst_s1: shader.uniform(u64)
+    dst_s2: shader.uniform(u64)
+    read_val: fn(base, i) {
+        if self.dtype == 0 {
+            return unpack_f8e4m3x2(u32(self.w8[base + u64(i)])).x
+        }
+        if self.dtype == 1 {
+            return asfloat(u32(self.w16[base + u64(i)]) << 16)
+        }
+        if self.dtype == 2 {
+            return self.half_lo(u32(self.w16[base + u64(i)]))
+        }
+        return self.wf[base + u64(i)]
+    }
+    store_lane: fn(val, gval, slot_j, row) {
+        let v = self.epilogue(gval, val)
+        self.dst[self.s_dcol[slot_j] + u64(row)] = v
+    }
+    load_group: fn(tid, m_tile_global) {
+        if tid == 0u {
+            var lo = 0u
+            var hi = self.n_experts
+            while lo < hi {
+                let mid = (lo + hi) >> 1
+                if self.expert_tile_offsets[mid + 1u] <= m_tile_global {
+                    lo = mid + 1u
+                } else {
+                    hi = mid
+                }
+            }
+            let local_m = m_tile_global - self.expert_tile_offsets[lo]
+            let e_start = self.expert_offsets[lo]
+            let e_end = self.expert_offsets[lo + 1u]
+            let tok_begin = e_start + local_m * 8u
+            var mc = e_end - tok_begin
+            if mc > 8u {
+                mc = 8u
+            }
+            self.s_meta[0u] = lo
+            self.s_meta[1u] = mc
+            self.s_meta[2u] = tok_begin
+        }
+        workgroup_barrier()
+        let mc = self.s_meta[1u]
+        let tok_begin = self.s_meta[2u]
+        if tid < 8u {
+            var idx = tok_begin
+            if tid < mc {
+                idx = tok_begin + tid
+            }
+            let pair = self.sorted_pairs[idx]
+            let tok = pair / self.top_k
+            let slot = pair - tok * self.top_k
+            let b_slot = slot % self.ne11
+            self.s_xcol[tid] = u64(tok) * self.x_s2 + u64(b_slot) * self.x_s1
+            self.s_dcol[tid] = u64(tok) * self.dst_s2 + u64(slot) * self.dst_s1
+        }
+        workgroup_barrier()
+    }
+    main: fn() {
+        let lane = local_id().x
+        let warp = local_id().y
+        let tid = warp * 32u + lane
+        let total_m_tiles = self.expert_tile_offsets[self.n_experts]
+        let n_tiles = (self.n + 3u) >> 2
+        let total_tiles = total_m_tiles * n_tiles
+        let gd = self.gate_delta
+        var tile_id = group_id().x
+        while tile_id < total_tiles {
+            let m_tile_global = tile_id / n_tiles
+            let n_tile = tile_id - m_tile_global * n_tiles
+            self.load_group(tid, m_tile_global)
+            let expert = self.s_meta[0u]
+            let mc = self.s_meta[1u]
+            let row = n_tile * 4u + warp
+            if row < self.n {
+                let base = u64(expert) * self.expert_units + u64(row) * self.row_units
+                let xb0 = self.s_xcol[0u]
+                let xb1 = self.s_xcol[1u]
+                let xb2 = self.s_xcol[2u]
+                let xb3 = self.s_xcol[3u]
+                let xb4 = self.s_xcol[4u]
+                let xb5 = self.s_xcol[5u]
+                let xb6 = self.s_xcol[6u]
+                let xb7 = self.s_xcol[7u]
+                var a0 = 0.0
+                var a1 = 0.0
+                var a2 = 0.0
+                var a3 = 0.0
+                var a4 = 0.0
+                var a5 = 0.0
+                var a6 = 0.0
+                var a7 = 0.0
+                var g0 = 0.0
+                var g1 = 0.0
+                var g2 = 0.0
+                var g3 = 0.0
+                var g4 = 0.0
+                var g5 = 0.0
+                var g6 = 0.0
+                var g7 = 0.0
+                var i = lane
+                while i < self.k {
+                    let wv = self.read_val(base, i)
+                    let iu = u64(i)
+                    a0 = fma(wv, self.x[xb0 + iu], a0)
+                    if mc > 1u { a1 = fma(wv, self.x[xb1 + iu], a1) }
+                    if mc > 2u { a2 = fma(wv, self.x[xb2 + iu], a2) }
+                    if mc > 3u { a3 = fma(wv, self.x[xb3 + iu], a3) }
+                    if mc > 4u { a4 = fma(wv, self.x[xb4 + iu], a4) }
+                    if mc > 5u { a5 = fma(wv, self.x[xb5 + iu], a5) }
+                    if mc > 6u { a6 = fma(wv, self.x[xb6 + iu], a6) }
+                    if mc > 7u { a7 = fma(wv, self.x[xb7 + iu], a7) }
+                    if self.fuse_swiglu == 1 {
+                        let gv = self.read_val(base + gd, i)
+                        g0 = fma(gv, self.x[xb0 + iu], g0)
+                        if mc > 1u { g1 = fma(gv, self.x[xb1 + iu], g1) }
+                        if mc > 2u { g2 = fma(gv, self.x[xb2 + iu], g2) }
+                        if mc > 3u { g3 = fma(gv, self.x[xb3 + iu], g3) }
+                        if mc > 4u { g4 = fma(gv, self.x[xb4 + iu], g4) }
+                        if mc > 5u { g5 = fma(gv, self.x[xb5 + iu], g5) }
+                        if mc > 6u { g6 = fma(gv, self.x[xb6 + iu], g6) }
+                        if mc > 7u { g7 = fma(gv, self.x[xb7 + iu], g7) }
+                    }
+                    i += 32u
+                }
+                a0 = subgroup_add(a0)
+                if self.fuse_swiglu == 1 { g0 = subgroup_add(g0) }
+                if lane == 0u { self.store_lane(a0, g0, 0u, row) }
+                if mc > 1u {
+                    a1 = subgroup_add(a1)
+                    if self.fuse_swiglu == 1 { g1 = subgroup_add(g1) }
+                    if lane == 0u { self.store_lane(a1, g1, 1u, row) }
+                }
+                if mc > 2u {
+                    a2 = subgroup_add(a2)
+                    if self.fuse_swiglu == 1 { g2 = subgroup_add(g2) }
+                    if lane == 0u { self.store_lane(a2, g2, 2u, row) }
+                }
+                if mc > 3u {
+                    a3 = subgroup_add(a3)
+                    if self.fuse_swiglu == 1 { g3 = subgroup_add(g3) }
+                    if lane == 0u { self.store_lane(a3, g3, 3u, row) }
+                }
+                if mc > 4u {
+                    a4 = subgroup_add(a4)
+                    if self.fuse_swiglu == 1 { g4 = subgroup_add(g4) }
+                    if lane == 0u { self.store_lane(a4, g4, 4u, row) }
+                }
+                if mc > 5u {
+                    a5 = subgroup_add(a5)
+                    if self.fuse_swiglu == 1 { g5 = subgroup_add(g5) }
+                    if lane == 0u { self.store_lane(a5, g5, 5u, row) }
+                }
+                if mc > 6u {
+                    a6 = subgroup_add(a6)
+                    if self.fuse_swiglu == 1 { g6 = subgroup_add(g6) }
+                    if lane == 0u { self.store_lane(a6, g6, 6u, row) }
+                }
+                if mc > 7u {
+                    a7 = subgroup_add(a7)
+                    if self.fuse_swiglu == 1 { g7 = subgroup_add(g7) }
+                    if lane == 0u { self.store_lane(a7, g7, 7u, row) }
+                }
+            }
+            workgroup_barrier()
+            tile_id += self.grid_x
+        }
+    }
+}
+
+// Two warps share an 8-token tile. Each computes 16 expert outputs, with
+// independent activation scales per token and K32. No global packing scratch.
+let MoeGroupedGemmFp8 = MoeGroupedGemmDense{
+    workgroup_size_y: 2
+    precise_math: true
+    A: shader.coopmat(shader.f8e4m3, 16, 32, shader.matrix_a)
+    B: shader.coopmat(shader.f8e4m3, 32, 8, shader.matrix_b)
+    C: shader.coopmat(f32, 16, 8, shader.matrix_accumulator)
+    s_packed: shader.workgroup(u32, 64)
+    s_scales: shader.workgroup(f32, 8)
+    pack_x: fn(tid, mc, kb) {
+        let j = tid >> 3
+        let word = tid & 7u
+        var v = vec4f(0.0)
+        if j < mc {
+            let at = self.s_xcol[j] + u64(kb + word * 4u)
+            v = vec4f(self.x[at], self.x[at + u64(1)], self.x[at + u64(2)], self.x[at + u64(3)])
+        }
+        var peak = max(max(abs(v.x), abs(v.y)), max(abs(v.z), abs(v.w)))
+        peak = max(peak, subgroup_shuffle_xor(peak, 4u))
+        peak = max(peak, subgroup_shuffle_xor(peak, 2u))
+        peak = max(peak, subgroup_shuffle_xor(peak, 1u))
+        var d = 1.0
+        if peak > 0.0 { d = max(peak / 448.0, asfloat(8388608u)) }
+        if word == 0u { self.s_scales[j] = d }
+        let q = v / d
+        self.s_packed[tid] = pack_f8e4m3x2(q.xy) | (pack_f8e4m3x2(q.zw) << 16)
+    }
+    main: fn() {
+        let warp = local_id().y
+        let tid = warp * 32u + local_id().x
+        let n_tiles = (self.n + 31u) >> 5
+        let total_tiles = self.expert_tile_offsets[self.n_experts] * n_tiles
+        let col = coopmat_col_of(self.C, 0)
+        let z = coopmat_fill(self.C, 0)
+        var tile_id = group_id().x
+        while tile_id < total_tiles {
+            let m_tile_global = tile_id / n_tiles
+            let n_tile = tile_id - m_tile_global * n_tiles
+            self.load_group(tid, m_tile_global)
+            let mc = self.s_meta[1u]
+            let row0 = n_tile * 32u + warp * 16u
+            let base = u64(self.s_meta[0u]) * self.expert_units + u64(row0) * self.row_units
+            var up = vec4f(0.0)
+            var gate = vec4f(0.0)
+            var kb = 0u
+            while kb < self.k {
+                self.pack_x(tid, mc, kb)
+                workgroup_barrier()
+                // The host selects full K32 and N16 atoms. A final unused
+                // warp still helps pack B and participates in both barriers.
+                if row0 < self.n {
+                    let s0 = self.s_scales[col]
+                    let s1 = self.s_scales[col + 1u]
+                    let d = vec4f(s0, s1, s0, s1)
+                    let b = coopmat_load(self.B, self.s_packed[0u], 8, shader.column_major)
+                    let at = base + u64(kb)
+                    let a = coopmat_load(self.A, self.w8[at], u32(self.row_units), shader.row_major)
+                    let u = coopmat_mul_add(a, b, z)
+                    up = fma(vec4f(coopmat_get(u, 0), coopmat_get(u, 1), coopmat_get(u, 2), coopmat_get(u, 3)), d, up)
+                    if self.fuse_swiglu == 1 {
+                        let ga = coopmat_load(self.A, self.w8[at + self.gate_delta], u32(self.row_units), shader.row_major)
+                        let g = coopmat_mul_add(ga, b, z)
+                        gate = fma(vec4f(coopmat_get(g, 0), coopmat_get(g, 1), coopmat_get(g, 2), coopmat_get(g, 3)), d, gate)
+                    }
+                }
+                workgroup_barrier()
+                kb += 32u
+            }
+            if row0 < self.n {
+                let row = row0 + coopmat_row_of(self.C, 0)
+                if col < mc {
+                    self.store_lane(up.x, gate.x, col, row)
+                    self.store_lane(up.z, gate.z, col, row + 8u)
+                }
+                if col + 1u < mc {
+                    self.store_lane(up.y, gate.y, col + 1u, row)
+                    self.store_lane(up.w, gate.w, col + 1u, row + 8u)
+                }
+            }
+            workgroup_barrier()
+            tile_id += self.grid_x
+        }
+    }
+}
+
+{
+    relu_sqr_clamp_f32: MoeHelpers{
+        workgroup_size: 256
+        src: shader.buffer(f32)
+        dst: shader.buffer_rw(f32)
+        n: shader.uniform(u32)
+        main: fn() {
+            let i = group_id().x * 256u + local_id().x
+            if i < self.n { self.dst[i] = self.relu_sqr_clamp(self.src[i]) }
+        }
+    }
+
+    // ---- 1. Fused GPU MoE router: gating + top-k + renorm + scale ----------------
+    // Grid: [n_tokens, 1, 1], workgroup_size: 128 (4 warps).
+    // gating_mode: 0 = SoftMax over all E before top-k;
+    //              1 = Sigmoid before top-k;
+    //              2 = Identity before top-k, then SoftMax over selected top-k.
+    //              3 = SqrtSoftplus before top-k.
+    // Optional correction biases affect selection only (noaux_tc).
+    // Deterministic tie-breaking: larger score wins; on equal score, smaller expert
+    // index wins (matches ggml Argsort Desc).
+    moe_router_topk_f32: MoeHelpers{
+        workgroup_size: 128
+        precise_math: true
+        logits: shader.buffer(f32)
+        e_score_bias: shader.buffer(f32)
+        has_bias: shader.uniform(u32)
+        bias_space: shader.uniform(u32)
+        norm_floor: shader.uniform(f32)
+        out_ids: shader.buffer_rw(i32)
+        out_weights: shader.buffer_rw(f32)
+        n_experts: shader.uniform(u32)
+        top_k: shader.uniform(u32)
+        gating_mode: shader.uniform(u32)
+        normalize: shader.uniform(u32)
+        weight_scale: shader.uniform(f32)
+        src_row_stride: shader.uniform(u64)
+        ids_row_stride: shader.uniform(u64)
+        w_row_stride: shader.uniform(u64)
+        s_warp_f: shader.workgroup(f32, 4)
+        s_warp_v: shader.workgroup(f32, 4)
+        s_warp_i: shader.workgroup(u32, 4)
+        s_top_i: shader.workgroup(u32, 64)
+        s_top_v: shader.workgroup(f32, 64)
+        s_scores: shader.workgroup(f32, 1024)
+        s_sel: shader.workgroup(f32, 1024)
+        score: fn(x, row_max, inv_sum) {
+            if self.gating_mode == 0u { return exp(x - row_max) * inv_sum }
+            if self.gating_mode == 1u { return 1.0 / (1.0 + exp(-x)) }
+            if self.gating_mode == 3u {
+                if x > 20.0 { return sqrt(x) }
+                if x < -20.0 { return exp(0.5 * x) }
+                let u = exp(x)
+                // Near one, the absolute error of the hardware log dominates.
+                // For u < 0.05 the next log1p term is below 6e-8 relative.
+                if x < -3.0 {
+                    let p = -0.5 + u * (0.3333333333 + u * (-0.25 + 0.2 * u))
+                    return sqrt(u * (1.0 + u * p))
+                }
+                return sqrt(log(1.0 + u))
+            }
+            return x
+        }
+        selection: fn(v, e, row_base) {
+            var rank = v
+            if self.bias_space == 1u { rank = self.logits[row_base + u64(e)] }
+            if self.has_bias != 0u { rank += self.e_score_bias[e] }
+            return rank
+        }
+        warp_reduce_max_idx: fn(v_in, i_in) {
+            var bv = v_in
+            var bi = i_in
+            let v16 = subgroup_shuffle_xor(bv, 16u)
+            let i16 = subgroup_shuffle_xor(bi, 16u)
+            if v16 > bv || (v16 == bv && i16 < bi) { bv = v16; bi = i16 }
+            let v8 = subgroup_shuffle_xor(bv, 8u)
+            let i8 = subgroup_shuffle_xor(bi, 8u)
+            if v8 > bv || (v8 == bv && i8 < bi) { bv = v8; bi = i8 }
+            let v4 = subgroup_shuffle_xor(bv, 4u)
+            let i4 = subgroup_shuffle_xor(bi, 4u)
+            if v4 > bv || (v4 == bv && i4 < bi) { bv = v4; bi = i4 }
+            let v2 = subgroup_shuffle_xor(bv, 2u)
+            let i2 = subgroup_shuffle_xor(bi, 2u)
+            if v2 > bv || (v2 == bv && i2 < bi) { bv = v2; bi = i2 }
+            let v1 = subgroup_shuffle_xor(bv, 1u)
+            let i1 = subgroup_shuffle_xor(bi, 1u)
+            if v1 > bv || (v1 == bv && i1 < bi) { bv = v1; bi = i1 }
+            return vec2u(asuint(bv), bi)
+        }
+        main: fn() {
+            let tok = group_id().x
+            let tid = local_id().x
+            let lane = tid & 31u
+            let warp = tid >> 5
+            let row_base = u64(tok) * self.src_row_stride
+            let neg_inf = asfloat(4286578688u)
+            // Compute row max & sum for SoftMax mode.
+            var row_max = neg_inf
+            var inv_sum = 1.0
+            if self.gating_mode == 0u {
+                var lmax = neg_inf
+                var e = tid
+                while e < self.n_experts {
+                    lmax = max(lmax, self.logits[row_base + u64(e)])
+                    e += 128u
+                }
+                lmax = subgroup_max(lmax)
+                if lane == 0u { self.s_warp_f[warp] = lmax }
+                workgroup_barrier()
+                if warp == 0u {
+                    var wm = neg_inf
+                    if lane < 4u { wm = self.s_warp_f[lane] }
+                    wm = subgroup_max(wm)
+                    if lane == 0u { self.s_warp_f[0u] = wm }
+                }
+                workgroup_barrier()
+                row_max = self.s_warp_f[0u]
+                var lsum = 0.0
+                e = tid
+                while e < self.n_experts {
+                    let p = exp(self.logits[row_base + u64(e)] - row_max)
+                    if e < 1024u {
+                        self.s_scores[e] = p
+                    }
+                    lsum += p
+                    e += 128u
+                }
+                lsum = subgroup_add(lsum)
+                if lane == 0u { self.s_warp_f[warp] = lsum }
+                workgroup_barrier()
+                if warp == 0u {
+                    var ws = 0.0
+                    if lane < 4u { ws = self.s_warp_f[lane] }
+                    ws = subgroup_add(ws)
+                    if lane == 0u { self.s_warp_f[0u] = ws }
+                }
+                workgroup_barrier()
+                inv_sum = 1.0 / self.s_warp_f[0u]
+                e = tid
+                while e < self.n_experts && e < 1024u {
+                    let v = self.s_scores[e] * inv_sum
+                    self.s_scores[e] = v
+                    self.s_sel[e] = self.selection(v, e, row_base)
+                    e += 128u
+                }
+            } else {
+                var e = tid
+                while e < self.n_experts && e < 1024u {
+                    let v = self.score(self.logits[row_base + u64(e)], row_max, inv_sum)
+                    self.s_scores[e] = v
+                    self.s_sel[e] = self.selection(v, e, row_base)
+                    e += 128u
+                }
+            }
+            workgroup_barrier()
+            // Iterative exact top-k selection (k <= 64).
+            var k_i = 0u
+            while k_i < self.top_k {
+                var bv = neg_inf
+                var bi = 4294967295u
+                if self.n_experts <= 1024u {
+                    var e = tid
+                    while e < self.n_experts {
+                        let v = self.s_sel[e]
+                        if v > bv || (v == bv && e < bi) {
+                            bv = v
+                            bi = e
+                        }
+                        e += 128u
+                    }
+                } else {
+                    var e = tid
+                    while e < self.n_experts {
+                        var used = false
+                        var j = 0u
+                        while j < k_i {
+                            if self.s_top_i[j] == e {
+                                used = true
+                            }
+                            j += 1u
+                        }
+                        if !used {
+                            let score = self.score(self.logits[row_base + u64(e)], row_max, inv_sum)
+                            let v = self.selection(score, e, row_base)
+                            if v > bv || (v == bv && e < bi) {
+                                bv = v
+                                bi = e
+                            }
+                        }
+                        e += 128u
+                    }
+                }
+                let wr = self.warp_reduce_max_idx(bv, bi)
+                if lane == 0u {
+                    self.s_warp_v[warp] = asfloat(wr.x)
+                    self.s_warp_i[warp] = wr.y
+                }
+                workgroup_barrier()
+                if tid == 0u {
+                    var gv = self.s_warp_v[0u]
+                    var gi = self.s_warp_i[0u]
+                    var w = 1u
+                    while w < 4u {
+                        let wv = self.s_warp_v[w]
+                        let wi = self.s_warp_i[w]
+                        if wv > gv || (wv == gv && wi < gi) {
+                            gv = wv
+                            gi = wi
+                        }
+                        w += 1u
+                    }
+                    self.s_top_i[k_i] = gi
+                    if gi >= self.n_experts {
+                        self.s_top_v[k_i] = neg_inf
+                    } else if self.n_experts <= 1024u {
+                        self.s_top_v[k_i] = self.s_scores[gi]
+                        self.s_sel[gi] = neg_inf
+                    } else if self.has_bias != 0u || self.bias_space != 0u {
+                        self.s_top_v[k_i] = self.score(self.logits[row_base + u64(gi)], row_max, inv_sum)
+                    } else {
+                        self.s_top_v[k_i] = gv
+                    }
+                }
+                workgroup_barrier()
+                k_i += 1u
+            }
+            // Post-topk softmax (Identity mode), optional renorm, and weight scale.
+            if tid == 0u {
+                if self.gating_mode == 2u {
+                    var mx = neg_inf
+                    var j = 0u
+                    while j < self.top_k {
+                        mx = max(mx, self.s_top_v[j])
+                        j += 1u
+                    }
+                    var sm = 0.0
+                    j = 0u
+                    while j < self.top_k {
+                        let ev = exp(self.s_top_v[j] - mx)
+                        self.s_top_v[j] = ev
+                        sm += ev
+                        j += 1u
+                    }
+                    let inv_sum = 1.0 / sm
+                    j = 0u
+                    while j < self.top_k {
+                        self.s_top_v[j] = self.s_top_v[j] * inv_sum
+                        j += 1u
+                    }
+                }
+                if self.normalize != 0u {
+                    var sm = 0.0
+                    var j = 0u
+                    while j < self.top_k {
+                        sm += self.s_top_v[j]
+                        j += 1u
+                    }
+                    let inv_denom = 1.0 / max(sm, self.norm_floor)
+                    j = 0u
+                    while j < self.top_k {
+                        self.s_top_v[j] = self.s_top_v[j] * inv_denom
+                        j += 1u
+                    }
+                }
+            }
+            workgroup_barrier()
+            if tid < self.top_k {
+                let ids_base = u64(tok) * self.ids_row_stride
+                let w_base = u64(tok) * self.w_row_stride
+                self.out_ids[ids_base + u64(tid)] = i32(self.s_top_i[tid])
+                self.out_weights[w_base + u64(tid)] = self.s_top_v[tid] * self.weight_scale
+            }
+        }
+    }
+
+    // ---- 2. General row-wise Argsort (Asc / Desc, ne0 <= 2048) -------------------
+    // Bitonic sort in shared memory (512 threads, up to 2048 elements/row).
+    // Grid: [ne1, ne2, ne3]. Tie-break: lower original index first.
+    argsort_f32: MoeHelpers{
+        workgroup_size: 512
+        src: shader.buffer(f32)
+        dst: shader.buffer_rw(i32)
+        ne0: shader.uniform(u32)
+        sort_n: shader.uniform(u32)
+        order: shader.uniform(u32)
+        s_s1: shader.uniform(u64)
+        s_s2: shader.uniform(u64)
+        s_s3: shader.uniform(u64)
+        d_s1: shader.uniform(u64)
+        d_s2: shader.uniform(u64)
+        d_s3: shader.uniform(u64)
+        s_val: shader.workgroup(f32, 2048)
+        s_idx: shader.workgroup(u32, 2048)
+        cmp_after: fn(va, ia, vb, ib) {
+            // Returns true if (va, ia) should come AFTER (vb, ib) in the desired order.
+            if self.order == 1u {
+                // Descending: larger first, lower index first on tie.
+                return va < vb || (va == vb && ia > ib)
+            }
+            // Ascending: smaller first, lower index first on tie.
+            return va > vb || (va == vb && ia > ib)
+        }
+        main: fn() {
+            let tid = local_id().x
+            let i1 = u64(group_id().x)
+            let i2 = u64(group_id().y)
+            let i3 = u64(group_id().z)
+            let sb = i1 * self.s_s1 + i2 * self.s_s2 + i3 * self.s_s3
+            let db = i1 * self.d_s1 + i2 * self.d_s2 + i3 * self.d_s3
+            // Padding sentinel always sorts to the end.
+            var pad_val = asfloat(2139095040u)
+            if self.order == 1u {
+                pad_val = asfloat(4286578688u)
+            }
+            var idx = tid
+            while idx < self.sort_n {
+                if idx < self.ne0 {
+                    self.s_val[idx] = self.src[sb + u64(idx)]
+                    self.s_idx[idx] = idx
+                } else {
+                    self.s_val[idx] = pad_val
+                    self.s_idx[idx] = 4294967295u
+                }
+                idx += 512u
+            }
+            workgroup_barrier()
+            var kk = 2u
+            while kk <= self.sort_n {
+                var j = kk >> 1
+                while j > 0u {
+                    var p = tid
+                    while p < self.sort_n {
+                        let ixj = p ^ j
+                        if ixj > p {
+                            let va = self.s_val[p]
+                            let ia = self.s_idx[p]
+                            let vb = self.s_val[ixj]
+                            let ib = self.s_idx[ixj]
+                            let ascending = (p & kk) == 0u
+                            var swap = false
+                            if ascending {
+                                swap = self.cmp_after(va, ia, vb, ib)
+                            } else {
+                                swap = self.cmp_after(vb, ib, va, ia)
+                            }
+                            if swap {
+                                self.s_val[p] = vb
+                                self.s_idx[p] = ib
+                                self.s_val[ixj] = va
+                                self.s_idx[ixj] = ia
+                            }
+                        }
+                        p += 512u
+                    }
+                    workgroup_barrier()
+                    j = j >> 1
+                }
+                kk = kk << 1
+            }
+            idx = tid
+            while idx < self.ne0 {
+                self.dst[db + u64(idx)] = i32(self.s_idx[idx])
+                idx += 512u
+            }
+        }
+    }
+
+    // General row-wise TopK (descending, any ne0, top_k <= 64). Grid: [ne1, ne2, ne3].
+    topk_f32: MoeHelpers{
+        workgroup_size: 128
+        src: shader.buffer(f32)
+        dst: shader.buffer_rw(i32)
+        ne0: shader.uniform(u32)
+        top_k: shader.uniform(u32)
+        s_s1: shader.uniform(u64)
+        s_s2: shader.uniform(u64)
+        s_s3: shader.uniform(u64)
+        d_s1: shader.uniform(u64)
+        d_s2: shader.uniform(u64)
+        d_s3: shader.uniform(u64)
+        s_warp_v: shader.workgroup(f32, 4)
+        s_warp_i: shader.workgroup(u32, 4)
+        s_top_i: shader.workgroup(u32, 64)
+        s_scores: shader.workgroup(f32, 1024)
+        warp_reduce_max_idx: fn(v_in, i_in) {
+            var bv = v_in
+            var bi = i_in
+            let v16 = subgroup_shuffle_xor(bv, 16u)
+            let i16 = subgroup_shuffle_xor(bi, 16u)
+            if v16 > bv || (v16 == bv && i16 < bi) { bv = v16; bi = i16 }
+            let v8 = subgroup_shuffle_xor(bv, 8u)
+            let i8 = subgroup_shuffle_xor(bi, 8u)
+            if v8 > bv || (v8 == bv && i8 < bi) { bv = v8; bi = i8 }
+            let v4 = subgroup_shuffle_xor(bv, 4u)
+            let i4 = subgroup_shuffle_xor(bi, 4u)
+            if v4 > bv || (v4 == bv && i4 < bi) { bv = v4; bi = i4 }
+            let v2 = subgroup_shuffle_xor(bv, 2u)
+            let i2 = subgroup_shuffle_xor(bi, 2u)
+            if v2 > bv || (v2 == bv && i2 < bi) { bv = v2; bi = i2 }
+            let v1 = subgroup_shuffle_xor(bv, 1u)
+            let i1 = subgroup_shuffle_xor(bi, 1u)
+            if v1 > bv || (v1 == bv && i1 < bi) { bv = v1; bi = i1 }
+            return vec2u(asuint(bv), bi)
+        }
+        main: fn() {
+            let tid = local_id().x
+            let lane = tid & 31u
+            let warp = tid >> 5
+            let i1 = u64(group_id().x)
+            let i2 = u64(group_id().y)
+            let i3 = u64(group_id().z)
+            let sb = i1 * self.s_s1 + i2 * self.s_s2 + i3 * self.s_s3
+            let db = i1 * self.d_s1 + i2 * self.d_s2 + i3 * self.d_s3
+            let neg_inf = asfloat(4286578688u)
+            if self.ne0 <= 1024u {
+                var e = tid
+                while e < self.ne0 {
+                    self.s_scores[e] = self.src[sb + u64(e)]
+                    e += 128u
+                }
+                workgroup_barrier()
+            }
+            var k_i = 0u
+            while k_i < self.top_k {
+                var bv = neg_inf
+                var bi = 4294967295u
+                if self.ne0 <= 1024u {
+                    var e = tid
+                    while e < self.ne0 {
+                        let v = self.s_scores[e]
+                        if v > bv || (v == bv && e < bi) {
+                            bv = v
+                            bi = e
+                        }
+                        e += 128u
+                    }
+                } else {
+                    var e = tid
+                    while e < self.ne0 {
+                        var used = false
+                        var j = 0u
+                        while j < k_i {
+                            if self.s_top_i[j] == e {
+                                used = true
+                            }
+                            j += 1u
+                        }
+                        if !used {
+                            let v = self.src[sb + u64(e)]
+                            if v > bv || (v == bv && e < bi) {
+                                bv = v
+                                bi = e
+                            }
+                        }
+                        e += 128u
+                    }
+                }
+                let wr = self.warp_reduce_max_idx(bv, bi)
+                if lane == 0u {
+                    self.s_warp_v[warp] = asfloat(wr.x)
+                    self.s_warp_i[warp] = wr.y
+                }
+                workgroup_barrier()
+                if tid == 0u {
+                    var gv = self.s_warp_v[0u]
+                    var gi = self.s_warp_i[0u]
+                    var w = 1u
+                    while w < 4u {
+                        let wv = self.s_warp_v[w]
+                        let wi = self.s_warp_i[w]
+                        if wv > gv || (wv == gv && wi < gi) {
+                            gv = wv
+                            gi = wi
+                        }
+                        w += 1u
+                    }
+                    self.s_top_i[k_i] = gi
+                    if gi < 1024u {
+                        self.s_scores[gi] = neg_inf
+                    }
+                }
+                workgroup_barrier()
+                k_i += 1u
+            }
+            if tid < self.top_k {
+                self.dst[db + u64(tid)] = i32(self.s_top_i[tid])
+            }
+        }
+    }
+
+    // ---- 3. GPU token bucketing by expert ID (zero host syncs) -------------------
+    // Single-CTA counting sort + exclusive prefix sums for expert_offsets[E+1] and
+    // expert_tile_offsets[E+1] (TILE_M = 8) + scatter into sorted_pairs[m * top_k].
+    // Supports n_experts <= 1024 and arbitrary total_pairs = m * top_k.
+    moe_group_tokens: {
+        workgroup_size: 256
+        ids: shader.buffer(i32)
+        sorted_pairs: shader.buffer_rw(u32)
+        expert_offsets: shader.buffer_rw(u32)
+        expert_tile_offsets: shader.buffer_rw(u32)
+        n_experts: shader.uniform(u32)
+        top_k: shader.uniform(u32)
+        total_pairs: shader.uniform(u32)
+        ids_stride: shader.uniform(u64)
+        s_counts: shader.workgroup(u32, 1024)
+        s_cursors: shader.workgroup(u32, 1024)
+        s_warp: shader.workgroup(u32, 16)
+        warp_scan_inc: fn(x, lane) {
+            var ps = x
+            let p1 = subgroup_shuffle_up(ps, 1u)
+            if lane >= 1u { ps += p1 }
+            let p2 = subgroup_shuffle_up(ps, 2u)
+            if lane >= 2u { ps += p2 }
+            let p4 = subgroup_shuffle_up(ps, 4u)
+            if lane >= 4u { ps += p4 }
+            let p8 = subgroup_shuffle_up(ps, 8u)
+            if lane >= 8u { ps += p8 }
+            let p16 = subgroup_shuffle_up(ps, 16u)
+            if lane >= 16u { ps += p16 }
+            return ps
+        }
+        main: fn() {
+            let tid = local_id().x
+            let lane = tid & 31u
+            let warp = tid >> 5
+            // Zero histograms.
+            self.s_counts[tid] = 0u
+            self.s_counts[tid + 256u] = 0u
+            self.s_counts[tid + 512u] = 0u
+            self.s_counts[tid + 768u] = 0u
+            workgroup_barrier()
+            // Count tokens per expert.
+            var p = tid
+            while p < self.total_pairs {
+                let tok = p / self.top_k
+                let slot = p - tok * self.top_k
+                let e = u32(self.ids[u64(tok) * self.ids_stride + u64(slot)])
+                if e < self.n_experts {
+                    atomic_add(self.s_counts[e], 1u)
+                }
+                p += 256u
+            }
+            workgroup_barrier()
+            // Exclusive prefix sum of s_counts -> expert_offsets + s_cursors.
+            let b = tid * 4u
+            var c0 = 0u
+            var c1 = 0u
+            var c2 = 0u
+            var c3 = 0u
+            if b < self.n_experts { c0 = self.s_counts[b] }
+            if b + 1u < self.n_experts { c1 = self.s_counts[b + 1u] }
+            if b + 2u < self.n_experts { c2 = self.s_counts[b + 2u] }
+            if b + 3u < self.n_experts { c3 = self.s_counts[b + 3u] }
+            let cs = c0 + c1 + c2 + c3
+            let c_inc = self.warp_scan_inc(cs, lane)
+            if lane == 31u { self.s_warp[warp] = c_inc }
+            workgroup_barrier()
+            if warp == 0u {
+                var wv = 0u
+                if lane < 8u { wv = self.s_warp[lane] }
+                let w_inc = self.warp_scan_inc(wv, lane)
+                if lane < 8u { self.s_warp[lane] = w_inc - wv }
+                if lane == 7u { self.s_warp[8u] = w_inc }
+            }
+            workgroup_barrier()
+            let cp = (c_inc - cs) + self.s_warp[warp]
+            if b < self.n_experts {
+                self.expert_offsets[b] = cp
+                self.s_cursors[b] = cp
+            }
+            if b + 1u < self.n_experts {
+                self.expert_offsets[b + 1u] = cp + c0
+                self.s_cursors[b + 1u] = cp + c0
+            }
+            if b + 2u < self.n_experts {
+                self.expert_offsets[b + 2u] = cp + c0 + c1
+                self.s_cursors[b + 2u] = cp + c0 + c1
+            }
+            if b + 3u < self.n_experts {
+                self.expert_offsets[b + 3u] = cp + c0 + c1 + c2
+                self.s_cursors[b + 3u] = cp + c0 + c1 + c2
+            }
+            if tid == 0u {
+                self.expert_offsets[self.n_experts] = self.s_warp[8u]
+            }
+            // Exclusive prefix sum of ceil(counts / 8) -> expert_tile_offsets.
+            let t0 = (c0 + 7u) >> 3
+            let t1 = (c1 + 7u) >> 3
+            let t2 = (c2 + 7u) >> 3
+            let t3 = (c3 + 7u) >> 3
+            let ts = t0 + t1 + t2 + t3
+            let t_inc = self.warp_scan_inc(ts, lane)
+            workgroup_barrier()
+            if lane == 31u { self.s_warp[warp] = t_inc }
+            workgroup_barrier()
+            if warp == 0u {
+                var wv = 0u
+                if lane < 8u { wv = self.s_warp[lane] }
+                let w_inc = self.warp_scan_inc(wv, lane)
+                if lane < 8u { self.s_warp[lane] = w_inc - wv }
+                if lane == 7u { self.s_warp[8u] = w_inc }
+            }
+            workgroup_barrier()
+            let tp = (t_inc - ts) + self.s_warp[warp]
+            if b < self.n_experts { self.expert_tile_offsets[b] = tp }
+            if b + 1u < self.n_experts { self.expert_tile_offsets[b + 1u] = tp + t0 }
+            if b + 2u < self.n_experts { self.expert_tile_offsets[b + 2u] = tp + t0 + t1 }
+            if b + 3u < self.n_experts { self.expert_tile_offsets[b + 3u] = tp + t0 + t1 + t2 }
+            if tid == 0u {
+                self.expert_tile_offsets[self.n_experts] = self.s_warp[8u]
+            }
+            workgroup_barrier()
+            // Scatter (tok * top_k + slot) pairs into expert buckets.
+            p = tid
+            while p < self.total_pairs {
+                let tok = p / self.top_k
+                let slot = p - tok * self.top_k
+                let e = u32(self.ids[u64(tok) * self.ids_stride + u64(slot)])
+                if e < self.n_experts {
+                    let dst_idx = atomic_add(self.s_cursors[e], 1u)
+                    self.sorted_pairs[dst_idx] = p
+                }
+                p += 256u
+            }
+        }
+    }
+
+    // ---- 4. 3D strided f32 -> q8_1 activation quantizer for MoE ------------------
+    // Grid: [k / 32, ne11, m], workgroup_size: 32 (one warp per 32-element block).
+    moe_quantize_q81: MoeHelpers{
+        workgroup_size: 32
+        precise_math: true
+        x: shader.buffer(f32)
+        y32: shader.buffer_rw(u32)
+        nblk: shader.uniform(u32)
+        ne11: shader.uniform(u32)
+        x_s1: shader.uniform(u64)
+        x_s2: shader.uniform(u64)
+        main: fn() {
+            let blk = group_id().x
+            let b_slot = group_id().y
+            let tok = group_id().z
+            let lane = local_id().x
+            let xi = self.x[u64(tok) * self.x_s2 + u64(b_slot) * self.x_s1 + u64(blk * 32u + lane)]
+            let amax = subgroup_max(abs(xi))
+            let sum = subgroup_add(xi)
+            let d = amax / 127.0
+            var q = 0u
+            if amax != 0.0 {
+                q = u32(i32(self.round_away(xi / d))) & 255u
+            }
+            let word = self.pack4(q)
+            let ob = (u64(tok * self.ne11 + b_slot) * u64(self.nblk) + u64(blk)) * u64(9)
+            if (lane & 3u) == 0u {
+                self.y32[ob + u64(1u + (lane >> 2))] = word
+            }
+            if lane == 0u {
+                self.y32[ob] = pack_half2(vec2f(d, sum))
+            }
+        }
+    }
+
+    // ---- 5. MoE graph supporting ops (4D strided) --------------------------------
+    sum_rows_f32: {
+        workgroup_size: 128
+        src: shader.buffer(f32)
+        dst: shader.buffer_rw(f32)
+        ne0: shader.uniform(u32)
+        s_s0: shader.uniform(u64)
+        s_s1: shader.uniform(u64)
+        s_s2: shader.uniform(u64)
+        s_s3: shader.uniform(u64)
+        d_s1: shader.uniform(u64)
+        d_s2: shader.uniform(u64)
+        d_s3: shader.uniform(u64)
+        s_warp: shader.workgroup(f32, 4)
+        main: fn() {
+            let tid = local_id().x
+            let lane = tid & 31u
+            let warp = tid >> 5
+            let i1 = u64(group_id().x)
+            let i2 = u64(group_id().y)
+            let i3 = u64(group_id().z)
+            let sb = i1 * self.s_s1 + i2 * self.s_s2 + i3 * self.s_s3
+            var sum = 0.0
+            var i0 = tid
+            while i0 < self.ne0 {
+                sum += self.src[sb + u64(i0) * self.s_s0]
+                i0 += 128u
+            }
+            sum = subgroup_add(sum)
+            if lane == 0u { self.s_warp[warp] = sum }
+            workgroup_barrier()
+            if warp == 0u {
+                var ws = 0.0
+                if lane < 4u { ws = self.s_warp[lane] }
+                ws = subgroup_add(ws)
+                if lane == 0u {
+                    self.dst[i1 * self.d_s1 + i2 * self.d_s2 + i3 * self.d_s3] = ws
+                }
+            }
+        }
+    }
+
+    clamp_f32: {
+        workgroup_size: 256
+        src: shader.buffer(f32)
+        dst: shader.buffer_rw(f32)
+        ne0: shader.uniform(u32)
+        ne1: shader.uniform(u32)
+        ne2: shader.uniform(u32)
+        total: shader.uniform(u32)
+        min_v: shader.uniform(f32)
+        max_v: shader.uniform(f32)
+        s_s0: shader.uniform(u64)
+        s_s1: shader.uniform(u64)
+        s_s2: shader.uniform(u64)
+        s_s3: shader.uniform(u64)
+        d_s0: shader.uniform(u64)
+        d_s1: shader.uniform(u64)
+        d_s2: shader.uniform(u64)
+        d_s3: shader.uniform(u64)
+        main: fn() {
+            let idx = group_id().x * 256u + local_id().x
+            if idx >= self.total {
+                return
+            }
+            let i0 = idx % self.ne0
+            let r1 = idx / self.ne0
+            let i1 = r1 % self.ne1
+            let r2 = r1 / self.ne1
+            let i2 = r2 % self.ne2
+            let i3 = r2 / self.ne2
+            let si = u64(i0) * self.s_s0 + u64(i1) * self.s_s1 + u64(i2) * self.s_s2 + u64(i3) * self.s_s3
+            let di = u64(i0) * self.d_s0 + u64(i1) * self.d_s1 + u64(i2) * self.d_s2 + u64(i3) * self.d_s3
+            self.dst[di] = min(max(self.src[si], self.min_v), self.max_v)
+        }
+    }
+
+    scale_f32: {
+        workgroup_size: 256
+        src: shader.buffer(f32)
+        dst: shader.buffer_rw(f32)
+        ne0: shader.uniform(u32)
+        ne1: shader.uniform(u32)
+        ne2: shader.uniform(u32)
+        total: shader.uniform(u32)
+        scale_v: shader.uniform(f32)
+        s_s0: shader.uniform(u64)
+        s_s1: shader.uniform(u64)
+        s_s2: shader.uniform(u64)
+        s_s3: shader.uniform(u64)
+        d_s0: shader.uniform(u64)
+        d_s1: shader.uniform(u64)
+        d_s2: shader.uniform(u64)
+        d_s3: shader.uniform(u64)
+        main: fn() {
+            let idx = group_id().x * 256u + local_id().x
+            if idx >= self.total {
+                return
+            }
+            let i0 = idx % self.ne0
+            let r1 = idx / self.ne0
+            let i1 = r1 % self.ne1
+            let r2 = r1 / self.ne1
+            let i2 = r2 % self.ne2
+            let i3 = r2 / self.ne2
+            let si = u64(i0) * self.s_s0 + u64(i1) * self.s_s1 + u64(i2) * self.s_s2 + u64(i3) * self.s_s3
+            let di = u64(i0) * self.d_s0 + u64(i1) * self.d_s1 + u64(i2) * self.d_s2 + u64(i3) * self.d_s3
+            self.dst[di] = self.src[si] * self.scale_v
+        }
+    }
+
+    repeat_f32: {
+        workgroup_size: 256
+        src: shader.buffer(f32)
+        dst: shader.buffer_rw(f32)
+        ne0: shader.uniform(u32)
+        ne1: shader.uniform(u32)
+        ne2: shader.uniform(u32)
+        total: shader.uniform(u32)
+        s_ne0: shader.uniform(u32)
+        s_ne1: shader.uniform(u32)
+        s_ne2: shader.uniform(u32)
+        s_ne3: shader.uniform(u32)
+        s_s0: shader.uniform(u64)
+        s_s1: shader.uniform(u64)
+        s_s2: shader.uniform(u64)
+        s_s3: shader.uniform(u64)
+        d_s0: shader.uniform(u64)
+        d_s1: shader.uniform(u64)
+        d_s2: shader.uniform(u64)
+        d_s3: shader.uniform(u64)
+        main: fn() {
+            let idx = group_id().x * 256u + local_id().x
+            if idx >= self.total {
+                return
+            }
+            let i0 = idx % self.ne0
+            let r1 = idx / self.ne0
+            let i1 = r1 % self.ne1
+            let r2 = r1 / self.ne1
+            let i2 = r2 % self.ne2
+            let i3 = r2 / self.ne2
+            let si = u64(i0 % self.s_ne0) * self.s_s0
+                + u64(i1 % self.s_ne1) * self.s_s1
+                + u64(i2 % self.s_ne2) * self.s_s2
+                + u64(i3 % self.s_ne3) * self.s_s3
+            let di = u64(i0) * self.d_s0 + u64(i1) * self.d_s1 + u64(i2) * self.d_s2 + u64(i3) * self.d_s3
+            self.dst[di] = self.src[si]
+        }
+    }
+
+    // 4D/strided GetRows for f32 (handles 3D probs_3d + non-contiguous selected_experts view!).
+    // Grid: [ceil(ne0 / 256), r_ne0, r_ne1 * r_ne2].
+    get_rows_f32_4d: {
+        workgroup_size: 256
+        src: shader.buffer(f32)
+        rows: shader.buffer(i32)
+        dst: shader.buffer_rw(f32)
+        ne0: shader.uniform(u32)
+        r_ne1: shader.uniform(u32)
+        s_ne2: shader.uniform(u32)
+        s_ne3: shader.uniform(u32)
+        s_s1: shader.uniform(u64)
+        s_s2: shader.uniform(u64)
+        s_s3: shader.uniform(u64)
+        r_s0: shader.uniform(u64)
+        r_s1: shader.uniform(u64)
+        r_s2: shader.uniform(u64)
+        d_s1: shader.uniform(u64)
+        d_s2: shader.uniform(u64)
+        d_s3: shader.uniform(u64)
+        main: fn() {
+            let i0 = group_id().x * 256u + local_id().x
+            if i0 >= self.ne0 {
+                return
+            }
+            let i1 = group_id().y
+            let z = group_id().z
+            let i2 = z % self.r_ne1
+            let i3 = z / self.r_ne1
+            let row = u32(self.rows[u64(i1) * self.r_s0 + u64(i2) * self.r_s1 + u64(i3) * self.r_s2])
+            let si = u64(row) * self.s_s1
+                + u64(i2 % self.s_ne2) * self.s_s2
+                + u64(i3 % self.s_ne3) * self.s_s3
+                + u64(i0)
+            let di = u64(i1) * self.d_s1 + u64(i2) * self.d_s2 + u64(i3) * self.d_s3 + u64(i0)
+            self.dst[di] = self.src[si]
+        }
+    }
+
+    // Strided 4D GLU (handles non-contiguous gate/up views of merged gate_up_exps!).
+    // Grid: [ceil(ne0 / 256), ne1, ne2 * ne3].
+    glu_strided_f32: {
+        workgroup_size: 256
+        a: shader.buffer(f32)
+        b: shader.buffer(f32)
+        dst: shader.buffer_rw(f32)
+        op: shader.uniform(u32)
+        ne0: shader.uniform(u32)
+        ne2: shader.uniform(u32)
+        a_s0: shader.uniform(u64)
+        a_s1: shader.uniform(u64)
+        a_s2: shader.uniform(u64)
+        a_s3: shader.uniform(u64)
+        b_s0: shader.uniform(u64)
+        b_s1: shader.uniform(u64)
+        b_s2: shader.uniform(u64)
+        b_s3: shader.uniform(u64)
+        d_s0: shader.uniform(u64)
+        d_s1: shader.uniform(u64)
+        d_s2: shader.uniform(u64)
+        d_s3: shader.uniform(u64)
+        main: fn() {
+            let i0 = group_id().x * 256u + local_id().x
+            if i0 >= self.ne0 {
+                return
+            }
+            let i1 = group_id().y
+            let z = group_id().z
+            let i2 = z % self.ne2
+            let i3 = z / self.ne2
+            let ai = u64(i0) * self.a_s0 + u64(i1) * self.a_s1 + u64(i2) * self.a_s2 + u64(i3) * self.a_s3
+            let bi = u64(i0) * self.b_s0 + u64(i1) * self.b_s1 + u64(i2) * self.b_s2 + u64(i3) * self.b_s3
+            let di = u64(i0) * self.d_s0 + u64(i1) * self.d_s1 + u64(i2) * self.d_s2 + u64(i3) * self.d_s3
+            let x = self.a[ai]
+            var act = x / (1.0 + exp(-x))
+            if self.op == 0u {
+                act = max(x, 0.0)
+            } else if self.op == 1u {
+                act = 0.5 * x * (1.0 + tanh(0.7978845608 * (x + 0.044715 * x * x * x)))
+            } else if self.op == 4u {
+                act = 0.5 * x * (1.0 + erf(x * 0.7071067811865476))
+            } else if self.op == 5u {
+                act = x / (1.0 + exp(-1.702 * x))
+            }
+            self.dst[di] = act * self.b[bi]
+        }
+    }
+
+    // 2D FP8 E4M3FN mat-vec (for dense Op::MulMat decode m = 1..8).
+    // Grid: [ceil(n / 4), m, 1], workgroup_size: 32 x 4.
+    mmv_f8e4m3: {
+        workgroup_size: 32
+        workgroup_size_y: 4
+        min_blocks_per_sm: 1
+        w8: shader.buffer(u8)
+        w32: shader.buffer(u32)
+        x: shader.buffer(f32)
+        dst: shader.buffer_rw(f32)
+        k: shader.uniform(u32)
+        n: shader.uniform(u32)
+        aligned4: shader.uniform(u32)
+        w_row: shader.uniform(u64)
+        x_col: shader.uniform(u64)
+        d_col: shader.uniform(u64)
+        main: fn() {
+            let lane = local_id().x
+            let row = group_id().x * 4u + local_id().y
+            let col = group_id().y
+            if row >= self.n {
+                return
+            }
+            let wb = u64(row) * self.w_row
+            let xb = u64(col) * self.x_col
+            var acc = 0.0
+            var i = lane * 4u
+            if self.aligned4 != 0u {
+                while i + 3u < self.k {
+                    let w = self.w32[(wb + u64(i)) >> u64(2)]
+                    let lo = unpack_f8e4m3x2(w)
+                    let hi = unpack_f8e4m3x2(w >> 16)
+                    acc = fma(lo.x, self.x[xb + u64(i)], acc)
+                    acc = fma(lo.y, self.x[xb + u64(i + 1u)], acc)
+                    acc = fma(hi.x, self.x[xb + u64(i + 2u)], acc)
+                    acc = fma(hi.y, self.x[xb + u64(i + 3u)], acc)
+                    i += 128u
+                }
+            } else {
+                while i + 3u < self.k {
+                    let w0 = unpack_f8e4m3x2(u32(self.w8[wb + u64(i)])).x
+                    let w1 = unpack_f8e4m3x2(u32(self.w8[wb + u64(i + 1u)])).x
+                    let w2 = unpack_f8e4m3x2(u32(self.w8[wb + u64(i + 2u)])).x
+                    let w3 = unpack_f8e4m3x2(u32(self.w8[wb + u64(i + 3u)])).x
+                    acc = fma(w0, self.x[xb + u64(i)], acc)
+                    acc = fma(w1, self.x[xb + u64(i + 1u)], acc)
+                    acc = fma(w2, self.x[xb + u64(i + 2u)], acc)
+                    acc = fma(w3, self.x[xb + u64(i + 3u)], acc)
+                    i += 128u
+                }
+            }
+            var t = (self.k & 4294967292u) + lane
+            while t < self.k {
+                let wv = unpack_f8e4m3x2(u32(self.w8[wb + u64(t)])).x
+                acc = fma(wv, self.x[xb + u64(t)], acc)
+                t += 32u
+            }
+            acc = subgroup_add(acc)
+            if lane == 0u {
+                self.dst[u64(col) * self.d_col + u64(row)] = acc
+            }
+        }
+    }
+
+    // ---- 6. Indexed-expert decode MMVQ exports (m = 1..8) ------------------------
+    mul_mat_id_mmvq_q4k: MulMatIdMmvqQuant{format: 0 blk_units: 36 ypb: 8 qk_shift: 8 vdr: 2 qv: 16 qv_shift: 4}
+    mul_mat_id_mmvq_q5k: MulMatIdMmvqQuant{format: 1 blk_units: 44 ypb: 8 qk_shift: 8 vdr: 2 qv: 16 qv_shift: 4}
+    mul_mat_id_mmvq_q6k: MulMatIdMmvqQuant{format: 2 blk_units: 105 ypb: 8 qk_shift: 8 vdr: 2 qv: 16 qv_shift: 4}
+    mul_mat_id_mmvq_q80: MulMatIdMmvqQuant{format: 3 blk_units: 17 ypb: 1 qk_shift: 5 vdr: 2 qv: 4 qv_shift: 2}
+    mul_mat_id_mmvq_q3k: MulMatIdMmvqQuant{format: 4 blk_units: 55 ypb: 8 qk_shift: 8 vdr: 2 qv: 8 qv_shift: 3}
+    mul_mat_id_mmvq_iq4xs: MulMatIdMmvqQuant{format: 5 blk_units: 34 ypb: 8 qk_shift: 8 vdr: 4 qv: 8 qv_shift: 3}
+    mul_mat_id_mmvq_iq4nl: MulMatIdMmvqQuant{format: 6 blk_units: 9 ypb: 1 qk_shift: 5 vdr: 2 qv: 2 qv_shift: 1}
+    mul_mat_id_mmvq_iq3s: MulMatIdMmvqQuant{format: 7 blk_units: 55 ypb: 8 qk_shift: 8 vdr: 1 qv: 8 qv_shift: 3}
+    mul_mat_id_mmvq_iq3xxs: MulMatIdMmvqQuant{format: 8 blk_units: 49 ypb: 8 qk_shift: 8 vdr: 1 qv: 32 qv_shift: 5}
+    mul_mat_id_mmvq_iq2s: MulMatIdMmvqQuant{format: 9 blk_units: 41 ypb: 8 qk_shift: 8 vdr: 1 qv: 32 qv_shift: 5}
+    mul_mat_id_mmvq_iq2xs: MulMatIdMmvqQuant{format: 10 blk_units: 37 ypb: 8 qk_shift: 8 vdr: 1 qv: 32 qv_shift: 5}
+    mul_mat_id_mmvq_mxfp4: MulMatIdMmvqQuant{format: 11 blk_units: 17 ypb: 1 qk_shift: 5 vdr: 1 qv: 4 qv_shift: 2}
+    mul_mat_id_mmvq_q2k: MulMatIdMmvqQuant{format: 12 blk_units: 42 ypb: 8 qk_shift: 8 vdr: 1 qv: 32 qv_shift: 5}
+    mul_mat_id_mmvq_iq2xxs: MulMatIdMmvqQuant{format: 13 blk_units: 33 ypb: 8 qk_shift: 8 vdr: 1 qv: 32 qv_shift: 5}
+
+    mul_mat_id_mmvq_f8e4m3: MulMatIdMmvqDense{dtype: 0}
+    mul_mat_id_mmvq_bf16: MulMatIdMmvqDense{dtype: 1}
+    mul_mat_id_mmvq_f16: MulMatIdMmvqDense{dtype: 2}
+    mul_mat_id_mmvq_f32: MulMatIdMmvqDense{dtype: 3}
+
+    // ---- 7. Persistent grouped MoE GEMM exports (m = 8, 16, 128+) ----------------
+    moe_grouped_gemm_q4k: MoeGroupedGemmQuant{format: 0 blk_units: 36 ypb: 8 qk_shift: 8 vdr: 2 qv: 16 qv_shift: 4}
+    moe_grouped_gemm_q5k: MoeGroupedGemmQuant{format: 1 blk_units: 44 ypb: 8 qk_shift: 8 vdr: 2 qv: 16 qv_shift: 4}
+    moe_grouped_gemm_q6k: MoeGroupedGemmQuant{format: 2 blk_units: 105 ypb: 8 qk_shift: 8 vdr: 2 qv: 16 qv_shift: 4}
+    moe_grouped_gemm_q80: MoeGroupedGemmQuant{format: 3 blk_units: 17 ypb: 1 qk_shift: 5 vdr: 2 qv: 4 qv_shift: 2}
+    moe_grouped_gemm_q3k: MoeGroupedGemmQuant{format: 4 blk_units: 55 ypb: 8 qk_shift: 8 vdr: 2 qv: 8 qv_shift: 3}
+    moe_grouped_gemm_iq4xs: MoeGroupedGemmQuant{format: 5 blk_units: 34 ypb: 8 qk_shift: 8 vdr: 4 qv: 8 qv_shift: 3}
+    moe_grouped_gemm_iq4nl: MoeGroupedGemmQuant{format: 6 blk_units: 9 ypb: 1 qk_shift: 5 vdr: 2 qv: 2 qv_shift: 1}
+    moe_grouped_gemm_iq3s: MoeGroupedGemmQuant{format: 7 blk_units: 55 ypb: 8 qk_shift: 8 vdr: 1 qv: 8 qv_shift: 3}
+    moe_grouped_gemm_iq3xxs: MoeGroupedGemmQuant{format: 8 blk_units: 49 ypb: 8 qk_shift: 8 vdr: 1 qv: 32 qv_shift: 5}
+    moe_grouped_gemm_iq2s: MoeGroupedGemmQuant{format: 9 blk_units: 41 ypb: 8 qk_shift: 8 vdr: 1 qv: 32 qv_shift: 5}
+    moe_grouped_gemm_iq2xs: MoeGroupedGemmQuant{format: 10 blk_units: 37 ypb: 8 qk_shift: 8 vdr: 1 qv: 32 qv_shift: 5}
+    moe_grouped_gemm_mxfp4: MoeGroupedGemmQuant{format: 11 blk_units: 17 ypb: 1 qk_shift: 5 vdr: 1 qv: 4 qv_shift: 2}
+    moe_grouped_gemm_q2k: MoeGroupedGemmQuant{format: 12 blk_units: 42 ypb: 8 qk_shift: 8 vdr: 1 qv: 32 qv_shift: 5}
+    moe_grouped_gemm_iq2xxs: MoeGroupedGemmQuant{format: 13 blk_units: 33 ypb: 8 qk_shift: 8 vdr: 1 qv: 32 qv_shift: 5}
+
+    moe_grouped_gemm_f8e4m3: MoeGroupedGemmDense{dtype: 0}
+    moe_grouped_gemm_mma_f8e4m3: MoeGroupedGemmFp8{}
+    moe_grouped_gemm_bf16: MoeGroupedGemmDense{dtype: 1}
+    moe_grouped_gemm_f16: MoeGroupedGemmDense{dtype: 2}
+    moe_grouped_gemm_f32: MoeGroupedGemmDense{dtype: 3}
+}

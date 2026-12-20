@@ -21,6 +21,7 @@
 //! closed at runtime.
 
 use crate::Context;
+pub use crate::session::KvCacheType;
 
 use crate::error::Result;
 use crate::runtime::{
@@ -32,6 +33,9 @@ use crate::weights::LoadedGgufWeights;
 #[cfg(all(any(target_os = "linux", target_os = "windows"), makepad_llama_cuda_kernels))]
 #[path = "real.rs"]
 mod imp;
+
+#[cfg(all(any(target_os = "linux", target_os = "windows"), makepad_llama_cuda_kernels))]
+pub(crate) mod nemochonk;
 
 #[cfg(not(all(any(target_os = "linux", target_os = "windows"), makepad_llama_cuda_kernels)))]
 #[path = "stub.rs"]

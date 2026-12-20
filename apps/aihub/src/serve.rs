@@ -59,7 +59,7 @@ impl Plan {
     /// Whether the hub `self` describes serves the same as `other` (all but the compute mode
     /// and which Claude switches are on: both are sent to the running hub, no restart).
     fn same_service(&self, other: &Plan) -> bool {
-        let shape = |p: &Plan| (p.offered.contains(&Backend::Local), p.offered.iter().any(|b| b.is_claude()));
+        let shape = |p: &Plan| (p.offered.contains(&Backend::Local), p.offered.contains(&Backend::CodexLan), p.offered.iter().any(|b| b.is_claude()));
         (shape(self), &self.host, self.port, &self.cache_dir, &self.node_model, self.programs) == (shape(other), &other.host, other.port, &other.cache_dir, &other.node_model, other.programs)
     }
 
@@ -604,7 +604,7 @@ pub fn node_registry(cache_dir: &std::path::Path) -> Vec<makepad_ai_hub::registr
     let path = cache_dir.join("registry.json");
     let registry = if path.is_file() { Registry::load_file(&path) } else { Registry::embedded() };
     match registry {
-        Ok(r) => r.models.into_iter().filter(|spec| spec.backend != makepad_ai_hub::claude_cli::BACKEND).collect(),
+        Ok(r) => r.models.into_iter().filter(|spec| !makepad_ai_hub::chat_wire::is_fleet_cli(&spec.backend)).collect(),
         Err(e) => {
             eprintln!("aihub: the node's registry: {e}");
             Vec::new()
@@ -650,6 +650,13 @@ fn start(plan: &Plan, local: Vec<ModelSpec>) -> Result<(ServiceHandle, Vec<Backe
     for backend in &plan.offered {
         match backend {
             Backend::ClaudeLan | Backend::ClaudeIntake => {}
+            Backend::CodexLan => match makepad_ai_hub::codex_hub::enable(bind) {
+                Ok(spec) => {
+                    models.push(spec);
+                    serving.push(Backend::CodexLan);
+                }
+                Err(reason) => notes.push((Backend::CodexLan, reason)),
+            },
             Backend::Local => {
                 let local = if plan.node_model.is_some() { node_registry(&plan.cache_dir) } else { local.clone() };
                 if local.is_empty() {

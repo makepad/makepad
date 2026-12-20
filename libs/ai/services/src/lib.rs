@@ -2,6 +2,7 @@
 //!
 //! - [`wire`] — the manifest, the tools, the calls and their results, and
 //!   the JSON envelope a hosted transport carries them in.
+//! - [`contract`] — the context snapshot and risk rules every app keeps.
 //! - [`port`] — what an app opens to expose its service: hosted by the
 //!   window manager, or in-process to a chat panel the app embeds.
 //! - `engine` (feature `engine`) — what a host runs: the registry of
@@ -17,6 +18,7 @@
 #[cfg(all(feature = "platform", not(any(target_arch = "wasm32", target_os = "android"))))]
 pub mod app_service;
 pub mod card;
+pub mod contract;
 #[cfg(feature = "platform")]
 pub mod engine;
 pub mod mcp;
@@ -37,6 +39,7 @@ pub use state::{
     Attachment, Target, ToolEntry, ToolStatus,
 };
 pub use card::{Card, CardValues, Field};
+pub use contract::{validate_app_contract, AppContextSnapshot};
 pub use wire::{
     api_name, AppLine, AppRequest, CallOrigin, CardLayout, FieldLabel, canonical_name, split_name, Disposition, EndpointId, HostedDown, HostedUp,
     InstanceMeta, Message, Risk, ServiceCall, ServiceContext, ServiceDown, ServiceManifest,

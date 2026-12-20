@@ -242,7 +242,7 @@ impl RigWorker {
                             let _ = message.events.send(WorkerEvent::Done(Ok(Vec::new())));
                         }
                         WorkerCommand::Generate { input, seed } => {
-                            let cancelled = || message.cancel.is_cancelled();
+                            let cancelled = || message.cancel.yield_if_preempted().is_err();
                             let mut on_progress = |stage: &str, fraction: f64| {
                                 if message.cancel.is_cancelled() {
                                     return Err(DiffusionError::Cancelled);

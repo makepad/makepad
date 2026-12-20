@@ -183,7 +183,7 @@ impl ContentBackend for MatteBackend {
                 })?;
                 let (mut rgba, width, height) =
                     crate::trellis_backend::decode_png_rgba8(&params.input_bytes)?;
-                let cancelled = || cancel.is_cancelled();
+                let cancelled = || cancel.yield_if_preempted().is_err();
                 let mut infer_progress = |stage: &str, fraction: f64| {
                     if cancelled() {
                         return Err(DiffusionError::Cancelled);
@@ -225,7 +225,7 @@ impl ContentBackend for MatteBackend {
         frame: LiveFrameIn<'_>,
         cancel: &CancelToken,
     ) -> Result<LiveFrameOut, AssetAiError> {
-        cancel.check()?;
+        cancel.yield_if_preempted()?;
         let init = frame.init.ok_or_else(|| {
             AssetAiError::Params("matte live step requires an input frame".to_string())
         })?;
@@ -255,7 +255,7 @@ impl ContentBackend for MatteBackend {
                 } else {
                     BIREFNET_INPUT_SIZE
                 };
-                let cancelled = || cancel.is_cancelled();
+                let cancelled = || cancel.yield_if_preempted().is_err();
                 model.matte_at_size(input, input_size, Some(&cancelled), None)
                     .map_err(diffusion_err)?
                     .alpha_u8()

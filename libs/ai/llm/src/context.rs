@@ -5,23 +5,123 @@ use crate::core::{ggml_pad, InitParams, ScaleMode, TriType, GGML_MEM_ALIGN, GGML
 use crate::mmap::MappedRegion;
 use crate::op::{GluOp, Op, Prec, UnaryOp};
 use crate::tensor::{
-    ggml_type_size_for_type, BufferUsage, Tensor, TensorDesc, TensorId, TensorLayout, TensorType,
+    ggml_row_size_for_type, ggml_type_size_for_type, BufferUsage, Tensor, TensorDesc, TensorId,
+    TensorLayout, TensorType,
 };
+
+/// Load-time memory placement for a weight tensor.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum TensorPlacement {
+    /// Uploaded to / mapped for GPU execution (default for all models).
+    #[default]
+    DeviceResident,
+    /// Kept strictly in host read-only mmap memory (zero GPU upload).
+    HostMmap,
+    /// Neither uploaded to GPU nor mapped for execution on this node.
+    Skip,
+}
+
+/// One read-only memory-mapped backing region attached to a [`Context`].
+///
+/// `DeviceResident` regions occupy contiguous ranges `[logical_base .. logical_base + len)`
+/// below `Context::ro_split()`. `HostMmap` regions carry `logical_base = None` and stay
+/// outside the device-visible address space so GPU backends never allocate or upload them.
+#[derive(Clone, Debug)]
+pub struct RoRegion {
+    pub region: Arc<MappedRegion>,
+    pub placement: TensorPlacement,
+    pub logical_base: Option<usize>,
+    pub shard_index: Option<u16>,
+}
+
+impl RoRegion {
+    pub fn device(region: Arc<MappedRegion>, logical_base: usize, shard_index: Option<u16>) -> Self {
+        Self {
+            region,
+            placement: TensorPlacement::DeviceResident,
+            logical_base: Some(logical_base),
+            shard_index,
+        }
+    }
+
+    pub fn host_mmap(region: Arc<MappedRegion>, shard_index: Option<u16>) -> Self {
+        Self {
+            region,
+            placement: TensorPlacement::HostMmap,
+            logical_base: None,
+            shard_index,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.region.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.region.is_empty()
+    }
+
+    pub fn logical_end(&self) -> Option<usize> {
+        self.logical_base
+            .and_then(|base| base.checked_add(self.region.len()))
+    }
+}
+
+/// Descriptor for a tensor kept exclusively in a host-only `RoRegion`
+/// (`TensorPlacement::HostMmap`), outside the GPU logical address space.
+#[derive(Clone, Debug)]
+pub struct HostMmapTensor {
+    pub name: String,
+    pub ty: TensorType,
+    pub ne: [i64; 4],
+    pub n_dims: usize,
+    pub row_bytes: usize,
+    pub n_rows: usize,
+    pub size_bytes: usize,
+    pub ro_region_index: usize,
+    pub region_offset: usize,
+}
+
+impl HostMmapTensor {
+    pub fn n_cols(&self) -> usize {
+        usize::try_from(self.ne[0]).unwrap_or(0)
+    }
+}
+
+// Contiguous rows consist of complete GGML blocks. Decode a whole run with
+// one dispatch, including IQ3_XXS, IQ2_S and IQ2_XS via the loader codebooks.
+fn dequantize_weights(ty: TensorType, bytes: &[u8], out: &mut [f32]) -> Result<(), String> {
+    let ggml_ty = ty.ggml_type();
+    if makepad_ai_loader::quant::get_rows_ggml_bytes_cpu_into(
+        bytes, ggml_ty, out.len(), 1, &[0], out,
+    )
+    .is_some()
+        || makepad_ai_loader::quant_iq::dequantize_row_iq(ggml_ty, bytes, out.len(), out)
+    {
+        return Ok(());
+    }
+    Err(format!("cannot dequantize {} weights", ty.name()))
+}
 
 #[derive(Clone, Debug)]
 pub struct Context {
     mem_size: usize,
     mem_buffer: Vec<u8>,
-    /// Optional read-only region backing logical offsets [0, ro_split()).
-    /// When present, `mem_buffer` backs [ro_split(), mem_size) instead of
-    /// the whole space, and new tensors allocate past ro_split(). Shared
-    /// via Arc so cloning a context never remaps the file.
-    ro_region: Option<Arc<MappedRegion>>,
+    /// Read-only memory-mapped regions attached to this context.
+    /// `DeviceResident` regions back logical offsets `[0, ro_split())` in order;
+    /// `HostMmap` regions stay outside the device logical space (`logical_base = None`).
+    /// Shared via Arc so cloning a context never remaps any file.
+    ro_regions: Vec<RoRegion>,
+    /// Total length of all `DeviceResident` read-only regions (0 when none).
+    /// `mem_buffer` backs `[ro_split, mem_size)` and new device tensors allocate past `ro_split`.
+    ro_split: usize,
     no_alloc: bool,
     next_data_offset: usize,
     max_tensor_size: usize,
     tensors: Vec<Tensor>,
     name_to_tensor: HashMap<String, TensorId>,
+    host_tensors: Vec<HostMmapTensor>,
+    name_to_host_tensor: HashMap<String, usize>,
 }
 
 impl Context {
@@ -37,12 +137,15 @@ impl Context {
         Self {
             mem_size,
             mem_buffer,
-            ro_region: None,
+            ro_regions: Vec::new(),
+            ro_split: 0,
             no_alloc: params.no_alloc,
             next_data_offset: 0,
             max_tensor_size: 0,
             tensors: Vec::new(),
             name_to_tensor: HashMap::new(),
+            host_tensors: Vec::new(),
+            name_to_host_tensor: HashMap::new(),
         }
     }
 
@@ -57,13 +160,59 @@ impl Context {
         Self {
             mem_size: ro_len + dirty_size,
             mem_buffer: vec![0; dirty_size],
-            ro_region: Some(ro_region),
+            ro_regions: vec![RoRegion::device(ro_region, 0, Some(0))],
+            ro_split: ro_len,
             no_alloc: false,
             next_data_offset: ro_len,
             max_tensor_size: 0,
             tensors: Vec::new(),
             name_to_tensor: HashMap::new(),
+            host_tensors: Vec::new(),
+            name_to_host_tensor: HashMap::new(),
         }
+    }
+
+    /// Multi-region context supporting multiple `DeviceResident` shard mappings
+    /// and/or `HostMmap` regions. `DeviceResident` regions are assigned contiguous
+    /// logical offsets `[0, ro_split())` in the order supplied; `HostMmap` regions
+    /// keep `logical_base = None` and do not contribute to `ro_split()` or `mem_size()`.
+    pub fn new_with_ro_regions(
+        mut ro_regions: Vec<RoRegion>,
+        dirty_size: usize,
+    ) -> Result<Self, String> {
+        let mut ro_split = 0usize;
+        for region in &mut ro_regions {
+            match region.placement {
+                TensorPlacement::DeviceResident => {
+                    region.logical_base = Some(ro_split);
+                    ro_split = ro_split
+                        .checked_add(region.region.len())
+                        .ok_or_else(|| "read-only regions total length overflow".to_string())?;
+                }
+                TensorPlacement::HostMmap => {
+                    region.logical_base = None;
+                }
+                TensorPlacement::Skip => {
+                    return Err("cannot attach a Skip region to Context".to_string());
+                }
+            }
+        }
+        let mem_size = ro_split
+            .checked_add(dirty_size)
+            .ok_or_else(|| "context memory size overflow".to_string())?;
+        Ok(Self {
+            mem_size,
+            mem_buffer: vec![0; dirty_size],
+            ro_regions,
+            ro_split,
+            no_alloc: false,
+            next_data_offset: ro_split,
+            max_tensor_size: 0,
+            tensors: Vec::new(),
+            name_to_tensor: HashMap::new(),
+            host_tensors: Vec::new(),
+            name_to_host_tensor: HashMap::new(),
+        })
     }
 
     pub fn reset(&mut self) {
@@ -71,17 +220,327 @@ impl Context {
         self.max_tensor_size = 0;
         self.tensors.clear();
         self.name_to_tensor.clear();
+        self.host_tensors.clear();
+        self.name_to_host_tensor.clear();
     }
 
-    /// Length of the read-only region (0 for single-arena contexts).
-    /// Logical offsets below this are weight bytes and must never be
-    /// written.
+    /// Length of the device-visible read-only region space (0 for single-arena
+    /// or host-mmap-only contexts). Logical offsets below this are weight bytes
+    /// and must never be written.
     pub fn ro_split(&self) -> usize {
-        self.ro_region.as_ref().map(|region| region.len()).unwrap_or(0)
+        self.ro_split
     }
 
+    /// Single device-resident read-only mapping when exactly one is attached
+    /// (preserves backward compatibility with single-buffer GPU backends).
     pub fn ro_region(&self) -> Option<&Arc<MappedRegion>> {
-        self.ro_region.as_ref()
+        let mut device = self.device_ro_regions();
+        let first = device.next()?;
+        if device.next().is_some() {
+            return None;
+        }
+        Some(&first.region)
+    }
+
+    pub fn ro_regions(&self) -> &[RoRegion] {
+        &self.ro_regions
+    }
+
+    pub fn device_ro_regions(&self) -> impl Iterator<Item = &RoRegion> {
+        self.ro_regions
+            .iter()
+            .filter(|region| region.placement == TensorPlacement::DeviceResident)
+    }
+
+    pub fn host_ro_regions(&self) -> impl Iterator<Item = &RoRegion> {
+        self.ro_regions
+            .iter()
+            .filter(|region| region.placement == TensorPlacement::HostMmap)
+    }
+
+    /// Attach a host-only read-only mapping (`TensorPlacement::HostMmap`) without
+    /// growing `ro_split()` or `mem_size()`. Returns its index in `ro_regions()`.
+    pub fn add_host_ro_region(
+        &mut self,
+        region: Arc<MappedRegion>,
+        shard_index: Option<u16>,
+    ) -> usize {
+        let idx = self.ro_regions.len();
+        self.ro_regions.push(RoRegion::host_mmap(region, shard_index));
+        idx
+    }
+
+    /// Register a tensor backed strictly by a `HostMmap` `RoRegion`.
+    /// It is excluded from `tensors()`, `ro_split()`, and `mem_size()` so no GPU
+    /// backend uploads or allocates device memory for it.
+    pub fn register_host_mmap_tensor(
+        &mut self,
+        name: impl Into<String>,
+        ty: TensorType,
+        n_dims: usize,
+        ne: &[i64],
+        ro_region_index: usize,
+        region_offset: usize,
+    ) -> Result<usize, String> {
+        if n_dims == 0 || n_dims > 4 {
+            return Err(format!("invalid host tensor rank {}", n_dims));
+        }
+        if ne.len() != n_dims {
+            return Err(format!("rank {} but got {} extents", n_dims, ne.len()));
+        }
+        let region = self
+            .ro_regions
+            .get(ro_region_index)
+            .ok_or_else(|| format!("invalid ro_region_index {}", ro_region_index))?;
+        if region.placement != TensorPlacement::HostMmap {
+            return Err(format!(
+                "ro_region {} has placement {:?}, expected HostMmap",
+                ro_region_index, region.placement
+            ));
+        }
+
+        let mut padded_ne = [1_i64; 4];
+        for (i, &extent) in ne.iter().enumerate() {
+            if extent <= 0 {
+                return Err(format!("invalid host tensor extent {} at dim {}", extent, i));
+            }
+            padded_ne[i] = extent;
+        }
+        let row_bytes = ggml_row_size_for_type(ty, padded_ne[0])?;
+        let n_rows = padded_ne[1..]
+            .iter()
+            .try_fold(1usize, |acc, &d| {
+                usize::try_from(d)
+                    .ok()
+                    .and_then(|v| acc.checked_mul(v))
+            })
+            .ok_or_else(|| "host tensor row count overflow".to_string())?;
+        let size_bytes = row_bytes
+            .checked_mul(n_rows)
+            .ok_or_else(|| "host tensor byte length overflow".to_string())?;
+        let end = region_offset
+            .checked_add(size_bytes)
+            .ok_or_else(|| "host tensor byte range overflow".to_string())?;
+        if end > region.len() {
+            return Err(format!(
+                "host tensor range [{}..{}) exceeds mapped region length {}",
+                region_offset,
+                end,
+                region.len()
+            ));
+        }
+
+        let name = name.into();
+        let idx = self.host_tensors.len();
+        self.name_to_host_tensor.insert(name.clone(), idx);
+        self.host_tensors.push(HostMmapTensor {
+            name,
+            ty,
+            ne: padded_ne,
+            n_dims,
+            row_bytes,
+            n_rows,
+            size_bytes,
+            ro_region_index,
+            region_offset,
+        });
+        Ok(idx)
+    }
+
+    pub fn host_tensors(&self) -> &[HostMmapTensor] {
+        &self.host_tensors
+    }
+
+    pub fn get_host_tensor(&self, name: &str) -> Option<&HostMmapTensor> {
+        self.name_to_host_tensor
+            .get(name)
+            .and_then(|&idx| self.host_tensors.get(idx))
+    }
+
+    pub fn host_mmap_total_bytes(&self) -> usize {
+        self.host_tensors
+            .iter()
+            .map(|tensor| tensor.size_bytes)
+            .sum()
+    }
+
+    pub fn tensor_placement(&self, name: &str) -> TensorPlacement {
+        if self.name_to_tensor.contains_key(name) {
+            TensorPlacement::DeviceResident
+        } else if self.name_to_host_tensor.contains_key(name) {
+            TensorPlacement::HostMmap
+        } else {
+            TensorPlacement::Skip
+        }
+    }
+
+    /// Whole raw byte slice of a registered `HostMmap` tensor (zero copy).
+    pub fn host_tensor_bytes(&self, name: &str) -> Result<&[u8], String> {
+        let tensor = self
+            .get_host_tensor(name)
+            .ok_or_else(|| format!("missing host-mmap tensor '{}'", name))?;
+        let region = self
+            .ro_regions
+            .get(tensor.ro_region_index)
+            .ok_or_else(|| format!("invalid ro_region_index {} for '{}'", tensor.ro_region_index, name))?;
+        let end = tensor
+            .region_offset
+            .checked_add(tensor.size_bytes)
+            .ok_or_else(|| format!("host tensor '{}' range overflow", name))?;
+        region.region.as_slice().get(tensor.region_offset..end).ok_or_else(|| {
+            format!(
+                "host tensor '{}' range [{}..{}) is out of mapped region bounds",
+                name, tensor.region_offset, end
+            )
+        })
+    }
+
+    /// Zero-copy raw byte slice for one row of a registered `HostMmap` tensor.
+    pub fn host_tensor_row_bytes(&self, name: &str, row: usize) -> Result<&[u8], String> {
+        let tensor = self
+            .get_host_tensor(name)
+            .ok_or_else(|| format!("missing host-mmap tensor '{}'", name))?;
+        if row >= tensor.n_rows {
+            return Err(format!(
+                "host tensor '{}' row index {} out of bounds (n_rows={})",
+                name, row, tensor.n_rows
+            ));
+        }
+        let bytes = self.host_tensor_bytes(name)?;
+        let start = row * tensor.row_bytes;
+        Ok(&bytes[start..start + tensor.row_bytes])
+    }
+
+    /// Gather raw quantized/unquantized rows from a `HostMmap` tensor into `dst`.
+    pub fn gather_host_rows_raw(
+        &self,
+        name: &str,
+        row_indices: &[usize],
+        dst: &mut [u8],
+    ) -> Result<(), String> {
+        let tensor = self
+            .get_host_tensor(name)
+            .ok_or_else(|| format!("missing host-mmap tensor '{}'", name))?;
+        let expected = row_indices
+            .len()
+            .checked_mul(tensor.row_bytes)
+            .ok_or_else(|| format!("host tensor '{}' raw gather size overflow", name))?;
+        if dst.len() != expected {
+            return Err(format!(
+                "host tensor '{}' raw gather length mismatch: got {} expected {}",
+                name,
+                dst.len(),
+                expected
+            ));
+        }
+        if row_indices.is_empty() {
+            return Ok(());
+        }
+        let bytes = self.host_tensor_bytes(name)?;
+        let row_bytes = tensor.row_bytes;
+        for (i, &row) in row_indices.iter().enumerate() {
+            if row >= tensor.n_rows {
+                return Err(format!(
+                    "host tensor '{}' row index {} out of bounds (n_rows={})",
+                    name, row, tensor.n_rows
+                ));
+            }
+            let src_start = row * row_bytes;
+            let dst_start = i * row_bytes;
+            dst[dst_start..dst_start + row_bytes]
+                .copy_from_slice(&bytes[src_start..src_start + row_bytes]);
+        }
+        Ok(())
+    }
+
+    /// Gather and dequantize selected rows of a `HostMmap` tensor into caller-provided `f32` storage.
+    pub fn gather_host_rows_f32_into(
+        &self,
+        name: &str,
+        row_indices: &[usize],
+        out: &mut [f32],
+    ) -> Result<(), String> {
+        let tensor = self
+            .get_host_tensor(name)
+            .ok_or_else(|| format!("missing host-mmap tensor '{}'", name))?;
+        let n_cols = tensor.n_cols();
+        let expected = row_indices
+            .len()
+            .checked_mul(n_cols)
+            .ok_or_else(|| format!("host tensor '{}' gather length overflow", name))?;
+        if out.len() != expected {
+            return Err(format!(
+                "host tensor '{}' gather length mismatch: got {} expected {}",
+                name,
+                out.len(),
+                expected
+            ));
+        }
+        if row_indices.is_empty() {
+            return Ok(());
+        }
+        let bytes = self.host_tensor_bytes(name)?;
+        let row_bytes = tensor.row_bytes;
+        for (i, &row) in row_indices.iter().enumerate() {
+            if row >= tensor.n_rows {
+                return Err(format!(
+                    "host tensor '{}' row index {} out of bounds (n_rows={})",
+                    name, row, tensor.n_rows
+                ));
+            }
+            let row_start = row * row_bytes;
+            let row_src = &bytes[row_start..row_start + row_bytes];
+            let row_dst = &mut out[i * n_cols..(i + 1) * n_cols];
+            dequantize_weights(tensor.ty, row_src, row_dst)
+                .map_err(|err| format!("host tensor '{name}': {err}"))?;
+        }
+        Ok(())
+    }
+
+    /// Gather and dequantize selected rows of a `HostMmap` tensor into a new `Vec<f32>`.
+    pub fn gather_host_rows_f32(
+        &self,
+        name: &str,
+        row_indices: &[usize],
+    ) -> Result<Vec<f32>, String> {
+        let tensor = self
+            .get_host_tensor(name)
+            .ok_or_else(|| format!("missing host-mmap tensor '{}'", name))?;
+        let total = row_indices
+            .len()
+            .checked_mul(tensor.n_cols())
+            .ok_or_else(|| format!("host tensor '{}' gather length overflow", name))?;
+        let mut out = vec![0.0_f32; total];
+        self.gather_host_rows_f32_into(name, row_indices, &mut out)?;
+        Ok(out)
+    }
+
+    /// Return the largest contiguous read-only slice starting at `offset < ro_split()`
+    /// up to `max_len` bytes without crossing a shard `RoRegion` boundary.
+    pub fn ro_chunk_at(&self, offset: usize, max_len: usize) -> Result<&[u8], String> {
+        if offset >= self.ro_split {
+            return Err(format!(
+                "offset {} is outside device read-only space (ro_split={})",
+                offset, self.ro_split
+            ));
+        }
+        let region = self
+            .device_ro_region_for_offset(offset)
+            .ok_or_else(|| format!("no device read-only region covers offset {}", offset))?;
+        let base = region.logical_base.expect("device ro region has logical_base");
+        let local_start = offset - base;
+        let available = region.len() - local_start;
+        let chunk_len = max_len.min(available);
+        Ok(&region.region.as_slice()[local_start..local_start + chunk_len])
+    }
+
+    fn device_ro_region_for_offset(&self, offset: usize) -> Option<&RoRegion> {
+        self.device_ro_regions().find(|region| {
+            let Some(base) = region.logical_base else {
+                return false;
+            };
+            offset >= base && offset < base.saturating_add(region.len())
+        })
     }
 
     pub fn used_mem(&self) -> usize {
@@ -219,6 +678,23 @@ impl Context {
                 self.ro_split()
             ));
         }
+        if tensor.nbytes() > 0 {
+            let region = self.device_ro_region_for_offset(offset).ok_or_else(|| {
+                format!(
+                    "explicit tensor offset {} does not fall in any device read-only region",
+                    offset
+                )
+            })?;
+            let region_end = region.logical_end().ok_or_else(|| {
+                "device read-only region end overflow".to_string()
+            })?;
+            if end > region_end {
+                return Err(format!(
+                    "explicit tensor range [{}..{}) straddles read-only region boundary {}",
+                    offset, end, region_end
+                ));
+            }
+        }
         tensor.data_offset = Some(offset);
         self.push_tensor(tensor, false)
     }
@@ -352,19 +828,30 @@ impl Context {
         Ok(())
     }
 
-    /// Drops the process's pages of the read-only mapping in `[offset,
-    /// offset + len)` (a backend that copied them to device memory); reads
-    /// fault them back from the file. No-op above `ro_split()`.
+    /// Drops the process's pages of the device-resident read-only mapping in
+    /// `[offset, offset + len)` (a backend that copied them to device memory);
+    /// reads fault them back from the file. No-op above `ro_split()` and never
+    /// touches `HostMmap` regions.
     pub fn release_ro_pages(&self, offset: usize, len: usize) {
-        if let Some(region) = &self.ro_region {
-            if offset < self.ro_split() {
-                region.release(offset, len.min(self.ro_split() - offset));
+        if len == 0 || offset >= self.ro_split {
+            return;
+        }
+        let end = offset.saturating_add(len).min(self.ro_split);
+        for region in self.device_ro_regions() {
+            let Some(base) = region.logical_base else {
+                continue;
+            };
+            let region_end = base.saturating_add(region.len());
+            let lo = offset.max(base);
+            let hi = end.min(region_end);
+            if lo < hi {
+                region.region.release(lo - base, hi - lo);
             }
         }
     }
 
     /// Bytes at a logical offset, served from whichever region holds it
-    /// (read-only mapping below ro_split, owned arena above).
+    /// (device-resident read-only mapping below ro_split, owned arena above).
     pub fn data_at(&self, offset: usize, len: usize) -> Result<&[u8], String> {
         let end = offset
             .checked_add(len)
@@ -377,13 +864,32 @@ impl Context {
                     offset, end, ro_split
                 ));
             }
-            let region = self.ro_region.as_ref().expect("ro_split > 0 implies region");
-            return region.as_slice().get(offset..end).ok_or_else(|| {
-                format!(
-                    "data range [{}..{}) is out of read-only region bounds",
-                    offset, end
-                )
-            });
+            let region = self
+                .device_ro_region_for_offset(offset)
+                .ok_or_else(|| {
+                    format!(
+                        "data range [{}..{}) does not map to a device read-only region",
+                        offset, end
+                    )
+                })?;
+            let base = region.logical_base.expect("device ro region has logical_base");
+            let region_end = base + region.len();
+            if end > region_end {
+                return Err(format!(
+                    "data range [{}..{}) straddles read-only region boundary {}",
+                    offset, end, region_end
+                ));
+            }
+            return region
+                .region
+                .as_slice()
+                .get(offset - base..end - base)
+                .ok_or_else(|| {
+                    format!(
+                        "data range [{}..{}) is out of read-only region bounds",
+                        offset, end
+                    )
+                });
         }
         self.mem_buffer
             .get(offset - ro_split..end - ro_split)
@@ -418,6 +924,30 @@ impl Context {
         let nbytes = tensor.nbytes();
         self.data_at(offset, nbytes)
             .map_err(|err| format!("tensor {}: {}", id, err))
+    }
+
+    /// Decode flattened rows of a contiguous resident tensor. For stacked
+    /// expert weights this lets the CPU oracle read only selected experts.
+    pub fn tensor_rows_f32(
+        &self,
+        id: TensorId,
+        rows: std::ops::Range<usize>,
+    ) -> Result<Vec<f32>, String> {
+        let tensor = self.tensor(id).ok_or_else(|| format!("invalid tensor id {id}"))?;
+        if !tensor.is_contiguous() || rows.start > rows.end || rows.end > tensor.nrows() as usize {
+            return Err(format!("invalid contiguous row range {rows:?} for tensor {id}"));
+        }
+        let ty = tensor.desc.ty;
+        let row_bytes = ggml_row_size_for_type(ty, tensor.ne[0])?;
+        let bytes = self.tensor_data(id)?
+            .get(rows.start * row_bytes..rows.end * row_bytes)
+            .ok_or_else(|| format!("tensor {id} row data out of bounds"))?;
+        let len = rows.len().checked_mul(tensor.ne[0] as usize)
+            .ok_or_else(|| format!("tensor {id} row length overflow"))?;
+        let mut out = vec![0.0; len];
+        dequantize_weights(ty, bytes, &mut out)
+            .map_err(|err| format!("tensor {id}: {err}"))?;
+        Ok(out)
     }
 
     pub fn tensor_data_mut(&mut self, id: TensorId) -> Result<&mut [u8], String> {

@@ -227,18 +227,89 @@ pub fn device_reset() -> Result<(), CudaError> {
     unsafe { check(cudaDeviceReset()) }
 }
 
-pub fn create_non_blocking_stream() -> Result<cudaStream_t, CudaError> {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CudaStreamPriority {
+    Realtime,
+    Interactive,
+    Background,
+}
+
+impl CudaStreamPriority {
+    /// CUDA calls the numerically smaller (more urgent) endpoint "greatest".
+    pub fn in_range(self, least: c_int, greatest: c_int) -> c_int {
+        match self {
+            Self::Realtime => greatest,
+            Self::Interactive => ((least as i64 + greatest as i64) / 2) as c_int,
+            Self::Background => least,
+        }
+    }
+}
+
+static UI_ACTIVE: std::sync::OnceLock<fn() -> bool> = std::sync::OnceLock::new();
+
+thread_local! {
+    static WORKER_PRIORITY: std::cell::Cell<Option<CudaStreamPriority>> = const { std::cell::Cell::new(None) };
+    // Dense workers own their streams and handles. Track the requested tier
+    // even on devices where several tiers collapse onto one driver priority.
+    static BACKGROUND_STREAMS: std::cell::RefCell<std::collections::HashSet<cudaStream_t>> = Default::default();
+    static BLAS_STREAMS: std::cell::RefCell<std::collections::HashMap<cublasHandle_t, cudaStream_t>> = Default::default();
+}
+
+pub fn install_gpu_pacing(ui_active: fn() -> bool) {
+    let _ = UI_ACTIVE.set(ui_active);
+}
+
+pub fn set_worker_priority(tier: CudaStreamPriority) {
+    WORKER_PRIORITY.set(Some(tier));
+}
+
+#[cfg(makepad_ai_cuda_kernels)]
+pub(crate) fn worker_priority(default: CudaStreamPriority) -> Option<CudaStreamPriority> {
+    UI_ACTIVE.get()?;
+    Some(WORKER_PRIORITY.get().unwrap_or(default))
+}
+
+fn pace_group(stream: cudaStream_t) {
+    #[cfg(makepad_ai_cuda_kernels)]
+    if UI_ACTIVE.get().is_some_and(|active| active())
+        && BACKGROUND_STREAMS.with_borrow(|streams| streams.contains(&stream)) {
+        crate::driver_rt::yield_background(stream);
+    }
+    #[cfg(not(makepad_ai_cuda_kernels))]
+    let _ = stream;
+}
+
+fn pace_gemm(handle: cublasHandle_t) {
+    if UI_ACTIVE.get().is_some() {
+        if let Some(stream) = BLAS_STREAMS.with_borrow(|streams| streams.get(&handle).copied()) {
+            pace_group(stream);
+        }
+    }
+}
+
+pub fn create_priority_stream(tier: CudaStreamPriority) -> Result<cudaStream_t, CudaError> {
     let mut stream = ptr::null_mut();
-    unsafe {
-        check(cudaStreamCreateWithFlags(
-            &mut stream,
-            CUDA_STREAM_NON_BLOCKING,
-        ))?;
+    // SAFETY: stream is writable and the caller receives the new owning handle.
+    unsafe { check(cudaStreamCreateForPriority(&mut stream, CUDA_STREAM_NON_BLOCKING, tier))?; }
+    if tier == CudaStreamPriority::Background {
+        BACKGROUND_STREAMS.with_borrow_mut(|streams| streams.insert(stream));
     }
     Ok(stream)
 }
 
+pub fn create_non_blocking_stream() -> Result<cudaStream_t, CudaError> {
+    #[cfg(makepad_ai_cuda_kernels)]
+    if let Some(tier) = worker_priority(CudaStreamPriority::Background) {
+        return create_priority_stream(tier);
+    }
+    let mut stream = ptr::null_mut();
+    unsafe { check(cudaStreamCreateWithFlags(&mut stream, CUDA_STREAM_NON_BLOCKING))?; }
+    Ok(stream)
+}
+
 pub fn destroy_stream(stream: cudaStream_t) -> Result<(), CudaError> {
+    // The owning backend can itself be in a thread-local destructor.
+    let _ = BACKGROUND_STREAMS.try_with(|streams| streams.borrow_mut().remove(&stream));
     unsafe { check(cudaStreamDestroy(stream)) }
 }
 
@@ -270,11 +341,16 @@ pub fn cublas_create() -> Result<cublasHandle_t, CublasError> {
 }
 
 pub fn cublas_destroy(handle: cublasHandle_t) -> Result<(), CublasError> {
+    let _ = BLAS_STREAMS.try_with(|streams| streams.borrow_mut().remove(&handle));
     unsafe { check_cublas(cublasDestroy_v2(handle)) }
 }
 
 pub fn cublas_set_stream(handle: cublasHandle_t, stream: cudaStream_t) -> Result<(), CublasError> {
-    unsafe { check_cublas(cublasSetStream_v2(handle, stream)) }
+    unsafe { check_cublas(cublasSetStream_v2(handle, stream))?; }
+    if UI_ACTIVE.get().is_some() {
+        BLAS_STREAMS.with_borrow_mut(|streams| streams.insert(handle, stream));
+    }
+    Ok(())
 }
 
 pub fn cublas_set_workspace(
@@ -467,7 +543,9 @@ pub unsafe fn cublas_lt_matmul(
             workspace_size_in_bytes,
             stream,
         ))
-    }
+    }?;
+    pace_group(stream);
+    Ok(())
 }
 
 /// Match PyTorch's cuBLASLt heuristic alignment calculation: report the
@@ -504,7 +582,9 @@ pub fn cublas_sgemm(
         check_cublas(cublasSgemm_v2(
             handle, transa, transb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc,
         ))
-    }
+    }?;
+    pace_gemm(handle);
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -559,7 +639,9 @@ pub unsafe fn cublas_gemm_strided_batched_ex(
             compute_type,
             algo,
         ))
-    }
+    }?;
+    pace_gemm(handle);
+    Ok(())
 }
 
 /// Direct `cublasGemmEx` entry point used when a framework's observable
@@ -609,7 +691,9 @@ pub unsafe fn cublas_gemm_ex(
             compute_type,
             algo,
         ))
-    }
+    }?;
+    pace_gemm(handle);
+    Ok(())
 }
 
 /// cublasGemmEx with caller-typed scalars (COMPUTE_16F requires half alpha/beta).
@@ -628,7 +712,9 @@ pub unsafe fn cublas_gemm_ex_raw(
     unsafe { check_cublas(cublasGemmEx(
         handle, transa, transb, m, n, k, alpha, a, atype, lda, b, btype, ldb,
         beta, c, ctype, ldc, compute_type, algo,
-    )) }
+    )) }?;
+    pace_gemm(handle);
+    Ok(())
 }
 
 /// cublasGemmStridedBatchedEx with caller-typed alpha/beta scalars: compute
@@ -687,7 +773,9 @@ pub unsafe fn cublas_gemm_strided_batched_ex_raw(
             compute_type,
             algo,
         ))
-    }
+    }?;
+    pace_gemm(handle);
+    Ok(())
 }
 
 pub fn device_synchronize() -> Result<(), CudaError> {
@@ -728,7 +816,10 @@ pub fn event_destroy(event: cudaEvent_t) -> Result<(), CudaError> {
 }
 
 pub fn event_record(event: cudaEvent_t, stream: cudaStream_t) -> Result<(), CudaError> {
-    unsafe { check(cudaEventRecord(event, stream)) }
+    unsafe { check(cudaEventRecord(event, stream))?; }
+    // The weight streaming ring records this fence after its last group reader.
+    pace_group(stream);
+    Ok(())
 }
 
 /// Make `stream` wait for `event` (cross-stream ordering, no host sync).
@@ -817,7 +908,9 @@ pub struct CudaGraphExec {
 
 impl CudaGraphExec {
     pub fn launch(&self, stream: cudaStream_t) -> Result<(), CudaError> {
-        unsafe { check(cudaGraphLaunch(self.inner, stream)) }
+        unsafe { check(cudaGraphLaunch(self.inner, stream))?; }
+        pace_group(stream);
+        Ok(())
     }
 }
 
@@ -830,6 +923,34 @@ impl Drop for CudaGraphExec {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn priority_mapping_orders_realtime_above_background() {
+        use CudaStreamPriority::*;
+        let priorities = |least, greatest| [Realtime, Interactive, Background]
+            .map(|tier| tier.in_range(least, greatest));
+        assert_eq!(priorities(0, -4), [-4, -2, 0]);
+        assert_eq!(priorities(0, -1), [-1, 0, 0]);
+        assert_eq!(priorities(3, 3), [3; 3]);
+        assert_eq!(priorities(i32::MAX, i32::MIN), [i32::MIN, 0, i32::MAX]);
+        #[cfg(not(makepad_ai_cuda_kernels))]
+        assert_eq!(create_priority_stream(Realtime).unwrap_err().code(), 100);
+    }
+
+    #[cfg(makepad_ai_cuda_kernels)]
+    #[test]
+    fn only_background_streams_take_the_group_yield() {
+        use CudaStreamPriority::*;
+        for tier in [Realtime, Interactive, Background] {
+            let stream = create_priority_stream(tier).unwrap();
+            let background = BACKGROUND_STREAMS.with_borrow(|streams| streams.contains(&stream));
+            assert_eq!(background, tier == Background);
+            if background { crate::driver_rt::yield_background(stream); }
+            synchronize_stream(stream).unwrap();
+            destroy_stream(stream).unwrap();
+            assert!(!BACKGROUND_STREAMS.with_borrow(|streams| streams.contains(&stream)));
+        }
+    }
 
     #[test]
     fn cublas_lt_abi_records_match_cuda_header() {

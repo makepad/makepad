@@ -15,10 +15,11 @@ use crate::protocol::{
     ForceAlignRequestJson, ForceWindowJson, TranscriptJson, TranscriptSegmentJson, FORCE_ALIGN_WINDOWS_INPUT, STT_MODE_FORCE_ALIGN,
     STT_MODE_WORDS,
 };
+use crate::speech::remote::{StreamFinal, StreamPartial, StreamReply, StreamRequest, FRAME_SAMPLES, STT_STREAM};
+use crate::speech::stt_worker::{language_code, whisper_params, StreamBuffer};
+use crate::speech::{SttConfig, STT_SAMPLE_RATE as WHISPER_SAMPLE_RATE};
 use makepad_micro_serde::DeJson;
 use makepad_micro_serde::SerJson;
-
-const WHISPER_SAMPLE_RATE: u32 = 16_000;
 
 /// One utterance handed to the engine: 16 kHz mono PCM plus the language.
 pub struct TranscribeJob<'a> {
@@ -54,6 +55,85 @@ impl WhisperBackend {
     #[cfg(feature = "stt")]
     pub fn new_whisper(model_id: &str) -> Self {
         Self { model_id: model_id.to_string(), recognizer: Recognizer::Whisper(whisper_engine::WhisperEngine::new()) }
+    }
+}
+
+/// State of one `stt_stream` utterance. Drain all queued PCM into this
+/// buffer before scheduling a decode, so a busy recognizer skips ahead.
+pub struct SttStream {
+    config: SttConfig,
+    buffer: StreamBuffer,
+}
+
+impl SttStream {
+    pub fn from_request(json: &str) -> Result<Self, AssetAiError> {
+        let request = StreamRequest::deserialize_json_lenient(json)
+            .map_err(|e| AssetAiError::Params(format!("bad STT stream request: {e:?}")))?;
+        if request.mode != STT_STREAM {
+            return Err(AssetAiError::Params("expected stt_stream mode".into()));
+        }
+        let mut config = SttConfig::os_voice_control();
+        if let Some(language) = request.language {
+            config.language = language;
+        }
+        config.prompt = request.prompt.unwrap_or_default();
+        config.partial_results = request.partial_results.unwrap_or(config.partial_results);
+        config.partial_interval_ms = request.partial_interval_ms.unwrap_or(config.partial_interval_ms);
+        config.single_segment = request.single_segment.unwrap_or(config.single_segment);
+        config.max_tokens = request.max_tokens.unwrap_or(config.max_tokens);
+        if let Some(threshold) = request.silence_threshold {
+            if !(0.0..=1.0).contains(&threshold) {
+                return Err(AssetAiError::Params("invalid STT silence threshold".into()));
+            }
+            config.silence_threshold = Some(threshold);
+        }
+        Ok(Self { buffer: StreamBuffer::new(config.partial_interval_ms), config })
+    }
+
+    /// Whether [`ContentBackend::stt_stream`] has a decode to run now.
+    pub fn due(&self, end: bool) -> bool {
+        end || self.config.partial_results && self.buffer.partial_due()
+    }
+
+    /// Refuse a binary message that is not one frame of the wire.
+    pub(crate) fn check_pcm16(bytes: &[u8]) -> Result<(), AssetAiError> {
+        if bytes.is_empty() || bytes.len() % 2 != 0 || bytes.len() > FRAME_SAMPLES * 2 {
+            return Err(AssetAiError::Params("expected up to 40 ms of mono PCM16 at 16 kHz".into()));
+        }
+        Ok(())
+    }
+
+    /// One 40 ms frame, or the remaining samples before the end marker.
+    pub fn push_pcm16(&mut self, bytes: &[u8]) -> Result<(), AssetAiError> {
+        Self::check_pcm16(bytes)?;
+        let mut pcm = [0.0; FRAME_SAMPLES];
+        for (sample, pair) in pcm.iter_mut().zip(bytes.chunks_exact(2)) {
+            *sample = i16::from_le_bytes([pair[0], pair[1]]) as f32 / 32768.0;
+        }
+        self.buffer.push(&pcm[..bytes.len() / 2]);
+        Ok(())
+    }
+}
+
+impl WhisperBackend {
+    fn recognize(
+        &mut self, samples: &[f32], config: &SttConfig, cancel: &CancelToken,
+    ) -> Result<TranscriptJson, AssetAiError> {
+        cancel.check()?;
+        let params = whisper_params(config);
+        let segments = match &mut self.recognizer {
+            Recognizer::Stub(recognize) => recognize(&TranscribeJob {
+                samples_16k: samples, language: params.language, prompt: params.prompt,
+            })?,
+            Recognizer::Whisper(engine) => engine.transcribe(samples, params, cancel)?,
+        };
+        cancel.check()?;
+        let text = segments.iter().map(|s| s.text.trim()).filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" ");
+        let language = match &self.recognizer {
+            Recognizer::Stub(_) => None,
+            Recognizer::Whisper(engine) => engine.detected_language(),
+        };
+        Ok(TranscriptJson { text, segments, language })
     }
 }
 
@@ -111,6 +191,39 @@ impl ContentBackend for WhisperBackend {
         Ok(())
     }
 
+    /// Run one due partial or the final on the speech worker. Hold GPU
+    /// priority only while decoding, never while waiting for microphone data.
+    fn stt_stream(
+        &mut self, stream: &mut SttStream, end: bool, cancel: &CancelToken, gate: &crate::gpu_qos::PreemptGate,
+    ) -> Result<Option<String>, AssetAiError> {
+        cancel.check()?;
+        if !stream.due(end) {
+            return Ok(None);
+        }
+        let started = std::time::Instant::now();
+        let all;
+        let samples = if end {
+            all = stream.buffer.take();
+            all.as_slice()
+        } else {
+            stream.buffer.partial_window()
+        };
+        let answer = {
+            let _voice = gate.acquire_realtime();
+            self.recognize(samples, &stream.config, cancel)?
+        };
+        let reply = if end {
+            let lang = answer.language.unwrap_or_else(|| language_code(&stream.config.language));
+            let ms = started.elapsed().as_millis() as u64;
+            StreamReply { result: Some(StreamFinal { text: answer.text, lang, ms }), ..Default::default() }
+        } else {
+            let (confirmed, tentative) = stream.buffer.stabilize(&answer.text);
+            let partial = StreamPartial { confirmed: confirmed.to_string(), tentative: tentative.to_string() };
+            StreamReply { partial: Some(partial), ..Default::default() }
+        };
+        Ok(Some(reply.serialize_json()))
+    }
+
     fn generate(
         &mut self,
         params: &GenerateParams,
@@ -120,36 +233,13 @@ impl ContentBackend for WhisperBackend {
         progress("decode", 0.05);
         let samples = decode_input(params)?;
         cancel.check()?;
-        let language = if params.language.trim().is_empty() {
-            "en".to_string()
-        } else {
-            // Whisper wants the bare code; a BCP-47 tag loses its region.
-            params.language.split(['-', '_']).next().unwrap_or("en").to_ascii_lowercase()
-        };
         let mode = SttMode::of(&params.request_domain)?;
         if mode != SttMode::Transcript {
-            return self.align(mode, params, &samples, &language, progress, cancel);
+            return self.align(mode, params, &samples, &language_code(&params.language), progress, cancel);
         }
-        let job = TranscribeJob { samples_16k: &samples, language, prompt: params.prompt.clone() };
+        let config = SttConfig { language: params.language.clone(), prompt: params.prompt.clone(), ..Default::default() };
         progress("transcribe", 0.1);
-        let segments = match &mut self.recognizer {
-            Recognizer::Stub(recognize) => recognize(&job)?,
-            #[cfg(feature = "stt")]
-            Recognizer::Whisper(engine) => engine.transcribe(&job, cancel)?,
-        };
-        cancel.check()?;
-        let text = segments
-            .iter()
-            .map(|s| s.text.trim())
-            .filter(|t| !t.is_empty())
-            .collect::<Vec<_>>()
-            .join(" ");
-        let language = match &self.recognizer {
-            Recognizer::Stub(_) => None,
-            #[cfg(feature = "stt")]
-            Recognizer::Whisper(engine) => engine.detected_language(),
-        };
-        let json = TranscriptJson { text, segments, language }.serialize_json();
+        let json = self.recognize(&samples, &config, cancel)?.serialize_json();
         progress("done", 1.0);
         Ok(vec![ArtifactData { content_type: "application/json", ext: "json", bytes: json.into_bytes() }])
     }
@@ -272,7 +362,8 @@ impl WhisperBackend {
 
 #[cfg(feature = "stt")]
 mod whisper_engine {
-    use super::{TranscribeJob, TranscriptSegmentJson, WordTiming};
+    use super::{TranscriptSegmentJson, WordTiming};
+    use crate::speech::stt_worker::{transcription_ctx, with_audio_ctx};
     use crate::backend::{BackendCtx, CancelToken};
     use crate::error::AssetAiError;
     use makepad_ai_speech::whisper::{WhisperModel, WhisperParams, WhisperState};
@@ -371,8 +462,7 @@ mod whisper_engine {
             params.suppress_blank = true;
             params.max_tokens = 0;
             params.abort = Some(abort(cancel));
-            Ok(state
-                .transcribe_aligned(model, samples_16k, &params)
+            Ok(with_audio_ctx(1500, || state.transcribe_aligned(model, samples_16k, &params))
                 .into_iter()
                 .map(|segment| AlignedSegment {
                     start_ms: segment.start_ms,
@@ -390,24 +480,17 @@ mod whisper_engine {
                 .loaded
                 .as_mut()
                 .ok_or_else(|| AssetAiError::Backend("whisper used before ensure_loaded".into()))?;
-            Ok(state.force_align(model, samples_16k, tokens, language).map(|words| words.into_iter().map(timing).collect()))
+            Ok(with_audio_ctx(1500, || state.force_align(model, samples_16k, tokens, language)).map(|words| words.into_iter().map(timing).collect()))
         }
 
-        pub fn transcribe(&mut self, job: &TranscribeJob, cancel: &CancelToken) -> Result<Vec<TranscriptSegmentJson>, AssetAiError> {
+        pub fn transcribe(&mut self, samples: &[f32], mut params: WhisperParams, cancel: &CancelToken) -> Result<Vec<TranscriptSegmentJson>, AssetAiError> {
             let (model, state) = self
                 .loaded
                 .as_mut()
                 .ok_or_else(|| AssetAiError::Backend("whisper used before ensure_loaded".into()))?;
-            let mut params = WhisperParams::default();
-            params.language = job.language.clone();
-            params.prompt = job.prompt.clone();
-            params.no_timestamps = false;
-            params.single_segment = false;
-            params.temperature = 0.0;
-            params.suppress_blank = true;
             params.abort = Some(abort(cancel));
-            Ok(state
-                .transcribe(model, job.samples_16k, &params)
+            let ctx = transcription_ctx(samples.len(), params.single_segment);
+            Ok(with_audio_ctx(ctx, || state.transcribe(model, samples, &params))
                 .into_iter()
                 .map(|s| TranscriptSegmentJson { start_ms: s.start_ms, end_ms: s.end_ms, text: s.text })
                 .collect())
@@ -421,6 +504,148 @@ mod tests {
     use crate::backend::GenerateParams;
     use crate::protocol::GenerateRequestJson;
     use makepad_micro_serde::DeJson;
+
+    use crate::speech::{SttEvent, SttSession};
+    use makepad_network::http_server::{start_http_server, HttpServer, HttpServerRequest, HttpServerResponse, HttpServerThread, WebSocketOut};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    struct SpeechHub {
+        server: HttpServerThread,
+        requests: mpsc::Receiver<HttpServerRequest>,
+    }
+
+    impl SpeechHub {
+        fn start() -> (Self, SttSession) {
+            let (request, requests) = mpsc::channel();
+            let server = start_http_server(HttpServer {
+                listen_address: ([127, 0, 0, 1], 0).into(),
+                request,
+                post_max_size: 1 << 20,
+                post_max_size_overrides: Vec::new(),
+                pre_admit_posts: false,
+                client_ip_resolver: None,
+                trusted_proxy: None,
+                allowed_methods: None,
+            }).unwrap();
+            let session = SttSession::start(SttConfig {
+                hubs: vec![format!("http://{}", server.local_addr())],
+                prompt: "Notes".into(),
+                ..SttConfig::os_voice_control()
+            });
+            let hub = Self { server, requests };
+            hub.answer("/models", r#"{"models":[{"id":"test","domain":"stt","backend":"whisper","available":true,"gated":false,"state":"ready"}]}"#);
+            assert!(matches!(session.recv_timeout(Duration::from_secs(1)), Some(SttEvent::Loading { .. })));
+            assert!(matches!(session.recv_timeout(Duration::from_secs(1)), Some(SttEvent::Ready(_))));
+            (hub, session)
+        }
+
+        fn next(&self) -> HttpServerRequest {
+            self.requests.recv_timeout(Duration::from_secs(1)).expect("speech request")
+        }
+
+        fn answer(&self, path: &str, json: &str) -> String {
+            let (url, tx, body) = match self.next() {
+                HttpServerRequest::Get { headers, response_sender } => (headers.path, response_sender, Vec::new()),
+                HttpServerRequest::Post { headers, response, body } => (headers.path, response, body),
+                _ => panic!("expected HTTP request for {path}"),
+            };
+            assert_eq!(url, path);
+            let header = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", json.len());
+            tx.send(HttpServerResponse::new(header, json.as_bytes().to_vec())).unwrap();
+            String::from_utf8(body).unwrap()
+        }
+    }
+
+    impl Drop for SpeechHub {
+        fn drop(&mut self) {
+            self.server.stop();
+        }
+    }
+
+    #[test]
+    fn streaming_ws_emits_partials_and_final() {
+        let (hub, session) = SpeechHub::start();
+        session.feed(vec![0.25; 123]);
+        hub.answer("/health", r#"{"service":"makepad-asset-ai","version":"0.3.0","models_loaded":[],"realtime":["stt_stream"]}"#);
+        let request = hub.answer("/realtime", r#"{"job_id":"one","ws_path":"/realtime/one"}"#);
+        let mut stream = SttStream::from_request(&request).unwrap();
+        assert!(stream.push_pcm16(&[1]).is_err());
+        assert!(stream.push_pcm16(&[0; 1282]).is_err());
+        let HttpServerRequest::ConnectWebSocket { headers, response_sender, .. } = hub.next() else { panic!("expected upgrade") };
+        assert_eq!(headers.path, "/realtime/one");
+        let gate = std::sync::Arc::new(crate::gpu_qos::PreemptGate::new());
+        let check_gate = gate.clone();
+        let mut backend = WhisperBackend::with_stub("test", Box::new(move |job| {
+            assert!(check_gate.is_preempted());
+            assert_eq!(job.prompt, "Notes");
+            assert_eq!(job.language, "en");
+            assert!(job.samples_16k.iter().all(|&s| s == 0.25));
+            let text = match job.samples_16k.len() {
+                4480 => "Open now",
+                8960 => "Open Notes",
+                8963 => "Open Notes.",
+                count => panic!("unexpected sample count {count}"),
+            };
+            Ok(vec![TranscriptSegmentJson { start_ms: 0, end_ms: 0, text: text.into() }])
+        }));
+        let cancel = CancelToken::new();
+        for (index, (prefix, tail)) in [("", "Open now"), ("Open", " Notes")].into_iter().enumerate() {
+            session.feed(vec![0.25; if index == 0 { 4480 - 123 } else { 4480 }]);
+            for i in 0..7 {
+                let HttpServerRequest::BinaryMessage { data, .. } = hub.next() else { panic!("expected PCM") };
+                assert_eq!(data.len(), 1280);
+                stream.push_pcm16(&data).unwrap();
+                let reply = backend.stt_stream(&mut stream, false, &cancel, &gate).unwrap();
+                assert!(!gate.is_preempted());
+                assert_eq!(reply.is_some(), i == 6);
+                if let Some(json) = reply {
+                    let words = StreamReply::deserialize_json(&json).unwrap().partial.unwrap();
+                    assert_eq!((words.confirmed.as_str(), words.tentative.as_str()), (prefix, tail));
+                    response_sender.send(WebSocketOut::Binary(json.into_bytes())).unwrap();
+                }
+            }
+            assert_eq!(session.recv_timeout(Duration::from_secs(1)), Some(SttEvent::Partial(format!("{prefix}{tail}"))));
+        }
+        session.feed(vec![0.25; 3]);
+        let id = session.end_utterance();
+        let HttpServerRequest::BinaryMessage { data, .. } = hub.next() else { panic!("expected short tail") };
+        assert_eq!(data.len(), 6);
+        stream.push_pcm16(&data).unwrap();
+        let HttpServerRequest::TextMessage { string, .. } = hub.next() else { panic!("expected end") };
+        assert_eq!(string, crate::speech::remote::END_UTTERANCE);
+        let json = backend.stt_stream(&mut stream, true, &cancel, &gate).unwrap().unwrap();
+        assert!(json.contains(r#""final":{"text":"Open Notes.","lang":"en","ms":"#), "{json}");
+        response_sender.send(WebSocketOut::Text(json)).unwrap();
+        response_sender.send(WebSocketOut::Close).unwrap();
+        let Some(SttEvent::Final { utterance, transcript, .. }) = session.recv_timeout(Duration::from_secs(1)) else { panic!("expected final") };
+        assert_eq!(utterance, id);
+        assert_eq!(transcript.text(), "Open Notes.");
+        assert_eq!(transcript.language.as_deref(), Some("en"));
+    }
+
+    #[test]
+    fn missing_stt_stream_falls_back_to_generate() {
+        let (hub, session) = SpeechHub::start();
+        // The first generation has reached the worker. Its samples must
+        // never be joined to the next utterance, even on an older hub.
+        session.feed(vec![0.25; 333]);
+        hub.answer("/health", r#"{"service":"makepad-asset-ai","version":"0.3.0","models_loaded":[],"realtime":["audio_stream"]}"#);
+        session.cancel();
+        session.feed(vec![0.5; 640]);
+        let id = session.end_utterance();
+        let body = hub.answer("/generate", r#"{"job_id":"one"}"#);
+        let request = GenerateRequestJson::deserialize_json(&body).unwrap();
+        let params = GenerateParams::from_request(&request).unwrap();
+        assert_eq!(decode_input(&params).unwrap().len(), 640);
+        assert_eq!(params.prompt, "Notes");
+        hub.answer("/job/one", r#"{"job_id":"one","state":"done","artifacts":[{"id":"text","url":"/artifact/text","content_type":"application/json"}]}"#);
+        hub.answer("/artifact/text", r#"{"text":"Notes","segments":[{"start_ms":0,"end_ms":40,"text":"Notes"}]}"#);
+        hub.answer("/job/one/discard", "{}");
+        let Some(SttEvent::Final { utterance, transcript, .. }) = session.recv_timeout(Duration::from_secs(1)) else { panic!("expected fallback") };
+        assert_eq!(utterance, id);
+        assert_eq!(transcript.text(), "Notes");
+    }
 
     fn params_with_wav(samples: &[f32], rate: u32, language: &str) -> GenerateParams {
         let wav = crate::wav::encode_wav_pcm16_mono(samples, rate);

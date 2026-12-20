@@ -55,6 +55,12 @@ impl Discovery {
     pub fn nodes(&self) -> Vec<DiscoveredNode> {
         Vec::new()
     }
+
+    pub fn node_urls(&self, _node_id: u64) -> Vec<String> {
+        Vec::new()
+    }
+
+    pub fn promote_url(&self, _node_id: u64, _url: &str) {}
 }
 
 pub fn start_listener() -> Discovery {
@@ -99,6 +105,16 @@ impl Beacon {
 }
 
 pub fn start_fleet_beacon(_node_id: u64, _tls_port: u16, _fleet: String, _node_key: String) -> Option<Beacon> {
+    None
+}
+
+pub fn start_fleet_beacon_bound(
+    _bind: Option<std::net::Ipv4Addr>,
+    _node_id: u64,
+    _tls_port: u16,
+    _fleet: String,
+    _node_key: String,
+) -> Option<Beacon> {
     None
 }
 

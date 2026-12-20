@@ -84,7 +84,12 @@ pub fn sanitize_public_error(message: &str) -> String {
     }
 }
 
-/// The three chat providers. Deliberately no `Auto` variant: provider
+/// A cloud CLI offered by a fleet hub. Automatic local-model selection skips these.
+pub fn is_fleet_cli(backend: &str) -> bool {
+    matches!(backend, crate::claude_cli::BACKEND | crate::codex_hub::MODEL_ID)
+}
+
+/// The chat providers. Deliberately no `Auto` variant: provider
 /// choice is user/state-explicit, and unavailability is surfaced, never
 /// routed around.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -96,6 +101,8 @@ pub enum ProviderKind {
     /// [`ProviderKind::FleetQwen`], but the model runs at Anthropic, so it
     /// is [`Locality::Cloud`].
     FleetClaude,
+    /// Codex on a fleet hub, with textual calls executed by the requesting app.
+    FleetCodex,
     /// OpenAI Responses API (`gpt-5.6` by default).
     OpenAi,
     /// xAI Grok Responses API (`grok-4.5` by default).
@@ -136,9 +143,10 @@ impl Locality {
 impl ProviderKind {
     /// Every kind the broker can be asked for, in the order the providers
     /// route lists them.
-    pub const ALL: [ProviderKind; 8] = [
+    pub const ALL: [ProviderKind; 9] = [
         ProviderKind::FleetQwen,
         ProviderKind::FleetClaude,
+        ProviderKind::FleetCodex,
         ProviderKind::OpenAi,
         ProviderKind::Grok,
         ProviderKind::ClaudeCli,
@@ -151,6 +159,7 @@ impl ProviderKind {
         match self {
             ProviderKind::FleetQwen => "fleet-qwen",
             ProviderKind::FleetClaude => "fleet-claude",
+            ProviderKind::FleetCodex => "fleet-codex",
             ProviderKind::OpenAi => "openai",
             ProviderKind::Grok => "grok",
             ProviderKind::ClaudeCli => "claude-cli",
@@ -164,6 +173,7 @@ impl ProviderKind {
         match s {
             "fleet-qwen" => Some(ProviderKind::FleetQwen),
             "fleet-claude" => Some(ProviderKind::FleetClaude),
+            "fleet-codex" => Some(ProviderKind::FleetCodex),
             "openai" => Some(ProviderKind::OpenAi),
             "grok" => Some(ProviderKind::Grok),
             "claude-cli" => Some(ProviderKind::ClaudeCli),

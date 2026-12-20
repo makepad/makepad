@@ -6,8 +6,9 @@
 
 use crate::hub_control::{compute_label, CatalogueModel, ComputeMode, Get, HubCommand, HubSnapshot, KvPrecision, LicenceGate, ModelInfo, ModelKind, ModelState};
 use crate::hub_glow::GlowTracker;
-use makepad_shell_kit::ui::{cut_top, contains, rect, HAlign, Ico, ShellDraw};
-use makepad_shell_kit::{alpha, darker, CtrlState, ShellTokens};
+use crate::style::{self, Button, CARD_GAP, INSET};
+use makepad_shell_kit::ui::{contains, cut_top, inset, rect, HAlign, Ico, ShellDraw};
+use makepad_shell_kit::{alpha, ShellTokens};
 use makepad_widgets::*;
 use std::time::Instant;
 
@@ -40,6 +41,7 @@ pub struct HubPanel {
     glow_clock: Option<Instant>,
     /// The frame loop that runs only while something glows.
     glow_frame: NextFrame,
+    reduced_motion: bool,
     hot: Option<HubHit>,
     hits: Vec<(HubHit, Rect)>,
     /// The licence or delete question open under a model row.
@@ -65,8 +67,81 @@ impl Confirm {
     }
 }
 
+const HEADER: f64 = 36.0;
+const NOTE: f64 = 20.0;
+const MODEL: f64 = 52.0;
+const CONFIRM: f64 = 42.0;
+const DISCLOSURE: f64 = 34.0;
+const CONTEXT: f64 = 40.0;
+const ACTIVITY: f64 = 24.0;
+
+/// One layout for the visible cards, their contents and the dropdown fit.
+struct Cards<'a> {
+    rows: Vec<Row<'a>>,
+    chat: Option<&'a ModelInfo>,
+    narrow: bool,
+    compute: f64,
+    catalogue: f64,
+    activity: f64,
+}
+
+impl<'a> Cards<'a> {
+    fn layout(panel: &HubPanel, hub: &'a HubSnapshot, width: f64) -> Self {
+        let rows = model_rows(hub);
+        let narrow = width - 2.0 * INSET < 372.0;
+        let chat = hub.models.iter().find(|m| hub.available && Some(&m.id) == hub.chat_model.as_ref());
+        let mut compute = 0.0;
+        if hub.available && (hub.admission.is_some() || chat.is_some() || hub.policy.is_some() || hub.gpu_total_mb > 0) {
+            compute = HEADER + 8.0;
+            if hub.gpu_total_mb > 0 { compute += 16.0; }
+            if hub.policy.is_some() { compute += NOTE; }
+            if let Some(a) = &hub.admission {
+                compute += 36.0 + 26.0;
+                if a.mode == ComputeMode::AiFirst { compute += NOTE; }
+            }
+            if chat.is_some() { compute += if narrow { 2.0 * CONTEXT } else { CONTEXT }; }
+        }
+        let row_h = if narrow { MODEL + 32.0 } else { MODEL };
+        let mut catalogue = HEADER + 6.0 + rows.len() as f64 * row_h;
+        if rows.is_empty() || !hub.available { catalogue += NOTE; }
+        if panel.confirm.as_ref().is_some_and(|c| rows.iter().any(|r| r.id == c.id())) {
+            catalogue += if narrow { CONFIRM + 24.0 } else { CONFIRM };
+        }
+        if let Some(c) = &hub.catalogue {
+            if c.note.is_some() { catalogue += NOTE; }
+            if !c.elsewhere.is_empty() {
+                catalogue += DISCLOSURE;
+                if panel.elsewhere { catalogue += 16.0 * c.elsewhere.len() as f64; }
+            }
+        }
+        let count = hub.activity.len() + hub.recent.len();
+        let activity = if count == 0 { 0.0 } else { HEADER + 8.0 + count as f64 * ACTIVITY };
+        Self { rows, chat, narrow, compute, catalogue, activity }
+    }
+
+    fn height(&self) -> f64 {
+        let optional = |height| if height > 0.0 { height + CARD_GAP } else { 0.0 };
+        optional(self.compute) + self.catalogue + optional(self.activity)
+    }
+}
+
+/// A centered item in a row at a horizontal offset from its left edge.
+fn slot(row: Rect, x: f64, w: f64, h: f64) -> Rect {
+    rect(row.pos.x + x, row.pos.y + (row.size.y - h) * 0.5, w, h)
+}
+
+fn card(cx: &mut Cx2d, d: &mut ShellDraw, tok: &ShellTokens, r: Rect) -> Rect {
+    style::card(cx, d, tok, r);
+    rect(r.pos.x + INSET, r.pos.y, r.size.x - 2.0 * INSET, r.size.y)
+}
+
 
 impl HubPanel {
+    /// Keep a steady highlight for active inference without a pulse or frame loop.
+    pub fn set_reduced_motion(&mut self, reduced: bool) {
+        self.reduced_motion = reduced;
+    }
+
     /// Seconds on the glow clock (it starts with the first read).
     fn glow_now(&mut self) -> f64 {
         self.glow_clock.get_or_insert_with(Instant::now).elapsed().as_secs_f64()
@@ -115,7 +190,7 @@ impl HubPanel {
                     Act::Unload => Some(HubCommand::Unload(id)),
                     Act::Load => Some(HubCommand::Load(id)),
                     Act::Cancel => Some(HubCommand::CancelDownload(id)),
-                    Act::Download => match &r.cat?.gate {
+                    Act::Download | Act::Retry => match &r.cat?.gate {
                         LicenceGate::Open => Some(HubCommand::Download { id, confirmed: false }),
                         LicenceGate::Confirm(class) => {
                             self.confirm = Some(Confirm::Licence { id, class: class.clone() });
@@ -132,10 +207,17 @@ impl HubPanel {
                 self.confirm = Some(Confirm::Delete { id: r.id.to_string(), bytes: r.cat?.disk_bytes });
                 None
             }
-            HubHit::ConfirmYes => match self.confirm.take()? {
-                Confirm::Licence { id, .. } => Some(HubCommand::Download { id, confirmed: true }),
-                Confirm::Delete { id, .. } => Some(HubCommand::Delete(id)),
-            },
+            HubHit::ConfirmYes => {
+                let confirm = self.confirm.take()?;
+                let rows = model_rows(snap);
+                let row = rows.iter().find(|r| r.id == confirm.id())?;
+                match confirm {
+                    Confirm::Licence { id, class } if matches!(primary(row).1, Act::Download | Act::Retry)
+                        && matches!(&row.cat?.gate, LicenceGate::Confirm(current) if current == &class) => Some(HubCommand::Download { id, confirmed: true }),
+                    Confirm::Delete { id, bytes } if deletable(row, snap) && row.cat?.disk_bytes == bytes => Some(HubCommand::Delete(id)),
+                    _ => None,
+                }
+            }
             HubHit::ConfirmNo => {
                 self.confirm = None;
                 None
@@ -163,333 +245,298 @@ impl HubPanel {
         self.hit_at(p).is_some()
     }
 
-    /// The Models section into `rest`: what the hub serves and, with a catalogue (the AI
-    /// Hub app), every local model this machine can run. Grouped by what they do: a type
-    /// icon, the name, one line on what it does (licence, size), its state, and its
-    /// buttons (Load / Unload, Download / Cancel / Retry, Delete). The chat model's context
-    /// setting sits under it; a licence or delete confirm under its row.
-    fn draw_models(&mut self, cx: &mut Cx2d, d: &mut ShellDraw, tok: &ShellTokens, hub: &HubSnapshot, rest: Rect, now: f64) -> Rect {
-        let tok = *tok;
-        let fg = tok.popups.text;
-        let gib = |mb: u32| mb as f64 / 1024.0;
-        let (head, mut rest) = cut_top(rest, 22.0);
-        d.section_header(cx, rect(head.pos.x, head.pos.y + 4.0, head.size.x, head.size.y - 4.0), &tok, fg, "Models");
-        if let Some(note) = hub.catalogue.as_ref().and_then(|c| c.note.as_ref()) {
-            let (row, r2) = cut_top(rest, 18.0);
-            rest = r2;
-            d.label_elided(cx, row, false, tok.font.caption, darker(fg, 1.2), HAlign::Left, note);
-        }
-        let with_catalogue = hub.catalogue.is_some();
-        let rows = model_rows(hub);
-        const GAP: f64 = 10.0;
-        const ICON: f64 = 18.0;
-        let primary_w = if with_catalogue {
-            ["Download", "Unload", "Loading", "Cancel", "Retry"].iter().map(|l| d.button_width(cx, &tok, false, l, tok.font.body_small)).fold(0.0f64, f64::max)
-        } else {
-            d.button_width(cx, &tok, false, "Unload", tok.font.body_small)
-        };
-        let delete_w = if with_catalogue { d.button_width(cx, &tok, false, "Delete", tok.font.body_small) } else { 0.0 };
-        let state_texts: &[&str] = if with_catalogue {
-            &["downloading", "on disk", "loaded", "loading", "failed", "99.9 GiB", "not downloaded", "999.9 GB"]
-        } else {
-            &["downloading", "on disk", "loaded", "loading", "failed", "99.9 GiB"]
-        };
-        let state_w = state_texts.iter().map(|t| d.measure(cx, false, tok.font.caption, t)).fold(0.0f64, f64::max).ceil();
-        for (i, r) in rows.iter().enumerate() {
-            let (row, r2) = cut_top(rest, 34.0);
-            rest = r2;
-            let (label, act) = primary(r);
-            let disabled = matches!(act, Act::Busy | Act::None);
-            // Columns that never overlap: [icon + name / what it does] takes what is left and
-            // elides; [state / size], [Delete] and [the primary button] have fixed widths.
-            let g = self.glow.row(r.id, now);
-            let k = (0.5 - 0.5 * (now * std::f64::consts::TAU / 1.4).cos()) as f32;
-            let lit = g.strength * if g.working { 0.8 + 0.2 * k } else { 1.0 };
-            if g.strength > 0.0 {
-                d.solid(cx, rect(row.pos.x - 6.0, row.pos.y + 1.0, row.size.x + 12.0, row.size.y - 2.0), vec4(0.30, 0.78, 0.42, 0.95 * lit));
-            }
-            let button = rect(row.pos.x + row.size.x - primary_w, row.pos.y + 4.0, primary_w, row.size.y - 8.0);
-            let lit_now = g.strength;
-            let label_fg = if lit_now > 0.0 { lerp_color(fg, vec4(0.02, 0.14, 0.06, 1.0), lit_now) } else { fg };
-            if act != Act::None {
-                let state = if disabled { CtrlState::Disabled } else if self.hot == Some(HubHit::Model(i)) { CtrlState::Hover } else { CtrlState::Normal };
-                if lit_now > 0.0 {
-                    // On the green the button is a darker pad with dark ink (the themed
-                    // button's own label colour is light).
-                    d.solid(cx, button, vec4(0.02, 0.14, 0.06, 0.14 * lit_now));
-                    d.label(cx, button, true, tok.font.body_small, label_fg, HAlign::Center, label);
-                } else {
-                    d.button(cx, button, &tok, state, None, label, tok.font.body_small, label_fg, true);
-                }
-                if !disabled {
-                    self.hits.push((HubHit::Model(i), button));
-                }
-            }
-            let mut right = button.pos.x;
-            if with_catalogue {
-                let del = rect(button.pos.x - 6.0 - delete_w, row.pos.y + 4.0, delete_w, row.size.y - 8.0);
-                right = del.pos.x;
-                if deletable(r, hub) {
-                    let state = if self.hot == Some(HubHit::Delete(i)) { CtrlState::Hover } else { CtrlState::Normal };
-                    d.button(cx, del, &tok, state, None, "Delete", tok.font.body_small, fg, true);
-                    self.hits.push((HubHit::Delete(i), del));
-                }
-            }
-            let state_col = rect(right - GAP - state_w, row.pos.y, state_w, row.size.y);
-            let loaded = r.served.is_some_and(|m| m.state == ModelState::Loaded);
-            let dim = if loaded { fg } else { darker(fg, 1.4) };
-            // A working model lights up: a calm green row (brightness breathes), dark text on it.
-            let ink = vec4(0.02, 0.14, 0.06, 1.0);
-            let dim = if g.strength > 0.0 { lerp_color(dim, ink, g.strength) } else { dim };
-            let sub = if g.strength > 0.0 { lerp_color(darker(fg, 1.4), ink, g.strength) } else { darker(fg, 1.4) };
-            d.icon(cx, hub_icon(r.kind), rect(row.pos.x, row.pos.y + (row.size.y - ICON) * 0.5, ICON, ICON), dim);
-            let text_x = row.pos.x + ICON + 8.0;
-            let text = rect(text_x, row.pos.y, (state_col.pos.x - GAP - text_x).max(0.0), row.size.y);
-            let (top, bottom) = (rect(text.pos.x, text.pos.y + 2.0, text.size.x, 15.0), rect(text.pos.x, text.pos.y + 17.0, text.size.x, 14.0));
-            d.label_elided(cx, top, false, tok.font.body_small, dim, HAlign::Left, r.served.map_or(r.id, |m| m.name.as_str()));
-            if let Some(live) = &g.live {
-                d.label_elided(cx, bottom, false, tok.font.caption, ink, HAlign::Left, live);
-            } else {
-                d.label_elided(cx, bottom, false, tok.font.caption, sub, HAlign::Left, &sub_line(r, g.used.as_deref()));
-            }
-            let (state, size) = state_text(r, gib);
-            let (stop, sbottom) = (rect(state_col.pos.x, top.pos.y, state_col.size.x, top.size.y), rect(state_col.pos.x, bottom.pos.y, state_col.size.x, bottom.size.y));
-            d.label(cx, stop, false, tok.font.caption, dim, HAlign::Right, &state);
-            if !size.is_empty() {
-                d.label(cx, sbottom, false, tok.font.caption, sub, HAlign::Right, &size);
-            }
-            // A download's progress: a thin bar under the text.
-            if let Some(Get::Downloading { done, total }) = r.cat.filter(|_| r.served.is_none()).map(|c| &c.get) {
-                let f = if *total > 0 { (*done as f64 / *total as f64).clamp(0.0, 1.0) } else { 0.0 };
-                let track = rect(text.pos.x, row.pos.y + row.size.y - 3.0, (right - GAP - text.pos.x).max(0.0), 2.0);
-                d.solid(cx, track, alpha(fg, 0.12));
-                d.solid(cx, rect(track.pos.x, track.pos.y, track.size.x * f, track.size.y), fg);
-            }
-            // The licence or delete confirm of this row.
-            if let Some(c) = self.confirm.as_ref().filter(|c| c.id() == r.id) {
-                let (row, r2) = cut_top(rest, 30.0);
-                rest = r2;
-                let (question, yes) = match c {
-                    Confirm::Licence { class, .. } => (format!("This model's licence is {class}: Download anyway?"), "Download"),
-                    Confirm::Delete { id, bytes } => (format!("Delete {id} and free {}?", gb(*bytes)), "Delete"),
-                };
-                let no = "Cancel";
-                let yes_w = d.button_width(cx, &tok, false, yes, tok.font.body_small);
-                let no_w = d.button_width(cx, &tok, false, no, tok.font.body_small);
-                let no_r = rect(row.pos.x + row.size.x - no_w, row.pos.y + 3.0, no_w, row.size.y - 6.0);
-                let yes_r = rect(no_r.pos.x - 6.0 - yes_w, row.pos.y + 3.0, yes_w, row.size.y - 6.0);
-                for (hit, r, l) in [(HubHit::ConfirmYes, yes_r, yes), (HubHit::ConfirmNo, no_r, no)] {
-                    let state = if self.hot == Some(hit) { CtrlState::Hover } else { CtrlState::Normal };
-                    d.button(cx, r, &tok, state, None, l, tok.font.body_small, fg, true);
-                    self.hits.push((hit, r));
-                }
-                d.label_elided(cx, rect(row.pos.x + 26.0, row.pos.y, (yes_r.pos.x - 8.0 - row.pos.x - 26.0).max(0.0), row.size.y), false, tok.font.caption, fg, HAlign::Left, &question);
-            }
-            let Some(m) = r.served.filter(|m| Some(&m.id) == hub.chat_model.as_ref()) else { continue };
-            // This model's context: a step down / up through the sizes the hub offers, up
-            // to what fits next to the UI; then the KV precision.
-            let (row, r2) = cut_top(rest, 30.0);
-            rest = r2;
-            let step = d.button_width(cx, &tok, false, "+", tok.font.body_small).max(24.0);
-            let mut x = row.pos.x + 26.0;
-            d.label_elided(cx, rect(x, row.pos.y, 52.0, row.size.y), false, tok.font.caption, darker(fg, 1.4), HAlign::Left, "Context");
-            x += 56.0;
-            let can_up = hub_context_up(hub).is_some();
-            for (label, up) in [("-", false), ("+", true)] {
-                let r = rect(x, row.pos.y + 3.0, step, row.size.y - 6.0);
-                let enabled = if up { can_up } else { hub.context > 0 && hub.context_options.iter().any(|c| *c < hub.context) };
-                let state = if !enabled { CtrlState::Disabled } else if self.hot == Some(HubHit::Context(up)) { CtrlState::Hover } else { CtrlState::Normal };
-                d.button(cx, r, &tok, state, None, label, tok.font.body_small, fg, true);
-                if enabled {
-                    self.hits.push((HubHit::Context(up), r));
-                }
-                x += step + 4.0;
-                if !up {
-                    let context = if hub.context == 0 { "auto".to_owned() } else { kilo(hub.context) };
-                    d.label(cx, rect(x, row.pos.y, 48.0, row.size.y), true, tok.font.body_small, fg, HAlign::Center, &context);
-                    x += 48.0 + 4.0;
-                }
-            }
-            let max = match m.context_fit {
-                Some(0) => "no room next to the UI".to_string(),
-                Some(fit) => format!("max {}", kilo(fit)),
-                None => String::new(),
-            };
-            let kw = d.button_width(cx, &tok, false, "f16", tok.font.body_small);
-            d.label_elided(cx, rect(x + 4.0, row.pos.y, ((row.pos.x + row.size.x - 2.0 * kw - 10.0) - (x + 4.0)).max(0.0), row.size.y), false, tok.font.caption, darker(fg, 1.4), HAlign::Left, &max);
-            for (k, q8) in [(KvPrecision::F16, false), (KvPrecision::Q8, true)] {
-                let kx = row.pos.x + row.size.x - kw * (2.0 - q8 as u8 as f64);
-                let r = rect(kx, row.pos.y + 3.0, kw, row.size.y - 6.0);
-                let state = if hub.kv == k { CtrlState::Selected } else if self.hot == Some(HubHit::Kv(q8)) { CtrlState::Hover } else { CtrlState::Normal };
-                d.button(cx, r, &tok, state, None, k.name(), tok.font.body_small, fg, true);
-                self.hits.push((HubHit::Kv(q8), r));
-            }
-        }
-        // The registry models this machine cannot run: a count, the list on request.
-        if let Some(c) = hub.catalogue.as_ref().filter(|c| !c.elsewhere.is_empty()) {
-            let (row, r2) = cut_top(rest, 26.0);
-            rest = r2;
-            let label = if self.elsewhere { "Hide" } else { "Show" };
-            let w = d.button_width(cx, &tok, false, label, tok.font.body_small);
-            let b = rect(row.pos.x + row.size.x - w, row.pos.y + 3.0, w, row.size.y - 6.0);
-            let state = if self.hot == Some(HubHit::Elsewhere) { CtrlState::Hover } else { CtrlState::Normal };
-            d.button(cx, b, &tok, state, None, label, tok.font.body_small, fg, true);
-            self.hits.push((HubHit::Elsewhere, b));
-            let n = c.elsewhere.len();
-            d.label_elided(cx, rect(row.pos.x, row.pos.y, (b.pos.x - 8.0 - row.pos.x).max(0.0), row.size.y), false, tok.font.caption, darker(fg, 1.4), HAlign::Left, &format!("{n} more in the registry {} not for this machine", if n == 1 { "is" } else { "are" }));
-            if self.elsewhere {
-                for (id, why) in &c.elsewhere {
-                    let (row, r2) = cut_top(rest, 16.0);
-                    rest = r2;
-                    d.label_elided(cx, row, false, tok.font.caption, darker(fg, 1.4), HAlign::Left, &format!("{id}: {}", why.lines().next().unwrap_or("")));
-                }
-            }
-        }
-        rest
-    }
-
-    /// The Models section's height for `hub` (see [`Self::draw_models`]).
-    fn models_height(&self, hub: &HubSnapshot) -> f64 {
-        let rows = model_rows(hub);
-        let note = if hub.catalogue.as_ref().is_some_and(|c| c.note.is_some()) { 18.0 } else { 0.0 };
-        let context = if rows.iter().any(|r| r.served.is_some_and(|m| Some(&m.id) == hub.chat_model.as_ref())) { 30.0 } else { 0.0 };
-        let confirm = if self.confirm.as_ref().is_some_and(|c| rows.iter().any(|r| r.id == c.id())) { 30.0 } else { 0.0 };
-        let elsewhere = match hub.catalogue.as_ref().filter(|c| !c.elsewhere.is_empty()) {
-            Some(c) => 26.0 + if self.elsewhere { c.elsewhere.len() as f64 * 16.0 } else { 0.0 },
-            None => 0.0,
-        };
-        22.0 + note + rows.len() as f64 * 34.0 + context + confirm + elsewhere
-    }
-
-    /// The panel's height for `snap`, hero included.
-    pub fn height(&self, snap: &HubSnapshot) -> f64 {
-        fn hub_compute_height(h: &HubSnapshot) -> f64 {
-            match &h.admission {
-                Some(a) => 22.0 + 28.0 + 18.0 + if a.mode == ComputeMode::AiFirst { 18.0 } else { 0.0 },
-                None => 0.0,
-            }
-        }
-        let h = snap;
-        if !h.available {
-            return if h.catalogue.is_some() { 40.0 + 12.0 + 22.0 + self.models_height(h) } else { 40.0 + 12.0 + 40.0 };
-        }
-        let policy = if h.policy.is_some() { 18.0 } else { 0.0 } + hub_compute_height(h);
-        let activity = h.activity.len().max(1) as f64 * 20.0;
-        let recent = h.recent.len().min(3) as f64 * 16.0;
-        40.0 + 12.0 + 38.0 + policy + self.models_height(h) + 12.0 + 22.0 + activity + 20.0 + recent
-    }
-
-    /// Draw the panel into `body` (hero, separator, sections).
-    pub fn draw(&mut self, cx: &mut Cx2d, d: &mut ShellDraw, tok: &ShellTokens, snap: &HubSnapshot, body: Rect) {
+    /// The caller switched tabs. A pending question or a hit from the old layout
+    /// must never dispatch a command over another view.
+    pub fn leave(&mut self) {
         self.hits.clear();
-        let tok = *tok;
-        let fg = tok.popups.text;
-        let hub = snap;
+        self.hot = None;
+        self.confirm = None;
+        self.glow_frame = NextFrame::default();
+    }
+
+    /// The height at the standard dropdown width. Resizable callers can use
+    /// the exact height returned by `draw` for their current width.
+    pub fn height(&self, snap: &HubSnapshot) -> f64 {
+        Cards::layout(self, snap, f64::INFINITY).height()
+    }
+
+    /// Draw the Models tab below the app header, returning its fitted height.
+    pub fn draw(&mut self, cx: &mut Cx2d, d: &mut ShellDraw, tok: &ShellTokens, hub: &HubSnapshot, body: Rect) -> f64 {
+        self.hits.clear();
         let now = self.glow_now();
-        if self.glow.animating(now) {
+        if !self.reduced_motion && self.glow.animating(now) {
             self.glow_frame = cx.new_next_frame();
         }
-        let (hero, rest) = cut_top(body, 40.0);
-        let status = hub.status();
-        d.panel_hero(cx, hero, &tok, fg, Ico::Chip, "AI hub", &status, 0.0);
-        let (sep, rest) = cut_top(rest, 12.0);
-        d.separator(cx, rect(sep.pos.x, sep.pos.y + 6.0, sep.size.x, 1.0), fg, 0.12);
-        if !hub.available {
-            // The AI Hub app: the hub is off, the models on this machine still show.
-            if hub.catalogue.is_some() {
-                let (row, rest) = cut_top(rest, 22.0);
-                unavailable(cx, d, &tok, row, "Not serving now. The models this machine can run:");
-                self.draw_models(cx, d, &tok, hub, rest, now);
-            } else {
-                unavailable(cx, d, &tok, rest, "Start the AI hub to see its models.");
-            }
-            return;
+        let cards = Cards::layout(self, hub, body.size.x);
+        let mut rest = rect(body.pos.x, body.pos.y, body.size.x, cards.height());
+        if cards.compute > 0.0 {
+            let (r, next) = cut_top(rest, cards.compute);
+            let area = card(cx, d, tok, r);
+            self.draw_compute(cx, d, tok, hub, area, &cards);
+            rest = cut_top(next, CARD_GAP).1;
         }
-        // GPU memory.
-        let (row, rest) = cut_top(rest, 22.0);
-        let gib = |mb: u32| mb as f64 / 1024.0;
-        d.label(cx, row, true, tok.font.caption, darker(fg, 1.4), HAlign::Left, "GPU memory");
-        d.label(cx, row, false, tok.font.caption, fg, HAlign::Right,
-            &format!("{:.1} / {:.1} GiB, {:.1} free", gib(hub.gpu_used_mb), gib(hub.gpu_total_mb), gib(hub.gpu_total_mb.saturating_sub(hub.gpu_used_mb))));
-        let (bar_row, rest) = cut_top(rest, 16.0);
-        let track = rect(bar_row.pos.x, bar_row.pos.y + 4.0, bar_row.size.x, 8.0);
-        d.solid(cx, track, alpha(fg, 0.12));
-        let used = if hub.gpu_total_mb > 0 { (hub.gpu_used_mb as f64 / hub.gpu_total_mb as f64).clamp(0.0, 1.0) } else { 0.0 };
-        d.solid(cx, rect(track.pos.x, track.pos.y, track.size.x * used, track.size.y), fg);
-        // Models, grouped by what they do (the hub sorts them): a type icon, the name, one
-        // line on what it does with its state and GPU footprint, Load / Unload. The chat
-        // model's context setting sits under it, capped by what the GPU budget allows.
-        // What the hub's memory policy did last: a variant run, a chat model unloaded for a job.
-        let rest = match &hub.policy {
-            Some(note) => {
-                let (row, rest) = cut_top(rest, 18.0);
-                d.label_elided(cx, row, false, tok.font.caption, darker(fg, 1.2), HAlign::Left, note);
-                rest
+        let (r, next) = cut_top(rest, cards.catalogue);
+        let area = card(cx, d, tok, r);
+        self.draw_catalogue(cx, d, tok, hub, area, &cards, now);
+        if cards.activity > 0.0 {
+            let area = card(cx, d, tok, cut_top(next, CARD_GAP).1);
+            draw_activity(cx, d, tok, hub, area);
+        }
+        cards.height()
+    }
+
+    fn draw_compute(&mut self, cx: &mut Cx2d, d: &mut ShellDraw, tok: &ShellTokens, hub: &HubSnapshot, area: Rect, cards: &Cards) {
+        let muted = style::muted_text(tok);
+        let (head, mut rest) = cut_top(area, HEADER);
+        let mut title = head;
+        if hub.gpu_total_mb > 0 {
+            let gib = |mb: u32| mb as f64 / 1024.0;
+            let usage = format!("{:.1} / {:.1} GiB", gib(hub.gpu_used_mb), gib(hub.gpu_total_mb));
+            let w = d.mono_measure(cx, false, 11.5, &usage).min(head.size.x * 0.5);
+            title.size.x = (title.size.x - w - 8.0).max(0.0);
+            d.mono_label_elided(cx, slot(head, head.size.x - w, w, HEADER), false, 11.5, muted, HAlign::Right, &usage);
+            let used = hub.gpu_used_mb as f64 / hub.gpu_total_mb as f64;
+            let color = if used >= 0.90 { tok.status_colors().warn } else { style::accent(tok) };
+            style::bar(cx, d, tok, rect(rest.pos.x, rest.pos.y, rest.size.x, 7.0), used, color);
+            rest = cut_top(rest, 16.0).1;
+        }
+        style::heading(cx, d, tok, title, "Compute & Memory");
+        if let Some(note) = &hub.policy {
+            let (row, next) = cut_top(rest, NOTE);
+            d.label_elided(cx, row, false, 11.0, muted, HAlign::Left, note);
+            rest = next;
+        }
+        if let Some(a) = &hub.admission {
+            let (row, next) = cut_top(rest, 36.0);
+            let well = slot(row, 0.0, row.size.x, 30.0);
+            d.rounded(cx, well, style::well_bg(tok), 15.0);
+            let track = inset(well, 3.0);
+            let w = track.size.x / ComputeMode::ALL.len() as f64;
+            for (i, mode) in ComputeMode::ALL.into_iter().enumerate() {
+                let column = match mode {
+                    ComputeMode::UiFirst => 0.0,
+                    ComputeMode::Automatic => 1.0,
+                    ComputeMode::AiFirst => 2.0,
+                    ComputeMode::Unavailable => 3.0,
+                };
+                let r = slot(track, w * column, w, track.size.y);
+                let label = if mode == ComputeMode::Automatic { "Balanced" } else { compute_label(mode) };
+                let hit = HubHit::Compute(i);
+                style::segment(cx, d, tok, r, label, a.mode == mode, self.hot == Some(hit));
+                self.hits.push((hit, r));
             }
-            None => rest,
-        };
-        // Compute jobs: the node's mode (saved in ai-hub.conf) and what it makes of now.
-        let rest = match &hub.admission {
-            Some(a) => {
-                let (row, rest) = cut_top(rest, 22.0);
-                d.label(cx, row, false, tok.font.caption, darker(fg, 1.4), HAlign::Left, "Compute jobs");
-                let (row, rest) = cut_top(rest, 28.0);
-                let w = row.size.x / ComputeMode::ALL.len() as f64;
-                for (i, mode) in ComputeMode::ALL.into_iter().enumerate() {
-                    let r = rect(row.pos.x + i as f64 * w + 1.0, row.pos.y + 2.0, w - 2.0, row.size.y - 4.0);
-                    let state = if a.mode == mode { CtrlState::Selected } else if self.hot == Some(HubHit::Compute(i)) { CtrlState::Hover } else { CtrlState::Normal };
-                    d.button(cx, r, &tok, state, None, compute_label(mode), tok.font.body_small, fg, true);
-                    self.hits.push((HubHit::Compute(i), r));
+            let (line, next) = cut_top(next, 26.0);
+            let ink = if a.open { tok.status_text().ok } else { tok.status_text().warn };
+            d.rounded(cx, slot(line, 1.0, 6.0, 6.0), ink, 3.0);
+            let text = if a.open { "Taking compute jobs".to_string() } else { a.line().replacen("Automatic", "Balanced", 1) };
+            d.label_elided(cx, slot(line, 14.0, line.size.x - 14.0, 26.0), false, 11.0, muted, HAlign::Left, &text);
+            rest = next;
+            if a.mode == ComputeMode::AiFirst {
+                let (warning, next) = cut_top(rest, NOTE);
+                d.label_elided(cx, warning, false, 11.0, tok.status_text().warn, HAlign::Left, AI_FIRST_WARNING);
+                rest = next;
+            }
+        }
+        if let Some(chat) = cards.chat {
+            style::divider(cx, d, tok, rest);
+            let (row, next) = cut_top(rest, CONTEXT);
+            let kv = if cards.narrow { cut_top(next, CONTEXT).0 } else { row };
+            let kw = 84.0;
+            let kv_x = kv.size.x - kw;
+            let end = if cards.narrow { row.size.x } else { kv_x - 74.0 };
+            d.label_elided(cx, slot(row, 0.0, 54.0, CONTEXT), true, 11.5, tok.popups.text, HAlign::Left, "Context");
+            let stepper = slot(row, 58.0, 100.0, 26.0);
+            d.rounded(cx, stepper, style::well_bg(tok), 13.0);
+            let context = if hub.context == 0 { "auto".to_owned() } else { kilo(hub.context) };
+            d.mono_label_elided(cx, slot(stepper, 25.0, 50.0, 26.0), true, 11.5, tok.popups.text, HAlign::Center, &context);
+            for (label, up) in [("−", false), ("+", true)] {
+                let r = slot(stepper, if up { 76.0 } else { 2.0 }, 22.0, 22.0);
+                let enabled = if up { hub_context_up(hub).is_some() } else { hub.context_options.iter().any(|c| *c < hub.context) };
+                if enabled {
+                    let hit = HubHit::Context(up);
+                    style::button(cx, d, tok, r, label, Button::Secondary, self.hot == Some(hit));
+                    self.hits.push((hit, r));
+                } else {
+                    d.label(cx, r, true, 11.0, style::subtle_text(tok), HAlign::Center, label);
                 }
-                let (row, mut rest) = cut_top(rest, 18.0);
-                d.label_elided(cx, row, false, tok.font.caption, fg, HAlign::Left, &a.line());
-                if a.mode == ComputeMode::AiFirst {
-                    let (row, r2) = cut_top(rest, 18.0);
-                    rest = r2;
-                    d.label_elided(cx, row, false, tok.font.caption, darker(fg, 1.2), HAlign::Left, AI_FIRST_WARNING);
-                }
-                rest
             }
-            None => rest,
-        };
-        let rest = self.draw_models(cx, d, &tok, hub, rest, now);
-        // Activity.
-        let (sep, rest) = cut_top(rest, 12.0);
-        d.separator(cx, rect(sep.pos.x, sep.pos.y + 6.0, sep.size.x, 1.0), fg, 0.12);
-        let (head, mut rest) = cut_top(rest, 22.0);
-        d.section_header(cx, rect(head.pos.x, head.pos.y + 4.0, head.size.x, head.size.y - 4.0), &tok, fg, "Working now");
-        if hub.activity.is_empty() {
-            let (row, r2) = cut_top(rest, 20.0);
-            rest = r2;
-            d.label(cx, row, false, tok.font.body_small, darker(fg, 1.4), HAlign::Left, "Nothing");
-        }
-        for a in &hub.activity {
-            let (row, r2) = cut_top(rest, 20.0);
-            rest = r2;
-            let rate = match (a.tokens_per_s, a.progress) {
-                (Some(t), _) => format!("{:.0} tok/s", t),
-                (None, Some(p)) => format!("{:.0}%", p * 100.0),
-                _ => String::new(),
-            };
-            let rate_w = d.measure(cx, false, tok.font.body_small, &rate);
-            let left = rect(row.pos.x, row.pos.y, (row.size.x - rate_w - 10.0).max(0.0), row.size.y);
-            d.label_elided(cx, left, false, tok.font.body_small, fg, HAlign::Left, &format!("{} for {}", a.model, a.app));
-            d.label(cx, row, false, tok.font.body_small, fg, HAlign::Right, &rate);
-        }
-        // Recent requests.
-        let (head, mut rest) = cut_top(rest, 20.0);
-        d.section_header(cx, rect(head.pos.x, head.pos.y + 4.0, head.size.x, head.size.y - 4.0), &tok, fg, "Recent");
-        for q in hub.recent.iter().take(3) {
-            let (row, r2) = cut_top(rest, 16.0);
-            rest = r2;
-            let r = if q.ok { format!("{} ms", q.millis) } else { format!("{} ms, failed", q.millis) };
-            let r_w = d.measure(cx, false, tok.font.caption, &r);
-            let left = rect(row.pos.x, row.pos.y, (row.size.x - r_w - 10.0).max(0.0), row.size.y);
-            d.label_elided(cx, left, false, tok.font.caption, darker(fg, 1.4), HAlign::Left, &format!("{} for {}", q.model, q.app));
-            d.label(cx, row, false, tok.font.caption, darker(fg, 1.4), HAlign::Right, &r);
+            if let Some(fit) = chat.context_fit {
+                let label = if fit == 0 { "No room".to_owned() } else { format!("max {}", kilo(fit)) };
+                d.label_elided(cx, slot(row, 166.0, end - 166.0, CONTEXT), false, 11.0, muted, HAlign::Left, &label);
+            }
+            let label_x = if cards.narrow { 0.0 } else { kv_x - 64.0 };
+            d.label_elided(cx, slot(kv, label_x, kv_x - label_x - 6.0, CONTEXT), true, 11.5, tok.popups.text, HAlign::Left, "KV Cache");
+            let well = slot(kv, kv_x, kw, 26.0);
+            d.rounded(cx, well, style::well_bg(tok), 13.0);
+            for (k, q8) in [(KvPrecision::F16, false), (KvPrecision::Q8, true)] {
+                let r = slot(well, if q8 { 42.0 } else { 2.0 }, 40.0, 22.0);
+                let hit = HubHit::Kv(q8);
+                style::segment(cx, d, tok, r, k.name(), hub.kv == k, self.hot == Some(hit));
+                self.hits.push((hit, r));
+            }
         }
     }
 
+    fn draw_catalogue(&mut self, cx: &mut Cx2d, d: &mut ShellDraw, tok: &ShellTokens, hub: &HubSnapshot, area: Rect, cards: &Cards, now: f64) {
+        let muted = style::muted_text(tok);
+        let (head, mut rest) = cut_top(area, HEADER);
+        style::heading(cx, d, tok, head, "Model Catalogue");
+        if cards.rows.is_empty() || !hub.available {
+            let text = if !cards.rows.is_empty() {
+                "Local serving is off. Downloads are still available."
+            } else if hub.available { "No models available" } else { "Start the hub to see its models." };
+            let (line, next) = cut_top(rest, NOTE);
+            d.label_elided(cx, line, false, 11.0, muted, HAlign::Left, text);
+            rest = next;
+        }
+        if let Some(note) = hub.catalogue.as_ref().and_then(|c| c.note.as_ref()) {
+            let (line, next) = cut_top(rest, NOTE);
+            d.label_elided(cx, line, false, 11.0, muted, HAlign::Left, note);
+            rest = next;
+        }
+        let pulse = 0.85 - 0.15 * (now * std::f64::consts::TAU / 1.4).cos() as f32;
+        for (i, model) in cards.rows.iter().enumerate() {
+            let (block, next) = cut_top(rest, if cards.narrow { MODEL + 32.0 } else { MODEL });
+            rest = next;
+            if cx.turtle().rect_is_visible(block) {
+                if i > 0 { style::divider(cx, d, tok, block); }
+                let glow = self.glow.row(model.id, now);
+                let colors = tok.status_text();
+                if glow.strength > 0.0 {
+                    let lit = if glow.working && !self.reduced_motion { pulse } else { glow.strength };
+                    let r = slot(block, -7.0, block.size.x + 14.0, block.size.y - 4.0);
+                    d.rounded(cx, r, alpha(tok.status_colors().ok, 0.12 * lit), 8.0);
+                }
+                let (row, below) = cut_top(block, MODEL);
+                let actions = if cards.narrow { below } else { row };
+                let (label, act) = primary(model);
+                let button = slot(actions, actions.size.x - 82.0, 82.0, 26.0);
+                let main = HubHit::Model(i);
+                match act {
+                    Act::None => {}
+                    Act::Busy => {
+                        d.rounded(cx, button, alpha(tok.popups.text, 0.05), 13.0);
+                        d.label_elided(cx, button, true, 11.0, style::subtle_text(tok), HAlign::Center, label);
+                    }
+                    _ => {
+                        let kind = if matches!(act, Act::Load | Act::Download) { Button::Primary } else { Button::Secondary };
+                        style::button(cx, d, tok, button, label, kind, self.hot == Some(main));
+                        self.hits.push((main, button));
+                    }
+                }
+                if deletable(model, hub) {
+                    let hit = HubHit::Delete(i);
+                    let del = if act == Act::None { button } else { slot(actions, actions.size.x - 142.0, 56.0, 26.0) };
+                    style::button(cx, d, tok, del, "Delete", Button::Danger, self.hot == Some(hit));
+                    self.hits.push((hit, del));
+                }
+
+                // Both text columns share the same center lines. Reserve room for
+                // Delete even on a busy row so states and sizes stay aligned.
+                let reserve = if cards.narrow { 0.0 } else if hub.catalogue.is_some() { 152.0 } else { 92.0 };
+                let right = row.size.x - reserve;
+                let status = model_status(model);
+                let color = match status.tone {
+                    Tone::Good => colors.ok,
+                    Tone::Progress => colors.req,
+                    Tone::Failed => colors.err,
+                    Tone::Muted => muted,
+                };
+                let bw = (d.measure(cx, true, 10.5, status.label).ceil() + 16.0).min(96.0);
+                let badge = rect(row.pos.x + right - bw, row.pos.y + 7.0, bw, 18.0);
+                style::badge(cx, d, tok, badge, status.label, color, false);
+                let size = rect(row.pos.x + right - 96.0, row.pos.y + 26.0, 96.0, 18.0);
+                d.mono_label_elided(cx, size, false, 11.0, muted, HAlign::Right, &status.size);
+
+                let icon = slot(row, 0.0, 28.0, 28.0);
+                let tint = if glow.working { colors.ok } else { colors.req };
+                d.rounded(cx, icon, alpha(tint, 0.11), 8.0);
+                d.icon_centered(cx, hub_icon(model.kind), icon, 16.0, tint);
+                let x = row.pos.x + 38.0;
+                let title = rect(x, badge.pos.y, badge.pos.x - x - 8.0, 18.0);
+                d.label_elided(cx, title, true, 12.5, tok.popups.text, HAlign::Left, model.served.map_or(model.id, |m| m.name.as_str()));
+                let detail = rect(x, size.pos.y, row.pos.x + right - x - 76.0, 18.0);
+                let (text, ink) = match (glow.live, status.progress) {
+                    (Some(live), _) => (live, colors.ok),
+                    (_, Some(f)) => {
+                        let track = rect(x, row.pos.y + 45.0, detail.size.x, 3.0);
+                        style::bar(cx, d, tok, track, f, style::accent(tok));
+                        (format!("{:.0}% · {}", f * 100.0, model.kind.what()), muted)
+                    }
+                    _ => (sub_line(model, glow.used.as_deref()), muted),
+                };
+                d.label_elided(cx, detail, false, 11.0, ink, HAlign::Left, &text);
+            }
+            if let Some(c) = self.confirm.as_ref().filter(|c| c.id() == model.id) {
+                let (banner, next) = cut_top(rest, if cards.narrow { CONFIRM + 24.0 } else { CONFIRM });
+                rest = next;
+                let (question, yes, kind, ink) = match c {
+                    Confirm::Licence { class, .. } => (format!("Accept the {class} licence?"), "Download", Button::Primary, tok.status_text().warn),
+                    Confirm::Delete { id, bytes } => (format!("Delete {id} and free {}?", gb(*bytes)), "Delete", Button::Danger, tok.status_text().err),
+                };
+                let r = slot(banner, 0.0, banner.size.x, banner.size.y - 4.0);
+                d.rounded(cx, r, alpha(ink, 0.09), 8.0);
+                let (line, buttons) = if cards.narrow { cut_top(r, 24.0) } else { (r, r) };
+                let reserve = if cards.narrow { 0.0 } else { 156.0 };
+                d.label_elided(cx, slot(line, 9.0, line.size.x - reserve - 18.0, line.size.y), false, 11.0, ink, HAlign::Left, &question);
+                let no = slot(buttons, buttons.size.x - 70.0, 64.0, 26.0);
+                let yes_r = slot(buttons, buttons.size.x - 156.0, 82.0, 26.0);
+                for (hit, area, label, kind) in [(HubHit::ConfirmYes, yes_r, yes, kind), (HubHit::ConfirmNo, no, "Cancel", Button::Secondary)] {
+                    style::button(cx, d, tok, area, label, kind, self.hot == Some(hit));
+                    self.hits.push((hit, area));
+                }
+            }
+        }
+        if let Some(c) = hub.catalogue.as_ref().filter(|c| !c.elsewhere.is_empty()) {
+            let (row, mut rest) = cut_top(rest, DISCLOSURE);
+            style::divider(cx, d, tok, row);
+            let ink = if self.hot == Some(HubHit::Elsewhere) { tok.status_text().req } else { muted };
+            let arrow = if self.elsewhere { Ico::ChevronDown } else { Ico::ChevronRight };
+            d.icon_centered(cx, arrow, slot(row, 0.0, 14.0, DISCLOSURE), 14.0, ink);
+            let n = c.elsewhere.len();
+            let label = format!("{n} more model{} for larger GPUs", if n == 1 { "" } else { "s" });
+            d.label_elided(cx, slot(row, 20.0, row.size.x - 20.0, DISCLOSURE), true, 11.0, ink, HAlign::Left, &label);
+            self.hits.push((HubHit::Elsewhere, row));
+            if self.elsewhere {
+                for (id, why) in &c.elsewhere {
+                    let (row, next) = cut_top(rest, 16.0);
+                    rest = next;
+                    if !cx.turtle().rect_is_visible(row) { continue; }
+                    let label = format!("{id} · {}", why.lines().next().unwrap_or(""));
+                    d.label_elided(cx, slot(row, 20.0, row.size.x - 20.0, 16.0), false, 11.0, muted, HAlign::Left, &label);
+                }
+            }
+        }
+    }
+}
+
+fn draw_activity(cx: &mut Cx2d, d: &mut ShellDraw, tok: &ShellTokens, hub: &HubSnapshot, area: Rect) {
+    let (head, mut rest) = cut_top(area, HEADER);
+    style::heading(cx, d, tok, head, "Live Activity");
+    let muted = style::muted_text(tok);
+    let mut entry = |model: &str, app: &str, rate: String, ink, live| {
+        let (row, next) = cut_top(rest, ACTIVITY);
+        rest = next;
+        if !cx.turtle().rect_is_visible(row) { return; }
+        let w = d.mono_measure(cx, false, 11.0, &rate).min(row.size.x * 0.48);
+        d.rounded(cx, slot(row, 1.0, 6.0, 6.0), ink, 3.0);
+        let label = if app.is_empty() { model.to_string() } else { format!("{model} · {app}") };
+        let text = if live { tok.popups.text } else { muted };
+        d.label_elided(cx, slot(row, 14.0, row.size.x - w - 24.0, ACTIVITY), false, 11.5, text, HAlign::Left, &label);
+        d.mono_label_elided(cx, slot(row, row.size.x - w, w, ACTIVITY), false, 11.0, ink, HAlign::Right, &rate);
+    };
+    for a in &hub.activity {
+        let rate = match (a.tokens_per_s, a.progress) {
+            (Some(t), _) => format!("{t:.0} tok/s"),
+            (None, Some(p)) => format!("{:.0}%", p * 100.0),
+            _ => a.stage.clone(),
+        };
+        entry(&a.model, &a.app, rate, tok.status_text().ok, true);
+    }
+    for q in &hub.recent {
+        let rate = if q.ok { format!("{} ms", q.millis) } else { format!("Failed · {} ms", q.millis) };
+        entry(&q.model, &q.app, rate, if q.ok { muted } else { tok.status_text().err }, false);
+    }
 }
 
 /// One row of the Models section: a model the hub serves, a catalogue model, or both.
@@ -505,11 +552,16 @@ struct Row<'a> {
 fn model_rows(snap: &HubSnapshot) -> Vec<Row<'_>> {
     let mut rows: Vec<Row> = if snap.available { snap.models.iter().map(|m| Row { id: &m.id, kind: m.kind, served: Some(m), cat: None }).collect() } else { Vec::new() };
     if let Some(c) = &snap.catalogue {
+        let mut positions = std::collections::HashMap::with_capacity(rows.len() + c.models.len());
+        for (i, row) in rows.iter().enumerate() {
+            positions.insert(row.id, i);
+        }
         for cm in &c.models {
-            match rows.iter_mut().find(|r| r.id == cm.id) {
-                Some(r) => r.cat = Some(cm),
-                None => rows.push(Row { id: &cm.id, kind: cm.kind, served: None, cat: Some(cm) }),
-            }
+            let i = positions.entry(&cm.id).or_insert_with(|| {
+                rows.push(Row { id: &cm.id, kind: cm.kind, served: None, cat: None });
+                rows.len() - 1
+            });
+            rows[*i].cat = Some(cm);
         }
         rows.sort_by(|a, b| a.kind.cmp(&b.kind).then_with(|| a.id.cmp(b.id)));
     }
@@ -522,6 +574,7 @@ enum Act {
     Load,
     Unload,
     Download,
+    Retry,
     Cancel,
     /// Shown, disabled (loading, getting, a gated model without a token).
     Busy,
@@ -543,7 +596,7 @@ fn primary(r: &Row) -> (&'static str, Act) {
         Get::NotDownloaded if c.gate == LicenceGate::NeedsToken => ("Download", Act::Busy),
         Get::NotDownloaded => ("Download", Act::Download),
         Get::Queued | Get::Downloading { .. } => ("Cancel", Act::Cancel),
-        Get::Failed(_) => ("Retry", Act::Download),
+        Get::Failed(_) => ("Retry", Act::Retry),
         Get::OnDisk | Get::NotDownloadable(_) => ("", Act::None),
     }
 }
@@ -575,18 +628,15 @@ fn sub_line(r: &Row, used: Option<&str>) -> String {
     let mut line = r.cat.map_or(r.kind.what(), |c| c.what).to_string();
     if let Some(c) = r.cat {
         match &c.get {
-            Get::Failed(why) => return format!("Download failed: {}", why.lines().next().unwrap_or("")),
+            Get::Failed(why) => return why.lines().next().unwrap_or("").to_string(),
             Get::NotDownloadable(why) => return why.clone(),
-            Get::Downloading { done, total } if r.served.is_none() => line = format!("Downloading {} of {}", gb(*done), gb(*total)),
-            Get::Queued if r.served.is_none() => line = "Waits for the download before it".to_string(),
-            Get::NotDownloaded if c.disk_bytes > 0 => line.push_str(&format!(" \u{b7} {} of {} here, Download resumes", gb(c.disk_bytes), gb(c.download_bytes))),
+            Get::Queued if r.served.is_none() => line = "Waiting to download".to_string(),
+            Get::NotDownloaded if c.gate == LicenceGate::NeedsToken => return "Needs HF_TOKEN".into(),
+            Get::NotDownloaded if c.disk_bytes > 0 => line = format!("Resume from {}", gb(c.disk_bytes)),
             _ => {}
         }
         if c.licence != "none" {
             line.push_str(&format!(" \u{b7} {} licence", c.licence));
-        }
-        if c.gate == LicenceGate::NeedsToken {
-            line.push_str(" \u{b7} gated: needs HF_TOKEN");
         }
     }
     if let Some(used) = used {
@@ -595,41 +645,48 @@ fn sub_line(r: &Row, used: Option<&str>) -> String {
     line
 }
 
-/// A row's state and the size under it.
-fn state_text(r: &Row, gib: impl Fn(u32) -> f64) -> (String, String) {
-    if let Some(m) = r.served {
-        let state = match m.state {
-            ModelState::Loaded => "loaded",
-            ModelState::Loading => "loading",
-            ModelState::Downloading => "downloading",
-            ModelState::Error => "failed",
-            ModelState::Unloaded => "on disk",
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Tone { Good, Progress, Failed, Muted }
+
+struct ModelStatus {
+    label: &'static str,
+    tone: Tone,
+    size: String,
+    progress: Option<f64>,
+}
+
+fn model_status(r: &Row) -> ModelStatus {
+    let mut progress = None;
+    let (label, tone, size) = if let Some(m) = r.served {
+        let (label, tone) = match m.state {
+            ModelState::Loaded => ("Loaded", Tone::Good),
+            ModelState::Loading => ("Loading", Tone::Progress),
+            ModelState::Downloading => ("Downloading", Tone::Progress),
+            ModelState::Error => ("Failed", Tone::Failed),
+            ModelState::Unloaded => ("On disk", Tone::Muted),
         };
         let size = if m.state == ModelState::Loaded && m.gpu_mb > 0 {
-            format!("{:.1} GiB", gib(m.gpu_mb))
+            format!("{:.1} GiB", m.gpu_mb as f64 / 1024.0)
         } else {
             r.cat.map(|c| gb(c.disk_bytes)).unwrap_or_default()
         };
-        return (state.to_string(), size);
-    }
-    let Some(c) = r.cat else { return (String::new(), String::new()) };
-    match &c.get {
-        Get::NotDownloaded => ("not downloaded".into(), gb(c.download_bytes)),
-        Get::Queued => ("queued".into(), gb(c.download_bytes)),
-        Get::Downloading { done, total } => (format!("{:.0}%", if *total > 0 { *done as f64 * 100.0 / *total as f64 } else { 0.0 }), gb(*total)),
-        Get::OnDisk => ("on disk".into(), gb(c.disk_bytes)),
-        Get::Failed(_) => ("failed".into(), gb(c.download_bytes)),
-        Get::NotDownloadable(_) => ("by hand".into(), String::new()),
-    }
-}
-
-fn unavailable(cx: &mut Cx2d, d: &mut ShellDraw, tok: &ShellTokens, r: Rect, what: &str) {
-    d.label(cx, r, false, tok.font.body, alpha(tok.popups.text, 0.6), HAlign::Left, what);
-}
-
-fn lerp_color(a: Vec4f, b: Vec4f, t: f32) -> Vec4f {
-    let t = t.clamp(0.0, 1.0);
-    vec4(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t, a.w + (b.w - a.w) * t)
+        (label, tone, size)
+    } else if let Some(c) = r.cat {
+        match &c.get {
+            Get::NotDownloaded => ("Available", Tone::Muted, gb(c.download_bytes)),
+            Get::Queued => ("Queued", Tone::Progress, gb(c.download_bytes)),
+            Get::Downloading { done, total } => {
+                if *total > 0 { progress = Some((*done as f64 / *total as f64).clamp(0.0, 1.0)); }
+                ("Downloading", Tone::Progress, gb(*total))
+            }
+            Get::OnDisk => ("On disk", Tone::Muted, gb(c.disk_bytes)),
+            Get::Failed(_) => ("Failed", Tone::Failed, gb(c.download_bytes)),
+            Get::NotDownloadable(_) => ("Manual", Tone::Muted, String::new()),
+        }
+    } else {
+        ("", Tone::Muted, String::new())
+    };
+    ModelStatus { label, tone, size, progress }
 }
 
 /// The panel's icon for what a hub model does.
@@ -742,8 +799,10 @@ mod tests {
         assert!(!deletable(&rows[2], &snap), "downloading: cancel first");
         assert!(deletable(&rows[3], &snap));
         assert!(!deletable(&rows[0], &snap), "nothing on disk");
-        assert_eq!(state_text(&rows[2], |mb| mb as f64), ("50%".to_string(), "3.1 GB".to_string()));
-        assert_eq!(state_text(&rows[0], |mb| mb as f64).0, "not downloaded");
+        let download = model_status(&rows[2]);
+        assert_eq!((download.label, download.tone), ("Downloading", Tone::Progress));
+        assert_eq!((download.progress, download.size), (Some(0.5), "3.1 GB".to_string()));
+        assert_eq!(model_status(&rows[0]).label, "Available");
         assert!(sub_line(&rows[4], None).contains("HF_TOKEN"));
         assert_eq!(gb(230_444), "0.2 MB");
         // Without a catalogue (the WM) the rows are exactly what the hub serves.
@@ -783,9 +842,59 @@ mod tests {
         p.hits = only(HubHit::Model(2));
         assert_eq!(p.click(at, &snap), Some(HubCommand::CancelDownload("stt-dl".into())));
         p.hits = only(HubHit::Elsewhere);
-        let closed = p.models_height(&snap);
+        let closed = p.height(&snap);
         p.click(at, &snap);
-        assert_eq!(p.models_height(&snap), closed + 16.0, "the list of models not for this machine opens");
+        assert_eq!(p.height(&snap), closed + 16.0, "the list of models not for this machine opens");
+    }
+
+    #[test]
+    fn tab_switch_drops_a_pending_delete_and_its_targets() {
+        let snap = catalogue_snap();
+        let mut p = HubPanel::default();
+        let at = dvec2(5.0, 5.0);
+        let height = p.height(&snap);
+        p.hits.push((HubHit::Delete(3), rect(0.0, 0.0, 10.0, 10.0)));
+        assert!(p.hover(at));
+        assert_eq!(p.click(at, &snap), None);
+        assert_eq!(p.height(&snap), height + CONFIRM);
+        p.leave();
+        assert!(!p.hit_at_point(at));
+        assert_eq!(p.hot, None);
+        assert_eq!(p.confirm, None);
+        assert_eq!(p.height(&snap), height);
+    }
+
+    #[test]
+    fn delete_confirmation_cannot_remove_a_model_now_in_use() {
+        let mut snap = catalogue_snap();
+        let mut p = HubPanel::default();
+        let at = dvec2(5.0, 5.0);
+        p.hits.push((HubHit::Delete(3), rect(0.0, 0.0, 10.0, 10.0)));
+        assert_eq!(p.click(at, &snap), None);
+        assert!(p.confirm.is_some());
+        snap.activity.push(crate::hub_control::Activity {
+            model: "tts-disk".into(), app: "Reader".into(), tokens_per_s: None, progress: None, stage: String::new(),
+        });
+        p.hits[0].0 = HubHit::ConfirmYes;
+        assert_eq!(p.click(at, &snap), None);
+        assert_eq!(p.confirm, None);
+    }
+
+    #[test]
+    fn model_card_fit_and_compute_modes_follow_the_snapshot() {
+        let mut snap = hub(Some(65536));
+        snap.admission = Some(crate::hub_control::Admission { mode: ComputeMode::Automatic, open: true, reason: String::new() });
+        let mut p = HubPanel::default();
+        let wide = Cards::layout(&p, &snap, 468.0);
+        let narrow = Cards::layout(&p, &snap, 300.0);
+        assert_eq!(wide.activity, 0.0);
+        assert_eq!(narrow.compute, wide.compute + CONTEXT);
+        assert_eq!(narrow.catalogue, wide.catalogue + 32.0);
+        assert_eq!(wide.height(), wide.compute + CARD_GAP + wide.catalogue);
+        for (i, mode) in ComputeMode::ALL.into_iter().enumerate() {
+            p.hits = vec![(HubHit::Compute(i), rect(0.0, 0.0, 10.0, 10.0))];
+            assert_eq!(p.click(dvec2(5.0, 5.0), &snap), (mode != ComputeMode::Automatic).then_some(HubCommand::SetCompute(mode)));
+        }
     }
 
     #[test]

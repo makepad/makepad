@@ -641,6 +641,48 @@ pub fn try_silu_f32(a: &[f32]) -> Option<Vec<f32>> {
     out
 }
 
+#[cfg(any(test, target_os = "macos"))]
+#[derive(Clone, Copy)]
+struct Pacing {
+    ui_active: bool,
+}
+
+#[cfg(any(test, target_os = "macos"))]
+impl Pacing {
+    #[cfg(target_os = "macos")]
+    fn current() -> Self {
+        Self { ui_active: crate::gpu_pacing_ui_active().unwrap_or(false) }
+    }
+
+    fn pacing_slice_ns(self) -> f64 {
+        if self.ui_active { 2_000_000.0 } else { 8_000_000.0 }
+    }
+
+    fn back_pressure_target(self, mine: &std::collections::VecDeque<u64>, open_batch: u64, completed: u64) -> Option<u64> {
+        let mut unfinished = mine.iter().copied()
+            .filter(|number| *number > completed && *number != open_batch);
+        let oldest = unfinished.next()?;
+        (self.ui_active || unfinished.nth(1).is_some()).then_some(oldest)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Pacing;
+
+    #[test]
+    fn dynamic_slice_shrinks_under_ui_activity_and_restores_at_idle() {
+        let mine = std::collections::VecDeque::from([1, 2, 3]);
+        for (ui_active, ns, wait) in [(false, 8e6, None), (true, 2e6, Some(2)), (false, 8e6, None)] {
+            let pacing = Pacing { ui_active };
+            assert_eq!(pacing.pacing_slice_ns(), ns);
+            assert_eq!(pacing.back_pressure_target(&mine, 3, 1), wait);
+            assert_eq!(pacing.back_pressure_target(&mine, 3, 2), None, "open batch never waits");
+            assert_eq!(pacing.back_pressure_target(&mine, 0, 0), Some(1));
+        }
+    }
+}
+
 #[cfg(all(
     test,
     any(
@@ -648,7 +690,7 @@ pub fn try_silu_f32(a: &[f32]) -> Option<Vec<f32>> {
         all(any(target_os = "linux", target_os = "windows"), makepad_ai_cuda_kernels)
     )
 ))]
-mod tests {
+mod device_tests {
     use super::{try_add_f32, try_gelu_f32, try_mul_f32, try_rms_norm_f32, try_rms_norm_mul_f32};
     #[cfg(all(any(target_os = "linux", target_os = "windows"), makepad_ai_cuda_kernels))]
     use super::try_attention_softmax_weighted_sum_f32;
@@ -1825,6 +1867,9 @@ mod imp {
 
 #[cfg(target_os = "macos")]
 mod imp {
+    use super::Pacing;
+    use crate::runtime::{MetalQueue, new_model_command_queue};
+
     pub(super) fn device_memory() -> Result<(u64, u64), String> {
         let _pool = AutoreleasePool::new();
         let device = MetalContext::create_device().ok_or_else(|| "no Metal device".to_string())?;
@@ -2912,7 +2957,7 @@ mod imp {
             }
         }
 
-        fn new() -> Result<Self, String> {
+        fn new(queue: MetalQueue) -> Result<Self, String> {
             let _pool = AutoreleasePool::new();
             let mut last_err = None;
             for attempt in 0..METAL_INIT_ATTEMPTS {
@@ -2928,7 +2973,7 @@ mod imp {
                 };
 
                 let command_queue_obj: ObjcId =
-                    unsafe { msg_send![device.as_id(), newCommandQueue] };
+                    unsafe { new_model_command_queue(device.as_id(), queue) };
                 let Some(command_queue) = (unsafe { StrongId::from_owned(command_queue_obj) })
                 else {
                     last_err = Some("newCommandQueue returned nil".to_string());
@@ -6737,6 +6782,7 @@ mod imp {
 
     pub(crate) struct TensorBuffer {
         object: Option<StrongId>,
+        queue: MetalQueue,
         capacity: usize,
         last_batch: AtomicU64,
         writer_batch: AtomicU64,
@@ -6745,6 +6791,12 @@ mod imp {
     }
 
     impl TensorBuffer {
+        fn check_queue(&self) -> Result<(), String> {
+            if self.queue != MetalQueue::worker() {
+                return Err("Metal tensor belongs to a different command queue".into());
+            }
+            Ok(())
+        }
         fn object(&self) -> Result<&StrongId, String> {
             self.object.as_ref().ok_or_else(|| "released tensor buffer".into())
         }
@@ -6753,6 +6805,7 @@ mod imp {
         pub(crate) fn test_identity(&self) -> usize { self.id() as usize }
         pub(crate) fn last_batch(&self) -> u64 { self.last_batch.load(Ordering::Acquire) }
         pub(crate) fn contents(&self) -> Result<*mut f32, String> {
+            self.check_queue()?;
             let ptr: *mut f32 = unsafe { msg_send![self.id(), contents] };
             if ptr.is_null() { Err("shared tensor buffer has no contents".into()) } else { Ok(ptr) }
         }
@@ -6770,8 +6823,6 @@ mod imp {
         }
     }
 
-    const SLICE_NS: f64 = 4_000_000.0;
-
     #[derive(Clone, Copy)]
     struct TensorCost {
         ns_per_mac: f64,
@@ -6785,17 +6836,20 @@ mod imp {
             + dispatches as f64 * cost.ns_per_dispatch
     }
 
-    fn should_commit(open_ns: f64, gpu_idle: bool, cost: &TensorCost) -> bool {
-        open_ns >= SLICE_NS || (gpu_idle && open_ns >= cost.ns_per_commit)
+    fn should_commit(open_ns: f64, gpu_idle: bool, cost: &TensorCost, pacing: Pacing) -> bool {
+        // With only one buffer in flight the GPU is idle after every wait.
+        // Keep batching up to the slice instead of committing every dispatch.
+        open_ns >= pacing.pacing_slice_ns() || (!pacing.ui_active && gpu_idle && open_ns >= cost.ns_per_commit)
     }
 
     fn row_chunks(
         rows: usize, est_ns: f64, align: usize, min_rows: usize,
     ) -> Vec<std::ops::Range<usize>> {
-        if est_ns <= SLICE_NS || rows <= min_rows {
+        let slice_ns = Pacing::current().pacing_slice_ns();
+        if est_ns <= slice_ns || rows <= min_rows {
             return vec![0..rows];
         }
-        let chunks = (est_ns / SLICE_NS).ceil() as usize;
+        let chunks = (est_ns / slice_ns).ceil() as usize;
         let chunk_rows = rows.div_ceil(chunks).max(min_rows).div_ceil(align) * align;
         let mut ranges = Vec::new();
         let mut start = 0;
@@ -6808,15 +6862,6 @@ mod imp {
             start = end;
         }
         ranges
-    }
-
-    fn back_pressure_target(
-        mine: &VecDeque<u64>, open_batch: u64, completed: u64,
-    ) -> Option<u64> {
-        let mut unfinished = mine.iter().copied()
-            .filter(|number| *number > completed && *number != open_batch);
-        let oldest = unfinished.next()?;
-        if unfinished.nth(1).is_some() { Some(oldest) } else { None }
     }
 
     fn measure_tensor_gpu_ns(
@@ -6898,7 +6943,7 @@ mod imp {
         eprintln!(
             "[metal] tensor slices: {:.0} GMAC/s, {:.0} GB/s, {:.1} us/dispatch, {:.1} us/commit, slice {} ms",
             1.0 / ns_per_mac, 1.0 / ns_per_byte, ns_per_dispatch / 1000.0,
-            ns_per_commit / 1000.0, SLICE_NS / 1_000_000.0);
+            ns_per_commit / 1000.0, Pacing::current().pacing_slice_ns() / 1_000_000.0);
         Ok(TensorCost { ns_per_mac, ns_per_byte, ns_per_dispatch, ns_per_commit })
     }
 
@@ -6933,7 +6978,17 @@ mod imp {
         returns: mpsc::Sender<ReturnedBuffer>,
     }
 
-    static TENSOR_CONTEXT: OnceLock<Result<TensorRuntime, String>> = OnceLock::new();
+    // A batch number and its recycled buffers belong to one ordered queue.
+    // Keep speech's open encoders, completion watermark and pool separate.
+    fn tensor_context(queue: MetalQueue) -> &'static OnceLock<Result<TensorRuntime, String>> {
+        static BACKGROUND: OnceLock<Result<TensorRuntime, String>> = OnceLock::new();
+        static REALTIME: OnceLock<Result<TensorRuntime, String>> = OnceLock::new();
+        match queue {
+            MetalQueue::Background => &BACKGROUND,
+            MetalQueue::Realtime => &REALTIME,
+        }
+    }
+
     static TENSOR_LOCK_HIGH_WATER_NS: AtomicU64 = AtomicU64::new(0);
     #[derive(Clone, Copy, Default, Debug)]
     struct TensorLockPhases {
@@ -6958,7 +7013,7 @@ mod imp {
     static TENSOR_COW_COPIES: AtomicU64 = AtomicU64::new(0);
 
     pub(crate) fn tensor_available() -> bool {
-        !matches!(TENSOR_CONTEXT.get(), Some(Err(_)))
+        !matches!(tensor_context(MetalQueue::worker()).get(), Some(Err(_)))
     }
 
     pub(crate) fn tensor_profile() -> (u64, u64) {
@@ -6978,10 +7033,11 @@ mod imp {
 
     fn tensor_runtime() -> Result<&'static TensorRuntime, String> {
         tensor_thread_guard()?;
-        TENSOR_CONTEXT.get_or_init(|| {
+        let queue = MetalQueue::worker();
+        tensor_context(queue).get_or_init(|| {
             // OnceLock serialises initialisation, before any context mutex exists.
             let _pool = AutoreleasePool::new();
-            let mut context = MetalContext::new()?;
+            let mut context = MetalContext::new(queue)?;
             // Pay the driver's first command-buffer, encoder and commit setup
             // before creating the mutex used for tensor bookkeeping.
             context.begin_batch()?;
@@ -7123,11 +7179,22 @@ mod imp {
                 !mine.is_empty()
             });
         }
-        fn back_pressure_command(&self, thread: std::thread::ThreadId) -> Option<(u64, StrongId)> {
-            let mine = self.thread_batches.get(&thread)?;
-            let target = back_pressure_target(mine, self.open_batch, self.completed_batch)?;
-            self.in_flight.iter().find(|(number, _)| *number == target)
-                .map(|(number, command)| (*number, command.clone()))
+        fn finish_encoding(&mut self, thread: std::thread::ThreadId, batch: u64, cost: &TensorCost) -> Result<Option<(u64, StrongId)>, String> {
+            self.reap();
+            let pacing = Pacing::current();
+            // Workers share this queue. Drain older submissions, including
+            // another worker's, before submitting the next active slice.
+            if self.open_batch == batch {
+                if pacing.ui_active && !self.in_flight.is_empty() {
+                    return Ok(self.in_flight.front().cloned());
+                }
+                if should_commit(self.open_ns, self.in_flight.is_empty(), cost, pacing) {
+                    self.commit()?;
+                }
+            }
+            let target = self.thread_batches.get(&thread)
+                .and_then(|mine| pacing.back_pressure_target(mine, self.open_batch, self.completed_batch));
+            Ok(target.and_then(|target| self.in_flight.iter().find(|(number, _)| *number == target).cloned()))
         }
         /// Records a finished command's failure and queues it on `deferred_drop`: it and the
         /// buffers it retains are released before this lock is.
@@ -7216,12 +7283,13 @@ mod imp {
             (object, 0)
         };
         Ok(Arc::new(TensorBuffer {
-            object: Some(object), capacity: bytes, last_batch: AtomicU64::new(last_batch),
+            object: Some(object), queue: MetalQueue::worker(), capacity: bytes, last_batch: AtomicU64::new(last_batch),
             writer_batch: AtomicU64::new(0), returns: runtime.returns.clone(), recycle: true,
         }))
     }
 
     pub(crate) fn tensor_host_written(buffer: &TensorBuffer) -> Result<(), String> {
+        buffer.check_queue()?;
         tensor_locked(|state| { state.set_writer(buffer, 0); Ok(()) })
     }
 
@@ -7231,16 +7299,20 @@ mod imp {
     }
 
     fn tensor_flush_in(runtime: &TensorRuntime, number: u64) -> Result<(), String> {
-        let commands = tensor_locked_in(runtime, |state| {
-            state.drain_returns();
-            if number != 0 && state.open_batch != 0 && state.open_batch <= number {
-                state.commit()?;
-            }
-            state.reap();
-            Ok(state.in_flight.iter().take_while(|(batch, _)| *batch <= number)
-                .map(|(batch, command)| (*batch, command.clone())).collect::<Vec<_>>())
-        })?;
-        wait_committed(runtime, commands)?;
+        loop {
+            let (commands, deferred) = tensor_locked_in(runtime, |state| {
+                state.drain_returns();
+                state.reap();
+                let pending = state.open_batch != 0 && state.open_batch <= number;
+                let deferred = pending && !state.in_flight.is_empty() && Pacing::current().ui_active;
+                if pending && !deferred { state.commit()?; }
+                let commands = state.in_flight.iter().take_while(|(batch, _)| *batch <= number)
+                    .cloned().collect::<Vec<_>>();
+                Ok((commands, deferred))
+            })?;
+            wait_committed(runtime, commands)?;
+            if !deferred { break; }
+        }
         tensor_locked_in(runtime, |state| state.check_writer(number))
     }
 
@@ -7263,6 +7335,15 @@ mod imp {
             unsafe { let _: () = msg_send![command.as_id(), waitUntilCompleted]; }
             let status: u64 = unsafe { msg_send![command.as_id(), status] };
             let oom = status == 5 && command_out_of_memory(&command);
+            // Rest on the submitting worker, outside the tensor lock. Use
+            // GPU time alone, excluding queue latency and CPU encoding.
+            if status == 4 && MetalQueue::worker() == MetalQueue::Background && Pacing::current().ui_active {
+                let start: f64 = unsafe { msg_send![command.as_id(), GPUStartTime] };
+                let end: f64 = unsafe { msg_send![command.as_id(), GPUEndTime] };
+                if start.is_finite() && end.is_finite() && end > start {
+                    thread::sleep(Duration::from_secs_f64(((end - start) * (2.0 / 3.0)).min(0.004)));
+                }
+            }
             tensor_locked_in(runtime, |state| {
                 let failed = status == 5;
                 #[cfg(test)]
@@ -7370,6 +7451,7 @@ mod imp {
         let bytes = inputs.iter().chain(outputs).map(|buffer| buffer.capacity as u64).sum();
         let mut prepared = MetalContext::tensor_preparation()?;
         for buffer in inputs.iter().chain(outputs).copied() {
+            buffer.check_queue()?;
             prepared.tensor_bindings.insert(buffer.id() as usize, buffer.clone());
         }
         dispatch(&mut prepared)?; // Compile and allocate, without the encoding lock.
@@ -7402,19 +7484,14 @@ mod imp {
             let mine = state.thread_batches.entry(thread).or_default();
             if mine.back() != Some(&number) { mine.push_back(number); }
             state.open_ns += estimate_ns(&runtime.cost, macs, bytes, prepared.tensor_dispatches);
-            state.reap();
-            if should_commit(state.open_ns, state.in_flight.is_empty(), &runtime.cost) {
-                state.commit()?;
-            }
-            Ok((number, state.back_pressure_command(thread)))
+            Ok((number, state.finish_encoding(thread, number, &runtime.cost)?))
         });
         let (number, mut waiting) = result?;
         while let Some(command) = waiting {
             wait_committed(runtime, vec![command])?;
             waiting = tensor_locked_in(runtime, |state| {
-                state.reap();
                 state.check_writer(number)?;
-                Ok(state.back_pressure_command(thread))
+                state.finish_encoding(thread, number, &runtime.cost)
             })?;
         }
         Ok(number)
@@ -7719,7 +7796,7 @@ mod imp {
             })?
         };
         let capacity: u64 = unsafe { msg_send![object.as_id(), length] };
-        Ok(Arc::new(TensorBuffer { object: Some(object), capacity: capacity as usize,
+        Ok(Arc::new(TensorBuffer { object: Some(object), queue: MetalQueue::worker(), capacity: capacity as usize,
             last_batch: AtomicU64::new(0), writer_batch: AtomicU64::new(0), returns: runtime.returns.clone(), recycle: false }))
     }
 
@@ -7806,7 +7883,7 @@ mod imp {
     pub(crate) fn tensor_test_legacy_matmuls(a: &[f32], weights: &[(u32, Vec<u8>)],
         m: usize, k: usize, n: usize) -> Result<Vec<Vec<f32>>, String> {
         let _pool = AutoreleasePool::new();
-        let mut legacy = MetalContext::new()?;
+        let mut legacy = MetalContext::new(MetalQueue::Background)?;
         weights.iter().map(|(ty, bytes)| {
             let (dst, mr, nr) = legacy.matmul_nt_ggml_bytes_impl(a, bytes, *ty, m, k, n, None)?;
             legacy.read_f32_buffer(dst.as_id(), mr * nr)
@@ -7833,9 +7910,9 @@ mod imp {
         context.tensor_prepare = false;
         let first_object = context.new_buffer_with_length(16)?;
         let second_object = context.new_buffer_with_length(16)?;
-        let first = Arc::new(TensorBuffer { object: Some(first_object), capacity: 16,
+        let first = Arc::new(TensorBuffer { object: Some(first_object), queue: MetalQueue::worker(), capacity: 16,
             last_batch: AtomicU64::new(1), writer_batch: AtomicU64::new(1), returns: sender.clone(), recycle: true });
-        let second = Arc::new(TensorBuffer { object: Some(second_object), capacity: 16,
+        let second = Arc::new(TensorBuffer { object: Some(second_object), queue: MetalQueue::worker(), capacity: 16,
             last_batch: AtomicU64::new(2), writer_batch: AtomicU64::new(2), returns: sender.clone(), recycle: true });
         let runtime = Arc::new(TensorRuntime {
             device: context.device.clone(), queue: context.command_queue.clone(), library: context.library.clone(), returns: sender, cost,
@@ -7895,10 +7972,11 @@ mod imp {
 
         #[test]
         fn row_plans_cover_and_preserve_kernel_rows() {
-            assert_eq!(row_chunks(300, SLICE_NS, 32, 32), vec![0..300]);
-            assert_eq!(row_chunks(300, 3.5 * SLICE_NS, 32, 32),
+            let slice_ns = Pacing::current().pacing_slice_ns();
+            assert_eq!(row_chunks(300, slice_ns, 32, 32), vec![0..300]);
+            assert_eq!(row_chunks(300, 3.5 * slice_ns, 32, 32),
                 vec![0..96, 96..192, 192..300], "short tail merges");
-            assert_eq!(row_chunks(100, 9.0 * SLICE_NS, 1, 20),
+            assert_eq!(row_chunks(100, 9.0 * slice_ns, 1, 20),
                 vec![0..20, 20..40, 40..60, 60..80, 80..100],
                 "minimum rows preserve non-vector attention");
             for (rows, slices, align, min_rows) in [
@@ -7906,7 +7984,7 @@ mod imp {
                 (320, 4.0, 32, 32), (33, 20.0, 32, 32),
                 (101, 3.0, 1, 20), (101, 3.0, 8, 20), (8220, 36.0, 8, 20),
             ] {
-                let plan = row_chunks(rows, slices * SLICE_NS, align, min_rows);
+                let plan = row_chunks(rows, slices * slice_ns, align, min_rows);
                 let mut end = 0;
                 for (index, range) in plan.iter().enumerate() {
                     assert_eq!(range.start, end, "contiguous ordered cover");
@@ -7923,17 +8001,19 @@ mod imp {
 
         #[test]
         fn commit_and_back_pressure_rules() {
+            let pacing = Pacing { ui_active: false };
+            let slice_ns = pacing.pacing_slice_ns();
             let cost = TensorCost {
                 ns_per_mac: 2.0, ns_per_byte: 3.0,
                 ns_per_dispatch: 5.0, ns_per_commit: 1000.0,
             };
             assert_eq!(estimate_ns(&cost, 7, 11, 13), 112.0);
-            assert!(!should_commit(999.0, true, &cost), "idle commit floor");
-            assert!(should_commit(1000.0, true, &cost), "idle starts work");
-            assert!(!should_commit(1000.0, false, &cost), "busy accumulates");
-            assert!(!should_commit(SLICE_NS - 1.0, false, &cost));
-            assert!(should_commit(SLICE_NS, false, &cost), "slice boundary");
-            assert!(should_commit(SLICE_NS + 1.0, true, &cost));
+            assert!(!should_commit(999.0, true, &cost, pacing), "idle commit floor");
+            assert!(should_commit(1000.0, true, &cost, pacing), "idle starts work");
+            assert!(!should_commit(1000.0, false, &cost, pacing), "busy accumulates");
+            assert!(!should_commit(slice_ns - 1.0, false, &cost, pacing));
+            assert!(should_commit(slice_ns, false, &cost, pacing), "slice boundary");
+            assert!(should_commit(slice_ns + 1.0, true, &cost, pacing));
             for (mine, open, completed, expected) in [
                 (vec![], 0, 0, None),
                 (vec![1, 2], 0, 0, None),
@@ -7943,7 +8023,7 @@ mod imp {
                 (vec![1, 2, 3, 4, 5], 5, 1, Some(2)),
                 (vec![1, 3, 7], 0, 7, None),
             ] {
-                assert_eq!(back_pressure_target(&VecDeque::from(mine), open, completed),
+                assert_eq!(pacing.back_pressure_target(&VecDeque::from(mine), open, completed),
                     expected, "only committed unfinished batches count");
             }
         }
@@ -8027,7 +8107,7 @@ mod imp {
     #[test]
     fn host_matmul_wrappers_preserve_kernel_bits() {
         let _pool = AutoreleasePool::new();
-        let mut legacy = MetalContext::new().expect("a working Metal backend is required");
+        let mut legacy = MetalContext::new(MetalQueue::Background).expect("a working Metal backend is required");
         // mul_mv_ext requires k divisible by 128 and 2..=8 input rows.
         // mul_mm uses k >= 64 and m > 8; the odd short row uses mul_mv.
         for (m, k, n, kernel) in [
@@ -8090,7 +8170,7 @@ mod imp {
         }
 
         let _pool = AutoreleasePool::new();
-        let mut legacy = MetalContext::new().expect("a working Metal backend is required");
+        let mut legacy = MetalContext::new(MetalQueue::Background).expect("a working Metal backend is required");
         // Ranks 1-4, independent affine broadcasting, odd scalar rows and a
         // vector row. The reference uses the old upload/dispatch/read sequence.
         for dims in [vec![5], vec![3, 5], vec![3, 3, 5], vec![3, 3, 3, 5], vec![3, 8]] {
@@ -8263,7 +8343,7 @@ mod imp {
             let mut ctx = ctx.borrow_mut();
 
             if matches!(&*ctx, ContextState::Uninitialized) {
-                *ctx = match MetalContext::new() {
+                *ctx = match MetalContext::new(MetalQueue::worker()) {
                     Ok(created) => ContextState::Ready(created),
                     Err(err) => {
                         eprintln!("[ggml][metal] backend disabled: {}", err);

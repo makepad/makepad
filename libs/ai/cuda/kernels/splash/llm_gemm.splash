@@ -1,0 +1,112 @@
+// ggml prefill C[token, row] = X[token, K] * transpose(W[row, K]).
+// The output stride stays the full weight height when processing a row slab.
+let Tile = {
+    rows: shader.uniform(u32)
+    tokens: shader.uniform(u32)
+    k: shader.uniform(u32)
+    dst_stride: shader.uniform(u32)
+    accumulate: shader.uniform(u32)
+    dst: shader.buffer_rw(f32)
+    stage: fn(row0, token0, k0) {
+        var j = local_id().x
+        while j < 256u {
+            let outer = j / 16u
+            let d = k0 + j % 16u
+            let row = row0 + outer
+            let token = token0 + outer
+            if row < self.rows && d < self.k {
+                self.wt[j] = self.w[u64(row) * u64(self.k) + u64(d)]
+            } else { self.wt[j] = 0 }
+            if token < self.tokens && d < self.k {
+                self.xt[j] = self.x[u64(token) * u64(self.k) + u64(d)]
+            } else { self.xt[j] = 0 }
+            j += u32(self.workgroup_size)
+        }
+    }
+    write_output: fn(row, token, value) {
+        if row < self.rows && token < self.tokens {
+            let pos = u64(token) * u64(self.dst_stride) + u64(row)
+            var v = value
+            if self.accumulate != 0u { v += self.dst[pos] }
+            self.dst[pos] = v
+        }
+    }
+}
+
+let Hmma = Tile{
+    workgroup_size: 32
+    w: shader.buffer(u16)
+    x: shader.buffer(u16)
+    wt: shader.workgroup(u16, 256)
+    xt: shader.workgroup(u16, 256)
+    out: shader.workgroup(f32, 256)
+    C: shader.coopmat(f32, 16, 16, shader.matrix_accumulator)
+    main: fn() {
+        let row0 = group_id().x * 16u
+        var tile_y = group_id().y
+        while tile_y <= (self.tokens - 1u) / 16u {
+            let token0 = tile_y * 16u
+            var c = coopmat_fill(self.C, 0)
+            var tile_k = 0u
+            while tile_k <= (self.k - 1u) / 16u {
+                let k0 = tile_k * 16u
+                self.stage(row0, token0, k0)
+                barrier()
+                let a = coopmat_load(self.A, self.xt[0], 16, 0)
+                let b = coopmat_load(self.B, self.wt[0], 16, 1)
+                c = coopmat_mul_add(a, b, c)
+                barrier()
+                tile_k += 1u
+            }
+            coopmat_store(c, self.out[0], 16, 0)
+            barrier()
+            var j = local_id().x
+            while j < 256u {
+                self.write_output(row0 + j % 16u, token0 + j / 16u, self.out[j])
+                j += 32u
+            }
+            barrier()
+            tile_y += group_count().y
+        }
+    }
+}
+{
+    llm_gemm_f16: Hmma{
+        A: shader.coopmat(f16, 16, 16, shader.matrix_a)
+        B: shader.coopmat(f16, 16, 16, shader.matrix_b)
+    }
+    llm_gemm_bf16: Hmma{
+        A: shader.coopmat(bf16, 16, 16, shader.matrix_a)
+        B: shader.coopmat(bf16, 16, 16, shader.matrix_b)
+    }
+    llm_gemm_f32: Tile{
+        workgroup_size: 256
+        w: shader.buffer(f32)
+        x: shader.buffer(f32)
+        wt: shader.workgroup(f32, 256)
+        xt: shader.workgroup(f32, 256)
+        main: fn() {
+            let row0 = group_id().x * 16u
+            let row = local_id().x % 16u
+            let token = local_id().x / 16u
+            var tile_y = group_id().y
+            while tile_y <= (self.tokens - 1u) / 16u {
+                let token0 = tile_y * 16u
+                var value = 0.0
+                var tile_k = 0u
+                while tile_k <= (self.k - 1u) / 16u {
+                    let k0 = tile_k * 16u
+                    self.stage(row0, token0, k0)
+                    barrier()
+                    for d in 0..16 {
+                        value = fma(self.xt[token * 16u + u32(d)], self.wt[row * 16u + u32(d)], value)
+                    }
+                    barrier()
+                    tile_k += 1u
+                }
+                self.write_output(row0 + row, token0 + token, value)
+                tile_y += group_count().y
+            }
+        }
+    }
+}

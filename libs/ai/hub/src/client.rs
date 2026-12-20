@@ -550,7 +550,7 @@ pub fn verify_artifact_bytes(
 
 /// The model an unnamed request of `domain` goes to: the first available one, else the first
 /// paused one (it resumes for the job). A model that only a request naming it may get
-/// ([`crate::fleet::is_explicit_only`]: mrt3, claude-cli, oracles) is never picked.
+/// ([`crate::fleet::is_explicit_only`], including registry opt-ins) is never picked.
 fn pick_unnamed_model(models: &[ModelInfoJson], domain: Domain) -> Option<&ModelInfoJson> {
     let candidates = || {
         models.iter().filter(move |model| model.domain == domain.as_str() && !crate::fleet::is_explicit_only(model))
@@ -563,6 +563,21 @@ fn pick_unnamed_model(models: &[ModelInfoJson], domain: Domain) -> Option<&Model
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn client_unnamed_upscale_skips_explicit_only() {
+        let sr = ModelInfoJson::deserialize_json(
+            r#"{"id":"kandinsky-imagesr-2","domain":"upscale","backend":"kandinsky-sr","available":true,"gated":false,"state":"loaded","explicit_only":true}"#
+        ).unwrap();
+        let esr = ModelInfoJson::deserialize_json(
+            r#"{"id":"realesrgan-x4plus","domain":"upscale","backend":"upscale-native","available":true,"gated":false,"state":"ready"}"#
+        ).unwrap();
+        assert!(sr.serialize_json().contains(r#""explicit_only":true"#));
+        assert!(!esr.serialize_json().contains("explicit_only"));
+        let models = [sr, esr];
+        assert_eq!(pick_unnamed_model(&models, Domain::Upscale).unwrap().id, "realesrgan-x4plus");
+        assert!(pick_unnamed_model(&models[..1], Domain::Upscale).is_none());
+    }
 
     fn music(id: &str, backend: &str, available: bool) -> ModelInfoJson {
         let json = format!(

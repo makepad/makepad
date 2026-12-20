@@ -2,12 +2,15 @@
 use crate::ptx_driver::{current_device_ordinal, stream_is_capturing, PtxDevice, PtxModule};
 use crate::ptx_library::Library;
 use crate::{cudaError_t, cudaStream_t};
+use crate::quant::{GGML_TYPE_F8_E4M3, GGML_TYPE_H3_NVFP4_PAIRS, GGML_TYPE_H3_NVFP4_PAIRS_PRESCALE,
+    H3_NVFP4_PAIRS_HEADER_BYTES};
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::collections::{hash_map::Entry, HashMap};
 use std::sync::{Arc, Mutex, OnceLock};
 
 pub const QUANT_SPLASH_SOURCES: &[(&str, &str)] = &[
+    ("kernels/splash/linear_mma.splash", include_str!("../kernels/splash/linear_mma.splash")),
     ("kernels/splash/nvfp4.splash", include_str!("../kernels/splash/nvfp4.splash")),
     ("kernels/splash/q8.splash", include_str!("../kernels/splash/q8.splash")),
     ("kernels/splash/kquants.splash", include_str!("../kernels/splash/kquants.splash")),
@@ -75,18 +78,41 @@ fn status(result: Result<(), String>) -> cudaError_t {
     }
 }
 
-pub fn preload_quant_kernels(ordinal: i32) -> Result<(), String> {
+/// Load the projections and their BF16 fallbacks before a graph may use them.
+pub fn preload_linear_kernels(ordinal: i32) -> Result<(), String> {
     let cache = device(ordinal)?;
+    if crate::native_mma_enabled() {
+        if cache.device.arch.supports_fp8_mma() {
+            cache.module("linear_fp8", &[], std::ptr::null_mut())?;
+        }
+        if cache.device.arch.supports_fp4_mma() {
+            for name in ["pack_h3_acts", "linear_h3"] {
+                cache.module(name, &[], std::ptr::null_mut())?;
+            }
+        }
+    }
     for name in ["dequant_q4_k_bf16", "dequant_q5_k_bf16", "dequant_q6_k_bf16",
         "dequant_q4_0_bf16", "dequant_nvfp4_pairs_bf16", "dequant_f8_e4m3_bf16",
-        "quant_bf16_f8_e4m3", "get_rows_f8_e4m3_f32", "scaled_f8_scale", "quantize_q8_1_mmq", "quant_bf16_q8_0",
-        "quantize_nvfp4_f32", "nvfp4_get_row_host", "nvfp4_get_row_device", "nvfp4_get_row_batched"] {
+        "quant_bf16_f8_e4m3", "get_rows_f8_e4m3_f32", "scaled_f8_scale"] {
         cache.module(name, &[], std::ptr::null_mut())?;
     }
     for flags in BF16 {
         for name in ["scaled_f8_absmax", "scaled_f8_quant"] {
             cache.module(name, flags, std::ptr::null_mut())?;
         }
+    }
+    Ok(())
+}
+
+pub fn preload_quant_kernels(ordinal: i32) -> Result<(), String> {
+    preload_linear_kernels(ordinal)?;
+    let cache = device(ordinal)?;
+    if crate::native_mma_enabled() && cache.device.arch.supports_fp4_mma() {
+        cache.module("linear_ggml_fp4", &[], std::ptr::null_mut())?;
+    }
+    for name in ["quantize_q8_1_mmq", "quant_bf16_q8_0", "quantize_nvfp4_f32",
+        "nvfp4_get_row_host", "nvfp4_get_row_device", "nvfp4_get_row_batched"] {
+        cache.module(name, &[], std::ptr::null_mut())?;
     }
     for name in GEMV_NAMES.iter().flatten().chain(&GEMV_TWO_ROWS) {
         cache.module(name, &[], std::ptr::null_mut())?;
@@ -210,6 +236,99 @@ pub unsafe fn nvfp4_q8_1_mmq_matmul(
 
 const BF16: [Constants; 2] = [&[("bf16", 0)], &[("bf16", 1)]];
 
+#[derive(Clone, Copy)]
+enum Format {
+    RawF8,
+    H3 { prescale: bool },
+}
+
+/// One contiguous F32 activation and one or more projections. The activation
+/// scratch is shared across parts except when AWQ changes the input per part.
+pub struct NativeLinear {
+    format: Format,
+    m: u32,
+    k: u32,
+    ldc: u32,
+}
+
+impl NativeLinear {
+    pub fn select(ty: u32, m: usize, k: usize, ldc: usize) -> Result<Option<Self>, String> {
+        if !crate::native_mma_enabled()
+            || !matches!(ty, GGML_TYPE_F8_E4M3 | GGML_TYPE_H3_NVFP4_PAIRS | GGML_TYPE_H3_NVFP4_PAIRS_PRESCALE)
+            || m < 16 || k == 0
+            || m.checked_mul(k).is_none_or(|len| len > u32::MAX as usize)
+            || ldc < 16 || ldc > u32::MAX as usize {
+            return Ok(None);
+        }
+        let arch = device(current_device_ordinal()?)?.device.arch;
+        let format = match ty {
+            GGML_TYPE_F8_E4M3 if k % 32 == 0 && arch.supports_fp8_mma() => Format::RawF8,
+            GGML_TYPE_H3_NVFP4_PAIRS | GGML_TYPE_H3_NVFP4_PAIRS_PRESCALE
+                if k % 64 == 0 && arch.supports_fp4_mma() =>
+                Format::H3 { prescale: ty == GGML_TYPE_H3_NVFP4_PAIRS_PRESCALE },
+            _ => return Ok(None),
+        };
+        Ok(Some(Self { format, m: m as u32, k: k as u32, ldc: ldc as u32 }))
+    }
+
+    pub fn supports_part(&self, n: usize) -> bool {
+        n >= 16 && n <= self.ldc as usize && n <= (u32::MAX / self.k) as usize && n.div_ceil(32) <= 65535
+    }
+
+    pub fn scratch_bytes(&self) -> usize {
+        let count = (self.m * self.k) as usize;
+        match self.format {
+            Format::RawF8 => count + 4,
+            Format::H3 { .. } => count / 2 + count / 16,
+        }
+    }
+
+    /// # Safety
+    /// The selected device owns all buffers for the stream's lifetime. Input is
+    /// M*K F32, weight is a validated N*K payload of the selected format, dst
+    /// has N writable F32 values per row at stride ldc. Scratch has at least
+    /// scratch_bytes() bytes and may be reused only for the same activation.
+    pub unsafe fn project(&self, input: *const c_void, weight: *const c_void, n: usize,
+        dst: *mut f32, scratch: *mut c_void, first: bool, stream: cudaStream_t) -> Result<(), String>
+    {
+        if !self.supports_part(n) { return Err("unsupported native linear part".into()) }
+        let cache = device(current_device_ordinal()?)?;
+        let count = self.m * self.k;
+        let n = n as u32;
+        let grid = [self.m.div_ceil(32), n.div_ceil(32), 1];
+        let args = |atoms| [("m", self.m), ("n", n), ("atoms", atoms), ("ldc", self.ldc)];
+        let x = scratch as u64;
+        let w = weight as u64;
+        match self.format {
+            Format::RawF8 => {
+                // Only the activation has an appended scale. Raw E4M3 weights
+                // occupy exactly N*K bytes, unlike dynamic Lt weights.
+                let scale = x + u64::from(count);
+                if first {
+                    // SAFETY: count is a multiple of 32 and the scale fits in scratch.
+                    crate::check(unsafe { quant_scaled_f8_e4m3(input, scratch.cast(), scale as *mut f32,
+                        count, 0, stream) }).map_err(|e| e.to_string())?;
+                }
+                run(&cache, "linear_fp8", &[], stream, grid,
+                    &[("x", x), ("w", w), ("dst", dst as u64), ("scale", scale)], &args(self.k/32), &[])
+            }
+            Format::H3 { prescale } => {
+                let sx = x + u64::from(count / 2);
+                let sw = w + H3_NVFP4_PAIRS_HEADER_BYTES as u64;
+                let pairs = sw + u64::from(n * self.k / 16);
+                if first || prescale {
+                    let pre = if prescale { pairs + u64::from(n * self.k / 2) } else { w };
+                    run(&cache, "pack_h3_acts", &[], stream, [count.div_ceil(1024), 1, 1],
+                        &[("src", input as u64), ("pairs", x), ("scales", sx), ("pre", pre)],
+                        &[("count", count), ("k", self.k), ("prescale", u32::from(prescale))], &[])?;
+                }
+                run(&cache, "linear_h3", &[], stream, grid, &[("x", x), ("sx", sx), ("w", pairs),
+                    ("sw", sw), ("scale2", w+16), ("dst", dst as u64)], &args(self.k/64), &[])
+            }
+        }
+    }
+}
+
 fn run(
     cache: &DeviceCache, name: &'static str, constants: Constants, stream: cudaStream_t,
     grid: [u32; 3], buffers: &[(&str, u64)], integers: &[(&str, u32)], floats: &[(&str, f32)],
@@ -253,7 +372,7 @@ fn row_grid(rows: u32, column_groups: u32) -> [u32; 3] {
     [rows, column_groups.min(65535), column_groups.div_ceil(65535)]
 }
 
-fn aligned4(src: *const c_void, dst: *mut c_void) -> u32 {
+fn aligned4(src: *const c_void, dst: *const c_void) -> u32 {
     u32::from((src as usize | dst as usize) & 3 == 0)
 }
 
@@ -362,6 +481,14 @@ fn nv_product(input: *const u8, weights: *const u8, out: *mut f32, scale: f32, b
     if blocks == 0 || (!fp4 && blocks % 2 != 0) || rows == 0 { return 1 }
     if out_rows == 0 { return 9 }
     let blocks = if fp4 { blocks } else { blocks / 2 };
+    if fp4 && batched && crate::native_mma_enabled() && rows >= 16 && out_rows >= 16
+        && rows.div_ceil(16) <= 65535 && rows.max(out_rows) <= (u32::MAX/9)/blocks
+        && aligned4(input.cast(), weights.cast()) != 0
+        && current_device_ordinal().and_then(device).is_ok_and(|cache| cache.device.arch.supports_fp4_mma()) {
+        return dispatch("linear_ggml_fp4", &[], stream, [out_rows.div_ceil(16), rows.div_ceil(16), 1],
+            &[("x", input as u64), ("w", weights as u64), ("dst", out as u64)],
+            &[("m", rows), ("n", out_rows), ("atoms", blocks), ("ldc", out_rows)], &[("input_scale", scale)]);
+    }
     let (name, width) = if !fp4 { ("nvfp4_q8_1_matvec",1) }
         else if !batched && out_rows >= 32768 { ("nvfp4_nvfp4_matvec_r4",4) }
         else { ("nvfp4_nvfp4_matvec_r1",1) };

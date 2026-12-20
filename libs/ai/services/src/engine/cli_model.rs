@@ -14,15 +14,19 @@
 //!
 //! Images ([`Model::attach_images`]) ride with the next turn: Claude Code
 //! gets them as image blocks of a stream-json user message, Codex as
-//! `--image` files. agy's headless input takes text only, so it refuses
+//! `--image` files or local images alongside audio on app-server turns.
+//! agy's headless input takes text only, so it refuses
 //! them.
 
-use crate::engine::{Model, ModelEvent, ModelImage, PictureRoom, ToolDefinition};
+use crate::engine::{Model, ModelAudio, ModelEvent, ModelImage, PictureRoom, ToolDefinition};
 use makepad_ai_hub::chat_wire::{ChatMessage, ChatRole, ProviderAvailability};
 use makepad_ai_hub::providers::agy_cli::AgyCliChatProvider;
 use makepad_ai_hub::providers::claude::ClaudeCodeChatProvider;
 use makepad_ai_hub::providers::codex_cli::CodexCliChatProvider;
-use makepad_ai_hub::providers::provider::{validate_tool_image_payloads, validate_tool_images, ChatProvider, ProviderEvent, ToolImage, TurnInput};
+use makepad_ai_hub::providers::provider::{
+    validate_tool_audio_payloads, validate_tool_image_payloads, validate_tool_images,
+    ChatProvider, ProviderEvent, ToolAudio, ToolImage, TurnInput,
+};
 use makepad_strict_json as json;
 
 /// Which CLI answers.
@@ -71,7 +75,7 @@ impl CliKind {
         match self {
             // The in-app chat's turns are tool-driven, with the person waiting.
             CliKind::ClaudeCode => Box::new(CliModel::claude_provider(model)),
-            CliKind::Codex => Box::new(CodexCliChatProvider::new(None)),
+            CliKind::Codex => Box::new(CodexCliChatProvider::new(model.map(str::to_string))),
             CliKind::Agy => Box::new(AgyCliChatProvider::new(None)),
         }
     }
@@ -225,6 +229,12 @@ fn safe_end(raw: &str, from: usize) -> usize {
     raw.len()
 }
 
+#[derive(Default)]
+struct Attachments {
+    images: Vec<ModelImage>,
+    audio: Vec<ToolAudio>,
+}
+
 pub struct CliModel {
     kind: CliKind,
     model: Option<String>,
@@ -253,8 +263,8 @@ pub struct CliModel {
     /// Results the engine owes for the round: (call id, tool name).
     awaiting: Vec<(String, String)>,
     /// Results in, by call id; refusals of unparsable blocks are here too.
-    results: Vec<(String, String, String, Vec<ModelImage>)>,
-    input_images: Vec<ModelImage>,
+    results: Vec<(String, String, String, Attachments)>,
+    input: Attachments,
     next_call: u64,
     queued: Vec<ModelEvent>,
 }
@@ -286,7 +296,7 @@ impl CliModel {
             thinking: false,
             awaiting: Vec::new(),
             results: Vec::new(),
-            input_images: Vec::new(),
+            input: Attachments::default(),
             next_call: 0,
             queued: Vec::new(),
         }
@@ -314,19 +324,19 @@ impl CliModel {
             self.replay_after = Some(reason);
         }
         self.in_turn = false;
-        self.input_images.clear();
+        self.input = Attachments::default();
         self.awaiting.clear();
         self.results.clear();
     }
 
-    fn begin(&mut self, pictures: Vec<ModelImage>) {
+    fn begin(&mut self, attachments: Attachments) {
         self.raw.clear();
         self.shown = 0;
         self.thinking = false;
         self.cut = false;
         self.made = 0;
         self.writing_kb = None;
-        let mut images: Vec<_> = pictures.into_iter().map(tool_image).collect();
+        let mut images: Vec<_> = attachments.images.into_iter().map(tool_image).collect();
         let own = images.len();
         let mut omitted = 0;
         if self.replay_after.is_some() {
@@ -345,6 +355,11 @@ impl CliModel {
             self.rollback("the failed turn");
             self.queued.push(ModelEvent::Error(format!("{}: {e}", self.kind.label())));
             return;
+        }
+        if !attachments.audio.is_empty() {
+            if let Err(why) = self.provider.attach_audio(attachments.audio) {
+                self.queued.push(ModelEvent::Note(format!("The audio could not be sent: {why}")));
+            }
         }
         let mut input = TurnInput::new(self.system.clone(), self.history.clone());
         input.dynamic_context = self.dynamic.clone();
@@ -470,10 +485,10 @@ impl CliModel {
                 out.push(ModelEvent::ToolCall { call_id, name, args });
                 self.made += 1;
             }
-            Ok((name, _)) => self.results.push((call_id, name, format!("[refused] more than {MAX_CALLS_PER_REPLY} calls in one reply"), Vec::new())),
+            Ok((name, _)) => self.results.push((call_id, name, format!("[refused] more than {MAX_CALLS_PER_REPLY} calls in one reply"), Attachments::default())),
             Err(e) => {
                 makepad_platform::log!("{}: a <tool_call> block could not be read: {e}", self.kind.label());
-                self.results.push((call_id, "?".into(), format!("[refused] a <tool_call> block could not be read: {e}"), Vec::new()))
+                self.results.push((call_id, "?".into(), format!("[refused] a <tool_call> block could not be read: {e}"), Attachments::default()))
             }
         }
     }
@@ -504,13 +519,14 @@ impl CliModel {
 
     fn begin_results(&mut self) {
         let mut text = String::new();
-        let mut images = Vec::new();
-        for (call_id, name, body, pictures) in self.results.drain(..) {
-            images.extend(pictures);
+        let mut input = Attachments::default();
+        for (call_id, name, body, media) in self.results.drain(..) {
+            input.images.extend(media.images);
+            input.audio.extend(media.audio);
             text.push_str(&format!("[tool result] {name} ({call_id})\n{body}\n\n"));
         }
         self.history.push(ChatMessage::new(ChatRole::Tool, text));
-        self.begin(images);
+        self.begin(input);
     }
 }
 
@@ -539,16 +555,16 @@ impl Model for CliModel {
         self.provider.cancel();
         self.turn_start = Some(self.history.len());
         self.history.push(ChatMessage::new(ChatRole::User, text));
-        let images = std::mem::take(&mut self.input_images);
-        self.begin(images);
+        let input = std::mem::take(&mut self.input);
+        self.begin(input);
     }
 
     fn send_tool_result(&mut self, call_id: &str, text: &str, is_error: bool) {
-        let images = std::mem::take(&mut self.input_images);
+        let input = std::mem::take(&mut self.input);
         let Some(at) = self.awaiting.iter().position(|(id, _)| id == call_id) else { return };
         let (_, name) = self.awaiting.remove(at);
         let body = if is_error && !text.starts_with('[') { format!("[error] {text}") } else { text.to_string() };
-        self.results.push((call_id.to_string(), name, body, images));
+        self.results.push((call_id.to_string(), name, body, input));
         // The next CLI turn starts once the reply is over and every call
         // it made has its answer.
         if self.awaiting.is_empty() && !self.in_turn {
@@ -611,7 +627,17 @@ impl Model for CliModel {
         if !self.kind.takes_pictures() {
             self.admit_images(&images)?;
         }
-        self.input_images = images;
+        self.input.images = images;
+        Ok(())
+    }
+
+    fn takes_audio(&self) -> bool { self.provider.takes_audio() }
+
+    fn attach_audio(&mut self, audio: Vec<ModelAudio>) -> Result<(), String> {
+        if !audio.is_empty() && !self.takes_audio() { return Err("this model does not take audio".into()); }
+        let audio: Vec<_> = audio.into_iter().map(|clip| ToolAudio { label: clip.label, wav: clip.wav }).collect();
+        validate_tool_audio_payloads(&audio)?;
+        self.input.audio = audio;
         Ok(())
     }
 }
@@ -636,6 +662,7 @@ mod tests {
         prompt: String,
         labels: Vec<String>,
         pictures: Vec<Arc<[u8]>>,
+        audio: Vec<ToolAudio>,
     }
 
     struct FakeCli {
@@ -646,6 +673,7 @@ mod tests {
         resume: Option<usize>,
         active: Option<usize>,
         images: Vec<ToolImage>,
+        audio: Vec<ToolAudio>,
     }
 
     impl ChatProvider for FakeCli {
@@ -661,10 +689,17 @@ mod tests {
             store.prompts[session].push(prompt.clone());
             store.turns.push(Received {
                 session, resume: self.resume, prompt,
+                audio: std::mem::take(&mut self.audio),
                 labels: self.images.iter().map(|i| i.label.clone()).collect(),
                 pictures: std::mem::take(&mut self.images).into_iter().map(|i| i.png).collect(),
             });
             self.active = Some(session);
+            Ok(())
+        }
+        fn takes_audio(&self) -> bool { self.provider.takes_audio() }
+        fn attach_audio(&mut self, audio: Vec<ToolAudio>) -> Result<(), String> {
+            self.provider.attach_audio(audio.clone())?;
+            self.audio = audio;
             Ok(())
         }
         fn attach_tool_images(&mut self, images: Vec<ToolImage>) -> Result<(), String> {
@@ -697,7 +732,7 @@ mod tests {
         let mut model = CliModel::new(kind);
         model.provider_factory = Some(Box::new(move || Box::new(FakeCli {
             provider: kind.provider(None), sessions: shared.clone(),
-            resume: None, active: None, images: Vec::new(),
+            resume: None, active: None, images: Vec::new(), audio: Vec::new(),
         })));
         model.fresh_provider();
         (model, sessions)
@@ -750,6 +785,40 @@ mod tests {
             "the failed user line must be rolled back while the completed conversation survives");
         assert_eq!(retry.labels, ["earlier: Japan"], "the failed turn must preserve earlier pictures");
         assert!(store.prompts[retry.session].iter().all(|p| !p.contains("refused CLI line")), "the CLI's own next session must exclude the refused prompt");
+    }
+
+    #[test]
+    fn codex_receives_the_current_clips_with_user_and_batched_tool_inputs_only() {
+        let wav = b"RIFF\x28\0\0\0WAVEfmt \x10\0\0\0\x01\0\x02\0\xc0\x5d\0\0\0\x77\x01\0\x04\0\x10\0data\x04\0\0\0\xff\x7f\0\x80";
+        let clip = |label: &str| ModelAudio { label: label.into(), wav: wav.as_slice().into() };
+        let (mut model, sessions) = fake_model_for(CliKind::Codex);
+        assert!(model.takes_audio());
+        model.attach_audio(vec![clip("first")]).unwrap();
+        model.send_user("compare", "");
+        sessions.lock().unwrap().finish = Some(r#"<tool_call>{"name":"a","arguments":{}}</tool_call><tool_call>{"name":"b","arguments":{}}</tool_call>"#.into());
+        let calls: Vec<_> = model.poll().into_iter().filter_map(|e| match e {
+            ModelEvent::ToolCall { call_id, .. } => Some(call_id),
+            _ => None,
+        }).collect();
+        assert_eq!(calls.len(), 2);
+        model.attach_images(vec![picture("view")]).unwrap();
+        model.attach_audio(vec![clip("second")]).unwrap();
+        model.send_tool_result(&calls[1], "two", false);
+        model.attach_audio(vec![clip("third")]).unwrap();
+        model.send_tool_result(&calls[0], "one", false);
+        model.cancel();
+        model.send_user("new input", "");
+        let store = sessions.lock().unwrap();
+        assert_eq!(store.turns[0].audio[0].label, "first");
+        assert_eq!(store.turns[1].labels, ["view"]);
+        assert_eq!(store.turns[1].audio.iter().map(|c| c.label.as_str()).collect::<Vec<_>>(), ["second", "third"]);
+        assert_eq!(&*store.turns[1].audio[0].wav, wav);
+        assert!(store.turns[2].audio.is_empty());
+        for kind in [CliKind::ClaudeCode, CliKind::Agy] {
+            let mut other = CliModel::new(kind);
+            assert!(!other.takes_audio());
+            assert!(other.attach_audio(vec![clip("skipped")]).is_err());
+        }
     }
 
     #[test]

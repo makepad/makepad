@@ -1,0 +1,15 @@
+[package]
+name = "makepad-ai-swarm-local"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Multi-GPU local coding and testing mini-swarm runner over aihub sticky sessions"
+
+[[bin]]
+name = "local-swarm"
+path = "src/main.rs"
+
+[dependencies]
+makepad-ai-hub = { path = "../hub", default-features = false }
+makepad-micro-serde = { path = "../../micro_serde" }
+makepad-strict-json = { path = "../../strict_json" }

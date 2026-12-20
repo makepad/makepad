@@ -227,13 +227,22 @@ struct PendingSubmission {
 }
 
 /// Model ids preferred in order when several chat models are available.
-const PREFERRED: &[&str] = &["qwen3.8-27b", "qwen3.6-27b", "qwen3.5-9b"];
+const PREFERRED: &[&str] = &[
+    "qwen4-35b-a3b-q8",
+    "qwen4-35b-a3b-fp8",
+    "qwen4-35b-a3b-q4",
+    "qwen4-35b-a3b-iq4xs",
+    "qwen3.8-27b",
+    "qwen3.6-27b",
+    "qwen3.5-9b",
+];
 /// Reuse a live pick so send() does not wait on dead fleet boxes again.
 const PICK_TTL: Duration = Duration::from_secs(60);
 /// Skip a node that just failed connect/read for this long.
 const DEAD_TTL: Duration = Duration::from_secs(30);
 
 struct ActiveJob {
+    submitted_at: Instant,
     submission: PendingSubmission,
     base: String,
     job: String,
@@ -308,16 +317,29 @@ pub struct FleetPickCache {
     state: std::sync::Mutex<PickState>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LaneSample {
+    active: u32,
+    total: u32,
+    free: u32,
+    queue_depth: u32,
+}
+
 #[derive(Default)]
 struct PickState {
     pick: Option<CachedPick>,
+    /// Per-session sticky home picks (`session_id` -> pinned worker), so
+    /// concurrent conversations sharing one [`FleetPickCache`] stay pinned to
+    /// their own GPU slot instead of collapsing onto a single global pick.
+    session_picks: std::collections::HashMap<String, CachedPick>,
+    /// Warm prefix homes (`prefix_id` -> preferred base URL) used to bias
+    /// cold sessions sharing a prompt prefix onto a warm worker with free slots.
+    prefix_picks: std::collections::HashMap<String, String>,
     dead_until: Vec<(String, Instant)>,
-    /// Decode lanes the last probed node advertised on `/health`, keyed by
-    /// its base URL: `(base, (lanes_active, slots_total))`. One heavy
-    /// resident per box means one set of lane facts at a time, so a single
-    /// slot is the whole story. Absent for a box that advertises no lanes
-    /// — which that protocol defines as ONE lane, never as "unknown".
-    lanes: Option<(String, (u32, u32))>,
+    /// Decode lanes advertised by each probed box on `/health`, keyed by its
+    /// base URL. Absent for a box that advertises no lanes — which that
+    /// protocol defines as ONE lane, never as "unknown".
+    lanes_by_base: std::collections::HashMap<String, LaneSample>,
 }
 
 impl FleetPickCache {
@@ -350,7 +372,11 @@ impl FleetPickCache {
         } else {
             state.dead_until.push((base.to_string(), until));
         }
-        // Deliberately KEEP the cached pick even when it names this base:
+        // Evict sticky session/prefix pins pointing at the unreachable node so
+        // the next turn fails over cleanly to a healthy worker.
+        state.session_picks.retain(|_, pick| pick.base != base);
+        state.prefix_picks.retain(|_, pinned| pinned != base);
+        // Deliberately KEEP the cached global pick even when it names this base:
         // the dead-list already stops its EARLY reuse (the TTL fast path
         // checks is_dead), while the scan's last-resort stale fallback
         // needs it — clearing it here turned one flaky probe into a dead
@@ -360,6 +386,62 @@ impl FleetPickCache {
     fn remember(&self, base: String, model: String, text_fallback: bool) {
         self.lock().pick =
             Some(CachedPick { base, model, text_fallback, at: Instant::now() });
+    }
+
+    fn remember_session(
+        &self,
+        session: &str,
+        prefix: Option<&str>,
+        base: String,
+        model: String,
+        text_fallback: bool,
+    ) {
+        let at = Instant::now();
+        let entry = CachedPick {
+            base: base.clone(),
+            model: model.clone(),
+            text_fallback,
+            at,
+        };
+        let mut state = self.lock();
+        state.pick = Some(entry.clone());
+        if !session.is_empty() {
+            state.session_picks.insert(session.to_string(), entry);
+        }
+        if let Some(prefix) = prefix.filter(|p| !p.is_empty()) {
+            state.prefix_picks.entry(prefix.to_string()).or_insert(base);
+        }
+    }
+
+    fn fresh_for_session(&self, session: &str) -> Option<(String, String, bool)> {
+        if session.is_empty() {
+            return None;
+        }
+        let pick = self.lock().session_picks.get(session).cloned()?;
+        if pick.at.elapsed() < PICK_TTL && !self.is_dead(&pick.base) {
+            Some((pick.base, pick.model, pick.text_fallback))
+        } else {
+            None
+        }
+    }
+
+    fn prefix_home(&self, prefix: Option<&str>) -> Option<String> {
+        let prefix = prefix.filter(|p| !p.is_empty())?;
+        let base = self.lock().prefix_picks.get(prefix).cloned()?;
+        (!self.is_dead(&base)).then_some(base)
+    }
+
+    /// The base URL currently pinned for `session_id`, if warm and healthy.
+    pub fn pinned_base_for_session(&self, session_id: &str) -> Option<String> {
+        self.fresh_for_session(session_id.trim()).map(|(base, _, _)| base)
+    }
+
+    /// Forget any sticky binding for `session_id`.
+    pub fn forget_session(&self, session_id: &str) {
+        let key = session_id.trim();
+        if !key.is_empty() {
+            self.lock().session_picks.remove(key);
+        }
     }
 
     /// The pick if it is still warm AND its node is not on the dead list.
@@ -379,15 +461,22 @@ impl FleetPickCache {
     /// Record what `base`'s `/health` said about its decode lanes (`None`
     /// clears an earlier advert: a box that stopped advertising is a box
     /// with nothing to say, not one that kept its old numbers).
-    fn remember_lanes(&self, base: &str, lanes: Option<(u32, u32)>) {
-        self.lock().lanes = lanes.map(|l| (base.to_string(), l));
+    fn remember_lanes(&self, base: &str, lanes: Option<LaneSample>) {
+        let mut state = self.lock();
+        match lanes {
+            Some(sample) => {
+                state.lanes_by_base.insert(base.to_string(), sample);
+            }
+            None => {
+                state.lanes_by_base.remove(base);
+            }
+        }
     }
 
-    /// Lane facts for `base`, if that is the box the last probe read.
+    /// Lane facts for `base`, if that box advertised decode lanes on its last probe.
     fn lanes_for(&self, base: &str) -> Option<(u32, u32)> {
         let state = self.lock();
-        let (probed, lanes) = state.lanes.as_ref()?;
-        (probed == base).then_some(*lanes)
+        state.lanes_by_base.get(base).map(|s| (s.active, s.total))
     }
 
     /// Inspect the stale pick for the scan's last-resort fallback. A caller
@@ -419,6 +508,9 @@ pub struct FleetQwenChatProvider<T: FleetTransport> {
     max_tokens: Option<u32>,
     /// `None` preserves the serving model's default thinking mode.
     thinking: Option<bool>,
+    /// Optional explicit reasoning effort (`off` / `low` / `high` / `xhigh`).
+    /// Takes precedence over `thinking` when supplied.
+    reasoning_effort: Option<crate::protocol::ReasoningEffort>,
     /// The Claude model a turn on a hub's Claude (`claude-cli`) runs, sent as the request's
     /// `claude_model`; the hub refuses such a turn without one.
     claude_model: Option<String>,
@@ -440,8 +532,15 @@ pub struct FleetQwenChatProvider<T: FleetTransport> {
     /// keep its prompt inside it instead of being refused.
     contexts: std::collections::HashMap<String, u64>,
     /// Conversation identity for lane stickiness — one per provider
-    /// instance, which is one per session. Travels as `chat_session`.
+    /// instance, or caller-supplied via [`Self::with_session_id`]. Travels as
+    /// `chat_session`.
     conversation: String,
+    /// Optional shared-prefix key for swarm routing and cross-slot KV/DeltaNet
+    /// prefix reuse. Travels as `prefix_id`.
+    prefix_id: Option<String>,
+    /// True when the caller explicitly requested sticky-session routing via
+    /// [`Self::with_session_id`].
+    explicit_sticky: bool,
     /// The WIRE transcript: every turn exactly as this provider sent it,
     /// raw replies echoed verbatim — which is precisely what the node's
     /// lane KV holds, so each new prompt token-extends the resident state
@@ -455,7 +554,20 @@ pub struct FleetQwenChatProvider<T: FleetTransport> {
     row_images: Vec<PictureRow>,
 }
 
-type PictureRow = (ChatRole, Arc<String>, Vec<RowPicture>);
+/// Text alone is ambiguous when several calls return identical metadata.
+#[derive(Clone)]
+struct PictureRow {
+    index: usize,
+    role: ChatRole,
+    text: Arc<String>,
+    pictures: Vec<RowPicture>,
+}
+
+impl PictureRow {
+    fn present(&self, input: &TurnInput) -> bool {
+        input.messages.get(self.index).is_some_and(|m| m.role == self.role && self.text.as_str() == m.text)
+    }
+}
 
 /// A turn can evict earlier pictures and clear the wire mirror. Keep the
 /// original rows, sharing their text and encoded picture buffers.
@@ -567,6 +679,7 @@ impl<T: FleetTransport> FleetQwenChatProvider<T> {
             // their fixed ceiling, which is merely what they did before.
             max_tokens: Some(u32::MAX),
             thinking: None,
+            reasoning_effort: None,
             claude_model: None,
             excluded_models: Vec::new(),
             sample_seed: std::time::SystemTime::now()
@@ -581,6 +694,8 @@ impl<T: FleetTransport> FleetQwenChatProvider<T> {
             home: None,
             contexts: std::collections::HashMap::new(),
             conversation: Self::conversation_id(),
+            prefix_id: None,
+            explicit_sticky: false,
             wire: Vec::new(),
             pending_images: Vec::new(),
             row_images: Vec::new(),
@@ -593,9 +708,7 @@ impl<T: FleetTransport> FleetQwenChatProvider<T> {
     /// oldest for the current state. Earlier tool pictures keep their
     /// labels as a note; the person's own pictures (references) stay.
     fn remember_images(&mut self, input: &TurnInput, fresh_reader: bool) -> Result<(), String> {
-        self.row_images.retain(|(role, text, _)| {
-            input.messages.iter().any(|m| m.role == *role && m.text == text.as_str())
-        });
+        self.row_images.retain(|row| row.present(input));
         if self.pending_images.is_empty() { return Ok(()); }
         // Pictures belong to the row they came with: the person's newest line,
         // or the tool result that produced them. Hanging a tool's render on an
@@ -604,19 +717,20 @@ impl<T: FleetTransport> FleetQwenChatProvider<T> {
         let row = input.messages.last()
             .filter(|m| matches!(m.role, ChatRole::User | ChatRole::Tool))
             .ok_or("pictures go with a user line or a tool result")?;
-        let index = self.row_images.iter().position(|(role, text, _)| *role == row.role && text.as_str() == row.text)
-            .unwrap_or_else(|| {
-                self.row_images.push((row.role, Arc::new(row.text.clone()), Vec::new()));
-                self.row_images.len() - 1
+        let index = input.messages.len() - 1;
+        if self.row_images.last().is_none_or(|saved| saved.index != index) {
+            self.row_images.push(PictureRow {
+                index, role: row.role, text: Arc::new(row.text.clone()), pictures: Vec::new(),
             });
+        }
         if fresh_reader && row.role == ChatRole::Tool {
-            for (role, _, pictures) in self.row_images.iter_mut() {
-                if *role == ChatRole::Tool {
-                    pictures.iter_mut().for_each(|picture| picture.b64 = Arc::default());
+            for saved in &mut self.row_images {
+                if saved.role == ChatRole::Tool {
+                    saved.pictures.iter_mut().for_each(|picture| picture.b64 = Arc::default());
                 }
             }
         }
-        let images = &mut self.row_images[index].2;
+        let images = &mut self.row_images.last_mut().unwrap().pictures;
         images.retain(|picture| !picture.b64.is_empty());
         for image in std::mem::take(&mut self.pending_images) {
             if !images.contains(&image) { images.push(image); }
@@ -629,8 +743,8 @@ impl<T: FleetTransport> FleetQwenChatProvider<T> {
         }
         let mut distinct = HashSet::new();
         let mut oldest = 0;
-        for (index, (_, _, images)) in self.row_images.iter().enumerate().rev() {
-            distinct.extend(images.iter().filter(|picture| !picture.b64.is_empty()).map(|picture| picture.b64.as_str()));
+        for (index, saved) in self.row_images.iter().enumerate().rev() {
+            distinct.extend(saved.pictures.iter().filter(|picture| !picture.b64.is_empty()).map(|picture| picture.b64.as_str()));
             if distinct.len() > crate::protocol::MAX_CHAT_IMAGES {
                 oldest = index + 1;
                 break;
@@ -663,6 +777,43 @@ impl<T: FleetTransport> FleetQwenChatProvider<T> {
     pub fn with_thinking(mut self, thinking: Option<bool>) -> Self {
         self.thinking = thinking;
         self
+    }
+
+    /// Set Qwen4 / Qwen3.8 configurable reasoning effort (`Off`, `Low`,
+    /// `High`, `XHigh`). Takes precedence over [`Self::with_thinking`].
+    pub fn with_reasoning_effort(
+        mut self,
+        effort: Option<crate::protocol::ReasoningEffort>,
+    ) -> Self {
+        self.reasoning_effort = effort;
+        self
+    }
+
+    /// Pin this provider to an explicit sticky session id (sent as
+    /// `chat_session`). When multiple workers share a [`FleetPickCache`], each
+    /// session keeps its own GPU-node pin and cold sessions spread across the
+    /// healthiest workers with the most free decode slots.
+    pub fn with_session_id(mut self, session_id: Option<String>) -> Self {
+        if let Some(id) = session_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+            self.conversation = id;
+            self.explicit_sticky = true;
+        }
+        self
+    }
+
+    /// Attach an optional shared-prefix key (sent as `prefix_id`) for swarm
+    /// routing and cross-slot KV/DeltaNet prefix sharing.
+    pub fn with_prefix_id(mut self, prefix_id: Option<String>) -> Self {
+        self.prefix_id = prefix_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        self
+    }
+
+    pub fn session_id(&self) -> &str {
+        &self.conversation
+    }
+
+    pub fn prefix_id(&self) -> Option<&str> {
+        self.prefix_id.as_deref()
     }
 
     /// The Claude model to run when the turn goes to a hub's Claude (`claude-cli`): one of
@@ -719,11 +870,25 @@ impl<T: FleetTransport> FleetQwenChatProvider<T> {
                 return Ok(home.clone());
             }
         }
-        if let Some(pick) = self.picks.fresh().filter(|_| self.reach == ChatReach::Lan) {
-            if self.bases.contains(&pick.0)
-                && crate::fleet::role_allows(&pick.0, "chat")
-                && self.preferred_model.as_deref().is_none_or(|wanted| wanted == pick.1) {
-                return Ok(pick);
+        let sticky_mode = self.explicit_sticky || self.prefix_id.is_some();
+        if self.reach == ChatReach::Lan {
+            if let Some(pick) = self.picks.fresh_for_session(&self.conversation) {
+                if self.bases.contains(&pick.0)
+                    && crate::fleet::role_allows(&pick.0, "chat")
+                    && self.preferred_model.as_deref().is_none_or(|wanted| wanted == pick.1)
+                {
+                    self.home = Some(pick.clone());
+                    return Ok(pick);
+                }
+            }
+        }
+        if !sticky_mode {
+            if let Some(pick) = self.picks.fresh().filter(|_| self.reach == ChatReach::Lan) {
+                if self.bases.contains(&pick.0)
+                    && crate::fleet::role_allows(&pick.0, "chat")
+                    && self.preferred_model.as_deref().is_none_or(|wanted| wanted == pick.1) {
+                    return Ok(pick);
+                }
             }
         }
         if self.bases.is_empty() {
@@ -736,14 +901,24 @@ impl<T: FleetTransport> FleetQwenChatProvider<T> {
         let mut notes = ProbeNotes::default();
         self.wanted_listed.clear();
         let mut order = self.bases.clone();
-        if let Some(last) = self.picks.last_base() {
-            // The last good node goes first, but never ahead of a better tier
-            // (this machine's hub, a pinned hub): the ranking is the election.
-            let better_tier_exists = self.reach == ChatReach::Lan
-                && order.first().is_some_and(|f| crate::hub_order::tier(f) < crate::hub_order::tier(&last));
-            if let Some(i) = order.iter().position(|b| b == &last).filter(|_| !better_tier_exists) {
-                let good = order.remove(i);
-                order.insert(0, good);
+        let sticky_key: Option<String> = sticky_mode.then(|| {
+            if self.explicit_sticky {
+                self.conversation.clone()
+            } else {
+                self.prefix_id.clone().unwrap_or_else(|| self.conversation.clone())
+            }
+        });
+        let warm_prefix_base = self.picks.prefix_home(self.prefix_id.as_deref());
+        if !sticky_mode {
+            if let Some(last) = self.picks.last_base() {
+                // The last good node goes first, but never ahead of a better tier
+                // (this machine's hub, a pinned hub): the ranking is the election.
+                let better_tier_exists = self.reach == ChatReach::Lan
+                    && order.first().is_some_and(|f| crate::hub_order::tier(f) < crate::hub_order::tier(&last));
+                if let Some(i) = order.iter().position(|b| b == &last).filter(|_| !better_tier_exists) {
+                    let good = order.remove(i);
+                    order.insert(0, good);
+                }
             }
         }
         // One scan, three tiers. A chat HOME — a box whose /health
@@ -767,8 +942,8 @@ impl<T: FleetTransport> FleetQwenChatProvider<T> {
             }
         }
         for (_, group) in tiers {
-        let mut preferred = PickLadder::default();
-        let mut fallback = PickLadder::default();
+        let mut preferred = PickLadder::new(sticky_key.as_deref(), warm_prefix_base.as_deref());
+        let mut fallback = PickLadder::new(sticky_key.as_deref(), warm_prefix_base.as_deref());
         for base in group {
             if self.picks.is_dead(&base) {
                 notes.reasons.push(format!("{base}: skipped (recently unreachable)"));
@@ -777,19 +952,31 @@ impl<T: FleetTransport> FleetQwenChatProvider<T> {
             if let Some(hit) = self.probe_one(&base, &mut notes, self.preferred_model.clone().as_deref()) {
                 if let Some((model, text_fallback)) = hit.preferred {
                     let pick = (base.clone(), model, text_fallback);
-                    if hit.tier == HomeTier::FreeLane {
-                        self.picks.remember(pick.0.clone(), pick.1.clone(), pick.2);
+                    if !sticky_mode && hit.tier == HomeTier::FreeLane {
+                        self.picks.remember_session(
+                            &self.conversation,
+                            self.prefix_id.as_deref(),
+                            pick.0.clone(),
+                            pick.1.clone(),
+                            pick.2,
+                        );
                         return Ok(pick);
                     }
-                    preferred.offer(pick, hit.tier);
+                    preferred.offer(pick, hit.tier, hit.lanes);
                 }
                 if let Some((model, text_fallback)) = hit.fallback {
-                    fallback.offer((base, model, text_fallback), hit.tier);
+                    fallback.offer((base, model, text_fallback), hit.tier, hit.lanes);
                 }
             }
         }
         if let Some((base, model, text_fallback)) = preferred.best().or_else(|| self.preferred_model.is_none().then(|| fallback.best()).flatten()) {
-            self.picks.remember(base.clone(), model.clone(), text_fallback);
+            self.picks.remember_session(
+                &self.conversation,
+                self.prefix_id.as_deref(),
+                base.clone(),
+                model.clone(),
+                text_fallback,
+            );
             return Ok((base, model, text_fallback));
         }
         }
@@ -880,9 +1067,9 @@ impl<T: FleetTransport> FleetQwenChatProvider<T> {
         if let Some(context) = context {
             self.contexts.insert(base.to_string(), context);
         }
-        let lanes = parse_lanes(&health);
+        let lanes = parse_lanes_sample(&health);
         let tier = match lanes {
-            Some((active, total)) if active < total => HomeTier::FreeLane,
+            Some(sample) if sample.free > 0 && sample.active < sample.total => HomeTier::FreeLane,
             Some(_) => HomeTier::FullLanes,
             None => HomeTier::NoLanes,
         };
@@ -918,7 +1105,7 @@ impl<T: FleetTransport> FleetQwenChatProvider<T> {
             }
             // claude-cli (a hub's own Claude Code) is never a fallback pick:
             // only a client that names it gets it.
-            if row.get("backend").and_then(Value::as_str) == Some(crate::claude_cli::BACKEND) && wanted != Some(id) {
+            if (row.get("backend").and_then(Value::as_str).is_some_and(crate::chat_wire::is_fleet_cli) || crate::chat_wire::is_fleet_cli(id)) && wanted != Some(id) {
                 continue;
             }
             if !crate::fleet::role_allows(base, domain) || (domain == "chat" && !has_chat) {
@@ -980,6 +1167,7 @@ impl<T: FleetTransport> FleetQwenChatProvider<T> {
             preferred,
             fallback,
             tier,
+            lanes,
         })
     }
 
@@ -1043,10 +1231,18 @@ impl<T: FleetTransport> FleetQwenChatProvider<T> {
             .to_string();
         let open_think = resp.get("think_open").and_then(Value::as_bool)
             .unwrap_or(pending.inferred_open_think);
-        self.home = Some((pending.base.clone(), pending.model.clone(),
-            pending.body.get("domain").and_then(Value::as_str) == Some("text")));
+        let text_fallback = pending.body.get("domain").and_then(Value::as_str) == Some("text");
+        self.home = Some((pending.base.clone(), pending.model.clone(), text_fallback));
+        self.picks.remember_session(
+            &self.conversation,
+            self.prefix_id.as_deref(),
+            pending.base.clone(),
+            pending.model.clone(),
+            text_fallback,
+        );
         if self.reach == ChatReach::Machine { pending.retries = 0; }
         self.active = Some(ActiveJob {
+            submitted_at: self.transport.now(),
             base: pending.base.clone(), submission: pending, job, delivered: 0, finished: false,
             last_note: String::new(), gen_tokens: 0, think_tokens: None,
             think_opened: false, open_think, visible_tokens: None,
@@ -1062,7 +1258,16 @@ impl<T: FleetTransport> FleetQwenChatProvider<T> {
         pending: &PendingSubmission,
         notes: &mut ProbeNotes,
     ) -> Option<(String, String, bool)> {
-        let mut ladder = PickLadder::default();
+        let sticky_mode = self.explicit_sticky || self.prefix_id.is_some();
+        let sticky_key: Option<String> = sticky_mode.then(|| {
+            if self.explicit_sticky {
+                self.conversation.clone()
+            } else {
+                self.prefix_id.clone().unwrap_or_else(|| self.conversation.clone())
+            }
+        });
+        let warm_prefix_base = self.picks.prefix_home(self.prefix_id.as_deref());
+        let mut ladder = PickLadder::new(sticky_key.as_deref(), warm_prefix_base.as_deref());
         for base in bases {
             if self.cancelled() {
                 return None;
@@ -1071,8 +1276,8 @@ impl<T: FleetTransport> FleetQwenChatProvider<T> {
                 if let Some((model, text_fallback)) = hit.preferred {
                     let domain = if text_fallback { "text" } else { "chat" };
                     if pending.body.get("domain").and_then(Value::as_str) == Some(domain) {
-                        ladder.offer((base, model, text_fallback), hit.tier);
-                        if hit.tier == HomeTier::FreeLane { break; }
+                        ladder.offer((base, model, text_fallback), hit.tier, hit.lanes);
+                        if !sticky_mode && hit.tier == HomeTier::FreeLane { break; }
                     } else {
                         notes.reasons.push(format!("{base}: {} has incompatible domain {domain}", pending.model));
                     }
@@ -1124,7 +1329,13 @@ impl<T: FleetTransport> FleetQwenChatProvider<T> {
             return Vec::new();
         }
         let result = if let Some((base, model, text_fallback)) = pick {
-            self.picks.remember(base.clone(), model, text_fallback);
+            self.picks.remember_session(
+                &self.conversation,
+                self.prefix_id.as_deref(),
+                base.clone(),
+                model,
+                text_fallback,
+            );
             pending.base = base;
             self.submit(pending)
         } else {
@@ -1157,22 +1368,71 @@ struct NodePicks {
     preferred: Option<(String, bool)>,
     fallback: Option<(String, bool)>,
     tier: HomeTier,
+    lanes: Option<LaneSample>,
 }
 
-#[derive(Default)]
-struct PickLadder {
-    free: Option<(String, String, bool)>,
-    full: Option<(String, String, bool)>,
-    laneless: Option<(String, String, bool)>,
+type LadderScore = (bool, u32, std::cmp::Reverse<u32>, std::cmp::Reverse<u32>, u64);
+
+struct PickLadder<'a> {
+    sticky_key: Option<&'a str>,
+    warm_prefix_base: Option<&'a str>,
+    seen: u64,
+    free: Option<(LadderScore, (String, String, bool))>,
+    full: Option<(LadderScore, (String, String, bool))>,
+    laneless: Option<(LadderScore, (String, String, bool))>,
 }
 
-impl PickLadder {
-    fn offer(&mut self, pick: (String, String, bool), tier: HomeTier) {
-        match tier {
-            HomeTier::FreeLane if self.free.is_none() => self.free = Some(pick),
-            HomeTier::FullLanes if self.full.is_none() => self.full = Some(pick),
-            HomeTier::NoLanes if self.laneless.is_none() => self.laneless = Some(pick),
-            _ => {}
+fn sticky_node_hash(key: &str, base: &str) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in key.as_bytes().iter().chain(b"|").chain(base.trim_end_matches('/').as_bytes()) {
+        hash ^= *byte as u64;
+        hash = hash.wrapping_mul(0x1000_0000_01b3);
+    }
+    hash
+}
+
+impl<'a> PickLadder<'a> {
+    fn new(sticky_key: Option<&'a str>, warm_prefix_base: Option<&'a str>) -> Self {
+        Self {
+            sticky_key,
+            warm_prefix_base,
+            seen: 0,
+            free: None,
+            full: None,
+            laneless: None,
+        }
+    }
+
+    fn score(&mut self, base: &str, tier: HomeTier, lanes: Option<LaneSample>) -> LadderScore {
+        let order = self.seen;
+        self.seen = self.seen.saturating_add(1);
+        let prefix_warm = tier == HomeTier::FreeLane
+            && self
+                .warm_prefix_base
+                .is_some_and(|warm| warm.trim_end_matches('/') == base.trim_end_matches('/'));
+        let (free, active, queue_depth) = lanes.map_or((0, 0, 0), |s| (s.free, s.active, s.queue_depth));
+        let tiebreak = match self.sticky_key {
+            Some(key) => sticky_node_hash(key, base),
+            None => u64::MAX - order,
+        };
+        (
+            prefix_warm,
+            free,
+            std::cmp::Reverse(active),
+            std::cmp::Reverse(queue_depth),
+            tiebreak,
+        )
+    }
+
+    fn offer(&mut self, pick: (String, String, bool), tier: HomeTier, lanes: Option<LaneSample>) {
+        let score = self.score(&pick.0, tier, lanes);
+        let slot = match tier {
+            HomeTier::FreeLane => &mut self.free,
+            HomeTier::FullLanes => &mut self.full,
+            HomeTier::NoLanes => &mut self.laneless,
+        };
+        if slot.as_ref().is_none_or(|(best, _)| score > *best) {
+            *slot = Some((score, pick));
         }
     }
 
@@ -1180,6 +1440,7 @@ impl PickLadder {
         self.free
             .or(self.full)
             .or(self.laneless)
+            .map(|(_, pick)| pick)
     }
 }
 
@@ -1281,7 +1542,10 @@ pub(crate) fn probe_node_chat_offers<T: FleetTransport>(transport: &mut T, base:
         let Some(id) = row.get("id").and_then(Value::as_str) else { continue };
         let eligible = match domain {
             "chat" => has_chat,
-            "text" => id.to_ascii_lowercase().contains("qwen"),
+            "text" => {
+                let lower = id.to_ascii_lowercase();
+                lower.contains("qwen") || lower.starts_with("minimax-m3")
+            }
             _ => false,
         };
         if !eligible || !crate::fleet::role_allows(base, domain) || row.get("available").and_then(Value::as_bool) != Some(true) {
@@ -1346,13 +1610,17 @@ impl<T: FleetTransport> ChatProvider for FleetQwenChatProvider<T> {
     /// Pinned to the hub's Claude (`claude-cli`), the model reasons on
     /// its own channel; the fleet's Qwen reasons in text.
     fn reasons_natively(&self) -> bool {
-        self.preferred_model.as_deref() == Some(crate::claude_cli::MODEL_ID)
+        self.preferred_model.as_deref().is_some_and(crate::chat_wire::is_fleet_cli)
     }
 
     /// Pinned to a hub's Claude, this is the fleet's Claude: a cloud model
     /// (it runs at Anthropic), whatever route reaches it.
     fn kind(&self) -> ProviderKind {
-        if self.reasons_natively() { ProviderKind::FleetClaude } else { ProviderKind::FleetQwen }
+        match self.preferred_model.as_deref() {
+            Some(crate::claude_cli::MODEL_ID) => ProviderKind::FleetClaude,
+            Some(crate::codex_hub::MODEL_ID) => ProviderKind::FleetCodex,
+            _ => ProviderKind::FleetQwen,
+        }
     }
 
     fn availability(&mut self) -> ProviderAvailability {
@@ -1378,15 +1646,15 @@ impl<T: FleetTransport> ChatProvider for FleetQwenChatProvider<T> {
         }
         if self.reach == ChatReach::Lan { tap_turn_input(input); }
         let (base, model, text_fallback) = self.probe()?;
-        if text_fallback && (!self.pending_images.is_empty() || self.row_images.iter().any(|(role, text, _)| {
-            input.messages.iter().any(|m| m.role == *role && m.text == text.as_str())
-        })) {
+        if text_fallback && (!self.pending_images.is_empty() || self.row_images.iter().any(|row| row.present(input))) {
             return Err("this node's model cannot look at pictures".into());
         }
-        self.remember_images(input, self.reasons_natively() || model == crate::claude_cli::MODEL_ID)?;
+        self.remember_images(input, self.reasons_natively() || crate::chat_wire::is_fleet_cli(&model))?;
         // Older nodes do not advertise the prefill shape, so retain the
         // historical model/request inference only as a compatibility fallback.
-        let inferred_open_think = self.thinking != Some(false)
+        let thinking_disabled = self.reasoning_effort == Some(crate::protocol::ReasoningEffort::Off)
+            || (self.reasoning_effort.is_none() && self.thinking == Some(false));
+        let inferred_open_think = !thinking_disabled
             && crate::protocol::model_uses_open_think(&model);
         // The WIRE transcript is append-only, mirroring the lane's KV: turns
         // already sent are reused byte-for-byte (raw assistant replies
@@ -1425,12 +1693,15 @@ impl<T: FleetTransport> ChatProvider for FleetQwenChatProvider<T> {
             };
             self.wire.push(Arc::new(WireTurn { role: m.role, wire_role, text }));
         }
+        // Picture rows are ordered by transcript index. Walk them once
+        // alongside the wire rows, including superseded references.
+        let mut rows = self.row_images.iter().peekable();
         let messages: Vec<Value> = self
             .wire
             .iter()
-            .zip(&input.messages)
-            .map(|(w, m)| {
-                match self.row_images.iter().find(|(role, text, _)| *role == m.role && text.as_str() == m.text).map(|(_, _, pictures)| pictures) {
+            .enumerate()
+            .map(|(index, w)| {
+                match rows.next_if(|row| row.index == index).map(|row| &row.pictures) {
                     Some(pictures) if pictures.iter().all(|picture| picture.b64.is_empty()) => json::obj(vec![
                         ("role", json::s(w.wire_role)),
                         ("text", json::s(format!("{}{}", w.text, superseded_note(pictures)))),
@@ -1470,11 +1741,20 @@ impl<T: FleetTransport> ChatProvider for FleetQwenChatProvider<T> {
             ("chat_session", json::s(self.conversation.clone())),
             ("chat_messages", Value::Arr(messages)),
         ];
+        if let Some(prefix_id) = self.prefix_id.as_ref() {
+            fields.push(("prefix_id", json::s(prefix_id.clone())));
+        }
         if let Some(max_tokens) = self.max_tokens {
             fields.push(("max_tokens", Value::Int(max_tokens as i64)));
         }
         if let Some(thinking) = self.thinking {
             fields.push(("thinking", Value::Bool(thinking)));
+        } else if self.reasoning_effort == Some(crate::protocol::ReasoningEffort::Off) {
+            // Preserve compatibility with older nodes that only inspect `thinking`.
+            fields.push(("thinking", Value::Bool(false)));
+        }
+        if let Some(effort) = self.reasoning_effort {
+            fields.push(("reasoning_effort", json::s(effort.as_str())));
         }
         if let Some(claude) = self.claude_model.as_ref().filter(|_| model == crate::claude_cli::MODEL_ID) {
             fields.push(("claude_model", json::s(claude.clone())));
@@ -1558,7 +1838,19 @@ impl<T: FleetTransport> ChatProvider for FleetQwenChatProvider<T> {
             return vec![ProviderEvent::Error(format!("{}: {}", active.base, bounded_reason(reason)))];
         }
         let mut events = Vec::new();
-        if let Some((note, permille)) = job_status_note(&status) {
+        // A fleet CLI can withhold the whole reply until the final tool call.
+        // Report elapsed time only on a successful, running job response.
+        // The proxy's silence watchdog still covers a lost connection.
+        let progress = job_status_note(&status).or_else(|| {
+            let model = active.submission.model.as_str();
+            if !crate::chat_wire::is_fleet_cli(model) || status.get("state").and_then(Value::as_str) != Some("running") {
+                return None;
+            }
+            let elapsed = self.transport.now().saturating_duration_since(active.submitted_at);
+            let name = if model == crate::codex_hub::MODEL_ID { "Codex" } else { "Claude" };
+            Some((format!("{name} working · {} s", elapsed.as_secs()), 0))
+        });
+        if let Some((note, permille)) = progress {
             if note != active.last_note {
                 active.last_note = note.clone();
                 events.push(ProviderEvent::Status { note, permille });
@@ -1796,18 +2088,34 @@ fn parse_decode_tokens(stage: &str) -> Option<u32> {
     digits.parse().ok()
 }
 
-/// `(lanes_active, slots_total)` from an asset-ai `/health.lanes` block.
-/// The block's ABSENCE is that protocol's way of saying "one lane"; this
-/// returns `None` there too, so a consumer shows nothing rather than a
-/// meaningless "1/1".
-fn parse_lanes(health: &Value) -> Option<(u32, u32)> {
+fn parse_lanes_sample(health: &Value) -> Option<LaneSample> {
     let lanes = health.get("lanes")?;
     let total = lanes.get("slots_total").and_then(Value::as_u64)?;
     let active = lanes.get("lanes_active").and_then(Value::as_u64)?;
     if total == 0 {
         return None;
     }
-    Some((active.min(u32::MAX as u64) as u32, total.min(u32::MAX as u64) as u32))
+    let claimed = lanes.get("slots_claimed").and_then(Value::as_u64);
+    let free = lanes
+        .get("slots_free")
+        .and_then(Value::as_u64)
+        .map(|f| f.min(total))
+        .unwrap_or_else(|| total.saturating_sub(claimed.unwrap_or(active).max(active)));
+    let queue_depth = lanes.get("queue_depth").and_then(Value::as_u64).unwrap_or(0);
+    Some(LaneSample {
+        active: active.min(u32::MAX as u64) as u32,
+        total: total.min(u32::MAX as u64) as u32,
+        free: free.min(u32::MAX as u64) as u32,
+        queue_depth: queue_depth.min(u32::MAX as u64) as u32,
+    })
+}
+
+/// `(lanes_active, slots_total)` from an asset-ai `/health.lanes` block.
+/// The block's ABSENCE is that protocol's way of saying "one lane"; this
+/// returns `None` there too, so a consumer shows nothing rather than a
+/// meaningless "1/1".
+fn parse_lanes(health: &Value) -> Option<(u32, u32)> {
+    parse_lanes_sample(health).map(|s| (s.active, s.total))
 }
 
 fn is_active_download(stage: &str, permille: u16) -> bool {
@@ -1934,6 +2242,7 @@ mod wire_transcript_tests {
     /// every /generate body, and replies each job poll from a queue.
     #[derive(Clone, Default)]
     struct Scripted {
+        clock: Option<Instant>,
         generates: Rc<RefCell<Vec<Value>>>,
         cancels: Rc<RefCell<Vec<String>>>,
         gets: Rc<RefCell<Vec<String>>>,
@@ -1941,11 +2250,13 @@ mod wire_transcript_tests {
         replies: Rc<RefCell<VecDeque<String>>>,
         polls: Rc<RefCell<VecDeque<Value>>>,
         think_open: Rc<RefCell<Option<bool>>>,
-        /// The node serves only a hub's claude-cli model.
-        claude_only: bool,
+        /// Restrict this node to a single fleet CLI model.
+        cli_only: Option<&'static str>,
     }
 
     impl FleetTransport for Scripted {
+        fn now(&self) -> Instant { self.clock.unwrap_or_else(Instant::now) }
+
         fn post_json(&mut self, url: &str, body: &Value) -> Result<Value, String> {
             if url.ends_with("/cancel") {
                 self.cancels.borrow_mut().push(url.to_string());
@@ -1975,20 +2286,21 @@ mod wire_transcript_tests {
                 ]));
             }
             if url.ends_with("/models") {
-                let claude = json::obj(vec![
-                    ("id", json::s("claude-cli")),
+                let cli_row = |id| json::obj(vec![
+                    ("id", json::s(id)),
                     ("domain", json::s("chat")),
-                    ("backend", json::s("claude-cli")),
+                    ("backend", json::s(id)),
                     ("available", Value::Bool(true)),
                     ("state", json::s("ready")),
                 ]);
-                if self.claude_only {
-                    return Ok(json::obj(vec![("models", Value::Arr(vec![claude]))]));
+                if let Some(id) = self.cli_only {
+                    return Ok(json::obj(vec![("models", Value::Arr(vec![cli_row(id)]))]));
                 }
                 return Ok(json::obj(vec![(
                     "models",
                     Value::Arr(vec![
-                        claude,
+                        cli_row("claude-cli"),
+                        cli_row("codex-cli"),
                         json::obj(vec![
                             ("id", json::s("qwen3.8-27b")),
                             ("domain", json::s("chat")),
@@ -2154,10 +2466,12 @@ mod wire_transcript_tests {
     }
 
     #[test]
-    fn claude_cli_is_picked_only_when_named() {
-        let transport = Scripted { claude_only: true, ..Scripted::default() };
-        let mut provider = FleetQwenChatProvider::new(transport.clone(), vec!["http://n1:1".into()]);
-        assert!(matches!(provider.availability(), ProviderAvailability::Unavailable { .. }));
+    fn fleet_cli_is_picked_only_when_named() {
+        for id in ["codex-cli", "claude-cli"] {
+            let transport = Scripted { cli_only: Some(id), ..Scripted::default() };
+            let mut provider = FleetQwenChatProvider::new(transport, vec!["http://n1:1".into()]);
+            assert!(matches!(provider.availability(), ProviderAvailability::Unavailable { .. }));
+        }
         let transport = Scripted::default();
         // A picked Claude model rides only on a turn to the hub's Claude.
         let mut provider = FleetQwenChatProvider::new(transport.clone(), vec!["http://n1:1".into()])
@@ -2189,6 +2503,44 @@ mod wire_transcript_tests {
         assert_eq!(claude.kind(), ProviderKind::FleetClaude);
         assert_eq!(claude.kind().locality(), crate::chat_wire::Locality::Cloud);
         assert_eq!(ProviderKind::from_slug("fleet-claude"), Some(ProviderKind::FleetClaude));
+    }
+
+    #[test]
+    fn quiet_codex_turn_reports_elapsed_time_only_while_the_hub_confirms_it_runs() {
+        let start = Instant::now();
+        let transport = Scripted { clock: Some(start), cli_only: Some("codex-cli"), ..Scripted::default() };
+        let mut provider = FleetQwenChatProvider::new(transport.clone(), vec!["http://n1:1".into()])
+            .with_preferred_model(Some("codex-cli".into()));
+        provider.begin_turn(&TurnInput::new("tools", vec![user("draw")])).unwrap();
+        let running = json::obj(vec![("state", json::s("running")), ("stage", json::s("codex: generating"))]);
+        for seconds in [0, 20, 40, 61] {
+            transport.polls.borrow_mut().push_back(running.clone());
+            provider.transport.clock = Some(start + Duration::from_secs(seconds));
+            assert!(matches!(&provider.poll()[..], [ProviderEvent::Status { note, .. }]
+                if note == &format!("Codex working · {seconds} s")));
+        }
+        transport.polls.borrow_mut().push_back(running);
+        assert!(provider.poll().is_empty());
+        transport.replies.borrow_mut().push_back("ready".to_string());
+        assert!(provider.poll().iter().any(|e| matches!(e, ProviderEvent::Done { text } if text == "ready")));
+        assert!(transport.cancels.borrow().is_empty());
+        assert_eq!(transport.generates.borrow().len(), 1);
+    }
+
+    #[test]
+    fn fleet_codex_sends_game_context_to_the_explicit_cloud_model() {
+        let transport = Scripted { cli_only: Some("codex-cli"), ..Scripted::default() };
+        let mut provider = FleetQwenChatProvider::new(transport.clone(), vec!["http://n1:1".into()])
+            .with_preferred_model(Some("codex-cli".into()));
+        assert_eq!(provider.kind(), ProviderKind::FleetCodex);
+        assert!(provider.reasons_natively());
+        assert_eq!(provider.kind().locality(), crate::chat_wire::Locality::Cloud);
+        provider.begin_turn(&TurnInput::new("game tools", vec![user("make a two-player game")])).unwrap();
+        let requests = transport.generates.borrow();
+        let body = &requests[0];
+        assert_eq!(body.get("model").and_then(Value::as_str), Some("codex-cli"));
+        assert_eq!(body.get("chat_system").and_then(Value::as_str), Some("game tools"));
+        assert!(body.get("claude_model").is_none());
     }
 
     /// A hub without Claude says nothing per node: the picker gets one line.
@@ -2365,6 +2717,27 @@ mod wire_transcript_tests {
     }
 
     #[test]
+    fn repeated_tool_text_does_not_move_the_latest_picture_to_an_earlier_row() {
+        let transport = Scripted::default();
+        let mut provider = FleetQwenChatProvider::new(transport.clone(), vec!["http://n1:1".into()]);
+        let result = || ChatMessage { role: ChatRole::Tool, text: "One rendered frame".into() };
+        let mut draft = TurnInput::new("SYS", vec![user("Compare"), assistant("First"), result()]);
+        let picture = |label: &str| RowPicture { label: label.to_string(), b64: Arc::new("AQID".into()) };
+        provider.pending_images.push(picture("reference"));
+        provider.remember_images(&draft, true).unwrap();
+        draft.messages.extend([assistant("Second"), result()]);
+        provider.pending_images.push(picture("revision"));
+        provider.remember_images(&draft, true).unwrap();
+        provider.begin_turn(&draft).unwrap();
+        let sent = transport.generates.borrow();
+        let rows = sent[0].get("chat_messages").and_then(Value::as_arr).unwrap();
+        assert!(rows[2].get("images").is_none());
+        assert!(rows[2].get("text").and_then(Value::as_str).unwrap().contains("reference"));
+        assert!(rows[4].get("images").is_some());
+        assert!(rows[4].get("text").and_then(Value::as_str).unwrap().contains("revision"));
+    }
+
+    #[test]
     fn inline_images_follow_their_user_row_into_later_turns() {
         let transport = Scripted::default();
         transport.replies.borrow_mut().push_back("\n</think>\n\nA red coaster.".into());
@@ -2496,6 +2869,168 @@ mod wire_transcript_tests {
         drain_done(&mut p);
         let g3 = t.generates.borrow()[2].clone();
         assert_eq!(wire_messages(&g3).len(), 1, "mirror rebuilt from the new history");
+    }
+
+    #[test]
+    fn reasoning_effort_and_prefix_id_forward_cleanly_with_backwards_compat() {
+        use crate::protocol::ReasoningEffort;
+
+        let t = Scripted::default();
+        let mut p = FleetQwenChatProvider::new(t.clone(), vec!["http://n1:1".into()])
+            .with_reasoning_effort(Some(ReasoningEffort::Low))
+            .with_session_id(Some("swarm-agent-7".into()))
+            .with_prefix_id(Some("workspace-prefix-1".into()));
+        p.begin_turn(&TurnInput::new("SYS", vec![user("fix test")])).unwrap();
+        let body = &t.generates.borrow()[0];
+        assert_eq!(body.get("reasoning_effort").and_then(Value::as_str), Some("low"));
+        assert!(body.get("thinking").is_none());
+        assert_eq!(body.get("chat_session").and_then(Value::as_str), Some("swarm-agent-7"));
+        assert_eq!(body.get("prefix_id").and_then(Value::as_str), Some("workspace-prefix-1"));
+
+        // Off emits both reasoning_effort="off" and legacy thinking=false for older hubs.
+        let t_off = Scripted::default();
+        let mut p_off = FleetQwenChatProvider::new(t_off.clone(), vec!["http://n1:1".into()])
+            .with_reasoning_effort(Some(ReasoningEffort::Off));
+        p_off.begin_turn(&TurnInput::new("SYS", vec![user("ping")])).unwrap();
+        let body_off = &t_off.generates.borrow()[0];
+        assert_eq!(body_off.get("reasoning_effort").and_then(Value::as_str), Some("off"));
+        assert_eq!(body_off.get("thinking").and_then(Value::as_bool), Some(false));
+    }
+
+    #[test]
+    fn sticky_session_providers_pick_highest_free_slots_stay_pinned_and_fail_over() {
+        #[derive(Clone)]
+        struct FleetCluster {
+            state: Rc<RefCell<ClusterState>>,
+        }
+        struct ClusterState {
+            lanes: std::collections::HashMap<String, (u64, u64, u64)>, // (active, claimed, total)
+            models: std::collections::HashMap<String, String>,
+            down: HashSet<String>,
+            posts: Vec<(String, Value)>,
+            gets: Vec<String>,
+        }
+        impl FleetTransport for FleetCluster {
+            fn post_json_detailed(&mut self, url: &str, body: &Value) -> Result<Value, FleetError> {
+                let base = url.trim_end_matches("/generate").to_string();
+                let mut st = self.state.borrow_mut();
+                if st.down.contains(&base) {
+                    return Err(FleetError::Connection("node down".into()));
+                }
+                st.posts.push((base, body.clone()));
+                let id = st.posts.len();
+                Ok(json::obj(vec![("job_id", json::s(format!("job-{id}")))]))
+            }
+            fn post_json(&mut self, url: &str, body: &Value) -> Result<Value, String> {
+                self.post_json_detailed(url, body).map_err(|e| e.to_string())
+            }
+            fn get_json_detailed(&mut self, url: &str) -> Result<Value, FleetError> {
+                let mut st = self.state.borrow_mut();
+                st.gets.push(url.to_string());
+                let base = url.split("/health").next()
+                    .and_then(|s| s.split("/models").next())
+                    .and_then(|s| s.split("/job/").next())
+                    .unwrap_or("")
+                    .to_string();
+                if st.down.contains(&base) {
+                    return Err(FleetError::Connection("connect refused".into()));
+                }
+                if url.ends_with("/health") {
+                    let (active, claimed, total) = st.lanes[&base];
+                    return Ok(json::obj(vec![
+                        ("capabilities", Value::Arr(vec![json::s("chat")])),
+                        ("lanes", json::obj(vec![
+                            ("lanes_active", Value::Int(active as i64)),
+                            ("slots_claimed", Value::Int(claimed as i64)),
+                            ("slots_free", Value::Int(total.saturating_sub(claimed) as i64)),
+                            ("slots_total", Value::Int(total as i64)),
+                            ("context_per_slot", Value::Int(65_536)),
+                        ])),
+                    ]));
+                }
+                if url.ends_with("/models") {
+                    let model_id = st.models[&base].clone();
+                    return Ok(json::obj(vec![("models", Value::Arr(vec![
+                        json::obj(vec![
+                            ("id", json::s(model_id)),
+                            ("domain", json::s("chat")),
+                            ("available", Value::Bool(true)),
+                            ("state", json::s("loaded")),
+                        ]),
+                        json::obj(vec![
+                            ("id", json::s("qwen3.8-27b")),
+                            ("domain", json::s("chat")),
+                            ("available", Value::Bool(true)),
+                            ("state", json::s("loaded")),
+                        ]),
+                    ]))]));
+                }
+                Ok(json::obj(vec![
+                    ("state", json::s("done")),
+                    ("partial_text", json::s("\n</think>\n\nok")),
+                    ("text", json::s("")),
+                ]))
+            }
+            fn get_json(&mut self, url: &str) -> Result<Value, String> {
+                self.get_json_detailed(url).map_err(|e| e.to_string())
+            }
+        }
+
+        let n1 = "http://192.0.2.31:8123".to_string();
+        let n2 = "http://192.0.2.32:8123".to_string();
+        let n3 = "http://192.0.2.33:8123".to_string();
+        let cluster = FleetCluster {
+            state: Rc::new(RefCell::new(ClusterState {
+                lanes: std::collections::HashMap::from([
+                    (n1.clone(), (1, 1, 2)),  // 1 free slot
+                    (n2.clone(), (1, 2, 12)), // 10 free slots (highest!)
+                    (n3.clone(), (0, 1, 4)),  // 3 free slots
+                ]),
+                models: std::collections::HashMap::from([
+                    (n1.clone(), "qwen4-35b-a3b-iq4xs".into()),
+                    (n2.clone(), "qwen4-35b-a3b-q8".into()),
+                    (n3.clone(), "qwen4-35b-a3b-q4".into()),
+                ]),
+                down: HashSet::new(),
+                posts: Vec::new(),
+                gets: Vec::new(),
+            })),
+        };
+        let bases = vec![n1.clone(), n2.clone(), n3.clone()];
+        let cache = Arc::new(FleetPickCache::new());
+
+        // Turn 1: picks n2 (most free slots) and chooses Qwen4 ahead of Qwen3.8.
+        let mut p1 = FleetQwenChatProvider::with_pick_cache(cluster.clone(), bases.clone(), cache.clone())
+            .with_session_id(Some("coder-alpha".into()));
+        p1.begin_turn(&TurnInput::new("SYS", vec![user("turn 1")])).unwrap();
+        assert_eq!(cluster.state.borrow().posts[0].0, n2);
+        assert_eq!(
+            cluster.state.borrow().posts[0].1.get("model").and_then(Value::as_str),
+            Some("qwen4-35b-a3b-q8")
+        );
+        assert_eq!(cache.pinned_base_for_session("coder-alpha").as_deref(), Some(n2.as_str()));
+
+        // Turn 2 from a reconstructed provider with the same session_id + shared cache hits n2 with ZERO re-probes!
+        let gets_before = cluster.state.borrow().gets.len();
+        let mut p1_resumed = FleetQwenChatProvider::with_pick_cache(cluster.clone(), bases.clone(), cache.clone())
+            .with_session_id(Some("coder-alpha".into()));
+        p1_resumed.begin_turn(&TurnInput::new("SYS", vec![user("turn 2")])).unwrap();
+        assert_eq!(cluster.state.borrow().gets.len(), gets_before, "sticky cache avoids re-probing");
+        assert_eq!(cluster.state.borrow().posts[1].0, n2);
+
+        // Failover: when n2 goes down and is marked dead, coder-alpha moves to n3 (next most free slots: 3 > 1).
+        cluster.state.borrow_mut().down.insert(n2.clone());
+        cache.mark_dead(&n2);
+        assert_eq!(cache.pinned_base_for_session("coder-alpha"), None);
+        let mut p1_failover = FleetQwenChatProvider::with_pick_cache(cluster.clone(), bases, cache.clone())
+            .with_session_id(Some("coder-alpha".into()));
+        p1_failover.begin_turn(&TurnInput::new("SYS", vec![user("turn 3")])).unwrap();
+        assert_eq!(cluster.state.borrow().posts[2].0, n3);
+        assert_eq!(
+            cluster.state.borrow().posts[2].1.get("model").and_then(Value::as_str),
+            Some("qwen4-35b-a3b-q4")
+        );
+        assert_eq!(cache.pinned_base_for_session("coder-alpha").as_deref(), Some(n3.as_str()));
     }
 }
 

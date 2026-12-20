@@ -239,7 +239,11 @@ fn route_label(route: &ChatRoute) -> String {
 /// A hub model as the person knows it: the hub's Claude is "Claude Code",
 /// a weights id reads as `Qwen3.5 4B`.
 fn model_display(model: &str) -> String {
-    if model == HUB_CLAUDE_MODEL { "Claude Code".to_string() } else { model_short_name(Path::new(model)) }
+    match model {
+        HUB_CLAUDE_MODEL => "Claude Code".to_string(),
+        crate::state::HUB_CODEX_MODEL => "Codex".to_string(),
+        other => model_short_name(Path::new(other)),
+    }
 }
 
 /// One offer's menu label: `AI hub · 222 · Claude Code`.
@@ -272,7 +276,7 @@ pub(super) fn hub_rows(weights: Option<&Path>, has_runtime: bool, local_only: bo
 }
 
 fn offer_rows(offers: &[HubOffer], weights: Option<&Path>, has_runtime: bool, local_only: bool) -> Vec<ProviderRow> {
-    let elected = offers.iter().position(|o| o.model != HUB_CLAUDE_MODEL && o.backend != HUB_CLAUDE_MODEL);
+    let elected = offers.iter().position(|o| !makepad_ai_hub::chat_wire::is_fleet_cli(&o.model) && !makepad_ai_hub::chat_wire::is_fleet_cli(&o.backend));
     let mut rows = vec![match elected {
         Some(at) => ProviderRow { choice: ProviderChoice::Local, label: offer_label(&offers[at]), unavailable: None },
         None if has_runtime => ProviderRow { choice: ProviderChoice::Local, label: local_label(weights), unavailable: None },
@@ -429,7 +433,7 @@ impl LocalModel {
         let wake: Option<makepad_ai_hub::local_llm::WakeHook> = Some(Arc::new(SignalToUI::set_ui_signal));
         // The chat's turns are tool-driven, with the person waiting: the model
         // goes by small steps instead of reasoning for minutes before the first.
-        let thinking = (self.hub_model.as_deref() != Some(crate::state::HUB_CLAUDE_MODEL)).then_some(false);
+        let thinking = (!self.hub_model.as_deref().is_some_and(makepad_ai_hub::chat_wire::is_fleet_cli)).then_some(false);
         self.session = Some(HubChatSession::start(HubChatConfig {
             reach: ChatReach::Lan,
             llm,
@@ -841,6 +845,7 @@ mod tests {
         let claude = ChatRoute::Fleet { base: "https://192.0.2.91:8124".into(), model: HUB_CLAUDE_MODEL.into() };
         assert_eq!(route_label(&claude), "AI hub · 91 · Claude Code");
         assert_eq!(makepad_ai_hub::claude_cli::MODEL_ID, HUB_CLAUDE_MODEL);
+        assert_eq!(makepad_ai_hub::codex_hub::MODEL_ID, crate::state::HUB_CODEX_MODEL);
         assert_eq!(route_picture_room(Some(&route)), PictureRoom::Fits(MAX_TOOL_IMAGES), "the elected fleet node keeps its current picture room");
         assert_eq!(route_picture_room(Some(&ChatRoute::MachineNode { port: 8123 })), PictureRoom::Fits(MAX_TOOL_IMAGES), "a loopback node also takes pictures");
         assert_eq!(route_picture_room(Some(&ChatRoute::InProcess { model: "chat.gguf".into() })), PictureRoom::NoPictures, "the text-only in-process worker must leave pictures attached");

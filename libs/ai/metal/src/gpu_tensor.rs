@@ -168,8 +168,8 @@ fn unary(x: &GpuTensor, op: i16) -> Result<GpuTensor, String> {
 }
 pub fn silu(x: &GpuTensor) -> Result<GpuTensor, String> { unary(x, 106) }
 pub fn gelu(x: &GpuTensor) -> Result<GpuTensor, String> { unary(x, 103) }
-// Preserve step 2's public arithmetic: this entry used the tanh GELU kernel.
-pub fn gelu_erf(x: &GpuTensor) -> Result<GpuTensor, String> { gelu(x) }
+/// `0.5 x (1 + erf(x / sqrt 2))`; the kernel's erf is within 1.5e-7 (Abramowitz-Stegun 7.1.26).
+pub fn gelu_erf(x: &GpuTensor) -> Result<GpuTensor, String> { unary(x, 104) }
 pub fn relu(x: &GpuTensor) -> Result<GpuTensor, String> { unary(x, 101) }
 
 pub fn slice_rows(x: &GpuTensor, start: usize, count: usize) -> Result<GpuTensor, String> {
@@ -280,20 +280,51 @@ pub fn gather_rows_colblock(
     Ok(tensor(out_rows, block_cols, out))
 }
 
+/// A `[1, cols]` view of `t`'s values from `start`; it shares storage and ordering.
+fn row_view(t: &GpuTensor, start: usize, cols: usize) -> Result<GpuTensor, String> {
+    shim::tensor_thread_guard()?;
+    if start.checked_add(cols).is_none_or(|end| end > t.rows * t.cols) { return Err("metal row view extent".into()); }
+    let storage = t.storage.try_borrow().map_err(|_| "metal row view borrow".to_string())?;
+    Ok(from_buffer(1, cols, storage.buffer.clone(), storage.offset + start * 4, t.writer_batch.get()))
+}
+
+/// `LN(x) * (1 + mods[scale_off..][..cols]) + mods[shift_off..][..cols]`, per row.
 pub fn layer_norm_mod(x: &GpuTensor, mods: &GpuTensor, scale_off: usize, shift_off: usize, eps: f32) -> Result<GpuTensor, String> {
+    let shift = row_view(mods, shift_off, x.cols)?;
+    let mut ones = HostOutput::with_capacity(x.cols)?;
+    ones.extend(std::iter::repeat_n(1.0, x.cols));
+    let gain = add(&tensor(1, x.cols, ones), &row_view(mods, scale_off, x.cols)?)?;
     let out = empty(x.rows, x.cols, false)?;
     let input = x.storage.try_borrow().map_err(|_| "metal norm borrow".to_string())?;
-    let affine = mods.storage.try_borrow().map_err(|_| "metal norm borrow".to_string())?;
-    if scale_off.checked_add(x.cols).is_none_or(|end| end > mods.rows * mods.cols)
-        || shift_off.checked_add(x.cols).is_none_or(|end| end > mods.rows * mods.cols) {
-        return Err("metal norm affine extent".into());
-    }
+    let gain_storage = gain.storage.borrow();
+    let shift_storage = shift.storage.try_borrow().map_err(|_| "metal norm borrow".to_string())?;
+    let affine = shim::shape4_from_row_major(&[x.cols], 4)?;
     let output = out.storage.borrow();
     out.writer_batch.set(shim::tensor_norm(&input.buffer, input.offset, &shim::shape4_from_row_major(&[x.rows, x.cols], 4)?,
-        &affine.buffer, affine.offset + scale_off * 4, &shim::shape4_from_row_major(&[x.cols], 4)?,
-        &affine.buffer, affine.offset + shift_off * 4, &shim::shape4_from_row_major(&[x.cols], 4)?, &output.buffer, eps, 3)?);
+        &gain_storage.buffer, gain_storage.offset, &affine,
+        &shift_storage.buffer, shift_storage.offset, &affine, &output.buffer, eps, 3)?);
     drop(output);
     Ok(out)
+}
+
+/// RMS norm over each `group_cols` run of `x`'s values, times the gain:
+/// `v / sqrt(mean(v^2) + eps) * scale`, on the tensor runtime's RMS-norm kernel.
+pub fn rms_norm_mul(x: &GpuTensor, group_cols: usize, scale: &[f32], eps: f32) -> Result<GpuTensor, String> {
+    if group_cols == 0 || (x.rows * x.cols) % group_cols != 0 || scale.len() != group_cols {
+        return Err("metal rms_norm_mul shape mismatch".into());
+    }
+    let groups = x.rows * x.cols / group_cols;
+    let out = shim::try_rms_norm_mul_f32(&data(x)?, &[groups, group_cols], scale, &[group_cols], eps)
+        .ok_or("metal rms_norm_mul kernel failed")?;
+    Ok(tensor(x.rows, x.cols, HostOutput::copy(&out)?))
+}
+
+/// `residual + update * mods[gate_off..][..cols]`, the gate broadcast over rows.
+pub fn gated_residual_mod(residual: &GpuTensor, update: &GpuTensor, mods: &GpuTensor, gate_off: usize) -> Result<GpuTensor, String> {
+    if residual.rows != update.rows || residual.cols != update.cols {
+        return Err("metal gated_residual_mod shape mismatch".into());
+    }
+    add(residual, &mul(update, &row_view(mods, gate_off, update.cols)?)?)
 }
 
 pub fn linear_nt(x: &GpuTensor, owner: &WeightOwner, parts: &[GpuLinearPart<'_>], bias: &[f32]) -> Result<GpuTensor, String> {
@@ -1270,7 +1301,8 @@ mod tests {
         assert_eq!(download(&actual).unwrap(), expected, "attention on a row-view operand matches the host-slice entry");
         let mods = upload(&[99.0, 1.0, 2.0, 3.0, 4.0, -1.0, -2.0, -3.0, -4.0], 1, 9).unwrap();
         let norm_x = upload(&values[..8], 2, 4).unwrap();
-        let expected = shim::try_layer_norm_mul_add_f32(&values[..8], &[2, 4], &[1.0, 2.0, 3.0, 4.0], &[4],
+        // The modulated norm's gain is 1 + scale.
+        let expected = shim::try_layer_norm_mul_add_f32(&values[..8], &[2, 4], &[2.0, 3.0, 4.0, 5.0], &[4],
             &[-1.0, -2.0, -3.0, -4.0], &[4], 1e-5).unwrap();
         let actual = download(&layer_norm_mod(&norm_x, &mods, 1, 5, 1e-5).unwrap()).unwrap();
         for (index, (got, expected)) in actual.iter().zip(&expected).enumerate() {
@@ -1278,6 +1310,28 @@ mod tests {
         }
         let expected = shim::try_gelu_f32(&values[..8], &[2, 4]).unwrap();
         assert_eq!(download(&gelu(&norm_x).unwrap()).unwrap(), expected, "resident GELU uses existing arithmetic");
+        // x Phi(x); the tanh form misses these points by 1.7e-5 to 4.1e-4.
+        let erf_points = [(1.0, 0.841_344_746_068_542_9), (-1.0, -0.158_655_253_931_457_07), (0.5, 0.345_731_230_637_006_5),
+            (2.0, 1.954_499_736_103_641_6), (-3.0, -0.004_049_694_094_890_31)];
+        let activated = download(&gelu_erf(&upload(&erf_points.map(|(x, _)| x), 1, 5).unwrap()).unwrap()).unwrap();
+        for (&got, (x, want)) in activated.iter().zip(erf_points) {
+            assert!((got as f64 - want).abs() < 1e-6, "erf GELU at {x}: {got} != {want}");
+        }
+        let update = upload(&values[8..16], 2, 4).unwrap();
+        let gated = download(&gated_residual_mod(&norm_x, &update, &mods, 1).unwrap()).unwrap();
+        for (i, &got) in gated.iter().enumerate() {
+            let want = values[i] + values[8 + i] * (1 + i % 4) as f32;
+            assert!((got - want).abs() < 1e-6, "gated residual on an unaligned gate, element {i}: {got} != {want}");
+        }
+        let rms_x = slice_rows(&upload(&values[..15], 5, 3).unwrap(), 1, 4).unwrap();
+        let gain = [0.5, 1.0, 1.5, 2.0, -1.0, 0.25];
+        let normed = download(&rms_norm_mul(&rms_x, 6, &gain, 1e-6).unwrap()).unwrap();
+        for (group, got) in values[3..15].chunks_exact(6).zip(normed.chunks_exact(6)) {
+            let inv = 1.0 / (group.iter().map(|v| v * v).sum::<f32>() / 6.0 + 1e-6).sqrt();
+            for ((&v, &g), &got) in group.iter().zip(&gain).zip(got) {
+                assert!((got - v * inv * g).abs() < 1e-5, "RMS norm of a row view: {got} != {}", v * inv * g);
+            }
+        }
         let activated = download(&silu(&norm_x).unwrap()).unwrap();
         for (&got, &value) in activated.iter().zip(&values[..8]) {
             assert!((got - value / (1.0 + (-value).exp())).abs() < 1e-6, "resident SiLU arithmetic");

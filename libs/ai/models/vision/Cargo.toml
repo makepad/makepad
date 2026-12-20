@@ -2,7 +2,7 @@
 name = "makepad-ai-vision"
 version = "0.1.0"
 edition = "2021"
-description = "SAM3 / BiRefNet / DA3 / Real-ESRGAN vision family. Split out of libs/diffusion (lane T6, /aiarch.md)."
+description = "SAM3 / BiRefNet / DA3 / Real-ESRGAN / Kandinsky ImageSR vision family. Split out of libs/diffusion (lane T6, /aiarch.md)."
 license = "MIT"
 
 [dependencies]
@@ -13,9 +13,17 @@ makepad-ai-flux = { path = "../flux" }
 makepad-ai-geometry = { path = "../geometry", optional = true }
 # The CUDA kernels (makepad-ai-cuda `cuda`), for the validator bins run on a GPU box.
 makepad-ai-cuda = { path = "../../cuda", optional = true }
+makepad-zune-png = { path = "../../../zune/zune-png", optional = true }
 
 [features]
+# Kandinsky ImageSR's CPU oracle and validator.
+validate = ["dep:makepad-zune-png"]
 cuda = ["dep:makepad-ai-cuda", "makepad-ai-cuda/cuda", "dep:makepad-ai-geometry", "makepad-ai-geometry/cuda"]
+
+[[bin]]
+name = "kandinsky_sr_validate"
+path = "src/bin/kandinsky_sr_validate.rs"
+required-features = ["validate"]
 
 [[bin]]
 name = "mapanything-validate"

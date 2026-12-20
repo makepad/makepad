@@ -1,0 +1,16 @@
+[package]
+name = "makepad-ai-accel"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Driver-free accelerator contracts and scalar neural graph reference"
+
+[workspace]
+
+[features]
+default = ["std"]
+std = []
+
+[dependencies]
+# Use the same scalar functions on hosts and freestanding targets.
+libm = { path = "../../libm", default-features = false }

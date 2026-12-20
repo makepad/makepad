@@ -5,14 +5,10 @@
 //! "reserve_mb"}`). The hub gives it back in the order that costs the user
 //! least, and reports what it freed:
 //!
-//! 1. shrink the chat model's context: its attention KV cache is the part of
-//!    the model that scales, so a shorter window frees memory and keeps the
-//!    model answering (the session is rebuilt at the smaller window);
-//! 2. drop idle side models (speech, vision towers, image models) that load
-//!    again on their next request;
-//! 3. only when asked to (`"unload": true`, the WM's last step) and still
-//!    short: unload the chat model. It loads again lazily on the next chat
-//!    request, and only when the UI's reserve stays free.
+//! 1. Drop unheld idle side models.
+//! 2. Shrink the chat KV cache, then retire held side models if needed.
+//! 3. Only a hard UI shortage (`"unload": true`) may displace a pinned
+//!    voice model and finally the chat model.
 //!
 //! The reserve the WM names is kept for every later load: a model (or a
 //! context) that would leave less than the reserve free is not loaded — the
@@ -491,6 +487,8 @@ pub struct Resident {
     /// A client holds it (`crate::residency::Holds`): it goes after the
     /// others and after a context cut.
     pub held: bool,
+    /// Voice Control keeps Whisper warm through soft memory requests.
+    pub voice_pinned: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -499,6 +497,7 @@ pub enum Step {
     Unload { model: String, frees_mb: u64 },
     /// A side model a client holds: after the others and a context cut.
     UnloadHeld { model: String, frees_mb: u64 },
+    UnloadVoice { model: String, frees_mb: u64 },
     UnloadChat { model: String, frees_mb: u64 },
 }
 
@@ -508,6 +507,7 @@ impl Step {
             Step::ShrinkContext { frees_mb, .. }
             | Step::Unload { frees_mb, .. }
             | Step::UnloadHeld { frees_mb, .. }
+            | Step::UnloadVoice { frees_mb, .. }
             | Step::UnloadChat { frees_mb, .. } => *frees_mb,
         }
     }
@@ -517,6 +517,7 @@ impl Step {
             Step::ShrinkContext { model, from, to, frees_mb } => format!("{model} context {from} -> {to} (~{frees_mb} MB)"),
             Step::Unload { model, frees_mb } => format!("unload idle {model} (~{frees_mb} MB)"),
             Step::UnloadHeld { model, frees_mb } => format!("unload held {model} (~{frees_mb} MB)"),
+            Step::UnloadVoice { model, frees_mb } => format!("unload pinned voice model {model} (~{frees_mb} MB)"),
             Step::UnloadChat { model, frees_mb } => format!("unload chat model {model} (~{frees_mb} MB)"),
         }
     }
@@ -534,8 +535,8 @@ pub struct Plan {
 /// first; they load again on their next request and the chat model is not
 /// touched), then ONE context cut that frees what is still missing plus
 /// [`HEADROOM_MB`] (so a second cut right after is not needed; never under
-/// [`YIELD_FLOOR`]), then idle side models a client holds, and the chat model
-/// itself only when `allow_unload` and still short.
+/// [`YIELD_FLOOR`]), then idle side models a client holds. A pinned voice
+/// model and the chat model itself require `allow_unload` and a shortfall.
 pub fn plan(chat: Option<&ChatFacts>, residents: &[Resident], wanted_mb: u64, allow_unload: bool) -> Plan {
     let mut out = Plan::default();
     if wanted_mb == 0 {
@@ -543,6 +544,7 @@ pub fn plan(chat: Option<&ChatFacts>, residents: &[Resident], wanted_mb: u64, al
     }
     let mut idle: Vec<&Resident> = residents.iter().filter(|r| !r.busy && r.mb > 0).collect();
     idle.sort_by(|a, b| b.mb.cmp(&a.mb).then_with(|| a.model.cmp(&b.model)));
+    let (voice, idle): (Vec<_>, Vec<_>) = idle.into_iter().partition(|r| r.voice_pinned);
     let (held, idle): (Vec<&Resident>, Vec<&Resident>) = idle.into_iter().partition(|r| r.held);
     for r in idle {
         if out.frees_mb >= wanted_mb {
@@ -569,6 +571,13 @@ pub fn plan(chat: Option<&ChatFacts>, residents: &[Resident], wanted_mb: u64, al
             break;
         }
         out.steps.push(Step::UnloadHeld { model: r.model.clone(), frees_mb: r.mb });
+        out.frees_mb += r.mb;
+    }
+    for r in voice {
+        if !allow_unload || out.frees_mb >= wanted_mb {
+            break;
+        }
+        out.steps.push(Step::UnloadVoice { model: r.model.clone(), frees_mb: r.mb });
         out.frees_mb += r.mb;
     }
     if out.frees_mb < wanted_mb && allow_unload {
@@ -784,7 +793,21 @@ mod tests {
     }
 
     fn side(model: &str, mb: u64, busy: bool) -> Resident {
-        Resident { model: model.into(), mb, busy, held: false }
+        Resident { model: model.into(), mb, busy, held: false, voice_pinned: false }
+    }
+
+    #[test]
+    fn voice_pinned_whisper_evicts_after_unheld_models_and_kv_shrink() {
+        let voice = Resident { voice_pinned: true, ..side("whisper", 1600, false) };
+        let residents = [voice.clone(), side("vision", 400, false)];
+        let soft = plan(Some(&qwen()), &residents, 2500, false);
+        assert!(matches!(soft.steps.as_slice(), [Step::Unload { model, .. }, Step::ShrinkContext { .. }] if model == "vision"));
+        assert!(soft.short_mb > 0);
+        let hard = plan(Some(&qwen()), &residents, 2500, true);
+        assert_eq!(hard.steps[..2], soft.steps);
+        assert_eq!(hard.steps[2], Step::UnloadVoice { model: "whisper".into(), frees_mb: 1600 });
+        assert_eq!(hard.short_mb, 0);
+        assert_eq!(plan(None, &[Resident { busy: true, ..voice }], 1000, true).short_mb, 1000);
     }
 
     #[test]

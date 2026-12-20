@@ -87,8 +87,10 @@ multiview-native = ["server", "dep:makepad-ai-vision", "ai-common", "dep:makepad
 segment-native = ["server", "dep:makepad-ai-vision", "ai-common"]
 # Native SAM 3D Body pose estimation.
 body-native = ["server", "dep:makepad-ai-body", "ai-common"]
-# Native RealESRGAN x4plus general-image upscaling. Independent of `mesh`.
-upscale-native = ["server", "dep:makepad-ai-vision", "ai-common"]
+# The hub apps enable this group for native image upscaling, including RealESRGAN.
+upscale-native = ["sr-native"]
+# Kandinsky ImageSR can also be built on its own.
+sr-native = ["server", "dep:makepad-ai-vision", "ai-common"]
 # Native HY-Motion decode -> rig retarget -> animated GLB.
 motion-native = ["server", "dep:makepad-ai-motion", "ai-common", "dep:makepad-gltf", "dep:makepad-render"]
 # Native TripoSplat image -> 3D gaussian splat. Needs BiRefNet (via
@@ -289,3 +291,7 @@ makepad-ai-cuda = { path = "../cuda", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 makepad-windows-sys = {path = "../../windows/sys", version = "0.1.0"}
+
+# `cfg(relax)`: the static effect contracts (`makepad check`)
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(relax)'] }

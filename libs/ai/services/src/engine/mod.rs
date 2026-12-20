@@ -77,6 +77,38 @@ pub struct ModelImage {
     pub png: std::sync::Arc<[u8]>,
 }
 
+/// A PCM16 WAV that belongs to one user input or tool result.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelAudio {
+    pub label: String,
+    pub wav: std::sync::Arc<[u8]>,
+}
+
+impl ModelAudio {
+    const PREFIX: &'static str = "data:audio/wav;base64,";
+
+    /// Structured ToolResult::data. The transcript keeps just the result's text.
+    /// Encode on the rendering worker and budget the data alongside the text.
+    pub fn tool_data(&self) -> String {
+        use makepad_strict_json as json;
+        let bytes = makepad_base64::base64_encode(&self.wav, &makepad_base64::BASE64_STANDARD);
+        let data = String::from_utf8(bytes).expect("base64 is ASCII");
+        json::obj(vec![
+            ("type", json::s("input_audio")), ("label", json::s(&self.label)),
+            ("audio_url", json::s(format!("{}{data}", Self::PREFIX))),
+        ]).to_json()
+    }
+
+    fn from_tool_data(data: &str) -> Option<Self> {
+        let item = makepad_strict_json::parse(data.as_bytes()).ok()?;
+        if item.get("type")?.as_str()? != "input_audio" { return None; }
+        let label = item.get("label")?.as_str()?.to_string();
+        let data = item.get("audio_url")?.as_str()?.strip_prefix(Self::PREFIX)?;
+        let wav = makepad_base64::base64_decode(data.as_bytes()).ok()?.into();
+        Some(Self { label, wav })
+    }
+}
+
 /// How many of the person's pictures the model takes with one line, by its own report.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PictureRoom {
@@ -153,6 +185,12 @@ pub trait Model {
 
     fn picture_room(&self) -> PictureRoom {
         PictureRoom::NoPictures
+    }
+
+    fn takes_audio(&self) -> bool { false }
+
+    fn attach_audio(&mut self, audio: Vec<ModelAudio>) -> Result<(), String> {
+        if audio.is_empty() { Ok(()) } else { Err("this model does not take audio".into()) }
     }
 
     /// Check whether these pictures can go with an input, without staging them.

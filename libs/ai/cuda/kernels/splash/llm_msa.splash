@@ -1,0 +1,586 @@
+// Graph-capturable MiniMax Sparse Attention (MSA) kernels for CUDA (PTX, sm_89 & sm_120):
+//   - msa_pool_k_blocks: mean-pools K cache vectors into per-block descriptors (F32 or F16 KV).
+//   - msa_block_scores_f32: GQA group-mean query dot pooled KV block summary scores.
+//   - msa_select_blocks_topk_f32: exact sink + local window + strict-order top-k block selection
+//     with dense short-context bypass and arbitrary context length (1M+ tokens, zero .local spills).
+//   - msa_sparse_attn: GQA online-softmax block-sparse attention over selected KV blocks
+//     (F32 or F16 KV, causal masking, head_dim <= 256, zero .local spills).
+//   - msa_partial_rope_f32: partial NeoX RoPE (e.g. 0.5 rotary factor) with YaRN/NTK scaling.
+//
+// Constants are decimal: Splash has no hex literals.
+// IEEE-754 bits: -inf = 4286578688u, +inf = 2139095040u, u32::MAX = 4294967295u.
+
+let MsaHelpers = {
+    warp_reduce_max_idx: fn(v_in, i_in) {
+        var bv = v_in
+        var bi = i_in
+        let v16 = subgroup_shuffle_xor(bv, 16u)
+        let i16 = subgroup_shuffle_xor(bi, 16u)
+        if v16 > bv || (v16 == bv && i16 < bi) { bv = v16; bi = i16 }
+        let v8 = subgroup_shuffle_xor(bv, 8u)
+        let i8 = subgroup_shuffle_xor(bi, 8u)
+        if v8 > bv || (v8 == bv && i8 < bi) { bv = v8; bi = i8 }
+        let v4 = subgroup_shuffle_xor(bv, 4u)
+        let i4 = subgroup_shuffle_xor(bi, 4u)
+        if v4 > bv || (v4 == bv && i4 < bi) { bv = v4; bi = i4 }
+        let v2 = subgroup_shuffle_xor(bv, 2u)
+        let i2 = subgroup_shuffle_xor(bi, 2u)
+        if v2 > bv || (v2 == bv && i2 < bi) { bv = v2; bi = i2 }
+        let v1 = subgroup_shuffle_xor(bv, 1u)
+        let i1 = subgroup_shuffle_xor(bi, 1u)
+        if v1 > bv || (v1 == bv && i1 < bi) { bv = v1; bi = i1 }
+        return vec2u(asuint(bv), bi)
+    }
+}
+
+{
+    // ---- 1. KV block descriptor pooling -------------------------------------------
+    // Grid: [n_blocks_to_update, n_head_kv, 1], workgroup_size: 128.
+    // Specialize kv_f16 in {0, 1}.
+    msa_pool_k_blocks: {
+        workgroup_size: 128
+        kv_f16: 0
+        k_f32: shader.buffer(f32)
+        k_f16: shader.buffer(u16)
+        k_summary: shader.buffer_rw(f32)
+        head_dim: shader.uniform(u32)
+        block_size: shader.uniform(u32)
+        seq_len: shader.uniform(u32)
+        first_block: shader.uniform(u32)
+        k_s1: shader.uniform(u64)
+        k_s2: shader.uniform(u64)
+        sum_s1: shader.uniform(u64)
+        sum_s2: shader.uniform(u64)
+        main: fn() {
+            let blk = self.first_block + group_id().x
+            let kvh = group_id().y
+            let tid = local_id().x
+            let t_start = blk * self.block_size
+            if t_start >= self.seq_len {
+                return
+            }
+            var t_end = t_start + self.block_size
+            if t_end > self.seq_len {
+                t_end = self.seq_len
+            }
+            let inv_cnt = 1.0 / float(t_end - t_start)
+            let k_head_base = u64(kvh) * self.k_s2
+            let sum_base = u64(kvh) * self.sum_s2 + u64(blk) * self.sum_s1
+            var d = tid
+            while d < self.head_dim {
+                var acc = 0.0
+                var t = t_start
+                while t < t_end {
+                    let k_idx = k_head_base + u64(t) * self.k_s1 + u64(d)
+                    if self.kv_f16 != 0 {
+                        acc += unpack_half2(u32(self.k_f16[k_idx])).x
+                    } else {
+                        acc += self.k_f32[k_idx]
+                    }
+                    t += 1u
+                }
+                self.k_summary[sum_base + u64(d)] = acc * inv_cnt
+                d += 128u
+            }
+        }
+    }
+
+    // ---- 2. GQA group-mean block descriptor scoring -------------------------------
+    // Grid: [ceil(n_blocks / 4), n_head_kv, n_q], workgroup_size: 128 (4 warps).
+    // Each warp scores one KV block against the GQA-group-averaged query vector.
+    msa_block_scores_f32: {
+        workgroup_size: 128
+        q: shader.buffer(f32)
+        k_summary: shader.buffer(f32)
+        q_pos: shader.buffer(i32)
+        scores: shader.buffer_rw(f32)
+        head_dim: shader.uniform(u32)
+        gqa: shader.uniform(u32)
+        n_blocks: shader.uniform(u32)
+        block_size: shader.uniform(u32)
+        attn_scale: shader.uniform(f32)
+        q_s1: shader.uniform(u64)
+        q_s2: shader.uniform(u64)
+        sum_s1: shader.uniform(u64)
+        sum_s2: shader.uniform(u64)
+        sc_s1: shader.uniform(u64)
+        sc_s2: shader.uniform(u64)
+        s_q_mean: shader.workgroup(f32, 256)
+        main: fn() {
+            let tid = local_id().x
+            let lane = tid & 31u
+            let warp = tid >> 5
+            let kvh = group_id().y
+            let tok = group_id().z
+            let blk = group_id().x * 4u + warp
+            let inv_gqa = 1.0 / float(self.gqa)
+            let q_tok_base = u64(tok) * self.q_s2 + u64(kvh * self.gqa) * self.q_s1
+            if self.head_dim <= 256u {
+                var d = tid
+                while d < self.head_dim {
+                    var qsum = 0.0
+                    var g = 0u
+                    while g < self.gqa {
+                        qsum += self.q[q_tok_base + u64(g) * self.q_s1 + u64(d)]
+                        g += 1u
+                    }
+                    self.s_q_mean[d] = qsum * inv_gqa
+                    d += 128u
+                }
+            }
+            workgroup_barrier()
+            if blk >= self.n_blocks {
+                return
+            }
+            let raw_pos = self.q_pos[tok]
+            var pos = 0u
+            if raw_pos > 0 {
+                pos = u32(raw_pos)
+            }
+            let n_valid = (pos / self.block_size) + 1u
+            let out_idx = u64(tok) * self.sc_s2 + u64(kvh) * self.sc_s1 + u64(blk)
+            if blk >= n_valid {
+                if lane == 0u {
+                    self.scores[out_idx] = asfloat(4286578688u)
+                }
+                return
+            }
+            let sum_base = u64(kvh) * self.sum_s2 + u64(blk) * self.sum_s1
+            var dot = 0.0
+            var d = lane
+            if self.head_dim <= 256u {
+                while d < self.head_dim {
+                    dot = fma(self.s_q_mean[d], self.k_summary[sum_base + u64(d)], dot)
+                    d += 32u
+                }
+            } else {
+                while d < self.head_dim {
+                    var qsum = 0.0
+                    var g = 0u
+                    while g < self.gqa {
+                        qsum += self.q[q_tok_base + u64(g) * self.q_s1 + u64(d)]
+                        g += 1u
+                    }
+                    dot = fma(qsum * inv_gqa, self.k_summary[sum_base + u64(d)], dot)
+                    d += 32u
+                }
+            }
+            dot = subgroup_add(dot)
+            if lane == 0u {
+                self.scores[out_idx] = dot * self.attn_scale
+            }
+        }
+    }
+
+    // ---- 3. Exact sink + local + strict-order top-k block selection ---------------
+    // Grid: [n_head_kv, n_q, 1], workgroup_size: 128 (4 warps).
+    // Supports arbitrary n_blocks (including 1M+ context) with 44 bytes of shared
+    // memory and zero .local spills.
+    msa_select_blocks_topk_f32: MsaHelpers{
+        workgroup_size: 128
+        scores: shader.buffer(f32)
+        q_pos: shader.buffer(i32)
+        selected_blocks: shader.buffer_rw(i32)
+        selected_counts: shader.buffer_rw(u32)
+        n_blocks: shader.uniform(u32)
+        block_size: shader.uniform(u32)
+        sink_blocks: shader.uniform(u32)
+        top_k_blocks: shader.uniform(u32)
+        local_window: shader.uniform(u32)
+        dense_threshold: shader.uniform(u32)
+        max_selected: shader.uniform(u32)
+        sc_s1: shader.uniform(u64)
+        sc_s2: shader.uniform(u64)
+        sel_s1: shader.uniform(u64)
+        sel_s2: shader.uniform(u64)
+        cnt_s1: shader.uniform(u64)
+        s_warp_v: shader.workgroup(f32, 4)
+        s_warp_i: shader.workgroup(u32, 4)
+        s_prev_v: shader.workgroup(f32, 1)
+        s_prev_i: shader.workgroup(u32, 1)
+        main: fn() {
+            let kvh = group_id().x
+            let tok = group_id().y
+            let tid = local_id().x
+            let lane = tid & 31u
+            let warp = tid >> 5
+            let neg_inf = asfloat(4286578688u)
+            let pos_inf = asfloat(2139095040u)
+
+            let raw_pos = self.q_pos[tok]
+            var pos = 0u
+            if raw_pos > 0 {
+                pos = u32(raw_pos)
+            }
+            var n_valid = (pos / self.block_size) + 1u
+            if n_valid > self.n_blocks {
+                n_valid = self.n_blocks
+            }
+
+            let sel_base = u64(tok) * self.sel_s2 + u64(kvh) * self.sel_s1
+            let cnt_idx = u64(tok) * self.cnt_s1 + u64(kvh)
+
+            var sink_end = self.sink_blocks
+            if sink_end > n_valid {
+                sink_end = n_valid
+            }
+            var local_tok_start = 0u
+            if self.local_window > 0u && pos + 1u > self.local_window {
+                local_tok_start = pos + 1u - self.local_window
+            }
+            var local_start = local_tok_start / self.block_size
+            if self.local_window == 0u {
+                local_start = n_valid
+            }
+            if local_start < sink_end {
+                local_start = sink_end
+            }
+            if local_start > n_valid {
+                local_start = n_valid
+            }
+            let middle_count = local_start - sink_end
+            let local_count = n_valid - local_start
+
+            let dense_ok = ((pos + 1u) <= self.dense_threshold || middle_count <= self.top_k_blocks)
+                && n_valid <= self.max_selected
+            if dense_ok {
+                var i = tid
+                while i < self.max_selected {
+                    if i < n_valid {
+                        self.selected_blocks[sel_base + u64(i)] = i32(i)
+                    } else {
+                        self.selected_blocks[sel_base + u64(i)] = -1
+                    }
+                    i += 128u
+                }
+                if tid == 0u {
+                    self.selected_counts[cnt_idx] = n_valid
+                }
+                return
+            }
+
+            // Clamp budgets cleanly to max_selected so output never overflows.
+            var eff_sink = sink_end
+            if eff_sink > self.max_selected {
+                eff_sink = self.max_selected
+            }
+            var rem = self.max_selected - eff_sink
+            var eff_local = local_count
+            if eff_local > rem {
+                eff_local = rem
+            }
+            rem = rem - eff_local
+            var k_budget = self.top_k_blocks
+            if k_budget > middle_count {
+                k_budget = middle_count
+            }
+            if k_budget > rem {
+                k_budget = rem
+            }
+            let local_emit_start = n_valid - eff_local
+            let total_sel = eff_sink + k_budget + eff_local
+
+            // Emit sink blocks [0 .. eff_sink).
+            var s = tid
+            while s < eff_sink {
+                self.selected_blocks[sel_base + u64(s)] = i32(s)
+                s += 128u
+            }
+
+            // Strict-total-order streaming top-k over middle blocks [sink_end .. local_start).
+            // Order: (v1, b1) > (v2, b2) iff v1 > v2 || (v1 == v2 && b1 < b2).
+            let sc_base = u64(tok) * self.sc_s2 + u64(kvh) * self.sc_s1
+            if tid == 0u {
+                self.s_prev_v[0u] = pos_inf
+                self.s_prev_i[0u] = 0u
+            }
+            workgroup_barrier()
+
+            var k_i = 0u
+            while k_i < k_budget {
+                let prev_v = self.s_prev_v[0u]
+                let prev_i = self.s_prev_i[0u]
+                var bv = neg_inf
+                var bi = 4294967295u
+                var b = sink_end + tid
+                while b < local_start {
+                    let v = self.scores[sc_base + u64(b)]
+                    if v == v && v > neg_inf {
+                        if v < prev_v || (v == prev_v && b > prev_i) {
+                            if v > bv || (v == bv && b < bi) {
+                                bv = v
+                                bi = b
+                            }
+                        }
+                    }
+                    b += 128u
+                }
+                let wr = self.warp_reduce_max_idx(bv, bi)
+                if lane == 0u {
+                    self.s_warp_v[warp] = asfloat(wr.x)
+                    self.s_warp_i[warp] = wr.y
+                }
+                workgroup_barrier()
+                if tid == 0u {
+                    var gv = self.s_warp_v[0u]
+                    var gi = self.s_warp_i[0u]
+                    var w = 1u
+                    while w < 4u {
+                        let wv = self.s_warp_v[w]
+                        let wi = self.s_warp_i[w]
+                        if wv > gv || (wv == gv && wi < gi) {
+                            gv = wv
+                            gi = wi
+                        }
+                        w += 1u
+                    }
+                    self.selected_blocks[sel_base + u64(eff_sink + k_i)] = i32(gi)
+                    self.s_prev_v[0u] = gv
+                    self.s_prev_i[0u] = gi
+                }
+                workgroup_barrier()
+                k_i += 1u
+            }
+
+            // Emit local blocks [local_emit_start .. n_valid) and pad remainder with -1.
+            var l = tid
+            while l < eff_local {
+                self.selected_blocks[sel_base + u64(eff_sink + k_budget + l)] = i32(local_emit_start + l)
+                l += 128u
+            }
+            var p = total_sel + tid
+            while p < self.max_selected {
+                self.selected_blocks[sel_base + u64(p)] = -1
+                p += 128u
+            }
+            if tid == 0u {
+                self.selected_counts[cnt_idx] = total_sel
+            }
+        }
+    }
+
+    // ---- 4. GQA block-sparse online-softmax attention -----------------------------
+    // Grid: [n_head, n_q, 1], workgroup_size: 128 (4 warps).
+    // Supports head_dim <= 256 (MiniMax-M3 D = 128), F32 or F16 KV cache (kv_f16),
+    // causal masking, arbitrary GQA ratio (e.g. 64Q / 4KV), 1M+ context, zero .local spills.
+    msa_sparse_attn: {
+        workgroup_size: 128
+        precise_math: true
+        kv_f16: 0
+        q: shader.buffer(f32)
+        k_f32: shader.buffer(f32)
+        k_f16: shader.buffer(u16)
+        v_f32: shader.buffer(f32)
+        v_f16: shader.buffer(u16)
+        q_pos: shader.buffer(i32)
+        selected_blocks: shader.buffer(i32)
+        selected_counts: shader.buffer(u32)
+        out: shader.buffer_rw(f32)
+        head_dim: shader.uniform(u32)
+        gqa: shader.uniform(u32)
+        block_size: shader.uniform(u32)
+        seq_len: shader.uniform(u32)
+        attn_scale: shader.uniform(f32)
+        q_s1: shader.uniform(u64)
+        q_s2: shader.uniform(u64)
+        k_s1: shader.uniform(u64)
+        k_s2: shader.uniform(u64)
+        v_s1: shader.uniform(u64)
+        v_s2: shader.uniform(u64)
+        sel_s1: shader.uniform(u64)
+        sel_s2: shader.uniform(u64)
+        cnt_s1: shader.uniform(u64)
+        o_s1: shader.uniform(u64)
+        o_s2: shader.uniform(u64)
+        s_warp: shader.workgroup(f32, 4)
+        main: fn() {
+            let head = group_id().x
+            let tok = group_id().y
+            let tid = local_id().x
+            let lane = tid & 31u
+            let warp = tid >> 5
+            let kvh = head / self.gqa
+
+            let d0 = tid
+            let d1 = tid + 128u
+            let has0 = d0 < self.head_dim
+            let has1 = d1 < self.head_dim
+
+            let q_base = u64(tok) * self.q_s2 + u64(head) * self.q_s1
+            var q0 = 0.0
+            var q1 = 0.0
+            if has0 {
+                q0 = self.q[q_base + u64(d0)] * self.attn_scale
+            }
+            if has1 {
+                q1 = self.q[q_base + u64(d1)] * self.attn_scale
+            }
+
+            let raw_pos = self.q_pos[tok]
+            var pos = 0u
+            if raw_pos > 0 {
+                pos = u32(raw_pos)
+            }
+            var max_tok_excl = pos + 1u
+            if max_tok_excl > self.seq_len {
+                max_tok_excl = self.seq_len
+            }
+
+            let sel_base = u64(tok) * self.sel_s2 + u64(kvh) * self.sel_s1
+            let n_sel = self.selected_counts[u64(tok) * self.cnt_s1 + u64(kvh)]
+            let k_head_base = u64(kvh) * self.k_s2
+            let v_head_base = u64(kvh) * self.v_s2
+
+            var mx = asfloat(4286578688u)
+            var sm = 0.0
+            var acc0 = 0.0
+            var acc1 = 0.0
+
+            var sb = 0u
+            while sb < n_sel {
+                let raw_blk = self.selected_blocks[sel_base + u64(sb)]
+                if raw_blk >= 0 {
+                    let t_start = u32(raw_blk) * self.block_size
+                    var t_end = t_start + self.block_size
+                    if t_end > max_tok_excl {
+                        t_end = max_tok_excl
+                    }
+                    var t = t_start
+                    while t < t_end {
+                        let k_row = k_head_base + u64(t) * self.k_s1
+                        var part = 0.0
+                        if has0 {
+                            var kv0 = 0.0
+                            if self.kv_f16 != 0 {
+                                kv0 = unpack_half2(u32(self.k_f16[k_row + u64(d0)])).x
+                            } else {
+                                kv0 = self.k_f32[k_row + u64(d0)]
+                            }
+                            part = fma(q0, kv0, part)
+                        }
+                        if has1 {
+                            var kv1 = 0.0
+                            if self.kv_f16 != 0 {
+                                kv1 = unpack_half2(u32(self.k_f16[k_row + u64(d1)])).x
+                            } else {
+                                kv1 = self.k_f32[k_row + u64(d1)]
+                            }
+                            part = fma(q1, kv1, part)
+                        }
+                        part = subgroup_add(part)
+                        if lane == 0u {
+                            self.s_warp[warp] = part
+                        }
+                        workgroup_barrier()
+                        let score = self.s_warp[0u] + self.s_warp[1u] + self.s_warp[2u] + self.s_warp[3u]
+                        let m_new = max(mx, score)
+                        let alpha = exp(mx - m_new)
+                        let w = exp(score - m_new)
+                        sm = fma(sm, alpha, w)
+                        mx = m_new
+
+                        let v_row = v_head_base + u64(t) * self.v_s1
+                        if has0 {
+                            var vv0 = 0.0
+                            if self.kv_f16 != 0 {
+                                vv0 = unpack_half2(u32(self.v_f16[v_row + u64(d0)])).x
+                            } else {
+                                vv0 = self.v_f32[v_row + u64(d0)]
+                            }
+                            acc0 = fma(w, vv0, acc0 * alpha)
+                        }
+                        if has1 {
+                            var vv1 = 0.0
+                            if self.kv_f16 != 0 {
+                                vv1 = unpack_half2(u32(self.v_f16[v_row + u64(d1)])).x
+                            } else {
+                                vv1 = self.v_f32[v_row + u64(d1)]
+                            }
+                            acc1 = fma(w, vv1, acc1 * alpha)
+                        }
+                        t += 1u
+                    }
+                }
+                sb += 1u
+            }
+
+            var inv_sm = 0.0
+            if sm > 0.0 {
+                inv_sm = 1.0 / sm
+            }
+            let o_base = u64(tok) * self.o_s2 + u64(head) * self.o_s1
+            if has0 {
+                self.out[o_base + u64(d0)] = acc0 * inv_sm
+            }
+            if has1 {
+                self.out[o_base + u64(d1)] = acc1 * inv_sm
+            }
+        }
+    }
+
+    // ---- 5. Partial NeoX RoPE (0.5 rotary factor + YaRN/NTK scaling) --------------
+    // Grid: [n_head, n_q, 1], workgroup_size: 128.
+    // Rotates dims [0 .. rope_dim) with split-half pairing (ic, ic + rope_dim / 2);
+    // copies dims [rope_dim .. head_dim) untouched. Safe in-place or out-of-place.
+    msa_partial_rope_f32: {
+        workgroup_size: 128
+        precise_math: true
+        src: shader.buffer(f32)
+        pos: shader.buffer(i32)
+        dst: shader.buffer_rw(f32)
+        head_dim: shader.uniform(u32)
+        rope_dim: shader.uniform(u32)
+        freq_base: shader.uniform(f32)
+        freq_scale: shader.uniform(f32)
+        ext_factor: shader.uniform(f32)
+        attn_factor: shader.uniform(f32)
+        corr0: shader.uniform(f32)
+        corr1: shader.uniform(f32)
+        s_s1: shader.uniform(u64)
+        s_s2: shader.uniform(u64)
+        d_s1: shader.uniform(u64)
+        d_s2: shader.uniform(u64)
+        main: fn() {
+            let head = group_id().x
+            let tok = group_id().y
+            let tid = local_id().x
+            let half = self.rope_dim >> 1
+            let theta_base = float(self.pos[tok])
+            let s_base = u64(tok) * self.s_s2 + u64(head) * self.s_s1
+            let d_base = u64(tok) * self.d_s2 + u64(head) * self.d_s1
+
+            // Rotate [0 .. rope_dim) in split-half NeoX pairs.
+            var ic = tid
+            while ic < half {
+                let i0 = ic * 2u
+                let theta_extrap = theta_base * pow(self.freq_base, -float(i0) / float(self.rope_dim))
+                var mscale = self.attn_factor
+                var theta = self.freq_scale * theta_extrap
+                if self.ext_factor != 0.0 {
+                    let y = (float(ic) - self.corr0) / max(0.001, self.corr1 - self.corr0)
+                    let ramp = (1.0 - min(1.0, max(0.0, y))) * self.ext_factor
+                    theta = theta * (1.0 - ramp) + theta_extrap * ramp
+                    mscale *= 1.0 + 0.1 * log(1.0 / self.freq_scale)
+                }
+                // Cody-Waite 2-word FMA reduction modulo 2*pi so cos/sin stay accurate up to 1M context.
+                let k_turn = floor(theta * 0.15915494309189535 + 0.5)
+                let r0 = fma(-k_turn, 6.2831854820251465, theta)
+                let r = fma(-k_turn, -0.00000017484555314695172, r0)
+                let cos_t = cos(r) * mscale
+                let sin_t = sin(r) * mscale
+                let x0 = self.src[s_base + u64(ic)]
+                let x1 = self.src[s_base + u64(ic + half)]
+                self.dst[d_base + u64(ic)] = x0 * cos_t - x1 * sin_t
+                self.dst[d_base + u64(ic + half)] = x0 * sin_t + x1 * cos_t
+                ic += 128u
+            }
+
+            // Pass through unrotated tail [rope_dim .. head_dim).
+            var tail = self.rope_dim + tid
+            while tail < self.head_dim {
+                self.dst[d_base + u64(tail)] = self.src[s_base + u64(tail)]
+                tail += 128u
+            }
+        }
+    }
+}

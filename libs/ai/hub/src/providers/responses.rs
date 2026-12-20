@@ -16,7 +16,7 @@ use crate::chat_wire::{
     ProviderAvailability, ProviderKind, MAX_MESSAGES, MAX_TOOL_CALL_ID, MAX_TOOL_JSON_BYTES,
     MAX_TURN_TEXT_BYTES,
 };
-use crate::providers::provider::{ChatProvider, ProviderEvent, TurnInput};
+use crate::providers::provider::{validate_tool_audio_payloads, ChatProvider, ProviderEvent, ToolAudio, TurnInput, MAX_TOOL_AUDIO_BYTES};
 use makepad_strict_json::{self as json, Value};
 use makepad_network::blocking_http::{
     post_json, CancelToken, Error as HttpError, Limits, Request,
@@ -458,6 +458,7 @@ pub struct ResponsesChatProvider<T: ResponsesTransport> {
     pending_call_id: Option<String>,
     last_instructions: String,
     last_tools_enabled: bool,
+    audio: Vec<ToolAudio>,
 }
 
 impl<T: ResponsesTransport> ResponsesChatProvider<T> {
@@ -477,12 +478,13 @@ impl<T: ResponsesTransport> ResponsesChatProvider<T> {
             pending_call_id: None,
             last_instructions: String::new(),
             last_tools_enabled: true,
+            audio: Vec::new(),
         }
     }
 
     fn spawn_request(
         &mut self,
-        body: Value,
+        input: Value,
         on_success_sent: usize,
         restore_call_id: Option<String>,
     ) -> Result<(), String> {
@@ -497,8 +499,29 @@ impl<T: ResponsesTransport> ResponsesChatProvider<T> {
             .as_str()
             .to_string();
         let url = self.config.endpoint.clone();
-        let bytes = body.to_json().into_bytes();
-        if bytes.len() > MAX_RESPONSES_BODY {
+        let mut input = input;
+        // Audio is user content, including when it accompanies a function output.
+        // Leave the function's call_id and exact output string intact.
+        let mut body_limit = MAX_RESPONSES_BODY;
+        if !self.audio.is_empty() {
+            let Value::Arr(items) = &mut input else { return Err("expected an input array".into()) };
+            let mut content = Vec::new();
+            for clip in std::mem::take(&mut self.audio) {
+                let data = makepad_base64::base64_encode(&clip.wav, &makepad_base64::BASE64_STANDARD);
+                body_limit += data.len();
+                let data = String::from_utf8(data).expect("base64 is ASCII");
+                content.push(json::obj(vec![("type", json::s("input_text")), ("text", json::s(clip.label))]));
+                content.push(json::obj(vec![
+                    ("type", json::s("input_audio")),
+                    ("audio_url", json::s(format!("data:audio/wav;base64,{data}"))),
+                ]));
+            }
+            items.push(json::obj(vec![
+                ("type", json::s("message")), ("role", json::s("user")), ("content", Value::Arr(content)),
+            ]));
+        }
+        let bytes = self.build_common(input).to_json().into_bytes();
+        if bytes.len() > body_limit {
             return Err("request body too large".to_string());
         }
         let (tx, rx) = mpsc::channel();
@@ -631,6 +654,22 @@ impl<T: ResponsesTransport> ChatProvider for ResponsesChatProvider<T> {
         self.config.kind
     }
 
+    fn takes_audio(&self) -> bool {
+        self.config.kind == ProviderKind::OpenAi
+            && matches!(self.config.model(), "gpt-6.3" | crate::codex_hub::CHAT_MODEL)
+    }
+
+    fn attach_audio(&mut self, audio: Vec<ToolAudio>) -> Result<(), String> {
+        if self.active.is_some() { return Err("a turn is already in flight".into()); }
+        if !audio.is_empty() && !self.takes_audio() { return Err("this model does not take audio".into()); }
+        validate_tool_audio_payloads(&audio)?;
+        if audio.iter().map(|clip| clip.wav.len()).sum::<usize>() > MAX_TOOL_AUDIO_BYTES {
+            return Err("Send at most 2 MiB of audio per request. Split the clips across turns.".into());
+        }
+        self.audio = audio;
+        Ok(())
+    }
+
     fn availability(&mut self) -> ProviderAvailability {
         match &self.config.api_key {
             Some(_) => ProviderAvailability::Available {
@@ -666,9 +705,8 @@ impl<T: ResponsesTransport> ChatProvider for ResponsesChatProvider<T> {
         }
         self.last_instructions = input.system_with_dynamic();
         self.last_tools_enabled = input.tools_enabled;
-        let body = self.build_common(encoded);
         let on_success_sent = input.messages.len().saturating_add(1);
-        self.spawn_request(body, on_success_sent, None)
+        self.spawn_request(encoded, on_success_sent, None)
     }
 
     fn continue_function(&mut self, call_id: &str, output: &str) -> Result<(), String> {
@@ -697,9 +735,8 @@ impl<T: ResponsesTransport> ChatProvider for ResponsesChatProvider<T> {
             ("call_id", json::s(pending)),
             ("output", json::s(output)),
         ])]);
-        let body = self.build_common(input);
         let on_success_sent = self.sent_messages.saturating_add(2);
-        if let Err(e) = self.spawn_request(body, on_success_sent, Some(call_id.to_string())) {
+        if let Err(e) = self.spawn_request(input, on_success_sent, Some(call_id.to_string())) {
             self.pending_call_id = Some(call_id.to_string());
             return Err(e);
         }
@@ -751,6 +788,7 @@ impl<T: ResponsesTransport> ChatProvider for ResponsesChatProvider<T> {
     }
 
     fn cancel(&mut self) {
+        self.audio.clear();
         self.cancel.cancel();
         let restore = self.active.take().and_then(|a| a.restore_call_id);
         if let Some(id) = restore {
@@ -771,6 +809,7 @@ impl<T: ResponsesTransport> ChatProvider for ResponsesChatProvider<T> {
     /// conversation. This is the ONLY way out of an unresolved function
     /// call — `cancel` preserves it so accidental aborts stay fail-closed.
     fn reset_conversation(&mut self) {
+        self.audio.clear();
         self.cancel.cancel();
         self.active = None;
         self.pending_call_id = None;
@@ -820,6 +859,40 @@ mod tests {
             assert!(Instant::now() < deadline, "the fake Responses worker must answer");
             std::thread::yield_now();
         }
+    }
+
+    #[test]
+    fn audio_is_user_content_on_both_hops_and_never_part_of_function_text() {
+        let (tx, requests) = mpsc::channel();
+        let config = ResponsesConfig::openai(ApiKey::new("test-token").unwrap(), "gpt-6.3");
+        let mut provider = ResponsesChatProvider::new(config, FakeTransport { requests: tx }, None);
+        let clip = super::super::provider::test_clip();
+        provider.attach_audio(vec![clip.clone()]).unwrap();
+        provider.begin_turn(&TurnInput::new("system", vec![ChatMessage::new(ChatRole::User, "listen")])).unwrap();
+        assert!(matches!(finish_response(&mut provider).last(), Some(ProviderEvent::FunctionCall { .. })));
+        assert!(provider.audio.is_empty());
+        provider.attach_audio(vec![clip.clone()]).unwrap();
+        provider.continue_function("c1", "result").unwrap();
+        assert!(matches!(finish_response(&mut provider).last(), Some(ProviderEvent::Done { .. })));
+        let bodies: Vec<_> = requests.try_iter().collect();
+        assert_eq!(bodies.len(), 2);
+        for body in &bodies {
+            let input = body.get("input").unwrap().as_arr().unwrap();
+            assert_eq!(input.len(), 2);
+            assert_eq!(input[1].get("role").and_then(Value::as_str), Some("user"));
+            let content = input[1].get("content").unwrap().as_arr().unwrap();
+            assert_eq!(content[0].get("text").and_then(Value::as_str), Some("stereo"));
+            assert_eq!(content[1].get("type").and_then(Value::as_str), Some("input_audio"));
+            let url = content[1].get("audio_url").unwrap().as_str().unwrap();
+            let b64 = url.strip_prefix("data:audio/wav;base64,").unwrap();
+            assert_eq!(makepad_base64::base64_decode(b64.as_bytes()).unwrap().as_slice(), &*clip.wav);
+        }
+        assert_eq!(bodies[1].get("input").unwrap().as_arr().unwrap()[0].get("output").and_then(Value::as_str), Some("result"));
+        provider.attach_audio(vec![clip.clone()]).unwrap();
+        provider.reset_conversation();
+        assert!(provider.audio.is_empty());
+        provider.config = ResponsesConfig::grok(ApiKey::new("test-token").unwrap(), "gpt-6.3");
+        assert!(provider.attach_audio(vec![clip]).is_err());
     }
 
     #[test]

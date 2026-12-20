@@ -246,7 +246,7 @@ fn generate_native(
     };
     use makepad_ai_music::music3::MUSIC3_FRAME_RATE;
     use makepad_ai_music::music3_reference::{music3_reference_interval, Music3ReferenceAudio};
-    cancel.check()?;
+    cancel.yield_if_preempted()?;
     let reference = reference.map(|clip| {
         let interval = music3_reference_interval(clip.strength);
         progress(
@@ -284,7 +284,7 @@ fn generate_native(
             last = frac;
             progress(stage, frac);
         },
-        &|| cancel.is_cancelled(),
+        &|| cancel.yield_if_preempted().is_err(),
     )
     .map_err(|e| match e {
         makepad_ai_common::DiffusionError::Cancelled => AssetAiError::Cancelled,

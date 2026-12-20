@@ -235,7 +235,7 @@ fn separate(
     let total = demixer.span_count();
     let mut done = 0;
     loop {
-        if cancel.is_cancelled() {
+        if cancel.yield_if_preempted().is_err() {
             return Err(WorkerError::Cancelled);
         }
         let Some(span) = demixer

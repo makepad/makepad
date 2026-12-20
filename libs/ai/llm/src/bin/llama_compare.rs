@@ -4610,7 +4610,7 @@ fn upstream_preview_by_any_name<'a>(
 fn architecture_has_recurrent_layers(architecture: &LlamaArchitecture) -> bool {
     matches!(
         architecture,
-        LlamaArchitecture::Qwen35 | LlamaArchitecture::Qwen35Moe
+        LlamaArchitecture::Qwen35 | LlamaArchitecture::Qwen35Moe | LlamaArchitecture::Qwen4
     )
 }
 
@@ -4637,9 +4637,14 @@ fn first_attention_check_setup(
             let (layer_index, _) = qwen35moe_first_attention_block_spec(model)?;
             attention_check_setup_for_layer(model, layer_index, token_count, cache_type)
         }
-        LlamaArchitecture::Unknown(name) => {
-            Err(format!("unsupported architecture for attention self-check: {name}").into())
+        LlamaArchitecture::Qwen4 => {
+            Err("qwen4 attention self-check is covered by qwen4_runtime unit tests".into())
         }
+        other => Err(format!(
+            "unsupported architecture for attention self-check: {}",
+            other.name()
+        )
+        .into()),
     }
 }
 
@@ -4685,9 +4690,14 @@ fn attention_check_setup_for_layer(
             )?;
             Ok((layer_index, block_spec, layout, decode_spec))
         }
-        LlamaArchitecture::Unknown(name) => {
-            Err(format!("unsupported architecture for attention self-check: {name}").into())
+        LlamaArchitecture::Qwen4 => {
+            Err("qwen4 attention self-check is covered by qwen4_runtime unit tests".into())
         }
+        other => Err(format!(
+            "unsupported architecture for attention self-check: {}",
+            other.name()
+        )
+        .into()),
     }
 }
 
@@ -4789,10 +4799,17 @@ fn recurrent_cache_self_check(
             )?;
             (layer_index, layout, spec)
         }
-        LlamaArchitecture::Unknown(name) => {
+        LlamaArchitecture::Qwen4 => {
             return Err(
-                format!("unsupported architecture for recurrent self-check: {name}").into(),
+                "qwen4 recurrent self-check is covered by qwen4_runtime unit tests".into(),
             );
+        }
+        other => {
+            return Err(format!(
+                "unsupported architecture for recurrent self-check: {}",
+                other.name()
+            )
+            .into());
         }
     };
 
@@ -5683,10 +5700,17 @@ fn recurrent_step_cpu_check(
             )?;
             (layer_index, block_spec, layout, spec)
         }
-        LlamaArchitecture::Unknown(name) => {
+        LlamaArchitecture::Qwen4 => {
             return Err(
-                format!("unsupported architecture for recurrent step cpu check: {name}").into(),
+                "qwen4 recurrent step cpu check is covered by qwen4_runtime unit tests".into(),
             );
+        }
+        other => {
+            return Err(format!(
+                "unsupported architecture for recurrent step cpu check: {}",
+                other.name()
+            )
+            .into());
         }
     };
 

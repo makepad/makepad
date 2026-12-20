@@ -11,6 +11,7 @@
 use crate::llm_ops::{CudaError, Stream};
 use crate::ptx_driver::{current_device_ordinal, stream_is_capturing, PtxArgs, PtxDevice, PtxModule};
 use crate::ptx_library::Library;
+use crate::splash_diff_mma::{fp8_fa2_enabled, preload_fp8_prefill, Fp8Fa2};
 use crate::splash_llm::KernelKey;
 use makepad_script::shader_ir_compute::CompiledKernel;
 use std::cell::RefCell;
@@ -19,6 +20,7 @@ use std::ffi::c_void;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 pub const FATTN_SPLASH_SOURCES: &[(&str, &str)] = &[
+    ("kernels/splash/llm_fattn_fp8.splash", include_str!("../kernels/splash/llm_fattn_fp8.splash")),
     ("kernels/splash/llm_fattn_vec.splash", include_str!("../kernels/splash/llm_fattn_vec.splash")),
     ("kernels/splash/llm_fattn_mma.splash", include_str!("../kernels/splash/llm_fattn_mma.splash")),
 ];
@@ -206,19 +208,23 @@ fn vec_key(d: u32, kv_q8: u32) -> KernelKey {
     KernelKey::new(name, &[("kv_q8", kv_q8)])
 }
 
+fn fp8_key(d: u32) -> KernelKey {
+    KernelKey::new("fattn_fp8", &[("fixed_d", d)])
+}
+
 fn combine_key(d: u32) -> KernelKey {
     KernelKey::base(if d == 128 { "fattn_vec_combine_d128" } else { "fattn_vec_combine_d256" })
 }
 
 /// Every specialization the entry points launch: 12 MMA tiles, 6 fixups, 4 vec kernels
-/// and 2 combines.
+/// and 2 combines, plus scaled FP8 decode/prefill.
 pub fn fattn_specs() -> Vec<KernelKey> {
-    let mut specs = Vec::new();
+    let mut specs = vec![fp8_key(0)];
     for d in [128, 256] {
         for ncols1 in MMA_NCOLS1 {
             specs.extend([mma_key(d, ncols1, 0), mma_key(d, ncols1, 1), fixup_key(d, ncols1)]);
         }
-        specs.extend([vec_key(d, 0), vec_key(d, 1), combine_key(d)]);
+        specs.extend([vec_key(d, 0), vec_key(d, 1), combine_key(d), fp8_key(d)]);
     }
     specs
 }
@@ -226,6 +232,9 @@ pub fn fattn_specs() -> Vec<KernelKey> {
 /// Compiles and loads every FlashAttention specialization on `device_ordinal`, so a CUDA
 /// graph capture of prefill or decode never compiles (a miss there answers 900).
 pub fn preload_llm_fattn_kernels(device_ordinal: i32) -> Result<(), String> {
+    if fp8_fa2_enabled() {
+        preload_fp8_prefill(device_ordinal)?;
+    }
     preload_keys(device_ordinal, fattn_specs())
 }
 
@@ -599,5 +608,102 @@ pub unsafe fn try_fattn_vec(
         [h, 1, 1],
         &[("parts", tmp.cast_const().cast()), ("dst", dst.cast_const())],
         |a| a.u32("blocks", parallel_blocks).u32("heads", h),
+    )
+}
+
+/// Scaled E4M3 attention with a byte-strided F32 query, packed KV heads,
+/// and an additive F16 or F32 mask. Only single-query decode splits the
+/// context, using as many partials as fit the supplied scratch.
+/// With MAKEPAD_CUDA_FP8_FA2=1 on SM89+, prefill of at least one full
+/// query block (D rows, D=64/128) quantizes Q and the softmax weights
+/// to E4M3 for native MMA. Short prompts keep the F32 query reader.
+///
+/// # Safety
+/// All buffers must cover the given dimensions and strides and live through
+/// stream completion. Output is contiguous [query, head, Dv] F32.
+pub unsafe fn try_fattn_fp8(
+    q: *const c_void,
+    k: *const c_void,
+    v: *const c_void,
+    mask: *const c_void,
+    dst: *mut c_void,
+    d: usize,
+    dv: usize,
+    kc: usize,
+    n_q: usize,
+    heads: usize,
+    hkv: usize,
+    scale: f32,
+    q_nb1: usize,
+    q_nb2: usize,
+    k_nb1: usize,
+    v_nb1: usize,
+    m_nb1: usize,
+    mask_f32: bool,
+    tmp: *mut f32,
+    tmp_bytes: usize,
+    stream: Stream,
+) -> CudaError {
+    let mask_unit = if mask_f32 { 4 } else { 2 };
+    let Some(rows) = heads.checked_mul(n_q) else { return 1 };
+    if [d, dv, kc, rows, hkv].iter().any(|&v| v == 0 || v > i32::MAX as usize)
+        || heads % hkv != 0 || d % 4 != 0 || dv % 4 != 0
+        || [q_nb1, q_nb2, k_nb1, v_nb1].iter().any(|v| v % 4 != 0)
+        || k_nb1 / hkv < d + 4 || v_nb1 / hkv < dv + 4
+        || m_nb1 % mask_unit != 0 || m_nb1 / mask_unit < kc
+        || [q, k, v, dst.cast_const()].iter().any(|&p| p.is_null() || !aligned(p, 4))
+        || mask.is_null() || !aligned(mask, mask_unit)
+    {
+        return 1;
+    }
+    if d == dv && matches!(d, 64 | 128) && n_q >= d && heads <= 65535 && fp8_fa2_enabled() {
+        let fa2 = Fp8Fa2 {
+            q: q as u64, k: k as u64, v: v as u64, mask: mask as u64, out: dst as u64,
+            q_stride: [(q_nb1 / 4) as u64, (q_nb2 / 4) as u64],
+            kv_stride: [(k_nb1 / 4) as u64, (v_nb1 / 4) as u64],
+            mask_stride: (m_nb1 / mask_unit) as u64, mask_bytes: mask_unit as u32,
+            seq: n_q as u32, kc: kc as u32, heads: heads as u32, gqa: (heads / hkv) as u32,
+            d: d as u32, scale, causal: false,
+        };
+        // SAFETY: the checks above cover the shared kernel's word strides
+        // and pointers. The caller supplies the full view on this stream.
+        if let Some(status) = unsafe { fa2.prefill(stream) } {
+            return status;
+        }
+    }
+    let key = fp8_key(if d == dv && matches!(d, 128 | 256) { d as u32 } else { 0 });
+    let loaded = match module(key, stream) {
+        Ok(m) => m,
+        Err(status) => return status,
+    };
+    let blocks = if n_q == 1 && matches!(dv, 128 | 256) && !tmp.is_null() && aligned(tmp.cast(), 4) {
+        kc.div_ceil(dv).min(tmp_bytes / (heads * (dv + 2) * 4)).max(1)
+    } else {
+        1
+    };
+    let Ok(grid) = u32::try_from(rows * blocks) else { return 1 };
+    let out = if blocks > 1 { tmp.cast() } else { dst };
+    let status = launch(
+        &loaded, key, stream, [grid, dv.div_ceil(256) as u32, 1],
+        &[("q", q), ("k", k), ("v", v), ("mask16", mask), ("mask32", mask), ("dst", out.cast_const())],
+        |a| a.u32("d", d as u32).u32("dv", dv as u32)
+            .u32("kc", kc as u32).u32("heads", heads as u32).u32("gqa", (heads / hkv) as u32)
+            .u32("blocks", blocks as u32).f32("scale", scale)
+            .u64("q1", (q_nb1 / 4) as u64).u64("q2", (q_nb2 / 4) as u64)
+            .u64("k1", (k_nb1 / 4) as u64).u64("v1", (v_nb1 / 4) as u64)
+            .u64("m1", (m_nb1 / mask_unit) as u64).u32("mask_f32", u32::from(mask_f32)),
+    );
+    if status != 0 || blocks == 1 {
+        return status;
+    }
+    let key = combine_key(dv as u32);
+    let loaded = match module(key, stream) {
+        Ok(m) => m,
+        Err(status) => return status,
+    };
+    launch(
+        &loaded, key, stream, [heads as u32, 1, 1],
+        &[("parts", out.cast_const()), ("dst", dst.cast_const())],
+        |a| a.u32("blocks", blocks as u32).u32("heads", heads as u32),
     )
 }

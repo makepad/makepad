@@ -7,7 +7,8 @@
 //! hub-control <base> local-use gaming|none              (what the WM reports; its own hub only)
 //! hub-control <base> context <tokens|auto|null> | kv f16|q8        (applied at once)
 //! hub-control <base> ask <model> <prompt> [--image <png|jpg>] [--max N]
-//!             [--session S] [--thinking true|false] [--system <text>] [--temp T]
+//!             [--session S] [--prefix P] [--thinking true|false|off|low|high|xhigh]
+//!             [--reasoning-effort off|low|high|xhigh] [--system <text>] [--temp T]
 //! hub-control <base> gen <body.json>          (POST /generate, wait, print status)
 //! hub-control <base> artifact <id> <out-file>
 //! hub-control <base> raw <path>                (GET any JSON route, e.g. /v1/model_inventory)
@@ -151,8 +152,8 @@ fn wait_job(t: &mut HttpFleetTransport, base: &str, job: &str) -> Result<Value, 
 fn ask(t: &mut HttpFleetTransport, base: &str, rest: &[String]) -> Result<(), String> {
     let model = rest.first().ok_or("ask <model> <prompt>")?;
     let prompt = rest.get(1).ok_or("ask <model> <prompt>")?;
-    let (mut images, mut max, mut session, mut thinking, mut system, mut temp) =
-        (Vec::new(), 512i64, None, None, String::new(), 0.0f64);
+    let (mut images, mut max, mut session, mut prefix, mut thinking, mut reasoning_effort, mut system, mut temp) =
+        (Vec::new(), 512i64, None, None, None, None, String::new(), 0.0f64);
     let mut i = 2;
     while i + 1 < rest.len() {
         let value = &rest[i + 1];
@@ -166,7 +167,21 @@ fn ask(t: &mut HttpFleetTransport, base: &str, rest: &[String]) -> Result<(), St
             }
             "--max" => max = value.parse().map_err(|_| "--max N")?,
             "--session" => session = Some(value.clone()),
-            "--thinking" => thinking = Some(value == "true"),
+            "--prefix" => prefix = Some(value.clone()),
+            "--thinking" => match value.trim().to_ascii_lowercase().as_str() {
+                "true" => thinking = Some(true),
+                "false" => thinking = Some(false),
+                _ => {
+                    let effort = makepad_ai_hub::protocol::ReasoningEffort::parse(value)
+                        .ok_or("--thinking true|false|off|low|high|xhigh")?;
+                    reasoning_effort = Some(effort);
+                }
+            },
+            "--reasoning-effort" => {
+                let effort = makepad_ai_hub::protocol::ReasoningEffort::parse(value)
+                    .ok_or("--reasoning-effort off|low|high|xhigh")?;
+                reasoning_effort = Some(effort);
+            }
             "--system" => system = value.clone(),
             "--temp" => temp = value.parse().map_err(|_| "--temp T")?,
             other => return Err(format!("unknown flag {other}")),
@@ -193,8 +208,14 @@ fn ask(t: &mut HttpFleetTransport, base: &str, rest: &[String]) -> Result<(), St
     if let Some(session) = session {
         body.push(("chat_session", json::s(session)));
     }
+    if let Some(prefix) = prefix {
+        body.push(("prefix_id", json::s(prefix)));
+    }
     if let Some(thinking) = thinking {
         body.push(("thinking", Value::Bool(thinking)));
+    }
+    if let Some(effort) = reasoning_effort {
+        body.push(("reasoning_effort", json::s(effort.as_str())));
     }
     let started = Instant::now();
     let v = t.post_json(&format!("{base}/generate"), &json::obj(body))?;

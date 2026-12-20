@@ -317,7 +317,7 @@ mod native {
             let codec_expect = std::cell::Cell::new(0.0f64);
             let mut codec_start = None::<Instant>;
             let mut sink = |p: Yue2Progress| -> Result<(), DiffusionError> {
-                if cancel.is_cancelled() {
+                if cancel.yield_if_preempted().is_err() {
                     return Err(DiffusionError::Cancelled);
                 }
                 match p {

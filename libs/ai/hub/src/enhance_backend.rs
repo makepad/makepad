@@ -359,7 +359,7 @@ impl VideoEnhanceBackend {
                 1.0
             };
 
-            let cancelled = || cancel.is_cancelled();
+            let cancelled = || cancel.yield_if_preempted().is_err();
             let timesteps = makepad_ai_rife::interpolation_timesteps(interpolate);
             let flow_grid_w = (src_w / 4).max(1);
             let flow_grid_h = (src_h / 4).max(1);
@@ -375,7 +375,7 @@ impl VideoEnhanceBackend {
                 .next_frame()
                 .map_err(|e| AssetAiError::Backend(format!("enhance decode: {e}")))?
             {
-                cancel.check()?;
+                cancel.yield_if_preempted()?;
                 if frame.width as usize != src_w || frame.height as usize != src_h {
                     return Err(AssetAiError::Backend(format!(
                         "enhance: frame {} is {}x{}, stream is {}x{}",
@@ -409,7 +409,7 @@ impl VideoEnhanceBackend {
                 if let Some(prev) = &prev_out {
                     // In-betweens at the output resolution, encode order.
                     for &timestep in &timesteps {
-                        cancel.check()?;
+                        cancel.yield_if_preempted()?;
                         let pair = RifeFramePair::new(prev, &out_rgb, out_w, out_h)
                             .map_err(enhance_err)?;
                         let mid = rife

@@ -11,6 +11,7 @@ const GGUF_KEY_TOKENIZER_PRE: &str = "tokenizer.ggml.pre";
 const GGUF_KEY_TOKENIZER_TOKEN_TYPE: &str = "tokenizer.ggml.token_type";
 const GGUF_KEY_TOKENIZER_SCORES: &str = "tokenizer.ggml.scores";
 const GGUF_KEY_TOKENIZER_MERGES: &str = "tokenizer.ggml.merges";
+const GGUF_KEY_TOKENIZER_IGNORE_MERGES: &str = "tokenizer.ggml.ignore_merges";
 const GGUF_KEY_TOKENIZER_BOS_TOKEN_ID: &str = "tokenizer.ggml.bos_token_id";
 const GGUF_KEY_TOKENIZER_EOS_TOKEN_ID: &str = "tokenizer.ggml.eos_token_id";
 const GGUF_KEY_TOKENIZER_UNK_TOKEN_ID: &str = "tokenizer.ggml.unknown_token_id";
@@ -31,6 +32,8 @@ enum LlamaBpePreTokenizer {
     Gpt2,
     Qwen2,
     Qwen35,
+    Tekken,
+    TekkenNum3,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -60,6 +63,7 @@ pub struct LlamaVocab {
     add_bos_token: bool,
     add_eos_token: bool,
     add_space_prefix: bool,
+    ignore_merges: bool,
     bpe_ranks: HashMap<(String, String), usize>,
 }
 
@@ -151,6 +155,13 @@ impl LlamaVocab {
             tokenizer_kind_from_gguf(tokenizer_model.as_deref(), tokenizer_pre.as_deref());
         let add_space_prefix = optional_bool(gguf, GGUF_KEY_TOKENIZER_ADD_SPACE_PREFIX)
             .unwrap_or(tokenizer_kind == LlamaTokenizerKind::SentencePiece);
+        let ignore_merges = optional_bool(gguf, GGUF_KEY_TOKENIZER_IGNORE_MERGES)
+            .unwrap_or(matches!(
+                bpe_pre,
+                Some(LlamaBpePreTokenizer::Gpt2
+                    | LlamaBpePreTokenizer::Tekken
+                    | LlamaBpePreTokenizer::TekkenNum3)
+            ));
 
         let bpe_ranks = if tokenizer_kind == LlamaTokenizerKind::Gpt2 {
             load_bpe_ranks(gguf)?
@@ -177,6 +188,7 @@ impl LlamaVocab {
             add_bos_token: optional_bool(gguf, GGUF_KEY_TOKENIZER_ADD_BOS_TOKEN).unwrap_or(false),
             add_eos_token: optional_bool(gguf, GGUF_KEY_TOKENIZER_ADD_EOS_TOKEN).unwrap_or(false),
             add_space_prefix,
+            ignore_merges,
             bpe_ranks,
         })
     }
@@ -398,7 +410,7 @@ impl LlamaVocab {
                     LlamaTokenType::Unknown => parse_special,
                     _ => false,
                 };
-                if !include {
+                if !include || piece.is_empty() {
                     return None;
                 }
                 let token_id = i32::try_from(index).ok()?;
@@ -417,16 +429,16 @@ impl LlamaVocab {
             return Ok(());
         }
 
-        let mut symbols = if self.token_to_id.contains_key(&encoded_word)
-            && matches!(self.bpe_pre, Some(LlamaBpePreTokenizer::Gpt2))
-        {
-            vec![encoded_word]
-        } else {
-            encoded_word
-                .chars()
-                .map(|ch| ch.to_string())
-                .collect::<Vec<_>>()
-        };
+        if self.ignore_merges {
+            if let Some(id) = self.lookup_token(&encoded_word) {
+                output.push(id);
+                return Ok(());
+            }
+        }
+        let mut symbols = encoded_word
+            .chars()
+            .map(|ch| ch.to_string())
+            .collect::<Vec<_>>();
 
         while symbols.len() > 1 {
             let mut best_pair = None;
@@ -767,6 +779,8 @@ fn tokenizer_kind_from_gguf(
             Some(match tokenizer_pre {
                 Some(pre) if pre.eq_ignore_ascii_case("qwen35") => LlamaBpePreTokenizer::Qwen35,
                 Some(pre) if pre.eq_ignore_ascii_case("qwen2") => LlamaBpePreTokenizer::Qwen2,
+                Some(pre) if pre.eq_ignore_ascii_case("tekken") => LlamaBpePreTokenizer::Tekken,
+                Some(pre) if pre.eq_ignore_ascii_case("tekken-num3") => LlamaBpePreTokenizer::TekkenNum3,
                 _ => LlamaBpePreTokenizer::Gpt2,
             }),
         ),
@@ -807,14 +821,6 @@ fn load_bpe_ranks(gguf: &GgufFile) -> Result<HashMap<(String, String), usize>> {
         ranks.insert((left, right), rank);
     }
     Ok(ranks)
-}
-
-fn split_bpe_words(text: &str, pre: LlamaBpePreTokenizer) -> Vec<String> {
-    match pre {
-        LlamaBpePreTokenizer::Gpt2 => split_gpt2_words(text),
-        LlamaBpePreTokenizer::Qwen2 => split_qwen_words(text, false),
-        LlamaBpePreTokenizer::Qwen35 => split_qwen_words(text, true),
-    }
 }
 
 fn split_gpt2_words(text: &str) -> Vec<String> {
@@ -907,14 +913,46 @@ fn split_gpt2_words(text: &str) -> Vec<String> {
     out
 }
 
-fn split_qwen_words(text: &str, allow_marks: bool) -> Vec<String> {
+// Tekken prefers a run ending in lowercase or uncased letters over an all-caps
+// run. Uncased letters and marks can belong to either half of the word.
+fn tekken_word_end(chars: &[TextChar], start: usize) -> usize {
+    let mut end = start;
+    let mut lower_end = start;
+    let mut in_lower = false;
+    for item in &chars[start..] {
+        let ch = item.ch;
+        if ch.is_numeric() || !is_letter_or_mark(ch, true) {
+            break;
+        }
+        // Unicode titlecase also starts an uppercase run.
+        let lower = ch.is_lowercase();
+        if ch.is_uppercase() || (!lower && ch.to_lowercase().next() != Some(ch)) {
+            if in_lower {
+                break;
+            }
+        } else {
+            in_lower |= lower;
+            lower_end = end + 1;
+        }
+        end += 1;
+    }
+    if lower_end > start { lower_end } else { end }
+}
+
+fn split_bpe_words(text: &str, pre: LlamaBpePreTokenizer) -> Vec<String> {
+    use LlamaBpePreTokenizer::*;
+    if pre == Gpt2 {
+        return split_gpt2_words(text);
+    }
+    let tekken = matches!(pre, Tekken | TekkenNum3);
+    let allow_marks = pre != Qwen2;
     let chars = text_chars(text);
     let mut out = Vec::new();
     let mut pos = 0;
     while pos < chars.len() {
         let ch = chars[pos].ch;
 
-        if ch == '\'' && pos + 1 < chars.len() {
+        if !tekken && ch == '\'' && pos + 1 < chars.len() {
             let next = chars[pos + 1].ch.to_ascii_lowercase();
             if matches!(next, 's' | 't' | 'm' | 'd') {
                 push_char_range(text, &chars, pos, pos + 2, &mut out);
@@ -933,12 +971,17 @@ fn split_qwen_words(text: &str, allow_marks: bool) -> Vec<String> {
 
         if !is_crlf(ch) && !ch.is_numeric() {
             let next_is_letter = next_char(&chars, pos)
-                .map(|next| is_letter_or_mark(next, allow_marks))
+                .map(|next| is_letter_or_mark(next, allow_marks) && !(tekken && next.is_numeric()))
                 .unwrap_or(false);
-            if is_letter_or_mark(ch, allow_marks) || next_is_letter {
+            let is_letter = is_letter_or_mark(ch, allow_marks);
+            if is_letter || next_is_letter {
                 let mut next_pos = pos + 1;
-                while next_pos < chars.len() && is_letter_or_mark(chars[next_pos].ch, allow_marks) {
-                    next_pos += 1;
+                if tekken {
+                    next_pos = tekken_word_end(&chars, pos + usize::from(!is_letter));
+                } else {
+                    while next_pos < chars.len() && is_letter_or_mark(chars[next_pos].ch, allow_marks) {
+                        next_pos += 1;
+                    }
                 }
                 push_char_range(text, &chars, pos, next_pos, &mut out);
                 pos = next_pos;
@@ -947,8 +990,18 @@ fn split_qwen_words(text: &str, allow_marks: bool) -> Vec<String> {
         }
 
         if ch.is_numeric() {
-            push_char_range(text, &chars, pos, pos + 1, &mut out);
-            pos += 1;
+            let mut end = pos + 1;
+            if pre == TekkenNum3 {
+                while end < chars.len() && chars[end].ch.is_numeric() {
+                    end += 1;
+                }
+            }
+            // Count the run once. Its leading group absorbs the remainder.
+            while pos < end {
+                let next = pos + 1 + (end - pos - 1) % 3;
+                push_char_range(text, &chars, pos, next, &mut out);
+                pos = next;
+            }
             continue;
         }
 
@@ -958,23 +1011,24 @@ fn split_qwen_words(text: &str, allow_marks: bool) -> Vec<String> {
         } else {
             char_flags(Some(ch))
         };
-        if symbol_flags.is_present
-            && !symbol_flags.is_whitespace
-            && !symbol_flags.is_letter
-            && !symbol_flags.is_number
-            && !symbol_flags.is_mark
-        {
+        let is_symbol = |flags: CharFlags| {
+            flags.is_present && !flags.is_whitespace && !flags.is_number
+                && ((tekken && flags.is_mark) || (!flags.is_letter && !flags.is_mark))
+        };
+        if is_symbol(symbol_flags) {
             if ch == ' ' {
                 symbol_pos += 1;
             }
             while symbol_pos < chars.len() {
                 let flags = char_flags(Some(chars[symbol_pos].ch));
-                if flags.is_whitespace || flags.is_letter || flags.is_number || flags.is_mark {
+                if !is_symbol(flags) {
                     break;
                 }
                 symbol_pos += 1;
             }
-            while symbol_pos < chars.len() && is_crlf(chars[symbol_pos].ch) {
+            while symbol_pos < chars.len()
+                && (is_crlf(chars[symbol_pos].ch) || (tekken && chars[symbol_pos].ch == '/'))
+            {
                 symbol_pos += 1;
             }
             push_char_range(text, &chars, pos, symbol_pos, &mut out);
@@ -1460,7 +1514,7 @@ mod tests {
     use super::{
         decode_sentencepiece_byte_piece, encode_bpe_word_bytes, gpt2_byte_decoder,
         sentencepiece_escape_whitespace, sentencepiece_unescape_whitespace, split_gpt2_words,
-        split_qwen_words, LlamaBpePreTokenizer, LlamaTextDecoder, LlamaTokenType,
+        split_bpe_words, LlamaBpePreTokenizer, LlamaTextDecoder, LlamaTokenType,
         LlamaTokenizerKind, LlamaVocab, TokenizeFragment,
     };
     use std::collections::HashMap;
@@ -1491,9 +1545,111 @@ mod tests {
     #[test]
     fn qwen35_split_keeps_space_prefixed_words_and_single_digits() {
         assert_eq!(
-            split_qwen_words("Hello world 42", true),
+            split_bpe_words("Hello world 42", LlamaBpePreTokenizer::Qwen35),
             vec!["Hello", " world", " ", "4", "2"]
         );
+    }
+
+    #[test]
+    fn tekken_num3_groups_each_unicode_number_run_from_the_right() {
+        use LlamaBpePreTokenizer::{Tekken, TekkenNum3};
+        assert_eq!(split_bpe_words("12345", TekkenNum3), ["12", "345"]);
+        assert_eq!(split_bpe_words("1234567", TekkenNum3), ["1", "234", "567"]);
+        assert_eq!(
+            split_bpe_words("a001002.٤٥٦٧ 89", TekkenNum3),
+            ["a", "001", "002", ".", "٤", "٥٦٧", " ", "89"]
+        );
+        assert_eq!(split_bpe_words("12345", Tekken), ["1", "2", "3", "4", "5"]);
+    }
+
+    #[test]
+    fn tekken_splits_case_and_preserves_punctuation_and_line_endings() {
+        for pre in [LlamaBpePreTokenizer::Tekken, LlamaBpePreTokenizer::TekkenNum3] {
+            assert_eq!(
+                split_bpe_words("camelCase XMLParser_OK 'The' e\u{301}cole中文", pre),
+                ["camel", "Case", " XMLParser", "_OK", " '", "The", "'", " e\u{301}cole中文"]
+            );
+            assert_eq!(
+                split_bpe_words("'The  next!?\r\n/word  \n  end  ", pre),
+                ["'The", " ", " next", "!?\r\n/", "word", "  \n", " ", " end", "  "]
+            );
+            assert_eq!(split_bpe_words("abǅuro!!\u{301}", pre), ["ab", "ǅuro", "!!\u{301}"]);
+        }
+    }
+
+    const TEKKEN_CONTROLS: &[&str] = &[
+        "<s>", "</s>", "[INST]", "[/INST]", "[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]",
+        "[MODEL_SETTINGS]", "[/MODEL_SETTINGS]", "[THINK]", "[/THINK]", "[TOOL_CALLS]",
+        "[ARGS]", "[TOOL_RESULTS]", "[/TOOL_RESULTS]", "[IMG]", "[IMG_BREAK]", "[IMG_END]",
+    ];
+
+    fn tekken_vocab(pre: &str, ignore_merges: bool) -> LlamaVocab {
+        use crate::gguf::{GgufArray, GgufFile, GgufKeyValue, GgufString, GgufValue};
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let string = |s: &str| GgufString::new(s.as_bytes().to_vec());
+        let kv = |k: &str, value| GgufKeyValue { key: k.to_owned(), value };
+        let words = [
+            "h", "e", "l", "o", "he", "hello", "Ġhello", "1", "2", "3", "4", "5", "12", "345", "12345",
+        ];
+        let tokens = TEKKEN_CONTROLS.iter().chain(&words).map(|s| string(s)).collect();
+        let mut types = vec![3; TEKKEN_CONTROLS.len()];
+        types.resize(types.len() + words.len(), 1);
+        let meta = [
+            kv("tokenizer.ggml.model", GgufValue::String(string("gpt2"))),
+            kv("tokenizer.ggml.pre", GgufValue::String(string(pre))),
+            kv("tokenizer.ggml.tokens", GgufValue::Array(GgufArray::String(tokens))),
+            kv("tokenizer.ggml.token_type", GgufValue::Array(GgufArray::Int32(types))),
+            kv("tokenizer.ggml.ignore_merges", GgufValue::Bool(ignore_merges)),
+            kv("tokenizer.ggml.merges", GgufValue::Array(GgufArray::String(vec![string("h e")]))),
+            kv("tokenizer.ggml.bos_token_id", GgufValue::Uint32(0)),
+            kv("tokenizer.ggml.eos_token_id", GgufValue::Uint32(1)),
+            kv("tokenizer.ggml.add_bos_token", GgufValue::Bool(true)),
+        ];
+        let path = std::env::temp_dir().join(format!(
+            "makepad-tekken-{}-{}.gguf", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        makepad_ai_loader::formats::gguf_write::create(&path, &meta, &[]).unwrap();
+        let file = GgufFile::open(&path);
+        std::fs::remove_file(path).unwrap();
+        LlamaVocab::from_gguf(&file.unwrap()).unwrap()
+    }
+
+    #[test]
+    fn tekken_whole_word_lookup_respects_gguf_and_falls_back_to_merges() {
+        for pre in ["tekken", "tekken-num3"] {
+            let vocab = tekken_vocab(pre, true);
+            let id = |s: &str| vocab.token_id(s).unwrap();
+            assert_eq!(vocab.tokenize("hello hello", false, false).unwrap(), [id("hello"), id("Ġhello")]);
+            assert_eq!(vocab.tokenize("hell", false, false).unwrap(), [id("he"), id("l"), id("l")]);
+            let digits = vocab.tokenize("12345", false, false).unwrap();
+            if pre == "tekken-num3" {
+                assert_eq!(digits, [id("12"), id("345")]);
+            } else {
+                assert_eq!(digits, [id("1"), id("2"), id("3"), id("4"), id("5")]);
+            }
+            let ranked = tekken_vocab(pre, false);
+            assert_eq!(
+                ranked.tokenize("hello", false, false).unwrap(),
+                [id("he"), id("l"), id("l"), id("o")]
+            );
+        }
+    }
+
+    #[test]
+    fn tekken_controls_round_trip_atomically_and_bos_is_optional() {
+        let vocab = tekken_vocab("tekken-num3", true);
+        let controls = TEKKEN_CONTROLS.concat();
+        let ids = (0..TEKKEN_CONTROLS.len() as i32).collect::<Vec<_>>();
+        for parse in [false, true] {
+            assert_eq!(vocab.tokenize(&controls, false, parse).unwrap(), ids);
+        }
+        assert_eq!(vocab.decode_tokens(&ids).unwrap(), controls);
+        let prompt = "[INST]hello[/INST]";
+        let hello = vocab.token_id("hello").unwrap();
+        assert_eq!(vocab.tokenize(prompt, false, true).unwrap(), [2, hello, 3]);
+        assert_eq!(vocab.tokenize(prompt, true, true).unwrap(), [0, 2, hello, 3]);
+        assert_eq!(vocab.tokenize("", true, false).unwrap(), [0]);
     }
 
     #[test]
@@ -1585,6 +1741,7 @@ mod tests {
             add_bos_token: false,
             add_eos_token: false,
             add_space_prefix: false,
+            ignore_merges: true,
             bpe_ranks: HashMap::new(),
         }
     }

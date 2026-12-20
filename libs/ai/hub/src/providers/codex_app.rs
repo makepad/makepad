@@ -5,7 +5,8 @@
 //! pay zero process spawn, `thread/start` session resets complete in ~17 ms,
 //! effort switches (`low | medium | high`) take 0 ms, and annotated PNG
 //! screenshots ride through private staged `localImage` files cleaned up as
-//! soon as each turn finishes.
+//! soon as each turn finishes. Chat turns can also resume an exec thread with
+//! its current instructions, pictures and private `localAudio` WAVs.
 //!
 //! Safety & threading invariants:
 //! - Strict read-only chat lockdown: runs inside a fresh private empty
@@ -25,6 +26,7 @@
 
 use crate::providers::cli::{categorize_cli_error, cli_command, turn_dir};
 use crate::providers::codex_cli::find_codex;
+use crate::providers::provider::{tool_image_media_type, ToolAudio, ToolImage};
 use makepad_strict_json::{self as json, Value};
 use std::collections::VecDeque;
 use std::ffi::OsStr;
@@ -99,6 +101,81 @@ pub struct CodexPrompt {
     pub image_png: Option<Vec<u8>>,
 }
 
+/// Chat shares the app-server protocol with previews, but uses the chat model
+/// and rebinds the tool table and volatile instructions on every resume.
+pub(super) struct ChatTurn {
+    pub resume: Option<String>,
+    pub system: String,
+    pub images: Vec<ToolImage>,
+    pub audio: Vec<ToolAudio>,
+}
+
+impl ChatTurn {
+    fn thread_params(&self, cwd: &Path) -> (&'static str, Value) {
+        let mut params = vec![
+            ("model", json::s(crate::codex_hub::CHAT_MODEL)),
+            ("cwd", json::s(cwd.to_string_lossy())),
+            ("approvalPolicy", json::s("never")),
+            ("sandbox", json::s("read-only")),
+            ("developerInstructions", json::s(&self.system)),
+        ];
+        if let Some(thread) = &self.resume {
+            params.push(("threadId", json::s(thread)));
+            params.push(("excludeTurns", Value::Bool(true)));
+            ("thread/resume", json::obj(params))
+        } else {
+            ("thread/start", json::obj(params))
+        }
+    }
+}
+
+/// Own each path before writing, so even a partial write or failed RPC is cleaned up.
+#[derive(Default)]
+struct StagedFiles(Vec<PathBuf>);
+
+impl StagedFiles {
+    fn write(&mut self, cwd: &Path, id: u64, ext: &str, bytes: &[u8]) -> Result<&Path, String> {
+        let path = cwd.join(format!("turn-{id}-{}.{ext}", self.0.len()));
+        self.0.push(path);
+        let path = self.0.last().unwrap();
+        std::fs::write(path, bytes).map_err(|e| format!("failed to stage {ext} for codex: {e}"))?;
+        Ok(path)
+    }
+
+    fn chat_params(&mut self, cwd: &Path, id: u64, tid: &str, text: &str, chat: &ChatTurn) -> Result<Value, String> {
+        let mut input = vec![text_input(text)];
+        for image in &chat.images {
+            let ext = if tool_image_media_type(&image.png) == Some("image/jpeg") { "jpg" } else { "png" };
+            input.push(text_input(&image.label));
+            input.push(local_input("localImage", self.write(cwd, id, ext, &image.png)?));
+        }
+        for clip in &chat.audio {
+            input.push(text_input(&clip.label));
+            input.push(local_input("localAudio", self.write(cwd, id, "wav", &clip.wav)?));
+        }
+        Ok(json::obj(vec![
+            ("threadId", json::s(tid)), ("model", json::s(crate::codex_hub::CHAT_MODEL)),
+            ("input", Value::Arr(input)),
+        ]))
+    }
+}
+
+impl Drop for StagedFiles {
+    fn drop(&mut self) {
+        for path in &self.0 {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+fn text_input(text: &str) -> Value {
+    json::obj(vec![("type", json::s("text")), ("text", json::s(text))])
+}
+
+fn local_input(kind: &str, path: &Path) -> Value {
+    json::obj(vec![("type", json::s(kind)), ("path", json::s(path.to_string_lossy()))])
+}
+
 /// Locked-down argv passed to `codex`.
 pub fn build_args() -> Vec<String> {
     vec![
@@ -130,15 +207,9 @@ pub fn build_turn_start_params(
     text: &str,
     local_image: Option<&Path>,
 ) -> Value {
-    let mut input = vec![json::obj(vec![
-        ("type", json::s("text")),
-        ("text", json::s(text)),
-    ])];
+    let mut input = vec![text_input(text)];
     if let Some(path) = local_image {
-        input.push(json::obj(vec![
-            ("type", json::s("localImage")),
-            ("path", json::s(path.to_string_lossy().into_owned())),
-        ]));
+        input.push(local_input("localImage", path));
     }
     json::obj(vec![
         ("threadId", json::s(thread_id)),
@@ -330,15 +401,7 @@ struct ActiveTurn {
     thought: String,
     cancel_requested: bool,
     interrupt_sent: bool,
-    staged_image: Option<PathBuf>,
-}
-
-impl ActiveTurn {
-    fn cleanup_staged_image(&mut self) {
-        if let Some(path) = self.staged_image.take() {
-            let _ = std::fs::remove_file(path);
-        }
-    }
+    staged: StagedFiles,
 }
 
 struct WorkerState {
@@ -346,7 +409,7 @@ struct WorkerState {
     stdin: Option<ChildStdin>,
     event_tx: Sender<(u64, CodexEvent)>,
     next_id: u64,
-    image_seq: u64,
+    chat: Option<ChatTurn>,
     effort: CodexEffort,
     initialized: bool,
     thread_id: Option<String>,
@@ -369,7 +432,7 @@ impl WorkerState {
             stdin: Some(stdin),
             event_tx,
             next_id: 1,
-            image_seq: 0,
+            chat: None,
             effort,
             initialized: false,
             thread_id: None,
@@ -422,8 +485,11 @@ impl WorkerState {
 
     fn start_thread(&mut self) {
         let id = self.alloc_id();
-        let params = build_thread_start_params(&self.cwd, ASTRA_MODEL, FAST_SERVICE_TIER);
-        let line = rpc_request_line(id, "thread/start", params);
+        let (method, params) = match &self.chat {
+            Some(chat) => chat.thread_params(&self.cwd),
+            None => ("thread/start", build_thread_start_params(&self.cwd, ASTRA_MODEL, FAST_SERVICE_TIER)),
+        };
+        let line = rpc_request_line(id, method, params);
         if let Err(err) = self.write_line(&line) {
             self.fail_pending_and_queued(&err);
             return;
@@ -436,35 +502,24 @@ impl WorkerState {
             self.emit(turn, CodexEvent::Error("Codex thread is not ready".to_string()));
             return;
         };
-        let staged_image = match prompt.image_png.as_deref().filter(|b| !b.is_empty()) {
-            Some(bytes) => {
-                self.image_seq += 1;
-                let path = self.cwd.join(format!("turn-{turn}-{}.png", self.image_seq));
-                if let Err(err) = std::fs::write(&path, bytes) {
-                    self.emit(
-                        turn,
-                        CodexEvent::Error(format!("failed to stage PNG for codex: {err}")),
-                    );
-                    return;
-                }
-                Some(path)
-            }
-            None => None,
-        };
         let id = self.alloc_id();
-        let params = build_turn_start_params(
-            &tid,
-            ASTRA_MODEL,
-            self.effort,
-            FAST_SERVICE_TIER,
-            &prompt.text,
-            staged_image.as_deref(),
-        );
+        let mut staged = StagedFiles::default();
+        let params = if let Some(chat) = &self.chat {
+            staged.chat_params(&self.cwd, id, &tid, &prompt.text, chat)
+        } else {
+            prompt.image_png.as_deref().filter(|b| !b.is_empty())
+                .map(|bytes| staged.write(&self.cwd, id, "png", bytes)).transpose()
+                .map(|image| build_turn_start_params(&tid, ASTRA_MODEL, self.effort, FAST_SERVICE_TIER, &prompt.text, image))
+        };
+        let params = match params {
+            Ok(params) => params,
+            Err(err) => {
+                self.emit(turn, CodexEvent::Error(err));
+                return;
+            }
+        };
         let line = rpc_request_line(id, "turn/start", params);
         if let Err(err) = self.write_line(&line) {
-            if let Some(path) = staged_image {
-                let _ = std::fs::remove_file(path);
-            }
             self.emit(turn, CodexEvent::Error(err.clone()));
             self.fail_queued_prompts(&err);
             return;
@@ -477,7 +532,7 @@ impl WorkerState {
             thought: String::new(),
             cancel_requested: false,
             interrupt_sent: false,
-            staged_image,
+            staged,
         });
     }
 
@@ -531,8 +586,8 @@ impl WorkerState {
     }
 
     fn fail_pending_and_queued(&mut self, reason: &str) {
-        if let Some(mut active) = self.active_turn.take() {
-            active.cleanup_staged_image();
+        if let Some(active) = self.active_turn.take() {
+            drop(active.staged);
             if active.cancel_requested {
                 self.emit(active.turn, CodexEvent::Cancelled);
             } else {
@@ -634,6 +689,20 @@ impl WorkerState {
             return;
         }
 
+        // An app-server turn can contain commentary before the answer. Only
+        // the answer may be interpreted as a tool call by the chat engine.
+        if self.chat.is_some() && method == "item/completed" {
+            if let (Some(active), Some(item)) = (&mut self.active_turn, params.and_then(|p| p.get("item"))) {
+                if item.get("type").and_then(Value::as_str) == Some("agentMessage") {
+                    active.text.clear();
+                    if item.get("phase").and_then(Value::as_str) != Some("commentary") {
+                        active.text.push_str(item.get("text").and_then(Value::as_str).unwrap_or(""));
+                    }
+                }
+            }
+            return;
+        }
+
         let Some(event) = parse_stream_notification(msg) else {
             return;
         };
@@ -644,7 +713,7 @@ impl WorkerState {
                 _ => {}
             }
             let turn = active.turn;
-            self.emit(turn, event);
+            if self.chat.is_none() { self.emit(turn, event); }
         } else if matches!(event, CodexEvent::Usage { .. }) {
             self.emit(0, event);
         }
@@ -663,10 +732,10 @@ impl WorkerState {
                 return;
             }
         }
-        let Some(mut active) = self.active_turn.take() else {
+        let Some(active) = self.active_turn.take() else {
             return;
         };
-        active.cleanup_staged_image();
+        drop(active.staged);
 
         let status = turn_obj
             .and_then(|t| t.get("status"))
@@ -766,8 +835,8 @@ impl WorkerState {
             .is_some_and(|a| a.start_rpc_id == resp_id)
         {
             if let Some(err) = msg.get("error") {
-                let mut active = self.active_turn.take().expect("checked above");
-                active.cleanup_staged_image();
+                let active = self.active_turn.take().expect("checked above");
+                drop(active.staged);
                 if active.cancel_requested {
                     self.emit(active.turn, CodexEvent::Cancelled);
                 } else {
@@ -814,8 +883,8 @@ impl WorkerState {
 
     fn cleanup_on_shutdown(&mut self) {
         self.stdin = None;
-        if let Some(mut active) = self.active_turn.take() {
-            active.cleanup_staged_image();
+        if let Some(active) = self.active_turn.take() {
+            drop(active.staged);
         }
     }
 }
@@ -846,7 +915,34 @@ impl CodexAppWorker {
             ));
         };
         let cwd = turn_dir("codex-app");
-        Self::spawn_inner(cli, build_args(), cwd.clone(), Some(cwd), effort)
+        Self::spawn_inner(cli, build_args(), cwd.clone(), Some(cwd), effort, None)
+    }
+
+    pub(super) fn start_chat(cli: PathBuf, chat: ChatTurn, text: String) -> Result<Self, String> {
+        let mut args = build_args();
+        for setting in [
+            r#"web_search="disabled""#, "features.shell_tool=false", "features.view_image=false",
+            "features.apps=false", "features.multi_agent=false", "features.plugins=false",
+            "features.shell_snapshot=false", "mcp_servers={}", "project_doc_max_bytes=0",
+        ] {
+            args.extend(["-c".into(), setting.into()]);
+        }
+        let cwd = turn_dir("codex-chat");
+        let worker = Self::spawn_inner(cli, args, cwd.clone(), Some(cwd), CodexEffort::Low, Some(chat))?;
+        worker.send_prompt(1, CodexPrompt { text, image_png: None });
+        Ok(worker)
+    }
+
+    /// The chat polls on the UI thread, which must never join the process or its readers.
+    pub(super) fn retire(self) {
+        static REAPER: std::sync::OnceLock<Option<Sender<CodexAppWorker>>> = std::sync::OnceLock::new();
+        let reaper = REAPER.get_or_init(|| {
+            let (tx, rx) = mpsc::channel();
+            std::thread::Builder::new().name("codex-app-reaper".into()).spawn(move || {
+                for worker in rx { drop(worker); }
+            }).map(|_| tx).map_err(|why| eprintln!("cannot start Codex cleanup thread: {why}")).ok()
+        });
+        if let Some(tx) = reaper { let _ = tx.send(self); }
     }
 
     /// Deterministic seam for unit tests using a custom stdio child command.
@@ -856,7 +952,7 @@ impl CodexAppWorker {
         cwd: PathBuf,
         effort: CodexEffort,
     ) -> Result<Self, String> {
-        Self::spawn_inner(program, args, cwd, None, effort)
+        Self::spawn_inner(program, args, cwd, None, effort, None)
     }
 
     fn spawn_inner(
@@ -865,6 +961,7 @@ impl CodexAppWorker {
         cwd: PathBuf,
         owned_dir: Option<PathBuf>,
         effort: CodexEffort,
+        chat: Option<ChatTurn>,
     ) -> Result<Self, String> {
         let mut command = cli_command(&program, &cwd);
         command
@@ -942,7 +1039,7 @@ impl CodexAppWorker {
 
         let worker_thread = std::thread::Builder::new()
             .name("codex-app-worker".into())
-            .spawn(move || run_worker(cwd, stdin, input_rx, event_tx, effort))
+            .spawn(move || run_worker(cwd, stdin, input_rx, event_tx, effort, chat))
             .map_err(|err| {
                 terminate_child(&mut child);
                 if let Some(dir) = owned_dir.as_ref() {
@@ -1022,8 +1119,10 @@ fn run_worker(
     input_rx: Receiver<WorkerInput>,
     event_tx: Sender<(u64, CodexEvent)>,
     initial_effort: CodexEffort,
+    chat: Option<ChatTurn>,
 ) {
     let mut state = WorkerState::new(cwd, stdin, event_tx, initial_effort);
+    state.chat = chat;
     state.start_initialize();
 
     for input in input_rx {
@@ -1087,6 +1186,37 @@ fn terminate_child(child: &mut Child) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chat_resumes_with_current_instructions_and_stages_both_media_until_completion() {
+        let dir = turn_dir("chat-media");
+        let mut chat = ChatTurn {
+            resume: None, system: "current tools".into(),
+            images: super::super::provider::six_cli_pictures(),
+            audio: vec![super::super::provider::test_clip()],
+        };
+        assert_eq!(chat.thread_params(&dir).0, "thread/start");
+        chat.resume = Some("previous".into());
+        let (method, params) = chat.thread_params(&dir);
+        assert_eq!(method, "thread/resume");
+        assert_eq!(params.get("threadId").and_then(Value::as_str), Some("previous"));
+        assert_eq!(params.get("developerInstructions").and_then(Value::as_str), Some("current tools"));
+        assert_eq!(params.get("sandbox").and_then(Value::as_str), Some("read-only"));
+        let mut staged = StagedFiles::default();
+        let params = staged.chat_params(&dir, 1, "previous", "result", &chat).unwrap();
+        assert_eq!(params.get("model").and_then(Value::as_str), Some("gpt-6.3-astra"));
+        let input = params.get("input").unwrap().as_arr().unwrap();
+        assert_eq!(input.len(), 15);
+        assert_eq!(input[2].get("type").and_then(Value::as_str), Some("localImage"));
+        assert_eq!(input[13].get("text").and_then(Value::as_str), Some("stereo"));
+        assert_eq!(input[14].get("type").and_then(Value::as_str), Some("localAudio"));
+        let path = Path::new(input[14].get("path").unwrap().as_str().unwrap());
+        assert_eq!(path.parent(), Some(dir.as_path()));
+        assert_eq!(path.extension().unwrap(), "wav");
+        assert_eq!(std::fs::read(path).unwrap().as_slice(), &*chat.audio[0].wav);
+        drop(staged);
+        std::fs::remove_dir(dir).expect("no media may remain after the turn");
+    }
 
     #[test]
     fn codex_args_and_turn_params_include_lockdown_and_local_image() {
@@ -1279,6 +1409,7 @@ mod tests {
             owned.clone(),
             Some(owned.clone()),
             CodexEffort::Low,
+            None,
         ) {
             Ok(_) => panic!("nonexistent binary must fail to spawn"),
             Err(err) => err,

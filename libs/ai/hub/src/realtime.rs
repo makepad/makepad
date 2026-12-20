@@ -15,6 +15,8 @@ use crate::backend::{
 use crate::error::AssetAiError;
 use crate::realtime_audio::AudioSessionChannel;
 use crate::realtime_wire::{self, ClientMessage, FrameHeader, FrameKind, WireFrame};
+#[cfg(feature = "stt")]
+use crate::whisper_backend::SttStream;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -28,6 +30,112 @@ mod h264 {
     pub use makepad_video::{
         stream_debug, StreamVideoCodec, VideoStreamDecoder, VideoStreamEncoder, VideoStreamEncoderOptions,
     };
+}
+
+/// The most audio one `stt_stream` utterance takes: ten minutes of 16 kHz PCM16. A longer
+/// one ends the stream, and its client transcribes the audio it kept through `/generate`.
+#[cfg(feature = "stt")]
+const MAX_STT_UTTERANCE_BYTES: usize = 16_000 * 2 * 600;
+
+/// What the route thread has for the speech worker, and the way back to the client.
+#[cfg(feature = "stt")]
+struct SttLink {
+    /// Taken by the worker when the job starts.
+    stream: Option<SttStream>,
+    /// PCM16 not yet taken by the worker.
+    pcm: Vec<u8>,
+    accepted: usize,
+    ended: bool,
+    socket: Option<mpsc::Sender<WebSocketOut>>,
+    closed: bool,
+}
+
+/// One `stt_stream` utterance between `server::route_loop`, which never waits on it, and the
+/// speech worker. Its lock covers moving bytes and senders only, never a decode or a write.
+#[cfg(feature = "stt")]
+pub(crate) struct SttStreamSession {
+    link: Mutex<SttLink>,
+    wake: Condvar,
+}
+
+#[cfg(feature = "stt")]
+impl SttStreamSession {
+    pub fn new(stream: SttStream) -> Self {
+        let link = SttLink { stream: Some(stream), pcm: Vec::new(), accepted: 0, ended: false, socket: None, closed: false };
+        Self { link: Mutex::new(link), wake: Condvar::new() }
+    }
+
+    pub fn take_stream(&self) -> Option<SttStream> {
+        self.link.lock().unwrap().stream.take()
+    }
+
+    /// The utterance's one socket; a second one, or one after the end, is closed.
+    pub fn attach(&self, sender: mpsc::Sender<WebSocketOut>) -> bool {
+        let mut link = self.link.lock().unwrap();
+        if link.closed || link.socket.is_some() {
+            let _ = sender.send(WebSocketOut::Close);
+            return false;
+        }
+        link.socket = Some(sender);
+        true
+    }
+
+    pub fn push_pcm16(&self, bytes: &[u8]) -> Result<(), AssetAiError> {
+        SttStream::check_pcm16(bytes)?;
+        let mut link = self.link.lock().unwrap();
+        if link.closed {
+            return Ok(());
+        }
+        if link.ended {
+            return Err(AssetAiError::Params("audio after the end of the utterance".into()));
+        }
+        if link.accepted + bytes.len() > MAX_STT_UTTERANCE_BYTES {
+            return Err(AssetAiError::Params("utterance is too long to stream".into()));
+        }
+        link.accepted += bytes.len();
+        link.pcm.extend_from_slice(bytes);
+        drop(link);
+        self.wake();
+        Ok(())
+    }
+
+    pub fn end(&self) {
+        self.link.lock().unwrap().ended = true;
+        self.wake();
+    }
+
+    pub fn wake(&self) {
+        self.wake.notify_one();
+    }
+
+    /// The audio that arrived since the last call and whether the utterance ended, waiting at
+    /// most `timeout` when there is neither.
+    pub fn wait(&self, timeout: Duration) -> (Vec<u8>, bool) {
+        let mut link = self.link.lock().unwrap();
+        if link.pcm.is_empty() && !link.ended {
+            link = self.wake.wait_timeout(link, timeout).unwrap().0;
+        }
+        (std::mem::take(&mut link.pcm), link.ended)
+    }
+
+    pub fn send(&self, json: String) {
+        if let Some(socket) = &self.link.lock().unwrap().socket {
+            let _ = socket.send(WebSocketOut::Text(json));
+        }
+    }
+
+    /// Ends the utterance, with a last message if there is one. Later calls do nothing.
+    pub fn close(&self, last: Option<String>) {
+        let mut link = self.link.lock().unwrap();
+        link.closed = true;
+        link.pcm = Vec::new();
+        if let Some(socket) = link.socket.take() {
+            if let Some(json) = last {
+                let _ = socket.send(WebSocketOut::Text(json));
+            }
+            let _ = socket.send(WebSocketOut::Close);
+        }
+    }
 }
 
 /// One connected realtime websocket: the sender the connection's write
@@ -565,7 +673,7 @@ impl RealtimeSession {
     fn handle_binary_h264(&self, header: FrameHeader, payload: &[u8]) {
         let mut decoder_slot = self.input_decoder.lock().unwrap();
         if decoder_slot.is_none() {
-            match h264::VideoStreamDecoder::new(h264::StreamVideoCodec::H264) {
+            match h264::VideoStreamDecoder::new_low_latency(h264::StreamVideoCodec::H264) {
                 Ok(decoder) => *decoder_slot = Some(decoder),
                 Err(e) => {
                     eprintln!("realtime: h264 input decoder init failed: {e}");

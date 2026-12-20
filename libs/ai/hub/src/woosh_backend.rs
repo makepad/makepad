@@ -372,13 +372,13 @@ mod woosh_gen {
             // "denoise k/4" (per step) and "ae-decode k/10" (per AE block);
             // labels forward as-is, fractions remap onto the job band.
             let mut gen_hook = |label: &str, fraction: f64| -> Result<(), DiffusionError> {
-                if cancel.is_cancelled() {
+                if cancel.yield_if_preempted().is_err() {
                     return Err(DiffusionError::Cancelled);
                 }
                 progress(label, super::gen_fraction(fraction));
                 Ok(())
             };
-            let is_cancelled = || cancel.is_cancelled();
+            let is_cancelled = || cancel.yield_if_preempted().is_err();
             pipeline
                 .generate(&job.prompt, job.seed, Some(&mut gen_hook), Some(&is_cancelled))
                 .map_err(|e| gen_err("woosh generate", e))

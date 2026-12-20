@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::{ggml_row_size_for_type, TensorType};
+use crate::{ggml_row_size_for_type, NemoChonkBackendKind, NemoChonkRuntime, NemoChonkState, TensorType};
 
 use crate::error::{LlamaError, Result};
 use crate::exec::{CompiledHybridDecode, ExecBackendKind, ExecContextBuffers, ExecRuntime, RuntimeScratchInput};
@@ -10,11 +10,14 @@ use crate::draft_vocab::DraftVocab;
 use crate::model::LlamaModel;
 use crate::plan::ModelExecutionPlan;
 use crate::sampler::{self, Distribution, RowOut, RowReadout, RowWeights, WeighSpec};
-use crate::slots::MROPE_COMPONENTS;
+use crate::slots::{
+    pooled_checkpoint_extra_rows, pooled_checkpointed_state_rows, pooled_state_arena_rows,
+    prefill_kv_window, SharedPrefixSnapshot, COLUMN_BUDGET, MOE_COLUMN_BUDGET, MROPE_COMPONENTS,
+};
 use crate::runtime::{
     allocate_hybrid_shared_cache_tensors, attention_mask_tensor_type, HybridCacheLayout,
     HybridCacheShape, HybridCacheTemplate, HybridCacheTypes, HybridDecodeBatchLayout,
-    HybridDecodeRun, HybridDecodeSpec, HybridLayerSpec,
+    HybridDecodeRun, HybridDecodeSpec, HybridLayerFfnSpec, HybridLayerSpec,
     HybridSharedCacheTensorIds, LogitsProbeInput, ProbeInputKind,
 };
 use crate::vocab::LlamaVocab;
@@ -34,6 +37,63 @@ const MAX_GRAPH_RESERVE_RETRIES: usize = 4;
 /// `max(n_pad, 256)` so `K.ne[1] % FATTN_KQ_STRIDE == 0` and
 /// `fattn.cu:402` can pick VEC on Ada decode (`GQA>4`, `KV<8192`).
 const GRAPH_KEY_BUCKET: usize = 256;
+
+/// Precision for a matched pair of attention caches. FP8 is CUDA-only.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum KvCacheType {
+    F16,
+    Q8_0,
+    F32,
+    F8E4M3,
+}
+
+impl std::str::FromStr for KvCacheType {
+    type Err = LlamaError;
+
+    fn from_str(value: &str) -> Result<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "f16" | "fp16" | "16" => Ok(Self::F16),
+            "q8" | "q8_0" | "int8" | "8" => Ok(Self::Q8_0),
+            "f32" | "fp32" => Ok(Self::F32),
+            "fp8" | "f8e4m3" | "f8_e4m3" | "e4m3" => Ok(Self::F8E4M3),
+            _ => Err(LlamaError::format(format!("unknown KV precision '{value}'"))),
+        }
+    }
+}
+
+impl LlamaSessionConfig {
+    /// Apply a parsed `--kv` argument to both caches.
+    pub fn with_kv_cache(mut self, precision: KvCacheType) -> Self {
+        let ty = match precision {
+            KvCacheType::F16 => TensorType::F16,
+            KvCacheType::Q8_0 => TensorType::Q8_0,
+            KvCacheType::F32 => TensorType::F32,
+            KvCacheType::F8E4M3 => TensorType::F8E4M3,
+        };
+        self.attention_k_type = ty;
+        self.attention_v_type = ty;
+        self
+    }
+
+    // Sizing and allocation must see the same override. The hub already
+    // resolves its other precisions (including its runtime setting).
+    fn resolve_kv(mut self) -> Result<Self> {
+        if let Ok(value) = std::env::var("MAKEPAD_LLM_KV") {
+            self = self.with_kv_cache(value.parse()?);
+        } else if std::env::var("MAKEPAD_ASSET_AI_LLM_KV").is_ok_and(|v| {
+            v.parse::<KvCacheType>().ok() == Some(KvCacheType::F8E4M3)
+        }) {
+            self = self.with_kv_cache(KvCacheType::F8E4M3);
+        }
+        let fp8 = TensorType::F8E4M3;
+        if self.attention_k_type == fp8 || self.attention_v_type == fp8 {
+            if self.attention_k_type != self.attention_v_type || ExecBackendKind::resolve_env()? != ExecBackendKind::Cuda {
+                return Err(LlamaError::unsupported("scaled E4M3 needs matching K and V caches on CUDA"));
+            }
+        }
+        Ok(self)
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct LlamaSessionConfig {
@@ -55,6 +115,10 @@ pub struct LlamaSessionConfig {
     /// the device: the reference arm of the sampler gate. The weights are the
     /// same bits either way, so only the time differs.
     pub weigh_on_host: bool,
+    /// Opt in (`--ple-vram`) to placing Per-Layer Embedding (PLE) n-gram tables
+    /// in device VRAM instead of zero-copy `HostMmap` host DDR5 RAM.
+    /// Defaults to `false` (0 bytes of PLE uploaded to device).
+    pub ple_in_vram: bool,
 }
 
 impl Default for LlamaSessionConfig {
@@ -71,6 +135,7 @@ impl Default for LlamaSessionConfig {
             spec_draft_max: 0,
             skip_logits_readback: false,
             weigh_on_host: false,
+            ple_in_vram: false,
         }
     }
 }
@@ -417,12 +482,53 @@ impl SpeculativeStats {
     }
 }
 
+// Include both tensor type codes even when two encodings have identical
+// row sizes (e.g. Q8_0 and scaled E4M3 at D=64).
+#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
+struct KvIdentity {
+    k: u32,
+    v: u32,
+}
+
+impl KvIdentity {
+    fn from_specs(spec: &HybridDecodeSpec, mtp: Option<&HybridDecodeSpec>) -> Self {
+        spec.layers.iter().chain(mtp.into_iter().flat_map(|m| &m.layers)).find_map(|layer| {
+            let HybridLayerSpec::Attention { decode, .. } = layer else { return None };
+            Some(Self { k: decode.cache.k_type as u32, v: decode.cache.v_type as u32 })
+        }).unwrap_or_default()
+    }
+
+    // SharedPrefixSnapshot carries opaque byte buffers. An odd-length
+    // envelope distinguishes scaled FP8 even from equal-pitch Q8_0.
+    fn wrap_prefix(self, mut bytes: Vec<u8>) -> Vec<u8> {
+        if self.k == TensorType::F8E4M3 as u32 {
+            bytes.reserve_exact(1);
+            bytes.push(TensorType::F8E4M3 as u8);
+        }
+        bytes
+    }
+
+    fn prefix_data(self, bytes: &[u8]) -> Result<&[u8]> {
+        if self.k == TensorType::F8E4M3 as u32 {
+            if let Some((&tag, data)) = bytes.split_last() {
+                if tag == TensorType::F8E4M3 as u8 && data.len() % 4 == 0 {
+                    return Ok(data);
+                }
+            }
+        } else if bytes.len() % 2 == 0 {
+            return Ok(bytes);
+        }
+        Err(LlamaError::format("prefix KV precision mismatch"))
+    }
+}
+
 struct SessionGraphSet {
+    kv: KvIdentity,
     planned_runtime_scratch: usize,
     shared_runtime: ExecRuntime,
     shared_cache: HybridSharedCacheTensorIds,
     shared_buffers: ExecContextBuffers,
-    compiled_by_params: BTreeMap<SessionGraphParams, CompiledHybridDecode>,
+    compiled_by_params: BTreeMap<(KvIdentity, SessionGraphParams), CompiledHybridDecode>,
     /// `[hidden_size, rows]` F32 State tensor holding post-final-norm hidden
     /// rows between the main graph and the MTP draft graph.
     hidden_carry: Option<crate::TensorId>,
@@ -430,19 +536,19 @@ struct SessionGraphSet {
 
 impl SessionGraphSet {
     fn graph_for_mut(&mut self, params: SessionGraphParams) -> Option<&mut CompiledHybridDecode> {
-        self.compiled_by_params.get_mut(&params)
+        self.compiled_by_params.get_mut(&(self.kv, params))
     }
 
     fn has_graph(&self, params: SessionGraphParams) -> bool {
-        self.compiled_by_params.contains_key(&params)
+        self.compiled_by_params.contains_key(&(self.kv, params))
     }
 
     fn insert_graph(&mut self, params: SessionGraphParams, compiled: CompiledHybridDecode) {
-        self.compiled_by_params.insert(params, compiled);
+        self.compiled_by_params.insert((self.kv, params), compiled);
     }
 
     fn evict_graphs_except(&mut self, keep: SessionGraphParams) {
-        self.compiled_by_params.retain(|params, _| *params == keep);
+        self.compiled_by_params.retain(|params, _| *params == (self.kv, keep));
     }
 }
 
@@ -469,10 +575,11 @@ fn state_row_range(
             tensor.ne
         )));
     }
-    if first + rows > total {
+    let end = first.checked_add(rows).ok_or_else(|| LlamaError::format("state row range overflow"))?;
+    if end > total {
         return Err(LlamaError::format(format!(
             "rows {first}..{} are outside the {total}-row state tensor {tensor_id}",
-            first + rows
+            end
         )));
     }
     let stride = tensor.nb[1];
@@ -481,9 +588,10 @@ fn state_row_range(
         .ok_or_else(|| {
             LlamaError::format(format!("state tensor {tensor_id} has no allocated data"))
         })?
-        .checked_add(first * stride)
+        .checked_add(first.checked_mul(stride).ok_or_else(|| LlamaError::format("state offset overflow"))?)
         .ok_or_else(|| LlamaError::format("overflow computing a state row offset"))?;
-    Ok((offset, rows * stride))
+    let len = rows.checked_mul(stride).ok_or_else(|| LlamaError::format("state length overflow"))?;
+    Ok((offset, len))
 }
 
 fn shared_cache_ranges(
@@ -565,6 +673,8 @@ pub struct SessionMemoryPlan {
 /// A rewind point of a [`LlamaSession`]; see [`LlamaSession::save_state`].
 #[derive(Clone)]
 pub struct LlamaSessionState {
+    nemo: Option<NemoChonkState>,
+    kv: KvIdentity,
     token_ids: Vec<i32>,
     rope_pos_next: i64,
     last_run: Option<HybridDecodeRun>,
@@ -586,21 +696,48 @@ impl LlamaSessionState {
 
     /// Device state bytes the snapshot holds (what a restore uploads).
     pub fn state_bytes(&self) -> usize {
+        if let Some(state) = &self.nemo { return state.state_bytes(); }
         self.ranges.iter().map(|(_, bytes)| bytes.len()).sum()
+    }
+}
+
+enum SessionEngine {
+    Hybrid(Box<HybridSession>),
+    NemoChonk(Box<NemoChonkRuntime>),
+}
+
+struct HybridSession {
+    plan: ModelExecutionPlan,
+    spec: HybridDecodeSpec,
+    spec_embeddings: HybridDecodeSpec,
+    context_extra_bytes: usize,
+    weights: LoadedGgufWeights,
+    graphs: SessionGraphSet,
+}
+
+impl SessionEngine {
+    fn hybrid_mut(&mut self) -> Result<&mut HybridSession> {
+        match self {
+            Self::Hybrid(h) => Ok(h),
+            Self::NemoChonk(_) => Err(LlamaError::unsupported("operation requires a hybrid decode graph")),
+        }
     }
 }
 
 pub struct LlamaSession {
     model: LlamaModel,
     vocab: Arc<LlamaVocab>,
-    plan: ModelExecutionPlan,
-    spec: HybridDecodeSpec,
-    spec_embeddings: HybridDecodeSpec,
+    engine: SessionEngine,
     /// Main network with per-token recurrent checkpoints (speculative verify).
     spec_verify: Option<HybridDecodeSpec>,
     /// The MTP draft head.
     spec_mtp: Option<HybridDecodeSpec>,
     mtp: Option<MtpRuntime>,
+    /// Exclusive rollback recurrent rows available to the session-native solo
+    /// speculative path. Rotated in O(1) with `mtp.state_row` on every commit
+    /// so solo verify never overwrites its own resume row or any parked slot's
+    /// live row.
+    solo_checkpoint_rows: Vec<usize>,
     /// Present when the draft head's rows were restricted to a sidecar
     /// vocabulary; maps the head's dense output index back to a token id.
     draft_vocab: Option<DraftVocab>,
@@ -610,9 +747,6 @@ pub struct LlamaSession {
     /// Equals `max_context` for a single-slot session, which is every session
     /// that exists today.
     attention_arena_rows: usize,
-    context_extra_bytes: usize,
-    weights: LoadedGgufWeights,
-    graphs: SessionGraphSet,
     token_ids: Vec<i32>,
     /// Next M-RoPE position. Tracks token count for pure text; falls behind it
     /// after an image span, whose n_pos is max(tokens_w, tokens_h) rather than
@@ -625,28 +759,54 @@ impl LlamaModel {
     /// Size a session without mapping weights or allocating device memory.
     /// The plan uses the model's native context regardless of `config.max_context`.
     pub fn plan_session_memory(&self, config: LlamaSessionConfig) -> Result<SessionMemoryPlan> {
+        let config = config.resolve_kv()?;
         if config.max_sequences == 0 {
             return Err(LlamaError::format("session max_sequences must be at least 1"));
         }
-        let load_mtp = config.spec_draft_max > 0 && self.has_mtp_block();
-        let model_max_context = self.context_length()?;
-        let tensors = self.model_tensors(load_mtp)?;
-        let plan = self.execution_plan_with_tensors(&tensors)?;
-        self.validate_plan_layout(&plan)?;
-        let weights = planned_weight_bytes(
-            self.gguf.file_size,
-            crate::MappedRegion::page_size(),
-            plan.full_weights.total_bytes,
-        );
-        let spec = self.hybrid_decode_spec_with_tensors(
+        if self.nemochonk.is_some() {
+            return NemoChonkRuntime::plan_memory(self, config.max_sequences as usize);
+        }
+        let mut owned_model;
+        let model = if self.ple_in_vram() != config.ple_in_vram {
+            owned_model = self.clone();
+            owned_model.set_ple_in_vram(config.ple_in_vram);
+            &owned_model
+        } else {
+            self
+        };
+        let load_mtp = config.spec_draft_max > 0 && model.has_mtp_block();
+        let model_max_context = model.context_length()?;
+        let tensors = model.model_tensors(load_mtp)?;
+        let plan = model.execution_plan_with_tensors(&tensors)?;
+        model.validate_plan_layout(&plan)?;
+        let host_mmap_bytes = plan.full_weights.host_mmap_bytes()?;
+        let weights = if host_mmap_bytes > 0 {
+            plan.full_weights.total_bytes
+        } else if model.gguf.shards.len() > 1 {
+            let page_size = crate::MappedRegion::page_size();
+            let mapped_sum: usize = model
+                .gguf
+                .shards
+                .iter()
+                .map(|shard| planned_weight_bytes(shard.file_size, page_size, 0))
+                .fold(0usize, |acc, v| acc.saturating_add(v));
+            mapped_sum.max(plan.full_weights.total_bytes)
+        } else {
+            planned_weight_bytes(
+                model.gguf.file_size,
+                crate::MappedRegion::page_size(),
+                plan.full_weights.total_bytes,
+            )
+        };
+        let spec = model.hybrid_decode_spec_with_tensors(
             &tensors,
             GRAPH_KEY_BUCKET as u32, 1,
             config.attention_k_type, config.attention_v_type,
             config.recurrent_r_type, config.recurrent_s_type,
         )?;
         let (spec_mtp, head_bytes) = if load_mtp {
-            let head = restricted_draft_head_bytes(&self.gguf.path, &plan)?;
-            let mtp = self.mtp_decode_spec_with_tensors(
+            let head = restricted_draft_head_bytes(&model.gguf.path, &plan)?;
+            let mtp = model.mtp_decode_spec_with_tensors(
                 &tensors,
                 GRAPH_KEY_BUCKET as u32, 1,
                 config.attention_k_type, config.attention_v_type, head.is_some(),
@@ -659,7 +819,7 @@ impl LlamaModel {
             Some(template) => recurrent_bytes_per_row(template, config)?,
             None => {
                 // Only an attention-only session can load without a cache template.
-                attention_cache_bytes_from_spec(&spec)?;
+                attention_cache_bytes_from_spec(&spec, spec_mtp.as_ref())?;
                 0
             }
         };
@@ -727,6 +887,25 @@ impl LlamaSession {
         self.max_context
     }
 
+    /// Bytes kept in host DDR5 RAM via `HostMmap` (e.g. Qwen4 PLE n-gram tables)
+    /// and never uploaded to device VRAM.
+    pub fn ple_host_mmap_bytes(&self) -> usize {
+        match &self.engine {
+            SessionEngine::Hybrid(h) => h.weights.ctx.host_mmap_total_bytes(),
+            SessionEngine::NemoChonk(_) => 0,
+        }
+    }
+
+    /// True when `--ple-vram` (`ple_in_vram: true`) placed PLE tables in device VRAM.
+    pub fn ple_in_vram(&self) -> bool {
+        self.model.ple_in_vram()
+    }
+
+    /// Loaded `.draftvocab` sidecar when speculative decoding uses a restricted draft head.
+    pub fn draft_vocab(&self) -> Option<&DraftVocab> {
+        self.draft_vocab.as_ref()
+    }
+
     /// Speculative draft depth actually ACTIVE, which is 0 whenever the draft
     /// head did not load — `spec_draft_max` is only a request, and a gguf
     /// without a nextn block silently declines it.
@@ -748,6 +927,11 @@ impl LlamaSession {
         if let Some(eos) = self.vocab.eos_token_id() {
             tokens.push(eos);
         }
+        if let SessionEngine::NemoChonk(_) = self.engine {
+            if let Some(eos) = self.vocab.token_id("</s>") {
+                if !tokens.contains(&eos) { tokens.push(eos); }
+            }
+        }
         if let Some(pad) = self.vocab.padding_token_id() {
             if !tokens.contains(&pad) {
                 tokens.push(pad);
@@ -759,6 +943,29 @@ impl LlamaSession {
     /// Slots this session was built for. 1 for every single-stream session.
     pub fn slot_count(&self) -> usize {
         self.config.max_sequences as usize
+    }
+
+    /// True when the loaded model uses sparse MoE FFN layers.
+    pub fn is_moe(&self) -> bool {
+        let SessionEngine::Hybrid(h) = &self.engine else { return true };
+        h.spec.layers.iter().any(|layer| {
+            matches!(
+                layer,
+                HybridLayerSpec::Attention {
+                    ffn: HybridLayerFfnSpec::Moe(_),
+                    ..
+                } | HybridLayerSpec::Recurrent {
+                    ffn: HybridLayerFfnSpec::Moe(_),
+                    ..
+                }
+            )
+        })
+    }
+
+    /// Rows allocated in the shared recurrent-state arena (`N_slots + 4` when
+    /// speculating at `SOLO_DRAFT_MAX`, or `N_slots` without speculation).
+    pub fn recurrent_arena_rows(&self) -> usize {
+        pooled_state_arena_rows(self.slot_count(), self.speculation_depth())
     }
 
     /// Rows in the shared attention arena, `slot_count * max_context`.
@@ -775,7 +982,10 @@ impl LlamaSession {
     /// a context knob turns into an out-of-memory at load, on the box, after a
     /// swap.
     pub fn attention_cache_bytes(&self) -> Result<usize> {
-        attention_cache_bytes_for_specs(&self.spec, self.spec_mtp.as_ref())
+        match &self.engine {
+            SessionEngine::Hybrid(h) => attention_cache_bytes_for_specs(&h.spec, self.spec_mtp.as_ref()),
+            SessionEngine::NemoChonk(rt) => Ok(rt.memory()?.attention_kv),
+        }
     }
 
     /// Bytes one more token of context costs, per lane.
@@ -791,18 +1001,22 @@ impl LlamaSession {
     /// activations the graph planner placed in the rest of the arena. What the
     /// hub reports and sizes the context from; nothing here is estimated.
     pub fn memory(&self) -> Result<SessionMemory> {
-        let total = self.weights.ctx.mem_size();
-        let ro_split = self.weights.ctx.ro_split();
-        let weights = if ro_split > 0 { ro_split } else { self.plan.full_weights.total_bytes };
+        let h = match &self.engine {
+            SessionEngine::NemoChonk(rt) => return rt.memory(),
+            SessionEngine::Hybrid(h) => h,
+        };
+        let total = h.weights.ctx.mem_size();
+        let ro_split = h.weights.ctx.ro_split();
+        let weights = if ro_split > 0 { ro_split } else { h.plan.full_weights.total_bytes };
         let attention_kv = self.attention_cache_bytes()?;
         // A reserve can grow on graph retries. Count the allocated state tensors
         // so scratch space stays in activations and every lane's rows are counted.
-        let state = self.graphs.shared_cache.recurrent.values()
+        let state = h.graphs.shared_cache.recurrent.values()
             .flat_map(|ids| [ids.r_cache, ids.s_cache])
-            .chain(self.graphs.hidden_carry)
-            .chain(self.weights.tensor_id(crate::qwen35_runtime::MTP_DRAFT_HEAD_TENSOR))
+            .chain(h.graphs.hidden_carry)
+            .chain(h.weights.tensor_id(crate::qwen35_runtime::MTP_DRAFT_HEAD_TENSOR))
             .try_fold(0usize, |total, id| {
-                let tensor = self.weights.ctx.tensor(id)
+                let tensor = h.weights.ctx.tensor(id)
                     .ok_or_else(|| LlamaError::format(format!("invalid state tensor id {id}")))?;
                 total.checked_add(tensor.nbytes())
                     .ok_or_else(|| LlamaError::format("session state size overflows"))
@@ -814,72 +1028,81 @@ impl LlamaSession {
             attention_kv,
             attention_kv_per_token: attention_kv / self.attention_arena_rows.max(1),
             mask_bytes_per_token: mask_bytes_per_token_for_spec(
-                &self.spec, prompt_batch_capacity(self.config.prefill_batch_size, self.max_context),
+                &h.spec, prompt_batch_capacity(self.config.prefill_batch_size, self.max_context),
             )?,
             model_max_context: self.model.context_length()?,
             state,
             activations,
-            runtime_scratch: self.graphs.shared_runtime.runtime_scratch_bytes(
-                &self.graphs.shared_buffers, self.graphs.planned_runtime_scratch,
+            runtime_scratch: h.graphs.shared_runtime.runtime_scratch_bytes(
+                &h.graphs.shared_buffers, h.graphs.planned_runtime_scratch,
             ),
         })
     }
 
     /// A slot table matching this session's cache geometry exactly.
     ///
-    /// Built here rather than by the caller so the table's bases and the
-    /// caches they index can never disagree — a slot whose `kv_base` did not
-    /// match its cache region would read another conversation's history and
-    /// produce fluent, wrong text.
+    /// Built here rather than by the caller so the table's bases, pooled
+    /// recurrent checkpoint bank (`N_slots + 4`), and model-appropriate column
+    /// budget (`8` dense / `16` MoE) can never disagree with the allocated
+    /// caches.
     pub fn new_slot_table(&self) -> Result<crate::slots::SlotTable> {
         let draft_max = self.mtp.map(|_| self.config.spec_draft_max).unwrap_or(0);
-        let state_rows_per_slot = if draft_max > 0 { draft_max + 2 } else { 1 };
-        crate::slots::SlotTable::new(
-            self.slot_count(),
-            self.max_context,
-            state_rows_per_slot,
-            draft_max,
+        let budget = if self.is_moe() {
+            MOE_COLUMN_BUDGET
+        } else {
+            COLUMN_BUDGET
+        };
+        Ok(
+            crate::slots::SlotTable::new_pooled(self.slot_count(), self.max_context, draft_max)?
+                .with_column_budget(budget),
         )
     }
 
-    /// Zero one slot's recurrent state and hidden-carry block.
+    /// Zero one slot's home recurrent row and hidden-carry block.
     ///
-    /// The counterpart to admission, and NOT the same thing as
-    /// [`reset`](Self::reset): that one clears the whole device state and
-    /// therefore every other conversation's caches too.
-    ///
-    /// A slot's stale ATTENTION rows are harmless — they sit above the new
-    /// fill and the mask's lower/upper span excludes them exactly, which is why
-    /// admission can hand out a slot without touching the KV. The recurrent
-    /// state is the opposite: the delta-net scan RESUMES from the row it is
-    /// given, so a fresh conversation handed a used slot starts its scan from
-    /// the previous occupant's running state. Nothing errors. The reply is
-    /// fluent and is conditioned on a conversation this client never had.
-    ///
-    /// Cheap: the recurrent rows of one slot plus its carry block, not the
-    /// whole arena.
+    /// Convenience wrapper over [`Self::clear_slot_state_row`] when a slot's
+    /// live recurrent row equals its slot index (e.g. non-speculative sessions
+    /// or freshly admitted slots).
     pub fn clear_slot_state(&mut self, lane: usize) -> Result<()> {
+        self.clear_slot_state_row(lane, lane)
+    }
+
+    /// Zero a specific recurrent state row and `lane`'s hidden-carry block.
+    ///
+    /// Under the pooled checkpoint bank, each slot pins a single live
+    /// recurrent row (which may have rotated onto any row in `0..recurrent_arena_rows`)
+    /// rather than a static multi-row block. Clearing only `state_row` avoids
+    /// touching any other slot's pinned state.
+    pub fn clear_slot_state_row(&mut self, lane: usize, state_row: usize) -> Result<()> {
         if lane >= self.slot_count() {
             return Err(LlamaError::format(format!(
                 "slot {lane} is outside the session's {} slots",
                 self.slot_count()
             )));
         }
-        let rows_per_slot = self.state_rows_per_slot();
-        let first = lane * rows_per_slot;
+        let total_rows = self.recurrent_arena_rows();
+        if state_row >= total_rows {
+            return Err(LlamaError::format(format!(
+                "recurrent state row {state_row} is outside the {total_rows}-row recurrent arena"
+            )));
+        }
+        let h = match &mut self.engine {
+            SessionEngine::NemoChonk(rt) => return rt.reset(lane),
+            SessionEngine::Hybrid(h) => h,
+        };
         let mut ranges = Vec::new();
-        for ids in self.graphs.shared_cache.recurrent.values() {
+        for ids in h.graphs.shared_cache.recurrent.values() {
             for tensor in [ids.r_cache, ids.s_cache] {
-                ranges.push(state_row_range(&self.weights.ctx, tensor, first, rows_per_slot)?);
+                ranges.push(state_row_range(&h.weights.ctx, tensor, state_row, 1)?);
             }
         }
-        if let (Some(carry), Some(mtp)) = (self.graphs.hidden_carry, self.mtp) {
+        if let (Some(carry), Some(mtp)) = (h.graphs.hidden_carry, self.mtp) {
             // Ring, scratch row and the never-written zero row: a lane's whole
             // block, because the zero row is load-bearing precisely by being
             // zero and the previous occupant's scratch row is not this lane's.
             let block = mtp.carry_ring + 2;
             ranges.push(state_row_range(
-                &self.weights.ctx,
+                &h.weights.ctx,
                 carry,
                 lane * block,
                 block,
@@ -887,9 +1110,9 @@ impl LlamaSession {
         }
         ranges.sort_unstable();
         ranges.dedup();
-        self.graphs.shared_runtime.clear_state_ranges(
-            &mut self.weights.ctx,
-            &self.graphs.shared_buffers,
+        h.graphs.shared_runtime.clear_state_ranges(
+            &mut h.weights.ctx,
+            &h.graphs.shared_buffers,
             &ranges,
         )
     }
@@ -951,6 +1174,12 @@ impl LlamaSession {
         if tokens.is_empty() {
             return Err(LlamaError::format("a prefill chunk needs at least one token"));
         }
+        if let SessionEngine::NemoChonk(rt) = &mut self.engine {
+            if rt.position(lane)? != start || kv_base != lane * self.max_context || state_row != lane {
+                return Err(LlamaError::format("invalid NemoChonk slot prefill layout"));
+            }
+            return rt.prefill(lane, tokens);
+        }
         let batch = tokens.len();
         let rope_positions = if rope_start == start as i64 {
             None
@@ -980,28 +1209,20 @@ impl LlamaSession {
             .collect::<Result<Vec<_>>>()?;
         let base = i32::try_from(kv_base)
             .map_err(|_| LlamaError::format("slot kv_base does not fit in i32"))?;
-        // The window is the SLOT's own rows, not the arena from row 0.
-        //
-        // A prefill graph costs `n_tokens x attention_key_count` in mask bytes
-        // and in the attention kernel's pass over the key span, and under
-        // slot-major addressing a lane's absolute span is its BASE plus its
-        // fill. Keying off the absolute span made lane N of a 128k-per-lane box
-        // pay for hundreds of thousands of rows belonging to other
-        // conversations — measured at 2.2x on lane 1 of a 2x64k session, and it
-        // grows with the base. Anchoring the window at `kv_base` makes a slot
-        // prefill cost exactly what the same prompt costs on lane 0, which is
-        // what it always should have cost.
-        //
-        // The bucketing is unchanged, only what it is applied to: the span
-        // WITHIN the slot. So slot 0 (base 0) keys the same graphs it always
-        // did and is byte-identical by construction.
-        let key_span = start + batch;
-        let window = key_span
-            .next_multiple_of(GRAPH_KEY_BUCKET)
-            .min(self.attention_arena_rows.saturating_sub(kv_base).max(1));
-        let attention_key_count = window;
+        // Slice strictly to this slot's own `(kv_offset, kv_len)` window,
+        // bounded by `self.max_context` (never `0 .. kv_base + fill` and never
+        // crossing into the neighbouring slot's KV region).
+        let kv_window = prefill_kv_window(
+            kv_base,
+            start,
+            batch,
+            self.max_context,
+            self.attention_arena_rows,
+            GRAPH_KEY_BUCKET,
+        )?;
+        let attention_key_count = kv_window.bucketed_key_count;
         let mut graph_params = SessionGraphParams::greedy(batch, attention_key_count);
-        graph_params.attention_key_base = kv_base;
+        graph_params.attention_key_base = kv_window.kv_offset;
         self.ensure_compiled_graph(graph_params)?;
         let state_row_i32 = i32::try_from(state_row)
             .map_err(|_| LlamaError::format("slot state row does not fit in i32"))?;
@@ -1010,7 +1231,7 @@ impl LlamaSession {
             .map(|mtp| self.carry_dump_row(&mtp, lane))
             .unwrap_or(0);
         let run = {
-            let compiled = self
+            let compiled = self.engine.hybrid_mut()?
                 .graphs
                 .graph_for_mut(graph_params)
                 .ok_or_else(|| LlamaError::format("compiled prefill graph was not cached"))?;
@@ -1028,7 +1249,7 @@ impl LlamaSession {
             // single-sequence path, which is what makes slot k byte-identical
             // to slot 0 rather than merely equivalent to it.
             let _ = base;
-            layout.attention_key_base = kv_base;
+            layout.attention_key_base = kv_window.kv_offset;
             layout.recurrent_state_rows = vec![state_row_i32];
             if compiled.decode().input_recurrent_state_rows.is_none() {
                 layout.recurrent_state_rows.clear();
@@ -1132,19 +1353,24 @@ impl LlamaSession {
             // the reference path ropes it.
             let planes = Self::image_rope_planes(rope_pos0, offset, batch, tokens_w)?;
 
-            // Windowed on this slot exactly as the token prefill is: the span
-            // is within-slot, so lane N pays what lane 0 pays for the same
-            // page rather than paying for every row below its base.
-            let key_span = chunk_start + batch;
-            let window = key_span
-                .next_multiple_of(GRAPH_KEY_BUCKET)
-                .min(self.attention_arena_rows.saturating_sub(kv_base).max(1));
+            // Windowed strictly on this slot's own `(kv_offset, kv_len)` range,
+            // bounded by `self.max_context` so an image span can never bleed
+            // past the slot boundary into a neighbour.
+            let kv_window = prefill_kv_window(
+                kv_base,
+                chunk_start,
+                batch,
+                self.max_context,
+                self.attention_arena_rows,
+                GRAPH_KEY_BUCKET,
+            )?;
+            let window = kv_window.bucketed_key_count;
             let mut graph_params = SessionGraphParams::greedy_embeddings(batch, window);
-            graph_params.attention_key_base = kv_base;
+            graph_params.attention_key_base = kv_window.kv_offset;
             self.ensure_compiled_graph(graph_params)?;
 
             let run = {
-                let compiled = self
+                let compiled = self.engine.hybrid_mut()?
                     .graphs
                     .graph_for_mut(graph_params)
                     .ok_or_else(|| LlamaError::format("compiled embedding graph was not cached"))?;
@@ -1156,7 +1382,7 @@ impl LlamaSession {
                     &output_ids,
                 )?;
                 layout.attention_write_indices = write_indices;
-                layout.attention_key_base = kv_base;
+                layout.attention_key_base = kv_window.kv_offset;
                 layout.rope_positions = Some(planes);
                 layout.recurrent_state_rows = vec![state_row_i32];
                 if compiled.decode().input_recurrent_state_rows.is_none() {
@@ -1239,6 +1465,33 @@ impl LlamaSession {
                 self.slot_count()
             )));
         }
+        if let SessionEngine::NemoChonk(rt) = &mut self.engine {
+            let mut seen = BTreeSet::new();
+            for (step, &token) in plan.slots.iter().zip(tokens) {
+                if !seen.insert(step.slot) || rt.position(step.slot)? != step.position
+                    || token as usize >= rt.config().vocab_size
+                    || step.position >= self.max_context || step.state_row != step.slot
+                    || step.write_row != step.slot * self.max_context + step.position
+                {
+                    return Err(LlamaError::format("invalid NemoChonk slot decode layout"));
+                }
+            }
+            let mut rows = Vec::with_capacity(width);
+            let mut logits = Vec::new();
+            for (i, (step, &token)) in plan.slots.iter().zip(tokens).enumerate() {
+                let row = rt.decode(step.slot, token as u32)?;
+                match readout.map(|r| &r[i]) {
+                    Some(RowReadout::Weights(spec)) => {
+                        rows.push(RowOut::Weights(mistral_weights(&row, spec)?));
+                    }
+                    Some(RowReadout::Logits) => rows.push(RowOut::Logits(row)),
+                    None => logits.extend(row),
+                }
+            }
+            return Ok(if readout.is_some() { Forward::Rows(rows) } else {
+                Forward::Run(nemo_run(rt, logits, width))
+            });
+        }
         let layout = plan.to_batch_layout()?;
         // Bucketed exactly as the single-stream path buckets, but against the
         // ARENA rather than one slot's context, because the key span is an
@@ -1263,7 +1516,7 @@ impl LlamaSession {
             None => Vec::new(),
         };
         let on_host = self.config.weigh_on_host;
-        let compiled = self
+        let compiled = self.engine.hybrid_mut()?
             .graphs
             .graph_for_mut(graph_params)
             .ok_or_else(|| LlamaError::format("compiled batched graph was not cached"))?;
@@ -1292,22 +1545,32 @@ impl LlamaSession {
     }
 
     pub fn reset(&mut self) -> Result<()> {
-        let ranges = shared_cache_ranges(
-            &self.weights.ctx,
-            &self.graphs.shared_cache,
-            self.graphs.hidden_carry,
-        )?;
-        self.graphs.shared_runtime.clear_state_ranges(
-            &mut self.weights.ctx,
-            &self.graphs.shared_buffers,
-            &ranges,
-        )?;
+        match &mut self.engine {
+            SessionEngine::NemoChonk(rt) => {
+                for lane in 0..self.config.max_sequences as usize { rt.reset(lane)?; }
+            }
+            SessionEngine::Hybrid(h) => {
+                let ranges = shared_cache_ranges(
+                    &h.weights.ctx,
+                    &h.graphs.shared_cache,
+                    h.graphs.hidden_carry,
+                )?;
+                h.graphs.shared_runtime.clear_state_ranges(
+                    &mut h.weights.ctx,
+                    &h.graphs.shared_buffers,
+                    &ranges,
+                )?;
+            }
+        }
         self.token_ids.clear();
         self.rope_pos_next = 0;
         self.last_run = None;
+        let slots = self.slot_count();
         if let Some(mtp) = self.mtp.as_mut() {
             mtp.state_row = 0;
             mtp.mtp_filled = 0;
+            self.solo_checkpoint_rows =
+                default_solo_checkpoint_rows(slots, mtp.draft_max);
         }
         Ok(())
     }
@@ -1331,25 +1594,34 @@ impl LlamaSession {
     /// Single-stream only: the slot/lane APIs keep their own state and are
     /// not covered. A snapshot belongs to the session that took it.
     pub fn save_state(&self) -> Result<LlamaSessionState> {
+        let h = match &self.engine {
+            SessionEngine::NemoChonk(rt) => return Ok(LlamaSessionState {
+                nemo: Some(rt.save_state(0)?), kv: KvIdentity::default(),
+                token_ids: self.token_ids.clone(), rope_pos_next: self.rope_pos_next,
+                last_run: self.last_run.clone(), state_row: 0, mtp_filled: 0,
+                has_mtp: false, ranges: Vec::new(),
+            }),
+            SessionEngine::Hybrid(h) => h,
+        };
         let n = self.token_ids.len();
         let state_row = self.live_state_row();
         let row = usize::try_from(state_row)
             .map_err(|_| LlamaError::format("negative live recurrent row"))?;
-        let ctx = &self.weights.ctx;
+        let ctx = &h.weights.ctx;
         let mut ranges = Vec::new();
         if n > 0 {
-            for ids in self.graphs.shared_cache.attention.values() {
+            for ids in h.graphs.shared_cache.attention.values() {
                 for tensor in [ids.k_cache, ids.v_cache] {
                     ranges.push(state_row_range(ctx, tensor, 0, n)?);
                 }
             }
         }
-        for ids in self.graphs.shared_cache.recurrent.values() {
+        for ids in h.graphs.shared_cache.recurrent.values() {
             for tensor in [ids.r_cache, ids.s_cache] {
                 ranges.push(state_row_range(ctx, tensor, row, 1)?);
             }
         }
-        if let (Some(carry), Some(mtp)) = (self.graphs.hidden_carry, self.mtp) {
+        if let (Some(carry), Some(mtp)) = (h.graphs.hidden_carry, self.mtp) {
             // Lane 0's whole block: the catch-up after a restore reads ring
             // rows of positions the draft head has not consumed yet.
             ranges.push(state_row_range(ctx, carry, 0, mtp.carry_ring + 2)?);
@@ -1361,14 +1633,16 @@ impl LlamaSession {
             if len == 0 {
                 continue;
             }
-            let bytes = self.graphs.shared_runtime.read_state_range(
-                &self.graphs.shared_buffers,
+            let bytes = h.graphs.shared_runtime.read_state_range(
+                &h.graphs.shared_buffers,
                 offset,
                 len,
             )?;
             saved.push((offset, bytes));
         }
         Ok(LlamaSessionState {
+            nemo: None,
+            kv: h.graphs.kv,
             token_ids: self.token_ids.clone(),
             rope_pos_next: self.rope_pos_next,
             last_run: self.last_run.clone(),
@@ -1392,15 +1666,29 @@ impl LlamaSession {
                 self.max_context
             )));
         }
+        let h = match (&mut self.engine, &state.nemo) {
+            (SessionEngine::NemoChonk(rt), Some(snapshot)) => {
+                rt.restore_state(0, snapshot)?;
+                self.token_ids.clone_from(&state.token_ids);
+                self.rope_pos_next = state.rope_pos_next;
+                self.last_run.clone_from(&state.last_run);
+                return Ok(());
+            }
+            (SessionEngine::Hybrid(h), None) => h,
+            _ => return Err(LlamaError::format("snapshot engine mismatch")),
+        };
+        if state.kv != h.graphs.kv {
+            return Err(LlamaError::format("snapshot KV precision mismatch"));
+        }
         if state.has_mtp != self.mtp.is_some() {
             return Err(LlamaError::format(
                 "snapshot was taken by a session with a different speculative setup",
             ));
         }
         for (offset, bytes) in &state.ranges {
-            self.graphs.shared_runtime.write_state_range(
-                &mut self.weights.ctx,
-                &self.graphs.shared_buffers,
+            h.graphs.shared_runtime.write_state_range(
+                &mut h.weights.ctx,
+                &h.graphs.shared_buffers,
                 *offset,
                 bytes,
             )?;
@@ -1416,15 +1704,258 @@ impl LlamaSession {
         Ok(())
     }
 
+    /// Capture a hybrid [`SharedPrefixSnapshot`] for O(1) prefix restore across
+    /// swarm worker slots.
+    ///
+    /// * **Recurrent Gated DeltaNet state:** snapshots the single post-prefix
+    ///   row `state_row` per recurrent layer (row-independent, so it can be
+    ///   restored into any destination slot's `live_state_row`).
+    /// * **Attention KV:** records the read-only shared slice `[kv_offset .. kv_offset + kv_len)`.
+    ///   When `include_attention_kv` is `false`, zero attention KV bytes are
+    ///   copied (zero-copy shared-KV mode for prefix-aware attention kernels).
+    ///   When `true`, also snapshots the per-layer KV slice so single-span
+    ///   attention slots can materialise `[kv_offset .. kv_offset + kv_len)`
+    ///   into their own `dest_kv_base`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn capture_shared_prefix(
+        &self,
+        prefix_id: impl Into<String>,
+        kv_offset: usize,
+        kv_len: usize,
+        state_row: usize,
+        token_ids: Vec<i32>,
+        rope_pos_next: i64,
+        include_attention_kv: bool,
+    ) -> Result<SharedPrefixSnapshot> {
+        if kv_len == 0 || kv_len != token_ids.len() {
+            return Err(LlamaError::format(format!(
+                "shared prefix kv_len {kv_len} does not match {} tokens",
+                token_ids.len()
+            )));
+        }
+        let kv_end = kv_offset.checked_add(kv_len).ok_or_else(|| {
+            LlamaError::format("shared prefix KV range overflows")
+        })?;
+        if kv_end > self.attention_arena_rows {
+            return Err(LlamaError::format(format!(
+                "shared prefix KV slice [{kv_offset}..{kv_end}) exceeds {}-row attention arena",
+                self.attention_arena_rows
+            )));
+        }
+        let total_recurrent_rows = self.recurrent_arena_rows();
+        if state_row >= total_recurrent_rows {
+            return Err(LlamaError::format(format!(
+                "shared prefix state_row {state_row} exceeds {total_recurrent_rows}-row recurrent arena"
+            )));
+        }
+        let h = match &self.engine {
+            SessionEngine::NemoChonk(rt) => {
+                if kv_offset != state_row * self.max_context || kv_len != rt.position(state_row)? {
+                    return Err(LlamaError::format("NemoChonk prefix must cover a live slot"));
+                }
+                let (recurrent, kv) = rt.capture(state_row, include_attention_kv)?.into_rows();
+                return SharedPrefixSnapshot::new(prefix_id, token_ids, rope_pos_next, kv_offset,
+                    Some(state_row), recurrent, include_attention_kv.then_some(kv), self.last_run.clone());
+            }
+            SessionEngine::Hybrid(h) => h,
+        };
+        let ctx = &h.weights.ctx;
+        let mut recurrent_layer_rows = BTreeMap::new();
+        for (&layer, ids) in &h.graphs.shared_cache.recurrent {
+            let (r_off, r_len) = state_row_range(ctx, ids.r_cache, state_row, 1)?;
+            let (s_off, s_len) = state_row_range(ctx, ids.s_cache, state_row, 1)?;
+            let r_bytes = h
+                .graphs
+                .shared_runtime
+                .read_state_range(&h.graphs.shared_buffers, r_off, r_len)?;
+            let s_bytes = h
+                .graphs
+                .shared_runtime
+                .read_state_range(&h.graphs.shared_buffers, s_off, s_len)?;
+            recurrent_layer_rows.insert(layer, (r_bytes, s_bytes));
+        }
+        let attention_layer_kv = if include_attention_kv {
+            let mut attn = BTreeMap::new();
+            for (&layer, ids) in &h.graphs.shared_cache.attention {
+                let (k_off, k_len) = state_row_range(ctx, ids.k_cache, kv_offset, kv_len)?;
+                let (v_off, v_len) = state_row_range(ctx, ids.v_cache, kv_offset, kv_len)?;
+                let k_bytes = h
+                    .graphs
+                    .shared_runtime
+                    .read_state_range(&h.graphs.shared_buffers, k_off, k_len)?;
+                let v_bytes = h
+                    .graphs
+                    .shared_runtime
+                    .read_state_range(&h.graphs.shared_buffers, v_off, v_len)?;
+                let kv = h.graphs.kv;
+                attn.insert(layer, (kv.wrap_prefix(k_bytes), kv.wrap_prefix(v_bytes)));
+            }
+            Some(attn)
+        } else {
+            None
+        };
+        SharedPrefixSnapshot::new(
+            prefix_id,
+            token_ids,
+            rope_pos_next,
+            kv_offset,
+            Some(state_row),
+            recurrent_layer_rows,
+            attention_layer_kv,
+            self.last_run.clone(),
+        )
+    }
+
+    /// Capture the current single-stream prefix (`kv_offset = 0`) as a
+    /// [`SharedPrefixSnapshot`] ready to warm-boot worker slots.
+    pub fn capture_solo_shared_prefix(
+        &self,
+        prefix_id: impl Into<String>,
+        include_attention_kv: bool,
+    ) -> Result<SharedPrefixSnapshot> {
+        let state_row = self.live_state_offset();
+        self.capture_shared_prefix(
+            prefix_id,
+            0,
+            self.token_ids.len(),
+            state_row,
+            self.token_ids.clone(),
+            self.rope_pos_next,
+            include_attention_kv,
+        )
+    }
+
+    /// Restore a [`SharedPrefixSnapshot`] into any worker slot `(lane, dest_kv_base, dest_state_row)`.
+    ///
+    /// Restores the constant-size Gated DeltaNet recurrent state directly into
+    /// `dest_state_row`. When the snapshot is in zero-copy KV mode (or when
+    /// an unscaled cache is already at the destination), zero attention KV bytes are
+    /// copied; otherwise materialises the prefix KV slice into
+    /// `[dest_kv_base .. dest_kv_base + snapshot.kv_len())`.
+    pub fn restore_shared_prefix_to_slot(
+        &mut self,
+        snapshot: &SharedPrefixSnapshot,
+        lane: usize,
+        dest_kv_base: usize,
+        dest_state_row: usize,
+    ) -> Result<()> {
+        if lane >= self.slot_count() {
+            return Err(LlamaError::format(format!(
+                "slot {lane} is outside the session's {} slots",
+                self.slot_count()
+            )));
+        }
+        if snapshot.kv_len() > self.max_context {
+            return Err(LlamaError::format(format!(
+                "shared prefix '{}' holds {} tokens, exceeding slot max_context {}",
+                snapshot.prefix_id(),
+                snapshot.kv_len(),
+                self.max_context
+            )));
+        }
+        let dest_end = dest_kv_base.checked_add(snapshot.kv_len()).ok_or_else(|| {
+            LlamaError::format("destination KV slice overflows")
+        })?;
+        if dest_end > self.attention_arena_rows {
+            return Err(LlamaError::format(format!(
+                "destination KV slice [{dest_kv_base}..{dest_end}) exceeds {}-row attention arena",
+                self.attention_arena_rows
+            )));
+        }
+        let total_recurrent_rows = self.recurrent_arena_rows();
+        if dest_state_row >= total_recurrent_rows {
+            return Err(LlamaError::format(format!(
+                "destination state row {dest_state_row} exceeds {total_recurrent_rows}-row recurrent arena"
+            )));
+        }
+        let h = match &mut self.engine {
+            SessionEngine::NemoChonk(rt) => {
+                if dest_state_row != lane || dest_kv_base != lane * self.max_context {
+                    return Err(LlamaError::format("invalid NemoChonk prefix destination"));
+                }
+                if snapshot.attention_layer_kv().is_none() && dest_kv_base != snapshot.kv_offset() {
+                    return Err(LlamaError::format("cross-slot NemoChonk restore requires a buffered prefix"));
+                }
+                return rt.restore_rows(lane, snapshot.kv_len(), snapshot.recurrent_layer_rows(),
+                    snapshot.attention_layer_kv(), &[]);
+            }
+            SessionEngine::Hybrid(h) => h,
+        };
+        let mut writes: Vec<(usize, &[u8])> = Vec::new();
+        for (&layer, ids) in &h.graphs.shared_cache.recurrent {
+            let (r_bytes, s_bytes) = snapshot.recurrent_layer_rows().get(&layer).ok_or_else(|| {
+                LlamaError::format(format!(
+                    "shared prefix '{}' is missing recurrent layer {layer}",
+                    snapshot.prefix_id()
+                ))
+            })?;
+            let (r_off, r_len) = state_row_range(&h.weights.ctx, ids.r_cache, dest_state_row, 1)?;
+            let (s_off, s_len) = state_row_range(&h.weights.ctx, ids.s_cache, dest_state_row, 1)?;
+            if r_bytes.len() != r_len || s_bytes.len() != s_len {
+                return Err(LlamaError::format(format!(
+                    "shared prefix '{}' recurrent layer {layer} size mismatch",
+                    snapshot.prefix_id()
+                )));
+            }
+            writes.push((r_off, r_bytes.as_slice()));
+            writes.push((s_off, s_bytes.as_slice()));
+        }
+        if let Some(attn_layers) = snapshot.attention_layer_kv() {
+            for (&layer, ids) in &h.graphs.shared_cache.attention {
+                let (k_bytes, v_bytes) = attn_layers.get(&layer).ok_or_else(|| {
+                    LlamaError::format(format!(
+                        "shared prefix '{}' is missing attention layer {layer}",
+                        snapshot.prefix_id()
+                    ))
+                })?;
+                for (id, bytes) in [(ids.k_cache, k_bytes), (ids.v_cache, v_bytes)] {
+                    let data = h.graphs.kv.prefix_data(bytes)?;
+                    let (off, len) = state_row_range(&h.weights.ctx, id, dest_kv_base, snapshot.kv_len())?;
+                    if data.len() != len {
+                        return Err(LlamaError::format(format!(
+                            "shared prefix '{}' attention layer {layer} size mismatch",
+                            snapshot.prefix_id()
+                        )));
+                    }
+                    // Restore buffered FP8 after reset even at the original address.
+                    if dest_kv_base != snapshot.kv_offset() || self.config.attention_k_type == TensorType::F8E4M3 {
+                        writes.push((off, data));
+                    }
+                }
+            }
+        }
+        for (offset, bytes) in writes {
+            h.graphs.shared_runtime.write_state_range(
+                &mut h.weights.ctx,
+                &h.graphs.shared_buffers,
+                offset,
+                bytes,
+            )?;
+        }
+        if let (Some(carry), Some(mtp)) = (h.graphs.hidden_carry, self.mtp) {
+            let block = mtp.carry_ring + 2;
+            let range = state_row_range(&h.weights.ctx, carry, lane * block, block)?;
+            h.graphs.shared_runtime.clear_state_ranges(
+                &mut h.weights.ctx,
+                &h.graphs.shared_buffers,
+                &[range],
+            )?;
+        }
+        Ok(())
+    }
+
     /// Debug: fingerprint the read-only (weights) region of the live device
     /// buffer by sampling `samples` evenly spaced 1 MiB windows. Two calls
     /// returning different values mean something WROTE INTO THE WEIGHTS
     /// between them (an out-of-bounds kernel store) — state that no cache
     /// clear can ever undo.
     pub fn debug_weights_fingerprint(&self, samples: usize) -> Result<u64> {
+        let SessionEngine::Hybrid(h) = &self.engine else {
+            return Err(LlamaError::unsupported("debug arena inspection requires a hybrid graph"));
+        };
         const WINDOW: usize = 1 << 20;
-        let ctx = &self.weights.ctx;
-        let ids: Vec<_> = self.weights.tensor_ids.values().copied().collect();
+        let ctx = &h.weights.ctx;
+        let ids: Vec<_> = h.weights.tensor_ids.values().copied().collect();
         let mut hash = 0xcbf2_9ce4_8422_2325u64;
         let step = (ids.len() / samples.max(1)).max(1);
         for id in ids.iter().step_by(step) {
@@ -1434,8 +1965,8 @@ impl LlamaSession {
             if len == 0 {
                 continue;
             }
-            let bytes = self.graphs.shared_runtime.read_state_range(
-                &self.graphs.shared_buffers,
+            let bytes = h.graphs.shared_runtime.read_state_range(
+                &h.graphs.shared_buffers,
                 offset,
                 len,
             )?;
@@ -1453,9 +1984,10 @@ impl LlamaSession {
     /// reads a non-weight buffer it did not write this run.
     pub fn debug_scorched_reset(&mut self) -> Result<usize> {
         self.reset()?;
-        let ctx = &self.weights.ctx;
+        let h = self.engine.hybrid_mut()?;
+        let ctx = &h.weights.ctx;
         let mut weight_ranges: Vec<(usize, usize)> = Vec::new();
-        for id in self.weights.tensor_ids.values() {
+        for id in h.weights.tensor_ids.values() {
             if let Some(tensor) = ctx.tensor(*id) {
                 if let Some(offset) = tensor.data_offset {
                     weight_ranges.push((offset, offset + tensor.nbytes()));
@@ -1482,9 +2014,9 @@ impl LlamaSession {
         ranges.sort_unstable();
         ranges.dedup();
         let count = ranges.len();
-        self.graphs.shared_runtime.clear_state_ranges(
-            &mut self.weights.ctx,
-            &self.graphs.shared_buffers,
+        h.graphs.shared_runtime.clear_state_ranges(
+            &mut h.weights.ctx,
+            &h.graphs.shared_buffers,
             &ranges,
         )?;
         Ok(count)
@@ -1495,8 +2027,11 @@ impl LlamaSession {
     /// should be identical (e.g. right after two different `reset()` calls)
     /// names exactly which buffers carry state across the reset.
     pub fn debug_state_snapshot(&self) -> Result<Vec<(String, usize, usize, u64)>> {
+        let SessionEngine::Hybrid(h) = &self.engine else {
+            return Err(LlamaError::unsupported("debug arena inspection requires a hybrid graph"));
+        };
         const WINDOW: usize = 1 << 20;
-        let ctx = &self.weights.ctx;
+        let ctx = &h.weights.ctx;
         let mut out = Vec::new();
         let mut seen = std::collections::BTreeSet::new();
         for (index, tensor) in ctx.tensors().iter().enumerate() {
@@ -1505,8 +2040,8 @@ impl LlamaSession {
             if len == 0 || !seen.insert((offset, len)) {
                 continue;
             }
-            let bytes = self.graphs.shared_runtime.read_state_range(
-                &self.graphs.shared_buffers,
+            let bytes = h.graphs.shared_runtime.read_state_range(
+                &h.graphs.shared_buffers,
                 offset,
                 len,
             )?;
@@ -1565,56 +2100,74 @@ impl LlamaSession {
     /// 0..cache_tokens, full recurrent state): (abs-sum, max-abs, nan count).
     /// Used to diff the state handed to decode across prefill batchings.
     pub fn debug_cache_fingerprints(&self) -> Vec<(String, f64, f32, usize)> {
-        fn stats(bytes: &[u8], ty: TensorType) -> (f64, f32, usize) {
+        fn stats(bytes: &[u8], ty: TensorType, head_bytes: usize) -> (f64, f32, usize) {
+            use makepad_ai_loader::quant::{f16_to_f32, f8_e4m3_to_f32};
             let mut sum = 0.0f64;
             let mut max = 0.0f32;
             let mut nans = 0usize;
+            let mut add = |v: f32| {
+                if v.is_nan() {
+                    nans += 1;
+                } else {
+                    sum += v.abs() as f64;
+                    max = max.max(v.abs());
+                }
+            };
             match ty {
+                TensorType::F8E4M3 => {
+                    for head in bytes.chunks_exact(head_bytes) {
+                        let scale = f32::from_le_bytes(head[..4].try_into().unwrap());
+                        for &v in &head[4..] { add(scale * f8_e4m3_to_f32(v)); }
+                    }
+                }
                 TensorType::F32 => {
                     for chunk in bytes.chunks_exact(4) {
-                        let v = f32::from_le_bytes(chunk.try_into().unwrap());
-                        if v.is_nan() {
-                            nans += 1;
-                        } else {
-                            sum += v.abs() as f64;
-                            max = max.max(v.abs());
-                        }
+                        add(f32::from_le_bytes(chunk.try_into().unwrap()));
+                    }
+                }
+                TensorType::Q8_0 => {
+                    for chunk in bytes.chunks_exact(34) {
+                        let scale = f16_to_f32(u16::from_le_bytes(chunk[..2].try_into().unwrap()));
+                        for &v in &chunk[2..] { add(scale * v as i8 as f32); }
                     }
                 }
                 _ => {
                     for chunk in bytes.chunks_exact(2) {
-                        let v = makepad_ai_loader::quant::f16_to_f32(u16::from_le_bytes(
-                            chunk.try_into().unwrap(),
-                        ));
-                        if v.is_nan() {
-                            nans += 1;
-                        } else {
-                            sum += v.abs() as f64;
-                            max = max.max(v.abs());
-                        }
+                        add(f16_to_f32(u16::from_le_bytes(chunk.try_into().unwrap())));
                     }
                 }
             }
             (sum, max, nans)
         }
+        let SessionEngine::Hybrid(h) = &self.engine else { return Vec::new() };
         let cache_tokens = self.token_ids.len();
-        let ctx = &self.weights.ctx;
+        let ctx = &h.weights.ctx;
         let mut out = Vec::new();
-        for (layer, ids) in &self.graphs.shared_cache.attention {
+        let heads: BTreeMap<_, _> = h.spec.layers.iter()
+            .chain(self.spec_mtp.iter().flat_map(|spec| &spec.layers))
+            .filter_map(|layer| match layer {
+                HybridLayerSpec::Attention { layer_index, decode, .. } =>
+                    Some((*layer_index, decode.block.kv_head_count as usize)),
+                _ => None,
+            }).collect();
+        let read = |off, len| h.graphs.shared_runtime.read_state_range(&h.graphs.shared_buffers, off, len);
+        for (layer, ids) in &h.graphs.shared_cache.attention {
+            let Some(&count) = heads.get(layer) else { continue };
             for (tag, id) in [("k", ids.k_cache), ("v", ids.v_cache)] {
                 let Some(tensor) = ctx.tensor(id) else { continue };
                 let Some(offset) = tensor.data_offset else { continue };
                 let len = tensor.nb[1].saturating_mul(cache_tokens);
-                let Ok(bytes) = ctx.data_at(offset, len) else { continue };
-                let (sum, max, nans) = stats(bytes, tensor.desc.ty);
+                let Ok(bytes) = read(offset, len) else { continue };
+                let (sum, max, nans) = stats(&bytes, tensor.desc.ty, tensor.nb[1] / count);
                 out.push((format!("attn{}.{}", layer, tag), sum, max, nans));
             }
         }
-        for (layer, ids) in &self.graphs.shared_cache.recurrent {
+        for (layer, ids) in &h.graphs.shared_cache.recurrent {
             for (tag, id) in [("r", ids.r_cache), ("s", ids.s_cache)] {
                 let Some(tensor) = ctx.tensor(id) else { continue };
-                let Ok(bytes) = ctx.tensor_data(id) else { continue };
-                let (sum, max, nans) = stats(bytes, tensor.desc.ty);
+                let Some(offset) = tensor.data_offset else { continue };
+                let Ok(bytes) = read(offset, tensor.nbytes()) else { continue };
+                let (sum, max, nans) = stats(&bytes, tensor.desc.ty, tensor.nb[1]);
                 out.push((format!("recur{}.{}", layer, tag), sum, max, nans));
             }
         }
@@ -1663,8 +2216,28 @@ impl LlamaSession {
         config: LlamaSessionConfig,
         progress: &mut dyn FnMut(&str, f64),
     ) -> Result<Self> {
+        let config = config.resolve_kv()?;
+        if let Some(c) = &model.nemochonk {
+            let config = config.with_kv_cache(KvCacheType::F16);
+            let max_context = config.max_context.unwrap_or(c.context_length as u32) as usize;
+            let slots = config.max_sequences as usize;
+            let attention_arena_rows = max_context.checked_mul(slots)
+                .ok_or_else(|| LlamaError::format("NemoChonk session arena overflow"))?;
+            progress("load llm vocab", 0.115);
+            let vocab = Arc::new(LlamaVocab::from_model(&model)?);
+            progress("load NemoChonk weights", 0.12);
+            let rt = NemoChonkRuntime::new(&model, NemoChonkBackendKind::native()?, max_context, slots)?;
+            progress("load llm ready", 1.0);
+            return Ok(Self {
+                model, vocab, engine: SessionEngine::NemoChonk(Box::new(rt)), config,
+                max_context, attention_arena_rows, spec_verify: None, spec_mtp: None,
+                mtp: None, solo_checkpoint_rows: Vec::new(), draft_vocab: None,
+                token_ids: Vec::new(), rope_pos_next: 0, last_run: None,
+            });
+        }
         // The nextn block only enters the tensor inventory (and therefore
         // VRAM) when speculative decoding will actually use it.
+        model.set_ple_in_vram(config.ple_in_vram);
         let load_mtp = config.spec_draft_max > 0 && model.has_mtp_block();
         model.set_load_mtp(load_mtp);
         let tensors = model.model_tensors(load_mtp)?;
@@ -1728,17 +2301,11 @@ impl LlamaSession {
         } else {
             0
         };
-        // The verify batch checkpoints the recurrent state after every token,
-        // so the r/s caches need one row per batch position plus the live row.
-        // Each slot owns a contiguous block of recurrent rows: the live row
-        // plus one checkpoint per verify-batch position when speculating.
-        // Recurrent rows are per SLOT, and the slot count is `max_sequences`.
-        // The attention cache's `n_seq_max` is 1 because the slot index folds
-        // into the context dimension, so it must NOT be reused here — doing so
-        // gave every slot row 0 and therefore one shared recurrent state.
-        //
-        // With speculation each slot owns `draft_max + 2` rows: the live row
-        // plus one checkpoint per verify-batch position.
+        // Pooled recurrent checkpoint bank: allocate `N_slots` live rows plus
+        // `pooled_checkpoint_extra_rows(draft_max)` (`4` at `SOLO_DRAFT_MAX = 3`)
+        // shared rollback rows instead of static `N_slots * (draft_max + 2)`.
+        // At 16 slots this allocates 20 rows instead of 80 (~4x less recurrent VRAM)
+        // while keeping solo rollback semantics identical.
         let recurrent_rows = recurrent_row_count(config.max_sequences, draft_max)?;
         for spec in [&mut spec, &mut spec_embeddings] {
             for layer in spec.layers.iter_mut() {
@@ -1797,31 +2364,44 @@ impl LlamaSession {
         }
 
         let mut cache_bytes = if let Some(template) = plan.hybrid_cache.as_ref() {
-            HybridCacheLayout::new(template.materialize(cache_shape, cache_types))?.total_bytes
+            let layout = HybridCacheLayout::new(template.materialize(cache_shape, cache_types))?;
+            if config.attention_k_type == TensorType::F8E4M3 {
+                attention_cache_bytes_for_specs(&spec, spec_mtp.as_ref())?
+                    .checked_add(layout.total_recurrent_r_bytes)
+                    .and_then(|v| v.checked_add(layout.total_recurrent_s_bytes))
+                    .ok_or_else(|| LlamaError::format("overflow sizing FP8 hybrid cache"))?
+            } else {
+                layout.total_bytes
+            }
         } else {
-            attention_cache_bytes_from_spec(&spec)?
+            attention_cache_bytes_from_spec(&spec, spec_mtp.as_ref())?
         };
-        // The template sizes every cache at `config.max_sequences`; the extra
-        // recurrent checkpoint rows and the hidden carry are on top of that.
-        if let (Some(template), true) = (plan.hybrid_cache.as_ref(), draft_max > 0) {
+        // The template sizes the recurrent cache at `cache_shape.n_seq_max` (1);
+        // account for all remaining slot live rows + pooled checkpoint rows, plus
+        // the hidden carry when MTP speculation is active.
+        if let Some(template) = plan.hybrid_cache.as_ref() {
             let extra_rows = recurrent_rows.saturating_sub(cache_shape.n_seq_max) as usize;
-            let per_row = recurrent_bytes_per_row(template, config)?;
-            cache_bytes = cache_bytes
-                .checked_add(
-                    per_row
-                        .checked_mul(extra_rows)
-                        .ok_or_else(|| {
-                            LlamaError::format("overflow sizing recurrent checkpoint rows")
-                        })?,
-                )
-                .ok_or_else(|| LlamaError::format("overflow sizing recurrent checkpoint rows"))?;
-            cache_bytes = cache_bytes
-                .checked_add(carry_ring_bytes(
-                    model.embedding_length()?,
-                    carry_ring,
-                    config.max_sequences as usize,
-                )?)
-                .ok_or_else(|| LlamaError::format("overflow sizing the mtp hidden carry"))?;
+            if extra_rows > 0 {
+                let per_row = recurrent_bytes_per_row(template, config)?;
+                cache_bytes = cache_bytes
+                    .checked_add(
+                        per_row
+                            .checked_mul(extra_rows)
+                            .ok_or_else(|| {
+                                LlamaError::format("overflow sizing recurrent checkpoint rows")
+                            })?,
+                    )
+                    .ok_or_else(|| LlamaError::format("overflow sizing recurrent checkpoint rows"))?;
+            }
+            if draft_max > 0 {
+                cache_bytes = cache_bytes
+                    .checked_add(carry_ring_bytes(
+                        model.embedding_length()?,
+                        carry_ring,
+                        config.max_sequences as usize,
+                    )?)
+                    .ok_or_else(|| LlamaError::format("overflow sizing the mtp hidden carry"))?;
+            }
         }
         let context_extra_bytes = cache_bytes
             .checked_add(config.extra_activation_bytes)
@@ -1858,24 +2438,25 @@ impl LlamaSession {
             wide_rows: 0,
         });
 
+        let solo_checkpoint_rows =
+            default_solo_checkpoint_rows(config.max_sequences as usize, draft_max);
+
         Ok(Self {
             model,
             vocab,
-            plan,
-            spec,
-            spec_embeddings,
+            engine: SessionEngine::Hybrid(Box::new(HybridSession {
+                plan, spec, spec_embeddings, context_extra_bytes, weights, graphs,
+            })),
             spec_verify,
             spec_mtp,
             mtp,
+            solo_checkpoint_rows,
             draft_vocab,
             config,
             max_context: max_context_usize,
             attention_arena_rows: usize::try_from(attention_arena_rows).map_err(|_| {
                 LlamaError::format("session attention arena does not fit in usize")
             })?,
-            context_extra_bytes,
-            weights,
-            graphs,
             token_ids: Vec::new(),
             rope_pos_next: 0,
             last_run: None,
@@ -1904,7 +2485,9 @@ impl LlamaSession {
     }
 
     fn stop_reason_for(&self, token_id: i32) -> Option<LlamaStopReason> {
-        if Some(token_id) == self.vocab.eos_token_id() {
+        if Some(token_id) == self.vocab.eos_token_id()
+            || (self.model.nemochonk.is_some() && self.vocab.token_id("</s>") == Some(token_id))
+        {
             Some(LlamaStopReason::EndOfSequence)
         } else if Some(token_id) == self.vocab.padding_token_id() {
             Some(LlamaStopReason::PaddingToken)
@@ -1916,6 +2499,14 @@ impl LlamaSession {
     fn append_token_batch(&mut self, token_ids: &[i32]) -> Result<()> {
         let batch_size = token_ids.len();
         let start = self.token_ids.len();
+        if let SessionEngine::NemoChonk(rt) = &mut self.engine {
+            if rt.position(0)? != start { return Err(LlamaError::format("NemoChonk solo slot position mismatch")); }
+            let logits = rt.prefill(0, token_ids)?;
+            self.last_run = Some(nemo_run(rt, logits, 1));
+            self.token_ids.extend_from_slice(token_ids);
+            self.rope_pos_next += batch_size as i64;
+            return Ok(());
+        }
         let positions = (start..start + batch_size)
             .map(|position| {
                 i32::try_from(position)
@@ -1961,7 +2552,7 @@ impl LlamaSession {
         let hidden_write_rows = self.carry_rows_for_positions(start, batch_size);
         let skip_logits_readback = self.config.skip_logits_readback;
         let run = {
-            let compiled = self
+            let compiled = self.engine.hybrid_mut()?
                 .graphs
                 .graph_for_mut(graph_params)
                 .ok_or_else(|| LlamaError::format("compiled graph params were not cached"))?;
@@ -1978,11 +2569,14 @@ impl LlamaSession {
             if compiled.decode().input_recurrent_state_rows.is_none() {
                 layout.recurrent_state_rows.clear();
             }
-            compiled.execute_logits_only_with_layout_options(
-                LogitsProbeInput::TokenIds(token_ids),
-                &layout,
-                skip_logits_readback,
-            )?
+            let ple_history = &self.token_ids;
+            crate::qwen4::with_ple_token_history(ple_history, || {
+                compiled.execute_logits_only_with_layout_options(
+                    LogitsProbeInput::TokenIds(token_ids),
+                    &layout,
+                    skip_logits_readback,
+                )
+            })?
         };
         self.token_ids.extend_from_slice(token_ids);
         self.rope_pos_next += batch_size as i64;
@@ -2149,7 +2743,7 @@ impl LlamaSession {
             let state_row = self.live_state_row();
             let hidden_write_rows = self.carry_rows_for_positions(start, batch_size);
             let run = {
-                let compiled = self
+                let compiled = self.engine.hybrid_mut()?
                     .graphs
                     .graph_for_mut(graph_params)
                     .ok_or_else(|| LlamaError::format("compiled graph params were not cached"))?;
@@ -2184,8 +2778,113 @@ impl LlamaSession {
         Ok(())
     }
 
+    /// Append a native 3D video span: precomputed vision embeddings for a grid of
+    /// `(tokens_t, tokens_h, tokens_w)` merged tokens in `(t, y, x)` order, as
+    /// produced by [`crate::VisionTower::encode_video`].
+    ///
+    /// Occupies `tokens_t * tokens_h * tokens_w` sequence slots and assigns 3D
+    /// M-RoPE coordinates `[pos0 + t, pos0 + y, pos0 + x, 0]`, advancing the
+    /// session's M-RoPE cursor by `max(tokens_t, tokens_h, tokens_w)`.
+    /// Reduces identically to [`Self::append_image_embeddings`] when `tokens_t == 1`.
+    pub fn append_video_embeddings(
+        &mut self,
+        embeddings: &[f32],
+        tokens_t: usize,
+        tokens_h: usize,
+        tokens_w: usize,
+    ) -> Result<()> {
+        let n_tokens = tokens_t
+            .checked_mul(tokens_h)
+            .and_then(|v| v.checked_mul(tokens_w))
+            .ok_or_else(|| LlamaError::format("video token count overflows"))?;
+        if n_tokens == 0 {
+            return Ok(());
+        }
+        let hidden = usize::try_from(self.model.embedding_length()?)
+            .map_err(|_| LlamaError::format("embedding length does not fit in usize"))?;
+        if embeddings.len() != n_tokens * hidden {
+            return Err(LlamaError::format(format!(
+                "video embeddings length {} does not match {}x{}x{} tokens x {} hidden",
+                embeddings.len(),
+                tokens_t,
+                tokens_h,
+                tokens_w,
+                hidden
+            )));
+        }
+        self.ensure_capacity(n_tokens)?;
+        let pad_token = if tokens_t == 1 {
+            self.vocab.token_id("<|image_pad|>").unwrap_or(-1)
+        } else {
+            self.vocab
+                .token_id("<|video_pad|>")
+                .or_else(|| self.vocab.token_id("<|image_pad|>"))
+                .unwrap_or(-1)
+        };
+        let pos0 = self.rope_pos_next;
+
+        let prefill_batch_size = self.config.prefill_batch_size.max(1);
+        let mut offset = 0usize;
+        while offset < n_tokens {
+            let batch_size = (n_tokens - offset).min(prefill_batch_size);
+            let start = self.token_ids.len();
+            let positions = (start..start + batch_size)
+                .map(|position| {
+                    i32::try_from(position)
+                        .map_err(|_| LlamaError::format("token position does not fit in i32"))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let cache_tokens = start + batch_size;
+
+            let planes = crate::vision::mrope_positions_3d(
+                pos0, offset, batch_size, tokens_t, tokens_h, tokens_w,
+            )?;
+
+            let graph_params =
+                SessionGraphParams::greedy_embeddings(batch_size, self.graph_key_count(cache_tokens));
+            self.ensure_compiled_graph(graph_params)?;
+            let state_row = self.live_state_row();
+            let hidden_write_rows = self.carry_rows_for_positions(start, batch_size);
+            let run = {
+                let compiled = self.engine.hybrid_mut()?
+                    .graphs
+                    .graph_for_mut(graph_params)
+                    .ok_or_else(|| LlamaError::format("compiled graph params were not cached"))?;
+                let output_ids = [i32::try_from(batch_size - 1)
+                    .map_err(|_| LlamaError::format("session output id does not fit in i32"))?];
+                let mut layout = HybridDecodeBatchLayout::from_contiguous_positions_and_outputs(
+                    &positions,
+                    cache_tokens,
+                    &output_ids,
+                )?;
+                layout.rope_positions = Some(planes);
+                layout.recurrent_state_rows = vec![state_row];
+                layout.hidden_write_rows = hidden_write_rows;
+                if compiled.decode().input_recurrent_state_rows.is_none() {
+                    layout.recurrent_state_rows.clear();
+                }
+                compiled.execute_logits_only_with_layout(
+                    LogitsProbeInput::EmbeddingsF32 {
+                        data: &embeddings[offset * hidden..(offset + batch_size) * hidden],
+                        n_tokens: batch_size,
+                    },
+                    &layout,
+                )?
+            };
+            self.token_ids
+                .extend(std::iter::repeat(pad_token).take(batch_size));
+            self.last_run = Some(collapse_last_token_run(run)?);
+            self.flush_mtp_prefill(false)?;
+            offset += batch_size;
+        }
+        self.rope_pos_next = crate::vision::mrope_next_pos_3d(pos0, tokens_t, tokens_h, tokens_w);
+        Ok(())
+    }
+
     fn ensure_compiled_graph(&mut self, params: SessionGraphParams) -> Result<()> {
-        if self.graphs.has_graph(params) {
+        let depth = self.speculation_depth();
+        let h = self.engine.hybrid_mut()?;
+        if h.graphs.has_graph(params) {
             return Ok(());
         }
         for attempt in 0..=MAX_GRAPH_RESERVE_RETRIES {
@@ -2195,11 +2894,11 @@ impl LlamaSession {
             // here forced a recompile of every step on every prompt. Eviction
             // happens only when a compile actually fails to reserve, below.
             if attempt > 0 {
-                self.graphs.evict_graphs_except(params);
+                h.graphs.evict_graphs_except(params);
             }
             let spec = match params.kind {
-                SessionGraphKind::Main => &self.spec,
-                SessionGraphKind::MainEmbeddings => &self.spec_embeddings,
+                SessionGraphKind::Main => &h.spec,
+                SessionGraphKind::MainEmbeddings => &h.spec_embeddings,
                 SessionGraphKind::MainVerify => self.spec_verify.as_ref().ok_or_else(|| {
                     LlamaError::format("speculative verify graph requested without an MTP spec")
                 })?,
@@ -2207,11 +2906,11 @@ impl LlamaSession {
                     LlamaError::format("MTP draft graph requested without an MTP spec")
                 })?,
             };
-            match self.graphs.shared_runtime.compile_hybrid_decode(
-                &mut self.weights,
+            match h.graphs.shared_runtime.compile_hybrid_decode(
+                &mut h.weights,
                 spec,
-                &self.graphs.shared_cache,
-                &self.graphs.shared_buffers,
+                &h.graphs.shared_cache,
+                &h.graphs.shared_buffers,
                 params.n_tokens,
                 params.n_outputs,
                 params.attention_key_base,
@@ -2219,7 +2918,7 @@ impl LlamaSession {
                 params.n_seqs,
             ) {
                 Ok(compiled) => {
-                    self.graphs.insert_graph(params, compiled);
+                    h.graphs.insert_graph(params, compiled);
                     return Ok(());
                 }
                 Err(err)
@@ -2228,7 +2927,7 @@ impl LlamaSession {
                         && self.token_ids.is_empty()
                         && self.last_run.is_none() =>
                 {
-                    self.context_extra_bytes = self
+                    h.context_extra_bytes = h
                         .context_extra_bytes
                         .checked_add(GRAPH_RESERVE_RETRY_BYTES)
                         .ok_or_else(|| {
@@ -2236,20 +2935,20 @@ impl LlamaSession {
                         })?;
                     let (weights, graphs) = build_runtime_state(
                         &self.model,
-                        &self.plan,
-                        &self.spec,
+                        &h.plan,
+                        &h.spec,
                         self.spec_mtp.as_ref(),
                         self.draft_vocab.as_ref(),
                         self.mtp.map(|mtp| mtp.carry_ring).unwrap_or(0),
                         self.config.max_sequences as usize,
-                        self.context_extra_bytes,
+                        h.context_extra_bytes,
                         prompt_batch_capacity(self.config.prefill_batch_size, self.max_context),
-                        native_scratch_bounds(self.config, self.model.context_length()?, self.speculation_depth())?,
+                        native_scratch_bounds(self.config, self.model.context_length()?, depth)?,
                         self.attention_arena_rows,
                         &mut |_, _| {},
                     )?;
-                    self.weights = weights;
-                    self.graphs = graphs;
+                    h.weights = weights;
+                    h.graphs = graphs;
                 }
                 Err(err) => return Err(err),
             }
@@ -2257,6 +2956,43 @@ impl LlamaSession {
         Err(LlamaError::format(
             "session graph reserve retry loop exhausted unexpectedly",
         ))
+    }
+}
+
+fn nemo_run(rt: &NemoChonkRuntime, logits: Vec<f32>, n_tokens: usize) -> HybridDecodeRun {
+    HybridDecodeRun {
+        logits, n_tokens, hidden: Vec::new(), hidden_size: rt.config().embedding_length,
+        vocab_size: rt.config().vocab_size, selected_experts: Vec::new(),
+    }
+}
+
+// The shared sampler subtracts the penalized maximum before exponentiating,
+// so the largest unnormalized weight is exactly one at every temperature.
+fn mistral_weights(logits: &[f32], spec: &WeighSpec) -> Result<RowWeights> {
+    let (mut all, _) = sampler::weights(logits, spec)?;
+    for weight in &mut all {
+        if *weight < 0.005 { *weight = 0.0; }
+    }
+    Ok(RowWeights {
+        vocab: all.len(), sum: sampler::tree_sum(&all), top: Vec::new(), all: Some(all),
+    })
+}
+
+// At admission and solo-to-batch handover the lane scheduler samples raw
+// logits itself. Scope its model defaults to that synchronous worker step,
+// leaving raw logits and the public sampling parameter layout unchanged.
+thread_local! {
+    static MISTRAL_SAMPLING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+impl crate::lanes::LaneExecutor {
+    pub fn step_with_model_sampling(&mut self) -> std::result::Result<Vec<crate::lanes::LaneEvent>, String> {
+        struct Reset(bool);
+        impl Drop for Reset {
+            fn drop(&mut self) { MISTRAL_SAMPLING.set(self.0); }
+        }
+        let _reset = Reset(MISTRAL_SAMPLING.replace(self.session().model().nemochonk.is_some()));
+        self.step()
     }
 }
 
@@ -2415,7 +3151,12 @@ impl LlamaSamplerState {
                 None => argmax_token_id(logits)?,
             }
         } else {
-            let distribution = host_distribution(logits, params, self.recent())?;
+            let distribution = if MISTRAL_SAMPLING.get() {
+                let spec = weigh_spec(params, self.recent());
+                sampler::finish(&mistral_weights(logits, &spec)?, &spec)?
+            } else {
+                host_distribution(logits, params, self.recent())?
+            };
             draw(&distribution, &mut self.rng)?
         };
         self.remember(token, params);
@@ -2654,7 +3395,11 @@ impl LlamaSession {
     /// cards in service differ by ~1.8x on the term that decides draft depth;
     /// this is what lets it pick the curve for the card it is actually on.
     pub fn device_name(&self) -> String {
-        match self.graphs.shared_runtime.features() {
+        let h = match &self.engine {
+            SessionEngine::Hybrid(h) => h,
+            SessionEngine::NemoChonk(rt) => return rt.device_name(),
+        };
+        match h.graphs.shared_runtime.features() {
             crate::exec::ExecFeatures::Cuda(features) => features.device_name,
             crate::exec::ExecFeatures::Metal(_) => "metal".to_string(),
             #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -2662,18 +3407,79 @@ impl LlamaSession {
         }
     }
 
-    /// Offset inside slot 0's recurrent block that the session's own
-    /// single-sequence state currently lives at.
-    ///
-    /// The session-native speculative path MOVES this every round — it commits
-    /// by choosing which checkpoint plane the next scan resumes from. Slot 0's
-    /// copy of the same fact does not move on its own, so anything that hands a
-    /// solo lane over to the batched path has to carry this across; see
-    /// [`crate::LaneExecutor`]. Without it the batched step resumes lane 0 from
-    /// a checkpoint belonging to a different number of committed tokens, and
-    /// the output is fluent and wrong.
+    /// Live recurrent row currently held by the session's solo path.
     pub fn live_state_offset(&self) -> usize {
         usize::try_from(self.live_state_row()).unwrap_or(0)
+    }
+
+    /// Assign the solo path's live row and exclusive rollback checkpoint rows
+    /// checked out from a [`crate::slots::RecurrentCheckpointBank`].
+    ///
+    /// Guarantees solo speculative rounds never touch any parked slot's pinned
+    /// recurrent row while rotating checkpoints in O(1).
+    pub fn set_solo_checkpoint_rows(
+        &mut self,
+        live_row: usize,
+        pool_rows: Vec<usize>,
+    ) -> Result<()> {
+        let total_rows = self.recurrent_arena_rows();
+        if live_row >= total_rows {
+            return Err(LlamaError::format(format!(
+                "solo live row {live_row} exceeds {total_rows}-row recurrent arena"
+            )));
+        }
+        for (i, &row) in pool_rows.iter().enumerate() {
+            if row >= total_rows || row == live_row || pool_rows[..i].contains(&row) {
+                return Err(LlamaError::format(format!(
+                    "invalid solo checkpoint pool {pool_rows:?} for live row {live_row} in {total_rows}-row arena"
+                )));
+            }
+        }
+        if let Some(mtp) = self.mtp.as_mut() {
+            mtp.state_row = i32::try_from(live_row)
+                .map_err(|_| LlamaError::format("solo live row does not fit in i32"))?;
+        }
+        self.solo_checkpoint_rows = pool_rows;
+        Ok(())
+    }
+
+    /// Currently configured exclusive solo rollback checkpoint rows.
+    pub fn solo_checkpoint_rows(&self) -> &[usize] {
+        &self.solo_checkpoint_rows
+    }
+
+    /// Pick `per_lane` exclusive write rows for a solo verify batch without
+    /// overwriting the current live row.
+    fn solo_verify_write_rows(&self, per_lane: usize) -> Result<Vec<usize>> {
+        if self.solo_checkpoint_rows.len() < per_lane {
+            return Err(LlamaError::format(format!(
+                "solo checkpoint pool has {} rows, need {per_lane} for verify batch",
+                self.solo_checkpoint_rows.len()
+            )));
+        }
+        Ok(self.solo_checkpoint_rows[..per_lane].to_vec())
+    }
+
+    /// Commit solo checkpoint `write_rows[commit]` in O(1) by rotating the
+    /// previous live row back into `solo_checkpoint_rows`.
+    fn commit_solo_checkpoint_row(&mut self, write_rows: &[usize], commit: usize) -> Result<usize> {
+        let &winner = write_rows.get(commit).ok_or_else(|| {
+            LlamaError::format(format!(
+                "solo commit index {commit} out of range 0..{}",
+                write_rows.len()
+            ))
+        })?;
+        let old = self.live_state_offset();
+        if let Some(pos) = self.solo_checkpoint_rows.iter().position(|&r| r == winner) {
+            if old != winner {
+                self.solo_checkpoint_rows[pos] = old;
+            }
+        }
+        if let Some(mtp) = self.mtp.as_mut() {
+            mtp.state_row = i32::try_from(winner)
+                .map_err(|_| LlamaError::format("speculative checkpoint row does not fit in i32"))?;
+        }
+        Ok(winner)
     }
 
     /// Tokens of the session's own history the DRAFT head's KV holds.
@@ -2734,7 +3540,12 @@ impl LlamaSession {
             let logits = self.last_logits().ok_or_else(|| {
                 LlamaError::format("session has no logits yet; append context tokens first")
             })?;
-            let distribution = host_distribution(logits, params, state.recent())?;
+            let distribution = if self.model.nemochonk.is_some() {
+                let spec = weigh_spec(params, state.recent());
+                sampler::finish(&mistral_weights(logits, &spec)?, &spec)?
+            } else {
+                host_distribution(logits, params, state.recent())?
+            };
             let next_token = draw(&distribution, &mut state.rng)?;
             if let Some(reason) = self.stop_reason_for(next_token) {
                 stop_reason = reason;
@@ -2857,8 +3668,9 @@ impl LlamaSession {
         // accepted, so its window is known before the verify runs.
         let specs = round_specs(params, state.recent(), first, &drafts);
         let readout: Vec<RowReadout> = specs.iter().cloned().map(RowReadout::Weights).collect();
+        let write_rows = self.solo_verify_write_rows(batch.len())?;
         let started = std::time::Instant::now();
-        let rows = self.run_verify_rows(&batch, &readout)?;
+        let rows = self.run_verify_rows(&batch, &write_rows, &readout)?;
         if let Some(mtp) = self.mtp.as_mut() {
             mtp.verify_nanos += started.elapsed().as_nanos() as u64;
         }
@@ -2926,9 +3738,8 @@ impl LlamaSession {
             selected_experts: Vec::new(),
         });
 
+        self.commit_solo_checkpoint_row(&write_rows, commit)?;
         if let Some(mtp) = self.mtp.as_mut() {
-            mtp.state_row = i32::try_from(commit)
-                .map_err(|_| LlamaError::format("speculative checkpoint row does not fit in i32"))?;
             mtp.drafted += drafts.len() as u64;
             mtp.accepted += accepted as u64;
             mtp.rounds += 1;
@@ -3011,8 +3822,9 @@ impl LlamaSession {
         let mut batch = Vec::with_capacity(drafts.len() + 1);
         batch.push(first);
         batch.extend_from_slice(&drafts);
+        let write_rows = self.solo_verify_write_rows(batch.len())?;
         let started = std::time::Instant::now();
-        let run = self.run_verify_batch(&batch)?;
+        let run = self.run_verify_batch(&batch, &write_rows)?;
         if let Some(mtp) = self.mtp.as_mut() {
             mtp.verify_nanos += started.elapsed().as_nanos() as u64;
         }
@@ -3060,9 +3872,8 @@ impl LlamaSession {
             selected_experts: Vec::new(),
         });
 
+        self.commit_solo_checkpoint_row(&write_rows, commit)?;
         if let Some(mtp) = self.mtp.as_mut() {
-            mtp.state_row = i32::try_from(commit)
-                .map_err(|_| LlamaError::format("speculative checkpoint row does not fit in i32"))?;
             mtp.drafted += drafts.len() as u64;
             mtp.accepted += accepted as u64;
             mtp.rounds += 1;
@@ -3149,7 +3960,7 @@ impl LlamaSession {
     ) -> Result<Vec<f32>> {
         let params = self.mtp_draft_graph(position)?;
         let layout = self.mtp_draft_layout(position, read_row)?;
-        let compiled = self
+        let compiled = self.engine.hybrid_mut()?
             .graphs
             .graph_for_mut(params)
             .ok_or_else(|| LlamaError::format("compiled mtp graph params were not cached"))?;
@@ -3169,7 +3980,7 @@ impl LlamaSession {
         let params = self.mtp_draft_graph(position)?;
         let layout = self.mtp_draft_layout(position, read_row)?;
         let on_host = self.config.weigh_on_host;
-        let compiled = self
+        let compiled = self.engine.hybrid_mut()?
             .graphs
             .graph_for_mut(params)
             .ok_or_else(|| LlamaError::format("compiled mtp graph params were not cached"))?;
@@ -3209,37 +4020,29 @@ impl LlamaSession {
 
 
     /// The verify forward with its rows read back as `readout` asks.
-    fn run_verify_rows(&mut self, tokens: &[i32], readout: &[RowReadout]) -> Result<Vec<RowOut>> {
+    fn run_verify_rows(
+        &mut self,
+        tokens: &[i32],
+        write_rows: &[usize],
+        readout: &[RowReadout],
+    ) -> Result<Vec<RowOut>> {
         let tokens_owned = self.token_ids.clone();
         let lane = self.solo_verify_lane(tokens, &tokens_owned)?;
+        let checkpoint_rows = [write_rows.to_vec()];
         let rows = self
-            .slot_verify(&[lane], tokens, tokens.len(), Some(readout))?
+            .slot_verify(&[lane], Some(&checkpoint_rows), tokens, tokens.len(), Some(readout))?
             .into_rows()?;
         self.count_weighed(&rows);
         Ok(rows)
     }
 
     /// The verify forward: `tokens.len()` positions, logits for every one.
-    fn run_verify_batch(&mut self, tokens: &[i32]) -> Result<HybridDecodeRun> {
+    fn run_verify_batch(&mut self, tokens: &[i32], write_rows: &[usize]) -> Result<HybridDecodeRun> {
         let batch_size = tokens.len();
-        // ONE verify implementation, driven here as a single lane.
-        //
-        // The single-stream path used to build its own layout beside the
-        // batched one. Two copies of a layout this fiddly — positions, write
-        // rows, checkpoint rows, hidden rows — is two chances to disagree, and
-        // the one that matters most is the one nobody can test on a Mac:
-        // recurrent checkpoints do not exist on Metal, so a divergence here
-        // only ever shows up on a box.
-        //
-        // Driven as a lane at base 0, this reduces to what it built by hand:
-        // `kv_base` and `state_base` are 0 so positions equal write rows, the
-        // lower-bound vector stays empty and takes the mask builder's
-        // single-sequence path, `checkpointed_state_rows` yields
-        // `[resume, 0..n-1]`, and the hidden rows are lane 0's ring. Same
-        // graph key, same layout, same bytes.
         let tokens_owned = self.token_ids.clone();
         let lane = self.solo_verify_lane(tokens, &tokens_owned)?;
-        self.run_slot_verify_batch(&[lane], tokens, batch_size)
+        let checkpoint_rows = [write_rows.to_vec()];
+        self.run_slot_verify_batch(&[lane], Some(&checkpoint_rows), tokens, batch_size)
     }
 
     /// The session's own sequence as lane 0 of a verify batch.
@@ -3328,7 +4131,7 @@ impl LlamaSession {
         let params = SessionGraphParams::mtp_draft(batch_size, self.graph_key_count(end));
         self.ensure_compiled_graph(params)?;
         {
-            let compiled = self
+            let compiled = self.engine.hybrid_mut()?
                 .graphs
                 .graph_for_mut(params)
                 .ok_or_else(|| LlamaError::format("compiled mtp graph params were not cached"))?;
@@ -3465,6 +4268,24 @@ impl LlamaSession {
         params: &[LlamaSamplingParams],
         samplers: &mut [LlamaSamplerState],
     ) -> Result<Vec<SpecRoundOutcome>> {
+        self.speculative_round_slots_with_checkpoints(lanes, None, depth, params, samplers)
+    }
+
+    /// Batched speculative round with explicit per-lane verify checkpoint write
+    /// rows checked out from a pooled [`crate::slots::RecurrentCheckpointBank`].
+    ///
+    /// When `checkpoint_rows` is `Some(tables)`, `tables[i]` holds the `depth + 1`
+    /// distinct arena rows that lane `i`'s verify checkpoints write into, and
+    /// each returned [`SpecRoundOutcome::live_state_offset`] records the winning
+    /// checkpoint row relative to `lane.state_base`.
+    pub fn speculative_round_slots_with_checkpoints(
+        &mut self,
+        lanes: &[SpecLane<'_>],
+        checkpoint_rows: Option<&[Vec<usize>]>,
+        depth: usize,
+        params: &[LlamaSamplingParams],
+        samplers: &mut [LlamaSamplerState],
+    ) -> Result<Vec<SpecRoundOutcome>> {
         let mtp = self
             .mtp
             .ok_or_else(|| LlamaError::format("batched speculative round without an MTP head"))?;
@@ -3482,13 +4303,23 @@ impl LlamaSession {
                 samplers.len()
             )));
         }
+        if let Some(tables) = checkpoint_rows {
+            if tables.len() != width {
+                return Err(LlamaError::format(format!(
+                    "batched speculative round has {} lanes but {} checkpoint tables",
+                    width,
+                    tables.len()
+                )));
+            }
+        }
         if depth > mtp.draft_max {
             return Err(LlamaError::format(format!(
                 "batched speculative round asked for depth {} past the session's {}",
                 depth, mtp.draft_max
             )));
         }
-        for lane in lanes {
+        let total_recurrent_rows = self.recurrent_arena_rows();
+        for (idx, lane) in lanes.iter().enumerate() {
             if lane.tokens.len() != lane.fill {
                 return Err(LlamaError::format(format!(
                     "lane {} holds {} tokens but its cache fill is {}",
@@ -3503,13 +4334,22 @@ impl LlamaSession {
                     lane.lane, lane.mtp_filled, lane.fill
                 )));
             }
-            if lane.live_state_offset >= self.state_rows_per_slot() {
+            let resume_row = lane.state_base.saturating_add(lane.live_state_offset);
+            if resume_row >= total_recurrent_rows {
                 return Err(LlamaError::format(format!(
-                    "lane {} resumes from offset {} past its {}-row block",
-                    lane.lane,
-                    lane.live_state_offset,
-                    self.state_rows_per_slot()
+                    "lane {} resumes from row {} past the {}-row recurrent arena",
+                    lane.lane, resume_row, total_recurrent_rows
                 )));
+            }
+            if let Some(tables) = checkpoint_rows {
+                if tables[idx].len() != depth + 1
+                    || tables[idx].iter().any(|&row| row >= total_recurrent_rows)
+                {
+                    return Err(LlamaError::format(format!(
+                        "lane {} checkpoint rows {:?} are invalid for depth {} in {}-row arena",
+                        lane.lane, tables[idx], depth, total_recurrent_rows
+                    )));
+                }
             }
             if lane.fill + depth + 1 > self.max_context {
                 return Err(LlamaError::format(format!(
@@ -3588,7 +4428,7 @@ impl LlamaSession {
         let readout: Vec<RowReadout> = specs.iter().cloned().map(RowReadout::Weights).collect();
         let started = std::time::Instant::now();
         let rows = self
-            .slot_verify(lanes, &batch, per_lane, Some(&readout))?
+            .slot_verify(lanes, checkpoint_rows, &batch, per_lane, Some(&readout))?
             .into_rows()?;
         if let Some(mtp) = self.mtp.as_mut() {
             mtp.verify_nanos += started.elapsed().as_nanos() as u64;
@@ -3599,8 +4439,10 @@ impl LlamaSession {
         let mut outcomes = Vec::with_capacity(width);
         for (index, lane) in lanes.iter().enumerate() {
             let span = index * per_lane..(index + 1) * per_lane;
+            let lane_write_rows = checkpoint_rows.map(|tables| tables[index].as_slice());
             outcomes.push(self.commit_slot_round(
                 lane,
+                lane_write_rows,
                 &batch[span.clone()],
                 &drafts[index],
                 &draft_probs[index],
@@ -3620,15 +4462,6 @@ impl LlamaSession {
         Ok(outcomes)
     }
 
-    /// Recurrent rows one slot owns: the live row plus one checkpoint per
-    /// verify-batch position when speculating, else 1.
-    fn state_rows_per_slot(&self) -> usize {
-        match self.mtp {
-            Some(mtp) if mtp.draft_max > 0 => mtp.draft_max + 2,
-            _ => 1,
-        }
-    }
-
     /// Accept or reject one lane's drafts and decide what it committed.
     ///
     /// Byte-for-byte the accept test the single-stream round runs; the only
@@ -3637,6 +4470,7 @@ impl LlamaSession {
     fn commit_slot_round(
         &self,
         lane: &SpecLane<'_>,
+        write_rows: Option<&[usize]>,
         batch: &[i32],
         drafts: &[i32],
         draft_probs: &[Vec<(u32, f32)>],
@@ -3705,8 +4539,26 @@ impl LlamaSession {
         // would then be conditioned on a token it never read, and the only
         // symptom is worse proposals.
         let ingested = draft_head_fill_after(drafts.len());
+        let live_state_offset = match write_rows {
+            Some(rows) => {
+                let &winner = rows.get(commit).ok_or_else(|| {
+                    LlamaError::format(format!(
+                        "lane {} commit index {commit} out of range 0..{}",
+                        lane.lane,
+                        rows.len()
+                    ))
+                })?;
+                winner.checked_sub(lane.state_base).ok_or_else(|| {
+                    LlamaError::format(format!(
+                        "lane {} winning row {winner} is below state_base {}",
+                        lane.lane, lane.state_base
+                    ))
+                })?
+            }
+            None => commit,
+        };
         Ok(SpecRoundOutcome {
-            live_state_offset: commit,
+            live_state_offset,
             mtp_filled: start + ingested,
             drafted: drafts.len(),
             accepted,
@@ -3784,12 +4636,21 @@ impl LlamaSession {
             })
             .collect();
         let scratch_row = self.carry_scratch_row_for(&mtp, lane.lane);
-        let key_count = self.slot_key_count(lane.kv_base + end)?;
-        let graph_params = SessionGraphParams::mtp_draft(batch, key_count);
+        // Window strictly on this slot's own `(kv_offset, kv_len)` range rather
+        // than scanning `0 .. (lane.kv_base + end)` across lower slots' KV rows.
+        let kv_window = prefill_kv_window(
+            lane.kv_base,
+            start,
+            batch,
+            self.max_context,
+            self.attention_arena_rows,
+            GRAPH_KEY_BUCKET,
+        )?;
+        let key_count = kv_window.bucketed_key_count;
+        let mut graph_params = SessionGraphParams::mtp_draft(batch, key_count);
+        graph_params.attention_key_base = kv_window.kv_offset;
         self.ensure_compiled_graph(graph_params)?;
-        let lower = i32::try_from(lane.kv_base)
-            .map_err(|_| LlamaError::format("lane kv_base does not fit in i32"))?;
-        let compiled = self
+        let compiled = self.engine.hybrid_mut()?
             .graphs
             .graph_for_mut(graph_params)
             .ok_or_else(|| LlamaError::format("compiled draft catch-up graph was not cached"))?;
@@ -3799,9 +4660,7 @@ impl LlamaSession {
             &[(batch - 1) as i32],
         )?;
         layout.attention_write_indices = write_indices;
-        if lower != 0 {
-            layout.attention_key_lower_bounds = vec![lower; batch];
-        }
+        layout.attention_key_base = kv_window.kv_offset;
         layout.recurrent_state_rows.clear();
         layout.hidden_read_rows = read_rows;
         layout.hidden_write_rows = vec![scratch_row; batch];
@@ -3863,7 +4722,7 @@ impl LlamaSession {
                     .map_err(|_| LlamaError::format("draft output id does not fit in i32"))
             })
             .collect::<Result<Vec<_>>>()?;
-        let compiled = self
+        let compiled = self.engine.hybrid_mut()?
             .graphs
             .graph_for_mut(graph_params)
             .ok_or_else(|| LlamaError::format("compiled draft graph was not cached"))?;
@@ -3897,10 +4756,12 @@ impl LlamaSession {
     fn run_slot_verify_batch(
         &mut self,
         lanes: &[SpecLane<'_>],
+        checkpoint_rows: Option<&[Vec<usize>]>,
         batch: &[i32],
         per_lane: usize,
     ) -> Result<HybridDecodeRun> {
-        self.slot_verify(lanes, batch, per_lane, None)?.into_run()
+        self.slot_verify(lanes, checkpoint_rows, batch, per_lane, None)?
+            .into_run()
     }
 
     /// The batched verify forward, its rows read back as `readout` asks, or
@@ -3908,6 +4769,7 @@ impl LlamaSession {
     fn slot_verify(
         &mut self,
         lanes: &[SpecLane<'_>],
+        checkpoint_rows: Option<&[Vec<usize>]>,
         batch: &[i32],
         per_lane: usize,
         readout: Option<&[RowReadout]>,
@@ -3946,21 +4808,32 @@ impl LlamaSession {
                 per_lane,
             ));
         }
-        let resume: Vec<i32> = lanes
-            .iter()
-            .map(|lane| {
-                i32::try_from(lane.state_base + lane.live_state_offset)
-                    .map_err(|_| LlamaError::format("lane resume row does not fit in i32"))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let bases: Vec<i32> = lanes
-            .iter()
-            .map(|lane| {
-                i32::try_from(lane.state_base)
-                    .map_err(|_| LlamaError::format("lane state base does not fit in i32"))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let state_rows = crate::runtime::checkpointed_state_rows(&resume, &bases, per_lane)?;
+        let state_rows = match checkpoint_rows {
+            Some(write_rows) => {
+                let resume_usize: Vec<usize> = lanes
+                    .iter()
+                    .map(|lane| lane.state_base + lane.live_state_offset)
+                    .collect();
+                pooled_checkpointed_state_rows(&resume_usize, write_rows, per_lane)?
+            }
+            None => {
+                let resume: Vec<i32> = lanes
+                    .iter()
+                    .map(|lane| {
+                        i32::try_from(lane.state_base + lane.live_state_offset)
+                            .map_err(|_| LlamaError::format("lane resume row does not fit in i32"))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let bases: Vec<i32> = lanes
+                    .iter()
+                    .map(|lane| {
+                        i32::try_from(lane.state_base)
+                            .map_err(|_| LlamaError::format("lane state base does not fit in i32"))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                crate::runtime::checkpointed_state_rows(&resume, &bases, per_lane)?
+            }
+        };
         // Two different key counts, and they are not interchangeable.
         //
         // The GRAPH is compiled at a bucketed width so a long generation does
@@ -3983,7 +4856,7 @@ impl LlamaSession {
             .collect::<Result<Vec<_>>>()?;
         let lower_bounds = slot_lower_bounds_per_token(lanes, per_lane)?;
         let on_host = self.config.weigh_on_host;
-        let compiled = self
+        let compiled = self.engine.hybrid_mut()?
             .graphs
             .graph_for_mut(graph_params)
             .ok_or_else(|| LlamaError::format("compiled verify graph was not cached"))?;
@@ -3996,14 +4869,15 @@ impl LlamaSession {
         layout.attention_key_lower_bounds = lower_bounds;
         layout.recurrent_state_rows = state_rows;
         layout.hidden_write_rows = hidden_write_rows;
-        match readout {
+        let ple_history: &[i32] = if lanes.len() == 1 { lanes[0].tokens } else { &[] };
+        crate::qwen4::with_ple_token_history(ple_history, || match readout {
             None => compiled
                 .execute_logits_only_with_layout(LogitsProbeInput::TokenIds(batch), &layout)
                 .map(Forward::Run),
             Some(readout) => compiled
                 .execute_rows_with_layout(LogitsProbeInput::TokenIds(batch), &layout, readout, on_host)
                 .map(Forward::Rows),
-        }
+        })
     }
 
     /// Bucket an absolute arena span into a compiled graph's key count.
@@ -4108,6 +4982,7 @@ fn build_runtime_state(
     attention_arena_rows: usize,
     progress: &mut dyn FnMut(&str, f64),
 ) -> Result<(LoadedGgufWeights, SessionGraphSet)> {
+    let kv = KvIdentity::from_specs(spec, spec_mtp);
     // Weights come from a read-only mmap of the gguf (clean file-backed
     // pages, lazy page-in); the fallback is the owned-arena path.
     let mut extra_bytes = context_extra_bytes;
@@ -4138,13 +5013,13 @@ fn build_runtime_state(
         let shared_runtime = ExecRuntime::new()?;
         progress("load llm cache", 0.145);
         let mut shared_cache =
-            allocate_hybrid_shared_cache_tensors(&mut weights.ctx, &weights.tensor_ids, spec)?;
+            allocate_session_cache(&mut weights.ctx, &weights.tensor_ids, spec)?;
         // The draft head is one more attention layer with its own KV cache,
         // plus the hidden-carry tensor both graphs address by name.
         let mut hidden_carry = None;
         if let Some(mtp) = spec_mtp {
             let mtp_cache =
-                allocate_hybrid_shared_cache_tensors(&mut weights.ctx, &weights.tensor_ids, mtp)?;
+                allocate_session_cache(&mut weights.ctx, &weights.tensor_ids, mtp)?;
             shared_cache.attention.extend(mtp_cache.attention);
             shared_cache.recurrent.extend(mtp_cache.recurrent);
             let carry_spec = mtp.hidden_carry.as_ref().ok_or_else(|| {
@@ -4261,7 +5136,7 @@ fn build_runtime_state(
             compile_done += 1;
             compile_tick(compile_done);
             compiled_by_params.insert(
-                SessionGraphParams::token_generation(session_attention_key_count(spec)?),
+                (kv, SessionGraphParams::token_generation(session_attention_key_count(spec)?)),
                 token_generation,
             );
             Ok::<(), LlamaError>(())
@@ -4271,6 +5146,7 @@ fn build_runtime_state(
                 return Ok((
                     weights,
                     SessionGraphSet {
+                        kv,
                         planned_runtime_scratch,
                         shared_runtime,
                         shared_cache,
@@ -4329,13 +5205,24 @@ fn planned_weight_bytes(file_size: u64, page_size: Option<usize>, tensor_sum: us
 }
 
 fn recurrent_row_count(lanes: u32, draft_max: usize) -> Result<u32> {
-    let rows = if draft_max == 0 {
-        Some(1)
-    } else {
-        draft_max.checked_add(2).and_then(|rows| u32::try_from(rows).ok())
-    };
-    rows.and_then(|rows| lanes.checked_mul(rows))
+    let extra = pooled_checkpoint_extra_rows(draft_max);
+    u32::try_from(extra)
+        .ok()
+        .and_then(|extra| lanes.checked_add(extra))
         .ok_or_else(|| LlamaError::format("recurrent row count is too large"))
+}
+
+/// Default exclusive rollback rows for the standalone solo path: rows
+/// `lanes .. lanes + pooled_checkpoint_extra_rows(draft_max)` (which equals
+/// `1..=draft_max+1` at `lanes == 1` and avoids every other slot's home row
+/// `1..lanes` on multi-slot sessions).
+fn default_solo_checkpoint_rows(lanes: usize, draft_max: usize) -> Vec<usize> {
+    let extra = pooled_checkpoint_extra_rows(draft_max);
+    if extra == 0 {
+        Vec::new()
+    } else {
+        (lanes..lanes + extra).collect()
+    }
 }
 
 fn recurrent_bytes_per_row(template: &HybridCacheTemplate, config: LlamaSessionConfig) -> Result<usize> {
@@ -4391,16 +5278,41 @@ fn plan_from_parts(
     })
 }
 
+/// Only the cache allocation includes the scale word. Projection sizes
+/// and tensor types for ordinary (unscaled) E4M3 weights stay unchanged.
+pub(crate) fn cache_head_width(d: u32, ty: TensorType) -> Result<u32> {
+    if ty != TensorType::F8E4M3 {
+        return Ok(d);
+    }
+    if d == 0 || d % 4 != 0 {
+        return Err(LlamaError::format("FP8 KV requires whole four-byte words per head"));
+    }
+    d.checked_add(4).ok_or_else(|| LlamaError::format("FP8 head size overflow"))
+}
+
+fn allocate_session_cache(
+    ctx: &mut crate::Context,
+    tensor_ids: &BTreeMap<String, crate::TensorId>,
+    spec: &HybridDecodeSpec,
+) -> Result<HybridSharedCacheTensorIds> {
+    let mut storage = std::borrow::Cow::Borrowed(spec);
+    if spec.layers.iter().any(|l| matches!(l, HybridLayerSpec::Attention { decode, .. }
+        if decode.cache.k_type == TensorType::F8E4M3))
+    {
+        for layer in &mut storage.to_mut().layers {
+            let HybridLayerSpec::Attention { decode, .. } = layer else { continue };
+            let b = &mut decode.block;
+            b.k_head_dim = cache_head_width(b.k_head_dim, decode.cache.k_type)?;
+            b.v_head_dim = cache_head_width(b.v_head_dim, decode.cache.v_type)?;
+        }
+    }
+    allocate_hybrid_shared_cache_tensors(ctx, tensor_ids, &storage)
+}
+
 fn attention_cache_bytes_for_specs(
     spec: &HybridDecodeSpec,
     spec_mtp: Option<&HybridDecodeSpec>,
 ) -> Result<usize> {
-    // NOT `attention_cache_bytes_from_spec`: that one REFUSES a spec
-    // containing recurrent layers, because it is the fallback for sizing a
-    // whole cache without a template. Every hybrid model has recurrent
-    // layers, so asking it here returned an error that a caller would
-    // reasonably turn into 0 — and a zero-byte KV report is worse than no
-    // report, because it reads as a fact.
     let mut total = 0usize;
     let mut seen = BTreeSet::new();
     for layer in spec.layers.iter().chain(spec_mtp.into_iter().flat_map(|mtp| &mtp.layers)) {
@@ -4415,11 +5327,13 @@ fn attention_cache_bytes_for_specs(
             .ok_or_else(|| LlamaError::format("attention cache rows overflow"))?;
         for (width, ty) in [
             (
-                u64::from(decode.block.k_head_dim) * u64::from(decode.block.kv_head_count),
+                u64::from(cache_head_width(decode.block.k_head_dim, decode.cache.k_type)?)
+                    * u64::from(decode.block.kv_head_count),
                 decode.cache.k_type,
             ),
             (
-                u64::from(decode.block.v_head_dim) * u64::from(decode.block.kv_head_count),
+                u64::from(cache_head_width(decode.block.v_head_dim, decode.cache.v_type)?)
+                    * u64::from(decode.block.kv_head_count),
                 decode.cache.v_type,
             ),
         ] {
@@ -4462,63 +5376,13 @@ fn mask_bytes_per_token_for_spec(spec: &HybridDecodeSpec, n_tokens: usize) -> Re
     Ok(total)
 }
 
-fn attention_cache_bytes_from_spec(spec: &HybridDecodeSpec) -> Result<usize> {
-    let mut total = 0usize;
-    let mut seen_attention_layers = BTreeSet::new();
-    for layer in &spec.layers {
-        match layer {
-            HybridLayerSpec::Attention { decode, .. } => {
-                if !seen_attention_layers.insert(decode.cache_layer_index) {
-                    continue;
-                }
-                let k_width = u64::from(decode.block.k_head_dim)
-                    .checked_mul(u64::from(decode.block.kv_head_count))
-                    .ok_or_else(|| LlamaError::format("overflow computing attention K width"))?;
-                let v_width = u64::from(decode.block.v_head_dim)
-                    .checked_mul(u64::from(decode.block.kv_head_count))
-                    .ok_or_else(|| LlamaError::format("overflow computing attention V width"))?;
-                let k_elements = k_width
-                    .checked_mul(u64::from(decode.cache.max_context))
-                    .and_then(|v| v.checked_mul(u64::from(decode.cache.max_sequences)))
-                    .ok_or_else(|| {
-                        LlamaError::format("overflow computing attention K cache elements")
-                    })?;
-                let v_elements = v_width
-                    .checked_mul(u64::from(decode.cache.max_context))
-                    .and_then(|v| v.checked_mul(u64::from(decode.cache.max_sequences)))
-                    .ok_or_else(|| {
-                        LlamaError::format("overflow computing attention V cache elements")
-                    })?;
-                let k_bytes = ggml_row_size_for_type(
-                    decode.cache.k_type,
-                    i64::try_from(k_elements).map_err(|_| {
-                        LlamaError::format("attention K elements do not fit in i64")
-                    })?,
-                )
-                .map_err(LlamaError::format)?;
-                let v_bytes = ggml_row_size_for_type(
-                    decode.cache.v_type,
-                    i64::try_from(v_elements).map_err(|_| {
-                        LlamaError::format("attention V elements do not fit in i64")
-                    })?,
-                )
-                .map_err(LlamaError::format)?;
-                total = total
-                    .checked_add(k_bytes)
-                    .and_then(|v| v.checked_add(v_bytes))
-                    .ok_or_else(|| {
-                        LlamaError::format("overflow computing attention cache bytes")
-                    })?;
-            }
-            HybridLayerSpec::Recurrent { .. } => {
-                return Err(LlamaError::unsupported(
-                    "session cache sizing without a hybrid_cache template is not implemented for recurrent layers"
-                        .to_string(),
-                ));
-            }
-        }
+fn attention_cache_bytes_from_spec(spec: &HybridDecodeSpec, mtp: Option<&HybridDecodeSpec>) -> Result<usize> {
+    if spec.layers.iter().chain(mtp.into_iter().flat_map(|m| &m.layers)).any(|layer| matches!(layer, HybridLayerSpec::Recurrent { .. })) {
+        return Err(LlamaError::unsupported(
+            "session cache sizing without a hybrid_cache template is not implemented for recurrent layers",
+        ));
     }
-    Ok(total)
+    attention_cache_bytes_for_specs(spec, mtp)
 }
 
 fn session_attention_key_count(spec: &HybridDecodeSpec) -> Result<usize> {
@@ -4666,6 +5530,18 @@ pub(crate) mod tests {
     };
     use crate::sampler::Distribution;
     use crate::Result;
+
+    #[test]
+    fn nemochonk_min_p_uses_temperature_and_penalized_maximum() -> Result<()> {
+        let logits = [2.0, 0.0, -2.6, -2.7];
+        let spec = super::WeighSpec::new(0.5, 0, 1.0, vec![(0, 5.0)]);
+        let row = super::mistral_weights(&logits, &spec)?;
+        let p = crate::sampler::finish(&row, &spec)?.to_dense(4);
+        assert_eq!(p[0], 0.0);
+        assert_eq!(p[3], 0.0);
+        assert!(p[1] > p[2] && p[2] > 0.0);
+        Ok(())
+    }
 
     struct TempGguf(std::path::PathBuf);
 
@@ -5286,6 +6162,146 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn fp8_cache_layout_and_precision_selection() -> Result<()> {
+        use super::{allocate_session_cache, attention_cache_bytes_for_specs, cache_head_width,
+            shared_cache_ranges, state_row_range, KvCacheType, LlamaSessionConfig};
+        use crate::{Context, InitParams, TensorType};
+        let default = LlamaSessionConfig::default();
+        assert_eq!(default.attention_k_type, TensorType::F16);
+        assert_eq!(default.attention_v_type, TensorType::F16);
+        for arg in ["fp8", "E4M3", "f8_e4m3", "F8E4M3"] {
+            let config = default.with_kv_cache(arg.parse()?);
+            assert_eq!(config.attention_k_type, TensorType::F8E4M3);
+            assert_eq!(config.attention_v_type, TensorType::F8E4M3);
+        }
+        assert!("e5m2".parse::<KvCacheType>().is_err());
+        assert!(cache_head_width(129, TensorType::F8E4M3).is_err());
+        let params = super::SessionGraphParams::token_generation(256);
+        let mut keys = std::collections::BTreeSet::new();
+        let identity = |ty| super::KvIdentity::from_specs(&scratch_fixture(1, 8, 64, 256, ty, false).0, None);
+        for ty in [TensorType::Q8_0, TensorType::F16, TensorType::F32, TensorType::F8E4M3] {
+            assert!(keys.insert((identity(ty), params)));
+        }
+        let fp8 = identity(TensorType::F8E4M3);
+        let q8 = identity(TensorType::Q8_0);
+        let raw = vec![0; 68];
+        let packed = fp8.wrap_prefix(raw.clone());
+        assert_eq!(fp8.prefix_data(&packed)?, raw);
+        assert!(q8.prefix_data(&packed).is_err());
+        assert!(fp8.prefix_data(&raw).is_err());
+        for (ty, head_bytes) in [(TensorType::F16, 256), (TensorType::F8E4M3, 132)] {
+            let (mut spec, _) = scratch_fixture(1, 8, 128, 512, ty, false);
+            spec.layers.remove(0);
+            let mut ctx = Context::new(InitParams { mem_size: 2 << 20, mem_buffer: None, no_alloc: false });
+            let cache = allocate_session_cache(&mut ctx, &Default::default(), &spec)?;
+            let ids = &cache.attention[&1];
+            let row = 4 * head_bytes;
+            let ranges = shared_cache_ranges(&ctx, &cache, None)?;
+            assert_eq!(attention_cache_bytes_for_specs(&spec, None)?, 2 * row * 512);
+            assert_eq!(ranges, vec![(0, row * 512), (row * 512, row * 512)]);
+            for id in [ids.k_cache, ids.v_cache] {
+                let (off, len) = state_row_range(&ctx, id, 0, 7)?;
+                assert_eq!(len, 7 * row);
+                assert_eq!(state_row_range(&ctx, id, 256, 7)?, (off + 256 * row, len));
+                assert!(state_row_range(&ctx, id, 511, 2).is_err());
+                assert!(state_row_range(&ctx, id, usize::MAX, 1).is_err());
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(makepad_llama_cuda_kernels)]
+    #[test]
+    fn fp8_hybrid_prefill_and_shifted_prefix_replay() -> Result<()> {
+        use crate::cuda_exec::CudaExecRuntime;
+        use crate::runtime::{AttentionQueryLayout, BlockSparseAttentionSpec, HybridDecodeBatchLayout,
+            HybridDecodeSpec, HybridLayerSpec, LogitsProbeInput};
+        use crate::{BufferUsage, Context, InitParams, LoadedGgufWeights, TensorType};
+        let (mut spec, weights) = scratch_fixture(1, 8, 128, 512, TensorType::F8E4M3, false);
+        spec.layers.remove(0);
+        let mut ctx = Context::new(InitParams { mem_size: 8 << 20, mem_buffer: None, no_alloc: false });
+        let mut tensor_ids = std::collections::BTreeMap::new();
+        let mut seed = 173u32;
+        for weight in weights {
+            let dims: Vec<_> = weight.dimensions.iter().map(|&x| x as i64).collect();
+            // Small F16 projections keep the fixture on the native CUDA
+            // kernels for both prefill and decode. Norm weights stay F32.
+            let ty = if dims.len() == 1 { TensorType::F32 } else { TensorType::F16 };
+            let id = ctx.new_named_tensor(weight.name.clone(), ty, dims.len(), &dims, BufferUsage::Weights)
+                .map_err(crate::LlamaError::format)?;
+            let data = ctx.tensor_data_mut(id).unwrap();
+            if ty == TensorType::F32 {
+                for bytes in data.chunks_exact_mut(4) { bytes.copy_from_slice(&1.0f32.to_le_bytes()); }
+            } else {
+                for bytes in data.chunks_exact_mut(2) {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let x = makepad_ai_loader::quant::f32_to_f16_rn((seed as i32 as f32) * 2e-11);
+                    bytes.copy_from_slice(&x.to_le_bytes());
+                }
+            }
+            tensor_ids.insert(weight.name, id);
+        }
+        let cache = super::allocate_session_cache(&mut ctx, &tensor_ids, &spec)?;
+        let mut weights = LoadedGgufWeights { ctx, tensor_ids };
+        let runtime = CudaExecRuntime::new()?;
+        let arena = runtime.create_context_arena(&weights.ctx)?;
+        let run = |weights: &mut LoadedGgufWeights, spec: &HybridDecodeSpec, start: usize, n: usize, base: usize, slot: usize| -> Result<Vec<f32>> {
+            let mut graph = runtime.compile_hybrid_decode(
+                weights, spec, &cache, &arena, n, 1, base, slot + 256 - base, 1,
+            )?;
+            let positions = (start as i32..(start + n) as i32).collect::<Vec<_>>();
+            let mut layout = HybridDecodeBatchLayout::from_contiguous_positions_and_outputs(
+                &positions, start + n, &[n as i32 - 1],
+            )?;
+            layout.recurrent_state_rows.clear();
+            layout.attention_key_base = base;
+            if slot != base { layout.attention_key_lower_bounds = vec![slot as i32; n]; }
+            for row in &mut layout.attention_write_indices { *row += slot as i32; }
+            let data = (0..n * 64).map(|i| ((i * 19 + start) % 97) as f32 / 97.0).collect::<Vec<_>>();
+            let mut step = || graph.execute_logits_only_with_layout(
+                LogitsProbeInput::EmbeddingsF32 { data: &data, n_tokens: n }, &layout,
+            ).map(|run| run.logits);
+            let logits = step()?;
+            assert!(logits.iter().all(|x| x.is_finite()) && logits.iter().any(|&x| x != 0.0));
+            assert_eq!(logits, step()?);
+            assert_eq!(logits, step()?);
+            Ok(logits)
+        };
+        // D=128 and >=20 queries goes through the expanded attention builder.
+        let prefix = run(&mut weights, &spec, 0, 23, 0, 0)?;
+        let next = run(&mut weights, &spec, 23, 1, 0, 0)?;
+        let ids = &cache.attention[&1];
+        for id in [ids.k_cache, ids.v_cache] {
+            let (src, len) = super::state_row_range(&weights.ctx, id, 0, 23)?;
+            let (dst, _) = super::state_row_range(&weights.ctx, id, 256, 23)?;
+            let bytes = runtime.read_arena_bytes(&arena, src, len)?;
+            assert!(bytes.chunks_exact(132).all(|head| f32::from_le_bytes(head[..4].try_into().unwrap()) > 0.0));
+            runtime.write_arena_bytes(&arena, dst, &bytes)?;
+            runtime.clear_arena_ranges(&arena, &[(src, len)])?;
+            assert_eq!(runtime.read_arena_bytes(&arena, src, len)?, vec![0; len]);
+        }
+        assert_eq!(next, run(&mut weights, &spec, 23, 1, 256, 256)?);
+        assert_ne!(next, run(&mut weights, &spec, 23, 1, 0, 0)?);
+        assert_eq!(prefix, run(&mut weights, &spec, 0, 23, 256, 256)?);
+        // QSA on the same slot must agree for a local graph window and a
+        // unified graph with a nonzero lower bound. Keep slot zero occupied.
+        let HybridLayerSpec::Attention { decode, .. } = &mut spec.layers[0] else { unreachable!() };
+        decode.block.q_layout = AttentionQueryLayout::BlockSparse {
+            gate_activation: None,
+            sparse: BlockSparseAttentionSpec {
+                block_size: 16, top_blocks: 2, sink_blocks: 1, local_window: 16,
+                dense_threshold: 0, indexer_q_proj_name: None, indexer_k_proj_name: None,
+                indexer_head_dim: 0,
+            },
+        };
+        run(&mut weights, &spec, 0, 23, 0, 0)?;
+        let local = run(&mut weights, &spec, 23, 1, 256, 256)?;
+        assert_eq!(local, run(&mut weights, &spec, 23, 1, 0, 256)?);
+        assert!(local.iter().zip(next).all(|(a, b)| (a - b).abs() < 1e-5));
+        Ok(())
+    }
+
+    #[test]
     fn attention_cache_bytes_includes_mtp_layer_without_double_counting() -> Result<()> {
         use super::attention_cache_bytes_for_specs;
 
@@ -5354,7 +6370,11 @@ pub(crate) mod tests {
                 )
             };
             let expected = plan(4096, Some(&mtp), 0)?;
-            assert_eq!(expected.state, (6 * recurrent_row + (2048 + 2) * 128 * 4) * lanes as usize);
+            let pooled_rows = lanes as usize + crate::slots::pooled_checkpoint_extra_rows(4);
+            assert_eq!(
+                expected.state,
+                pooled_rows * recurrent_row + (2048 + 2) * 128 * 4 * lanes as usize
+            );
             assert_eq!(expected.attention_kv_per_token, 2 * 2176);
             assert_eq!(expected.lanes, lanes);
             assert_eq!(expected.model_max_context, native_context);
@@ -5363,7 +6383,8 @@ pub(crate) mod tests {
                 let planned = plan(window, Some(&mtp), 0)?;
                 assert_eq!(planned, expected, "requested context changed the plan");
                 let ring = mtp_carry_ring(512, 4, window as usize);
-                let loaded_state = (6 * recurrent_row + (ring + 2) * 128 * 4) * lanes as usize;
+                let loaded_state =
+                    pooled_rows * recurrent_row + (ring + 2) * 128 * 4 * lanes as usize;
                 let loaded_mask = prompt_batch_capacity(512, window as usize) * 2;
                 if window == 256 {
                     assert!(planned.state >= loaded_state);
@@ -5923,6 +6944,107 @@ pub(crate) mod tests {
         }
         // A tiny context cannot force a ring smaller than one verify batch.
         assert!(mtp_carry_ring(1, 4, 4) >= 6);
+    }
+
+    #[test]
+    fn pooled_recurrent_row_count_eliminates_static_bloat_at_sixteen_slots() -> Result<()> {
+        use super::{
+            default_solo_checkpoint_rows, plan_from_parts, recurrent_bytes_per_row,
+            recurrent_row_count, HybridCacheTemplate, LlamaSessionConfig, GRAPH_KEY_BUCKET,
+        };
+        use crate::runtime::HybridHiddenCarrySpec;
+        use crate::slots::SOLO_DRAFT_MAX;
+        use crate::TensorType;
+
+        // 16 slots + 4 pooled rollback rows = 20 rows (4x smaller than 16 * 5 = 80).
+        assert_eq!(recurrent_row_count(16, SOLO_DRAFT_MAX)?, 20);
+        assert_eq!(recurrent_row_count(16, 0)?, 16);
+        assert_eq!(recurrent_row_count(1, SOLO_DRAFT_MAX)?, 5);
+        assert_eq!(default_solo_checkpoint_rows(16, SOLO_DRAFT_MAX), vec![16, 17, 18, 19]);
+        assert_eq!(default_solo_checkpoint_rows(1, SOLO_DRAFT_MAX), vec![1, 2, 3, 4]);
+        assert!(default_solo_checkpoint_rows(16, 0).is_empty());
+
+        let main = attention_memory_spec(&[3], 256, GRAPH_KEY_BUCKET as u32);
+        let mut mtp = attention_memory_spec(&[4], 256, GRAPH_KEY_BUCKET as u32);
+        mtp.hidden_carry = Some(HybridHiddenCarrySpec {
+            tensor_name: "carry".into(),
+            hidden_size: 128,
+        });
+        let template = HybridCacheTemplate {
+            attention_layers: vec![3, 4],
+            recurrent_layers: (0..30).collect(),
+            attention_k_width: 1024,
+            attention_v_width: 1024,
+            recurrent_r_width: 32,
+            recurrent_s_width: 64,
+        };
+        let config = LlamaSessionConfig {
+            prefill_batch_size: 512,
+            spec_draft_max: SOLO_DRAFT_MAX,
+            max_sequences: 16,
+            recurrent_r_type: TensorType::F16,
+            recurrent_s_type: TensorType::F32,
+            ..Default::default()
+        };
+        let per_row = recurrent_bytes_per_row(&template, config)?;
+        let planned = plan_from_parts(
+            config,
+            65_536,
+            8192,
+            per_row,
+            &main,
+            Some(&mtp),
+            0,
+            super::ExecBackendKind::Cuda,
+            &[],
+        )?;
+        let carry_bytes = (2048 + 2) * 128 * 4 * 16;
+        assert_eq!(planned.state, 20 * per_row + carry_bytes);
+        assert!(
+            planned.state < 80 * per_row + carry_bytes,
+            "pooled 16-slot recurrent state must stay far below static 80-row allocation"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn shared_prefix_snapshot_accounts_zero_copy_and_materialised_modes() -> Result<()> {
+        use std::collections::BTreeMap;
+        use crate::slots::SharedPrefixSnapshot;
+
+        let mut recurrent = BTreeMap::new();
+        recurrent.insert(0u32, (vec![0u8; 32], vec![0u8; 128]));
+        let zero_copy = SharedPrefixSnapshot::new(
+            "sys-v1",
+            vec![1, 2, 3, 4],
+            4,
+            0,
+            Some(0),
+            recurrent.clone(),
+            None,
+            None,
+        )?;
+        assert!(zero_copy.is_zero_copy_kv());
+        assert_eq!(zero_copy.attention_kv_bytes(), 0);
+        assert_eq!(zero_copy.recurrent_bytes(), 160);
+
+        let mut attn = BTreeMap::new();
+        attn.insert(3u32, (vec![0u8; 512], vec![0u8; 512]));
+        let materialised = SharedPrefixSnapshot::new(
+            "sys-v1-copy",
+            vec![1, 2, 3, 4],
+            4,
+            0,
+            Some(0),
+            recurrent,
+            Some(attn),
+            None,
+        )?;
+        assert!(!materialised.is_zero_copy_kv());
+        assert_eq!(materialised.attention_kv_bytes(), 1024);
+        assert_eq!(materialised.recurrent_bytes(), 160);
+        assert_eq!(materialised.to_cache_entry().kv_len, 4);
+        Ok(())
     }
 }
 

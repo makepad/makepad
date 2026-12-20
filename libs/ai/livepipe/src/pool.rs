@@ -93,7 +93,7 @@ pub fn nodes_from_snapshots(snapshots: Vec<(BoxSnapshot, u32)>, roles: &FleetRol
             let model = snapshot.models.iter().find(|m| m.id == id)?;
             if !model.available || !matches!(model.state.as_str(), MODEL_STATE_READY | MODEL_STATE_LOADED)
                 || fleet::is_synthetic_backend(&model.backend) || model.backend.ends_with("-oracle")
-                || model.backend == "claude-cli" || !roles.allows(&snapshot.base_url, &model.domain)
+                || makepad_ai_hub::chat_wire::is_fleet_cli(&model.backend) || !roles.allows(&snapshot.base_url, &model.domain)
                 || !fleet::vram_admission_for_model(&snapshot, model).is_hardware_compatible()
             {
                 return None;
@@ -252,7 +252,7 @@ mod tests {
         assert_eq!((&nodes[0].base_url, nodes[0].latency_ms), (&local.base_url, 3));
         assert_eq!((nodes[0].diffusion_state, nodes[0].matte_state), (None, Some(ModelState::Loaded)));
         assert_eq!(nodes_from_snapshots(vec![(lan, 0)], &roles)[0].matte_state, None);
-        for backend in ["testpattern", "matte-oracle", "claude-cli"] {
+        for backend in ["testpattern", "matte-oracle", "claude-cli", "codex-cli"] {
             local.models[1].backend = backend.into();
             assert!(nodes_from_snapshots(vec![(local.clone(), 0)], &FleetRoles::default()).is_empty(),
                 "neither an absent model nor {backend} offers a GPU");

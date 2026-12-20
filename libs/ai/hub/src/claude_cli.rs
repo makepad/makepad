@@ -140,7 +140,7 @@ const EXPIRY_MARGIN_MS: u64 = 60_000;
 /// The macOS sandbox profile (see the file for what it allows).
 pub const SANDBOX_PROFILE: &str = include_str!("claude_cli.sb");
 
-const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
+pub(crate) const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
 
 /// Put in front of the app's own system prompt.
 const HUB_PREAMBLE: &str = "You are a text-only chat model answering a remote application. You have \
@@ -296,7 +296,7 @@ pub fn model_spec() -> ModelSpec {
 
 /// The domain a spec is advertised under (`/health` capabilities, `/models`).
 pub fn advertised_domain(spec: &ModelSpec) -> &'static str {
-    if spec.backend == BACKEND { "chat" } else { spec.domain.as_str() }
+    spec.advertised_domain()
 }
 
 /// The serving rules, checked again by `start_service` for every hub whose
@@ -503,11 +503,11 @@ pub fn stdin_message(blocks: &[Block]) -> String {
 
 /// A fresh private (0700) turn directory, canonical, holding `work` (cwd),
 /// `home` (HOME), `home/.claude` (CLAUDE_CONFIG_DIR) and `tmp` (TMPDIR).
-fn make_turn_dir() -> Result<PathBuf, String> {
+pub(crate) fn make_turn_dir(backend: &str) -> Result<PathBuf, String> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let parent = std::env::temp_dir().join("makepad-claude-cli");
+    let parent = std::env::temp_dir().join(format!("makepad-{backend}"));
     std::fs::create_dir_all(&parent).map_err(|e| format!("turn dir: {e}"))?;
     #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
     let mut random = [0u8; 8];
@@ -756,7 +756,7 @@ fn run_attempt(
 ) -> Result<String, Attempt> {
     cancel.check()?;
     let token = (config.login)().map_err(AssetAiError::Unavailable)?;
-    let dir = make_turn_dir().map_err(AssetAiError::Io)?;
+    let dir = make_turn_dir(BACKEND).map_err(AssetAiError::Io)?;
     let work = dir.join("work");
     let spec = turn_command(config, prompt.model, &dir, system, &token);
     progress("claude: starting", 0.02);
@@ -1011,7 +1011,7 @@ fn sandbox_read_probe(config: &ClaudeCliConfig, model: &str, outside: &Path, sec
         return Ok("skipped (no sandbox in this config)".to_string());
     }
     let token = (config.login)()?;
-    let dir = make_turn_dir()?;
+    let dir = make_turn_dir(BACKEND)?;
     let mut spec = turn_command(config, model, &dir, "", &token);
     let at = spec.args.iter().position(|a| a == "--system-prompt").ok_or("no --system-prompt in the turn command")?;
     spec.args[at] = "--system-prompt-file".into();

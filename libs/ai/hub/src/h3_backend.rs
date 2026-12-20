@@ -596,7 +596,7 @@ impl ContentBackend for H3Backend {
             }
         };
 
-        cancel.check()?;
+        cancel.yield_if_preempted()?;
         progress("starting", 0.0);
         let mut clip = match &mut self.gen {
             Gen::Stub(gen) => gen(&job, progress, cancel)?,
@@ -731,7 +731,7 @@ fn expand_frames(
     let pairs = clip.num_frames.saturating_sub(1);
     let mut frames = Vec::with_capacity(clip.num_frames * factor as usize * frame_bytes);
     for index in 0..pairs {
-        cancel.check()?;
+        cancel.yield_if_preempted()?;
         let first = &clip.frames_rgb8[index * frame_bytes..(index + 1) * frame_bytes];
         let second = &clip.frames_rgb8[(index + 1) * frame_bytes..(index + 2) * frame_bytes];
         frames.extend_from_slice(first);
@@ -793,10 +793,10 @@ fn interpolate_clip(
             path.display()
         )));
     }
-    cancel.check()?;
+    cancel.yield_if_preempted()?;
     progress("interpolate load", INTERPOLATE_BASE);
     let weights = RifeWeights::load(path).map_err(rife_err)?;
-    let is_cancelled = || cancel.is_cancelled();
+    let is_cancelled = || cancel.yield_if_preempted().is_err();
     let rife = Rife::prepare_controlled(&weights, Default::default(), Some(&is_cancelled), None)
         .map_err(rife_err)?;
     let timesteps = interpolation_timesteps(factor);
@@ -1124,7 +1124,7 @@ mod h3_gen {
                     progress(&stage, frac);
                 }
             };
-            let cancelled = || cancel.is_cancelled();
+            let cancelled = || cancel.yield_if_preempted().is_err();
             self.runtime.mark_touched();
             let result = {
                 let mut ctrl = H3RunControl {

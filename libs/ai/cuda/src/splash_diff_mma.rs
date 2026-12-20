@@ -17,8 +17,13 @@ pub const DIFF_MMA_SOURCES: &[(&str, &str)] = &[
     ("kernels/splash/diff_conv3x3_mma.splash", include_str!("../kernels/splash/diff_conv3x3_mma.splash")),
 ];
 
+pub const FP8_FA2_SOURCES: &[(&str, &str)] = &[
+    ("kernels/splash/diff_fa2_fp8.splash", include_str!("../kernels/splash/diff_fa2_fp8.splash")),
+];
+
 thread_local! {
     static COMPILER: RefCell<Option<Library>> = const { RefCell::new(None) };
+    static FP8_COMPILER: RefCell<Option<Library>> = const { RefCell::new(None) };
 }
 
 type Constants = &'static [(&'static str, u32)];
@@ -66,9 +71,14 @@ impl DeviceCache {
         if capturing {
             return Err(format!("CUDA 900 {name}: missing PTX module during CUDA graph capture; preload the kernel before capture"));
         }
-        let compiled = COMPILER.with_borrow_mut(|compiler| {
+        let (library, sources) = if name.starts_with("fa2_fp8_") {
+            (&FP8_COMPILER, FP8_FA2_SOURCES)
+        } else {
+            (&COMPILER, DIFF_MMA_SOURCES)
+        };
+        let compiled = library.with_borrow_mut(|compiler| {
             if compiler.is_none() {
-                *compiler = Some(Library::new(DIFF_MMA_SOURCES)?);
+                *compiler = Some(Library::new(sources)?);
             }
             compiler.as_mut().unwrap().compile_constants(name, self.device.arch, constants)
         })?;
@@ -125,6 +135,142 @@ pub fn mma_available() -> cudaError_t {
         0 => 801,
         error => error,
     }
+}
+
+// ---- E4M3 flash attention ---------------------------------------------------------
+
+/// Opt in at startup to native FP8 prefill on the scaled E4M3 KV cache.
+/// The explicit F16-to-FP8 API below is independent of this preference.
+pub fn fp8_fa2_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("MAKEPAD_CUDA_FP8_FA2").as_deref() == Ok("1"))
+}
+
+const FP8_NAMES: [&str; 2] = ["fa2_fp8_d64", "fa2_fp8_d128"];
+const FP8_PREFILL: Constants = &[("q_f32", 1)];
+
+/// Preload the packer and both diffusion FA2 widths before graph capture.
+pub fn preload_fp8_fa2(ordinal: i32) -> Result<(), String> {
+    let cache = device(ordinal)?;
+    if !cache.device.arch.supports_fp8_mma() {
+        return Err("CUDA 801 (FP8 FA2 needs sm_89 or later)".into());
+    }
+    cache.module("fa2_fp8_pack", &[], std::ptr::null_mut())?;
+    for name in FP8_NAMES {
+        cache.module(name, &[], std::ptr::null_mut())?;
+    }
+    Ok(())
+}
+
+pub(crate) fn preload_fp8_prefill(ordinal: i32) -> Result<(), String> {
+    let cache = device(ordinal)?;
+    if cache.device.arch.supports_fp8_mma() {
+        for name in FP8_NAMES {
+            cache.module(name, FP8_PREFILL, std::ptr::null_mut())?;
+        }
+    }
+    Ok(())
+}
+
+/// Two packed planes, each with a four-byte scale per token and KV head.
+pub fn fa2_fp8_workspace_bytes(kv_len: u32, kv_heads: u32, d: u32) -> Option<usize> {
+    if !(1..=i32::MAX as u32).contains(&kv_len) || !(1..=65535).contains(&kv_heads) || !matches!(d, 64 | 128) {
+        return None;
+    }
+    (kv_len as usize).checked_mul(kv_heads as usize)?.checked_mul(2 * (d as usize + 4))
+}
+
+/// Strides in 32-bit words, except the mask stride in mask elements.
+pub(crate) struct Fp8Fa2 {
+    pub q: u64,
+    pub k: u64,
+    pub v: u64,
+    pub mask: u64,
+    pub out: u64,
+    pub q_stride: [u64; 2],
+    pub kv_stride: [u64; 2],
+    pub mask_stride: u64,
+    pub mask_bytes: u32,
+    pub seq: u32,
+    pub kc: u32,
+    pub heads: u32,
+    pub gqa: u32,
+    pub d: u32,
+    pub scale: f32,
+    pub causal: bool,
+}
+
+impl Fp8Fa2 {
+    fn run(&self, cache: &DeviceCache, constants: Constants, stream: cudaStream_t) -> Result<(), String> {
+        let name = FP8_NAMES[usize::from(self.d == 128)];
+        let mask = if self.mask == 0 { self.q } else { self.mask };
+        Launch {
+            buffers: &[("q16", self.q), ("q32", self.q), ("k", self.k), ("v", self.v),
+                ("mask16", mask), ("mask32", mask), ("dst", self.out)],
+            u32s: &[("seq", self.seq), ("kc", self.kc), ("heads", self.heads), ("gqa", self.gqa),
+                ("causal", u32::from(self.causal)), ("mask_bytes", self.mask_bytes)],
+            u64s: &[("q1", self.q_stride[0]), ("q2", self.q_stride[1]),
+                ("k1", self.kv_stride[0]), ("v1", self.kv_stride[1]), ("m1", self.mask_stride)],
+            f32s: &[("scale", self.scale)],
+        }.run(cache, name, constants, [self.seq.div_ceil(self.d), self.heads, 1], stream)
+    }
+
+    /// None selects the existing cache reader on devices without FP8 MMA.
+    ///
+    /// # Safety
+    /// Validated F32 query, packed K/V, mask and output must outlive the stream work.
+    pub(crate) unsafe fn prefill(&self, stream: cudaStream_t) -> Option<cudaError_t> {
+        let cache = match current() {
+            Ok(cache) => cache,
+            Err(error) => return Some(status(Err(error))),
+        };
+        cache.device.arch.supports_fp8_mma().then(|| status(self.run(&cache, FP8_PREFILL, stream)))
+    }
+}
+
+/// Opt-in SM89+ FA2. Token-major F16 Q/K/V, F32 output, D=64/128. Head h
+/// uses KV head h / (heads / kv_heads). The optional F32 [q_len, kv_len]
+/// additive mask uses -inf to exclude keys. Causal also excludes key > query.
+/// Each token/head of Q, K and V independently uses max(abs(x))/448 (one
+/// for all zeros). Both E4M3 products accumulate in F32, as does softmax.
+///
+/// # Safety
+/// All non-null pointers are 4-byte aligned device buffers for the specified
+/// shapes, live until stream completion. Output and workspace are exclusive.
+/// Workspace must cover [`fa2_fp8_workspace_bytes`]. Preload with
+/// [`preload_fp8_fa2`] before capturing the two launches in a graph.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn flash_attention2_fp8_f32(q: *const u16, k: *const u16, v: *const u16, mask: *const f32,
+    out: *mut f32, workspace: *mut u8, workspace_bytes: usize, q_len: u32, kv_len: u32, heads: u32,
+    kv_heads: u32, d: u32, scale: f32, causal: bool, stream: cudaStream_t) -> cudaError_t {
+    let Some(bytes) = fa2_fp8_workspace_bytes(kv_len, kv_heads, d) else { return 1 };
+    if !(1..=65535).contains(&heads) || heads % kv_heads != 0 || q_len > i32::MAX as u32
+        || !scale.is_finite() || workspace_bytes < bytes || mask as usize % 4 != 0
+        || !aligned(&[q as u64, k as u64, v as u64, out as u64, workspace as u64], 4)
+    {
+        return 1;
+    }
+    if q_len == 0 { return 0; }
+    status((|| {
+        let cache = current()?;
+        if !cache.device.arch.supports_fp8_mma() {
+            return Err("CUDA 801 (FP8 FA2 needs sm_89 or later)".into());
+        }
+        let packed = workspace as u64;
+        Launch {
+            buffers: &[("k16", k as u64), ("v16", v as u64), ("packed", packed)],
+            u32s: &[("words", d / 4), ("heads", kv_heads), ("rows", kv_len)],
+            u64s: &[],
+            f32s: &[],
+        }.run(&cache, "fa2_fp8_pack", &[], [kv_len.div_ceil(8), kv_heads, 1], stream)?;
+        Fp8Fa2 {
+            q: q as u64, k: packed, v: packed + (bytes / 2) as u64, mask: mask as u64, out: out as u64,
+            q_stride: [u64::from(heads * d / 2), u64::from(d / 2)],
+            kv_stride: [u64::from(kv_heads * (1 + d / 4)); 2],
+            mask_stride: u64::from(kv_len), mask_bytes: if mask.is_null() { 0 } else { 4 },
+            seq: q_len, kc: kv_len, heads, gqa: heads / kv_heads, d, scale, causal,
+        }.run(&cache, &[], stream)
+    })())
 }
 
 // ---- flash attention, head_dim 128 -------------------------------------------------

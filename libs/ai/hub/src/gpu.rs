@@ -22,7 +22,6 @@ pub struct GpuInfo {
     pub compute_cap: Option<f64>,
 }
 
-#[cfg(any(target_os = "macos", test))]
 pub(crate) fn unified_free_mb(metal_free_mb: Option<u64>, ram_available_mb: Option<u64>) -> Option<u64> {
     match (metal_free_mb, ram_available_mb) {
         (Some(metal), Some(ram)) => Some(metal.min(ram)),
@@ -30,13 +29,26 @@ pub(crate) fn unified_free_mb(metal_free_mb: Option<u64>, ram_available_mb: Opti
     }
 }
 
+pub(crate) fn unified_total_mb(device_total_mb: Option<u64>, ram_total_mb: Option<u64>) -> Option<u64> {
+    device_total_mb
+        .filter(|&mb| mb > 0)
+        .or_else(|| ram_total_mb.filter(|&mb| mb > 0))
+}
+
 #[cfg(all(target_os = "macos", feature = "ai-common"))]
 pub fn query_gpu() -> GpuInfo {
     let metal = makepad_ai_common::backend::gpu_memory_info().ok();
+    let ram = crate::ram::query_ram();
     GpuInfo {
         name: makepad_ai_common::backend::device_name(),
-        vram_free_mb: unified_free_mb(metal.map(|(free, _)| free as u64 >> 20), crate::ram::query_ram().map(|r| r.free_mb)),
-        vram_total_mb: metal.map(|(_, total)| total as u64 >> 20),
+        vram_free_mb: unified_free_mb(
+            metal.map(|(free, _)| free as u64 >> 20),
+            ram.map(|r| r.free_mb),
+        ),
+        vram_total_mb: unified_total_mb(
+            metal.map(|(_, total)| total as u64 >> 20),
+            ram.map(|r| r.total_mb),
+        ),
         compute_cap: None,
         unified: true,
     }
@@ -68,12 +80,97 @@ pub fn query_gpu() -> GpuInfo {
             0,
         )
     };
+    let ram = crate::ram::query_ram();
     GpuInfo {
-        vram_free_mb: unified_free_mb(None, crate::ram::query_ram().map(|r| r.free_mb)),
-        vram_total_mb: (rc == 0 && len == size_of::<u64>()).then_some(bytes / (1 << 20)),
+        vram_free_mb: unified_free_mb(None, ram.map(|r| r.free_mb)),
+        vram_total_mb: unified_total_mb(
+            (rc == 0 && len == size_of::<u64>()).then_some(bytes / (1 << 20)),
+            ram.map(|r| r.total_mb),
+        ),
         unified: true,
         ..Default::default()
     }
+}
+
+/// Fallback GPU facts when `nvidia-smi` is absent or unavailable (MakepadOS
+/// bare-metal GPU drivers, driver-only CUDA environments, or unified-memory
+/// hosts). Existing non-empty fields from `nvidia-smi` are preserved.
+#[cfg(any(not(target_os = "macos"), test))]
+pub(crate) fn merge_fallback_gpu_info(
+    mut info: GpuInfo,
+    driver_mem_mb: Option<(u64, u64)>,
+    driver_name: Option<String>,
+    lookup_env: impl Fn(&str) -> Option<String>,
+    ram: Option<crate::ram::RamFacts>,
+) -> GpuInfo {
+    if let Some((free_mb, total_mb)) = driver_mem_mb {
+        if info.vram_total_mb.is_none() && total_mb > 0 {
+            info.vram_total_mb = Some(total_mb);
+        }
+        if info.vram_free_mb.is_none() && total_mb > 0 {
+            info.vram_free_mb = Some(free_mb.min(total_mb));
+        }
+    }
+    if info.name.is_none() {
+        info.name = driver_name.filter(|s| !s.trim().is_empty());
+    }
+    let env_trimmed = |key: &str| {
+        lookup_env(key)
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    };
+    if info.name.is_none() {
+        info.name = env_trimmed("MAKEPAD_GPU_NAME");
+    }
+    if info.vram_total_mb.is_none() {
+        info.vram_total_mb = env_trimmed("MAKEPAD_GPU_VRAM_TOTAL_MB")
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|&mb| mb > 0);
+    }
+    if info.vram_free_mb.is_none() {
+        info.vram_free_mb = env_trimmed("MAKEPAD_GPU_VRAM_FREE_MB")
+            .and_then(|v| v.parse::<u64>().ok());
+    }
+    if info.compute_cap.is_none() {
+        info.compute_cap = env_trimmed("MAKEPAD_GPU_COMPUTE_CAP")
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0);
+    }
+    if let Some(flag) = env_trimmed("MAKEPAD_GPU_UNIFIED") {
+        if matches!(flag.to_ascii_lowercase().as_str(), "1" | "true" | "yes") {
+            info.unified = true;
+        }
+    }
+    if info.unified {
+        info.vram_total_mb = unified_total_mb(info.vram_total_mb, ram.map(|r| r.total_mb));
+        info.vram_free_mb = unified_free_mb(info.vram_free_mb, ram.map(|r| r.free_mb));
+    }
+    info
+}
+
+#[cfg(not(target_os = "macos"))]
+fn native_driver_gpu_probe() -> (Option<(u64, u64)>, Option<String>) {
+    #[cfg(feature = "cuda")]
+    let cuda_mem = makepad_ai_cuda::is_available()
+        .then(|| makepad_ai_cuda::mem_get_info().ok())
+        .flatten()
+        .map(|(free, total)| (free as u64 >> 20, total as u64 >> 20));
+    #[cfg(not(feature = "cuda"))]
+    let cuda_mem: Option<(u64, u64)> = None;
+
+    #[cfg(feature = "ai-common")]
+    let (common_mem, name) = (
+        cuda_mem.or_else(|| {
+            makepad_ai_common::backend::gpu_memory_info()
+                .ok()
+                .map(|(free, total)| (free as u64 >> 20, total as u64 >> 20))
+        }),
+        makepad_ai_common::backend::device_name(),
+    );
+    #[cfg(not(feature = "ai-common"))]
+    let (common_mem, name) = (cuda_mem, None);
+
+    (common_mem, name)
 }
 
 /// The process's one nvidia-smi probe: whether the tool is there, and the wait after a failure.
@@ -82,12 +179,27 @@ static PROBE: nvidia::Probe = nvidia::Probe::new();
 
 #[cfg(not(target_os = "macos"))]
 pub fn query_gpu() -> GpuInfo {
-    PROBE.query_with(Instant::now, || {
+    let info = PROBE.query_with(Instant::now, || {
         crate::child_process::output(std::process::Command::new("nvidia-smi").args([
             "--query-gpu=name,memory.free,memory.total,compute_cap",
             "--format=csv,noheader,nounits",
         ]))
-    })
+    });
+    if info.vram_total_mb.is_some() && info.vram_free_mb.is_some() {
+        return info;
+    }
+    let (driver_mem_mb, driver_name) = if info.vram_total_mb.is_none() {
+        native_driver_gpu_probe()
+    } else {
+        (None, None)
+    };
+    merge_fallback_gpu_info(
+        info,
+        driver_mem_mb,
+        driver_name,
+        |key| std::env::var(key).ok(),
+        crate::ram::query_ram(),
+    )
 }
 
 /// Whether nvidia-smi may be asked now ([`nvidia::Probe::usable`]); never on macOS, which has none.
@@ -355,6 +467,81 @@ mod tests {
         ] {
             assert_eq!(unified_free_mb(metal, ram), free);
         }
+    }
+
+    #[test]
+    fn unified_total_and_non_nvidia_smi_fallback_supply_vram_for_metal_and_makepados() {
+        use super::{merge_fallback_gpu_info, unified_total_mb, GpuInfo};
+        use crate::ram::RamFacts;
+
+        // Metal unified total falls back to physical RAM when Metal query fails or returns 0.
+        assert_eq!(unified_total_mb(Some(196_608), Some(262_144)), Some(196_608));
+        assert_eq!(unified_total_mb(None, Some(262_144)), Some(262_144));
+        assert_eq!(unified_total_mb(Some(0), Some(262_144)), Some(262_144));
+        assert_eq!(unified_total_mb(None, None), None);
+
+        // MakepadOS / driver-only GPU without nvidia-smi gets VRAM from native driver probe.
+        let driver = merge_fallback_gpu_info(
+            GpuInfo::default(),
+            Some((94_000, 98_304)),
+            Some("Bare-Metal 96 GB GPU".into()),
+            |_| None,
+            None,
+        );
+        assert!(!driver.unified);
+        assert_eq!(driver.name.as_deref(), Some("Bare-Metal 96 GB GPU"));
+        assert_eq!(driver.vram_free_mb, Some(94_000));
+        assert_eq!(driver.vram_total_mb, Some(98_304));
+
+        // Platform telemetry env fallback fills missing fields without clobbering existing facts.
+        let env_gpu = merge_fallback_gpu_info(
+            GpuInfo::default(),
+            None,
+            None,
+            |k| match k {
+                "MAKEPAD_GPU_NAME" => Some("MakepadOS GPU".into()),
+                "MAKEPAD_GPU_VRAM_TOTAL_MB" => Some("98304".into()),
+                "MAKEPAD_GPU_VRAM_FREE_MB" => Some("96000".into()),
+                "MAKEPAD_GPU_COMPUTE_CAP" => Some("12.0".into()),
+                _ => None,
+            },
+            None,
+        );
+        assert_eq!(env_gpu.name.as_deref(), Some("MakepadOS GPU"));
+        assert_eq!(env_gpu.vram_total_mb, Some(98_304));
+        assert_eq!(env_gpu.vram_free_mb, Some(96_000));
+        assert_eq!(env_gpu.compute_cap, Some(12.0));
+        assert!(!env_gpu.unified);
+
+        // Unified APU fallback pulls total/free from host RAM when unified flag is set.
+        let unified = merge_fallback_gpu_info(
+            GpuInfo::default(),
+            None,
+            None,
+            |k| (k == "MAKEPAD_GPU_UNIFIED").then(|| "true".into()),
+            Some(RamFacts { free_mb: 200_000, total_mb: 262_144 }),
+        );
+        assert!(unified.unified);
+        assert_eq!(unified.vram_total_mb, Some(262_144));
+        assert_eq!(unified.vram_free_mb, Some(200_000));
+
+        // Existing nvidia-smi readings are never overwritten by fallback values.
+        let preserved = merge_fallback_gpu_info(
+            GpuInfo {
+                name: Some("Discrete 24 GB GPU".into()),
+                vram_free_mb: Some(22_000),
+                vram_total_mb: Some(24_564),
+                unified: false,
+                compute_cap: Some(8.9),
+            },
+            Some((90_000, 96_000)),
+            Some("Other".into()),
+            |k| (k == "MAKEPAD_GPU_VRAM_TOTAL_MB").then(|| "98304".into()),
+            None,
+        );
+        assert_eq!(preserved.name.as_deref(), Some("Discrete 24 GB GPU"));
+        assert_eq!(preserved.vram_total_mb, Some(24_564));
+        assert_eq!(preserved.vram_free_mb, Some(22_000));
     }
 
     #[cfg(any(unix, windows))]

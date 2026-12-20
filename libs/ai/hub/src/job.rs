@@ -114,13 +114,26 @@ pub fn probe_node(base_url: &str) -> Result<fleet::BoxSnapshot, AssetAiError> {
 /// nodes in `excluded`. A node whose models do not answer is still listed,
 /// with no models.
 pub fn fleet_snapshots(excluded: &[String]) -> Vec<fleet::BoxSnapshot> {
-    discovery::start_listener().nodes().into_iter()
-        .filter(|node| !excluded.iter().any(|url| url == &node.base_url))
-        .map(|node| probe_node(&node.base_url).unwrap_or_else(|_| {
+    let discovery = discovery::start_listener();
+    discovery.nodes().into_iter()
+        .filter_map(|node| {
+            let mut urls = discovery.node_urls(node.node_id);
+            if urls.is_empty() {
+                urls.push(node.base_url.clone());
+            }
+            if urls.iter().any(|url| excluded.iter().any(|ex| ex == url)) {
+                return None;
+            }
+            for url in &urls {
+                if let Ok(snapshot) = probe_node(url) {
+                    discovery.promote_url(node.node_id, url);
+                    return Some(snapshot);
+                }
+            }
             let mut snapshot = fleet::BoxSnapshot::new(&node.base_url);
             snapshot.health = LocalService::new(&node.base_url).health().ok();
-            snapshot
-        }))
+            Some(snapshot)
+        })
         .collect()
 }
 

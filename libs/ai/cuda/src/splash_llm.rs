@@ -10,8 +10,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 #[path = "splash_llm_decode.rs"]
 pub mod decode;
 
-const LLM_SPLASH_SOURCE: &[(&str, &str)] =
-    &[("kernels/llm.splash", include_str!("../../vulkan/kernels/llm.splash"))];
+const LLM_SPLASH_SOURCE: &[(&str, &str)] = &[
+    ("kernels/llm.splash", include_str!("../../vulkan/kernels/llm.splash")),
+    crate::splash_llm_csa2::CSA2_SPLASH_SOURCES[0],
+];
 
 pub const PRELOAD_KERNELS: &[&str] = &[
     "norm",
@@ -121,6 +123,7 @@ pub fn preload_specs() -> &'static [KernelKey] {
     static SPECS: OnceLock<Vec<KernelKey>> = OnceLock::new();
     SPECS.get_or_init(|| {
         let mut specs: Vec<_> = PRELOAD_KERNELS.iter().map(|&n| KernelKey::base(n)).collect();
+        specs.extend(crate::splash_llm_csa2::CSA2_KERNELS.map(KernelKey::base));
         for wg in [32, 256, 1024] {
             specs.extend([norm_v4_key(wg, 0), norm_v4_key(wg, 1), layer_norm_v4_key(wg)]);
             specs.extend([rms_norm_mul_v4_key(wg, 0), rms_norm_mul_v4_key(wg, 1)]);
@@ -175,11 +178,18 @@ pub fn preload_llm_kernels(ordinal: i32) -> Result<(), String> {
     decode::preload_decode_kernels(ordinal)?;
     crate::splash_llm_fattn::preload_llm_fattn_kernels(ordinal)?;
     crate::splash_llm_mmq::preload_llm_mmq_kernels(ordinal)?;
+    crate::splash_llm_moe::preload_llm_moe_kernels(ordinal)?;
+    crate::splash_llm_qwen4::preload_llm_qwen4_kernels(ordinal)?;
+    crate::splash_llm_msa::preload_llm_msa_kernels(ordinal)?;
+    preload_keys(ordinal, preload_specs())
+}
+
+pub(crate) fn preload_keys(ordinal: i32, keys: &[KernelKey]) -> Result<(), String> {
     let (device, missing) = {
         let mut caches = cache();
         let entry = ensure_device(&mut caches, ordinal)?;
         let missing: Vec<_> =
-            preload_specs().iter().copied().filter(|k| !entry.modules.contains_key(k)).collect();
+            keys.iter().copied().filter(|k| !entry.modules.contains_key(k)).collect();
         (entry.device.clone(), missing)
     };
     if missing.is_empty() {
@@ -233,7 +243,7 @@ fn get_module(ordinal: i32, key: KernelKey, stream: Stream) -> Result<Arc<PtxMod
     Ok(cache().get_mut(&ordinal).unwrap().modules.entry(key).or_insert(module).clone())
 }
 
-fn launch(
+pub(crate) fn launch(
     name: &'static str,
     stream: Stream,
     grid: [u32; 3],

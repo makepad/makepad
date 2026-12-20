@@ -4,7 +4,6 @@ mod suite;
 
 use makepad_ai_cuda::{ptx_driver::*, ptx_library::Library};
 use makepad_script::makepad_math::f32_to_f16_bits;
-use makepad_script::shader_ir_compute::PtxArch;
 use std::ptr::null_mut;
 
 struct Allocation<'a>(&'a PtxDevice, CUdeviceptr);
@@ -56,12 +55,14 @@ fn coopmat_i8_and_u8() {
 }
 #[test]
 fn coopmat_fp8() {
+    if !PtxDevice::primary(0).unwrap().arch.supports_fp8_mma() { return }
     for s in ["f8e4m3","f8e5m2"] { suite::byte_gemm(s,dispatch); }
+    tail_gemm(false);
 }
 
 fn fp4(small_blocks: bool) {
-    if PtxDevice::primary(0).unwrap().arch < PtxArch::Sm100 {
-        eprintln!("block-scaled FP4 requires Blackwell");
+    if !PtxDevice::primary(0).unwrap().arch.supports_fp4_mma() {
+        eprintln!("warp-level block-scaled FP4 requires sm_120a");
         return
     }
     let fmt = if small_blocks { "shader.scale_ue4m3" } else { "shader.scale_ue8m0" };
@@ -82,7 +83,7 @@ fn fp4(small_blocks: bool) {
                 values[side][r][k] = [0.0,0.5,1.0,1.5,2.0,3.0,4.0,6.0][(code & 7) as usize] * if code & 8 == 0 { 1.0 } else { -1.0 };
             }
             for b in 0..blocks {
-                let exponent = ((r + b + side*r/2) % 4) as i32 - 2;
+                let exponent = ((r + r/8 + b + side*r/2) % 4) as i32 - 2;
                 let scale = if small_blocks { ((exponent+7)<<3) as u32 } else { (127+exponent) as u32 };
                 data[256+side*32+(r%8)*4+r/8] |= scale << (8*b);
                 scales[side][r][b] = 2.0f64.powi(exponent);
@@ -100,6 +101,102 @@ fn fp4(small_blocks: bool) {
         if got != expected && bad.len() < 8 { bad.push((r,c,got,expected)); }
     } }
     assert!(bad.is_empty(), "{fmt}: {bad:?}");
+    if small_blocks { tail_gemm(true); }
+}
+
+// Two full K atoms plus one word and one element. Poison inactive lanes,
+// partial words and the final rows/columns to expose missing zero fill.
+fn tail_gemm(fp4: bool) {
+    let (elem, atom, mask, pack, mma) = if fp4 {
+        ("f4e2m1", 64, 15, "pack_f4e2m1x2",
+         "coopmat_mul_add_scaled(a, b, acc, sa, sb, shader.scale_ue4m3)")
+    } else {
+        ("f8e4m3", 32, 255, "pack_f8e4m3x2", "coopmat_mul_add(a, b, acc)")
+    };
+    let keep = if fp4 { !0xffu32 } else { !0xffffu32 };
+    let body = format!(r#"{{
+        workgroup_size: 32
+        A: shader.coopmat(shader.{elem}, 16, {atom}, shader.matrix_a)
+        B: shader.coopmat(shader.{elem}, {atom}, 8, shader.matrix_b)
+        C: shader.coopmat(f32, 16, 8, shader.matrix_accumulator)
+        src: shader.buffer(u32)
+        dst: shader.buffer_rw(f32)
+        tile: shader.workgroup(u32, 216)
+        main: fn() {{
+            let lane = subgroup_lane()
+            var acc = coopmat_fill(self.C, 0)
+            var t = 0u
+            while t < 3u {{
+                var i = lane
+                while i < 192u {{
+                    let r = i >> 3u
+                    let j = i & 7u
+                    let w = t * 8u + j
+                    var x = 0u
+                    if (r < 13u || (r >= 16u && r < 23u)) && w < 18u {{
+                        x = self.src[r * 19u + w]
+                        if w == 17u {{ x = x & {mask}u }}
+                        if w == 0u && r < 13u {{
+                            x = (x & {keep}u) | {pack}(vec2f(999.0, -999.0))
+                        }}
+                    }}
+                    self.tile[r * 9u + j] = x
+                    i += 32u
+                }}
+                workgroup_barrier()
+                let a = coopmat_load(self.A, self.tile[0], 9, shader.row_major)
+                let b = coopmat_load(self.B, self.tile[144], 9, shader.column_major)
+                let q = lane >> 2u
+                let sa = self.src[456u + (q + (lane & 1u) * 8u) * 3u + t]
+                let sb = self.src[504u + q * 3u + t]
+                acc = {mma}
+                workgroup_barrier()
+                t += 1u
+            }}
+            coopmat_store(acc, self.dst[1], 11, shader.row_major)
+        }}
+    }}"#);
+    let k = 2*atom + atom/8 + 1;
+    let bits = 256/atom;
+    let mut input = vec![u32::MAX; 24*19 + 24*3];
+    input[24*19..].fill(0x38383838);
+    let mut values = vec![vec![0.0f32; k]; 24];
+    for r in (0..13).chain(16..23) {
+        for i in 0..k {
+            let d = (r*5 + i*3 + i/7 + r*i) % 8;
+            let neg = (r + i/3) % 2 == 1;
+            let (mut code, mut x) = if fp4 {
+                (d as u32, [0.0,0.5,1.0,1.5,2.0,3.0,4.0,6.0][d])
+            } else {
+                ([0,56,64,68,72,74,76,78][d], d as f32)
+            };
+            if neg { code |= 1 << (bits-1); x = -x; }
+            if i < 2 && r < 13 {
+                x = (if fp4 { 6.0 } else { 448.0 }) * if i == 0 { 1.0 } else { -1.0 };
+            }
+            let word = &mut input[r*19+i*bits/32];
+            let shift = i*bits%32;
+            *word = (*word & !(mask << shift)) | (code << shift);
+            if fp4 {
+                let b = i/16;
+                let s = (5*r + 3*b + r/16) % 16;
+                let zero = b == 3 && r % 3 == 1;
+                let e = if zero { 0 } else { 56 + s as u32 };
+                let scales = &mut input[24*19+r*3+b/4];
+                let offset = 8*(b%4);
+                *scales = (*scales & !(255 << offset)) | (e << offset);
+                x *= if zero { 0.0 } else { (1.0 + (s%8) as f32/8.0) * (1+s/8) as f32 };
+            }
+            values[r][i] = x;
+        }
+    }
+    let out = dispatch("tail_gemm", &body, &input, 16*11, 1);
+    for r in 0..16 { for c in 0..11 {
+        let expected = if (1..=8).contains(&c) {
+            (0..k).map(|i| values[r][i] * values[15+c][i]).sum::<f32>()
+        } else { 0.0 };
+        assert_eq!(f32::from_bits(out[11*r+c]), expected, "{elem} row {r} col {c}");
+    } }
 }
 
 #[test]
@@ -225,7 +322,12 @@ fn driver_raw_event_external_and_occupancy() {
         let launch = function!(c"cuGraphLaunch", (Graph, CUstream));
         let destroy_exec = function!(c"cuGraphExecDestroy", (Graph));
         let destroy_graph = function!(c"cuGraphDestroy", (Graph));
-        let stream = 2usize as CUstream; // CU_STREAM_PER_THREAD supports capture.
+        // The per-thread stream still synchronizes with the legacy stream
+        // used by other tests. Capture on an independent stream instead.
+        let create_stream = function!(c"cuStreamCreate", (*mut CUstream, u32));
+        let destroy_stream = function!(c"cuStreamDestroy_v2", (CUstream));
+        let mut stream = null_mut();
+        assert_eq!(create_stream(&mut stream, makepad_ai_cuda::CUDA_STREAM_NON_BLOCKING), CUDA_SUCCESS_DRV);
         let start = api.event_create_raw(0).unwrap();
         let end = api.event_create_raw(0).unwrap();
         assert_eq!(begin(stream, 1), CUDA_SUCCESS_DRV); // thread-local capture
@@ -243,6 +345,7 @@ fn driver_raw_event_external_and_occupancy() {
         assert_eq!(api.stream_synchronize_raw(stream), CUDA_SUCCESS_DRV);
         assert_eq!(destroy_exec(exec), CUDA_SUCCESS_DRV);
         assert_eq!(destroy_graph(graph), CUDA_SUCCESS_DRV);
+        assert_eq!(destroy_stream(stream), CUDA_SUCCESS_DRV);
         assert_eq!(api.event_destroy_raw(end), CUDA_SUCCESS_DRV);
         assert_eq!(api.event_destroy_raw(start), CUDA_SUCCESS_DRV);
         assert_eq!(dlclose(lib), 0);

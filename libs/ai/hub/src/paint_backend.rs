@@ -318,7 +318,7 @@ impl PaintBackend {
         let mut sink = |p: PbrProgress| -> bool {
             let (stage, frac) = stage_fraction(&p);
             progress(&stage, frac);
-            !cancel.is_cancelled()
+            cancel.yield_if_preempted().is_ok()
         };
         let set = pipeline.generate(&inputs, &mut sink).map_err(map_pbr_error)?;
         artifacts_from_material(&set, &mesh, &flat_indices)
@@ -522,7 +522,7 @@ impl ContentBackend for PaintBackend {
         let mut sink = |p: PbrProgress| -> bool {
             let (stage, frac) = stage_fraction(&p);
             progress(&stage, frac);
-            !cancel.is_cancelled()
+            cancel.yield_if_preempted().is_ok()
         };
         let mut set = pipeline.generate(&inputs, &mut sink).map_err(map_pbr_error)?;
 

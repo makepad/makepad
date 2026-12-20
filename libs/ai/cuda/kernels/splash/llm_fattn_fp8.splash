@@ -1,0 +1,154 @@
+// Eight warps per (query, head, key split). Q stays F32. K and V are
+// [scale: f32, D/4 packed words], with independent scales at every head.
+// Split decode writes the same unnormalised rows and (max, sum) pairs as
+// fattn_vec. Prefill has parallel query rows and can write directly.
+{
+    fattn_fp8: {
+        workgroup_size: 256
+        fixed_d: 0
+        partials: shader.workgroup(vec4f, 512)
+        stats: shader.workgroup(vec2f, 8)
+        q: shader.buffer(f32)
+        k: shader.buffer(u32)
+        v: shader.buffer(u32)
+        mask16: shader.buffer(u16)
+        mask32: shader.buffer(f32)
+        dst: shader.buffer_rw(f32)
+        d: shader.uniform(u32)
+        dv: shader.uniform(u32)
+        kc: shader.uniform(u32)
+        heads: shader.uniform(u32)
+        gqa: shader.uniform(u32)
+        blocks: shader.uniform(u32)
+        scale: shader.uniform(f32)
+        q1: shader.uniform(u64)
+        q2: shader.uniform(u64)
+        k1: shader.uniform(u64)
+        v1: shader.uniform(u64)
+        m1: shader.uniform(u64)
+        mask_f32: shader.uniform(u32)
+        unpack: fn(w) {
+            let lo = unpack_f8e4m3x2(w)
+            let hi = unpack_f8e4m3x2(w >> 16)
+            return vec4f(lo.x, lo.y, hi.x, hi.y)
+        }
+        query: fn(at) {
+            return vec4f(self.q[at], self.q[at + u64(1)], self.q[at + u64(2)], self.q[at + u64(3)])
+        }
+        store: fn(at, x) {
+            self.dst[at] = x.x
+            self.dst[at + u64(1)] = x.y
+            self.dst[at + u64(2)] = x.z
+            self.dst[at + u64(3)] = x.w
+        }
+        main: fn() {
+            var d = self.d
+            var dv = self.dv
+            if self.fixed_d != 0 {
+                d = u32(self.fixed_d)
+                dv = d
+            }
+            let tid = local_id().x
+            let lane = tid & 31u
+            let warp = tid >> 5
+            let part = group_id().x
+            let row = part / self.blocks
+            let split = part % self.blocks
+            let head = row % self.heads
+            let tok = row / self.heads
+            let kvh = u64(head / self.gqa)
+            let kb = kvh * u64(1u + (d >> 2))
+            let vb = kvh * u64(1u + (dv >> 2))
+            let qb = u64(head) * self.q2 + u64(tok) * self.q1
+            let mb = u64(tok) * self.m1
+            let col = lane * 4u
+            let vc = group_id().y * 256u + col
+            var q0 = vec4f(0.0)
+            var q1 = vec4f(0.0)
+            if col < d { q0 = self.query(qb + u64(col)) }
+            if col + 128u < d { q1 = self.query(qb + u64(col + 128u)) }
+            var a = vec4f(0.0)
+            var b = vec4f(0.0)
+            var mx = asfloat(4286578688u)
+            var sum = 0.0
+            var pos = split * 8u + warp
+            while pos < self.kc {
+                let mi = mb + u64(pos)
+                var mask = 0.0
+                if self.mask_f32 == 1u {
+                    mask = self.mask32[mi]
+                } else {
+                    mask = unpack_half2(u32(self.mask16[mi])).x
+                }
+                if mask > asfloat(4286578688u) {
+                    let kr = kb + u64(pos) * self.k1
+                    let vr = vb + u64(pos) * self.v1
+                    let ks = asfloat(self.k[kr])
+                    let vs = asfloat(self.v[vr])
+                    let at = kr + u64(1u + lane)
+                    let vt = vr + u64(1u + (vc >> 2))
+                    var v0 = 0u
+                    var v1 = 0u
+                    if vc < dv { v0 = self.v[vt] }
+                    if vc + 128u < dv { v1 = self.v[vt + u64(32)] }
+                    var dp = 0.0
+                    if col < d { dp = dot(q0, self.unpack(self.k[at]) * ks) }
+                    if col + 128u < d {
+                        dp += dot(q1, self.unpack(self.k[at + u64(32)]) * ks)
+                    }
+                    var i = col + 256u
+                    while i < d {
+                        let kw = self.k[kr + u64(1u + (i >> 2))]
+                        dp += dot(self.query(qb + u64(i)), self.unpack(kw) * ks)
+                        i += 128u
+                    }
+                    let score = subgroup_add(dp) * self.scale + mask
+                    let next = max(mx, score)
+                    let corr = exp(mx - next)
+                    let p = exp(score - next)
+                    a = a * corr + self.unpack(v0) * (vs * p)
+                    if vc + 128u < dv { b = b * corr + self.unpack(v1) * (vs * p) }
+                    sum = sum * corr + p
+                    mx = next
+                }
+                pos += self.blocks * 8u
+            }
+            self.partials[tid] = a
+            if vc + 128u < dv { self.partials[tid + 256u] = b }
+            if lane == 0u { self.stats[warp] = vec2f(mx, sum) }
+            workgroup_barrier()
+
+            // Combine warp softmax states at a common maximum. Empty
+            // partitions contribute zero, including an entirely masked row.
+            if warp == 0u {
+                var top = self.stats[0].x
+                for w in 1u..8u { top = max(top, self.stats[w].x) }
+                var den = 0.0
+                var lo = vec4f(0.0)
+                var hi = vec4f(0.0)
+                for w in 0u..8u {
+                    let stat = self.stats[w]
+                    if stat.y > 0.0 {
+                        let factor = exp(stat.x - top)
+                        den += stat.y * factor
+                        lo += self.partials[w * 32u + lane] * factor
+                        if vc + 128u < dv { hi += self.partials[w * 32u + lane + 256u] * factor }
+                    }
+                }
+                if self.blocks == 1u {
+                    if den > 0.0 {
+                        lo = lo / den
+                        hi = hi / den
+                    }
+                } else if lane == 0u {
+                    let meta = u64(self.blocks) * u64(self.heads) * u64(dv) + u64(part) * u64(2)
+                    self.dst[meta] = top
+                    self.dst[meta + u64(1)] = den
+                }
+                let out = u64(part) * u64(dv) + u64(vc)
+                if vc < dv { self.store(out, lo) }
+                if vc + 128u < dv { self.store(out + u64(128), hi) }
+            }
+        }
+    }
+}

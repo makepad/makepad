@@ -1,4 +1,4 @@
-//! SAM3 / BiRefNet / DA3 / Depth-Anything / Real-ESRGAN vision family.
+//! SAM3 / BiRefNet / DA3 / Depth-Anything / Real-ESRGAN / Kandinsky ImageSR vision family.
 //! Re-exports the shared exec surface so existing `crate::backend` /
 //! `crate::emit_progress` / `crate::error` paths inside moved modules
 //! keep compiling unchanged.
@@ -17,6 +17,11 @@ pub mod birefnet;
 mod birefnet_model;
 pub mod da3;
 pub mod depth_anything;
+pub mod kandinsky_sr;
+pub mod kandinsky_sr_model;
+pub mod kandinsky_sr_modules;
+#[cfg(any(test, feature = "validate"))]
+pub mod kandinsky_sr_ref;
 pub mod mapanything;
 mod mapanything_heads;
 pub mod mapanything_prep;

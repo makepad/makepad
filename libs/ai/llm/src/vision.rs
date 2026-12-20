@@ -106,9 +106,12 @@ impl VisionConfig {
             )));
         }
         let projector = required_string(gguf, "clip.projector_type")?;
-        if projector != "qwen3vl_merger" {
+        if !matches!(
+            projector.as_str(),
+            "qwen3vl_merger" | "qwen4vl_merger" | "qwen4_merger"
+        ) {
             return Err(LlamaError::unsupported(format!(
-                "unsupported clip.projector_type '{projector}' (expected qwen3vl_merger)"
+                "unsupported clip.projector_type '{projector}' (expected qwen3vl_merger or qwen4vl_merger)"
             )));
         }
         let patch_size = required_usize(gguf, "clip.vision.patch_size")?;
@@ -158,6 +161,18 @@ impl VisionConfig {
         let (w, h) = self.patch_grid(width, height);
         (merged_edge(w), merged_edge(h))
     }
+
+    /// Temporal patch stride for native video encoding (2 frames per temporal token).
+    pub fn temporal_patch_size(&self) -> usize {
+        2
+    }
+
+    /// The 3D `(tokens_t, tokens_h, tokens_w)` grid for a video of `n_frames` RGB frames.
+    pub fn video_token_grid(&self, n_frames: usize, width: usize, height: usize) -> (usize, usize, usize) {
+        let (tokens_w, tokens_h) = self.token_grid(width, height);
+        let tokens_t = n_frames.div_ceil(self.temporal_patch_size());
+        (tokens_t, tokens_h, tokens_w)
+    }
 }
 
 // The qwen3vl tower groups patches in 2x2 blocks.
@@ -198,6 +213,51 @@ impl PreparedImage {
 
     pub fn tokens_h(&self) -> usize {
         merged_edge(self.grid_h)
+    }
+}
+
+/// A preprocessed multi-frame video ready for the Qwen-VL / Qwen4 vision tower.
+///
+/// Consecutive frame pairs `(2*t, min(2*t + 1, n_frames - 1))` fold into one
+/// temporal slice (`grid_t = ceil(n_frames / 2)`), feeding the tower's two
+/// temporal conv kernels `v.patch_embd.weight` (`patches_t0`) and
+/// `v.patch_embd.weight.1` (`patches_t1`). When `n_frames == 1`, `patches_t0`
+/// and `patches_t1` are identical and `grid_t == 1`, matching `PreparedImage`.
+pub struct PreparedVideo {
+    pub width: usize,
+    pub height: usize,
+    pub grid_t: usize,
+    pub grid_h: usize,
+    pub grid_w: usize,
+    /// First-frame temporal patches `[grid_t * grid_h * grid_w, 3 * patch * patch]`.
+    pub patches_t0: Vec<f32>,
+    /// Second-frame temporal patches `[grid_t * grid_h * grid_w, 3 * patch * patch]`.
+    pub patches_t1: Vec<f32>,
+}
+
+impl PreparedVideo {
+    pub fn n_patches_per_frame(&self) -> usize {
+        self.grid_w * self.grid_h
+    }
+
+    pub fn n_patches(&self) -> usize {
+        self.grid_t * self.grid_w * self.grid_h
+    }
+
+    pub fn tokens_t(&self) -> usize {
+        self.grid_t
+    }
+
+    pub fn tokens_h(&self) -> usize {
+        merged_edge(self.grid_h)
+    }
+
+    pub fn tokens_w(&self) -> usize {
+        merged_edge(self.grid_w)
+    }
+
+    pub fn n_tokens(&self) -> usize {
+        self.grid_t * self.tokens_h() * self.tokens_w()
     }
 }
 
@@ -398,6 +458,139 @@ pub fn preprocess_rgb8(
     })
 }
 
+/// Preprocess a sequence of interleaved RGB8 video frames (`frames.len() >= 1`)
+/// using 2-frame temporal patch folding (duplicating the last frame when odd).
+pub fn preprocess_video_rgb8(
+    frames: &[&[u8]],
+    width: usize,
+    height: usize,
+    config: &VisionConfig,
+) -> Result<PreparedVideo> {
+    if frames.is_empty() {
+        return Err(LlamaError::format(
+            "video preprocessing requires at least one frame",
+        ));
+    }
+    let t_stride = config.temporal_patch_size();
+    let grid_t = frames.len().div_ceil(t_stride);
+    let mut patches_t0 = Vec::new();
+    let mut patches_t1 = Vec::new();
+    let mut out_w = 0usize;
+    let mut out_h = 0usize;
+    let mut grid_w = 0usize;
+    let mut grid_h = 0usize;
+
+    for t in 0..grid_t {
+        let f0 = frames[t * t_stride];
+        let f1 = frames[(t * t_stride + 1).min(frames.len() - 1)];
+        let p0 = preprocess_rgb8(f0, width, height, config)?;
+        if t == 0 {
+            out_w = p0.width;
+            out_h = p0.height;
+            grid_w = p0.grid_w;
+            grid_h = p0.grid_h;
+            let total_floats = grid_t * p0.patches.len();
+            patches_t0.reserve(total_floats);
+            patches_t1.reserve(total_floats);
+        }
+        let p1 = if std::ptr::eq(f0.as_ptr(), f1.as_ptr()) && f0.len() == f1.len() {
+            None
+        } else {
+            Some(preprocess_rgb8(f1, width, height, config)?)
+        };
+        patches_t0.extend_from_slice(&p0.patches);
+        match p1 {
+            Some(p1) => patches_t1.extend_from_slice(&p1.patches),
+            None => patches_t1.extend_from_slice(&p0.patches),
+        }
+    }
+
+    Ok(PreparedVideo {
+        width: out_w,
+        height: out_h,
+        grid_t,
+        grid_h,
+        grid_w,
+        patches_t0,
+        patches_t1,
+    })
+}
+
+/// M-RoPE position ids for the vision graph over `grid_t` temporal slices:
+/// 4 planes `[y, x, y, x]` repeated per temporal frame in block-major order.
+/// When `grid_t == 1`, matches [`vision_rope_positions`] identically.
+pub fn vision_rope_positions_for_video(grid_t: usize, grid_w: usize, grid_h: usize) -> Vec<i32> {
+    let per_frame = grid_w * grid_h;
+    let total = grid_t * per_frame;
+    let single = vision_rope_positions(grid_w, grid_h);
+    let mut positions = vec![0i32; total * 4];
+    for t in 0..grid_t {
+        let dst_off = t * per_frame;
+        for plane in 0..4 {
+            let src = &single[plane * per_frame..(plane + 1) * per_frame];
+            let dst = &mut positions[plane * total + dst_off..plane * total + dst_off + per_frame];
+            dst.copy_from_slice(src);
+        }
+    }
+    positions
+}
+
+/// Section-major 4-plane 3D M-RoPE position vector for an LLM multimodal span
+/// of shape `(grid_t, grid_h, grid_w)` starting at `pos0`:
+/// - plane 0 (`t`): `pos0 + t`
+/// - plane 1 (`h`): `pos0 + y`
+/// - plane 2 (`w`): `pos0 + x`
+/// - plane 3: `0` (unused)
+///
+/// Reduces identically to 2D image M-RoPE (`[pos0, pos0 + y, pos0 + x, 0]`) when `grid_t == 1`.
+pub fn mrope_positions_3d(
+    pos0: i64,
+    offset: usize,
+    batch: usize,
+    grid_t: usize,
+    grid_h: usize,
+    grid_w: usize,
+) -> Result<Vec<i32>> {
+    if grid_t == 0 || grid_h == 0 || grid_w == 0 {
+        return Err(LlamaError::format(
+            "3D M-RoPE requires non-zero (grid_t, grid_h, grid_w)",
+        ));
+    }
+    let frame_tokens = grid_h
+        .checked_mul(grid_w)
+        .ok_or_else(|| LlamaError::format("3D M-RoPE frame token count overflows"))?;
+    let total_tokens = grid_t
+        .checked_mul(frame_tokens)
+        .ok_or_else(|| LlamaError::format("3D M-RoPE total token count overflows"))?;
+    if offset.checked_add(batch).is_none_or(|end| end > total_tokens) {
+        return Err(LlamaError::format(format!(
+            "3D M-RoPE slice [{offset}..+{batch}) exceeds {grid_t}x{grid_h}x{grid_w} = {total_tokens} tokens"
+        )));
+    }
+    let clamp = |v: i64| {
+        i32::try_from(v).map_err(|_| LlamaError::format("rope position does not fit in i32"))
+    };
+    let mut planes = vec![0i32; batch * 4];
+    for i in 0..batch {
+        let token_index = offset + i;
+        let t = (token_index / frame_tokens) as i64;
+        let rem = token_index % frame_tokens;
+        let y = (rem / grid_w) as i64;
+        let x = (rem % grid_w) as i64;
+        planes[i] = clamp(pos0 + t)?;
+        planes[batch + i] = clamp(pos0 + y)?;
+        planes[2 * batch + i] = clamp(pos0 + x)?;
+        // fourth section stays 0 (unused)
+    }
+    Ok(planes)
+}
+
+/// Next linear M-RoPE position after a 3D `(grid_t, grid_h, grid_w)` span:
+/// `pos0 + max(grid_t, grid_h, grid_w)`.
+pub fn mrope_next_pos_3d(pos0: i64, grid_t: usize, grid_h: usize, grid_w: usize) -> i64 {
+    pos0 + grid_t.max(grid_h).max(grid_w) as i64
+}
+
 /// M-RoPE position ids for the vision graph: 4 planes [y, x, y, x] over the
 /// block-major patch sequence — port of the clip.cpp position filling.
 pub fn vision_rope_positions(grid_w: usize, grid_h: usize) -> Vec<i32> {
@@ -439,9 +632,11 @@ fn block_order_row_indices(grid_w: usize, grid_h: usize) -> Vec<i32> {
 struct VisionGraph {
     session: VisionSession,
     input_patches: TensorId,
+    input_patches_t1: Option<TensorId>,
     input_positions: TensorId,
     input_block_index: TensorId,
     output: TensorId,
+    _grid_t: usize,
     _grid_w: usize,
     _grid_h: usize,
 }
@@ -451,11 +646,11 @@ pub struct VisionTower {
     weights: LoadedGgufWeights,
     runtime: VisionRuntime,
     execution: VisionExecutionConfig,
-    /// One compiled graph per patch grid seen, oldest first in
-    /// `graph_order`; bounded by `graph_cache_cap` because a graph session
-    /// holds its own device mirror of the weights on CUDA and Vulkan.
-    graphs: BTreeMap<(usize, usize), VisionGraph>,
-    graph_order: VecDeque<(usize, usize)>,
+    /// One compiled graph per `(grid_t, grid_w, grid_h, temporal_split)` seen,
+    /// oldest first in `graph_order`; bounded by `graph_cache_cap` because a
+    /// graph session holds its own device mirror of the weights on CUDA and Vulkan.
+    graphs: BTreeMap<(usize, usize, usize, bool), VisionGraph>,
+    graph_order: VecDeque<(usize, usize, usize, bool)>,
     graph_cache_cap: usize,
 }
 
@@ -581,7 +776,7 @@ impl VisionTower {
     /// activations, so the cache bounds memory, and a batch sorted by shape
     /// compiles each grid once.
     pub fn encode(&mut self, image: &PreparedImage) -> Result<Vec<f32>> {
-        let key = (image.grid_w, image.grid_h);
+        let key = (1usize, image.grid_w, image.grid_h, false);
         if !self.graphs.contains_key(&key) {
             // Evict BEFORE building: a graph session holds its own device
             // copy of the weights, so building first would hold one more
@@ -591,7 +786,7 @@ impl VisionTower {
                     self.graphs.remove(&old);
                 }
             }
-            let graph = self.build_graph(image.grid_w, image.grid_h)?;
+            let graph = self.build_graph(1, image.grid_w, image.grid_h, false)?;
             self.graphs.insert(key, graph);
             self.graph_order.push_back(key);
         }
@@ -656,16 +851,117 @@ impl VisionTower {
         }
     }
 
-    fn build_graph(&mut self, grid_w: usize, grid_h: usize) -> Result<VisionGraph> {
+    /// Encode a preprocessed multi-frame video; returns `[n_tokens * proj_dim]` f32
+    /// in `(t, h, w)` token order ready for [`crate::LlamaSession::append_video_embeddings`].
+    pub fn encode_video(&mut self, video: &PreparedVideo) -> Result<Vec<f32>> {
+        if video.grid_t == 0 || video.grid_w == 0 || video.grid_h == 0 {
+            return Err(LlamaError::format("video grid dimensions must be non-zero"));
+        }
+        let key = (video.grid_t, video.grid_w, video.grid_h, true);
+        if !self.graphs.contains_key(&key) {
+            while self.graph_order.len() >= self.graph_cache_cap {
+                if let Some(old) = self.graph_order.pop_front() {
+                    self.graphs.remove(&old);
+                }
+            }
+            let graph = self.build_graph(video.grid_t, video.grid_w, video.grid_h, true)?;
+            self.graphs.insert(key, graph);
+            self.graph_order.push_back(key);
+        }
+        let graph = self.graphs.get(&key).unwrap();
+        let input_patches_t1 = graph
+            .input_patches_t1
+            .ok_or_else(|| LlamaError::format("video vision graph is missing patches_t1 input"))?;
+
+        let positions = vision_rope_positions_for_video(video.grid_t, video.grid_w, video.grid_h);
+        let frame_block_index = block_order_row_indices(video.grid_w, video.grid_h);
+        let mut block_index = Vec::with_capacity(video.n_patches());
+        for _ in 0..video.grid_t {
+            block_index.extend_from_slice(&frame_block_index);
+        }
+
+        let patches_t0_bytes = f32s_as_bytes(&video.patches_t0);
+        let patches_t1_bytes = f32s_as_bytes(&video.patches_t1);
+        let positions_bytes = i32s_as_bytes(&positions);
+        let block_index_bytes = i32s_as_bytes(&block_index);
+
+        match &graph.session {
+            VisionSession::Metal(session) => {
+                let writes = vec![
+                    MetalGraphTensorWrite {
+                        tensor_id: graph.input_patches,
+                        bytes: &patches_t0_bytes,
+                    },
+                    MetalGraphTensorWrite {
+                        tensor_id: input_patches_t1,
+                        bytes: &patches_t1_bytes,
+                    },
+                    MetalGraphTensorWrite {
+                        tensor_id: graph.input_positions,
+                        bytes: &positions_bytes,
+                    },
+                    MetalGraphTensorWrite {
+                        tensor_id: graph.input_block_index,
+                        bytes: &block_index_bytes,
+                    },
+                ];
+                let execution = session
+                    .execute(&self.weights.ctx, &writes, &[graph.output])
+                    .map_err(LlamaError::format)?;
+                let bytes = execution
+                    .outputs
+                    .get(&graph.output)
+                    .ok_or_else(|| LlamaError::format("video vision graph returned no output"))?;
+                Ok(bytes_to_f32s(bytes))
+            }
+            VisionSession::Cuda(session) => {
+                let writes: Vec<(TensorId, &[u8])> = vec![
+                    (graph.input_patches, patches_t0_bytes.as_slice()),
+                    (input_patches_t1, patches_t1_bytes.as_slice()),
+                    (graph.input_positions, positions_bytes.as_slice()),
+                    (graph.input_block_index, block_index_bytes.as_slice()),
+                ];
+                let outputs = session.execute(&self.weights.ctx, &writes, &[graph.output])?;
+                let bytes = outputs
+                    .get(&graph.output)
+                    .ok_or_else(|| LlamaError::format("video vision graph returned no output"))?;
+                Ok(bytes_to_f32s(bytes))
+            }
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            VisionSession::Vulkan(session) => {
+                let writes = [
+                    (graph.input_patches, patches_t0_bytes.as_slice()),
+                    (input_patches_t1, patches_t1_bytes.as_slice()),
+                    (graph.input_positions, positions_bytes.as_slice()),
+                    (graph.input_block_index, block_index_bytes.as_slice()),
+                ];
+                let outputs = session.execute(&self.weights.ctx, &writes, &[graph.output])?;
+                let bytes = outputs
+                    .get(&graph.output)
+                    .ok_or_else(|| LlamaError::format("video vision graph returned no output"))?;
+                Ok(bytes_to_f32s(bytes))
+            }
+        }
+    }
+
+    fn build_graph(
+        &mut self,
+        grid_t: usize,
+        grid_w: usize,
+        grid_h: usize,
+        temporal_split: bool,
+    ) -> Result<VisionGraph> {
         let cfg = self.config.clone();
         // Metal's maskless flash kernel takes f16 K/V; the others take f32.
         let kv_f16 = matches!(self.runtime, VisionRuntime::Metal(_));
-        let n_patches = grid_w * grid_h;
+        let frame_patches = grid_w * grid_h;
+        let n_patches = grid_t * frame_patches;
         let n_embd = cfg.n_embd as i64;
         let n_heads = cfg.n_heads as i64;
         let d_head = cfg.head_dim() as i64;
         let patch_len = (3 * cfg.patch_size * cfg.patch_size) as i64;
         let n = n_patches as i64;
+        let n_frame = frame_patches as i64;
         let eps = cfg.eps;
 
         let w_patch0 = self.tensor("v.patch_embd.weight")?;
@@ -692,6 +988,20 @@ impl VisionTower {
                 a,
             )
             .map_err(err)?;
+        let input_patches_t1 = if temporal_split {
+            Some(
+                ctx.new_named_tensor(
+                    "vision.inp_patches_t1",
+                    TensorType::F32,
+                    2,
+                    &[patch_len, n],
+                    a,
+                )
+                .map_err(err)?,
+            )
+        } else {
+            None
+        };
         let input_positions = ctx
             .new_named_tensor("vision.inp_positions", TensorType::I32, 1, &[n * 4], a)
             .map_err(err)?;
@@ -699,17 +1009,19 @@ impl VisionTower {
             .new_named_tensor("vision.inp_block_index", TensorType::I32, 1, &[n], a)
             .map_err(err)?;
 
-        // patchify: the two temporal conv kernels both apply to the same still
-        // frame; conv == matmul against the flattened [patch_len, n_embd] weight
+        // patchify: for still images both temporal conv kernels apply to the
+        // same frame; for video, w0 applies to frame 2*t and w1 to frame 2*t+1.
         let w0 = ctx.reshape(w_patch0, &[patch_len, n_embd]).map_err(err)?;
         let w1 = ctx.reshape(w_patch1, &[patch_len, n_embd]).map_err(err)?;
         let e0 = ctx.mul_mat(w0, input_patches, a).map_err(err)?;
-        let e1 = ctx.mul_mat(w1, input_patches, a).map_err(err)?;
+        let e1 = ctx
+            .mul_mat(w1, input_patches_t1.unwrap_or(input_patches), a)
+            .map_err(err)?;
         let mut cur = ctx.binary_like_a(Op::Add, e0, e1, a).map_err(err)?;
         cur = ctx.binary_like_a(Op::Add, cur, b_patch, a).map_err(err)?;
 
         // learned position embeddings, bilinearly interpolated from the native
-        // grid, gathered into block-major sequence order
+        // grid, gathered into block-major sequence order (repeated per temporal slice)
         {
             let n_per_side = {
                 let t = ctx
@@ -740,7 +1052,7 @@ impl VisionTower {
                     )
                     .map_err(err)?;
                 pos = ctx.permute(pos, [1, 2, 0, 3]).map_err(err)?;
-                pos = ctx.cont_2d(pos, n_embd, n).map_err(err)?;
+                pos = ctx.cont_2d(pos, n_embd, n_frame).map_err(err)?;
             }
             let pos_seq = ctx.get_rows(pos, input_block_index, a).map_err(err)?;
             cur = ctx.binary_like_a(Op::Add, cur, pos_seq, a).map_err(err)?;
@@ -952,9 +1264,11 @@ impl VisionTower {
         Ok(VisionGraph {
             session,
             input_patches,
+            input_patches_t1,
             input_positions,
             input_block_index,
             output: cur,
+            _grid_t: grid_t,
             _grid_w: grid_w,
             _grid_h: grid_h,
         })
@@ -1080,5 +1394,100 @@ mod tests {
         assert_eq!(&pos[n..n + 4], &[0, 1, 0, 1]); // x plane
         assert_eq!(pos[2 * n], pos[0]);
         assert_eq!(pos[3 * n], pos[n]);
+    }
+
+    #[test]
+    fn video_3d_mrope_positions_and_temporal_folding() {
+        // grid_t = 3, grid_h = 2, grid_w = 2 -> 12 tokens starting at pos0 = 10.
+        let full = mrope_positions_3d(10, 0, 12, 3, 2, 2).unwrap();
+        // Plane 0 (t): [10,10,10,10, 11,11,11,11, 12,12,12,12]
+        assert_eq!(
+            &full[0..12],
+            &[10, 10, 10, 10, 11, 11, 11, 11, 12, 12, 12, 12]
+        );
+        // Plane 1 (h): [10,10,11,11] repeated 3 times
+        assert_eq!(
+            &full[12..24],
+            &[10, 10, 11, 11, 10, 10, 11, 11, 10, 10, 11, 11]
+        );
+        // Plane 2 (w): [10,11,10,11] repeated 3 times
+        assert_eq!(
+            &full[24..36],
+            &[10, 11, 10, 11, 10, 11, 10, 11, 10, 11, 10, 11]
+        );
+        // Plane 3 (unused): all 0
+        assert!(full[36..48].iter().all(|&v| v == 0));
+        // Next position advances by max(grid_t, grid_h, grid_w) = 3.
+        assert_eq!(mrope_next_pos_3d(10, 3, 2, 2), 13);
+
+        // Chunked slice (offset = 5, batch = 4) must match full slice elementwise.
+        let chunk = mrope_positions_3d(10, 5, 4, 3, 2, 2).unwrap();
+        for plane in 0..4 {
+            assert_eq!(
+                &chunk[plane * 4..(plane + 1) * 4],
+                &full[plane * 12 + 5..plane * 12 + 9]
+            );
+        }
+
+        // grid_t == 1 matches 2D image M-RoPE identically.
+        let img_planes = mrope_positions_3d(7, 0, 6, 1, 2, 3).unwrap();
+        assert_eq!(&img_planes[0..6], &[7, 7, 7, 7, 7, 7]);
+        assert_eq!(&img_planes[6..12], &[7, 7, 7, 8, 8, 8]);
+        assert_eq!(&img_planes[12..18], &[7, 8, 9, 7, 8, 9]);
+        assert_eq!(mrope_next_pos_3d(7, 1, 2, 3), 10);
+
+        // Video vision RoPE positions repeat spatial grid cleanly across grid_t = 3.
+        let single_vis = vision_rope_positions(4, 2);
+        let video_vis = vision_rope_positions_for_video(3, 4, 2);
+        assert_eq!(video_vis.len(), 3 * single_vis.len());
+        let n_frame = 8;
+        let n_tot = 24;
+        for t in 0..3 {
+            for plane in 0..4 {
+                assert_eq!(
+                    &video_vis[plane * n_tot + t * n_frame..plane * n_tot + (t + 1) * n_frame],
+                    &single_vis[plane * n_frame..(plane + 1) * n_frame]
+                );
+            }
+        }
+
+        // 5 frames fold into grid_t = 3 temporal pairs: (0,1), (2,3), (4,4).
+        let cfg = VisionConfig {
+            image_size: 32,
+            patch_size: 16,
+            n_embd: 64,
+            n_ffn: 128,
+            n_layers: 1,
+            n_heads: 4,
+            proj_dim: 64,
+            n_merge: 2,
+            eps: 1e-6,
+            image_mean: [0.5, 0.5, 0.5],
+            image_std: [0.5, 0.5, 0.5],
+            min_pixels: 32 * 32,
+            max_pixels: 256 * 256,
+        };
+        let frames: Vec<Vec<u8>> = (0..5u8)
+            .map(|i| vec![i.wrapping_mul(40); 32 * 32 * 3])
+            .collect();
+        let frame_refs: Vec<&[u8]> = frames.iter().map(Vec::as_slice).collect();
+        let prepared = preprocess_video_rgb8(&frame_refs, 32, 32, &cfg).unwrap();
+        assert_eq!(prepared.grid_t, 3);
+        assert_eq!(prepared.tokens_t(), 3);
+        assert_eq!(prepared.tokens_h(), 1);
+        assert_eq!(prepared.tokens_w(), 1);
+        assert_eq!(prepared.n_tokens(), 3);
+        assert_eq!(prepared.patches_t0.len(), prepared.patches_t1.len());
+        let per_t = prepared.patches_t0.len() / 3;
+        // Last odd frame duplicates itself: t0 == t1 for slice 2.
+        assert_eq!(
+            &prepared.patches_t0[2 * per_t..3 * per_t],
+            &prepared.patches_t1[2 * per_t..3 * per_t]
+        );
+        // Earlier pair (0, 1) differs across t0 and t1.
+        assert_ne!(
+            &prepared.patches_t0[0..per_t],
+            &prepared.patches_t1[0..per_t]
+        );
     }
 }

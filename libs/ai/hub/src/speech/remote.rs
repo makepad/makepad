@@ -1,9 +1,9 @@
 //! A speech pipe on another node: the co-located machine node over loopback,
-//! or a LAN node found through the beacon listener. Utterance-shaped in v1
-//! (one `/generate` job per utterance, polled fast); a streaming session
-//! with word partials is the realtime-websocket shape and comes later.
+//! or a LAN node found through the beacon listener. Fed PCM uses one
+//! WebSocket per utterance on hubs advertising `stt_stream`. File jobs and
+//! older hubs use `/generate`.
 
-use super::SpeechReach;
+use super::{SpeechReach, SttConfig};
 use crate::client::{ArtifactBytes, ContentProvider, LocalService, RequestPolicy};
 use crate::job::{process_origin, GenJob, GenOutput, GenPick, GenRouter, JobPoll, Want};
 use crate::protocol::{
@@ -11,8 +11,11 @@ use crate::protocol::{
     MODEL_STATE_READY, SPEECH_TIMINGS_FORMAT,
 };
 use crate::registry::Domain;
+use crate::http_client::HttpClientRequest;
 use crate::wav;
-use makepad_micro_serde::DeJson;
+use crate::web_socket::HubWebSocket;
+use makepad_micro_serde::{DeJson, DeJsonErr, DeJsonState, SerJson, SerJsonState};
+use makepad_network::{web_socket_parser::WebSocketMessage, WsSend};
 use makepad_system_speech::{Segment, SpeechAudio, Transcript};
 use crate::progress_watch::{ProgressWatch, STALL_AFTER};
 use std::sync::{Arc, OnceLock};
@@ -29,6 +32,7 @@ pub(crate) struct RemotePipe {
     pub base_url: String,
     pub model: String,
     policy: RequestPolicy,
+    streaming: OnceLock<bool>,
 }
 
 impl RemotePipe {
@@ -65,7 +69,7 @@ impl RemotePipe {
             return Err("the voice hub has no speech-to-text model (whisper)".to_string());
         };
         match model.state.as_str() {
-            MODEL_STATE_LOADED | MODEL_STATE_READY => Ok(RemotePipe { base_url: base_url.to_string(), model: model.id, policy: RequestPolicy::default() }),
+            MODEL_STATE_LOADED | MODEL_STATE_READY => Ok(RemotePipe { base_url: base_url.to_string(), model: model.id, policy: RequestPolicy::default(), streaming: OnceLock::new() }),
             MODEL_STATE_DOWNLOADING => Err("the voice hub is still downloading its whisper model".to_string()),
             _ => Err("the whisper model is not installed on the voice hub".to_string()),
         }
@@ -101,7 +105,7 @@ impl RemotePipe {
             }
         }
         let (rank, model) = best?;
-        Some((rank, RemotePipe { base_url: base_url.to_string(), model, policy: policy.clone() }))
+        Some((rank, RemotePipe { base_url: base_url.to_string(), model, policy: policy.clone(), streaming: OnceLock::new() }))
     }
 
     /// The node's installed voices (`GET /voices`), or the built-in English
@@ -125,6 +129,50 @@ impl RemotePipe {
                 .collect(),
             _ => super::weights::kokoro_voice_catalogue(),
         }
+    }
+
+    pub(super) fn open_stream(&self, config: &SttConfig) -> Result<Option<RemoteStream>, String> {
+        let service = LocalService::new(&self.base_url).with_policy(self.policy.clone());
+        let streaming = self.streaming.get_or_init(|| {
+            service.health().ok().and_then(|health| health.realtime)
+                .is_some_and(|features| features.iter().any(|name| name == STT_STREAM))
+        });
+        self.policy.check()?;
+        if !streaming {
+            return Ok(None);
+        }
+        let body = StreamRequest {
+            model: self.model.clone(),
+            mode: STT_STREAM.to_string(),
+            language: Some(config.language.clone()),
+            prompt: Some(config.prompt.clone()),
+            partial_results: Some(config.partial_results),
+            partial_interval_ms: Some(config.partial_interval_ms),
+            single_segment: Some(config.single_segment),
+            max_tokens: Some(config.max_tokens),
+            silence_threshold: config.silence_threshold,
+        }.serialize_json();
+        let url = format!("{}/realtime", service.base_url());
+        let request = HttpClientRequest::post(&url, "application/json", body.as_bytes());
+        let response = self.policy.fetch(&request).map_err(|e| e.to_string())?;
+        let status = response.status;
+        let bytes = response.read_body_to_vec(crate::client::MAX_JSON_BODY).map_err(|e| e.to_string())?;
+        use crate::realtime_wire::{classify_realtime_open_response, RealtimeOpenResponse};
+        let (id, path) = match classify_realtime_open_response(status, &bytes) {
+            RealtimeOpenResponse::Accepted { job_id, ws_path } => (job_id, ws_path),
+            RealtimeOpenResponse::Unavailable { reason } | RealtimeOpenResponse::Failed { reason } => return Err(reason),
+        };
+        if !id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) {
+            return Err("invalid STT stream job id".into());
+        }
+        // The socket always goes to the selected origin. A strict session's
+        // policy already verified that origin on the admission request.
+        let socket = HubWebSocket::open(service.base_url(), &path).map_err(|why| {
+            let _ = service.cancel(&id);
+            why
+        })?;
+        socket.set_read_timeout(Duration::from_millis(1));
+        Ok(Some(RemoteStream { socket, sent: 0 }))
     }
 
     pub(crate) fn transcribe(&self, samples_16k: &[f32], language: &str, prompt: &str, cancelled: &dyn Fn() -> bool) -> Result<Transcript, String> {
@@ -287,6 +335,134 @@ impl RemotePipe {
             }
             std::thread::sleep(POLL);
         }
+    }
+}
+
+pub(crate) const STT_STREAM: &str = "stt_stream";
+pub(crate) const FRAME_SAMPLES: usize = super::STT_SAMPLE_RATE as usize * 40 / 1000;
+pub(crate) const END_UTTERANCE: &str = r#"{"type":"end"}"#;
+
+/// The STT subset of POST /realtime. Binary frames are little-endian mono
+/// PCM16 at 16 kHz. Only the last frame may be shorter than 40 ms.
+#[derive(SerJson, DeJson)]
+pub struct StreamRequest {
+    pub model: String,
+    pub mode: String,
+    pub language: Option<String>,
+    pub prompt: Option<String>,
+    pub partial_results: Option<bool>,
+    pub partial_interval_ms: Option<u32>,
+    pub single_segment: Option<bool>,
+    pub max_tokens: Option<usize>,
+    pub silence_threshold: Option<f32>,
+}
+
+#[derive(SerJson, DeJson)]
+pub struct StreamPartial {
+    pub confirmed: String,
+    pub tentative: String,
+}
+
+#[derive(SerJson, DeJson)]
+pub struct StreamFinal {
+    pub text: String,
+    pub lang: String,
+    pub ms: u64,
+}
+
+#[derive(Default, SerJson, DeJson)]
+pub struct StreamReply {
+    pub partial: Option<StreamPartial>,
+    #[rename(final)]
+    pub result: Option<StreamFinal>,
+    pub error: Option<String>,
+}
+
+pub(super) struct RemoteStream {
+    socket: HubWebSocket,
+    /// Offset in the retained utterance. If the socket fails the same
+    /// samples can still be submitted in full to /generate.
+    sent: usize,
+}
+
+impl RemoteStream {
+    pub(super) fn push(&mut self, samples: &[f32], end: bool, cancelled: &dyn Fn() -> bool) -> Result<(), String> {
+        for frame in samples[self.sent..].chunks(FRAME_SAMPLES) {
+            if cancelled() {
+                return Err("cancelled".into());
+            }
+            if !end && frame.len() < FRAME_SAMPLES {
+                break;
+            }
+            let mut pcm = Vec::with_capacity(2 * frame.len());
+            for sample in frame {
+                let value = (sample * 32768.0).round() as i16;
+                pcm.extend_from_slice(&value.to_le_bytes());
+            }
+            self.socket.send(WsSend::Binary(pcm)).map_err(|e| e.to_string())?;
+            self.sent += frame.len();
+        }
+        Ok(())
+    }
+
+    /// The hub sends its JSON as either text or binary. A final and the
+    /// socket close can arrive in the same read.
+    pub(super) fn receive(&mut self, partial: &mut dyn FnMut(String)) -> Result<Option<Transcript>, String> {
+        let mut result = None;
+        let read = self.socket.read(|frame| {
+            if result.is_some() {
+                return;
+            }
+            let text = match frame {
+                WebSocketMessage::Text(text) => text,
+                WebSocketMessage::Binary(bytes) => std::str::from_utf8(bytes).unwrap_or_default(),
+                _ => return,
+            };
+            match StreamReply::deserialize_json_lenient(text) {
+                Ok(StreamReply { result: Some(answer), .. }) => {
+                    let mut transcript = Transcript::from_text(answer.text);
+                    if !answer.lang.is_empty() && answer.lang != "auto" {
+                        transcript.language = Some(answer.lang);
+                    }
+                    result = Some(Ok(transcript));
+                }
+                Ok(StreamReply { partial: Some(mut words), .. }) => {
+                    words.confirmed.push_str(&words.tentative);
+                    partial(words.confirmed);
+                }
+                Ok(StreamReply { error: Some(why), .. }) => result = Some(Err(why)),
+                _ => result = Some(Err("unexpected STT stream response".into())),
+            }
+        });
+        if let Some(result) = result {
+            return result.map(Some);
+        }
+        match read {
+            Ok(()) => Ok(None),
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut | std::io::ErrorKind::Interrupted) => Ok(None),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    pub(super) fn finish(
+        mut self, samples: &[f32], cancelled: &dyn Fn() -> bool, partial: &mut dyn FnMut(String),
+    ) -> Result<Transcript, String> {
+        self.push(samples, true, cancelled)?;
+        self.socket.send(WsSend::Text(END_UTTERANCE.into())).map_err(|e| e.to_string())?;
+        self.socket.set_read_timeout(POLL);
+        let mut watch = ProgressWatch::new(Instant::now());
+        while !cancelled() {
+            if let Some(transcript) = self.receive(&mut |text| {
+                watch.progress(Instant::now());
+                partial(text);
+            })? {
+                return Ok(transcript);
+            }
+            if watch.stalled(Instant::now(), STALL_AFTER) {
+                return Err("STT stream stopped responding".into());
+            }
+        }
+        Err("cancelled".into())
     }
 }
 
