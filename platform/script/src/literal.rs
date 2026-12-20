@@ -299,26 +299,26 @@ pub fn literal(op: u32, req: &mut LiteralReq) -> bool {
         LIT_EDIT_MODE => ON.load(Ordering::Relaxed),
         LIT_SET_EDITED => {
             // SAFETY: `edited` names live literals for this call
-            let edited = unsafe { &*req.edited }.edited.clone();
+            let edited = &unsafe { &*req.edited }.edited;
             update(|live| {
-                if live.edited == edited {
+                if live.edited == *edited {
                     return false;
                 }
-                live.edited = edited;
+                live.edited = edited.clone();
                 true
             })
         }
         LIT_SET_SOURCE => {
             let module = req.module;
-            let origins = req.origins.to_vec();
+            let origins = req.origins;
             update(|live| {
-                if live.sources.get(module).map_or(origins.is_empty(), |old| *old == origins) {
+                if live.sources.get(module).map_or(origins.is_empty(), |old| old.as_slice() == origins) {
                     return false;
                 }
                 if origins.is_empty() {
                     live.sources.remove(module);
                 } else {
-                    live.sources.insert(module.to_string(), origins);
+                    live.sources.insert(module.to_string(), origins.to_vec());
                 }
                 true
             })

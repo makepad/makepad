@@ -13,6 +13,23 @@ fn test_vm() -> ScriptVm<'static> {
     vm
 }
 
+#[test]
+fn pod_arrays_use_aligned_element_size_for_construction_and_indexing() {
+    let mut vm = test_vm();
+    let src = r#"
+        use mod.pod.*
+        let Block = struct{a: array{vec4f 2}, b: array{vec3f 2}, last: f32}
+        let a = array(vec4f(1, 2, 3, 4), vec4f(5, 6, 7, 8))
+        let b = array(vec3f(9, 10, 11), vec3f(12, 13, 14))
+        let p = Block(a, b, 15f)
+        a[0].w == 4f && a[1].x == 5f && p.a[1].w == 8f && p.b[1].z == 14f && p.last == 15f
+    "#;
+    let result = vm.eval(ScriptMod::new("", "", "vector_arrays.splash", 0, 0, src, &[]));
+    let errors = vm.take_errors();
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(result.as_bool(), Some(true));
+}
+
 // Pod structs, a pod built from them, and a shader that builds one of them and an array (the
 // compiler makes the array's type on the heap) compiled on every run.
 const MODULE: &str = "use mod.pod.*

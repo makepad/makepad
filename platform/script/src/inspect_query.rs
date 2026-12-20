@@ -56,15 +56,18 @@ fn serve(base: &ScriptVmBase) {
     let Some(id) = vm_of(base) else { return };
     let mine: Vec<(u32, u64, Job, Sender<Vec<String>>)> = {
         let Ok(mut p) = PENDING.lock() else { return };
-        let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut *p).into_iter().partition(|j| j.0 == id);
-        *p = rest;
-        ANY_PENDING.store(!p.is_empty(), Relaxed);
-        mine
+        // (the table keeps `rest`)
+        relax_api::process_heap(|| {
+            let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut *p).into_iter().partition(|j| j.0 == id);
+            *p = rest;
+            ANY_PENDING.store(!p.is_empty(), Relaxed);
+            mine
+        })
     };
     for (_, _, job, tx) in mine {
         let lines = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(base))).unwrap_or_else(|_| vec![err("the query panicked while reading the VM")]);
         // (the asker reads the answer past this program's end)
-        let _ = tx.send(relax_api::process_heap(|| lines.clone()));
+        let _ = relax_api::process_heap(|| tx.send(lines.clone()));
     }
 }
 
@@ -818,7 +821,8 @@ pub(crate) fn line_probe_check(base: &ScriptVmBase, body: usize, ip: usize) {
             let Ok(mut t) = t.try_borrow_mut() else { return Vec::new() };
             let key = (base as *const ScriptVmBase as usize, base.code.bodies.epoch(), LINE_PROBE_GEN.load(Relaxed));
             if (t.base, t.epoch, t.generation) != key {
-                *t = targets_of(base);
+                // (the thread may serve other programs after this one ends)
+                *t = relax_api::process_heap(|| targets_of(base));
                 (t.base, t.epoch, t.generation) = key;
             }
             if !t.bodies.contains(&(body as u16)) {
@@ -961,7 +965,8 @@ fn record_line_probe(base: &ScriptVmBase, id: u32, body: usize, ip: usize) {
             if p.recent.len() >= PROBE_KEPT {
                 p.recent.pop_front();
             }
-            p.recent.push_back((crate::inspect_registry::now_ms_pub(), vm, vals));
+            // (the probe keeps the values past this program's end)
+            relax_api::process_heap(|| p.recent.push_back((crate::inspect_registry::now_ms_pub(), vm, vals.clone())));
         }
     }
 }

@@ -1,21 +1,29 @@
 //! Shader packs: draw shaders compiled ahead of time. A pack holds, per
-//! draw shader, its GLSL ES 3.0 code (what the WebGL2 backend runs) and the
-//! compiler's reflection of it (the io with its pod types, samplers, uniform
-//! buffer bindings, scope uniforms, table constants: everything the draw
-//! path builds the shader's mapping from), serialised into versioned bytes
-//! and keyed by a hash of the shader's source.
+//! draw shader, its GLSL ES 3.0 code (what the WebGL2 backend runs), its
+//! portable WGSL module with the module's bindings (what the WebGPU backend
+//! runs) and the compiler's reflection both share (the io with its pod
+//! types, samplers, uniform buffer bindings, scope uniforms, table
+//! constants: everything the draw path builds the shader's mapping from),
+//! serialised into versioned bytes and keyed by a hash of the shader's
+//! source. One key serves both languages.
 //!
 //! - Recording (any build with the compiler: native, or the web build a
 //!   trace host runs): [`ShaderPacks::record_enabled`] makes every draw shader
-//!   that is applied also run the web build's GLSL compile and keep the
-//!   result; [`ShaderPacks::take_recording`] serialises it.
+//!   that is applied also run the web build's GLSL compile and its WGSL
+//!   compile without `f16` (any WebGPU device runs it) and keep the result;
+//!   [`ShaderPacks::take_recording`] serialises it. A shader the WGSL
+//!   backend cannot express, or whose WGSL compile reflects otherwise than
+//!   its GLSL one, is kept without WGSL, with a warning.
 //! - Use: [`ShaderPacks::install`]. The web build's draw-shader compile
 //!   looks a shader's key up first; a hit deserialises the entry and builds
 //!   the mapping from it exactly as a compile's reflection is built
-//!   (`CxDrawShaderMapping::from_desc`), with no compile. Built with
+//!   (`CxDrawShaderMapping::from_desc`), with no compile: the GLSL on a
+//!   WebGL2 page, the WGSL on a WebGPU page. Built with
 //!   `--cfg makepad_precompiled_shaders` the web build does not contain the
 //!   shader compiler at all: a miss is logged with the shader's name and
-//!   source location and draws nothing.
+//!   source location and draws nothing, and such a build draws with WebGPU
+//!   only when every entry of its packs carries WGSL
+//!   ([`ShaderPacks::has_wgsl`]).
 //!
 //! The layouts (offsets, strides, uniform packing) are not in the pack: the
 //! mapping computes them from the io for the target it runs on, as after a
@@ -51,14 +59,18 @@
 //! it, the value recorded with the shader is used.
 use relax_api::relax_api;
 use crate::{heap::ScriptHeap, pod::*, shader::*, tokenizer::ScriptTokenTag, value::*, shader_reflection::*, *};
+use crate::shader_ir_wgsl::{
+    WgslBindingTable, WgslSamplerBinding, WgslStorageBinding, WgslTextureBinding, WgslTextureDim, WgslUniformBinding, WgslUniformKind,
+};
 use makepad_live_id::*;
 use std::collections::{HashMap, HashSet};
 /// Bumped whenever the key's recipe or the pack's layout changes; a pack of
 /// another version is refused.
-const SHADER_PACK_VERSION: u32 = 5;
+const SHADER_PACK_VERSION: u32 = 6;
 const SHADER_PACK_MAGIC: &[u8; 4] = b"MPSP";
 
-/// One draw shader of a pack: its GLSL ES 3.0 code and reflection.
+/// One draw shader of a pack: its GLSL ES 3.0 code, its WGSL and the
+/// reflection both share.
 #[relax_api(handle, eq, clone, run)]
 #[derive(Clone, Debug, PartialEq)]
 pub struct ShaderPackEntry {
@@ -68,6 +80,8 @@ pub struct ShaderPackEntry {
     pub name: String,
     pub vertex: String,
     pub fragment: String,
+    /// None for a shader recorded without WGSL (see the module docs).
+    pub wgsl: Option<PackWgsl>,
     /// The pod types `io` refers to by index.
     pub pod_types: Vec<PackPodType>,
     /// The io in the compiler's order.
@@ -82,6 +96,19 @@ pub struct ShaderPackEntry {
     pub scope_uniform_buffer_index: Option<u32>,
     /// The shader reads `draw_pass.time`.
     pub uses_time: bool,
+}
+
+/// A pack entry's WGSL: the module of both entry points as a WebGPU page
+/// compiles it without `f16` (`WgslEmitOptions::webgpu(false)`), and what
+/// its pipeline binds (the web backend's `WgslShaderLayout`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PackWgsl {
+    pub code: String,
+    /// The binding of the draw's texture slot 0.
+    pub texture_binding_base: u32,
+    pub geometry_slots: u32,
+    pub instance_slots: u32,
+    pub bindings: WgslBindingTable,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -702,6 +729,16 @@ impl ShaderPackEntry {
             return_facts: Box::default(),
         }
     }
+
+    /// [`Self::to_desc`] for the entry's WGSL: a WebGPU pipeline binds by the
+    /// module's binding table, so the GLSL texture bindings are left out (as a
+    /// WGSL compile's reflection has none).
+    #[relax_api(run)]
+    pub fn to_wgsl_desc(&self, heap: &ScriptHeap, io_self: ScriptObject) -> DrawShaderDesc {
+        let mut desc = self.to_desc(heap, io_self);
+        desc.glsl_texture_bindings.clear();
+        desc
+    }
 }
 
 fn resolve_path(heap: &ScriptHeap, io_self: ScriptObject, path: &[u64]) -> Option<ScriptObject> {
@@ -825,6 +862,58 @@ pub(crate) fn pack_entry_from_desc(
     fns: &[ScriptObject],
 ) -> Result<ShaderPackEntry, String> {
     let heap = vm.heap();
+    let (pod_types, io) = pack_io(desc)?;
+    let mut paths = ScopePaths::new(&vm.bx, io_self, fns);
+    let mut scope_uniforms = Vec::new();
+    for su in &desc.scope_uniforms {
+        let source = match &su.source {
+            DrawShaderDescScope::Const(i) => PackScopeSource::Const(*i as u32),
+            DrawShaderDescScope::Fixed(values) => PackScopeSource::Fixed(values.to_vec()),
+            DrawShaderDescScope::Scope(obj, key) => {
+                let mut recorded = vec![0.0f32; su.slots];
+                let value = heap.scope_value(*obj, *key, NoTrap);
+                write_pack_value(heap, value, &mut recorded);
+                match paths.find(*obj) {
+                    Some(path) => PackScopeSource::Path { path, key: key.0, recorded },
+                    None => {
+                        makepad_error_log::warning!(
+                            "shader pack: '{}' scope uniform `{}` has no path from the shader object; its recorded value is used",
+                            name,
+                            key
+                        );
+                        PackScopeSource::Fixed(recorded)
+                    }
+                }
+            }
+        };
+        scope_uniforms.push(PackScopeUniform { shader_name: su.shader_name.0, slots: su.slots as u32, source });
+    }
+    Ok(ShaderPackEntry {
+        key,
+        name,
+        vertex,
+        fragment,
+        wgsl: None,
+        pod_types,
+        io,
+        samplers: desc.samplers.clone(),
+        glsl_texture_bindings: desc.glsl_texture_bindings.clone(),
+        scope_uniforms,
+        table_consts: desc
+            .table_consts
+            .iter()
+            .map(|tc| PackTableConst { shader_name: tc.shader_name().0, doc: tc.doc().to_owned(), value: tc.value() })
+            .collect(),
+        uniform_buffer_bindings: (0..desc.uniform_buffer_bindings.len()).map(|i| (desc.uniform_buffer_bindings.binding_name(i).0, desc.uniform_buffer_bindings.binding_index(i) as u32)).collect(),
+        scope_uniform_buffer_index: desc.uniform_buffer_bindings.scope_uniform_buffer_index().map(|i| i as u32),
+        uses_time: desc.uses_time(),
+    })
+}
+
+/// A compile's io as a pack entry keeps it: the rows and the pod types they
+/// refer to by index.
+#[cfg(not(all(target_arch = "wasm32", makepad_precompiled_shaders)))]
+fn pack_io(desc: &DrawShaderDesc) -> Result<(Vec<PackPodType>, Vec<PackIo>), String> {
     let mut pod_types = Vec::new();
     let mut io = Vec::new();
     for d in &desc.io {
@@ -856,50 +945,49 @@ pub(crate) fn pack_entry_from_desc(
             block_name: d.block_name.to_string(),
         });
     }
-    let mut paths = ScopePaths::new(&vm.bx, io_self, fns);
-    let mut scope_uniforms = Vec::new();
-    for su in &desc.scope_uniforms {
-        let source = match &su.source {
-            DrawShaderDescScope::Const(i) => PackScopeSource::Const(*i as u32),
-            DrawShaderDescScope::Fixed(values) => PackScopeSource::Fixed(values.to_vec()),
-            DrawShaderDescScope::Scope(obj, key) => {
-                let mut recorded = vec![0.0f32; su.slots];
-                let value = heap.scope_value(*obj, *key, NoTrap);
-                write_pack_value(heap, value, &mut recorded);
-                match paths.find(*obj) {
-                    Some(path) => PackScopeSource::Path { path, key: key.0, recorded },
-                    None => {
-                        makepad_error_log::warning!(
-                            "shader pack: '{}' scope uniform `{}` has no path from the shader object; its recorded value is used",
-                            name,
-                            key
-                        );
-                        PackScopeSource::Fixed(recorded)
-                    }
-                }
-            }
-        };
-        scope_uniforms.push(PackScopeUniform { shader_name: su.shader_name.0, slots: su.slots as u32, source });
+    Ok((pod_types, io))
+}
+
+/// The first part of the reflection two compiles of one shader disagree on,
+/// the GLSL texture bindings aside (only a GLSL compile has them): a pack
+/// entry keeps one reflection for its GLSL and its WGSL.
+#[cfg(not(all(target_arch = "wasm32", makepad_precompiled_shaders)))]
+fn reflection_difference(a: &DrawShaderDesc, b: &DrawShaderDesc) -> Option<&'static str> {
+    if pack_io(a) != pack_io(b) {
+        return Some("io");
     }
-    Ok(ShaderPackEntry {
-        key,
-        name,
-        vertex,
-        fragment,
-        pod_types,
-        io,
-        samplers: desc.samplers.clone(),
-        glsl_texture_bindings: desc.glsl_texture_bindings.clone(),
-        scope_uniforms,
-        table_consts: desc
-            .table_consts
-            .iter()
-            .map(|tc| PackTableConst { shader_name: tc.shader_name().0, doc: tc.doc().to_owned(), value: tc.value() })
-            .collect(),
-        uniform_buffer_bindings: (0..desc.uniform_buffer_bindings.len()).map(|i| (desc.uniform_buffer_bindings.binding_name(i).0, desc.uniform_buffer_bindings.binding_index(i) as u32)).collect(),
-        scope_uniform_buffer_index: desc.uniform_buffer_bindings.scope_uniform_buffer_index().map(|i| i as u32),
-        uses_time: desc.uses_time(),
-    })
+    if a.samplers != b.samplers {
+        return Some("samplers");
+    }
+    let same_scope = a.scope_uniforms.len() == b.scope_uniforms.len()
+        && a.scope_uniforms.iter().zip(&b.scope_uniforms).all(|(a, b)| {
+            a.shader_name == b.shader_name
+                && a.slots == b.slots
+                && match (&a.source, &b.source) {
+                    (DrawShaderDescScope::Scope(ao, ak), DrawShaderDescScope::Scope(bo, bk)) => ao == bo && ak == bk,
+                    (DrawShaderDescScope::Const(a), DrawShaderDescScope::Const(b)) => a == b,
+                    (DrawShaderDescScope::Fixed(a), DrawShaderDescScope::Fixed(b)) => a == b,
+                    _ => false,
+                }
+        });
+    if !same_scope {
+        return Some("scope_uniforms");
+    }
+    let consts = |d: &DrawShaderDesc| d.table_consts.iter().map(|t| (t.shader_name(), t.doc().to_owned(), t.value())).collect::<Vec<_>>();
+    if consts(a) != consts(b) {
+        return Some("table_consts");
+    }
+    let buffers = |d: &DrawShaderDesc| {
+        let b = &d.uniform_buffer_bindings;
+        ((0..b.len()).map(|i| (b.binding_name(i), b.binding_index(i))).collect::<Vec<_>>(), b.scope_uniform_buffer_index())
+    };
+    if buffers(a) != buffers(b) {
+        return Some("uniform_buffer_bindings");
+    }
+    if a.uses_time != b.uses_time {
+        return Some("uses_time");
+    }
+    None
 }
 
 /// Paths of names from a shader object to the objects its scope uniforms
@@ -985,7 +1073,10 @@ impl<'a> ScopePaths<'a> {
 //
 // "MPSP", version u32, string count u32, strings (len u32 + utf-8), entry
 // count u32, then per entry: key u64, byte length u32, the entry. Numbers
-// are little endian; the GLSL texts are strings shared between entries.
+// are little endian; the GLSL and WGSL texts are strings shared between
+// entries. An entry starts with its name, its GLSL texts and its WGSL text
+// (an optional string index), so installing a pack reads which entries
+// carry WGSL without reading the rest.
 
 const VECS: [ScriptPodVec; 15] = [
     ScriptPodVec::Vec2f,
@@ -1042,6 +1133,20 @@ const FILTERS: [SamplerFilter; 2] = [SamplerFilter::Nearest, SamplerFilter::Line
 const ADDRESSES: [SamplerAddress; 4] =
     [SamplerAddress::Repeat, SamplerAddress::ClampToEdge, SamplerAddress::ClampToZero, SamplerAddress::MirroredRepeat];
 const COORDS: [SamplerCoord; 2] = [SamplerCoord::Normalized, SamplerCoord::Pixel];
+const WGSL_UNIFORMS: [WgslUniformKind; 6] = [
+    WgslUniformKind::DrawPass,
+    WgslUniformKind::DrawList,
+    WgslUniformKind::DrawCall,
+    WgslUniformKind::User,
+    WgslUniformKind::Live,
+    WgslUniformKind::Custom,
+];
+const WGSL_DIMS: [WgslTextureDim; 5] =
+    [WgslTextureDim::D2, WgslTextureDim::D2Array, WgslTextureDim::D3, WgslTextureDim::Cube, WgslTextureDim::CubeArray];
+// A WGSL texture's flags (depth, filterable, xr depth) and a sampler's
+// (filtering, compare), as bits of one byte.
+const WGSL_TEXTURE_FLAGS: u8 = 0b111;
+const WGSL_SAMPLER_FLAGS: u8 = 0b11;
 
 fn code_of<T: PartialEq>(table: &[T], v: &T) -> u8 {
     table.iter().position(|t| t == v).unwrap_or(0) as u8
@@ -1084,10 +1189,56 @@ impl PackWriter {
         }
     }
 
-    fn entry(&mut self, e: &ShaderPackEntry, vertex: u32, fragment: u32) {
+    fn wgsl(&mut self, w: &PackWgsl) {
+        self.u32(w.texture_binding_base);
+        self.u32(w.geometry_slots);
+        self.u32(w.instance_slots);
+        let b = &w.bindings;
+        self.u32(b.resource_group);
+        self.len(b.uniforms.len());
+        for u in &b.uniforms {
+            self.u64(u.name.0);
+            self.u8(code_of(&WGSL_UNIFORMS, &u.kind));
+            self.u32(u.group);
+            self.u32(u.binding);
+            self.u32(u.size);
+        }
+        self.len(b.textures.len());
+        for t in &b.textures {
+            self.u64(t.name.0);
+            self.u32(t.binding);
+            self.u8(code_of(&WGSL_DIMS, &t.dim));
+            self.u8(t.depth as u8 | (t.filterable as u8) << 1 | (t.xr_depth as u8) << 2);
+        }
+        self.len(b.samplers.len());
+        for s in &b.samplers {
+            self.u32(s.index);
+            self.u32(s.binding);
+            self.u8(s.filtering as u8 | (s.compare as u8) << 1);
+        }
+        self.len(b.storage_buffers.len());
+        for s in &b.storage_buffers {
+            self.u64(s.name.0);
+            self.u32(s.binding);
+        }
+        match b.instance {
+            Some((group, binding)) => {
+                self.u8(1);
+                self.u32(group);
+                self.u32(binding);
+            }
+            None => self.u8(0),
+        }
+    }
+
+    fn entry(&mut self, e: &ShaderPackEntry, vertex: u32, fragment: u32, wgsl: Option<u32>) {
         self.str(&e.name);
         self.u32(vertex);
         self.u32(fragment);
+        self.opt(wgsl);
+        if let Some(w) = &e.wgsl {
+            self.wgsl(w);
+        }
         self.len(e.pod_types.len());
         for t in &e.pod_types {
             self.u64(t.name);
@@ -1261,7 +1412,8 @@ fn write_pack(entries: &[ShaderPackEntry]) -> Vec<u8> {
     for e in entries {
         let v = string(&e.vertex, &mut strings);
         let f = string(&e.fragment, &mut strings);
-        codes.push((v, f));
+        let w = e.wgsl.as_ref().map(|w| string(&w.code, &mut strings));
+        codes.push((v, f, w));
     }
     let mut w = PackWriter { out: Vec::new() };
     w.out.extend_from_slice(SHADER_PACK_MAGIC);
@@ -1271,11 +1423,11 @@ fn write_pack(entries: &[ShaderPackEntry]) -> Vec<u8> {
         w.str(s);
     }
     w.len(entries.len());
-    for (e, (v, f)) in entries.iter().zip(codes) {
+    for (e, (v, f, wgsl)) in entries.iter().zip(codes) {
         w.u64(e.key);
         let at = w.out.len();
         w.u32(0);
-        w.entry(e, v, f);
+        w.entry(e, v, f, wgsl);
         let len = (w.out.len() - at - 4) as u32;
         w.out[at..at + 4].copy_from_slice(&len.to_le_bytes());
     }
@@ -1295,7 +1447,7 @@ pub fn read_shader_pack(bytes: &[u8]) -> Result<Vec<ShaderPackEntry>, String> {
 fn read_pack(bytes: &[u8]) -> Result<Vec<ShaderPackEntry>, String> {
     let strings = read_strings(bytes)?;
     let mut entries = Vec::new();
-    for (key, offset) in read_index(bytes)? {
+    for (key, offset, _) in read_index(bytes)? {
         entries.push(PackReader { bytes, at: offset }.entry(key, &strings)?);
     }
     Ok(entries)
@@ -1344,14 +1496,82 @@ impl<'a> PackReader<'a> {
         table.get(i).copied().ok_or_else(|| "a shader pack holds an unknown code".to_string())
     }
 
-    fn entry(&mut self, key: u64, strings: &[&str]) -> Result<ShaderPackEntry, String> {
-        let name = self.str()?.to_string();
-        let code = |r: &mut Self| -> Result<String, String> {
-            let i = r.len()?;
-            strings.get(i).map(|s| s.to_string()).ok_or_else(|| "a shader pack entry names no code".to_string())
+    /// An entry's start: its name, the string indices of its GLSL texts and
+    /// of its WGSL text.
+    fn head(&mut self) -> Result<(&'a str, u32, u32, Option<u32>), String> {
+        Ok((self.str()?, self.u32()?, self.u32()?, self.opt()?))
+    }
+
+    /// What an entry's WGSL binds (after its text's index).
+    fn wgsl(&mut self, code: String) -> Result<PackWgsl, String> {
+        let texture_binding_base = self.u32()?;
+        let geometry_slots = self.u32()?;
+        let instance_slots = self.u32()?;
+        let resource_group = self.u32()?;
+        let n = self.len()?;
+        let mut uniforms = Vec::with_capacity(n.min(1024));
+        for _ in 0..n {
+            uniforms.push(WgslUniformBinding {
+                name: LiveId(self.u64()?),
+                kind: self.code(&WGSL_UNIFORMS)?,
+                group: self.u32()?,
+                binding: self.u32()?,
+                size: self.u32()?,
+            });
+        }
+        let n = self.len()?;
+        let mut textures = Vec::with_capacity(n.min(1024));
+        for _ in 0..n {
+            let name = LiveId(self.u64()?);
+            let binding = self.u32()?;
+            let dim = self.code(&WGSL_DIMS)?;
+            let flags = self.u8()?;
+            if flags & !WGSL_TEXTURE_FLAGS != 0 {
+                return Err("a shader pack holds an unknown WGSL texture flag".into());
+            }
+            textures.push(WgslTextureBinding { name, binding, dim, depth: flags & 1 != 0, filterable: flags & 2 != 0, xr_depth: flags & 4 != 0 });
+        }
+        let n = self.len()?;
+        let mut samplers = Vec::with_capacity(n.min(1024));
+        for _ in 0..n {
+            let index = self.u32()?;
+            let binding = self.u32()?;
+            let flags = self.u8()?;
+            if flags & !WGSL_SAMPLER_FLAGS != 0 {
+                return Err("a shader pack holds an unknown WGSL sampler flag".into());
+            }
+            samplers.push(WgslSamplerBinding { index, binding, filtering: flags & 1 != 0, compare: flags & 2 != 0 });
+        }
+        let n = self.len()?;
+        let mut storage_buffers = Vec::with_capacity(n.min(1024));
+        for _ in 0..n {
+            storage_buffers.push(WgslStorageBinding { name: LiveId(self.u64()?), binding: self.u32()? });
+        }
+        let instance = match self.u8()? {
+            0 => None,
+            _ => Some((self.u32()?, self.u32()?)),
         };
-        let vertex = code(self)?;
-        let fragment = code(self)?;
+        Ok(PackWgsl {
+            code,
+            texture_binding_base,
+            geometry_slots,
+            instance_slots,
+            bindings: WgslBindingTable { resource_group, uniforms, textures, samplers, storage_buffers, instance },
+        })
+    }
+
+    fn entry(&mut self, key: u64, strings: &[&str]) -> Result<ShaderPackEntry, String> {
+        let (name, vertex, fragment, wgsl) = self.head()?;
+        let name = name.to_string();
+        let code = |i: u32| -> Result<String, String> {
+            strings.get(i as usize).map(|s| s.to_string()).ok_or_else(|| "a shader pack entry names no code".to_string())
+        };
+        let vertex = code(vertex)?;
+        let fragment = code(fragment)?;
+        let wgsl = match wgsl {
+            Some(i) => Some(self.wgsl(code(i)?)?),
+            None => None,
+        };
         let n = self.len()?;
         let mut pod_types = Vec::with_capacity(n.min(1024));
         for _ in 0..n {
@@ -1491,6 +1711,7 @@ impl<'a> PackReader<'a> {
             name,
             vertex,
             fragment,
+            wgsl,
             pod_types,
             io,
             samplers,
@@ -1522,8 +1743,9 @@ fn read_strings(bytes: &[u8]) -> Result<Vec<&str>, String> {
     Ok(strings)
 }
 
-/// Each entry's key and where its bytes start, without reading the entries.
-fn read_index(bytes: &[u8]) -> Result<Vec<(u64, usize)>, String> {
+/// Each entry's key, where its bytes start and whether it carries WGSL,
+/// without reading the rest of the entries.
+fn read_index(bytes: &[u8]) -> Result<Vec<(u64, usize, bool)>, String> {
     read_strings(bytes)?;
     let mut r = PackReader { bytes, at: 0 };
     r.take(8)?;
@@ -1539,7 +1761,8 @@ fn read_index(bytes: &[u8]) -> Result<Vec<(u64, usize)>, String> {
         let len = r.len()?;
         let at = r.at;
         r.take(len)?;
-        index.push((key, at));
+        let (_, _, _, wgsl) = PackReader { bytes: &bytes[..at + len], at }.head()?;
+        index.push((key, at, wgsl.is_some()));
     }
     Ok(index)
 }
@@ -1558,7 +1781,8 @@ impl ShaderPackLookup { pub fn entry(&self) -> Option<&ShaderPackEntry> { self.0
 #[derive(Default)]
 pub struct ShaderPacks {
     packs: Vec<Vec<u8>>,
-    index: HashMap<u64, (usize, usize)>,
+    /// By key: the pack, the entry's offset in it and whether it carries WGSL.
+    index: HashMap<u64, (usize, usize, bool)>,
     error: String,
     installed_count: usize,
     #[cfg(not(all(target_arch = "wasm32", makepad_precompiled_shaders)))]
@@ -1581,6 +1805,11 @@ pub const SHADER_PACKS_RECORD_ENABLED: u32 = 1;
 impl ShaderPacks {
     pub fn new() -> Self { Self::default() }
     pub fn is_empty(&self) -> bool { self.index.is_empty() }
+    /// Every installed entry carries WGSL (and there is one): a WebGPU page
+    /// draws all a WebGL2 page draws from these packs, with no compiler.
+    pub fn has_wgsl(&self) -> bool { !self.index.is_empty() && self.index.values().all(|&(_, _, wgsl)| wgsl) }
+    /// The installed entries that carry WGSL.
+    pub fn wgsl_count(&self) -> usize { self.index.values().filter(|&&(_, _, wgsl)| wgsl).count() }
     #[relax_api(run)]
     pub fn view(&self) -> ShaderPacksView<'_> {
         #[cfg(not(all(target_arch = "wasm32", makepad_precompiled_shaders)))]
@@ -1620,13 +1849,13 @@ impl ShaderPacks {
         let index = match read_index(bytes) { Ok(index) => index, Err(error) => { self.error = error; return false; } };
         let at = self.packs.len();
         self.installed_count = index.len();
-        for (key, offset) in index { self.index.insert(key, (at, offset)); }
+        for (key, offset, wgsl) in index { self.index.insert(key, (at, offset, wgsl)); }
         self.packs.push(bytes.to_vec());
         true
     }
     pub fn lookup(&self, key: u64) -> ShaderPackLookup {
         let entry = (|| {
-            let (pack, offset) = *self.index.get(&key)?;
+            let (pack, offset, _) = *self.index.get(&key)?;
             let bytes = &self.packs[pack];
             let strings = read_strings(bytes).ok()?;
             let mut r = PackReader { bytes, at: offset };
@@ -1724,7 +1953,61 @@ fn record_shader_with_key(vm: &mut ScriptVm, shader: ScriptObject, key: u64, mut
     let src = output.glsl().unwrap();
     let desc = DrawShaderDesc::from_output(vm.heap(), &output);
     let name = vm.heap().object_type_name_in_chain(shader).map(|id| id.to_string()).unwrap_or_default();
-    ShaderPackRecord(pack_entry_from_desc(vm, shader, key, name, src.vertex().to_owned(), src.fragment().to_owned(), &desc, &fns))
+    let entry = pack_entry_from_desc(vm, shader, key, name, src.vertex().to_owned(), src.fragment().to_owned(), &desc, &fns);
+    ShaderPackRecord(entry.map(|mut entry| {
+        entry.wgsl = record_wgsl(vm, shader, &entry.name, &desc);
+        entry
+    }))
+}
+
+/// The WGSL beside a recorded entry's GLSL (`glsl`: that compile's
+/// reflection, which the entry keeps for both): None, with a warning, for
+/// a shader the WGSL backend cannot express or whose WGSL compile reflects
+/// otherwise.
+#[cfg(not(all(target_arch = "wasm32", makepad_precompiled_shaders)))]
+fn record_wgsl(vm: &mut ScriptVm, shader: ScriptObject, name: &str, glsl: &DrawShaderDesc) -> Option<PackWgsl> {
+    let (output, source) = match compile_webgpu_draw_shader(vm, shader, false) {
+        Ok(compiled) => compiled,
+        Err(error) => {
+            makepad_error_log::warning!("shader pack: '{}' is packed without WGSL (it does not compile to WGSL): {}", name, error);
+            return None;
+        }
+    };
+    if let Some(part) = reflection_difference(glsl, &DrawShaderDesc::from_output(vm.heap(), &output)) {
+        makepad_error_log::warning!("shader pack: '{}' is packed without WGSL (its WGSL compile reflects `{}` otherwise than its GLSL one)", name, part);
+        return None;
+    }
+    Some(PackWgsl {
+        code: source.wgsl,
+        texture_binding_base: source.texture_binding_base,
+        geometry_slots: source.geometry_slots as u32,
+        instance_slots: source.instance_slots as u32,
+        bindings: source.bindings,
+    })
+}
+
+/// A draw shader's WGSL as a WebGPU page compiles it: the module and its
+/// bindings (`allow_f16`: halves as `f16`, for a device with `shader-f16`;
+/// off, a module every WebGPU device runs), and the compile its reflection
+/// comes from. The error report when it does not compile.
+#[cfg(not(all(target_arch = "wasm32", makepad_precompiled_shaders)))]
+pub fn compile_webgpu_draw_shader(
+    vm: &mut ScriptVm,
+    io_self: ScriptObject,
+    allow_f16: bool,
+) -> Result<(crate::shader_compile::CompiledShader, crate::shader_ir_wgsl::WgslDrawShaderSource), String> {
+    use crate::shader_compile::{compile_shader, ShaderCompileOptions};
+    use crate::shader_ir_wgsl::{compile_draw_shader_wgsl_source_with, WgslEmitOptions};
+    // The options `compile_draw_shader_wgsl_source_with` lowers the IR with (no const
+    // table, no live literals); it lowers it again for the module.
+    let mut opts = ShaderCompileOptions::new(crate::shader_backend::ShaderBackend::Wgsl, false, true, false, false);
+    opts.emit_source = false;
+    let output = compile_shader(vm, io_self, &opts);
+    if output.has_errors() {
+        return Err(output.error_report().to_owned());
+    }
+    let source = compile_draw_shader_wgsl_source_with(vm, io_self, false, &WgslEmitOptions::webgpu(allow_f16))?;
+    Ok((output, source))
 }
 /// What ShaderPackEntry::view answers.
 #[relax_api(plain, run)]
@@ -1734,12 +2017,15 @@ pub struct ShaderPackEntryView<'a> {
     pub name: &'a str,
     pub vertex: &'a str,
     pub fragment: &'a str,
+    /// Null without WGSL.
+    pub wgsl: *const PackWgsl,
 }
 #[relax_api(marked, run)]
 impl ShaderPackEntry {
     #[relax_api(run)]
     pub fn view(&self) -> ShaderPackEntryView<'_> {
-        ShaderPackEntryView { key: self.key, name: &self.name, vertex: &self.vertex, fragment: &self.fragment }
+        let wgsl = self.wgsl.as_ref().map_or(std::ptr::null(), |w| w as *const PackWgsl);
+        ShaderPackEntryView { key: self.key, name: &self.name, vertex: &self.vertex, fragment: &self.fragment, wgsl }
     }
     #[inline]
     pub fn key(&self) -> u64 { self.view().key }
@@ -1749,6 +2035,11 @@ impl ShaderPackEntry {
     pub fn vertex(&self) -> &str { self.view().vertex }
     #[inline]
     pub fn fragment(&self) -> &str { self.view().fragment }
+    #[inline]
+    pub fn wgsl(&self) -> Option<&PackWgsl> {
+        // SAFETY: the WGSL is the entry's own, borrowed from `self`
+        unsafe { self.view().wgsl.as_ref() }
+    }
 }
 
 #[relax_api(handle, run)]
@@ -1785,14 +2076,14 @@ mod tests {
     use super::*;
     use makepad_shader::shader_output::{GLSL_STAGE_FRAGMENT, GLSL_STAGE_VERTEX};
 
-    #[test]
-    fn shader_pack_v5_round_trips_glsl_texture_bindings() {
+    fn glsl_entry(key: u64) -> ShaderPackEntry {
         let repeat = ShaderSampler { address: SamplerAddress::Repeat, ..ShaderSampler::default() };
-        let entry = ShaderPackEntry {
-            key: 1,
+        ShaderPackEntry {
+            key,
             name: "two_samplers".into(),
             vertex: "uniform sampler2D tex_img; void main() { gl_Position = textureLod(tex_img, vec2(0.5), 0.0); }".into(),
             fragment: "uniform sampler2D tex_img, mp_s1_img; out vec4 color; void main() { color = texture(tex_img, vec2(0.5)) + texture(mp_s1_img, vec2(0.5)); }".into(),
+            wgsl: None,
             pod_types: vec![PackPodType { name: 0, kind: PackPodKind::Void }],
             io: vec![PackIo {
                 kind: PackIoKind::Texture(TextureType::Texture2d), name: id!(img).0, ty: 0,
@@ -1810,12 +2101,91 @@ mod tests {
             ],
             scope_uniforms: vec![], table_consts: vec![], uniform_buffer_bindings: vec![],
             scope_uniform_buffer_index: None, uses_time: false,
-        };
-        let mut bytes = write_shader_pack(std::slice::from_ref(&entry));
-        assert_eq!(&bytes[4..8], &5u32.to_le_bytes());
-        assert_eq!(read_shader_pack(&bytes).unwrap(), vec![entry]);
-        bytes[4..8].copy_from_slice(&4u32.to_le_bytes());
-        assert_eq!(read_shader_pack(&bytes).unwrap_err(), "shader pack version 4 (this build reads 5)");
+        }
+    }
+
+    /// The same shader with its WGSL: every kind of binding a module can take.
+    fn dual_entry(key: u64) -> ShaderPackEntry {
+        let uniform = |name, kind, group, binding, size| WgslUniformBinding { name, kind, group, binding, size };
+        ShaderPackEntry {
+            wgsl: Some(PackWgsl {
+                code: "@vertex fn vertex_main() -> @builtin(position) vec4f { return vec4f(0.0); }".into(),
+                texture_binding_base: 3,
+                geometry_slots: 2,
+                instance_slots: 9,
+                bindings: WgslBindingTable {
+                    resource_group: 2,
+                    uniforms: vec![
+                        uniform(id!(draw_pass), WgslUniformKind::DrawPass, 0, 0, 144),
+                        uniform(id!(draw_list), WgslUniformKind::DrawList, 0, 1, 64),
+                        uniform(id!(draw_call), WgslUniformKind::DrawCall, 0, 2, 32),
+                        uniform(id!(user), WgslUniformKind::User, 0, 3, 16),
+                        uniform(id!(live), WgslUniformKind::Live, 0, 4, 48),
+                        uniform(id!(lights), WgslUniformKind::Custom, 2, 0, 256),
+                    ],
+                    textures: vec![
+                        WgslTextureBinding { name: id!(img), binding: 3, dim: WgslTextureDim::D2, depth: false, filterable: true, xr_depth: false },
+                        WgslTextureBinding { name: id!(cube), binding: 4, dim: WgslTextureDim::CubeArray, depth: false, filterable: false, xr_depth: false },
+                        WgslTextureBinding { name: id!(xr_depth), binding: 5, dim: WgslTextureDim::D2Array, depth: true, filterable: false, xr_depth: true },
+                    ],
+                    samplers: vec![
+                        WgslSamplerBinding { index: 0, binding: 6, filtering: true, compare: false },
+                        WgslSamplerBinding { index: 1, binding: 7, filtering: false, compare: true },
+                    ],
+                    storage_buffers: vec![WgslStorageBinding { name: id!(points), binding: 8 }],
+                    instance: Some((1, 0)),
+                },
+            }),
+            ..glsl_entry(key)
+        }
+    }
+
+    #[test]
+    fn shader_pack_v6_round_trips_glsl_and_wgsl_with_one_reflection() {
+        let entries = vec![dual_entry(1), glsl_entry(2), dual_entry(3)];
+        let mut bytes = write_shader_pack(&entries);
+        assert_eq!(&bytes[4..8], &6u32.to_le_bytes());
+        assert_eq!(read_shader_pack(&bytes).unwrap(), entries);
+        // One copy of each text: the second dual entry shares the first's strings.
+        let wgsl = &dual_entry(0).wgsl.unwrap().code;
+        assert_eq!(bytes.windows(wgsl.len()).filter(|w| *w == wgsl.as_bytes()).count(), 1);
+        let one = write_shader_pack(&entries[..1]);
+        let without = write_shader_pack(&[glsl_entry(1)]);
+        assert!(one.len() > without.len() + wgsl.len());
+        // A pack of another version is refused by its version.
+        bytes[4..8].copy_from_slice(&5u32.to_le_bytes());
+        assert_eq!(read_shader_pack(&bytes).unwrap_err(), "shader pack version 5 (this build reads 6)");
+        // An unknown binding flag is refused, not read as another binding: the
+        // last sampler's flags come just before the storage buffer count and name.
+        let mut bad = write_shader_pack(&entries[..1]);
+        let name = id!(points).0.to_le_bytes();
+        let at = bad.windows(8).position(|w| w == name).unwrap();
+        assert_eq!((bad[at - 5], &bad[at - 4..at]), (0b10, &1u32.to_le_bytes()[..]));
+        bad[at - 5] = 0b110;
+        assert_eq!(read_shader_pack(&bad).unwrap_err(), "a shader pack holds an unknown WGSL sampler flag");
+    }
+
+    #[test]
+    fn installed_packs_say_whether_every_entry_carries_wgsl() {
+        let mut packs = ShaderPacks::new();
+        assert!(!packs.has_wgsl());
+        assert!(packs.install(&write_shader_pack(&[dual_entry(1), dual_entry(2)])));
+        assert!(packs.has_wgsl());
+        assert_eq!(packs.wgsl_count(), 2);
+        let lookup = packs.lookup(2);
+        let entry = lookup.entry().unwrap();
+        assert_eq!(entry.wgsl(), dual_entry(2).wgsl.as_ref());
+        // The WGSL description binds by the module's table: no GLSL texture bindings.
+        let vm = crate::vm::ScriptVmBase::new();
+        assert!(entry.to_wgsl_desc(&vm.heap, ScriptObject::ZERO).glsl_texture_bindings().is_empty());
+        assert_eq!(entry.to_desc(&vm.heap, ScriptObject::ZERO).glsl_texture_bindings().len(), 2);
+        // One GLSL-only entry and a WebGPU page could not draw everything.
+        assert!(packs.install(&write_shader_pack(&[glsl_entry(3)])));
+        assert!(!packs.has_wgsl());
+        assert_eq!(packs.wgsl_count(), 2);
+        assert_eq!(packs.lookup(3).entry().unwrap().wgsl(), None);
+        assert!(!packs.install(b"MPSP\x05\0\0\0"));
+        assert_eq!(packs.error(), "shader pack version 5 (this build reads 6)");
     }
 }
 

@@ -55,6 +55,7 @@ const REVIEWED: &[Entry] = &[
     ("shader_pack.rs", "pack_entry_from_desc", "vec!(su.slots)", 1, Host),
     ("shader_pack.rs", "write_pack", "Vec::with_capacity(entries.len())", 1, Host),
     ("shader_pack.rs", "PackReader<'a>::entry", "Vec::with_capacity(n.min(1024))", 8, Constant),
+    ("shader_pack.rs", "PackReader<'a>::wgsl", "Vec::with_capacity(n.min(1024))", 4, Constant),
     ("shader_pack.rs", "read_strings", "Vec::with_capacity(n.min(1 << 16))", 1, Constant),
     ("shader_pack.rs", "read_index", "Vec::with_capacity(n.min(1 << 16))", 1, Constant),
     ("string.rs", "regex_find_all", "vec!(num_slots)", 1, Gap("capture-slots")),

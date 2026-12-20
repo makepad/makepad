@@ -14,7 +14,9 @@
 //! conforming engine: always), and otherwise copies or fills with plain
 //! 8-byte and 1-byte loads and stores, with `memory.copy`'s overlap
 //! semantics. An access past the memory's true end still traps there.
-//! Applies only to a module whose memory 0 is shared.
+//! Applies only to a module whose memory 0 is shared; a module that has
+//! the two functions already keeps them (running the pass again changes
+//! nothing).
 
 use super::ir::*;
 
@@ -50,9 +52,13 @@ pub fn run(module: &mut Module) -> usize {
     if !shared_memory(module) {
         return 0;
     }
+    // the two functions (by their code) keep their own bulk instructions
+    let (copy_body, fill_body) = (copy_func(0).body, fill_func(0).body);
+    let helper = |f: &Func| f.body == copy_body || f.body == fill_body;
     let sites = module
         .funcs
         .iter()
+        .filter(|f| !helper(f))
         .flat_map(|f| f.body.iter())
         .filter(|i| matches!(i, Instr::MemoryCopy { dst: 0, src: 0 } | Instr::MemoryFill(0)))
         .count();
@@ -68,9 +74,18 @@ pub fn run(module: &mut Module) -> usize {
         }
     };
     let imported = module.num_imported_funcs();
-    let copy = imported + module.funcs.len() as u32;
-    let fill = copy + 1;
-    for func in &mut module.funcs {
+    let index = |module: &Module, body: &[Instr]| module.funcs.iter().position(|f| f.ty == ty && f.body == body).map(|k| imported + k as u32);
+    let add = |module: &mut Module, body: &[Instr], func: fn(u32) -> Func, name: &str| index(module, body).unwrap_or_else(|| {
+        let at = imported + module.funcs.len() as u32;
+        module.funcs.push(func(ty));
+        if let Some(names) = &mut module.names {
+            names.funcs.push((at, name.into()));
+        }
+        at
+    });
+    let copy = add(module, &copy_body, copy_func, "__shared_memory_copy");
+    let fill = add(module, &fill_body, fill_func, "__shared_memory_fill");
+    for func in module.funcs.iter_mut().filter(|f| !helper(&**f)) {
         for instr in &mut func.body {
             match instr {
                 Instr::MemoryCopy { dst: 0, src: 0 } => *instr = Instr::Call(copy),
@@ -78,12 +93,6 @@ pub fn run(module: &mut Module) -> usize {
                 _ => {}
             }
         }
-    }
-    module.funcs.push(copy_func(ty));
-    module.funcs.push(fill_func(ty));
-    if let Some(names) = &mut module.names {
-        names.funcs.push((copy, "__shared_memory_copy".into()));
-        names.funcs.push((fill, "__shared_memory_fill".into()));
     }
     sites
 }

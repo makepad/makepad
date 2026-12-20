@@ -184,7 +184,7 @@ pub fn census_record(vm: &mut ScriptVm) {
 fn note_other_vm(module_path: &'static str) {
     if RECORDING.load(std::sync::atomic::Ordering::Relaxed) {
         if let Ok(mut other) = OTHER_VMS.lock() {
-            other.insert(module_path);
+            relax_api::process_heap(|| other.insert(module_path));
         }
     }
 }

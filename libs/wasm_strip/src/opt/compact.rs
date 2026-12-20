@@ -1,9 +1,7 @@
 //! Index compaction: structurally equal types become one, unused types go,
 //! and types, defined globals and defined functions are numbered by how often
-//! they are referenced, so the most used ones get one-byte LEB indices.
-//! Function order is also code order; outside the one-byte range the
-//! original order is kept, since it keeps related code together for the
-//! compressor (see `order`).
+//! they are referenced. Within each LEB width, keep related code together
+//! for the compressor (see `order`).
 
 use super::dce::canonical_types;
 use super::ir::*;
@@ -14,9 +12,6 @@ pub fn run(module: &mut Module) {
     order_globals(module);
     order_funcs(module);
 }
-
-/// How many indices fit a one-byte LEB.
-const ONE_BYTE: usize = 128;
 
 #[derive(Default)]
 struct Counts {
@@ -139,41 +134,52 @@ fn order_globals(module: &mut Module) {
     .apply(module);
 }
 
-/// The most referenced defined functions take the one-byte indices left
-/// after the imports, in their original relative order; the rest keep
-/// theirs.
+/// Allocate short indices by frequency even when the imports alone
+/// exhaust the one-byte range. Preserve order within each width.
 fn order_funcs(module: &mut Module) {
-    let counts = count(module);
     let imported = module.num_imported_funcs() as usize;
-    let total = counts.funcs.len();
-    let room = ONE_BYTE.saturating_sub(imported);
-    if total - imported <= room {
+    let total = imported + module.funcs.len();
+    let bands = [1 << 7, 1 << 14, 1 << 21, 1 << 28];
+    if !bands.iter().any(|&end| imported < end && end < total) {
         return;
     }
-    let mut by_count: Vec<usize> = (imported..total).collect();
-    by_count.sort_by(|a, b| counts.funcs[*b].cmp(&counts.funcs[*a]).then(a.cmp(b)));
-    let mut hot = vec![false; total];
-    for f in by_count.iter().take(room) {
-        hot[*f] = true;
+    let counts = count(module);
+    let mut order: Vec<_> = (imported..total).collect();
+    order.sort_unstable_by_key(|&f| (std::cmp::Reverse(counts.funcs[f]), f));
+    let mut start = 0;
+    for end in bands.into_iter().chain([total]) {
+        let stop = end.min(total).saturating_sub(imported);
+        order[start..stop].sort_unstable();
+        start = stop;
     }
-    let mut map: Vec<u32> = (0..imported as u32).collect();
-    map.resize(total, 0);
-    let mut next = imported as u32;
-    for f in imported..total {
-        if hot[f] {
-            map[f] = next;
-            next += 1;
-        }
-    }
-    for f in imported..total {
-        if !hot[f] {
-            map[f] = next;
-            next += 1;
-        }
+    let mut map: Vec<_> = (0..total as u32).collect();
+    for (new, old) in order.into_iter().enumerate() {
+        map[old] = (new + imported) as u32;
     }
     Remap {
         funcs: Some(map),
         ..Remap::default()
     }
     .apply(module);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frequent_calls_use_two_bytes_after_many_imports() {
+        let mut m = Module {
+            types: vec![FuncType::default()],
+            imports: (0..128).map(|i| Import {
+                module: "env".into(), name: format!("fn{i}"), desc: ImportDesc::Func(0),
+            }).collect(),
+            funcs: vec![Func { ty: 0, locals: vec![], body: vec![Instr::End] }; 16384 - 128 + 1],
+            ..Default::default()
+        };
+        m.funcs[0].body = vec![Instr::Call(16384), Instr::Call(0), Instr::End];
+        order_funcs(&mut m);
+        assert_eq!(m.funcs[0].body, [Instr::Call(16383), Instr::Call(0), Instr::End]);
+        validate_module(&m).unwrap();
+    }
 }

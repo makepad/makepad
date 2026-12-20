@@ -23,6 +23,8 @@ pub mod shader_ir_opt;
 pub mod shader_ir_ptx;
 pub mod shader_ir_glsl;
 pub mod shader_ir_hlsl;
+pub mod shader_ir_dxbc;
+pub use shader_ir_dxbc::{ir_to_dxbc, DxbcError, DxbcLayout};
 pub mod shader_ir_metal;
 pub mod shader_ir_rust;
 pub mod shader_ir_compute;
@@ -31,6 +33,7 @@ pub mod shader_ir_spirv;
 pub mod shader_ir_text;
 pub mod shader_ir_wgsl;
 pub mod spirv;
+pub mod spirv_read;
 pub mod shader_types;
 pub mod shader_output;
 

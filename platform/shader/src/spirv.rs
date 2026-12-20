@@ -2,7 +2,7 @@
 //! logical sections, and interning of types and constants. The shader
 //! backend (`shader_spirv`) drives it; nothing here knows about shaders.
 //!
-//! Opcode, enumerant and GLSL.std.450 numbers are those of the SPIR-V 1.3
+//! Opcode, enumerant and GLSL.std.450 numbers are those of the SPIR-V
 //! unified specification and the GLSL.std.450 extended instruction set.
 
 use std::collections::HashMap;
@@ -11,7 +11,15 @@ pub const SPIRV_MAGIC: u32 = 0x0723_0203;
 /// SPIR-V 1.3 (Vulkan 1.1): view_index and StorageBuffer are core there.
 pub const SPIRV_VERSION: u32 = 0x0001_0300;
 
+pub const OP_NOP: u32 = 0;
+pub const OP_UNDEF: u32 = 1;
+pub const OP_SOURCE_CONTINUED: u32 = 2;
+pub const OP_SOURCE: u32 = 3;
+pub const OP_SOURCE_EXTENSION: u32 = 4;
 pub const OP_NAME: u32 = 5;
+pub const OP_MEMBER_NAME: u32 = 6;
+pub const OP_STRING: u32 = 7;
+pub const OP_LINE: u32 = 8;
 pub const OP_EXTENSION: u32 = 10;
 pub const OP_EXT_INST_IMPORT: u32 = 11;
 pub const OP_EXT_INST: u32 = 12;
@@ -49,6 +57,11 @@ pub const OP_CONSTANT_FALSE: u32 = 42;
 pub const OP_CONSTANT: u32 = 43;
 pub const OP_CONSTANT_COMPOSITE: u32 = 44;
 pub const OP_CONSTANT_NULL: u32 = 46;
+pub const OP_SPEC_CONSTANT_TRUE: u32 = 48;
+pub const OP_SPEC_CONSTANT_FALSE: u32 = 49;
+pub const OP_SPEC_CONSTANT: u32 = 50;
+pub const OP_SPEC_CONSTANT_COMPOSITE: u32 = 51;
+pub const OP_SPEC_CONSTANT_OP: u32 = 52;
 pub const OP_FUNCTION: u32 = 54;
 pub const OP_FUNCTION_PARAMETER: u32 = 55;
 pub const OP_FUNCTION_END: u32 = 56;
@@ -57,13 +70,16 @@ pub const OP_VARIABLE: u32 = 59;
 pub const OP_LOAD: u32 = 61;
 pub const OP_STORE: u32 = 62;
 pub const OP_ACCESS_CHAIN: u32 = 65;
+pub const OP_IN_BOUNDS_ACCESS_CHAIN: u32 = 66;
 pub const OP_ARRAY_LENGTH: u32 = 68;
 pub const OP_DECORATE: u32 = 71;
 pub const OP_MEMBER_DECORATE: u32 = 72;
 pub const OP_VECTOR_EXTRACT_DYNAMIC: u32 = 77;
+pub const OP_VECTOR_INSERT_DYNAMIC: u32 = 78;
 pub const OP_VECTOR_SHUFFLE: u32 = 79;
 pub const OP_COMPOSITE_CONSTRUCT: u32 = 80;
 pub const OP_COMPOSITE_EXTRACT: u32 = 81;
+pub const OP_COMPOSITE_INSERT: u32 = 82;
 pub const OP_COPY_OBJECT: u32 = 83;
 pub const OP_TRANSPOSE: u32 = 84;
 pub const OP_SAMPLED_IMAGE: u32 = 86;
@@ -72,13 +88,19 @@ pub const OP_IMAGE: u32 = 100;
 pub const OP_IMAGE_SAMPLE_EXPLICIT_LOD: u32 = 88;
 pub const OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD: u32 = 89;
 pub const OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD: u32 = 90;
+pub const OP_IMAGE_SAMPLE_PROJ_IMPLICIT_LOD: u32 = 91;
+pub const OP_IMAGE_SAMPLE_PROJ_EXPLICIT_LOD: u32 = 92;
+pub const OP_IMAGE_SAMPLE_PROJ_DREF_IMPLICIT_LOD: u32 = 93;
+pub const OP_IMAGE_SAMPLE_PROJ_DREF_EXPLICIT_LOD: u32 = 94;
 pub const OP_IMAGE_FETCH: u32 = 95;
 pub const OP_IMAGE_GATHER: u32 = 96;
 pub const OP_IMAGE_DREF_GATHER: u32 = 97;
+pub const OP_IMAGE_READ: u32 = 98;
 pub const OP_IMAGE_WRITE: u32 = 99;
 pub const CAP_STORAGE_IMAGE_EXTENDED_FORMATS: u32 = 49;
 pub const DECO_NON_READABLE: u32 = 25;
 pub const OP_IMAGE_QUERY_SIZE_LOD: u32 = 103;
+pub const OP_IMAGE_QUERY_SIZE: u32 = 104;
 pub const OP_IMAGE_QUERY_LEVELS: u32 = 106;
 pub const OP_CONVERT_F_TO_U: u32 = 109;
 pub const OP_CONVERT_F_TO_S: u32 = 110;
@@ -99,7 +121,9 @@ pub const OP_S_DIV: u32 = 135;
 pub const OP_F_DIV: u32 = 136;
 pub const OP_U_MOD: u32 = 137;
 pub const OP_S_REM: u32 = 138;
+pub const OP_S_MOD: u32 = 139;
 pub const OP_F_REM: u32 = 140;
+pub const OP_F_MOD: u32 = 141;
 pub const OP_VECTOR_TIMES_SCALAR: u32 = 142;
 pub const OP_MATRIX_TIMES_SCALAR: u32 = 143;
 pub const OP_VECTOR_TIMES_MATRIX: u32 = 144;
@@ -128,11 +152,16 @@ pub const OP_S_LESS_THAN: u32 = 177;
 pub const OP_U_LESS_THAN_EQUAL: u32 = 178;
 pub const OP_S_LESS_THAN_EQUAL: u32 = 179;
 pub const OP_F_ORD_EQUAL: u32 = 180;
+pub const OP_F_UNORD_EQUAL: u32 = 181;
 pub const OP_F_ORD_NOT_EQUAL: u32 = 182;
 pub const OP_F_ORD_LESS_THAN: u32 = 184;
+pub const OP_F_UNORD_LESS_THAN: u32 = 185;
 pub const OP_F_ORD_GREATER_THAN: u32 = 186;
+pub const OP_F_UNORD_GREATER_THAN: u32 = 187;
 pub const OP_F_ORD_LESS_THAN_EQUAL: u32 = 188;
+pub const OP_F_UNORD_LESS_THAN_EQUAL: u32 = 189;
 pub const OP_F_ORD_GREATER_THAN_EQUAL: u32 = 190;
+pub const OP_F_UNORD_GREATER_THAN_EQUAL: u32 = 191;
 pub const OP_SHIFT_RIGHT_LOGICAL: u32 = 194;
 pub const OP_SHIFT_RIGHT_ARITHMETIC: u32 = 195;
 pub const OP_SHIFT_LEFT_LOGICAL: u32 = 196;
@@ -144,11 +173,17 @@ pub const OP_BIT_FIELD_INSERT: u32 = 201;
 pub const OP_BIT_FIELD_S_EXTRACT: u32 = 202;
 pub const OP_BIT_FIELD_U_EXTRACT: u32 = 203;
 pub const OP_CONTROL_BARRIER: u32 = 224;
+pub const OP_MEMORY_BARRIER: u32 = 225;
+pub const OP_ATOMIC_STORE: u32 = 228;
 pub const OP_ATOMIC_I_ADD: u32 = 234;
+pub const OP_ATOMIC_I_SUB: u32 = 235;
 pub const OP_ATOMIC_S_MIN: u32 = 236;
 pub const OP_ATOMIC_U_MIN: u32 = 237;
 pub const OP_ATOMIC_S_MAX: u32 = 238;
 pub const OP_ATOMIC_U_MAX: u32 = 239;
+pub const OP_ATOMIC_AND: u32 = 240;
+pub const OP_ATOMIC_OR: u32 = 241;
+pub const OP_ATOMIC_XOR: u32 = 242;
 pub const OP_GROUP_NON_UNIFORM_BROADCAST_FIRST: u32 = 338;
 pub const OP_GROUP_NON_UNIFORM_SHUFFLE: u32 = 345;
 pub const OP_GROUP_NON_UNIFORM_SHUFFLE_XOR: u32 = 346;
@@ -178,12 +213,19 @@ pub const OP_SELECTION_MERGE: u32 = 247;
 pub const OP_LABEL: u32 = 248;
 pub const OP_BRANCH: u32 = 249;
 pub const OP_BRANCH_CONDITIONAL: u32 = 250;
+pub const OP_SWITCH: u32 = 251;
 pub const OP_KILL: u32 = 252;
 pub const OP_RETURN: u32 = 253;
 pub const OP_RETURN_VALUE: u32 = 254;
 pub const OP_UNREACHABLE: u32 = 255;
+pub const OP_NO_LINE: u32 = 317;
+pub const OP_MODULE_PROCESSED: u32 = 330;
+pub const OP_EXECUTION_MODE_ID: u32 = 331;
+pub const OP_COPY_LOGICAL: u32 = 400;
+pub const OP_TERMINATE_INVOCATION: u32 = 4416;
 
 // GLSL.std.450 extended instructions.
+pub const GL_ROUND: u32 = 1;
 pub const GL_ROUND_EVEN: u32 = 2;
 pub const GL_TRUNC: u32 = 3;
 pub const GL_F_ABS: u32 = 4;
@@ -224,7 +266,10 @@ pub const GL_F_MAX: u32 = 40;
 pub const GL_U_MAX: u32 = 41;
 pub const GL_S_MAX: u32 = 42;
 pub const GL_F_CLAMP: u32 = 43;
+pub const GL_U_CLAMP: u32 = 44;
+pub const GL_S_CLAMP: u32 = 45;
 pub const GL_F_MIX: u32 = 46;
+pub const GL_I_MIX: u32 = 47;
 pub const GL_STEP: u32 = 48;
 pub const GL_SMOOTH_STEP: u32 = 49;
 pub const GL_FMA: u32 = 50;
@@ -249,6 +294,9 @@ pub const GL_REFRACT: u32 = 72;
 pub const GL_FIND_I_LSB: u32 = 73;
 pub const GL_FIND_S_MSB: u32 = 74;
 pub const GL_FIND_U_MSB: u32 = 75;
+pub const GL_N_MIN: u32 = 79;
+pub const GL_N_MAX: u32 = 80;
+pub const GL_N_CLAMP: u32 = 81;
 
 // Capabilities.
 pub const CAP_SHADER: u32 = 1;
@@ -313,6 +361,7 @@ pub const EXEC_MODEL_VERTEX: u32 = 0;
 pub const EXEC_MODEL_FRAGMENT: u32 = 4;
 pub const EXEC_MODEL_GL_COMPUTE: u32 = 5;
 pub const EXEC_MODE_LOCAL_SIZE: u32 = 17;
+pub const EXEC_MODE_LOCAL_SIZE_ID: u32 = 38;
 pub const EXEC_MODE_ORIGIN_UPPER_LEFT: u32 = 7;
 pub const EXEC_MODE_DEPTH_REPLACING: u32 = 12;
 pub const EXEC_MODE_DEPTH_GREATER: u32 = 14;
@@ -331,24 +380,39 @@ pub const SC_FUNCTION: u32 = 7;
 pub const SC_STORAGE_BUFFER: u32 = 12;
 
 // Decorations.
+pub const DECO_RELAXED_PRECISION: u32 = 0;
+pub const DECO_SPEC_ID: u32 = 1;
 pub const DECO_BLOCK: u32 = 2;
+pub const DECO_BUFFER_BLOCK: u32 = 3;
+pub const DECO_ROW_MAJOR: u32 = 4;
 pub const DECO_COL_MAJOR: u32 = 5;
 pub const DECO_ARRAY_STRIDE: u32 = 6;
 pub const DECO_MATRIX_STRIDE: u32 = 7;
 pub const DECO_BUILT_IN: u32 = 11;
+pub const DECO_NOPERSPECTIVE: u32 = 13;
 pub const DECO_FLAT: u32 = 14;
+pub const DECO_CENTROID: u32 = 16;
+pub const DECO_SAMPLE: u32 = 17;
 pub const DECO_INVARIANT: u32 = 18;
+pub const DECO_RESTRICT: u32 = 19;
+pub const DECO_ALIASED: u32 = 20;
 pub const DECO_NON_WRITABLE: u32 = 24;
 pub const DECO_LOCATION: u32 = 30;
+pub const DECO_COMPONENT: u32 = 31;
+pub const DECO_INDEX: u32 = 32;
 pub const DECO_NO_CONTRACTION: u32 = 42;
 pub const DECO_BINDING: u32 = 33;
 pub const DECO_DESCRIPTOR_SET: u32 = 34;
 pub const DECO_OFFSET: u32 = 35;
+pub const DECO_NON_UNIFORM: u32 = 5300;
 
 // Built-ins.
 pub const BUILTIN_POSITION: u32 = 0;
 pub const BUILTIN_POINT_SIZE: u32 = 1;
+pub const BUILTIN_CLIP_DISTANCE: u32 = 3;
+pub const BUILTIN_CULL_DISTANCE: u32 = 4;
 pub const BUILTIN_FRAG_COORD: u32 = 15;
+pub const BUILTIN_POINT_COORD: u32 = 16;
 pub const BUILTIN_FRONT_FACING: u32 = 17;
 pub const BUILTIN_FRAG_DEPTH: u32 = 22;
 pub const BUILTIN_SAMPLE_ID: u32 = 18;
@@ -357,6 +421,7 @@ pub const BUILTIN_VERTEX_INDEX: u32 = 42;
 pub const BUILTIN_INSTANCE_INDEX: u32 = 43;
 pub const BUILTIN_VIEW_INDEX: u32 = 4440;
 pub const BUILTIN_NUM_WORKGROUPS: u32 = 24;
+pub const BUILTIN_WORKGROUP_SIZE: u32 = 25;
 pub const BUILTIN_WORKGROUP_ID: u32 = 26;
 pub const BUILTIN_LOCAL_INVOCATION_ID: u32 = 27;
 pub const BUILTIN_GLOBAL_INVOCATION_ID: u32 = 28;
@@ -410,6 +475,7 @@ pub struct SpvBuilder {
     pub glsl_ext: u32,
     pub entry_points: Vec<u32>,
     pub execution_modes: Vec<u32>,
+    pub debug: Vec<u32>,
     pub annotations: Vec<u32>,
     /// Types, constants and global variables, in definition order.
     pub globals: Vec<u32>,
@@ -542,7 +608,10 @@ impl SpvBuilder {
         )
     }
     pub fn type_storage_image(&mut self, scalar: u32, format: u32) -> u32 {
-        self.intern_type(OP_TYPE_IMAGE, &[scalar, DIM_2D, 0, 0, 0, 2, format])
+        self.type_storage_image_shape(scalar, format, DIM_2D, false)
+    }
+    pub fn type_storage_image_shape(&mut self, scalar: u32, format: u32, dim: u32, arrayed: bool) -> u32 {
+        self.intern_type(OP_TYPE_IMAGE, &[scalar, dim, 0, arrayed as u32, 0, 2, format])
     }
     /// A sized array, decorated with its stride on first use.
     pub fn type_array(&mut self, element: u32, len: u32, stride: u32) -> u32 {
@@ -681,6 +750,7 @@ impl SpvBuilder {
         spv_inst(&mut out, OP_MEMORY_MODEL, &[self.addressing, self.memory_model]);
         out.extend_from_slice(&self.entry_points);
         out.extend_from_slice(&self.execution_modes);
+        out.extend_from_slice(&self.debug);
         out.extend_from_slice(&self.annotations);
         out.extend_from_slice(&self.globals);
         out.extend_from_slice(&self.functions);

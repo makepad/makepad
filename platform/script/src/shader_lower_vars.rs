@@ -787,8 +787,11 @@ impl IrFnCompiler {
                         return self.void_nop(vm);
                     }
                     let len = len as usize;
-                    let size_of = align_of * len;
-                    vm.bx.heap.new_pod_array_type(ScriptPodTy::FixedArray { align_of, size_of, len, ty: Box::new(elem_inline) }, NIL)
+                    let Some(array) = crate::pod_heap::fixed_array_type(elem_inline, len) else {
+                        script_err_shader!(self.trap, "workgroup array `{}` has an invalid layout", field_id);
+                        return self.void_nop(vm);
+                    };
+                    vm.bx.heap.new_pod_array_type(array, NIL)
                 } else {
                     vm.bx.heap.new_pod_array_type(ScriptPodTy::VariableArray { align_of, ty: Box::new(elem_inline) }, NIL)
                 };

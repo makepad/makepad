@@ -222,9 +222,8 @@ pub enum IrIo {
     /// builtin before the fragment function runs, `ShaderIoKind::FragmentPosition`).
     FragmentPosition,
     Texture(TextureType),
-    /// A compute kernel's device buffer (`shader.buffer` / `buffer_rw`): a
-    /// runtime-sized array reached by its device address (writable when
-    /// true).
+    /// A device buffer (writable when true). Either an array or a block
+    /// whose final field may be a runtime-sized array.
     Storage(bool),
     /// A compute kernel's workgroup-shared array (`shader.workgroup`).
     Workgroup,
@@ -502,6 +501,11 @@ pub enum Builtin {
     CooperativeRowScale,
     CooperativeRepackCToA,
     CooperativeMulAddScaled,
+    /// Runtime element count of a storage array or block's final array, as a u32.
+    ArrayLength,
+    /// Mip levels or array layers visible through a texture view, as a u32.
+    TextureNumLevels,
+    TextureNumLayers,
 }
 
 impl Builtin {
@@ -515,8 +519,8 @@ impl Builtin {
             | Log | Log2 | Max | Min | Mix | Normalize | Pow | Radians | Round | Sign | Sin | Sinh
             | Smoothstep | Sqrt | Step | Tan | Tanh | Trunc | Dpdx | Dpdy | Unpack2f16 | Unpack4u8
             | Unpack2x16Float | Unpack2x16Unorm | Unpack2x16Snorm | Unpack4x8Unorm | Unpack4x8Snorm
-            | GlobalId | LocalId | GroupId | GroupCount | LocalIndex | SubgroupSize | SubgroupLane
-            | SubgroupId | PackHalf2 | ExtractBits | Dot4U8
+            | GlobalId | LocalId | GroupId | GroupCount | LocalIndex | SubgroupSize | SubgroupLane | ArrayLength
+            | TextureNumLevels | TextureNumLayers | SubgroupId | PackHalf2 | ExtractBits | Dot4U8
             | Erf | IsNan | IsInf | PopCount | Clz | BitReverse | BytePerm | MulHi | Dot4I8 | Dot4U8I8
             | F32ToBf16Rn | F32ToBf16Trunc | PackBf16x2 | UnpackBf16x2 | UnpackF8E4M3x2
             | PackF8E4M3x2 | UnpackF4E2M1x2 | PackF4E2M1x2 => true,
@@ -539,7 +543,8 @@ impl Builtin {
         match self {
             AtomicAdd | AtomicSub | AtomicCas | AtomicExch | AtomicMin | AtomicMax
             | AtomicAnd | AtomicOr | AtomicXor | AtomicLoad | AtomicStore | CooperativeLoad
-            | CooperativeStore | StorageTextureWrite | StorageTextureRead => i == 0,
+            | CooperativeStore | StorageTextureWrite | StorageTextureRead | ArrayLength
+            | TextureNumLevels | TextureNumLayers => i == 0,
             AsyncCopy16 | AsyncCopy8 => i < 2,
             _ => false,
         }
@@ -1012,6 +1017,8 @@ pub struct IrModule {
     /// When true, Metal emits dynamic `sampler _s{i} [[sampler({i})]]` parameters
     /// instead of `constexpr sampler _s{i}(...)` declarations.
     pub dynamic_samplers: bool,
+    /// Integer sampled texture declarations, including views used only in queries.
+    pub integer_textures: HashMap<GlobalId, IrScalar>,
     /// Per-varying location interpolation overrides (defaults to `IrInterp::Perspective`).
     pub location_interp: HashMap<u32, IrInterp>,
 }
@@ -1051,6 +1058,7 @@ impl IrModule {
             min_blocks_per_sm: 0,
             precise: false,
             dynamic_samplers: false,
+            integer_textures: HashMap::new(),
             location_interp: HashMap::new(),
         };
         m.ty(IrTy::Void);
@@ -1273,6 +1281,27 @@ impl IrModule {
         (self.globals.len() - 1) as GlobalId
     }
 
+    /// Remove unused globals and update references. Returns the new indices
+    /// for the caller's binding tables. No removed global may be live.
+    pub fn retain_globals(&mut self, mut keep: impl FnMut(GlobalId, &IrGlobal) -> bool) -> Vec<Option<GlobalId>> {
+        let mut remap = Vec::with_capacity(self.globals.len());
+        let mut next = 0;
+        self.globals.retain(|global| {
+            let retained = keep(remap.len() as GlobalId, global);
+            remap.push(retained.then_some(next));
+            next += u32::from(retained);
+            retained
+        });
+        for expr in self.functions.iter_mut().flat_map(|f| &mut f.exprs) {
+            if let ExprKind::Global(g) = expr.kind {
+                expr.kind = remap[g as usize].map_or(ExprKind::Nop, ExprKind::Global);
+            }
+        }
+        self.integer_textures = self.integer_textures.drain()
+            .filter_map(|(g, scalar)| Some((remap[g as usize]?, scalar))).collect();
+        remap
+    }
+
     pub fn find_global(&self, kind: IrGlobalKind, name: LiveId) -> Option<GlobalId> {
         for (i, g) in self.globals.iter().enumerate() {
             if g.kind == kind && g.name == name {
@@ -1280,6 +1309,33 @@ impl IrModule {
             }
         }
         None
+    }
+
+    /// The runtime array type and its field index, if inside a storage block.
+    pub(crate) fn storage_array(&self, g: GlobalId) -> Option<(TyId, Option<u32>)> {
+        let global = self.globals.get(g as usize)?;
+        if !matches!(global.kind, IrGlobalKind::Io(IrIo::Storage(_))) { return None }
+        let (ty, field) = match self.types.get(global.ty as usize)? {
+            IrTy::Struct(s) => {
+                let fields = &self.structs.get(*s as usize)?.fields;
+                (fields.last()?.ty, Some((fields.len() - 1) as u32))
+            }
+            _ => (global.ty, None),
+        };
+        matches!(self.types.get(ty as usize), Some(IrTy::Array(_, 0))).then_some((ty, field))
+    }
+
+    /// The buffer queried by an `ArrayLength` builtin. Its array is a place,
+    /// never a value to be loaded or copied.
+    pub fn array_length_global(&self, f: &IrFunction, args: &[ExprId]) -> Option<GlobalId> {
+        let &[arg] = args else { return None };
+        let e = f.exprs.get(arg as usize)?;
+        let (base, field) = match e.kind {
+            ExprKind::Field(base, k) => (f.exprs.get(base as usize)?, Some(k)),
+            _ => (e, None),
+        };
+        let ExprKind::Global(g) = base.kind else { return None };
+        (self.storage_array(g)? == (e.ty, field) && self.globals[g as usize].ty == base.ty).then_some(g)
     }
 
     pub fn function_by_name(&self, name: &str) -> Option<FuncId> {
@@ -1360,9 +1416,8 @@ pub fn ir_layout(m: &IrModule, ty: TyId) -> (u32, u32) {
             (*c as u32 * col, col)
         }
         IrTy::Array(e, n) => {
-            let stride = ir_array_stride(m, *e);
-            let (_, ea) = ir_layout(m, *e);
-            (stride * (*n).max(1), ea)
+            let (size, align) = ir_layout(m, *e);
+            (round_up(size, align) * (*n).max(1), align)
         }
         IrTy::Struct(i) => {
             let mut offset = 0u32;

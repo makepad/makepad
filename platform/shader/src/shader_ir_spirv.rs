@@ -20,17 +20,12 @@ use crate::shader_ir_compute::{compute_layout, ComputeLayout, ComputeSlotKind,
     SPIRV_EMULATE_F32_ATOMIC_BUFFER, SPIRV_EMULATE_F32_ATOMIC_SHARED};
 use crate::shader_output::TextureType;
 use crate::spirv::*;
+use crate::spirv_read::{SpirvModule, SpirvReflection, SpirvResource};
 use makepad_live_id::{id, LiveId};
 use std::collections::HashSet;
 
-const BUILTIN_POINT_COORD: u32 = 16;
-const DECO_NOPERSPECTIVE: u32 = 13;
-const OP_IMAGE_READ: u32 = 98;
-const OP_ATOMIC_STORE: u32 = 228;
-const OP_ATOMIC_I_SUB: u32 = 235;
-const OP_ATOMIC_AND: u32 = 240;
-const OP_ATOMIC_OR: u32 = 241;
-const OP_ATOMIC_XOR: u32 = 242;
+/// Identify the compute loop budget independently of private variable order.
+pub(crate) const ITER_COUNTER_NAME: &str = "makepad.iter_counter";
 
 /// The SPIR-V of entry function `entry` (an `IrFunction` with `entry` set).
 /// `xr`: the view-dependent pass matrices select by the view index.
@@ -39,14 +34,50 @@ pub fn ir_to_spirv(m: &IrModule, entry: FuncId, xr: bool) -> Result<Vec<u32>, St
 }
 
 pub fn ir_to_spirv_with(m: &IrModule, entry: FuncId, xr: bool, spirv_flags: u32) -> Result<Vec<u32>, String> {
+    emit(m, entry, xr, spirv_flags, &m.functions[entry as usize].name, None)
+}
+
+/// Export an entry of a decoded module. Text backends use the separate
+/// sampler slots and synthetic names. Restore the binary entry name,
+/// descriptor sets and combined image samplers from reflection.
+pub fn reemit_spirv(module: &SpirvModule, entry: usize, xr: bool, spirv_flags: u32) -> Result<Vec<u32>, String> {
+    let entry = module.entries.get(entry).ok_or("missing SPIR-V entry")?;
+    emit(&module.ir, entry.func, xr, spirv_flags, &entry.name, Some(&module.reflection))
+}
+
+fn emit(m: &IrModule, entry: FuncId, xr: bool, spirv_flags: u32, name: &str,
+    reflection: Option<&SpirvReflection>) -> Result<Vec<u32>, String> {
+    let resources = reflection.map_or(&[][..], |r| r.resources.as_slice());
+    let mut descriptors = Vec::new();
+    if !resources.is_empty() {
+        descriptors.resize(m.globals.len(), None);
+        for r in resources {
+            let g = m.globals.get(r.global as usize).ok_or("missing descriptor")?;
+            if r.integer_texels && matches!(g.kind, IrGlobalKind::Io(IrIo::Texture(_))) {
+                return err("SPIR-V export of integer sampled images");
+            }
+            descriptors[r.global as usize] = Some(r);
+        }
+    }
     let stage = match &m.functions[entry as usize].entry {
         Some(e) => e.stage,
         None => return Err("not an entry point".to_string()),
     };
-    let compute = if stage == IrStage::Compute { Some(compute_layout(m)?) }
+    let mut compute = if stage == IrStage::Compute { Some(compute_layout(m)?) }
         else if m.globals.iter().any(|g| matches!(g.kind, IrGlobalKind::Io(IrIo::Storage(_)))) {
             Some(crate::shader_ir_compute::draw_storage_layout(m, crate::shader_ir_compute::ComputeTarget::Spirv)?)
         } else { None };
+    // Re-exported descriptors carry their own bounds. Only the address-based
+    // kernel ABI needs buffer pointers and element counts in its parameters.
+    if let (Some(layout), Some(r)) = (&mut compute, reflection) {
+        layout.slots.retain(|s| descriptors.get(s.global as usize).copied().flatten().is_none());
+        if !r.push_members.is_empty() {
+            for slot in &mut layout.slots {
+                let member = r.push_members.iter().find(|p| p.global == slot.global).ok_or("missing push member")?;
+                slot.offset = member.vk_offset;
+            }
+        }
+    }
     let cooperative = m.reachable(entry).iter().any(|fi| {
         let f = &m.functions[*fi as usize];
         let matrix = |ty| matches!(m.get(ty), IrTy::CooperativeMatrix(_));
@@ -57,7 +88,8 @@ pub fn ir_to_spirv_with(m: &IrModule, entry: FuncId, xr: bool, spirv_flags: u32)
         return err("cooperative matrices exist only in compute kernels");
     }
     // a kernel's params past the push constants every device has: a storage buffer instead
-    let param_block = compute.as_ref().filter(|l| stage == IrStage::Compute && l.push_size > crate::shader_ir_compute::MAX_PUSH_PARAMS)
+    let param_block = compute.as_ref().filter(|l| stage == IrStage::Compute && l.push_size > crate::shader_ir_compute::MAX_PUSH_PARAMS
+        && reflection.is_none_or(|r| r.push_members.is_empty()))
         .map(|_| crate::shader_ir_compute::kernel_spirv_binding(m, None));
     let mut atomic_shared = HashSet::new();
     if spirv_flags & SPIRV_EMULATE_F32_ATOMIC_SHARED != 0 {
@@ -80,6 +112,7 @@ pub fn ir_to_spirv_with(m: &IrModule, entry: FuncId, xr: bool, spirv_flags: u32)
     }
     let mut g = Gen {
         m,
+        descriptors,
         spirv_flags,
         fallback: cooperative && crate::shader_ir_compute::emulate_coopmat(m, spirv_flags),
         scratch: 0,
@@ -106,34 +139,16 @@ pub fn ir_to_spirv_with(m: &IrModule, entry: FuncId, xr: bool, spirv_flags: u32)
         uses_view_index: false,
         f: FnCx::default(),
     };
-    if let Some(layout) = &g.compute {
-        if cooperative && !g.fallback {
+    if cooperative {
+        use Builtin::*;
+        if !g.fallback {
             g.b.capability(CAP_COOPERATIVE_MATRIX_KHR);
             g.b.capability(CAP_VULKAN_MEMORY_MODEL);
             g.b.extension("SPV_KHR_cooperative_matrix");
             g.b.extension("SPV_KHR_vulkan_memory_model");
             g.b.memory_model = 3;
         }
-        let storage_width = |width| m.globals.iter().any(|g|
-            matches!(g.kind, IrGlobalKind::Io(IrIo::Storage(_) | IrIo::Workgroup))
-                && ty_has_width(m, g.ty, width));
-        if storage_width(1) {
-            g.b.capability(CAP_STORAGE_BUFFER_8BIT_ACCESS);
-            g.b.extension("SPV_KHR_8bit_storage");
-        }
-        if layout.slots.iter().any(|s| matches!(s.kind, ComputeSlotKind::Buffer { .. })) {
-            g.b.addressing = ADDRESSING_PHYSICAL_STORAGE_BUFFER_64;
-            g.b.capability(CAP_PHYSICAL_STORAGE_BUFFER_ADDRESSES);
-            g.b.extension("SPV_KHR_physical_storage_buffer");
-        }
-        if storage_width(2) {
-            g.b.capability(CAP_STORAGE_BUFFER_16BIT_ACCESS);
-            g.b.extension("SPV_KHR_16bit_storage");
-        }
-    }
-    if cooperative {
-        use Builtin::*;
-        let fallback = crate::shader_ir_compute::emulate_coopmat(m, spirv_flags);
+        let fallback = g.fallback;
         let mut tier2 = false;
         for fi in m.reachable(entry) {
             let f = &m.functions[fi as usize];
@@ -173,12 +188,11 @@ pub fn ir_to_spirv_with(m: &IrModule, entry: FuncId, xr: bool, spirv_flags: u32)
     while let Some((fi, fid)) = g.queue.pop() {
         g.gen_function(fi, fid)?;
     }
-    let name = m.functions[entry as usize].name.clone();
     let interface = std::mem::take(&mut g.interface);
     match stage {
-        IrStage::Vertex => g.b.entry_point(EXEC_MODEL_VERTEX, entry_id, &name, &interface),
+        IrStage::Vertex => g.b.entry_point(EXEC_MODEL_VERTEX, entry_id, name, &interface),
         IrStage::Fragment => {
-            g.b.entry_point(EXEC_MODEL_FRAGMENT, entry_id, &name, &interface);
+            g.b.entry_point(EXEC_MODEL_FRAGMENT, entry_id, name, &interface);
             g.b.execution_mode(entry_id, EXEC_MODE_ORIGIN_UPPER_LEFT);
             // Writing FragDepth needs DepthReplacing; the conservative
             // variants add DepthGreater / DepthLess (early tests stay on).
@@ -200,7 +214,7 @@ pub fn ir_to_spirv_with(m: &IrModule, entry: FuncId, xr: bool, spirv_flags: u32)
             }
         }
         IrStage::Compute => {
-            g.b.entry_point(EXEC_MODEL_GL_COMPUTE, entry_id, &name, &interface);
+            g.b.entry_point(EXEC_MODEL_GL_COMPUTE, entry_id, name, &interface);
             let [x, y, z] = m.workgroup;
             g.b.execution_mode_args(entry_id, EXEC_MODE_LOCAL_SIZE, &[x, y, z]);
         }
@@ -244,6 +258,7 @@ struct MatrixMemory {
 }
 
 struct Gen<'a> {
+    descriptors: Vec<Option<&'a SpirvResource>>,
     m: &'a IrModule,
     spirv_flags: u32,
     fallback: bool,
@@ -1104,13 +1119,25 @@ impl<'a> Gen<'a> {
 
     // ---- globals ----
 
+    // Each entry emits its own module. Request storage features when a
+    // variable or buffer pointer is declared, even for nested aggregates.
+    fn storage_capabilities(&mut self, ty: TyId) {
+        if ty_has_width(self.m, ty, 1) {
+            self.b.capability(CAP_STORAGE_BUFFER_8BIT_ACCESS);
+            self.b.extension("SPV_KHR_8bit_storage");
+        }
+        if ty_has_width(self.m, ty, 2) {
+            self.b.capability(CAP_STORAGE_BUFFER_16BIT_ACCESS);
+            self.b.extension("SPV_KHR_16bit_storage");
+        }
+    }
+
     fn global_sc(&self, g: GlobalId) -> u32 {
         if matches!(self.m.globals[g as usize].kind, IrGlobalKind::Io(IrIo::Storage(_))) {
-            return SC_PHYSICAL_STORAGE_BUFFER;
+            return if self.descriptor(g).is_some() { SC_STORAGE_BUFFER } else { SC_PHYSICAL_STORAGE_BUFFER };
         }
         if self.stage == IrStage::Compute {
             match self.m.globals[g as usize].kind {
-                IrGlobalKind::Io(IrIo::Storage(_)) => return SC_PHYSICAL_STORAGE_BUFFER,
                 IrGlobalKind::Io(IrIo::Uniform) => return SC_PUSH_CONSTANT,
                 IrGlobalKind::Io(IrIo::Workgroup) => return SC_WORKGROUP,
                 _ => {}
@@ -1124,6 +1151,10 @@ impl<'a> Gen<'a> {
         }
     }
 
+    fn descriptor(&self, g: GlobalId) -> Option<&'a SpirvResource> {
+        self.descriptors.get(g as usize).copied().flatten()
+    }
+
     fn global_var(&mut self, g: GlobalId) -> u32 {
         if self.global_ids[g as usize] != 0 {
             return self.global_ids[g as usize];
@@ -1131,6 +1162,7 @@ impl<'a> Gen<'a> {
         let glob = self.m.globals[g as usize].clone();
         let sc = self.global_sc(g);
         if sc == SC_WORKGROUP {
+            self.storage_capabilities(glob.ty);
             // Workgroup memory has no explicit layout: its arrays unstrided.
             let base = match self.m.get(glob.ty).clone() {
                 IrTy::Array(e, n) if n > 0 => {
@@ -1151,7 +1183,13 @@ impl<'a> Gen<'a> {
                 let p = self.ptr_ty(SC_PRIVATE, glob.ty);
                 let t = self.ty(glob.ty);
                 let null = self.b.const_null(t);
-                self.b.global_variable(p, SC_PRIVATE, null)
+                let id = self.b.global_variable(p, SC_PRIVATE, null);
+                if self.stage == IrStage::Compute && glob.kind == IrGlobalKind::IterCounter {
+                    let mut name = vec![id];
+                    spv_string(&mut name, ITER_COUNTER_NAME);
+                    spv_inst(&mut self.b.debug, OP_NAME, &name);
+                }
+                id
             }
             SC_UNIFORM | SC_STORAGE_BUFFER => {
                 // naga back/spv/writer.rs `write_global_variable`: the
@@ -1163,20 +1201,26 @@ impl<'a> Gen<'a> {
                 self.member_layout(wrapper, 0, glob.ty, 0);
                 let p = self.b.type_pointer(sc, wrapper);
                 let var = self.b.global_variable(p, sc, 0);
-                if sc == SC_STORAGE_BUFFER {
+                if sc == SC_STORAGE_BUFFER && glob.kind != IrGlobalKind::Io(IrIo::Storage(true)) {
                     self.b.decorate(var, DECO_NON_WRITABLE, &[]);
                 }
                 var
             }
             _ => {
-                let p = self.ptr_ty(SC_UNIFORM_CONSTANT, glob.ty);
+                let p = if self.descriptor(g).is_some_and(|r| r.combined) {
+                    let image = self.ty(glob.ty);
+                    let sampled = self.b.type_sampled_image(image);
+                    self.b.type_pointer(SC_UNIFORM_CONSTANT, sampled)
+                } else { self.ptr_ty(SC_UNIFORM_CONSTANT, glob.ty) };
                 self.b.global_variable(p, SC_UNIFORM_CONSTANT, 0)
             }
         };
         if sc != SC_PRIVATE {
             // a kernel's textures and samplers bind after its storage images
-            let binding = if self.stage == IrStage::Compute { crate::shader_ir_compute::kernel_spirv_binding(self.m, Some(g)) } else { glob.binding.unwrap_or(0) };
-            self.b.decorate(id, DECO_DESCRIPTOR_SET, &[0]);
+            let (set, binding) = if let Some(r) = self.descriptor(g) { (r.set, r.binding) }
+                else if self.stage == IrStage::Compute { (0, crate::shader_ir_compute::kernel_spirv_binding(self.m, Some(g))) }
+                else { (0, glob.binding.unwrap_or(0)) };
+            self.b.decorate(id, DECO_DESCRIPTOR_SET, &[set]);
             self.b.decorate(id, DECO_BINDING, &[binding]);
         }
         if matches!(glob.kind, IrGlobalKind::ViewId) {
@@ -1238,6 +1282,10 @@ impl<'a> Gen<'a> {
         let wrapper = match self.buffer_wrappers.iter().find(|(t, w, _)| *t == ty && *w == writable) {
             Some((_, _, w)) => *w,
             None => {
+                self.b.addressing = ADDRESSING_PHYSICAL_STORAGE_BUFFER_64;
+                self.b.capability(CAP_PHYSICAL_STORAGE_BUFFER_ADDRESSES);
+                self.b.extension("SPV_KHR_physical_storage_buffer");
+                self.storage_capabilities(ty);
                 let w = self.b.id();
                 spv_inst(&mut self.b.globals, OP_TYPE_STRUCT, &[w, inner]);
                 self.b.decorate(w, DECO_BLOCK, &[]);
@@ -1275,6 +1323,7 @@ impl<'a> Gen<'a> {
                 };
                 members.push(t);
             }
+            for _ in layout.length_slots() { members.push(self.b.type_u32()); }
             let st = self.b.id();
             let mut words = vec![st];
             words.extend_from_slice(&members);
@@ -1282,6 +1331,9 @@ impl<'a> Gen<'a> {
             self.b.decorate(st, DECO_BLOCK, &[]);
             for (k, slot) in layout.slots.iter().enumerate() {
                 self.b.member_decorate(st, k as u32, DECO_OFFSET, &[slot.offset]);
+            }
+            for (k, (_, offset)) in layout.length_slots().enumerate() {
+                self.b.member_decorate(st, (layout.slots.len() + k) as u32, DECO_OFFSET, &[offset]);
             }
             let sc = self.block_sc();
             let p = self.b.type_pointer(sc, st);
@@ -1354,7 +1406,8 @@ impl<'a> Gen<'a> {
                 continue;
             }
             r = match &e.kind {
-                ExprKind::Sample(_) | ExprKind::TexSize(_) | ExprKind::TexLoad(..) | ExprKind::DepthClip(..) => true,
+                ExprKind::Sample(_) | ExprKind::TexSize(_) | ExprKind::TexLoad(..) | ExprKind::DepthClip(..)
+                | ExprKind::Builtin(Builtin::TextureNumLevels | Builtin::TextureNumLayers, _) => true,
                 ExprKind::Call(callee, _) => self.reads_textures(*callee),
                 _ => false,
             };
@@ -1766,7 +1819,11 @@ impl<'a> Gen<'a> {
         if let ExprKind::Global(g) = self.func().exprs[e as usize].kind.clone() {
             if let IrGlobalKind::StorageTexture(format) = self.m.globals[g as usize].kind {
                 let scalar = self.scalar(format.scalar());
-                let image = self.b.type_storage_image(scalar, format.spirv_format());
+                let (dim, _, arrayed) = match self.m.get(ty) {
+                    IrTy::Texture(tt) => image_shape(*tt),
+                    _ => (DIM_2D, false, false),
+                };
+                let image = self.b.type_storage_image_shape(scalar, format.spirv_format(), dim, arrayed);
                 let var = if self.global_ids[g as usize] != 0 { self.global_ids[g as usize] } else {
                     // StorageImageExtendedFormats includes narrow/extended storage image formats.
                     if matches!(
@@ -2921,6 +2978,35 @@ impl<'a> Gen<'a> {
                 };
                 self.ext_id(gl, t, &[v])
             }
+            Builtin::TextureNumLevels | Builtin::TextureNumLayers => {
+                let &[tex] = args else { return err("expected one texture") };
+                let IrTy::Texture(tt) = self.m.get(self.ety(tex)) else { return err("expected a texture") };
+                if ty != TY_U32 { return err("texture count must be u32") }
+                if op == Builtin::TextureNumLevels {
+                    if self.is_storage_image(tex) { return err("storage image has no mip chain") }
+                    self.b.capability(CAP_IMAGE_QUERY);
+                    let img = self.image_of(tex)?;
+                    self.ins_id(OP_IMAGE_QUERY_LEVELS, t, &[img])
+                } else {
+                    if !image_shape(*tt).2 { return err("expected an array texture") }
+                    let (size, _) = self.image_size(tex)?;
+                    self.ins_id(OP_COMPOSITE_EXTRACT, t, &[size, 2])
+                }
+            }
+            Builtin::ArrayLength => {
+                let g = self.m.array_length_global(self.func(), args).ok_or("expected a runtime storage array")?;
+                if self.global_sc(g) == SC_STORAGE_BUFFER {
+                    let var = self.global_var(g);
+                    self.ins_id(OP_ARRAY_LENGTH, t, &[var, 0])
+                } else {
+                    let layout = self.compute.as_ref().ok_or("missing array length layout")?;
+                    let index = layout.length_slots().position(|(id, _)| id == g).ok_or("missing array length slot")?;
+                    let member = self.b.const_u32((layout.slots.len() + index) as u32);
+                    let (pc, _) = self.push_constant_member(g);
+                    let ptr = self.access_chain(self.block_sc(), TY_U32, &[pc, member]);
+                    self.load(ptr)
+                }
+            }
             Builtin::GlobalId => self.compute_builtin(BUILTIN_GLOBAL_INVOCATION_ID, ty),
             Builtin::LocalId => self.compute_builtin(BUILTIN_LOCAL_INVOCATION_ID, ty),
             Builtin::GroupId => self.compute_builtin(BUILTIN_WORKGROUP_ID, ty),
@@ -3049,7 +3135,7 @@ impl<'a> Gen<'a> {
                 let p = self.place(args[0])?;
                 let scope = match p.sc {
                     SC_WORKGROUP => SCOPE_WORKGROUP,
-                    SC_PHYSICAL_STORAGE_BUFFER => SCOPE_DEVICE,
+                    SC_PHYSICAL_STORAGE_BUFFER | SC_STORAGE_BUFFER => SCOPE_DEVICE,
                     _ => return err("atomic operations need a workgroup or device buffer element"),
                 };
                 if scope == SCOPE_DEVICE && self.b.memory_model == 3 {
@@ -3240,8 +3326,20 @@ impl<'a> Gen<'a> {
         matches!(self.m.get(self.ety(tex)), IrTy::Texture(TextureType::TextureVideo))
     }
 
+    fn combined_image(&mut self, tex: ExprId) -> Option<(u32, u32)> {
+        let ExprKind::Global(g) = self.func().exprs[tex as usize].kind else { return None };
+        if !self.descriptor(g)?.combined { return None }
+        let var = self.global_var(g);
+        let image = self.ty(self.ety(tex));
+        let sampled = self.b.type_sampled_image(image);
+        Some((self.ins_id(OP_LOAD, sampled, &[var]), image))
+    }
+
     /// The image of texture expression `tex` (a video texture's, out of its combined sampler).
     fn image_of(&mut self, tex: ExprId) -> Result<u32, String> {
+        if let Some((v, image)) = self.combined_image(tex) {
+            return Ok(self.ins_id(OP_IMAGE, image, &[v]));
+        }
         let v = self.value(tex)?;
         if !self.is_video(tex) {
             return Ok(v);
@@ -3252,6 +3350,7 @@ impl<'a> Gen<'a> {
     }
 
     fn sampled_image(&mut self, tex: ExprId, sampler: u32) -> Result<u32, String> {
+        if let Some((v, _)) = self.combined_image(tex) { return Ok(v) }
         if self.is_video(tex) {
             return self.value(tex);
         }
@@ -3319,7 +3418,13 @@ impl<'a> Gen<'a> {
         Ok(r)
     }
 
-    fn tex_size(&mut self, tex: ExprId, ty: TyId) -> Result<u32, String> {
+    fn is_storage_image(&self, tex: ExprId) -> bool {
+        matches!(self.func().exprs[tex as usize].kind, ExprKind::Global(g)
+            if matches!(self.m.globals[g as usize].kind, IrGlobalKind::StorageTexture(_)))
+    }
+
+    /// Full query result, including the final layer count of an array view.
+    fn image_size(&mut self, tex: ExprId) -> Result<(u32, u32), String> {
         self.b.capability(CAP_IMAGE_QUERY);
         let img = self.image_of(tex)?;
         let tex_ty = self.ety(tex);
@@ -3330,8 +3435,17 @@ impl<'a> Gen<'a> {
         let (dim, _, arrayed) = image_shape(tt);
         let n = if dim == DIM_3D || arrayed { 3 } else { 2 };
         let qt = self.vec_id(IrScalar::U32, n);
-        let lod = self.b.const_u32(0);
-        let size = self.ins_id(OP_IMAGE_QUERY_SIZE_LOD, qt, &[img, lod]);
+        let size = if self.is_storage_image(tex) {
+            self.ins_id(OP_IMAGE_QUERY_SIZE, qt, &[img])
+        } else {
+            let lod = self.b.const_u32(0);
+            self.ins_id(OP_IMAGE_QUERY_SIZE_LOD, qt, &[img, lod])
+        };
+        Ok((size, n))
+    }
+
+    fn tex_size(&mut self, tex: ExprId, ty: TyId) -> Result<u32, String> {
+        let (size, n) = self.image_size(tex)?;
         let size = if n == 3 && self.lanes(ty) == 2 {
             let u2 = self.vec_id(IrScalar::U32, 2);
             self.ins_id(OP_VECTOR_SHUFFLE, u2, &[size, size, 0, 1])

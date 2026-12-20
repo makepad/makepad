@@ -36,6 +36,17 @@ pub struct PodEdit {
     pub len: usize,
 }
 
+// A vec4f occupies 16 bytes at alignment 8, and a vec3f needs tail padding.
+fn array_stride(ty: &ScriptPodTy) -> Option<usize> {
+    ty.size_of().checked_next_multiple_of(ty.align_of()).filter(|&n| n != 0)
+}
+
+pub(crate) fn fixed_array_type(elem: ScriptPodTypeInline, len: usize) -> Option<ScriptPodTy> {
+    let align_of = elem.data.ty.align_of();
+    let size_of = array_stride(&elem.data.ty)?.checked_mul(len)?;
+    Some(ScriptPodTy::FixedArray { align_of, size_of, len, ty: Box::new(elem) })
+}
+
 #[relax_api(marked, run)]
 impl ScriptHeap {
     // POD TYPES
@@ -390,26 +401,12 @@ impl ScriptHeap {
                         if let Some(ty) = self.pod_type_inline(kvs[1].value, builtins) {
                             if let Some(len) = kvs[0].value.as_number() {
                                 let len = len as usize;
-                                let align_of = ty.data.ty.align_of();
-                                let size_of = align_of * len;
-                                let rem = size_of % align_of;
-                                let size_of = if rem != 0 {
-                                    size_of + (align_of - rem)
-                                } else {
-                                    size_of
+                                let Some(array) = fixed_array_type(ty, len) else {
+                                    script_err_pod!(trap, "invalid pod array layout for {} elements", len);
+                                    return;
                                 };
 
-                                let pt = self.new_pod_type(
-                                    ptr,
-                                    None,
-                                    ScriptPodTy::FixedArray {
-                                        ty: Box::new(ty),
-                                        align_of,
-                                        size_of,
-                                        len,
-                                    },
-                                    NIL,
-                                );
+                                let pt = self.new_pod_type(ptr, None, array, NIL);
                                 self.set_object_pod_type(ptr, pt);
                                 self.set_notproto(ptr);
                                 self.freeze(ptr);
@@ -667,16 +664,15 @@ impl ScriptHeap {
                 }
             }
             ScriptPodTy::ArrayBuilder => {
-                if let Some(ty) = self.pods[pod_ptr].tag.as_array_builder() {
+                if let Some(ty) = pod.tag.as_array_builder() {
                     let pod_type = &self.pod_types[ty.index as usize];
-                    let align_of = pod_type.ty.align_of();
-                    let rem = offset.offset_of % align_of;
-                    if rem != 0 {
-                        offset.offset_of += align_of - rem
-                    }
-
-                    let no_u32 = (offset.offset_of + align_of) >> 2;
-                    if (offset.offset_of + align_of) & 3 > 0 {
+                    let Some(end) = array_stride(&pod_type.ty).and_then(|stride| offset.offset_of.checked_add(stride)) else {
+                        pod.data = out_data;
+                        script_err_pod!(trap, "invalid pod array element layout");
+                        return;
+                    };
+                    let no_u32 = end >> 2;
+                    if end & 3 > 0 {
                         out_data.resize(no_u32 + 1, 0);
                     } else {
                         out_data.resize(no_u32, 0);
@@ -686,7 +682,7 @@ impl ScriptHeap {
                         data: pod_type.clone(),
                     };
                     self.pod_write_field(&element_ty, offset.offset_of, &mut out_data, value, trap);
-                    offset.offset_of += align_of;
+                    offset.offset_of = end;
                 }
             }
             ScriptPodTy::FixedArray {
@@ -896,6 +892,11 @@ impl ScriptHeap {
         if size_of != offset.offset_of {
             match &pod_type.ty {
                 ScriptPodTy::ArrayBuilder => return,
+                // The caller supplies every field. The struct's tail padding
+                // remains zeroed, just as it does between fields.
+                ScriptPodTy::Struct { fields, align_of, .. }
+                    if offset.field_index == fields.len() &&
+                        offset.offset_of.checked_next_multiple_of(*align_of) == Some(size_of) => return,
                 ScriptPodTy::Vec(vt) => {
                     if offset.offset_of == vt.elem_size() {
                         if vt.elem_size() == 2 {
@@ -1558,17 +1559,9 @@ impl ScriptHeap {
         let pod_ty = pod.ty;
         let pod_type = &self.pod_types[pod_ty.index as usize];
 
-        let (elem_ty, align_of) = match &pod_type.ty {
-            ScriptPodTy::ArrayBuilder => {
-                if let Some(ty) = pod.tag.as_array_builder() {
-                    let pod_type = &self.pod_types[ty.index as usize];
-                    (Some(ty), pod_type.ty.align_of())
-                } else {
-                    (None, 0)
-                }
-            }
-            ScriptPodTy::FixedArray { ty, align_of, .. }
-            | ScriptPodTy::VariableArray { ty, align_of, .. } => (Some(ty.self_ref), *align_of),
+        let elem_ty = match &pod_type.ty {
+            ScriptPodTy::ArrayBuilder => pod.tag.as_array_builder(),
+            ScriptPodTy::FixedArray { ty, .. } | ScriptPodTy::VariableArray { ty, .. } => Some(ty.self_ref),
             _ => {
                 script_err_wrong_value!(
                     trap,
@@ -1580,20 +1573,24 @@ impl ScriptHeap {
         };
 
         if let Some(elem_ty) = elem_ty {
-            let offset_of = index * align_of;
-            // bounds check
+            let elem_pod_type = &self.pod_types[elem_ty.index as usize];
+            let Some(stride) = array_stride(&elem_pod_type.ty) else {
+                script_err_pod!(trap, "invalid pod array element layout");
+                return NIL;
+            };
             let pod = &self.pods[pod_ptr];
-            if offset_of + align_of > pod.data.len() * 4 {
+            let count = pod.data.len() * 4 / stride;
+            if index >= count {
                 script_err_out_of_bounds!(
                     trap,
                     "pod array index {} out of bounds (max index={})",
                     index,
-                    (pod.data.len() * 4 / align_of).saturating_sub(1)
+                    count.saturating_sub(1)
                 );
                 return NIL;
             }
 
-            let elem_pod_type = &self.pod_types[elem_ty.index as usize];
+            let offset_of = index * stride;
             match &elem_pod_type.ty {
                 ScriptPodTy::BF16 | ScriptPodTy::I8 | ScriptPodTy::U8 | ScriptPodTy::I16
                 | ScriptPodTy::U16 | ScriptPodTy::I64 | ScriptPodTy::U64 => {
@@ -1629,7 +1626,7 @@ impl ScriptHeap {
                     }
                 }
                 ScriptPodTy::Vec(vt) => {
-                    let range = (offset_of >> 2)..((offset_of + vt.align_of()) >> 2);
+                    let range = (offset_of >> 2)..((offset_of + vt.size_of()).div_ceil(4));
                     let pod_type = vt.builtin(builtins);
                     let out_pod_ptr = self.new_pod(pod_type);
                     let mut out_data = Vec::new();
@@ -1779,7 +1776,7 @@ impl ScriptHeap {
                                 }
                             }
                             ScriptPodTy::Vec(vt) => {
-                                let range = (offset_of >> 2)..((offset_of + vt.align_of()) >> 2);
+                                let range = (offset_of >> 2)..((offset_of + vt.size_of()).div_ceil(4));
                                 let pod_type = vt.builtin(builtins);
                                 let out_pod_ptr = self.new_pod(pod_type);
                                 let mut out_data = Vec::new();

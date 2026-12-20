@@ -226,6 +226,7 @@ pub fn hlsl_draw(output: &ShaderOutput, types: &impl crate::shader_types::Shader
         }
     }
     out.push_str(HLSL_HELPERS);
+    cx.hlsl_texture_helpers(&mut out);
     if cx.needs_inverse {
         out.push_str(HLSL_INVERSE4);
     }
@@ -260,7 +261,7 @@ fn struct_def(cx: &TextCx, s: u32, done: &mut Vec<bool>, out: &mut String) {
     out.push_str("};\n");
 }
 
-fn semantic(b: IrIoBinding, fragment_output: bool) -> String {
+pub(crate) fn semantic(b: IrIoBinding, fragment_output: bool) -> String {
     match b {
         IrIoBinding::Builtin(bi) => match bi {
             IrBuiltinIo::Position => "SV_POSITION",

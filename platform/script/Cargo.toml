@@ -41,6 +41,13 @@ makepad-key-code = {path = "../key_code", version = "0.1.0" }
 relax-lex = { path = "../../libs/relax/lex" }
 # tests/fuzz.rs: the Splash fuzz targets. Path only, so publishing drops it.
 makepad-fuzz = { path = "../../libs/fuzz" }
+# tests/dialect_domain_heap.rs: Relax's allocator and domain heaps, and the op wrappers' heap
+# phases as the loader builds them (host-shims). Path only, so publishing drops them.
+relax-base = { path = "../../libs/relax/base" }
+relax-api = { path = "../../libs/relax_api", features = ["host-shims"] }
+# tests/wgsl_webgpu.rs: the web's WGSL checker validates the emitted modules and reads their
+# struct layouts. Path only, so publishing drops it.
+makepad-web-gpu-shader = { path = "../../libs/web/gpu_shader" }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(makepad_precompiled_shaders)"] }

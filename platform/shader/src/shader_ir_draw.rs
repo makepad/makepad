@@ -9,6 +9,8 @@
 //! descriptor sets from: dyn uniforms at 2, uniform buffers at their
 //! `buffer_index`, the scope uniforms after them, then textures, samplers,
 //! the XR depth texture and the instance-record storage buffer.
+#![forbid(unsafe_code)]
+
 use relax_api::relax_api;
 
 use crate::shader_ids::*;
@@ -17,6 +19,7 @@ use crate::shader_ir::*;
 use crate::shader_output::*;
 
 use makepad_live_id::{id, LiveId};
+use std::collections::{HashMap, HashSet};
 
 /// What the platform binds a draw shader's resources by. Plain data that crosses the
 /// provided-crate boundary in `DrawSpirvView` (`IrDrawSpirvResult::view`): no Vec or String
@@ -44,9 +47,69 @@ pub struct IrDrawInfo {
 /// Samplers whose textures [`IrDrawInfo::sampler_textures`] names.
 pub const SAMPLER_TEXTURE_MASKS: usize = 16;
 
+/// The layout [`build_draw_entries`] gives a draw: its bindings and its geometry inputs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum DrawEntryTarget {
+    /// Vulkan SPIR-V: one descriptor set, the geometry record words as float attributes and
+    /// the XR depth texture always declared (the HAL binds it on every draw).
+    #[default]
+    Vulkan,
+    /// WGSL with Vulkan's binding numbers, all in `@group(0)`.
+    Wgsl,
+    /// WGSL in WebGPU's three groups: the standard uniforms (`@group(0)`, fixed numbers), the
+    /// instance records (`@group(1)`) and the draw's own resources (`@group(2)`).
+    WebGpu,
+}
+
+impl DrawEntryTarget {
+    pub fn is_wgsl(self) -> bool {
+        self != Self::Vulkan
+    }
+}
+
+/// WebGPU's `@group(0)`: the standard uniform blocks, at the numbers every draw pipeline shares.
+pub const WEBGPU_DRAW_PASS_BINDING: u32 = 0;
+pub const WEBGPU_DRAW_LIST_BINDING: u32 = 1;
+pub const WEBGPU_DRAW_CALL_BINDING: u32 = 2;
+/// The dyn uniforms (`_mp_dyn_uniforms`, the web's `user_uniforms`).
+pub const WEBGPU_USER_UNIFORMS_BINDING: u32 = 3;
+/// The scope uniforms (`_mp_scope_uniforms`, the web's `live_uniforms`).
+pub const WEBGPU_LIVE_UNIFORMS_BINDING: u32 = 4;
+/// WebGPU's `@group(1)`: the instance records, the only binding there.
+pub const WEBGPU_INSTANCE_BINDING: u32 = 0;
+
+/// A uniform buffer's fixed `@group(0)` binding in WebGPU's layout: the standard blocks
+/// only; any other uniform buffer is one of the draw's own (`@group(2)`).
+pub fn webgpu_standard_uniform_binding(name: LiveId) -> Option<u32> {
+    match name {
+        n if n == id!(draw_pass) => Some(WEBGPU_DRAW_PASS_BINDING),
+        n if n == id!(draw_list) => Some(WEBGPU_DRAW_LIST_BINDING),
+        n if n == id!(draw_call) => Some(WEBGPU_DRAW_CALL_BINDING),
+        _ => None,
+    }
+}
+
+/// The group of a bound global in WebGPU's layout.
+pub fn webgpu_group(global: &IrGlobal) -> u32 {
+    match global.kind {
+        IrGlobalKind::DynUniformBlock | IrGlobalKind::ScopeUniformBlock => 0,
+        IrGlobalKind::Io(IrIo::UniformBuffer) if webgpu_standard_uniform_binding(global.name).is_some() => 0,
+        IrGlobalKind::InstanceBuffer => 1,
+        _ => 2,
+    }
+}
+
+/// Whether a live `depth_clip(..)` remains: only then does a draw read the XR depth texture.
+fn depth_clip_used(ir: &IrModule) -> bool {
+    ir.functions.iter().any(|f| {
+        let live = live_exprs(f);
+        f.exprs.iter().enumerate().any(|(i, e)| live[i] && matches!(e.kind, ExprKind::DepthClip(..)))
+    })
+}
+
 /// Which of the draw's textures (`ShaderIoKind::Texture`, bound from `texture_base` up) each
 /// sampler reads, over every sample in the module.
-fn sampler_textures(ir: &IrModule, output: &ShaderOutput, texture_base: u32) -> [u32; SAMPLER_TEXTURE_MASKS] {
+pub(crate) fn sampler_textures(ir: &IrModule, output: &ShaderOutput, texture_base: u32) -> [u32; SAMPLER_TEXTURE_MASKS] {
     let textures = output.io.iter().filter(|io| matches!(io.kind, ShaderIoKind::Texture(_))).count() as u32;
     let mut masks = [0u32; SAMPLER_TEXTURE_MASKS];
     for f in &ir.functions {
@@ -477,8 +540,9 @@ fn take(lanes: &[ExprId], at: &mut usize, b: &mut Bld) -> ExprId {
 }
 
 /// Appends the draw entry points (and the XR depth-clip helper) for one
-/// variant and assigns the bindings. Returns what the platform binds by.
-pub fn build_draw_entries(output: &ShaderOutput, ir: &mut IrModule, types: &impl crate::shader_types::ShaderTypes, xr: bool) -> IrDrawInfo {
+/// variant and assigns the bindings `target` lays out. Returns what the platform binds by.
+pub fn build_draw_entries(output: &ShaderOutput, ir: &mut IrModule, types: &impl crate::shader_types::ShaderTypes, xr: bool, target: DrawEntryTarget) -> IrDrawInfo {
+    let webgpu = target == DrawEntryTarget::WebGpu;
     let mut info = IrDrawInfo::default();
 
     // Records.
@@ -522,7 +586,7 @@ pub fn build_draw_entries(output: &ShaderOutput, ir: &mut IrModule, types: &impl
     let varying_slots = record_end(&varyings);
 
     // Bindings.
-    info.dyn_uniform_binding = 2;
+    info.dyn_uniform_binding = if webgpu { WEBGPU_USER_UNIFORMS_BINDING } else { 2 };
     let ub = output.get_uniform_buffer_bindings(types);
     let scope_binding = ub.scope_uniform_buffer_index.map(|v| v as u32);
     let mut max_reserved = info.dyn_uniform_binding;
@@ -534,7 +598,8 @@ pub fn build_draw_entries(output: &ShaderOutput, ir: &mut IrModule, types: &impl
     if let Some(s) = scope_binding {
         max_reserved = max_reserved.max(s);
     }
-    let mut next = max_reserved + 1;
+    // WebGPU numbers the draw's own resources in a group of their own.
+    let mut next = if webgpu { 0 } else { max_reserved + 1 };
 
     let mut dyn_fields = Vec::new();
     let mut scope_fields = Vec::new();
@@ -568,18 +633,27 @@ pub fn build_draw_entries(output: &ShaderOutput, ir: &mut IrModule, types: &impl
     } else {
         let t = ir.synthetic_struct("MpScopeUniforms", scope_fields);
         let g = ir.global(IrGlobalKind::ScopeUniformBlock, id!(_mp_scope_uniforms), t);
-        ir.globals[g as usize].binding = Some(scope_binding.unwrap_or(max_reserved + 1));
+        let binding = if webgpu { WEBGPU_LIVE_UNIFORMS_BINDING } else { scope_binding.unwrap_or(max_reserved + 1) };
+        ir.globals[g as usize].binding = Some(binding);
         Some(g)
     };
 
     let mut texture_base = None;
     let mut sampler_base = None;
+    // WebGPU: the draw's own uniform buffers follow its textures and samplers.
+    let mut own_uniform_buffers = Vec::new();
     for i in 0..output.io.len() {
         match output.io[i].kind.clone() {
             ShaderIoKind::UniformBuffer => {
-                let binding = output.io[i].buffer_index.unwrap_or(3) as u32;
                 if let Some(g) = io_global(types, output, ir, i) {
-                    ir.globals[g as usize].binding = Some(binding);
+                    let binding = match webgpu {
+                        true => webgpu_standard_uniform_binding(output.io[i].name),
+                        false => Some(output.io[i].buffer_index.unwrap_or(3) as u32),
+                    };
+                    match binding {
+                        Some(b) => ir.globals[g as usize].binding = Some(b),
+                        None => own_uniform_buffers.push(g),
+                    }
                 }
             }
             ShaderIoKind::Texture(_) => {
@@ -591,13 +665,13 @@ pub fn build_draw_entries(output: &ShaderOutput, ir: &mut IrModule, types: &impl
                 }
                 next += 1;
             }
-            ShaderIoKind::Sampler(_) => {
+            // A sampler io holds no global; Vulkan's numbering keeps its slot.
+            ShaderIoKind::Sampler(_) if !webgpu => {
                 if sampler_base.is_none() {
                     sampler_base = Some(next);
                 }
                 next += 1;
             }
-            ShaderIoKind::StorageBuffer(_) => {},
             _ => {}
         }
     }
@@ -611,26 +685,56 @@ pub fn build_draw_entries(output: &ShaderOutput, ir: &mut IrModule, types: &impl
         ir.globals[g as usize].binding = Some(next);
         next += 1;
     }
+    for g in own_uniform_buffers {
+        ir.globals[g as usize].binding = Some(next);
+        next += 1;
+    }
+    // WGSL binds read-only storage buffers by number (Vulkan reads them by device address):
+    // WebGPU after the draw's uniform buffers, one group after the instance records.
+    let storage: Vec<GlobalId> = match target.is_wgsl() {
+        true => (0..ir.globals.len() as GlobalId).filter(|g| ir.globals[*g as usize].kind == IrGlobalKind::Io(IrIo::Storage(false))).collect(),
+        false => Vec::new(),
+    };
+    if webgpu {
+        for g in &storage {
+            ir.globals[*g as usize].binding = Some(next);
+            next += 1;
+        }
+    }
     info.texture_binding_base = texture_base.unwrap_or(0);
     info.sampler_binding_base = sampler_base.unwrap_or(0);
     info.xr_depth_binding = next;
     let depth_tex = if xr { TextureType::TextureDepthArray } else { TextureType::TextureDepth };
     let dt = ir.ty(IrTy::Texture(depth_tex));
-    // Both variants keep one global (the type follows the variant).
-    let xr_depth = match ir.find_global(IrGlobalKind::XrDepth, id!(tex_xr_depth)) {
-        Some(g) => {
-            ir.globals[g as usize].ty = dt;
-            g
-        }
-        None => ir.global(IrGlobalKind::XrDepth, id!(tex_xr_depth), dt),
+    // Vulkan declares the XR depth texture on every draw; WGSL only where `depth_clip` reads it.
+    let xr_depth = match target.is_wgsl() && !depth_clip_used(ir) {
+        true => None,
+        // Both variants keep one global (the type follows the variant).
+        false => Some(match ir.find_global(IrGlobalKind::XrDepth, id!(tex_xr_depth)) {
+            Some(g) => {
+                ir.globals[g as usize].ty = dt;
+                g
+            }
+            None => ir.global(IrGlobalKind::XrDepth, id!(tex_xr_depth), dt),
+        }),
     };
-    ir.globals[xr_depth as usize].binding = Some(next);
+    if let Some(g) = xr_depth {
+        ir.globals[g as usize].binding = Some(next);
+    }
+    let instance_binding = match webgpu {
+        true => WEBGPU_INSTANCE_BINDING,
+        false => crate::shader_ir_wgsl::wgsl_instance_binding(next),
+    };
+    if !webgpu {
+        for (k, g) in storage.iter().enumerate() {
+            ir.globals[*g as usize].binding = Some(instance_binding + 1 + k as u32);
+        }
+    }
     let inst_buffer = if info.instance_slots > 0 {
         let arr = ir.ty(IrTy::Array(TY_U32, 0));
         let g = ir.global(IrGlobalKind::InstanceBuffer, id!(_mp_inst), arr);
-        let b = crate::shader_ir_wgsl::wgsl_instance_binding(next);
-        ir.globals[g as usize].binding = Some(b);
-        info.instance_binding = Some(b);
+        ir.globals[g as usize].binding = Some(instance_binding);
+        info.instance_binding = Some(instance_binding);
         Some(g)
     } else {
         None
@@ -642,10 +746,23 @@ pub fn build_draw_entries(output: &ShaderOutput, ir: &mut IrModule, types: &impl
     let vtx_pos = ir.global(IrGlobalKind::VertexPosition, id!(vertex_pos), vec4);
 
     // The XR depth clip helper (as the WGSL text emitter wrote it).
-    build_depth_clip(ir, xr, xr_depth, view_id);
+    if let Some(xr_depth) = xr_depth {
+        build_depth_clip(ir, xr, xr_depth, view_id);
+    }
 
     // Vertex.
     let geometry_vec4s = (info.geometry_slots + 3) / 4;
+    // Vulkan reads the record words as float attributes. WGSL reads them as u32 (WebGPU's
+    // `uint32xN` formats), which keep every bit: a packed half pair or unorm8x4 word through a
+    // float attribute can come back NaN-canonicalised or flushed. The last input is as wide as
+    // the words left.
+    let geometry_input_tys: Vec<TyId> = (0..geometry_vec4s)
+        .map(|i| match (target.is_wgsl(), (info.geometry_slots - i * 4).min(4)) {
+            (false, _) => vec4,
+            (true, 1) => TY_U32,
+            (true, n) => ir.vec_ty(n as u8, IrScalar::U32),
+        })
+        .collect();
     let varying_vec4s = (varying_slots + 3) / 4;
     let mut inputs = vec![IrEntryIo {
         name: "instance_index".to_string(),
@@ -656,8 +773,8 @@ pub fn build_draw_entries(output: &ShaderOutput, ir: &mut IrModule, types: &impl
         inputs.push(IrEntryIo { name: "view_index".to_string(), ty: TY_I32, binding: IrIoBinding::Builtin(IrBuiltinIo::ViewIndex) });
     }
     let geo_in_base = inputs.len() as u32;
-    for i in 0..geometry_vec4s {
-        inputs.push(IrEntryIo { name: format!("packed_geometry_{}", i), ty: vec4, binding: IrIoBinding::Location(i as u32) });
+    for (i, ty) in geometry_input_tys.iter().enumerate() {
+        inputs.push(IrEntryIo { name: format!("packed_geometry_{}", i), ty: *ty, binding: IrIoBinding::Location(i as u32) });
     }
     let mut outputs = vec![IrEntryIo { name: "position".to_string(), ty: vec4, binding: IrIoBinding::Builtin(IrBuiltinIo::Position) }];
     for i in 0..varying_vec4s {
@@ -687,14 +804,20 @@ pub fn build_draw_entries(output: &ShaderOutput, ir: &mut IrModule, types: &impl
     // Geometry.
     let mut geo_lanes = Vec::new();
     for i in 0..geometry_vec4s * 4 {
-        let v = b.e(ExprKind::EntryIn(geo_in_base + (i / 4) as u32), vec4);
-        geo_lanes.push(b.lane(v, (i % 4) as u8));
+        let ty = geometry_input_tys[i / 4];
+        let lanes = b.m.lanes(ty).max(1) as usize;
+        if i % 4 >= lanes {
+            continue;
+        }
+        let v = b.e(ExprKind::EntryIn(geo_in_base + (i / 4) as u32), ty);
+        geo_lanes.push(if lanes == 1 { v } else { b.lane(v, (i % 4) as u8) });
     }
+    let geo_source = if target.is_wgsl() { Source::Word } else { Source::Attr };
     for f in &geometry {
         let Some(g) = io_globals[f.io] else { continue };
         let inline = ShaderTypeInline { id: f.pod, data: types.type_data(f.pod).clone() };
         let mut at = f.offset;
-        let v = b.reconstruct(types, &inline, Source::Attr, &geo_lanes, &mut at);
+        let v = b.reconstruct(types, &inline, geo_source, &geo_lanes, &mut at);
         let place = b.glob(g);
         b.assign(place, v);
     }
@@ -1077,16 +1200,7 @@ fn xr_clip_volume(b: &mut Bld, world: u32, vec4: TyId, vec3: TyId, mat4: TyId) {
 /// `depth_clip(world, color, clip)` as an IR function (the XR depth clip:
 /// fragments behind the XR depth texture are discarded).
 fn build_depth_clip(ir: &mut IrModule, xr: bool, xr_depth: GlobalId, view_id: GlobalId) {
-    let mut used = false;
-    for f in &ir.functions {
-        let live = live_exprs(f);
-        for (i, e) in f.exprs.iter().enumerate() {
-            if live[i] && matches!(e.kind, ExprKind::DepthClip(..)) {
-                used = true;
-            }
-        }
-    }
-    if !used {
+    if !depth_clip_used(ir) {
         return;
     }
     let vec4 = ir.vec_ty(4, IrScalar::F32);
@@ -1254,7 +1368,7 @@ mod spirv_pick;
 fn draw_variant_spirv_with_pick(output: &ShaderOutput, types: &impl crate::shader_types::ShaderTypes, xr: bool, pick: bool) -> Result<IrDrawSpirv, String> {
     let mut ir = output.ir.clone();
     crate::shader_ir_precise::lower_precise(&mut ir, true);
-    let mut info = build_draw_entries(output, &mut ir, types, xr);
+    let mut info = build_draw_entries(output, &mut ir, types, xr, DrawEntryTarget::Vulkan);
     if pick { spirv_pick::apply(output, &mut ir, &mut info)?; }
     info.sampler_textures = sampler_textures(&ir, output, info.texture_binding_base);
     let (Some(v), Some(f)) = (ir.function_by_name("vertex_main"), ir.function_by_name("fragment_main")) else {
@@ -2405,10 +2519,11 @@ pub fn build_metal_entries(output: &ShaderOutput, ir: &mut IrModule, types: &imp
 }
 
 /// The attribute addresses of a SASS stage program: the position at `SASS_ATTR_POSITION`,
-/// generic lanes from `SASS_ATTR_GENERIC` (four to an attribute), the instance id word.
+/// generic lanes from `SASS_ATTR_GENERIC` (four to an attribute), and the two index words.
 pub const SASS_ATTR_POSITION: u32 = 0x70;
 pub const SASS_ATTR_GENERIC: u32 = 0x80;
 pub const SASS_ATTR_INSTANCE_ID: u32 = 0x2f8;
+pub const SASS_ATTR_VERTEX_ID: u32 = 0x2fc;
 /// Vertex attributes (of four lanes) a SASS vertex program can read.
 pub const SASS_MAX_ATTRIBUTES: usize = 32;
 /// Generic lanes the vertex stage can hand to the fragment stage.
@@ -2437,7 +2552,7 @@ pub struct SassLane {
     pub interp: SassInterp,
 }
 
-/// A uniform of `ShaderOutput::io` in constant bank 0: `words` tight 32-bit words at byte
+/// A uniform in constant bank 0: `words` tight 32-bit words at byte
 /// `offset`, the value's flat components in order (a matrix column by column, a struct field
 /// by field).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2448,9 +2563,9 @@ pub struct SassUniform {
     pub words: u32,
 }
 
-/// A texture of `ShaderOutput::io`: the bank-0 word at byte `offset` holds its handle (the
-/// texture header's pool index in bits 19:0, the sampler's from bit 20); `sampler` is the
-/// one sampler of `ShaderOutput::samplers` the shader reads it with (None: never sampled).
+/// A texture and sampler pair. The bank-0 word at byte `offset` holds the texture header's
+/// pool index in bits 19:0 and the sampler's from bit 20. Handles for the same texture
+/// are consecutive. `sampler` is None for a texture queried only for its dimensions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SassTexture {
     pub io: usize,
@@ -2460,7 +2575,7 @@ pub struct SassTexture {
 }
 
 /// A field of the vertex or of the instance record: `words` 32-bit words from word `offset`,
-/// for the vertex buffer or instance field `io` of `ShaderOutput::io`.
+/// for the vertex buffer or instance field `io`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SassField {
     pub io: usize,
@@ -2494,15 +2609,560 @@ pub struct SassDrawInfo {
     pub cbuf0_bytes: u32,
 }
 
-/// 32-bit words of a value of `ty` as the SASS lowering flattens it.
-fn sass_flat_words(ir: &IrModule, ty: TyId) -> usize {
-    match ir.get(ty) {
-        IrTy::Array(elem, n) => *n as usize * sass_flat_words(ir, *elem),
-        IrTy::Struct(s) => ir.structs[*s as usize].fields.iter().map(|f| sass_flat_words(ir, f.ty)).sum(),
-        // Column-major: word `rows * c + r` is column c, row r.
-        IrTy::Mat(cols, rows) => usize::from(*cols) * usize::from(*rows),
-        _ => ir.lanes(ty).max(1) as usize,
+/// Two selected entries and the source-global to draw-global maps for their bindings.
+#[derive(Clone, Debug)]
+pub struct MergedDrawIr {
+    pub ir: IrModule,
+    pub vertex: FuncId,
+    pub fragment: FuncId,
+    pub vs_globals: Vec<GlobalId>,
+    pub fs_globals: Vec<GlobalId>,
+}
+
+fn draw_entry(ir: &IrModule, id: FuncId, stage: IrStage) -> Result<&IrEntry, String> {
+    let f = ir.functions.get(id as usize).ok_or_else(|| format!("{stage:?} function {id} out of range"))?;
+    let Some(entry) = f.entry.as_ref().filter(|e| e.stage == stage) else {
+        return Err(format!("function {id} is not a {stage:?} entry"));
+    };
+    if f.ret != TY_VOID || !f.params.is_empty() {
+        return Err(format!("{stage:?} entry must be parameterless and void"));
     }
+    Ok(entry)
+}
+
+// Structs may be registered before their fields. Visit the validated type DAG
+// children first, including types reachable only from reflection globals.
+fn draw_type_order(ir: &IrModule) -> Vec<TyId> {
+    let mut order = Vec::with_capacity(ir.types.len());
+    let mut seen = vec![false; ir.types.len()];
+    let mut stack = Vec::new();
+    for root in 0..ir.types.len() as TyId {
+        stack.push((root, false));
+        while let Some((ty, ready)) = stack.pop() {
+            if ready {
+                order.push(ty);
+            } else if !seen[ty as usize] {
+                seen[ty as usize] = true;
+                stack.push((ty, true));
+                match ir.get(ty) {
+                    IrTy::Array(elem, _) => stack.push((*elem, false)),
+                    IrTy::Struct(s) => stack.extend(ir.structs[*s as usize].fields.iter().map(|f| (f.ty, false))),
+                    _ => {}
+                }
+            }
+        }
+    }
+    order
+}
+
+/// Link two stages, retaining distinct globals even when both stages came from
+/// the same module. Sampler slots are module-local, descriptor bindings are
+/// preserved. Fragment interpolation overrides take precedence.
+pub fn merge_draw_ir(vs: &IrModule, vs_entry: FuncId, fs: &IrModule, fs_entry: FuncId) -> Result<MergedDrawIr, String> {
+    let mut ir = IrModule::new();
+    let mut structs = HashMap::new();
+    let mut slots = HashSet::new();
+    let mut free_slot = 0u32;
+    let mut import = |src: &IrModule, root: FuncId, stage| -> Result<_, String> {
+        draw_entry(src, root, stage)?;
+        crate::spirv_read::ir_check(src)?;
+        ir.precise |= src.precise;
+        ir.dynamic_samplers |= src.dynamic_samplers;
+        ir.location_interp.extend(&src.location_interp);
+        let mut types = vec![TY_VOID; src.types.len()];
+        for id in draw_type_order(src) {
+            let ty = match src.get(id) {
+                IrTy::Array(elem, n) => IrTy::Array(types[*elem as usize], *n),
+                IrTy::Struct(index) => {
+                    let mut s = src.structs[*index as usize].clone();
+                    for field in &mut s.fields { field.ty = types[field.ty as usize]; }
+                    let fields: Vec<_> = s.fields.iter().map(|f| (f.name, f.ty)).collect();
+                    let key = (s.name, s.synth, s.pod, fields);
+                    IrTy::Struct(*structs.entry(key).or_insert_with(|| {
+                        let index = ir.structs.len() as u32;
+                        ir.structs.push(s);
+                        index
+                    }))
+                }
+                other => other.clone(),
+            };
+            types[id as usize] = ir.ty(ty);
+        }
+
+        let mut globals = Vec::with_capacity(src.globals.len());
+        let mut samplers = HashMap::new();
+        for g in &src.globals {
+            let mut g = g.clone();
+            g.ty = types[g.ty as usize];
+            if let IrGlobalKind::Sampler(old) = g.kind {
+                let slot = if slots.insert(old) {
+                    old
+                } else {
+                    while !slots.insert(free_slot) {
+                        free_slot = free_slot.checked_add(1).ok_or("no free sampler slot")?;
+                    }
+                    free_slot
+                };
+                if samplers.insert(old, slot).is_some() {
+                    return Err(format!("duplicate {stage:?} sampler slot {old}"));
+                }
+                g.kind = IrGlobalKind::Sampler(slot);
+            }
+            globals.push(ir.globals.len() as GlobalId);
+            ir.globals.push(g);
+        }
+
+        // Expression, local, parameter and statement references are function-local.
+        // Keep each arena intact and translate only the module-wide references.
+        let funcs = src.reachable(root);
+        let mut ids = vec![None; src.functions.len()];
+        for (i, &id) in funcs.iter().enumerate() {
+            ids[id as usize] = Some((ir.functions.len() + i) as FuncId);
+        }
+        let entry = ir.functions.len() as FuncId;
+        for id in funcs {
+            let mut f = src.functions[id as usize].clone();
+            f.ret = types[f.ret as usize];
+            for p in &mut f.params { p.ty = types[p.ty as usize]; }
+            for l in &mut f.locals { l.ty = types[l.ty as usize]; }
+            if let Some(e) = &mut f.entry {
+                for io in e.inputs.iter_mut().chain(&mut e.outputs) { io.ty = types[io.ty as usize]; }
+            }
+            for e in &mut f.exprs {
+                e.ty = types[e.ty as usize];
+                match &mut e.kind {
+                    ExprKind::Global(g) => *g = globals[*g as usize],
+                    ExprKind::Call(callee, _) => match ids[*callee as usize] {
+                        Some(id) => *callee = id,
+                        // A dead call can refer to an otherwise unreachable function.
+                        None => e.kind = ExprKind::Nop,
+                    },
+                    ExprKind::Sample(s) => {
+                        if let Some(slot) = samplers.get(&s.sampler) { s.sampler = *slot; }
+                    }
+                    _ => {}
+                }
+            }
+            ir.functions.push(f);
+        }
+        Ok((entry, globals))
+    };
+    let (vertex, vs_globals) = import(vs, vs_entry, IrStage::Vertex)?;
+    let (fragment, fs_globals) = import(fs, fs_entry, IrStage::Fragment)?;
+    crate::spirv_read::ir_check(&ir)?;
+    Ok(MergedDrawIr { ir, vertex, fragment, vs_globals, fs_globals })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VertexStep {
+    Vertex,
+    Instance,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VertexAttr {
+    pub location: u32,
+    pub step: VertexStep,
+    /// Offset in 32-bit words from the start of the selected record.
+    pub word_offset: usize,
+    /// One to four consecutive f32, u32 or i32 words.
+    pub words: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct DrawVertexLayout {
+    pub vertex_words: usize,
+    pub instance_words: usize,
+    pub attrs: Vec<VertexAttr>,
+}
+
+fn lanes(global: GlobalId, n: usize, first: u32, interp: SassInterp) -> impl Iterator<Item = SassLane> {
+    (0..n as u32).map(move |comp| SassLane { global, comp, addr: first + 4 * comp, interp })
+}
+
+fn word(b: &mut Bld, buf: GlobalId, k: usize, ty: TyId) -> ExprId {
+    let arr = b.glob(buf);
+    let kk = b.u32(k as u32);
+    b.e(ExprKind::Index(arr, kk), ty)
+}
+
+fn draw_io_shape(ir: &IrModule, io: &IrEntryIo) -> Result<(IrScalar, usize), String> {
+    match ir.scalar_of(io.ty) {
+        Some(s @ (IrScalar::F32 | IrScalar::I32 | IrScalar::U32)) if ir.lanes(io.ty) != 0 => Ok((s, ir.lanes(io.ty) as usize)),
+        _ => Err(format!("{:?} requires an f32, i32 or u32 scalar or vector, got {:?}", io.binding, ir.get(io.ty))),
+    }
+}
+
+// An output declaration alone does not produce a value for the rasterizer.
+fn written_outputs(f: &IrFunction) -> HashSet<u32> {
+    let mut written = HashSet::new();
+    let mut mark = |mut place: ExprId| loop {
+        match f.exprs[place as usize].kind {
+            ExprKind::EntryOut(i) => { written.insert(i); break }
+            ExprKind::Field(base, _) | ExprKind::Index(base, _) | ExprKind::Swizzle(base, ..) => place = base,
+            _ => break,
+        }
+    };
+    let mut blocks = vec![&f.body];
+    while let Some(block) = blocks.pop() {
+        for stmt in block {
+            match stmt {
+                Stmt::Assign(dst, _) | Stmt::CompoundAssign(dst, ..) => mark(*dst),
+                Stmt::If(_, a, b) => blocks.extend([a, b]),
+                Stmt::For(_, _, _, body) | Stmt::Loop(body) => blocks.push(body),
+                _ => {}
+            }
+        }
+    }
+    for (e, live) in f.exprs.iter().zip(live_exprs(f)) {
+        if let ExprKind::AddrOf(place) = e.kind {
+            if live { mark(place); }
+        }
+    }
+    written
+}
+
+/// Turn a stage into an ordinary function called by a fall-through entry.
+/// A return, even from nested control flow, must still reach the ISA epilogue.
+fn wrap_draw_entry(mut b: Bld, id: FuncId, inputs: &[GlobalId], outputs: &[GlobalId]) {
+    let body = b.m.functions.len() as FuncId;
+    let call = b.e(ExprKind::Call(body, Vec::new()), TY_VOID);
+    b.f.body.push(Stmt::Expr(call));
+    let mut f = std::mem::replace(&mut b.m.functions[id as usize], b.f);
+    f.entry = None;
+    for e in &mut f.exprs {
+        match e.kind {
+            ExprKind::EntryIn(i) => e.kind = ExprKind::Global(inputs[i as usize]),
+            ExprKind::EntryOut(i) => e.kind = ExprKind::Global(outputs[i as usize]),
+            _ => {}
+        }
+    }
+    b.m.functions.push(f);
+}
+
+/// Lower a pair of typed stage interfaces in place. Field `io` values are
+/// vertex locations and resource `io` values are global IDs in `ir`. The two
+/// selected function IDs remain the parameterless, void draw roots.
+pub fn build_sass_entries_from_ir(
+    ir: &mut IrModule,
+    vertex_entry: FuncId,
+    fragment_entry: FuncId,
+    layout: &DrawVertexLayout,
+) -> Result<SassDrawInfo, String> {
+    use IrBuiltinIo::*;
+    use IrIoBinding::{Builtin, Location};
+    let vs = draw_entry(ir, vertex_entry, IrStage::Vertex)?;
+    let fs = draw_entry(ir, fragment_entry, IrStage::Fragment)?;
+    crate::spirv_read::ir_check(ir)?;
+    for list in [&vs.inputs, &vs.outputs, &fs.inputs, &fs.outputs] {
+        let mut seen = HashSet::new();
+        for io in list {
+            let key = match io.binding { Builtin(b) => (true, b as u32), Location(loc) => (false, loc) };
+            if !seen.insert(key) { return Err(format!("duplicate draw binding {:?}", io.binding)); }
+        }
+    }
+    let mut info = SassDrawInfo {
+        vertex: vertex_entry, fragment: fragment_entry,
+        geometry_words: layout.vertex_words, instance_words: layout.instance_words,
+        ..Default::default()
+    };
+    let geometry_attrs = layout.vertex_words.div_ceil(4);
+    let attrs = geometry_attrs + layout.instance_words.div_ceil(4);
+    if attrs > SASS_MAX_ATTRIBUTES {
+        return Err(format!("a draw of {attrs} vertex attributes: {SASS_MAX_ATTRIBUTES} at most"));
+    }
+    let mut by_location = HashMap::new();
+    for a in &layout.attrs {
+        let stride = match a.step { VertexStep::Vertex => layout.vertex_words, VertexStep::Instance => layout.instance_words };
+        if !(1..=4).contains(&a.words) || a.word_offset.checked_add(a.words).is_none_or(|end| end > stride) {
+            return Err(format!("attribute {} needs 1..=4 words inside its {stride}-word record", a.location));
+        }
+        if by_location.insert(a.location, a).is_some() {
+            return Err(format!("duplicate vertex attribute location {}", a.location));
+        }
+    }
+    let integer_sizes = draw_resources(ir, &mut info)?;
+
+    // Allocate fresh identities even for an input module that already has
+    // similarly named globals. Publish them only after checking both stages.
+    let mut globals = Vec::new();
+    let mut global = |kind, name, ty| {
+        let g = (ir.globals.len() + globals.len()) as GlobalId;
+        globals.push(IrGlobal { kind, name, ty, binding: None });
+        g
+    };
+    let mut vs_in = Vec::new();
+    let mut fetches = Vec::new();
+    for io in &vs.inputs {
+        let g = match io.binding {
+            Location(loc) => {
+                let Some(&a) = by_location.get(&loc) else { return Err(format!("missing vertex attribute at location {loc}")) };
+                let (scalar, words) = draw_io_shape(ir, io)?;
+                if words != a.words {
+                    return Err(format!("attribute {loc} has {} words for {:?}", a.words, ir.get(io.ty)));
+                }
+                let (kind, fields) = match a.step {
+                    VertexStep::Vertex => (IrIo::Geometry, &mut info.geometry),
+                    VertexStep::Instance => (IrIo::DynInstance, &mut info.instance),
+                };
+                fields.push(SassField { io: loc as usize, offset: a.word_offset, words: a.words });
+                let g = global(IrGlobalKind::Io(kind), LiveId::from_str_num("_mp_attr", loc.into()), io.ty);
+                fetches.push((g, a, scalar.ty_id()));
+                g
+            }
+            Builtin(b @ (VertexIndex | InstanceIndex)) => {
+                if !matches!(io.ty, TY_U32 | TY_I32) { return Err(format!("{b:?} requires i32 or u32")); }
+                let (kind, name, addr) = match b {
+                    VertexIndex => (IrGlobalKind::Io(IrIo::Geometry), id!(_mp_vertex_index), SASS_ATTR_VERTEX_ID),
+                    _ => (IrGlobalKind::InstanceIndex, id!(_mp_instance_index), SASS_ATTR_INSTANCE_ID),
+                };
+                let g = global(kind, name, io.ty);
+                info.vs_in.extend(lanes(g, 1, addr, SassInterp::Flat));
+                g
+            }
+            Builtin(b) => return Err(format!("unsupported vertex input {b:?}")),
+        };
+        vs_in.push(g);
+    }
+    info.geometry.sort_by_key(|f| f.offset);
+    info.instance.sort_by_key(|f| f.offset);
+
+    let written = written_outputs(&ir.functions[vertex_entry as usize]);
+    let mut vs_out = Vec::new();
+    let mut varyings = HashMap::new();
+    let mut position = None;
+    for (i, io) in vs.outputs.iter().enumerate() {
+        let g = match io.binding {
+            Builtin(Position) => {
+                if *ir.get(io.ty) != IrTy::Vec(4, IrScalar::F32) { return Err("vertex Position requires vec4<f32>".into()); }
+                let g = global(IrGlobalKind::VertexPosition, id!(vertex_pos), io.ty);
+                if written.contains(&(i as u32)) { position = Some(g); }
+                g
+            }
+            Location(loc) => {
+                let g = global(IrGlobalKind::Io(IrIo::Varying), LiveId::from_str_num("_mp_varying", loc.into()), io.ty);
+                if written.contains(&(i as u32)) { varyings.insert(loc, (g, io.ty)); }
+                g
+            }
+            Builtin(b) => return Err(format!("unsupported vertex output {b:?}")),
+        };
+        vs_out.push(g);
+    }
+    let pos = position.ok_or("vertex stage does not write Position")?;
+    info.varyings.extend(lanes(pos, 4, SASS_ATTR_POSITION, SassInterp::ScreenLinear));
+    let fragment = &ir.functions[fragment_entry as usize];
+    let read: HashSet<_> = fragment.exprs.iter().zip(live_exprs(fragment)).filter_map(|(e, live)| match e.kind {
+        ExprKind::EntryIn(i) if live => Some(i as usize),
+        _ => None,
+    }).collect();
+    let mut fs_in = Vec::new();
+    let mut packed = Vec::new();
+    for (i, io) in fs.inputs.iter().enumerate() {
+        let g = match io.binding {
+            Builtin(Position) => {
+                if *ir.get(io.ty) != IrTy::Vec(4, IrScalar::F32) { return Err("FragCoord requires vec4<f32>".into()); }
+                let g = global(IrGlobalKind::Io(IrIo::FragmentPosition), id!(_mp_frag_coord), io.ty);
+                info.varyings.extend(lanes(g, 4, SASS_ATTR_POSITION, SassInterp::ScreenLinear));
+                g
+            }
+            Location(loc) if !read.contains(&i) => {
+                global(IrGlobalKind::Io(IrIo::Varying), LiveId::from_str_num("_mp_unused", loc.into()), io.ty)
+            }
+            Location(loc) => {
+                let Some(&(g, ty)) = varyings.get(&loc) else {
+                    return Err(format!("vertex stage does not write fragment input location {loc}"));
+                };
+                if ty != io.ty {
+                    return Err(format!("varying location {loc} type mismatch: {:?} vs {:?}", ir.get(ty), ir.get(io.ty)));
+                }
+                let (scalar, n) = draw_io_shape(ir, io)?;
+                let interp = match ir.io_interp(io) {
+                    IrInterp::Flat => SassInterp::Flat,
+                    IrInterp::Linear => SassInterp::ScreenLinear,
+                    IrInterp::Perspective if scalar == IrScalar::F32 => SassInterp::Perspective,
+                    IrInterp::Perspective => SassInterp::Flat,
+                };
+                packed.push((g, n, interp));
+                g
+            }
+            Builtin(b) => return Err(format!("unsupported fragment input {b:?}")),
+        };
+        fs_in.push(g);
+    }
+    // Some rasterizers select interpolation per four-word slot.
+    let mut lane = 0usize;
+    for mode in [SassInterp::Perspective, SassInterp::ScreenLinear, SassInterp::Flat] {
+        lane = lane.next_multiple_of(4);
+        for &(g, n, interp) in &packed {
+            if interp != mode { continue }
+            if lane + n > SASS_MAX_VARYING_LANES {
+                return Err(format!("a draw supports at most {SASS_MAX_VARYING_LANES} varying lanes"));
+            }
+            info.varyings.extend(lanes(g, n, SASS_ATTR_GENERIC + 4 * lane as u32, interp));
+            lane += n;
+        }
+    }
+    let mut fs_out = Vec::new();
+    for io in &fs.outputs {
+        let Location(target) = io.binding else { return Err(format!("unsupported fragment output {:?}", io.binding)) };
+        if target >= SASS_MAX_TARGETS as u32 || ir.scalar_of(io.ty) != Some(IrScalar::F32) || ir.lanes(io.ty) == 0 {
+            return Err(format!("colour output {target} of {:?}: f32 lanes of targets 0..{SASS_MAX_TARGETS} only", ir.get(io.ty)));
+        }
+        let g = global(IrGlobalKind::Io(IrIo::FragmentOutput(target as u8)), LiveId::from_str_num("_mp_color", target.into()), io.ty);
+        info.fs_out.extend(lanes(g, ir.lanes(io.ty) as usize, 16 * target, SassInterp::Flat));
+        fs_out.push(g);
+    }
+
+    // Bank 0 carries dimensions as f32. Keep the integer conversion explicit
+    // so targets that load the two words directly see the same numeric size.
+    for (id, index) in integer_sizes {
+        let ty = ir.vec_ty(2, IrScalar::F32);
+        let f = &mut ir.functions[id as usize];
+        let size = f.expr(f.exprs[index].kind.clone(), ty);
+        f.exprs[index].kind = ExprKind::Convert(size);
+    }
+    ir.globals.extend(globals);
+    let mut vertex = Bld { f: IrFunction::new("vertex_main".into(), TY_VOID), m: ir };
+    for (step, name, stride, base) in [
+        (VertexStep::Vertex, id!(_mp_geom), layout.vertex_words, 0),
+        (VertexStep::Instance, id!(_mp_inst), layout.instance_words, 4 * geometry_attrs),
+    ] {
+        if stride == 0 { continue }
+        let ty = vertex.m.ty(IrTy::Array(TY_U32, stride as u32));
+        let buf = vertex.m.globals.len() as GlobalId;
+        vertex.m.globals.push(IrGlobal { kind: IrGlobalKind::InstanceBuffer, name, ty, binding: None });
+        info.vs_in.extend(lanes(buf, stride, SASS_ATTR_GENERIC + 4 * base as u32, SassInterp::Flat));
+        for &(g, a, scalar) in &fetches {
+            if a.step != step { continue }
+            let ty = vertex.m.globals[g as usize].ty;
+            let mut parts = Vec::new();
+            for k in a.word_offset..a.word_offset + a.words {
+                let raw = word(&mut vertex, buf, k, TY_U32);
+                parts.push(vertex.bitcast(raw, scalar));
+            }
+            let value = if parts.len() == 1 { parts[0] } else { vertex.e(ExprKind::Construct(parts), ty) };
+            let dst = vertex.glob(g);
+            vertex.assign(dst, value);
+        }
+    }
+    wrap_draw_entry(vertex, vertex_entry, &vs_in, &vs_out);
+    let fragment = Bld { f: IrFunction::new("fragment_main".into(), TY_VOID), m: ir };
+    wrap_draw_entry(fragment, fragment_entry, &fs_in, &fs_out);
+    crate::spirv_read::ir_check(ir)?;
+    Ok(info)
+}
+
+/// Tight bank-0 word counts. A runtime array, unsupported leaf or overflowing
+/// composite cannot be placed in the bank. Compute shared subtypes just once.
+fn sass_flat_words(ir: &IrModule, accepts: impl Fn(IrScalar) -> bool) -> Vec<Option<u32>> {
+    let mut words = vec![None::<u32>; ir.types.len()];
+    for ty in draw_type_order(ir) {
+        words[ty as usize] = match *ir.get(ty) {
+            IrTy::Array(elem, n) if n != 0 => words[elem as usize].and_then(|w| w.checked_mul(n)),
+            IrTy::Struct(s) => ir.structs[s as usize].fields.iter()
+                .try_fold(0u32, |sum, f| sum.checked_add(words[f.ty as usize]?)),
+            IrTy::Mat(c, r) => Some(u32::from(c) * u32::from(r)),
+            IrTy::Scalar(s) | IrTy::Vec(_, s) if accepts(s) => Some(ir.lanes(ty)),
+            _ => None,
+        };
+    }
+    words
+}
+
+impl SassDrawInfo {
+    fn bank_words(&mut self, words: u32) -> Result<u32, String> {
+        let offset = self.cbuf0_bytes;
+        self.cbuf0_bytes = words.checked_mul(4).and_then(|size| offset.checked_add(size))
+            .ok_or("draw constant bank size overflow")?;
+        Ok(offset)
+    }
+
+    fn uniform(&mut self, io: usize, global: GlobalId, words: Option<u32>) -> Result<(), String> {
+        let words = words.ok_or_else(|| format!("draw uniform {global} requires a fixed number of 32-bit words"))?;
+        let offset = self.bank_words(words)?;
+        self.uniforms.push(SassUniform { io, global, offset, words });
+        Ok(())
+    }
+
+    fn texture(&mut self, io: usize, global: GlobalId, sampler: Option<u32>) -> Result<(), String> {
+        let offset = self.bank_words(1)?;
+        self.textures.push(SassTexture { io, global, offset, sampler });
+        Ok(())
+    }
+
+    fn texture_size(&mut self, index: usize) -> Result<(), String> {
+        let offset = self.bank_words(2)?;
+        self.tex_sizes.push((index as u32, offset));
+        Ok(())
+    }
+}
+
+fn draw_resources(ir: &IrModule, info: &mut SassDrawInfo) -> Result<Vec<(FuncId, usize)>, String> {
+    let mut used = vec![false; ir.globals.len()];
+    let mut samplers = HashMap::new();
+    let mut sizes = HashSet::new();
+    let mut integer_sizes = Vec::new();
+    let mut seen = HashSet::new();
+    for id in ir.reachable(info.vertex).into_iter().chain(ir.reachable(info.fragment)) {
+        if !seen.insert(id) { continue }
+        let f = &ir.functions[id as usize];
+        for (index, (e, live)) in f.exprs.iter().zip(live_exprs(f)).enumerate() {
+            if !live { continue }
+            let (tex, sampler) = match &e.kind {
+                ExprKind::Global(g) => {
+                    used[*g as usize] = true;
+                    continue
+                }
+                ExprKind::Sample(s) => (s.tex, Some(s.sampler)),
+                ExprKind::TexSize(t) => {
+                    match ir.get(e.ty) {
+                        IrTy::Vec(2, IrScalar::F32) => {}
+                        IrTy::Vec(2, IrScalar::U32 | IrScalar::I32) => integer_sizes.push((id, index)),
+                        ty => return Err(format!("unsupported draw texture size type {ty:?}")),
+                    }
+                    (*t, None)
+                }
+                _ => continue,
+            };
+            let ExprKind::Global(g) = f.exprs[tex as usize].kind else {
+                return Err("draw texture must be a global".into());
+            };
+            if !matches!(ir.globals[g as usize].kind, IrGlobalKind::Io(IrIo::Texture(_))) {
+                return Err(format!("global {g} is not a sampled texture"));
+            }
+            if let Some(slot) = sampler {
+                if samplers.insert(g, slot).is_some_and(|old| old != slot) {
+                    return Err(format!("texture {g} is read through two samplers"));
+                }
+            } else {
+                sizes.insert(g);
+            }
+        }
+    }
+    let words = sass_flat_words(ir, |s| matches!(s, IrScalar::Bool | IrScalar::F32 | IrScalar::I32 | IrScalar::U32));
+    for (i, g) in ir.globals.iter().enumerate() {
+        if !used[i] { continue }
+        match g.kind {
+            IrGlobalKind::Io(IrIo::Uniform | IrIo::ScopeUniform | IrIo::UniformBuffer) =>
+                info.uniform(i, i as GlobalId, words[g.ty as usize])?,
+            IrGlobalKind::Io(IrIo::Texture(TextureType::Texture2d | TextureType::TextureDepth)) => {}
+            // Frontends also use ordinary scratch globals within a stage.
+            IrGlobalKind::Io(IrIo::Geometry | IrIo::DynInstance | IrIo::RustInstance | IrIo::Varying |
+                IrIo::FragmentPosition | IrIo::FragmentOutput(_)) |
+            IrGlobalKind::VertexPosition | IrGlobalKind::IterCounter | IrGlobalKind::InstanceIndex => {}
+            kind => return Err(format!("unsupported draw resource {kind:?} at global {i}")),
+        }
+    }
+    for (i, g) in ir.globals.iter().enumerate() {
+        if used[i] && matches!(g.kind, IrGlobalKind::Io(IrIo::Texture(_))) {
+            let global = i as GlobalId;
+            info.texture(i, global, samplers.get(&global).copied())?;
+        }
+    }
+    for i in 0..info.textures.len() {
+        if sizes.contains(&info.textures[i].global) { info.texture_size(i)?; }
+    }
+    Ok(integer_sizes)
 }
 
 /// Appends the SASS draw entries `vertex_main` / `fragment_main` (MakepadOS's bare-metal 3D
@@ -2519,8 +3179,7 @@ fn sass_flat_words(ir: &IrModule, ty: TyId) -> usize {
 /// (the draw's, the scope's and the uniform buffers) are read in place from constant bank 0.
 ///
 /// Refused: more than 32 attributes or 128 varying lanes, a fragment depth output, a colour
-/// output that is not f32 lanes, a texture read through two samplers, and the instance index
-/// in the fragment stage.
+/// output that is not f32 lanes, and the instance index in the fragment stage.
 pub fn build_sass_entries(output: &ShaderOutput, ir: &mut IrModule, types: &impl crate::shader_types::ShaderTypes) -> Result<SassDrawInfo, String> {
     // The single-view entries read pass matrices directly from DrawPassUniforms.
     // Include helper functions: the stock quad reads its matrices in a vertex helper.
@@ -2639,13 +3298,6 @@ pub fn build_sass_entries(output: &ShaderOutput, ir: &mut IrModule, types: &impl
         }
     }
     let vertex_ret_vec4 = vertex_fn.map(|f| ir.functions[f as usize].ret == vec4).unwrap_or(false);
-    // Word `k` of a lane array, as an expression of `b`.
-    fn word(b: &mut Bld, buf: GlobalId, k: usize, ty: TyId) -> ExprId {
-        let arr = b.glob(buf);
-        let kk = b.u32(k as u32);
-        b.e(ExprKind::Index(arr, kk), ty)
-    }
-
     let mut b = Bld { f: IrFunction::new("vertex_main".to_string(), TY_VOID), m: ir };
     let mut instance_words = Vec::new();
     for (buf, fields, stride, per_instance) in [(geom_buffer, &geometry, info.geometry_words, false), (inst_buffer, &instance, info.instance_words, true)] {
@@ -2785,7 +3437,6 @@ pub fn build_sass_entries(output: &ShaderOutput, ir: &mut IrModule, types: &impl
 
     // Where the lanes live.
     let generic = |lane: usize| SASS_ATTR_GENERIC + 4 * lane as u32;
-    let lanes = |global: GlobalId, n: usize, first: u32, interp: SassInterp| (0..n as u32).map(move |c| SassLane { global, comp: c, addr: first + 4 * c, interp });
     if let Some(g) = geom_buffer {
         info.vs_in.extend(lanes(g, info.geometry_words, generic(0), SassInterp::Flat));
     }
@@ -2803,6 +3454,7 @@ pub fn build_sass_entries(output: &ShaderOutput, ir: &mut IrModule, types: &impl
     if let Some(g) = varying_f16_buffer {
         info.varyings.extend(lanes(g, varying_f16_lanes, generic(f16_base), SassInterp::Perspective));
     }
+    let uniform_words = sass_flat_words(ir, |_| true);
     for (i, io) in output.io.iter().enumerate() {
         let Some(g) = io_globals[i] else { continue };
         let ty = ir.globals[g as usize].ty;
@@ -2816,40 +3468,44 @@ pub fn build_sass_entries(output: &ShaderOutput, ir: &mut IrModule, types: &impl
                 info.fs_out.extend(lanes(g, n, 16 * u32::from(target), SassInterp::Flat));
             }
             ShaderIoKind::Uniform | ShaderIoKind::ScopeUniform | ShaderIoKind::UniformBuffer => {
-                let words = sass_flat_words(ir, ty) as u32;
-                info.uniforms.push(SassUniform { io: i, global: g, offset: info.cbuf0_bytes, words });
-                info.cbuf0_bytes += 4 * words;
+                info.uniform(i, g, uniform_words[ty as usize])?;
             }
             _ => {}
         }
     }
     for (i, io) in output.io.iter().enumerate() {
         let (ShaderIoKind::Texture(_), Some(g)) = (&io.kind, io_globals[i]) else { continue };
-        let mut sampler = None;
+        let mut samplers = Vec::new();
         for f in &ir.functions {
             for e in &f.exprs {
                 let ExprKind::Sample(s) = &e.kind else { continue };
                 if !matches!(f.exprs[s.tex as usize].kind, ExprKind::Global(t) if t == g) {
                     continue;
                 }
-                if sampler.is_some_and(|old| old != s.sampler) {
-                    return Err(format!("texture `{}` is read through two samplers: one a texture on SASS", io.name));
+                if !samplers.contains(&Some(s.sampler)) {
+                    samplers.push(Some(s.sampler));
                 }
-                sampler = Some(s.sampler);
             }
         }
-        info.textures.push(SassTexture { io: i, global: g, offset: info.cbuf0_bytes, sampler });
-        info.cbuf0_bytes += 4;
+        if samplers.is_empty() {
+            samplers.push(None);
+        }
+        for sampler in samplers {
+            info.texture(i, g, sampler)?;
+        }
     }
     // The textures either stage reads the size of: the ISA has no size query, so the sizes
     // travel as two f32 words each after the handles.
-    for (k, t) in info.textures.iter().enumerate() {
+    for k in 0..info.textures.len() {
+        let t = &info.textures[k];
+        if k != 0 && info.textures[k - 1].io == t.io {
+            continue;
+        }
         let sized = ir.functions.iter().any(|f| {
             f.exprs.iter().any(|e| matches!(e.kind, ExprKind::TexSize(x) if matches!(f.exprs[x as usize].kind, ExprKind::Global(g) if g == t.global)))
         });
         if sized {
-            info.tex_sizes.push((k as u32, info.cbuf0_bytes));
-            info.cbuf0_bytes += 8;
+            info.texture_size(k)?;
         }
     }
     Ok(info)

@@ -462,6 +462,7 @@ impl Ptx<'_> {
                     Place::Mem("shared", addr, disp, g.ty)
                 }
                 IrGlobalKind::IterCounter => Place::Regs(vec![self.op(Class::Bits, "mov.u32", 0)]),
+                IrGlobalKind::Io(IrIo::Varying) if g.ty == TY_U32 => Place::Regs(vec![self.op(Class::Bits, "mov.u32", 0)]),
                 _ => return Err(format!("unsupported PTX resource {:?}", g.kind)),
             };
             self.globals.push(p);
@@ -1353,32 +1354,40 @@ impl Ptx<'_> {
             S::F8E4M3 => "e4m3", S::F8E5M2 => "e5m2", S::F4E2M1 => "e2m1",
         };
         let (sa,sb,sc) = (a.cm.scalar,b.cm.scalar,c.cm.scalar);
-        let mut prefix = String::new();
-        let mut suffix = "";
-        let mut scales = None;
-        let min_arch = match (sa,sb,sc) {
-            (S::F16,S::F16,S::F16 | S::F32) | (S::BF16,S::BF16,S::F32) | (S::TF32,S::TF32,S::F32)
-            | (S::I8 | S::U8, S::I8 | S::U8, S::I32 | S::U32) => PtxArch::Sm80,
-            (S::F8E4M3 | S::F8E5M2, S::F8E4M3 | S::F8E5M2, S::F32) => PtxArch::Sm89,
-            (S::F4E2M1, S::F4E2M1, S::F32) if op == Builtin::CooperativeMulAddScaled => {
-                let (kind, fmt) = match literal_index(self.f, args[5]) {
-                    Some(0) => ("kind::mxf4.block_scale.scale_vec::2X", ".ue8m0"),
-                    Some(1) => ("kind::mxf4nvf4.block_scale.scale_vec::4X", ".ue4m3"),
-                    _ => return Err("unknown FP4 block scale format".into()),
-                };
-                prefix = format!("{kind}.");
-                suffix = fmt;
-                scales = Some((self.value(args[3])?[0], self.value(args[4])?[0]));
-                PtxArch::Sm100
+        let scale = if op == Builtin::CooperativeMulAddScaled {
+            match literal_index(self.f, args[5]) {
+                Some(0) => BlockScaleKind::Ue8m0,
+                Some(1) => BlockScaleKind::Ue4m3,
+                _ => return Err("unknown FP4 block scale format".into()),
             }
-            _ => return Err(format!("unsupported PTX cooperative MMA {sa:?} x {sb:?} -> {sc:?}")),
+        } else { BlockScaleKind::Unscaled };
+        if !self.arch.supports_mma(sa, sb, sc, scale) {
+            let requirement = match sa {
+                S::F8E4M3 | S::F8E5M2 => " (FP8 requires Sm89 or later and PTX 8.4+)",
+                S::F4E2M1 => " (block scaling requires Sm120 and PTX 8.7)",
+                _ => "",
+            };
+            return Err(format!("unsupported PTX cooperative MMA {sa:?} x {sb:?} -> {sc:?} {scale:?} on {:?}{requirement}", self.arch));
+        }
+        let (kind, suffix) = match scale {
+            BlockScaleKind::Unscaled => ("", ""),
+            BlockScaleKind::Ue8m0 => ("kind::mxf4.block_scale.scale_vec::2X.", ".ue8m0"),
+            BlockScaleKind::Ue4m3 => ("kind::mxf4nvf4.block_scale.scale_vec::4X.", ".ue4m3"),
         };
-        if self.arch < min_arch { return Err(format!("matrix MMA requires {min_arch:?}, target is {:?}", self.arch)); }
-        let code = format!("mma.sync.aligned.{prefix}m16n8k{}.row.col.{}.{}.{}.{}{suffix}", a.atom_k, name(sc), name(sa), name(sb), name(sc));
+        let scales = if op == Builtin::CooperativeMulAddScaled {
+            Some((self.value(args[3])?[0], self.value(args[4])?[0]))
+        } else { None };
+        let code = format!("mma.sync.aligned.m16n8k{}.row.col.{kind}{}.{}.{}.{}{suffix}", a.atom_k, name(sc), name(sa), name(sb), name(sc));
+        // Ada aligns C with the FP8 products at reduced precision. Accumulate
+        // the K32 partials separately so a large C cannot erase small products.
+        let fp8_zero = (self.arch == PtxArch::Sm89 && matches!(sa, S::F8E4M3 | S::F8E5M2))
+            .then(|| [self.number(F32, 0.0); 4]);
         for rb in 0..a.cm.rows.div_ceil(16) {
             for cb in 0..b.cm.cols/8 {
                 let ci = c.start(rb,cb);
                 let extra = if let Some((x, y)) = scales {
+                    // Selector zero reads A rows q and q+8 from lanes 4q and 4q+1.
+                    // B reads lane 4q, so exchange adjacent lanes for columns 8..16.
                     let y = if cb == 1 { self.op(Class::Bits, "shfl.sync.bfly.b32", format_args!("{y}, 1, 31, 0xffffffff")) } else { y };
                     format!(", {x}, {{0, 0}}, {y}, {{0, 0}}")
                 } else { String::new() };
@@ -1393,8 +1402,14 @@ impl Ptx<'_> {
                         aa = aa.into_iter().flat_map(|r| [r,zero]).collect();
                         cc.resize(2*cc.len(), self.op(c.class, "mov.b32", 0));
                     }
-                    let dd: Value = (0..cc.len()).map(|_| self.reg(c.class)).collect();
-                    self.inst(&code, format_args!("{}, {}, {}, {}{extra}", tuple(&dd), tuple(&aa), tuple(bb), tuple(&cc)));
+                    let mut dd: Value = (0..cc.len()).map(|_| self.reg(c.class)).collect();
+                    let addend = fp8_zero.as_ref().map_or(cc.as_slice(), |z| z.as_slice());
+                    self.inst(&code, format_args!("{}, {}, {}, {}{extra}", tuple(&dd), tuple(&aa), tuple(bb), tuple(addend)));
+                    if fp8_zero.is_some() {
+                        for (d, prev) in dd.iter_mut().zip(cc).take(c.words as usize) {
+                            *d = self.op(Class::Float, "add.rn.f32", format_args!("{d}, {prev}"));
+                        }
+                    }
                     result[ci..ci+c.words as usize].copy_from_slice(&dd[..c.words as usize]);
                 }
             }
@@ -1911,6 +1926,11 @@ impl Ptx<'_> {
 
     fn builtin(&mut self, op: Builtin, ty: TyId, args: &[ExprId]) -> Result<Value> {
         use Builtin::*;
+        if op == ArrayLength {
+            let g = self.m.array_length_global(self.f, args).ok_or("expected a runtime storage array")?;
+            let offset = self.layout.array_length_offset(g).ok_or("missing PTX array length slot")?;
+            return Ok(vec![self.op(Class::Bits, "ld.param.u32", format_args!("[_mp_params+{offset}]"))]);
+        }
         if matches!(op, CooperativeLoad | CooperativeStore | CooperativeMulAdd | CooperativeMulAddScaled |
             CooperativeScale | CooperativeLen | CooperativeRowOf | CooperativeColOf | CooperativeGet | CooperativeSet |
             CooperativeRowMax | CooperativeRowSum | CooperativeRowScale | CooperativeRepackCToA) {

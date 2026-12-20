@@ -163,6 +163,8 @@ pub struct Plan {
     pub stripped: HashSet<u32>,
     /// Stripped registration functions: their calls drop the arguments.
     pub registration: HashSet<u32>,
+    /// A registration census gives no evidence about indirect calls.
+    pub registration_only: bool,
     /// Prune the table even when it is exported (a host that only grows
     /// it, as the web runtime's kernel linker does, names no entry).
     pub prune_exported_table: bool,
@@ -317,7 +319,7 @@ pub struct ModuleUse {
 /// what only that registration reached (the module's widget and draw
 /// types, their vtables, its Splash text).
 pub fn plan_modules(module: &Module, modules: &ModuleUse, keep: &[String]) -> Plan {
-    let mut out = Plan::default();
+    let mut out = Plan { registration_only: true, ..Plan::default() };
     let Some(names) = &module.names else { return out };
     let imported = module.num_imported_funcs();
     let pinned: HashSet<u32> = module.exports.iter().filter(|e| e.kind == ExternKind::Func).map(|e| e.index).collect();
@@ -657,6 +659,11 @@ pub fn strip(module: &mut Module, plan: &Plan) -> usize {
     apply(module, plan);
     super::dce::run(module);
     let cleared = zero_dead_data(module, &before);
-    prune_table(module, &before, plan.prune_exported_table);
+    // DCE already removes entries no live call_indirect can select.
+    // Guessing which data words are function pointers can turn live
+    // callbacks in registered type descriptors into trapping stubs.
+    if !plan.registration_only || plan.prune_exported_table {
+        prune_table(module, &before, plan.prune_exported_table);
+    }
     cleared
 }

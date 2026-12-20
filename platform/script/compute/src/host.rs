@@ -278,7 +278,7 @@ fn registry() -> std::sync::RwLockReadGuard<'static, Vec<HostFn>> {
     }
     let mut w = REGISTRY.write().unwrap_or_else(|e| e.into_inner());
     if w.is_empty() {
-        w.extend_from_slice(BUILTIN);
+        relax_api::process_heap(|| w.extend_from_slice(BUILTIN));
     }
     drop(w);
     REGISTRY.read().unwrap_or_else(|e| e.into_inner())

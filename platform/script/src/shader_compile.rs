@@ -1,5 +1,5 @@
 //! Complete shader operations. Compiler state never leaves this module's result.
-use relax_api::relax_api;
+use relax_api::{relax_api, sync::Mutex};
 use crate::{
     heap::ScriptHeap,
     shader_backend::ShaderBackend,
@@ -37,17 +37,17 @@ pub type DrawDialectCompiler = fn(
 ) -> Result<Vec<u8>, String>;
 
 #[relax_api(loader = "native host registers draw dialect compilers; JIT code calls CompiledShader::build_dialect by slot id")]
-static DRAW_DIALECT_COMPILERS: std::sync::Mutex<Vec<DrawDialectCompiler>> = std::sync::Mutex::new(Vec::new());
+static DRAW_DIALECT_COMPILERS: Mutex<Vec<DrawDialectCompiler>> = Mutex::new(Vec::new());
 
 #[relax_api(loader = "native host registers process-wide dialect -> compiler slot mappings; JIT code queries them by dialect id")]
-static GLOBAL_DRAW_DIALECTS: std::sync::Mutex<Vec<(u32, u64)>> = std::sync::Mutex::new(Vec::new());
+static GLOBAL_DRAW_DIALECTS: Mutex<Vec<(u32, u64)>> = Mutex::new(Vec::new());
 
 /// Registers `compiler` on the owning side and returns its opaque non-zero slot token so
 /// [`CompiledShader::build_dialect`] can invoke it across the Relax boundary with plain data.
 #[relax_api(loader = "native host registers draw dialect compilers; JIT code calls CompiledShader::build_dialect by slot id")]
 pub fn register_draw_dialect_slot(compiler: DrawDialectCompiler) -> u64 {
     let mut table = DRAW_DIALECT_COMPILERS.lock().unwrap_or_else(|e| e.into_inner());
-    table.push(compiler);
+    relax_api::process_heap(|| table.push(compiler));
     table.len() as u64
 }
 
@@ -59,7 +59,7 @@ pub fn register_global_draw_dialect(dialect: u32, compiler: DrawDialectCompiler)
     let mut map = GLOBAL_DRAW_DIALECTS.lock().unwrap_or_else(|e| e.into_inner());
     match map.iter_mut().find(|(d, _)| *d == dialect) {
         Some(entry) => entry.1 = slot,
-        None => map.push((dialect, slot)),
+        None => relax_api::process_heap(|| map.push((dialect, slot))),
     }
     slot
 }
@@ -124,6 +124,7 @@ impl ShaderCompileOptions {
 #[relax_api(handle, run)]
 pub struct CompiledShader {
     state: ShaderOutput,
+    ir_digest: [u8; 32],
     diagnostics: String,
     combined: String,
     pick_code: Option<String>,
@@ -252,7 +253,13 @@ pub fn compile_shader(
     } else {
         String::new()
     };
+    let ir_digest = if !options.emit_source && !state.has_errors() {
+        draw_ir_digest(&state.compiled, &bindings, vm)
+    } else {
+        [0; 32]
+    };
     let result = CompiledShader {
+        ir_digest,
         state,
         diagnostics,
         combined,
@@ -272,6 +279,13 @@ pub fn compile_shader(
 
 #[relax_api(run)]
 impl CompiledShader {
+    /// In-process code identity of a source-free compile, zero for text backends.
+    #[relax_api(run)]
+    pub fn ir_digest(&self) -> [u8; 32] {
+        self.ir_digest
+    }
+
+
     /// Say when a shader inlines to more source than a D3D compile handles
     /// quickly. ANGLE on D3D (Windows browsers) and native D3D inline every
     /// call, so a helper called at several sites is compiled once per site:
@@ -345,10 +359,16 @@ impl CompiledShader {
             self.dialect_error = format!("unregistered draw dialect slot {slot}");
             return;
         };
-        let mut ir = self.state.ir.clone();
-        match compiler(&self.state.compiled, &mut ir, vm) {
-            Ok(bytes) => self.dialect_code = Some(bytes),
-            Err(err) => self.dialect_error = err,
+        // The compiler is the host's, and what it keeps (a shader cache) outlives this program:
+        // it runs on the process heap, and its result is copied into the program's heap, where
+        // this shader lives (a free goes by address, so the host's copy drops from here).
+        let result = relax_api::process_heap(|| {
+            let mut ir = self.state.ir.clone();
+            compiler(&self.state.compiled, &mut ir, vm)
+        });
+        match result {
+            Ok(bytes) => self.dialect_code = Some(bytes.as_slice().to_vec()),
+            Err(err) => self.dialect_error.push_str(&err),
         }
     }
 
@@ -563,4 +583,181 @@ pub fn shader_functions_hash(
         hash = hash.id_append(key).bytes_append(&io.to_le_bytes()).bytes_append(&ty.to_le_bytes());
     }
     hash
+}
+
+/// Hash the lowered program in declaration order. Function objects and pod ids
+/// belong to a particular heap, so use IR indices and resolved layouts instead.
+/// This key lives only as long as the process (no persisted hash ABI).
+fn draw_ir_digest(
+    output: &makepad_shader::shader_output::ShaderOutput,
+    bindings: &UniformBufferBindings,
+    types: &dyn makepad_shader::shader_types::ShaderTypes,
+) -> [u8; 32] {
+    use makepad_shader::{
+        shader_ir::{ExprKind, IrIoBinding, IrLit, Stmt},
+        shader_schema::{ShaderEnumVariant, ShaderField, ShaderTypeData, ShaderTypeKind},
+    };
+    use std::{collections::hash_map::DefaultHasher, hash::{Hash, Hasher}, mem::discriminant};
+
+    // Four domain-separated streams over the same fields, without allocating
+    // a serialization or formatting floats or names.
+    struct Digest([DefaultHasher; 4]);
+    impl Hasher for Digest {
+        fn write(&mut self, bytes: &[u8]) {
+            for lane in &mut self.0 { lane.write(bytes); }
+        }
+        fn finish(&self) -> u64 { self.0[0].finish() }
+    }
+    fn fields(h: &mut Digest, fields: &[ShaderField]) {
+        fields.len().hash(h);
+        for f in fields {
+            f.name.hash(h);
+            layout(h, &f.ty.data);
+        }
+    }
+    fn layout(h: &mut Digest, data: &ShaderTypeData) {
+        use ShaderTypeKind::*;
+        (data.name, discriminant(&data.ty)).hash(h);
+        match &data.ty {
+            Vec(v) => (*v as u8).hash(h),
+            Mat(m) => (*m as u8).hash(h),
+            Packed(p) => (*p as u8).hash(h),
+            Struct { align_of, size_of, fields: members } => {
+                (align_of, size_of).hash(h);
+                fields(h, members);
+            }
+            Enum { align_of, size_of, variants } => {
+                (align_of, size_of, variants.len()).hash(h);
+                for v in variants {
+                    (v.name, discriminant(&v.variant)).hash(h);
+                    match &v.variant {
+                        ShaderEnumVariant::Bare => {}
+                        ShaderEnumVariant::Named { fields: members } => fields(h, members),
+                        ShaderEnumVariant::Tuple { items } => {
+                            items.len().hash(h);
+                            for item in items { layout(h, &item.data); }
+                        }
+                    }
+                }
+            }
+            FixedArray { align_of, size_of, len, ty } => {
+                (align_of, size_of, len).hash(h);
+                layout(h, &ty.data);
+            }
+            VariableArray { align_of, ty } => {
+                align_of.hash(h);
+                layout(h, &ty.data);
+            }
+            Void | ArrayBuilder | UndefinedStruct | F32 | F16 | U32 | I32 | Bool | AtomicU32 |
+            AtomicI32 | BF16 | I8 | U8 | I16 | U16 | I64 | U64 => {}
+        }
+    }
+    fn statements(h: &mut Digest, body: &[Stmt]) {
+        use Stmt::*;
+        body.len().hash(h);
+        for stmt in body {
+            discriminant(stmt).hash(h);
+            match stmt {
+                Local(a, b) | Assign(a, b) => (a, b).hash(h),
+                CompoundAssign(a, op, b) => (a, *op as u8, b).hash(h),
+                Expr(e) | Return(e) => e.hash(h),
+                If(e, yes, no) => { e.hash(h); statements(h, yes); statements(h, no); }
+                For(i, a, b, block) => { (i, a, b).hash(h); statements(h, block); }
+                Loop(block) => statements(h, block),
+                Break | Continue | Discard => {}
+            }
+        }
+    }
+    let h = &mut Digest(std::array::from_fn(|i| {
+        let mut lane = DefaultHasher::new();
+        lane.write_u8(i as u8);
+        lane
+    }));
+    (output.pick, output.uses_time, output.uses_derivatives, output.io.len()).hash(h);
+    for io in &output.io {
+        (io.name, io.buffer_index, io.instance_lane, io.kind.kind() as u8, io.kind.as_texture(),
+            io.kind.fragment_output(), io.kind.fragment_depth(),
+            io.kind.storage_flags().map(|f| (f.is_read(), f.is_write()))).hash(h);
+        layout(h, types.type_data(io.ty));
+    }
+    (bindings.bindings(), bindings.scope_uniform_buffer_index(), &output.samplers,
+        output.storage_push_size, output.storage_buffers.len()).hash(h);
+    for b in &output.storage_buffers {
+        (b.name, b.global, b.class as u8, b.index, b.offset, b.stride, b.alignment, b.scalar, b.lanes, b.writable).hash(h);
+    }
+    let ir = &output.ir;
+    (ir.workgroup, ir.min_blocks_per_sm, ir.precise, ir.dynamic_samplers, &ir.types).hash(h);
+    let mut textures: Vec<_> = ir.integer_textures.iter().collect();
+    textures.sort_unstable_by_key(|(id, _)| **id);
+    let mut interp: Vec<_> = ir.location_interp.iter().collect();
+    interp.sort_unstable_by_key(|(id, _)| **id);
+    (textures, interp, ir.structs.len()).hash(h);
+    for s in &ir.structs {
+        (s.name, s.synth, s.fields.len()).hash(h);
+        for f in &s.fields { (f.name, f.ty).hash(h); }
+    }
+    ir.globals.len().hash(h);
+    for g in &ir.globals { (g.kind, g.name, g.ty, g.binding).hash(h); }
+    ir.functions.len().hash(h);
+    for f in &ir.functions {
+        (&f.name, f.key_name, f.overload, f.ret, f.params.len()).hash(h);
+        for p in &f.params { (p.name, p.shadow, p.ty, p.inout).hash(h); }
+        f.locals.len().hash(h);
+        for l in &f.locals { (l.name, l.shadow, l.index, l.ty, l.mutable, l.kind as u8).hash(h); }
+        f.exprs.len().hash(h);
+        for e in &f.exprs {
+            use ExprKind::*;
+            (e.ty, discriminant(&e.kind)).hash(h);
+            match &e.kind {
+                Lit(v) => {
+                    use IrLit::*;
+                    discriminant(v).hash(h);
+                    match v {
+                        F32(x) | F16(x) | BF16(x) => x.to_bits().hash(h),
+                        AbstractFloat(x) => x.to_bits().hash(h),
+                        AbstractInt(x) | I64(x) => x.hash(h),
+                        Bool(x) => x.hash(h),
+                        I8(x) => x.hash(h), U8(x) => x.hash(h),
+                        I16(x) => x.hash(h), U16(x) => x.hash(h),
+                        I32(x) => x.hash(h), U32(x) => x.hash(h), U64(x) => x.hash(h),
+                    }
+                }
+                Local(x) | Param(x) | Global(x) | Deref(x) | Convert(x) | Bitcast(x) | AddrOf(x) |
+                TexSize(x) | InstanceTexWord(x) | EntryIn(x) | EntryOut(x) => x.hash(h),
+                Field(a, b) | Index(a, b) | Range(a, b) => (a, b).hash(h),
+                Swizzle(x, lanes, count) => (x, lanes, count).hash(h),
+                Unary(op, x) => (*op as u8, x).hash(h),
+                Binary(op, a, b) => (*op as u8, a, b).hash(h),
+                Construct(args) => args.hash(h),
+                Call(id, args) => (id, args).hash(h),
+                Builtin(op, args) => (*op as u32, args).hash(h),
+                Select(a, b, c) | DepthClip(a, b, c) => (a, b, c).hash(h),
+                Sample(s) => (s.tex, s.tex_type, s.sampler, s.kind as u8, s.method,
+                    s.coord, s.lod, s.dx, s.dy, s.reference).hash(h),
+                TexLoad(a, b, c, d) => (a, b, c, d).hash(h),
+                PassMatrix(m) => (*m as u8).hash(h),
+                InstanceIndex | Nop | Error => {}
+            }
+        }
+        statements(h, &f.body);
+        f.entry.is_some().hash(h);
+        if let Some(entry) = &f.entry {
+            (entry.stage as u8).hash(h);
+            for fields in [&entry.inputs, &entry.outputs] {
+                fields.len().hash(h);
+                for io in fields {
+                    (&io.name, io.ty, discriminant(&io.binding)).hash(h);
+                    match io.binding {
+                        IrIoBinding::Builtin(b) => (b as u8).hash(h),
+                        IrIoBinding::Location(loc) => loc.hash(h),
+                    }
+                }
+            }
+        }
+    }
+    let mut digest = [0; 32];
+    for (bytes, lane) in digest.chunks_exact_mut(8).zip(&h.0) {
+        bytes.copy_from_slice(&lane.finish().to_le_bytes());
+    }
+    digest
 }

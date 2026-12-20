@@ -29,6 +29,26 @@ use crate::wasm_strip::WasmParseError;
 
 pub(crate) type Res<T> = Result<T, String>;
 
+/// Splitting changes both the reachable bodies and the frequency of
+/// function and type indices. Group similar bodies within each index width.
+pub(crate) fn finish_split(mut module: ir::Module) -> Result<Vec<u8>, WasmParseError> {
+    dce::run(&mut module);
+    compact::run(&mut module);
+    order::run(&mut module);
+    ir::validate_module(&module).map_err(|_| WasmParseError)?;
+    Ok(encode::encode(&module))
+}
+
+/// Recompute live indices and code order after an external optimizer
+/// rewrote the call graph. Check the actual bytes that would ship.
+pub fn reorder_for_size(buf: &[u8]) -> Result<Vec<u8>, String> {
+    let module = ir::decode(buf)?;
+    ir::validate_module(&module)?;
+    let bytes = finish_split(module).map_err(|_| "invalid module after reordering")?;
+    wasm_validate(&bytes)?;
+    Ok(bytes)
+}
+
 #[derive(Clone, Debug)]
 pub struct OptimizeOptions {
     /// Keep the function and global names of the `name` section (renumbered
@@ -297,12 +317,13 @@ pub fn wasm_optimize_checked(
     Ok((bytes, report))
 }
 
-/// The module with its shared-memory waits guarded (see `waits`): what
-/// every threaded web build ships, optimised or not. A module with no
-/// shared memory, or no waits, comes back as it was.
-pub fn wasm_guard_waits(buf: &[u8]) -> Result<Vec<u8>, String> {
+/// The module with its shared memory's bulk operations and waits guarded
+/// (see `bulk` and `waits`): what every threaded web build ships, optimised
+/// or not. A module with no shared memory, or nothing to guard (guarded
+/// already), comes back as it was.
+pub fn wasm_guard_shared_memory(buf: &[u8]) -> Result<Vec<u8>, String> {
     let mut module = ir::decode(buf)?;
-    if waits::run(&mut module) == 0 {
+    if bulk::run(&mut module) + waits::run(&mut module) == 0 {
         return Ok(buf.to_vec());
     }
     ir::validate_module(&module).map_err(|msg| format!("guarded module does not validate: {msg}"))?;

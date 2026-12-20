@@ -206,7 +206,7 @@ impl KernelProgram {
         match relax_api::process_heap(|| kernel::compile_items_impl(self.items.clone(), self.end, "", layouts, backend, modules, None)) {
             Ok(kernel) => {
                 let kernel = KernelRef::from_arc(kernel);
-                COMPILED.lock().unwrap_or_else(|e| e.into_inner()).insert(key, kernel.clone());
+                relax_api::process_heap(|| COMPILED.lock().unwrap_or_else(|e| e.into_inner()).insert(key, kernel.clone()));
                 Ok(kernel)
             }
             Err(errors) => Err(errors.into_iter().map(|e| {

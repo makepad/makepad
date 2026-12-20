@@ -4,6 +4,9 @@
 //! texture-reading function of some size is called from two places.
 use makepad_script::*;
 
+#[path = "support/texture_programs.rs"]
+mod programs;
+
 fn spirv_fragment() -> Vec<u32> {
     let host = Box::leak(Box::new(ScriptVmHost::new(0i32, ())));
     let mut vm = ScriptVm {
@@ -11,17 +14,8 @@ fn spirv_fragment() -> Vec<u32> {
         bx: Box::new(ScriptVmBase::new()),
     };
     vm.bx.captured_errors = Some(Vec::new());
-    let code = "use mod.pod.*\nuse mod.math.*\nuse mod.shader\nlet sh = {\n\
-        geom: shader.vertex_buffer(vec2f, nil)\nvertex_pos: shader.vertex_position(vec4f)\npixel: shader.fragment_output(0, vec4f)\n\
-        u_n: shader.uniform(0.0)\ntex: shader.texture_2d(float)\n\
-        half: fn(x: float) -> float { return x * 0.5 }\n\
-        fetch: fn(uv: vec2) -> vec4 { return self.tex.sample(uv) * self.half(uv.x) }\n\
-        vertex: fn() { self.vertex_pos = vec4(self.geom.x, self.geom.y, 0.0, 1.0) }\n\
-        fragment: fn() {\n\
-          if self.u_n > 0.5 { self.pixel = self.fetch(vec2(self.u_n, 0.25)) * self.half(self.u_n) }\n\
-          else { self.pixel = self.fetch(vec2(0.5, self.u_n)) * self.half(0.75) }\n\
-        }\n}\nshader.test_compile_draw_source(sh, \"spirv\", false)";
-    let value = vm.with_instruction_limit(5_000_000, |vm| vm.eval(ScriptMod::new("", "", "x", 0, 0, code, &[])));
+    let code = format!("{}\nshader.test_compile_draw_source(sh, \"spirv\", false)", programs::REPEATED);
+    let value = vm.with_instruction_limit(5_000_000, |vm| vm.eval(ScriptMod::new("", "", "x", 0, 0, &code, &[])));
     let errors = vm.take_errors();
     assert!(errors.is_empty(), "{errors:?}");
     let src = vm.bx.heap.string_with(value, |_, s| s.to_string()).unwrap_or_default();
@@ -110,39 +104,16 @@ fn volume_load_and_size() {
     let mut vm = ScriptVm { host: host.host_context(), bx: Box::new(ScriptVmBase::new()) };
     let mut compile = |backend: &str, case: &str, body: &str| {
         let file = format!("volume_{case}_{backend}");
-        let code = format!(r#"
-use mod.pod.*
-use mod.math.*
-use mod.shader
-let sh = {{
-    vertex_pos: shader.vertex_position(vec4f)
-    pixel: shader.fragment_output(0, vec4f)
-    tex: shader.texture_3d(float)
-    vertex: fn() {{ self.vertex_pos = vec4(0.0, 0.0, 0.0, 1.0) }}
-    fragment: fn() {{ {body} }}
-}}
-shader.test_compile_draw_source(sh, "{backend}", false)"#);
+        let code = format!("{}\nshader.test_compile_draw_source(sh, \"{backend}\", false)", programs::volume(body));
         vm.capture_errors();
         let value = vm.eval(ScriptMod::new("", "", &file, 0, 0, &code, &[]));
         let src = vm.bx.heap.string_with(value, |_, s| s.to_owned()).unwrap_or_default();
         let errors = vm.take_errors();
         if errors.is_empty() { src } else { format!("ERRORS: {errors:?} {src}") }
     };
-    let direct = "
-        let dims = self.tex.size()
-        let point = vec3i(i32(dims.x) - 1i, i32(dims.y) - 1i, i32(dims.z) - 1i)
-        self.pixel = self.tex.load(point)";
-    let chain = "
-        var point = vec3i(0i, 0i, 0i)
-        var texel = vec4(0.0)
-        for step in 0..24 {
-            texel = self.tex.load(point)
-            point = vec3i(i32(round(texel.r * 255.0)), point.z, point.y)
-        }
-        self.pixel = texel";
     for backend in ["metal", "glsl", "gles", "hlsl", "wgsl", "spirv"] {
-        let src = compile(backend, "direct", direct);
-        let loop_src = compile(backend, "chain", chain);
+        let src = compile(backend, "direct", programs::DIRECT);
+        let loop_src = compile(backend, "chain", programs::CHAIN);
         for s in [&src, &loop_src] {
             assert!(!s.is_empty() && !s.starts_with("ERRORS"), "{backend}: {s}");
         }

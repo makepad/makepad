@@ -79,34 +79,31 @@ pub fn compute_text(m: &IrModule, entry: FuncId, layout: &ComputeLayout) -> Resu
     });
     for tex in &layout.storage_textures {
         let name = cx.plain_global_name(tex.global);
-        let scalar = match tex.format.scalar() {
-            IrScalar::U32 => "uint",
-            IrScalar::I32 => "int",
-            _ => "float",
-        };
+        let access = if uses_storage_read { "read_write" } else { "write" };
+        let ty = cx.storage_texture_type(tex.global, tex.format, access);
         if metal {
-            let access = if uses_storage_read { "access::read_write" } else { "access::write" };
-            let decl = format!("texture2d<{scalar}, {access}> {name}");
+            let decl = format!("{ty} {name}");
             writeln!(fields, "    {decl};").ok();
             resources.push(format!("{decl} [[texture({})]]", tex.index));
             writeln!(fill, "    _mp.{name} = {name};").ok();
         } else {
-            let unorm = if matches!(tex.format, StorageTextureFormat::R8unorm | StorageTextureFormat::Rgba8unorm | StorageTextureFormat::Bgra8unorm) { "unorm " } else { "" };
-            let lanes = match tex.format.channels() { 4 => "4", 2 => "2", _ => "" };
-            writeln!(out, "RWTexture2D<{unorm}{scalar}{lanes}> {name} : register(u{});", tex.index).ok();
+            writeln!(out, "{ty} {name} : register(u{});", tex.index).ok();
         }
     }
     // sampled textures, read through the kernel's samplers (Metal declares them in the
     // kernel, HLSL takes them at s0.. from the host)
     for t in &layout.textures {
         let name = cx.plain_global_name(t.global);
+        let IrGlobalKind::Io(IrIo::Texture(tt)) = m.globals[t.global as usize].kind else { return Err("invalid sampled texture".into()) };
+        let scalar = m.integer_textures.get(&t.global).copied().unwrap_or(IrScalar::F32);
+        let ty = cx.sampled_texture_type(tt, scalar);
         if metal {
-            let decl = format!("texture2d<float> {name}");
+            let decl = format!("{ty} {name}");
             writeln!(fields, "    {decl};").ok();
             resources.push(format!("{decl} [[texture({})]]", t.index));
             writeln!(fill, "    _mp.{name} = {name};").ok();
         } else {
-            writeln!(out, "Texture2D<float4> {name} : register(t{});", t.index).ok();
+            writeln!(out, "{ty} {name} : register(t{});", t.index).ok();
         }
     }
     for (i, smp) in layout.samplers.iter().enumerate() {
@@ -166,6 +163,9 @@ pub fn compute_text(m: &IrModule, entry: FuncId, layout: &ComputeLayout) -> Resu
         out.push_str("uint _mp_pack_half2(float2 x) { return f32tof16(x.x) | (f32tof16(x.y) << 16u); }\n");
     }
     out.push_str("uint _mp_extract_bits(uint x, uint off, uint count) { if (off >= 32u || count == 0u) return 0u; uint n = min(count, 32u - off); return (x >> off) & (0xffffffffu >> (32u - n)); }\n");
+    // Shift the sign bit to bit 31 before the arithmetic shift back down.
+    let (signed, unsigned) = if metal { ("as_type<int>", "as_type<uint>") } else { ("asint", "asuint") };
+    writeln!(out, "int _mp_extract_bits(int x, uint off, uint count) {{ if (off >= 32u || count == 0u) return 0; uint n = min(count, 32u - off); return {signed}({unsigned}(x) << (32u - off - n)) >> (32u - n); }}").ok();
     out.push_str("uint _mp_dot4_u8(uint a, uint b) { return (a & 255u)*(b & 255u) + ((a >> 8u)&255u)*((b >> 8u)&255u) + ((a >> 16u)&255u)*((b >> 16u)&255u) + (a >> 24u)*(b >> 24u); }\n");
     let mut fn_out = String::new();
     for f in callees_first(m, &[entry]) {
@@ -181,6 +181,7 @@ pub fn compute_text(m: &IrModule, entry: FuncId, layout: &ComputeLayout) -> Resu
     cx.stmts(&m.functions[entry as usize], &m.functions[entry as usize].body, 1, &mut fn_out);
     fn_out.push_str("}\n");
     if !metal {
+        cx.hlsl_texture_helpers(&mut out);
         for &s in &cx.hlsl_ctors {
             let name = cx.struct_name(s);
             let sty = m.types.iter().position(|t| *t == IrTy::Struct(s)).unwrap_or(0) as TyId;

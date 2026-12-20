@@ -42,6 +42,15 @@ pub struct TextCx<'a> {
     pub needs_pass_helpers: bool,
     /// A half type was printed (WGSL needs `enable f16;`).
     pub uses_f16: std::cell::Cell<bool>,
+    /// WGSL: halves print as halves (the device has `shader-f16`); off, as f32.
+    pub wgsl_f16: bool,
+    /// WGSL: a uniform block holds a value as another type (`shader_ir_wgsl::uniform_needs_read`),
+    /// so reads through uniform globals convert.
+    pub wgsl_uniform_reads: bool,
+    /// WGSL: inout arguments copied through a function variable, as (`AddrOf` expression,
+    /// temporary) for the statement being printed.
+    wgsl_inout: Vec<(ExprId, String)>,
+    wgsl_inout_seq: u32,
     /// GLSL: video textures are `samplerExternalOES` sampled by
     /// `sample2dOES` (GL ES on Android and Linux, not under Vulkan).
     pub glsl_oes_video: bool,
@@ -50,6 +59,8 @@ pub struct TextCx<'a> {
     /// HLSL: the structs built by a constructor (HLSL has none; the module
     /// printer emits `_mp_make_<struct>` for each).
     pub hlsl_ctors: Vec<u32>,
+    /// Globals needing a GetDimensions helper, once per view.
+    hlsl_texture_queries: Vec<GlobalId>,
     /// Metal pick variant: the 2D textures with a pick twin, as (texture
     /// global, bit); their samples also read the twin.
     /// Pick variants (Metal, HLSL): each sampled 2D texture global and its bit in the twin mask.
@@ -102,9 +113,14 @@ impl<'a> TextCx<'a> {
             needs_inverse: false,
             needs_pass_helpers: false,
             uses_f16: std::cell::Cell::new(false),
+            wgsl_f16: true,
+            wgsl_uniform_reads: false,
+            wgsl_inout: Vec::new(),
+            wgsl_inout_seq: 0,
             glsl_oes_video: false,
             glsl_sampler_names: Vec::new(),
             hlsl_ctors: Vec::new(),
+            hlsl_texture_queries: Vec::new(),
             pick_twins: Vec::new(),
         }
     }
@@ -128,6 +144,7 @@ impl<'a> TextCx<'a> {
 
     pub fn scalar_name(&self, s: IrScalar) -> &'static str {
         match self.dialect {
+            Dialect::Wgsl if s == IrScalar::F16 && !self.wgsl_f16 => "f32",
             Dialect::Wgsl => match s {
                 IrScalar::BF16 => "bf16",
                 IrScalar::I8 => "i8",
@@ -186,16 +203,26 @@ impl<'a> TextCx<'a> {
         self.ident(lid(st.name))
     }
 
-    /// A user-given name, kept clear of HLSL's reserved words.
+    /// A user-given name, kept clear of the dialect's reserved words (and, in WGSL, of the
+    /// `__` prefix and the lone `_` WGSL keeps for itself).
     pub fn ident(&self, n: String) -> String {
         if (self.hlsl() && HLSL_RESERVED.contains(&n.as_str())) || (self.metal() && METAL_RESERVED.contains(&n.as_str())) {
             return format!("_mp_{}", n);
         }
+        if self.dialect == Dialect::Wgsl && (WGSL_RESERVED.binary_search(&n.as_str()).is_ok() || n.starts_with("__") || n == "_") {
+            return format!("mp_{}", n);
+        }
         n
     }
 
+    /// A function's name as declared and called (WGSL: kept clear of its reserved words).
+    pub fn func_name(&self, fi: FuncId) -> String {
+        let name = self.m.functions[fi as usize].name.replace('$', "_mp_generic_");
+        if self.dialect == Dialect::Wgsl { self.ident(name) } else { name }
+    }
+
     pub fn ty_name(&self, t: TyId) -> String {
-        if self.m.scalar_of(t) == Some(IrScalar::F16) {
+        if self.m.scalar_of(t) == Some(IrScalar::F16) && (self.dialect != Dialect::Wgsl || self.wgsl_f16) {
             self.uses_f16.set(true);
         }
         match self.m.get(t) {
@@ -206,6 +233,7 @@ impl<'a> TextCx<'a> {
             IrTy::Vec(n, s) => match self.dialect {
                 Dialect::Wgsl => match s {
                     IrScalar::F32 => format!("vec{}f", n),
+                    IrScalar::F16 if !self.wgsl_f16 => format!("vec{}f", n),
                     IrScalar::F16 => format!("vec{}h", n),
                     IrScalar::I32 => format!("vec{}i", n),
                     IrScalar::U32 => format!("vec{}u", n),
@@ -266,6 +294,40 @@ impl<'a> TextCx<'a> {
                     "sampler".to_string()
                 }
             }
+        }
+    }
+
+    /// Metal and HLSL texture declarations preserve both shape and component type.
+    pub fn sampled_texture_type(&self, tt: TextureType, scalar: IrScalar) -> String {
+        let scalar = self.scalar_name(scalar);
+        if self.metal() {
+            metal_texture_type(tt).replace("<float>", &format!("<{scalar}>"))
+        } else {
+            let base = hlsl_texture_type(tt);
+            if base.contains('<') { base.to_string() } else { format!("{base}<{scalar}4>") }
+        }
+    }
+
+    pub fn storage_texture_type(&self, g: GlobalId, format: crate::shader_ir_compute::StorageTextureFormat, access: &str) -> String {
+        use crate::shader_ir_compute::StorageTextureFormat::*;
+        let tt = self.m.get(self.m.globals[g as usize].ty);
+        let scalar = self.scalar_name(format.scalar());
+        if self.metal() {
+            let shape = match tt {
+                IrTy::Texture(TextureType::Texture2dArray) => "texture2d_array",
+                IrTy::Texture(TextureType::Texture3d) => "texture3d",
+                _ => "texture2d",
+            };
+            format!("{shape}<{scalar}, access::{access}>")
+        } else {
+            let shape = match tt {
+                IrTy::Texture(TextureType::Texture2dArray) => "RWTexture2DArray",
+                IrTy::Texture(TextureType::Texture3d) => "RWTexture3D",
+                _ => "RWTexture2D",
+            };
+            let unorm = if matches!(format, R8unorm | Rgba8unorm | Bgra8unorm) { "unorm " } else { "" };
+            let lanes = match format.channels() { 4 => "4", 2 => "2", _ => "" };
+            format!("{shape}<{unorm}{scalar}{lanes}>")
         }
     }
 
@@ -458,6 +520,9 @@ impl<'a> TextCx<'a> {
                 if glsl {
                     return f32_text(v);
                 }
+                if !self.wgsl_f16 {
+                    return format!("{}f", f32_text(v));
+                }
                 self.uses_f16.set(true);
                 format!("{}h", f32_text(v))
             }
@@ -514,6 +579,11 @@ impl<'a> TextCx<'a> {
         }
         let ex = &f.exprs[e as usize];
         let ty = ex.ty;
+        if self.wgsl_uniform_reads {
+            if let Some(place) = self.wgsl_uniform_place(f, e) {
+                return crate::shader_ir_wgsl::uniform_read(self, ty, &place);
+            }
+        }
         if self.hlsl() {
             if let Some((g, offset)) = self.raw_buffer_place(f, e) {
                 return self.raw_buffer_load(g, &offset, ty);
@@ -614,7 +684,7 @@ impl<'a> TextCx<'a> {
                 s
             }
             ExprKind::Call(fi, args) => {
-                let name = self.m.functions[*fi as usize].name.replace('$', "_mp_generic_");
+                let name = self.func_name(*fi);
                 if self.metal() {
                     let mut s = self.call_text(f, &name, args);
                     let at = name.len() + 1;
@@ -627,6 +697,8 @@ impl<'a> TextCx<'a> {
             ExprKind::AddrOf(p) => {
                 if self.c_like() {
                     self.expr(f, *p)
+                } else if let Some((_, copy)) = self.wgsl_inout.iter().find(|(a, _)| *a == e) {
+                    format!("&{}", copy)
                 } else {
                     format!("&{}", self.expr(f, *p))
                 }
@@ -656,9 +728,14 @@ impl<'a> TextCx<'a> {
             ExprKind::TexSize(t) => {
                 let ts = self.expr(f, *t);
                 let unsigned = self.m.scalar_of(ty) == Some(IrScalar::U32);
-                if matches!(self.m.get(ty), IrTy::Vec(3, IrScalar::F32)) {
-                    if glsl { format!("vec3(textureSize({}, 0))", ts) }
-                    else { format!("vec3f(textureDimensions({}))", ts) }
+                if self.m.lanes(ty) == 3 {
+                    if glsl {
+                        format!("{}(textureSize({ts}, 0))", self.ty_name(ty))
+                    } else if matches!(self.m.get(f.ty_of(*t)), IrTy::Texture(TextureType::Texture3d)) {
+                        format!("{}(textureDimensions({ts}))", self.ty_name(ty))
+                    } else {
+                        format!("{}(vec3u(textureDimensions({ts}), textureNumLayers({ts})))", self.ty_name(ty))
+                    }
                 } else if glsl {
                     if unsigned {
                         format!("uvec2(textureSize({}, 0).xy)", ts)
@@ -687,11 +764,16 @@ impl<'a> TextCx<'a> {
                     } else {
                         r
                     }
-                } else if *layer != NO_EXPR {
-                    let l = self.expr(f, *layer);
-                    format!("textureLoad({}, {}, {}, {})", ts, cs, l, ls)
                 } else {
-                    format!("textureLoad({}, {}, {})", ts, cs, ls)
+                    let r = if *layer != NO_EXPR {
+                        let l = self.expr(f, *layer);
+                        format!("textureLoad({}, {}, {}, {})", ts, cs, l, ls)
+                    } else {
+                        format!("textureLoad({}, {}, {})", ts, cs, ls)
+                    };
+                    // A colour texture loads a vec4; a depth texture its one value.
+                    let depth = matches!(self.m.get(f.ty_of(*t)), IrTy::Texture(TextureType::TextureDepth | TextureType::TextureDepthArray));
+                    if ty == TY_F32 && !depth { format!("{}.x", r) } else { r }
                 }
             }
             ExprKind::PassMatrix(which) => {
@@ -745,6 +827,42 @@ impl<'a> TextCx<'a> {
                 }
             }
             ExprKind::Nop | ExprKind::Error | ExprKind::Range(..) => "0".to_string(),
+        }
+    }
+
+    /// WGSL: a place in a uniform block, as the block holds it (`shader_ir_wgsl::uniform_decl`);
+    /// None for any other expression.
+    fn wgsl_uniform_place(&mut self, f: &IrFunction, e: ExprId) -> Option<String> {
+        match f.exprs[e as usize].kind {
+            ExprKind::Global(g) => {
+                let uniform = matches!(
+                    self.m.globals[g as usize].kind,
+                    IrGlobalKind::Io(IrIo::UniformBuffer) | IrGlobalKind::DynUniformBlock | IrGlobalKind::ScopeUniformBlock
+                );
+                uniform.then(|| self.global_name(g))
+            }
+            ExprKind::Field(b, k) => {
+                let base = self.wgsl_uniform_place(f, b)?;
+                Some(format!("{}.{}", base, self.field_name(f.exprs[b as usize].ty, k)))
+            }
+            ExprKind::Index(b, i) => {
+                let base = self.wgsl_uniform_place(f, b)?;
+                let i = self.expr(f, i);
+                Some(match self.m.get(f.exprs[b as usize].ty) {
+                    IrTy::Array(el, _) if crate::shader_ir_wgsl::uniform_padded(self.m, *el) => format!("{}[{}].v", base, i),
+                    IrTy::Mat(_, 2) => format!("{}[{}].xy", base, i),
+                    _ => format!("{}[{}]", base, i),
+                })
+            }
+            ExprKind::Swizzle(b, lanes, n) => {
+                let mut place = self.wgsl_uniform_place(f, b)?;
+                place.push('.');
+                for k in 0..n as usize {
+                    place.push(['x', 'y', 'z', 'w'][lanes[k] as usize & 3]);
+                }
+                Some(place)
+            }
+            _ => None,
         }
     }
 
@@ -859,6 +977,18 @@ impl<'a> TextCx<'a> {
     }
 
     fn builtin(&mut self, f: &IrFunction, op: Builtin, args: &[ExprId], ty: TyId) -> String {
+        if self.dialect == Dialect::Wgsl {
+            if matches!(op, Builtin::TextureNumLevels | Builtin::TextureNumLayers) {
+                let name = if op == Builtin::TextureNumLevels { "textureNumLevels" } else { "textureNumLayers" };
+                return self.call_text(f, name, args);
+            }
+            if op == Builtin::ArrayLength {
+                return format!("arrayLength(&{})", self.expr(f, args[0]));
+            }
+            if let Some((name, _)) = crate::shader_ir_wgsl::compute_input(op) {
+                return format!("_mp_{name}");
+            }
+        }
         let glsl = self.glsl();
         let name = match op {
             Builtin::Abs => "abs",
@@ -1009,6 +1139,7 @@ impl<'a> TextCx<'a> {
         let componentwise = matches!(
             op,
             Builtin::Abs | Builtin::Clamp | Builtin::Max | Builtin::Min | Builtin::Mix | Builtin::Step | Builtin::Smoothstep | Builtin::Pow | Builtin::Atan2
+                | Builtin::Fma
         );
         let mut parts = Vec::new();
         for a in args {
@@ -1220,9 +1351,18 @@ impl<'a> TextCx<'a> {
                 r
             }
             ExprKind::TexSize(t) => {
+                if let ExprKind::Global(g) = f.exprs[*t as usize].kind {
+                    if self.m.integer_textures.contains_key(&g)
+                        || matches!(self.m.globals[g as usize].kind, IrGlobalKind::StorageTexture(_))
+                        || !matches!(self.m.get(f.ty_of(*t)), IrTy::Texture(TextureType::Texture2d | TextureType::TextureDepth | TextureType::Texture3d)) {
+                        let dims = self.hlsl_texture_info(g);
+                        let lanes = if self.m.lanes(ty) == 3 { "xyz" } else { "xy" };
+                        return Some(format!("{}({dims}.{lanes})", self.ty_name(ty)));
+                    }
+                }
                 let ts = self.expr(f, *t);
-                if matches!(self.m.get(ty), IrTy::Vec(3, IrScalar::F32)) {
-                    format!("_mpTexSize3D({})", ts)
+                if self.m.lanes(ty) == 3 {
+                    format!("{}(_mpTexSize3D({}))", self.ty_name(ty), ts)
                 } else if self.m.scalar_of(ty) == Some(IrScalar::U32) {
                     format!("((uint2)_mpTexSize2D({}))", ts)
                 } else {
@@ -1352,8 +1492,41 @@ impl<'a> TextCx<'a> {
         true
     }
 
+    fn hlsl_texture_info(&mut self, g: GlobalId) -> String {
+        if !self.hlsl_texture_queries.contains(&g) { self.hlsl_texture_queries.push(g); }
+        format!("_mpTextureInfo{g}()")
+    }
+
+    /// HLSL reports dimensions through out parameters. Return width, height,
+    /// depth or array length, and mip count, using each view's overload.
+    pub fn hlsl_texture_helpers(&self, out: &mut String) {
+        for &g in &self.hlsl_texture_queries {
+            let global = &self.m.globals[g as usize];
+            let IrTy::Texture(tt) = self.m.get(global.ty) else { continue };
+            let axes = match tt {
+                TextureType::Texture1d => "w",
+                TextureType::Texture1dArray => "w, z",
+                TextureType::Texture2dArray | TextureType::TextureDepthArray | TextureType::TextureCubeArray
+                    | TextureType::Texture3d | TextureType::Texture3dArray => "w, h, z",
+                _ => "w, h",
+            };
+            let args = if matches!(global.kind, IrGlobalKind::StorageTexture(_)) {
+                axes.to_string()
+            } else {
+                format!("0u, {axes}, levels")
+            };
+            let tex = self.plain_global_name(g);
+            writeln!(out, "uint4 _mpTextureInfo{g}() {{ uint w, h = 1u, z = 1u, levels = 1u; {tex}.GetDimensions({args}); return uint4(w, h, z, levels); }}").ok();
+        }
+    }
+
     fn hlsl_builtin(&mut self, f: &IrFunction, op: Builtin, args: &[ExprId], ty: TyId) -> Option<String> {
         let name = match op {
+            Builtin::TextureNumLevels | Builtin::TextureNumLayers => {
+                let ExprKind::Global(g) = f.exprs[args[0] as usize].kind else { return None };
+                let component = if op == Builtin::TextureNumLevels { "w" } else { "z" };
+                return Some(format!("{}.{component}", self.hlsl_texture_info(g)));
+            }
             Builtin::Atan2 => "atan2",
             Builtin::Fract => "frac",
             Builtin::Mix => "lerp",
@@ -1581,8 +1754,9 @@ impl<'a> TextCx<'a> {
             }
             ExprKind::TexSize(t) => {
                 let ts = self.expr(f, *t);
-                if matches!(self.m.get(ty), IrTy::Vec(3, IrScalar::F32)) {
-                    format!("float3({0}.get_width(), {0}.get_height(), {0}.get_depth())", ts)
+                if self.m.lanes(ty) == 3 {
+                    let third = if matches!(self.m.get(f.ty_of(*t)), IrTy::Texture(TextureType::Texture3d)) { "get_depth" } else { "get_array_size" };
+                    format!("{}({ts}.get_width(), {ts}.get_height(), {ts}.{third}())", self.ty_name(ty))
                 } else if self.m.scalar_of(ty) == Some(IrScalar::U32) {
                     format!("uint2({0}.get_width(), {0}.get_height())", ts)
                 } else {
@@ -1645,6 +1819,8 @@ impl<'a> TextCx<'a> {
 
     fn metal_builtin(&mut self, f: &IrFunction, op: Builtin, args: &[ExprId], ty: TyId) -> Option<String> {
         let name = match op {
+            Builtin::TextureNumLevels => return Some(format!("{}.get_num_mip_levels()", self.expr(f, args[0]))),
+            Builtin::TextureNumLayers => return Some(format!("{}.get_array_size()", self.expr(f, args[0]))),
             Builtin::CooperativeLoad | Builtin::CooperativeStore => {
                 let store = op == Builtin::CooperativeStore;
                 let cm_ty = if store { f.ty_of(args[1]) } else { ty };
@@ -1732,6 +1908,9 @@ impl<'a> TextCx<'a> {
     }
 
     fn stmt(&mut self, f: &IrFunction, s: &Stmt, indent: usize, out: &mut String) {
+        if self.dialect == Dialect::Wgsl && self.wgsl_inout_stmt(f, s, indent, out) {
+            return;
+        }
         let glsl = self.c_like();
         match s {
             Stmt::Local(l, init) => {
@@ -1812,6 +1991,30 @@ impl<'a> TextCx<'a> {
             Stmt::CompoundAssign(p, op, v) => {
                 if self.hlsl() && self.raw_buffer_store(f, *p, Some(*op), *v, indent, out) { return; }
                 if self.hlsl() && self.compute.is_some() && self.vector_lane_store(f, *p, Some(*op), *v, indent, out) { return; }
+                if !glsl {
+                    if let ExprKind::Swizzle(base, lanes, n) = f.exprs[*p as usize].kind {
+                        if n > 1 {
+                            // WGSL writes one lane at a time: the right side once, then each lane.
+                            let pt = f.exprs[*p as usize].ty;
+                            let place = self.expr(f, *p);
+                            let val = self.expr(f, *v);
+                            let val = match matches!(op, BinOp::Shl | BinOp::Shr) && self.m.lanes(f.exprs[*v as usize].ty) == 1 {
+                                true => format!("vec{}u({})", n, val),
+                                false => val,
+                            };
+                            let b = self.expr(f, base);
+                            Self::pad(out, indent);
+                            write!(out, "{{ let _w: {} = ({} {} {});", self.ty_name(pt), place, op.text(), val).ok();
+                            for k in 0..n as usize {
+                                let c = ['x', 'y', 'z', 'w'][lanes[k] as usize & 3];
+                                let src = ['x', 'y', 'z', 'w'][k];
+                                write!(out, " {}.{} = _w.{};", b, c, src).ok();
+                            }
+                            out.push_str(" }\n");
+                            return;
+                        }
+                    }
+                }
                 let pt = f.exprs[*p as usize].ty;
                 let place = self.expr(f, *p);
                 let mut val = self.expr(f, *v);
@@ -1852,15 +2055,15 @@ impl<'a> TextCx<'a> {
                         let ty = f.exprs[args[2] as usize].ty;
                         let precise = if self.m.scalar_of(ty).is_some_and(|s| s.is_float()) { "precise " } else { "" };
                         Self::pad(out, indent);
-                        writeln!(out, "{{ uint2 _coord = {coord}; {precise}{} _texel = {value}; {tex}[_coord] = _texel; }}", self.ty_name(ty)).ok();
+                        let coord_ty = self.ty_name(f.ty_of(args[1]));
+                        writeln!(out, "{{ {coord_ty} _coord = {coord}; {precise}{} _texel = {value}; {tex}[_coord] = _texel; }}", self.ty_name(ty)).ok();
                         return;
                     }
                 }
                 let ty = f.exprs[*e as usize].ty;
                 let v = self.expr(f, *e);
                 Self::pad(out, indent);
-                let is_call = matches!(f.exprs[*e as usize].kind, ExprKind::Call(..));
-                if glsl || (ty == TY_VOID && is_call) {
+                if glsl || ty == TY_VOID {
                     writeln!(out, "{};", v).ok();
                 } else {
                     writeln!(out, "_ = {};", v).ok();
@@ -1902,7 +2105,8 @@ impl<'a> TextCx<'a> {
                 } else if glsl {
                     writeln!(out, "for (uint {0} = {1}; {0} < {2}; {0}++) {{", v, s, e).ok();
                 } else {
-                    writeln!(out, "for (var {0}: u32 = {1}; {0} < {2}; {0}++) {{", v, s, e).ok();
+                    let t = self.ty_name(f.locals[*var as usize].ty);
+                    writeln!(out, "for (var {0}: {3} = {1}; {0} < {2}; {0}++) {{", v, s, e, t).ok();
                 }
                 self.stmts(f, body, indent + 1, out);
                 Self::pad(out, indent);
@@ -1977,6 +2181,156 @@ impl<'a> TextCx<'a> {
                 } else {
                     let v = self.expr(f, *e);
                     writeln!(out, "return {};", v).ok();
+                }
+            }
+        }
+    }
+
+    /// WGSL: whether a place is (in) a function variable, which an inout argument may point
+    /// to as is: `ptr<function, T>` takes no private, uniform or storage memory, a `let` or a
+    /// by-value parameter, and no vector lane.
+    fn wgsl_function_place(&self, f: &IrFunction, e: ExprId) -> bool {
+        match f.exprs[e as usize].kind {
+            ExprKind::Local(l) => {
+                let local = &f.locals[l as usize];
+                local.mutable || matches!(self.m.get(local.ty), IrTy::Vec(..) | IrTy::Mat(..) | IrTy::Struct(_) | IrTy::Array(..))
+            }
+            ExprKind::Deref(p) => matches!(f.exprs[p as usize].kind, ExprKind::Param(i) if f.params[i as usize].inout),
+            ExprKind::Field(b, _) => self.wgsl_function_place(f, b),
+            ExprKind::Index(b, _) => !self.is_vec(f.exprs[b as usize].ty) && self.wgsl_function_place(f, b),
+            _ => false,
+        }
+    }
+
+    /// WGSL: whether an inout argument's place takes its value back (not a read-only binding).
+    fn wgsl_writable_place(&self, f: &IrFunction, e: ExprId) -> bool {
+        match f.exprs[e as usize].kind {
+            ExprKind::Field(b, _) | ExprKind::Index(b, _) | ExprKind::Swizzle(b, _, _) => self.wgsl_writable_place(f, b),
+            ExprKind::Global(g) => !matches!(
+                self.m.globals[g as usize].kind,
+                IrGlobalKind::Io(IrIo::UniformBuffer | IrIo::Texture(_) | IrIo::Storage(false))
+                    | IrGlobalKind::DynUniformBlock
+                    | IrGlobalKind::ScopeUniformBlock
+                    | IrGlobalKind::Sampler(_)
+                    | IrGlobalKind::XrDepth
+                    | IrGlobalKind::InstanceBuffer
+            ),
+            ExprKind::Local(_) | ExprKind::Deref(_) => self.wgsl_function_place(f, e),
+            _ => false,
+        }
+    }
+
+    /// WGSL: the inout arguments (`AddrOf` expressions) under `roots` that point at no
+    /// function variable.
+    fn wgsl_inout_copies(&self, f: &IrFunction, roots: &[ExprId]) -> Vec<ExprId> {
+        let mut stack = roots.to_vec();
+        let mut copies = Vec::new();
+        while let Some(e) = stack.pop() {
+            if e == NO_EXPR {
+                continue;
+            }
+            let kind = &f.exprs[e as usize].kind;
+            if let ExprKind::Call(fi, args) = kind {
+                let callee = &self.m.functions[*fi as usize];
+                for (k, a) in args.iter().enumerate() {
+                    let ExprKind::AddrOf(p) = f.exprs[*a as usize].kind else { continue };
+                    if callee.params.get(k).is_some_and(|p| p.inout) && !self.wgsl_function_place(f, p) && !copies.contains(a) {
+                        copies.push(*a);
+                    }
+                }
+            }
+            expr_children(kind, &mut stack);
+        }
+        copies
+    }
+
+    /// WGSL: a statement whose call passes an inout argument pointing at no function variable
+    /// (a private global, a vector lane): the argument goes through a function variable,
+    /// `var _mp_inout_N = place;` before and `place = _mp_inout_N;` after, as GLSL, HLSL and
+    /// Metal copy an inout argument in and out. False when the statement needs no copy.
+    fn wgsl_inout_stmt(&mut self, f: &IrFunction, s: &Stmt, indent: usize, out: &mut String) -> bool {
+        if !self.wgsl_inout.is_empty() {
+            return false;
+        }
+        let roots = match s {
+            Stmt::Local(_, e) | Stmt::Expr(e) | Stmt::Return(e) => vec![*e],
+            Stmt::Assign(a, b) | Stmt::CompoundAssign(a, _, b) => vec![*a, *b],
+            Stmt::If(c, _, _) => vec![*c],
+            _ => return false,
+        };
+        let copies = self.wgsl_inout_copies(f, &roots);
+        if copies.is_empty() {
+            return false;
+        }
+        for a in copies {
+            let ExprKind::AddrOf(p) = f.exprs[a as usize].kind else { continue };
+            let name = format!("_mp_inout_{}", self.wgsl_inout_seq);
+            self.wgsl_inout_seq += 1;
+            let ty = self.ty_name(f.exprs[p as usize].ty);
+            let v = self.expr(f, p);
+            Self::pad(out, indent);
+            writeln!(out, "var {}: {} = {};", name, ty, v).ok();
+            self.wgsl_inout.push((a, name));
+        }
+        match s {
+            Stmt::Return(e) if *e != NO_EXPR && f.entry.is_none() => {
+                let name = format!("_mp_inout_{}", self.wgsl_inout_seq);
+                self.wgsl_inout_seq += 1;
+                let v = self.expr(f, *e);
+                Self::pad(out, indent);
+                writeln!(out, "let {}: {} = {};", name, self.ty_name(f.ret), v).ok();
+                self.wgsl_inout_copy_back(f, indent, out);
+                Self::pad(out, indent);
+                writeln!(out, "return {};", name).ok();
+            }
+            Stmt::If(c, a, b) => {
+                let name = format!("_mp_inout_{}", self.wgsl_inout_seq);
+                self.wgsl_inout_seq += 1;
+                let v = self.expr(f, *c);
+                Self::pad(out, indent);
+                writeln!(out, "let {}: bool = {};", name, v).ok();
+                self.wgsl_inout_copy_back(f, indent, out);
+                Self::pad(out, indent);
+                writeln!(out, "if ({}) {{", name).ok();
+                self.stmts(f, a, indent + 1, out);
+                if !b.is_empty() {
+                    Self::pad(out, indent);
+                    out.push_str("} else {\n");
+                    self.stmts(f, b, indent + 1, out);
+                }
+                Self::pad(out, indent);
+                out.push_str("}\n");
+            }
+            _ => {
+                // Printed with the copies in place of the arguments (`wgsl_inout_stmt` is not
+                // re-entered while they are set).
+                self.stmt(f, s, indent, out);
+                self.wgsl_inout_copy_back(f, indent, out);
+            }
+        }
+        true
+    }
+
+    /// WGSL: each inout copy's value back into its place, and the copies cleared.
+    fn wgsl_inout_copy_back(&mut self, f: &IrFunction, indent: usize, out: &mut String) {
+        let copies = std::mem::take(&mut self.wgsl_inout);
+        for (a, name) in copies {
+            let ExprKind::AddrOf(p) = f.exprs[a as usize].kind else { continue };
+            if !self.wgsl_writable_place(f, p) {
+                continue;
+            }
+            Self::pad(out, indent);
+            match f.exprs[p as usize].kind {
+                ExprKind::Swizzle(base, lanes, n) if n > 1 => {
+                    let b = self.expr(f, base);
+                    let lanes: Vec<_> = (0..n as usize)
+                        .map(|k| format!("{}.{} = {}.{};", b, ['x', 'y', 'z', 'w'][lanes[k] as usize & 3], name, ['x', 'y', 'z', 'w'][k]))
+                        .collect();
+                    writeln!(out, "{}", lanes.join(" ")).ok();
+                }
+                _ => {
+                    let place = self.expr(f, p);
+                    writeln!(out, "{} = {};", place, name).ok();
                 }
             }
         }
@@ -2117,9 +2471,24 @@ impl<'a> TextCx<'a> {
 
     fn compute_builtin(&mut self, f: &IrFunction, op: Builtin, args: &[ExprId], ty: TyId) -> Option<String> {
         let metal = self.metal();
-        if op == Builtin::StorageTextureWrite {
+        if op == Builtin::ArrayLength {
+            let g = self.m.array_length_global(f, args)?;
+            let word = self.compute?.array_length_offset(g)? / 4;
+            return Some(if metal { format!("_mp.kp[{word}]") } else { format!("kp[{}][{}]", word / 4, word % 4) });
+        }
+        if matches!(op, Builtin::StorageTextureWrite | Builtin::StorageTextureRead) {
             let tex = self.expr(f, args[0]);
             let coord = self.expr(f, args[1]);
+            let coord = if metal {
+                match self.m.get(f.ty_of(args[0])) {
+                    IrTy::Texture(TextureType::Texture2dArray) => format!("{coord}.xy, {coord}.z"),
+                    IrTy::Texture(TextureType::Texture3d) => format!("uint3({coord})"),
+                    _ => format!("uint2({coord})"),
+                }
+            } else { coord };
+            if op == Builtin::StorageTextureRead {
+                return Some(if metal { format!("{tex}.read({coord})") } else { format!("{tex}[{coord}]") });
+            }
             let mut value = self.expr(f, args[2]);
             if metal {
                 let t = f.exprs[args[2] as usize].ty;
@@ -2129,14 +2498,6 @@ impl<'a> TextCx<'a> {
                 return Some(format!("{tex}.write({value}, {coord})"));
             }
             return Some(format!("{tex}[{coord}] = {value}"));
-        }
-        if op == Builtin::StorageTextureRead {
-            let tex = self.expr(f, args[0]);
-            let coord = self.expr(f, args[1]);
-            if metal {
-                return Some(format!("{tex}.read(uint2({coord}))"));
-            }
-            return Some(format!("{tex}[{coord}]"));
         }
         let field = match op {
             Builtin::GlobalId => Some("global_id"), Builtin::LocalId => Some("local_id"),
@@ -2302,7 +2663,7 @@ impl<'a> TextCx<'a> {
         match self.dialect {
             Dialect::Wgsl => {
                 let ret = if f.ret == TY_VOID { String::new() } else { format!(" -> {}", self.ty_name(f.ret)) };
-                writeln!(out, "fn {}({}){} {{", f.name.replace('$', "_mp_generic_"), params.join(", "), ret).ok();
+                writeln!(out, "fn {}({}){} {{", self.func_name(fi), params.join(", "), ret).ok();
             }
             Dialect::Glsl | Dialect::Hlsl | Dialect::Metal => {
                 writeln!(out, "{} {}({}) {{", self.ty_name(f.ret), f.name.replace('$', "_mp_generic_"), params.join(", ")).ok();
@@ -2381,6 +2742,30 @@ pub const HLSL_RESERVED: &[&str] = &[
     "static", "static_cast", "string", "struct", "switch", "tbuffer", "technique", "template", "texture", "this", "throw", "triangle",
     "triangleadj", "true", "try", "typedef", "typename", "uint", "uniform", "union", "unorm", "unsigned", "using", "vector", "vertexfragment",
     "virtual", "void", "volatile", "while",
+];
+
+/// WGSL's keywords and reserved words (spec 15.2 and 15.3), in byte order: a user-given
+/// name that is one prints as `mp_<name>`.
+pub const WGSL_RESERVED: &[&str] = &[
+    "NULL", "Self", "abstract", "active", "alias", "alignas", "alignof", "as", "asm", "asm_fragment", "async",
+    "attribute", "auto", "await", "become", "break", "case", "cast", "catch", "class", "co_await",
+    "co_return", "co_yield", "coherent", "column_major", "common", "compile", "compile_fragment", "concept",
+    "const", "const_assert", "const_cast", "consteval", "constexpr", "constinit", "continue", "continuing",
+    "crate", "debugger", "decltype", "default", "delete", "demote", "demote_to_helper", "diagnostic",
+    "discard", "do", "dynamic_cast", "else", "enable", "enum", "explicit", "export", "extends", "extern",
+    "external", "fallthrough", "false", "filter", "final", "finally", "fn", "for", "friend", "from",
+    "fxgroup", "get", "goto", "groupshared", "highp", "if", "impl", "implements", "import", "inline",
+    "instanceof", "interface", "layout", "let", "loop", "lowp", "macro", "macro_rules", "match", "mediump",
+    "meta", "mod", "module", "move", "mut", "mutable", "namespace", "new", "nil", "noexcept", "noinline",
+    "nointerpolation", "non_coherent", "noncoherent", "noperspective", "null", "nullptr", "of", "operator",
+    "override", "package", "packoffset", "partition", "pass", "patch", "pixelfragment", "precise",
+    "precision", "premerge", "priv", "protected", "pub", "public", "readonly", "ref", "regardless",
+    "register", "reinterpret_cast", "require", "requires", "resource", "restrict", "return", "self", "set",
+    "shared", "sizeof", "smooth", "snorm", "static", "static_assert", "static_cast", "std", "struct",
+    "subroutine", "super", "switch", "target", "template", "this", "thread_local", "throw", "trait", "true",
+    "try", "type", "typedef", "typeid", "typename", "typeof", "union", "unless", "unorm", "unsafe", "unsized",
+    "use", "using", "var", "varying", "virtual", "volatile", "wgsl", "where", "while", "with", "writeonly",
+    "yield",
 ];
 
 /// The name of a word buffer global (the instance records, or Metal's

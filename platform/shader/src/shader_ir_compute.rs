@@ -34,22 +34,30 @@ pub enum PtxArch {
     Sm120 = 120,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum BlockScaleKind {
+    Unscaled,
+    Ue8m0,
+    Ue4m3,
+}
+
 impl PtxArch {
     pub const fn from_sm(major: u32, minor: u32) -> Self {
         match major * 10 + minor {
             0..=85 => Self::Sm80,
             86..=88 => Self::Sm86,
-            89 => Self::Sm89,
-            90..=99 => Self::Sm90,
-            100..=119 => Self::Sm100,
-            _ => Self::Sm120,
+            90 => Self::Sm90,
+            100 => Self::Sm100,
+            120 => Self::Sm120,
+            // Architecture-specific "a" targets require an exact device match.
+            _ => Self::Sm89,
         }
     }
 
     pub const fn ptx_version(self) -> &'static str {
         match self {
             Self::Sm80 | Self::Sm86 => "8.0",
-            Self::Sm89 => "8.1",
+            Self::Sm89 => "8.4",
             Self::Sm90 => "8.5",
             Self::Sm100 | Self::Sm120 => "8.7",
         }
@@ -64,6 +72,35 @@ impl PtxArch {
             Self::Sm100 => "sm_100a",
             Self::Sm120 => "sm_120a",
         }
+    }
+
+    // PTX ISA 8.7, warp-level mma. The sm_100a block-scaled operation uses
+    // tcgen05 with a different operand and execution model.
+    pub(crate) fn supports_mma(self, a: CooperativeScalar, b: CooperativeScalar,
+        acc: CooperativeScalar, scale: BlockScaleKind) -> bool {
+        use BlockScaleKind::*;
+        use CooperativeScalar::*;
+        use PtxArch::*;
+        match ((self, self.ptx_version()), a, b, acc, scale) {
+            (_, F16, F16, F16 | F32, Unscaled)
+            | (_, BF16, BF16, F32, Unscaled)
+            | (_, TF32, TF32, F32, Unscaled)
+            | (_, I8 | U8, I8 | U8, I32 | U32, Unscaled) => true,
+            ((Sm89, "8.4") | (Sm90, "8.5") | (Sm100 | Sm120, "8.7"),
+                F8E4M3 | F8E5M2, F8E4M3 | F8E5M2, F32, Unscaled) => true,
+            ((Sm120, "8.7"), F4E2M1, F4E2M1, F32, Ue8m0 | Ue4m3) => true,
+            _ => false,
+        }
+    }
+
+    pub fn supports_fp8_mma(self) -> bool {
+        use CooperativeScalar::*;
+        self.supports_mma(F8E4M3, F8E4M3, F32, BlockScaleKind::Unscaled)
+    }
+
+    pub fn supports_fp4_mma(self) -> bool {
+        use CooperativeScalar::*;
+        self.supports_mma(F4E2M1, F4E2M1, F32, BlockScaleKind::Ue4m3)
     }
 }
 
@@ -123,7 +160,7 @@ impl StorageTextureFormat {
             Self::R32f => 3,
             Self::Rgba8unorm | Self::Bgra8unorm => 4,
             Self::R16f => 9,
-            Self::Rg32f => 11,
+            Self::Rg32f => 6,
             Self::R8unorm => 15,
             Self::Rgba32sint => 21,
             Self::R32sint => 24,
@@ -146,7 +183,7 @@ pub struct StorageTextureBinding {
     pub index: u32,
 }
 
-/// A 2D texture a kernel samples (`shader.texture_2d`), read only.
+/// A texture a kernel samples, read only. The global carries its shape.
 #[relax_api(plain)]
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -195,6 +232,7 @@ pub struct ComputeBufferBinding {
     /// text targets); for draw shaders, the Vulkan push-constant offset.
     pub offset: u32,
     /// Bytes between adjacent elements, including vec3's std430 padding.
+    /// For a block, the trailing array stride or the fixed block size.
     pub stride: u32,
     /// Required base alignment and allocation-size multiple. HLSL raw
     /// buffers require at least four bytes, including packed half buffers.
@@ -212,7 +250,8 @@ pub struct ComputeBufferBinding {
 pub enum ComputeSlotKind {
     /// A device buffer address (u64). Writable for `buffer_rw`.
     Buffer { writable: bool },
-    /// A param of `lanes` lanes of `scalar`.
+    /// A param of `lanes` lanes of `scalar`. Fixed aggregates are passed
+    /// as u32 words in the layout of the global's type.
     Param { scalar: IrScalar, lanes: u32 },
 }
 
@@ -226,6 +265,23 @@ pub struct ComputeSlot {
     /// Byte offset in the push-constant block.
     pub offset: u32,
     pub size: u32,
+    /// For a queried storage array, the byte offset of its u32 element
+    /// count. See [ComputeSlot::runtime_array_layout] for its source range.
+    pub length_offset: Option<u32>,
+}
+
+impl ComputeSlot {
+    /// Byte offset from the buffer base and stride of the runtime array.
+    /// Only complete elements after the block header count towards its length.
+    pub fn runtime_array_layout(&self, m: &IrModule) -> Option<(u32, u32)> {
+        let (ty, field) = m.storage_array(self.global)?;
+        let IrTy::Array(elem, _) = m.get(ty) else { return None };
+        let offset = if let Some(k) = field {
+            let IrTy::Struct(s) = m.get(m.globals[self.global as usize].ty) else { return None };
+            ir_struct_offsets(m, *s)[k as usize]
+        } else { 0 };
+        Some((offset, ir_array_stride(m, *elem)))
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -233,7 +289,7 @@ pub struct ComputeLayout {
     pub target: ComputeTarget,
     pub buffers: Vec<ComputeBufferBinding>,
     pub storage_textures: Vec<StorageTextureBinding>,
-    /// Sampled 2D textures.
+    /// Sampled textures.
     pub textures: Vec<SampledTextureBinding>,
     /// The samplers the kernel's samples use, filled from the shader's samplers.
     pub samplers: Vec<ComputeSampler>,
@@ -265,6 +321,15 @@ impl ComputeLayout {
     pub fn slot(&self, name: LiveId) -> Option<&ComputeSlot> {
         self.slots.iter().find(|s| s.name == name)
     }
+
+    /// Storage globals and their runtime element-count offsets, in block order.
+    pub fn length_slots(&self) -> impl Iterator<Item = (GlobalId, u32)> + '_ {
+        self.slots.iter().filter_map(|s| Some((s.global, s.length_offset?)))
+    }
+
+    pub fn array_length_offset(&self, global: GlobalId) -> Option<u32> {
+        self.slots.iter().find(|s| s.global == global)?.length_offset
+    }
 }
 
 /// The most bytes of params a kernel takes as SPIR-V push constants (the Vulkan minimum every
@@ -275,17 +340,30 @@ pub const MAX_PUSH_PARAMS: u32 = 128;
 pub const MAX_BLOCK_PARAMS: u32 = 4096;
 
 /// Where a kernel's Vulkan descriptors bind (set 0), in the order of its globals: its storage
-/// images from 0, then its sampled 2D textures, then its samplers (`_s<i>`), then its parameter
+/// images from 0, then its sampled textures, then its samplers (`_s<i>`), then its parameter
 /// block. `global`: the binding of that image, texture or sampler; None: the parameter block's.
 pub fn kernel_spirv_binding(m: &IrModule, global: Option<GlobalId>) -> u32 {
     let rank = |k: IrGlobalKind| match k {
         IrGlobalKind::StorageTexture(_) => Some(0),
-        IrGlobalKind::Io(IrIo::Texture(crate::shader_output::TextureType::Texture2d)) => Some(1),
+        IrGlobalKind::Io(IrIo::Texture(_)) => Some(1),
         IrGlobalKind::Sampler(_) => Some(2),
         _ => None,
     };
     let (own, at) = global.map_or((3, m.globals.len()), |g| (rank(m.globals[g as usize].kind).unwrap_or(3), g as usize));
     m.globals.iter().enumerate().filter(|(i, g)| rank(g.kind).is_some_and(|r| r < own || (r == own && *i < at))).count() as u32
+}
+
+fn fixed_param(m: &IrModule, ty: TyId) -> bool {
+    match m.get(ty) {
+        IrTy::Scalar(s) | IrTy::Vec(_, s) => s.width() >= 4 && *s != IrScalar::Bool,
+        IrTy::Mat(..) => true,
+        IrTy::Array(elem, n) => *n != 0 && fixed_param(m, *elem),
+        IrTy::Struct(s) => {
+            let fields = &m.structs[*s as usize].fields;
+            !fields.is_empty() && fields.iter().all(|f| fixed_param(m, f.ty))
+        }
+        _ => false,
+    }
 }
 
 /// The push-constant block of a lowered kernel: its buffers (in the order
@@ -294,19 +372,24 @@ pub fn compute_layout(m: &IrModule) -> Result<ComputeLayout, String> {
     let mut slots = Vec::new();
     let mut offset = 0u32;
     for (i, g) in m.globals.iter().enumerate() {
-        if let IrGlobalKind::Io(IrIo::Storage(writable)) = g.kind {
-            slots.push(ComputeSlot { name: g.name, global: i as GlobalId, kind: ComputeSlotKind::Buffer { writable }, offset, size: 8 });
-            offset += 8;
-        }
+        let writable = match g.kind {
+            IrGlobalKind::Io(IrIo::Storage(writable)) => writable,
+            IrGlobalKind::Io(IrIo::UniformBuffer) if g.binding.is_some() => false,
+            _ => continue,
+        };
+        slots.push(ComputeSlot { name: g.name, global: i as GlobalId, kind: ComputeSlotKind::Buffer { writable }, offset, size: 8, length_offset: None });
+        offset += 8;
     }
     for (i, g) in m.globals.iter().enumerate() {
         if g.kind != IrGlobalKind::Io(IrIo::Uniform) {
             continue;
         }
+        let (size, align) = ir_layout(m, g.ty);
         let (scalar, lanes) = match m.get(g.ty) {
             IrTy::Scalar(s) => (*s, 1),
             IrTy::Vec(n, s) => (*s, *n as u32),
-            other => return Err(format!("kernel param {} must be a scalar or a vector, not {:?}", g.name, other)),
+            IrTy::Mat(..) | IrTy::Struct(_) | IrTy::Array(..) if fixed_param(m, g.ty) => (IrScalar::U32, size / 4),
+            other => return Err(format!("unsupported kernel param {} of type {other:?}", g.name)),
         };
         if scalar == IrScalar::Bool {
             return Err(format!("kernel param {} cannot be a bool (use u32)", g.name));
@@ -314,10 +397,31 @@ pub fn compute_layout(m: &IrModule) -> Result<ComputeLayout, String> {
         if scalar.width() < 4 {
             return Err(format!("kernel param {} has narrow type {scalar:?}; use a 32-bit or 64-bit param", g.name));
         }
-        let (size, align) = ir_layout(m, g.ty);
         offset = round_up(offset, align);
-        slots.push(ComputeSlot { name: g.name, global: i as GlobalId, kind: ComputeSlotKind::Param { scalar, lanes }, offset, size });
-        offset += size;
+        slots.push(ComputeSlot { name: g.name, global: i as GlobalId, kind: ComputeSlotKind::Param { scalar, lanes }, offset, size, length_offset: None });
+        let next = offset.checked_add(size)
+            .ok_or_else(|| format!("kernel parameters are over the {MAX_BLOCK_PARAMS}-byte parameter block limit"))?;
+        if next > MAX_BLOCK_PARAMS {
+            return Err(format!("kernel parameters ({next} bytes) are over the {MAX_BLOCK_PARAMS}-byte parameter block limit"));
+        }
+        offset = next;
+    }
+    // Append counts after the ordinary slots, once per queried buffer in
+    // declaration order. A kernel without length queries keeps its entire ABI.
+    let mut lengths = vec![false; m.globals.len()];
+    for f in &m.functions {
+        for e in &f.exprs {
+            if let ExprKind::Builtin(Builtin::ArrayLength, args) = &e.kind {
+                let g = m.array_length_global(f, args).ok_or("expected a runtime storage array")?;
+                lengths[g as usize] = true;
+            }
+        }
+    }
+    for slot in &mut slots {
+        if lengths[slot.global as usize] {
+            slot.length_offset = Some(offset);
+            offset += 4;
+        }
     }
     let push_size = round_up(offset, 8);
     if push_size > MAX_BLOCK_PARAMS {
@@ -346,7 +450,18 @@ pub fn compute_target_layout_with(m: &IrModule, target: ComputeTarget, spirv_fla
         if target == ComputeTarget::Ptx && matches!(g.kind, IrGlobalKind::StorageTexture(_) | IrGlobalKind::Io(IrIo::Texture(_)) | IrGlobalKind::Sampler(_)) {
             return Err(format!("kernel resource {} ({:?}) is unsupported on PTX", g.name, g.kind));
         }
-        if !matches!(g.kind, IrGlobalKind::Io(IrIo::Storage(_) | IrIo::Uniform | IrIo::Workgroup | IrIo::Texture(crate::shader_output::TextureType::Texture2d))
+        // Compute entries use private globals as per-invocation scratch.
+        if g.kind == IrGlobalKind::Io(IrIo::Varying) && g.ty == TY_U32 && matches!(target, ComputeTarget::Spirv | ComputeTarget::Ptx) {
+            continue;
+        }
+        if g.kind == IrGlobalKind::Io(IrIo::UniformBuffer) && g.binding.is_some() && matches!(target, ComputeTarget::Spirv | ComputeTarget::Ptx) {
+            continue;
+        }
+        if g.kind == IrGlobalKind::Io(IrIo::Uniform) && matches!(target, ComputeTarget::Msl | ComputeTarget::Hlsl)
+            && !matches!(m.get(g.ty), IrTy::Scalar(_) | IrTy::Vec(..)) {
+            return Err(format!("aggregate kernel param {} is unsupported on {target:?}", g.name));
+        }
+        if !matches!(g.kind, IrGlobalKind::Io(IrIo::Storage(_) | IrIo::Uniform | IrIo::Workgroup | IrIo::Texture(_))
             | IrGlobalKind::StorageTexture(_) | IrGlobalKind::Sampler(_) | IrGlobalKind::IterCounter) {
             return Err(format!("kernel resource {} ({:?}) is unsupported on {target:?}", g.name, g.kind));
         }
@@ -427,7 +542,7 @@ pub fn compute_target_layout_with(m: &IrModule, target: ComputeTarget, spirv_fla
             ComputeTarget::Hlsl if writable => { let n = write; write += 1; (BufferBindingClass::UnorderedAccess, n) }
             ComputeTarget::Hlsl => { let n = read; read += 1; (BufferBindingClass::ShaderResource, n) }
         };
-        layout.buffers.push(buffer_binding(m, slot.global, target, class, index, slot.offset, writable)?);
+        layout.buffers.push(buffer_binding(m, slot, target, class, index)?);
     }
     layout.param_binding = match target {
         ComputeTarget::Spirv => (layout.push_size > MAX_PUSH_PARAMS).then(|| kernel_spirv_binding(m, None)),
@@ -443,7 +558,7 @@ pub fn compute_target_layout_with(m: &IrModule, target: ComputeTarget, spirv_fla
     }
     write += layout.storage_textures.len() as u32;
     for (g, global) in m.globals.iter().enumerate() {
-        if global.kind == IrGlobalKind::Io(IrIo::Texture(crate::shader_output::TextureType::Texture2d)) {
+        if matches!(global.kind, IrGlobalKind::Io(IrIo::Texture(_))) {
             let index = layout.textures.len() as u32 + if target == ComputeTarget::Hlsl { read } else { layout.storage_textures.len() as u32 };
             layout.textures.push(SampledTextureBinding { name: global.name, global: g as GlobalId, index });
         }
@@ -570,21 +685,31 @@ pub(crate) fn coopmat_scratch_bytes(m: &IrModule, target: ComputeTarget, flags: 
     groups.checked_mul(words).and_then(|n| n.checked_mul(4)).ok_or_else(|| "cooperative scratch size overflows u32".into())
 }
 
-fn buffer_binding(m: &IrModule, global: GlobalId, target: ComputeTarget, class: BufferBindingClass, index: u32, offset: u32, writable: bool) -> Result<ComputeBufferBinding, String> {
+fn buffer_binding(m: &IrModule, slot: &ComputeSlot, target: ComputeTarget, class: BufferBindingClass, index: u32) -> Result<ComputeBufferBinding, String> {
+    let ComputeSlot { global, offset, kind: ComputeSlotKind::Buffer { writable }, .. } = *slot else { unreachable!() };
     let g = &m.globals[global as usize];
-    let IrTy::Array(elem, _) = m.get(g.ty) else { return Err(format!("buffer type {:?} is unsupported on {target:?}", m.get(g.ty))) };
-    let (scalar, lanes) = match m.get(*elem) {
+    let device = class == BufferBindingClass::DeviceAddress;
+    let elem = match m.get(g.ty) {
+        IrTy::Array(elem, _) => *elem,
+        IrTy::Struct(_) if device => g.ty,
+        ty => return Err(format!("buffer type {ty:?} is unsupported on {target:?}")),
+    };
+    let (scalar, lanes) = match m.get(elem) {
         IrTy::Scalar(s) => (*s, 1),
         IrTy::Vec(n, s) if target == ComputeTarget::Spirv || (1..=4).contains(n) => (*s, *n as u32),
-        IrTy::Struct(_) if target == ComputeTarget::Msl => (IrScalar::U8, 0),
+        IrTy::Struct(_) if device || target == ComputeTarget::Msl => (IrScalar::U8, 0),
+        IrTy::Mat(..) | IrTy::Array(..) if device => (IrScalar::U8, 0),
         ty => return Err(format!("buffer element {ty:?} is unsupported on {target:?}")),
     };
     if target != ComputeTarget::Spirv && scalar == IrScalar::Bool {
-        return Err(format!("buffer element {:?} is unsupported on {target:?}", m.get(*elem)));
+        return Err(format!("buffer element {:?} is unsupported on {target:?}", m.get(elem)));
     }
-    let (size, align) = ir_layout(m, *elem);
+    let (size, align) = ir_layout(m, elem);
+    let stride = if elem == g.ty {
+        slot.runtime_array_layout(m).map_or(size, |(_, stride)| stride)
+    } else { round_up(size, align) };
     Ok(ComputeBufferBinding { name: g.name, global, class, index, offset,
-        stride: round_up(size, align), alignment: if target == ComputeTarget::Hlsl { align.max(4) } else { align },
+        stride, alignment: if target == ComputeTarget::Hlsl { align.max(4) } else { align },
         scalar, lanes, writable })
 }
 
@@ -606,8 +731,9 @@ pub fn draw_storage_layout(m: &IrModule, target: ComputeTarget) -> Result<Comput
         let g = &m.globals[global as usize];
         if g.kind != IrGlobalKind::Io(IrIo::Storage(false)) { return Err("draw storage buffers must be read-only".into()); }
         let offset = i as u32 * 8;
-        layout.buffers.push(buffer_binding(m, global, target, class, i as u32, offset, false)?);
-        layout.slots.push(ComputeSlot { name: g.name, global, kind: ComputeSlotKind::Buffer { writable: false }, offset, size: 8 });
+        let slot = ComputeSlot { name: g.name, global, kind: ComputeSlotKind::Buffer { writable: false }, offset, size: 8, length_offset: None };
+        layout.buffers.push(buffer_binding(m, &slot, target, class, i as u32)?);
+        layout.slots.push(slot);
     }
     if target == ComputeTarget::Spirv {
         layout.push_size = layout.buffers.len() as u32 * 8;

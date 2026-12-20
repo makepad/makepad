@@ -7,10 +7,8 @@
 use makepad_script::*;
 use makepad_script::makepad_shader::spirv::{DECO_FLAT, DECO_LOCATION, OP_DECORATE, OP_TYPE_INT, OP_TYPE_POINTER, OP_TYPE_VECTOR, OP_VARIABLE, SC_INPUT};
 
-/// 40 mat4s (640 words), then a vec3, a vec2i (on a 4-word boundary), a
-/// u32 and a float: past every backend's vertex attributes. Fields enter
-/// the record in the order the shader first reads them.
-const FIELDS: &str = "m0: shader.instance(mat4x4f)\n";
+#[path = "support/instance_programs.rs"]
+mod programs;
 
 /// `code`'s value: the source a `shader.test_compile_draw_source` gave.
 fn eval_source(backend: &str, code: &str) -> String {
@@ -28,25 +26,8 @@ fn eval_source(backend: &str, code: &str) -> String {
     src
 }
 
-const BASE: &str = "use mod.pod.*\nuse mod.math.*\nuse mod.shader\nlet base = {\ngeom: shader.vertex_buffer(vec2f, nil)\nvertex_pos: shader.vertex_position(vec4f)\npixel: shader.fragment_output(0, vec4f)\n";
-
 fn compile(backend: &str) -> String {
-    let mut fields = String::new();
-    let mut sum = String::from("self.m0");
-    for k in 0..40 {
-        fields.push_str(&FIELDS.replace("m0", &format!("m{k}")));
-        if k > 0 {
-            sum.push_str(&format!(" + self.m{k}"));
-        }
-    }
-    let code = format!(
-        "{BASE}\
-         vertex: fn() {{ self.vertex_pos = ({sum}) * vec4(self.geom.x, self.geom.y, 0.0, 1.0) }}\n}}\n\
-         let sh = base{{\n{fields}\
-         f: shader.instance(0.5)\nn: shader.instance(vec2i)\nu: shader.instance(u32)\np: shader.instance(vec3f)\n\
-         fragment: fn() {{ self.pixel = vec4(self.p.z, float(self.n.y), float(self.u), self.f) }}\n}}\n\
-         shader.test_compile_draw_source(sh, \"{backend}\", false)"
-    );
+    let code = format!("{}\nshader.test_compile_draw_source(sh, \"{backend}\", false)", programs::large());
     eval_source(backend, &code)
 }
 
@@ -118,13 +99,7 @@ fn glsl_keeps_attributes_and_reads_the_rest_from_the_instance_texture() {
 /// lanes, perspective correction turned a constant 2 into 1.9999999, read as
 /// 1: a ring shape drew as a capsule.
 fn compile_flat(backend: &str) -> String {
-    let code = format!(
-        "{BASE}\
-         vertex: fn() {{ self.vertex_pos = vec4(self.geom.x, self.geom.y, self.depth, 1.0) }}\n}}\n\
-         let sh = base{{\nkind: shader.instance(u32)\nscale: shader.instance(0.5)\ndepth: shader.instance(0.25)\n\
-         fragment: fn() {{ self.pixel = vec4(self.scale, float(self.kind), 0.0, 1.0) }}\n}}\n\
-         shader.test_compile_draw_source(sh, \"{backend}\", false)"
-    );
+    let code = format!("{}\nshader.test_compile_draw_source(sh, \"{backend}\", false)", programs::flat());
     eval_source(backend, &code)
 }
 

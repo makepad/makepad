@@ -11,7 +11,7 @@ use makepad_script::{ScriptMod, ScriptVm, ScriptVmBase, ScriptVmHost};
 use makepad_shader::shader_ir::*;
 use makepad_shader::shader_ir_draw::{
     build_draw_entries, build_gl_entries, build_hlsl_entries, build_metal_entries,
-    build_sass_entries, SassInterp, SASS_ATTR_GENERIC,
+    build_sass_entries, DrawEntryTarget, SassInterp, SASS_ATTR_GENERIC,
 };
 use makepad_script::shader_output::ShaderOutput;
 
@@ -121,10 +121,12 @@ fn f16_varying_slots_and_lanes_all_entry_builders() {
     assert_eq!(gl_info.varying_slots, 12, "GL must allocate all 12 varying lanes (not truncated to 8)");
 
     // 2. `build_draw_entries` (Vulkan SPIR-V / WebGPU WGSL): 12 varying lanes + 4 flat inst lanes = 16.
-    let mut ir_draw = output.ir.clone();
-    let _draw_info = build_draw_entries(&output, &mut ir_draw, &vm, false);
-    let draw_vary_lanes = count_varying_io_lanes(&ir_draw, "vertex_main");
-    assert_eq!(draw_vary_lanes, 12, "build_draw_entries must preserve all 12 varying lanes");
+    for target in [DrawEntryTarget::Vulkan, DrawEntryTarget::Wgsl, DrawEntryTarget::WebGpu] {
+        let mut ir_draw = output.ir.clone();
+        let _draw_info = build_draw_entries(&output, &mut ir_draw, &vm, false, target);
+        let draw_vary_lanes = count_varying_io_lanes(&ir_draw, "vertex_main");
+        assert_eq!(draw_vary_lanes, 12, "build_draw_entries ({target:?}) must preserve all 12 varying lanes");
+    }
 
     // 3. `build_hlsl_entries` (D3D11): 12 varying lanes preserved.
     let mut ir_hlsl = output.ir.clone();

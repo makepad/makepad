@@ -47,11 +47,35 @@ pub(crate) fn data_spans(module: &Module) -> Vec<(u32, u32, usize)> {
     out
 }
 
+/// Membership for repeated address probes. Overlapping segments are
+/// legal, so a predecessor search needs the union of the spans.
+fn in_data(spans: &[(u32, u32, usize)]) -> impl Fn(u32) -> bool {
+    let mut ranges: Vec<_> = spans.iter().map(|&(s, e, _)| (s, e)).collect();
+    ranges.sort_unstable();
+    ranges.dedup_by(|next, prev| {
+        if next.0 > prev.1 { return false; }
+        prev.1 = prev.1.max(next.1);
+        true
+    });
+    move |addr| {
+        let i = ranges.partition_point(|&(start, _)| start <= addr);
+        i != 0 && addr < ranges[i - 1].1
+    }
+}
+
+#[test]
+fn data_membership_includes_overlays_but_not_holes() {
+    let inside = in_data(&[(8, 10, 0), (3, 15, 1), (12, 16, 2), (17, 18, 3)]);
+    for a in 0..20 {
+        assert_eq!(inside(a), (3..16).contains(&a) || a == 17);
+    }
+}
+
 /// The data addresses code refers to: `i32.const`s, memory-access offsets,
 /// and a constant base plus the offset of the access that follows it.
 pub fn code_anchors(module: &Module, skip: &HashSet<u32>) -> BTreeSet<u32> {
     let spans = data_spans(module);
-    let inside = |a: u32| spans.iter().any(|(s, e, _)| a >= *s && a < *e);
+    let inside = in_data(&spans);
     let mut out = BTreeSet::new();
     let imported = module.num_imported_funcs();
     let mut visit = |instrs: &[Instr]| {
@@ -120,7 +144,7 @@ impl DataLive {
     pub(crate) fn of_code(module: &Module, extra: &BTreeSet<u32>, skip: &HashSet<u32>) -> DataLive {
         let spans = data_spans(module);
         let code = code_anchors(module, skip);
-        let inside = |a: u32| spans.iter().any(|(s, e, _)| a >= *s && a < *e);
+        let inside = in_data(&spans);
         let mut words: BTreeMap<u32, u32> = BTreeMap::new();
         for (s, e, i) in &spans {
             let bytes = &module.datas[*i].bytes;

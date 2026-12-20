@@ -1,3 +1,5 @@
+#[path = "support/kernel_variants.rs"]
+mod variants;
 #[path = "coopmat_metal.rs"]
 pub mod suite;
 #[cfg(target_os = "macos")]
@@ -143,18 +145,10 @@ fn coopmat_ptx_emit_inspect() {
     let alias = columns.replace("shader.column_major", "shader.col_major");
     let opts = ptx(PtxArch::Sm80);
     assert_eq!(compile(&columns, opts).unwrap().code.as_text(), compile(&alias, opts).unwrap().code.as_text());
-    for (scalar, acc, operand, dst) in [("i8","i32","s8","s32"), ("u8","u32","u8","s32"), ("f8e4m3","f32","e4m3","f32"), ("f8e5m2","f32","e5m2","f32")] {
+    for (scalar, acc, operand, dst) in [("i8","i32","s8","s32"), ("u8","u32","u8","s32")] {
         let source = suite::byte_gemm_source(scalar, acc);
         let k = compile(&source, ptx(PtxArch::Sm89)).unwrap();
         assert!(k.code.as_text().unwrap().contains(&format!("mma.sync.aligned.m16n8k32.row.col.{dst}.{operand}.{operand}.{dst}")));
-        if acc == "f32" { assert!(compile(&source, ptx(PtxArch::Sm80)).unwrap_err().contains("Sm89")); }
-    }
-    for (fmt, kind, vec) in [("ue8m0", "mxf4", "2X"), ("ue4m3", "mxf4nvf4", "4X")] {
-        let source = suite::fp4_source(&format!("shader.scale_{fmt}"));
-        let k = compile(&source, ptx(PtxArch::Sm120)).unwrap();
-        let op = format!("mma.sync.aligned.kind::{kind}.block_scale.scale_vec::{vec}.m16n8k64.row.col.f32.e2m1.e2m1.f32.{fmt}");
-        assert_eq!(k.code.as_text().unwrap().matches(&op).count(), 2, "{fmt} must cover both halves of N=16");
-        assert!(compile(&source, ptx(PtxArch::Sm89)).unwrap_err().contains("Sm100"));
     }
     let k = compile(suite::FA2, ptx(PtxArch::Sm80)).unwrap();
     let text = k.code.as_text().unwrap();
@@ -164,6 +158,63 @@ fn coopmat_ptx_emit_inspect() {
     let between = &text[begin..end];
     assert!(between.contains("shfl.sync.bfly.b32") && between.contains("cvt.rn.f16x2.f32"));
     assert!(!between.contains("st.shared") && !between.contains("ld.shared"));
+}
+
+#[test]
+fn ptx_low_precision_mma_targets() {
+    use PtxArch::*;
+    for (arch, version, target, fp8, fp4) in [
+        (Sm80, "8.0", "sm_80", false, false),
+        (Sm86, "8.0", "sm_86", false, false),
+        (Sm89, "8.4", "sm_89", true, false),
+        (Sm90, "8.5", "sm_90a", true, false),
+        (Sm100, "8.7", "sm_100a", true, false),
+        (Sm120, "8.7", "sm_120a", true, true),
+    ] {
+        assert_eq!(arch.supports_fp8_mma(), fp8);
+        assert_eq!(arch.supports_fp4_mma(), fp4);
+        let header = format!(".version {version}\n.target {target}\n");
+        for (a, b) in [("e4m3", "e4m3"), ("e5m2", "e5m2"), ("e4m3", "e5m2"), ("e5m2", "e4m3")] {
+            let source = suite::byte_gemm_source(&format!("f8{a}"), "f32")
+                .replacen(&format!("f8{a}, 32, 16"), &format!("f8{b}, 32, 16"), 1);
+            let result = compile(&source, ptx(arch));
+            if !fp8 {
+                assert!(result.unwrap_err().contains("Sm89"));
+                continue
+            }
+            let k = result.unwrap();
+            let text = k.code.as_text().unwrap();
+            assert!(text.starts_with(&header));
+            let op = format!("mma.sync.aligned.m16n8k32.row.col.f32.{a}.{b}.f32");
+            let atoms = text.matches(&op).count();
+            assert!(atoms >= 2);
+            assert_eq!(text.matches("add.rn.f32").count(), if arch == Sm89 { 4*atoms } else { 0 });
+        }
+        for (fmt, kind, vec) in [("ue8m0", "mxf4", "2X"), ("ue4m3", "mxf4nvf4", "4X")] {
+            let source = suite::fp4_source(&format!("shader.scale_{fmt}"));
+            let result = compile(&source, ptx(arch));
+            if !fp4 {
+                assert!(result.unwrap_err().contains("Sm120"));
+                continue
+            }
+            let k = result.unwrap();
+            let text = k.code.as_text().unwrap();
+            assert!(text.starts_with(&header));
+            let op = format!("mma.sync.aligned.m16n8k64.row.col.kind::{kind}.block_scale.scale_vec::{vec}.f32.e2m1.e2m1.f32.{fmt}");
+            assert_eq!(text.matches(&op).count(), 2, "{fmt} must cover both halves of N=16");
+            assert_eq!(text.matches("shfl.sync.bfly.b32").count(), 1);
+            for line in text.lines().filter(|l| l.contains(&op)) {
+                assert_eq!(line.matches("{0, 0}").count(), 2, "{line}");
+            }
+        }
+    }
+    assert!(!PtxArch::from_sm(12, 1).supports_fp4_mma());
+    let bf16 = suite::byte_gemm_source("f8e4m3", "bf16");
+    assert!(compile(&bf16, ptx(Sm120)).unwrap_err().contains("unsupported PTX cooperative MMA"));
+    let raw = suite::fp4_source("shader.scale_ue4m3")
+        .replace("coopmat_mul_add_scaled", "coopmat_mul_add")
+        .replace(", sa, sb, shader.scale_ue4m3", "");
+    assert!(compile(&raw, ptx(Sm120)).unwrap_err().contains("unsupported PTX cooperative MMA"));
 }
 
 #[test]
@@ -235,18 +286,8 @@ fn slice2_fixforward_emit_regression() {
     for op in ["abs.u64", "abs.u8", "min.s8", "fma.rn.bf16", "setp.lt.u64"] {
         assert!(!text.contains(op), "Sm80: {op}");
     }
-    let atomics = r#"{
-        workgroup_size: 32
-        dst: shader.buffer_rw(f32)
-        tmp: shader.workgroup(f32, 1)
-        main: fn() {
-            atomic_add(self.tmp[0], 1.0)
-            subgroup_barrier()
-            atomic_add(self.dst[0], self.tmp[0])
-        }
-    }"#;
     let flags = SPIRV_EMULATE_F32_ATOMIC_BUFFER | SPIRV_EMULATE_F32_ATOMIC_SHARED;
-    let k = compile(atomics, ComputeCompileOptions { spirv_flags: flags, ..Default::default() }).unwrap();
+    let k = compile(variants::ATOMICS, ComputeCompileOptions { spirv_flags: flags, ..Default::default() }).unwrap();
     let words = k.code.as_spirv().unwrap();
     spirv_val_env(words, "vulkan1.2").unwrap();
     assert!(!instructions(words).any(|(op, a)| op == OP_CAPABILITY && a == [CAP_ATOMIC_FLOAT32_ADD_EXT]));
@@ -321,41 +362,10 @@ fn coopmat_ptx_dynamic_stride_keeps_fallback() {
 #[test]
 fn llm_splash_compiles_all_three_targets() {
     const LLM: &str = include_str!("../../../libs/ai/vulkan/kernels/llm.splash");
-    const WG: &str = "workgroup_size";
-    // Every kernel the hosts dispatch, with the pipeline constants they specialize.
-    const CASES: &[(&str, &[(&str, u32)])] = &[
-        ("norm", &[]), ("layer_norm", &[]), ("rms_norm_mul_4d", &[]), ("softmax_mask", &[]), ("rope_multi", &[]),
-        ("unary", &[]), ("unary_mul_strided", &[]), ("glu", &[]), ("binary_4d", &[]), ("ssm_conv", &[]),
-        ("gated_delta_net", &[]), ("gated_delta_net_checkpoints", &[]), ("gated_delta_net_v4", &[]),
-        ("gated_delta_net_v4_checkpoints", &[]), ("gdn_legacy", &[]),
-        ("norm_v4", &[]), ("norm_v4", &[(WG, 32), ("simd32", 1)]), ("norm_v4", &[(WG, 256), ("simd32", 1), ("l2_const", 1)]),
-        ("norm_v4", &[(WG, 1024), ("simd32", 1)]),
-        ("layer_norm_v4", &[]), ("layer_norm_v4", &[(WG, 32), ("simd32", 1)]), ("layer_norm_v4", &[(WG, 1024), ("simd32", 1)]),
-        ("rms_norm_mul_4d_v4", &[]), ("rms_norm_mul_4d_v4", &[(WG, 1024), ("simd32", 1), ("has_add_const", 1)]),
-        ("rms_norm_mul_4d_v4", &[(WG, 32), ("simd32", 1), ("has_add_const", 1), ("mul_row_bc", 1), ("add_row_bc", 1)]),
-        ("softmax_mask_v4", &[]), ("softmax_mask_v4", &[(WG, 32), ("simd32", 1)]),
-        ("softmax_mask_v4", &[(WG, 256), ("simd32", 1), ("has_mask_const", 0)]),
-        ("glu_v4", &[("op", 0)]), ("glu_v4", &[("op", 1)]), ("glu_v4", &[("op", 2)]), ("glu_v4", &[("op", 4)]),
-        ("glu_v4", &[("op", 5)]), ("unary_v4", &[("op", 10)]), ("unary_v4", &[("op", 16)]), ("unary_v4", &[("op", 15)]),
-        ("binary_v4", &[("op", 0)]), ("binary_v4", &[("op", 1)]), ("binary_v4", &[("op", 2)]),
-        ("binary_v4", &[("op", 3), (WG, 32), ("b_col_bc", 1)]),
-        ("ssm_conv_batched", &[("silu", 0)]), ("ssm_conv_batched", &[("silu", 1)]), ("ssm_conv_batched", &[("conv4", 0)]),
-        ("gated_delta_net", &[("simd32", 1)]), ("gated_delta_net_v4", &[("simd32", 1), ("gate_mode", 1)]),
-        ("gated_delta_net_v4_checkpoints", &[("simd32", 1), ("gate_mode", 2)]),
-        ("gated_delta_net_v4_vecg", &[("simd32", 1)]), ("gated_delta_net_v4_vecg_checkpoints", &[("simd32", 1)]),
-        ("gated_delta_net_v4_vecg", &[]),
-    ];
+    use variants::{CASES, WG};
     with_kernel(LLM, |vm, root| {
         for &(name, consts) in CASES {
-            let base = vm.heap().value(root, LiveId::from_str(name).into(), NoTrap).as_object()
-                .unwrap_or_else(|| panic!("no kernel {name}"));
-            let obj = if consts.is_empty() { base } else {
-                let obj = vm.heap_mut().new_with_proto(base.into());
-                for &(field, value) in consts {
-                    vm.heap_mut().set_value(obj, LiveId::from_str(field).into(), (value as f64).into(), NoTrap);
-                }
-                obj
-            };
+            let obj = variants::specialize(vm, root, name, consts);
             for options in [ptx(PtxArch::Sm80), ptx(PtxArch::Sm100),
                 ComputeCompileOptions { target: ComputeTarget::Msl, ..Default::default() },
                 ComputeCompileOptions { target: ComputeTarget::Spirv, ..Default::default() }] {

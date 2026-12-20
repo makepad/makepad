@@ -147,6 +147,14 @@ fn profile(buf: &[u8], opts: &ProfileOptions) -> Res<Profile> {
         } else if let Some(d) = demangle(&symbol) {
             let depth = opts.module_depth.max(1).min(d.owner.len());
             (d.name, d.owner[0].clone(), d.owner[..depth].join("::"))
+        } else if let Some((krate, _)) = symbol.split_once("::").filter(|(k, _)| {
+            !k.is_empty() && k.chars().all(|c| c.is_alphanumeric() || c == '_')
+        }) {
+            // Relax emits readable paths. Stop at an impl or generic so
+            // nested type arguments do not become modules in the report.
+            let path = symbol.split(['<', ' ', '[']).next().unwrap_or("").trim_end_matches("::");
+            let owner = path.split("::").take(opts.module_depth.max(1)).collect::<Vec<_>>().join("::");
+            (symbol.clone(), krate.to_string(), owner)
         } else {
             (symbol.clone(), NOT_RUST.to_string(), NOT_RUST.to_string())
         };

@@ -356,6 +356,41 @@ fn invalid_pass_output_is_reverted() {
 }
 
 #[test]
+fn registration_strip_preserves_indirect_callbacks_in_descriptors() {
+    // The slot comes from a field deep in a descriptor, not a constant
+    // argument to call_indirect or part of a trait vtable.
+    let mut descriptor = [0; 28];
+    descriptor[24] = 1;
+    let bytes = Wasm::new(&[(&[], &[I32]), (&[], &[])])
+        .memory(1, None, false).table(2).elem(&[0, 1])
+        .func(0, &[], &konst(41)).func(0, &[], &konst(42))
+        .func(1, &[], &[]).name(2, "app::unused::script_mod")
+        .func(0, &[], &[vec![0x10, 2], konst(1024), vec![0x28, 2, 24, 0x11, 0, 0]].concat())
+        .export("read", 0, 3).data(Some(1024), &descriptor).finish();
+    let mut module = ir::decode(&bytes).unwrap();
+    let mut census = units::ModuleUse::default();
+    census.registered.insert("app::unused".into());
+    let plan = units::plan_modules(&module, &census, &[]);
+    assert!(plan.stripped.contains(&2));
+    units::strip(&mut module, &plan);
+    ir::validate_module(&module).unwrap();
+    let ElemItems::Funcs(slots) = &module.elems[0].items else { panic!("missing callbacks") };
+    assert_eq!(module.funcs[slots[1] as usize].body, [Instr::I32Const(42), Instr::End]);
+}
+
+#[test]
+fn profile_accepts_readable_owner_paths() {
+    let bytes = Wasm::new(&[(&[], &[])])
+        .func(0, &[], &[]).name(0, "app::view::<Button as ui::Widget>::draw")
+        .func(0, &[], &[]).name(1, "app::view::script_mod")
+        .finish();
+    let profile = profile::wasm_size_profile(&bytes, &profile::ProfileOptions::default()).unwrap();
+    assert_eq!(profile.crates[0].name, "app");
+    assert_eq!(profile.modules[0].name, "app::view");
+    assert_eq!(profile.modules[0].functions, 2);
+}
+
+#[test]
 fn units_never_used_are_cut_with_their_data() {
     // app::widget registers (script_mod, param i32) and draws; only its
     // registration ran. app::main and app::kept ran after.
@@ -447,6 +482,41 @@ fn panics_become_traps_with_their_sites() {
     assert!(get.call(&mut store, &[makepad_stitch::Val::I32(9)], &mut result).is_err());
 }
 
+/// The shared-memory guard every threaded build ships: bulk operations go
+/// through the two range-checked functions, once; guarding again (a packed
+/// build guarded by its optimiser already) changes nothing.
+#[test]
+fn shared_memory_guard_is_idempotent() {
+    let bytes = Wasm::new(&[(&[I32, I32, I32], &[])])
+        .memory(1, Some(2), true)
+        .func(0, &[], &[0x20, 0, 0x20, 1, 0x20, 2, 0xfc, 10, 0, 0]).export("copy", 0, 0)
+        .func(0, &[], &[0x20, 0, 0x20, 1, 0x20, 2, 0xfc, 11, 0]).export("fill", 0, 1).finish();
+    let once = wasm_guard_shared_memory(&bytes).unwrap();
+    let module = ir::decode(&once).unwrap();
+    ir::validate_module(&module).unwrap();
+    assert_eq!(module.funcs.len(), 4);
+    assert_eq!(module.funcs[0].body[3], Instr::Call(2));
+    assert_eq!(module.funcs[1].body[3], Instr::Call(3));
+    assert_eq!(wasm_guard_shared_memory(&once).unwrap(), once);
+    // the optimiser's pass on a guarded module, then the guard: still the same two functions
+    let packed = encode::encode(&optimize(&once, &only(|_| {})));
+    let module = ir::decode(&wasm_guard_shared_memory(&packed).unwrap()).unwrap();
+    assert_eq!(module.funcs.len(), 4);
+    // a guarded copy still copies (stitch runs the same code on an unshared memory)
+    let mut unshared = ir::decode(&once).unwrap();
+    unshared.memories[0].shared = false;
+    let engine = makepad_stitch::Engine::new();
+    let mut store = makepad_stitch::Store::new(engine.clone());
+    let m = makepad_stitch::Module::new(&engine, &encode::encode(&unshared)).unwrap();
+    let instance = makepad_stitch::Linker::new().instantiate(&mut store, &m).unwrap();
+    let fill = instance.exported_func("fill").unwrap();
+    let copy = instance.exported_func("copy").unwrap();
+    let args = |a: i32, b: i32, c: i32| [makepad_stitch::Val::I32(a), makepad_stitch::Val::I32(b), makepad_stitch::Val::I32(c)];
+    fill.call(&mut store, &args(16, 7, 4), &mut []).unwrap();
+    copy.call(&mut store, &args(64, 16, 4), &mut []).unwrap();
+    assert!(copy.call(&mut store, &args(65536 - 2, 16, 4), &mut []).is_err(), "past the end traps");
+}
+
 #[test]
 fn waits_answer_at_once_where_a_thread_may_not_block() {
     let bytes = Wasm::new(&[(&[I32, I32], &[I32]), (&[I32, I64], &[I32]), (&[I32], &[I32])])
@@ -466,7 +536,7 @@ fn waits_answer_at_once_where_a_thread_may_not_block() {
     assert_eq!(flag.kind, ExternKind::Global);
     assert!(module.globals[flag.index as usize].ty.mutable);
     // Guarding again changes nothing.
-    let again = wasm_guard_waits(&encode::encode(&module)).unwrap();
+    let again = wasm_guard_shared_memory(&encode::encode(&module)).unwrap();
     assert_eq!(again, encode::encode(&module));
     // An unshared memory has nothing to guard.
     let plain = optimize(&Wasm::new(&[(&[], &[I32])]).memory(1, None, false).func(0, &[], &konst(0)).finish(), &only(|_| {}));
