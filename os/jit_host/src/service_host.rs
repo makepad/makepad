@@ -4,6 +4,7 @@
 use makepad_os_core::abi::services::{self as wire, Words};
 use makepad_os_core::service_dispatch::{Directory, Principal};
 use makepad_os_core::services::Error;
+use makepad_os_jit_host::wm_authority;
 use relax_compiler::{domain, jit, zone_alloc};
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -43,11 +44,29 @@ impl Drop for Registration {
         // A terminal notification can already have revoked this incarnation.
         if host.by_base.get(&self.base).is_some_and(|b| b.principal == self.principal) {
             host.remove(self.base);
+            wm_authority::retire(self.base);
         }
     }
 }
 
+/// The desktop's block: domains it launches are its children. A WM launched beside the boot
+/// app has its own; otherwise the boot app's (the unit's static block) is the WM.
+fn desktop_base() -> u64 {
+    wm_authority::launched_base().unwrap_or_else(domain::default_base)
+}
+
 pub fn attach(id: domain::DomainId) -> Result<Registration, Error> {
+    attach_as(id, false)
+}
+
+/// The WM launched as domain `id` beside the boot app: a root principal like the boot app's,
+/// registered as the desktop (`wm_authority`) until its registration drops or it disconnects.
+pub fn attach_wm(id: domain::DomainId) -> Result<Registration, Error> {
+    if id == 0 { return Err(Error::Invalid); }
+    attach_as(id, true)
+}
+
+fn attach_as(id: domain::DomainId, desktop: bool) -> Result<Registration, Error> {
     let _kept = zone_alloc::kept();
     // Domain zero runs on the published unit's static block and system heap.
     // A child's around hook runs after Relax switched both parts of its TLS.
@@ -60,14 +79,18 @@ pub fn attach(id: domain::DomainId) -> Result<Registration, Error> {
     let mut host = HOST.lock().unwrap_or_else(|e| e.into_inner());
     // A recycled address always starts with a fresh identity and no grants.
     host.remove(base);
-    let principal = if id == 0 {
+    wm_authority::retire(base);
+    let principal = if id == 0 || desktop {
         host.directory.connect()?
     } else {
-        // Only the privileged boot WM launches domains on the resident HAL.
-        let parent = host.by_base.get(&domain::default_base()).ok_or(Error::Denied)?.principal;
+        // Only the privileged WM launches domains on the resident HAL.
+        let parent = host.by_base.get(&desktop_base()).ok_or(Error::Denied)?.principal;
         host.directory.connect_child(parent, id)?
     };
     host.by_base.insert(base, Binding { id, heap, principal });
+    if desktop {
+        wm_authority::register(base);
+    }
     Ok(Registration { base, principal })
 }
 
@@ -77,7 +100,10 @@ pub fn disconnect(id: domain::DomainId) {
     // Relax holds this id until its final observer returns. Its old static
     // address may already have been reassigned to a different domain.
     let base = host.by_base.iter().find_map(|(&base, b)| (b.id == id).then_some(base));
-    if let Some(base) = base { host.remove(base); }
+    if let Some(base) = base {
+        host.remove(base);
+        wm_authority::retire(base);
+    }
 }
 
 /// # Safety

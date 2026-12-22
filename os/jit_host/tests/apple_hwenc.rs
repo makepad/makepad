@@ -19,3 +19,5 @@ pub fn register_host_symbol(name: &str, address: usize) -> bool {
 pub mod apple_video_bridge;
 #[path = "../src/hwenc_bridge.rs"]
 pub mod hwenc_bridge;
+#[path = "../src/wm_authority.rs"]
+pub mod wm_authority;

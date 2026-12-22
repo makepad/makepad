@@ -55,6 +55,10 @@ global_asm!(
     // x1 says which: set, the core stays.
     .macro MKP_DROP_TO_EL1 boot=0
         mrs x0, CurrentEL
+        .if {board_apple} && \boot
+        // Keep the incoming level across the register setup and MMU switch.
+        ubfx x23, x0, #2, #2
+        .endif
         cmp x0, #(2 << 2)
         b.ne 99f
         // RW=1 (AArch64 EL1), preserve APK/API if set, clear TGE and EL2/S2 traps.
@@ -70,6 +74,9 @@ global_asm!(
         isb
         mrs x1, hcr_el2
         .if {board_apple}
+        // Match the secondary reset path before the first guest switch.
+        mrs x2, mpidr_el1
+        msr vmpidr_el2, x2
         // TGE without VHE would leave the EL1 names on EL1's registers: drop after all.
         tbz x1, #27, 90f
         tbnz x1, #34, 90f
@@ -425,6 +432,9 @@ mkp_boot_high:
     isb
     mov x0, x19
     mov x1, x20
+    .if {board_apple}
+    mov x2, x23
+    .endif
     .if {board_virt}
     b arm64_virt_boot
     .else
@@ -503,9 +513,9 @@ pub fn kernel_link_base() -> u64 {
     core::ptr::addr_of!(_head) as u64
 }
 
-extern "C" fn arm64_main(dtb_pa: u64, kernel_pa: u64) -> ! {
+extern "C" fn arm64_main(dtb_pa: u64, kernel_pa: u64, #[cfg(feature = "board-apple")] entry_el: u64) -> ! {
     #[cfg(feature = "board-apple")]
-    { super::apple_boot::boot(dtb_pa, kernel_pa) }
+    { super::apple_boot::boot(dtb_pa, kernel_pa, entry_el) }
     #[cfg(all(feature = "board-rpi5", not(any(feature = "board-apple", feature = "board-rk3399"))))]
     { super::board::rpi5::boot(dtb_pa, kernel_pa) }
     #[cfg(all(feature = "board-rk3399", not(feature = "board-apple")))]

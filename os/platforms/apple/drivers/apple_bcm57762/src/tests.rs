@@ -112,6 +112,7 @@ struct Chip {
     ret: Cell<u16>,
     tag: Cell<u8>,
     flushed_irq: Cell<u32>,
+    irq_reads: Cell<usize>,
     loopback: Cell<bool>,
     bad_next: Cell<bool>,
 }
@@ -140,6 +141,7 @@ fn rig() -> (Chip, Dma, Ticks) {
         ret: Cell::new(0),
         tag: Cell::new(0),
         flushed_irq: Cell::new(0),
+        irq_reads: Cell::new(0),
         loopback: Cell::new(true),
         bad_next: Cell::new(false),
     };
@@ -260,6 +262,7 @@ impl Mmio for Chip {
         }
         if off == 0x204 {
             self.flushed_irq.set(value);
+            self.irq_reads.set(self.irq_reads.get() + 1);
         }
         value
     }
@@ -303,7 +306,12 @@ impl Mmio for Chip {
                 }
             }
             0x7008 => panic!("attempted to write nonvolatile data"),
-            0x304 => self.transfer(v as u16),
+            0x304 if self.loopback.get() => {
+                assert!(v < RING_LEN as u32);
+                while self.tx.get() != v as u16 {
+                    self.transfer(v as u16);
+                }
+            }
             _ => {}
         }
     }
@@ -448,6 +456,27 @@ fn phy_autoneg_and_mac_mode_gmii_mii_sync() {
 }
 
 #[test]
+fn link_sampling_services_frames_while_mdio_is_busy() {
+    let (chip, mut dma, clock) = rig();
+    let mut nic = Bcm57762::start(&chip, &mut dma, &clock, Some(FACTORY)).unwrap();
+    chip.mdio_transfer_ns.set(2_000_000);
+    chip.phy.borrow_mut()[1] = 4;
+    chip.phy.borrow_mut()[0x19] = 7 << 8;
+    for step in 0..3 {
+        let start = clock.now_ns();
+        assert_eq!(nic.service_link(&clock, step == 0), NetLink::default());
+        let mut frame = [0; 64];
+        assert!(nic.send(&[step; 64]));
+        assert_eq!(nic.recv(&mut frame), Some(64));
+        assert_eq!(frame, [step; 64]);
+        assert_eq!(start, clock.now_ns(), "no wait for the pending MDIO transaction");
+        clock.wait(2_000_000);
+    }
+    assert_eq!(nic.service_link(&clock, false), NetLink { up: true, speed_mbps: 1000, full_duplex: true });
+    assert_eq!(chip.r32(MAC_MODE) & MAC_PORT_MASK, MAC_PORT_GMII);
+}
+
+#[test]
 fn warm_restart_waits_for_mdio_then_transfers_a_frame() {
     let (chip, mut dma, clock) = rig();
     let mut nic = Bcm57762::start(&chip, &mut dma, &clock, Some(FACTORY)).unwrap();
@@ -548,6 +577,73 @@ fn mock_mmio_loopback_arp_icmp_and_ring_wrap() {
         assert!(nic.send(&[0x11]));
     }
     assert!(!nic.tx_idle() && !nic.send(&[0x22]), "never overwrite an outstanding TX descriptor");
+}
+
+#[test]
+fn burst_posts_one_tx_and_one_rx_mailbox_pair_and_ack() {
+    let (chip, mut dma, clock) = rig();
+    let mut nic = Bcm57762::start(&chip, &mut dma, &clock, Some(FACTORY)).unwrap();
+    let mut frame = [0; 64];
+    chip.writes.borrow_mut().clear();
+    {
+        let mut batch = nic.batch();
+        for seq in 0..64 {
+            assert!(batch.send(&[seq; 64]));
+        }
+        assert!(chip.writes.borrow().is_empty());
+    }
+    assert_eq!(chip.writes.borrow().as_slice(), &[(MAILBOX_SNDHOST_PROD_IDX_0, 64)]);
+    chip.writes.borrow_mut().clear();
+    let reads = chip.irq_reads.get();
+    {
+        let mut batch = nic.batch();
+        for seq in 0..64 {
+            assert_eq!(batch.recv(&mut frame), Some(64));
+            assert_eq!(frame, [seq; 64]);
+        }
+        assert!(chip.writes.borrow().is_empty());
+    }
+    assert_eq!(chip.writes.borrow().as_slice(), &[
+        (MAILBOX_RCV_STD_PROD_IDX, 63),
+        (MAILBOX_RCVRET_CON_IDX_0, 64),
+        (MAILBOX_INTERRUPT_0, 64 << 24),
+    ]);
+    assert_eq!(chip.irq_reads.get(), reads + 1);
+    chip.writes.borrow_mut().clear();
+    assert_eq!(nic.recv(&mut frame), None);
+    assert!(chip.writes.borrow().is_empty(), "idle poll must not ring any mailbox");
+}
+
+#[test]
+fn partial_burst_keeps_wrapped_tag_pending_and_idle_flushes_tx() {
+    let (chip, mut dma, clock) = rig();
+    let mut nic = Bcm57762::start(&chip, &mut dma, &clock, Some(FACTORY)).unwrap();
+    nic.set_interrupts(true);
+    assert_eq!(chip.r32(MISC_HOST_CTRL), HOST_CTRL);
+    nic.set_interrupts(false);
+    assert_eq!(chip.r32(MISC_HOST_CTRL), HOST_CTRL | MASK_PCI_INT);
+    {
+        let mut batch = nic.batch();
+        for seq in 0..=u8::MAX {
+            assert!(batch.send(&[seq; 64]));
+        }
+        assert!(batch.tx_idle());
+        assert_eq!(chip.tx.get(), 256);
+    }
+    chip.writes.borrow_mut().clear();
+    let mut frame = [0; 64];
+    for burst in 0..4 {
+        {
+            let mut batch = nic.batch();
+            for offset in 0..64 {
+                assert_eq!(batch.recv(&mut frame), Some(64));
+                assert_eq!(frame, [burst * 64 + offset; 64]);
+            }
+        }
+        let writes = chip.writes.borrow();
+        assert_eq!(writes.iter().filter(|w| w.0 == MAILBOX_INTERRUPT_0).count(), usize::from(burst == 3));
+    }
+    assert_eq!(chip.writes.borrow().last(), Some(&(MAILBOX_INTERRUPT_0, 0)));
 }
 
 #[test]

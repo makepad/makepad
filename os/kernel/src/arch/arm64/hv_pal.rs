@@ -9,7 +9,9 @@
 //! `VcpuRunState::request_irq_window` (`VCPU_ARM64_VIRQ`, `VCPU_ARM64_VTIMER_MASKED`).
 //! Exits are `Hvc`/`Smc` (SMCCC calls such as PSCI), `SysRegTrap` (the GICv3 CPU interface and
 //! any other trapped register), MMIO, `Hlt` for `WFI` and `VtimerActivated`. The ID registers
-//! are answered here, with the features the world switch does not carry hidden.
+//! are answered here, with the features the world switch does not carry hidden. Whether the
+//! CPU traps the GICv3 CPU interface at all is measured by a guest of its own ([`IccProbe`]):
+//! where it does not, `ID_AA64PFR0_EL1.GIC` reads 0 and the VMM offers a GICv2.
 //!
 //! Snapshots: `freeze` turns a quiescent VM into a template under the same handle, and each
 //! `clone_vm` maps the template's RAM read-only in 16 KiB pages. The first write to a page,
@@ -173,13 +175,17 @@ const fn fields(shifts: &[u32]) -> u64 {
     mask
 }
 
+const PFR0: u16 = sysreg_key(3, 0, 0, 4, 0);
+/// `ID_AA64PFR0_EL1.GIC`: the system register interface of a GICv3.
+const PFR0_GIC_SHIFT: u32 = 24;
+
 /// The ID registers a guest reads from the host, each as `(key, the fields it keeps, the
 /// fields it sets)`. Every other register in the ID space reads as zero: AArch32, SVE, SME,
 /// the FP8 and debug feature extensions and newer memory-model extensions are hidden.
 pub const GUEST_ID_REGS: [(u16, u64, u64); 9] = [
     // ID_AA64PFR0_EL1: EL0, EL1, FP, AdvSIMD, DIT, CSV2, CSV3. No EL2, EL3, RAS, SVE, MPAM,
-    // AMU or RME; GIC 1, the VMM's GICv3 system register interface.
-    (sysreg_key(3, 0, 0, 4, 0), fields(&[0, 4, 16, 20, 48, 56, 60]), 1 << 24),
+    // AMU or RME. GIC is [`guest_id_reg`]'s.
+    (PFR0, fields(&[0, 4, 16, 20, 48, 56, 60]), 0),
     // ID_AA64PFR1_EL1: BT and SSBS. No MTE, SME, NMI or GCS.
     (sysreg_key(3, 0, 0, 4, 1), fields(&[0, 4]), 0),
     // ID_AA64DFR0_EL1: the debug architecture and its breakpoints (`MDCR_EL2` traps their
@@ -199,9 +205,95 @@ pub const GUEST_ID_REGS: [(u16, u64, u64); 9] = [
     (sysreg_key(3, 0, 0, 7, 2), !fields(&[24, 40, 56]), 0),
 ];
 
-/// What the guest reads from the ID register `key`.
-fn guest_id_reg(port: impl El2Port, key: u16) -> u64 {
-    GUEST_ID_REGS.iter().find(|r| r.0 == key).map_or(0, |&(key, keep, set)| port.id_reg(key) & keep | set)
+/// What the guest reads from the ID register `key`. Linux uses `ICC_*_EL1` wherever PFR0 has a
+/// GIC, whatever its device tree says, so the field is set only when those accesses trap.
+fn guest_id_reg(port: impl El2Port, icc_trap: bool, key: u16) -> u64 {
+    let gic = if key == PFR0 && icc_trap { 1 << PFR0_GIC_SHIFT } else { 0 };
+    GUEST_ID_REGS.iter().find(|r| r.0 == key).map_or(0, |&(key, keep, set)| port.id_reg(key) & keep | set | gic)
+}
+
+/// The GICv3 CPU interface as Linux uses it, each `(ICC_*_EL1, read)`: SRE, CTLR, BPR1, PMR,
+/// IGRPEN1, IAR1, EOIR1, SGI1R and PMR back. The writes are zero (EOIR1's is 1023, no
+/// interrupt), so they change nothing on a CPU that carries them out.
+const ICC_ACCESSES: [(u16, bool); 9] = [
+    (sysreg_key(3, 0, 12, 12, 5), true),
+    (sysreg_key(3, 0, 12, 12, 4), true),
+    (sysreg_key(3, 0, 12, 12, 3), false),
+    (sysreg_key(3, 0, 4, 6, 0), false),
+    (sysreg_key(3, 0, 12, 12, 7), false),
+    (sysreg_key(3, 0, 12, 12, 0), true),
+    (ICC_EOIR1, false),
+    (sysreg_key(3, 0, 12, 11, 5), false),
+    (sysreg_key(3, 0, 4, 6, 0), true),
+];
+const ICC_EOIR1: u16 = sysreg_key(3, 0, 12, 12, 1);
+const ICC_ALL: u16 = (1 << ICC_ACCESSES.len()) - 1;
+
+/// Where the probe guest's page is, and its EL1 vectors in it.
+const PROBE_GPA: u64 = 0x4000_0000;
+const PROBE_VECTORS: usize = 0x800;
+/// Its `HVC` immediates: all accesses done, or an exception it did not expect.
+const PROBE_DONE: u32 = 0;
+const PROBE_LOST: u32 = 1;
+
+const fn mrs(rt: u32, key: u16) -> u32 { 0xd520_0000 | (key as u32) << 5 | rt }
+const fn msr(key: u16, rt: u32) -> u32 { 0xd500_0000 | (key as u32) << 5 | rt }
+const fn hvc(imm: u32) -> u32 { 0xd400_0002 | imm << 5 }
+
+/// The probe guest: X3 is the access's bit, X1 collects the bits that were undefined at EL1 and
+/// X2 the last such `ESR_EL1`. X0 is 1023. Its vectors for a synchronous exception at EL1h step
+/// over the access; every other one gives up.
+fn icc_probe_code() -> Vec<u32> {
+    const ESR_EL1: u16 = sysreg_key(3, 0, 5, 2, 0);
+    const ELR_EL1: u16 = sysreg_key(3, 0, 4, 0, 1);
+    const HANG: u32 = 0x1400_0000; // B .
+    const ERET: u32 = 0xd69f_03e0;
+    let mut code = alloc::vec![HANG; (PROBE_VECTORS + 0x800) / 4];
+    for (i, (key, read)) in ICC_ACCESSES.into_iter().enumerate() {
+        code[2 * i] = 0xd280_0003 | 1 << i << 5; // MOVZ X3, #(1 << i)
+        code[2 * i + 1] = if read { mrs(5, key) } else { msr(key, if key == ICC_EOIR1 { 0 } else { 31 }) };
+    }
+    code[2 * ICC_ACCESSES.len()] = hvc(PROBE_DONE);
+    for vector in code[PROBE_VECTORS / 4..].chunks_exact_mut(0x80 / 4) {
+        vector[0] = hvc(PROBE_LOST);
+    }
+    code[(PROBE_VECTORS + 0x200) / 4..][..6].copy_from_slice(&[
+        mrs(2, ESR_EL1),
+        0xaa03_0021, // ORR X1, X1, X3
+        mrs(4, ELR_EL1),
+        0x9100_1084, // ADD X4, X4, #4
+        msr(ELR_EL1, 4),
+        ERET,
+    ]);
+    code
+}
+
+/// What each of [`ICC_ACCESSES`] did in a guest on this CPU: trapped to EL2, was undefined at
+/// EL1, or neither (the CPU carried it out). The masks have one bit per access.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IccProbe {
+    /// The host's `ID_AA64PFR0_EL1.GIC`.
+    pub pfr0_gic: u8,
+    pub trapped: u16,
+    pub undef: u16,
+    /// `ESR_EL1` of the last undefined access.
+    pub esr: u64,
+    /// The guest got through all of them.
+    pub done: bool,
+}
+
+impl IccProbe {
+    /// The VMM can emulate a GICv3: it sees every access.
+    pub fn icc_trap(&self) -> bool {
+        self.done && self.trapped == ICC_ALL && self.undef == 0
+    }
+}
+
+impl core::fmt::Display for IccProbe {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "icc_trap={} pfr0_gic={} trapped={:#x} undef={:#x} esr={:#x} done={} guest_gic=v{}",
+            self.icc_trap(), self.pfr0_gic, self.trapped, self.undef, self.esr, self.done, if self.icc_trap() { 3 } else { 2 })
+    }
 }
 
 /// An `MRS` of the trapped ID register space (`HCR_EL2.TID3`).
@@ -343,7 +435,7 @@ impl Vcpu {
     }
 
     /// Fills `run` for one trap and says what comes next. `ram` is the VM's RAM.
-    fn exit(&mut self, port: impl El2Port, [vector, esr, far, hpfar]: [u64; 4], ram: &[Option<RamRange>], vtimer_masked: bool, run: &mut VcpuRunState) -> Next {
+    fn exit(&mut self, port: impl El2Port, icc_trap: bool, [vector, esr, far, hpfar]: [u64; 4], ram: &[Option<RamRange>], vtimer_masked: bool, run: &mut VcpuRunState) -> Next {
         self.begin_exit(run);
         run.raw_exit_code = if vector == VECTOR_SYNC { esr } else { vector };
         match vector {
@@ -381,7 +473,7 @@ impl Vcpu {
                 if smc { VcpuExitReason::Smc } else { VcpuExitReason::Hvc }
             }
             EsrEl2::SysReg(sys) if is_id_reg(&sys) => {
-                self.set_reg(sys.rt, guest_id_reg(port, sys.reg_key()));
+                self.set_reg(sys.rt, guest_id_reg(port, icc_trap, sys.reg_key()));
                 self.advance();
                 return Next::Guest;
             }
@@ -659,6 +751,7 @@ pub struct Run<P: El2Port> {
     kicked: bool,
     vttbr: u64,
     vtcr: u64,
+    icc_trap: bool,
     /// The VM's RAM, when the guest starts with its MMU or caches off.
     clean: Vec<Arc<Allocation<P>>>,
     ram: [Option<RamRange>; HV_MAX_MEM_SLOTS],
@@ -687,7 +780,7 @@ impl<P: El2Port> Run<P> {
             }
             loop {
                 let trap = self.port.enter(&mut vcpu.regs, &entry);
-                match vcpu.exit(self.port, trap, &self.ram, entry.vtimer_masked, run) {
+                match vcpu.exit(self.port, self.icc_trap, trap, &self.ram, entry.vtimer_masked, run) {
                     Next::Guest => {}
                     Next::Exit(reason) => break reason,
                     Next::Share(ipa) => cow(ipa)?,
@@ -703,21 +796,79 @@ impl<P: El2Port> Run<P> {
 pub struct Hypervisor<P: El2Port> {
     port: Option<P>,
     probed: bool,
+    /// [`IccProbe::icc_trap`] of this CPU.
+    icc_trap: bool,
     last_token: u64,
     vms: [Option<Box<Vm<P>>>; HV_MAX_VMS],
 }
 
 impl<P: El2Port> Hypervisor<P> {
     pub const fn new(port: Option<P>) -> Self {
-        Self { port, probed: false, last_token: 0, vms: [const { None }; HV_MAX_VMS] }
+        Self { port, probed: false, icc_trap: false, last_token: 0, vms: [const { None }; HV_MAX_VMS] }
     }
 
     /// Looks for EL2 once: without a port, the first call asks `P::probe` and later ones keep
-    /// its answer.
-    pub fn probe(&mut self) {
-        if !core::mem::replace(&mut self.probed, true) && self.port.is_none() {
-            self.port = P::probe();
+    /// its answer. The call that finds a port also measures its GICv3 traps, for the log.
+    pub fn probe(&mut self) -> Option<IccProbe> {
+        if core::mem::replace(&mut self.probed, true) || self.port.is_some() {
+            return None;
         }
+        self.port = P::probe();
+        self.available().ok()?;
+        Some(self.probe_icc())
+    }
+
+    /// Runs the probe guest. A guest that cannot run or finish leaves the GICv2, which needs
+    /// nothing from the CPU.
+    fn probe_icc(&mut self) -> IccProbe {
+        let mut found = IccProbe::default();
+        if let Ok(vm_id) = self.create(0) {
+            let _ = self.run_icc_probe(vm_id, &mut found);
+            // No vCPU is out, so the VM goes.
+            let _ = self.destroy(vm_id);
+        }
+        self.icc_trap = found.icc_trap();
+        found
+    }
+
+    fn run_icc_probe(&mut self, vm_id: u32, found: &mut IccProbe) -> Result<(), i32> {
+        let (port, _) = self.available()?;
+        found.pfr0_gic = (port.id_reg(PFR0) >> PFR0_GIC_SHIFT) as u8 & 15;
+        self.map_mem(vm_id, PROBE_GPA, PAGE, VM_MEM_READ | VM_MEM_WRITE | VM_MEM_EXEC)?;
+        for (i, word) in icc_probe_code().into_iter().enumerate() {
+            self.mem_write(vm_id, PROBE_GPA + 4 * i as u64, &word.to_le_bytes())?;
+        }
+        self.create_vcpu(vm_id, 0)?;
+        let mut regs = self.get_regs_arm64(vm_id, 0)?;
+        regs.pc = PROBE_GPA;
+        regs.vbar_el1 = PROBE_GPA + PROBE_VECTORS as u64;
+        regs.x[0] = 1023;
+        self.set_regs_arm64(vm_id, 0, &regs)?;
+        let mut run = VcpuRunState::default();
+        // One exit per access at most, and room for host interrupts in between.
+        for _ in 0..1000 {
+            let mut cpu = self.start_run(vm_id, 0, &mut run)?;
+            let entered = cpu.enter(&mut run, |_| Err(EINVAL));
+            self.finish_run(cpu);
+            entered?;
+            match VcpuExitReason::from_u32(run.exit_reason) {
+                Some(VcpuExitReason::Interrupted) => {}
+                Some(VcpuExitReason::SysRegTrap) => {
+                    let access = (run.gpa_or_port as u16, run.raw_exit_code & 1 != 0);
+                    let i = ICC_ACCESSES.iter().position(|&a| a == access).ok_or(EINVAL)?;
+                    found.trapped |= 1 << i;
+                    run.complete_pending = u8::from(access.1);
+                    run.data = 0;
+                }
+                Some(VcpuExitReason::Hvc) => {
+                    (found.undef, found.esr) = (run.data as u16, run.data_hi);
+                    found.done = run.raw_exit_code as u32 & 0xffff == PROBE_DONE;
+                    return Ok(());
+                }
+                _ => return Err(EINVAL),
+            }
+        }
+        Err(EBUSY)
     }
 
     /// The port and the IPA width it allows, or `ENOSYS`.
@@ -771,7 +922,13 @@ impl<P: El2Port> Hypervisor<P> {
     /// been released. No vCPU state is part of a memory template.
     pub fn freeze(&mut self, vm_id: u32) -> Result<u32, i32> {
         let vm = self.vm(vm_id)?;
-        if !vm.pins.is_empty() || vm.vcpus.iter().any(VcpuSlot::running) { return Err(EBUSY); }
+        // A pending MMIO, system-register or PSCI result lives outside the
+        // register file. The VMM must complete it before saving the registers.
+        if !vm.pins.is_empty() || vm.vcpus.iter().any(|slot| {
+            slot.running() || slot.vcpu.as_ref().is_some_and(|cpu| cpu.pending.is_some())
+        }) {
+            return Err(EBUSY);
+        }
         let template = vm.snapshot(true)?;
         vm.pool.port.flush_vmid(vm_id);
         self.vms[vm_id as usize - 1] = Some(template);
@@ -963,7 +1120,8 @@ impl<P: El2Port> Hypervisor<P> {
     /// Replaces the whole vCPU state; an exit still waiting for its completion is dropped.
     pub fn set_regs_arm64(&mut self, vm_id: u32, vcpu_id: u32, regs: &VcpuRegsArm64) -> Result<(), i32> {
         let vcpu = self.vcpu(vm_id, vcpu_id)?.idle()?;
-        if !guest_pstate(regs.pstate) {
+        // The FDT, PSCI and GIC all route by the affinity of this slot.
+        if !guest_pstate(regs.pstate) || regs.mpidr_el1 != vcpu_mpidr(vcpu_id) {
             return Err(EINVAL);
         }
         vcpu.regs = *regs;
@@ -987,6 +1145,7 @@ impl<P: El2Port> Hypervisor<P> {
     /// Applies a completed access in `run` and takes the vCPU. Give it back with `finish_run`.
     pub fn start_run(&mut self, vm_id: u32, vcpu_id: u32, run: &mut VcpuRunState) -> Result<Run<P>, i32> {
         let (port, bits) = self.available()?;
+        let icc_trap = self.icc_trap;
         let vm = self.vm(vm_id)?;
         let root = vm.tables.root_pa(&vm.pool);
         let vtcr = vtcr_el2_16k(bits, port.pa_bits()).map_err(|_| ENOSYS)?;
@@ -1018,6 +1177,7 @@ impl<P: El2Port> Hypervisor<P> {
             kicked: core::mem::take(&mut slot.kicked),
             vttbr: root | u64::from(vm_id) << 48,
             vtcr,
+            icc_trap,
             clean,
             ram: core::array::from_fn(|i| vm.mem[i].as_ref().map(|s| s.range)),
         })
@@ -1076,6 +1236,49 @@ mod tests {
         events: RefCell<Vec<Event>>,
         small_pa: bool,
         fail_alloc: Cell<bool>,
+        /// Runs the guest's code instead of the scripted traps.
+        silicon: Cell<Option<Silicon>>,
+    }
+
+    /// What a CPU does with a guest's `ICC_*_EL1` access.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Silicon {
+        Traps,
+        Undefined,
+        /// Undefined but for the priority mask, which it carries out.
+        Native,
+    }
+
+    /// The few instructions of the probe guest, on `ram` from [`PROBE_GPA`].
+    fn interpret(ram: &[u8], regs: &mut VcpuRegsArm64, silicon: Silicon) -> [u64; 4] {
+        loop {
+            let at = (regs.pc - PROBE_GPA) as usize;
+            let word = u32::from_le_bytes(ram[at..at + 4].try_into().unwrap());
+            let (rt, key, read) = (word as usize & 31, (word >> 5) as u16, word >> 21 & 1);
+            regs.pc += 4;
+            match word {
+                w if w >> 22 == 0xd500_0000 >> 22 => match (key >> 7 & 15, key >> 3 & 15, key & 7) {
+                    (5, 2, 0) if read == 1 => regs.x[rt] = regs.esr_el1,
+                    (4, 0, 1) if read == 1 => regs.x[rt] = regs.elr_el1,
+                    (4, 0, 1) => regs.elr_el1 = regs.x[rt],
+                    (4, 6, 0) if silicon == Silicon::Native => {}
+                    (crn, crm, op2) if silicon == Silicon::Traps => {
+                        regs.pc -= 4;
+                        return sysreg(read == 1, [3, 0, u64::from(crn), u64::from(crm), u64::from(op2)], rt as u64);
+                    }
+                    _ => {
+                        (regs.elr_el1, regs.esr_el1, regs.spsr_el1) = (regs.pc - 4, 1 << 25, regs.pstate);
+                        regs.pc = regs.vbar_el1 + 0x200;
+                    }
+                },
+                w if w & 0xffe0_001f == 0xd280_0003 => regs.x[3] = u64::from(w >> 5 & 0xffff),
+                0xaa03_0021 => regs.x[1] |= regs.x[3],
+                0x9100_1084 => regs.x[4] += 4,
+                0xd69f_03e0 => regs.pc = regs.elr_el1,
+                w if w & 0xffe0_001f == 0xd400_0002 => return sync(0x16, u64::from(w >> 5 & 0xffff)),
+                w => panic!("{w:#x} at {at:#x}"),
+            }
+        }
     }
 
     impl El2Port for &Mock {
@@ -1123,9 +1326,14 @@ mod tests {
         }
         /// Every field of every ID register reads as 0xf.
         fn id_reg(self, _: u16) -> u64 { u64::MAX }
-        fn enter(self, _: &mut VcpuRegsArm64, entry: &Entry) -> [u64; 4] {
+        fn enter(self, regs: &mut VcpuRegsArm64, entry: &Entry) -> [u64; 4] {
             self.entries.set(self.entries.get() + 1);
             self.last_entry.set(Some(*entry));
+            if let Some(silicon) = self.silicon.get() {
+                // Every other entry meets a host interrupt first.
+                if self.entries.get() % 2 == 1 { return [VECTOR_IRQ, 0, 0, 0]; }
+                return interpret(self.ram.borrow().values().next().unwrap(), regs, silicon);
+            }
             self.traps.borrow_mut().pop_front().expect("a scripted trap")
         }
         fn kick(self, _: u32, _: u32) { self.kicks.set(self.kicks.get() + 1); }
@@ -1204,6 +1412,93 @@ mod tests {
         assert_eq!(hv.clone_vm(1), Err(ENOENT));
         assert_eq!(hv.create(0), Ok(1));
         hv.destroy(clone).unwrap();
+    }
+
+    #[test]
+    fn pending_secondary_exit_must_finish_before_a_register_snapshot() {
+        let mock = Mock::default();
+        let mut hv = booted(&mock);
+        hv.create_vcpu(1, 17).unwrap();
+        let mut run = VcpuRunState::default();
+        mock.traps.borrow_mut().push_back(abort(false, 2, 7, 0, 7));
+        let mut cpu = hv.start_run(1, 17, &mut run).unwrap();
+        cpu.enter(&mut run, |_| panic!("unexpected CoW")).unwrap();
+        hv.finish_run(cpu);
+        assert_eq!(run.exit_reason, VcpuExitReason::MmioRead as u32);
+        assert_eq!(hv.freeze(1), Err(EBUSY));
+        // A kick drains this load without executing a second guest instruction.
+        hv.kick(1, 17).unwrap();
+        run.complete_pending = 1;
+        run.data = 0x1234_5678;
+        let mut cpu = hv.start_run(1, 17, &mut run).unwrap();
+        cpu.enter(&mut run, |_| panic!("unexpected CoW")).unwrap();
+        hv.finish_run(cpu);
+        assert_eq!((run.complete_pending, run.exit_reason, mock.entries.get()), (0, VcpuExitReason::Interrupted as u32, 1));
+        let saved = hv.get_regs_arm64(1, 17).unwrap();
+        assert_eq!((saved.pc, saved.x[7]), (4, 0x1234_5678));
+        assert_eq!(hv.get_regs_arm64(1, 0).unwrap().x[7], 0);
+        hv.freeze(1).unwrap();
+        hv.template_drop(1).unwrap();
+    }
+
+    #[test]
+    fn smp_clones_preserve_timer_and_simd_state_and_share_one_private_leaf_per_vm() {
+        let mock = Mock::default();
+        let mut hv = booted(&mock);
+        hv.create_vcpu(1, 17).unwrap();
+        let base = 0x900_0000;
+        hv.map_mem(1, base, 2 * PAGE, RWX).unwrap();
+        hv.mem_write(1, base + 4, b"old").unwrap();
+        let ids = [0, 17];
+        let saved = ids.map(|id| {
+            let mut r = hv.get_regs_arm64(1, id).unwrap();
+            r.sctlr_el1 |= SCTLR_MMU_AND_CACHES;
+            r.pc = base + PAGE + 4 * u64::from(id);
+            r.x[30] = r.pc + 4;
+            r.cntkctl_el1 = 2;
+            r.cntv_ctl_el0 = if id == 0 { 1 } else { CNTV_FIRING };
+            r.cntv_cval_el0 = 0x1234_0000 + u64::from(id);
+            r.q[31] = [r.x[30], r.cntv_cval_el0];
+            r.fpcr = 0x0300_0000;
+            r.fpsr = 8;
+            hv.set_regs_arm64(1, id, &r).unwrap();
+            hv.get_regs_arm64(1, id).unwrap()
+        });
+        hv.freeze(1).unwrap();
+        let a = hv.clone_vm(1).unwrap();
+        let b = hv.clone_vm(1).unwrap();
+        for vm in [a, b] {
+            for (i, id) in ids.into_iter().enumerate() {
+                hv.create_vcpu(vm, id).unwrap();
+                assert_eq!(hv.set_regs_arm64(vm, id, &saved[1 - i]), Err(EINVAL));
+                hv.set_regs_arm64(vm, id, &saved[i]).unwrap();
+                assert_eq!(hv.get_regs_arm64(vm, id), Ok(saved[i]));
+            }
+        }
+        // Both vCPUs entered with the read-only leaf. Resolving their two
+        // write faults must not lose the first writer's bytes.
+        let mut run = VcpuRunState::default();
+        let mut first = hv.start_run(a, 0, &mut run).unwrap();
+        let mut second = hv.start_run(a, 17, &mut run).unwrap();
+        let fault = abort(true, 2, 0, 0, 0xf);
+        mock.traps.borrow_mut().extend([fault, [VECTOR_IRQ, 0, 0, 0], fault, [VECTOR_FIQ, 0, 0, 0]]);
+        first.enter(&mut run, |ipa| hv.cow(a, ipa)).unwrap();
+        assert_eq!(run.exit_reason, VcpuExitReason::Interrupted as u32);
+        hv.mem_write(a, base + 4, b"new").unwrap();
+        second.enter(&mut run, |ipa| hv.cow(a, ipa)).unwrap();
+        assert_eq!((run.exit_reason, run.data_hi), (VcpuExitReason::VtimerActivated as u32, saved[1].cntv_cval_el0));
+        hv.finish_run(second);
+        hv.finish_run(first);
+        assert_eq!(mock.ram.borrow().len(), 2);
+        let mut buf = [0; 3];
+        for (vm, data) in [(a, b"new"), (b, b"old"), (1, b"old")] {
+            hv.mem_read(vm, base + 4, &mut buf).unwrap();
+            assert_eq!(&buf, data);
+        }
+        hv.template_drop(1).unwrap();
+        hv.destroy(a).unwrap();
+        hv.destroy(b).unwrap();
+        assert!(mock.ram.borrow().is_empty());
     }
 
     #[test]
@@ -1648,7 +1943,7 @@ mod tests {
         let (reason, after) = go(&mut hv, &mut run, [VECTOR_IRQ, 0, 0, 0]);
         assert_eq!((reason, mock.entries.get() - entries, after.rip), (VcpuExitReason::Interrupted as u32, 3, pc + 28));
         let full = hv.get_regs_arm64(1, 0).unwrap();
-        assert_eq!((full.x[6], full.x[7]), (0xff0f_0000_01ff_00ff, 0xff));
+        assert_eq!((full.x[6], full.x[7]), (0xff0f_0000_00ff_00ff, 0xff));
     }
 
     #[test]
@@ -1674,11 +1969,43 @@ mod tests {
     }
 
     #[test]
+    fn the_icc_probe_tells_a_trap_from_an_undefined_instruction() {
+        let undef = 1 << 25;
+        let pmr = 1 << 3 | 1 << 8;
+        for (silicon, trapped, undefined, esr) in [
+            (Silicon::Traps, ICC_ALL, 0, 0),
+            (Silicon::Undefined, 0, ICC_ALL, undef),
+            (Silicon::Native, 0, ICC_ALL & !pmr, undef),
+        ] {
+            let mock = Mock::default();
+            mock.silicon.set(Some(silicon));
+            let mut hv = Hypervisor::new(Some(&mock));
+            let found = hv.probe_icc();
+            assert_eq!(found, IccProbe { pfr0_gic: 15, trapped, undef: undefined, esr, done: true });
+            assert_eq!((found.icc_trap(), hv.icc_trap), (silicon == Silicon::Traps, silicon == Silicon::Traps));
+            // The probe leaves no VM, RAM or translation behind.
+            assert!(mock.ram.borrow().is_empty() && hv.vms.iter().all(Option::is_none));
+            assert_eq!(mock.flushed.get(), 1);
+        }
+        let all = IccProbe { trapped: ICC_ALL, done: true, ..IccProbe::default() };
+        assert_eq!(alloc::format!("{all}"), "icc_trap=true pfr0_gic=0 trapped=0x1ff undef=0x0 esr=0x0 done=true guest_gic=v3");
+        // A guest that never runs undisturbed, stops elsewhere or has no RAM: the GICv2.
+        let mock = Mock::default();
+        mock.traps.borrow_mut().extend([[VECTOR_IRQ, 0, 0, 0]; 1000]);
+        assert_eq!(Hypervisor::new(Some(&mock)).probe_icc(), IccProbe { pfr0_gic: 15, ..IccProbe::default() });
+        mock.traps.borrow_mut().push_back(sync(0x16, u64::from(PROBE_LOST)));
+        assert!(!Hypervisor::new(Some(&mock)).probe_icc().done);
+        mock.fail_alloc.set(true);
+        assert!(!Hypervisor::new(Some(&mock)).probe_icc().icc_trap());
+    }
+
+    #[test]
     fn id_registers_hide_what_the_world_switch_does_not_carry() {
         let mock = Mock::default();
-        let id = |op1, crm, op2| guest_id_reg(&mock, sysreg_key(3, op1, 0, crm, op2));
-        // PFR0: EL0, EL1, FP, AdvSIMD, DIT, CSV2 and CSV3 kept, GIC 1, the rest gone.
+        let id = |op1, crm, op2| guest_id_reg(&mock, true, sysreg_key(3, op1, 0, crm, op2));
+        // PFR0: EL0, EL1, FP, AdvSIMD, DIT, CSV2 and CSV3 kept, GIC 1 if ICC_* traps, the rest gone.
         assert_eq!(id(0, 4, 0), 0xff0f_0000_01ff_00ff);
+        assert_eq!(guest_id_reg(&mock, false, PFR0), 0xff0f_0000_00ff_00ff);
         assert_eq!(id(0, 4, 1), 0xff);
         assert_eq!(id(0, 5, 0), 0x0000_00f0_f0f0_f00f);
         assert_eq!(id(0, 6, 0), u64::MAX);

@@ -17,6 +17,8 @@ pub enum DescriptorType {
     StorageBufferDynamic,
     UniformBufferDynamic,
     CombinedImageSampler,
+    SampledImage,
+    Sampler,
 }
 
 impl DescriptorType {
@@ -28,7 +30,7 @@ impl DescriptorType {
         match self {
             Self::StorageBuffer | Self::StorageBufferDynamic => Ok(BufferUsage::STORAGE),
             Self::UniformBuffer | Self::UniformBufferDynamic => Ok(BufferUsage::UNIFORM),
-            Self::CombinedImageSampler => Err(GpuError::Unsupported),
+            Self::CombinedImageSampler | Self::SampledImage | Self::Sampler => Err(GpuError::Unsupported),
         }
     }
 }
@@ -195,9 +197,17 @@ pub(super) struct UniformSlot {
     pub copies: Vec<ParamCopy>,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum DrawSampler {
+    Combined,
+    Separate { set: usize, index: usize },
+    SizeOnly,
+}
+
 pub(super) struct TextureSlot {
     pub set: usize,
     pub index: usize,
+    pub sampler: DrawSampler,
     pub handle_cbuf_off: u32,
     pub size_cbuf_off: Option<u32>,
 }
@@ -244,27 +254,27 @@ impl DrawBindPlan {
         };
         let mut uniforms = vec![None; link.ir.globals.len()];
         for u in &info.uniforms { uniforms[u.global as usize] = Some(u); }
-        // A combined descriptor reflects as two globals sharing the original
-        // set and binding. Both global IDs and sampler slots change at link.
+        // SPIR-V keeps original descriptor numbers, but linking remaps both
+        // global IDs and sampler slots. An OpSampledImage can combine inputs
+        // from different sets, independently in the two shader stages.
         let mut images = HashMap::new();
-        let mut samplers = HashSet::new();
+        let mut samplers = HashMap::new();
         for (module, globals) in [(vs, &link.vs_globals), (fs, &link.fs_globals)] {
             let mut take = |g: u32| uniforms[globals[g as usize] as usize].take();
             for resource in &module.reflection.resources {
-                if resource.combined {
-                    let id = globals[resource.global as usize];
-                    let global = &link.ir.globals[id as usize];
-                    let key = (resource.set as usize, resource.binding);
-                    match global.kind {
-                        IrGlobalKind::Io(IrIo::Texture(TextureType::Texture2d)) if !resource.integer_texels => {
-                            images.insert(id, key);
-                        }
-                        IrGlobalKind::Sampler(slot) if matches!(link.ir.get(global.ty), IrTy::Sampler(false)) => {
-                            samplers.insert((key, slot));
-                        }
-                        _ => {}
+                let id = globals[resource.global as usize];
+                let global = &link.ir.globals[id as usize];
+                let key = (resource.set as usize, resource.binding, resource.combined);
+                match global.kind {
+                    IrGlobalKind::Io(IrIo::Texture(TextureType::Texture2d)) if !resource.integer_texels => {
+                        images.insert(id, key);
+                        continue
                     }
-                    continue
+                    IrGlobalKind::Sampler(slot) if matches!(link.ir.get(global.ty), IrTy::Sampler(false)) => {
+                        if samplers.insert(slot, key).is_some() { return Err(GpuError::Unsupported) }
+                        continue
+                    }
+                    _ => {}
                 }
                 let Some(u) = take(resource.global) else { continue };
                 let global = &module.ir.globals[resource.global as usize];
@@ -296,13 +306,26 @@ impl DrawBindPlan {
         }
         if uniforms.iter().any(Option::is_some) { return Err(GpuError::Unsupported) }
         for texture in &info.textures {
-            let &(set, binding) = images.get(&texture.global).ok_or(GpuError::Unsupported)?;
+            let &(set, binding, combined) = images.get(&texture.global).ok_or(GpuError::Unsupported)?;
             let (index, ty) = pipeline.binding(sets, set, binding)?;
-            if ty != DescriptorType::CombinedImageSampler
-                || texture.sampler.is_some_and(|s| !samplers.contains(&((set, binding), s))) {
-                return Err(GpuError::Unsupported)
-            }
-            plan.textures.push(TextureSlot { set, index, handle_cbuf_off: texture.offset, size_cbuf_off: None });
+            let sampler = match (combined, ty, texture.sampler) {
+                (true, DescriptorType::CombinedImageSampler, slot) => {
+                    if slot.is_some_and(|s| samplers.get(&s) != Some(&(set, binding, true))) {
+                        return Err(GpuError::Unsupported)
+                    }
+                    DrawSampler::Combined
+                }
+                (false, DescriptorType::SampledImage, Some(slot)) => {
+                    let &(set, binding, false) = samplers.get(&slot).ok_or(GpuError::Unsupported)?
+                        else { return Err(GpuError::Unsupported) };
+                    let (index, ty) = pipeline.binding(sets, set, binding)?;
+                    if ty != DescriptorType::Sampler { return Err(GpuError::Unsupported) }
+                    DrawSampler::Separate { set, index }
+                }
+                (false, DescriptorType::SampledImage, None) => DrawSampler::SizeOnly,
+                _ => return Err(GpuError::Unsupported),
+            };
+            plan.textures.push(TextureSlot { set, index, sampler, handle_cbuf_off: texture.offset, size_cbuf_off: None });
         }
         for &(index, offset) in &info.tex_sizes {
             let slot = plan.textures.get_mut(index as usize).ok_or(GpuError::OutOfBounds)?;

@@ -152,14 +152,15 @@ pub const BLUR_DIM: f32 = 0.55;
 pub const SIGMA: f32 = 4.0;
 
 const FADE_IN: f32 = 0.5;
-const LIFT: f32 = 1.1;
+/// the crossfade from readiness to the live app (s): it starts on readiness's own frame
+const LIFT: f32 = 0.24;
 pub fn smooth(e0: f32, e1: f32, x: f32) -> f32 {
     let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
 }
 
-/// The first present fades in as a dim blur. Readiness starts the lift
-/// from that blurred image to the live app while the field recedes.
+/// The first present fades in as a dim blur. Readiness starts the lift at once: the live app
+/// crossfades in over the field as the field recedes, with no hold on the blur.
 #[derive(Clone, Copy, Debug)]
 pub struct Reveal {
     pub sharp: f32,
@@ -174,11 +175,8 @@ impl Reveal {
 
     pub fn at(since_ready: f32, reduce_motion: bool) -> Self {
         let lift = if reduce_motion { LIFT * 0.5 } else { LIFT };
-        Self {
-            sharp: smooth(0.3 * lift, lift, since_ready),
-            galaxy: 1.0 - smooth(0.25 * lift, 0.9 * lift, since_ready),
-            done: since_ready >= lift,
-        }
+        let sharp = smooth(0.0, lift, since_ready);
+        Self { sharp, galaxy: 1.0 - sharp, done: since_ready >= lift }
     }
 }
 
@@ -215,10 +213,13 @@ mod tests {
         let start = Reveal::at(0.0, false);
         assert_eq!((Reveal::backdrop(0.0), start.galaxy, start.sharp), (1.0, 1.0, 0.0));
         assert_eq!(Reveal::backdrop(0.5), 0.0);
-        let half = Reveal::at(0.55, false);
-        assert!(half.sharp > 0.0 && half.galaxy > 0.0 && !half.done);
-        assert!(Reveal::at(0.55, true).done);
-        let end = Reveal::at(1.1, false);
+        // the live app starts in on the frame after readiness: no dead time on the blur
+        let next = Reveal::at(1.0 / 60.0, false);
+        assert!(next.sharp > 0.0 && next.galaxy < 1.0 && !next.done);
+        let half = Reveal::at(0.12, false);
+        assert!((half.sharp - 0.5).abs() < 1e-4 && (half.galaxy - 0.5).abs() < 1e-4 && !half.done);
+        assert!(Reveal::at(0.12, true).done);
+        let end = Reveal::at(LIFT, false);
         assert_eq!((end.sharp, end.galaxy, end.done), (1.0, 0.0, true));
     }
 

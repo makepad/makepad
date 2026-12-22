@@ -24,11 +24,8 @@ pub const CMDLINE_MAX: usize = 4095;
 pub const EBDA_START: u64 = 0x9_FC00;
 pub const ACPI_RSDP_GPA: u64 = 0xE_0000;
 pub const HIMEM_START: u64 = 0x10_0000;
-/// Where a `bzImage` payload goes unless it prefers higher.
-pub const KERNEL_DEFAULT_LOAD: u64 = 0x100_0000;
-/// Low RAM ends at most here: the PCI hole starts.
-pub const LOW_RAM_END_MAX: u64 = 0xB000_0000;
-pub const ECAM_BASE: u64 = 0xB000_0000;
+pub use makepad_os_core::linux_x86::{KERNEL_DEFAULT_LOAD, LOW_RAM_END_MAX};
+pub const ECAM_BASE: u64 = LOW_RAM_END_MAX;
 pub const ECAM_SIZE: u64 = 0x1000_0000;
 pub const VIRTIO_MMIO_BASE: u64 = 0xD000_0000;
 pub const VIRTIO_MMIO_STRIDE: u64 = 0x1000;

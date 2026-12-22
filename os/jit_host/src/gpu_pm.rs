@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 #[repr(u8)]
 pub enum Phase {
     D0Active, D0Idle, Quiescing, D3Hot, D3Cold, Waking, Faulted,
+    /// Firmware state. No host register or power writes have occurred.
+    Unopened,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,7 +24,11 @@ pub enum Demand {
 /// Worker-owned driver. A false quiesce vetoes suspend without losing the device.
 /// True transfers exclusive ownership and guarantees all engines and mappings retired.
 pub trait PowerDriver: Send + 'static {
+    fn can_suspend(&self) -> bool { true }
     fn quiesce(&mut self) -> bool;
+    /// False parks the worker. The current owner must unpark it when
+    /// the device becomes available or permanently unavailable.
+    fn poll_wake(&mut self) -> Result<bool, String> { Ok(true) }
     fn set_power_state(&mut self, state: u8) -> Result<(), String>;
     fn restore(&mut self) -> Result<(), String>;
     /// Only boards with a separately controllable rail may enter D3cold.
@@ -71,6 +77,7 @@ impl Shared {
             3 => Phase::D3Hot,
             4 => Phase::D3Cold,
             5 => Phase::Waking,
+            7 => Phase::Unopened,
             _ => Phase::Faulted,
         }
     }
@@ -100,7 +107,18 @@ pub struct GpuRuntimePm {
 
 impl GpuRuntimePm {
     pub fn start(driver: impl PowerDriver, on_battery: bool) -> Result<Self, String> {
+        Self::start_at(driver, on_battery, Phase::D0Active)
+    }
+
+    /// The first demand opens the adapter on the PM worker, without a
+    /// preceding D3 transition or a synchronous open on the UI thread.
+    pub fn start_deferred(driver: impl PowerDriver, on_battery: bool) -> Result<Self, String> {
+        Self::start_at(driver, on_battery, Phase::Unopened)
+    }
+
+    fn start_at(driver: impl PowerDriver, on_battery: bool, phase: Phase) -> Result<Self, String> {
         let shared = Arc::new(Shared::new(on_battery));
+        shared.publish(phase);
         let state = shared.clone();
         let join = thread::Builder::new().name("gpu-pm".into()).spawn(move || {
             state.worker.set(thread::current()).expect("one PM worker per device");
@@ -194,6 +212,7 @@ impl<D: PowerDriver> Worker<D> {
             }
             D0Active | D0Idle => {
                 state.publish(D0Idle);
+                if !self.driver.can_suspend() { return Ok(None) }
                 let since = *self.idle_since.get_or_insert(now);
                 let grace = Duration::from_secs(if state.battery.load(Ordering::Acquire) { 5 } else { 30 });
                 if since + grace > now { return Ok(Some(since + grace - now)) }
@@ -215,10 +234,11 @@ impl<D: PowerDriver> Worker<D> {
                 if state.refs() == 0 && self.driver.rail_off() { state.publish(D3Cold) }
                 immediate
             }
-            phase @ (D3Hot | D3Cold) if state.refs() != 0 => {
+            phase @ (Unopened | D3Hot | D3Cold) if state.refs() != 0 => {
+                if !self.driver.poll_wake()? { return Ok(None); }
                 state.publish(Waking);
                 if phase == D3Cold { self.driver.rail_on()? }
-                self.driver.set_power_state(0)?;
+                if phase != Unopened { self.driver.set_power_state(0)? }
                 self.driver.restore()?;
                 state.publish(D0Active);
                 immediate
@@ -236,9 +256,13 @@ mod tests {
     struct Mock {
         events: Vec<&'static str>,
         rail: bool,
+        assigned: bool,
+        no_pm: bool,
     }
 
     impl PowerDriver for Mock {
+        fn can_suspend(&self) -> bool { !self.no_pm }
+        fn poll_wake(&mut self) -> Result<bool, String> { Ok(!self.assigned) }
         fn quiesce(&mut self) -> bool {
             self.events.push("drain");
             true
@@ -256,6 +280,48 @@ mod tests {
         (GpuRuntimePm { state: Arc::new(Shared::new(true)), join: Mutex::new(None) }, Worker {
             driver: Mock::default(), idle_since: None,
         })
+    }
+
+    #[test]
+    fn unopened_spare_waits_for_demand_and_skips_unsupported_power_writes() {
+        let (pm, mut worker) = setup();
+        pm.state.publish(Phase::Unopened);
+        worker.driver.no_pm = true;
+        let now = Duration::from_secs(60);
+        assert_eq!(worker.advance(&pm.state, now).unwrap(), None);
+        assert_eq!(pm.phase(), Phase::Unopened);
+        worker.driver.assigned = true;
+        let user = pm.acquire(Demand::Session);
+        assert_eq!(worker.advance(&pm.state, now).unwrap(), None);
+        assert!(!user.ready());
+        assert!(worker.driver.events.is_empty());
+        worker.driver.assigned = false;
+        assert_eq!(worker.advance(&pm.state, now).unwrap(), Some(Duration::ZERO));
+        assert!(user.ready());
+        drop(user);
+        assert_eq!(worker.advance(&pm.state, now).unwrap(), None);
+        assert_eq!(pm.phase(), Phase::D0Idle);
+        assert_eq!(worker.driver.events, ["init"]);
+    }
+
+    #[test]
+    fn deferred_wake_neither_polls_nor_touches_power_until_assignment_ends() {
+        let (pm, mut worker) = setup();
+        worker.driver.rail = true;
+        worker.advance(&pm.state, Duration::ZERO).unwrap();
+        let now = Duration::from_secs(5);
+        worker.advance(&pm.state, now).unwrap();
+        assert_eq!(pm.phase(), Phase::D3Cold);
+        worker.driver.assigned = true;
+        let user = pm.acquire(Demand::Encoder);
+        assert_eq!(worker.advance(&pm.state, now).unwrap(), None);
+        assert_eq!(worker.driver.events, ["drain", "stop+D3"]);
+        assert_eq!(pm.phase(), Phase::D3Cold);
+        assert!(!user.ready());
+        worker.driver.assigned = false;
+        assert_eq!(worker.advance(&pm.state, now).unwrap(), Some(Duration::ZERO));
+        assert_eq!(worker.driver.events, ["drain", "stop+D3", "power", "D0", "init"]);
+        assert!(user.ready());
     }
 
     #[test]

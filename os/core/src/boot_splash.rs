@@ -183,6 +183,7 @@ pub fn update_bar(
             &layout,
             permille,
             is_error,
+            None,
         );
         draw_text(
             fb,
@@ -302,6 +303,23 @@ pub(crate) fn capsule(x: i64, y: i64, left: i64, right: i64, cy: i64, r: i64) ->
     n
 }
 
+/// The highlight that sweeps the fill while the bar animates: one pass from its left end to its
+/// right in `GLINT_MS`, a `GLINT_PARTS`th of the bar wide, at most `GLINT_PEAK` 256ths white.
+const GLINT_MS: u64 = 1600;
+const GLINT_PARTS: i64 = 7;
+const GLINT_PEAK: i64 = 88;
+const COLOR_GLINT: [u8; 3] = [0xff, 0xf4, 0xe6];
+
+/// Where the sweep's centre is at `ms`, in Q8 bar pixels from the bar's left end: it starts and
+/// ends just outside the fill, so it enters and leaves it softly.
+fn glint_at(l: &SplashLayout, permille: u16, ms: u64) -> i64 {
+    let w = i64::from(l.bar_w) * Q;
+    let fill_w = (w - 2 * Q) * i64::from(permille.min(1000)) / 1000;
+    let half = (w / GLINT_PARTS / 2).max(Q);
+    let t = (ms % GLINT_MS) as i64;
+    -half + (fill_w + 2 * half) * t / GLINT_MS as i64
+}
+
 fn draw_bar(
     fb: &mut [u32],
     stride: usize,
@@ -309,6 +327,7 @@ fn draw_bar(
     l: &SplashLayout,
     permille: u16,
     error: bool,
+    glint: Option<i64>,
 ) {
     let (border, left, right) = if error {
         (COLOR_ERR_BORDER, COLOR_ERR_LEFT, COLOR_ERR_RIGHT)
@@ -320,6 +339,17 @@ fn draw_bar(
     let inner = r - Q;
     let fill_w = ((w - 2 * Q) * i64::from(permille.min(1000)) / 1000).max(2 * inner);
     let fill_end = Q + fill_w - inner;
+    let half = (w / GLINT_PARTS / 2).max(Q);
+    // The sweep's share of white at a pixel's centre: `(1 - (d / half)^2)^2`, flat at its peak
+    // and zero from `half` on.
+    let shine = |x: i64| match glint {
+        Some(at) if (x + Q / 2 - at).abs() < half => {
+            let d = x + Q / 2 - at;
+            let e = half * half - d * d;
+            GLINT_PEAK * e / (half * half) * e / (half * half)
+        }
+        _ => 0,
+    };
     for py in 0..l.bar_h.min(l.height.saturating_sub(l.bar_y)) {
         let at = (l.bar_y + py) as usize * stride + l.bar_x as usize;
         for (px, pixel) in fb[at..at + l.bar_w as usize].iter_mut().enumerate() {
@@ -337,6 +367,8 @@ fn draw_bar(
                 (_, 16, 0) => COLOR_TRACK_BG,
                 _ => {
                     let color = mix(left, right, px as u32, l.bar_w - 1);
+                    let lit = shine(x);
+                    let color = if lit == 0 { color } else { mix(color, COLOR_GLINT, lit as u32, 256) };
                     if fill == 16 {
                         color
                     } else {
@@ -480,27 +512,30 @@ fn draw_text(
     }
 }
 
-/// One scale for the kernel splash and the app boot, warm and cold. Only reaching
-/// the next milestone can take the bar out of the current band.
+/// One scale for the kernel splash and the app boot, warm and cold, in proportion to a warm
+/// boot's measured time: the kernel's image load up to `RUNTIME`, the resident's bring-up and
+/// code link up to `PRELINK`, the startup pack up to `APP_MAIN`, and the app's own startup (GPU,
+/// shaders, fonts, pages) up to `FIRST_SUBMIT`. Only reaching the next milestone can take the bar
+/// out of the current band, and only the first frame on screen fills it.
 pub mod milestone {
     /// The kernel mapped the JIT image: its own splash ends here.
-    pub const RUNTIME: u16 = 350;
+    pub const RUNTIME: u16 = 250;
     /// First-time setup resolves the package graph (up to `LOAD`).
-    pub const RESOLVE: u16 = 360;
+    pub const RESOLVE: u16 = 260;
     /// A warm boot reads its machine code; first-time setup parses the sources (up to `PRELINK`).
-    pub const LOAD: u16 = 380;
+    pub const LOAD: u16 = 280;
     /// A warm boot without a code snapshot restores its compiler front end.
-    pub const FRONT: u16 = 450;
+    pub const FRONT: u16 = 330;
     /// The startup image is prelinked.
-    pub const PRELINK: u16 = 520;
-    /// The app's main thread was started.
-    pub const LAUNCH: u16 = 550;
+    pub const PRELINK: u16 = 400;
+    /// The app's main thread was started: it streams the startup pack (up to `APP_MAIN`).
+    pub const LAUNCH: u16 = 410;
     /// The app's main runs.
-    pub const APP_MAIN: u16 = 600;
+    pub const APP_MAIN: u16 = 650;
     /// The app reached its GPU.
     pub const GPU_OPEN: u16 = 700;
     /// The app's first frame went to the GPU.
-    pub const FIRST_SUBMIT: u16 = 950;
+    pub const FIRST_SUBMIT: u16 = 990;
     /// The app's first frame is on screen.
     pub const READY: u16 = 1000;
 }
@@ -548,9 +583,11 @@ impl LaunchMarks {
 
     /// The startup pack has a known slot count. Once main runs, hydration can
     /// take the first half of a band. Lazy installs have no fixed total, so
-    /// the first 8k functions cover half the remaining distance. No
+    /// the first 8k functions cover half the remaining distance. The app's own
+    /// startup steps (`app`: done of total, `makepad_platform::boot_progress`)
+    /// span `APP_MAIN..FIRST_SUBMIT` and lead where they are further. No
     /// elapsed time or wait state contributes progress.
-    pub fn progress(self, startup: Option<(u32, u32)>, installed: u32, hydrate: u16) -> u16 {
+    pub fn progress(self, startup: Option<(u32, u32)>, installed: u32, hydrate: u16, app: (u32, u32)) -> u16 {
         use milestone::*;
         let from = self.milestone();
         let to = match from {
@@ -564,7 +601,8 @@ impl LaunchMarks {
         };
         let start = band_permille(from, from + (to - from) / 2, hydrate.into(), 1000);
         let done = u64::from(installed);
-        band_permille(start, to, done, done + 8192)
+        let (steps, total) = app;
+        band_permille(start, to, done, done + 8192).max(band_permille(APP_MAIN, FIRST_SUBMIT, steps.into(), total.into()))
     }
 }
 
@@ -624,7 +662,31 @@ impl SplashBar {
             current + (target - current).div_ceil(4)
         };
         let p = self.step(next, false)?;
-        draw_bar(fb, info.stride_pixels as usize, fmt, &layout, p, false);
+        draw_bar(fb, info.stride_pixels as usize, fmt, &layout, p, false, None);
+        Some(p)
+    }
+
+    /// One frame of the 60 Hz boot animation at `ms`: an eighth of the way to `target` (all of
+    /// it at `READY`), the bar redrawn with its sweep even where it stands still, so a long step
+    /// without counts still moves on screen. Draws the bar's rows only, nothing once the bar
+    /// failed or reached `READY` (unless asked for `READY`), and never moves it back.
+    pub fn animate(&self, fb: &mut [u32], info: &FramebufferInfo, target: u16, ms: u64) -> Option<u16> {
+        let current = self.permille();
+        if current >= milestone::READY && target < milestone::READY {
+            return None;
+        }
+        let fmt = validate(fb, info)?;
+        let layout = SplashLayout::compute(info.width, info.height)?;
+        let next = if target >= milestone::READY {
+            milestone::READY
+        } else if target > current {
+            current + (target - current).div_ceil(8)
+        } else {
+            current
+        };
+        let p = self.step(next, false)?;
+        let glint = (p < milestone::READY).then(|| glint_at(&layout, p, ms));
+        draw_bar(fb, info.stride_pixels as usize, fmt, &layout, p, false, glint);
         Some(p)
     }
 }
@@ -1343,7 +1405,7 @@ mod tests {
         // A count moves inside its band and never reaches the next milestone's step.
         assert_eq!(band_permille(LOAD, PRELINK, 0, 0), LOAD, "an unknown total holds");
         assert_eq!(band_permille(LOAD, PRELINK, 7, 0), LOAD);
-        assert_eq!(band_permille(LOAD, PRELINK, 1, 2), 450);
+        assert_eq!(band_permille(LOAD, PRELINK, 1, 2), (LOAD + PRELINK) / 2);
         assert_eq!(band_permille(LOAD, PRELINK, 2, 2), PRELINK - 1);
         assert_eq!(band_permille(LOAD, PRELINK, u64::MAX, 3), PRELINK - 1);
         assert_eq!(band_permille(PRELINK, LOAD, 1, 2), PRELINK);
@@ -1373,7 +1435,7 @@ mod tests {
         let marks = LaunchMarks { gpu_open: true, ..Default::default() };
         for (ui_waiting, installed_fns) in [(true, 99), (false, 100), (true, 9999), (false, 10000)] {
             let jit = crate::jit_hud::JitHudInput { ui_waiting, installed_fns, ..Default::default() };
-            let target = marks.progress(None, jit.display_fns(), 0);
+            let target = marks.progress(None, jit.display_fns(), 0, (0, 0));
             let previous = bar.permille();
             let p = bar.advance(&mut fb, &i, target).unwrap();
             assert!(previous < p && p < target);
@@ -1387,25 +1449,26 @@ mod tests {
     fn launch_uses_pack_hydration_and_installs_without_crossing_the_next_milestone() {
         use milestone::*;
         let mut marks = LaunchMarks { spawned: true, ..Default::default() };
-        assert_eq!(marks.progress(None, 0, 0), LAUNCH);
-        assert_eq!(marks.progress(Some((8, 16)), 0, 0), LAUNCH + (APP_MAIN - LAUNCH) / 2);
-        assert_eq!(marks.progress(Some((16, 16)), 0, 0), APP_MAIN - 1);
+        assert_eq!(marks.progress(None, 0, 0, (0, 0)), LAUNCH);
+        assert_eq!(marks.progress(Some((8, 16)), 0, 0, (0, 0)), LAUNCH + (APP_MAIN - LAUNCH) / 2);
+        assert_eq!(marks.progress(Some((16, 16)), 0, 0, (0, 0)), APP_MAIN - 1);
+        assert_eq!(marks.progress(Some((16, 16)), 0, 0, (9, 10)), APP_MAIN - 1, "app steps wait for its main");
         marks.app_main = true;
-        let mut last = marks.progress(None, 0, 0);
+        let mut last = marks.progress(None, 0, 0, (0, 0));
         assert_eq!(last, APP_MAIN);
         for hydrate in [100, 250, 850, 1000] {
-            let p = marks.progress(None, 0, hydrate);
+            let p = marks.progress(None, 0, hydrate, (0, 0));
             assert!(last < p && p < GPU_OPEN);
             last = p;
         }
         marks.gpu_open = true;
         for done in [0, 1024, 8192, 16384, u32::MAX] {
-            let p = marks.progress(None, done, 1000);
+            let p = marks.progress(None, done, 1000, (0, 0));
             assert!(last < p && p < FIRST_SUBMIT);
             last = p;
         }
         marks.first_submit = true;
-        assert_eq!(marks.progress(None, u32::MAX, 1000), FIRST_SUBMIT);
+        assert_eq!(marks.progress(None, u32::MAX, 1000, (0, 0)), FIRST_SUBMIT);
         let i = info(240, 160, PixelFormat::Rgbx8888);
         let mut fb = vec![0; (i.width * i.height) as usize];
         let bar = SplashBar::new();
@@ -1415,6 +1478,63 @@ mod tests {
         assert_eq!(bar.permille(), p);
         bar.step(p, true);
         assert_eq!(bar.advance(&mut fb, &i, READY), None, "preserve an error at handoff");
+    }
+
+    #[test]
+    fn app_startup_steps_glide_across_their_band_and_never_fill_it() {
+        use milestone::*;
+        let main = LaunchMarks { spawned: true, app_main: true, ..Default::default() };
+        let gpu = LaunchMarks { gpu_open: true, ..main };
+        // Without steps of its own an app keeps the hydrate and install fallback.
+        assert_eq!(main.progress(None, 0, 0, (0, 0)), APP_MAIN);
+        assert_eq!(gpu.progress(None, 0, 0, (0, 0)), GPU_OPEN);
+        let total = 112;
+        let mut last = 0;
+        for done in 0..=total {
+            let marks = if done < total / 4 { main } else { gpu };
+            let p = marks.progress(None, 0, 0, (done, total));
+            assert!(p >= last && p < FIRST_SUBMIT, "{done}/{total}: {p}");
+            assert!(p >= marks.milestone());
+            last = p;
+        }
+        assert_eq!(last, FIRST_SUBMIT - 1, "only the first submit leaves the band");
+        assert!(gpu.progress(None, 0, 0, (total / 2, total)) > (APP_MAIN + FIRST_SUBMIT) / 2 - 2);
+        // Installs lead where they are further than the app's own count.
+        assert!(gpu.progress(None, 1 << 20, 1000, (1, total)) > gpu.progress(None, 0, 0, (1, total)));
+        assert_eq!(LaunchMarks { first_submit: true, ..gpu }.progress(None, 0, 0, (1, total)), FIRST_SUBMIT);
+    }
+
+    #[test]
+    fn animation_eases_each_frame_and_keeps_moving_while_it_holds() {
+        let i = info(640, 400, PixelFormat::Bgrx8888);
+        let l = SplashLayout::compute(i.width, i.height).unwrap();
+        let mut fb = vec![0; (i.width * i.height) as usize];
+        assert!(draw_sky(&mut fb, &i));
+        let bar = SplashBar::new();
+        bar.step(milestone::LOAD, false);
+        let rows = |fb: &[u32]| (fb[..(l.bar_y * i.width) as usize].to_vec(), fb[((l.bar_y + l.bar_h) * i.width) as usize..].to_vec());
+        let outside = rows(&fb);
+        let mut last = bar.permille();
+        let mut frames = 0;
+        while last < milestone::PRELINK - 1 {
+            let p = bar.animate(&mut fb, &i, milestone::PRELINK, frames * 16).unwrap();
+            assert!(p > last && p < milestone::PRELINK, "eases toward its target without passing it");
+            last = p;
+            frames += 1;
+        }
+        assert!((8..60).contains(&frames), "an eighth a frame settles within a second at 60 Hz: {frames}");
+        assert_eq!(rows(&fb), outside, "only the bar's rows are drawn");
+        // Holding still, the sweep still moves the bar's pixels from frame to frame.
+        let p = bar.animate(&mut fb, &i, last, 0).unwrap();
+        let held = fb.clone();
+        assert_eq!(bar.animate(&mut fb, &i, last, GLINT_MS / 2), Some(p));
+        assert_ne!(fb, held, "the sweep moves while the bar holds");
+        assert_eq!(bar.animate(&mut fb, &i, 0, 0), Some(p), "never moves back");
+        assert_eq!(bar.animate(&mut fb, &i, milestone::READY, 0), Some(milestone::READY));
+        assert_eq!(bar.animate(&mut fb, &i, milestone::APP_MAIN, 16), None, "nothing paints over ready");
+        let failed = SplashBar::new();
+        failed.step(milestone::LOAD, true);
+        assert_eq!(failed.animate(&mut fb, &i, milestone::PRELINK, 0), None, "an error banner stays");
     }
 
     #[test]

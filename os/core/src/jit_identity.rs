@@ -264,6 +264,10 @@ pub fn extract_jit_identity(bytes: &[u8]) -> Result<ExtractedJitIdentity, String
         macro_sets.push((image.text(row, 0)?.into(), u128::from_le_bytes(row[16..].try_into().unwrap())));
     }
     let entries = image.entries()?;
+    // A provided crate binds only its listed entries: with none, its ops would compile from source.
+    if let Some(c) = crates.iter().find(|c| !entries.iter().any(|e| e.module.split("::").next() == Some(c.name.as_str()))) {
+        return Err(format!("no relax_api entries of provided crate {}: the image's build dropped its table", c.name));
+    }
     let mut option_layouts = Vec::new();
     for e in entries.iter().filter(|e| e.kind == 6) {
         option_layouts.push((e.key.clone(), e.enum_layout.as_slice().try_into().map_err(|_| "invalid Option layout")?));
@@ -442,6 +446,15 @@ mod tests {
                 assert!(extract_jit_identity(&bad).is_err(), "offset {at}");
             }
         }
+    }
+
+    #[test]
+    fn jit_identity_refuses_a_provided_crate_without_entries() {
+        let mut elf = image(EM_AARCH64);
+        // The crate row names `rustc`; every entry belongs to `dep`.
+        pair(&mut elf, 288, 804, 5);
+        assert_eq!(extract_jit_identity(&elf).unwrap_err(),
+            "no relax_api entries of provided crate rustc: the image's build dropped its table");
     }
 
     #[test]

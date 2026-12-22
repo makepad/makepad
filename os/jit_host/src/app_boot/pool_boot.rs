@@ -11,7 +11,7 @@ use relax_compiler::codedb::{self, DemandFront, DirectoryStore, SealedStore};
 use relax_compiler::jit::cache_target::{MakepadOsTarget, TargetPool};
 use relax_compiler::cache::pool_record::{PoolRecorder, PrewarmSlotError};
 use makepad_os_core::pool_wire::{index::Binding, Digest32, FrontStatus, LaunchVerdict, TierVerdict};
-use o3_prewarm::{Pause, PoolBurst, PoolPrewarmBatch, PoolStop, PoolWork, PrewarmRuntimeContext, SourceVersions};
+use o3_prewarm::{Pause, PoolBurst, PoolPrewarmBatch, PoolStop, PoolTask, PoolWork, PrewarmRuntimeContext, SourceVersions};
 use relax_compiler::domain;
 use relax_compiler::jit::pool_demand::ClosedReach;
 use relax_compiler::jit::pool_link::{PoolHost, PoolLinkError, PoolLinkOutcome, PoolLinkRequest};
@@ -41,8 +41,14 @@ impl ColdImage {
         let partition = PoolTarget::parse(&relax_compiler::codegen_id::target_tag())?;
         let resident = MakepadOsTarget::resident()?;
         let cfgs: Vec<_> = inputs.session.options.cfgs.iter().map(String::as_str).collect();
-        let seal = jit_cache::pool_seal(inputs.pal, versions, manifest, app, partition, &cfgs, inputs.pal.jit_image_sha256)
+        let (seal, sources) = jit_cache::pool_seal(inputs.pal, versions, manifest, app, partition, &cfgs, inputs.pal.jit_image_sha256)
             .inspect_err(|e| println!("[jit-boot] {}: unsealed cold launch ({e})", target.app_id)).ok()?;
+        // Each sealed launch adds a generation and a CodeDB partition. The catalog keeps a few
+        // per app: launches of edits would push the image's own generation out of it.
+        if target.supervised_edits && sources.edited() {
+            println!("[jit-boot] {}: unsealed cold launch (source edits stay out of the code pool)", target.app_id);
+            return None;
+        }
         Some(Self { seal, app, target: resident, source: SourceFence { sequence: versions.0, seal: seal.source_seal }, overlay: versions.1 })
     }
 
@@ -154,7 +160,7 @@ pub(super) fn link_from_pool(inputs: &BootInputs, target: &AppTarget, expected: 
         .map_err(|e| PoolMiss::Read(format!("{e:?}")))?
         .ok_or(Refused(PoolBootRefusal::NoGeneration))?;
     let cfgs: Vec<&str> = inputs.session.options.cfgs.iter().map(String::as_str).collect();
-    let seal = jit_cache::pool_seal(pal, versions, expected, app, partition, &cfgs, pal.jit_image_sha256).map_err(|miss| Refused(miss.into()))?;
+    let (seal, _) = jit_cache::pool_seal(pal, versions, expected, app, partition, &cfgs, pal.jit_image_sha256).map_err(|miss| Refused(miss.into()))?;
     let pool_abi = relax_compiler::codegen_id::pool_abi().0;
     let abi_flags = receiver_cpu_features(partition);
     let host = PoolHost::for_receiver(&seal, pool_abi, abi_flags, optional_imports(app)).map_err(PoolMiss::Read)?;
@@ -193,15 +199,15 @@ pub(super) fn link_from_pool(inputs: &BootInputs, target: &AppTarget, expected: 
 fn stored_refusal<R>(lease: &PoolGenerationLease<R>, seal: &AppSeal) -> Option<PoolBootRefusal>
 where R: PoolReader + Send + Sync + 'static, R::Lease: Send + Sync + 'static {
     use makepad_os_core::pool_wire::{index::Index, page::{Catalog, PageKind}};
-    use relax_compiler::cache::{pool_index::{is_paged, MappedAppPage}, pool_pack::{read_root, WireSha}};
+    use relax_compiler::cache::{pool_index::{is_paged, open_stored_seal}, pool_pack::{read_root, WireSha}};
     let tuple = lease.selector().current;
     let root = read_root(lease, lease, tuple, &NeverCancel).ok()?;
     if !is_paged(&root) {
         return select_pool_app(&Index::decode_with(&root, tuple, &WireSha, &NeverCancel).ok()?, seal).err();
     }
     let entry = Catalog::decode(&root, tuple, &WireSha).ok()?.pages_of(seal.key, PageKind::Image).ok()?.next()?.ok()?;
-    let page = MappedAppPage::open(lease, &entry, &NeverCancel).ok()?;
-    select_pool_app(&page.open_cold_index(&NeverCancel).ok()?, seal).err()
+    let stored = open_stored_seal(lease, &entry, &NeverCancel).ok()?;
+    makepad_os_core::jit_manifest::seal_mismatch(seal, &stored).map(PoolBootRefusal::SealMismatch)
 }
 
 /// Logs a refused launch and records its fallback. Nothing of the generation ran.
@@ -236,19 +242,17 @@ struct PoolBatch {
     capture: &'static Capture,
 }
 
-pub(super) fn open_pool_batch(ctx: &'static PrewarmRuntimeContext,
-    app: Option<&'static makepad_os_core::jit_prewarm::PrewarmAppSpec>, versions: SourceVersions)
+pub(super) fn open_pool_batch(ctx: &'static PrewarmRuntimeContext, task: PoolTask, versions: SourceVersions)
     -> Result<Option<PoolWork>, PoolStop> {
+    let app = task.app();
     let Some(capture) = CAPTURE.get() else {
         return if app.is_none() { Ok(None) } else { Err(PoolStop::Failed("unsealed launch".into())) };
     };
     if versions != capture.versions || POOL_LAUNCH.get().is_some_and(|launch| {
         launch.seal != capture.seal || !launch.current.try_read().is_ok_and(|s| *s == launch.source)
     }) { return Err(PoolStop::Edited); }
-    if let Some(spec) = app.filter(|a| a.app_id != ctx.primary_app_id) {
-        let launch = POOL_LAUNCH.get().ok_or_else(|| PoolStop::Failed("missing WM generation".into()))?;
-        let child = PoolApp::child(spec.app_id).filter(|a| a.child_spec() == Some(spec))
-            .ok_or_else(|| PoolStop::Failed("unknown child".into()))?;
+    if let Some(spec) = app.filter(|a| matches!(task, PoolTask::LeaseStore(..)) || a.app_id != ctx.primary_app_id) {
+        let launch = POOL_LAUNCH.get().ok_or_else(|| PoolStop::Failed("missing launch generation".into()))?;
         let target = MakepadOsTarget::resident().ok_or_else(|| PoolStop::Failed("unknown resident target".into()))?;
         let partition = PoolTarget::parse(target.tag()).ok_or_else(|| PoolStop::Failed("unknown partition".into()))?;
         crate::provided_host::check_pool_receiver(ctx.pal).map_err(|e| PoolStop::Failed(e.to_string()))?;
@@ -256,10 +260,53 @@ pub(super) fn open_pool_batch(ctx: &'static PrewarmRuntimeContext,
             && jit_cache::source_versions(ctx.pal) == Some(versions)
             && launch.current.try_read().is_ok_and(|s| *s == launch.source);
         if !current() { return Err(PoolStop::Edited); }
-        let seal = child.child_seal(partition, &launch.seal).map_err(|e| PoolStop::Failed(e.to_string()))?;
-        return Ok(Some(PoolWork::Child { seal, build: Box::new(move |pause| {
+        let (app, seal) = if spec.app_id == ctx.primary_app_id {
+            let app = jit_cache::pool_app(spec.app_id).ok_or_else(|| PoolStop::Failed("unknown primary".into()))?;
+            (app, launch.seal)
+        } else {
+            let child = PoolApp::child(spec.app_id).filter(|a| a.child_spec() == Some(spec))
+                .ok_or_else(|| PoolStop::Failed("unknown child".into()))?;
+            (child, child.child_seal(partition, &launch.seal).map_err(|e| PoolStop::Failed(e.to_string()))?)
+        };
+        let check_front = move || {
             if !current() { return Err(PoolStop::Edited); }
-            let image = record_child(ctx, child, target, seal, pause);
+            let _read = jit::front_read("prewarm installed inputs");
+            // SAFETY: the boot Unit stays pinned and the read excludes front edits.
+            let prog = unsafe { &*std::ptr::addr_of!((*ctx.up).prog) };
+            if prog.has_edit_versions() { return Err(PoolStop::Edited); }
+            Ok(())
+        };
+        if let PoolTask::LeaseStore(_, profile) = task {
+            return Ok(Some(PoolWork::LeaseStore { seal, build: Box::new(move |pause| {
+                use domain::lease_prewarm::PrepareError;
+                check_front()?;
+                // Only a shipped graph can supply other domains. A pre-existing
+                // edit may belong to the sealed launch itself.
+                if jit_cache::source_edited(ctx.pal)
+                    || shim::overlay_diff_sha256() != makepad_os_core::jit_manifest::overlay_hasher().finalize() {
+                    return Ok(None);
+                }
+                let interrupted = AtomicBool::new(false);
+                let observe = || {
+                    let state = pause();
+                    if state != Ok(false) { interrupted.store(true, Ordering::Release); }
+                    state
+                };
+                // The boot pin already required the PAL source clocks.
+                let clocks = Arc::new(move || ((ctx.pal.store_source_seq)(), shim::source_overlay_gen()));
+                let result = domain::lease_prewarm::installed(&launch.session, spec.package_name, spec.manifest_path,
+                    &catalog_flags(spec), profile.test_profile(), launch.source, launch.overlay_gen, clocks, ctx.tuning.prewarm_workers, &observe);
+                check_front()?;
+                result.map_err(|error| match error {
+                    PrepareError::Interrupted => PoolStop::Retry("lease O3 pass interrupted".into()),
+                    PrepareError::Refused(why) if interrupted.load(Ordering::Acquire) => PoolStop::Retry(why),
+                    PrepareError::Refused(why) => PoolStop::Failed(why),
+                })
+            }) }));
+        }
+        return Ok(Some(PoolWork::Child { seal, build: Box::new(move |pause| {
+            check_front()?;
+            let image = record_child(&launch.session, app, target, seal, ctx.tuning.prewarm_workers, pause);
             if !current() { return Err(PoolStop::Edited); }
             image
         }) }));
@@ -267,73 +314,83 @@ pub(super) fn open_pool_batch(ctx: &'static PrewarmRuntimeContext,
     Ok(Some(PoolWork::Promote(Box::new(PoolBatch { ctx, capture }))))
 }
 
-/// A recorder needs a fresh slot table and signs its own app's environment.
-/// Copy the loaded child's dependency graph under a front read before parsing.
-/// No WM slot, constructor, execution observation or code certificate is reused.
-fn child_front(prog: &Program, root: u32) -> Result<impl FnOnce() -> Result<(Program, u32), String>, String> {
-    use relax_compiler::preload::PreCrate;
-    if prog.has_edit_versions() || root as usize >= prog.crates.len() {
-        return Err("child front changed".into());
+fn catalog_flags(spec: &makepad_os_core::jit_prewarm::PrewarmAppSpec) -> Vec<String> {
+    let mut flags = spec.cargo_flags();
+    flags.extend(["--bin".into(), spec.package_name.into(), "--offline".into()]);
+    flags
+}
+
+/// Resolve the catalog binary directly into a private front. A foreground
+/// source launch alone may add crates to the WM's domain registry.
+fn child_front(session: &Arc<relax_compiler::Session>, spec: &makepad_os_core::jit_prewarm::PrewarmAppSpec)
+    -> Result<(Program, u32), String> {
+    use relax_compiler::{cfg::CfgSet, crates, macro_reg, provided, resolve, unitgraph};
+    let _job = jit::compile_job();
+    let flags = catalog_flags(spec);
+    let units = unitgraph::unit_graph(session, "/src", spec.package_name, &flags, false, &provided::unify_groups(None))?;
+    for u in &units.unified {
+        for feature in &u.features {
+            if let Some(why) = provided::non_additive_use(&u.dir, feature) {
+                return Err(format!("{}: host feature {feature} changes the child build ({why})", u.name));
+            }
+        }
     }
-    let session = prog.session.clone();
-    let sources = prog.sources.clone();
-    let (simd, overflow) = (prog.std_simd, prog.std_overflow_checks);
-    let mut pre = relax_compiler::std_pre_crates(&session, simd, overflow);
-    let std_count = pre.len();
-    if (root as usize) < std_count { return Err("invalid child root".into()); }
-    let mut indices: Vec<_> = (0..std_count).collect();
-    let mut envs = std::collections::HashMap::new();
-    for (i, c) in prog.crates.iter().enumerate().take(root as usize + 1).skip(std_count) {
-        if !prog.crate_sees(root, i as u32) {
-            indices.push(usize::MAX);
-            continue;
+    let mut g = unitgraph::load(&units, false, false)?;
+    let pkgs: Vec<_> = g.crates.iter().zip(&g.pkg).map(|(c, (dir, name, version))| relax_compiler::srchash::SrcPkg {
+        name: name.clone(), version: version.clone(), dir: dir.clone(), features: c.features.clone(),
+        deps: c.deps.iter().map(|d| d.0).collect(), proc_macro: c.proc_macro,
+    }).collect();
+    provided::check_sources(&pkgs, None).map_err(|why| format!("child provider mismatch: {why:?}"))?;
+
+    // Add macro definitions as a domain load does. Replacing the registry
+    // would invalidate the running WM's macros.
+    crates::apply_substitutes(session, &mut g.crates, "/std", true)?;
+    let tool = if g.build_scripts.is_empty() { 0 } else { relax_compiler::std_source::script_tool() };
+    let dir = relax_compiler::dirs::relax_dir();
+    unitgraph::run_build_scripts(session, &mut g, &dir.to_string_lossy(), tool, None, false, None, None)?;
+    macro_reg::set_build_outputs(session, &g.crates, &g.cfgs, &g.env, &vec![Vec::new(); g.crates.len()]);
+    let profile = resolve::profile("/src", "release")?;
+    let cfgs: Vec<_> = g.crates.iter().enumerate().map(|(i, c)| {
+        let mut cfg = CfgSet::host(session, &c.features);
+        cfg.set.push("relax".into());
+        cfg.set.extend(g.cfgs[i].iter().map(|s| s.replace('"', "")));
+        let (dir, name, version) = &g.pkg[i];
+        for check in profile.checks(dir, name, version, c.registry, c.host_only || c.proc_macro).cfgs() {
+            if !cfg.set.iter().any(|x| x == check) { cfg.set.push(check.into()); }
         }
-        let mut deps = Vec::new();
-        let mut image_deps = Vec::new();
-        let mut image_dep_names = Vec::new();
-        for &(alias, k) in &c.deps {
-            let index = indices.get(k as usize).copied().filter(|&n| n < pre.len()).ok_or("invalid child dependency")?;
-            let names = (prog.syms.str(alias).to_string(), pre[index].name.clone());
-            if index >= std_count { deps.push(names.clone()); }
-            image_dep_names.push(names);
-            image_deps.push(index);
+        cfg
+    }).collect();
+    // Substitutions can disconnect build-only crates from the binary.
+    // Only its transitive dependencies belong in the recorded program.
+    let mut order = crates::topo_order(&g.crates);
+    let mut needed = vec![false; g.crates.len()];
+    needed[g.root] = true;
+    for &ci in order.iter().rev() {
+        if needed[ci] {
+            for &(dep, _) in &g.crates[ci].deps { needed[dep] = true; }
         }
-        let input = PreCrate { name: prog.syms.str(c.name).into(), root: c.root_path().into(),
-            edition: c.edition, cfg: c.cfg.clone(), proc_macro: c.proc_macro, is_bin: c.is_bin,
-            harness: c.harness, deps, image_deps, image_dep_names };
-        indices.push(pre.len());
-        let env = c.env().ok_or("missing child crate environment")?;
-        if envs.insert(input.key(), env.clone()).is_some_and(|old| old.node() != env.node()) {
-            return Err(format!("ambiguous child environment for {}", input.name));
-        }
-        pre.push(input);
     }
-    let root = indices[root as usize] as u32;
-    Ok(move || {
-        // Child build outputs are per graph node. Expansion must see them
-        // before any preload worker can fall back to the WM's namesakes.
-        let mut prog = Program::new(&session);
-        prog.sources = sources;
-        prog.std_simd = simd;
-        prog.std_overflow_checks = overflow;
-        for (key, env) in envs { prog.set_crate_env(key, env); }
-        prog.preload(pre.clone());
-        let (core, _) = relax_compiler::load_std_crates(&session, &mut prog)?;
-        for c in pre.into_iter().skip(std_count) {
-            let deps = c.image_dep_names.into_iter().zip(c.image_deps)
-                .map(|((alias, _), n)| (prog.syms.intern(&alias), n as u32)).collect();
-            let k = prog.load_crate_deferred(&c.name, &c.root, c.edition, c.cfg, deps)?;
-            let krate = &mut prog.crates[k as usize];
-            krate.proc_macro = c.proc_macro;
-            krate.is_bin = c.is_bin;
-            krate.harness = c.harness;
+    order.retain(|&ci| needed[ci]);
+    let std = relax_compiler::std_pre_crates(session, false, false);
+    let std_count = std.len();
+    let (pre, index) = relax_compiler::run::boot_crate_recipe(std, &g.crates, &cfgs, &order);
+    let root = index.get(g.root).copied().filter(|&k| k < pre.len()).ok_or("invalid child root")? as u32;
+    // Install each node's build outputs before expansion. A name alone
+    // cannot distinguish two incarnations with different dependencies.
+    let envs = g.crate_envs(&cfgs, &resolve::cargo_env("/src")?.0)?;
+    let mut seen = std::collections::HashMap::new();
+    let mut bindings = Vec::with_capacity(order.len());
+    for ci in order {
+        let c = &pre[index[ci]];
+        let node = envs[ci].node();
+        if seen.insert(c.key(), node).is_some_and(|old| old != node) {
+            return Err(format!("ambiguous child environment for {}", c.name));
         }
-        prog.prelude_crate = Some(core);
-        prog.resolve_imports();
-        if !prog.errors.is_empty() { return Err(prog.errors.join("\n")); }
-        prog.boot_files = prog.files.len();
-        Ok((prog, root))
-    })
+        bindings.push((index[ci], envs[ci].clone()));
+    }
+    let parsed = relax_compiler::cache::parse_boot_front(session, &pre, &bindings, std_count, None, false, |_, _| {});
+    relax_compiler::pmhost::free_world();
+    Ok((parsed?, root))
 }
 
 /// Retire the private compilation on every exit, including cancellation or unwind.
@@ -346,37 +403,15 @@ impl Drop for ChildUnit {
     }
 }
 
-fn record_child(ctx: &PrewarmRuntimeContext, app: PoolApp, target: MakepadOsTarget, seal: AppSeal,
-    pause: &Pause<'_>) -> Result<TargetPool, PoolStop> {
+fn record_child(session: &Arc<relax_compiler::Session>, app: PoolApp, target: MakepadOsTarget, seal: AppSeal,
+    workers: usize, pause: &Pause<'_>) -> Result<TargetPool, PoolStop> {
     let spec = app.child_spec().ok_or_else(|| PoolStop::Failed("missing child spec".into()))?;
-    // The domain registry resolves the exact package and features, including aliases
-    // and any crate versions already shared with the WM.
-    // SAFETY: the boot Unit is pinned and this is the off-owner coordinator.
-    let loaded = unsafe { domain::load_package_for_prewarm(ctx.up, spec.package_name, &spec.cargo_flags()) }
-        .map_err(PoolStop::Failed)?;
-    let mut roots = loaded.ctor_slots;
-    roots.push(loaded.main_slot);
-    // O3 counters belong to the running Unit. Keep the child's installed code
-    // there for relaunches, even if the separate persistent capture fails.
-    // SAFETY: the boot Unit is pinned and the walk joins all workers.
-    let walk = unsafe { jit::try_precompile_o3_parallel(ctx.up, &roots, ctx.tuning.prewarm_workers, pause, &|_| {}) };
-    // SAFETY: the walk joined every worker. Release its scratch before
-    // constructing the independent child capture.
-    unsafe { jit::reclaim_for_prewarm(ctx.up) };
-    walk.map_err(PoolStop::Retry)?;
-    // The private front below grows with no yield point of its own. Stop between its stages
-    // when RAM runs short or the request is cancelled; other pauses wait for the next walk.
-    let headroom = || pause().map(drop).map_err(|why| PoolStop::Retry(why.into()));
-    headroom()?;
-    let parse = {
-        let _read = jit::front_read("prewarm child inputs");
-        // SAFETY: the boot unit is pinned and a front read protects this
-        // program until we have copied the child graph and environments.
-        let prog = unsafe { &*std::ptr::addr_of!((*ctx.up).prog) };
-        child_front(prog, loaded.root_crate).map_err(PoolStop::Failed)?
-    };
-    let (prog, root) = parse().map_err(PoolStop::Failed)?;
-    headroom()?;
+    // Leave the resolver to a pending foreground launch or DevHub lease.
+    let paused = || pause().map_err(|why| PoolStop::Retry(why.into()));
+    if paused()? { return Err(PoolStop::Retry("child resolution paused".into())); }
+    let front = child_front(session, spec);
+    if paused()? { return Err(PoolStop::Retry("child recording paused".into())); }
+    let (prog, root) = front.map_err(PoolStop::Failed)?;
     // Auxiliary units use the host allocator, so they cannot certify a
     // program that supplies its own.
     if jit::global_allocator_linked_by(&prog, root).is_some() {
@@ -388,11 +423,10 @@ fn record_child(ctx: &PrewarmRuntimeContext, app: PoolApp, target: MakepadOsTarg
         .filter(|&d| prog.def(d).kind == DefKind::Fn).ok_or_else(|| PoolStop::Failed("missing child main".into()))?;
     let mut tcx = relax_compiler::tcx::Tcx::new();
     tcx.collect_declarations(&prog);
-    let mut private = ChildUnit(Unit::new(prog, tcx, core));
+    // As with the macro host, process-wide tier workers and front state belong to the running
+    // app: an auxiliary unit leaves them alone and does not tier.
+    let mut private = ChildUnit(Unit::new_aux(prog, tcx, core));
     let u = &mut *private.0;
-    // As with the macro host, process-wide tier workers belong to the running app.
-    u.aux = true;
-    u.tier1 = None;
     u.tcx.check_coherence(&u.prog);
     if !u.tcx.errors.is_empty() { return Err(PoolStop::Failed(u.tcx.errors.join("\n"))); }
     let errors = domain::boot_unit_errors(u);
@@ -407,7 +441,7 @@ fn record_child(ctx: &PrewarmRuntimeContext, app: PoolApp, target: MakepadOsTarg
     // With tiering off the walk records baseline code. A second tiering Unit
     // would route its counters to unrelated slots in the running program.
     // SAFETY: all compilation goes through the owner and the walk joins its workers.
-    let (_, reached) = unsafe { jit::try_precompile_o3_parallel(u, &roots, ctx.tuning.prewarm_workers, pause, &|_| {}) }
+    let (_, reached) = unsafe { jit::try_precompile_o3_parallel(u, &roots, workers, pause, &|_| {}) }
         .map_err(PoolStop::Retry)?;
     // The private walk joined. Native address-only thunks have no
     // relocation and the child cannot defer them to its parent.
@@ -417,10 +451,9 @@ fn record_child(ctx: &PrewarmRuntimeContext, app: PoolApp, target: MakepadOsTarg
             return Err(PoolStop::Failed(format!("child requires an unrecordable foreign slot {}", f.name())));
         }
     }
-    let mut image = recording.snapshot_child(u).map_err(PoolStop::Failed)?;
+    let image = recording.snapshot_child(u).map_err(PoolStop::Failed)?;
     let refused = u.cache.as_ref().ok_or_else(|| PoolStop::Failed("missing child cache".into()))?.stats.unencodable;
     if refused != 0 { return Err(PoolStop::Failed(format!("{refused} child builds could not be certified"))); }
-    domain::prelink_child(&mut image);
     Ok(image)
 }
 
@@ -526,58 +559,103 @@ fn repack_after_present(pal: &'static KernelPalTable, unit: usize, record: jit::
     if let Err(e) = thread.spawn(move || {
         let _job = relax_compiler::pool::CurrentJob::new(makepad_cpu_budget::BACKGROUND, "pool repack");
         set_boot_background(pal);
-        // A single idle worker inherits this background job. Keep cohort
-        // capture on its own schedule and avoid competing pack streams.
-        let captured = relax_compiler::pool::scope(|scope| {
-            let _prelink = after_present.map(|task| scope.spawn(task));
-            wait_for_cache_idle();
-            // SAFETY: the launch Unit stays pinned until power-off. record
-            // takes its install-order snapshot on the exclusive owner.
-            unsafe { record.record(unit as *mut Unit) }
-        });
-        match captured {
-            Ok((added, demand)) => println!("[jit-boot] startup cohort +{added} of {demand} slots through settled frames"),
-            Err(e) => {
-                println!("[jit-boot] startup cohort not kept ({e})");
-                return;
-            }
-        }
-        if !*STD_VERIFIED.wait() { return; }
         let not_ready = || ui_busy() || cancel.cancelled()
             || relax_compiler::postframe::ui_idle_ns() < 1_000_000_000;
-        const MAX_ATTEMPTS: usize = 12;
-        for attempt in 1..=MAX_ATTEMPTS {
-            let wait_start = Instant::now();
-            while not_ready() && wait_start.elapsed() < Duration::from_secs(30) {
-                std::thread::sleep(Duration::from_millis(250));
+        // Frame five separates startup from bounded early predictions.
+        // Save both in one replacement for the next Pack 0 rewrite.
+        let save = |boot: bool| {
+            let quiet = if boot { Duration::from_secs(1) } else { Duration::from_secs(15) };
+            loop {
+                let count = record.interactive_len();
+                let since = Instant::now();
+                {
+                    let _idle = relax_compiler::pool::suspend();
+                    while since.elapsed() < quiet {
+                        std::thread::sleep(Duration::from_millis(250));
+                        if not_ready() || record.interactive_len() != count { break; }
+                    }
+                }
+                let ready = || !not_ready() && record.interactive_len() == count;
+                if since.elapsed() < quiet || !ready() { continue; }
+                // SAFETY: this device pins the Unit until power-off. The
+                // owner copies its order, the worker encodes and writes.
+                match unsafe { record.record_session(unit as *mut Unit, boot, ready) } {
+                    Ok((added, startup, idle)) => {
+                        println!("[jit-boot] cohort +{added}, startup={startup} interactive={idle}");
+                        return Some(idle);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                    Err(e) => {
+                        println!("[jit-boot] cohort not kept ({e})");
+                        return None;
+                    }
+                }
             }
-            if not_ready() {
-                if attempt < MAX_ATTEMPTS { continue; }
-                println!("[jit-boot] startup repack deferred: UI remained busy");
-                return;
+        };
+        // Never delay the priority pass or gate its first save on the cold
+        // scan. Only the repack needs the storage stream to itself.
+        let saved = relax_compiler::pool::scope(|scope| {
+            let _prelink = after_present.map(|task| scope.spawn(task));
+            let start = APP_FIRST_FRAME.get().copied().unwrap_or_else(Instant::now);
+            {
+                let _idle = relax_compiler::pool::suspend();
+                std::thread::sleep(Duration::from_secs(15).saturating_sub(start.elapsed()));
             }
-            let started = Instant::now();
-            let request = PublishRequest { source: launch.source, overlay_gen: launch.overlay_gen, attempts: 1, cancel: &cancel };
-            match relax_compiler::store::makepados_pool().pool_repack_startup_cohort(request, &launch.seal, Path::new("/cache")) {
-                PublishOutcome::Committed(None) => return,
-                PublishOutcome::Committed(Some(p)) => {
-                    println!("[jit-boot] startup cohort committed in generation {} in {} ms",
-                        p.selector.current.generation, started.elapsed().as_millis());
+            save(true)
+        });
+        let Some(mut saved) = saved else { return };
+        // The cold scan can outlast the first capture. Fold interactions
+        // that raced it into this generation while its ordinals still match.
+        if record.interactive_len() != saved { saved = save(true).unwrap_or(saved); }
+        // Let repacking finish even if no more calls ever arrive. This
+        // worker then gives up its CPU grant until new demand wakes it.
+        let repack = || {
+            if !*STD_VERIFIED.wait() { return; }
+            const MAX_ATTEMPTS: usize = 12;
+            for attempt in 1..=MAX_ATTEMPTS {
+                let wait_start = Instant::now();
+                while not_ready() && wait_start.elapsed() < Duration::from_secs(30) {
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+                if not_ready() {
+                    if attempt < MAX_ATTEMPTS { continue; }
+                    println!("[jit-boot] startup repack deferred: UI remained busy");
                     return;
                 }
-                PublishOutcome::Failed { error: PoolOpError::Pool(PoolError::Cancelled), .. }
-                | PublishOutcome::Contended { .. } if attempt < MAX_ATTEMPTS => {
-                    println!("[jit-boot] startup repack paused (attempt {attempt}/{MAX_ATTEMPTS}, touch={}, episode={}); retrying when idle",
-                        makepad_os_jit_host::perf_telemetry::is_touch_active(),
-                        relax_compiler::postframe::ui_in_episode());
-                    std::thread::sleep(Duration::from_secs(3));
-                }
-                result => {
-                    println!("[jit-boot] startup repack deferred: {result:?}");
-                    return;
+                let started = Instant::now();
+                let request = PublishRequest { source: launch.source, overlay_gen: launch.overlay_gen, attempts: 1, cancel: &cancel };
+                match relax_compiler::store::makepados_pool().pool_repack_startup_cohort(request, &launch.seal, Path::new("/cache")) {
+                    PublishOutcome::Committed(None) => return,
+                    PublishOutcome::Committed(Some(p)) => {
+                        println!("[jit-boot] startup cohort committed in generation {} in {} ms",
+                            p.selector.current.generation, started.elapsed().as_millis());
+                        return;
+                    }
+                    PublishOutcome::Failed { error: PoolOpError::Pool(PoolError::Cancelled), .. }
+                    | PublishOutcome::Contended { .. } if attempt < MAX_ATTEMPTS => {
+                        println!("[jit-boot] startup repack paused (attempt {attempt}/{MAX_ATTEMPTS}, touch={}, episode={}); retrying when idle",
+                            makepad_os_jit_host::perf_telemetry::is_touch_active(),
+                            relax_compiler::postframe::ui_in_episode());
+                        std::thread::sleep(Duration::from_secs(3));
+                    }
+                    result => {
+                        println!("[jit-boot] startup repack deferred: {result:?}");
+                        return;
+                    }
                 }
             }
+        };
+        repack();
+        // The stage's buffers were the last of the launch. The UI allocates from
+        // its magazines while this thread sorts the free lists.
+        relax_compiler::memstat::release_unused_heap_pages();
+        {
+            let _idle = relax_compiler::pool::suspend();
+            if !record.wait_for_interactive(saved) { return; }
         }
+        // One final replacement for the session, after a quiet interval
+        // long enough to group a sequence of separate interactions.
+        save(false);
     }) {
         println!("[jit-boot] startup repack worker unavailable: {e}");
     }
@@ -628,10 +706,7 @@ pub(super) fn run_pool_launch(
     let hydrate = unit.hydrate.clone();
     let up = Box::into_raw(unit);
     // SAFETY: the launch committed this Unit; it is leaked for the device's lifetime.
-    unsafe {
-        jit::set_runtime_unit(up);
-        relax_compiler::run::set_running_unit(up);
-    }
+    unsafe { super::edits::set_app_unit(pal, up, target) };
     use jit::pool_demand::{CohortPrelink, PrelinkOrder, PrelinkStart};
     let (order, start) = PrelinkOrder::for_launch(pal.cpu_count, closed);
     // SAFETY: take the immutable launch view before the hydrator or any
@@ -639,6 +714,7 @@ pub(super) fn run_pool_launch(
     let prelink = unsafe { jit::pool_demand::prepare_prelink_with_cohort(up, order, Some(Path::new("/cache"))) };
     let CohortPrelink { task, cohort, record, after_present } = prelink
         .unwrap_or(CohortPrelink { task: None, cohort: 0, record: None, after_present: None });
+    if let Some(record) = &record { crate::provided_host::register_early_prelink(record.early_ready()); }
     // The last run's calls through its first steady frames (the page's
     // startup cohort) link before entry, frame-sorted on every core: startup then links
     // nothing on demand. Without one, only a single core replays its order

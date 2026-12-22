@@ -10,6 +10,7 @@ use apple_rtkit::{mailbox, rtkit, BootState, BufferProvider, MailboxKind, MboxMs
 use alloc::{rc::Rc, string::String, vec, vec::Vec};
 use core::cell::{Cell, Ref, RefCell};
 use core::fmt::Write;
+use core::sync::atomic::{AtomicU32, Ordering};
 use makepad_os_core::{ arm64::PteFlags, dtb::{DtbNode, DtbView}};
 use makepad_os_apple_core::apple_dart as dart;
 use makepad_os_apple_core::apple_handoff::{AppleAppliedMode, APPLE_SET_MODE_ERR_UNAVAILABLE};
@@ -592,8 +593,17 @@ fn is_disallowed_during_quiesce(data: u64) -> bool {
             && (pwr == rtkit::PWR_ON || (data as u16) == rtkit::PWR_INIT))
 }
 
+/// Register accesses through a [`DisplayRegs`] that aborted or left their window: the display's
+/// own share of `apple_hw::seam_faults`, so a fault elsewhere in the SoC leaves it running.
+static DISPLAY_MMIO_FAULTS: AtomicU32 = AtomicU32::new(0);
+
+/// Faulted display register accesses since boot.
+fn display_mmio_faults() -> u32 { DISPLAY_MMIO_FAULTS.load(Ordering::Relaxed) }
+
 struct DisplayRegs {
     regs: Regs,
+    /// [`DISPLAY_MMIO_FAULTS`] when this window was mapped: a later display fault fails every
+    /// access through it closed.
     faults: u32,
     inbox_only: Cell<bool>,
     shutdown_monitored: Cell<bool>,
@@ -615,7 +625,7 @@ impl DisplayRegs {
     fn new(regs: Regs) -> Self {
         Self {
             regs,
-            faults: apple_hw::seam_faults(),
+            faults: display_mmio_faults(),
             inbox_only: Cell::new(false),
             shutdown_monitored: Cell::new(false),
             track_session_mgmt: Cell::new(false),
@@ -647,19 +657,37 @@ impl DisplayRegs {
                 self.boot_timed_out.set(true);
             }
         }
-        apple_hw::seam_faults() == self.faults && !apple_hw::serror_pending() && !self.boot_timed_out.get()
+        display_mmio_faults() == self.faults && !apple_hw::serror_pending() && !self.boot_timed_out.get()
+    }
+    /// One read through the seam. The seam counts a failed access and reads all ones, so a
+    /// fault counted while it ran is this read's only if it came back `failed`.
+    fn seam_read<T: PartialEq>(&self, failed: T, access: impl FnOnce(Regs) -> T) -> T {
+        let before = apple_hw::seam_faults();
+        let v = access(self.regs);
+        if v == failed && apple_hw::seam_faults() != before {
+            DISPLAY_MMIO_FAULTS.fetch_add(1, Ordering::Relaxed);
+        }
+        v
+    }
+    /// One write through the seam; a fault counted while it ran is taken as its own.
+    fn seam_write(&self, access: impl FnOnce(Regs)) {
+        let before = apple_hw::seam_faults();
+        access(self.regs);
+        if apple_hw::seam_faults() != before {
+            DISPLAY_MMIO_FAULTS.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 impl Mmio for DisplayRegs {
-    fn r8(&self, off: u32) -> u8 { if self.ok() { self.regs.r8(off) } else { u8::MAX } }
-    fn r16(&self, off: u32) -> u16 { if self.ok() { self.regs.r16(off) } else { u16::MAX } }
+    fn r8(&self, off: u32) -> u8 { if self.ok() { self.seam_read(u8::MAX, |r| r.r8(off)) } else { u8::MAX } }
+    fn r16(&self, off: u32) -> u16 { if self.ok() { self.seam_read(u16::MAX, |r| r.r16(off)) } else { u16::MAX } }
     fn r32(&self, off: u32) -> u32 {
         if self.inbox_only.get() && off == MailboxKind::AscV6.regs().i2a_control { return mailbox::CONTROL_EMPTY; }
-        if self.ok() { self.regs.r32(off) } else { u32::MAX }
+        if self.ok() { self.seam_read(u32::MAX, |r| r.r32(off)) } else { u32::MAX }
     }
     fn r64(&self, off: u32) -> u64 {
         if !self.ok() { return u64::MAX; }
-        let v = self.regs.r64(off);
+        let v = self.seam_read(u64::MAX, |r| r.r64(off));
         let regs = MailboxKind::AscV6.regs();
         if off == regs.i2a_recv0 {
             self.last_i2a_w0.set(v);
@@ -718,9 +746,9 @@ impl Mmio for DisplayRegs {
         }
         v
     }
-    fn w8(&self, off: u32, v: u8) { if self.ok() { self.regs.w8(off, v); } }
-    fn w16(&self, off: u32, v: u16) { if self.ok() { self.regs.w16(off, v); } }
-    fn w32(&self, off: u32, v: u32) { if self.ok() { self.regs.w32(off, v); } }
+    fn w8(&self, off: u32, v: u8) { if self.ok() { self.seam_write(|r| r.w8(off, v)); } }
+    fn w16(&self, off: u32, v: u16) { if self.ok() { self.seam_write(|r| r.w16(off, v)); } }
+    fn w32(&self, off: u32, v: u32) { if self.ok() { self.seam_write(|r| r.w32(off, v)); } }
     fn w64(&self, off: u32, v: u64) {
         if !self.ok() { return; }
         let regs = MailboxKind::AscV6.regs();
@@ -730,9 +758,9 @@ impl Mmio for DisplayRegs {
             } else if off == regs.a2i_send1 {
                 let ep = v as u8;
                 let data = self.last_a2i_w0.get();
-                let i2a_empty = (self.regs.r32(regs.i2a_control) & mailbox::CONTROL_EMPTY) != 0;
-                let a2i_room = (self.regs.r32(regs.a2i_control) & mailbox::CONTROL_FULL) == 0;
-                let a2i_empty = (self.regs.r32(regs.a2i_control) & mailbox::CONTROL_EMPTY) != 0;
+                let i2a_empty = (self.seam_read(u32::MAX, |r| r.r32(regs.i2a_control)) & mailbox::CONTROL_EMPTY) != 0;
+                let a2i_room = (self.seam_read(u32::MAX, |r| r.r32(regs.a2i_control)) & mailbox::CONTROL_FULL) == 0;
+                let a2i_empty = (self.seam_read(u32::MAX, |r| r.r32(regs.a2i_control)) & mailbox::CONTROL_EMPTY) != 0;
                 let ty = rtkit::mgmt_type(data);
                 let pwr = data as u16 & rtkit::PWR_STATE_MASK;
                 if ep == rtkit::EP_MGMT && ty == rtkit::MGMT_AP_PWR_STATE && pwr == rtkit::PWR_QUIESCED {
@@ -750,7 +778,7 @@ impl Mmio for DisplayRegs {
                 }
             }
         }
-        self.regs.w64(off, v);
+        self.seam_write(|r| r.w64(off, v));
     }
 }
 

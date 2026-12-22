@@ -15,6 +15,8 @@ use core::sync::atomic::AtomicU32;
 const AF_UNIX: c_int = 1;
 const SOCK_STREAM: c_int = 1;
 const SOCK_NONBLOCK: c_int = 0o4000;
+const MSG_PEEK: c_int = 0x02;
+const MSG_NOSIGNAL: c_int = 0x4000;
 const POLLHUP: i16 = 0x10;
 const EPIPE: i32 = 32;
 const EPROTONOSUPPORT: i32 = 93;
@@ -64,7 +66,8 @@ impl LocalEnd {
         ready & (want | POLLHUP)
     }
 
-    pub(super) fn read(&self, out: &mut [u8], nonblock: bool) -> isize {
+    pub(super) fn recv(&self, out: &mut [u8], nonblock: bool, flags: c_int) -> isize {
+        if flags & !(MSG_DONTWAIT | MSG_PEEK) != 0 { return fail_long(EOPNOTSUPP); }
         let peer = 1 - self.side;
         loop {
             let seen = GENERATION.load(Ordering::SeqCst);
@@ -72,17 +75,20 @@ impl LocalEnd {
             let queued = &mut pair.queued[peer];
             if !queued.is_empty() || out.is_empty() {
                 let n = out.len().min(queued.len());
-                for (dst, byte) in out.iter_mut().zip(queued.drain(..n)) { *dst = byte; }
+                for (dst, byte) in out.iter_mut().zip(queued.iter()) { *dst = *byte; }
+                if flags & MSG_PEEK == 0 { queued.drain(..n); }
                 return n as isize;
             }
             if pair.done_writing[peer] || pair.done_reading[self.side] { return 0; }
             drop(pair);
-            if nonblock { return fail_long(EAGAIN); }
+            if nonblock || flags & MSG_DONTWAIT != 0 { return fail_long(EAGAIN); }
             crate::pthread::futex_wait(GENERATION.as_ptr(), seen, -1);
         }
     }
 
-    pub(super) fn write(&self, data: &[u8]) -> isize {
+    pub(super) fn send(&self, data: &[u8], flags: c_int) -> isize {
+        // Local writes never block and report a closed peer as EPIPE without a signal.
+        if flags & !(MSG_DONTWAIT | MSG_NOSIGNAL) != 0 { return fail_long(EOPNOTSUPP); }
         let mut pair = self.pair.lock();
         if pair.done_writing[self.side] || pair.done_reading[1 - self.side] { return fail_long(EPIPE); }
         pair.queued[self.side].extend(data);
@@ -165,7 +171,7 @@ pub unsafe extern "C" fn socketpair(domain: c_int, kind: c_int, _protocol: c_int
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_env::{await_parked, TEST_SERIAL};
+    use crate::fs_store::test_env::{await_parked, TEST_SERIAL};
 
     fn errno() -> i32 { unsafe { *__errno_location() } }
 
@@ -173,6 +179,57 @@ mod tests {
         let mut fds = [-1; 2];
         assert_eq!(unsafe { socketpair(AF_UNIX, kind, 0, fds.as_mut_ptr()) }, 0);
         fds
+    }
+
+    #[test]
+    fn unix_stream_send_wakes_a_mixed_poll_and_recv_drains_it() {
+        let _serial = TEST_SERIAL.lock().unwrap();
+        let network = install_socket(7, false);
+        assert!(network >= 0);
+        let [poke, wait] = pair(SOCK_STREAM | 0o2000000);
+        let mut fds = [network, wait].map(|fd| PollFd { fd, events: POLLIN, revents: 0 });
+        let on: c_int = 1;
+        let mut buf = [0u8; 8];
+        // SAFETY: the ioctl value, poll entries and byte buffers live through each call.
+        unsafe {
+            for fd in [poke, wait] {
+                assert_eq!(ioctl(fd, 0x5421, &on as *const c_int as usize), 0);
+            }
+            assert_eq!(poll(fds.as_mut_ptr(), 2, 0), 0);
+            assert_eq!(send(poke, b"x".as_ptr().cast(), 1, MSG_NOSIGNAL), 1);
+            assert_eq!(poll(fds.as_mut_ptr(), 2, 0), 1);
+            assert_eq!((fds[0].revents, fds[1].revents), (0, POLLIN));
+            assert_eq!(recv(wait, buf.as_mut_ptr().cast(), buf.len(), 0), 1);
+            assert_eq!(buf[0], b'x');
+            assert_eq!(recv(wait, buf.as_mut_ptr().cast(), buf.len(), 0), -1);
+            assert_eq!(errno(), EAGAIN);
+            assert_eq!(poll(fds.as_mut_ptr(), 2, 0), 0);
+        }
+        for fd in [network, poke, wait] { assert_eq!(close(fd), 0); }
+    }
+
+    #[test]
+    fn local_message_flags_are_per_call_and_preserve_shutdown() {
+        let _serial = TEST_SERIAL.lock().unwrap();
+        let [a, b] = pair(SOCK_STREAM);
+        let mut buf = [0u8; 4];
+        // SAFETY: the input literal and output buffer cover the requested byte counts.
+        unsafe {
+            assert_eq!(recv(b, buf.as_mut_ptr().cast(), buf.len(), MSG_DONTWAIT), -1);
+            assert_eq!(errno(), EAGAIN);
+            assert_eq!(fcntl(b, 3, 0) & O_NONBLOCK, 0);
+            assert_eq!(send(a, b"go".as_ptr().cast(), 2, MSG_PEEK), -1);
+            assert_eq!(errno(), EOPNOTSUPP);
+            assert_eq!(send(a, b"go".as_ptr().cast(), 2, MSG_DONTWAIT | MSG_NOSIGNAL), 2);
+            assert_eq!(recv(b, buf.as_mut_ptr().cast(), buf.len(), MSG_PEEK), 2);
+            assert_eq!(&buf[..2], b"go");
+            assert_eq!(local_shutdown(a, 1), Some(0));
+            assert_eq!(recv(b, buf.as_mut_ptr().cast(), buf.len(), 0), 2);
+            assert_eq!(recv(b, buf.as_mut_ptr().cast(), buf.len(), 0), 0);
+            assert_eq!(send(a, b"x".as_ptr().cast(), 1, MSG_NOSIGNAL), -1);
+            assert_eq!(errno(), EPIPE);
+        }
+        for fd in [a, b] { assert_eq!(close(fd), 0); }
     }
 
     #[test]

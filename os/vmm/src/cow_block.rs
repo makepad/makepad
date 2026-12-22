@@ -31,7 +31,7 @@ const SLOT: u64 = 2;
 
 /// Which delta slots hold a block. The lowest free one is always next, so the same index
 /// gives the same allocations in the machine that saved it and in every clone.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Slots {
     words: Vec<u64>,
     /// No word before this one has a free bit.
@@ -125,6 +125,28 @@ impl<B: BlockBackend, D: BlockBackend> CowDisk<B, D> {
 
     pub fn delta(&self) -> &D {
         &self.delta
+    }
+
+    /// Host-only commit for a trusted, stopped guest. The caller must own an
+    /// exclusive writable copy of the original base. Ordinary guest flushes
+    /// only reach the delta. On failure keep the destination offline and retry.
+    pub fn commit_to_exclusive(&mut self, destination: &mut impl BlockBackend) -> bool {
+        if destination.len() != self.len { return false; }
+        for (&leaf, entries) in &self.index {
+            for (i, &entry) in entries.iter().enumerate() {
+                if entry == BASE { continue; }
+                let offset = (leaf * LEAF as u64 + i as u64) << self.shift;
+                let len = (self.len - offset).min(1 << self.shift);
+                let buf = &mut self.scratch[..len as usize];
+                if entry == ZERO {
+                    buf.fill(0);
+                } else if !self.delta.read_at((entry - SLOT) << self.shift, buf) {
+                    return false;
+                }
+                if !destination.write_at(offset, buf) { return false; }
+            }
+        }
+        destination.flush()
     }
 
     fn capacity(&self) -> u64 {
@@ -422,6 +444,55 @@ pub struct RamDelta {
 
 /// The unit it shares and frees in: no larger than the smallest block size in common use.
 const CHUNK: usize = BLOCK_4K as usize;
+// The resident heap rounds a power-of-two request plus its allocation
+// header up one quarter step (a 4 KiB payload occupies a 5 KiB block).
+const fn heap_block(bytes: u64) -> u64 { bytes + bytes / 4 }
+
+// Include the separately allocated Arc and Vec, the growing handle and
+// slot tables, and transient fresh-slot records on sequential writes.
+const CHUNK_CHARGE: u64 = heap_block(CHUNK as u64) + 16 * std::mem::size_of::<usize>() as u64;
+
+fn ram_overhead(len: u64, size: u64) -> u64 {
+    let leaves = len.div_ceil(size * LEAF as u64);
+    // One leaf's worth of headroom per leaf for tree nodes, plus
+    // scratch, a partial zero write and one store bounce buffer.
+    leaves * 2 * heap_block(std::mem::size_of::<[u64; LEAF]>() as u64) + 3 * heap_block(size)
+}
+
+impl<B: BlockBackend> CowDisk<B, RamDelta> {
+    /// Size a lazy overlay that can dirty every sector the disk exposes.
+    /// Hosts charge the returned RAM on admission, before guest I/O starts.
+    pub fn with_full_overlay(base: B) -> Option<(Self, u64)> {
+        let chunks = base.len().div_ceil(CHUNK as u64);
+        let budget = chunks.checked_mul(CHUNK_CHARGE)?.checked_add(ram_overhead(base.len(), CHUNK as u64))?;
+        let disk = Self::with_ram_budget(base, budget)?;
+        (disk.delta.len() >= disk.len).then_some((disk, budget))
+    }
+
+    /// Reserve space even for a sparse guest that writes a zero into every
+    /// index leaf. Prefer the block size allowing more independent small writes.
+    pub fn with_ram_budget(base: B, bytes: u64) -> Option<Self> {
+        let capacity = |block: u32| {
+            let size = u64::from(block);
+            let available = bytes.saturating_sub(ram_overhead(base.len(), size));
+            let pages = available / CHUNK_CHARGE;
+            (pages / (size / CHUNK as u64)).min(base.len().div_ceil(size))
+        };
+        let (small, large) = (capacity(BLOCK_4K), capacity(BLOCK_64K));
+        let (slots, block) = if small >= large { (small, BLOCK_4K) } else { (large, BLOCK_64K) };
+        if slots == 0 { return None; }
+        Self::new(base, RamDelta::new(slots * u64::from(block)), block)
+    }
+
+    /// Copy the paused guest's index and share its delta pages until written.
+    /// Each worker owns a separate handle to the immutable base.
+    pub fn fork(&self) -> Self where B: Clone {
+        Self {
+            base: self.base.clone(), delta: self.delta.clone(), len: self.len, shift: self.shift,
+            index: self.index.clone(), slots: self.slots.clone(), full: false, scratch: vec![0; self.scratch.len()],
+        }
+    }
+}
 
 impl RamDelta {
     /// `len` is the most it may hold.
@@ -429,7 +500,7 @@ impl RamDelta {
         Self { len, ..Self::default() }
     }
 
-    /// Host memory the chunks take, shared ones included.
+    /// Payload bytes in allocated chunks, shared ones included. Excludes allocator overhead.
     pub fn resident_bytes(&self) -> u64 {
         self.chunks.iter().flatten().count() as u64 * CHUNK as u64
     }
@@ -533,6 +604,79 @@ mod tests {
         let mut out = vec![0xEE; len];
         assert!(disk.read_at(offset, &mut out), "read {len} at {offset}");
         out
+    }
+
+    #[test]
+    fn ram_forks_inherit_only_the_frozen_target_and_flush_privately() {
+        let image = pattern((3 * B + 512) as usize, 23);
+        let base = Arc::new(std::sync::Mutex::new(VecBlockBackend::new(image.clone())));
+        let mut frozen = CowDisk::with_ram_budget(base.clone(), 1 << 20).unwrap();
+        assert!(frozen.write_at(B - 2, &[1, 2, 3, 4]));
+        let mut a = frozen.fork();
+        let mut b = frozen.fork();
+        assert_eq!(read(&mut a, B - 2, 4), [1, 2, 3, 4]);
+        assert!(a.write_at(B - 2, &[9, 8, 7, 6]));
+        assert!(a.write_zeroes(2 * B, B));
+        assert!(a.write_at(3 * B, &[5; 512]));
+        assert!(a.flush());
+        assert_eq!(read(&mut b, B - 2, 4), [1, 2, 3, 4]);
+        assert_eq!(read(&mut b, 2 * B, 8), image[2 * B as usize..][..8]);
+        assert!(b.discard(0, B));
+        assert!(b.flush());
+        assert_eq!(read(&mut a, B - 2, 4), [9, 8, 7, 6]);
+        assert_eq!(read(&mut frozen, B - 2, 4), [1, 2, 3, 4]);
+        let mut trusted = VecBlockBackend::new(image.clone());
+        assert!(!a.commit_to_exclusive(&mut VecBlockBackend::default()));
+        assert!(a.commit_to_exclusive(&mut trusted));
+        assert_eq!(trusted.bytes, read(&mut a, 0, image.len()));
+        assert_eq!(trusted.flushes, 1);
+        drop((a, b, frozen));
+        assert_eq!(*base.lock().unwrap(), VecBlockBackend::new(image));
+    }
+
+    #[test]
+    fn every_sector_of_a_full_overlay_can_change_in_each_clone() {
+        for len in [512usize, 4096, (2 << 20) + 512] {
+            let base = Arc::new(std::sync::Mutex::new(VecBlockBackend::new(vec![8; len])));
+            let (frozen, charge) = CowDisk::with_full_overlay(base.clone()).unwrap();
+            assert!(charge > len.div_ceil(CHUNK) as u64 * 5120, "data allocation classes plus metadata");
+            assert_eq!(frozen.delta().resident_bytes(), 0);
+            let mut a = frozen.fork();
+            let mut b = frozen.fork();
+            for offset in (0..len).step_by(512) {
+                assert!(a.write_at(offset as u64, &[1; 512]));
+                assert!(b.write_at(offset as u64, &[2; 512]));
+            }
+            assert_eq!(read(&mut a, 0, len), vec![1; len]);
+            assert_eq!(read(&mut b, 0, len), vec![2; len]);
+            assert_eq!(*base.lock().unwrap(), VecBlockBackend::new(vec![8; len]));
+        }
+    }
+
+    #[test]
+    fn ram_budget_includes_the_sparse_zero_index_and_recovers_on_trim() {
+        let disk = || VecBlockBackend::new(vec![3; 4 << 20]);
+        assert!(CowDisk::with_ram_budget(disk(), B).is_none());
+        let budget = 64 << 10;
+        let mut cow = CowDisk::with_ram_budget(disk(), budget).unwrap();
+        assert!(cow.write_zeroes(0, cow.len()));
+        assert_eq!(cow.index.len(), 2);
+        let capacity = cow.capacity();
+        assert!(capacity > 0 && capacity * B < budget);
+        for i in 0..capacity {
+            assert!(cow.write_at(i * B, &[7]));
+        }
+        assert!(!cow.write_at(capacity * B, &[6]));
+        assert!(cow.is_full());
+        assert_eq!(read(&mut cow, capacity * B, 1), [0]);
+        assert_eq!(cow.delta().resident_bytes(), capacity * B);
+        assert!(cow.discard(0, B));
+        assert!(cow.write_at(capacity * B, &[6]));
+        assert_eq!(read(&mut cow, 0, 1), [0]);
+        assert_eq!(read(&mut cow, capacity * B, 1), [6]);
+        assert!(cow.reset());
+        assert_eq!(cow.delta().resident_bytes(), 0);
+        assert_eq!(read(&mut cow, capacity * B, 1), [3]);
     }
 
     /// A base that refuses writes, so a test fails if the overlay ever tries one.

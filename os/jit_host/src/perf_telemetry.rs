@@ -1,6 +1,7 @@
 //! UI and acquisition publish atomic samples. The GPU worker alone owns the rolling window.
 use makepad_os_core::jit_hud::{
     cause_name, classify_spike, HudBarSample, HudLiveMetrics, JitHudInput, SpikeInputs, HUD_BARS,
+    CAUSE_ACQ, CAUSE_GPU, CAUSE_JIT_UI, CAUSE_OK, CAUSE_SCHED, CAUSE_UI, CAUSE_UNKNOWN, CAUSE_VOP,
     SPIKE_THRESHOLD_NS,
 };
 use std::collections::VecDeque;
@@ -80,6 +81,7 @@ pub struct RelaxLiveSnapshot {
     pub ui_wait_ns_total: u64,
     pub owner_wait_ns_total: u64,
     pub fns: u32,
+    pub direct_installs: u64,
     pub o2: u64,
     pub o3: u64,
     pub o3b_done: u64,
@@ -89,6 +91,10 @@ impl From<&JitHudInput> for RelaxLiveSnapshot {
     fn from(j: &JitHudInput) -> Self {
         Self {
             ui_wait_ns_total: j.ui_wait_ns_total, owner_wait_ns_total: j.owner_wait_ns_total,
+            #[cfg(feature = "relax")]
+            direct_installs: relax_compiler::jit::pool_link::direct_installs(),
+            #[cfg(not(feature = "relax"))]
+            direct_installs: 0,
             fns: j.display_fns(), o2: j.o2_done, o3: j.o3_done,
             o3b_done: j.o3b_done, o3b_eligible: j.o3b_eligible,
         }
@@ -161,6 +167,25 @@ impl RingState {
 fn rate(n: u64, elapsed: u64) -> u16 {
     ((u128::from(n)*1_000_000_000 + u128::from(elapsed)/2)/u128::from(elapsed.max(1))).min(u128::from(u16::MAX)) as u16
 }
+
+fn dominant_cause(s: &SpikeInputs) -> u8 {
+    // Keep the HUD's noise floor and fallback when no measured stage explains the frame.
+    // Acquisition age is not time spent blocking the frame.
+    let cause = classify_spike(s);
+    if matches!(cause, CAUSE_OK | CAUSE_UNKNOWN | CAUSE_ACQ) { return cause; }
+    // The waits overlap. Their counters span presents, while CPU covers the
+    // last completed turn. Only subtract them to estimate unaccounted time.
+    let jit = s.jit_ui_wait_ns.max(s.owner_wait_ns);
+    let turn = s.ui_turn_ns.saturating_sub(jit);
+    let ui = if s.ui_cpu_ns == 0 { turn } else { s.ui_cpu_ns };
+    let mut best = (0, cause);
+    for (ns, stage) in [(jit, CAUSE_JIT_UI), (turn.saturating_sub(ui), CAUSE_SCHED), (s.gpu_ns, CAUSE_GPU),
+        (s.vop_wait_ns, CAUSE_VOP), (ui, CAUSE_UI)] {
+        if ns > best.0 { best = (ns, stage); }
+    }
+    best.1
+}
+
 struct Ms(u64);
 impl fmt::Display for Ms {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -207,6 +232,9 @@ impl LiveTelemetry {
     #[cfg_attr(relax, makepad::no_lock)]
     #[cfg_attr(relax, makepad::bounded_loop)]
     pub fn note_ui_turn_begin(&self, now_ns:u64, cpu_word:u32, thread_cpu_ns:u64) {
+        // Every pump step stamps a begin, including nested glyph waits. Only the
+        // app's window submission supplies an end, so these stamps do not pair.
+        if self.ui.begun.load(Ordering::Relaxed) { return; }
         self.ui.start_ns.store(now_ns,Ordering::Relaxed);
         self.ui.start_cpu_ns.store(thread_cpu_ns,Ordering::Relaxed);
         self.ui.start_word.store(cpu_word,Ordering::Relaxed);
@@ -280,7 +308,7 @@ impl LiveTelemetry {
         s.jit_ui_wait_ns = jit.ui_wait_ns_total.saturating_sub(previous.ui_wait_ns_total);
         s.owner_wait_ns = jit.owner_wait_ns_total.saturating_sub(previous.owner_wait_ns_total);
         if acq != [0,0] { s.acq_gap_ns = present_ns.saturating_sub(self.last_acq_ns.load(Ordering::Relaxed)); }
-        let cause = classify_spike(&s);
+        let cause = dominant_cause(&s);
         r.push(FrameRecord { frame_us:(s.frame_ns/1000).min(u64::from(u32::MAX)) as u32,cause });
         let core = Core(r.core);
         let w = &mut r.window;
@@ -295,9 +323,12 @@ impl LiveTelemetry {
         if s.frame_ns > SPIKE_THRESHOLD_NS {
             w.spikes += 1;
             if w.spikes <= MAX_SPIKES_PER_SEC {
-                spike = Some(format!("[perf-spike] f={frame_seq} dt={}ms cause={} ui={}ms(cpu={}ms) gpu={}ms vop={}ms jit_w={}ms own_w={}ms core={core} acq_gap={}ms fns={} o3={}",
+                let wait = if cause != CAUSE_JIT_UI { "" } else if s.owner_wait_ns > s.jit_ui_wait_ns {
+                    " wait=own_w"
+                } else { " wait=jit_w" };
+                spike = Some(format!("[perf-spike] f={frame_seq} dt={}ms cause={}{wait} ui={}ms(cpu={}ms) gpu={}ms vop={}ms jit_w={}ms own_w={}ms core={core} acq_gap={}ms fns={} dem={} o3={}",
                     Ms(s.frame_ns),cause_name(cause),Ms(s.ui_turn_ns),Ms(s.ui_cpu_ns),Ms(gpu_ns),Ms(vop_wait_ns),
-                    Ms(s.jit_ui_wait_ns),Ms(s.owner_wait_ns),Ms(s.acq_gap_ns),jit.fns,jit.o3));
+                    Ms(s.jit_ui_wait_ns),Ms(s.owner_wait_ns),Ms(s.acq_gap_ns),jit.fns,jit.direct_installs.saturating_sub(previous.direct_installs),jit.o3));
             }
         }
         let elapsed = present_ns.saturating_sub(w.start_ns);
@@ -716,14 +747,63 @@ mod tests {
         assert_eq!(t.hud_metrics(1_010_000_000,true).p95_ms_x10,103);
     }
     #[test]
+    fn perf_telemetry_nested_pumps_keep_the_outer_turn_until_submission() {
+        let t = LiveTelemetry::new();
+        let j = RelaxLiveSnapshot::default();
+        t.record_gpu_frame_collect(0,0,0,0,&j,None);
+        t.note_ui_turn_begin(1_000_000,2,2_000_000);
+        t.note_ui_turn_begin(8_000_000,BIG|4,6_000_000);
+        t.note_ui_turn_begin(21_000_000,BIG|4,7_000_000);
+        assert_eq!(t.ui_turns_done(),0);
+        t.note_ui_turn_end(29_000_000,BIG|4,10_000_000);
+        t.note_ui_turn_end(30_000_000,BIG|4,11_000_000);
+        assert_eq!(t.ui_turns_done(),1);
+        let (line,_) = t.record_gpu_frame_collect(1,31_000_000,9_000_000,0,&j,None);
+        let line = line.unwrap();
+        assert!(line.contains("cause=SCHED ui=28.0ms(cpu=8.0ms)"),"{line}");
+        assert!(line.contains("core=A53(2)"),"{line}");
+        t.note_ui_turn_begin(32_000_000,BIG|4,12_000_000);
+        t.note_ui_turn_end(33_000_000,BIG|4,13_000_000);
+        assert_eq!(t.ui_turns_done(),2);
+        assert_eq!(t.ui.turn_ns.load(Ordering::Relaxed),1_000_000);
+    }
+
+    #[test]
+    fn perf_telemetry_spikes_rank_distinct_durations_for_log_and_hud() {
+        for (gpu,vop,jit,owner,cause,wait) in [
+            (9u64,12u64,5u64,4u64,CAUSE_UI,""), (18,12,5,4,CAUSE_GPU,""),
+            (9,18,5,4,CAUSE_VOP,""), (9,12,16,15,CAUSE_JIT_UI," wait=jit_w"),
+            (9,12,5,13,CAUSE_UI,""), (9,12,5,16,CAUSE_JIT_UI," wait=own_w"),
+        ] {
+            let t = LiveTelemetry::new();
+            let mut j = RelaxLiveSnapshot::default();
+            t.record_gpu_frame_collect(0,0,0,0,&j,None);
+            let now = 40_000_000;
+            t.note_ui_turn_begin(now-24_000_000,BIG,0);
+            t.note_ui_turn_end(now,BIG,14_000_000);
+            j.ui_wait_ns_total = jit*1_000_000;
+            j.owner_wait_ns_total = owner*1_000_000;
+            let (line,_) = t.record_gpu_frame_collect(1,now,gpu*1_000_000,vop*1_000_000,&j,None);
+            let line = line.unwrap();
+            assert!(line.contains(&format!("cause={}{wait} ui=",cause_name(cause))),"{line}");
+            assert_eq!(t.hud_metrics(now,true).bars.last().unwrap().cause,cause);
+        }
+    }
+
+    #[test]
     fn perf_telemetry_spike_emits_cause_attributed_log_and_rate_limits() {
         let t = LiveTelemetry::new();
         let mut j = RelaxLiveSnapshot::default();
         for i in 0..=11 {
             j.owner_wait_ns_total += 5_000_000;
+            j.direct_installs += 3;
             let (spike,summary) = t.record_gpu_frame_collect(i,i*100_000_000,0,0,&j,None);
             assert_eq!(spike.is_some(),(1..=4).contains(&i) || i==11);
-            if let Some(line) = spike { assert!(line.contains("dt=100.0ms cause=JIT_UI")); assert!(line.contains("own_w=5.0ms")); }
+            if let Some(line) = spike {
+                assert!(line.contains("dt=100.0ms cause=JIT_UI wait=own_w"));
+                assert!(line.contains("own_w=5.0ms"));
+                assert!(line.contains("fns=0 dem=3 "));
+            }
             if i == 10 { assert!(summary.unwrap().ends_with("spikes=10")); }
         }
     }

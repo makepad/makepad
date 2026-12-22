@@ -169,22 +169,28 @@ pub(crate) mod tests {
 
     /// One selected startup function, transported from generation 7.
     pub(crate) fn pool_archive(target: PoolTarget, app: &str, features: u32, revision: u8) -> Vec<u8> {
+        use makepad_os_core::{jit_manifest::pool_app_digest, pool_wire::{recipe::{AppKey, AppSeal}, Digest32}};
+        let id = |n| Digest32([n; 32]);
+        sealed_pool_archive(target, AppSeal {
+            key: AppKey { app_id_digest: pool_app_digest(app), target_triple_digest: target.digest(), profile_digest: id(1) },
+            source_seal: id(revision), std_digest: id(3), abi: id(4), codegen_id: id(5), host_provided_abi: id(6),
+            feature_flags: u64::from(features), profile_flags: 0, build_env_digest: id(7),
+        })
+    }
+
+    /// [`pool_archive`] of an app sealed as `seal`, with its CPU features.
+    pub(crate) fn sealed_pool_archive(target: PoolTarget, seal: makepad_os_core::pool_wire::recipe::AppSeal) -> Vec<u8> {
         use makepad_os_core::{
             jit_cache_pack::{V2Entry, V2Kind, V2Writer, V2_MIN_CHUNK},
-            jit_manifest::pool_app_digest,
             pool_wire::{
                 frame::PackBuilder, index::{encode_index, AppEntry, Binding, FunctionEntry, Identity, PackEntry, Page, Section},
-                recipe::{AppKey, AppRecipe, AppSeal, Ordinals}, record::{DiagTail, FnRecord, Record, Table},
+                recipe::{AppRecipe, Ordinals}, record::{DiagTail, FnRecord, Record, Table},
                 Digest32, FileId16, FrameLocator, GenTuple, LoweringMode, NeverCancel, PoolFeatureFlags, TierRank, TierVerdict,
             },
         };
         let sha = |bytes: &[u8]| Digest32(Sha256::digest(bytes));
         let id = |n| Digest32([n; 32]);
-        let seal = AppSeal {
-            key: AppKey { app_id_digest: pool_app_digest(app), target_triple_digest: target.digest(), profile_digest: id(1) },
-            source_seal: id(revision), std_digest: id(3), abi: id(4), codegen_id: id(5), host_provided_abi: id(6),
-            feature_flags: u64::from(features), profile_flags: 0, build_env_digest: id(7),
-        };
+        let features = seal.feature_flags as u32;
         let verdict = TierVerdict { rank: TierRank::O3Baseline, mode: LoweringMode::Normal, verified: true, provisional: false,
             counting_eligible: true, capped: false, profile_present: false, profile_gen: 0 };
         let mut body = FnRecord {

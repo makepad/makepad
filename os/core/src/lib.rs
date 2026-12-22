@@ -62,6 +62,7 @@ pub mod kdf;
 pub mod kernel_verify;
 pub mod keymap;
 pub mod keymap_tables;
+pub mod linux_x86;
 pub mod lockdep;
 pub mod lz4_boot;
 #[cfg(any(test, feature = "alloc"))]
@@ -70,6 +71,8 @@ pub mod net_proto;
 pub mod nvme;
 pub mod ota;
 #[cfg(any(test, feature = "alloc"))]
+pub mod ota_patch;
+#[cfg(any(test, feature = "alloc"))]
 pub mod overlay;
 pub mod paging;
 pub mod pci;
@@ -77,6 +80,7 @@ pub mod pci;
 pub mod phys_mmio;
 pub mod policy;
 pub mod r8125;
+pub mod reclaim;
 pub mod rt;
 pub mod safe_hw;
 pub mod self_update;

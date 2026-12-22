@@ -14,7 +14,9 @@
 //! - `apply`: admits no new lease, waits for the running ones (or refuses, unless forced),
 //!   records the staged items for `store_update::commit_staged`, and restarts into the update:
 //!   a trial kexec when a kernel is staged (it commits once healthy, else the known-good slot
-//!   comes back), a reboot otherwise.
+//!   comes back), a reboot otherwise. Once the machine takes the restart, the record stays for
+//!   the next boot to commit and no lease or change is admitted until the machine goes down; a
+//!   refused restart drops the record and admits leases again.
 //! - `discard`: drops what is staged in the store.
 //!
 //! One session at a time: a second client waits for the first.
@@ -79,6 +81,7 @@ pub trait OtaDevice: Send + Sync {
     /// A fresh session nonce, or None when the machine has no entropy to make one.
     fn nonce(&self) -> Option<[u8; 32]>;
     fn status(&self) -> DeviceStatus;
+    fn has_build_disks(&self) -> Result<bool, String>;
     /// Writes a verified kernel image to the inactive A/B slot and returns that slot.
     fn stage_kernel(&self, image: &[u8], sha256: &[u8; 32]) -> Result<char, String>;
     /// A new value of `len` bytes at `key`, replacing any.
@@ -89,8 +92,9 @@ pub trait OtaDevice: Send + Sync {
     fn delete(&self, key: &[u8]) -> Result<(), String>;
     fn delete_prefix(&self, prefix: &[u8]) -> Result<(), String>;
     /// Restarts into the update: a trial kexec under a `trial_s` watchdog when `kernel`, else a
-    /// reboot. Returns only when that failed, with why.
-    fn restart(&self, kernel: bool, trial_s: u32) -> String;
+    /// reboot. `Ok` when the machine took the restart, which may still be under way (an Apple
+    /// Silicon reboot first flushes the store on its service core); `Err` with why it refused.
+    fn restart(&self, kernel: bool, trial_s: u32) -> Result<(), String>;
 }
 
 fn kernel_staged(st: &DeviceStatus) -> bool { st.update == "staging" }
@@ -162,7 +166,7 @@ impl OtaService {
             }
             next += 1;
             let done = match request.verb {
-                Verb::Status => answer(Status::Ok, self.status_json()),
+                Verb::Status => answer(Status::Ok, self.status_json(wire::TEXT_MAX)),
                 Verb::Stage => self.stage(&mut stream, &key, &nonce, &request, &mut buf)?,
                 Verb::Apply => self.apply(&request),
                 Verb::Discard => self.discard(),
@@ -170,12 +174,21 @@ impl OtaService {
             Frame::answer(&request, done.status, &done.text).write_sealed(&mut stream, &key, &nonce).map_err(failed)?;
             if let Some((kernel, trial_s)) = done.restart {
                 let _ = stream.shutdown(Shutdown::Both);
-                let why = self.device.restart(kernel, trial_s);
-                // Still running: the update did not go ahead, so nothing may commit it later.
-                let _ = self.device.delete(OTA_APPLY_KEY);
-                self.leases.reopen();
-                *self.last_error.lock().unwrap() = why.clone();
-                return Err(format!("the restart into the update failed: {why}"));
+                return match self.device.restart(kernel, trial_s) {
+                    // The next boot commits the record. Until the machine goes down, the closed
+                    // lease gate refuses every lease, stage, apply and discard.
+                    Ok(()) => {
+                        self.last_error.lock().unwrap().clear();
+                        Ok(())
+                    }
+                    // Still running: the update did not go ahead, so nothing may commit it later.
+                    Err(why) => {
+                        let _ = self.device.delete(OTA_APPLY_KEY);
+                        self.leases.reopen();
+                        *self.last_error.lock().unwrap() = why.clone();
+                        Err(format!("the restart into the update failed: {why}"))
+                    }
+                };
             }
         }
     }
@@ -192,23 +205,40 @@ impl OtaService {
         if staged.items.is_empty() { self.device.delete(OTA_STAGED_KEY) } else { self.device.put(OTA_STAGED_KEY, &staged.encode()) }
     }
 
-    fn status_json(&self) -> String {
+    /// The status as JSON of at most `max` bytes. `staged_count` counts every staged item; when
+    /// listing them all would pass `max`, `staged` lists the first ones that fit and
+    /// `staged_truncated` says so.
+    fn status_json(&self, max: usize) -> String {
         let st = self.device.status();
         let slot = |s: Option<char>| s.map_or("null".into(), |c| json_str(&c.to_string()));
         let (staged, staged_error) = match self.staged() {
             Ok(record) => (record.items, String::new()),
             Err(e) => (Vec::new(), e),
         };
-        let items: Vec<String> = staged.iter().map(|i| format!(r#"{{"item":{},"len":{},"sha256":"{}"}}"#,
-            json_str(&i.item), i.len, wire::hex(&i.sha256))).collect();
         let apply_pending = matches!(self.device.get(OTA_APPLY_KEY), Ok(Some(_)));
         let (free, total) = st.store.map_or(("null".into(), "null".into()), |(f, t)| (f.to_string(), t.to_string()));
         let last_error = self.last_error.lock().unwrap().clone();
-        format!(
-            r#"{{"hub_rev":{},"deploy_rev":{},"active_slot":{},"trial_slot":{},"update":{},"watchdog":{},"leases":{},"restarting":{},"store_free":{free},"store_total":{total},"staged":[{}],"staged_error":{},"apply_pending":{apply_pending},"last_error":{}}}"#,
+        let mut json = format!(
+            r#"{{"hub_rev":{},"deploy_rev":{},"active_slot":{},"trial_slot":{},"update":{},"watchdog":{},"leases":{},"restarting":{},"store_free":{free},"store_total":{total},"staged":["#,
             json_str(&st.hub_rev), json_str(&st.deploy_rev), slot(st.active_slot), slot(st.trial_slot), json_str(&st.update),
-            st.watchdog, self.leases.active(), self.leases.restarting(), items.join(","), json_str(&staged_error), json_str(&last_error),
-        )
+            st.watchdog, self.leases.active(), self.leases.restarting(),
+        );
+        let tail = |truncated: bool| format!(
+            r#"],"staged_count":{},"staged_truncated":{truncated},"staged_error":{},"apply_pending":{apply_pending},"last_error":{}}}"#,
+            staged.len(), json_str(&staged_error), json_str(&last_error),
+        );
+        // `false` is the longer tail.
+        let room = max.saturating_sub(tail(false).len());
+        let mut listed = 0;
+        for i in &staged {
+            let entry = format!(r#"{}{{"item":{},"len":{},"sha256":"{}"}}"#,
+                if listed == 0 { "" } else { "," }, json_str(&i.item), i.len, wire::hex(&i.sha256));
+            if json.len() + entry.len() > room { break; }
+            json.push_str(&entry);
+            listed += 1;
+        }
+        json.push_str(&tail(listed < staged.len()));
+        json
     }
 
     /// `Err` ends the session: the payload's bytes no longer line up with the frames.
@@ -231,9 +261,23 @@ impl OtaService {
         } else {
             // A replaced item is no longer staged until its new payload is.
             let mut staged = match self.staged() { Ok(s) => s, Err(e) => return Ok(answer(Status::Failed, e)) };
-            if staged.items.iter().any(|i| i.item == item) {
+            let previous = staged.items.len();
+            let replacing = staged.replace_vm(item);
+            if staged.items.len() != previous || staged.items.iter().any(|i| i.item == item) {
                 staged.items.retain(|i| i.item != item);
                 if let Err(e) = self.record(&staged) { return Ok(answer(Status::Failed, e)); }
+            }
+            if replacing {
+                // A shorter upload need not pay for the previous attempt's
+                // unused tail. Only staged guest data can be removed here.
+                if let Err(e) = self.device.delete_prefix(&store_update::stage_key("disk/")) {
+                    return Ok(answer(Status::Failed, e));
+                }
+                for name in store_update::vm::BOOT_FILES {
+                    if let Err(e) = self.device.delete(&store_update::stage_key(name)) {
+                        return Ok(answer(Status::Failed, e));
+                    }
+                }
             }
             match self.device.open(&store_update::stage_key(item), len) {
                 Ok(s) => sink = Some(s),
@@ -305,10 +349,27 @@ impl OtaService {
             if !parsed { return answer(Status::BadRequest, format!("apply takes drain=<s> and trial=<s>, not {word:?}")); }
         }
         let staged = match self.staged() { Ok(s) => s, Err(e) => return answer(Status::Failed, e) };
-        let kernel = kernel_staged(&self.device.status());
+        let status = self.device.status();
+        let kernel = kernel_staged(&status);
         if staged.items.is_empty() && !kernel { return answer(Status::Refused, "nothing is staged"); }
         // The commit at boot refuses a base pack without its HEAD: refuse it here, while it can be fixed.
         let has = |name: &str| staged.items.iter().any(|i| i.item == name);
+        match staged.check_vm() {
+            Err(_) => return answer(Status::Refused, "incomplete VM image, stage the entire verified bundle"),
+            Ok(false) if staged.has_vm_boot_files() => match self.device.has_build_disks() {
+                Ok(true) => return answer(Status::Refused, "installed VM boot files require a complete bundle"),
+                Err(e) => return answer(Status::Failed, e),
+                Ok(false) => {}
+            },
+            Ok(true) => {
+                let Some((free, total)) = status.store else { return answer(Status::Failed, "VM store space unavailable"); };
+                let Ok(needed) = staged.activation_bytes(total) else { return answer(Status::Refused, "invalid staged VM size"); };
+                if free < needed {
+                    return answer(Status::Refused, format!("VM activation needs at least {needed} free bytes and a contiguous run per disk, {free} bytes free"));
+                }
+            }
+            Ok(false) => {}
+        }
         if has("pack/base") && !has("git/HEAD") {
             return answer(Status::Refused, "pack/base needs the git/HEAD of its release staged beside it");
         }
@@ -403,6 +464,18 @@ mod resident {
     }
 
     impl OtaDevice for PalDevice {
+        fn has_build_disks(&self) -> Result<bool, String> {
+            for id in makepad_os_core::store_update::vm::DISKS {
+                let (mut lba, mut blocks, mut len) = (0, 0, 0);
+                match (self.pal.store_find_extent)(id, &mut lba, &mut blocks, &mut len) {
+                    0 => return Ok(true),
+                    rc if i64::from(rc) == -ENOENT => {}
+                    rc => return Err(format!("cannot inspect VM disk (errno {})", -rc)),
+                }
+            }
+            Ok(false)
+        }
+
         fn key(&self) -> Option<[u8; 32]> {
             KEY_PATHS.iter().find_map(|path| {
                 let raw = self.get(path).ok()??;
@@ -430,7 +503,7 @@ mod resident {
             };
             DeviceStatus {
                 hub_rev: env!("MAKEPAD_OS_GIT_REV").into(),
-                deploy_rev: super::super::boot_deploy_key(std_shim::git_head_oid(), std_shim::git_commercial_head_oid()),
+                deploy_rev: super::super::mounted_deploy_key(),
                 active_slot: if rc == 0 { slot(st.active_slot) } else { None },
                 trial_slot: if rc == 0 { slot(st.trial_slot) } else { None },
                 update,
@@ -486,13 +559,19 @@ mod resident {
             checked((self.pal.store_delete_prefix)(prefix.as_ptr(), prefix.len()), "the store cannot drop the staged values")
         }
 
-        fn restart(&self, kernel: bool, trial_s: u32) -> String {
+        /// Zero is a restart under way: Apple Silicon queues its reboot on the service core,
+        /// which flushes the store first. Every other board resets inside the call, and a
+        /// return there is a refusal with a negative errno.
+        fn restart(&self, kernel: bool, trial_s: u32) -> Result<(), String> {
             let rc = if kernel {
                 (self.pal.kernel_self_update_kexec)(trial_s.saturating_mul(1000))
             } else {
                 (self.pal.reboot_mode)(REBOOT_NORMAL)
             };
-            format!("{} returned (errno {})", if kernel { "the trial kexec" } else { "the reboot" }, -rc)
+            match rc {
+                0 => Ok(()),
+                rc => Err(format!("{} returned (errno {})", if kernel { "the trial kexec" } else { "the reboot" }, -rc)),
+            }
         }
     }
 
@@ -536,12 +615,16 @@ mod tests {
     #[derive(Default)]
     struct Mock {
         key: Option<[u8; 32]>,
+        /// Takes a restart and goes down later, as Apple Silicon does; else refuses it.
+        accepts_restart: bool,
         kv: Mutex<BTreeMap<Vec<u8>, Vec<u8>>>,
         kernel: Mutex<Option<[u8; 32]>>,
         chunks: Mutex<Vec<usize>>,
         /// (kernel, trial_s, the apply record at the restart)
         restarts: Mutex<Vec<(bool, u32, Option<Vec<u8>>)>>,
         sessions: AtomicU8,
+        installed: bool,
+        free: Option<u64>,
     }
 
     struct MockSink<'a> {
@@ -564,13 +647,14 @@ mod tests {
     }
 
     impl OtaDevice for Mock {
+        fn has_build_disks(&self) -> Result<bool, String> { Ok(self.installed) }
         fn key(&self) -> Option<[u8; 32]> { self.key }
         fn nonce(&self) -> Option<[u8; 32]> { Some([self.sessions.fetch_add(1, Ordering::Relaxed); 32]) }
         fn status(&self) -> DeviceStatus {
             let staged = self.kernel.lock().unwrap().is_some();
             DeviceStatus {
                 hub_rev: "a".repeat(40), deploy_rev: "b".repeat(40), active_slot: Some('A'), trial_slot: staged.then_some('B'),
-                update: if staged { "staging" } else { "idle" }.into(), watchdog: false, store: Some((1 << 30, 4 << 30)),
+                update: if staged { "staging" } else { "idle" }.into(), watchdog: false, store: Some((self.free.unwrap_or(1 << 30), 4 << 30)),
             }
         }
         fn stage_kernel(&self, image: &[u8], sha256: &[u8; 32]) -> Result<char, String> {
@@ -595,10 +679,10 @@ mod tests {
             self.kv.lock().unwrap().retain(|k, _| !k.starts_with(prefix));
             Ok(())
         }
-        fn restart(&self, kernel: bool, trial_s: u32) -> String {
+        fn restart(&self, kernel: bool, trial_s: u32) -> Result<(), String> {
             let record = self.kv.lock().unwrap().get(OTA_APPLY_KEY).cloned();
             self.restarts.lock().unwrap().push((kernel, trial_s, record));
-            "a test machine does not restart".into()
+            if self.accepts_restart { Ok(()) } else { Err("a test machine does not restart".into()) }
         }
     }
 
@@ -622,7 +706,11 @@ mod tests {
     }
 
     fn rig(key: Option<[u8; 32]>, sessions: usize) -> Rig {
-        let mock = Arc::new(Mock { key, ..Default::default() });
+        rig_on(Mock { key, ..Default::default() }, sessions)
+    }
+
+    fn rig_on(mock: Mock, sessions: usize) -> Rig {
+        let mock = Arc::new(mock);
         for key in PRESERVED { mock.kv.lock().unwrap().insert(key.into(), [&b"kept "[..], key].concat()); }
         let gate = Box::leak(Box::new(Mutex::new(super::super::ActiveLeases::default())));
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -713,6 +801,69 @@ mod tests {
     }
 
     #[test]
+    fn an_interrupted_guest_upload_cannot_drain_a_lease_or_mix_boot_sets() {
+        let mut rig = rig(Some(KEY), 1);
+        let mut c = Client::connect(&rig, KEY);
+        let root = "disk/MKPVMRT1/0000000000000000";
+        let target = "disk/MKPVMTG1/0000000000000000";
+        let part = [5; 4096];
+        let sha = Sha256::digest(&part);
+        for item in ["git/HEAD", root, "vm/initrd", target, "vm/Image-arm64"] {
+            assert_eq!(c.stage(item, &part, sha).status, Status::Ok);
+        }
+        assert!(rig.gate.lock().unwrap().start("busy", || {}));
+        let answer = c.call(Verb::Apply, 0, "drain=0");
+        assert_eq!(answer.status, Status::Refused);
+        assert!(answer.text.contains("incomplete VM image"));
+        assert!(!rig.gate.lock().unwrap().restarting);
+        assert!(rig.mock.restarts.lock().unwrap().is_empty());
+        // A shorter replacement drops the previous guest's initrd and
+        // target, even when the kernel is unchanged.
+        assert_eq!(c.stage(root, &part, sha).status, Status::Ok);
+        for name in ["vm/initrd", target, "vm/Image-arm64"] {
+            assert!(rig.mock.get(&store_update::stage_key(name)).unwrap().is_none());
+        }
+        let staged = || OtaRecord::parse(&rig.mock.kv.lock().unwrap()[OTA_STAGED_KEY]).unwrap();
+        assert_eq!(staged().items.iter().map(|i| i.item.as_str()).collect::<Vec<_>>(), ["git/HEAD", root]);
+        for item in [target, "vm/Image-arm64"] {
+            assert_eq!(c.stage(item, &part, sha).status, Status::Ok);
+        }
+        let receipt = staged().vm_manifest().unwrap();
+        assert_eq!(c.stage(store_update::vm::MANIFEST, &receipt, Sha256::digest(&receipt)).status, Status::Ok);
+        assert_eq!(staged().check_vm(), Ok(true));
+        assert_eq!(c.call(Verb::Apply, 0, "drain=0").status, Status::Busy);
+        drop(c);
+        rig.join();
+        assert!(rig.mock.kv.lock().unwrap().get(OTA_APPLY_KEY).is_none());
+        assert_preserved(&rig.mock);
+    }
+
+    #[test]
+    fn vm_activation_checks_the_current_boot_set_and_store_space_before_drain() {
+        let mock = Mock { key: Some(KEY), installed: true, free: Some(2 * 4096), ..Mock::default() };
+        let mut rig = rig_on(mock, 1);
+        let mut c = Client::connect(&rig, KEY);
+        let part = [5; 4096];
+        let sha = Sha256::digest(&part);
+        assert_eq!(c.stage("vm/Image-arm64", &part, sha).status, Status::Ok);
+        assert_eq!(c.call(Verb::Apply, 0, "").status, Status::Refused);
+        for item in ["disk/MKPVMRT1/0000000000000000", "disk/MKPVMTG1/0000000000000000", "vm/Image-arm64"] {
+            assert_eq!(c.stage(item, &part, sha).status, Status::Ok);
+        }
+        let staged = OtaRecord::parse(&rig.mock.kv.lock().unwrap()[OTA_STAGED_KEY]).unwrap();
+        let receipt = staged.vm_manifest().unwrap();
+        assert_eq!(c.stage(store_update::vm::MANIFEST, &receipt, Sha256::digest(&receipt)).status, Status::Ok);
+        let answer = c.call(Verb::Apply, 0, "");
+        assert_eq!(answer.status, Status::Refused);
+        assert!(answer.text.contains("contiguous"));
+        drop(c);
+        rig.join();
+        assert!(!rig.gate.lock().unwrap().restarting);
+        assert!(rig.mock.restarts.lock().unwrap().is_empty());
+        assert_preserved(&rig.mock);
+    }
+
+    #[test]
     fn streams_stages_and_applies_only_once_the_leases_drain() {
         let mut rig = rig(Some(KEY), 1);
         let mut c = Client::connect(&rig, KEY);
@@ -773,7 +924,8 @@ mod tests {
         assert_eq!(record.overlay, OverlayEdits::Discard);
         assert_eq!(record.items.iter().map(|i| (i.item.as_str(), i.len)).collect::<Vec<_>>(),
             [("sys/makepad-jit.elf", jit.len() as u64), ("pack/base", 9000), ("git/HEAD", head.len() as u64)]);
-        // This machine kept running: the update is not left to commit later, and leases come back.
+        // This machine refused the restart: the update is not left to commit later, and leases
+        // come back.
         assert!(rig.mock.kv.lock().unwrap().get(OTA_APPLY_KEY).is_none());
         assert!(!rig.gate.lock().unwrap().restarting);
         assert_preserved(&rig.mock);
@@ -802,5 +954,66 @@ mod tests {
         assert!(status.text.contains(r#""last_error":"a test machine does not restart""#), "{}", status.text);
         assert!(status.text.contains(r#""apply_pending":false"#), "{}", status.text);
         assert_preserved(&rig.mock);
+    }
+
+    #[test]
+    fn an_accepted_restart_keeps_the_record_for_the_next_boot_and_admits_nothing_meanwhile() {
+        let mut rig = rig_on(Mock { key: Some(KEY), accepts_restart: true, ..Default::default() }, 2);
+        let mut c = Client::connect(&rig, KEY);
+        let pack = vec![7; 5000];
+        assert_eq!(c.stage("cache/code/packs/a.pack", &pack, Sha256::digest(&pack)).status, Status::Ok);
+        let applied = c.call(Verb::Apply, 0, "");
+        assert_eq!(applied.status, Status::Ok, "{}", applied.text);
+        assert_eq!(c.stream.read(&mut [0; 1]).unwrap(), 0, "the device restarts after its answer");
+        // A client that reaches the machine before it goes down.
+        let mut late = Client::connect(&rig, KEY);
+        let status = late.call(Verb::Status, 0, "");
+        for field in [r#""restarting":true"#, r#""apply_pending":true"#, r#""last_error":"""#] {
+            assert!(status.text.contains(field), "{field} in {}", status.text);
+        }
+        let refused = late.stage("cache/code/packs/b.pack", b"b", Sha256::digest(b"b"));
+        assert_eq!((refused.status, refused.text.as_str()), (Status::Refused, "an update is being applied"));
+        for verb in [Verb::Apply, Verb::Discard] {
+            let refused = late.call(verb, FLAG_FORCE, "");
+            assert_eq!((refused.status, refused.text.as_str()), (Status::Refused, "an update is being applied"), "{verb:?}");
+        }
+        drop(late);
+        rig.join();
+        let restarts = rig.mock.restarts.lock().unwrap().clone();
+        assert!(matches!(restarts.as_slice(), [(false, TRIAL_DEFAULT_S, Some(_))]), "{restarts:?}");
+        let kv = rig.mock.kv.lock().unwrap().clone();
+        let record = OtaRecord::parse(kv.get(OTA_APPLY_KEY).expect("the record waits for the next boot")).unwrap();
+        assert_eq!(record.items.iter().map(|i| (i.item.as_str(), i.len)).collect::<Vec<_>>(), [("cache/code/packs/a.pack", 5000)]);
+        assert_eq!(kv[&store_update::stage_key("cache/code/packs/a.pack")], pack);
+        assert!(!kv.contains_key(&store_update::stage_key("cache/code/packs/b.pack")));
+        assert!(rig.gate.lock().unwrap().restarting, "no lease starts before the machine goes down");
+        assert_preserved(&rig.mock);
+    }
+
+    #[test]
+    fn status_lists_a_whole_pool_and_never_outgrows_a_frame() {
+        let mut rig = rig(Some(KEY), 1);
+        let seal = "ab".repeat(32);
+        let mut record = OtaRecord::new(OverlayEdits::Refuse);
+        record.items = (0..1500u64).map(|n| OtaItem { item: format!("cache/codedb/{seal}/{n:05}.meta"), len: n, sha256: [n as u8; 32] }).collect();
+        rig.mock.kv.lock().unwrap().insert(OTA_STAGED_KEY.to_vec(), record.encode());
+        let mut c = Client::connect(&rig, KEY);
+        let status = c.call(Verb::Status, 0, "");
+        assert_eq!(status.status, Status::Ok);
+        assert!(status.text.len() > 64 << 10, "{} bytes", status.text.len());
+        assert_eq!(status.text.matches(r#"{"item":"#).count(), 1500);
+        assert!(status.text.contains(r#""staged_count":1500,"staged_truncated":false,"staged_error":"""#), "{}", &status.text[status.text.len() - 200..]);
+        drop(c);
+        rig.join();
+        // A listing longer than the frame lists the first items that fit, and says so.
+        let service = OtaService::new(rig.mock.clone(), rig.gate);
+        for max in [64 << 10, 4096, 600] {
+            let json = service.status_json(max);
+            assert!(json.len() <= max, "{} > {max}", json.len());
+            let listed = json.matches(r#"{"item":"#).count();
+            assert!(listed < 1500 && (max < 4096 || listed > 0), "{listed} listed in {max}");
+            assert!(json.contains(&format!(r#""staged":[{}"#, if listed == 0 { "]" } else { r#"{"item":"cache/codedb/"# })), "{json}");
+            assert!(json.ends_with(r#""staged_count":1500,"staged_truncated":true,"staged_error":"","apply_pending":false,"last_error":""}"#), "{json}");
+        }
     }
 }

@@ -1,18 +1,20 @@
-//! A VirtIO file system device (device ID 26, tag `"workspace"`) speaking a FUSE 7.31 subset
-//! over an [`FsBackend`]. Slice 3 wires the backend to the copy-on-write workspace; with no
-//! backend the machine has no virtio-fs device at all.
+//! A VirtIO file system device (device ID 26) speaking a FUSE 7.31 subset over an
+//! [`FsBackend`]. A guest can have a workspace and an independent writable lease.
 //!
 //! Served: `INIT`, `DESTROY`, `LOOKUP`, `FORGET`, `BATCH_FORGET`, `GETATTR`, `SETATTR` (size
-//! only), `OPEN`, `READ`, `WRITE`, `RELEASE`, `FLUSH`, `FSYNC`, `OPENDIR`, `READDIR`,
+//! and lease permissions), `OPEN`, `READ`, `WRITE`, `RELEASE`, `FLUSH`, `FSYNC`, `OPENDIR`, `READDIR`,
 //! `RELEASEDIR`, `FSYNCDIR`, `STATFS`, `CREATE`, `MKDIR`, `UNLINK`, `RMDIR`, `RENAME`, `RENAME2`,
-//! `COPY_FILE_RANGE`. Anything else is
+//! `COPY_FILE_RANGE`, `SYMLINK`, `READLINK` and socket `MKNOD`. Anything else is
 //! answered with `ENOSYS`. Names are checked here before a backend sees them (no `/`, no NUL,
 //! not `.` or `..`, at most 255 bytes); reads and writes are capped at [`FS_MAX_IO`].
 
 use crate::guest_mem::GuestMemory;
 use crate::virtio_mmio::{config_bytes, ChainReader, ChainWriter, QueueError, VirtioDevice, Virtqueue, VIRTIO_ID_FS};
+pub use crate::vsock_fs::lease::{LeaseFs, LeaseMount};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const FS_TAG: &str = "workspace";
+pub const LEASE_TAG: &str = "lease";
 pub const FS_ROOT_INO: u64 = 1;
 /// The largest READ or WRITE payload (`max_write`, `max_pages` agree).
 pub const FS_MAX_IO: u32 = 128 * 1024;
@@ -20,6 +22,7 @@ const NAME_MAX: usize = 255;
 
 pub const ENOENT: i32 = 2;
 pub const EIO: i32 = 5;
+pub const EBADF: i32 = 9;
 pub const EEXIST: i32 = 17;
 pub const ENOTDIR: i32 = 20;
 pub const EISDIR: i32 = 21;
@@ -30,8 +33,11 @@ pub const ENOSYS: i32 = 38;
 pub const ENOTEMPTY: i32 = 39;
 pub const EOPNOTSUPP: i32 = 95;
 
+pub const S_IFMT: u32 = 0o170000;
 pub const S_IFDIR: u32 = 0o040000;
 pub const S_IFREG: u32 = 0o100000;
+pub const S_IFLNK: u32 = 0o120000;
+pub const S_IFSOCK: u32 = 0o140000;
 pub const RENAME_NOREPLACE: u32 = 1;
 pub const RENAME_EXCHANGE: u32 = 2;
 
@@ -44,6 +50,9 @@ mod op {
     pub const FORGET: u32 = 2;
     pub const GETATTR: u32 = 3;
     pub const SETATTR: u32 = 4;
+    pub const READLINK: u32 = 5;
+    pub const SYMLINK: u32 = 6;
+    pub const MKNOD: u32 = 8;
     pub const MKDIR: u32 = 9;
     pub const UNLINK: u32 = 10;
     pub const RMDIR: u32 = 11;
@@ -67,22 +76,64 @@ mod op {
     pub const COPY_FILE_RANGE: u32 = 47;
 }
 
+/// Linux timespec: signed Unix seconds and a nonnegative fraction.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FsTime {
+    pub secs: i64,
+    pub nanos: u32,
+}
+
+impl From<SystemTime> for FsTime {
+    fn from(time: SystemTime) -> Self {
+        match time.duration_since(UNIX_EPOCH) {
+            Ok(d) => Self { secs: d.as_secs() as i64, nanos: d.subsec_nanos() },
+            Err(e) => {
+                let d = e.duration();
+                let nanos = d.subsec_nanos();
+                let secs = 0u64.wrapping_sub(d.as_secs()).wrapping_sub(u64::from(nanos != 0));
+                Self { secs: secs as i64, nanos: if nanos == 0 { 0 } else { 1_000_000_000 - nanos } }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FsTimes<T = FsTime> {
+    pub atime: T,
+    pub mtime: T,
+    pub ctime: T,
+}
+
+impl<T: Copy> FsTimes<T> {
+    pub fn all(time: T) -> Self {
+        Self { atime: time, mtime: time, ctime: time }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FsSetAttr {
+    pub size: Option<u64>,
+    pub mode: Option<u32>,
+    pub times: FsTimes<Option<FsTime>>,
+}
+
 /// What the guest sees of an inode.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FsAttr {
     pub ino: u64,
     pub size: u64,
-    /// `S_IFDIR` or `S_IFREG` with permission bits.
+    /// Linux file type and permission bits.
     pub mode: u32,
     pub nlink: u32,
-    pub mtime_s: u64,
+    pub times: FsTimes,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FsDirEntry {
     pub ino: u64,
     pub name: Vec<u8>,
-    pub is_dir: bool,
+    /// The file type bits of `FsAttr::mode`.
+    pub kind: u32,
 }
 
 /// The file system behind the device. Errors are positive errno values. Inode 1 is the root.
@@ -101,6 +152,23 @@ pub trait FsBackend: Send {
     fn read_only(&self) -> bool {
         false
     }
+    /// Validity of positive directory entries and attributes. An ENOENT reply
+    /// carries no validity period, so a later lookup reaches the backend.
+    fn cache_valid_s(&self) -> u64 {
+        1
+    }
+    /// Host-appended, guest-read-only files bypass the guest page cache.
+    fn host_stream(&self, _ino: u64) -> bool {
+        false
+    }
+    /// OPEN adds one handle. CREATE returns an already open file.
+    fn open(&mut self, _ino: u64) -> Result<(), i32> {
+        Ok(())
+    }
+    fn release(&mut self, _ino: u64) -> Result<(), i32> {
+        Ok(())
+    }
+    fn forget(&mut self, _ino: u64, _count: u64) {}
     fn write(&mut self, _ino: u64, _offset: u64, _data: &[u8]) -> Result<u32, i32> {
         Err(EROFS)
     }
@@ -109,6 +177,16 @@ pub trait FsBackend: Send {
     }
     fn mkdir(&mut self, _parent: u64, _name: &[u8], _mode: u32) -> Result<FsAttr, i32> {
         Err(EROFS)
+    }
+    /// Only the guest kernel binds and connects sockets.
+    fn socket(&mut self, _parent: u64, _name: &[u8], _mode: u32) -> Result<FsAttr, i32> {
+        Err(EROFS)
+    }
+    fn symlink(&mut self, _parent: u64, _name: &[u8], _target: &[u8]) -> Result<FsAttr, i32> {
+        Err(EROFS)
+    }
+    fn readlink(&mut self, _ino: u64) -> Result<Vec<u8>, i32> {
+        Err(EINVAL)
     }
     fn unlink(&mut self, _parent: u64, _name: &[u8]) -> Result<(), i32> {
         Err(EROFS)
@@ -122,6 +200,15 @@ pub trait FsBackend: Send {
     }
     fn truncate(&mut self, _ino: u64, _size: u64) -> Result<FsAttr, i32> {
         Err(EROFS)
+    }
+    fn setattr(&mut self, ino: u64, change: FsSetAttr) -> Result<FsAttr, i32> {
+        if change.mode.is_some() || change.times != FsTimes::default() {
+            return Err(EOPNOTSUPP);
+        }
+        match change.size {
+            Some(size) => self.truncate(ino, size),
+            None => self.getattr(ino),
+        }
     }
     fn flush(&mut self, _ino: u64) -> Result<(), i32> {
         Ok(())
@@ -174,45 +261,84 @@ fn rename(backend: &mut dyn FsBackend, parent: u64, body: &[u8], opcode: u32) ->
     Ok(Vec::new())
 }
 
+// fuse_setattr_in, protocol 7.31. Validate the whole request before any
+// truncate. FH and LOCKOWNER are context, not changes to file ownership.
+fn setattr_in(node: u64, b: &[u8]) -> Result<FsSetAttr, i32> {
+    const MODE: u32 = 1;
+    const SIZE: u32 = 1 << 3;
+    const ATIME: u32 = 1 << 4;
+    const MTIME: u32 = 1 << 5;
+    const FH: u32 = 1 << 6;
+    const ATIME_NOW: u32 = 1 << 7;
+    const MTIME_NOW: u32 = 1 << 8;
+    const LOCKOWNER: u32 = 1 << 9;
+    const CTIME: u32 = 1 << 10;
+    if b.len() != 88 { return Err(EINVAL); }
+    let valid = u32_at(b, 0);
+    if valid & FH != 0 && u64_at(b, 8) != node { return Err(EBADF); }
+    if valid & !(MODE | SIZE | ATIME | MTIME | FH | ATIME_NOW | MTIME_NOW | LOCKOWNER | CTIME) != 0 {
+        return Err(EOPNOTSUPP);
+    }
+    let now = (valid & (ATIME_NOW | MTIME_NOW) != 0).then(|| FsTime::from(SystemTime::now()));
+    let stamp = |field, current, seconds, nanos| {
+        if valid & current != 0 { return Ok(now); }
+        if valid & field == 0 { return Ok(None); }
+        let nanos = u32_at(b, nanos);
+        if nanos >= 1_000_000_000 { return Err(EINVAL); }
+        Ok(Some(FsTime { secs: u64_at(b, seconds) as i64, nanos }))
+    };
+    Ok(FsSetAttr {
+        size: (valid & SIZE != 0).then(|| u64_at(b, 16)),
+        mode: (valid & MODE != 0).then(|| u32_at(b, 68)),
+        times: FsTimes {
+            atime: stamp(ATIME, ATIME_NOW, 32, 56)?,
+            mtime: stamp(MTIME, MTIME_NOW, 40, 60)?,
+            ctime: stamp(CTIME, 0, 48, 64)?,
+        },
+    })
+}
+
 fn attr_bytes(a: &FsAttr) -> [u8; FUSE_ATTR] {
     let mut b = [0u8; FUSE_ATTR];
     b[0..8].copy_from_slice(&a.ino.to_le_bytes());
     b[8..16].copy_from_slice(&a.size.to_le_bytes());
     b[16..24].copy_from_slice(&a.size.div_ceil(512).to_le_bytes());
-    for t in [24, 32, 40] {
-        b[t..t + 8].copy_from_slice(&a.mtime_s.to_le_bytes());
+    for (i, time) in [a.times.atime, a.times.mtime, a.times.ctime].into_iter().enumerate() {
+        b[24 + i * 8..32 + i * 8].copy_from_slice(&time.secs.to_le_bytes());
+        b[48 + i * 4..52 + i * 4].copy_from_slice(&time.nanos.to_le_bytes());
     }
     b[60..64].copy_from_slice(&a.mode.to_le_bytes());
-    b[64..68].copy_from_slice(&a.nlink.max(1).to_le_bytes());
+    b[64..68].copy_from_slice(&a.nlink.to_le_bytes());
     b[80..84].copy_from_slice(&4096u32.to_le_bytes()); // blksize
     b
 }
 
-/// `fuse_entry_out`: nodeid, generation, validity (1 s), attr.
-fn entry_out(a: &FsAttr) -> Vec<u8> {
+/// `fuse_entry_out`: nodeid, generation, validity, attr.
+fn entry_out(a: &FsAttr, validity: u64) -> Vec<u8> {
     let mut out = Vec::with_capacity(40 + FUSE_ATTR);
     out.extend_from_slice(&a.ino.to_le_bytes());
     out.extend_from_slice(&0u64.to_le_bytes());
-    out.extend_from_slice(&1u64.to_le_bytes());
-    out.extend_from_slice(&1u64.to_le_bytes());
+    out.extend_from_slice(&validity.to_le_bytes());
+    out.extend_from_slice(&validity.to_le_bytes());
     out.extend_from_slice(&[0; 8]);
     out.extend_from_slice(&attr_bytes(a));
     out
 }
 
 /// `fuse_attr_out`.
-fn attr_out(a: &FsAttr) -> Vec<u8> {
+fn attr_out(a: &FsAttr, validity: u64) -> Vec<u8> {
     let mut out = Vec::with_capacity(16 + FUSE_ATTR);
-    out.extend_from_slice(&1u64.to_le_bytes());
+    out.extend_from_slice(&validity.to_le_bytes());
     out.extend_from_slice(&[0; 8]);
     out.extend_from_slice(&attr_bytes(a));
     out
 }
 
 /// `fuse_open_out` with the inode as file handle.
-fn open_out(fh: u64) -> Vec<u8> {
+fn open_out(fh: u64, direct: bool) -> Vec<u8> {
     let mut out = fh.to_le_bytes().to_vec();
-    out.extend_from_slice(&[0; 8]);
+    out.extend_from_slice(&u32::from(direct).to_le_bytes()); // FOPEN_DIRECT_IO
+    out.extend_from_slice(&[0; 4]);
     out
 }
 
@@ -227,6 +353,10 @@ pub struct VirtioFsDevice {
 crate::snapshot::state_fields!(VirtioFsDevice { tag, errors });
 
 impl VirtioFsDevice {
+    pub(crate) fn tag(&self) -> [u8; 36] {
+        self.tag
+    }
+
     pub fn new(tag: &str, backend: Box<dyn FsBackend>) -> Self {
         let mut bytes = [0u8; 36];
         let len = tag.len().min(36);
@@ -237,9 +367,22 @@ impl VirtioFsDevice {
     /// Serves one request; `None` for requests that get no reply (FORGET).
     fn handle(&mut self, opcode: u32, node: u64, body: &[u8]) -> Option<Result<Vec<u8>, i32>> {
         let b = &mut self.backend;
-        let dir_of = |b: &mut Box<dyn FsBackend>, ino: u64| b.getattr(ino).and_then(|a| if a.mode & S_IFDIR != 0 { Ok(a) } else { Err(ENOTDIR) });
+        let dir_of = |b: &mut Box<dyn FsBackend>, ino: u64| b.getattr(ino).and_then(|a| if a.mode & S_IFMT == S_IFDIR { Ok(a) } else { Err(ENOTDIR) });
         Some(match opcode {
-            op::FORGET | op::BATCH_FORGET => return None,
+            op::FORGET => {
+                if body.len() == 8 {
+                    b.forget(node, u64_at(body, 0));
+                }
+                return None;
+            }
+            op::BATCH_FORGET => {
+                if body.len() >= 8 && (body.len() - 8) as u64 == u64::from(u32_at(body, 0)) * 16 {
+                    for entry in body[8..].chunks_exact(16) {
+                        b.forget(u64_at(entry, 0), u64_at(entry, 8));
+                    }
+                }
+                return None;
+            }
             op::INIT => {
                 if u32_at(body, 0) != 7 {
                     Err(EINVAL)
@@ -256,20 +399,43 @@ impl VirtioFsDevice {
                     Ok(out)
                 }
             }
-            op::DESTROY | op::RELEASE | op::RELEASEDIR | op::FSYNCDIR => Ok(Vec::new()),
+            op::DESTROY | op::RELEASEDIR | op::FSYNCDIR => Ok(Vec::new()),
+            op::READ | op::WRITE | op::RELEASE | op::FLUSH | op::FSYNC if u64_at(body, 0) != node => Err(EBADF),
+            op::RELEASE if body.len() != 24 => Err(EINVAL),
+            op::RELEASE => b.release(node).map(|_| Vec::new()),
             op::FLUSH | op::FSYNC => b.flush(node).map(|_| Vec::new()),
-            op::LOOKUP => name_at(body, 0).and_then(|name| b.lookup(node, name)).map(|a| entry_out(&a)),
-            op::GETATTR => b.getattr(node).map(|a| attr_out(&a)),
-            op::SETATTR if b.read_only() => Err(EROFS),
-            op::SETATTR => {
-                const FATTR_SIZE: u32 = 1 << 3;
-                let result = if u32_at(body, 0) & FATTR_SIZE != 0 { b.truncate(node, u64_at(body, 16)) } else { b.getattr(node) };
-                result.map(|a| attr_out(&a))
+            op::LOOKUP => name_at(body, 0).and_then(|name| b.lookup(node, name)).map(|a| entry_out(&a, b.cache_valid_s())),
+            op::READLINK if !body.is_empty() => Err(EINVAL),
+            op::READLINK => b.readlink(node),
+            op::MKNOD | op::SYMLINK if b.read_only() => Err(EROFS),
+            // fuse_mknod_in has mode, rdev, umask and padding. INIT does
+            // not request FUSE_DONT_MASK, so mode already includes the umask.
+            op::MKNOD => name_at(body, 16).and_then(|name| {
+                let mode = u32_at(body, 0);
+                if mode & S_IFMT != S_IFSOCK { return Err(EOPNOTSUPP); }
+                if u32_at(body, 4) != 0 { return Err(EINVAL); }
+                b.socket(node, name, mode)
+            }).map(|a| entry_out(&a, b.cache_valid_s())),
+            op::SYMLINK => {
+                let mut fields = body.splitn(2, |&c| c == 0);
+                check_name(fields.next().unwrap_or_default()).and_then(|name| {
+                    let target = fields.next().and_then(|s| s.strip_suffix(&[0])).ok_or(EINVAL)?;
+                    b.symlink(node, name, target)
+                }).map(|a| entry_out(&a, b.cache_valid_s()))
             }
+            op::GETATTR => b.getattr(node).map(|a| attr_out(&a, b.cache_valid_s())),
+            op::SETATTR if b.read_only() || b.host_stream(node) => Err(EROFS),
+            op::SETATTR => setattr_in(node, body).and_then(|change| b.setattr(node, change))
+                .map(|a| attr_out(&a, b.cache_valid_s())),
             // Linux O_ACCMODE and O_TRUNC. Even a read-only open can ask to truncate.
-            op::OPEN if b.read_only() && u32_at(body, 0) & (3 | 0o1000) != 0 => Err(EROFS),
-            op::OPEN => b.getattr(node).and_then(|a| if a.mode & S_IFDIR != 0 { Err(EISDIR) } else { Ok(open_out(node)) }),
-            op::OPENDIR => dir_of(b, node).map(|_| open_out(node)),
+            op::OPEN if u32_at(body, 0) & (3 | 0o1000) != 0 && (b.read_only() || b.host_stream(node)) => Err(EROFS),
+            op::OPEN => b.getattr(node).and_then(|a| {
+                if a.mode & S_IFMT == S_IFDIR { return Err(EISDIR); }
+                if a.mode & S_IFMT != S_IFREG { return Err(EBADF); }
+                b.open(node)?;
+                Ok(open_out(node, b.host_stream(node)))
+            }),
+            op::OPENDIR => dir_of(b, node).map(|_| open_out(node, false)),
             op::READ => b.read(node, u64_at(body, 8), u32_at(body, 16).min(FS_MAX_IO)).map(|mut data| {
                 data.truncate(u32_at(body, 16).min(FS_MAX_IO) as usize);
                 data
@@ -298,7 +464,7 @@ impl VirtioFsDevice {
                     out.extend_from_slice(&e.ino.to_le_bytes());
                     out.extend_from_slice(&offset.to_le_bytes());
                     out.extend_from_slice(&(e.name.len() as u32).to_le_bytes());
-                    out.extend_from_slice(&if e.is_dir { 4u32 } else { 8 }.to_le_bytes()); // DT_DIR, DT_REG
+                    out.extend_from_slice(&(e.kind >> 12).to_le_bytes()); // Linux DT_* from S_IF*
                     out.extend_from_slice(&e.name);
                     out.resize(out.len().div_ceil(8) * 8, 0);
                 }
@@ -312,11 +478,11 @@ impl VirtioFsDevice {
                 Ok(out)
             }
             op::CREATE => name_at(body, 16).and_then(|name| b.create(node, name, u32_at(body, 4))).map(|a| {
-                let mut out = entry_out(&a);
-                out.extend_from_slice(&open_out(a.ino));
+                let mut out = entry_out(&a, b.cache_valid_s());
+                out.extend_from_slice(&open_out(a.ino, false));
                 out
             }),
-            op::MKDIR => name_at(body, 8).and_then(|name| b.mkdir(node, name, u32_at(body, 0))).map(|a| entry_out(&a)),
+            op::MKDIR => name_at(body, 8).and_then(|name| b.mkdir(node, name, u32_at(body, 0))).map(|a| entry_out(&a, b.cache_valid_s())),
             op::UNLINK => name_at(body, 0).and_then(|name| b.unlink(node, name)).map(|_| Vec::new()),
             op::RMDIR => name_at(body, 0).and_then(|name| b.rmdir(node, name)).map(|_| Vec::new()),
             op::RENAME | op::RENAME2 => rename(b.as_mut(), node, body, opcode),
@@ -374,8 +540,8 @@ impl VirtioDevice for VirtioFsDevice {
                     let mut body = vec![0u8; body_len as usize];
                     reader.read(mem, &mut body)?;
                     // A truncated request must never turn into a different valid mutation.
-                    let reply = if len != FUSE_IN_HEADER as u64 + body_len && !matches!(opcode, op::FORGET | op::BATCH_FORGET) {
-                        Some(Err(EINVAL))
+                    let reply = if len != FUSE_IN_HEADER as u64 + body_len {
+                        (!matches!(opcode, op::FORGET | op::BATCH_FORGET)).then_some(Err(EINVAL))
                     } else {
                         self.handle(opcode, node, &body)
                     };
@@ -432,8 +598,8 @@ mod tests {
         }
         fn getattr(&mut self, ino: u64) -> Result<FsAttr, i32> {
             match ino {
-                1 => Ok(FsAttr { ino, size: 0, mode: S_IFDIR | 0o755, nlink: 2, mtime_s: 0 }),
-                2 => Ok(FsAttr { ino, size: 11, mode: S_IFREG | 0o644, nlink: 1, mtime_s: 0 }),
+                1 => Ok(FsAttr { ino, size: 0, mode: S_IFDIR | 0o755, nlink: 2, times: FsTimes::default() }),
+                2 => Ok(FsAttr { ino, size: 11, mode: S_IFREG | 0o644, nlink: 1, times: FsTimes::default() }),
                 _ => Err(ENOENT),
             }
         }
@@ -441,7 +607,7 @@ mod tests {
             Ok(b"hello world".iter().skip(offset as usize).take(size as usize).copied().collect())
         }
         fn readdir(&mut self, _ino: u64) -> Result<Vec<FsDirEntry>, i32> {
-            Ok(vec![FsDirEntry { ino: 2, name: b"hello.txt".to_vec(), is_dir: false }])
+            Ok(vec![FsDirEntry { ino: 2, name: b"hello.txt".to_vec(), kind: S_IFREG }])
         }
     }
 
@@ -463,6 +629,381 @@ mod tests {
         assert_eq!(restored.backend.lookup(1, b"fresh").unwrap().ino, 3);
     }
 
+    #[test]
+    fn lease_streams_are_uncached_host_owned_and_visible_after_append() {
+        use std::fs;
+        use std::io::Write;
+        let root = std::env::temp_dir().join(format!("vmm-streams-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let mount = LeaseMount::default();
+        let mut dev = VirtioFsDevice::new(LEASE_TAG, Box::new(mount.fs()));
+        assert!(dev.handle(op::GETATTR, 1, &[]).unwrap().is_ok());
+        mount.bind(&root).unwrap();
+        for name in ["told", "yield"] {
+            let path = root.join(name);
+            let lookup = format!("{name}\0");
+            assert_eq!(dev.handle(op::LOOKUP, 1, lookup.as_bytes()), Some(Err(ENOENT)));
+            fs::write(&path, b"one").unwrap();
+            let entry = dev.handle(op::LOOKUP, 1, lookup.as_bytes()).unwrap().unwrap();
+            assert_eq!((u64_at(&entry, 16), u64_at(&entry, 24)), (0, 0));
+            let ino = u64_at(&entry, 0);
+            let open = dev.handle(op::OPEN, ino, &[]).unwrap().unwrap();
+            assert_eq!(u32_at(&open, 8), 1);
+            for flags in [1u32, 2, 0o1000] {
+                assert_eq!(dev.handle(op::OPEN, ino, &flags.to_le_bytes()), Some(Err(EROFS)));
+            }
+            assert_eq!(dev.handle(op::SETATTR, ino, &[]), Some(Err(EROFS)));
+            let mut read = [0; 40];
+            read[0..8].copy_from_slice(&ino.to_le_bytes());
+            read[16..20].copy_from_slice(&8u32.to_le_bytes());
+            assert_eq!(dev.handle(op::READ, ino, &read).unwrap().unwrap(), b"one");
+            fs::OpenOptions::new().append(true).open(path).unwrap().write_all(b"two").unwrap();
+            read[8..16].copy_from_slice(&3u64.to_le_bytes());
+            assert_eq!(dev.handle(op::READ, ino, &read).unwrap().unwrap(), b"two");
+            let attr = dev.handle(op::GETATTR, ino, &[]).unwrap().unwrap();
+            assert_eq!((u64_at(&attr, 0), u64_at(&attr, 24)), (0, 6));
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    fn lease_device(name: &str) -> (std::path::PathBuf, LeaseMount, VirtioFsDevice, u64) {
+        let root = std::env::temp_dir().join(format!("vmm-fuse-{name}-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(root.join("tmp")).unwrap();
+        let mount = LeaseMount::default();
+        mount.bind(&root).unwrap();
+        let mut dev = VirtioFsDevice::new(LEASE_TAG, Box::new(mount.fs()));
+        let tmp = u64_at(&dev.handle(op::LOOKUP, FS_ROOT_INO, b"tmp\0").unwrap().unwrap(), 0);
+        (root, mount, dev, tmp)
+    }
+
+    fn create_file(dev: &mut VirtioFsDevice, dir: u64, name: &[u8], mode: u32) -> u64 {
+        let mut create = vec![0; 16];
+        create[..4].copy_from_slice(&2u32.to_le_bytes()); // O_RDWR
+        create[4..8].copy_from_slice(&(S_IFREG | mode).to_le_bytes());
+        create.extend_from_slice(name);
+        let out = dev.handle(op::CREATE, dir, &create).unwrap().unwrap();
+        let ino = u64_at(&out, 0);
+        assert_eq!(u32_at(&out, 40 + 60), S_IFREG | mode);
+        assert_eq!(u64_at(&out, 40 + FUSE_ATTR), ino);
+        ino
+    }
+
+    fn file_request(ino: u64, len: usize) -> Vec<u8> {
+        let mut body = vec![0; len];
+        body[..8].copy_from_slice(&ino.to_le_bytes());
+        body
+    }
+
+    fn write_file(dev: &mut VirtioFsDevice, ino: u64, data: &[u8]) {
+        let mut body = file_request(ino, 40);
+        body[16..20].copy_from_slice(&(data.len() as u32).to_le_bytes());
+        body.extend_from_slice(data);
+        assert_eq!(u32_at(&dev.handle(op::WRITE, ino, &body).unwrap().unwrap(), 0) as usize, data.len());
+    }
+
+    #[test]
+    fn lease_setattr_times_survive_forget_and_follow_content_changes() {
+        let (root, _, mut dev, tmp) = lease_device("mtime");
+        let ino = create_file(&mut dev, tmp, b"loader\0", 0o644);
+        write_file(&mut dev, ino, b"old");
+        let path = root.join("tmp/loader");
+        let backing = || FsTime::from(std::fs::metadata(&path).unwrap().modified().unwrap());
+        let before = backing();
+        let mtime = |a: &[u8]| FsTime { secs: u64_at(a, 32) as i64, nanos: u32_at(a, 52) };
+        let stamp = FsTime { secs: 1_600_000_000, nanos: 123_456_789 };
+        let mut set = [0; 88];
+        set[0] = (1 << 5) | (1 << 6); // FATTR_MTIME | FATTR_FH
+        set[8..16].copy_from_slice(&ino.to_le_bytes());
+        set[40..48].copy_from_slice(&stamp.secs.to_le_bytes());
+        set[60..64].copy_from_slice(&stamp.nanos.to_le_bytes());
+        let out = dev.handle(op::SETATTR, ino, &set).unwrap().unwrap();
+        assert_eq!(mtime(&out[16..]), stamp);
+        assert_eq!(backing(), before, "guest metadata does not stamp the host file");
+        dev.handle(op::RELEASE, ino, &file_request(ino, 24)).unwrap().unwrap();
+        assert_eq!(dev.handle(op::FORGET, ino, &1u64.to_le_bytes()), None);
+        let entry = dev.handle(op::LOOKUP, tmp, b"loader\0").unwrap().unwrap();
+        assert_eq!((u64_at(&entry, 0), mtime(&entry[40..])), (ino, stamp));
+        dev.handle(op::OPEN, ino, &[0; 8]).unwrap().unwrap();
+        write_file(&mut dev, ino, b"new");
+        dev.handle(op::RELEASE, ino, &file_request(ino, 24)).unwrap().unwrap();
+        let out = dev.handle(op::GETATTR, ino, &[]).unwrap().unwrap();
+        assert_eq!(mtime(&out[16..]), backing());
+        assert_ne!(mtime(&out[16..]), stamp);
+        // A combined size + mtime request applies the explicit time last.
+        set[0] = (1 << 3) | (1 << 5);
+        set[16] = 2;
+        let out = dev.handle(op::SETATTR, ino, &set).unwrap().unwrap();
+        assert_eq!((u64_at(&out, 24), mtime(&out[16..])), (2, stamp));
+        set[0] = 1 << 3;
+        set[16] = 1;
+        let out = dev.handle(op::SETATTR, ino, &set).unwrap().unwrap();
+        assert_eq!((u64_at(&out, 24), mtime(&out[16..])), (1, backing()));
+        assert_eq!(dev.handle(op::FORGET, ino, &1u64.to_le_bytes()), None);
+        assert_eq!(dev.handle(op::GETATTR, ino, &[]), Some(Err(ENOENT)));
+        let dir = dev.backend.mkdir(tmp, b"dir", 0o755).unwrap().ino;
+        set[0] = 1 << 5;
+        dev.handle(op::SETATTR, dir, &set).unwrap().unwrap();
+        assert_eq!(dev.backend.getattr(dir).unwrap().times.mtime, stamp);
+        dev.backend.symlink(dir, b"link", b"../loader").unwrap();
+        assert_ne!(dev.backend.getattr(dir).unwrap().times.mtime, stamp);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn lease_time_updates_validate_the_whole_request() {
+        let (root, _, mut dev, tmp) = lease_device("times");
+        let ino = create_file(&mut dev, tmp, b"x\0", 0o600);
+        write_file(&mut dev, ino, b"intact");
+        let mut set = [0; 88];
+        set[0] = (1 << 3) | (1 << 5); // FATTR_SIZE | FATTR_MTIME
+        set[60..64].copy_from_slice(&1_000_000_000u32.to_le_bytes());
+        assert_eq!(dev.handle(op::SETATTR, ino, &set), Some(Err(EINVAL)));
+        set[0] = (1 << 3) | (1 << 1); // unsupported ownership change
+        assert_eq!(dev.handle(op::SETATTR, ino, &set), Some(Err(EOPNOTSUPP)));
+        set[0] = (1 << 3) | (1 << 6); // wrong handle
+        assert_eq!(dev.handle(op::SETATTR, ino, &set), Some(Err(EBADF)));
+        assert_eq!(std::fs::read(root.join("tmp/x")).unwrap(), b"intact");
+        set[..4].copy_from_slice(&((1u32 << 4) | (1 << 5) | (1 << 10)).to_le_bytes());
+        set[32..40].copy_from_slice(&(-2i64).to_le_bytes());
+        set[40] = 3;
+        set[48] = 4;
+        set[56] = 5;
+        set[60..64].copy_from_slice(&6u32.to_le_bytes());
+        set[64] = 7;
+        let out = dev.handle(op::SETATTR, ino, &set).unwrap().unwrap();
+        let attr = &out[16..];
+        assert_eq!((u64_at(attr, 24) as i64, u64_at(attr, 32), u64_at(attr, 40)), (-2, 3, 4));
+        assert_eq!((u32_at(attr, 48), u32_at(attr, 52), u32_at(attr, 56)), (5, 6, 7));
+        set[..4].copy_from_slice(&((1u32 << 7) | (1 << 8)).to_le_bytes()); // ATIME_NOW | MTIME_NOW
+        let out = dev.handle(op::SETATTR, ino, &set).unwrap().unwrap();
+        let attr = &out[16..];
+        assert_eq!((u64_at(attr, 24), u32_at(attr, 48)), (u64_at(attr, 32), u32_at(attr, 52)));
+        assert_ne!((u64_at(attr, 32), u32_at(attr, 52)), (3, 6));
+        assert_eq!(dev.handle(op::SETATTR, tmp, &set), Some(Err(EROFS)));
+        let mut source = VirtioFsDevice::new(FS_TAG, Box::new(OneFile));
+        assert_eq!(source.handle(op::SETATTR, 2, &set), Some(Err(EROFS)));
+        dev.handle(op::RELEASE, ino, &file_request(ino, 24)).unwrap().unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn lease_socket_and_symlink_are_guest_inodes() {
+        let (root, mount, mut dev, tmp) = lease_device("special");
+        let mut bind = vec![0; 16];
+        bind[..4].copy_from_slice(&(S_IFSOCK | 0o755).to_le_bytes());
+        bind[8..12].copy_from_slice(&0o022u32.to_le_bytes());
+        bind.extend_from_slice(b"sock\0");
+        let entry = dev.handle(op::MKNOD, tmp, &bind).unwrap().unwrap();
+        let sock = u64_at(&entry, 0);
+        assert_eq!(u32_at(&entry, 40 + 60), S_IFSOCK | 0o755);
+        assert_eq!(dev.handle(op::MKNOD, tmp, &bind), Some(Err(EEXIST)));
+        assert_eq!(dev.handle(op::OPENDIR, sock, &[]), Some(Err(ENOTDIR)));
+        assert_eq!(dev.handle(op::READLINK, sock, &[]), Some(Err(EINVAL)));
+        let mut chmod = [0; 88];
+        chmod[0] = 1;
+        chmod[68..72].copy_from_slice(&0o600u32.to_le_bytes());
+        let attr = dev.handle(op::SETATTR, sock, &chmod).unwrap().unwrap();
+        assert_eq!(u32_at(&attr, 16 + 60), S_IFSOCK | 0o600);
+        let entry = dev.handle(op::SYMLINK, tmp, b"link\0/lease/tmp/sock\0").unwrap().unwrap();
+        let link = u64_at(&entry, 0);
+        assert_eq!(u32_at(&entry, 40 + 60), S_IFLNK | 0o777);
+        assert_eq!(u64_at(&entry, 40 + 8), b"/lease/tmp/sock".len() as u64);
+        assert_eq!(dev.handle(op::READLINK, link, &[]).unwrap().unwrap(), b"/lease/tmp/sock");
+        for (ino, name) in [(sock, b"sock\0"), (link, b"link\0")] {
+            assert_eq!(dev.handle(op::OPEN, ino, &[0; 8]), Some(Err(EBADF)));
+            assert_eq!(dev.handle(op::FORGET, ino, &1u64.to_le_bytes()), None);
+            assert_eq!(u64_at(&dev.handle(op::LOOKUP, tmp, name).unwrap().unwrap(), 0), ino);
+        }
+        let mut list = file_request(tmp, 40);
+        list[16] = 64;
+        let entries = dev.handle(op::READDIR, tmp, &list).unwrap().unwrap();
+        assert_eq!((u64_at(&entries, 0), u32_at(&entries, 20)), (link, 10)); // DT_LNK
+        assert_eq!((u64_at(&entries, 32), u32_at(&entries, 52)), (sock, 12)); // DT_SOCK
+        assert_eq!(std::fs::read_dir(root.join("tmp")).unwrap().count(), 0);
+        dev.handle(op::UNLINK, tmp, b"sock\0").unwrap().unwrap();
+        let rebound = u64_at(&dev.handle(op::MKNOD, tmp, &bind).unwrap().unwrap(), 0);
+        assert_ne!(sock, rebound);
+        assert_eq!(u32_at(&dev.handle(op::GETATTR, sock, &[]).unwrap().unwrap(), 16 + 64), 0);
+        assert_eq!(dev.handle(op::FORGET, sock, &1u64.to_le_bytes()), None);
+        assert_eq!(dev.handle(op::GETATTR, sock, &[]), Some(Err(ENOENT)));
+        mount.release();
+        mount.bind(&root).unwrap();
+        assert_eq!(dev.handle(op::READLINK, link, &[]), Some(Err(ENOENT)));
+        let mut next = mount.fs();
+        let fresh = next.lookup(1, b"tmp").unwrap();
+        assert!(next.readdir(fresh.ino).unwrap().is_empty());
+        mount.release();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn lease_special_nodes_reject_devices_and_malformed_requests() {
+        let (root, _, mut dev, tmp) = lease_device("bad-special");
+        let mut body = vec![0; 16];
+        body.extend_from_slice(b"node\0");
+        body[..4].copy_from_slice(&0o020600u32.to_le_bytes()); // character device
+        assert_eq!(dev.handle(op::MKNOD, tmp, &body), Some(Err(EOPNOTSUPP)));
+        body[..4].copy_from_slice(&S_IFSOCK.to_le_bytes());
+        body[4] = 1;
+        assert_eq!(dev.handle(op::MKNOD, tmp, &body), Some(Err(EINVAL)));
+        body[4] = 0;
+        assert_eq!(dev.handle(op::MKNOD, tmp, &body[..16]), Some(Err(EINVAL)));
+        assert_eq!(dev.handle(op::MKNOD, FS_ROOT_INO, &body), Some(Err(EROFS)));
+        for bad in [b"../log\0x\0".as_slice(), b"x\0", b"x\0\0", b"x\0bad", b"x\0y\0z\0"] {
+            assert_eq!(dev.handle(op::SYMLINK, tmp, bad), Some(Err(EINVAL)));
+        }
+        assert_eq!(dev.handle(op::SYMLINK, 1, b"told\0tmp/x\0"), Some(Err(EROFS)));
+        let long = [b"x\0".as_slice(), &[b'a'; 4096], &[0]].concat();
+        assert_eq!(dev.handle(op::SYMLINK, tmp, &long), Some(Err(ENAMETOOLONG)));
+        assert!(dev.backend.readdir(tmp).unwrap().is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn lease_guest_names_follow_directory_renames_and_replacements() {
+        let (root, mount, _, tmp) = lease_device("guest-names");
+        let mut fs = mount.fs();
+        std::fs::write(root.join("log"), b"private").unwrap();
+        let dir = fs.mkdir(tmp, b"old", 0o755).unwrap().ino;
+        let link = fs.symlink(dir, b"name", b"../../log").unwrap().ino;
+        assert_eq!(fs.readlink(link).unwrap(), b"../../log");
+        assert_eq!(fs.open(link), Err(EBADF));
+        assert_eq!(fs.truncate(link, 0), Err(EINVAL));
+        assert_eq!(fs.lookup(link, b"log"), Err(ENOTDIR));
+        assert_eq!(fs.create(dir, b"name", 0o600), Err(EEXIST));
+        assert_eq!(fs.mkdir(dir, b"name", 0o755), Err(EEXIST));
+        assert_eq!(fs.rmdir(dir, b"name"), Err(ENOTDIR));
+        assert_eq!(fs.rmdir(tmp, b"old"), Err(ENOTEMPTY));
+        fs.mkdir(tmp, b"empty", 0o755).unwrap();
+        assert_eq!(fs.rename(tmp, b"empty", tmp, b"old", 0), Err(ENOTEMPTY));
+        fs.rename(tmp, b"old", tmp, b"moved", 0).unwrap();
+        assert_eq!(fs.lookup(tmp, b"moved").unwrap().ino, dir);
+        assert_eq!(fs.lookup(dir, b"name").unwrap().ino, link);
+        assert_eq!(fs.rename(dir, b"name", 1, b"log", 0), Err(EROFS));
+        let file = fs.create(tmp, b"file", 0o600).unwrap().ino;
+        fs.write(file, 0, b"held").unwrap();
+        assert_eq!(fs.symlink(tmp, b"file", b"/src/file"), Err(EEXIST));
+        assert_eq!(fs.rename(tmp, b"file", dir, b"name", RENAME_NOREPLACE), Err(EEXIST));
+        fs.rename(dir, b"name", tmp, b"file", 0).unwrap();
+        assert_eq!(fs.read(file, 0, 4).unwrap(), b"held");
+        fs.release(file).unwrap();
+        assert!(!root.join("tmp/file").exists());
+        assert_eq!(fs.lookup(tmp, b"file").unwrap().ino, link);
+        fs.rmdir(tmp, b"moved").unwrap();
+        let replacement = fs.create(tmp, b"new", 0o600).unwrap().ino;
+        fs.write(replacement, 0, b"guest").unwrap();
+        fs.release(replacement).unwrap();
+        fs.rename(tmp, b"new", tmp, b"file", 0).unwrap();
+        assert_eq!(fs.readlink(link).unwrap(), b"../../log");
+        fs.forget(link, 3);
+        assert_eq!(fs.getattr(link), Err(ENOENT));
+        assert_eq!(std::fs::read(root.join("tmp/file")).unwrap(), b"guest");
+        assert_eq!(std::fs::read(root.join("log")).unwrap(), b"private");
+        mount.release();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn lease_unlink_and_recreate_keep_open_handles_isolated() {
+        let (root, _, mut dev, tmp) = lease_device("unlink");
+        let old = create_file(&mut dev, tmp, b"scratch\0", 0o600);
+        dev.handle(op::OPEN, old, &[0; 8]).unwrap().unwrap();
+        dev.handle(op::UNLINK, tmp, b"scratch\0").unwrap().unwrap();
+        assert_eq!(dev.handle(op::LOOKUP, tmp, b"scratch\0"), Some(Err(ENOENT)));
+        assert_eq!(dev.handle(op::FORGET, old, &1u64.to_le_bytes()), None);
+        write_file(&mut dev, old, b"first");
+        dev.handle(op::FLUSH, old, &file_request(old, 24)).unwrap().unwrap();
+        assert!(!root.join("tmp/scratch").exists());
+        let new = create_file(&mut dev, tmp, b"scratch\0", 0o644);
+        assert_ne!(old, new);
+        write_file(&mut dev, new, b"second");
+        assert_eq!(dev.handle(op::RELEASE, old, &file_request(new, 24)), Some(Err(EBADF)));
+        dev.handle(op::RELEASE, old, &file_request(old, 24)).unwrap().unwrap();
+        let mut set = vec![0; 88];
+        set[0] = (1 << 3) | (1 << 6); // FATTR_SIZE | FATTR_FH
+        set[8..16].copy_from_slice(&old.to_le_bytes());
+        set[16..24].copy_from_slice(&3u64.to_le_bytes());
+        let attr = dev.handle(op::SETATTR, old, &set).unwrap().unwrap();
+        assert_eq!((u64_at(&attr, 16 + 8), u32_at(&attr, 16 + 64)), (3, 0));
+        let mut read = file_request(old, 40);
+        read[16] = 8;
+        assert_eq!(dev.handle(op::READ, old, &read).unwrap().unwrap(), b"fir");
+        dev.handle(op::RELEASE, old, &file_request(old, 24)).unwrap().unwrap();
+        assert_eq!(dev.handle(op::GETATTR, old, &[]), Some(Err(ENOENT)));
+        dev.handle(op::RELEASE, new, &file_request(new, 24)).unwrap().unwrap();
+        assert_eq!(std::fs::read(root.join("tmp/scratch")).unwrap(), b"second");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn lease_rename_preserves_guest_modes_and_open_victim() {
+        let (root, _, mut dev, tmp) = lease_device("replace");
+        std::fs::create_dir(root.join("keep")).unwrap();
+        let keep = u64_at(&dev.handle(op::LOOKUP, 1, b"keep\0").unwrap().unwrap(), 0);
+        let mut mkdir = vec![0; 8];
+        mkdir[..4].copy_from_slice(&0o700u32.to_le_bytes());
+        mkdir.extend_from_slice(b"build\0");
+        let entry = dev.handle(op::MKDIR, tmp, &mkdir).unwrap().unwrap();
+        assert_eq!(u32_at(&entry, 40 + 60), S_IFDIR | 0o700);
+        let build = u64_at(&entry, 0);
+        let src = create_file(&mut dev, build, b"stage\0", 0o600);
+        let dst = create_file(&mut dev, keep, b"run\0", 0o755);
+        let mut chmod = vec![0; 88];
+        chmod[0] = 1; // FATTR_MODE
+        chmod[68..72].copy_from_slice(&0o751u32.to_le_bytes());
+        assert_eq!(dev.handle(op::SETATTR, src, &chmod[..68]), Some(Err(EINVAL)));
+        let attr = dev.handle(op::SETATTR, src, &chmod).unwrap().unwrap();
+        assert_eq!(u32_at(&attr, 16 + 60), S_IFREG | 0o751);
+        let rename = rename_body(op::RENAME, keep, 0, b"stage\0run\0");
+        dev.handle(op::RENAME, build, &rename).unwrap().unwrap();
+        write_file(&mut dev, src, b"script");
+        write_file(&mut dev, dst, b"old");
+        dev.handle(op::FSYNC, src, &file_request(src, 16)).unwrap().unwrap();
+        assert_eq!(std::fs::read(root.join("keep/run")).unwrap(), b"script");
+        for ino in [src, dst] {
+            dev.handle(op::RELEASE, ino, &file_request(ino, 24)).unwrap().unwrap();
+        }
+        assert_eq!(dev.handle(op::GETATTR, dst, &[]), Some(Err(ENOENT)));
+        assert_eq!(dev.handle(op::FORGET, src, &1u64.to_le_bytes()), None);
+        let out = dev.handle(op::LOOKUP, keep, b"run\0").unwrap().unwrap();
+        assert_eq!(u32_at(&out, 40 + 60), S_IFREG | 0o751);
+        let ino = u64_at(&out, 0);
+        dev.handle(op::OPEN, ino, &[0; 8]).unwrap().unwrap();
+        let mut read = file_request(ino, 40);
+        read[16] = 8;
+        assert_eq!(dev.handle(op::READ, ino, &read).unwrap().unwrap(), b"script");
+        dev.handle(op::RELEASE, ino, &file_request(ino, 24)).unwrap().unwrap();
+        assert_eq!(dev.handle(op::READ, ino, &read), Some(Err(EBADF)));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn lease_forget_reclaims_lookup_entries_without_aliasing_rebound_inodes() {
+        let (root, mount, mut dev, tmp) = lease_device("forget");
+        assert_eq!(u64_at(&dev.handle(op::LOOKUP, 1, b"tmp\0").unwrap().unwrap(), 0), tmp);
+        std::fs::write(root.join("tmp/file"), b"guest").unwrap();
+        let file = u64_at(&dev.handle(op::LOOKUP, tmp, b"file\0").unwrap().unwrap(), 0);
+        let batch: Vec<u8> = [2u64, tmp, 1, file, 1].into_iter().flat_map(u64::to_le_bytes).collect();
+        assert_eq!(dev.handle(op::BATCH_FORGET, 0, &batch[..24]), None);
+        assert_eq!(dev.handle(op::BATCH_FORGET, 0, &batch), None);
+        assert_eq!(dev.handle(op::GETATTR, file, &[]), Some(Err(ENOENT)));
+        assert!(dev.handle(op::GETATTR, tmp, &[]).unwrap().is_ok());
+        let fresh = u64_at(&dev.handle(op::LOOKUP, tmp, b"file\0").unwrap().unwrap(), 0);
+        assert!(fresh > file);
+        dev.handle(op::OPEN, fresh, &[0; 8]).unwrap().unwrap();
+        assert_eq!(dev.handle(op::FORGET, tmp, &1u64.to_le_bytes()), None);
+        assert_eq!(dev.handle(op::GETATTR, tmp, &[]), Some(Err(ENOENT)));
+        mount.release();
+        mount.bind(&root).unwrap();
+        assert_eq!(dev.handle(op::GETATTR, fresh, &[]), Some(Err(ENOENT)));
+        let mut next = mount.fs();
+        assert!(next.lookup(1, b"tmp").unwrap().ino > fresh);
+        assert_eq!(next.getattr(fresh), Err(ENOENT));
+        mount.release();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     impl FsBackend for MovableFile {
         fn lookup(&mut self, parent: u64, name: &[u8]) -> Result<FsAttr, i32> {
             if parent == self.dir && name == self.name.as_slice() { self.getattr(3) } else { Err(ENOENT) }
@@ -478,7 +1019,7 @@ mod tests {
             Ok(Vec::new())
         }
         fn readdir(&mut self, ino: u64) -> Result<Vec<FsDirEntry>, i32> {
-            Ok(if ino == self.dir { vec![FsDirEntry { ino: 3, name: self.name.clone(), is_dir: false }] } else { Vec::new() })
+            Ok(if ino == self.dir { vec![FsDirEntry { ino: 3, name: self.name.clone(), kind: S_IFREG }] } else { Vec::new() })
         }
         fn rename(&mut self, parent: u64, name: &[u8], new_parent: u64, new_name: &[u8], flags: u32) -> Result<(), i32> {
             assert_eq!(flags, self.flags);
@@ -625,7 +1166,7 @@ mod tests {
         fn getattr(&mut self, node: u64) -> Result<FsAttr, i32> {
             let inode = self.inode(node)?;
             let kind = if node == FS_ROOT_INO { S_IFDIR } else { S_IFREG };
-            Ok(FsAttr { ino: node, size: inode.size, mode: kind | inode.mode, nlink: inode.nlink, mtime_s: 0 })
+            Ok(FsAttr { ino: node, size: inode.size, mode: kind | inode.mode, nlink: inode.nlink, times: FsTimes::default() })
         }
         fn read(&mut self, node: u64, offset: u64, size: u32) -> Result<Vec<u8>, i32> {
             let ino = self.inode(node)?.ino;
@@ -733,6 +1274,7 @@ mod tests {
         assert_eq!((err, u64_at(&open, 0)), (0, 2));
         assert_eq!(call(&mut dev, &mut mem, op::OPEN, 1, &[0; 8]).0, -EISDIR);
         let mut read = vec![0u8; 40];
+        read[0..8].copy_from_slice(&2u64.to_le_bytes());
         read[8..16].copy_from_slice(&6u64.to_le_bytes());
         read[16..20].copy_from_slice(&100u32.to_le_bytes());
         assert_eq!(call(&mut dev, &mut mem, op::READ, 2, &read), (0, b"world".to_vec()), "READ at an offset");
@@ -741,6 +1283,7 @@ mod tests {
         assert_eq!((err, u64_at(&dir, 0), u32_at(&dir, 16), &dir[24..33]), (0, 2, 9, &b"hello.txt"[..]), "READDIR dirent");
         assert_eq!(dir.len(), 40, "dirent padded to 8 bytes");
         let mut write = vec![0u8; 40];
+        write[0..8].copy_from_slice(&2u64.to_le_bytes());
         write[16..20].copy_from_slice(&3u32.to_le_bytes());
         write.extend_from_slice(b"abc");
         assert_eq!(call(&mut dev, &mut mem, op::WRITE, 2, &write).0, -EROFS, "a read-only backend refuses writes");

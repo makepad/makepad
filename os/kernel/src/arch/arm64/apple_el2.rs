@@ -8,18 +8,18 @@
 //! gated by `VM_TMR_FIQ_ENA_EL2`, and a trapped implementation-defined register arrives as
 //! `EC 0x3f` with the `EC 0x18` syndrome in `AFSR1_EL2`.
 //!
-//! Apple AIC has no ICH_HCR_EL2 (docs/hw-specs/apple-m4-el2-gxf-sptm.md). The software
-//! GIC requires ICC_* accesses to trap as EC 0x18 or the Apple syndrome above. An EL1
-//! undefined instruction instead would fail this invariant and needs a hardware trial.
+//! Apple AIC has no ICH_HCR_EL2 (docs/hw-specs/apple-m4-el2-gxf-sptm.md). A software GICv3
+//! needs ICC_* accesses to trap, as EC 0x18 or the Apple syndrome above. `hv_pal`'s probe guest
+//! measures that once per boot, and guests get a GICv2 where the accesses are undefined at EL1.
 
 use super::hv_pal::{El2Port, Entry, GuestRam, Table, VECTOR_IRQ, VECTOR_SYNC};
 use super::{apple_aic, core_index, irq, mm_heap, mmu};
 use core::arch::{asm, global_asm};
 use core::mem::offset_of;
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use makepad_os_apple_core::apple_hv_s2::parange_to_bits;
 use makepad_os_core::abi::VA_HHDM_BASE;
-use makepad_os_core::hv::{sysreg_key, VcpuRegsArm64, HV_MAX_VCPUS_PER_VM, HV_MAX_VMS};
+use makepad_os_core::hv::{guest_ram_read, guest_ram_write, sysreg_key, VcpuRegsArm64, HV_MAX_VCPUS_PER_VM, HV_MAX_VMS};
 
 const HCR_TGE: u64 = 1 << 27;
 const HCR_E2H: u64 = 1 << 34;
@@ -183,6 +183,13 @@ impl AppleEl2Port {
     }
 }
 
+fn ram_words(ram: &GuestRam) -> &[AtomicU64] {
+    // SAFETY: alloc_ram zeroed the whole page-aligned direct mapping. The
+    // hypervisor pins its allocation during this borrow. Live host accesses
+    // use aligned atomic words, including partial writes beside guest fields.
+    unsafe { core::slice::from_raw_parts(ram.host_va as *const AtomicU64, ram.len as usize / 8) }
+}
+
 impl El2Port for AppleEl2Port {
     fn probe() -> Option<Self> {
         AppleEl2Port::probe()
@@ -212,15 +219,11 @@ impl El2Port for AppleEl2Port {
     }
 
     fn ram_read(self, ram: &GuestRam, offset: u64, dst: &mut [u8]) {
-        // SAFETY: `hv_pal` keeps `offset + dst.len()` within `ram`, which this port allocated.
-        let src = unsafe { core::slice::from_raw_parts((ram.host_va + offset) as *const u8, dst.len()) };
-        dst.copy_from_slice(src);
+        guest_ram_read(ram_words(ram), offset as usize, dst);
     }
 
     fn ram_write(self, ram: &GuestRam, offset: u64, src: &[u8]) {
-        // SAFETY: as `ram_read`; guest RAM is plain memory the guest may race with.
-        let dst = unsafe { core::slice::from_raw_parts_mut((ram.host_va + offset) as *mut u8, src.len()) };
-        dst.copy_from_slice(src);
+        guest_ram_write(ram_words(ram), offset as usize, src);
     }
 
     fn copy_ram(self, dst: &GuestRam, dst_offset: u64, src: &GuestRam, src_offset: u64, len: u64) {

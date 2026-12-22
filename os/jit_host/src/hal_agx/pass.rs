@@ -28,7 +28,9 @@ use super::{
 
 #[path = "pass_guest.rs"]
 mod guest;
-pub(super) use guest::record_guest;
+pub(super) use guest::{IndexSource, record_guest};
+#[cfg(test)]
+pub(super) use guest::draw_bridge;
 
 /// Recorded bytes for one command chunk.
 pub(super) struct Segment {

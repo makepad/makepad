@@ -1,0 +1,20 @@
+[workspace]
+
+[package]
+name = "makepad-os-kvm-devhub"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Isolated DevHub worker qualification on a KVM host"
+publish = false
+
+[dependencies]
+makepad-base64 = { path = "../../../libs/base64" }
+makepad-devhub-client = { path = "../../../libs/devhub/client" }
+makepad-devhub-conf = { path = "../../../libs/devhub_conf" }
+makepad-fast-inflate = { path = "../../../libs/fast_inflate" }
+makepad-git = { path = "../../../libs/git" }
+makepad-network = { path = "../../../platform/network" }
+makepad-os-abi = { path = "../../abi" }
+makepad-remote = { path = "../../../libs/remote" }
+makepad-strict-json = { path = "../../../libs/strict_json" }

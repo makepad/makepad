@@ -4,7 +4,6 @@
 //! See os/docs/hw/vmm/virtio-gpu-pci.md §§1, 6.
 
 use super::fdt::{Fdt, GIC_PHANDLE};
-use super::gic::SpiBus;
 use crate::boot_linux_arm64::RAM_BASE;
 use crate::guest_mem::{RamLayout, HIGH_RAM_START};
 use crate::pci::PCI_WINDOW;
@@ -44,14 +43,8 @@ impl<P: Stage2> Stage2Shm<P> {
 
 impl<P: Stage2> ShmMapper for Stage2Shm<P> {
     fn map(&mut self, slot: ShmSlot, blob: &SharedBlob) -> Result<CacheMode, GpuError> {
-        let ShmSlot { gpa, offset, len } = slot;
-        if len != blob.len() || len % GRANULE != 0 || offset % GRANULE != 0
-            || offset.checked_add(len).is_none_or(|end| end > SHM_SIZE)
-            || gpa.checked_sub(offset).is_none_or(|base| base < 2 * HIGH_RAM_START || base % SHM_SIZE != 0)
-            || gpa.checked_add(len).is_none()
-        {
-            return Err(GpuError::InvalidParameter)
-        }
+        slot.check(blob, GRANULE)?;
+        let ShmSlot { gpa, len, .. } = slot;
         let mut mapped = 0;
         while mapped < len {
             if let Err(err) = blob.frame(mapped).and_then(|frame| self.0.map_wb_rw_xn(gpa + mapped, frame)) {
@@ -70,20 +63,43 @@ impl<P: Stage2> ShmMapper for Stage2Shm<P> {
     fn shootdown(&mut self) { self.0.shootdown(); }
 }
 
-pub(crate) struct Pcie {
-    gpu: VirtioGpuPci,
+/// The PCI host's address map is fixed when Linux receives its device tree.
+/// Only these aperture bounds accompany a snapshot. All GPU state is local.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PcieRoot {
     shm: u64,
+    len: u64,
 }
 
-impl Pcie {
-    pub(crate) fn new(gpu: VirtioGpu, mem: &mut GuestMemory, ram_bytes: u64, bits: u32) -> Result<Self, VmmError> {
+crate::snapshot::state_fields!(PcieRoot { shm, len });
+
+impl PcieRoot {
+    fn layout(ram_bytes: u64) -> Result<RamLayout, VmmError> {
         // VirtioGpuPci uses the extent above 4 GiB to place the 64-bit BAR.
         // Its DMA view is solely the machine's actual contiguous RAM slot.
         let end = RAM_BASE.checked_add(ram_bytes).ok_or(VmmError::Layout("arm64 RAM wraps"))?;
-        let layout = RamLayout { low_end: end.min(HIGH_RAM_START), high_len: end.saturating_sub(HIGH_RAM_START) };
-        let gpu = VirtioGpuPci::new(gpu, mem, layout, bits)?;
-        let shm = u64::from(gpu.config_dword(0x24)) << 32;
-        Ok(Self { gpu, shm })
+        Ok(RamLayout { low_end: end.min(HIGH_RAM_START), high_len: end.saturating_sub(HIGH_RAM_START) })
+    }
+
+    pub(crate) fn new(ram_bytes: u64, bits: u32) -> Result<Self, VmmError> {
+        let window = VirtioGpuPci::high_window(Self::layout(ram_bytes)?, bits)?;
+        Ok(Self { shm: window.start, len: SHM_SIZE })
+    }
+
+    pub(crate) fn attach(self, gpu: VirtioGpu, mem: &mut GuestMemory, ram_bytes: u64, bits: u32) -> Result<Pcie, VmmError> {
+        if self != Self::new(ram_bytes, bits)? {
+            return Err(VmmError::Layout("GPU aperture differs from the PCI host"));
+        }
+        // Use the very aperture advertised in the device tree. The common
+        // PCI endpoint handles BAR relocation and both config access paths.
+        let gpu = VirtioGpuPci::with_window(gpu, mem, self.shm..self.shm + self.len, GRANULE as u32)?;
+        Ok(Pcie { gpu, shm: self.shm })
+    }
+
+    pub(crate) fn contains(self, addr: u64) -> bool {
+        (ECAM_BASE..ECAM_BASE + ECAM_SIZE).contains(&addr)
+            || (MMIO_BASE..MMIO_BASE + MMIO_SIZE).contains(&addr)
+            || (self.shm..self.shm + self.len).contains(&addr)
     }
 
     pub(crate) fn device_tree(&self, f: &mut Fdt) {
@@ -99,26 +115,23 @@ impl Pcie {
         let high = (self.shm >> 32) as u32;
         f.cells("ranges", &[
             0x0200_0000, 0, PCI_WINDOW.start as u32, 0, MMIO_BASE as u32, 0, MMIO_SIZE as u32,
-            0x4300_0000, high, 0, high, 0, (SHM_SIZE >> 32) as u32, SHM_SIZE as u32,
+            0x4300_0000, high, 0, high, 0, (self.len >> 32) as u32, self.len as u32,
         ]);
         // 00:01.0 INTA -> level-high SPI. The GIC has no child address cells.
         f.cells("interrupt-map-mask", &[0xf800, 0, 0, 7]);
         f.cells("interrupt-map", &[1 << 11, 0, 0, 1, GIC_PHANDLE, 0, INTX - 32, 4]);
         f.end();
     }
+}
 
+pub(crate) struct Pcie {
+    gpu: VirtioGpuPci,
+    shm: u64,
+}
+
+impl Pcie {
     fn bar(&self, reg: u32) -> u64 {
         u64::from(self.gpu.config_dword(reg) & !15) | u64::from(self.gpu.config_dword(reg + 4)) << 32
-    }
-
-    // The common endpoint exposes a 4 KiB alignment after feature negotiation.
-    // Present the Stage-2 granule on both paths to the device config register.
-    fn aligned(value: u64, off: u64) -> u64 {
-        if (0x2010..0x2014).contains(&off) {
-            let shift = 8 * (off & 3);
-            if value == u64::from(BLOB_ALIGNMENT) >> shift { return GRANULE >> shift }
-        }
-        value
     }
 
     fn config(&mut self, at: u64, size: u8, write: Option<u64>) -> u64 {
@@ -132,54 +145,43 @@ impl Pcie {
         if (0x40..0x4c).contains(&reg) { return 0 }
         if let Some(value) = write {
             self.gpu.config_write(reg, size, value as u32);
-            if (0x20..0x28).contains(&reg) && self.bar(0x20) != self.shm {
-                // Sizing and relocation probes must never create translations
-                // outside the single prefetchable range advertised to Linux.
-                self.gpu.gpu.set_shm_base(u64::MAX);
-            }
             return 0
         }
         let value = match reg & !3 {
             0x34 => 0x4c,
             0x3c => u64::from(self.gpu.config_dword(reg)) | 1 << 8,
-            0xa0 => Self::aligned(self.gpu.config_dword(reg).into(), self.gpu.config_dword(0x98).into()),
             _ => self.gpu.config_dword(reg).into(),
         };
         (value >> (8 * (reg & 3))) & mask
     }
-}
 
-impl SpiBus for Pcie {
-    fn mmio(&mut self, addr: u64, size: usize, write: Option<u64>) -> Option<u64> {
-        if !matches!(size, 1 | 2 | 4 | 8) { return None }
-        let size = size as u8;
+    pub(crate) fn mmio(&mut self, addr: u64, size: u8, write: Option<u64>) -> u64 {
+        debug_assert!(matches!(size, 1 | 2 | 4 | 8));
         if (ECAM_BASE..ECAM_BASE + ECAM_SIZE).contains(&addr) {
-            return Some(self.config(addr, size, write))
+            return self.config(addr, size, write);
         }
         let bus = if (MMIO_BASE..MMIO_BASE + MMIO_SIZE).contains(&addr) {
             PCI_WINDOW.start + (addr - MMIO_BASE)
         } else if (self.shm..self.shm + SHM_SIZE).contains(&addr) {
-            if self.bar(0x20) != self.shm { return Some(u64::MAX) }
+            if self.bar(0x20) != self.shm { return u64::MAX; }
             addr
         } else {
-            return None
+            return u64::MAX;
         };
         if let Some(value) = write {
             self.gpu.mmio_write(bus, size, value);
-            Some(0)
+            0
         } else {
-            let value = self.gpu.mmio_read(bus, size);
-            if bus >= self.shm { return Some(value) }
-            Some(Self::aligned(value, bus.wrapping_sub(self.bar(0x10))))
+            self.gpu.mmio_read(bus, size)
         }
     }
 
-    fn levels(&self) -> u32 {
+    pub(crate) fn levels(&self) -> u32 {
         // PCI status bit 3 mirrors the ISR. Command bit 10 masks INTx.
         if self.gpu.config_dword(4) & ((1 << 19) | (1 << 10)) == 1 << 19 { 1 << (INTX - 32) } else { 0 }
     }
 
-    fn poll(&mut self) { self.gpu.poll(); }
+    pub(crate) fn poll(&mut self) { self.gpu.poll(); }
 }
 
 #[cfg(test)]
@@ -191,7 +193,7 @@ mod tests {
     struct Pins([HvSharedFrame; 2], Arc<[[AtomicU32; 4096]; 2]>);
     impl PinnedFrames for Pins {
         fn count(&self) -> usize { self.0.len() }
-        fn frame(&self, index: usize) -> (&HvSharedFrame, &[AtomicU32; 4096]) { (&self.0[index], &self.1[index]) }
+        fn frame(&self, index: usize) -> (&HvSharedFrame, &[AtomicU32]) { (&self.0[index], &self.1[index]) }
     }
 
     #[test]

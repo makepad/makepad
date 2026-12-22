@@ -176,9 +176,10 @@ pub struct Bcm57762<M: Mmio, B: DmaMem> {
     tx_cons: u16,
     rx_std_prod: u16,
     rx_ret_cons: u16,
-    last_tag: u8,
+    last_ack: StatusSnapshot,
     mac: [u8; 6],
     link: NetLink,
+    link_poll: Option<phy::LinkPoll>,
     rx_bad: u64,
     running: bool,
 }
@@ -215,9 +216,10 @@ impl<M: Mmio, B: DmaMem> Bcm57762<M, B> {
             tx_cons: 0,
             rx_std_prod: 0,
             rx_ret_cons: 0,
-            last_tag: 0,
+            last_ack: StatusSnapshot::default(),
             mac,
             link,
+            link_poll: None,
             rx_bad: 0,
             running: true,
         };
@@ -303,18 +305,36 @@ impl<M: Mmio, B: DmaMem> Bcm57762<M, B> {
 
     pub fn poll_link(&mut self, clock: &impl Clock) -> NetLink {
         if self.running {
+            self.link_poll = None;
             let link = phy::read_link(&self.mmio, clock).unwrap_or_default();
-            if self.link != link {
-                phy::sync_mac(&self.mmio, link);
-                self.link = link;
-            }
+            self.set_link(link);
         }
         self.link
     }
 
+    /// Start a periodic sample or continue a pending one without waiting for MDIO.
+    pub fn service_link(&mut self, clock: &impl Clock, start: bool) -> NetLink {
+        if !self.running || (!start && self.link_poll.is_none()) { return self.link; }
+        let now = clock.now_ns();
+        let poll = self.link_poll.get_or_insert_with(|| phy::LinkPoll::new(now));
+        if let Some(link) = poll.advance(&self.mmio, now).unwrap_or(Some(NetLink::default())) {
+            self.link_poll = None;
+            self.set_link(link);
+        }
+        self.link
+    }
+
+    fn set_link(&mut self, link: NetLink) {
+        if self.link != link {
+            phy::sync_mac(&self.mmio, link);
+            self.link = link;
+        }
+    }
+
     fn ack(&mut self, status: StatusSnapshot) {
-        if self.rx_ret_cons == status.rx_ret_prod && self.last_tag != status.tag {
-            self.last_tag = status.tag;
+        // The 8-bit tag can wrap within one burst. Queue movement still needs an ACK.
+        if self.rx_ret_cons == status.rx_ret_prod && self.last_ack != status {
+            self.last_ack = status;
             // The NIC owns the status cache line. A CPU writeback could erase a newer DMA update.
             fence(Ordering::Release);
             self.mmio.w32(MAILBOX_INTERRUPT_0, u32::from(status.tag) << 24);
@@ -328,6 +348,15 @@ impl<M: Mmio, B: DmaMem> Bcm57762<M, B> {
         }
     }
 
+    /// Only unmask once the PCIe endpoint and its interrupt receiver are both armed.
+    pub fn set_interrupts(&mut self, enabled: bool) {
+        if self.running {
+            let mask = if enabled { 0 } else { MASK_PCI_INT };
+            self.mmio.w32(MISC_HOST_CTRL, HOST_CTRL | mask);
+            let _ = self.mmio.r32(MISC_HOST_CTRL);
+        }
+    }
+
     pub fn stop(&mut self, clock: &impl Clock) -> Result<(), HalError> {
         self.running = false;
         self.link = NetLink::default();
@@ -338,24 +367,27 @@ impl<M: Mmio, B: DmaMem> Bcm57762<M, B> {
         self.tx_cons = (self.status_blk.r32(0x10) >> 16) as u16;
         fence(Ordering::Acquire);
     }
-}
 
-impl<M: Mmio, B: DmaMem> NetDevice for Bcm57762<M, B> {
-    fn mac(&self) -> [u8; 6] {
-        self.mac
-    }
-    fn link(&self) -> NetLink {
-        self.link
-    }
-    fn rx_bad(&self) -> u64 {
-        self.rx_bad
+    /// Sample the DMA status once. Dropping the burst publishes all completed
+    /// descriptors, even when the caller reaches its budget or exits early.
+    pub fn batch(&mut self) -> impl NetDevice + '_ {
+        let status = if self.running {
+            let status = StatusBlock::snapshot(&self.status_blk);
+            fence(Ordering::Acquire);
+            self.tx_cons = status.tx_cons;
+            status
+        } else {
+            StatusSnapshot::default()
+        };
+        Batch {
+            status, tx: self.tx_prod, rx: self.rx_ret_cons, posted: self.rx_std_prod, nic: self,
+        }
     }
 
-    fn send(&mut self, frame: &[u8]) -> bool {
+    fn enqueue(&mut self, frame: &[u8]) -> bool {
         if !self.running || frame.is_empty() || frame.len() > ETH_MAX_FRAME {
             return false;
         }
-        self.refresh_tx();
         let end = next(self.tx_prod);
         if end == self.tx_cons || self.tx_cons >= RING_LEN as u16 {
             return false;
@@ -369,27 +401,17 @@ impl<M: Mmio, B: DmaMem> NetDevice for Bcm57762<M, B> {
         let len = frame.len().max(ETH_MIN_FRAME) as u32;
         TxBd { addr_hi: (addr >> 32) as u32, addr_lo: addr as u32, len_flags: (len << 16) | TXD_FLAG_END, vlan_tag: 0 }
             .put(&self.tx_ring, self.tx_prod);
-        fence(Ordering::Release);
         self.tx_prod = end;
-        self.mmio.w32(MAILBOX_SNDHOST_PROD_IDX_0, u32::from(end));
         true
     }
 
-    fn tx_idle(&mut self) -> bool {
-        if !self.running {
-            return true;
-        }
-        self.refresh_tx();
-        self.tx_prod == self.tx_cons
+    fn ring_tx(&self) {
+        fence(Ordering::Release);
+        self.mmio.w32(MAILBOX_SNDHOST_PROD_IDX_0, u32::from(self.tx_prod));
     }
 
-    fn recv(&mut self, out: &mut [u8]) -> Option<usize> {
-        if !self.running {
-            return None;
-        }
-        let status = StatusBlock::snapshot(&self.status_blk);
-        fence(Ordering::Acquire);
-        if status.rx_ret_prod >= RING_LEN as u16 {
+    fn receive(&mut self, status: StatusSnapshot, out: &mut [u8]) -> Option<usize> {
+        if !self.running || status.rx_ret_prod >= RING_LEN as u16 {
             return None;
         }
         // Only consume the finite batch that was published with this tag.
@@ -415,17 +437,100 @@ impl<M: Mmio, B: DmaMem> NetDevice for Bcm57762<M, B> {
                 self.post_rx(bd.opaque as u16);
             }
             self.rx_ret_cons = next(self.rx_ret_cons);
-            fence(Ordering::Release);
-            if posted {
-                self.mmio.w32(MAILBOX_RCV_STD_PROD_IDX, u32::from(self.rx_std_prod));
-            }
-            self.mmio.w32(MAILBOX_RCVRET_CON_IDX_0, u32::from(self.rx_ret_cons));
             if copied.is_some() {
-                self.ack(status);
                 return copied;
             }
         }
-        self.ack(status);
         None
+    }
+}
+
+struct Batch<'a, M: Mmio, B: DmaMem> {
+    nic: &'a mut Bcm57762<M, B>,
+    status: StatusSnapshot,
+    tx: u16,
+    rx: u16,
+    posted: u16,
+}
+
+impl<M: Mmio, B: DmaMem> Batch<'_, M, B> {
+    fn flush_tx(&mut self) {
+        if self.tx != self.nic.tx_prod {
+            self.nic.ring_tx();
+            self.tx = self.nic.tx_prod;
+        }
+    }
+}
+
+impl<M: Mmio, B: DmaMem> Drop for Batch<'_, M, B> {
+    fn drop(&mut self) {
+        if !self.nic.running { return; }
+        self.flush_tx();
+        let nic = &mut self.nic;
+        if self.rx != nic.rx_ret_cons {
+            fence(Ordering::Release);
+            if self.posted != nic.rx_std_prod {
+                nic.mmio.w32(MAILBOX_RCV_STD_PROD_IDX, u32::from(nic.rx_std_prod));
+            }
+            nic.mmio.w32(MAILBOX_RCVRET_CON_IDX_0, u32::from(nic.rx_ret_cons));
+        }
+        nic.ack(self.status);
+    }
+}
+
+impl<M: Mmio, B: DmaMem> NetDevice for Batch<'_, M, B> {
+    fn mac(&self) -> [u8; 6] { self.nic.mac() }
+    fn link(&self) -> NetLink { self.nic.link() }
+    fn rx_bad(&self) -> u64 { self.nic.rx_bad() }
+
+    fn send(&mut self, frame: &[u8]) -> bool {
+        // OTA replies can wait for room inside a burst. Make progress even
+        // when they fill the ring or wait for the last ACK to leave the wire.
+        if self.nic.running && next(self.nic.tx_prod) == self.nic.tx_cons {
+            self.flush_tx();
+            self.nic.refresh_tx();
+        }
+        self.nic.enqueue(frame)
+    }
+
+    fn tx_idle(&mut self) -> bool {
+        self.flush_tx();
+        self.nic.tx_idle()
+    }
+
+    fn recv(&mut self, out: &mut [u8]) -> Option<usize> {
+        self.nic.receive(self.status, out)
+    }
+}
+
+impl<M: Mmio, B: DmaMem> NetDevice for Bcm57762<M, B> {
+    fn mac(&self) -> [u8; 6] {
+        self.mac
+    }
+    fn link(&self) -> NetLink {
+        self.link
+    }
+    fn rx_bad(&self) -> u64 {
+        self.rx_bad
+    }
+
+    fn send(&mut self, frame: &[u8]) -> bool {
+        if !self.running { return false; }
+        self.refresh_tx();
+        if !self.enqueue(frame) { return false; }
+        self.ring_tx();
+        true
+    }
+
+    fn tx_idle(&mut self) -> bool {
+        if !self.running {
+            return true;
+        }
+        self.refresh_tx();
+        self.tx_prod == self.tx_cons
+    }
+
+    fn recv(&mut self, out: &mut [u8]) -> Option<usize> {
+        self.batch().recv(out)
     }
 }

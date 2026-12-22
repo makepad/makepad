@@ -26,6 +26,7 @@ makepad-hal = { path = "../../../../platform/hal" }
 makepad-os-mali = { path = "../mali", features = ["mock-hw"] }
 makepad-os-driver-rk3399-display = { path = "../drivers/rk3399_display" }
 makepad-os-driver-dho900-input = { path = "../drivers/dho900_input" }
+makepad-os-wm = { path = "../../../wm" }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(makepad_os)', 'cfg(relax)', 'cfg(feature, values("perf-trace", "relax"))'] }

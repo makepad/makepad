@@ -377,7 +377,7 @@ impl RigolView {
                 dry_run,
             },
             RigolAction::Install => {
-                let release = verified(PkgSummary::can_install_ethernet, "This package has no stage1-recovery.img for an Ethernet install.")?;
+                let release = verified(PkgSummary::can_install_ethernet, "This package cannot install over Ethernet: it needs stage1-recovery.img, makepad-jit.elf, std-bundle and makepad.pack.")?;
                 let scope = form.scope()?;
                 let backup_dir = RigolForm::required(&form.backup_dir, "The stock backup folder is required: the install backs up first.")?;
                 RigolCmd::Install { release, scope, backup_dir, ota_key: form.install_key()?, net_ip: form.net_ip()?, dry_run }
@@ -1170,6 +1170,7 @@ impl RigolView {
         let pi = self.kind() == UsbKind::RaspberryPi5;
         let rows = [
             (ids!(usb_kind_row), usb),
+            (ids!(usb_rigol_row), usb && self.kind() == UsbKind::RigolDho),
             (ids!(usb_actions), usb || pi),
             (ids!(usb_detail), usb && !pi),
             (ids!(pi_fields), pi),
@@ -1515,6 +1516,9 @@ mod tests {
         assert!(v.status.contains("Dry run finished") && !v.usb_confirmed, "{}", v.status);
         assert!(v.log.iter().any(|l| l.contains("read it back and compare SHA-256") && l.contains(crate::usb_stick::SIM_DEVICE)), "the plan names the stick");
         assert!(v.log.iter().any(|l| l.contains("max_strikes=3")), "the install plan shows its rollback");
+        assert!(v.log.iter().any(|l| l.contains("recovery, JIT, std and source packs") && l.contains("for the internal store")), "the install checks the whole store");
+        assert!(v.log.iter().any(|l| l.contains("/data/makepad_store.img over ADB: no USB stick needed")), "the install uploads the store");
+        assert!(v.log.iter().any(|l| l.contains("Remove the MakepadOS internal store")), "Restore removes the store");
         assert!(v.log.iter().any(|l| l.contains("/overlay/src/apps/commercial/dso/src/app.rs")));
         assert_eq!(v.ping_status, "Dry run: not pinged");
         assert!(!Path::new(&f.usb_out).exists() && !Path::new(&f.backup_dir).exists(), "a dry run writes nothing");
@@ -1670,7 +1674,7 @@ mod tests {
         finish(&mut v);
         assert!(v.verified.is_some());
         let refused = [
-            (RigolAction::Install, f.clone(), "no stage1-recovery.img"),
+            (RigolAction::Install, f.clone(), "needs stage1-recovery.img"),
             (RigolAction::Backup, RigolForm { backup_dir: String::new(), ..f.clone() }, "backup folder"),
             (RigolAction::Ping, RigolForm { ip: "192.0.2".into(), ..f.clone() }, "IPv4"),
             (RigolAction::Ping, RigolForm { port: "x".into(), ..f.clone() }, "port"),

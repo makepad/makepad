@@ -618,10 +618,34 @@ pub struct GspRpcChannel<'a, T: NvTransport> {
     events: VecDeque<(u32, Vec<u8>)>,
     abi: &'static GspAbiProfile,
     pub(crate) rc_faulted: bool,
+    // Called at the sole event receiver, even when a control or boost
+    // exchange consumes the notice. None indicates no verified RC header.
+    pub(crate) guest_rc: Option<Box<dyn Fn(Option<ChannelFault>) -> bool + Send + Sync>>,
     pub(crate) teardown_drain: bool,
     pub timeout_ms: u32,
     pub stats: RpcStats,
     records: RecordLog,
+}
+
+pub(crate) struct ChannelFault {
+    pub engine: u32,
+    pub chid: u32,
+    pub xid: u32,
+    pub mmu_va: Option<u64>,
+}
+
+impl ChannelFault {
+    // R570 rpc_rc_triggered_v17_02 (gb202-gsp.md). Only a PF-local,
+    // fatal channel-scope report requiring no RM callback is routable.
+    // MMU_FAULT_QUEUED alone carries no verified ownership information.
+    fn parse(payload: &[u8]) -> Option<Self> {
+        if payload.len() < 48 || le32(payload, 8) != 0 || le32(payload, 12) != 2
+            || le32(payload, 16) == 0 || le32(payload, 20) != 1 || payload[40] != 0
+            || le32(payload, 44) as usize != payload.len() - 48 { return None; }
+        let va = le64(payload, 28);
+        Some(Self { engine: le32(payload, 0), chid: le32(payload, 4), xid: le32(payload, 16),
+            mmu_va: (va != 0 || le32(payload, 36) != 0).then_some(va) })
+    }
 }
 
 /// The firmware posts one record per failed check, in a polling loop hundreds of the same:
@@ -780,7 +804,7 @@ impl<'a, T: NvTransport> GspRpcChannel<'a, T> {
         let transport = RpcTransport::Mock { cmdq, msgq, cmd_slots, msg_slots, tx_seq: 0, rx };
         Ok(Self {
             tx, transport, log_sink: None, irq, irq_seq, events: VecDeque::new(), abi,
-            rc_faulted: false, teardown_drain: false, timeout_ms: 2000, stats: RpcStats::default(), records: RecordLog::default(),
+            rc_faulted: false, guest_rc: None, teardown_drain: false, timeout_ms: 2000, stats: RpcStats::default(), records: RecordLog::default(),
         })
     }
 
@@ -803,7 +827,7 @@ impl<'a, T: NvTransport> GspRpcChannel<'a, T> {
         Ok(Self {
             tx, transport: RpcTransport::R570 { shared, queues }, log_sink: cfg.log_sink,
             irq: None, irq_seq: 0, events: VecDeque::new(), abi: &ABI_PROFILE_R570_144,
-            rc_faulted: false, teardown_drain: false, timeout_ms: cfg.rpc_timeout_ms, stats: RpcStats::default(), records: RecordLog::default(),
+            rc_faulted: false, guest_rc: None, teardown_drain: false, timeout_ms: cfg.rpc_timeout_ms, stats: RpcStats::default(), records: RecordLog::default(),
         })
     }
 
@@ -901,9 +925,16 @@ impl<'a, T: NvTransport> GspRpcChannel<'a, T> {
                 RpcTransport::R570 { shared, queues } => {
                     if let Some(status) = queues.try_status(shared, true, self.log_sink)? {
                         self.records.message(status.function, status.payload, self.log_sink);
-                        let fault = r570_notice(status.function, status.payload, self.log_sink);
+                        let mut fault = r570_notice(status.function, status.payload, self.log_sink);
                         if fault.is_some() {
-                            self.rc_faulted = true;
+                            let rc = if status.function == NV_VGPU_MSG_EVENT_R570_RC_TRIGGERED && status.result == NV_OK {
+                                ChannelFault::parse(status.payload)
+                            } else { None };
+                            if self.guest_rc.as_ref().is_some_and(|route| route(rc)) {
+                                fault = None;
+                            } else {
+                                self.rc_faulted = true;
+                            }
                         }
                         return Ok(Some(((status.function, status.result, status.payload.to_vec()), fault)));
                     }
@@ -1219,6 +1250,24 @@ mod tests {
     use super::*;
     use crate::transport::SimNvTransport;
     use std::cell::RefCell;
+
+    #[test]
+    fn only_complete_pf_fatal_reports_without_callbacks_can_be_routed() {
+        let mut bytes = [0; 52];
+        for (off, value) in [(0, 1u32), (4, 17), (12, 2), (16, 32), (20, 1), (24, 0xe9), (44, 4)] {
+            bytes[off..off + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        let rc = ChannelFault::parse(&bytes).unwrap();
+        assert_eq!((rc.engine, rc.chid, rc.xid, rc.mmu_va), (1, 17, 32, None));
+        bytes[36] = 3;
+        assert_eq!(ChannelFault::parse(&bytes).unwrap().mmu_va, Some(0));
+        for n in 0..bytes.len() { assert!(ChannelFault::parse(&bytes[..n]).is_none()); }
+        for (off, value) in [(8, 1), (12, 1), (16, 0), (20, 2), (40, 1), (44, 3)] {
+            let mut other = bytes;
+            other[off] = value;
+            assert!(ChannelFault::parse(&other).is_none());
+        }
+    }
 
     struct VecRing(RefCell<Vec<u8>>);
     impl RingMem for VecRing {

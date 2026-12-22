@@ -11,7 +11,8 @@ mod software;
 mod submit;
 mod wire;
 
-use crate::virtio_gpu::{GpuError as DeviceError, SharedBlob, VirtioGpuBackend, FRAME_SIZE};
+pub(crate) use discovery::extension_mask;
+use crate::virtio_gpu::{GpuError as DeviceError, SharedBlob, VirtioGpuBackend, FRAME_SIZE, PAGE};
 use makepad_os_gpu_exec::*;
 use std::collections::{HashMap, HashSet};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
@@ -72,18 +73,20 @@ impl SharedAllocation {
 #[derive(Default)]
 struct Shared {
     registry: Mutex<Registry>,
-    allocator: Option<BlobAllocator>,
+    allocator: Option<(u64, BlobAllocator)>,
     rings: Mutex<HashMap<u64, Arc<ring::Ring>>>,
     fatal: AtomicBool,
     stop: AtomicBool,
 }
 
 impl Shared {
+    fn granule(&self) -> u64 { self.allocator.as_ref().map_or(PAGE, |(size, _)| *size) }
+
     fn allocate(&self, size: u64) -> DeviceResult<SharedBlob> {
-        let Some(allocate) = &self.allocator else { return SharedBlob::new(size) };
-        if size == 0 || size % FRAME_SIZE != 0 { return Err(DeviceError::InvalidParameter) }
+        let Some((granule, allocate)) = &self.allocator else { return SharedBlob::new(size) };
+        if size == 0 || size % *granule != 0 { return Err(DeviceError::InvalidParameter) }
         let blob = allocate(size)?;
-        if blob.len() != size || blob.frame(0).is_err() { return Err(DeviceError::InvalidResource) }
+        if blob.len() != size || blob.granule() != Some(*granule) { return Err(DeviceError::InvalidResource) }
         Ok(blob)
     }
 
@@ -261,15 +264,26 @@ impl VenusBackend {
     /// Host-visible memory comes from the same frame owner as the BAR.
     /// The GPU context must take that backing during its matching alloc.
     pub fn new_shared<C: GpuContext + 'static>(
+        factory: impl FnMut(u32, SharedAllocation) -> std::result::Result<(C, Arc<dyn IsaBackend>, BlobAllocator), GpuError>
+            + Send + 'static,
+    ) -> Self {
+        Self::new_shared_with_granule(FRAME_SIZE, factory)
+    }
+
+    /// Round host-visible allocations to the VM's native pin size. Guest
+    /// blob requests must already contain a whole number of those frames.
+    pub fn new_shared_with_granule<C: GpuContext + 'static>(
+        granule: u64,
         mut factory: impl FnMut(u32, SharedAllocation) -> std::result::Result<(C, Arc<dyn IsaBackend>, BlobAllocator), GpuError>
             + Send + 'static,
     ) -> Self {
         Self {
             factory: Box::new(move |id| {
+                ensure(matches!(granule, PAGE | FRAME_SIZE))?;
                 let slot = SharedAllocation::default();
                 let (ctx, isa, allocator) = factory(id, slot.clone()).map_err(|_| Fatal)?;
                 let mut vk = Vulkan::start(ctx, isa)?;
-                Arc::get_mut(&mut vk.shared).ok_or(Fatal)?.allocator = Some(allocator);
+                Arc::get_mut(&mut vk.shared).ok_or(Fatal)?.allocator = Some((granule, allocator));
                 vk.allocation = Some(slot);
                 Ok(vk)
             }),

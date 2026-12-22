@@ -10,6 +10,8 @@
 pub mod devhub_vm;
 #[path = "crash_reports.rs"]
 pub mod crash_reports;
+#[path = "devhub_stacks.rs"]
+mod devhub_stacks;
 #[path = "console_tail.rs"]
 pub mod console_tail;
 #[path = "ota_net.rs"]
@@ -18,11 +20,9 @@ pub mod ota_net;
 use crash_reports::CrashDir;
 #[cfg(feature = "vm-host")]
 use devhub_vm::VmRunner;
-use makepad_devhub::lease::runner::RunSpec;
-#[cfg(any(test, feature = "vm-host"))]
-use makepad_devhub::lease::runner::RunLane;
+use makepad_devhub::lease::runner::{RunId, RunLane, RunSpec};
 #[cfg(feature = "vm-host")]
-use makepad_devhub::lease::runner::{RunId, RunPoll, Runner};
+use makepad_devhub::lease::runner::{RunPoll, Runner};
 use makepad_devhub::node::{CrashLog, CrashReport};
 use makepad_devhub::lease::{runner::LeaseSourceSink, ship, Pin};
 use makepad_os_vmm::src_pack_fs::{RepoTree, SourceBlob, SourceEntry, SourceOverlay, SourceTree};
@@ -82,7 +82,13 @@ fn parse(argv: &[String]) -> Result<Invocation, String> {
         match (&command, word.as_str()) {
             (_, "--unattended") => {}
             (JitCommand::Test, "--live") => live = true,
-            (JitCommand::Test, "--profile") if value()? == "release-checks" => {}
+            (JitCommand::Test, "--profile" | "--profile=release-checks") => {
+                if cargo_flags.iter().any(|a| a == "--profile") { return Err("duplicate --profile".into()); }
+                if word == "--profile" && value()? != "release-checks" {
+                    return Err("domain tests support --profile release-checks".into());
+                }
+                cargo_flags.extend(["--profile".to_string(), "release-checks".to_string()]);
+            }
             (JitCommand::Test, "--lib") if test.is_none() => test = Some(TestTarget::Lib),
             (JitCommand::Test, "--test" | "--bin") if test.is_none() => {
                 let name = value()?;
@@ -147,6 +153,17 @@ impl ActiveLeases {
     fn end(&mut self, id: &str, release: impl FnOnce()) {
         if self.ids.remove(id) && self.ids.is_empty() { release(); }
     }
+
+    // Close admission and signal every worker under the same locks as
+    // register. Leave callbacks and the final Arc drops outside both locks.
+    fn end_runs(&mut self, runs: &mut BTreeMap<RunId, Arc<Run>>, id: &str, release: impl FnOnce()) -> Vec<(Arc<Run>, Option<u32>)> {
+        let closing = runs.extract_if(.., |_, run| run.lease == id).map(|(_, run)| {
+            let stop = run.request_stop();
+            (run, stop)
+        }).collect();
+        self.end(id, release);
+        closing
+    }
 }
 
 impl ota_net::LeaseGate for Mutex<ActiveLeases> {
@@ -209,6 +226,13 @@ impl Runner for CompositeRunner {
         self.domain.lease_end(id);
     }
 
+    fn pending(&self, lease: &str) -> Option<&'static str> {
+        match self.lease_lane {
+            RunLane::Vm => self.vm.as_ref()?.pending(lease),
+            _ => self.domain.pending(lease),
+        }
+    }
+
     fn start(&self, spec: &RunSpec) -> Result<RunId, String> {
         let backend: &dyn Runner = match spec.lane {
             RunLane::Domain => self.domain.as_ref(),
@@ -262,15 +286,25 @@ struct Run {
     exit: OnceLock<i32>,
     stopping: AtomicBool,
     #[cfg(not(test))]
+    worker_tid: AtomicU64,
+    #[cfg(not(test))]
     control: Mutex<resident::Control>,
     #[cfg(not(test))]
     wake: std::sync::Condvar,
+}
+
+// A loader, live-test worker or inspect request can outlive lease_end.
+impl Drop for Run {
+    fn drop(&mut self) {
+        if let Some(id) = self.domain { relax_compiler::domain::release_lease(id); }
+    }
 }
 
 impl Run {
     fn acquire(active: &ActiveLeases, lease: &str, domain: Option<u32>) -> Result<Arc<Self>, String> {
         if !active.ids.contains(lease) { return Err("domain lease has ended".into()); }
         Ok(Arc::new(Self { lease: lease.into(), domain, exit: OnceLock::new(), stopping: AtomicBool::new(false),
+            #[cfg(not(test))] worker_tid: AtomicU64::new(0),
             #[cfg(not(test))] control: Mutex::default(),
             #[cfg(not(test))] wake: std::sync::Condvar::new(),
         }))
@@ -332,10 +366,18 @@ fn oid_hex(oid: [u8; 20]) -> String {
     sha
 }
 
-fn boot_deploy_key(main: Option<[u8; 20]>, commercial: Option<[u8; 20]>) -> String {
+#[cfg(not(test))]
+fn mounted_deploy_key() -> String {
+    use crate::std_shim::set_domain_fs_cap::base_git;
+    let head = |repo| base_git(repo).map(|m| m.head_commit);
+    boot_deploy_key(head("makepad"), head("commercial"), head("apps"))
+}
+
+fn boot_deploy_key(main: Option<[u8; 20]>, commercial: Option<[u8; 20]>, apps: Option<[u8; 20]>) -> String {
     let Some(main) = main else { return String::new() };
     let mut pin = makepad_devhub::lease::Pin::at(&oid_hex(main));
     if let Some(extra) = commercial { pin = pin.with("commercial", &oid_hex(extra)); }
+    if let Some(extra) = apps { pin = pin.with("apps", &oid_hex(extra)); }
     pin.key()
 }
 
@@ -389,13 +431,76 @@ fn telemetry(sys: &makepad_os_core::abi::PalSysTelemetry, load: f64, gpu_estimat
             0..=1000 => Some(sys.gpu_busy_pct_x10 as f64 / 10.0),
             _ => gpu_estimate,
         },
-        disk_floor_gb: 1.0,
         hub_rev: env!("MAKEPAD_OS_GIT_REV").into(),
         ..Default::default()
     }
 }
 
-fn frame_png(window: u32, pixels: makepad_hal::Pixels, scale: f64) -> Result<makepad_devhub::embed::EmbeddedFrame, String> {
+/// The free RAM a lease's domain compile or live reload needs before it starts: a quarter of
+/// the board's RAM, from 512 MiB to 2 GiB. A 16 GB board keeps 2 GiB; a 4 GB scope, whose
+/// resident app leaves about 2.4 GiB free, keeps 1 GiB.
+fn admission_floor(total_ram: u64) -> u64 {
+    (total_ram / 4).clamp(512 << 20, 2 << 30)
+}
+
+/// The store's free space under which its Git cache evicts every pack no lease holds.
+const STORE_LOW_BYTES: u64 = 1536 << 20;
+
+/// Where a node keeps its leases' Git packs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CacheSite {
+    /// In the store, where they survive a restart.
+    Store,
+    /// In RAM: the node's leases write nothing to its store.
+    Ram,
+}
+
+impl CacheSite {
+    const STORE_DIR: &'static str = "/cache/devhub/git";
+    const RAM_DIR: &'static str = "/tmp/devhub/git";
+
+    fn dir(self) -> &'static Path {
+        Path::new(match self { Self::Store => Self::STORE_DIR, Self::Ram => Self::RAM_DIR })
+    }
+
+    /// The store's free space under which the node takes no lease: a domain writes only its
+    /// sources, so a node that keeps them in RAM leaves its store to the system.
+    fn disk_floor_gb(self) -> f64 {
+        match self { Self::Store => 1.0, Self::Ram => 0.0 }
+    }
+
+    /// The store keeps the cache when it holds the cache's whole bound above the free space the
+    /// cache's trim keeps, counting the `held` bytes of packs it keeps there already. A smaller
+    /// store (a scope's 2 GiB beside its boot packs) leaves the cache in RAM, within a
+    /// sixteenth of the board's RAM. A store that cannot say its free space is not trusted.
+    fn choose(store_free: Option<u64>, held: u64, total_ram: u64, limit: u64) -> (Self, u64) {
+        match store_free {
+            Some(free) if free.saturating_add(held) >= STORE_LOW_BYTES.saturating_add(limit) => (Self::Store, limit),
+            _ => (Self::Ram, limit.min(total_ram / 16)),
+        }
+    }
+}
+
+fn record_gpu(h: &mut makepad_devhub::embed::Hardware, info: &makepad_hal::HalInfo, chip: Option<u32>) {
+    use makepad_hal::device_kind;
+    let name = info.device_name();
+    match info.device_kind {
+        device_kind::DISCRETE => h.gpus.push((name, info.working_set as f64 / (1u64 << 30) as f64)),
+        device_kind::INTEGRATED if info.vendor_id == 0x106b && chip == Some(0x8132) && name.starts_with("Apple AGX") => {
+            h.shared_gpu = "Apple AGX M4".into();
+        }
+        device_kind::INTEGRATED if h.shared_gpu.is_empty() => h.shared_gpu = name,
+        _ => {}
+    }
+}
+
+fn cpu_activity(tids: &[u64], stats: &[makepad_os_core::abi::PalThreadStat]) -> Option<makepad_devhub::os::Activity> {
+    let owned: BTreeSet<_> = tids.iter().copied().filter(|&tid| tid != 0).collect();
+    let cpu_ns = stats.iter().filter(|t| owned.contains(&t.tid)).map(|t| t.cpu_ns).reduce(u64::saturating_add)?;
+    Some(makepad_devhub::os::Activity { cpu_us: cpu_ns / 1000, ..Default::default() })
+}
+
+fn frame_png(window: u32, pixels: makepad_hal::Pixels, scale: f64, frame: u64, patch: u64) -> Result<makepad_devhub::embed::EmbeddedFrame, String> {
     let makepad_hal::Pixels { w, h, rgba } = pixels;
     if w == 0 || h == 0 || (w as usize).checked_mul(h as usize).and_then(|n| n.checked_mul(4)) != Some(rgba.len()) {
         return Err("invalid window readback".into());
@@ -415,7 +520,25 @@ fn frame_png(window: u32, pixels: makepad_hal::Pixels, scale: f64) -> Result<mak
         smaller
     };
     let png = makepad_hal::automation::png_rgba(width, height, &rgba);
-    Ok(makepad_devhub::embed::EmbeddedFrame { window, width, height, png })
+    Ok(makepad_devhub::embed::EmbeddedFrame { window, width, height, png, frame, patch })
+}
+
+fn domain_windows(world: &makepad_hal::World, id: u32) -> Option<(u32, Vec<makepad_hal::Id>, u64)> {
+    let s = if id == 0 {
+        // A direct boot app need not be privileged. Prefer live windows over a
+        // retired splash session, then the window manager among equal candidates.
+        world.session_ids().into_iter()
+            .filter(|&sid| sid != makepad_hal::session::HOST && world.domain(sid).is_none())
+            .filter_map(|sid| world.session(sid))
+            .max_by_key(|s| (!s.windows.is_empty(), s.privileged))?
+    } else {
+        world.domain(id)?;
+        world.session(id)?
+    };
+    let windows = s.windows.keys_of(s.id);
+    let frame = windows.iter().filter_map(|&id| s.windows.get(s.id, id).ok().map(|w| w.val.presented_frame))
+        .max().unwrap_or(0);
+    Some((s.id, windows, frame))
 }
 
 fn select_window(sid: u32, windows: &[makepad_hal::Id], wanted: Option<&str>) -> Result<makepad_hal::Id, String> {
@@ -529,7 +652,6 @@ mod resident {
     use std::fs::{self, File};
     use std::io::Write;
     use std::os::fd::AsRawFd;
-    use std::path::Path;
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::{Arc, Mutex, OnceLock};
 
@@ -537,7 +659,7 @@ mod resident {
     // latency and is only an estimate for PALs without a hardware busy counter.
     static GPU_NS: super::AtomicU64 = super::AtomicU64::new(0);
 
-    fn install_hardware(pal: &'static KernelPalTable) {
+    fn install_hardware(pal: &'static KernelPalTable, site: super::CacheSite) {
         use makepad_hal::user_input;
         let load = super::Load::default();
         #[cfg(all(feature = "gpu-apple-agx", target_arch = "aarch64"))]
@@ -575,15 +697,10 @@ mod resident {
                 Some(id) => format!("Apple {id:#x}"),
                 None => h.arch.clone(),
             };
-            if let Some(info) = Hal::global().backend_info() {
-                let name = info.device_name();
-                if info.vendor_id == 0x106b && chip == Some(0x8132) && name.starts_with("Apple AGX") {
-                    h.shared_gpu = "Apple AGX M4".into();
-                } else if info.device_kind == makepad_hal::device_kind::INTEGRATED {
-                    h.shared_gpu = name;
-                }
+            for (index, info) in Hal::global().adapter_infos().iter().enumerate() {
+                super::record_gpu(&mut h, info, chip);
                 let [w, height] = info.max_window;
-                if info.flags & makepad_hal::info_flags::DIRECT_DISPLAY != 0 && w != 0 && height != 0 {
+                if index == 0 && info.flags & makepad_hal::info_flags::DIRECT_DISPLAY != 0 && w != 0 && height != 0 {
                     h.display = Some(format!("{w}x{height} @{}x", info.dpi));
                 }
             }
@@ -597,14 +714,18 @@ mod resident {
                 h.disk_free_gb = free as f64 / (1u64 << 30) as f64;
                 h.disk_total_gb = total as f64 / (1u64 << 30) as f64;
             }
-            h.deploy_rev = super::boot_deploy_key(std_shim::git_head_oid(), std_shim::git_commercial_head_oid());
+            h.disk_floor_gb = site.disk_floor_gb();
+            h.deploy_rev = super::mounted_deploy_key();
             #[cfg(feature = "vm-host")]
             if let Some(vm) = super::devhub_vm::NODE_VM.get() {
                 vm.idle();
-                h.vm.push(format!("linux-{}", h.arch));
-                h.vm_cores = 1;
-                h.vm_ram_gb = vm.ram_gb();
-                h.vulkan = super::devhub_vm::vm_vulkan_name(vm).into();
+                if let Some((ram, pool)) = vm.capacity() {
+                    h.vm.push(format!("linux-{}", h.arch));
+                    h.vm_cores = vm.cores();
+                    h.vm_ram_gb = ram;
+                    h.vm_pool = Some(pool);
+                    if pool.ready(makepad_devhub::lease::runner::VmGpu::Venus) { h.vulkan = "venus".into(); }
+                }
             }
             h
         });
@@ -630,40 +751,46 @@ mod resident {
         }
     }
 
-    // Child domains own the session allocated by start_domain. The boot program
-    // opens a privileged root session of its own, distinct from HAL's host.
     fn windows(id: u32) -> Option<(u32, Vec<makepad_hal::Id>, u64)> {
-        Hal::global().with_world(|world| {
-            let sid = if id == 0 {
-                world.session_ids().into_iter().find(|&s| s != makepad_hal::session::HOST
-                    && world.domain(s).is_none() && world.session(s).is_some_and(|s| s.privileged))?
-            } else {
-                world.domain(id)?;
-                id
-            };
-            let s = world.session(sid)?;
-            Some((sid, s.windows.keys_of(sid), s.last_frame_done))
-        })
+        Hal::global().read_world(std::time::Duration::from_secs(3), |world| super::domain_windows(world, id)).flatten()
     }
 
     impl Inspect {
+        fn run(&self, id: u32) -> Option<Arc<Run>> {
+            self.runner.runs.lock().unwrap().values()
+                .find(|r| r.domain == Some(id) && r.exit.get().is_none()).cloned()
+        }
+
         fn leases(&self) -> BTreeMap<u32, String> {
             self.runner.runs.lock().unwrap().values().filter(|r| r.exit.get().is_none())
                 .filter_map(|r| Some((r.domain?, r.lease.clone()))).collect()
         }
+    }
 
-        fn threads(&self) -> Vec<PalThreadStat> {
-            if self.pal.version < 16 { return Vec::new(); }
-            let mut rows = Vec::new();
-            loop {
-                let n = (self.pal.thread_list_stats)(rows.as_mut_ptr(), rows.len());
-                if n <= rows.len() { rows.truncate(n); return rows; }
-                rows.resize(n, PalThreadStat::default());
-            }
+    fn threads(pal: &KernelPalTable) -> Vec<PalThreadStat> {
+        if pal.version < 16 { return Vec::new(); }
+        let mut rows = Vec::new();
+        loop {
+            let n = (pal.thread_list_stats)(rows.as_mut_ptr(), rows.len());
+            if n <= rows.len() { rows.truncate(n); return rows; }
+            rows.resize(n, PalThreadStat::default());
         }
     }
 
     impl EmbeddedInspectHost for Inspect {
+        fn service(&self, id: u32, name: &str) -> Option<embed::EmbeddedService> {
+            if !matches!(name, "app" | "frames") { return None; }
+            let run = self.run(id)?;
+            let factory = inspect::domain_service(id, name)?;
+            Some(Arc::new(move |conn, open| {
+                let Some(source) = run.control.lock().unwrap().source.upgrade() else {
+                    return Err((embed::CLOSE_REFUSED, "lease has ended".into()));
+                };
+                let _binding = source.enter();
+                with_caps(Caps { privileged: false }, || factory(conn, open))
+            }))
+        }
+
         fn list_apps(&self) -> Vec<EmbeddedApp> {
             let leases = self.leases();
             domain::list().into_iter().filter(|d| active(d) || leases.contains_key(&d.id)).map(|d| EmbeddedApp {
@@ -676,8 +803,7 @@ mod resident {
 
         fn call(&self, id: u32, service: &str, line: &str) -> Result<Vec<String>, String> {
             if service != "cmd" { return Err(format!("unknown inspect service {service}")); }
-            let run = self.runner.runs.lock().unwrap().values()
-                .find(|r| r.domain == Some(id) && r.exit.get().is_none()).cloned();
+            let run = self.run(id);
             let d = domain::info(id).filter(|d| active(d) || run.is_some()).ok_or("domain has ended")?;
             let mut req = Req::parse(line);
             let mut bytes = Vec::new();
@@ -688,7 +814,7 @@ mod resident {
                     let run = run.as_ref().ok_or("no lease for this domain")?;
                     let frame = windows(id).map_or(0, |(_, _, f)| f);
                     let c = run.control.lock().unwrap();
-                    let painted = if frame > c.frame { c.patches } else { c.patches.saturating_sub(1) };
+                    let painted = c.painted(frame);
                     out.line(&format!(r#"{{"now_ms":{},"frames":{frame},"patches":{},"frame_patch":{painted},"restart_pending":{},"editing":{},"held":{}}}"#,
                         inspect::now_ms(), c.patches, u8::from(c.restart), u8::from(c.editing), u8::from(c.live_test && !active(&d))));
                 }
@@ -698,15 +824,33 @@ mod resident {
                     for path in &inputs { out.line(&format!(r#"{{"path":{}}}"#, json_str(path))); }
                     out.line(&format!(r#"{{"count":{}}}"#, inputs.len()));
                 }
-                "status" | "session" | "jit" | "windows" => {
-                    let (_, w, frame) = windows(id).unwrap_or_default();
-                    let ids = w.iter().map(|w| w.index.to_string()).collect::<Vec<_>>().join(",");
+                "status" if run.as_ref().is_some_and(|r| r.command(id, &req, &mut out)) => {}
+                "jit" => {
+                    let (compiling, _, total) = domain::compile_state(id);
+                    let editing = run.as_ref().is_some_and(|r| r.control.lock().unwrap().editing);
+                    let busy = compiling != 0 || editing || matches!(d.state, DomainState::Compiling(_));
+                    out.line(&format!("{}; foreground compiles: {compiling}, total: {total}, editing: {editing}",
+                        if busy { "busy" } else { "idle" }));
+                }
+                "status" | "session" | "windows" => {
+                    let (ids, drawn, frame) = Hal::global().read_world(std::time::Duration::from_secs(3), |world| {
+                        let (sid, windows, frame) = super::domain_windows(world, id)?;
+                        let s = world.session(sid)?;
+                        let ids = windows.iter().map(|w| w.index.to_string()).collect::<Vec<_>>().join(",");
+                        let drawn = windows.iter().filter_map(|&id| {
+                            let w = &s.windows.get(sid, id).ok()?.val;
+                            let dpi = if w.presented_frame == 0 { 0.0 } else { w.dpi.unwrap_or(s.dpi) };
+                            Some(format!(r#"{{"i":{},"pass_dpi":{dpi},"frame":{}}}"#, id.index, w.presented_frame))
+                        }).collect::<Vec<_>>().join(",");
+                        Some((ids, drawn, frame))
+                    }).ok_or("HAL busy")?.unwrap_or_default();
                     let pending = u8::from(run.as_ref().is_some_and(|r| r.control.lock().unwrap().restart));
-                    out.line(&format!(r#"{{"domain":{id},"app":{},"state":{},"uptime_ms":{},"threads":{},"arena_committed":{},"windows":[{ids}],"frame":{frame},"restart_pending":{pending}}}"#,
+                    out.line(&format!(r#"{{"domain":{id},"app":{},"state":{},"uptime_ms":{},"threads":{},"arena_committed":{},"windows":[{ids}],"w":[{drawn}],"frame":{frame},"restart_pending":{pending}}}"#,
                         json_str(&d.package), json_str(&state(&d)), d.started_elapsed_ms, d.threads, d.arena_committed));
                 }
+                "stacks" => super::devhub_stacks::report(self.pal, &d, run.is_some(), &threads(self.pal), &req, &mut out),
                 "why-hung" | "threads" => {
-                    out.line(&crate::sys_snapshot::format_domain_threads_json(&d, (self.pal.monotonic_ns)(), &self.threads()));
+                    out.line(&crate::sys_snapshot::format_domain_threads_json(&d, (self.pal.monotonic_ns)(), &threads(self.pal)));
                 }
                 "panics" => {
                     for event in inspect::events::parked_events(id).ok_or("panic snapshot busy")? { out.line(&event); }
@@ -740,6 +884,7 @@ mod resident {
                     req.kv.push(("w".into(), format!("{sid}:{}", target.index)));
                     if !makepad_hal::a11y::dispatch_local(&req, &mut out) { return Err("UI inspection unavailable".into()); }
                 }
+                _ if run.as_ref().is_some_and(|r| r.command(id, &req, &mut out)) => {}
                 _ => return Err(format!("unsupported domain command {}", req.cmd)),
             }
             let text = String::from_utf8(bytes).map_err(|e| e.to_string())?;
@@ -748,16 +893,27 @@ mod resident {
 
         fn grab(&self, id: u32, window: Option<u32>, scale: f64) -> Result<EmbeddedFrame, String> {
             if !domain::info(id).is_some_and(|d| active(&d)) { return Err("domain has ended".into()); }
-            let (sid, w, _) = windows(id).ok_or("no HAL session for this domain")?;
-            let target = super::select_window(sid, &w, window.map(|n| n.to_string()).as_deref())?;
-            let pixels = Hal::global().window_pixels(sid, Some(target));
+            let start = std::time::Instant::now();
+            let remaining = || std::time::Duration::from_secs(3).saturating_sub(start.elapsed());
+            let (sid, target, frame) = Hal::global().read_world(remaining(), |world| -> Result<_, String> {
+                let (sid, windows, _) = super::domain_windows(world, id).ok_or("no HAL session for this domain")?;
+                let target = super::select_window(sid, &windows, window.map(|n| n.to_string()).as_deref())?;
+                let w = world.session(sid).and_then(|s| s.windows.get(sid, target).ok()).ok_or("window closed")?;
+                Ok((sid, target, w.val.presented_frame))
+            }).ok_or("HAL busy")??;
+            let run = self.run(id);
+            // The stamp is a lower bound. Never attribute a patch installed during
+            // readback to pixels we may already have copied from the old front.
+            let patch = run.map_or(0, |r| r.control.lock().unwrap().painted(frame));
+            let pixels = Hal::global().window_pixels_timeout(sid, Some(target), remaining());
             #[cfg(all(feature = "gpu-apple-agx", target_arch = "aarch64"))]
             let pixels = pixels.or_else(|| {
-                if id != 0 { return crate::hal_agx::hidden_pixels(Hal::global(), sid, target); }
-                if w.len() != 1 { return None; }
+                if remaining().is_zero() { return None; }
+                if id != 0 { return crate::hal_agx::hidden_pixels(Hal::global(), sid, target, remaining()); }
+                if !windows(id).is_some_and(|(_, w, _)| w.as_slice() == [target]) { return None; }
                 super::agx::presented_pixels()
             });
-            super::frame_png(target.index, pixels.ok_or("window has no readable frame")?, scale)
+            super::frame_png(target.index, pixels.ok_or("window has no readable frame")?, scale, frame, patch)
         }
 
         fn busy_leases(&self) -> Vec<(String, f64)> {
@@ -767,7 +923,7 @@ mod resident {
                     for tid in d.thread_tids { owners.insert(tid, lease.clone()); }
                 }
             }
-            let stats = if owners.is_empty() { Vec::new() } else { self.threads() };
+            let stats = if owners.is_empty() { Vec::new() } else { threads(self.pal) };
             self.cpu.lock().unwrap().sample((self.pal.monotonic_ns)(), &owners, &stats)
         }
     }
@@ -801,6 +957,14 @@ mod resident {
         frame: u64,
     }
 
+    impl Control {
+        fn painted(&self, frame: u64) -> u64 {
+            // Multiple edits may precede the next paint. A previous frame
+            // cannot be assigned even the penultimate patch in that case.
+            if frame > self.frame { self.patches } else { 0 }
+        }
+    }
+
     impl std_shim::set_domain_fs_cap::SourceOverlay for RunSource {
         fn read(&self, rel: &str) -> Result<Option<Arc<[u8]>>, i32> {
             match self.current().tree.read(rel) {
@@ -831,7 +995,7 @@ mod resident {
         fn enter(self: &Arc<Self>) -> Binding {
             use std_shim::set_domain_fs_cap::{DomainEnv, set_domain_env};
             let previous = set_domain_env(Some(Arc::new(DomainEnv {
-                source: self.clone(), vars: (*self.env).clone(), cwd: self.cwd.clone(),
+                source: self.clone(), vars: self.environment().collect(), cwd: self.cwd.clone(),
             })));
             Binding { _scope: vfs::bind_source(self.clone()), previous }
         }
@@ -848,18 +1012,39 @@ mod resident {
     }
 
     fn admit(pal: &KernelPalTable) -> Result<(), String> {
-        if (pal.free_frames)().saturating_mul(pal.page_size) < 2 << 30 {
-            return Err("busy: less than 2 GiB available for a domain compile".into());
+        let floor = super::admission_floor(pal.total_ram_bytes);
+        if (pal.free_frames)().saturating_mul(pal.page_size) < floor {
+            return Err(format!("busy: less than {} MiB available for a domain compile", floor >> 20));
         }
         Ok(())
     }
 
     impl Run {
+        fn stop_domain(&self, id: u32) {
+            { let _control = self.control.lock().unwrap(); self.wake.notify_all(); }
+            domain::begin_stop(id);
+            inspect::stop_domain(id);
+            inspect::events::release_domain(id);
+            Hal::global().close(id);
+            if let Err(e) = domain::retire(id) { eprintln!("[devhub] retire domain {id}: {e}"); }
+        }
+
+        fn command(&self, id: u32, req: &Req, out: &mut Out) -> bool {
+            let Some(source) = self.control.lock().unwrap().source.upgrade() else { return false };
+            let _binding = source.frozen().enter();
+            with_caps(Caps { privileged: false }, || {
+                relax_inspect::lease_command(id, req, out) || inspect::domain_command(id, req, out)
+            })
+        }
+
         fn finish(&self, task: impl FnOnce() -> i32) {
             let code = std::panic::catch_unwind(std::panic::AssertUnwindSafe(task)).unwrap_or(1);
-            let _guard = self.control.lock().unwrap_or_else(|e| e.into_inner());
-            let _ = self.exit.set(code);
-            self.wake.notify_all();
+            {
+                let _guard = self.control.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = self.exit.set(code);
+                self.wake.notify_all();
+            }
+            eprintln!("[devhub] {}: domain task exited {code}", self.lease);
         }
 
         fn apply_pending(&self, pal: &KernelPalTable) {
@@ -876,7 +1061,8 @@ mod resident {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 admit(pal).and_then(|_| domain::reload_lease(id, &paths))
             })).unwrap_or_else(|_| Err("lease reload panicked".into()));
-            let frame = windows(id).map_or(0, |(_, _, f)| f);
+            // Frames submitted before installation can still be in the GPU queue.
+            let frame = Hal::global().with_world(|world| world.session(id).map_or(0, |s| s.frame));
             let mut control = self.control.lock().unwrap();
             control.editing = false;
             control.restart = result.is_err();
@@ -887,6 +1073,8 @@ mod resident {
                 control.patches += 1;
                 control.frame = frame;
                 inspect::events::emit("patchverified", &key, &format!(r#""domain":{id},"group":{}"#, control.patches));
+                drop(control);
+                domain::with_lease(id, || inspect::engine_req::code_update("patched", &paths.join(" "), paths.len() as u64));
             }
             self.wake.notify_all();
         }
@@ -930,6 +1118,12 @@ mod resident {
                     domain::loading_failed(id, "domain loader panicked");
                     Err(vec!["domain loader panicked".into()])
                 });
+                if result.is_ok() && app.test.is_none() && !self.cancelled() {
+                    let pass = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        domain::settle_lease(id, &self.stopping, || admit(pal).is_err())
+                    }));
+                    if pass.is_err() { let _ = writeln!(out, "domain {id} background compilation interrupted"); }
+                }
                 domain::wait_thread_done(id);
                 let code = match result {
                     Ok(_) => match domain::state(id) {
@@ -972,7 +1166,7 @@ mod resident {
                 control.patches += 1;
                 app.test_edit = Some((control.patches, std::mem::take(&mut control.pending).into_iter().collect()));
                 drop(control);
-                if let Err(errors) = domain::prepare(&app) {
+                if let Err(errors) = domain::prepare_lease(&app) {
                     let _ = writeln!(out, "{}", errors.join("\n"));
                     return 1;
                 }
@@ -1020,13 +1214,13 @@ mod resident {
         }
 
         fn lease_end(&self, id: &str) {
-            let keys: Vec<_> = self.runs.lock().unwrap().iter().filter_map(|(k, r)| (r.lease == id).then_some(*k)).collect();
-            for key in keys { self.end(key, true); }
-            let mut runs = self.runs.lock().unwrap();
-            let mut active = ACTIVE.lock().unwrap();
-            runs.retain(|_, r| r.lease != id);
-            drop(runs);
-            active.end(id, || o3_prewarm::hold_for_lease(false));
+            let closing = {
+                let mut runs = self.runs.lock().unwrap();
+                ACTIVE.lock().unwrap().end_runs(&mut runs, id, || o3_prewarm::hold_for_lease(false))
+            };
+            for (run, stop) in closing {
+                if let Some(id) = stop { run.stop_domain(id); }
+            }
         }
 
         fn start(&self, spec: &RunSpec) -> Result<RunId, String> {
@@ -1048,17 +1242,16 @@ mod resident {
                 let run = self.register(spec, key, None)?;
                 let task = run.clone();
                 let worker = worker.name(format!("devhub-check-{}", key.id)).spawn(move || {
+                    task.worker_tid.store((pal.thread_current)(), Ordering::Release);
                     task.finish(|| task.check(pal, &hydrate, invocation, &source, &out));
                 });
                 (run, worker)
             } else {
                 let Invocation { packages, args, cargo_flags, test, live, .. } = invocation;
                 let [package] = <[String; 1]>::try_from(packages).expect("one run or test package");
-                let parent = makepad_hal::session::HOST;
-                #[cfg(all(feature = "gpu-apple-agx", target_arch = "aarch64"))]
-                let hidden = source.env("MAKEPAD_HIDE_WINDOWS").filter(|v| v == "1").map(|_| crate::hal_agx::HiddenSession::new(Hal::global()));
-                #[cfg(all(feature = "gpu-apple-agx", target_arch = "aarch64"))]
-                let parent = hidden.as_ref().map_or(parent, |h| h.id());
+                let hidden = source.env("MAKEPAD_HIDE_WINDOWS").filter(|v| v == "1")
+                    .map(|_| makepad_hal::session::HiddenSession::new(Hal::global()));
+                let parent = hidden.as_ref().map_or(makepad_hal::session::HOST, |h| h.id());
                 let launch = Hal::global().with_world(|world| world.start_domain(parent, spec.run, package.clone(), args.join("\0")));
                 let id = launch.domain;
                 key = RunId { id, start };
@@ -1070,17 +1263,21 @@ mod resident {
                     around: Some(Arc::new(move |main| {
                         let _binding = runtime.enter();
                         let _sink = ConsoleSink::install(&log);
-                        with_caps(Caps { privileged: false }, || with_launch(&launch, main))
+                        with_caps(Caps { privileged: false }, || with_launch(&launch, main));
+                        // Close producer channels before waiting for their threads.
+                        inspect::stop_domain(id);
+                        inspect::events::release_domain(id);
                     })),
                     ..Default::default()
                 };
-                if let Err(e) = domain::prepare(&app) {
+                if let Err(e) = domain::prepare_lease(&app) {
                     Hal::global().close(id);
                     return Err(e.join(" | "));
                 }
                 let run = self.register(spec, key, Some(id)).inspect_err(|e| {
                     domain::loading_failed(id, e);
                     drop(Retire(id));
+                    domain::release_lease(id);
                 })?;
                 {
                     let mut control = run.control.lock().unwrap();
@@ -1089,8 +1286,8 @@ mod resident {
                 }
                 let task = run.clone();
                 let worker = worker.name(format!("devhub-domain-{id}")).spawn(move || {
-                    #[cfg(all(feature = "gpu-apple-agx", target_arch = "aarch64"))]
                     let _hidden = hidden;
+                    task.worker_tid.store((pal.thread_current)(), Ordering::Release);
                     task.finish(|| task.launch(pal, &hydrate, app, id, &source, live, &out));
                 });
                 (run, worker)
@@ -1114,9 +1311,12 @@ mod resident {
 
         fn alive(&self, key: RunId) -> bool { self.poll(key) == RunPoll::Running }
 
-        fn activity(&self, _: RunId) -> Option<makepad_devhub::os::Activity> {
-            // No per-domain CPU counters in the PAL. Unknown activity must never look idle.
-            None
+        fn activity(&self, key: RunId) -> Option<makepad_devhub::os::Activity> {
+            let run = self.runs.lock().unwrap().get(&key).cloned()?;
+            if run.exit.get().is_some() { return None; }
+            let mut tids = run.domain.and_then(domain::info).map(|d| d.thread_tids).unwrap_or_default();
+            tids.push(run.worker_tid.load(Ordering::Acquire));
+            super::cpu_activity(&tids, &threads(self.pal))
         }
 
         fn memory_bytes(&self, key: RunId) -> Option<u64> {
@@ -1140,11 +1340,7 @@ mod resident {
 
         fn end(&self, key: RunId, _hard: bool) {
             let Some(run) = self.runs.lock().unwrap().get(&key).cloned() else { return };
-            let Some(id) = run.request_stop() else { return };
-            { let _control = run.control.lock().unwrap(); run.wake.notify_all(); }
-            domain::begin_stop(id);
-            Hal::global().close(id);
-            if let Err(e) = domain::retire(id) { eprintln!("[devhub] retire domain {id}: {e}"); }
+            if let Some(id) = run.request_stop() { run.stop_domain(id); }
         }
     }
 
@@ -1171,28 +1367,37 @@ mod resident {
     pub fn start(pal: &'static KernelPalTable, hydrate: impl FnOnce() -> Arc<HydrateGate>,
         #[cfg(feature = "vm-host")] create: super::devhub_vm::Factory) -> Result<(), String> {
         let path = std::env::var_os(makepad_devhub_conf::NODE_CONF_ENV).unwrap_or_else(|| "/etc/devhub.conf".into());
-        let Ok(text) = fs::read_to_string(path) else { return Ok(()) };
-        let named = text.lines().any(|line| {
-            let line = line.split('#').next().unwrap_or("");
-            line.split_once('=').is_some_and(|(key, value)| key.trim() == "name" && makepad_devhub_conf::valid_name(value.trim()))
-        });
-        if !named { return Ok(()); }
-        let mut conf = makepad_devhub_conf::NodeConf::parse(&text);
-        if !conf.enabled { return Ok(()); }
-        if std::env::var_os("MAKEPAD_FLEET_DIR").is_none() {
-            let Some(dir) = ["/etc/fleet", "/secrets/fleet"].into_iter().find(|dir| Path::new(dir).join("id.cred").is_file()) else { return Ok(()) };
-            std::env::set_var("MAKEPAD_FLEET_DIR", dir);
+        let text = fs::read_to_string(path).unwrap_or_default();
+        let mut conf = makepad_devhub_conf::NodeConf::provisioned(&text);
+        let master = makepad_devhub_conf::MASTER_ENV;
+        if std::env::var_os(master).is_none() {
+            if let Some(addr) = &conf.master {
+                if addr.contains('\0') { return Err("invalid devhub master address".into()); }
+                std::env::set_var(master, addr);
+            }
         }
+        let client = std::env::var_os(master).is_some_and(|s| !s.is_empty());
+        let node = !conf.name.is_empty() && conf.enabled;
+        if !node && !client { return Ok(()); }
+        crate::desktop::require_fleet()?;
+        if !host_net::start(pal)? || !node { return Ok(()); }
         let trust = FleetTrust::load(&conf.name)?;
-        if !host_net::start(pal)? { return Ok(()); }
         let hydrate = hydrate();
         let cache_bytes = text.lines().filter_map(|line| line.split_once('='))
             .find(|(k, _)| k.trim() == "git_cache_mib").and_then(|(_, v)| v.trim().parse::<u64>().ok())
             .unwrap_or(512).saturating_mul(1 << 20);
+        let store = super::CacheSite::Store.dir();
+        let held = fs::read_dir(store).into_iter().flatten().flatten().filter_map(|e| e.metadata().ok()).map(|m| m.len()).sum();
+        let (site, cache_bytes) = super::CacheSite::choose(std_shim::store_free_bytes().map(|(free, _)| free), held, pal.total_ram_bytes, cache_bytes);
+        if site == super::CacheSite::Ram && held > 0 {
+            // a cache this node no longer reads gives its store back
+            if let Err(e) = fs::remove_dir_all(store) { eprintln!("[devhub] dropping the stored Git cache: {e}"); }
+        }
+        eprintln!("[devhub] lease sources in {} (at most {} MiB)", site.dir().display(), cache_bytes >> 20);
         conf.embedded = true;
         conf.launch.clear();
         std::thread::Builder::new().name("devhub".into()).spawn(move || {
-            install_hardware(pal);
+            install_hardware(pal, site);
             let (reload, pending) = std::sync::mpsc::channel::<std::sync::Weak<Run>>();
             if let Err(e) = std::thread::Builder::new().name("devhub-reload".into()).stack_size(64 << 20).spawn(move || {
                 for run in pending {
@@ -1202,7 +1407,7 @@ mod resident {
             let domain = Arc::new_cyclic(|weak: &std::sync::Weak<DomainRunner>| {
                 let runner = weak.clone();
                 let sources = Arc::new(LeaseSources {
-                    cache: Mutex::new(GitCache::new(Path::new("/cache/devhub/git").into(), cache_bytes)),
+                    cache: Mutex::new(GitCache::new(site, site.dir().into(), cache_bytes)),
                     leases: Mutex::default(),
                     notify: Box::new(move |id, paths| {
                         let Some(runner) = runner.upgrade() else { return };
@@ -1243,7 +1448,10 @@ mod resident {
                         set_runner(RunLane::Vm, Arc::new(CompositeRunner { domain, vm: Some(vm.clone()), lease_lane: RunLane::Vm }));
                         let _ = NODE_VM.set(vm);
                         let caps = makepad_devhub::lease::caps::measure(&node.conf.name, &makepad_devhub::lease::caps::LeaseConf::load(), "store");
-                        eprintln!("[devhub] VM ready: {:?}, offline", caps.vm);
+                        if !caps.vm.is_empty() { eprintln!("[devhub] VM ready: {:?}, offline", caps.vm); }
+                        if !makepad_devhub::lease::exec::writes_allowed() {
+                            eprintln!("[devhub] dev off: this node's VM gets no builds until its dev switch is on");
+                        }
                     }) { eprintln!("[devhub] VM worker: {e}"); }
                 }
                 Err(e) => eprintln!("[devhub] skipped: {e}"),
@@ -1272,12 +1480,58 @@ mod tests {
     }
 
     #[test]
+    fn executable_only_ship_invalidates_the_mounted_source() {
+        use makepad_os_vmm::{src_pack_fs::SourceMount, virtio_fs::{FsBackend, ENOENT, FS_ROOT_INO, S_IFREG}};
+        let dir = std::env::temp_dir().join(format!("lease-exec-{}-{}", std::process::id(), makepad_devhub::proto::wall_ms()));
+        let sink = LeaseSources {
+            cache: Mutex::new(GitCache::new(CacheSite::Store, dir.clone(), u64::MAX)),
+            leases: Mutex::default(),
+            notify: Box::new(|_, _| {}),
+        };
+        let (tip, pack) = commit_pack(b"base");
+        let pin = Pin::at(&tip.to_string());
+        sink.lease_start("build").unwrap();
+        sink.git_put_pack("build", "makepad", &pack).unwrap();
+        let publish = |exec| {
+            sink.ship_blob("build", "run", 0, b"same", 4, exec).unwrap();
+            sink.ship_commit("build", &pin, &["run".into()], &[], true).unwrap()
+        };
+        let source = |id: &str| sink.source(&RunSpec {
+            lease: "build".into(), run: 1, argv: vec![], cwd: ".".into(), log: "run.log".into(), lane: RunLane::Vm, unattended: false,
+            env: vec![("DEVHUB_SOURCE_ID".into(), id.into())],
+        });
+        let mount = SourceMount::default();
+        let mut guest = mount.fs();
+        let plain = publish(false);
+        assert_eq!(plain, ship::source_id(&pin.key(), &[("run".into(), ship::blob_hash(b"same"))], &[]));
+        mount.bind(&plain, source(&plain).unwrap().current(), 1).unwrap();
+        let old = guest.lookup(FS_ROOT_INO, b"run").unwrap();
+        assert_eq!(old.mode, S_IFREG | 0o444);
+        let executable = publish(true);
+        assert_ne!(plain, executable);
+        assert!(source(&plain).is_err());
+        let next = source(&executable).unwrap().current();
+        assert!(mount.bind(&executable, next.clone(), 2).is_err());
+        assert_eq!(guest.getattr(old.ino).unwrap().mode, old.mode);
+        mount.release();
+        mount.bind(&executable, next, 2).unwrap();
+        assert_eq!(guest.getattr(old.ino), Err(ENOENT));
+        assert_eq!(guest.lookup(FS_ROOT_INO, b"run").unwrap().mode, S_IFREG | 0o555);
+        assert_eq!(publish(false), plain);
+        mount.release();
+        sink.lease_end("build");
+        drop(guest);
+        drop(sink);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn concurrent_git_views_whiteouts_live_reverts_and_eviction() {
         let dir = std::env::temp_dir().join(format!("lease-git-{}-{}", std::process::id(), makepad_devhub::proto::wall_ms()));
         let changes = Arc::new(Mutex::new(Vec::new()));
         let sent = changes.clone();
         let sink = LeaseSources {
-            cache: Mutex::new(GitCache::new(dir.clone(), u64::MAX)),
+            cache: Mutex::new(GitCache::new(CacheSite::Store, dir.clone(), u64::MAX)),
             leases: Mutex::default(),
             notify: Box::new(move |id, paths| sent.lock().unwrap().push((id.to_string(), paths.to_vec()))),
         };
@@ -1317,10 +1571,21 @@ mod tests {
         let aid = sink.ship_commit("a", &pin, &dirty, &whiteouts, false).unwrap();
         let bid = sink.ship_commit("b", &Pin::at(&b.to_string()), &[], &[], false).unwrap();
         let spec = |lease: &str, id: &str| RunSpec {
-            lease: lease.into(), run: 1, argv: vec![], cwd: ".".into(), log: "run.log".into(), lane: RunLane::Domain,
+            lease: lease.into(), run: 1, argv: vec![], cwd: ".".into(), log: "run.log".into(), lane: RunLane::Domain, unattended: false,
             env: vec![("DEVHUB_SOURCE_ID".into(), id.into()), ("WHICH".into(), lease.into())],
         };
         assert!(sink.source(&spec("b", &aid)).is_err());
+        let mut nested = spec("a", &aid);
+        nested.cwd = "./apps//apps/./".into();
+        assert_eq!(sink.source(&nested).unwrap().cwd, "/src/apps/apps");
+        nested.cwd = "generated".into();
+        assert!(sink.source(&nested).err().unwrap().contains("missing working directory"));
+        nested.lane = RunLane::Vm;
+        assert_eq!(sink.source(&nested).unwrap().cwd, "/src/generated");
+        for bad in ["/apps/apps", "./../etc", "apps/../apps", "apps\\apps", "bad:name"] {
+            nested.cwd = bad.into();
+            assert!(sink.source(&nested).is_err(), "{bad}");
+        }
         let left = sink.source(&spec("a", &aid)).unwrap();
         let right = sink.source(&spec("b", &bid)).unwrap();
         let barrier = std::sync::Barrier::new(2);
@@ -1342,12 +1607,21 @@ mod tests {
             assert_eq!(vfs::read("lib.rs").unwrap(), b"second");
             assert_eq!(vfs::metadata("/src/lib.rs").unwrap().len, 6);
             assert!(!vfs::exists("dirty.rs"));
+            let before = left.snapshot().unwrap();
             let new_id = sink.ship_commit("a", &pin, &dirty, &[], true).unwrap();
             assert_ne!(aid, new_id);
             assert_eq!(left.identity(), new_id);
             assert_eq!(&*left.read("lib.rs").unwrap(), b"first");
             assert_eq!(vfs::read("lib.rs").unwrap(), b"second");
             barrier.wait();
+            assert_eq!(left.env("DEVHUB_SOURCE_ID").as_ref(), Some(&new_id));
+            for (view, id) in [(before, &aid), (left.snapshot().unwrap(), &new_id)] {
+                assert_eq!(&view.identity(), id);
+                let ids: Vec<_> = view.vars().into_iter().filter_map(|(k, v)| (k == "DEVHUB_SOURCE_ID").then_some(v)).collect();
+                assert_eq!(ids, [id.as_str()]);
+                let _scope = vfs::bind_source(view);
+                assert_eq!(vfs::domain_env("DEVHUB_SOURCE_ID").as_ref(), Some(id));
+            }
         });
         assert!(vfs::source().is_none());
         sink.ship_commit("a", &pin, &dirty, &[], true).unwrap();
@@ -1360,7 +1634,7 @@ mod tests {
         sink.lease_end("b");
         drop(right);
         drop(sink);
-        let mut reopened = GitCache::new(dir.clone(), u64::MAX);
+        let mut reopened = GitCache::new(CacheSite::Store, dir.clone(), u64::MAX);
         let mut pinned = BTreeMap::new();
         assert_eq!(reopened.base_object(&changed).unwrap().data, b"first!");
         assert!(reopened.retain_tree(a, &mut pinned));
@@ -1374,11 +1648,42 @@ mod tests {
     }
 
     #[test]
-    fn boot_revision_is_the_mounted_pair() {
+    fn a_scope_compiles_with_a_quarter_of_its_ram_free() {
+        const MIB: u64 = 1 << 20;
+        assert_eq!(admission_floor(4 << 30), 1024 * MIB, "a 4 GB scope admits a domain at 1 GiB free");
+        assert_eq!(admission_floor(16 << 30), 2048 * MIB);
+        assert_eq!(admission_floor(64 << 30), 2048 * MIB);
+        assert_eq!(admission_floor(1 << 30), 512 * MIB);
+    }
+
+    #[test]
+    fn a_small_store_keeps_lease_sources_in_ram() {
+        const MIB: u64 = 1 << 20;
+        let bound = 4096 * MIB;
+        // A scope: 4 GiB of RAM, a 2 GiB store mostly holding its boot packs.
+        assert_eq!(CacheSite::choose(Some(600 * MIB), 0, 4 << 30, bound), (CacheSite::Ram, 256 * MIB));
+        assert_eq!(CacheSite::choose(Some(600 * MIB), 0, 4 << 30, 128 * MIB), (CacheSite::Ram, 128 * MIB));
+        assert_eq!(CacheSite::choose(None, 0, 16 << 30, bound), (CacheSite::Ram, 1024 * MIB));
+        // A store with room for the whole bound above the trim's reserve keeps the packs, and
+        // the packs it already holds count as room.
+        assert_eq!(CacheSite::choose(Some(1536 * MIB + bound), 0, 16 << 30, bound), (CacheSite::Store, bound));
+        assert_eq!(CacheSite::choose(Some(1536 * MIB), bound, 16 << 30, bound), (CacheSite::Store, bound));
+        assert_eq!(CacheSite::choose(Some(1536 * MIB), bound - 1, 16 << 30, bound).0, CacheSite::Ram);
+        assert_eq!(CacheSite::choose(Some(u64::MAX), 1, 16 << 30, u64::MAX).0, CacheSite::Store);
+        // Only a store-backed cache holds the store to a free-space floor.
+        assert_eq!((CacheSite::Store.disk_floor_gb(), CacheSite::Ram.disk_floor_gb()), (1.0, 0.0));
+        assert!(CacheSite::Store.dir().starts_with("/cache") && CacheSite::Ram.dir().starts_with("/tmp"));
+    }
+
+    #[test]
+    fn boot_revision_includes_all_mounted_repositories() {
         let (a, b) = ("ab".repeat(20), "cd".repeat(20));
-        assert_eq!(boot_deploy_key(None, Some([0xcd;20])), "");
-        assert_eq!(boot_deploy_key(Some([0xab;20]), None), a);
-        assert_eq!(boot_deploy_key(Some([0xab;20]), Some([0xcd;20])), format!("{a},commercial={b}"));
+        assert_eq!(boot_deploy_key(None, Some([0xcd;20]), None), "");
+        assert_eq!(boot_deploy_key(Some([0xab;20]), None, None), a);
+        assert_eq!(boot_deploy_key(Some([0xab;20]), Some([0xcd;20]), None), format!("{a},commercial={b}"));
+        let c = "ef".repeat(20);
+        assert_eq!(boot_deploy_key(Some([0xab;20]), None, Some([0xef;20])), format!("{a},apps={c}"));
+        assert_eq!(boot_deploy_key(Some([0xab;20]), Some([0xcd;20]), Some([0xef;20])), format!("{a},apps={c},commercial={b}"));
         let rev = env!("MAKEPAD_OS_GIT_REV");
         assert!(rev.is_empty() || valid_rev(rev));
     }
@@ -1399,6 +1704,29 @@ mod tests {
         let h = telemetry(&sys, 0.0, None);
         assert_eq!((h.ram_resident_gb, h.cpu_temp_c, h.gpu_busy_pct), (0.0, None, None));
         assert_eq!(telemetry(&sys, 0.0, Some(0.125)).gpu_busy_pct, Some(0.125));
+    }
+
+    #[test]
+    fn gpu_slots_exclude_software_and_keep_unified_memory_separate() {
+        use makepad_hal::device_kind;
+        let mut h = makepad_devhub::embed::Hardware::default();
+        for (name, kind) in [("renderer", device_kind::SOFTWARE), ("integrated", device_kind::INTEGRATED),
+            ("discrete", device_kind::DISCRETE)] {
+            let mut info = makepad_hal::HalInfo { device_kind: kind, working_set: 3 << 30, ..Default::default() };
+            info.set_device_name(name);
+            record_gpu(&mut h, &info, None);
+        }
+        assert_eq!(h.gpus, [("discrete".into(), 3.0)]);
+        assert_eq!(h.shared_gpu, "integrated");
+    }
+
+    #[test]
+    fn activity_counts_worker_once_and_never_treats_missing_stats_as_idle() {
+        use makepad_os_core::abi::PalThreadStat;
+        let stats = [0, 1, 2, 3].map(|tid| PalThreadStat { tid, cpu_ns: 1500, ..Default::default() });
+        assert_eq!(cpu_activity(&[0, 1, 1, 2], &stats).unwrap().cpu_us, 3);
+        assert_eq!(cpu_activity(&[0, 4], &stats), None);
+        assert_eq!(cpu_activity(&[1], &[]), None);
     }
 
     #[test]
@@ -1426,6 +1754,33 @@ mod tests {
     }
 
     #[test]
+    fn root_inspection_prefers_a_live_unprivileged_app_over_a_retired_splash() {
+        let mut world = makepad_hal::World::new();
+        let window = makepad_hal::Id::new(1, 1);
+        assert_eq!(domain_windows(&world, 0), None);
+        let splash = world.open_session(1, 0, true, 1.0);
+        let app = world.open_session(2, 0, false, 1.0);
+        let child = world.start_domain(splash, 1, "child".into(), String::new()).domain;
+        world.session_mut(child).unwrap().windows.insert(child, window, child, Default::default()).unwrap();
+        assert_eq!(domain_windows(&world, child), Some((child, vec![window], 0)));
+        assert_eq!(domain_windows(&world, 0), Some((splash, vec![], 0)));
+        for sid in [splash, app] {
+            world.session_mut(sid).unwrap().windows.insert(sid, window, sid, Default::default()).unwrap();
+        }
+        assert_eq!(domain_windows(&world, 0), Some((splash, vec![window], 0)));
+        world.session_mut(splash).unwrap().windows.remove(splash, window).unwrap();
+        world.frame_done(app, window, makepad_hal::target::WINDOW, 7, 0, 0, [0.0; 2]);
+        assert_eq!(domain_windows(&world, 0), Some((app, vec![window], 7)));
+        world.frame_done(app, window, makepad_hal::target::TEXTURE, 8, 0, 0, [0.0; 2]);
+        assert_eq!(domain_windows(&world, 0), Some((app, vec![window], 7)));
+        let second = makepad_hal::Id::new(2, 1);
+        world.session_mut(app).unwrap().windows.insert(app, second, app, Default::default()).unwrap();
+        world.frame_done(app, second, makepad_hal::target::WINDOW | makepad_hal::target::CAPTURE, 9, 0, 0, [0.0; 2]);
+        assert_eq!(domain_windows(&world, 0).unwrap().2, 9);
+        assert_eq!(world.session(app).unwrap().windows.get(app, window).unwrap().val.presented_frame, 7);
+    }
+
+    #[test]
     fn captures_keep_session_and_window_identity() {
         let w = [makepad_hal::Id::new(1, 3), makepad_hal::Id::new(2, 4)];
         assert_eq!(select_window(5, &w, None), Ok(w[0]));
@@ -1433,11 +1788,12 @@ mod tests {
         assert!(select_window(5, &w, Some("4:2")).is_err());
         assert!(select_window(5, &w, Some("3")).is_err());
         let px = |n| makepad_hal::Pixels { w: 4, h: 2, rgba: vec![255; n] };
-        let f = frame_png(2, px(32), 0.5).unwrap();
+        let f = frame_png(2, px(32), 0.5, 11, 3).unwrap();
+        assert_eq!((f.frame, f.patch), (11, 3));
         assert_eq!((f.window, f.width, f.height), (2,2,1));
         assert_eq!(&f.png[..8], b"\x89PNG\r\n\x1a\n");
-        assert!(frame_png(2, px(31), 0.5).is_err());
-        assert!(frame_png(2, px(32), f64::NAN).is_err());
+        assert!(frame_png(2, px(31), 0.5, 0, 0).is_err());
+        assert!(frame_png(2, px(32), f64::NAN, 0, 0).is_err());
     }
 
     #[test]
@@ -1513,10 +1869,14 @@ mod tests {
     fn refuses_unsupported_test_targets_before_starting_a_domain() {
         let test = parse(&"makepad test --live sample --profile release-checks --test integration filter -- --nocapture".split_whitespace().map(str::to_string).collect::<Vec<_>>()).unwrap();
         assert!(test.live);
+        assert_eq!(test.cargo_flags, ["--profile", "release-checks"]);
+        let short = parse(&"makepad test sample --profile=release-checks".split_whitespace().map(str::to_string).collect::<Vec<_>>()).unwrap();
+        assert_eq!(short.cargo_flags, test.cargo_flags);
         assert_eq!(test.test, Some(TestTarget::Integration("integration".into())));
         assert_eq!(test.args, ["filter", "--nocapture"]);
         assert_eq!(parse(&"makepad test sample --bin demo".split_whitespace().map(str::to_string).collect::<Vec<_>>()).unwrap().test, Some(TestTarget::Bin("demo".into())));
-        for flag in ["--test", "--bin", "--example=demo", "--doc"] {
+        for flag in ["--test", "--bin", "--example=demo", "--doc", "--profile", "--profile dev", "--profile=dev",
+            "--profile release-checks --profile=release-checks"] {
             let input = format!("makepad test sample {flag}");
             let err = parse(&input.split_whitespace().map(str::to_string).collect::<Vec<_>>()).unwrap_err();
             assert!(err.contains(flag.split([' ', '=']).next().unwrap()), "{err}");
@@ -1542,6 +1902,38 @@ mod tests {
             assert!(Run::acquire(&leases, "lease", domain).is_err());
             assert!(worker.cancelled());
             assert_eq!(Arc::strong_count(&worker), 1);
+        }
+    }
+
+    #[test]
+    fn lease_result_survives_the_last_worker_and_inspect_request() {
+        use relax_compiler::domain::{self, AppSpec, DomainState};
+        let mut leases = ActiveLeases::default();
+        let mut runs = BTreeMap::new();
+        leases.start("other", || {});
+        let other = Run::acquire(&leases, "other", None).unwrap();
+        runs.insert(RunId { id: 1, start: 1 }, other.clone());
+        for id in [21, 22] {
+            let spec = AppSpec { package: "fixture".into(), id: Some(id), ..Default::default() };
+            assert_eq!(domain::prepare_lease(&spec).unwrap(), id);
+            leases.start("live", || unreachable!());
+            let worker = Run::acquire(&leases, "live", Some(id)).unwrap();
+            let inspect = worker.clone();
+            runs.insert(RunId { id, start: 1 }, worker.clone());
+            let closing = leases.end_runs(&mut runs, "live", || unreachable!());
+            assert_eq!(closing.len(), 1);
+            assert_eq!(closing[0].1, Some(id));
+            assert!(worker.cancelled());
+            assert!(Run::acquire(&leases, "live", Some(id)).is_err());
+            drop(closing);
+            domain::loading_failed(id, "load failed");
+            let (last, first) = if id == 21 { (worker, inspect) } else { (inspect, worker) };
+            drop(first);
+            assert_eq!(domain::state(id), Some(DomainState::Crashed("load failed".into())));
+            drop(last);
+            assert_eq!(domain::state(id), None);
+            assert_eq!(runs.len(), 1);
+            assert!(!other.cancelled());
         }
     }
 
@@ -1648,6 +2040,7 @@ impl Pack {
 }
 
 struct GitCache {
+    site: CacheSite,
     dir: PathBuf,
     limit: u64,
     clock: u64,
@@ -1656,10 +2049,10 @@ struct GitCache {
 }
 
 impl GitCache {
-    fn new(dir: PathBuf, limit: u64) -> Self {
-        let mut cache = Self { dir, limit, clock: 0, packs: BTreeMap::new(), by_oid: BTreeMap::new() };
+    fn new(site: CacheSite, dir: PathBuf, limit: u64) -> Self {
+        let mut cache = Self { site, dir, limit, clock: 0, packs: BTreeMap::new(), by_oid: BTreeMap::new() };
         #[cfg(not(test))]
-        for name in ["makepad", "commercial"] {
+        for name in ["makepad", "commercial", "apps"] {
             if let Some(mount) = crate::std_shim::set_domain_fs_cap::base_git(name) {
                 cache.add(name.into(), Pack::mounted(mount));
             }
@@ -1731,6 +2124,8 @@ impl GitCache {
         fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
         let path = self.dir.join(format!("{key}.pack"));
         let idx = path.with_extension("idx");
+        #[cfg(not(test))]
+        let durable = self.site == CacheSite::Store;
         let save = |path: &Path, data: &[u8]| -> Result<(), String> {
             let tmp = path.with_extension("tmp");
             fs::write(&tmp, data).and_then(|_| fs::rename(&tmp, path)).map_err(|e| {
@@ -1738,9 +2133,12 @@ impl GitCache {
                 e.to_string()
             })?;
             // The store is durable after rename. Release the writable RAM
-            // copy before opening the pack for positional reads.
+            // copy before opening the pack for positional reads. In RAM
+            // that copy is the pack.
             #[cfg(not(test))]
-            if let Some(path) = path.to_str() { crate::std_shim::invalidate_ram_path(path); }
+            if durable {
+                if let Some(path) = path.to_str() { crate::std_shim::invalidate_ram_path(path); }
+            }
             Ok(())
         };
         if write { save(&path, &verified.pack)?; }
@@ -1768,9 +2166,11 @@ impl GitCache {
         let mut bytes: u64 = self.packs.values().map(|p| p.bytes).sum();
         loop {
             #[cfg(not(test))]
-            let low = crate::std_shim::store_free_bytes().is_some_and(|(free, _)| free < 1536 << 20);
+            let store_low = || crate::std_shim::store_free_bytes().is_some_and(|(free, _)| free < STORE_LOW_BYTES);
             #[cfg(test)]
-            let low = false;
+            let store_low = || false;
+            // (a cache in RAM leaves the store alone and keeps to its bound)
+            let low = self.site == CacheSite::Store && store_low();
             if bytes <= self.limit && !low { break; }
             let Some(name) = self.packs.iter().filter(|(_, p)| p.bytes > 0 && Arc::strong_count(p) == 1)
                 .min_by_key(|(_, p)| p.last_used.load(Ordering::Relaxed)).map(|(name, _)| name.clone()) else { break };
@@ -1892,6 +2292,7 @@ impl SourceTree for LeaseVfs {
 }
 
 type Published = Arc<RwLock<Arc<LeaseVfs>>>;
+const SOURCE_ID_ENV: &str = "DEVHUB_SOURCE_ID";
 
 #[derive(Clone)]
 struct RunSource {
@@ -1906,13 +2307,21 @@ impl RunSource {
     fn frozen(&self) -> Arc<Self> {
         Arc::new(Self { view: Arc::new(RwLock::new(self.current())), ..self.clone() })
     }
+
+    // The reserved id follows this view, including when a live test takes a new snapshot.
+    fn environment(&self) -> impl Iterator<Item = (String, String)> + '_ {
+        self.env.iter().map(|(k, v)| (k.clone(), v.clone()))
+            .chain(std::iter::once((SOURCE_ID_ENV.into(), self.identity())))
+    }
 }
 
 impl ScopedVfs for RunSource {
     fn root(&self) -> &str { "/src" }
     fn cwd(&self) -> &str { &self.cwd }
-    fn env(&self, name: &str) -> Option<String> { self.env.get(name).cloned() }
-    fn vars(&self) -> Vec<(String, String)> { self.env.iter().map(|(k, v)| (k.clone(), v.clone())).collect() }
+    fn env(&self, name: &str) -> Option<String> {
+        if name == SOURCE_ID_ENV { Some(self.identity()) } else { self.env.get(name).cloned() }
+    }
+    fn vars(&self) -> Vec<(String, String)> { self.environment().collect() }
     fn identity(&self) -> String { self.current().id.clone() }
     fn read(&self, rel: &str) -> io::Result<Arc<[u8]>> {
         self.current().tree.read(rel)
@@ -1959,14 +2368,17 @@ impl LeaseSources {
         let (_, view) = stage.published.as_ref().ok_or("missing ship-done")?;
         if view.read().unwrap().id != spec.source_id() { return Err("stale lease source".into()); }
         let rel = spec.repo_rel();
-        if rel != "." && !rel.is_empty() && !makepad_devhub::sync::files::valid_path(rel) {
-            return Err("invalid working directory".into());
-        }
-        let cwd = if rel == "." || rel.is_empty() { "/src".into() } else {
-            if !view.read().unwrap().is_dir(rel) { return Err(format!("missing working directory {rel}")); }
+        if rel.starts_with('/') { return Err("invalid working directory".into()); }
+        let rel = rel.split('/').filter(|part| !matches!(*part, "" | ".")).collect::<Vec<_>>().join("/");
+        let cwd = if rel.is_empty() { "/src".into() } else {
+            if !makepad_devhub::sync::files::valid_path(&rel) { return Err("invalid working directory".into()); }
+            // Only the guest sees directories a previous run created in its private upper.
+            if spec.lane != RunLane::Vm && !view.read().unwrap().is_dir(&rel) {
+                return Err(format!("missing working directory {rel}"));
+            }
             format!("/src/{rel}")
         };
-        let mut env: BTreeMap<_, _> = spec.env.iter().cloned().collect();
+        let mut env: BTreeMap<_, _> = spec.env.iter().filter(|(k, _)| k != SOURCE_ID_ENV).cloned().collect();
         env.insert("RELAX_WORKSPACE".into(), "/src".into());
         env.insert("PWD".into(), cwd.clone());
         env.insert("MAKEPAD_DEVHUB_LEASE".into(), spec.lease.clone());
@@ -2042,7 +2454,7 @@ impl LeaseSourceSink for LeaseSources {
                 None => old.as_ref().and_then(|v| v.tree.edits().get(path)).and_then(Clone::clone)
                     .ok_or_else(|| format!("missing edit {path}"))?,
             };
-            hashes.push((path.clone(), edit.hash.clone()));
+            hashes.push((path.clone(), ship::source_hash(edit.hash.clone(), edit.exec)));
             edits.insert(path.clone(), Some(edit));
         }
         for path in deleted {

@@ -475,7 +475,7 @@ fn install_disk(disk: MemDisk, ws: Vec<u8>) {
     CODE_SYNC_ERRNO.set(0);
     *super::MIRROR.write() = None;
     *super::GIT_MOUNT.write() = None;
-    *super::GIT_COMMERCIAL_MOUNT.write() = None;
+    for (_, _, slot) in super::NESTED_GIT { *slot.write() = None; }
     super::GIT_MOUNT_TRIED.store(false, Ordering::Release);
     super::GIT_MOUNT_GEN.store(0, Ordering::Release);
     *super::BOOT_ID_CACHE.lock() = None;
@@ -1226,6 +1226,7 @@ extern "C" fn stub_console_write(_: *const u8, _: usize) {}
 extern "C" fn stub_kernel_exit(_: i32) -> ! { panic!("kernel_exit in test") }
 extern "C" fn stub_ota_poll(_: *mut OtaPatchMeta, _: *mut u8, _: usize) -> i64 { 0 }
 extern "C" fn stub_ota_ack(_: *const OtaPatchMeta, _: u16, _: u32) -> i32 { 0 }
+extern "C" fn stub_ota_reply(_: *const OtaPatchMeta, _: u16, _: *const u8, _: usize) -> i32 { 0 }
 extern "C" fn stub_net_rx(_: *mut u8, _: usize, _: i64) -> i64 { 0 }
 extern "C" fn stub_net_tx(_: *const u8, _: usize) -> i32 { 0 }
 extern "C" fn stub_rt_ipi() -> u64 { 0 }
@@ -1233,6 +1234,7 @@ extern "C" fn stub_free_frames() -> u64 { 1024 }
 extern "C" fn stub_ota_wait(_: u32, _: i64) -> u32 { 0 }
 extern "C" fn stub_input_poll(_: *mut VirtioInputEvent, _: usize, _: i64) -> i64 { 0 }
 extern "C" fn stub_net_mac(_: *mut u8) -> i32 { -ENOENT }
+extern "C" fn stub_net_link_mbps() -> u32 { 0 }
 extern "C" fn stub_wall_secs() -> u64 { 1_767_225_600 }
 extern "C" fn stub_pci_count() -> u32 { 0 }
 extern "C" fn stub_pci_parent(_: u32, _: *mut u32) -> i32 { -ENOENT }
@@ -1565,6 +1567,8 @@ pub(crate) static MOCK_PAL: KernelPalTable = KernelPalTable {
     store_stage_open: pal_store_stage_open,
     store_stage_write: pal_store_stage_write,
     store_stage_close: pal_store_stage_close,
+    net_link_mbps: stub_net_link_mbps,
+    ota_patch_reply: stub_ota_reply,
 };
 
 static MOCK_PAL_16K: KernelPalTable = KernelPalTable { page_size: 16384, ..MOCK_PAL };

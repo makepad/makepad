@@ -2,7 +2,7 @@
 doc_id: apple.usb-c-and-el2
 platform: apple
 last_verified: 2026-12-12
-revision: 2
+revision: 3
 confidence: VERIFIED-HW
 upstream_baseline: "Owned T8132 boot console, MakepadOS Stage-1 v17 and Apple kernel"
 applies_to: "T8132, J773g, mBoot-18000.161.10.702.4"
@@ -11,8 +11,7 @@ applies_to: "T8132, J773g, mBoot-18000.161.10.702.4"
 # USB-C recovery and the M4 EL2 handoff
 
 [VERIFIED-HW] On this board an owner-authorised MakepadOS Stage-1 receives
-control from iBoot at EL2 with translation off. The normal kernel starts at
-EL2, drops to EL1 and enables its own MMU. The same USB-C cable carries the
+control from iBoot at EL2 with translation off. The same USB-C cable carries the
 boot log and recovery requests across both stages. The serial device can
 disappear and re-enumerate at each handoff.
 
@@ -26,7 +25,8 @@ and set `DEV` to its path. Run only one serial client at a time.
 | Observation | Meaning | Next action |
 |---|---|---|
 | `MAKEPAD1 T8132 EL2 MMU=0` | Stage-1 loader | Send an Image or let the embedded kernel start |
-| `MAKEPAD1 Stage-2 rescue ready`, then `EL=1 MMU=on` | Kernel USB console | Check the store mount and slot selection |
+| `MAKEPAD1 Stage-2 rescue ready`, then `EL=2 MMU=on VHE=true` | Expected VHE kernel console | Check the port probe and SMP report |
+| `EL=1 MMU=on VHE=false` | Kernel running at EL1 | Check the incoming EL and boot image |
 | `Apple-HV`, EL2 with MMU enabled | Separate tracer image | Use the tracer protocol. The normal OS has yet to start |
 | `hotload_ready=false` | A warm kernel transfer is unavailable | Check the cold-rescue capability or reboot to Stage-1 |
 
@@ -203,20 +203,43 @@ translation off and a valid DRAM map. The DWC3 device uses DART-mapped
 USB buffers. Stage-1 quiesces USB before branching with the FDT physical
 address in `x0` and zero in `x1` through `x3`.
 
-The [kernel entry](../../../kernel/src/arch/arm64/entry.rs) checks
-`CurrentEL` again. At EL2 it configures AArch64 EL1, reads back
-`HCR_EL2.E2H` to select the register layout, enables timer access and
-Apple timer FIQ delivery, and returns with `eret` to EL1h with interrupts
-masked. Entry already at EL1 skips that transition. The kernel installs
-16 KiB mappings. [Secondary entry](../../../kernel/src/arch/arm64/board/apple/apple_smp.rs)
-handles each core's initial EL independently. The observed OS boot reached
-`EL=1 MMU=on`, ten online CPUs and nine successful remote IPI replies.
+[VERIFIED-HW] The earlier OS log showed ten online CPUs and nine remote
+IPI replies. Its `EL=1 MMU=on` text and the EL1 field in older Stage-2 ping
+replies were constants. They cannot establish the running exception level.
+
+[PROVISIONAL] The [kernel entry](../../../kernel/src/arch/arm64/entry.rs)
+records `CurrentEL` before configuring translation. At EL2 the Apple build
+requests `HCR_EL2.E2H` and `TGE` and checks their readback. With both set,
+the host remains at EL2 and uses 16 KiB mappings. The physical timer access
+selects CNTHP. The host FIQ handler acknowledges timer and fast IPI sources
+independently. The guest EL1 timers are stopped and gated until guest entry.
+Without VHE the kernel uses EL1. Entry at EL1 has no way to acquire EL2.
+
+The [kexec trampoline](../../../kernel/src/arch/arm64/board/apple/apple_kexec.rs)
+disables translation and branches at the current EL. Replacing an EL1 kernel
+in place therefore gives the next kernel EL1 too. Boot from an authorised
+EL2 loader to qualify the VHE path. [Secondary entry](../../../kernel/src/arch/arm64/board/apple/apple_smp.rs)
+checks each CPU's level before installing the shared translation tables.
+A mismatched CPU parks and reports `host EL mismatch` through the boot mailbox.
+
+[UNKNOWN] For hardware qualification, record the passive boot log after
+cold entry and again after a same-level kexec. The expected VHE diagnostic is
+`[boot] entry=EL2 EL=2 MMU=on VHE=true AppleEl2Port=true`. A false port
+probe requires checking VHE readback, the hardware GIC field and support
+for 16 KiB stage-2 granules. Confirm SMP and IPI counts, scheduler join,
+store mount, display, GPU and USB service, then boot a Linux guest.
+
+Use the matching `apple-img` build. USB and network ping replies encode
+EL in bits 1:0, translation in bit 2 and a translated Stage-2 VHE host
+in bit 8. The tracer has its own bit 6. An unmarked translated EL2 reply
+cannot authorise hotload. Bit 8 describes the host mode independently of
+the hypervisor port probe and the hotload permission.
 
 The optional [EL2 tracer](../../../platforms/apple/hv/src/main.rs) is a
 separate hotload payload. It retains EL2, establishes its own translation
 and uses stage-2 translation for a guest. Here “Stage-2 kernel” denotes a
 boot stage. “Stage-2 translation” denotes an ARM address translation stage.
-The desktop runs [Terminal Linux guests](../../terminal-linux.md) with SoftVM at EL1. See the [EL2 hardware notes](../../../../docs/hw-specs/apple-m4-el2-gxf-sptm.md)
+The desktop also supports [Terminal Linux guests](../../terminal-linux.md) with SoftVM. See the [EL2 hardware notes](../../../../docs/hw-specs/apple-m4-el2-gxf-sptm.md)
 and [T8132 device facts](../../../../docs/hw-specs/apple-m4-t8132.md).
 
 ## Diagnose slot selection
@@ -274,5 +297,6 @@ does not establish the execution policy for a different boot target.
 
 ## Revision Log
 
+- 2026-12-21 · r3 · Documented VHE cold and warm entry diagnostics and the Stage-2 ping marker.
 - 2026-12-12 · r2 · Verified per-device Keychain sync, encrypted HID connections and USB timing capture.
 - 2026-12-12 · r1 · Recorded the T8132 USB-C recovery sequence, storage boundaries and EL2 to EL1 transition.

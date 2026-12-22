@@ -8,6 +8,7 @@ Each card documents **only unprotectable hardware and interoperability facts** (
 
 | Target | Architecture / Silicon | Card | Detailed Catalog |
 | --- | --- | --- | --- |
+| PCIe GPU assignment | x86-64, Intel VT-d and AMD-Vi | [x86-pci-assignment.md](x86-pci-assignment.md) | [VMM](../../os/docs/hw/vmm/) |
 | Rigol DHO800 / DHO900 | Rockchip RK3399 (ARM64) + Mali-T860 + Xilinx XC7Z015 | [rigol-dho900.md](rigol-dho900.md) | [os/docs/hw/dho900/](../../os/docs/hw/dho900/README.md) |
 | Apple Silicon M4 | Apple `t8132` (ARM64, 16 KiB pages, SPTM/1TR boot) | [apple-m4-t8132.md](apple-m4-t8132.md) | [os/docs/hw/apple/](../../os/docs/hw/apple/README.md) |
 | Apple Silicon M4 PCIe Wi-Fi | Broadcom `BCM4388C2` WLAN function 0 on `t8132` (Sakhalin) | [apple-m4-bcm4388-wifi.md](apple-m4-bcm4388-wifi.md) | [M4 PCIe and Bluetooth companion](apple-m4-bcm4388-bt.md) |

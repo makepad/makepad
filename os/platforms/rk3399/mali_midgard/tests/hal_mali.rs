@@ -6,9 +6,14 @@
 //! `RUSTFLAGS="--cfg makepad_os" cargo test --manifest-path os/platforms/rk3399/mali_midgard/Cargo.toml --test hal_mali`
 #![cfg(makepad_os)]
 
+extern crate alloc;
+
 #[allow(dead_code)]
 #[path = "../../../../jit_host/src/hal_mali.rs"]
 mod hal_mali;
+#[allow(dead_code)]
+#[path = "../../../../jit_host/src/wm_scanout.rs"]
+mod wm_scanout;
 
 use std::collections::VecDeque;
 use std::sync::{mpsc, Arc, Mutex};
@@ -19,11 +24,12 @@ use dho900_input::ft5422::{
     ABS_MT_POSITION_X, ABS_MT_POSITION_Y, ABS_MT_SLOT, ABS_MT_TRACKING_ID, ABS_X, ABS_Y,
     BTN_TOUCH, SYN_REPORT,
 };
-use hal_mali::{BootHandoff, FbTarget, InputPoller, MaliBackend, VopPresenter};
+use hal_mali::{BootHandoff, FbTarget, InputPoller, MaliBackend, RemoteInput, VopPresenter};
 use makepad_hal::buffers::{CmdWriter, EventStore};
+use makepad_hal::direct::DisplayInventory;
 use makepad_hal::events::HalEvent;
 use makepad_hal::types::*;
-use makepad_hal::{Backend, BackendCtx, Hal};
+use makepad_hal::{Backend, BackendCtx, Caps, Hal};
 use makepad_os_core::abi::{VirtioInputEvent, EV_ABS, EV_KEY, EV_SYN};
 use makepad_os_mali::desc::{ColorTargetFormat, JobType};
 use makepad_os_mali::jm::MaliDevice;
@@ -258,6 +264,8 @@ struct Rig {
     freed: Arc<Mutex<Vec<u64>>>,
     gate: JobGate,
     stuck: Arc<AtomicBool>,
+    /// Where the backend publishes desktop frames and takes viewer input from.
+    links: (&'static wm_scanout::DesktopScanout, &'static RemoteInput),
 }
 
 impl Rig {
@@ -270,6 +278,15 @@ impl Rig {
     }
 
     fn new_inner(paused: bool, handoff: Option<Arc<BootHandoff>>) -> Self {
+        Self::open(paused, handoff, false)
+    }
+
+    /// A launched WM gets the desktop head.
+    fn with_desktop(paused: bool) -> Self {
+        Self::open(paused, Some(Arc::new(BootHandoff::new())), true)
+    }
+
+    fn open(paused: bool, handoff: Option<Arc<BootHandoff>>, desktop: bool) -> Self {
         let (hw, alloc) = MockMaliHw::new(16 * 1024 * 1024);
         let input = Arc::new(Mutex::new(VecDeque::new()));
         let input_q = input.clone();
@@ -284,6 +301,8 @@ impl Rig {
         let boot_fb_pa = Arc::new(AtomicU64::new(0));
         let boot_fb = boot_fb_pa.clone();
         let setup = Mutex::new(Some((mmio, alloc)));
+        let links = Arc::new(Mutex::new(None));
+        let links_out = links.clone();
         let hal = Hal::new();
         hal.register_backend(
             backend_id::MALI,
@@ -320,13 +339,16 @@ impl Rig {
                         Some(ctx.sessions.clone()),
                     )?,
                 };
+                let backend = if desktop { backend.with_desktop_head(|| true) } else { backend };
+                *links_out.lock().unwrap() = Some((backend.desktop_scanout(), backend.remote_input()));
                 Ok(Box::new(backend) as Box<dyn Backend>)
             }),
         );
         let info =
             hal.open(&OpenReq { backend: backend_id::AUTO, app_key: 0xD50, dpi_hint: 1.0, ..Default::default() });
         assert_eq!(info.backend, backend_id::MALI);
-        Self { boot_fb_pa: boot_fb_pa.load(Ordering::Acquire), hal, info, input, hw, panel, freed, stuck, gate: JobGate { entered, release } }
+        let links = links.lock().unwrap().take().expect("the backend opened");
+        Self { boot_fb_pa: boot_fb_pa.load(Ordering::Acquire), hal, info, input, hw, panel, freed, stuck, gate: JobGate { entered, release }, links }
     }
 
     fn window(&self) -> CmdWriter {
@@ -355,7 +377,7 @@ fn clear_frame(w: &mut CmdWriter, frame: u64) {
 
 fn quad_commands(sid: u32, mkpmal: &[u8]) -> CmdWriter {
     let mut cw = quad_resources(sid, mkpmal);
-    draw_quad(&mut cw, 1, 0, 2);
+    draw_quad(&mut cw, 1, 0, 2, pass_load::CLEAR);
     cw
 }
 
@@ -392,7 +414,7 @@ fn quad_resources(sid: u32, mkpmal: &[u8]) -> CmdWriter {
     cw
 }
 
-fn draw_quad(cw: &mut CmdWriter, frame: u64, first: u32, count: u32) {
+fn draw_quad(cw: &mut CmdWriter, frame: u64, first: u32, count: u32, color_load: u8) {
     let (w, h) = (W, H);
     let mut pass_uni_f32 = Vec::new();
     pass_uni_f32.extend_from_slice(&identity_mat4());
@@ -403,7 +425,7 @@ fn draw_quad(cw: &mut CmdWriter, frame: u64, first: u32, count: u32) {
     cw.frame_begin(frame, FrameMeta::default());
     let pass_u = cw.put_uniform_bytes(&pass_uni_bytes);
     let mut load = [pass_load::DONT_CARE; 5];
-    load[0] = pass_load::CLEAR;
+    load[0] = color_load;
     let mut clear = [[0.0; 4]; 4];
     clear[0] = [0.2, 0.5, 0.8, 1.0];
     cw.pass(Pass {
@@ -470,7 +492,7 @@ fn mali_backend_submits_draw_quad_frame_and_delivers_frame_done_and_pixels() {
     // FIFO host read waits for GPU completion even on a halted panel.
     let px = hal.window_pixels(sid, None).expect("window_pixels");
     let mut store = EventStore::new(sid, 32, 2048);
-    let (mut saw_pipe_ready, mut saw_frame_done, mut saw_touch, mut saw_mouse_down) = (false, false, false, false);
+    let (mut saw_pipe_ready, mut saw_frame_done, mut saw_touch, mut saw_mouse) = (false, false, false, false);
     loop {
         let mut buf = store.buf();
         let n = hal.pump(0, &mut buf);
@@ -482,7 +504,7 @@ fn mali_backend_submits_draw_quad_frame_and_delivers_frame_done_and_pixels() {
                 HalEvent::PipelineReady { pipeline } if pipeline == pipe => saw_pipe_ready = true,
                 HalEvent::FrameDone { frame: 1, .. } => saw_frame_done = true,
                 HalEvent::Touch { count, .. } if count == 1 => saw_touch = true,
-                HalEvent::MouseDown { x, y, button: 1, .. } if x == 64.0 && y == 32.0 => saw_mouse_down = true,
+                HalEvent::MouseDown { .. } | HalEvent::MouseMove { .. } | HalEvent::MouseUp { .. } => saw_mouse = true,
                 _ => {}
             }
         }
@@ -491,7 +513,7 @@ fn mali_backend_submits_draw_quad_frame_and_delivers_frame_done_and_pixels() {
     assert!(saw_pipe_ready, "PipelineReady must fire for MKPMAL1 pipeline");
     assert!(saw_frame_done, "FrameDone must fire after Mali-T860 JS0 completion");
     assert!(saw_touch, "FT5422 touch event must reach session");
-    assert!(saw_mouse_down, "FT5422 single-touch MouseDown must reach session");
+    assert!(!saw_mouse, "FT5422's single-touch emulation must not reach the session as a second (mouse) pointer");
 
     // Verify MockMaliHw executed the full VERTEX -> TILER -> FRAGMENT Midgard job chain.
     let jobs = hw_probe.executed_jobs();
@@ -726,7 +748,7 @@ fn mali_vb_ib_skips_cpu_shadow() {
     let patch = f32_bytes(&[0.75]);
     cmd.buffer_update_owned(vb, 8, patch);
     cmd.buffer_create(uniform, buffer_kind::UNIFORM, 16, Attr::default());
-    draw_quad(&mut cmd, 1, 0, 2);
+    draw_quad(&mut cmd, 1, 0, 2, pass_load::CLEAR);
     // SAFETY: cmd owns the payloads until submit returns.
     backend.submit(&mut world, sid, &unsafe { cmd.buf().view().unwrap() });
     let pixels = backend.window_pixels(&mut world, sid, Some(WIN)).unwrap();
@@ -754,7 +776,7 @@ fn mali_vb_ib_skips_cpu_shadow() {
 
     // The second row starts at byte 32 and requires 64-byte-aligned instance staging.
     let mut cmd = CmdWriter::new(sid);
-    draw_quad(&mut cmd, 2, 1, 1);
+    draw_quad(&mut cmd, 2, 1, 1, pass_load::CLEAR);
     backend.submit(&mut world, sid, &unsafe { cmd.buf().view().unwrap() });
     backend.window_pixels(&mut world, sid, Some(WIN)).unwrap();
     backend.step(&mut world, sid);
@@ -938,6 +960,79 @@ fn pump_sid_until(hal: &Hal, sid: u32, mut visit: impl FnMut(HalEvent<'_>) -> bo
     }
 }
 
+#[test]
+fn offscreen_work_does_not_stop_the_panel_clock() {
+    let rig = Rig::new(true);
+    let hal = &rig.hal;
+    hal.clock_set(0);
+    let visible = rig.window();
+    hal.submit(&visible.buf());
+    rig.pump(Duration::ZERO, |_| {});
+    let sid = hal.open_domain(&OpenReq { backend: backend_id::AUTO, parent: rig.info.session,
+        ..Default::default() }, Default::default()).session;
+    assert_ne!(sid, 0);
+    let mut hidden = CmdWriter::new(sid);
+    hidden.window_create(WIN, window_kind::NORMAL, Id::NONE, [0., 0., 32., 16.], false);
+    clear_frame(&mut hidden, 1);
+    hal.submit(&hidden.buf());
+    rig.gate.entered.recv_timeout(WAIT).expect("hidden frame reached JS0");
+    hal.clock_advance(1_000_000_000);
+    let mut ready = false;
+    rig.pump(Duration::ZERO, |e| ready |= matches!(e, HalEvent::FrameReady { window: WIN, .. }));
+    rig.gate.release.send(()).unwrap();
+    assert!(ready, "desktop beat withheld until the hidden GPU packet finished");
+}
+
+#[test]
+fn hidden_domain_grabs_its_own_completed_window_and_leaves_panel_and_input_alone() {
+    let rig = Rig::new(false);
+    let hal = &rig.hal;
+    let desktop = rig.info.session;
+    let mut visible = rig.window();
+    clear_frame_color(&mut visible, 1, [0., 0., 1., 1.]);
+    hal.submit(&visible.buf());
+    rig.until(|e| matches!(e, HalEvent::FrameDone { frame: 1, .. }));
+    rig.panel.0.store(true, Ordering::Release);
+    let guard = makepad_hal::session::HiddenSession::new(hal);
+    let parent = guard.id();
+    let launch = hal.with_world(|w| w.start_domain(parent, 1, "app".into(), String::new()));
+    let info = hal.open(&OpenReq { backend: backend_id::AUTO, parent, app_key: launch.app_key, ..Default::default() });
+    let sid = info.session;
+    assert_eq!(info.backend, backend_id::MALI);
+    assert_eq!(sid, launch.domain);
+    assert_eq!(info.flags & (info_flags::EMBEDDED | info_flags::DIRECT_DISPLAY), info_flags::EMBEDDED);
+    let mut hidden = CmdWriter::new(sid);
+    hidden.window_create(WIN, window_kind::NORMAL, Id::NONE, [0., 0., 32., 16.], false);
+    clear_frame(&mut hidden, 1);
+    hal.submit(&hidden.buf());
+    // Auxiliary workers open without a parent even when their owner is hidden.
+    let aux = hal.open(&OpenReq { backend: backend_id::AUTO, flags: open_flags::AUXILIARY, ..Default::default() });
+    assert_eq!(aux.backend, backend_id::MALI);
+    rig.input.lock().unwrap().push_back(VirtioInputEvent::new(EV_KEY, 30, 1));
+    let mut events = EventStore::new(aux.session, 16, 1024);
+    hal.pump(0, &mut events.buf());
+    assert_eq!(rig.input.lock().unwrap().len(), 1);
+    pump_sid_until(hal, sid, |ev| {
+        assert!(!matches!(ev, HalEvent::KeyDown { .. }));
+        matches!(ev, HalEvent::FrameDone { frame: 1, .. })
+    });
+    assert_eq!(rig.input.lock().unwrap().len(), 1);
+    assert_eq!(hal.with_world(|w| w.session(sid).unwrap().stats.window_frames), 0);
+    rig.until(|e| matches!(e, HalEvent::KeyDown { key: 30, .. }));
+    assert!(hal.close(aux.session));
+    let pixels = hal.window_pixels_timeout(sid, Some(WIN), WAIT).unwrap();
+    assert_eq!((pixels.w, pixels.h, pixels.rgba.len()), (32, 16, 32 * 16 * 4));
+    assert!(pixels.rgba.chunks_exact(4).all(|px| px == [255, 0, 0, 255]));
+    assert!(hal.window_pixels_timeout(sid, Some(Id::new(0, 2)), WAIT).is_none());
+    let visible = hal.window_pixels_timeout(desktop, Some(WIN), WAIT).unwrap();
+    assert_eq!(&visible.rgba[..4], &[0, 0, 255, 255]);
+    assert!(visible.rgba.chunks_exact(4).all(|px| px == [0, 0, 255, 255]));
+    drop(guard);
+    assert!(hal.with_world(|w| w.session(parent).is_none()));
+    assert!(hal.window_pixels_timeout(sid, Some(WIN), WAIT).is_none());
+    assert!(hal.with_world(|w| w.session(desktop).is_some() && w.session(sid).is_none()));
+}
+
 fn submit_offscreen_first_frame(rig: &Rig, sid: u32) {
     let mut wa = CmdWriter::new(sid);
     wa.window_create(WIN, window_kind::NORMAL, Id::NONE, [0.0, 0.0, W as f32, H as f32], false);
@@ -1091,6 +1186,142 @@ fn boot_splash_atomic_handoff_suppresses_late_boot_flips_and_preserves_app_on_bo
 }
 
 #[test]
+fn visible_handoff_never_loads_another_domains_scanout() {
+    use JobType::{Fragment, Tiler, Vertex};
+    let handoff = Arc::new(BootHandoff::new());
+    let rig = Rig::new_inner(false, Some(handoff.clone()));
+    handoff.set_boot_splash_session(rig.info.session);
+    let open = |app_key| {
+        let req = OpenReq { backend: backend_id::MALI, app_key, dpi_hint: 1.0, ..Default::default() };
+        rig.hal.open_domain(&req, Default::default()).session
+    };
+    let shader = compile_midgard_quad();
+    let draw = |sid, frame, load, expected: &[JobType]| {
+        let mut w = if frame == 1 { quad_resources(sid, &shader) } else { CmdWriter::new(sid) };
+        draw_quad(&mut w, frame, 0, 2, load);
+        let start = rig.hw.executed_jobs().len();
+        rig.hal.submit(&w.buf());
+        pump_sid_until(&rig.hal, sid, |e| matches!(e, HalEvent::FrameDone { frame: n, .. } if n == frame));
+        rig.panel.0.store(true, Ordering::Release);
+        let jobs = rig.hw.executed_jobs();
+        assert_eq!(jobs[start..].iter().map(|j| j.job_type).collect::<Vec<_>>(), expected);
+        let px = rig.hal.window_pixels(sid, Some(WIN)).expect("committed frame");
+        assert_eq!(px.rgba.len(), (W * H * 4) as usize);
+        px.rgba
+    };
+
+    // The mock writes clears and records shader jobs without rasterizing geometry.
+    // Seed every slot, then check both the clear and the absence of a reload quad.
+    let user_quad = &[Vertex, Tiler, Fragment];
+    let app = open(0xD50_A1);
+    for frame in 1..=3 {
+        let px = draw(app, frame, pass_load::CLEAR, user_quad);
+        assert!(px.chunks_exact(4).all(|p| p == [51, 128, 204, 255]));
+    }
+    let lease = open(0xD50_B1);
+    let px = draw(lease, 1, pass_load::LOAD, user_quad);
+    assert_eq!((handoff.display_owner(), handoff.covered()), (lease, app));
+    assert!(px.iter().all(|&b| b == 0));
+    let px = draw(lease, 2, pass_load::DONT_CARE, user_quad);
+    assert!(px.iter().all(|&b| b == 0));
+    // A LOAD within the same window retains the leading reload quad.
+    draw(lease, 3, pass_load::LOAD, &[Vertex, Tiler, Vertex, Tiler, Fragment]);
+    draw(lease, 4, pass_load::CLEAR, user_quad);
+    assert!(rig.hal.close(lease));
+    assert_eq!(handoff.display_owner(), app);
+    let px = draw(app, 4, pass_load::LOAD, user_quad);
+    assert!(px.iter().all(|&b| b == 0));
+    assert!(rig.hal.close(app));
+    assert!(rig.hal.close(rig.info.session));
+    rig.hal.before_exit();
+}
+
+/// A devhub lease's visible app covers the resident app on its first frame and hands the
+/// display, input and a redraw back when it closes; the resident app keeps its beats while
+/// covered. A hidden lease, a child of a windowless session, never takes the display.
+#[test]
+fn a_visible_lease_covers_the_resident_app_until_it_closes() {
+    let handoff = Arc::new(BootHandoff::new());
+    let rig = Rig::new_inner(false, Some(handoff.clone()));
+    let boot_sid = rig.info.session;
+    handoff.set_boot_splash_session(boot_sid);
+    let open = |app_key, parent| {
+        let req = OpenReq { backend: backend_id::MALI, app_key, dpi_hint: 1.0, parent, ..Default::default() };
+        rig.hal.open_domain(&req, Default::default()).session
+    };
+    let show = |sid: u32, frame: u64, rgba: [f32; 4]| {
+        let mut w = CmdWriter::new(sid);
+        if frame == 1 {
+            w.window_create(WIN, window_kind::NORMAL, Id::NONE, [0.0, 0.0, W as f32, H as f32], false);
+        }
+        clear_frame_color(&mut w, frame, rgba);
+        rig.hal.submit(&w.buf());
+        pump_sid_until(&rig.hal, sid, |e| matches!(e, HalEvent::FrameDone { frame: n, .. } if n == frame));
+        rig.panel.0.store(true, Ordering::Release);
+    };
+    let touch = |sid: u32, x: i32| {
+        {
+            let mut q = rig.input.lock().unwrap();
+            q.push_back(VirtioInputEvent::new(EV_KEY, BTN_TOUCH, 1));
+            q.push_back(VirtioInputEvent::new(EV_ABS, ABS_X, x));
+            q.push_back(VirtioInputEvent::new(EV_ABS, ABS_Y, 20));
+            q.push_back(VirtioInputEvent::new(EV_SYN, SYN_REPORT, 0));
+            q.push_back(VirtioInputEvent::new(EV_KEY, BTN_TOUCH, 0));
+            q.push_back(VirtioInputEvent::new(EV_SYN, SYN_REPORT, 0));
+        }
+        pump_sid_until(&rig.hal, sid, |e| matches!(e, HalEvent::MouseDown { x: at, .. } if at == x as f64));
+    };
+    let pixel = |sid| rig.hal.window_pixels(sid, None).expect("presented pixels").rgba[0..4].to_vec();
+
+    show(boot_sid, 1, [0.0, 0.0, 1.0, 1.0]);
+    let app = open(0xD50_A1, 0);
+    show(app, 1, [0.0, 1.0, 0.0, 1.0]);
+    assert!(rig.hal.close(boot_sid));
+    assert_eq!((handoff.boot_session(), handoff.display_owner()), (0, app));
+
+    // 1. A hidden lease draws into its embedded window, never to the display.
+    let hidden = rig.hal.with_world(|world| world.open_session(0, makepad_hal::session::HOST, false, 1.0));
+    let child = open(0xD50_B1, hidden);
+    let mut w = CmdWriter::new(child);
+    w.window_create(WIN, window_kind::NORMAL, Id::NONE, [0.0, 0.0, W as f32, H as f32], false);
+    rig.hal.submit(&w.buf());
+    pump_sid_until(&rig.hal, child, |e| matches!(e, HalEvent::FrameReady { .. }));
+    assert_eq!((handoff.display_owner(), handoff.covered()), (app, 0));
+    assert!(rig.hal.close(child));
+    rig.hal.close(hidden);
+    touch(app, 30);
+
+    // 2. A visible lease takes the display and input with its first frame.
+    let lease = open(0xD50_C1, 0);
+    show(lease, 1, [1.0, 0.0, 0.0, 1.0]);
+    assert_eq!((handoff.display_owner(), handoff.covered()), (lease, app));
+    assert_eq!(pixel(lease), [255, 0, 0, 255]);
+    touch(lease, 40);
+
+    // 3. The covered app's frames retire without GPU work; its beats go on.
+    let jobs = rig.hw.executed_jobs().len();
+    let mut w = CmdWriter::new(app);
+    clear_frame_color(&mut w, 2, [1.0, 1.0, 1.0, 1.0]);
+    rig.hal.submit(&w.buf());
+    pump_sid_until(&rig.hal, app, |e| matches!(e, HalEvent::FrameDone { frame: 2, .. }));
+    assert_eq!(rig.hw.executed_jobs().len(), jobs, "a covered frame runs no GPU job");
+    assert_eq!(pixel(lease), [255, 0, 0, 255]);
+    pump_sid_until(&rig.hal, app, |e| matches!(e, HalEvent::FrameReady { .. }));
+
+    // 4. Closing the lease gives the app the display and input back, with a redraw.
+    assert!(rig.hal.close(lease));
+    assert_eq!((handoff.display_owner(), handoff.covered()), (app, 0));
+    pump_sid_until(&rig.hal, app, |e| matches!(e, HalEvent::Redraw { .. }));
+    show(app, 3, [1.0, 1.0, 0.0, 1.0]);
+    assert_eq!(pixel(app), [255, 255, 0, 255]);
+    touch(app, 50);
+
+    assert!(rig.hal.close(app));
+    assert_eq!(handoff.display_owner(), 0);
+    rig.hal.before_exit();
+}
+
+#[test]
 fn direct_fb_first_frame_callback_fires_once_without_boot_session() {
     static COUNT: AtomicU32 = AtomicU32::new(0);
     static TIMESTAMP: AtomicU64 = AtomicU64::new(0);
@@ -1124,5 +1355,242 @@ fn direct_fb_first_frame_callback_fires_once_without_boot_session() {
         rig.panel.0.store(true, Ordering::Release);
     }
     assert!(rig.hal.close(sid));
+    rig.hal.before_exit();
+}
+
+/// Pumps `sid` for `span` (its events, its turns) without waiting for any one event.
+fn pump_sid_for(hal: &Hal, sid: u32, span: Duration, mut visit: impl FnMut(HalEvent<'_>)) {
+    let deadline = Instant::now() + span;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() { return }
+        let mut store = EventStore::new(sid, 128, 4096);
+        let mut buf = store.buf();
+        let n = hal.pump(remaining.as_nanos() as u64, &mut buf);
+        for (_, ev) in store.reader(n, buf.arena_len) {
+            visit(ev);
+        }
+    }
+}
+
+fn output_names(inventory: &[u8]) -> Vec<String> {
+    DisplayInventory::read(inventory).expect("a display inventory").snapshot.outputs.into_iter().map(|o| o.name).collect()
+}
+
+/// A root domain as the domain host opens the WM: privileged, beside the boot app.
+fn open_root(rig: &Rig, app_key: u64, parent: u32, privileged: bool) -> HalInfo {
+    let req = OpenReq { backend: backend_id::MALI, app_key, dpi_hint: 1.0, parent, ..Default::default() };
+    rig.hal.open_domain(&req, Caps { privileged })
+}
+
+/// Opens the WM's window; answers once it is placed full screen at `size` and told its displays.
+fn open_desktop_window(rig: &Rig, wm: u32, size: [u32; 2]) -> Vec<String> {
+    let mut w = CmdWriter::new(wm);
+    w.window_create(WIN, window_kind::NORMAL, Id::NONE, [0.0, 0.0, 300.0, 200.0], false);
+    rig.hal.submit(&w.buf());
+    let (mut placed, mut ready, mut outputs) = (false, false, None);
+    pump_sid_until(&rig.hal, wm, |e| {
+        match e {
+            HalEvent::Geom { w, h, x, y, .. } => placed |= [x, y, w, h] == [0.0, 0.0, f64::from(size[0]), f64::from(size[1])],
+            HalEvent::FrameReady { .. } => ready = true,
+            HalEvent::DirectDisplays { inventory, .. } => outputs = Some(output_names(inventory)),
+            _ => {}
+        }
+        placed && ready && outputs.is_some()
+    });
+    outputs.unwrap_or_default()
+}
+
+/// The WM asks for a virtual display (the panels off); answers once its window has the size.
+#[cfg(target_os = "linux")]
+fn show_virtual_display(rig: &Rig, wm: u32, req: u64, mode: &str) -> Vec<String> {
+    let mut w = CmdWriter::new(wm);
+    w.direct_display_virtual(req, 2, &makepad_hal::buffers::pack_strs(&[mode, "off"]));
+    rig.hal.submit(&w.buf());
+    let size = makepad_hal::direct::VirtualDisplay::parse(mode, "off").expect("a virtual mode");
+    let (mut answered, mut placed, mut outputs) = (false, false, None);
+    pump_sid_until(&rig.hal, wm, |e| {
+        match e {
+            HalEvent::DirectDisplayResult { req: r, ok, message, .. } if r == req => {
+                assert!(ok, "{}", String::from_utf8_lossy(message));
+                answered = true;
+            }
+            HalEvent::Geom { w, h, .. } => placed |= (w, h) == (f64::from(size.width), f64::from(size.height)),
+            HalEvent::DirectDisplays { inventory, .. } => outputs = Some(output_names(inventory)),
+            _ => {}
+        }
+        answered && placed && outputs.is_some()
+    });
+    outputs.unwrap_or_default()
+}
+
+/// The launched WM draws on head 1 beside the scope: full screen at the virtual display's
+/// size, published to the screen encoder, drawn only when it asks, never on the panel.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_launched_wm_draws_its_own_head_beside_the_scope() {
+    let rig = Rig::with_desktop(true);
+    let (scanout, _) = rig.links;
+    let scope = rig.info.session;
+    let wm_info = open_root(&rig, 0xA11, 0, true);
+    let wm = wm_info.session;
+    assert_eq!((wm_info.max_window, rig.info.max_window), ([4096, 4096], [W, H]), "only the desktop outgrows the panel");
+    assert_eq!(scanout.size(), Some([1280, 720]), "headless: the default desktop");
+    assert!(open_desktop_window(&rig, wm, [1280, 720]).is_empty(), "no HDMI and no virtual display yet, never the panel");
+    assert_eq!(show_virtual_display(&rig, wm, 7, "128x64@60"), ["virtual"]);
+    assert_eq!(scanout.size(), Some([W, H]));
+    assert!(scanout.try_read().is_none(), "nothing drawn yet");
+
+    // 1. Its frame is complete once the GPU drew it and it was published, not before.
+    let mut w = CmdWriter::new(wm);
+    clear_frame_color(&mut w, 1, [1.0, 0.0, 0.0, 1.0]);
+    rig.hal.submit(&w.buf());
+    rig.gate.entered.recv_timeout(WAIT).expect("the WM's frame reached the GPU");
+    let (notified, done) = mpsc::channel();
+    let mut completion = rig.hal.frame_completion(wm, Arc::new(move || { let _ = notified.send(()); })).expect("a completion");
+    assert!(completion.poll().is_none() && scanout.try_read().is_none());
+    let mut idle_panel = rig.hal.frame_completion(scope, Arc::new(|| {})).expect("a completion");
+    assert!(matches!(idle_panel.poll(), Some(Ok(None))), "the scope's head has nothing in flight");
+    rig.gate.release.send(()).unwrap();
+    done.recv_timeout(WAIT).expect("notified");
+    assert!(matches!(completion.poll(), Some(Ok(None))));
+    let read = scanout.try_read().expect("the published frame");
+    let frame = read.frame;
+    assert_eq!((frame.width, frame.height, frame.stride_bytes, frame.frame), (W, H, W * 4, 1));
+    assert!(frame.pa != 0 && frame.len >= (W * H * 4) as usize);
+    assert_eq!(rig.hw.ram().lock().unwrap().read_u32_pa(frame.pa), Some(0xFFFF_0000), "BGRA red in the encoder's buffer");
+    assert!(scanout.is_reading(frame.pa) && scanout.try_read().is_none(), "one reader holds it");
+    drop(read);
+    assert!(!scanout.is_reading(frame.pa));
+    pump_sid_until(&rig.hal, wm, |e| matches!(e, HalEvent::FrameDone { frame: 1, .. }));
+    let pixel = |sid| rig.hal.window_pixels(sid, None).expect("presented pixels").rgba[0..4].to_vec();
+    assert_eq!(pixel(wm), [255, 0, 0, 255]);
+
+    // 2. The scope draws on the panel and sees DSI-1 alone; the desktop's frame stays.
+    let mut w = rig.window();
+    clear_frame_color(&mut w, 1, [0.0, 0.0, 1.0, 1.0]);
+    rig.hal.submit(&w.buf());
+    let mut panel_outputs = None;
+    pump_sid_until(&rig.hal, scope, |e| {
+        if let HalEvent::DirectDisplays { inventory, .. } = e { panel_outputs = Some(output_names(inventory)); }
+        matches!(e, HalEvent::FrameDone { frame: 1, .. })
+    });
+    if panel_outputs.is_none() {
+        pump_sid_until(&rig.hal, scope, |e| match e {
+            HalEvent::DirectDisplays { inventory, .. } => { panel_outputs = Some(output_names(inventory)); true }
+            _ => false,
+        });
+    }
+    assert_eq!(panel_outputs.unwrap(), ["DSI-1"]);
+    assert_eq!((pixel(scope), pixel(wm)), (vec![0, 0, 255, 255], vec![255, 0, 0, 255]));
+    assert_eq!(scanout.try_read().map(|r| (r.frame.pa, r.frame.frame)), Some((frame.pa, 1)), "the scope never publishes");
+
+    // 3. Idle: no beats and no GPU work until the WM asks for a frame.
+    let jobs = rig.hw.executed_jobs().len();
+    pump_sid_for(&rig.hal, wm, Duration::from_millis(80), |e| assert!(!matches!(e, HalEvent::FrameReady { .. }), "an idle desktop beats"));
+    assert_eq!(rig.hw.executed_jobs().len(), jobs, "an idle desktop costs no GPU time");
+    let mut w = CmdWriter::new(wm);
+    w.frame_request(WIN);
+    rig.hal.submit(&w.buf());
+    pump_sid_until(&rig.hal, wm, |e| matches!(e, HalEvent::FrameReady { .. }));
+
+    // 4. Closed: nothing is published; its buffers are freed behind its queued work, before a
+    // relaunched WM draws.
+    assert!(rig.hal.close(wm));
+    assert_eq!(scanout.size(), None);
+    let wm = open_root(&rig, 0xA12, 0, true).session;
+    assert!(open_desktop_window(&rig, wm, [1280, 720]).is_empty(), "a relaunched WM starts headless");
+    assert_eq!(show_virtual_display(&rig, wm, 8, "128x64@60"), ["virtual"]);
+    let mut w = CmdWriter::new(wm);
+    clear_frame_color(&mut w, 1, [0.0, 1.0, 0.0, 1.0]);
+    rig.hal.submit(&w.buf());
+    pump_sid_until(&rig.hal, wm, |e| matches!(e, HalEvent::FrameDone { frame: 1, .. }));
+    assert_eq!(rig.freed.lock().unwrap().iter().filter(|&&pa| pa == frame.pa).count(), 1, "the closed desktop's buffer is freed once");
+    let relaunched = scanout.try_read().expect("the relaunched desktop's frame").frame;
+    assert_eq!(rig.hw.ram().lock().unwrap().read_u32_pa(relaunched.pa), Some(0xFF00_FF00));
+    rig.hal.before_exit();
+}
+
+/// Desk Link's viewer input reaches the WM alone, through its own queue; the scope's touch
+/// never reaches the WM.
+#[test]
+fn viewer_input_drives_the_wm_alone_and_touch_drives_the_scope_alone() {
+    const KEY_A: u16 = 30;
+    let rig = Rig::with_desktop(false);
+    let (_, remote) = rig.links;
+    let scope = rig.info.session;
+    let wm = open_root(&rig, 0xA11, 0, true).session;
+    open_desktop_window(&rig, wm, [1280, 720]);
+    let mut w = rig.window();
+    clear_frame_color(&mut w, 1, [0.0, 0.0, 1.0, 1.0]);
+    rig.hal.submit(&w.buf());
+    pump_sid_until(&rig.hal, scope, |e| matches!(e, HalEvent::FrameDone { frame: 1, .. }));
+    fn is_input(e: &HalEvent<'_>) -> bool {
+        matches!(e, HalEvent::MouseMove { .. } | HalEvent::MouseDown { .. } | HalEvent::KeyDown { .. } | HalEvent::Text { .. })
+    }
+
+    // A viewer moves to (40, 30), clicks and types `a`: one wake per report.
+    let viewer = [
+        (EV_ABS, ABS_X, 40), (EV_ABS, ABS_Y, 30), (EV_SYN, SYN_REPORT, 0),
+        (EV_KEY, makepad_os_wm::input::BTN_LEFT, 1), (EV_SYN, SYN_REPORT, 0),
+        (EV_KEY, KEY_A, 1), (EV_SYN, SYN_REPORT, 0),
+    ];
+    let wakes: Vec<u32> = viewer.iter().filter_map(|&(kind, code, value)| remote.push(kind, code, value)).collect();
+    assert_eq!(wakes, [wm, wm, wm]);
+    rig.hal.wake_session(wm);
+    let (mut moved, mut pressed, mut keyed, mut typed) = (false, false, false, false);
+    pump_sid_until(&rig.hal, wm, |e| {
+        match e {
+            HalEvent::MouseMove { x, y, mods, .. } => {
+                assert_ne!(mods & input::MOD_INJECTED, 0);
+                moved |= (x, y) == (40.0, 30.0);
+            }
+            HalEvent::MouseDown { x, y, button, .. } => pressed = (x, y, button) == (40.0, 30.0, 1),
+            HalEvent::KeyDown { key, repeat, .. } => keyed = (key, repeat) == (u32::from(KEY_A), false),
+            HalEvent::Text { text, .. } => typed = text == b"a",
+            _ => {}
+        }
+        moved && pressed && keyed && typed
+    });
+    pump_sid_for(&rig.hal, scope, Duration::from_millis(40), |e| assert!(!is_input(&e), "the viewer's input reached the scope"));
+
+    // The panel's touch goes to the scope.
+    {
+        let mut q = rig.input.lock().unwrap();
+        q.push_back(VirtioInputEvent::new(EV_KEY, BTN_TOUCH, 1));
+        q.push_back(VirtioInputEvent::new(EV_ABS, ABS_X, 64));
+        q.push_back(VirtioInputEvent::new(EV_ABS, ABS_Y, 20));
+        q.push_back(VirtioInputEvent::new(EV_SYN, SYN_REPORT, 0));
+        q.push_back(VirtioInputEvent::new(EV_KEY, BTN_TOUCH, 0));
+        q.push_back(VirtioInputEvent::new(EV_SYN, SYN_REPORT, 0));
+    }
+    pump_sid_until(&rig.hal, scope, |e| matches!(e, HalEvent::MouseDown { x, .. } if x == 64.0));
+    pump_sid_for(&rig.hal, wm, Duration::from_millis(40), |e| assert!(!is_input(&e), "the panel's touch reached the WM"));
+
+    // Without the desktop, viewer input is dropped.
+    assert!(rig.hal.close(wm));
+    assert_eq!(remote.push(EV_SYN, SYN_REPORT, 0), None);
+    rig.hal.before_exit();
+}
+
+/// Only the launched WM, a privileged root domain, takes the desktop head; every other session
+/// draws on the panel as before.
+#[test]
+fn only_the_launched_wm_takes_the_desktop_head() {
+    // No WM launched: even a privileged root stays on the panel and no desktop exists.
+    let rig = Rig::new(false);
+    let (scanout, remote) = rig.links;
+    assert_eq!(open_root(&rig, 0xA11, 0, true).max_window, [W, H]);
+    assert_eq!((scanout.size(), remote.push(EV_SYN, SYN_REPORT, 0)), (None, None));
+    rig.hal.before_exit();
+
+    let rig = Rig::with_desktop(false);
+    let (scanout, _) = rig.links;
+    assert_eq!(open_root(&rig, 0xB01, 0, false).max_window, [W, H], "an unprivileged root draws on the panel");
+    assert_eq!(scanout.size(), None);
+    let wm = open_root(&rig, 0xA11, 0, true).session;
+    assert_eq!(scanout.size(), Some([1280, 720]));
+    assert_eq!(open_root(&rig, 0xA12, 0, true).max_window, [W, H], "one desktop: a second privileged root stays on the panel");
+    assert_eq!(open_root(&rig, 0xC01, wm, false).max_window, [4096, 4096], "the WM's children draw on its head");
     rig.hal.before_exit();
 }

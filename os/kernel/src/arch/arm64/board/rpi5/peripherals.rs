@@ -15,8 +15,9 @@ pub trait Devices: Sync {
     fn release(&self);
 }
 
+/// `link`: the Ethernet link came up at, changed to, or went down to (0) this many Mbit/s.
 type Probe = fn(dtb: &DtbView, attach: fn([u8; 6]), transmit: fn(&mut [u8]) -> Option<usize>,
-    receive: fn(&[u8]) -> bool) -> Option<&'static dyn Devices>;
+    receive: fn(&[u8]) -> bool, link: fn(u32)) -> Option<&'static dyn Devices>;
 type GpuProbe = fn(dtb: &DtbView, set_clock_hz: fn(u32) -> Option<u32>,
     vc_memory: fn(u32) -> Option<(u32, u32)>);
 struct Driver<P> {
@@ -36,7 +37,7 @@ pub fn init(dtb: &DtbView) -> Result<(), HalError> {
         // translations before touching a device or publishing its operations.
         let pa = 0x1f_0000_0000;
         mmu::map_range(mmu::mmio_va(pa), pa, 4 << 20, PteFlags::DeviceMmio)?;
-        let devices = probe(dtb, raw_net::init_raw_bridge, raw_net::pop_raw_tx, raw_net::push_raw_rx);
+        let devices = probe(dtb, raw_net::init_raw_bridge, raw_net::pop_raw_tx, raw_net::push_raw_rx, raw_net::set_link_mbps);
         *DEVICES.lock() = devices;
     }
     if let Some(Driver { probe, .. }) = V3D {

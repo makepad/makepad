@@ -10,7 +10,7 @@
 //!    and the host ABI (`pool_boot`). Its front end hydrates from CodeDB on demand.
 //! 3. On a refusal, load the cold front end on a supervisor thread.
 //! 4. Update the boot framebuffer while the app starts. Its first window frame closes CPU
-//!    access and starts the packed shader writer. After a cold launch, publish the pool generation
+//!    access. The shader writer follows any background prelink. After a cold launch, publish the pool generation
 //!    and CodeDB behind the running app.
 
 use makepad_hal::{backend_id, dialect, types::clock_ns};
@@ -48,10 +48,19 @@ pub struct AppTarget {
     pub shader_dialect: u32,
     /// The C-ABI exports JIT code links by name on this host (part of the boot cache's key).
     pub host_c_abi_exports: &'static [(&'static str, &'static str)],
+    /// The apps a desktop opens once it is up, unless the person chose its own
+    /// (`~/.makepad/wm/autostart`) and `/etc/wm.conf` has none: the WM's `MAKEPAD_WM_AUTOSTART`, a comma list.
+    pub autostart: &'static str,
+    /// The person edits this app on the device (`/overlay/src`): a launch of edited sources never
+    /// seals into the code pool, and an edited app that fails stays resident for the next edit
+    /// instead of failing the boot.
+    pub supervised_edits: bool,
 }
 
 impl AppTarget {
-    /// The Rigol DHO800/900: `makepad-dso` from the commercial pack, on the Mali-T860.
+    /// The Rigol DHO800/900: `makepad-dso` from the commercial pack, on the Mali-T860. It seals
+    /// with the same host table as `rigol_wm`, so the WM started beside it (`start_desktop_beside`)
+    /// links from the scope's own generation (`jit-prewarm --app dso-wm`).
     #[cfg(feature = "gpu-mali")]
     pub fn rigol_dso() -> Self {
         AppTarget {
@@ -62,7 +71,9 @@ impl AppTarget {
             entry_symbol: "main",
             hal_backend: backend_id::MALI,
             shader_dialect: dialect::MIDGARD,
-            host_c_abi_exports: makepad_os_core::jit_manifest::DHO900_HOST_C_ABI_EXPORTS,
+            host_c_abi_exports: makepad_os_core::jit_manifest::DHO900_WM_HOST_C_ABI_EXPORTS,
+            autostart: "",
+            supervised_edits: true,
         }
     }
 
@@ -77,6 +88,8 @@ impl AppTarget {
             hal_backend: backend_id::NVCHANNEL,
             shader_dialect: dialect::SASS,
             host_c_abi_exports: makepad_os_core::jit_manifest::X86_WM_HOST_C_ABI_EXPORTS,
+            autostart: "",
+            supervised_edits: false,
         }
     }
 
@@ -104,12 +117,13 @@ impl AppTarget {
     }
 
     /// Apple Silicon (`t8132` M4): `makepad-app-wm` from `/src` on the AGX G16G GPU + HDMI
-    /// swapchain + USB-C HID, hosting child Relax app domains.
+    /// swapchain + USB-C HID, hosting child Relax app domains. It boots into the Browser.
     pub fn apple_wm() -> Self {
         AppTarget {
             hal_backend: backend_id::AGX,
             shader_dialect: dialect::AGX,
             host_c_abi_exports: makepad_os_core::jit_manifest::APPLE_WM_HOST_C_ABI_EXPORTS,
+            autostart: "browser",
             ..AppTarget::x86_wm()
         }
     }
@@ -130,6 +144,7 @@ impl AppTarget {
         AppTarget {
             hal_backend: backend_id::HEADLESS,
             shader_dialect: dialect::NONE,
+            autostart: "",
             ..AppTarget::apple_wm()
         }
     }
@@ -216,6 +231,8 @@ fn has_nvidia_pci(pal: &'static KernelPalTable) -> bool {
 // ---------------------------------------------------------------------------------------------
 
 mod board_gpu;
+pub(crate) mod desktop_beside;
+mod edits;
 mod pool_boot;
 use board_gpu::BoardGpuHost;
 
@@ -297,10 +314,13 @@ fn bring_up(pal: &'static KernelPalTable, target: &AppTarget) -> Result<(), Stri
     o3_prewarm::install_pool_prewarm(pool_boot::open_pool_batch).map_err(|_| "duplicate pool prewarm service")?;
     o3_prewarm::register_symbols()?;
     makepad_os_jit_host::sys_snapshot::register_symbols(pal)?;
+    // A WM beside the boot app links it too; it answers only the boot WM.
+    const RESTART: &str = "mkp_wm_restart_to_startup_disk";
+    if target.host_c_abi_exports.iter().any(|&(name, _)| name == RESTART)
+        && !shim::register_host_symbol(RESTART, wm_restart_to_startup_disk as *const () as usize) {
+        return Err("Cannot register the WM restart command".into());
+    }
     if target.app_id == "makepad-wm" {
-        if !shim::register_host_symbol("mkp_wm_restart_to_startup_disk", wm_restart_to_startup_disk as *const () as usize) {
-            return Err("Cannot register the WM restart command".into());
-        }
         makepad_os_jit_host::hwenc_bridge::allow_privileged_root(true);
         o3_prewarm::allow_privileged_root(true);
     }
@@ -326,7 +346,7 @@ fn o3_baseline_busy() -> bool {
         || relax_compiler::domain::loading() || BOARD_UI_BUSY.get().is_some_and(|busy| busy())
 }
 
-static RELAX_PREPARED: Once = Once::new();
+static RELAX_PREPARED: OnceLock<O3RuntimeTuning> = OnceLock::new();
 
 #[cfg(all(target_arch = "aarch64", feature = "gpu-mali"))]
 fn probe_relax_jit_hud() -> makepad_os_core::jit_hud::JitHudInput {
@@ -382,6 +402,7 @@ fn probe_relax_jit_hud() -> makepad_os_core::jit_hud::JitHudInput {
 }
 
 fn active_o3_tuning() -> O3RuntimeTuning {
+    if let Some(tuning) = RELAX_PREPARED.get() { return *tuning; }
     let (cpus, total_ram) = BOOT_PAL
         .get()
         .map_or((4usize, 4u64 << 30), |pal| (pal.cpu_count as usize, pal.total_ram_bytes));
@@ -390,31 +411,40 @@ fn active_o3_tuning() -> O3RuntimeTuning {
     O3RuntimeTuning::for_machine(cpus, total_ram, constrained_storage)
 }
 
-/// Independent of the selected board. On a multicore boot the source
-/// mount may still be in progress when the host sets up the compiler.
-pub(crate) fn prepare_relax_environment() {
-    static ENVIRONMENT: Once = Once::new();
-    ENVIRONMENT.call_once(|| {
+/// Relax's own folders: in RAM, apart from the person's files.
+const CARGO_HOME: &str = "/tmp/.cargo";
+const RELAX_HOME: &str = "/tmp/.relax";
+
+/// Sets the homes of the process environment before the first compile; a board's bring-up may
+/// have named its own `HOME`. `HOME` is where apps keep the person's files: the persistent
+/// `/home` where the image has one, else RAM. Relax would derive its cargo and run homes from
+/// `HOME`; they are named so that its build folders stay in RAM either way.
+pub(crate) fn set_homes() {
+    let home = if Path::new("/home").is_dir() { "/home" } else { "/tmp" };
+    for (name, value) in [("HOME", home), ("CARGO_HOME", CARGO_HOME), ("RELAX_HOME", RELAX_HOME)] {
+        std::env::set_var(name, value);
+    }
+}
+
+/// The source mount may still be in progress. Only the GPU hooks need
+/// to wait for target selection and its manifest probes.
+pub(crate) fn prepare_relax(pal: &'static KernelPalTable) -> &'static O3RuntimeTuning {
+    RELAX_PREPARED.get_or_init(|| {
+        let _ = BOOT_PAL.set(pal);
         shim::set_git_cache_scope(|insert| relax_compiler::zone_alloc::kept_with(insert));
         std::env::set_var("RELAX_STD", "/std");
-        std::env::set_var("HOME", "/tmp");
         std::env::set_var("RELAX_WORKSPACE", "/src");
         std::env::set_var("RELAX_CACHE_DIR", "/tmp/relax");
         if let Err(why) = PoolBackendMode::select_for_run(|| Ok(())) { println!("[jit-boot] {why}"); }
         // Build scripts stay in /tmp. The boot stores always belong to the
         // persistent run directory, even if a driver initialized Relax first.
         relax_compiler::dirs::set_target_anchors_override(Some(relax_compiler::dirs::Anchors::of(
-            &[("run", jit_cache::JIT_CACHE_DIR), ("cargo", "/tmp/.cargo"), ("ws", "/src"), ("std", "/std")], "/std")));
+            &[("run", jit_cache::JIT_CACHE_DIR), ("cargo", CARGO_HOME), ("ws", "/src"), ("std", "/std")], "/std")));
         relax_compiler::lexer::register_raw_body(&["script_mod"]);
         relax_compiler::pmhost::install();
-    });
-}
-
-fn prepare_relax() {
-    prepare_relax_environment();
-    RELAX_PREPARED.call_once(|| {
         let _ = shim::register_host_symbol("relax_first_present", jit::relax_first_present as *const () as usize);
         let _ = shim::register_host_symbol("relax_frame_done", relax_compiler::postframe::relax_frame_done as *const () as usize);
+        let _ = shim::register_host_symbol("relax_boot_progress", relax_boot_progress as *const () as usize);
         let tuning = active_o3_tuning();
         let mut o3b_cfg = jit::O3BaselineConfig::default();
         o3b_cfg.enabled = true;
@@ -427,12 +457,11 @@ fn prepare_relax() {
         o3b_cfg.max_o1_code_len = u32::MAX;
         jit::set_ahead_o3(tuning.ahead_o3_enabled);
         jit::CHECK_FIRST.store(false, Ordering::Relaxed);
-        let _ = BOARD_UI_BUSY.set(gpu().ui_busy());
         o3_prewarm::set_ram_reserve(tuning.min_free_ram_bytes);
         jit::set_o3_baseline_probes(o3_baseline_busy, spare_ram_bytes);
-        gpu().configure_jit(&tuning);
         jit::set_o3_baseline_config(o3b_cfg);
-    });
+        tuning
+    })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -708,10 +737,7 @@ fn load_app(target: &AppTarget, inputs: &BootInputs, manifest: &JitBootManifest,
     let unit = Box::leak(unit);
     let up = unit as *mut Unit;
     // SAFETY: the unit lives as long as the code that runs from it.
-    unsafe {
-        jit::set_runtime_unit(up);
-        relax_compiler::run::set_running_unit(up);
-    }
+    unsafe { edits::set_app_unit(inputs.pal, up, target) };
     let main_slot = owner::call(owner::Class::Program, || unit.fn_id(FnKey::Inst(entry_def, vec![])));
     println!("{}", shim::format_boot_io_prof("after-load"));
     // This launch built its front before any app code runs.
@@ -856,6 +882,107 @@ impl LaunchTrace {
     }
 }
 
+/// The boot screen's frame period: the heartbeat draws a frame each.
+const FRAME: Duration = Duration::from_nanos(16_666_667);
+/// Install-log entries the sky takes in one frame; later ones are born in the next frames.
+const SKY_BIRTHS_PER_FRAME: u32 = 2048;
+
+/// What the bar eases toward: the furthest milestone or measured progress posted (permille).
+static SPLASH_TARGET: AtomicU32 = AtomicU32::new(0);
+/// The app's own startup steps (`makepad_platform::boot_progress`), `done << 32 | total`. JIT code
+/// has statics of its own: its reports reach this copy through `relax_boot_progress`.
+static APP_STEPS: AtomicU64 = AtomicU64::new(0);
+
+const HEARTBEAT_IDLE: u32 = 0;
+const HEARTBEAT_RUNNING: u32 = 1;
+const HEARTBEAT_STOPPING: u32 = 2;
+const HEARTBEAT_EXITED: u32 = 3;
+/// The splash heartbeat's state, also its futex word: a stop wakes it at once.
+static HEARTBEAT: AtomicU32 = AtomicU32::new(HEARTBEAT_IDLE);
+
+/// The loader symbol behind `makepad_platform::boot_progress`: a store, from any app thread.
+extern "C" fn relax_boot_progress(done: u32, total: u32) {
+    APP_STEPS.store(u64::from(done) << 32 | u64::from(total), Ordering::Release);
+}
+
+fn app_steps() -> (u32, u32) {
+    let steps = APP_STEPS.load(Ordering::Acquire);
+    ((steps >> 32) as u32, steps as u32)
+}
+
+/// Starts the one thread that draws the boot screen until the app's first frame: 60 frames a
+/// second whatever the boot thread is doing, each from atomics alone (`SPLASH_TARGET`, the
+/// install log, the bar), so no boot step waits for it and it waits for none. Without it the
+/// posts draw their steps themselves.
+fn start_heartbeat(pal: &'static KernelPalTable) {
+    if HEARTBEAT.compare_exchange(HEARTBEAT_IDLE, HEARTBEAT_RUNNING, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("splash-heartbeat".into())
+        .stack_size(256 << 10)
+        .spawn(move || heartbeat(pal));
+    if let Err(e) = spawned {
+        println!("[jit-boot] splash heartbeat unavailable, the bar moves at each step: {e}");
+        HEARTBEAT.store(HEARTBEAT_EXITED, Ordering::Release);
+    }
+}
+
+fn heartbeat(pal: &'static KernelPalTable) {
+    if pal.version >= 10 {
+        use makepad_os_core::abi::{CORE_PREF_ANY, SCHED_CLASS_UI};
+        (pal.thread_set_sched)(SCHED_CLASS_UI, CORE_PREF_ANY);
+    }
+    let mut sky = LaunchSky::default();
+    let start = Instant::now();
+    let period = FRAME.as_nanos() as u64;
+    let mut next = clock_ns();
+    while HEARTBEAT.load(Ordering::Acquire) == HEARTBEAT_RUNNING {
+        sky.draw(pal, start.elapsed(), SPLASH_TARGET.load(Ordering::Acquire) as u16);
+        let now = clock_ns();
+        // A late frame paces the next ones from now, never in a burst.
+        next = if next + period > now { next + period } else { now + period };
+        let rc = (pal.futex_wait)(HEARTBEAT.as_ptr(), HEARTBEAT_RUNNING, (next - now) as i64);
+        if rc == -22 {
+            std::thread::sleep(Duration::from_nanos(next - now));
+        }
+    }
+    HEARTBEAT.store(HEARTBEAT_EXITED, Ordering::Release);
+    (pal.futex_wake)(HEARTBEAT.as_ptr(), u32::MAX);
+}
+
+/// Stops the heartbeat and returns once its last frame is done, so the caller draws alone. Also
+/// keeps one from starting later. Any thread, any number of times.
+fn stop_heartbeat() {
+    let waiter = PalGateWait(BOOT_PAL.get().copied());
+    let mut state = HEARTBEAT.load(Ordering::Acquire);
+    loop {
+        let next = match state {
+            HEARTBEAT_IDLE => HEARTBEAT_EXITED,
+            HEARTBEAT_RUNNING => HEARTBEAT_STOPPING,
+            _ => break,
+        };
+        match HEARTBEAT.compare_exchange(state, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => {
+                waiter.wake_all(&HEARTBEAT);
+                break;
+            }
+            Err(now) => state = now,
+        }
+    }
+    while HEARTBEAT.load(Ordering::Acquire) == HEARTBEAT_STOPPING {
+        waiter.wait(&HEARTBEAT, HEARTBEAT_STOPPING);
+    }
+}
+
+/// The bar moves toward `permille`: the heartbeat eases there, or without one it draws the step.
+fn post_splash(pal: &KernelPalTable, permille: u16) {
+    SPLASH_TARGET.fetch_max(u32::from(permille), Ordering::AcqRel);
+    if HEARTBEAT.load(Ordering::Acquire) != HEARTBEAT_RUNNING {
+        with_pal_fb(pal, |fb, info| advance_splash(fb, info, permille));
+    }
+}
+
 fn launch_marks() -> LaunchMarks {
     LaunchMarks {
         spawned: LaunchTrace::reached(&LAUNCH.spawn),
@@ -939,9 +1066,11 @@ struct LaunchSky {
 }
 
 impl LaunchSky {
-    fn draw(&mut self, pal: &KernelPalTable, elapsed: Duration, progress: u16) {
+    /// One heartbeat frame: the sky's motion, the stars of new installs, the bar eased toward
+    /// `target`.
+    fn draw(&mut self, pal: &KernelPalTable, elapsed: Duration, target: u16) {
         use relax_compiler::boot_stats;
-        let end = boot_stats::installs();
+        let end = boot_stats::installs().min(self.seen.saturating_add(SKY_BIRTHS_PER_FRAME));
         with_pal_fb(pal, |fb, info| {
             let installs = core::iter::from_fn(|| {
                 if self.seen >= end { return None; }
@@ -955,8 +1084,14 @@ impl LaunchSky {
                 });
                 Some(boot_splash::InstallStar { x, y, weight: f.weight, gold: f.o3 })
             });
-            self.motion.advance_installs(fb, info, elapsed.as_millis() as u64, installs);
-            advance_splash(fb, info, progress);
+            let ms = elapsed.as_millis() as u64;
+            self.motion.advance_installs(fb, info, ms, installs);
+            if let Some(status) = LAUNCH_STATUS.get() {
+                let before = SPLASH.permille();
+                if let Some(p) = SPLASH.animate(fb, info, target, ms).filter(|&p| p != before) {
+                    record_splash(p, status, false);
+                }
+            }
         });
     }
 }
@@ -990,10 +1125,15 @@ fn splash_draw(pal: &KernelPalTable, permille: u16, status: &str, error: bool) {
 }
 
 pub fn splash_fail(pal: &KernelPalTable, error: &str) {
+    stop_heartbeat();
     splash_draw(pal, SPLASH.permille().max(100), error, true);
 }
 
+/// Right before the app's first frame replaces the boot screen: the heartbeat's last frame ends,
+/// then the bar is drawn full, alone, and flushed for scanout. Once; the display callbacks of
+/// Mali and AGX call it before their flip.
 fn pre_present_first_frame() {
+    stop_heartbeat();
     if let Some(pal) = BOOT_PAL.get() {
         with_pal_fb(pal, |fb, info| advance_splash(fb, info, milestone::READY));
     }
@@ -1006,6 +1146,9 @@ fn notify_first_frame(ns: u64) {
     if cfg!(not(target_arch = "aarch64")) {
         pre_present_first_frame();
     }
+    // A backend without a pre-present callback (headless, VirtIO) still ends the heartbeat
+    // before the framebuffer gate closes.
+    stop_heartbeat();
     let _ = APP_FIRST_FRAME.set(frame_at);
     FB_GATE.close_wait(&PalGateWait(BOOT_PAL.get().copied()));
     if let Some(pal) = BOOT_PAL.get().filter(|pal| pal.version >= 11) {
@@ -1075,11 +1218,20 @@ fn spawn_app_main_thread(up: *mut Unit, target: &AppTarget, prepare: impl FnOnce
 static STD_VERIFIED: OnceLock<bool> = OnceLock::new();
 static STD_VERIFY_FN: OnceLock<fn() -> Result<String, String>> = OnceLock::new();
 
-pub fn ensure_std_verified() -> bool {
-    let ok = *STD_VERIFIED.get_or_init(|| {
+// A source tree key or a cold compile can require the digest before first
+// present. It alone cannot release the post-frame workers or the watchdog.
+fn ensure_std_digest() -> bool {
+    static DIGEST_OK: OnceLock<bool> = OnceLock::new();
+    *DIGEST_OK.get_or_init(|| {
         // Markers run this before the cached boot chooses its verifier.
         let verify = STD_VERIFY_FN.get().copied().unwrap_or(crate::verify_std_from_store);
         crate::step("jit_verify_std_from_store_ok", verify)
+    })
+}
+
+pub fn ensure_std_verified() -> bool {
+    let ok = *STD_VERIFIED.get_or_init(|| {
+        (cfg!(feature = "selftest") || crate::check_std_runtime()) && ensure_std_digest()
     });
     if ok {
         if let Some(pal) = BOOT_PAL.get().filter(|pal| pal.version >= 11) {
@@ -1089,7 +1241,7 @@ pub fn ensure_std_verified() -> bool {
     ok
 }
 
-fn verify_warm_std(pal: &KernelPalTable) -> bool {
+fn verify_app_std(pal: &KernelPalTable) -> bool {
     if ensure_std_verified() { return true; }
     if pal.version >= 11 {
         (pal.boot_notify)(makepad_os_core::abi::BOOT_NOTIFY_APP_FAILED);
@@ -1097,26 +1249,84 @@ fn verify_warm_std(pal: &KernelPalTable) -> bool {
     false
 }
 
+fn start_std_verification(pal: &'static KernelPalTable) -> Option<std::thread::JoinHandle<bool>> {
+    if APP_FIRST_FRAME.get().is_some() && STD_VERIFIED.get().is_none() {
+        match std::thread::Builder::new().name("std-verify".into()).spawn(move || {
+            set_boot_background(pal);
+            verify_app_std(pal)
+        }) {
+            Ok(worker) => return Some(worker),
+            Err(e) => println!("[jit-boot] verifying std synchronously ({e})"),
+        }
+    }
+    // Failed spawn or an app that returned without presenting.
+    verify_app_std(pal);
+    None
+}
+
+fn std_verification_ok(worker: Option<std::thread::JoinHandle<bool>>) -> bool {
+    worker.map_or_else(|| STD_VERIFIED.get() == Some(&true), |w| w.join().unwrap_or(false))
+}
+
 /// The DSO marker also uses the cached boot when the commercial sources are present.
 pub fn boot_cached_jit_app(pal: &'static KernelPalTable, target: AppTarget) -> bool {
     boot_cached_jit_app_with_verifier(pal, target, crate::verify_std_from_store)
 }
 
-/// Boots the configured app and returns when its main thread exits.
+/// Boots the configured app and returns when its main thread exits. A launch of someone's
+/// edits (`AppTarget::supervised_edits`) does not return once the host is up: see
+/// [`hold_edited_boot`].
 pub fn boot_cached_jit_app_with_verifier(pal: &'static KernelPalTable, target: AppTarget, verify: fn() -> Result<String, String>) -> bool {
     let _ = STD_VERIFY_FN.set(verify);
     let _ = BOOT_PAL.set(pal);
     shim::set_boot_io_main();
+    let supervised = target.supervised_edits;
+    if supervised && jit_cache::source_edited(pal) {
+        println!("[jit-boot] {}: launching source edits; if they fail, the host stays up for the next edit", target.app_id);
+    }
     let ok = run_cached_jit_app(pal, target);
-    // Covers failed spawns and exits before the first frame on both boot paths.
+    APP_ENDED.store(true, Ordering::Release);
+    // Edits from the launch or sent while it ran.
+    let edited = supervised && jit_cache::source_edited(pal);
+    // The app may have ended before it ran: a fix can still be sent.
+    if supervised { edits::start(pal); }
+    // Covers failed spawns and exits before the first frame on both boot paths. An app that
+    // never spawned shares no front: DevHub compiles on its own.
+    DEVHUB_GATE.get_or_init(|| Arc::new(jit::HydrateGate::ready()));
     start_devhub();
     o3_prewarm::lifecycle().exit();
     jit::jit_obs().emit("exit");
+    if edited && HOST_UP.load(Ordering::Acquire) && ensure_std_verified() {
+        hold_edited_boot(pal, ok);
+    }
     if pal.version >= 11 {
         use makepad_os_core::abi::{BOOT_NOTIFY_APP_EXITED, BOOT_NOTIFY_APP_FAILED};
         (pal.boot_notify)(if ok { BOOT_NOTIFY_APP_EXITED } else { BOOT_NOTIFY_APP_FAILED });
     }
     ok
+}
+
+/// The host is up (GPU, board bridges, Relax): what fails after this is the app's.
+static HOST_UP: AtomicBool = AtomicBool::new(false);
+/// The app's main thread ended; the host outlives it.
+static APP_ENDED: AtomicBool = AtomicBool::new(false);
+
+/// The app's main thread ended: an edit cannot run in it until the next launch.
+fn app_ended() -> bool { APP_ENDED.load(Ordering::Acquire) }
+
+/// The edited app ended or never started. The host stays up with DevHub, OTA and the edit
+/// service, and the screen shows the failure (or the app's last frame). The device counts as
+/// running, so the boot commits as stable: an edit never strikes the boot toward safe mode or
+/// the stock firmware.
+fn hold_edited_boot(pal: &KernelPalTable, ok: bool) -> ! {
+    println!("[jit-boot] the edited app {}; the host stays up: push a fix (`dho900-img ota patch`) or clear the edits",
+        if ok { "returned" } else { "failed" });
+    if APP_FIRST_FRAME.get().is_none() && pal.version >= 11 {
+        (pal.boot_notify)(makepad_os_core::abi::BOOT_NOTIFY_APP_FIRST_FRAME);
+    }
+    loop {
+        std::thread::park();
+    }
 }
 
 fn run_cached_jit_app(pal: &'static KernelPalTable, target: AppTarget) -> bool {
@@ -1137,15 +1347,28 @@ fn run_cached_jit_app(pal: &'static KernelPalTable, target: AppTarget) -> bool {
     }
     selected.begin_profile(pal);
     LAUNCH.begin();
+    // The resident takes the screen over from the kernel: one sky, the launch's label, then
+    // every frame from the heartbeat until the app's first.
+    selected.first_light(pal);
+    let status = LAUNCH_STATUS.get_or_init(|| boot_splash::launch_status(target.display_name));
+    splash_init(pal, milestone::RUNTIME, status);
+    start_heartbeat(pal);
     if let Err(e) = BootProf::measure(&mut prof.bring_up_ms, || bring_up(pal, &target)) {
         println!("[FAIL] jit-boot: {} bring-up: {e}", target.app_id);
         splash_fail(pal, &e);
         return false;
     }
     LAUNCH.mark(&LAUNCH.bring_up);
-    let status = LAUNCH_STATUS.get_or_init(|| boot_splash::launch_status(target.display_name));
-    splash_init(pal, milestone::RUNTIME, status);
-    BootProf::measure(&mut prof.prepare_relax_ms, prepare_relax);
+    HOST_UP.store(true, Ordering::Release);
+    set_homes();
+    let autostart = makepad_os_jit_host::desktop::autostart(target.autostart);
+    if !autostart.is_empty() {
+        std::env::set_var("MAKEPAD_WM_AUTOSTART", autostart);
+    }
+    BootProf::measure(&mut prof.prepare_relax_ms, || {
+        let tuning = prepare_relax(pal);
+        if BOARD_UI_BUSY.set(gpu().ui_busy()).is_ok() { gpu().configure_jit(tuning); }
+    });
     if pal.version >= 10 {
         // Place the Relax owner thread on a BIG core during boot (restore to ANY after first frame).
         owner::call(owner::Class::Program, || {
@@ -1163,7 +1386,7 @@ fn run_cached_jit_app(pal: &'static KernelPalTable, target: AppTarget) -> bool {
     let (expected, tree_key) = BootProf::measure(&mut prof.probe_ms, || {
         let versions = jit_cache::source_versions(pal);
         let expected = jit_cache::build_expected_manifest(target.app_id, &host_abi, opts);
-        let key = versions.and_then(|v| jit_cache::boot_tree_key(pal, &expected, v, &session.options.cfgs, target.package_name, ensure_std_verified));
+        let key = versions.and_then(|v| jit_cache::boot_tree_key(pal, &expected, v, &session.options.cfgs, target.package_name, ensure_std_digest));
         (expected, key)
     });
     LAUNCH.mark(&LAUNCH.probe);
@@ -1180,7 +1403,7 @@ fn run_cached_jit_app(pal: &'static KernelPalTable, target: AppTarget) -> bool {
     // A verified pool launch links its sealed generation. Any refusal boots cold.
     let lifecycle = o3_prewarm::lifecycle();
     if lifecycle.begin_pool_boot() {
-        with_pal_fb(pal, |fb, info| advance_splash(fb, info, milestone::LOAD));
+        post_splash(pal, milestone::LOAD);
         let hold = lifecycle.hold();
         let linked = BootProf::measure(&mut prof.pool_link_ms, || pool_boot::link_from_pool(&inputs, &target, &expected));
         drop(hold);
@@ -1297,16 +1520,16 @@ fn run_warm_main(
     let mut text = [0; STATUS_TEXT_CAP];
     let base = progress.snapshot(&mut text).fns_installed;
     gpu().first_frame(notify_first_frame);
-    with_pal_fb(pal, |fb, info| advance_splash(fb, info, milestone::PRELINK));
+    post_splash(pal, milestone::PRELINK);
     arm_relax_startup(up, true);
     let launched = Instant::now();
     prof.spawn_at = Some(launched);
     let ran = launch().and_then(|main| {
         let mut hydrate = 0;
-        let mut sky = LaunchSky::default();
+        // The heartbeat draws; this thread measures, a frame at a time.
         while APP_FIRST_FRAME.get().is_none() && !main.is_finished() {
             check_devhub_fallback();
-            std::thread::sleep(Duration::from_millis(40));
+            std::thread::sleep(FRAME);
             let marks = launch_marks();
             let startup = if marks.app_main { None } else {
                 DEVHUB_GATE.get().and_then(|gate| jit::pool_demand::startup_progress(gate))
@@ -1317,30 +1540,25 @@ fn run_warm_main(
                 hydrate = 1000;
             }
             let installed = relax_compiler::boot_stats::installs().saturating_sub(base);
-            sky.draw(pal, launched.elapsed(), marks.progress(startup, installed, hydrate));
+            post_splash(pal, marks.progress(startup, installed, hydrate, app_steps()));
         }
-        let verifier = if APP_FIRST_FRAME.get().is_some() {
+        if APP_FIRST_FRAME.get().is_some() {
             finish_first_frame(target, prof, progress, base);
             start_devhub();
+            // on_frame hands off the remaining pack reads. Wait here on
+            // the boot worker, leaving the UI and the compiler owner free.
+            let wait = DEVHUB_GATE.get().and_then(|gate| jit::pool_demand::background_prelink_wait(gate, gpu().ui_busy()));
             on_frame();
-            if STD_VERIFIED.get().is_some() { None } else {
-                std::thread::Builder::new().name("std-verify".into()).spawn(move || {
-                    use makepad_os_core::abi::{CORE_PREF_LITTLE_ONLY, SCHED_CLASS_BACKGROUND};
-                    if pal.version >= 10 {
-                        (pal.thread_set_sched)(SCHED_CLASS_BACKGROUND, CORE_PREF_LITTLE_ONLY);
-                    }
-                    verify_warm_std(pal)
-                }).ok()
-            }
+            if let Some(wait) = wait { wait(); }
+            start_desktop_beside(target);
+            gpu().start_shader_writer();
         } else {
             drop(on_frame);
-            None
-        };
-        // If spawning failed or the app exited before presenting, still run the check once.
-        let synchronous_ok = verifier.is_some() || verify_warm_std(pal);
+        }
+        let verifier = start_std_verification(pal);
         let result = main.join().unwrap_or_else(|_| Err("App thread panicked".into()));
-        if !synchronous_ok || verifier.is_some_and(|job| !job.join().unwrap_or(false)) {
-            return Err("Standard library digest check failed".into());
+        if !std_verification_ok(verifier) {
+            return Err("Standard library verification failed".into());
         }
         result
     });
@@ -1389,10 +1607,38 @@ fn finish_first_frame(target: &AppTarget, mut prof: BootProf, progress: &BootPro
     if target.hal_backend == backend_id::MALI {
         makepad_os_jit_host::shader_cache();
     }
-    gpu().start_shader_writer();
     println!("[boot-prof] jit-splash: {SPLASH_STEPS}");
     let installed = progress.snapshot(&mut [0; STATUS_TEXT_CAP]).fns_installed.saturating_sub(base);
     println!("[jit-boot] {} first frame {elapsed} ms after the probe began ({installed} fns installed)", target.app_id);
+}
+
+/// The desktop beside the boot app: on a board that wants one now (Desk Link on, or a monitor on
+/// HDMI) and an image that carries the WM, the WM starts in a root domain of its own once the
+/// app's first frame has settled. The app runs on whatever happens to the WM.
+fn start_desktop_beside(target: &AppTarget) {
+    let Some(probe) = gpu().desktop_beside() else { return };
+    let Some(wm) = makepad_os_core::jit_prewarm::find_prewarm_app("wm") else { return };
+    // The boot WM is the desktop itself.
+    if target.app_id == wm.app_id { return; }
+    let (Some(&first), Some(hydrate)) = (APP_FIRST_FRAME.get(), DEVHUB_GATE.get().cloned()) else { return };
+    let app_id = target.app_id;
+    let spawned = std::thread::Builder::new().name("desktop-beside".into()).spawn(move || {
+        std::thread::sleep((first + desktop_beside::SETTLE).saturating_duration_since(Instant::now()));
+        let Some(why) = probe() else { return };
+        if app_ended() { return; }
+        if !Path::new(wm.manifest_path).is_file() {
+            println!("[jit-boot] {why}, but this image carries no WM ({} is absent): {app_id} runs alone", wm.manifest_path);
+            return;
+        }
+        crate::domain_host::register(hydrate);
+        match crate::wm_domains::start_desktop(wm) {
+            Ok(domain) => println!("[jit-boot] {why}: the desktop starts beside {app_id} as domain {domain}"),
+            Err(e) => println!("[jit-boot] {why}, but the desktop did not start ({e}): {app_id} runs alone"),
+        }
+    });
+    if let Err(e) = spawned {
+        println!("[jit-boot] no desktop beside {app_id}: {e}");
+    }
 }
 
 fn wait_for_cache_idle() {
@@ -1411,7 +1657,7 @@ fn cold_progress(snap: &BootProgressSnapshot, compiled: u32) -> u16 {
         BootStage::ResolveGraph => band(milestone::RESOLVE, milestone::LOAD),
         BootStage::ParseFront => band(milestone::LOAD, milestone::PRELINK),
         BootStage::PrelinkCode => band(milestone::PRELINK, milestone::LAUNCH),
-        BootStage::CompileCrates | BootStage::LaunchApp => launch_marks().progress(None, compiled, 0).max(milestone::PRELINK),
+        BootStage::CompileCrates | BootStage::LaunchApp => launch_marks().progress(None, compiled, 0, app_steps()).max(milestone::PRELINK),
         BootStage::AppFirstFrame => milestone::READY,
         BootStage::Failed => SPLASH.permille(),
     }
@@ -1424,7 +1670,7 @@ fn cold_boot(
     manifest: JitBootManifest,
     mut prof: BootProf,
 ) -> bool {
-    if !ensure_std_verified() {
+    if !ensure_std_digest() {
         splash_fail(pal, "Standard library digest check failed");
         return false;
     }
@@ -1470,9 +1716,10 @@ fn cold_boot(
         }
     };
 
-    let mut sky = LaunchSky::default();
     let mut loaded_app = None;
-    let (mut last_compiled, mut idle_ticks) = (0, 0u16);
+    let (mut last_compiled, mut idle_ticks) = (0, 0u32);
+    // The stall diagnostics come after this many frames of no new install: 10 s and 30 s.
+    let stalled = |secs: u32| secs * (1_000_000_000 / FRAME.as_nanos() as u32);
     let (mut last_log_at, mut last_stage, mut last_log_fns) = (Instant::now(), None, 0);
     loop {
         if loaded_app.is_none() {
@@ -1500,7 +1747,7 @@ fn cold_boot(
                 break;
             }
             println!("[jit-boot] {} exited before its first frame", target.app_id);
-            return true;
+            return verify_app_std(pal);
         }
         let snap = progress.snapshot(&mut text);
         let compiled = snap.fns_installed.saturating_sub(base_fns);
@@ -1509,7 +1756,7 @@ fn cold_boot(
         } else {
             0
         };
-        if idle_ticks == 300 || idle_ticks == 900 {
+        if idle_ticks == stalled(10) || idle_ticks == stalled(30) {
             println!(
                 "[jit-boot] stall-diag ({compiled} fns, {:.1}s): owner_serving_ms={} queued={} installed={} request={}",
                 t0.elapsed().as_secs_f64(),
@@ -1557,8 +1804,8 @@ fn cold_boot(
             last_log_fns = compiled;
             last_log_at = Instant::now();
         }
-        sky.draw(pal, t0.elapsed(), p);
-        std::thread::sleep(Duration::from_millis(33));
+        post_splash(pal, p);
+        std::thread::sleep(FRAME);
     }
     let (app, prof, inputs) = match loaded_app {
         Some(app) => app,
@@ -1573,7 +1820,10 @@ fn cold_boot(
     };
 
     finish_first_frame(target, prof, &progress, base_fns);
+    gpu().start_shader_writer();
+    let verifier = start_std_verification(pal);
     start_devhub();
+    start_desktop_beside(target);
 
     // the caches, behind the running app
     let app_id = target.app_id;
@@ -1584,6 +1834,7 @@ fn cold_boot(
         set_boot_background(pal);
         // Keep the resident usable even if an optional cache producer fails.
         let app = app;
+        if !*STD_VERIFIED.wait() { return; }
         if let Some(recording) = &app.recording {
             let capture = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 wait_for_cache_idle();
@@ -1604,12 +1855,13 @@ fn cold_boot(
         start_o3_prewarm_services(pal, up, target);
     }
 
-    match supervisor.join() {
+    let ok = match supervisor.join() {
         Ok(Ok(())) => true,
         Ok(Err(_)) => false,
         Err(_) => {
             println!("[FAIL] jit-boot: the compile supervisor panicked");
             false
         }
-    }
+    };
+    std_verification_ok(verifier) && ok
 }

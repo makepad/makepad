@@ -135,18 +135,25 @@ fn ghash_mul(mut x: u128, mut v: u128) -> u128 {
     product
 }
 
+pub type Aes256GcmBackend = crate::crypto::AesGcmBackend<15>;
+
 /// AES-256-GCM with 96-bit nonces and 128-bit tags (NIST SP 800-38D).
 #[derive(Clone)]
 pub struct Aes256Gcm {
     aes: Aes256,
     h: u128,
+    pub(crate) backend: Option<Aes256GcmBackend>,
 }
 
 impl Aes256Gcm {
     pub fn new(key: &[u8; 32]) -> Self {
         let aes = Aes256::new(key);
         let h = u128::from_be_bytes(aes.encrypt_block(&[0; 16]));
-        Self { aes, h }
+        Self { aes, h, backend: None }
+    }
+
+    pub fn set_backend(&mut self, backend: Aes256GcmBackend) {
+        self.backend = Some(backend);
     }
 
     fn counter(nonce: &[u8; 12], n: u32) -> [u8; 16] {
@@ -180,21 +187,44 @@ impl Aes256Gcm {
         (hash ^ u128::from_be_bytes(mask)).to_be_bytes()
     }
 
+    pub(crate) fn seal_in_place(&self, nonce: &[u8; 12], aad: &[u8], data: &mut [u8]) -> [u8; 16] {
+        let mut tag = [0; 16];
+        if let Some(backend) = self.backend {
+            if (backend.seal)(&self.aes.round_keys, nonce, aad, data, &mut tag) {
+                return tag;
+            }
+        }
+        self.ctr_xor(nonce, data);
+        self.tag(nonce, aad, data)
+    }
+
+    /// Appends the ciphertext of `plain` and its tag to `out`. A nonce is used once per key.
     pub fn seal(&self, nonce: &[u8; 12], aad: &[u8], plain: &[u8], out: &mut Vec<u8>) {
         let start = out.len();
+        out.reserve(plain.len() + 16);
         out.extend_from_slice(plain);
-        self.ctr_xor(nonce, &mut out[start..]);
-        let tag = self.tag(nonce, aad, &out[start..]);
+        let tag = self.seal_in_place(nonce, aad, &mut out[start..]);
         out.extend_from_slice(&tag);
     }
 
+    /// Checks the tag, then appends the plaintext to `out`. False (and nothing appended) for a
+    /// forgery or a damaged record.
     pub fn open(&self, nonce: &[u8; 12], aad: &[u8], sealed: &[u8], out: &mut Vec<u8>) -> bool {
-        let Some(split) = sealed.len().checked_sub(16) else { return false };
-        let (ciphertext, tag) = sealed.split_at(split);
+        let Some((ciphertext, tag)) = sealed.split_last_chunk::<16>() else { return false };
+        let start = out.len();
+        if let Some(backend) = self.backend {
+            out.extend_from_slice(ciphertext);
+            if let Some(valid) = (backend.open)(&self.aes.round_keys, nonce, aad, &mut out[start..], tag) {
+                if !valid {
+                    out.truncate(start);
+                }
+                return valid;
+            }
+            out.truncate(start);
+        }
         if !constant_time_eq(&self.tag(nonce, aad, ciphertext), tag) {
             return false;
         }
-        let start = out.len();
         out.extend_from_slice(ciphertext);
         self.ctr_xor(nonce, &mut out[start..]);
         true
@@ -509,9 +539,13 @@ impl ChaCha20Poly1305 {
     pub fn seal_into(&self, nonce: &[u8; 12], aad: &[u8], pt: &[u8], out: &mut Vec<u8>) {
         let start = out.len();
         out.extend_from_slice(pt);
-        chacha20_xor(&self.key, 1, nonce, &mut out[start..]);
-        let tag = poly1305_aead_tag(&self.key, nonce, aad, &out[start..]);
+        let tag = self.seal_in_place(nonce, aad, &mut out[start..]);
         out.extend_from_slice(&tag);
+    }
+
+    pub(crate) fn seal_in_place(&self, nonce: &[u8; 12], aad: &[u8], data: &mut [u8]) -> [u8; 16] {
+        chacha20_xor(&self.key, 1, nonce, data);
+        poly1305_aead_tag(&self.key, nonce, aad, data)
     }
 
     pub fn open_into(&self, nonce: &[u8; 12], aad: &[u8], sealed: &[u8], out: &mut Vec<u8>) -> bool {

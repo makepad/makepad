@@ -27,6 +27,14 @@ fn executor<'a>(dev: &Device<'a>) -> Exec<'a> {
     VkExec::new(NvGpuContext::new(dev.clone(), 256 << 10).unwrap(), Arc::new(NvIsaBackend))
 }
 
+#[test]
+fn logical_domain_is_not_a_physical_guest_provider() {
+    let tx = SimNvTransport::default();
+    let dev = device(&tx);
+    assert!(matches!(dev.lock().unwrap().guest_factory(), Err(GpuError::Unsupported)));
+    shutdown(&tx, dev);
+}
+
 const GROUPS: u32 = 3;
 const WIDTH: u32 = 8;
 const BYTES: u64 = (GROUPS * WIDTH * 4) as u64;

@@ -36,7 +36,7 @@ pub struct Pin {
     pub key: [u8; 48],
     pub key_len: u8,
     pub stats: PinStats,
-    ra: [RaStream; 4],
+    ra: [RaStream; 16],
     ra_clock: u32,
 }
 
@@ -95,7 +95,7 @@ impl PinTable {
         name[..n].copy_from_slice(&key[..n]);
         self.pins.push(Pin {
             id, snap, mount, handles: 1, maps: 0, readers: 0, key: name, key_len: n as u8,
-            stats: PinStats::default(), ra: [RaStream::default(); 4], ra_clock: 0,
+            stats: PinStats::default(), ra: [RaStream::default(); 16], ra_clock: 0,
         });
         self.next_id = next;
         self.peak = self.peak.max(self.pins.len());
@@ -127,11 +127,25 @@ impl PinTable {
         Some((pin.snap, pin.mount))
     }
 
+    /// As [`Self::inc_reader`], also for a pin that only a mapping or another reader still holds:
+    /// a page fault outlives the handle its mapping was made from.
+    pub fn hold(&mut self, id: u64) -> Option<(KvSnapshot, u64)> {
+        let pin = self.get_mut(id)?;
+        pin.readers = pin.readers.checked_add(1)?;
+        Some((pin.snap, pin.mount))
+    }
+
     pub fn dec_reader(&mut self, id: u64) {
         if let Some(i) = self.index(id).filter(|&i| self.pins[i].readers != 0) {
             self.pins[i].readers -= 1;
             self.remove_if_unused(i);
         }
+    }
+
+    /// Whether a mapped page of this pin can be dropped and read again: not once another store is
+    /// mounted, whose blocks are not the pin's.
+    pub fn evictable(&self, id: u64, mount: u64) -> bool {
+        self.get(id).is_some_and(|p| p.mount == mount)
     }
 
     fn remove_if_unused(&mut self, i: usize) {
@@ -206,16 +220,30 @@ mod tests {
     }
 
     #[test]
-    fn ra_plan_evicts_oldest_of_four_streams() {
+    fn ra_plan_evicts_oldest_stream() {
         let mut pin = test_pin();
+        let streams = pin.ra.len() as u64;
         pin.ra_clock = u32::MAX - 2;
         let spacing = 1 << 20;
         let mut plan = |off| pin.ra_plan(off, 4096, 16384, 262144).1;
-        for i in 0..4 { assert_eq!(plan(i * spacing), 16384); }
+        for i in 0..streams { assert_eq!(plan(i * spacing), 16384); }
         assert_eq!(plan(16384), 32768); // Refresh stream zero across clock wrap.
-        assert_eq!(plan(4 * spacing), 16384);
+        assert_eq!(plan(streams * spacing), 16384);
         assert_eq!(plan(2 * spacing + 16384), 32768);
         assert_eq!(plan(spacing + 16384), 16384);
+    }
+
+    #[test]
+    fn ra_plan_retains_sixteen_sequential_streams() {
+        let mut pin = test_pin();
+        let mut offset = 0;
+        for win in [16384, 32768, 65536, 131072, 262144, 262144] {
+            for i in 0..16 {
+                let at = (i << 20) + offset;
+                assert_eq!(pin.ra_plan(at, 4096, 16384, 262144), (at, win));
+            }
+            offset += u64::from(win);
+        }
     }
 
     #[test]
@@ -282,11 +310,24 @@ mod tests {
         assert_eq!(pins.inc_reader(id), Some((snap, 1)));
         assert!(pins.close(id));
         assert_eq!(pins.inc_reader(id), None);
+        assert_eq!(pins.hold(id), Some((snap, 1)), "a fault on the mapping still reads");
+        pins.dec_reader(id);
         pins.gc(id, false);
         pins.dec_reader(id);
         assert_eq!(pins.first_pinned(1, 10, 1), Some(10..12));
         pins.dec_reader(id);
         assert!(pins.is_empty());
+        assert_eq!(pins.hold(id), None);
+    }
+
+    #[test]
+    fn pages_of_a_stale_mount_stay_resident() {
+        let mut pins = PinTable::new();
+        let id = pins.open(KvSnapshot::default(), 4, b"font").unwrap();
+        pins.inc_map(id).unwrap();
+        pins.close(id);
+        assert!(pins.evictable(id, 4), "the mapping alone keeps its pages readable");
+        assert!(!pins.evictable(id, 5) && !pins.evictable(id + 1, 4));
     }
 
     #[test]

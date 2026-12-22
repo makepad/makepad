@@ -8,7 +8,7 @@ use makepad_os_core::virtio::{gpu, DescBuf, DriverQueue, QUEUE_AVAIL_OFFSET, QUE
 use makepad_os_vmm::arm64::pci::{Stage2, Stage2Shm, ECAM_BASE, GPU_CONFIG, GRANULE, INTX, MMIO_BASE};
 use makepad_os_vmm::boot_linux_arm64::{GpuMachine, GICD_BASE, RAM_BASE};
 use makepad_os_vmm::guest_mem::{GuestMemory, RamBacking, RamLayout};
-use makepad_os_vmm::machine::{LinuxDevices, LinuxVmConfig, VcpuStep};
+use makepad_os_vmm::machine::{LinuxDevices, LinuxMachineArm64, LinuxVmConfig, VcpuStep};
 use makepad_os_vmm::pci::PCI_WINDOW;
 use makepad_os_vmm::venus::VenusBackend;
 use makepad_os_vmm::virtio_gpu::{PinnedFrames, SharedBlob, EmulatedShm, GpuError, ScanoutFrame, ScanoutSink, VirtioGpu};
@@ -353,7 +353,7 @@ struct Pin(HvSharedFrame, Arc<Frame>, TestStage2);
 
 impl PinnedFrames for Pin {
     fn count(&self) -> usize { 1 }
-    fn frame(&self, index: usize) -> (&HvSharedFrame, &[AtomicU32; 4096]) {
+    fn frame(&self, index: usize) -> (&HvSharedFrame, &[AtomicU32]) {
         assert_eq!(index, 0);
         (&self.0, &self.1.0)
     }
@@ -389,6 +389,15 @@ impl Stage2 for TestStage2 {
 
 #[test]
 fn arm64_linux_ecam_intx_and_venus_with_16k_blob_mappings() {
+    arm64_venus(false);
+}
+
+#[test]
+fn arm64_venus_after_empty_pci_template_restore() {
+    arm64_venus(true);
+}
+
+fn arm64_venus(delayed: bool) {
     use gpu::Bus;
     use Mapping::*;
     let mut hv = MockHypervisor::new(1);
@@ -410,9 +419,31 @@ fn arm64_linux_ecam_intx_and_venus_with_16k_blob_mappings() {
     let gpu = VirtioGpu::with_shared_budget(Box::new(venus), Box::new(Stage2Shm::new(mappings.clone())),
         2 * GRANULE, mappings.used.clone());
     let kernel = ImageHeader { code0: 0, text_offset: 0, image_size: 3 << 20, flags: IMAGE_FLAGS_4K_ANYWHERE }.encode();
-    let cfg = LinuxVmConfig { ram_bytes: 6 << 30, ..Default::default() };
-    let vm = GpuMachine::new(&mut hv, &cfg, &kernel, Some(b"initrd"), LinuxDevices::default(),
-        24_000_000, Arc::default(), gpu).unwrap();
+    let cfg = LinuxVmConfig { ram_bytes: if delayed { 256 << 20 } else { 6 << 30 }, ..Default::default() };
+    let vm = if delayed {
+        let machine = LinuxMachineArm64::new_with_pcie(&mut hv, &cfg, &kernel, Some(b"initrd"), LinuxDevices::default(),
+            24_000_000, Arc::default()).unwrap();
+        let mut empty = ArmBus { vm: GpuMachine { machine }, hv, started: Instant::now(), consumed: [0; 2] };
+        assert_eq!(empty.config_read32(0), u32::MAX);
+        let dtb = empty.hv.vcpus[0].regs_arm64.x[0];
+        let mut before = vec![0; 16384];
+        empty.vm.machine.mem.read_bytes(dtb, &mut before).unwrap();
+        let (bus, mut cpus) = empty.vm.machine.into_smp(&mut empty.hv).unwrap();
+        bus.quiesce();
+        let state = bus.save_state(&mut cpus, 0).unwrap();
+        drop(cpus);
+        drop(bus);
+        hv = empty.hv.freeze_mock().spawn_mock();
+        let mut machine = LinuxMachineArm64::restore(&mut hv, &state, LinuxDevices::default(), 24_000_000).unwrap();
+        machine.attach_gpu(&mut hv, gpu).unwrap();
+        let mut after = vec![0; before.len()];
+        machine.mem.read_bytes(dtb, &mut after).unwrap();
+        assert_eq!(before, after, "late attachment must leave the running kernel's DTB untouched");
+        GpuMachine { machine }
+    } else {
+        GpuMachine::new(&mut hv, &cfg, &kernel, Some(b"initrd"), LinuxDevices::default(),
+            24_000_000, Arc::default(), gpu).unwrap()
+    };
     let mut bus = ArmBus { vm, hv, started: Instant::now(), consumed: [0; 2] };
     let dtb = bus.hv.vcpus[0].regs_arm64.x[0];
     let mut bytes = vec![0; 16384];
@@ -455,6 +486,11 @@ fn arm64_linux_ecam_intx_and_venus_with_16k_blob_mappings() {
     bus.config_write32(4, 6);
     bus.write(0, 12, 4, (1 << 5) | gpu::F_RESOURCE_BLOB as u32);
     assert_eq!(bus.read(0, 0x2010, 4), GRANULE as u32);
+    assert_eq!(bus.read(0, 0x2011, 1), GRANULE as u32 >> 8);
+    bus.config_write32(0x94, 0);
+    bus.config_write32(0x98, 0x2011);
+    bus.config_write32(0x9c, 1);
+    assert_eq!(bus.config_read32(0xa0), GRANULE as u32 >> 8);
 
     let gic = &mut bus.vm.machine.gic;
     gic.mmio(GICD_BASE, 4, Some(0x12));

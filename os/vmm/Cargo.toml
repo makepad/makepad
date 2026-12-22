@@ -14,8 +14,11 @@ name = "makepad_os_vmm"
 makepad-os-core = { path = "../core", features = ["alloc"] }
 makepad-os-gpu-exec = { path = "../gpu_exec" }
 makepad-os-net = { path = "../net" }
+makepad-agent-vm-proto = { path = "../../libs/agent_vm_proto", default-features = false }
 
 [dev-dependencies]
+# Produce the same SPIR-V modules the Vulkan frontend sends to a guest.
+makepad-shader = { path = "../../platform/shader" }
 # The test backend that clones files on a real volume.
 makepad-os-fs-mpfs = { path = "../drivers/fs/fs_mpfs" }
 # The guest side of the emulated network controller.

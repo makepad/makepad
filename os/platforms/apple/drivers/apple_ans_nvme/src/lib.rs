@@ -14,14 +14,16 @@
 //! [`store_gate`] decides whether the store partition is mounted, formatted (only on an
 //! explicit `MKPFMT01` request) or left alone.
 //!
-//! Cost: one command in flight per queue; a transfer is split into bounce-buffer chunks
-//! (`XFER_BYTES`, or less under the controller's MDTS), one command and one copy per chunk.
+//! Cost: up to 24 I/O commands in flight, each with 256 KiB of pages of its own (less is used
+//! under a smaller MDTS): 6 MiB, all of the driver's DMA memory but 208 KiB. One command and one
+//! copy per 256 KiB; nothing is allocated after start-up. See [`io`].
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
 extern crate alloc;
 
 pub mod ans;
+pub mod io;
 pub mod apfs;
 pub mod mmio;
 pub mod regs;
@@ -31,6 +33,7 @@ pub mod store_gate;
 mod tests;
 
 pub use ans::{validate_exec_command, Access, AnsConfig, AnsGen, AnsNvme, Coprocessor, WritePolicy, MIN_STORE_FIRST_LBA};
+pub use io::{Io, IoPort, Op, Partition, Shared, Volume};
 pub use mmio::MmioBus;
 pub use sart::{AppleSart, SartGen, SART_CANARY_MAGIC};
 pub use store_gate::{store_plan, StorePlan};

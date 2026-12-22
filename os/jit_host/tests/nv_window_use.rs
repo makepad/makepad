@@ -46,3 +46,18 @@ fn its_own_frame_keeps_readers_off_until_handed_over() {
     window.drawn();
     assert!(!window.drawing());
 }
+
+#[test]
+fn host_copies_pin_one_slot_until_the_last_worker_finishes() {
+    let mut slot = WindowUse::default();
+    slot.draw();
+    assert!(slot.capture().is_none());
+    slot.drawn();
+    let first = slot.capture().unwrap();
+    let second = slot.capture().unwrap();
+    drop(first);
+    assert!(slot.capturing());
+    assert!(!WindowUse::default().capturing());
+    drop(second);
+    assert!(!slot.capturing());
+}

@@ -7,7 +7,7 @@
 use makepad_os_std_shim as shim;
 use makepad_os_core::jit_manifest::{
     boot_tree_key_with_store, overlay_hasher, packed_git_oids, pool_app_seal, pool_source_seal, pristine_pool_source_seal, receiver_seal_inputs,
-    PackIdentity, PoolApp, PoolBootRefusal, PoolSealInputs, PoolTarget, SealError,
+    PackIdentity, PoolApp, PoolBootRefusal, PoolSealInputs, PoolTarget, SealError, SourcePacks, SourceSeal,
 };
 use makepad_os_core::pool_wire::recipe::AppSeal;
 
@@ -24,9 +24,10 @@ pub fn build_expected_manifest(
     codegen_opts_hash: u64,
 ) -> JitBootManifest {
     let target_tag = relax_compiler::codegen_id::target_tag();
+    let nested = |repo| shim::set_domain_fs_cap::base_git(repo).map(|m| (m.head_commit, m.root_tree));
     let (git_head_oid, git_root_tree_oid) = packed_git_oids(
         shim::git_head_oid().unwrap_or_default(), shim::git_tree_oid().unwrap_or_default(),
-        shim::git_commercial_head_oid().zip(shim::git_commercial_tree_oid()),
+        nested("commercial"), nested("apps"),
     );
     let mut m = JitBootManifest {
         magic: JIT_MANIFEST_MAGIC,
@@ -76,6 +77,12 @@ fn read_store(read: extern "C" fn(*const u8, usize, *mut u8, usize) -> i64, key:
     Some(bytes)
 }
 
+/// The store holds someone's source edits: overlay changes or deletions under `/src`.
+pub fn source_edited(pal: &makepad_os_core::abi::KernelPalTable) -> bool {
+    makepad_os_core::store::OVERLAY_SOURCE_PREFIXES.iter()
+        .any(|prefix| (pal.store_list)(prefix.as_ptr(), prefix.len(), std::ptr::NonNull::dangling().as_ptr(), 0) > 0)
+}
+
 pub fn source_versions(pal: &makepad_os_core::abi::KernelPalTable) -> Option<(u64, u64)> {
     shim::ensure_git_mount();
     (pal.version >= 14).then(|| ((pal.store_source_seq)(), shim::source_overlay_gen()))
@@ -107,26 +114,25 @@ pub struct BootTree {
     pub versions: (u64, u64),
 }
 
-/// The mounted base pack and the optional commercial pack, as both the tree key and the pool
-/// source seal bind them.
-fn mounted_packs(pal: &makepad_os_core::abi::KernelPalTable) -> Option<(PackIdentity, Option<PackIdentity>)> {
-    use makepad_os_core::store::{STORE_EXTENT_ID_GIT_PACK, STORE_EXTENT_ID_GIT_PACK_COMMERCIAL};
+/// Bind the mounted sources and check that each nested pack still matches its Store extent.
+fn mounted_packs(pal: &makepad_os_core::abi::KernelPalTable) -> Option<SourcePacks> {
+    use makepad_os_core::store::{STORE_EXTENT_ID_GIT_PACK, STORE_EXTENT_ID_GIT_PACK_APPS, STORE_EXTENT_ID_GIT_PACK_COMMERCIAL};
     // A delta pack may advance the mounted head and tree beyond the base extent.
     let base = PackIdentity {
         head: shim::git_head_oid()?,
         root: shim::git_tree_oid()?,
         ..pack_identity(pal, STORE_EXTENT_ID_GIT_PACK)?
     };
-    let commercial = match (shim::git_commercial_head_oid(), shim::git_commercial_tree_oid()) {
-        (Some(head), Some(root)) => {
-            let pack = pack_identity(pal, STORE_EXTENT_ID_GIT_PACK_COMMERCIAL)?;
-            if pack.head != head || pack.root != root { return None; }
-            Some(pack)
-        }
-        (None, None) => None,
-        _ => return None,
+    let nested = |repo, id| {
+        let Some(mount) = shim::set_domain_fs_cap::base_git(repo) else { return Some(None); };
+        let pack = pack_identity(pal, id)?;
+        (pack.head == mount.head_commit && pack.root == mount.root_tree).then_some(Some(pack))
     };
-    Some((base, commercial))
+    Some(SourcePacks {
+        base,
+        commercial: nested("commercial", STORE_EXTENT_ID_GIT_PACK_COMMERCIAL)?,
+        apps: nested("apps", STORE_EXTENT_ID_GIT_PACK_APPS)?,
+    })
 }
 
 /// Binds the effective mounted sources to this launch. On stores where /std may come from its
@@ -136,10 +142,10 @@ pub fn boot_tree_key(pal: &makepad_os_core::abi::KernelPalTable, manifest: &JitB
                      versions: (u64, u64), cfgs: &[String], target: &str,
                      verify_std: impl FnOnce() -> bool) -> Option<BootTree> {
     if source_versions(pal) != Some(versions) { return None; }
-    let (base, commercial) = mounted_packs(pal)?;
+    let packs = mounted_packs(pal)?;
     if !shim::git_mount_has_std() && !verify_std() { return None; }
     let key = boot_tree_key_with_store(
-        &base, commercial.as_ref(), manifest, relax_compiler::std_source::DIGEST, cfgs, target,
+        &packs, manifest, relax_compiler::std_source::DIGEST, cfgs, target,
         |prefix| read_store(pal.store_list, prefix), |name| read_store(pal.store_get, name),
     )?;
     (source_versions(pal) == Some(versions)).then_some(BootTree { key, versions })
@@ -158,7 +164,7 @@ pub fn pool_app(app_id: &str) -> Option<PoolApp> {
 /// The v2 seal's inputs, as the image producer computes them (`receiver_seal_inputs`), with this
 /// compiler's std. `binary` is the SHA-256 of the resident image that runs the code.
 pub fn pool_seal_inputs<'a>(manifest: &JitBootManifest, app: PoolApp, target: PoolTarget,
-    packs: (PackIdentity, Option<PackIdentity>), cfgs: &'a [&'a str], binary: [u8; 32]) -> PoolSealInputs<'a> {
+    packs: SourcePacks, cfgs: &'a [&'a str], binary: [u8; 32]) -> PoolSealInputs<'a> {
     receiver_seal_inputs(manifest, app, target, packs, cfgs, relax_compiler::std_source::DIGEST, binary)
 }
 
@@ -195,9 +201,10 @@ impl std::fmt::Display for PoolSealMiss {
 /// Seals this launch. `versions` were captured before any source was read, and the seal holds
 /// only while they still hold after hashing: an edit during the probe never certifies the old tree.
 /// `versions` and the seal's `source_seal` are the fence every publication from this launch
-/// carries (`o3_prewarm::publish_checked`).
+/// carries (`o3_prewarm::publish_checked`). The source seal says what the tree holds beyond the
+/// mounted packs.
 pub fn pool_seal(pal: &makepad_os_core::abi::KernelPalTable, versions: (u64, u64), manifest: &JitBootManifest, app: PoolApp,
-    target: PoolTarget, cfgs: &[&str], binary: [u8; 32]) -> Result<AppSeal, PoolSealMiss> {
+    target: PoolTarget, cfgs: &[&str], binary: [u8; 32]) -> Result<(AppSeal, SourceSeal), PoolSealMiss> {
     if source_versions(pal) != Some(versions) { return Err(PoolSealMiss::SourceChanged); }
     let packs = mounted_packs(pal).ok_or(PoolSealMiss::Packs)?;
     let inputs = pool_seal_inputs(manifest, app, target, packs, cfgs, binary);
@@ -207,5 +214,5 @@ pub fn pool_seal(pal: &makepad_os_core::abi::KernelPalTable, versions: (u64, u64
         .map_err(PoolSealMiss::Seal)?;
     let seal = pool_app_seal(&inputs, &source).map_err(PoolSealMiss::Seal)?;
     if source_versions(pal) != Some(versions) { return Err(PoolSealMiss::SourceChanged); }
-    Ok(seal)
+    Ok((seal, source))
 }

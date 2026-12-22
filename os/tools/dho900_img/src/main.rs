@@ -26,6 +26,11 @@ dho900-img ota clear-cache <ip[:port]> [--key <64-hex>]
 dho900-img ota clear-overlay-src <ip[:port]> [--key <64-hex>]
   deletes the device's /src edits (/overlay/src/ and /overlay/deleted/ keys), so the JIT compiles the mounted
   source packs as shipped; /cache/, /etc, /firmware, /secrets and user files stay
+dho900-img ota patch <ip[:port]> <src-path> <local-file> [--key <64-hex>]
+  sends local-file as the new text of the device's /src/<src-path> (a .rs or .splash file) to the
+  running app, and prints its answer: patched live, saved for the app's next launch (the running
+  app cannot take it live, or is not running), or refused with the compiler's diagnostics. Only
+  an edit that compiles is saved (to /overlay/src/); clear-overlay-src drops them all
 dho900-img ota start-jit <ip[:port]> [store-key] [--key <64-hex>]
 dho900-img ota stage <ip[:port]> <A|B> <Image> [--tries 1..5] [--key <64-hex>]
 dho900-img ota commit <ip[:port]> [--key <64-hex>]
@@ -33,7 +38,7 @@ dho900-img ota commit <ip[:port]> [--key <64-hex>]
 dho900-img usb-make --out IMAGE --jit-elf FILE --std-bundle FILE|DIR --git-pack FILE
                     [--size-mib 2048] [--commercial-pack FILE|--commercial-git-pack FILE]
                     [--kernel IMAGE|ELF] [--compress-jit|--no-compress-jit] [--ota-key HEX]
-                    [--jit-cache jit-cache.pack]
+                    [--jit-cache jit-cache.pack] [--web-client DIR]
   an image with --ota-key is written 0600 (it holds the key); --jit-cache seeds /cache and
   accepts an MKPLZ401 table of /cache/codedb/ files or a raw MKPJCP02 LL/SC pool sealed to the
   image's JIT, std and source packs
@@ -60,7 +65,9 @@ dho900-img pack --out FILE.mkp-dho900 --sign-key FILE --version VER --jit-elf FI
                 --std-bundle FILE|DIR --git-pack FILE [--recovery IMAGE] [--kernel IMAGE|ELF]
                 [--commercial-pack FILE] [--notes TEXT] [--min-recovery VER] [--hotload-doc FILE]
                 [--jit-cache jit-cache.pack | --warm-store IMAGE] [--pool-v2] [--strict]
-                [--qualification FILE]
+                [--qualification FILE] [--web-client DIR]
+  --web-client DIR holds one built web client folder an app (<app>/<app>.meta.json and the
+  files it names); the store gets them as /cache/wasm/<app>/*.
   --strict requires complete O3 and MKPREL02 for every app in the signed pool.
   --warm-store --pool-v2 requires --qualification (concatenated MKPREL02 records).
   Direct MKPJCP02 archives carry their own receipts.
@@ -69,13 +76,20 @@ dho900-img export-jit-cache --store IMAGE --out jit-cache.pack [--pool-v2 [--qua
   --pool-v2 exports only the pinned current generation as raw MKPJCP02. Default v1 exports
   the CodeDB generations (/cache/codedb) of a store image or a
   usb-make stick image, for pack --jit-cache; reads only
+dho900-img export-cohort --store IMAGE [--out DIR]
+  the startup cohorts (boot and interactive demand) a reference boot recorded, into DIR (default
+  target/jit-prewarm/aarch64-linux-llsc/startup), where jit-prewarm --cache-dir target/jit-prewarm
+  reads them and seals that closure into the next pool's startup pack; reads only
 dho900-img verify-pkg FILE.mkp-dho900 --pubkey HEX|FILE [--extract DIR] [--strict]
 dho900-img inspect-pkg FILE.mkp-dho900 [--pubkey HEX|FILE]
 dho900-img install-pkg --pkg FILE.mkp-dho900 --pubkey HEX|FILE [--manifest-sha256 HEX] [--dry-run] [--strict]
                        (--usb-out IMAGE [--size-mib 2048] [--ota-key HEX]
                        | --ip IP --backup-dir DIR --ota-key HEX [--port 55555] [--max-strikes 3]
-                         [--internal-store-mib 0] [--net-ip CIDR] [--net-gw IP] [--net-mac MAC])
+                         [--internal-store-mib 0|auto|MiB] [--net-ip CIDR] [--net-gw IP] [--net-mac MAC])
   --pubkey falls back to MAKEPAD_DHO900_PUBKEY, --ota-key to MAKEPAD_OTA_KEY (required for --ip).
+  --internal-store-mib: 0 (default) flashes recovery only; auto or at least 1024 also uploads
+  /data/makepad_store.img with the JIT, std, source packs, warm JIT cache and OTA key (auto: as
+  large as a stick's store, 2048 MiB or what the package needs).
   --ip is the stock firmware's ADB address; --net-ip/--net-gw/--net-mac set the address MakepadOS
   answers at after the install. --manifest-sha256 refuses any other release than the one reviewed.
   A package's warm JIT cache seeds the stick's or the internal store's /cache.
@@ -137,6 +151,7 @@ fn run(args: &[String]) -> Result<()> {
         "install-pkg" => pkg_cli::install_pkg(&args[1..], &mut std::io::stdout().lock())?,
         "boot-select" => pkg_cli::boot_select(&args[1..], &mut std::io::stdout().lock())?,
         "export-jit-cache" => pkg_cli::export_jit_cache(&args[1..], &mut std::io::stdout().lock())?,
+        "export-cohort" => pkg_cli::export_cohort(&args[1..], &mut std::io::stdout().lock())?,
         "usb-make" => {
             let f = Flags::parse(
                 &args[1..],
@@ -151,6 +166,7 @@ fn run(args: &[String]) -> Result<()> {
                     "--kernel",
                     "--ota-key",
                     "--jit-cache",
+                    "--web-client",
                 ],
                 &["--compress-jit", "--no-compress-jit"],
             )?;
@@ -179,6 +195,7 @@ fn run(args: &[String]) -> Result<()> {
                 ota_key: f.get("--ota-key").map(str::to_owned),
                 compress_jit: f.get("--no-compress-jit").is_none(),
                 jit_cache,
+                web_clients: f.get("--web-client").map(|path| store_img::read_web_clients(Path::new(path))).transpose()?,
             };
             if let Some(store_img::CacheSeed::Pool(pool)) = &inputs.jit_cache {
                 store_img::check_pool_inputs(pool, &inputs.jit_elf, &inputs.std_bundle, &inputs.git_pack, inputs.commercial_pack.as_deref())

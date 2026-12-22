@@ -5,10 +5,11 @@
 //! and input devices at `0xD000_0000`, whose interrupt lines are pulsed through the in-kernel
 //! IOAPIC. The kernel is also told the time: the host's UTC seconds at the moment it starts.
 //!
-//! With a mock PCIe device (`--mock-nv`, `--mock-r8125`, `--mock-nvme`, `--mock-xhci`) the
+//! With a mock PCIe device (`--mock-nv`, `--mock-r8125`, `--mock-nvme`, `--mock-xhci`, `--mock-pci-gpu`) the
 //! machine also has a PCIe bus, found through an ACPI `MCFG`: one ECAM window, the mock GPU at
 //! 00:01.0, the mock NIC at 00:02.0, the mock SSD at 00:03.0 and the mock USB controller at
-//! 00:04.0, each with its own BAR windows. The NIC then is the machine's network device:
+//! 00:04.0, each with its own BAR windows. The assignment GPU has its own port at 00:05.0
+//! and a dedicated remapper described by DMAR. The NIC then is the machine's network device:
 //! `BootInfo` lists no VirtIO one, and the bridge's frames go through the NIC's rings.
 //!
 //! `--baremetal-sim` shapes the machine as the UEFI loader leaves a desktop: `BootInfo` does
@@ -18,6 +19,7 @@
 //! kernel then takes every path it takes on real hardware; `--no-serial` also removes COM1.
 
 use crate::disk::DiskFile;
+use crate::mock_assignment::{self, MockAssignment};
 use crate::mock_nv::{self, MockNv};
 use crate::mock_nvme::{self, MockSsd};
 use crate::mock_r8125::{self, MockNic};
@@ -68,6 +70,7 @@ pub struct Config {
     pub input_udp: Option<u16>,
     /// The Mock-Blackwell GPU at PCI 00:01.0, found through an ACPI `MCFG` (`mock_nv`).
     pub mock_nv: bool,
+    pub mock_pci_gpu: bool,
     pub display_case: mock_nv::DisplayCase,
     /// The mock 2.5 GbE NIC at PCI 00:02.0 instead of the VirtIO network device (`mock_r8125`).
     pub mock_r8125: bool,
@@ -96,7 +99,7 @@ pub struct Config {
 impl Config {
     /// The machine has a PCIe bus.
     pub fn pcie(&self) -> bool {
-        self.mock_nv || self.mock_r8125 || self.mock_nvme.is_some() || self.mock_xhci
+        self.mock_nv || self.mock_pci_gpu || self.mock_r8125 || self.mock_nvme.is_some() || self.mock_xhci
     }
 
     /// Logical CPUs of one core: two when the bare-metal machine has an even number of them.
@@ -156,6 +159,7 @@ const ACPI_RSDP: u64 = 0x000E_0000;
 const ACPI_XSDT: u64 = 0x000E_0100;
 const ACPI_MADT: u64 = 0x000E_0200;
 const ACPI_MCFG: u64 = 0x000E_0400;
+const ACPI_DMAR: u64 = 0x000E_0500;
 const BOOT_GDT: u64 = 0x000E_1000;
 const BOOT_DATA: u64 = 0x0010_0000; // BootInfo; everything up to USABLE_BASE is `BootData`
 const MEM_MAP: u64 = 0x0010_1000;
@@ -306,7 +310,7 @@ fn sdt_header(signature: &[u8; 4], length: usize, revision: u8) -> Vec<u8> {
 
 /// RSDP v2 -> XSDT -> MADT, describing `cpus` local APICs (ids 0..cpus), the IOAPIC and the
 /// usual IRQ 0 -> GSI 2 override; with a PCIe bus (`pcie`), also an `MCFG` for its ECAM window.
-fn write_acpi(ram: &Mapping, cpus: usize, pcie: bool) {
+fn write_acpi(ram: &Mapping, cpus: usize, pcie: bool, assignment: bool) {
     let mut rsdp = vec![0u8; 36];
     rsdp[0..8].copy_from_slice(b"RSD PTR ");
     rsdp[9..15].copy_from_slice(b"MKPDOS");
@@ -317,10 +321,20 @@ fn write_acpi(ram: &Mapping, cpus: usize, pcie: bool) {
     fix_checksum(&mut rsdp, 32);
     ram.put(ACPI_RSDP, &rsdp);
 
-    let mut xsdt = sdt_header(b"XSDT", if pcie { 52 } else { 44 }, 1);
+    // Leave room for all 64 MADT entries on an assignment machine.
+    let mcfg_base = if assignment { ACPI_DMAR + 0x100 } else { ACPI_MCFG };
+    let mut xsdt = sdt_header(b"XSDT", 44 + 8 * (usize::from(pcie) + usize::from(assignment)), 1);
     xsdt.extend_from_slice(&ACPI_MADT.to_le_bytes());
     if pcie {
-        xsdt.extend_from_slice(&ACPI_MCFG.to_le_bytes());
+        xsdt.extend_from_slice(&mcfg_base.to_le_bytes());
+    }
+    if assignment {
+        xsdt.extend_from_slice(&ACPI_DMAR.to_le_bytes());
+        let body = mock_assignment::dmar_body();
+        let mut dmar = sdt_header(b"DMAR", 36 + body.len(), 1);
+        dmar.extend_from_slice(&body);
+        fix_checksum(&mut dmar, 9);
+        ram.put(ACPI_DMAR, &dmar);
     }
     fix_checksum(&mut xsdt, 9);
     ram.put(ACPI_XSDT, &xsdt);
@@ -334,7 +348,7 @@ fn write_acpi(ram: &Mapping, cpus: usize, pcie: bool) {
         mcfg.extend_from_slice(&[0, (mock_nv::ECAM_BUSES - 1) as u8, 0, 0, 0, 0]);
         assert_eq!(mcfg.len(), 60);
         fix_checksum(&mut mcfg, 9);
-        ram.put(ACPI_MCFG, &mcfg);
+        ram.put(mcfg_base, &mcfg);
     }
 
     let madt_len = 44 + 8 * cpus + 12 + 10;
@@ -353,6 +367,21 @@ fn write_acpi(ram: &Mapping, cpus: usize, pcie: bool) {
     assert_eq!(madt.len(), madt_len);
     fix_checksum(&mut madt, 9);
     ram.put(ACPI_MADT, &madt);
+}
+
+#[test]
+fn assignment_acpi_keeps_full_madt_and_ecam_with_one_endpoint_scope() {
+    let ram = Mapping::new(BOOT_GDT as usize).unwrap();
+    write_acpi(&ram, 64, true, true);
+    let image = ram.bytes();
+    let find = |sig| makepad_os_core::acpi::find_sdt(ACPI_RSDP, &|base, len| {
+        let start = usize::try_from(base).ok()?;
+        image.get(start..start.checked_add(len)?)
+    }, sig).unwrap();
+    assert_eq!(find(b"APIC").len(), 44 + 8 * 64 + 12 + 10);
+    assert_eq!(&find(b"MCFG")[44..52], &mock_nv::ECAM_PHYS.to_le_bytes());
+    assert_eq!(&find(b"MCFG")[54..56], &[0, 1]);
+    assert_eq!(&find(b"DMAR")[36..], &mock_assignment::dmar_body());
 }
 
 /// What the loader decides before the kernel runs: the A/B slot, and which devices exist.
@@ -392,11 +421,49 @@ fn choose_boot_slot(disk: &mut DiskFile) -> Result<(u8, u32), String> {
     Ok((slot, flags))
 }
 
+fn boot_reservations(flags: u32, segments: &[PhysSpan], store: PhysSpan) -> Result<[PhysSpan; MAX_BOOT_RESERVED], String> {
+    let mut reserved = [PhysSpan::EMPTY; MAX_BOOT_RESERVED];
+    let store_slot = if flags & BOOT_FLAG_KVM == 0 {
+        // Cold UEFI reserves the page tables and stack first, then Store,
+        // Home and the boot assets. The contiguous kernel already has its
+        // own kernel_phys_base..kernel_phys_end reservation in BootInfo.
+        reserved[0] = PhysSpan::new(PT_POOL, PT_POOL_END - PT_POOL);
+        reserved[1] = PhysSpan::new(BSP_STACK, BSP_STACK_SIZE);
+        2
+    } else {
+        reserved.get_mut(..segments.len()).ok_or("too many kernel spans")?.copy_from_slice(segments);
+        segments.len()
+    };
+    if store.len != 0 {
+        *reserved.get_mut(store_slot).ok_or("no boot_reserved entry is left for the store image")? = store;
+    }
+    Ok(reserved)
+}
+
+#[test]
+fn simulated_uefi_keeps_store_and_home_slots_independent_of_kernel_segments() {
+    let segments = [0, 1, 2, 3].map(|i| PhysSpan::new(USABLE_BASE + i * PAGE, PAGE));
+    let store = PhysSpan::new(32 << 20, 16 << 20);
+    for count in [3, 4] {
+        for disk in [PhysSpan::EMPTY, store] {
+            let spans = boot_reservations(BOOT_FLAG_DISABLE_SMT, &segments[..count], disk).unwrap();
+            assert_eq!(spans[0], PhysSpan::new(PT_POOL, PT_POOL_END - PT_POOL));
+            assert_eq!(spans[1], PhysSpan::new(BSP_STACK, BSP_STACK_SIZE));
+            assert_eq!(spans[2], disk);
+            assert!(spans[3..].iter().all(|&s| s == PhysSpan::EMPTY));
+        }
+    }
+    let native = boot_reservations(BOOT_FLAG_KVM, &segments, store).unwrap();
+    assert_eq!(&native[..segments.len()], &segments);
+    assert_eq!(native[segments.len()], store);
+    assert!(boot_reservations(BOOT_FLAG_KVM, &native, store).is_err());
+}
+
 /// Fills guest memory: ACPI, the boot GDT, page tables, the kernel, `BootInfo` and the memory
 /// map. Returns the kernel's entry address.
 fn build_guest(ram: &Mapping, high: Option<(u64, &Mapping)>, kernel: &[u8], initrd: Option<&[u8]>, ram_store: Option<&[u8]>, config: &Config, boot: &BootChoice) -> Result<u64, String> {
     let (mock_nv, mock_r8125) = (config.mock_nv, config.mock_r8125);
-    write_acpi(ram, config.cpus, config.pcie());
+    write_acpi(ram, config.cpus, config.pcie(), config.mock_pci_gpu);
     // Null, 64-bit code (0x08), data (0x10), a 16-byte busy TSS (0x18).
     let gdt: [u64; 5] = [0, 0x00AF_9B00_0000_FFFF, 0x00CF_9300_0000_FFFF, 0x0000_8B00_0000_0067, 0];
     for (i, descriptor) in gdt.iter().enumerate() {
@@ -495,6 +562,13 @@ fn build_guest(ram: &Mapping, high: Option<(u64, &Mapping)>, kernel: &[u8], init
             PhysMemRegion::new(mock_nv::BAR1_PHYS, mock_nv::VRAM_LEN as u64, PhysMemKind::Mmio),
         ]);
     }
+    if config.mock_pci_gpu {
+        regions.extend([
+            PhysMemRegion::new(mock_assignment::BAR0_PHYS, mock_assignment::BAR0_LEN, PhysMemKind::Mmio),
+            PhysMemRegion::new(mock_assignment::VTD_PHYS, PAGE, PhysMemKind::Mmio),
+        ]);
+        regions.sort_unstable_by_key(|r| r.base);
+    }
     for (i, region) in regions.iter().enumerate() {
         unsafe { (ram.ptr.add(MEM_MAP as usize) as *mut PhysMemRegion).add(i).write_unaligned(*region) };
     }
@@ -532,15 +606,8 @@ fn build_guest(ram: &Mapping, high: Option<(u64, &Mapping)>, kernel: &[u8], init
     bi.boot_slot = u32::from(boot.slot);
     bi.virtio_mmio = boot.devices;
     bi.boot_info_phys = BOOT_DATA;
-    // The first kernel sits in usable RAM: listing its spans is what lets the kernel after a
-    // kexec take that RAM back. (The page-table pool and boot stack are inside `BootData`.)
-    let mut reserved = [PhysSpan::EMPTY; MAX_BOOT_RESERVED];
-    reserved[..loaded.segment_span_count].copy_from_slice(&loaded.segment_spans[..loaded.segment_span_count]);
-    if store_len != 0 {
-        let free = reserved.get_mut(loaded.segment_span_count).ok_or("no boot_reserved entry is left for the store image")?;
-        *free = PhysSpan { base: store_phys, len: store_len };
-    }
-    bi.boot_reserved = reserved;
+    bi.boot_reserved = boot_reservations(bi.boot_flags, &loaded.segment_spans[..loaded.segment_span_count],
+        PhysSpan::new(store_phys, store_len))?;
     bi.pstore_phys = PSTORE;
     bi.pstore_len = PSTORE_LEN;
     // The host's clock, as a loader's real-time clock would give it. 0 (a host clock before
@@ -790,6 +857,7 @@ struct Machine {
     input: Mutex<InputDevice>,
     bridge: Bridge,
     mock_nv: Option<MockNv>,
+    mock_pci_gpu: Option<MockAssignment>,
     mock_r8125: Option<MockNic>,
     mock_nvme: Option<MockSsd>,
     mock_xhci: Option<MockUsb>,
@@ -863,7 +931,8 @@ impl Machine {
     fn handle_mmio(&self, run: *mut KvmRun) -> bool {
         let exit = unsafe { (run as *mut u8).add(KVM_RUN_UNION_OFFSET) as *mut KvmRunMmio };
         let mmio = unsafe { exit.read() };
-        let pcie = self.mock_nv.is_some() || self.mock_r8125.is_some() || self.mock_nvme.is_some() || self.mock_xhci.is_some();
+        let pcie = self.mock_nv.is_some() || self.mock_pci_gpu.is_some() || self.mock_r8125.is_some()
+            || self.mock_nvme.is_some() || self.mock_xhci.is_some();
         if pcie {
             let (addr, is_write) = (mmio.phys_addr, mmio.is_write != 0);
             let mut data = mmio.data;
@@ -872,6 +941,7 @@ impl Machine {
             let mut ours = self.mock_r8125.as_ref().is_some_and(|nic| nic.mmio(addr, is_write, &mut data[..len], &mut sent))
                 || self.mock_nvme.as_ref().is_some_and(|ssd| ssd.mmio(addr, is_write, &mut data[..len]))
                 || self.mock_xhci.as_ref().is_some_and(|usb| usb.mmio(addr, is_write, &mut data[..len]))
+                || self.mock_pci_gpu.as_ref().is_some_and(|gpu| gpu.mmio(addr, is_write, &mut data[..len]))
                 || self.mock_nv.as_ref().is_some_and(|nv| nv.mmio(addr, is_write, &mut data[..len]));
             // No function answers elsewhere on the bus: reads give all ones, writes are lost.
             if !ours && self.mock_nv.is_none() && addr.checked_sub(mock_nv::ECAM_PHYS).is_some_and(|off| off < mock_nv::ECAM_LEN) {
@@ -1273,6 +1343,7 @@ pub fn run(config: &Config) -> Result<i32, String> {
         net: Mutex::new(NetDevice::new(NET_GUEST_MAC)),
         input: Mutex::new(InputDevice::new()),
         bridge,
+        mock_pci_gpu: config.mock_pci_gpu.then(|| MockAssignment::new(guest_ram, vm_fd)),
         mock_nv: vram.as_ref().map(|vram| MockNv::new(guest_ram, fb.device_view(None),
             vram.device_view(None), vm_fd, config.display_case)).transpose()?,
         mock_r8125: config.mock_r8125.then(|| MockNic::new(NET_GUEST_MAC, guest_ram, vm_fd, config.mock_r8125_link_ms)),
@@ -1377,6 +1448,11 @@ pub fn run(config: &Config) -> Result<i32, String> {
     // What a mock device saw that a driver must never do fails the run, whatever the kernel
     // said about itself.
     let mut violations = 0u32;
+    if let Some(gpu) = &machine.mock_pci_gpu {
+        let (line, clean) = gpu.report();
+        eprintln!("[makepad-kvm] mock-pci-gpu: {line}");
+        violations += u32::from(!clean);
+    }
     if let Some(nic) = &machine.mock_r8125 {
         let stats = nic.stats();
         eprintln!(

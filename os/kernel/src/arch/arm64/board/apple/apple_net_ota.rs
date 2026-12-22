@@ -12,7 +12,7 @@ use super::super::{
     timer, Arm64,
 };
 use super::apple_hw::{self, DMA_OWNER_DCP, DMA_OWNER_SERROR};
-use super::apple_m0_contract::{PING_CAP_AP_WDT_OK, PING_CAP_REPORTED};
+use super::apple_m0_contract::PING_CAP_HOTLOAD_OK;
 use super::KexecRx;
 use alloc::{sync::Arc, vec::Vec};
 use core::fmt::Write;
@@ -34,7 +34,6 @@ use makepad_os_apple_core::{
     apple_silicon::ApplePlatformInfo,
 };
 
-const PING_CAP_HOTLOAD_OK: u32 = 1 << 3;
 const STALE_PEER_NS: u64 = 3_000_000_000;
 const FINAL_ACK_REPEATS: usize = 3;
 /// The longest `ReadPstore` payload: the name of what to read.
@@ -116,12 +115,7 @@ impl NetOtaContext {
     pub fn new(chip: u16, info: &ApplePlatformInfo, kexec_allowed: bool, bootargs: Option<&str>) -> Self {
         let ota_key = parse_bootargs_ota_key(bootargs);
         let net_kexec_ready = kexec_allowed && ota_key.is_some();
-        let capability = (u32::from(chip) << 16)
-            | PING_CAP_REPORTED
-            | (1 << 2)
-            | 1
-            | if net_kexec_ready { PING_CAP_HOTLOAD_OK } else { 0 }
-            | if super::apple_wdt::ap_wdt_ok() { PING_CAP_AP_WDT_OK } else { 0 };
+        let capability = super::stage2_ping(chip, net_kexec_ready);
         Self {
             chip,
             ram: info.memory,

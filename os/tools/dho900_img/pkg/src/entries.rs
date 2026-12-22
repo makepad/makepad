@@ -7,12 +7,13 @@
 //! standard library is an `MKPBDL01` bundle, the git packs have valid extent headers, the
 //! recovery image starts with an Android boot header (the full loader check is
 //! `dho900-img`'s `bootimg::verify`), the kernel carries the arm64 `Image` magic, and the warm
-//! JIT cache is a compressed v1 table or a raw LL/SC MKPJCP02 archive.
+//! JIT cache is a compressed v1 table or a raw LL/SC MKPJCP02 archive, and the web clients are
+//! an `MKPBDL01` bundle of whole client folders.
 
 use crate::pkg::{names, Compression, VerifiedFile};
 use crate::jit_cache::{ArchiveError, V2Kind, V2Reader, V2_MAGIC};
 use makepad_os_core::{
-    jit_manifest::{overlay_hasher, pool_app_digest, pool_o3_coverage, pristine_pool_source_seal, PackIdentity,
+    jit_manifest::{overlay_hasher, pool_app_digest, pool_o3_coverage, pristine_pool_source_seal, PackIdentity, SourcePacks,
         PoolApp, PoolSealInputs, PoolTarget, ReleaseQualification},
     ota::{pool, Sha256},
     pool_wire::{index::{AppEntry, FunctionEntry, Section}, recipe::AppSeal, Digest32, FileId16, NeverCancel, WireReader},
@@ -182,7 +183,7 @@ impl<B: AsRef<[u8]>> PoolArchive<B> {
         // Only the pack identities and overlay enter pristine_pool_source_seal.
         let inputs = PoolSealInputs {
             app: primary.id(), target: RIGOL_TARGET, profile: "release", cpu_features: 0,
-            base: pack_identity(base)?, commercial: commercial.map(pack_identity).transpose()?,
+            packs: SourcePacks { base: pack_identity(base)?, commercial: commercial.map(pack_identity).transpose()?, apps: None },
             overlay_diff_sha256: overlay_hasher().finalize(), std_digest: &std_digest, binary,
             cfgs: &[], codegen_id: [0; 16], front_id: [0; 16], codegen_opts_hash: 0, host_abi: [0; 32],
         };
@@ -334,6 +335,30 @@ pub fn verified_pool(v: &VerifiedFile, strict: bool) -> Result<Option<PoolArchiv
     Ok(Some(pool))
 }
 
+/// The store keys of a web client bundle and their values: `<app>/<file>` in it is
+/// `/cache/wasm/<app>/<file>`, where the app looks for its client. Every app has the
+/// `.meta.json` that makes its folder a client, and it comes after the files it names.
+pub fn web_client_files(bytes: &[u8]) -> Result<Vec<(String, &[u8])>, String> {
+    let bundle = Bundle::parse(bytes).map_err(|e| format!("not an MKPBDL01 bundle ({e:?})"))?;
+    let plain = |s: &str| !s.is_empty() && !s.starts_with('.') && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
+    let mut files = Vec::with_capacity(bundle.len());
+    for i in 0..bundle.len() {
+        let path = String::from_utf8_lossy(bundle.path(i));
+        match path.split_once('/') {
+            Some((app, file)) if plain(app) && plain(file) => files.push((format!("/cache/wasm/{path}"), bundle.data(i))),
+            _ => return Err(format!("{path:?} is not <app>/<file>")),
+        }
+    }
+    let is_meta = |key: &str| key.ends_with(".meta.json");
+    let app = |key: &str| key.rsplit_once('/').map(|(dir, _)| dir.to_owned());
+    if let Some((key, _)) = files.iter().find(|(key, _)| !files.iter().any(|(meta, _)| is_meta(meta) && app(meta) == app(key))) {
+        return Err(format!("{key} has no .meta.json beside it"));
+    }
+    if files.is_empty() { return Err("it holds no web client".into()); }
+    files.sort_by_key(|(key, _)| is_meta(key));
+    Ok(files)
+}
+
 /// What can be checked offline about one entry's content. Unknown names pass.
 pub fn check_entry(name: &str, bytes: &[u8]) -> Result<(), String> {
     let result = match name {
@@ -347,6 +372,7 @@ pub fn check_entry(name: &str, bytes: &[u8]) -> Result<(), String> {
             }
         }),
         names::STD_BUNDLE => Bundle::parse(bytes).map(|_| ()).map_err(|e| format!("not an MKPBDL01 bundle ({e:?})")),
+        names::WEB_CLIENTS => web_client_files(bytes).map(drop),
         names::GIT_PACK | names::COMMERCIAL_PACK => GitPackExtentHeader::decode(bytes, bytes.len() as u64)
             .map(|_| ())
             .map_err(|e| format!("not a MakepadOS git pack ({e:?})")),

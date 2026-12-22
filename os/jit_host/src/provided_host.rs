@@ -12,8 +12,8 @@ use std::collections::HashMap;
 use std::sync::Once;
 
 // The provided crates: nothing here calls into most of them, but they must be in the link for
-// their `#[relax_api]` entries (rustc keeps a linked crate's #[used] statics; an unnamed
-// dependency is not linked at all).
+// their `#[relax_api]` entries (an unnamed dependency is not linked at all, and the release build
+// leaves out the #[used] entries of a linked crate no live code reaches: `link_tables`).
 extern crate makepad_cpu_budget;
 extern crate makepad_hal;
 extern crate makepad_live_id;
@@ -23,10 +23,15 @@ extern crate makepad_script_compute;
 extern crate makepad_script_std;
 extern crate makepad_shader;
 
-// One ordered list for registration and the target ELF.
+// One ordered list for registration and the target ELF. Each crate names one of its own
+// non-generic, non-inline fns: registration reaches them all, which keeps every crate's
+// `#[relax_api]` entries in the image.
 macro_rules! provided_crates {
-    ($($name:literal => $package:literal),+ $(,)?) => {
+    ($($name:literal => $package:literal, $anchor:path),+ $(,)?) => {
         const CRATES: [&str; 8] = [$($name),+];
+        fn link_tables() {
+            std::hint::black_box([$($anchor as *const ()),+]);
+        }
         pub static PROVIDED: [MkpProvidedCrateMeta; CRATES.len()] = [
             $(MkpProvidedCrateMeta {
                 name: $name,
@@ -41,14 +46,14 @@ macro_rules! provided_crates {
 }
 
 provided_crates! {
-    "makepad_live_id" => "makepad-live-id",
-    "makepad_script" => "makepad-script",
-    "makepad_script_std" => "makepad-script-std",
-    "makepad_script_census" => "makepad-script-census",
-    "makepad_script_compute" => "makepad-script-compute",
-    "makepad_shader" => "makepad-shader",
-    "makepad_cpu_budget" => "makepad-cpu-budget",
-    "makepad_hal" => "makepad-hal",
+    "makepad_live_id" => "makepad-live-id", makepad_live_id::LiveId::lut_name_len,
+    "makepad_script" => "makepad-script", makepad_script::end_run,
+    "makepad_script_std" => "makepad-script-std", makepad_script_std::pump,
+    "makepad_script_census" => "makepad-script-census", makepad_script_census::end_run,
+    "makepad_script_compute" => "makepad-script-compute", makepad_script_compute::end_run,
+    "makepad_shader" => "makepad-shader", makepad_shader::return_facts,
+    "makepad_cpu_budget" => "makepad-cpu-budget", makepad_cpu_budget::cores,
+    "makepad_hal" => "makepad-hal", makepad_hal::end_run,
 }
 
 #[path = "../../../tools/run/src/script_answers.rs"]
@@ -72,21 +77,32 @@ pub fn register_native_macros() {
 
 static REGISTERED: Once = Once::new();
 
+/// Optional loader notification, like relax_frame_done. It is looked up
+/// dynamically and adds no required import to a sealed program.
+#[cfg(not(test))]
+pub fn register_early_prelink(ready: std::sync::Arc<std::sync::atomic::AtomicBool>) {
+    use std::sync::{Arc, OnceLock, atomic::{AtomicBool, Ordering}};
+    static READY: OnceLock<Arc<AtomicBool>> = OnceLock::new();
+    extern "C" fn ready_now() -> u32 {
+        u32::from(READY.get().is_none_or(|flag| flag.load(Ordering::Acquire)))
+    }
+    if READY.set(ready).is_err()
+        || !makepad_os_std_shim::register_host_symbol("relax_early_prelink_ready", ready_now as *const () as usize) {
+        println!("[jit-boot] early prelink notification unavailable");
+    }
+}
+
 /// Registers the provided crates' `#[relax_api]` tables with Relax, makepad-platform's build
 /// script answer and the compute crate's kernel store, once, before any program loads.
 ///
-/// Panics when the image's `relax_api` table holds no more than one entry: the linker dropped it
-/// (a GC regression of linker/jit_*.ld or build.rs), and every provided crate would silently
-/// compile from source instead.
+/// Panics when the image's `relax_api` table holds no entry of a provided crate: the build dropped
+/// that crate's table (a GC regression of linker/jit_*.ld or build.rs, or a crate `link_tables`
+/// no longer reaches), and the crate would silently compile from source instead.
 pub fn register_provided_host_crates() {
     register_native_macros();
     REGISTERED.call_once(|| {
+        link_tables();
         let entries = relax_api::entries();
-        assert!(
-            entries.len() > 1,
-            "makepad-jit's relax_api table holds {} entries: the linker dropped the provided crates' tables",
-            entries.len()
-        );
         let _kept = relax_compiler::zone_alloc::kept();
         let mut options = HashMap::new();
         let mut buckets = CRATES.map(|_| Vec::new());
@@ -98,6 +114,9 @@ pub fn register_provided_host_crates() {
             if let Some(i) = e.module.split("::").next().and_then(|k| CRATES.iter().position(|&c| c == k)) {
                 buckets[i].push(e);
             }
+        }
+        for (name, rows) in CRATES.iter().zip(&buckets) {
+            assert!(!rows.is_empty(), "makepad-jit's relax_api table holds no entry of {name}: the build dropped its table");
         }
         relax_compiler::provided::register_option_layouts(options);
         for (meta, entries) in PROVIDED.iter().zip(buckets) {

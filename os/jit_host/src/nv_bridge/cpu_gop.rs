@@ -26,6 +26,8 @@ pub(crate) fn boot_cpu_gop(pal: &'static KernelPalTable) -> Result<(), String> {
     let vram_size = cfg.vram_heap_bytes * 2;
     let cpu = Box::new(SimNvTransport::new(MockConfig { vram_size, ..MockConfig::default() }));
     let tx = PalNvTransport {
+        #[cfg(feature = "gpu-pci")]
+        host: None,
         pal,
         desc: cpu.pci_desc(),
         cpu: Some(cpu),

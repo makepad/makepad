@@ -9,7 +9,7 @@ use crate::guest_mem::RamLayout;
 use crate::virtio_mmio::DeviceSlot;
 use makepad_os_core::abi::crc32_ieee;
 use makepad_os_core::hv::{
-    IrqInject, VcpuDtable, VcpuRegs, VcpuRunState, VcpuSegment, VcpuSregs, VcpuXstate,
+    IrqInject, VcpuDtable, VcpuRegs, VcpuRegsArm64, VcpuRunState, VcpuSegment, VcpuSregs, VcpuXstate,
     HV_ABI_VERSION, HV_MAX_VCPUS_PER_VM, IRQ_KIND_EXCEPTION, IRQ_KIND_INTR, IRQ_KIND_NMI,
 };
 use std::collections::VecDeque;
@@ -30,6 +30,15 @@ pub struct MachineState {
     pub bytes: Vec<u8>,
     pub layout: RamLayout,
     pub vcpus: u32,
+}
+
+/// An EL2 template uses contiguous RAM and the host boot's virtual-counter epoch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArmMachineState {
+    pub bytes: Vec<u8>,
+    pub ram_bytes: u64,
+    pub vcpus: u32,
+    pub counter_hz: u64,
 }
 
 /// Load into a freshly constructed target so its host resources stay local. Discard
@@ -194,6 +203,12 @@ pub(crate) use state_fields;
 
 state_fields!(RamLayout { low_end, high_len });
 state_fields!(VcpuRegs { rax, rbx, rcx, rdx, rsi, rdi, rsp, rbp, r8, r9, r10, r11, r12, r13, r14, r15, rip, rflags });
+state_fields!(VcpuRegsArm64 {
+    x, sp_el0, pc, pstate, sp_el1, elr_el1, spsr_el1, sctlr_el1, ttbr0_el1, ttbr1_el1,
+    tcr_el1, mair_el1, amair_el1, vbar_el1, contextidr_el1, cpacr_el1, esr_el1, far_el1,
+    afsr0_el1, afsr1_el1, par_el1, tpidr_el0, tpidrro_el0, tpidr_el1, cntkctl_el1,
+    cntv_ctl_el0, cntv_cval_el0, csselr_el1, mdscr_el1, mpidr_el1, fpcr, fpsr, q,
+});
 state_fields!(VcpuSegment { base, limit, selector, attrib });
 state_fields!(VcpuDtable { base, limit, _pad });
 state_fields!(VcpuSregs {
@@ -234,7 +249,8 @@ impl SaveState for VcpuXstate {
 }
 
 const MAGIC: &[u8; 8] = b"MKOSVMM\0";
-const VERSION: u32 = 2;
+const ARM_MAGIC: &[u8; 8] = b"MKOSARM\0";
+const VERSION: u32 = 3;
 const LENGTH_OFFSET: usize = MAGIC.len() + size_of::<u32>();
 const CHECKSUM_OFFSET: usize = LENGTH_OFFSET + size_of::<u64>();
 const BODY_OFFSET: usize = CHECKSUM_OFFSET + size_of::<u32>();
@@ -250,15 +266,43 @@ pub(crate) struct Header {
 
 state_fields!(Header { backend, vcpus, layout, slots, now_ns });
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ArmHeader {
+    pub vcpus: u32,
+    pub ram_bytes: u64,
+    pub slots: u32,
+    pub counter_hz: u64,
+    pub now_ns: u64,
+    /// The guest's [`Version`](crate::arm64::gic::Version) of the GIC.
+    pub gic: u32,
+}
+
+state_fields!(ArmHeader { vcpus, ram_bytes, slots, counter_hz, now_ns, gic });
+
+fn begin(magic: &[u8; 8], header: &impl SaveState) -> Result<Vec<u8>, SnapError> {
+    let mut out = magic.to_vec();
+    VERSION.save(&mut out)?;
+    0u64.save(&mut out)?; // length and checksum, once they are known
+    0u32.save(&mut out)?;
+    HV_ABI_VERSION.save(&mut out)?;
+    header.save(&mut out)?;
+    Ok(out)
+}
+
+impl ArmHeader {
+    pub fn begin(&self) -> Result<Vec<u8>, SnapError> {
+        begin(ARM_MAGIC, self)
+    }
+
+    pub fn finish(self, mut bytes: Vec<u8>) -> Result<ArmMachineState, SnapError> {
+        seal(&mut bytes)?;
+        Ok(ArmMachineState { bytes, ram_bytes: self.ram_bytes, vcpus: self.vcpus, counter_hz: self.counter_hz })
+    }
+}
+
 impl Header {
     pub fn begin(&self) -> Result<Vec<u8>, SnapError> {
-        let mut out = MAGIC.to_vec();
-        VERSION.save(&mut out)?;
-        0u64.save(&mut out)?; // length and checksum, once they are known
-        0u32.save(&mut out)?;
-        HV_ABI_VERSION.save(&mut out)?;
-        self.save(&mut out)?;
-        Ok(out)
+        begin(MAGIC, self)
     }
 
     pub fn finish(self, mut bytes: Vec<u8>) -> Result<MachineState, SnapError> {
@@ -276,20 +320,20 @@ pub(crate) fn seal(bytes: &mut [u8]) -> Result<(), SnapError> {
     Ok(())
 }
 
-impl MachineState {
-    pub(crate) fn reader(&self) -> Result<(Header, StateReader<'_>), SnapError> {
-        let mut r = StateReader::new(&self.bytes);
-        if r.take(MAGIC.len())? != MAGIC {
+impl<'a> StateReader<'a> {
+    fn snapshot(bytes: &'a [u8], magic: &[u8; 8]) -> Result<Self, SnapError> {
+        let mut r = Self::new(bytes);
+        if r.take(magic.len())? != magic {
             return Err(SnapError::Invalid);
         }
         if r.read::<u32>()? != VERSION {
             return Err(SnapError::Version);
         }
         let total = r.read::<u64>()?;
-        if total > self.bytes.len() as u64 {
+        if total > bytes.len() as u64 {
             return Err(SnapError::Truncated);
         }
-        if total != self.bytes.len() as u64 {
+        if total != bytes.len() as u64 {
             return Err(SnapError::Invalid);
         }
         if r.read::<u32>()? != crc32_ieee(r.rest) {
@@ -298,6 +342,26 @@ impl MachineState {
         if r.read::<u32>()? != HV_ABI_VERSION {
             return Err(SnapError::Version);
         }
+        Ok(r)
+    }
+}
+
+impl ArmMachineState {
+    pub(crate) fn reader(&self) -> Result<(ArmHeader, StateReader<'_>), SnapError> {
+        let mut r = StateReader::snapshot(&self.bytes, ARM_MAGIC)?;
+        let h: ArmHeader = r.read()?;
+        if h.vcpus != self.vcpus || !(1..=HV_MAX_VCPUS_PER_VM).contains(&(h.vcpus as usize))
+            || h.counter_hz == 0 || h.counter_hz != self.counter_hz
+            || h.ram_bytes != self.ram_bytes || RamLayout::for_ram_bytes(h.ram_bytes).total() != h.ram_bytes {
+            return Err(SnapError::Layout);
+        }
+        Ok((h, r))
+    }
+}
+
+impl MachineState {
+    pub(crate) fn reader(&self) -> Result<(Header, StateReader<'_>), SnapError> {
+        let mut r = StateReader::snapshot(&self.bytes, MAGIC)?;
         let mut header = Header { backend: 0, vcpus: 0, layout: self.layout, slots: 0, now_ns: 0 };
         header.load(&mut r)?;
         if header.slots & (1 << DeviceSlot::Net as u32) != 0 {

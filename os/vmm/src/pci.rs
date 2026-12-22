@@ -6,7 +6,11 @@
 //! [`Msix`] the interrupt table all three use. No function has an INTx pin.
 
 use crate::e1000e::E1000e;
-use crate::guest_mem::{ECAM_SIZE, VIRTIO_MMIO_BASE};
+use crate::guest_mem::ECAM_SIZE;
+use makepad_os_core::pci::assignment;
+mod assigned;
+pub use assigned::AssignedDevice;
+use assigned::AssignedGpu;
 use crate::irqchip::ApicMessage;
 use crate::nvme::NvmeController;
 use crate::snapshot::{state_fields, SaveState, SnapError, StateReader};
@@ -25,7 +29,8 @@ pub(crate) const BUS_MASTER: u16 = 1 << 2;
 pub(crate) const MSIX_ENABLE: u16 = 1 << 15;
 pub(crate) const FUNCTION_MASK: u16 = 1 << 14;
 /// Below the VirtIO slots: where BARs of 32 bits go.
-pub const PCI_WINDOW: std::ops::Range<u64> = 0xC000_0000..VIRTIO_MMIO_BASE;
+pub const PCI_WINDOW: std::ops::Range<u64> = assignment::LOW_WINDOW;
+const _: () = assert!(PCI_WINDOW.end == crate::guest_mem::VIRTIO_MMIO_BASE);
 /// The register BARs as the machine assigns them, in the hole above the GPU's. Firmware may
 /// move them anywhere.
 pub const NVME_BAR: u32 = 0xC010_0000;
@@ -322,6 +327,7 @@ pub struct PciHost {
     address: u32,
     command: u16,
     pub gpu: Option<Box<VirtioGpuPci>>,
+    assigned: Option<Box<AssignedGpu>>,
     pub nvme: Option<Box<NvmeController>>,
     pub nic: Option<Box<E1000e>>,
 }
@@ -330,7 +336,7 @@ pub struct PciHost {
 // one VM. Never save a partial function or clone a host GPU handle.
 impl SaveState for PciHost {
     fn save(&self, out: &mut Vec<u8>) -> Result<(), SnapError> {
-        if self.gpu.is_some() {
+        if self.gpu.is_some() || self.assigned.is_some() {
             return Err(SnapError::Busy);
         }
         self.address.save(out)?;
@@ -345,7 +351,7 @@ impl SaveState for PciHost {
     }
 
     fn load(&mut self, r: &mut StateReader<'_>) -> Result<(), SnapError> {
-        if self.gpu.is_some() {
+        if self.gpu.is_some() || self.assigned.is_some() {
             return Err(SnapError::Busy);
         }
         self.address.load(r)?;
@@ -366,6 +372,28 @@ impl PciHost {
         Self::default()
     }
 
+    pub(crate) fn assign(&mut self, device: Box<dyn AssignedDevice>, high: std::ops::Range<u64>)
+        -> Result<Option<std::ops::Range<u64>>, crate::VmmError> {
+        if self.assigned.is_some() || self.gpu.is_some() || self.nvme.is_some() || self.nic.is_some() {
+            return Err(crate::VmmError::Config("assigned endpoint needs a private PCI root"));
+        }
+        let gpu = AssignedGpu::new(device, high)?;
+        let window = gpu.window();
+        self.assigned = Some(Box::new(gpu));
+        Ok(window)
+    }
+
+    pub(crate) fn has_assignment(&self) -> bool { self.assigned.is_some() }
+
+    pub(crate) fn assignment_faulted(&self) -> bool {
+        self.assigned.as_ref().is_some_and(|gpu| gpu.faulted())
+    }
+
+    /// Hand off the physical owner so reset and IRQ joins run outside the bus lock.
+    pub(crate) fn take_assignment(&mut self) -> Option<Box<dyn AssignedDevice>> {
+        self.assigned.take().map(|gpu| gpu.device)
+    }
+
     pub fn handles_port(port: u16) -> bool {
         // The address register takes a dword at CF8. CF9 is the ACPI reset port.
         port == PCI_CONFIG_ADDRESS || (PCI_CONFIG_DATA..PCI_CONFIG_DATA + 4).contains(&port)
@@ -375,7 +403,10 @@ impl PciHost {
     fn config_dword(&self, bus: u32, device: u32, function: u32, reg: u32) -> u32 {
         match (bus, device, function) {
             (0, 0, 0) => {}
-            (0, 1, 0) => return self.gpu.as_ref().map_or(u32::MAX, |gpu| gpu.config_dword(reg)),
+            (0, 1, 0) => return self.assigned.as_ref().map_or_else(
+                || self.gpu.as_ref().map_or(u32::MAX, |gpu| gpu.config_dword(reg)),
+                |device| device.config_dword(reg),
+            ),
             (0, 2, 0) => return self.nvme.as_ref().map_or(u32::MAX, |nvme| nvme.config_dword(reg)),
             (0, 3, 0) => return self.nic.as_ref().map_or(u32::MAX, |nic| nic.config_dword(reg)),
             _ => return u32::MAX,
@@ -393,7 +424,9 @@ impl PciHost {
     fn config_write(&mut self, bus: u32, device: u32, function: u32, reg: u32, size: u8, value: u32) {
         match (bus, device, function) {
             (0, 0, 0) if reg == 0x04 && size >= 2 => self.command = value as u16 & COMMAND_MASK,
-            (0, 1, 0) => if let Some(gpu) = &mut self.gpu {
+            (0, 1, 0) => if let Some(device) = &mut self.assigned {
+                device.config_write(reg, size, value);
+            } else if let Some(gpu) = &mut self.gpu {
                 gpu.config_write(reg, size, value);
             },
             (0, 2, 0) => if let Some(nvme) = &mut self.nvme {
@@ -414,6 +447,7 @@ impl PciHost {
         if let Some(value) = self.nic.as_mut().and_then(|nic| nic.mmio_read(gpa, size)) {
             return value;
         }
+        if let Some(device) = &self.assigned { return device.read(gpa, size); }
         self.gpu.as_ref().map_or(u64::MAX, |gpu| gpu.mmio_read(gpa, size))
     }
 
@@ -422,7 +456,9 @@ impl PciHost {
             || self.nic.as_mut().is_some_and(|nic| nic.mmio_write(gpa, size, value)) {
             return;
         }
-        if let Some(gpu) = &mut self.gpu {
+        if let Some(device) = &mut self.assigned {
+            device.write(gpa, size, value);
+        } else if let Some(gpu) = &mut self.gpu {
             gpu.mmio_write(gpa, size, value);
         }
     }
@@ -457,6 +493,9 @@ impl PciHost {
     /// The interrupts the functions raised since the last call.
     pub fn take_msix(&mut self) -> Vec<ApicMessage> {
         let mut messages = Vec::new();
+        if let Some(device) = &mut self.assigned {
+            device.take_msix(&mut messages);
+        }
         if let Some(gpu) = &mut self.gpu {
             messages.extend(gpu.take_msix().into_iter().flatten());
         }

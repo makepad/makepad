@@ -20,13 +20,10 @@ pub type AgxWorld = Box<dyn Fn(&mut dyn FnMut(&mut World)) + Send>;
 
 pub(super) struct Shared<M, R, T, S> {
     core: Mutex<Core<M, R, T, S>>,
-    /// Written under the world lock, by the pump and by the publication of a presented frame.
-    next_display_tick: AtomicU64,
+    beat: Beat,
     /// The scanout size the windows were last told, width in the high half. Written under
     /// the world lock with the geometry events, so the pump's input follows them.
     display: AtomicU64,
-    /// The display's VSync clock, which the display ticks lock to.
-    vsync: Option<VsyncClock>,
     /// Set by a board whose GPU interrupt unparks the worker.
     completion_irq: AtomicBool,
 }
@@ -34,13 +31,77 @@ pub(super) struct Shared<M, R, T, S> {
 /// A worker woken by the GPU interrupt still turns this often, in case a wake is lost.
 const IRQ_SAFETY_NS: u64 = 50_000_000;
 
+/// A display VSync count that stands still this long while frames reach it is reported.
+const VSYNC_STALL_NS: u64 = 3_000_000_000;
+
 /// The display tick after `now`: on the VSync grid when the display reports one.
 fn next_tick(vsync: Option<&VsyncClock>, now: u64) -> u64 {
     let period = display_period_ns().max(1);
     match vsync.and_then(|clock| clock()) {
-        Some((_, latch)) if latch != 0 && latch <= now => latch + (now - latch).div_ceil(period).max(1) * period,
+        Some((_, latch)) if latch != 0 && latch <= now => latch + ((now - latch) / period + 1) * period,
         Some((_, latch)) if latch > now => latch,
         _ => now.saturating_add(period),
+    }
+}
+
+/// The direct display's beat: the `FrameReady` ticks, on the display's VSync grid when it
+/// reports one, and a watch on that VSync count. Written under the world lock.
+pub(super) struct Beat {
+    /// The next tick, 0 before the first. Set by the pump and by presented frames.
+    tick: AtomicU64,
+    /// The display's VSync clock, which the ticks lock to.
+    vsync: Option<VsyncClock>,
+    /// The VSync count last seen, and when it last moved (0: not yet seen).
+    vsync_count: AtomicU64,
+    vsync_moved_ns: AtomicU64,
+    /// The count's stall was reported and it has not moved since.
+    vsync_stalled: AtomicBool,
+}
+
+/// What [`Beat::watch_vsync`] has to report.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VsyncNews {
+    /// The count stood still this long while frames reached the display.
+    Stalled { count: u64, for_ns: u64 },
+    /// It moves again after a reported stall.
+    Moving { count: u64, after_ns: u64 },
+}
+
+impl Beat {
+    fn new(vsync: Option<VsyncClock>) -> Self {
+        Self { tick: AtomicU64::new(0), vsync, vsync_count: AtomicU64::new(0), vsync_moved_ns: AtomicU64::new(0),
+            vsync_stalled: AtomicBool::new(false) }
+    }
+
+    /// The display tick after `now`.
+    fn after(&self, now: u64) -> u64 {
+        next_tick(self.vsync.as_ref(), now)
+    }
+
+    /// A window's frame reached the display at `now`: the tick its `FrameReady` announces.
+    /// A `paced` window, the one the pump beats, hears it only once the current tick is due,
+    /// so a GPU that retires frames early cannot drive it faster than the display.
+    fn presented(&self, now: u64, paced: bool) -> Option<u64> {
+        if paced && self.tick.load(Ordering::Acquire) > now { return None; }
+        let next = self.after(now);
+        self.tick.store(next, Ordering::Release);
+        Some(next)
+    }
+
+    /// Weighs the display's VSync count as a frame reaches it at `now`: a count that stood
+    /// still for [`VSYNC_STALL_NS`] is news once, and so is its moving again.
+    fn watch_vsync(&self, now: u64) -> Option<VsyncNews> {
+        let (count, _) = self.vsync.as_ref().and_then(|clock| clock())?;
+        let moved = self.vsync_moved_ns.load(Ordering::Relaxed);
+        if moved == 0 || count != self.vsync_count.load(Ordering::Relaxed) {
+            self.vsync_count.store(count, Ordering::Relaxed);
+            self.vsync_moved_ns.store(now.max(1), Ordering::Relaxed);
+            let stalled = self.vsync_stalled.swap(false, Ordering::Relaxed);
+            return stalled.then(|| VsyncNews::Moving { count, after_ns: now.saturating_sub(moved) });
+        }
+        let still = now.saturating_sub(moved);
+        (still >= VSYNC_STALL_NS && !self.vsync_stalled.swap(true, Ordering::Relaxed))
+            .then_some(VsyncNews::Stalled { count, for_ns: still })
     }
 }
 
@@ -104,9 +165,9 @@ impl<M: AgxMmio, R: UatMemory, T: GfxRtkitTransport, S: AgxScanoutTarget> AgxBac
             y: f64::from(display.1) * 0.5,
             ..Default::default()
         };
-        let vsync = core.scanout.vsync_clock();
-        let shared = Arc::new(Shared { core: Mutex::new(core), next_display_tick: AtomicU64::new(0),
-            display: AtomicU64::new(pack_display(display)), vsync, completion_irq: AtomicBool::new(false) });
+        let beat = Beat::new(core.scanout.vsync_clock());
+        let shared = Arc::new(Shared { core: Mutex::new(core), beat,
+            display: AtomicU64::new(pack_display(display)), completion_irq: AtomicBool::new(false) });
         Ok(Self { shared, worker: None, input: Box::new(NoAgxInput), pointer, active_session: None,
             input_window: None })
     }
@@ -168,7 +229,7 @@ impl<M: AgxMmio, R: UatMemory, T: GfxRtkitTransport, S: AgxScanoutTarget> AgxBac
                 let mut core = self.shared.core();
                 (std::mem::take(&mut core.done), core.take_os_geom())
             };
-            publish(done, world, &self.shared.next_display_tick, self.shared.vsync.as_ref());
+            publish(done, world, &self.shared.beat, self.input_window.and(self.active_session));
             flush_os_geom(geom, world, &self.shared.display);
             out.deliver();
             if !more { break; }
@@ -372,7 +433,8 @@ fn flush_os_geom(geom: Option<OsGeom>, world: &mut World, shown: &AtomicU64) -> 
 }
 
 /// Applies finished work to the world; returns who has news (session, a window frame's).
-fn publish(done: Vec<Done>, world: &mut World, next_display_tick: &AtomicU64, vsync: Option<&VsyncClock>) -> Vec<(u32, bool)> {
+/// `paced` is the session the pump beats on the display ticks.
+fn publish(done: Vec<Done>, world: &mut World, beat: &Beat, paced: Option<u32>) -> Vec<(u32, bool)> {
     let mut news = Vec::new();
     for item in done {
         match item {
@@ -380,9 +442,17 @@ fn publish(done: Vec<Done>, world: &mut World, next_display_tick: &AtomicU64, vs
                 let now = world.now();
                 if let Some(window_gpu_ns) = presented {
                     world.window_presented(sid, target, frame, window_gpu_ns, now);
-                    let next = next_tick(vsync, now);
-                    next_display_tick.store(next, Ordering::Release);
-                    emit_frame_ready(world, sid, now, next);
+                    match beat.watch_vsync(now) {
+                        Some(VsyncNews::Stalled { count, for_ns }) => eprintln!(
+                            "[agx] display VSync count {count} stood still for {} ms while frames reached it: the display shows none of them",
+                            for_ns / 1_000_000),
+                        Some(VsyncNews::Moving { count, after_ns }) => eprintln!(
+                            "[agx] display VSync moves again at {count} after {} ms", after_ns / 1_000_000),
+                        None => {}
+                    }
+                    if let Some(next) = beat.presented(now, paced == Some(sid)) {
+                        emit_frame_ready(world, sid, now, next);
+                    }
                 }
                 world.frame_done(sid, target, kind, frame, gpu_ns, now, [0.;2]);
                 news.push((sid, presented.is_some()));
@@ -396,6 +466,12 @@ fn publish(done: Vec<Done>, world: &mut World, next_display_tick: &AtomicU64, vs
             Done::Readback { sid, req, status, rect, pixels } => {
                 if let Some(s) = world.session_mut(sid) {
                     s.events.readback(req, status, rect, pixels.map(|p| makepad_hal::lease::Lease::from_vec(p, 0)));
+                    news.push((sid, false));
+                }
+            }
+            Done::Clipboard { sid, req, content } => {
+                if let Some(s) = world.session_mut(sid) {
+                    s.events.clipboard(req, true, &content);
                     news.push((sid, false));
                 }
             }
@@ -421,11 +497,12 @@ fn run<M: AgxMmio, R: UatMemory, T: GfxRtkitTransport, S: AgxScanoutTarget>(
             let mut news = Vec::new();
             world(&mut |world| {
                 // Taken under the world lock: a session closed meanwhile has no entry left.
-                let (done, geom) = {
+                let (done, geom, paced) = {
                     let mut core = shared.core();
-                    (std::mem::take(&mut core.done), core.take_os_geom())
+                    let paced = core.direct_window(core.active_session).and(core.active_session);
+                    (std::mem::take(&mut core.done), core.take_os_geom(), paced)
                 };
-                news = publish(done, world, &shared.next_display_tick, shared.vsync.as_ref());
+                news = publish(done, world, &shared.beat, paced);
                 news.extend(flush_os_geom(geom, world, &shared.display).into_iter().map(|sid| (sid, false)));
             });
             for (sid, window) in news { notify(sid, window); }
@@ -440,7 +517,7 @@ fn run<M: AgxMmio, R: UatMemory, T: GfxRtkitTransport, S: AgxScanoutTarget>(
                 BUSY_POLL_NS
             } else if busy {
                 let now = clock_ns();
-                next_tick(shared.vsync.as_ref(), now).saturating_sub(now).clamp(BUSY_POLL_NS, IRQ_SAFETY_NS)
+                shared.beat.after(now).saturating_sub(now).clamp(BUSY_POLL_NS, IRQ_SAFETY_NS)
             } else {
                 display_period_ns()
             };
@@ -542,15 +619,15 @@ impl<M: AgxMmio + Send, R: UatMemory + Send, T: GfxRtkitTransport + Send, S: Agx
         self.turn_here(world);
         let now = world.now();
         if self.active_session != Some(sid) { return; }
-        let tick = &self.shared.next_display_tick;
-        let due = tick.load(Ordering::Acquire);
+        let beat = &self.shared.beat;
+        let due = beat.tick.load(Ordering::Acquire);
         // The event loop limits in-flight frames. Its input, animations and
         // timers must keep getting beats even while a GPU pass is outstanding.
         if due == 0 {
-            tick.store(next_tick(self.shared.vsync.as_ref(), now), Ordering::Release);
+            beat.tick.store(beat.after(now), Ordering::Release);
         } else if now >= due {
-            let next = next_tick(self.shared.vsync.as_ref(), now);
-            tick.store(next, Ordering::Release);
+            let next = beat.after(now);
+            beat.tick.store(next, Ordering::Release);
             emit_frame_ready(world, sid, now, next);
         }
     }
@@ -561,7 +638,7 @@ impl<M: AgxMmio + Send, R: UatMemory + Send, T: GfxRtkitTransport + Send, S: Agx
         // With a worker the pump sleeps until there is news for it.
         let busy_due = (self.worker.is_none() && self.shared.core().busy())
             .then(|| world.now().saturating_add(BUSY_POLL_NS));
-        let tick = self.shared.next_display_tick.load(Ordering::Acquire);
+        let tick = self.shared.beat.tick.load(Ordering::Acquire);
         let display_due = (direct && tick > 0).then_some(tick);
         [timer_due, input_due, busy_due, display_due].into_iter().flatten().min()
     }
@@ -665,8 +742,8 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn guest_device(peer: &Peer) -> Arc<Shared<Peer,Peer,Peer,impl AgxScanoutTarget>> {
-        Arc::new(Shared { core: Mutex::new(core(peer, [])), next_display_tick: AtomicU64::new(0),
-            display: AtomicU64::new(0), vsync: None, completion_irq: AtomicBool::new(false) })
+        Arc::new(Shared { core: Mutex::new(core(peer, [])), beat: Beat::new(None),
+            display: AtomicU64::new(0), completion_irq: AtomicBool::new(false) })
     }
 
     fn mode(text: &str) -> DisplayCommand {
@@ -687,6 +764,38 @@ pub(crate) mod tests {
 
     fn refusal(answer: &(u32, u64, Option<String>)) -> &str {
         answer.2.as_deref().expect("a refusal")
+    }
+
+    #[test]
+    fn a_paced_window_hears_one_beat_per_display_tick_and_a_still_vsync_is_reported() {
+        let _clock = CLOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let period = display_period_ns();
+        let count = Arc::new(AtomicU64::new(1));
+        let seen = count.clone();
+        let beat = Beat::new(Some(Arc::new(move || Some((seen.load(Ordering::Relaxed), 1_000)))));
+
+        // Frames the GPU retires before the next tick wait for it: the pump's beat brings it.
+        let first = beat.presented(2_000, true).expect("the first frame beats at once");
+        assert_eq!(first, 1_000 + period);
+        for now in [2_001, first / 2, first - 1] {
+            assert_eq!(beat.presented(now, true), None, "a frame retired at {now}, before the tick");
+        }
+        assert_eq!(beat.presented(first, true), Some(first + period), "on the grid, the next tick is still ahead");
+        assert_eq!(beat.presented(first + 1, false), Some(first + period), "a window the pump does not beat hears every frame");
+
+        // A VSync count that stands still while frames reach the display is news once, and
+        // so is its moving again. The beat keeps the old grid meanwhile.
+        let t0 = 10_000;
+        assert_eq!(beat.watch_vsync(t0), None);
+        assert_eq!(beat.watch_vsync(t0 + VSYNC_STALL_NS - 1), None);
+        assert_eq!(beat.watch_vsync(t0 + VSYNC_STALL_NS), Some(VsyncNews::Stalled { count: 1, for_ns: VSYNC_STALL_NS }));
+        assert_eq!(beat.watch_vsync(t0 + 4 * VSYNC_STALL_NS), None);
+        let late = t0 + 4 * VSYNC_STALL_NS;
+        assert_eq!(beat.after(late), 1_000 + ((late - 1_000) / period + 1) * period);
+        count.store(2, Ordering::Relaxed);
+        assert_eq!(beat.watch_vsync(t0 + 5 * VSYNC_STALL_NS), Some(VsyncNews::Moving { count: 2, after_ns: 5 * VSYNC_STALL_NS }));
+        assert_eq!(beat.watch_vsync(t0 + 5 * VSYNC_STALL_NS + 1), None);
+        assert_eq!(Beat::new(None).watch_vsync(9 * VSYNC_STALL_NS), None, "no clock, nothing to watch");
     }
 
     #[test]

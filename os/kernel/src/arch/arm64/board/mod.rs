@@ -37,7 +37,8 @@ pub(super) trait Arm64Board {
     fn hw_trng_seed(_rng: &mut makepad_os_core::csprng::FastKeyErasureRng) {}
     fn translate(va: u64) -> Option<u64>;
     fn map_frame(va: u64, pa: u64, flags: PteFlags) -> Result<(), HalError>;
-    fn release_mmap_pages(base: u64, len: u64);
+    /// Unmaps the range and frees the frames its pages own: how many.
+    fn release_mmap_pages(base: u64, len: u64) -> u64;
     /// Frees the translation tables an unmap of `[base, base + len)` left empty (callers hold REGIONS).
     fn release_mmap_tables(base: u64, len: u64);
     fn protect_mmap_pages(base: u64, len: u64, flags: Option<PteFlags>, retain: bool) -> Result<(), HalError>;

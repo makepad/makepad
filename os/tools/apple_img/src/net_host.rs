@@ -4,15 +4,28 @@ use crate::ota_wire::{self, Frame, Hello, Status, Verb, WireError, FLAG_DISCARD_
 use crate::{input, store_patch, usb_host, validate_image, Result};
 use makepad_os_core::{
     arm64::{parse_ota_key, sign_ota_header},
+    jit_cache_pack::{import_v2, ArchiveError, ArchiveSource, ImportMode, ImportOutcome, JitCache, POOL_DIR},
+    jit_manifest::{overlay_hasher, PackIdentity, PoolApp, PoolSealInputs, PoolTarget, SourcePacks, POOL_PROFILE, POOL_SELECTOR_KEY},
+    lz4_boot,
+    mkpos_img::{inspect_pool_store, PoolState},
     net_proto::{build_chunk, chunk_count, ChunkHeader, CHUNK_HDR_LEN, CHUNK_MAX_DATA},
-    ota::{OtaAck, OtaHeader, OtaStatus, PushKind, Sha256, OTA_ACK_LEN, OTA_FLAG_EXPECT_ACK},
-    store::{workspace_len, BlockDevice, Store, STORE_BLOCK_SIZE, STORE_EXTENT_ID_GIT_PACK, STORE_EXTENT_ID_GIT_PACK_COMMERCIAL, STORE_EXTENT_ID_STD_BUNDLE},
-    store_update::{self, parse_slot_byte, slot_image_key, StagedTarget, AB_ACTIVE_KEY},
+    ota::{OtaAck, OtaHeader, OtaStatus, PushKind, Sha256, MAX_JIT_IMAGE_BYTES, OTA_ACK_LEN, OTA_FLAG_EXPECT_ACK},
+    pool_wire::{recipe::AppSeal, NeverCancel},
+    store::{
+        workspace_len, BlockDevice, Bundle, GitPackExtentHeader, Store, GIT_EXTENT_FLAG_THIN_OVERLAY, KV_FLAG_TOMBSTONE, STORE_BLOCK_SIZE,
+        STORE_EXTENT_ID_GIT_PACK, STORE_EXTENT_ID_GIT_PACK_COMMERCIAL, STORE_EXTENT_ID_GIT_PACK_APPS, STORE_EXTENT_ID_STD_BUNDLE, STORE_MIN_BLOCKS,
+        VM_ROOTFS_EXTENT_ID, VM_TARGET_EXTENT_ID,
+    },
+    store_update::{self, parse_slot_byte, slot_image_key, vm, OtaItem, OtaRecord, OverlayEdits, StagedTarget, AB_ACTIVE_KEY},
 };
+use makepad_os_vm_img as vm_img;
+#[cfg(test)]
+#[path = "../../vm_img/tests/support/mod.rs"]
+mod vm_fixture;
 use std::{
     ffi::{OsStr, OsString},
     fs::File,
-    io::{self, Read, Write},
+    io::{self, BufReader, Read, Seek, SeekFrom, Write},
     net::{Ipv4Addr, SocketAddrV4, TcpStream, UdpSocket},
     path::Path,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -252,6 +265,9 @@ const NET_USAGE: &str = "usage: apple-img net <verb> [--ota-key-file <file> | --
        net status <ipv4[:port]>
        net refresh-system <ipv4[:port]> <store.img[.lz4]> [--no-kernel]
        net put-cache <ipv4[:port]> <name> <file> (lands at /cache/code/<name>)
+       net put-pool <ipv4[:port]> <pool.pack> [--codedb <codedb.pack>] --jit-elf <file> --std-bundle <file> --git-pack <file>
+         [--commercial-pack <file>] [--apps-pack <file>] (a jit-prewarm WM pool and its CodeDB, checked against the boot set it is sealed to)
+       net put-vm <ipv4[:port]> <bundle-directory> (stage a verified ARM64 build guest)
        net put-vm <ipv4[:port]> <name> <file> (lands at /vm/<name>)
        net apply <ipv4[:port]> [--force] [--drain-secs <n>] [--trial-secs <n>] [--keep-overlay | --discard-overlay]
          TCP port 9001 by default. The key is the device's /etc/ota.key (64 hex digits): --ota-key-file,
@@ -351,6 +367,78 @@ impl TcpOta {
     }
 }
 
+/// Verify before opening a connection. Most volumes fit in one Store KV
+/// and need no second measurement. Larger ones also need per-part hashes.
+fn vm_upload(dir: &Path, part_bytes: u64) -> Result<(OtaRecord, Vec<u8>)> {
+    let artifacts = vm_img::verified_artifacts(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    if !artifacts.iter().any(|(name, _)| name == vm_img::Arch::Aarch64.kernel()) {
+        return Err("put-vm requires an aarch64 guest".into());
+    }
+    let mut record = OtaRecord::new(OverlayEdits::Refuse);
+    for (name, sha256) in artifacts {
+        let path = dir.join(&name);
+        let error = |e| format!("{}: {e}", path.display());
+        let mut file = File::open(&path).map_err(error)?;
+        let len = file.metadata().map_err(error)?.len();
+        let id = match name.as_str() {
+            vm_img::ROOT => VM_ROOTFS_EXTENT_ID,
+            vm_img::TARGET => VM_TARGET_EXTENT_ID,
+            _ => {
+                record.items.push(OtaItem { item: format!("vm/{name}"), len, sha256 });
+                continue;
+            }
+        };
+        if len <= part_bytes {
+            record.items.push(OtaItem { item: vm::part_name(id, 0).ok_or("invalid VM volume")?, len, sha256 });
+            continue;
+        }
+        let mut buf = vec![0; ota_wire::CHUNK_MAX];
+        let mut disk = Sha256::new();
+        let mut at = 0;
+        while at < len {
+            let item = vm::part_name(id, at).ok_or("unaligned VM volume part")?;
+            let size = part_bytes.min(len - at);
+            let mut left = size;
+            let mut part = Sha256::new();
+            while left != 0 {
+                let n = left.min(buf.len() as u64) as usize;
+                file.read_exact(&mut buf[..n]).map_err(error)?;
+                part.update(&buf[..n]);
+                disk.update(&buf[..n]);
+                left -= n as u64;
+            }
+            record.items.push(OtaItem { item, len: size, sha256: part.finalize() });
+            at += size;
+        }
+        if disk.finalize() != sha256 { return Err(format!("{name}: changed after verification")); }
+    }
+    // Start the replacement with the first root part. Seal it only after
+    // the server has verified every part and both boot files it was sent.
+    record.items.sort_unstable_by(|a, b| a.item.cmp(&b.item));
+    let manifest = record.vm_manifest().map_err(|e| format!("invalid VM bundle: {e:?}"))?;
+    Ok((record, manifest))
+}
+
+fn put_vm(target: SocketAddrV4, key: [u8; 32], dir: &Path, out: &mut impl Write) -> Result<()> {
+    let (record, manifest) = vm_upload(dir, vm::PART_BYTES)?;
+    let mut ota = TcpOta::connect(target, key)?;
+    for item in &record.items {
+        let (name, offset) = match vm::part(&item.item) {
+            Some((VM_ROOTFS_EXTENT_ID, at)) => (vm_img::ROOT, at),
+            Some((VM_TARGET_EXTENT_ID, at)) => (vm_img::TARGET, at),
+            Some(_) => return Err("invalid VM disk part".into()),
+            None => (item.item.strip_prefix("vm/").ok_or("invalid VM boot file")?, 0),
+        };
+        let path = dir.join(name);
+        let mut file = File::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        file.seek(SeekFrom::Start(offset)).map_err(|e| format!("{name}: {e}"))?;
+        let reply = ota.stage(&item.item, item.len, item.sha256, &mut file)?;
+        writeln!(out, "{reply}").map_err(|e| e.to_string())?;
+    }
+    let reply = ota.stage_bytes(vm::MANIFEST, &manifest)?;
+    writeln!(out, "{reply}").map_err(|e| e.to_string())
+}
+
 /// The system a release store carries, as OTA items: every system key ([`store_update::is_system_key`]),
 /// its packs, and the kernel of its active slot unless `kernel` is false.
 fn release_items(raw: &mut [u8], kernel: bool) -> Result<Vec<(String, Vec<u8>)>> {
@@ -375,7 +463,7 @@ fn release_items(raw: &mut [u8], kernel: bool) -> Result<Vec<(String, Vec<u8>)>>
         }
         items.push((item, value(&mut store, &key)?));
     }
-    for (item, id) in [("pack/base", STORE_EXTENT_ID_GIT_PACK), ("pack/commercial", STORE_EXTENT_ID_GIT_PACK_COMMERCIAL), ("pack/std", STORE_EXTENT_ID_STD_BUNDLE)] {
+    for (item, id) in [("pack/base", STORE_EXTENT_ID_GIT_PACK), ("pack/apps", STORE_EXTENT_ID_GIT_PACK_APPS), ("pack/commercial", STORE_EXTENT_ID_GIT_PACK_COMMERCIAL), ("pack/std", STORE_EXTENT_ID_STD_BUNDLE)] {
         let Some(ext) = store.find_extent(id).map_err(|e| failed("extents", e))? else { continue };
         let mut bytes = vec![0; ext.block_count as usize * STORE_BLOCK_SIZE];
         store.read_extent(&ext, 0, &mut bytes).map_err(|e| failed(item, e))?;
@@ -392,10 +480,150 @@ fn release_items(raw: &mut [u8], kernel: bool) -> Result<Vec<(String, Vec<u8>)>>
     Ok(items)
 }
 
+/// Apple Silicon boards run the code pool's LSE partition.
+const POOL_TARGET: PoolTarget = PoolTarget::Aarch64LinuxLse;
+
+/// The files a WM pool is sealed to: the resident JIT (an ELF or its `MKPLZ401` container), its
+/// std bundle and the source packs.
+struct BootSet<'a> {
+    jit: &'a Path,
+    std: &'a Path,
+    base: &'a Path,
+    commercial: Option<&'a Path>,
+    apps: Option<&'a Path>,
+}
+
+/// What a boot set's files say about the seal of a pool built for it.
+struct Measured {
+    packs: SourcePacks,
+    std_digest: String,
+    binary: [u8; 32],
+}
+
+impl BootSet<'_> {
+    fn measure(&self) -> Result<Measured> {
+        let read = |path: &Path| input(path).map(|(_, bytes)| bytes);
+        let jit = read(self.jit)?;
+        let elf = if lz4_boot::is_mkplz4(&jit) {
+            let bad = |e| format!("{}: {e:?}", self.jit.display());
+            let header = lz4_boot::parse_header(&jit, MAX_JIT_IMAGE_BYTES).map_err(bad)?;
+            let mut elf = vec![0; header.uncompressed_len as usize];
+            lz4_boot::decompress_image(&jit, &mut elf, MAX_JIT_IMAGE_BYTES).map_err(bad)?;
+            elf
+        } else { jit };
+        let bundle = read(self.std)?;
+        let bundle = Bundle::parse(&bundle).map_err(|e| format!("{}: not a std bundle: {e:?}", self.std.display()))?;
+        // relax-std-tree-v1, in the bundle's checked path order.
+        let mut hash = Sha256::new();
+        hash.update(b"relax-std-tree-v1\0");
+        for i in 0..bundle.len() {
+            for part in [bundle.path(i), bundle.data(i)] {
+                hash.update(&(part.len() as u64).to_le_bytes());
+                hash.update(part);
+            }
+        }
+        let pack = |path: &Path| -> Result<PackIdentity> {
+            let bytes = read(path)?;
+            let header = GitPackExtentHeader::decode(&bytes, bytes.len() as u64).map_err(|e| format!("{}: not a git pack: {e:?}", path.display()))?;
+            if header.flags & GIT_EXTENT_FLAG_THIN_OVERLAY != 0 { return Err(format!("{}: a pool needs a whole pack, not a delta", path.display())); }
+            PackIdentity::from_bytes(&bytes).ok_or_else(|| format!("{}: no git index trailer", path.display()))
+        };
+        let packs = SourcePacks {
+            base: pack(self.base)?, commercial: self.commercial.map(pack).transpose()?, apps: self.apps.map(pack).transpose()?,
+        };
+        Ok(Measured { packs, std_digest: ota_wire::hex(&hash.finalize()),
+            binary: lz4_boot::elf_merkle_sha256(&elf) })
+    }
+}
+
+impl Measured {
+    /// The WM's seal inputs install media can measure. The resident checks its compiler and PAL itself.
+    fn inputs(&self) -> PoolSealInputs<'_> {
+        PoolSealInputs {
+            app: PoolApp::Wm.id(), target: POOL_TARGET, profile: POOL_PROFILE, cpu_features: 0, packs: self.packs,
+            std_digest: &self.std_digest, cfgs: &[], binary: self.binary, codegen_id: [0; 16], front_id: [0; 16], codegen_opts_hash: 0,
+            host_abi: [0; 32], overlay_diff_sha256: overlay_hasher().finalize(),
+        }
+    }
+}
+
+/// A pool archive read from its file.
+struct PoolFile(BufReader<File>);
+
+impl ArchiveSource for PoolFile {
+    fn read(&mut self, buf: &mut [u8]) -> std::result::Result<usize, ArchiveError> {
+        self.0.read(buf).map_err(|_| ArchiveError::Io)
+    }
+}
+
+/// Stages a WM pool as the device would hold it had it imported the archive itself: the archive
+/// goes into a private store in memory (about 1.25 times its size) exactly as an installer
+/// imports one, its WM must be sealed to `boot`, and then every file of the store's selected
+/// generation goes to the device, then the CodeDB generations, then the selector that names
+/// them all. Nothing is sent until every check passed.
+fn put_pool(target: SocketAddrV4, key: [u8; 32], pool: &Path, codedb: Option<&Path>, boot: &BootSet<'_>, out: &mut impl Write) -> Result<()> {
+    let measured = boot.measure()?;
+    let codedb = codedb.map(|path| input(path).and_then(|(_, bytes)| JitCache::unpack_codedb(&bytes).map_err(|e| format!("{}: {e}", path.display()))))
+        .transpose()?;
+    let file = File::open(pool).map_err(|e| format!("{}: {e}", pool.display()))?;
+    let len = file.metadata().map_err(|e| format!("{}: {e}", pool.display()))?.len();
+    // The pool's files, plus room for the store's own records and the receiver's index.
+    let blocks = (len.div_ceil(STORE_BLOCK_SIZE as u64) / 4 * 5 + 1024).max(STORE_MIN_BLOCKS);
+    let mut disk = vec![0; usize::try_from(blocks).map_err(|_| "the pool does not fit in memory")? * STORE_BLOCK_SIZE];
+    let mut ws = vec![0; workspace_len(blocks)];
+    let mut store = Store::format(disk.as_mut_slice(), &mut ws).map_err(|e| format!("private pool store: {e:?}"))?;
+    let failed = |e: ArchiveError| format!("{}: {e}", pool.display());
+    let bounce = &mut vec![0; 16 * STORE_BLOCK_SIZE];
+    match import_v2(&mut store, PoolFile(BufReader::new(file)), POOL_TARGET, ImportMode::Merge, bounce, &NeverCancel).map_err(failed)? {
+        ImportOutcome::Committed { .. } => {}
+        outcome => return Err(format!("{}: {outcome:?}", pool.display())),
+    }
+    let PoolState::Warm { current, .. } = inspect_pool_store(&mut store, POOL_TARGET.tag(), PoolApp::Wm.id()).map_err(failed)? else {
+        return Err(format!("{}: selects no generation", pool.display()));
+    };
+    let seal: AppSeal = current.app.ok_or_else(|| format!("{}: holds no WM", pool.display()))?.seal;
+    measured.inputs().check_pristine_seal(&seal).map_err(|e| {
+        format!("{} is not sealed to this boot set ({e}): rerun jit-prewarm with this --jit-elf and these packs", pool.display())
+    })?;
+    let item = |key: &[u8]| -> Result<String> {
+        let item = std::str::from_utf8(&key[1..]).map_err(|_| "a pool key is not UTF-8")?;
+        if store_update::staged_target(item) != Some(StagedTarget::Key) { return Err(format!("{item}: not a name an OTA item can carry")); }
+        Ok(item.into())
+    };
+    let mut files = Vec::new();
+    store.for_each_kv(POOL_DIR.as_bytes(), |rec| {
+        if rec.flags & KV_FLAG_TOMBSTONE == 0 && rec.key() != POOL_SELECTOR_KEY.as_bytes() { files.push(rec.key().to_vec()) }
+    }).map_err(|e| format!("private pool store: {e:?}"))?;
+    let files = files.iter().map(|key| item(key)).collect::<Result<Vec<_>>>()?;
+    let db = codedb.iter().flat_map(JitCache::iter).map(|(key, value)| Ok((item(key.as_bytes())?, value))).collect::<Result<Vec<_>>>()?;
+    let selector = item(POOL_SELECTOR_KEY.as_bytes())?;
+    let mut ota = TcpOta::connect(target, key)?;
+    let (mut value, mut bytes) = (Vec::new(), 0u64);
+    // The selector names every other file, so it goes last.
+    let order = files.iter().map(|item| (item, None)).chain(db.iter().map(|(item, value)| (item, Some(*value)))).chain([(&selector, None)]);
+    for (item, held) in order {
+        let payload = match held {
+            Some(payload) => payload,
+            None => {
+                let key = format!("/{item}");
+                let rec = store.stat_kv(key.as_bytes()).ok().flatten().ok_or_else(|| format!("{key}: missing from the private store"))?;
+                value.resize(rec.byte_len as usize, 0);
+                store.get_kv(key.as_bytes(), &mut value).map_err(|e| format!("{key}: {e:?}"))?;
+                bytes += value.len() as u64;
+                &value[..]
+            }
+        };
+        writeln!(out, "{}", ota.stage_bytes(item, payload)?).map_err(|e| e.to_string())?;
+    }
+    writeln!(out, "staged {} pool files ({} MiB) and {} CodeDB files; `apple-img net apply {target}` restarts into them",
+        files.len() + 1, bytes >> 20, db.len()).map_err(|e| e.to_string())
+}
+
 /// `apple-img net <verb> ...`: the authenticated TCP OTA client.
 pub(super) fn net_cmd(args: &[OsString], out: &mut impl Write) -> Result<()> {
     let [verb, rest @ ..] = args else { return Err(NET_USAGE.into()) };
     let (mut key_file, mut key_hex, mut flags, mut drain, mut trial, mut kernel) = (None, None, 0, None, None, true);
+    let mut files: Vec<(&str, &OsStr)> = Vec::new();
     let mut pos = Vec::new();
     let mut words = rest.iter();
     while let Some(word) = words.next() {
@@ -412,13 +640,19 @@ pub(super) fn net_cmd(args: &[OsString], out: &mut impl Write) -> Result<()> {
                 if flag == "--drain-secs" { drain = Some(secs) } else { trial = Some(secs) }
             }
             "--no-kernel" => kernel = false,
+            "--codedb" | "--jit-elf" | "--std-bundle" | "--git-pack" | "--commercial-pack" | "--apps-pack" => {
+                if files.iter().any(|(f, _)| *f == flag) { return Err(format!("{flag} given twice")); }
+                files.push((flag, value()?));
+            }
             _ => pos.push(word.as_os_str()),
         }
     }
     let applying = verb == "apply";
-    if (!applying && (flags != 0 || drain.is_some() || trial.is_some())) || (verb != "refresh-system" && !kernel) {
+    if (!applying && (flags != 0 || drain.is_some() || trial.is_some())) || (verb != "refresh-system" && !kernel)
+        || (verb != "put-pool" && !files.is_empty()) {
         return Err(NET_USAGE.into());
     }
+    let file = |flag| files.iter().find(|(f, _)| *f == flag).map(|(_, path)| Path::new(path));
     if flags & (FLAG_KEEP_OVERLAY | FLAG_DISCARD_OVERLAY) == FLAG_KEEP_OVERLAY | FLAG_DISCARD_OVERLAY {
         return Err("keep or discard the overlay edits, not both".into());
     }
@@ -441,8 +675,19 @@ pub(super) fn net_cmd(args: &[OsString], out: &mut impl Write) -> Result<()> {
             say(out, &format!("staged {} items from {}; `apple-img net apply {target}` drains the leases and restarts into them",
                 items.len(), Path::new(image).display()))
         }
+        (Some("put-pool"), [pool]) => {
+            let (Some(jit), Some(std), Some(base)) = (file("--jit-elf"), file("--std-bundle"), file("--git-pack")) else {
+                return Err("put-pool needs the boot set its pool is sealed to: --jit-elf <file> --std-bundle <file> --git-pack <file> [--commercial-pack <file>] [--apps-pack <file>]".into());
+            };
+            let boot = BootSet { jit, std, base, commercial: file("--commercial-pack"), apps: file("--apps-pack") };
+            put_pool(target, key, Path::new(pool), file("--codedb"), &boot, out)
+        }
+        (Some("put-vm"), [dir]) => put_vm(target, key, Path::new(dir), out),
         (Some(verb @ ("put-cache" | "put-vm")), [name, file]) => {
             let name = name.to_str().ok_or("the name is not UTF-8")?;
+            if verb == "put-vm" && matches!(name, vm_img::ROOT | vm_img::TARGET) {
+                return Err("raw disks must be staged together with put-vm <target> <bundle-directory>".into());
+            }
             let item = format!("{}/{name}", if verb == "put-cache" { "cache/code" } else { "vm" });
             if store_update::staged_target(&item) != Some(StagedTarget::Key) {
                 return Err(format!("{item}: not a name an OTA item can carry"));
@@ -731,6 +976,108 @@ mod tests {
         assert_eq!((stage.verb, stage.text.as_str(), payload == image), (Verb::Stage, "vm/linux.img", true));
         let err = net(&["put-cache", "--ota-key-file", key_file, "192.0.2.1", "../lease.conf", path]).unwrap_err();
         assert!(err.contains("not a name"), "{err}");
+    }
+
+    #[test]
+    fn vm_upload_uses_named_raw_disks_and_a_final_receipt_without_applying() {
+        let dir = store_patch::tests::Temp::new("net-vm-bundle");
+        let guest = vm_fixture::guest(&dir.0, vm_img::Arch::Aarch64, true);
+        let (addr, device) = ota_service(true, |r| (Status::Ok, r.text.clone()));
+        let path = guest.to_str().unwrap();
+        net(&["put-vm", &addr, path, "--ota-key", TEST_KEY_HEX]).unwrap();
+        let seen = device.join().unwrap();
+        assert_eq!(seen.len(), 5);
+        let mut record = OtaRecord::new(OverlayEdits::Refuse);
+        for ((request, bytes), name) in seen.iter().zip([
+            "disk/MKPVMRT1/0000000000000000", "disk/MKPVMTG1/0000000000000000", "vm/Image-arm64", "vm/initrd", vm::MANIFEST,
+        ]) {
+            assert_eq!(request.verb, Verb::Stage);
+            assert_eq!(request.text, name);
+            if name == vm::MANIFEST {
+                assert_eq!(bytes, &record.vm_manifest().unwrap());
+            } else {
+                let file = name.split('/').nth(1).unwrap();
+                assert_eq!(*bytes, fs::read(guest.join(file)).unwrap());
+            }
+            record.upsert(OtaItem { item: name.into(), len: request.payload_len, sha256: request.payload_sha256 });
+        }
+        assert_eq!(record.check_vm(), Ok(true));
+        let (parts, manifest) = vm_upload(&guest, 256 << 10).unwrap();
+        assert!(parts.items.len() > 5);
+        assert_eq!(manifest, parts.vm_manifest().unwrap());
+        for part in parts.items.iter().filter(|i| i.item.starts_with("disk/")) {
+            let mut path = part.item.split('/').skip(1);
+            let bytes = fs::read(guest.join(path.next().unwrap())).unwrap();
+            let at = usize::from_str_radix(path.next().unwrap(), 16).unwrap();
+            assert_eq!(Sha256::digest(&bytes[at..at + part.len as usize]), part.sha256);
+        }
+        fs::write(guest.join(vm_img::TARGET), b"changed").unwrap();
+        assert!(vm_upload(&guest, vm::PART_BYTES).is_err());
+    }
+
+    #[test]
+    fn net_put_pool_checks_its_boot_set_and_stages_every_file_with_the_selector_last() {
+        use makepad_os_core::{
+            jit_cache_pack::TableWriter,
+            jit_manifest::{pool_app_seal, pristine_pool_source_seal},
+            pool_wire::{record::ABI_A64_LSE, SelectorV2},
+            store::{bundle_encode, GIT_IDX_MIN_LEN},
+        };
+        let dir = store_patch::tests::Temp::new("net-put-pool");
+        let path = |name: &str| dir.0.join(name).to_str().unwrap().to_string();
+        let header = GitPackExtentHeader::new([4; 20], [5; 20], 0, 64, GIT_IDX_MIN_LEN, "refs/heads/work").unwrap();
+        let len = header.total_len().unwrap() as usize;
+        let mut git = vec![9; len.next_multiple_of(STORE_BLOCK_SIZE)];
+        header.encode(&mut git).unwrap();
+        git.truncate(len);
+        let mut bundle = vec![0; STORE_BLOCK_SIZE];
+        let n = bundle_encode(&[(&b"core/src/lib.rs"[..], &b"pub fn std() {}"[..])], &mut bundle).unwrap();
+        bundle.truncate(n);
+        for (name, bytes) in [("jit.elf", &b"\x7fELF resident"[..]), ("other.elf", &b"\x7fELF another"[..]), ("std.bundle", &bundle[..]),
+            ("base.pack", &git[..])] {
+            fs::write(path(name), bytes).unwrap();
+        }
+        let (jit, std_bundle, base) = (path("jit.elf"), path("std.bundle"), path("base.pack"));
+        let measured = BootSet { jit: Path::new(&jit), std: Path::new(&std_bundle), base: Path::new(&base), commercial: None, apps: None }.measure().unwrap();
+        // Only the resident can check its compiler and host fields.
+        let inputs = PoolSealInputs { cpu_features: ABI_A64_LSE, codegen_id: [1; 16], front_id: [2; 16], host_abi: [3; 32], ..measured.inputs() };
+        let seal = pool_app_seal(&inputs, &pristine_pool_source_seal(&inputs).unwrap()).unwrap();
+        fs::write(path("pool.pack"), store_patch::tests::sealed_pool_archive(POOL_TARGET, seal)).unwrap();
+        let generation = format!("cache/codedb/{}", "ab".repeat(32));
+        let (meta, root) = (format!("{generation}/{}.meta", "cd".repeat(32)), format!("{generation}/root"));
+        let mut table = TableWriter::default();
+        table.push(&format!("/{meta}"), b"meta").unwrap();
+        table.push(&format!("/{root}"), b"root").unwrap();
+        fs::write(path("codedb.pack"), store_patch::tests::make_lz4_container(&table.finish().unwrap())).unwrap();
+        let put = |addr: &str, jit: &str| {
+            net(&["put-pool", "--ota-key", TEST_KEY_HEX, addr, &path("pool.pack"), "--codedb", &path("codedb.pack"), "--jit-elf", jit,
+                "--std-bundle", &std_bundle, "--git-pack", &base])
+        };
+
+        // Refused before any connection: the TEST-NET address is never dialled.
+        let err = put("192.0.2.1", &path("other.elf")).unwrap_err();
+        assert!(err.contains("not sealed to this boot set"), "{err}");
+        let err = net(&["put-pool", "--ota-key", TEST_KEY_HEX, "192.0.2.1", &path("pool.pack")]).unwrap_err();
+        assert!(err.contains("needs the boot set"), "{err}");
+        assert_eq!(net(&["status", "--jit-elf", &jit, "192.0.2.1"]).unwrap_err(), NET_USAGE, "put-pool's flags only");
+
+        let (addr, device) = ota_service(true, |r| (Status::Ok, format!("staged {}: {} bytes", r.text, r.payload_len)));
+        let out = put(&addr, &jit).unwrap();
+        let seen = device.join().unwrap();
+        assert!(seen.iter().all(|(r, _)| r.verb == Verb::Stage), "no discard: a staged release stays staged");
+        let items: Vec<&str> = seen.iter().map(|(r, _)| r.text.as_str()).collect();
+        let (selector, rest) = seen.split_last().unwrap();
+        assert_eq!(selector.0.text, &POOL_SELECTOR_KEY[1..], "{items:?}");
+        let current = SelectorV2::decode(&selector.1).unwrap().current;
+        let index = format!("cache/code/indices/{}.idx", ota_wire::hex(&current.index_id.0));
+        let staged = |item: &str| rest.iter().position(|(r, _)| r.text == item).unwrap_or_else(|| panic!("{item} not in {items:?}"));
+        assert_eq!(Sha256::digest(&rest[staged(&index)].1), current.root_sha256.0, "the selected index root");
+        let pack = staged(&format!("cache/code/packs/{}.pack", "0b".repeat(16)));
+        assert!(pack.max(staged(&index)) < staged(&meta) && staged(&meta) < staged(&root), "pool files, then CodeDB: {items:?}");
+        assert_eq!((rest[staged(&meta)].1.as_slice(), rest[staged(&root)].1.as_slice()), (&b"meta"[..], &b"root"[..]));
+        assert!(items.iter().all(|item| store_update::staged_target(item) == Some(StagedTarget::Key)));
+        assert!(out.ends_with(&format!("staged {} pool files (0 MiB) and 2 CodeDB files; `apple-img net apply {addr}` restarts into them\n",
+            seen.len() - 2)), "{out}");
     }
 
     #[test]

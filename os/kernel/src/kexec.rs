@@ -388,6 +388,12 @@ fn jump(elf: &[u8], trial_slot: Option<u32>, finish: &mut dyn FnMut(OtaStatus)) 
         kprintln!("[kexec] refused: the low pages its trampoline needs are not the kernel's on this machine");
         return OtaStatus::UnsupportedKind;
     }
+    // A replacement kernel cannot inherit active or quarantined DMA tables.
+    // Hold admission closed until handoff, or until a failed attempt unwinds.
+    let Some(_no_assignments) = crate::dev::pci::passthrough::begin_kexec() else {
+        kprintln!("[kexec] refused: PCI assignment still owns DMA memory");
+        return OtaStatus::Refused;
+    };
     // The boot core does the switch: it is the one core an INIT cannot restart.
     sched::preempt_disable();
     if percpu::core_id() != 0 {

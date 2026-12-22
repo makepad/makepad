@@ -69,6 +69,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{fence, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 
+pub(crate) mod guest;
 mod hdmi;
 mod heads;
 mod irq;
@@ -301,6 +302,36 @@ struct CtxSlice {
     spec: GrCtxBufSpec,
     phys: u64,
     va: u64,
+}
+
+fn user_entries(slices: &[CtxSlice]) -> Vec<PromoteCtxEntry> {
+    slices.iter().map(|s| {
+        let init = !s.spec.global;
+        PromoteCtxEntry {
+            gpu_virt_addr: s.va,
+            gpu_phys_addr: if init { s.phys } else { 0 },
+            size: if init { s.spec.alloc_size } else { 0 },
+            phys_attr: if init { PROMOTE_CTX_PHYS_ATTR_CONTIG_VRAM } else { 0 },
+            buffer_id: s.spec.buffer_id,
+            initialize: init,
+            nonmapped: false,
+        }
+    }).collect()
+}
+
+fn init_gr(zero: GpuPtr) -> Result<PushBuf, NvError> {
+    let mut pb = PushBuf::new();
+    qmd_gb202::push_channel_init(&mut pb, ChannelInit {
+        qmd_version: None,
+        spa_version: None,
+        shared_window: Some(GpuPtr(SHADER_SHARED_WINDOW)),
+        local_window: Some(GpuPtr(SHADER_LOCAL_WINDOW)),
+        local_memory: None,
+    })?;
+    pb.inc(SUBCH_COMPUTE, INVALIDATE_SKED_CACHES, &[0]);
+    let mut p3 = Push3d::new(&mut pb);
+    p3.init_state_gb202(zero);
+    Ok(pb)
 }
 
 #[derive(Clone, Copy)]
@@ -953,6 +984,7 @@ struct DispRuntime<'a, T: NvTransport> {
 }
 
 struct BootHolder<'a, T: NvTransport> {
+    guest: Option<guest::Setup>,
     guard: Option<R570GspGuard<'a, T>>,
     irq_fence: Option<u32>,
     display_probe: irq::DisplayProbe,
@@ -1082,6 +1114,11 @@ fn channel_events<T: NvTransport>(gsp: &Gsp<'_, T>, rm: &mut SharedRm) -> Result
         Err(TryLockError::WouldBlock) => return Ok(()),
     };
     if let Some(err) = link.fault.take() { return Err(err); }
+    // A reply, boost or guest worker may have consumed the original
+    // error. The receiver latches only faults without a verified owner.
+    if link.guard.as_ref().is_some_and(|guard| guard.rpc().rc_faulted) {
+        return Err(NvError::Mmu("unclassified GB202 channel fault"));
+    }
     rm.with_rpc(GspQueue(link), |objs| objs.check_channel_events())
 }
 
@@ -1257,6 +1294,7 @@ fn encode_uploads(pb: &mut PushBuf, base: u64, size: u64, copies: &[(u64, GpuPtr
 /// `SparsePageTables` below it is returned to the OS. A boost job may still share it, so `shutdown`
 /// and `drop` take it out of the link first.
 pub(crate) struct Gb202Runtime<'a, T: NvTransport> {
+    pub(crate) guests: Option<Arc<guest::Device<'a, T>>>,
     guard: Gsp<'a, T>,
     pub(crate) irq_fence: Option<u32>,
     display_probe: irq::DisplayProbe,
@@ -1473,6 +1511,7 @@ impl<'a, T: NvTransport> Gb202Runtime<'a, T> {
         let boot_mode = arch.boot_mode();
 
         let mut holder = BootHolder {
+            guest: None,
             guard: Some(guard),
             irq_fence: None,
             display_probe: irq::DisplayProbe { host: crate::route_irq(tx, &pci, crate::regs::IRQ_ENTRY_FENCE, log), vectors: None },
@@ -1550,8 +1589,11 @@ impl<'a, T: NvTransport> Gb202Runtime<'a, T> {
         // Take guard last (all checks passed): BootHolder::drop becomes a no-op.
         let guard = holder.guard.take();
         let rm = core::mem::replace(&mut holder.rm, OwnedRm::new(CLIENT));
+        let guard = Gsp::new(guard);
+        let guests = holder.guest.take().map(|setup| guest::Device::new(tx, &guard, setup, cfg));
         Self {
-            guard: Gsp::new(guard),
+            guests,
+            guard,
             irq_fence: holder.irq_fence,
             display_probe: holder.display_probe,
             rm: SharedRm(rm),
@@ -1918,18 +1960,7 @@ impl<'a, T: NvTransport> Gb202Runtime<'a, T> {
         }
 
         // 6. User GR0 channel (0xca6f -> 8-entry PROMOTE_CTX -> bind/schedule -> 0xcec0 + 0xce97).
-        let user_entries: Vec<PromoteCtxEntry> = user_slices.iter().map(|s| {
-            let init = !s.spec.global;
-            PromoteCtxEntry {
-                gpu_virt_addr: s.va,
-                gpu_phys_addr: if init { s.phys } else { 0 },
-                size: if init { s.spec.alloc_size } else { 0 },
-                phys_attr: if init { PROMOTE_CTX_PHYS_ATTR_CONTIG_VRAM } else { 0 },
-                buffer_id: s.spec.buffer_id,
-                initialize: init,
-                nonmapped: false,
-            }
-        }).collect();
+        let user_entries = user_entries(&user_slices);
         rm.with_rpc(guard.rpc_mut(), |objs| {
             let direct = ChannelParent::Device { device: DEVICE, vaspace: VASPACE };
             let ch = objs.alloc(DEVICE, GR_CHANNEL, Allocation::ChannelPinned {
@@ -1951,17 +1982,7 @@ impl<'a, T: NvTransport> Gb202Runtime<'a, T> {
 
         // Initialize 0xcec0 compute windows + 0xce97 Blackwell 3D state.
         {
-            let mut pb = PushBuf::new();
-            qmd_gb202::push_channel_init(&mut pb, ChannelInit {
-                qmd_version: None,
-                spa_version: None,
-                shared_window: Some(GpuPtr(SHADER_SHARED_WINDOW)),
-                local_window: Some(GpuPtr(SHADER_LOCAL_WINDOW)),
-                local_memory: None,
-            })?;
-            pb.inc(SUBCH_COMPUTE, INVALIDATE_SKED_CACHES, &[0]);
-            let mut p3 = Push3d::new(&mut pb);
-            p3.init_state_gb202(GpuPtr(va_zero_page));
+            let pb = init_gr(GpuPtr(va_zero_page))?;
             let gr_irq = gr.initialize(tx, pb, cfg, candidate, ("GB202 GR0 init", sources.gr), &mut || boot_events(rm, guard))?;
             holder.irq_fence = gr_irq.and(holder.irq_fence);
             gr.notify_irq = holder.irq_fence.is_some();
@@ -2013,6 +2034,9 @@ impl<'a, T: NvTransport> Gb202Runtime<'a, T> {
             Self::init_nvenc(tx, holder, &mut vram, &mut uva, nv_params, log)?;
         }
 
+        // The unallocated end of FB[1]'s static reservation has no host
+        // PTEs. Guest MAIN, PATCH and read-only programs use this tail.
+        holder.guest = guest::Setup::from_boot(vram, user_slices, ce_engine, ce_runlist_id, gr_runlist_id, method_bytes);
         Ok((disp, heap_phys, sms, ce_token))
     }
 
@@ -2326,6 +2350,7 @@ impl<'a, T: NvTransport> Gb202Runtime<'a, T> {
             }
             if matches!(err, NvError::Mmu(_)) {
                 self.faulted = Some(1);
+                if let Some(guests) = &self.guests { guests.fail(); }
             }
             return Err(err);
         }
@@ -2414,6 +2439,14 @@ impl<'a, T: NvTransport> Gb202Runtime<'a, T> {
         Ok(())
     }
 
+    // Every VAS uses the same three BAR0 invalidate registers.
+    fn flush_user(&self) -> Result<(), NvError> {
+        match &self.guests {
+            Some(guests) => guests.flush(self.user_pt.root_dma()),
+            None => flush_tlb(self.tx, self.user_pt.root_dma(), None),
+        }
+    }
+
     // --- VRAM & Pinned host memory ---
 
     pub(crate) fn alloc_vram_virtual(&mut self, bytes: u64) -> Result<VirtualVramAlloc, NvError> {
@@ -2433,7 +2466,7 @@ impl<'a, T: NvTransport> Gb202Runtime<'a, T> {
             }
             Ok(())
         }).and_then(|()| self.user_pt.write_large(va, &alloc.frames, Aperture::Vram, true))
-            .and_then(|()| flush_tlb(self.tx, self.user_pt.root_dma(), None));
+            .and_then(|()| self.flush_user());
         if let Err(e) = result {
             if self.unmap_frames(alloc.clone()).is_err() { self.pending_unmap = Some(alloc); }
             return Err(e);
@@ -2451,7 +2484,7 @@ impl<'a, T: NvTransport> Gb202Runtime<'a, T> {
 
     fn unmap_frames(&mut self, alloc: VirtualVramAlloc) -> Result<(), NvError> {
         self.user_pt.write_large(alloc.gpu_ptr().0, &alloc.frames, Aperture::Vram, false)?;
-        flush_tlb(self.tx, self.user_pt.root_dma(), None)?;
+        self.flush_user()?;
         self.user_pt.reclaim_large();
         self.virtual_vram.release(alloc, &mut self.frame_pool);
         Ok(())
@@ -2505,7 +2538,7 @@ impl<'a, T: NvTransport> Gb202Runtime<'a, T> {
 
     fn set_surface_frames(&mut self, va: u64, frames: &[u64], valid: bool) -> Result<(), NvError> {
         self.user_pt.write_large(va, frames, Aperture::VramBlockLinear, valid)?;
-        flush_tlb(self.tx, self.user_pt.root_dma(), None)?;
+        self.flush_user()?;
         if !valid { self.user_pt.reclaim_large(); }
         Ok(())
     }
@@ -2582,7 +2615,7 @@ impl<'a, T: NvTransport> Gb202Runtime<'a, T> {
             let _ = self.pinned_va_heap.free(off);
             return Err(e);
         }
-        flush_tlb(self.tx, self.user_pt.root_dma(), None)?;
+        self.flush_user()?;
         let mut key = self.next_pinned;
         while key == u32::MAX || self.pinned.contains_key(&key) {
             key = key.wrapping_add(1);
@@ -2636,7 +2669,7 @@ impl<'a, T: NvTransport> Gb202Runtime<'a, T> {
         let va = gbuf.va;
         self.user_pt.unmap(va, len)?;
         self.user_pt.sync()?;
-        flush_tlb(self.tx, self.user_pt.root_dma(), None)?;
+        self.flush_user()?;
         let off = va - PINNED_VA_BASE;
         let _ = self.pinned_va_heap.free(off);
         drop(gbuf);
@@ -2742,7 +2775,7 @@ impl<'a, T: NvTransport> Gb202Runtime<'a, T> {
 
     fn sync_mappings(&mut self) -> Result<(), NvError> {
         self.user_pt.sync()?;
-        flush_tlb(self.tx, self.user_pt.root_dma(), None)
+        self.flush_user()
     }
 
     pub(crate) fn map_domain_vram(&mut self, id: DomainChannelId, ptr: GpuPtr, len: u64, writable: bool) -> Result<(), NvError> {
@@ -3836,6 +3869,7 @@ impl<'a, T: NvTransport> Gb202Runtime<'a, T> {
     /// and then release all DMA buffers (`0 live DMA pages`).
     pub(crate) fn shutdown(mut self) -> Result<(), NvError> {
         let mut first: Option<NvError> = None;
+        if let Some(guests) = &self.guests { first = guests.stop().err(); }
         if let Err(e) = self.release_all_scanouts() { first.get_or_insert(e); }
         if let Err(e) = self.drain() { first.get_or_insert(e); }
         self.end_perf_lease();
@@ -3858,6 +3892,7 @@ impl<'a, T: NvTransport> Gb202Runtime<'a, T> {
 impl<T: NvTransport> Drop for Gb202Runtime<'_, T> {
     fn drop(&mut self) {
         self.end_perf_lease();
+        if let Some(guests) = &self.guests { let _ = guests.stop(); }
         // Bus mastering stops here, before the fields' DMA buffers go.
         drop(self.guard.close());
     }
@@ -4131,6 +4166,7 @@ mod tests {
             user_pt.map(va, pa, len, Aperture::Coherent)
         }).unwrap();
         let holder = BootHolder {
+            guest: None,
             guard: None, irq_fence: None, display_probe: irq::DisplayProbe::default(),
             rm: OwnedRm::new(CLIENT), log: None, user_pt: Some(user_pt),
             ce: Some(channel(CE_CHANNEL, CE_PUSH_BYTES, VA_CE_PUSH, VA_CE_SEM)), ce_staging: Some(staging),

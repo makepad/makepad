@@ -1,8 +1,8 @@
 //! Hardware hypervisor ABI, AMD VMCB / Intel VMCS layout definitions, and 4-level NPT / EPT
 //! page-table walkers.
 //!
-//! Pure `no_std`, allocation-free, shared identically between the kernel, host unit tests,
-//! and the userspace VMM (`os/vmm`).
+//! Pure `no_std`, shared by the kernel, host unit tests and userspace VMM.
+//! The optional PCI assignment helpers require `alloc`.
 #![deny(unsafe_code)]
 
 use crate::hal::{HalError, PhysAddr};
@@ -14,6 +14,29 @@ use core::sync::atomic::Ordering;
 // ---------------------------------------------------------------------------------------------
 
 pub use makepad_os_abi::hv::*;
+
+#[cfg(any(test, feature = "alloc"))]
+mod pci;
+#[cfg(any(test, feature = "alloc"))]
+pub use pci::NestedRange;
+
+/// Size and alignment of virtio-gpu's host-visible PCI BAR.
+pub const SHARED_FRAME_BAR_SIZE: u64 = 1 << 32;
+
+/// Complete high PCI window, beyond RAM and with at least one aligned BAR.
+pub fn shared_frame_aperture(ram_end: u64, phys_bits: u32) -> Option<core::ops::Range<u64>> {
+    let limit = 1u64.checked_shl(phys_bits)?;
+    let start = ram_end.max(2 * SHARED_FRAME_BAR_SIZE).checked_next_multiple_of(SHARED_FRAME_BAR_SIZE)?;
+    (limit.saturating_sub(start) >= SHARED_FRAME_BAR_SIZE).then_some(start..limit)
+}
+
+/// x86 uses four-level nested paging and pins the BAR at the first slot.
+/// The guest PCI allocator and kernel import controls must agree on this range.
+pub fn shared_frame_bar(ram_end: u64, phys_bits: u32) -> Option<core::ops::Range<u64>> {
+    if !(32..=52).contains(&phys_bits) { return None; }
+    let start = shared_frame_aperture(ram_end, phys_bits.min(48))?.start;
+    Some(start..start + SHARED_FRAME_BAR_SIZE)
+}
 
 // ---------------------------------------------------------------------------------------------
 // AMD-V SVM VMCB Layout (AMD APM Vol 2 Appendix B)
@@ -431,12 +454,26 @@ pub const EPT_PRESENT_MASK: u64 = EPT_READ | EPT_WRITE | EPT_EXEC;
 
 // AMD APM Vol. 2, long-mode leaf formats (5-21, 5-25) and Intel SDM Vol. 3C,
 // EPT leaf formats (29-5, 29-7) leave bits 52 and 53 available to software.
-/// The template owns the backing frame, including after splitting a huge page.
+/// The nested tree does not own this frame. Read-only leaves borrow from a
+/// template, writable leaves refer to shared pins or assigned MMIO.
 pub const NPT_EPT_SHARED: u64 = 1 << 52;
-/// Writes were forbidden even before sharing (e.g. ROM). Never break CoW here.
+/// A read-only template page was immutable even before sharing (e.g. ROM).
+/// The otherwise unused writable + shared + readonly encoding denotes MMIO.
 pub const NPT_EPT_READONLY: u64 = 1 << 53;
 const _: () = assert!((NPT_EPT_SHARED | NPT_EPT_READONLY) & (PTE_ADDR_MASK | PTE_NX) == 0);
 const _: () = assert!(PTE_WRITABLE == EPT_WRITE && PTE_HUGE == EPT_HUGE);
+
+const fn is_external_frame(flags: u64) -> bool {
+    flags & (NPT_EPT_SHARED | PTE_WRITABLE) == (NPT_EPT_SHARED | PTE_WRITABLE)
+}
+
+pub const fn is_shared_frame(flags: u64) -> bool {
+    is_external_frame(flags) && flags & NPT_EPT_READONLY == 0
+}
+
+pub const fn is_mmio_frame(flags: u64) -> bool {
+    is_external_frame(flags) && flags & NPT_EPT_READONLY != 0
+}
 
 const SIZE_4K: u64 = 1 << 12;
 const SIZE_2M: u64 = 1 << 21;
@@ -602,7 +639,100 @@ impl NestedPageTable {
     /// `mem` must own the page-table frames referenced by `self.root_pa`.
     #[allow(unsafe_code)]
     pub unsafe fn map_4k<M: PageTableMem>(&mut self, mem: &mut M, gpa: u64, hpa: PhysAddr, perms: NestedPerms) -> Result<(), HalError> {
-        self.map_leaf(mem, gpa, hpa, perms, false)
+        self.map_leaf(mem, gpa, hpa, self.encode_leaf(perms, false)?, |_| Ok(()))
+    }
+
+    /// Publish an absent WB, RW, non-executable leaf. Build every missing
+    /// table privately, then publish the whole branch with one release CAS.
+    /// A guest walking another part of the tree need not exit on each import.
+    ///
+    /// # Safety
+    /// Keep all published tables and frames alive. The caller must own the
+    /// pin exclusively and serialize imports with revocation and teardown.
+    #[allow(unsafe_code)]
+    pub unsafe fn import_shared_frame<M: AtomicPageTableMem>(&self, mem: &mut M, gpa: u64, hpa: PhysAddr) -> Result<(), HalError> {
+        if self.root_pa.0 == 0 || gpa >= self.max_gpa() || gpa % SIZE_4K != 0 || hpa.0 == 0
+            || hpa.0 & !PTE_ADDR_MASK != 0 || hpa.0 >= 1u64.checked_shl(self.phys_addr_bits).ok_or(HalError::InvalidArg)? {
+            return Err(HalError::InvalidArg);
+        }
+        let leaf = hpa.0 | self.encode_leaf(NestedPerms::RW, false)? | NPT_EPT_SHARED;
+        let mut table = self.root_pa;
+        let mut level = 3;
+        while level > 0 {
+            // SAFETY: the live branch is stable and all walkers use atomic slots.
+            let entry = unsafe { mem.table_atomic(table) }[pt_index(gpa, level)].load(Ordering::Acquire);
+            if entry == 0 { break; }
+            if !self.entry_present(entry) || self.entry_huge(entry) { return Err(HalError::AlreadyMapped); }
+            table = PhysAddr(entry & PTE_ADDR_MASK);
+            level -= 1;
+        }
+        let mut branch = leaf;
+        let mut fresh = [PhysAddr(0); 3];
+        for i in 0..level {
+            let Some(frame) = mem.alloc_zeroed_pt_frame() else {
+                for &page in &fresh[..i] { mem.free_pt_frame(page); }
+                return Err(HalError::OutOfMemory);
+            };
+            // SAFETY: each new page is exclusively ours until the CAS succeeds.
+            unsafe { mem.table_mut(frame)[pt_index(gpa, i)] = branch; }
+            fresh[i] = frame;
+            branch = frame.0 | self.non_leaf_bits();
+        }
+        // SAFETY: the parent stays live through the attempt. A failed CAS
+        // leaves every freshly allocated table unreachable by other walkers.
+        let slot = &unsafe { mem.table_atomic(table) }[pt_index(gpa, level)];
+        if slot.compare_exchange(0, branch, Ordering::Release, Ordering::Relaxed).is_err() {
+            for &page in &fresh[..level] { mem.free_pt_frame(page); }
+            return Err(HalError::AlreadyMapped);
+        }
+        Ok(())
+    }
+
+    /// Withdraw a whole sequence of pins as one transaction. Nonpresent
+    /// entries retain their address until the synchronous shootdown succeeds,
+    /// so rollback and release need no heap space even under memory pressure.
+    ///
+    /// # Safety
+    /// All hardware and software walkers must be excluded until return, and
+    /// the shootdown callback must exclude stale translations on every CPU.
+    #[allow(unsafe_code)]
+    pub unsafe fn revoke_shared_frames<M: AtomicPageTableMem>(&mut self, mem: &mut M, gpa: u64, len: u64,
+        shootdown: impl FnOnce() -> Result<(), HalError>, mut release: impl FnMut(PhysAddr)) -> Result<(), HalError> {
+        let end = gpa.checked_add(len).filter(|&n| n <= self.max_gpa()).ok_or(HalError::InvalidArg)?;
+        if len == 0 || (gpa | len) % SIZE_4K != 0 { return Err(HalError::InvalidArg); }
+        let pages = (gpa..end).step_by(SIZE_4K as usize);
+        for at in pages.clone() {
+            // SAFETY: validate the entire unchanged tree before withdrawing any leaf.
+            let leaf = unsafe { self.find_leaf(mem, at) }.ok_or(HalError::NotMapped)?;
+            if leaf.level != 0 || !is_shared_frame(leaf.entry) { return Err(HalError::NotMapped); }
+        }
+        let mask = match self.format {
+            NestedPtFormat::AmdNpt => PTE_PRESENT,
+            NestedPtFormat::IntelEpt => EPT_READ | EPT_WRITE,
+        };
+        let mut visit = |f: &mut dyn FnMut(&mut u64)| {
+            for at in pages.clone() {
+                // SAFETY: the first pass proved the three parents are live.
+                // Only terminal entries change and no walker can interleave.
+                let mut table = self.root_pa;
+                for level in (1..=3).rev() {
+                    let entry = unsafe { mem.table_ref(table) }[pt_index(at, level)];
+                    table = PhysAddr(entry & PTE_ADDR_MASK);
+                }
+                f(&mut unsafe { mem.table_mut(table) }[pt_index(at, 0)]);
+            }
+        };
+        visit(&mut |entry| *entry &= !mask);
+        if let Err(e) = shootdown() {
+            visit(&mut |entry| *entry |= mask);
+            return Err(e);
+        }
+        visit(&mut |entry| {
+            let pa = PhysAddr(*entry & PTE_ADDR_MASK);
+            *entry = 0;
+            release(pa);
+        });
+        Ok(())
     }
 
     /// Maps one 2 MiB huge guest physical page `gpa -> hpa`. O(3) table walk.
@@ -611,14 +741,16 @@ impl NestedPageTable {
     /// `mem` must own the page-table frames referenced by `self.root_pa`.
     #[allow(unsafe_code)]
     pub unsafe fn map_2m<M: PageTableMem>(&mut self, mem: &mut M, gpa: u64, hpa: PhysAddr, perms: NestedPerms) -> Result<(), HalError> {
-        self.map_leaf(mem, gpa, hpa, perms, true)
+        self.map_leaf(mem, gpa, hpa, self.encode_leaf(perms, true)?, |_| Ok(()))
     }
 
     #[allow(unsafe_code)]
-    unsafe fn map_leaf<M: PageTableMem>(&mut self, mem: &mut M, gpa: u64, hpa: PhysAddr, perms: NestedPerms, huge_2m: bool) -> Result<(), HalError> {
+    unsafe fn map_leaf<M: PageTableMem>(&mut self, mem: &mut M, gpa: u64, hpa: PhysAddr, leaf_bits: u64,
+        record: impl FnOnce(&[(PhysAddr, usize, PhysAddr)]) -> Result<(), HalError>) -> Result<(), HalError> {
         if self.root_pa.0 == 0 {
             return Err(HalError::InvalidArg);
         }
+        let huge_2m = self.entry_huge(leaf_bits);
         let size = if huge_2m { SIZE_2M } else { SIZE_4K };
         if gpa % size != 0 || hpa.0 % size != 0 {
             return Err(HalError::UnalignedAddress);
@@ -629,7 +761,6 @@ impl NestedPageTable {
         if hpa.0 & !PTE_ADDR_MASK != 0 {
             return Err(HalError::InvalidArg);
         }
-        let leaf_bits = self.encode_leaf(perms, huge_2m)?;
         let non_leaf_bits = self.non_leaf_bits();
         let leaf_level = if huge_2m { 1 } else { 0 };
 
@@ -669,6 +800,12 @@ impl NestedPageTable {
             Self::rollback_created(mem, &created[..created_n]);
             return Err(HalError::AlreadyMapped);
         }
+        if created_n != 0 {
+            if let Err(e) = record(&created[..created_n]) {
+                Self::rollback_created(mem, &created[..created_n]);
+                return Err(e);
+            }
+        }
         mem.table_mut(table)[slot] = hpa.0 | leaf_bits;
         Ok(())
     }
@@ -689,6 +826,7 @@ impl NestedPageTable {
     #[allow(unsafe_code)]
     pub unsafe fn unmap_leaf<M: AtomicPageTableMem>(&mut self, mem: &mut M, gpa: u64) -> Result<(PhysAddr, bool), HalError> {
         let leaf = self.find_leaf(mem, gpa).ok_or(HalError::NotMapped)?;
+        if is_external_frame(leaf.entry) { return Err(HalError::AlreadyMapped); }
         if leaf.level > 1 {
             return Err(HalError::Unsupported);
         }
@@ -725,8 +863,9 @@ impl NestedPageTable {
     /// Translates `gpa` to `(hpa, raw_leaf_flags, is_huge)`. O(4) walk.
     ///
     /// # Safety
-    /// Keep the tables and backing frames alive. Only atomic splits and leaf
-    /// replacements may run concurrently, so a walk can finish on the old frame.
+    /// Keep the tables and backing frames alive. Only atomic publication,
+    /// splits and replacements may run concurrently. A walk can finish on
+    /// the old frame or encounter a slot before an import is published.
     #[allow(unsafe_code)]
     pub unsafe fn translate<M: AtomicPageTableMem>(&self, mem: &M, gpa: u64) -> Option<(PhysAddr, u64, bool)> {
         let leaf = self.find_leaf(mem, gpa)?;
@@ -762,6 +901,7 @@ impl NestedPageTable {
             let mut addr = gpa;
             while addr < end {
                 let leaf = self.find_leaf(mem, addr).ok_or(HalError::NotMapped)?;
+                if is_external_frame(leaf.entry) { return Err(HalError::AlreadyMapped); }
                 let size = 1u64 << (12 + 9 * leaf.level);
                 if addr % size != 0 || size > end - addr {
                     return Err(HalError::UnalignedAddress);
@@ -807,6 +947,8 @@ impl NestedPageTable {
                 continue;
             }
             if level == 0 || (level == 1 && self.entry_huge(entry)) {
+                // Neither shared pins nor assigned BARs can be inherited.
+                if is_external_frame(entry) { return Err(HalError::AlreadyMapped); }
                 mem.table_mut(dst)[slot] = Self::shared_leaf(entry);
             } else {
                 if self.entry_huge(entry) {
@@ -831,6 +973,7 @@ impl NestedPageTable {
     pub unsafe fn split_2m<M: AtomicPageTableMem>(&self, mem: &mut M, gpa: u64) -> Result<(), HalError> {
         loop {
             let leaf = self.find_leaf(mem, gpa).ok_or(HalError::NotMapped)?;
+            if is_mmio_frame(leaf.entry) { return Err(HalError::AlreadyMapped); }
             match leaf.level {
                 0 => return Ok(()),
                 1 => {}
@@ -859,7 +1002,7 @@ impl NestedPageTable {
     #[allow(unsafe_code)]
     pub unsafe fn replace_leaf_4k<M: AtomicPageTableMem>(&self, mem: &M, gpa: u64, expected: u64, new: u64) -> Result<(), u64> {
         let leaf = self.find_leaf(mem, gpa).ok_or(0u64)?;
-        if leaf.level != 0 {
+        if leaf.level != 0 || is_external_frame(leaf.entry) || is_external_frame(new) {
             return Err(leaf.entry);
         }
         mem.table_atomic(leaf.table)[leaf.slot]
@@ -869,7 +1012,7 @@ impl NestedPageTable {
 
     /// Post-order teardown visits every mapped leaf with `(hpa, is_huge_2m,
     /// flags)` and frees every table including the root. The callback must
-    /// leave shared backing frames to their template.
+    /// leave shared backing frames, pins and MMIO to their respective owners.
     ///
     /// # Safety
     /// No vCPU may still be referencing `self.root_pa` (caller must flush NPT/EPT first).
@@ -1032,6 +1175,293 @@ mod tests {
         assert_eq!(svm_attrib_to_vmx_ar(0x008B), 0x008B);
         assert_eq!(svm_attrib_to_vmx_ar(0x0000), 1 << 16);
         assert_eq!(vmx_ar_to_svm_attrib(1 << 16), 0);
+    }
+
+    #[test]
+    fn shared_bar_follows_high_ram_and_fits_nested_paging() {
+        let bar = SHARED_FRAME_BAR_SIZE;
+        assert_eq!(shared_frame_aperture(0, 40), Some(2 * bar..1 << 40));
+        assert_eq!(shared_frame_bar(2 * bar, 40), Some(2 * bar..3 * bar));
+        assert_eq!(shared_frame_bar(2 * bar + SIZE_4K, 34), Some(3 * bar..4 * bar));
+        assert_eq!(shared_frame_bar(3 * bar + SIZE_4K, 34), None);
+        assert_eq!(shared_frame_bar((1 << 48) - bar, 52), Some((1 << 48) - bar..1 << 48));
+        assert_eq!(shared_frame_bar((1 << 48) - bar + 1, 52), None);
+        assert_eq!(shared_frame_aperture(u64::MAX, 48), None);
+        assert_eq!(shared_frame_aperture(0, 64), None);
+        assert_eq!(shared_frame_bar(0, 33), None);
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn shared_frame_publication_rolls_back_each_missing_level() {
+        for format in [NestedPtFormat::AmdNpt, NestedPtFormat::IntelEpt] {
+            for fail in 1..=3 {
+                let mut mem = MockNestedPtMem { fail_after: Some(fail), ..Default::default() };
+                let mut pt = NestedPageTable::new(&mut mem, format, 40).unwrap();
+                let gpa = shared_frame_bar(0, 40).unwrap().start;
+                let pa = PhysAddr(0x20_0000);
+                // SAFETY: all tables belong to this isolated mock tree.
+                unsafe {
+                    for (at, addr) in [(gpa + 1, pa.0), (1 << 40, pa.0), (gpa, 0), (gpa, pa.0 + 1), (gpa, 1 << 40)] {
+                        assert_eq!(pt.import_shared_frame(&mut mem, at, PhysAddr(addr)), Err(HalError::InvalidArg));
+                    }
+                    assert_eq!(pt.import_shared_frame(&mut mem, gpa, pa), Err(HalError::OutOfMemory));
+                    assert_eq!(pt.translate(&mem, gpa), None);
+                    assert_eq!(mem.live_pt.len(), 1);
+                    mem.fail_after = None;
+                    pt.import_shared_frame(&mut mem, gpa, pa).unwrap();
+                    assert_eq!(pt.import_shared_frame(&mut mem, gpa, PhysAddr(pa.0 + SIZE_4K)), Err(HalError::AlreadyMapped));
+                    assert_eq!(mem.live_pt.len(), 4);
+                    let mut pins = Vec::new();
+                    pt.teardown_all(&mut mem, |p, huge, flags| {
+                        assert!(!huge && is_shared_frame(flags));
+                        pins.push(p);
+                    });
+                    assert_eq!(pins, [pa]);
+                    assert!(mem.live_pt.is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn shared_frame_revoke_is_atomic_across_tables_and_failed_shootdown() {
+        for format in [NestedPtFormat::AmdNpt, NestedPtFormat::IntelEpt] {
+            let mut mem = MockNestedPtMem::default();
+            let mut pt = NestedPageTable::new(&mut mem, format, 40).unwrap();
+            let a = shared_frame_bar(0, 40).unwrap().start + SIZE_2M - SIZE_4K;
+            let b = a + SIZE_4K;
+            let flags = NPT_EPT_SHARED | match format {
+                NestedPtFormat::AmdNpt => PTE_PRESENT | PTE_USER | PTE_WRITABLE | PTE_NX,
+                NestedPtFormat::IntelEpt => EPT_READ | EPT_WRITE | EPT_MT_WB | EPT_IPAT,
+            };
+            let first = PhysAddr(0x50_0000);
+            let second = PhysAddr(0x60_0000);
+            // SAFETY: the mock has exclusive ownership, with no live walkers.
+            unsafe {
+                pt.map_2m(&mut mem, 0, PhysAddr(SIZE_2M), NestedPerms::RWX).unwrap();
+                pt.map_4k(&mut mem, b + SIZE_4K, PhysAddr(0x70_0000), NestedPerms::RW).unwrap();
+                assert_eq!(pt.import_shared_frame(&mut mem, SIZE_4K, first), Err(HalError::AlreadyMapped));
+                pt.import_shared_frame(&mut mem, a, first).unwrap();
+                assert_eq!(pt.revoke_shared_frames(&mut mem, a, 2 * SIZE_4K, || panic!(), |_| panic!()), Err(HalError::NotMapped));
+                pt.import_shared_frame(&mut mem, b, second).unwrap();
+                assert_eq!(pt.translate(&mem, a), Some((first, flags, false)));
+                assert_eq!(pt.translate(&mem, b), Some((second, flags, false)));
+                assert_eq!(pt.protect_range(&mut mem, a, SIZE_4K, NestedPerms::RWX, 0), Err(HalError::AlreadyMapped));
+                assert_eq!(pt.unmap_leaf(&mut mem, a), Err(HalError::AlreadyMapped));
+                assert_eq!(pt.replace_leaf_4k(&mem, a, first.0 | flags, 0), Err(first.0 | flags));
+                let table_count = mem.live_pt.len();
+                assert!(matches!(pt.clone_shared(&mut mem), Err(HalError::AlreadyMapped)));
+                assert_eq!(mem.live_pt.len(), table_count);
+                for (at, len) in [(a, 0), (a + 1, SIZE_4K), (a, 1), (a, u64::MAX)] {
+                    assert_eq!(pt.revoke_shared_frames(&mut mem, at, len, || panic!(), |_| panic!()), Err(HalError::InvalidArg));
+                }
+                assert_eq!(pt.revoke_shared_frames(&mut mem, a, 3 * SIZE_4K, || panic!(), |_| panic!()), Err(HalError::NotMapped));
+                assert_eq!(pt.revoke_shared_frames(&mut mem, a, 2 * SIZE_4K, || Err(HalError::Io), |_| panic!()), Err(HalError::Io));
+                assert_eq!(pt.translate(&mem, a), Some((first, flags, false)));
+                assert_eq!(pt.translate(&mem, b), Some((second, flags, false)));
+                let mut released = Vec::new();
+                let ready = core::cell::Cell::new(false);
+                pt.revoke_shared_frames(&mut mem, a, 2 * SIZE_4K, || { ready.set(true); Ok(()) }, |pa| {
+                    assert!(ready.get());
+                    released.push(pa);
+                }).unwrap();
+                assert_eq!(released, [first, second]);
+                assert_eq!(pt.translate(&mem, a), None);
+                assert_eq!(pt.translate(&mem, b), None);
+                assert_eq!(pt.translate(&mem, b + SIZE_4K).unwrap().0, PhysAddr(0x70_0000));
+                assert_eq!(pt.revoke_shared_frames(&mut mem, a, SIZE_4K, || panic!(), |_| panic!()), Err(HalError::NotMapped));
+                pt.import_shared_frame(&mut mem, a, second).unwrap();
+                assert_eq!(pt.translate(&mem, a), Some((second, flags, false)));
+                pt.teardown_all(&mut mem, |_, _, _| {});
+                assert!(mem.live_pt.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn assigned_bar_cache_types_traps_and_synchronous_revocation() {
+        let gpa = (8 << 30) + SIZE_2M - SIZE_4K;
+        let hpa = (12 << 30) + SIZE_2M - SIZE_4K;
+        let len = SIZE_2M + 2 * SIZE_4K;
+        let gap_end = len + SIZE_4K;
+        let ranges = [
+            NestedRange { gpa, hpa: PhysAddr(hpa), len },
+            NestedRange { gpa: gpa + gap_end, hpa: PhysAddr(hpa + gap_end), len: 2 * SIZE_4K },
+        ];
+        for format in [NestedPtFormat::AmdNpt, NestedPtFormat::IntelEpt] {
+            let mut mem = MockNestedPtMem::default();
+            let mut pt = NestedPageTable::new(&mut mem, format, 40).unwrap();
+            let (access, ad) = match format {
+                NestedPtFormat::AmdNpt => (PTE_PRESENT | PTE_WRITABLE | PTE_USER | PTE_NX
+                    | crate::paging::PTE_PCD | crate::paging::PTE_PWT, 3 << 5),
+                NestedPtFormat::IntelEpt => (EPT_READ | EPT_WRITE | EPT_IPAT, 3 << 8),
+            };
+            let flags = access | NPT_EPT_SHARED | NPT_EPT_READONLY;
+            assert!(is_mmio_frame(flags) && !is_shared_frame(flags));
+            let mut flushes = 0;
+            // SAFETY: synthetic device addresses and all table pages are
+            // exclusively controlled by this test, with no live walkers.
+            unsafe {
+                pt.map_mmio_ranges(&mut mem, &ranges, true, || { flushes += 1; Ok(()) }).unwrap();
+                assert_eq!(flushes, 1);
+                for off in [0, SIZE_4K, SIZE_2M, len - 1, gap_end, gap_end + SIZE_4K] {
+                    let huge = (SIZE_4K..SIZE_4K + SIZE_2M).contains(&off);
+                    let bits = if huge { flags | PTE_HUGE } else { flags };
+                    assert_eq!(pt.translate(&mem, gpa + off), Some((PhysAddr(hpa + off), bits, huge)));
+                }
+                for off in [len, gap_end - 1, gap_end + 2 * SIZE_4K] {
+                    assert_eq!(pt.translate(&mem, gpa + off), None);
+                }
+                assert_eq!(pt.map_4k(&mut mem, gpa, PhysAddr(SIZE_2M), NestedPerms::RW), Err(HalError::AlreadyMapped));
+                assert_eq!(pt.import_shared_frame(&mut mem, gpa, PhysAddr(SIZE_2M)), Err(HalError::AlreadyMapped));
+                assert_eq!(pt.revoke_shared_frames(&mut mem, gpa, SIZE_4K, || panic!(), |_| panic!()), Err(HalError::NotMapped));
+                assert_eq!(pt.private_ram_ranges(&mem, gpa, len), Err(HalError::InvalidArg));
+                assert_eq!(pt.protect_range(&mut mem, gpa, len, NestedPerms::RWX, 0), Err(HalError::AlreadyMapped));
+                assert_eq!(pt.split_2m(&mut mem, gpa + SIZE_4K), Err(HalError::AlreadyMapped));
+                assert_eq!(pt.unmap_leaf(&mut mem, gpa), Err(HalError::AlreadyMapped));
+                assert_eq!(pt.replace_leaf_4k(&mem, gpa, hpa | flags, 0), Err(hpa | flags));
+                let live = mem.live_pt.clone();
+                assert!(matches!(pt.clone_shared(&mut mem), Err(HalError::AlreadyMapped)));
+                assert_eq!(mem.live_pt, live);
+
+                let mut wrong = ranges;
+                wrong[1].hpa.0 += SIZE_4K;
+                assert_eq!(pt.revoke_mmio_ranges(&mut mem, &wrong, || panic!()), Err(HalError::NotMapped));
+                let partial = NestedRange { gpa: gpa + SIZE_4K, hpa: PhysAddr(hpa + SIZE_4K), len: SIZE_4K };
+                assert_eq!(pt.revoke_mmio_ranges(&mut mem, &[partial], || panic!()), Err(HalError::UnalignedAddress));
+                let huge = pt.find_leaf(&mem, gpa + SIZE_4K).unwrap();
+                mem.table_mut(huge.table)[huge.slot] |= ad;
+                assert_eq!(pt.revoke_mmio_ranges(&mut mem, &ranges, || Err(HalError::Io)), Err(HalError::Io));
+                assert_eq!(mem.live_pt, live);
+                assert_eq!(pt.translate(&mem, gpa), Some((PhysAddr(hpa), flags, false)));
+                assert_eq!(pt.translate(&mem, partial.gpa), Some((partial.hpa, flags | PTE_HUGE | ad, true)));
+                assert_eq!(pt.translate(&mem, ranges[1].gpa), Some((ranges[1].hpa, flags, false)));
+                pt.revoke_mmio_ranges(&mut mem, &ranges, || { flushes += 1; Ok(()) }).unwrap();
+                assert_eq!(flushes, 2);
+                assert_eq!(mem.live_pt.len(), 1);
+                assert_eq!(pt.translate(&mem, gpa), None);
+                assert_eq!(pt.translate(&mem, partial.gpa), None);
+                assert_eq!(pt.translate(&mem, ranges[1].gpa), None);
+
+                pt.map_mmio_ranges(&mut mem, &ranges, false, || Ok(())).unwrap();
+                assert_eq!(pt.translate(&mem, partial.gpa), Some((partial.hpa, flags, false)));
+                let mut devices = 0;
+                pt.teardown_all(&mut mem, |_, huge, bits| {
+                    assert!(!huge && is_mmio_frame(bits) && bits & NPT_EPT_SHARED != 0);
+                    devices += 1;
+                });
+                assert_eq!(devices, 516);
+                assert!(mem.live_pt.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn assigned_bar_overlap_and_failed_publication_leave_original_tree() {
+        let first = NestedRange { gpa: 8 << 30, hpa: PhysAddr(16 << 30), len: SIZE_2M };
+        let second = NestedRange { gpa: 9 << 30, hpa: PhysAddr(17 << 30), len: SIZE_4K };
+        for format in [NestedPtFormat::AmdNpt, NestedPtFormat::IntelEpt] {
+            let mut mem = MockNestedPtMem::default();
+            let mut pt = NestedPageTable::new(&mut mem, format, 40).unwrap();
+            // SAFETY: only this test has access to the mock tables and backing.
+            unsafe {
+                pt.map_2m(&mut mem, 0, PhysAddr(2 * SIZE_2M), NestedPerms::RWX).unwrap();
+                pt.import_shared_frame(&mut mem, SIZE_2M, PhysAddr(4 * SIZE_2M)).unwrap();
+                let live = mem.live_pt.clone();
+                for bad in [
+                    NestedRange { len: 0, ..second },
+                    NestedRange { gpa: 1 << 40, ..second },
+                    NestedRange { hpa: PhysAddr(1 << 40), ..second },
+                    NestedRange { hpa: PhysAddr(0), ..second },
+                    NestedRange { hpa: PhysAddr(1), ..second },
+                    NestedRange { gpa: u64::MAX - SIZE_4K + 1, ..second },
+                    NestedRange { hpa: PhysAddr(u64::MAX - SIZE_4K + 1), ..second },
+                ] {
+                    assert_eq!(pt.map_mmio_ranges(&mut mem, &[first, bad], true, || panic!()), Err(HalError::InvalidArg));
+                }
+                for bad in [
+                    NestedRange { gpa: SIZE_4K, ..second },
+                    NestedRange { gpa: SIZE_2M, ..second },
+                    NestedRange { hpa: PhysAddr(2 * SIZE_2M + SIZE_4K), ..second },
+                    NestedRange { hpa: PhysAddr(4 * SIZE_2M), ..second },
+                    NestedRange { hpa: pt.root_pa(), ..second },
+                    NestedRange { gpa: first.gpa + SIZE_4K, ..second },
+                    NestedRange { hpa: PhysAddr(first.hpa.0 + SIZE_4K), ..second },
+                ] {
+                    assert_eq!(pt.map_mmio_ranges(&mut mem, &[first, bad], true, || panic!()), Err(HalError::AlreadyMapped));
+                }
+                // First range needs a PD, second a separate PD and PT.
+                for remaining in 0..3 {
+                    mem.fail_after = Some(mem.frames.len() + remaining);
+                    assert_eq!(pt.map_mmio_ranges(&mut mem, &[first, second], true, || panic!()), Err(HalError::OutOfMemory));
+                    assert_eq!(mem.live_pt, live);
+                    assert_eq!(pt.translate(&mem, first.gpa), None);
+                    assert_eq!(pt.translate(&mem, second.gpa), None);
+                }
+                mem.fail_after = None;
+                pt.map_4k(&mut mem, first.gpa, PhysAddr(6 * SIZE_2M), NestedPerms::RW).unwrap();
+                pt.unmap_leaf(&mut mem, first.gpa).unwrap();
+                let with_empty_pt = mem.live_pt.clone();
+                assert_eq!(pt.map_mmio_ranges(&mut mem, &[first, second], true, || Err(HalError::Io)), Err(HalError::Io));
+                assert_eq!(mem.live_pt, with_empty_pt);
+                assert_eq!(pt.translate(&mem, first.gpa), None);
+                assert_eq!(pt.translate(&mem, second.gpa), None);
+                pt.map_mmio_ranges(&mut mem, &[first, second], true, || Ok(())).unwrap();
+                assert!(!pt.translate(&mem, first.gpa).unwrap().2);
+                pt.revoke_mmio_ranges(&mut mem, &[first, second], || Ok(())).unwrap();
+                assert_eq!(mem.live_pt, live);
+                assert_eq!(pt.translate(&mem, 0).unwrap().0, PhysAddr(2 * SIZE_2M));
+                assert!(is_shared_frame(pt.translate(&mem, SIZE_2M).unwrap().1));
+                pt.teardown_all(&mut mem, |_, _, bits| assert!(!is_mmio_frame(bits)));
+                assert!(mem.live_pt.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn private_dma_runs_require_complete_non_aliased_writable_ram() {
+        let ram = 8 * SIZE_2M;
+        let tail = SIZE_2M + SIZE_4K;
+        let len = tail + SIZE_4K;
+        for format in [NestedPtFormat::AmdNpt, NestedPtFormat::IntelEpt] {
+            let mut mem = MockNestedPtMem::default();
+            let mut pt = NestedPageTable::new(&mut mem, format, 40).unwrap();
+            // SAFETY: all simulated translations remain inside the owned mock tree.
+            unsafe {
+                pt.map_2m(&mut mem, 0, PhysAddr(ram), NestedPerms::RWX).unwrap();
+                pt.map_4k(&mut mem, tail, PhysAddr(6 * SIZE_2M), NestedPerms::RW).unwrap();
+                assert_eq!(pt.private_ram_ranges(&mem, 0, len), Err(HalError::NotMapped));
+                assert_eq!(pt.private_ram_ranges(&mem, SIZE_4K, SIZE_4K), Err(HalError::UnalignedAddress));
+                pt.map_4k(&mut mem, SIZE_2M, PhysAddr(ram + SIZE_2M), NestedPerms::RW).unwrap();
+                let huge = pt.find_leaf(&mem, 0).unwrap();
+                let ad = if format == NestedPtFormat::AmdNpt { 3 << 5 } else { 3 << 8 };
+                mem.table_mut(huge.table)[huge.slot] |= ad;
+                assert_eq!(pt.private_ram_ranges(&mem, 0, len).unwrap(), [
+                    NestedRange { gpa: 0, hpa: PhysAddr(ram), len: tail },
+                    NestedRange { gpa: tail, hpa: PhysAddr(6 * SIZE_2M), len: SIZE_4K },
+                ]);
+                pt.map_4k(&mut mem, len, PhysAddr(ram + SIZE_4K), NestedPerms::RW).unwrap();
+                assert_eq!(pt.private_ram_ranges(&mem, 0, len), Err(HalError::AlreadyMapped));
+                assert_eq!(pt.private_ram_ranges(&mem, 0, len + SIZE_4K), Err(HalError::AlreadyMapped));
+                pt.unmap_leaf(&mut mem, len).unwrap();
+                pt.map_4k(&mut mem, len, pt.root_pa(), NestedPerms::RW).unwrap();
+                assert_eq!(pt.private_ram_ranges(&mem, len, SIZE_4K), Err(HalError::AlreadyMapped));
+                pt.unmap_leaf(&mut mem, len).unwrap();
+                pt.import_shared_frame(&mut mem, len, PhysAddr(12 * SIZE_2M)).unwrap();
+                assert_eq!(pt.private_ram_ranges(&mem, len, SIZE_4K), Err(HalError::InvalidArg));
+                pt.protect_range(&mut mem, tail, SIZE_4K, NestedPerms::RO, 0).unwrap();
+                assert_eq!(pt.private_ram_ranges(&mem, 0, len), Err(HalError::InvalidArg));
+                pt.protect_range(&mut mem, 0, SIZE_2M, NestedPerms::RX, NPT_EPT_SHARED).unwrap();
+                assert_eq!(pt.private_ram_ranges(&mem, 0, SIZE_2M), Err(HalError::InvalidArg));
+                pt.teardown_all(&mut mem, |_, _, _| {});
+                assert!(mem.live_pt.is_empty());
+            }
+        }
     }
 
     #[test]

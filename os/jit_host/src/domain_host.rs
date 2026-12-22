@@ -5,7 +5,8 @@
 //! the requested app from the WM's generation or compiles it from `/src` (`MKPGIT01`),
 //! enters it under `makepad_hal::with_launch`, and streams compile/run progress
 //! back to the WM via `Hal::report_domain`. Each launch keeps its own progress and cancellation
-//! and ends with one result.
+//! and ends with one result. Beside a scope, the host itself starts the WM this way
+//! (`start_desktop`), linked from the scope's generation when that holds it.
 
 use makepad_hal::{domain_state, with_caps, with_launch, Caps, DomainHost, DomainLaunch, Hal};
 use makepad_os_core::boot_splash::{LaunchPhases, LaunchProgress};
@@ -38,14 +39,34 @@ static PHASES: LaunchPhases = LaunchPhases(&[
     ("main", 40),
 ]);
 
+/// A launch linked from the pool's stored code (`PoolLaunch::start_child`): mapping its stored
+/// image and linking it take the time between its package graph and its main.
+static DIRECT_PHASES: LaunchPhases = LaunchPhases(&[
+    ("package graph", 20),
+    ("map", 560),
+    ("link", 380),
+    ("main", 40),
+]);
+
+/// How far a running app's launch view goes before the app's first frame, in percent.
+const STARTING_PCT: f32 = 95.0;
+
+/// How often running domains' JIT activity is checked: each frame at 60 fps while one of them
+/// has yet to present its first frame (its launch view counts its functions), else less often.
+const LAUNCH_TICK: Duration = Duration::from_nanos(16_666_667);
+const WATCH_TICK: Duration = Duration::from_millis(50);
+
 /// How often a launch waiting for the JIT's front end shows its progress and checks for a stop.
 const JIT_WAIT_TICK: Duration = Duration::from_millis(100);
 
 static REGISTERED: Once = Once::new();
+/// The host `register` set up: the HAL's, and the one the host starts the desktop with.
+static DOMAIN_HOST: OnceLock<Arc<BaremetalDomainHost>> = OnceLock::new();
 
-/// The run's generation, held until power-off: a linked WM runs it, a cold
-/// WM published it. Children link from the newest generation on this seal
-/// and source fence, each under a lease of its own.
+/// The run's generation, held until power-off: a linked boot app (the WM or a
+/// scope) runs it, a cold one published it. The WM's children, and the WM
+/// beside a scope, link from the newest generation on this seal and source
+/// fence, each under a lease of its own.
 pub(crate) struct PoolLaunch {
     pub lease: PoolGenerationLease<PoolPublisher<PoolStore>>,
     pub seal: AppSeal,
@@ -63,11 +84,13 @@ pub(crate) struct PoolLaunch {
 pub(crate) static POOL_LAUNCH: OnceLock<PoolLaunch> = OnceLock::new();
 
 impl PoolLaunch {
+    /// Links `app` from the run's generation: a WM's child, or beside the scope the WM or another
+    /// window of the scope's app.
     fn start_child(&self, app: PoolApp, spec: &AppSpec, loader: &Launch) -> Result<u32, String> {
         let _hold = o3_prewarm::lifecycle().hold();
         crate::provided_host::check_pool_receiver(self.pal).map_err(|e| e.to_string())?;
         let target = PoolTarget::parse(&relax_compiler::codegen_id::target_tag()).ok_or("unknown pool partition")?;
-        let seal = app.child_seal(target, &self.seal).map_err(|e| e.to_string())?;
+        let seal = crate::app_boot::desktop_beside::launch_seal(target, app, &self.seal).map_err(|e| e.to_string())?;
         let abi = relax_compiler::codegen_id::pool_abi().0;
         let host = {
             use std::collections::hash_map::Entry;
@@ -84,9 +107,14 @@ impl PoolLaunch {
         };
         let demand = PoolDemandRequest { facts: facts.clone(), abi_flags: self.abi_flags, reach: Default::default(), cancel: loader.stopped.clone() };
         let run = domain::RunGeneration { lease: &self.lease, seal: self.seal };
-        domain::start_pooled_in_run(spec, loader.domain, run, &request, demand, || {
+        loader.direct.store(true, Ordering::Release);
+        // Each child keeps its startup cohort beside the WM's (`/cache/startup/<app>.order`).
+        domain::start_pooled_in_run(spec, loader.domain, run, &request, demand, Some(std::path::Path::new("/cache")), || {
             jit_cache::source_versions(self.pal) == Some((self.source.sequence, self.overlay_gen))
-        }).map_err(|e| e.to_string())
+        }).map_err(|e| {
+            loader.direct.store(false, Ordering::Release);
+            e.to_string()
+        })
     }
 }
 
@@ -147,6 +175,8 @@ struct Launch {
     /// Only the source path loads a catalog package into the resident front.
     loading_child: OnceLock<&'static makepad_os_core::jit_prewarm::PrewarmAppSpec>,
     progress: Mutex<LaunchProgress>,
+    /// Linked from the pool's stored code: its phases are `DIRECT_PHASES`.
+    direct: AtomicBool,
     /// the phases entered, each with when it began after `started`
     entered: Mutex<Vec<(&'static str, Duration)>>,
 }
@@ -158,7 +188,7 @@ impl Launch {
         let launch = Arc::new(Self {
             domain, app: app.to_string(), started: Instant::now(),
             stopped: Arc::default(), loading_child: OnceLock::new(), progress: Mutex::new(LaunchProgress::default()),
-            entered: Mutex::new(Vec::new()),
+            direct: AtomicBool::new(false), entered: Mutex::new(Vec::new()),
         });
         let mut launches = lock(&LAUNCHES);
         launches.retain(|(id, _)| *id != domain);
@@ -177,15 +207,16 @@ impl Launch {
     /// Reports `phase` with `text`, `done` of `total` inside it when they are known: never after
     /// the launch's end, and the bar never moves back.
     fn report(&self, phase: &str, count: Option<(u64, u64)>, text: &str) {
-        let at = PHASES.index(phase);
+        let phases = if self.direct.load(Ordering::Acquire) { &DIRECT_PHASES } else { &PHASES };
+        let at = phases.index(phase);
         let permille = {
             let mut progress = lock(&self.progress);
             let entered = match at {
-                Some(i) => progress.enter(&PHASES, i),
+                Some(i) => progress.enter(phases, i),
                 None => (!progress.ended()).then(|| progress.permille()),
             };
             match count {
-                Some((done, total)) if entered.is_some() => progress.count(&PHASES, done, total),
+                Some((done, total)) if entered.is_some() => progress.count(phases, done, total),
                 _ => entered,
             }
         };
@@ -193,10 +224,10 @@ impl Launch {
             if let Some(i) = at {
                 let mut entered = lock(&self.entered);
                 if entered.last().is_none_or(|&(last, _)| last != phase) {
-                    entered.push((PHASES.0[i].0, self.started.elapsed()));
+                    entered.push((phases.0[i].0, self.started.elapsed()));
                 }
             }
-            let at = at.unwrap_or(PHASES.0.len()) as u32;
+            let at = at.unwrap_or(phases.0.len()) as u32;
             report_progress(self.domain, domain_state::COMPILING, at, f32::from(permille) / 10.0, text);
         }
     }
@@ -224,7 +255,7 @@ impl Launch {
 /// before either.
 fn launch_path(entered: &[(&'static str, Duration)]) -> &'static str {
     let legacy = entered.iter().any(|&(phase, _)| matches!(phase, "package graph" | "resolve" | "build scripts" | "loading crates" | "load"));
-    let linked = entered.iter().any(|&(phase, _)| matches!(phase, "link" | "main"));
+    let linked = entered.iter().any(|&(phase, _)| matches!(phase, "map" | "link" | "main"));
     match (legacy, linked) {
         (true, _) => "legacy",
         (false, true) => "direct",
@@ -261,26 +292,35 @@ struct BaremetalDomainHost {
 impl BaremetalDomainHost {
     fn launch(&self, launch: DomainLaunch) -> Result<(), String> {
         let domain = launch.domain;
+        // The WM started by the host beside the boot app (no parent session) is the desktop:
+        // a privileged session on a head of its own, and the parent of what it launches.
+        let desktop = launch.parent == 0 && is_desktop_app(&launch.app);
         let hook = launch.clone();
         let around: Around = Arc::new(move |run: &mut dyn FnMut()| {
             // Relax has entered the child on this thread. Keep admission scoped
             // to its main even when cancellation skips the app's constructors.
-            let _services = crate::service_host::attach(domain)
+            let services = if desktop { crate::service_host::attach_wm(domain) } else { crate::service_host::attach(domain) };
+            let _services = services
                 .inspect_err(|error| eprintln!("[domain-host] domain={domain} services unavailable: {error:?}"))
                 .ok();
-            with_caps(Caps { privileged: false }, || with_launch(&hook, || run()))
+            with_caps(Caps { privileged: desktop }, || with_launch(&hook, || run()))
         });
         let child = PoolApp::child(&launch.app);
         let catalog = child.and_then(PoolApp::child_spec);
+        // The WM's app id (`makepad-wm`) is not its package (`makepad-app-wm`).
+        let known = catalog.or_else(|| makepad_os_core::jit_prewarm::find_prewarm_app(&launch.app));
+        let pooled = if desktop { Some(PoolApp::Wm) } else {
+            child.or_else(|| known.and_then(|app| jit_cache::pool_app(app.app_id)).filter(|&app| app == PoolApp::Dso))
+        };
         let spec = AppSpec {
-            package: catalog.map_or(launch.app.as_str(), |app| app.package_name).to_string(),
-            cargo_flags: catalog.or_else(|| makepad_os_core::jit_prewarm::find_prewarm_app(&launch.app))
-                .map(|app| app.cargo_flags()).unwrap_or_default(),
+            package: known.map_or(launch.app.as_str(), |app| app.package_name).to_string(),
+            cargo_flags: known.map(|app| app.cargo_flags()).unwrap_or_default(),
             args: launch.args.split_terminator('\0').map(str::to_string).collect(),
             parent: (launch.parent != 0).then_some(launch.parent),
             id: Some(domain),
             around: Some(around),
-            background_load: false,
+            // The desktop beside the scope loads from source between the scope's frames.
+            background_load: desktop,
             ..Default::default()
         };
         domain::prepare(&spec).map_err(|e| e.join(" | "))?;
@@ -294,7 +334,7 @@ impl BaremetalDomainHost {
             .spawn(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     // Waiting for the front requests hydration, so try the pinned image first.
-                    if let (Some(pool), Some(app)) = (POOL_LAUNCH.get(), child) {
+                    if let (Some(pool), Some(app)) = (POOL_LAUNCH.get(), pooled) {
                         match pool.start_child(app, &spec, &loader) {
                             Ok(id) => return Ok(id),
                             Err(why) if !loader.stopped() =>
@@ -330,6 +370,23 @@ impl BaremetalDomainHost {
         }
         Ok(())
     }
+}
+
+fn is_desktop_app(app: &str) -> bool {
+    app.strip_prefix("makepad-").unwrap_or(app).eq_ignore_ascii_case("wm")
+}
+
+/// Starts the desktop, the WM (`wm`), beside the boot app: a root domain of the host's,
+/// privileged, on a head of its own (`launch`). It links from the run's generation when that
+/// holds the WM, else it loads from source; its crash or exit closes its session and nothing else.
+/// `register` comes first.
+pub(crate) fn start_desktop(wm: &'static makepad_os_core::jit_prewarm::PrewarmAppSpec) -> Result<u32, String> {
+    let host = DOMAIN_HOST.get().ok_or("no domain host is registered")?;
+    let launch = Hal::global().with_world(|world| world.start_domain(makepad_hal::session::HOST, 0, wm.app_id.to_string(), String::new()));
+    let domain = launch.domain;
+    host.start(launch).map(|()| domain).inspect_err(|e| {
+        Hal::global().report_domain(domain, domain_state::CRASHED, 0, 0.0, e);
+    })
 }
 
 impl DomainHost for BaremetalDomainHost {
@@ -392,7 +449,7 @@ fn observe(id: domain::DomainId, state: &DomainState) {
                 launch.end("running");
                 if let Some(&app) = launch.loading_child.get() { o3_prewarm::note_child_loaded(app); }
             }
-            report_progress(id, domain_state::RUNNING, 0, 99.0, "starting app");
+            report_progress(id, domain_state::RUNNING, 0, STARTING_PCT, "starting app");
             if id != 0 {
                 let mut running = lock(&RUNNING);
                 running.push(Watch { id, stall: domain::CompileStall::default(), published: 0 });
@@ -434,21 +491,25 @@ static RUNNING_CHANGED: AtomicBool = AtomicBool::new(false);
 
 fn watch_compiles() {
     let mut watches = Vec::new();
+    let mut tick = WATCH_TICK;
     loop {
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(tick);
         if RUNNING_CHANGED.load(Ordering::Acquire) {
             let running = lock(&RUNNING);
             watches.clone_from(&running);
             RUNNING_CHANGED.store(false, Ordering::Release);
         }
         let now = relax_compiler::jit::wall_ns();
+        tick = WATCH_TICK;
         for (i, watch) in watches.iter_mut().enumerate() {
             let id = watch.id;
             let (active, since, total) = domain::compile_state(id);
             let edge = watch.stall.update(now, active, since);
             // Keep the launch view's progress until first present. Count
             // demand in shared crates too, without scanning the install log.
-            let progress = total != watch.published && !watch.stall.busy() && domain::awaiting_first_present(id);
+            let launching = domain::awaiting_first_present(id);
+            if launching { tick = LAUNCH_TICK; }
+            let progress = total != watch.published && !watch.stall.busy() && launching;
             watch.published = total;
             if edge.is_none() && !progress { continue; }
             let mut running = lock(&RUNNING);
@@ -457,7 +518,7 @@ fn watch_compiles() {
             match edge {
                 Some(true) => report_progress(id, domain_state::RUNNING, total, 0.0, "jit-busy: JIT compiling…"),
                 Some(false) => report_progress(id, domain_state::RUNNING, total, 1.0, ""),
-                None => report_progress(id, domain_state::RUNNING, total, 99.0, &format!("JIT   +{total} functions of this app")),
+                None => report_progress(id, domain_state::RUNNING, total, STARTING_PCT, &format!("JIT   +{total} functions of this app")),
             };
         }
     }
@@ -467,7 +528,8 @@ fn watch_compiles() {
 pub fn register(hydrate: Arc<relax_compiler::jit::HydrateGate>) {
     REGISTERED.call_once(|| {
         let _kept = relax_compiler::zone_alloc::kept();
-        Hal::global().set_domain_host(Arc::new(BaremetalDomainHost { hydrate }));
+        let host = DOMAIN_HOST.get_or_init(|| Arc::new(BaremetalDomainHost { hydrate }));
+        Hal::global().set_domain_host(host.clone());
         relax_api::set_app_call(relax_compiler::jit::app_call);
         domain::set_run_end_wake(|| Hal::global().wake());
         makepad_hal::call_scope::set_call_scope(makepad_hal::call_scope::CallScope {

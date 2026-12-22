@@ -39,6 +39,7 @@ impl Software {
         ensure(mem.host.is_some() && base < mem.len)?;
         let mut words = self.kernels.get(&kernel.0).ok_or(Fatal)?.get(5..).ok_or(Fatal)?;
         let mut values = HashMap::<u32, u32>::new();
+        let mut arrays = HashSet::new();
         let mut pointers = HashMap::<u32, u64>::new();
         let mut buffer = None;
         let mut local = false;
@@ -58,8 +59,18 @@ impl Software {
                 (54, _) => ensure(local && main)?,
                 (56, []) => return ensure(words.is_empty()),
                 (59, [_, var, 12]) => ensure(buffer.replace(*var).is_none())?,
-                (65, [_, dst, var, member, index]) => {
-                    ensure(Some(*var) == buffer && value(member)? == 0)?;
+                // OpAccessChain can select the block's runtime array and
+                // index it in one instruction or in two separate steps.
+                (65, [_, dst, var, member]) if Some(*var) == buffer => {
+                    ensure(value(member)? == 0)?;
+                    arrays.insert(*dst);
+                }
+                (65, [_, dst, var, path @ ..]) => {
+                    let index = match path {
+                        [member, index] if Some(*var) == buffer && value(member)? == 0 => index,
+                        [index] if arrays.contains(var) => index,
+                        _ => return Err(Fatal),
+                    };
                     let offset = base.checked_add(u64::from(value(index)?) * 4).ok_or(Fatal)?;
                     ensure(offset.checked_add(4).is_some_and(|end| end <= mem.len))?;
                     pointers.insert(*dst, offset);

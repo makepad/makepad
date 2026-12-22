@@ -232,8 +232,9 @@ impl PkgSummary {
         self.can_make_usb() && self.has(names::COMMERCIAL_PACK)
     }
 
+    /// Everything over ADB: the recovery loader and the internal store a stick would carry.
     pub fn can_install_ethernet(&self) -> bool {
-        self.has(names::RECOVERY)
+        self.has(names::RECOVERY) && self.can_make_usb()
     }
 
     pub fn release(&self) -> Release {
@@ -255,10 +256,18 @@ impl PkgSummary {
             (false, true) => "USB stick: generic MakepadOS without makepad-dso (no commercial.pack)".into(),
             (false, false) => "USB stick: not possible (needs makepad-jit.elf, std-bundle, makepad.pack)".into(),
         });
+        lines.push(match (self.has(names::RECOVERY), self.can_make_usb()) {
+            (true, true) => "Ethernet: recovery and the full internal store over ADB, no USB stick needed".into(),
+            (true, false) => "Ethernet: not possible (needs makepad-jit.elf, std-bundle, makepad.pack)".into(),
+            (false, _) => "Ethernet: not possible (needs stage1-recovery.img)".into(),
+        });
         if let Some(pool) = &self.pool {
-            lines.push(format!("USB pool seed · {pool}"));
+            lines.push(format!("Store pool seed · {pool}"));
         } else if self.has(names::JIT_CACHE) {
-            lines.push("USB CodeDB · MKPJCP01".into());
+            lines.push("Store CodeDB · MKPJCP01".into());
+        }
+        if self.has(names::WEB_CLIENTS) {
+            lines.push("Web clients · built in, a browser opens them without a compile on the scope".into());
         }
         if !self.notes.is_empty() {
             let first = self.notes.lines().next().unwrap_or_default();
@@ -299,7 +308,7 @@ pub fn check_release(release: &Release, need: &[&str]) -> Result<VerifiedFile, S
         entries::check_entry(name, &bytes)?;
     }
     let pool = entries::verified_pool(&v, false)?;
-    for name in [names::COMMERCIAL_PACK, names::KERNEL, names::JIT_CACHE] {
+    for name in [names::COMMERCIAL_PACK, names::KERNEL, names::JIT_CACHE, names::WEB_CLIENTS] {
         if pool.is_some() && matches!(name, names::COMMERCIAL_PACK | names::JIT_CACHE) { continue; }
         if let Some(bytes) = v.read_entry(name)? {
             if name == names::JIT_CACHE {
@@ -440,7 +449,7 @@ pub fn invocations(cmd: &RigolCmd) -> Result<Vec<Invocation>, String> {
             let mut args = bound(release);
             args.extend([
                 "--ip".into(), scope.ip.to_string(), "--port".into(), scope.adb_port.to_string(), "--backup-dir".into(),
-                s(backup_dir), "--max-strikes".into(), MAX_STRIKES.to_string(),
+                s(backup_dir), "--max-strikes".into(), MAX_STRIKES.to_string(), "--internal-store-mib".into(), "auto".into(),
             ]);
             if let Some(net) = net_ip {
                 args.extend(["--net-ip".into(), net.clone()]);
@@ -448,7 +457,10 @@ pub fn invocations(cmd: &RigolCmd) -> Result<Vec<Invocation>, String> {
             vec![Invocation { args, env: key_env(Some(ota_key.as_str())) }]
         }
         RigolCmd::Restore { scope, backup_dir, .. } => {
-            let mut args = vec!["uninstall".to_string(), "--ip".into(), scope.ip.to_string(), "--port".into(), scope.adb_port.to_string()];
+            let mut args = vec![
+                "uninstall".to_string(), "--ip".into(), scope.ip.to_string(), "--port".into(), scope.adb_port.to_string(),
+                "--remove-internal-store".into(),
+            ];
             if let Some(dir) = restore_source(backup_dir.as_deref())? {
                 args.extend(["--backup-dir".into(), s(&dir)]);
             }
@@ -538,11 +550,13 @@ fn dry_steps(cmd: &RigolCmd) -> Vec<String> {
         ],
         RigolCmd::Install { scope, backup_dir, net_ip, .. } => vec![
             "Personalise stage1-recovery.img for this scope (its OTA key) and check it as the loader would".into(),
+            "Lay out the internal store: makepad-jit.elf, std-bundle, source packs, the warm JIT cache and the OTA key (2048 MiB, or what the package needs)".into(),
             format!("Connect to ADB at {}:{}, check root and the PARM table", scope.ip, scope.adb_port),
             format!("Back up the stock partitions into {} (an existing stock backup there is kept and checked against the scope)", backup_dir.display()),
             "Safety interlock: the backup partition must hold the stock KRNL kernel".into(),
             "Flash recovery and verify its SHA-256 by readback".into(),
             format!("Write the A/B strike records (max_strikes={MAX_STRIKES}) in misc"),
+            "Upload the internal store to /data/makepad_store.img over ADB: no USB stick needed".into(),
             "Flip boot KRNL → MKPB (4 bytes, readback verified)".into(),
             "Clean temp files, sync, and trigger a clean Android reboot (unmounts /data cleanly; avoids DirtyJournal)".into(),
             match net_ip {
@@ -558,6 +572,7 @@ fn dry_steps(cmd: &RigolCmd) -> Vec<String> {
                 Ok(Some(dir)) => format!("Restore the stock recovery from {} (verified against its manifest)", dir.join("recovery.bin").display()),
                 _ => "Keep the recovery partition (no stock backup in the folder)".into(),
             },
+            "Remove the MakepadOS internal store /data/makepad_store.img".into(),
             "Clean temp files, sync, and trigger a clean Android reboot".into(),
         ],
         RigolCmd::Ping { scope, .. } => vec![format!("Ping MakepadOS at {} over the OTA UDP port", scope.ip)],
@@ -601,22 +616,29 @@ pub fn boot_preview(cmd: &RigolCmd) -> Result<String, String> {
     Ok(lines.join("\n"))
 }
 
+/// The entries a MakepadOS store is filled from, on a stick or in the scope's `/data`.
+const STORE_ENTRIES: [&str; 3] = [names::JIT_ELF, names::STD_BUNDLE, names::GIT_PACK];
+
+/// The warm JIT cache a store is seeded with, already checked by `check_release`.
+fn cache_seed(v: &VerifiedFile) -> &'static str {
+    match v.manifest().entry(names::JIT_CACHE).map(|e| e.compression) {
+        Some(pkg::Compression::None) => "MKPJCP02 LL/SC pool checked",
+        Some(pkg::Compression::Lz4) => "MKPJCP01 CodeDB checked",
+        None => "no cache seed",
+    }
+}
+
 /// What a Dry Run checks for real before it simulates: every input it can read, as the live
 /// run's tool would.
 fn dry_check(cmd: &RigolCmd) -> Result<String, String> {
     match cmd {
         RigolCmd::UsbMake { release, .. } => {
-            let v = check_release(release, &[names::JIT_ELF, names::STD_BUNDLE, names::GIT_PACK])?;
-            let seed = match v.manifest().entry(names::JIT_CACHE).map(|e| e.compression) {
-                Some(pkg::Compression::None) => "MKPJCP02 LL/SC pool checked for USB seeding",
-                Some(pkg::Compression::Lz4) => "MKPJCP01 CodeDB checked",
-                None => "no cache seed",
-            };
-            Ok(format!("package {} verified · {seed}", v.manifest().version))
+            let v = check_release(release, &STORE_ENTRIES)?;
+            Ok(format!("package {} verified · {} for the USB store", v.manifest().version, cache_seed(&v)))
         }
         RigolCmd::Install { release, .. } => {
-            let v = check_release(release, &[names::RECOVERY])?;
-            Ok(format!("package {} verified · recovery only, no internal store change", v.manifest().version))
+            let v = check_release(release, &[&[names::RECOVERY][..], &STORE_ENTRIES].concat())?;
+            Ok(format!("package {} verified · recovery, JIT, std and source packs · {} for the internal store", v.manifest().version, cache_seed(&v)))
         }
         _ => local_check(cmd),
     }
@@ -831,7 +853,7 @@ impl Runner {
         for (i, inv) in runs.iter().enumerate() {
             let text = match cmd {
                 RigolCmd::UsbMake { .. } => "Verifying the signed release and building the USB store".to_string(),
-                RigolCmd::Install { .. } => "Installing recovery only, leaving the internal store unchanged".to_string(),
+                RigolCmd::Install { .. } => "Installing over Ethernet: recovery, the internal store and the boot switch".to_string(),
                 _ => format!("{TOOL} {}", inv.args.iter().take(2).cloned().collect::<Vec<_>>().join(" ")),
             };
             self.send(RigolEvent::Progress { job: cmd.job(), percent: (i * 100 / runs.len()) as u8, text });
@@ -959,6 +981,7 @@ pub(crate) mod tests {
         assert!(s.can_make_usb() && s.can_install_ethernet() && !s.can_boot_dso());
         assert!(s.detail().contains("stage1-recovery.img") && s.detail().contains("notes: Test build"));
         assert!(s.detail().contains("without makepad-dso"), "a generic stick says so: {}", s.detail());
+        assert!(s.detail().contains("Ethernet: recovery and the full internal store"), "{}", s.detail());
         let release = s.release();
         check_release(&release, &[names::RECOVERY, names::JIT_ELF, names::STD_BUNDLE, names::GIT_PACK]).unwrap();
         // Another valid release at the same path is not the one that was verified.
@@ -984,6 +1007,19 @@ pub(crate) mod tests {
         std::fs::write(&path, pkg::pack(&notes, &bad, &key).unwrap()).unwrap();
         let s = verify_package(&path, &public).unwrap();
         assert!(check_release(&s.release(), &[]).err().expect("a mixed table is refused").contains(names::JIT_CACHE));
+        let client = |file: &[u8]| {
+            let files = [(file, &b"{}"[..])];
+            let mut bytes = vec![0; bundle_len(files.iter().map(|(p, d)| (p.len(), d.len())))];
+            bundle_encode(&files, &mut bytes).unwrap();
+            let mut inputs = valid_entries(true, false);
+            inputs.push(Input { name: names::WEB_CLIENTS.into(), data: bytes, compression: Compression::None });
+            std::fs::write(&path, pkg::pack(&notes, &inputs, &key).unwrap()).unwrap();
+            let s = verify_package(&path, &public).unwrap();
+            assert!(s.detail().contains("Web clients"));
+            check_release(&s.release(), &[]).map(drop)
+        };
+        client(b"dso/dso.meta.json").unwrap();
+        assert!(client(b"dso/dso.mtwb.br").unwrap_err().contains(names::WEB_CLIENTS), "a client without its manifest is refused");
         let mut bad = valid_entries(true, false);
         bad[2].data = b"not a bundle".to_vec();
         std::fs::write(&path, pkg::pack(&notes, &bad, &key).unwrap()).unwrap();
@@ -1036,13 +1072,13 @@ pub(crate) mod tests {
         assert_eq!(invocations(&cmds[0]).unwrap()[0].args.join(" "), format!("{bound} --usb-out stick.img"));
         assert_eq!(
             invocations(&cmds[1]).unwrap()[0].args.join(" "),
-            format!("{bound} --ip 192.0.2.10 --port 55555 --backup-dir {} --max-strikes 3 --net-ip 192.0.2.20/24", backup.display())
+            format!("{bound} --ip 192.0.2.10 --port 55555 --backup-dir {} --max-strikes 3 --internal-store-mib auto --net-ip 192.0.2.20/24", backup.display())
         );
         let push: Vec<String> = invocations(&cmds[2]).unwrap().iter().map(|i| i.args.join(" ")).collect();
         assert_eq!(push, ["ota put 192.0.2.10 /overlay/src/a.rs app.rs", "ota reboot 192.0.2.10"], "a warm reboot, never start-jit");
         // Restore flashes recovery.bin only from a stock backup that matches its manifest.
         let restore = RigolCmd::Restore { scope: scope(), backup_dir: Some(backup.clone()), dry_run: false };
-        assert_eq!(invocations(&restore).unwrap()[0].args.join(" "), "uninstall --ip 192.0.2.10 --port 55555");
+        assert_eq!(invocations(&restore).unwrap()[0].args.join(" "), "uninstall --ip 192.0.2.10 --port 55555 --remove-internal-store");
         let rec = vec![7u8; 4096];
         std::fs::write(backup.join("recovery.bin"), &rec).unwrap();
         assert!(invocations(&restore).unwrap_err().contains("no manifest.sha256"));

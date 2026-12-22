@@ -62,6 +62,17 @@ pub fn mac() -> [u8; 6] {
     }
 }
 
+/// The link's speed in Mbit/s; 0 without a link, or from a USB adapter, which does not say.
+pub fn link_mbps() -> u32 {
+    match active() {
+        // A VirtIO link has no wire: frames move as fast as the host takes them.
+        VIRTIO => 10_000,
+        R8125 => r8125::link_mbps(),
+        INTEL => intel_nic::link_mbps(),
+        _ => 0,
+    }
+}
+
 pub enum Device {
     Virtio,
     Realtek(r8125::Driver),

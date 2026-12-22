@@ -2,7 +2,7 @@
 doc_id: apple.boot-and-memory
 platform: apple
 last_verified: 2026-12-20
-revision: 3
+revision: 4
 confidence: COMMUNITY-RE
 upstream_baseline: "Aurora hardware facts and public DT snapshot, 2026-12-06"
 applies_to: "Apple Silicon Mac, select by SoC and board"
@@ -12,7 +12,9 @@ applies_to: "Apple Silicon Mac, select by SoC and board"
 
 [COMMUNITY-RE] On the M1–M3 path, iBoot starts an authorised first stage. m1n1 can run at EL2 and provide the board FDT and an AArch64 Image, directly or through U-Boot. The bootloader combines a board DT with machine-specific ADT properties and reservations. Retain the supplied FDT pointer in x0, validate its magic, total size and bounds before walking it, and obtain the actual exception level from CurrentEL. Preserve the bootloader's working console and framebuffer through the transition.
 
-[VERIFIED-HW] MakepadOS Stage-1 v17 on T8132 enters at EL2 with the MMU off. The [USB-C and EL2 guide](usb-c-and-el2.md) records the board, firmware and transition to EL1.
+[VERIFIED-HW] MakepadOS Stage-1 v17 on T8132 enters at EL2 with the MMU off. The [USB-C and EL2 guide](usb-c-and-el2.md) distinguishes this measurement from the kernel's own exception level after handoff.
+
+[PROVISIONAL] The Apple kernel requests VHE when it receives EL2. Check the incoming and active levels, translation state, port probe and secondary startup independently on cold boot and after a warm kernel replacement. A kernel entered at EL1 remains at EL1.
 
 [PROVISIONAL] The separate M4/M5/T8140/T8152 plan uses aura as a Mach-O first stage under iBoot and the SPTM/GL2 execution policy. The loader's execute-window placement, slide, accepted image span and EL available to the OS are firmware-specific. Use the authorised handoff and supplied executable mappings. A successful older m1n1 EL2 boot does not establish a matching handoff on these parts. The catalog's boot model describes which path needs qualification.
 
@@ -46,3 +48,4 @@ applies_to: "Apple Silicon Mac, select by SoC and board"
 - 2026-12-06 · r1 · Separated the established EL2 handoff from the SPTM bring-up contract and specified allocator exclusions.
 - 2026-12-12 · r2 · Linked the verified T8132 Stage-1 and USB-C recovery path.
 - 2026-12-20 · r3 · Documented Apple Silicon `/chosen/random-seed` boot hardware entropy handoff and validation contract.
+- 2026-12-21 · r4 · Separated the measured loader level from VHE kernel qualification.

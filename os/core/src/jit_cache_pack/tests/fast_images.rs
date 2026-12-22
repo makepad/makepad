@@ -6,7 +6,7 @@ use crate::jit_manifest::pool_fixture::{verdict, MemLease};
 use crate::pool_wire::fast::{FastStartupFn, FastTag, FastTarget};
 use crate::pool_wire::image::{encode_image, ColdDigest, ColdMeta, FastDataImage, FastDataMap, FastDataReloc, ImageHead, ImageInput,
     ImageReport, ImageSection, LaunchHead, Slot, HEAD_LEN as IMAGE_HEAD};
-use crate::pool_wire::record::{BodyFeatureStamp, DiagTail, FnRecord, Table, TargetArch};
+use crate::pool_wire::record::{startup::{Body, Target}, BodyFeatureStamp, DiagTail, FnRecord, Table, TargetArch};
 use crate::pool_wire::recipe::AppSeal;
 use images::fast::ImageIngest;
 
@@ -15,6 +15,7 @@ const TARGET: PoolTarget = PoolTarget::Aarch64LinuxLlsc;
 const CATALOG: u64 = 9;
 /// Two FastColdMeta blocks and three FastColdDigests chunks.
 const SLOTS: u32 = 1100;
+const SEALED_SLOTS: u32 = 24;
 const DATA: u32 = 6;
 /// Room for the packs and the page, staged next to what they replace.
 const IMAGE_BLOCKS: u64 = 1024;
@@ -75,7 +76,9 @@ struct Fixture {
 
 fn fixture() -> Fixture { fixture_with_slots(SLOTS) }
 
-fn fixture_with_slots(total: u32) -> Fixture {
+fn fixture_with_slots(total: u32) -> Fixture { fixture_with_certs(total, &[]) }
+
+fn fixture_with_certs(total: u32, certs: &[Vec<u8>]) -> Fixture {
     // Two packs of functions. Data lives entirely in the page.
     const FRAME: u64 = 64 << 10;
     let mut places = vec![None; total as usize];
@@ -84,8 +87,13 @@ fn fixture_with_slots(total: u32) -> Fixture {
         let id = FileId16([0x71 + p as u8; 16]);
         let mut builder = crate::pool_wire::frame::PackBuilder::new(FRAME).unwrap();
         for i in slots.filter(|&i| kind(i) == Kind::Body) {
-            let entry = builder.push_stamped(&body(i)).unwrap();
-            places[i as usize] = Some((p as u32, entry));
+            let mut r = body(i);
+            if let Some(cert) = certs.get(i as usize) {
+                r.body.cert_digest = crate::pool_wire::proofs::cert_digest(cert, &wire_sha);
+                r.body.object_id = r.digest(&wire_sha).unwrap();
+            }
+            let entry = builder.push_stamped(&r).unwrap();
+            places[i as usize] = Some((p as u32, entry, r.body.cert_digest));
         }
         packs.push((id, builder.finish(&wire_sha).unwrap()));
     }
@@ -106,9 +114,9 @@ fn fixture_with_slots(total: u32) -> Fixture {
         };
         match kind(i) {
             Kind::Body => {
-                let (pack_idx, loc) = places[i as usize].unwrap();
+                let (pack_idx, loc, cert_digest) = places[i as usize].unwrap();
                 slot.digest.object_id = loc.id;
-                slot.digest.cert_digest = tagged(0x63, i);
+                slot.digest.cert_digest = cert_digest;
                 slot.meta = ColdMeta { pack_idx, frame_id: (loc.stream_off / FRAME) as u32, raw_off: (loc.stream_off % FRAME) as u32, raw_len: loc.len,
                     verdict: ColdMeta::pack_verdict(&verdict(TierRank::O3Baseline), 16).unwrap(), proof_off: u64::from(i) * 4, proof_len: 4,
                     code_len: CODE.len() as u32, ..slot.meta };
@@ -148,6 +156,88 @@ fn fixture_with_slots(total: u32) -> Fixture {
         proofs: (0..total * 4).map(|i| (i % 251) as u8).collect(),
         names,
     }
+}
+
+/// Two startup records spanning several frames. Rebuild all enclosing hashes after an edit.
+fn sealed_fixture(edit: impl Fn(u32, &mut Digest32, &mut Body)) -> Fixture {
+    sealed_fixture_asking(SEALED_SLOTS, &[], edit)
+}
+
+/// [`sealed_fixture`] over `total` slots, the startup certificates also asking `extra` in order:
+/// a read kind and the subject it asks about, in the empty common context, with a digest fact.
+fn sealed_fixture_asking(total: u32, extra: &[(u8, Digest32)], edit: impl Fn(u32, &mut Digest32, &mut Body)) -> Fixture {
+    use crate::jit_manifest::pool_fixture::assemble_pack;
+    use crate::pool_wire::fast::FastColdRow;
+    use crate::pool_wire::proofs::{encode_proofs, ProofCert};
+    const FRAME: usize = 113;
+    // Schema 4, exact coverage, one source fact per body and a shared layout read of slot 1.
+    let sym = tagged(0x10, 1);
+    let stamp = body(0).stamp;
+    let certs: Vec<_> = (0..total).map(|i| {
+        // Slots 0 and 1 are the startup winners.
+        let asks = if i < 2 { extra } else { &[] };
+        let mut bytes = 4u16.to_le_bytes().to_vec();
+        bytes.put_u16(TARGET.arch() as u16).unwrap();
+        stamp.encode(&mut bytes).unwrap();
+        bytes.push(0);
+        bytes.put_u32(2 + asks.len() as u32).unwrap();
+        bytes.extend([1 | 32, 4, 1]);
+        bytes.extend(tagged(0x64, i).0);
+        bytes.extend([7 | 32, 1]);
+        bytes.extend(sym.0);
+        bytes.extend([2, 1]);
+        for (kind, subject) in asks {
+            bytes.extend([kind | 32, 1]);
+            bytes.extend(subject.0);
+            bytes.push(1);
+            bytes.extend(subject.0);
+        }
+        bytes
+    }).collect();
+    let mut f = fixture_with_certs(total, &certs);
+    let proofs: Vec<_> = f.slots.iter().zip(&certs).map(|(s, canonical)| ProofCert { owner: s.digest.sym, canonical }).collect();
+    // Every slot's symbol travels as its slot.
+    let slot_of = |d: &Digest32| Some(u32::from_le_bytes(d.0[28..].try_into().unwrap())).filter(|&i| i < total && tagged(0x10, i) == *d);
+    let (bytes, spans) = encode_proofs(&proofs, &f.stamps, f.launch.sealed_inputs, &slot_of, &wire_sha).unwrap();
+    f.proofs = bytes;
+    for (s, (off, len)) in f.slots.iter_mut().zip(spans) {
+        if s.meta.raw_len == 0 { continue; }
+        s.meta.pack_idx += 1;
+        (s.meta.proof_off, s.meta.proof_len) = (off, len);
+    }
+
+    // The dependency summary covers the questions with their contexts expanded.
+    let mut sha = Sha256::new();
+    for part in [&b"relax-dep-summary-v1\0"[..], &[0, 1, 4], &[0; 32], &[7, 1], &sym.0, &[0; 32]] { sha.update(part); }
+    for (kind, subject) in extra {
+        for part in [&[*kind, 1][..], &subject.0, &[0; 32]] { sha.update(part); }
+    }
+    let summary = Digest32(sha.finalize());
+    let (mut stream, mut records) = (Vec::new(), Vec::new());
+    for r in &mut f.startup {
+        let Slot { digest: d, meta: m } = f.slots[r.slot_id as usize];
+        let row = FastColdRow { sym: d.sym, family: d.family, object_id: d.object_id, cert_digest: d.cert_digest, dep_summary_digest: summary,
+            flags: m.dict_ord + 1, pack_idx: m.pack_idx, frame_id: m.frame_id, raw_off: m.raw_off, raw_len: m.raw_len,
+            alias_target: m.alias_target, name_off: m.name_off, name_len: m.name_len, proof_off: m.proof_off, proof_len: m.proof_len,
+            code_len: m.code_len, code_align: m.code_align().unwrap(), verdict_packed: m.verdict_packed(), ..Default::default() };
+        let mut b = Body { row, name: format!("app::module::f{}", r.slot_id), stamp: 0, abi: 0, frame: 0, text_len: m.code_len,
+            part: 0, code: CODE.to_vec(), targets: vec![Target::Slot(total - 1)], relocs: vec![], edges: Default::default() };
+        let mut inputs = f.launch.sealed_inputs;
+        edit(r.slot_id, &mut inputs, &mut b);
+        let bytes = b.encode(r.slot_id, inputs, TARGET.arch()).unwrap();
+        r.frame_id = (stream.len() / FRAME) as u32;
+        r.raw_off = (stream.len() % FRAME) as u32;
+        r.raw_len = bytes.len() as u64;
+        records.push(RecordEntry { id: r.object_id, kind: RecordKind::Fn, stream_off: stream.len() as u64, len: r.raw_len });
+        stream.extend(bytes);
+    }
+    let frames: Vec<_> = stream.chunks(FRAME).map(|b| (SectionEncoding::Raw, b.to_vec(), b.len() as u64)).collect();
+    let pack = assemble_pack(&frames, &records);
+    let pack_id = FileId16([0x70; 16]);
+    f.pack_heads.insert(0, wire_sha(&pack[..PackLayout::HEAD_LEN]));
+    f.pack_rows.insert(0, PackEntry { pack_id, file_len: pack.len() as u64, sha256: wire_sha(&pack), pack_flags: PackEntry::STARTUP });
+    f.packs.insert(0, (pack_id, pack));
+    f
 }
 
 impl Fixture {
@@ -522,9 +612,44 @@ fn schema3_verifier_keeps_scratch_below_16_mib_for_176k_slots() {
     let mut ingest = ImageIngest::new(&row);
     for chunk in page.chunks(64 << 10) { ingest.feed(chunk).unwrap(); }
     let head = ingest.finish().unwrap();
-    let report = verify_image(&head, &mut SliceSource(&page), &wire_sha, &NeverCancel).unwrap();
+    let report = verify_image(&head, &mut SliceSource(&page), &WireSha, &NeverCancel).unwrap();
     assert_eq!((report.physical, report.startup_fns), (TOTAL, u64::from(STARTUP)));
     assert!(page.len() > 16 << 20 && report.peak_scratch < 16 << 20, "{} scratch for {} bytes", report.peak_scratch, page.len());
+}
+
+#[test]
+fn schema3_verifier_streams_prelinked_child_startup_table_above_16_mib() {
+    use crate::pool_wire::image::{verify_image, ImageSection, SliceSource};
+    // Mirrors a prelinked child app (e.g. browser) whose FastStartupFns section alone exceeds
+    // the 16 MiB scratch ceiling (220k * 80 B = 17.6 MiB).
+    const TOTAL: u32 = 260_000;
+    let mut f = fixture();
+    let first = f.slots[0];
+    f.slots = (0..TOTAL).map(|id| {
+        let mut slot = first;
+        slot.digest.sym = tagged(0x10, id);
+        slot.meta.dict_ord = id;
+        slot
+    }).collect();
+    f.startup = (0..TOTAL).map(|id| FastStartupFn { slot_id: id, exec_off: u64::from(id) * 16, ..f.startup[0] }).collect();
+    f.launch.mapped_o3_baseline = TOTAL;
+    f.launch.startup_slot_count = TOTAL;
+    f.launch.exec_len = u64::from(TOTAL) * 16;
+    let page = f.page();
+    let row = f.row(&page);
+    drop(f);
+    let mut ingest = ImageIngest::new(&row);
+    for chunk in page.chunks(64 << 10) { ingest.feed(chunk).unwrap(); }
+    let head = ingest.finish().unwrap();
+    assert!(head.row(ImageSection::FastStartupFns).stored_len > 16 << 20);
+    let report = verify_image(&head, &mut SliceSource(&page), &WireSha, &NeverCancel).unwrap();
+    assert_eq!((report.physical, report.startup_fns), (TOTAL, u64::from(TOTAL)));
+    assert!(report.peak_scratch < 4 << 20, "{} scratch for {} startup bytes", report.peak_scratch, head.row(ImageSection::FastStartupFns).stored_len);
+    // Flip a byte inside FastStartupFns: streaming pass must reject section digest mismatch.
+    let mut bad = page;
+    let r = head.range(ImageSection::FastStartupFns);
+    bad[r.start as usize + 100] ^= 0x01;
+    assert!(verify_image(&head, &mut SliceSource(&bad), &WireSha, &NeverCancel).is_err());
 }
 
 #[test]
@@ -663,6 +788,74 @@ fn schema3_imports_refuse_pages_their_packs_or_catalog_disagree_with() {
 }
 
 #[test]
+fn sealed_prefix_survives_export_ota_import_and_disk_inspection() {
+    use crate::mkpos_img::{inspect_pool_store, PoolState};
+    let f = sealed_fixture(|_, _, _| {});
+    let archive = Sender::new(&f, f.page_at(5)).export().unwrap();
+    assert_eq!(archive, f.archive(&f.page()));
+    assert!(crate::ota::pool::preflight(&archive[..], &mut [0; 31]).unwrap() > 0);
+    let (mut disk, mut ws) = (Vec::new(), Vec::new());
+    let mut store = image_store(&mut disk, &mut ws);
+    let out = import(&mut store, &archive, TARGET, ImportMode::Merge).unwrap();
+    assert!(matches!(out, ImportOutcome::Committed { .. }));
+    let PoolState::Warm { current, .. } = inspect_pool_store(&mut store, TARGET.tag(), "dso").unwrap() else { panic!("cold pool") };
+    assert_eq!(current.packs, 3);
+    assert_eq!(current.app.unwrap().seal, f.seal);
+}
+
+#[test]
+fn sealed_prefix_must_match_authenticated_winners_and_slot_bounds() {
+    type Edit = fn(u32, &mut Digest32, &mut Body);
+    let edits: [(&str, Edit); 8] = [
+        ("inputs", |_, inputs, _| inputs.0[0] ^= 1),
+        ("family", |_, _, b| b.row.family.0[0] ^= 1),
+        ("dependency summary", |_, _, b| b.row.dep_summary_digest.0[0] ^= 1),
+        ("canonical offset", |_, _, b| b.row.raw_off += 1),
+        ("slot", |i, _, b| if i == 0 { b.targets.push(Target::Slot(SEALED_SLOTS)); }),
+        ("callable", |_, _, b| b.targets.push(Target::Callable(SEALED_SLOTS))),
+        ("tier", |_, _, b| b.targets.push(Target::TierRec(SEALED_SLOTS, 2))),
+        ("edge", |_, _, b| b.edges[4].push(SEALED_SLOTS)),
+    ];
+    for (what, edit) in edits {
+        let f = sealed_fixture(edit);
+        let page = f.page();
+        let sender = Sender::new(&f, page.clone());
+        let archive = f.archive(&page);
+        let err = invalid("startup pack identity");
+        assert_eq!(sender.export(), Err(err), "{what}");
+        assert_eq!(crate::ota::pool::preflight(&archive[..], &mut [0; 3011]), Err(err), "{what}");
+        let (mut disk, mut ws) = (Vec::new(), Vec::new());
+        let mut store = image_store(&mut disk, &mut ws);
+        let before = read_receiver(&mut store).unwrap();
+        assert_eq!(import(&mut store, &archive, TARGET, ImportMode::Merge), Err(err), "{what}");
+        assert_untouched(&mut store, what, &before, &f, &page);
+
+        // Inspect a separately supplied disk, even though the importer refused to write it.
+        for (file, bytes) in sender.files { store.put_kv(PoolKey::of(file).as_bytes(), &bytes).unwrap(); }
+        store.put_kv(POOL_SELECTOR_KEY.as_bytes(), &sender.selector.encode().unwrap()).unwrap();
+        assert_eq!(crate::mkpos_img::inspect_pool_store(&mut store, TARGET.tag(), "dso"), Err(err), "{what}");
+    }
+}
+
+#[test]
+fn sealed_pack_requires_one_catalog_owner_at_ordinal_zero() {
+    let f = sealed_fixture(|_, _, _| {});
+    let row = f.row(&f.page());
+    let pack_id = f.pack_rows[0].pack_id;
+    let mode = |pages| {
+        let root = catalog_root(CATALOG, pages).unwrap();
+        let tuple = index_tuple(&root, CATALOG, &NeverCancel).unwrap();
+        Transfer::decode(&root, tuple, &NeverCancel).unwrap().pack_mode(pack_id)
+    };
+    assert_eq!(mode(vec![(row, f.pack_rows.clone())]), Ok(PackMode::Startup { arch: TARGET.arch() }));
+    let mut swapped = f.pack_rows.clone();
+    swapped.swap(0, 1);
+    assert_eq!(mode(vec![(row, swapped)]), Err(invalid("startup pack owner")));
+    let other = PageEntry { written: 2, file: FileId16([0x33; 16]), ..row };
+    assert_eq!(mode(vec![(row, f.pack_rows.clone()), (other, f.pack_rows)]), Err(invalid("startup pack owner")));
+}
+
+#[test]
 fn schema3_pages_export_as_they_import() {
     let f = fixture();
     let archive = Sender::new(&f, f.page_at(5)).export().unwrap();
@@ -682,4 +875,151 @@ fn schema3_pages_export_as_they_import() {
     let mut g = f.clone();
     g.launch.seal.feature_flags ^= 1;
     assert_eq!(Sender::new(&f, g.page_at(5)).export(), Err(invalid("catalog image")), "a seal the catalog row does not name");
+}
+
+#[test]
+fn stored_page_readback_polls_cancel_every_bounce() {
+    let (mut disk, mut ws) = (Vec::new(), Vec::new());
+    let mut store = image_store(&mut disk, &mut ws);
+    let bytes: Vec<u8> = (0..5 * STORE_BLOCK_SIZE + 100).map(|i| (i % 251) as u8).collect();
+    let id = FileId16([0x42; 16]);
+    let key = PoolKey::of(PoolFile { kind: PoolFileKind::Index, id });
+    store.put_kv(key.as_bytes(), &bytes).unwrap();
+    let e = V2Entry { kind: V2Kind::Page, id, len: bytes.len() as u64, sha256: sha(&bytes) };
+    let mut bounce = [0; STORE_BLOCK_SIZE];
+    let mut out = vec![0; bytes.len() - 7];
+    let ticks = Ticks::new(usize::MAX);
+    let mut pages = StorePages { store: &mut store, bounce: &mut bounce, cancel: &ticks, write: true, snapshot: None };
+    pages.read(&key, &e, 7, &mut out).unwrap();
+    assert_eq!(out, bytes[7..]);
+    assert_eq!((ticks.polls.get(), ticks.progress.get()), (out.len().div_ceil(STORE_BLOCK_SIZE), out.len().div_ceil(STORE_BLOCK_SIZE)));
+    // A long read stops between bounces once asked to.
+    let ticks = Ticks::new(3);
+    let mut pages = StorePages { store: &mut store, bounce: &mut bounce, cancel: &ticks, write: true, snapshot: None };
+    assert_eq!(pages.read(&key, &e, 0, &mut out), Err(ArchiveError::Cancelled));
+    assert_eq!(ticks.polls.get(), 3);
+}
+
+#[test]
+fn schema3_verifier_polls_cancel_before_every_startup_winner() {
+    use crate::pool_wire::blocks::BlockTable;
+    use crate::pool_wire::image::{verify_image, ImageLaunch, ImageSource, Placement, SliceSource};
+    /// A page in memory that notes the progress count each startup winner arrives at.
+    struct Winners<'a> {
+        page: SliceSource<'a>,
+        ticks: &'a Ticks,
+        at: Vec<usize>,
+    }
+    impl ImageSource for Winners<'_> {
+        type Error = WireError;
+        fn read(&mut self, offset: u64, out: &mut [u8]) -> Result<(), WireError> { self.page.read(offset, out) }
+        fn packs(&mut self, _: &[PackEntry], _: &[Digest32]) -> Result<(), WireError> { Ok(()) }
+        fn function(&mut self, _: u32, _: &Placement, _: &Digest32) -> Result<(), WireError> { Ok(()) }
+        fn startup_winner(&mut self, _: u32, _: &ColdMeta, _: &ColdDigest, _: &ImageLaunch<'_>,
+            _: &BlockTable<'_>) -> Result<(), WireError> {
+            self.at.push(self.ticks.progress.get());
+            Ok(())
+        }
+        fn data(&mut self, _: &FastDataMap) -> Result<(), WireError> { Ok(()) }
+    }
+    let f = sealed_fixture(|_, _, _| {});
+    let page = f.page();
+    let row = f.row(&page);
+    let mut ingest = ImageIngest::new(&row);
+    ingest.feed(&page).unwrap();
+    let head = ingest.finish().unwrap();
+    let ticks = Ticks::new(usize::MAX);
+    let mut src = Winners { page: SliceSource(&page), ticks: &ticks, at: Vec::new() };
+    verify_image(&head, &mut src, &WireSha, &ticks).unwrap();
+    // Both winners share one block of slots: each still feeds the watchdog first.
+    assert_eq!(src.at.len(), f.startup.len());
+    assert!(src.at.windows(2).all(|w| w[0] < w[1]), "{:?}", src.at);
+}
+
+#[test]
+fn startup_certificates_read_each_digest_chunk_and_proof_block_once() {
+    use crate::pool_wire::blocks::{BlockHead, BlockTable};
+    use crate::pool_wire::image::{verify_image, ImageSource, Placement, SliceSource, DIGEST_CHUNK};
+    use crate::pool_wire::proofs::SharedReads;
+    /// Every read of a page, by offset and length.
+    struct Reads<'a> {
+        page: SliceSource<'a>,
+        seen: Vec<(u64, usize)>,
+    }
+    impl ImageSource for Reads<'_> {
+        type Error = WireError;
+        fn read(&mut self, offset: u64, out: &mut [u8]) -> Result<(), WireError> {
+            self.seen.push((offset, out.len()));
+            self.page.read(offset, out)
+        }
+        fn packs(&mut self, _: &[PackEntry], _: &[Digest32]) -> Result<(), WireError> { Ok(()) }
+        fn function(&mut self, _: u32, _: &Placement, _: &Digest32) -> Result<(), WireError> { Ok(()) }
+        fn data(&mut self, _: &FastDataMap) -> Result<(), WireError> { Ok(()) }
+    }
+    // Both winners ask in turn about slots in each of the three digest chunks, and alternately
+    // about shared reads from either end of an area longer than a proof block.
+    const ROWS: u32 = (DIGEST_CHUNK / ColdDigest::LEN) as u32;
+    const SHARED: u32 = 1000;
+    let shared = |i: u32| {
+        let mut d = Digest32([0x20; 32]);
+        d.0[..4].copy_from_slice(&i.to_be_bytes());
+        (2, d)
+    };
+    let mut asks = Vec::new();
+    for i in 0..SHARED / 2 {
+        asks.extend([shared(i), shared(SHARED - 1 - i)]);
+        if i < 30 { asks.push((3, tagged(0x10, i % 3 * ROWS + 2 + i / 3))); }
+    }
+    let f = sealed_fixture_asking(SLOTS, &asks, |_, _, _| {});
+    let page = f.page();
+    let row = f.row(&page);
+    let mut ingest = ImageIngest::new(&row);
+    ingest.feed(&page).unwrap();
+    let head = ingest.finish().unwrap();
+    let mut own = Reads { page: SliceSource(&page), seen: Vec::new() };
+    verify_image(&head, &mut own, &WireSha, &NeverCancel).unwrap();
+
+    // The whole check: the reads past the verifier's own are the certificates'.
+    let root = catalog_root(CATALOG, vec![(row, f.pack_rows.clone())]).unwrap();
+    let catalog = Catalog::decode(&root, index_tuple(&root, CATALOG, &NeverCancel).unwrap(), &wire_sha).unwrap();
+    let frames: Vec<_> = f.packs.iter().zip(&f.pack_rows).map(|((id, bytes), entry)| {
+        let mode = if entry.pack_flags == PackEntry::STARTUP { PackMode::Startup { arch: TARGET.arch() } } else { PackMode::Standard };
+        let mut check = PackCheck::new_with_mode(bytes.len() as u64, mode).unwrap();
+        check.feed(bytes).unwrap();
+        (*id, check.finish().unwrap())
+    }).collect();
+    let mut reads = Vec::new();
+    let report = images::fast::check_received(&catalog, &row, &head, &NeverCancel, None, &mut |at, out: &mut [u8]| {
+        reads.push((at, out.len()));
+        out.copy_from_slice(&page[at as usize..][..out.len()]);
+        Ok(())
+    }, &frames, |_| {}).unwrap();
+    assert_eq!(report.startup_fns, 2);
+    for read in &own.seen {
+        let at = reads.iter().position(|r| r == read).expect("the check reads what the verifier reads");
+        reads.swap_remove(at);
+    }
+    reads.sort_unstable();
+
+    // Each digest chunk and each proof block they touch, once.
+    let digests = head.row(ImageSection::FastColdDigests);
+    let mut want: Vec<_> = (0..3).map(|c| {
+        let base = c * DIGEST_CHUNK as u64;
+        (digests.offset + base, (digests.stored_len - base).min(DIGEST_CHUNK as u64) as usize)
+    }).collect();
+    let proofs = head.row(ImageSection::FastProofs);
+    let section = &page[proofs.offset as usize..][..proofs.stored_len as usize];
+    let table = BlockTable::open(&section[..BlockHead::decode(section).unwrap().table_len().unwrap() as usize], proofs.stored_len).unwrap();
+    let (_, end) = SharedReads::decode(&f.proofs).unwrap();
+    assert!(table.blocks_of(0, end as u64).unwrap().len() >= 2, "the shared reads span proof blocks");
+    let mut blocks: Vec<u32> = table.blocks_of(0, end as u64).unwrap().collect();
+    for s in &f.slots[..2] { blocks.extend(table.blocks_of(s.meta.proof_off, s.meta.proof_len.into()).unwrap()); }
+    blocks.sort_unstable();
+    blocks.dedup();
+    want.extend(blocks.into_iter().map(|i| {
+        let r = table.stored_range(i).unwrap();
+        (proofs.offset + r.start, (r.end - r.start) as usize)
+    }));
+    want.sort_unstable();
+    assert_eq!(reads, want);
 }

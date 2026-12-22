@@ -631,6 +631,19 @@ impl<T: NvTransport> R570Boot<'_, T> {
     }
 }
 
+pub(super) fn dma_end(pci: &PciDeviceDesc, base: u64, len: usize) -> Result<u64, NvError> {
+    if base == 0 || base % PAGE as u64 != 0 || len == 0 || len % PAGE != 0 {
+        return Err(NvError::InvalidArg("unaligned GB202 DMA mapping"));
+    }
+    let end = base.checked_add(len as u64).ok_or(NvError::InvalidArg("GB202 DMA range wraps"))?;
+    for bar in &pci.bars {
+        if bar.size != 0 && bar.flags & PCI_BAR_IO == 0 && bar.phys < end && base < bar.phys.saturating_add(bar.size) {
+            return Err(NvError::InvalidArg("GB202 DMA overlaps MMIO"));
+        }
+    }
+    Ok(end)
+}
+
 pub(super) fn validate_dma<'a, 'tx: 'a, T: NvTransport + 'tx>(
     pci: &PciDeviceDesc, buffers: impl Iterator<Item = &'a DmaBuf<'tx, T>>,
 ) -> Result<usize, NvError> {
@@ -640,16 +653,11 @@ pub(super) fn validate_dma<'a, 'tx: 'a, T: NvTransport + 'tx>(
         let base = buf.dma();
         let cpu = buf.cpu_address();
         let len = buf.len();
-        if base == 0 || base % PAGE as u64 != 0 || cpu % PAGE != 0 || len == 0 || len % PAGE != 0 {
+        if cpu % PAGE != 0 {
             return Err(NvError::InvalidArg("unaligned GB202 DMA mapping"));
         }
-        let end = base.checked_add(len as u64).ok_or(NvError::InvalidArg("GB202 DMA range wraps"))?;
+        let end = dma_end(pci, base, len)?;
         let limit = cpu.checked_add(len).ok_or(NvError::InvalidArg("GB202 CPU range wraps"))?;
-        for bar in &pci.bars {
-            if bar.size != 0 && bar.flags & PCI_BAR_IO == 0 && bar.phys < end && base < bar.phys.saturating_add(bar.size) {
-                return Err(NvError::InvalidArg("GB202 DMA overlaps MMIO"));
-            }
-        }
         for &(pa, pa_end, va, va_end) in &spans {
             if (base < pa_end && pa < end) || (cpu < va_end && va < limit) {
                 return Err(NvError::InvalidArg("overlapping GB202 DMA buffers"));

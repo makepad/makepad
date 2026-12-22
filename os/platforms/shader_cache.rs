@@ -17,17 +17,11 @@ pub struct ShaderCacheStats {
     pub misses: usize,
 }
 
-struct Binary {
-    bytes: Arc<[u8]>,
-    used: bool,
-}
-
 #[derive(Default)]
 struct Memo {
-    entries: HashMap<Key, Binary>,
+    entries: HashMap<Key, Arc<[u8]>>,
     stats: ShaderCacheStats,
     dirty: bool,
-    published: bool,
 }
 
 struct Pack {
@@ -69,16 +63,9 @@ impl ShaderCache {
 
     pub(super) fn get_or_compile(&self, key: Key, compile: impl FnOnce() -> Result<Vec<u8>, String>) -> Result<Vec<u8>, String> {
         let mut memo = self.memo.lock().unwrap();
-        if let Some(binary) = memo.entries.get_mut(&key) {
-            let bytes = binary.bytes.clone();
-            let first_use = !binary.used;
-            binary.used = true;
+        if let Some(bytes) = memo.entries.get(&key).cloned() {
             memo.stats.hits += 1;
-            // A late hit on a shader omitted from this boot's first snapshot.
-            let publish = first_use && memo.published;
-            memo.dirty |= publish;
             drop(memo);
-            if publish { self.wake_writer(); }
             return Ok(bytes.to_vec());
         }
         memo.stats.misses += 1;
@@ -86,7 +73,7 @@ impl ShaderCache {
         let bytes = compile()?;
         // The compiler runs in an app's domain. Only the copy and the table outlive it.
         process_heap(|| {
-            let binary = Binary { bytes: Arc::from(bytes.as_slice()), used: true };
+            let binary = Arc::from(bytes.as_slice());
             let mut memo = self.memo.lock().unwrap();
             memo.entries.insert(key, binary);
             memo.dirty = true;
@@ -130,7 +117,8 @@ impl ShaderCache {
         }
     }
 
-    /// Publish this boot's working set. A clean or memory-only memo writes nothing.
+    /// Include all validated binaries, even for views not yet opened this boot.
+    /// A clean or memory-only memo writes nothing.
     pub fn flush(&self) -> io::Result<usize> {
         let Some(pack) = &self.pack else { return Ok(0) };
         let _writer = pack.writer.lock().unwrap();
@@ -138,8 +126,7 @@ impl ShaderCache {
             let mut memo = self.memo.lock().unwrap();
             if !memo.dirty { return Ok(0); }
             memo.dirty = false;
-            memo.published = true;
-            memo.entries.iter().filter(|(_, b)| b.used).map(|(key, b)| (*key, b.bytes.clone())).collect()
+            memo.entries.iter().map(|(key, b)| (*key, b.clone())).collect()
         };
         let mut bytes = Vec::new();
         bytes.extend_from_slice(MAGIC);
@@ -166,7 +153,7 @@ impl ShaderCache {
 
 // Each digest binds the key, little-endian length and binary. Trust neither counts nor
 // lengths for allocation, and reject the entire pack on any malformed record.
-fn decode(bytes: &[u8], compiler_abi: u32, gpu_id: u32, validate: fn(&[u8]) -> bool) -> Option<HashMap<Key, Binary>> {
+fn decode(bytes: &[u8], compiler_abi: u32, gpu_id: u32, validate: fn(&[u8]) -> bool) -> Option<HashMap<Key, Arc<[u8]>>> {
     let bytes = bytes.strip_prefix(MAGIC)?.strip_prefix(&compiler_abi.to_le_bytes())?.strip_prefix(&gpu_id.to_le_bytes())?;
     let (count, mut rest) = bytes.split_first_chunk::<8>()?;
     let mut entries = HashMap::new();
@@ -176,7 +163,7 @@ fn decode(bytes: &[u8], compiler_abi: u32, gpu_id: u32, validate: fn(&[u8]) -> b
         let (binary, tail) = tail.split_at_checked(usize::try_from(u64::from_le_bytes(*len)).ok()?)?;
         let (digest, next) = tail.split_first_chunk::<32>()?;
         if Sha256::digest(rest.get(..rest.len() - tail.len())?) != *digest || !validate(binary) { return None; }
-        if entries.insert(*key, Binary { bytes: Arc::from(binary), used: false }).is_some() { return None; }
+        if entries.insert(*key, Arc::from(binary)).is_some() { return None; }
         rest = next;
     }
     rest.is_empty().then_some(entries)
@@ -206,15 +193,22 @@ fn packed_shader_cache_batches_late_entries_and_retries_failed_writes() {
     warm.pack.as_ref().unwrap().wake.set(wake).unwrap();
     assert_eq!(warm.get_or_compile([1; 32], || panic!("recompiled warm shader")).unwrap(), [1]);
     assert!(queue.try_recv().is_err());
-    for i in [3, 4] { warm.get_or_compile([i; 32], || Ok(vec![i])).unwrap(); }
+    warm.get_or_compile([3; 32], || Ok(vec![3])).unwrap();
     assert_eq!(queue.try_recv(), Ok(()));
     assert_eq!(queue.try_recv(), Err(mpsc::TryRecvError::Empty));
-    assert_eq!(warm.flush().unwrap(), 3); // Untouched shader 2 is absent from the snapshot.
-    assert_eq!(open().stats().loaded, 3);
+    assert_eq!(warm.flush().unwrap(), 3);
+    let reopened = open();
+    assert_eq!(reopened.stats().loaded, 3);
+    for i in [1, 2, 3] {
+        assert_eq!(reopened.get_or_compile([i; 32], || panic!("evicted shader {i}")).unwrap(), [i]);
+    }
     assert_eq!(warm.get_or_compile([2; 32], || panic!("dropped a live shader")).unwrap(), [2]);
+    assert_eq!(queue.try_recv(), Err(mpsc::TryRecvError::Empty));
+    assert_eq!(warm.flush().unwrap(), 0);
+    for i in [4, 5] { warm.get_or_compile([i; 32], || Ok(vec![i])).unwrap(); }
     drop(warm.pack.as_mut().unwrap().wake.take());
     warm.write_batches(queue); // Drain the late wake, then exit on disconnection.
-    assert_eq!(open().stats().loaded, 4);
+    assert_eq!(open().stats().loaded, 5);
     fs::remove_file(path).unwrap();
     fs::remove_dir(root).unwrap();
 }

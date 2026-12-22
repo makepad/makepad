@@ -1,37 +1,77 @@
-//! The IOMMU, kept out of the way: every driver gives its device physical addresses as bus
-//! addresses, which is only true while no IOMMU translates them.
-//!
-//! The ACPI IVRS names each IOMMU's register block. Firmware normally hands the machine over
-//! with translation off; when it is on, it is switched off here, before any driver starts,
-//! and read back. An IOMMU that stays on makes every device address a lie, so the kernel then
-//! refuses to hand out device memory at all (`mm::dma::usable`) and starts no driver that
-//! would need it: the machine boots to its console and RAM disk instead of corrupting memory.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Host drivers use identity DMA. An assigned PCI function can only use a
+//! dedicated remapper that serves no other source. Its VM owns the backing
+//! until both DMA and remapped interrupt caches have been drained.
+//! Hardware facts: docs/hw-specs/x86-pci-assignment.md.
+#![deny(unsafe_op_in_unsafe_fn)]
 
-use core::sync::atomic::{AtomicBool, Ordering};
-use makepad_os_core::abi::BootInfo;
-use makepad_os_core::acpi;
-use makepad_os_core::drv::Mmio;
-use makepad_os_core::hal::{HalError, PageFlags};
+use super::dmar;
+use makepad_os_core::{drv::Mmio, hal::HalError, pci::PciDeviceDesc};
 
-/// The control register and its translation-enable bit.
+#[path = "iommu/firmware.rs"]
+pub(super) mod firmware;
+#[path = "iommu/tables.rs"]
+mod tables;
+#[path = "iommu/engine.rs"]
+mod engine;
+#[path = "iommu/intel.rs"]
+mod intel;
+#[path = "iommu/amd.rs"]
+mod amd;
+#[cfg(not(test))]
+#[path = "iommu/hardware.rs"]
+mod hardware;
+#[cfg(test)]
+#[path = "iommu/tests.rs"]
+mod tests;
+
+#[cfg(not(test))]
+pub(crate) use hardware::{dma_usable, init};
+#[cfg(not(test))]
+pub(crate) type Candidate = engine::Candidate<hardware::Physical>;
+#[cfg(not(test))]
+pub(crate) type Domain = engine::Domain<hardware::Physical>;
+
+/// The PCI owner supplies a fully verified root-to-parent path and excludes
+/// all competing users, peer paths, aliases and address translation services.
+#[cfg(not(test))]
+pub(crate) fn candidate(device: &PciDeviceDesc, path: &[PciDeviceDesc]) -> Result<Candidate, HalError> {
+    hardware::candidate(device, path)
+}
+
+/// One zeroed, physically contiguous allocation. All offsets are aligned
+/// byte offsets of 64-bit words. Its owner must release it only after the
+/// remapper can no longer reach it.
+pub(crate) trait Page {
+    fn pa(&self) -> u64;
+    fn read(&self, offset: usize) -> u64;
+    fn write(&self, offset: usize, value: u64);
+}
+
+/// Exclusive access to a single remapper. No physical pointers in the
+/// protocol, walker, or firmware parsers.
+pub(crate) trait Platform {
+    type Block: Page;
+    type Registers: Mmio;
+    fn regs(&self) -> &Self::Registers;
+    fn alloc(&self, order: usize, limit: u64) -> Result<Self::Block, HalError>;
+    fn is_ram(&self, start: u64, end: u64) -> bool;
+    fn now_ns(&self) -> u64;
+    fn spin(&self);
+}
+
+/// AMD-Vi boot control. A unit that was enabled at handoff is never eligible
+/// for exclusive assignment, even when the host can use identity DMA.
 pub const IOMMU_CONTROL: u32 = 0x18;
 pub const IOMMU_CONTROL_ENABLE: u32 = 1 << 0;
 
-static DMA_USABLE: AtomicBool = AtomicBool::new(false);
-
-/// What `translation_off` found and left behind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Translation {
-    /// It was off already; nothing was written.
     WasOff,
-    /// It was on and is off now.
     SwitchedOff,
-    /// It was on and the IOMMU keeps it on.
     StaysOn,
 }
 
-/// Switches one IOMMU's translation off and reads the register back. Only the enable bit is
-/// changed; an IOMMU that is off is not written at all.
 pub fn translation_off(regs: &impl Mmio) -> Translation {
     let control = regs.r32(IOMMU_CONTROL);
     if control & IOMMU_CONTROL_ENABLE == 0 {
@@ -43,109 +83,4 @@ pub fn translation_off(regs: &impl Mmio) -> Translation {
     } else {
         Translation::StaysOn
     }
-}
-
-/// One IOMMU's register block, mapped uncached.
-struct Registers {
-    va: u64,
-}
-
-impl Mmio for Registers {
-    fn r8(&self, off: u32) -> u8 {
-        unsafe { ((self.va + u64::from(off)) as *const u8).read_volatile() }
-    }
-    fn r16(&self, off: u32) -> u16 {
-        unsafe { ((self.va + u64::from(off)) as *const u16).read_volatile() }
-    }
-    fn r32(&self, off: u32) -> u32 {
-        unsafe { ((self.va + u64::from(off)) as *const u32).read_volatile() }
-    }
-    fn w8(&self, off: u32, v: u8) {
-        unsafe { ((self.va + u64::from(off)) as *mut u8).write_volatile(v) }
-    }
-    fn w16(&self, off: u32, v: u16) {
-        unsafe { ((self.va + u64::from(off)) as *mut u16).write_volatile(v) }
-    }
-    fn w32(&self, off: u32, v: u32) {
-        unsafe { ((self.va + u64::from(off)) as *mut u32).write_volatile(v) }
-    }
-}
-
-/// Makes sure no IOMMU translates. Called once, before the first driver.
-pub fn init(bi: &BootInfo) {
-    if bi.acpi_rsdp_phys == 0 {
-        // Only the synthetic KVM boot contract can establish identity DMA
-        // without firmware tables.
-        if bi.boot_flags & makepad_os_core::abi::BOOT_FLAG_KVM != 0 {
-            DMA_USABLE.store(true, Ordering::Release);
-        } else {
-            kprintln!("[iommu] missing ACPI root, identity DMA disabled");
-        }
-        return;
-    }
-    // find_sdt also reports NotMapped when the root or a listed table is
-    // inaccessible. Only a complete walk can establish absence of DMAR.
-    let missed = core::cell::Cell::new(false);
-    let read = super::acpi_reader();
-    let reader = |phys, len| {
-        let table = read(phys, len);
-        if table.is_none() {
-            missed.set(true);
-        }
-        table
-    };
-    let checked = match acpi::find_sdt(bi.acpi_rsdp_phys, &reader, b"DMAR") {
-        Ok(table) => super::dmar::identity_dma(table, |base, reg| {
-            if base >> super::phys_addr_bits().min(52) != 0 {
-                return None;
-            }
-            let va = crate::mm::vmm::map_mmio(base, 4096, PageFlags::CACHE_UC).ok()?;
-            Some(Registers { va }.r32(reg))
-        }),
-        Err(HalError::NotMapped) => true,
-        Err(_) => false,
-    };
-    if !checked || missed.get() {
-        kprintln!("[iommu] VT-d translation active or unverified, identity DMA disabled");
-        return;
-    }
-    // SAFETY: firmware tables in the direct map remain reserved through init.
-    let ivrs = match unsafe { acpi::parse_ivrs_from_rsdp(bi.acpi_rsdp_phys, reader) } {
-        Ok(table) if !missed.get() => table,
-        Err(HalError::NotMapped) if !missed.get() => {
-            DMA_USABLE.store(true, Ordering::Release);
-            return;
-        }
-        _ => {
-            kprintln!("[iommu] cannot verify IVRS, identity DMA disabled");
-            return;
-        }
-    };
-    if ivrs.truncated {
-        kprintln!("[iommu] warning: more than {} IOMMUs listed; the others are not checked", acpi::MAX_IVRS_IOMMUS);
-        return;
-    }
-    for &base in &ivrs.bases[..ivrs.count] {
-        let state = match crate::mm::vmm::map_mmio(base, 4096, PageFlags::CACHE_UC) {
-            Ok(va) => translation_off(&Registers { va }),
-            Err(e) => {
-                kprintln!("[iommu] registers at {:#x} not mapped: {:?}", base, e);
-                Translation::StaysOn
-            }
-        };
-        match state {
-            Translation::WasOff => kprintln!("[iommu] at {:#x}: translation off", base),
-            Translation::SwitchedOff => kprintln!("[iommu] at {:#x}: translation was on, switched off", base),
-            Translation::StaysOn => {
-                kprintln!("[iommu] at {:#x}: translation stays on", base);
-                return;
-            }
-        }
-    }
-    DMA_USABLE.store(true, Ordering::Release);
-}
-
-/// True while a device's bus address is the physical address: no IOMMU translates.
-pub fn dma_usable() -> bool {
-    DMA_USABLE.load(Ordering::Acquire)
 }

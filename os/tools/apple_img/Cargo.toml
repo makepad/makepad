@@ -13,6 +13,7 @@ name = "apple-img"
 path = "src/main.rs"
 
 [dependencies]
+makepad-os-vm-img = { path = "../vm_img" }
 makepad-os-apple-core = { path = "../../platforms/apple/core" }
 makepad-os-core = { path = "../../core", features = ["alloc"] }
 makepad-os-driver-wireless = { path = "../../drivers/net/wireless" }

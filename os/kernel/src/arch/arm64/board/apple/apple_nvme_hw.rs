@@ -1,6 +1,6 @@
 //! The internal SSD (`apple,nvme-ans2` / `apple,nvme-ans3`) and the MakepadOS store on it.
 //!
-//! Order: the PMGR domain chain on; a 2 MiB DMA arena allowed in the SART (one entry of our own,
+//! Order: the PMGR domain chain on; an 8 MiB DMA arena allowed in the SART (one entry of our own,
 //! boot firmware slots untouched); the ANS coprocessor woken through RTKit (its buffers come from
 //! the same arena); `AnsNvme` started, which examines the GPT. Then `store_plan` decides, with
 //! reads only: a verified store partition is mounted; an empty one is formatted only on a valid
@@ -10,13 +10,18 @@
 //! Shutdown (restart): store flushed, controller shut down and the coprocessor put to sleep,
 //! then our SART entry removed. The arena is never reused while the coprocessor could reach it.
 //!
+//! Any number of threads read and write at once ([`AnsPort`]). The controller's lock is held to
+//! submit one command or to take completions, never across a copy or a wait. One of the waiting
+//! threads looks after the completion queue: it spins for `SPIN_NS`, then sleeps on the
+//! controller's interrupt; the others sleep on their own tag's word (`nvme::Tags`).
+//!
 //! Cost per tick: the coprocessor's mailbox drained (system endpoints: syslog, crashlog).
 //!
 //! Crash slot: once `crash_harvest::harvest` has the store's crash extent, the store's device
 //! publishes it ([`AnsBlockDev::publish_crash_extent`]) and [`fatal_write_crash_slot`] can write
 //! there with every other CPU stopped. See "The fatal path" below.
-use super::super::{sched_arm64::{Arm64MutexBackend, KMutex}, timer};
-use super::apple_dma::ArenaDma;
+use super::super::{apple_aic::media::{self, Engine}, sched_arm64::{futex_wait, futex_wake, Arm64MutexBackend, KMutex}, timer};
+use super::apple_dma::{AppleDmaBuf, ArenaDma};
 use super::apple_gpu::find_adt;
 use super::apple_hw::{
     clear_dma_owner, mark_dma_owner, pmgr_power_on, pmgr_state, seam_faults, serror_pending, Regs,
@@ -25,7 +30,7 @@ use super::apple_hw::{
 use alloc::{format, string::String, sync::Arc, vec, vec::Vec};
 use apple_ans_nvme::{
     regs as ans_regs, store_plan, Access, AnsConfig, AnsGen, AnsNvme, AppleSart, Coprocessor,
-    SartGen, StorePlan, WritePolicy,
+    Io, IoPort, Partition, SartGen, Shared, StorePlan, Volume, WritePolicy,
 };
 use apple_rtkit::{
     mailbox::{ASC_CPU_CONTROL, ASC_CPU_CONTROL_RUN},
@@ -34,14 +39,24 @@ use apple_rtkit::{
 use core::cell::UnsafeCell;
 use core::fmt::Write;
 use core::ops::{Deref, DerefMut};
-use core::sync::atomic::{AtomicPtr, AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use makepad_os_core::dtb::{DtbMemRegion, DtbView};
 use makepad_os_core::hal::HalError;
 use makepad_os_core::lockdep::rank;
+use makepad_os_core::nvme::{self, Reaper, Tags};
 use makepad_os_core::ota::StoreFlashImage;
 use makepad_os_core::store::{workspace_len, BlockDevice, Store, StoreSuperblock, STORE_BLOCK_SIZE};
 
-const ARENA_BYTES: usize = 2 << 20;
+/// 6 MiB for the pages of 24 commands, 208 KiB of queues and lists, and at least the 1.8 MiB
+/// the coprocessor's own buffers always had. `ArenaDma` allocates powers of two.
+const ARENA_BYTES: usize = 8 << 20;
+/// How long the thread that looks after the completion queue spins before it sleeps. A sleep and
+/// a wake cost several microseconds and a 4 KiB read from flash some tens.
+const SPIN_NS: u64 = 20_000;
+/// Its sleep without a working interrupt: the shortest the timer gives.
+const BLIND_SLEEP_NS: i64 = 50_000;
+/// Its sleep on an interrupt that has been seen to arrive, in case one is lost.
+const IRQ_SLEEP_NS: i64 = 1_000_000;
 /// The ASC block's mailbox, from the start of its register range (as the SMC's).
 const ASC_MAILBOX: u32 = 0x8000;
 
@@ -126,6 +141,18 @@ type AnsHeld<'a> = makepad_os_core::sync::KMutexGuard<'a, (), Arm64MutexBackend,
 struct AnsShared {
     lock: AnsLock,
     ans: UnsafeCell<Ans>,
+    /// The I/O tags and the answers to their commands.
+    tags: Tags,
+    pages: Arc<Shared<AppleDmaBuf>>,
+    /// The completion interrupt is routed to `Engine::Ans`.
+    irq: AtomicBool,
+    /// What a sleep without the interrupt waits on; nothing wakes it.
+    no_irq: AtomicU32,
+    /// The partitions of the disk the boot probe found. A reset that finds others keeps the
+    /// controller offline.
+    store_blocks: u64,
+    home_blocks: u64,
+    writable: bool,
 }
 
 // SAFETY: `ans` is reached only through an `AnsGuard`, which holds `lock`, or by the one fatal
@@ -148,7 +175,19 @@ impl DerefMut for AnsGuard<'_> {
 
 impl AnsShared {
     fn new(ans: Ans) -> Self {
-        Self { lock: KMutex::new(()), ans: UnsafeCell::new(ans) }
+        let tags = Tags::new();
+        tags.open(apple_ans_nvme::io::SLOTS);
+        Self {
+            lock: KMutex::new(()),
+            tags,
+            pages: ans.shared().clone(),
+            irq: AtomicBool::new(false),
+            no_irq: AtomicU32::new(0),
+            store_blocks: ans.blocks_of(Partition::Store),
+            home_blocks: if ans.has_home() { ans.blocks_of(Partition::Home) } else { 0 },
+            writable: ans.is_writable(),
+            ans: UnsafeCell::new(ans),
+        }
     }
 
     fn guard<'a>(&'a self, held: AnsHeld<'a>) -> AnsGuard<'a> {
@@ -163,21 +202,98 @@ impl AnsShared {
     fn try_lock(&self) -> Option<AnsGuard<'_>> {
         self.lock.try_lock().map(|held| self.guard(held))
     }
+
+    /// The controller once every command in flight was answered, or given up.
+    fn lock_idle(&self) -> AnsGuard<'_> {
+        loop {
+            self.reap();
+            let ans = self.lock();
+            if ans.in_flight() == 0 { return ans; }
+            drop(ans);
+            timer::delay_us(5);
+        }
+    }
+
+    fn volume(&self, part: Partition) -> Volume<AnsPort<'_>> {
+        let blocks = if part == Partition::Home { self.home_blocks } else { self.store_blocks };
+        Volume { port: AnsPort(self), part, blocks, writable: self.writable }
+    }
+
+    /// Sleeps until the controller may have posted a completion, for a bounded time.
+    fn sleep(&self) {
+        if !self.irq.load(Ordering::Acquire) {
+            futex_wait(self.no_irq.as_ptr(), 0, BLIND_SLEEP_NS);
+            return;
+        }
+        // Snapshot, unmask, look: a completion that comes later raises an interrupt that moves
+        // the word past the snapshot. The line stays masked from its interrupt to the next arm.
+        let seen = media::sequence(Engine::Ans);
+        let armed = media::arm(Engine::Ans);
+        if self.pages.completion_pending() { return; }
+        let proven = armed && media::hits(Engine::Ans) != 0;
+        media::wait(Engine::Ans, seen, if proven { IRQ_SLEEP_NS } else { BLIND_SLEEP_NS });
+    }
 }
 
-/// The service thread and mounted store serialize the controller, mailbox and
-/// RTKit state together. A failed mount leaves the original handle in rescue mode.
+/// Before the scheduler runs there is no thread to put to sleep: every wait here returns at once
+/// and `Tags` looks again.
+impl Reaper for AnsShared {
+    fn park(&self, word: &AtomicU32, seen: u32) {
+        futex_wait(word.as_ptr(), seen, nvme::POLL_NS as i64);
+        core::hint::spin_loop();
+    }
+    fn wake(&self, word: &AtomicU32, threads: u32) {
+        futex_wake(word.as_ptr(), threads);
+    }
+    fn reap(&self) {
+        self.lock().reap(|tag, ok| self.tags.answer(tag, ok, self));
+    }
+    fn idle(&self) {
+        let start = timer::monotonic_ns();
+        while timer::monotonic_ns().wrapping_sub(start) < SPIN_NS {
+            if self.pages.completion_pending() { return; }
+            core::hint::spin_loop();
+        }
+        self.sleep();
+    }
+}
+
+/// One caller's way to the shared controller.
+struct AnsPort<'a>(&'a AnsShared);
+
+impl IoPort for AnsPort<'_> {
+    type Buf = AppleDmaBuf;
+
+    fn shared(&self) -> &Shared<AppleDmaBuf> { &self.0.pages }
+    fn claim(&mut self, want: usize) -> u64 { self.0.tags.claim(want, self.0) }
+    fn release(&mut self, tags: u64) { self.0.tags.release(tags, self.0) }
+    fn open(&mut self, io: Io) -> Result<usize, HalError> { self.0.lock().open(io) }
+    fn submit(&mut self, tag: usize, io: Io) -> Result<(), HalError> {
+        self.0.tags.expect(tag);
+        let submitted = self.0.lock().submit(tag, io);
+        if submitted.is_err() { self.0.tags.answer(tag, false, self.0); }
+        submitted
+    }
+    fn wait(&mut self, tag: usize) -> bool { self.0.tags.wait(1 << tag, self.0) == 0 }
+}
+
+/// The internal SSD's store partition, usable from any number of threads. A failed mount leaves
+/// the original handle in rescue mode.
 pub struct AnsBlockDev(Arc<AnsShared>);
 
 impl AnsBlockDev {
-    /// This read bypasses the store cache because it targets a disjoint,
-    /// read-only partition. ANS is still exclusively borrowed under STORE.
+    /// This read bypasses the store cache because it targets a disjoint, read-only partition.
     pub fn installer_bluetooth(&mut self) -> Result<(Vec<u8>, Option<[u8; 6]>), apple_ans_nvme::apfs::Error> {
-        self.0.lock().installer_data()?.bluetooth()
+        let blocks = self.0.lock().blocks_of(Partition::Installer);
+        Volume { port: AnsPort(&self.0), part: Partition::Installer, blocks, writable: false }.installer_data()?.bluetooth()
     }
 
+    /// Another handle on the same controller: its transfers run beside this one's.
+    pub fn share(&self) -> Self { Self(self.0.clone()) }
+
     pub fn with_home<T>(&self, f: impl FnOnce(&mut dyn BlockDevice) -> Result<T, HalError>) -> Result<T, HalError> {
-        self.0.lock().with_home(f)
+        if self.0.home_blocks == 0 { return Err(HalError::NotFound); }
+        f(&mut self.0.volume(Partition::Home))
     }
 
     pub fn validate_image<'a>(&self, image: &'a [u8]) -> Result<StoreFlashImage<'a>, HalError> {
@@ -196,7 +312,9 @@ impl AnsBlockDev {
     }
 
     pub fn shutdown(self) -> Result<(), HalError> {
-        self.0.lock().shutdown()
+        media::disarm(Engine::Ans);
+        self.0.irq.store(false, Ordering::Release);
+        self.0.lock_idle().shutdown()
     }
 
     /// Arms the fatal path with the crash extent `crash_harvest::harvest` returned: store
@@ -228,16 +346,16 @@ impl AnsBlockDev {
 
 impl BlockDevice for AnsBlockDev {
     fn block_count(&self) -> u64 {
-        self.0.lock().block_count()
+        self.0.store_blocks
     }
     fn read_blocks(&mut self, start_block: u64, buf: &mut [u8]) -> Result<(), HalError> {
-        self.0.lock().read_blocks(start_block, buf)
+        self.0.volume(Partition::Store).read_blocks(start_block, buf)
     }
     fn write_blocks(&mut self, start_block: u64, buf: &[u8]) -> Result<(), HalError> {
-        self.0.lock().write_blocks(start_block, buf)
+        self.0.volume(Partition::Store).write_blocks(start_block, buf)
     }
     fn flush(&mut self) -> Result<(), HalError> {
-        self.0.lock().flush()
+        self.0.volume(Partition::Store).flush()
     }
 }
 
@@ -253,6 +371,19 @@ struct AnsHwDesc {
     mbox_kind: MailboxKind,
     nvme_tl_wa: bool,
     pmgr_chain: Vec<u64>,
+    /// The AIC line of the NVMe completion interrupt.
+    irq: Option<u32>,
+}
+
+/// `/arm-io/ans` lists the block's interrupts; `nvme-interrupt-idx` says which one is NVMe's. The
+/// others are the coprocessor's mailbox.
+fn completion_irq(adt: &makepad_os_apple_core::apple_adt::AdtView) -> Option<u32> {
+    let node = adt.find_path("/arm-io/ans")?;
+    let word = |key, index: u32| {
+        let bytes = node.prop(key)?.chunks_exact(4).nth(index as usize)?;
+        Some(u32::from_le_bytes(bytes.try_into().ok()?))
+    };
+    word("interrupts", word("nvme-interrupt-idx", 0)?)
 }
 
 fn discover_hw(dtb: &DtbView, chip: u16, reserved: &[DtbMemRegion]) -> Result<AnsHwDesc, String> {
@@ -284,6 +415,7 @@ fn discover_hw(dtb: &DtbView, chip: u16, reserved: &[DtbMemRegion]) -> Result<An
                     mbox_kind: if a.asc_v6 { MailboxKind::AscV6 } else { MailboxKind::AscV4 },
                     nvme_tl_wa: a.nvme_tl_wa,
                     pmgr_chain,
+                    irq: completion_irq(&adt),
                 });
             }
         }
@@ -328,6 +460,7 @@ fn discover_hw(dtb: &DtbView, chip: u16, reserved: &[DtbMemRegion]) -> Result<An
         mbox_kind: if n.prop("apple,asc-v6").is_some() { MailboxKind::AscV6 } else { MailboxKind::AscV4 },
         nvme_tl_wa: n.prop("apple,nvme-tl-wa").is_some(),
         pmgr_chain,
+        irq: None,
     })
 }
 
@@ -398,6 +531,8 @@ pub struct AnsStore {
     arena: ArenaDma,
     sart: AppleSart<Regs>,
     gen: AnsGen,
+    /// The completion interrupt until it is routed.
+    irq: Option<u32>,
     pub state: String,
 }
 
@@ -484,7 +619,7 @@ impl AnsStore {
             queued_hello,
             need_wake,
         };
-        let config = AnsConfig { gen: hw.gen, write_policy, nvme_tl_wa: hw.nvme_tl_wa };
+        let config = AnsConfig { gen: hw.gen, write_policy, nvme_tl_wa: hw.nvme_tl_wa, irq: hw.irq.is_some() };
         let mut ans = match AnsNvme::prepare(nvme, queue_bar, arena.clone(), TimerClock, coproc, config) {
             Ok(ans) => ans,
             Err(e) => {
@@ -533,10 +668,12 @@ impl AnsStore {
         };
         let _ = writeln!(
             log,
-            "[ans] online: nn={} mdts={} xfer={} lbas={} lba_shift={} writable={} faults={} serr={}",
+            "[ans] online: nn={} mdts={} xfer={} tags={} irq={:x?} lbas={} lba_shift={} writable={} faults={} serr={}",
             ans.controller_nn(),
             ans.controller_mdts(),
             ans.xfer_bytes(),
+            apple_ans_nvme::io::SLOTS,
+            hw.irq.filter(|_| ans.interrupts()),
             ans.lba_count(),
             ans.lba_shift(),
             ans.is_writable(),
@@ -587,9 +724,10 @@ impl AnsStore {
                 _ => format!("not a MakepadOS disk ({refusal}): read-only, not mounted"),
             };
         }
+        let irq = hw.irq.filter(|_| ans.interrupts());
         let dev = AnsBlockDev(Arc::new(AnsShared::new(ans)));
         let disk = if ready { Disk::StoreReady } else { Disk::Bare };
-        Ok(Self { disk, dev, arena, sart, gen: hw.gen, state })
+        Ok(Self { disk, dev, arena, sart, gen: hw.gen, irq, state })
     }
 
     pub fn label(&self) -> &'static str {
@@ -601,7 +739,7 @@ impl AnsStore {
 
     pub fn mount_ready_store(&mut self) -> Option<Result<String, HalError>> {
         let Disk::StoreReady = self.disk else { return None };
-        let result = super::super::boot_store::mount_nvme_store(AnsBlockDev(self.dev.0.clone()));
+        let result = super::super::boot_store::mount_nvme_store(self.dev.share());
         if result.is_ok() {
             self.disk = Disk::HandedToStore;
         }
@@ -619,8 +757,19 @@ impl AnsStore {
     /// Service idle system endpoints even while mounted. An in-progress command
     /// drains its own mailbox, so the service thread never waits for disk I/O.
     pub fn poll(&mut self) -> Result<(), String> {
+        self.route_irq();
         let Some(mut ans) = self.dev.0.try_lock() else { return Ok(()) };
         ans.coprocessor_mut().drain().map_err(|e| format!("ANS RTKit: {e:?}"))
+    }
+
+    /// Once: gives the completion interrupt to the threads that wait for the disk. Only after
+    /// another engine has its line, as the first one unmasks external interrupts on every CPU.
+    fn route_irq(&mut self) {
+        if !media::ready() { return; }
+        let Some(line) = self.irq.take() else { return };
+        let routed = media::register_engine(Engine::Ans, &[line], None);
+        self.dev.0.irq.store(routed, Ordering::Release);
+        let _ = writeln!(super::apple_hw::LogWriter, "[ans] completion interrupt {line:#x} routed={routed}");
     }
 
     /// The arena remains pinned on any failure to confirm the controller and coprocessor stopped.
@@ -645,19 +794,19 @@ impl AnsStore {
 //
 // One write per boot, with interrupts masked and every other CPU told to park: no lock, no
 // futex, no allocation on the way. It goes through the driver's own `write_blocks` and `flush`
-// (`AnsNvme::exec`: synchronous and polled), so the store window checks it like any write and
-// the data travels through the driver's 128 KiB bounce buffer, carved at probe from the arena
-// the SART allows.
+// (`AnsNvme::volume`: polled, for a caller alone with the controller), so the store window checks
+// it like any write and the data travels through the driver's own pages, carved at probe from
+// the arena the SART allows.
 //
-// A normal command may be in flight: its holder stopped inside the driver, on another CPU or
+// Commands may be in flight, and a thread may have stopped inside the driver, on another CPU or
 // on this one when the fault came from the driver itself. The fatal path never waits for the
-// lock. It takes the lock's terminal lease when it is free; when it is held, it gives the stop
-// a moment to land and uses the controller anyway, since a stopped holder never resumes. The
-// driver leaves `Pending(tag)` in its state from before the doorbell to after the completion
-// is retired, so the write's `ensure_online` then resets the controller (CC.EN=0 and
-// CSTS.RDY=0 end the old command's DMA, its TCB is invalidated, the queues rebuilt) before
-// anything touches the bounce buffer. Every wait in there is bounded by the controller's
-// timeout, and the terminal path's WD1 safety net bounds them all.
+// lock. It takes the lock's terminal lease when it is free: the driver's state is then whole, and
+// the commands in flight get a moment to finish. When the lock is held it gives the stop a moment
+// to land and uses the controller anyway, since a stopped holder never resumes. In that case, or
+// when a command does not finish, `take_over` marks the controller lost and the write's own
+// `open` resets it (CC.EN=0 and CSTS.RDY=0 end the old commands' DMA, their TCBs are invalidated,
+// the queues rebuilt) before anything touches a tag's pages. Every wait in there is bounded, and
+// the terminal path's WD1 safety net bounds them all.
 
 const FATAL_NONE: u8 = 0;
 const FATAL_ARMED: u8 = 1;
@@ -677,20 +826,23 @@ const _: () = assert!(makepad_os_core::crash_slot::CRASH_EXTENT_BLOCKS <= CRASH_
 /// the controller anyway.
 const HOLDER_PARK_US: u64 = 1_000;
 
-/// The controller, for this boot's one fatal write. Lock-free: a compare-exchange, at most a
-/// short delay, never a wait on the lock.
+/// The controller, for this boot's one fatal write. Lock-free: a compare-exchange, bounded
+/// waits for the hardware, never a wait on the lock.
 fn try_acquire_fatal() -> Option<&'static mut Ans> {
     FATAL_STATE.compare_exchange(FATAL_ARMED, FATAL_TAKEN, Ordering::AcqRel, Ordering::Acquire).ok()?;
     // SAFETY: armed means this points at an `AnsShared` kept alive by the count
     // `publish_crash_extent` leaked; only `retire_fatal` gives it back, and it lost the state.
     let shared = unsafe { FATAL_DEV.load(Ordering::Acquire).as_ref() }?;
-    if !shared.lock.try_acquire_fatal() {
+    let intact = shared.lock.try_acquire_fatal();
+    if !intact {
         timer::delay_us(HOLDER_PARK_US);
     }
     // SAFETY: the lease above is taken once per boot. Every other CPU was told to park, and the
     // lock's holder, if any, is one of them or a frame of this CPU the fatal path never returns
     // to, so no other reference to the controller is used again.
-    Some(unsafe { &mut *shared.ans.get() })
+    let ans = unsafe { &mut *shared.ans.get() };
+    ans.take_over(intact);
+    Some(ans)
 }
 
 /// Takes the controller back from the fatal path before shutdown. Refused once a fatal write

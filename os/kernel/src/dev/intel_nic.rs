@@ -24,6 +24,8 @@ const FAMILY_E1000E_DISCRETE: u8 = 2;
 const FAMILY_E1000E_PCH: u8 = 3;
 
 static UP: AtomicBool = AtomicBool::new(false);
+/// The link's speed as the service thread last read it, 0 without a link.
+static LINK_MBPS: AtomicU32 = AtomicU32::new(0);
 /// Encoded `IntelFamily` written with `Release` BEFORE `BASE` so lock-free `quiesce()` never
 /// observes `BASE != 0` with an uninitialized family.
 static FAMILY: AtomicU8 = AtomicU8::new(FAMILY_NONE);
@@ -125,6 +127,7 @@ pub fn init() -> Result<[u8; 6], HalError> {
     MAC[0].store(u32::from_le_bytes([mac[0], mac[1], mac[2], mac[3]]), Ordering::Relaxed);
     MAC[1].store(u32::from_le_bytes([mac[4], mac[5], 0, 0]), Ordering::Relaxed);
     IRQ.store(handle, Ordering::Release);
+    LINK_MBPS.store(u32::from(link.speed_mbps), Ordering::Release);
     super::net::publish(super::net::Device::Intel(nic));
     UP.store(true, Ordering::Release);
     kprintln!(
@@ -142,6 +145,10 @@ pub fn is_up() -> bool {
     UP.load(Ordering::Acquire)
 }
 
+pub fn link_mbps() -> u32 {
+    LINK_MBPS.load(Ordering::Acquire)
+}
+
 pub fn mac() -> [u8; 6] {
     let (a, b) = (
         MAC[0].load(Ordering::Relaxed).to_le_bytes(),
@@ -153,7 +160,9 @@ pub fn mac() -> [u8; 6] {
 /// The RX empty path already acknowledged the device and rechecked the descriptor.
 pub(super) fn events(nic: &IntelNic<BarMmio, KDmaBuf>) {
     if nic.take_latched_events().link_change {
-        print_link(nic.link());
+        let link = nic.link();
+        LINK_MBPS.store(u32::from(link.speed_mbps), Ordering::Release);
+        print_link(link);
     }
 }
 

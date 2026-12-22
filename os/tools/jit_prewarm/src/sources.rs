@@ -1,7 +1,7 @@
 //! Reproduce the resident JIT's sparse /src mount and its /std alias in a
 //! private directory. Only regular files named by the packed commit are read.
 use makepad_os_core::{
-    jit_manifest::PackIdentity,
+    jit_manifest::{PackIdentity, SourcePacks},
     store::{Bundle, GitPackExtentHeader, GIT_EXTENT_FLAG_SPARSE_TREE, GIT_EXTENT_FLAG_THIN_OVERLAY},
 };
 use relax_compiler::{git::{self, ObjectId, ObjectKind}, gitstore, std_digest, vfs};
@@ -90,8 +90,8 @@ fn unpack(bytes: &[u8], root: &Path, std: Option<&Bundle<'_>>) -> Result<PackIde
     Ok(identity)
 }
 
-pub fn mount(scratch: &Path, base: &str, commercial: Option<&str>, bundle: &str, digest: &str)
-    -> Result<(PackIdentity, Option<PackIdentity>), String> {
+pub fn mount(scratch: &Path, base: &str, commercial: Option<&str>, apps: Option<&str>, bundle: &str, digest: &str)
+    -> Result<SourcePacks, String> {
     let bytes = fs::read(bundle).map_err(|e| format!("{bundle}: {e}"))?;
     let std = Bundle::parse(&bytes).map_err(|e| format!("{bundle}: invalid std bundle: {e:?}"))?;
     let std_dir = scratch.join("std");
@@ -105,12 +105,14 @@ pub fn mount(scratch: &Path, base: &str, commercial: Option<&str>, bundle: &str,
     let src = scratch.join("src");
     let read = |file: &str| fs::read(file).map_err(|e| format!("{file}: {e}"));
     let base = unpack(&read(base)?, &src, Some(&std)).map_err(|e| format!("{base}: {e}"))?;
-    let commercial = commercial.map(|file| {
-        unpack(&read(file)?, &src.join("apps/commercial"), None).map_err(|e| format!("{file}: {e}"))
-    }).transpose()?;
+    let nested = |file: Option<&str>, path: &str| file.map(|file| {
+        unpack(&read(file)?, &src.join(path), None).map_err(|e| format!("{file}: {e}"))
+    }).transpose();
+    let commercial = nested(commercial, "apps/commercial")?;
+    let apps = nested(apps, "apps/apps")?;
     vfs::mount_folder("/src", &src);
     vfs::mount_folder("/std", &std_dir);
-    Ok((base, commercial))
+    Ok(SourcePacks { base, commercial, apps })
 }
 
 #[cfg(test)]

@@ -2772,9 +2772,36 @@ fn hv_selftest_microguest_svm_or_vmx(_bi: &BootInfo) -> TestResult {
     Ok(())
 }
 
+mod hv_guest {
+    use super::*;
+    use crate::arch::x86_64::vmm as hv;
+    use makepad_os_core::hv::{VcpuExitReason, VcpuRunState};
+
+    pub(super) fn ctl<T>(vm: u32, cpu: u32, op: u32, value: &mut T) -> Result<(), HalError> {
+        hv::vm_vcpu_ctl(vm, cpu, op, (value as *mut T).cast(), core::mem::size_of::<T>())
+    }
+
+    pub(super) fn word(vm: u32, gpa: u64) -> Result<u32, HalError> {
+        let mut bytes = [0; 4];
+        hv::vm_mem_read(vm, gpa, &mut bytes)?;
+        Ok(u32::from_le_bytes(bytes))
+    }
+
+    pub(super) fn step(vm: u32, cpu: u32, run: &mut VcpuRunState, reason: VcpuExitReason) -> TestResult {
+        hv::vm_vcpu_run(vm, cpu, run)?;
+        check!(run.exit_reason == reason as u32, "vCPU {} expected {:?}, got {} rip={:#x} exit={:#x} info={:#x}/{:#x}",
+            cpu, reason, run.exit_reason, run.guest_rip, run.raw_exit_code, run.raw_exit_info1, run.raw_exit_info2);
+        Ok(())
+    }
+}
+
 fn hv_snapshot_cow(_bi: &BootInfo) -> TestResult {
+    use hv_guest::{ctl, step, word};
     use crate::arch::x86_64::vmm as hv;
     use makepad_os_core::hv::{
+        HvPciCtl, HvPciInfo, HV_FEAT_PCI_ASSIGN, VCPU_CTL_PCI_QUERY, VCPU_CTL_PCI_CLAIM, VCPU_CTL_PCI_RELEASE,
+        shared_frame_bar, HvSharedFrame, HV_FEAT_SHARED_FRAME, VCPU_CTL_ALLOC_FRAME, VCPU_CTL_IMPORT_FRAME,
+        VCPU_CTL_REVOKE_FRAMES, VCPU_CTL_FREE_FRAME,
         HvBackendKind, IrqInject, VcpuExitReason, VcpuRegs, VcpuRunState, VcpuXstate, IRQ_KIND_INTR,
         VCPU_CTL_CREATE, VCPU_CTL_GET_REGS, VCPU_CTL_GET_XSTATE, VCPU_CTL_SET_REGS, VCPU_CTL_SET_SREGS,
         VCPU_CTL_SET_XSTATE, VM_MEM_EXEC, VM_MEM_READ, VM_MEM_READONLY_ROM, VM_MEM_WRITE,
@@ -2789,23 +2816,7 @@ fn hv_snapshot_cow(_bi: &BootInfo) -> TestResult {
     const PAGES: u64 = 64;
     const VALUE: u32 = 0x1122_3344;
     const CODE: u64 = 0x1_0000;
-
-    fn ctl<T>(vm: u32, cpu: u32, op: u32, value: &mut T) -> Result<(), HalError> {
-        hv::vm_vcpu_ctl(vm, cpu, op, (value as *mut T).cast(), core::mem::size_of::<T>())
-    }
-
-    fn word(vm: u32, gpa: u64) -> Result<u32, HalError> {
-        let mut bytes = [0; 4];
-        hv::vm_mem_read(vm, gpa, &mut bytes)?;
-        Ok(u32::from_le_bytes(bytes))
-    }
-
-    fn step(vm: u32, cpu: u32, run: &mut VcpuRunState, reason: VcpuExitReason) -> TestResult {
-        hv::vm_vcpu_run(vm, cpu, run)?;
-        check!(run.exit_reason == reason as u32, "vCPU {} expected {:?}, got {} rip={:#x} exit={:#x} info={:#x}/{:#x}",
-            cpu, reason, run.exit_reason, run.guest_rip, run.raw_exit_code, run.raw_exit_info1, run.raw_exit_info2);
-        Ok(())
-    }
+    const BAR_VA: u64 = 2 * ROM;
 
     // On SMP, leave a reader executing in the clone during the writer's
     // first fault. A shootdown can interrupt it any number of times.
@@ -2824,10 +2835,87 @@ fn hv_snapshot_cow(_bi: &BootInfo) -> TestResult {
         }
     }
 
-    if hv::query_caps().backend == HvBackendKind::None as u32 {
+    fn shared_pages(vm: u32, sibling: u32, gpa: u64, other: Option<u32>) -> TestResult {
+        let mut a = HvSharedFrame::default();
+        let mut b = HvSharedFrame::default();
+        check!(ctl(vm, 1, VCPU_CTL_ALLOC_FRAME, &mut a) == Err(HalError::InvalidArg), "frame control accepted a nonzero vCPU");
+        check!(ctl(vm, 0, VCPU_CTL_ALLOC_FRAME, &mut 0u32) == Err(HalError::InvalidArg), "short pin record accepted");
+        ctl(vm, 0, VCPU_CTL_ALLOC_FRAME, &mut a)?;
+        ctl(vm, 0, VCPU_CTL_ALLOC_FRAME, &mut b)?;
+        check!(a.pa != b.pa && a.token != b.token, "shared allocations alias");
+        for (frame, value) in [(a, VALUE), (b, !VALUE)] {
+            check!(frame.token != 0 && frame.ipa == 0 && frame.len == mm::PAGE_SIZE && frame.pa != 0
+                && frame.pa % mm::PAGE_SIZE == 0 && frame.host_va == phys_to_virt(frame.pa) as u64,
+                "invalid shared frame");
+            // SAFETY: the freshly allocated, checked direct view is live for
+            // this scope. The guest has not received a mapping yet.
+            let page = unsafe { &*(frame.host_va as *const [AtomicU32; 1024]) };
+            check!(page.iter().all(|word| word.load(Ordering::Acquire) == 0), "uncleared shared frame");
+            page[0].store(value, Ordering::Release);
+        }
+        check!(hv::vm_freeze(vm) == Err(HalError::AlreadyMapped), "frozen VM retained a host pin");
+        let mut view = HvSharedFrame { ipa: gpa, ..a };
+        check!(ctl(sibling, 0, VCPU_CTL_IMPORT_FRAME, &mut view).is_err(), "sibling imported another VM's frame");
+        check!(ctl(vm, 0, VCPU_CTL_IMPORT_FRAME, &mut HvSharedFrame { token: b.token, ..view }).is_err(), "forged frame token");
+        check!(ctl(vm, 0, VCPU_CTL_IMPORT_FRAME, &mut HvSharedFrame { ipa: DATA, ..view }).is_err(), "frame displaced RAM");
+        ctl(vm, 0, VCPU_CTL_IMPORT_FRAME, &mut view)?;
+        check!(ctl(vm, 0, VCPU_CTL_IMPORT_FRAME, &mut HvSharedFrame { ipa: gpa + mm::PAGE_SIZE, ..a }).is_err(), "second pin alias");
+        check!(ctl(vm, 0, VCPU_CTL_IMPORT_FRAME, &mut HvSharedFrame { ipa: gpa, ..b }).is_err(), "occupied pin slot");
+        check!(ctl(vm, 0, VCPU_CTL_FREE_FRAME, &mut a).is_err(), "mapped frame freed");
+        check!(word(vm, gpa).is_err() && hv::vm_mem_write(vm, gpa, &[1]).is_err(), "shared frame acquired RAM alias");
+        let mut revoke = HvSharedFrame { ipa: gpa, len: mm::PAGE_SIZE * 2, ..Default::default() };
+        check!(ctl(vm, 0, VCPU_CTL_REVOKE_FRAMES, &mut revoke) == Err(HalError::NotMapped), "partial revoke accepted");
+        revoke.len = mm::PAGE_SIZE;
+        // Both readers halt between two loads of the same address. Keep the
+        // second vCPU on its original core to exercise a cached remote mapping.
+        for cpu in 0..2 {
+            let mut regs = VcpuRegs { rdi: BAR_VA, rip: CODE, rsp: 0x1_f000, rflags: 2, ..VcpuRegs::default() };
+            ctl(vm, cpu, VCPU_CTL_SET_REGS, &mut regs)?;
+        }
+        for expected in [VALUE, !VALUE] {
+            for cpu in 0..2 {
+                if let Some(core) = other.filter(|_| cpu == 1) {
+                    READER.store(0, Ordering::Release);
+                    sched::spawn(run_reader, vm as usize, Some(core))
+                        .ok_or_else(|| Reason::new(format_args!("cannot start shared frame reader")))?.join();
+                    check!(READER.load(Ordering::Acquire) == VcpuExitReason::Hlt as u32, "shared frame reader missed HLT");
+                } else {
+                    step(vm, cpu, &mut VcpuRunState::default(), VcpuExitReason::Hlt)?;
+                }
+                let mut regs = VcpuRegs::default();
+                ctl(vm, cpu, VCPU_CTL_GET_REGS, &mut regs)?;
+                check!(regs.rax == u64::from(expected), "vCPU {} read stale BAR translation", cpu);
+            }
+            if expected == VALUE {
+                ctl(vm, 0, VCPU_CTL_REVOKE_FRAMES, &mut revoke)?;
+                // Keep the original frame and value alive so a stale translation
+                // cannot pass by accidentally reading a recycled physical page.
+                ctl(vm, 0, VCPU_CTL_IMPORT_FRAME, &mut HvSharedFrame { ipa: gpa, ..b })?;
+            }
+        }
+        let mut writer = VcpuRegs {
+            rdi: BAR_VA, rip: CODE + 16, rax: 0x1234, rsp: 0x1_f000, rflags: 2, ..VcpuRegs::default()
+        };
+        ctl(vm, 0, VCPU_CTL_SET_REGS, &mut writer)?;
+        step(vm, 0, &mut VcpuRunState::default(), VcpuExitReason::Hlt)?;
+        for (frame, expected) in [(a, VALUE), (b, 0x1234)] {
+            // SAFETY: both checked direct views remain pinned through this load.
+            let word = unsafe { &*(frame.host_va as *const AtomicU32) };
+            check!(word.load(Ordering::Acquire) == expected, "guest write reached the wrong pin");
+        }
+        ctl(vm, 0, VCPU_CTL_FREE_FRAME, &mut a)?;
+        check!(ctl(vm, 0, VCPU_CTL_FREE_FRAME, &mut a).is_err(), "stale frame freed twice");
+        // Leave b imported for the snapshot suite's destroy and leak check.
+        Ok(())
+    }
+
+    let caps = hv::query_caps();
+    if caps.backend == HvBackendKind::None as u32 {
         kprintln!("[hv] hv_snapshot_cow: skip (no SVM/VMX)");
         return Ok(());
     }
+    let bar = shared_frame_bar(ROM + mm::PAGE_SIZE, caps.phys_addr_bits);
+    check!(bar.is_some() == (caps.features & HV_FEAT_SHARED_FRAME != 0), "shared frame capability mismatch");
     hv::ensure_current_cpu_ready()?;
     let me = sched::current_core();
     let other = (0..percpu::cpu_count()).find(|&c| c != me && cpu(c).online.load(Ordering::Acquire) && cpu(c).role() == CoreRole::OsJit);
@@ -2846,11 +2934,27 @@ fn hv_snapshot_cow(_bi: &BootInfo) -> TestResult {
         let mut a = None;
         let mut b = None;
         let result = (|| -> TestResult {
+            check!(caps.features & HV_FEAT_PCI_ASSIGN != 0, "missing PCI ownership ABI");
+            let mut pci = HvPciInfo { index: u32::MAX, ..Default::default() };
+            check!(ctl(0, 0, VCPU_CTL_PCI_QUERY, &mut pci).is_err(), "nonexistent PCI function qualified");
+            check!(ctl(0, 1, VCPU_CTL_PCI_QUERY, &mut pci).is_err(), "PCI query accepted a vCPU");
+            check!(ctl(vm, 0, VCPU_CTL_PCI_CLAIM, &mut pci).is_err(), "empty RAM claimed a function");
+            check!(pci.disposition == makepad_os_core::hv::HV_PCI_UNTOUCHED, "no clean rejection proof");
+            pci.disposition = 0;
+            let mut release = HvPciCtl { token: 1, ..Default::default() };
+            check!(ctl(vm, 0, VCPU_CTL_PCI_RELEASE, &mut release).is_err(), "foreign release retired a CPU guest");
             let ram = hv::vm_map_mem(vm, 0, ROM, VM_MEM_READ | VM_MEM_WRITE | VM_MEM_EXEC)?;
+            check!(ctl(vm, 0, VCPU_CTL_PCI_CLAIM, &mut pci).is_err(), "nonexistent device attached");
+            check!(pci.disposition == makepad_os_core::hv::HV_PCI_UNTOUCHED, "no failed lookup proof");
+            pci::passthrough::check_interrupt(vm)?;
+            kprintln!("[hv] synthetic PCI vector, drain and stale waiter rejection passed");
             hv::vm_map_mem(vm, ROM, mm::PAGE_SIZE, VM_MEM_READ | VM_MEM_WRITE | VM_MEM_READONLY_ROM)?;
             // Pre-set guest A/D bits so the timed guest stores fault only on data pages.
             for (off, entry) in [(0x1000, 0x2023u64), (0x2000, 0x3023), (0x3000, 0xe3), (0x3008, ROM | 0xe3)] {
                 hv::vm_mem_write(vm, off, &entry.to_le_bytes())?;
+            }
+            if let Some(bar) = &bar {
+                hv::vm_mem_write(vm, 0x3010, &(bar.start | 0xe3).to_le_bytes())?;
             }
             hv::vm_mem_write(vm, CODE, &[0x8b, 0x07, 0xf4, 0x8b, 0x07, 0xf4])?; // mov eax,[rdi] / hlt, twice
             hv::vm_mem_write(vm, CODE + 16, &[0x89, 0x07, 0xf4])?; // mov [rdi],eax / hlt
@@ -2981,6 +3085,10 @@ fn hv_snapshot_cow(_bi: &BootInfo) -> TestResult {
                 check!(word(clone, gpa)? == VALUE && word(sibling, gpa)? == 0, "CoW store {} lost isolation", i);
             }
             check!(cow_ns != 0, "CoW timer did not advance");
+            if let Some(bar) = &bar {
+                shared_pages(clone, sibling, bar.start, other)?;
+                kprintln!("[hv] shared BAR revoke and remap verified on both vCPUs");
+            }
             kprintln!("[hv] template_first={} restore_2vcpu_ns={} cow_pages={} cow_ns={} cow_pages_per_s={}",
                 template_first, restore_ns, PAGES, cow_ns, PAGES * 1_000_000_000 / cow_ns);
             Ok(())
@@ -3000,11 +3108,122 @@ fn hv_snapshot_cow(_bi: &BootInfo) -> TestResult {
     Ok(())
 }
 
+/// Two fresh nested guests exercise a single monitor-owned endpoint. The
+/// BAR is accessed by guest instructions. The monitor walks the actual
+/// guest-built VT-d and interrupt tables for every device transaction.
+fn hv_pci_assignment(bi: &BootInfo) -> TestResult {
+    use crate::arch::x86_64::vmm as hv;
+    use makepad_os_core::hv::{
+        HvPciCtl, HvPciInfo, HvSharedFrame, VcpuExitReason, VcpuRegs, VcpuRunState,
+        VCPU_CTL_ALLOC_FRAME, VCPU_CTL_CREATE, VCPU_CTL_PCI_CLAIM, VCPU_CTL_PCI_COMMAND,
+        VCPU_CTL_PCI_QUERY, VCPU_CTL_PCI_RELEASE, VCPU_CTL_PCI_WAIT, VCPU_CTL_SET_REGS,
+        VCPU_CTL_SET_SREGS, VM_MEM_EXEC, VM_MEM_READ, VM_MEM_WRITE,
+    };
+    use makepad_os_core::pci::{assignment, PCI_COMMAND};
+    use hv_guest::{ctl, step, word};
+
+    if bi.boot_flags & BOOT_FLAG_KVM == 0 { return Ok(()); }
+    let Some(index) = (0..pci::count()).find(|&n| pci::info(n).is_ok_and(|d|
+        (d.vendor_id, d.device_id) == (0x1b36, 0x4d47))) else { return Ok(()) };
+    let request = HvPciInfo { index, ..Default::default() };
+    let mut previous = 0;
+    let mut baseline = None;
+    const RAM: u64 = 2 << 20;
+    const CODE: u64 = 0x1_0000;
+    const DATA: u64 = 0x2_0000;
+    const RECORD: u64 = 0x3_0000;
+    for value in [0x1122_3344u32, 0x5566_7788] {
+        let mut probe = request;
+        ctl(0, 0, VCPU_CTL_PCI_QUERY, &mut probe)?;
+        check!(probe.token == 0 && probe.device.bars[0].phys == assignment::LOW_WINDOW.start,
+            "unexpected PCI probe");
+        let vm = hv::vm_create(0)?;
+        hv::vm_map_mem(vm, 0, RAM, VM_MEM_READ | VM_MEM_WRITE | VM_MEM_EXEC)?;
+        let mut info = request;
+        ctl(vm, 0, VCPU_CTL_PCI_CLAIM, &mut info)?;
+        let token = info.token;
+        let bar = info.device.bars[0].phys;
+        check!(token != 0 && token != previous && info.vectors == 2 && info.device == probe.device,
+            "bad PCI grant");
+        check!(ctl(0, 0, VCPU_CTL_PCI_QUERY, &mut request.clone()).is_err(), "assigned card advertised");
+        check!(pci::enable_device(index, true, false).is_err() && pci::map_bar(index, 0, false).is_err()
+            && pci::config_write32(index, PCI_COMMAND, 0).is_err() && pci::stop_device(index).is_err(),
+            "host accessed an assigned card");
+        check!(pci::passthrough::begin_kexec().is_none(), "kexec during PCI assignment");
+        check!(hv::vm_freeze(vm).is_err() && hv::vm_destroy(vm).is_err(), "detached live PCI backing");
+        check!(hv::vm_map_mem(vm, RAM, mm::PAGE_SIZE, VM_MEM_READ | VM_MEM_WRITE).is_err()
+            && word(vm, bar).is_err() && hv::vm_mem_write(vm, bar, &[0; 4]).is_err(),
+            "mutable RAM layout or BAR reachable as RAM");
+        let mut frame = HvSharedFrame { len: mm::PAGE_SIZE, ..Default::default() };
+        check!(ctl(vm, 0, VCPU_CTL_ALLOC_FRAME, &mut frame).is_err(), "assigned VM imported a pin");
+        let mut foreign = HvPciCtl { token: if previous == 0 { token + 1 } else { previous }, ..Default::default() };
+        check!(ctl(vm, 0, VCPU_CTL_PCI_COMMAND, &mut foreign).is_err()
+            && ctl(vm, 0, VCPU_CTL_PCI_RELEASE, &mut foreign).is_err(), "unowned PCI control");
+
+        // Four-level long mode. The second 2 MiB page maps the BAR uncached.
+        for (off, entry) in [(0x1000, 0x2023u64), (0x2000, 0x3023), (0x3000, 0xe3), (0x3008, bar | 0xfb)] {
+            hv::vm_mem_write(vm, off, &entry.to_le_bytes())?;
+        }
+        hv::vm_mem_write(vm, CODE, &[
+            0x8b, 0x07, 0x89, 0x06,                   // signature
+            0x8b, 0x47, 4, 0x89, 0x46, 4,            // target after reset
+            0x8b, 0x47, 12, 0x89, 0x46, 8,           // status after reset
+            0x89, 0x57, 4, 0x89, 0x4f, 8,            // valid DMA from EDX and ECX
+            0x8b, 0x47, 12, 0x89, 0x46, 12,
+            0x89, 0x5f, 4, 0x89, 0x4f, 8,            // out-of-range DMA from EBX
+            0x8b, 0x47, 12, 0x89, 0x46, 16,
+            0x89, 0x8f, 0, 0x20, 0, 0,               // MSI-X table must trap
+            0x8b, 0x87, 0, 0x30, 0, 0,               // PBA must trap
+            0xf4,
+        ])?;
+        hv::vm_vcpu_ctl(vm, 0, VCPU_CTL_CREATE, core::ptr::null_mut(), 0)?;
+        ctl(vm, 0, VCPU_CTL_SET_SREGS, &mut hv_long_mode_sregs())?;
+        ctl(vm, 0, VCPU_CTL_SET_REGS, &mut VcpuRegs {
+            rip: CODE, rsp: 0x1_f000, rflags: 2, rdi: RAM, rsi: RECORD,
+            rdx: DATA, rcx: u64::from(value), rbx: 2 * RAM, ..Default::default()
+        })?;
+        let mut owner = HvPciCtl { token, value: 6, ..Default::default() };
+        ctl(vm, 0, VCPU_CTL_PCI_COMMAND, &mut owner)?;
+        let mut run = VcpuRunState::default();
+        step(vm, 0, &mut run, VcpuExitReason::MmioWrite)?;
+        check!(run.gpa_or_port == bar + 0x2000 && run.data == u64::from(value) && run.access_size == 4,
+            "physical MSI-X table exposed");
+        step(vm, 0, &mut run, VcpuExitReason::MmioRead)?;
+        check!(run.gpa_or_port == bar + 0x3000 && run.access_size == 4, "physical PBA exposed");
+        run.data = 0;
+        run.complete_pending = 1;
+        step(vm, 0, &mut run, VcpuExitReason::Hlt)?;
+        check!(word(vm, RECORD)? == 0x4d50_4755 && word(vm, RECORD + 4)? == 0
+            && word(vm, RECORD + 8)? == 0, "missing or unreset GPU");
+        check!(word(vm, RECORD + 12)? == 1 && word(vm, RECORD + 16)? == 2
+            && word(vm, DATA)? == value, "bad VT-d DMA or protection result");
+        pci::passthrough::await_test_irq(vm)?;
+        owner.value = 0;
+        ctl(vm, 0, VCPU_CTL_PCI_WAIT, &mut owner)?;
+        check!(owner.value == 1, "wrong MSI-X delivery");
+        owner.value = 0;
+        ctl(vm, 0, VCPU_CTL_PCI_RELEASE, &mut owner)?;
+        check!(ctl(vm, 0, VCPU_CTL_PCI_WAIT, &mut owner).is_err()
+            && ctl(vm, 0, VCPU_CTL_PCI_COMMAND, &mut owner).is_err()
+            && hv::vm_vcpu_run(vm, 0, &mut run).is_err(), "retired PCI guest resumed");
+        check!(pci::config_read32(index, PCI_COMMAND)? & 6 == 0 && pci::passthrough::begin_kexec().is_some(),
+            "PCI function did not return quiescent");
+        hv::vm_destroy(vm)?;
+        previous = token;
+        // The first pass establishes permanent host mappings for the MSI-X table.
+        let free = mm::free_frames();
+        check!(free == *baseline.get_or_insert(free), "PCI guest leaked frames on rebind");
+        kprintln!("[hv] exclusive PCI guest {:#x} passed DMA, denial, MSI-X, reset and reclaim", value);
+    }
+    Ok(())
+}
+
 /// Runs the in-kernel hypervisor self-test suite (skips cleanly when CPUID lacks SVM/VMX).
 pub fn hv_smoke_test(bi: &BootInfo) -> bool {
     run_one("hv_guest_ram_vma_unmappable_guard", hv_guest_ram_vma_unmappable_guard, bi)
         && run_one("hv_selftest_microguest_svm_or_vmx", hv_selftest_microguest_svm_or_vmx, bi)
         && run_one("hv_snapshot_cow", hv_snapshot_cow, bi)
+        && run_one("hv_pci_assignment", hv_pci_assignment, bi)
 }
 
 /// Hard-RT threads created and destroyed at run time, under each SMT policy (Gate A).

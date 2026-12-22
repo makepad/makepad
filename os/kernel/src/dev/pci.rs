@@ -28,6 +28,8 @@ use makepad_os_core::acpi::{self, McfgInfo};
 use makepad_os_core::hal::{HalError, PageFlags};
 use makepad_os_core::pci::*;
 
+pub(crate) mod passthrough;
+
 // Share the passive sampler with the tested GB202 transport without linking the JIT driver.
 #[cfg(feature = "gb202-fsp-probe")]
 #[path = "../../../platforms/x86_64/nv/src/gsp_boot/gb202/fsp/cursors.rs"]
@@ -69,6 +71,8 @@ struct Function {
     /// throughout BAR mapping, D3 wakeup and MSI-X table initialization.
     state: KMutex<DeviceState, { makepad_os_core::lockdep::rank::KMUTEX_DMA }>,
     claimed: AtomicBool,
+    /// Firmware memory ownership and the complete ECAM inventory were checked at boot.
+    assignable: bool,
     /// The bridge this function sits behind, as an index into the table; `None` on a root bus.
     parent: Option<u32>,
     /// For a bridge: the buses and memory windows behind it.
@@ -83,6 +87,8 @@ struct DeviceState {
     msix_table_va: u64,
     /// Known to be in D0: checked, and woken if need be, when a driver first takes it.
     awake: bool,
+    /// Excludes every host config, IRQ, power and BAR operation through handback.
+    leased: bool,
 }
 
 type DeviceGuard = KMutexGuard<'static, DeviceState, { makepad_os_core::lockdep::rank::KMUTEX_DMA }>;
@@ -154,8 +160,8 @@ fn record(found: &mut Vec<Function>, segment: u16, addr: PciAddr, cfg: &Ecam, pa
     }
     found.push(Function {
         cfg: *cfg, desc, parent, bridge, pm_cap: find_cap(cfg, PCI_CAP_ID_PM),
-        claimed: AtomicBool::new(false),
-        state: KMutex::new(DeviceState { bars: [None; PCI_MAX_BARS], msix_table_va: 0, awake: false }),
+        claimed: AtomicBool::new(false), assignable: false,
+        state: KMutex::new(DeviceState { bars: [None; PCI_MAX_BARS], msix_table_va: 0, awake: false, leased: false }),
     });
     found.len() as u32 - 1
 }
@@ -171,10 +177,12 @@ pub fn init(bi: &BootInfo) {
         kprintln!("[pci] warning: ACPI MCFG has more than {} ECAM segments; extra segments skipped", acpi::MAX_MCFG_ENTRIES);
     }
     let mut found = Vec::new();
+    let mut complete = !mcfg.truncated;
     for window in &mcfg.entries[..mcfg.count] {
         let base = match vmm::map_mmio(window.base, window.len() as usize, PageFlags::CACHE_UC) {
             Ok(va) => va,
             Err(e) => {
+                complete = false;
                 kprintln!("[pci] ECAM of segment {} at {:#x} not mapped: {:?}", window.segment, window.base, e);
                 continue;
             }
@@ -189,6 +197,11 @@ pub fn init(bi: &BootInfo) {
             for bus in first..=last {
                 walk_buses(bus, bus, cfg_of, |addr, cfg, parent| record(&mut found, window.segment, addr, cfg, parent));
             }
+        }
+    }
+    if complete {
+        for i in 0..found.len() {
+            found[i].assignable = passthrough::isolated_at_boot(i, &found, &mcfg, bi);
         }
     }
     if bi.fb.present != 0 {
@@ -383,6 +396,7 @@ pub fn parent(index: u32) -> Option<(u32, PciBridge)> {
 fn wake(index: u32) -> Result<(&'static Function, DeviceGuard), HalError> {
     let f = function(index)?;
     let mut state = f.state.lock();
+    if state.leased { return Err(HalError::AlreadyMapped); }
     if state.awake {
         return Ok((f, state));
     }
@@ -391,13 +405,18 @@ fn wake(index: u32) -> Result<(&'static Function, DeviceGuard), HalError> {
         wake(parent)?;
         state = f.state.lock();
     }
+    if state.leased { return Err(HalError::AlreadyMapped); }
     if state.awake {
         return Ok((f, state));
     }
+    wake_locked(index, f, &mut state)?;
+    Ok((f, state))
+}
+
+fn wake_locked(index: u32, f: &Function, state: &mut DeviceState) -> Result<(), HalError> {
     let (cfg, pm_cap) = (f.cfg, f.pm_cap);
     if let Some(saved) = begin_power_on(&cfg, pm_cap) {
-        time::delay_us(PCI_PM_D3_DELAY_US);
-        if !finish_power_on(&cfg, pm_cap, &saved) {
+        if !time::delay_ns(PCI_PM_D3_DELAY_US * 1000) || !finish_power_on(&cfg, pm_cap, &saved) {
             kprintln!("[pci] function {} stays in D{}", index, power_state(&cfg, pm_cap));
             return Err(HalError::Io);
         }
@@ -407,7 +426,7 @@ fn wake(index: u32) -> Result<(&'static Function, DeviceGuard), HalError> {
         kprintln!("[pci] function {} woken from D3", index);
     }
     state.awake = true;
-    Ok((f, state))
+    Ok(())
 }
 
 /// Drivers drain queues and retire shared mappings before entering D3hot.
@@ -423,15 +442,20 @@ pub fn set_power_state(index: u32, d_state: u8) -> Result<(), HalError> {
         return Err(HalError::Unsupported);
     }
     let mut state = f.state.lock();
+    if state.leased { return Err(HalError::AlreadyMapped); }
     if !state.awake && power_state(&f.cfg, f.pm_cap) == 3 {
         return if f.cfg.read16(PCI_COMMAND) & PCI_CMD_BUS_MASTER == 0 { Ok(()) } else { Err(HalError::Io) };
     }
     stop_locked(index, f, &state)?;
+    park_locked(f, &mut state)
+}
+
+fn park_locked(f: &Function, state: &mut DeviceState) -> Result<(), HalError> {
     if !request_d3hot(&f.cfg, f.pm_cap) {
         return Err(HalError::Io);
     }
     state.awake = false;
-    time::delay_us(PCI_PM_D3_DELAY_US);
+    if !time::delay_ns(PCI_PM_D3_DELAY_US * 1000) { return Err(HalError::Io); }
     let ctrl = f.cfg.read16(u16::from(f.pm_cap) + PCI_PM_CTRL);
     if ctrl == u16::MAX || ctrl & PCI_PM_STATE_MASK != 3 {
         return Err(HalError::Io);
@@ -444,7 +468,8 @@ pub fn config_read32(index: u32, offset: u16) -> Result<u32, HalError> {
         return Err(HalError::InvalidArg);
     }
     let f = function(index)?;
-    let _guard = f.state.lock();
+    let guard = f.state.lock();
+    if guard.leased { return Err(HalError::AlreadyMapped); }
     Ok(f.cfg.read32(offset))
 }
 
@@ -494,6 +519,7 @@ pub fn stop_device(index: u32) -> Result<(), HalError> {
 }
 
 fn stop_locked(index: u32, f: &Function, state: &DeviceState) -> Result<(), HalError> {
+    if state.leased { return Err(HalError::AlreadyMapped); }
     stop_bus_master(f)?;
     for h in IRQS.iter() {
         let owner = h.owner.load(Ordering::Acquire);
@@ -609,6 +635,23 @@ fn mask_msix_table(f: &Function, va: u64) {
     }
 }
 
+/// The caller has checked the entire table and the entry index. Keep the
+/// entry masked until the new message is complete, then flush posted writes.
+fn write_vector(table: u64, entry: u16, address: u64, data: u32) -> bool {
+    let at = table + u64::from(entry) * u64::from(MSIX_ENTRY_LEN);
+    // SAFETY: all four offsets are DWORDs of that permanently mapped UC entry.
+    let write = |off: u32, v: u32| unsafe { ((at + u64::from(off)) as *mut u32).write_volatile(v) };
+    // SAFETY: as for write. The caller owns the entry until readback completes.
+    let read = |off: u32| unsafe { ((at + u64::from(off)) as *const u32).read_volatile() };
+    write(MSIX_ENTRY_VECTOR_CTRL, MSIX_ENTRY_CTRL_MASKED);
+    write(MSIX_ENTRY_ADDR_LO, address as u32);
+    write(MSIX_ENTRY_ADDR_HI, (address >> 32) as u32);
+    write(MSIX_ENTRY_DATA, data);
+    write(MSIX_ENTRY_VECTOR_CTRL, 0);
+    read(MSIX_ENTRY_VECTOR_CTRL) == 0 && read(MSIX_ENTRY_ADDR_LO) == address as u32
+        && read(MSIX_ENTRY_ADDR_HI) == (address >> 32) as u32 && read(MSIX_ENTRY_DATA) == data
+}
+
 /// Points MSI-X entry `entry` (or the MSI capability) at the boot core's `vector`. The caller
 /// checked that the function has it.
 fn program_vector(f: &Function, table: u64, entry: u16, vector: u8) {
@@ -616,16 +659,7 @@ fn program_vector(f: &Function, table: u64, entry: u16, vector: u8) {
     let address = MSI_ADDRESS_BASE | (apic & 0xFF) << 12;
     let d = f.desc;
     if d.msix_cap != 0 {
-        let at = table + u64::from(entry) * u64::from(MSIX_ENTRY_LEN);
-        let w = |off: u32, v: u32| unsafe { ((at + u64::from(off)) as *mut u32).write_volatile(v) };
-        w(MSIX_ENTRY_VECTOR_CTRL, MSIX_ENTRY_CTRL_MASKED);
-        w(MSIX_ENTRY_ADDR_LO, address as u32);
-        w(MSIX_ENTRY_ADDR_HI, (address >> 32) as u32);
-        w(MSIX_ENTRY_DATA, u32::from(vector));
-        w(MSIX_ENTRY_VECTOR_CTRL, 0);
-        // Flush the posted BAR writes: the entry is complete in the device before the ECAM
-        // write below enables MSI-X, so it never fires with a half-written address or data.
-        let _ = unsafe { ((at + u64::from(MSIX_ENTRY_VECTOR_CTRL)) as *const u32).read_volatile() };
+        write_vector(table, entry, address, u32::from(vector));
         let ctrl_at = u16::from(d.msix_cap) + 2;
         let ctrl = f.cfg.read16(ctrl_at);
         f.cfg.write16(ctrl_at, (ctrl | MSIX_CTRL_ENABLE) & !MSIX_CTRL_FUNCTION_MASK);

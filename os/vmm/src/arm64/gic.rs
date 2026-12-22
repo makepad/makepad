@@ -2,9 +2,32 @@
 //! interface a hypervisor traps to the VMM. Group 1, 32 private interrupts per CPU and 32 SPIs
 //! (`GICD_TYPER.ITLinesNumber` = 1), EOImode 0 and no nested IRQs. Pulses latch pending.
 //! Level-sensitive SPIs remain asserted until the guest acknowledges the device.
+//!
+//! On a CPU where a guest's `ICC_*_EL1` access does not trap, the same interrupts are served by
+//! a GICv2 ([`v2`]), whose CPU interface is memory-mapped.
 
 use super::{cpu_index, mpidr};
+use crate::snapshot::{save_count, state_fields, SaveState, SnapError, StateReader};
 use makepad_os_core::arm64::GICR_TYPER_LAST;
+
+mod v2;
+pub use v2::{discover, GICC_SIZE, GICD_V2_SIZE, MAX_CPUS as GICV2_MAX_CPUS};
+
+/// The interrupt controller architecture a guest sees.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u32)]
+pub enum Version {
+    /// Memory-mapped distributor and CPU interface: no system registers.
+    V2 = 2,
+    #[default]
+    V3 = 3,
+}
+
+impl Version {
+    pub fn from_u32(n: u32) -> Option<Self> {
+        [Self::V2, Self::V3].into_iter().find(|&v| v as u32 == n)
+    }
+}
 
 /// The virtual timer's PPI, interrupt id 27.
 pub const VTIMER: u32 = 27;
@@ -22,11 +45,14 @@ struct Lines {
     pending: u32,
     active: u32,
     priority: [u8; 32],
+    /// `ICFGR`: two bits per interrupt, the upper one set for edge-triggered. A driver reads
+    /// back the trigger it wrote; delivery does not depend on it.
+    config: [u32; 2],
 }
 
 impl Default for Lines {
     fn default() -> Self {
-        Self { group: 0, enabled: 0, pending: 0, active: 0, priority: [0xa0; 32] }
+        Self { group: 0, enabled: 0, pending: 0, active: 0, priority: [0xa0; 32], config: [0; 2] }
     }
 }
 
@@ -41,6 +67,13 @@ impl Lines {
             let mut bytes = [0; 8];
             bytes[..size].copy_from_slice(priority);
             return u64::from_le_bytes(bytes);
+        }
+        if let 0xc00 | 0xc04 = offset {
+            let config = &mut self.config[(offset as usize - 0xc00) / 4];
+            if let Some(value) = write {
+                *config = value as u32 & 0xaaaa_aaaa;
+            }
+            return *config as u64;
         }
         let reg = match offset {
             0x080 => &mut self.group,
@@ -72,24 +105,82 @@ struct Interface {
     pmr: u8,
     enabled: bool,
     running: Option<u32>,
+    /// GICv2: the CPUs, as a mask, whose SGI of each id is pending here.
+    sources: [u8; 16],
 }
 
-/// A memory-mapped peripheral bus driving level-sensitive SPIs. The ARM machine
-/// dispatches MMIO through the interrupt controller before the fixed devices.
-pub(crate) trait SpiBus: Send {
-    fn mmio(&mut self, addr: u64, size: usize, write: Option<u64>) -> Option<u64>;
-    fn levels(&self) -> u32;
-    fn poll(&mut self);
+impl Interface {
+    fn new(version: Version) -> Self {
+        let mut new = Self::default();
+        new.lines.group = version.reset_group();
+        new
+    }
+}
+
+impl Version {
+    /// `IGROUPR` out of reset. The GICv2 has no Security Extensions, so no groups to choose.
+    fn reset_group(self) -> u32 {
+        match self {
+            Self::V2 => !0,
+            Self::V3 => 0,
+        }
+    }
 }
 
 pub struct Gic {
+    version: Version,
     gicd: u64,
+    /// The redistributors, or the GICv2's CPU interface.
     gicr: u64,
     control: u32,
     spi: Lines,
+    /// Each SPI's `IROUTER`, or its `ITARGETSR` CPU mask.
     route: [u64; 32],
     cpu: Vec<Interface>,
-    pub(crate) bus: Option<Box<dyn SpiBus>>,
+    /// Live device outputs, independent of the distributor pending latch.
+    levels: u32,
+}
+
+state_fields!(Lines { group, enabled, pending, active, priority, config });
+state_fields!(Interface { lines, pmr, enabled, running, sources });
+
+impl SaveState for Gic {
+    fn save(&self, out: &mut Vec<u8>) -> Result<(), SnapError> {
+        // An external level-sensitive bus owns resources outside this template.
+        if self.levels != 0 {
+            return Err(SnapError::Busy);
+        }
+        self.control.save(out)?;
+        self.spi.save(out)?;
+        self.route.save(out)?;
+        save_count(out, self.cpu.len())?;
+        for cpu in &self.cpu {
+            cpu.save(out)?;
+        }
+        Ok(())
+    }
+
+    fn load(&mut self, r: &mut StateReader<'_>) -> Result<(), SnapError> {
+        if self.levels != 0 {
+            return Err(SnapError::Busy);
+        }
+        self.control.load(r)?;
+        self.spi.load(r)?;
+        self.route.load(r)?;
+        if self.control & !0x13 != 0 {
+            return Err(SnapError::Invalid);
+        }
+        if r.read::<u32>()? as usize != self.cpu.len() {
+            return Err(SnapError::Layout);
+        }
+        for cpu in &mut self.cpu {
+            cpu.load(r)?;
+            if cpu.running.is_some_and(|irq| irq >= 64) {
+                return Err(SnapError::Invalid);
+            }
+        }
+        Ok(())
+    }
 }
 
 /// What a trapped `ICC_*_EL1` access asks of the VMM.
@@ -104,20 +195,44 @@ pub enum Effect {
 }
 
 impl Gic {
-    /// `cpus` redistributors from `gicr`, after a distributor at `gicd`.
+    /// A GICv3: `cpus` redistributors from `gicr`, after a distributor at `gicd`.
     pub fn new(cpus: usize, gicd: u64, gicr: u64) -> Self {
+        Self::with_version(Version::V3, cpus, gicd, gicr)
+    }
+
+    /// A GICv2 for up to [`GICV2_MAX_CPUS`]: a distributor at `gicd` and every CPU's own view of
+    /// the CPU interface at `gicc`.
+    pub fn new_v2(cpus: usize, gicd: u64, gicc: u64) -> Self {
+        assert!(cpus <= GICV2_MAX_CPUS);
+        Self::with_version(Version::V2, cpus, gicd, gicc)
+    }
+
+    fn with_version(version: Version, cpus: usize, gicd: u64, gicr: u64) -> Self {
         Self {
-            gicd, gicr, control: 0, spi: Lines::default(), route: [0; 32],
-            cpu: (0..cpus).map(|_| Interface::default()).collect(),
-            bus: None,
+            version, gicd, gicr, control: 0, route: [0; 32],
+            spi: Lines { group: version.reset_group(), ..Lines::default() },
+            cpu: (0..cpus).map(|_| Interface::new(version)).collect(),
+            levels: 0,
         }
     }
 
-    fn levels(&self) -> u32 {
-        self.bus.as_ref().map_or(0, |bus| bus.levels())
+    pub fn version(&self) -> Version { self.version }
+
+    /// Publish peripheral line changes after device processing. No device
+    /// code runs under the SMP interrupt controller lock.
+    pub(crate) fn set_levels(&mut self, levels: u32) {
+        self.levels = levels;
     }
 
-    /// A distributor, redistributor or attached bus access.
+    /// An access by vCPU `id`. The GICv2 banks registers per CPU; the GICv3 has one view.
+    pub fn mmio_from(&mut self, id: usize, addr: u64, size: usize, write: Option<u64>) -> Option<u64> {
+        match self.version {
+            Version::V2 => self.mmio_v2(id, addr, size, write),
+            Version::V3 => self.mmio(addr, size, write),
+        }
+    }
+
+    /// A GICv3 distributor or redistributor access.
     pub fn mmio(&mut self, addr: u64, size: usize, write: Option<u64>) -> Option<u64> {
         let offset = addr.wrapping_sub(self.gicd);
         if offset < GICD_SIZE {
@@ -127,9 +242,10 @@ impl Gic {
                     self.control as u64
                 }
                 4 => 1,
-                0x204 | 0x284 if write.is_none() => u64::from(self.spi.pending | self.levels()),
+                0x204 | 0x284 if write.is_none() => u64::from(self.spi.pending | self.levels),
                 0x084..=0x384 => self.spi.access(offset - 4, size, write),
                 0x420..=0x43f => self.spi.access(offset - 32, size, write),
+                0xc08 | 0xc0c => self.spi.access(offset - 8, size, write),
                 0x6100..=0x61ff => {
                     let dest = &mut self.route[((offset - 0x6100) / 8) as usize];
                     if let Some(val) = write { *dest = val; }
@@ -141,7 +257,7 @@ impl Gic {
         }
         let offset = addr.wrapping_sub(self.gicr);
         if offset / GICR_STRIDE >= self.cpu.len() as u64 {
-            return self.bus.as_mut()?.mmio(addr, size, write)
+            return None;
         }
         let index = (offset / GICR_STRIDE) as usize;
         let last = index + 1 == self.cpu.len();
@@ -159,7 +275,12 @@ impl Gic {
     /// Latches SPI `irq` as pending. Returns the vCPU it is routed to.
     pub fn pulse(&mut self, irq: u32) -> Option<usize> {
         let bit = irq.checked_sub(32)? as usize;
-        let target = cpu_index(*self.route.get(bit)?)?;
+        let route = *self.route.get(bit)?;
+        let target = match self.version {
+            // Pending without a target too: `ITARGETSR` may name one later.
+            Version::V2 => route.trailing_zeros() as usize,
+            Version::V3 => cpu_index(route)?,
+        };
         self.spi.pending |= 1 << bit;
         (target < self.cpu.len()).then_some(target)
     }
@@ -180,7 +301,7 @@ impl Gic {
         if let Some(irq) = self.cpu[id].running {
             self.bank(id, irq).active &= !(1 << (irq % 32));
         }
-        self.cpu[id] = Interface::default();
+        self.cpu[id] = Interface::new(self.version);
     }
 
     /// Delivers an `ICC_SGI1R_EL1` write from vCPU `source`, calling `kick` for each target.
@@ -211,17 +332,45 @@ impl Gic {
         let mut best = None;
         let mut priority = cpu.pmr;
         for (base, bank) in [(0, &cpu.lines), (32, &self.spi)] {
-            let mut bits = bank.ready(if base == 0 { 0 } else { self.levels() });
+            let mut bits = bank.ready(if base == 0 { 0 } else { self.levels });
             while bits != 0 {
                 let i = bits.trailing_zeros() as usize;
                 bits &= bits - 1;
-                if bank.priority[i] < priority && (base == 0 || self.route[i] == mpidr(id)) {
+                if bank.priority[i] < priority && (base == 0 || self.routed(i, id)) {
                     best = Some(base + i as u32);
                     priority = bank.priority[i];
                 }
             }
         }
         best
+    }
+
+    /// SPI `32 + i` goes to vCPU `id`.
+    fn routed(&self, i: usize, id: usize) -> bool {
+        match self.version {
+            Version::V2 => self.route[i] >> id & 1 != 0,
+            Version::V3 => self.route[i] == mpidr(id),
+        }
+    }
+
+    /// vCPU `id` takes its highest-priority pending interrupt: `IAR`'s interrupt id, or 1023.
+    fn acknowledge(&mut self, id: usize) -> u32 {
+        let Some(irq) = self.pending(id) else { return 1023 };
+        self.cpu[id].running = Some(irq);
+        let bank = self.bank(id, irq);
+        bank.pending &= !(1 << (irq % 32));
+        bank.active |= 1 << (irq % 32);
+        irq
+    }
+
+    /// `EOIR` with EOImode 0: whether vCPU `id` was running `irq`, now deactivated.
+    fn end(&mut self, id: usize, irq: u32) -> bool {
+        let running = self.cpu[id].running == Some(irq);
+        if running {
+            self.cpu[id].running = None;
+            self.bank(id, irq).active &= !(1 << (irq % 32));
+        }
+        running
     }
 
     fn bank(&mut self, id: usize, irq: u32) -> &mut Lines {
@@ -245,20 +394,9 @@ impl Gic {
                 if !read { self.cpu[id].enabled = value & 1 != 0; }
                 self.cpu[id].enabled as u64
             }
-            (12, 12, 0) if read => {
-                let Some(irq) = self.pending(id) else { return Some(Effect::Value(1023)) };
-                self.cpu[id].running = Some(irq);
-                let bank = self.bank(id, irq);
-                bank.pending &= !(1 << (irq % 32));
-                bank.active |= 1 << (irq % 32);
-                irq as u64
-            }
+            (12, 12, 0) if read => u64::from(self.acknowledge(id)),
             (12, 12, 1) if !read => {
-                if self.cpu[id].running == Some(value as u32) {
-                    self.cpu[id].running = None;
-                    self.bank(id, value as u32).active &= !(1 << (value % 32));
-                    if value as u32 == VTIMER { return Some(Effect::TimerEoi); }
-                }
+                if self.end(id, value as u32) && value as u32 == VTIMER { return Some(Effect::TimerEoi); }
                 0
             }
             (12, 11, 5) if !read => return Some(Effect::SendSgi(value)),
@@ -347,6 +485,13 @@ mod tests {
         // GICR_WAKER reads awake; GICD_CTLR keeps ARE_NS and both group enables only.
         assert_eq!(gic.mmio(GICR + 0x14, 4, Some(0)), Some(0));
         assert_eq!(gic.mmio(GICD, 4, Some(0xffff_ffff)), Some(0x13));
+        // A driver refuses a trigger that does not read back: an SPI's, then a PPI's.
+        for config in [GICD + 0xc08, GICR + 0x1_0c04] {
+            assert_eq!(gic.mmio(config, 4, None), Some(0));
+            assert_eq!(gic.mmio(config, 4, Some(0xffff_ffff)), Some(0xaaaa_aaaa));
+            assert_eq!(gic.mmio(config, 4, Some(8)), Some(8));
+            assert_eq!(gic.mmio(config, 4, None), Some(8));
+        }
         // Between the distributor and the redistributors, and past the last one, is not the GIC.
         assert_eq!(gic.mmio(GICD + GICD_SIZE, 4, None), None);
         assert_eq!(gic.mmio(GICR + 2 * GICR_STRIDE, 4, None), None);

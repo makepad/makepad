@@ -85,8 +85,9 @@ pub(super) unsafe fn open_path(dirfd: c_int, path: *const c_char, flags: c_int, 
             FS.lock().ram.insert(path.clone(), RamNode::File(file.clone()));
             Node::Ram(file)
         }
-        Some(Found::BootId) if writes => return fail(EROFS),
+        Some(Found::BootId | Found::MemInfo) if writes => return fail(EROFS),
         Some(Found::BootId) => Node::StoredSnapshot(Arc::from(&boot_id_bytes()[..])),
+        Some(Found::MemInfo) => Node::StoredSnapshot(Arc::from(meminfo_bytes())),
         Some(Found::Stored(_)) if is_persistent(&path) && !writes && !vault_fs::contains(&path) => {
             match fs_store_lazy::open(&path) {
                 Ok(snapshot) => Node::StoredLazy(Arc::new(snapshot)),

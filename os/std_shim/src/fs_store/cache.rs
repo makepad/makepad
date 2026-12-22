@@ -47,10 +47,13 @@ pub(super) struct CachedObject {
     pub(super) data: Arc<[u8]>,
 }
 
-/// The bytes a mount may keep inflated: a 32nd of RAM, so a 2 GiB machine keeps 64 MiB.
+/// The bytes a mount may keep in each of its caches, whatever the RAM. Every mounted repo has
+/// its own two, and what they drop is one store read away.
+const GIT_CACHE_MOST: u64 = 32 << 20;
+
+/// The bytes a mount may keep inflated: a 32nd of RAM up to `GIT_CACHE_MOST`.
 pub(super) fn git_object_cap() -> usize {
-    const MOST: u64 = 128 << 20;
-    (pal().total_ram_bytes / 32).clamp(GIT_OBJECT_LRU_CAP as u64, MOST) as usize
+    (pal().total_ram_bytes / 32).clamp(GIT_OBJECT_LRU_CAP as u64, GIT_CACHE_MOST) as usize
 }
 
 /// Raw pack bytes are read and kept in aligned chunks of this size. The pack builder keeps
@@ -64,10 +67,28 @@ pub(super) const PACK_CHUNK_BYTES: usize = 256 << 10;
 /// A chunk: the index of its pack in the mount, and its index within the pack's extent.
 pub(super) type ChunkKey = (u16, u64);
 
-/// The raw pack bytes a mount may keep: a 16th of RAM, so a 2 GiB machine keeps 128 MiB.
-/// A pack that fits is read from the device once; a larger one cycles its oldest chunks.
+/// The raw pack bytes a mount may keep: a 16th of RAM up to `GIT_CACHE_MOST`. A pack that
+/// fits is read from the device once; a larger one cycles its oldest chunks.
 pub(super) fn pack_chunk_cap() -> usize {
-    (pal().total_ram_bytes / 16) as usize
+    (pal().total_ram_bytes / 16).min(GIT_CACHE_MOST) as usize
+}
+
+/// What one mounted repo's caches hold now, in bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GitCacheUsage {
+    pub objects: usize,
+    pub object_cap: usize,
+    pub chunks: usize,
+    pub chunk_cap: usize,
+}
+
+impl GitTreeMount {
+    /// For diagnostics (`base_git` gives the mount of a repo).
+    pub fn cache_usage(&self) -> GitCacheUsage {
+        let (objects, object_cap) = { let c = self.objects.lock(); (c.used_bytes, c.cap_bytes) };
+        let (chunks, chunk_cap) = { let c = self.chunks.lock(); (c.used_bytes, c.cap_bytes) };
+        GitCacheUsage { objects, object_cap, chunks, chunk_cap }
+    }
 }
 
 const NIL: u32 = u32::MAX;
@@ -278,11 +299,32 @@ mod tests {
     }
 
     #[test]
-    fn git_object_cap_follows_ram() {
+    fn git_cache_caps_follow_ram_up_to_their_bound() {
         let _guard = test_env::TEST_SERIAL.lock().unwrap();
         test_env::install_fresh_store(64);
-        assert_eq!(git_object_cap(), GIT_OBJECT_LRU_CAP.max(pal().total_ram_bytes as usize / 32));
-        assert_eq!(pack_chunk_cap(), pal().total_ram_bytes as usize / 16);
+        let (ram, most) = (pal().total_ram_bytes as usize, GIT_CACHE_MOST as usize);
+        assert_eq!(git_object_cap(), (ram / 32).clamp(GIT_OBJECT_LRU_CAP, most));
+        assert_eq!(pack_chunk_cap(), (ram / 16).min(most));
+    }
+
+    #[test]
+    fn git_caches_hold_their_default_caps_under_a_sweep() {
+        let cap = GIT_CACHE_MOST as usize;
+        let (mut objects, mut chunks) = (ObjectLruCache::new(cap), PackChunkCache::new(cap));
+        // Shared bytes: the sweep of a pack four times the cap costs no memory of its own.
+        let chunk: Arc<[u8]> = alloc::vec![0; PACK_CHUNK_BYTES].into();
+        let sweep = 4 * cap / PACK_CHUNK_BYTES;
+        for i in 0..sweep {
+            let mut oid = [0; 20];
+            oid[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            objects.insert(oid, CachedObject { kind: 3, verified: true, data: chunk.clone() });
+            chunks.insert((0, i as u64), chunk.clone());
+            assert!(objects.used_bytes <= cap && chunks.used_bytes <= cap);
+        }
+        assert_eq!((objects.used_bytes, chunks.used_bytes), (cap, cap));
+        let kept = cap / PACK_CHUNK_BYTES;
+        assert_eq!(Arc::strong_count(&chunk), 1 + 2 * kept, "what was evicted is let go");
+        assert!(chunks.get(&(0, (sweep - kept) as u64)).is_some() && chunks.get(&(0, (sweep - kept - 1) as u64)).is_none());
     }
 
     #[test]

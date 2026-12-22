@@ -101,9 +101,7 @@ use std::panic::AssertUnwindSafe;
 #[cfg(feature = "selftest")]
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::{fence, AtomicBool, AtomicU64, Ordering};
-#[cfg(feature = "selftest")]
-use std::sync::Arc;
-use std::sync::{mpsc, Mutex, MutexGuard, OnceLock, TryLockError};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard, OnceLock, TryLockError};
 
 const ETIMEDOUT: i64 = 110;
 /// The device the mock gate expects: GB202 as the Mock-Blackwell presents it.
@@ -159,6 +157,10 @@ const LEAK_CYCLES: usize = 5;
 
 /// One NVIDIA display controller, with its BARs mapped.
 pub struct PalNvTransport {
+    // Every GSP, NVENC, compute, peer and Venus client borrows this transport.
+    // The BAR claim therefore outlives even the last channel teardown.
+    #[cfg(feature = "gpu-pci")]
+    host: Option<makepad_os_jit_host::gpu_registry::HostDriver>,
     #[cfg(feature = "cpu-gop")]
     cpu: Option<Box<makepad_os_nv::SimNvTransport>>,
     pal: &'static KernelPalTable,
@@ -212,6 +214,8 @@ impl PalNvTransport {
         {
             return Err(NvError::NoDevice);
         }
+        #[cfg(feature = "gpu-pci")]
+        let host = crate::GpuRegistry::driver_for(pal, index, &desc).map_err(|_| NvError::NoDevice)?;
         let map = |bar: u8, wc: u32| -> Result<(u64, u64), NvError> {
             let (mut va, mut size) = (0u64, 0u64);
             let r = (pal.pci_map_bar)(index, bar, wc, &mut va, &mut size);
@@ -220,9 +224,13 @@ impl PalNvTransport {
             }
             Ok((va, size))
         };
+        #[cfg(feature = "gpu-pci")]
+        host.begin_mapping();
         let bar0 = map(0, 0)?;
         let bar1 = map(1, 1)?;
         Ok(Self {
+            #[cfg(feature = "gpu-pci")]
+            host: Some(host),
             #[cfg(feature = "cpu-gop")]
             cpu: None,
             pal,
@@ -268,6 +276,18 @@ impl PalNvTransport {
         match offset.checked_add(len as u64) {
             Some(end) if end <= self.bar1.1 => Ok((self.bar1.0 + offset) as *mut u8),
             _ => Err(NvError::InvalidArg("an access past BAR1")),
+        }
+    }
+}
+
+#[cfg(feature = "gpu-pci")]
+impl Drop for PalNvTransport {
+    fn drop(&mut self) {
+        let Some(host) = &self.host else { return };
+        use makepad_os_core::pci::{PCI_COMMAND, PCI_CMD_BUS_MASTER};
+        if self.dma_pages.load(Ordering::Acquire) != 0
+            || !self.pci_cfg_read32(PCI_COMMAND).is_ok_and(|v| v & u32::from(PCI_CMD_BUS_MASTER) == 0) {
+            host.quarantine();
         }
     }
 }
@@ -1144,6 +1164,15 @@ fn primary_nv() -> &'static NvAdapter {
 
 pub(crate) fn bridge() -> MutexGuard<'static, Option<GpuBridgeState>> {
     primary_nv().lock()
+}
+
+/// Only capture the device opener here. The VM worker owns channel creation.
+#[cfg(feature = "gpu-pci")]
+pub(crate) fn guest_factory() -> Result<makepad_os_nv::gpu_exec::NvGuestFactory<'static, PalNvTransport>,
+    makepad_os_nv::gpu_exec::exec::GpuError>
+{
+    use makepad_os_nv::gpu_exec::exec::GpuError;
+    primary_nv().lock().as_mut().ok_or(GpuError::Unsupported)?.dev.guest_factory()
 }
 
 /// Trusted resident GPU workers only. These Rust entry points are linked with the host,
@@ -2788,6 +2817,12 @@ pub enum WriteKind {
     Ordered,
 }
 
+pub enum ReadSource {
+    Swap(u64),
+    /// The HAL pins this completed child slot while the worker copies its rows.
+    Embedded { handle: u64, w: u32, h: u32, fence: u64, _pin: Arc<()> },
+}
+
 pub enum HalOp {
     Open { owner: u64 },
     Alloc { owner: u64, bytes: u64, kind: AllocKind },
@@ -2799,7 +2834,7 @@ pub enum HalOp {
     SwapFree { owner: u64, swap: u64 },
     Free { owner: u64, handle: u64 },
     Close { owner: u64 },
-    ReadFront { owner: u64, swap: u64 },
+    ReadFront { owner: u64, source: ReadSource },
 }
 
 // Operation handles are 64-bit. The device table issues 32-bit handles shared with the
@@ -2898,6 +2933,28 @@ impl GpuBridgeState {
 
     pub(crate) fn free_host_bytes(&self) -> u64 {
         (self.pal.free_frames)() * 4096
+    }
+
+    pub(crate) fn hal_device(&self) -> makepad_hal::HalInfo {
+        use makepad_os_nv::GpuArch;
+        let gpu = self.dev.info();
+        let mut info = makepad_hal::HalInfo {
+            vendor_id: u32::from(gpu.pci.vendor_id),
+            device_kind: if self.dev.abi_profile().kind == FirmwareAbiKind::MockBlackwell {
+                makepad_hal::device_kind::VIRTUAL
+            } else {
+                makepad_hal::device_kind::DISCRETE
+            },
+            working_set: gpu.vram_bytes,
+            ..Default::default()
+        };
+        info.set_device_name(match gpu.arch {
+            GpuArch::Ampere => "NVIDIA Ampere",
+            GpuArch::Hopper => "NVIDIA Hopper",
+            GpuArch::Ada => "NVIDIA Ada",
+            GpuArch::BlackwellGb10x | GpuArch::BlackwellGb20x => "NVIDIA Blackwell",
+        });
+        info
     }
 
     pub(crate) fn hal_quota(&self, host: bool) -> u64 {
@@ -3096,7 +3153,7 @@ impl GpuBridgeState {
                 self.release_hal_session(owner)?;
                 Ok(Step::Done(HalOut::Unit))
             }
-            HalOp::ReadFront { swap, .. } => self.read_hal_front(owner, hal_handle(*swap)?, p),
+            HalOp::ReadFront { source, .. } => self.read_hal_front(owner, source, p),
             HalOp::Open { .. } => unreachable!(),
         }
     }
@@ -3367,28 +3424,46 @@ impl GpuBridgeState {
         !self.retire.0.is_empty()
     }
 
-    fn read_hal_front(&mut self, owner: u64, handle: u32, p: &mut HalProgress) -> Result<Step<HalOut>, NvError> {
-        let ch = self.hal_channel(owner)?;
+    fn read_hal_front(&mut self, owner: u64, source: &ReadSource, p: &mut HalProgress) -> Result<Step<HalOut>, NvError> {
         if p.front.is_none() {
-            // A scratch render does not rotate the swap. Order the readback on
-            // channel zero after the copy that makes the new front visible.
-            if self.screen.as_ref().and_then(|s| s.window.as_ref()).is_some_and(|w| w.owner == owner && w.scratch_pending.is_some()) {
-                self.advance_window_scanout(owner)?;
-                if let Some((_, f)) = self.screen.as_ref().and_then(|s| s.window.as_ref()).and_then(|w| w.scratch_pending) {
-                    let wait = if self.dev.domain_completed_fence(ch)? < f { self.hal_wait(WaitChan::Domain(owner), f) }
-                        else { self.hal_wait(WaitChan::Kernel, self.dev.last_fence()) };
-                    return Ok(Step::Wait(wait));
+            let ch = self.hal_channel(owner)?;
+            let (front, h) = match *source {
+                ReadSource::Embedded { handle, w, h, fence, .. } => {
+                    let handle = hal_handle(handle)?;
+                    let a = self.hal_owned(owner, handle)?;
+                    let image = Surface3d::image(a.ptr, w, h, SurfaceFormat::Bgra8)?;
+                    if a.kind != AllocKind::SampledTexture || image.byte_len() > a.len || a.quarantined {
+                        return Err(NvError::InvalidArg("invalid embedded window allocation"));
+                    }
+                    if self.dev.domain_completed_fence(ch)? < fence {
+                        return Ok(Step::Wait(self.hal_wait(WaitChan::Domain(owner), fence)));
+                    }
+                    (image, handle)
                 }
-            }
-            let done = self.dev.domain_completed_fence(ch)?;
-            let swap = self.swaps.get_mut(&handle).filter(|s| s.owner == owner).ok_or(NvError::InvalidArg("not this session's swap"))?;
-            swap.chain.poll(done);
-            let Some(front) = swap.chain.front().copied() else { return Ok(Step::Done(HalOut::Front(None))) };
-            let h = swap.bufs.into_iter().find(|h| self.hal_allocs.get(h).is_some_and(|a| a.ptr == front.ptr))
-                .ok_or(NvError::InvalidArg("missing readback surface"))?;
+                ReadSource::Swap(handle) => {
+                    let handle = hal_handle(handle)?;
+                    // A scratch render does not rotate the swap. Order the readback on
+                    // channel zero after the copy that makes the new front visible.
+                    if self.screen.as_ref().and_then(|s| s.window.as_ref()).is_some_and(|w| w.owner == owner && w.scratch_pending.is_some()) {
+                        self.advance_window_scanout(owner)?;
+                        if let Some((_, f)) = self.screen.as_ref().and_then(|s| s.window.as_ref()).and_then(|w| w.scratch_pending) {
+                            let wait = if self.dev.domain_completed_fence(ch)? < f { self.hal_wait(WaitChan::Domain(owner), f) }
+                                else { self.hal_wait(WaitChan::Kernel, self.dev.last_fence()) };
+                            return Ok(Step::Wait(wait));
+                        }
+                    }
+                    let done = self.dev.domain_completed_fence(ch)?;
+                    let swap = self.swaps.get_mut(&handle).filter(|s| s.owner == owner).ok_or(NvError::InvalidArg("not this session's swap"))?;
+                    swap.chain.poll(done);
+                    let Some(front) = swap.chain.front().copied() else { return Ok(Step::Done(HalOut::Front(None))) };
+                    let h = swap.bufs.into_iter().find(|h| self.hal_allocs.get(h).is_some_and(|a| a.ptr == front.ptr))
+                        .ok_or(NvError::InvalidArg("missing readback surface"))?;
+                    (front, h)
+                }
+            };
+            p.rgba.try_reserve_exact(front.w as usize * front.h as usize * 4).map_err(|_| NvError::DmaOutOfMemory)?;
             self.hal_alloc_mut(h)?.reading = true;
             p.front = Some((front, h));
-            p.rgba = Vec::with_capacity(front.w as usize * front.h as usize * 4);
         }
         let (front, h) = p.front.unwrap();
         let staging = self.hal_sessions[&owner].staging.ok_or(NvError::NoDevice)?;
@@ -3920,12 +3995,15 @@ impl GpuBridgeState {
                 })?;
             }
         }
-        if committed != Ok(false) { self.queue_window_flip(owner, window, swap, surface, fence)?; }
+        if committed == Ok(true) && self.queue_window_flip(owner, window, swap, surface, fence)? {
+            self.poll_window_flip()?;
+        }
         Ok(committed == Ok(true))
     }
 
-    fn queue_window_flip(&mut self, owner: u64, window: makepad_hal::Id, swap: u32, surface: Surface3d, render_fence: u64) -> Result<(), NvError> {
-        let Some(w) = self.screen.as_mut().and_then(|s| s.window.as_mut()).filter(|w| (w.owner, w.window) == (owner, window)) else { return Ok(()) };
+    /// Take the display hold before offering the queue to the presenter.
+    fn queue_window_flip(&mut self, owner: u64, window: makepad_hal::Id, swap: u32, surface: Surface3d, render_fence: u64) -> Result<bool, NvError> {
+        let Some(w) = self.screen.as_mut().and_then(|s| s.window.as_mut()).filter(|w| (w.owner, w.window) == (owner, window)) else { return Ok(false) };
         let mode = w.scratch;
         if (surface.w, surface.h, surface.format) == (mode.w, mode.h, mode.format) {
             if let Some(chain) = self.swaps.get(&swap).filter(|s| s.owner == owner) {
@@ -3933,7 +4011,7 @@ impl GpuBridgeState {
                     if let Some(a) = self.hal_allocs.get_mut(&handle).filter(|a| a.ptr == surface.ptr && a.owner == owner && a.owned) {
                         a.display_held = true;
                         w.frames.push_back(WindowFlip { handle, channel: a.origin, surface, render_fence, sequence: None });
-                        return self.poll_window_flip();
+                        return Ok(true);
                     }
                 }
             }
@@ -3942,7 +4020,8 @@ impl GpuBridgeState {
             w.logged_mismatch = true;
             console("selected window no longer has a matching display surface; returning to the compositor");
         }
-        self.deselect_screen_window(owner)
+        self.deselect_screen_window(owner)?;
+        Ok(false)
     }
 
     fn deselect_screen_window(&mut self, owner: u64) -> Result<(), NvError> {
@@ -7151,6 +7230,12 @@ pub(crate) fn boot_display(pal: &'static KernelPalTable) -> Result<(), String> {
         None => hardware_firmware()?.1,
     };
     native_screen::require_display_profile(abi, makepad_os_nv::regs::SUPPORTED_SILICON_PROFILES)?;
+    // A non-GOP GPU has no display to boot. Do not retain its transport
+    // in the permanent primary slot just to discover that fact.
+    #[cfg(feature = "gpu-pci")]
+    if let Some(adapter) = crate::GPU_REGISTRY.get().and_then(|r| r.primary_nvidia()) {
+        native_screen::boot_mode(&pal.fb, pal.fb_va, &adapter.desc.bars[1])?;
+    }
     let tx = match primary_nv().tx.get() {
         Some(tx) => tx,
         None => {
@@ -7571,7 +7656,7 @@ pub(crate) mod display_gate {
         win: makepad_hal::Id,
         swap: u32,
         frame: u8,
-        wait_done: bool,
+        present: bool,
     ) -> Result<u64, String> {
         let surface = until("owner swap back buffer", || {
             with_bridge(|st| st.acquire_window_target(owner, win, swap).map_err(errno("acquire")))
@@ -7584,17 +7669,22 @@ pub(crate) mod display_gate {
                 p.set_raster(&s6a_raster(&surface, None));
                 p.clear(Some((0, rgb_f32(colour(frame)))), None);
                 let Some(f) = st.hal_submit(owner, &pb, false).map_err(errno("submit"))? else { return Ok(None) };
-                ensure(st.commit_window_target(owner, win, swap, surface, f).map_err(e)?, || "commit_window_target returned false".into())?;
+                if present {
+                    ensure(st.commit_window_target(owner, win, swap, surface, f).map_err(e)?, || "commit_window_target returned false".into())?;
+                } else {
+                    // Model two completed renders between presenter polls. A normal
+                    // commit can submit a flip immediately, even in this same call.
+                    ensure(st.swap_commit(owner, swap, f).map_err(errno("commit"))?, || "could not commit queued render".into())?;
+                    ensure(st.queue_window_flip(owner, win, swap, surface, f).map_err(e)?, || "could not queue render".into())?;
+                }
                 Ok(Some(f))
             })
         })?;
-        if wait_done {
-            until("owner render completion", || {
-                with_bridge(|st| {
-                    Ok(st.hal_poll(owner).is_some_and(|(done, fault)| fault.is_none() && done >= fence).then_some(()))
-                })
-            })?;
-        }
+        until("owner render completion", || {
+            with_bridge(|st| {
+                Ok(st.hal_poll(owner).is_some_and(|(done, fault)| fault.is_none() && done >= fence).then_some(()))
+            })
+        })?;
         Ok(fence)
     }
 
@@ -7791,9 +7881,9 @@ pub(crate) mod display_gate {
 
             // Two renders finish before the next presenter poll. Only the
             // latest may follow F0 to the display.
-            draw_owner_solid(boot_owner, win, boot_swap, 18, true)?;
+            draw_owner_solid(boot_owner, win, boot_swap, 18, false)?;
             let skipped = with_bridge(|st| Ok(st.screen.as_ref().unwrap().window.as_ref().unwrap().frames.back().unwrap().handle))?;
-            draw_owner_solid(boot_owner, win, boot_swap, 16, true)?;
+            draw_owner_solid(boot_owner, win, boot_swap, 16, false)?;
             let h_boot1 = picture_hash(&reference(pal, 16));
             let (held_count, latch_seq_initial) = with_bridge(|st| {
                 st.advance_window_scanout(boot_owner).map_err(e)?;
@@ -7920,7 +8010,8 @@ pub(crate) mod display_gate {
             draw_owner_solid(boot_owner, win, boot_swap, 20, true)?;
             until("boot F2 latches", || with_bridge(|st| {
                 st.advance_window_scanout(boot_owner).map_err(e)?;
-                Ok((st.screen.as_ref().unwrap().window.as_ref().is_some_and(|dw| dw.submitted >= 2)).then_some(()))
+                Ok(st.screen.as_ref().unwrap().window.as_ref().is_some_and(|dw| dw.submitted >= 2
+                    && dw.frames.back().and_then(|f| f.sequence).is_some_and(|n| st.dev.flip_completed() >= n)).then_some(()))
             }))?;
             latest((true, picture_hash(&reference(pal, 20))))?;
             Ok(())

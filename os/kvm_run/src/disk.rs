@@ -13,12 +13,14 @@ use makepad_os_core::hal::HalError;
 use makepad_os_core::jit_cache_pack::JitCache;
 use makepad_os_core::jit_manifest::PoolApp;
 use makepad_os_core::mkpos_img::{inspect_mkpos_image, inspect_pool_store, BootConfig, ImageInfo, ImageVolume, PoolState, Slot};
+use makepad_os_core::ota::Sha256;
 use makepad_os_core::store::{
     bundle_encode, bundle_len, read_boot_slot, workspace_len, write_boot_slot, BlockDevice, Bundle, Store, EXTENT_KIND_STD_BUNDLE, STORE_BLOCK_SIZE, STORE_EXTENT_ID_STD_BUNDLE,
-    STORE_MIN_BLOCKS,
+    EXTENT_KIND_VM_DISK, STORE_MIN_BLOCKS, VM_ROOTFS_EXTENT_ID, VM_TARGET_EXTENT_ID,
 };
 use makepad_os_core::virtio::SectorBackend;
 use makepad_os_kvm::cache::{stage_vm_pool, vm_target, VmCache};
+use makepad_os_vm_img as vm_img;
 use makepad_os_vm_runner::{VmArch, VmRunConfig};
 use makepad_shared_bytes::HostBuf;
 use fs_exfat::image::MakepadVolume;
@@ -169,6 +171,73 @@ fn put(disk: &mut DiskFile, key: &str, file: &str) -> Result<(), String> {
     let rec = store.stat_kv(key.as_bytes()).map_err(|e| format!("{key}: {e:?}"))?.ok_or_else(|| format!("{key}: not stored"))?;
     println!("key: name={key} bytes={} start_block={} blocks={} crc32={:#010x}", rec.byte_len, rec.start_block, rec.block_count, rec.payload_crc32);
     Ok(())
+}
+
+/// Reserve new runs for both guest volumes. The current superblock still
+/// owns the old runs until the kernel, initrd and both new disks commit.
+fn install_vm<D: BlockDevice>(mut store: Store<'_, D>, dir: &Path, verified: &[(String, [u8; 32])]) -> Result<(), String> {
+    let kernel = vm_img::Arch::X86_64.kernel();
+    if !verified.iter().any(|(name, _)| name == kernel) {
+        return Err("put-vm requires an x86_64 guest".into());
+    }
+    let mut buffer = vec![0; 256 << 10];
+    for (name, expected) in verified {
+        let path = dir.join(name);
+        let failure = |e| format!("put-vm {name}: {e}");
+        if !path.symlink_metadata().map_err(failure)?.is_file() {
+            return Err(format!("put-vm {name}: expected a regular file"));
+        }
+        let mut file = File::open(&path).map_err(failure)?;
+        let len = file.metadata().map_err(failure)?.len();
+        let mut hash = Sha256::new();
+        let mut fill = |bytes: &mut [u8]| {
+            file.read_exact(bytes).map_err(|_| HalError::Io)?;
+            hash.update(bytes);
+            Ok(())
+        };
+        let mut write = || -> Result<(), HalError> {
+            let id = match name.as_str() {
+                vm_img::ROOT => VM_ROOTFS_EXTENT_ID,
+                vm_img::TARGET => VM_TARGET_EXTENT_ID,
+                _ if name == kernel || name == vm_img::INITRD => {
+                    let key = format!("/vm/{name}");
+                    let len = usize::try_from(len).map_err(|_| HalError::InvalidArg)?;
+                    return store.stage_put_kv_stream(key.as_bytes(), len, &mut buffer, |_, data| fill(data));
+                }
+                _ => return Err(HalError::InvalidArg),
+            };
+            if store.find_extent(id)?.is_some() { store.stage_free_extent(id)?; }
+            let extent = store.stage_alloc_extent(id, len, false, EXTENT_KIND_VM_DISK)?;
+            let mut off = 0;
+            while off < len {
+                let n = (len - off).min(buffer.len() as u64) as usize;
+                let padded = n.next_multiple_of(STORE_BLOCK_SIZE);
+                fill(&mut buffer[..n])?;
+                buffer[n..padded].fill(0);
+                store.write_extent(&extent, off / BLOCK, &buffer[..padded])?;
+                off += n as u64;
+            }
+            Ok(())
+        };
+        write().map_err(|e| format!("put-vm {name}: {e:?}"))?;
+        if file.read(&mut [0]).map_err(failure)? != 0 || hash.finalize() != *expected {
+            return Err(format!("put-vm {name}: changed after verification"));
+        }
+    }
+    let stale = b"/vm/initrd";
+    if !verified.iter().any(|(name, _)| name == vm_img::INITRD)
+        && store.stat_kv(stale).map_err(|e| format!("stat initrd: {e:?}"))?.is_some() {
+        store.stage_delete_kv(stale).map_err(|e| format!("remove initrd: {e:?}"))?;
+    }
+    store.commit().map_err(|e| format!("commit VM images: {e:?}"))
+}
+
+fn put_vm(disk: &mut DiskFile, dir: &Path) -> Result<(), String> {
+    let verified = vm_img::verified_artifacts(dir).map_err(|e| format!("verify {}: {e}", dir.display()))?;
+    disk.file.try_lock().map_err(|e| format!("lock store: {e}"))?;
+    let mut workspace = vec![0; workspace_len(disk.block_count())];
+    let store = Store::mount(disk, &mut workspace).map_err(|e| format!("mount store: {e:?}"))?;
+    install_vm(store, dir, &verified)
 }
 
 /// Stage all CodeDB roots and segments in one transaction, independent of pool selection.
@@ -563,17 +632,19 @@ makepad-kvm disk format <image> [--jit-cache <pack> [--jit-codedb <pack>]]
 makepad-kvm disk show <image>
 makepad-kvm disk get <image> <key>
 makepad-kvm disk put <image> <key> <file>
+makepad-kvm disk put-vm <image> <verified-guest-dir>
 makepad-kvm disk pack-std <image> <std folder>
 makepad-kvm disk pack-std --out-extent <file> <std folder>
-makepad-kvm disk pack-git [--repo <dir>] [--manifest <file>] [--profile <name>] (--out <image> | --out-extent <file>)
+makepad-kvm disk pack-git [--repo <dir>] [--manifest <file>] [--profile <name>] (--out <image> [--mount apps] | --out-extent <file>)
 makepad-kvm disk boot-slot <image> stage <a|b> <tries>";
 
 fn pack_git_cmd(args: &[&str]) -> Result<(), String> {
     let mut repo = Path::new(".");
     let mut manifest = None;
-    let mut profile = "os-core";
+    let mut profile = None;
     let mut out_image = None;
     let mut out_extent = None;
+    let mut mount = git_pack::GitMount::Base;
     let mut i = 0;
     while i < args.len() {
         match args[i] {
@@ -586,7 +657,7 @@ fn pack_git_cmd(args: &[&str]) -> Result<(), String> {
                 i += 2;
             }
             "--profile" if i + 1 < args.len() => {
-                profile = args[i + 1];
+                profile = Some(args[i + 1]);
                 i += 2;
             }
             "--out" if i + 1 < args.len() => {
@@ -595,6 +666,10 @@ fn pack_git_cmd(args: &[&str]) -> Result<(), String> {
             }
             "--out-extent" if i + 1 < args.len() => {
                 out_extent = Some(args[i + 1]);
+                i += 2;
+            }
+            "--mount" if args.get(i + 1) == Some(&"apps") && mount == git_pack::GitMount::Base => {
+                mount = git_pack::GitMount::Apps;
                 i += 2;
             }
             pos if !pos.starts_with('-') && out_image.is_none() => {
@@ -606,18 +681,23 @@ fn pack_git_cmd(args: &[&str]) -> Result<(), String> {
     }
     let (path, raw_extent) = match (out_image, out_extent) {
         (Some(path), None) => (path, false),
+        (None, Some(_)) if mount != git_pack::GitMount::Base => return Err("pack-git: --mount apps needs --out <store.img>".into()),
         (None, Some(path)) => (path, true),
         _ => return Err("pack-git: specify exactly one of --out <store.img> and --out-extent <file>".into()),
     };
     let default_manifest = repo.join("os/sparse-manifest.toml");
-    let result = git_pack::build_sparse_git_pack(repo, manifest.unwrap_or(&default_manifest), profile)?;
+    let manifest = git_pack::SparseManifest::load(manifest.unwrap_or(&default_manifest))?;
+    let profile = profile.unwrap_or_else(|| manifest.default_profile());
+    let result = git_pack::build_sparse_git_pack(repo, &manifest, profile)?;
     let location = if raw_extent {
         let bytes = &result.extent_image[..result.extent_byte_len as usize];
         std::fs::write(path, bytes).map_err(|e| format!("{path}: {e}"))?;
         format!("extent_bytes={}", bytes.len())
     } else {
+        mount.check_sources(repo, profile, &result)?;
         let mut disk = DiskFile::open(path)?;
-        let (start_block, blocks) = git_pack::install_sparse_git_pack(&mut disk, &result)?;
+        disk.file.try_lock().map_err(|e| format!("lock store: {e}"))?;
+        let (start_block, blocks) = git_pack::install_sparse_git_pack(&mut disk, &result, mount)?;
         format!("start_block={start_block} blocks={blocks}")
     };
     println!(
@@ -676,6 +756,7 @@ pub fn command(args: &[String]) -> Result<i32, String> {
         ["show", path] => show(&mut DiskFile::open(path)?)?,
         ["get", path, key] => get(&mut DiskFile::open(path)?, key)?,
         ["put", path, key, file] => put(&mut DiskFile::open(path)?, key, file)?,
+        ["put-vm", path, dir] => put_vm(&mut DiskFile::open(path)?, Path::new(dir))?,
         ["pack-std", path, dir] => pack_std(dir, path, false)?,
         ["pack-std", "--out-extent", path, dir] => pack_std(dir, path, true)?,
         ["pack-git", ref rest @ ..] => pack_git_cmd(rest)?,
@@ -686,11 +767,178 @@ pub fn command(args: &[String]) -> Result<i32, String> {
 }
 
 #[cfg(test)]
+#[path = "../../tools/vm_img/tests/support/mod.rs"]
+mod vm_fixture;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use makepad_os_core::jit_cache_pack::TableWriter;
     use makepad_os_kvm::cache::read_cache;
     use makepad_os_core::{jit_cache_pack::CODEDB_DIR, jit_manifest::POOL_SELECTOR_KEY};
+    use std::fs;
+
+    struct Temp(std::path::PathBuf);
+
+    impl Temp {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("makepad-{name}-{}", std::process::id()));
+            fs::create_dir(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for Temp {
+        fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+    }
+
+    #[test]
+    fn apps_pack_keeps_root_refs_and_requires_msh() {
+        use makepad_os_core::store::{STORE_EXTENT_ID_GIT_PACK, STORE_EXTENT_ID_GIT_PACK_APPS};
+
+        let temp = Temp::new("disk-apps-pack");
+        let root = temp.0.join("root");
+        let apps = root.join("apps/apps");
+        for path in [
+            "Cargo.toml", "apps/wm/Cargo.toml", "apps/wm/src/main.rs", "libs/relax/compiler/std/core/lib.rs",
+            "libs/devhub/client/src/ask.rs", "libs/app_registry/apps.json", "apps/apps/Cargo.toml", "apps/apps/src/lib.rs",
+            "apps/apps/msh/Cargo.toml", "apps/apps/msh/src/main.rs", "apps/apps/msh/src/lib.rs", "apps/apps/msh/src/providers/mod.rs",
+        ] {
+            let file = root.join(path);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, path).unwrap();
+        }
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("../sparse-manifest.toml");
+        let profiles = git_pack::SparseManifest::load(&manifest).unwrap();
+        let path = temp.0.join("store.img");
+        let path = path.to_str().unwrap();
+        let mut disk = DiskFile::create(path, 1).unwrap();
+        let mut work = vec![0; workspace_len(disk.block_count())];
+        Store::format(&mut disk, &mut work).unwrap();
+        let pack = |repo: &Path, profile: &str, nested: bool| {
+            let mut args = vec!["--repo", repo.to_str().unwrap(), "--manifest", manifest.to_str().unwrap(),
+                "--profile", profile, "--out", path];
+            if nested { args.extend(["--mount", "apps"]); }
+            pack_git_cmd(&args)
+        };
+        let nested = || pack(&apps, "apps-msh", true);
+        assert!(nested().unwrap_err().contains("msh/src/providers/devhub.rs"));
+        let provider = apps.join("msh/src/providers/devhub.rs");
+        fs::write(&provider, "shell\n").unwrap();
+        assert!(nested().unwrap_err().contains("base Git pack"));
+        assert!(pack(&apps, "apps-msh", false).unwrap_err().contains("--mount apps"));
+        assert!(pack(&root, "jit-wm-apps", true).unwrap_err().contains("apps repository"));
+        pack(&root, "jit-wm-apps", false).unwrap();
+        let base = git_pack::build_sparse_git_pack(&root, &profiles, "jit-wm-apps").unwrap();
+        assert!(!base.materialized_blobs.iter().any(|(p, _)| p.starts_with("apps/apps/")));
+        nested().unwrap();
+        let shell = git_pack::build_sparse_git_pack(&apps, &profiles, "apps-msh").unwrap();
+        assert_ne!(base.head_commit_oid, shell.head_commit_oid);
+        // A checkout edited after its HEAD was packed must not silently
+        // publish the older provider, even if its manifest still matches.
+        let git = apps.join(".git");
+        let packs = git.join("objects/pack");
+        fs::create_dir_all(&packs).unwrap();
+        fs::write(packs.join("shell.pack"), &shell.pack).unwrap();
+        fs::write(packs.join("shell.idx"), &shell.idx).unwrap();
+        fs::write(git.join("HEAD"), git_pack::oid_to_hex(&shell.head_commit_oid)).unwrap();
+        fs::write(&provider, "shell\r\n").unwrap();
+        assert!(nested().unwrap_err().contains("differs from packed HEAD"));
+        fs::write(apps.join(".gitattributes"), "*.rs text eol=crlf\n").unwrap();
+        nested().unwrap();
+        fs::write(&provider, "updated shell\r\n").unwrap();
+        assert!(nested().unwrap_err().contains("differs from packed HEAD"));
+        let mut store = Store::mount(&mut disk, &mut work).unwrap();
+        for (id, expected) in [(STORE_EXTENT_ID_GIT_PACK, &base), (STORE_EXTENT_ID_GIT_PACK_APPS, &shell)] {
+            let extent = store.find_extent(id).unwrap().unwrap();
+            let mut bytes = vec![0; extent.block_count as usize * STORE_BLOCK_SIZE];
+            store.read_extent(&extent, 0, &mut bytes).unwrap();
+            assert_eq!(bytes, expected.extent_image);
+        }
+        let mut buf = [0; 128];
+        let head = format!("{}\n", git_pack::oid_to_hex(&base.head_commit_oid));
+        for (key, value) in [("/git/HEAD", "ref: refs/heads/main\n"), ("/git/refs/heads/main", head.as_str()), ("/git/shallow", head.as_str())] {
+            let len = store.get_kv(key.as_bytes(), &mut buf).unwrap();
+            assert_eq!(&buf[..len], value.as_bytes());
+        }
+    }
+
+    #[test]
+    fn put_vm_publishes_verified_kernel_initrd_and_raw_disks_together() {
+        let temp = Temp::new("disk-put-vm");
+        let dir = vm_fixture::guest(&temp.0, vm_img::Arch::X86_64, true);
+        let path = temp.0.join("store.img");
+        let path = path.to_str().unwrap();
+        let mut disk = DiskFile::create(path, 8).unwrap();
+        let mut work = vec![0; workspace_len(disk.block_count())];
+        let generation = Store::format(&mut disk, &mut work).unwrap().mounted_generation();
+        let args = ["put-vm", path, dir.to_str().unwrap()].map(String::from);
+        assert_eq!(command(&args).unwrap(), 0);
+        let mut store = Store::mount(&mut disk, &mut work).unwrap();
+        assert_eq!(store.mounted_generation(), generation + 1);
+        for name in [vm_img::Arch::X86_64.kernel(), vm_img::INITRD] {
+            let key = format!("/vm/{name}");
+            let bytes = fs::read(dir.join(name)).unwrap();
+            let mut out = vec![0; bytes.len()];
+            assert_eq!(store.get_kv(key.as_bytes(), &mut out).unwrap(), bytes.len());
+            assert_eq!(out, bytes);
+        }
+        for (name, id) in [(vm_img::ROOT, VM_ROOTFS_EXTENT_ID), (vm_img::TARGET, VM_TARGET_EXTENT_ID)] {
+            let bytes = fs::read(dir.join(name)).unwrap();
+            let extent = store.find_extent(id).unwrap().unwrap();
+            assert_eq!((extent.kind, extent.byte_len), (EXTENT_KIND_VM_DISK, bytes.len() as u64));
+            let mut out = vec![0; bytes.len()];
+            store.read_extent(&extent, 0, &mut out).unwrap();
+            assert_eq!(out, bytes);
+        }
+    }
+
+    #[test]
+    fn vm_replacement_discards_stale_initrd_and_rolls_back_changed_inputs() {
+        // Exercise the post-verification handoff with short final blocks.
+        let temp = Temp::new("disk-replace-vm");
+        let dir = &temp.0;
+        let kernel = vm_img::Arch::X86_64.kernel();
+        let mut verified = Vec::new();
+        for (name, len) in [(vm_img::ROOT, (256 << 10) + 512), (vm_img::TARGET, 4096), (kernel, 128)] {
+            let bytes = vec![name.as_bytes()[0]; len];
+            fs::write(dir.join(name), &bytes).unwrap();
+            verified.push((name.to_owned(), Sha256::digest(&bytes)));
+        }
+        let mut image = vec![0; 1 << 20];
+        let mut work = vec![0; workspace_len(image.len() as u64 / BLOCK)];
+        let mut store = Store::format(&mut image[..], &mut work).unwrap();
+        store.put_kv(b"/vm/initrd", b"stale").unwrap();
+        let old_gen = store.superblock().generation;
+        install_vm(store, dir, &verified).unwrap();
+        let mut store = Store::mount(&mut image[..], &mut work).unwrap();
+        assert_eq!(store.mounted_generation(), old_gen + 1);
+        assert!(store.stat_kv(b"/vm/initrd").unwrap().is_none());
+        let old = store.find_extent(VM_ROOTFS_EXTENT_ID).unwrap().unwrap();
+        assert_eq!(old.byte_len, (256 << 10) + 512);
+        let mut last = [1; STORE_BLOCK_SIZE];
+        store.read_extent(&old, old.block_count - 1, &mut last).unwrap();
+        assert_eq!(last[..512], [b'M'; 512]);
+        assert_eq!(last[512..], [0; STORE_BLOCK_SIZE - 512]);
+        let next = vec![7; old.byte_len as usize];
+        fs::write(dir.join(vm_img::ROOT), &next).unwrap();
+        verified[0].1 = Sha256::digest(&next);
+        fs::write(dir.join(kernel), [4; 128]).unwrap();
+        assert!(install_vm(store, dir, &verified).unwrap_err().contains("changed after verification"));
+        let mut store = Store::mount(&mut image[..], &mut work).unwrap();
+        assert_eq!(store.mounted_generation(), old_gen + 1);
+        assert_eq!(store.find_extent(VM_ROOTFS_EXTENT_ID).unwrap(), Some(old));
+        store.read_extent(&old, 0, &mut last).unwrap();
+        assert_eq!(last, [b'M'; STORE_BLOCK_SIZE]);
+        verified[2].0 = vm_img::Arch::Aarch64.kernel().into();
+        assert!(install_vm(store, dir, &verified).unwrap_err().contains("x86_64"));
+        verified[2].0 = kernel.into();
+        let mut small = vec![0; 32 * STORE_BLOCK_SIZE];
+        let store = Store::format(&mut small[..], &mut work).unwrap();
+        let generation = store.mounted_generation();
+        assert!(install_vm(store, dir, &verified).unwrap_err().contains("NoSpace"));
+        assert_eq!(Store::mount(&mut small[..], &mut work).unwrap().mounted_generation(), generation);
+    }
 
     fn cache_table(files: &[(String, Vec<u8>)]) -> Vec<u8> {
         let mut table = TableWriter::default();
@@ -701,15 +949,8 @@ mod tests {
     #[test]
     fn signed_image_options_bind_the_exact_config_and_seed_both_caches() {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        use std::fs;
-
-        let dir = std::env::temp_dir().join(format!("makepad-signed-image-{}", std::process::id()));
-        fs::create_dir(&dir).unwrap();
-        struct Temp(std::path::PathBuf);
-        impl Drop for Temp {
-            fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
-        }
-        let _cleanup = Temp(dir.clone());
+        let temp = Temp::new("signed-image");
+        let dir = &temp.0;
         let kernel_path = dir.join("kernel");
         let key_path = dir.join("owner");
         let pack_path = dir.join("jit-cache.pack");
@@ -778,7 +1019,7 @@ mod tests {
     use makepad_os_core::{
         jit_cache_pack::{V2Entry, V2Kind, V2Writer, V2_MIN_CHUNK},
         jit_manifest::{overlay_hasher, pool_app_digest, pool_app_seal, pristine_pool_source_seal, release_closure_digest,
-            PackIdentity, PoolSealInputs, PoolTarget, ReleaseQualification},
+            PackIdentity, SourcePacks, PoolSealInputs, PoolTarget, ReleaseQualification},
         mkpos_img::seed_cold_cache_store, ota::Sha256,
         pool_wire::{frame::PackBuilder, index::{encode_index, AppEntry, Binding, DataEntry, DataKind, FunctionEntry, Identity,
             Index, PackEntry, Page, Section}, recipe::{AppRecipe, Ordinals},
@@ -792,7 +1033,7 @@ mod tests {
         let sha = |bytes: &[u8]| Digest32(Sha256::digest(bytes));
         let inputs = PoolSealInputs {
             app: "wm", target, profile: "release", cpu_features: if target == PoolTarget::Aarch64LinuxLse { ABI_A64_LSE } else { 0 },
-            base: PackIdentity { head: [1; 20], root: [2; 20], idx_trailer: [3; 40] }, commercial: None, std_digest: "std",
+            packs: SourcePacks { base: PackIdentity { head: [1; 20], root: [2; 20], idx_trailer: [3; 40] }, commercial: None, apps: None }, std_digest: "std",
             cfgs: &[], binary: [4; 32], codegen_id: [5; 16], front_id: [6; 16], codegen_opts_hash: 1, host_abi: [7; 32],
             overlay_diff_sha256: overlay_hasher().finalize(),
         };

@@ -776,7 +776,9 @@ pub const KERNEL_PAL_MAGIC: u64 = 0x4D4B_5050_414C_3031; // "MKPPAL01"
 /// (`store_delete_prefix`).
 /// 22: page residency (`vm_mincore`).
 /// 23: streamed create-only pool files (`store_stage_open`, `store_stage_write`, `store_stage_close`).
-pub const KERNEL_PAL_VERSION: u32 = 23;
+/// 24: the network card's link speed (`net_link_mbps`).
+/// 25: a source patch answered with text (`ota_patch_reply`).
+pub const KERNEL_PAL_VERSION: u32 = 25;
 
 /// Bytes one `store_stage_write` takes at most.
 pub const PAL_STAGE_CHUNK_MAX: usize = 2 << 20;
@@ -2208,7 +2210,20 @@ pub struct KernelPalTable {
     /// key appeared meanwhile. With `commit == 0`, discards it. A process's open streams are
     /// discarded when it exits.
     pub store_stage_close: extern "C" fn(handle: u64, commit: u32, out_ident: *mut u64) -> i32,
+    // Version 24.
+    /// The speed the network card's link runs at, in Mbit/s: what `net_rx_frame` and
+    /// `net_tx_frame` move at most. 0 without a link, or when the card does not say.
+    pub net_link_mbps: extern "C" fn() -> u32,
+    // Version 25.
+    /// Answers the source patch `meta` came with (`ota_patch_poll`), as `ota_patch_ack` does,
+    /// with `text` after the ack: the ack's detail is `text_len` and the text follows in `MKPU`
+    /// chunks, as a `ReadPstore` answer does. A repeat of the patch gets this answer again.
+    /// At most [`OTA_PATCH_REPLY_TEXT_MAX`] bytes; 0, or a negative errno.
+    pub ota_patch_reply: extern "C" fn(meta: *const OtaPatchMeta, status: u16, text: *const u8, text_len: usize) -> i32,
 }
+
+/// The text `ota_patch_reply` sends at most.
+pub const OTA_PATCH_REPLY_TEXT_MAX: usize = 64 << 10;
 
 #[cfg(test)]
 mod tests {
@@ -2680,13 +2695,29 @@ mod tests {
     #[test]
     fn kernel_pal_v23_layout_ok() {
         use core::mem::{offset_of, size_of};
-        assert_eq!(KERNEL_PAL_VERSION, 23);
+        assert!(KERNEL_PAL_VERSION >= 23);
         assert_eq!(
             [offset_of!(KernelPalTable, store_stage_open), offset_of!(KernelPalTable, store_stage_write), offset_of!(KernelPalTable, store_stage_close)],
             [1240, 1248, 1256],
         );
-        assert_eq!(size_of::<KernelPalTable>(), 1264);
+        assert!(size_of::<KernelPalTable>() >= 1264);
         assert_eq!(PAL_STAGE_CHUNK_MAX % 4096, 0);
+    }
+
+    #[test]
+    fn kernel_pal_v24_layout_ok() {
+        use core::mem::{offset_of, size_of};
+        assert!(KERNEL_PAL_VERSION >= 24, "later PAL versions only append");
+        assert_eq!(offset_of!(KernelPalTable, net_link_mbps), 1264);
+        assert!(size_of::<KernelPalTable>() >= 1272);
+    }
+
+    #[test]
+    fn kernel_pal_v25_layout_ok() {
+        use core::mem::{offset_of, size_of};
+        assert_eq!(KERNEL_PAL_VERSION, 25);
+        assert_eq!(offset_of!(KernelPalTable, ota_patch_reply), 1272);
+        assert_eq!(size_of::<KernelPalTable>(), 1280);
     }
 
     #[test]

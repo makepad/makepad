@@ -1,5 +1,6 @@
 //! A sparse two-partition image for the front USB-A port.
 use crate::{image, lz4_pack::sha256_hex, put_le32, store_img, Result};
+use dho900_pkg::entries;
 use store_img::CacheSeed;
 use makepad_os_core::{
     arm64::parse_ota_key,
@@ -38,6 +39,8 @@ pub struct UsbInputs {
     pub compress_jit: bool,
     /// The warm JIT cache (`jit-cache.pack`), seeded as the store's `/cache/*`.
     pub jit_cache: Option<CacheSeed>,
+    /// The apps' web clients (`web-clients.bundle`), as the store's `/cache/wasm/*`.
+    pub web_clients: Option<Vec<u8>>,
 }
 
 impl UsbInputs {
@@ -50,6 +53,7 @@ impl UsbInputs {
             .into_iter()
             .chain(self.commercial_pack.as_ref().map(Vec::len))
             .chain(self.kernel.as_ref().map(Vec::len))
+            .chain(self.web_clients.as_ref().map(Vec::len))
             .map(|n| n as u64)
             .sum::<u64>();
         match &self.jit_cache {
@@ -73,7 +77,7 @@ impl UsbInputs {
             // builds, let the allocator count the JIT or kernel after conversion.
             let jit = (!self.compress_jit || makepad_os_core::lz4_boot::is_mkplz4(&self.jit_elf)).then_some(&self.jit_elf);
             let kernel = self.kernel.as_ref().filter(|k| !k.starts_with(b"\x7fELF"));
-            for data in [Some(&self.std_bundle), Some(&self.git_pack), self.commercial_pack.as_ref(), jit, kernel].into_iter().flatten() {
+            for data in [Some(&self.std_bundle), Some(&self.git_pack), self.commercial_pack.as_ref(), jit, kernel, self.web_clients.as_ref()].into_iter().flatten() {
                 blocks = blocks.checked_add(data.len().div_ceil(STORE_BLOCK_SIZE) as u64).ok_or("store size overflow")?;
             }
             if blocks > self.store_mib * 256 { return Err("pool and boot inputs exceed store capacity".into()); }
@@ -186,7 +190,7 @@ fn fat32(file: &mut File, version: &str, serial: u32) -> std::io::Result<()> {
 /// must fit in full. Only v1 is subject to the legacy pruning budget. Returns the device and the
 /// manifest of what it holds (a stick's VERSION.TXT).
 pub fn populate_boot_store<D: BlockDevice>(device: D, inputs: UsbInputs) -> Result<(D, String)> {
-    let UsbInputs { store_mib, jit_elf, std_bundle, git_pack, commercial_pack, kernel, ota_key, compress_jit, jit_cache } = inputs;
+    let UsbInputs { store_mib, jit_elf, std_bundle, git_pack, commercial_pack, kernel, ota_key, compress_jit, jit_cache, web_clients } = inputs;
     let total = store_mib.checked_mul(MIB).ok_or("store size overflow")?;
     if device.block_count() != total / STORE_BLOCK_SIZE as u64 {
         return Err(format!("a {store_mib} MiB store does not fill a device of {} blocks", device.block_count()));
@@ -213,6 +217,11 @@ pub fn populate_boot_store<D: BlockDevice>(device: D, inputs: UsbInputs) -> Resu
             version.push_str(&format!("/cache/code MKPJIT02 primary={}\r\n", primary.id()));
         }
         None => {}
+    }
+    if let Some(clients) = &web_clients {
+        let files = entries::web_client_files(clients)?;
+        version.push_str(&format!("/cache/wasm keys={} bytes={}\r\n", files.len(), files.iter().map(|(_, data)| data.len()).sum::<usize>()));
+        kv.extend(files.into_iter().map(|(key, data)| (key, data.to_vec())));
     }
     if let Some(key) = ota_key {
         kv.push(("/sys/ota_key".into(), parse_ota_key(&key).ok_or("invalid 64-hex OTA key")?.to_vec()));
@@ -301,6 +310,7 @@ mod tests {
         let h = GitPackExtentHeader::new([1; 20], [2; 20], 0, 32, 1072, "refs/heads/work").unwrap();
         let mut pack = vec![0; h.total_len().unwrap() as usize];
         h.encode(&mut pack).unwrap();
+        let clients = store_img::encode_std_bundle(&[("app/app.meta.json".into(), b"{}".to_vec()), ("app/app.mtwb.br".into(), vec![6; 9000])]).unwrap();
         build(
             &path,
             UsbInputs {
@@ -312,6 +322,7 @@ mod tests {
                 kernel: Some(kernel.clone()),
                 ota_key: None,
                 compress_jit: true,
+                web_clients: Some(clients.clone()),
                 jit_cache: Some(CacheSeed::Legacy(JitCache::decode(cache.clone()).unwrap())),
             },
         )
@@ -355,7 +366,7 @@ mod tests {
         assert_eq!((le32(&info, 0), le32(&info, 484), le32(&info, 508)), (0x41615252, 0x61417272, 0xaa550000));
         let root = read(data, 512);
         assert_eq!((&root[..11], root[11]), (&LABEL[..], 8));
-        let manifest = format!("MakepadOS DHO USB image 1\r\nstore_mib=16\r\n/sys/makepad-jit.elf sha256={}\r\n/boot/kernel.Image sha256={}\r\n/cache keys=3 bytes=79192\r\n",
+        let manifest = format!("MakepadOS DHO USB image 1\r\nstore_mib=16\r\n/sys/makepad-jit.elf sha256={}\r\n/boot/kernel.Image sha256={}\r\n/cache keys=3 bytes=79192\r\n/cache/wasm keys=2 bytes=9002\r\n",
             sha256_hex(&store_img::maybe_compress_jit(jit.clone(),true).unwrap()), sha256_hex(&kernel));
         for (i, (name, expected)) in
             [(b"README  TXT", README), (b"VERSION TXT", manifest.as_str())].into_iter().enumerate()
@@ -415,6 +426,7 @@ mod tests {
             kernel: None,
             ota_key: None,
             compress_jit: false,
+            web_clients: None,
             jit_cache: cache.map(CacheSeed::Legacy),
         };
         assert_eq!(inputs(None).min_store_mib(), 256);

@@ -15,16 +15,19 @@ const TARGET: PoolTarget = PoolTarget::Aarch64LinuxLse;
 
 fn command(repo: &Path, dir: &Path) -> Command {
     let bin = std::env::var_os("MAKEPAD_JIT_PREWARM").unwrap_or_else(|| "jit-prewarm".into());
+    let cache = repo.join("target/jit-prewarm");
     let mut cmd = Command::new(bin);
     cmd.current_dir(repo).args(["--target", TARGET.tag(), "--app", PoolApp::Wm.id(), "--strict"])
         .arg("--jit-elf").arg(dir.join("makepad-jit.elf"))
         .arg("--std-bundle").arg(dir.join("std.bundle"))
         .arg("--git-pack").arg(dir.join("git.pack"))
-        .arg("--cache-dir").arg(repo.join("target/jit-prewarm"))
+        .arg("--cache-dir").arg(&cache)
         .arg("--out").arg(dir.join("pool.pack"))
         .arg("--out-codedb").arg(dir.join("codedb.pack"));
     let commercial = dir.join("apps.pack");
     if commercial.is_file() { cmd.arg("--commercial-pack").arg(commercial); }
+    let startup = cache.join(TARGET.tag()).join("startup");
+    if startup.is_dir() { cmd.arg("--startup-cohort").arg(startup); }
     cmd
 }
 
@@ -161,9 +164,12 @@ mod tests {
         assert_eq!(std.data(1), b"fn example() {}");
         let path = dir.path();
         fs::write(path.join("apps.pack"), []).unwrap();
+        let startup = path.join("target/jit-prewarm").join(TARGET.tag()).join("startup");
+        fs::create_dir_all(&startup).unwrap();
         let cmd = command(path, path);
         let args: Vec<_> = cmd.get_args().map(|s| s.to_str().unwrap()).collect();
         assert_eq!(&args[..5], &["--target", "aarch64-linux-lse", "--app", "wm", "--strict"]);
+        assert!(args.windows(2).any(|pair| pair[0] == "--startup-cohort" && Path::new(pair[1]) == startup));
         for (flag, name) in [("--jit-elf", "makepad-jit.elf"), ("--std-bundle", "std.bundle"),
             ("--git-pack", "git.pack"), ("--commercial-pack", "apps.pack"), ("--out", "pool.pack"),
             ("--out-codedb", "codedb.pack")] {

@@ -14,6 +14,8 @@ pub(super) struct GpuMarks {
 
 #[cfg(not(test))]
 pub(super) trait BoardGpuHost: Sync {
+    /// The resident's first touch of the boot framebuffer, before its splash heartbeat starts.
+    fn first_light(&self, _pal: &'static KernelPalTable) {}
     fn bring_up(&self, pal: &'static KernelPalTable, target: &AppTarget) -> Result<(), String>;
     fn first_frame(&self, cb: fn(u64));
     fn start_shader_writer(&self) {}
@@ -28,6 +30,10 @@ pub(super) trait BoardGpuHost: Sync {
     /// The app reached its GPU: Mali opens the device for it; on AGX the host opened the device
     /// at bring-up, so the app's first queued GPU work marks it.
     fn gpu_open_done(&self) -> bool { false }
+    /// A board whose GPU can show a desktop (the WM) on a head of its own beside the boot app
+    /// answers with the check the host makes once the boot app has settled: why the desktop
+    /// should start, if it should.
+    fn desktop_beside(&self) -> Option<fn() -> Option<&'static str>> { None }
 }
 
 #[cfg(not(test))]
@@ -48,9 +54,9 @@ pub(super) fn select(target: &AppTarget) -> Result<&'static dyn BoardGpuHost, St
     }
 }
 
-#[cfg(any(target_arch = "x86_64", all(target_arch = "aarch64", feature = "gpu-apple-agx")))]
+#[cfg(any(target_arch = "x86_64", all(target_arch = "aarch64", any(feature = "gpu-apple-agx", feature = "gpu-mali"))))]
 #[cfg(not(test))]
-mod desktop;
+use makepad_os_jit_host::desktop;
 #[cfg(not(test))]
 struct Headless;
 
@@ -88,6 +94,18 @@ struct Agx;
 
 #[cfg(all(target_arch = "aarch64", feature = "gpu-apple-agx"))]
 impl BoardGpuHost for Agx {
+    fn first_light(&self, pal: &'static KernelPalTable) {
+        with_pal_fb(pal, |fb, info| {
+            // An older embedded kernel may have left its previous artwork on fb0.
+            let fmt = PixelFormat::from_u32(info.format);
+            if fb[0] != boot_splash::pack_pixel(fmt, boot_splash::COLOR_BG) {
+                boot_splash::draw_sky(fb, info);
+                boot_splash::update_bar(fb, info, boot_splash::milestone::RUNTIME, "Starting MakepadOS...", false);
+            }
+            boot_splash::reveal_logo(fb, info, boot_splash::logo_brightness(0));
+        });
+    }
+
     fn bring_up(&self, pal: &'static KernelPalTable, _target: &AppTarget) -> Result<(), String> {
         makepad_os_jit_host::apple_bridge::init_apple_agx(pal)?;
         // Open the permanent host session now. The desktop reuses this device
@@ -98,15 +116,6 @@ impl BoardGpuHost for Agx {
         if info.backend != backend_id::AGX {
             return Err("Cannot start the Apple GPU".into());
         }
-        with_pal_fb(pal, |fb, info| {
-            // An older embedded kernel may have left its previous artwork on fb0.
-            let fmt = PixelFormat::from_u32(info.format);
-            if fb[0] != boot_splash::pack_pixel(fmt, boot_splash::COLOR_BG) {
-                boot_splash::draw_sky(fb, info);
-                boot_splash::update_bar(fb, info, boot_splash::milestone::RUNTIME, "Starting MakepadOS...", false);
-            }
-            boot_splash::reveal_logo(fb, info, boot_splash::logo_brightness(0));
-        });
         crate::net_bridge::init(pal)?;
         if let Err(e) = crate::host_net::start(pal) {
             println!("[jit-boot] host-net not started: {e}");
@@ -122,7 +131,10 @@ impl BoardGpuHost for Agx {
         Ok(())
     }
 
-    fn first_frame(&self, cb: fn(u64)) { makepad_os_jit_host::hal_agx::on_app_first_frame_callback(cb); }
+    fn first_frame(&self, cb: fn(u64)) {
+        makepad_os_jit_host::hal_agx::on_app_pre_first_frame_callback(pre_present_first_frame);
+        makepad_os_jit_host::hal_agx::on_app_first_frame_callback(cb);
+    }
     fn start_shader_writer(&self) { makepad_os_jit_host::hal_agx::start_shader_writer(); }
     fn ui_busy(&self) -> fn() -> bool { makepad_os_jit_host::hal_agx::is_ui_busy }
     fn configure_jit(&self, tuning: &O3RuntimeTuning) {
@@ -160,7 +172,27 @@ impl BoardGpuHost for Mali {
         if let Err(e) = crate::host_net::start(pal) {
             println!("[jit-boot] host-net not started: {e}");
         }
+        // A WM launched beside the scope takes the desktop head (HDMI-A-1 or the virtual
+        // display Desk Link streams); its viewers' input and screen stay its own. (HOME is
+        // /tmp since `init_mali_and_dho900`.)
+        desktop::configure();
+        makepad_os_jit_host::set_input_inject_hook(|event_type, code, value| {
+            let base = relax_compiler::domain::relax_domain_base();
+            if makepad_os_jit_host::wm_authority::is_caller(base, relax_compiler::domain::default_base()) {
+                makepad_os_jit_host::hal_mali::inject_remote_input(event_type, code, value);
+            }
+        });
+        makepad_os_jit_host::mali_video_bridge::register(pal);
         Ok(())
+    }
+
+    fn desktop_beside(&self) -> Option<fn() -> Option<&'static str>> {
+        // Desk Link streams the desktop with no monitor (the virtual display); HDMI-A-1 shows it.
+        Some(|| if desktop::desk_link_enabled() {
+            Some("Desk Link is on")
+        } else {
+            makepad_os_jit_host::hal_mali::hdmi_connected().then_some("a monitor is on HDMI-A-1")
+        })
     }
 
     fn first_frame(&self, cb: fn(u64)) {

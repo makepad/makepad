@@ -143,7 +143,6 @@ fn link_image(dir: &Path, out: &Path, target_arch: &str) {
     if direct_lld {
         // `-z nostart-stop-gc`: the #[relax_api] entries sit in the `relax_api` section, reached
         // only through __start_/__stop_relax_api (the linker script also KEEPs it)
-        if target_arch == "aarch64" { println!("cargo:rustc-link-arg-bins=--icf=safe"); }
         for arg in ["-static", "--gc-sections", "--eh-frame-hdr", "-z", "noexecstack", "-z", "nostart-stop-gc", "--error-limit=0"] {
             println!("cargo:rustc-link-arg-bins={arg}");
         }

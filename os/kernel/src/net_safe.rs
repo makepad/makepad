@@ -31,6 +31,7 @@ use crate::sched;
 use crate::sched::mutex::KMutex;
 use crate::sched::futex::futex_wake;
 use crate::arch::x86_64::{KLock, RankedKLock};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use makepad_os_core::abi::{BootSlotConfig, NET_GUEST_IP, NET_SAFE_UDP_PORT, OTA_MAGIC};
@@ -274,7 +275,7 @@ fn acknowledge(nic: Option<&mut net::Device>, peer: &Endpoint, status: OtaStatus
     }
 }
 
-/// What follows the acknowledgement of a `ReadPstore`.
+/// What follows the acknowledgement of a `ReadPstore`, or of a repeated source patch.
 enum ReplyText {
     None,
     /// The crash log, read in place.
@@ -282,6 +283,8 @@ enum ReplyText {
     /// A copy of the console's RAM ring, taken when the request was answered so its length
     /// stays what the acknowledgement said while the console goes on printing.
     Console(Vec<u8>),
+    /// The patch service's answer to a source patch (`ota_patch_reply`).
+    Patch(Arc<[u8]>),
 }
 
 /// A `ReadPstore` whose payload is this word asks for the console's RAM ring (what this boot
@@ -312,6 +315,7 @@ fn send_reply_text(nic: &mut net::Device, peer: &Endpoint, scratch: &mut Scratch
             send_text(nic, peer, scratch, older, newer);
         }
         ReplyText::Console(text) => send_text(nic, peer, scratch, &text, &[]),
+        ReplyText::Patch(text) => send_text(nic, peer, scratch, &text, &[]),
     }
 }
 
@@ -371,15 +375,44 @@ struct LastPatch {
     peer: Endpoint,
     header: OtaHeader,
     ack: Option<(OtaStatus, u32)>,
+    /// The text that followed the verdict (`ota_patch_reply`): a repeat gets it again.
+    text: Option<Arc<[u8]>>,
 }
 
 static LAST_PATCH: KLock<Option<LastPatch>> = KLock::new(None);
 
 pub fn send_patch_ack(peer: &Endpoint, status: OtaStatus, seq: u32, detail: u32) -> bool {
-    if let Some(last) = LAST_PATCH.lock().as_mut().filter(|last| last.peer == *peer && last.header.seq == seq) {
-        last.ack = Some((status, detail));
-    }
-    send_ack(peer, status, seq, detail)
+    answer_patch(peer, status, seq, detail, None)
+}
+
+/// The verdict on a patch with `text` after it: the ack's detail is the text's length.
+pub fn send_patch_reply(peer: &Endpoint, status: OtaStatus, seq: u32, text: Arc<[u8]>) -> bool {
+    answer_patch(peer, status, seq, text.len() as u32, Some(text))
+}
+
+fn answer_patch(peer: &Endpoint, status: OtaStatus, seq: u32, detail: u32, text: Option<Arc<[u8]>>) -> bool {
+    // A replaced text is freed after the spin lock, never under it.
+    let replaced = {
+        let mut last = LAST_PATCH.lock();
+        last.as_mut().filter(|last| last.peer == *peer && last.header.seq == seq).and_then(|last| {
+            last.ack = Some((status, detail));
+            core::mem::replace(&mut last.text, text.clone())
+        })
+    };
+    drop(replaced);
+    send_ack(peer, status, seq, detail) && text.is_none_or(|text| queue_text(peer, &text))
+}
+
+/// `send_text` from outside the NIC service: each chunk is queued as `queue_control` queues.
+fn queue_text(peer: &Endpoint, text: &[u8]) -> bool {
+    let mut datagram = [0u8; CHUNK_HDR_LEN + CHUNK_MAX_DATA];
+    let mut frame = [0u8; ETH_MAX_FRAME];
+    text.chunks(CHUNK_MAX_DATA).enumerate().all(|(i, piece)| {
+        let header = ChunkHeader { seq: i as u32, offset: (i * CHUNK_MAX_DATA) as u32, total_len: text.len() as u32 };
+        build_chunk(&mut datagram, header, piece)
+            .and_then(|n| build_udp(&mut frame, &local(), peer, next_ident(), &datagram[..n]))
+            .is_some_and(|len| queue_control(&frame[..len]))
+    })
 }
 
 /// `JitSourcePatch`: queued for the patch service, which answers it. `None` when it is queued.
@@ -394,9 +427,11 @@ fn queue_patch(header: &OtaHeader, payload: &[u8], peer: &Endpoint) -> Option<(O
     if meta.len() + payload.len() + 4 > PATCH_RING_LEN {
         return Some((OtaStatus::PayloadTooLarge, 0));
     }
-    *LAST_PATCH.lock() = Some(LastPatch { peer: *peer, header: *header, ack: None });
+    let replaced = LAST_PATCH.lock().replace(LastPatch { peer: *peer, header: *header, ack: None, text: None });
+    drop(replaced);
     if !PATCH_RING.push(&[&meta, payload]) {
-        *LAST_PATCH.lock() = None;
+        let replaced = LAST_PATCH.lock().take();
+        drop(replaced);
         // The service is behind: the sender repeats the push.
         kprintln!("[net-safe] patch queue full, {} bytes refused", payload.len());
         return Some((OtaStatus::OutOfMemory, 0));
@@ -415,8 +450,9 @@ struct Outcome {
 fn dispatch(nic: &mut net::Device, header: &OtaHeader, payload: &[u8], peer: &Endpoint, scratch: &mut Scratch) -> Outcome {
     let mut text = ReplyText::None;
     if header.push_kind() == Some(PushKind::JitSourcePatch) {
-        if let Some(last) = LAST_PATCH.lock().as_ref().filter(|last| last.peer == *peer && &last.header == header) {
-            return Outcome { ack: last.ack, text };
+        if let Some((ack, patch)) = LAST_PATCH.lock().as_ref().filter(|last| last.peer == *peer && &last.header == header)
+            .map(|last| (last.ack, last.text.clone())) {
+            return Outcome { ack, text: patch.map_or(ReplyText::None, ReplyText::Patch) };
         }
     }
     if let Err(status) = scratch.auth.authorize(header, true) {
@@ -488,13 +524,14 @@ fn on_chunk(nic: &mut net::Device, streams: &mut Streams, small: &mut [u8], scra
         let repeat = done.peer == peer && done.total == header.total_len && (!first || data.get(..STREAM_KEY_LEN) == Some(&done.key[..]));
         if !first || repeat {
             // A late chunk of the stream that is already handled: the answer again, nothing else.
-            let ack = done.ack.or_else(|| {
+            let ack = done.ack.map(|ack| (ack, None)).or_else(|| {
                 let last = LAST_PATCH.lock();
                 let patch = last.as_ref().filter(|p| p.peer == peer && p.header.to_bytes()[..STREAM_KEY_LEN] == done.key)?;
-                patch.ack.map(|(status, detail)| (status, patch.header.seq, detail))
+                patch.ack.map(|(status, detail)| ((status, patch.header.seq, detail), patch.text.clone()))
             });
-            if let Some((status, seq, detail)) = ack.filter(|_| repeat) {
+            if let Some(((status, seq, detail), text)) = ack.filter(|_| repeat) {
                 acknowledge(Some(nic), &peer, status, seq, detail);
+                send_reply_text(nic, &peer, scratch, text.map_or(ReplyText::None, ReplyText::Patch));
             }
             return;
         }

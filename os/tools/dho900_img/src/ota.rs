@@ -28,10 +28,33 @@ fn target(s: &str) -> Result<SocketAddrV4> {
 const RETRY: Duration = Duration::from_millis(150);
 const DEADLINE: Duration = Duration::from_secs(15);
 const COMMIT_DEADLINE: Duration = Duration::from_secs(120);
+/// How long a source patch's answer may take: the app may first attach its front, then compile.
+const PATCH_DEADLINE: Duration = Duration::from_secs(300);
 const PIPELINE_MAX_WINDOW: usize = 24;
 const PIPELINE_MIN_WINDOW: usize = 4;
 
-fn upload_chunked(socket: &UdpSocket, frame: &[u8], seq: u32, start: Instant) -> Result<OtaAck> {
+/// How a request's final ack is taken.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Verdict {
+    /// `Ok`, or the request failed.
+    Ok,
+    /// The device's answer, whatever its status (a source patch's: text follows), waited for up
+    /// to this long.
+    Answer(Duration),
+}
+
+impl Verdict {
+    /// `ack` (of a status other than `ChunkAck`) answers request `seq`: the request's result.
+    fn take(self, ack: OtaAck, seq: u32) -> Result<OtaAck> {
+        let status = OtaStatus::from_u16(ack.status);
+        if status == OtaStatus::Ok || (matches!(self, Verdict::Answer(_)) && ack.seq == seq) {
+            return Ok(ack);
+        }
+        Err(format!("board refused request: {status:?} (detail {})", ack.detail))
+    }
+}
+
+fn upload_chunked(socket: &UdpSocket, frame: &[u8], seq: u32, start: Instant, verdict: Verdict) -> Result<OtaAck> {
     let total_chunks = frame.len().div_ceil(CHUNK_MAX_DATA);
     if total_chunks == 0 {
         return Err("empty upload".into());
@@ -56,7 +79,8 @@ fn upload_chunked(socket: &UdpSocket, frame: &[u8], seq: u32, start: Instant) ->
     let first_end = CHUNK_MAX_DATA.min(frame.len());
     let h0 = ChunkHeader { seq: 0, offset: 0, total_len: frame.len() as u32 };
     let n0 = build_chunk(&mut datagram, h0, &frame[..first_end]).ok_or("cannot encode chunk")?;
-    let ack0 = exchange(socket, &datagram[..n0], seq, Some((0, first_end as u32)), total_chunks == 1, DEADLINE)?;
+    let single_wait = match verdict { Verdict::Answer(wait) if total_chunks == 1 => wait, _ => DEADLINE };
+    let ack0 = exchange(socket, &datagram[..n0], seq, Some((0, first_end as u32)), total_chunks == 1, single_wait, verdict)?;
     if total_chunks == 1 {
         return Ok(ack0);
     }
@@ -119,15 +143,17 @@ fn upload_chunked(socket: &UdpSocket, frame: &[u8], seq: u32, start: Instant) ->
                 continue;
             }
             if ack.seq == seq || status != OtaStatus::Ok {
-                if status != OtaStatus::Ok {
-                    return Err(format!("board refused request: {status:?} (detail {})", ack.detail));
-                }
+                let ack = verdict.take(ack, seq)?;
                 eprintln!("{} / {} bytes acknowledged", frame.len(), frame.len());
                 return Ok(ack);
             }
         }
 
-        let deadline = if acked_chunks + 1 >= total_chunks { COMMIT_DEADLINE } else { DEADLINE };
+        let deadline = match verdict {
+            _ if acked_chunks + 1 < total_chunks => DEADLINE,
+            Verdict::Answer(wait) => wait,
+            Verdict::Ok => COMMIT_DEADLINE,
+        };
         if !got_any {
             if last_progress.elapsed() >= deadline {
                 return Err(format!("timed out waiting for sequence {seq}"));
@@ -141,9 +167,7 @@ fn upload_chunked(socket: &UdpSocket, frame: &[u8], seq: u32, start: Instant) ->
                 if let Some(ack) = (&buf[..n]).try_into().ok().and_then(OtaAck::from_bytes) {
                     let status = OtaStatus::from_u16(ack.status);
                     if status != OtaStatus::ChunkAck && (ack.seq == seq || status != OtaStatus::Ok) {
-                        if status != OtaStatus::Ok {
-                            return Err(format!("board refused request: {status:?} (detail {})", ack.detail));
-                        }
+                        let ack = verdict.take(ack, seq)?;
                         eprintln!("{} / {} bytes acknowledged", frame.len(), frame.len());
                         return Ok(ack);
                     }
@@ -184,7 +208,8 @@ fn recv(socket: &UdpSocket, end: Instant, buf: &mut [u8]) -> Result<Option<usize
     }
 }
 
-fn exchange(socket: &UdpSocket, packet: &[u8], seq: u32, chunk: Option<(u32, u32)>, final_chunk: bool, timeout: Duration) -> Result<OtaAck> {
+fn exchange(socket: &UdpSocket, packet: &[u8], seq: u32, chunk: Option<(u32, u32)>, final_chunk: bool, timeout: Duration,
+    verdict: Verdict) -> Result<OtaAck> {
     let deadline = Instant::now() + timeout;
     let mut buf = [0; UDP_MAX_PAYLOAD + 1];
     while Instant::now() < deadline {
@@ -206,9 +231,8 @@ fn exchange(socket: &UdpSocket, packet: &[u8], seq: u32, chunk: Option<(u32, u32
                 continue;
             }
             if ack.seq == seq || (chunk.is_some_and(|(s, _)| s == ack.seq) && status != OtaStatus::Ok) {
-                if status != OtaStatus::Ok {
-                    return Err(format!("board refused request: {status:?} (detail {})", ack.detail));
-                }
+                // Only the final ack is an answer: a refused first chunk fails the request.
+                let ack = if final_chunk { verdict } else { Verdict::Ok }.take(ack, seq)?;
                 if final_chunk {
                     return Ok(ack);
                 }
@@ -473,6 +497,7 @@ fn run_with_env(args: &[String], env_key: Option<&OsStr>, out: &mut impl Write) 
         ("commit", []) => (PushKind::CommitSlot, Vec::new(), false),
         ("clear-cache", []) => (PushKind::CacheClear, Vec::new(), false),
         ("clear-overlay-src", []) => (PushKind::ClearOverlaySrc, Vec::new(), false),
+        ("patch", [path, file]) => return send_patch(&request, path, file, out),
         ("start-jit", []) => (PushKind::StartJit, Vec::new(), false),
         ("start-jit", [key]) => {
             let key = store_key(key.as_bytes()).ok_or("invalid JIT store key")?;
@@ -530,9 +555,62 @@ fn run_with_env(args: &[String], env_key: Option<&OsStr>, out: &mut impl Write) 
             request.slot_trial = Some((slot, tries));
             (PushKind::KernelSlotStage, read_kernel_image(path)?, false)
         }
-        _ => return Err("expected ping, console, threads, pstore, reboot, reboot-stock, kexec <Image> [--dry-run], put <key> <file> [--lz4], put-cache <jit-cache.pack>, reset-pool <session>, clear-cache, clear-overlay-src, start-jit [key], stage <A|B> <Image> [--tries N], or commit".into()),
+        _ => return Err("expected ping, console, threads, pstore, reboot, reboot-stock, kexec <Image> [--dry-run], put <key> <file> [--lz4], put-cache <jit-cache.pack>, reset-pool <session>, clear-cache, clear-overlay-src, patch <src-path> <file>, start-jit [key], stage <A|B> <Image> [--tries N], or commit".into()),
     };
     send_request(&request, kind, payload, dry, out)
+}
+
+/// `JitSourcePatch`'s payload: the path's length (`u16` LE), the path, the source.
+fn patch_payload(path: &str, source: &[u8]) -> Result<Vec<u8>> {
+    let len = u16::try_from(path.len()).map_err(|_| format!("{path}: path too long"))?;
+    Ok([&len.to_le_bytes()[..], path.as_bytes(), source].concat())
+}
+
+/// The device's path of a source file: `/src/` and the path in the source tree, as `src_path`
+/// gives it with or without the `/src/` lead.
+fn device_src_path(src_path: &str) -> Result<String> {
+    let path = format!("/src/{}", src_path.strip_prefix("/src/").unwrap_or(src_path).trim_start_matches('/'));
+    makepad_os_core::ota_patch::edit_path(&path).map_err(|why| format!("{src_path}: {why}"))?;
+    Ok(path)
+}
+
+/// Sends `file` as the new text of the device's source file `src_path` and prints the app's
+/// answer: patched live, saved for the next launch, or refused with the compiler's words.
+fn send_patch(request: &Request<'_>, src_path: &str, file: &str, out: &mut impl Write) -> Result<()> {
+    let key = request.key.as_ref().ok_or("patch requires --key or MAKEPAD_OTA_KEY")?;
+    let path = device_src_path(src_path)?;
+    let source = std::fs::read(file).map_err(|e| format!("{file}: {e}"))?;
+    std::str::from_utf8(&source).map_err(|_| format!("{file}: not UTF-8 text"))?;
+    let payload = patch_payload(&path, &source)?;
+    let start = Instant::now();
+    let seq = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().subsec_nanos();
+    let mut header = OtaHeader::for_payload(PushKind::JitSourcePatch, OTA_FLAG_EXPECT_ACK, seq, &payload);
+    sign_ota_header(key, &mut header);
+    let frame = [&header.to_bytes()[..], &payload].concat();
+    // One socket throughout: the device knows a repeat of this patch by its sender.
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).map_err(|e| e.to_string())?;
+    socket.connect(request.peer).map_err(|e| e.to_string())?;
+    let mut ack = upload_chunked(&socket, &frame, seq, start, Verdict::Answer(PATCH_DEADLINE))?;
+    // The answer's text follows its ack. When a piece of it is lost, the last chunk again: the
+    // device answers a repeat from its record, without applying the patch twice.
+    let last = (frame.len() - 1) / CHUNK_MAX_DATA;
+    let mut datagram = [0u8; CHUNK_HDR_LEN + CHUNK_MAX_DATA];
+    let h = ChunkHeader { seq: last as u32, offset: (last * CHUNK_MAX_DATA) as u32, total_len: frame.len() as u32 };
+    let n = build_chunk(&mut datagram, h, &frame[last * CHUNK_MAX_DATA..]).ok_or("cannot encode chunk")?;
+    for _ in 0..4 {
+        if let Some(text) = collect_text(&socket, ack.detail as usize)? {
+            let text = String::from_utf8_lossy(&text);
+            let ms = start.elapsed().as_secs_f64() * 1000.;
+            return match OtaStatus::from_u16(ack.status) {
+                OtaStatus::Ok => writeln!(out, "OK patch {path} in {ms:.0} ms: live\n{text}").map_err(|e| e.to_string()),
+                OtaStatus::Saved => writeln!(out, "OK patch {path} in {ms:.0} ms: saved, not live\n{text}").map_err(|e| e.to_string()),
+                OtaStatus::Refused => Err(format!("patch {path} refused: it does not compile\n{text}")),
+                status => Err(format!("patch {path}: the device answered {status:?}\n{text}")),
+            };
+        }
+        ack = exchange(&socket, &datagram[..n], seq, Some((last as u32, 0)), true, DEADLINE, Verdict::Answer(DEADLINE))?;
+    }
+    Err(format!("patch {path}: the device's answer did not arrive whole"))
 }
 
 fn send_request(request: &Request<'_>, kind: PushKind, payload: Vec<u8>, dry: bool, out: &mut impl Write) -> Result<()> {
@@ -561,9 +639,9 @@ fn send_request(request: &Request<'_>, kind: PushKind, payload: Vec<u8>, dry: bo
         socket.connect(request.peer).map_err(|e| e.to_string())?;
         let ack = if !matches!(kind, PushKind::StorePut | PushKind::KernelSlotStage) && frame.len() <= UDP_MAX_PAYLOAD {
             let timeout = if matches!(kind, PushKind::CacheClear | PushKind::ClearOverlaySrc) { COMMIT_DEADLINE } else { DEADLINE };
-            exchange(&socket, &frame, seq, None, true, timeout)?
+            exchange(&socket, &frame, seq, None, true, timeout, Verdict::Ok)?
         } else {
-            upload_chunked(&socket, &frame, seq, start)?
+            upload_chunked(&socket, &frame, seq, start, Verdict::Ok)?
         };
         if kind == PushKind::ReadPstore {
             if let Some(text) = collect_text(&socket, ack.detail as usize)? {
@@ -866,6 +944,92 @@ mod tests {
         task.join().unwrap();
     }
 
+    /// A source patch's answer as the device sends it: the ack, then the text in chunks, but
+    /// for the piece `lose`.
+    fn answer_patch(board: &UdpSocket, peer: std::net::SocketAddr, status: OtaStatus, seq: u32, text: &[u8], lose: Option<usize>) {
+        let mut buf = [0; UDP_MAX_PAYLOAD + 1];
+        board.send_to(&OtaAck::new(status, seq, 3, text.len() as u32).to_bytes(), peer).unwrap();
+        for (i, piece) in text.chunks(CHUNK_MAX_DATA).enumerate().filter(|&(i, _)| Some(i) != lose) {
+            let head = ChunkHeader { seq: i as u32, offset: (i * CHUNK_MAX_DATA) as u32, total_len: text.len() as u32 };
+            let n = build_chunk(&mut buf, head, piece).unwrap();
+            board.send_to(&buf[..n], peer).unwrap();
+        }
+    }
+
+    #[test]
+    fn device_src_paths_take_plain_source_files() {
+        assert_eq!(device_src_path("apps/dso/src/app.rs").unwrap(), "/src/apps/dso/src/app.rs");
+        assert_eq!(device_src_path("/src/apps/dso/src/app.rs").unwrap(), "/src/apps/dso/src/app.rs");
+        assert_eq!(device_src_path("/apps/dso/theme.splash").unwrap(), "/src/apps/dso/theme.splash");
+        for bad in ["apps/dso/Cargo.toml", "../etc/x.rs", "apps//a.rs", ""] {
+            assert!(device_src_path(bad).is_err(), "{bad}");
+        }
+        let payload = patch_payload("/src/a.rs", b"fn a() {}").unwrap();
+        assert_eq!(makepad_os_core::ota::split_patch_payload(&payload), Some((&b"/src/a.rs"[..], &b"fn a() {}"[..])));
+        let args = ["patch".into(), "192.0.2.1".into(), "a.rs".into(), "a.rs".into()];
+        assert!(run_with_env(&args, None, &mut io::sink()).unwrap_err().contains("requires --key"));
+    }
+
+    #[test]
+    fn loopback_patch_prints_the_answer_and_asks_again_for_lost_text() {
+        let board = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        board.set_read_timeout(Some(DEADLINE)).unwrap();
+        let addr = board.local_addr().unwrap().to_string();
+        let key = [0x0c; 32];
+        let report: Vec<u8> = (0..3000).map(|i| b'a' + (i % 26) as u8).collect();
+        let source: Vec<u8> = (0..3000).map(|i| b'A' + (i % 26) as u8).collect();
+        let answers = [(OtaStatus::Refused, b"error: mismatched types".to_vec(), None), (OtaStatus::Ok, report.clone(), Some(1))];
+        let task = thread::spawn(move || {
+            let mut buf = [0; UDP_MAX_PAYLOAD + 1];
+            let mut patches = Vec::new();
+            for (status, text, lose) in answers {
+                let mut frame = Vec::new();
+                let peer = loop {
+                    let (n, peer) = board.recv_from(&mut buf).unwrap();
+                    let (h, chunk) = parse_chunk(&buf[..n]).expect("a patch arrives as a chunk stream");
+                    if frame.len() == h.offset as usize { frame.extend_from_slice(chunk); }
+                    if frame.len() < h.total_len as usize {
+                        board.send_to(&OtaAck::new(OtaStatus::ChunkAck, h.seq, 3, frame.len() as u32).to_bytes(), peer).unwrap();
+                        continue;
+                    }
+                    break peer;
+                };
+                let (h, payload) = verify_frame(&frame).unwrap();
+                assert_eq!(h.push_kind(), Some(PushKind::JitSourcePatch));
+                authorize_ota_header(Some(&key), &h).expect("a signed patch");
+                let (path, text_in) = makepad_os_core::ota::split_patch_payload(payload).unwrap();
+                patches.push((String::from_utf8(path.to_vec()).unwrap(), text_in.to_vec()));
+                answer_patch(&board, peer, status, h.seq, &text, lose);
+                if lose.is_some() {
+                    // Every repeat of the last chunk gets the whole answer, until the sender is done.
+                    board.set_read_timeout(Some(Duration::from_millis(400))).unwrap();
+                    while let Ok((n, from)) = board.recv_from(&mut buf) {
+                        let (repeat, _) = parse_chunk(&buf[..n]).expect("a repeated chunk");
+                        assert_eq!((from, repeat.offset as usize / CHUNK_MAX_DATA), (peer, (frame.len() - 1) / CHUNK_MAX_DATA));
+                        answer_patch(&board, peer, status, h.seq, &text, None);
+                    }
+                }
+            }
+            patches
+        });
+        let file = std::env::temp_dir().join(format!("dho900-patch-{}-{}.rs", std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+        fs::write(&file, &source).unwrap();
+        let args = |path: &str| -> Vec<String> {
+            vec!["patch".into(), addr.clone(), path.into(), file.to_str().unwrap().into(), "--key".into(), "0c".repeat(32)]
+        };
+        let refused = run_with_env(&args("apps/x/src/app.rs"), None, &mut io::sink()).unwrap_err();
+        assert!(refused.contains("refused") && refused.contains("error: mismatched types"), "{refused}");
+        let mut out = Vec::new();
+        run_with_env(&args("/src/apps/x/src/view.splash"), None, &mut out).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.starts_with("OK patch /src/apps/x/src/view.splash") && out.contains(": live\n"), "{out}");
+        assert!(out.contains(std::str::from_utf8(&report).unwrap()));
+        fs::remove_file(file).unwrap();
+        let patches = task.join().unwrap();
+        assert_eq!(patches, [("/src/apps/x/src/app.rs".to_string(), source.clone()), ("/src/apps/x/src/view.splash".to_string(), source)]);
+    }
+
     #[test]
     fn loopback_refuses_unsigned_maintenance_and_wrong_key() {
         let board = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -907,7 +1071,7 @@ mod tests {
                 let n = build_chunk(&mut packet, h, &frame[..CHUNK_MAX_DATA]).unwrap();
                 frame = packet[..n].to_vec();
             }
-            let err = exchange(&client, &frame, seq, None, true, DEADLINE).unwrap_err();
+            let err = exchange(&client, &frame, seq, None, true, DEADLINE, Verdict::Ok).unwrap_err();
             assert!(err.contains("board refused request: BadSignature"), "{err}");
         }
         let args = ["reboot".to_string(), addr.to_string()];

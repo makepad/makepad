@@ -9,6 +9,7 @@ use makepad_os_core::{
     dtb::DtbMemRegion,
     net_proto::{self as net, ChunkAssembler, ChunkHeader, ChunkStep, Endpoint, Packet, CHUNK_HDR_LEN, CHUNK_MAX_DATA, ETH_MAX_FRAME},
     ota::{self, OtaAck, OtaHeader, OtaStatus, PushKind, OTA_FLAG_DRY_RUN, OTA_HEADER_LEN},
+    ota_patch::{Answer, PatchDesk, Received, ANSWER_MAX_LEN},
     pool_wire::Cancel,
     store::OVERLAY_SOURCE_PREFIXES,
 };
@@ -107,6 +108,26 @@ impl Link {
     fn ack(&mut self, peer: Endpoint, status: OtaStatus, seq: u32, detail: u32) -> bool {
         self.send(peer, &OtaAck::new(status, seq, self.epoch, detail).to_bytes())
     }
+
+    /// Text after an ack whose detail is its length, in `MKPU` chunks. Not acknowledged: the
+    /// reader asks again if it misses one.
+    fn send_text(&mut self, peer: Endpoint, text: &[u8]) {
+        let mut datagram = [0; CHUNK_HDR_LEN + CHUNK_MAX_DATA];
+        for (i, piece) in text.chunks(CHUNK_MAX_DATA).enumerate() {
+            let h = ChunkHeader { seq: i as u32, offset: (i * CHUNK_MAX_DATA) as u32, total_len: text.len() as u32 };
+            let Some(n) = net::build_chunk(&mut datagram, h, piece) else { return };
+            if !self.send(peer, &datagram[..n]) {
+                return;
+            }
+        }
+    }
+
+    /// A source patch's answer: the ack, then its text.
+    fn answer_patch(&mut self, peer: Endpoint, seq: u32, status: OtaStatus, detail: u32, text: &[u8]) {
+        if self.ack(peer, status, seq, detail) {
+            self.send_text(peer, text);
+        }
+    }
 }
 
 /// The importer's pull reader owns the maintenance socket until commit,
@@ -196,6 +217,10 @@ struct Board<'a> {
     // A delayed retry of a clear must not delete any subsequent StorePut.
     cache_receipt: Option<(Endpoint, u32, u32)>,
     overlay_receipt: Option<(Endpoint, u32, u32)>,
+    /// The last source patch queued for the image's patch service, and its answer.
+    patches: PatchDesk,
+    /// Room for one answer record, taken at the first answer.
+    answer: Vec<u8>,
     stability_committed: bool,
     clean_dtb: Option<DtbMemRegion>,
 }
@@ -396,16 +421,7 @@ impl Board<'_> {
                 stock_chirps();
             }
             if reset.is_some() { kexec::quiesce_and_reset(&mut link.nic); }
-            let mut datagram = [0; CHUNK_HDR_LEN + CHUNK_MAX_DATA];
-            let snapshot = &self.snapshot[..snapshot_len];
-            for (i, piece) in snapshot.chunks(CHUNK_MAX_DATA).enumerate() {
-                let h = ChunkHeader { seq: i as u32, offset: (i * CHUNK_MAX_DATA) as u32, total_len: snapshot.len() as u32 };
-                if let Some(n) = net::build_chunk(&mut datagram, h, piece) {
-                    if !link.send(peer, &datagram[..n]) {
-                        break;
-                    }
-                }
-            }
+            link.send_text(peer, &self.snapshot[..snapshot_len]);
         }
         (seq, verdict)
     }
@@ -430,12 +446,16 @@ impl Upload {
                 || head.version != ota::OTA_VERSION
                 || head.header_crc32 != head.compute_crc32()
                 || head.payload_len as usize + OTA_HEADER_LEN != total
-                || !matches!(head.push_kind(), Some(PushKind::KernelKexec | PushKind::StorePut | PushKind::KernelSlotStage))
+                || !matches!(head.push_kind(), Some(PushKind::KernelKexec | PushKind::StorePut | PushKind::KernelSlotStage | PushKind::JitSourcePatch))
             {
                 link.ack(peer, OtaStatus::BadPayload, head.seq, 0);
                 return;
             }
-            let max_payload = if head.push_kind() == Some(PushKind::StorePut) { ota::STORE_PUT_MAX_BYTES } else { KEXEC_MAX_BYTES };
+            let max_payload = match head.push_kind() {
+                Some(PushKind::StorePut) => ota::STORE_PUT_MAX_BYTES,
+                Some(PushKind::JitSourcePatch) => ota_patch::MAX_PATCH,
+                _ => KEXEC_MAX_BYTES,
+            };
             if total > max_payload + OTA_HEADER_LEN {
                 link.ack(peer, OtaStatus::PayloadTooLarge, head.seq, 0);
                 return;
@@ -468,7 +488,11 @@ impl Upload {
         }
         if let Some((last, seq, receipt)) = &self.completed {
             if h == *last {
-                if let Some(v) = receipt { link.ack(peer, v.status, *seq, v.detail); }
+                match self.first.filter(|first| first.push_kind() == Some(PushKind::JitSourcePatch)) {
+                    // The patch service answers a patch: its answer again, text and all.
+                    Some(first) => board.repeat_patch(link, peer, &first),
+                    None => if let Some(v) = receipt { link.ack(peer, v.status, *seq, v.detail); },
+                }
             }
             return;
         }
@@ -651,6 +675,8 @@ pub fn serve(network: BootNetwork, policy: Stage2Policy, epoch: u64, slots: &[Dt
         stock_receipt: None,
         cache_receipt: None,
         overlay_receipt: None,
+        patches: PatchDesk::default(),
+        answer: Vec::new(),
         stability_committed: !policy.safe_mode && policy.strikes == 0 && !policy.strike_test,
         clean_dtb: None,
     };
@@ -712,6 +738,7 @@ pub fn serve(network: BootNetwork, policy: Stage2Policy, epoch: u64, slots: &[Dt
             continue;
         }
         board.poll_work(&mut link, &mut upload);
+        board.poll_patch_answers(&mut link);
         board.poll_self_update(&mut link);
         let deadline = TRIAL_DEADLINE_NS.load(Ordering::Acquire);
         if deadline != 0 && timer::monotonic_ns() > deadline {
@@ -778,7 +805,7 @@ pub fn serve(network: BootNetwork, policy: Stage2Policy, epoch: u64, slots: &[Dt
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use super::sched_arm64;
-use super::raw_net;
+use super::{ota_patch, raw_net};
 
 static NO_BOOT_ELF: AtomicBool = AtomicBool::new(false);
 static AUTO_LOADING: AtomicBool = AtomicBool::new(false);
@@ -1100,6 +1127,53 @@ fn worker_core() -> Option<usize> {
 struct Pending { peer: Endpoint, header: OtaHeader, sent: bool }
 
 impl Board<'_> {
+    /// A source patch, authenticated as every store write is, for the image's patch service.
+    /// The service answers it (`poll_patch_answers`); until then the patch has no verdict and
+    /// a repeat of it gets nothing.
+    fn receive_patch(&mut self, link: &mut Link, peer: Endpoint, frame: &[u8]) -> (u32, Option<Verdict>) {
+        let seq = frame.get(12..16).map_or(0, |v| u32::from_le_bytes(v.try_into().unwrap()));
+        let checked = ota::verify_frame(frame)
+            .and_then(|(header, payload)| authorize_ota_header(self.ota_key.as_ref(), &header).map(|()| (header, payload)));
+        let received = match checked {
+            Ok((header, payload)) => self.patches.receive(peer, &header, payload, ota_patch::queue),
+            Err(status) => Err(status),
+        };
+        match received {
+            Ok(Received::Queued | Received::Pending) => (seq, None),
+            Ok(Received::Answered { status, detail, text }) => {
+                link.answer_patch(peer, seq, status, detail, text);
+                (seq, Some(Verdict { status, detail }))
+            }
+            Err(status) => {
+                link.ack(peer, status, seq, 0);
+                (seq, Some(Verdict { status, detail: 0 }))
+            }
+        }
+    }
+
+    /// A repeated last chunk of the patch in hand: its answer again, once it has one.
+    fn repeat_patch(&self, link: &mut Link, peer: Endpoint, header: &OtaHeader) {
+        if let Some(Received::Answered { status, detail, text }) = self.patches.repeat(peer, header) {
+            link.answer_patch(peer, header.seq, status, detail, text);
+        }
+    }
+
+    /// Sends the answers the image's patch service left, and keeps the last for repeats.
+    fn poll_patch_answers(&mut self, link: &mut Link) {
+        while let Some(len) = ota_patch::next_answer_len() {
+            if self.answer.len() < len {
+                let need = len.max(ANSWER_MAX_LEN) - self.answer.len();
+                // The record waits in its ring for a later pass.
+                if self.answer.try_reserve_exact(need).is_err() { return; }
+                self.answer.resize(len.max(ANSWER_MAX_LEN), 0);
+            }
+            let Some(n) = ota_patch::take_answer(&mut self.answer) else { return };
+            let Some(answer) = Answer::decode(&self.answer[..n]) else { continue };
+            self.patches.answered(&answer);
+            link.answer_patch(answer.peer(), answer.meta.seq, answer.status, answer.detail, answer.text);
+        }
+    }
+
     fn poll_work(&mut self, link: &mut Link, upload: &mut Upload) {
         let Some(p) = self.pending.as_mut().filter(|p| !p.sent) else { return };
         let Some(v) = work_result() else { return };
@@ -1111,6 +1185,9 @@ impl Board<'_> {
 
     fn receive(&mut self, link: &mut Link, peer: Endpoint, frame: Vec<u8>) -> (u32, Option<Verdict>) {
         let head = frame.first_chunk().map(OtaHeader::from_bytes);
+        if head.is_some_and(|h| h.push_kind() == Some(PushKind::JitSourcePatch)) {
+            return self.receive_patch(link, peer, &frame);
+        }
         if let Some(h) = head.filter(|h| matches!(h.push_kind(), Some(PushKind::StartJit | PushKind::StorePut | PushKind::KernelSlotStage))) {
             let start = || -> Result<(), OtaStatus> {
                 if h.magic != ota::OTA_MAGIC || h.version != ota::OTA_VERSION || h.header_crc32 != h.compute_crc32()

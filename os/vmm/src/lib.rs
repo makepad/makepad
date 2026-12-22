@@ -72,11 +72,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use makepad_os_core::elf::ElfError;
-use makepad_os_core::hv::{HvCaps, IrqInject, VcpuRegs, VcpuRegsArm64, VcpuRunState, VcpuSregs, VcpuXstate, HV_ABI_VERSION, HV_MAX_MEM_SLOTS, HV_MAX_MEM_SLOT_BYTES, HV_MAX_VCPUS_PER_VM};
+use makepad_os_core::hv::{HvCaps, IrqInject, VcpuRegs, VcpuRunState, VcpuSregs, VcpuXstate, HV_ABI_VERSION, HV_MAX_MEM_SLOTS, HV_MAX_MEM_SLOT_BYTES, HV_MAX_VCPUS_PER_VM};
+pub use makepad_os_core::hv::{HvSharedFrame, VcpuRegsArm64};
 
 pub use guest_mem::{GuestMemory, MemFault, RamBacking};
 pub use makepad_os_core::hv::HvBackendKind;
-pub use snapshot::{MachineState, SnapError};
+pub use snapshot::{ArmMachineState, MachineState, SnapError};
 
 /// Validate whole split-ring regions before walking guest-controlled indices.
 pub(crate) fn validate_ring(q: &virtio_mmio::Virtqueue, mem: &GuestMemory) -> Result<(), virtio_mmio::QueueError> {
@@ -149,14 +150,17 @@ impl From<ElfError> for VmmError {
 /// Exclusive register and run state of one vCPU. Its kicker can be called from any
 /// thread, including while the owner is in guest mode.
 pub trait VcpuHandle: Send {
-    fn get_regs(&mut self) -> Result<VcpuRegs, VmmError>;
-    fn set_regs(&mut self, regs: &VcpuRegs) -> Result<(), VmmError>;
-    fn get_sregs(&mut self) -> Result<VcpuSregs, VmmError>;
-    fn set_sregs(&mut self, sregs: &VcpuSregs) -> Result<(), VmmError>;
-    fn get_xstate(&mut self) -> Result<VcpuXstate, VmmError>;
-    fn set_xstate(&mut self, xstate: &VcpuXstate) -> Result<(), VmmError>;
+    // Architecture-specific operations report ENOSYS on the other architecture.
+    fn get_regs(&mut self) -> Result<VcpuRegs, VmmError> { Err(VmmError::Hv(-38)) }
+    fn set_regs(&mut self, _regs: &VcpuRegs) -> Result<(), VmmError> { Err(VmmError::Hv(-38)) }
+    fn get_sregs(&mut self) -> Result<VcpuSregs, VmmError> { Err(VmmError::Hv(-38)) }
+    fn set_sregs(&mut self, _sregs: &VcpuSregs) -> Result<(), VmmError> { Err(VmmError::Hv(-38)) }
+    fn get_xstate(&mut self) -> Result<VcpuXstate, VmmError> { Err(VmmError::Hv(-38)) }
+    fn set_xstate(&mut self, _xstate: &VcpuXstate) -> Result<(), VmmError> { Err(VmmError::Hv(-38)) }
+    fn get_regs_arm64(&mut self) -> Result<VcpuRegsArm64, VmmError> { Err(VmmError::Hv(-38)) }
+    fn set_regs_arm64(&mut self, _regs: &VcpuRegsArm64) -> Result<(), VmmError> { Err(VmmError::Hv(-38)) }
     fn run(&mut self, run: &mut VcpuRunState) -> Result<(), VmmError>;
-    fn inject_irq(&mut self, irq: &IrqInject) -> Result<(), VmmError>;
+    fn inject_irq(&mut self, _irq: &IrqInject) -> Result<(), VmmError> { Err(VmmError::Hv(-38)) }
     fn kicker(&self) -> Box<dyn Fn() + Send + Sync>;
 }
 
@@ -186,11 +190,29 @@ pub trait VmTemplate: Send + Sync {
     fn spawn(&self) -> Result<Box<dyn HypervisorBackend + Send>, VmmError>;
 }
 
+/// A clone's frame pins and second-stage mappings. Keeping the handle
+/// alive keeps the VM alive, even after the vCPU handles have gone away.
+pub trait VmFrames: std::any::Any + Send + Sync {
+    fn allocate(&self) -> Result<HvSharedFrame, VmmError>;
+    fn import(&self, gpa: u64, pin: &HvSharedFrame) -> Result<(), VmmError>;
+    fn revoke(&self, gpa: u64, len: u64) -> Result<(), VmmError>;
+    fn free(&self, pin: &HvSharedFrame) -> Result<(), VmmError>;
+    fn faulted(&self) -> bool;
+    fn record_fault(&self, rc: i32);
+}
+
 /// The hypervisor as the VMM uses it: one VM, created when the backend is.
 ///
 /// In MakepadOS `jit_host` implements it over the PAL v6 entries (`vm_map_mem`, `vm_vcpu_ctl`,
 /// `vm_vcpu_run`, `vm_inject_irq`); host tests use [`MockHypervisor`].
 pub trait HypervisorBackend {
+    /// Consume the requested physical function after private guest RAM is
+    /// final and before boot. A refused assignment must abort this launch.
+    fn take_pci(&mut self, _notify: Arc<vsock_bridge::Notify>) -> Result<Option<Box<dyn pci::AssignedDevice>>, VmmError> {
+        Ok(None)
+    }
+    /// Absent on backends without revocable second-stage mappings.
+    fn shared_frames(&self) -> Option<Arc<dyn VmFrames>> { None }
     fn caps(&mut self) -> Result<HvCaps, VmmError>;
     /// Maps `len` bytes of zeroed RAM at `gpa` (`VM_MEM_*` flags) and returns the host view.
     fn map_ram(&mut self, gpa: u64, len: u64, flags: u32) -> Result<Box<dyn RamBacking>, VmmError>;
@@ -214,6 +236,11 @@ pub trait HypervisorBackend {
     /// Sets an arm64 vCPU's registers (`VCPU_CTL_SET_REGS_ARM64`). `ENOSYS` on an x86 hypervisor.
     fn set_regs_arm64(&mut self, _vcpu_id: u32, _regs: &VcpuRegsArm64) -> Result<(), VmmError> {
         Err(VmmError::Hv(-38))
+    }
+    /// The GIC an arm64 guest of this CPU can use, by vCPU 0 before it boots
+    /// ([`arm64::gic::discover`]). `ram` is mapped in `mem`.
+    fn guest_gic(&mut self, mem: &mut guest_mem::GuestMemory, ram: std::ops::Range<u64>) -> Result<arm64::gic::Version, VmmError> {
+        arm64::gic::discover(self, mem, ram)
     }
     /// Runs the vCPU until an exit userspace handles (`run` is in/out, see `VcpuRunState`).
     fn run(&mut self, vcpu_id: u32, run: &mut VcpuRunState) -> Result<(), VmmError>;
@@ -275,18 +302,25 @@ impl RamBacking for MockRam {
     }
 }
 
-struct MockTemplate {
+/// Frozen mock RAM with scriptable clones for transport and boot tests.
+pub struct MockTemplate {
     caps: HvCaps,
     ram: Vec<MockRam>,
 }
 
-impl VmTemplate for MockTemplate {
-    fn spawn(&self) -> Result<Box<dyn HypervisorBackend + Send>, VmmError> {
+impl MockTemplate {
+    pub fn spawn_mock(&self) -> MockHypervisor {
         let mut vm = MockHypervisor::new(self.caps.max_vcpus);
         vm.caps = self.caps;
         vm.ram = self.ram.iter().map(MockRam::fork).collect();
         vm.mapped = self.ram.iter().map(|slot| (slot.gpa, slot.len as u64, slot.flags)).collect();
-        Ok(Box::new(vm))
+        vm
+    }
+}
+
+impl VmTemplate for MockTemplate {
+    fn spawn(&self) -> Result<Box<dyn HypervisorBackend + Send>, VmmError> {
+        Ok(Box::new(self.spawn_mock()))
     }
 }
 
@@ -294,6 +328,11 @@ impl VmTemplate for MockTemplate {
 /// for that vCPU (`Hlt` when none is left).
 pub struct MockHypervisor {
     pub caps: HvCaps,
+    /// `None` runs the guest that asks, as on hardware.
+    pub gic: Option<arm64::gic::Version>,
+    /// An injected provider belongs to this VM only. A template never copies it.
+    pub frames: Option<Arc<dyn VmFrames>>,
+    pub assigned: Option<Box<dyn pci::AssignedDevice>>,
     pub mapped: Vec<(u64, u64, u32)>,
     pub vcpus: Vec<MockVcpu>,
     ram: Vec<MockRam>,
@@ -315,6 +354,11 @@ pub struct MockVcpu {
 }
 
 impl MockHypervisor {
+    /// Keep access to the mock's exit script on each CoW clone.
+    pub fn freeze_mock(self) -> MockTemplate {
+        MockTemplate { caps: self.caps, ram: self.ram.iter().map(MockRam::fork).collect() }
+    }
+
     pub fn new(max_vcpus: u32) -> Self {
         let caps = HvCaps {
             abi_version: HV_ABI_VERSION,
@@ -325,7 +369,7 @@ impl MockHypervisor {
             phys_addr_bits: 48,
             _pad: 0,
         };
-        Self { caps, mapped: Vec::new(), vcpus: Vec::new(), ram: Vec::new(), taken: 0 }
+        Self { caps, gic: Some(arm64::gic::Version::V3), frames: None, assigned: None, mapped: Vec::new(), vcpus: Vec::new(), ram: Vec::new(), taken: 0 }
     }
 
     pub fn vcpu(&mut self, vcpu_id: u32) -> Result<&mut MockVcpu, VmmError> {
@@ -345,8 +389,18 @@ impl MockHypervisor {
 }
 
 impl HypervisorBackend for MockHypervisor {
+    fn take_pci(&mut self, _: Arc<vsock_bridge::Notify>) -> Result<Option<Box<dyn pci::AssignedDevice>>, VmmError> {
+        Ok(self.assigned.take())
+    }
+
+    fn shared_frames(&self) -> Option<Arc<dyn VmFrames>> { self.frames.clone() }
+
     fn caps(&mut self) -> Result<HvCaps, VmmError> {
         Ok(self.caps)
+    }
+
+    fn guest_gic(&mut self, mem: &mut guest_mem::GuestMemory, ram: std::ops::Range<u64>) -> Result<arm64::gic::Version, VmmError> {
+        self.gic.map_or_else(|| arm64::gic::discover(self, mem, ram), Ok)
     }
 
     fn map_ram(&mut self, gpa: u64, len: u64, flags: u32) -> Result<Box<dyn RamBacking>, VmmError> {
@@ -370,7 +424,7 @@ impl HypervisorBackend for MockHypervisor {
     }
 
     fn freeze(self: Box<Self>) -> Result<Arc<dyn VmTemplate>, VmmError> {
-        Ok(Arc::new(MockTemplate { caps: self.caps, ram: self.ram.iter().map(MockRam::fork).collect() }))
+        Ok(Arc::new(self.freeze_mock()))
     }
 
     fn create_vcpu(&mut self, vcpu_id: u32) -> Result<(), VmmError> {
@@ -435,6 +489,15 @@ impl HypervisorBackend for MockHypervisor {
 }
 
 impl VcpuHandle for MockVcpu {
+    fn get_regs_arm64(&mut self) -> Result<VcpuRegsArm64, VmmError> {
+        Ok(self.regs_arm64)
+    }
+
+    fn set_regs_arm64(&mut self, regs: &VcpuRegsArm64) -> Result<(), VmmError> {
+        self.regs_arm64 = *regs;
+        Ok(())
+    }
+
     fn get_regs(&mut self) -> Result<VcpuRegs, VmmError> {
         Ok(self.regs)
     }

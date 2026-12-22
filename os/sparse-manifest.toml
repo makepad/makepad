@@ -5,35 +5,23 @@
 # exact upstream Git HEAD commit OID and root tree OID so live `git fetch`
 # transfers only small thin delta packs.
 
-[profiles.os-core]
+# Common OS API, runtime and boot-font sources for kernel and UI work.
+[profiles.os-base]
 include = [
-    "Cargo.toml",
+    "/Cargo.toml",
     "libs/relax/compiler/std/**",
     "libs/relax/pool_wire/**",
     "os/abi/**",
     "os/core/**",
-    "os/platforms/apple/core/**",
-    "os/kernel/**",
-    "os/platforms/rk3399/mali/**",
-    "os/drivers/**",
-    "os/platforms/apple/drivers/**",
-    "os/platforms/rk3399/drivers/**",
-    "os/wm/**",
-    "os/net/**", # includes src/roots.bin, required by roots_bin.rs
-    "os/desklink/**",
-    "os/video_codec/**",
-    "os/std_shim/**",
-    "os/platforms/x86_64/boot/**",
-    "libs/git/**",
-    "libs/git_oid/**",
-    "libs/fast_inflate/**",
-    "libs/lz4/**",
+    "libs/ttf-parser/**",
+    "libs/ab_glyph_rasterizer/**",
+    "widgets/resources/IBMPlexSans-Text.ttf",
+    "widgets/resources/IBMPlexSans-OFL.txt",
     "libs/math/**",
     "libs/live_id/**",
     "libs/micro_serde/**",
     "libs/error_log/**",
     "libs/futures/**",
-    "libs/zune/**",
 ]
 exclude = [
     "**/target/**",
@@ -47,7 +35,6 @@ exclude = [
     "*.mov",
     "*.wav",
     "*.ogg",
-    "*.ttf",
     "*.otf",
     "*.woff",
     "*.woff2",
@@ -56,8 +43,58 @@ exclude = [
     "*.elf",
 ]
 
-[profiles.os-apps]
+# Bounded source pack for the x86 kernel, UEFI loader and Relax std.
+# The build host supplies the workspace and inactive target dependency graph.
+[profiles.os-core]
+inherits = "os-base"
+include = [
+    "os/platforms/apple/core/**",
+    "os/kernel/*",
+    "os/kernel/.cargo/**",
+    "os/kernel/linker/**",
+    "os/kernel/src/*",
+    "os/kernel/src/arch/*",
+    "os/kernel/src/arch/x86_64/**",
+    "os/kernel/src/dev/**",
+    "os/kernel/src/drv/**",
+    "os/kernel/src/executive/**",
+    "os/kernel/src/mm/**",
+    "os/kernel/src/sched/**",
+    "os/platforms/x86_64/boot/**",
+    "os/drivers/usb/**",
+    "os/drivers/net/intel_nic/**",
+    "os/drivers/fs/fs_common/**",
+    "os/drivers/fs/fs_exfat/**",
+    "os/drivers/fs/fs_mpfs/**",
+    "os/drivers/fs/fs_part/**",
+]
+
+# The default pack includes the other boards and on-device update sources.
+[profiles.os-boards]
 inherits = "os-core"
+include = [
+    "Cargo.toml",
+    "os/kernel/**",
+    "os/platforms/rk3399/mali/**",
+    "os/drivers/**",
+    "os/platforms/apple/drivers/**",
+    "os/platforms/rk3399/drivers/**",
+    "os/wm/**",
+    "os/net/**", # includes src/roots.bin, required by roots_bin.rs
+    "os/desklink/**",
+    "os/video_codec/**",
+    "os/std_shim/**",
+    "libs/git/**",
+    "libs/git_oid/**",
+    "libs/fast_inflate/**",
+    "libs/lz4/**",
+    "libs/zune/**",
+]
+
+# Portable UI work needs the OS API but no firmware or kernel sources.
+# Use the jit-* profiles for complete app build closures.
+[profiles.os-apps]
+inherits = "os-base"
 include = [
     "apps/codedb/**",
     "apps/settings/**",
@@ -88,7 +125,10 @@ exclude = [
     "**/target/**",
     "**/tests/**",
     "**/benches/**",
-    "**/resources/**",
+    "apps/**/resources/**",
+    "platform/**/resources/**",
+    "examples/**/resources/**",
+    "libs/**/resources/**",
     "**/fixtures/**",
     "platform/hal/src/backend/**",
     "platform/hal/src/desktop_capture/**",
@@ -99,15 +139,18 @@ exclude = [
     "*.webp",
     "*.svg",
     "*.mp4",
-    "*.ttf",
     "*.otf",
     "*.woff",
     "*.woff2",
     "*.img",
 ]
 
+# Combined board and UI sources, without the compiler.
+[profiles.os-boards-apps]
+inherits = ["os-boards", "os-apps"]
+
 [profiles.full-selfhost]
-inherits = "os-apps"
+inherits = "os-boards-apps"
 include = [
     "libs/relax/compiler/Cargo.toml",
     "libs/relax/compiler/src/**",
@@ -143,6 +186,9 @@ include = [
     "examples/xr/resources/android/res/mipmap-mdpi/ic_launcher.png",
 ]
 exclude = [
+    "apps/apps/**",
+    "apps/commercial/**",
+    "local/**",
     "**/target/**",
     "libs/*/tests/**",
     "platform/tests/**",
@@ -298,6 +344,7 @@ include = [
     "libs/sqlite_query/**",
     "libs/stack/**",
     "libs/stack_budget/**",
+    "libs/stitch/**",
     "libs/strict_json/**",
     "libs/svg/**",
     "libs/system_speech/**",
@@ -318,8 +365,12 @@ include = [
     "libs/video_flow/**",
     "libs/vulkan/**",
     "libs/wasm_bridge/**",
+    "libs/wasm_remote/**",
+    "libs/wasm_strip/**",
     "libs/web_manifest/**",
+    "libs/web_pack/**",
     "libs/webp/**",
+    "libs/webrtc/**",
     "libs/xatlas/**",
     "libs/xr_nav/**",
     "libs/zip_file/**",
@@ -336,6 +387,12 @@ include = [
     "os/platforms/rk3399/drivers/rk3399_dwc3_gadget/**",
     "platform/**",
     "widgets/**",
+]
+# Bundled fonts no character the scope draws comes from. It keeps LXGW WenKai Regular, the only
+# one with its `∠`.
+exclude = [
+    "widgets/resources/LXGWWenKaiBold.ttf",
+    "widgets/resources/NotoColorEmoji.ttf",
 ]
 
 # Evaluated against `apps/apps` as the repository root, anchored like `commercial-dso` below.
@@ -354,6 +411,21 @@ exclude = [
     "**/tools/**",
     "**/.DS_Store",
     "*.md",
+]
+
+# The WM launches msh from the separate apps repository mounted at /src/apps/apps.
+# Its path dependencies live in the surrounding jit-wm-apps pack.
+[profiles.apps-msh]
+include = [
+    "/Cargo.toml",
+    "src/lib.rs",
+    "msh/**",
+]
+exclude = [
+    "**/target/**",
+    "**/tests/**",
+    "**/benches/**",
+    "**/.DS_Store",
 ]
 
 # Evaluated against `apps/commercial` as the repository root. `/Cargo.toml` is anchored there (a bare
@@ -558,6 +630,74 @@ include = [
     "widgets/**",
 ]
 
+# Rigol DHO924S running the scope and the window manager side by side: the WM's files plus
+# the scope's workspace dependencies that the WM does not already hold.
+[profiles.jit-dso-wm]
+inherits = "jit-wm"
+include = [
+    "libs/audio_dsp/**",
+    "libs/audio_synth/**",
+    "libs/bounded_http/**",
+    "libs/drumkit_phys/**",
+    "libs/drumkit/**",
+    "libs/phys_dsp/**",
+    "libs/phys_instruments/**",
+    "libs/piano_concert/**",
+    "libs/piano_model/**",
+    "libs/piano_waveguide/**",
+    "libs/soundfont/**",
+    "libs/stitch/**",
+    "libs/wasm_remote/**",
+    "libs/wasm_strip/**",
+    "libs/web_pack/**",
+    "libs/webrtc/**",
+    "libs/zstd_decode/**",
+    "os/platforms/rk3399/drivers/rk3399_dwc3_gadget/**",
+]
+# Only bold Chinese, Japanese and Korean text in the desktop's own labels uses it.
+exclude = [
+    "widgets/resources/LXGWWenKaiBold.ttf",
+]
+
+# The Rigol installer's one package: the scope, the window manager and the Browser it launches
+# (`jit-prewarm --app dso-wm-browser`). Web pages fall back to LXGW WenKai Regular and Noto
+# Color Emoji, so both stay.
+[profiles.jit-dso-wm-browser]
+inherits = "jit-dso-wm"
+include = [
+    "apps/browser/**",
+    "libs/call/**",
+    "libs/file_preview/**",
+    "libs/jpeg-encoder/**",
+    "libs/opus/**",
+    "libs/print_ui/**",
+    "libs/web/agent/**",
+    "libs/web/audio/**",
+    "libs/web/crypto/**",
+    "libs/web/css/**",
+    "libs/web/dom/**",
+    "libs/web/gpu_core/**",
+    "libs/web/gpu_shader/**",
+    "libs/web/idb/**",
+    "libs/web/js/**",
+    "libs/web/js_jit/**",
+    "libs/web/layout/**",
+    "libs/web/media_host/**",
+    "libs/web/net/**",
+    "libs/web/paged_store/**",
+    "libs/web/paint/**",
+    "libs/web/renderer/**",
+    "libs/web/rtc/**",
+    "libs/web/runtime/**",
+    "libs/web/types/**",
+    "libs/web/wasm/**",
+    "libs/web/wasm_jit/**",
+    "libs/web/webauthn/**",
+    "libs/web/webgl/**",
+    "libs/web/webgpu/**",
+    "libs/webm_demux/**",
+]
+
 # Apple Silicon / Workstation WM and every `wm_launchable` app in this repository
 # listed in libs/app_registry/apps.json (including Browser, CodeDB and AI Hub).
 # The git_pack tests in os/kvm_run check their normal and build dependencies for
@@ -690,6 +830,7 @@ include = [
     "os/arm64_softvm_host/**",
     "os/drivers/fs/fs_common/**",
     "os/drivers/fs/fs_exfat/**",
+    "os/drivers/fs/fs_ext/**",
     "os/drivers/fs/fs_mpfs/**",
     "os/drivers/fs/fs_part/**",
     "os/drivers/net/wireless/**",
@@ -703,6 +844,7 @@ include = [
     "os/std_shim/**",
     "os/tools/dho900_img/pkg/**",
     "os/tools/rpi5_img/**",
+    "os/tools/vm_img/**",
     "os/video_codec/**",
     "os/vm_runner/**",
     "os/vmm/**",

@@ -75,8 +75,8 @@ mod resident_abi {
 #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
 mod cx_guest;
 mod app_boot;
-#[cfg(all(feature = "vm-host", target_arch = "x86_64"))]
-mod pal_hypervisor;
+#[cfg(feature = "vm-host")]
+use makepad_os_jit_host::pal_hypervisor;
 #[cfg(feature = "vm-host")]
 pub use makepad_os_jit_host::devhub_node::devhub_vm;
 #[path = "domain_host.rs"]
@@ -103,12 +103,10 @@ mod domain_host {
     pub fn start_devhub(hydrate: impl FnOnce() -> Arc<HydrateGate>) {
         let Some(pal) = PAL.get() else { return };
         let pal = *pal;
-        #[cfg(all(feature = "vm-host", target_arch = "x86_64"))]
+        #[cfg(feature = "vm-host")]
         let vm: super::devhub_vm::Factory = Box::new(move || {
-            Ok((Box::new(super::pal_hypervisor::PalHypervisor::create(pal)?), Box::new(|| {})))
+            Ok(Box::new(super::pal_hypervisor::PalHypervisor::create(pal)?))
         });
-        #[cfg(all(feature = "vm-host", target_arch = "aarch64"))]
-        let vm = super::devhub_vm::arm::factory(pal);
         if let Err(e) = makepad_os_jit_host::devhub_node::start(pal, hydrate, #[cfg(feature = "vm-host")] vm) {
             eprintln!("[devhub] skipped: {e}");
         }
@@ -130,7 +128,7 @@ use makepad_os_jit_host::{hal_amd, hal_intel};
 #[cfg(all(feature = "gpu-pci", target_arch = "x86_64"))]
 use makepad_os_jit_host::{gpu_mgr::OsCompositeBackend, gpu_registry::{Driver, GpuRegistry}};
 #[cfg(all(feature = "gpu-pci", target_arch = "x86_64"))]
-static GPU_REGISTRY: std::sync::OnceLock<Arc<GpuRegistry>> = std::sync::OnceLock::new();
+use makepad_os_jit_host::gpu_registry::GPU_REGISTRY;
 #[cfg(target_arch = "x86_64")]
 mod hal_nv;
 #[cfg(any(target_arch = "x86_64", all(target_arch = "aarch64", any(feature = "gpu-apple-agx", feature = "gpu-mali"))))]
@@ -143,7 +141,6 @@ mod ipc;
 mod net_bridge;
 #[cfg(target_arch = "x86_64")]
 mod nv_bridge;
-#[cfg(feature = "selftest")]
 mod patch_srv;
 mod provided_host;
 mod self_update;
@@ -615,28 +612,35 @@ fn jit_main(pal: &'static KernelPalTable) -> bool {
     // Authenticated Ethernet OTA, on an image provisioned with an OTA key.
     makepad_os_jit_host::devhub_node::ota_net::start(pal);
     let ota = elapsed_us();
-    let check_std = || step("jit_host_std_tls_and_unwind_ok", std_tls_and_unwind);
+    let check_tls = || step("jit_host_std_tls_ok", std_tls);
     let early_std = sources.as_ref().map(|_| {
-        let ok = check_std();
+        let ok = check_tls();
         let checked = elapsed_us();
         // The native tables are image data. Their Once also gates the ABI
         // descriptor on both the serial and the overlapped boot paths.
         if ok { provided_host::register_provided_host_crates(); }
         let provided = elapsed_us();
-        if ok { app_boot::prepare_relax_environment(); }
+        if ok {
+            app_boot::splash_init(pal, makepad_os_core::boot_splash::milestone::RUNTIME, "Starting runtime...");
+            app_boot::prepare_relax(pal);
+        }
         (ok, checked, provided)
     });
     let ready = elapsed_us();
-    // Store selection probes both manifests through the overlay-aware VFS.
-    // The first Git-backed lookup shares the loader's result. Even if both
-    // are overlays, finish the source generation before taking its fence.
-    let app_target = app_boot_target_hint(pal);
-    if app_target.is_some() {
-        app_boot::splash_init(pal, 350, "Starting runtime...");
-    }
-    let selected = elapsed_us();
+    // Target selection is the first /src read. Finish the mount here so
+    // both manifest probes and the pool seal see the same source generation.
     let mount = sources.map(|worker| worker.join().unwrap_or_else(|e| std::panic::resume_unwind(e)));
-    let std_ok = early_std.map_or_else(check_std, |(ok, ..)| ok);
+    let mounted = elapsed_us();
+    let app_target = app_boot_target_hint(pal);
+    if app_target.is_some() && !early_std.is_some_and(|(ok, ..)| ok) {
+        app_boot::splash_init(pal, makepad_os_core::boot_splash::milestone::RUNTIME, "Starting runtime...");
+    }
+    // On app boots the verifier touches the unwind tables after first present.
+    let std_ok = if !cfg!(feature = "selftest") && app_target.is_some() {
+        early_std.map_or_else(check_tls, |(ok, ..)| ok)
+    } else {
+        check_std_runtime()
+    };
     // Verification markers always check the digest here. The app boot handles its warm/cold decision.
     #[cfg(feature = "selftest")]
     let digest_ok = app_target.is_some() || app_boot::ensure_std_verified();
@@ -665,7 +669,7 @@ fn jit_main(pal: &'static KernelPalTable) -> bool {
         let total = elapsed_us();
         println!("[boot-prof] host-us: start={host_at} register={registered} home={} spawn={} usb={} update={} ota={} std={} provided={} environment={} git_parallel={mount} git_wait={} target_splash={} audio={} total={total}",
             home - registered, spawned - home, usb - spawned, update - usb, ota - update, checked - ota, provided - checked,
-            ready - provided, audio - selected, selected - ready, total - audio);
+            ready - provided, mounted - ready, audio - mounted, total - audio);
     }
     #[cfg(target_arch = "x86_64")]
     if Path::new(nv_bridge::HW_VERIFY).exists() {
@@ -1515,28 +1519,48 @@ thread_local! {
 
 const WORKERS: u64 = 4;
 
-/// std on this system: four threads that meet on a `Mutex` and `Condvar`, each with its own
-/// thread-local block, each unwinding a panic and catching it, each dropping a thread-local at
-/// its exit; a clock that advances; and the compiler's thread-local fast path, read by machine
-/// code written into dual-view code memory.
-fn std_tls_and_unwind() -> Result<String, String> {
+/// Check the boot thread without starting workers or raising a panic.
+fn std_tls() -> Result<String, String> {
     // On x86-64 the kernel saves the FXSAVE state only and never turns AVX state on: std's
     // detection must say so, or a routine picked by it would run instructions that trap here.
     #[cfg(target_arch = "x86_64")]
     ensure(!std::is_x86_feature_detected!("avx") && !std::is_x86_feature_detected!("avx2"), || "the CPU reports usable AVX, which this kernel does not save".to_string())?;
     let tp = thread_pointer();
-    let cell = ORDINAL.with(|c| c as *const Cell<u64> as u64);
+    let cell = ORDINAL.try_with(|c| c as *const Cell<u64> as u64).map_err(|e| e.to_string())?;
     #[cfg(target_arch = "x86_64")]
     ensure(tp != 0 && cell < tp && tp - cell < (16 << 20), || format!("the thread-local block is not below the thread pointer: tp {tp:#x}, a thread-local at {cell:#x}"))?;
     #[cfg(target_arch = "aarch64")]
     ensure(tp != 0 && cell >= tp && cell - tp < (16 << 20), || format!("the thread-local block is not above the thread pointer: tp {tp:#x}, a thread-local at {cell:#x}"))?;
+    Ok(format!("thread-local offset {:#x}", tp.abs_diff(cell)))
+}
+
+fn check_std_runtime() -> bool {
+    // Production verifies while app threads are live. resume_unwind exercises
+    // the same unwinder without calling or replacing the process panic hook.
+    #[cfg(feature = "selftest")]
+    let hook = {
+        let hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        hook
+    };
+    let ok = step("jit_host_std_tls_and_unwind_ok", std_tls_and_unwind);
+    #[cfg(feature = "selftest")]
+    std::panic::set_hook(hook);
+    ok
+}
+
+/// std on this system: four threads that meet on a `Mutex` and `Condvar`, each with its own
+/// thread-local block, each unwinding a panic and catching it, each dropping a thread-local at
+/// its exit; a clock that advances; and the compiler's thread-local fast path, read by machine
+/// code written into dual-view code memory.
+fn std_tls_and_unwind() -> Result<String, String> {
+    std_tls()?;
+    let tp = thread_pointer();
     ORDINAL.with(|c| c.set(1000));
 
     let drops = Arc::new(AtomicU32::new(0));
     // (threads arrived, released)
     let gate = Arc::new((Mutex::new((0u64, false)), Condvar::new()));
-    let hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(|_| {}));
     let started = Instant::now();
     let mut workers = Vec::new();
     for ordinal in 1..=WORKERS {
@@ -1553,6 +1577,9 @@ fn std_tls_and_unwind() -> Result<String, String> {
             }
             drop(state);
             let unwound = std::panic::catch_unwind(|| {
+                if !cfg!(feature = "selftest") {
+                    std::panic::resume_unwind(Box::new(ordinal));
+                }
                 let empty: Vec<u64> = Vec::new();
                 empty[ordinal as usize]
             });
@@ -1568,7 +1595,6 @@ fn std_tls_and_unwind() -> Result<String, String> {
             let (next, wait) = arrived.wait_timeout(state, Duration::from_secs(10)).unwrap();
             state = next;
             if wait.timed_out() && state.0 < WORKERS {
-                std::panic::set_hook(hook);
                 return Err(format!("only {} of {WORKERS} threads reached the condition variable in 10 s", state.0));
             }
         }
@@ -1582,18 +1608,18 @@ fn std_tls_and_unwind() -> Result<String, String> {
         let (worker_tp, seen, unwound, named) = match joined {
             Ok(r) => r,
             Err(_) => {
-                std::panic::set_hook(hook);
                 return Err(format!("thread {ordinal} ended in a panic it did not catch"));
             }
         };
         if pointers.contains(&worker_tp) || seen != ordinal || !unwound || named.as_deref() != Some(format!("jit-worker-{ordinal}").as_str()) {
-            std::panic::set_hook(hook);
             return Err(format!("thread {ordinal}: thread pointer {worker_tp:#x} (others {pointers:x?}), its thread-local reads {seen}, caught its panic: {unwound}, name {named:?}"));
         }
         pointers.push(worker_tp);
     }
-    let caught = std::panic::catch_unwind(|| -> u32 { panic!("unwound through {} frames", 3) });
-    std::panic::set_hook(hook);
+    let caught = std::panic::catch_unwind(|| -> u32 {
+        if cfg!(feature = "selftest") { panic!("unwound through {} frames", 3) }
+        std::panic::resume_unwind(Box::new(format!("unwound through {} frames", 3)))
+    });
     let message = match caught {
         Err(payload) => panic_text(&*payload),
         Ok(_) => return Err("a panic returned normally".to_string()),

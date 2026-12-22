@@ -53,11 +53,11 @@ DISK="$SRC/guest.img"
 "$VMM" disk create "$DISK" 64
 "$VMM" disk format "$DISK" >/dev/null
 "$VMM" disk pack-std "$DISK" "$ROOT/libs/relax/compiler/std"
-for scenario in firmware normal no-class refuse-window no-latch exception; do
+for scenario in firmware normal no-class refuse-window no-latch exception transfer; do
     printf '%s\n' "$scenario" > "$SRC/verify"
     "$VMM" disk put "$DISK" /s6d/verify "$SRC/verify"
     display="$scenario"
-    case "$scenario" in firmware|exception) display=normal ;; esac
+    case "$scenario" in firmware|exception|transfer) display=normal ;; esac
     serial="$SRC/$scenario.serial"
     code=0
     "$VMM" --kernel "$KERNEL" --initrd "$JIT" --cpus 4 --mem-mb 512 --disk "$DISK" --timeout 120 \
@@ -66,6 +66,12 @@ for scenario in firmware normal no-class refuse-window no-latch exception; do
     test "$code" -eq 0 || fail "$scenario exited with $code"
     grep -qx MAKEPADOS_SLICE6D_PASS "$SRC/$scenario.log" || fail "$scenario guest verdict"
     if grep -Eq '^\[FAIL\]|KVM_SIGNAL_MSI' "$serial"; then fail "$scenario reported an error"; fi
+    if [[ "$scenario" == transfer ]]; then
+        # The guest checks each scan against its boot and app images, and
+        # checks the hidden window separately before the app takes over.
+        grep -qx '\[PASS\] hal_nv_resolve_blend_matrix_and_additive_boot_handoff' "$SRC/$scenario.log" || fail "hidden capture and display transfer"
+        continue
+    fi
     # Compare every pixel of the actual --dump-fb PPM against a host-side reference.
     python3 - "$SRC/$scenario.ppm" "$scenario" <<'PYREF'
 import pathlib, sys

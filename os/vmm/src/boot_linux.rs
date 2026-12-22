@@ -1,4 +1,4 @@
-//! The Linux x86_64 direct boot loader: a `bzImage` (boot protocol 2.06 or later with a 64-bit
+//! The Linux x86_64 direct boot loader: a `bzImage` (boot protocol 2.12 or later with a 64-bit
 //! entry) or a 64-bit `vmlinux` ELF, started directly in long mode on vCPU 0 (Linux
 //! `Documentation/arch/x86/boot.rst`, "64-bit Boot Protocol"). No real-mode code runs.
 //!
@@ -22,11 +22,12 @@ use std::fmt::Write as _;
 use crate::acpi;
 use crate::guest_mem::{
     GuestMemory, RamLayout, ACPI_RSDP_GPA, CMDLINE_GPA, CMDLINE_MAX, EBDA_START, ECAM_BASE, ECAM_SIZE, GDT_GPA, HIGH_RAM_START, HIMEM_START,
-    KERNEL_DEFAULT_LOAD, PAGE_TABLES_END, PD_GPA, PDPT_GPA, PML4_GPA, ZERO_PAGE_GPA,
+    PAGE_TABLES_END, PD_GPA, PDPT_GPA, PML4_GPA, ZERO_PAGE_GPA,
 };
 use crate::VmmError;
 use makepad_os_core::elf::{EM_X86_64, ET_EXEC, MAX_ELF_SEGMENTS, PT_LOAD};
 use makepad_os_core::hv::{VcpuDtable, VcpuRegs, VcpuSegment, VcpuSregs, GUEST_DEFAULT_APIC_BASE, GUEST_DEFAULT_PAT, HV_MAX_VCPUS_PER_VM};
+use makepad_os_core::linux_x86::{initrd_start, BzImage, KernelPlacement};
 
 pub struct LinuxBootSpec<'a> {
     /// A `bzImage` or a 64-bit `vmlinux` ELF.
@@ -59,8 +60,9 @@ pub const E820_RESERVED: u32 = 2;
 pub const ACPI_XSDT_GPA: u64 = ACPI_RSDP_GPA + 0x40;
 pub const ACPI_MADT_GPA: u64 = ACPI_RSDP_GPA + 0x100;
 pub const ACPI_FADT_GPA: u64 = ACPI_RSDP_GPA + 0x400;
-pub const ACPI_DSDT_GPA: u64 = ACPI_RSDP_GPA + 0x600;
 pub const ACPI_MCFG_GPA: u64 = ACPI_RSDP_GPA + 0x700;
+// The variable-sized DSDT, including the empty PCI root, goes last.
+pub const ACPI_DSDT_GPA: u64 = ACPI_RSDP_GPA + 0x800;
 /// The ACPI PM1 blocks the FADT names (the PM timer is `0x608`).
 pub const PM1A_EVT_PORT: u16 = 0x600;
 pub const PM1A_CNT_PORT: u16 = 0x604;
@@ -69,39 +71,23 @@ pub const SCI_GSI: u32 = 9;
 
 /// `boot_params` offsets (`arch/x86/include/uapi/asm/bootparam.h`).
 mod bp {
+    pub use makepad_os_core::linux_x86::setup::*;
     pub const ACPI_RSDP_ADDR: u64 = 0x070;
     pub const EXT_RAMDISK_IMAGE: u64 = 0x0C0;
     pub const EXT_RAMDISK_SIZE: u64 = 0x0C4;
     pub const EXT_CMD_LINE_PTR: u64 = 0x0C8;
     pub const E820_ENTRIES: u64 = 0x1E8;
-    pub const SETUP_SECTS: usize = 0x1F1;
-    pub const BOOT_FLAG: usize = 0x1FE;
-    pub const JUMP: usize = 0x200;
-    pub const HEADER: usize = 0x202;
-    pub const VERSION: usize = 0x206;
     pub const TYPE_OF_LOADER: u64 = 0x210;
-    pub const LOADFLAGS: u64 = 0x211;
     pub const CODE32_START: u64 = 0x214;
     pub const RAMDISK_IMAGE: u64 = 0x218;
     pub const RAMDISK_SIZE: u64 = 0x21C;
     pub const HEAP_END_PTR: u64 = 0x224;
     pub const CMD_LINE_PTR: u64 = 0x228;
-    pub const INITRD_ADDR_MAX: usize = 0x22C;
-    pub const XLOADFLAGS: usize = 0x236;
-    pub const CMDLINE_SIZE: usize = 0x238;
-    pub const PREF_ADDRESS: usize = 0x258;
-    pub const INIT_SIZE: usize = 0x260;
-    pub const HEADER_LEN_MIN: usize = 0x264;
-    pub const SETUP_HEADER_MAX_END: usize = 0x290;
     pub const E820_TABLE: u64 = 0x2D0;
     pub const E820_MAX: usize = 128;
 }
 
-const XLF_KERNEL_64: u16 = 1 << 0;
-const LOADED_HIGH: u8 = 1 << 0;
 const CAN_USE_HEAP: u8 = 1 << 7;
-const BOOT_PROTOCOL_MIN: u16 = 0x0206;
-const BOOT_PROTOCOL_64BIT: u16 = 0x020C;
 const MB2: u64 = 2 << 20;
 const PAGE: u64 = 4096;
 
@@ -132,20 +118,11 @@ fn le64(b: &[u8], at: usize) -> u64 {
     u64::from(le32(b, at)) | (u64::from(le32(b, at + 4)) << 32)
 }
 
-fn align_up(v: u64, align: u64) -> Option<u64> {
-    Some(v.checked_add(align - 1)? & !(align - 1))
-}
-
-/// What the kernel image put where.
-struct KernelPlacement {
-    entry: u64,
-    load_gpa: u64,
-    end_gpa: u64,
-    /// Highest address the initrd may end at (`initrd_addr_max + 1`).
-    initrd_top: u64,
-}
-
 pub fn load_linux(mem: &mut GuestMemory, spec: &LinuxBootSpec<'_>) -> Result<LoadedLinux, VmmError> {
+    load_linux_with_bar(mem, spec, None)
+}
+
+pub(crate) fn load_linux_with_bar(mem: &mut GuestMemory, spec: &LinuxBootSpec<'_>, bar: Option<std::ops::Range<u64>>) -> Result<LoadedLinux, VmmError> {
     if spec.vcpu_count == 0 || spec.vcpu_count as usize > HV_MAX_VCPUS_PER_VM {
         return Err(VmmError::Config("vcpu_count must be 1..=8"));
     }
@@ -159,8 +136,8 @@ pub fn load_linux(mem: &mut GuestMemory, spec: &LinuxBootSpec<'_>) -> Result<Loa
     let placed = if spec.kernel.starts_with(b"\x7fELF") { load_vmlinux(mem, spec.kernel, &layout)? } else { load_bzimage(mem, spec.kernel, &layout, cmdline.len())? };
     let zp = ZERO_PAGE_GPA;
     mem.write_u8(zp + bp::TYPE_OF_LOADER, 0xFF)?;
-    let loadflags = mem.read_u8(zp + bp::LOADFLAGS)?;
-    mem.write_u8(zp + bp::LOADFLAGS, loadflags | LOADED_HIGH | CAN_USE_HEAP)?;
+    let loadflags = mem.read_u8(zp + bp::LOADFLAGS as u64)?;
+    mem.write_u8(zp + bp::LOADFLAGS as u64, loadflags | bp::LOADED_HIGH | CAN_USE_HEAP)?;
     mem.write_u16(zp + bp::HEAP_END_PTR, 0xFE00)?;
     mem.write_u32(zp + bp::CODE32_START, placed.load_gpa as u32)?;
 
@@ -175,11 +152,7 @@ pub fn load_linux(mem: &mut GuestMemory, spec: &LinuxBootSpec<'_>) -> Result<Loa
         None => None,
         Some(initrd) => {
             let len = initrd.len() as u64;
-            let top = placed.initrd_top.min(layout.low_end);
-            let gpa = top.checked_sub(len).ok_or(VmmError::Layout("initrd larger than RAM"))? & !(PAGE - 1);
-            if gpa < align_up(placed.end_gpa, PAGE).ok_or(VmmError::Layout("kernel end wraps"))? {
-                return Err(VmmError::Layout("initrd does not fit between the kernel and the top of RAM"));
-            }
+            let gpa = initrd_start(placed.end_gpa, placed.initrd_top, len).map_err(VmmError::Layout)?;
             mem.write_bytes(gpa, initrd)?;
             mem.write_u32(zp + bp::RAMDISK_IMAGE, gpa as u32)?;
             mem.write_u32(zp + bp::EXT_RAMDISK_IMAGE, (gpa >> 32) as u32)?;
@@ -198,7 +171,7 @@ pub fn load_linux(mem: &mut GuestMemory, spec: &LinuxBootSpec<'_>) -> Result<Loa
         mem.write_u64(at + 8, size)?;
         mem.write_u32(at + 16, kind)?;
     }
-    write_acpi(mem, spec.vcpu_count)?;
+    write_acpi(mem, spec.vcpu_count, bar)?;
     write_gdt_and_page_tables(mem)?;
 
     let initial_regs = VcpuRegs { rip: placed.entry, rsi: ZERO_PAGE_GPA, rsp: ZERO_PAGE_GPA - 0x10, rbp: ZERO_PAGE_GPA - 0x10, rflags: 0x2, ..VcpuRegs::default() };
@@ -219,42 +192,11 @@ fn full_cmdline(spec: &LinuxBootSpec<'_>) -> Result<String, VmmError> {
 }
 
 fn load_bzimage(mem: &mut GuestMemory, kernel: &[u8], layout: &RamLayout, cmdline_len: usize) -> Result<KernelPlacement, VmmError> {
-    if kernel.len() < bp::HEADER_LEN_MIN {
-        return Err(VmmError::BadKernel("truncated bzImage header"));
-    }
-    if le16(kernel, bp::BOOT_FLAG) != 0xAA55 || &kernel[bp::HEADER..bp::HEADER + 4] != b"HdrS" {
-        return Err(VmmError::BadKernel("not a bzImage (boot_flag / HdrS)"));
-    }
-    let version = le16(kernel, bp::VERSION);
-    if version < BOOT_PROTOCOL_MIN {
-        return Err(VmmError::BadKernel("boot protocol older than 2.06"));
-    }
-    // The 64-bit entry at load + 0x200 exists only when the kernel says so (2.12+).
-    if version < BOOT_PROTOCOL_64BIT || le16(kernel, bp::XLOADFLAGS) & XLF_KERNEL_64 == 0 {
-        return Err(VmmError::BadKernel("bzImage has no 64-bit entry (XLF_KERNEL_64)"));
-    }
-    if cmdline_len > le32(kernel, bp::CMDLINE_SIZE) as usize {
-        return Err(VmmError::Layout("command line longer than the kernel accepts"));
-    }
-    let setup_sects = match kernel[bp::SETUP_SECTS] {
-        0 => 4,
-        n => usize::from(n),
-    };
-    let setup_bytes = (setup_sects + 1) * 512;
-    if kernel.len() <= setup_bytes {
-        return Err(VmmError::BadKernel("truncated bzImage: no protected-mode payload"));
-    }
-    let payload = &kernel[setup_bytes..];
-    let load_gpa = align_up(le64(kernel, bp::PREF_ADDRESS).max(KERNEL_DEFAULT_LOAD), MB2).ok_or(VmmError::BadKernel("pref_address wraps"))?;
-    // The decompressor works in place and needs `init_size` bytes from the load address.
-    let need = (payload.len() as u64).max(u64::from(le32(kernel, bp::INIT_SIZE)));
-    let end_gpa = load_gpa.checked_add(need).filter(|&end| end <= layout.low_end).ok_or(VmmError::Layout("kernel does not fit in low RAM"))?;
-    mem.write_bytes(load_gpa, payload)?;
-    // The setup header, as the kernel wrote it (its length is in the jump at 0x200).
-    let header_end = (bp::HEADER + usize::from(kernel[bp::JUMP + 1])).min(bp::SETUP_HEADER_MAX_END);
-    mem.write_bytes(ZERO_PAGE_GPA + bp::SETUP_SECTS as u64, &kernel[bp::SETUP_SECTS..header_end])?;
-    let initrd_top = u64::from(le32(kernel, bp::INITRD_ADDR_MAX)) + 1;
-    Ok(KernelPlacement { entry: load_gpa + 0x200, load_gpa, end_gpa, initrd_top })
+    let header = BzImage::parse(kernel, kernel.len() as u64).map_err(VmmError::BadKernel)?;
+    let placed = header.place(layout.low_end, cmdline_len).map_err(VmmError::Layout)?;
+    mem.write_bytes(placed.load_gpa, &kernel[header.setup_bytes..])?;
+    mem.write_bytes(ZERO_PAGE_GPA + bp::SETUP_SECTS as u64, &kernel[bp::SETUP_SECTS..header.header_end])?;
+    Ok(placed)
 }
 
 fn load_vmlinux(mem: &mut GuestMemory, image: &[u8], layout: &RamLayout) -> Result<KernelPlacement, VmmError> {
@@ -329,12 +271,21 @@ pub fn e820_map(layout: &RamLayout) -> Vec<(u64, u64, u32)> {
     map
 }
 
-fn write_acpi(mem: &mut GuestMemory, vcpus: u32) -> Result<(), VmmError> {
+fn write_acpi(mem: &mut GuestMemory, vcpus: u32, bar: Option<std::ops::Range<u64>>) -> Result<(), VmmError> {
+    // The guest may first see the endpoint on a PCI rescan after clone.
+    // Advertise the bridge and its windows before Linux enumerates bus 0.
+    let dsdt = acpi::Machine {
+        platform: acpi::Platform::X86 { vcpus, rtc: false },
+        ecam: ECAM_BASE, pci_memory: vec![crate::pci::PCI_WINDOW], tpm: None, hpet: None,
+    }.dsdt(bar);
+    if dsdt.len() as u64 > HIMEM_START - ACPI_DSDT_GPA {
+        return Err(VmmError::Layout("Linux DSDT overlaps guest RAM"));
+    }
     mem.write_bytes(ACPI_RSDP_GPA, &acpi::rsdp(ACPI_XSDT_GPA))?;
     mem.write_bytes(ACPI_XSDT_GPA, &acpi::xsdt(&[ACPI_MADT_GPA, ACPI_FADT_GPA, ACPI_MCFG_GPA]))?;
     mem.write_bytes(ACPI_MADT_GPA, &acpi::madt_x86(vcpus))?;
     mem.write_bytes(ACPI_FADT_GPA, &acpi::fadt_x86(ACPI_DSDT_GPA))?;
-    mem.write_bytes(ACPI_DSDT_GPA, &acpi::empty_dsdt())?;
+    mem.write_bytes(ACPI_DSDT_GPA, &dsdt)?;
     mem.write_bytes(ACPI_MCFG_GPA, &acpi::mcfg(ECAM_BASE))?;
     Ok(())
 }
@@ -398,9 +349,9 @@ pub(crate) mod tests {
         k[bp::JUMP + 1] = 0x66; // header ends at 0x268
         k[bp::HEADER..bp::HEADER + 4].copy_from_slice(b"HdrS");
         k[bp::VERSION..bp::VERSION + 2].copy_from_slice(&0x020Fu16.to_le_bytes());
-        k[bp::LOADFLAGS as usize] = LOADED_HIGH;
+        k[bp::LOADFLAGS] = bp::LOADED_HIGH;
         k[bp::INITRD_ADDR_MAX..bp::INITRD_ADDR_MAX + 4].copy_from_slice(&0x7FFF_FFFFu32.to_le_bytes());
-        k[bp::XLOADFLAGS..bp::XLOADFLAGS + 2].copy_from_slice(&XLF_KERNEL_64.to_le_bytes());
+        k[bp::XLOADFLAGS..bp::XLOADFLAGS + 2].copy_from_slice(&bp::XLF_KERNEL_64.to_le_bytes());
         k[bp::CMDLINE_SIZE..bp::CMDLINE_SIZE + 4].copy_from_slice(&2048u32.to_le_bytes());
         k[bp::PREF_ADDRESS..bp::PREF_ADDRESS + 8].copy_from_slice(&0x100_0000u64.to_le_bytes());
         k[bp::INIT_SIZE..bp::INIT_SIZE + 4].copy_from_slice(&0x40_0000u32.to_le_bytes());
@@ -449,7 +400,7 @@ pub(crate) mod tests {
         assert_eq!(mem.read_u16(zp + bp::BOOT_FLAG as u64).unwrap(), 0xAA55, "setup header copied");
         assert_eq!(mem.read_u16(zp + bp::VERSION as u64).unwrap(), 0x020F);
         assert_eq!(mem.read_u8(zp + bp::TYPE_OF_LOADER).unwrap(), 0xFF);
-        assert_eq!(mem.read_u8(zp + bp::LOADFLAGS).unwrap() & 0x81, 0x81, "LOADED_HIGH | CAN_USE_HEAP");
+        assert_eq!(mem.read_u8(zp + bp::LOADFLAGS as u64).unwrap() & 0x81, 0x81, "LOADED_HIGH | CAN_USE_HEAP");
         assert_eq!(mem.read_u32(zp + bp::CMD_LINE_PTR).unwrap(), CMDLINE_GPA as u32);
         assert_eq!(mem.read_u64(zp + bp::ACPI_RSDP_ADDR).unwrap(), ACPI_RSDP_GPA);
         let (start, end) = loaded.initrd_range.unwrap();
@@ -505,10 +456,25 @@ pub(crate) mod tests {
         assert_eq!(le32(&fadt, 76), 0x608, "PM_TMR_BLK");
         assert_eq!(&table(&mem, le64(&fadt, 140)).1, b"DSDT", "X_DSDT");
 
+        // A non-aligned preference rounds to 18 MiB. The decompressor occupies
+        // another 4 MiB and the inclusive initrd limit leaves exactly one page.
+        let mut bounded = kernel.clone();
+        bounded[bp::SETUP_SECTS] = 0;
+        bounded[bp::PREF_ADDRESS..bp::PREF_ADDRESS + 8].copy_from_slice(&0x100_0001u64.to_le_bytes());
+        bounded[bp::INITRD_ADDR_MAX..bp::INITRD_ADDR_MAX + 4].copy_from_slice(&0x160_0FFFu32.to_le_bytes());
+        let placed = load_linux(&mut mem, &spec(&bounded, Some(&initrd[..4096]))).unwrap();
+        assert_eq!(placed.initial_regs.rip, 0x120_0200);
+        assert_eq!(mem.read_u8(placed.initial_regs.rip).unwrap(), kernel[2560 + 0x200]);
+        assert_eq!(placed.initrd_range, Some((0x160_0000, 0x160_1000)));
+        assert!(matches!(load_linux(&mut mem, &spec(&bounded, Some(&initrd[..4097]))), Err(VmmError::Layout(_))));
+        bounded[bp::INIT_SIZE..bp::INIT_SIZE + 4].copy_from_slice(&(RAM as u32).to_le_bytes());
+        assert!(matches!(load_linux(&mut mem, &spec(&bounded, None)), Err(VmmError::Layout(_))), "actual guest RAM");
+
         // Rejections leave nothing half-booted behind them as an Ok.
         let mut bad = kernel.clone();
         assert!(matches!(load_linux(&mut mem, &spec(&bad[..0x200], None)), Err(VmmError::BadKernel(_))), "truncated header");
         assert!(matches!(load_linux(&mut mem, &spec(&bad[..2560], None)), Err(VmmError::BadKernel(_))), "no payload");
+        assert!(matches!(load_linux(&mut mem, &spec(&bad[..2560 + 0x200], None)), Err(VmmError::BadKernel(_))), "entry past payload");
         bad[bp::HEADER] = b'X';
         assert!(matches!(load_linux(&mut mem, &spec(&bad, None)), Err(VmmError::BadKernel(_))), "bad HdrS");
         let mut old = kernel.clone();

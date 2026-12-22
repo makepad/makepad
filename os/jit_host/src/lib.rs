@@ -4,6 +4,8 @@
 //! with `default-features = false, features = ["gpu-mali"]` (omitting `relax-compiler` and x86 NVIDIA crates) and invoke
 //! [`boot_static_app`] from `_start(pal)`.
 
+extern crate alloc;
+
 // The resident image is a standalone workspace. Share the router and ring sources with
 // gpu_exec without pulling the VM command decoder into the image.
 #[path = "../../gpu_exec/src/topology.rs"]
@@ -20,6 +22,8 @@ pub mod gpu_exec {
 pub mod hal_amd;
 #[cfg(all(feature = "gpu-pci", target_arch = "x86_64"))]
 pub mod hal_intel;
+#[cfg(all(feature = "gpu-pci", target_arch = "x86_64"))]
+mod hal_pci_window;
 #[cfg(all(feature = "gpu-pci", target_arch = "x86_64"))]
 pub mod gpu_registry;
 #[cfg(all(feature = "gpu-pci", target_arch = "x86_64"))]
@@ -41,6 +45,12 @@ pub mod apple_bridge;
 pub use makepad_os_hal_agx as hal_agx;
 #[cfg(feature = "gpu-mali")]
 pub mod hal_mali;
+#[cfg(all(feature = "relax", feature = "gpu-mali"))]
+pub mod mali_video_bridge;
+#[cfg(feature = "gpu-mali")]
+pub mod wm_scanout;
+/// Which domain is the WM: the boot app or a domain launched beside it.
+pub mod wm_authority;
 #[cfg(all(feature = "relax", feature = "vm-host"))]
 pub mod apple_avd_bridge;
 #[cfg(all(feature = "relax", feature = "vm-host"))]
@@ -55,6 +65,18 @@ pub mod hwenc_bridge;
 pub mod hwenc_desklink;
 #[cfg(feature = "relax")]
 pub mod jit_cache;
+#[cfg(feature = "vm-host")]
+pub mod pal_hypervisor;
+#[cfg(all(not(test), feature = "relax", feature = "vm-host", any(
+    all(target_arch = "aarch64", feature = "gpu-apple-agx"),
+    all(target_arch = "x86_64", feature = "gpu-pci"),
+)))]
+mod makepados_vm;
+#[cfg(all(not(test), feature = "relax", feature = "gpu-pci", target_arch = "x86_64"))]
+pub use makepados_vm::register_nv;
+#[cfg(feature = "relax")]
+#[path = "app_boot/board_gpu/desktop.rs"]
+pub mod desktop;
 #[cfg(feature = "relax")]
 pub mod devhub_node;
 #[cfg(feature = "relax")]

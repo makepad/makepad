@@ -108,6 +108,10 @@ script_mod! {
                     usb_kind_pi5 := Tab{text: "Raspberry Pi 5 SD"}
                 }
             }
+            usb_rigol_row := Row{
+                PiKey{text: ""}
+                Muted{width: Fill draw_text.wrap: Words text: "For a scope without a network; the Rigol DHO tab installs over Ethernet."}
+            }
             pi_fields := View{
                 visible: false width: Fill height: Fit flow: Down spacing: 8
                 Row{
@@ -245,7 +249,7 @@ script_mod! {
                 x86_dual_install := MintButton{text: "Install MakepadOS"}
             }
             rigol_actions := Row{
-                Spacer{}
+                Muted{width: Fill draw_text.wrap: Words text: "Installs everything over Ethernet: no USB stick needed."}
                 rigol_install := MintButton{text: "Install MakepadOS"}
             }
             dev_progress_row := View{

@@ -12,7 +12,6 @@
 use crate as shim;
 #[cfg(not(test))]
 use makepad_os_std_shim as shim;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::collections::{BTreeMap, BTreeSet};
 use std::mem::MaybeUninit;
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
@@ -25,6 +24,17 @@ use crate::{gpu_pm::{Demand, GpuRuntimePm, Phase, PowerRef}, topology::GpuId};
 pub mod topology;
 #[cfg(test)]
 use topology::GpuId;
+
+// On PCI boards an image binding can outlive its source session, and
+// an in-flight provider can outlive its registration in the table.
+#[cfg(all(not(test), feature = "gpu-pci", target_arch = "x86_64"))]
+use crate::gpu_registry::{HostGpu, GPU_REGISTRY};
+
+#[cfg(all(not(test), feature = "gpu-pci", target_arch = "x86_64"))]
+fn retain_adapter(gpu: GpuId) -> Result<HostGpu, i32> {
+    let adapter = GPU_REGISTRY.get().and_then(|r| r.get(gpu)).ok_or(-ENODEV)?;
+    adapter.try_host().map_err(|_| -EAGAIN)
+}
 
 pub const KIND_NVIDIA_NVENC: u32 = 2;
 pub const KIND_RK3399_VEPU: u32 = 5;
@@ -173,6 +183,8 @@ struct Encoder {
     power: Option<Arc<GpuRuntimePm>>,
     #[cfg(not(test))]
     waking: Option<(Option<(u64, u64)>, PowerRef)>,
+    #[cfg(all(not(test), feature = "gpu-pci", target_arch = "x86_64"))]
+    _host: Option<HostGpu>,
 }
 
 impl Encoder {
@@ -183,6 +195,8 @@ impl Encoder {
             power: None,
             #[cfg(not(test))]
             waking: None,
+            #[cfg(all(not(test), feature = "gpu-pci", target_arch = "x86_64"))]
+            _host: None,
         }
     }
 
@@ -249,6 +263,8 @@ struct Binding {
     peer: Option<(GpuId, Transfer)>,
     retiring: bool,
     active: Arc<()>,
+    #[cfg(all(not(test), feature = "gpu-pci", target_arch = "x86_64"))]
+    _adapters: [Option<HostGpu>; 2],
 }
 
 #[derive(Clone)]
@@ -386,10 +402,14 @@ impl HwEncRegistry {
     {
         if owner == 0 { return Err(-EPERM) }
         if self.surfaces.contains_key(&(owner, handle)) { return Err(-EAGAIN) }
+        #[cfg(all(not(test), feature = "gpu-pci", target_arch = "x86_64"))]
+        let producer = retain_adapter(source)?;
         let peer = make_peer();
         if peer.as_ref().is_some_and(|(gpu, _)| *gpu == source) { return Err(-EINVAL) }
         self.surfaces.insert((owner, handle), Binding {
             source, slots, retiring: false, active: Arc::new(()),
+            #[cfg(all(not(test), feature = "gpu-pci", target_arch = "x86_64"))]
+            _adapters: [Some(producer), peer.as_ref().map(|(gpu, _)| retain_adapter(*gpu)).transpose()?],
             peer: peer.map(|(gpu, transfer)| (gpu, Arc::new(Mutex::new(transfer)))),
         });
         Ok(())
@@ -446,7 +466,6 @@ static REGISTRY: Mutex<HwEncRegistry> = Mutex::new(HwEncRegistry {
     providers: BTreeMap::new(), scanout: None, surfaces: BTreeMap::new(),
     pending: BTreeMap::new(), last_ticket: 0,
 });
-static PRIVILEGED_ROOT_ALLOWED: AtomicBool = AtomicBool::new(false);
 
 fn registry() -> MutexGuard<'static, HwEncRegistry> {
     REGISTRY.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -480,8 +499,14 @@ fn surface_idle(owner: u64) {
     }
 }
 
+/// The boot app is the desktop (`wm_authority::BOOT`): its root threads encode as
+/// `wm_authority::ROOT_OWNER`.
 pub fn allow_privileged_root(allowed: bool) {
-    PRIVILEGED_ROOT_ALLOWED.store(allowed, Ordering::Release);
+    if allowed {
+        crate::wm_authority::register(crate::wm_authority::BOOT);
+    } else {
+        crate::wm_authority::retire(crate::wm_authority::BOOT);
+    }
 }
 
 /// Route the existing direct-scanout ABI to the GPU that owns the desktop.
@@ -494,13 +519,23 @@ pub fn register_provider(provider: Box<dyn HwEncProvider>) {
 }
 
 pub fn register_provider_at(gpu: GpuId, provider: Box<dyn HwEncProvider>) {
-    let entry = Entry::new(Encoder::new(provider));
+    let encoder = Encoder::new(provider);
+    #[cfg(all(not(test), feature = "gpu-pci", target_arch = "x86_64"))]
+    let encoder = match retain_adapter(gpu) {
+        Ok(host) => Encoder { _host: Some(host), ..encoder },
+        Err(_) => return,
+    };
+    let entry = Entry::new(encoder);
     let old = registry().providers.insert(gpu, entry);
     drop(old);
 }
 
 #[cfg(not(test))]
 pub fn register_powered_provider(gpu: GpuId, provider: Box<dyn HwEncProvider>, power: Arc<GpuRuntimePm>) {
+    // Power-aware providers take a demand reference for every operation.
+    // Hold the adapter just for the initial capability query here.
+    #[cfg(all(feature = "gpu-pci", target_arch = "x86_64"))]
+    let Ok(_host) = retain_adapter(gpu) else { return };
     let mut encoder = Encoder::new(provider);
     encoder.power = Some(power);
     let entry = Entry::new(encoder);
@@ -686,7 +721,7 @@ mod abi {
 
     fn caller() -> Result<u64, i32> {
         match domain::relax_domain_base() {
-            0 if PRIVILEGED_ROOT_ALLOWED.load(Ordering::Acquire) => Ok(1),
+            0 if crate::wm_authority::is_boot() => Ok(crate::wm_authority::ROOT_OWNER),
             0 => Err(-EPERM),
             owner => Ok(owner),
         }
@@ -855,7 +890,7 @@ pub fn register_symbols() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU64, AtomicUsize};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
     static TEST_REGISTRY: Mutex<()> = Mutex::new(());
 

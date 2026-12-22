@@ -10,6 +10,7 @@ use super::apple_bringup::Bringup;
 use super::apple_display::{DisplayBringup, HdmiBufferLimits, HdmiModeResult, HdmiSwapchainBuffer, BOOT_SWAPCHAIN_BUFFERS};
 use super::apple_gpu::{map_ram, Carveouts, SURFACE1_VA, SURFACE_VA};
 use super::apple_hw::{self, Regs, SmcTelemetry};
+use super::apple_pcie_hw::Ethernet;
 use super::apple_trace::{self, Event};
 use super::apple_usb_console::{KexecRx, UsbConsole};
 use super::apple_wdt;
@@ -19,6 +20,7 @@ use super::super::{
 };
 use super::super::apple_aic::media::{self, Engine};
 use alloc::borrow::Cow;
+use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 use apple_agx::regs::{
@@ -200,10 +202,82 @@ pub(in crate::arch::arm64) fn svc_sleep_word() -> &'static AtomicU32 {
     &SVC_SLEEP_WORD
 }
 
-/// Wakes the core-0 `apple-svc` polling thread immediately (e.g. when `net_tx_frame` queues TX).
+/// Wakes the core-0 `apple-svc` polling thread immediately.
 pub(in crate::arch::arm64) fn wake_svc() {
     SVC_SLEEP_WORD.fetch_add(1, Ordering::Release);
     sched_arm64::futex_wake(SVC_SLEEP_WORD.as_ptr(), 1);
+}
+
+// Exclusive handoff only at startup, DART failure and shutdown. Packet processing
+// never takes this lock and never borrows the service thread's PCIe controller.
+static ETH_BUNDLE: IrqSpinLock<Option<Box<Ethernet>>, Arm64> = IrqSpinLock::new(None);
+static ETH_SLEEP_WORD: AtomicU32 = AtomicU32::new(0);
+const ETH_STOPPED: u32 = 0;
+const ETH_RUNNING: u32 = 1;
+const ETH_STOPPING: u32 = 2;
+static ETH_STATE: AtomicU32 = AtomicU32::new(ETH_STOPPED);
+
+pub(in crate::arch::arm64) fn wake_eth() {
+    if ETH_STATE.load(Ordering::Acquire) == ETH_STOPPED {
+        wake_svc();
+        return;
+    }
+    // Only the first frame in a pending burst needs the scheduler lock.
+    if ETH_SLEEP_WORD.swap(1, Ordering::Release) == 0 {
+        sched_arm64::futex_wake(ETH_SLEEP_WORD.as_ptr(), 1);
+    }
+}
+
+pub(super) fn start_eth(slot: &mut Option<Box<Ethernet>>) {
+    let Some(net) = slot.take() else { return };
+    *ETH_BUNDLE.lock() = Some(net);
+    ETH_STATE.store(ETH_RUNNING, Ordering::Release);
+    // Unpinned: every wake takes the least busy OS core (core 0, the service thread's, last),
+    // so a busy core never holds the packet path back.
+    if sched_arm64::spawn_kernel_thread(apple_eth_entry, core::ptr::null_mut(), None).is_none() {
+        ETH_STATE.store(ETH_STOPPED, Ordering::Release);
+        *slot = ETH_BUNDLE.lock().take();
+        jlog!("[eth] cannot spawn apple-eth, continuing on apple-svc");
+    }
+}
+
+pub(super) fn returned_eth() -> Option<Box<Ethernet>> {
+    if ETH_STATE.load(Ordering::Acquire) != ETH_STOPPED { return None; }
+    ETH_BUNDLE.lock().take()
+}
+
+extern "C" fn apple_eth_entry(_arg: *mut u8) {
+    let name = b"apple-eth";
+    sched_arm64::thread_set_name(name.as_ptr(), name.len());
+    sched_arm64::thread_set_sched(makepad_os_core::abi::SCHED_CLASS_UI, makepad_os_core::abi::CORE_PREF_ANY);
+    let mut net = ETH_BUNDLE.lock().take().expect("Ethernet worker owns the NICs");
+    let mut last_sec = timer::monotonic_ns() / 1_000_000_000;
+    loop {
+        // Consume pending wakes before checking stop and draining TX. The futex
+        // compares against zero again under the scheduler lock before sleeping.
+        ETH_SLEEP_WORD.swap(0, Ordering::Acquire);
+        if ETH_STATE.load(Ordering::Acquire) != ETH_RUNNING { break; }
+        let sec = timer::monotonic_ns() / 1_000_000_000;
+        let more = net.poll(sec != last_sec, &mut apple_hw::LogWriter);
+        last_sec = sec;
+        if net.needs_service() { break; }
+        if !more {
+            sched_arm64::futex_wait(ETH_SLEEP_WORD.as_ptr(), 0, 200_000);
+        }
+    }
+    *ETH_BUNDLE.lock() = Some(net);
+    ETH_STATE.store(ETH_STOPPED, Ordering::Release);
+    sched_arm64::futex_wake(ETH_STATE.as_ptr(), 1);
+    wake_svc();
+}
+
+fn stop_eth() {
+    if ETH_STATE.compare_exchange(ETH_RUNNING, ETH_STOPPING, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+        wake_eth();
+        while ETH_STATE.load(Ordering::Acquire) == ETH_STOPPING {
+            sched_arm64::futex_wait(ETH_STATE.as_ptr(), ETH_STOPPING, -1);
+        }
+    }
 }
 
 pub(super) fn flush_fatal_log(cursor: Option<usize>) {
@@ -710,25 +784,42 @@ fn flash_store(mut blob: KexecRx, bringup: &mut Bringup, log: &mut dyn Write) ->
     status == OtaStatus::Ok
 }
 
+/// The board's Ethernet OTA key: `/etc/ota.key`, else `/secrets/ota.key`, as 64 hex digits.
+fn stored_ota_key() -> Option<([u8; 32], &'static [u8])> {
+    let mut buf = [0u8; 96];
+    OTA_KEY_STORE_KEYS.iter().find_map(|&path| {
+        let n = boot_store::with_store(|s| s.get_kv(path, &mut buf)).ok()?;
+        let text = core::str::from_utf8(&buf[..n.min(buf.len())]).ok()?;
+        makepad_os_core::arm64::parse_ota_key(text.trim()).map(|key| (key, path))
+    })
+}
+
 /// Writes the one key of a USB-C `StorePut` into the mounted store. Only `/firmware/` keys
-/// (the Broadcom images the BT driver loads at boot) and a Bluetooth pairing database or
+/// (the Broadcom images the BT driver loads at boot), a Bluetooth pairing database or
 /// controller address the pairing codec accepts (keys exported from macOS, restored without
-/// re-pairing; the driver loads them at the next boot) are taken, so a running system's
-/// pool, JIT and slot keys never change under it. The detail is the value length, or the
-/// refusing HalError counted from 1.
+/// re-pairing; the driver loads them at the next boot) and a first `/etc/ota.key` of 64 hex
+/// digits (the TCP OTA service reads it for its next session) are taken, so a running system's
+/// pool, JIT, slot keys and an OTA key it already holds never change under it. The detail is the
+/// value length, or the refusing HalError counted from 1.
 pub(super) fn store_put(mut blob: KexecRx, log: &mut dyn Write) -> (OtaStatus, u32) {
     let Some((key, data)) = makepad_os_core::ota::split_store_put(blob.bytes()) else { return (OtaStatus::BadPayload, 0) };
+    let refused = |log: &mut dyn Write, why: &str| {
+        let _ = writeln!(log, "[usb] store put refused: {key}: {why}");
+        (OtaStatus::BadPayload, 0)
+    };
     match wireless::bt::pairing::check_restored_key(key.as_bytes(), data) {
         Some(Ok(())) => {}
-        Some(Err(why)) => {
-            let _ = writeln!(log, "[usb] store put refused: {key}: {why}");
-            return (OtaStatus::BadPayload, 0);
-        }
+        Some(Err(why)) => return refused(log, why),
         None if key.starts_with("/firmware/") => {}
-        None => {
-            let _ = writeln!(log, "[usb] store put refused: {key} is not a /firmware/ or Bluetooth key");
-            return (OtaStatus::BadPayload, 0);
+        None if key.as_bytes() == OTA_KEY_STORE_KEYS[0] => {
+            let Some(new) = core::str::from_utf8(data).ok().and_then(|t| makepad_os_core::arm64::parse_ota_key(t.trim())) else {
+                return refused(log, "an OTA key is 64 hex digits");
+            };
+            if stored_ota_key().is_some_and(|(held, _)| held != new) {
+                return refused(log, "the board already holds another OTA key");
+            }
         }
+        None => return refused(log, "not a /firmware/, Bluetooth or /etc/ota.key key"),
     }
     match boot_store::with_store(|s| { s.put_kv(key.as_bytes(), data)?; s.flush() }) {
         Ok(()) => {
@@ -924,7 +1015,7 @@ extern "C" fn load_jit(_arg: *mut u8) {
         };
         jlog!("[self-update] PAL status unavailable (EPERM, errno {}): no update authority, journal {journal}", update::SU_EPERM);
     }
-    match jit_image_load::start_jit_host_from_store(b"/sys/makepad-jit.elf", jit_image_load::Splash::Off) {
+    match jit_image_load::start_jit_host_from_store(b"/sys/makepad-jit.elf", jit_image_load::Splash::Boot) {
         Ok(tid) => {
             apple_wdt::ui_progress();
             jlog!("[apple-jit] makepad-jit launched (tid={tid})");
@@ -942,7 +1033,7 @@ extern "C" fn apple_svc_entry(_arg: *mut u8) {
 }
 
 extern "C" fn service(_arg: *mut u8) {
-    // Keep USB-C console, Ethernet, Bluetooth/xHCI HID, the DCP, and the rolling hardware
+    // Keep USB-C console, Bluetooth/xHCI HID, the DCP, and the rolling hardware
     // watchdog ahead of CPU-bound Relax JIT workers on core 0.
     sched_arm64::thread_set_sched(
         makepad_os_core::abi::SCHED_CLASS_UI,
@@ -960,6 +1051,8 @@ extern "C" fn service(_arg: *mut u8) {
     if !joined { super::apple_smp::report_secondary_faults(&mut apple_hw::LogWriter); }
     let retry = super::apple_smp::record_startup(joined, &mut apple_hw::LogWriter);
     if joined {
+        // The first scheduled pass hands the NICs to apple-eth before any PAL traffic.
+        bundle.bringup.poll_net(&mut apple_hw::LogWriter);
         jlog!("[apple-jit] starting /sys/makepad-jit.elf ...");
         if sched_arm64::spawn_kernel_thread(jit_loader_entry, core::ptr::null_mut(), None).is_none() {
             jlog!("[apple-jit] FAILED to spawn jit-loader thread");
@@ -1033,14 +1126,16 @@ extern "C" fn service(_arg: *mut u8) {
                 timer::delay_us(200);
             }
             let _ = apple_wdt::arm_recovery(5);
+            // Recover exclusive ownership before parking CPUs and tearing down DMA.
+            stop_eth();
             // Close admission while slow frames can still complete on other CPUs.
             super::apple_video::drain_resident_calls();
             super::apple_avd_hw::drain_resident_calls();
             // The pinned service thread must be the last thread executing on CPU 0.
             let _ = Arm64::disable_irqs();
             bundle.bringup.park_cpus(false, None);
-            if boot_store::STORE.try_lock().is_none() {
-                jlog!("[apple-jit] store still held after stop; resetting without DMA teardown");
+            if !boot_store::store_idle() {
+                jlog!("[apple-jit] store still in use after stop; resetting without DMA teardown");
                 apple_wdt::reboot_now(1);
             }
             bundle.bringup.quiesce_io();
@@ -1147,8 +1242,7 @@ extern "C" fn service(_arg: *mut u8) {
         }
 
         apple_trace::stage(Event::Devices, &mut stage);
-        // Sleep up to 1 ms (wakes immediately on outbound Ethernet TX, a DCP mailbox interrupt,
-        // a presented frame, a mode request or reboot).
+        // DCP mailbox interrupts, presented frames, mode requests and reboot wake us earlier.
         sched_arm64::futex_wait(SVC_SLEEP_WORD.as_ptr(), sleep_seq, 1_000_000);
         apple_trace::stage(Event::Sleep, &mut stage);
     }
@@ -1378,18 +1472,10 @@ pub(super) fn launch_from_mounted_store(
     with_console(|slot| *slot = usb);
 
     // Load optional standalone OTA authentication key from `/etc/ota.key` (or `/secrets/ota.key`).
-    let mut ota_key_buf = [0u8; 96];
-    for &key_path in OTA_KEY_STORE_KEYS {
-        if let Ok(n) = boot_store::with_store(|s| s.get_kv(key_path, &mut ota_key_buf)) {
-            if let Ok(text) = core::str::from_utf8(&ota_key_buf[..n.min(ota_key_buf.len())]) {
-                if let Some(key) = makepad_os_core::arm64::parse_ota_key(text.trim()) {
-                    bringup.set_net_ota_key(key);
-                    let path_str = core::str::from_utf8(key_path).unwrap_or("/etc/ota.key");
-                    jlog!("[apple-jit] loaded Ethernet OTA authentication key from {path_str}");
-                    break;
-                }
-            }
-        }
+    if let Some((key, key_path)) = stored_ota_key() {
+        bringup.set_net_ota_key(key);
+        let path_str = core::str::from_utf8(key_path).unwrap_or("/etc/ota.key");
+        jlog!("[apple-jit] loaded Ethernet OTA authentication key from {path_str}");
     }
 
     // Open the resident zero-copy `SCALER0 + AVE` encoder for DeskLink (uses TTBR1 only).

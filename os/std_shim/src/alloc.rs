@@ -4,12 +4,17 @@
 //!
 //! Small blocks come in size classes (sixteen bytes apart up to 128, then four per doubling
 //! up to 128 KiB), cut from 32 MiB chunks of anonymous memory that get frames as they are
-//! touched; a freed block goes on its class's list. A larger block is a mapping of its own.
+//! touched; a freed block goes on its class's list. `malloc_trim` unmaps chunks whose blocks
+//! are all on those lists, except the current one, and decommits every other page that free
+//! blocks cover whole. The blocks on such a page leave the list as a `Span`: a later refill
+//! cuts them again before it takes new room from the chunk.
+//! A larger block is a mapping of its own.
 //! Requests up to 4 MiB have classes too (256 KiB doubling to 4 MiB, plus a page for the
 //! header). Reuse keeps the mapping and any resident frames. The lists hold up to
 //! `large_cache_cap` bytes; past that, and above 4 MiB, a freed block is unmapped, and
 //! `malloc_trim` unmaps what the lists hold. Eight bytes before each block say which of the
-//! two it is: `class` in the low byte, or `LARGE` with the mapping's length above it, or
+//! two it is: `class` in the low byte with the offset into its chunk above it, or
+//! `LARGE` with the mapping's length above it, or
 //! `SHIFTED` with the distance back to the block an over-aligned pointer was cut from.
 //!
 //! Each thread keeps a magazine of free blocks for each of the `TLS_CACHE_CLASSES` smallest
@@ -41,7 +46,7 @@ use core::ffi::c_char;
 use core::ffi::{c_int, c_void};
 use core::ops::Range;
 use core::ptr::{addr_of_mut, null_mut};
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use makepad_os_core::abi::{PAL_MAP_DECOMMIT, PAL_MAP_FIXED, PAL_MAP_FIXED_NOREPLACE};
 use makepad_os_core::abi::{PAL_PROT_EXEC, PAL_PROT_READ, PAL_PROT_WRITE};
 
@@ -124,10 +129,59 @@ fn class_size(class: usize) -> usize {
     (1 << p) + quarter * (1 << (p - 2))
 }
 
-/// A class's free blocks, linked through their first word.
+/// Freed large blocks, linked through their first word.
 struct FreeList(*mut u8);
 
 unsafe impl Send for FreeList {}
+
+/// A small class's free blocks: `count` of them linked through their first word from `head`,
+/// and `released_count` more in the spans from `released`.
+struct ClassList {
+    head: *mut u8,
+    count: usize,
+    released: *mut Span,
+    released_count: usize,
+}
+
+unsafe impl Send for ClassList {}
+
+impl ClassList {
+    const fn new() -> Self {
+        Self { head: null_mut(), count: 0, released: null_mut(), released_count: 0 }
+    }
+
+    /// Cuts up to `want` blocks off the front of the first span, as `cut` does off a chunk.
+    ///
+    /// # Safety
+    /// The list is locked and holds blocks of `size` bytes.
+    unsafe fn cut_released(&mut self, size: usize, want: usize) -> Option<Cut> {
+        let span = self.released;
+        if span.is_null() {
+            return None;
+        }
+        let (chunk, first, have) = ((*span).chunk, (*span).first as usize, (*span).count.load(Ordering::Relaxed) as usize);
+        let count = want.min(have);
+        self.released_count -= count;
+        if count == have {
+            self.released = (*span).next;
+        } else {
+            (*span).first = (first + count * size) as u32;
+        }
+        // Zero gives the slot back: nothing of the span is read after it.
+        (*span).count.store((have - count) as u32, Ordering::Release);
+        let page = page_size();
+        let start = first - HEADER;
+        for i in start / page..=(start + count * size - 1) / page {
+            if (*mark(chunk, i)).released.swap(false, Ordering::Relaxed) {
+                RELEASED_BYTES.fetch_sub(page, Ordering::Relaxed);
+            }
+        }
+        Some((chunk as usize + first, count, chunk as usize))
+    }
+}
+
+/// A run cut for one class: its first block, how many, and its chunk's base.
+type Cut = (usize, usize, usize);
 
 /// The chunk small blocks are being cut from.
 struct Chunk {
@@ -135,10 +189,74 @@ struct Chunk {
     end: usize,
 }
 
-static FREE: [Lock<FreeList>; CLASSES] = [const { Lock::new(FreeList(core::ptr::null_mut())) }; CLASSES];
+/// At the start of each chunk, before its page marks and its span slots. Only the trimmer
+/// touches the lists and byte tally. The carver publishes the final byte count once, on
+/// moving to another chunk.
+struct ChunkHeader {
+    sealed_bytes: AtomicUsize,
+    free_bytes: usize,
+    blocks: *mut u8,
+    spans: *mut Span,
+    next: *mut ChunkHeader,
+}
+
+/// What a trim knows of one page of a chunk. `released` outlives it: set by the trimmer once
+/// the page is decommitted, cleared by whoever cuts blocks from it again.
+struct PageMark {
+    /// Bytes of detached free blocks on the page.
+    free: u32,
+    /// The lowest block from a class's list that reaches into the page, 0 for none.
+    first: u32,
+    released: AtomicBool,
+}
+
+/// A run of one class's free blocks that shares pages with none in use: at least one of its
+/// pages was decommitted, so its headers and links are gone. It lies in a slot of its chunk's
+/// table; `count` 0 marks a free slot, which only the trimmer takes.
+struct Span {
+    next: *mut Span,
+    chunk: *mut ChunkHeader,
+    first: u32,
+    count: AtomicU32,
+    class: u32,
+}
+
+/// Marks and slots are indexed by the kernel's page, so a larger page uses the front of each.
+const CHUNK_PAGES: usize = CHUNK / PAGE;
+const MARKS_AT: usize = core::mem::size_of::<ChunkHeader>();
+const SPANS_AT: usize = (MARKS_AT + CHUNK_PAGES * core::mem::size_of::<PageMark>()).next_multiple_of(core::mem::align_of::<Span>());
+const FIRST_BLOCK: usize = (SPANS_AT + CHUNK_PAGES * core::mem::size_of::<Span>() + HEADER).next_multiple_of(GRAIN);
+/// In the header of a block the trimmer detached from a class's list.
+const DETACHED: u64 = 1 << 63;
+/// In the header a span's first block would have, with the span's bytes above it.
+const TAG_SPAN: u64 = 0xFD;
+
+unsafe fn mark(chunk: *mut ChunkHeader, page: usize) -> *mut PageMark {
+    chunk.byte_add(MARKS_AT).cast::<PageMark>().add(page)
+}
+
+static TRIMMING_SMALL: AtomicBool = AtomicBool::new(false);
+
+impl Chunk {
+    fn seal(&self) {
+        if self.end != 0 {
+            let base = self.end - CHUNK;
+            // SAFETY: CHUNKS still owns this chunk. The prefix is page-aligned,
+            // zero-initialized by the mapping and never handed out by cut.
+            unsafe {
+                (*(base as *mut ChunkHeader)).sealed_bytes.store(self.at - base - FIRST_BLOCK, Ordering::Release);
+            }
+        }
+    }
+}
+
+static FREE: [Lock<ClassList>; CLASSES] = [const { Lock::new(ClassList::new()) }; CLASSES];
 static CHUNKS: Lock<Chunk> = Lock::new(Chunk { at: 0, end: 0 });
-/// Bytes of chunks mapped, and bytes of the large blocks in use now (`mallinfo2`).
+/// Bytes of chunks mapped, of the blocks cut from them, of their pages now decommitted, and
+/// of the large blocks in use now (`heap_usage`).
 static CHUNK_BYTES: AtomicUsize = AtomicUsize::new(0);
+static CARVED_BYTES: AtomicUsize = AtomicUsize::new(0);
+static RELEASED_BYTES: AtomicUsize = AtomicUsize::new(0);
 static LARGE_BYTES: AtomicUsize = AtomicUsize::new(0);
 
 /// Payload sizes. The header must not bump power-of-two buffers to the next class.
@@ -185,7 +303,7 @@ static CARVED_PER_CLASS: [AtomicUsize; CLASSES] = [const { AtomicUsize::new(0) }
 static STASH_RETURNED: AtomicUsize = AtomicUsize::new(0);
 
 #[inline]
-fn lock_free(class: usize) -> crate::sync::SignalMutexGuard<'static, FreeList> {
+fn lock_free(class: usize) -> crate::sync::SignalMutexGuard<'static, ClassList> {
     #[cfg(test)]
     GLOBAL_FREE_LOCKS.fetch_add(1, Ordering::Relaxed);
     FREE[class].lock()
@@ -198,9 +316,9 @@ fn map_anon(len: usize) -> usize {
 }
 
 /// Cuts up to `want` blocks of `size` bytes, at least one, off the chunk: the first block's
-/// start and how many, or `(0, 0)`. A new chunk is mapped with no lock held; when another
+/// start, how many and the mapping base. A new chunk is mapped with no lock held; when another
 /// thread put one in meanwhile, that one is cut instead and the new mapping goes back.
-fn carve(size: usize, want: usize) -> (usize, usize) {
+fn carve(size: usize, want: usize) -> Cut {
     {
         let mut chunk = CHUNKS.lock();
         let room = (chunk.end - chunk.at) / size;
@@ -212,15 +330,15 @@ fn carve(size: usize, want: usize) -> (usize, usize) {
     // without frames.
     let base = map_anon(CHUNK);
     if base == 0 {
-        return (0, 0);
+        return (0, 0, 0);
     }
     let (taken, redundant) = {
         let mut chunk = CHUNKS.lock();
         let redundant = (chunk.end - chunk.at) / size > 0;
         if !redundant {
+            chunk.seal();
             CHUNK_BYTES.fetch_add(CHUNK, Ordering::Relaxed);
-            // The first block starts one grain in: its header sits in the 8 bytes before it.
-            chunk.at = base + GRAIN;
+            chunk.at = base + FIRST_BLOCK;
             chunk.end = base + CHUNK;
         }
         let room = (chunk.end - chunk.at) / size;
@@ -233,20 +351,30 @@ fn carve(size: usize, want: usize) -> (usize, usize) {
 }
 
 /// Takes `count` blocks of `size` bytes off the front of `chunk`, which has room for them.
-fn cut(chunk: &mut Chunk, size: usize, count: usize) -> (usize, usize) {
+fn cut(chunk: &mut Chunk, size: usize, count: usize) -> Cut {
     let first = chunk.at;
     chunk.at += size * count;
-    (first, count)
+    (first, count, chunk.end - CHUNK)
 }
 
-/// Cuts a run of `class` blocks of `size` bytes off the chunk and writes their headers: the
-/// first block's start and how many, `(0, 0)` when memory ran out.
-unsafe fn carve_class(class: usize, size: usize) -> (usize, usize) {
-    let (first, count) = carve(size, (REFILL / size).max(1));
-    #[cfg(test)]
-    CARVED_PER_CLASS[class].fetch_add(count, Ordering::Relaxed);
+/// How many blocks of `size` bytes a class cuts at a time.
+fn refill_count(size: usize) -> usize {
+    (REFILL / size).max(1)
+}
+
+/// Writes the headers of a run of `class` blocks of `size` bytes, `released` or else cut off
+/// the chunk: the first block's start and how many, `(0, 0)` when memory ran out.
+unsafe fn carve_class(class: usize, size: usize, released: Option<Cut>) -> (usize, usize) {
+    let (first, count, base) = released.unwrap_or_else(|| {
+        let run = carve(size, refill_count(size));
+        CARVED_BYTES.fetch_add(run.1 * size, Ordering::Relaxed);
+        #[cfg(test)]
+        CARVED_PER_CLASS[class].fetch_add(run.1, Ordering::Relaxed);
+        run
+    });
     for i in 0..count {
-        ((first + i * size - HEADER) as *mut u64).write(class as u64);
+        let block = first + i * size;
+        ((block - HEADER) as *mut u64).write(((block - base) as u64) << 8 | class as u64);
     }
     (first, count)
 }
@@ -262,20 +390,23 @@ unsafe fn link_run(first: usize, size: usize, from: usize, to: usize) -> (*mut u
     ((first + from * size) as *mut u8, tail)
 }
 
-/// Puts the list `head..=tail` on the front of the class's list: one lock, whatever its length.
-unsafe fn push_global_chain(class: usize, head: *mut u8, tail: *mut u8) {
+/// Puts the list `head..=tail` of `count` blocks on the front of the class's list: one lock,
+/// whatever its length.
+unsafe fn push_global_chain(class: usize, head: *mut u8, tail: *mut u8, count: usize) {
     let mut list = lock_free(class);
-    (tail as *mut *mut u8).write(list.0);
-    list.0 = head;
+    (tail as *mut *mut u8).write(list.head);
+    list.head = head;
+    list.count += count;
 }
 
 /// Takes up to `max` (at least one) blocks off the front of the class's list under one lock:
-/// a list of them that ends in null, its tail and its length, 0 when the class's list was empty.
-unsafe fn pop_global_batch(class: usize, max: usize) -> (*mut u8, *mut u8, usize) {
+/// a list of them that ends in null, its tail and its length. When the class's list was empty,
+/// a run cut from its released spans instead, if it has any.
+unsafe fn pop_global_batch(class: usize, size: usize, max: usize) -> Result<(*mut u8, *mut u8, usize), Option<Cut>> {
     let mut list = lock_free(class);
-    let head = list.0;
+    let head = list.head;
     if head.is_null() {
-        return (null_mut(), null_mut(), 0);
+        return Err(list.cut_released(size, refill_count(size)));
     }
     let (mut tail, mut count) = (head, 1);
     while count < max {
@@ -286,10 +417,11 @@ unsafe fn pop_global_batch(class: usize, max: usize) -> (*mut u8, *mut u8, usize
         tail = next;
         count += 1;
     }
-    list.0 = (tail as *mut *mut u8).read();
+    list.head = (tail as *mut *mut u8).read();
+    list.count -= count;
     drop(list);
     (tail as *mut *mut u8).write(null_mut());
-    (head, tail, count)
+    Ok((head, tail, count))
 }
 
 /// Puts the list `head..=tail` of `count` blocks in the calling thread's magazine for `class`;
@@ -314,7 +446,7 @@ unsafe fn stash_or_return_chain(class: usize, head: *mut u8, tail: *mut u8, coun
     }
     pthread::release_signals();
     if !stashed {
-        push_global_chain(class, head, tail);
+        push_global_chain(class, head, tail, count as usize);
     }
 }
 
@@ -349,19 +481,21 @@ unsafe fn alloc_small(class: usize, size: usize) -> *mut u8 {
 }
 
 /// An empty magazine: `TLS_MAG_BATCH` blocks from the class's list under one lock, or else a
-/// run cut from the chunk. The first is the caller's, the magazine takes the others (up to
+/// run cut from a released span or the chunk. The first is the caller's, the magazine takes the others (up to
 /// `TLS_MAG_BATCH - 1` of a run) and the class's list what is left of a run.
 #[cold]
 #[inline(never)]
 unsafe fn alloc_small_tls_refill(class: usize, size: usize) -> *mut u8 {
-    let (head, tail, popped) = pop_global_batch(class, TLS_MAG_BATCH as usize);
-    if popped > 0 {
-        if popped > 1 {
-            stash_or_return_chain(class, (head as *mut *mut u8).read(), tail, (popped - 1) as u16);
+    let released = match pop_global_batch(class, size, TLS_MAG_BATCH as usize) {
+        Ok((head, tail, popped)) => {
+            if popped > 1 {
+                stash_or_return_chain(class, (head as *mut *mut u8).read(), tail, (popped - 1) as u16);
+            }
+            return head;
         }
-        return head;
-    }
-    let (first, count) = carve_class(class, size);
+        Err(released) => released,
+    };
+    let (first, count) = carve_class(class, size, released);
     if count == 0 {
         return null_mut();
     }
@@ -374,29 +508,26 @@ unsafe fn alloc_small_tls_refill(class: usize, size: usize) -> *mut u8 {
     }
     if 1 + keep < count {
         let (head, tail) = link_run(first, size, 1 + keep, count);
-        push_global_chain(class, head, tail);
+        push_global_chain(class, head, tail, count - 1 - keep);
     }
     first as *mut u8
 }
 
-/// One block from the class's list, or a run cut from the chunk whose others go on the list.
+/// One block from the class's list, or a run cut from a released span or the chunk whose
+/// others go on the list.
 unsafe fn alloc_small_global(class: usize, size: usize) -> *mut u8 {
-    {
-        let mut list = lock_free(class);
-        let block = list.0;
-        if !block.is_null() {
-            list.0 = (block as *mut *mut u8).read();
-            return block;
-        }
-    }
-    let (first, count) = carve_class(class, size);
+    let released = match pop_global_batch(class, size, 1) {
+        Ok((block, ..)) => return block,
+        Err(released) => released,
+    };
+    let (first, count) = carve_class(class, size, released);
     if count == 0 {
         return null_mut();
     }
     // The first block is the caller's; the others go on the list.
     if count > 1 {
         let (head, tail) = link_run(first, size, 1, count);
-        push_global_chain(class, head, tail);
+        push_global_chain(class, head, tail, count - 1);
     }
     first as *mut u8
 }
@@ -422,13 +553,13 @@ unsafe fn free_small(class: usize, block: *mut u8) {
         }
         pthread::release_signals();
         if let Some((head, tail)) = spill {
-            push_global_chain(class, head, tail);
+            push_global_chain(class, head, tail, TLS_MAG_BATCH as usize);
         }
         if cached {
             return;
         }
     }
-    push_global_chain(class, block, block);
+    push_global_chain(class, block, block, 1);
 }
 
 /// Takes the newest `TLS_MAG_BATCH` blocks off a full magazine: a list of them that ends in
@@ -454,13 +585,20 @@ unsafe fn splice_batch(bin: *mut TlsClassBin) -> (*mut u8, *mut u8) {
 /// # Safety
 /// `cache` is null or the calling thread's own magazines.
 pub(crate) unsafe fn flush_thread_cache(cache: *mut TlsAllocCache) -> usize {
+    drain_thread_cache(cache, true)
+}
+
+/// A trim drains the calling thread only, leaving its magazines enabled.
+unsafe fn drain_thread_cache(cache: *mut TlsAllocCache, exiting: bool) -> usize {
     if cache.is_null() {
         return 0;
     }
     let mut lists = [(null_mut::<u8>(), 0u16); TLS_CACHE_CLASSES];
     pthread::hold_signals();
-    // Off first: a handler that runs at the release below takes and gives back on the lists.
-    (*cache).enabled = false;
+    // At exit a handler running at release must take and give back on the lists.
+    if exiting {
+        (*cache).enabled = false;
+    }
     for (class, list) in lists.iter_mut().enumerate() {
         let bin = addr_of_mut!((*cache).bins[class]);
         *list = ((*bin).head, (*bin).count);
@@ -483,7 +621,7 @@ pub(crate) unsafe fn flush_thread_cache(cache: *mut TlsAllocCache) -> usize {
             seen += 1;
         }
         debug_assert_eq!(seen, count as usize, "magazine {class}: its count and its list disagree");
-        push_global_chain(class, head, tail);
+        push_global_chain(class, head, tail, seen);
         flushed += seen;
     }
     flushed
@@ -574,6 +712,321 @@ pub(crate) fn trim_large_cache() -> usize {
         }
     }
     freed
+}
+
+/// Counts the bytes `start..start + len` of a chunk as free on every page still resident.
+/// `block` is what a list block marks there as its first. True when the first page counted.
+unsafe fn cover(chunk: *mut ChunkHeader, page: usize, start: usize, len: usize, block: Option<usize>) -> bool {
+    let end = start + len;
+    let mut counted = false;
+    for i in start / page..=(end - 1) / page {
+        let mark = mark(chunk, i);
+        if (*mark).released.load(Ordering::Relaxed) {
+            continue;
+        }
+        (*mark).free += (end.min((i + 1) * page) - start.max(i * page)) as u32;
+        if let Some(block) = block {
+            if (*mark).first == 0 || block < (*mark).first as usize {
+                (*mark).first = block as u32;
+            }
+        }
+        counted |= i == start / page;
+    }
+    counted
+}
+
+/// Makes spans of the list blocks that reach into the wholly free pages `from..to`, on
+/// `(*chunk).spans`. Their headers lose `DETACHED`. False, with nothing changed, when the
+/// slots ran out. `slot` is where the search for a free one goes on.
+unsafe fn span_run(chunk: *mut ChunkHeader, page: usize, from: usize, to: usize, slot: &mut usize) -> bool {
+    let old = (*chunk).spans;
+    let Some(mut at) = (from..to).map(|i| (*mark(chunk, i)).first as usize).find(|&first| first != 0) else { return true };
+    // The class of the span that ends at `at`.
+    let mut open = None;
+    let mut whole = true;
+    // Free blocks and older spans tile the pages, so each one's end is the next one's start.
+    while at - HEADER < to * page {
+        let word = header(chunk.byte_add(at).cast());
+        let class = word as usize & 0xFF;
+        if word & DETACHED != 0 {
+            if open == Some(class) {
+                (*(*chunk).spans).count.fetch_add(1, Ordering::Relaxed);
+            } else {
+                let slots = chunk.byte_add(SPANS_AT).cast::<Span>();
+                while *slot < CHUNK / page && (*slots.add(*slot)).count.load(Ordering::Acquire) != 0 {
+                    *slot += 1;
+                }
+                if *slot == CHUNK / page {
+                    whole = false;
+                    break;
+                }
+                let span = slots.add(*slot);
+                (*span).next = (*chunk).spans;
+                (*span).chunk = chunk;
+                (*span).first = at as u32;
+                (*span).class = class as u32;
+                (*span).count.store(1, Ordering::Relaxed);
+                (*chunk).spans = span;
+                open = Some(class);
+            }
+            at += class_size(class);
+        } else if word & 0xFF == TAG_SPAN {
+            open = None;
+            at += (word >> 8) as usize;
+        } else {
+            debug_assert!(false, "a wholly free page holds something else");
+            whole = false;
+            break;
+        }
+    }
+    let mut span = (*chunk).spans;
+    while span != old {
+        let (next, size) = ((*span).next, class_size((*span).class as usize));
+        if whole {
+            for i in 0..(*span).count.load(Ordering::Relaxed) as usize {
+                let block = chunk.byte_add((*span).first as usize + i * size).cast::<u8>();
+                (block.sub(HEADER) as *mut u64).write(header(block) & !DETACHED);
+            }
+        } else {
+            (*span).count.store(0, Ordering::Relaxed);
+        }
+        span = next;
+    }
+    if !whole {
+        (*chunk).spans = old;
+    }
+    whole
+}
+
+/// The next run of wholly free pages at or after `from`.
+unsafe fn free_run(chunk: *mut ChunkHeader, page: usize, from: usize) -> Option<Range<usize>> {
+    let whole = |i: &usize| (*mark(chunk, *i)).free as usize == page;
+    let start = (from..CHUNK / page).find(whole)?;
+    Some(start..(start..CHUNK / page).find(|i| !whole(i)).unwrap_or(CHUNK / page))
+}
+
+/// Decommits the wholly free pages of a chunk that stays mapped: bytes released. Its list
+/// blocks go on `keep`, or into spans when they reach into such a page.
+unsafe fn release_chunk_pages(chunk: *mut ChunkHeader, keep: &mut [ClassList; CLASSES], tails: &mut [*mut u8; CLASSES]) -> usize {
+    let page = page_size();
+    let (mut at, mut slot) = (0, 0);
+    while let Some(run) = free_run(chunk, page, at) {
+        at = run.end;
+        if !span_run(chunk, page, run.start, run.end, &mut slot) {
+            for i in run {
+                (*mark(chunk, i)).free = 0;
+            }
+        }
+    }
+    // The links lie in the pages that go, so the lists are sorted out first.
+    let mut block = (*chunk).blocks;
+    while !block.is_null() {
+        let next = block.cast::<*mut u8>().read();
+        let word = header(block);
+        if word & DETACHED != 0 {
+            (block.sub(HEADER) as *mut u64).write(word & !DETACHED);
+            let class = word as usize & 0xFF;
+            let list = &mut keep[class];
+            if list.head.is_null() { tails[class] = block; }
+            block.cast::<*mut u8>().write(list.head);
+            list.head = block;
+            list.count += 1;
+        }
+        block = next;
+    }
+    let (mut at, mut freed) = (0, 0);
+    while let Some(run) = free_run(chunk, page, at) {
+        at = run.end;
+        let len = run.len() * page;
+        // Pages that stay after a failure are only not marked: the next trim tries again.
+        if (pal().vm_map_anon)((chunk as usize + run.start * page) as u64, len, 0, PAL_MAP_FIXED | PAL_MAP_DECOMMIT) != 0 {
+            for i in run {
+                (*mark(chunk, i)).released.store(true, Ordering::Relaxed);
+            }
+            RELEASED_BYTES.fetch_add(len, Ordering::Relaxed);
+            freed += len;
+        }
+    }
+    let mut span = core::mem::replace(&mut (*chunk).spans, null_mut());
+    while !span.is_null() {
+        let next = (*span).next;
+        let list = &mut keep[(*span).class as usize];
+        (*span).next = list.released;
+        list.released = span;
+        list.released_count += (*span).count.load(Ordering::Relaxed) as usize;
+        span = next;
+    }
+    (*chunk).blocks = null_mut();
+    (*chunk).free_bytes = 0;
+    for i in 0..CHUNK / page {
+        let mark = mark(chunk, i);
+        if (*mark).free != 0 || (*mark).first != 0 {
+            (*mark).free = 0;
+            (*mark).first = 0;
+        }
+    }
+    freed
+}
+
+/// Puts a detached chunk on the trimmer's list the first time something of it turns up.
+unsafe fn note_chunk(chunks: &mut *mut ChunkHeader, chunk: *mut ChunkHeader) {
+    if (*chunk).blocks.is_null() && (*chunk).spans.is_null() {
+        (*chunk).next = *chunks;
+        *chunks = chunk;
+    }
+}
+
+/// Unmap empty chunks and decommit the wholly free pages of the others, without allocating
+/// scratch memory. A live block, a magazine or an in-flight batch keeps the tally of its
+/// chunk below the sealed byte count, and that of its pages below their size.
+fn trim_small_cache() -> usize {
+    if CHUNK_BYTES.load(Ordering::Relaxed) == 0 { return 0; }
+    if let Some(cache) = pthread::current_alloc_cache() {
+        // SAFETY: this thread owns the magazine and drains it with signals held.
+        unsafe { drain_thread_cache(cache, false); }
+    }
+    if TRIMMING_SMALL.swap(true, Ordering::Acquire) { return 0; }
+
+    let page = page_size();
+    let mut chunks = null_mut::<ChunkHeader>();
+    for (class, list) in FREE.iter().enumerate() {
+        let size = class_size(class);
+        let detached = core::mem::replace(&mut *list.lock(), ClassList::new());
+        // SAFETY: the detached list is ours. Every block's immutable offset
+        // locates its mapping prefix. Only this sweep writes the scratch fields.
+        unsafe {
+            let mut block = detached.head;
+            while !block.is_null() {
+                let next = block.cast::<*mut u8>().read();
+                let word = header(block);
+                let offset = (word >> 8) as usize;
+                let chunk = block.sub(offset).cast::<ChunkHeader>();
+                note_chunk(&mut chunks, chunk);
+                (block.sub(HEADER) as *mut u64).write(word | DETACHED);
+                block.cast::<*mut u8>().write((*chunk).blocks);
+                (*chunk).blocks = block;
+                (*chunk).free_bytes += size;
+                cover(chunk, page, offset - HEADER, size, Some(offset));
+                block = next;
+            }
+            let mut span = detached.released;
+            while !span.is_null() {
+                let (next, chunk, first) = ((*span).next, (*span).chunk, (*span).first as usize);
+                let bytes = (*span).count.load(Ordering::Relaxed) as usize * size;
+                note_chunk(&mut chunks, chunk);
+                (*span).next = (*chunk).spans;
+                (*chunk).spans = span;
+                (*chunk).free_bytes += bytes;
+                // Lets `span_run` step over it; a released page stays without a frame.
+                if cover(chunk, page, first - HEADER, bytes, None) {
+                    chunk.byte_add(first - HEADER).cast::<u64>().write((bytes as u64) << 8 | TAG_SPAN);
+                }
+                span = next;
+            }
+        }
+    }
+
+    let mut keep = [const { ClassList::new() }; CLASSES];
+    let mut tails = [null_mut::<u8>(); CLASSES];
+    let mut freed = 0;
+    while !chunks.is_null() {
+        let chunk = chunks;
+        // SAFETY: only sealed chunks containing exactly the detached blocks
+        // can be unmapped. Save next before unmapping. Failure preserves the list.
+        unsafe {
+            chunks = (*chunk).next;
+            let sealed = (*chunk).sealed_bytes.load(Ordering::Acquire);
+            if sealed == (*chunk).free_bytes {
+                #[cfg(test)]
+                let retired = {
+                    let mut counts = [0; CLASSES];
+                    let mut at = (*chunk).blocks;
+                    while !at.is_null() {
+                        counts[header(at) as usize & 0xFF] += 1;
+                        at = at.cast::<*mut u8>().read();
+                    }
+                    let mut span = (*chunk).spans;
+                    while !span.is_null() {
+                        counts[(*span).class as usize] += (*span).count.load(Ordering::Relaxed) as usize;
+                        span = (*span).next;
+                    }
+                    counts
+                };
+                let released = (0..CHUNK / page).filter(|&i| (*mark(chunk, i)).released.load(Ordering::Relaxed)).count() * page;
+                if (pal().vm_unmap)(chunk as u64, CHUNK) == 0 {
+                    #[cfg(test)]
+                    for (carved, count) in CARVED_PER_CLASS.iter().zip(retired) {
+                        carved.fetch_sub(count, Ordering::Relaxed);
+                    }
+                    CHUNK_BYTES.fetch_sub(CHUNK, Ordering::Relaxed);
+                    CARVED_BYTES.fetch_sub(sealed, Ordering::Relaxed);
+                    RELEASED_BYTES.fetch_sub(released, Ordering::Relaxed);
+                    freed += CHUNK - released;
+                    continue;
+                }
+            }
+            freed += release_chunk_pages(chunk, &mut keep, &mut tails);
+        }
+    }
+    for (class, (kept, tail)) in keep.into_iter().zip(tails).enumerate() {
+        if kept.count + kept.released_count == 0 {
+            continue;
+        }
+        let mut list = lock_free(class);
+        // SAFETY: these are private chains of blocks and spans of one class each.
+        unsafe {
+            if !kept.head.is_null() {
+                tail.cast::<*mut u8>().write(list.head);
+                list.head = kept.head;
+            }
+            if !kept.released.is_null() {
+                let mut last = kept.released;
+                while !(*last).next.is_null() {
+                    last = (*last).next;
+                }
+                (*last).next = list.released;
+                list.released = kept.released;
+            }
+        }
+        list.count += kept.count;
+        list.released_count += kept.released_count;
+    }
+    TRIMMING_SMALL.store(false, Ordering::Release);
+    freed
+}
+
+/// What the heap holds, in bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HeapUsage {
+    /// Address space of the small-block chunks. Room no block was cut from has no frames.
+    pub mapped: usize,
+    /// Small blocks in use, headers included. A thread's magazines count as in use, and so
+    /// does what a trim on another thread is sorting at the moment.
+    pub live: usize,
+    /// Free small blocks, less their decommitted pages.
+    pub free: usize,
+    /// Pages of free small blocks that are decommitted.
+    pub released: usize,
+    /// Large blocks in use, and freed ones still mapped.
+    pub large_live: usize,
+    pub large_free: usize,
+}
+
+/// Counters, and one short lock per class. Exact while no other thread allocates.
+pub fn heap_usage() -> HeapUsage {
+    let idle: usize = FREE.iter().enumerate().map(|(class, list)| {
+        let list = list.lock();
+        (list.count + list.released_count) * class_size(class)
+    }).sum();
+    let released = RELEASED_BYTES.load(Ordering::Relaxed);
+    HeapUsage {
+        mapped: CHUNK_BYTES.load(Ordering::Relaxed),
+        live: CARVED_BYTES.load(Ordering::Relaxed).saturating_sub(idle),
+        free: idle.saturating_sub(released),
+        released,
+        large_live: LARGE_BYTES.load(Ordering::Relaxed),
+        large_free: LARGE_CACHED.load(Ordering::Relaxed),
+    }
 }
 
 #[inline]
@@ -780,22 +1233,24 @@ pub struct Mallinfo2 {
     keepcost: usize,
 }
 
-/// What is mapped for small blocks (`arena`, counted as in use: free lists are not walked),
-/// for the large ones in use (`hblkhd`) and for the freed large ones still mapped
-/// (`fordblks`, all of it what `malloc_trim` gives back: `keepcost`).
+/// The small blocks that hold memory (`arena`), split into those in use (`uordblks`) and the
+/// free ones; the large ones in use (`hblkhd`). `fordblks` is every free byte still held, the
+/// freed large blocks among them, which `malloc_trim` always gives back (`keepcost`).
+/// Decommitted pages and room no block was cut from count nowhere.
 #[cfg(not(test))]
 #[no_mangle]
 pub extern "C" fn mallinfo2() -> Mallinfo2 {
-    let (arena, large) = (CHUNK_BYTES.load(Ordering::Relaxed), LARGE_BYTES.load(Ordering::Relaxed));
-    let cached = LARGE_CACHED.load(Ordering::Relaxed);
-    Mallinfo2 { arena, ordblks: 0, smblks: 0, hblks: 0, hblkhd: large, usmblks: 0, fsmblks: 0, uordblks: arena, fordblks: cached, keepcost: cached }
+    let u = heap_usage();
+    Mallinfo2 {
+        arena: u.live + u.free, ordblks: 0, smblks: 0, hblks: 0, hblkhd: u.large_live, usmblks: 0, fsmblks: 0,
+        uordblks: u.live, fordblks: u.free + u.large_free, keepcost: u.large_free,
+    }
 }
 
-/// Unmaps the freed large blocks that were kept mapped: 1 when memory went back to the
-/// kernel, 0 when there was none to give.
+/// Return 1 when cached mappings, or empty chunks or pages of small blocks, went back to the kernel.
 #[cfg_attr(not(test), no_mangle)]
 pub extern "C" fn malloc_trim(_pad: usize) -> c_int {
-    c_int::from(trim_large_cache() != 0)
+    c_int::from(trim_large_cache() + trim_small_cache() != 0)
 }
 
 /// There is no C stream to write the report to.
@@ -1841,8 +2296,239 @@ mod tests {
     use std::time::Duration;
 
     #[test]
+    fn small_trim_preserves_live_and_other_threads_cached_blocks() {
+        let _serial = TEST_SERIAL.lock().unwrap();
+        trim_small_cache();
+        // SAFETY: only this thread owns the live block and its magazine.
+        // The second thread trims the shared lists while both are in use.
+        unsafe {
+            let block = alloc_block(16);
+            tag_block(block, 16, 43);
+            let before = CHUNK_BYTES.load(Ordering::Relaxed);
+            let mut fill = Vec::new();
+            while CHUNK_BYTES.load(Ordering::Relaxed) == before {
+                let p = alloc_block(SMALL_MAX - HEADER);
+                assert!(!p.is_null());
+                fill.push(p);
+            }
+            for p in fill { free_block(p); }
+            trim_small_cache();
+            assert!(tag_ok(block, 16, 43));
+            assert_eq!(CHUNK_BYTES.load(Ordering::Relaxed), 2 * CHUNK);
+            set_tls_cache_enabled(true);
+            free_block(block);
+            assert_eq!(std::thread::spawn(|| malloc_trim(0)).join().unwrap(), 0);
+            let reused = alloc_block(16);
+            assert_eq!(reused, block);
+            tag_block(reused, 16, 44);
+            assert!(tag_ok(reused, 16, 44));
+            free_block(reused);
+            assert_eq!(malloc_trim(0), 1);
+            assert_eq!(CHUNK_BYTES.load(Ordering::Relaxed), CHUNK);
+            flush_and_check();
+        }
+        assert_zero_leaks_all_classes();
+    }
+
+    #[test]
+    fn small_trim_releases_whole_chunks_and_reuses_all_classes() {
+        let _serial = TEST_SERIAL.lock().unwrap();
+        trim_small_cache();
+        assert!(CHUNK_BYTES.load(Ordering::Relaxed) <= CHUNK);
+        let [_, _, released] = test_env::vm_counts();
+        let mut live = Vec::new();
+        set_tls_cache_enabled(true);
+        // SAFETY: every block stays live until its pattern is checked. Touch
+        // each page in over 100 MiB of payload, including a magazine class.
+        unsafe {
+            for _ in 0..400 {
+                for class in [31, CLASSES - 4, CLASSES - 2, CLASSES - 1] {
+                    let size = user_size(class);
+                    let block = alloc_block(size);
+                    let tag = live.len() as u64;
+                    tag_block(block, size, tag);
+                    for i in (PAGE..size - 8).step_by(PAGE) {
+                        block.add(i).write(tag as u8);
+                    }
+                    live.push((block, size, tag));
+                }
+            }
+            assert!(live.iter().map(|&(_, size, _)| size).sum::<usize>() > 100 << 20);
+            for (block, size, tag) in live.drain(..) {
+                assert!(tag_ok(block, size, tag));
+                for i in (PAGE..size - 8).step_by(PAGE) {
+                    assert_eq!(block.add(i).read(), tag as u8);
+                }
+                free_block(block);
+            }
+            let peak = CHUNK_BYTES.load(Ordering::Relaxed);
+            assert!(peak >= 4 * CHUNK);
+            assert!(cached_total() > 0);
+            assert_eq!(malloc_trim(0), 1);
+            assert_eq!(cached_total(), 0);
+            assert_eq!(CHUNK_BYTES.load(Ordering::Relaxed), CHUNK);
+            let returned = test_env::vm_counts()[2] - released;
+            assert_eq!(returned * (CHUNK / PAGE), (peak - CHUNK) / PAGE);
+            assert_eq!(malloc_trim(0), 0);
+            assert_zero_leaks_all_classes();
+            for _ in 0..2 {
+                for class in 0..CLASSES {
+                    let size = user_size(class);
+                    for tag in 0..40 {
+                        let block = alloc_block(size);
+                        tag_block(block, size, tag);
+                        check_small_header(block, class);
+                        live.push((block, size, tag));
+                    }
+                }
+                for (block, size, tag) in live.drain(..) {
+                    assert!(tag_ok(block, size, tag));
+                    free_block(block);
+                }
+            }
+            assert!(cached_total() > 0, "trim must leave magazines enabled");
+            flush_and_check();
+        }
+        trim_small_cache();
+        assert_zero_leaks_all_classes();
+    }
+
+    #[test]
+    fn trim_decommits_the_free_pages_around_scattered_survivors() {
+        let _serial = TEST_SERIAL.lock().unwrap();
+        trim_large_cache();
+        for page in [PAGE, 16384] {
+            retire_chunks();
+            test_env::USE_16K.set(page == 16384);
+            let mut rng = Rng(0x5851_F42D_4C95_7F2D);
+            // SAFETY: a block is freed once, and its pattern is checked until then.
+            unsafe {
+                let fill = |tag: &mut u64| -> Vec<(*mut u8, usize, u64)> {
+                    let mut live = Vec::new();
+                    for size in [1000usize, 4000, 20_000, 100_000] {
+                        for _ in 0..(12 << 20) / size {
+                            let block = alloc_block(size);
+                            tag_block(block, size, *tag);
+                            live.push((block, size, *tag));
+                            *tag += 1;
+                        }
+                    }
+                    live
+                };
+                let bytes = |live: &[(*mut u8, usize, u64)]| -> usize { live.iter().map(|&(block, ..)| class_size(header(block) as usize & 0xFF)).sum() };
+                let mut tag = 1;
+                let mut live = fill(&mut tag);
+                let full = heap_usage();
+                assert_eq!((full.live, full.released), (bytes(&live), 0));
+                assert_eq!(full.mapped, 2 * CHUNK);
+
+                for round in 0..3 {
+                    // One in twenty stays, wherever it lies.
+                    let (kept, gone): (Vec<_>, Vec<_>) = live.drain(..).partition(|_| rng.below(20) == 0);
+                    for (block, size, tag) in gone {
+                        assert!(tag_ok(block, size, tag));
+                        free_block(block);
+                    }
+                    let before = heap_usage();
+                    assert_eq!(before.live, bytes(&kept));
+                    assert_eq!(malloc_trim(0), 1);
+                    let after = heap_usage();
+                    assert_eq!((after.mapped, after.live), (before.mapped, before.live), "round {round}: survivors pin both chunks");
+                    assert_eq!(after.free + after.released, before.free + before.released, "round {round}: no free byte is lost");
+                    assert!(after.live + after.free < full.live / 3, "round {round}: {after:?} of {full:?} at {page}");
+                    assert_eq!(after.released % page, 0);
+                    assert_eq!(malloc_trim(0), 0, "round {round}: nothing is left to give back");
+                    assert_eq!(heap_usage(), after);
+                    assert!(kept.iter().all(|&(block, size, tag)| tag_ok(block, size, tag)), "round {round}: a survivor's page went");
+
+                    // The released room is used again before any new one.
+                    live = fill(&mut tag);
+                    assert_eq!(heap_usage().mapped, full.mapped, "round {round}");
+                    live.extend(kept);
+                    assert!(live.iter().all(|&(block, size, tag)| tag_ok(block, size, tag)), "round {round}: two blocks overlap");
+                    assert_eq!(heap_usage().live, bytes(&live));
+                }
+                live.into_iter().for_each(|(block, ..)| free_block(block));
+            }
+            assert_eq!(heap_usage().live, 0);
+            assert_zero_leaks_all_classes();
+            retire_chunks();
+        }
+        test_env::USE_16K.set(false);
+    }
+
+    /// A long pass that keeps a little of each item: the buffers it drops per batch serve the
+    /// next one, the inflated blocks it held throughout go back, and what stays is what it kept.
+    #[test]
+    fn trim_after_a_batched_pass_leaves_only_what_it_kept() {
+        const ITEMS: usize = 24_000;
+        const BATCH: usize = 64;
+        let _serial = TEST_SERIAL.lock().unwrap();
+        trim_large_cache();
+        for page in [PAGE, 16384] {
+            retire_chunks();
+            test_env::USE_16K.set(page == 16384);
+            set_tls_cache_enabled(true);
+            let (mut kept, mut inflated, mut dropped) = (Vec::new(), Vec::new(), 0);
+            // SAFETY: a block is freed once, and a kept one is checked after the trim.
+            unsafe {
+                for batch in 0..ITEMS / BATCH {
+                    inflated.push(alloc_block(64 << 10));
+                    let mut reads = Vec::new();
+                    for item in 0..BATCH {
+                        let size = 400 + (batch * BATCH + item) % 19 * 100;
+                        reads.push(alloc_block(size));
+                        dropped += size;
+                        for size in [48usize, 112] {
+                            let block = alloc_block(size);
+                            tag_block(block, size, kept.len() as u64);
+                            kept.push((block, size, kept.len() as u64));
+                        }
+                    }
+                    for block in reads { free_block(block); }
+                }
+                let held: usize = kept.iter().map(|&(block, ..)| class_size(header(block) as usize & 0xFF)).sum();
+                let peak = heap_usage();
+                assert!(peak.live + peak.free < held + dropped / 4 + inflated.len() * (72 << 10), "batches reuse their buffers: {peak:?}");
+                for block in inflated { free_block(block); }
+                assert_eq!(malloc_trim(0), 1);
+                assert_eq!(cached_total(), 0);
+                let after = heap_usage();
+                assert_eq!((after.live, after.large_free), (held, 0));
+                assert!(after.free < held / 4, "{after:?} for {held} kept at {page}");
+                assert!(kept.iter().all(|&(block, size, tag)| tag_ok(block, size, tag)));
+                for (block, ..) in kept { free_block(block); }
+                flush_and_check();
+            }
+            assert_zero_leaks_all_classes();
+            retire_chunks();
+        }
+        test_env::USE_16K.set(false);
+    }
+
+    #[test]
+    fn trim_races_with_threads_that_allocate() {
+        let _serial = TEST_SERIAL.lock().unwrap();
+        let running = AtomicUsize::new(4);
+        std::thread::scope(|s| {
+            for thread in 0..4 {
+                let running = &running;
+                // SAFETY: `churn` checks and frees only its own blocks.
+                s.spawn(move || {
+                    for round in 0..8 { unsafe { churn(thread * 8 + round, 4000); } }
+                    running.fetch_sub(1, Ordering::Release);
+                });
+            }
+            while running.load(Ordering::Acquire) != 0 { malloc_trim(0); }
+        });
+        assert_eq!(heap_usage().live, 0);
+        assert_zero_leaks_all_classes();
+    }
+
+    #[test]
     fn large_classes_reuse_resident_pages_and_zero_dirty_payloads() {
         let _serial = TEST_SERIAL.lock().unwrap();
+        retire_chunks();
         for page in [PAGE, 16384] {
             test_env::USE_16K.set(page == 16384);
             for class in 0..LARGE_CLASSES {
@@ -2098,6 +2784,14 @@ mod tests {
         CARVED_PER_CLASS[class].load(Ordering::Relaxed)
     }
 
+    unsafe fn check_small_header(block: *mut u8, class: usize) {
+        let word = header(block);
+        assert_eq!(word & 0xFF, class as u64, "a block of class {class} has another class's header");
+        let offset = (word >> 8) as usize;
+        assert!((FIRST_BLOCK..=CHUNK - class_size(class)).contains(&offset));
+        assert_eq!((block as usize - offset) % PAGE, 0, "chunk base must be page-aligned");
+    }
+
     /// How many blocks the calling thread's magazine for `class` holds, checked against its list.
     fn bin_count(class: usize) -> u16 {
         let cache = current_alloc_cache().unwrap();
@@ -2106,7 +2800,7 @@ mod tests {
             let (mut at, mut len) = ((*bin).head, 0);
             while !at.is_null() {
                 assert!(len < TLS_MAG_MAX as usize, "cycle or excess block in magazine {class}");
-                assert_eq!(header(at), class as u64, "a block in magazine {class} has another class's header");
+                check_small_header(at, class);
                 len += 1;
                 at = (at as *mut *mut u8).read();
             }
@@ -2130,19 +2824,30 @@ mod tests {
         assert_eq!(flush_current_thread_cache(), 0, "a second flush gives back nothing");
     }
 
-    /// Every block ever cut for a class is on the class's list, once: none leaked, none still
-    /// cached, no list cut short or looped.
+    /// Every mapped block cut for a class is on the class's list or in its released spans, once:
+    /// none leaked, none still cached, no list cut short or looped.
     fn assert_zero_leaks_all_classes() {
         for class in 0..CLASSES {
             let expected = carved(class);
             let list = FREE[class].lock();
-            let (mut at, mut seen) = (list.0, 0);
+            let (mut at, mut seen) = (list.head, 0);
             while !at.is_null() {
                 assert!(seen < expected, "cycle or excess block in FREE[{class}]");
-                assert_eq!(unsafe { header(at) }, class as u64, "a block on FREE[{class}] has another class's header");
+                unsafe { check_small_header(at, class); }
                 seen += 1;
                 at = unsafe { (at as *mut *mut u8).read() };
             }
+            assert_eq!(seen, list.count, "FREE[{class}]: its count and its list disagree");
+            let mut span = list.released;
+            while !span.is_null() {
+                assert!(seen < expected, "cycle or excess block in the spans of FREE[{class}]");
+                unsafe {
+                    assert_eq!((*span).class as usize, class);
+                    seen += (*span).count.load(Ordering::Relaxed) as usize;
+                    span = (*span).next;
+                }
+            }
+            assert_eq!(seen, list.count + list.released_count, "FREE[{class}]: its count and its spans disagree");
             drop(list);
             assert_eq!(seen, expected, "FREE[{class}] lacks blocks: leaked, or left in a magazine");
         }
@@ -2159,22 +2864,35 @@ mod tests {
         (block as *const u64).read() == tag && (block.add((size - 8) & !7) as *const u64).read() == !tag
     }
 
-    /// Takes a class's whole list off, so the next refill cuts a run from the chunk.
-    fn take_list(class: usize) -> *mut u8 {
-        core::mem::replace(&mut FREE[class].lock().0, null_mut())
+    /// Takes a class's free blocks off, so the next refill cuts a run from the chunk.
+    fn take_list(class: usize) -> ClassList {
+        core::mem::replace(&mut *FREE[class].lock(), ClassList::new())
     }
 
-    /// Puts a list `take_list` took back.
-    unsafe fn put_list(class: usize, head: *mut u8) {
-        if !head.is_null() {
-            let mut tail = head;
+    /// Puts back what `take_list` took.
+    unsafe fn put_list(class: usize, aside: ClassList) {
+        if !aside.head.is_null() {
+            let mut tail = aside.head;
             while !(tail as *mut *mut u8).read().is_null() {
                 tail = (tail as *mut *mut u8).read();
             }
-            let mut list = FREE[class].lock();
-            (tail as *mut *mut u8).write(list.0);
-            list.0 = head;
+            push_global_chain(class, aside.head, tail, aside.count);
         }
+        let mut list = FREE[class].lock();
+        assert!(list.released.is_null(), "no trim ran meanwhile");
+        list.released = aside.released;
+        list.released_count = aside.released_count;
+    }
+
+    /// Unmaps every chunk, the current one too: all blocks are free. The page size may change
+    /// only then, as a chunk's marks are laid out by it.
+    fn retire_chunks() {
+        let mut chunk = CHUNKS.lock();
+        chunk.seal();
+        *chunk = Chunk { at: 0, end: 0 };
+        drop(chunk);
+        trim_small_cache();
+        assert_eq!(heap_usage(), HeapUsage { mapped: 0, live: 0, free: 0, released: 0, large_live: 0, large_free: 0 });
     }
 
     static CHUNKS_PROBES: AtomicUsize = AtomicUsize::new(0);
@@ -2211,11 +2929,12 @@ mod tests {
         CHUNKS_PROBES.store(0, Ordering::Relaxed);
         CHUNKS_HELD.store(0, Ordering::Relaxed);
         // An exhausted chunk (what was left of the old one goes unused, as it would).
+        CHUNKS.lock().seal();
         *CHUNKS.lock() = Chunk { at: 0, end: 0 };
         let _hooks = test_env::set_vm_hooks(Some(probe_chunks), Some(probe_chunks));
         let (chunk_bytes, [maps, unmaps, released]) = (CHUNK_BYTES.load(Ordering::Relaxed), test_env::vm_counts());
 
-        let (first, count) = carve(64, 1);
+        let (first, count, base) = carve(64, 1);
         assert_eq!(count, 1);
         assert_eq!(test_env::vm_counts(), [maps + 1, unmaps, released], "an exhausted chunk maps one new chunk");
         assert_eq!(CHUNK_BYTES.load(Ordering::Relaxed) - chunk_bytes, CHUNK);
@@ -2223,17 +2942,20 @@ mod tests {
             let chunk = CHUNKS.lock();
             (chunk.at, chunk.end)
         };
-        assert_eq!((first % GRAIN, fresh.0, fresh.1), (0, first + 64, first - GRAIN + CHUNK), "the new chunk is put in and cut");
+        assert_eq!(first, base + FIRST_BLOCK);
+        assert_eq!((first % GRAIN, fresh.0, fresh.1), (0, first + 64, base + CHUNK), "the new chunk is put in and cut");
 
         // Another thread puts a chunk in while this one maps: that one is cut.
         *CHUNKS.lock() = Chunk { at: 0, end: 0 };
         INSTALL_AT.store(fresh.0, Ordering::Relaxed);
         INSTALL_END.store(fresh.1, Ordering::Relaxed);
-        assert_eq!(carve(64, 1), (fresh.0, 1), "the chunk the other thread put in is cut");
+        assert_eq!(carve(64, 1), (fresh.0, 1, base), "the chunk the other thread put in is cut");
         assert_eq!(test_env::vm_counts(), [maps + 2, unmaps + 1, released + 1], "the redundant mapping is given back whole");
         assert_eq!(CHUNK_BYTES.load(Ordering::Relaxed) - chunk_bytes, CHUNK, "a redundant mapping is not counted");
         assert_eq!(CHUNKS_PROBES.load(Ordering::Relaxed), 3);
         assert_eq!(CHUNKS_HELD.load(Ordering::Relaxed), 0, "CHUNKS was held across vm_map_anon or vm_unmap");
+        // The two raw cuts never left this probe.
+        CHUNKS.lock().at = first;
     }
 
     #[test]
@@ -2302,14 +3024,29 @@ mod tests {
         // 31, fewer than a batch) and of 1 (the chunk's last room).
         unsafe {
             let aside = [take_list(0), take_list(31)];
+            // Fill the chunk block by block, leaving room for one 10 KiB
+            // block. The following refill must open a new chunk.
+            loop {
+                let room = {
+                    let chunk = CHUNKS.lock();
+                    chunk.end - chunk.at
+                };
+                if room < 2 * class_size(31) { break; }
+                let class = (0..CLASSES).rev().find(|&class| class_size(class) <= room - class_size(31)).unwrap();
+                let size = class_size(class);
+                let run = carve(size, 1);
+                CARVED_BYTES.fetch_add(size, Ordering::Relaxed);
+                CARVED_PER_CLASS[class].fetch_add(1, Ordering::Relaxed);
+                let (first, count) = carve_class(class, size, Some(run));
+                assert_eq!(count, 1);
+                free_block(first as *mut u8);
+            }
             set_tls_cache_enabled(true);
             let at = CHUNKS.lock().at;
-            let end = core::mem::replace(&mut CHUNKS.lock().end, at + class_size(31));
             let (before, carved_31) = (locks(), carved(31));
             let last = alloc_block(user_size(31));
             assert_eq!(last as usize, at, "the chunk's last room is cut");
             assert_eq!((locks() - before, carved(31) - carved_31, bin_count(31)), (1, 1, 0), "a run of one leaves the magazine empty");
-            CHUNKS.lock().end = end;
             let (before, carved_31) = (locks(), carved(31));
             let block = alloc_block(user_size(31));
             assert_eq!((locks() - before, carved(31) - carved_31, bin_count(31)), (1, 6, 5), "a run of 6 leaves the magazine 5");
@@ -2322,8 +3059,9 @@ mod tests {
             assert_eq!((locks() - before, bin_count(0)), (2, TLS_MAG_BATCH - 1), "a run of 2048 fills a batch and puts the rest on the list");
             free_block(block);
             assert_eq!(flush_current_thread_cache(), 7 + TLS_MAG_BATCH as usize);
-            put_list(0, aside[0]);
-            put_list(31, aside[1]);
+            let [class_0, class_31] = aside;
+            put_list(0, class_0);
+            put_list(31, class_31);
         }
         assert_zero_leaks_all_classes();
     }

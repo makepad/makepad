@@ -6,12 +6,11 @@
 use crate::gsp_boot::{validate_dma, PAGE};
 use crate::{DmaBuf, NvError, NvTransport};
 use std::collections::{BTreeMap, BTreeSet};
-use std::ops::Range;
 use std::sync::atomic::{fence, Ordering};
 
 const WINDOW: u64 = 1 << 21;
 const PD0_SLOTS: usize = 256;
-const PHYS_LIMIT: u64 = 1 << 52;
+pub(crate) const PHYS_LIMIT: u64 = 1 << 52;
 pub(crate) const SPARSE_VA_LIMIT: u64 = 1 << 38; // 256 GiB under a single PD2 slot
 // PD1 entries above the SM local and shared windows are dedicated to user VRAM frames.
 pub(crate) const LARGE_VA_BASE: u64 = 8 << 30;
@@ -193,8 +192,11 @@ pub struct SparsePageTables<'a, T: NvTransport> {
     spts: BTreeMap<u64, DmaBuf<'a, T>>,
     large: BTreeMap<usize, LargeDirectory<'a, T>>,
     dirty: BTreeSet<DirtyPage>,
-    /// Tracked live mappings `(va_range, phys_range, is_coherent)` for O(n) alias/overlap checks.
-    mappings: Vec<(Range<u64>, Range<u64>, bool)>,
+    // Guest imports can be a long scatter list of independent 4 KiB
+    // frames. Disjoint ordered intervals need just one predecessor check.
+    mappings: BTreeMap<u64, (u64, u64, bool)>, // VA -> (end, physical, coherent)
+    physical: [BTreeMap<u64, u64>; 2], // physical -> end, per aperture
+    directories: BTreeSet<u64>,
 }
 
 impl<'a, T: NvTransport> SparsePageTables<'a, T> {
@@ -213,7 +215,9 @@ impl<'a, T: NvTransport> SparsePageTables<'a, T> {
             pair[0].write_u64(0, pair[1].dma() | COHERENT_PDE)?;
         }
         let dirty = [DirtyPage::Pgd, DirtyPage::Pd3, DirtyPage::Pd2, DirtyPage::Pd1].into();
-        Ok(Self { tx, top, dirty, pd0s: BTreeMap::new(), spts: BTreeMap::new(), large: BTreeMap::new(), mappings: Vec::new() })
+        let directories = top.iter().map(DmaBuf::dma).collect();
+        Ok(Self { tx, top, dirty, pd0s: BTreeMap::new(), spts: BTreeMap::new(), large: BTreeMap::new(),
+            mappings: BTreeMap::new(), physical: Default::default(), directories })
     }
 
     pub fn root_dma(&self) -> u64 {
@@ -224,10 +228,25 @@ impl<'a, T: NvTransport> SparsePageTables<'a, T> {
         self.top.iter().chain(self.pd0s.values()).chain(self.spts.values()).chain(self.large.values().map(|d| &d.page)).collect()
     }
 
+    pub(crate) fn table_bytes(&self) -> u64 { self.directories.len() as u64 * PAGE as u64 }
+
+    pub(crate) fn extra_table_bytes(&self, va: u64, bytes: u64) -> Result<u64, NvError> {
+        let end = va.checked_add(bytes).filter(|&n| n <= SPARSE_VA_LIMIT && n > va)
+            .ok_or(NvError::Mmu("bad VER3 reservation"))? - 1;
+        let small = ((va >> 21)..=(end >> 21)).filter(|n| !self.spts.contains_key(n)).count();
+        let pd = ((va >> 29) as usize..=(end >> 29) as usize).filter(|n| !self.pd0s.contains_key(n)).count();
+        Ok((small + pd) as u64 * PAGE as u64)
+    }
+
     fn alloc_table_page(&self) -> Result<DmaBuf<'a, T>, NvError> {
         let page = DmaBuf::new(self.tx, PAGE, 0)?;
         if page.len() != PAGE || page.dma() == 0 || page.dma() >= PHYS_LIMIT {
             return Err(NvError::Mmu("invalid sparse VER3 table page"));
+        }
+        validate_dma(&self.tx.pci_desc(), core::iter::once(&page))?;
+        if self.directories.contains(&page.dma())
+            || self.physical[1].range(..=page.dma()).next_back().is_some_and(|(_, &end)| end > page.dma()) {
+            return Err(NvError::Mmu("sparse VER3 page table aliases a mapped page"));
         }
         page.fill(0, PAGE, 0)?;
         Ok(page)
@@ -245,6 +264,7 @@ impl<'a, T: NvTransport> SparsePageTables<'a, T> {
         if !self.pd0s.contains_key(&pd1_idx) {
             let pd0 = self.alloc_table_page()?;
             self.top[3].write_u64(pd1_idx * 8, pd0.dma() | COHERENT_PDE)?;
+            self.directories.insert(pd0.dma());
             self.pd0s.insert(pd1_idx, pd0);
             self.dirty.insert(DirtyPage::Pd1);
             self.dirty.insert(DirtyPage::Pd0(pd1_idx));
@@ -252,6 +272,7 @@ impl<'a, T: NvTransport> SparsePageTables<'a, T> {
         let spt = self.alloc_table_page()?;
         let pd0 = self.pd0s.get(&pd1_idx).ok_or(NvError::Mmu("missing sparse PD0"))?;
         pd0.write_u64(pd0_idx * 16 + 8, spt.dma() | COHERENT_PDE)?;
+        self.directories.insert(spt.dma());
         self.spts.insert(slot_2m, spt);
         self.dirty.insert(DirtyPage::Pd0(pd1_idx));
         self.dirty.insert(DirtyPage::Spt(slot_2m));
@@ -273,10 +294,10 @@ impl<'a, T: NvTransport> SparsePageTables<'a, T> {
             if self.pd0s.contains_key(&index) { return Err(NvError::Mmu("VER3 directory already in use for small pages")); }
             if !self.large.contains_key(&index) {
                 let page = self.alloc_table_page()?;
-                validate_dma(&self.tx.pci_desc(), core::iter::once(&page))?;
                 new.push((index, LargeDirectory { page, used: 0 }));
             }
         }
+        self.directories.extend(new.iter().map(|(_, dir)| dir.page.dma()));
         self.large.extend(new);
         Ok(())
     }
@@ -318,7 +339,10 @@ impl<'a, T: NvTransport> SparsePageTables<'a, T> {
     }
 
     pub(crate) fn reclaim_large(&mut self) {
-        self.large.retain(|_, dir| dir.used != 0);
+        self.large.retain(|_, dir| {
+            if dir.used == 0 { self.directories.remove(&dir.page.dma()); }
+            dir.used != 0
+        });
     }
 
     pub(crate) fn large_physical(&self, va: u64) -> Option<u64> {
@@ -342,24 +366,26 @@ impl<'a, T: NvTransport> SparsePageTables<'a, T> {
         let va_range = va..va + len;
         let phys_range = phys..phys + len;
         let is_coh = aperture.is_coherent();
-        if is_coh && self.buffers().into_iter().any(|p| phys_range.contains(&p.dma())) {
+        if is_coh && self.directories.range(phys_range.clone()).next().is_some() {
             return Err(NvError::Mmu("sparse VER3 mapping overlaps page tables"));
         }
-        for (existing_va, existing_pa, existing_coh) in &self.mappings {
-            if va_range.start < existing_va.end && existing_va.start < va_range.end {
-                return Err(NvError::Mmu("sparse VER3 mapping overlaps a live VA"));
-            }
-            if *existing_coh == is_coh && phys_range.start < existing_pa.end && existing_pa.start < phys_range.end {
-                return Err(NvError::Mmu("sparse VER3 mapping aliases a physical page"));
-            }
+        if self.mappings.range(..va_range.end).next_back().is_some_and(|(_, &(end, _, _))| end > va) {
+            return Err(NvError::Mmu("sparse VER3 mapping overlaps a live VA"));
+        }
+        if self.physical[is_coh as usize].range(..phys_range.end).next_back().is_some_and(|(_, &end)| end > phys) {
+            return Err(NvError::Mmu("sparse VER3 mapping aliases a physical page"));
         }
         let first_slot = va >> 21;
         let last_slot = (va + len - 1) >> 21;
         for slot in first_slot..=last_slot {
             self.ensure_spt(slot)?;
         }
+        if is_coh && self.directories.range(phys_range.clone()).next().is_some() {
+            return Err(NvError::Mmu("sparse VER3 mapping overlaps new page tables"));
+        }
         self.write_small(va, bytes, phys | aperture.pte_flags())?;
-        self.mappings.push((va_range, phys_range, is_coh));
+        self.mappings.insert(va, (va_range.end, phys, is_coh));
+        self.physical[is_coh as usize].insert(phys, phys_range.end);
         Ok(())
     }
 
@@ -394,12 +420,13 @@ impl<'a, T: NvTransport> SparsePageTables<'a, T> {
             return Err(NvError::Mmu("invalid sparse VER3 remap range"));
         }
         let va_range = va..va.checked_add(len).ok_or(NvError::Mmu("remap range wraps"))?;
-        let pos = self.mappings.iter().position(|(v, _, _)| v.start <= va_range.start && va_range.end <= v.end)
+        let (&start, &(end, base, coherent)) = self.mappings.range(..=va).next_back()
             .ok_or(NvError::Mmu("remap range not mapped"))?;
-        if self.mappings[pos].2 != aperture.is_coherent() {
+        if end < va_range.end { return Err(NvError::Mmu("remap range not mapped")); }
+        if coherent != aperture.is_coherent() {
             return Err(NvError::Mmu("remap cannot switch between SYSMEM and VRAM"));
         }
-        let phys = self.mappings[pos].1.start + (va - self.mappings[pos].0.start);
+        let phys = base + (va - start);
         self.write_small(va, bytes, phys | aperture.pte_flags())
     }
 
@@ -408,10 +435,11 @@ impl<'a, T: NvTransport> SparsePageTables<'a, T> {
     pub fn unmap(&mut self, va: u64, bytes: usize) -> Result<(), NvError> {
         let len = bytes as u64;
         let va_range = va..va.checked_add(len).ok_or(NvError::Mmu("unmap range wraps"))?;
-        let pos = self.mappings.iter().position(|(v, _, _)| *v == va_range)
+        let &(_, phys, coherent) = self.mappings.get(&va).filter(|&&(end, _, _)| end == va_range.end)
             .ok_or(NvError::Mmu("unmap range not mapped"))?;
         self.write_small(va, bytes, 0)?;
-        self.mappings.swap_remove(pos);
+        self.mappings.remove(&va);
+        self.physical[coherent as usize].remove(&phys);
         Ok(())
     }
 
@@ -638,6 +666,31 @@ mod tests {
         pt.write_large(va, &frames, Aperture::VramBlockLinear, false).unwrap();
         pt.reclaim_large();
         assert_eq!(tx.live_dma_allocs(), 4);
+    }
+
+    #[test]
+    fn sparse_scatter_alias_rejection_and_table_charge() {
+        let tx = SimNvTransport::default();
+        let mut pt = SparsePageTables::new(&tx).unwrap();
+        let va = (128 << 30) - PAGE as u64;
+        let pa = 0x4000_0000;
+        let n = 2 * PAGE;
+        assert_eq!(pt.table_bytes(), (4 * PAGE) as u64);
+        assert_eq!(pt.extra_table_bytes(va, n as u64).unwrap(), (4 * PAGE) as u64);
+        pt.map(va, pa, n, Aperture::Coherent).unwrap();
+        assert_eq!(pt.table_bytes(), (8 * PAGE) as u64);
+        assert_eq!(pt.extra_table_bytes(va, n as u64).unwrap(), 0);
+        for &page in &pt.directories.clone() {
+            assert!(pt.map(va + 8192, page, PAGE, Aperture::Coherent).is_err());
+        }
+        for bad in [pa - 4096, pa, pa + 4096] {
+            assert!(pt.map(va + 8192, bad, n, Aperture::Coherent).is_err());
+        }
+        assert!(pt.remap_aperture(va, PAGE, Aperture::Vram).is_err());
+        assert!(pt.unmap(va, PAGE).is_err());
+        pt.unmap(va, n).unwrap();
+        pt.map(va + 8192, pa, n, Aperture::Coherent).unwrap();
+        assert_eq!(pt.table_bytes(), (8 * PAGE) as u64);
     }
 
     #[test]

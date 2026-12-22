@@ -42,12 +42,13 @@ use crate::lz4_boot;
 use crate::jit_manifest::{fits_store_put, release_closure_digest, warm_pairing_digest, PoolKey, PoolTarget, ReleaseQualification, VecWriter,
     POOL_SELECTOR_KEY};
 use crate::ota::{Sha256, STORE_PUT_MAX_BYTES};
+use crate::pool_wire::fast::FastColdRow;
 use crate::pool_wire::frame::{lz4_decode, FrameDirEntry, PackLayout, PackSection, PackTables, RecordEntry};
 use crate::pool_wire::index::{encode_index, sha256 as index_sha256, AppEntry, Binding, DataEntry, FunctionEntry, Index, PackEntry, Page, Section};
 use crate::pool_wire::page::{encode_catalog, encode_page, index_schema, page_head_len, seal_digest, Catalog, PageEntry, PageKind, PageTables,
     StoredSection, PAGED_SCHEMA};
 use crate::pool_wire::recipe::{AppKey, AppRecipe, Ordinals};
-use crate::pool_wire::record::{DataRecord, Record, RecordKind, StampedFnRecord};
+use crate::pool_wire::record::{startup, DataRecord, Record, RecordKind, StampedFnRecord, TargetArch};
 use crate::pool_wire::{crc32_ieee, crc32_ieee_update, to_usize, Cancel, Digest32, FileHeader, FileId16, FrameLocator, GenTuple, NeverCancel,
     PoolError, PoolFeatureFlags, PoolFile, PoolFileKind, PoolLease, PoolReader, PublishOutcome, SectionEncoding, SelectorV2, SourceFence,
     WireError, WireReader, WireWriter, SELECTOR_LEN};
@@ -56,7 +57,7 @@ use core::ops::Range;
 
 mod launch;
 mod images;
-pub(crate) use images::{EntryBytes, Imported, Transfer};
+pub(crate) use images::{inspect_stored_image, EntryBytes, Imported, Transfer};
 use images::PageStore;
 
 pub const MAGIC: &[u8; 8] = b"MKPJCP01";
@@ -389,6 +390,28 @@ fn check_cancel(cancel: &dyn Cancel) -> Result<(), ArchiveError> {
 
 pub(crate) fn wire_sha(bytes: &[u8]) -> Digest32 {
     Digest32(Sha256::digest(bytes))
+}
+
+pub(crate) struct WireSha;
+
+struct StreamSha(Sha256);
+
+impl crate::pool_wire::frame::Sha256Hasher for StreamSha {
+    fn update(&mut self, bytes: &[u8]) {
+        self.0.update(bytes);
+    }
+    fn finalize(self: alloc::boxed::Box<Self>) -> Digest32 {
+        Digest32(self.0.finalize())
+    }
+}
+
+impl crate::pool_wire::frame::Sha256 for WireSha {
+    fn sha256(&self, bytes: &[u8]) -> Digest32 {
+        wire_sha(bytes)
+    }
+    fn hasher(&self) -> Option<alloc::boxed::Box<dyn crate::pool_wire::frame::Sha256Hasher>> {
+        Some(alloc::boxed::Box::new(StreamSha(Sha256::new())))
+    }
 }
 
 fn wire_sha_parts(parts: &[&[u8]]) -> Digest32 {
@@ -920,11 +943,68 @@ impl<W: ArchiveSink> V2Writer<W> {
     }
 }
 
+/// The catalog chooses the record grammar before any pack bytes arrive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PackMode {
+    Standard,
+    Startup { arch: TargetArch },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StartupPackSummary {
+    arch: TargetArch,
+    inputs: Digest32,
+    count: u32,
+    max_slot: Option<u32>,
+    rows_sha256: Digest32,
+}
+
+struct StartupStream {
+    arch: TargetArch,
+    inputs: Digest32,
+    max_slot: Option<u32>,
+    rows: Sha256,
+}
+
+/// The same fixed-width commitment on both sides of the transfer. Placements
+/// are those of the canonical objects, not their sealed startup copies.
+fn hash_startup_winner(sha: &mut Sha256, slot: u32, row: &FastColdRow) {
+    sha.update(&slot.to_le_bytes());
+    for d in [&row.object_id, &row.sym, &row.family, &row.cert_digest, &row.dep_summary_digest] { sha.update(&d.0); }
+    for v in [row.pack_idx, row.frame_id, row.raw_off] { sha.update(&v.to_le_bytes()); }
+    sha.update(&row.raw_len.to_le_bytes());
+    sha.update(&row.code_len.to_le_bytes());
+    sha.update(&row.unwind_len.to_le_bytes());
+    sha.update(&row.verdict_packed.to_le_bytes());
+}
+
+impl StartupStream {
+    fn record(&mut self, ordinal: usize, e: &RecordEntry, span: &[u8]) -> Result<u32, WireError> {
+        use startup::Target;
+        if e.kind != RecordKind::Fn { return Err(WireError::Invalid { field: "startup record kind" }); }
+        let slot = u32::try_from(ordinal).map_err(|_| WireError::Overflow { field: "startup slot" })?;
+        if slot == 0 {
+            let mut r = WireReader::new(span);
+            if r.take(8)? != b"RLXSTP01" { return Err(WireError::Invalid { field: "startup magic" }); }
+            self.inputs = Digest32(r.array()?);
+        }
+        let body = startup::Body::decode(span, slot, e.id, self.inputs, self.arch, u32::MAX)?;
+        let targets = body.targets.iter().filter_map(|t| match *t {
+            Target::Slot(s) | Target::Callable(s) | Target::TierRec(s, _) => Some(s),
+            _ => None,
+        });
+        self.max_slot = self.max_slot.max(targets.chain(body.edges.iter().flatten().copied()).max());
+        hash_startup_winner(&mut self.rows, slot, &body.row);
+        Ok(body.abi)
+    }
+}
+
 /// The authenticated record directory and decoded frame boundaries. The
 /// record bytes themselves are discarded as soon as they have been checked.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PackFrames {
     head_sha: Digest32,
+    pub(crate) startup: Option<StartupPackSummary>,
     /// Union of the instruction sets and extensions actually emitted.
     architectures: u32,
     required: u32,
@@ -1021,14 +1101,23 @@ pub struct PackCheck {
     data_sha: Sha256,
     window: Vec<u8>,
     next_record: usize,
+    startup: Option<StartupStream>,
 }
 
 impl PackCheck {
     pub fn new(file_len: u64) -> Result<Self, WireError> {
+        Self::new_with_mode(file_len, PackMode::Standard)
+    }
+
+    pub fn new_with_mode(file_len: u64, mode: PackMode) -> Result<Self, WireError> {
         if file_len < PackLayout::HEAD_LEN as u64 {
             return Err(WireError::Truncated { at: 0, need: PackLayout::HEAD_LEN });
         }
         Ok(PackCheck {
+            startup: match mode {
+                PackMode::Standard => None,
+                PackMode::Startup { arch } => Some(StartupStream { arch, inputs: Digest32::ZERO, max_slot: None, rows: Sha256::new() }),
+            },
             architectures: 0, required: 0,
             file_len, seen: 0, phase: PackPhase::Head, head_sha: Digest32::ZERO, buf: Vec::new(), want: PackLayout::HEAD_LEN, layout: None, frames: Vec::new(),
             records: Vec::new(), initializers: Vec::new(), dicts: Vec::new(), frame: 0, data_sha: Sha256::new(), window: Vec::new(), next_record: 0,
@@ -1115,7 +1204,10 @@ impl PackCheck {
                         break;
                     }
                     let span = &self.window[start..start + len];
-                    if e.kind == RecordKind::Fn {
+                    if let Some(startup) = &mut self.startup {
+                        self.required |= startup.record(self.next_record, e, span)?;
+                        self.architectures |= 1 << (startup.arch as u16);
+                    } else if e.kind == RecordKind::Fn {
                         let body = match StampedFnRecord::decode_verified_parts(span, e.id, wire_sha_parts) {
                             Ok(rec) => {
                                 // The object digest covers the diagnostic tail. Check
@@ -1177,7 +1269,17 @@ impl PackCheck {
             end = end.checked_add(frame.raw_len).ok_or(WireError::Overflow { field: "frame stream" })?;
             ends.push(end);
         }
-        Ok(PackFrames { head_sha: self.head_sha, architectures: self.architectures, required: self.required, ends, records: self.records, initializers: self.initializers })
+        let startup = match self.startup {
+            None => None,
+            Some(stream) => {
+                let count = u32::try_from(self.next_record).map_err(|_| WireError::Overflow { field: "startup count" })?;
+                if count == 0 { return Err(WireError::Invalid { field: "empty startup pack" }); }
+                Some(StartupPackSummary { arch: stream.arch, inputs: stream.inputs, count, max_slot: stream.max_slot,
+                    rows_sha256: Digest32(stream.rows.finalize()) })
+            }
+        };
+        Ok(PackFrames { head_sha: self.head_sha, architectures: self.architectures, required: self.required, ends,
+            records: self.records, initializers: self.initializers, startup })
     }
 }
 
@@ -1237,7 +1339,7 @@ fn check_closed_root(index: &Index<'_>) -> Result<(), ArchiveError> {
     used.try_reserve_exact(packs).map_err(|_| WireError::NoRoom { at: 0, need: packs })?;
     used.resize(packs, false);
     for_each_locator(index, |loc, _| {
-        let i = pack_number(index, loc.pack_id).ok_or(ArchiveError::MissingPack(loc.pack_id))?;
+        let i = pack_number(Transfer::Flat(*index), loc.pack_id).ok_or(ArchiveError::MissingPack(loc.pack_id))?;
         used[i] = true;
         Ok(())
     })?;
@@ -1247,8 +1349,8 @@ fn check_closed_root(index: &Index<'_>) -> Result<(), ArchiveError> {
     Ok(())
 }
 
-fn pack_number(index: &Index<'_>, id: FileId16) -> Option<usize> {
-    let (mut lo, mut hi) = (0, index.count(Section::Packs));
+fn pack_number(index: Transfer<'_>, id: FileId16) -> Option<usize> {
+    let (mut lo, mut hi) = (0, index.pack_count());
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
         match index.pack(mid).ok()?.pack_id.cmp(&id) {
@@ -1264,6 +1366,7 @@ fn pack_number(index: &Index<'_>, id: FileId16) -> Option<usize> {
 pub(crate) fn check_locators(index: &Index<'_>, frames: &[(FileId16, PackFrames)]) -> Result<(), ArchiveError> {
     for_each_locator(index, |loc, target| {
         let i = frames.binary_search_by(|(id, _)| id.cmp(&loc.pack_id)).map_err(|_| ArchiveError::MissingPack(loc.pack_id))?;
+        if frames[i].1.startup.is_some() { return Err(invalid("ordinary index pack")); }
         frames[i].1.check_target(&loc, target)?;
         Ok(())
     })
@@ -1318,25 +1421,27 @@ pub fn export_v2<R: PoolReader, W: ArchiveSink>(
     let transfer = Transfer::decode(&archive.root, tuple, cancel)?;
     let mut entries = Vec::new();
     push(&mut entries, V2Entry { kind: V2Kind::Index, id: tuple.index_id, len: tuple.root_len, sha256: tuple.root_sha256 })?;
+    let mut packs = Vec::new();
     for i in 0..transfer.pack_count() {
         let p = transfer.pack(i)?;
-        push(&mut entries, V2Entry { kind: V2Kind::Pack, id: p.pack_id, len: p.file_len, sha256: p.sha256 })?;
+        let entry = V2Entry { kind: V2Kind::Pack, id: p.pack_id, len: p.file_len, sha256: p.sha256 };
+        push(&mut packs, (entry, transfer.pack_mode(p.pack_id)?))?;
+        push(&mut entries, entry)?;
     }
     for &page in &archive.pages { push(&mut entries, page)?; }
     if !archive.meta.is_empty() {
         push(&mut entries, V2Entry { kind: V2Kind::Meta, id: FileId16::ZERO, len: archive.meta.len() as u64, sha256: wire_sha(&archive.meta) })?;
     }
-    let packs: Vec<V2Entry> = entries.iter().filter(|e| e.kind == V2Kind::Pack).copied().collect();
     let mut w = V2Writer::new(sink, chunk_len, tuple, entries)?;
     w.write(&archive.root)?;
     w.end_entry()?;
     let mut buf = alloc_bytes(STREAM_PIECE as u64)?;
-    for e in &packs {
+    for (e, mode) in packs {
         let file = PoolFile { kind: PoolFileKind::Pack, id: e.id };
         if reader.file_len(lease, file)? != e.len {
             return Err(invalid("pack length"));
         }
-        let mut check = PackCheck::new(e.len)?;
+        let mut check = PackCheck::new_with_mode(e.len, mode)?;
         let mut off = 0;
         while off < e.len {
             check_cancel(cancel)?;
@@ -1530,7 +1635,14 @@ pub(crate) fn plan_import(
         None => import_catalog(generation, imported, retained.first(), catalog, mode, &mut pages, cancel)?,
     };
     let tuple = index_tuple(&root, generation, cancel)?;
-    Transfer::decode(&root, tuple, cancel)?;
+    let merged = Transfer::decode(&root, tuple, cancel)?;
+    if catalog.is_some() && mode == ImportMode::Merge {
+        // A retained page cannot share an incoming image's local namespace.
+        for i in 0..imported.pack_count() {
+            let pack = imported.pack(i)?;
+            if pack.pack_flags == PackEntry::STARTUP { merged.pack_mode(pack.pack_id)?; }
+        }
+    }
     if !fits_store_put(PoolKey::of(PoolFile { kind: PoolFileKind::Index, id: tuple.index_id }).as_bytes(), tuple.root_len) {
         return Err(ArchiveError::TooLarge { len: tuple.root_len });
     }
@@ -1541,7 +1653,7 @@ pub(crate) fn plan_import(
     SelectorV2::validate_advance(receiver.selector.as_ref(), &candidate)?;
     let mut held = Vec::new();
     for e in &packs {
-        let present = match held_root.as_ref().and_then(|r| pack_number(r, e.id).map(|i| r.pack(i as u64))).transpose()? {
+        let present = match held_root.as_ref().and_then(|r| pack_number(Transfer::Flat(*r), e.id).map(|i| r.pack(i as u64))).transpose()? {
             Some(row) if (row.file_len, row.sha256) == (e.len, e.sha256) => true,
             Some(_) => return Err(ArchiveError::Conflict("pack id")),
             None => false,
@@ -1661,7 +1773,7 @@ fn app_tables(apps: &mut [(AppEntry, &Index<'_>)], imported: &Index<'_>, retaine
     for id in pack_ids {
         let mut found: Option<PackEntry> = None;
         for src in core::iter::once(imported).chain(retained) {
-            if let Some(i) = pack_number(src, id) {
+            if let Some(i) = pack_number(Transfer::Flat(*src), id) {
                 let row = src.pack(i as u64)?;
                 match found {
                     Some(prev) if (prev.file_len, prev.sha256) != (row.file_len, row.sha256) => return Err(ArchiveError::Conflict("pack id")),
@@ -1932,7 +2044,7 @@ fn stage_archive<D: BlockDevice, S: ArchiveSource>(
         check_cancel(cancel)?;
         let e = *reader.current().filter(|e| e.kind == V2Kind::Pack).ok_or(invalid("pack entry"))?;
         let key = e.key().ok_or(invalid("pack entry"))?;
-        let mut check = PackCheck::new(e.len)?;
+        let mut check = PackCheck::new_with_mode(e.len, imported.pack_mode(e.id)?)?;
         if was_held || held_identically(store, &key, &e, bounce, cancel)? {
             reader.read_with(bounce, |bytes| check.feed(bytes).map_err(ArchiveError::from))?;
         } else {
@@ -1984,9 +2096,12 @@ impl<D: BlockDevice> PageStore for StorePages<'_, '_, D> {
                 snapshot
             }
         };
+        // A bounce at a time, so a large section read from slow media still feeds the watchdog.
         let mut done = 0;
         while done < out.len() {
-            let n = self.store.read_snapshot(&snapshot, offset + done as u64, &mut out[done..])?;
+            check_cancel(self.cancel)?;
+            let end = out.len().min(done + self.bounce.len());
+            let n = self.store.read_snapshot(&snapshot, offset + done as u64, &mut out[done..end])?;
             if n == 0 { return Err(invalid("image page length")); }
             done += n;
         }

@@ -126,6 +126,8 @@ pub(super) enum Found {
     UsbBlk(UsbBlkDeviceInfo),
     /// Virtual read-only `/proc/sys/kernel/random/boot_id`.
     BootId,
+    /// Virtual read-only `/proc/meminfo`.
+    MemInfo,
     Fixed(&'static [u8]),
     Ram(Arc<RamFile>),
     /// Layer 2: persistent `/overlay/src/<rel>` KV override for `/src/<rel>`.
@@ -193,6 +195,9 @@ pub(super) fn lookup(path: &[u8]) -> Option<Found> {
     }
     if path == PROC_BOOT_ID_PATH {
         return Some(Found::BootId);
+    }
+    if path == PROC_MEMINFO_PATH {
+        return Some(Found::MemInfo);
     }
     // Layer 1: in-memory RAM edits and tombstones.
     if let Some(fs) = ram_for_lookup(path) {
@@ -307,6 +312,7 @@ pub(super) fn list_dir(path: &[u8]) -> Option<Vec<(Vec<u8>, u8)>> {
         add(b"null", false);
     }
     if path == b"/proc" {
+        add(b"meminfo", false);
         add(b"sys", true);
     }
     if path == b"/proc/sys" {
@@ -322,16 +328,14 @@ pub(super) fn list_dir(path: &[u8]) -> Option<Vec<(Vec<u8>, u8)>> {
     let m = (prefix.starts_with(b"/src/") || prefix.starts_with(b"/overlay/")).then(mirror);
     if let Some(rel) = src_relative(path) {
         if let Ok(rel) = core::str::from_utf8(rel) {
-            if let Some(commercial) = git_mount(&GIT_COMMERCIAL_MOUNT) {
-                match rel {
-                    "" => add(b"apps", true),
-                    "apps" => add(b"commercial", true),
-                    _ => {
-                        if let Some(inner) = commercial_relative(rel) {
-                            commercial.list_entries(inner, &mut add);
-                        }
+            if matches!(rel, "" | "apps") {
+                for (name, _, slot) in NESTED_GIT {
+                    if git_mount(slot).is_some() {
+                        add(if rel.is_empty() { b"apps" } else { name.as_bytes() }, true);
                     }
                 }
+            } else if let Some((mount, inner)) = nested_git_path(rel) {
+                mount.list_entries(inner, &mut add);
             }
             if let Some(mount) = &gm {
                 mount.list_entries(rel, &mut add);

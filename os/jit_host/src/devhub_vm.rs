@@ -1,17 +1,23 @@
 //! Devhub commands run on MAVM PTYs. Each guest has one event consumer,
 //! independent of the number of leases and runs it serves.
 
-#![cfg_attr(not(all(not(test), target_arch = "aarch64", feature = "gpu-apple-agx")), forbid(unsafe_code))]
+#![forbid(unsafe_code)]
 
 use super::console_tail::ConsoleTail;
 use super::crash_reports::{self, CrashDir};
 use makepad_agent_vm::makepados_vm::{BuildGuest, MakepadOsVmBackend, MakepadOsVmTemplate};
 use makepad_agent_vm::proxy::EgressProxy;
 use makepad_agent_vm::vmm::src_pack_fs::SourceMount;
+use makepad_agent_vm::vmm::virtio_fs::LeaseMount;
 use makepad_agent_vm::supervisor::{HostEvent, HostSession, HostTransport, SendError, SessionEvent, SpawnRequest};
-use makepad_agent_vm::vmm::machine::{DeviceBus, LinuxDevices};
-use makepad_agent_vm_proto::{SIGKILL, SIGTERM, STREAM_SURFACE};
-use makepad_devhub::lease::runner::{RunId, RunLane, RunPoll, RunSpec, Runner};
+use makepad_agent_vm::vmm::{HypervisorBackend, machine::LinuxDevices, vsock_bridge::VsockBridge};
+#[cfg(not(target_arch = "aarch64"))]
+pub(crate) use makepad_agent_vm::vmm::machine::{DeviceBus, LinuxMachine as Machine};
+#[cfg(target_arch = "aarch64")]
+pub(crate) use makepad_agent_vm::vmm::machine::{ArmDeviceBus as DeviceBus, LinuxMachineArm64 as Machine};
+use makepad_agent_vm_proto::{BUILD_ENV, BUILD_MOUNTS, BUILD_ROOT, SIGKILL, SIGTERM, STREAM_SURFACE};
+use makepad_devhub::lease::runner::{RunId, RunLane, RunPoll, RunSpec, Runner, VmGpu};
+use makepad_devhub::lease::VmPool;
 use makepad_devhub::node::CrashReport;
 use std::collections::HashMap;
 use std::fs::File;
@@ -21,24 +27,32 @@ use std::sync::mpsc::{sync_channel, Receiver};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-#[cfg(all(not(test), target_arch = "aarch64", feature = "gpu-apple-agx"))]
-#[path = "makepados_vm.rs"]
-pub mod makepados_vm;
+#[cfg(all(not(test), any(
+    all(target_arch = "aarch64", feature = "gpu-apple-agx"),
+    all(target_arch = "x86_64", feature = "gpu-pci"),
+)))]
+use crate::makepados_vm;
 
 // Only a provisioned backend can vouch for the guest transport. The host
 // display's device name says nothing about Stage-2 or the guest driver.
 pub fn vm_vulkan_name(vm: &VmRunner) -> &'static str {
-    if vm.leases.try_lock().is_ok_and(|leases| leases.is_empty() && vm.backend.venus_ready()) {
-        "venus"
-    } else { "" }
+    if vm.capacity().is_some_and(|(_, p)| p.ready(VmGpu::Venus)) { "venus" } else { "" }
 }
 
 /// Published only after the provisioned guest or its template is ready.
 pub static NODE_VM: OnceLock<Arc<VmRunner>> = OnceLock::new();
 
+/// Each disposable machine has its own mounts, even when RAM and disks
+/// start from the same frozen template.
+#[derive(Clone, Default)]
+pub struct BuildMounts {
+    pub source: SourceMount,
+    pub lease: LeaseMount,
+}
+
 type Wake = Arc<dyn Fn() + Send + Sync>;
 type VmGuard = Box<dyn Send>;
-type CloneVm = dyn Fn(&str, SourceMount, Wake) -> io::Result<CloneSession> + Send + Sync;
+type CloneVm = dyn Fn(&str, BuildMounts, Wake) -> io::Result<CloneSession> + Send + Sync;
 
 // Dropping the lease guard stops the machine immediately. Its owner
 // stays on the session worker for the potentially slow vCPU and I/O joins.
@@ -49,7 +63,8 @@ impl Drop for StopVm {
 }
 
 struct CloneSession {
-    guard: VmGuard,
+    /// Cold boots publish this before waiting for the agent.
+    guard: Option<VmGuard>,
     host: HostSession,
     owner: Box<dyn GuestOwner>,
     console: Option<ConsoleTail>,
@@ -61,7 +76,7 @@ trait GuestOwner: Send {
     fn stop(&mut self) -> Option<String>;
 }
 
-impl GuestOwner for MakepadOsVmBackend {
+impl GuestOwner for MakepadOsVmBackend<DeviceBus> {
     fn stop(&mut self) -> Option<String> {
         self.stop_force();
         self.last_crash_report().map(|r| r.to_string())
@@ -117,11 +132,9 @@ impl Postmortem {
 trait VmLeaseBackend: Send + Sync {
     fn idle(&self) {}
     fn healthy(&self) -> bool { true }
-    fn exclusive(&self) -> bool { false }
-    fn ram_bytes(&self) -> u64 { 0 }
-    fn venus_ready(&self) -> bool { false }
+    fn reserve(&self, _held: u64) -> Result<u64, String> { Ok(0) }
+    fn capacity(&self, _held: u64, _exclusive: Option<&ExclusiveBoot>) -> Option<(f64, VmPool)> { None }
     fn acquire_gpu(&self, _lease: &str) -> Result<Arc<Guest>, String> { Err("VM GPU unavailable".into()) }
-    fn retire(self: Box<Self>) -> io::Result<()> { Ok(()) }
     fn acquire(&self, lease: &str) -> Result<Arc<Guest>, String>;
 }
 
@@ -129,6 +142,8 @@ const BOOT: Duration = Duration::from_secs(60);
 const GIB: u64 = 1 << 30;
 const RESERVE: u64 = 2 * GIB;
 const RECLAIM: u64 = 3 * GIB;
+/// The least RAM of a host whose VM pool grows while no native domain runs.
+const GROWS: u64 = 24 * GIB;
 
 #[derive(Clone, Copy)]
 struct Budget {
@@ -139,9 +154,11 @@ struct Budget {
 
 impl Budget {
     fn size(self) -> u64 {
-        // Preserve room for the desktop and a native domain on smaller hosts.
-        let share = if self.compiling { self.total / 4 } else { self.total / 8 * 3 };
-        share.min(if self.compiling { 4 * GIB } else { 6 * GIB }) & !((2 << 20) - 1)
+        // Preserve room for the desktop and a native domain on smaller hosts. Those keep
+        // one size: each domain would evict the larger template and force a boot.
+        let small = self.compiling || self.total < GROWS;
+        let share = if small { self.total / 4 } else { self.total / 8 * 3 };
+        share.min(if small { 4 * GIB } else { 6 * GIB }) & !((2 << 20) - 1)
     }
 
     fn admit(self, additional: u64) -> Result<(), String> {
@@ -152,34 +169,160 @@ impl Budget {
     }
 }
 
+/// The frame provider, guest roots and BAR backing must all fit beside
+/// the immutable guest RAM and its private target within one reservation.
+fn cpu_budget(bytes: u64, gpu: bool) -> u64 {
+    if gpu { (bytes / 4 * 3) & !((2 << 20) - 1) } else { bytes }
+}
+
+/// Whether a guest kernel has the VirtIO GPU driver, by the driver's name in its image. Only an
+/// uncompressed image can be searched, and an arm64 `Image` always is one: an x86 `bzImage`
+/// is taken to have it. A guest without it needs no RAM held back for a GPU.
+fn drives_gpu(kernel: &[u8]) -> bool {
+    const NAME: &[u8] = b"virtio_gpu";
+    makepad_os_core::arm64::ImageHeader::parse(kernel).is_err() || kernel.windows(NAME.len()).any(|w| w == NAME)
+}
+
+/// The vCPUs of a guest that `BuildGuest::vcpus` allows `cpus`. An arm64 host's cores are not
+/// alike: the guest gets two in five, 4 of a 10-core M4, and the host keeps the rest.
+fn guest_cpus(cpus: u32, host_cores: u32, arm: bool) -> u32 {
+    if arm { cpus.min((host_cores * 2 / 5).max(1)) } else { cpus }
+}
+
+#[cfg(any(test, all(target_arch = "x86_64", feature = "gpu-pci")))]
+fn exclusive_ram(reserved: u64, overlay: u64) -> u64 {
+    use makepad_agent_vm::vmm::guest_mem::{RamLayout, RAM_MIN};
+    let bytes = BuildGuest::ram_bytes(reserved).min(reserved.saturating_sub(overlay));
+    if bytes < RAM_MIN { 0 } else { RamLayout::for_ram_bytes(bytes).total() }
+}
+
+#[cfg(not(test))]
+#[derive(Clone, Copy)]
+struct GpuHost {
+    healthy: fn() -> bool,
+    attach: fn(&mut dyn HypervisorBackend, &mut Machine, &VsockBridge, u64) -> io::Result<()>,
+}
+
 struct GpuBoot {
     healthy: Box<dyn Fn() -> bool + Send + Sync>,
+    verified: OnceLock<bool>,
     open: Arc<CloneVm>,
     crashes: Crashes,
 }
 
-struct Prepared {
-    backend: Box<dyn VmLeaseBackend>,
-    bytes: u64,
-    template: bool,
+impl GpuBoot {
+    /// Check PID 1 and the Linux driver on a disposable clone before
+    /// announcing the capability. No workspace or target is mounted.
+    fn verify(&self) -> io::Result<()> {
+        let (guest, events) = Guest::new(BuildMounts::default());
+        let CloneSession { guard, host, mut owner, console } =
+            (self.open)("gpu-probe", guest.mount.clone(), guest.wake.clone())?;
+        let session = Session::new(host, guest.wake.clone());
+        let result = session.resume(&guest.state, &events, BOOT)
+            .and_then(|()| session.probe_gpu(&guest.state, &events, BOOT, None));
+        session.host.close();
+        drop(guard);
+        let crash = owner.stop();
+        drop(owner);
+        if let Err(e) = result {
+            let tail = console.map_or_else(Vec::new, ConsoleTail::finish);
+            return Err(io::Error::other(crash_reports::vm_report("GPU probe", &[], &e.to_string(), crash.as_deref(), &tail)));
+        }
+        Ok(())
+    }
 }
 
-/// Only one filesystem may own the persistent target disk. A warm guest is
-/// consumed by its first lease so the next lease never inherits Linux caches.
+/// Only a private boot has stable DMA backing. A cold grant never takes
+/// the warm CPU machine, mutates a template or inherits shared GPU frames.
+struct ExclusiveBoot {
+    ready: Box<dyn Fn() -> bool + Send + Sync>,
+    acquire: Box<dyn Fn(&str, u64) -> Result<Arc<Guest>, String> + Send + Sync>,
+}
+
+struct Prepared {
+    backend: Box<dyn VmLeaseBackend>,
+    /// The boot allowance used to size guest RAM and the optional GPU.
+    bytes: u64,
+    /// RAM needed if the guest writes every block in its private disk.
+    overlay: u64,
+    template: bool,
+    gpu: Option<Arc<GpuBoot>>,
+}
+
+impl Prepared {
+    fn ram(&self) -> u64 { BuildGuest::ram_bytes(cpu_budget(self.bytes, self.gpu.is_some())) }
+
+    fn reservation(&self) -> u64 {
+        // Reuse the disk allowance already in the boot budget. A large
+        // target consumes more host RAM, never the guest's advertised RAM.
+        let cpu = cpu_budget(self.bytes, self.gpu.is_some());
+        self.bytes.saturating_add(self.overlay.saturating_sub(cpu - self.ram()))
+    }
+
+    fn slots(&self, budget: Budget) -> u32 {
+        // One handle and the immutable backing stay with a template.
+        // An unfrozen guest is consumed whole and cannot be shared.
+        if !self.template { return u32::from(self.reservation() <= budget.total.saturating_sub(RESERVE)); }
+        let count = budget.total.saturating_sub(RESERVE + self.ram()) / self.reservation();
+        count.min((makepad_os_core::hv::HV_MAX_VMS - 1) as u64) as u32
+    }
+
+    fn admit(&self, budget: Budget, held: u64) -> Result<(), String> {
+        if self.bytes == 0 || self.bytes > budget.size() { return Err("busy: VM budget changed".into()); }
+        if held >= self.reservation().saturating_mul(self.slots(budget) as u64) { return Err("busy: all VM slots reserved".into()); }
+        // Warm RAM is already committed. Two simultaneous clones can
+        // both be nearly free at admission, then dirty all their private RAM.
+        let resident = if self.template { 0 } else { self.ram() };
+        budget.admit(held.saturating_add(self.reservation().saturating_sub(resident)))
+    }
+}
+
+/// A warm guest is consumed by its first lease. A template gives each
+/// lease private RAM and a separate writable view of the same disk base.
 struct Pool {
     budget: Arc<dyn Fn() -> Budget + Send + Sync>,
     prepare: Arc<dyn Fn(u64) -> io::Result<Prepared> + Send + Sync>,
     ready: Arc<Mutex<Option<Prepared>>>,
     warming: Arc<AtomicBool>,
-    gpu: Option<GpuBoot>,
 }
 
 impl Pool {
-    fn gpu_ready(&self, vm: &Prepared) -> bool {
-        let Some(gpu) = &self.gpu else { return false };
-        let budget = (self.budget)();
-        !self.warming.load(Ordering::Acquire) && !vm.template && budget.free >= RECLAIM
-            && vm.bytes <= budget.size() && vm.backend.healthy() && (gpu.healthy)()
+    fn boot(budget: Arc<dyn Fn() -> Budget + Send + Sync>,
+        prepare: impl Fn(u64) -> io::Result<Prepared> + Send + Sync + 'static) -> io::Result<Self> {
+        let initial = budget();
+        let bytes = initial.size();
+        // Keep the probed pool in the idle path through startup memory
+        // pressure. A failed image boot is still reported to the caller.
+        let vm = match initial.admit(bytes) {
+            Ok(()) => Some(prepare(bytes)?),
+            Err(reason) => {
+                eprintln!("[devhub] VM boot deferred: {reason}");
+                None
+            }
+        };
+        Ok(Self { budget, prepare: Arc::new(prepare), ready: Arc::new(Mutex::new(vm)), warming: Arc::default() })
+    }
+
+    fn gpu_ready(&self, vm: &Prepared, budget: Budget) -> bool {
+        let Some(gpu) = &vm.gpu else { return false };
+        vm.template && !self.warming.load(Ordering::Acquire) && gpu.verified.get() == Some(&true)
+            && vm.bytes <= budget.size() && budget.admit(vm.reservation()).is_ok() && vm.backend.healthy() && (gpu.healthy)()
+    }
+
+    fn verify_gpu(&self, vm: &Prepared, budget: Budget) {
+        let Some(gpu) = &vm.gpu else { return };
+        if !vm.template || gpu.verified.get().is_some() || !(gpu.healthy)()
+            || budget.admit(vm.reservation()).is_err() || self.warming.swap(true, Ordering::AcqRel) { return; }
+        let (gpu, warming) = (gpu.clone(), self.warming.clone());
+        if let Err(e) = std::thread::Builder::new().name("devhub-gpu-probe".into()).spawn(move || {
+            let result = gpu.verify();
+            let _ = gpu.verified.set(result.is_ok());
+            if let Err(e) = result { eprintln!("[devhub] GPU template unavailable: {e}"); }
+            warming.store(false, Ordering::Release);
+        }) {
+            self.warming.store(false, Ordering::Release);
+            eprintln!("[devhub] GPU probe worker: {e}");
+        }
     }
 
     fn replenish(&self, budget: Budget) {
@@ -187,11 +330,12 @@ impl Pool {
         if budget.admit(bytes).is_err() || self.warming.swap(true, Ordering::AcqRel) { return; }
         let (ready, prepare, warming) = (self.ready.clone(), self.prepare.clone(), self.warming.clone());
         if let Err(e) = std::thread::Builder::new().name("devhub-boot".into()).spawn(move || {
-            match prepare(bytes) {
-                Ok(vm) => *ready.lock().unwrap() = Some(vm),
+            let result = prepare(bytes).map(|vm| *ready.lock().unwrap() = Some(vm));
+            warming.store(false, Ordering::Release);
+            match result {
+                Ok(()) => eprintln!("[devhub] VM pool replenished, reservation {bytes} bytes"),
                 Err(e) => eprintln!("[devhub] VM boot: {e}"),
             }
-            warming.store(false, Ordering::Release);
         }) {
             self.warming.store(false, Ordering::Release);
             eprintln!("[devhub] VM worker: {e}");
@@ -200,37 +344,58 @@ impl Pool {
 }
 
 impl VmLeaseBackend for Pool {
-    fn exclusive(&self) -> bool { true }
-    fn ram_bytes(&self) -> u64 { (self.budget)().size() }
+    fn reserve(&self, held: u64) -> Result<u64, String> {
+        let budget = (self.budget)();
+        let ready = self.ready.try_lock().map_err(|_| "busy: VM pool")?;
+        let Some(vm) = ready.as_ref() else {
+            if held == 0 { self.replenish(budget); }
+            return Err("busy: preparing a VM".into());
+        };
+        // A larger idle allowance does not enlarge an existing guest.
+        vm.admit(budget, held)?;
+        Ok(vm.reservation())
+    }
 
-    fn venus_ready(&self) -> bool {
-        self.ready.try_lock().is_ok_and(|ready| ready.as_ref().is_some_and(|vm| self.gpu_ready(vm)))
+    fn capacity(&self, held: u64, exclusive: Option<&ExclusiveBoot>) -> Option<(f64, VmPool)> {
+        let ready = self.ready.try_lock().ok()?;
+        let vm = ready.as_ref()?;
+        let budget = (self.budget)();
+        if vm.bytes == 0 || vm.bytes > budget.size() { return None; }
+        let slots = vm.slots(budget);
+        if slots == 0 { return None; }
+        let venus = vm.template && vm.gpu.as_ref().is_some_and(|g| g.verified.get() == Some(&true));
+        let mut pool = VmPool::new(slots, vm.reservation() as f64 / GIB as f64, venus, exclusive.is_some());
+        pool.cpu_ready = !self.warming.load(Ordering::Acquire) && vm.backend.healthy()
+            && vm.admit(budget, held).is_ok();
+        pool.venus_ready = self.gpu_ready(vm, budget);
+        pool.exclusive_ready = held == 0 && !self.warming.load(Ordering::Acquire)
+            && budget.admit(vm.reservation()).is_ok() && exclusive.is_some_and(|p| (p.ready)());
+        Some((vm.ram() as f64 / GIB as f64, pool))
     }
 
     fn acquire_gpu(&self, lease: &str) -> Result<Arc<Guest>, String> {
-        let mut ready = self.ready.try_lock().map_err(|_| "busy: VM pool")?;
-        if !ready.as_ref().is_some_and(|vm| self.gpu_ready(vm)) {
-            return Err("busy: VM GPU unavailable".into());
-        }
-        let gpu = self.gpu.as_ref().ok_or("VM GPU unavailable")?;
-        let warm = ready.take().ok_or("missing warm guest")?;
-        let open = gpu.open.clone();
-        Disposable::spawn(lease, BOOT, gpu.crashes.clone(), true, move |id, mount, wake| {
-            warm.backend.retire()?;
-            open(id, mount, wake)
-        })
+        let ready = self.ready.try_lock().map_err(|_| "busy: VM pool")?;
+        let vm = ready.as_ref().filter(|vm| self.gpu_ready(vm, (self.budget)())).ok_or("busy: VM GPU unavailable")?;
+        let gpu = vm.gpu.as_ref().ok_or("VM GPU unavailable")?;
+        Disposable::spawn(lease, BOOT, gpu.crashes.clone(), GuestSetup::Gpu, gpu.open.clone())
     }
 
     fn idle(&self) {
+        if self.warming.load(Ordering::Acquire) { return; }
         let budget = (self.budget)();
         let mut ready = self.ready.lock().unwrap();
         if budget.free < RECLAIM || ready.as_ref().is_some_and(|v| v.bytes > budget.size() || !v.backend.healthy()) {
             ready.take();
         }
-        if ready.is_none() && budget.free >= budget.size() + RECLAIM { self.replenish(budget); }
+        if let Some(vm) = ready.as_ref() {
+            self.verify_gpu(vm, budget);
+        } else if budget.free >= budget.size() + RECLAIM {
+            self.replenish(budget);
+        }
     }
 
     fn acquire(&self, lease: &str) -> Result<Arc<Guest>, String> {
+        if self.warming.load(Ordering::Acquire) { return Err("busy: preparing a VM".into()); }
         let budget = (self.budget)();
         let mut ready = self.ready.lock().unwrap();
         if ready.as_ref().is_some_and(|v| v.bytes > budget.size() || budget.free < RESERVE) {
@@ -241,8 +406,7 @@ impl VmLeaseBackend for Pool {
             self.replenish(budget);
             return Err("busy: preparing a VM".into());
         };
-        // A warm VM is already charged to free_frames. A clone can dirty every page.
-        budget.admit(if vm.template { vm.bytes } else { 0 })?;
+        vm.admit(budget, 0)?;
         let guest = vm.backend.acquire(lease);
         if !vm.template || guest.is_err() { ready.take(); }
         guest
@@ -250,7 +414,23 @@ impl VmLeaseBackend for Pool {
 }
 
 impl VmRunner {
-    pub(super) fn ram_gb(&self) -> f64 { self.backend.ram_bytes() as f64 / GIB as f64 }
+    pub(super) fn cores(&self) -> u32 { self.cores }
+
+    /// A busy pool keeps its last measured shape so a waiting request
+    /// stays eligible, but cannot obtain a grant from a stale reading.
+    pub(super) fn capacity(&self) -> Option<(f64, VmPool)> {
+        let mut previous = self.previous.try_lock().ok()?;
+        if let Ok(leases) = self.leases.try_lock() {
+            let held = leases.values().fold(0u64, |sum, l| sum.saturating_add(l.reserved));
+            if let Some((ram, mut pool)) = self.backend.capacity(held, self.exclusive.as_ref()) {
+                pool.venus_ready &= leases.is_empty();
+                pool.cpu_ready &= leases.len() < pool.slots as usize && leases.values().all(|l| l.gpu == VmGpu::None);
+                *previous = Some((ram, pool));
+                return *previous;
+            }
+        }
+        previous.map(|(ram, p)| (ram, VmPool { cpu_ready: false, venus_ready: false, exclusive_ready: false, ..p }))
+    }
 
     pub(super) fn idle(&self) {
         if let Ok(leases) = self.leases.try_lock() {
@@ -259,10 +439,11 @@ impl VmRunner {
     }
 }
 
-fn probe<T>(create: impl FnOnce() -> Result<T, makepad_agent_vm::vmm::VmmError>, images: impl FnOnce() -> bool) -> io::Result<bool> {
+/// `Err` inside says why this node has no VM: no hypervisor, or what `images` misses.
+fn probe<T>(create: impl FnOnce() -> Result<T, makepad_agent_vm::vmm::VmmError>, images: impl FnOnce() -> Result<(), String>) -> io::Result<Result<(), String>> {
     match create() {
         Ok(vm) => drop(vm),
-        Err(makepad_agent_vm::vmm::VmmError::Hv(-38)) => return Ok(false),
+        Err(makepad_agent_vm::vmm::VmmError::Hv(-38)) => return Ok(Err("no hypervisor: this boot has no EL2, SVM or VT-x for guests".into())),
         Err(e) => return Err(io::Error::other(format!("vm_create: {e:?}"))),
     }
     Ok(images())
@@ -277,24 +458,17 @@ pub(super) use provision::provision;
 #[cfg(not(test))]
 mod provision {
     use super::*;
-    use makepad_agent_vm::vmm::{HypervisorBackend, VmmError, virtio_blk::{StoreExtentIo, StoreExtentBackend}};
+    use makepad_agent_vm::vmm::{HypervisorBackend, VmmError, cow_block::{CowDisk, RamDelta},
+        virtio_blk::{BlockBackend, StoreExtentIo, StoreExtentBackend}};
     use makepad_os_core::abi::KernelPalTable;
+    use makepad_os_core::store::{VM_ROOTFS_EXTENT_ID as ROOT, VM_TARGET_EXTENT_ID as TARGET};
 
-    type Machine = (Box<dyn HypervisorBackend + Send>, Box<dyn Fn() + Send>);
-    pub type Factory = Box<dyn Fn() -> Result<Machine, VmmError> + Send + Sync>;
-    const ROOT: u64 = u64::from_be_bytes(*b"MKPVMRT1");
-    const TARGET: u64 = u64::from_be_bytes(*b"MKPVMTG1");
+    pub type Factory = Box<dyn Fn() -> Result<Box<dyn HypervisorBackend + Send>, VmmError> + Send + Sync>;
+    type Target = CowDisk<StoreExtentBackend<Store>, RamDelta>;
 
+    #[derive(Clone)]
     struct Store {
         pal: &'static KernelPalTable,
-        // All disk I/O, including the last flush on the I/O worker, owns this token.
-        writer: Option<Arc<AtomicBool>>,
-    }
-
-    impl Drop for Store {
-        fn drop(&mut self) {
-            if let Some(writer) = &self.writer { writer.store(false, Ordering::Release); }
-        }
     }
 
     impl StoreExtentIo for Store {
@@ -302,37 +476,39 @@ mod provision {
             (self.pal.store_read_ext)(lba, dst.as_mut_ptr(), dst.len()) == 0
         }
 
-        fn write_blocks(&mut self, lba: u64, src: &[u8], flush: bool) -> bool {
-            if self.writer.is_none() { return src.is_empty(); }
-            (self.pal.store_write_ext)(lba, src.as_ptr(), src.len(), u32::from(flush)) == 0
+        // The build service has read-only handles to both provisioned extents.
+        fn write_blocks(&mut self, _: u64, src: &[u8], _: bool) -> bool {
+            src.is_empty()
         }
     }
 
     struct Images {
         pal: &'static KernelPalTable,
-        writer: Arc<AtomicBool>,
+        cores: u32,
         create: Factory,
+        gpu: Option<GpuHost>,
         crashes: Crashes,
     }
 
     impl Images {
-        fn disk(&self, id: u64) -> io::Result<StoreExtentBackend<Store>> {
+        fn disk(pal: &'static KernelPalTable, id: u64) -> io::Result<StoreExtentBackend<Store>> {
             let (mut lba, mut blocks, mut len) = (0, 0, 0);
-            if (self.pal.store_find_extent)(id, &mut lba, &mut blocks, &mut len) != 0 || len < 512 {
+            if (pal.store_find_extent)(id, &mut lba, &mut blocks, &mut len) != 0 || len < 512 {
                 return Err(io::Error::new(io::ErrorKind::NotFound, "missing VM disk"));
             }
-            let writer = if id == TARGET {
-                if self.writer.swap(true, Ordering::AcqRel) {
-                    return Err(io::Error::new(io::ErrorKind::WouldBlock, "VM target still in use"));
-                }
-                Some(self.writer.clone())
-            } else { None };
-            StoreExtentBackend::new(Store { pal: self.pal, writer }, lba, blocks, len)
+            StoreExtentBackend::new(Store { pal }, lba, blocks, len)
                 .ok_or_else(|| io::Error::other("invalid VM extent"))
         }
 
-        fn guest(&self, bytes: u64, mount: &SourceMount) -> io::Result<BuildGuest> {
-            Ok(BuildGuest::new(bytes, Box::new(self.disk(ROOT)?), Box::new(self.disk(TARGET)?), mount))
+        fn target(&self) -> io::Result<(Target, u64)> {
+            CowDisk::with_full_overlay(Self::disk(self.pal, TARGET)?)
+                .ok_or_else(|| io::Error::other("invalid VM target overlay size"))
+        }
+
+        fn guest(&self, ram: u64, mount: &BuildMounts, target: impl BlockBackend + 'static) -> io::Result<BuildGuest> {
+            if ram < makepad_agent_vm::vmm::guest_mem::RAM_MIN { return Err(io::Error::other("insufficient VM RAM")); }
+            Ok(BuildGuest::new(ram, self.cores,
+                Box::new(Self::disk(self.pal, ROOT)?), Box::new(target), &mount.source, &mount.lease))
         }
 
         fn images() -> io::Result<(Vec<u8>, Option<Vec<u8>>)> {
@@ -345,110 +521,183 @@ mod provision {
             Ok((kernel, initrd))
         }
 
-        #[cfg(all(target_arch = "aarch64", feature = "gpu-apple-agx"))]
-        fn gpu_boot(self: &Arc<Self>, budget: Arc<dyn Fn() -> Budget + Send + Sync>) -> Option<GpuBoot> {
-            if !arm::supports_frames(self.pal) { return None }
+        fn gpu_boot(_pal: &'static KernelPalTable) -> Option<GpuHost> {
+            #[cfg(any(
+                all(target_arch = "aarch64", feature = "gpu-apple-agx"),
+                all(target_arch = "x86_64", feature = "gpu-pci"),
+            ))]
+            if crate::pal_hypervisor::PalHypervisor::supports_frames(_pal)
+                && (cfg!(target_arch = "aarch64") || makepados_vm::healthy())
+            {
+                return Some(GpuHost { healthy: makepados_vm::healthy, attach: makepados_vm::attach_venus });
+            }
+            None
+        }
+
+        #[cfg(all(target_arch = "x86_64", feature = "gpu-pci"))]
+        fn exclusive(self: &Arc<Self>, budget: Arc<dyn Fn() -> Budget + Send + Sync>) -> Option<ExclusiveBoot> {
+            use crate::{gpu_registry::GPU_REGISTRY, pal_hypervisor::PalHypervisor};
+            let registry = GPU_REGISTRY.get()?;
+            let candidates = PalHypervisor::pci_candidates(self.pal, registry);
+            if candidates.is_empty() { return None; }
+            let eligible = candidates.clone();
             let images = self.clone();
-            Some(GpuBoot {
-                healthy: Box::new(makepados_vm::healthy),
-                crashes: self.crashes.clone(),
-                open: Arc::new(move |_, mount, wake| {
-                    let (kernel, initrd) = Self::images()?;
-                    let budget = budget();
-                    let bytes = budget.size();
-                    budget.admit(bytes).map_err(io::Error::other)?;
-                    // Keep the entire GPU working set inside the existing VM
-                    // allowance, even while a domain is compiling.
-                    let ram = (bytes * 3 / 4) & !((2 << 20) - 1);
-                    let guest = images.guest(ram, &mount)?;
-                    let vm = makepados_vm::boot_venus(images.pal, guest, &kernel, initrd.as_deref(), bytes - ram)?;
-                    let host = HostSession::start(vm.accept_agent(BOOT)?, BuildGuest::proxy(), wake)?;
-                    BuildGuest::seed(&host, 1)?;
-                    Ok(CloneSession { guard: Box::new(()), owner: Box::new(vm), host, console: None })
+            Some(ExclusiveBoot {
+                ready: Box::new(move || eligible.iter().any(|&i| registry.exclusive_available(i))),
+                acquire: Box::new(move |lease, bytes| {
+                    budget().admit(bytes)?;
+                    let reserved = candidates.iter().find_map(|&i| registry.try_exclusive_vm(i).ok())
+                        .ok_or("busy: no isolated PCI GPU available")?;
+                    let adapter = registry.pci(reserved.index()).ok_or("PCI adapter disappeared")?;
+                    let setup = GuestSetup::Exclusive(adapter.desc.vendor_id, adapter.desc.device_id);
+                    let images = images.clone();
+                    Disposable::start(lease, BOOT, images.crashes.clone(), setup, move |id, mount, wake, state| {
+                        let (kernel, initrd) = Self::images()?;
+                        state.active()?;
+                        let (target, overlay) = images.target()?;
+                        let guest = images.guest(exclusive_ram(bytes, overlay), &mount, target)?;
+                        let hv = PalHypervisor::create_exclusive(images.pal, reserved, state.stop.clone())
+                            .map_err(|e| io::Error::other(format!("private VM: {e:?}")))?;
+                        let mut vm = guest.boot(Box::new(hv), &kernel, initrd.as_deref())?;
+                        state.arm(Box::new(StopVm(vm.machine().clone())))?;
+                        let console = vm.take_console().map(ConsoleTail::follow).transpose()?;
+                        let connect = || {
+                            let transport = vm.accept_agent(BOOT)?.ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "PCI guest agent"))?;
+                            state.active()?;
+                            let host = HostSession::start(transport, BuildGuest::proxy(), wake)?;
+                            BuildGuest::seed(&host, 1)?;
+                            Ok::<_, io::Error>(host)
+                        };
+                        match connect() {
+                            Ok(host) => Ok(CloneSession { guard: None, host, owner: Box::new(vm), console }),
+                            Err(e) => {
+                                if state.active().is_ok() {
+                                    let report = Postmortem { guest: format!("lease {id}"), owner: Some(Box::new(vm)),
+                                        console, crashes: images.crashes.clone() };
+                                    report.file(&[], &format!("PCI VM boot: {e}"));
+                                }
+                                Err(e)
+                            }
+                        }
+                    })
                 }),
             })
         }
 
         fn prepare(self: &Arc<Self>, bytes: u64) -> io::Result<Prepared> {
             let (kernel, initrd) = Self::images()?;
-            let mount = SourceMount::default();
+            let cpu = cpu_budget(bytes, self.gpu.is_some());
+            let ram = BuildGuest::ram_bytes(cpu);
             let boot = || {
-                let guest = self.guest(bytes, &mount)?;
-                let (hv, kick) = (self.create)().map_err(|e| io::Error::other(format!("vm_create: {e:?}")))?;
-                #[cfg(target_arch = "aarch64")]
-                { guest.boot(hv, &kernel, initrd.as_deref(), kick) }
-                #[cfg(not(target_arch = "aarch64"))]
-                { drop(kick); guest.boot(hv, &kernel, initrd.as_deref()) }
+                let mount = BuildMounts::default();
+                let (target, overlay) = self.target()?;
+                eprintln!("[devhub] VM guest RAM {ram} bytes, target {} bytes, private disk reservation {overlay} bytes", target.len());
+                let target = Arc::new(Mutex::new(target));
+                let guest = self.guest(ram, &mount, target.clone())?;
+                let hv = (self.create)().map_err(|e| io::Error::other(format!("vm_create: {e:?}")))?;
+                let vm = guest.boot(hv, &kernel, initrd.as_deref())?;
+                Ok::<_, io::Error>((vm, mount, target, overlay))
             };
-            let vm = boot()?;
-            // Only the SMP device bus currently supports saving all interrupt and
-            // device state. Never restore an ARM guest from an x86 MachineState.
-            #[cfg(not(target_arch = "aarch64"))]
-            let vm = if self.pal.version >= 15 {
+            let (vm, mount, target, overlay) = boot()?;
+            let (mut vm, mount, overlay) = if self.pal.version >= 15 {
                 match vm.freeze(BOOT).and_then(|template| { template.check_clone()?; Ok(template) }) {
                     Ok(template) => {
+                        // The block worker saves the transport and disk identity only.
+                        // Its quiesced overlay belongs beside the frozen RAM.
+                        let frozen = Arc::try_unwrap(target).map_err(|_| io::Error::other("VM target still active"))?
+                            .into_inner().map_err(|_| io::Error::other("VM target failed"))?;
+                        let template = Arc::new(template);
                         let images = self.clone();
-                        let runner = VmRunner::from_template(Arc::new(template), move |_, mount| {
-                            Ok(images.guest(bytes, &mount)?.devices)
-                        }, BOOT);
+                        let frozen = Arc::new(frozen);
+                        let devices = move |_: &str, mount: BuildMounts| Ok(images.guest(ram, &mount, frozen.fork())?.devices);
+                        let runner = VmRunner::from_template(template.clone(), devices.clone(), BOOT);
+                        let gpu = self.gpu.map(|host| Arc::new(GpuBoot {
+                            healthy: Box::new(host.healthy), verified: OnceLock::new(), crashes: self.crashes.clone(),
+                            open: VmRunner::template_opener(template, devices, move |hv, machine, bridge| {
+                                (host.attach)(hv, machine, bridge, bytes - cpu)
+                            }),
+                        }));
                         let crashes = self.crashes.clone();
                         runner.on_crash(move |report| { if let Some(sink) = crashes.sink.get() { sink(report); } });
-                        return Ok(Prepared { backend: runner.backend, bytes, template: true });
+                        return Ok(Prepared { backend: runner.backend, bytes, overlay, template: true, gpu });
                     }
                     Err(e) => {
                         eprintln!("[devhub] template unavailable, booting warm: {e}");
-                        boot()?
+                        drop((mount, target));
+                        let (vm, mount, _, overlay) = boot()?;
+                        (vm, mount, overlay)
                     }
                 }
-            } else { vm };
-            #[cfg(not(target_arch = "aarch64"))]
+            } else { (vm, mount, overlay) };
+            let console = vm.take_console().map(ConsoleTail::follow).transpose()?;
             let transport = vm.accept_agent(BOOT)?.ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "guest agent"))?;
-            #[cfg(target_arch = "aarch64")]
-            let transport = vm.accept_agent(BOOT)?;
-            let runner = VmRunner::warm_with(self.crashes.clone(), Some(mount), vm, transport, BuildGuest::proxy())?;
-            Ok(Prepared { backend: runner.backend, bytes, template: false })
+            let guard = StopVm(vm.machine().clone());
+            let owner = Postmortem { guest: "the warm guest".into(), owner: Some(Box::new(vm)), console, crashes: self.crashes.clone() };
+            let runner = VmRunner::start_warm(owner, Some(mount), guard, transport, BuildGuest::proxy())?;
+            Ok(Prepared { backend: runner.backend, bytes: cpu, overlay, template: false, gpu: None })
         }
     }
 
+    /// The provisioned images, or which one is missing.
+    fn check_images(pal: &'static KernelPalTable) -> Result<(), String> {
+        if !std::path::Path::new(BuildGuest::KERNEL).is_file() { return Err(format!("no guest kernel at {}", BuildGuest::KERNEL)); }
+        for (name, id) in [("root", ROOT), ("target", TARGET)] {
+            Images::disk(pal, id).map_err(|e| format!("no VM {name} disk in the store ({e})"))?;
+        }
+        Ok(())
+    }
+
+    /// `None`, with the reason in the log, on a node that has no VM to offer.
     pub(in super::super) fn provision(pal: &'static KernelPalTable, create: Factory, sources: Arc<super::super::LeaseSources>,
         compiling: impl Fn() -> bool + Send + Sync + 'static) -> io::Result<Option<VmRunner>> {
         let crashes = Crashes::new(CrashDir::system());
-        let images = Arc::new(Images { pal, create, writer: Arc::default(), crashes: crashes.clone() });
-        if !probe(&images.create, || std::path::Path::new(BuildGuest::KERNEL).is_file()
-            && images.disk(ROOT).is_ok() && images.disk(TARGET).is_ok())? { return Ok(None); }
+        let mut backend_max = 0;
+        if let Err(why) = probe(|| {
+            let mut machine = create()?;
+            backend_max = machine.caps()?.max_vcpus;
+            Ok(machine)
+        }, || check_images(pal))? {
+            eprintln!("[devhub] no VM: {why}");
+            return Ok(None);
+        }
         let budget = move || Budget {
             total: pal.total_ram_bytes,
             free: (pal.free_frames)().saturating_mul(pal.page_size),
             compiling: compiling(),
         };
         let initial = budget();
-        let bytes = initial.size();
-        initial.admit(bytes).map_err(io::Error::other)?;
-        let ready = Arc::new(Mutex::new(Some(images.prepare(bytes)?)));
+        let minimum = Budget { compiling: true, ..initial }.size();
+        let gpu = Images::gpu_boot(pal);
+        let gpu = if gpu.is_some() && !drives_gpu(&std::fs::read(BuildGuest::KERNEL)?) {
+            eprintln!("[devhub] VM: the guest kernel has no virtio_gpu, so its GPU share stays guest RAM");
+            None
+        } else { gpu };
+        let ram = BuildGuest::ram_bytes(cpu_budget(minimum, gpu.is_some()));
+        let cores = guest_cpus(BuildGuest::vcpus(pal.cpu_count, backend_max, ram), pal.cpu_count, cfg!(target_arch = "aarch64"));
+        if cores == 0 {
+            eprintln!("[devhub] no VM: insufficient RAM: {} MiB in total leave a guest {} MiB, which needs {} MiB",
+                initial.total >> 20, ram >> 20, makepad_agent_vm::vmm::guest_mem::RAM_MIN >> 20);
+            return Ok(None);
+        }
+        eprintln!("[devhub] VM: {} MiB guest RAM, {cores} vCPUs of {} cores", ram >> 20, pal.cpu_count);
+        let images = Arc::new(Images { pal, create, cores, gpu, crashes: crashes.clone() });
         let budget: Arc<dyn Fn() -> Budget + Send + Sync> = Arc::new(budget);
-        #[cfg(all(target_arch = "aarch64", feature = "gpu-apple-agx"))]
-        let gpu = images.gpu_boot(budget.clone());
-        #[cfg(not(all(target_arch = "aarch64", feature = "gpu-apple-agx")))]
-        let gpu = None;
-        let pool = Pool { ready, gpu, budget, warming: Arc::default(),
-            prepare: Arc::new(move |bytes| images.prepare(bytes)) };
+        #[cfg(all(target_arch = "x86_64", feature = "gpu-pci"))]
+        let exclusive = images.exclusive(budget.clone());
+        let pool = Pool::boot(budget, move |bytes| images.prepare(bytes))?;
         let mut runner = VmRunner::new(pool, crashes);
+        #[cfg(all(target_arch = "x86_64", feature = "gpu-pci"))]
+        { runner.exclusive = exclusive; }
         runner.sources = Some(sources);
+        runner.cores = cores;
         Ok(Some(runner))
     }
 }
 
-struct Warm(Arc<Guest>, std::thread::JoinHandle<()>);
+struct Warm(Arc<Guest>);
 
 impl VmLeaseBackend for Warm {
     fn healthy(&self) -> bool { self.0.session().is_ok() }
-
-    fn retire(self: Box<Self>) -> io::Result<()> {
-        // Only a boot worker joins. The old guest's vCPU and final disk
-        // flush must finish before the next owner opens the target.
-        drop(self.0);
-        self.1.join().map_err(|_| io::Error::other("warm guest failed"))
-    }
 
     fn acquire(&self, _: &str) -> Result<Arc<Guest>, String> {
         // Only the backend and its current lease hold the guest. The
@@ -459,53 +708,74 @@ impl VmLeaseBackend for Warm {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GuestSetup {
+    SeedOnly, Build, Gpu,
+    #[cfg(all(target_arch = "x86_64", feature = "gpu-pci"))]
+    Exclusive(u16, u16),
+}
+
 struct Disposable {
     open: Arc<CloneVm>,
     timeout: Duration,
-    mount_source: bool,
+    setup: GuestSetup,
     crashes: Crashes,
 }
 
 impl VmLeaseBackend for Disposable {
     fn acquire(&self, lease: &str) -> Result<Arc<Guest>, String> {
-        let open = self.open.clone();
-        Self::spawn(lease, self.timeout, self.crashes.clone(), self.mount_source,
-            move |id, mount, wake| open(id, mount, wake))
+        Self::spawn(lease, self.timeout, self.crashes.clone(), self.setup, self.open.clone())
     }
 }
 
 impl Disposable {
-    fn spawn(lease: &str, timeout: Duration, crashes: Crashes, mount_source: bool,
-        open: impl FnOnce(&str, SourceMount, Wake) -> io::Result<CloneSession> + Send + 'static,
-    ) -> Result<Arc<Guest>, String> {
+    fn spawn(lease: &str, timeout: Duration, crashes: Crashes, setup: GuestSetup, open: Arc<CloneVm>) -> Result<Arc<Guest>, String> {
+        Self::start(lease, timeout, crashes, setup, move |id, mount, wake, _| open(id, mount, wake))
+    }
+
+    fn start(lease: &str, timeout: Duration, crashes: Crashes, setup: GuestSetup,
+        open: impl FnOnce(&str, BuildMounts, Wake, &State) -> io::Result<CloneSession> + Send + 'static) -> Result<Arc<Guest>, String> {
         let lease = lease.to_string();
-        let (guest, events) = Guest::new(SourceMount::default());
+        let (guest, events) = Guest::new(BuildMounts::default());
         let (state, wake, mount) = (guest.state.clone(), guest.wake.clone(), guest.mount.clone());
         std::thread::Builder::new().name("devhub-clone".into()).spawn(move || {
             // Restore, resume and eventual vCPU joins all belong to this
             // worker. A slow guest cannot stall the lease dispatcher.
             if state.stop.load(Ordering::Acquire) { return; }
-            let CloneSession { guard, host, owner, console } = match open(&lease, mount, wake.clone()) {
+            let CloneSession { guard, host, owner, console } = match open(&lease, mount, wake.clone(), &state) {
                 Ok(clone) => clone,
                 Err(e) => {
-                    let _ = state.ready.set(Err(format!("VM restore: {e}")));
+                    state.release();
+                    eprintln!("[devhub] VM start failed for {lease}: {e}");
+                    let _ = state.ready.set(Err(format!("VM start: {e}")));
                     return;
                 }
             };
-            *state.guard.lock().unwrap() = Some(guard);
+            if let Some(guard) = guard {
+                if state.arm(guard).is_err() { return; }
+            }
             let session = Arc::new(Session::new(host, wake));
             let postmortem = Postmortem { guest: format!("lease {lease}"), owner: Some(owner), console, crashes };
             let resumed = session.resume(&state, &events, timeout).and_then(|()| {
-                if mount_source { session.mount_source(&state, &events, timeout) } else { Ok(()) }
+                match setup {
+                    GuestSetup::Gpu => session.probe_gpu(&state, &events, timeout, None)?,
+                    #[cfg(all(target_arch = "x86_64", feature = "gpu-pci"))]
+                    GuestSetup::Exclusive(vendor, device) => session.probe_gpu(&state, &events, timeout, Some((vendor, device)))?,
+                    GuestSetup::SeedOnly | GuestSetup::Build => {}
+                }
+                if setup != GuestSetup::SeedOnly { session.mount_filesystems(&state, &events, timeout)?; }
+                Ok(())
             });
             match resumed {
                 Ok(()) => {
                     let _ = state.ready.set(Ok(session.clone()));
+                    if setup != GuestSetup::SeedOnly { eprintln!("[devhub] {lease}: VM mounted"); }
                     session.serve(&state, events, postmortem);
                 }
                 Err(e) => {
                     // A guest that never came up is reported too, unless its lease ended first.
                     let why = format!("VM resume: {e}");
+                    eprintln!("[devhub] VM start failed for {lease}: {why}");
                     if !state.stop.load(Ordering::Acquire) { postmortem.file(&[], &why); }
                     let _ = state.ready.set(Err(why));
                 }
@@ -520,10 +790,24 @@ impl Disposable {
 struct State {
     ready: OnceLock<Result<Arc<Session>, String>>,
     guard: Mutex<Option<VmGuard>>,
-    stop: AtomicBool,
+    stop: Arc<AtomicBool>,
 }
 
 impl State {
+    fn active(&self) -> io::Result<()> {
+        if self.stop.load(Ordering::Acquire) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "VM lease ended"));
+        }
+        Ok(())
+    }
+
+    fn arm(&self, guard: VmGuard) -> io::Result<()> {
+        let mut slot = self.guard.lock().unwrap();
+        self.active()?;
+        *slot = Some(guard);
+        Ok(())
+    }
+
     fn release(&self) {
         let guard = self.guard.lock().unwrap().take();
         drop(guard);
@@ -531,13 +815,13 @@ impl State {
 }
 
 struct Guest {
-    mount: SourceMount,
+    mount: BuildMounts,
     state: Arc<State>,
     wake: Wake,
 }
 
 impl Guest {
-    fn new(mount: SourceMount) -> (Arc<Self>, Receiver<()>) {
+    fn new(mount: BuildMounts) -> (Arc<Self>, Receiver<()>) {
         // Coalescing notifications is safe: the actual events stay in
         // HostSession's bounded queues until the worker takes them.
         let (tx, events) = sync_channel(1);
@@ -557,12 +841,15 @@ impl Drop for Guest {
         self.state.stop.store(true, Ordering::Release);
         let _ = self.state.ready.set(Err("VM lease ended".into()));
         self.state.release();
+        self.mount.lease.release();
+        self.mount.source.release();
         (self.wake)();
     }
 }
 
 struct Job {
     key: RunId,
+    told: Option<std::path::PathBuf>,
     exit: OnceLock<i32>,
 }
 
@@ -576,7 +863,9 @@ impl Stream {
     fn finish(self, code: i32) {
         let flushed = self.log.as_ref().flush();
         drop(self.log);
-        let _ = self.job.exit.set(if flushed.is_ok() { code } else { -1 });
+        let code = if flushed.is_ok() { code } else { -1 };
+        let _ = self.job.exit.set(code);
+        eprintln!("[devhub] VM stream {} exited {code}", self.job.key.id);
     }
 }
 
@@ -605,14 +894,29 @@ impl Session {
         })
     }
 
-    fn mount_source(&self, state: &State, events: &Receiver<()>, timeout: Duration) -> io::Result<()> {
-        self.host.mount_workspace(makepad_agent_vm::vmm::virtio_fs::FS_TAG, "/src", true)
-            .map_err(|e| io::Error::other(format!("mount /src: {e:?}")))?;
-        self.wait_ack(state, events, timeout, "MountAck", |event| match event {
-            SessionEvent::MountAck { ok: true, .. } => Some(Ok(())),
-            SessionEvent::MountAck { reason, .. } => Some(Err(io::Error::other(format!("mount /src: {reason}")))),
+    fn probe_gpu(&self, state: &State, events: &Receiver<()>, timeout: Duration, pci: Option<(u16, u16)>) -> io::Result<()> {
+        match pci {
+            None => self.host.probe_gpu(),
+            Some((vendor, device)) => self.host.probe_pci_gpu(vendor, device),
+        }.map_err(|e| io::Error::other(format!("probe GPU: {e:?}")))?;
+        self.wait_ack(state, events, timeout, "GpuAck", |event| match event {
+            SessionEvent::GpuAck { ok: true, .. } => Some(Ok(())),
+            SessionEvent::GpuAck { reason, .. } => Some(Err(io::Error::other(format!("guest GPU: {reason}")))),
             _ => None,
         })
+    }
+
+    fn mount_filesystems(&self, state: &State, events: &Receiver<()>, timeout: Duration) -> io::Result<()> {
+        for &(tag, path, read_only) in BUILD_MOUNTS {
+            self.host.mount_workspace(tag, path, read_only)
+                .map_err(|e| io::Error::other(format!("mount {path}: {e:?}")))?;
+            self.wait_ack(state, events, timeout, "MountAck", |event| match event {
+                SessionEvent::MountAck { ok: true, .. } => Some(Ok(())),
+                SessionEvent::MountAck { reason, .. } => Some(Err(io::Error::other(format!("mount {path}: {reason}")))),
+                _ => None,
+            })?;
+        }
+        Ok(())
     }
 
     fn wait_ack(&self, state: &State, events: &Receiver<()>, timeout: Duration, name: &str,
@@ -713,14 +1017,18 @@ impl Session {
 }
 
 struct Lease {
-    gpu: bool,
+    gpu: VmGpu,
+    reserved: u64,
     guest: Arc<Guest>,
     ids: Vec<u32>,
 }
 
 pub struct VmRunner {
+    cores: u32,
     sources: Option<Arc<super::LeaseSources>>,
     backend: Box<dyn VmLeaseBackend>,
+    exclusive: Option<ExclusiveBoot>,
+    previous: Mutex<Option<(f64, VmPool)>>,
     leases: Mutex<HashMap<String, Lease>>,
     jobs: Mutex<HashMap<u32, (Arc<Job>, Arc<Session>)>>,
     crashes: Crashes,
@@ -728,7 +1036,7 @@ pub struct VmRunner {
 
 impl VmRunner {
     fn new(backend: impl VmLeaseBackend + 'static, crashes: Crashes) -> Self {
-        Self { sources: None, backend: Box::new(backend), leases: Mutex::default(), jobs: Mutex::default(), crashes }
+        Self { cores: 1, sources: None, backend: Box::new(backend), exclusive: None, previous: Mutex::default(), leases: Mutex::default(), jobs: Mutex::default(), crashes }
     }
 
     /// Keep a provisioned build guest and its transport until node shutdown.
@@ -736,41 +1044,53 @@ impl VmRunner {
         Self::warm_with(Crashes::new(CrashDir::system()), None, guard, transport, proxy)
     }
 
-    fn warm_with(crashes: Crashes, mount: Option<SourceMount>, guard: impl Send + 'static, transport: HostTransport, proxy: Arc<EgressProxy>) -> io::Result<Self> {
-        let mount_source = mount.is_some();
+    fn warm_with(crashes: Crashes, mount: Option<BuildMounts>, guard: impl Send + 'static, transport: HostTransport, proxy: Arc<EgressProxy>) -> io::Result<Self> {
+        let owner = Postmortem { guest: "the warm guest".into(), owner: None, console: None, crashes };
+        Self::start_warm(owner, mount, guard, transport, proxy)
+    }
+
+    fn start_warm(postmortem: Postmortem, mount: Option<BuildMounts>, guard: impl Send + 'static, transport: HostTransport, proxy: Arc<EgressProxy>) -> io::Result<Self> {
+        let mount_filesystems = mount.is_some();
         let (guest, events) = Guest::new(mount.unwrap_or_default());
         let host = HostSession::start(transport, proxy, guest.wake.clone())?;
         let session = Arc::new(Session::new(host, guest.wake.clone()));
         let state = guest.state.clone();
-        if mount_source {
+        if mount_filesystems {
             BuildGuest::seed(&session.host, 1)?;
             session.resume(&state, &events, BOOT)?;
-            session.mount_source(&state, &events, BOOT)?;
+            session.mount_filesystems(&state, &events, BOOT)?;
         }
         let _ = state.ready.set(Ok(session.clone()));
-        let postmortem = Postmortem { guest: "the warm guest".into(), owner: None, console: None, crashes: crashes.clone() };
-        let worker = std::thread::Builder::new().name("devhub-warm".into()).spawn(move || {
+        let crashes = postmortem.crashes.clone();
+        std::thread::Builder::new().name("devhub-warm".into()).spawn(move || {
             let _guard = guard;
             session.serve(&state, events, postmortem);
         })?;
-        Ok(Self::new(Warm(guest, worker), crashes))
+        Ok(Self::new(Warm(guest), crashes))
     }
 
     /// The provider supplies a fresh disk overlay and workspace per lease.
     pub fn from_template(
-        template: Arc<MakepadOsVmTemplate>,
-        devices: impl Fn(&str, SourceMount) -> io::Result<LinuxDevices> + Send + Sync + 'static,
+        template: Arc<MakepadOsVmTemplate<DeviceBus>>,
+        devices: impl Fn(&str, BuildMounts) -> io::Result<LinuxDevices> + Send + Sync + 'static,
         timeout: Duration,
     ) -> Self {
-        let open = move |lease: &str, mount: SourceMount, wake: Wake| {
-            let proxy = BuildGuest::proxy();
-            let (mut vm, host) = MakepadOsVmBackend::start_from_template(&template, devices(lease, mount)?, proxy, wake)?;
-            // its console's last 64 KiB, for its report should it die
-            let console = vm.take_console().map(ConsoleTail::follow).transpose()?;
-            Ok(CloneSession { guard: Box::new(StopVm(vm.machine().clone())), host, owner: Box::new(vm), console })
-        };
+        let open = Self::template_opener(template, devices, |_, _, _| Ok(()));
         let crashes = Crashes::new(CrashDir::system());
-        Self::new(Disposable { open: Arc::new(open), timeout, mount_source: true, crashes: crashes.clone() }, crashes)
+        Self::new(Disposable { open, timeout, setup: GuestSetup::Build, crashes: crashes.clone() }, crashes)
+    }
+
+    fn template_opener(
+        template: Arc<MakepadOsVmTemplate<DeviceBus>>,
+        devices: impl Fn(&str, BuildMounts) -> io::Result<LinuxDevices> + Send + Sync + 'static,
+        attach: impl Fn(&mut dyn HypervisorBackend, &mut Machine, &VsockBridge) -> io::Result<()> + Send + Sync + 'static,
+    ) -> Arc<CloneVm> {
+        Arc::new(move |lease, mount, wake| {
+            let (mut vm, host) = MakepadOsVmBackend::start_from_template_with(
+                &template, devices(lease, mount)?, BuildGuest::proxy(), wake, &attach)?;
+            let console = vm.take_console().map(ConsoleTail::follow).transpose()?;
+            Ok(CloneSession { guard: Some(Box::new(StopVm(vm.machine().clone()))), host, owner: Box::new(vm), console })
+        })
     }
 
     /// Hands each dead guest's report to `sink` (the node's record of it) from now on.
@@ -778,14 +1098,29 @@ impl VmRunner {
         let _ = self.crashes.sink.set(Arc::new(sink));
     }
 
-    fn grant(&self, id: &str, gpu: bool) -> Result<(), String> {
+    pub fn exclusive_ready(&self) -> bool {
+        self.capacity().is_some_and(|(_, p)| p.ready(VmGpu::Exclusive))
+    }
+
+    fn grant(&self, id: &str, gpu: VmGpu) -> Result<(), String> {
         let mut leases = self.leases.lock().unwrap();
         if let Some(lease) = leases.get(id) {
             return if lease.gpu == gpu { Ok(()) } else { Err("VM lease GPU requirement changed".into()) };
         }
-        if self.backend.exclusive() && !leases.is_empty() { return Err("busy: VM target disk already leased".into()); }
-        let guest = if gpu { self.backend.acquire_gpu(id)? } else { self.backend.acquire(id)? };
-        leases.insert(id.into(), Lease { guest, gpu, ids: Vec::new() });
+        if (gpu != VmGpu::None && !leases.is_empty()) || leases.values().any(|l| l.gpu != VmGpu::None) {
+            return Err("busy: VM GPU in use".into());
+        }
+        let held = leases.values().fold(0u64, |sum, l| sum.saturating_add(l.reserved));
+        let reserved = self.backend.reserve(held)?;
+        let guest = match gpu {
+            VmGpu::None => self.backend.acquire(id)?,
+            VmGpu::Venus => self.backend.acquire_gpu(id)?,
+            VmGpu::Exclusive => {
+                let pci = self.exclusive.as_ref().filter(|p| (p.ready)()).ok_or("busy: exclusive PCI GPU unavailable")?;
+                (pci.acquire)(id, reserved)?
+            }
+        };
+        leases.insert(id.into(), Lease { guest, gpu, reserved, ids: Vec::new() });
         Ok(())
     }
 
@@ -798,7 +1133,12 @@ impl Runner for VmRunner {
     fn lanes(&self) -> &[RunLane] { &[RunLane::Vm] }
 
     fn lease_start(&self, id: &str) -> Result<(), String> {
-        self.grant(id, makepad_devhub::lease::runner::lease_gpu())
+        self.grant(id, makepad_devhub::lease::runner::lease_vm_gpu())
+    }
+
+    fn pending(&self, lease: &str) -> Option<&'static str> {
+        let leases = self.leases.lock().unwrap();
+        leases.get(lease)?.guest.state.ready.get().is_none().then_some("waiting for VM resume and mounts")
     }
 
     fn start(&self, spec: &RunSpec) -> Result<RunId, String> {
@@ -809,39 +1149,53 @@ impl Runner for VmRunner {
             bin: bin.clone(), args: args.to_vec(), env: spec.env.clone(),
             cwd: spec.cwd.to_str().ok_or("VM cwd must be UTF-8")?.into(), cols: 120, rows: 40,
         };
-        // Source shipping can finish before a cold GPU boot. Only the run
-        // worker waits for the handshake, outside all runner locks.
-        let boot = self.leases.lock().unwrap().get(&spec.lease)
-            .filter(|l| l.gpu).map(|l| l.guest.state.clone());
-        if let Some(state) = &boot { state.ready.wait().as_ref().map_err(Clone::clone)?; }
-        let state = {
-            let leases = self.leases.lock().unwrap();
-            let lease = leases.get(&spec.lease).ok_or("inactive VM lease")?;
-            if boot.as_ref().is_some_and(|s| !Arc::ptr_eq(s, &lease.guest.state)) { return Err("VM lease ended".into()); }
-            lease.guest.session()?;
-            if let Some(sources) = &self.sources {
-                let source = sources.source(spec)?;
-                // Pin the checked generation, even if a later live ship publishes a new one.
-                let view = source.current();
-                if view.id != spec.source_id() { return Err("stale VM source".into()); }
-                lease.guest.mount.bind(&view.id, view.clone(), makepad_devhub::proto::wall_ms() / 1000)?;
-                request.cwd = source.cwd;
-                request.env.retain(|(k, _)| k != "PWD" && k != "CARGO_TARGET_DIR");
-                request.env.push(("PWD".into(), request.cwd.clone()));
-                request.env.push(("CARGO_TARGET_DIR".into(), "/target".into()));
+        let (guest, first) = self.leases.lock().unwrap().get(&spec.lease)
+            .map(|lease| (lease.guest.clone(), lease.ids.is_empty())).ok_or("inactive VM lease")?;
+        guest.session()?;
+        let mut told = None;
+        if let Some(sources) = &self.sources {
+            let source = sources.source(spec)?;
+            // Pin the checked generation, even if a later live ship publishes a new one.
+            let view = source.current();
+            if view.id != spec.source_id() { return Err("stale VM source".into()); }
+            guest.mount.source.bind(&view.id, view.clone(), makepad_devhub::proto::wall_ms() / 1000)?;
+            // The executor expands bare makepad to cargo run. Select the same
+            // CLI as the shell wrapper even inside a nested Cargo workspace.
+            if bin == "cargo" && makepad_devhub::lease::loaders::cargo_run_args(&spec.argv).is_some() {
+                request.args.splice(1..1, ["--manifest-path".into(), format!("{BUILD_ROOT}/Cargo.toml")]);
             }
-            lease.guest.state.clone()
-        };
+            // Only the executor selects the host directory, never a command's env.
+            let tmp = spec.log.parent().filter(|p| !p.as_os_str().is_empty()).ok_or("missing VM lease directory")?;
+            for dir in [makepad_devhub::lease::KEEP_DIR, "tmp", "artifacts"] {
+                std::fs::create_dir_all(tmp.join(dir)).map_err(|e| e.to_string())?;
+            }
+            if first {
+                let bin = tmp.join("bin");
+                std::fs::create_dir_all(&bin).map_err(|e| e.to_string())?;
+                let commands = makepad_devhub::lease::exec::shell_commands(
+                    "/lease/bin".as_ref(), None, BUILD_ROOT.as_ref(), spec.unattended);
+                for (name, text) in commands {
+                    std::fs::write(bin.join(name), text).map_err(|e| format!("VM command {name}: {e}"))?;
+                }
+            }
+            guest.mount.lease.bind(tmp).map_err(|e| format!("bind /lease: {e}"))?;
+            told = Some(tmp.join(makepad_devhub::lease::TOLD_FILE));
+            request.cwd = source.cwd;
+            request.env.retain(|(k, _)| !BUILD_ENV.iter().any(|(name, _)| k == name)
+                && !matches!(k.as_str(), "PWD" | "RELAX_VFS" | "RELAX_SPEC" | "RUSTUP_HOME" | "MAKEPAD_CEF_DIST_DIR"));
+            request.env.push(("PWD".into(), request.cwd.clone()));
+            request.env.extend(BUILD_ENV.iter().map(|&(k, v)| (k.into(), v.into())));
+        }
         let log = File::options().create(true).append(true).open(&spec.log).map_err(|e| e.to_string())?;
         let mut leases = self.leases.lock().unwrap();
-        let lease = leases.get_mut(&spec.lease).filter(|l| Arc::ptr_eq(&l.guest.state, &state)).ok_or("VM lease ended")?;
+        let lease = leases.get_mut(&spec.lease).filter(|l| Arc::ptr_eq(&l.guest, &guest)).ok_or("VM lease ended")?;
         let session = lease.guest.session()?;
         // Never reuse a PTY id: descendants may write even after ExitStatus.
         static NEXT: AtomicU32 = AtomicU32::new(STREAM_SURFACE + 1);
         let id = NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
             .map_err(|_| "VM stream ids exhausted")?;
         let key = RunId { id, start: makepad_devhub::proto::wall_ms().max(1) };
-        let job = Arc::new(Job { key, exit: OnceLock::new() });
+        let job = Arc::new(Job { key, told, exit: OnceLock::new() });
         session.spawn(job.clone(), log, &request)?;
         lease.ids.push(id);
         self.jobs.lock().unwrap().insert(id, (job, session.clone()));
@@ -856,6 +1210,15 @@ impl Runner for VmRunner {
     fn alive(&self, key: RunId) -> bool { self.poll(key) == RunPoll::Running }
 
     fn activity(&self, _: RunId) -> Option<makepad_devhub::os::Activity> { None }
+
+    fn tell(&self, key: RunId, line: &str) -> Result<(), String> {
+        if line.contains(['\n', '\r', '\0']) { return Err("expected one control line".into()); }
+        let (job, _) = self.lookup(key).ok_or("unknown VM run")?;
+        if job.exit.get().is_some() { return Err("VM run has ended".into()); }
+        let path = job.told.as_ref().ok_or("no VM lease mount")?;
+        File::options().create(true).append(true).open(path)
+            .and_then(|mut file| file.write_all(format!("{line}\n").as_bytes())).map_err(|e| e.to_string())
+    }
 
     fn request_stop(&self, key: RunId) -> bool {
         self.lookup(key).is_some_and(|(_, session)| session.signal(key.id, false))
@@ -930,7 +1293,7 @@ mod tests {
             RunSpec {
                 lease: lease.into(), run, argv: vec!["cargo".into(), "test".into(), "--lib".into()],
                 env: vec![("MODE".into(), "one two".into())], cwd: "/workspace/src".into(),
-                log: self.0.join(format!("{lease}-{run}.log")), lane: RunLane::Vm,
+                log: self.0.join(format!("{lease}-{run}.log")), lane: RunLane::Vm, unattended: true,
             }
         }
     }
@@ -985,6 +1348,16 @@ mod tests {
             assert_eq!(self.next(), Frame { stream_id, message: Message::Signal { signum } });
         }
 
+        fn mounts(&mut self, writable: bool) {
+            for (name, path, ro) in [("workspace", "/run/devhub/base", true), ("lease", "/lease", false)] {
+                assert!(matches!(self.next(), Frame { stream_id: STREAM_CONTROL,
+                    message: Message::MountWorkspace { tag, target, read_only } }
+                    if tag == name && target == path && read_only == ro));
+                self.send(STREAM_CONTROL, Message::MountAck { ok: ro || writable,
+                    reason: if ro || writable { String::new() } else { "scratch unavailable".into() } });
+            }
+        }
+
         fn ack(&mut self, generation: u64, rng_ok: bool) {
             self.send(STREAM_CONTROL, Message::ResumeAck { generation, clock_ok: true, rng_ok });
         }
@@ -1009,20 +1382,120 @@ mod tests {
     #[test]
     fn unavailable_hypervisor_and_missing_images_leave_the_domain_lane_alone() {
         use makepad_agent_vm::vmm::VmmError;
-        assert!(!probe::<()>(|| Err(VmmError::Hv(-38)), || panic!("no filesystem probe")).unwrap());
-        assert!(probe::<()>(|| Err(VmmError::Hv(-12)), || true).is_err());
+        let why = probe::<()>(|| Err(VmmError::Hv(-38)), || panic!("no filesystem probe")).unwrap().unwrap_err();
+        assert!(why.starts_with("no hypervisor"), "{why}");
+        assert!(probe::<()>(|| Err(VmmError::Hv(-12)), || Ok(())).is_err());
         let (dropped, drops) = channel();
-        assert!(!probe(|| Ok(Guard("probe".into(), dropped)), || {
+        assert_eq!(probe(|| Ok(Guard("probe".into(), dropped)), || {
             assert_eq!(drops.try_recv().unwrap(), "probe");
-            false
-        }).unwrap());
-        assert!(probe(|| Ok(()), || true).unwrap());
+            Err("no guest kernel".into())
+        }).unwrap(), Err("no guest kernel".into()));
+        assert_eq!(probe(|| Ok(()), || Ok(())).unwrap(), Ok(()));
         assert!(NODE_VM.get().is_none());
     }
 
     #[test]
+    fn a_guest_without_a_gpu_driver_gets_the_whole_cpu_share() {
+        use makepad_os_core::arm64::{ImageHeader, IMAGE_FLAGS_4K_ANYWHERE};
+        let mut kernel = ImageHeader { code0: 0, text_offset: 0, image_size: 1 << 20, flags: IMAGE_FLAGS_4K_ANYWHERE }.encode().to_vec();
+        kernel.extend_from_slice(b"\0virtio_blk\0virtio_console\0");
+        assert!(!drives_gpu(&kernel));
+        kernel.extend_from_slice(b"virtio_gpu\0");
+        assert!(drives_gpu(&kernel));
+        assert!(drives_gpu(b"a compressed x86 kernel"));
+        // A 16 GiB host whose kernel keeps some for itself.
+        let share = Budget { total: 15860 << 20, free: 8 * GIB, compiling: true }.size();
+        let ram = [false, true].map(|gpu| BuildGuest::ram_bytes(cpu_budget(share, gpu)) >> 20);
+        assert_eq!(ram, [2972, 2228]);
+        assert_eq!(BuildGuest::vcpus(10, 32, ram[0] << 20), 8);
+        assert_eq!([10, 8, 2, 1].map(|cores| guest_cpus(8, cores, true)), [4, 3, 1, 1]);
+        assert_eq!((guest_cpus(8, 10, false), guest_cpus(0, 10, true)), (8, 0));
+    }
+
+    #[test]
+    fn large_private_disks_reduce_slots_and_reserve_their_full_size() {
+        let logs = Logs::new("disk-charge");
+        let (base, _, _) = clones(&logs, STEP);
+        let mut vm = Prepared { backend: base.backend, bytes: 4 * GIB, overlay: GIB, template: true, gpu: None };
+        let mut budget = Budget { total: 16 * GIB, free: 12 * GIB, compiling: true };
+        assert_eq!((vm.ram(), vm.reservation(), vm.slots(budget)), (3 * GIB, 4 * GIB, 2));
+        vm.overlay = 3 * GIB;
+        assert_eq!((vm.ram(), vm.reservation(), vm.slots(budget)), (3 * GIB, 6 * GIB, 1));
+        assert_eq!(exclusive_ram(vm.reservation(), vm.overlay), vm.ram());
+        assert_eq!(exclusive_ram(vm.overlay, vm.overlay), 0);
+        assert_eq!(vm.slots(Budget { total: 10 * GIB, ..budget }), 0);
+        vm.admit(budget, 0).unwrap();
+        assert!(vm.admit(budget, 6 * GIB).is_err());
+        budget.total = 32 * GIB;
+        assert!(vm.admit(budget, 6 * GIB).is_err());
+        budget.free = 14 * GIB;
+        vm.admit(budget, 6 * GIB).unwrap();
+        vm.template = false;
+        budget.free = RESERVE + vm.overlay - 1;
+        assert!(vm.admit(budget, 0).is_err());
+        budget.free += 1;
+        vm.admit(budget, 0).unwrap();
+    }
+
+    #[test]
+    fn a_busy_boot_waits_for_free_memory_without_losing_the_pool() {
+        let low = Budget { total: 32 * GIB, free: 7 * GIB, compiling: false };
+        let free = Budget { free: 16 * GIB, ..low };
+        let budget = Arc::new(Mutex::new(low));
+        let current = budget.clone();
+        let logs = Logs::new("deferred");
+        let (vm, _script) = warm(&logs);
+        let once = Mutex::new(Some(vm.backend));
+        let (started, rx) = channel();
+        let pool = Pool::boot(Arc::new(move || *current.lock().unwrap()), move |bytes| {
+            let backend = once.lock().unwrap().take().expect("only one boot");
+            started.send(bytes).unwrap();
+            Ok(Prepared { backend, bytes, overlay: 0, template: false, gpu: None })
+        }).unwrap();
+        let runner = VmRunner::new(pool, logs.crashes());
+        runner.idle();
+        assert_eq!(runner.capacity(), None);
+        assert!(runner.lease_start("pressure").unwrap_err().starts_with("busy:"));
+        assert!(rx.try_recv().is_err());
+        *budget.lock().unwrap() = free;
+        runner.idle();
+        assert_eq!(rx.recv_timeout(STEP).unwrap(), free.size());
+        assert_eq!(Pool::boot(Arc::new(move || free), |_| Err(io::Error::other("image error"))).err().unwrap().to_string(), "image error");
+    }
+
+    #[test]
+    fn a_small_host_keeps_its_template_when_native_work_starts_and_stops() {
+        for total in [8 * GIB, 16 * GIB, GROWS - 1] {
+            let quiet = Budget { total, free: total, compiling: false };
+            assert_eq!(quiet.size(), Budget { compiling: true, ..quiet }.size(), "{total}");
+        }
+        let large = Budget { total: GROWS, free: GROWS, compiling: false };
+        assert_eq!((large.size(), Budget { compiling: true, ..large }.size()), (6 * GIB, 4 * GIB));
+
+        let budget = Arc::new(Mutex::new(Budget { total: 16 * GIB, free: 12 * GIB, compiling: false }));
+        let current = budget.clone();
+        let logs = Logs::new("one-size");
+        let (base, _, _) = clones(&logs, STEP);
+        let once = Mutex::new(Some(base.backend));
+        let pool = Pool::boot(Arc::new(move || *current.lock().unwrap()), move |bytes| {
+            let backend = once.lock().unwrap().take().expect("only one boot");
+            Ok(Prepared { backend, bytes, overlay: 0, template: true, gpu: None })
+        }).unwrap();
+        for compiling in [true, false, true, false] {
+            budget.lock().unwrap().compiling = compiling;
+            pool.idle();
+            assert_eq!(pool.ready.lock().unwrap().as_ref().map(|vm| vm.bytes), Some(4 * GIB), "compiling {compiling}");
+            assert!(!pool.warming.load(Ordering::Acquire));
+        }
+        // a larger idle allowance does not replace a template that fits it
+        budget.lock().unwrap().total = 32 * GIB;
+        pool.idle();
+        assert_eq!(pool.ready.lock().unwrap().as_ref().map(|vm| vm.bytes), Some(4 * GIB));
+    }
+
+    #[test]
     fn memory_budget_counts_only_additional_pages_and_reclaims_idle_guests() {
-        let compiling = Budget { total: 16 * GIB, free: 6 * GIB, compiling: true };
+        let compiling = Budget { total: 32 * GIB, free: 6 * GIB, compiling: true };
         let quiet = Budget { compiling: false, ..compiling };
         assert_eq!((compiling.size(), quiet.size()), (4 * GIB, 6 * GIB));
         assert_eq!(Budget { total: 8 * GIB, ..compiling }.size(), 2 * GIB);
@@ -1032,31 +1505,23 @@ mod tests {
         assert!(quiet.admit(0).is_ok());
         let logs = Logs::new("governor");
         let (vm, _script) = warm(&logs);
-        let ready = Arc::new(Mutex::new(Some(Prepared { backend: vm.backend, bytes: 4 * GIB, template: false })));
+        let ready = Arc::new(Mutex::new(Some(Prepared { backend: vm.backend, bytes: 4 * GIB, overlay: 0, template: false, gpu: None })));
         let budget = Arc::new(Mutex::new(compiling));
         let current = budget.clone();
-        let healthy = Arc::new(AtomicBool::new(false));
-        let probe = healthy.clone();
         let pool = Pool {
             budget: Arc::new(move || *current.lock().unwrap()),
             prepare: Arc::new(|_| panic!("must not rewarm under pressure")),
             ready: ready.clone(), warming: Arc::default(),
-            gpu: Some(GpuBoot { healthy: Box::new(move || probe.load(Ordering::Acquire)),
-                open: Arc::new(|_, _, _| panic!("capability check acquired a VM")), crashes: logs.crashes() }),
         };
         let runner = VmRunner::new(pool, logs.crashes());
-        assert_eq!(runner.ram_gb(), 4.);
+        assert_eq!(runner.backend.reserve(0), Ok(4 * GIB));
+        assert_eq!(runner.capacity().unwrap().0, 3.);
+        assert_eq!(runner.cores(), 1);
         assert_eq!(vm_vulkan_name(&runner), "");
-        assert!(runner.grant("unhealthy", true).is_err());
-        healthy.store(true, Ordering::Release);
-        {
-            let _slot = ready.lock().unwrap();
-            assert_eq!(vm_vulkan_name(&runner), "");
-        }
-        assert_eq!(vm_vulkan_name(&runner), "venus");
-        healthy.store(false, Ordering::Release);
-        assert_eq!(vm_vulkan_name(&runner), "");
-        healthy.store(true, Ordering::Release);
+        assert!(runner.grant("unhealthy", VmGpu::Venus).is_err());
+        budget.lock().unwrap().free = RESERVE + GIB - 1;
+        assert!(runner.lease_start("sparse").unwrap_err().starts_with("busy:"));
+        assert!(runner.leases.lock().unwrap().is_empty());
         budget.lock().unwrap().free = RECLAIM;
         runner.idle();
         assert!(ready.lock().unwrap().is_some());
@@ -1069,78 +1534,202 @@ mod tests {
     }
 
     #[test]
-    fn only_gpu_grants_replace_the_cpu_guest_and_wait_for_its_disk() {
-        let logs = Logs::new("venus");
-        let (warm, _cpu) = warm(&logs);
-        let ready = Arc::new(Mutex::new(Some(Prepared { backend: warm.backend, bytes: 4 * GIB, template: false })));
-        let (started, opened) = channel();
+    fn a_warm_cpu_guest_retains_its_disk_until_the_cpu_lease_ends() {
+        let logs = Logs::new("one-shot");
         let (retired, released) = channel();
-        let released = Mutex::new(released);
+        let (transport, _second) = Script::pair();
+        let cpu = VmRunner::warm_with(logs.crashes(), None, Guard("disk".into(), retired), transport, proxy()).unwrap();
+        let vm = Prepared { backend: cpu.backend, bytes: 4 * GIB, overlay: 0, template: false, gpu: None };
         let pool = Pool {
             budget: Arc::new(|| Budget { total: 16 * GIB, free: 6 * GIB, compiling: true }),
             prepare: Arc::new(|_| panic!("unexpected rewarm")),
-            ready: ready.clone(), warming: Arc::default(),
-            gpu: Some(GpuBoot {
-                healthy: Box::new(|| true), crashes: logs.crashes(),
-                open: Arc::new(move |id, _, wake| {
-                    assert_eq!(released.lock().unwrap().try_recv().unwrap(), "disk");
-                    assert_eq!(id, "render");
-                    let (transport, script) = Script::pair();
-                    let host = HostSession::start_with_resume_gate(transport, proxy(), wake, None)?;
-                    host.send_resume_seed([42; 64], 1234, 17).unwrap();
-                    started.send(script).unwrap();
-                    Ok(CloneSession { guard: Box::new(()), owner: Box::new(()), host, console: None })
-                }),
-            }),
+            ready: Arc::new(Mutex::new(Some(vm))), warming: Arc::default(),
         };
         let runner = VmRunner::new(pool, logs.crashes());
-        runner.grant("cpu", false).unwrap();
-        assert!(runner.grant("cpu", true).is_err());
-        assert!(runner.grant("render", true).is_err());
-        assert!(opened.try_recv().is_err());
         assert_eq!(vm_vulkan_name(&runner), "");
+        assert!(runner.grant("render", VmGpu::Venus).is_err());
+        let (ram, one) = runner.capacity().unwrap();
+        assert_eq!((ram, one), (3.0, VmPool::new(1, 4.0, false, false)));
+        runner.grant("cpu", VmGpu::None).unwrap();
+        assert!(runner.lease_start("another-cpu").unwrap_err().starts_with("busy:"));
+        assert_eq!(runner.capacity(), Some((ram, VmPool { cpu_ready: false, ..one })));
+        assert!(runner.grant("cpu", VmGpu::Venus).is_err());
+        assert!(runner.grant("render", VmGpu::Venus).is_err());
+        assert!(released.try_recv().is_err());
         runner.lease_end("cpu");
-        let (transport, _second) = Script::pair();
-        let cpu = VmRunner::warm_with(logs.crashes(), None, Guard("disk".into(), retired), transport, proxy()).unwrap();
-        *ready.lock().unwrap() = Some(Prepared { backend: cpu.backend, bytes: 4 * GIB, template: false });
-        assert_eq!(vm_vulkan_name(&runner), "venus");
-        runner.grant("render", true).unwrap();
-        runner.grant("render", true).unwrap();
-        assert_eq!(vm_vulkan_name(&runner), "");
-        let mut guest = opened.recv_timeout(STEP).unwrap();
-        assert!(matches!(guest.next().message, Message::ResumeSeed { generation: 17, .. }));
-        guest.ack(17, true);
-        assert!(matches!(guest.next().message, Message::MountWorkspace { read_only: true, .. }));
-        guest.send(STREAM_CONTROL, Message::MountAck { ok: true, reason: String::new() });
-        let spec = logs.spec("render", 1);
-        let run = runner.start(&spec).unwrap();
-        let stream = guest.spawn(&spec);
-        guest.exit(stream, 0);
-        exited(&runner, run, 0);
-        runner.lease_end("render");
+        assert_eq!(released.recv_timeout(STEP).unwrap(), "disk");
         assert_eq!(vm_vulkan_name(&runner), "");
     }
 
     #[test]
+    fn gpu_leases_probe_once_and_restore_private_devices_without_consuming_the_cpu_template() {
+        let logs = Logs::new("venus");
+        let (cpu, cpu_sessions, cpu_drops) = clones(&logs, STEP);
+        let (started, opened) = channel();
+        let (retired, released) = channel();
+        let healthy = Arc::new(AtomicBool::new(false));
+        let health = healthy.clone();
+        let serial = AtomicU32::new(0);
+        let gpu = Arc::new(GpuBoot {
+            healthy: Box::new(move || health.load(Ordering::Acquire)),
+            verified: OnceLock::new(),
+            crashes: logs.crashes(),
+            open: Arc::new(move |id, _, wake| {
+                let (transport, script) = Script::pair();
+                let host = HostSession::start_with_resume_gate(transport, proxy(), wake, None)?;
+                let generation = u64::from(serial.fetch_add(1, Ordering::Relaxed)) + 1;
+                host.send_resume_seed([42; 64], 1234, generation).unwrap();
+                started.send((id.to_string(), script)).unwrap();
+                Ok(CloneSession { guard: Some(Box::new(Guard(id.into(), retired.clone()))), owner: Box::new(()), host, console: None })
+            }),
+        });
+        let vm = Prepared { backend: cpu.backend, bytes: 4 * GIB, overlay: 0, template: true, gpu: Some(gpu) };
+        let ready = Arc::new(Mutex::new(Some(vm)));
+        let budget = Arc::new(Mutex::new(Budget { total: 16 * GIB, free: 6 * GIB, compiling: true }));
+        let current = budget.clone();
+        let pool = Pool {
+            budget: Arc::new(move || *current.lock().unwrap()),
+            prepare: Arc::new(|_| panic!("GPU must reuse the CPU template")),
+            ready: ready.clone(), warming: Arc::default(),
+        };
+        let runner = VmRunner::new(pool, logs.crashes());
+        assert_eq!(runner.capacity().unwrap().0, 2.25);
+        assert_eq!(vm_vulkan_name(&runner), "");
+        assert!(runner.grant("unhealthy", VmGpu::Venus).is_err());
+        healthy.store(true, Ordering::Release);
+        assert!(runner.grant("unverified", VmGpu::Venus).is_err());
+        budget.lock().unwrap().free -= 1;
+        runner.idle();
+        assert!(opened.try_recv().is_err(), "probe must fit in the budget");
+        budget.lock().unwrap().free += 1;
+        runner.idle();
+        let serve = |name: &str, generation: u64, ok: bool| {
+            let (id, mut guest) = opened.recv_timeout(STEP).unwrap();
+            assert_eq!(id, name);
+            assert!(matches!(guest.next().message, Message::ResumeSeed { generation: got, .. } if got == generation));
+            guest.send(STREAM_CONTROL, Message::GpuAck { ok: true, reason: String::new() });
+            guest.ack(generation, true);
+            assert_eq!(guest.next(), Frame { stream_id: STREAM_CONTROL, message: Message::ProbeGpu });
+            guest.send(STREAM_CONTROL, Message::GpuAck { ok, reason: if ok { String::new() } else { "missing DRM".into() } });
+            guest
+        };
+        let _probe = serve("gpu-probe", 1, true);
+        assert_eq!(released.recv_timeout(STEP).unwrap(), "gpu-probe");
+        until(|| (vm_vulkan_name(&runner) == "venus").then_some(()));
+        let (_, open) = runner.capacity().unwrap();
+        assert!(open.venus && open.ready(VmGpu::Venus) && open.ready(VmGpu::None));
+        assert_eq!(open.reserve_gb, 4.0);
+        {
+            let _slot = ready.lock().unwrap();
+            assert_eq!(vm_vulkan_name(&runner), "");
+            let (_, busy) = runner.capacity().unwrap();
+            assert_eq!(busy, VmPool { cpu_ready: false, venus_ready: false, ..open });
+        }
+        healthy.store(false, Ordering::Release);
+        assert_eq!(vm_vulkan_name(&runner), "");
+        healthy.store(true, Ordering::Release);
+        for (index, id) in ["render", "next"].into_iter().enumerate() {
+            runner.idle();
+            assert_eq!(vm_vulkan_name(&runner), "venus");
+            runner.grant(id, VmGpu::Venus).unwrap();
+            runner.grant(id, VmGpu::Venus).unwrap();
+            assert_eq!(vm_vulkan_name(&runner), "");
+            assert!(runner.grant("other", VmGpu::Venus).is_err());
+            let mut guest = serve(id, index as u64 + 2, true);
+            assert!(runner.pending(id).is_some());
+            guest.mounts(true);
+            until(|| runner.pending(id).is_none().then_some(()));
+            let spec = logs.spec(id, 1);
+            let run = runner.start(&spec).unwrap();
+            let stream = guest.spawn(&spec);
+            guest.exit(stream, 0);
+            exited(&runner, run, 0);
+            runner.lease_end(id);
+            assert_eq!(released.recv_timeout(STEP).unwrap(), id);
+            assert!(ready.lock().unwrap().is_some());
+        }
+        runner.grant("bad", VmGpu::Venus).unwrap();
+        let _guest = serve("bad", 4, false);
+        until(|| runner.pending("bad").is_none().then_some(()));
+        assert!(runner.start(&logs.spec("bad", 1)).unwrap_err().contains("missing DRM"));
+        runner.lease_end("bad");
+        assert_eq!(released.recv_timeout(STEP).unwrap(), "bad");
+        runner.grant("cpu", VmGpu::None).unwrap();
+        let mut cpu = cpu_sessions.recv_timeout(STEP).unwrap();
+        assert!(matches!(cpu.next().message, Message::ResumeSeed { generation: 17, .. }));
+        cpu.ack(17, true);
+        until(|| runner.pending("cpu").is_none().then_some(()));
+        assert!(opened.try_recv().is_err());
+        runner.lease_end("cpu");
+        assert_eq!(cpu_drops.recv_timeout(STEP).unwrap(), "cpu");
+    }
+
+    #[test]
+    fn guest_without_a_render_driver_never_advertises_venus_or_loses_cpu_service() {
+        let logs = Logs::new("no-driver");
+        let (cpu, sessions, drops) = clones(&logs, STEP);
+        let (probes, opened) = channel();
+        let gpu = Arc::new(GpuBoot {
+            healthy: Box::new(|| true), verified: OnceLock::new(), crashes: logs.crashes(),
+            open: Arc::new(move |id, _, wake| {
+                assert_eq!(id, "gpu-probe");
+                let (transport, script) = Script::pair();
+                let host = HostSession::start_with_resume_gate(transport, proxy(), wake, None)?;
+                host.send_resume_seed([42; 64], 1234, 1).unwrap();
+                probes.send(script).unwrap();
+                Ok(CloneSession { guard: Some(Box::new(())), owner: Box::new(()), host, console: None })
+            }),
+        });
+        let vm = Prepared { backend: cpu.backend, bytes: 4 * GIB, overlay: 0, template: true, gpu: Some(gpu.clone()) };
+        let pool = Pool {
+            budget: Arc::new(|| Budget { total: 16 * GIB, free: 6 * GIB, compiling: true }),
+            prepare: Arc::new(|_| panic!("missing driver must not cause a boot loop")),
+            ready: Arc::new(Mutex::new(Some(vm))), warming: Arc::default(),
+        };
+        let warming = pool.warming.clone();
+        let runner = VmRunner::new(pool, logs.crashes());
+        runner.idle();
+        let mut probe = opened.recv_timeout(STEP).unwrap();
+        assert!(matches!(probe.next().message, Message::ResumeSeed { generation: 1, .. }));
+        assert!(runner.grant("cpu", VmGpu::None).unwrap_err().starts_with("busy:"));
+        assert_eq!(vm_vulkan_name(&runner), "");
+        probe.ack(1, true);
+        assert_eq!(probe.next().message, Message::ProbeGpu);
+        probe.send(STREAM_CONTROL, Message::GpuAck { ok: false, reason: "no DRM".into() });
+        until(|| (!warming.load(Ordering::Acquire)).then_some(()));
+        assert_eq!(gpu.verified.get(), Some(&false));
+        runner.idle();
+        assert_eq!(vm_vulkan_name(&runner), "");
+        assert!(runner.grant("render", VmGpu::Venus).is_err());
+        runner.grant("cpu", VmGpu::None).unwrap();
+        let mut session = sessions.recv_timeout(STEP).unwrap();
+        assert!(matches!(session.next().message, Message::ResumeSeed { generation: 17, .. }));
+        session.ack(17, true);
+        until(|| runner.pending("cpu").is_none().then_some(()));
+        runner.lease_end("cpu");
+        assert_eq!(drops.recv_timeout(STEP).unwrap(), "cpu");
+        assert!(opened.try_recv().is_err());
+    }
+
+    #[test]
     fn vm_pins_the_sealed_domain_view_and_denies_egress() {
-        use super::super::{GitCache, LeaseSourceSink, LeaseSources, Pin};
+        use super::super::{CacheSite, GitCache, LeaseSourceSink, LeaseSources, Pin};
         use makepad_agent_vm::vmm::virtio_fs::{FsBackend, ENOENT, FS_ROOT_INO};
         let logs = Logs::new("source");
         let (transport, mut agent) = Script::pair();
-        let mount = SourceMount::default();
-        let mut fs = mount.fs();
+        let mount = BuildMounts::default();
+        let mut fs = mount.source.fs();
+        let mut lease = mount.lease.fs();
         let mounted = std::thread::spawn(move || {
             assert!(matches!(agent.next().message, Message::ResumeSeed { generation: 1, .. }));
             agent.ack(1, true);
-            assert!(matches!(agent.next().message, Message::MountWorkspace { tag, target, read_only: true }
-                if tag == "workspace" && target == "/src"));
-            agent.send(STREAM_CONTROL, Message::MountAck { ok: true, reason: String::new() });
+            agent.mounts(true);
             agent
         });
         let mut runner = VmRunner::warm_with(logs.crashes(), Some(mount), (), transport, BuildGuest::proxy()).unwrap();
         let mut agent = mounted.join().unwrap();
         let sources = Arc::new(LeaseSources {
-            cache: Mutex::new(GitCache::new(logs.0.join("git"), u64::MAX)),
+            cache: Mutex::new(GitCache::new(CacheSite::Store, logs.0.join("git"), u64::MAX)),
             leases: Mutex::default(), notify: Box::new(|_, _| {}),
         });
         runner.sources = Some(sources.clone());
@@ -1155,17 +1744,73 @@ mod tests {
         sources.ship_blob("build", "new/x", 0, b"edit", 4, false).unwrap();
         let id = sources.ship_commit("build", &pin, &["new/x".into()], &["lib.rs".into()], false).unwrap();
         spec.env.push(("DEVHUB_SOURCE_ID".into(), id));
+        let trusted = spec.env.len();
+        for name in ["PWD", "DEVHUB_KEEP", "DEVHUB_TOLD", "DEVHUB_YIELD", "TMPDIR", "MAKEPAD_TEST_ARTIFACTS",
+            "CARGO_TARGET_DIR", "CARGO_HOME", "CARGO_NET_OFFLINE", "HOME", "PATH", "RELAX_VFS"] {
+            spec.env.push((name.into(), "/wrong".into()));
+        }
         let original = sources.source(&spec).unwrap().current();
         let before = Arc::strong_count(&original);
         let run = runner.start(&spec).unwrap();
         assert_eq!(Arc::strong_count(&original), before + 1);
         spec.cwd = "/src/new".into();
-        spec.env.extend([("PWD".into(), "/src/new".into()), ("CARGO_TARGET_DIR".into(), "/target".into())]);
+        spec.env.truncate(trusted);
+        spec.env.extend([
+            ("PWD", "/src/new"), ("RELAX_WORKSPACE", "/src"),
+            ("CARGO_TARGET_DIR", "/target/build"), ("CARGO_HOME", "/target/cargo-home"),
+            ("CARGO_NET_OFFLINE", "true"), ("HOME", "/tmp"), ("PATH", "/lease/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/target/cargo-home/bin"),
+            ("DEVHUB_KEEP", "/lease/keep"), ("DEVHUB_YIELD", "/lease/yield"),
+            ("DEVHUB_TOLD", "/lease/told"), ("MAKEPAD_TEST_ARTIFACTS", "/lease/artifacts"),
+            ("TMPDIR", "/lease/tmp"), ("TMP", "/lease/tmp"), ("TEMP", "/lease/tmp"),
+        ].map(|(k, v)| (k.into(), v.into())));
         let stream = agent.spawn(&spec);
+        let bin = lease.lookup(FS_ROOT_INO, b"bin").unwrap().ino;
+        for (name, expected) in [("makepad", " -p makepad-run --bin makepad -- run --unattended"),
+            ("cargo-makepad", "--manifest-path '/src/Cargo.toml' -p cargo-makepad"),
+            ("makepad-remote", "exec '/lease/bin/makepad' run makepad-remote")] {
+            let cmd = lease.lookup(bin, name.as_bytes()).unwrap();
+            assert_eq!(cmd.mode & 0o777, 0o555);
+            lease.open(cmd.ino).unwrap();
+            let script = String::from_utf8(lease.read(cmd.ino, 0, 4096).unwrap()).unwrap();
+            assert!(script.contains(expected) && !script.contains(logs.0.to_str().unwrap()), "{script}");
+            lease.release(cmd.ino).unwrap();
+        }
+        for name in ["keep", "tmp", "artifacts"] {
+            let dir = lease.lookup(FS_ROOT_INO, name.as_bytes()).unwrap();
+            let output = lease.create(dir.ino, b"saved", 0o600).unwrap();
+            assert_eq!(lease.write(output.ino, 0, b"guest").unwrap(), 5);
+            assert_eq!(std::fs::read(logs.0.join(name).join("saved")).unwrap(), b"guest");
+        }
+        assert_eq!(lease.lookup(FS_ROOT_INO, b"build-1.log"), Err(makepad_agent_vm::vmm::vsock_fs::EACCES));
+        assert_eq!(lease.lookup(FS_ROOT_INO, b"told"), Err(ENOENT));
+        assert!(runner.tell(run, "two\nlines").is_err());
+        runner.tell(run, "first").unwrap();
+        let told = lease.lookup(FS_ROOT_INO, b"told").unwrap();
+        assert_eq!(lease.read(told.ino, 0, 64).unwrap(), b"first\n");
+        runner.tell(run, "second").unwrap();
+        assert_eq!(lease.read(told.ino, 6, 64).unwrap(), b"second\n");
+        std::fs::write(logs.0.join("yield"), b"stop\n").unwrap();
+        let signal = lease.lookup(FS_ROOT_INO, b"yield").unwrap();
+        assert_eq!(lease.read(signal.ino, 0, 64).unwrap(), b"stop\n");
         let dir = fs.lookup(FS_ROOT_INO, b"new").unwrap();
         let file = fs.lookup(dir.ino, b"x").unwrap();
         assert_eq!(fs.read(file.ino, 0, 4).unwrap(), b"edit");
         assert_eq!(fs.lookup(FS_ROOT_INO, b"lib.rs"), Err(ENOENT));
+        // A directory created in the Linux upper isn't in the pinned view.
+        let mut next = logs.spec("build", 2);
+        next.env.push(("DEVHUB_SOURCE_ID".into(), spec.source_id().into()));
+        next.cwd = "./new//generated/".into();
+        next.argv = makepad_devhub::lease::loaders::cargo_form(vec!["makepad".into(), "check".into(), "sample".into()]);
+        let second = runner.start(&next).unwrap();
+        let frame = agent.next();
+        let Message::SpawnAgent { bin, args, env, cwd, .. } = frame.message else { panic!("{frame:?}") };
+        assert_eq!(bin, "cargo");
+        assert_eq!(args, ["run", "--manifest-path", "/src/Cargo.toml", "--profile", "host", "-q",
+            "-p", "makepad-run", "--bin", "makepad", "--", "check", "sample"]);
+        assert_eq!(cwd, "/src/new/generated");
+        assert!(env.contains(&("PWD".into(), cwd)));
+        agent.exit(frame.stream_id, 0);
+        exited(&runner, second, 0);
         let new_id = sources.ship_commit("build", &pin, &[], &[], true).unwrap();
         spec.cwd = ".".into();
         assert!(runner.start(&spec).unwrap_err().contains("stale"));
@@ -1176,8 +1821,25 @@ mod tests {
         assert!(matches!(agent.next().message, Message::ProxyConnectAck { ok: false, .. }));
         agent.exit(stream, 0);
         exited(&runner, run, 0);
+        assert!(runner.tell(run, "late").is_err());
         runner.lease_end("build");
         sources.lease_end("build");
+        assert!(runner.tell(run, "late").is_err());
+    }
+
+    #[test]
+    fn scratch_failure_prevents_warm_guest_publication() {
+        let logs = Logs::new("mount-failed");
+        let (transport, mut agent) = Script::pair();
+        let mounted = std::thread::spawn(move || {
+            assert!(matches!(agent.next().message, Message::ResumeSeed { generation: 1, .. }));
+            agent.ack(1, true);
+            agent.mounts(false);
+            agent
+        });
+        let result = VmRunner::warm_with(logs.crashes(), Some(BuildMounts::default()), (), transport, proxy());
+        let _agent = mounted.join().unwrap();
+        assert!(result.err().unwrap().to_string().contains("mount /lease: scratch unavailable"));
     }
 
     #[test]
@@ -1283,17 +1945,160 @@ mod tests {
     }
 
     fn clones(logs: &Logs, timeout: Duration) -> (VmRunner, Receiver<Script>, Receiver<String>) {
+        scripted(logs, timeout, GuestSetup::SeedOnly)
+    }
+
+    fn scripted(logs: &Logs, timeout: Duration, setup: GuestSetup) -> (VmRunner, Receiver<Script>, Receiver<String>) {
         let (scripts, incoming) = channel();
         let (dropped, drops) = channel();
-        let open = move |id: &str, _: SourceMount, wake: Wake| {
+        let open = move |id: &str, _: BuildMounts, wake: Wake| {
             let (transport, script) = Script::pair();
             let host = HostSession::start_with_resume_gate(transport, proxy(), wake, None)?;
             host.send_resume_seed([42; 64], 1234, 17).unwrap();
             scripts.send(script).unwrap();
-            Ok(CloneSession { guard: Box::new(Guard(id.into(), dropped.clone())), host, owner: Box::new(()), console: None })
+            Ok(CloneSession { guard: Some(Box::new(Guard(id.into(), dropped.clone()))), host, owner: Box::new(()), console: None })
         };
         let crashes = logs.crashes();
-        (VmRunner::new(Disposable { open: Arc::new(open), timeout, mount_source: false, crashes: crashes.clone() }, crashes), incoming, drops)
+        (VmRunner::new(Disposable { open: Arc::new(open), timeout, setup, crashes: crashes.clone() }, crashes), incoming, drops)
+    }
+
+    #[test]
+    fn cancelling_before_the_agent_connects_stops_the_vm_and_rejects_late_guards() {
+        let logs = Logs::new("waiting");
+        for early in [true, false] {
+            let (send, ready) = channel();
+            let (end, finish) = channel();
+            let (stopped, done) = channel();
+            let guest = Disposable::start("waiting", STEP, logs.crashes(), GuestSetup::Build, move |id, _, _, state| {
+                let guard = Box::new(Guard(id.into(), stopped));
+                if early {
+                    state.arm(guard)?;
+                    send.send(()).unwrap();
+                    finish.recv_timeout(STEP).unwrap();
+                } else {
+                    send.send(()).unwrap();
+                    finish.recv_timeout(STEP).unwrap();
+                    assert!(state.arm(guard).is_err());
+                }
+                assert!(state.active().is_err());
+                Err(io::Error::other("no agent"))
+            }).unwrap();
+            ready.recv_timeout(STEP).unwrap();
+            drop(guest);
+            if early { assert_eq!(done.recv_timeout(STEP).unwrap(), "waiting"); }
+            end.send(()).unwrap();
+            if !early { assert_eq!(done.recv_timeout(STEP).unwrap(), "waiting"); }
+            assert!(done.recv_timeout(STEP).is_err());
+        }
+        assert!(logs.kept().is_empty());
+    }
+
+    #[cfg(all(target_arch = "x86_64", feature = "gpu-pci"))]
+    #[test]
+    fn exclusive_pci_grants_require_the_matching_render_node_before_mounts() {
+        let logs = Logs::new("pci");
+        let (base, cpu_sessions, _) = clones(&logs, STEP);
+        let (pci, incoming, drops) = scripted(&logs, STEP, GuestSetup::Exclusive(0x1234, 0x5678));
+        let pool = Pool {
+            budget: Arc::new(|| Budget { total: 16 * GIB, free: 10 * GIB, compiling: true }),
+            prepare: Arc::new(|_| panic!("physical grants never restore a template")),
+            ready: Arc::new(Mutex::new(Some(Prepared { backend: base.backend, bytes: 4 * GIB, overlay: 0, template: true, gpu: None }))),
+            warming: Arc::default(),
+        };
+        let mut runner = VmRunner::new(pool, logs.crashes());
+        assert!(!runner.exclusive_ready());
+        assert!(runner.grant("no-hardware", VmGpu::Exclusive).is_err());
+        runner.exclusive = Some(ExclusiveBoot {
+            ready: Box::new(|| true),
+            acquire: Box::new(move |id, bytes| {
+                assert_eq!(bytes, 4 * GIB);
+                pci.backend.acquire(id)
+            }),
+        });
+        assert!(runner.exclusive_ready());
+        assert!(runner.grant("no-venus", VmGpu::Venus).is_err());
+        for (lease, ok) in [("driver-missing", false), ("render", true)] {
+            runner.grant(lease, VmGpu::Exclusive).unwrap();
+            assert!(!runner.exclusive_ready());
+            let (_, busy) = runner.capacity().unwrap();
+            assert!(busy.exclusive && !busy.venus && !busy.ready(VmGpu::None) && !busy.ready(VmGpu::Exclusive));
+            assert!(runner.grant(lease, VmGpu::Venus).is_err());
+            assert!(runner.grant("second", VmGpu::Exclusive).is_err());
+            let mut guest = incoming.recv_timeout(STEP).unwrap();
+            assert!(matches!(guest.next().message, Message::ResumeSeed { generation: 17, .. }));
+            guest.ack(17, true);
+            assert_eq!(guest.next(), Frame { stream_id: STREAM_CONTROL,
+                message: Message::ProbePciGpu { vendor: 0x1234, device: 0x5678 } });
+            assert!(runner.pending(lease).is_some());
+            guest.send(STREAM_CONTROL, Message::GpuAck { ok, reason: if ok { String::new() } else { "wrong GPU".into() } });
+            if ok { guest.mounts(true); }
+            until(|| runner.pending(lease).is_none().then_some(()));
+            let spec = logs.spec(lease, 1);
+            if ok {
+                let run = runner.start(&spec).unwrap();
+                let stream = guest.spawn(&spec);
+                guest.exit(stream, 0);
+                exited(&runner, run, 0);
+            } else {
+                assert!(runner.start(&spec).unwrap_err().contains("wrong GPU"));
+            }
+            runner.lease_end(lease);
+            assert_eq!(drops.recv_timeout(STEP).unwrap(), lease);
+            assert!(runner.exclusive_ready());
+            assert!(cpu_sessions.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn template_leases_overlap_with_independent_guards_and_ram_reservations() {
+        let logs = Logs::new("overlap");
+        let (base, incoming, drops) = clones(&logs, STEP);
+        let ready = Prepared { backend: base.backend, bytes: 4 * GIB, overlay: 0, template: true, gpu: None };
+        let budget = Arc::new(Mutex::new(Budget { total: 16 * GIB, free: 10 * GIB, compiling: true }));
+        let current = budget.clone();
+        let pool = Pool {
+            budget: Arc::new(move || *current.lock().unwrap()),
+            prepare: Arc::new(|_| panic!("template already available")),
+            ready: Arc::new(Mutex::new(Some(ready))), warming: Arc::default(),
+        };
+        let runner = VmRunner::new(pool, logs.crashes());
+        let capacity = VmPool::new(2, 4.0, false, false);
+        assert_eq!(runner.capacity(), Some((3.0, capacity)));
+        runner.lease_start("a").unwrap();
+        let mut a = incoming.recv_timeout(STEP).unwrap();
+        budget.lock().unwrap().compiling = false;
+        assert_eq!(budget.lock().unwrap().size(), 4 * GIB);
+        assert_eq!(runner.backend.reserve(4 * GIB), Ok(4 * GIB));
+        assert_eq!(runner.capacity(), Some((3.0, capacity)));
+        runner.lease_start("b").unwrap();
+        assert_eq!(runner.capacity(), Some((3.0, VmPool { cpu_ready: false, ..capacity })));
+        let mut b = incoming.recv_timeout(STEP).unwrap();
+        budget.lock().unwrap().free = 16 * GIB;
+        assert!(runner.backend.reserve(8 * GIB).unwrap_err().contains("slots"));
+        assert!(runner.lease_start("c").unwrap_err().starts_with("busy:"));
+        assert!(runner.pending("a").is_some() && runner.pending("b").is_some());
+        for guest in [&mut a, &mut b] {
+            assert!(matches!(guest.next().message, Message::ResumeSeed { generation: 17, .. }));
+            guest.ack(17, true);
+        }
+        until(|| (runner.pending("a").is_none() && runner.pending("b").is_none()).then_some(()));
+        let (sa, sb) = (logs.spec("a", 1), logs.spec("b", 1));
+        let (ra, rb) = (runner.start(&sa).unwrap(), runner.start(&sb).unwrap());
+        let (pa, pb) = (a.spawn(&sa), b.spawn(&sb));
+        assert_ne!(pa, pb);
+        a.exit(pa, 0);
+        exited(&runner, ra, 0);
+        runner.lease_end("a");
+        assert_eq!(drops.recv_timeout(STEP).unwrap(), "a");
+        assert!(runner.alive(rb));
+        assert!(runner.lease_start("c").is_ok());
+        let _c = incoming.recv_timeout(STEP).unwrap();
+        runner.lease_end("c");
+        assert_eq!(drops.recv_timeout(STEP).unwrap(), "c");
+        b.exit(pb, 3);
+        exited(&runner, rb, 3);
+        runner.lease_end("b");
+        assert_eq!(drops.recv_timeout(STEP).unwrap(), "b");
     }
 
     #[test]
@@ -1376,7 +2181,7 @@ mod tests {
     fn a_guest_that_dies_mid_run_leaves_its_report_with_its_runs_and_the_node() {
         let logs = Logs::new("crash");
         let (scripts, incoming) = channel();
-        let open = move |_: &str, _: SourceMount, wake: Wake| {
+        let open = move |_: &str, _: BuildMounts, wake: Wake| {
             let (transport, script) = Script::pair();
             let host = HostSession::start_with_resume_gate(transport, proxy(), wake, None)?;
             host.send_resume_seed([42; 64], 1234, 17).unwrap();
@@ -1384,10 +2189,10 @@ mod tests {
             console.send(b"[    0.100000] booting\n".to_vec()).unwrap();
             console.send(b"Kernel panic - not syncing: Attempted to kill init!\n".to_vec()).unwrap();
             scripts.send(script).unwrap();
-            Ok(CloneSession { guard: Box::new(()), host, owner: Box::new(Dying(Some(console))), console: Some(ConsoleTail::follow(output)?) })
+            Ok(CloneSession { guard: Some(Box::new(())), host, owner: Box::new(Dying(Some(console))), console: Some(ConsoleTail::follow(output)?) })
         };
         let crashes = logs.crashes();
-        let runner = VmRunner::new(Disposable { open: Arc::new(open), timeout: STEP, mount_source: false, crashes: crashes.clone() }, crashes);
+        let runner = VmRunner::new(Disposable { open: Arc::new(open), timeout: STEP, setup: GuestSetup::SeedOnly, crashes: crashes.clone() }, crashes);
         let told = Arc::new(Mutex::new(Vec::new()));
         let t = told.clone();
         runner.on_crash(move |report| t.lock().unwrap().push(report));
@@ -1524,149 +2329,5 @@ mod tests {
         assert_eq!(*domain.changes.lock().unwrap(), ["pause", "resume", "pause", "resume"]);
         drop(guest);
         until(|| (logs.kept().len() == 1).then_some(()));
-    }
-}
-
-/// The ARM PAL uses a single run loop and whole register sets. All RAM
-/// transfers go through the PAL so clone writes follow the Stage-2 mapping.
-#[cfg(all(not(test), target_arch = "aarch64"))]
-pub mod arm {
-    use super::*;
-    use makepad_agent_vm::vmm::{HypervisorBackend, RamBacking, VcpuHandle, VmTemplate, VmmError};
-    use makepad_os_core::{abi::KernelPalTable, hv::*};
-    use std::sync::atomic::AtomicI32;
-
-    fn check(rc: i32) -> Result<(), VmmError> {
-        if rc < 0 { Err(VmmError::Hv(rc)) } else { Ok(()) }
-    }
-
-    pub(super) struct Handle {
-        pal: &'static KernelPalTable,
-        id: u32,
-        pub(super) fault: AtomicI32,
-    }
-
-    impl Handle {
-        pub(super) fn ctl<T>(&self, cpu: u32, op: u32, value: &mut T) -> Result<(), VmmError> {
-            check((self.pal.vm_vcpu_ctl)(self.id, cpu, op, (value as *mut T).cast(), std::mem::size_of::<T>()))
-        }
-    }
-
-    impl Drop for Handle {
-        fn drop(&mut self) { (self.pal.vm_destroy)(self.id); }
-    }
-
-    struct Ram {
-        vm: Arc<Handle>,
-        base: u64,
-        len: usize,
-    }
-
-    impl Ram {
-        fn at(&self, offset: usize, n: usize) -> u64 {
-            assert!(offset.checked_add(n).is_some_and(|end| end <= self.len));
-            self.base + offset as u64
-        }
-        fn record(&self, rc: i32) {
-            if rc < 0 { let _ = self.vm.fault.compare_exchange(0, rc, Ordering::AcqRel, Ordering::Acquire); }
-        }
-    }
-
-    impl RamBacking for Ram {
-        fn len(&self) -> usize { self.len }
-        fn read(&self, offset: usize, dst: &mut [u8]) {
-            let rc = (self.vm.pal.vm_mem_read)(self.vm.id, self.at(offset, dst.len()), dst.as_mut_ptr(), dst.len());
-            if rc < 0 { dst.fill(0); self.record(rc); }
-        }
-        fn write(&self, offset: usize, src: &[u8]) {
-            self.record((self.vm.pal.vm_mem_write)(self.vm.id, self.at(offset, src.len()), src.as_ptr(), src.len()));
-        }
-        fn fill(&self, offset: usize, len: usize, byte: u8) {
-            let page = [byte; 4096];
-            for i in (0..len).step_by(page.len()) { self.write(offset + i, &page[..page.len().min(len - i)]); }
-        }
-    }
-
-    pub(super) struct Arm(pub(super) Arc<Handle>);
-
-    #[cfg(feature = "gpu-apple-agx")]
-    pub(super) fn supports_frames(pal: &'static KernelPalTable) -> bool {
-        let mut caps = HvCaps::default();
-        pal.page_size == makepad_agent_vm::vmm::arm64::pci::GRANULE
-            && (pal.vm_vcpu_ctl)(0, 0, VCPU_CTL_QUERY_CAPS, (&mut caps as *mut HvCaps).cast(), size_of::<HvCaps>()) == 0
-            && caps.backend == HvBackendKind::Arm64El2 as u32 && caps.features & HV_FEAT_SHARED_FRAME != 0
-    }
-
-    pub(super) fn create(pal: &'static KernelPalTable) -> Result<(Arm, Box<dyn Fn() + Send>), VmmError> {
-        let mut id = 0;
-        check((pal.vm_create)(0, &mut id))?;
-        let vm = Arc::new(Handle { pal, id, fault: AtomicI32::new(0) });
-        let kick = vm.clone();
-        Ok((Arm(vm), Box::new(move || { let _ = kick.ctl(0, VCPU_CTL_KICK, &mut ()); })))
-    }
-
-    pub fn factory(pal: &'static KernelPalTable) -> Factory {
-        Box::new(move || {
-            let (hv, kick) = create(pal)?;
-            Ok((Box::new(hv), kick))
-        })
-    }
-
-    impl HypervisorBackend for Arm {
-        fn caps(&mut self) -> Result<HvCaps, VmmError> {
-            let mut caps = HvCaps::default();
-            self.0.ctl(0, VCPU_CTL_QUERY_CAPS, &mut caps)?;
-            Ok(caps)
-        }
-        fn map_ram(&mut self, gpa: u64, len: u64, flags: u32) -> Result<Box<dyn RamBacking>, VmmError> {
-            if len == 0 || gpa.checked_add(len).is_none() || (gpa | len) % self.0.pal.page_size != 0 {
-                return Err(VmmError::Hv(-22));
-            }
-            let mut va = 0;
-            // The PAL allocates one buddy block per slot. The VMM sees
-            // adjacent slots as one span via vm_mem_read / vm_mem_write.
-            let mut offset = 0;
-            while offset < len {
-                let left = len - offset;
-                let mut bytes = (1u64 << left.ilog2()).min(GIB);
-                loop {
-                    let rc = (self.0.pal.vm_map_mem)(self.0.id, gpa + offset, bytes, flags, &mut va);
-                    if rc != -12 || bytes <= self.0.pal.page_size { check(rc)?; break; }
-                    bytes /= 2;
-                }
-                offset += bytes;
-            }
-            Ok(Box::new(Ram { vm: self.0.clone(), base: gpa, len: len as usize }))
-        }
-        fn create_vcpu(&mut self, id: u32) -> Result<(), VmmError> {
-            check(self.0.fault.load(Ordering::Acquire))?;
-            self.0.ctl(id, VCPU_CTL_CREATE, &mut ())
-        }
-        fn get_regs_arm64(&mut self, id: u32) -> Result<VcpuRegsArm64, VmmError> {
-            let mut regs = VcpuRegsArm64::default();
-            self.0.ctl(id, VCPU_CTL_GET_REGS_ARM64, &mut regs)?;
-            Ok(regs)
-        }
-        fn set_regs_arm64(&mut self, id: u32, regs: &VcpuRegsArm64) -> Result<(), VmmError> {
-            let mut regs = *regs;
-            self.0.ctl(id, VCPU_CTL_SET_REGS_ARM64, &mut regs)
-        }
-        fn run(&mut self, id: u32, run: &mut VcpuRunState) -> Result<(), VmmError> {
-            check(self.0.fault.load(Ordering::Acquire))?;
-            check((self.0.pal.vm_vcpu_run)(self.0.id, id, run))
-        }
-        fn kick(&mut self, id: u32) -> Result<(), VmmError> { self.0.ctl(id, VCPU_CTL_KICK, &mut ()) }
-        fn inject_irq(&mut self, id: u32, irq: &IrqInject) -> Result<(), VmmError> {
-            check((self.0.pal.vm_inject_irq)(self.0.id, id, irq))
-        }
-        fn attach_ram(&mut self, _: u64, _: u64) -> Result<Box<dyn RamBacking>, VmmError> { Err(VmmError::Hv(-38)) }
-        fn freeze(self: Box<Self>) -> Result<Arc<dyn VmTemplate>, VmmError> { Err(VmmError::Hv(-38)) }
-        fn take_vcpu(&mut self, _: u32) -> Result<Box<dyn VcpuHandle>, VmmError> { Err(VmmError::Hv(-38)) }
-        fn get_regs(&mut self, _: u32) -> Result<VcpuRegs, VmmError> { Err(VmmError::Hv(-38)) }
-        fn set_regs(&mut self, _: u32, _: &VcpuRegs) -> Result<(), VmmError> { Err(VmmError::Hv(-38)) }
-        fn get_sregs(&mut self, _: u32) -> Result<VcpuSregs, VmmError> { Err(VmmError::Hv(-38)) }
-        fn set_sregs(&mut self, _: u32, _: &VcpuSregs) -> Result<(), VmmError> { Err(VmmError::Hv(-38)) }
-        fn get_xstate(&mut self, _: u32) -> Result<VcpuXstate, VmmError> { Err(VmmError::Hv(-38)) }
-        fn set_xstate(&mut self, _: u32, _: &VcpuXstate) -> Result<(), VmmError> { Err(VmmError::Hv(-38)) }
     }
 }

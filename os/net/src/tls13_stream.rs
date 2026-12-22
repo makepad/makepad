@@ -33,12 +33,26 @@ impl Protect {
         Self::Tls12 { aead: RecordAead::from_key(suite, key), iv, seq: 0 }
     }
 
-    pub(super) fn aes128_gcm(&mut self) -> Option<&mut Aes128Gcm> {
+    fn aead(&mut self) -> &mut RecordAead {
         match self {
-            Self::Tls12 { aead: RecordAead::Aes128Gcm(gcm), .. }
-            | Self::Tls13 { aead: RecordAead::Aes128Gcm(gcm), .. } => Some(gcm),
+            Self::Tls12 { aead, .. } | Self::Tls13 { aead, .. } => aead,
+        }
+    }
+
+    pub(super) fn aes128_gcm(&mut self) -> Option<&mut Aes128Gcm> {
+        match self.aead() {
+            RecordAead::Aes128Gcm(gcm) => Some(gcm),
             _ => None,
         }
+    }
+
+    pub(super) fn with_backends(mut self, cfg: &TlsClientConfig) -> Self {
+        match self.aead() {
+            RecordAead::Aes128Gcm(gcm) => gcm.backend = cfg.aes128_gcm,
+            RecordAead::Aes256Gcm(gcm) => gcm.backend = cfg.aes256_gcm,
+            RecordAead::ChaCha20Poly1305(_) => {}
+        }
+        self
     }
 
     pub(super) fn tls13(suite: TlsCipherSuite, secret: &HashBuf) -> Protect {
@@ -48,9 +62,13 @@ impl Protect {
 
     fn rekey(current: &mut Option<Self>, suite: TlsCipherSuite, secret: &HashBuf) {
         let mut next = Self::tls13(suite, secret);
-        if let (Some(old), Some(new)) = (current.as_mut().and_then(Self::aes128_gcm), next.aes128_gcm()) {
-            new.ctr = old.ctr;
-            new.backend = old.backend;
+        match (current.as_mut().map(Self::aead), next.aead()) {
+            (Some(RecordAead::Aes128Gcm(old)), RecordAead::Aes128Gcm(new)) => {
+                new.ctr = old.ctr;
+                new.backend = old.backend;
+            }
+            (Some(RecordAead::Aes256Gcm(old)), RecordAead::Aes256Gcm(new)) => new.backend = old.backend,
+            _ => {}
         }
         *current = Some(next);
     }
@@ -78,18 +96,16 @@ impl Protect {
                 let header = [CT_APPLICATION_DATA, 3, 3, (len >> 8) as u8, len as u8];
                 out.reserve(header.len() + len);
                 out.extend_from_slice(&header);
-                if let RecordAead::Aes128Gcm(gcm) = aead {
-                    let start = out.len();
-                    out.extend_from_slice(plain);
-                    out.push(kind);
-                    let tag = gcm.seal_in_place(&nonce, &header, &mut out[start..]);
-                    out.extend_from_slice(&tag);
-                } else {
-                    let mut inner = Vec::with_capacity(plain.len() + 1);
-                    inner.extend_from_slice(plain);
-                    inner.push(kind);
-                    aead.seal(&nonce, &header, &inner, out);
-                }
+                let start = out.len();
+                out.extend_from_slice(plain);
+                out.push(kind);
+                let inner = &mut out[start..];
+                let tag = match aead {
+                    RecordAead::Aes128Gcm(gcm) => gcm.seal_in_place(&nonce, &header, inner),
+                    RecordAead::Aes256Gcm(gcm) => gcm.seal_in_place(&nonce, &header, inner),
+                    RecordAead::ChaCha20Poly1305(chacha) => chacha.seal_in_place(&nonce, &header, inner),
+                };
+                out.extend_from_slice(&tag);
             }
             Protect::Tls12 { aead, iv, .. } => {
                 // GCM sends the sequence number explicitly. ChaCha20 carries no nonce.
@@ -150,6 +166,10 @@ impl Protect {
 }
 
 impl TlsConn {
+    pub(super) fn traffic_keys(&self, secret: &HashBuf) -> Protect {
+        Protect::tls13(self.suite, secret).with_backends(&self.client_cfg)
+    }
+
     /// Accelerate both directions of an established AES-128-GCM connection,
     /// including subsequent TLS 1.3 traffic keys.
     pub fn set_aes128_gcm_backend(&mut self, backend: crypto::Aes128GcmBackend) {

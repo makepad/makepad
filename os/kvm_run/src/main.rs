@@ -9,7 +9,7 @@
 //!           [--timeout SECS] [--dump-fb <file.ppm>] [--disk <image>]
 //!           [--udp-fwd <host port>:<guest port>]...
 //!           [--tcp-fwd [<bind address>:]<host port>:<guest port>]... [--tcp-out <port>]...
-//!           [--input-udp <port>] [--mock-nv] [--mock-r8125] [--mock-r8125-link-ms <ms>]
+//!           [--input-udp <port>] [--mock-nv | --mock-pci-gpu] [--mock-r8125] [--mock-r8125-link-ms <ms>]
 //!           [--mock-nvme <image>] [--mock-xhci] [--baremetal-sim] [--no-serial]
 //!           [--ram-store <image>] [--smt-off]
 //! makepad-kvm run-image <file.mkpos.img> [--arch x86_64|aarch64] [--cpus N] [--mem-mb N]
@@ -48,6 +48,8 @@
 //! the image's MakepadOS partition and every command a shared SSD must never get (`mock_nvme`).
 //! `--mock-xhci` puts a mock xHCI controller at 00:04.0 (BAR0 at `0xC803_0000`) with an
 //! external hub, a keyboard and a mouse that play the bare-metal gate's script (`mock_xhci`).
+//! `--mock-pci-gpu` adds a 3D controller behind its own root port and a dedicated legacy
+//! VT-d unit. The monitor walks the kernel's DMA and interrupt remapping tables.
 //! A mock device that saw what a driver must never do turns the exit status 0 into 1.
 //!
 //! `--baremetal-sim` boots the kernel as the UEFI loader does on a desktop: no
@@ -64,6 +66,8 @@ use makepad_os_kvm::{esp_image, ImageRun};
 
 mod disk;
 mod gpt_image;
+#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
+mod mock_assignment;
 #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
 mod mock_nvme;
 #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
@@ -85,7 +89,7 @@ mod vm;
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn parse_args() -> Result<vm::Config, String> {
-    let mut config = vm::Config { kernel: String::new(), initrd: None, kexec_elf: None, cpus: 4, mem_mb: 256, timeout_secs: 15, dump_fb: None, disk: None, udp_fwd: Vec::new(), tcp_fwd: Vec::new(), tcp_out: Vec::new(), input_udp: None, mock_nv: false, display_case: mock_nv::DisplayCase::Normal, mock_r8125: false, mock_r8125_link_ms: 0, mock_nvme: None, mock_xhci: false, baremetal_sim: false, no_serial: false, ram_store: None, smt_off: false, net_cfg: None, watchdog_secs: 0, expect_reboot: false };
+    let mut config = vm::Config { kernel: String::new(), initrd: None, kexec_elf: None, cpus: 4, mem_mb: 256, timeout_secs: 15, dump_fb: None, disk: None, udp_fwd: Vec::new(), tcp_fwd: Vec::new(), tcp_out: Vec::new(), input_udp: None, mock_nv: false, mock_pci_gpu: false, display_case: mock_nv::DisplayCase::Normal, mock_r8125: false, mock_r8125_link_ms: 0, mock_nvme: None, mock_xhci: false, baremetal_sim: false, no_serial: false, ram_store: None, smt_off: false, net_cfg: None, watchdog_secs: 0, expect_reboot: false };
     let mut args = std::env::args().skip(1);
     while let Some(flag) = args.next() {
         let mut value = || args.next().ok_or_else(|| format!("{flag} needs a value"));
@@ -121,6 +125,7 @@ fn parse_args() -> Result<vm::Config, String> {
                 config.tcp_out.push(text.parse::<u16>().ok().filter(|&port| port != 0).ok_or_else(|| format!("--tcp-out: `{text}` is not a port"))?);
             }
             "--mock-nv" => config.mock_nv = true,
+            "--mock-pci-gpu" => config.mock_pci_gpu = true,
             "--mock-nv-display" => {
                 config.mock_nv = true;
                 config.display_case = match value()?.as_str() {
@@ -160,6 +165,9 @@ fn parse_args() -> Result<vm::Config, String> {
     }
     if !(1..=64).contains(&config.cpus) {
         return Err("--cpus must be 1..=64".into());
+    }
+    if config.mock_pci_gpu && (config.mock_nv || config.baremetal_sim) {
+        return Err("--mock-pci-gpu requires KVM boot without --mock-nv or --baremetal-sim".into());
     }
     if config.baremetal_sim && (config.disk.is_some() || config.input_udp.is_some()) {
         return Err("--baremetal-sim has no VirtIO devices: --disk and --input-udp do not go with it".into());

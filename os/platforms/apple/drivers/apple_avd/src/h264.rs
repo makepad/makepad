@@ -1187,6 +1187,19 @@ pub struct AvdH264Parser {
     prev_frame_num_offset: i32,
     prev_has_mmco5: bool,
     decode_seq: u64,
+    /// The DPB holds no decoded references, so only an IDR can start decoding.
+    awaiting_idr: bool,
+    /// Bumped by every [`AvdH264Parser::reset_dpb`] so a picture prepared before it never commits.
+    generation: u64,
+}
+
+/// Reference marking that [`AvdH264Parser::commit_picture`] applies once the picture has decoded.
+#[derive(Clone, Debug)]
+struct PendingDpbMarking {
+    generation: u64,
+    first_slice: ParsedSlice,
+    max_num_ref_frames: u8,
+    max_frame_num: u32,
 }
 
 /// Prepared hardware picture ready to copy `bitstream_buf` to `SID 0` and call `build_h264_cmdbuf`.
@@ -1203,6 +1216,7 @@ pub struct PreparedH264Picture {
     pub full_range: bool,
     pub matrix_coefficients: u8,
     pub pic_params: AvdH264PicParams,
+    marking: PendingDpbMarking,
 }
 
 /// `SID 0` buffer addresses handed to [`AvdH264Parser::prepare_access_unit`].
@@ -1239,14 +1253,19 @@ impl AvdH264Parser {
             prev_frame_num_offset: 0,
             prev_has_mmco5: false,
             decode_seq: 0,
+            awaiting_idr: true,
+            generation: 0,
         }
     }
 
+    /// Resizes the DPB for freshly allocated slot memory, which holds no references yet.
     pub fn set_dpb_slot_count(&mut self, count: usize) {
         self.dpb_slot_count = count.clamp(2, 17);
         self.reset_dpb();
     }
 
+    /// Forgets every reference picture (fault recovery, new DPB memory, or a lost reference) and
+    /// skips non-IDR pictures until the next IDR restarts the reference chain.
     pub fn reset_dpb(&mut self) {
         self.dpb = [DpbEntry::EMPTY; 17];
         self.max_long_term_frame_idx = None;
@@ -1255,6 +1274,28 @@ impl AvdH264Parser {
         self.prev_frame_num = 0;
         self.prev_frame_num_offset = 0;
         self.prev_has_mmco5 = false;
+        self.awaiting_idr = true;
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    pub fn awaiting_idr(&self) -> bool {
+        self.awaiting_idr
+    }
+
+    /// Enters a decoded picture into the DPB (H.264 §8.2.5 reference marking). Call it only once
+    /// the hardware has decoded `pic`; a picture prepared before the last `reset_dpb` is ignored.
+    pub fn commit_picture(&mut self, pic: &PreparedH264Picture) {
+        let m = &pic.marking;
+        if m.generation != self.generation {
+            return;
+        }
+        // The decode overwrote the recon slot, which may have been an occupied victim
+        // (`alloc_dpb_slot`); an IDR's marking then empties the whole DPB.
+        self.dpb[pic.cur_dpb_slot] = DpbEntry::EMPTY;
+        self.commit_dpb_marking(m.max_num_ref_frames, m.max_frame_num, &m.first_slice, pic.cur_dpb_slot, pic.poc);
+        if m.first_slice.is_idr {
+            self.awaiting_idr = false;
+        }
     }
 
     pub fn active_sps(&self) -> Option<&AvdH264Sps> {
@@ -1528,35 +1569,33 @@ impl AvdH264Parser {
         (l0, l1, b_l1_0_lt)
     }
 
-    fn alloc_dpb_slot(&mut self, is_idr: bool) -> usize {
+    /// Picks the recon slot for the next picture without changing the DPB: slot `0` for an IDR
+    /// (which empties the DPB on commit), else a free slot, else the oldest short-term (or oldest
+    /// overall) victim, which the picture's references then exclude.
+    fn alloc_dpb_slot(&self, is_idr: bool) -> usize {
         if is_idr {
-            self.dpb = [DpbEntry::EMPTY; 17];
-            self.max_long_term_frame_idx = None;
             return 0;
         }
         if let Some(slot) = (0..self.dpb_slot_count).find(|&i| !self.dpb[i].in_use) {
             return slot;
         }
-        // Evict the oldest short-term slot (or oldest overall if all are long-term).
         let oldest_st = (0..self.dpb_slot_count)
             .filter(|&i| !self.dpb[i].is_long_term)
             .min_by_key(|&i| self.dpb[i].decode_seq);
-        let victim = oldest_st
+        oldest_st
             .or_else(|| (0..self.dpb_slot_count).min_by_key(|&i| self.dpb[i].decode_seq))
-            .unwrap_or(0);
-        self.dpb[victim] = DpbEntry::EMPTY;
-        victim
+            .unwrap_or(0)
     }
 
     fn commit_dpb_marking(
         &mut self,
-        sps: &AvdH264Sps,
+        max_num_ref_frames: u8,
+        max_frame_num: u32,
         first_slice: &ParsedSlice,
         cur_slot: usize,
         cur_poc: i32,
     ) {
         self.decode_seq = self.decode_seq.wrapping_add(1);
-        let max_frame_num = 1u32 << (sps.log2_max_frame_num_minus4 + 4);
         let mut has_mmco5 = false;
 
         if first_slice.nal_ref_idc == 0 {
@@ -1686,7 +1725,7 @@ impl AvdH264Parser {
             }
         } else {
             // Sliding-window DPB eviction: keep total active refs < max_num_ref_frames.
-            let max_refs = usize::from(sps.max_num_ref_frames.max(1)).min(self.dpb_slot_count - 1);
+            let max_refs = usize::from(max_num_ref_frames.max(1)).min(self.dpb_slot_count - 1);
             loop {
                 let active = (0..self.dpb_slot_count).filter(|&i| self.dpb[i].in_use).count();
                 if active < max_refs {
@@ -1717,9 +1756,11 @@ impl AvdH264Parser {
     }
 
     /// Parses one Annex-B access unit, packs raw VCL slice payloads into `bitstream_out` (to be
-    /// written to `addrs.bitstream_dva`), builds [`AvdH264PicParams`], and advances DPB state.
+    /// written to `addrs.bitstream_dva`), and builds [`AvdH264PicParams`]. The DPB changes only
+    /// when the caller commits the decoded picture ([`Self::commit_picture`]).
     ///
-    /// Returns `Ok(None)` if the access unit contains only non-VCL NALs (e.g. standalone SPS/PPS/SEI).
+    /// Returns `Ok(None)` if the access unit contains only non-VCL NALs (e.g. standalone SPS/PPS/SEI)
+    /// or is a non-IDR picture while the parser awaits an IDR.
     pub fn prepare_access_unit(
         &mut self,
         annex_b_au: &[u8],
@@ -1772,6 +1813,9 @@ impl AvdH264Parser {
         let (Some(sps_id), Some(pps_id)) = (pic_sps_id, pic_pps_id) else {
             return Ok(None);
         };
+        if self.awaiting_idr && !parsed_slices[0].1.is_idr {
+            return Ok(None);
+        }
         if addrs.dpb_slots.len() < self.dpb_slot_count {
             return Err(AvdError::InvalidDpbSlot);
         }
@@ -1860,6 +1904,7 @@ impl AvdH264Parser {
             mb_w: sps.pic_width_in_mbs,
             mb_h: sps.pic_height_in_mbs,
             is_idr: first_slice.is_idr,
+            is_reference: first_slice.nal_ref_idc != 0,
             chroma_format_idc: sps.chroma_format_idc,
             separate_colour_plane: sps.separate_colour_plane_flag,
             bit_depth_luma_m8: sps.bit_depth_luma_minus8,
@@ -1888,9 +1933,6 @@ impl AvdH264Parser {
             slices: hw_slices,
         };
 
-        // Advance DPB marking for subsequent pictures.
-        self.commit_dpb_marking(&sps, &first_slice, cur_slot, cur_poc);
-
         Ok(Some(PreparedH264Picture {
             cur_dpb_slot: cur_slot,
             poc: cur_poc,
@@ -1903,6 +1945,12 @@ impl AvdH264Parser {
             full_range: sps.full_range,
             matrix_coefficients: sps.matrix_coefficients,
             pic_params,
+            marking: PendingDpbMarking {
+                generation: self.generation,
+                max_num_ref_frames: sps.max_num_ref_frames,
+                max_frame_num: 1u32 << (sps.log2_max_frame_num_minus4 + 4),
+                first_slice,
+            },
         }))
     }
 }
@@ -1910,7 +1958,7 @@ impl AvdH264Parser {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::direct::{build_h264_cmdbuf, AvdH264BufferLayout};
+    use crate::direct::{build_h264_cmdbuf, AvdCmdStream, AvdH264BufferLayout};
 
     struct BitWriter {
         bytes: Vec<u8>,
@@ -2043,6 +2091,86 @@ mod tests {
         add_epb(0x68, &bw.finish_rbsp())
     }
 
+    fn annex_b(nals: &[&[u8]]) -> Vec<u8> {
+        let mut au = Vec::new();
+        for nal in nals {
+            au.extend_from_slice(&[0, 0, 0, 1]);
+            au.extend_from_slice(nal);
+        }
+        au
+    }
+
+    /// One-slice picture for `make_test_sps(640, 360, true, 3)` + `make_test_pps(true, true)`:
+    /// 4-bit `frame_num`, 7-bit POC LSB, CABAC, default reference lists, sliding-window marking.
+    /// `slice_type` is the raw code (`0` P, `1` B, `2` I).
+    fn cabac_slice(nal_hdr: u8, slice_type: u32, frame_num: u32, poc_lsb: u32) -> Vec<u8> {
+        let is_idr = nal_hdr & 0x1f == 5;
+        let mut bw = BitWriter::new();
+        bw.put_ue(0); // first_mb
+        bw.put_ue(slice_type);
+        bw.put_ue(0); // pps
+        bw.put_bits(frame_num, 4);
+        if is_idr {
+            bw.put_ue(0); // idr_pic_id
+        }
+        bw.put_bits(poc_lsb, 7);
+        if slice_type == 1 {
+            bw.put_bit(true); // direct_spatial_mv_pred
+        }
+        if slice_type != 2 {
+            bw.put_bit(false); // num_ref_idx_active_override
+            bw.put_bit(false); // ref_pic_list_modification_flag_l0
+            if slice_type == 1 {
+                bw.put_bit(false); // ref_pic_list_modification_flag_l1
+            }
+        }
+        if nal_hdr & 0x60 != 0 {
+            bw.put_bit(false); // no_output_of_prior_pics (IDR) / adaptive_ref_pic_marking_mode
+            if is_idr {
+                bw.put_bit(false); // long_term_reference
+            }
+        }
+        if slice_type != 2 {
+            bw.put_ue(0); // cabac_init_idc
+        }
+        bw.put_se(0); // qp_delta
+        bw.put_ue(0); // dbf
+        bw.put_se(0);
+        bw.put_se(0);
+        add_epb(nal_hdr, &bw.finish_cabac_align(&[0xaa; 20]))
+    }
+
+    fn dpb_slots_640x360() -> Vec<AvdDpbSlotDvas> {
+        let layout = AvdH264BufferLayout::compute(640, 360, 4).unwrap();
+        (0..4)
+            .map(|i| {
+                AvdDpbSlotDvas::from_contiguous(
+                    0x100_0200_0000 + (i as u64) * (layout.dpb_slot_total_bytes as u64),
+                    &layout,
+                )
+            })
+            .collect()
+    }
+
+    fn addrs_640x360(dpb_slots: &[AvdDpbSlotDvas]) -> AvdSessionAddresses<'_> {
+        AvdSessionAddresses {
+            fifo_slot: 0,
+            scratch_pipe0: 0x100_0129_0000,
+            scratch_a: 0x100_012a_0000,
+            scratch_b: 0x100_012b_0000,
+            scratch_c: 0x100_012c_0000,
+            scratch_d: 0x100_012d_0000,
+            coloc_a: 0x100_012e_0000,
+            coloc_b: 0x100_012f_0000,
+            dpb_slots,
+            out_y: 0x100_0108_c200,
+            out_y_stride: 640,
+            out_uv: 0x100_010c_5a00,
+            out_uv_stride: 640,
+            bitstream_dva: 0x100_010e_8000,
+        }
+    }
+
     #[test]
     fn live_640x360_cabac_p_slice_header_strip_matches_spec_exact_bytes() {
         // Exact live bytes from `docs/hw-specs/apple-m4-avd-decode.md` §5.3:
@@ -2129,61 +2257,16 @@ mod tests {
     fn parser_dpb_generates_52_word_idr_and_72_word_p_frame_cmdbufs() {
         let sps = make_test_sps(640, 360, true, 3);
         let pps = make_test_pps(true, true);
-
-        let mut bw_idr = BitWriter::new();
-        bw_idr.put_ue(0); // first_mb
-        bw_idr.put_ue(2); // I-slice
-        bw_idr.put_ue(0); // pps
-        bw_idr.put_bits(0, 4); // frame_num = 0
-        bw_idr.put_ue(0); // idr_pic_id
-        bw_idr.put_bits(0, 7); // poc_lsb = 0
-        bw_idr.put_bit(false);
-        bw_idr.put_bit(false);
-        bw_idr.put_se(0); // qp_delta
-        bw_idr.put_ue(0); // dbf
-        bw_idr.put_se(0);
-        bw_idr.put_se(0);
-        let idr_nal = add_epb(0x65, &bw_idr.finish_cabac_align(&[0xaa; 20]));
-
-        let mut au_idr = Vec::new();
-        for nal in [&sps, &pps, &idr_nal] {
-            au_idr.extend_from_slice(&[0, 0, 0, 1]);
-            au_idr.extend_from_slice(nal);
-        }
-
+        let au_idr = annex_b(&[&sps, &pps, &cabac_slice(0x65, 2, 0, 0)]);
         let mut au_p = vec![0, 0, 0, 1, 0x21, 0xe2, 0x08, 0x7f];
         au_p.extend_from_slice(&[0xcd; 27]);
-
-        let layout = AvdH264BufferLayout::compute(640, 360, 4).unwrap();
-        let dpb_slots: Vec<AvdDpbSlotDvas> = (0..4)
-            .map(|i| {
-                AvdDpbSlotDvas::from_contiguous(
-                    0x100_0200_0000 + (i as u64) * (layout.dpb_slot_total_bytes as u64),
-                    &layout,
-                )
-            })
-            .collect();
-        let addrs = AvdSessionAddresses {
-            fifo_slot: 0,
-            scratch_pipe0: 0x100_0129_0000,
-            scratch_a: 0x100_012a_0000,
-            scratch_b: 0x100_012b_0000,
-            scratch_c: 0x100_012c_0000,
-            scratch_d: 0x100_012d_0000,
-            coloc_a: 0x100_012e_0000,
-            coloc_b: 0x100_012f_0000,
-            dpb_slots: &dpb_slots,
-            out_y: 0x100_0108_c200,
-            out_y_stride: 640,
-            out_uv: 0x100_010c_5a00,
-            out_uv_stride: 640,
-            bitstream_dva: 0x100_010e_8000,
-        };
+        let dpb_slots = dpb_slots_640x360();
+        let addrs = addrs_640x360(&dpb_slots);
 
         let mut parser = AvdH264Parser::new(4);
         assert!(core::mem::size_of::<AvdH264Parser>() <= 1024);
         let mut bs = Vec::new();
-        let mut cmd = Vec::new();
+        let mut cmd = AvdCmdStream::default();
 
         // Frame 0: IDR -> 52-word CMDBUF[4] stream.
         let pic0 = parser.prepare_access_unit(&au_idr, &addrs, &mut bs).unwrap().unwrap();
@@ -2192,10 +2275,11 @@ mod tests {
         assert_eq!(pic0.cur_dpb_slot, 0);
         assert_eq!(bs.len(), 20);
         build_h264_cmdbuf(&pic0.pic_params, &mut cmd).unwrap();
-        assert_eq!(cmd.len(), 52);
-        assert_eq!(cmd[1], 0x2db8_32e0);
-        assert_eq!(cmd[50], 0x2d02_0000);
-        assert_eq!(cmd[51], 0x2b00_0400);
+        assert_eq!(cmd.words.len(), 52);
+        assert_eq!(cmd.words[1], 0x2db8_32e0);
+        assert_eq!(cmd.words[50], 0x2d02_0000);
+        assert_eq!(cmd.words[51], 0x2b00_0400);
+        parser.commit_picture(&pic0);
 
         // Frame 1: P-frame referencing slot 0 -> 72-word CMDBUF[4] stream.
         let pic1 = parser.prepare_access_unit(&au_p, &addrs, &mut bs).unwrap().unwrap();
@@ -2207,12 +2291,12 @@ mod tests {
         assert_eq!(pic1.pic_params.refs[0].poc_diff, 2);
         assert_eq!(bs.len(), 27);
         build_h264_cmdbuf(&pic1.pic_params, &mut cmd).unwrap();
-        assert_eq!(cmd.len(), 72);
-        assert_eq!(cmd[1], 0x2db8_12e0);
-        assert_eq!(cmd[50], 0x0100_0002); // 1 ref, valid=1, short-term, poc_diff=2
-        assert_eq!(cmd[62], 27);
-        assert_eq!(cmd[70], 0x2d01_0000);
-        assert_eq!(cmd[71], 0x2b00_0400);
+        assert_eq!(cmd.words.len(), 72);
+        assert_eq!(cmd.words[1], 0x2db8_12e0);
+        assert_eq!(cmd.words[50], 0x0100_0002); // 1 ref, valid=1, short-term, poc_diff=2
+        assert_eq!(cmd.words[62], 27);
+        assert_eq!(cmd.words[70], 0x2d01_0000);
+        assert_eq!(cmd.words[71], 0x2b00_0400);
     }
 
     #[test]
@@ -2251,7 +2335,7 @@ mod tests {
         let mut parser = AvdH264Parser::new(4);
         assert!(core::mem::size_of::<AvdH264Parser>() <= 1024);
         let mut bs = Vec::new();
-        let mut cmd = Vec::new();
+        let mut cmd = AvdCmdStream::default();
 
         let p0 = parser.prepare_access_unit(au0, &addrs, &mut bs).unwrap().unwrap();
         assert!(p0.is_idr);
@@ -2259,7 +2343,8 @@ mod tests {
         assert!(!p0.pic_params.entropy_coding_mode_flag); // CAVLC
         assert_eq!(p0.pic_params.slices[0].slice_type, AvdH264SliceType::I);
         build_h264_cmdbuf(&p0.pic_params, &mut cmd).unwrap();
-        assert_eq!(cmd.len(), 52);
+        assert_eq!(cmd.words.len(), 52);
+        parser.commit_picture(&p0);
 
         let p1 = parser.prepare_access_unit(au1, &addrs, &mut bs).unwrap().unwrap();
         assert!(!p1.is_idr);
@@ -2267,7 +2352,8 @@ mod tests {
         assert_eq!(p1.pic_params.refs[0].poc_diff, 2);
         assert_eq!(p1.pic_params.slices[0].slice_type, AvdH264SliceType::P);
         build_h264_cmdbuf(&p1.pic_params, &mut cmd).unwrap();
-        assert_eq!(cmd.len(), 72);
+        assert_eq!(cmd.words.len(), 72);
+        parser.commit_picture(&p1);
 
         let p2 = parser.prepare_access_unit(au2, &addrs, &mut bs).unwrap().unwrap();
         assert!(!p2.is_idr);
@@ -2275,6 +2361,90 @@ mod tests {
         assert_eq!(p2.pic_params.refs[0].dvas, dpb_slots[p1.cur_dpb_slot]);
         assert_eq!(p2.pic_params.refs[0].poc_diff, 2);
         build_h264_cmdbuf(&p2.pic_params, &mut cmd).unwrap();
-        assert_eq!(cmd.len(), 72);
+        assert_eq!(cmd.words.len(), 72);
+    }
+
+    #[test]
+    fn parser_skips_non_idr_pictures_until_a_committed_idr_after_start_or_reset() {
+        let sps = make_test_sps(640, 360, true, 3);
+        let pps = make_test_pps(true, true);
+        let idr = annex_b(&[&sps, &pps, &cabac_slice(0x65, 2, 0, 0)]);
+        let p1 = annex_b(&[&sps, &pps, &cabac_slice(0x21, 0, 1, 2)]);
+        let p2 = annex_b(&[&cabac_slice(0x21, 0, 2, 4)]);
+        let dpb_slots = dpb_slots_640x360();
+        let addrs = addrs_640x360(&dpb_slots);
+        let mut parser = AvdH264Parser::new(4);
+        let mut bs = vec![0xee; 8];
+
+        // Joining mid-stream: a P picture before any IDR has nothing to reference.
+        assert!(parser.awaiting_idr());
+        assert!(parser.prepare_access_unit(&p1, &addrs, &mut bs).unwrap().is_none());
+        assert!(bs.is_empty());
+
+        // Preparing changes no DPB state; a picture prepared before `reset_dpb` commits nothing.
+        let stale_idr = parser.prepare_access_unit(&idr, &addrs, &mut bs).unwrap().unwrap();
+        assert!(parser.prepare_access_unit(&p1, &addrs, &mut bs).unwrap().is_none());
+        parser.reset_dpb();
+        parser.commit_picture(&stale_idr);
+        assert!(parser.awaiting_idr());
+        assert!(parser.prepare_access_unit(&p1, &addrs, &mut bs).unwrap().is_none());
+
+        let pic = parser.prepare_access_unit(&idr, &addrs, &mut bs).unwrap().unwrap();
+        parser.commit_picture(&pic);
+        assert!(!parser.awaiting_idr());
+        let pic = parser.prepare_access_unit(&p1, &addrs, &mut bs).unwrap().unwrap();
+        assert_eq!(pic.pic_params.refs.len(), 1);
+        parser.commit_picture(&pic);
+
+        // Fault recovery drops every reference: P pictures skip until the next IDR.
+        parser.reset_dpb();
+        assert!(parser.prepare_access_unit(&p2, &addrs, &mut bs).unwrap().is_none());
+        assert!(bs.is_empty());
+        let pic = parser.prepare_access_unit(&idr, &addrs, &mut bs).unwrap().unwrap();
+        parser.commit_picture(&pic);
+        let pic = parser.prepare_access_unit(&p1, &addrs, &mut bs).unwrap().unwrap();
+        assert_eq!(pic.pic_params.refs.len(), 1);
+        assert_eq!(pic.pic_params.refs[0].dvas, dpb_slots[0]);
+    }
+
+    #[test]
+    fn parser_b_picture_references_both_directions_with_signed_poc_diffs_and_stays_out_of_the_dpb() {
+        let sps = make_test_sps(640, 360, true, 3);
+        let pps = make_test_pps(true, true);
+        let dpb_slots = dpb_slots_640x360();
+        let addrs = addrs_640x360(&dpb_slots);
+        let mut parser = AvdH264Parser::new(4);
+        let mut bs = Vec::new();
+        let mut cmd = AvdCmdStream::default();
+
+        // Decode order I(POC 0), P(POC 8), non-reference b(POC 4), P(POC 12).
+        let au = annex_b(&[&sps, &pps, &cabac_slice(0x65, 2, 0, 0)]);
+        let idr = parser.prepare_access_unit(&au, &addrs, &mut bs).unwrap().unwrap();
+        parser.commit_picture(&idr);
+        let au = annex_b(&[&cabac_slice(0x21, 0, 1, 8)]);
+        let p = parser.prepare_access_unit(&au, &addrs, &mut bs).unwrap().unwrap();
+        assert_eq!((p.cur_dpb_slot, p.poc), (1, 8));
+        parser.commit_picture(&p);
+
+        let au = annex_b(&[&cabac_slice(0x01, 1, 2, 4)]);
+        let b = parser.prepare_access_unit(&au, &addrs, &mut bs).unwrap().unwrap();
+        assert!(!b.is_ref && !b.pic_params.is_reference);
+        assert_eq!((b.cur_dpb_slot, b.poc), (2, 4));
+        let refs: Vec<(AvdDpbSlotDvas, i32)> =
+            b.pic_params.refs.iter().map(|r| (r.dvas, r.poc_diff)).collect();
+        assert_eq!(refs, [(dpb_slots[0], 4), (dpb_slots[1], -4)]);
+        let s = &b.pic_params.slices[0];
+        assert_eq!((s.ref_list_l0.as_slice(), s.ref_list_l1.as_slice()), (&[0u8][..], &[1u8][..]));
+        build_h264_cmdbuf(&b.pic_params, &mut cmd).unwrap();
+        assert_eq!(cmd.words[1], 0x2db8_02e0); // `PIC_CFG` bit 12 clear: no recon DPB write
+        assert_eq!((cmd.words[50], cmd.words[59]), (0x1100_0004, 0x1101_fffc));
+        parser.commit_picture(&b);
+
+        // The non-reference picture left the DPB alone: its recon slot is free again.
+        let au = annex_b(&[&cabac_slice(0x21, 0, 2, 12)]);
+        let p2 = parser.prepare_access_unit(&au, &addrs, &mut bs).unwrap().unwrap();
+        assert_eq!(p2.cur_dpb_slot, b.cur_dpb_slot);
+        let poc_diffs: Vec<i32> = p2.pic_params.refs.iter().map(|r| r.poc_diff).collect();
+        assert_eq!(poc_diffs, [12, 4]);
     }
 }

@@ -4,7 +4,7 @@
 #![forbid(unsafe_code)]
 
 use makepad_os_vmm::src_pack_fs::{RepoTree, SourceBlob, SourceEntry, SourceMount, SourceOverlay, SourceTree};
-use makepad_os_vmm::virtio_fs::{FsAttr, FsBackend, EISDIR, ENOENT, ENOTDIR, FS_ROOT_INO, S_IFDIR, S_IFREG};
+use makepad_os_vmm::virtio_fs::{FsAttr, FsBackend, EISDIR, ENOENT, ENOTDIR, FS_ROOT_INO, S_IFDIR, S_IFMT, S_IFREG};
 use std::collections::BTreeMap;
 use std::io;
 use std::sync::Arc;
@@ -96,8 +96,9 @@ fn ls(fs: &mut dyn FsBackend, path: &str) -> Result<Vec<(String, bool)>, i32> {
             return Ok(names);
         }
         for entry in page.into_iter().take(2) {
-            assert_eq!(fs.getattr(entry.ino).unwrap().mode & S_IFDIR != 0, entry.is_dir);
-            names.push((String::from_utf8(entry.name).unwrap(), entry.is_dir));
+            assert!(matches!(entry.kind, S_IFDIR | S_IFREG));
+            assert_eq!(fs.getattr(entry.ino).unwrap().mode & S_IFMT, entry.kind);
+            names.push((String::from_utf8(entry.name).unwrap(), entry.kind == S_IFDIR));
         }
     }
 }
@@ -137,7 +138,7 @@ fn nested_mounts_edits_whiteouts_and_new_directories_as_the_guest_sees_them() {
     assert_eq!(cat(fs, "apps/README").unwrap(), "makepad's own");
     // Exact stat: sizes, read-only modes, the executable bit and the binding's time.
     let script = walk(fs, "tools/run.sh").unwrap();
-    assert_eq!((script.mode, script.size, script.nlink, script.mtime_s), (S_IFREG | 0o555, 17, 1, 1_700_000_000));
+    assert_eq!((script.mode, script.size, script.nlink, script.times.mtime.secs, script.times.mtime.nanos), (S_IFREG | 0o555, 17, 1, 1_700_000_000, 0));
     let toml = walk(fs, "Cargo.toml").unwrap();
     assert_eq!((toml.mode, toml.size), (S_IFREG | 0o444, 11));
     let libs = walk(fs, "libs").unwrap();

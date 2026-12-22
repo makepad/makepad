@@ -2,6 +2,48 @@
 
 use super::*;
 
+pub(crate) const MSG_DONTWAIT: c_int = 0x40;
+
+impl OpenFile {
+    fn recv(&self, out: &mut [u8], flags: c_int) -> isize {
+        if let Some((id, nonblock)) = self.socket() {
+            return crate::net_sock::recv_from_fd(id, nonblock, out, flags);
+        }
+        let Node::LocalStream(end) = &self.node else { return fail_long(crate::ENOTSOCK) };
+        end.recv(out, self.flags() & O_NONBLOCK != 0, flags)
+    }
+
+    fn send(&self, data: &[u8], flags: c_int) -> isize {
+        if let Some((id, nonblock)) = self.socket() {
+            return crate::net_sock::send_from_fd(id, nonblock, data, flags);
+        }
+        let Node::LocalStream(end) = &self.node else { return fail_long(crate::ENOTSOCK) };
+        end.send(data, flags)
+    }
+}
+
+/// # Safety
+/// For nonzero `len`, `out` must be writable for that many bytes.
+#[cfg_attr(not(test), no_mangle)]
+pub unsafe extern "C" fn recv(fd: c_int, out: *mut c_void, len: usize, flags: c_int) -> isize {
+    let Some(file) = file(fd) else { return fail_long(EBADF) };
+    if len == 0 { return file.recv(&mut [], flags); }
+    if out.is_null() || len > isize::MAX as usize { return fail_long(EFAULT); }
+    // SAFETY: the caller supplies the output buffer for this receive.
+    file.recv(unsafe { core::slice::from_raw_parts_mut(out.cast(), len) }, flags)
+}
+
+/// # Safety
+/// For nonzero `len`, `data` must be readable for that many bytes.
+#[cfg_attr(not(test), no_mangle)]
+pub unsafe extern "C" fn send(fd: c_int, data: *const c_void, len: usize, flags: c_int) -> isize {
+    let Some(file) = file(fd) else { return fail_long(EBADF) };
+    if len == 0 { return file.send(&[], flags); }
+    if data.is_null() || len > isize::MAX as usize { return fail_long(EFAULT); }
+    // SAFETY: the caller supplies the input buffer for this send.
+    file.send(unsafe { core::slice::from_raw_parts(data.cast(), len) }, flags)
+}
+
 fn copy_out(bytes: &[u8], offset: u64, out: &mut [u8]) -> usize {
     let Ok(offset) = usize::try_from(offset) else { return 0 };
     if offset >= bytes.len() {
@@ -20,16 +62,10 @@ pub(super) fn read_file(file: &OpenFile, offset: Option<u64>, out: &mut [u8]) ->
     }
     // A socket has no position: it is read without the position's lock, so one thread can
     // wait in a read while another writes to the same socket.
-    if let Some((id, nonblock)) = file.socket() {
+    if matches!(file.node, Node::Socket(_) | Node::LocalStream(_)) {
         return match offset {
             Some(_) => fail_long(ESPIPE),
-            None => crate::net_sock::recv_from_fd(id, nonblock, out, 0),
-        };
-    }
-    if let Node::LocalStream(end) = &file.node {
-        return match offset {
-            Some(_) => fail_long(ESPIPE),
-            None => end.read(out, file.flags() & O_NONBLOCK != 0),
+            None => file.recv(out, 0),
         };
     }
     if let Node::MountedFile(mf) = &file.node {
@@ -80,16 +116,10 @@ pub(super) fn write_file(file: &OpenFile, offset: Option<u64>, data: &[u8]) -> i
         Node::Console { capture } => return write_console(data, *capture),
         Node::Null => {}
         Node::UsbSerial { .. } | Node::UsbBlk { .. } => return usb_io(file, offset, UsbBuffer::Write(data)),
-        Node::Socket(handle) => {
+        Node::Socket(_) | Node::LocalStream(_) => {
             return match offset {
                 Some(_) => fail_long(ESPIPE),
-                None => crate::net_sock::send_from_fd(handle.0, flags & O_NONBLOCK != 0, data, 0),
-            };
-        }
-        Node::LocalStream(end) => {
-            return match offset {
-                Some(_) => fail_long(ESPIPE),
-                None => end.write(data),
+                None => file.send(data, 0),
             };
         }
         Node::MountedFile(mf) if flags & O_ACCMODE != 0 => {

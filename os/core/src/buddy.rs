@@ -194,8 +194,8 @@ impl<'a, const PAGE_SIZE: usize, const MAX_ORDER: usize> BuddyAllocator<'a, PAGE
     }
 
     /// Allocates exactly `frames` contiguous frames. Each is then an order-0 allocation of its
-    /// own, freed one by one with `free_order(.., 0)`; the rest of the covering block goes
-    /// straight back to the free lists.
+    /// own, freed one by one with `free_order(.., 0)` or together with `free_run`; the rest of
+    /// the covering block goes straight back to the free lists.
     pub fn alloc_contiguous(&mut self, access: &impl PhysNodeAccess, frames: usize) -> Option<PhysAddr> {
         if frames == 0 {
             return None;
@@ -206,16 +206,37 @@ impl<'a, const PAGE_SIZE: usize, const MAX_ORDER: usize> BuddyAllocator<'a, PAGE
         for f in pfn..pfn + frames {
             self.frame_state[f] = STATE_ALLOC;
         }
-        let end = pfn + (1 << order);
-        let mut cur = pfn + frames;
+        self.free_span(access, pfn + frames, pfn + (1 << order));
+        Some(base)
+    }
+
+    /// Frees a whole run `alloc_contiguous` gave out, in as few blocks as its alignment allows.
+    /// Nothing changes unless every frame of it is allocated.
+    pub fn free_run(&mut self, access: &impl PhysNodeAccess, phys: PhysAddr, frames: usize) -> Result<(), HalError> {
+        let pfn = self.phys_to_idx(phys).ok_or(HalError::InvalidArg)?;
+        let end = pfn.checked_add(frames).filter(|&e| e <= self.total_pfns).ok_or(HalError::InvalidArg)?;
+        if frames == 0 || self.frame_state[pfn..end].iter().any(|&s| s != STATE_ALLOC) {
+            return Err(HalError::InvalidArg);
+        }
+        self.frame_state[pfn..end].fill(STATE_TAIL);
+        self.free_span(access, pfn, end);
+        Ok(())
+    }
+
+    /// Frees the frames `cur..end`, which nobody holds and no list has, as aligned blocks.
+    /// Returns how many went back.
+    fn free_span(&mut self, access: &impl PhysNodeAccess, mut cur: usize, end: usize) -> usize {
+        let mut freed = 0;
         while cur < end {
             let align_order = if cur == 0 { MAX_ORDER - 1 } else { cur.trailing_zeros() as usize };
-            let o = align_order.min((end - cur).ilog2() as usize).min(MAX_ORDER - 1);
+            let order = align_order.min((end - cur).ilog2() as usize).min(MAX_ORDER - 1);
             self.frame_state[cur] = STATE_ALLOC;
-            let _ = self.free_order(access, self.phys_addr(cur), o);
-            cur += 1 << o;
+            if self.free_order(access, self.phys_addr(cur), order).is_ok() {
+                freed += 1 << order;
+            }
+            cur += 1 << order;
         }
-        Some(base)
+        freed
     }
 
     pub fn free_order(&mut self, access: &impl PhysNodeAccess, phys: PhysAddr, order: usize) -> Result<(), HalError> {
@@ -287,17 +308,7 @@ impl<'a, const PAGE_SIZE: usize, const MAX_ORDER: usize> BuddyAllocator<'a, PAGE
                         stop = rs;
                     }
                 }
-                let mut pfn = ((cur - base_phys) / page) as usize;
-                let end_pfn = ((stop - base_phys) / page) as usize;
-                while pfn < end_pfn {
-                    let align_order = if pfn == 0 { MAX_ORDER - 1 } else { pfn.trailing_zeros() as usize };
-                    let order = align_order.min((end_pfn - pfn).ilog2() as usize).min(MAX_ORDER - 1);
-                    self.frame_state[pfn] = STATE_ALLOC;
-                    if self.free_order(access, self.phys_addr(pfn), order).is_ok() {
-                        added += 1 << order;
-                    }
-                    pfn += 1 << order;
-                }
+                added += self.free_span(access, ((cur - base_phys) / page) as usize, ((stop - base_phys) / page) as usize);
                 cur = stop;
             }
         }
@@ -469,6 +480,52 @@ mod tests {
         }
         assert_eq!(buddy.free_frames(), seeded, "all frames are back");
         assert_eq!(buddy.total_usable_frames(), seeded);
+    }
+
+    #[test]
+    fn exact_runs_cost_their_pages_and_come_back_whole() {
+        const PAGE: usize = 16384;
+        const FRAMES: usize = (512 << 20) / PAGE;
+        let mut state = vec![0u8; FRAMES];
+        let access = MockAccess::default();
+        let mut buddy = BuddyAllocator::<PAGE, 17>::new(&mut state, 0);
+        buddy.seed_usable_regions(&access, &[PhysMemRegion::new(0, 512 << 20, PhysMemKind::Usable)], &[]);
+        let counts = |b: &BuddyAllocator<PAGE, 17>| core::array::from_fn::<_, 17, _>(|o| b.free_blocks_of_order(&access, o));
+        let before = counts(&buddy);
+
+        // Four 3840x2400 scanout buffers, then mode changes that allocate before they free.
+        let frames = |w: usize, h: usize| (w * h * 4).div_ceil(PAGE);
+        let uhd = frames(3840, 2400);
+        assert_eq!(uhd, 2250, "35.2 MiB, not the 64 MiB block that covers it");
+        let mut held: Vec<(PhysAddr, usize)> = (0..4).map(|_| (buddy.alloc_contiguous(&access, uhd).unwrap(), uhd)).collect();
+        assert_eq!(FRAMES - buddy.free_frames(), 4 * uhd);
+        for (w, h) in [(1920, 1080), (3840, 2160), (2560, 1440), (3840, 2400), (64, 64)].into_iter().cycle().take(40) {
+            let n = frames(w, h);
+            let pa = buddy.alloc_contiguous(&access, n).unwrap();
+            assert_eq!(pa.0 % (PAGE * n.next_power_of_two()) as u64, 0, "a run keeps its covering block's alignment");
+            assert!(held.iter().all(|&(q, m)| pa.0 + (n * PAGE) as u64 <= q.0 || q.0 + (m * PAGE) as u64 <= pa.0), "runs are disjoint");
+            held.push((pa, n));
+            let (old, n) = held.remove(0);
+            assert_eq!(buddy.free_run(&access, old, n), Ok(()));
+            assert_eq!(FRAMES - buddy.free_frames(), held.iter().map(|&(_, n)| n).sum::<usize>());
+        }
+
+        // A run that is not held in full is refused, and nothing of it moves.
+        let (pa, n) = held[0];
+        let free = buddy.free_frames();
+        assert_eq!(buddy.free_run(&access, PhysAddr(pa.0 + 1), n), Err(HalError::InvalidArg));
+        assert_eq!(buddy.free_run(&access, pa, 0), Err(HalError::InvalidArg));
+        assert_eq!(buddy.free_run(&access, pa, FRAMES + 1), Err(HalError::InvalidArg));
+        buddy.free_order(&access, PhysAddr(pa.0 + PAGE as u64), 0).unwrap();
+        assert_eq!(buddy.free_run(&access, pa, n), Err(HalError::InvalidArg), "one frame of it is free already");
+        assert_eq!(buddy.free_frames(), free + 1);
+        buddy.free_order(&access, pa, 0).unwrap();
+        for f in 2..n as u64 { buddy.free_order(&access, PhysAddr(pa.0 + f * PAGE as u64), 0).unwrap(); }
+        for (pa, n) in held.drain(1..) {
+            assert_eq!(buddy.free_run(&access, pa, n), Ok(()));
+            assert_eq!(buddy.free_run(&access, pa, n), Err(HalError::InvalidArg), "a second free is refused");
+        }
+        assert_eq!((buddy.free_frames(), counts(&buddy)), (FRAMES, before), "every frame is back and merged");
     }
 
     #[test]

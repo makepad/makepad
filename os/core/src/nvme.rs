@@ -529,6 +529,36 @@ impl Default for Tags {
     }
 }
 
+/// One transfer cut into numbered commands, for `pipeline`. A lane is one slot the caller owns.
+pub trait Lanes {
+    /// Submits command `index` from `lane`, whose previous command has finished.
+    fn send(&mut self, lane: usize, index: usize) -> Result<(), HalError>;
+    /// Waits for the answer to command `index`. With `keep`, takes the bytes it read.
+    fn finish(&mut self, lane: usize, index: usize, keep: bool) -> Result<(), HalError>;
+}
+
+/// Runs `commands` commands with up to `lanes` of them in flight. A lane is filled again as soon
+/// as its answer is taken, so the device keeps a queue while the caller copies. After an error
+/// nothing more is sent, and the commands in flight are still waited for: on return no lane has
+/// one. The error is the first one.
+pub fn pipeline(work: &mut impl Lanes, commands: usize, lanes: usize) -> Result<(), HalError> {
+    if lanes == 0 {
+        return if commands == 0 { Ok(()) } else { Err(HalError::OutOfMemory) };
+    }
+    let (mut sent, mut done, mut result) = (0, 0, Ok(()));
+    loop {
+        while result.is_ok() && sent < commands && sent - done < lanes {
+            result = work.send(sent % lanes, sent);
+            sent += usize::from(result.is_ok());
+        }
+        if done == sent {
+            return result;
+        }
+        result = result.and(work.finish(done % lanes, done, result.is_ok()));
+        done += 1;
+    }
+}
+
 fn rw_sqe(opcode: u8, nsid: u32, slba: u64, nlb: u32, prp1: u64, prp2: u64) -> Sqe {
     Sqe { cdw0: u32::from(opcode), nsid, prp1, prp2, cdw10: [slba as u32, (slba >> 32) as u32, nlb.wrapping_sub(1) & 0xFFFF, 0, 0, 0], ..Sqe::default() }
 }
@@ -1904,6 +1934,48 @@ mod tests {
         ctrl.release(&mut dma, &clock);
         dma.free(page);
         assert_eq!(r.arena.live.get(), 0, "every buffer was given back");
+    }
+
+    #[test]
+    fn nvme_pipeline_refills_each_lane_and_drains_after_an_error() {
+        /// The command each lane has in flight, and what was sent and taken.
+        struct Row { flying: [Option<usize>; 4], most: usize, sent: usize, kept: Vec<usize>, fail_send: usize, fail_answer: usize }
+        impl Lanes for Row {
+            fn send(&mut self, lane: usize, index: usize) -> Result<(), HalError> {
+                assert_eq!(self.flying[lane], None, "lane {lane} is reused only after its answer");
+                if index == self.fail_send {
+                    return Err(HalError::InvalidArg);
+                }
+                assert_eq!(index, self.sent, "every command is sent once, in order");
+                self.flying[lane] = Some(index);
+                self.sent += 1;
+                self.most = self.most.max(self.flying.iter().flatten().count());
+                Ok(())
+            }
+            fn finish(&mut self, lane: usize, index: usize, keep: bool) -> Result<(), HalError> {
+                assert_eq!(self.flying[lane].take(), Some(index));
+                if index == self.fail_answer {
+                    return Err(HalError::Io);
+                }
+                if keep {
+                    self.kept.push(index);
+                }
+                Ok(())
+            }
+        }
+        let run = |commands, lanes, fail_send, fail_answer| {
+            let mut row = Row { flying: [None; 4], most: 0, sent: 0, kept: Vec::new(), fail_send, fail_answer };
+            let result = pipeline(&mut row, commands, lanes);
+            assert_eq!(row.flying, [None; 4], "nothing is in flight on return");
+            (result, row.sent, row.most, row.kept.len())
+        };
+        let never = usize::MAX;
+        assert_eq!(run(11, 4, never, never), (Ok(()), 11, 4, 11));
+        assert_eq!(run(3, 4, never, never), (Ok(()), 3, 3, 3));
+        assert_eq!(run(0, 4, never, never), (Ok(()), 0, 0, 0));
+        assert_eq!(run(11, 4, never, 2), (Err(HalError::Io), 6, 4, 2), "the four in flight are waited for, none follows");
+        assert_eq!(run(11, 4, 5, never), (Err(HalError::InvalidArg), 5, 4, 2), "a refused command ends the transfer");
+        assert_eq!(run(1, 0, never, never).0, Err(HalError::OutOfMemory));
     }
 
     #[test]

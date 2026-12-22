@@ -228,6 +228,7 @@ fn internal_store_seed_uploads_in_runs_with_superblocks_last_and_mounts_with_the
         kernel: None,
         ota_key: None,
         compress_jit: true,
+        web_clients: None,
         jit_cache: Some(crate::store_img::CacheSeed::Legacy(JitCache::decode(cache.clone()).unwrap())),
     };
     assert!(InternalStoreSeed::new(inputs(512)).unwrap_err().contains(">= 1024"));
@@ -691,7 +692,7 @@ mod pool {
         pkg::{self, names, Compression, Input},
     };
     use makepad_os_core::{
-        jit_manifest::{overlay_hasher, pool_app_seal, pristine_pool_source_seal, PackIdentity, PoolSealInputs,
+        jit_manifest::{overlay_hasher, pool_app_seal, pristine_pool_source_seal, PackIdentity, SourcePacks, PoolSealInputs,
             PoolTarget, ReleaseQualification, ReleaseSpec},
         mkpos_img::{inspect_cache_store, seed_pool_cache_store, PoolState},
         pool_wire::{
@@ -799,8 +800,9 @@ mod pool {
         f.encode(&mut functions).unwrap();
         Identity { namespace: d, tag: 1, payload: b"entry" }.encode(&mut ids).unwrap();
         let std = dho900_pkg::hex(&sha(b"relax-std-tree-v1\0\x06\0\0\0\0\0\0\0lib.rs\x03\0\0\0\0\0\0\0std").0);
-        let input = PoolSealInputs { app: "wm", target, profile: "release", cpu_features: cpu(target), base: PackIdentity::from_bytes(&git(1)).unwrap(),
-            commercial: (target == RIGOL_TARGET).then(|| PackIdentity::from_bytes(&git(3)).unwrap()), std_digest: &std,
+        let input = PoolSealInputs { app: "wm", target, profile: "release", cpu_features: cpu(target),
+            packs: SourcePacks { base: PackIdentity::from_bytes(&git(1)).unwrap(),
+                commercial: (target == RIGOL_TARGET).then(|| PackIdentity::from_bytes(&git(3)).unwrap()), apps: None }, std_digest: &std,
             cfgs: &[], binary: makepad_os_core::lz4_boot::elf_merkle_sha256(&elf()),
             codegen_id: [5; 16], front_id: [6; 16], codegen_opts_hash: 1, host_abi: [7; 32],
             overlay_diff_sha256: overlay_hasher().finalize() };

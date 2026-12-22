@@ -194,6 +194,7 @@ pub trait StoreExtentIo: Send {
 /// A disk that is one store extent (found with `store_find_extent`): `blocks` blocks from
 /// `start_lba`, of which the first `byte_len` bytes are the image. Byte ranges that do not
 /// cover whole blocks are read, merged and written back.
+#[derive(Clone)]
 pub struct StoreExtentBackend<S: StoreExtentIo> {
     io: S,
     start_lba: u64,

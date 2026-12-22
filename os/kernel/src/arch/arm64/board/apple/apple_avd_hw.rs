@@ -20,10 +20,12 @@ use alloc::{
 };
 #[cfg(feature = "avd-selftest")]
 use alloc::vec;
+use apple_avd::direct::AvdCmdStream;
 use apple_avd::{
     build_h264_cmdbuf, direct_drain_and_idle, direct_init_avd_v4, direct_submit_words,
     init_avd_dart_direct, power_down_avd, power_up_and_reset_avd, AvdDpbSlotDvas, AvdError,
-    AvdH264BufferLayout, AvdH264Parser, AvdSessionAddresses, AvdStreamRole, AVD_CH_AVP0,
+    AvdH264BufferLayout, AvdH264Parser, AvdH264SliceType, AvdSessionAddresses, AvdStreamRole,
+    PreparedH264Picture, AVD_CH_AVP0,
 };
 use apple_dart::{layout::{t8020, t8110}, Dart, DartFault, DartGen, IoProt};
 use core::cell::RefCell;
@@ -412,6 +414,11 @@ struct MappedDmaSpan {
 }
 
 impl MappedDmaSpan {
+    /// Placeholder span that owns no memory (a span being replaced).
+    const fn unmapped(iova: u64) -> Self {
+        Self { iova, len: 0, chunks: Vec::new() }
+    }
+
     fn alloc_and_map(
         dart: &mut AvdDart,
         alloc: &mut IovaAllocator,
@@ -490,6 +497,9 @@ impl MappedDmaSpan {
     }
 
     fn free(self, dart: &mut AvdDart) {
+        if self.chunks.is_empty() {
+            return;
+        }
         dart.release(self.iova, self.len, self.chunks);
     }
 }
@@ -511,6 +521,9 @@ struct AvdH264SessionBuffers {
     out_y_dva: u64,
     out_uv_dva: u64,
     out_uv_off: usize,
+    /// Allocator state just before `bs_span`: the session window's last allocation, so the
+    /// bitstream span can grow in place up to the window end.
+    bs_iova: IovaAllocator,
     bs_span: MappedDmaSpan,
 }
 
@@ -584,6 +597,7 @@ impl AvdH264SessionBuffers {
         let out_uv_off = layout.out_y_bytes;
         let out_uv_dva = out_span.iova + out_uv_off as u64;
 
+        let bs_iova = alloc;
         let bs_span = match MappedDmaSpan::alloc_and_map(dart, &mut alloc, layout.bitstream_bytes) {
             Ok(s) => s,
             Err(e) => {
@@ -623,8 +637,34 @@ impl AvdH264SessionBuffers {
             out_y_dva,
             out_uv_dva,
             out_uv_off,
+            bs_iova,
             bs_span,
         })
+    }
+
+    /// Makes the bitstream span hold at least `need` bytes, regrowing it to the next power of two
+    /// (`AvdH264BufferLayout::bitstream_span_bytes`) at the same window position.
+    fn ensure_bitstream(&mut self, dart: &mut AvdDart, need: usize) -> Result<(), i32> {
+        if need <= self.bs_span.len {
+            return Ok(());
+        }
+        let bytes = self.layout.bitstream_span_bytes(need);
+        let iova = self.bs_span.iova;
+        let old = core::mem::replace(&mut self.bs_span, MappedDmaSpan::unmapped(iova));
+        let old_len = old.len;
+        old.free(dart);
+        if !dart.quarantine.is_empty() {
+            return Err(-EIO);
+        }
+        let mut alloc = self.bs_iova;
+        let span = MappedDmaSpan::alloc_and_map(dart, &mut alloc, bytes)?;
+        if dart.dart.invalidate_all().is_err() {
+            dart.quarantine.extend(span.chunks);
+            return Err(-EIO);
+        }
+        alog!("[avd] bitstream span {old_len:#x} -> {:#x} bytes for a {need:#x}-byte access unit", span.len);
+        self.bs_span = span;
+        Ok(())
     }
 
     fn free(self, dart: &mut AvdDart) {
@@ -651,7 +691,7 @@ struct AvdH264Session {
     parser: AvdH264Parser,
     buffers: Option<AvdH264SessionBuffers>,
     bitstream_buf: Vec<u8>,
-    cmd_words: Vec<u32>,
+    cmd: AvdCmdStream,
     reorder_buf: Vec<QueuedNv12Frame>,
     ready_queue: VecDeque<QueuedNv12Frame>,
     reorder_delay: usize,
@@ -667,7 +707,7 @@ impl AvdH264Session {
             parser: AvdH264Parser::new(4),
             buffers: None,
             bitstream_buf: Vec::new(),
-            cmd_words: Vec::with_capacity(256),
+            cmd: AvdCmdStream::default(),
             reorder_buf: Vec::new(),
             ready_queue: VecDeque::new(),
             reorder_delay: 0,
@@ -681,7 +721,6 @@ impl AvdH264Session {
         mb_w: u32,
         mb_h: u32,
         need_dpb: usize,
-        need_bs_bytes: usize,
     ) -> Result<(), i32> {
         let coded_w = mb_w * 16;
         let coded_h = mb_h * 16;
@@ -690,7 +729,6 @@ impl AvdH264Session {
             b.layout.mb_w == mb_w
                 && b.layout.mb_h == mb_h
                 && b.layout.dpb_slots >= dpb_slots
-                && b.layout.bitstream_bytes >= need_bs_bytes
         });
         if reuse {
             return Ok(());
@@ -712,6 +750,19 @@ impl AvdH264Session {
         self.parser.set_dpb_slot_count(dpb_slots);
         self.buffers = Some(bufs);
         Ok(())
+    }
+
+    /// Writes the prepared slice payloads (plus 16 zero bytes guarding the hardware bitstream
+    /// prefetch) to the bitstream span and builds the picture's command stream.
+    fn stage_picture(&mut self, prep: &PreparedH264Picture) -> Result<(), i32> {
+        let bufs = self.buffers.as_ref().ok_or(-ENOMEM)?;
+        let end = self.bitstream_buf.len() + 16;
+        if end > bufs.bs_span.len {
+            return Err(-EINVAL);
+        }
+        bufs.bs_span.write_at(0, &self.bitstream_buf);
+        bufs.bs_span.write_at(self.bitstream_buf.len(), &[0u8; 16]);
+        build_h264_cmdbuf(&prep.pic_params, &mut self.cmd).map_err(|_| -EINVAL)
     }
 
     fn drain_reorder_into_ready(&mut self) {
@@ -829,7 +880,7 @@ impl AppleAvdEngine {
             let _ = power_down_avd(&desc, &pmgr, &TimerClock);
             return Err(format!("power_up_and_reset_avd: {e:?}"));
         }
-        let (avd_version, avd_caps, mctl_status) = match direct_init_avd_v4(&mmio) {
+        let (avd_version, avd_caps, mctl_status) = match direct_init_avd_v4(&mmio, &TimerClock) {
             Ok(v) => v,
             Err(e) => {
                 let _ = power_down_avd(&desc, &pmgr, &TimerClock);
@@ -888,6 +939,8 @@ impl AppleAvdEngine {
         self.dart.disable_main().map_err(|e| format!("AVD DART disable: {e:?}"))
     }
 
+    /// Frees every session's DMA and DPB, pulses `ARST`, and re-initializes `dart-avd` and the
+    /// Direct-AP engine (`apple-m4-avd-decode.md` §4.3.5), retrying once before giving up.
     fn recover_after_fault(&mut self, reason: &str) {
         alog!("[avd] hardware fault ({reason}); running AXI drain + ARST + DART/Direct-AP re-init");
         // Stop AXI and disable the stream before freeing any in-flight frame.
@@ -902,43 +955,50 @@ impl AppleAvdEngine {
             }
             sess.parser.reset_dpb();
         }
-        if let Some(reset_pa) = self.desc.reset_ps_reg {
-            let _ = pulse_arst_reset(&self.pmgr, &TimerClock, reset_pa);
-            timer::delay_us(100);
-        }
-        if let Some(dart_desc) = self.desc.dart {
-            if let Some(fpag) = dart_desc.fpag_reg {
-                for &slice in &dart_desc.fpag_slices[..usize::from(dart_desc.fpag_slice_count)] {
-                    let _ = makepad_os_apple_core::apple_pmgr::set_fpag_clock_protect(&self.pmgr, fpag.base, slice, true);
-                }
+        for attempt in 1..=2 {
+            if let Err(e) = self.reset_avd_and_dart() {
+                alog!("[avd] recovery FAILED: {e}; marking AVD unhealthy");
+                self.healthy = false;
+                return;
             }
-            match AvdDart::open(&dart_desc, self.chip_id as u16) {
-                Ok(fresh_dart) => {
-                    // Retain even a partially initialized DART for shutdown to disable.
-                    self.dart = fresh_dart;
-                    if let Err(e) = init_avd_dart_direct(&self.desc, &mut self.dart) {
-                        alog!("[avd] recovery DART re-init FAILED: {e:?}");
-                        self.healthy = false;
-                        return;
-                    }
-                }
-                Err(e) => {
-                    alog!("[avd] recovery DART open FAILED: {e}");
-                    self.healthy = false;
+            match direct_init_avd_v4(&self.mmio, &TimerClock) {
+                Ok((_, _, st)) => {
+                    alog!("[avd] recovery complete: attempt={attempt} mctl={st:#x} serr={}", apple_hw::serror_pending());
+                    self.healthy = true;
                     return;
                 }
+                Err(e) => alog!("[avd] recovery attempt {attempt}: direct_init_avd_v4: {e:?}"),
+            }
+            // The engine init woke the fabric: drain it before another `ARST` (or before giving up).
+            if let Err(e) = self.drain_and_disable() {
+                alog!("[avd] {e}, retaining sessions for reboot");
+                break;
             }
         }
-        match direct_init_avd_v4(&self.mmio) {
-            Ok((_, _, st)) => {
-                alog!("[avd] recovery complete: mctl={st:#x} serr={}", apple_hw::serror_pending());
-                self.healthy = true;
-            }
-            Err(e) => {
-                alog!("[avd] recovery FAILED: {e:?}; marking AVD unhealthy");
-                self.healthy = false;
+        alog!("[avd] recovery FAILED; marking AVD unhealthy");
+        self.healthy = false;
+    }
+
+    /// `ARST` pulse plus `dart-avd` re-init; the fabric stays asleep until `direct_init_avd_v4`.
+    fn reset_avd_and_dart(&mut self) -> Result<(), String> {
+        match self.desc.reset_ps_reg {
+            Some(reset_pa) => pulse_arst_reset(&self.pmgr, &TimerClock, reset_pa)
+                .map_err(|e| format!("ARST {reset_pa:#x}: {e:?}"))?,
+            None => alog!("[avd] no ARST register in ADT; re-initializing without a reset pulse"),
+        }
+        timer::delay_us(100);
+        let dart_desc = self.desc.dart.ok_or_else(|| String::from("dart-avd absent in ADT"))?;
+        if let Some(fpag) = dart_desc.fpag_reg {
+            for &slice in &dart_desc.fpag_slices[..usize::from(dart_desc.fpag_slice_count)] {
+                makepad_os_apple_core::apple_pmgr::set_fpag_clock_protect(&self.pmgr, fpag.base, slice, true)
+                    .map_err(|e| format!("FPAG slice {slice}: {e:?}"))?;
             }
         }
+        // Retain even a partially initialized DART for shutdown to disable.
+        self.dart = AvdDart::open(&dart_desc, self.chip_id as u16)?;
+        init_avd_dart_direct(&self.desc, &mut self.dart)
+            .map(|_| ())
+            .map_err(|e| format!("DART re-init: {e:?}"))
     }
 
     pub(super) fn open_session(&mut self, codec: u32) -> Result<u64, i32> {
@@ -1027,10 +1087,16 @@ impl AppleAvdEngine {
             )
         };
 
-        let need_bs = pkt.len().saturating_add(64);
         {
             let sess = self.sessions.get_mut(&session_id).ok_or(-EINVAL)?;
-            sess.ensure_buffers(&mut self.dart, mb_w, mb_h, max_refs + 1, need_bs)?;
+            sess.ensure_buffers(&mut self.dart, mb_w, mb_h, max_refs + 1)?;
+            // The packed slice payloads never exceed the access unit, plus the 16-byte zero pad.
+            let bufs = sess.buffers.as_mut().ok_or(-ENOMEM)?;
+            if let Err(e) = bufs.ensure_bitstream(&mut self.dart, pkt.len().saturating_add(16)) {
+                // This access unit may be a reference picture: restart the chain at the next IDR.
+                sess.parser.reset_dpb();
+                return Err(e);
+            }
         }
 
         // Step 2: Prepare `AvdH264PicParams` + contiguous raw VCL slice bitstream.
@@ -1053,6 +1119,7 @@ impl AppleAvdEngine {
                 out_uv_stride: bufs.layout.out_uv_stride,
                 bitstream_dva: bufs.bs_span.iova,
             };
+            let (vp_fifo_dva, vp_fifo_bytes) = (bufs.vp_fifo_dva, bufs.layout.vp_fifo_bytes as u32);
             let prep = match sess
                 .parser
                 .prepare_access_unit(pkt, &addrs, &mut sess.bitstream_buf)
@@ -1062,16 +1129,13 @@ impl AppleAvdEngine {
                 Err(AvdError::UnsupportedCodec) => return Err(-EOPNOTSUPP),
                 Err(_) => return Err(-EINVAL),
             };
-            if sess.bitstream_buf.len() + 16 > bufs.bs_span.len {
-                return Err(-ENOSPC);
+            if let Err(e) = sess.stage_picture(&prep) {
+                if prep.is_ref {
+                    sess.parser.reset_dpb();
+                }
+                return Err(e);
             }
-            // Write raw VCL slice payload + 16 zero-pad bytes (guards HW bitstream prefetch).
-            bufs.bs_span.write_at(0, &sess.bitstream_buf);
-            let zero_pad = [0u8; 16];
-            bufs.bs_span.write_at(sess.bitstream_buf.len(), &zero_pad);
-
-            build_h264_cmdbuf(&prep.pic_params, &mut sess.cmd_words).map_err(|_| -EINVAL)?;
-            (prep, bufs.vp_fifo_dva, bufs.layout.vp_fifo_bytes as u32)
+            (prep, vp_fifo_dva, vp_fifo_bytes)
         };
 
         // Step 3: Submit `CMDBUF[4]` words to `AVP0` and wait for hardware completion.
@@ -1083,7 +1147,7 @@ impl AppleAvdEngine {
                 0,
                 vp_fifo_dva,
                 vp_fifo_bytes,
-                &sess.cmd_words,
+                &sess.cmd,
                 &TimerClock,
                 FRAME_TIMEOUT_NS,
             )
@@ -1093,41 +1157,23 @@ impl AppleAvdEngine {
         let res = match (submit_res, dart_fault) {
             (Ok(r), None) => r,
             (Err(e), df) => {
-                alog!(
-                    "[avd] submit diag: err={e:?} dart={df:?} avp0=(cap={:#x},used={:#x},int={:#x}) mctl13=(cap={:#x},used={:#x},int={:#x},ctrl={:#x},pause={:#x}) fifo0=(wp={:#x},rp={:#x},fl={:#x}) mctl_st={:#x} ctulast={:#x} err=({},{})",
-                    self.mmio.r32(apple_avd::direct::cmdbuf_cap(AVD_CH_AVP0)),
-                    self.mmio.r32(apple_avd::direct::cmdbuf_used(AVD_CH_AVP0)),
-                    self.mmio.r32(apple_avd::direct::int_status(AVD_CH_AVP0)),
-                    self.mmio.r32(apple_avd::direct::cmdbuf_cap(apple_avd::direct::AVD_CH_MCTL)),
-                    self.mmio.r32(apple_avd::direct::cmdbuf_used(apple_avd::direct::AVD_CH_MCTL)),
-                    self.mmio.r32(apple_avd::direct::int_status(apple_avd::direct::AVD_CH_MCTL)),
-                    self.mmio.r32(apple_avd::direct::cmdbuf_ctrl(apple_avd::direct::AVD_CH_MCTL)),
-                    self.mmio.r32(0x0110_0120),
-                    self.mmio.r32(apple_avd::direct::fifo_wp(0)),
-                    self.mmio.r32(apple_avd::direct::fifo_rp(0)),
-                    self.mmio.r32(apple_avd::direct::fifo_flag(0)),
-                    self.mmio.r32(apple_avd::direct::AVD_MCTL_STATUS),
-                    self.mmio.r32(apple_avd::direct::AVD_CTULAST),
-                    apple_hw::seam_faults(),
-                    apple_hw::serror_pending(),
-                );
-                self.recover_after_fault(&format!("submit={e:?} dart={df:?}"));
-                if let Some(s) = self.sessions.get_mut(&session_id) {
-                    s.parser.reset_dpb();
+                if let Some(sess) = self.sessions.get(&session_id) {
+                    self.log_submit_diag(&e, df.as_ref(), &sess.cmd, &prepared);
                 }
+                // Recovery frees every session's buffers and resets every DPB.
+                self.recover_after_fault(&format!("submit={e:?} dart={df:?}"));
                 return Err(-EIO);
             }
             (Ok(_), Some(df)) => {
                 self.recover_after_fault(&format!("dart_fault={df:?}"));
-                if let Some(s) = self.sessions.get_mut(&session_id) {
-                    s.parser.reset_dpb();
-                }
                 return Err(-EIO);
             }
         };
 
-        // Step 4: Read cropped pitch-linear NV12 from `SWR` output and apply POC reorder.
         let sess = self.sessions.get_mut(&session_id).ok_or(-EINVAL)?;
+        sess.parser.commit_picture(&prepared);
+
+        // Step 4: Read cropped pitch-linear NV12 from `SWR` output and apply POC reorder.
         if prepared.is_idr {
             sess.drain_reorder_into_ready();
             sess.epoch = sess.epoch.wrapping_add(1);
@@ -1136,7 +1182,7 @@ impl AppleAvdEngine {
             .pic_params
             .slices
             .iter()
-            .any(|s| s.slice_type == apple_avd::AvdH264SliceType::B);
+            .any(|s| s.slice_type == AvdH264SliceType::B);
         if let Some(r) = reorder_hint {
             sess.reorder_delay = usize::from(r);
         } else if has_b && sess.reorder_delay == 0 {
@@ -1182,6 +1228,58 @@ impl AppleAvdEngine {
             }
         }
         pop_ready_into(&mut sess.ready_queue, out_nv12, out_meta)
+    }
+
+    /// One-line picture + engine snapshot for a failed submit. `fe_next` is the first command word
+    /// `AVP0` has not consumed, exact once every word was pushed (a `HardwareFault`).
+    fn log_submit_diag(&self, err: &AvdError, dart: Option<&DartFault>, cmd: &AvdCmdStream, prep: &PreparedH264Picture) {
+        use apple_avd::direct::{
+            cmdbuf_cap, cmdbuf_ctrl, cmdbuf_used, fifo_flag, fifo_rp, fifo_wp, int_enable, int_status,
+            AVD_CH_MCTL, AVD_CTULAST, AVD_MCTL_STATUS,
+        };
+        let pic = &prep.pic_params;
+        let types: String = pic
+            .slices
+            .iter()
+            .map(|s| match s.slice_type {
+                AvdH264SliceType::I => 'I',
+                AvdH264SliceType::P => 'P',
+                AvdH264SliceType::B => 'B',
+            })
+            .collect();
+        let avp0_used = self.mmio.r32(cmdbuf_used(AVD_CH_AVP0)) as usize;
+        let fe_next = cmd.words.len().saturating_sub(avp0_used);
+        let fe_slice = cmd.slice_starts.iter().rposition(|&start| start <= fe_next).unwrap_or(0);
+        let fe_word = cmd.words.get(fe_next).copied().unwrap_or(0);
+        alog!(
+            "[avd] submit diag: err={err:?} dart={dart:?} words={} slices={} types={types} fe_next={fe_next}(slice {fe_slice}, {fe_word:#010x}) mb={}x{} idr={} ref={} poc={} refs={} wp={} scaling={:#x} avp0=(cap={:#x},used={avp0_used:#x},int={:#x},ctrl={:#x},ien={:#x}) mctl13=(cap={:#x},used={:#x},int={:#x},ctrl={:#x},pause={:#x}) fifo0=(wp={:#x},rp={:#x},fl={:#x}) mctl_st={:#x} ctulast={:#x} seam={} serror={}",
+            cmd.words.len(),
+            cmd.slice_starts.len(),
+            pic.mb_w,
+            pic.mb_h,
+            pic.is_idr,
+            pic.is_reference,
+            prep.poc,
+            pic.refs.len(),
+            pic.slices.first().map_or(0, |s| s.wp_mode),
+            pic.scaling.scaling_flags_word(),
+            self.mmio.r32(cmdbuf_cap(AVD_CH_AVP0)),
+            self.mmio.r32(int_status(AVD_CH_AVP0)),
+            self.mmio.r32(cmdbuf_ctrl(AVD_CH_AVP0)),
+            self.mmio.r32(int_enable(AVD_CH_AVP0)),
+            self.mmio.r32(cmdbuf_cap(AVD_CH_MCTL)),
+            self.mmio.r32(cmdbuf_used(AVD_CH_MCTL)),
+            self.mmio.r32(int_status(AVD_CH_MCTL)),
+            self.mmio.r32(cmdbuf_ctrl(AVD_CH_MCTL)),
+            self.mmio.r32(0x0110_0120),
+            self.mmio.r32(fifo_wp(0)),
+            self.mmio.r32(fifo_rp(0)),
+            self.mmio.r32(fifo_flag(0)),
+            self.mmio.r32(AVD_MCTL_STATUS),
+            self.mmio.r32(AVD_CTULAST),
+            apple_hw::seam_faults(),
+            apple_hw::serror_pending(),
+        );
     }
 
     pub(super) fn build_handoff(&self) -> AppleAvdHandoff {
@@ -1454,7 +1552,7 @@ impl AvdSelftest {
         }
         let now = timer::monotonic_ns();
         let since = *self.ready_since.get_or_insert(now);
-        // Wait 1.5 s after DTR asserts so brief `apple-img ping` probes get their `EL=1` reply
+        // Wait 1.5 s after DTR asserts so brief `apple-img ping` probes get their Stage-2 reply
         // before synchronous AVD hardware execution starts.
         if now.saturating_sub(since) < 1_500_000_000 {
             return true;

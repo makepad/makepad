@@ -426,6 +426,11 @@ impl core::fmt::Display for GitBlobTotals {
 
 pub(super) static GIT_MOUNT: FutexRwLock<Option<Arc<GitTreeMount>>> = FutexRwLock::new(None);
 pub(super) static GIT_COMMERCIAL_MOUNT: FutexRwLock<Option<Arc<GitTreeMount>>> = FutexRwLock::new(None);
+pub(super) static GIT_APPS_MOUNT: FutexRwLock<Option<Arc<GitTreeMount>>> = FutexRwLock::new(None);
+pub(super) const NESTED_GIT: [(&str, u64, &FutexRwLock<Option<Arc<GitTreeMount>>>); 2] = [
+    ("commercial", STORE_EXTENT_ID_GIT_PACK_COMMERCIAL, &GIT_COMMERCIAL_MOUNT),
+    ("apps", STORE_EXTENT_ID_GIT_PACK_APPS, &GIT_APPS_MOUNT),
+];
 pub(super) static GIT_MOUNT_TRIED: AtomicBool = AtomicBool::new(false);
 pub(super) static GIT_MOUNT_GEN: AtomicU64 = AtomicU64::new(0);
 
@@ -614,23 +619,25 @@ fn build_git_mount(
     Ok(mount)
 }
 
-fn load_commercial_mount() -> Result<Option<GitTreeMount>, i32> {
-    let (pack, hdr) = match load_mounted_pack(STORE_EXTENT_ID_GIT_PACK_COMMERCIAL) {
+fn load_nested_mount(id: u64) -> Result<Option<GitTreeMount>, i32> {
+    let (pack, hdr) = match load_mounted_pack(id) {
         Err(ENOENT) => return Ok(None),
         result => result?,
     };
     build_git_mount(alloc::vec![pack], &hdr, hdr.head_commit_oid).map(Some)
 }
 
-/// Reloads the base repo at its active `/git/HEAD` and the optional commercial repo at its
-/// packed HEAD. The status describes changes to the base repo for Git sync.
+/// Reloads the base repo at its active `/git/HEAD` and optional nested repositories at their
+/// packed HEADs. The status describes changes to the base repo for Git sync.
 /// Already-open file descriptors keep their own blob snapshots.
 pub fn reload_git_mount() -> Result<GitMountStatus, i32> {
-    let (base, commercial) = load_git_mount()?;
-    Ok(publish_git_mount(&mut GIT_MOUNT.write(), base, commercial, true))
+    let (base, nested) = load_git_mount()?;
+    Ok(publish_git_mount(&mut GIT_MOUNT.write(), base, nested, true))
 }
 
-fn load_git_mount() -> Result<(GitTreeMount, Option<GitTreeMount>), i32> {
+type NestedMounts = [Option<GitTreeMount>; NESTED_GIT.len()];
+
+fn load_git_mount() -> Result<(GitTreeMount, NestedMounts), i32> {
     let (base_pack, base_hdr) = load_mounted_pack(STORE_EXTENT_ID_GIT_PACK)?;
     let mut packs: Vec<MountedPack> = Vec::new();
 
@@ -653,15 +660,15 @@ fn load_git_mount() -> Result<(GitTreeMount, Option<GitTreeMount>), i32> {
 
     let head_commit = resolve_head_oid_from_store(base_hdr.head_commit_oid);
     let mount = build_git_mount(packs, &base_hdr, head_commit)?;
-    let commercial = load_commercial_mount().unwrap_or_else(|err| {
-        let _ = writeln!(crate::Console, "makepad-jit: could not mount MKPGIT02 (errno {err})");
+    let nested = NESTED_GIT.map(|(name, id, _)| load_nested_mount(id).unwrap_or_else(|err| {
+        let _ = writeln!(crate::Console, "makepad-jit: could not mount apps/{name} (errno {err})");
         None
-    });
-    Ok((mount, commercial))
+    }));
+    Ok((mount, nested))
 }
 
 fn publish_git_mount(slot: &mut Option<Arc<GitTreeMount>>, mut mount: GitTreeMount,
-    commercial: Option<GitTreeMount>, report_changes: bool) -> GitMountStatus {
+    nested: NestedMounts, report_changes: bool) -> GitMountStatus {
     let head_commit = mount.head_commit;
     let root_tree = mount.root_tree;
     let file_count = mount.entries.iter().filter(|e| e.mode != 0o040000).count();
@@ -675,11 +682,12 @@ fn publish_git_mount(slot: &mut Option<Arc<GitTreeMount>>, mut mount: GitTreeMou
         None => mount.entries.iter().filter(|e| e.mode != 0o040000).map(|e| e.path.clone()).collect(),
     };
     *slot = Some(Arc::new(mount));
-    let mut commercial_slot = GIT_COMMERCIAL_MOUNT.write();
-    *commercial_slot = commercial.map(|mut m| {
-        m.generation = generation;
-        Arc::new(m)
-    });
+    for ((_, _, slot), tree) in NESTED_GIT.into_iter().zip(nested) {
+        *slot.write() = tree.map(|mut m| {
+            m.generation = generation;
+            Arc::new(m)
+        });
+    }
     source_changed();
     GIT_MOUNT_TRIED.store(true, Ordering::Release);
 
@@ -764,12 +772,12 @@ pub fn git_mount_has_std() -> bool {
 
 pub(super) fn git_mount(slot: &FutexRwLock<Option<Arc<GitTreeMount>>>) -> Option<Arc<GitTreeMount>> {
     if !GIT_MOUNT_TRIED.load(Ordering::Acquire) {
-        // Both trees share one first load. This lock also orders publication
+        // All trees share one first load. This lock also orders publication
         // against a reload. Loading uses only raw store keys and extents.
         let mut base = GIT_MOUNT.write();
         if !GIT_MOUNT_TRIED.load(Ordering::Acquire) {
             match load_git_mount() {
-                Ok((mount, commercial)) => { publish_git_mount(&mut base, mount, commercial, false); }
+                Ok((mount, nested)) => { publish_git_mount(&mut base, mount, nested, false); }
                 Err(_) => GIT_MOUNT_TRIED.store(true, Ordering::Release),
             }
         }
@@ -777,20 +785,20 @@ pub(super) fn git_mount(slot: &FutexRwLock<Option<Arc<GitTreeMount>>>) -> Option
     slot.read().clone()
 }
 
-pub(super) fn commercial_relative(rel: &str) -> Option<&str> {
-    let rest = rel.strip_prefix("apps/commercial")?;
-    if rest.is_empty() { Some(rest) } else { rest.strip_prefix('/') }
+pub(super) fn nested_git_path(rel: &str) -> Option<(Arc<GitTreeMount>, &str)> {
+    let path = rel.strip_prefix("apps/")?;
+    let (repo, inner) = path.split_once('/').unwrap_or((path, ""));
+    let (_, _, slot) = NESTED_GIT.iter().find(|(name, _, _)| *name == repo)?;
+    Some((git_mount(slot)?, inner))
 }
 
 pub(super) fn lookup_src_git(rel: &[u8]) -> Option<Found> {
     let rel = core::str::from_utf8(rel).ok()?;
-    if rel == "apps" && git_mount(&GIT_COMMERCIAL_MOUNT).is_some() {
+    if rel == "apps" && NESTED_GIT.iter().any(|(_, _, slot)| git_mount(slot).is_some()) {
         return Some(Found::Dir);
     }
-    if let Some(inner) = commercial_relative(rel) {
-        if let Some(found) = git_mount(&GIT_COMMERCIAL_MOUNT).and_then(|mount| mount.lookup(inner)) {
-            return Some(found);
-        }
+    if let Some((mount, inner)) = nested_git_path(rel) {
+        if let Some(found) = mount.lookup(inner) { return Some(found); }
     }
     git_mount(&GIT_MOUNT)?.lookup(rel)
 }
@@ -882,7 +890,7 @@ mod tests {
         });
         let start = std::sync::Barrier::new(4);
         std::thread::scope(|scope| {
-            let readers: Vec<_> = [&GIT_MOUNT, &GIT_COMMERCIAL_MOUNT, &GIT_MOUNT, &GIT_COMMERCIAL_MOUNT]
+            let readers: Vec<_> = [&GIT_MOUNT, &GIT_COMMERCIAL_MOUNT, &GIT_MOUNT, &GIT_APPS_MOUNT]
                 .into_iter().map(|slot| scope.spawn(|| {
                     start.wait();
                     assert!(git_mount(slot).is_none());

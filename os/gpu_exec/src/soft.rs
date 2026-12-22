@@ -426,6 +426,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn image_bases_can_require_stricter_alignment_than_buffers() {
+        let mut ctx = SoftContext::new(4096);
+        ctx.caps.image_alignment = 128;
+        let mut exec = VkExec::new(ctx, std::sync::Arc::new(MockIsaBackend));
+        let mem = exec.allocate_memory(2048, 16, Placement::Device).unwrap();
+        let image = exec.create_image(ImageCreateInfo { width: 7, height: 5, format: ImageFormat::Rgba8,
+            row_pitch: None, usage: ImageUsage::COLOR_ATTACHMENT }).unwrap();
+        let buffer = exec.create_buffer(16, BufferUsage::TRANSFER_DST).unwrap();
+        exec.bind_buffer_memory(buffer, mem, 16).unwrap();
+        for offset in [16, 32, 64] {
+            assert_eq!(exec.bind_image_memory(image, mem, offset), Err(GpuError::InvalidAlignment));
+        }
+        exec.bind_image_memory(image, mem, 128).unwrap();
+    }
+
+    #[test]
     fn invalid_tail_rejects_the_whole_submission() {
         let mut ctx = SoftContext::new(16);
         let dst = ctx.alloc(16, 16, Placement::HostVisible).unwrap().id;

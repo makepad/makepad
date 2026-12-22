@@ -83,7 +83,7 @@ const FRAME_CAP: usize = 1514;
 pub struct NetDomain {
     stack: NetStack,
     tx: Mutex<Vec<Vec<u8>>>,
-    resolver: Mutex<DnsResolver>,
+    resolver: DnsResolver,
     ntp_servers: Mutex<Vec<[u8; 4]>>,
 }
 
@@ -257,8 +257,7 @@ extern "C" fn sock_resolve(
     let mut rnd = [0u8; 2];
     unsafe { mkp_getrandom(rnd.as_mut_ptr(), rnd.len()) };
     let rand_u16 = u16::from_le_bytes(rnd);
-    let mut resolver = d.resolver.lock().unwrap_or_else(|e| e.into_inner());
-    match resolver.resolve_a_with_flush(&d.stack, host, now_ms(), rand_u16, || d.flush()) {
+    match d.resolver.resolve_a_with_flush(&d.stack, host, now_ms(), rand_u16, || d.flush()) {
         Ok(ips) => {
             let count = ips.len().min(max_ips);
             unsafe {
@@ -266,7 +265,7 @@ extern "C" fn sock_resolve(
             }
             count as i32
         }
-        Err(_) => 0,
+        Err(error) => error.resolve_code(),
     }
 }
 
@@ -309,7 +308,7 @@ fn drive_dhcp_and_mdns(
                 cfg.dns_servers = [dns_list[0], *dns_list.get(1).unwrap_or(&DEFAULT_DNS[1])];
                 cfg.ntp_servers = lease.ntp;
                 net.stack.reconfigure(cfg);
-                net.resolver.lock().unwrap_or_else(|e| e.into_inner()).set_servers(dns_list);
+                net.resolver.set_servers(dns_list);
                 if lease.ntp_count > 0 {
                     let ntp_slice = &lease.ntp[..lease.ntp_count];
                     *net.ntp_servers.lock().unwrap_or_else(|e| e.into_inner()) = ntp_slice.to_vec();
@@ -380,7 +379,7 @@ pub fn main() {
     let net: &'static NetDomain = Box::leak(Box::new(NetDomain {
         stack: NetStack::new(cfg, seed),
         tx: Mutex::new(Vec::new()),
-        resolver: Mutex::new(DnsResolver::new(&DEFAULT_DNS)),
+        resolver: DnsResolver::new(&DEFAULT_DNS),
         ntp_servers: Mutex::new(Vec::new()),
     }));
     let ops: &'static NetSocketOps = Box::leak(Box::new(NetSocketOps {

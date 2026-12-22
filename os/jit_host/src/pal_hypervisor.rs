@@ -1,24 +1,34 @@
-//! Kernel PAL hypervisor and snapshot adapter shared by the console guest and VM diagnostics.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! PAL adapter shared by the console, VM diagnostics and DevHub workers.
 use makepad_os_core::abi::KernelPalTable;
 use makepad_os_core::hv::{
+    HvBackendKind, HvSharedFrame, HV_FEAT_SHARED_FRAME, VCPU_CTL_ALLOC_FRAME, VCPU_CTL_IMPORT_FRAME,
+    VCPU_CTL_REVOKE_FRAMES, VCPU_CTL_FREE_FRAME, VcpuRegsArm64, VCPU_CTL_GET_REGS_ARM64, VCPU_CTL_SET_REGS_ARM64,
     guest_ram_fill, guest_ram_read, guest_ram_write, HvCaps, IrqInject, VcpuRegs, VcpuRunState, VcpuSregs, VcpuXstate, HV_MAX_VCPUS_PER_VM,
     VCPU_CTL_CREATE, VCPU_CTL_GET_REGS, VCPU_CTL_GET_SREGS, VCPU_CTL_GET_XSTATE, VCPU_CTL_KICK, VCPU_CTL_QUERY_CAPS,
     VCPU_CTL_SET_REGS, VCPU_CTL_SET_SREGS, VCPU_CTL_SET_XSTATE,
 };
-use makepad_os_vmm::{HypervisorBackend, RamBacking, VcpuHandle, VmTemplate, VmmError};
-use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+use makepad_os_vmm::{HypervisorBackend, RamBacking, VcpuHandle, VmFrames, VmTemplate, VmmError};
+use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
+
+#[cfg(all(target_arch = "x86_64", feature = "gpu-pci"))]
+#[path = "pal_hypervisor/pci.rs"]
+mod pci;
 
 fn hv(rc: i32) -> Result<(), VmmError> {
     if rc < 0 { Err(VmmError::Hv(rc)) } else { Ok(()) }
 }
 
-/// The backend, RAM windows, vCPUs and kickers all keep this VM alive.
+const _: () = assert!(HV_MAX_VCPUS_PER_VM <= u32::BITS as usize);
+
+/// RAM windows, frame pins and vCPUs all keep this VM alive.
 struct VmHandle {
     pal: &'static KernelPalTable,
     id: u32,
     destroy: extern "C" fn(u32) -> i32,
-    ram_error: AtomicI32,
+    created: AtomicU32,
+    fault: AtomicI32,
 }
 
 impl Drop for VmHandle {
@@ -28,14 +38,17 @@ impl Drop for VmHandle {
 }
 
 impl VmHandle {
-    // RamBacking has no error return. Stop the VM on the first failed transfer
-    // and surface its errno to every vCPU, including those already running.
-    fn fail_ram(&self, rc: i32) {
-        if self.ram_error.compare_exchange(0, rc, Ordering::AcqRel, Ordering::Acquire).is_ok() {
-            eprintln!("guest RAM access failed: {rc}");
-            for id in 0..HV_MAX_VCPUS_PER_VM {
-                let _ = self.kick(id as u32);
-            }
+    // Stop the VM on the first failed RAM transfer or revoke. A vCPU
+    // entering the kernel after the kick checks the fault again on exit.
+    fn record_fault(&self, rc: i32) {
+        if rc >= 0 || self.fault.compare_exchange(0, rc, Ordering::AcqRel, Ordering::Acquire).is_err() {
+            return;
+        }
+        eprintln!("guest PAL fault: {rc}");
+        let mut ids = self.created.load(Ordering::Acquire);
+        while ids != 0 {
+            let _ = self.kick(ids.trailing_zeros());
+            ids &= ids - 1;
         }
     }
 
@@ -52,12 +65,52 @@ impl VmHandle {
     }
 }
 
+impl VmFrames for VmHandle {
+    fn allocate(&self) -> Result<HvSharedFrame, VmmError> {
+        hv(self.fault.load(Ordering::Acquire))?;
+        let mut pin = HvSharedFrame::default();
+        self.ctl(0, VCPU_CTL_ALLOC_FRAME, Some(&mut pin))?;
+        Ok(pin)
+    }
+
+    fn import(&self, gpa: u64, pin: &HvSharedFrame) -> Result<(), VmmError> {
+        hv(self.fault.load(Ordering::Acquire))?;
+        let mut frame = HvSharedFrame { ipa: gpa, ..*pin };
+        self.ctl(0, VCPU_CTL_IMPORT_FRAME, Some(&mut frame))
+    }
+
+    // Teardown stays available after faults, including a failed import.
+    fn revoke(&self, gpa: u64, len: u64) -> Result<(), VmmError> {
+        let mut span = HvSharedFrame { ipa: gpa, len, ..Default::default() };
+        self.ctl(0, VCPU_CTL_REVOKE_FRAMES, Some(&mut span))
+    }
+
+    fn free(&self, pin: &HvSharedFrame) -> Result<(), VmmError> {
+        let mut frame = *pin;
+        self.ctl(0, VCPU_CTL_FREE_FRAME, Some(&mut frame))
+    }
+
+    fn faulted(&self) -> bool { self.fault.load(Ordering::Acquire) != 0 }
+    fn record_fault(&self, rc: i32) { self.record_fault(rc) }
+}
+
 struct PalVcpu {
     vm: Arc<VmHandle>,
     id: u32,
 }
 
 impl VcpuHandle for PalVcpu {
+    fn get_regs_arm64(&mut self) -> Result<VcpuRegsArm64, VmmError> {
+        let mut regs = VcpuRegsArm64::default();
+        self.vm.ctl(self.id, VCPU_CTL_GET_REGS_ARM64, Some(&mut regs))?;
+        Ok(regs)
+    }
+
+    fn set_regs_arm64(&mut self, regs: &VcpuRegsArm64) -> Result<(), VmmError> {
+        let mut regs = *regs;
+        self.vm.ctl(self.id, VCPU_CTL_SET_REGS_ARM64, Some(&mut regs))
+    }
+
     fn get_regs(&mut self) -> Result<VcpuRegs, VmmError> {
         let mut regs = VcpuRegs::default();
         self.vm.ctl(self.id, VCPU_CTL_GET_REGS, Some(&mut regs))?;
@@ -92,9 +145,9 @@ impl VcpuHandle for PalVcpu {
     }
 
     fn run(&mut self, run: &mut VcpuRunState) -> Result<(), VmmError> {
-        hv(self.vm.ram_error.load(Ordering::Acquire))?;
+        hv(self.vm.fault.load(Ordering::Acquire))?;
         hv((self.vm.pal.vm_vcpu_run)(self.vm.id, self.id, run))?;
-        hv(self.vm.ram_error.load(Ordering::Acquire))
+        hv(self.vm.fault.load(Ordering::Acquire))
     }
 
     fn inject_irq(&mut self, irq: &IrqInject) -> Result<(), VmmError> {
@@ -102,9 +155,10 @@ impl VcpuHandle for PalVcpu {
     }
 
     fn kicker(&self) -> Box<dyn Fn() + Send + Sync> {
-        let vm = self.vm.clone();
+        let vm = Arc::downgrade(&self.vm);
         let id = self.id;
         Box::new(move || {
+            let Some(vm) = vm.upgrade() else { return };
             if let Err(err) = vm.kick(id) {
                 eprintln!("vCPU {id} kick failed: {err:?}");
             }
@@ -136,26 +190,50 @@ pub struct PalHypervisor {
     slots: RamSlots,
     vcpus: [Option<PalVcpu>; HV_MAX_VCPUS_PER_VM],
     taken: u32,
+    #[cfg(all(not(test), target_arch = "x86_64", feature = "gpu-pci"))]
+    mode: pci::hardware::Mode,
 }
 
 impl PalHypervisor {
-    /// What the kernel's hypervisor offers (`-ENOSYS` without SVM / VMX).
+    /// Discover the running backend before allocating any machine resources.
     pub fn query_caps(pal: &'static KernelPalTable) -> Result<HvCaps, VmmError> {
         let mut caps = HvCaps::default();
         hv((pal.vm_vcpu_ctl)(0, 0, VCPU_CTL_QUERY_CAPS, (&mut caps as *mut HvCaps).cast(), std::mem::size_of::<HvCaps>()))?;
         Ok(caps)
     }
 
+    pub fn supports_frames(pal: &'static KernelPalTable) -> bool {
+        pal.version >= 15 && Self::query_caps(pal).is_ok_and(|caps| {
+            caps.features & HV_FEAT_SHARED_FRAME != 0 && match HvBackendKind::from_u32(caps.backend) {
+                HvBackendKind::Arm64El2 => cfg!(target_arch = "aarch64") && pal.page_size == 16384,
+                HvBackendKind::AmdSvm | HvBackendKind::IntelVmx => cfg!(target_arch = "x86_64") && pal.page_size == 4096,
+                HvBackendKind::None => false,
+            }
+        })
+    }
+
+    /// Check the concrete frame issuer before interpreting a direct map.
+    pub fn frame_owner(hv: &dyn HypervisorBackend) -> Option<Arc<dyn VmFrames>> {
+        let owner = hv.shared_frames()?;
+        let issuer: &dyn std::any::Any = &*owner;
+        issuer.is::<VmHandle>().then_some(owner)
+    }
+
     /// A new, empty VM (`-EPERM` from a Hard-RT thread).
     pub fn create(pal: &'static KernelPalTable) -> Result<Self, VmmError> {
+        if cfg!(target_arch = "aarch64") && pal.version < 15 { return Err(VmmError::Hv(-38)); }
         let mut id = 0u32;
         hv((pal.vm_create)(0, &mut id))?;
         Ok(Self::new(pal, id, RamSlots::Mapped(Vec::new())))
     }
 
     fn new(pal: &'static KernelPalTable, id: u32, slots: RamSlots) -> Self {
-        let vm = Arc::new(VmHandle { pal, id, destroy: pal.vm_destroy, ram_error: AtomicI32::new(0) });
-        Self { vm, slots, vcpus: [const { None }; HV_MAX_VCPUS_PER_VM], taken: 0 }
+        let vm = Arc::new(VmHandle { pal, id, destroy: pal.vm_destroy, created: AtomicU32::new(0), fault: AtomicI32::new(0) });
+        Self {
+            vm, slots, vcpus: [const { None }; HV_MAX_VCPUS_PER_VM], taken: 0,
+            #[cfg(all(not(test), target_arch = "x86_64", feature = "gpu-pci"))]
+            mode: pci::hardware::Mode::Ordinary,
+        }
     }
 
     fn index(&self, id: u32) -> Result<usize, VmmError> {
@@ -175,24 +253,72 @@ impl PalHypervisor {
 }
 
 impl HypervisorBackend for PalHypervisor {
+    #[cfg(all(not(test), target_arch = "x86_64", feature = "gpu-pci"))]
+    fn take_pci(&mut self, notify: Arc<makepad_os_vmm::vsock_bridge::Notify>)
+        -> Result<Option<Box<dyn makepad_os_vmm::pci::AssignedDevice>>, VmmError> {
+        self.take_reserved(notify)
+    }
+
+    fn shared_frames(&self) -> Option<Arc<dyn VmFrames>> {
+        #[cfg(all(not(test), target_arch = "x86_64", feature = "gpu-pci"))]
+        if !matches!(self.mode, pci::hardware::Mode::Ordinary) { return None; }
+        Self::supports_frames(self.vm.pal).then(|| self.vm.clone() as Arc<dyn VmFrames>)
+    }
+
+    fn get_regs_arm64(&mut self, id: u32) -> Result<VcpuRegsArm64, VmmError> {
+        self.vcpu(id)?.get_regs_arm64()
+    }
+
+    fn set_regs_arm64(&mut self, id: u32, regs: &VcpuRegsArm64) -> Result<(), VmmError> {
+        self.vcpu(id)?.set_regs_arm64(regs)
+    }
+
     fn caps(&mut self) -> Result<HvCaps, VmmError> {
         Self::query_caps(self.vm.pal)
     }
 
     fn map_ram(&mut self, gpa: u64, len: u64, flags: u32) -> Result<Box<dyn RamBacking>, VmmError> {
+        hv(self.vm.fault.load(Ordering::Acquire))?;
         let RamSlots::Mapped(slots) = &mut self.slots else { return Err(VmmError::Hv(-22)) };
         let size = usize::try_from(len).map_err(|_| VmmError::Hv(-12))?;
-        if size == 0 || size > isize::MAX as usize || !size.is_multiple_of(std::mem::size_of::<AtomicU64>()) {
+        if size == 0 || size > isize::MAX as usize || gpa.checked_add(len).is_none()
+            || !(gpa | len).is_multiple_of(self.vm.pal.page_size)
+        {
             return Err(VmmError::Hv(-22));
         }
         let mut va = 0u64;
-        hv((self.vm.pal.vm_map_mem)(self.vm.id, gpa, len, flags, &mut va))?;
-        let base = usize::try_from(va).map_err(|_| VmmError::Hv(-12))?;
-        if base == 0 || !base.is_multiple_of(std::mem::align_of::<AtomicU64>()) || base.checked_add(size).is_none() {
-            return Err(VmmError::Hv(-12));
-        }
+        let view = if cfg!(target_arch = "aarch64") {
+            // The PAL allocates one buddy block per slot. The VMM sees
+            // adjacent slots as one span via vm_mem_read / vm_mem_write.
+            let mut offset = 0;
+            while offset < len {
+                let left = len - offset;
+                let mut bytes = (1u64 << left.ilog2()).min(1 << 30);
+                loop {
+                    let rc = (self.vm.pal.vm_map_mem)(self.vm.id, gpa + offset, bytes, flags, &mut va);
+                    if rc != -12 || bytes <= self.vm.pal.page_size {
+                        // PAL has no unmap. A partially installed span must
+                        // never run or become part of a frozen template.
+                        if offset != 0 && rc < 0 { self.vm.record_fault(rc); }
+                        hv(rc)?;
+                        break;
+                    }
+                    bytes /= 2;
+                }
+                offset += bytes;
+            }
+            RamView::Guest(gpa)
+        } else {
+            hv((self.vm.pal.vm_map_mem)(self.vm.id, gpa, len, flags, &mut va))?;
+            let base = usize::try_from(va).map_err(|_| VmmError::Hv(-12))?;
+            if base == 0 || !base.is_multiple_of(std::mem::align_of::<AtomicU64>()) || base.checked_add(size).is_none() {
+                self.vm.record_fault(-12);
+                return Err(VmmError::Hv(-12));
+            }
+            RamView::Mapped(base)
+        };
         slots.push((gpa, len));
-        Ok(Box::new(PalRam { vm: self.vm.clone(), view: RamView::Mapped(base), len: size }))
+        Ok(Box::new(PalRam { vm: self.vm.clone(), view, len: size }))
     }
 
     fn attach_ram(&mut self, gpa: u64, len: u64) -> Result<Box<dyn RamBacking>, VmmError> {
@@ -200,10 +326,12 @@ impl HypervisorBackend for PalHypervisor {
         if !slots.contains(&(gpa, len)) {
             return Err(VmmError::Hv(-22));
         }
-        Ok(Box::new(PalRam { vm: self.vm.clone(), view: RamView::Clone(gpa), len: len as usize }))
+        Ok(Box::new(PalRam { vm: self.vm.clone(), view: RamView::Guest(gpa), len: len as usize }))
     }
 
     fn freeze(self: Box<Self>) -> Result<Arc<dyn VmTemplate>, VmmError> {
+        #[cfg(all(not(test), target_arch = "x86_64", feature = "gpu-pci"))]
+        if !matches!(self.mode, pci::hardware::Mode::Ordinary) { return Err(VmmError::Hv(-16)); }
         let Self { vm, slots, vcpus, .. } = *self;
         let slots = match slots {
             RamSlots::Mapped(slots) => slots.into(),
@@ -213,7 +341,7 @@ impl HypervisorBackend for PalHypervisor {
         // mapping or run a vCPU after vm_freeze removes the VM's host views.
         drop(vcpus);
         let mut vm = Arc::try_unwrap(vm).map_err(|_| VmmError::Hv(-16))?;
-        hv(vm.ram_error.load(Ordering::Acquire))?;
+        hv(vm.fault.load(Ordering::Acquire))?;
         let mut id = 0;
         hv((vm.pal.vm_freeze)(vm.id, &mut id))?;
         vm.id = id;
@@ -223,7 +351,9 @@ impl HypervisorBackend for PalHypervisor {
 
     fn create_vcpu(&mut self, vcpu_id: u32) -> Result<(), VmmError> {
         let index = self.index(vcpu_id)?;
+        hv(self.vm.fault.load(Ordering::Acquire))?;
         self.vm.ctl::<u8>(vcpu_id, VCPU_CTL_CREATE, None)?;
+        self.vm.created.fetch_or(1 << vcpu_id, Ordering::Release);
         self.vcpus[index] = Some(PalVcpu { vm: self.vm.clone(), id: vcpu_id });
         Ok(())
     }
@@ -273,11 +403,11 @@ impl HypervisorBackend for PalHypervisor {
     }
 }
 
-/// Only the original VM has a host mapping. A clone's GPA follows the
+/// Only the original x86 VM has a host mapping. A clone's GPA follows the
 /// kernel's current nested leaf, including copies made by a guest write.
 enum RamView<M> {
     Mapped(M),
-    Clone(u64),
+    Guest(u64),
 }
 
 struct PalRam {
@@ -296,15 +426,19 @@ impl PalRam {
                 let words = unsafe { std::slice::from_raw_parts(base as *const AtomicU64, self.len / std::mem::size_of::<AtomicU64>()) };
                 RamView::Mapped(words)
             }
-            RamView::Clone(gpa) => RamView::Clone(gpa + offset as u64),
+            RamView::Guest(gpa) => RamView::Guest(gpa + offset as u64),
         }
     }
 
-    fn write_clone(&self, gpa: u64, src: &[u8]) -> bool {
-        let rc = (self.vm.pal.vm_mem_write)(self.vm.id, gpa, src.as_ptr(), src.len());
-        if rc < 0 {
-            self.vm.fail_ram(rc);
-            return false;
+    fn write_guest(&self, mut gpa: u64, src: &[u8]) -> bool {
+        // The ARM PAL uses kernel scratch. Keep each transfer to one page.
+        for part in src.chunks(self.vm.pal.page_size as usize) {
+            let rc = (self.vm.pal.vm_mem_write)(self.vm.id, gpa, part.as_ptr(), part.len());
+            if rc < 0 {
+                self.vm.record_fault(rc);
+                return false;
+            }
+            gpa += part.len() as u64;
         }
         true
     }
@@ -318,11 +452,15 @@ impl RamBacking for PalRam {
     fn read(&self, offset: usize, dst: &mut [u8]) {
         match self.access(offset, dst.len()) {
             RamView::Mapped(words) => guest_ram_read(words, offset, dst),
-            RamView::Clone(gpa) => {
-                let rc = (self.vm.pal.vm_mem_read)(self.vm.id, gpa, dst.as_mut_ptr(), dst.len());
-                if rc < 0 {
-                    dst.fill(0);
-                    self.vm.fail_ram(rc);
+            RamView::Guest(mut gpa) => {
+                for part in dst.chunks_mut(self.vm.pal.page_size as usize) {
+                    let rc = (self.vm.pal.vm_mem_read)(self.vm.id, gpa, part.as_mut_ptr(), part.len());
+                    if rc < 0 {
+                        dst.fill(0);
+                        self.vm.record_fault(rc);
+                        return;
+                    }
+                    gpa += part.len() as u64;
                 }
             }
         }
@@ -331,18 +469,18 @@ impl RamBacking for PalRam {
     fn write(&self, offset: usize, src: &[u8]) {
         match self.access(offset, src.len()) {
             RamView::Mapped(words) => guest_ram_write(words, offset, src),
-            RamView::Clone(gpa) => { self.write_clone(gpa, src); }
+            RamView::Guest(gpa) => { self.write_guest(gpa, src); }
         }
     }
 
     fn fill(&self, offset: usize, len: usize, byte: u8) {
         match self.access(offset, len) {
             RamView::Mapped(words) => guest_ram_fill(words, offset, len, byte),
-            RamView::Clone(gpa) => {
+            RamView::Guest(gpa) => {
                 let block = [byte; 4096];
                 for at in (0..len).step_by(block.len()) {
                     let n = (len - at).min(block.len());
-                    if !self.write_clone(gpa + at as u64, &block[..n]) { break; }
+                    if !self.write_guest(gpa + at as u64, &block[..n]) { break; }
                 }
             }
         }

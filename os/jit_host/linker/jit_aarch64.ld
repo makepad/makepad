@@ -21,28 +21,56 @@ SECTIONS {
 
     .text ALIGN(16384) : {
         KEEP(*(.text._start))
-        /* The compiler also owns the live pool linker. Match module families
-           within that crate before deferring the rest of the front end. */
-        *librelax_compiler-*(.text.*jit* .text.*pool* .text.*cache* .text.*pack*
+        /* LLVM shares these helpers across unrelated functions. Keep them
+           resident even when their defining module is demand-paged. */
+        *(.text.OUTLINED_FUNCTION_* .text.*___rust_alloc* .text.*___rust_realloc*
+          .text.*___rust_dealloc* .text.*raw_vec* .text.*5alloc3fmt*
+          .text.*drop_glue* .text.*to_vec_in* .text.*box_new_uninit* .text.*5alloc5alloc*
+          .text.*5alloc3vec* .text.*5alloc5boxed* .text.*5alloc4sync*drop_slow*
+          .text.*9hashbrown3raw* .text.*RandomState*7default* .text.*thread_token*
+          .text.*9PartialEq2eq* .text.*9PartialEq2ne* .text.*4core4hash*8hash_one*
+          .text.*4core4sync6atomic* .text.*4core5slice*8contains* .text.*3std6thread5local*)
+        /* ThinLTO can emit a base routine in a caller's archive. */
+        *(.text.*_10relax_base3vfs* .text.*_10relax_base4dirs* .text.*_10relax_base4conc*
+          .text.*_10relax_base4pool* .text.*_10relax_base6fxhash* .text.*_10relax_base10zone_alloc*)
+        *librelax_compiler-*(.text.*9hashbrown3map* .text.*15relax_api_phase4sync*
+                             .text.*5alloc4sync* .text.*8Digest32* .text.*ScopedVfs*
+                             .text.*3std4sync* .text.*5alloc11collections* .text.*5cacheNt*1D*)
+        /* Pool linking, host registration and the app entry run before the
+           first frame. Defer parsing, lowering and code generation. */
+        *librelax_compiler-*(.text.*jit* .text.*pack* .text.*pool_bind* .text.*pool_data*
+                             .text.*pool_index* .text.*pool_io* .text.*pool_runtime*
+                             .text.*pool_reloc* .text.*pool_cert* .text.*pool_symbols*
+                             .text.*pool_identity* .text.*pool_capture* .text.*pool_abi*
+                             .text.*pool_demand* .text.*pool_link* .text.*pool_layout*
+                             .text.*pool_stream* .text.*pool_dag* .text.*pool_live* .text.*cache_epoch*
                              .text.*owner* .text.*domain* .text.*postframe* .text.*store*
                              .text.*provided* .text.*boot* .text.*zone_alloc* .text.*syms*
-                             .text.*run_threads*)
+                             .text.*run_threads* .text.*codegen_id* .text.*pmhost*install*
+                             .text.*set_running_unit* .text.*first_frame* .text.*image_workers*
+                             .text.*2os* .text.*fxhash* .text.*harness* .text.*o3_baseline*
+                             .text.*session* .text.*options* .text.*lifeline* .text.*preempt*
+                             .text.*query* .text.*waits* .text.*unitgraph* .text.*macro_reg*
+                             .text.*register_script_answer* .text.*preload* .text.*std_source*
+                             .text.*mainprof* .text.*live* .text.*reload*)
+        /* Match the length-prefixed module names so rir_eval stays cold. */
+        *librelax_backend-*(.text.*3rir* .text.*5arm64* .text.*4exec* .text.*4cabi*
+                            .text.*6leb128* .text.*5stats* .text.*6dbgloc*)
+        *librelax_front-*(.text.*macro_reg* .text.*register_script_answer* .text.*Program*new*)
+        *librelax_types-*(.text.*Tcx*new*)
+        *librelax_lex-*(.text.*register_raw_body*)
         *(EXCLUDE_FILE(*librelax_compiler-* *librelax_front-* *librelax_types-* *librelax_backend-*
-                       *librelax_codegen-* *librelax_asm-* *librelax_lex-* *librelax_base-*
-                       *librelax_session-* *librelax_native_macros-* *libmakepad_devhub-*
-                       *libmakepad_shader-* *libmakepad_script_compute-*
-                       *libmakepad_os_vmm-* *libmakepad_os_nv-*) .text*)
+                       *librelax_codegen-* *librelax_asm-* *librelax_lex-*
+                       *libmakepad_devhub-* *libmakepad_os_vmm-* *libmakepad_os_nv-*) .text*)
     } :text
 
     mkp_jit_symbols ALIGN(65536) : {
         KEEP(*(.rodata.*HOST_SYMBOLS* .data.rel.ro.*HOST_SYMBOLS*))
     } :rodata
     .rodata : {
-        *(EXCLUDE_FILE(*librelax_front-* *librelax_types-* *librelax_backend-*
-                       *librelax_codegen-* *librelax_asm-* *librelax_lex-* *librelax_base-*
-                       *librelax_session-* *librelax_native_macros-* *libmakepad_devhub-*
-                       *libmakepad_shader-* *libmakepad_script_compute-*
-                       *libmakepad_os_vmm-* *libmakepad_os_nv-*) .rodata*)
+        *(EXCLUDE_FILE(*librelax_front-* *librelax_types-*
+                       *librelax_codegen-* *librelax_asm-* *librelax_lex-*
+                       *libmakepad_devhub-* *libmakepad_os_vmm-* *libmakepad_os_nv-*) .rodata*)
     } :rodata
     mkp_jit_id ALIGN(8) : { KEEP(*(mkp_jit_id mkp_jit_id.*)) } :rodata
     relax_api_meta ALIGN(8) : { KEEP(*(relax_api_meta relax_api_meta.*)) } :rodata

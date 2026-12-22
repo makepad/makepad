@@ -25,4 +25,5 @@ makepad-hal = { path = "../../../../platform/hal" }
 makepad-os-intel = { path = "../intel", features = ["mock-hw"] }
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(makepad_os)'] }
+# The HAL integration test includes the resident backend, without the PCI queue manager.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(makepad_os)', 'cfg(feature, values("selftest", "gpu-pci"))'] }

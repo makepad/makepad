@@ -3,8 +3,8 @@ mod gpu;
 
 use crate::{input, output, platform, validate_image, Result};
 use makepad_os_core::{
-    abi::ota::{lz4_frame, APPLE_COLD_RESCUE, APPLE_STAGE2_READY, APPLE_STORE_UNPACKED_MAX, APPLE_STORE_UPLOAD_MAX},
-    arm64::ImageHeader,
+    abi::ota::{lz4_frame, APPLE_COLD_RESCUE, APPLE_STAGE2_READY, APPLE_STAGE2_VHE, APPLE_STORE_UNPACKED_MAX, APPLE_STORE_UPLOAD_MAX},
+    arm64::{parse_ota_key, ImageHeader},
     kernel_verify::KEXEC_MAX_BYTES,
     lz4_boot,
     ota::{store_key, OtaAck, OtaHeader, OtaStatus, PushKind, OTA_ACK_LEN, OTA_ACK_MAGIC, OTA_FLAG_EXPECT_ACK, STORE_PUT_MAX_BYTES},
@@ -24,11 +24,18 @@ const TRACE_PREFIX: &str = "mktrace1 ";
 const TRACE_REPLY_MAX: usize = 1984;
 
 fn hotload_ready(detail: u32) -> bool {
-    let el_ok = matches!(detail & 7, 2 | 5) || (detail & 7 == 6 && detail & PING_CAP_APPLE_HV != 0);
-    el_ok && (detail & PING_CAP_REPORTED == 0 || detail & PING_CAP_HOTLOAD_OK != 0)
+    if detail & PING_CAP_REPORTED != 0 && detail & PING_CAP_HOTLOAD_OK == 0 { return false; }
+    // EL2 with translation on can also be the tracer or a telemetry-only
+    // Stage-1. Require an explicit, unambiguous owner of this regime.
+    let owner = detail & (PING_CAP_APPLE_HV | APPLE_STAGE2_VHE);
+    is_stage2(detail) || matches!((detail & 7, owner), (2, 0) | (6, PING_CAP_APPLE_HV))
 }
 fn is_stage2(detail: u32) -> bool {
-    detail & 7 == 5 && detail & PING_CAP_APPLE_HV == 0
+    match (detail & 7, detail & (PING_CAP_APPLE_HV | APPLE_STAGE2_VHE)) {
+        (5, 0) => true, // EL1, including kernels predating capability reporting
+        (6, APPLE_STAGE2_VHE) => detail & PING_CAP_REPORTED != 0,
+        _ => false,
+    }
 }
 fn stage_label(detail: u32) -> &'static str {
     if detail & PING_CAP_APPLE_HV != 0 {
@@ -396,7 +403,7 @@ fn stage2_ready(port: &mut impl CdcIo, deadline: Instant) -> std::io::Result<boo
 fn cold_rescue_target(old: &OtaAck, new: &OtaAck, kind: PushKind) -> bool {
     new.boot_epoch != old.boot_epoch && new.detail >> 16 == old.detail >> 16
         && new.detail & APPLE_COLD_RESCUE == 0 && match kind {
-            PushKind::GuestBlob | PushKind::RefreshSystem => new.detail & 7 == 5,
+            PushKind::GuestBlob | PushKind::RefreshSystem => is_stage2(new.detail),
             PushKind::KernelKexec => hotload_ready(new.detail),
             _ => false,
         }
@@ -404,6 +411,7 @@ fn cold_rescue_target(old: &OtaAck, new: &OtaAck, kind: PushKind) -> bool {
 
 fn cold_rescue_port(dev: &Path, mut port: serial::Port, ping: OtaAck, kind: PushKind, out: &mut impl Write) -> Result<serial::Port> {
     if ping.detail & APPLE_COLD_RESCUE == 0 { return Ok(port); }
+    if !is_stage2(ping.detail) { return Err("cold rescue requires Stage-2".into()); }
     writeln!(out, "Rebooting for a cold USB-C handoff").map_err(|e| e.to_string())?;
     request(&mut port.0, PushKind::Reboot, &[])?;
     drop(port);
@@ -478,15 +486,20 @@ fn prepare_store(path: &Path, kind: PushKind) -> Result<Vec<u8>> {
 }
 
 /// The `StorePut` wire payload: a little-endian u32 key length, the key, then the value.
-/// Stage-2 takes `/firmware/` keys, and the Bluetooth pairing database and controller address
-/// the pairing codec accepts, over USB-C. Anything else is refused here first.
+/// Stage-2 takes `/firmware/` keys, the Bluetooth pairing database and controller address
+/// the pairing codec accepts, and an `/etc/ota.key` of 64 hex digits (which it keeps only on a
+/// board holding no other key), over USB-C. Anything else is refused here first.
 fn store_put_payload(key: &str, data: &[u8]) -> Result<Vec<u8>> {
     let bluetooth = wireless::bt::pairing::check_restored_key(key.as_bytes(), data);
     if let Some(Err(why)) = bluetooth {
         return Err(format!("{key}: {why}"));
     }
-    if store_key(key.as_bytes()).is_none() || (bluetooth.is_none() && !key.starts_with("/firmware/")) {
-        return Err(format!("{key}: USB-C store-put takes /firmware/ keys, /etc/bt/paired.bin and /etc/bt/bd_addr only"));
+    let ota_key = key == "/etc/ota.key";
+    if ota_key && std::str::from_utf8(data).ok().and_then(|t| parse_ota_key(t.trim())).is_none() {
+        return Err(format!("{key}: an OTA key is 64 hex digits"));
+    }
+    if store_key(key.as_bytes()).is_none() || (bluetooth.is_none() && !ota_key && !key.starts_with("/firmware/")) {
+        return Err(format!("{key}: USB-C store-put takes /firmware/ keys, /etc/bt/paired.bin, /etc/bt/bd_addr and /etc/ota.key only"));
     }
     if 4 + key.len() + data.len() > STORE_PUT_MAX_BYTES {
         return Err(format!("{key}: store-put exceeds {} MiB including the key", STORE_PUT_MAX_BYTES >> 20));
@@ -883,17 +896,44 @@ mod tests {
     }
 
     #[test]
+    fn stage2_vhe_ping_requires_an_unambiguous_translated_host() {
+        let host = 0x8132_003e | APPLE_STAGE2_VHE;
+        assert!(is_stage2(host));
+        assert!(hotload_ready(host));
+        assert_eq!(ping_summary(host, 7),
+            "Stage-2: chip=0x8132 EL=2 MMU=true hotload_ready=true ap_wdt=true epoch=7 detail=0x8132013e");
+        let blocked = host & !PING_CAP_HOTLOAD_OK;
+        assert!(is_stage2(blocked));
+        assert!(!hotload_ready(blocked));
+        assert!(is_stage2(host | APPLE_COLD_RESCUE));
+        let tracer = 0x8132_003e | PING_CAP_APPLE_HV;
+        assert!(!is_stage2(tracer));
+        assert!(hotload_ready(tracer));
+        assert_eq!(stage_label(tracer), "Apple-HV");
+        for invalid in [host & !PING_CAP_REPORTED, host & !APPLE_STAGE2_VHE, host | PING_CAP_APPLE_HV,
+            host & !4, 0x8132_003d | APPLE_STAGE2_VHE, 0x8132_003d | PING_CAP_APPLE_HV, tracer & !4] {
+            assert!(!is_stage2(invalid), "invalid Stage-2 {invalid:#x}");
+            assert!(!hotload_ready(invalid), "invalid hotload {invalid:#x}");
+        }
+    }
+
+    #[test]
     fn cold_rescue_waits_for_the_same_chip_and_a_fresh_eligible_boot() {
         let ping = |epoch, detail| OtaAck::new(OtaStatus::Ok, 1, epoch, detail);
         let cold = 0x8132_003d;
         let old = ping(7, cold | APPLE_COLD_RESCUE);
+        let vhe = ping(8, 0x8132_003e | APPLE_STAGE2_VHE);
         for kind in [PushKind::GuestBlob, PushKind::RefreshSystem] {
             assert!(cold_rescue_target(&old, &ping(8, cold), kind));
+            assert!(cold_rescue_target(&old, &vhe, kind));
+            assert!(!cold_rescue_target(&old, &ping(8, 0x8132_003e | PING_CAP_APPLE_HV), kind));
+            assert!(!cold_rescue_target(&old, &ping(8, 0x8132_003e), kind));
             for next in [ping(7, cold), ping(8, cold | APPLE_COLD_RESCUE), ping(8, cold ^ (1 << 16)), ping(8, 0x8132_003a)] {
                 assert!(!cold_rescue_target(&old, &next, kind));
             }
         }
         assert!(cold_rescue_target(&old, &ping(8, 0x8132_003a), PushKind::KernelKexec));
+        assert!(cold_rescue_target(&old, &vhe, PushKind::KernelKexec));
         assert!(!cold_rescue_target(&old, &ping(8, cold & !PING_CAP_HOTLOAD_OK), PushKind::KernelKexec));
     }
 
@@ -950,14 +990,16 @@ mod tests {
         assert_eq!(makepad_os_core::ota::split_store_put(&payload), Some(("/firmware/brcm/a.bin", &b"fw"[..])));
         let peer = PairedDevice::new([1, 2, 3, 4, 5, 6], BondTransport::BrEdr { link_key: [7; 16], key_type: 4 });
         let bonds = encode_paired_db(&[peer]);
-        let accepted: [(&str, &[u8]); 2] = [("/etc/bt/paired.bin", &bonds), ("/etc/bt/bd_addr", &[8; 6])];
+        let key = format!("{}\n", "a1".repeat(32));
+        let accepted: [(&str, &[u8]); 3] = [("/etc/bt/paired.bin", &bonds), ("/etc/bt/bd_addr", &[8; 6]), ("/etc/ota.key", key.as_bytes())];
         for (key, value) in accepted {
             let payload = store_put_payload(key, value).unwrap();
             assert_eq!(makepad_os_core::ota::split_store_put(&payload), Some((key, value)));
         }
-        let refused: [(&str, &[u8]); 7] = [
+        let refused: [(&str, &[u8]); 10] = [
             ("/sys/makepad-jit.elf", b"x"), ("/etc/fleet/id.key", b"x"), ("/secrets/bt/paired.bin", &bonds),
             ("/etc/bt/paired.bin", &bonds[1..]), ("/etc/bt/bd_addr", &[8; 5]), ("firmware/a.bin", b"x"), ("", b"x"),
+            ("/etc/ota.key", &key.as_bytes()[2..]), ("/secrets/ota.key", key.as_bytes()), ("/home/user/ota.key", key.as_bytes()),
         ];
         for (key, value) in refused {
             assert!(store_put_payload(key, value).is_err(), "{key}");

@@ -2,7 +2,7 @@
 //! the descriptor chains until their (possibly out-of-order) completions arrive.
 //! Wire definitions and limits follow os/docs/hw/vmm/{virtio-gpu-pci,venus-wire}.md.
 
-use crate::GuestMemory;
+use crate::{GuestMemory, VmFrames, VmmError};
 use makepad_os_core::hv::HvSharedFrame;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -14,8 +14,9 @@ const RESOURCE_BLOB: u64 = 1 << 3;
 const CONTEXT_INIT: u64 = 1 << 4;
 const ALIGNMENT: u64 = 1 << 5;
 pub const FEATURES: u64 = VIRGL | EDID | RESOURCE_BLOB | CONTEXT_INIT | ALIGNMENT;
-pub const SHM_SIZE: u64 = 1 << 32;
+pub use makepad_os_core::hv::SHARED_FRAME_BAR_SIZE as SHM_SIZE;
 pub const BLOB_ALIGNMENT: u32 = 4096;
+/// Native Apple Stage-2 frame size. x86 nested paging uses one page per pin.
 pub const FRAME_SIZE: u64 = 16 << 10;
 const MAX_SUBMIT: usize = 4 << 20;
 pub const MAX_REQUEST: usize = 32 + MAX_SUBMIT;
@@ -113,7 +114,7 @@ impl GpuError {
 }
 
 const CHUNK: u64 = 64 * 1024;
-const PAGE: u64 = BLOB_ALIGNMENT as u64;
+pub(crate) const PAGE: u64 = BLOB_ALIGNMENT as u64;
 
 // Each mappable page has its own exclusive, stable, page-aligned extent.
 // Growing a Vec of ordinary words would also expose adjacent heap data.
@@ -125,11 +126,16 @@ const _: () = assert!(align_of::<BlobPage>() == PAGE as usize && size_of::<BlobP
 /// and atomic views remain stable until the last clone of the blob is gone.
 pub trait PinnedFrames: Send + Sync {
     fn count(&self) -> usize;
-    fn frame(&self, index: usize) -> (&HvSharedFrame, &[AtomicU32; FRAME_SIZE as usize / 4]);
+    fn frame(&self, index: usize) -> (&HvSharedFrame, &[AtomicU32]);
+}
+
+struct Pins {
+    frames: Box<dyn PinnedFrames>,
+    granule: u64,
 }
 
 struct Storage {
-    pinned: Option<Box<dyn PinnedFrames>>,
+    pinned: Option<Pins>,
     chunks: Vec<OnceLock<Box<[BlobPage]>>>,
     // Non-mappable images can end in a partial page. Charge only actual bytes.
     tail: OnceLock<Box<[AtomicU32]>>,
@@ -191,17 +197,29 @@ impl SharedBlob {
     }
 
     pub fn pinned(frames: impl PinnedFrames + 'static) -> Result<Self> {
-        let size = (frames.count() as u64).checked_mul(FRAME_SIZE)
-            .filter(|&size| size != 0 && size <= SHM_SIZE).ok_or(InvalidParameter)?;
+        let count = frames.count();
+        if count == 0 { return Err(InvalidParameter) }
+        let granule = frames.frame(0).0.len;
+        if !matches!(granule, PAGE | FRAME_SIZE) { return Err(InvalidParameter) }
+        let size = (count as u64).checked_mul(granule).filter(|&size| size <= SHM_SIZE).ok_or(InvalidParameter)?;
+        for i in 0..count {
+            let (pin, words) = frames.frame(i);
+            if pin.len != granule || words.len() != (granule / 4) as usize {
+                return Err(InvalidParameter)
+            }
+        }
         Ok(Self(Arc::new(Storage {
-            pinned: Some(Box::new(frames)), chunks: Vec::new(), tail: OnceLock::new(), size, charged: OnceLock::new(),
+            pinned: Some(Pins { frames: Box::new(frames), granule }),
+            chunks: Vec::new(), tail: OnceLock::new(), size, charged: OnceLock::new(),
         })))
     }
 
+    pub(crate) fn granule(&self) -> Option<u64> { self.0.pinned.as_ref().map(|pins| pins.granule) }
+
     pub fn frame(&self, offset: u64) -> Result<&HvSharedFrame> {
-        let granule = FRAME_SIZE;
-        if offset % granule != 0 || offset >= self.len() { return Err(InvalidParameter) }
-        Ok(self.0.pinned.as_ref().ok_or(InvalidResource)?.frame((offset / granule) as usize).0)
+        let pins = self.0.pinned.as_ref().ok_or(InvalidResource)?;
+        if offset % pins.granule != 0 || offset >= self.len() { return Err(InvalidParameter) }
+        Ok(pins.frames.frame((offset / pins.granule) as usize).0)
     }
 
     pub fn len(&self) -> u64 { self.0.size }
@@ -225,11 +243,10 @@ impl SharedBlob {
         if offset % PAGE != 0 || offset.checked_add(PAGE).is_none_or(|end| end > self.len()) {
             return Err(InvalidParameter)
         }
-        if let Some(frames) = &self.0.pinned {
-            let granule = FRAME_SIZE;
-            let words = frames.frame((offset / granule) as usize).1;
-            let first = ((offset % granule) / 4) as usize;
-            return Ok(&words[first..first + PAGE as usize / 4])
+        if let Some(pins) = &self.0.pinned {
+            let words = pins.frames.frame((offset / pins.granule) as usize).1;
+            let first = ((offset % pins.granule) / 4) as usize;
+            return words.get(first..first + PAGE as usize / 4).ok_or(InvalidResource)
         }
         let chunk = offset / CHUNK;
         let slot = self.0.chunks.get(chunk as usize).ok_or(InvalidParameter)?;
@@ -330,15 +347,90 @@ pub struct ShmSlot {
     pub len: u64,
 }
 
+impl ShmSlot {
+    fn base(self, granule: u64) -> Result<u64> {
+        let base = self.gpa.checked_sub(self.offset).ok_or(InvalidParameter)?;
+        if self.len == 0 || self.len % granule != 0 || self.offset % granule != 0
+            || self.offset.checked_add(self.len).is_none_or(|end| end > SHM_SIZE)
+            || base < 2 * SHM_SIZE || base % SHM_SIZE != 0 || self.gpa.checked_add(self.len).is_none()
+        {
+            return Err(InvalidParameter)
+        }
+        Ok(base)
+    }
+
+    /// Validate a complete mapping before any leaf is visible to the guest.
+    pub(crate) fn check(self, blob: &SharedBlob, granule: u64) -> Result<u64> {
+        let base = self.base(granule)?;
+        if self.len != blob.len() || blob.granule().ok_or(InvalidResource)? != granule { return Err(InvalidParameter) }
+        Ok(base)
+    }
+}
+
 /// Install only non-executable RW translations at the returned cacheability,
 /// using [`SharedBlob::page`] for each page. A failed map must roll back any
 /// partial installation. The GPU retains the backing through shootdown.
 /// Unmap must clear every translation. Shootdown must wait for all vCPUs to
 /// discard stale entries before returning, including during reset and teardown.
 pub trait ShmMapper: Send {
+    /// A clone-bound mapper cannot be moved to another VM even before use.
+    fn owner(&self) -> Option<&Arc<dyn VmFrames>> { None }
     fn map(&mut self, slot: ShmSlot, memory: &SharedBlob) -> Result<CacheMode>;
     fn unmap(&mut self, slot: ShmSlot);
     fn shootdown(&mut self);
+}
+
+/// One clone's fixed x86 BAR4. IMPORT verifies each pin and installs one
+/// WB, RW, XN leaf. REVOKE waits for every vCPU's EPT/NPT invalidation.
+pub(crate) struct X86Shm {
+    pub vm: Arc<dyn VmFrames>,
+    pub base: u64,
+}
+
+impl X86Shm {
+    fn revoke(&self, gpa: u64, len: u64) {
+        if let Err(e) = self.vm.revoke(gpa, len) {
+            // A failed shootdown keeps the pins live until VM destruction.
+            self.vm.record_fault(match e { VmmError::Hv(rc) if rc < 0 => rc, _ => -5 });
+        }
+    }
+}
+
+impl ShmMapper for X86Shm {
+    fn owner(&self) -> Option<&Arc<dyn VmFrames>> { Some(&self.vm) }
+
+    fn map(&mut self, slot: ShmSlot, blob: &SharedBlob) -> Result<CacheMode> {
+        if self.vm.faulted() { return Err(ContextLost) }
+        if slot.check(blob, PAGE)? != self.base { return Err(InvalidParameter) }
+        let install = |at| {
+            let pin = blob.frame(at)?;
+            if pin.len != PAGE || pin.token == 0 || pin.ipa != 0 || pin.pa == 0 || pin.pa % PAGE != 0
+                || pin.host_va % PAGE != 0 || pin.host_va != blob.page(at)?.as_ptr() as u64
+            {
+                return Err(InvalidResource)
+            }
+            self.vm.import(slot.gpa + at, pin).map_err(|e| match e {
+                VmmError::Hv(-12) => OutOfMemory,
+                _ => InvalidResource,
+            })
+        };
+        for at in (0..slot.len).step_by(PAGE as usize) {
+            if let Err(error) = install(at) {
+                if at != 0 { self.revoke(slot.gpa, at); }
+                return Err(if self.vm.faulted() { ContextLost } else { error })
+            }
+        }
+        Ok(CacheMode::Cached)
+    }
+
+    fn unmap(&mut self, slot: ShmSlot) {
+        if slot.base(PAGE) != Ok(self.base) {
+            self.vm.record_fault(-22);
+            return
+        }
+        self.revoke(slot.gpa, slot.len);
+    }
+    fn shootdown(&mut self) {} // REVOKE is synchronous.
 }
 
 /// The VMM services every aperture access as MMIO. No translations to invalidate.
@@ -574,6 +666,9 @@ type Completion = (u16, u16, Vec<u8>);
 pub struct VirtioGpu {
     backend: Box<dyn VirtioGpuBackend>,
     mapper: Box<dyn ShmMapper>,
+    // Reset clears guest state but cannot change which VM owns the backend
+    // and its frame provider. A clone must receive an unused endpoint.
+    pristine: bool,
     shm_base: u64,
     // Offset -> resource id. Ranges never overlap.
     mappings: BTreeMap<u64, u32>,
@@ -607,7 +702,7 @@ impl VirtioGpu {
     pub fn with_shared_budget(backend: Box<dyn VirtioGpuBackend>, mapper: Box<dyn ShmMapper>,
         budget: u64, host_bytes: Arc<AtomicU64>) -> Self {
         Self {
-            backend, mapper, budget, host_bytes, shm_base: u64::MAX,
+            backend, mapper, budget, host_bytes, pristine: true, shm_base: u64::MAX,
             mappings: BTreeMap::new(), resources: BTreeMap::new(), contexts: BTreeMap::new(),
             display_mode: DisplayMode::default(), scanout: None, sink: None, flush_seq: 0,
             cursor: 0, cursor_pos: (0, 0), hot_spot: (0, 0),
@@ -616,6 +711,10 @@ impl VirtioGpu {
     }
 
     pub fn has_mappings(&self) -> bool { !self.mappings.is_empty() }
+
+    pub(crate) fn is_pristine(&self) -> bool { self.pristine }
+
+    pub(crate) fn frame_owner(&self) -> Option<&Arc<dyn VmFrames>> { self.mapper.owner() }
 
     pub fn display_mode(&self) -> DisplayMode { self.display_mode }
 
@@ -692,6 +791,7 @@ impl VirtioGpu {
     }
 
     pub fn set_shm_base(&mut self, gpa: u64) {
+        self.pristine = false;
         if !self.has_mappings() { self.shm_base = gpa; }
     }
 
@@ -739,6 +839,7 @@ impl VirtioGpu {
         self.mappings.remove(&slot.offset);
         self.mapper.unmap(slot);
         self.mapper.shootdown();
+        if self.frame_owner().is_some_and(|vm| vm.faulted()) { return Err(ContextLost) }
         Ok(())
     }
 
@@ -822,6 +923,7 @@ impl VirtioGpu {
     /// Descriptor ownership stays with the transport. Every request contributes
     /// exactly one completion to service(), even a command-level protocol error.
     pub fn request(&mut self, mem: &mut GuestMemory, queue: u16, head: u16, features: u64, data: &[u8]) {
+        self.pristine = false;
         let req = Request(data);
         let Ok(header) = Header::decode(req) else {
             self.completed.push((queue, head, Header::default().response(InvalidParameter.code(), 24)));
@@ -1019,8 +1121,9 @@ impl VirtioGpu {
                 put(cap, 8, 1);
                 put(cap, 12, 2);
                 put(cap, 16, 1); // blob_id = 0
-                put(cap, 20, 1); // extension mask valid
-                put(cap, 20 + 12 * 4, 3); // command serialization and Venus
+                for (i, bits) in crate::venus::extension_mask().into_iter().enumerate() {
+                    put(cap, 20 + i * 4, bits);
+                }
                 put(cap, 148, 1); // allow_vk_wait_syncs
                 put(cap, 152, 1); // supports_multiple_timelines
                 return Ok(State::Ready(out))
@@ -1263,6 +1366,8 @@ mod tests {
         let cap = response(&mut gpu, &mut mem, &command(0x0109, 0, &[4, 0]), 0x1103);
         let mut expected = [0; 40];
         expected[..6].copy_from_slice(&[1, 0x0040_1000, 1, 2, 1, 1]);
+        expected[9] = 1 << 4; // VK_KHR_storage_buffer_storage_class
+        expected[12] = 1 << 14; // VK_EXT_memory_budget
         expected[17] = 3;
         expected[37] = 1;
         expected[38] = 1;

@@ -39,7 +39,7 @@ static LINK_EVENTS: AtomicU32 = AtomicU32::new(0);
 static LINK_UP_AT_INIT: AtomicBool = AtomicBool::new(false);
 #[cfg(feature = "selftest")]
 static LINK_UP: AtomicBool = AtomicBool::new(false);
-#[cfg(feature = "selftest")]
+/// The link's speed as the service thread last read it, 0 without a link.
 static LINK_MBPS: AtomicU32 = AtomicU32::new(0);
 #[cfg(feature = "selftest")]
 static RX_BAD: AtomicU64 = AtomicU64::new(0);
@@ -125,10 +125,10 @@ pub fn init() -> Result<[u8; 6], HalError> {
     MAC[0].store(u32::from_le_bytes([mac[0], mac[1], mac[2], mac[3]]), Ordering::Relaxed);
     MAC[1].store(u32::from_le_bytes([mac[4], mac[5], 0, 0]), Ordering::Relaxed);
     IRQ.store(handle, Ordering::Release);
+    LINK_MBPS.store(u32::from(link.mbps), Ordering::Release);
     #[cfg(feature = "selftest")]
     {
         LINK_UP_AT_INIT.store(link.up, Ordering::Release);
-        LINK_MBPS.store(u32::from(link.mbps), Ordering::Release);
         LINK_UP.store(link.up, Ordering::Release);
     }
     nic.enable_moderation();
@@ -142,6 +142,10 @@ pub fn init() -> Result<[u8; 6], HalError> {
 
 pub fn is_up() -> bool {
     UP.load(Ordering::Acquire)
+}
+
+pub fn link_mbps() -> u32 {
+    LINK_MBPS.load(Ordering::Acquire)
 }
 
 impl Driver {
@@ -170,10 +174,10 @@ impl Driver {
         let events = self.nic.take_events();
         if events & INTR_LINK_CHG != 0 {
             self.link = self.nic.link();
+            LINK_MBPS.store(u32::from(self.link.mbps), Ordering::Release);
             #[cfg(feature = "selftest")]
             {
                 LINK_EVENTS.fetch_add(1, Ordering::Relaxed);
-                LINK_MBPS.store(u32::from(self.link.mbps), Ordering::Release);
                 LINK_UP.store(self.link.up, Ordering::Release);
             }
             print_link(self.link);

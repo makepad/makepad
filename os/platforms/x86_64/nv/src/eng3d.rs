@@ -734,7 +734,9 @@ impl<'a> Push3d<'a> {
         let scale_offset = [w * 0.5, -h * 0.5, 1.0, x + w * 0.5, y + h * 0.5, 0.0];
         self.m(nvce97_set_viewport_scale_x(0), &scale_offset.map(f32::to_bits));
         let px = |v: f32| v.clamp(0.0, 65535.0) as u32;
-        self.m(nvce97_set_viewport_clip_horizontal(0), &[pack16(px(x), px(w)), pack16(px(y), px(h)), 0f32.to_bits(), 1f32.to_bits()]);
+        // Hardware clips by an unsigned rectangle, independently of the signed scale.
+        let top = if h < 0. { y + h } else { y };
+        self.m(nvce97_set_viewport_clip_horizontal(0), &[pack16(px(x), px(w)), pack16(px(top), px(h.abs())), 0f32.to_bits(), 1f32.to_bits()]);
         match s.scissor {
             Some([sx, sy, sw, sh]) => {
                 let end = |at: u32, len: u32| at.saturating_add(len).min(0x4000);
@@ -1258,6 +1260,13 @@ mod tests {
                 (0x1A00, 0x0111),             // SET_CT_WRITE(0): R, G, B
             ]
         );
+        // A signed Y extent inverts the transform, retaining the same clip.
+        let mut inverted = PushBuf::new();
+        Push3d::new(&mut inverted).set_raster(&RasterState { viewport: [16., 512., 640., -480.], ..state });
+        let mut expected = methods(&pb);
+        expected[1] = (0x0A04, 240f32.to_bits());
+        assert_eq!(methods(&inverted), expected);
+
         // Everything off: no scissor, no cull, no blend.
         let off = RasterState { scissor: None, cull: Cull::None, depth_test: false, depth_write: false, depth_func: Compare::Always, blend: None, color_mask: 0xF, ..state };
         let mut pb = PushBuf::new();

@@ -10,7 +10,8 @@
 //! Up to 64 commands are in flight at once, from any number of threads. Each goes out under a
 //! slot (`nvme::Tags`) with pinned pages of its own, the only memory the controller transfers
 //! to: caller buffers may be decommitted while a command is in flight. A transfer is split into
-//! commands of up to 256 KiB that run side by side.
+//! commands of up to 256 KiB that run side by side, and a slot goes out again as soon as its
+//! bytes are copied, so the device is not left idle during the copies.
 //!
 //! `NVME` is held to submit and to take completions, never while a thread sleeps or copies. One
 //! of the waiting threads sleeps on the controller's interrupt, the others on their own slot's
@@ -38,7 +39,7 @@ use makepad_os_core::abi::BootInfo;
 use makepad_os_core::drv::{Clock, DmaAlloc, DmaMem, Mmio};
 use makepad_os_core::gpt::{self, GptRefusal, WriteWindow};
 use makepad_os_core::hal::HalError;
-use makepad_os_core::nvme::{self, build_prps, slots_of, Controller, IdentifyNamespace, NsReader, Reaper, Tags};
+use makepad_os_core::nvme::{self, build_prps, slots_of, Controller, IdentifyNamespace, Lanes, NsReader, Reaper, Tags};
 use makepad_os_core::store::{BlockDevice, STORE_BLOCK_SIZE};
 
 /// PCI class 01:08:02: mass storage, non-volatile memory, NVM Express.
@@ -53,6 +54,8 @@ const COMMAND_BYTES: usize = 256 << 10;
 /// Commands one transfer has in flight at most: a quarter of the slots, so that a long one
 /// leaves room for others.
 const BURST: usize = nvme::QUEUE_DEPTH / 4;
+/// What a transfer moves before it gives its slots to others that wait for one.
+const ROUND_BYTES: usize = 4 * BURST * COMMAND_BYTES;
 
 struct Ctrl {
     ctrl: Controller<BarMmio, KDma>,
@@ -205,75 +208,66 @@ enum Transfer<'a> {
     Write(&'a [u8]),
 }
 
-/// One command of a transfer: bytes `at..at + len` of the caller's.
-struct Piece {
-    slot: usize,
-    mem: SlotMem,
-    at: usize,
-    len: usize,
+/// One round of a transfer: the caller's bytes from `from` to `to`, in commands of `step` bytes,
+/// each from the pages of the slot whose lane it is.
+struct Round<'a, 'b> {
+    partition: PartitionBlk,
+    start_block: u64,
+    data: &'a mut Transfer<'b>,
+    from: usize,
+    to: usize,
+    step: usize,
+    lanes: [Option<(usize, SlotMem)>; BURST],
+    on: &'a Waiting,
 }
 
-fn submit(c: &mut Ctrl, window: &WriteWindow, on: &Waiting, start_block: u64, piece: &Piece, read: bool) -> Result<(), HalError> {
-    let slba = window.lba_of_block(start_block + (piece.at / STORE_BLOCK_SIZE) as u64);
-    let nlb = (piece.len >> window.lba_shift()) as u32;
-    let (prp1, prp2) = piece.mem.prps(piece.len)?;
-    if !read {
-        return c.ctrl.submit_write(&on.clock, piece.slot, window, slba, nlb, prp1, prp2);
+impl Round<'_, '_> {
+    fn lane(&self, lane: usize) -> Result<&(usize, SlotMem), HalError> {
+        self.lanes.get(lane).and_then(Option::as_ref).ok_or(HalError::Io)
     }
-    if !window.contains(slba, nlb) { return Err(HalError::InvalidArg); }
-    c.ctrl.submit_read(&on.clock, piece.slot, window.nsid(), slba, nlb, prp1, prp2)
+
+    fn bytes(&self, index: usize) -> core::ops::Range<usize> {
+        let at = self.from + index * self.step;
+        at..self.to.min(at + self.step)
+    }
 }
 
-/// Moves the bytes from `done` on that fit the claimed `slots`, side by side. Returns how many.
-fn burst(partition: PartitionBlk, start_block: u64, data: &mut Transfer<'_>, done: usize, step: usize, slots: u64, on: &Waiting) -> Result<usize, HalError> {
-    let len = match data { Transfer::Read(dst) => dst.len(), Transfer::Write(src) => src.len() };
-    let mut pieces: [Option<Piece>; BURST] = [const { None }; BURST];
-    {
-        let mut guard = NVME.lock();
-        let (_, _, memory) = selected(&mut guard)?;
-        for (piece, slot) in pieces.iter_mut().zip(slots_of(slots)) {
-            *piece = memory[slot].take().map(|mem| Piece { slot, mem, at: 0, len: 0 });
+impl Lanes for Round<'_, '_> {
+    fn send(&mut self, lane: usize, index: usize) -> Result<(), HalError> {
+        let bytes = self.bytes(index);
+        let (slot, mem) = self.lane(lane)?;
+        if let Transfer::Write(src) = &*self.data {
+            mem.data.write(0, &src[bytes.clone()]);
         }
-    }
-    let mut at = done;
-    for piece in pieces.iter_mut().flatten() {
-        let want = (len - at).min(step);
-        piece.mem.grow(want);
-        piece.at = at;
-        piece.len = want.min(piece.mem.data.len());
-        if let Transfer::Write(src) = data {
-            piece.mem.data.write(0, &src[at..at + piece.len]);
-        }
-        at += piece.len;
-    }
-    let mut sent = 0;
-    {
-        let mut guard = NVME.lock();
-        for piece in pieces.iter().flatten() {
-            TAGS.expect(piece.slot);
-            sent |= 1 << piece.slot;
-            let submitted = selected(&mut guard).and_then(|(c, part, _)| {
-                submit(c, partition.window(part)?, on, start_block, piece, matches!(data, Transfer::Read(_)))
-            });
-            if submitted.is_err() {
-                TAGS.answer(piece.slot, false, on);
+        let (prp1, prp2) = mem.prps(bytes.len())?;
+        TAGS.expect(*slot);
+        let submitted = selected(&mut NVME.lock()).and_then(|(c, part, _)| {
+            let window = self.partition.window(part)?;
+            let slba = window.lba_of_block(self.start_block + (bytes.start / STORE_BLOCK_SIZE) as u64);
+            let nlb = (bytes.len() >> window.lba_shift()) as u32;
+            if let Transfer::Write(_) = self.data {
+                return c.ctrl.submit_write(&self.on.clock, *slot, window, slba, nlb, prp1, prp2);
             }
+            if !window.contains(slba, nlb) { return Err(HalError::InvalidArg); }
+            c.ctrl.submit_read(&self.on.clock, *slot, window.nsid(), slba, nlb, prp1, prp2)
+        });
+        if submitted.is_err() {
+            TAGS.answer(*slot, false, self.on);
         }
+        submitted
     }
-    let failed = TAGS.wait(sent, on);
-    if failed == 0 {
-        if let Transfer::Read(dst) = data {
-            for piece in pieces.iter().flatten() {
-                piece.mem.data.read(0, &mut dst[piece.at..piece.at + piece.len]);
-            }
+
+    fn finish(&mut self, lane: usize, index: usize, keep: bool) -> Result<(), HalError> {
+        let bytes = self.bytes(index);
+        let (slot, mem) = self.lanes.get(lane).and_then(Option::as_ref).ok_or(HalError::Io)?;
+        if TAGS.wait(1 << slot, self.on) != 0 {
+            return Err(HalError::Io);
         }
-    }
-    if let Some(state) = NVME.lock().as_mut() {
-        for piece in pieces.into_iter().flatten() {
-            state.slots[piece.slot] = Some(piece.mem);
+        if let (true, Transfer::Read(dst)) = (keep, &mut *self.data) {
+            mem.data.read(0, &mut dst[bytes]);
         }
+        Ok(())
     }
-    if failed == 0 { Ok(at - done) } else { Err(HalError::Io) }
 }
 
 /// The controller sees only pinned pages. Caller buffers are used synchronously, without a
@@ -289,14 +283,44 @@ fn transfer(partition: PartitionBlk, start_block: u64, mut data: Transfer<'_>) -
         partition.window(part)?.block_range(start_block, len)?;
         (Waiting { clock: KClock::new(c.irq) }, c.ctrl.max_transfer_bytes().min(COMMAND_BYTES))
     };
-    let mut done = 0;
-    while done < len {
-        let slots = TAGS.claim((len - done).div_ceil(step).min(BURST), &on);
-        let moved = burst(partition, start_block, &mut data, done, step, slots, &on);
+    let mut from = 0;
+    while from < len {
+        let to = len.min(from + ROUND_BYTES);
+        let slots = TAGS.claim((to - from).div_ceil(step).min(BURST), &on);
+        let result = round(partition, start_block, &mut data, from, to, step, slots, &on);
         TAGS.release(slots, &on);
-        done += moved?;
+        result?;
+        from = to;
     }
     Ok(())
+}
+
+/// Moves the bytes `from..to` through the claimed `slots`.
+fn round(partition: PartitionBlk, start_block: u64, data: &mut Transfer<'_>, from: usize, to: usize, step: usize, slots: u64, on: &Waiting) -> Result<(), HalError> {
+    let mut lanes = [const { None }; BURST];
+    {
+        let mut guard = NVME.lock();
+        let (_, _, memory) = selected(&mut guard)?;
+        // A slot without pages is left out: the lanes in use have no gaps.
+        for (lane, owned) in lanes.iter_mut().zip(slots_of(slots).filter_map(|slot| Some((slot, memory[slot].take()?)))) {
+            *lane = Some(owned);
+        }
+    }
+    // Every command of a round has the same size: what the smallest slot has room for.
+    let want = step.min(to - from);
+    let step = lanes.iter_mut().flatten().fold(want, |step, (_, mem)| {
+        mem.grow(want);
+        step.min(mem.data.len())
+    });
+    let count = lanes.iter().flatten().count();
+    let mut round = Round { partition, start_block, data, from, to, step, lanes, on };
+    let result = nvme::pipeline(&mut round, (to - from).div_ceil(step), count);
+    if let Some(state) = NVME.lock().as_mut() {
+        for (slot, mem) in round.lanes.into_iter().flatten() {
+            state.slots[slot] = Some(mem);
+        }
+    }
+    result
 }
 
 impl BlockDevice for PartitionBlk {

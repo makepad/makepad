@@ -28,6 +28,59 @@ impl KvSnapshot {
         }
         Ok(())
     }
+
+    /// Reads up to EOF. A read of the entire nonempty value also verifies its payload CRC.
+    /// `dev` is any handle on the device of the store the snapshot is pinned in, which has
+    /// `total_blocks`; `scratch` holds one block.
+    pub fn read<D: BlockDevice + ?Sized>(
+        &self, dev: &mut D, total_blocks: u64, scratch: &mut [u8], off: u64, out: &mut [u8],
+    ) -> Result<usize, HalError> {
+        self.validate(total_blocks)?;
+        let len = u64::from(self.byte_len);
+        if off >= len || out.is_empty() { return Ok(0); }
+        let n = out.len().min((len - off) as usize);
+        let mut block = self.start_block + off / B as u64;
+        let skip = (off % B as u64) as usize;
+        let mut pos = 0;
+        if skip != 0 {
+            pos = n.min(B - skip);
+            dev.read_blocks(block, scratch)?;
+            out[..pos].copy_from_slice(&scratch[skip..skip + pos]);
+            block += 1;
+        }
+        let blocks = (n - pos) / B;
+        if blocks != 0 {
+            let end = pos + blocks * B;
+            dev.read_blocks(block, &mut out[pos..end])?;
+            pos = end;
+            block += blocks as u64;
+        }
+        if pos < n {
+            dev.read_blocks(block, scratch)?;
+            out[pos..n].copy_from_slice(&scratch[..n - pos]);
+        }
+        if off == 0 && n == self.byte_len as usize && crc32_ieee(&out[..n]) != self.payload_crc32 {
+            return Err(HalError::Corrupt);
+        }
+        Ok(n)
+    }
+
+    /// Reads physical blocks, including the final block's padding. The mapper zeroes that tail.
+    pub fn read_blocks<D: BlockDevice + ?Sized>(
+        &self, dev: &mut D, total_blocks: u64, first_block_off: u64, out: &mut [u8],
+    ) -> Result<(), HalError> {
+        self.validate(total_blocks)?;
+        let count = (out.len() / B) as u64;
+        if out.len() % B != 0 || first_block_off.checked_add(count).is_none_or(|end| end > u64::from(self.block_count)) {
+            return Err(HalError::InvalidArg);
+        }
+        if out.is_empty() { return Ok(()); }
+        dev.read_blocks(self.start_block + first_block_off, out)?;
+        if first_block_off == 0 && out.len() >= self.byte_len as usize && crc32_ieee(&out[..self.byte_len as usize]) != self.payload_crc32 {
+            return Err(HalError::Corrupt);
+        }
+        Ok(())
+    }
 }
 
 impl<D: BlockDevice> Store<'_, D> {
@@ -41,51 +94,14 @@ impl<D: BlockDevice> Store<'_, D> {
         })
     }
 
-    /// Reads up to EOF. A read of the entire nonempty value also verifies its payload CRC.
+    /// [`KvSnapshot::read`] through the store's own device.
     pub fn read_snapshot(&mut self, s: &KvSnapshot, off: u64, out: &mut [u8]) -> Result<usize, HalError> {
-        s.validate(self.sb.total_blocks)?;
-        let len = u64::from(s.byte_len);
-        if off >= len || out.is_empty() { return Ok(0); }
-        let n = out.len().min((len - off) as usize);
-        let mut block = s.start_block + off / B as u64;
-        let skip = (off % B as u64) as usize;
-        let mut pos = 0;
-        if skip != 0 {
-            pos = n.min(B - skip);
-            self.dev.read_blocks(block, self.scratch)?;
-            out[..pos].copy_from_slice(&self.scratch[skip..skip + pos]);
-            block += 1;
-        }
-        let blocks = (n - pos) / B;
-        if blocks != 0 {
-            let end = pos + blocks * B;
-            self.dev.read_blocks(block, &mut out[pos..end])?;
-            pos = end;
-            block += blocks as u64;
-        }
-        if pos < n {
-            self.dev.read_blocks(block, self.scratch)?;
-            out[pos..n].copy_from_slice(&self.scratch[..n - pos]);
-        }
-        if off == 0 && n == s.byte_len as usize && crc32_ieee(&out[..n]) != s.payload_crc32 {
-            return Err(HalError::Corrupt);
-        }
-        Ok(n)
+        s.read(&mut self.dev, self.sb.total_blocks, self.scratch, off, out)
     }
 
-    /// Reads physical blocks, including the final block's padding. The mapper zeroes that tail.
+    /// [`KvSnapshot::read_blocks`] through the store's own device.
     pub fn read_snapshot_blocks(&mut self, s: &KvSnapshot, first_block_off: u64, out: &mut [u8]) -> Result<(), HalError> {
-        s.validate(self.sb.total_blocks)?;
-        let count = (out.len() / B) as u64;
-        if out.len() % B != 0 || first_block_off.checked_add(count).is_none_or(|end| end > u64::from(s.block_count)) {
-            return Err(HalError::InvalidArg);
-        }
-        if out.is_empty() { return Ok(()); }
-        self.dev.read_blocks(s.start_block + first_block_off, out)?;
-        if first_block_off == 0 && out.len() >= s.byte_len as usize && crc32_ieee(&out[..s.byte_len as usize]) != s.payload_crc32 {
-            return Err(HalError::Corrupt);
-        }
-        Ok(())
+        s.read_blocks(&mut self.dev, self.sb.total_blocks, first_block_off, out)
     }
 }
 

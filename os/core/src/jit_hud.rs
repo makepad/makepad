@@ -107,9 +107,15 @@ impl JitHudInput {
         }
         self.label_len = n;
     }
+    /// Compile work in flight. The settle sweep and rebuild (`settle_active`) reclaim memory
+    /// and compile nothing, so they are not counted.
     pub fn has_bg_work(&self) -> bool {
-        self.ahead_pending != 0 || self.o2_pending != 0 || self.o3_pending != 0 ||
-            self.o3b_active != 0 || self.settle_active
+        self.ahead_pending != 0 || self.o2_pending != 0 || self.o3_pending != 0 || self.o3b_active != 0
+    }
+    /// The O3 baseline sweep is compiling or has scanned slots left. Pool prelink links cached
+    /// O3 bodies and moves `o3b_done` and `o3b_eligible` together, which is not sweep work.
+    pub fn o3b_sweeping(&self) -> bool {
+        self.o3b_active != 0 || self.o3b_done < self.o3b_eligible
     }
     pub fn display_fns(&self) -> u32 {
         self.installed_fns.max(self.compiled_fns.min(u32::MAX as u64) as u32)
@@ -133,6 +139,8 @@ impl Default for HudLiveMetrics {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HudFrame {
     pub mode: HudMode, pub phase: HudPhase, pub opacity_q8: u8, pub spinner_phase: u16,
+    /// The O3 baseline sweep compiled while the HUD was up: its count stays the label.
+    pub o3b_swept: bool,
     pub jit: JitHudInput, pub metrics: HudLiveMetrics,
 }
 impl HudFrame {
@@ -144,18 +152,18 @@ impl HudFrame {
             j
         };
         self.mode == other.mode && self.phase == other.phase && self.opacity_q8 == other.opacity_q8 &&
-            self.spinner_phase == other.spinner_phase && self.metrics == other.metrics &&
-            visual(self.jit) == visual(other.jit)
+            self.spinner_phase == other.spinner_phase && self.o3b_swept == other.o3b_swept &&
+            self.metrics == other.metrics && visual(self.jit) == visual(other.jit)
     }
 }
 
 pub struct HudController {
     mode: HudMode, phase: HudPhase, last_active_ns: u64, bg_since_ns: Option<u64>,
-    prev_counts: [u64; 5],
+    prev_counts: [u64; 5], o3b_swept: bool,
 }
 impl HudController {
     pub const fn new(mode: HudMode) -> Self {
-        Self { mode, phase: HudPhase::Hidden, last_active_ns: 0, bg_since_ns: None, prev_counts: [0; 5] }
+        Self { mode, phase: HudPhase::Hidden, last_active_ns: 0, bg_since_ns: None, prev_counts: [0; 5], o3b_swept: false }
     }
     pub fn set_mode(&mut self, mode: HudMode) {
         if mode != self.mode {
@@ -167,7 +175,10 @@ impl HudController {
     pub const fn phase(&self) -> HudPhase { self.phase }
     pub fn tick(&mut self, now_ns: u64, jit: &JitHudInput, metrics: &HudLiveMetrics) -> HudFrame {
         use HudPhase::*;
-        let counts = [jit.compiled_fns, u64::from(jit.installed_fns), jit.o3_done, jit.o2_done, jit.o3b_done];
+        // o3b_done counts as progress only while the sweep runs (prelink moves it too)
+        let o3b_done = if jit.o3b_sweeping() { jit.o3b_done } else { self.prev_counts[4] };
+        let counts = [jit.compiled_fns, u64::from(jit.installed_fns), jit.o3_done, jit.o2_done, o3b_done];
+        let swept = jit.o3b_active != 0 || o3b_done != self.prev_counts[4];
         let bg = jit.has_bg_work() || counts != self.prev_counts;
         self.prev_counts = counts;
         let stalled = jit.ui_waiting && (jit.ui_stall_ns >= STALL_DEBOUNCE_NS ||
@@ -197,8 +208,9 @@ impl HudController {
             (FadingOut, ((255 * rem) / FADE_OUT_NS).clamp(1, 255) as u8)
         };
         self.phase = phase;
+        self.o3b_swept = phase != Hidden && (self.o3b_swept || swept);
         let spinner_phase = if matches!(phase, Stalled | ActiveBg) { (now_ns / STALL_REFRESH_NS) as u16 } else { 0 };
-        HudFrame { mode: self.mode, phase, opacity_q8, spinner_phase, jit: *jit, metrics: *metrics }
+        HudFrame { mode: self.mode, phase, opacity_q8, spinner_phase, o3b_swept: self.o3b_swept, jit: *jit, metrics: *metrics }
     }
     pub const fn idle_poll_ms(&self, has_probe: bool) -> Option<u64> {
         match self.phase {
@@ -287,9 +299,7 @@ pub fn format_hud_label(frame: &HudFrame, out: &mut [u8; HUD_LABEL_CAP]) -> (usi
     } else if frame.mode == HudMode::AutoHide {
         if hydrating_bg {
             let _ = line.write_str(label);
-        } else if j.settle_active {
-            let _ = line.write_str("Optimizing cache...");
-        } else if (j.o3b_active != 0 || (j.o3_pending == 0 && j.o3b_done > 0)) && j.o3b_eligible > 0 {
+        } else if (j.o3b_active != 0 || (j.o3_pending == 0 && frame.o3b_swept)) && j.o3b_eligible > 0 {
             let _ = write!(
                 line,
                 "Optimizing: {}/{} O3",
@@ -298,6 +308,8 @@ pub fn format_hud_label(frame: &HudFrame, out: &mut [u8; HUD_LABEL_CAP]) -> (usi
             );
         } else if j.o3_pending != 0 || j.o3_done != 0 || j.o3b_active != 0 {
             let _ = write!(line, "Optimizing: {} O3", Count(j.o3_done));
+        } else if j.settle_active {
+            let _ = line.write_str("Optimizing cache...");
         } else {
             let _ = write!(line, "Compiling: {} fns", Count(j.display_fns() as u64));
         }
@@ -691,5 +703,50 @@ mod tests {
         c.set_mode(HudMode::AlwaysLive);
         let f_live = c.tick(BG_DEBOUNCE_NS + 400_000_000, &bg2, &metrics);
         check(&f_live, b"89 FPS A72 ACQ 62 | O3B 13529/16413");
+    }
+    #[test]
+    fn jit_hud_autohide_stays_hidden_through_pool_prelink_and_settle() {
+        use HudPhase::*;
+        let m = HudLiveMetrics::default();
+        let check = |frame: &HudFrame, expected: &[u8]| {
+            let mut buf = [0; HUD_LABEL_CAP];
+            let (len, _) = format_hud_label(frame, &mut buf);
+            assert_eq!(&buf[..len], expected);
+        };
+        let linked = |n: u64| JitHudInput { o3b_done: n, o3b_eligible: n, ..Default::default() };
+        let mut c = HudController::new(HudMode::AutoHide);
+        // Pool prelink links cached O3 bodies: done and eligible climb together, nothing compiles.
+        for (i, n) in [24_221, 24_223, 60_000, 120_000, 174_071].into_iter().enumerate() {
+            let f = c.tick(i as u64 * BG_DEBOUNCE_NS, &linked(n), &m);
+            assert_eq!((f.phase, f.opacity_q8), (Hidden, 0), "prelink at {n}");
+        }
+        // The settle sweep and rebuild reclaim memory: no banner either.
+        let settle = JitHudInput { settle_active: true, ..linked(174_071) };
+        for i in 5..12 {
+            assert_eq!(c.tick(i * BG_DEBOUNCE_NS, &settle, &m).phase, Hidden);
+        }
+        // A UI stall during prelink shows; the hold after it claims no O3 work.
+        let stall = JitHudInput { ui_waiting: true, ui_stall_ns: STALL_DEBOUNCE_NS, ..linked(174_071) };
+        assert_eq!(c.tick(2_000_000_000, &stall, &m).phase, Stalled);
+        let hold = c.tick(2_100_000_000, &linked(180_000), &m);
+        assert_eq!(hold.phase, Holding);
+        check(&hold, b"Compiling: 0 fns");
+        check(&c.tick(2_200_000_000, &JitHudInput { settle_active: true, ..linked(181_000) }, &m), b"Optimizing cache...");
+        assert_eq!(c.tick(3_000_000_000, &linked(182_000), &m).phase, Hidden);
+
+        // A real sweep (slots scanned past the prelinked count, a compile running) shows, and its
+        // final count stays the label while the HUD holds.
+        let sweep = JitHudInput { o3b_active: 1, o3b_eligible: 182_002, ..linked(182_000) };
+        assert_eq!(c.tick(4_000_000_000, &sweep, &m).phase, Hidden);
+        let f = c.tick(4_000_000_000 + BG_DEBOUNCE_NS, &sweep, &m);
+        assert_eq!(f.phase, ActiveBg);
+        check(&f, b"Optimizing: 182,000/182,002 O3");
+        let f = c.tick(4_200_000_000, &linked(182_002), &m);
+        assert_eq!(f.phase, Holding);
+        check(&f, b"Optimizing: 182,002/182,002 O3");
+        assert_eq!(c.tick(5_300_000_000, &linked(182_002), &m).phase, Hidden);
+        // Once hidden, the next stall's hold is not that sweep's any more.
+        assert_eq!(c.tick(6_000_000_000, &JitHudInput { ui_waiting: true, ui_stall_ns: STALL_DEBOUNCE_NS, ..linked(182_002) }, &m).phase, Stalled);
+        check(&c.tick(6_100_000_000, &linked(190_000), &m), b"Compiling: 0 fns");
     }
 }

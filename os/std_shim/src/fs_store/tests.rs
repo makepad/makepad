@@ -868,6 +868,38 @@ fn home_tree_recovery_discards_only_the_uncommitted_side() {
     }
 }
 
+/// What Strict commits of the browser's paged store (`FsCaps::makepad_store`) rely on: a file's
+/// `fsync` and every name change below `/home` commit before they return, so a power cut right
+/// after them keeps them all, and a folder's own `fsync` has nothing left to write.
+#[test]
+fn home_name_changes_are_durable_without_a_folder_barrier() {
+    let _serial = test_env::TEST_SERIAL.lock().unwrap();
+    test_env::install_fresh_store(128);
+    let (dir, sub) = (home("Documents/db"), home("Documents/db/x"));
+    let (staged, blob, stale) = (home("Documents/db/t.1"), home("Documents/db/b_1"), home("Documents/db/w.1"));
+    unsafe {
+        assert_eq!(mkdir(dir.as_ptr(), 0o700), 0);
+        let fd = open(stale.as_ptr(), O_CREAT | O_RDWR, 0o600);
+        assert_eq!(write(fd, b"old".as_ptr().cast(), 3), 3);
+        assert_eq!(close(fd), 0);
+        // Left open across the cut, as the store keeps its files: nothing is written back later.
+        let fd = open(staged.as_ptr(), O_CREAT | O_RDWR, 0o600);
+        assert_eq!(write(fd, b"payload".as_ptr().cast(), 7), 7);
+        assert_eq!(fsync(fd), 0);
+        assert_eq!(rename(staged.as_ptr(), blob.as_ptr()), 0);
+        assert_eq!(unlink(stale.as_ptr()), 0);
+        assert_eq!(mkdir(sub.as_ptr(), 0o700), 0);
+    }
+    test_env::remount();
+    assert_eq!(read_all_via_c_api(blob.to_str().unwrap()).unwrap(), b"payload");
+    let mut names = list_dir_via_c_api(dir.to_str().unwrap());
+    names.sort();
+    assert_eq!(names, [("b_1".to_string(), DT_REG), ("x".to_string(), DT_DIR)]);
+    let fd = unsafe { open(dir.as_ptr(), 0, 0) };
+    assert!(fd >= 0);
+    assert_eq!((fsync(fd), close(fd)), (0, 0));
+}
+
 #[test]
 fn home_attributes_links_and_legacy_records_survive_mount() {
     let _serial = test_env::TEST_SERIAL.lock().unwrap();
@@ -1310,10 +1342,23 @@ fn fs_store_optional_commercial_git_mount() {
     assert_eq!(read_all_via_c_api(file), Err(ENOENT));
     assert!(list_dir_via_c_api("/src/apps/commercial/dso/src").is_empty());
 
+    let (apps, tree, objects) = make_git_commit(&[("msh/src/lib.rs", b"shell")], None, "apps");
+    let pack = build_pack_and_index(&objects, PackBuildOptions::default()).unwrap();
+    install_pack_extent(STORE_EXTENT_ID_GIT_PACK_APPS, apps, tree, GIT_EXTENT_FLAG_SPARSE_TREE, &pack.pack, &pack.idx);
+    reload_git_mount().unwrap();
+    assert_eq!(base_git("apps").unwrap().head_commit, *apps.as_bytes());
+    assert_eq!(base_git("commercial").unwrap().head_commit, *head.as_bytes());
+    assert_eq!(read_all_via_c_api("/src/apps/apps/msh/src/lib.rs").unwrap(), b"shell");
+    assert_eq!(list_dir_via_c_api("/src/apps/apps"), [("msh".into(), DT_DIR)]);
+    assert_eq!(list_dir_via_c_api("/src/apps"), [("apps".into(), DT_DIR), ("commercial".into(), DT_DIR), ("wm".into(), DT_DIR)]);
+    assert!(lookup(b"/src/apps/apps2/msh/src/lib.rs").is_none());
+    test_env::with_store(|store| store.free_extent(STORE_EXTENT_ID_GIT_PACK_APPS).unwrap());
+
     // A damaged commercial header must clear the old mount and leave the base readable.
     test_env::tamper_disk_byte(lba as usize * STORE_BLOCK_SIZE);
     reload_git_mount().unwrap();
     assert_eq!(git_commercial_head_oid(), None);
+    assert!(base_git("apps").is_none());
     assert_eq!(read_all_via_c_api("/src/apps/wm/Cargo.toml").unwrap(), b"wm");
 
     test_env::with_store(|store| store.free_extent(STORE_EXTENT_ID_GIT_PACK_COMMERCIAL).unwrap());
@@ -1618,6 +1663,11 @@ fn fs_store_readonly_cache_open_no_ram_leak() {
     let c_bid = CString::new("/proc/sys/kernel/random/boot_id").unwrap();
     assert_eq!(unsafe { open(c_bid.as_ptr(), O_RDWR, 0) }, -1, "boot_id must be read-only");
     assert_eq!(test_env::last_errno(), EROFS);
+    // The machine's memory, for the budgets that apps size by it.
+    let meminfo = String::from_utf8(read_all_via_c_api("/proc/meminfo").expect("read meminfo")).unwrap();
+    let kib = |key: &str| meminfo.lines().find_map(|l| l.strip_prefix(key)?.trim().strip_suffix(" kB")?.parse::<u64>().ok());
+    assert_eq!(kib("MemTotal:"), Some(pal().total_ram_bytes / 1024));
+    assert!(kib("MemAvailable:").is_some_and(|free| free > 0 && free <= pal().total_ram_bytes / 1024));
 
     // Persist 20 MiB across 20 x 1 MiB `/cache/relax/crate_NN.rcs` store keys directly.
     let chunk_len = 1024 * 1024;

@@ -370,25 +370,32 @@ impl MockState {
                         let clear_word = ram.read_u32_pa(rt_pa + 0x30).unwrap_or(0);
                         (w, h, rt_fmt, fb_va, stride, clear_word)
                     };
-                    // Simulate clear writeback on the first & last pixel of the linear framebuffer
-                    // (translating each touched page through LPAE!).
+                    // The clear word already has the target's byte order. Walk
+                    // each page a row touches, leaving stride padding intact.
                     if rt_fmt & (1 << 31) != 0 && fb_va != 0 {
-                        let bgra = clear_word;
+                        let pattern = [clear_word.to_le_bytes(); PAGE_SIZE / 4 + 1];
+                        let width = w as usize * 4;
                         for y in 0..h {
-                            let row_va = fb_va + (y as u64) * (stride as u64);
-                            for x in (0..w).step_by((w as usize - 1).max(1)).chain(core::iter::once(w - 1)) {
-                                let px_va = row_va + (x as u64) * 4;
-                                let px_pa = match self.walk_lpae(as_nr, px_va, true) {
+                            let mut at = 0;
+                            while at < width {
+                                let Some(va) = fb_va.checked_add(u64::from(y) * u64::from(stride) + at as u64) else {
+                                    self.fail_slot(slot, as_nr, JsStatus::RAW_ADDR_RANGE_FAULT, fb_va, Some(job_pa));
+                                    return;
+                                };
+                                let pa = match self.walk_lpae(as_nr, va, true) {
                                     Ok(pa) => pa,
                                     Err(code) => {
-                                        self.fail_slot(slot, as_nr, code, px_va, Some(job_pa));
+                                        self.fail_slot(slot, as_nr, code, va, Some(job_pa));
                                         return;
                                     }
                                 };
-                                self.ram.lock().unwrap().write_u32_pa(px_pa, bgra);
-                                if w == 1 {
-                                    break;
+                                let n = (width - at).min(PAGE_SIZE - (va & !PAGE_MASK) as usize);
+                                let lane = at % 4;
+                                if !self.ram.lock().unwrap().write_pa(pa, &pattern.as_flattened()[lane..lane + n]) {
+                                    self.fail_slot(slot, as_nr, JsStatus::RAW_JOB_WRITE_FAULT, va, Some(job_pa));
+                                    return;
                                 }
+                                at += n;
                             }
                         }
                     }
@@ -947,6 +954,24 @@ mod tests {
         // First and last pixel in simulated linear framebuffer hold BGRA(255, 128, 0, 255).
         assert_eq!(dev.alloc.read_u32(&fb, 0), 0xFF00_80FF);
         assert_eq!(dev.alloc.read_u32(&fb, ((h - 1) * stride + (w - 1) * 4) as usize), 0xFF00_80FF);
+    }
+
+    #[test]
+    fn clear_crosses_pages_without_writing_row_padding() {
+        let (hw, alloc) = MockMaliHw::new(8 * 1024 * 1024);
+        let clock = FakeClock::default();
+        let mut dev = MaliDevice::init(hw, &clock, alloc).unwrap();
+        let (width, stride) = (PAGE_SIZE + 4, PAGE_SIZE + 16);
+        let mut bytes = vec![0xa5; stride * 3];
+        let fb = dev.alloc.alloc_gpu(bytes.len(), PAGE_SIZE).unwrap();
+        dev.alloc.write_buf(&fb, 0, &bytes);
+        dev.submit_clear(&clock, fb.pa, (width / 4) as u32, 3, stride as u32,
+            ColorTargetFormat::Rgba8888Linear, [0.25, 0.5, 1.0, 1.0]).unwrap();
+        dev.alloc.read_buf(&fb, 0, &mut bytes);
+        for row in bytes.chunks_exact(stride) {
+            assert!(row[..width].chunks_exact(4).all(|p| p == [64, 128, 255, 255]));
+            assert!(row[width..].iter().all(|&b| b == 0xa5));
+        }
     }
 
     #[test]

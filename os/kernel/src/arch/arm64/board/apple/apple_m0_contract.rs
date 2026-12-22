@@ -6,6 +6,7 @@ use makepad_os_apple_core::apple_boot_args::{AppleBootArgs, BOOT_ARGS_MIN_LEN};
 use makepad_os_apple_core::apple_dart::{self as dart, DMA_IOVA_BASE, T8132_USB_VM_BASE};
 use makepad_os_apple_core::apple_dwc3::depcmd_regs;
 use makepad_os_apple_core::apple_silicon::{AicGen, AicLayout, AicNode, PAGE_SIZE_16K};
+use makepad_os_core::abi::ota::APPLE_STAGE2_VHE;
 use makepad_os_core::dtb::{DtbMemRegion, DtbView};
 use makepad_os_core::safe_hw::{poll_bounded, PollError};
 use core::sync::atomic::{AtomicUsize, Ordering};
@@ -16,8 +17,43 @@ pub const TRB_OFF: usize = 4096;
 pub const TRB_STRIDE: usize = 512;
 pub const BUF_OFF: [usize; EP_COUNT] = [8192, 12288, 16384, 32768, 0, 0];
 pub const CAPACITY: [usize; EP_COUNT] = [4096, 4096, 16384, 32768, 0, 0];
+pub const PING_CAP_HOTLOAD_OK: u32 = 1 << 3;
 pub const PING_CAP_REPORTED: u32 = 1 << 4;
 pub const PING_CAP_AP_WDT_OK: u32 = 1 << 5;
+
+#[derive(Clone, Copy)]
+pub struct HostMode {
+    pub el: u8,
+    pub mmu: bool,
+    pub vhe: bool,
+}
+
+impl HostMode {
+    /// Only EL2 may inspect HCR. SCTLR_EL1 selects the host SCTLR under VHE.
+    pub fn sample(current_el: u64, sctlr: u64, read_hcr: impl FnOnce() -> u64) -> Self {
+        const E2H_TGE: u64 = (1 << 34) | (1 << 27);
+        let el = ((current_el >> 2) & 3) as u8;
+        let vhe = el == 2 && read_hcr() & E2H_TGE == E2H_TGE;
+        Self { el, mmu: sctlr & 1 != 0, vhe }
+    }
+
+    /// Both kexec and the secondary launch require the running kernel's
+    /// translation regime, including VHE for the EL2 register aliases.
+    pub fn kernel_el(self) -> Option<u64> {
+        (self.mmu && (self.el == 1 || self.vhe)).then_some(u64::from(self.el))
+    }
+
+    pub fn ping(self, chip: u16, kexec: bool, watchdog: bool) -> u32 {
+        let mut detail = u32::from(chip) << 16 | PING_CAP_REPORTED | u32::from(self.el);
+        if watchdog { detail |= PING_CAP_AP_WDT_OK; }
+        if self.mmu {
+            detail |= 1 << 2;
+            if self.vhe { detail |= APPLE_STAGE2_VHE; }
+        }
+        if kexec && self.kernel_el().is_some() { detail |= PING_CAP_HOTLOAD_OK; }
+        detail
+    }
+}
 
 /// One-shot masks require disjoint, complete lists of owned device lines.
 pub fn valid_media_irqs(layout: AicLayout, scaler: &[u32], ave: &[u32]) -> bool {
@@ -290,6 +326,27 @@ mod tests {
     use makepad_os_apple_core::apple_adt::synthesize_apple_fdt;
     use makepad_os_apple_core::apple_dart::{DartTables, DMA_SLAB_BYTES};
 
+    #[test]
+    fn stage2_pings_preserve_el1_and_require_both_vhe_bits_at_el2() {
+        let el1 = HostMode::sample(1 << 2, 1, || panic!("EL1 cannot read HCR_EL2"));
+        assert_eq!(el1.kernel_el(), Some(1));
+        assert_eq!(el1.ping(0x8132, true, true), 0x8132_003d);
+        let e2h = 1u64 << 34;
+        let tge = 1u64 << 27;
+        for hcr in [0, e2h, tge] {
+            let mode = HostMode::sample(2 << 2, 1, || hcr);
+            assert!(!mode.vhe);
+            assert_eq!(mode.kernel_el(), None);
+            assert_eq!(mode.ping(0x8132, true, true), 0x8132_0036);
+        }
+        let vhe = HostMode::sample(2 << 2, 1, || e2h | tge | (1 << 31));
+        assert_eq!(vhe.kernel_el(), Some(2));
+        assert_eq!(vhe.ping(0x8132, true, true), 0x8132_013e);
+        assert_eq!(vhe.ping(0x8132, false, false), 0x8132_0116);
+        let off = HostMode::sample(2 << 2, 0, || e2h | tge);
+        assert_eq!(off.kernel_el(), None);
+        assert_eq!(off.ping(0x8132, true, true), 0x8132_0032);
+    }
     #[test]
     fn media_irq_masks_are_exclusive_and_in_range() {
         let layout = AicLayout::from_info(AicGen::V3, 128, 128).unwrap();

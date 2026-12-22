@@ -1,5 +1,6 @@
-//! SM120 compute and graphics, one domain per worker. GB202 domains share a physical
-//! address space and channels. Use only with trusted kernels on that backend.
+//! SM120 compute and graphics. The native NvGpuContext uses trusted desktop
+//! domains on GB202. Guest workers must open a separate NvGuestContext
+//! through NvDevice::guest_factory and use the ISA backend paired with it.
 
 use crate::eng3d::{self, Push3d, RasterState, Stage, StageCode, VertexStream};
 use crate::mmu::VramAllocator;
@@ -21,6 +22,9 @@ use makepad_shader::shader_ir_draw::SassDrawInfo;
 use std::collections::BTreeMap;
 use std::sync::atomic::{fence, Ordering};
 use std::sync::{Arc, Mutex, TryLockError};
+
+mod guest;
+pub use guest::{NvGuestContext, NvGuestFactory};
 
 pub struct NvIsaBackend;
 
@@ -110,6 +114,49 @@ struct DrawProgram {
     texture_count: u32,
 }
 
+impl DrawProgram {
+    fn decode(d: &NativeDraw, max_draw_bytes: u32) -> Result<Self, GpuError> {
+        let DrawMeta::Nv3d { vertex_offset, fragment_offset, vertex_registers, fragment_registers,
+            geometry_words, instance_words, cbuf0_bytes, texture_count } = d.meta else { return Err(GpuError::Unsupported) };
+        if (vertex_offset | fragment_offset) % 256 != 0 || cbuf0_bytes % 4 != 0 {
+            return Err(GpuError::InvalidAlignment)
+        }
+        if vertex_offset != 0 || fragment_offset as usize > d.code.len()
+            || cbuf0_bytes > max_draw_bytes || texture_count > cbuf0_bytes / 4 {
+            return Err(GpuError::OutOfBounds)
+        }
+        let (vs, fs) = d.code.split_at(fragment_offset as usize);
+        let vs = stage_header(vs, gfx::Stage::Vertex, vertex_registers)?;
+        let fs = stage_header(fs, gfx::Stage::Fragment, fragment_registers)?;
+        if (1..SPH_TARGETS).any(|i| fs.target_mask(i) != 0) { return Err(GpuError::Unsupported) }
+        let words = [geometry_words, instance_words];
+        if geometry_words.div_ceil(4) + instance_words.div_ceil(4) > eng3d::NVCE97_VERTEX_ATTRIBUTES {
+            return Err(GpuError::Unsupported)
+        }
+        // The shader bridge groups consecutive 32-bit lanes into attributes of
+        // at most four words, starting the instance record on a fresh attribute.
+        let mut attrs = Vec::new();
+        for (stream, n) in words.into_iter().filter(|&n| n != 0).enumerate() {
+            for start in (0..n).step_by(4) {
+                attrs.push(eng3d::VertexAttr {
+                    stream: stream as u8, offset: (start * 4) as u16, lanes: (n - start).min(4) as u8,
+                });
+            }
+        }
+        let size = (d.code.len() as u64).max(PAGE).checked_next_power_of_two().ok_or(GpuError::OutOfBounds)?;
+        Ok(Self {
+            vertex: StageCode { addr: GpuPtr(0), reg_count: vertex_registers.into() },
+            fragment: StageCode { addr: GpuPtr(u64::from(fragment_offset)), reg_count: fragment_registers.into() },
+            allocation: size, attrs, words, reads_instance_id: vs.vertex_input(isa::ATTR_INSTANCE_ID), cbuf0_bytes, texture_count,
+        })
+    }
+
+    fn relocate(&mut self, addr: GpuPtr) {
+        self.vertex.addr = addr;
+        self.fragment.addr.0 += addr.0;
+    }
+}
+
 fn stage_header(image: &[u8], stage: gfx::Stage, registers: u8) -> Result<Sph, GpuError> {
     if registers == 0 || image.len() < SPH_BYTES + 16 || image.len() % 16 != 0 {
         return Err(GpuError::OutOfBounds)
@@ -124,7 +171,7 @@ fn stage_header(image: &[u8], stage: gfx::Stage, registers: u8) -> Result<Sph, G
 // slots as the batch's bank words, so the existing bank wrap fence protects both pools.
 const TEXTURE_SLOTS: usize = DOMAIN_CBUF0_RING_BYTES / 4;
 const _: () = assert!(TEXTURE_SLOTS <= tic::TIC_MAX_ENTRIES as usize && TEXTURE_SLOTS <= tic::TSC_MAX_ENTRIES as usize);
-const TSC_OFFSET: usize = TEXTURE_SLOTS * TIC_BYTES;
+pub(crate) const TSC_OFFSET: usize = TEXTURE_SLOTS * TIC_BYTES;
 pub const DOMAIN_TEXTURE_POOL_BYTES: usize = TSC_OFFSET + TEXTURE_SLOTS * TSC_BYTES;
 
 struct TexturePool<'a, T: NvTransport> {
@@ -247,6 +294,10 @@ struct DomainBatch {
 
 impl DomainBatch {
     fn encode(rings: DomainRings, cmds: &[DomainCmd<'_>]) -> Result<Self, NvError> {
+        Self::encode_at(rings, cmds, false)
+    }
+
+    fn encode_at(rings: DomainRings, cmds: &[DomainCmd<'_>], isolated: bool) -> Result<Self, NvError> {
         let too_large = NvError::InvalidArg("a submission larger than its domain rings");
         let (mut qbytes, mut cbytes) = (0, 0);
         let mut push = Ring::Push;
@@ -268,7 +319,7 @@ impl DomainBatch {
             }
             if qbytes > DOMAIN_QMD_RING_BYTES || cbytes > DOMAIN_CBUF0_RING_BYTES { return Err(too_large) }
         }
-        if rings.physical && push == Ring::Push3d {
+        if rings.physical && !isolated && push == Ring::Push3d {
             return Err(NvError::InvalidArg("GB202 render passes require the 3D submission path"));
         }
         let capacity = if push == Ring::Push3d { DOMAIN_3D_PUSHBUF_BYTES } else { DOMAIN_PUSHBUF_BYTES };
@@ -443,7 +494,7 @@ impl<'a, T: NvTransport> DomainPages<'a, T> {
     }
 }
 
-fn gpu_error(err: NvError) -> GpuError {
+pub(crate) fn gpu_error(err: NvError) -> GpuError {
     match err {
         NvError::DmaOutOfMemory | NvError::VramOutOfMemory => GpuError::OutOfMemory,
         NvError::SassCompile(msg) => GpuError::ShaderError(msg),
@@ -502,6 +553,123 @@ pub struct NvGpuContext<'a, T: NvTransport> {
 // device state (including the other DMA owners) is accessed under its mutex.
 unsafe impl<T: NvTransport> Send for NvGpuContext<'_, T> {}
 
+// SAFETY: this factory holds only a weak reference to the shared device.
+// The GSP transport, channel and FB allocator, teardown and quarantined
+// owners are each serialized. No raw DMA access is exposed to its callers.
+unsafe impl<T: NvTransport> Send for NvGuestFactory<'_, T> {}
+// SAFETY: concurrent opens receive separate transport allocations and RM
+// handles. Shared immutable boot metadata contains no CPU buffer pointers.
+unsafe impl<T: NvTransport> Sync for NvGuestFactory<'_, T> {}
+// SAFETY: the single guest worker owns the queue's coherent DMA. Guest
+// imports use Send accessors, and shared device access is as above.
+unsafe impl<T: NvTransport> Send for NvGuestContext<'_, T> {}
+
+trait Bindings {
+    fn base_va(&self, mem: MemId, off: u64, len: u64) -> Result<u64, GpuError>;
+    fn programs(&self) -> &[DrawProgram];
+    fn texture_table(&self) -> Option<(GpuPtr, bool)>;
+
+    fn color_target(&self, target: Target) -> Result<Surface3d, GpuError> {
+        let format = match target.format {
+            ImageFormat::Rgba8 => SurfaceFormat::Rgba8,
+            ImageFormat::Bgra8 => SurfaceFormat::Bgra8,
+            ImageFormat::D32F => return Err(GpuError::Unsupported),
+        };
+        let allocation = self.base_va(target.mem, target.offset, target.byte_len()?)?;
+        let ptr = GpuPtr(allocation + target.offset);
+        if ptr.0 % u64::from(PITCH_TARGET_ALIGN) != 0 || target.row_pitch % PITCH_TARGET_ALIGN != 0 {
+            return Err(GpuError::InvalidAlignment)
+        }
+        let mut color = Surface3d::color(ptr, target.width, target.height, format).map_err(gpu_error)?;
+        color.pitch = target.row_pitch;
+        Ok(color)
+    }
+
+    fn copy_rows(&self, image: Target, rect: [u32; 4], buf: MemId, off: u64, pitch: u32, to_image: bool)
+        -> Result<DomainCmd<'static>, GpuError> {
+        let region = image.copy_region(rect, pitch)?;
+        region.check_buffer(buf, off)?;
+        let iv = self.base_va(image.mem, image.offset, image.byte_len()?)?;
+        let bv = self.base_va(buf, off, region.buffer_bytes)?;
+        let surface = (GpuPtr(iv + region.image_offset), image.row_pitch);
+        let buffer = (GpuPtr(bv + off), pitch);
+        let ((src, src_pitch), (dst, dst_pitch)) = if to_image { (buffer, surface) } else { (surface, buffer) };
+        Ok(DomainCmd::Copy2d { src, src_pitch, dst, dst_pitch, width_bytes: region.width_bytes, height: rect[3] })
+    }
+
+    fn resolve_draw<'b>(&'b self, draw: &Cmd<'b>, writes: &mut TextureWrites, rebase: bool) -> Result<DomainDraw<'b>, GpuError> {
+        let Cmd::Draw { prog, vertex, index, state, params, textures, count, instances, first, base_vertex, first_instance } = *draw
+            else { return Err(GpuError::Unsupported) };
+        let program = self.programs().get(prog.0.wrapping_sub(1) as usize).ok_or(GpuError::InvalidHandle)?;
+        let [x, y, w, h, near, far] = state.viewport;
+        if (base_vertex != 0 && (!rebase || index.is_none())) || !state.front_ccw || state.depth_test || state.depth_write
+            || near != 0. || far != 1. || (first_instance != 0 && program.reads_instance_id) {
+            return Err(GpuError::Unsupported)
+        }
+        let top = if h < 0. { y + h } else { y };
+        if [x, top, w, h.abs()].iter().any(|v| !(0.0..=65535.0).contains(v)) || w == 0. || h == 0.
+            || params.len() != program.cbuf0_bytes as usize || textures.len() != program.texture_count as usize
+            || first.checked_add(count.saturating_sub(1)).is_none()
+            || first_instance.checked_add(instances.saturating_sub(1)).is_none() {
+            return Err(GpuError::OutOfBounds)
+        }
+        let raster = RasterState {
+            viewport: [x, y, w, h], scissor: Some(state.scissor),
+            cull: match state.cull {
+                Cull::None => eng3d::Cull::None,
+                Cull::Front => eng3d::Cull::Front,
+                Cull::Back => eng3d::Cull::Back,
+            },
+            depth_test: false, depth_write: false, depth_func: eng3d::Compare::Less,
+            blend: state.blend.then_some(eng3d::Blend::PREMUL_OVER), color_mask: 0xf,
+        };
+        let index = if let Some(binding) = index {
+            let size = binding.ty.byte_len();
+            if binding.offset % size != 0 { return Err(GpuError::InvalidAlignment) }
+            let len = (u64::from(first) + u64::from(count)) * size;
+            let va = self.base_va(binding.mem, binding.offset, len)?;
+            Some((GpuPtr(va + binding.offset), len, binding.ty == IndexType::U32))
+        } else { None };
+        let mut streams = [VertexStream { ptr: GpuPtr(0), len: 0, stride: 0, per_instance: false }; 2];
+        let mut n = 0;
+        for (i, words) in program.words.into_iter().enumerate() {
+            if words == 0 { continue }
+            let bind = vertex.get(n).ok_or(GpuError::InvalidHandle)?;
+            if bind.stride > eng3d::NVCE97_VERTEX_STREAM_MAX_STRIDE { return Err(GpuError::Unsupported) }
+            // Indexed fetches use the exact stream limit, never the whole allocation.
+            let (start, records) = if i == 1 { (first_instance, instances) }
+                else if index.is_some() { (0, 1) } else { (first, count) };
+            bind.check_range(start, records, words * 4)?;
+            let ptr = GpuPtr(self.base_va(bind.mem, bind.offset, bind.len)? + bind.offset);
+            streams[n] = VertexStream { ptr, len: bind.len, stride: bind.stride, per_instance: i == 1 };
+            n += 1;
+        }
+        if vertex.len() != n { return Err(GpuError::InvalidHandle) }
+        let first_texture = writes.len();
+        let mut bind_pool = None;
+        if !textures.is_empty() && count != 0 && instances != 0 {
+            let (va, bound) = self.texture_table().ok_or(GpuError::InvalidHandle)?;
+            if first_texture == 0 && !bound { bind_pool = Some(va); }
+            for tex in textures {
+                let va = self.base_va(tex.mem, tex.offset, tex.target().byte_len()?)?;
+                writes.push(tex, GpuPtr(va + tex.offset))?;
+            }
+        }
+        Ok(DomainDraw { program, params, textures, first_texture, bind_pool, raster, streams,
+            index, first, count, first_instance, instances })
+    }
+}
+
+impl<T: NvTransport> Bindings for NvGpuContext<'_, T> {
+    fn base_va(&self, mem: MemId, off: u64, len: u64) -> Result<u64, GpuError> {
+        Ok(self.range(mem, off, len)?.va)
+    }
+    fn programs(&self) -> &[DrawProgram] { &self.programs }
+    fn texture_table(&self) -> Option<(GpuPtr, bool)> {
+        self.texture_pool.as_ref().map(|pool| (pool.va, pool.bound))
+    }
+}
+
 impl<'a, T: NvTransport> NvGpuContext<'a, T> {
     /// Reserve whole pages up to the requested budget. Live device blocks,
     /// resident code and retained host pages consume that budget. Teardown
@@ -520,7 +688,7 @@ impl<'a, T: NvTransport> NvGpuContext<'a, T> {
         let (id, _) = device.lock().unwrap().issue_domain_channel().map_err(gpu_error)?;
         let mut ctx = Self {
             device, tx, id, physical, spill_charge: 0, caps: GpuCaps {
-                family: GpuFamily::Nv, max_draw_bytes: DOMAIN_CBUF0_RING_BYTES as u32, ..GpuCaps::default()
+                family: GpuFamily::Nv, image_alignment: u64::from(PITCH_TARGET_ALIGN), max_draw_bytes: DOMAIN_CBUF0_RING_BYTES as u32, ..GpuCaps::default()
             },
             budget: Budget { cap, used: 0 }, heaps: Vec::new(), kernels: Vec::new(), programs: Vec::new(),
             next_mem: 1, memory: BTreeMap::new(), pending: BTreeMap::new(), idle_host: BTreeMap::new(),
@@ -602,95 +770,6 @@ impl<'a, T: NvTransport> NvGpuContext<'a, T> {
         let buf = self.memory.get(&mem.0).ok_or(GpuError::InvalidHandle)?;
         if off > buf.len || len > buf.len - off { return Err(GpuError::OutOfBounds) }
         Ok(buf)
-    }
-
-    fn color_target(&self, target: Target) -> Result<Surface3d, GpuError> {
-        let format = match target.format {
-            ImageFormat::Rgba8 => SurfaceFormat::Rgba8,
-            ImageFormat::Bgra8 => SurfaceFormat::Bgra8,
-            ImageFormat::D32F => return Err(GpuError::Unsupported),
-        };
-        let allocation = self.range(target.mem, target.offset, target.byte_len()?)?;
-        let ptr = GpuPtr(allocation.va + target.offset);
-        if ptr.0 % u64::from(PITCH_TARGET_ALIGN) != 0 || target.row_pitch % PITCH_TARGET_ALIGN != 0 {
-            return Err(GpuError::InvalidAlignment)
-        }
-        let mut color = Surface3d::color(ptr, target.width, target.height, format).map_err(gpu_error)?;
-        color.pitch = target.row_pitch;
-        Ok(color)
-    }
-
-    fn copy_rows(&self, image: Target, rect: [u32; 4], buf: MemId, off: u64, pitch: u32, to_image: bool)
-        -> Result<DomainCmd<'static>, GpuError> {
-        let region = image.copy_region(rect, pitch)?;
-        region.check_buffer(buf, off)?;
-        let iv = self.range(image.mem, image.offset, image.byte_len()?)?.va;
-        let bv = self.range(buf, off, region.buffer_bytes)?.va;
-        let surface = (GpuPtr(iv + region.image_offset), image.row_pitch);
-        let buffer = (GpuPtr(bv + off), pitch);
-        let ((src, src_pitch), (dst, dst_pitch)) = if to_image { (buffer, surface) } else { (surface, buffer) };
-        Ok(DomainCmd::Copy2d { src, src_pitch, dst, dst_pitch, width_bytes: region.width_bytes, height: rect[3] })
-    }
-
-    fn resolve_draw<'b>(&'b self, draw: &Cmd<'b>, writes: &mut TextureWrites) -> Result<DomainDraw<'b>, GpuError> {
-        let Cmd::Draw { prog, vertex, index, state, params, textures, count, instances, first, base_vertex, first_instance } = *draw
-            else { return Err(GpuError::Unsupported) };
-        let program = self.programs.get(prog.0.wrapping_sub(1) as usize).ok_or(GpuError::InvalidHandle)?;
-        let [x, y, w, h, near, far] = state.viewport;
-        if base_vertex != 0 || !state.front_ccw || state.depth_test || state.depth_write
-            || near != 0. || far != 1. || (first_instance != 0 && program.reads_instance_id) {
-            return Err(GpuError::Unsupported)
-        }
-        if [x, y, w, h].iter().any(|v| !(0.0..=65535.0).contains(v)) || w == 0. || h == 0.
-            || params.len() != program.cbuf0_bytes as usize || textures.len() != program.texture_count as usize
-            || first.checked_add(count.saturating_sub(1)).is_none()
-            || first_instance.checked_add(instances.saturating_sub(1)).is_none() {
-            return Err(GpuError::OutOfBounds)
-        }
-        let raster = RasterState {
-            viewport: [x, y, w, h], scissor: Some(state.scissor),
-            cull: match state.cull {
-                Cull::None => eng3d::Cull::None,
-                Cull::Front => eng3d::Cull::Front,
-                Cull::Back => eng3d::Cull::Back,
-            },
-            depth_test: false, depth_write: false, depth_func: eng3d::Compare::Less,
-            blend: state.blend.then_some(eng3d::Blend::PREMUL_OVER), color_mask: 0xf,
-        };
-        let index = if let Some(binding) = index {
-            let size = binding.ty.byte_len();
-            if binding.offset % size != 0 { return Err(GpuError::InvalidAlignment) }
-            let len = (u64::from(first) + u64::from(count)) * size;
-            let va = self.range(binding.mem, binding.offset, len)?.va;
-            Some((GpuPtr(va + binding.offset), len, binding.ty == IndexType::U32))
-        } else { None };
-        let mut streams = [VertexStream { ptr: GpuPtr(0), len: 0, stride: 0, per_instance: false }; 2];
-        let mut n = 0;
-        for (i, words) in program.words.into_iter().enumerate() {
-            if words == 0 { continue }
-            let bind = vertex.get(n).ok_or(GpuError::InvalidHandle)?;
-            if bind.stride > eng3d::NVCE97_VERTEX_STREAM_MAX_STRIDE { return Err(GpuError::Unsupported) }
-            // Indexed fetches use the exact stream limit, never the whole allocation.
-            let (start, records) = if i == 1 { (first_instance, instances) }
-                else if index.is_some() { (0, 1) } else { (first, count) };
-            bind.check_range(start, records, words * 4)?;
-            let ptr = GpuPtr(self.range(bind.mem, bind.offset, bind.len)?.va + bind.offset);
-            streams[n] = VertexStream { ptr, len: bind.len, stride: bind.stride, per_instance: i == 1 };
-            n += 1;
-        }
-        if vertex.len() != n { return Err(GpuError::InvalidHandle) }
-        let first_texture = writes.len();
-        let mut bind_pool = None;
-        if !textures.is_empty() && count != 0 && instances != 0 {
-            let pool = self.texture_pool.as_ref().ok_or(GpuError::InvalidHandle)?;
-            if first_texture == 0 && !pool.bound { bind_pool = Some(pool.va); }
-            for tex in textures {
-                let va = self.range(tex.mem, tex.offset, tex.target().byte_len()?)?.va;
-                writes.push(tex, GpuPtr(va + tex.offset))?;
-            }
-        }
-        Ok(DomainDraw { program, params, textures, first_texture, bind_pool, raster, streams,
-            index, first, count, first_instance, instances })
     }
 
     fn retire(&mut self) {
@@ -846,39 +925,13 @@ impl<T: NvTransport> GpuContext for NvGpuContext<'_, T> {
 
     fn load_draw(&mut self, d: &NativeDraw) -> Result<DrawProgId, GpuError> {
         self.check_live()?;
-        let DrawMeta::Nv3d { vertex_offset, fragment_offset, vertex_registers, fragment_registers,
-            geometry_words, instance_words, cbuf0_bytes, texture_count } = d.meta else { return Err(GpuError::Unsupported) };
-        if (vertex_offset | fragment_offset) % 256 != 0 || cbuf0_bytes % 4 != 0 {
-            return Err(GpuError::InvalidAlignment)
-        }
-        if vertex_offset != 0 || fragment_offset as usize > d.code.len()
-            || cbuf0_bytes > self.caps.max_draw_bytes || texture_count > cbuf0_bytes / 4 {
-            return Err(GpuError::OutOfBounds)
-        }
-        let (vs, fs) = d.code.split_at(fragment_offset as usize);
-        let vs = stage_header(vs, gfx::Stage::Vertex, vertex_registers)?;
-        let fs = stage_header(fs, gfx::Stage::Fragment, fragment_registers)?;
-        if (1..SPH_TARGETS).any(|i| fs.target_mask(i) != 0) { return Err(GpuError::Unsupported) }
-        let words = [geometry_words, instance_words];
-        if geometry_words.div_ceil(4) + instance_words.div_ceil(4) > eng3d::NVCE97_VERTEX_ATTRIBUTES {
-            return Err(GpuError::Unsupported)
-        }
-        // The shader bridge groups consecutive 32-bit lanes into attributes of
-        // at most four words, starting the instance record on a fresh attribute.
-        let mut attrs = Vec::new();
-        for (stream, n) in words.into_iter().filter(|&n| n != 0).enumerate() {
-            for start in (0..n).step_by(4) {
-                attrs.push(eng3d::VertexAttr {
-                    stream: stream as u8, offset: (start * 4) as u16, lanes: (n - start).min(4) as u8,
-                });
-            }
-        }
-        let size = (d.code.len() as u64).max(PAGE).checked_next_power_of_two().ok_or(GpuError::OutOfBounds)?;
+        let mut program = DrawProgram::decode(d, self.caps.max_draw_bytes)?;
+        let size = program.allocation;
         self.check_budget(size)?;
         let id = DrawProgId(u32::try_from(self.programs.len() + 1).map_err(|_| GpuError::OutOfMemory)?);
         self.programs.try_reserve(1).map_err(|_| GpuError::OutOfMemory)?;
         self.prepare_graphics()?;
-        if texture_count != 0 && self.texture_pool.is_none() {
+        if program.texture_count != 0 && self.texture_pool.is_none() {
             // Like staging, this coherent ring is host-owned and read-only in the domain.
             let pages = DomainPages::new(self.tx, DOMAIN_TEXTURE_POOL_BYTES as u64, PAGE)?;
             let va = self.device.lock().map_err(|_| GpuError::ContextLost(Fault::Lost))?
@@ -887,11 +940,8 @@ impl<T: NvTransport> GpuContext for NvGpuContext<'_, T> {
             self.texture_pool = Some(TexturePool { pages, va, bound: false });
         }
         let addr = self.map_vram(size, &d.code, false)?;
-        self.programs.push(DrawProgram {
-            vertex: StageCode { addr, reg_count: vertex_registers.into() },
-            fragment: StageCode { addr: GpuPtr(addr.0 + u64::from(fragment_offset)), reg_count: fragment_registers.into() },
-            allocation: size, attrs, words, reads_instance_id: vs.vertex_input(isa::ATTR_INSTANCE_ID), cbuf0_bytes, texture_count,
-        });
+        program.relocate(addr);
+        self.programs.push(program);
         self.owned += size;
         self.budget.used += size;
         Ok(id)
@@ -949,7 +999,7 @@ impl<T: NvTransport> GpuContext for NvGpuContext<'_, T> {
                 }
                 Cmd::Draw { count, instances, .. } => {
                     if !in_pass { return Err(GpuError::Unsupported) }
-                    let draw = self.resolve_draw(cmd, &mut textures)?;
+                    let draw = self.resolve_draw(cmd, &mut textures, false)?;
                     if count == 0 || instances == 0 { continue }
                     DomainCmd::Draw(draw)
                 }

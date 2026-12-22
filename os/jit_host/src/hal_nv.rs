@@ -6,14 +6,14 @@
 //! each owner's resource jobs in FIFO order. Window-only frames can supersede an earlier
 //! unsent frame. A session above its queue budget waits on its own submitting thread.
 
-use crate::nv_bridge::{self, AllocKind, GpuBridgeState, HalOp, HalOut, HalTask, Step, Wait, WriteKind};
+use crate::nv_bridge::{self, AllocKind, GpuBridgeState, HalOp, HalOut, HalTask, ReadSource, Step, Wait, WriteKind};
 use makepad_hal::buffers::{self, CmdView, PipelineBlob};
 use makepad_hal::direct::{match_mode_rate, normalize_modes, parse_mode_string, DisplayCommand, LinuxDisplayOutput, LinuxDisplayScreen, LinuxDisplaySnapshot, VirtualDisplay, VIRTUAL_OUTPUT};
 use makepad_hal::exec::{self, Gpu, PipeStatus, SubmittedFrame};
 use makepad_hal::ledger::Kind;
 use makepad_hal::session::{BufferObj, Session, TextureObj, World, HOST};
 use makepad_hal::types::*;
-use makepad_hal::{Backend, BackendCtx, FastMap, Pixels, SessionNotify};
+use makepad_hal::{Backend, BackendCtx, FastMap, Pixels, SessionNotify, WindowRead};
 use makepad_os_nv::eng3d::{Blend, BlendFactor, BlendOp, Compare, Cull, Push3d, RasterState, Stage, StageCode, VertexAttr, VertexStream};
 use makepad_os_nv::gfx_bin::{block, checked_runs, texture_rect_bytes, BankCopy, DrawBounds, DrawBoundsCause, NvDrawBinary};
 use makepad_os_nv::pushbuf::{split_methods, PushBuf};
@@ -329,7 +329,9 @@ struct AtlasSource {
 impl AtlasSource {
     /// No frame of another session reads it any more.
     fn reads_done(&self, st: &mut GpuBridgeState) -> bool {
-        lock(&self.state).used.reads_done(|owner| st.hal_poll(owner).map(|(done, fault)| (done, fault.is_some())))
+        let mut state = lock(&self.state);
+        !state.used.capturing() && (st.shared_graphics_queue()
+            || state.used.reads_done(|owner| st.hal_poll(owner).map(|(done, fault)| (done, fault.is_some()))))
     }
 }
 
@@ -632,7 +634,7 @@ enum Job {
     Swap { tag: Tag, owner: u64, window: Id, w: u32, h: u32 },
     Free { tag: Tag, owner: u64, handles: Vec<u32>, swaps: Vec<u32>, tic: Option<u32> },
     Close { tag: Tag, owner: u64 },
-    ReadFront { tag: Tag, owner: u64, swap: u32, reply: Sender<Option<Pixels>> },
+    ReadFront { tag: Tag, owner: u64, source: ReadSource, reply: Sender<Option<Pixels>> },
     /// A session waits for the GPU: look at who does.
     Watch,
     Interrupt(Result<u32, makepad_os_nv::NvError>),
@@ -860,6 +862,32 @@ impl Sess {
     fn issue(&mut self, job: Job) {
         self.issued += 1;
         self.outbox.push_back(job);
+    }
+
+    fn read_front(&mut self, worker: &Worker, source: ReadSource) -> Receiver<Option<Pixels>> {
+        let (reply, rx) = mpsc::channel();
+        // A read replies directly. It shares the owner's FIFO with Free and
+        // Close, without adding a dependency to future frame submissions.
+        self.outbox.push_back(Job::ReadFront { tag: self.tag, owner: self.owner, source, reply });
+        if self.send_jobs(worker) || !self.outbox.is_empty() {
+            worker.want(self.tag.0, true, false);
+        }
+        rx
+    }
+
+    fn window_source(&self, s: &Session, window: Id) -> Option<ReadSource> {
+        let w = &s.windows.get(s.id, window).ok()?.val;
+        if let Some(em) = w.embedded {
+            if em.front.is_none() { return None }
+            let tex = self.tex.get(&em.front).filter(|t| t.source.window && !t.retiring)?;
+            let mut state = lock(&tex.source.state);
+            return Some(ReadSource::Embedded {
+                handle: tex.store.handle()?.into(), w: tex.source.w, h: tex.source.h,
+                fence: state.fence, _pin: state.used.capture()?,
+            });
+        }
+        if s.parent != HOST { return None }
+        Some(ReadSource::Swap(self.win.get(&window)?.swap.handle()?.into()))
     }
 
     fn push(&mut self, op: Op) {
@@ -1548,8 +1576,8 @@ impl Sess {
                     Store::Failed => return Sent::Undrawn,
                     Store::Ready { .. } => {}
                 }
-                if !st.shared_graphics_queue() && !t.source.reads_done(st) {
-                    return Sent::Busy("its parent still samples its window's last frame");
+                if !t.source.reads_done(st) {
+                    return Sent::Busy("its window's last frame is still being read");
                 }
                 let Some(surface) = t.surface() else { return Sent::Undrawn };
                 lock(&t.source.state).used.draw();
@@ -2220,8 +2248,8 @@ async fn run_job(job: Job, steps: Steps, mut session: Option<WorkerSess>) -> (Co
             session = None;
             Done::Closed { tag }
         }
-        Job::ReadFront { tag, owner, swap, reply } => {
-            let pixels = match steps.run(HalOp::ReadFront { owner, swap: swap.into() }).await {
+        Job::ReadFront { tag, owner, source, reply } => {
+            let pixels = match steps.run(HalOp::ReadFront { owner, source }).await {
                 Ok(HalOut::Front(Some((w, h, rgba)))) => Some(Pixels { w, h, rgba }),
                 _ => None,
             };
@@ -2397,6 +2425,7 @@ fn next_frame_beat(now: u64, previous: u64, beat_ns: u64, vblank: Option<u64>) -
 pub struct Direct3dChannel {
     host_soft: u64,
     initial_quota: [u64; 2],
+    device: HalInfo,
     native_screen: Option<(u32, u32, u64)>,
     displays: Displays,
     direct_windows: Vec<(u32, Id)>,
@@ -2429,6 +2458,15 @@ impl Direct3dChannel {
 
     pub fn register_global() {
         makepad_hal::Hal::global().register_backend(backend_id::NVCHANNEL, Box::new(|ctx| Self::new(ctx, None)));
+        #[cfg(feature = "gpu-pci")]
+        {
+            #[cfg(feature = "cpu-gop")]
+            if nv_bridge::cpu_gop_active() { return; }
+            match nv_bridge::guest_factory() {
+                Ok(open) => makepad_os_jit_host::register_nv(open),
+                Err(e) => eprintln!("[devhub] NVIDIA VM provider unavailable: {e:?}"),
+            }
+        }
     }
 
     fn new(ctx: &BackendCtx, private_hal: Option<std::sync::Weak<makepad_hal::Hal>>) -> Result<Box<dyn Backend>, String> {
@@ -2439,11 +2477,12 @@ impl Direct3dChannel {
         // than dividing by all 512 theoretical SFI virtual arena slots.
         let host_share = 16u64.min(domains.max(1));
         let progress = Arc::new(AtomicU64::new(0));
-        let (irq, timeout_ms, host_soft, initial_quota, native_screen, monitor_hz, listed, hw_cursor) = section(|st| (
+        let (irq, timeout_ms, host_soft, initial_quota, device, native_screen, monitor_hz, listed, hw_cursor) = section(|st| (
             st.fence_irq(),
             st.fence_timeout_ms(),
             st.free_host_bytes() / host_share,
             [st.hal_quota(false), st.hal_quota(true)],
+            st.hal_device(),
             st.native_display().then(|| st.screen_mode()).flatten().map(|(w, h, _)| (w, h, st.screen_beat_ns())),
             st.screen_refresh_hz(),
             st.native_display().then(|| st.display_inventory()).flatten(),
@@ -2476,7 +2515,7 @@ impl Direct3dChannel {
             }
         };
         let ctx = BackendCtx { flags: ctx.flags, wake: ctx.wake.clone(), notify: ctx.notify.clone(), sessions: ctx.sessions.clone() };
-        Ok(Box::new(Direct3dChannel { ctx, private_hal, host_soft, initial_quota, native_screen, displays, direct_windows: Vec::new(), pending_os_geom: Vec::new(), frame_asks: Vec::new(), next_beat: 0, last_vblank_ns: None, budget_session: HOST, progress, sess: BTreeMap::new(), worker: Worker { jobs, done, shared, thread: Some(thread), interrupt }, epoch: 0, closing: VecDeque::new() }))
+        Ok(Box::new(Direct3dChannel { ctx, private_hal, host_soft, initial_quota, device, native_screen, displays, direct_windows: Vec::new(), pending_os_geom: Vec::new(), frame_asks: Vec::new(), next_beat: 0, last_vblank_ns: None, budget_session: HOST, progress, sess: BTreeMap::new(), worker: Worker { jobs, done, shared, thread: Some(thread), interrupt }, epoch: 0, closing: VecDeque::new() }))
     }
 
     /// The desktop's display request: the virtual display or the monitor again, answered at the
@@ -2933,20 +2972,19 @@ impl Backend for Direct3dChannel {
             max_window: [MAX_SURFACE_DIM, MAX_SURFACE_DIM],
             uniform_align: UNIFORM_ALIGN,
             max_uniform_block: 65_536,
-            ..Default::default()
+            ..self.device
         };
         #[cfg(feature = "cpu-gop")]
         if nv_bridge::cpu_gop_active() {
             info.device_kind = device_kind::SOFTWARE;
+            info.vendor_id = 0;
+            info.working_set = 0;
             info.set_device_name("Makepad CPU SASS interpreter");
             return info;
         }
         if let Some((mw, mh, _)) = self.native_screen {
             info.flags |= info_flags::DIRECT_DISPLAY | info_flags::DISPLAY_CLOCK | self.displays.cursor_flag();
             info.max_window = [mw, mh];
-            info.vendor_id = 0x10de;
-            info.device_kind = device_kind::DISCRETE;
-            info.set_device_name("NVIDIA Blackwell");
         }
         info
     }
@@ -3017,16 +3055,21 @@ impl Backend for Direct3dChannel {
             .chain(self.frame_asks.iter().filter(|ask| ask.0 == sid).map(|ask| ask.2)).min()
     }
 
+    fn begin_window_read(&mut self, world: &mut World, sid: u32, window: Option<Id>) -> Option<WindowRead> {
+        let s = world.session(sid)?;
+        let target = window.or_else(|| s.windows.iter_of(sid).next().map(|(id, _)| id))?;
+        let sess = self.sess.get_mut(&sid)?;
+        if sess.fault.is_some() || sess.dead.is_some() { return None }
+        let source = sess.window_source(s, target)?;
+        Some(WindowRead::Pending(sess.read_front(&self.worker, source)))
+    }
+
     /// Start a snapshot or take its completed pixels. The caller holds the HAL lock here:
     /// both asking the worker and taking its reply must leave that thread free immediately.
     fn window_pixels(&mut self, _world: &mut World, sid: u32, window: Option<Id>) -> Option<Pixels> {
         let sess = self.sess.get_mut(&sid)?;
-        sess.send_jobs(&self.worker);
-        if !sess.outbox.is_empty() { return None }
-        let win = match window {
-            Some(id) => sess.win.get_mut(&id)?,
-            None => sess.win.values_mut().next()?,
-        };
+        let target = window.or_else(|| sess.win.keys().copied().next())?;
+        let win = sess.win.get_mut(&target)?;
         let swap = win.swap.handle()?;
         if let Some((requested_swap, frame, reply)) = &win.readback {
             match reply.try_recv() {
@@ -3038,11 +3081,9 @@ impl Backend for Direct3dChannel {
                 _ => win.readback = None,
             }
         }
-        let (reply, rx) = mpsc::channel();
-        if self.worker.jobs.try_send(Job::ReadFront { tag: sess.tag, owner: sess.owner, swap, reply }).is_ok() {
-            win.readback = Some((swap, win.presented, rx));
-            JOBS_SENT.fetch_add(1, Ordering::Relaxed);
-        }
+        let frame = win.presented;
+        let rx = sess.read_front(&self.worker, ReadSource::Swap(swap.into()));
+        sess.win.get_mut(&target)?.readback = Some((swap, frame, rx));
         None
     }
 
@@ -3281,9 +3322,8 @@ impl Gpu for Direct3dChannel {
         };
         let frame = p.frame;
         s.frame = frame;
-        let base = kind & !target::FLAGS;
         // A pick pass and a badge layer are answered, not drawn.
-        let draws_window = base == target::WINDOW && kind & target::FLAGS == 0;
+        let draws_window = kind & !(target::CAPTURE | target::SNAPSHOT) == target::WINDOW;
         let size = self.native_screen.filter(|_| self.direct_windows.contains(&(sid, target)))
             .map(|(w, h, _)| (w, h))
             .or_else(|| s.windows.get(sid, target).ok().map(|w| (w.val.geom[2].round().max(0.0) as u32, w.val.geom[3].round().max(0.0) as u32)));
@@ -3316,6 +3356,11 @@ impl Gpu for Direct3dChannel {
             };
             let window_pass = pass.color.iter().all(Id::is_none);
             if window_pass && !draws_window {
+                continue;
+            }
+            if window_pass && s.parent != HOST && lent.is_none() {
+                // A missing child surface cannot turn into a display swap.
+                s.bad();
                 continue;
             }
             // An offscreen colour-only pass with no stored results has no
@@ -3652,7 +3697,8 @@ fn embedded_child_submissions(owner: u64, reader: u64) -> Result<(), String> {
     checked_op("sample child front", HalOp::Share { owner: reader, from: owner, handle })?;
     lock(&sess.tex[&front].source.state).used.read(reader, None);
     for (frame, tex) in [(2, second), (3, third)] {
-        let pass = PassRec { color: [Id::NONE; 4], depth: Id::NONE, load: [pass_load::CLEAR; 5], clear: [[0.0; 4]; 4],
+        let rgba = if frame == 2 { [1., 0., 0., 1.] } else { [0., 0., 1., 1.] };
+        let pass = PassRec { color: [Id::NONE; 4], depth: Id::NONE, load: [pass_load::CLEAR; 5], clear: [rgba; 4],
             clear_depth: 1.0, viewport: [0.0, 0.0, 32.0, 16.0], draws: (0, 0) };
         sess.push(Op::Frame(Box::new(FrameRec { target: win, kind: target::WINDOW, frame, window: true, lent: Some(tex), passes: vec![pass],
             draws: Vec::new(), pending_samples: Vec::new(), borrows: Vec::new(), ranges: Vec::new(), consts: Vec::new() })));
@@ -3667,6 +3713,18 @@ fn embedded_child_submissions(owner: u64, reader: u64) -> Result<(), String> {
                 && sess.last_fence > last, || "embedded draw stalled behind a different slot".into())?;
         }
     }
+    // The newest submitted slot is blue. A read of the completed red slot
+    // waits for its own writer's fence and never reads the desktop swap.
+    world.frame_done(child, win, target::WINDOW, 2, 0, 0, [0.; 2]);
+    let read = |owner| {
+        let source = sess.window_source(world.session(child).unwrap(), win).ok_or("no embedded front")?;
+        checked_op("read child front", HalOp::ReadFront { owner, source })
+    };
+    crate::ensure(read(reader).is_err(), || "a reader captured another owner's private slot".into())?;
+    let captured = read(owner)?;
+    crate::ensure(matches!(captured, HalOut::Front(Some((32, 16, rgba))) if rgba.len() == 32 * 16 * 4
+        && rgba.chunks_exact(4).all(|p| p == [255, 0, 0, 255])), || "wrong child slot or channel order".into())?;
+    crate::ensure(!lock(&sess.tex[&second].source.state).used.capturing(), || "completed copy still pins the slot".into())?;
     checked_op("finish sampling", HalOp::Unshare { owner: reader, handle })?;
     for handle in handles { checked_op("release child slot", HalOp::Free { owner, handle: handle.into() })?; }
     println!("[PASS] embedded_child_submissions slots=3 busy=0");
@@ -3708,7 +3766,7 @@ fn hal_step_never_waits_for_any_op(a: u64, b: u64) -> Result<(), String> {
         let completed = st.hal_poll(b).ok_or("gate lost the rendering channel")?.0;
         crate::ensure(st.swap_commit(b, swap, completed) == Ok(true), || "could not present the cleared swap buffer".into())?;
     }
-    let front = checked_op("ReadFront", HalOp::ReadFront { owner: b, swap: swap.into() })?;
+    let front = checked_op("ReadFront", HalOp::ReadFront { owner: b, source: ReadSource::Swap(swap.into()) })?;
     crate::ensure(matches!(front, HalOut::Front(Some((1, 1, rgba))) if rgba == [0; 4]), || "ReadFront did not return the cleared 1x1 front".into())?;
     checked_op("SwapFree", HalOp::SwapFree { owner: b, swap: swap.into() })?;
     Ok(())
@@ -4063,6 +4121,39 @@ pub(crate) fn hal_nv_resolve_blend_matrix_and_additive_boot_handoff(
 
         // Record scan log cursor before app_sid renders frame #1.
         let start_scan = nv_bridge::display_gate::scan_count();
+
+        // A hidden launch during boot must finish and answer the first host
+        // grab without taking scanout or firing the real app's handoff.
+        {
+            let parent = makepad_hal::session::HiddenSession::new(&hal);
+            let launch = hal.with_world(|w| w.start_domain(parent.id(), 1, "app".into(), String::new()));
+            let child = hal.open(&OpenReq { backend: backend_id::AUTO, parent: parent.id(),
+                app_key: launch.app_key, ..Default::default() });
+            let sid = child.session;
+            crate::ensure(sid == launch.domain && child.flags & (info_flags::EMBEDDED | info_flags::DIRECT_DISPLAY) == info_flags::EMBEDDED,
+                || "hidden launch did not open an embedded session".into())?;
+            let win = Id::new(0, 1);
+            let mut cw = CmdWriter::new(sid);
+            cw.window_create(win, window_kind::NORMAL, Id::NONE, [0., 0., 32., 16.], false);
+            cw.frame_begin(1, FrameMeta::default());
+            cw.pass(Pass { kind: pass_kind::DRAW, color: [Id::NONE; 4], depth: Id::NONE,
+                load: [pass_load::CLEAR; 5], clear: [[1., 0., 0., 1.]; 4], samples: 1, dpi: 1., ..Default::default() });
+            cw.frame_end(win, target::WINDOW | target::SNAPSHOT);
+            hal.submit(&cw.buf());
+            let mut events = EventStore::new(sid, 64, 4096);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let left = deadline.saturating_duration_since(Instant::now());
+                crate::ensure(!left.is_zero(), || "hidden frame timed out".into())?;
+                let mut buf = events.buf();
+                let n = hal.pump(left.as_nanos() as u64, &mut buf);
+                if events.reader(n, buf.arena_len).any(|(_, ev)| matches!(ev, HalEvent::FrameDone { frame: 1, .. })) { break }
+            }
+            let px = hal.window_pixels_timeout(sid, Some(win), Duration::from_secs(5)).ok_or("no hidden window readback")?;
+            crate::ensure((px.w, px.h, px.rgba.len()) == (32, 16, 32 * 16 * 4)
+                && px.rgba.chunks_exact(4).all(|p| p == [255, 0, 0, 255]), || "wrong hidden frame".into())?;
+            crate::ensure(CALLBACK_CALLS.load(Ordering::Acquire) == 0, || "hidden app took scanout".into())?;
+        }
 
         // Open app_sid and render a distinct solid green frame #1 at native display size.
         let app_info = hal.open(&OpenReq {

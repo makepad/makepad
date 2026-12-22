@@ -16,14 +16,16 @@
 //! completions run on notifications, independently of vCPU exits.
 //!
 //! [`LinuxMachineArm64`] is the arm64 machine of [`crate::boot_linux_arm64`]'s memory map, with
-//! the same VirtIO devices: the interrupt controller is the emulated GICv3 of [`crate::arm64`].
+//! the same VirtIO devices: the interrupt controller is the emulated GIC of [`crate::arm64`].
 
 use crate::acpi;
 use crate::arm64::fdt::UART_REG_SHIFT;
+use crate::arm64::gic::{Version, GICV2_MAX_CPUS};
+use crate::arm64::pci::{Pcie, PcieRoot};
 use crate::arm64::{cpu_index, psci, Effect, Gic, Psci};
-use crate::boot_linux::{load_linux, LinuxBootSpec, PM1A_CNT_PORT, PM1A_EVT_PORT, RESET_PORT};
+use crate::boot_linux::{load_linux_with_bar, LinuxBootSpec, PM1A_CNT_PORT, PM1A_EVT_PORT, RESET_PORT};
 use crate::boot_linux_arm64::{
-    boot_regs, load_linux_arm64, virtio_intid, virtio_slot_at, LinuxBootSpecArm64, GICD_BASE, GICR_BASE, RAM_BASE,
+    boot_regs, load_with_pcie, virtio_intid, virtio_slot_at, LinuxBootSpecArm64, GICC_BASE, GICD_BASE, GICR_BASE, RAM_BASE,
     UART_BASE, UART_INTID, UART_SIZE,
 };
 use crate::e1000e::E1000e;
@@ -37,8 +39,8 @@ use crate::serial::{Uart16550, COM1_BASE, COM1_GSI};
 use crate::snapshot::{state_fields, Header, MachineState, SaveState, SnapError, StateReader};
 use crate::virtio_blk::{AsyncBlkDevice, BlockBackend};
 use crate::virtio_console::VirtioConsoleDevice;
-use crate::virtio_fs::{FsBackend, VirtioFsDevice, FS_TAG};
-use crate::virtio_gpu::{ScanoutSink, ShmMapper, VirtioGpu};
+use crate::virtio_fs::{FsBackend, VirtioFsDevice, FS_TAG, LEASE_TAG};
+use crate::virtio_gpu::{ScanoutSink, ShmMapper, VirtioGpu, X86Shm, BLOB_ALIGNMENT};
 use crate::virtio_gpu_pci::VirtioGpuPci;
 use crate::virtio_input::{VirtioInputDevice, VirtioInputEvent};
 use crate::virtio_mmio::{reg, DeviceSlot, MmioDevice, VirtioMmio};
@@ -46,9 +48,10 @@ use crate::virtio_net::{default_net_config, NetBackend, NetPolicy, VirtioNetDevi
 use crate::virtio_vsock::{VirtioVsockDevice, VSOCK_GUEST_CID};
 use crate::vsock_bridge::Notify;
 use crate::vtpm::{Entropy, Vtpm, TPM_BASE, TPM_SIZE};
-use crate::{HypervisorBackend, RamBacking, VcpuHandle, VmmError};
+use crate::{HypervisorBackend, RamBacking, VcpuHandle, VmFrames, VmmError};
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use makepad_os_core::hv::{shared_frame_bar, HvCaps, HV_FEAT_SHARED_FRAME};
 use makepad_os_core::hv::{HvBackendKind, IrqInject, VcpuDtable, VcpuExitReason, VcpuRegs, VcpuRunState, VcpuSegment, VcpuSregs, VcpuXstate, HV_ABI_VERSION, HV_MAX_VCPUS_PER_VM, IRQ_KIND_INTR, IRQ_KIND_NMI, VCPU_ARM64_VIRQ, VCPU_ARM64_VTIMER_MASKED, VM_MEM_EXEC, VM_MEM_READ, VM_MEM_WRITE};
 
 const MSR_APIC_BASE: u32 = 0x1B;
@@ -59,11 +62,30 @@ const PM1_SCI_EN: u32 = 1;
 /// `"MakepadOSVMM"` in CPUID leaf 0x4000_0000's EBX, ECX, EDX.
 const HV_SIGNATURE: &[u8; 12] = b"MakepadOSVMM";
 
-// Optional window input follows the fixed boot devices in the reserved MMIO hole.
+// Window input keeps its original MMIO window across device layout extensions.
 const INPUT_SLOT: u32 = 6;
-const _: () = assert!(DeviceSlot::ALL.len() == INPUT_SLOT as usize && (INPUT_SLOT as u64) < VIRTIO_MMIO_SLOTS);
+const _: () = assert!((DeviceSlot::Net as u32) < INPUT_SLOT && INPUT_SLOT < DeviceSlot::LeaseFs as u32 && (DeviceSlot::LeaseFs as u64) < VIRTIO_MMIO_SLOTS);
 pub const INPUT_GPA: u64 = VIRTIO_MMIO_BASE + INPUT_SLOT as u64 * VIRTIO_MMIO_STRIDE;
 pub const INPUT_GSI: u32 = DeviceSlot::FIRST_GSI + INPUT_SLOT;
+
+// Only the presence of the boot-time PCI window travels in the snapshot.
+// The BAR address follows from the RAM layout. Its frame owner never travels.
+const GPU_WINDOW: u32 = 1 << 31;
+
+struct GpuSlot {
+    bar: std::ops::Range<u64>,
+    frames: Option<Arc<dyn VmFrames>>,
+}
+
+impl GpuSlot {
+    fn new(hv: &dyn HypervisorBackend, layout: RamLayout, caps: &HvCaps) -> Option<Self> {
+        let bar = shared_frame_bar(HIGH_RAM_START.checked_add(layout.high_len)?, caps.phys_addr_bits.into())?;
+        let frames = if caps.features & HV_FEAT_SHARED_FRAME != 0 { hv.shared_frames() } else { None };
+        Some(Self { bar, frames })
+    }
+
+    fn bit(slot: &Option<Self>) -> u32 { if slot.is_some() { GPU_WINDOW } else { 0 } }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Slot {
@@ -122,13 +144,14 @@ impl Default for LinuxVmConfig {
 
 impl LinuxVmConfig {
     /// The VirtIO-MMIO slots the machine fills, in slot order.
-    pub fn device_slots(&self, root_disk: bool, data_disk: bool, fs: bool) -> Vec<DeviceSlot> {
+    pub fn device_slots(&self, devices: &LinuxDevices) -> Vec<DeviceSlot> {
         let wanted = |slot: &DeviceSlot| match slot {
             DeviceSlot::Vsock => true,
             DeviceSlot::Console => self.enable_console,
-            DeviceSlot::BlkRoot => root_disk,
-            DeviceSlot::BlkData => data_disk,
-            DeviceSlot::Fs => fs,
+            DeviceSlot::BlkRoot => devices.root_disk.is_some(),
+            DeviceSlot::BlkData => devices.data_disk.is_some(),
+            DeviceSlot::Fs => devices.fs.is_some(),
+            DeviceSlot::LeaseFs => devices.lease_fs.is_some(),
             DeviceSlot::Net => self.enable_net,
         };
         DeviceSlot::ALL.iter().copied().filter(wanted).collect()
@@ -141,6 +164,7 @@ pub struct LinuxDevices {
     pub root_disk: Option<Box<dyn BlockBackend>>,
     pub data_disk: Option<Box<dyn BlockBackend>>,
     pub fs: Option<Box<dyn FsBackend>>,
+    pub lease_fs: Option<Box<dyn FsBackend>>,
 }
 
 /// Devices that an operating system's installer has drivers for. Each is optional.
@@ -240,6 +264,7 @@ pub struct LinuxMachine {
     pub blk_root: Option<Blk>,
     pub blk_data: Option<Blk>,
     pub fs: Option<VirtioMmio<VirtioFsDevice>>,
+    pub lease_fs: Option<VirtioMmio<VirtioFsDevice>>,
     pub net: Option<VirtioMmio<VirtioNetDevice>>,
     input: Option<VirtioInputDevice>,
     hyperv: Option<HyperV>,
@@ -247,6 +272,8 @@ pub struct LinuxMachine {
     rtc: Option<CmosRtc>,
     // Only a freshly loaded, unstarted kernel can accept more boot arguments.
     cmdline_limit: Option<usize>,
+    // Available before the first entry on either a new machine or a clone.
+    gpu_slot: Option<GpuSlot>,
     vcpus: Vec<VcpuState>,
     header: Header,
     startup: [Startup; HV_MAX_VCPUS_PER_VM],
@@ -264,6 +291,7 @@ struct VirtioDevices {
     blk_root: Option<Blk>,
     blk_data: Option<Blk>,
     fs: Option<VirtioMmio<VirtioFsDevice>>,
+    lease_fs: Option<VirtioMmio<VirtioFsDevice>>,
     net: Option<VirtioMmio<VirtioNetDevice>>,
 }
 
@@ -284,6 +312,7 @@ impl VirtioDevices {
             blk_root: devices.root_disk.map(|d| disk(d, cfg.rootfs_read_only, "rootfs")).transpose()?,
             blk_data: devices.data_disk.map(|d| disk(d, false, "data")).transpose()?,
             fs: devices.fs.map(|fs| VirtioMmio::new(VirtioFsDevice::new(FS_TAG, fs))),
+            lease_fs: devices.lease_fs.map(|fs| VirtioMmio::new(VirtioFsDevice::new(LEASE_TAG, fs))),
             net: cfg.enable_net.then(|| VirtioMmio::new(VirtioNetDevice::new(default_net_config(), cfg.net_policy))),
         })
     }
@@ -326,13 +355,24 @@ impl LinuxMachine {
         let layout = RamLayout::for_ram_bytes(cfg.ram_bytes);
         let rwx = VM_MEM_READ | VM_MEM_WRITE | VM_MEM_EXEC;
         let mem = guest_ram(layout, |gpa, len| backend.map_ram(gpa, len, rwx))?;
-        let slots = cfg.device_slots(devices.root_disk.is_some(), devices.data_disk.is_some(), devices.fs.is_some());
-        let header = Header { backend: caps.backend, vcpus: cfg.vcpu_count, layout, slots: slot_bitmap(&slots), now_ns: 0 };
+        let slots = cfg.device_slots(&devices);
+        let gpu_slot = GpuSlot::new(backend, layout, &caps);
+        let header = Header { backend: caps.backend, vcpus: cfg.vcpu_count, layout,
+            slots: slot_bitmap(&slots) | GpuSlot::bit(&gpu_slot), now_ns: 0 };
         let mut machine = Self::with_devices(header, cfg, devices, notify)?;
         machine.mem = mem;
         let mmio: Vec<(u64, u32)> = slots.iter().map(|s| (s.gpa(), s.gsi())).collect();
         let spec = LinuxBootSpec { kernel, initrd, cmdline: &cfg.cmdline, ram_bytes: cfg.ram_bytes, vcpu_count: cfg.vcpu_count, virtio_mmio: &mmio };
-        let loaded = load_linux(&mut machine.mem, &spec)?;
+        let high = if let Some(device) = backend.take_pci(machine.notify.clone())? {
+            let end = HIGH_RAM_START.checked_add(layout.high_len).ok_or(VmmError::Layout("invalid PCI aperture"))?;
+            let space = makepad_os_core::hv::shared_frame_aperture(end, caps.phys_addr_bits.min(48))
+                .ok_or(VmmError::Layout("missing assigned GPU aperture"))?;
+            machine.pci.assign(device, space)?
+        } else {
+            machine.gpu_slot = gpu_slot;
+            machine.gpu_slot.as_ref().map(|slot| slot.bar.clone())
+        };
+        let loaded = load_linux_with_bar(&mut machine.mem, &spec, high)?;
         machine.cmdline_limit = Some(if kernel.starts_with(b"\x7fELF") {
             CMDLINE_MAX
         } else {
@@ -360,7 +400,7 @@ impl LinuxMachine {
     }
 
     fn with_devices(header: Header, cfg: &LinuxVmConfig, devices: LinuxDevices, notify: Arc<Notify>) -> Result<Self, VmmError> {
-        let VirtioDevices { vsock, console, blk_root, blk_data, fs, net } = VirtioDevices::new(cfg, devices, &notify)?;
+        let VirtioDevices { vsock, console, blk_root, blk_data, fs, lease_fs, net } = VirtioDevices::new(cfg, devices, &notify)?;
         Ok(Self {
             mem: GuestMemory::new(),
             irq: IrqChip::new(cfg.vcpu_count as usize),
@@ -371,12 +411,14 @@ impl LinuxMachine {
             blk_root,
             blk_data,
             fs,
+            lease_fs,
             net,
             input: None,
             hyperv: None,
             tpm: None,
             rtc: None,
             cmdline_limit: None,
+            gpu_slot: None,
             vcpus: Vec::new(),
             header,
             startup: [Startup::default(); HV_MAX_VCPUS_PER_VM],
@@ -409,9 +451,10 @@ impl LinuxMachine {
             enable_console: header.slots & (1 << DeviceSlot::Console as u32) != 0,
             ..LinuxVmConfig::default()
         };
-        let slots = cfg.device_slots(devices.root_disk.is_some(), devices.data_disk.is_some(), devices.fs.is_some());
+        let slots = cfg.device_slots(&devices);
+        let gpu_slot = GpuSlot::new(backend, header.layout, &caps);
         if header.backend == 0 || header.backend != caps.backend || header.vcpus > caps.max_vcpus
-            || header.slots & !(1 << INPUT_SLOT) != slot_bitmap(&slots) | inbox.slots() {
+            || header.slots & !(1 << INPUT_SLOT) != slot_bitmap(&slots) | inbox.slots() | GpuSlot::bit(&gpu_slot) {
             return Err(SnapError::Layout.into());
         }
         let mut cpus = Vec::with_capacity(header.vcpus as usize);
@@ -425,6 +468,7 @@ impl LinuxMachine {
             cpus.push(cpu);
         }
         let mut machine = Self::with_devices(header, &cfg, devices, notify)?;
+        machine.gpu_slot = gpu_slot;
         machine.install(inbox, caps.phys_addr_bits.into())?;
         machine.startup.load(&mut r)?;
         machine.irq.load(&mut r)?;
@@ -438,16 +482,8 @@ impl LinuxMachine {
         machine.unhandled_msrs.load(&mut r)?;
         machine.serial.load(&mut r)?;
         machine.pci.load(&mut r)?;
-        machine.vsock.load(&mut r)?;
-        if let Some(console) = &mut machine.console {
-            console.load(&mut r)?;
-        }
-        for disk in [&mut machine.blk_root, &mut machine.blk_data].into_iter().flatten() {
-            disk.load(&mut r)?;
-        }
-        if let Some(fs) = &mut machine.fs {
-            fs.load(&mut r)?;
-        }
+        restore_virtio(&mut r, &mut machine.vsock, &mut machine.console,
+            [&mut machine.blk_root, &mut machine.blk_data], [&mut machine.fs, &mut machine.lease_fs])?;
         if header.slots & (1 << INPUT_SLOT) != 0 {
             machine.input = Some(r.read()?);
         }
@@ -477,6 +513,9 @@ impl LinuxMachine {
     }
 
     fn install(&mut self, inbox: InboxDevices, phys_bits: u32) -> Result<(), VmmError> {
+        if self.pci.has_assignment() {
+            return Err(VmmError::Config("assigned endpoint owns the PCI memory windows"));
+        }
         self.header.slots |= inbox.slots();
         let wake = || {
             let notify = self.notify.clone();
@@ -513,7 +552,7 @@ impl LinuxMachine {
 
     /// Adds devices before the first vCPU entry, and ACPI tables that list them.
     pub fn attach_inbox(&mut self, hv: &mut dyn HypervisorBackend, inbox: InboxDevices) -> Result<(), VmmError> {
-        if self.cmdline_limit.is_none() || self.header.slots >> VIRTIO_MMIO_SLOTS != 0 {
+        if self.cmdline_limit.is_none() || (self.header.slots & !GPU_WINDOW) >> VIRTIO_MMIO_SLOTS != 0 {
             return Err(VmmError::Config("the machine has started or has its inbox devices"));
         }
         let phys_bits = u32::from(hv.caps()?.phys_addr_bits);
@@ -546,13 +585,47 @@ impl LinuxMachine {
     /// Install before starting the vCPUs. GPU retirement wakes the same
     /// supervisor that serves block I/O completions on an SMP machine.
     pub fn attach_gpu(&mut self, hv: &mut dyn HypervisorBackend, venus: crate::venus::VenusBackend, mapper: Box<dyn ShmMapper>) -> Result<(), VmmError> {
-        if self.pci.gpu.is_some() {
-            return Err(VmmError::Config("GPU already attached"));
-        }
         let notify = self.notify.clone();
         let gpu = VirtioGpu::new(Box::new(venus.with_wake(Arc::new(move || notify.notify()))), mapper);
-        let bits = u32::from(hv.caps()?.phys_addr_bits);
-        self.pci.gpu = Some(Box::new(VirtioGpuPci::new(gpu, &mut self.mem, self.header.layout, bits)?));
+        self.attach_gpu_device(hv, gpu)
+    }
+
+    fn gpu_slot(&self, hv: &mut dyn HypervisorBackend) -> Result<&GpuSlot, VmmError> {
+        if self.pci.gpu.is_some() || self.stop.is_some() {
+            return Err(VmmError::Config("GPU attachment requires a vacant, runnable machine"));
+        }
+        let slot = self.gpu_slot.as_ref().ok_or(VmmError::Config("no vacant GPU aperture before entry"))?;
+        let caps = hv.caps()?;
+        let current = GpuSlot::new(hv, self.header.layout, &caps).ok_or(VmmError::Layout("missing GPU aperture"))?;
+        if caps.backend != self.header.backend || current.bar != slot.bar || match (&current.frames, &slot.frames) {
+            (Some(a), Some(b)) => !Arc::ptr_eq(a, b) || a.faulted(),
+            (None, None) => false,
+            _ => true,
+        } {
+            return Err(VmmError::Layout("GPU aperture or frame provider differs from the PCI host"));
+        }
+        Ok(slot)
+    }
+
+    /// The pin owner and the EPT/NPT mapper must refer to this same clone.
+    pub fn gpu_mapper(&self, hv: &mut dyn HypervisorBackend) -> Result<Box<dyn ShmMapper>, VmmError> {
+        let slot = self.gpu_slot(hv)?;
+        let vm = slot.frames.clone().ok_or(VmmError::Config("shared guest frames unavailable"))?;
+        Ok(Box::new(X86Shm { vm, base: slot.bar.start }))
+    }
+
+    /// Attach a fresh endpoint before entering a newly booted or restored VM.
+    /// The guest's existing ACPI tables already describe the bus and BAR4.
+    pub fn attach_gpu_device(&mut self, hv: &mut dyn HypervisorBackend, gpu: VirtioGpu) -> Result<(), VmmError> {
+        let slot = self.gpu_slot(hv)?;
+        if let Some(owner) = gpu.frame_owner() {
+            if !slot.frames.as_ref().is_some_and(|vm| Arc::ptr_eq(vm, owner)) {
+                return Err(VmmError::Config("GPU mapper belongs to a different VM"));
+            }
+        }
+        let window = slot.bar.clone();
+        self.pci.gpu = Some(Box::new(VirtioGpuPci::with_window(gpu, &mut self.mem, window, BLOB_ALIGNMENT)?));
+        self.gpu_slot = None;
         Ok(())
     }
 
@@ -605,6 +678,7 @@ impl LinuxMachine {
             Slot::Fixed(DeviceSlot::BlkRoot) => self.blk_root.as_mut().map(|d| d as &mut dyn MmioDevice),
             Slot::Fixed(DeviceSlot::BlkData) => self.blk_data.as_mut().map(|d| d as &mut dyn MmioDevice),
             Slot::Fixed(DeviceSlot::Fs) => self.fs.as_mut().map(|d| d as &mut dyn MmioDevice),
+            Slot::Fixed(DeviceSlot::LeaseFs) => self.lease_fs.as_mut().map(|d| d as &mut dyn MmioDevice),
             Slot::Fixed(DeviceSlot::Net) => self.net.as_mut().map(|d| d as &mut dyn MmioDevice),
             Slot::Input => self.input.as_mut().map(|d| d as &mut dyn MmioDevice),
         };
@@ -614,7 +688,7 @@ impl LinuxMachine {
     /// Lets every device place what the host queued for the guest (vsock data, console
     /// input, frames). Call it after feeding a device; the run loop calls it every turn.
     pub fn poll_devices(&mut self) {
-        Bus::Local(self).poll_pci();
+        Bus::Local(self).pci(PciHost::poll);
         for slot in Slot::all() {
             let (dev, mem) = self.device_and_mem(slot);
             if let Some(raised) = dev.map(|d| d.poll(mem)) {
@@ -661,12 +735,15 @@ impl LinuxMachine {
             serial: Mutex::new(self.serial),
             pci: Mutex::new(self.pci),
             pm: Mutex::new(self.pm),
-            vsock: Port::new(self.vsock, &mut mem),
-            console: self.console.map(|d| Port::new(d, &mut mem)),
-            blk_root: self.blk_root.map(|d| Port::new(d, &mut mem)),
-            blk_data: self.blk_data.map(|d| Port::new(d, &mut mem)),
-            fs: self.fs.map(|d| Port::new(d, &mut mem)),
-            net: self.net.map(|d| Port::new(d, &mut mem)),
+            ports: VirtioPorts::new(VirtioDevices {
+                vsock: self.vsock,
+                console: self.console,
+                blk_root: self.blk_root,
+                blk_data: self.blk_data,
+                fs: self.fs,
+                lease_fs: self.lease_fs,
+                net: self.net,
+            }, &mut mem),
             input: self.input.map(|d| MmioPort::new(d, &mut mem)),
             hyperv: self.hyperv,
             tpm: self.tpm.map(Mutex::new),
@@ -692,9 +769,11 @@ impl LinuxMachine {
             return Ok(step);
         }
         self.cmdline_limit = None;
+        self.gpu_slot = None;
         self.resume_clock();
         self.irq.tick(now_ns);
         self.poll_devices();
+        if self.pci.assignment_faulted() { return Err(VmmError::Hv(-5)); }
         let mut entry = Entry::Local(backend, vcpu);
         let step = state.step(v, &mut Bus::Local(self), &mut entry, || now_ns, true)?;
         self.vcpus[v] = state;
@@ -724,6 +803,91 @@ pub type Port<D> = MmioPort<VirtioMmio<D>>;
 impl<D: MmioDevice> MmioPort<D> {
     fn new(dev: D, mem: &mut GuestMemory) -> Mutex<Self> {
         Mutex::new(Self { dev, mem: mem.shared_view() })
+    }
+}
+
+/// Keep the host backends provided by this clone. Each filesystem's wire tag
+/// must still select the role of the supplied backend.
+fn restore_virtio(r: &mut StateReader<'_>, vsock: &mut VirtioMmio<VirtioVsockDevice>,
+    console: &mut Option<VirtioMmio<VirtioConsoleDevice>>, disks: [&mut Option<Blk>; 2],
+    filesystems: [&mut Option<VirtioMmio<VirtioFsDevice>>; 2]) -> Result<(), SnapError> {
+    vsock.load(r)?;
+    if let Some(console) = console {
+        console.load(r)?;
+    }
+    for disk in disks.into_iter().flatten() {
+        disk.load(r)?;
+    }
+    for fs in filesystems.into_iter().flatten() {
+        let tag = fs.device().tag();
+        fs.load(r)?;
+        if fs.device().tag() != tag {
+            return Err(SnapError::Layout);
+        }
+    }
+    Ok(())
+}
+
+/// Per-device locks and independent address maps on both SMP architectures.
+struct VirtioPorts {
+    vsock: Mutex<Port<VirtioVsockDevice>>,
+    console: Option<Mutex<Port<VirtioConsoleDevice>>>,
+    blk_root: Option<Mutex<Port<AsyncBlkDevice>>>,
+    blk_data: Option<Mutex<Port<AsyncBlkDevice>>>,
+    fs: Option<Mutex<Port<VirtioFsDevice>>>,
+    lease_fs: Option<Mutex<Port<VirtioFsDevice>>>,
+    net: Option<Mutex<Port<VirtioNetDevice>>>,
+}
+
+fn visit<D: MmioDevice, R>(port: &Mutex<MmioPort<D>>, access: impl FnOnce(&mut dyn MmioDevice, &mut GuestMemory) -> R) -> R {
+    let mut port = lock(port);
+    let MmioPort { dev, mem } = &mut *port;
+    access(dev, mem)
+}
+
+impl VirtioPorts {
+    fn new(devices: VirtioDevices, mem: &mut GuestMemory) -> Self {
+        Self {
+            vsock: Port::new(devices.vsock, mem),
+            console: devices.console.map(|d| Port::new(d, mem)),
+            blk_root: devices.blk_root.map(|d| Port::new(d, mem)),
+            blk_data: devices.blk_data.map(|d| Port::new(d, mem)),
+            fs: devices.fs.map(|d| Port::new(d, mem)),
+            lease_fs: devices.lease_fs.map(|d| Port::new(d, mem)),
+            net: devices.net.map(|d| Port::new(d, mem)),
+        }
+    }
+
+    fn device<R>(&self, slot: DeviceSlot, access: impl FnOnce(&mut dyn MmioDevice, &mut GuestMemory) -> R) -> Option<R> {
+        Some(match slot {
+            DeviceSlot::Vsock => visit(&self.vsock, access),
+            DeviceSlot::Console => visit(self.console.as_ref()?, access),
+            DeviceSlot::BlkRoot => visit(self.blk_root.as_ref()?, access),
+            DeviceSlot::BlkData => visit(self.blk_data.as_ref()?, access),
+            DeviceSlot::Fs => visit(self.fs.as_ref()?, access),
+            DeviceSlot::LeaseFs => visit(self.lease_fs.as_ref()?, access),
+            DeviceSlot::Net => visit(self.net.as_ref()?, access),
+        })
+    }
+
+    fn save(&self, out: &mut Vec<u8>) -> Result<(), SnapError> {
+        lock(&self.vsock).dev.save(out)?;
+        if let Some(console) = &self.console {
+            lock(console).dev.save(out)?;
+        }
+        for disk in [&self.blk_root, &self.blk_data].into_iter().flatten() {
+            lock(disk).dev.save(out)?;
+        }
+        for fs in [&self.fs, &self.lease_fs].into_iter().flatten() {
+            lock(fs).dev.save(out)?;
+        }
+        Ok(())
+    }
+
+    fn join_io(&self) {
+        for disk in [&self.blk_root, &self.blk_data].into_iter().flatten() {
+            lock(disk).dev.device_mut().shutdown();
+        }
     }
 }
 
@@ -780,12 +944,7 @@ pub struct DeviceBus {
     serial: Mutex<Uart16550>,
     pci: Mutex<PciHost>,
     pm: Mutex<PowerManagement>,
-    vsock: Mutex<Port<VirtioVsockDevice>>,
-    console: Option<Mutex<Port<VirtioConsoleDevice>>>,
-    blk_root: Option<Mutex<Port<AsyncBlkDevice>>>,
-    blk_data: Option<Mutex<Port<AsyncBlkDevice>>>,
-    fs: Option<Mutex<Port<VirtioFsDevice>>>,
-    net: Option<Mutex<Port<VirtioNetDevice>>>,
+    ports: VirtioPorts,
     input: Option<Mutex<MmioPort<VirtioInputDevice>>>,
     hyperv: Option<HyperV>,
     tpm: Option<Mutex<Vtpm>>,
@@ -810,7 +969,7 @@ impl DeviceBus {
     }
 
     pub fn vsock(&self) -> std::sync::MutexGuard<'_, Port<VirtioVsockDevice>> {
-        lock(&self.vsock)
+        lock(&self.ports.vsock)
     }
 
     /// The supervisor can resize a running display after the move to SMP.
@@ -861,7 +1020,7 @@ impl DeviceBus {
     /// Save a quiescent machine after joining the vCPU and device threads. The
     /// caller freezes its backend only after this succeeds and drops the handles.
     pub fn save_state(&self, cpus: &mut [LinuxVcpu], now_ns: u64) -> Result<MachineState, VmmError> {
-        if self.net.is_some() || self.header.slots & (1 << DeviceSlot::Net as u32) != 0 {
+        if self.ports.net.is_some() || self.header.slots & (1 << DeviceSlot::Net as u32) != 0 {
             return Err(SnapError::Invalid.into());
         }
         if cpus.len() != self.wake.len() || cpus.iter().enumerate().any(|(id, cpu)| {
@@ -894,16 +1053,7 @@ impl DeviceBus {
         self.unhandled_msrs.load(Ordering::Relaxed).save(&mut out)?;
         lock(&self.serial).save(&mut out)?;
         lock(&self.pci).save(&mut out)?;
-        lock(&self.vsock).dev.save(&mut out)?;
-        if let Some(console) = &self.console {
-            lock(console).dev.save(&mut out)?;
-        }
-        for disk in [&self.blk_root, &self.blk_data].into_iter().flatten() {
-            lock(disk).dev.save(&mut out)?;
-        }
-        if let Some(fs) = &self.fs {
-            lock(fs).dev.save(&mut out)?;
-        }
+        self.ports.save(&mut out)?;
         if let Some(input) = &self.input {
             lock(input).dev.save(&mut out)?;
         }
@@ -921,9 +1071,11 @@ impl DeviceBus {
 
     /// The supervisor calls this after joining all guest and device threads.
     pub fn join_io(&self) {
-        for disk in [&self.blk_root, &self.blk_data].into_iter().flatten() {
-            lock(disk).dev.device_mut().shutdown();
+        if matches!(self.stopped.load(Ordering::Acquire), Self::SHUTDOWN | Self::RESET) {
+            let assignment = lock(&self.pci).take_assignment();
+            drop(assignment);
         }
+        self.ports.join_io();
         lock(&self.pci).stop();
     }
 
@@ -964,20 +1116,10 @@ impl DeviceBus {
     }
 
     fn device<R>(&self, slot: Slot, access: impl FnOnce(&mut dyn MmioDevice, &mut GuestMemory) -> R) -> Option<R> {
-        fn visit<D: MmioDevice, R>(port: &Mutex<MmioPort<D>>, access: impl FnOnce(&mut dyn MmioDevice, &mut GuestMemory) -> R) -> R {
-            let mut port = lock(port);
-            let MmioPort { dev, mem } = &mut *port;
-            access(dev, mem)
+        match slot {
+            Slot::Input => Some(visit(self.input.as_ref()?, access)),
+            Slot::Fixed(slot) => self.ports.device(slot, access),
         }
-        Some(match slot {
-            Slot::Fixed(DeviceSlot::Vsock) => visit(&self.vsock, access),
-            Slot::Fixed(DeviceSlot::Console) => visit(self.console.as_ref()?, access),
-            Slot::Fixed(DeviceSlot::BlkRoot) => visit(self.blk_root.as_ref()?, access),
-            Slot::Fixed(DeviceSlot::BlkData) => visit(self.blk_data.as_ref()?, access),
-            Slot::Fixed(DeviceSlot::Fs) => visit(self.fs.as_ref()?, access),
-            Slot::Fixed(DeviceSlot::Net) => visit(self.net.as_ref()?, access),
-            Slot::Input => visit(self.input.as_ref()?, access),
-        })
     }
 
     fn signal(&self, slot: Slot, raised: bool, pending: bool) {
@@ -991,7 +1133,15 @@ impl DeviceBus {
 
     /// Returns true if there may be new guest data for the vsock bridge.
     pub fn poll_devices(&self) -> bool {
-        Bus::Shared(self).poll_pci();
+        // A failed interrupt worker may be the only event while every
+        // vCPU is parked outside the hypervisor. Wake them all to exit.
+        if Bus::Shared(self).pci(|pci| {
+            pci.poll();
+            pci.assignment_faulted()
+        }) {
+            self.stop();
+            return false;
+        }
         let mut vsock_work = false;
         for slot in Slot::all() {
             self.device(slot, |d, mem| {
@@ -1006,7 +1156,7 @@ impl DeviceBus {
 
     pub fn take_console(&self) -> Vec<u8> {
         let mut out = lock(&self.serial).take_tx();
-        if let Some(port) = &self.console {
+        if let Some(port) = &self.ports.console {
             out.extend(lock(port).dev.device_mut().take_output());
         }
         out
@@ -1036,14 +1186,18 @@ impl LinuxVcpu {
     /// Step on the owning thread. Sample the guest clock after the potentially
     /// long guest entry, so newly programmed timers start at the actual exit.
     pub fn run_once(&mut self, now_ns: impl FnOnce() -> u64) -> Result<VcpuStep, VmmError> {
+        Ok(self.run_active(now_ns)?.unwrap_or_else(|| {
+            if self.bus.stopped.load(Ordering::Acquire) == DeviceBus::RESET { VcpuStep::Reset } else { VcpuStep::Shutdown }
+        }))
+    }
+
+    /// Like run_once, returning None when this CPU only observed a stop
+    /// requested by a peer or the host. Only the exiting CPU reports a crash.
+    pub fn run_active(&mut self, now_ns: impl FnOnce() -> u64) -> Result<Option<VcpuStep>, VmmError> {
         let wake = &self.bus.wake[self.id];
         wake.thread.get_or_init(std::thread::current);
         let pending = wake.state.swap(Wake::RUNNING, Ordering::AcqRel) == Wake::PENDING;
-        match self.bus.stopped.load(Ordering::Acquire) {
-            DeviceBus::RUNNING => {}
-            DeviceBus::RESET => return Ok(VcpuStep::Reset),
-            _ => return Ok(VcpuStep::Shutdown),
-        }
+        if self.bus.stopped() { return Ok(None); }
         let step = self.state.step(self.id, &mut Bus::Shared(&self.bus), &mut Entry::Owned(&mut *self.handle), now_ns, pending)?;
         if matches!(step, VcpuStep::Shutdown | VcpuStep::Reset) {
             let reason = if step == VcpuStep::Reset { DeviceBus::RESET } else { DeviceBus::SHUTDOWN };
@@ -1055,7 +1209,7 @@ impl LinuxVcpu {
             // Do not overwrite an interrupt or stop that raced the halt.
             let _ = wake.state.compare_exchange(Wake::RUNNING, Wake::PARKED, Ordering::AcqRel, Ordering::Acquire);
         }
-        Ok(step)
+        Ok(Some(step))
     }
 
     /// The general registers as the last exit left them: what a guest that died shows of its
@@ -1237,10 +1391,6 @@ impl Bus<'_> {
         self.pci(|pci| pci.gpu.as_mut().is_some_and(|gpu| gpu.set_display_mode(width, height, refresh_hz)))
     }
 
-    fn poll_pci(&mut self) {
-        self.pci(PciHost::poll);
-    }
-
     fn pm<R>(&mut self, f: impl FnOnce(&mut PowerManagement) -> R) -> R {
         match self {
             Self::Local(m) => f(&mut m.pm),
@@ -1351,7 +1501,7 @@ impl Bus<'_> {
                 Self::Shared(b) => {
                     // Queue service can copy a large payload. The event thread
                     // owns block submissions, completions and file requests.
-                    if offset == reg::QUEUE_NOTIFY && size == 4 && matches!(slot, Slot::Fixed(DeviceSlot::BlkRoot | DeviceSlot::BlkData | DeviceSlot::Fs)) {
+                    if offset == reg::QUEUE_NOTIFY && size == 4 && matches!(slot, Slot::Fixed(DeviceSlot::BlkRoot | DeviceSlot::BlkData | DeviceSlot::Fs | DeviceSlot::LeaseFs)) {
                         b.notify.notify();
                         return;
                     }
@@ -1440,16 +1590,21 @@ impl Bus<'_> {
     }
 }
 
+fn drain_completion(run: &mut VcpuRunState, handle: &mut dyn VcpuHandle) -> Result<(), VmmError> {
+    // All backends complete the previous exit before testing the kick
+    // and before executing another guest instruction.
+    handle.kicker()();
+    handle.run(run)?;
+    if run.exit_reason != VcpuExitReason::Interrupted as u32 || run.complete_pending != 0 {
+        return Err(SnapError::Busy.into());
+    }
+    Ok(())
+}
+
 impl VcpuState {
     fn drain(&mut self, handle: &mut dyn VcpuHandle) -> Result<(), VmmError> {
         if self.run.complete_pending != 0 {
-            // Both backends complete the previous exit before testing the kick
-            // and before executing another guest instruction.
-            handle.kicker()();
-            handle.run(&mut self.run)?;
-            if self.run.exit_reason != VcpuExitReason::Interrupted as u32 || self.run.complete_pending != 0 {
-                return Err(SnapError::Busy.into());
-            }
+            drain_completion(&mut self.run, handle)?;
             self.ready_for_irq = self.run.ready_for_irq != 0;
         }
         Ok(())
@@ -1581,6 +1736,21 @@ fn real_mode_sregs(vector: u8, apic_base: u64) -> VcpuSregs {
     }
 }
 
+mod arm_smp;
+pub use arm_smp::{ArmDeviceBus, ArmLinuxVcpu};
+
+#[derive(Clone, Copy, Default)]
+struct ArmStart {
+    pc: u64,
+    context: u64,
+}
+
+#[derive(Clone, Copy, Default)]
+struct ArmTimer {
+    ctl: u64,
+    cval: u64,
+}
+
 /// One arm64 vCPU between turns.
 #[derive(Clone, Copy, Default)]
 struct VcpuArm64 {
@@ -1588,9 +1758,9 @@ struct VcpuArm64 {
     /// `Halted` in `WFI`; `WaitForSipi` while off, until PSCI `CPU_ON`.
     power: Power,
     /// `CPU_ON`'s entry point and context, until the vCPU starts there.
-    start: Option<(u64, u64)>,
+    start: Option<ArmStart>,
     /// `CNTV_CTL_EL0` and `CNTV_CVAL_EL0` when it last entered `WFI`.
-    timer: (u64, u64),
+    timer: ArmTimer,
 }
 
 impl VcpuArm64 {
@@ -1609,33 +1779,51 @@ fn counter_ns(ticks: u64, hz: u64) -> u64 {
     (u128::from(ticks) * 1_000_000_000).div_ceil(u128::from(hz)).min(u128::from(u64::MAX)) as u64
 }
 
-/// The arm64 Linux machine: RAM, the emulated GICv3, the UART and the VirtIO-MMIO devices of
+/// The arm64 Linux machine: RAM, the emulated GIC, the UART and the VirtIO-MMIO devices of
 /// the memory map in [`crate::boot_linux_arm64`].
 ///
 /// [`LinuxMachineArm64::new`] maps RAM through the [`HypervisorBackend`], builds the devices,
 /// loads the kernel and creates the vCPUs (vCPU 0 at the kernel entry, the others off until
 /// PSCI `CPU_ON`). The host then calls [`LinuxMachineArm64::run_vcpu_once`] per vCPU: it lets
 /// the devices work, sets the vCPU's virtual IRQ line and timer mask from the GIC, enters the
-/// guest and routes the exit: `HVC` and `SMC` to PSCI, `ICC_*_EL1` traps to the GIC's CPU
+/// guest and routes the exit: `HVC` and `SMC` to PSCI, `ICC_*_EL1` traps to a GICv3's CPU
 /// interface, MMIO to the GIC, the UART and the VirtIO slots, and `WFI` to a halt until an
 /// interrupt is due.
 pub struct LinuxMachineArm64 {
     pub mem: GuestMemory,
-    pub gic: Gic,
-    pub serial: Uart16550,
+    control: ArmControl,
+    pci: Option<ArmPci>,
+    notify: Arc<Notify>,
     pub vsock: VirtioMmio<VirtioVsockDevice>,
     pub console: Option<VirtioMmio<VirtioConsoleDevice>>,
     pub blk_root: Option<Blk>,
     pub blk_data: Option<Blk>,
     pub fs: Option<VirtioMmio<VirtioFsDevice>>,
+    pub lease_fs: Option<VirtioMmio<VirtioFsDevice>>,
     pub net: Option<VirtioMmio<VirtioNetDevice>>,
+}
+
+/// PSCI power state, interrupt delivery and the UART share a short critical
+/// section on SMP. VirtIO queue processing and guest entry are independent.
+pub struct ArmControl {
+    pub gic: Gic,
+    pub serial: Uart16550,
     vcpus: Vec<VcpuArm64>,
-    counter_hz: u64,
+    header: crate::snapshot::ArmHeader,
     /// The UART's interrupt output, so each rising edge pulses its SPI.
     uart_irq: bool,
     stop: Option<VcpuStep>,
     /// Trapped system registers nobody models (read as 0, writes dropped).
     pub unhandled_sysregs: u64,
+}
+
+impl std::ops::Deref for LinuxMachineArm64 {
+    type Target = ArmControl;
+    fn deref(&self) -> &Self::Target { &self.control }
+}
+
+impl std::ops::DerefMut for LinuxMachineArm64 {
+    fn deref_mut(&mut self) -> &mut Self::Target { &mut self.control }
 }
 
 impl LinuxMachineArm64 {
@@ -1647,6 +1835,16 @@ impl LinuxMachineArm64 {
     /// is the host's physical one, and [`Self::run_vcpu_once`]'s `now_ns` is that counter in
     /// nanoseconds. Block I/O completions call `notify`.
     pub fn new_with_notify(backend: &mut dyn HypervisorBackend, cfg: &LinuxVmConfig, kernel: &[u8], initrd: Option<&[u8]>, devices: LinuxDevices, counter_hz: u64, notify: Arc<Notify>) -> Result<Self, VmmError> {
+        Self::boot(backend, cfg, kernel, initrd, devices, counter_hz, notify, false)
+    }
+
+    /// Boot with an empty PCI host. Linux can enumerate the bridge now and
+    /// rescan for an endpoint after a GPU lease restores this machine.
+    pub fn new_with_pcie(backend: &mut dyn HypervisorBackend, cfg: &LinuxVmConfig, kernel: &[u8], initrd: Option<&[u8]>, devices: LinuxDevices, counter_hz: u64, notify: Arc<Notify>) -> Result<Self, VmmError> {
+        Self::boot(backend, cfg, kernel, initrd, devices, counter_hz, notify, true)
+    }
+
+    fn boot(backend: &mut dyn HypervisorBackend, cfg: &LinuxVmConfig, kernel: &[u8], initrd: Option<&[u8]>, devices: LinuxDevices, counter_hz: u64, notify: Arc<Notify>, with_pcie: bool) -> Result<Self, VmmError> {
         let caps = backend.caps()?;
         if caps.abi_version != HV_ABI_VERSION {
             return Err(VmmError::Config("unsupported hypervisor ABI"));
@@ -1661,37 +1859,83 @@ impl LinuxMachineArm64 {
             return Err(VmmError::Config("the generic timer has no frequency"));
         }
         let ram_bytes = RamLayout::for_ram_bytes(cfg.ram_bytes).total();
+        let root = with_pcie.then(|| PcieRoot::new(ram_bytes, caps.phys_addr_bits)).transpose()?;
         let ram = backend.map_ram(RAM_BASE, ram_bytes, VM_MEM_READ | VM_MEM_WRITE | VM_MEM_EXEC)?;
         if ram.len() as u64 != ram_bytes {
             return Err(VmmError::Layout("wrong RAM slot length"));
         }
         let mut mem = GuestMemory::new();
         mem.add_slot(RAM_BASE, ram)?;
-        let slots = cfg.device_slots(devices.root_disk.is_some(), devices.data_disk.is_some(), devices.fs.is_some());
-        let spec = LinuxBootSpecArm64 { kernel, initrd, cmdline: &cfg.cmdline, ram_bytes, vcpu_count: cfg.vcpu_count, virtio: &slots };
-        let loaded = load_linux_arm64(&mut mem, &spec)?;
-        let VirtioDevices { vsock, console, blk_root, blk_data, fs, net } = VirtioDevices::new(cfg, devices, &notify)?;
         for id in 0..cfg.vcpu_count {
             backend.create_vcpu(id)?;
         }
+        let gic = backend.guest_gic(&mut mem, RAM_BASE..RAM_BASE + ram_bytes)?;
+        if gic == Version::V2 && cfg.vcpu_count as usize > GICV2_MAX_CPUS {
+            return Err(VmmError::Config("a GICv2 guest has at most 8 vCPUs"));
+        }
+        let slots = cfg.device_slots(&devices);
+        let spec = LinuxBootSpecArm64 { kernel, initrd, cmdline: &cfg.cmdline, ram_bytes, vcpu_count: cfg.vcpu_count, gic, virtio: &slots };
+        let loaded = load_with_pcie(&mut mem, &spec, root.as_ref())?;
+        let header = crate::snapshot::ArmHeader { vcpus: cfg.vcpu_count, ram_bytes, slots: slot_bitmap(&slots), counter_hz, now_ns: 0, gic: gic as u32 };
+        let mut machine = Self::with_devices(header, cfg, devices, notify)?;
+        machine.mem = mem;
+        machine.pci = root.map(|root| ArmPci { root, endpoint: ArmEndpoint::Vacant });
         backend.set_regs_arm64(0, &loaded.regs)?;
-        let mut vcpus = vec![VcpuArm64 { power: Power::WaitForSipi, ..VcpuArm64::default() }; cfg.vcpu_count as usize];
+        Ok(machine)
+    }
+
+    /// Install one fresh endpoint on a restored, still paused PCI template.
+    /// The caller supplies its clone's mapper and a GPU wired to its notifier.
+    pub fn attach_gpu(&mut self, backend: &mut dyn HypervisorBackend, gpu: VirtioGpu) -> Result<(), VmmError> {
+        if !matches!(self.pci.as_ref().map(|pci| &pci.endpoint), Some(ArmEndpoint::Restored)) {
+            return Err(VmmError::Config("GPU attachment requires a fresh clone of an empty PCI host"));
+        }
+        self.install_gpu(backend, gpu)
+    }
+
+    pub(crate) fn install_gpu(&mut self, backend: &mut dyn HypervisorBackend, gpu: VirtioGpu) -> Result<(), VmmError> {
+        let host = self.pci.as_mut().ok_or(VmmError::Config("missing PCI host"))?;
+        if matches!(host.endpoint, ArmEndpoint::Gpu(_)) {
+            return Err(VmmError::Config("GPU already attached"));
+        }
+        let caps = backend.caps()?;
+        if caps.abi_version != HV_ABI_VERSION || caps.backend != HvBackendKind::Arm64El2 as u32 {
+            return Err(VmmError::Config("invalid ARM GPU hypervisor"));
+        }
+        let gpu = host.root.attach(gpu, &mut self.mem, self.control.header.ram_bytes, caps.phys_addr_bits)?;
+        host.endpoint = ArmEndpoint::Gpu(Box::new(Mutex::new(gpu)));
+        Ok(())
+    }
+
+    fn with_devices(header: crate::snapshot::ArmHeader, cfg: &LinuxVmConfig, devices: LinuxDevices, notify: Arc<Notify>) -> Result<Self, VmmError> {
+        let VirtioDevices { vsock, console, blk_root, blk_data, fs, lease_fs, net } = VirtioDevices::new(cfg, devices, &notify)?;
+        let mut vcpus = vec![VcpuArm64 { power: Power::WaitForSipi, ..VcpuArm64::default() }; header.vcpus as usize];
         vcpus[0].power = Power::Running;
+        let gic = match Version::from_u32(header.gic) {
+            Some(Version::V3) => Gic::new(vcpus.len(), GICD_BASE, GICR_BASE),
+            Some(Version::V2) if vcpus.len() <= GICV2_MAX_CPUS => Gic::new_v2(vcpus.len(), GICD_BASE, GICC_BASE),
+            _ => return Err(VmmError::Config("no such GIC")),
+        };
         Ok(Self {
-            mem,
-            gic: Gic::new(vcpus.len(), GICD_BASE, GICR_BASE),
-            serial: Uart16550::new(),
+            mem: GuestMemory::new(),
+            pci: None,
+            control: ArmControl {
+                gic,
+                serial: Uart16550::new(),
+                vcpus,
+                header,
+                uart_irq: false,
+                stop: None,
+                unhandled_sysregs: 0,
+            },
+            notify,
             vsock,
             console,
             blk_root,
             blk_data,
             fs,
+            lease_fs,
             net,
-            vcpus,
-            counter_hz,
-            uart_irq: false,
-            stop: None,
-            unhandled_sysregs: 0,
         })
     }
 
@@ -1703,6 +1947,7 @@ impl LinuxMachineArm64 {
             DeviceSlot::BlkRoot => self.blk_root.as_mut().map(|d| d as &mut dyn MmioDevice),
             DeviceSlot::BlkData => self.blk_data.as_mut().map(|d| d as &mut dyn MmioDevice),
             DeviceSlot::Fs => self.fs.as_mut().map(|d| d as &mut dyn MmioDevice),
+            DeviceSlot::LeaseFs => self.lease_fs.as_mut().map(|d| d as &mut dyn MmioDevice),
             DeviceSlot::Net => self.net.as_mut().map(|d| d as &mut dyn MmioDevice),
         };
         (dev, &mut self.mem)
@@ -1711,6 +1956,9 @@ impl LinuxMachineArm64 {
     /// Lets every device place what the host queued for the guest (vsock data, console
     /// input, block completions). Call it after feeding a device; the run loop calls it every turn.
     pub fn poll_devices(&mut self) {
+        if let Some(pci) = &self.pci {
+            pci.visit(Pcie::poll, |levels| self.control.gic.set_levels(levels));
+        }
         for slot in DeviceSlot::ALL {
             let (dev, mem) = self.device_and_mem(slot);
             if dev.is_some_and(|d| d.poll(mem)) {
@@ -1726,14 +1974,6 @@ impl LinuxMachineArm64 {
         taken
     }
 
-    fn uart_edge(&mut self) {
-        let level = self.serial.irq_level();
-        if level && !self.uart_irq {
-            self.gic.pulse(UART_INTID);
-        }
-        self.uart_irq = level;
-    }
-
     /// One turn of vCPU `vcpu`, at guest time `now_ns`.
     pub fn run_vcpu_once(&mut self, backend: &mut dyn HypervisorBackend, vcpu: u32, now_ns: u64) -> Result<VcpuStep, VmmError> {
         let v = vcpu as usize;
@@ -1744,32 +1984,153 @@ impl LinuxMachineArm64 {
             return Ok(step);
         }
         self.poll_devices();
-        let power = self.vcpus[v].power;
-        match power {
-            Power::Running => {}
-            Power::Halted if self.wakes(v, now_ns) => self.vcpus[v].power = Power::Running,
-            Power::Halted => return Ok(VcpuStep::Halted { wake_at_ns: self.timer_deadline(v) }),
-            Power::WaitForSipi => {
-                let Some((pc, context)) = self.vcpus[v].start else { return Ok(VcpuStep::WaitingForSipi) };
-                // Every PSCI power cycle starts with fresh architectural state.
-                backend.set_regs_arm64(vcpu, &boot_regs(vcpu, pc, context))?;
-                self.vcpus[v] = VcpuArm64::default();
+        let mut run = match self.control.prepare(v, Some(now_ns)) {
+            Ok(run) => run,
+            Err(step) => return Ok(step),
+        };
+        if let Some(ArmStart { pc, context }) = self.vcpus[v].start {
+            backend.set_regs_arm64(vcpu, &boot_regs(vcpu, pc, context))?;
+            self.vcpus[v] = VcpuArm64::default();
+        }
+        if let Some(pci) = &mut self.pci {
+            if matches!(pci.endpoint, ArmEndpoint::Restored) {
+                pci.endpoint = ArmEndpoint::Vacant;
+            }
+        }
+        backend.run(vcpu, &mut run)?;
+        let io = ArmIo::decode(&run).map(|io| {
+            let (dev, mem) = self.device_and_mem(io.slot);
+            dev.map(|d| io.access(d, mem)).unwrap_or_default()
+        }).or_else(|| self.pci.as_ref()?.mmio(&run, |levels| self.control.gic.set_levels(levels)));
+        Ok(self.control.complete(v, run, now_ns, io))
+    }
+}
+
+struct ArmPci {
+    root: PcieRoot,
+    endpoint: ArmEndpoint,
+}
+
+enum ArmEndpoint {
+    Vacant,
+    /// Only the interval between a validated restore and the first guest entry.
+    Restored,
+    Gpu(Box<Mutex<Pcie>>),
+}
+
+impl ArmPci {
+    /// Preserve the order of INTx changes across concurrent MMIO and polling.
+    /// The publisher changes GIC state while the device is still locked and
+    /// dispatches any kicks after releasing both locks.
+    fn visit<R>(&self, work: impl FnOnce(&mut Pcie) -> R, publish: impl FnOnce(u32)) -> Option<R> {
+        let ArmEndpoint::Gpu(gpu) = &self.endpoint else { return None };
+        let mut gpu = lock(gpu);
+        let before = gpu.levels();
+        let result = work(&mut gpu);
+        let after = gpu.levels();
+        if after != before {
+            publish(after);
+        }
+        Some(result)
+    }
+
+    fn mmio(&self, run: &VcpuRunState, publish: impl FnOnce(u32)) -> Option<ArmReply> {
+        let write = match VcpuExitReason::from_u32(run.exit_reason)? {
+            VcpuExitReason::MmioRead => None,
+            VcpuExitReason::MmioWrite => Some(run.data),
+            _ => return None,
+        };
+        let (addr, size) = (run.gpa_or_port, run.access_size);
+        if !matches!(size, 1 | 2 | 4 | 8) || !self.root.contains(addr) {
+            return None;
+        }
+        let value = self.visit(|gpu| gpu.mmio(addr, size, write), publish)
+            .unwrap_or_else(|| if write.is_some() { 0 } else { u64::MAX >> (64 - 8 * size) });
+        Some(ArmReply { value, pulse: None })
+    }
+}
+
+/// A fixed MMIO window can be served entirely under its device lock.
+struct ArmIo {
+    slot: DeviceSlot,
+    offset: u64,
+    size: u8,
+    write: Option<u64>,
+}
+
+#[derive(Default)]
+struct ArmReply {
+    value: u64,
+    pulse: Option<u32>,
+}
+
+impl ArmIo {
+    fn decode(run: &VcpuRunState) -> Option<Self> {
+        let write = match VcpuExitReason::from_u32(run.exit_reason)? {
+            VcpuExitReason::MmioRead => None,
+            VcpuExitReason::MmioWrite => Some(run.data),
+            _ => return None,
+        };
+        let (slot, offset) = virtio_slot_at(run.gpa_or_port)?;
+        Some(Self { slot, offset, size: run.access_size.clamp(1, 8), write })
+    }
+
+    fn access(&self, dev: &mut dyn MmioDevice, mem: &mut GuestMemory) -> ArmReply {
+        if let Some(value) = self.write {
+            let raised = dev.mmio_write(self.offset, self.size, value, mem);
+            ArmReply { value: 0, pulse: raised.then(|| virtio_intid(self.slot)) }
+        } else {
+            ArmReply { value: dev.mmio_read(self.offset, self.size), pulse: None }
+        }
+    }
+}
+
+impl ArmControl {
+    fn uart_edge(&mut self) {
+        let level = self.serial.irq_level();
+        if level && !self.uart_irq {
+            self.gic.pulse(UART_INTID);
+        }
+        self.uart_irq = level;
+    }
+
+    fn prepare(&mut self, v: usize, now_ns: Option<u64>) -> Result<VcpuRunState, VcpuStep> {
+        // The SMP event loop has already latched any due timers before waking us.
+        if self.vcpus[v].power == Power::Halted {
+            if let Some(now) = now_ns {
+                self.fire_due(v, now);
             }
         }
         let mut run = self.vcpus[v].run;
+        match self.vcpus[v].power {
+            Power::Running => {}
+            Power::Halted if self.gic.pending(v).is_some() => self.vcpus[v].power = Power::Running,
+            Power::Halted => return Err(VcpuStep::Halted { wake_at_ns: self.timer_deadline(v) }),
+            Power::WaitForSipi if self.vcpus[v].start.is_none() => return Err(VcpuStep::WaitingForSipi),
+            Power::WaitForSipi => run = VcpuRunState::default(),
+        }
         run.request_irq_window = self.irq_lines(v);
-        backend.run(vcpu, &mut run)?;
+        Ok(run)
+    }
+
+    fn complete(&mut self, v: usize, mut run: VcpuRunState, now_ns: u64, io: Option<ArmReply>) -> VcpuStep {
         run.complete_pending = 0;
         run.request_irq_window = 0;
         let size = run.access_size.clamp(1, 8);
         let step = match VcpuExitReason::from_u32(run.exit_reason) {
             Some(VcpuExitReason::MmioRead) => {
-                run.data = self.mmio(run.gpa_or_port, size, None);
+                run.data = io.map_or_else(|| self.mmio(v, run.gpa_or_port, size, None), |reply| reply.value);
                 run.complete_pending = 1;
                 VcpuStep::Continue
             }
             Some(VcpuExitReason::MmioWrite) => {
-                self.mmio(run.gpa_or_port, size, Some(run.data));
+                if let Some(reply) = io {
+                    if let Some(irq) = reply.pulse {
+                        self.gic.pulse(irq);
+                    }
+                } else {
+                    self.mmio(v, run.gpa_or_port, size, Some(run.data));
+                }
                 VcpuStep::Continue
             }
             Some(VcpuExitReason::Hvc | VcpuExitReason::Smc) => self.psci(v, &mut run),
@@ -1790,7 +2151,7 @@ impl LinuxMachineArm64 {
         if matches!(step, VcpuStep::Shutdown | VcpuStep::Reset) {
             self.stop = Some(step);
         }
-        Ok(step)
+        step
     }
 
     /// The `VCPU_ARM64_*` lines for vCPU `v`'s next entry.
@@ -1805,8 +2166,8 @@ impl LinuxMachineArm64 {
         lines
     }
 
-    fn mmio(&mut self, gpa: u64, size: u8, write: Option<u64>) -> u64 {
-        if let Some(value) = self.gic.mmio(gpa, usize::from(size), write) {
+    fn mmio(&mut self, v: usize, gpa: u64, size: u8, write: Option<u64>) -> u64 {
+        if let Some(value) = self.gic.mmio_from(v, gpa, usize::from(size), write) {
             return value;
         }
         if let Some(offset) = gpa.checked_sub(UART_BASE).filter(|&offset| offset < UART_SIZE) {
@@ -1821,13 +2182,6 @@ impl LinuxMachineArm64 {
             };
             self.uart_edge();
             return value;
-        }
-        let Some((slot, offset)) = virtio_slot_at(gpa) else { return 0 };
-        let (dev, mem) = self.device_and_mem(slot);
-        let Some(dev) = dev else { return 0 };
-        let Some(value) = write else { return dev.mmio_read(offset, size) };
-        if dev.mmio_write(offset, size, value, mem) {
-            self.gic.pulse(virtio_intid(slot));
         }
         0
     }
@@ -1846,7 +2200,11 @@ impl LinuxMachineArm64 {
             }
             Some(Psci::CpuOff) => {
                 self.gic.power_off(v);
-                self.vcpus[v].power = Power::WaitForSipi;
+                self.vcpus[v] = VcpuArm64 { power: Power::WaitForSipi, ..VcpuArm64::default() };
+                // A restart replaces this pending call with the CPU_ON register set.
+                // A snapshot instead drains it without re-entering the guest.
+                run.data = 0;
+                run.complete_pending = 1;
                 return VcpuStep::WaitingForSipi;
             }
             Some(Psci::Off) => return VcpuStep::Shutdown,
@@ -1857,12 +2215,16 @@ impl LinuxMachineArm64 {
         VcpuStep::Continue
     }
 
+    fn valid_entry(&self, pc: u64) -> bool {
+        pc % 4 == 0 && (RAM_BASE..RAM_BASE + self.header.ram_bytes).contains(&pc)
+    }
+
     fn cpu_on(&mut self, target: u64, pc: u64, context: u64) -> i64 {
-        let entry_ok = pc % 4 == 0 && self.mem.contains(pc, 4);
+        let entry_ok = self.valid_entry(pc);
         let Some(cpu) = cpu_index(target).and_then(|id| self.vcpus.get_mut(id)) else { return psci::INVALID_PARAMETERS };
         let result = cpu.psci_power().cpu_on(entry_ok);
         if result == 0 {
-            cpu.start = Some((pc, context));
+            cpu.start = Some(ArmStart { pc, context });
         }
         result
     }
@@ -1891,30 +2253,33 @@ impl LinuxMachineArm64 {
 
     /// `WFI` with the virtual timer's `CNTV_CTL_EL0` and `CNTV_CVAL_EL0`.
     fn wfi(&mut self, v: usize, ctl: u64, cval: u64, now_ns: u64) -> VcpuStep {
-        self.vcpus[v].timer = (ctl, cval);
+        self.vcpus[v].timer = ArmTimer { ctl, cval };
         // ENABLE and ISTATUS set, IMASK clear: it fired before the guest waited.
         if ctl & 7 == 5 && !self.gic.timer_in_flight(v) {
             self.gic.timer(v);
         }
-        if self.wakes(v, now_ns) {
+        self.fire_due(v, now_ns);
+        if self.gic.pending(v).is_some() {
             return VcpuStep::Continue;
         }
         self.vcpus[v].power = Power::Halted;
         VcpuStep::Halted { wake_at_ns: self.timer_deadline(v) }
     }
 
-    /// Whether halted vCPU `v` has an interrupt to take, once its timer fired if it is due.
-    fn wakes(&mut self, v: usize, now_ns: u64) -> bool {
-        if self.timer_deadline(v).is_some_and(|at| now_ns >= at) {
-            self.gic.timer(v);
+    /// Latch a due timer or return its next deadline.
+    fn fire_due(&mut self, v: usize, now_ns: u64) -> Option<u64> {
+        let at = self.timer_deadline(v)?;
+        if now_ns < at {
+            return Some(at);
         }
-        self.gic.pending(v).is_some()
+        self.gic.timer(v);
+        None
     }
 
     /// When vCPU `v`'s virtual timer fires, if it is enabled, unmasked and not in flight.
     fn timer_deadline(&self, v: usize) -> Option<u64> {
-        let (ctl, cval) = self.vcpus[v].timer;
-        (ctl & 3 == 1 && !self.gic.timer_in_flight(v)).then(|| counter_ns(cval, self.counter_hz))
+        let ArmTimer { ctl, cval } = self.vcpus[v].timer;
+        (ctl & 3 == 1 && !self.gic.timer_in_flight(v)).then(|| counter_ns(cval, self.header.counter_hz))
     }
 }
 
@@ -2128,6 +2493,51 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_preserves_distinct_source_and_optional_lease_devices() {
+        use crate::src_pack_fs::SourceMount;
+        use crate::virtio_fs::LeaseMount;
+        let devices = |lease: bool| LinuxDevices {
+            fs: Some(Box::new(SourceMount::default().fs())),
+            lease_fs: lease.then(|| Box::new(LeaseMount::default().fs()) as Box<dyn FsBackend>),
+            ..LinuxDevices::default()
+        };
+        let cfg = LinuxVmConfig { ram_bytes: 256 << 20, vcpu_count: 2, ..LinuxVmConfig::default() };
+        for lease in [false, true] {
+            let mut hv = MockHypervisor::new(2);
+            let mut m = LinuxMachine::new(&mut hv, &cfg, &bzimage(4096), None, devices(lease)).unwrap();
+            let expected = if lease { u64::from(u32::from_le_bytes(*b"leas")) } else { 0xffff_ffff };
+            let addr = DeviceSlot::LeaseFs.gpa() + reg::CONFIG;
+            assert_eq!(Bus::Local(&mut m).mmio_read(0, addr, 4, 0), expected);
+            m.fs.as_mut().unwrap().device_mut().errors = 7;
+            if let Some(fs) = &mut m.lease_fs {
+                fs.device_mut().errors = 13;
+            }
+            let (bus, mut cpus) = m.into_smp(&mut hv).unwrap();
+            assert_eq!(Bus::Shared(&bus).mmio_read(1, addr, 4, 0), expected);
+            bus.quiesce();
+            let saved = bus.save_state(&mut cpus, 0).unwrap();
+            drop(cpus);
+            drop(bus);
+            let template = Box::new(hv).freeze().unwrap();
+            let mut clone = template.spawn().unwrap();
+            assert!(matches!(LinuxMachine::restore(&mut *clone, &saved, devices(!lease)), Err(VmmError::Snapshot(SnapError::Layout))));
+            if lease {
+                let mut wrong_role = saved.clone();
+                let at = wrong_role.bytes.windows(LEASE_TAG.len()).position(|b| b == LEASE_TAG.as_bytes()).unwrap();
+                wrong_role.bytes[at..at + FS_TAG.len()].copy_from_slice(FS_TAG.as_bytes());
+                seal(&mut wrong_role.bytes).unwrap();
+                assert!(matches!(LinuxMachine::restore(&mut *clone, &wrong_role, devices(true)), Err(VmmError::Snapshot(SnapError::Layout))));
+            }
+            let restored = LinuxMachine::restore(&mut *clone, &saved, devices(lease)).unwrap();
+            assert_eq!(restored.fs.as_ref().unwrap().device().errors, 7);
+            assert_eq!(restored.lease_fs.as_ref().map(|fs| fs.device().errors), lease.then_some(13));
+            let (bus, mut cpus) = restored.into_smp(&mut *clone).unwrap();
+            assert_eq!(Bus::Shared(&bus).mmio_read(0, addr, 4, 0), expected);
+            assert_eq!(bus.save_state(&mut cpus, 0).unwrap(), saved);
+        }
+    }
+
+    #[test]
     fn snapshot_preserves_guest_stop_and_reset() {
         let cfg = LinuxVmConfig { ram_bytes: 256 << 20, ..LinuxVmConfig::default() };
         for (exit, step) in [
@@ -2138,6 +2548,8 @@ mod tests {
             let machine = LinuxMachine::new(&mut hv, &cfg, &bzimage(4096), None, LinuxDevices::default()).unwrap();
             hv.push_exit(0, exit);
             let (bus, mut cpus) = machine.into_smp(&mut hv).unwrap();
+            assert_eq!(cpus[0].run_once(|| 0).unwrap(), step);
+            assert_eq!(cpus[0].run_active(|| panic!("no further guest entry")).unwrap(), None);
             assert_eq!(cpus[0].run_once(|| 0).unwrap(), step);
             bus.quiesce();
             assert!(!bus.quiesced());
@@ -2520,6 +2932,7 @@ mod tests {
         ap.run_once(|| 210).unwrap();
         assert_eq!(lock(&bus.irq).chip.lapic_read(31, LAPIC_ISR + 0x20, 210), 1 << 2);
         bus.stop();
+        assert_eq!(ap.run_active(|| 211).unwrap(), None);
         assert_eq!(ap.run_once(|| 211).unwrap(), VcpuStep::Shutdown);
     }
 

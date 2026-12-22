@@ -15,9 +15,11 @@ name = "makepad-kvm"
 path = "src/main.rs"
 
 [dependencies]
+makepad-git = { path = "../../libs/git" }
 makepad-lz4 = { path = "../../libs/lz4" }
 makepad-os-core = { path = "../core", features = ["alloc"] }
 makepad-os-fs-exfat = { path = "../drivers/fs/fs_exfat", features = ["mkpos-img"] }
+makepad-os-vm-img = { path = "../tools/vm_img" }
 makepad-os-vm-runner = { path = "../vm_runner" }
 makepad-shared-bytes = { path = "../../libs/shared_bytes" }
 

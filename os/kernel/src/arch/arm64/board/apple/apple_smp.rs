@@ -91,11 +91,10 @@ struct Launch {
     stack: u64,
     slot: u64,
     affinity_mask: u64,
-    /// Nonzero when the boot CPU kept EL2 as the VHE host: a core that starts at EL2 stays there
-    /// too, so every core runs at the same level.
-    host_el2: u64,
+    /// Boot CPU's measured kernel EL (1 or 2), required on every secondary.
+    host_el: u64,
 }
-static LAUNCH: RacyCell<Launch> = RacyCell::new(Launch { mair: 0, tcr: 0, ttbr0: 0, ttbr1: 0, sctlr: 0, entry: 0, stack: 0, slot: 0, affinity_mask: 0, host_el2: 0 });
+static LAUNCH: RacyCell<Launch> = RacyCell::new(Launch { mair: 0, tcr: 0, ttbr0: 0, ttbr1: 0, sctlr: 0, entry: 0, stack: 0, slot: 0, affinity_mask: 0, host_el: 0 });
 // A reset core writes progress with caches off. Keep the mailbox on its own M4 cache line.
 #[repr(C, align(128))]
 struct LaunchMailbox {
@@ -181,8 +180,9 @@ mkp_apple_secondary_start:
     bic x0, x0, #(1 << 27)
     orr x0, x0, #(3 << 40)
     // Every core runs where the boot CPU does: as the VHE host at EL2 (TGE) when it stayed.
-    ldr x2, [x11, #{host_el2_off}]
-    cbz x2, 89f
+    ldr x2, [x11, #{host_el_off}]
+    cmp x2, #2
+    b.ne 89f
     orr x0, x0, #(1 << 27)
 89: msr hcr_el2, x0
     isb
@@ -270,12 +270,13 @@ mkp_apple_secondary_start:
     isb
     eret
     // Never join a VHE kernel from EL1, even after a mismatched firmware handoff.
-2:  ldr x2, [x11, #{host_el2_off}]
+2:  ldr x2, [x11, #{host_el_off}]
     mrs x0, CurrentEL
-    cmp x0, #(2 << 2)
-    cset x0, eq
-    cmp x0, x2
+    cmp x0, x2, lsl #2
     b.eq 85f
+    mov x9, #14
+    str x9, [x8, #{stage_off}]
+    dsb sy
 84: wfe
     b 84b
 85: mov x9, #2
@@ -456,7 +457,7 @@ mkp_apple_park_trampoline_end:
     max_cpus = const MAX_CPUS,
     ro_ranges = sym super::BOOT_RO_RANGES,
     slot_off = const core::mem::offset_of!(Launch, slot),
-    host_el2_off = const core::mem::offset_of!(Launch, host_el2),
+    host_el_off = const core::mem::offset_of!(Launch, host_el),
     vector_off = const core::mem::offset_of!(ping::El2Trap, vector),
     esr_off = const core::mem::offset_of!(ping::El2Trap, esr),
     elr_off = const core::mem::offset_of!(ping::El2Trap, elr),
@@ -678,7 +679,7 @@ extern "C" fn secondary_main(slot: u64) -> ! {
 }
 
 /// Transitions all online Apple secondary cores from Stage-2 idle wait into the full MakepadOS
-/// `sched_arm64` scheduler (with 16 KiB `TTBR0`, `VBAR_EL1`, and 4 ms EL1 timer FIQ).
+/// `sched_arm64` scheduler (with 16 KiB `TTBR0`, `VBAR_EL1`, and 4 ms host timer FIQ).
 /// Must be called on core 0 after `apple_mmu::clear_boot_identity()`, `apple_mmu::enable_ttbr0()`,
 /// `apple_aic::install_fiq_handler()`, `vectors::install()`, and `sched_arm64::init_bsp()`.
 pub(in crate::arch::arm64) fn enter_scheduler() -> (usize, usize, usize) {
@@ -982,10 +983,11 @@ impl Smp {
                 });
                 dma_sync(core::ptr::addr_of!(MAILBOX) as u64, core::mem::size_of::<LaunchMailbox>());
                 let stage = match MAILBOX.stage.load(Ordering::Acquire) {
-                    0 => "awaiting target", 1 => "trampoline", 2 => "EL1", 3 => "TTBRs loaded",
+                    0 => "awaiting target", 1 => "trampoline", 2 => "host EL matched", 3 => "TTBRs loaded",
                     4 => "MMU on", 5 => "secondary_main", 6 => "TPIDR set", 7 => "guard installed",
                     8 => "timers disabled", 9 => "IPI cleared", 10 => "identity disabled",
-                    11 => "target count loaded", 12 => "slot checked", 13 => "MPIDR reported", _ => "invalid",
+                    11 => "target count loaded", 12 => "slot checked", 13 => "MPIDR reported",
+                    14 => "host EL mismatch", _ => "invalid",
                 };
                 let passed = MAILBOX.passed_slot.load(Ordering::Acquire);
                 let passed_slot = (passed != u64::MAX).then_some(passed);
@@ -1036,6 +1038,7 @@ impl Smp {
     /// identity mapping of the secondary trampoline in the low tables (clearing the boot 32 MiB
     /// switch block first so low-RAM loads never straddle Stage-1 CTRR/SAPT boundaries).
     fn set_up_launch(&self, affinity_mask: u64) -> Result<(), &'static str> {
+        let host_el = super::host_mode().kernel_el().ok_or("unsupported boot CPU translation regime")?;
         let start = core::ptr::addr_of!(mkp_apple_secondary_start) as u64;
         let end = core::ptr::addr_of!(mkp_apple_secondary_end) as u64;
         let pa = virt_to_phys(start).ok_or("trampoline not mapped")?;
@@ -1048,13 +1051,12 @@ impl Smp {
             apple_mmu::ensure_ttbr0_exec_page(p).map_err(|_| "cannot map secondary trampoline")?;
             off += PAGE_SIZE_16K as u64;
         }
-        let (mair, tcr, ttbr0, ttbr1, current_el): (u64, u64, u64, u64, u64);
+        let (mair, tcr, ttbr0, ttbr1): (u64, u64, u64, u64);
         unsafe {
-            asm!("mrs {}, mair_el1", "mrs {}, tcr_el1", "mrs {}, ttbr0_el1", "mrs {}, ttbr1_el1", "mrs {}, CurrentEL",
-                 out(reg) mair, out(reg) tcr, out(reg) ttbr0, out(reg) ttbr1, out(reg) current_el, options(nomem, nostack));
+            asm!("mrs {}, mair_el1", "mrs {}, tcr_el1", "mrs {}, ttbr0_el1", "mrs {}, ttbr1_el1",
+                 out(reg) mair, out(reg) tcr, out(reg) ttbr0, out(reg) ttbr1, options(nomem, nostack));
             let l = &mut *LAUNCH.get();
-            let host_el2 = u64::from(current_el >> 2 & 3 == 2);
-            *l = Launch { mair, tcr: tcr & !0x80, ttbr0, ttbr1, sctlr: SCTLR_EL1_MMU_ON, entry: secondary_main as *const () as u64, stack: 0, slot: 0, affinity_mask, host_el2 };
+            *l = Launch { mair, tcr: tcr & !0x80, ttbr0, ttbr1, sctlr: SCTLR_EL1_MMU_ON, entry: secondary_main as *const () as u64, stack: 0, slot: 0, affinity_mask, host_el };
         }
         Ok(())
     }

@@ -1100,11 +1100,10 @@ pub fn init_apple_agx(pal: &'static KernelPalTable) -> Result<(), String> {
                 .with_completion_irq(completion_irq)
                 .with_worker(world, ctx.sessions.clone())?;
             #[cfg(all(feature = "relax", feature = "vm-host", not(test)))]
-            crate::devhub_node::devhub_vm::makepados_vm::register(&backend);
+            crate::makepados_vm::register(&backend);
             Ok(backend)
         });
         std::env::set_var("MAKEPAD_HAL_BACKEND", "agx");
-        std::env::set_var("HOME", "/tmp");
         // Until the backend opens and reads the monitor's own rate.
         if let Some(period_ns) = pacing.period_ns(0) {
             makepad_os_hal_agx::set_display_period_ns(period_ns);

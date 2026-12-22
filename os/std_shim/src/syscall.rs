@@ -5,6 +5,9 @@ use crate::pthread::{futex_wait, futex_wake, sleep_ns};
 use crate::{fail, pal, set_errno, EAGAIN, EFAULT, EINVAL, EIO, ENOSYS, ESRCH, ETIMEDOUT};
 use core::ffi::{c_char, c_int, c_long, c_void};
 
+#[path = "tgkill.rs"]
+mod tgkill;
+
 /// The one process there is.
 pub(crate) const PID: c_int = 2;
 
@@ -333,6 +336,17 @@ unsafe fn futex(word: *const u32, op: c_int, value: u32, timeout: *const Timespe
     }
 }
 
+fn tgkill(pid: usize, tid: usize, signal: usize) -> c_long {
+    let errno = match tgkill::target(pid, tid, signal) {
+        Err(tgkill::Error::Invalid) => EINVAL,
+        Err(tgkill::Error::OtherProcess) => ESRCH,
+        // SAFETY: the shim checks this scalar tid against its live thread table
+        // under lock. A stale tid is never dereferenced as a pthread pointer.
+        Ok((tid, sig)) => unsafe { crate::pthread::pthread_kill(tid, sig) },
+    };
+    if errno == 0 { 0 } else { c_long::from(fail(errno)) }
+}
+
 /// `syscall(2)` for the numbers the image's code uses directly; the others do not exist
 /// (`ENOSYS`), which is what that code falls back from.
 #[no_mangle]
@@ -345,6 +359,7 @@ pub unsafe extern "C" fn syscall(number: c_long, a1: usize, a2: usize, a3: usize
         202 => futex(a1 as *const u32, a2 as c_int, a3 as u32, a4 as *const Timespec),
         227 => c_long::from(clock_settime(a1 as c_int, a2 as *const Timespec)),
         228 => c_long::from(clock_gettime(a1 as c_int, a2 as *mut Timespec)),
+        234 => tgkill(a1, a2, a3),
         318 => getrandom(a1 as *mut c_void, a2, a3 as u32) as c_long,
         _ => c_long::from(fail(ENOSYS)),
     }
@@ -354,6 +369,7 @@ pub unsafe extern "C" fn syscall(number: c_long, a1: usize, a2: usize, a3: usize
         112 => c_long::from(clock_settime(a1 as c_int, a2 as *const Timespec)),
         113 => c_long::from(clock_gettime(a1 as c_int, a2 as *mut Timespec)),
         124 => c_long::from(sched_yield()),
+        131 => tgkill(a1, a2, a3),
         // LLVM libunwind probes readable code pages via SYS_rt_sigprocmask(-1, addr, NULL, 8)
         // and treats errno == EFAULT as unreadable.
         135 if a1 as isize == -1 && a2 != 0 => {

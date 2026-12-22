@@ -1230,17 +1230,20 @@ pub struct SwapTracker<T> {
     newest: u32,
     submitted: Vec<(u32, T)>,
     displayed: Option<(u32, T)>,
-    /// Completed without reaching the screen, or aborted: not provably idle, kept to teardown.
+    /// Completed without reaching the screen, aborted or expired: not provably idle, kept until
+    /// a later displayed `D590` of their own or teardown.
     parked: Vec<(u32, T)>,
     retired: Vec<T>,
     pub completions: u32,
     pub aborts: u32,
+    /// Swaps given up on by [`Self::expire`].
+    pub expired: u32,
     pub unknown: u32,
 }
 
 impl<T> Default for SwapTracker<T> {
     fn default() -> Self {
-        Self { newest: 0, submitted: Vec::new(), displayed: None, parked: Vec::new(), retired: Vec::new(), completions: 0, aborts: 0, unknown: 0 }
+        Self { newest: 0, submitted: Vec::new(), displayed: None, parked: Vec::new(), retired: Vec::new(), completions: 0, aborts: 0, expired: 0, unknown: 0 }
     }
 }
 
@@ -1267,14 +1270,23 @@ impl<T> SwapTracker<T> {
         self.submitted.push((swap_id, buffer));
         Ok(())
     }
-    /// A `D590`. Returns whether the swap was ours.
+    /// A `D590`. Returns whether the swap was ours. A parked swap's late displayed `D590` puts
+    /// it on screen unless a newer swap is there already.
     pub fn complete(&mut self, swap_id: u32, displayed: bool) -> bool {
         self.completions += 1;
-        let Some(i) = self.submitted.iter().position(|(id, _)| *id == swap_id) else {
-            self.unknown += 1;
-            return false;
+        let entry = match self.submitted.iter().position(|(id, _)| *id == swap_id) {
+            Some(i) => self.submitted.remove(i),
+            None => {
+                let Some(i) = self.parked.iter().position(|(id, _)| *id == swap_id) else {
+                    self.unknown += 1;
+                    return false;
+                };
+                if !displayed || self.displayed().is_some_and(|on| on > swap_id) {
+                    return true;
+                }
+                self.parked.remove(i)
+            }
         };
-        let entry = self.submitted.remove(i);
         if displayed {
             if let Some((_, old)) = self.displayed.replace(entry) {
                 self.retired.push(old);
@@ -1291,6 +1303,18 @@ impl<T> SwapTracker<T> {
             let entry = self.submitted.remove(i);
             self.parked.push(entry);
         }
+    }
+    /// Gives up on the oldest swap in flight, whose `D590` is overdue, and returns its ID. Its
+    /// buffer is parked as if aborted, since the DCP may still scan it.
+    pub fn expire(&mut self) -> Option<u32> {
+        if self.submitted.is_empty() {
+            return None;
+        }
+        let entry = self.submitted.remove(0);
+        let id = entry.0;
+        self.parked.push(entry);
+        self.expired += 1;
+        Some(id)
     }
     pub fn displayed(&self) -> Option<u32> {
         self.displayed.as_ref().map(|(id, _)| *id)
@@ -1328,6 +1352,70 @@ impl<T> SwapTracker<T> {
         if let Some((_, item)) = self.displayed.take() {
             f(item);
         }
+    }
+}
+
+/// What the display owner must report about its presents, so a display never stops silently:
+/// why they are held, once per change, and a swap whose `D590` is overdue.
+///
+/// The owner logs and recovers; this decides when.
+#[derive(Clone, Debug)]
+pub struct PresentWatch {
+    overdue_ns: u64,
+    held: Option<&'static str>,
+    /// The newest swap posted and when.
+    posted: Option<(u32, u64)>,
+    /// An overdue swap was reported while the monitor was unplugged.
+    unplugged: bool,
+}
+
+/// [`PresentWatch::check`]'s verdict on the swap in flight.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SwapWait {
+    /// Nothing is in flight, or its `D590` is not overdue, or there is nothing newer to show.
+    OnTime,
+    /// Overdue while the monitor is unplugged: reported once, then waited for.
+    Unplugged { swap_id: u32, waited_ns: u64 },
+    /// Overdue while a newer frame waits: give up on it.
+    Overdue { swap_id: u32, waited_ns: u64 },
+}
+
+impl PresentWatch {
+    pub const fn new(overdue_ns: u64) -> Self {
+        Self { overdue_ns, held: None, posted: None, unplugged: false }
+    }
+
+    /// Notes why presents are held on this pass (`None`: they go). On a change, returns why
+    /// they were held before.
+    pub fn hold(&mut self, reason: Option<&'static str>) -> Option<Option<&'static str>> {
+        (reason != self.held).then(|| core::mem::replace(&mut self.held, reason))
+    }
+
+    /// A swap was posted at `now`.
+    pub fn posted(&mut self, swap_id: u32, now: u64) {
+        self.posted = Some((swap_id, now));
+        self.unplugged = false;
+    }
+
+    /// Weighs the newest swap while `in_flight`; `frame_waiting` when the renderer has a newer
+    /// frame, `unplugged` when the monitor's hot-plug state says it is gone.
+    pub fn check(&mut self, now: u64, in_flight: bool, frame_waiting: bool, unplugged: bool) -> SwapWait {
+        let Some((swap_id, at)) = self.posted.filter(|_| in_flight) else {
+            self.posted = None;
+            return SwapWait::OnTime;
+        };
+        let waited_ns = now.wrapping_sub(at);
+        if waited_ns < self.overdue_ns {
+            return SwapWait::OnTime;
+        }
+        if unplugged {
+            return if core::mem::replace(&mut self.unplugged, true) { SwapWait::OnTime } else { SwapWait::Unplugged { swap_id, waited_ns } };
+        }
+        if !frame_waiting {
+            return SwapWait::OnTime;
+        }
+        self.posted = None;
+        SwapWait::Overdue { swap_id, waited_ns }
     }
 }
 
@@ -1625,7 +1713,8 @@ pub struct IomfbState {
     staging: Option<Staging>,
     /// Swap completions not yet taken by [`IomfbState::take_swap_events`].
     pub swap_events: Vec<SwapEvent>,
-    /// True if `D590`/`D593` for an in-flight `A408` arrived before `A408` ACKed, or queue overflowed.
+    /// True if a swap submit failed after it posted while a `D590`/`D593` for its swap had
+    /// already arrived, or a swap event was lost to a full queue: that swap's fate is unknown.
     pub ambiguous_swap_abort: bool,
     /// True once a hardware fault has been observed on the port/DART.
     pub dart_faulted: bool,
@@ -1780,7 +1869,8 @@ impl IomfbState {
     /// events for `swap_id` and invalidating cached off states immediately prior to send.
     /// A mode export during the drain (`mode_generation` moved on) cancels the call with
     /// [`LinkError::NotReady`] before it posts.
-    /// Any `D590` or `D593` for `swap_id` received before the `A408` ACK latches `ambiguous_swap_abort`.
+    /// A `D590` or `D593` for `swap_id` may arrive before the `A408` ACK; it stays queued for
+    /// [`Self::take_swap_events`]. Only a call that then fails latches `ambiguous_swap_abort`.
     pub fn call_swap_submit<P: LinkPort>(
         &mut self,
         link: &mut DcpLink<P>,
@@ -1793,8 +1883,9 @@ impl IomfbState {
         self.call_swap_submit_sel(link, sel::SWAP_SUBMIT_MAIN, swap_id, mode_generation, input, output_len, posted)
     }
 
-    /// Guarded swap submission (`A407` or `A408`), ensuring `mode_generation` has not moved on
-    /// and checking for pre-ACK `D590`/`D593`.
+    /// Guarded swap submission (`A407` or `A408`), ensuring `mode_generation` has not moved on.
+    /// An ACKed submit whose `D590`/`D593` came first is an ordinary fast completion; one that
+    /// fails after posting with such an answer already in leaves that swap's fate unknown.
     pub fn call_swap_submit_sel<P: LinkPort>(
         &mut self,
         link: &mut DcpLink<P>,
@@ -1821,6 +1912,7 @@ impl IomfbState {
             posted,
         );
         if *posted
+            && res.is_err()
             && self
                 .swap_events
                 .iter()
@@ -2633,6 +2725,63 @@ mod tests {
         assert_eq!(t.outstanding(), 0);
     }
 
+    #[test]
+    fn present_watch_reports_each_hold_change_once() {
+        let mut w = PresentWatch::new(2_000);
+        assert_eq!(w.hold(None), None, "running from the start is no news");
+        assert_eq!(w.hold(Some("ambiguous_swap_abort")), Some(None));
+        assert_eq!(w.hold(Some("ambiguous_swap_abort")), None, "a held pipe is reported once");
+        assert_eq!(w.hold(Some("hub_fault")), Some(Some("ambiguous_swap_abort")), "a new reason is news");
+        assert_eq!(w.hold(None), Some(Some("hub_fault")), "and so is the resume");
+        assert_eq!(w.hold(None), None);
+    }
+
+    #[test]
+    fn present_watch_gives_up_an_overdue_swap_only_for_a_newer_frame() {
+        let mut w = PresentWatch::new(2_000);
+        assert_eq!(w.check(5_000, true, true, false), SwapWait::OnTime, "nothing posted");
+        w.posted(7, 1_000);
+        assert_eq!(w.check(2_999, true, true, false), SwapWait::OnTime, "not overdue yet");
+        assert_eq!(w.check(3_500, true, false, false), SwapWait::OnTime, "nothing newer to show");
+        assert_eq!(w.check(3_600, true, true, false), SwapWait::Overdue { swap_id: 7, waited_ns: 2_600 });
+        assert_eq!(w.check(9_000, true, true, false), SwapWait::OnTime, "given up once");
+
+        // An unplugged monitor is reported once and waited for, until the next post.
+        w.posted(8, 10_000);
+        assert_eq!(w.check(12_000, true, true, true), SwapWait::Unplugged { swap_id: 8, waited_ns: 2_000 });
+        assert_eq!(w.check(20_000, true, true, true), SwapWait::OnTime);
+        assert_eq!(w.check(21_000, true, true, false), SwapWait::Overdue { swap_id: 8, waited_ns: 11_000 }, "it came back without the D590");
+
+        // A swap that completed is forgotten.
+        w.posted(9, 30_000);
+        assert_eq!(w.check(30_100, false, true, false), SwapWait::OnTime);
+        assert_eq!(w.check(40_000, true, true, false), SwapWait::OnTime);
+    }
+
+    #[test]
+    fn swap_tracker_expires_an_overdue_swap_and_takes_its_late_d590() {
+        let mut t = SwapTracker::default();
+        assert!(t.submit(1, "fb-a").is_ok() && t.complete(1, true));
+        assert!(t.submit(2, "fb-b").is_ok());
+        assert_eq!(t.expire(), Some(2));
+        assert_eq!(t.expire(), None);
+        assert_eq!((t.expired, t.pending(), t.outstanding()), (1, 0, 2), "B is no longer in flight but stays mapped");
+        assert_eq!((t.displayed(), t.take_retired()), (Some(1), vec![]));
+        assert!(t.submit(3, "fb-c").is_ok() && t.expire() == Some(3));
+
+        // B's late D590 puts it on screen and retires A; C's undisplayed answer keeps it parked.
+        assert!(t.complete(2, true));
+        assert_eq!((t.displayed(), t.take_retired()), (Some(2), vec!["fb-a"]));
+        assert!(t.complete(3, false));
+        assert_eq!((t.displayed(), t.outstanding(), t.unknown), (Some(2), 2, 0));
+
+        // A newer swap on screen wins over an older parked one's late D590.
+        assert!(t.submit(4, "fb-d").is_ok() && t.complete(4, true));
+        assert_eq!(t.take_retired(), ["fb-b"]);
+        assert!(t.complete(3, true));
+        assert_eq!((t.displayed(), t.take_retired(), t.outstanding()), (Some(4), vec![], 2));
+    }
+
     fn timing_plist() -> &'static str {
         r#"<?xml version="1.0"?><plist version="1.0"><array>
 <dict><key>ID</key><integer>11</integer><key>HorizontalAttributes</key><dict><key>Active</key><integer>3840</integer><key>Total</key><integer>4400</integer></dict>
@@ -2921,28 +3070,25 @@ mod tests {
         assert_eq!(st.take_swap_events(), [SwapEvent::Aborted(99)]);
         assert!(schema(&plist::parse(timing_plist().as_bytes()).unwrap()).len() <= 256);
 
-        // Pre-ACK D593 or D590 during A408 wait sets ambiguous_swap_abort, and D572 refuses on dart_faulted.
+        // A D593 or D590 before an ACKed A408 is the swap's own answer: it stays queued for the
+        // owner and nothing latches. D572 refuses on dart_faulted.
         let mut dcp_abort = FakeDcp::new(answer);
         dcp_abort.scripts.push((sel::SWAP_SUBMIT_MAIN, vec![(true, sel::ABORT_SWAP, 77u32.to_le_bytes().to_vec(), 0)]));
         let mut link_abort = DcpLink::new(dcp_abort, 0, 50_000_000);
         link_abort.start(0x1000_0000).unwrap();
         let mut posted = false;
-        let _ = st.call_swap_submit(&mut link_abort, 77, st.mode_generation, &[], 4, &mut posted);
-        assert!(posted);
-        assert!(st.ambiguous_swap_abort);
+        assert_eq!(st.call_swap_submit(&mut link_abort, 77, st.mode_generation, &[], 4, &mut posted).map(|o| o.len()), Ok(4));
+        assert!(posted && !st.ambiguous_swap_abort);
+        assert_eq!(st.take_swap_events(), [SwapEvent::Aborted(77)]);
 
-        st.ambiguous_swap_abort = false;
         let mut dcp_done = FakeDcp::new(answer);
-        let mut d590_78 = vec![0u8; SWAP_COMPLETE_IN];
-        d590_78[0] = 78;
-        d590_78[4] = 1;
-        dcp_done.scripts.push((sel::SWAP_SUBMIT_MAIN, vec![(true, sel::SWAP_COMPLETE, d590_78, 0)]));
+        dcp_done.scripts.push((sel::SWAP_SUBMIT_MAIN, vec![(true, sel::SWAP_COMPLETE, d590_input(78), 0)]));
         let mut link_done = DcpLink::new(dcp_done, 0, 50_000_000);
         link_done.start(0x1000_0000).unwrap();
         let mut posted_done = false;
-        let _ = st.call_swap_submit(&mut link_done, 78, st.mode_generation, &[], 4, &mut posted_done);
-        assert!(posted_done);
-        assert!(st.ambiguous_swap_abort);
+        assert_eq!(st.call_swap_submit(&mut link_done, 78, st.mode_generation, &[], 4, &mut posted_done).map(|o| o.len()), Ok(4));
+        assert!(posted_done && !st.ambiguous_swap_abort && !st.dart_faulted && !st.lifecycle_fault);
+        assert_eq!(st.take_swap_events(), [SwapEvent::Complete(SwapComplete { swap_id: 78, displayed: true, has_data: true })]);
 
         st.dart_faulted = true;
         let mut d572_out = [0u8; 4];
@@ -3025,6 +3171,57 @@ mod tests {
         link.port_mut().mem = m.0;
         let len = (RECORD_HEADER + input.len() + 4) as u16;
         link.port_mut().to_ap.push_back(crate::dcplink::call_word(true, true, 0, 0, len));
+    }
+
+    fn d590_input(swap_id: u32) -> Vec<u8> {
+        let mut d590 = vec![0u8; SWAP_COMPLETE_IN];
+        d590[..4].copy_from_slice(&swap_id.to_le_bytes());
+        d590[4] = 1;
+        d590
+    }
+
+    /// A link that dies once the AP has answered `answered` callbacks: the call in flight never
+    /// gets its ACK.
+    struct Cut { dcp: FakeDcp, answered: usize }
+    impl crate::dcp::SharedMem for Cut {
+        fn read(&self, off: usize, dst: &mut [u8]) { crate::dcp::SharedMem::read(&self.dcp, off, dst) }
+        fn write(&mut self, off: usize, src: &[u8]) { crate::dcp::SharedMem::write(&mut self.dcp, off, src) }
+    }
+    impl LinkPort for Cut {
+        fn send(&mut self, w: u64) -> Result<(), LinkError> {
+            if matches!(crate::dcplink::decode_word(w), crate::dcplink::Word::Ack { .. }) {
+                self.answered = self.answered.saturating_sub(1);
+            }
+            self.dcp.send(w)
+        }
+        fn recv(&mut self) -> Option<u64> { if self.faulted() { None } else { self.dcp.recv() } }
+        fn now_ns(&self) -> u64 { self.dcp.now_ns() }
+        fn idle(&mut self) { self.dcp.idle() }
+        fn faulted(&self) -> bool { self.answered == 0 }
+        fn can_send_now(&self) -> bool { self.dcp.can_send_now() }
+        fn set_pump_deadline(&mut self, deadline_ns: Option<u64>) { self.dcp.set_pump_deadline(deadline_ns) }
+    }
+
+    #[test]
+    fn a_swap_submit_that_fails_after_its_d590_leaves_the_swap_unknown() {
+        let mut st = IomfbState::default();
+        let mut dcp = FakeDcp::new(answer);
+        dcp.scripts.push((sel::SWAP_SUBMIT_MAIN, vec![(true, sel::SWAP_COMPLETE, d590_input(9), 0)]));
+        let mut link = DcpLink::new(Cut { dcp, answered: usize::MAX }, 0, 50_000_000);
+        link.start(0x1000_0000).unwrap();
+        link.port_mut().answered = 1;
+        let mut posted = false;
+        assert!(st.call_swap_submit(&mut link, 9, st.mode_generation, &[], 4, &mut posted).is_err());
+        assert!(posted && st.ambiguous_swap_abort);
+        assert_eq!(st.take_swap_events(), [SwapEvent::Complete(SwapComplete { swap_id: 9, displayed: true, has_data: true })]);
+
+        // The same failure without an early answer is a plain link error.
+        let mut st = IomfbState::default();
+        let mut link = DcpLink::new(Cut { dcp: FakeDcp::new(answer), answered: usize::MAX }, 0, 50_000_000);
+        link.start(0x1000_0000).unwrap();
+        link.port_mut().dcp.silent = true;
+        assert!(st.call_swap_submit(&mut link, 10, st.mode_generation, &[], 4, &mut posted).is_err());
+        assert!(posted && !st.ambiguous_swap_abort);
     }
 
     #[test]

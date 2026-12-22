@@ -15,7 +15,7 @@ use makepad_os_core::abi::crc32_ieee;
 use makepad_os_core::store::{
     git_pack_extent_layout, workspace_len, BlockDevice, GitPackExtentHeader, Store,
     EXTENT_KIND_GIT_PACK, GIT_EXTENT_FLAG_CONTAINS_STD, GIT_EXTENT_FLAG_SPARSE_TREE,
-    GIT_PACK_HEADER_LEN, STORE_BLOCK_SIZE, STORE_EXTENT_ID_GIT_PACK,
+    GIT_PACK_HEADER_LEN, STORE_BLOCK_SIZE, STORE_EXTENT_ID_GIT_PACK, STORE_EXTENT_ID_GIT_PACK_APPS,
 };
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
@@ -909,9 +909,20 @@ pub struct SparseProfile {
 
 #[derive(Clone, Debug)]
 struct RawProfile {
-    inherits: Option<String>,
+    inherits: Vec<String>,
     include: Vec<String>,
     exclude: Vec<String>,
+}
+
+impl RawProfile {
+    fn extend(&mut self, key: &str, items: Vec<String>) {
+        match key {
+            "include" => self.include.extend(items),
+            "exclude" => self.exclude.extend(items),
+            "inherits" => self.inherits.extend(items),
+            _ => unreachable!(),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -920,6 +931,16 @@ pub struct SparseManifest {
 }
 
 impl SparseManifest {
+    pub fn load(path: &Path) -> Result<Self, String> {
+        let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        Self::parse(&text)
+    }
+
+    /// Older checkouts and custom manifests only define os-core.
+    pub fn default_profile(&self) -> &'static str {
+        if self.profiles.contains_key("os-boards") { "os-boards" } else { "os-core" }
+    }
+
     pub fn parse(toml: &str) -> Result<Self, String> {
         let mut profiles: HashMap<String, RawProfile> = HashMap::new();
         let mut current_name: Option<String> = None;
@@ -935,13 +956,8 @@ impl SparseManifest {
                     return Err(format!("line {}: array outside profile", line_no + 1));
                 };
                 let prof = profiles.get_mut(name).unwrap();
-                let target = if key == "include" {
-                    &mut prof.include
-                } else {
-                    &mut prof.exclude
-                };
                 let (items, closed) = parse_toml_string_items(line)?;
-                target.extend(items);
+                prof.extend(&key, items);
                 if closed {
                     array_key = None;
                 }
@@ -954,7 +970,7 @@ impl SparseManifest {
                     .ok_or_else(|| format!("line {}: expected [profiles.<name>], got [{section}]", line_no + 1))?;
                 current_name = Some(name.to_string());
                 profiles.entry(name.to_string()).or_insert_with(|| RawProfile {
-                    inherits: None,
+                    inherits: Vec::new(),
                     include: Vec::new(),
                     exclude: Vec::new(),
                 });
@@ -970,20 +986,15 @@ impl SparseManifest {
             };
             let prof = profiles.get_mut(name).unwrap();
             match k {
-                "inherits" => {
-                    prof.inherits = Some(parse_toml_string(v)?);
+                "inherits" if !v.starts_with('[') => {
+                    prof.inherits.push(parse_toml_string(v)?);
                 }
-                "include" | "exclude" => {
+                "include" | "exclude" | "inherits" => {
                     let rest = v
                         .strip_prefix('[')
                         .ok_or_else(|| format!("line {}: expected `[` for `{k}`", line_no + 1))?;
-                    let target = if k == "include" {
-                        &mut prof.include
-                    } else {
-                        &mut prof.exclude
-                    };
                     let (items, closed) = parse_toml_string_items(rest)?;
-                    target.extend(items);
+                    prof.extend(k, items);
                     if !closed {
                         array_key = Some(k.to_string());
                     }
@@ -1000,29 +1011,31 @@ impl SparseManifest {
     }
 
     pub fn resolve_profile(&self, name: &str) -> Result<SparseProfile, String> {
-        let mut chain = Vec::new();
-        let mut seen = HashSet::new();
-        let mut cur = name.to_string();
-        loop {
-            if !seen.insert(cur.clone()) {
-                return Err(format!("cyclic profile inheritance at `{cur}`"));
-            }
-            let prof = self
-                .profiles
-                .get(&cur)
-                .ok_or_else(|| format!("unknown sparse profile `{cur}`"))?;
-            chain.push(prof);
-            match &prof.inherits {
-                Some(parent) => cur = parent.clone(),
-                None => break,
-            }
-        }
-        chain.reverse();
+        // A shared base contributes its globs just once. Distinguish active
+        // ancestors from completed siblings so diamonds are not cycles.
+        let mut pending = vec![(name, false)];
+        let mut active = HashSet::new();
+        let mut done = HashSet::new();
         let mut include = Vec::new();
         let mut exclude = Vec::new();
-        for p in chain {
-            include.extend(p.include.iter().cloned());
-            exclude.extend(p.exclude.iter().cloned());
+        while let Some((cur, expanded)) = pending.pop() {
+            if done.contains(cur) {
+                continue;
+            }
+            let prof = self.profiles.get(cur)
+                .ok_or_else(|| format!("unknown sparse profile `{cur}`"))?;
+            if expanded {
+                active.remove(cur);
+                done.insert(cur);
+                include.extend(prof.include.iter().cloned());
+                exclude.extend(prof.exclude.iter().cloned());
+            } else {
+                if !active.insert(cur) {
+                    return Err(format!("cyclic profile inheritance at `{cur}`"));
+                }
+                pending.push((cur, true));
+                pending.extend(prof.inherits.iter().rev().map(|p| (p.as_str(), false)));
+            }
         }
         Ok(SparseProfile {
             name: name.to_string(),
@@ -2311,12 +2324,9 @@ fn build_snapshot_objects(
 /// Build a sparse Git PACK v2 + `.idx` v2 + `MKPGIT01` extent image for `profile_name`.
 pub fn build_sparse_git_pack(
     repo_root: &Path,
-    manifest_path: &Path,
+    manifest: &SparseManifest,
     profile_name: &str,
 ) -> Result<SparsePackResult, String> {
-    let manifest_text = fs::read_to_string(manifest_path)
-        .map_err(|e| format!("{}: {e}", manifest_path.display()))?;
-    let manifest = SparseManifest::parse(&manifest_text)?;
     let profile = manifest.resolve_profile(profile_name)?;
 
     let (
@@ -2440,50 +2450,98 @@ pub fn build_sparse_git_pack(
     })
 }
 
-/// Install a built sparse pack extent into `store` under `STORE_EXTENT_ID_GIT_PACK` (`MKPGIT01`)
-/// and seed `/git/HEAD`, `/git/refs/heads/...`, and `/git/shallow`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum GitMount {
+    Base,
+    Apps,
+}
+
+impl GitMount {
+    /// A sparse Git tree can name files for which no blob was packed. An
+    /// existing checkout also packs its committed HEAD, not working edits.
+    pub fn check_sources(self, repo: &Path, profile: &str, result: &SparsePackResult) -> Result<(), String> {
+        let required: &[&str] = match (self, profile) {
+            (Self::Base, "jit-wm-apps") => &[
+                "Cargo.toml", "apps/wm/Cargo.toml", "apps/wm/src/main.rs", "libs/relax/compiler/std/core/lib.rs",
+                "libs/devhub/client/src/ask.rs", "libs/app_registry/apps.json",
+            ],
+            (Self::Apps, "apps-msh") => &[
+                "Cargo.toml", "src/lib.rs", "msh/Cargo.toml", "msh/src/main.rs", "msh/src/lib.rs",
+                "msh/src/providers/mod.rs", "msh/src/providers/devhub.rs",
+            ],
+            (Self::Apps, "apps-dso") => &["Cargo.toml", "src/lib.rs", "dso/Cargo.toml"],
+            (Self::Base, "apps-msh" | "apps-dso") => return Err(format!("{profile} needs --mount apps")),
+            (Self::Apps, _) => return Err(format!("--mount apps requires an apps repository profile, got {profile}")),
+            _ => return Ok(()),
+        };
+        for &path in required {
+            if !result.materialized_blobs.iter().any(|(p, _)| p == path) {
+                return Err(format!("{profile}: missing packed file {path}, check the repository and its HEAD"));
+            }
+        }
+        if result.real_git_mode {
+            for (path, oid) in &result.materialized_blobs {
+                let file = repo.join(path);
+                let error = |e| format!("{profile}: {path}: {e}");
+                let blob = makepad_git::oid::ObjectId::from_bytes(*oid);
+                if !file.symlink_metadata().map_err(error)?.is_file()
+                    || !makepad_git::text_clean::worktree_matches_blob(repo, path, &fs::read(&file).map_err(error)?, blob) {
+                    return Err(format!("{profile}: {path} differs from packed HEAD"));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Publish the verified pack and its refs together. A nested repository is
+/// mounted at the HEAD in its own header and never changes the base refs.
 pub fn install_sparse_git_pack<D: BlockDevice>(
     dev: &mut D,
     result: &SparsePackResult,
+    mount: GitMount,
 ) -> Result<(u64, u64), String> {
     let mut ws = vec![0u8; workspace_len(dev.block_count())];
     let mut store = Store::mount(&mut *dev, &mut ws).map_err(|e| format!("store mount: {e:?}"))?;
-    if store
-        .find_extent(STORE_EXTENT_ID_GIT_PACK)
-        .map_err(|e| format!("extent lookup: {e:?}"))?
-        .is_some()
-    {
-        store
-            .free_extent(STORE_EXTENT_ID_GIT_PACK)
-            .map_err(|e| format!("free old git pack extent: {e:?}"))?;
+    let id = match mount {
+        GitMount::Base => STORE_EXTENT_ID_GIT_PACK,
+        GitMount::Apps => {
+            let base = store.find_extent(STORE_EXTENT_ID_GIT_PACK).map_err(|e| format!("base pack: {e:?}"))?
+                .filter(|ext| ext.kind == EXTENT_KIND_GIT_PACK).ok_or("install the base Git pack before --mount apps")?;
+            let mut first = [0; STORE_BLOCK_SIZE];
+            store.read_extent(&base, 0, &mut first).map_err(|e| format!("read base pack: {e:?}"))?;
+            GitPackExtentHeader::decode(&first, base.byte_len).map_err(|e| format!("base pack header: {e:?}"))?;
+            STORE_EXTENT_ID_GIT_PACK_APPS
+        }
+    };
+    if store.find_extent(id).map_err(|e| format!("extent lookup: {e:?}"))?.is_some() {
+        store.stage_free_extent(id).map_err(|e| format!("free old git pack extent: {e:?}"))?;
     }
     let extent = store
-        .alloc_extent(
-            STORE_EXTENT_ID_GIT_PACK,
-            result.extent_byte_len,
-            false,
-            EXTENT_KIND_GIT_PACK,
-        )
+        .stage_alloc_extent(id, result.extent_byte_len, false, EXTENT_KIND_GIT_PACK)
         .map_err(|e| format!("alloc git pack extent ({} bytes): {e:?}", result.extent_byte_len))?;
     store
         .write_extent(&extent, 0, &result.extent_image)
         .map_err(|e| format!("write git pack extent: {e:?}"))?;
     store.flush().map_err(|e| format!("flush extent: {e:?}"))?;
 
-    // Seed persistent Git ref metadata in KV (3 small keys).
-    let head_hex = format!("{}\n", oid_to_hex(&result.head_commit_oid));
-    let head_sym = format!("ref: {}\n", result.branch_ref);
-    let ref_key = format!("/git/{}", result.branch_ref);
-    store
-        .stage_put_kv(b"/git/HEAD", head_sym.as_bytes())
-        .map_err(|e| format!("put /git/HEAD: {e:?}"))?;
-    store
-        .stage_put_kv(ref_key.as_bytes(), head_hex.as_bytes())
-        .map_err(|e| format!("put {ref_key}: {e:?}"))?;
-    store
-        .stage_put_kv(b"/git/shallow", head_hex.as_bytes())
-        .map_err(|e| format!("put /git/shallow: {e:?}"))?;
-    store.commit().map_err(|e| format!("commit git refs: {e:?}"))?;
+    let mut buffer = vec![0; result.extent_image.len().min(256 << 10)];
+    let mut offset = 0;
+    for expected in result.extent_image.chunks(buffer.len()) {
+        let read = &mut buffer[..expected.len()];
+        store.read_extent(&extent, offset, read).map_err(|e| format!("read git pack: {e:?}"))?;
+        if read != expected { return Err(format!("git pack mismatch at block {offset}")); }
+        offset += (expected.len() / STORE_BLOCK_SIZE) as u64;
+    }
+    if mount == GitMount::Base {
+        let head_hex = format!("{}\n", oid_to_hex(&result.head_commit_oid));
+        let head_sym = format!("ref: {}\n", result.branch_ref);
+        let ref_key = format!("/git/{}", result.branch_ref);
+        store.stage_put_kv(b"/git/HEAD", head_sym.as_bytes()).map_err(|e| format!("put /git/HEAD: {e:?}"))?;
+        store.stage_put_kv(ref_key.as_bytes(), head_hex.as_bytes()).map_err(|e| format!("put {ref_key}: {e:?}"))?;
+        store.stage_put_kv(b"/git/shallow", head_hex.as_bytes()).map_err(|e| format!("put /git/shallow: {e:?}"))?;
+    }
+    store.commit().map_err(|e| format!("commit git pack: {e:?}"))?;
     Ok((extent.start_block, extent.block_count))
 }
 
@@ -2527,6 +2585,67 @@ mod tests {
     }
 
     #[test]
+    fn sparse_composition_deduplicates_bases_and_rejects_cycles() {
+        let manifest = SparseManifest::parse(r#"
+            [profiles.base]
+            include = ["core/**"]
+            exclude = ["*.img"]
+            [profiles.first]
+            inherits = "base"
+            include = ["one/**"]
+            [profiles.second]
+            inherits = "base"
+            [profiles.both]
+            inherits = [
+                "first", "second",
+            ]
+            [profiles.loop]
+            inherits = ["base", "loop"]
+            [profiles.broken]
+            inherits = ["both", "absent"]
+        "#).unwrap();
+        let both = manifest.resolve_profile("both").unwrap();
+        assert_eq!(both.include, ["core/**", "one/**"]);
+        assert_eq!(both.exclude, ["*.img"]);
+        assert!(manifest.resolve_profile("loop").unwrap_err().contains("cyclic"));
+        assert!(manifest.resolve_profile("broken").unwrap_err().contains("absent"));
+    }
+
+    #[test]
+    fn sparse_kernel_inputs_and_board_sources_follow_their_profiles() {
+        let root = repo_root();
+        let manifest = SparseManifest::load(&root.join("os/sparse-manifest.toml")).unwrap();
+        assert_eq!(manifest.default_profile(), "os-boards");
+        let legacy = SparseManifest::parse("[profiles.os-core]").unwrap();
+        assert_eq!(legacy.default_profile(), "os-core");
+        for profile in ["os-core", "os-apps", "os-boards", "os-boards-apps", "full-selfhost"] {
+            let selected = manifest.resolve_profile(profile).unwrap();
+            let x86 = "os/kernel/src/arch/x86_64/vmm.rs";
+            assert!(root.join(x86).is_file());
+            assert_eq!(selected.matches_file(x86), profile != "os-apps");
+            for path in [
+                "os/abi/src/hv.rs",
+                "os/core/boot_font/build.rs",
+                "libs/ttf-parser/src/lib.rs",
+                "libs/ab_glyph_rasterizer/src/lib.rs",
+                "widgets/resources/IBMPlexSans-Text.ttf",
+                "widgets/resources/IBMPlexSans-OFL.txt",
+            ] {
+                assert!(root.join(path).is_file() && selected.matches_file(path), "{profile} missing {path}");
+            }
+            for path in [
+                "os/kernel/src/arch/arm64/hv_pal.rs",
+                "os/platforms/apple/drivers/apple_agx/src/lib.rs",
+                "os/platforms/rk3399/mali/src/lib.rs",
+            ] {
+                assert!(root.join(path).is_file());
+                assert_eq!(selected.matches_file(path), matches!(profile, "os-boards" | "os-boards-apps" | "full-selfhost"), "{profile} {path}");
+            }
+            assert_eq!(selected.matches_file("widgets/src/lib.rs"), matches!(profile, "os-apps" | "os-boards-apps" | "full-selfhost"));
+        }
+    }
+
+    #[test]
     fn glob_patterns_match_whole_segments_and_double_star_spans_any_depth() {
         for (pattern, path, matches) in [
             ("libs/agent_vm/**", "libs/agent_vm/src/lib.rs", true),
@@ -2555,13 +2674,13 @@ mod tests {
     /// Each JIT profile holds the files of every path package its apps' normal and build
     /// dependencies reach, as Cargo resolves them for both Linux targets the JIT runs as, with
     /// MakepadOS's `--cfg makepad_os` (the device's unit graph: jit_host's `boot_session`): the
-    /// WM's, the DSO's, and those of each app of this repository the WM launches (`jit-wm-apps`).
+    /// WM's, the DSO's, the launchable apps in this repository and the nested shell.
     #[test]
     fn sparse_manifest_closure_complete_for_dso_wm_and_launchable_apps() {
         use metadata_json::Json;
 
         let root = repo_root();
-        let manifest = SparseManifest::parse(&fs::read_to_string(root.join("os/sparse-manifest.toml")).unwrap()).unwrap();
+        let manifest = SparseManifest::load(&root.join("os/sparse-manifest.toml")).unwrap();
         let metadata = Command::new(env!("CARGO")).current_dir(root).env_remove("RUSTFLAGS")
             .env("CARGO_ENCODED_RUSTFLAGS", "--cfg\u{1f}makepad_os")
             .args(["metadata", "--format-version", "1", "--offline", "--manifest-path", "Cargo.toml",
@@ -2574,23 +2693,31 @@ mod tests {
         let nodes: HashMap<_, _> = metadata.get("resolve").unwrap().get("nodes").unwrap().arr().iter()
             .map(|node| (node.get("id").unwrap().str(), node)).collect();
 
-        // The registry's launchable apps whose package this repository tracks (not those of the
-        // repositories cloned into it, whose sources are not in its pack).
+        // The shell lives in the optional apps checkout. Its dependencies
+        // cross the mount boundary back into the WM's source pack.
+        let apps = root.join("apps/apps");
+        let with_apps = apps.join("Cargo.toml").is_file();
         let tracked = Command::new("git").current_dir(root).args(["ls-files", "--", "*Cargo.toml"])
             .output().expect("git ls-files");
         assert!(tracked.status.success(), "git ls-files: {}", String::from_utf8_lossy(&tracked.stderr));
         let tracked = String::from_utf8(tracked.stdout).unwrap();
         let tracked: HashSet<_> = tracked.lines().collect();
         let registry = metadata_json::parse(&fs::read(root.join("libs/app_registry/apps.json")).unwrap()).unwrap();
-        let mut starts = vec![("makepad-app-wm", "jit-wm"), ("makepad-dso", "jit-dso")];
+        let mut starts = vec![("makepad-app-wm", "jit-wm"), ("makepad-dso", "jit-dso"), ("makepad-dso", "jit-dso-wm"), ("makepad-app-wm", "jit-dso-wm"),
+            ("makepad-dso", "jit-dso-wm-browser"), ("makepad-app-wm", "jit-dso-wm-browser"), ("makepad-app-browser", "jit-dso-wm-browser")];
         for app in registry.arr() {
             let manifest_path = format!("{}/Cargo.toml", app.get("dir").unwrap().str());
-            if matches!(app.get("wm_launchable"), Some(Json::Bool(true))) && tracked.contains(manifest_path.as_str()) {
+            if matches!(app.get("wm_launchable"), Some(Json::Bool(true)))
+                && (tracked.contains(manifest_path.as_str()) || with_apps && manifest_path == "apps/apps/msh/Cargo.toml") {
                 starts.push((app.get("package").unwrap().str(), "jit-wm-apps"));
             }
         }
         assert!(starts.contains(&("makepad-app-browser", "jit-wm-apps")));
         assert!(starts.contains(&("makepad-app-codedb", "jit-wm-apps")));
+        if with_apps { assert!(starts.contains(&("makepad-app-msh", "jit-wm-apps"))); }
+        let msh = manifest.resolve_profile("apps-msh").unwrap();
+        assert!(msh.matches_file("msh/src/providers/devhub.rs"));
+        assert!(!msh.matches_file("dso/Cargo.toml"));
 
         // A profile holds every file an ancestor holds when no profile from it up to that
         // ancestor adds excludes: a package checked for the ancestor needs no second walk.
@@ -2598,12 +2725,12 @@ mod tests {
             let mut cur = name;
             while cur != ancestor {
                 let raw = &manifest.profiles[cur];
-                let Some(parent) = raw.inherits.as_deref().filter(|_| raw.exclude.is_empty()) else { return false };
+                let [parent] = raw.inherits.as_slice() else { return false };
+                if !raw.exclude.is_empty() { return false }
                 cur = parent;
             }
             true
         };
-        let apps = root.join("apps/apps");
         let mut missing = Vec::new();
         let mut checked: HashMap<&str, Vec<&str>> = HashMap::new();
         for (app, name) in starts {
@@ -2621,6 +2748,11 @@ mod tests {
                 }
                 check_files_under(&apps, &apps.join("dso/src"), &dso, false, &mut missing);
             }
+            if app == "makepad-app-msh" {
+                for path in ["Cargo.toml", "src/lib.rs", "msh/src/providers/devhub.rs"] {
+                    check_file(&apps, &apps.join(path), &msh, &mut missing);
+                }
+            }
 
             let (&start, _) = packages.iter().find(|(_, p)| matches!(p.get("source"), Some(Json::Null)) && p.get("name").unwrap().str() == app)
                 .unwrap_or_else(|| panic!("missing path package {app}"));
@@ -2632,7 +2764,9 @@ mod tests {
                 }
                 // A path package outside the workspace (an excluded one) is compiled from the pack too.
                 let path = Path::new(packages[id].get("manifest_path").unwrap().str());
-                if matches!(packages[id].get("source"), Some(Json::Null)) && !path.starts_with(&apps) {
+                if path.starts_with(&apps) && app == "makepad-app-msh" {
+                    check_files_under(&apps, path.parent().unwrap(), &msh, true, &mut missing);
+                } else if matches!(packages[id].get("source"), Some(Json::Null)) && !path.starts_with(&apps) {
                     let done = checked.entry(id).or_default();
                     if !done.iter().any(|&ancestor| holds_all_of(name, ancestor)) {
                         done.push(name);
@@ -2647,6 +2781,19 @@ mod tests {
                         pending.push(dep.get("pkg").unwrap().str());
                     }
                 }
+            }
+        }
+        // The Rigol's profiles leave out the bundled fonts its apps can do without, and nothing else.
+        // A font family completes without a fallback face it cannot find.
+        const BOLD: &str = "widgets/resources/LXGWWenKaiBold.ttf";
+        const EMOJI: &str = "widgets/resources/NotoColorEmoji.ttf";
+        for (name, fonts) in [("jit-dso", &[BOLD, EMOJI][..]), ("jit-dso-wm", &[BOLD]), ("jit-dso-wm-browser", &[BOLD])] {
+            let profile = manifest.resolve_profile(name).unwrap();
+            assert!(profile.matches_file("widgets/resources/LXGWWenKaiRegular.ttf"), "{name}");
+            assert_eq!(profile.matches_file(EMOJI), !fonts.contains(&EMOJI), "{name}");
+            for font in fonts {
+                assert!(root.join(font).is_file() && !profile.matches_file(font), "{name}: {font}");
+                missing.retain(|m| *m != format!("{name}: {font}"));
             }
         }
         missing.sort();
@@ -2690,9 +2837,10 @@ mod tests {
         let repo_root = repo_root();
         let manifest_path = repo_root.join("os/sparse-manifest.toml");
         assert!(manifest_path.is_file(), "sparse-manifest.toml must exist");
+        let manifest = SparseManifest::load(&manifest_path).unwrap();
 
         // 1. Build `os-core` profile from the real Git checkout.
-        let os_core = build_sparse_git_pack(repo_root, &manifest_path, "os-core").unwrap();
+        let os_core = build_sparse_git_pack(repo_root, &manifest, "os-core").unwrap();
         assert!(os_core.real_git_mode, "must use Real Git Repo Mode on repo checkout");
         assert!(os_core.contains_std, "os-core must contain libs/relax/compiler/std");
         assert!(os_core.blob_count > 100);
@@ -2801,7 +2949,7 @@ mod tests {
             let mut ws = vec![0u8; workspace_len(disk.block_count())];
             Store::format(&mut disk, &mut ws).unwrap();
         }
-        install_sparse_git_pack(&mut disk, &os_core).unwrap();
+        install_sparse_git_pack(&mut disk, &os_core, GitMount::Base).unwrap();
         {
             let mut ws = vec![0u8; workspace_len(disk.block_count())];
             let mut store = Store::mount(&mut disk, &mut ws).unwrap();
@@ -2818,7 +2966,7 @@ mod tests {
         }
 
         // 2. Measure `os-apps` profile and assert pack+idx < 10 MiB.
-        let os_apps = build_sparse_git_pack(repo_root, &manifest_path, "os-apps").unwrap();
+        let os_apps = build_sparse_git_pack(repo_root, &manifest, "os-apps").unwrap();
         let os_apps_total = os_apps.pack.len() + os_apps.idx.len();
         eprintln!(
             "os-apps sparse pack: raw={}B pack={}B idx={}B total={}B ({:.2} MiB) objs={} blobs={} trees={} ofs_deltas={}",
@@ -2841,7 +2989,7 @@ mod tests {
         let snap_dir = tmp.join("snapshot-repo");
         fs::create_dir_all(snap_dir.join("os/kernel/src")).unwrap();
         fs::write(snap_dir.join("os/kernel/src/main.rs"), b"fn main() {}\n").unwrap();
-        let snap = build_sparse_git_pack(&snap_dir, &manifest_path, "os-core").unwrap();
+        let snap = build_sparse_git_pack(&snap_dir, &manifest, "os-core").unwrap();
         assert!(!snap.real_git_mode);
         assert_eq!(snap.blob_count, 1);
 

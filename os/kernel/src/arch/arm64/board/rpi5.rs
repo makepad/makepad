@@ -33,8 +33,10 @@ impl Arm64Board for Board {
         mmu::map_page_owned(va, pa, flags, true)
     }
 
-    fn release_mmap_pages(base: u64, len: u64) {
-        mmu::unmap_range_batched(base, len, |pa| mm_heap::free_frames(pa, 0));
+    fn release_mmap_pages(base: u64, len: u64) -> u64 {
+        let mut freed = 0;
+        mmu::unmap_range_batched(base, len, |pa| { mm_heap::free_frames(pa, 0); freed += 1; });
+        freed
     }
 
     fn release_mmap_tables(base: u64, len: u64) {
@@ -139,7 +141,7 @@ pub fn heartbeat() {
 
 fn stop_heartbeat() { RUNNING.store(false, Ordering::Release); }
 
-fn boot_progress() {
+pub(in crate::arch::arm64) fn boot_progress() {
     if let Some(wd) = PM.lock().as_ref().filter(|_| !console::faulted()) {
         wd.kick(WINDOW_MS);
         LAST_KICK.store(timer::monotonic_ns(), Ordering::Relaxed);

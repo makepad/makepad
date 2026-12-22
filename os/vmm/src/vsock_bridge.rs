@@ -312,6 +312,7 @@ struct BridgeInner {
     streams: Vec<Stream>,
     stats: BridgeStats,
     adopted: bool,
+    agent_tx: Option<Sender<HostPipe>>,
 }
 
 pub struct VsockBridge {
@@ -319,7 +320,6 @@ pub struct VsockBridge {
     services: BridgeServices,
     aios: Option<Arc<AiosGate>>,
     notify: Arc<Notify>,
-    agent_tx: Mutex<Sender<HostPipe>>,
     inner: Mutex<BridgeInner>,
 }
 
@@ -337,7 +337,8 @@ impl VsockBridge {
             *lock(&clipboard.waker) = Some(notify.clone());
         }
         let (agent_tx, agent_rx) = channel();
-        let bridge = Self { caps, services, aios, notify, agent_tx: Mutex::new(agent_tx), inner: Mutex::default() };
+        let inner = Mutex::new(BridgeInner { agent_tx: Some(agent_tx), ..Default::default() });
+        let bridge = Self { caps, services, aios, notify, inner };
         (Arc::new(bridge), agent_rx)
     }
 
@@ -366,14 +367,14 @@ impl VsockBridge {
         if inner.adopted || !inner.streams.is_empty() {
             return Err(SnapError::Busy);
         }
-        let service = self.service_for(id.host_port).ok_or(SnapError::Invalid)?;
+        let service = self.service_for(id.host_port, inner.agent_tx.as_ref()).ok_or(SnapError::Invalid)?;
         inner.streams.push(Stream { id, service });
         inner.stats.accepted += 1;
         inner.adopted = true;
         Ok(())
     }
 
-    fn service_for(&self, port: u32) -> Option<Box<dyn Service>> {
+    fn service_for(&self, port: u32, agent_tx: Option<&Sender<HostPipe>>) -> Option<Box<dyn Service>> {
         if !self.caps.allows(port) {
             return None;
         }
@@ -381,7 +382,7 @@ impl VsockBridge {
             PORT_AGENT => {
                 let pipe = Arc::new(Pipe { state: Mutex::default(), cv: Condvar::new(), bridge: self.notify.clone() });
                 // Nobody waiting for agent streams: the stream is refused.
-                lock(&self.agent_tx).send(HostPipe { pipe: pipe.clone() }).ok()?;
+                agent_tx?.send(HostPipe { pipe: pipe.clone() }).ok()?;
                 Some(Box::new(PipeService(pipe)))
             }
             PORT_BROWSER => {
@@ -400,7 +401,7 @@ impl VsockBridge {
     /// credit and [`OUT_HIGH_WATER`] allow.
     pub fn pump(&self, dev: &mut dyn VsockHost) -> bool {
         let mut guard = lock(&self.inner);
-        let BridgeInner { streams, stats, adopted } = &mut *guard;
+        let BridgeInner { streams, stats, adopted, agent_tx } = &mut *guard;
         let mut worked = false;
         while let Some(id) = dev.accept() {
             worked = true;
@@ -409,7 +410,7 @@ impl VsockBridge {
                 dev.close(id);
                 continue;
             }
-            match self.service_for(id.host_port) {
+            match self.service_for(id.host_port, agent_tx.as_ref()) {
                 Some(service) => {
                     stats.accepted += 1;
                     streams.push(Stream { id, service });
@@ -477,9 +478,14 @@ impl VsockBridge {
         worked
     }
 
-    /// Closes every stream: the VM is stopping. Host readers see end of file.
+    /// Close streams and wake an agent accept even if boot failed before
+    /// the first connection. The supervisor may still own the bridge.
     pub fn shutdown(&self, dev: Option<&mut dyn VsockHost>) {
-        let streams = std::mem::take(&mut lock(&self.inner).streams);
+        let streams = {
+            let mut inner = lock(&self.inner);
+            inner.agent_tx.take();
+            std::mem::take(&mut inner.streams)
+        };
         let mut dev = dev;
         for mut stream in streams {
             stream.service.on_close();
@@ -965,6 +971,20 @@ mod tests {
         let id = dev.open(PORT_AIOS, 200);
         assert!(aios_ask(&mut dev, &bridge, id, &aios_request("7", "os", "list")).contains("\"code\":\"busy\""));
         target.release.notify();
+    }
+
+    #[test]
+    fn shutdown_disconnects_an_agent_accept_before_the_first_stream() {
+        use std::sync::mpsc::TryRecvError;
+        let (bridge, agents) = VsockBridge::new(VsockCapabilities::AGENT, BridgeServices::default());
+        let mut dev = FakeDev::default();
+        assert!(matches!(agents.try_recv(), Err(TryRecvError::Empty)));
+        bridge.shutdown(Some(&mut dev));
+        assert!(matches!(agents.try_recv(), Err(TryRecvError::Disconnected)));
+        let late = dev.open(PORT_AGENT, 40021);
+        bridge.pump(&mut dev);
+        assert_eq!(dev.closed, [late]);
+        assert_eq!(bridge.stream_count(), 0);
     }
 
     #[test]

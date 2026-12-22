@@ -2,6 +2,7 @@
 //! 4.2 and 4.7). All identifiers describe the virtual device.
 
 use super::*;
+use resources::DIMENSION;
 
 const FEATURES_2: u32 = 1000059000;
 const PROPERTIES_2: u32 = 1000059001;
@@ -10,13 +11,28 @@ const IMAGE_FORMAT_2: u32 = 1000059003;
 const IMAGE_INFO_2: u32 = 1000059004;
 const QUEUE_FAMILY_2: u32 = 1000059005;
 const MEMORY_2: u32 = 1000059006;
+const MEMORY_BUDGET: u32 = 1000237000;
 const GROUP: u32 = 1000070000;
 const QUEUE_INFO: u32 = 1000145003;
 const TIMELINE: u32 = 1000384005;
 const FEATURES: &[u32] = &[1000083000, 1000053001, 1000145001, 1000156004, 1000063000, 1000120000];
 const PROPERTIES: &[u32] = &[1000071004, 1000094000, 1000117000, 1000053002, 1000145002, 1000168000];
-const DIMENSION: u32 = 16384;
-const CACHE_UUID: &[u8; 16] = b"Makepad GpuExec1";
+const DRIVER_UUID: &[u8; 16] = b"Makepad GpuExec1";
+
+// Extension number, Vulkan name and revision. The transport mask, device
+// query and device creation must describe the same set of supported APIs.
+const EXTENSIONS: &[(usize, &[u8], u32)] = &[
+    (132, b"VK_KHR_storage_buffer_storage_class", 1),
+    (238, b"VK_EXT_memory_budget", 1),
+];
+
+pub(crate) fn extension_mask() -> [u32; 32] {
+    let mut mask = [0; 32];
+    mask[0] = 1; // valid
+    mask[12] = 3; // command serialization and Venus
+    for &(id, _, _) in EXTENSIONS { mask[id / 32] |= 1 << (id % 32); }
+    mask
+}
 
 fn feature_words(ty: u32) -> Result<usize> {
     match ty {
@@ -48,16 +64,38 @@ fn fixed_bytes(w: &mut Writer, data: &[u8], size: usize) {
     w.zeros(size - data.len());
 }
 
+fn extensions(r: &mut Reader<'_>, w: &mut Writer) -> Result<()> {
+    let layer = r.optional_string()?;
+    r.ptr()?;
+    let capacity = r.u32()? as usize;
+    let supplied = r.optional(capacity)?;
+    let available = if layer.is_none() { EXTENSIONS.len() } else { 0 };
+    let count = if supplied { capacity.min(available) } else { available };
+    w.u32(if layer.is_some() { (-6i32) as u32 } else if count < available { 5 } else { 0 });
+    w.u64(1);
+    w.u32(count as u32);
+    w.u64(if supplied { count as u64 } else { 0 });
+    if supplied {
+        for &(_, name, version) in &EXTENSIONS[..count] {
+            fixed_bytes(w, name, 256);
+            w.u32(version);
+        }
+    }
+    Ok(())
+}
+
 fn properties(w: &mut Writer, caps: &GpuCaps, budget: u64) {
     w.words(&[API, 1, 0x1AF4, 0x1050, 3]);
     fixed_bytes(w, b"Makepad Virtual GPU", 256);
-    fixed_bytes(w, CACHE_UUID, 16);
+    // This renderer accepts pipelines without a guest cache object.
+    // Never use the driver UUID as a persistent pipeline cache identity.
+    fixed_bytes(w, &[], 16);
 
     // VkPhysicalDeviceLimits. The six fixed-size arrays include their counts.
     let max_range = budget.min(u64::from(u32::MAX)) as u32;
     w.words(&[1, DIMENSION, 1, 1, 1, 0, max_range.min(65536), max_range, caps.max_push_bytes]);
     w.words(&[MAX_OBJECTS as u32, MAX_OBJECTS as u32]);
-    w.u64(caps.buffer_alignment);
+    w.u64(caps.allocation_alignment());
     w.u64(0); // sparse address space
     w.words(&[resources::MAX_BOUND_SETS, 16, 12, 4, 16, 0, 0, 48]); // bound sets and per-stage limits
     w.words(&resources::SET_LIMITS);
@@ -89,7 +127,7 @@ fn property_chain(w: &mut Writer, chain: &[u32], budget: u64) -> Result<()> {
         match ty {
             1000071004 => {
                 fixed_bytes(w, b"Makepad Venus v1", 16);
-                fixed_bytes(w, CACHE_UUID, 16);
+                fixed_bytes(w, DRIVER_UUID, 16);
                 fixed_bytes(w, &[], 8);
                 w.words(&[0, 0]);
             }
@@ -122,23 +160,25 @@ fn memory_properties(r: &mut Reader<'_>, w: &mut Writer, budget: u64) -> Result<
     Ok(())
 }
 
-fn image_properties(op: u32, r: &mut Reader<'_>, w: &mut Writer, budget: u64) -> Result<()> {
+/// Keep format queries and vkCreateImage in agreement. Linear D32F
+/// transfers need no depth engine. Only the software context can also
+/// bind this layout as a depth attachment.
+pub(super) fn image_support(format: ImageFormat, family: GpuFamily) -> (u32, u32) {
+    match format {
+        ImageFormat::D32F if family == GpuFamily::Soft => (0xC200, 1 | 2 | 32),
+        ImageFormat::D32F => (0xC000, 1 | 2),
+        ImageFormat::Rgba8 | ImageFormat::Bgra8 => (0xD181, 1 | 2 | 4 | 16),
+    }
+}
+
+fn image_properties(op: u32, r: &mut Reader<'_>, w: &mut Writer, budget: u64, family: GpuFamily) -> Result<()> {
     let image = matches!(op, 5 | 150);
     if op == 150 {
         r.ptr()?;
         r.header(IMAGE_INFO_2)?;
     }
-    let format = resources::format(r.u32()?);
-    let mut features = 0;
-    let mut usages = 0;
-    if let Ok(format) = format {
-        // Both tilings use the same executor surface. Transfers are explicit.
-        (features, usages) = if format == ImageFormat::D32F {
-            (0xC200, 1 | 2 | 32)
-        } else {
-            (0xD181, 1 | 2 | 4 | 16)
-        };
-    }
+    let raw = r.u32()?;
+    let (features, usages) = resources::format(raw).map(|f| image_support(f, family)).unwrap_or_default();
     let mut supported = false;
     if image {
         let (kind, tiling, usage, flags) = (r.u32()?, r.u32()?, r.u32()?, r.u32()?);
@@ -153,7 +193,8 @@ fn image_properties(op: u32, r: &mut Reader<'_>, w: &mut Writer, budget: u64) ->
         w.chain(ty, &[]);
     }
     if !image {
-        w.words(&[features, features, 0]);
+        let vertex = if graphics::vertex_components(raw).is_some() { 0x40 } else { 0 };
+        w.words(&[features, features, vertex]);
     } else if supported {
         w.words(&[DIMENSION, DIMENSION, 1, 1, 1, 1]);
         w.u64(budget);
@@ -207,13 +248,24 @@ impl Vulkan {
         r.header(2)?;
         ensure(r.u32()? == 0 && r.u32()? == 0 && r.count()? == 1)?;
         ensure((0.0..=1.0).contains(&f32::from_bits(r.u32()?)))?;
-        ensure(r.count()? == 0 && r.count()? == 0)?;
+        ensure(r.count()? == 0)?;
+        let mut supported = true;
+        for _ in 0..r.count()? {
+            let name = r.optional_string()?.ok_or(Fatal)?;
+            supported &= EXTENSIONS.iter().any(|&(_, known, _)| name == known);
+        }
         if r.present()? {
             ensure(!chain.contains(&FEATURES_2))?;
             for _ in 0..55 { ensure(r.u32()? == 0)?; }
         }
         let id = r.output()?;
         ensure(!self.objects.values().any(|o| o.kind == Kind::Device))?;
+        if !supported {
+            w.u32((-7i32) as u32); // VK_ERROR_EXTENSION_NOT_PRESENT
+            w.u64(1);
+            w.u64(0);
+            return Ok(());
+        }
         self.insert(id, Kind::Device, None)?;
         w.created(id);
         Ok(())
@@ -262,12 +314,20 @@ impl Vulkan {
                     let (ty, types) = match op {
                         147 => (FEATURES_2, FEATURES),
                         148 => (PROPERTIES_2, PROPERTIES),
-                        _ => (MEMORY_2, &[][..]),
+                        _ => (MEMORY_2, &[MEMORY_BUDGET][..]),
                     };
                     let chain = r.chain(ty, types)?;
                     w.chain(ty, &chain);
                     if op == 147 {
                         for &child in chain.iter().rev() { w.zeros(feature_words(child)? * 4); }
+                    } else if op == 152 && !chain.is_empty() {
+                        // VkPhysicalDeviceMemoryBudgetPropertiesEXT has two
+                        // static scalar arrays: omitted on input, full on output.
+                        for bytes in [self.budget, self.resources.heap_usage()] {
+                            w.u64(16);
+                            w.u64(bytes);
+                            w.zeros(15 * 8);
+                        }
                     } else {
                         property_chain(w, &chain, self.budget)?;
                     }
@@ -278,7 +338,7 @@ impl Vulkan {
                     _ => memory_properties(r, w, self.budget)?,
                 }
             }
-            4 | 5 | 149 | 150 => image_properties(op, r, w, self.budget)?,
+            4 | 5 | 149 | 150 => image_properties(op, r, w, self.budget, self.caps.family)?,
             7 | 151 => {
                 let capacity = enumeration(r, w, 1)?;
                 if capacity != 0 {
@@ -296,11 +356,7 @@ impl Vulkan {
                 self.remove(id, Kind::Device)?;
                 for (id, _) in self.queues.drain() { self.objects.remove(&id); }
             }
-            14 => {
-                let layer = r.optional_string()?;
-                w.u32(if layer.is_some() { (-6i32) as u32 } else { 0 });
-                enumeration(r, w, 0)?;
-            }
+            14 => extensions(r, w)?,
             17 | 155 => {
                 self.device(r)?;
                 let mut timeline = 1;
@@ -345,6 +401,106 @@ mod tests {
     }
 
     #[test]
+    fn extension_query_reports_exact_capacity_and_rejects_unknown_device_requests() {
+        let mut vk = Vulkan::soft().unwrap();
+        vk.insert(17, Kind::Physical, None).unwrap();
+        for (capacity, count, result) in [(0, 2, 0), (1, 1, 5), (2, 2, 0), (u32::MAX, 2, 0)] {
+            let mut input = Writer::default();
+            input.u64(17);
+            input.u64(0);
+            input.u64(1);
+            input.u32(capacity);
+            input.u64(capacity.into());
+            let bytes = query(&mut vk, 14, &input).unwrap();
+            let mut r = Reader::new(&bytes);
+            assert_eq!(r.u32(), Ok(result));
+            r.ptr().unwrap();
+            assert_eq!(r.u32(), Ok(count));
+            let n = if capacity == 0 { 0 } else { count as usize };
+            r.array(n).unwrap();
+            for name in [b"VK_KHR_storage_buffer_storage_class".as_slice(), b"VK_EXT_memory_budget"].into_iter().take(n) {
+                let raw = r.blob(256).unwrap();
+                assert_eq!(&raw[..name.len()], name);
+                assert!(raw[name.len()..].iter().all(|&b| b == 0));
+                assert_eq!(r.u32(), Ok(1));
+            }
+            assert_eq!(r.remaining(), 0);
+        }
+
+        let mut input = Writer::default();
+        input.u64(17);
+        input.u64(1);
+        input.chain(3, &[]);
+        input.words(&[0, 1]);
+        input.u64(1);
+        input.chain(2, &[]);
+        input.words(&[0, 0, 1]);
+        input.u64(1);
+        input.words(&[1f32.to_bits(), 0]);
+        input.u64(0);
+        input.u32(1);
+        input.u64(1);
+        input.u64(29);
+        input.0.extend_from_slice(b"VK_KHR_buffer_device_address\0\0\0\0");
+        for n in [0, 0, 1, 18] { input.u64(n); }
+        let mut expected = Writer::default();
+        expected.u32((-7i32) as u32);
+        expected.u64(1);
+        expected.u64(0);
+        assert_eq!(query(&mut vk, 11, &input), Ok(expected.0));
+        assert!(!vk.objects.contains_key(&18));
+    }
+
+    #[test]
+    fn vertex_formats_only_advertise_supported_fetch_widths() {
+        let mut vk = Vulkan::soft().unwrap();
+        vk.insert(17, Kind::Physical, None).unwrap();
+        for format in 99..=110 {
+            for op in [4, 149] {
+                let mut input = Writer::default();
+                input.u64(17);
+                input.u32(format);
+                input.u64(1);
+                let mut expected = Writer::default();
+                expected.u64(1);
+                if op == 149 {
+                    input.chain(FORMAT_2, &[]);
+                    expected.chain(FORMAT_2, &[]);
+                }
+                expected.words(&[0, 0, if matches!(format, 100 | 103 | 106 | 109) { 0x40 } else { 0 }]);
+                assert_eq!(query(&mut vk, op, &input), Ok(expected.0));
+            }
+        }
+    }
+
+    #[test]
+    fn native_devices_report_only_linear_transfers_for_depth_images() {
+        let mut vk = Vulkan::soft().unwrap();
+        vk.insert(17, Kind::Physical, None).unwrap();
+        for family in [GpuFamily::Agx, GpuFamily::Nv, GpuFamily::Soft] {
+            vk.caps.family = family;
+            let mut format = Writer::default();
+            format.u64(17);
+            format.u32(126);
+            format.u64(1);
+            let mut expected = Writer::default();
+            expected.u64(1);
+            let features = if family == GpuFamily::Soft { 0xC200 } else { 0xC000 };
+            expected.words(&[features, features, 0]);
+            assert_eq!(query(&mut vk, 4, &format), Ok(expected.0));
+            for usage in [1, 2, 32, 4, 16] {
+                let mut image = Writer::default();
+                image.u64(17);
+                image.words(&[126, 1, 0, usage, 0]);
+                image.u64(1);
+                let reply = query(&mut vk, 5, &image).unwrap();
+                let ok = usage < 4 || (usage == 32 && family == GpuFamily::Soft);
+                assert_eq!(&reply[..4], &(if ok { 0i32 } else { -11 }).to_le_bytes());
+            }
+        }
+    }
+
+    #[test]
     fn golden_limits_and_struct_array_partial_lengths() {
         let mut vk = Vulkan::soft().unwrap();
         vk.insert(17, Kind::Physical, None).unwrap();
@@ -354,6 +510,7 @@ mod tests {
         assert_eq!(query(&mut vk, 3, &input).unwrap().len(), 8 + 220);
         let props = query(&mut vk, 6, &input).unwrap();
         assert_eq!(props.len(), 8 + 868);
+        assert_eq!(props[8 + 292..8 + 308], [0; 16]);
         let limits = &props[8 + 308..];
         for (byte, len) in [(216, 3u64), (240, 3), (292, 2), (308, 2), (468, 2), (484, 2)] {
             assert_eq!(limits[byte..byte + 8], len.to_le_bytes());

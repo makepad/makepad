@@ -6,6 +6,7 @@
 
 use super::*;
 use crate::{backend::Shared, AgxScanoutTarget};
+use crate::pass::IndexSource;
 use apple_agx::{AgxMemError, apple9::{desc::*, isa::Apple9Program, payload::build_apple9_compute_launch}};
 use makepad_os_agx_isa::{AgxArch, AgxDrawBinary, gpu_exec::*};
 use makepad_shader::shader_ir_compute::ComputeLayout;
@@ -146,12 +147,31 @@ impl CommandSpace for Commands {
     fn recycle(&mut self, _: Vec<Chunk>) -> Result<(), String> { Ok(()) }
 }
 
+#[derive(Default)]
+struct Indices {
+    ranges: Vec<IndexSource>,
+    bytes: u64,
+}
+
+impl Indices {
+    fn reserve(&mut self, src: IndexSource, available: u64) -> Result<u64> {
+        let next = self.bytes.checked_add(u64::from(src.count) * 4)
+            .filter(|&n| n <= CODE - INDEX).ok_or(GpuError::OutOfBounds)?;
+        if next.next_multiple_of(UAT_PAGE_SIZE) > available { return Err(GpuError::BudgetExceeded); }
+        self.ranges.try_reserve(1).map_err(|_| GpuError::OutOfMemory)?;
+        let destination = INDEX + self.bytes;
+        self.ranges.push(src);
+        self.bytes = next;
+        Ok(destination)
+    }
+}
+
 enum Action {
     Copy { src: u64, dst: u64, width: u64, rows: u32, strides: [u32; 2] },
     Fill(u64, u64, [u8; 4]),
     Write(u64, Vec<u8>),
     Compute { kernel: usize, roots: Vec<u64>, uniform: Vec<u8>, global: [u32; 3] },
-    Render(Box<RecordedPass>),
+    Render(Box<RecordedPass>, Indices),
 }
 
 pub struct AgxGpuContext<M: AgxMmio, R: UatMemory, T: GfxRtkitTransport, S> {
@@ -168,6 +188,7 @@ pub struct AgxGpuContext<M: AgxMmio, R: UatMemory, T: GfxRtkitTransport, S> {
     next_id: u32,
     kernels: Vec<Kernel>,
     draws: Vec<AgxDrawBinary>,
+    index_bytes: u64,
     compute: Option<OperandPool>,
     render: Option<(OperandPool, TvbPool)>,
     pending: Vec<PendingWork>,
@@ -202,7 +223,7 @@ impl<M: AgxMmio, R: UatMemory, T: GfxRtkitTransport, S> AgxGpuContext<M,R,T,S> {
             caps: GpuCaps { family: GpuFamily::Agx, max_shared_bytes: 0, ..Default::default() },
             heap: Heap::new(START, END), unified: None, buffers: BTreeMap::new(), next_id: 0,
             by_va: BTreeMap::new(), deferred: BTreeMap::new(), reusable: 0,
-            kernels: Vec::new(), draws: Vec::new(), compute: None, render: None,
+            kernels: Vec::new(), draws: Vec::new(), index_bytes: 0, compute: None, render: None,
             pending: Vec::new(), kick: None, counters: [0; 2], actions: VecDeque::new(),
             progress: Progress { done: 0, fault: None }, submitted: 0, closed: false,
         };
@@ -460,16 +481,67 @@ impl<M: AgxMmio, R: UatMemory, T: GfxRtkitTransport, S> AgxGpuContext<M,R,T,S> {
                 Cmd::BeginPass { .. } => {
                     let end = cmds[i..].iter().position(|c| matches!(c, Cmd::EndPass)).ok_or(GpuError::Unsupported)? + i;
                     let mut space = Commands { next: [UAT_PAGE_SIZE, ENTRY_END] };
+                    let mut indices = Indices::default();
+                    let available = self.ram.cap.saturating_sub(self.ram.used.load(Ordering::Acquire))
+                        .saturating_add(self.index_bytes);
                     let pass = crate::pass::record_guest(&mut space, &cmds[i-1..=end],
-                        |id| Ok(self.buffer(id)?.mem), |p| self.draws.get(p.0 as usize).ok_or(GpuError::InvalidHandle))?;
+                        |id| Ok(self.buffer(id)?.mem), |p| self.draws.get(p.0 as usize).ok_or(GpuError::InvalidHandle),
+                        |src| indices.reserve(src, available))?;
                     i = end + 1;
-                    Action::Render(Box::new(pass))
+                    Action::Render(Box::new(pass), indices)
                 }
                 Cmd::EndPass | Cmd::Draw { .. } => return Err(GpuError::Unsupported),
             };
             actions.push_back(action);
         }
         Ok(actions)
+    }
+
+    // Called at the head of the queue only. Earlier transfers and GPU writes
+    // have retired. The render root owns INDEX..CODE, inaccessible to guest
+    // stores and the compute root. Both render lanes retire before reuse.
+    fn snapshot_indices(&mut self, indices: &mut Indices) -> Result<()> {
+        if indices.ranges.is_empty() { return Ok(()); }
+        let id = self.asid(false);
+        let needed = indices.bytes.next_multiple_of(UAT_PAGE_SIZE);
+        // Account for each page even if a later page table allocation fails.
+        while needed > self.index_bytes {
+            self.map(id, INDEX + self.index_bytes, UAT_PAGE_SIZE, UatMapFlags::GPU_SHARED_RO, None)?;
+            self.index_bytes += UAT_PAGE_SIZE;
+        }
+        // The shared-frame reader loads atomic u32 words. Naturally aligned
+        // u16/u32 elements never straddle loads. Validate the same local bytes
+        // that are uploaded, regardless of concurrent changes in the guest.
+        let mut input = [0; 4096];
+        let mut output = [0; 4096];
+        let mut dst = INDEX;
+        for src in &indices.ranges {
+            let width = src.ty.byte_len() as usize;
+            let mut va = src.va;
+            let mut left = src.count as usize;
+            while left != 0 {
+                let count = left.min(output.len() / 4);
+                let input = &mut input[..count * width];
+                let output = &mut output[..count * 4];
+                self.read(va, input)?;
+                for (raw, word) in input.chunks_exact(width).zip(output.chunks_exact_mut(4)) {
+                    let index = match src.ty {
+                        IndexType::U16 => u32::from(u16::from_le_bytes([raw[0], raw[1]])),
+                        IndexType::U32 => u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]),
+                    };
+                    let vertex = index.checked_add_signed(src.base).filter(|&v| u64::from(v) < src.vertices)
+                        .ok_or(GpuError::OutOfBounds)?;
+                    word.copy_from_slice(&vertex.to_le_bytes());
+                }
+                self.put(id, dst, output)?;
+                dst += output.len() as u64;
+                va += input.len() as u64;
+                left -= count;
+            }
+        }
+        // Backpressure retries must retain this exact snapshot.
+        indices.ranges.clear();
+        Ok(())
     }
 
     fn lane(&self, stage: u8) -> Result<WorkLane> {
@@ -640,7 +712,7 @@ impl<M: AgxMmio, R: UatMemory, T: GfxRtkitTransport, S> AgxGpuContext<M,R,T,S> {
     fn advance(&mut self) -> Result<()> {
         let id = self.asid(false);
         while self.retired()? {
-            let Some(action) = self.actions.pop_front() else {
+            let Some(mut action) = self.actions.pop_front() else {
                 self.progress.done = self.submitted;
                 while self.deferred.first_key_value().is_some_and(|(&(after, _), _)| after <= self.progress.done) {
                     let (_, a) = self.deferred.pop_first().unwrap();
@@ -648,6 +720,18 @@ impl<M: AgxMmio, R: UatMemory, T: GfxRtkitTransport, S> AgxGpuContext<M,R,T,S> {
                 }
                 return Ok(());
             };
+            if let Action::Render(_, indices) = &mut action {
+                match self.snapshot_indices(indices) {
+                    // A preceding upload can provide invalid vertex numbers,
+                    // or previous work can consume the available memory.
+                    // No VDM packet was published. Lose only this guest queue.
+                    Err(GpuError::OutOfBounds | GpuError::OutOfMemory | GpuError::BudgetExceeded) => {
+                        self.progress.fault = Some(Fault::Lost);
+                        return Ok(());
+                    }
+                    result => result?,
+                }
+            }
             let accepted = match &action {
                 Action::Write(va, bytes) => { self.put(id, *va, bytes)?; true }
                 Action::Fill(va, len, word) => {
@@ -672,7 +756,7 @@ impl<M: AgxMmio, R: UatMemory, T: GfxRtkitTransport, S> AgxGpuContext<M,R,T,S> {
                 Action::Compute { kernel, roots, uniform, global } =>
                     self.ready(&[2])?
                         && self.compute(*kernel, roots.clone(), uniform, *global)?,
-                Action::Render(pass) =>
+                Action::Render(pass, _) =>
                     self.ready(&[0,1])?
                         && self.render(pass)?,
             };
@@ -852,7 +936,13 @@ impl<M: AgxMmio + Send, R: UatMemory + Send, T: GfxRtkitTransport + Send, S: Agx
         if let Some(f) = self.progress.fault { return Err(GpuError::ContextLost(f)); }
         if self.progress.done != self.submitted { return Ok(None); }
         let next = self.submitted.checked_add(1).ok_or_else(lost)?;
-        self.actions = self.plan(cmds)?;
+        let mut actions = self.plan(cmds)?;
+        if let Some(Action::Render(_, indices)) = actions.front_mut() {
+            let snapshot = self.snapshot_indices(indices);
+            if let Err(GpuError::ContextLost(f)) = snapshot { self.fail(f); }
+            snapshot?;
+        }
+        self.actions = actions;
         self.submitted = next;
         Ok(Some(next))
     }
@@ -875,6 +965,131 @@ mod tests {
     use crate::{backend::tests::guest_device, mock::{Peer, TT}};
     use makepad_os_agx_isa::AgxIsaBackend;
     use makepad_shader::{makepad_live_id::LiveId, shader_ir::*};
+
+    fn stamp_lanes(peer: &mut Peer, pending: &[PendingWork]) {
+        for p in pending {
+            peer.put(p.lane.pointers + 0x1040, p.target);
+            peer.put(p.driver_stamp, p.target);
+            peer.put(p.notifier + 0x94, 0);
+            peer.put(p.shared_notifier + 12, p.total);
+            peer.put(p.lane.pointers, p.lane.head);
+            peer.put(p.lane.pointers + 0x30, p.lane.head);
+            peer.w32(p.lane.channel.read, p.lane.outer_head);
+        }
+    }
+
+    #[test]
+    fn indexed_draws_snapshot_shared_words_and_reuse_only_after_both_lanes_retire() {
+        use crate::pass::draw_bridge::{Case, draw};
+        use std::sync::atomic::AtomicU32;
+        let mut peer = Peer::new();
+        let shared = guest_device(&peer);
+        let baseline = peer.live_pages();
+        let used = Arc::new(AtomicU64::new(0));
+        let faulted = Arc::new(AtomicBool::new(false));
+        let bar = Arc::new([AtomicU32::new(0x0002_ffff), AtomicU32::new(0x0003_0001)]);
+        let live = Arc::downgrade(&bar);
+        let mut pin = Some(bar.clone());
+        let mut ctx = AgxGpuContext::open(Some(shared.clone()), 160 << 20, used.clone()).unwrap()
+            .with_shared_memory(move |_| {
+                let source = pin.take()?;
+                Some((vec![0x4000, 0xc000], Box::new(move |offset, bytes| {
+                    // The first halfword precedes the requested slice. The
+                    // remaining three straddle the guest frame boundary.
+                    assert_eq!((offset, bytes.len()), (UAT_PAGE_SIZE - 2, 6));
+                    bytes[..2].copy_from_slice(&source[0].load(Ordering::SeqCst).to_le_bytes()[2..]);
+                    bytes[2..].copy_from_slice(&source[1].load(Ordering::SeqCst).to_le_bytes());
+                    true
+                }), Box::new(|_, _| panic!("index upload wrote the guest frame"))))
+            }, faulted.clone());
+        let (ir, info) = draw(Case::Tint);
+        let prog = ctx.load_draw(&AgxIsaBackend.compile_draw(&ir, &info).unwrap()).unwrap();
+        let data = ctx.alloc(8192 + 96, 16, Placement::Device).unwrap();
+        let ib = ctx.alloc(UAT_PAGE_SIZE + 4, 16, Placement::HostVisible).unwrap();
+        let color = Target { mem: data.id, offset: 0, width: 64, height: 32, row_pitch: 256, format: ImageFormat::Rgba8 };
+        let clear = Clear { color: Some([0.; 4]), depth: None };
+        let state = DrawState { viewport: [0., 32., 64., -32., 0., 1.], scissor: [0, 0, 64, 32],
+            cull: Cull::None, front_ccw: true, depth_test: false, depth_write: false, blend: false };
+        let vertex = [VertexBind { mem: data.id, offset: 8192, stride: 32, len: 96 }];
+        let draw = |index, first, base_vertex| Cmd::Draw {
+            prog, state: &state, params: &[0; 16], vertex: &vertex, textures: &[], index: Some(index),
+            count: 3, instances: 1, first, base_vertex, first_instance: 0,
+        };
+        let begin = || Cmd::BeginPass { color, depth: None, clear };
+        let narrow = IndexBind { mem: ib.id, offset: UAT_PAGE_SIZE - 4, ty: IndexType::U16 };
+        let pass = |offset, first| [begin(), draw(IndexBind { offset, ..narrow }, first, -1), Cmd::EndPass];
+        assert_eq!(ctx.try_submit(&pass(1, 0)), Err(GpuError::InvalidAlignment));
+        assert_eq!(ctx.try_submit(&pass(narrow.offset, 2)), Err(GpuError::OutOfBounds));
+        assert_eq!(ctx.try_submit(&pass(narrow.offset, u32::MAX)), Err(GpuError::OutOfBounds));
+        let cmds = pass(narrow.offset, 1);
+        ctx.ram.cap = used.load(Ordering::Acquire);
+        assert_eq!(ctx.try_submit(&cmds), Err(GpuError::BudgetExceeded));
+        assert_eq!(ctx.index_bytes, 0);
+        ctx.ram.cap = 160 << 20;
+        bar[0].store(0xffff, Ordering::SeqCst);
+        assert_eq!(ctx.try_submit(&cmds), Err(GpuError::OutOfBounds)); // 0 - 1
+        bar[0].store(0x0002_ffff, Ordering::SeqCst);
+        bar[1].store(0x0004_0001, Ordering::SeqCst);
+        assert_eq!(ctx.try_submit(&cmds), Err(GpuError::OutOfBounds)); // fourth vertex
+        assert_eq!((ctx.submitted, peer.kicks()), (0, 0));
+        bar[1].store(0x0003_0001, Ordering::SeqCst);
+
+        let wide = ctx.alloc(20, 4, Placement::Device).unwrap();
+        let index = IndexBind { mem: wide.id, offset: 4, ty: IndexType::U32 };
+        let upload = [0u32, 1, 0].map(u32::to_le_bytes).concat();
+        let [start, tri, end] = cmds;
+        let seq = ctx.try_submit(&[start, tri, end, Cmd::Write { dst: wide.id, off: 8, data: &upload },
+            begin(), draw(index, 1, 1), Cmd::EndPass]).unwrap().unwrap();
+        let Some(Action::Render(first, _)) = ctx.actions.front() else { panic!("missing pass") };
+        let vdm = first.render.vdm;
+        let page = ctx.uat.translate(&peer, ctx.asid(false), INDEX).unwrap();
+        assert_eq!(page.pte, encode_l3_pte(page.page_pa, page.space, UatMapFlags::GPU_SHARED_RO).unwrap());
+        assert!(matches!(ctx.uat.translate(&peer, ctx.asid(true), INDEX), Err(UatError::NotMapped(_))));
+        assert!(!peer.mapped(INDEX));
+        bar[1].store(u32::MAX, Ordering::SeqCst);
+        drop(bar);
+        ctx.free(ib.id, seq);
+        ctx.free(wide.id, seq);
+        assert!(live.upgrade().is_some());
+        let mut snapshot = [0; 12];
+        for (i, expected) in [[1u32, 0, 2], [1, 2, 1]].into_iter().enumerate() {
+            assert_eq!(ctx.poll(), Progress { done: 0, fault: None });
+            assert_eq!(ctx.pending.len(), 2);
+            assert_eq!(ctx.index_bytes, UAT_PAGE_SIZE);
+            ctx.read(INDEX, &mut snapshot).unwrap();
+            assert_eq!(snapshot.as_slice(), expected.map(u32::to_le_bytes).concat());
+            if i == 0 {
+                let mut packet = [0; 9 * 4];
+                ctx.read(vdm + 25 * 4, &mut packet).unwrap();
+                let words = [0x4000_0001, u32::MAX, 0x61f4_0600, INDEX as u32, 3, 1, 0, 2, 1];
+                assert_eq!(packet.as_slice(), words.map(u32::to_le_bytes).concat());
+            }
+            stamp_lanes(&mut peer, &ctx.pending);
+            let done = |p: &PendingWork| peer.w32(p.lane.channel.done, p.lane.outer_head);
+            done(&ctx.pending[0]);
+            assert_eq!(ctx.poll(), Progress { done: 0, fault: None });
+            ctx.read(INDEX, &mut snapshot).unwrap();
+            assert_eq!(snapshot.as_slice(), expected.map(u32::to_le_bytes).concat());
+            done(&ctx.pending[1]);
+        }
+        assert_eq!(ctx.poll(), Progress { done: seq, fault: None });
+        assert!(live.upgrade().is_none());
+        // A bad value written after submission must never reach the VDM,
+        // even when adding the base would wrap it into the valid range.
+        let bad = ctx.alloc(20, 4, Placement::Device).unwrap();
+        let overflow = u32::MAX.to_le_bytes();
+        let queued = ctx.try_submit(&[Cmd::Write { dst: bad.id, off: 8, data: &overflow },
+            begin(), draw(IndexBind { mem: bad.id, ..index }, 1, 1), Cmd::EndPass]).unwrap().unwrap();
+        ctx.free(bad.id, queued);
+        assert_eq!(ctx.poll(), Progress { done: seq, fault: Some(Fault::Lost) });
+        assert_eq!(ctx.try_submit(&[]), Err(GpuError::ContextLost(Fault::Lost)));
+        assert!(ctx.pending.is_empty());
+        assert_eq!(peer.kicks(), 2);
+        assert_eq!(Box::new(ctx).destroy().quarantined_bytes, 0);
+        assert_eq!(used.load(Ordering::Acquire), 0);
+        assert_eq!(peer.live_pages(), baseline);
+        assert!(!faulted.load(Ordering::Acquire));
+    }
 
     #[test]
     fn guest_bar_frames_alias_both_roots_until_retirement() {
@@ -1056,15 +1271,7 @@ mod tests {
         for lanes in [1,2] {
             assert_eq!(ctx.poll(), Progress { done: 0, fault: None });
             assert_eq!(ctx.pending.len(), lanes);
-            for p in &ctx.pending {
-                peer.put(p.lane.pointers + 0x1040, p.target);
-                peer.put(p.driver_stamp, p.target);
-                peer.put(p.notifier + 0x94, 0);
-                peer.put(p.shared_notifier + 12, p.total);
-                peer.put(p.lane.pointers, p.lane.head);
-                peer.put(p.lane.pointers + 0x30, p.lane.head);
-                peer.w32(p.lane.channel.read, p.lane.outer_head);
-            }
+            stamp_lanes(&mut peer, &ctx.pending);
             assert_eq!(ctx.poll(), Progress { done: 0, fault: None });
             assert_eq!(ctx.pending.len(), lanes);
             for p in &ctx.pending { peer.w32(p.lane.channel.done, p.lane.outer_head); }

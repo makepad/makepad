@@ -10,6 +10,8 @@
 #[allow(dead_code)]
 #[path = "../../../../jit_host/src/hal_intel.rs"]
 mod hal_intel;
+#[path = "../../../../jit_host/src/hal_pci_window.rs"]
+mod hal_pci_window;
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -407,8 +409,97 @@ fn intel_backend_submits_draw_quad_flips_display_and_delivers_frame_done_and_pix
         "unexpected pixel RGBA=({r},{g},{b},{a})"
     );
 
+    let hidden = makepad_hal::session::HiddenSession::new(&hal);
+    let parent = hidden.id();
+    let launch = hal.with_world(|world| world.start_domain(parent, 1, "app".into(), String::new()));
+    let info = hal.open(&OpenReq { backend: backend_id::INTEL, parent, app_key: launch.app_key, ..Default::default() });
+    let child = info.session;
+    assert_eq!(child, launch.domain);
+    let second = Id::new(1, 1);
+    let mut create = CmdWriter::new(child);
+    for window in [win, second] {
+        create.window_create(window, window_kind::NORMAL, Id::NONE, [0., 0., 13., 7.], false);
+    }
+    hal.submit(&create.buf());
+    assert!(hal.window_pixels(child, None).is_none());
+    let draw = |frame, window, color| {
+        let mut cmd = CmdWriter::new(child);
+        cmd.frame_begin(frame, FrameMeta::default());
+        cmd.pass(Pass { kind: pass_kind::DRAW, color: [Id::NONE; 4], depth: Id::NONE,
+            load: [pass_load::CLEAR; 5], clear: [color; 4], ..Default::default() });
+        cmd.frame_end(window, target::WINDOW);
+        hal.submit(&cmd.buf());
+    };
+    draw(1, win, [0., 1., 0., 1.]);
+    assert!(hal.window_pixels(child, Some(second)).is_none());
+    draw(2, second, [1., 0., 0., 0.5]);
+    let red = hal.window_pixels(child, Some(second)).unwrap();
+    assert_eq!((red.w, red.h, red.rgba.len()), (13, 7, 13 * 7 * 4));
+    assert!(red.rgba.chunks_exact(4).all(|p| p == [255, 0, 0, 128]));
+    let mut resize = CmdWriter::new(parent);
+    resize.child_geom(win, child, [21., 9.], 1.);
+    hal.submit(&resize.buf());
+    let old = hal.window_pixels(child, Some(win)).unwrap();
+    assert_eq!((old.w, old.h), (13, 7));
+    assert!(old.rgba.chunks_exact(4).all(|p| p == [0, 255, 0, 255]));
+    draw(3, win, [0., 0., 1., 1.]);
+    let new = hal.window_pixels(child, Some(win)).unwrap();
+    assert_eq!((new.w, new.h), (21, 9));
+    assert!(new.rgba.chunks_exact(4).all(|p| p == [0, 0, 255, 255]));
+    assert_eq!(hal.window_pixels(child, Some(second)).unwrap().rgba, red.rgba);
+    assert_eq!(hal.window_pixels(sid, Some(win)).unwrap().rgba, pixels.rgba);
+    assert!(hal.window_pixels(sid, Some(second)).is_none());
+    assert_eq!(hw_probe.stats().6, display_flips);
+    assert!(hw_probe.ppgtt_faults().is_empty());
+    let mut snap = CmdWriter::new(child);
+    snap.snapshot(win, 42);
+    snap.window_close(win);
+    hal.submit(&snap.buf());
+    assert!(hal.window_pixels(child, Some(win)).is_none());
+    let mut events = EventStore::new(child, 64, 4096);
+    let mut snapshots = 0;
+    events.pump_events(&hal, 0, |_, event, leases| {
+        if let HalEvent::Readback { req: 42, status, rect, .. } = event {
+            assert_eq!((status, rect), (readback::OK, [0, 0, 21, 9]));
+            assert_eq!(leases.len(), 1);
+            assert_eq!(&*leases[0], new.rgba.as_slice());
+            snapshots += 1;
+        }
+    });
+    assert_eq!(snapshots, 1);
+    drop(hidden);
+    assert!(hal.window_pixels(child, Some(second)).is_none());
+
+    // Both scanout slots contain the first window. LOAD by a new owner must
+    // start from a clean buffer, including regions untouched by any draws.
+    let mut switch = CmdWriter::new(sid);
+    switch.window_create(second, window_kind::NORMAL, Id::NONE, [0., 0., w as f32, h as f32], false);
+    switch.frame_begin(3, FrameMeta::default());
+    switch.pass(Pass { kind: pass_kind::DRAW, color: [Id::NONE; 4], depth: Id::NONE,
+        load: [pass_load::LOAD; 5], ..Default::default() });
+    switch.frame_end(second, target::WINDOW);
+    hal.submit(&switch.buf());
+    assert!(hal.window_pixels(sid, Some(win)).is_none());
+    let clean = hal.window_pixels(sid, Some(second)).unwrap();
+    assert_eq!((clean.w, clean.h, clean.rgba.len()), (w, h, (w * h * 4) as usize));
+    assert!(clean.rgba.iter().all(|&b| b == 0));
+    assert_eq!(hw_probe.stats().6, display_flips + 1);
+    assert!(hw_probe.ppgtt_faults().is_empty());
     assert!(hal.close(sid));
     hal.before_exit();
+}
+
+#[test]
+fn pci_readback_validates_the_last_row_before_reading_dma() {
+    use hal_pci_window::{pixels, Channels};
+    for (w, h, stride, bytes) in [(0, 1, 4, 4), (1, 0, 4, 4), (2, 1, 4, 8), (1, 2, 8, 11)] {
+        assert!(pixels(w, h, stride, Channels::Rgba, bytes, |_, _| panic!("invalid read")).is_none());
+    }
+    let dma = [3, 2, 1, 0, 0, 0, 0, 0, 6, 5, 4, 0];
+    let px = pixels(1, 2, 8, Channels::Xrgb, dma.len(), |off, row| {
+        row.copy_from_slice(&dma[off..off + row.len()]);
+    }).unwrap();
+    assert_eq!(px.rgba, [1, 2, 3, 255, 4, 5, 6, 255]);
 }
 
 #[test]

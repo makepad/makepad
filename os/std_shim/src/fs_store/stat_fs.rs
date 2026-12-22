@@ -193,6 +193,7 @@ unsafe fn stat_path(dirfd: c_int, path: *const c_char, out: *mut Stat64, follow:
             Err(e) => fail(e),
         },
         Ok(Some(Found::BootId)) => fill_stat(out, &path, S_IFREG_READ_ONLY, 37),
+        Ok(Some(Found::MemInfo)) => fill_stat(out, &path, S_IFREG_READ_ONLY, meminfo_bytes().len() as u64),
         Ok(Some(Found::Fixed(bytes))) => fill_stat(out, &path, S_IFREG_READ_ONLY, bytes.len() as u64),
         Ok(Some(Found::Overlay(_, len))) => fill_stat_at(out, &path, S_IFREG, len as u64, boot_secs()),
         Ok(Some(Found::GitBlob(mount, idx))) => match mount.blob_size(idx) {

@@ -159,8 +159,7 @@ impl JitLifecycle {
         self.change(|s| !s.front_requested && !s.attached && s.failed.is_none() && !s.exiting && { s.front_requested = true; true })
     }
 
-    /// Loads the front for a background walk over `apps`. The boot asks only
-    /// when its image lacks O3 coverage ([`boot_wants_o3`]) or names apps.
+    /// Loads the front for an explicit request or missing boot selection coverage.
     fn request_prewarm(&self, apps: &[App]) -> bool {
         !apps.is_empty() && self.request_front()
     }
@@ -257,6 +256,9 @@ impl JitLifecycle {
         }
     }
 
+    #[cfg(feature = "relax")]
+    fn is_exiting(&self) -> bool { self.lock().exiting }
+
     /// The run exits: every waiter returns and no turn starts.
     pub fn exit(&self) {
         self.change(|s| !s.exiting && { s.exiting = true; true });
@@ -320,11 +322,59 @@ fn child_coverage(index: &Index<'_>, seal: &AppSeal, cancel: &dyn Cancel) -> Res
     Ok((coverage.selected > 0 && coverage.compile_only_required == 0).then_some(coverage))
 }
 
-/// A launch whose image is fully O3 keeps its front unloaded. Any other
-/// launch image gets the full walk without being asked. `coverage` is None
-/// when the front is already attached or the image could not be read.
-fn boot_wants_o3(explicit: bool, coverage: Option<O3Coverage>) -> bool {
-    explicit || coverage.is_some_and(|c| !c.complete())
+fn child_prelinked(app: App, coverage: O3Coverage) -> bool {
+    PoolApp::child(app.app_id).is_some() && coverage.compile_only_required == 0 && coverage.selected > 0
+}
+
+#[cfg(any(feature = "relax", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LeaseProfile { Run, Test }
+
+#[cfg(feature = "relax")]
+impl LeaseProfile {
+    pub fn test_profile(self) -> Option<&'static str> {
+        match self {
+            Self::Run => None,
+            Self::Test => Some(makepad_devhub::lease::JIT_TEST_PROFILE[1]),
+        }
+    }
+}
+
+/// One ready application's live graph supplies shared libraries to all
+/// packages. A checked build has a different core fingerprint. Commit one
+/// profile at a time so an interruption only retries unfinished work.
+#[cfg(any(feature = "relax", test))]
+fn seed_store(seeded: &mut [Option<SourceVersions>; 2], versions: SourceVersions, app: App, coverage: O3Coverage,
+    mut prepare: impl FnMut(LeaseProfile) -> Result<(), PoolStop>) -> Result<(), PoolStop> {
+    if !(coverage.complete() || child_prelinked(app, coverage)) { return Ok(()); }
+    for (profile, done) in [LeaseProfile::Run, LeaseProfile::Test].into_iter().zip(seeded) {
+        if *done == Some(versions) { continue; }
+        prepare(profile)?;
+        *done = Some(versions);
+    }
+    Ok(())
+}
+
+/// Count physical winners. A closed baseline walk can leave cold O1 bodies,
+/// which are outside the O3 target and must not be reported as optimized.
+/// A child image counts as a primary one: every mapped body, Pack 0's and the
+/// cold packs' alike, is linked from the pool (before entry, on the child's
+/// demand or in its tail: pool_demand::child_demand), never compiled, so a
+/// size-capped Pack 0 leaves nothing for the child to compile.
+fn image_coverage(launch: &makepad_os_core::pool_wire::image::LaunchHead, slots: u32, optional: u64) -> Option<O3Coverage> {
+    use makepad_os_core::pool_wire::image::OPT_BASELINE_O3_COMPLETE;
+    let o3 = u64::from(launch.mapped_o3_baseline) + u64::from(launch.mapped_o3_pgo);
+    let mapped = o3 + u64::from(launch.mapped_o1);
+    if mapped == 0 { return None; }
+    let selected = if optional & OPT_BASELINE_O3_COMPLETE != 0 { o3 } else { mapped };
+    Some(O3Coverage { slots: u64::from(slots), selected, o3, ..Default::default() })
+}
+
+/// A warm WM can still have a cold child. Stop at the first missing image
+/// and keep the front unloaded when the entire selection is ready.
+fn boot_wants_o3(explicit: bool, coverage: Option<O3Coverage>, apps: &[App], mut ready: impl FnMut(PoolApp) -> bool) -> bool {
+    explicit || coverage.is_some_and(|c| !c.complete()
+        || apps.iter().filter_map(|a| PoolApp::child(a.app_id)).any(|child| !ready(child)))
 }
 
 fn promotes(candidate: TierVerdict, current: Option<TierVerdict>) -> bool {
@@ -520,7 +570,6 @@ impl PrewarmStatusSnapshot {
 #[derive(Default)]
 struct CoordinatorState {
     history: History,
-    loaded_children: Vec<App>,
     selected: Vec<App>,
     queue: VecDeque<App>,
     active_app: Option<&'static str>,
@@ -533,24 +582,22 @@ struct CoordinatorState {
 }
 
 impl CoordinatorState {
-    fn available(&self, primary: &str, target: PoolTarget, plan: &PrewarmTargetPlan) -> Vec<App> {
+    fn available(primary: &str, target: PoolTarget, plan: &PrewarmTargetPlan, manifest_exists: impl Fn(&str) -> bool) -> Vec<App> {
         let mut apps = resolve_prewarm_apps(plan, |_| true);
-        // The pool catalog also includes children outside the shipped boot list.
-        if *plan == PrewarmTargetPlan::All {
-            for &app in &self.loaded_children {
-                if !apps.contains(&app) { apps.push(app); }
+        if primary == "makepad-wm" && *plan == PrewarmTargetPlan::All {
+            // The pool also knows about optional domains outside the shipped catalog.
+            for child in warm_apps(target).iter().filter_map(|a| a.child_spec()) {
+                if !apps.contains(&child) { apps.push(child); }
             }
         }
-        apps.retain(|a| (a.app_id == primary || primary == "makepad-wm" && self.loaded_children.contains(a))
-            && pool_app(target, a).is_some());
+        apps.retain(|a| (a.app_id == primary || primary == "makepad-wm" && PoolApp::child(a.app_id).is_some())
+            && pool_app(target, a).is_some() && manifest_exists(a.manifest_path));
         apps
     }
 
-    /// Selects `apps`, primary first. Apps launched before this runs go ahead of them, latest first.
+    /// Start the WM before even an early child launch. A child-only request
+    /// retains its list order among unused apps.
     fn restore(&mut self, apps: Vec<App>, primary: &str) {
-        // A child launch or an IPC request can arrive before front hydration finishes.
-        let mut launches: Vec<_> = self.history.iter().map(|(&id, p)| (id, p.last_used_ms)).collect();
-        launches.sort_by_key(|&(_, ms)| ms);
         for app in apps {
             if !self.selected.contains(&app) { self.selected.push(app); }
         }
@@ -560,10 +607,19 @@ impl CoordinatorState {
                 self.queue.push_back(app);
             }
         }
-        self.queue.make_contiguous().sort_by_key(|app| app.app_id != primary);
-        for (id, _) in launches {
-            self.move_to_front(id);
-        }
+        let history = &self.history;
+        let wm_boot = primary == "makepad-wm" && self.queue.iter().any(|a| a.is_primary_wm);
+        self.queue.make_contiguous().sort_by_key(|app| {
+            let priority = if wm_boot {
+                match app.app_id {
+                    "browser" => 0, "terminal" => 1, "code" => 2,
+                    "files" => 3, "settings" => 4, "mail" => 5, _ => 6,
+                }
+            } else {
+                u8::from(app.app_id != primary)
+            };
+            (wm_boot && !app.is_primary_wm, std::cmp::Reverse(history[app.app_id].last_used_ms), priority)
+        });
         if self.queue.is_empty() { self.set_pause(None); } else { self.refresh_state(); }
     }
 
@@ -722,7 +778,7 @@ impl CoordinatorState {
                     self.status.set_pool_coverage(c.o3, c.selected, c.compile_only_required);
                     if c.complete() {
                         p.state = AppState::ReadyBaselineO3;
-                    } else if PoolApp::child(app.app_id).is_some() && c.compile_only_required == 0 && c.selected > 0 {
+                    } else if child_prelinked(app, c) {
                         // The resident walk tiers these functions, but the private
                         // image can only certify the baseline it actually built.
                         p.state = AppState::Prelinked;
@@ -783,11 +839,24 @@ impl WriterRetry {
     }
 }
 
-enum PoolTask {
+#[derive(Clone, Copy)]
+pub enum PoolTask {
     #[cfg(feature = "relax")]
     Prewarm(App),
+    #[cfg(feature = "relax")]
+    LeaseStore(App, LeaseProfile),
     PostMiss,
     Pending,
+}
+
+#[cfg(feature = "relax")]
+impl PoolTask {
+    pub fn app(self) -> Option<App> {
+        match self {
+            Self::Prewarm(spec) | Self::LeaseStore(spec, _) => Some(spec),
+            Self::PostMiss | Self::Pending => None,
+        }
+    }
 }
 
 enum WriterTurn { Sweep, Write(PoolTask) }
@@ -914,6 +983,72 @@ impl BudgetCheck {
     }
 }
 
+/// What a lease build does at one check.
+#[cfg(any(feature = "relax", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LeaseHold {
+    Clear,
+    /// The foreground is busy: keep everything built so far and go on when it is quiet.
+    Wait(PrewarmPauseReason),
+    /// The build has to give back what it holds.
+    Unwind(&'static str),
+}
+
+#[cfg(any(feature = "relax", test))]
+impl LeaseHold {
+    /// `upkeep`: a launch or a front restore holds background work off.
+    fn of(cancelled: bool, reason: Option<PrewarmPauseReason>, upkeep: bool) -> Self {
+        use PrewarmPauseReason::*;
+        if cancelled { return Self::Unwind("prewarm cancelled"); }
+        match reason {
+            Some(MemoryPressure) => Self::Unwind("prewarm memory pressure"),
+            Some(StorageHeadroom) => Self::Unwind("lease prewarm needs store space"),
+            Some(UserPaused | DevhubLease) => Self::Unwind("lease prewarm paused"),
+            Some(why @ (ForegroundStartup | UiBusy)) => Self::Wait(why),
+            None if upkeep => Self::Wait(ForegroundStartup),
+            None => Self::Clear,
+        }
+    }
+
+    /// The answer to the compiler's pause probe. Its walk workers park on `Ok(true)` and keep
+    /// what they built. The coordinator's own checks give the build up on it instead, some of them
+    /// with the compiler's locks held, where a foreground load would wait for a parked thread. So
+    /// the coordinator rests for a moment and goes on.
+    fn probe(self, coordinator: bool, rest: impl FnOnce()) -> Result<bool, &'static str> {
+        match self {
+            Self::Clear => Ok(false),
+            Self::Wait(_) if coordinator => { rest(); Ok(false) }
+            Self::Wait(_) => Ok(true),
+            Self::Unwind(why) => Err(why),
+        }
+    }
+}
+
+/// Waits, with no lock held, until `hold` is clear and `turn` gives a publication turn that is
+/// still clear, and returns it. What the caller built stays alive meanwhile, unless it has to be
+/// given back or `current` says that its sources moved. `rest` hears why it waits.
+#[cfg(any(feature = "relax", test))]
+fn lease_turn<T>(mut hold: impl FnMut() -> LeaseHold, current: impl Fn() -> bool, mut turn: impl FnMut() -> Option<T>,
+    mut rest: impl FnMut(Option<PrewarmPauseReason>)) -> Result<T, PoolStop> {
+    loop {
+        if !current() { return Err(PoolStop::Edited); }
+        let why = match hold() {
+            LeaseHold::Unwind(why) => return Err(PoolStop::Retry(why.into())),
+            LeaseHold::Wait(why) => Some(why),
+            LeaseHold::Clear => match turn() {
+                None => None,
+                // The UI can wake up while the turn is taken.
+                Some(turn) => match hold() {
+                    LeaseHold::Clear => return Ok(turn),
+                    LeaseHold::Unwind(why) => return Err(PoolStop::Retry(why.into())),
+                    LeaseHold::Wait(why) => Some(why),
+                },
+            },
+        };
+        rest(why);
+    }
+}
+
 fn read_status(lock: &Mutex<CoordinatorState>) -> PrewarmStatusSnapshot {
     status_from_guard(lock.lock().unwrap_or_else(|e| e.into_inner()))
 }
@@ -950,9 +1085,9 @@ mod runtime {
     use relax_compiler::{domain, jit, postframe, store};
     use relax_compiler::cache::{
         pool_gc::GcPolicy,
-        pool_index::IndexBytes,
+        pool_index::{Election, IndexBytes},
         pool_pack::PoolOpError,
-        pool_runtime::PoolGenerationLease,
+        pool_runtime::{LiveWrite, PoolGenerationLease},
         pool_record::PoolRecorder,
         pool_publish::{PoolPublisher, PublishOutcome, PublishRequest},
     };
@@ -989,7 +1124,6 @@ mod runtime {
     unsafe impl Sync for PrewarmRuntimeContext {}
 
     static RUNTIME_CTX: OnceLock<PrewarmRuntimeContext> = OnceLock::new();
-    static PRIVILEGED_ROOT_ALLOWED: AtomicBool = AtomicBool::new(false);
     static MANUAL_PAUSED: AtomicBool = AtomicBool::new(false);
     static DEVHUB_LEASE: AtomicBool = AtomicBool::new(false);
     static CANCEL_REQUESTED: AtomicBool = AtomicBool::new(false);
@@ -1036,11 +1170,12 @@ mod runtime {
     pub enum PoolWork {
         Promote(Box<dyn PoolPrewarmBatch>),
         Child { seal: AppSeal, build: Box<dyn FnOnce(&Pause<'_>) -> Result<TargetPool, PoolStop>> },
+        LeaseStore { seal: AppSeal, build: Box<dyn FnOnce(&Pause<'_>) -> Result<Option<LiveWrite<store::pool_pal::PoolStore>>, PoolStop>> },
     }
 
     /// Boot supplies the measured seal and capture source for this exact pair
-    /// of clocks. None as input requests the next background promotion burst.
-    pub type OpenPoolBatch = fn(&'static PrewarmRuntimeContext, Option<App>, SourceVersions)
+    /// of clocks. The lease Store uses a separate, live auxiliary front.
+    pub type OpenPoolBatch = fn(&'static PrewarmRuntimeContext, PoolTask, SourceVersions)
         -> Result<Option<PoolWork>, PoolStop>;
     static POOL_BATCH: OnceLock<OpenPoolBatch> = OnceLock::new();
     static POOL_SWEEP: AtomicBool = AtomicBool::new(false);
@@ -1074,13 +1209,15 @@ mod runtime {
             .ok_or_else(|| PoolStop::Failed("no selected pool generation".into()))
     }
 
-    fn selected_index<'a>(seal: &AppSeal, bytes: &'a mut IndexBytes) -> Result<Option<Index<'a>>, PoolStop> {
+    fn selected_coverage(seal: &AppSeal, child: bool) -> Result<Option<O3Coverage>, PoolStop> {
         let pin = selected_pool()?;
-        bytes.open_election(&pin, seal, &CANCEL_REQUESTED).map_err(pool_error)
-    }
-
-    fn pool_index<'a>(seal: &AppSeal, bytes: &'a mut IndexBytes) -> Result<Index<'a>, PoolStop> {
-        selected_index(seal, bytes)?.ok_or_else(|| PoolStop::Failed("no matching pool image".into()))
+        let mut bytes = IndexBytes::default();
+        Ok(match bytes.open_selected(&pin, seal, &CANCEL_REQUESTED).map_err(pool_error)? {
+            Some(Election::Image(image)) => image_coverage(&image.launch, image.slots, image.optional),
+            Some(Election::Tables(index)) if child => child_coverage(&index, seal, &CANCEL_REQUESTED)?,
+            Some(Election::Tables(index)) => Some(pool_o3_coverage(&index, seal, &CANCEL_REQUESTED)?),
+            None => None,
+        })
     }
 
     fn primary_plan(recorder: &PoolRecorder, seal: &AppSeal, limit: usize) -> Result<PoolPlan, PoolStop> {
@@ -1105,25 +1242,59 @@ mod runtime {
             PoolPlan::scan(coverage, seal, limit, &CANCEL_REQUESTED, |_| Ok(false), app.recipe.startup_slots(),
                 at, lookup, model.functions.values().copied().map(Ok))
         }) { return Ok(plan?); }
-        // The post-commit check only reports progress. When the receipt
-        // raced another generation, plan from its disk index once next turn.
-        if limit == 0 { return Err(PoolStop::Retry("pool selection changed".into())); }
         let mut bytes = IndexBytes::default();
-        let index = bytes.open_election(&pin, seal, &CANCEL_REQUESTED).map_err(pool_error)?
+        let selection = bytes.open_selected(&pin, seal, &CANCEL_REQUESTED).map_err(pool_error)?
             .ok_or_else(|| PoolStop::Failed("no matching pool image".into()))?;
-        // A different app's candidate has no proof in this resident.
-        Ok(PoolPlan::read(&index, seal, limit, &CANCEL_REQUESTED, |_| Ok(false))?)
+        match selection {
+            Election::Tables(index) => {
+                // A different app's candidate has no proof in this resident.
+                Ok(PoolPlan::read(&index, seal, limit, &CANCEL_REQUESTED, |_| Ok(false))?)
+            }
+            Election::Image(image) => {
+                let coverage = image_coverage(&image.launch, image.slots, image.optional)
+                    .ok_or_else(|| PoolStop::Failed("empty pool image".into()))?;
+                let mut plan = PoolPlan { coverage, missing: Vec::new(), reuse: BTreeSet::new(), incumbent: BTreeMap::new() };
+                if limit == 0 || coverage.complete() { return Ok(plan); }
+                // The front is attached now. Resolve promotion candidates by
+                // physical family, never by an ordinal from the launch image.
+                image.visit_winners(&pin, &pin, &CANCEL_REQUESTED, |row| {
+                    let verdict = row.verdict()?;
+                    if plan.incumbent.insert(row.family, (row.object_id, verdict)).is_some() {
+                        return Err(WireError::Invalid { field: "ambiguous prewarm family" });
+                    }
+                    if !verdict.capped && verdict.rank < TierRank::O3Baseline && plan.missing.len() < limit {
+                        plan.missing.push(Binding { symbol: row.sym, identity_off: 0, identity_len: 0, fn_code_key: row.family,
+                            mode: verdict.mode, selected: Some(makepad_os_core::pool_wire::index::Selection {
+                                cert_digest: row.cert_digest, object_id: row.object_id }) });
+                    }
+                    Ok(())
+                }).map_err(pool_error)?;
+                Ok(plan)
+            }
+        }
     }
 
     enum Progress {
         Empty,
+        StoreChecked,
         Coverage(O3Coverage),
         Burst { more: bool, below_o3: bool },
     }
 
+    /// Also yield to a foreground lease arriving while the Store is staged.
+    /// A publisher can hold its transaction gate here, so only read atomics.
+    struct StoreCancel;
+
+    impl Cancel for StoreCancel {
+        fn cancelled(&self) -> bool {
+            CANCEL_REQUESTED.load(Ordering::Acquire) || DEVHUB_LEASE.load(Ordering::Acquire)
+                || MANUAL_PAUSED.load(Ordering::Acquire) || RAM.is_low()
+        }
+    }
+
     fn pool_turn(ctx: &'static PrewarmRuntimeContext, task: PoolTask, versions: SourceVersions)
         -> Result<Progress, PoolStop> {
-        let app = match task { PoolTask::Prewarm(app) => Some(app), _ => None };
+        let app = task.app();
         // Nested codegen, hashing and install workers inherit the job.
         // Setting the coordinator's own thread class alone does not reach them.
         let _job = relax_compiler::pool::CurrentJob::new(makepad_cpu_budget::BACKGROUND, "pool prewarm");
@@ -1134,10 +1305,10 @@ mod runtime {
         let pool = store::makepados_pool();
         if pool.is_frozen() { return Err(PoolStop::Frozen); }
         let Some(open) = POOL_BATCH.get() else { return Ok(Progress::Empty) };
-        let Some(work) = open(ctx, app, versions)? else { return Ok(Progress::Empty) };
+        let Some(work) = open(ctx, task, versions)? else { return Ok(Progress::Empty) };
         let seal = match &work {
             PoolWork::Promote(batch) => batch.seal(),
-            PoolWork::Child { seal, .. } => *seal,
+            PoolWork::Child { seal, .. } | PoolWork::LeaseStore { seal, .. } => *seal,
         };
         let target = PoolTarget::parse(&relax_compiler::codegen_id::target_tag())
             .ok_or_else(|| PoolStop::Failed("unknown prewarm target".into()))?;
@@ -1146,7 +1317,11 @@ mod runtime {
             return Err(PoolStop::Failed("prewarm app or target mismatch".into()));
         }
         // Cancelling an explicit O3 request does not cancel the cache writer.
-        let cancel: &(dyn Cancel + Sync) = if app.is_some() { &CANCEL_REQUESTED } else { &NeverCancel };
+        let cancel: &(dyn Cancel + Sync) = match task {
+            PoolTask::LeaseStore(..) => &StoreCancel,
+            PoolTask::Prewarm(_) => &CANCEL_REQUESTED,
+            PoolTask::PostMiss | PoolTask::Pending => &NeverCancel,
+        };
         let paused = |check| {
             if cancel.cancelled() { return Err("prewarm cancelled"); }
             let reason = ctx.pause_reason(check, matches!(task, PoolTask::PostMiss));
@@ -1158,13 +1333,42 @@ mod runtime {
         let pause = || paused(BudgetCheck::Walk);
         let work = match work {
             PoolWork::Promote(batch) => batch,
+            PoolWork::LeaseStore { build, .. } => {
+                let PoolTask::LeaseStore(app, profile) = task else { return Err(PoolStop::Failed("missing prewarm app".into())) };
+                let hold = |check| LeaseHold::of(cancel.cancelled() || lifecycle().is_exiting(),
+                    ctx.pause_reason(check, false), UpkeepHold::is_held());
+                let ready = || hold(BudgetCheck::Batch);
+                let current = || jit_cache::source_versions(ctx.pal) == Some(versions);
+                let rest = |why| {
+                    publish_pause(why);
+                    std::thread::sleep(Duration::from_millis(100));
+                };
+                lease_turn(ready, current, || Some(()), rest)?;
+                publish_pause(None);
+                let coordinator = std::thread::current().id();
+                let probe = || hold(BudgetCheck::Walk).probe(std::thread::current().id() == coordinator,
+                    || std::thread::sleep(Duration::from_millis(10)));
+                let Some(mut write) = build(&probe)? else { return Ok(Progress::StoreChecked) };
+                // The private unit and its compile scratch have retired.
+                // Only the unlinked, ledger-checked records survive this far.
+                let o3 = write.o3_functions();
+                let _turn = lease_turn(ready, current, || lifecycle().try_publish(), rest)?;
+                publish_pause(None);
+                let stored = publish_checked(versions, &seal, jit_cache::source_versions(ctx.pal), |_, _| {
+                    write.store_until(cancel).map_err(|why| if pool.is_frozen() { PoolStop::Frozen } else { PoolStop::Retry(why) })
+                });
+                POOL_SWEEP.store(true, Ordering::Release);
+                let stored = stored?;
+                if jit_cache::source_versions(ctx.pal) != Some(versions) { return Err(PoolStop::Edited); }
+                println!("[jit-prewarm] {}: submitted {stored} lease builds, {o3} at O3 ({})", app.app_id, profile.test_profile().unwrap_or("release"));
+                return Ok(Progress::StoreChecked);
+            }
             PoolWork::Child { build, .. } => {
                 let app = app.ok_or_else(|| PoolStop::Failed("missing child app".into()))?;
                 {
                     let _turn = lifecycle().try_publish().ok_or_else(|| PoolStop::Retry("child publication busy".into()))?;
-                    let mut bytes = IndexBytes::default();
-                    if let Some(index) = selected_index(&seal, &mut bytes)? {
-                        if let Some(coverage) = child_coverage(&index, &seal, &CANCEL_REQUESTED)? { return Ok(Progress::Coverage(coverage)); }
+                    if let Some(coverage) = selected_coverage(&seal, true)?.filter(|c| c.complete()) {
+                        return Ok(Progress::Coverage(coverage));
                     }
                 }
                 let image = build(&pause)?;
@@ -1176,10 +1380,8 @@ mod runtime {
                 });
                 POOL_SWEEP.store(true, Ordering::Release);
                 let done = done?;
-                let mut bytes = IndexBytes::default();
-                let coverage = child_coverage(&pool_index(&seal, &mut bytes)?, &seal, &CANCEL_REQUESTED)?
+                let coverage = selected_coverage(&seal, true)?
                     .ok_or_else(|| PoolStop::Failed(format!("{}: incomplete child coverage", app.app_id)))?;
-                drop(bytes);
                 drop(turn);
                 if jit_cache::source_versions(ctx.pal) != Some(versions) { return Err(PoolStop::Edited); }
                 println!("[jit-prewarm] {}: generation {}, {} prelinked, {} at O3", app.app_id,
@@ -1262,7 +1464,7 @@ mod runtime {
         jit::jit_obs().record_timing_ms(jit::ObsTiming::Publish, elapsed.as_secs_f64() * 1e3);
         println!("[jit-pool-publish] generation {}, {} winners changed, {built} O3 submitted, {} pack bytes, {} staged bytes in {} ms ({})",
             published.selector.current.generation, published.report.winners_changed, published.report.bytes_written, published.temporary_cow_bytes, elapsed.as_millis(),
-            match task { PoolTask::Prewarm(_) => "prewarm", PoolTask::PostMiss => "post-miss", PoolTask::Pending => "delta" });
+            match task { PoolTask::Prewarm(_) | PoolTask::LeaseStore(..) => "prewarm", PoolTask::PostMiss => "post-miss", PoolTask::Pending => "delta" });
         // Post-miss and pending turns do no coverage scan. The O3 worker
         // reads the latest generation after releasing the proposal.
         let Some(reused) = reused else {
@@ -1294,9 +1496,14 @@ mod runtime {
     }
 
     /// Permits the privileged resident WM (`relax_domain_base() == 0`) to trigger O3 pre-warming
-    /// via the `mkp_jit_prewarm_*` host C-ABI symbols.
+    /// via the `mkp_jit_prewarm_*` host C-ABI symbols; a WM launched as a domain registers its
+    /// own base with `wm_authority`.
     pub fn allow_privileged_root(allowed: bool) {
-        PRIVILEGED_ROOT_ALLOWED.store(allowed, Ordering::Release);
+        if allowed {
+            crate::wm_authority::register(crate::wm_authority::BOOT);
+        } else {
+            crate::wm_authority::retire(crate::wm_authority::BOOT);
+        }
     }
 
     /// While a DevHub lease runs jobs on this device, the background walk
@@ -1309,7 +1516,7 @@ mod runtime {
     /// requests and the background pool publisher operate on it.
     pub fn install_runtime_context(mut ctx: PrewarmRuntimeContext) {
         let cores = ctx.pal.cpu_count as usize;
-        let cap = (cores / 2).min(cores.saturating_sub(2)).max(1);
+        let cap = makepad_os_core::jit_prewarm::multicore_o3_workers(cores);
         ctx.tuning.prewarm_workers = ctx.tuning.prewarm_workers.clamp(1, cap);
         let workers = ctx.tuning.prewarm_workers;
         let _ = RUNTIME_CTX.set(ctx);
@@ -1411,21 +1618,18 @@ mod runtime {
         st.status.last_error = Some(e);
     }
 
-    fn available_apps(plan: &PrewarmTargetPlan) -> Result<Vec<App>, String> {
+    fn available_apps(plan: &PrewarmTargetPlan) -> Result<(PoolTarget, Vec<App>), String> {
         let Some(ctx) = RUNTIME_CTX.get() else { return Err("prewarm runtime context is not initialized".into()) };
         let target = PoolTarget::parse(&relax_compiler::codegen_id::target_tag()).ok_or("unknown pool target")?;
-        Ok(coord().0.lock().unwrap_or_else(|e| e.into_inner()).available(ctx.primary_app_id, target, plan))
+        Ok((target, CoordinatorState::available(ctx.primary_app_id, target, plan, |path| std::path::Path::new(path).is_file())))
     }
 
     /// The launch image's coverage, read on this background thread while the
     /// front is still unloaded. The status reports a complete image as idle.
     fn boot_coverage(ctx: &PrewarmRuntimeContext) -> Option<O3Coverage> {
         let seal = ctx.boot_seal.filter(|_| !lifecycle().is_attached())?;
-        let _job = relax_compiler::pool::CurrentJob::new(makepad_cpu_budget::BACKGROUND, "pool coverage");
-        let mut bytes = IndexBytes::default();
-        let coverage = pool_index(&seal, &mut bytes)
-            .and_then(|index| Ok(pool_o3_coverage(&index, &seal, &CANCEL_REQUESTED)?));
-        drop(bytes);
+        let coverage = selected_coverage(&seal, false)
+            .and_then(|c| c.ok_or_else(|| PoolStop::Failed("no matching pool image".into())));
         match coverage {
             Ok(c) => {
                 println!("[jit-prewarm] {}: launch image {} of {} selected at O3, {} required roots compile-only",
@@ -1447,9 +1651,15 @@ mod runtime {
     fn coordinator_loop(plan: &PrewarmTargetPlan, explicit: bool) -> Result<(), String> {
         let ctx = RUNTIME_CTX.get().ok_or("prewarm runtime context is not initialized")?;
         set_background_sched(ctx.pal);
-        let mut apps = available_apps(plan)?;
-        if !CANCEL_REQUESTED.load(Ordering::Acquire) && boot_wants_o3(explicit, boot_coverage(ctx)) {
-            lifecycle().request_prewarm(&apps);
+        let (target, mut apps) = available_apps(plan)?;
+        if !CANCEL_REQUESTED.load(Ordering::Acquire) {
+            let _job = relax_compiler::pool::CurrentJob::new(makepad_cpu_budget::BACKGROUND, "pool coverage");
+            let wanted = boot_wants_o3(explicit, boot_coverage(ctx), &apps, |child| {
+                let Some(wm) = ctx.boot_seal else { return false };
+                let Ok(seal) = child.child_seal(target, &wm) else { return false };
+                matches!(selected_coverage(&seal, true), Ok(Some(c)) if c.complete())
+            });
+            if wanted && !CANCEL_REQUESTED.load(Ordering::Acquire) { lifecycle().request_prewarm(&apps); }
         }
         wait_for_front(ctx.up)?;
         let (lock, cv) = coord();
@@ -1458,6 +1668,7 @@ mod runtime {
             if CANCEL_REQUESTED.load(Ordering::Acquire) { apps.clear(); }
             st.restore(apps, ctx.primary_app_id);
         }
+        let mut seeded = [None; 2];
         loop {
             {
                 let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -1486,19 +1697,31 @@ mod runtime {
             let start = Instant::now();
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let versions = versions.ok_or_else(|| PoolStop::Failed("no source fence".into()))?;
-                match pool_turn(ctx, PoolTask::Prewarm(next), versions)? {
-                    Progress::Coverage(c) => Ok(c),
-                    _ => Err(PoolStop::Retry("waiting for pool capture".into())),
+                let Progress::Coverage(c) = pool_turn(ctx, PoolTask::Prewarm(next), versions)? else {
+                    return Err(PoolStop::Retry("waiting for pool capture".into()));
+                };
+                let store = seed_store(&mut seeded, versions, next, c, |profile| {
+                    match pool_turn(ctx, PoolTask::LeaseStore(next, profile), versions)? {
+                        Progress::StoreChecked => Ok(()),
+                        _ => Err(PoolStop::Failed("missing installed lease source".into())),
+                    }
+                });
+                match store {
+                    Ok(()) => {}
+                    // A package-specific refusal leaves its sealed image valid.
+                    Err(PoolStop::Failed(why)) => println!("[jit-prewarm] {}: lease prewarm refused ({why})", next.app_id),
+                    Err(why) => return Err(why),
                 }
+                Ok(c)
             })).unwrap_or_else(|_| Err(PoolStop::Failed(format!("prewarm of {} panicked", next.app_id))));
             let current = jit_cache::source_versions(ctx.pal);
             let elapsed = start.elapsed().as_millis() as u64;
             if let Err(why) = &result {
                 println!("[jit-prewarm] {} after {elapsed} ms: {why:?}", next.app_id);
             }
-            // A turn that stopped on memory pressure dropped its scratch, and any private child
-            // front, on the way out. Their pages sit in the allocators until a trim.
-            if RAM.is_low() { relax_compiler::memstat::release_unused_heap_pages(); }
+            // The turn dropped its scratch and any private child front. Return their
+            // pages before admitting another app or parking the coordinator.
+            relax_compiler::memstat::release_unused_heap_pages();
             let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
             st.status.elapsed_ms = elapsed;
             st.finish_pool(next, Instant::now(), result, CANCEL_REQUESTED.load(Ordering::Acquire));
@@ -1530,21 +1753,20 @@ mod runtime {
         let _kept = relax_compiler::zone_alloc::kept();
         let (lock, cv) = coord();
         let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if !st.loaded_children.contains(&app) { st.loaded_children.push(app); }
-        if CANCEL_REQUESTED.load(Ordering::Acquire) { return; }
-        let Some(plan) = BOOT_SELECTION.get() else { return };
-        let Some(ctx) = RUNTIME_CTX.get() else { return };
-        let Some(target) = PoolTarget::parse(&relax_compiler::codegen_id::target_tag()) else { return };
-        if st.available(ctx.primary_app_id, target, plan).contains(&app) {
-            st.promote(app, now_ms(), true);
-            cv.notify_one();
-        }
+        let requested = !CANCEL_REQUESTED.load(Ordering::Acquire)
+            && RUNTIME_CTX.get().is_some_and(|ctx| ctx.primary_app_id == "makepad-wm")
+            && BOOT_SELECTION.get().is_some_and(|plan| match plan {
+                PrewarmTargetPlan::All => true,
+                PrewarmTargetPlan::Apps(apps) => apps.contains(&app),
+                PrewarmTargetPlan::Disabled => false,
+            });
+        if st.promote(app, now_ms(), requested) { cv.notify_one(); }
     }
 
     /// Explicit requests promote queued apps in list order and never restart a completed walk.
     pub fn enqueue_prewarm_spec(raw: &str) -> Result<usize, String> {
         let plan = parse_prewarm_target_spec(raw)?;
-        let apps = available_apps(&plan)?;
+        let (_, apps) = available_apps(&plan)?;
         if apps.is_empty() { return Ok(0); }
         ensure_coordinator_started(true);
         let now = now_ms();
@@ -1655,7 +1877,7 @@ mod runtime {
             let pause = ctx.pause_reason(BudgetCheck::Batch, first_call);
             let pressed = pause == Some(PrewarmPauseReason::MemoryPressure);
             if pressed || !active && pause.is_some() {
-                if let Ok(Some(PoolWork::Promote(batch))) = open(ctx, None, versions) {
+                if let Ok(Some(PoolWork::Promote(batch))) = open(ctx, PoolTask::Pending, versions) {
                     batch.recorder().release_publication();
                 }
                 if pressed { relax_compiler::memstat::release_unused_heap_pages(); }
@@ -1710,8 +1932,8 @@ mod runtime {
         use super::*;
 
         fn caller_authorized() -> bool {
-            let base = domain::relax_domain_base();
-            base == 0 && PRIVILEGED_ROOT_ALLOWED.load(Ordering::Acquire)
+            // The boot WM's root threads report 0; a launched WM's threads its own block.
+            crate::wm_authority::is_caller(domain::relax_domain_base(), 0)
         }
 
         /// Enqueues an asynchronous per-app O3 pre-warm request (`all`, `wm`, `browser`, etc.).
@@ -1798,25 +2020,86 @@ mod lifecycle_tests {
     use std::sync::Arc;
 
     #[test]
-    fn only_loaded_children_of_the_wm_are_eligible() {
+    fn lease_store_follows_the_first_ready_app_and_retries_both_clocks() {
+        use LeaseProfile::{Run, Test};
+        let primary = find_prewarm_app("wm").unwrap();
+        let child = find_prewarm_app("browser").unwrap();
+        let baseline = O3Coverage { slots: 2, selected: 2, o3: 1, ..Default::default() };
+        let complete = O3Coverage { o3: 2, ..baseline };
+        let mut seeded = [None; 2];
+        seed_store(&mut seeded, (1, 3), primary, baseline, |_| panic!("unfinished primary")).unwrap();
+        assert_eq!(seeded, [None; 2]);
+        for refusal in [PoolStop::Retry("pressure".into()), PoolStop::Edited, PoolStop::Failed("package".into())] {
+            let mut refusal = Some(refusal);
+            assert!(seed_store(&mut seeded, (1, 3), child, baseline, |profile| {
+                assert_eq!(profile, Run);
+                Err(refusal.take().unwrap())
+            }).is_err());
+            assert_eq!(seeded, [None; 2]);
+        }
+        let mut turns = Vec::new();
+        let interrupted = seed_store(&mut seeded, (1, 3), child, baseline, |profile| {
+            turns.push(profile);
+            if profile == Test { return Err(PoolStop::Retry("pressure".into())); }
+            Ok(())
+        });
+        assert_eq!(interrupted, Err(PoolStop::Retry("pressure".into())));
+        assert_eq!(seeded, [Some((1, 3)), None]);
+        seed_store(&mut seeded, (1, 3), child, baseline, |p| { turns.push(p); Ok(()) }).unwrap();
+        assert_eq!(turns, [Run, Test, Test]);
+        seed_store(&mut seeded, (1, 3), primary, complete, |_| panic!("second app")).unwrap();
+        assert_eq!(seeded, [Some((1, 3)); 2]);
+        for clocks in [(1, 4), (2, 4)] {
+            turns.clear();
+            seed_store(&mut seeded, clocks, primary, complete, |p| { turns.push(p); Ok(()) }).unwrap();
+            assert_eq!(turns, [Run, Test]);
+            assert_eq!(seeded, [Some(clocks); 2]);
+        }
+    }
+
+    #[test]
+    fn schema3_only_requests_the_front_for_unfinished_baseline_work() {
+        use makepad_os_core::pool_wire::image::{LaunchHead, OPT_BASELINE_O3_COMPLETE};
+        let launch = LaunchHead { seal: crate::pool::seal("dso"), sealed_inputs: Digest32([1; 32]), root_crate: Digest32([2; 32]),
+            ro_len: 0, rw_len: 0, exec_len: 0, mapped_o1: 3, mapped_o3_baseline: 5, mapped_o3_pgo: 2, startup_slot_count: 4 };
+        let cold = image_coverage(&launch, 10, 0).unwrap();
+        assert_eq!((cold.selected, cold.o3), (10, 7));
+        assert!(boot_wants_o3(false, Some(cold), &[], |_| panic!()));
+        let warm = image_coverage(&launch, 10, OPT_BASELINE_O3_COMPLETE).unwrap();
+        assert_eq!((warm.selected, warm.o3), (7, 7));
+        assert!(!boot_wants_o3(false, Some(warm), &[], |_| panic!()));
+        assert!(boot_wants_o3(true, Some(warm), &[], |_| panic!()));
+        // A child bigger than a sealed Pack 0 leaves the rest of its bodies in cold packs, which
+        // it links from the pool on demand: a short startup prefix is no unfinished child.
+        let capped = LaunchHead { startup_slot_count: 1, ..launch };
+        let child = image_coverage(&capped, 10, OPT_BASELINE_O3_COMPLETE).unwrap();
+        assert!(child.complete() && child == warm);
+        let browser = find_prewarm_app("browser").unwrap();
+        let mut asked = Vec::new();
+        assert!(!boot_wants_o3(false, Some(warm), &[browser], |app| { asked.push(app); child.complete() }));
+        assert_eq!(asked, [PoolApp::child(browser.app_id).unwrap()]);
+        // ... while bodies a capped child's walk left at O1 still ask for the front
+        let unfinished = image_coverage(&capped, 10, 0).unwrap();
+        assert!(boot_wants_o3(false, Some(warm), &[browser], |_| unfinished.complete()));
+    }
+
+    #[test]
+    fn only_compatible_installed_domains_of_the_wm_are_eligible() {
         let wm = find_prewarm_app("wm").unwrap();
         let dso = find_prewarm_app("dso").unwrap();
         let browser = find_prewarm_app("browser").unwrap();
         let mail = PoolApp::child("mail").unwrap().child_spec().unwrap();
         let target = PoolTarget::X86_64Linux;
-        let mut st = CoordinatorState::default();
+        let installed = |path: &str| [wm, browser, mail, dso].iter().any(|a| a.manifest_path == path);
         let all = PrewarmTargetPlan::All;
-        st.promote(browser, 1, false);
-        assert_eq!(st.available(wm.app_id, target, &all), [wm]);
-        st.loaded_children.extend([browser, mail]);
-        assert_eq!(st.available(wm.app_id, target, &all), [wm, browser, mail]);
-        assert_eq!(st.available(dso.app_id, PoolTarget::Aarch64LinuxLlsc, &all), [dso]);
-        assert!(st.available(wm.app_id, target, &PrewarmTargetPlan::Disabled).is_empty());
-        assert_eq!(st.available(wm.app_id, target, &boot_plan(Some("browser,dso")).unwrap()), [browser]);
+        assert_eq!(CoordinatorState::available(wm.app_id, target, &all, installed), [wm, browser, mail]);
+        let llsc = PoolTarget::Aarch64LinuxLlsc;
+        assert_eq!(CoordinatorState::available(dso.app_id, llsc, &all, installed), [dso]);
+        assert_eq!(CoordinatorState::available(wm.app_id, llsc, &all, installed), [wm, browser, mail]);
+        assert!(CoordinatorState::available(wm.app_id, target, &PrewarmTargetPlan::Disabled, installed).is_empty());
+        let plan = boot_plan(Some("browser,dso")).unwrap();
+        assert_eq!(CoordinatorState::available(wm.app_id, target, &plan, installed), [browser]);
         assert_eq!(pool_app(target, mail), Some(pool_app_digest("mail")));
-        st.restore(st.available(wm.app_id, target, &all), wm.app_id);
-        assert_eq!(st.begin(), Some(browser));
-        assert!(!st.promote(browser, 2, true));
     }
 
     #[test]
@@ -1902,6 +2185,60 @@ mod lifecycle_tests {
         assert_eq!(source.seal, child.source_seal);
     }
 
+    /// A lease build under a script of UI activity: `Some` is a pause reason, by check.
+    fn parked_write(holds: &[Option<PrewarmPauseReason>], turns: &[bool], edit_after: usize) -> (Result<&'static str, PoolStop>, Vec<Option<PrewarmPauseReason>>) {
+        use std::cell::{Cell, RefCell};
+        let (checks, asked) = (Cell::new(0), Cell::new(0));
+        let rests = RefCell::new(Vec::new());
+        let next = |at: &Cell<usize>| at.replace(at.get() + 1);
+        let write = "finished write";
+        let turn = lease_turn(|| LeaseHold::of(false, holds.get(next(&checks)).copied().flatten(), false),
+            || rests.borrow().len() < edit_after,
+            || turns.get(next(&asked)).copied().unwrap_or(true).then_some(()),
+            |why| rests.borrow_mut().push(why));
+        (turn.map(|()| write), rests.into_inner())
+    }
+
+    #[test]
+    fn a_finished_lease_write_waits_out_ui_activity() {
+        use PrewarmPauseReason::*;
+        let (busy, start) = (Some(UiBusy), Some(ForegroundStartup));
+        assert_eq!(parked_write(&[], &[], 99), (Ok("finished write"), vec![]));
+        // The UI wakes, sleeps, wakes again as the turn is taken; another publisher has the next one.
+        let (stored, rests) = parked_write(&[busy, start, None, busy, None, None, None], &[true, false], 99);
+        assert_eq!(stored, Ok("finished write"));
+        assert_eq!(rests, [busy, start, busy, None]);
+        // Minutes of scrolling neither fail nor retry.
+        let (stored, rests) = parked_write(&vec![busy; 5000], &[], usize::MAX);
+        assert_eq!((stored, rests.len()), (Ok("finished write"), 5000));
+        // What the write was built from moved, or its memory is wanted.
+        assert_eq!(parked_write(&[busy; 9], &[], 3).0, Err(PoolStop::Edited));
+        for why in [MemoryPressure, StorageHeadroom, UserPaused, DevhubLease] {
+            let (stored, rests) = parked_write(&[busy, Some(why)], &[], 99);
+            assert!(matches!(stored, Err(PoolStop::Retry(_))), "{why:?}");
+            assert_eq!(rests.len(), 1);
+        }
+    }
+
+    #[test]
+    fn ui_activity_parks_the_walk_and_never_ends_the_build() {
+        use PrewarmPauseReason::*;
+        let probe = |hold: LeaseHold, coordinator| {
+            let mut rested = false;
+            (hold.probe(coordinator, || rested = true), rested)
+        };
+        for hold in [LeaseHold::of(false, Some(UiBusy), false), LeaseHold::of(false, Some(ForegroundStartup), false), LeaseHold::of(false, None, true)] {
+            assert!(matches!(hold, LeaseHold::Wait(_)));
+            assert_eq!(probe(hold, false), (Ok(true), false), "a walk worker parks on what it built");
+            assert_eq!(probe(hold, true), (Ok(false), true), "the coordinator slows down and goes on");
+        }
+        for coordinator in [false, true] {
+            assert_eq!(probe(LeaseHold::of(false, None, false), coordinator), (Ok(false), false));
+            assert_eq!(probe(LeaseHold::of(true, Some(UiBusy), false), coordinator), (Err("prewarm cancelled"), false));
+            assert_eq!(probe(LeaseHold::of(false, Some(MemoryPressure), true), coordinator), (Err("prewarm memory pressure"), false));
+        }
+    }
+
     /// Runs `wait` on another thread, then `release` here, and returns what the wait returned.
     fn released_by<T: Send + 'static>(l: &Arc<JitLifecycle>, wait: fn(&JitLifecycle) -> T, release: impl FnOnce(&JitLifecycle)) -> T {
         let waiter = { let l = l.clone(); std::thread::spawn(move || wait(&l)) };
@@ -1950,9 +2287,9 @@ mod lifecycle_tests {
         let after = read(TierRank::O3Baseline);
         assert_eq!((after.coverage.o3, after.coverage.compile_only_required), (2, 0));
         assert!(after.coverage.complete() && after.missing.is_empty());
-        // A complete launch image stays deferred unless apps were named.
-        assert!(!boot_wants_o3(false, Some(after.coverage)) && !boot_wants_o3(false, None));
-        assert!(boot_wants_o3(false, Some(before.coverage)) && boot_wants_o3(true, Some(after.coverage)));
+        let wants = |explicit, coverage| boot_wants_o3(explicit, coverage, &[wm], |_| panic!());
+        assert!(!wants(false, Some(after.coverage)) && !wants(false, None));
+        assert!(wants(false, Some(before.coverage)) && wants(true, Some(after.coverage)));
         assert!(l.request_prewarm(&[wm]));
         assert!(!l.request_prewarm(&[wm]));
         assert!(l.wait_front_request() && l.begin_hydration() && l.front_attached());

@@ -119,11 +119,11 @@ impl fmt::Display for Stall {
 }
 
 /// A running service thread alone cannot vouch for a blocked compositor or store. An
-/// idle, unlocked store is healthy. Busy ANS requests report each successful chunk.
+/// idle, unlocked store that nobody reads is healthy. Busy ANS requests report each successful chunk.
 /// A stall is not rearmed: in the last quarter before WD1 would reset the machine, it ends
 /// in `fatal_watchdog`, so a hang reaches the crash slot.
 pub(super) fn kick_jit() {
-    if super::super::boot_store::STORE.try_lock().is_some() { store_progress(); }
+    if super::super::boot_store::store_idle() { store_progress(); }
     let now = timer::monotonic_ns();
     let ui = UI_PROGRESS.load(Ordering::Acquire);
     let store = STORE_PROGRESS.load(Ordering::Acquire);

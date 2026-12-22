@@ -16,13 +16,13 @@ use dho900_input::{
     },
 };
 use makepad_hal::buffers::{self, CmdView, PipelineBlob, Wire};
-use makepad_hal::direct::{match_mode_rate, normalize_modes, parse_mode_string, DisplayCommand, LinuxDisplayOutput, LinuxDisplayScreen, LinuxDisplaySnapshot};
+use makepad_hal::direct::{match_mode_rate, normalize_modes, parse_mode_string, DisplayCommand, LinuxDisplayOutput, LinuxDisplayScreen, LinuxDisplaySnapshot, VirtualDisplay};
 use makepad_hal::exec::{self, Gpu, LentState, PipeStatus, SubmittedFrame};
 use makepad_hal::lease::Lease;
 use makepad_hal::ledger::Kind;
 use makepad_hal::session::{BufferObj, Session, TextureObj, World};
 use makepad_hal::types::*;
-use makepad_hal::{Backend, BackendCtx, FastMap, Hal, Pixels, SessionNotify};
+use makepad_hal::{Backend, BackendCtx, EventQueue, FastMap, Hal, Pixels, SessionNotify, WindowRead};
 use makepad_os_core::abi::{
     KernelPalTable, PixelFormat, VirtioInputEvent, DMA_FLAG_BELOW_4G, DMA_FLAG_CACHE_WC, EV_ABS,
     CORE_PREF_PREFER_BIG, EV_KEY, EV_SYN, SCHED_CLASS_INTERACTIVE, VA_MMIO_BASE,
@@ -49,12 +49,28 @@ use std::ops::Range as PoolRange;
 use std::sync::{Arc, Mutex, Condvar, OnceLock, Weak, mpsc};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
+use crate::wm_scanout::DesktopScanout;
+use makepad_hal::completion::{Completion, CompletionReply};
+
+#[path = "hal_mali_desktop.rs"]
+mod desktop;
+use desktop::{DesktopHead, DesktopRequest, DesktopTargets, Head};
+pub use desktop::{RemoteInput, WM_REMOTE_INPUT};
+#[cfg(not(test))]
+pub use desktop::inject_remote_input;
+
+/// The live desktop head's frames, for the screen encoder (`mali_video_bridge`).
+pub static WM_SCANOUT: DesktopScanout = DesktopScanout::new();
 
 /// Required alignment for HAL uniform stream slices (every 256-byte aligned slice is also 16-byte aligned).
 const UNIFORM_ALIGN: u32 = 16;
 
 /// Nominal period for the first frame and recovery when the panel clock stops.
 const DISPLAY_PERIOD_NS: u64 = Timing::PANEL_1024X600.frame_ns();
+
+/// How often the GPU worker looks for the frame-start latch while a flip waits for it: nothing
+/// signals the latch, and a flip seen late delays its `Presented` and the next frame.
+const LATCH_POLL: Duration = Duration::from_millis(1);
 
 /// Identifiers retained for the standalone DSO diagnostic client.
 pub const F16_PROBE_APP_KEY: u64 = 0x0860_0016;
@@ -448,10 +464,19 @@ fn hal_mali_stats_accumulates_gpu_ns_without_perf_trace() {
 ///   and clears `boot_session = 0`.
 /// - Any in-flight or late window frame from `boot_sid` arriving after handoff is retired silently
 ///   without touching `VopSwapchain` or overwriting `app_sid`'s backbuffer.
+///
+/// After the handoff, another top-level session (a devhub lease's visible app) that opens a
+/// window is the foreground `candidate`: its frames render, and the first one that flips takes
+/// `display_owner` and input. The owner it covers is `covered`: its frames retire without
+/// presenting, while it keeps its display beats so its own work runs on. When the foreground
+/// session closes, the covered owner takes the display back. A second foreground session covers
+/// the same owner; only that owner comes back.
 pub struct BootHandoff {
     boot_session: AtomicU32,
     display_owner: AtomicU32,
     retired_boot_session: AtomicU32,
+    candidate: AtomicU32,
+    covered: AtomicU32,
     app_pre_first_frame_cb: AtomicUsize,
     app_first_frame_cb: AtomicUsize,
 }
@@ -468,12 +493,16 @@ impl BootHandoff {
             boot_session: AtomicU32::new(0),
             display_owner: AtomicU32::new(0),
             retired_boot_session: AtomicU32::new(0),
+            candidate: AtomicU32::new(0),
+            covered: AtomicU32::new(0),
             app_pre_first_frame_cb: AtomicUsize::new(0),
             app_first_frame_cb: AtomicUsize::new(0),
         }
     }
 
     pub fn set_boot_splash_session(&self, sid: u32) {
+        self.candidate.store(0, Ordering::Release);
+        self.covered.store(0, Ordering::Release);
         if sid != 0 {
             self.retired_boot_session.store(0, Ordering::Release);
             self.display_owner.store(sid, Ordering::Release);
@@ -522,7 +551,36 @@ impl BootHandoff {
         }
         let owner = self.display_owner.load(Ordering::Acquire);
         let boot = self.boot_session.load(Ordering::Acquire);
-        boot == 0 && owner != 0 && owner != sid
+        boot == 0 && owner != 0 && owner != sid && self.candidate.load(Ordering::Acquire) != sid
+    }
+
+    /// The owner a foreground session covers (0 = none).
+    #[inline]
+    pub fn covered(&self) -> u32 {
+        self.covered.load(Ordering::Acquire)
+    }
+
+    /// `sid` opened a top-level window after the boot handoff: its first frame that flips takes
+    /// the display. Returns whether it became the candidate.
+    fn offer_foreground(&self, sid: u32) -> bool {
+        let owner = self.display_owner.load(Ordering::Acquire);
+        if sid == 0 || self.boot_session.load(Ordering::Acquire) != 0 || owner == 0 || owner == sid {
+            return false;
+        }
+        self.candidate.store(sid, Ordering::Release);
+        true
+    }
+
+    /// The candidate's frame flipped: it owns the display from now. Returns the owner it took
+    /// the display from.
+    fn claim_foreground(&self, sid: u32) -> Option<u32> {
+        self.candidate.compare_exchange(sid, 0, Ordering::AcqRel, Ordering::Acquire).ok()?;
+        let previous = self.display_owner.swap(sid, Ordering::AcqRel);
+        if previous != 0 && previous != sid {
+            // The first foreground keeps the owner every later one covers too.
+            let _ = self.covered.compare_exchange(0, previous, Ordering::AcqRel, Ordering::Acquire);
+        }
+        Some(previous)
     }
 
     /// Atomically transfers display ownership from `boot_sid` to `app_sid` and invokes the
@@ -563,13 +621,26 @@ impl BootHandoff {
         }
     }
 
-    fn on_session_closed(&self, sid: u32) {
+    /// Returns the covered owner when `sid` was the foreground and hands it the display back.
+    fn on_session_closed(&self, sid: u32) -> Option<u32> {
         if sid == 0 {
-            return;
+            return None;
         }
         let _ = self.boot_session.compare_exchange(sid, 0, Ordering::AcqRel, Ordering::Acquire);
         let _ = self.retired_boot_session.compare_exchange(sid, 0, Ordering::AcqRel, Ordering::Acquire);
-        let _ = self.display_owner.compare_exchange(sid, 0, Ordering::AcqRel, Ordering::Acquire);
+        let _ = self.candidate.compare_exchange(sid, 0, Ordering::AcqRel, Ordering::Acquire);
+        // A covered owner that ends leaves the display to whoever draws next.
+        let _ = self.covered.compare_exchange(sid, 0, Ordering::AcqRel, Ordering::Acquire);
+        if self.display_owner.load(Ordering::Acquire) != sid {
+            return None;
+        }
+        let back = self.covered.swap(0, Ordering::AcqRel);
+        if self.display_owner.compare_exchange(sid, back, Ordering::AcqRel, Ordering::Acquire).is_err() {
+            // Another foreground took the display meanwhile: it covers the same owner.
+            let _ = self.covered.compare_exchange(0, back, Ordering::AcqRel, Ordering::Acquire);
+            return None;
+        }
+        (back != 0).then_some(back)
     }
 }
 
@@ -880,6 +951,10 @@ impl GpuAlloc for PalGpuAlloc {
         dma_barrier();
     }
 }
+
+/// Input events one backend turn takes at most: a full kernel input ring twice over, so input
+/// never queues up behind frames, while a source that never runs dry cannot starve the UI loop.
+const INPUT_DRAIN_MAX: usize = 512;
 
 /// Non-blocking input event poller seam (live `pal.input_poll_events` or no-op in host tests).
 pub trait InputPoller: Send {
@@ -1255,6 +1330,9 @@ fn append<T: Copy>(vec: &mut Vec<T>, slice: &[T]) -> Span {
 #[derive(Default)]
 struct FramePacketBuf {
     slot: u8,
+    head: Head,
+    /// The desktop's render size, for a desktop frame's window passes.
+    desktop_size: [u32; 2],
     sid: u32,
     incarnation: u64,
     lifetime: Weak<u64>,
@@ -1296,6 +1374,7 @@ impl FramePacketBuf {
         self.transfers.upload_bytes.clear();
         self.transfers.upload_ops.clear();
         self.transfers.retire_bufs.clear();
+        self.head = Head::Panel;
     }
 }
 
@@ -1451,6 +1530,10 @@ enum Work {
     Frame(FramePacketBuf),
     Transfers(Transfers),
     Read { source: ReadSource, rect: [u32; 4], reply: ReadReply },
+    /// Answered once every frame queued before it on its head has finished.
+    Completion(CompletionReply),
+    /// The desktop closed after its queued frames: release its render targets.
+    DesktopClosed,
 }
 
 enum WorkerEvent {
@@ -1461,33 +1544,52 @@ enum WorkerEvent {
 }
 
 #[derive(Default)]
-struct Queue {
+struct HeadQueue {
     ready: VecDeque<Work>,
     waiting: VecDeque<Work>,
-    hud_wake_seq: u64,
-    reported_full: bool,
-    shutdown: bool,
 }
 
-impl Queue {
-    fn push(&mut self, job: Work) -> bool {
-        if self.ready.len() < FRAME_SLOTS {
-            self.ready.push_back(job);
-            false
-        } else {
-            // Keep the command in order until the worker makes room. This also
-            // progresses host-only reads when the application stops pumping.
-            self.waiting.push_back(job);
-            !std::mem::replace(&mut self.reported_full, true)
-        }
-    }
-
+impl HeadQueue {
     fn pop(&mut self) -> Option<Work> {
         let job = self.ready.pop_front()?;
         if let Some(next) = self.waiting.pop_front() {
             self.ready.push_back(next);
         }
         Some(job)
+    }
+}
+
+/// One FIFO per head. The panel's work always runs first: a desktop frame never delays the
+/// panel app. The heads share no images (a session draws with its own; the reload shaders are
+/// mapped for both), so only the order within a head matters.
+#[derive(Default)]
+struct Queue {
+    heads: [HeadQueue; 2],
+    hud_wake_seq: u64,
+    reported_full: bool,
+    shutdown: bool,
+}
+
+impl Queue {
+    fn push(&mut self, head: Head, job: Work) -> bool {
+        let queue = &mut self.heads[head.index()];
+        if queue.ready.len() < FRAME_SLOTS {
+            queue.ready.push_back(job);
+            false
+        } else {
+            // Keep the command in order until the worker makes room. This also
+            // progresses host-only reads when the application stops pumping.
+            queue.waiting.push_back(job);
+            !std::mem::replace(&mut self.reported_full, true)
+        }
+    }
+
+    fn pop(&mut self) -> Option<Work> {
+        self.heads.iter_mut().find_map(HeadQueue::pop)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.heads.iter().all(|q| q.ready.is_empty())
     }
 }
 
@@ -1511,8 +1613,8 @@ impl WorkerState {
         queue.hud_wake_seq
     }
 
-    fn enqueue(&self, job: Work) {
-        let report_full = self.work.lock().unwrap().push(job);
+    fn enqueue(&self, head: Head, job: Work) {
+        let report_full = self.work.lock().unwrap().push(head, job);
         self.cv.notify_one();
         if report_full {
             eprintln!("[hal-mali] GPU queue full, retaining queued work in order");
@@ -1542,6 +1644,8 @@ struct GpuWorker<M: Mmio, A: GpuAlloc, C: Clock, P: DisplayPresenter<C>> {
     handoff: HandoffRef,
     retained_window: Option<WindowKey>,
     sessions: Option<SessionNotify>,
+    desktop: DesktopTargets,
+    scanout: &'static DesktopScanout,
 }
 
 impl<M: Mmio, A: GpuAlloc, C: Clock, P: DisplayPresenter<C>> GpuWorker<M, A, C, P> {
@@ -1632,6 +1736,10 @@ impl<M: Mmio, A: GpuAlloc, C: Clock, P: DisplayPresenter<C>> GpuWorker<M, A, C, 
                 draw.attrs[index].elements = base + off as u64;
             }
         }
+        let (window_fb, retained) = match pkt.head {
+            Head::Panel => (Some(self.fb[self.presenter.draw_idx()]), self.retained_window),
+            Head::Desktop => (self.desktop.drawing(), self.desktop.retained.filter(|_| self.desktop.front().is_some())),
+        };
         for pass in &pkt.passes {
             // Only the most recent fragment job can still be in flight.
             // Fragment reads are already ordered by JS0 submission.
@@ -1641,13 +1749,25 @@ impl<M: Mmio, A: GpuAlloc, C: Clock, P: DisplayPresenter<C>> GpuWorker<M, A, C, 
             let fb = if !pass.window {
                 pass.fb
             } else if pkt.kind & target::OVERLAY == 0 {
-                self.fb[self.presenter.draw_idx()]
+                window_fb.ok_or(MaliError::InvalidArg("desktop frame without a render target"))?
             } else {
                 self.overlay.begin(&mut dev.alloc, pass.fb.width, pass.fb.height)?
             };
-            if let Some(index) = pass.reload {
-                let source = if pkt.hdmi.as_ref().is_some_and(|frame| u64::from(frame.fb.bus) == fb.buf.pa) {
-                    self.fb[self.presenter.draw_idx()]
+            let mut draws = pass.draws.clone();
+            let mut clear = pass.clear;
+            if pass.window && !wrote_window && pkt.kind & target::OVERLAY == 0 && clear.is_none()
+                && (pass.reload.is_none() || retained != Some((pkt.sid, pkt.incarnation, pkt.target)))
+            {
+                // Scanout slots are shared across domains. A first LOAD without
+                // this window's image skips only the leading reload quad. Clear
+                // DONT_CARE too, since the recycled draw slot can belong to anyone.
+                if pass.reload.is_some() {
+                    draws.start += 1;
+                }
+                clear = Some([0.; 4]);
+            } else if let Some(index) = pass.reload {
+                let source = if let Some(window) = window_fb.filter(|_| pkt.hdmi.as_ref().is_some_and(|frame| u64::from(frame.fb.bus) == fb.buf.pa)) {
+                    window
                 } else if !pass.window {
                     pass.load_source.unwrap_or(fb)
                 } else if wrote_window {
@@ -1661,13 +1781,15 @@ impl<M: Mmio, A: GpuAlloc, C: Clock, P: DisplayPresenter<C>> GpuWorker<M, A, C, 
                             PassTargets::single(MfbdColorTarget::new_linear(fb.buf.pa, fb.stride_bytes, fb.format, Some([0.;4]))))?;
                         fb
                     }
+                } else if pkt.head == Head::Desktop {
+                    self.desktop.front().unwrap_or(fb)
                 } else {
                     self.fb[self.presenter.last_presented_idx()]
                 };
                 pkt.textures[index] = source.as_texture();
             }
             wrote_window |= pass.window;
-            let calls = pkt.draws[pass.draws.clone()].iter().map(|p| (MaliDrawCall {
+            let calls = pkt.draws[draws].iter().map(|p| (MaliDrawCall {
                 vertex_shader: p.vs_stage,
                 fragment_shader: p.fs_stage,
                 draw_mode: p.draw_mode,
@@ -1687,6 +1809,7 @@ impl<M: Mmio, A: GpuAlloc, C: Clock, P: DisplayPresenter<C>> GpuWorker<M, A, C, 
                 viewport: Some(p.viewport),
             }, p.raster));
             if !self.has_app_frame
+                && pkt.head == Head::Panel
                 && pkt.window_drawn
                 && pkt.kind & target::OVERLAY == 0
                 && pkt.sid != makepad_hal::session::HOST
@@ -1695,7 +1818,7 @@ impl<M: Mmio, A: GpuAlloc, C: Clock, P: DisplayPresenter<C>> GpuWorker<M, A, C, 
                 boot_mark(&FIRST_SUBMIT_NS, || self.clock.now_ns());
             }
             let targets = PassTargets {
-                color: MfbdColorTarget::new_linear(fb.buf.gpu_va(), fb.stride_bytes, fb.format, pass.clear),
+                color: MfbdColorTarget::new_linear(fb.buf.gpu_va(), fb.stride_bytes, fb.format, clear),
                 extra_colors: &pkt.extra_colors[pass.extra_colors.clone()],
                 clear_depth: pass.clear_depth,
                 clear_stencil: pass.clear_stencil,
@@ -1721,35 +1844,43 @@ impl<M: Mmio, A: GpuAlloc, C: Clock, P: DisplayPresenter<C>> GpuWorker<M, A, C, 
         }
     }
 
+    /// Closing a session or handing off the splash cancels presentation.
+    /// Its FIFO position still orders shared maps, uploads and retirements.
+    fn cancel(&mut self, mut pkt: FramePacketBuf) {
+        #[cfg(not(test))]
+        if let Some(frame) = pkt.hdmi.take() {
+            crate::dho900_bridge::hdmi_finish(frame, false);
+        }
+        let mut ok = true;
+        if !self.shared.gpu_wedged.load(Ordering::Acquire) {
+            if let Err(err) = self.apply_transfers(&mut pkt.transfers, true) {
+                ok = false;
+                COUNTERS.errors.fetch_add(1, Ordering::Relaxed);
+                eprintln!("[hal-mali] cancelled frame {} transfers: {err:?}", pkt.frame);
+                if matches!(err, MaliError::GpuHung(_)) {
+                    self.shared.gpu_wedged.store(true, Ordering::Release);
+                }
+            }
+            self.retire(&mut pkt.transfers);
+        }
+        let sid = pkt.sid;
+        let done_ns = self.clock.now_ns();
+        self.shared.complete(WorkerEvent::FrameDone { pkt, gpu_ns: 0, done_ns, ok });
+        if let Some(wake) = &self.sessions {
+            wake(sid, false);
+        }
+    }
+
     fn process(&mut self, mut pkt: FramePacketBuf) {
         self.reap_and_promote_if_latched();
+        if pkt.head == Head::Desktop {
+            self.process_desktop(pkt);
+            return;
+        }
         let window = pkt.window_drawn && pkt.kind & target::OVERLAY == 0;
         let retired_boot = window && self.handoff.get().is_retired_boot(pkt.sid);
         if retired_boot || pkt.lifetime.strong_count() == 0 {
-            #[cfg(not(test))]
-            if let Some(frame) = pkt.hdmi.take() {
-                crate::dho900_bridge::hdmi_finish(frame, false);
-            }
-            // Closing a session or handing off the splash cancels presentation.
-            // Its FIFO position still orders shared maps, uploads and retirements.
-            let mut ok = true;
-            if !self.shared.gpu_wedged.load(Ordering::Acquire) {
-                if let Err(err) = self.apply_transfers(&mut pkt.transfers, true) {
-                    ok = false;
-                    COUNTERS.errors.fetch_add(1, Ordering::Relaxed);
-                    eprintln!("[hal-mali] cancelled frame {} transfers: {err:?}", pkt.frame);
-                    if matches!(err, MaliError::GpuHung(_)) {
-                        self.shared.gpu_wedged.store(true, Ordering::Release);
-                    }
-                }
-                self.retire(&mut pkt.transfers);
-            }
-            let sid = pkt.sid;
-            let done_ns = self.clock.now_ns();
-            self.shared.complete(WorkerEvent::FrameDone { pkt, gpu_ns: 0, done_ns, ok });
-            if let Some(wake) = &self.sessions {
-                wake(sid, false);
-            }
+            self.cancel(pkt);
             return;
         }
         // A dropped flip still holds the most recent image of this window.
@@ -1860,12 +1991,81 @@ impl<M: Mmio, A: GpuAlloc, C: Clock, P: DisplayPresenter<C>> GpuWorker<M, A, C, 
         }
     }
 
-    /// Display ownership moves to the app once its first frame is committed to VOP.
+    /// A desktop frame: drawn into a desktop buffer, published to the encoder and copied onto
+    /// HDMI-A-1. Nothing here touches the panel's scanout, HUD, boot handoff or telemetry.
+    fn process_desktop(&mut self, mut pkt: FramePacketBuf) {
+        self.reap_desktop();
+        if pkt.lifetime.strong_count() == 0 {
+            self.cancel(pkt);
+            return;
+        }
+        let window = pkt.window_drawn;
+        let start = self.clock.now_ns();
+        let mut ok = false;
+        if !self.shared.gpu_wedged.load(Ordering::Acquire) {
+            let target = if window { self.desktop.begin(&mut self.dev, pkt.desktop_size, self.scanout).map(drop) } else { Ok(()) };
+            let result = target.and_then(|()| self.render(&mut pkt, false));
+            match self.dev.finish_frame(&self.clock).and(result) {
+                Ok(()) => ok = true,
+                Err(err) => {
+                    COUNTERS.errors.fetch_add(1, Ordering::Relaxed);
+                    eprintln!("[hal-mali] desktop frame {}: {err:?}", pkt.frame);
+                    if matches!(err, MaliError::GpuHung(_)) {
+                        self.shared.gpu_wedged.store(true, Ordering::Release);
+                    }
+                }
+            }
+            self.retire(&mut pkt.transfers);
+        }
+        ok &= pkt.lifetime.strong_count() != 0;
+        #[cfg(not(test))]
+        if !self.shared.gpu_wedged.load(Ordering::Acquire) {
+            if let Some(frame) = pkt.hdmi.take() {
+                crate::dho900_bridge::hdmi_finish(frame, ok);
+            }
+        }
+        let done_ns = self.clock.now_ns();
+        let gpu_ns = done_ns.saturating_sub(start);
+        if window {
+            self.desktop.finish(ok, pkt.frame, done_ns, self.scanout);
+            if ok {
+                self.desktop.retained = Some((pkt.sid, pkt.incarnation, pkt.target));
+                self.shared.complete(WorkerEvent::Presented(PendingPresent {
+                    sid: pkt.sid, incarnation: pkt.incarnation, target: pkt.target, frame: pkt.frame, gpu_ns, present_ns: done_ns,
+                }));
+            }
+        }
+        let sid = pkt.sid;
+        self.shared.complete(WorkerEvent::FrameDone { pkt, gpu_ns, done_ns, ok });
+        if let Some(wake) = &self.sessions {
+            wake(sid, window);
+        }
+    }
+
+    /// Frees desktop buffers of an old size once the encoder no longer reads them.
+    fn reap_desktop(&mut self) {
+        if self.shared.gpu_wedged.load(Ordering::Acquire) || !self.desktop.reap(&mut self.dev.alloc, self.scanout) {
+            return;
+        }
+        if let Err(err) = self.dev.reclaim(&self.clock) {
+            COUNTERS.errors.fetch_add(1, Ordering::Relaxed);
+            eprintln!("[hal-mali] desktop retirement: {err:?}");
+            if matches!(err, MaliError::GpuHung(_)) {
+                self.shared.gpu_wedged.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    /// Display ownership moves to the app once its first frame is committed to VOP, and from
+    /// the app to a foreground candidate once that one's is.
     fn maybe_complete_boot_handoff(&self, sid: u32, incarnation: u64) {
         let handoff = self.handoff.get();
         let boot_sid = handoff.boot_session();
         if sid == makepad_hal::session::HOST { return; }
         if boot_sid == 0 {
+            if handoff.claim_foreground(sid).is_some() {
+                self.shared.complete(WorkerEvent::DisplayHandoff { app_sid: sid, incarnation });
+            }
             if handoff.app_first_frame_cb.load(Ordering::Acquire) != 0 {
                 handoff.fire_first_frame(self.clock.now_ns());
             }
@@ -1881,18 +2081,17 @@ impl<M: Mmio, A: GpuAlloc, C: Clock, P: DisplayPresenter<C>> GpuWorker<M, A, C, 
     }
 
     fn read(&self, source: ReadSource, rect: [u32; 4], reply: ReadReply) {
+        let window = |fb: FbTarget| ReadImage {
+            buf: fb.buf,
+            stride: fb.stride_bytes as usize,
+            bpp: 4,
+            format: if fb.format == ColorTargetFormat::Rgba8888Linear { format::RGBA8 } else { format::BGRA8 },
+            opaque: fb.format == ColorTargetFormat::Xrgb8888Linear,
+        };
         let image = match source {
             ReadSource::Texture(image) => Some(image),
-            ReadSource::Window(key) if self.retained_window == Some(key) => {
-                let fb = self.fb[self.presenter.last_presented_idx()];
-                Some(ReadImage {
-                    buf: fb.buf,
-                    stride: fb.stride_bytes as usize,
-                    bpp: 4,
-                    format: if fb.format == ColorTargetFormat::Rgba8888Linear { format::RGBA8 } else { format::BGRA8 },
-                    opaque: fb.format == ColorTargetFormat::Xrgb8888Linear,
-                })
-            }
+            ReadSource::Window(key) if self.retained_window == Some(key) => Some(window(self.fb[self.presenter.last_presented_idx()])),
+            ReadSource::Window(key) if self.desktop.retained == Some(key) => self.desktop.front().map(window),
             ReadSource::Window(_) => None,
         };
         let result = image
@@ -1955,18 +2154,24 @@ impl<M: Mmio, A: GpuAlloc, C: Clock, P: DisplayPresenter<C>> GpuWorker<M, A, C, 
                             self.retire(&mut transfers);
                         }
                     }
+                    Work::Completion(reply) => reply.send(Ok(None)),
+                    Work::DesktopClosed => {
+                        self.desktop.close(self.scanout);
+                        self.reap_desktop();
+                    }
                 }
             } else if queue.shutdown {
                 break;
-            } else if self.pending_present.is_some() || self.overlay.pending.is_some() {
-                drop(shared.cv.wait_timeout(queue, Duration::from_nanos(DISPLAY_PERIOD_NS)).unwrap());
+            } else if self.pending_present.is_some() || self.overlay.pending.is_some() || self.desktop.retiring() {
+                drop(shared.cv.wait_timeout(queue, LATCH_POLL).unwrap());
+                self.reap_desktop();
             } else if self.deferred_present.is_none() && self.has_app_frame &&
                 self.handoff.get().boot_session() == 0 && !shared.gpu_wedged.load(Ordering::Acquire) {
                 let wake_seq = queue.hud_wake_seq;
                 drop(queue);
                 self.update_idle_plane(wake_seq);
                 let queue = shared.work.lock().unwrap();
-                if !queue.ready.is_empty() || queue.shutdown || queue.hud_wake_seq != wake_seq {
+                if !queue.is_empty() || queue.shutdown || queue.hud_wake_seq != wake_seq {
                     continue;
                 }
                 if let Some(ms) = self.hud.idle_poll_ms() {
@@ -1987,6 +2192,7 @@ impl<M: Mmio, A: GpuAlloc, C: Clock, P: DisplayPresenter<C>> GpuWorker<M, A, C, 
             for b in self.arenas.into_iter().flatten() {
                 self.dev.alloc.free_gpu(b);
             }
+            self.desktop.release(&mut self.dev.alloc, self.scanout);
             // VOP is an independent DMA master and may still latch the armed buffer after exit.
             for (i, fb) in self.fb.iter().enumerate() {
                 if fb.owned && i != self.presenter.scanning_idx() && i != self.presenter.last_presented_idx() {
@@ -2024,6 +2230,10 @@ struct InputState {
     btn_touch: bool,
     prev_btn_touch: bool,
     pointer_dirty: bool,
+    /// The report being read carries multi-touch (`ABS_MT_*`) events. Its single-touch
+    /// emulation (`ABS_X`/`ABS_Y`/`BTN_TOUCH`) repeats the first contact, which already goes out
+    /// as a touch, so it is not sent again as a mouse.
+    mt_seen: bool,
 }
 
 impl Default for InputState {
@@ -2038,6 +2248,7 @@ impl Default for InputState {
             btn_touch: false,
             prev_btn_touch: false,
             pointer_dirty: false,
+            mt_seen: false,
         }
     }
 }
@@ -2076,6 +2287,11 @@ impl HdmiShared {
 
     fn report(&self) -> Option<Arc<HdmiReport>> {
         self.report.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// The latest report has a sink plugged in.
+    fn connected(&self) -> bool {
+        self.report.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|r| r.connected)
     }
 
     /// Queues a mode request (`None`: automatic) and wakes `dho900-hdmi`; `take_answers` gives
@@ -2125,6 +2341,11 @@ impl HdmiSink for HdmiShared {
 /// The HDMI head's link of this process.
 pub static HDMI_LINK: HdmiShared = HdmiShared::new();
 
+/// The kernel's latest report has a sink plugged into HDMI-A-1 (its EDID read).
+pub fn hdmi_connected() -> bool {
+    HDMI_LINK.connected()
+}
+
 /// The panel's one mode as the inventory lists it.
 fn lcd_mode() -> (u32, u32, f64) {
     let m = mode_from_timing(&Timing::PANEL_1024X600);
@@ -2135,9 +2356,25 @@ fn summary_hz(m: &HdmiModeSummary) -> f64 {
     f64::from(m.refresh_mhz) / 1000.0
 }
 
+/// HDMI-A-1's inventory row while the kernel reports a sink on it. It lists the modes it can
+/// drive; while it can drive none, every mode within VOPB, so the monitor's modes still show.
+fn hdmi_output(hdmi: Option<&HdmiReport>) -> Option<LinuxDisplayOutput> {
+    let r = hdmi.filter(|r| r.connected)?;
+    let active = r.active.filter(|_| r.live);
+    let drivable = r.modes.iter().any(|m| m.drivable);
+    let reason = if r.status.is_empty() { "not driven".to_string() } else { format!("not driven: {}", r.status) };
+    Some(LinuxDisplayOutput {
+        name: HDMI_OUTPUT.into(), monitor: r.monitor.clone(), fingerprint: r.fingerprint,
+        width: active.map_or(0, |m| m.width), height: active.map_or(0, |m| m.height), refresh_hz: active.as_ref().map_or(0.0, summary_hz),
+        active: r.live, error: (!r.live).then(|| reason.clone()), status: if r.live { "active".into() } else { reason },
+        native: r.native.map(|m| (m.width, m.height, summary_hz(&m))),
+        modes: normalize_modes(r.modes.iter().filter(|m| m.drivable || !drivable).map(|m| (m.width, m.height, summary_hz(m)))),
+        pci: Some(DISPLAY_BUS.into()), ..Default::default()
+    })
+}
+
 /// The display inventory: DSI-1, the panel hal_mali renders to (fixed, the only screen), and
-/// HDMI-A-1 while the kernel reports a sink on it. HDMI-A-1 lists the modes it can drive; while
-/// it can drive none, every mode within VOPB, so the monitor's modes still show.
+/// HDMI-A-1 (`hdmi_output`) unless the desktop head has it.
 fn display_snapshot(hdmi: Option<&HdmiReport>) -> LinuxDisplaySnapshot {
     let panel @ (w, h, hz) = lcd_mode();
     let pixel_hz = Timing::PANEL_1024X600.pixel_hz;
@@ -2147,19 +2384,7 @@ fn display_snapshot(hdmi: Option<&HdmiReport>) -> LinuxDisplaySnapshot {
         width: w, height: h, refresh_hz: hz, active: true, status: "active".into(),
         native: Some(panel), modes: vec![panel], pci: Some(DISPLAY_BUS.into()), ..Default::default()
     }];
-    if let Some(r) = hdmi.filter(|r| r.connected) {
-        let active = r.active.filter(|_| r.live);
-        let drivable = r.modes.iter().any(|m| m.drivable);
-        let reason = if r.status.is_empty() { "not driven".to_string() } else { format!("not driven: {}", r.status) };
-        outputs.push(LinuxDisplayOutput {
-            name: HDMI_OUTPUT.into(), monitor: r.monitor.clone(), fingerprint: r.fingerprint,
-            width: active.map_or(0, |m| m.width), height: active.map_or(0, |m| m.height), refresh_hz: active.as_ref().map_or(0.0, summary_hz),
-            active: r.live, error: (!r.live).then(|| reason.clone()), status: if r.live { "active".into() } else { reason },
-            native: r.native.map(|m| (m.width, m.height, summary_hz(&m))),
-            modes: normalize_modes(r.modes.iter().filter(|m| m.drivable || !drivable).map(|m| (m.width, m.height, summary_hz(m)))),
-            pci: Some(DISPLAY_BUS.into()), ..Default::default()
-        });
-    }
+    outputs.extend(hdmi_output(hdmi));
     let screens = vec![LinuxDisplayScreen { name: LCD_OUTPUT.into(), outputs: vec![LCD_OUTPUT.into()], optimise_for: LCD_OUTPUT.into(), x: 0, y: 0, width: w, height: h, primary: true }];
     LinuxDisplaySnapshot { direct: true, outputs, screens, paced_by: Some(LCD_OUTPUT.into()), ..Default::default() }
 }
@@ -2204,10 +2429,15 @@ fn display_request(command: &DisplayCommand, hdmi: Option<&HdmiReport>) -> Resul
     }
 }
 
-/// The displays hal_mali reports to the desktop and the requests it answers.
+/// The displays hal_mali reports to each head's root windows and the requests it answers.
+/// While the desktop head exists it has HDMI-A-1 (and the virtual display); the panel's
+/// session sees DSI-1 alone.
 #[derive(Default)]
 struct MaliDisplays {
     link: Option<&'static HdmiShared>,
+    /// The desktop head's session.
+    desktop: Option<u32>,
+    virtual_display: Option<VirtualDisplay>,
     /// The link generation `report` was read at.
     seen: Option<u64>,
     report: Option<Arc<HdmiReport>>,
@@ -2236,14 +2466,52 @@ impl MaliDisplays {
         self.windows.retain(|w| w.0 != sid);
         self.forwarded.retain(|f| f.0 != sid);
         self.answers.retain(|a| a.0 != sid);
+        if self.desktop == Some(sid) {
+            self.desktop = None;
+            self.virtual_display = None;
+            self.generation += 1;
+        }
+    }
+
+    fn open_desktop(&mut self, sid: u32) {
+        self.desktop = Some(sid);
+        self.virtual_display = None;
+        self.generation += 1;
+    }
+
+    /// The desktop's render size and refresh (mHz).
+    fn desktop_mode(&self) -> ([u32; 2], u32) {
+        desktop::desktop_mode(self.report.as_deref(), self.virtual_display)
+    }
+
+    fn hdmi_shows_desktop(&self) -> bool {
+        desktop::hdmi_shows_desktop(self.report.as_deref(), self.virtual_display)
     }
 
     fn command(&mut self, sid: u32, req: u64, command: DisplayCommand) {
         let tag = command.tag() as u32;
         let refused = if !self.windows.iter().any(|w| w.0 == sid) {
             Some("this session does not own the displays".to_string())
+        } else if self.desktop == Some(sid) {
+            match (desktop::desktop_request(&command, self.report.as_deref(), self.virtual_display), self.link) {
+                (Ok(DesktopRequest::Hdmi(mode)), Some(link)) => {
+                    self.forwarded.push((sid, req, tag, link.request_mode(mode)));
+                    return;
+                }
+                (Ok(DesktopRequest::Hdmi(_)), None) => Some(format!("{HDMI_OUTPUT} is not connected")),
+                (Ok(DesktopRequest::Virtual(v)), _) => {
+                    self.virtual_display = v;
+                    self.generation += 1;
+                    None
+                }
+                (Ok(DesktopRequest::Nothing), _) => None,
+                (Err(why), _) => Some(why),
+            }
+        } else if self.desktop.is_some() && matches!(&command, DisplayCommand::Mode { name, .. } if name == HDMI_OUTPUT) {
+            Some(format!("{HDMI_OUTPUT} shows the desktop"))
         } else {
-            match (display_request(&command, self.report.as_deref()), self.link) {
+            let hdmi = self.report.as_deref().filter(|_| self.desktop.is_none());
+            match (display_request(&command, hdmi), self.link) {
                 (Ok(Some(mode)), Some(link)) => {
                     self.forwarded.push((sid, req, tag, link.request_mode(mode)));
                     return;
@@ -2285,8 +2553,12 @@ impl MaliDisplays {
     fn step(&mut self, world: &mut World) {
         self.poll();
         for (sid, req, tag, refused) in self.answers.drain(..) {
-            if let Some(s) = world.session_mut(sid) {
-                s.events.direct_display_result(req, tag, refused.is_none(), refused.as_deref().unwrap_or("").as_bytes());
+            let answer = |q: &mut EventQueue| q.direct_display_result(req, tag, refused.is_none(), refused.as_deref().unwrap_or("").as_bytes());
+            if self.desktop == Some(sid) {
+                // The desktop idles between frames: wake it.
+                world.to_session(sid, answer);
+            } else if let Some(s) = world.session_mut(sid) {
+                answer(&mut s.events);
             }
         }
         let generation = self.generation;
@@ -2294,12 +2566,19 @@ impl MaliDisplays {
             return;
         }
         self.windows.retain(|w| world.session(w.0).is_some_and(|s| s.parent == 0));
-        let packed = display_snapshot(self.report.as_deref()).pack(1.0);
+        let report = self.report.as_deref();
+        let (mut panel, mut desk) = (None, None);
         for (sid, id, told) in &mut self.windows {
             if *told != Some(generation) {
                 *told = Some(generation);
+                if self.desktop == Some(*sid) {
+                    let packed = desk.get_or_insert_with(|| desktop::desktop_snapshot(report, self.virtual_display).pack(1.0));
+                    world.to_session(*sid, |q| q.direct_displays(*id, generation, packed));
+                    continue;
+                }
+                let packed = panel.get_or_insert_with(|| display_snapshot(report.filter(|_| self.desktop.is_none())).pack(1.0));
                 if let Some(s) = world.session_mut(*sid) {
-                    s.events.direct_displays(*id, generation, &packed);
+                    s.events.direct_displays(*id, generation, packed);
                 }
             }
         }
@@ -2312,7 +2591,8 @@ pub struct MaliBackend<A: GpuAlloc + Send, I: InputPoller> {
     fb: [FbTarget;3],
     dummy_tex: MaliTex,
     reload_shaders: Option<ReloadShaders>,
-    transfers: Transfers,
+    /// Maps, uploads and retirements waiting for each head's next work item.
+    transfers: [Transfers; 2],
     textures: FastMap<(u32, Id), MaliTex>,
     children: FastMap<(u32, u32), ChildSurface>,
     buffers: FastMap<(u32, Id), MaliBuf>,
@@ -2331,10 +2611,21 @@ pub struct MaliBackend<A: GpuAlloc + Send, I: InputPoller> {
     retained_window: Option<WindowKey>,
     free_slots: [Vec<FramePacketBuf>; FRAME_SLOTS],
     next_slot: usize,
-    in_flight: usize,
+    /// Each head paces on its own. The panel FIFO also serves offscreen
+    /// sessions whose frames count for completion but never delay its tick.
+    head_in_flight: [usize; 2],
+    offscreen_in_flight: usize,
     telemetry: Option<TelemetryHooks>,
     pal_probes: Option<PalProbes>,
     displays: MaliDisplays,
+    desktop: Option<DesktopHead>,
+    /// The desktop's session and the sessions under it: their work goes to the desktop head
+    /// until each closes (children may outlive the desktop's own session by a turn).
+    desktop_sessions: Vec<u32>,
+    /// The WM runs as a launched domain beside the boot app: its session takes head 1.
+    desktop_launched: fn() -> bool,
+    scanout: &'static DesktopScanout,
+    remote: &'static RemoteInput,
     #[cfg(feature = "perf-trace")]
     perf_start: u64,
     #[cfg(feature = "perf-trace")]
@@ -2344,6 +2635,11 @@ pub struct MaliBackend<A: GpuAlloc + Send, I: InputPoller> {
 }
 
 pub type LiveMaliBackend = MaliBackend<PalGpuAlloc, PalInput>;
+
+/// A host-built backend's own desktop exchange: the process-wide one belongs to the live GPU.
+fn own_desktop_links() -> (&'static DesktopScanout, &'static RemoteInput) {
+    (Box::leak(Box::new(DesktopScanout::new())), Box::leak(Box::new(RemoteInput::new())))
+}
 
 impl LiveMaliBackend {
     /// Initialize Mali-T860 MP4 hardware from `KernelPalTable` (soft reset, power on L2/Tiler/4
@@ -2397,8 +2693,12 @@ impl LiveMaliBackend {
             LiveVopPresenter::new(PalMmio::from_pa(VOPL_BASE), buses)
         }, sessions, HandoffRef::Global, HudSource::Global, TELEMETRY.get().copied(), Some(probes), Some(Box::new(move || {
             let _ = (pal.thread_set_sched)(SCHED_CLASS_INTERACTIVE, CORE_PREF_PREFER_BIG);
-        })))?;
+        })), (&WM_SCANOUT, &WM_REMOTE_INPUT))?;
         backend.displays.link = Some(&HDMI_LINK);
+        #[cfg(not(test))]
+        {
+            backend.desktop_launched = crate::wm_authority::launched;
+        }
         boot_mark(&MALI_OPEN_END_NS, || (pal.monotonic_ns)());
         Ok(backend)
     }
@@ -2443,7 +2743,7 @@ impl<A: GpuAlloc + Send, I: InputPoller> MaliBackend<A, I> {
         C: Clock + Send + 'static,
         P: DisplayPresenter<C> + 'static,
     {
-        Self::from_device_inner(dev, clock, input, first, presenter, sessions, HandoffRef::Global, HudSource::default(), None, None, None)
+        Self::from_device_inner(dev, clock, input, first, presenter, sessions, HandoffRef::Global, HudSource::default(), None, None, None, own_desktop_links())
     }
 
     /// Construct a `MaliBackend` wired to an isolated `BootHandoff` instance (for parallel host tests).
@@ -2463,7 +2763,24 @@ impl<A: GpuAlloc + Send, I: InputPoller> MaliBackend<A, I> {
         C: Clock + Send + 'static,
         P: DisplayPresenter<C> + 'static,
     {
-        Self::from_device_inner(dev, clock, input, first, presenter, sessions, HandoffRef::Local(handoff), HudSource::default(), None, None, None)
+        Self::from_device_inner(dev, clock, input, first, presenter, sessions, HandoffRef::Local(handoff), HudSource::default(), None, None, None, own_desktop_links())
+    }
+
+    /// Gives the desktop head to a privileged root session while `launched` says the WM runs
+    /// beside the boot app (the live backend asks `wm_authority`).
+    pub fn with_desktop_head(mut self, launched: fn() -> bool) -> Self {
+        self.desktop_launched = launched;
+        self
+    }
+
+    /// Where this backend publishes desktop frames.
+    pub fn desktop_scanout(&self) -> &'static DesktopScanout {
+        self.scanout
+    }
+
+    /// The queue this backend takes the desktop's viewer input from.
+    pub fn remote_input(&self) -> &'static RemoteInput {
+        self.remote
     }
 
     #[cfg(test)]
@@ -2471,7 +2788,7 @@ impl<A: GpuAlloc + Send, I: InputPoller> MaliBackend<A, I> {
         presenter: impl FnOnce([u32;3]) -> Result<P,VopError>, handoff: Arc<BootHandoff>, source: HudSource) -> Result<Self,String>
     where M: Mmio + Send + 'static, A: Clone + 'static, C: Clock + Send + 'static, P: DisplayPresenter<C> + 'static {
         Self::from_device_inner(dev, clock, input, first, presenter, None, HandoffRef::Local(handoff),
-            source, None, None, None)
+            source, None, None, None, own_desktop_links())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2487,6 +2804,7 @@ impl<A: GpuAlloc + Send, I: InputPoller> MaliBackend<A, I> {
         telemetry: Option<TelemetryHooks>,
         pal_probes: Option<PalProbes>,
         worker_init: Option<Box<dyn FnOnce() + Send>>,
+        (scanout, remote): (&'static DesktopScanout, &'static RemoteInput),
     ) -> Result<Self, String>
     where
         M: Mmio + Send + 'static,
@@ -2556,6 +2874,8 @@ impl<A: GpuAlloc + Send, I: InputPoller> MaliBackend<A, I> {
             handoff: handoff.clone(),
             retained_window: None,
             sessions,
+            desktop: DesktopTargets::default(),
+            scanout,
         };
         start_tx.send(gpu).expect("new Mali worker waiting for device");
         Ok(Self {
@@ -2573,7 +2893,7 @@ impl<A: GpuAlloc + Send, I: InputPoller> MaliBackend<A, I> {
                 stride: 16,
                 buf: dummy,
             },
-            transfers: Transfers::default(),
+            transfers: Default::default(),
             textures: Default::default(),
             children: Default::default(),
             buffers: Default::default(),
@@ -2590,10 +2910,16 @@ impl<A: GpuAlloc + Send, I: InputPoller> MaliBackend<A, I> {
             retained_window: None,
             free_slots: Default::default(),
             next_slot: 0,
-            in_flight: 0,
+            head_in_flight: [0; 2],
+            offscreen_in_flight: 0,
             telemetry,
             pal_probes,
             displays: MaliDisplays::default(),
+            desktop: None,
+            desktop_sessions: Vec::new(),
+            desktop_launched: || false,
+            scanout,
+            remote,
             #[cfg(feature = "perf-trace")]
             perf_start: 0,
             #[cfg(feature = "perf-trace")]
@@ -2617,12 +2943,32 @@ impl<A: GpuAlloc + Send, I: InputPoller> MaliBackend<A, I> {
         self.session_incarnations.get(&sid).map(Arc::as_ref) == Some(&incarnation) && world.session(sid).is_some()
     }
 
+    fn in_flight(&mut self, pkt: &FramePacketBuf) -> &mut usize {
+        if pkt.head == Head::Panel && !pkt.window_drawn {
+            &mut self.offscreen_in_flight
+        } else {
+            &mut self.head_in_flight[pkt.head.index()]
+        }
+    }
+
+    fn enqueue_frame(&mut self, pkt: FramePacketBuf) {
+        *self.in_flight(&pkt) += 1;
+        self.shared.enqueue(pkt.head, Work::Frame(pkt));
+    }
+
     fn receive(&mut self, event: WorkerEvent, world: Option<&mut World>) {
         COUNTERS.record_completion(&event);
         match event {
             WorkerEvent::Presented(p) => {
                 if let Some(world) = world.filter(|w| self.live(w, p.sid, p.incarnation)) {
                     world.window_presented(p.sid, p.target, p.frame, p.gpu_ns, p.present_ns);
+                    if self.head_of(p.sid) == Head::Desktop {
+                        // The desktop's next beat waits for the WM to ask for one.
+                        if let Some(desktop) = self.desktop.as_mut() {
+                            desktop.next_tick = p.present_ns.saturating_add(desktop.period_ns());
+                        }
+                        return;
+                    }
                     self.next_display_tick = p.present_ns.saturating_add(DISPLAY_PERIOD_NS);
                     let handoff = self.handoff.get();
                     if !handoff.is_retired_boot(p.sid) {
@@ -2637,6 +2983,10 @@ impl<A: GpuAlloc + Send, I: InputPoller> MaliBackend<A, I> {
                         if app_sid != p.sid {
                             frame_ready(world, app_sid, p.present_ns, self.next_display_tick);
                         }
+                    }
+                    let covered = handoff.covered();
+                    if covered != 0 && covered != p.sid {
+                        frame_ready(world, covered, p.present_ns, self.next_display_tick);
                     }
                 }
             }
@@ -2653,7 +3003,7 @@ impl<A: GpuAlloc + Send, I: InputPoller> MaliBackend<A, I> {
                 }
             }
             WorkerEvent::FrameDone { mut pkt, gpu_ns, done_ns, ok: _ok } => {
-                self.in_flight -= 1;
+                *self.in_flight(&pkt) -= 1;
                 self.complete_child(&mut pkt, _ok);
                 if let Some(world) = world.filter(|w| self.live(w, pkt.sid, pkt.incarnation)) {
                     world.frame_done(pkt.sid, pkt.target, pkt.kind, pkt.frame, gpu_ns, done_ns, [0.0; 2]);
@@ -2695,7 +3045,7 @@ impl<A: GpuAlloc + Send, I: InputPoller> MaliBackend<A, I> {
 
     fn drain_worker(&mut self, mut world: Option<&mut World>) {
         self.collect(world.as_deref_mut());
-        while self.in_flight != 0 {
+        while self.head_in_flight != [0; 2] || self.offscreen_in_flight != 0 {
             let event = {
                 let completed = self.shared.completed.lock().unwrap();
                 self.shared.completed_cv.wait_while(completed, |q| q.is_empty()).unwrap().pop_front().unwrap()
@@ -2704,10 +3054,10 @@ impl<A: GpuAlloc + Send, I: InputPoller> MaliBackend<A, I> {
         }
     }
 
-    /// Detach CPU writes and retirements at this position in the FIFO. Surviving
-    /// GPU mappings are installed at the next frame, before its first submission.
-    fn queue_transfers(&mut self) {
-        let pending = &mut self.transfers;
+    /// Detach CPU writes and retirements at this position in the head's FIFO. Surviving
+    /// GPU mappings are installed at the head's next frame, before its first submission.
+    fn queue_transfers(&mut self, head: Head) {
+        let pending = &mut self.transfers[head.index()];
         if pending.upload_ops.is_empty() && pending.retire_bufs.is_empty() {
             return;
         }
@@ -2718,18 +3068,86 @@ impl<A: GpuAlloc + Send, I: InputPoller> MaliBackend<A, I> {
         let maps = std::mem::take(&mut pending.maps);
         let work = std::mem::take(pending);
         pending.maps = maps;
-        self.shared.enqueue(Work::Transfers(work));
+        self.shared.enqueue(head, Work::Transfers(work));
     }
 
-    fn queue_read(&mut self, source: ReadSource, rect: [u32; 4], reply: ReadReply) {
-        self.queue_transfers();
-        self.shared.enqueue(Work::Read { source, rect, reply });
+    fn queue_read(&mut self, head: Head, source: ReadSource, rect: [u32; 4], reply: ReadReply) {
+        self.queue_transfers(head);
+        self.shared.enqueue(head, Work::Read { source, rect, reply });
+    }
+
+    fn head_of(&self, sid: u32) -> Head {
+        if self.desktop_sessions.contains(&sid) { Head::Desktop } else { Head::Panel }
+    }
+
+    /// The WM launched beside the boot app takes the desktop head, and the sessions under it
+    /// follow it there. Returns whether `session` is on the desktop.
+    fn open_desktop_session(&mut self, world: &World, session: u32) -> bool {
+        let Some(s) = world.session(session) else { return false };
+        if s.parent != 0 {
+            if !self.desktop_sessions.contains(&s.parent) { return false }
+            self.desktop_sessions.push(session);
+            return true;
+        }
+        if self.desktop.is_some() || session == makepad_hal::session::HOST || !s.privileged || s.auxiliary
+            || !(self.desktop_launched)()
+        {
+            return false;
+        }
+        let mode = self.displays.desktop_mode();
+        self.desktop = Some(DesktopHead::new(session, mode));
+        self.desktop_sessions.push(session);
+        self.displays.open_desktop(session);
+        self.remote.attach(session);
+        self.scanout.set_size(Some(mode.0));
+        true
+    }
+
+    /// After a desktop session's resources were queued for retirement on the desktop head.
+    fn close_desktop_session(&mut self, session: u32) {
+        let Some(i) = self.desktop_sessions.iter().position(|&s| s == session) else { return };
+        self.desktop_sessions.swap_remove(i);
+        if self.desktop.as_ref().is_none_or(|d| d.sid != session) { return }
+        self.desktop = None;
+        self.remote.detach(session);
+        self.scanout.set_size(None);
+        // Behind its last frame: nothing is published any more, and the buffers go once the
+        // encoder has let go of them.
+        self.shared.enqueue(Head::Desktop, Work::DesktopClosed);
+    }
+
+    /// The desktop's turn: viewers' input, its mode and placement, and a beat once the WM
+    /// asked for one. Nothing here touches the panel.
+    fn step_desktop(&mut self, world: &mut World, now: u64) {
+        let Some(desktop) = self.desktop.as_mut() else { return };
+        let (size, refresh_mhz) = self.displays.desktop_mode();
+        if (size, refresh_mhz) != (desktop.size, desktop.refresh_mhz) {
+            desktop.size = size;
+            desktop.refresh_mhz = refresh_mhz;
+            desktop.geom_dirty = true;
+            self.scanout.set_size(Some(size));
+        }
+        desktop.flush_geom(world);
+        if self.remote.pending() {
+            desktop.deliver_remote_input(self.remote, world, now);
+        }
+        if desktop.requested && self.head_in_flight[Head::Desktop.index()] == 0 && now >= desktop.next_tick {
+            desktop.requested = false;
+            desktop.next_tick = now.saturating_add(desktop.period_ns());
+            frame_ready(world, desktop.sid, now, desktop.next_tick);
+        }
     }
 
     fn append_reload(&mut self, out: &mut FramePacketBuf, fb: FbTarget) -> Result<usize, String> {
         let shaders = match &self.reload_shaders {
             Some(shaders) => shaders,
-            None => self.reload_shaders.insert(ReloadShaders::create(&mut self.alloc, &mut out.transfers)?),
+            None => {
+                let shaders = ReloadShaders::create(&mut self.alloc, &mut out.transfers)?;
+                // Both heads draw with them; either head's frame may run first.
+                let other = if out.head == Head::Panel { Head::Desktop } else { Head::Panel };
+                self.transfers[other.index()].maps.push((shaders.buf, MapFlags::SHADER_RX));
+                self.reload_shaders.insert(shaders)
+            }
         };
         Ok(shaders.append(out, fb))
     }
@@ -2755,19 +3173,20 @@ impl<A: GpuAlloc + Send, I: InputPoller> MaliBackend<A, I> {
 
     fn acquire_child(&mut self, s: &Session, window: Id, tex: Id) -> Result<MaliTex, String> {
         let key = (s.id, window.index);
+        let head = self.head_of(s.id).index();
         let mut obj = s.textures.get(s.id, tex).map_err(|_| "missing embedded texture")?.val.clone();
         let surface = self.children.entry(key).or_insert_with(|| ChildSurface {
             window, tex, spare: Vec::new(), latest: None,
         });
         if (surface.window, surface.tex) != (window, tex) {
-            self.transfers.retire_bufs.extend(surface.spare.drain(..).map(|t| t.buf));
+            self.transfers[head].retire_bufs.extend(surface.spare.drain(..).map(|t| t.buf));
             if let Some(front) = self.textures.remove(&(s.id, surface.tex)) {
                 if surface.window == window {
                     // Preserve the last completed image across a resize until
                     // the first frame at the new size is ready.
                     self.textures.insert((s.id, tex), front);
                 } else {
-                    self.transfers.retire_bufs.push(front.buf);
+                    self.transfers[head].retire_bufs.push(front.buf);
                 }
             }
             surface.window = window;
@@ -2777,7 +3196,7 @@ impl<A: GpuAlloc + Send, I: InputPoller> MaliBackend<A, I> {
         if let Some(back) = surface.spare.pop() {
             return Ok(back);
         }
-        self.allocate_texture(&mut obj)
+        self.allocate_texture(head, &mut obj)
     }
 
     fn complete_child(&mut self, pkt: &mut FramePacketBuf, ok: bool) {
@@ -2786,8 +3205,8 @@ impl<A: GpuAlloc + Send, I: InputPoller> MaliBackend<A, I> {
             surface.window == pkt.target && surface.tex == id
                 && self.session_incarnations.get(&pkt.sid).map(Arc::as_ref) == Some(&pkt.incarnation)
         }) else {
-            self.transfers.retire_bufs.push(back.buf);
-            self.queue_transfers();
+            self.transfers[pkt.head.index()].retire_bufs.push(back.buf);
+            self.queue_transfers(pkt.head);
             return;
         };
         let key = (pkt.sid, id);
@@ -2797,7 +3216,7 @@ impl<A: GpuAlloc + Send, I: InputPoller> MaliBackend<A, I> {
                 if size == (front.w, front.h) {
                     surface.spare.push(front);
                 } else {
-                    self.transfers.retire_bufs.push(front.buf);
+                    self.transfers[pkt.head.index()].retire_bufs.push(front.buf);
                 }
             }
         } else {
@@ -2824,23 +3243,38 @@ impl<A: GpuAlloc + Send, I: InputPoller> MaliBackend<A, I> {
             let tex = self.read_texture(s, embedded.tex)?;
             return Some((ReadSource::Texture(tex.read_image()), [0, 0, tex.w, tex.h]));
         }
+        if !drives_head(s) { return None }
         let key = if entry.lent_to != 0 {
             let (sid, id, _) = entry.val.base_frame?;
             (sid, **self.session_incarnations.get(&sid)?, id)
         } else {
             (s.id, incarnation, window)
         };
+        if let Some(desktop) = self.desktop.as_ref().filter(|d| d.retained == Some(key)) {
+            let [w, h] = desktop.size;
+            return Some((ReadSource::Window(key), [0, 0, w, h]));
+        }
         (self.retained_window == Some(key))
             .then_some((ReadSource::Window(key), [0, 0, self.fb[0].width, self.fb[0].height]))
     }
 
     fn drain_input(&mut self, world: &mut World, sid: u32) {
-        let mut evs = [VirtioInputEvent::default(); 64];
-        let count = self.input.poll_events(&mut evs);
+        let mut evs = [VirtioInputEvent::default(); INPUT_DRAIN_MAX];
+        let mut count = 0;
+        while count < evs.len() {
+            let n = self.input.poll_events(&mut evs[count..]);
+            if n == 0 {
+                break;
+            }
+            count += n;
+        }
         if count == 0 {
             return;
         }
-        let target_sid = self.active_session.unwrap_or(sid);
+        // A flip can commit while input is being polled, before the next
+        // DisplayHandoff reaches the HAL. The worker's owner is authoritative.
+        let owner = self.handoff.get().display_owner();
+        let target_sid = if owner != 0 { owner } else { self.active_session.unwrap_or(sid) };
         let now = world.now();
         let Some(s) = world.session_mut(target_sid) else { return };
         let Some((win, _)) = s.windows.iter_of(target_sid).find(|(_, w)| w.val.kind & 0xff != window_kind::BADGE) else {
@@ -2854,24 +3288,28 @@ impl<A: GpuAlloc + Send, I: InputPoller> MaliBackend<A, I> {
                 EV_ABS => match ev.code {
                     ABS_MT_SLOT => {
                         self.input_state.cur_slot = (ev.value.max(0) as usize).min(MAX_POINTS - 1);
+                        self.input_state.mt_seen = true;
                     }
                     ABS_MT_TRACKING_ID => {
                         let slot = &mut self.input_state.slots[self.input_state.cur_slot];
                         slot.tracking_id = ev.value;
                         slot.changed = true;
                         self.input_state.touch_dirty = true;
+                        self.input_state.mt_seen = true;
                     }
                     ABS_MT_POSITION_X => {
                         let slot = &mut self.input_state.slots[self.input_state.cur_slot];
                         slot.x = ev.value as f32;
                         slot.changed = true;
                         self.input_state.touch_dirty = true;
+                        self.input_state.mt_seen = true;
                     }
                     ABS_MT_POSITION_Y => {
                         let slot = &mut self.input_state.slots[self.input_state.cur_slot];
                         slot.y = ev.value as f32;
                         slot.changed = true;
                         self.input_state.touch_dirty = true;
+                        self.input_state.mt_seen = true;
                     }
                     ABS_X => {
                         self.input_state.abs_x = f64::from(ev.value);
@@ -2936,6 +3374,7 @@ impl<A: GpuAlloc + Send, I: InputPoller> MaliBackend<A, I> {
                         let down = self.input_state.btn_touch;
                         let was_down = self.input_state.prev_btn_touch;
                         match (was_down, down) {
+                            _ if self.input_state.mt_seen => {}
                             (false, true) => {
                                 s.events.mouse_move(win, x, y, 0.0, 0.0, 0);
                                 s.events.mouse_down(win, x, y, 1, 0);
@@ -2951,6 +3390,7 @@ impl<A: GpuAlloc + Send, I: InputPoller> MaliBackend<A, I> {
                         self.input_state.prev_btn_touch = down;
                         self.input_state.pointer_dirty = false;
                     }
+                    self.input_state.mt_seen = false;
                 }
                 _ => {}
             }
@@ -3040,7 +3480,7 @@ fn build_viewport(pass_vp: [f32; 4], scissor: [f32; 4], rt_w: u32, rt_h: u32) ->
 }
 
 impl<A: GpuAlloc + Send, I: InputPoller> MaliBackend<A, I> {
-    fn allocate_texture(&mut self, t: &mut TextureObj) -> Result<MaliTex, String> {
+    fn allocate_texture(&mut self, head: usize, t: &mut TextureObj) -> Result<MaliTex, String> {
         let Some((mali_format, swiz, bpp)) = map_hal_format(t.format) else {
             return Err(format!("MaliBackend: unsupported texture format {}", format::name(t.format)));
         };
@@ -3054,7 +3494,7 @@ impl<A: GpuAlloc + Send, I: InputPoller> MaliBackend<A, I> {
         let buf = self.alloc
             .alloc_pages(alloc_bytes)
             .ok_or("MaliBackend: texture DMA allocation failed")?;
-        self.transfers.maps.push((buf, MapFlags::GPU_CACHED_RW));
+        self.transfers[head].maps.push((buf, MapFlags::GPU_CACHED_RW));
         t.bytes = buf.len as u64;
         Ok(MaliTex { w, h, format: t.format, mali_format, swizzle: swiz, bpp, stride, buf })
     }
@@ -3063,9 +3503,10 @@ impl<A: GpuAlloc + Send, I: InputPoller> MaliBackend<A, I> {
 impl<A: GpuAlloc + Send, I: InputPoller> Gpu for MaliBackend<A,I>
 {
     fn texture_create(&mut self, s: &mut Session, id: Id, t: &mut TextureObj) -> Result<(), String> {
-        let tex = self.allocate_texture(t)?;
+        let head = self.head_of(s.id).index();
+        let tex = self.allocate_texture(head, t)?;
         if let Some(old) = self.textures.insert((s.id, id), tex) {
-            self.transfers.retire_bufs.push(old.buf);
+            self.transfers[head].retire_bufs.push(old.buf);
         }
         Ok(())
     }
@@ -3097,12 +3538,14 @@ impl<A: GpuAlloc + Send, I: InputPoller> Gpu for MaliBackend<A,I>
         let x_off = (rx * tex.bpp) as usize;
         let dst = ry as usize * stride + x_off;
         let bytes = &data[..row_bytes * rh as usize];
-        self.transfers.upload(buf, dst, stride, row_bytes, bytes);
+        let head = self.head_of(s.id).index();
+        self.transfers[head].upload(buf, dst, stride, row_bytes, bytes);
     }
 
     fn texture_destroy(&mut self, sid: u32, id: Id) {
         if let Some(tex) = self.textures.remove(&(sid, id)) {
-            self.transfers.retire_bufs.push(tex.buf);
+            let head = self.head_of(sid).index();
+            self.transfers[head].retire_bufs.push(tex.buf);
         }
     }
 
@@ -3119,7 +3562,8 @@ impl<A: GpuAlloc + Send, I: InputPoller> Gpu for MaliBackend<A,I>
         }
         let rect = [x, y, w.min(tex.w - x), h.min(tex.h - y)];
         let image = tex.read_image();
-        self.queue_read(ReadSource::Texture(image), rect, ReadReply::Session { sid: s.id, incarnation, req });
+        let head = self.head_of(s.id);
+        self.queue_read(head, ReadSource::Texture(image), rect, ReadReply::Session { sid: s.id, incarnation, req });
     }
 
     fn texture_share(&mut self, s: &mut Session, id: Id) {
@@ -3135,6 +3579,7 @@ impl<A: GpuAlloc + Send, I: InputPoller> Gpu for MaliBackend<A,I>
     }
 
     fn buffer_create(&mut self, s: &mut Session, id: Id, b: &mut BufferObj) -> Result<(), String> {
+        let head = self.head_of(s.id).index();
         let kind = b.kind & buffer_kind::KIND_MASK;
         let size = b.size;
         let entry = if kind == buffer_kind::UNIFORM {
@@ -3149,7 +3594,7 @@ impl<A: GpuAlloc + Send, I: InputPoller> Gpu for MaliBackend<A,I>
             } else {
                 MapFlags::GPU_CACHED_RO
             };
-            self.transfers.maps.push((gpu_buf,flags));
+            self.transfers[head].maps.push((gpu_buf,flags));
             b.bytes = gpu_buf.len as u64;
             let cpu_shadow = if kind == buffer_kind::VERTEX || kind == buffer_kind::INDEX {
                 None
@@ -3160,13 +3605,14 @@ impl<A: GpuAlloc + Send, I: InputPoller> Gpu for MaliBackend<A,I>
         };
         if let Some(old) = self.buffers.insert((s.id, id), entry) {
             if let Some(buf) = old.buf {
-                self.transfers.retire_bufs.push(buf);
+                self.transfers[head].retire_bufs.push(buf);
             }
         }
         Ok(())
     }
 
     fn buffer_update_parts(&mut self, s: &mut Session, id: Id, _b: &mut BufferObj, parts: BufferParts<'_>) {
+        let head = self.head_of(s.id).index();
         let Some(entry) = self.buffers.get_mut(&(s.id, id)) else { return };
         // SAFETY: `parts` borrows caller memory valid for this `hal_submit` call.
         for (off, slice) in unsafe { parts.iter() } {
@@ -3178,7 +3624,7 @@ impl<A: GpuAlloc + Send, I: InputPoller> Gpu for MaliBackend<A,I>
             }
             if let Some(gpu_buf) = entry.buf {
                 if off.saturating_add(slice.len()) <= entry.size as usize {
-                    self.transfers.upload(gpu_buf,off,slice.len(),slice.len(),slice);
+                    self.transfers[head].upload(gpu_buf,off,slice.len(),slice.len(),slice);
                 }
             }
         }
@@ -3187,7 +3633,8 @@ impl<A: GpuAlloc + Send, I: InputPoller> Gpu for MaliBackend<A,I>
     fn buffer_destroy(&mut self, sid: u32, id: Id) {
         if let Some(old) = self.buffers.remove(&(sid, id)) {
             if let Some(buf) = old.buf {
-                self.transfers.retire_bufs.push(buf);
+                let head = self.head_of(sid).index();
+                self.transfers[head].retire_bufs.push(buf);
             }
         }
     }
@@ -3237,7 +3684,8 @@ impl<A: GpuAlloc + Send, I: InputPoller> Gpu for MaliBackend<A,I>
         self.alloc.write_buf(&vs_buf, 0, &bin.vertex.code_bytes);
         self.alloc.write_buf(&fs_buf, 0, &bin.fragment.code_bytes);
         self.alloc.write_buf(&fs_buf, rgba_offset, &rgba);
-        self.transfers.maps.extend([(vs_buf,MapFlags::SHADER_RX),(fs_buf,MapFlags::SHADER_RX)]);
+        let head = self.head_of(s.id).index();
+        self.transfers[head].maps.extend([(vs_buf,MapFlags::SHADER_RX),(fs_buf,MapFlags::SHADER_RX)]);
 
         let vs_stage = MaliStageCode {
             code_va: vs_buf.gpu_va(),
@@ -3299,16 +3747,15 @@ impl<A: GpuAlloc + Send, I: InputPoller> Gpu for MaliBackend<A,I>
                 samplers,
             },
         ) {
-            self.transfers.retire_bufs.push(old.vs_buf);
-            self.transfers.retire_bufs.push(old.fs_buf);
+            self.transfers[head].retire_bufs.extend([old.vs_buf, old.fs_buf]);
         }
         PipeStatus::Ready
     }
 
     fn pipeline_destroy(&mut self, sid: u32, id: Id) -> bool {
         if let Some(old) = self.pipelines.remove(&(sid, id)) {
-            self.transfers.retire_bufs.push(old.vs_buf);
-            self.transfers.retire_bufs.push(old.fs_buf);
+            let head = self.head_of(sid).index();
+            self.transfers[head].retire_bufs.extend([old.vs_buf, old.fs_buf]);
         }
         false
     }
@@ -3332,6 +3779,9 @@ impl<A: GpuAlloc + Send, I: InputPoller> Gpu for MaliBackend<A,I>
         let frame = pkt.frame;
         s.frame = frame;
         if self.shared.gpu_wedged.load(Ordering::Acquire) { return None; }
+        let head = self.head_of(sid);
+        // The desktop has no host overlay plane.
+        if head == Head::Desktop && kind & target::OVERLAY != 0 { return None; }
         let embedded = (kind & !target::FLAGS == target::WINDOW)
             .then(|| s.windows.get(sid, target).ok()?.val.embedded).flatten()
             .filter(|_| passes.iter().any(|p| p.kind == pass_kind::DRAW && p.color.iter().all(Id::is_none)));
@@ -3355,6 +3805,17 @@ impl<A: GpuAlloc + Send, I: InputPoller> Gpu for MaliBackend<A,I>
         out.target = target;
         out.kind = kind;
         out.child = child;
+        out.head = head;
+        let window_target = match head {
+            Head::Panel => self.fb[0],
+            Head::Desktop => {
+                let [width, height] = self.desktop.as_ref().map_or(desktop::DESKTOP_DEFAULT, |d| d.size);
+                out.desktop_size = [width, height];
+                // Only its size and format matter here: the worker picks the desktop buffer.
+                FbTarget { buf: GpuBuf { va: 0, pa: 0, len: 0 }, width, height, stride_bytes: width * 4,
+                    format: ColorTargetFormat::Bgra8888Linear, owned: false }
+            }
+        };
         out.panel = if kind & target::OVERLAY != 0 {
             let dpi = s.window_dpi(target);
             s.windows.get(sid, target).ok().and_then(|w| w.val.overlay.as_ref()).map(|panel| {
@@ -3364,7 +3825,7 @@ impl<A: GpuAlloc + Send, I: InputPoller> Gpu for MaliBackend<A,I>
                  (((y + h) * dpi).ceil() as u32).min(self.fb[0].height)]
             })
         } else { None };
-        std::mem::swap(&mut self.transfers,&mut out.transfers);
+        std::mem::swap(&mut self.transfers[head.index()], &mut out.transfers);
         let mut deps = Vec::new();
         let mut total_draws_in_frame = 0;
 
@@ -3375,8 +3836,13 @@ impl<A: GpuAlloc + Send, I: InputPoller> Gpu for MaliBackend<A,I>
             }
             let drawable = pass.color.iter().all(Id::is_none);
             let window = drawable && out.child.is_none();
+            if window && !drives_head(s) {
+                // An embedded session never falls back to either scanout.
+                s.bad();
+                continue;
+            }
             let (fb, load_source) = if window {
-                (self.fb[0], None)
+                (window_target, None)
             } else if drawable {
                 let Some(fb) = out.child.as_ref().and_then(|(_, back)| back.color_target()) else {
                     s.bad();
@@ -3752,9 +4218,15 @@ impl<A: GpuAlloc + Send, I: InputPoller> Gpu for MaliBackend<A,I>
             }
         }
         let window = out.window_drawn;
-        let app_turn = window && kind & target::OVERLAY == 0 && !self.handoff.get().is_retired_boot(sid);
+        let app_turn = head == Head::Panel && window && kind & target::OVERLAY == 0 && !self.handoff.get().is_retired_boot(sid);
+        // HDMI-A-1 mirrors the panel until the desktop takes it.
         #[cfg(not(test))]
-        if app_turn && self.displays.link.is_some() {
+        let hdmi_turn = match head {
+            Head::Panel => app_turn && self.desktop.is_none(),
+            Head::Desktop => window && self.displays.hdmi_shows_desktop(),
+        };
+        #[cfg(not(test))]
+        if hdmi_turn && self.displays.link.is_some() {
             if let Some(frame) = crate::dho900_bridge::hdmi_acquire() {
                 match self.append_mirror(&mut out, frame.fb) {
                     Ok(()) => out.hdmi = Some(frame),
@@ -3768,8 +4240,10 @@ impl<A: GpuAlloc + Send, I: InputPoller> Gpu for MaliBackend<A,I>
         if app_turn {
             self.retained_window = Some((sid, out.incarnation, target));
         }
-        self.in_flight += 1;
-        self.shared.enqueue(Work::Frame(out));
+        if let Some(desktop) = self.desktop.as_mut().filter(|d| window && d.sid == sid) {
+            desktop.retained = Some((sid, out.incarnation, target));
+        }
+        self.enqueue_frame(out);
         if app_turn {
             if let (Some(p), Some(t)) = (self.pal_probes, self.telemetry) { p.stamp(t.on_ui_turn_end); }
         }
@@ -3790,38 +4264,68 @@ impl<A: GpuAlloc + Send, I: InputPoller> Gpu for MaliBackend<A,I>
             s.events.readback(req, readback::FAILED, rect, None);
             return;
         }
-        self.queue_read(source, rect, ReadReply::Session { sid: s.id, incarnation, req });
+        let head = self.head_of(s.id);
+        self.queue_read(head, source, rect, ReadReply::Session { sid: s.id, incarnation, req });
     }
 
     fn overlays(&self) -> bool { true }
 
     fn window_overlay(&mut self, _s: &mut Session, id: Id, rect: Option<[f32; 4]>, _layer: Id, _now: u64) {
-        if rect.is_none() { self.shared.enqueue(Work::HideOverlay(id)); }
+        if rect.is_none() { self.shared.enqueue(Head::Panel, Work::HideOverlay(id)); }
     }
 
     fn window_closed(&mut self, sid: u32, id: Id) {
-        if sid == makepad_hal::session::HOST { self.shared.enqueue(Work::HideOverlay(id)); }
+        if sid == makepad_hal::session::HOST { self.shared.enqueue(Head::Panel, Work::HideOverlay(id)); }
         if self.retained_window.is_some_and(|(owner, _, target)| owner == sid && target == id) {
             self.retained_window = None;
+        }
+        if let Some(desktop) = self.desktop.as_mut().filter(|d| d.sid == sid) {
+            desktop.windows.retain(|w| w.0 != id);
+            if desktop.retained.is_some_and(|(_, _, target)| target == id) {
+                desktop.retained = None;
+            }
         }
         self.displays.window_closed(sid, id);
         if self.children.get(&(sid, id.index)).is_some_and(|c| c.window == id) {
             if let Some(child) = self.children.remove(&(sid, id.index)) {
-                self.transfers.retire_bufs.extend(child.spare.into_iter().map(|t| t.buf));
+                let head = self.head_of(sid).index();
+                self.transfers[head].retire_bufs.extend(child.spare.into_iter().map(|t| t.buf));
                 self.texture_destroy(sid, child.tex);
             }
         }
     }
 
-    /// Notes the desktop's top-level windows (the executor still places them) for the display
-    /// inventory, and takes its display requests.
+    /// Notes root sessions' top-level windows for the display inventory and takes their
+    /// display requests. The desktop's windows are placed here, full screen on its head, and
+    /// its frame requests start its next beat.
     fn os(&mut self, sid: u32, cmd: exec::OsCmd) -> bool {
+        let desktop = self.desktop.as_mut().filter(|d| d.sid == sid);
         match cmd {
             exec::OsCmd::WindowCreate { id, kind, parent, .. }
                 if sid != makepad_hal::session::HOST && parent.is_none() && matches!(kind & 0xff, window_kind::NORMAL | window_kind::CHROMELESS) =>
             {
                 self.displays.window_opened(sid, id);
+                if let Some(desktop) = desktop {
+                    desktop.windows.push((id, false));
+                    desktop.geom_dirty = true;
+                    return true;
+                }
+                // (a child domain's windows are embedded: they never come here)
+                self.handoff.get().offer_foreground(sid);
                 false
+            }
+            exec::OsCmd::WindowGeom { id, .. } if desktop.as_ref().is_some_and(|d| d.windows.iter().any(|w| w.0 == id)) => {
+                // Desktop windows stay full screen: answer with the placement they have.
+                if let Some(desktop) = desktop {
+                    desktop.geom_dirty = true;
+                }
+                true
+            }
+            exec::OsCmd::FrameRequest { .. } if desktop.is_some() => {
+                if let Some(desktop) = desktop {
+                    desktop.requested = true;
+                }
+                true
             }
             #[cfg(target_os = "linux")]
             exec::OsCmd::DirectDisplay { req, command } => {
@@ -3834,6 +4338,21 @@ impl<A: GpuAlloc + Send, I: InputPoller> Gpu for MaliBackend<A,I>
 }
 
 impl<A: GpuAlloc + Send, I: InputPoller> Backend for MaliBackend<A, I> {
+    /// Answers once every frame `session` queued so far is drawn: the head's queue is a FIFO,
+    /// so the marker queued behind them answers then. The other head cannot delay it past
+    /// the item the worker is running.
+    fn frame_completion(&mut self, session: u32, notify: Arc<dyn Fn() + Send + Sync>) -> Result<Completion, String> {
+        if self.shared.gpu_wedged.load(Ordering::Acquire) { return Err("the Mali GPU is wedged".into()); }
+        let head = self.head_of(session);
+        if self.head_in_flight[head.index()] == 0 && (head == Head::Desktop || self.offscreen_in_flight == 0) {
+            notify();
+            return Ok(Completion::done());
+        }
+        let (completion, reply) = CompletionReply::new(notify);
+        self.shared.enqueue(head, Work::Completion(reply));
+        Ok(completion)
+    }
+
     fn info(&self) -> HalInfo {
         let mut info = HalInfo {
             backend: backend_id::MALI,
@@ -3859,6 +4378,12 @@ impl<A: GpuAlloc + Send, I: InputPoller> Backend for MaliBackend<A, I> {
         info
     }
 
+    /// The desktop's sessions draw windows up to the size of a 4K monitor; the panel's stay
+    /// at the panel's size.
+    fn session_info(&self, _world: &World, session: u32) -> Option<HalInfo> {
+        (self.head_of(session) == Head::Desktop).then(|| HalInfo { max_window: [4096, 4096], ..self.info() })
+    }
+
     fn submit(&mut self, world: &mut World, session: u32, view: &CmdView) {
         self.incarnation(session);
         self.collect(Some(world));
@@ -3867,21 +4392,46 @@ impl<A: GpuAlloc + Send, I: InputPoller> Backend for MaliBackend<A, I> {
 
     fn step(&mut self, world: &mut World, session: u32) {
         exec::step_timers(world, session);
-        self.drain_input(world, session);
         self.collect(Some(world));
+        // The HAL clocks embedded windows. Only a root session drives its
+        // head, and the panel alone drains the physical input.
+        if !world.session(session).is_some_and(drives_head) { return }
+        let desktop_turn = self.head_of(session) == Head::Desktop;
+        if !desktop_turn {
+            self.drain_input(world, session);
+        }
         self.displays.step(world);
         let now = world.now();
+        if desktop_turn {
+            // (the sessions under the desktop are embedded: the HAL paces their frames)
+            if self.desktop.as_ref().is_some_and(|d| d.sid == session) {
+                self.step_desktop(world, now);
+            }
+            return;
+        }
         if self.next_display_tick == 0 {
             self.next_display_tick = now.saturating_add(DISPLAY_PERIOD_NS);
         }
-        if self.in_flight == 0 && now >= self.next_display_tick {
+        if self.head_in_flight[Head::Panel.index()] == 0 && now >= self.next_display_tick {
             self.next_display_tick = now.saturating_add(DISPLAY_PERIOD_NS);
-            if !self.handoff.get().is_retired_boot(session) {
+            let handoff = self.handoff.get();
+            let retired = handoff.is_retired_boot(session);
+            if !retired {
                 frame_ready(world, session, now, self.next_display_tick);
             }
             if let Some(app_sid) = self.pending_app_session {
                 if app_sid != session {
                     frame_ready(world, app_sid, now, self.next_display_tick);
+                }
+            }
+            // While a foreground session covers the owner, both draw whichever turn takes the
+            // tick: the covered one unseen, so what it serves (a scope's stream) stays live.
+            let covered = handoff.covered();
+            if covered != 0 {
+                for sid in [covered, handoff.display_owner()] {
+                    if sid != 0 && (sid != session || retired) {
+                        frame_ready(world, sid, now, self.next_display_tick);
+                    }
                 }
             }
         }
@@ -3890,9 +4440,20 @@ impl<A: GpuAlloc + Send, I: InputPoller> Backend for MaliBackend<A, I> {
 
     fn next_due(&self, world: &World, session: u32) -> Option<u64> {
         let timer_due = exec::next_timer(world, session);
-        let has_window = world.session(session).is_some_and(|s| s.windows.iter_of(session).next().is_some());
-        let display_due =
-            (self.in_flight == 0 && has_window && self.next_display_tick > 0).then_some(self.next_display_tick);
+        let display_due = if self.head_of(session) == Head::Desktop {
+            // Idle until the WM asks for a frame or a viewer's input waits.
+            self.desktop.as_ref().filter(|d| d.sid == session).and_then(|desktop| {
+                if self.remote.pending() || desktop.geom_dirty || desktop.mode_changed(self.displays.desktop_mode()) {
+                    Some(world.now())
+                } else {
+                    (desktop.requested && self.head_in_flight[Head::Desktop.index()] == 0).then_some(desktop.next_tick)
+                }
+            })
+        } else {
+            let has_window = world.session(session).is_some_and(|s| drives_head(s)
+                && s.windows.iter_of(session).next().is_some());
+            (self.head_in_flight[Head::Panel.index()] == 0 && has_window && self.next_display_tick > 0).then_some(self.next_display_tick)
+        };
         match (timer_due, display_due) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
@@ -3900,28 +4461,41 @@ impl<A: GpuAlloc + Send, I: InputPoller> Backend for MaliBackend<A, I> {
     }
 
     fn window_pixels(&mut self, world: &mut World, session: u32, window: Option<Id>) -> Option<Pixels> {
+        self.begin_window_read(world, session, window)?.wait(Duration::from_secs(5))
+    }
+
+    fn begin_window_read(&mut self, world: &mut World, session: u32, window: Option<Id>) -> Option<WindowRead> {
+        if !drives_head(world.session(session)?) { self.collect(Some(world)); }
         let s = world.session(session)?;
         let window = window.or_else(|| s.windows.keys_of(session).into_iter().next())?;
         let (source, rect) = self.window_source(s, window, **self.session_incarnations.get(&session)?)?;
         let (reply, rx) = mpsc::sync_channel(1);
-        self.queue_read(source, rect, ReadReply::Host(reply));
-        rx.recv().ok().flatten()
+        let head = self.head_of(session);
+        self.queue_read(head, source, rect, ReadReply::Host(reply));
+        Some(WindowRead::Pending(rx))
     }
 
     fn host_gpu(&mut self) -> Option<&mut dyn Gpu> {
         Some(self)
     }
 
-    fn session_opened(&mut self, _world: &mut World, session: u32) {
+    fn session_opened(&mut self, world: &mut World, session: u32) {
         self.open_incarnation(session);
+        if self.open_desktop_session(world, session) {
+            return;
+        }
+        if !world.session(session).is_some_and(drives_head) { return }
         if session != makepad_hal::session::HOST {
-            let boot_sid = self.handoff.get().boot_session();
+            let handoff = self.handoff.get();
+            let boot_sid = handoff.boot_session();
             if boot_sid != 0 && session != boot_sid {
                 // Keep display/input ownership on `boot_sid` until `app_sid` completes frame #1.
                 self.pending_app_session = Some(session);
-            } else {
+            } else if boot_sid != 0 || handoff.display_owner() == 0 {
                 self.active_session = Some(session);
             }
+            // Otherwise input stays with the display owner until this session claims the
+            // display (`BootHandoff::offer_foreground`); a hidden one never does.
         }
     }
 
@@ -3934,45 +4508,60 @@ impl<A: GpuAlloc + Send, I: InputPoller> Backend for MaliBackend<A, I> {
         // Events for this incarnation are now stale. FIFO retirements follow
         // every submitted user of these buffers, including parent samplers.
         self.collect(Some(world));
+        let head = self.head_of(session);
+        let pending = &mut self.transfers[head.index()];
         self.children.retain(|(owner, _), child| {
             if *owner == session {
-                self.transfers.retire_bufs.extend(child.spare.drain(..).map(|t| t.buf));
+                pending.retire_bufs.extend(child.spare.drain(..).map(|t| t.buf));
             }
             *owner != session
         });
         if self.pending_app_session == Some(session) {
             self.pending_app_session = None;
         }
-        self.handoff.get().on_session_closed(session);
+        let back = self.handoff.get().on_session_closed(session);
         if self.active_session == Some(session) {
             let owner = self.handoff.get().display_owner();
             self.active_session = (owner != 0 && owner != session).then_some(owner);
         }
+        if let Some(owner) = back {
+            // The display still shows the closed session's last frame: the owner draws all of
+            // its windows again, at once.
+            let now = world.now();
+            world.to_session(owner, |q| q.redraw(Id::NONE, false));
+            frame_ready(world, owner, now, self.next_display_tick.max(now));
+        }
+        let pending = &mut self.transfers[head.index()];
         self.textures.retain(|(sid, _), t| {
             if *sid == session {
-                self.transfers.retire_bufs.push(t.buf);
+                pending.retire_bufs.push(t.buf);
             }
             *sid != session
         });
         self.buffers.retain(|(sid, _), b| {
             if *sid == session {
-                self.transfers.retire_bufs.extend(b.buf);
+                pending.retire_bufs.extend(b.buf);
             }
             *sid != session
         });
         self.pipelines.retain(|(sid, _), p| {
             if *sid == session {
-                self.transfers.retire_bufs.extend([p.vs_buf, p.fs_buf]);
+                pending.retire_bufs.extend([p.vs_buf, p.fs_buf]);
             }
             *sid != session
         });
-        self.queue_transfers();
+        self.queue_transfers(head);
+        self.close_desktop_session(session);
         exec::free_session(world, session);
     }
 
     fn before_exit(&mut self) {
         self.shutdown();
     }
+}
+
+fn drives_head(s: &Session) -> bool {
+    s.parent == makepad_hal::session::HOST && !s.auxiliary
 }
 
 fn frame_ready(world: &mut World, sid: u32, now: u64, next: u64) {
@@ -3990,7 +4579,8 @@ impl<A: GpuAlloc + Send, I: InputPoller> MaliBackend<A, I> {
     fn shutdown(&mut self) {
         let Some(worker) = self.worker.take() else { return };
         self.drain_worker(None);
-        self.queue_transfers();
+        self.queue_transfers(Head::Panel);
+        self.queue_transfers(Head::Desktop);
         self.shared.work.lock().unwrap().shutdown = true;
         self.shared.cv.notify_one();
         worker.join().expect("Mali worker failed");
@@ -4278,8 +4868,8 @@ mod hud_tests {
         }
     }
 
-    struct Rig {
-        backend: MaliBackend<CountAlloc,NoInput>,
+    struct Rig<I: InputPoller = NoInput> {
+        backend: MaliBackend<CountAlloc,I>,
         panel: Panel,
         clock: SharedClock,
         input: Arc<Mutex<JitHudInput>>,
@@ -4287,6 +4877,11 @@ mod hud_tests {
     }
     impl Rig {
         fn new(mode:HudMode,w:u32,h:u32) -> Self {
+            Self::with_input(mode,w,h,NoInput)
+        }
+    }
+    impl<I: InputPoller> Rig<I> {
+        fn with_input(mode:HudMode,w:u32,h:u32,input_source:I) -> Self {
             let (hw,raw) = MockMaliHw::new(4*1024*1024);
             let alloc = CountAlloc { raw,targets:Default::default(),read:Default::default(),written:Default::default() };
             let clock = SharedClock::default();
@@ -4299,7 +4894,7 @@ mod hud_tests {
             let input = Arc::new(Mutex::new(JitHudInput::default()));
             let probe = input.clone();
             let source = HudSource::Local { mode, probe:Some(Arc::new(move || *probe.lock().unwrap())) };
-            let mut backend = MaliBackend::from_device_with_hud(dev,clock.clone(),NoInput,first,
+            let mut backend = MaliBackend::from_device_with_hud(dev,clock.clone(),input_source,first,
                 |bus| VopPresenter::new(panel.clone(),bus),handoff.clone(),source).unwrap();
             backend.alloc.targets.set(backend.fb.map(|f| f.buf.pa)).unwrap();
             for (i,fb) in backend.fb.iter().enumerate() {
@@ -4308,14 +4903,16 @@ mod hud_tests {
             }
             Self {backend,panel,clock,input,handoff}
         }
-        fn frame(&mut self,sid:u32) {
+        fn queue_frame(&mut self,sid:u32) {
             let fb = self.backend.fb[0];
             let incarnation = self.backend.incarnation(sid);
             let lifetime = Arc::downgrade(&self.backend.session_incarnations[&sid]);
             let pkt = FramePacketBuf { sid, incarnation, lifetime, frame:1,window_drawn:true,
                 passes:vec![PreparedPass { fb,window:true,vertex_reads_previous:false,load_source:None, extra_colors:0..0, reload:None, clear_depth:1.0, clear_stencil:0,clear:Some([0.3,0.2,0.4,1.]),draws:0..0 }],..Default::default() };
-            self.backend.in_flight += 1;
-            self.backend.shared.enqueue(Work::Frame(pkt));
+            self.backend.enqueue_frame(pkt);
+        }
+        fn frame(&mut self,sid:u32) {
+            self.queue_frame(sid);
             self.backend.drain_worker(None);
         }
         fn bytes(&self,index:usize) -> Vec<u8> {
@@ -4363,7 +4960,7 @@ mod hud_tests {
         fn fence(&self) {
             // A FIFO reply acknowledges a worker turn without advancing the panel.
             let (tx,rx) = mpsc::sync_channel(1);
-            self.backend.shared.enqueue(Work::Read { source:ReadSource::Window((u32::MAX,0,Id::NONE)),
+            self.backend.shared.enqueue(Head::Panel, Work::Read { source:ReadSource::Window((u32::MAX,0,Id::NONE)),
                 rect:[0,0,1,1],reply:ReadReply::Host(tx) });
             assert!(rx.recv_timeout(Duration::from_secs(3)).unwrap().is_none());
         }
@@ -4385,6 +4982,105 @@ mod hud_tests {
         r.fence();
         assert_eq!(r.handoff.boot_session(),splash);
         assert_eq!(r.handoff.display_owner(),splash);
+    }
+
+    /// The beats and redraws queued for `sid`.
+    fn queued_draws(world:&mut World,sid:u32) -> Vec<&'static str> {
+        use makepad_hal::{EventStore,HalEvent};
+        let mut store = EventStore::new(sid,256,1 << 14);
+        let mut buf = store.buf();
+        let n = world.session_mut(sid).unwrap().events.drain_into(&mut buf);
+        store.reader(n,buf.arena_len).filter_map(|(_,e)| match e {
+            HalEvent::FrameReady { .. } => Some("beat"),
+            HalEvent::Redraw { .. } => Some("redraw"),
+            _ => None,
+        }).collect()
+    }
+
+    /// After the boot handoff a session's top-level window offers it the display: its first
+    /// flipped frame takes the display and input, the owner it covers retires its frames but
+    /// keeps its beats, and its close hands both back with a redraw. A session that opens no
+    /// top-level window (a hidden lease's are embedded) takes neither.
+    #[test]
+    fn a_foreground_session_covers_the_owner_until_it_closes() {
+        let mut r = Rig::with_input(HudMode::AutoHide,320,80,Script(VecDeque::new()));
+        let mut world = World::new();
+        let [splash,app,hidden,lease,second] = [1,2,3,4,5].map(|key| world.open(key));
+        for sid in [app,lease,second] {
+            let s = world.session_mut(sid).unwrap();
+            assert!(s.windows.insert(sid,Id::new(1,1),sid,makepad_hal::session::WindowObj::default()).is_ok());
+        }
+        let window = exec::OsCmd::WindowCreate { id:Id::new(1,1),kind:window_kind::NORMAL,parent:Id::NONE,geom:[0.,0.,320.,80.] };
+        let show = |r:&mut Rig<Script>,sid| {
+            r.panel.0.store(true,Ordering::Release);
+            r.fence();
+            r.frame(sid);
+        };
+        let owners = |r:&Rig<Script>| (r.handoff.display_owner(),r.handoff.covered(),r.backend.active_session);
+        r.handoff.set_boot_splash_session(splash);
+        r.backend.session_opened(&mut world,splash);
+        r.backend.session_opened(&mut world,app);
+        r.frame(splash);
+        show(&mut r,app);
+        r.backend.session_closed(&mut world,splash);
+        assert_eq!(r.handoff.boot_session(),0);
+        assert_eq!(owners(&r),(app,0,Some(app)));
+
+        r.backend.session_opened(&mut world,hidden);
+        show(&mut r,hidden);
+        assert!(r.handoff.is_retired_boot(hidden));
+        r.backend.session_closed(&mut world,hidden);
+        assert_eq!(owners(&r),(app,0,Some(app)),"a hidden session never takes the display");
+
+        r.backend.session_opened(&mut world,lease);
+        assert_eq!(owners(&r),(app,0,Some(app)),"input stays with the owner until the lease shows");
+        assert!(!r.backend.os(lease,window.clone()));
+        assert!(!r.handoff.is_retired_boot(lease));
+        // The worker has committed the flip, but the HAL has yet to
+        // collect DisplayHandoff. Even the covered app can drain this input.
+        r.panel.0.store(true,Ordering::Release);
+        r.fence();
+        r.queue_frame(lease);
+        r.fence();
+        assert_eq!(owners(&r),(lease,app,Some(app)));
+        r.backend.input.0.extend([
+            VirtioInputEvent::new(EV_ABS,ABS_X,40),
+            VirtioInputEvent::new(EV_ABS,ABS_Y,20),
+            VirtioInputEvent::new(EV_KEY,BTN_TOUCH,1),
+            VirtioInputEvent::new(EV_SYN,SYN_REPORT,0),
+            VirtioInputEvent::new(EV_KEY,BTN_TOUCH,0),
+            VirtioInputEvent::new(EV_SYN,SYN_REPORT,0),
+        ]);
+        r.backend.drain_input(&mut world,app);
+        assert!(queued_input(&mut world,app).is_empty());
+        assert_eq!(queued_input(&mut world,lease),["move 40 20","down 40 20","up 40 20"]);
+        r.backend.drain_worker(None);
+        assert_eq!(owners(&r),(lease,app,Some(lease)));
+        assert!(r.handoff.is_retired_boot(app),"the covered owner's frames retire");
+        queued_draws(&mut world,app);
+        queued_draws(&mut world,lease);
+        for turn in [lease,app] {
+            r.backend.next_display_tick = 1;
+            r.backend.step(&mut world,turn);
+            assert_eq!(queued_draws(&mut world,app),["beat"],"the covered owner draws on ({turn})");
+            assert_eq!(queued_draws(&mut world,lease),["beat"],"the foreground draws at full rate ({turn})");
+        }
+
+        // A second foreground covers the same owner, which alone comes back.
+        r.backend.session_opened(&mut world,second);
+        assert!(!r.backend.os(second,window));
+        show(&mut r,second);
+        assert_eq!(owners(&r),(second,app,Some(second)));
+        r.backend.session_closed(&mut world,second);
+        assert_eq!(owners(&r),(app,0,Some(app)));
+        assert!(!r.handoff.is_retired_boot(app));
+        assert_eq!(queued_draws(&mut world,app),["redraw","beat"]);
+        r.backend.session_closed(&mut world,lease);
+        assert_eq!(owners(&r),(app,0,Some(app)));
+        assert_eq!(queued_draws(&mut world,app),Vec::<&str>::new());
+        r.backend.session_closed(&mut world,app);
+        assert_eq!(owners(&r),(0,0,None));
+        r.fence();
     }
 
     #[test]
@@ -4425,7 +5121,7 @@ mod hud_tests {
         assert!(!b.textures.contains_key(&(sid,tex)));
         assert!(b.children.is_empty());
         assert_ne!(b.active_session, Some(sid));
-        assert!(b.transfers.retire_bufs.is_empty());
+        assert!(b.transfers.iter().all(|t| t.retire_bufs.is_empty()));
         r.fence();
     }
 
@@ -4460,18 +5156,17 @@ mod hud_tests {
                     extra_colors:0..0, reload:None, clear_depth:1.0, clear_stencil:0,
                     clear:Some([n as f32 / 10.0,0.2,0.4,1.]), draws:0..0,
                 }], ..Default::default() };
-            r.backend.in_flight += 1;
-            r.backend.shared.enqueue(Work::Frame(pkt));
+            r.backend.enqueue_frame(pkt);
             r.backend.drain_worker(None);
             r.panel.1.load(Ordering::Acquire)
         };
         let first = submit(1);
         assert_ne!(first,0);
-        // The mock writes the two endpoints of every row. The first is
-        // the alignment column and the right edge is inside the panel.
+        // The first column is for alignment. The right edge is inside the panel.
         let right_pixel = || ram.lock().unwrap().read_u32_pa(u64::from(first)+319*4).unwrap();
         let pixel = right_pixel();
         assert_eq!(pixel, 0xff1a_3366);
+        assert_eq!(ram.lock().unwrap().read_u32_pa(u64::from(first)+160*4),Some(pixel));
         assert_eq!(ram.lock().unwrap().read_u32_pa(u64::from(first)),Some(0), "odd panel edge padded transparently");
         assert_eq!(submit(2),first);
         assert_eq!(right_pixel(),pixel);
@@ -4564,6 +5259,106 @@ mod hud_tests {
         r.latch();
         assert_eq!(r.traffic(),(0,0));
     }
+
+    /// Scripted evdev input, handed out at most 64 events per poll.
+    struct Script(VecDeque<VirtioInputEvent>);
+    impl InputPoller for Script {
+        fn poll_events(&mut self, out:&mut [VirtioInputEvent]) -> usize {
+            let n = out.len().min(self.0.len()).min(64);
+            for slot in &mut out[..n] { *slot = self.0.pop_front().unwrap(); }
+            n
+        }
+    }
+
+    /// What the FT5422 driver sends for successive frames of (id, x, y) contacts.
+    fn ft5422_reports(frames:&[&[(u8,u16,u16)]]) -> VecDeque<VirtioInputEvent> {
+        use dho900_input::ft5422::{heapless_points::Points,to_virtio,Flag,Tracker,VirtioTouch};
+        let (mut tracker,mut vt,mut out) = (Tracker::default(),VirtioTouch::default(),VecDeque::new());
+        for contacts in frames {
+            let mut pts = Points::default();
+            for &(id,x,y) in contacts.iter() {
+                pts.push(dho900_input::ft5422::TouchPoint { id,flag:Flag::Contact,x,y,weight:0,area:0 });
+            }
+            let mut events = Vec::new();
+            tracker.update(&pts,&mut |e| events.push(e));
+            to_virtio(&mut vt,&tracker,&events,&mut |e| out.push_back(e));
+        }
+        out
+    }
+
+    /// A backend reading `script`, and a session with one window for its input.
+    fn input_rig(script:VecDeque<VirtioInputEvent>) -> (Rig<Script>,World,u32) {
+        let r = Rig::with_input(HudMode::AutoHide,320,80,Script(script));
+        let mut world = World::new();
+        let sid = world.open(1);
+        let s = world.session_mut(sid).unwrap();
+        assert!(s.windows.insert(sid,Id::new(1,1),sid,makepad_hal::session::WindowObj::default()).is_ok());
+        (r,world,sid)
+    }
+
+    /// The pointer and touch events queued for `sid`.
+    fn queued_input(world:&mut World,sid:u32) -> Vec<String> {
+        use makepad_hal::{EventStore,HalEvent};
+        let mut store = EventStore::new(sid,1024,1 << 16);
+        let mut buf = store.buf();
+        let n = world.session_mut(sid).unwrap().events.drain_into(&mut buf);
+        store.reader(n,buf.arena_len).filter_map(|(_,e)| match e {
+            HalEvent::Touch { count,touches,.. } => Some(touch(&buffers::read_items::<TouchPoint>(touches,count)
+                .map(|t| (t.id,t.phase,t.x,t.y)).collect::<Vec<_>>())),
+            HalEvent::MouseDown { x,y,.. } => Some(format!("down {x} {y}")),
+            HalEvent::MouseMove { x,y,.. } => Some(format!("move {x} {y}")),
+            HalEvent::MouseUp { x,y,.. } => Some(format!("up {x} {y}")),
+            _ => None,
+        }).collect()
+    }
+
+    fn touch(points:&[(u32,u32,f32,f32)]) -> String {
+        format!("touch {points:?}")
+    }
+
+    /// The FT5422's multi-touch reports carry a single-touch emulation of the first contact;
+    /// the app gets the touches alone, never a second (mouse) pointer for the same finger.
+    #[test]
+    fn ft5422_reports_reach_the_app_as_touches_only() {
+        use input::touch::{MOVE,STABLE,START,STOP};
+        let script = ft5422_reports(&[&[(0,100,200)],&[(0,110,200)],&[(0,110,200),(1,500,300)],&[(1,500,300)],&[]]);
+        let (mut r,mut world,sid) = input_rig(script);
+        r.backend.drain_input(&mut world,sid);
+        assert_eq!(queued_input(&mut world,sid),[
+            touch(&[(0,START,100.,200.)]),
+            touch(&[(0,MOVE,110.,200.)]),
+            touch(&[(0,STABLE,110.,200.),(1,START,500.,300.)]),
+            touch(&[(0,STOP,110.,200.),(1,STABLE,500.,300.)]),
+            touch(&[(1,STOP,500.,300.)]),
+        ]);
+    }
+
+    /// One backend turn takes everything queued, not one poll's worth.
+    #[test]
+    fn one_turn_drains_every_queued_report() {
+        let frames:Vec<[(u8,u16,u16);1]> = (0..40).map(|i| [(0,10+i,300)]).collect();
+        let frames:Vec<&[(u8,u16,u16)]> = frames.iter().map(|f| &f[..]).collect();
+        let script = ft5422_reports(&frames);
+        assert!(script.len() > 3*64,"{} events",script.len());
+        let (mut r,mut world,sid) = input_rig(script);
+        r.backend.drain_input(&mut world,sid);
+        assert!(r.backend.input.0.is_empty(),"input left for a later turn");
+        let queued = queued_input(&mut world,sid);
+        assert_eq!(queued.len(),40);
+        assert_eq!(queued[39],touch(&[(0,input::touch::MOVE,49.,300.)]));
+    }
+
+    /// A pointer that sends no multi-touch events (`ABS_X`/`ABS_Y`/`BTN_TOUCH` only) stays a mouse.
+    #[test]
+    fn single_touch_reports_stay_a_mouse() {
+        let abs = |code,v| VirtioInputEvent::new(EV_ABS,code,v);
+        let key = |v| VirtioInputEvent::new(EV_KEY,BTN_TOUCH,v);
+        let syn = VirtioInputEvent::new(EV_SYN,SYN_REPORT,0);
+        let script = VecDeque::from([abs(ABS_X,10),abs(ABS_Y,20),key(1),syn,abs(ABS_X,15),syn,key(0),syn]);
+        let (mut r,mut world,sid) = input_rig(script);
+        r.backend.drain_input(&mut world,sid);
+        assert_eq!(queued_input(&mut world,sid),["move 10 20","down 10 20","move 15 20","up 15 20"]);
+    }
 }
 
 #[cfg(test)]
@@ -4625,11 +5420,15 @@ mod display_tests {
         link.take_answers(&mut answers);
         assert_eq!(answers, [(first, Err("replaced by a newer mode request".to_string()))]);
         assert_eq!((link.next_request(), link.next_request()), (Some((second, None)), None), "the newest goes out, once");
+        assert!(!link.connected(), "no report yet");
         link.publish(live_report());
         link.publish(live_report());
         assert_eq!(link.generation(), 1, "the same report again is no change");
         link.publish(HdmiReport { live: false, ..live_report() });
         assert_eq!((link.generation(), link.report().map(|r| r.live)), (2, Some(false)));
+        assert!(link.connected(), "plugged in, not driven");
+        link.publish(HdmiReport { connected: false, live: false, ..live_report() });
+        assert!(!link.connected());
     }
 
     #[test]
@@ -4696,5 +5495,48 @@ mod display_tests {
         assert_eq!(d.answers, [(wm, 21, mode_tag, Some("HDMI-A-1 is not connected".into()))]);
         d.session_closed(wm);
         assert!(d.windows.is_empty() && d.answers.is_empty());
+    }
+
+    #[test]
+    fn while_the_wm_has_the_desktop_it_owns_hdmi_and_the_virtual_display_and_the_scope_keeps_dsi() {
+        let link: &'static HdmiShared = Box::leak(Box::default());
+        link.publish(live_report());
+        let mut d = MaliDisplays { link: Some(link), ..Default::default() };
+        let (scope, wm) = (3, 5);
+        d.window_opened(scope, Id::new(1, 1));
+        d.window_opened(wm, Id::new(1, 1));
+        d.poll();
+        let before = d.generation;
+        d.open_desktop(wm);
+        assert_eq!((d.generation, d.desktop_mode(), d.hdmi_shows_desktop()), (before + 1, ([1920, 1080], 60_000), true));
+        let ask = |d: &mut MaliDisplays, sid, req, name: &str, mode: Option<&str>| d.command(sid, req, DisplayCommand::Mode { name: name.into(), mode: mode.map(Into::into) });
+        let mode_tag = DisplayCommand::Mode { name: String::new(), mode: None }.tag() as u32;
+        let virtual_tag = DisplayCommand::Virtual(None).tag() as u32;
+
+        // HDMI-A-1 is the desktop's: the WM's request goes to the kernel, the scope's does not.
+        ask(&mut d, scope, 1, "HDMI-A-1", Some("1280x720@60"));
+        ask(&mut d, wm, 2, "HDMI-A-1", Some("1280x720@60"));
+        assert_eq!((link.next_request(), link.next_request()), (Some((1, Some((1280, 720, Some(60))))), None));
+        ask(&mut d, wm, 3, "DSI-1", None);
+
+        // A virtual display with the panels off: the desktop draws at its size, HDMI goes dark.
+        let small = VirtualDisplay::parse("128x64@30", "off").unwrap();
+        d.command(wm, 4, DisplayCommand::Virtual(Some(small)));
+        assert_eq!((d.generation, d.desktop_mode(), d.hdmi_shows_desktop()), (before + 2, ([128, 64], 30_000), false));
+        d.command(scope, 5, DisplayCommand::Virtual(Some(small)));
+        assert_eq!(d.answers.drain(..).collect::<Vec<_>>(), [
+            (scope, 1, mode_tag, Some("HDMI-A-1 shows the desktop".into())),
+            (wm, 3, mode_tag, Some("DSI-1 is the scope's panel, not the desktop's".into())),
+            (wm, 4, virtual_tag, None),
+            (scope, 5, virtual_tag, Some("DSI-1 is the only screen here: of the displays, only HDMI-A-1's mode can be changed".into())),
+        ]);
+        assert_eq!(d.forwarded.iter().map(|f| f.0).collect::<Vec<_>>(), [wm]);
+
+        // The WM gone: the virtual display goes with it and HDMI mirrors the panel again.
+        d.session_closed(wm);
+        assert_eq!((d.desktop, d.virtual_display, d.generation), (None, None, before + 3));
+        assert!(d.forwarded.is_empty());
+        ask(&mut d, scope, 6, "HDMI-A-1", Some("1280x720@60"));
+        assert_eq!(link.next_request(), Some((2, Some((1280, 720, Some(60))))));
     }
 }

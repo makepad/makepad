@@ -25,7 +25,9 @@ pub const FPAG_CLOCK_PROTECT_BIT: u32 = 1 << 4;
 
 pub const PMGR_DEFAULT_TIMEOUT_NS: u64 = 50_000_000;
 const PMGR_POLL_STEP_NS: u64 = 10_000;
-const ARST_HOLD_NS: u64 = 20_000;
+/// `ARST` assert time: the AVD hang-recovery hold (`apple-m4-avd-decode.md` §4.3.5), well past
+/// the ≥10 µs reset minimum, so it suits every media domain sharing this pulse.
+pub const ARST_HOLD_NS: u64 = 100_000;
 
 /// Safe abstraction over absolute PMGR/FPAG 32-bit physical register accesses.
 pub trait PmgrBus {
@@ -184,12 +186,14 @@ mod tests {
         assert_eq!(writes, std::vec![(chain[0], 0xf), (chain[1], 0xf), (chain[2], 0xf)]);
 
         pmgr.log.borrow_mut().clear();
+        let t0 = clk.now_ns();
         pulse_arst_reset(&pmgr, &clk, 0x3_8070_0580).unwrap();
         let rw = pmgr.log.borrow().clone();
         assert_eq!(rw[0], (0x3_8070_0580, 0xf));
         assert_eq!(rw[1].1 & PMGR_PS_RESET, PMGR_PS_RESET);
         assert_eq!(rw[2].1 & (PMGR_PS_RESET | PMGR_PS_MANUAL_MASK), 0xf);
-        assert!(clk.now_ns() >= ARST_HOLD_NS);
+        assert_eq!(ARST_HOLD_NS, 100_000);
+        assert!(clk.now_ns() - t0 >= ARST_HOLD_NS);
 
         // Inhibited domain must fail cleanly without touching the register.
         pmgr.set(0x3_8070_0900, 1 << 10);

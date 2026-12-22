@@ -276,10 +276,12 @@ pub enum DeviceSlot {
     BlkData = 3,
     Fs = 4,
     Net = 5,
+    // Slot 6 is reserved for window input on x86 and PCI INTx on ARM.
+    LeaseFs = 7,
 }
 
 impl DeviceSlot {
-    pub const ALL: [DeviceSlot; 6] = [Self::Vsock, Self::Console, Self::BlkRoot, Self::BlkData, Self::Fs, Self::Net];
+    pub const ALL: [DeviceSlot; 7] = [Self::Vsock, Self::Console, Self::BlkRoot, Self::BlkData, Self::Fs, Self::Net, Self::LeaseFs];
     pub const FIRST_GSI: u32 = 5;
 
     pub const fn gpa(self) -> u64 {
@@ -290,11 +292,16 @@ impl DeviceSlot {
         Self::FIRST_GSI + self as u32
     }
 
+    /// Fixed device slots can have holes reserved for other controllers.
+    pub(crate) fn from_offset(offset: u64) -> Option<(Self, u64)> {
+        let index = offset / VIRTIO_MMIO_STRIDE;
+        let slot = Self::ALL.into_iter().find(|&slot| slot as u64 == index)?;
+        Some((slot, offset % VIRTIO_MMIO_STRIDE))
+    }
+
     /// The slot whose window holds `gpa`, with the offset into it.
     pub fn at(gpa: u64) -> Option<(DeviceSlot, u64)> {
-        let offset = gpa.checked_sub(VIRTIO_MMIO_BASE)?;
-        let slot = Self::ALL.get(usize::try_from(offset / VIRTIO_MMIO_STRIDE).ok()?)?;
-        Some((*slot, offset % VIRTIO_MMIO_STRIDE))
+        Self::from_offset(gpa.checked_sub(VIRTIO_MMIO_BASE)?)
     }
 }
 

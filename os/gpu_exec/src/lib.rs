@@ -70,9 +70,22 @@ pub struct GpuCaps {
     pub max_invocations: u32,
     pub max_shared_bytes: u32,
     pub buffer_alignment: u64,
+    /// Additional base alignment for images, including sampled and render targets.
+    pub image_alignment: u64,
     pub max_push_bytes: u32,
     /// Largest packed constant bank that a draw can bind.
     pub max_draw_bytes: u32,
+}
+
+impl GpuCaps {
+    /// A generic allocation can back buffers and four-byte image texels.
+    pub fn allocation_alignment(&self) -> u64 { self.buffer_alignment.max(self.image_alignment).max(4) }
+
+    /// The same pitch is used to size a guest image and execute copies.
+    pub fn image_pitch(&self, width: u32) -> Option<u32> {
+        let row = width.checked_mul(4)?;
+        u64::from(row).checked_next_multiple_of(self.allocation_alignment().max(256))?.try_into().ok()
+    }
 }
 
 impl Default for GpuCaps {
@@ -84,6 +97,7 @@ impl Default for GpuCaps {
             max_invocations: 1024,
             max_shared_bytes: 32768,
             buffer_alignment: 16,
+            image_alignment: 16,
             max_push_bytes: 128,
             max_draw_bytes: 64 * 1024,
         }

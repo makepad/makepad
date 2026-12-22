@@ -351,25 +351,27 @@ mod aml {
     }
 
     pub enum Window {
-        Memory = 0,
-        Ports = 1,
-        Buses = 2,
+        Memory,
+        Prefetchable,
+        Ports,
+        Buses,
     }
 
     /// Addresses `first..=last` that a bridge passes on, as they are.
     pub fn window(kind: Window, first: u64, last: u64) -> Vec<u8> {
         const FIXED: u8 = 1 << 2 | 1 << 3;
-        let flags = match kind {
-            Window::Memory => 1, // writable, not cacheable
-            Window::Ports => 3,
-            Window::Buses => 0,
+        let (resource, flags) = match kind {
+            Window::Memory => (0, 1), // writable, not cacheable
+            Window::Prefetchable => (0, 1 | (3 << 1)),
+            Window::Ports => (1, 3),
+            Window::Buses => (2, 0),
         };
-        let (tag, width) = match (&kind, last) {
-            (Window::Memory, 0x1_0000_0000..) => (0x8A, 8),
-            (Window::Memory, _) => (0x87, 4),
+        let (tag, width) = match (resource, last) {
+            (0, 0x1_0000_0000..) => (0x8A, 8),
+            (0, _) => (0x87, 4),
             _ => (0x88, 2),
         };
-        let mut out = vec![tag, 3 + 5 * width as u8, 0, kind as u8, FIXED, flags];
+        let mut out = vec![tag, 3 + 5 * width as u8, 0, resource, FIXED, flags];
         for field in [0, first, last, 0, last - first + 1] {
             out.extend(&field.to_le_bytes()[..width]);
         }
@@ -422,7 +424,7 @@ impl Machine {
             image.resize(image.len().next_multiple_of(ALIGN), 0);
             at
         };
-        let dsdt = place(self.dsdt());
+        let dsdt = place(self.dsdt(None));
         let mut tables = match &self.platform {
             Platform::X86 { vcpus, rtc } => {
                 let facs = place(facs());
@@ -442,7 +444,7 @@ impl Machine {
         image
     }
 
-    fn dsdt(&self) -> Vec<u8> {
+    pub(crate) fn dsdt(&self, prefetchable: Option<Range<u64>>) -> Vec<u8> {
         use aml::*;
         const ECAM_SIZE: u64 = 256 << 20;
         let resources_of = |list: &[Vec<u8>]| name(b"_CRS", resources(list));
@@ -461,6 +463,9 @@ impl Machine {
             windows.extend([ports(0xCF8, 8), window(Window::Ports, 0, 0xCF7), window(Window::Ports, 0xD00, 0xFFFF)]);
         }
         windows.extend(self.pci_memory.iter().filter(|w| !w.is_empty()).map(|w| window(Window::Memory, w.start, w.end - 1)));
+        if let Some(w) = prefetchable {
+            windows.push(window(Window::Prefetchable, w.start, w.end - 1));
+        }
         objects.push(device(b"PCI0", &[
             name(b"_HID", eisa(b"PNP0A08")), name(b"_CID", eisa(b"PNP0A03")), name(b"_UID", integer(0)),
             name(b"_SEG", integer(0)), name(b"_BBN", integer(0)), name(b"_CCA", integer(1)),

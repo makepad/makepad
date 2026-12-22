@@ -42,6 +42,7 @@ pub mod mmap_plan;
 mod pins;
 #[cfg(test)]
 mod pool_tests;
+pub mod read_gate;
 mod snapshot;
 pub mod stage_table;
 #[cfg(any(test, feature = "alloc"))]
@@ -110,12 +111,17 @@ pub const STORE_EXTENT_ID_STD_BUNDLE: u64 = 0x4D4B_5053_5444_3031;
 pub const EXTENT_KIND_GIT_PACK: u8 = 6;
 /// A VM disk image extent (`/vm/*.img`) backed by `virtio-blk`.
 pub const EXTENT_KIND_VM_DISK: u8 = 7;
+/// The read-only Linux root filesystem and the base for private build disks.
+pub const VM_ROOTFS_EXTENT_ID: u64 = u64::from_be_bytes(*b"MKPVMRT1");
+pub const VM_TARGET_EXTENT_ID: u64 = u64::from_be_bytes(*b"MKPVMTG1");
 /// Fixed extent id (`"MKPGIT01"`) for the read-only base sparse git pack shipped in `store.img`.
 pub const STORE_EXTENT_ID_GIT_PACK: u64 = 0x4D4B_5047_4954_3031;
 /// Fixed extent id (`"MKPGIT02"`) for the optional second read-only sparse git pack, the
 /// commercial repository's (`apps/commercial`), in the same `GitPackExtentHeader` format and
 /// mounted at `/src/apps/commercial` beside the base pack.
 pub const STORE_EXTENT_ID_GIT_PACK_COMMERCIAL: u64 = u64::from_be_bytes(*b"MKPGIT02");
+/// Optional packed apps repository, mounted at /src/apps/apps.
+pub const STORE_EXTENT_ID_GIT_PACK_APPS: u64 = u64::from_be_bytes(*b"MKPGIT03");
 /// Base id range (`"MKPG"` + u32 seq >= 1) for fetched overlay packs persisted on NVMe/SD.
 pub const STORE_EXTENT_ID_GIT_DELTA_BASE: u64 = 0x4D4B_5047_0000_0000;
 /// The crash extent (`crash_slot`): two 128 KiB slots a fatal path writes in place, by block
@@ -427,6 +433,8 @@ enum TableKind { Kv, Extent }
 const KV_TABLE: Table = Table { kind: TableKind::Kv, rec_len: KV_LEN, per_block: (B - TABLE_HDR_LEN) / KV_LEN, is_free: |rec| rd16(rec, 8) == 0 || rd16(rec, 10) & KV_FLAG_TOMBSTONE != 0 };
 const EXTENT_TABLE: Table = Table { kind: TableKind::Extent, rec_len: EXTENT_LEN, per_block: (B - TABLE_HDR_LEN) / EXTENT_LEN, is_free: |rec| rd64(rec, 16) == 0 };
 const _: () = assert!(KV_TABLE.per_block == 18 && EXTENT_TABLE.per_block == 102);
+/// Key records per directory block: what a transaction that copies the directory needs.
+pub const STORE_KV_PER_BLOCK: usize = KV_TABLE.per_block;
 
 /// Where a record was found: the `depth`th block of its chain.
 #[derive(Clone, Copy)]
@@ -1452,6 +1460,50 @@ impl<'a, D: BlockDevice> Store<'a, D> {
             s.kv_root = s.table_rewrite(&KV_TABLE, root, hit, &old.tombstone().encode())?;
             s.kv_count -= 1;
             if affects_sources(key) { s.pending_non_cache = true; }
+            Ok(())
+        })
+    }
+
+    /// Puts the value of each `from` key under its `to` key and removes the `from` keys, in the
+    /// open transaction, as if all moved at once. A moved value keeps its blocks: none is copied,
+    /// and only a value a `to` key held before is freed. The `from` keys leave the directory head
+    /// first, so a block all of whose keys move is unlinked rather than copied once per key;
+    /// then each `to` key is linked. `on_key` runs after each key leaves and after each lands,
+    /// so a kernel caller can kick a hardware watchdog. `NotFound` if a `from` key is missing or
+    /// named twice; any error rolls the whole transaction back.
+    #[cfg(any(test, feature = "alloc"))]
+    pub fn stage_move_kvs(&mut self, moves: &[(&[u8], &[u8])], mut on_key: impl FnMut()) -> Result<(), HalError> {
+        for &(from, to) in moves {
+            check_key(from)?;
+            check_key(to)?;
+        }
+        self.staged(|s| {
+            let mut order = alloc::vec::Vec::new();
+            order.try_reserve_exact(moves.len()).map_err(|_| HalError::OutOfMemory)?;
+            for (i, &(from, _)) in moves.iter().enumerate() {
+                let (hit, _) = s.find_kv(from)?.ok_or(HalError::NotFound)?;
+                order.push((hit.depth, hit.slot, i));
+            }
+            // Chain order stays chain order as blocks are copied and unlinked.
+            order.sort_unstable();
+            let mut taken = alloc::vec::Vec::new();
+            taken.try_reserve_exact(moves.len()).map_err(|_| HalError::OutOfMemory)?;
+            for &(.., i) in &order {
+                let from = moves[i].0;
+                let (hit, rec) = s.find_kv(from)?.ok_or(HalError::NotFound)?;
+                let root = s.kv_root;
+                s.kv_root = s.table_rewrite(&KV_TABLE, root, hit, &rec.tombstone().encode())?;
+                s.kv_count -= 1;
+                if affects_sources(from) { s.pending_non_cache = true; }
+                taken.push((i, rec));
+                on_key();
+            }
+            // Every move took exactly one value.
+            taken.sort_unstable_by_key(|&(i, _)| i);
+            for (&(_, to), (_, rec)) in moves.iter().zip(&taken) {
+                s.link_kv(to, rec.byte_len as usize, rec.start_block, u64::from(rec.block_count), rec.payload_crc32)?;
+                on_key();
+            }
             Ok(())
         })
     }

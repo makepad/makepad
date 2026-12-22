@@ -29,6 +29,23 @@ fn barrier(exec: &mut Exec) -> Handle {
 }
 
 #[test]
+fn viewport_accepts_inverted_y_and_rejects_nonfinite_edges() {
+    let mut e = executor(64);
+    let cmd = recording(&mut e);
+    e.set_viewport(cmd, [2., 12., 8., -10., 0., 1.]).unwrap();
+    for viewport in [
+        [0., 0., 2., -0., 0., 1.],
+        [0., 0., -2., 4., 0., 1.],
+        [f32::MAX, 0., f32::MAX, 2., 0., 1.],
+        [0., f32::MIN, 2., f32::MIN, 0., 1.],
+        [0., f32::NAN, 2., -1., 0., 1.],
+        [0., 2., 2., -1., 0., 1.5],
+    ] {
+        assert_eq!(e.set_viewport(cmd, viewport), Err(OutOfBounds));
+    }
+}
+
+#[test]
 fn hostile_and_recycled_handles_cannot_reach_new_objects() {
     let mut e = executor(64);
     let mem = e.allocate_memory(64, 16, Placement::HostVisible).unwrap();
@@ -577,21 +594,56 @@ fn draw_and_draw_indexed_snapshot_streams_state_and_packed_bank_zero() {
     let SoftCmd::Draw { params, .. } = &e.context().commands()[5] else { panic!("missing draw") };
     let word = 0x11223344u32.to_le_bytes();
     assert_eq!(*params, [&word[..], &[0x77; 8], &word, &[0; 20]].concat());
+
+    // Sharing a layout does not share the binding point. Neither a compute
+    // descriptor nor its push bytes may be picked up by a graphics draw.
+    let mut b = SpvBuilder::new();
+    let f = b.type_f32();
+    block_variable(&mut b, SC_UNIFORM, &[(f, 0)], 0);
+    begin_compute(&mut b, [1; 3]);
+    let shader = e.create_shader_module(&finish_shader(b)).unwrap();
+    let compute = e.create_compute_pipeline(layout, shader, "main").unwrap();
+    e.write_descriptor(set, 0, uniform, 16, 16).unwrap();
+    e.begin(cmd).unwrap();
+    e.bind_pipeline(cmd, compute).unwrap();
+    e.bind_descriptor_sets(cmd, 0, &[set], &[16]).unwrap();
+    e.push_constants(cmd, 0, &[0xff; 32]).unwrap();
+    e.bind_graphics_pipeline(cmd, pipeline).unwrap();
+    e.begin_render_pass(cmd, image, None, clear).unwrap();
+    e.bind_vertex_buffers(cmd, 0, &[(geometry, 0, 16), (instance, 0, 16)]).unwrap();
+    assert_eq!(e.draw(cmd, 3, 1, 0, 0), Err(InvalidHandle));
+    e.bind_descriptor_sets(cmd, 0, &[set], &[16]).unwrap();
+    e.draw(cmd, 3, 1, 0, 0).unwrap();
+    e.end_render_pass(cmd).unwrap();
+    e.bind_pipeline(cmd, compute).unwrap();
+    assert_eq!(e.dispatch(cmd, [1; 3]), Err(InvalidHandle));
+    e.end(cmd).unwrap();
+    assert_eq!(e.submit(&[cmd], None), Ok(SubmitOutcome::Submitted(3)));
+    let SoftCmd::Draw { params, .. } = &e.context().commands()[8] else { panic!("missing draw") };
+    assert_eq!(*params, [&[0xab; 16][..], &[0; 20]].concat());
 }
 
-// Both stages start at sampler slot zero, with the same sparse binding
-// number in different sets. Only the fragment stage needs dimensions.
-fn texture_shader(stage: u32) -> Vec<u32> {
+// Both stages start at sampler slot zero. Each split image is sampled
+// through the other stage's set. Only the fragment stage needs dimensions.
+fn texture_shader(stage: u32, split: bool) -> Vec<u32> {
     let mut b = SpvBuilder::new();
     let f = b.type_f32();
     let v2 = b.type_vector(f, 2);
     let v4 = b.type_vector(f, 4);
     let image = b.type_image(f, DIM_2D, false, false);
     let combined = b.type_sampled_image(image);
-    let ptr = b.type_pointer(SC_UNIFORM_CONSTANT, combined);
+    let ptr = b.type_pointer(SC_UNIFORM_CONSTANT, if split { image } else { combined });
     let tex = b.global_variable(ptr, SC_UNIFORM_CONSTANT, 0);
     b.decorate(tex, DECO_DESCRIPTOR_SET, &[u32::from(stage == EXEC_MODEL_FRAGMENT)]);
     b.decorate(tex, DECO_BINDING, &[7]);
+    let separate = split.then(|| {
+        let ty = b.type_sampler();
+        let ptr = b.type_pointer(SC_UNIFORM_CONSTANT, ty);
+        let sampler = b.global_variable(ptr, SC_UNIFORM_CONSTANT, 0);
+        b.decorate(sampler, DECO_DESCRIPTOR_SET, &[u32::from(stage == EXEC_MODEL_VERTEX)]);
+        b.decorate(sampler, DECO_BINDING, &[5]);
+        (ty, sampler)
+    });
     let out_ptr = b.type_pointer(SC_OUTPUT, v4);
     let out = b.global_variable(out_ptr, SC_OUTPUT, 0);
     if stage == EXEC_MODEL_VERTEX {
@@ -603,7 +655,14 @@ fn texture_shader(stage: u32) -> Vec<u32> {
     begin_stage(&mut b, stage, &[out]);
     let handle = b.id();
     let result = b.id();
-    spv_inst(&mut b.functions, OP_LOAD, &[combined, handle, tex]);
+    if let Some((ty, sampler)) = separate {
+        let (view, state) = (b.id(), b.id());
+        spv_inst(&mut b.functions, OP_LOAD, &[image, view, tex]);
+        spv_inst(&mut b.functions, OP_LOAD, &[ty, state, sampler]);
+        spv_inst(&mut b.functions, OP_SAMPLED_IMAGE, &[combined, handle, view, state]);
+    } else {
+        spv_inst(&mut b.functions, OP_LOAD, &[combined, handle, tex]);
+    }
     if stage == EXEC_MODEL_VERTEX {
         let zero = b.const_f32(0.);
         let uv = b.const_composite(v2, &[zero, zero]);
@@ -624,15 +683,26 @@ fn texture_shader(stage: u32) -> Vec<u32> {
 
 #[test]
 fn sampled_draw_snapshots_stage_bindings_and_packs_texture_dimensions() {
+    sampled_draw(false);
+}
+
+#[test]
+fn split_draw_uses_the_linked_sampler_in_the_other_set_and_checks_both_lifetimes() {
+    sampled_draw(true);
+}
+
+fn sampled_draw(split: bool) {
     let mut e = executor(256);
-    let binding = DescriptorBinding { binding: 7, ty: DescriptorType::CombinedImageSampler };
-    let textures = e.create_descriptor_set_layout(&[binding]).unwrap();
-    let buffers = e.create_descriptor_set_layout(&[DescriptorBinding {
-        ty: DescriptorType::UniformBuffer, ..binding
-    }]).unwrap();
+    let mut bindings = vec![DescriptorBinding { binding: 7,
+        ty: if split { DescriptorType::SampledImage } else { DescriptorType::CombinedImageSampler },
+    }];
+    if split { bindings.push(DescriptorBinding { binding: 5, ty: DescriptorType::Sampler }); }
+    let textures = e.create_descriptor_set_layout(&bindings).unwrap();
+    for binding in &mut bindings { binding.ty = DescriptorType::UniformBuffer; }
+    let buffers = e.create_descriptor_set_layout(&bindings).unwrap();
     let desc = GraphicsPipelineDesc {
-        vertex_module: e.create_shader_module(&texture_shader(EXEC_MODEL_VERTEX)).unwrap(),
-        fragment_module: e.create_shader_module(&texture_shader(EXEC_MODEL_FRAGMENT)).unwrap(),
+        vertex_module: e.create_shader_module(&texture_shader(EXEC_MODEL_VERTEX, split)).unwrap(),
+        fragment_module: e.create_shader_module(&texture_shader(EXEC_MODEL_FRAGMENT, split)).unwrap(),
         vertex_entry: "main".into(), fragment_entry: "main".into(),
         layout: e.create_pipeline_layout(&[textures, textures], None).unwrap(),
         vertex_layout: DrawVertexLayout::default(), cull: Cull::None, front_ccw: true,
@@ -661,8 +731,23 @@ fn sampled_draw_snapshots_stage_bindings_and_packs_texture_dimensions() {
     let sb = e.create_sampler(other).unwrap();
     let vs = e.allocate_descriptor_set(textures).unwrap();
     let fs = e.allocate_descriptor_set(textures).unwrap();
-    let write = |image, sampler| DescriptorWrite::Image { binding: 7, image, sampler };
-    e.update_descriptor(vs, write(a, sa)).unwrap();
+    let write = |e: &mut Exec, set, image, sampler| {
+        if split {
+            e.update_descriptor(set, DescriptorWrite::SampledImage { binding: 7, image }).unwrap();
+            let other = if set == vs { fs } else { vs };
+            e.update_descriptor(other, DescriptorWrite::Sampler { binding: 5, sampler }).unwrap();
+        } else {
+            e.update_descriptor(set, DescriptorWrite::Image { binding: 7, image, sampler }).unwrap();
+        }
+    };
+    if split {
+        assert_eq!(e.update_descriptor(vs, DescriptorWrite::Sampler { binding: 7, sampler: sa }), Err(Unsupported));
+        assert_eq!(e.update_descriptor(vs, DescriptorWrite::SampledImage { binding: 5, image: a }), Err(Unsupported));
+        assert_eq!(e.update_descriptor(vs, DescriptorWrite::Image { binding: 7, image: a, sampler: sa }), Err(Unsupported));
+        assert_eq!(e.update_descriptor(vs, DescriptorWrite::Sampler { binding: 5, sampler: a }), Err(InvalidHandle));
+        assert_eq!(e.update_descriptor(vs, DescriptorWrite::SampledImage { binding: 7, image: sa }), Err(InvalidHandle));
+    }
+    write(&mut e, vs, a, sa);
     let cmd = recording(&mut e);
     let bind = |e: &mut Exec| {
         e.bind_pipeline(cmd, pipeline).unwrap();
@@ -673,13 +758,13 @@ fn sampled_draw_snapshots_stage_bindings_and_packs_texture_dimensions() {
     assert_eq!(e.draw(cmd, 3, 1, 0, 0), Err(InvalidHandle));
     let alias = e.create_image(info).unwrap();
     e.bind_image_memory(alias, memory, 0).unwrap();
-    e.update_descriptor(fs, write(alias, sb)).unwrap();
+    write(&mut e, fs, alias, sb);
     assert_eq!(e.draw(cmd, 3, 1, 0, 0), Err(OutOfBounds));
-    e.update_descriptor(fs, write(b, sb)).unwrap();
+    write(&mut e, fs, b, sb);
     e.draw(cmd, 3, 1, 0, 0).unwrap();
     e.end_render_pass(cmd).unwrap();
     e.end(cmd).unwrap();
-    e.update_descriptor(fs, write(a, sa)).unwrap();
+    write(&mut e, fs, a, sa);
     assert_eq!(e.submit(&[cmd], None), Ok(SubmitOutcome::Submitted(1)));
     let SoftCmd::Draw { textures, params, .. } = &e.context().commands()[1] else { panic!("missing draw") };
     let first = TextureBind {

@@ -1,7 +1,7 @@
 //! AIC3 wakeups for device engines that complete asynchronously: the resident
-//! encoder (`SCALER0`, `AVE`), the GPU firmware mailbox (`gfx-asc`) and the
-//! display coprocessor mailbox (`DCP`). Each engine owns disjoint lines and one
-//! futex word. Acknowledging a line masks it until its engine arms it again, so
+//! encoder (`SCALER0`, `AVE`), the GPU firmware mailbox (`gfx-asc`), the
+//! display coprocessor mailbox (`DCP`) and the SSD's completion queue (`ANS`).
+//! Each engine owns disjoint lines and one futex word. Acknowledging a line masks it until its engine arms it again, so
 //! a level-sensitive source cannot storm while its owner drains the device.
 //! Only the device status or reply can finish a job.
 use super::{AppleAic, AicLayout, Regs};
@@ -12,9 +12,10 @@ struct Controller { base: Regs, event: Regs, layout: AicLayout }
 struct Line { id: u32, hits: AtomicU32 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Engine { Scaler, Ave, Gfx, Dcp }
+pub enum Engine { Scaler, Ave, Gfx, Dcp, Ans }
 
-const ENGINES: usize = 4;
+const ALL: [Engine; 5] = [Engine::Scaler, Engine::Ave, Engine::Gfx, Engine::Dcp, Engine::Ans];
+const ENGINES: usize = ALL.len();
 
 impl Engine {
     const fn index(self) -> usize { self as usize }
@@ -96,7 +97,7 @@ pub fn ack() -> bool {
     if !ready() { return false; }
     let Ok(event) = ctl.event.read(0) else { return false };
     let Some(id) = ctl.layout.decode_event(event) else { return true };
-    for engine in [Engine::Scaler, Engine::Ave, Engine::Gfx, Engine::Dcp] {
+    for engine in ALL {
         let Some(line) = lines(engine.index()).iter().find(|line| line.id == id) else { continue };
         line.hits.fetch_add(1, Ordering::Relaxed);
         word(engine).fetch_add(1, Ordering::Release);
@@ -116,7 +117,7 @@ pub fn take_wake() -> Option<usize> {
     if pending == 0 { return None; }
     let bit = pending & pending.wrapping_neg();
     PENDING.fetch_and(!bit, Ordering::AcqRel);
-    let engine = [Engine::Scaler, Engine::Ave, Engine::Gfx, Engine::Dcp][bit.trailing_zeros() as usize];
+    let engine = ALL[bit.trailing_zeros() as usize];
     Some(word(engine).as_ptr() as usize)
 }
 

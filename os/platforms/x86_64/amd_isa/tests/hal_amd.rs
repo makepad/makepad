@@ -3,12 +3,14 @@
 //! shaders, `CmdWriter` `FramePacket`s, double-buffered DCN scanout flips, and pointer input.
 //!
 //! Run with:
-//! `RUSTFLAGS="--cfg makepad_os" cargo test --manifest-path os/platforms/x86_64/amd_isa/Cargo.toml --test hal_amd`
+//! `RUSTFLAGS="--cfg makepad_os -D warnings" cargo test --manifest-path os/platforms/x86_64/amd_isa/Cargo.toml --test hal_amd`
 #![cfg(makepad_os)]
 
 #[allow(dead_code)]
 #[path = "../../../../jit_host/src/hal_amd.rs"]
 mod hal_amd;
+#[path = "../../../../jit_host/src/hal_pci_window.rs"]
+mod hal_pci_window;
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -341,6 +343,44 @@ fn amd_backend_submits_draw_quad_flips_dcn_and_delivers_frame_done_and_pixels() 
     }
     hal.submit(&cw.buf());
 
+    // Both domains use the desktop's window id. Each clear must stay on the
+    // owning adapter's private texture, including the padded end of each row.
+    let hidden = makepad_hal::session::HiddenSession::new(&hal);
+    let parent = hidden.id();
+    let mut children = Vec::new();
+    for (req, color) in [(1, [1., 0., 0., 1.]), (2, [0., 0., 1., 1.])] {
+        let launch = hal.with_world(|world| world.start_domain(parent, req, "app".into(), String::new()));
+        let info = hal.open(&OpenReq { backend: backend_id::AMD, parent, app_key: launch.app_key, ..Default::default() });
+        assert_eq!(info.session, launch.domain);
+        assert_eq!(info.flags & (info_flags::EMBEDDED | info_flags::DIRECT_DISPLAY), info_flags::EMBEDDED);
+        children.push(info.session);
+        let mut create = CmdWriter::new(info.session);
+        create.window_create(win, window_kind::NORMAL, Id::NONE, [0., 0., 17., 5.], false);
+        hal.submit(&create.buf());
+        assert!(hal.window_pixels(info.session, Some(win)).is_none());
+        let mut draw = CmdWriter::new(info.session);
+        draw.frame_begin(1, FrameMeta::default());
+        draw.pass(Pass { kind: pass_kind::DRAW, color: [Id::NONE; 4], depth: Id::NONE,
+            load: [pass_load::CLEAR; 5], clear: [color; 4], ..Default::default() });
+        draw.frame_end(win, target::WINDOW);
+        hal.submit(&draw.buf());
+    }
+    for (child, rgba) in children.iter().copied().zip([[255, 0, 0, 255], [0, 0, 255, 255]]) {
+        let px = hal.window_pixels(child, Some(win)).unwrap();
+        assert_eq!((px.w, px.h, px.rgba.len()), (17, 5, 17 * 5 * 4));
+        assert!(px.rgba.chunks_exact(4).all(|p| p == rgba));
+        assert!(hal.window_pixels(child, Some(Id::new(win.index, win.gen + 1))).is_none());
+        hal.with_world(|world| {
+            let s = world.session(child).unwrap();
+            let front = s.windows.get(child, win).unwrap().val.embedded.unwrap().front;
+            let texture = s.textures.get(child, front).unwrap();
+            let entry = s.ledger.get(makepad_hal::ledger::Kind::Texture, front.index).unwrap();
+            assert_eq!(texture.val.bytes, PAGE_SIZE as u64);
+            assert_eq!((entry.gen, entry.bytes), (front.gen, texture.val.bytes));
+        });
+    }
+    assert_eq!(hw_probe.executed_clears().len(), 4);
+
     // Push pointer move + button press through InputPoller.
     {
         let mut q = input_q.lock().unwrap();
@@ -351,6 +391,9 @@ fn amd_backend_submits_draw_quad_flips_dcn_and_delivers_frame_done_and_pixels() 
         q.push_back(VirtioInputEvent::new(EV_KEY, 0x110, 0));
     }
 
+    let mut child_events = EventStore::new(children[0], 32, 4096);
+    hal.pump(0, &mut child_events.buf());
+    assert_eq!(input_q.lock().unwrap().len(), 5);
     let mut store = EventStore::new(sid, 64, 4096);
     let mut saw_pipe_ready = false;
     let mut frame_dones = 0u32;
@@ -399,6 +442,10 @@ fn amd_backend_submits_draw_quad_flips_dcn_and_delivers_frame_done_and_pixels() 
         "unexpected pixel RGBA=({r},{g},{b},{a})"
     );
 
+    drop(hidden);
+    for child in children {
+        assert!(hal.window_pixels(child, Some(win)).is_none());
+    }
     // The session owns one texture, three buffers, and two executable shader allocations.
     let mut resources = hw_probe.live_allocations();
     resources.retain(|buf| !baseline.contains(buf));
@@ -432,17 +479,22 @@ fn amd_backend_setup_oom_retires_owned_scanout() {
     let bytes = 1024 * 1024;
     let (hw, db, alloc, id) = MockAmdHw::new(AmdGpuFamily::Gfx11Rdna3, bytes, 0, 0);
     let clock = TestSend(FakeClock::default());
-    let mut dev = AmdDevice::init(TestSend(hw.clone()), TestSend(db), &clock, TestSend(alloc), id).unwrap();
+    // from_device takes ownership of the device, including its rings and page tables.
     let baseline = hw.live_allocations();
+    assert!(baseline.is_empty());
+    let mut dev = AmdDevice::init(TestSend(hw.clone()), TestSend(db), &clock, TestSend(alloc), id).unwrap();
     // Leave room for the dummy texture only.
-    let used: usize = baseline.iter().map(|b| b.len).sum();
+    let used: usize = hw.live_allocations().iter().map(|b| b.len).sum();
+    assert!(used > 0);
     let buf = dev.alloc.alloc_gpu(bytes - used - PAGE_SIZE, PAGE_SIZE).unwrap();
     dev.map_identity_and_flush(&clock, buf.pa, buf.len, VmFlags::DMA_RW).unwrap();
+    assert_eq!(hw.probe_vm_access(0, buf.pa, VmAccessKind::Read), Some(buf.pa));
     let fb = FbTarget {
         buf, width: 64, height: 64, stride_bytes: 256,
         format: ColorTargetFormat::Bgra8888Linear, owned: true,
     };
-    assert!(AmdBackend::from_device(dev, clock, hal_amd::NoInput, fb).is_err());
+    let result = AmdBackend::from_device(dev, clock, hal_amd::NoInput, fb);
+    assert_eq!(result.err().as_deref(), Some("AMD dummy texture or uniform arena OOM"));
     assert_eq!(hw.live_allocations(), baseline);
     assert_eq!(hw.probe_vm_access(0, buf.pa, VmAccessKind::Read), None);
 }

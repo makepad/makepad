@@ -25,7 +25,7 @@
 mod cfg_mailbox;
 
 use crate::hal_mali::{PalClock, PalMmio, HDMI_LINK};
-use cfg_mailbox::{AcqConfig, Attach, AttachState, PendingAcqConfig, EINVAL, EIO, ENODEV};
+use cfg_mailbox::{AcqConfig, Attach, AttachState, PendingAcqConfig, EINVAL, EIO, ENODEV, EPERM};
 use dho900_fpga::acq_tpu_wpu::{
     self as acq, CaptureConfig, CaptureError, FrameError, FrameSource, Levels, Timebase, Trigger,
     HEADER_WORDS,
@@ -200,6 +200,7 @@ pub const DHO900_REBOOT_STOCK_MAGIC: u64 = 0x5249_474F_4C5F_5354;
 
 #[no_mangle]
 pub extern "C" fn __mkp_dho900_reboot_to_stock(confirm_magic: u64) -> i32 {
+    if leased() { return -EPERM; }
     if confirm_magic != DHO900_REBOOT_STOCK_MAGIC { return -EINVAL; }
     // SAFETY: init publishes a static kernel PAL with Release ordering.
     let Some(pal) = (unsafe { ACQ_PAL.load(Ordering::Acquire).as_ref() }) else { return -ENODEV };
@@ -219,11 +220,13 @@ pub extern "C" fn __mkp_dho900_boot_flags() -> u32 {
 
 /// Asks the kernel for a safe-mode recovery restart: `REBOOT_RETRY_NORMAL`,
 /// `REBOOT_RESET_LOCAL` or `REBOOT_ROLLBACK_KERNEL`. Restarts and does not return when it
-/// worked; otherwise a negative errno with nothing changed (`-EPERM` outside safe mode,
-/// `-ENOENT` with no update to roll back, `-EBADMSG` when the old kernel no longer verifies).
+/// worked; otherwise a negative errno with nothing changed (`-EPERM` outside safe mode or from
+/// a lease's domain, `-ENOENT` with no update to roll back, `-EBADMSG` when the old kernel no
+/// longer verifies).
 #[no_mangle]
 pub extern "C" fn __mkp_dho900_recover(mode: u32, confirm_magic: u64) -> i32 {
     use makepad_os_core::abi::{reboot_mode_check, REBOOT_RESET_LOCAL, REBOOT_RETRY_NORMAL, REBOOT_ROLLBACK_KERNEL};
+    if leased() { return -EPERM; }
     if confirm_magic != DHO900_RECOVER_MAGIC || !matches!(mode, REBOOT_RETRY_NORMAL | REBOOT_RESET_LOCAL | REBOOT_ROLLBACK_KERNEL) {
         return -EINVAL;
     }
@@ -232,6 +235,16 @@ pub extern "C" fn __mkp_dho900_recover(mode: u32, confirm_magic: u64) -> i32 {
     if pal.version < 11 { return -38; }
     if let Err(e) = reboot_mode_check(mode, pal.boot_flags) { return e; }
     (pal.reboot_mode)(mode)
+}
+
+/// A devhub lease's domain (a thread bound to its lease's environment, and every thread it
+/// starts) never drives the scope: the resident app owns the FPGA, the XDMA engine, the front
+/// panel and its restarts. A lease's instance views the resident app's stream instead.
+fn leased() -> bool {
+    #[cfg(not(test))]
+    { shim::set_domain_fs_cap::bound() }
+    #[cfg(test)]
+    { false }
 }
 
 /// Registers the host symbols, initializes the front panel and starts the FPGA attach on a
@@ -436,6 +449,7 @@ pub extern "C" fn __mkp_dho900_configure(
     trig_level_v: f64,
     auto_trig: u8,
 ) -> i32 {
+    if leased() { return -EPERM; }
     let mask = if ch_mask & 0x0f == 0 { 0x01 } else { ch_mask & 0x0f };
     let ratio = acq::ratio_for_mask(mask);
     let depth = points.clamp(64, 1_000_000);
@@ -525,6 +539,9 @@ pub extern "C" fn __mkp_dho900_capture(
     out_counts: *mut u32,
     out_forced: *mut u8,
 ) -> i64 {
+    if leased() {
+        return -i64::from(EPERM);
+    }
     if out_samples.is_null() || out_counts.is_null() || cap_per_ch == 0 {
         return -i64::from(EINVAL);
     }
@@ -605,6 +622,9 @@ pub extern "C" fn __mkp_dho900_capture(
 /// Non-blocking read of raw bytes from Front-Panel MCU UART0. Returns bytes read (`>= 0`) or `< 0`.
 #[no_mangle]
 pub extern "C" fn __mkp_dho900_panel_read(out: *mut u8, cap: usize) -> isize {
+    if leased() {
+        return -(EPERM as isize);
+    }
     if out.is_null() {
         return -(EINVAL as isize);
     }
@@ -623,6 +643,9 @@ pub extern "C" fn __mkp_dho900_panel_read(out: *mut u8, cap: usize) -> isize {
 /// Write raw bytes (LEDs / power-cancel / UI-loaded) to Front-Panel MCU UART0.
 #[no_mangle]
 pub extern "C" fn __mkp_dho900_panel_write(data: *const u8, len: usize) -> isize {
+    if leased() {
+        return -(EPERM as isize);
+    }
     if data.is_null() && len > 0 {
         return -(EINVAL as isize);
     }

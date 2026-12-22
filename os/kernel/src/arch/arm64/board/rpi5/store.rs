@@ -109,6 +109,7 @@ fn install(mut store: Mount) {
 }
 
 pub(super) fn mount(sd: SdStore) -> Result<(), HalError> {
+    let writable = sd.is_writable();
     let mut device = StoreDev::Sd(CachedBlockDevice::new(sd, 32 << 20, true));
     let blocks = StoreSuperblock::read(&mut device, &mut [0; STORE_BLOCK_SIZE])?.total_blocks;
     let workspace = pal_arm64::staging(workspace_len(blocks))?;
@@ -116,7 +117,16 @@ pub(super) fn mount(sd: SdStore) -> Result<(), HalError> {
     // SAFETY: the Store owns the workspace for the rest of the boot. If the
     // mount fails it retains no borrow, so an initrd boot can reclaim it.
     match Store::mount(device, unsafe { &mut *raw }) {
-        Ok(store) => install(store),
+        Ok(mut store) => {
+            // Still private: no store lock, mmap pins or JIT readers yet. The OTA service's
+            // staged update commits here, with the watchdog kicked across it.
+            if writable {
+                store.enable_index();
+                makepad_os_core::store_update::apply_pending(&mut store, timer::monotonic_ns,
+                    super::board::rpi5::boot_progress, |line| kprintln!("{}", line));
+            }
+            install(store)
+        }
         Err(e) => {
             // SAFETY: mount failed and the allocation has no owner.
             unsafe { drop(alloc::boxed::Box::from_raw(raw)); }

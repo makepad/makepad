@@ -22,7 +22,7 @@ use dho900_fpga::{
 };
 use dho900_input::{
     frontpanel::{FrontPanel, Key, Knob, Leds, PanelEvent, RunLed, BAUD, to_virtio as panel_to_virtio},
-    ft5422::{reg as ft_reg, Ft5422, TouchEvent, Transform, I2C_ADDR},
+    ft5422::{reg as ft_reg, Ft5422, TouchEvent, Transform, CHIP_FT5422, I2C_ADDR},
     uart::{Dw8250, UART0_BASE},
     GpioBus as InputGpioBus, I2cBus as InputI2cBus, I2cError, Pin as InputPin, UartBus,
 };
@@ -36,7 +36,7 @@ use makepad_os_core::{
 };
 use makepad_os_rk3399_soc::{
     cru_grf::{configure_pcie_clocks, hiword, Cru, Grf, PinFunc, PllId, CRU_BASE, CRU_CLKGATE_CON0, CRU_CLKSEL_CON0, CRU_SOFTRST_CON0, GRF_BASE},
-    gpio::{dho900 as board_pins, Gpio, Pin as SocPin},
+    gpio::{dho900 as board_pins, Gpio, Pin as SocPin, INTEN, INTMASK, INTTYPE_LEVEL, INT_POLARITY, PORTA_EOI, RAW_INTSTATUS},
     i2c::{I2c, I2cBus as SocI2cBus, CLKDIV as I2C_CLKDIV, I2C2_BASE},
     mmio::MmioSpace,
     pmu::{IDLE_GPU, PD_GPU},
@@ -630,34 +630,23 @@ fn init_touchscreen() {
     let _ = grf.set_iomux(4, 7, PinFunc(0));
     let gpio = Gpio::new(io);
     gpio.set_input(SocPin { bank: 4, index: 6 });
+    latch_touch_irq_edges(&io);
 
     let mut i2c = I2c::new(io, I2C2_BASE);
-    let _ = i2c.init(200_000_000, 100_000);
-    let clkdiv = io.read32(I2C2_BASE + I2C_CLKDIV);
+    let mut scl_hz = i2c.init(200_000_000, TOUCH_SCL_FAST_HZ).unwrap_or(0);
     let mut ft = Ft5422::new(SocI2c2Adapter(i2c), Transform::IDENTITY);
-    // Try direct read first (controller may already be awake from Linux); reset if NACK/zero.
-    let mut probe_direct = || -> Result<(u8, u8, u8), I2cError> {
-        let mut a = [0u8];
-        let mut b = [0u8];
-        let mut c = [0u8];
-        ft.i2c.write_read(I2C_ADDR, &[ft_reg::ID_G_CIPHER], &mut a)?;
-        ft.i2c.write_read(I2C_ADDR, &[ft_reg::ID_G_FIRMID], &mut b)?;
-        ft.i2c.write_read(I2C_ADDR, &[ft_reg::ID_G_FOCALTECH_ID], &mut c)?;
-        Ok((a[0], b[0], c[0]))
-    };
-    let info = match probe_direct() {
-        Ok((chip, fw, vend)) if chip != 0 && chip != 0xff => Ok((chip, fw, vend, false)),
-        _ => {
-            let mut g = SocGpioAdapter;
-            let clk = KernelClock;
-            ft.reset_and_probe(&mut g, &clk).map(|i| (i.chip_id, i.firmware, i.vendor, true))
-        }
-    };
+    let mut info = probe_touch(&mut ft);
+    if !matches!(info, Ok((CHIP_FT5422, ..))) {
+        // Fast mode only on a bus that answers cleanly; anything else gets standard mode.
+        scl_hz = ft.i2c.0.init(200_000_000, TOUCH_SCL_STD_HZ).unwrap_or(0);
+        info = probe_touch(&mut ft);
+    }
+    let clkdiv = io.read32(I2C2_BASE + I2C_CLKDIV);
     match info {
         Ok((chip, fw, vend, did_reset)) => {
             kprintln!(
-                "[touch] FT5422 I2C2@0x38 LIVE: chip={:#x} fw={:#x} vendor={:#x} reset={} clkdiv={:#x} cs62={:#x}",
-                chip, fw, vend, did_reset, clkdiv, cs62
+                "[touch] FT5422 I2C2@0x38 LIVE: chip={:#x} fw={:#x} vendor={:#x} reset={} scl={}Hz clkdiv={:#x} cs62={:#x}",
+                chip, fw, vend, did_reset, scl_hz, clkdiv, cs62
             );
             {
                 let mut st = UI_STATE.lock();
@@ -668,11 +657,63 @@ fn init_touchscreen() {
         }
         Err(e) => {
             kprintln!(
-                "[touch] FT5422 probe failed: {:?} (clkdiv={:#x} cs62={:#x} g10={:#x} g22={:#x} g23={:#x})",
-                e, clkdiv, cs62, g10, g22, g23
+                "[touch] FT5422 probe failed: {:?} (scl={}Hz clkdiv={:#x} cs62={:#x} g10={:#x} g22={:#x} g23={:#x})",
+                e, scl_hz, clkdiv, cs62, g10, g22, g23
             );
         }
     }
+}
+
+/// I2C2 for the touch controller: fast mode keeps a one-finger frame read near 0.35 ms;
+/// standard mode is kept for a bus or controller that does not answer cleanly in it.
+const TOUCH_SCL_FAST_HZ: u64 = 400_000;
+const TOUCH_SCL_STD_HZ: u64 = 100_000;
+
+/// Identifies the touch controller: a direct read first (it may still be awake from the previous
+/// OS), else a reset and probe. Returns chip, firmware, vendor and whether it was reset.
+fn probe_touch(ft: &mut Ft5422<SocI2c2Adapter>) -> Result<(u8, u8, u8, bool), I2cError> {
+    let mut probe_direct = || -> Result<(u8, u8, u8), I2cError> {
+        let mut a = [0u8];
+        let mut b = [0u8];
+        let mut c = [0u8];
+        ft.i2c.write_read(I2C_ADDR, &[ft_reg::ID_G_CIPHER], &mut a)?;
+        ft.i2c.write_read(I2C_ADDR, &[ft_reg::ID_G_FIRMID], &mut b)?;
+        ft.i2c.write_read(I2C_ADDR, &[ft_reg::ID_G_FOCALTECH_ID], &mut c)?;
+        Ok((a[0], b[0], c[0]))
+    };
+    match probe_direct() {
+        Ok((chip, fw, vend)) if chip != 0 && chip != 0xff => Ok((chip, fw, vend, false)),
+        _ => {
+            let mut g = SocGpioAdapter;
+            let clk = KernelClock;
+            ft.reset_and_probe(&mut g, &clk).map(|i| (i.chip_id, i.firmware, i.vendor, true))
+        }
+    }
+}
+
+/// Makes the touch INT line (GPIO4_A6) a falling-edge interrupt that stays masked: every
+/// controller report latches in the bank's raw interrupt status, however short its pulse, without
+/// reaching the interrupt controller. The input poll takes the edges ([`take_touch_irq_edge`]).
+fn latch_touch_irq_edges(io: &PhysMmio) {
+    let pin = board_pins::TOUCH_IRQ;
+    let (base, bit) = (pin.base(), pin.mask());
+    io.modify32(base + INTMASK, 0, bit);
+    io.modify32(base + INTEN, bit, 0);
+    io.modify32(base + INTTYPE_LEVEL, 0, bit);
+    io.modify32(base + INT_POLARITY, bit, 0);
+    io.write32(base + PORTA_EOI, bit);
+    io.modify32(base + INTEN, 0, bit);
+}
+
+/// Whether the touch controller signalled a report since the last call (clears the latch).
+fn take_touch_irq_edge() -> bool {
+    let io = soc_mmio();
+    let pin = board_pins::TOUCH_IRQ;
+    let edge = io.read32(pin.base() + RAW_INTSTATUS) & pin.mask() != 0;
+    if edge {
+        io.write32(pin.base() + PORTA_EOI, pin.mask());
+    }
+    edge
 }
 
 struct KernelGpuAlloc;
@@ -1584,6 +1625,9 @@ impl PollWork {
 }
 
 static INPUT_WORK: PollWork = PollWork::new(4_000_000);
+/// While a contact is down and the controller stays quiet, a frame is still read every this many
+/// input ticks (20 ms), so a lost lift report cannot leave a finger down.
+const TOUCH_LIFT_CHECK_TICKS: u32 = 5;
 static CAPTURE_WORK: PollWork = PollWork::new(55_000_000);
 
 /// Core 0 only dispatches due work. No peripheral access or sleeping lock here.
@@ -1608,6 +1652,7 @@ extern "C" fn capture_worker(_: *mut u8) {
 
 extern "C" fn input_worker(_: *mut u8) {
     let mut touch = TOUCH.lock().take();
+    let mut quiet_ticks = 0;
     loop {
         INPUT_WORK.wait();
         let mut led_dirty = false;
@@ -1622,10 +1667,13 @@ extern "C" fn input_worker(_: *mut u8) {
             }
         }
 
-        // Touch stays active after UART0 and the FPGA pass to userspace.
+        // Touch stays active after UART0 and the FPGA pass to userspace. A frame is read when the
+        // controller reports one: a latched INT edge, or INT still low.
         if let Some(ft) = touch.as_mut() {
-            let touching = UI_STATE.lock().touch_active;
-            if ft.pending(&mut SocGpioAdapter) || touching {
+            let report = take_touch_irq_edge() | ft.pending(&mut SocGpioAdapter);
+            quiet_ticks = if report || ft.tracker.contacts() == 0 { 0 } else { quiet_ticks + 1 };
+            if report || quiet_ticks >= TOUCH_LIFT_CHECK_TICKS {
+                quiet_ticks = 0;
                 let _ = ft.on_irq(&mut |event| {
                     let mut st = UI_STATE.lock();
                     if USER_OWNS_HW.load(Ordering::Acquire) {

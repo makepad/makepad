@@ -11,6 +11,8 @@ use makepad_os_core::{
     abi::{StoreHoldRecord, StoreHolds}, block_cache::{CacheStats, CachedBlockDevice}, hal::HalError, lockdep::rank,
     store::{workspace_len, BlockDevice, Store, STORE_BLOCK_SIZE}, sync::IrqSpinLock,
 };
+#[cfg(feature = "board-apple")]
+use makepad_os_core::store::read_gate::ReadGate;
 #[cfg(not(feature = "board-apple"))]
 use super::{rk3399_boot::{PhysMmio, RegistryUsbBlkIo, usb_store}, rk3399_sd::{self, SdBootContext}};
 #[cfg(not(feature = "board-apple"))]
@@ -198,6 +200,59 @@ pub(super) static STORE: KMutex<StoreSlot, { rank::KMUTEX_STORAGE }> = KMutex::n
     sd_boot: None,
 });
 
+/// The mounted ANS device for readers that do not take `STORE`: page faults, pinned KV and
+/// extent reads, Home I/O. `SHARED_READS` is open exactly while `SHARED` names the device of the
+/// current mount. Whoever retires that device closes the gate and drains it first, so a reader
+/// inside never meets a flashed, replaced or stopped store. A reader inside takes no store lock.
+#[cfg(feature = "board-apple")]
+struct SharedDev {
+    dev: super::apple_boot::apple_nvme_hw::AnsBlockDev,
+    /// The blocks of the mounted store, which may be fewer than the partition's.
+    blocks: u64,
+    mount: u64,
+}
+#[cfg(feature = "board-apple")]
+static SHARED: IrqSpinLock<Option<SharedDev>, super::Arm64> = IrqSpinLock::new(None);
+#[cfg(feature = "board-apple")]
+static SHARED_READS: ReadGate = ReadGate::new();
+/// Keeps Home writes and flushes in the order their callers issued them. Reads do not take it.
+#[cfg(feature = "board-apple")]
+static HOME_WRITES: KMutex<(), { rank::KMUTEX_HW_BUS }> = KMutex::new(());
+
+#[cfg(feature = "board-apple")]
+fn share_nvme(store: &mut Store<'static, StoreDev>) {
+    let blocks = store.superblock().total_blocks;
+    let StoreDev::AnsNvme(cache) = store.device() else { return };
+    let shared = SharedDev { dev: cache.inner().share(), blocks, mount: store_mmap::mount_seq() };
+    *SHARED.lock() = Some(shared);
+    SHARED_READS.open();
+}
+
+/// Waits for the readers inside, whose I/O the driver bounds. Holding `STORE` here is fine:
+/// none of them wants it.
+#[cfg(feature = "board-apple")]
+fn retire_shared() {
+    static IDLE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+    SHARED_READS.close_and_drain(|| { super::sched_arm64::futex_wait(IDLE.as_ptr(), 0, 100_000); });
+    let retired = SHARED.lock().take();
+    drop(retired);
+}
+
+/// Runs `f` on the device of mount `mount` and the store's block count, without `STORE`. `None`:
+/// no such device is shared, so the caller reads under the lock.
+#[cfg(feature = "board-apple")]
+pub(super) fn read_shared<T>(mount: u64, f: impl FnOnce(&mut dyn BlockDevice, u64) -> Result<T, HalError>) -> Option<Result<T, HalError>> {
+    let _inside = SHARED_READS.enter()?;
+    let (mut dev, blocks) = SHARED.lock().as_ref().filter(|s| s.mount == mount).map(|s| (s.dev.share(), s.blocks))?;
+    Some(f(&mut dev, blocks))
+}
+
+/// Nobody holds the store or reads its device.
+#[cfg(feature = "board-apple")]
+pub(super) fn store_idle() -> bool {
+    STORE.try_lock().is_some() && SHARED_READS.readers() == 0
+}
+
 pub(super) fn try_cache_stats() -> Option<CacheStats> {
     let mut slot = STORE.try_lock()?;
     match slot.store.as_mut()?.device() {
@@ -216,17 +271,30 @@ pub(super) fn try_cache_stats() -> Option<CacheStats> {
 #[cfg(not(feature = "board-apple"))]
 pub(super) static STORE_STAGE2_SRC: AtomicU8 = AtomicU8::new(0);
 
-/// Only an active partition-backed Store may supply a second Home device.
+/// Only an active partition-backed Store may supply a second Home device. Writes and flushes on
+/// it stay in order; [`read_home`] is for the rest.
+#[cfg(feature = "board-apple")]
 pub(super) fn with_home<T>(f: impl FnOnce(&mut dyn BlockDevice) -> Result<T, HalError>) -> Result<T, HalError> {
-    #[cfg(any(feature = "board-apple", feature = "board-virt"))]
-    let mut slot = STORE.lock();
-    #[cfg(any(feature = "board-apple", feature = "board-virt"))]
-    if let Some(home) = &mut slot.home { return f(home.as_mut()); }
-    #[cfg(feature = "board-apple")]
-    if let StoreDev::AnsNvme(cache) = slot.as_mut().ok_or(HalError::NotFound)?.device() {
-        return cache.inner().with_home(f);
+    let _order = HOME_WRITES.lock();
+    read_home(f)
+}
+
+/// Reads of the Home device, side by side with each other and with any store I/O.
+#[cfg(feature = "board-apple")]
+pub(super) fn read_home<T>(f: impl FnOnce(&mut dyn BlockDevice) -> Result<T, HalError>) -> Result<T, HalError> {
+    if let Some(_inside) = SHARED_READS.enter() {
+        let dev = SHARED.lock().as_ref().map(|s| s.dev.share());
+        return dev.ok_or(HalError::NotFound)?.with_home(f);
     }
-    #[cfg(not(feature = "board-apple"))]
+    // A selected image's RAM Home, or none.
+    f(STORE.lock().home.as_mut().ok_or(HalError::NotFound)?.as_mut())
+}
+
+/// Only an active partition-backed Store may supply a second Home device.
+#[cfg(not(feature = "board-apple"))]
+pub(super) fn with_home<T>(f: impl FnOnce(&mut dyn BlockDevice) -> Result<T, HalError>) -> Result<T, HalError> {
+    #[cfg(feature = "board-virt")]
+    if let Some(home) = &mut STORE.lock().home { return f(home.as_mut()); }
     let _ = f;
     Err(HalError::NotFound)
 }
@@ -276,48 +344,19 @@ fn store_workspace(dev: &mut impl BlockDevice) -> Result<Vec<u8>, HalError> {
     Ok(ws)
 }
 
-/// Budget the peak additional payload while the staged files and old packs are
-/// pinned. Each key commit releases its old value before the next copy, also on
-/// a retry. Allow for a bitmap and directory writes. Fragmentation and deeper
-/// directory copies can still fail, in which case the apply record survives.
-fn apply_pending(store: &mut Store<'_, impl BlockDevice>) -> Result<(), HalError> {
-    use makepad_os_core::store_update::{self, OtaRecord, StagedTarget, OTA_APPLY_KEY, OTA_RECORD_MAX};
+/// Commits an update the OTA service left staged ([`store_update::apply_pending`]), before
+/// anything else may use the store, kicking the board's watchdog across it.
+///
+/// [`store_update::apply_pending`]: makepad_os_core::store_update::apply_pending
+fn apply_pending(store: &mut Store<'_, impl BlockDevice>) {
+    makepad_os_core::store_update::apply_pending(store, super::timer::monotonic_ns, kick_watchdog, |line| kprintln!("{}", line));
+}
 
-    let Some(rec) = store.stat_kv(OTA_APPLY_KEY)? else { return Ok(()) };
-    let len = rec.byte_len as usize;
-    if len > OTA_RECORD_MAX { return Err(HalError::Corrupt); }
-    let mut raw = Vec::new();
-    raw.try_reserve_exact(len).map_err(|_| HalError::OutOfMemory)?;
-    raw.resize(len, 0);
-    let n = store.get_kv(OTA_APPLY_KEY, &mut raw)?;
-    let record = OtaRecord::parse(&raw[..n])?;
-    drop(raw);
-    let mut keys = 0u64;
-    let mut packs = 0u64;
-    let mut peak = 0;
-    for item in record.items {
-        let blocks = item.len.div_ceil(STORE_BLOCK_SIZE as u64);
-        match store_update::staged_target(&item.item).ok_or(HalError::Corrupt)? {
-            StagedTarget::Key => {
-                keys = keys.checked_add(blocks).ok_or(HalError::Corrupt)?;
-                peak = peak.max(keys);
-                if let Some(old) = store.stat_kv(&store_update::target_key(&item.item))? {
-                    keys = keys.saturating_sub(u64::from(old.block_count));
-                }
-            }
-            StagedTarget::Pack { .. } => packs = packs.checked_add(blocks).ok_or(HalError::Corrupt)?,
-        }
-    }
-    let needed = peak.max(keys.saturating_add(packs))
-        .saturating_add(u64::from(store.superblock().bitmap_blocks) + 2);
-    if needed > store.free_blocks() {
-        kprintln!("[ota] need {} free blocks, have {}", needed, store.free_blocks());
-        return Err(HalError::NoSpace);
-    }
-    if let Some(done) = store_update::commit_staged(store)? {
-        kprintln!("[ota] committed {} keys and {} packs", done.keys, done.packs);
-    }
-    Ok(())
+fn kick_watchdog() {
+    #[cfg(feature = "board-apple")]
+    let _ = super::apple_boot::apple_wdt::arm_recovery(super::apple_boot::apple_m0_contract::WDT_RECOVERY_SECS);
+    #[cfg(all(feature = "board-rk3399", not(any(feature = "board-apple", feature = "board-virt"))))]
+    makepad_os_rk3399_soc::tsadc_pwm_wdt::Watchdog::new(super::rk3399_boot::soc_mmio()).kick();
 }
 
 fn mount_on(mut dev: StoreDev) -> Result<Store<'static, StoreDev>, HalError> {
@@ -328,11 +367,7 @@ fn mount_on(mut dev: StoreDev) -> Result<Store<'static, StoreDev>, HalError> {
         Ok(mut store) => {
             store.enable_index();
             // The mount is still private. No store lock, mmap pins or JIT readers yet.
-            if store.device().is_ota_writable() {
-                if let Err(e) = apply_pending(&mut store) {
-                    kprintln!("[ota] staged update failed ({:?}), continuing boot", e);
-                }
-            }
+            if store.device().is_ota_writable() { apply_pending(&mut store); }
             Ok(store)
         }
         Err(e) => {
@@ -343,10 +378,14 @@ fn mount_on(mut dev: StoreDev) -> Result<Store<'static, StoreDev>, HalError> {
 }
 
 pub(super) fn install_store(slot: &mut StoreSlot, mut store: Store<'static, StoreDev>) {
+    #[cfg(feature = "board-apple")]
+    retire_shared();
     store_mmap::note_store_mounted();
     store.set_block_pins(Some(store_mmap::pin_oracle));
     #[cfg(any(feature = "board-apple", feature = "board-virt"))]
     { slot.home = None; }
+    #[cfg(feature = "board-apple")]
+    share_nvme(&mut store);
     slot.store = Some(store);
     boot_prof::mark("store_mounted");
 }
@@ -446,6 +485,7 @@ impl StoreSlot {
         let mounted = self.store.as_mut().ok_or(HalError::NotFound)?;
         if !matches!(mounted.device(), StoreDev::AnsNvme(_)) { return Err(HalError::Unsupported); }
         mounted.flush()?;
+        retire_shared();
         let StoreDev::AnsNvme(cache) = self.store.take().unwrap().into_device() else { unreachable!() };
         self.unmounted_nvme = Some(cache.into_inner());
         store_mmap::note_store_mounted();
@@ -513,6 +553,7 @@ pub(super) fn flash_unmounted_store_image(
 #[cfg(feature = "board-apple")]
 pub fn shutdown_nvme_store() -> Result<(), HalError> {
     let mut slot = STORE.lock();
+    retire_shared();
     if let Some(dev) = slot.unmounted_nvme.take() { return dev.shutdown(); }
     let Some(mut store) = slot.store.take() else { return Ok(()) };
     let flush = store.flush();

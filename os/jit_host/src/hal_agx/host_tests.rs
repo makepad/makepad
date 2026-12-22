@@ -1111,3 +1111,55 @@ fn a_fault_ends_every_share_and_shutdown_frees_the_shared_frames_once() {
     hal.before_exit();
     assert_eq!(peer.live_pages(), 0);
 }
+
+#[test]
+fn every_session_shares_the_clipboard_and_the_primary_selection() {
+    use makepad_hal::clipboard::ClipboardData;
+    let peer = mock::Peer::new();
+    let hal = Hal::new();
+    register_worker(&hal, &peer, Display::new());
+    let req = OpenReq {backend:BACKEND_ID,dpi_hint:1.,..Default::default()};
+    let (copier, paster) = (hal.open(&req).session, hal.open(&req).session);
+    let submit = |sid: u32, write: &dyn Fn(&mut CmdWriter)| {
+        let mut w = CmdWriter::new(sid);
+        write(&mut w);
+        hal.submit(&w.buf());
+    };
+    // The worker answers a read without any pump; the session hears it on its next one.
+    let read = |sid: u32, req: u64, primary: bool| {
+        submit(sid, &|w: &mut CmdWriter| w.clip_read(req, primary));
+        let mut answers = Vec::new();
+        until("the clipboard answer", || {
+            answers.extend(pumped(&hal, sid, |ev| match ev {
+                HalEvent::Clipboard { req, supported, content } => Some((req, supported, ClipboardData::read(content))),
+                _ => None,
+            }));
+            !answers.is_empty()
+        });
+        assert_eq!(answers.len(), 1, "one answer a read");
+        let (answered, supported, data) = answers.pop().unwrap();
+        assert_eq!((answered, supported), (req, true));
+        data.expect("a packed clipboard")
+    };
+    assert_eq!(read(paster, 1, false), ClipboardData::default(), "an empty clipboard still answers");
+    let copy = ClipboardData {
+        text: "naïve café ✓ 📋\r\nline two".into(),
+        html: "<p>naïve <b>café</b></p>".into(),
+        markdown: "naïve **café**".into(),
+        png: vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0xff],
+        files: vec![("file:///notes/a%20b.txt".into(), "/notes/a b.txt".into())],
+        rgba: Some((2, 1, vec![255, 0, 0, 255, 0, 0, 255, 128])),
+        mimes: vec![("application/octet-stream".into(), (0..=255).collect())],
+    };
+    submit(copier, &|w: &mut CmdWriter| w.clip_set(&copy.pack()));
+    assert_eq!(read(paster, 2, false), copy, "another session pastes every representation byte for byte");
+    assert_eq!(read(paster, 3, true), ClipboardData::default(), "a copy leaves the primary selection alone");
+    submit(copier, &|w: &mut CmdWriter| w.selection_set("sélection".as_bytes()));
+    assert_eq!(read(paster, 4, true), ClipboardData { text: "sélection".into(), ..Default::default() });
+    assert_eq!(read(copier, 5, false), copy, "a selection leaves the clipboard alone");
+    let replaced = ClipboardData { text: "second".into(), ..Default::default() };
+    submit(paster, &|w: &mut CmdWriter| w.clip_set(&replaced.pack()));
+    assert_eq!(read(copier, 6, false), replaced, "the last copy wins, whichever session made it");
+    hal.before_exit();
+    assert_eq!(peer.live_pages(), 0);
+}

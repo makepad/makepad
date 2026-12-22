@@ -126,6 +126,7 @@ pub struct VirtioGpuPci {
     bars: [u64; 3],
     high_start: u64,
     limit: u64,
+    blob_alignment: u32,
     // PCI_CFG window: BAR, offset and length.
     window: [u32; 3],
     msix: Msix<VECTORS>,
@@ -134,18 +135,31 @@ pub struct VirtioGpuPci {
 }
 
 impl VirtioGpuPci {
+    /// Valid high PCI addresses, including room for the first complete BAR4.
+    /// A guest may discover this window before the GPU exists.
+    pub(crate) fn high_window(layout: RamLayout, phys_addr_bits: u32) -> Result<std::ops::Range<u64>, VmmError> {
+        HIGH_RAM_START.checked_add(layout.high_len)
+            .and_then(|end| makepad_os_core::hv::shared_frame_aperture(end, phys_addr_bits))
+            .ok_or(VmmError::Layout("no room for GPU aperture"))
+    }
+
     /// Preassign both register BARs in the PCI hole and the aperture beyond
     /// high RAM. The machine owns the layout and the fixed DMA address map.
-    pub fn new(mut gpu: VirtioGpu, mem: &mut GuestMemory, layout: RamLayout, phys_addr_bits: u32) -> Result<Self, VmmError> {
-        let limit = 1u64.checked_shl(phys_addr_bits).ok_or(VmmError::Layout("invalid PCI address width"))?;
-        let high_start = HIGH_RAM_START.checked_add(layout.high_len)
-            .and_then(|end| end.max(2 * HIGH_RAM_START).checked_next_multiple_of(SHM_SIZE))
-            .filter(|&start| limit.saturating_sub(start) >= SHM_SIZE)
-            .ok_or(VmmError::Layout("no room for GPU aperture"))?;
+    pub fn new(gpu: VirtioGpu, mem: &mut GuestMemory, layout: RamLayout, phys_addr_bits: u32) -> Result<Self, VmmError> {
+        let window = Self::high_window(layout, phys_addr_bits)?;
+        Self::with_window(gpu, mem, window, BLOB_ALIGNMENT)
+    }
+
+    pub(crate) fn with_window(mut gpu: VirtioGpu, mem: &mut GuestMemory, window: std::ops::Range<u64>,
+        blob_alignment: u32) -> Result<Self, VmmError> {
+        if !gpu.is_pristine() {
+            return Err(VmmError::Config("PCI attachment requires an unused GPU"));
+        }
+        let (high_start, limit) = (window.start, window.end);
         gpu.set_shm_base(high_start);
         Ok(Self {
             gpu, mem: mem.shared_view(), command: 0, line: 0,
-            bars: [REG_BASE, MSIX_BASE, high_start], high_start, limit, window: [0; 3],
+            bars: [REG_BASE, MSIX_BASE, high_start], high_start, limit, blob_alignment, window: [0; 3],
             msix: Msix::default(),
             config_vector: NO_VECTOR, common: Common::default(),
         })
@@ -354,7 +368,7 @@ impl VirtioGpuPci {
             }
             (ISR, 1) => c.isr.replace(0).into(),
             (0x2000..=0x2013, 1 | 2 | 4) => {
-                let alignment = if c.features & (1 << 5) != 0 { BLOB_ALIGNMENT } else { 0 };
+                let alignment = if c.features & (1 << 5) != 0 { self.blob_alignment } else { 0 };
                 let word = [c.events, 0, 1, 1, alignment][((off - DEVICE) / 4) as usize];
                 u64::from(word >> (8 * (off & 3))) & (u64::MAX >> (64 - 8 * size))
             }
@@ -492,7 +506,11 @@ pub(crate) mod tests {
     impl Driver {
         pub fn new(gpu: VirtioGpu) -> Self {
             let mut mem = GuestMemory::with_layout(&LAYOUT);
-            let mut pci = VirtioGpuPci::new(gpu, &mut mem, LAYOUT, 48).unwrap();
+            let pci = VirtioGpuPci::new(gpu, &mut mem, LAYOUT, 48).unwrap();
+            Self::from_pci(pci, mem, Arc::default())
+        }
+
+        pub(crate) fn from_pci(mut pci: VirtioGpuPci, mem: GuestMemory, wake: Arc<Notify>) -> Self {
             pci.config_write(4, 2, 6);
             for status in [0, 1, 3] {
                 pci.mmio_write(REG_BASE + 0x14, 1, status);
@@ -518,7 +536,7 @@ pub(crate) mod tests {
             }
             pci.mmio_write(REG_BASE + 0x14, 1, 15);
             assert_eq!(pci.mmio_read(REG_BASE + 0x14, 1), 15);
-            Self { pci, mem, queues, wake: Arc::default() }
+            Self { pci, mem, queues, wake }
         }
 
         pub fn venus(venus: crate::venus::VenusBackend) -> Self {

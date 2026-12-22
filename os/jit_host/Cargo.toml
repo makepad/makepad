@@ -57,6 +57,9 @@ gpu-mali = [
     "dep:makepad-os-driver-rk3399-pcie-xdma",
     "dep:makepad-os-driver-rk3399-display",
     "dep:makepad-os-driver-dho900-input",
+    # The WM's desktop head: its evdev translator and the Desk Link screen encoder.
+    "dep:makepad-os-desklink",
+    "dep:makepad-os-wm",
 ]
 gpu-apple-agx = ["vm-host", "dep:makepad-os-hal-agx", "dep:apple-agx", "dep:makepad-os-agx-isa"]
 # PCIe AMD/Intel GPU drivers and shader compilers (omitted on ARM64 SoCs like Rigol DHO900).
@@ -92,6 +95,7 @@ relax = [
     "dep:makepad-devhub",
     "dep:makepad-devhub-conf",
     "dep:relax-compiler",
+    "dep:relax-inspect",
     "dep:makepad-core-util",
     "dep:relax-api",
     "relax-api/host-shims",
@@ -136,7 +140,7 @@ makepad-os-arm64-softvm = { path = "../arm64_softvm", optional = true }
 makepad-os-net = { path = "../net", optional = true }
 makepad-agent-vm = { path = "../../libs/agent_vm", optional = true }
 makepad-agent-vm-proto = { path = "../../libs/agent_vm_proto", optional = true }
-makepad-devhub = { path = "../../libs/devhub", default-features = false, optional = true }
+makepad-devhub = { path = "../../libs/devhub", default-features = false, features = ["embedded-archives"], optional = true }
 makepad-devhub-conf = { path = "../../libs/devhub_conf", optional = true }
 makepad-os-apple-core = { path = "../platforms/apple/core", optional = true }
 makepad-os-core = { path = "../core", features = ["alloc", "boot-font"] }
@@ -146,6 +150,7 @@ makepad-os-fs-common = { path = "../drivers/fs/fs_common", optional = true }
 makepad-os-fs-part = { path = "../drivers/fs/fs_part", optional = true }
 makepad-os-fs-exfat = { path = "../drivers/fs/fs_exfat", optional = true }
 relax-compiler = { path = "../../libs/relax/compiler", default-features = false, features = ["makepados"], optional = true }
+relax-inspect = { path = "../../libs/relax/inspect", default-features = false, optional = true }
 # SHA-256 on the processor's own instructions (the pool's digests too, through relax-compiler)
 makepad-core-util = { path = "../../libs/core_util", optional = true }
 # ARM Mali-T860 MP4 hardware GPU driver, Midgard VLIW compiler, and Rigol DHO924S drivers.
@@ -155,6 +160,8 @@ makepad-os-driver-dho900-fpga = { path = "../platforms/rk3399/drivers/dho900_fpg
 makepad-os-driver-rk3399-pcie-xdma = { path = "../platforms/rk3399/drivers/rk3399_pcie_xdma", optional = true }
 makepad-os-driver-rk3399-display = { path = "../platforms/rk3399/drivers/rk3399_display", optional = true }
 makepad-os-driver-dho900-input = { path = "../platforms/rk3399/drivers/dho900_input", optional = true }
+makepad-os-desklink = { path = "../desklink", optional = true }
+makepad-os-wm = { path = "../wm", optional = true }
 makepad-shader = { path = "../../platform/shader" }
 # The crates makepad-jit provides to JIT code natively (src/provided_host.rs), under `relax`.
 relax-api = { path = "../../libs/relax_api", optional = true }
@@ -179,8 +186,10 @@ makepad-fast-inflate = { path = "../../libs/fast_inflate", optional = true }
 relax-native-macros = { path = "../../libs/relax/native_macros", optional = true }
 makepad-run-native-macros = { path = "../../tools/run/native_macros", optional = true }
 
-# its host test, which builds without `relax`
 [dev-dependencies]
+makepad-devhub-client = { path = "../../libs/devhub/client" }
+makepad-network = { path = "../../platform/network" }
+makepad-remote = { path = "../../libs/remote" }
 makepad-git = { path = "../../libs/git" }
 makepad-fast-inflate = { path = "../../libs/fast_inflate" }
 

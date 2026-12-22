@@ -27,7 +27,7 @@ struct HostNet {
     pal: &'static KernelPalTable,
     stack: NetStack,
     tx: Mutex<RawTx>,
-    resolver: Mutex<DnsResolver>,
+    resolver: DnsResolver,
 }
 
 impl HostNet {
@@ -42,6 +42,21 @@ impl HostNet {
         self.stack.flush_tx(&mut tx, TX_RETRY_BYTES, |frame| {
             (self.pal.net_tx_frame)(frame.as_ptr(), frame.len())
         })
+    }
+
+    /// Paces TCP to the link the kernel reports, when that changed from `known`.
+    fn follow_link(&self, known: &mut u32) {
+        let mbps = (self.pal.net_link_mbps)();
+        if mbps == *known {
+            return;
+        }
+        *known = mbps;
+        self.stack.set_link_speed(mbps);
+        if mbps == 0 {
+            println!("[host-net] link speed unknown: TCP paced as on 1 GbE");
+        } else {
+            println!("[host-net] link {mbps} Mb/s paces TCP");
+        }
     }
 
     fn report_incidents(&self, now: u64) {
@@ -122,6 +137,12 @@ extern "C" fn sock_send(
     net.stack.advance_clock((net.pal.monotonic_ns)());
     let result = net.stack.send(id, bytes, (dst_port != 0).then_some((dst_ip_be, dst_port)));
     net.flush();
+    // The ARM raw PAL latches this kick even if the worker has yet to
+    // sleep. A paced send can arm a deadline without producing any frame.
+    #[cfg(target_arch = "aarch64")]
+    if result > 0 && dst_port == 0 {
+        (net.pal.net_tx_frame)(std::ptr::null(), 0);
+    }
     result
 }
 
@@ -224,8 +245,7 @@ extern "C" fn sock_resolve(
     let mut rnd = [0u8; 2];
     (net.pal.getrandom)(rnd.as_mut_ptr(), rnd.len());
     let rand_u16 = u16::from_le_bytes(rnd);
-    let mut resolver = net.resolver.lock().unwrap_or_else(|e| e.into_inner());
-    match resolver.resolve_a_with_flush(&net.stack, host, net.now_ms(), rand_u16, || { net.flush(); }) {
+    match net.resolver.resolve_a_with_flush(&net.stack, host, net.now_ms(), rand_u16, || { net.flush(); }) {
         Ok(ips) => {
             let count = ips.len().min(max_ips);
             // SAFETY: caller's output slice of `max_ips` IPv4 addresses.
@@ -234,7 +254,7 @@ extern "C" fn sock_resolve(
             }
             count as i32
         }
-        Err(_) => 0,
+        Err(error) => error.resolve_code(),
     }
 }
 
@@ -279,7 +299,7 @@ fn drive_dhcp_mdns_sntp(
                 cfg.dns_servers = [dns_list[0], *dns_list.get(1).unwrap_or(&DEFAULT_DNS[1])];
                 cfg.ntp_servers = lease.ntp;
                 net.stack.reconfigure(cfg);
-                net.resolver.lock().unwrap_or_else(|e| e.into_inner()).set_servers(dns_list);
+                net.resolver.set_servers(dns_list);
                 let mut ntp_ips: Vec<[u8; 4]> = lease.ntp.iter().copied().filter(|&ip| ip != [0; 4]).collect();
                 ntp_ips.extend_from_slice(&DEFAULT_NTP);
                 *sntp = Some(SntpClient::new(&ntp_ips));
@@ -373,7 +393,7 @@ fn start_stack(pal: &'static KernelPalTable) -> Result<bool, String> {
         pal,
         stack: NetStack::new(cfg, seed),
         tx: Mutex::new(RawTx::default()),
-        resolver: Mutex::new(DnsResolver::new(&DEFAULT_DNS)),
+        resolver: DnsResolver::new(&DEFAULT_DNS),
     }));
     let ops: &'static NetSocketOps = Box::leak(Box::new(NetSocketOps {
         ctx: net as *const HostNet as *mut u8,
@@ -439,6 +459,8 @@ fn start_stack(pal: &'static KernelPalTable) -> Result<bool, String> {
             let mut frame = [0u8; ETH_MAX_FRAME];
             let mut reported_oversize = false;
             let mut last_report = net.now_ms();
+            let mut link_mbps = 0;
+            net.follow_link(&mut link_mbps);
             let mut next_services = 0;
             let mut wait_ns = 0;
             loop {
@@ -465,6 +487,7 @@ fn start_stack(pal: &'static KernelPalTable) -> Result<bool, String> {
                     udp |= n >= 34 && frame[12..14] == [8, 0] && frame[23] == 17;
                     net.stack.receive_frame(&frame[..n], (pal.monotonic_ns)());
                 }
+                net.stack.finish_rx_batch();
                 let now = net.now_ms();
                 if udp || now >= next_services {
                     drive_dhcp_mdns_sntp(net, &mut dhcp, &mut sntp, &mut sntp_synced, dhcp_sock, mdns_sock, sntp_sock, now);
@@ -473,11 +496,12 @@ fn start_stack(pal: &'static KernelPalTable) -> Result<bool, String> {
                 if now.saturating_sub(last_report) >= 1000 {
                     last_report = now;
                     net.report_incidents(now);
+                    net.follow_link(&mut link_mbps);
                 }
                 let start = (pal.monotonic_ns)();
                 let next = net.stack.poll_timers_ns(start);
-                // The raw PAL can wait on RX only. Bound the delay for a
-                // newly armed application send and account for time in TX.
+                // Preserve sub-millisecond deadlines, including time spent
+                // flushing. Older PALs without TX kicks still need a bound.
                 let limit = if net.flush() { 1_000_000 } else { 100_000 };
                 wait_ns = next.min(limit).saturating_sub((pal.monotonic_ns)().saturating_sub(start)) as i64;
             }

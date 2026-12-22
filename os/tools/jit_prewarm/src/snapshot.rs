@@ -6,13 +6,13 @@ use makepad_os_core::{
     jit_cache_pack::{export_v2, is_warm_key, ArchiveError, ArchiveSink, JitCache, TableWriter, CODEDB_DIR, V2_DEFAULT_CHUNK},
     jit_identity::{extract_jit_identity, ExtractedJitIdentity, ARCH_AARCH64, ARCH_X86_64},
     jit_manifest::*,
-    jit_prewarm::PrewarmAppSpec,
+    jit_prewarm::{O3RuntimeTuning, PrewarmAppSpec},
     lz4_boot::{elf_merkle_sha256, is_mkplz4},
     ota::MAX_JIT_IMAGE_BYTES,
-    pool_wire::{recipe::AppSeal, Digest32, NeverCancel, PoolLease, PoolReader},
+    pool_wire::{page::{Catalog, PageEntry, PageKind}, recipe::AppSeal, Digest32, NeverCancel, PoolLease, PoolReader},
 };
 use relax_compiler::{
-    cache_epoch, codedb, codegen_id, jit::cache_target::MakepadOsTarget,
+    cache_epoch, codedb, codegen_id, jit::{cache_target::MakepadOsTarget, pool_demand::cohort},
     provided::{self, TargetProvidedSpec}, std_source, unitgraph, vfs, Session,
 };
 use std::{fs, io::{BufWriter, Write}, path::{Path, PathBuf}, sync::Arc};
@@ -28,10 +28,16 @@ pub struct Inputs<'a> {
     pub elf: &'a str,
     pub std: &'a str,
     pub strict: bool,
+    /// The apps published beside the primary one in the same generation: the WM (`--app dso-wm`)
+    /// and the Browser it launches (`--app dso-wm-browser`).
+    pub beside: &'static [&'static str],
 }
 
-fn exports(target: MakepadOsTarget, app: &PrewarmAppSpec) -> &'static [(&'static str, &'static str)] {
-    if !app.is_primary_wm { return DHO900_HOST_C_ABI_EXPORTS; }
+// Each resident seals every app it boots with its one host table (`AppTarget::host_c_abi_exports`).
+// The Rigol's scope and WM share the WM superset (`rigol_dso()`, `rigol_wm()`): a scope-only,
+// a WM-only and a `dso-wm[-browser]` generation seal the scope alike, and the WM beside the scope links
+// from the scope's generation.
+fn exports(target: MakepadOsTarget) -> &'static [(&'static str, &'static str)] {
     match target {
         MakepadOsTarget::Arm64Llsc => DHO900_WM_HOST_C_ABI_EXPORTS,
         MakepadOsTarget::Arm64Lse => APPLE_WM_HOST_C_ABI_EXPORTS,
@@ -45,14 +51,6 @@ fn add_runtime_exports(symbols: &mut std::collections::BTreeSet<String>, abi: &H
     symbols.extend(abi.host_c_abi_exports.iter().map(|(name, _)| name.to_string()));
     // os/std_shim/src/unwind.rs handles these data objects separately.
     symbols.extend(["environ".to_owned(), "__sF".to_owned()]);
-    // app_boot::bring_up installs the codec, input and prewarm bridges for
-    // every app, including a standalone DSO with a smaller ABI descriptor.
-    for &(name, _) in X86_WM_HOST_C_ABI_EXPORTS {
-        if name.starts_with("mkp_hwenc_") || name.starts_with("mkp_hwdec_")
-            || name.starts_with("mkp_jit_prewarm_") || name == "mkp_input_inject" {
-            symbols.insert(name.to_owned());
-        }
-    }
     // dho900_bridge::init registers these alongside the panel functions.
     if symbols.contains("__mkp_dho900_configure") {
         symbols.extend(["__mkp_dho900_boot_flags".to_owned(), "__mkp_dho900_recover".to_owned()]);
@@ -100,8 +98,8 @@ fn register(id: &mut ExtractedJitIdentity) -> Vec<TargetProvidedSpec> {
 }
 
 fn manifest(id: &ExtractedJitIdentity, arch: &str, abi: &HostAbiDescriptor,
-    target: MakepadOsTarget, app: &PrewarmAppSpec, base: PackIdentity, commercial: Option<PackIdentity>) -> JitBootManifest {
-    let (git_head_oid, git_root_tree_oid) = packed_git_oids(base.head, base.root, commercial.map(|c| (c.head, c.root)));
+    target: MakepadOsTarget, app: &PrewarmAppSpec, packs: SourcePacks) -> JitBootManifest {
+    let (git_head_oid, git_root_tree_oid) = packs.oids();
     let sets: Vec<_> = id.macro_sets.iter().map(|(name, stamp)| (name.as_str(), *stamp)).collect();
     let codegen = codegen_id::id_for_target(id.correctness_id, id.cfg_relax, target.tag(), &id.std_digest, &sets);
     JitBootManifest {
@@ -235,7 +233,7 @@ pub fn emit(job: &Job<'_>, session: &Arc<Session>, cache_dir: &Path, scratch: &P
     let binary = elf_merkle_sha256(&bytes);
     drop(bytes);
     let arch = verify_target(&id, job.target)?;
-    let (base, commercial) = sources::mount(scratch, job.base, job.commercial, inputs.std, &id.std_digest)?;
+    let packs = sources::mount(scratch, job.base, job.commercial, job.apps, inputs.std, &id.std_digest)?;
     if !vfs::is_file(inputs.app.manifest_path) {
         return Err(format!("packed sources lack {}", inputs.app.manifest_path));
     }
@@ -244,34 +242,48 @@ pub fn emit(job: &Job<'_>, session: &Arc<Session>, cache_dir: &Path, scratch: &P
     let abi = HostAbiDescriptor {
         pal_version: id.pal_version,
         provided_bindings: provided::binding_identities(),
-        host_c_abi_exports: [SHIM_HOST_C_ABI_EXPORTS, exports(job.target, inputs.app)].concat(),
+        host_c_abi_exports: [SHIM_HOST_C_ABI_EXPORTS, exports(job.target)].concat(),
     };
-    let manifest = manifest(&id, arch, &abi, job.target, inputs.app, base, commercial);
+    let manifest = manifest(&id, arch, &abi, job.target, inputs.app, packs);
     let mut symbols = id.defined_global_symbols;
     add_runtime_exports(&mut symbols, &abi);
-    let apps = canonical_apps(inputs.app, |path| vfs::is_file(path))?;
+    let apps = canonical_apps(inputs.app, inputs.beside, |path| vfs::is_file(path))?;
     let pool = scratch.join("code");
+    // A producer cache keeps device cohorts beside it (dho900-img export-cohort).
+    let kept = cache_dir.join("startup");
+    let startup = job.startup_cohort.or_else(|| (job.cache_dir.is_some() && kept.is_dir()).then_some(kept.as_path()));
+    if let Some(path) = startup { println!("jit-prewarm: startup cohort {}", path.display()); }
     let mut databases = Vec::new();
     let mut published = Vec::new();
+    let mut exports = Vec::new();
     unitgraph::register_script_answer(&PLATFORM);
     {
         let _scope = front::TargetScope::enter(session, job.target, &manifest)?;
         relax_compiler::diag::enable();
         // Publish each checked app into the same pool before packing its selector.
         for (app, spec) in apps {
-            let canonical = receiver_app_seal(&manifest, app, job.target, (base, commercial), &session.options.cfgs, &id.std_digest, binary).and_then(|seal| {
+            let canonical = receiver_app_seal(&manifest, app, job.target, packs, &session.options.cfgs, &id.std_digest, binary).and_then(|seal| {
                 let dir = scratch.join(app.id());
                 relax_compiler::pack::ensure_private_dir(&dir)?;
                 let mut fresh = load(session, job.target, spec.package_name, &providers, &dir)?;
-                let cohort = if spec == inputs.app { job.startup_cohort } else { None };
-                publish_app(job.target, &mut fresh, cache_dir.join("pool-rows"), &pool, seal, &symbols, app, cohort)
+                let cohort = cohort_input(startup, app, &seal, spec == inputs.app);
+                let (generation, files) = publish_app(job.target, &mut fresh, cache_dir.join("pool-rows"), &pool, seal, &symbols, (app, spec.package_name), cohort.as_deref())?;
+                Ok((generation, files, seal))
             });
             // Macro producer indices belong to one Cargo unit graph. Retire
             // its JIT host before the next app replaces the registration.
             relax_compiler::pmhost::free_world();
             if relax_compiler::pmhost::world_alive() { return Err("proc macro host still in use after prewarm".into()); }
             match canonical {
-                Ok((generation, files)) => {
+                Ok((generation, files, seal)) => {
+                    if let Some(path) = job.export_cohort.filter(|p| spec == inputs.app || p.is_dir()) {
+                        let dest = if path.is_dir() { path.join(format!("{}.order", app.id())) } else { path.to_owned() };
+                        let dest = crate::output(&dest)?;
+                        if dest == crate::output(job.out)? || Some(&dest) == job.out_codedb.map(crate::output).transpose()?.as_ref() {
+                            return Err("--export-cohort requires a separate file".into());
+                        }
+                        exports.push((seal, dest));
+                    }
                     databases.extend(files);
                     published.push(app.id());
                     println!("MKPPOOL02 {} {}: canonical app in generation {generation}", job.target.tag(), app.id());
@@ -281,21 +293,32 @@ pub fn emit(job: &Job<'_>, session: &Arc<Session>, cache_dir: &Path, scratch: &P
             }
         }
     }
-    write_pool(&pool, receipt.as_slice(), out)?;
+    write_pool(&pool, receipt.as_slice(), out, &exports)?;
     if let Some(path) = out_codedb {
         fs::write(path, pack_codedb(scratch, &databases)?).map_err(|e| format!("{}: {e}", path.display()))?;
     }
     Ok(format!("MKPJCP02 code pool for {}", published.join(", ")))
 }
 
-/// A sparse WM pack can omit child sources entirely. A scope image has a different host ABI.
-fn canonical_apps(primary: &'static PrewarmAppSpec, present: impl Fn(&str) -> bool) -> Result<Vec<(PoolApp, &'static PrewarmAppSpec)>, String> {
+/// A WM image builds every shipped child app whose sources it packs, so each one launches warm.
+/// A sparse WM pack can omit child sources entirely. A scope image carries exactly the apps asked
+/// for `beside` it, which its sources must hold: the scope's board has no flash for the rest.
+fn canonical_apps(primary: &'static PrewarmAppSpec, beside: &[&str], present: impl Fn(&str) -> bool) -> Result<Vec<(PoolApp, &'static PrewarmAppSpec)>, String> {
     let app = primary.app_id.strip_prefix("makepad-").and_then(PoolApp::parse).ok_or_else(|| format!("{} has no pool app", primary.app_id))?;
     let mut apps = vec![(app, primary)];
+    for &name in beside {
+        let spec = makepad_os_core::jit_prewarm::find_prewarm_app(name).ok_or_else(|| format!("no {name} prewarm spec"))?;
+        if !present(spec.manifest_path) { return Err(format!("packed sources lack {}", spec.manifest_path)); }
+        apps.push((PoolApp::parse(name).ok_or_else(|| format!("{name} has no pool app"))?, spec));
+    }
     if app == PoolApp::Wm {
-        for name in ["terminal", "msh", "mail", "calculator", "browser"] {
-            let child = PoolApp::child(name).ok_or_else(|| format!("missing child {name}"))?;
-            let spec = child.child_spec().ok_or_else(|| format!("missing catalog entry for {name}"))?;
+        // These four first, then the rest of the catalog in its order.
+        let first = ["browser", "settings", "codedb", "aichat"].into_iter()
+            .map(|name| PoolApp::child(name).ok_or_else(|| format!("missing child {name}")))
+            .collect::<Result<Vec<_>, _>>()?;
+        let rest = PoolApp::ALL.into_iter().filter(|a| matches!(a, PoolApp::Child(_)) && !first.contains(a));
+        for child in first.iter().copied().chain(rest) {
+            let spec = child.child_spec().ok_or_else(|| format!("missing catalog entry for {}", child.id()))?;
             if present(spec.manifest_path) { apps.push((child, spec)); }
         }
     }
@@ -303,7 +326,7 @@ fn canonical_apps(primary: &'static PrewarmAppSpec, present: impl Fn(&str) -> bo
 }
 
 /// The seal the resident computes for a pristine install, checked against the boot manifest the image carries.
-fn receiver_app_seal(manifest: &JitBootManifest, app: PoolApp, target: MakepadOsTarget, packs: (PackIdentity, Option<PackIdentity>),
+fn receiver_app_seal(manifest: &JitBootManifest, app: PoolApp, target: MakepadOsTarget, packs: SourcePacks,
     cfgs: &[String], std_digest: &str, binary: [u8; 32]) -> Result<AppSeal, String> {
     let partition = PoolTarget::parse(target.tag()).ok_or("no pool partition for the target")?;
     let cfgs: Vec<&str> = cfgs.iter().map(String::as_str).collect();
@@ -313,9 +336,44 @@ fn receiver_app_seal(manifest: &JitBootManifest, app: PoolApp, target: MakepadOs
     Ok(seal)
 }
 
-fn startup_symbols(text: &str, names: &[(&str, Digest32)]) -> Result<Vec<Digest32>, String> {
+/// An app's own paths: its crate's functions and trait impls on its types.
+fn app_owned(krate: &str) -> impl Fn(&str) -> bool + '_ {
+    move |name| {
+        let path = name.trim_start_matches(['<', '&']).trim_start_matches("mut ");
+        path.strip_prefix(krate).is_some_and(|rest| rest.starts_with("::"))
+    }
+}
+
+/// Formatting, panic and test machinery links on demand even where app code calls it.
+fn cold_path(name: &str) -> bool {
+    ["core::fmt", "alloc::fmt", "std::fmt", "panicking", "backtrace", "::tests::", "::test::"].iter().any(|p| name.contains(p))
+}
+
+/// Three quarters of the code budget of the smallest board each partition
+/// ships to: the RK3399 scope (4 GiB, flash storage) for LL/SC, else 8 GiB.
+fn pack0_budget(target: MakepadOsTarget) -> u64 {
+    let board = match target {
+        MakepadOsTarget::Arm64Llsc => O3RuntimeTuning::for_machine(6, 4 << 30, true),
+        MakepadOsTarget::Arm64Lse | MakepadOsTarget::X86_64 => O3RuntimeTuning::for_machine(4, 8 << 30, false),
+    };
+    board.max_code_bytes / 4 * 3
+}
+
+fn cohort_input(input: Option<&Path>, app: PoolApp, seal: &AppSeal, primary: bool) -> Option<PathBuf> {
+    let path = input?;
+    if !path.is_dir() { return primary.then(|| path.to_owned()); }
+    let device = cohort::path(path, &seal.key);
+    [path.join(format!("{}.order", app.id())), path.join(format!("{}.txt", app.id())),
+        path.join(device.file_name()?), device].into_iter().find(|p| p.is_file())
+}
+
+fn startup_symbols<'a>(bytes: &[u8], names: impl FnOnce() -> Result<Vec<(&'a str, Digest32)>, String>) -> Result<Vec<Digest32>, String> {
+    if bytes.starts_with(b"RLXCOHO") {
+        return cohort::decode_symbols(bytes).ok_or_else(|| "expected a valid RLXCOHO2 cohort with structural symbols".into());
+    }
+    let text = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
     let mut by_name = std::collections::HashMap::new();
-    for &(name, digest) in names {
+    for (name, digest) in names()? {
         if name.is_empty() { continue; }
         by_name.entry(name).and_modify(|prior| {
             if *prior != Some(digest) { *prior = None; }
@@ -346,16 +404,23 @@ fn startup_symbols(text: &str, names: &[(&str, Digest32)]) -> Result<Vec<Digest3
 /// Publishes the closed app of `loaded` into the pool at `root` as one canonical PoolV2 record. The
 /// desktop publisher's fence is its own source clock: the resident fences with the device's.
 fn publish_app(target: MakepadOsTarget, loaded: &mut relax_compiler::serve::Session, scratch: PathBuf, root: &Path, seal: AppSeal,
-    symbols: &std::collections::BTreeSet<String>, app: PoolApp, cohort: Option<&Path>) -> Result<(u64, Vec<PathBuf>), String> {
+    symbols: &std::collections::BTreeSet<String>, (app, package): (PoolApp, &str), cohort: Option<&Path>) -> Result<(u64, Vec<PathBuf>), String> {
     use makepad_os_core::pool_wire::SourceFence;
     use relax_compiler::cache::pool_publish::{PublishRequest, Publication};
     let mut pool = target.prepare_target_pool(loaded, scratch, seal, symbols, optional_imports(app))?;
-    if matches!(app, PoolApp::Child(_)) { relax_compiler::domain::prelink_child(&mut pool); }
+    pool.mark_prewarmed();
     if let Some(path) = cohort {
-        let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let ids = startup_symbols(&text, &pool.startup_names()?).map_err(|e| format!("{}: {e}", path.display()))?;
+        let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let ids = startup_symbols(&bytes, || pool.startup_names()).map_err(|e| format!("{}: {e}", path.display()))?;
         pool.set_startup_cohort(&ids)?;
     }
+    // A fresh flash links the app's interactive closure before its first frame, the WM's and
+    // each child's alike: a child links the rest on its demand and in its background tail.
+    let krate = package.replace('-', "_");
+    let budget = pack0_budget(target);
+    let c = pool.promote_app_closure(app_owned(&krate), cold_path, budget)?;
+    println!("MKPPACK0 {} {}: {} startup slots, {} code bytes of {budget} (+{} {krate} functions, +{} callees, {} over budget)",
+        target.tag(), app.id(), c.slots, c.bytes, c.roots, c.callees, c.over_budget);
     let publisher = relax_compiler::store::desktop_pool(root)?;
     let source = SourceFence { sequence: publisher.source_sequence(), seal: seal.source_seal };
     let cache = root.parent().ok_or("missing cache root")?;
@@ -377,13 +442,79 @@ impl ArchiveSink for PoolFile {
     }
 }
 
-fn write_pool(root: &Path, receipts: &[ReleaseQualification], out: &Path) -> Result<(), String> {
+// Export the actual physical winners, including any alias resolution and child prelink.
+// Only an explicit export reads these sections back from the pinned generation.
+fn export_cohort<R: PoolReader>(reader: &R, lease: &R::Lease, page: &PageEntry, seal: &AppSeal, exported: &PageEntry, text: bool)
+    -> Result<Vec<u8>, relax_compiler::cache::pool_pack::PoolOpError> {
+    use makepad_os_core::pool_wire::{blocks::VerifiedBlocks, fast::{FastRows, FastStartupFn},
+        image::{ColdDigest, ImageHead, ImageSection::*}, PoolError, PoolFile, PoolFileKind, WireError};
+    use relax_compiler::cache::{pool_index::checked_launch, pool_pack::{digest, WireSha}};
+    let file = PoolFile { kind: PoolFileKind::Index, id: page.file };
+    let map = reader.map_file(lease, file)?.ok_or(PoolError::NotFound)?;
+    let bytes = map.as_ref().as_ref();
+    if bytes.len() as u64 != page.file_len { return Err(WireError::CorruptBlock.into()); }
+    let head = ImageHead::open(bytes, page, &WireSha)?;
+    let section = |s| {
+        let r = head.range(s);
+        bytes.get(r.start as usize..r.end as usize).ok_or(WireError::CorruptBlock)
+    };
+    let launch = checked_launch(&head, page, section(FastLaunch)?)?;
+    if launch.head.seal != *seal || page.seal != exported.seal { return Err(WireError::Invalid { field: "export seal" }.into()); }
+    let startup = section(FastStartupFns)?;
+    if digest(startup) != head.row(FastStartupFns).sha256 { return Err(WireError::CorruptBlock.into()); }
+    let digests = VerifiedBlocks::new(section(FastColdDigests)?, launch.digest_hashes, None)?;
+    let mut order = Vec::with_capacity(head.startup_count() as usize);
+    for row in FastRows::<FastStartupFn>::decode(startup)?.iter() {
+        let row = row?;
+        if row.slot_id >= head.total_syms() { return Err(WireError::CorruptBlock.into()); }
+        let at = row.slot_id as usize * ColdDigest::LEN;
+        let d = ColdDigest::decode(digests.range(at..at + ColdDigest::LEN, &WireSha)?)?;
+        if d.object_id != row.object_id { return Err(WireError::CorruptBlock.into()); }
+        order.push((row.slot_id, d.sym));
+    }
+    if !text { return Ok(cohort::encode(&cohort::identity(exported), head.total_syms(), &order)); }
+    let mut out = Vec::new();
+    for (_, id) in order {
+        for b in id.0 { write!(out, "{b:02x}").unwrap(); }
+        out.push(b'\n');
+    }
+    Ok(out)
+}
+
+fn write_pool(root: &Path, receipts: &[ReleaseQualification], out: &Path, exports: &[(AppSeal, PathBuf)]) -> Result<(), String> {
+    use makepad_os_core::jit_cache_pack::{ArchiveSource, V2Reader};
+    use relax_compiler::cache::pool_pack::{read_root, WireSha};
     let reader = relax_compiler::store::desktop_pool(root)?;
     let lease = reader.pin_generation().map_err(|e| e.to_string())?.ok_or("no selected PoolV2 generation")?;
     let sink = PoolFile(BufWriter::new(fs::File::create(out).map_err(|e| format!("{}: {e}", out.display()))?));
     let mut sink = export_v2(&*reader, &lease, lease.selector().current, receipts, V2_DEFAULT_CHUNK, sink, &NeverCancel)
         .map_err(|e| format!("export MKPJCP02: {e}"))?;
-    sink.0.flush().map_err(|e| format!("{}: {e}", out.display()))
+    sink.0.flush().map_err(|e| format!("{}: {e}", out.display()))?;
+    if exports.is_empty() { return Ok(()); }
+    // Export normalizes page generations and file ids. Use the archive's
+    // catalog for the ordinal key and the pinned source for structural ids.
+    struct Archive(std::io::BufReader<fs::File>);
+    impl ArchiveSource for Archive {
+        fn read(&mut self, buf: &mut [u8]) -> Result<usize, ArchiveError> {
+            std::io::Read::read(&mut self.0, buf).map_err(|_| ArchiveError::Io)
+        }
+    }
+    let archive = fs::File::open(out).map_err(|e| format!("{}: {e}", out.display()))?;
+    let mut wire = V2Reader::open(Archive(std::io::BufReader::new(archive))).map_err(|e| e.to_string())?;
+    let root = wire.read_vec().map_err(|e| e.to_string())?;
+    let dest = Catalog::decode(&root, wire.head().root, &WireSha).map_err(|e| e.to_string())?;
+    let tuple = lease.selector().current;
+    let pinned = read_root(&*reader, &lease, tuple, &NeverCancel).map_err(|e| e.to_string())?;
+    let source = Catalog::decode(&pinned, tuple, &WireSha).map_err(|e| e.to_string())?;
+    for (seal, path) in exports {
+        let page = |catalog: &Catalog<'_>| catalog.pages_of(seal.key, PageKind::Image)
+            .and_then(|mut pages| pages.next().transpose()).map_err(|e| e.to_string())?.ok_or("missing cohort page".to_string());
+        let data = export_cohort(&*reader, &lease, &page(&source)?, seal, &page(&dest)?, path.extension().is_some_and(|ext| ext == "txt"))
+            .map_err(|e| format!("export cohort {}: {e}", path.display()))?;
+        let name = path.file_name().and_then(|n| n.to_str()).ok_or("invalid cohort filename")?;
+        relax_compiler::pack::write_atomic(path.parent().unwrap(), name, &data).map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    Ok(())
 }
 
 /// A failed child publication may have staged a complete CodeDB. Carry only files
@@ -424,30 +555,75 @@ mod tests {
     }
 
     #[test]
+    fn pack_zero_takes_app_paths_within_the_board_budget() {
+        let owned = app_owned("makepad_dso");
+        assert!(owned("makepad_dso::panels::Panels::draw") && owned("<makepad_dso::App as makepad_widgets::AppMain>::handle_event"));
+        assert!(!owned("makepad_dso_fpga::read") && !owned("makepad_widgets::View::draw") && !owned("alloc::vec::Vec<makepad_dso::Trace>::push"));
+        assert!(cold_path("<makepad_dso::Trace as core::fmt::Debug>::fmt") && cold_path("std::panicking::begin_panic"));
+        assert!(!cold_path("makepad_dso::fpga::arm_trigger"));
+        assert_eq!(pack0_budget(MakepadOsTarget::Arm64Llsc), 24 << 20);
+        assert!(pack0_budget(MakepadOsTarget::Arm64Lse) > pack0_budget(MakepadOsTarget::Arm64Llsc));
+    }
+
+    #[test]
     fn startup_cohort_mixes_exact_names_and_full_device_digests() {
         let a = Digest32([0xab; 32]);
         let b = Digest32([0xcd; 32]);
-        let names = [("app::main", b), ("app::draw", a), ("app::draw", b)];
+        let names = || Ok(vec![("app::main", b), ("app::draw", a), ("app::draw", b)]);
         let list = format!("\n{}\r\n app::main \nremoved\n{}\n", "aB".repeat(32), "cd".repeat(32));
-        assert_eq!(startup_symbols(&list, &names).unwrap(), [a, b, b]);
-        assert!(startup_symbols("app::draw", &names).is_err());
+        assert_eq!(startup_symbols(list.as_bytes(), names).unwrap(), [a, b, b]);
+        assert!(startup_symbols(b"app::draw", names).is_err());
+        let mut order = cohort::encode(&Digest32([7; 32]), 5, &[(4, b), (1, a)]);
+        assert_eq!(startup_symbols(&order, || panic!("binary cohort read the name table")).unwrap(), [b, a]);
+        order.pop();
+        assert!(startup_symbols(&order, names).is_err());
+        assert!(startup_symbols(b"RLXCOHO1", names).is_err());
     }
 
     #[test]
     fn only_a_wm_image_with_mounted_children_builds_their_domains() {
         let wm = find_prewarm_app("wm").unwrap();
         let dso = find_prewarm_app("dso").unwrap();
-        assert_eq!(canonical_apps(dso, |_| panic!()).unwrap(), [(PoolApp::Dso, dso)]);
-        assert_eq!(canonical_apps(wm, |_| false).unwrap(), [(PoolApp::Wm, wm)]);
-        let apps = canonical_apps(wm, |_| true).unwrap();
-        assert_eq!(apps.iter().map(|(app, _)| app.id()).collect::<Vec<_>>(), ["wm", "terminal", "msh", "mail", "calculator", "browser"]);
+        assert_eq!(canonical_apps(dso, &[], |_| panic!()).unwrap(), [(PoolApp::Dso, dso)]);
+        assert_eq!(canonical_apps(dso, &["wm"], |_| true).unwrap(), [(PoolApp::Dso, dso), (PoolApp::Wm, wm)]);
+        // The Rigol package: the Browser and no other child of the WM, or a refusal.
+        let browser = find_prewarm_app("browser").unwrap();
+        let unified = ["wm", "browser"];
+        assert_eq!(canonical_apps(dso, &unified, |_| true).unwrap(),
+            [(PoolApp::Dso, dso), (PoolApp::Wm, wm), (PoolApp::Child("browser"), browser)]);
+        assert!(canonical_apps(dso, &unified, |path| path != browser.manifest_path).unwrap_err().contains("apps/browser"));
+        assert_eq!(canonical_apps(wm, &[], |_| false).unwrap(), [(PoolApp::Wm, wm)]);
+        let apps = canonical_apps(wm, &[], |_| true).unwrap();
+        let ids: Vec<_> = apps.iter().map(|(app, _)| app.id()).collect();
+        assert_eq!(ids[..5], ["wm", "browser", "settings", "codedb", "aichat"]);
+        // every shipped child exactly once, the WM's own children among them
+        let children: Vec<_> = PoolApp::ALL.into_iter().filter(|a| matches!(a, PoolApp::Child(_))).collect();
+        assert_eq!(apps.len(), 1 + children.len());
+        for child in &children { assert_eq!(apps.iter().filter(|(app, _)| app == child).count(), 1, "{}", child.id()); }
+        for id in ["terminal", "msh", "mail", "calculator", "code", "files", "notes", "write", "splash", "counter"] {
+            assert!(ids.contains(&id), "{id}");
+        }
         for (app, spec) in &apps[1..] {
             assert_eq!(PoolApp::child(spec.package_name), Some(*app));
-            assert_eq!(spec.cargo_flags().is_empty(), matches!(app.id(), "terminal" | "browser"));
+            assert_eq!(app.child_spec(), Some(*spec));
+            assert_eq!(spec.cargo_flags().is_empty(), spec.cargo_features.is_empty(), "{}", app.id());
         }
         // a sparse WM pack without the browser's sources leaves it out
-        let apps = canonical_apps(wm, |path| path != "/src/apps/browser/Cargo.toml").unwrap();
+        let apps = canonical_apps(wm, &[], |path| path != "/src/apps/browser/Cargo.toml").unwrap();
         assert!(apps.iter().all(|(app, _)| app.id() != "browser"));
+    }
+
+    #[test]
+    fn the_scope_and_the_wm_beside_it_seal_with_one_rigol_table() {
+        use MakepadOsTarget::*;
+        // The scope's own bridge and the WM's network, codec, input and prewarm seams.
+        let rigol = exports(Arm64Llsc);
+        assert_eq!(rigol, DHO900_WM_HOST_C_ABI_EXPORTS);
+        for export in DHO900_HOST_C_ABI_EXPORTS.iter().chain(X86_WM_HOST_C_ABI_EXPORTS) {
+            assert!(rigol.contains(export), "{export:?}");
+        }
+        assert_eq!(exports(Arm64Lse), APPLE_WM_HOST_C_ABI_EXPORTS);
+        assert_eq!(exports(X86_64), X86_WM_HOST_C_ABI_EXPORTS);
     }
 
     #[test]
@@ -457,12 +633,12 @@ mod tests {
         let extra = PackIdentity { head: [4; 20], root: [5; 20], idx_trailer: [6; 40] };
         let mut seals = std::collections::BTreeSet::new();
         for (target, name, table) in [
-            (Arm64Llsc, "dso", DHO900_HOST_C_ABI_EXPORTS), (Arm64Lse, "dso", DHO900_HOST_C_ABI_EXPORTS),
+            (Arm64Llsc, "dso", DHO900_WM_HOST_C_ABI_EXPORTS), (Arm64Lse, "dso", APPLE_WM_HOST_C_ABI_EXPORTS),
             (Arm64Llsc, "wm", DHO900_WM_HOST_C_ABI_EXPORTS), (Arm64Lse, "wm", APPLE_WM_HOST_C_ABI_EXPORTS),
             (X86_64, "wm", X86_WM_HOST_C_ABI_EXPORTS),
         ] {
             let app = find_prewarm_app(name).unwrap();
-            assert_eq!(exports(target, app), table);
+            assert_eq!(exports(target), table);
             let (arch_id, arch) = if target == X86_64 { (ARCH_X86_64, "x86_64") } else { (ARCH_AARCH64, "aarch64") };
             let mut id = ExtractedJitIdentity {
                 pal_version: makepad_os_core::abi::KERNEL_PAL_VERSION, arch_id,
@@ -501,11 +677,11 @@ mod tests {
                 assert!(symbols.contains(entry), "{name} lacks {entry}");
             }
             for entry in ["__mkp_dho900_boot_flags", "__mkp_dho900_recover"] {
-                assert_eq!(symbols.contains(entry), name == "dso" || target == Arm64Llsc);
+                assert_eq!(symbols.contains(entry), target == Arm64Llsc);
             }
             assert!(!symbols.contains("snd_mixer_open"));
             let commercial = (name == "dso").then_some(extra);
-            let m = manifest(&id, arch, &abi, target, app, base, commercial);
+            let m = manifest(&id, arch, &abi, target, app, SourcePacks { base, commercial, apps: None });
             assert!(seals.insert(m.to_bytes()));
             assert_eq!(m.flags, 0);
             assert_eq!(m.app_id_hash, hash_app_id(&format!("makepad-{name}")));
@@ -640,7 +816,7 @@ mod tests {
             overlay_diff_sha256: [3; 32], provided_host_abi_sha256: [4; 32], codegen_opts_hash: codegen_opts_hash(false),
             startup_slot_count: 0, last_cold_compile_ms: 0, last_warm_load_ms: 0, crc32: 0,
         };
-        let packs = (PackIdentity { head: [1; 20], root: [2; 20], idx_trailer: [3; 40] }, None);
+        let packs = SourcePacks { base: PackIdentity { head: [1; 20], root: [2; 20], idx_trailer: [3; 40] }, commercial: None, apps: None };
         let seal = receiver_app_seal(&manifest, PoolApp::Wm, target, packs, &[], std_source::DIGEST, [5; 32]).unwrap();
         assert!(receiver_app_seal(&manifest, PoolApp::Dso, target, packs, &[], std_source::DIGEST, [5; 32]).is_err(), "no commercial pack for the scope");
         let child = PoolApp::child("makepad-app-terminal").unwrap();
@@ -649,20 +825,21 @@ mod tests {
         assert_eq!(child_seal, child.child_seal(partition, &seal).unwrap());
         // The shipping profile uses Schema 3. Prove the installer emits an
         // ordered startup prefix and imports it into a fresh store on boot 1.
-        {
+        let check_release_archive = {
             use makepad_os_core::{
                 jit_cache_pack::V2Reader,
-                pool_wire::{blocks::decode_blocks, fast::{FastRows, FastStartupFn}, image::{ColdDigest, ImageHead, ImageLaunch, ImageSection, MetaBlock},
-                    page::Catalog, frame::{PackLayout, PackTables}},
+                pool_wire::{blocks::decode_blocks, fast::{FastRows, FastStartupFn},
+                    image::{ColdDigest, ImageHead, ImageLaunch, ImageSection, MetaBlock, OPT_BASELINE_O3_COMPLETE},
+                    page::Catalog, frame::{PackLayout, PackTables}, index::PackEntry, record::{startup::Body, TargetArch}},
             };
             use relax_compiler::cache::pool_pack::WireSha;
             let release = scratch.0.join("release");
             fs::create_dir(&release).unwrap();
-            let path = release.join("startup");
+            let path = release.join("wm.txt");
             let source = release.join("app.rs");
             fs::write(&source, r#"#![no_std]
                 #[inline(never)] fn first(x: u64) -> u64 { x^9 }
-                #[inline(never)] fn second(x: u64) -> u64 { x&3 }
+                #[cold] #[inline(never)] fn second(x: u64) -> u64 { x&3 }
                 #[inline(never)] fn leaf(x: u64) -> (u64, &'static [u8; 8]) { (x^7, b"constant") }
                 pub fn main(){let _x=leaf(first(second(9)));}"#).unwrap();
             let mut observed = load_app("app", &source);
@@ -673,69 +850,136 @@ mod tests {
             let (main_name, main) = symbol("main");
             let hex = leaf.0.iter().map(|b| format!("{b:02x}")).collect::<String>();
             fs::write(&path, format!("{hex}\n{main_name}\nremoved\n{hex}\n")).unwrap();
+            assert_eq!(startup_symbols(&fs::read(&path).unwrap(), || probe.startup_names()).unwrap(), [leaf, main, leaf]);
+            // Pack 0 places compulsory launch roots before the observed cohort.
+            // The export names the resulting physical winners, once each.
+            let physical = [main, leaf];
+            assert_eq!(cohort_input(Some(&release), PoolApp::Wm, &seal, true).as_ref(), Some(&path));
+            assert!(cohort_input(Some(&path), child, &child_seal, false).is_none());
+            assert!(cohort_input(Some(&release), child, &child_seal, false).is_none());
+            let device = cohort::path(&release, &child_seal.key);
+            fs::create_dir(device.parent().unwrap()).unwrap();
+            fs::write(&device, cohort::encode(&Digest32([8; 32]), 3, &[(2, leaf)])).unwrap();
+            assert_eq!(cohort_input(device.parent(), child, &child_seal, false).as_ref(), Some(&device));
+            // The archive assigns its own page identity even without a recorded prefix.
+            let plain = release.join("plain");
+            fs::create_dir(&plain).unwrap();
+            let mut initial = load_app("app", &source);
+            let fresh = plain.join("code");
+            publish_app(target, &mut initial, plain.join("rows"), &fresh, seal, &Default::default(), (PoolApp::Wm, "makepad-app-wm"), None).unwrap();
+            let initial_order = plain.join("wm.order");
+            write_pool(&fresh, &[], &plain.join("pool.pack"), &[(seal, initial_order.clone())]).unwrap();
+            assert_eq!(cohort::decode_symbols(&fs::read(initial_order).unwrap()).unwrap(), [main]);
             let code = release.join("code");
             let mut app = load_app("app", &source);
-            publish_app(target, &mut app, release.join("rows"), &code, seal, &Default::default(), PoolApp::Wm, Some(&path)).unwrap();
-            let archive = release.join("pool.pack");
-            write_pool(&code, &[], &archive).unwrap();
-            let data = fs::read(&archive).unwrap();
-            let mut wire = V2Reader::open(&data[..]).unwrap();
-            let root = wire.read_vec().unwrap();
-            let catalog = Catalog::decode(&root, wire.head().root, &WireSha).unwrap();
-            let page = catalog.pages().next().unwrap().unwrap();
-            assert_eq!(page.ref_count, 2);
-            let hot = catalog.page_packs(&page).next().unwrap().unwrap().pack_id;
-            let mut pack = None;
-            for _ in 0..page.ref_count {
-                let id = wire.current().unwrap().id;
-                let bytes = wire.read_vec().unwrap();
-                if id == hot { pack = Some(bytes); }
-            }
-            let pack = pack.unwrap();
-            let bytes = wire.read_vec().unwrap();
-            wire.finish().unwrap();
-            let head = ImageHead::open(&bytes, &page, &WireSha).unwrap();
-            let section = |s| {
-                let r = head.range(s);
-                &bytes[r.start as usize..r.end as usize]
+            publish_app(target, &mut app, release.join("rows"), &code, seal, &Default::default(), (PoolApp::Wm, "makepad-app-wm"), Some(&path)).unwrap();
+            let verify_sealed = move |page: &PageEntry, bytes: &[u8], pack: &[u8], binary: &[u8]| {
+                let head = ImageHead::open(bytes, page, &WireSha).unwrap();
+                assert_ne!(head.optional & OPT_BASELINE_O3_COMPLETE, 0);
+                assert_eq!(binary, cohort::encode(&cohort::identity(page), head.total_syms(), &[(0, main), (1, leaf)]));
+                let section = |s| {
+                    let r = head.range(s);
+                    &bytes[r.start as usize..r.end as usize]
+                };
+                let launch = ImageLaunch::decode(section(ImageSection::FastLaunch)).unwrap();
+                assert_eq!(launch.head.seal, seal);
+                assert_eq!(launch.head.mapped_o1, 1, "the intentional cold exclusion stays at O1");
+                assert_eq!(launch.head.startup_slot_count, 2);
+                let digests = FastRows::<ColdDigest>::decode(section(ImageSection::FastColdDigests)).unwrap();
+                assert_eq!([digests.get(0).unwrap().sym, digests.get(1).unwrap().sym], physical);
+                assert!(digests.get(2).unwrap().sym < digests.get(3).unwrap().sym);
+                let meta = decode_blocks(section(ImageSection::FastColdMeta)).unwrap();
+                let meta = MetaBlock::new(&meta).unwrap();
+                let end = meta.rows().take(2).map(|m| m.proof_off + u64::from(m.proof_len)).max().unwrap();
+                assert!(meta.rows().skip(2).all(|m| m.pack_idx == 1 && m.proof_off >= end));
+                let startup = FastRows::<FastStartupFn>::decode(section(ImageSection::FastStartupFns)).unwrap();
+                assert_eq!(launch.pack_heads.get(0).unwrap(), relax_compiler::cache::pool_pack::digest(&pack[..PackLayout::HEAD_LEN]));
+                let layout = PackLayout::parse(&pack[..PackLayout::HEAD_LEN], pack.len() as u64).unwrap();
+                let (a, b) = layout.tables_range();
+                let tables = PackTables::parse(&layout, &pack[a as usize..b as usize], &WireSha).unwrap();
+                assert_eq!(tables.record_count(), 2);
+                let mut raw = Vec::new();
+                for frame in tables.frames() {
+                    let at = raw.len();
+                    raw.resize(at + frame.raw_len as usize, 0);
+                    let stored = &pack[frame.stored_off as usize..(frame.stored_off + frame.stored_len) as usize];
+                    tables.decode_frame(frame.frame_id, stored, &WireSha, &mut raw[at..]).unwrap();
+                }
+                for i in 0..2 {
+                    let row = startup.get(i).unwrap();
+                    assert_eq!((row.slot_id, row.pack_idx), (i as u32, 0));
+                    let record = tables.record(i as u64).unwrap();
+                    assert_eq!(record.id, row.object_id);
+                    let bytes = &raw[record.stream_off as usize..(record.stream_off + record.len) as usize];
+                    let body = Body::decode(bytes, row.slot_id, row.object_id, launch.head.sealed_inputs, TargetArch::Aarch64, head.total_syms()).unwrap();
+                    assert_eq!(body.row.sym, digests.get(i).unwrap().sym);
+                    assert_eq!(body.row.pack_idx, 1);
+                }
             };
-            let launch = ImageLaunch::decode(section(ImageSection::FastLaunch)).unwrap();
-            assert_eq!(launch.head.seal, seal);
-            assert_eq!(launch.head.startup_slot_count, 2);
-            let digests = FastRows::<ColdDigest>::decode(section(ImageSection::FastColdDigests)).unwrap();
-            assert_eq!([digests.get(0).unwrap().sym, digests.get(1).unwrap().sym], [leaf, main]);
-            assert!(digests.get(2).unwrap().sym < digests.get(3).unwrap().sym);
-            let meta = decode_blocks(section(ImageSection::FastColdMeta)).unwrap();
-            let meta = MetaBlock::new(&meta).unwrap();
-            let end = meta.rows().take(2).map(|m| m.proof_off + u64::from(m.proof_len)).max().unwrap();
-            assert!(meta.rows().skip(2).all(|m| m.pack_idx == 1 && m.proof_off >= end));
-            let startup = FastRows::<FastStartupFn>::decode(section(ImageSection::FastStartupFns)).unwrap();
-            assert_eq!(launch.pack_heads.get(0).unwrap(), relax_compiler::cache::pool_pack::digest(&pack[..PackLayout::HEAD_LEN]));
-            let layout = PackLayout::parse(&pack[..PackLayout::HEAD_LEN], pack.len() as u64).unwrap();
-            let (a, b) = layout.tables_range();
-            let tables = PackTables::parse(&layout, &pack[a as usize..b as usize], &WireSha).unwrap();
-            assert_eq!(tables.record_count(), 2);
-            for i in 0..2 {
-                let row = startup.get(i).unwrap();
-                assert_eq!((row.slot_id, row.pack_idx), (i as u32, 0));
-                assert_eq!(tables.record(i as u64).unwrap().id, row.object_id);
+            // Check both the producer's pinned page and the normalized archive.
+            {
+                use makepad_os_core::pool_wire::{PoolFile, PoolFileKind};
+                let reader = relax_compiler::store::desktop_pool(&code).unwrap();
+                let lease = reader.pin_generation().unwrap().unwrap();
+                let tuple = lease.selector().current;
+                let root = relax_compiler::cache::pool_pack::read_root(&*reader, &lease, tuple, &NeverCancel).unwrap();
+                let catalog = Catalog::decode(&root, tuple, &WireSha).unwrap();
+                let page = catalog.pages().next().unwrap().unwrap();
+                let first = catalog.page_packs(&page).next().unwrap().unwrap();
+                assert_eq!(first.pack_flags, PackEntry::STARTUP);
+                let map = |kind, id| reader.map_file(&lease, PoolFile { kind, id }).unwrap().unwrap();
+                let bytes = map(PoolFileKind::Index, page.file);
+                let pack = map(PoolFileKind::Pack, first.pack_id);
+                let extract = |text| export_cohort(&*reader, &lease, &page, &seal, &page, text).unwrap();
+                verify_sealed(&page, bytes.as_ref().as_ref(), pack.as_ref().as_ref(), &extract(false));
+                assert_eq!(startup_symbols(&extract(true), || Ok(Vec::new())).unwrap(), physical);
             }
-            let mut disk = vec![0; BLOCKS * STORE_BLOCK_SIZE];
-            let mut work = vec![0; workspace_len(BLOCKS as u64)];
-            let mut store = Store::format(disk.as_mut_slice(), &mut work).unwrap();
-            let mut bounce = vec![0; STORE_BLOCK_SIZE];
-            let outcome = import_v2(&mut store, &data[..], partition, ImportMode::Merge, &mut bounce, &NeverCancel).unwrap();
-            assert!(matches!(outcome, ImportOutcome::Committed { .. }));
-        }
+            move || {
+                let archive = release.join("pool.pack");
+                let order = release.join("wm.order");
+                let text = release.join("export.txt");
+                write_pool(&code, &[], &archive, &[(seal, order.clone()), (seal, text.clone())]).unwrap();
+                assert_eq!(cohort_input(Some(&release), PoolApp::Wm, &seal, true).as_ref(), Some(&order));
+                assert_eq!(startup_symbols(&fs::read(&text).unwrap(), || Ok(Vec::new())).unwrap(), physical);
+                assert_eq!(cohort::load_symbols(&order), physical);
+                let data = fs::read(&archive).unwrap();
+                let mut wire = V2Reader::open(&data[..]).unwrap();
+                let root = wire.read_vec().unwrap();
+                let catalog = Catalog::decode(&root, wire.head().root, &WireSha).unwrap();
+                let page = catalog.pages().next().unwrap().unwrap();
+                assert_eq!(page.ref_count, 2);
+                let mut packs = catalog.page_packs(&page);
+                let first = packs.next().unwrap().unwrap();
+                assert_eq!(first.pack_flags, PackEntry::STARTUP);
+                assert_eq!(packs.next().unwrap().unwrap().pack_flags, 0);
+                let hot = first.pack_id;
+                let mut pack = None;
+                for _ in 0..page.ref_count {
+                    let id = wire.current().unwrap().id;
+                    let bytes = wire.read_vec().unwrap();
+                    if id == hot { pack = Some(bytes); }
+                }
+                let pack = pack.unwrap();
+                let bytes = wire.read_vec().unwrap();
+                wire.finish().unwrap();
+                verify_sealed(&page, &bytes, &pack, &fs::read(&order).unwrap());
+                let mut disk = vec![0; BLOCKS * STORE_BLOCK_SIZE];
+                let mut work = vec![0; workspace_len(BLOCKS as u64)];
+                let mut store = Store::format(disk.as_mut_slice(), &mut work).unwrap();
+                let mut bounce = vec![0; STORE_BLOCK_SIZE];
+                let outcome = import_v2(&mut store, &data[..], partition, ImportMode::Merge, &mut bounce, &NeverCancel).unwrap();
+                assert!(matches!(outcome, ImportOutcome::Committed { .. }));
+            }
+        };
         // Keep exercising the legacy Index, FastBindings, initializer and
         // mixed-app re-export paths using an editable Schema 2 profile.
         let (mut seal, mut child_seal) = (seal, child_seal);
         seal.key.profile_digest = Digest32([9; 32]);
         child_seal.key.profile_digest = seal.key.profile_digest;
         let mut fresh = load_app("app", &source);
-        let (generation, mut files) = publish_app(target, &mut fresh, scratch.0.join("pool-rows"), &pool, seal, &Default::default(), PoolApp::Wm, None).unwrap();
+        let (generation, mut files) = publish_app(target, &mut fresh, scratch.0.join("pool-rows"), &pool, seal, &Default::default(), (PoolApp::Wm, "makepad-app-wm"), None).unwrap();
         let archive = scratch.0.join("pool.pack");
-        write_pool(&pool, &[], &archive).unwrap();
+        write_pool(&pool, &[], &archive, &[]).unwrap();
         let wm_archive = fs::read(&archive).unwrap();
         assert!(wm_archive.starts_with(&V2_MAGIC));
         let cache = JitCache::unpack_codedb(&pack_codedb(&scratch.0, &files).unwrap()).unwrap();
@@ -755,8 +999,10 @@ mod tests {
         assert!(cache.iter().all(|(key, _)| is_warm_key(key) && key.starts_with(CODEDB_DIR)));
         let PoolState::Warm { current, .. } = inspect_pool_store(&mut store, target.tag(), child.id()).unwrap() else { panic!() };
         assert_eq!(current.app, None);
-        let mut domain = load_app("terminal", &terminal);
-        let (next, child_files) = publish_app(target, &mut domain, scratch.0.join("pool-rows"), &pool, child_seal, &Default::default(), child, None).unwrap();
+        // The child's own function enters the startup closure by crate
+        // name. The synthetic WM dependency stays cold.
+        let mut domain = load_app("makepad_app_terminal", &terminal);
+        let (next, child_files) = publish_app(target, &mut domain, scratch.0.join("pool-rows"), &pool, child_seal, &Default::default(), (child, "makepad-app-terminal"), None).unwrap();
         files.extend(child_files);
         codegen_id::set_target_key_override(old);
         assert!(next > generation);
@@ -770,7 +1016,7 @@ mod tests {
             assert_eq!(recipe.startup.iter().count(), usize::from(expected == child_seal));
             assert_eq!(recipe.cold.iter().count(), usize::from(expected == seal));
         }
-        write_pool(&pool, &[], &archive).unwrap();
+        write_pool(&pool, &[], &archive, &[]).unwrap();
         let data = fs::read(&archive).unwrap();
         assert!(import_v2(&mut store, &data[..data.len() - 1], partition, ImportMode::Merge, &mut bounce, &NeverCancel).is_err());
         use makepad_os_core::pool_wire::{fast::FastLaunch, index::Section, WireError};
@@ -892,7 +1138,7 @@ mod tests {
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(path, bytes).unwrap();
         }
-        for (expected, name) in [(seal, "app"), (child_seal, "terminal")] {
+        for (expected, name) in [(seal, "app"), (child_seal, "makepad_app_terminal")] {
             let source = makepad_os_core::pool_wire::SourceFence { sequence: reader.source_sequence() + 1, seal: expected.source_seal };
             let dir = codedb::DirectoryStore::partition(&installed, &expected).unwrap();
             let store = || codedb::DirectoryStore::new(&dir, Arc::new(std::sync::RwLock::new(source)));
@@ -949,5 +1195,6 @@ mod tests {
         let pack = wire.entries()[1];
         store.put_kv(pack.key().unwrap().as_bytes(), &vec![0; pack.len as usize - 1]).unwrap();
         assert!(inspect_pool_store(&mut store, target.tag(), "wm").is_err(), "a cut pack");
+        check_release_archive();
     }
 }

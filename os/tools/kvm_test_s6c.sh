@@ -98,7 +98,9 @@ done
 
 (cd "$OS/kernel"   && cargo --config 'target.x86_64-unknown-none.rustflags=["-Dwarnings"]' build --offline --release --target x86_64-unknown-none --target-dir "$PROD_TARGET")
 (cd "$OS/kvm_run"  && RUSTFLAGS="-D warnings" cargo build --offline --release --target-dir "$VMM_TARGET")
-(cd "$OS/jit_host" && cargo --config 'target.x86_64-unknown-linux-gnu.rustflags=["-Dwarnings"]' build --offline --release --target x86_64-unknown-linux-gnu --features selftest --target-dir "$JIT_TARGET")
+# This gate inspects the linked HAL symbols with nm. Keep them in the
+# selftest image only, leaving the shipping profile's strip policy intact.
+(cd "$OS/jit_host" && CARGO_PROFILE_RELEASE_STRIP=none cargo --config 'target.x86_64-unknown-linux-gnu.rustflags=["-Dwarnings"]' build --offline --release --target x86_64-unknown-linux-gnu --features selftest --target-dir "$JIT_TARGET")
 
 KERNEL="$PROD_TARGET/x86_64-unknown-none/release/makepados"
 JIT="$JIT_TARGET/x86_64-unknown-linux-gnu/release/makepad-jit"

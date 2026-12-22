@@ -4,6 +4,7 @@
 //! | GPA | Device | Interrupt id |
 //! |---|---|---|
 //! | `0x0800_0000` | GICv3 distributor, then from `0x080a_0000` one redistributor per vCPU | |
+//! | | or, where guests have no `ICC_*_EL1`, a GICv2: its CPU interface from `0x0801_0000` | |
 //! | `0x0900_0000` | 16550A UART with 32-bit registers (`ttyS0`) | 36 |
 //! | `0x0a00_0000` | VirtIO-MMIO: one 4 KiB window per [`DeviceSlot`], in slot order | 37 + slot |
 //! | `0x0b00_0000` | optional PCI ECAM, bus 0 | |
@@ -16,10 +17,10 @@
 //! `CPU_ON` ([`boot_regs`]).
 
 use crate::arm64::fdt::{serial_path, Fdt, GIC_PHANDLE};
-use crate::arm64::gic::GICR_STRIDE;
+use crate::arm64::gic::{Version, GICC_SIZE, GICD_V2_SIZE, GICR_STRIDE};
 use crate::arm64::image::{BootLayout, DTB_MAX};
-use crate::arm64::pci::{Pcie, ECAM_BASE, INTX};
-use crate::guest_mem::{GuestMemory, RamLayout, VIRTIO_MMIO_SLOTS, VIRTIO_MMIO_STRIDE};
+use crate::arm64::pci::{PcieRoot, ECAM_BASE, INTX};
+use crate::guest_mem::{GuestMemory, VIRTIO_MMIO_SLOTS, VIRTIO_MMIO_STRIDE};
 use crate::machine::{LinuxDevices, LinuxMachineArm64, LinuxVmConfig, VcpuStep};
 use crate::serial::COM1_GSI;
 use crate::virtio_gpu::VirtioGpu;
@@ -31,6 +32,7 @@ use makepad_os_core::hv::{vcpu_mpidr, VcpuRegsArm64, HV_MAX_VCPUS_PER_VM};
 use std::sync::Arc;
 
 pub const GICD_BASE: u64 = 0x0800_0000;
+pub const GICC_BASE: u64 = 0x0801_0000;
 pub const GICR_BASE: u64 = 0x080a_0000;
 pub const UART_BASE: u64 = 0x0900_0000;
 pub const UART_SIZE: u64 = 0x1000;
@@ -43,11 +45,14 @@ pub const PSTATE_EL1H_DAIF: u64 = 0x3c5;
 const SPI_BASE: u32 = 32;
 /// Linux's arm64 `COMMAND_LINE_SIZE`, the terminating NUL included.
 const CMDLINE_SIZE: usize = 2048;
+/// Linux's console before its drivers: the UART `stdout-path` names.
+const EARLYCON: &str = "earlycon";
 
+const _: () = assert!(GICD_BASE + GICD_V2_SIZE <= GICC_BASE && GICC_BASE + GICC_SIZE <= GICR_BASE);
 const _: () = assert!(GICR_BASE + GICR_STRIDE * HV_MAX_VCPUS_PER_VM as u64 <= UART_BASE);
 const _: () = assert!(UART_BASE + UART_SIZE <= VIRTIO_BASE);
 const _: () = assert!(VIRTIO_BASE + VIRTIO_MMIO_SLOTS * VIRTIO_MMIO_STRIDE <= ECAM_BASE);
-const _: () = assert!(INTX > virtio_intid(DeviceSlot::Net) && INTX < 64);
+const _: () = assert!(virtio_intid(DeviceSlot::Net) < INTX && INTX < virtio_intid(DeviceSlot::LeaseFs) && virtio_intid(DeviceSlot::LeaseFs) < 64);
 
 pub const fn virtio_gpa(slot: DeviceSlot) -> u64 {
     VIRTIO_BASE + slot as u64 * VIRTIO_MMIO_STRIDE
@@ -59,9 +64,7 @@ pub const fn virtio_intid(slot: DeviceSlot) -> u32 {
 
 /// The VirtIO slot whose window holds `gpa`, with the offset into it.
 pub fn virtio_slot_at(gpa: u64) -> Option<(DeviceSlot, u64)> {
-    let offset = gpa.checked_sub(VIRTIO_BASE)?;
-    let slot = DeviceSlot::ALL.get(usize::try_from(offset / VIRTIO_MMIO_STRIDE).ok()?)?;
-    Some((*slot, offset % VIRTIO_MMIO_STRIDE))
+    DeviceSlot::from_offset(gpa.checked_sub(VIRTIO_BASE)?)
 }
 
 pub struct LinuxBootSpecArm64<'a> {
@@ -71,6 +74,7 @@ pub struct LinuxBootSpecArm64<'a> {
     /// Bytes of RAM from [`RAM_BASE`], one slot of the guest's memory.
     pub ram_bytes: u64,
     pub vcpu_count: u32,
+    pub gic: Version,
     /// The VirtIO-MMIO slots the machine fills.
     pub virtio: &'a [DeviceSlot],
 }
@@ -99,7 +103,11 @@ pub fn image_header(kernel: &[u8]) -> Result<ImageHeader, VmmError> {
 
 /// Copies the kernel, the initrd and the device tree into RAM and returns vCPU 0's registers.
 pub fn load_linux_arm64(mem: &mut GuestMemory, spec: &LinuxBootSpecArm64<'_>) -> Result<LoadedLinuxArm64, VmmError> {
-    let (boot, tree) = boot_data(mem, spec, None)?;
+    load_with_pcie(mem, spec, None)
+}
+
+pub(crate) fn load_with_pcie(mem: &mut GuestMemory, spec: &LinuxBootSpecArm64<'_>, pci: Option<&PcieRoot>) -> Result<LoadedLinuxArm64, VmmError> {
+    let (boot, tree) = boot_data(mem, spec, pci)?;
     mem.write_bytes(boot.layout.kernel, spec.kernel)?;
     if let (Some(bytes), Some((start, _))) = (spec.initrd, boot.initrd) {
         mem.write_bytes(start, bytes)?;
@@ -108,7 +116,7 @@ pub fn load_linux_arm64(mem: &mut GuestMemory, spec: &LinuxBootSpecArm64<'_>) ->
     Ok(boot)
 }
 
-fn boot_data(mem: &GuestMemory, spec: &LinuxBootSpecArm64<'_>, pci: Option<&Pcie>) -> Result<(LoadedLinuxArm64, Vec<u8>), VmmError> {
+fn boot_data(mem: &GuestMemory, spec: &LinuxBootSpecArm64<'_>, pci: Option<&PcieRoot>) -> Result<(LoadedLinuxArm64, Vec<u8>), VmmError> {
     let header = image_header(spec.kernel)?;
     if spec.cmdline.len() >= CMDLINE_SIZE || spec.cmdline.contains('\0') {
         return Err(VmmError::Layout("command line exceeds Linux's 2047 bytes"));
@@ -121,7 +129,8 @@ fn boot_data(mem: &GuestMemory, spec: &LinuxBootSpecArm64<'_>, pci: Option<&Pcie
     }
     let layout = BootLayout::new(&header, spec.kernel.len() as u64, RAM_BASE).ok_or(VmmError::Layout("kernel exceeds RAM"))?;
     let initrd = spec.initrd.map(|bytes| (layout.initrd, layout.initrd.saturating_add(bytes.len() as u64)));
-    let tree = device_tree(spec, initrd, pci);
+    let cmdline = with_earlycon(spec.cmdline);
+    let tree = device_tree(spec, &cmdline, initrd, pci);
     if tree.len() as u64 > DTB_MAX {
         return Err(VmmError::Layout("device tree exceeds 2 MiB"));
     }
@@ -146,15 +155,26 @@ pub fn boot_regs(id: u32, pc: u64, x0: u64) -> VcpuRegsArm64 {
     regs
 }
 
-fn device_tree(spec: &LinuxBootSpecArm64<'_>, initrd: Option<(u64, u64)>, pci: Option<&Pcie>) -> Vec<u8> {
+/// A kernel that stops before its drivers are up says why only on an early console. A command
+/// line that names its own, or has no room left, stays as it is.
+fn with_earlycon(cmdline: &str) -> String {
+    let named = cmdline.split_ascii_whitespace().any(|arg| arg.split('=').next() == Some(EARLYCON));
+    if named || cmdline.len() + 1 + EARLYCON.len() >= CMDLINE_SIZE { return cmdline.into(); }
+    format!("{cmdline} {EARLYCON}").trim_start().into()
+}
+
+fn device_tree(spec: &LinuxBootSpecArm64<'_>, cmdline: &str, initrd: Option<(u64, u64)>, pci: Option<&PcieRoot>) -> Vec<u8> {
     let mut f = Fdt::default();
     f.root("makepad,linux-arm64");
     f.cells("interrupt-parent", &[GIC_PHANDLE]);
-    f.chosen(spec.cmdline, initrd, Some(&serial_path(UART_BASE)));
+    f.chosen(cmdline, initrd, Some(&serial_path(UART_BASE)));
     f.memory(RAM_BASE, spec.ram_bytes);
     f.cpus(spec.vcpu_count);
     f.psci();
-    f.gic_v3(GICD_BASE, GICR_BASE, spec.vcpu_count);
+    match spec.gic {
+        Version::V2 => f.gic_v2(GICD_BASE, GICC_BASE),
+        Version::V3 => f.gic_v3(GICD_BASE, GICR_BASE, spec.vcpu_count),
+    }
     f.timer();
     f.ns16550a(UART_BASE, UART_SIZE, UART_INTID);
     for &slot in spec.virtio {
@@ -164,8 +184,8 @@ fn device_tree(spec: &LinuxBootSpecArm64<'_>, initrd: Option<(u64, u64)>, pci: O
     f.finish()
 }
 
-/// An arm64 Linux machine with one PCI GPU on its interrupt bus. Only a
-/// GPU-enabled boot installs the device and publishes the PCI host in X0's DTB.
+/// A cold boot with a PCI GPU already installed on the same host bridge
+/// that a GPU-capable template publishes while its endpoint is vacant.
 pub struct GpuMachine {
     pub machine: LinuxMachineArm64,
 }
@@ -173,25 +193,14 @@ pub struct GpuMachine {
 impl GpuMachine {
     pub fn new(backend: &mut dyn HypervisorBackend, cfg: &LinuxVmConfig, kernel: &[u8], initrd: Option<&[u8]>,
         devices: LinuxDevices, counter_hz: u64, notify: Arc<Notify>, gpu: VirtioGpu) -> Result<Self, VmmError> {
-        let bits = backend.caps()?.phys_addr_bits;
-        let ram_bytes = RamLayout::for_ram_bytes(cfg.ram_bytes).total();
-        let slots = cfg.device_slots(devices.root_disk.is_some(), devices.data_disk.is_some(), devices.fs.is_some());
-        let mut machine = LinuxMachineArm64::new_with_notify(backend, cfg, kernel, initrd, devices, counter_hz, notify)?;
-        let pci = Pcie::new(gpu, &mut machine.mem, ram_bytes, bits)?;
-
-        // Finalize the reserved DTB block before first entry. The base machine
-        // has already loaded and bounds-checked both images and set up X0.
-        let spec = LinuxBootSpecArm64 { kernel, initrd, cmdline: &cfg.cmdline, ram_bytes, vcpu_count: cfg.vcpu_count, virtio: &slots };
-        let (boot, tree) = boot_data(&machine.mem, &spec, Some(&pci))?;
-        machine.mem.write_bytes(boot.layout.dtb, &tree)?;
-        machine.gic.bus = Some(Box::new(pci));
+        let mut machine = LinuxMachineArm64::new_with_pcie(backend, cfg, kernel, initrd, devices, counter_hz, notify)?;
+        machine.install_gpu(backend, gpu)?;
         Ok(Self { machine })
     }
 
     /// Retire asynchronous Venus completions before sampling interrupt lines
     /// or deciding to stay in WFI. The Venus wake callback must notify the VM.
     pub fn run_vcpu_once(&mut self, backend: &mut dyn HypervisorBackend, vcpu: u32, now_ns: u64) -> Result<VcpuStep, VmmError> {
-        if let Some(bus) = &mut self.machine.gic.bus { bus.poll(); }
         self.machine.run_vcpu_once(backend, vcpu, now_ns)
     }
 }
@@ -218,7 +227,7 @@ mod tests {
     }
 
     fn spec<'a>(kernel: &'a [u8], initrd: Option<&'a [u8]>, cmdline: &'a str, virtio: &'a [DeviceSlot]) -> LinuxBootSpecArm64<'a> {
-        LinuxBootSpecArm64 { kernel, initrd, cmdline, ram_bytes: RAM, vcpu_count: 3, virtio }
+        LinuxBootSpecArm64 { kernel, initrd, cmdline, ram_bytes: RAM, vcpu_count: 3, gic: Version::V3, virtio }
     }
 
     #[test]
@@ -241,7 +250,7 @@ mod tests {
         assert!(tree.find_by_compatible("pci-host-ecam-generic").is_none());
         assert!(tree.root().unwrap().is_compatible("makepad,linux-arm64"));
         assert_eq!(tree.root().unwrap().prop("interrupt-parent").unwrap().as_u32(), Some(GIC_PHANDLE));
-        assert_eq!(tree.chosen_bootargs(), Some("console=ttyS0"));
+        assert_eq!(tree.chosen_bootargs(), Some("console=ttyS0 earlycon"));
         assert_eq!(tree.chosen_stdout_path(), Some("/serial@9000000"));
         assert_eq!(tree.chosen_initrd(), loaded.initrd);
         let regions = tree.memory_regions();
@@ -275,7 +284,35 @@ mod tests {
         ]);
         assert_eq!(virtio_slot_at(0x0a00_4010), Some((DeviceSlot::Fs, 0x10)));
         assert_eq!(virtio_slot_at(0x0a00_6000), None);
+        assert_eq!(virtio_slot_at(0x0a00_7010), Some((DeviceSlot::LeaseFs, 0x10)));
         assert_eq!(virtio_slot_at(0x09ff_ffff), None);
+    }
+
+    #[test]
+    fn a_gicv2_guest_finds_its_cpu_interface_in_the_device_tree() {
+        let kernel = image(IMAGE_FLAGS_4K_ANYWHERE, 3 << 20);
+        let mut mem = ram();
+        let spec = LinuxBootSpecArm64 { gic: Version::V2, ..spec(&kernel, None, "", &[]) };
+        let loaded = load_linux_arm64(&mut mem, &spec).unwrap();
+        let tree = DtbView::parse(mem.slice(loaded.layout.dtb, DTB_MAX).unwrap()).unwrap();
+        assert!(tree.find_by_compatible("arm,gic-v3").is_none());
+        let gic = tree.find_by_compatible("arm,cortex-a15-gic").unwrap();
+        assert_eq!((gic.reg(0), gic.reg(1)), (Some((GICD_BASE, 0x1000)), Some((GICC_BASE, 0x2000))));
+        assert_eq!((gic.phandle(), gic.prop("#interrupt-cells").unwrap().as_u32()), (Some(GIC_PHANDLE), Some(3)));
+        assert!(gic.prop("interrupt-controller").is_some());
+        let uart = tree.find_by_compatible("ns16550a").unwrap();
+        assert_eq!(tree.interrupts(&uart).next().unwrap().gic_intid(), Some(36));
+    }
+
+    #[test]
+    fn earlycon_joins_a_command_line_that_names_none() {
+        assert_eq!(with_earlycon(""), "earlycon");
+        assert_eq!(with_earlycon("console=ttyS0 panic=1"), "console=ttyS0 panic=1 earlycon");
+        for own in ["earlycon", "earlycon=uart8250,mmio32,0x9000000 quiet"] {
+            assert_eq!(with_earlycon(own), own);
+        }
+        assert_eq!(with_earlycon(&"x".repeat(2038)).len(), 2047);
+        assert_eq!(with_earlycon(&"x".repeat(2039)).len(), 2039);
     }
 
     #[test]

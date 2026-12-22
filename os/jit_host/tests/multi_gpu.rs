@@ -4,7 +4,7 @@
 pub use makepad_os_core::abi::KernelPalTable;
 #[path = "apple_hwenc.rs"]
 pub mod encoder;
-pub use encoder::{domain, hwenc_bridge, register_host_symbol, zone_alloc};
+pub use encoder::{domain, hwenc_bridge, register_host_symbol, wm_authority, zone_alloc};
 pub use hwenc_bridge::topology;
 #[path = "../src/hwenc_desklink.rs"]
 pub mod hwenc_desklink;
@@ -26,6 +26,8 @@ pub mod perf_telemetry;
 pub mod hal_amd;
 #[path = "../src/hal_intel.rs"]
 pub mod hal_intel;
+#[path = "../src/hal_pci_window.rs"]
+mod hal_pci_window;
 #[path = "../src/gpu_registry.rs"]
 pub mod gpu_registry;
 #[path = "../src/gpu_bridge.rs"]

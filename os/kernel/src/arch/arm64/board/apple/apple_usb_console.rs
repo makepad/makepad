@@ -4,8 +4,8 @@ use super::apple_hw::{dma_sync, log_copy_from, Regs, Result};
 use alloc::vec::Vec;
 use core::mem::size_of;
 use super::apple_m0_contract::{
-    resolve_usb_dart_plan, UsbDartPlan, BUF_OFF, CAPACITY, EP_COUNT, EVENT_OFF, PING_CAP_AP_WDT_OK,
-    PING_CAP_REPORTED, TRB_OFF, TRB_STRIDE,
+    resolve_usb_dart_plan, UsbDartPlan, BUF_OFF, CAPACITY, EP_COUNT, EVENT_OFF, PING_CAP_HOTLOAD_OK,
+    TRB_OFF, TRB_STRIDE,
 };
 use apple_dart::dart::{decode_fault, DartFault};
 use makepad_os_apple_core::apple_dart::{self as dart, DartTables, DMA_SLAB_BYTES};
@@ -34,7 +34,6 @@ const GSTS: u32 = 0xc118;
 const GSTS_BUSERRADDRVLD: u32 = 1 << 4;
 /// Each allocation holds four contiguous 16 KiB DMA pages.
 const DMA_ORDER: usize = mm_heap::order_for(DMA_SLAB_BYTES, PAGE_SIZE_16K);
-const PING_CAP_HOTLOAD_OK: u32 = 1 << 3;
 const _: () = assert!(mm_heap::PAGE << DMA_ORDER == DMA_SLAB_BYTES && size_of::<DartTables>() == DMA_SLAB_BYTES);
 
 /// Stage-1 already powered and tuned this port. Keep the PHY out of reset across CSFTRST.
@@ -179,10 +178,8 @@ impl UsbConsole {
             refresh_system: None, store_put: None,
             probe_rx: [0; REQUEST_MAX],
             ram: info.memory, reserved: info.reserved_memory, fb: info.simplefb.map(|f| DtbMemRegion { base: f.phys_base, size: f.size }),
-            // Ping detail as Stage-1 gives it: chip, MMU on, EL1.
-            epoch: now as u32, capability: u32::from(chip) << 16 | PING_CAP_REPORTED | (1 << 2) | 1
-                | if kexec_allowed { PING_CAP_HOTLOAD_OK } else { 0 }
-                | if super::apple_wdt::ap_wdt_ok() { PING_CAP_AP_WDT_OK } else { 0 }, fault_check: now, fault: None, reboot: false, host_ota_contact: false,
+            epoch: now as u32, capability: super::stage2_ping(chip, kexec_allowed),
+            fault_check: now, fault: None, reboot: false, host_ota_contact: false,
         };
         let started = (|| {
             warm_reset(regs)?;

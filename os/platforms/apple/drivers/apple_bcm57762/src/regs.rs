@@ -130,9 +130,8 @@ pub struct TxBd {
 impl TxBd {
     pub(crate) fn put(&self, ring: &impl DmaMem, index: u16) {
         let off = usize::from(index) * size_of::<Self>();
-        for (i, word) in [self.addr_hi, self.addr_lo, self.len_flags, self.vlan_tag].into_iter().enumerate() {
-            ring.w32(off + 4 * i, word);
-        }
+        let words = [self.addr_hi, self.addr_lo, self.len_flags, self.vlan_tag];
+        ring.write(off, words.map(u32::to_le_bytes).as_flattened());
     }
 }
 
@@ -162,15 +161,16 @@ impl RxBd {
             self.reserved,
             self.opaque,
         ];
-        for (i, word) in words.into_iter().enumerate() {
-            ring.w32(off + 4 * i, word);
-        }
+        ring.write(off, words.map(u32::to_le_bytes).as_flattened());
     }
 
     pub(crate) fn get(ring: &impl DmaMem, index: u16) -> Self {
         let off = usize::from(index) * size_of::<Self>();
+        // The device has published this return. Synchronize its cache line only once.
+        let mut words = [[0; 4]; 8];
+        ring.read(off, words.as_flattened_mut());
         let [addr_hi, addr_lo, idx_len, type_flags, ip_tcp_csum, err_vlan, reserved, opaque] =
-            core::array::from_fn(|i| ring.r32(off + 4 * i));
+            words.map(u32::from_le_bytes);
         Self { addr_hi, addr_lo, idx_len, type_flags, ip_tcp_csum, err_vlan, reserved, opaque }
     }
 }

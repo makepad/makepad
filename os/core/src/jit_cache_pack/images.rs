@@ -160,6 +160,10 @@ pub(crate) enum Transfer<'a> {
     Paged(Catalog<'a>),
 }
 
+fn partition(key: AppKey) -> Result<PoolTarget, ArchiveError> {
+    PoolTarget::ALL.into_iter().find(|t| t.digest() == key.target_triple_digest).ok_or(ArchiveError::AppRefused(key))
+}
+
 impl<'a> Transfer<'a> {
     pub(crate) fn decode(root: &'a [u8], tuple: GenTuple, cancel: &dyn Cancel) -> Result<Self, ArchiveError> {
         Ok(if index_schema(root) == Some(PAGED_SCHEMA) {
@@ -176,18 +180,38 @@ impl<'a> Transfer<'a> {
         })
     }
 
-    pub(super) fn pack_count(self) -> u64 {
+    pub(crate) fn pack_count(self) -> u64 {
         match self {
             Self::Flat(index) => index.count(Section::Packs),
             Self::Paged(catalog) => catalog.pack_count(),
         }
     }
 
-    pub(super) fn pack(self, i: u64) -> Result<PackEntry, WireError> {
+    pub(crate) fn pack(self, i: u64) -> Result<PackEntry, WireError> {
         match self {
             Self::Flat(index) => index.pack(i),
             Self::Paged(catalog) => catalog.pack(i),
         }
+    }
+
+    pub(crate) fn pack_mode(self, id: FileId16) -> Result<PackMode, ArchiveError> {
+        let i = pack_number(self, id).ok_or(ArchiveError::MissingPack(id))?;
+        // Index::pack admits only ordinary packs. A sealed pack belongs to
+        // one image's slot namespace, even when other packs are shared.
+        if self.pack(i as u64)?.pack_flags == 0 { return Ok(PackMode::Standard); }
+        let Self::Paged(catalog) = self else { return Err(invalid("ordinary index pack")); };
+        let mut owner = None;
+        for page in catalog.pages() {
+            let page = page?;
+            for (ordinal, p) in catalog.page_packs(&page).enumerate() {
+                if p?.pack_id != id { continue; }
+                if ordinal != 0 || page.kind != PageKind::Image || owner.replace(page.key).is_some() {
+                    return Err(invalid("startup pack owner"));
+                }
+            }
+        }
+        let key = owner.ok_or(ArchiveError::Extra("unreferenced pack"))?;
+        Ok(PackMode::Startup { arch: partition(key)?.arch() })
     }
 
     pub(super) fn check(self, entries: &[V2Entry], target: PoolTarget, cancel: &dyn Cancel) -> Result<u64, ArchiveError> {
@@ -277,22 +301,8 @@ impl<'a> Transfer<'a> {
                         }
                         PageFeed::Image(ingest) => {
                             let head = ingest.finish()?;
-                            let mut required = 0;
-                            let partition = PoolTarget::ALL.into_iter().find(|t| t.digest() == page.key.target_triple_digest)
-                                .ok_or(ArchiveError::AppRefused(page.key))?;
-                            let report = fast::check_tables(&catalog, &page, &head, cancel, shared.then_some(&mut claims.initializers),
-                                &mut |offset: u64, out: &mut [u8]| pages.read(&key, &e, offset, out),
-                                &mut |id: FileId16, digest: Digest32| {
-                                    let pack = fast::frames_of(frames, id)?;
-                                    if pack.head_sha != digest { return Err(ArchiveError::Digest("fast pack header")); }
-                                    if pack.architectures & !(1 << (partition.arch() as u16)) != 0 {
-                                        return Err(ArchiveError::AppRefused(page.key));
-                                    }
-                                    required |= pack.required;
-                                    Ok(())
-                                },
-                                &mut |loc: FrameLocator, target: LocatorTarget| Ok(fast::frames_of(frames, loc.pack_id)?.check_target(&loc, target)?))?;
-                            check_target(&report, partition, required)?;
+                            let report = fast::check_received(&catalog, &page, &head, cancel, shared.then_some(&mut claims.initializers),
+                                &mut |offset, out| pages.read(&key, &e, offset, out), frames, |_| {})?;
                             let mut read = |offset, out: &mut [u8]| pages.read(&key, &e, offset, out);
                             each(Imported::Image(&report, fast::Inspection { head: &head, read: &mut read }))?;
                         }
@@ -320,6 +330,35 @@ impl<'a> Transfer<'a> {
         reader.finish()?;
         Ok(out)
     }
+}
+
+/// Inspect schema 3 directly in a mounted image. Stream the first pass
+/// through the store cursor (including its CRC), then reread bounded spans.
+pub(crate) fn inspect_stored_image<D: BlockDevice>(store: &mut Store<'_, D>, catalog: &Catalog<'_>, page: &PageEntry,
+    frames: &[(FileId16, PackFrames)], used: &mut [bool], bounce: &mut [u8]) -> Result<Option<ImageReport>, ArchiveError> {
+    let key = PoolKey::of(PoolFile { kind: PoolFileKind::Index, id: page.file });
+    let snapshot = store.snapshot_kv(key.as_bytes())?;
+    if u64::from(snapshot.byte_len) != page.file_len { return Err(invalid("pool file length")); }
+    let mut cursor = store.open_kv_read(key.as_bytes())?;
+    let mut ingest = fast::ImageIngest::new(page);
+    let mut first = true;
+    loop {
+        match store.read_kv_chunk(&mut cursor, bounce)? {
+            KvChunk::Data { n, .. } => {
+                if first && !is_image(&bounce[..n]) { return Ok(None); }
+                first = false;
+                ingest.feed(&bounce[..n])?;
+            }
+            KvChunk::Done => break,
+            KvChunk::Changed => return Err(ArchiveError::Store(HalError::Corrupt)),
+        }
+    }
+    let head = ingest.finish()?;
+    let mut read = |offset, out: &mut [u8]| {
+        if store.read_snapshot(&snapshot, offset, out)? != out.len() { return Err(invalid("image page length")); }
+        Ok(())
+    };
+    fast::check_received(catalog, page, &head, &NeverCancel, None, &mut read, frames, |i| used[i] = true).map(Some)
 }
 
 /// A whole page read for export: its tables, checked as an imported one is.
@@ -608,6 +647,7 @@ pub(super) struct Export {
     source: Vec<FileId16>,
     locators: Locators,
     heads: launch::PackHeads,
+    startup: BTreeMap<FileId16, fast::StartupExpectation>,
 }
 
 const WRITTEN: Range<usize> = FileHeader::LEN..FileHeader::LEN + 8;
@@ -618,6 +658,7 @@ impl Export {
         let mut pages = Vec::new();
         let mut source = Vec::new();
         let mut locators = BTreeMap::new();
+        let mut startup = BTreeMap::new();
         let mut claims = Claims::default();
         let collect = |claims: &mut Claims, locators: &mut Locators, index: &Index<'_>| -> Result<(), ArchiveError> {
             if !qualifications.is_empty() { claims.remember(index, cancel)?; }
@@ -641,12 +682,17 @@ impl Export {
                     if is_image(&bytes) {
                         let shared = catalog.pages().nth(1).is_some();
                         let heads = &mut claims.heads;
-                        fast::visit(&catalog, &page, &bytes, cancel, shared.then_some(&mut claims.initializers),
-                            &mut |id: FileId16, digest: Digest32| {
-                                if heads.insert(id, digest).is_some_and(|old| old != digest) { return Err(ArchiveError::Conflict("fast pack header")); }
+                        let prefix = fast::visit(&catalog, &page, &bytes, cancel, shared.then_some(&mut claims.initializers),
+                            &mut |pack, digest| {
+                                if heads.insert(pack.pack_id, digest).is_some_and(|old| old != digest) { return Err(ArchiveError::Conflict("fast pack header")); }
                                 Ok(())
                             },
                             &mut |loc: FrameLocator, target: LocatorTarget| locate(&mut locators, loc, target))?;
+                        if let Some((id, expected)) = prefix {
+                            // Validate ownership before older revisions and build pages are omitted.
+                            Transfer::Paged(catalog).pack_mode(id)?;
+                            startup.insert(id, expected);
+                        }
                     } else {
                         visit(&catalog, &page, &bytes, cancel, |index| {
                             claims.check(index, cancel)?;
@@ -677,10 +723,11 @@ impl Export {
             claims.qualify(q)?;
             q.encode(&mut VecWriter(&mut meta))?;
         }
-        Ok(Self { root, tuple, pages, meta, source, locators, heads: claims.heads })
+        Ok(Self { root, tuple, pages, meta, source, locators, heads: claims.heads, startup })
     }
 
     pub(super) fn check_pack(&mut self, id: FileId16, frames: PackFrames) -> Result<(), ArchiveError> {
+        frames.check_startup(self.startup.remove(&id).as_ref())?;
         if self.heads.remove(&id).is_some_and(|digest| digest != frames.head_sha) {
             return Err(ArchiveError::Digest("fast pack header"));
         }
@@ -692,7 +739,7 @@ impl Export {
 
     pub(super) fn write_pages<R: PoolReader, W: ArchiveSink>(&self, reader: &R, lease: &R::Lease,
         writer: &mut V2Writer<W>, buf: &mut [u8], cancel: &dyn Cancel) -> Result<(), ArchiveError> {
-        if !self.locators.is_empty() || !self.heads.is_empty() { return Err(invalid("missing image pack")); }
+        if !self.locators.is_empty() || !self.heads.is_empty() || !self.startup.is_empty() { return Err(invalid("missing image pack")); }
         for (&id, page) in self.source.iter().zip(&self.pages) {
             let file = PoolFile { kind: PoolFileKind::Index, id };
             let mut off = 0;

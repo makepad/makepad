@@ -289,6 +289,12 @@ pub enum OtaStatus {
     Stale = 13,
     /// Selector durability is unknown. Remount before another publication.
     Indeterminate = 14,
+    /// A source patch that does not compile: the running app and the stored sources stay as
+    /// they were. The answer's text has the compiler's diagnostics.
+    Refused = 15,
+    /// A source patch that compiles, kept for the app's next launch: the running app cannot take
+    /// it live, or is not running. The answer's text says which.
+    Saved = 16,
 }
 
 impl OtaStatus {
@@ -308,6 +314,8 @@ impl OtaStatus {
             12 => Self::Protected,
             13 => Self::Stale,
             14 => Self::Indeterminate,
+            15 => Self::Refused,
+            16 => Self::Saved,
             _ => Self::InternalError,
         }
     }
@@ -786,7 +794,7 @@ pub mod pool {
         };
         let mut frames = Vec::new();
         while let Some(entry) = reader.current().copied().filter(|e| e.kind == V2Kind::Pack) {
-            let mut check = PackCheck::new(entry.len)?;
+            let mut check = PackCheck::new_with_mode(entry.len, imported.pack_mode(entry.id)?)?;
             reader.read_with(buf, |bytes| check.feed(bytes).map_err(ArchiveError::from))?;
             reader.end_entry()?;
             frames.try_reserve(1).map_err(|_| HalError::OutOfMemory)?;
@@ -1288,7 +1296,10 @@ mod tests {
         assert_eq!(confirm, b"REVERT_STOCK_RIGOL\0");
         assert_eq!(crate::arm64::authorize_ota_header(Some(&key), &stock), Ok(()));
         assert_eq!(crate::arm64::authorize_ota_header(Some(&[0; 32]), &stock), Err(OtaStatus::BadSignature));
-        assert_eq!(OtaStatus::from_u16(OtaStatus::ChunkAck as u16), OtaStatus::ChunkAck);
+        for status in [OtaStatus::ChunkAck, OtaStatus::Indeterminate, OtaStatus::Refused, OtaStatus::Saved] {
+            assert_eq!(OtaStatus::from_u16(status as u16), status);
+        }
+        assert_eq!(OtaStatus::from_u16(17), OtaStatus::InternalError);
         let mut stream = b"\x00garbage MKP MMKPboot noise\n".to_vec();
         stream.extend_from_slice(&header.to_bytes());
         stream.extend_from_slice(&payload);

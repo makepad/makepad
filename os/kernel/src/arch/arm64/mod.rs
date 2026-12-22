@@ -8,6 +8,7 @@ mod boot_store;
 // The shared PAL and loader still refer to the first 4 KiB board's service names.
 #[cfg(all(feature = "board-rpi5", not(any(feature = "board-apple", feature = "board-rk3399"))))]
 use board::rpi5::{self as rk3399_boot, console as dho900_display, console as pstore_console, peripherals as dho900_hw};
+mod ota_patch;
 mod raw_net;
 mod usb_platform;
 mod update;
@@ -75,6 +76,8 @@ mod rk3399_sd;
 #[cfg(all(feature = "board-rk3399", not(feature = "board-apple")))]
 #[path = "board/rk3399/sd_idmac_mem.rs"]
 mod sd_idmac_mem;
+#[cfg(feature = "board-apple")]
+mod reclaim;
 mod store_mmap;
 pub mod timer;
 #[cfg(any(feature = "board-apple", feature = "board-rk3399"))]

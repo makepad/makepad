@@ -4,7 +4,7 @@ use makepad_os_apple_core::apple_silicon::{
     l1_index_16k, l2_index_16k, l3_index_16k, l2_block_desc_16k, l3_page_desc_16k,
     BLOCK_SIZE_32M, PAGE_SIZE_16K,
 };
-use makepad_os_core::arm64::{desc_is_wx, PteFlags, DESC_PXN, DESC_SW_OWNED, DESC_TABLE_OR_PAGE, DESC_VALID};
+use makepad_os_core::arm64::{desc_is_wx, PteFlags, DESC_AF, DESC_PXN, DESC_SW_OWNED, DESC_TABLE_OR_PAGE, DESC_VALID};
 use makepad_os_core::dtb::{DtbMemRegion, DTB_MAX_REGIONS};
 use makepad_os_core::hal::HalError;
 
@@ -241,25 +241,67 @@ impl<B: TableBacking> Tables16k<B> {
     }
 
     fn unmap_range_batched(&mut self, base: u64, len: u64, mut on_owned: impl FnMut(u64)) {
+        self.unmap_leaves(base, len, |_| true, |_, pa| on_owned(pa));
+    }
+
+    /// Unmaps the leaves `take` picks by their descriptor. `on_owned` gets the address and frame
+    /// of each that owned its frame, once no translation of it is left.
+    fn unmap_leaves(&mut self, base: u64, len: u64, take: impl Fn(u64) -> bool, mut on_owned: impl FnMut(u64, u64)) {
         if (base | len) & (PAGE - 1) != 0 { return; }
         let mut tlb = Invalidations::default();
-        let mut frames = [0u64; 64];
+        let mut frames = [(0u64, 0u64); 64];
         let mut count = 0;
         self.walk_leaves(base, len, |mem, va, entry, old| {
+            if !take(old) { return; }
             mem.write(entry, 0);
             if old & DESC_VALID != 0 { tlb.push(va); }
             if old & DESC_SW_OWNED != 0 {
-                frames[count] = old & DESC_16K_ADDR_MASK;
+                frames[count] = (va, old & DESC_16K_ADDR_MASK);
                 count += 1;
                 if count == frames.len() {
                     tlb.flush(mem);
-                    for &pa in &frames { on_owned(pa); }
+                    for &(va, pa) in &frames { on_owned(va, pa); }
                     count = 0;
                 }
             }
         });
         tlb.flush(&mut self.mem);
-        for &pa in &frames[..count] { on_owned(pa); }
+        for &(va, pa) in &frames[..count] { on_owned(va, pa); }
+    }
+
+    /// Unmaps resident pages that own their frame: those not accessed since [`Self::age_range`],
+    /// or `any`.
+    fn evict_range(&mut self, base: u64, len: u64, any: bool, on_owned: impl FnMut(u64, u64)) {
+        let owned = DESC_VALID | DESC_SW_OWNED;
+        self.unmap_leaves(base, len, |d| d & owned == owned && (any || d & DESC_AF == 0), on_owned);
+    }
+
+    /// Clears the accessed flag of every resident page, so that its next access faults. Returns
+    /// how many are resident, and how many of those were not accessed since the last call.
+    fn age_range(&mut self, base: u64, len: u64) -> (u64, u64) {
+        let mut tlb = Invalidations::default();
+        let (mut resident, mut idle) = (0, 0);
+        self.walk_leaves(base, len, |mem, va, entry, old| {
+            if old & DESC_VALID == 0 { return; }
+            resident += 1;
+            if old & DESC_AF == 0 { idle += 1; return; }
+            mem.write(entry, old & !DESC_AF);
+            tlb.push(va);
+        });
+        tlb.flush(&mut self.mem);
+        (resident, idle)
+    }
+
+    /// Sets the accessed flag again. No TLB holds an entry without it, so nothing is invalidated.
+    fn mark_accessed(&mut self, base: u64, len: u64) {
+        let mut set = false;
+        self.walk_leaves(base, len, |mem, _, entry, old| {
+            if old & (DESC_VALID | DESC_AF) == DESC_VALID {
+                mem.write(entry, old | DESC_AF);
+                set = true;
+            }
+        });
+        if set { self.publish(); }
     }
 
     fn protect_range_batched(
@@ -624,6 +666,9 @@ mod hardware {
     pub fn map_pages_owned(base: u64, pages: &[(u64, bool)], flags: PteFlags) -> Result<()> { LOCK.lock().map_pages_owned(base, pages, flags) }
     pub fn unmap_page(va: u64) -> Result<u64> { LOCK.lock().unmap_page(va) }
     pub fn unmap_range_batched(base: u64, len: u64, on_owned: impl FnMut(u64)) { LOCK.lock().unmap_range_batched(base, len, on_owned); }
+    pub fn evict_range(base: u64, len: u64, any: bool, on_owned: impl FnMut(u64, u64)) { LOCK.lock().evict_range(base, len, any, on_owned); }
+    pub fn age_range(base: u64, len: u64) -> (u64, u64) { LOCK.lock().age_range(base, len) }
+    pub fn mark_accessed(base: u64, len: u64) { LOCK.lock().mark_accessed(base, len); }
     pub fn protect_range_batched(base: u64, len: u64, flags: Option<PteFlags>, retain: bool, on_owned: impl FnMut(u64)) -> Result<()> {
         LOCK.lock().protect_range_batched(base, len, flags, retain, on_owned)
     }
@@ -935,6 +980,41 @@ mod tests {
         assert_eq!(m.mem.events, [Event::Write(ea, 0), Event::Write(eb, 0),
             Event::StoreBarrier, Event::Invalidate(a), Event::Invalidate(b)]);
         assert_eq!(m.translate(0).unwrap().0, pa + PAGE * 2);
+    }
+
+    #[test]
+    fn eviction_takes_owned_pages_not_accessed_since_they_were_aged() {
+        let mut m = Tables16k::new(Mock { next: PAGE * 2, ..Mock::default() }, PAGE, PAGE * 2);
+        let (base, pa) = (0x4000_0000u64, 1u64 << 40);
+        for i in 0..4 { m.map_page_owned(base + i * PAGE, pa + i * PAGE, PteFlags::KernelRo, i != 3).unwrap(); }
+        let mut gone = Vec::new();
+        m.evict_range(base, 8 * PAGE, false, |va, pa| gone.push((va, pa)));
+        assert!(gone.is_empty(), "every page was accessed when it was mapped");
+        m.mem.events.clear();
+        assert_eq!(m.age_range(base, 8 * PAGE), (4, 0));
+        assert_eq!(m.mem.events.iter().filter(|e| matches!(e, Event::Invalidate(_))).count(), 4, "a cached entry would hide an access");
+        m.mem.events.clear();
+        assert_eq!(m.age_range(base, 8 * PAGE), (4, 4));
+        assert!(m.mem.events.is_empty());
+        let leaf = m.leaf(base + PAGE, false).unwrap();
+        m.mark_accessed(base + PAGE, PAGE);
+        let young = l3_page_desc_16k(pa + PAGE, PteFlags::KernelRo) | DESC_SW_OWNED;
+        assert_eq!(m.mem.events, [Event::Write(leaf, young), Event::StoreBarrier, Event::Isb]);
+        assert_eq!(m.translate(base).unwrap().0, pa, "an aged page still translates");
+        m.evict_range(base, 8 * PAGE, false, |va, pa| gone.push((va, pa)));
+        assert_eq!(gone, [(base, pa), (base + 2 * PAGE, pa + 2 * PAGE)], "a borrowed frame stays");
+        assert_eq!(m.translate(base), None);
+        m.map_page_owned(base, pa, PteFlags::KernelRo, true).unwrap();
+        gone.clear();
+        m.evict_range(base, 8 * PAGE, true, |va, _| gone.push((va, 0)));
+        assert_eq!(gone, [(base, 0), (base + PAGE, 0)]);
+        // A page behind PROT_NONE keeps its frame and is neither aged nor evicted.
+        m.map_page_owned(base, pa, PteFlags::KernelRo, true).unwrap();
+        m.retain_none(base).unwrap();
+        assert_eq!(m.age_range(base, PAGE), (0, 0));
+        m.mark_accessed(base, PAGE);
+        m.evict_range(base, PAGE, true, |_, _| panic!("retained"));
+        assert_eq!(m.unmap_page(base), Ok(pa));
     }
 
     #[test]

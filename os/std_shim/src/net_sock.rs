@@ -18,7 +18,8 @@
 //! Cost: one table call per socket call, plus one wait per time the call has to sleep; data is
 //! copied once, between the caller's buffer and the stack's.
 
-use crate::fs_store::{install_socket, socket_id};
+pub use crate::fs_store::{recv, send};
+use crate::fs_store::{install_socket, socket_id, MSG_DONTWAIT};
 use crate::sync::{DrainBarrier, DrainGuard};
 use crate::syscall::IoVec;
 use crate::{fail, fail_long, pal, Lock, EAFNOSUPPORT, EAGAIN, EBADF, EFAULT, EINPROGRESS, EINVAL, ENOPROTOOPT};
@@ -65,6 +66,10 @@ const OPT_RCVTIMEO: u32 = 0x105;
 const OPT_SNDTIMEO: u32 = 0x106;
 const OPT_POLL_GEN: u32 = 0x107;
 const OPT_POLL_SIGNAL: u32 = 0x108;
+// `SO_SNDBUF` of a TCP socket; a negative value reads it.
+const OPT_SNDBUF: u32 = 0x109;
+// `SO_RCVBUF` of a UDP socket; a negative value reads it.
+const OPT_RCVBUF: u32 = 0x10A;
 
 const AF_INET: c_int = 2;
 const SOCK_STREAM: c_int = 1;
@@ -77,15 +82,17 @@ const SO_REUSEADDR: c_int = 2;
 const SO_TYPE: c_int = 3;
 const SO_ERROR: c_int = 4;
 const SO_BROADCAST: c_int = 6;
+const SO_SNDBUF: c_int = 7;
+const SO_RCVBUF: c_int = 8;
 const SO_RCVTIMEO: c_int = 20;
 const SO_SNDTIMEO: c_int = 21;
 const IP_ADD_MEMBERSHIP: c_int = 35;
-const MSG_DONTWAIT: c_int = 0x40;
 const POLLIN: i16 = 1;
 const POLLOUT: i16 = 4;
 const POLLERR: i16 = 8;
 const POLLHUP: i16 = 0x10;
 const EAI_NONAME: c_int = -2;
+const EAI_AGAIN: c_int = -3;
 const EAI_FAMILY: c_int = -6;
 const EAI_SERVICE: c_int = -8;
 const AI_PASSIVE: c_int = 1;
@@ -429,15 +436,6 @@ pub(crate) fn recv_from_fd(id: u32, nonblock: bool, out: &mut [u8], flags: c_int
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn send(fd: c_int, data: *const c_void, len: usize, flags: c_int) -> isize {
-    let (id, nonblock) = sock!(fd, fail_long);
-    if data.is_null() && len != 0 {
-        return fail_long(EFAULT);
-    }
-    send_to(id, nonblock, core::slice::from_raw_parts(data as *const u8, len), flags, None)
-}
-
-#[no_mangle]
 pub unsafe extern "C" fn sendto(fd: c_int, data: *const c_void, len: usize, flags: c_int, addr: *const c_void, addr_len: u32) -> isize {
     let (id, nonblock) = sock!(fd, fail_long);
     if data.is_null() && len != 0 {
@@ -452,15 +450,6 @@ pub unsafe extern "C" fn sendto(fd: c_int, data: *const c_void, len: usize, flag
         }
     };
     send_to(id, nonblock, core::slice::from_raw_parts(data as *const u8, len), flags, dst)
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn recv(fd: c_int, out: *mut c_void, len: usize, flags: c_int) -> isize {
-    let (id, nonblock) = sock!(fd, fail_long);
-    if out.is_null() && len != 0 {
-        return fail_long(EFAULT);
-    }
-    recv_into(id, nonblock, core::slice::from_raw_parts_mut(out as *mut u8, len), flags, None)
 }
 
 #[no_mangle]
@@ -611,8 +600,16 @@ pub unsafe extern "C" fn setsockopt(fd: c_int, level: c_int, name: c_int, value:
             let group_be = (value as *const u32).read_unaligned();
             status(socket_option(id, OPT_ADD_MEMBERSHIP, i64::from(group_be)))
         }
+        (SOL_SOCKET, SO_SNDBUF | SO_RCVBUF) => {
+            if value.is_null() || len < 4 {
+                return fail(EINVAL);
+            }
+            let bytes = (value as *const c_int).read_unaligned();
+            let opt = if name == SO_SNDBUF { OPT_SNDBUF } else { OPT_RCVBUF };
+            status(socket_option(id, opt, i64::from(bytes.max(0))))
+        }
         // The rest is taken and has no effect here: SO_KEEPALIVE, SO_LINGER,
-        // buffer sizes, TCP_NODELAY (no Nagle delay), IP_TTL.
+        // TCP_NODELAY (no Nagle delay), IP_TTL.
         (SOL_SOCKET | IPPROTO_TCP | IPPROTO_IP, _) => 0,
         _ => fail(ENOPROTOOPT),
     }
@@ -638,6 +635,11 @@ pub unsafe extern "C" fn getsockopt(fd: c_int, level: c_int, name: c_int, value:
             let result = socket_option(id, opt, 0);
             if result < 0 { return fail(-result); }
             int(result)
+        }
+        (SOL_SOCKET, SO_SNDBUF | SO_RCVBUF) => {
+            let bytes = socket_option(id, if name == SO_SNDBUF { OPT_SNDBUF } else { OPT_RCVBUF }, -1);
+            if bytes < 0 { return fail(-bytes); }
+            int(bytes)
         }
         (SOL_SOCKET, SO_RCVTIMEO | SO_SNDTIMEO) => {
             if *len < 16 {
@@ -759,10 +761,10 @@ pub unsafe extern "C" fn getaddrinfo(node: *const c_char, service: *const c_char
             resolved[0] = octets;
             1
         } else {
-            let Some(ops) = Ops::get() else { return EAI_NONAME };
+            let Some(ops) = Ops::get() else { return EAI_AGAIN };
             let n = (ops.ops.sock_resolve)(ops.ops.ctx, name.as_ptr(), name.len(), resolved.as_mut_ptr(), resolved.len());
             if n <= 0 {
-                return EAI_NONAME;
+                return if n == -EAGAIN { EAI_AGAIN } else { EAI_NONAME };
             }
             (n as usize).min(resolved.len())
         }
@@ -811,6 +813,7 @@ pub unsafe extern "C" fn freeaddrinfo(mut info: *mut AddrInfo) {
 pub extern "C" fn gai_strerror(code: c_int) -> *const c_char {
     let text: &'static [u8] = match code {
         EAI_NONAME => b"Name or service not known\0",
+        EAI_AGAIN => b"Temporary failure in name resolution\0",
         EAI_FAMILY => b"ai_family not supported\0",
         EAI_SERVICE => b"Servname not supported for ai_socktype\0",
         _ => b"Unknown error\0",

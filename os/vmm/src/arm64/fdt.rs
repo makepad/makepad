@@ -1,7 +1,7 @@
 //! A flattened device tree (DTB version 17) writer, and the nodes of the arm64 virtual
-//! platform: memory, PSCI CPUs, the GICv3, the generic timer, a 16550A UART and VirtIO-MMIO.
+//! platform: memory, PSCI CPUs, the GIC, the generic timer, a 16550A UART and VirtIO-MMIO.
 
-use super::gic::{GICD_SIZE, GICR_STRIDE};
+use super::gic::{GICC_SIZE, GICD_SIZE, GICD_V2_SIZE, GICR_STRIDE};
 use super::mpidr;
 
 /// The interrupt controller's phandle, the root's `interrupt-parent`.
@@ -138,6 +138,17 @@ impl Fdt {
         self.cells("phandle", &[GIC_PHANDLE]);
         self.prop("interrupt-controller", &[]);
         self.reg(&[gicd, GICD_SIZE, gicr, GICR_STRIDE * u64::from(cpus)]);
+        self.end();
+    }
+
+    /// The GICv2 distributor at `gicd` and CPU interface at `gicc`.
+    pub fn gic_v2(&mut self, gicd: u64, gicc: u64) {
+        self.node(&format!("interrupt-controller@{gicd:x}"));
+        self.string("compatible", "arm,cortex-a15-gic");
+        self.cells("#interrupt-cells", &[3]);
+        self.cells("phandle", &[GIC_PHANDLE]);
+        self.prop("interrupt-controller", &[]);
+        self.reg(&[gicd, GICD_V2_SIZE, gicc, GICC_SIZE]);
         self.end();
     }
 

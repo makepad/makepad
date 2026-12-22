@@ -198,6 +198,9 @@ pub struct TlsClientConfig {
     pub cert_compress_algs: Vec<u16>,
     pub cert_decompressor: Option<CertDecompressor>,
     pub resumption_ticket: Option<TlsSessionTicket>,
+    /// Optional record acceleration, installed as soon as the suite is known.
+    pub aes128_gcm: Option<crypto::Aes128GcmBackend>,
+    pub aes256_gcm: Option<crate::aead_ext::Aes256GcmBackend>,
 }
 
 impl Default for TlsClientConfig {
@@ -211,6 +214,7 @@ impl TlsClientConfig {
         Self {
             server_name, verify, allow_tls12: true, alpn: Vec::new(), hello_profile: TlsHelloProfile::Safari,
             cert_compress_algs: Vec::new(), cert_decompressor: None, resumption_ticket: None,
+            aes128_gcm: None, aes256_gcm: None,
         }
     }
 
@@ -709,7 +713,7 @@ impl TlsConn {
                 self.transcript.update(msg);
                 self.key_change_aligned()?;
                 self.read_secret = self.ap_secrets.0;
-                self.read = Some(Protect::tls13(self.suite, &self.read_secret));
+                self.read = Some(self.traffic_keys(&self.read_secret));
                 self.derive_resumption_master();
                 self.state = State::Connected;
                 Ok(())
@@ -861,8 +865,8 @@ impl TlsConn {
         self.key_change_aligned()?;
         self.write_secret = self.ap_secrets.0;
         self.read_secret = self.ap_secrets.1;
-        self.write = Some(Protect::tls13(self.suite, &self.write_secret));
-        self.read = Some(Protect::tls13(self.suite, &self.read_secret));
+        self.write = Some(self.traffic_keys(&self.write_secret));
+        self.read = Some(self.traffic_keys(&self.read_secret));
         self.state = State::Connected;
         Ok(())
     }

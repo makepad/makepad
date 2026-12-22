@@ -200,6 +200,7 @@ pub fn pack(args: &[String], out: &mut impl Write) -> Result<()> {
         &[
             "--out", "--sign-key", "--version", "--recovery", "--kernel", "--jit-elf", "--std-bundle", "--git-pack",
             "--commercial-pack", "--notes", "--min-recovery", "--hotload-doc", "--jit-cache", "--warm-store", "--qualification",
+            "--web-client",
         ],
         &["--pool-v2", "--strict"],
     )?;
@@ -241,6 +242,11 @@ pub fn pack(args: &[String], out: &mut impl Write) -> Result<()> {
     }
     if let Some(path) = f.get("--hotload-doc") {
         inputs.push(entry(names::HOTLOAD_DOC, read(path)?, Compression::None));
+    }
+    if let Some(path) = f.get("--web-client") {
+        let clients = store_img::read_web_clients(Path::new(path))?;
+        for (key, data) in entries::web_client_files(&clients)? { say(out, format_args!("Web client {key}: {} bytes", data.len()))?; }
+        inputs.push(entry(names::WEB_CLIENTS, clients, Compression::None));
     }
     let strict = f.get("--strict").is_some();
     let v2 = strict || f.get("--pool-v2").is_some();
@@ -386,6 +392,20 @@ pub fn export_jit_cache(args: &[String], out: &mut impl Write) -> Result<()> {
     say(out, format_args!("Wrote {} ({} bytes): {} /cache keys, {} bytes from {store}", out_path.display(), packed.len(), cache.len(), cache.value_bytes()))
 }
 
+/// `export-cohort --store IMAGE [--out DIR]`: the startup cohorts a reference boot recorded, into
+/// the folder `jit-prewarm --cache-dir target/jit-prewarm` reads for the scope's partition, so the
+/// next pool links that boot's interactive closure before the first frame. Reads only.
+pub fn export_cohort(args: &[String], out: &mut impl Write) -> Result<()> {
+    let f = Flags::parse(args, &["--store", "--out"], &[])?;
+    let store = f.require("--store")?;
+    let dir = f.get("--out").map_or_else(|| Path::new("target/jit-prewarm").join(entries::RIGOL_TARGET.tag()).join("startup"), PathBuf::from);
+    let cohorts = store_img::export_cohorts(Path::new(store))?;
+    if cohorts.is_empty() { return Err(format!("{store} holds no startup cohort: run the app on it first")); }
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    for (name, bytes) in &cohorts { publish(&dir.join(name), bytes)?; }
+    say(out, format_args!("Wrote {} startup cohorts from {store} to {}", cohorts.len(), dir.display()))
+}
+
 /// An entry an install needs, read again from the verified file and checked by content.
 fn need(v: &VerifiedFile, name: &str, why: &str) -> Result<Vec<u8>> {
     let bytes = v.read_entry(name)?.ok_or_else(|| format!("package has no {name}: {why}"))?;
@@ -425,7 +445,16 @@ fn checked_usb_inputs(v: &VerifiedFile, store_mib: u64, ota_key: Option<String>,
         ota_key,
         compress_jit: true,
         jit_cache,
+        web_clients: optional(v, names::WEB_CLIENTS)?,
     })
+}
+
+/// A store's inputs, `store_mib` MiB or (`None`) 2048 MiB or what the package needs, whichever
+/// is larger. A stick and an Ethernet install's internal store are filled alike, `ota_key` included.
+fn sized_store_inputs(v: &VerifiedFile, store_mib: Option<u64>, ota_key: Option<String>, strict: bool) -> Result<usb_make::UsbInputs> {
+    let mut inputs = checked_usb_inputs(v, 0, ota_key, strict)?;
+    inputs.store_mib = store_mib.unwrap_or_else(|| inputs.min_store_mib().max(2048));
+    Ok(inputs)
 }
 
 /// The recovery image an Ethernet install flashes: the package's, personalised for this scope
@@ -572,8 +601,13 @@ pub fn install_pkg(args: &[String], out: &mut impl Write) -> Result<()> {
         None => None,
     };
     let net = recovery::NetworkOptions { ip: f.get("--net-ip"), gw: f.get("--net-gw"), mac: f.get("--net-mac"), ota_key: ota_key.as_deref() };
+    // The internal store: `auto` sizes it as a stick's store, else 0 (none) or a fixed size.
+    let internal_store = match f.get("--internal-store-mib") {
+        Some("auto") => None,
+        _ => Some(f.internal_store_mib().map_err(|_| "--internal-store-mib must be auto, 0 or >= 1024".to_string())?),
+    };
     let network = match target {
-        Err(ip) => Some((adb_addr(ip, f.get("--port"))?, PathBuf::from(f.require("--backup-dir")?), f.max_strikes()?, f.internal_store_mib()?)),
+        Err(ip) => Some((adb_addr(ip, f.get("--port"))?, PathBuf::from(f.require("--backup-dir")?), f.max_strikes()?, internal_store)),
         Ok(_) => None,
     };
     if network.is_some() {
@@ -612,20 +646,20 @@ pub fn install_pkg(args: &[String], out: &mut impl Write) -> Result<()> {
                     "{dest} is not a regular file: write the image to a file, then copy it to the stick with a disk-imaging tool"
                 ));
             }
-            let mut inputs = checked_usb_inputs(&v, 0, ota_key, strict)?;
-            inputs.store_mib = store_mib.unwrap_or_else(|| inputs.min_store_mib().max(2048));
+            let inputs = sized_store_inputs(&v, store_mib, ota_key, strict)?;
             let store_mib = inputs.store_mib;
             let key_note = if inputs.ota_key.is_some() { "set (the image is written 0600)" } else { "not set" };
             if dry {
                 inputs.disk_len()?;
                 return say(out, format_args!(
-                    "Dry run: would write a USB image to {dest} ({store_mib} MiB store) with makepad-jit.elf {} B, std-bundle {} B, makepad.pack {} B{}{}{}, OTA key {key_note}. Nothing written.",
+                    "Dry run: would write a USB image to {dest} ({store_mib} MiB store) with makepad-jit.elf {} B, std-bundle {} B, makepad.pack {} B{}{}{}{}, OTA key {key_note}. Nothing written.",
                     inputs.jit_elf.len(),
                     inputs.std_bundle.len(),
                     inputs.git_pack.len(),
                     inputs.commercial_pack.as_ref().map_or(String::new(), |p| format!(", commercial.pack {} B", p.len())),
                     inputs.kernel.as_ref().map_or(String::new(), |k| format!(", stage2-kernel.img {} B", k.len())),
                     inputs.jit_cache.as_ref().map_or(String::new(), |c| format!(", warm JIT cache ({})", c.summary())),
+                    inputs.web_clients.as_ref().map_or(String::new(), |w| format!(", web clients {} B", w.len())),
                 ));
             }
             if let Some(CacheSeed::Pool(pool)) = &inputs.jit_cache {
@@ -634,24 +668,25 @@ pub fn install_pkg(args: &[String], out: &mut impl Write) -> Result<()> {
             usb_make::build(Path::new(dest), inputs)?;
             say(out, format_args!("Wrote USB image {dest} (OTA key {key_note})"))
         }
-        (Err(_), Some((addr, backup_dir, max_strikes, internal_store_mib))) => {
+        (Err(_), Some((addr, backup_dir, max_strikes, internal_store))) => {
             let recovery_img = network_recovery(&v, net)?;
-            let internal_store_seed = match internal_store_mib {
-                0 => {
+            let (internal_store_mib, internal_store_seed) = match internal_store {
+                Some(0) => {
                     if let Some(pool) = verified_pool(&v, strict)? {
                         say(out, format_args!("Recovery only. {} will not be seeded.", pool.summary()))?;
                     }
-                    None
+                    (0, None)
                 }
-                mib => {
-                    let seed = install::InternalStoreSeed::new(checked_usb_inputs(&v, u64::from(mib), None, strict)?)
-                        .map_err(|e| format!("--internal-store-mib {mib}: {e}"))?;
+                want => {
+                    let inputs = sized_store_inputs(&v, want.map(u64::from), ota_key.clone(), strict)?;
+                    let mib = u32::try_from(inputs.store_mib).map_err(|_| format!("an internal store of {} MiB is too large", inputs.store_mib))?;
+                    let seed = install::InternalStoreSeed::new(inputs).map_err(|e| format!("--internal-store-mib {mib}: {e}"))?;
                     say(out, format_args!(
-                        "Internal store {mib} MiB laid out ({} bytes to upload): {}",
+                        "Internal store {mib} MiB laid out with the OTA key ({} bytes to upload): {}",
                         seed.upload_bytes(),
                         seed.manifest().trim_end().replace("\r\n", "; ")
                     ))?;
-                    Some(seed)
+                    (mib, Some(seed))
                 }
             };
             let plan = install::InstallPlan { recovery_img, backup_dir, max_strikes, internal_store_mib, internal_store_seed, dry_run: dry };
@@ -803,6 +838,9 @@ mod tests {
             (vec!["--pkg", pkg, "--pubkey", public, "--ip", "192.0.2.999", "--backup-dir", "b"], "invalid IPv4"),
             (vec!["--pkg", pkg, "--pubkey", public, "--ip", "192.0.2.10", "--backup-dir", "b", "--max-strikes", "9"], "2..=5"),
             (vec!["--pkg", pkg, "--pubkey", public, "--ip", "192.0.2.10", "--backup-dir", "b", "--internal-store-mib", "100"], ">= 1024"),
+            (vec!["--pkg", pkg, "--pubkey", public, "--ip", "192.0.2.10", "--backup-dir", "b", "--internal-store-mib", "Auto"], "auto, 0 or >= 1024"),
+            (vec!["--pkg", pkg, "--pubkey", public, "--usb-out", usb, "--internal-store-mib", "auto"], "--ip installs only"),
+            (vec!["--pkg", pkg, "--pubkey", public, "--ip", "192.0.2.10", "--backup-dir", "b", "--internal-store-mib", "auto", "--dry-run", "--ota-key", key], "no stage1-recovery.img"),
             (vec!["--pkg", pkg, "--pubkey", public, "--ip", "192.0.2.10", "--backup-dir", "b", "--ota-key", "abc"], "64 hexadecimal"),
             (vec!["--pkg", pkg, "--pubkey", public, "--usb-out", usb, "--size-mib", "64"], "at least 512"),
             (vec!["--pkg", pkg, "--pubkey", public, "--ip", "192.0.2.10", "--backup-dir", "b", "--dry-run"], "needs this scope's OTA key"),
@@ -819,6 +857,12 @@ mod tests {
             let err = run(install_pkg, &list).err().unwrap_or_else(|| panic!("{list:?} accepted"));
             assert!(err.contains(want), "{list:?}: {err}");
         }
+        // An Ethernet install's internal store is sized and filled as a stick's, OTA key included.
+        let auto = sized_store_inputs(&v, None, Some(key.to_string()), false).unwrap();
+        assert_eq!((auto.store_mib, auto.ota_key.as_deref()), (2048, Some(key)));
+        let seed = install::InternalStoreSeed::new(auto).unwrap();
+        assert!(seed.manifest().contains("store_mib=2048") && !seed.manifest().contains(key), "{}", seed.manifest());
+        assert_eq!(sized_store_inputs(&v, Some(1024), None, false).unwrap().store_mib, 1024);
         // The verified package makes a real (small) stick through usb_make; with a key it is 0600.
         usb_make::build(Path::new(usb), usb_inputs(&v, 16, Some(key.to_string())).unwrap()).unwrap();
         assert_eq!(std::fs::metadata(usb).unwrap().len(), 54 << 20);
@@ -942,6 +986,34 @@ mod tests {
         assert!(recovery::has_ota_key(&img).unwrap() && recovery::is_makepados(&img));
         assert_eq!(bootimg::unpack(&img).unwrap().kernel, bootimg::unpack(&release).unwrap().kernel);
         assert!(network_recovery(&v, recovery::NetworkOptions::default()).unwrap_err().contains("OTA key"));
+    }
+
+    #[test]
+    fn a_web_client_folder_rides_a_package_into_the_store() {
+        let fx = Fixture::new("web-client");
+        let (_, public) = fx.package();
+        let dir = fx.dir.join("clients");
+        std::fs::create_dir_all(dir.join("app")).unwrap();
+        std::fs::write(dir.join("app/app.mtwb.br"), [6; 9000]).unwrap();
+        let (pkg, clients) = (fx.path("web.mkp-dho900"), dir.to_string_lossy().into_owned());
+        let pack_it = || run(pack, &["--out", &pkg, "--sign-key", &fx.path("release.key"), "--version", "1.1.0", "--jit-elf", &fx.path("jit.elf"),
+            "--std-bundle", &fx.path("std.bundle"), "--git-pack", &fx.path("git.pack"), "--web-client", &clients]);
+        assert!(pack_it().unwrap_err().contains("no .meta.json"), "a folder without its manifest is no client");
+        std::fs::write(dir.join("app/app.meta.json"), b"{}").unwrap();
+        assert!(pack_it().unwrap().contains("Web client /cache/wasm/app/app.mtwb.br: 9000 bytes"));
+        let v = pkg::verify_file(Path::new(&pkg), &load_key32(&public, "public").unwrap()).unwrap();
+        let bytes = v.read_entry(names::WEB_CLIENTS).unwrap().unwrap();
+        let keys: Vec<_> = entries::web_client_files(&bytes).unwrap().into_iter().map(|(key, _)| key).collect();
+        assert_eq!(keys, ["/cache/wasm/app/app.mtwb.br", "/cache/wasm/app/app.meta.json"], "the manifest goes in last");
+        let disk = store_img::MemDisk::new(64 * 256);
+        let (device, version) = usb_make::populate_boot_store(disk, usb_inputs(&v, 64, None).unwrap()).unwrap();
+        assert!(version.contains("/cache/wasm keys=2 bytes=9002"), "{version}");
+        let mut ws = vec![0; makepad_os_core::store::workspace_len(64 * 256)];
+        let mut store = makepad_os_core::store::Store::mount(device, &mut ws).unwrap();
+        let mut out = vec![0; 9000];
+        assert_eq!((store.get_kv(b"/cache/wasm/app/app.mtwb.br", &mut out).unwrap(), &out[..]), (9000, &[6; 9000][..]));
+        let bad = store_img::encode_std_bundle(&[("../sys/x.meta.json".into(), vec![1])]).unwrap();
+        assert!(entries::check_entry(names::WEB_CLIENTS, &bad).is_err());
     }
 
     #[test]

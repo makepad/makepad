@@ -149,7 +149,7 @@ fn verify_signature(_key_id: &str, _digest: &[u8; 32], _signature: &[u8]) -> boo
 /// What the compiler needs of the image before a unit is made.
 fn prepare_compiler() {
     std::env::set_var("RELAX_STD", "/std");
-    std::env::set_var("HOME", "/tmp");
+    crate::app_boot::set_homes();
     std::env::set_var("RELAX_CACHE_DIR", "/tmp/relax");
     relax_compiler::pmhost::install();
     jit::CHECK_FIRST.store(false, Ordering::Relaxed);

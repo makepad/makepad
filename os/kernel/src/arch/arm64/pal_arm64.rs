@@ -9,6 +9,10 @@
 
 use super::board::{self, Arm64Board, Board};
 use super::boot_store::{pool_holds, with_home, with_store, StoreDev};
+#[cfg(feature = "board-apple")]
+use super::boot_store::read_home;
+#[cfg(not(feature = "board-apple"))]
+use super::boot_store::with_home as read_home;
 use super::sched_arm64::KMutex;
 #[cfg(not(feature = "board-apple"))]
 use makepad_os_usb_class::telemetry::CachedMilliC;
@@ -53,6 +57,12 @@ pub(super) const EXT_IO_CHUNK: usize = 512 << 10;
 #[cfg(not(feature = "board-apple"))]
 const _: () = assert!(EXT_IO_CHUNK == makepad_os_rk3399_soc::dwmmc::MAX_SECTORS_PER_CMD * makepad_os_rk3399_soc::dwmmc::SECTOR);
 const _: () = assert!(EXT_IO_CHUNK % STORE_BLOCK_SIZE == 0);
+/// The buffer of a long read or in-place write. Apple's controller splits a transfer over up to
+/// 16 commands of 256 KiB, so a smaller one would leave most of its queue idle.
+#[cfg(feature = "board-apple")]
+const BULK_IO_CHUNK: usize = 4 << 20;
+#[cfg(not(feature = "board-apple"))]
+const BULK_IO_CHUNK: usize = EXT_IO_CHUNK;
 
 const EPERM: i32 = 1;
 const ENOENT: i32 = 2;
@@ -273,9 +283,73 @@ fn split_at(regions: &mut Vec<Region>, at: u64) {
     }
 }
 
+/// The frames the mappings of each kind own, counted where a page gets its frame and where the
+/// frame is freed. The write alias of a code page owns the frame both views share.
+#[derive(Clone, Copy)]
+pub(super) enum PageOwner { Image, Anon, UnitData, Code, Stack, StoreFile }
+
+const PAGE_OWNERS: [&str; 6] = ["image", "anon", "unit_data", "code", "stack", "store_file"];
+static OWNED_FRAMES: [AtomicU64; PAGE_OWNERS.len()] = [const { AtomicU64::new(0) }; PAGE_OWNERS.len()];
+
+impl Kind {
+    fn owner(self) -> PageOwner {
+        match self {
+            Kind::Anon(_) => PageOwner::Anon,
+            Kind::StoreFile { .. } => PageOwner::StoreFile,
+            Kind::Code(_) | Kind::Alias { .. } => PageOwner::Code,
+            Kind::UnitData { .. } => PageOwner::UnitData,
+            Kind::Stack => PageOwner::Stack,
+            Kind::Image(_) | Kind::Lz4Image { .. } => PageOwner::Image,
+        }
+    }
+}
+
+impl PageOwner {
+    pub(super) fn mapped(self, frames: u64) { OWNED_FRAMES[self as usize].fetch_add(frames, Ordering::Relaxed); }
+    pub(super) fn freed(self, frames: u64) { OWNED_FRAMES[self as usize].fetch_sub(frames, Ordering::Relaxed); }
+}
+
+/// One line: what each kind of mapping holds, and what else the frame allocator gave out
+/// (kernel heap, DMA, GPU, page tables).
+pub(super) fn log_memory(why: &str) {
+    const KIB: u64 = mm_heap::PAGE as u64 >> 10;
+    let owned = OWNED_FRAMES.each_ref().map(|n| n.load(Ordering::Relaxed));
+    let (free, total) = (mm_heap::free_frame_count(), mm_heap::total_frame_count());
+    let used = total.saturating_sub(free);
+    let [image, anon, unit_data, code, stack, store_file] = owned.map(|n| n * KIB);
+    let [n0, n1, n2, n3, n4, n5] = PAGE_OWNERS;
+    #[cfg(feature = "board-apple")]
+    let (evicted, refaulted) = super::reclaim::counts();
+    #[cfg(not(feature = "board-apple"))]
+    let (evicted, refaulted) = (0, 0);
+    kprintln!("[mem] {why}: used_KiB={} free_KiB={} {n0}={image} {n1}={anon} {n2}={unit_data} {n3}={code} {n4}={stack} {n5}={store_file} kernel={} {n5}_evicted={evicted} {n5}_refaulted={refaulted} reserve_min={}/{}",
+        used * KIB, free * KIB, used.saturating_sub(owned.iter().sum()) * KIB, mm_heap::reserve_min(), mm_heap::RESERVE_FRAMES);
+}
+
+/// Logs memory when its use moved by 256 MiB since the last line.
+fn log_memory_moves() {
+    static LOGGED: AtomicU64 = AtomicU64::new(0);
+    const STEP: u64 = (256 << 20) / mm_heap::PAGE as u64;
+    let used = mm_heap::total_frame_count().saturating_sub(mm_heap::free_frame_count());
+    let last = LOGGED.load(Ordering::Relaxed);
+    if used.abs_diff(last) >= STEP && LOGGED.compare_exchange(last, used, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+        log_memory("moved");
+    }
+}
+
 /// Unmaps every page of `[base, base + len)` and frees the frames the mappings own.
-pub(super) fn release_pages(base: u64, len: u64) {
-    board::vm::unmap_range_batched(base, len, |pa| mm_heap::free_frames(pa, 0));
+pub(super) fn release_pages(base: u64, len: u64, owner: PageOwner) {
+    let mut freed = 0;
+    board::vm::unmap_range_batched(base, len, |pa| { mm_heap::free_frames(pa, 0); freed += 1; });
+    owner.freed(freed);
+}
+
+/// `Board::release_mmap_pages` for each region in the range: no page is mapped outside one.
+fn release_mmap_range(regions: &[Region], base: u64, len: u64) {
+    for r in regions.iter().filter(|r| r.base < base + len && base < r.base + r.len) {
+        let (lo, hi) = (r.base.max(base), (r.base + r.len).min(base + len));
+        r.kind.owner().freed(Board::release_mmap_pages(lo, hi - lo));
+    }
 }
 
 pub(super) enum PageIn {
@@ -363,6 +437,7 @@ fn page_in_step(va: u64, write: bool, exec: bool, frame: Option<&TrapFrame>) -> 
                 mm_heap::free_frames(pa, 0);
                 return PageIn::Unbacked(e);
             }
+            r.kind.owner().mapped(1);
             pa
         }
     };
@@ -385,6 +460,7 @@ fn report_unbacked(va: u64, error: HalError) {
     let (free, total) = (mm_heap::free_frame_count(), mm_heap::total_frame_count());
     if error == HalError::OutOfMemory {
         kprintln!("[pal] out of memory: demand fault at {:#x} found no free frame ({} of {} frames free, {} so far)", va, free, total, n);
+        log_memory("out of memory");
     } else {
         kprintln!("[pal] demand fault at {:#x} could not map its page: {:?} ({} of {} frames free, {} so far)", va, error, free, total, n);
     }
@@ -426,7 +502,7 @@ impl StackMapping {
 impl Drop for StackMapping {
     fn drop(&mut self) {
         let mut regions = lock_regions();
-        release_pages(self.lo(), self.hi() - self.lo());
+        release_pages(self.lo(), self.hi() - self.lo(), PageOwner::Stack);
         regions.retain(|r| !(r.base == self.base && r.kind == Kind::Stack));
     }
 }
@@ -531,8 +607,9 @@ extern "C" fn wx_retire_unit(rx_base: u64, code_len: usize, rest_len: usize) {
     if !matches_unit { return; }
     regions.retain(|r| !(rx_base..rx_base + total).contains(&r.base) && !(alias..alias + code).contains(&r.base));
     // The code view first (it may or may not own its frame), then the alias.
-    release_pages(rx_base, total);
-    release_pages(rx_base + WX_ALIAS_DELTA, code);
+    release_pages(rx_base, code, PageOwner::Code);
+    release_pages(rx_base + code, rest, PageOwner::UnitData);
+    release_pages(alias, code, PageOwner::Code);
 }
 
 extern "C" fn icache_sync(rx_addr: u64, len: usize) {
@@ -579,7 +656,9 @@ extern "C" fn code_publish_caps() -> u32 {
 pub(super) fn mmap_page_present(page: u64) -> bool { Board::translate(page).is_some() }
 
 pub(super) fn map_mmap_page(page: u64, pa: u64, flags: PteFlags) -> Result<(), HalError> {
-    Board::map_frame(page, pa, flags)
+    Board::map_frame(page, pa, flags)?;
+    PageOwner::StoreFile.mapped(1);
+    Ok(())
 }
 
 fn alloc_mmap_va(regions: &[Region], hint: u64, len: u64, flags: u32) -> Option<u64> {
@@ -632,7 +711,7 @@ fn map_mmap_region_with(hint: u64, len: usize, flags: u32,
     let Some(base) = alloc_mmap_va(&regions, hint, len, flags) else { return 0 };
     if flags & PAL_MAP_DECOMMIT != 0 {
         if flags & PAL_MAP_FIXED == 0 { return 0; }
-        Board::release_mmap_pages(base, len);
+        release_mmap_range(&regions, base, len);
         return base;
     }
     let overlaps = regions.iter().any(|r| r.base < base + len && base < r.base + r.len);
@@ -640,9 +719,8 @@ fn map_mmap_region_with(hint: u64, len: usize, flags: u32,
     if !reserve_region_edits(&mut regions, base, len, 1) { return 0; }
     let Some(kind) = kind(base) else { return 0 };
     let removed = if overlaps {
-        let removed = remove_mmap_regions(&mut regions, base, len);
-        Board::release_mmap_pages(base, len);
-        Some(removed)
+        release_mmap_range(&regions, base, len);
+        Some(remove_mmap_regions(&mut regions, base, len))
     } else { None };
     publish(base);
     regions.push(Region { base, len, kind });
@@ -679,6 +757,7 @@ extern "C" fn vm_map_copy(hint: u64, len: usize, prot: u32, flags: u32, src: *co
     }, |base| {
         if exec { mmu::icache_invalidate_all(); }
         board::vm::publish_copy_pages(base, frames.pages(), anon_flags(prot));
+        PageOwner::Anon.mapped(frames.pages().len() as u64);
         frames.published();
     })
 }
@@ -695,8 +774,8 @@ extern "C" fn vm_unmap(addr: u64, len: usize) -> i32 {
     if base != addr || !mutable_window(base, len) { return -EINVAL; }
     let mut regions = lock_regions();
     if !reserve_region_edits(&mut regions, base, len, 0) { return -ENOMEM; }
+    release_mmap_range(&regions, base, len);
     let removed = remove_mmap_regions(&mut regions, base, len);
-    Board::release_mmap_pages(base, len);
     Board::release_mmap_tables(base, len);
     store_mmap::gc_removed_pins(&regions, &removed);
     0
@@ -783,7 +862,9 @@ extern "C" fn vm_protect(addr: u64, len: usize, prot: u32) -> i32 {
     split_at(&mut regions, base + len);
     for r in regions.iter_mut().filter(|r| r.base >= base && r.base < base + len) {
         let retain = matches!(r.kind, Kind::Anon(_));
-        if let Err(e) = Board::protect_mmap_pages(r.base, r.len, anon_flags(prot), retain) { return -errno(e); }
+        if !retain && anon_flags(prot).is_none() {
+            r.kind.owner().freed(Board::release_mmap_pages(r.base, r.len));
+        } else if let Err(e) = Board::protect_mmap_pages(r.base, r.len, anon_flags(prot), retain) { return -errno(e); }
         match &mut r.kind {
             Kind::Anon(current) | Kind::StoreFile { prot: current, .. } => *current = prot,
             _ => unreachable!(),
@@ -1002,7 +1083,7 @@ extern "C" fn heap_realloc(ptr: *mut u8, old_size: usize, align: usize, new_size
 
 pub(super) static IMAGE_TLS: KMutex<ElfTlsInfo, { rank::KMUTEX_DMA }> = KMutex::new(ElfTlsInfo::NONE);
 // The guest's futex entries guard every user-word read; kernel callers use `sched_arm64::futex_*`.
-use sched_arm64::{futex_wait_user as futex_wait, futex_wake_user as futex_wake, rt_kick_watchdog, rt_thread_destroy, rt_thread_join, rt_thread_stop,
+use sched_arm64::{futex_wait_user as futex_wait, futex_wake_user as futex_wake, rt_kick_watchdog, rt_thread_join, rt_thread_stop,
     thread_cpu_ns, thread_current, thread_current_cpu, thread_is_rt, thread_join, thread_kick, thread_set_sched, yield_now as thread_yield};
 
 // Scheduler name storage is 32 bytes. Never let a scheduler copy touch a
@@ -1148,9 +1229,27 @@ pub(super) fn demand_page(frame: &TrapFrame) -> PageIn {
         let write = matches!(ec, 0x24 | 0x25) && iss & (1 << 6) != 0;
         let exec = matches!(ec, 0x20 | 0x21);
         if translation {
-            let step = page_in_step(frame.far, write, exec, Some(frame));
-            if let PageIn::Unbacked(error) = &step { report_unbacked(frame.far, *error); }
-            return step;
+            #[cfg(feature = "board-apple")]
+            let mut retry = makepad_os_core::reclaim::Retry::new();
+            loop {
+                let step = page_in_step(frame.far, write, exec, Some(frame));
+                let PageIn::Unbacked(error) = &step else { return step };
+                // `REGIONS` was dropped with the step.
+                #[cfg(feature = "board-apple")]
+                if *error == HalError::OutOfMemory {
+                    let _irq = store_mmap::unmask_if_sleepable(frame);
+                    if super::reclaim::on_oom(&mut retry) { continue; }
+                }
+                report_unbacked(frame.far, *error);
+                return step;
+            }
+        }
+        // Only reclaim and its sampler clear the flag, on pages that stay mapped. Permission is
+        // checked when the access runs again.
+        #[cfg(feature = "board-apple")]
+        if matches!(dfsc, 0x09..=0x0B) {
+            super::reclaim::accessed(frame.far);
+            return PageIn::Mapped;
         }
     }
     PageIn::NotMapped
@@ -1216,6 +1315,18 @@ pub(super) fn staging(len: usize) -> Result<Vec<u8>, HalError> {
     Ok(buf)
 }
 
+/// A bounce buffer for `len` bytes of store I/O, in whole blocks: up to `BULK_IO_CHUNK`, less
+/// when memory is short.
+pub(super) fn bulk_buffer(len: usize) -> Result<Vec<u8>, HalError> {
+    let mut size = len.min(BULK_IO_CHUNK).next_multiple_of(STORE_BLOCK_SIZE);
+    loop {
+        match staging(size) {
+            Err(_) if size > STORE_BLOCK_SIZE => size = (size / 2).next_multiple_of(STORE_BLOCK_SIZE),
+            r => return r,
+        }
+    }
+}
+
 fn copy_store_result(result: Result<(usize, Vec<u8>), HalError>, out: *mut u8) -> i64 {
     match result {
         Err(e) => -i64::from(errno(e)),
@@ -1233,6 +1344,26 @@ extern "C" fn store_get(key: *const u8, key_len: usize, out: *mut u8, cap: usize
     boot_prof::measure_read(if cap == 0 { PalOp::GetStat } else { PalOp::GetData }, cap, || store_get_inner(key, key_len, out, cap))
 }
 
+/// The largest value `store_get` reads under `STORE`: the block cache keeps transfers up to this
+/// size, so a repeat costs a copy.
+#[cfg(feature = "board-apple")]
+const LOCKED_GET_MAX: usize = makepad_os_core::block_cache::CACHE_INSERT_MAX_BYTES;
+#[cfg(not(feature = "board-apple"))]
+const LOCKED_GET_MAX: usize = usize::MAX;
+
+/// Reads one version of a value: pinned, so neither a guest copy that faults nor another replace
+/// disturbs it, and `STORE` is free between and, on a shared device, during its chunks.
+fn get_pinned(key: &[u8], out: *mut u8, cap: usize) -> i64 {
+    let meta = match store_mmap::open_snapshot(key) {
+        Ok(meta) => meta,
+        Err(e) => return -i64::from(errno(e)),
+    };
+    let n = if meta.byte_len > cap as u64 { meta.byte_len as i64 }
+        else { store_mmap::read_pinned(meta.handle, 0, out, meta.byte_len as usize) };
+    store_kv_close(meta.handle);
+    n
+}
+
 fn store_get_inner(key: *const u8, key_len: usize, out: *mut u8, cap: usize) -> i64 {
     if key_len == 0 || key_len > STORE_MAX_KEY_LEN { return -i64::from(ENOENT); }
     let mut key_buf = [0; STORE_MAX_KEY_LEN];
@@ -1242,13 +1373,14 @@ fn store_get_inner(key: *const u8, key_len: usize, out: *mut u8, cap: usize) -> 
         return with_store(|s| s.open_kv_read(key_buf))
             .map_or_else(|e| -i64::from(errno(e)), |cur| cur.len() as i64);
     }
-    let Ok(mut bounce) = staging(cap.min(EXT_IO_CHUNK).next_multiple_of(STORE_BLOCK_SIZE)) else {
+    let Ok(mut bounce) = staging(cap.min(EXT_IO_CHUNK).min(LOCKED_GET_MAX).next_multiple_of(STORE_BLOCK_SIZE)) else {
         return -i64::from(ENOMEM);
     };
     enum Step {
         Copy { off: usize, n: usize, need: usize },
         RestartChanged,
         RestartCrc,
+        Pinned,
         Return(i64),
     }
 
@@ -1266,6 +1398,7 @@ fn store_get_inner(key: *const u8, key_len: usize, out: *mut u8, cap: usize) -> 
                     let need = cur.len();
                     if need == 0 || need > cap { return Ok(Step::Return(need as i64)); }
                     if !guest_range_ok(out as usize, need) { return Ok(Step::Return(-i64::from(EFAULT))); }
+                    if need > LOCKED_GET_MAX { return Ok(Step::Pinned); }
                     cursor.insert(cur)
                 }
             };
@@ -1295,18 +1428,14 @@ fn store_get_inner(key: *const u8, key_len: usize, out: *mut u8, cap: usize) -> 
                 cursor = None;
                 restarts += 1;
                 if restarts == 3 {
-                    // Pin the fourth generation across chunks so a guest copy
-                    // can fault without holding STORE or racing another replace.
+                    // Pin the fourth generation: a replace can no longer race it.
                     drop(bounce);
-                    let meta = match store_mmap::open_snapshot(key_buf) {
-                        Ok(meta) => meta,
-                        Err(e) => return -i64::from(errno(e)),
-                    };
-                    let n = if meta.byte_len > cap as u64 { meta.byte_len as i64 }
-                        else { store_mmap::read_pinned(meta.handle, 0, out, meta.byte_len as usize) };
-                    store_kv_close(meta.handle);
-                    return n;
+                    return get_pinned(key_buf, out, cap);
                 }
+            }
+            Ok(Step::Pinned) => {
+                drop(bounce);
+                return get_pinned(key_buf, out, cap);
             }
             Ok(Step::RestartCrc) => {
                 cursor = None;
@@ -1758,7 +1887,7 @@ fn extent_for_io(s: &mut Store<'_, StoreDev>, start: u64, len: usize) -> Result<
 
 fn home_blocks() -> Result<u64, i32> {
     if thread_is_rt() != 0 { return Err(-EPERM); }
-    with_home(|dev| Ok(dev.block_count())).map_err(|e| if e == HalError::NotFound { -ENODEV } else { -errno(e) })
+    read_home(|dev| Ok(dev.block_count())).map_err(|e| if e == HalError::NotFound { -ENODEV } else { -errno(e) })
 }
 
 extern "C" fn home_block_info(size: *mut u32, count: *mut u64) -> i32 {
@@ -1770,7 +1899,7 @@ extern "C" fn home_block_info(size: *mut u32, count: *mut u64) -> i32 {
 extern "C" fn home_block_read(lba: u64, count: u32, dst: *mut u8, len: usize) -> i32 {
     if let Err(e) = home_blocks().and_then(|n| check_home_io(n, lba, count, len)) { return e; }
     let mut buf = match guest_buffer(dst, len, false) { Ok(b) => b, Err(e) => return e };
-    if let Err(e) = with_home(|dev| dev.read_blocks(lba, &mut buf)) { return -errno(e); }
+    if let Err(e) = read_home(|dev| dev.read_blocks(lba, &mut buf)) { return -errno(e); }
     copy_out(dst, &buf).err().unwrap_or(0)
 }
 
@@ -1798,7 +1927,7 @@ extern "C" fn store_read_ext(start_lba: u64, dst: *mut u8, len: usize) -> i32 {
     let buf: &mut [u8] = if len <= STORE_BLOCK_SIZE {
         &mut small
     } else {
-        heap = match staging(len.min(EXT_IO_CHUNK)) {
+        heap = match bulk_buffer(len) {
             Ok(v) => v,
             Err(_) => return -ENOMEM,
         };
@@ -1807,13 +1936,23 @@ extern "C" fn store_read_ext(start_lba: u64, dst: *mut u8, len: usize) -> i32 {
     let mut off = 0;
     loop {
         let n = (len - off).min(buf.len());
-        let res = with_store(|s| {
+        let block = (off / STORE_BLOCK_SIZE) as u64;
+        #[cfg(feature = "board-apple")]
+        let shared = store_mmap::read_extent_shared(&mut buf[..n], |s| {
+            // The superblocks and bitmaps are rewritten in place: only `STORE` keeps those whole.
+            if makepad_os_core::store::is_allowed_meta_read(s.superblock(), start_lba, (len / STORE_BLOCK_SIZE) as u64) { return Ok(None); }
+            let (e, rel) = extent_for_io(s, start_lba, len)?;
+            Ok(Some(e.start_block + rel + block))
+        });
+        #[cfg(not(feature = "board-apple"))]
+        let shared = None;
+        let res = shared.unwrap_or_else(|| with_store(|s| {
             if makepad_os_core::store::is_allowed_meta_read(s.superblock(), start_lba, (len / STORE_BLOCK_SIZE) as u64) {
-                return s.device().read_blocks(start_lba + (off / STORE_BLOCK_SIZE) as u64, &mut buf[..n]);
+                return s.device().read_blocks(start_lba + block, &mut buf[..n]);
             }
             let (e, rel) = extent_for_io(s, start_lba, len)?;
-            s.read_extent(&e, rel + (off / STORE_BLOCK_SIZE) as u64, &mut buf[..n])
-        });
+            s.read_extent(&e, rel + block, &mut buf[..n])
+        }));
         if let Err(e) = res { return -errno(e); }
         if let Err(e) = unsafe { try_copy_to_guest(dst as usize + off, &buf[..n]) } { return e; }
         off += n;
@@ -1835,15 +1974,18 @@ extern "C" fn store_find_extent(id: u64, out_lba: *mut u64, out_blocks: *mut u64
     0
 }
 
-// --- not on this board yet ------------------------------------------------------------------------------
+// --- source patches through the board's maintenance responder (`ota_patch`) ----------------------
 
-extern "C" fn ota_patch_poll(_meta: *mut OtaPatchMeta, _buf: *mut u8, _cap: usize) -> i64 {
-    0
+extern "C" fn ota_patch_poll(meta: *mut OtaPatchMeta, buf: *mut u8, cap: usize) -> i64 {
+    super::ota_patch::poll(meta, buf, cap)
 }
-extern "C" fn ota_patch_ack(_meta: *const OtaPatchMeta, _status: u16, _detail: u32) -> i32 {
-    -(ENODEV)
+extern "C" fn ota_patch_ack(meta: *const OtaPatchMeta, status: u16, detail: u32) -> i32 {
+    super::ota_patch::answer(meta, status, detail, ptr::null(), 0)
 }
-use super::raw_net::{net_rx_frame, net_tx_frame, net_mac};
+extern "C" fn ota_patch_reply(meta: *const OtaPatchMeta, status: u16, text: *const u8, text_len: usize) -> i32 {
+    super::ota_patch::answer(meta, status, text_len as u32, text, text_len)
+}
+use super::raw_net::{net_rx_frame, net_tx_frame, net_mac, net_link_mbps};
 extern "C" fn rt_core_ipi_count() -> u64 {
     (0..super::MAX_CPUS).filter(|&c| psci::role(c) == makepad_os_core::hal::CoreRole::HardRt).map(super::irq::sgi_count).sum()
 }
@@ -1894,6 +2036,9 @@ extern "C" fn sys_telemetry(out: *mut PalSysTelemetry) -> i32 {
     if thread_is_rt() != 0 { return -EPERM; }
     let now = timer::monotonic_ns();
     TELEMETRY_ASKED_NS.store(now.max(1), Ordering::Relaxed);
+    log_memory_moves();
+    #[cfg(feature = "board-apple")]
+    super::reclaim::sample_idle(now);
     let (pkg_temp_mc, fan_rpm, sampled_ns) = board_sensors(now);
     crate::drv::power::feed_package_temperature(pkg_temp_mc, sampled_ns, now);
     write_guest(out, PalSysTelemetry {
@@ -1932,8 +2077,8 @@ extern "C" fn thread_list_stats(out: *mut PalThreadStat, cap: usize) -> usize {
     list_threads(cap, sched_arm64::thread_stats, |at, records| copy_out(out.wrapping_add(at), records).is_ok())
 }
 
-extern "C" fn ota_patch_wait(last_seq: u32, _timeout_ns: i64) -> u32 {
-    last_seq
+extern "C" fn ota_patch_wait(last_seq: u32, timeout_ns: i64) -> u32 {
+    super::ota_patch::wait(last_seq, timeout_ns)
 }
 extern "C" fn input_poll_events(out: *mut VirtioInputEvent, cap: usize, timeout_ns: i64) -> i64 {
     if thread_is_rt() != 0 { return -i64::from(EPERM); }
@@ -2306,7 +2451,19 @@ extern "C" fn rt_thread_spawn(cfg: *const RtThreadConfig, entry: extern "C" fn(*
     }) { return 0; }
     if super::jit_image_load::prepare_rt().is_err() { return 0; }
     let tls = *IMAGE_TLS.lock();
-    sched_arm64::spawn_rt(&cfg, entry, arg, &tls).unwrap_or(0)
+    #[cfg(feature = "board-apple")]
+    super::reclaim::rt_begins();
+    let id = sched_arm64::spawn_rt(&cfg, entry, arg, &tls);
+    #[cfg(feature = "board-apple")]
+    if id.is_none() { super::reclaim::rt_ended(); }
+    id.unwrap_or(0)
+}
+extern "C" fn rt_thread_destroy(id: u64) -> i32 {
+    let r = sched_arm64::rt_thread_destroy(id);
+    // Both mean that this call removed the thread.
+    #[cfg(feature = "board-apple")]
+    if r == 0 || r == -EIO { super::reclaim::rt_ended(); }
+    r
 }
 extern "C" fn rt_thread_spawn_pair(cfg: *const RtThreadConfig, _e0: extern "C" fn(*mut u8), _a0: *mut u8, _e1: extern "C" fn(*mut u8), _a1: *mut u8, _out: *mut [u64; 2]) -> i32 {
     if thread_is_rt() != 0 { return -EPERM; }
@@ -2348,10 +2505,10 @@ type HvPort = super::hv_pal::NoEl2;
 /// Without an EL2 world switch there is no port, and every call but the caps query is -ENOSYS.
 static HV: KMutex<Hypervisor<HvPort>, { rank::KMUTEX_LIFECYCLE }> = KMutex::new(Hypervisor::new(None));
 
-/// The hypervisor, after its one look for EL2.
+/// The hypervisor, after its one look for EL2 and at what a guest can use there.
 fn hv() -> impl core::ops::DerefMut<Target = Hypervisor<HvPort>> {
     let mut hv = HV.lock();
-    hv.probe();
+    if let Some(icc) = hv.probe() { kprintln!("[el2] {icc}"); }
     hv
 }
 
@@ -2509,8 +2666,8 @@ extern "C" fn store_write_ext(start_lba: u64, src: *const u8, len: usize, flush:
     }
     if len == 0 { return status(with_store(|s| if flush != 0 { s.flush() } else { Ok(()) })); }
     if !guest_range_ok(src as usize, len) { return -EFAULT; }
-    let Ok(mut buf) = staging(len.min(EXT_IO_CHUNK)) else { return -ENOMEM };
-    for off in (0..len).step_by(EXT_IO_CHUNK) {
+    let Ok(mut buf) = bulk_buffer(len) else { return -ENOMEM };
+    for off in (0..len).step_by(buf.len()) {
         let n = (len - off).min(buf.len());
         if let Err(e) = unsafe { try_copy_from_guest(&mut buf[..n], src as usize + off) } { return e; }
         if let Err(e) = with_store(|s| {
@@ -2606,6 +2763,8 @@ pal_table!(
     store_stage_open,
     store_stage_write,
     store_stage_close,
+    net_link_mbps,
+    ota_patch_reply,
 );
 use super::update::{kernel_self_update_commit, kernel_self_update_kexec, kernel_self_update_stage, kernel_self_update_status};
 

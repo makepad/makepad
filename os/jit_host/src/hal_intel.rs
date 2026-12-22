@@ -10,6 +10,7 @@
 //! Zero software rasterizer: every pass and draw call executes on Intel GPU hardware (or
 //! `makepad_os_intel::mock_hw::MockIntelHw` in host integration tests).
 
+use crate::hal_pci_window::{self, Channels, DisplayWindows, Surface};
 use makepad_hal::buffers::{self, CmdView, PipelineBlob};
 use makepad_hal::direct::{normalize_modes, single_screen_snapshot, LinuxDisplayOutput, LinuxDisplaySnapshot};
 #[cfg(target_os = "linux")]
@@ -462,17 +463,31 @@ impl ScanoutMode {
         }
     }
 
+    fn front_slot(&self) -> usize {
+        match self {
+            Self::Single(_) => 0,
+            Self::DoubleBuffered { front_idx, .. } => *front_idx,
+        }
+    }
+
+    fn back_slot(&self) -> usize {
+        match self {
+            Self::Single(_) => 0,
+            Self::DoubleBuffered { front_idx, .. } => *front_idx ^ 1,
+        }
+    }
+
     pub fn front(&self) -> FbTarget {
         match *self {
             Self::Single(fb) => fb,
-            Self::DoubleBuffered { bufs, front_idx, .. } => bufs[front_idx],
+            Self::DoubleBuffered { bufs, .. } => bufs[self.front_slot()],
         }
     }
 
     pub fn back(&self) -> FbTarget {
         match *self {
             Self::Single(fb) => fb,
-            Self::DoubleBuffered { bufs, front_idx, .. } => bufs[front_idx ^ 1],
+            Self::DoubleBuffered { bufs, .. } => bufs[self.back_slot()],
         }
     }
 }
@@ -485,6 +500,22 @@ struct IntelTex {
     bpp: u32,
     stride: u32,
     buf: GpuBuf,
+}
+
+impl IntelTex {
+    fn as_render_target(&self) -> RenderTarget {
+        RenderTarget {
+            gpu_va: self.buf.pa,
+            width: self.w,
+            height: self.h,
+            stride_bytes: self.stride,
+            format: if self.format == format::BGRA8 {
+                ColorTargetFormat::Bgra8888Linear
+            } else {
+                ColorTargetFormat::Rgba8888Linear
+            },
+        }
+    }
 }
 
 struct IntelBuf {
@@ -618,14 +649,15 @@ pub struct IntelBackend<M: Mmio + Send, G: Mmio + Send, A: GpuAlloc + Send, C: C
     buffers: FastMap<(u32, Id), IntelBuf>,
     pipelines: FastMap<(u32, Id), IntelPipe>,
     pointer: PointerState,
-    next_display_tick: u64,
-    active_session: Option<u32>,
+    windows: DisplayWindows,
     pub(crate) shader_dialect: u32,
     /// None services pending flips. Some arms a finished backbuffer.
     pub(crate) present: Option<Box<dyn FnMut(u64, Option<FbTarget>) -> (bool, Option<u64>) + Send>>,
     pending_flip: bool,
     local_flips: u64,
     displays: ScanoutDisplays,
+    #[cfg(feature = "gpu-pci")]
+    _standalone: Option<crate::gpu_registry::HostDriver>,
 }
 
 pub type LiveIntelBackend =
@@ -659,6 +691,21 @@ impl LiveIntelBackend {
     }
 
     pub fn open_live_at(pal: &'static KernelPalTable, index: u32, desc: PciDeviceDesc) -> Result<Self, String> {
+        #[cfg(feature = "gpu-pci")]
+        {
+            let mut owner = crate::gpu_registry::GpuRegistry::driver_for(pal, index, &desc)?;
+            let mut backend = Self::open_claimed(pal, index, desc, &mut owner)?;
+            backend._standalone = Some(owner);
+            Ok(backend)
+        }
+        #[cfg(not(feature = "gpu-pci"))]
+        Self::open_claimed(pal, index, desc)
+    }
+
+    /// Composite ownership moves to the power worker before the device can park.
+    pub(crate) fn open_claimed(pal: &'static KernelPalTable, index: u32, desc: PciDeviceDesc,
+        #[cfg(feature = "gpu-pci")] owner: &mut crate::gpu_registry::HostDriver) -> Result<Self, String>
+    {
         let mut current = PciDeviceDesc::default();
         if desc.vendor_id != PCI_VENDOR_INTEL || desc.class != PCI_CLASS_DISPLAY
             || (pal.pci_device_info)(index, &mut current) != 0 || current != desc
@@ -666,6 +713,8 @@ impl LiveIntelBackend {
             return Err("Intel PCI display controller changed".into());
         }
 
+        #[cfg(feature = "gpu-pci")]
+        owner.activate(index)?;
         let mut command = 0;
         if (pal.pci_config_read32)(index, PCI_COMMAND, &mut command) != 0 || command == u32::MAX
             || (pal.pci_config_write32)(index, PCI_COMMAND,
@@ -900,9 +949,10 @@ impl<M: Mmio + Send, G: Mmio + Send, A: GpuAlloc + Send, C: Clock + Send, I: Inp
             buffers: FastMap::default(),
             pipelines: FastMap::default(),
             pointer: PointerState::default(),
-            next_display_tick: 0,
-            active_session: None,
+            windows: DisplayWindows::default(),
             shader_dialect: dialect::INTEL_XE,
+            #[cfg(feature = "gpu-pci")]
+            _standalone: None,
             present: None,
             pending_flip: false,
             local_flips: 0,
@@ -1097,38 +1147,27 @@ impl<M: Mmio + Send, G: Mmio + Send, A: GpuAlloc + Send, C: Clock + Send, I: Inp
         }
     }
 
-    fn read_fb_rgba(&self) -> Pixels {
-        let fb = self.scanout.front();
-        let w = fb.width;
-        let h = fb.height;
-        let stride = fb.stride_bytes as usize;
-        let mut raw = vec![0u8; stride * (h as usize)];
-        self.dev.alloc.read_buf(&fb.buf, 0, &mut raw);
-        let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
-        for y in 0..h as usize {
-            let src_row = &raw[y * stride..y * stride + (w as usize) * 4];
-            let dst_row = &mut rgba[y * (w as usize) * 4..(y + 1) * (w as usize) * 4];
-            match fb.format {
-                ColorTargetFormat::Rgba8888Linear => dst_row.copy_from_slice(src_row),
-                ColorTargetFormat::Bgra8888Linear => {
-                    for (s, d) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
-                        d[0] = s[2];
-                        d[1] = s[1];
-                        d[2] = s[0];
-                        d[3] = s[3];
-                    }
-                }
-                ColorTargetFormat::Xrgb8888Linear => {
-                    for (s, d) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
-                        d[0] = s[2];
-                        d[1] = s[1];
-                        d[2] = s[0];
-                        d[3] = 255;
-                    }
-                }
-            }
+    fn read_window(&mut self, s: &Session, window: Option<Id>) -> Option<Pixels> {
+        if hal_pci_window::direct(s) {
+            self.service_display();
         }
-        Pixels { w, h, rgba }
+        let (buf, rt) = match self.windows.source(s, window, self.scanout.front_slot())? {
+            Surface::Scanout => {
+                let fb = self.scanout.front();
+                (fb.buf, fb.as_render_target())
+            }
+            Surface::Texture(id) => {
+                let tex = self.textures.get(&(s.id, id))?;
+                (tex.buf, tex.as_render_target())
+            }
+        };
+        let channels = match rt.format {
+            ColorTargetFormat::Rgba8888Linear => Channels::Rgba,
+            ColorTargetFormat::Bgra8888Linear => Channels::Bgra,
+            ColorTargetFormat::Xrgb8888Linear => Channels::Xrgb,
+        };
+        hal_pci_window::pixels(rt.width, rt.height, rt.stride_bytes, channels, buf.len,
+            |off, row| self.dev.alloc.read_buf(&buf, off, row))
     }
 
     fn drain_input(&mut self, world: &mut World, sid: u32) {
@@ -1137,7 +1176,7 @@ impl<M: Mmio + Send, G: Mmio + Send, A: GpuAlloc + Send, C: Clock + Send, I: Inp
         if count == 0 {
             return;
         }
-        let target_sid = self.active_session.unwrap_or(sid);
+        let target_sid = self.windows.active.unwrap_or(sid);
         let Some(s) = world.session_mut(target_sid) else { return };
         let Some(win) = s
             .windows
@@ -1586,8 +1625,8 @@ impl<M: Mmio + Send, G: Mmio + Send, A: GpuAlloc + Send, C: Clock + Send, I: Inp
         &mut self,
         s: &mut Session,
         sid: u32,
-        _target: Id,
-        _kind: u32,
+        target: Id,
+        kind: u32,
         packet: u32,
         view: &CmdView,
         now: u64,
@@ -1600,7 +1639,7 @@ impl<M: Mmio + Send, G: Mmio + Send, A: GpuAlloc + Send, C: Clock + Send, I: Inp
 
         let frame = pkt.frame;
         s.frame = frame;
-        let display_ready = self.service_display();
+        let display_ready = hal_pci_window::direct(s) && self.service_display();
         let mut window_drawn = false;
         let mut deps: Vec<LentRef> = Vec::new();
         let mut total_draws_in_frame = 0u64;
@@ -1609,37 +1648,10 @@ impl<M: Mmio + Send, G: Mmio + Send, A: GpuAlloc + Send, C: Clock + Send, I: Inp
             if pass.kind != pass_kind::DRAW {
                 continue;
             }
-            let rt = if pass.color.iter().all(Id::is_none) {
-                if !display_ready { continue }
-                window_drawn = true;
-                self.scanout.back().as_render_target()
-            } else {
-                let cid = pass.color[0];
-                let Some(tex) = self.textures.get(&(sid, cid)) else {
-                    s.stale();
-                    continue;
-                };
-                s.ledger.touch(Kind::Texture, cid.index, cid.gen, frame, now);
-                let fmt = if tex.format == format::BGRA8 {
-                    ColorTargetFormat::Bgra8888Linear
-                } else {
-                    ColorTargetFormat::Rgba8888Linear
-                };
-                RenderTarget {
-                    gpu_va: tex.buf.pa,
-                    width: tex.w,
-                    height: tex.h,
-                    stride_bytes: tex.stride,
-                    format: fmt,
-                }
-            };
-
-            let clear_rgba = (pass.load[0] == pass_load::CLEAR).then_some(pass.clear[0]);
             let Some(pass_uni) = exec::uniform_slice(uniform_stream, pass.uniforms, UNIFORM_ALIGN) else {
                 s.bad();
                 continue;
             };
-
             let draws_start = pass.draws.off as usize;
             let Some(draws_end) = draws_start.checked_add(pass.draws.len as usize) else {
                 s.bad();
@@ -1648,6 +1660,28 @@ impl<M: Mmio + Send, G: Mmio + Send, A: GpuAlloc + Send, C: Clock + Send, I: Inp
             let Some(pass_draws) = view.draws.get(draws_start..draws_end) else {
                 s.bad();
                 continue;
+            };
+
+            let mut clear_rgba = (pass.load[0] == pass_load::CLEAR).then_some(pass.clear[0]);
+            let surface = hal_pci_window::attachment(self, s, target, kind, pass,
+                |gpu, key| gpu.textures.contains_key(&key))?;
+            let rt = match surface {
+                Surface::Scanout => {
+                    if !display_ready { continue }
+                    if !window_drawn {
+                        self.windows.begin_scanout(self.scanout.back_slot(), sid, target, &mut clear_rgba);
+                    }
+                    window_drawn = true;
+                    self.scanout.back().as_render_target()
+                }
+                Surface::Texture(cid) => {
+                    let Some(tex) = self.textures.get(&(sid, cid)) else {
+                        s.stale();
+                        continue;
+                    };
+                    s.ledger.touch(Kind::Texture, cid.index, cid.gen, frame, now);
+                    tex.as_render_target()
+                }
             };
 
             let mut cbuf_cursor = 0usize;
@@ -1908,10 +1942,12 @@ impl<M: Mmio + Send, G: Mmio + Send, A: GpuAlloc + Send, C: Clock + Send, I: Inp
             if let Err(err) = submit_res {
                 SUBMIT_ERRORS.fetch_add(1, Ordering::Relaxed);
                 eprintln!("[hal-intel] hardware submit error (frame {frame}): {err:?}");
+                return None;
             }
         }
 
         if window_drawn {
+            self.windows.finish_scanout(self.scanout.back_slot(), sid, target);
             self.present_window_frame();
         }
 
@@ -1925,8 +1961,11 @@ impl<M: Mmio + Send, G: Mmio + Send, A: GpuAlloc + Send, C: Clock + Send, I: Inp
         true
     }
 
-    fn snapshot(&mut self, s: &mut Session, _window: Id, req: u32) {
-        let px = self.read_fb_rgba();
+    fn snapshot(&mut self, s: &mut Session, window: Id, req: u32) {
+        let Some(px) = self.read_window(s, Some(window)) else {
+            s.events.readback(req, readback::STALE, [0; 4], None);
+            return;
+        };
         s.events.readback(
             req,
             readback::OK,
@@ -1935,7 +1974,9 @@ impl<M: Mmio + Send, G: Mmio + Send, A: GpuAlloc + Send, C: Clock + Send, I: Inp
         );
     }
 
-    fn window_closed(&mut self, _sid: u32, _id: Id) {}
+    fn window_closed(&mut self, sid: u32, id: Id) {
+        self.windows.closed(sid, Some(id));
+    }
 
     fn os(&mut self, sid: u32, cmd: exec::OsCmd) -> bool {
         self.displays.os(sid, &cmd)
@@ -1991,62 +2032,31 @@ impl<M: Mmio + Send, G: Mmio + Send, A: GpuAlloc + Send, C: Clock + Send, I: Inp
     }
 
     fn step(&mut self, world: &mut World, session: u32) {
-        self.service_display();
         exec::step_timers(world, session);
+        if !world.session(session).is_some_and(hal_pci_window::direct) { return }
+        self.service_display();
         self.drain_input(world, session);
-
-        let now = world.now();
-        if self.next_display_tick == 0 {
-            self.next_display_tick = now + DISPLAY_PERIOD_NS;
-        }
-        if now >= self.next_display_tick {
-            self.next_display_tick = now + DISPLAY_PERIOD_NS;
-            if let Some(s) = world.session_mut(session) {
-                s.events.set_time(now);
-                let wins = s.windows.keys_of(session);
-                for win in wins {
-                    if s.windows
-                        .get(session, win)
-                        .is_ok_and(|w| w.val.kind & 0xff != window_kind::BADGE)
-                    {
-                        s.events.frame_ready(win, self.next_display_tick);
-                    }
-                }
-            }
-        }
+        self.windows.step(world, session, DISPLAY_PERIOD_NS);
     }
 
     fn next_due(&self, world: &World, session: u32) -> Option<u64> {
-        let timer_due = exec::next_timer(world, session);
-        let has_window = world
-            .session(session)
-            .is_some_and(|s| !s.windows.keys_of(session).is_empty());
-        let display_due = (has_window && self.next_display_tick > 0).then_some(self.next_display_tick);
-        match (timer_due, display_due) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
+        self.windows.next_due(world, session)
     }
 
-    fn window_pixels(&mut self, _world: &mut World, _session: u32, _window: Option<Id>) -> Option<Pixels> {
-        self.service_display();
-        Some(self.read_fb_rgba())
+    fn window_pixels(&mut self, world: &mut World, session: u32, window: Option<Id>) -> Option<Pixels> {
+        self.read_window(world.session(session)?, window)
     }
 
     fn host_gpu(&mut self) -> Option<&mut dyn Gpu> {
         Some(self)
     }
 
-    fn session_opened(&mut self, _world: &mut World, session: u32) {
-        if session != HOST {
-            self.active_session = Some(session);
-        }
+    fn session_opened(&mut self, world: &mut World, session: u32) {
+        self.windows.session_opened(world, session);
     }
 
     fn session_closed(&mut self, _world: &mut World, session: u32) {
-        if self.active_session == Some(session) {
-            self.active_session = None;
-        }
+        self.windows.closed(session, None);
         self.release_resources(Some(session));
     }
 }

@@ -4,6 +4,9 @@
 //! kernel's ECAM mapping, over a mock device and over a byte buffer in host tests.
 //! `PciDeviceDesc` is the `KernelPalTable` v4 record the kernel hands the JIT image.
 
+pub mod assignment;
+pub mod reset;
+
 pub const PCI_VENDOR_NVIDIA: u16 = 0x10DE;
 pub const PCI_VENDOR_AMD: u16 = 0x1002;
 pub const PCI_VENDOR_AMD_FCH: u16 = 0x1022;
@@ -441,6 +444,23 @@ pub struct PciSavedHeader {
     bars: [u32; PCI_MAX_BARS],
 }
 
+impl PciSavedHeader {
+    pub fn capture(cfg: &impl ConfigAccess) -> Self {
+        let mut saved = Self {
+            command: cfg.read16(PCI_COMMAND),
+            latency_and_cache_line: cfg.read16(PCI_CACHE_LINE),
+            irq_line: cfg.read8(PCI_INTERRUPT_LINE),
+            bars: [0; PCI_MAX_BARS],
+        };
+        if cfg.read8(PCI_HEADER_TYPE) & PCI_HEADER_KIND_MASK == 0 {
+            for (i, bar) in saved.bars.iter_mut().enumerate() {
+                *bar = cfg.read32(PCI_BAR0 + 4 * i as u16);
+            }
+        }
+        saved
+    }
+}
+
 /// Starts a function's way back to D0 and returns the header registers to put back once
 /// `PCI_PM_D3_DELAY_US` passed (`finish_power_on`). `None` when it is in D0 already. The
 /// wake-event status bit is written as 0, so a pending event is not cleared.
@@ -448,17 +468,7 @@ pub fn begin_power_on(cfg: &impl ConfigAccess, pm_cap: u8) -> Option<PciSavedHea
     if power_state(cfg, pm_cap) == 0 {
         return None;
     }
-    let mut saved = PciSavedHeader {
-        command: cfg.read16(PCI_COMMAND),
-        latency_and_cache_line: cfg.read16(PCI_CACHE_LINE),
-        irq_line: cfg.read8(PCI_INTERRUPT_LINE),
-        bars: [0; PCI_MAX_BARS],
-    };
-    if cfg.read8(PCI_HEADER_TYPE) & PCI_HEADER_KIND_MASK == 0 {
-        for (i, bar) in saved.bars.iter_mut().enumerate() {
-            *bar = cfg.read32(PCI_BAR0 + 4 * i as u16);
-        }
-    }
+    let saved = PciSavedHeader::capture(cfg);
     let at = u16::from(pm_cap) + PCI_PM_CTRL;
     let ctrl = cfg.read16(at);
     cfg.write16(at, ctrl & !(PCI_PM_STATE_MASK | PCI_PM_PME_STATUS));
@@ -553,6 +563,113 @@ mod tests {
         assert_eq!(port.read32(PCI_COMMAND), 0x8010_0407, "already enabled");
         port.space.borrow_mut()[1] = u32::MAX;
         assert!(!enable_traffic(&port, true, true));
+    }
+
+    #[test]
+    fn pci_reset_flr_preserves_the_header_and_checks_traffic_before_and_after() {
+        use reset::Reset;
+        let f = device();
+        f.write32(0x64, 1 << 28);
+        f.write32(0x68, 0x8000_0004);
+        f.write32(PCI_COMMAND, 0x406);
+        assert!(Reset::Function.run(&f, None, |_| panic!()).is_err());
+        f.write32(PCI_COMMAND, 0x402);
+        f.write32(0x68, 1 << 21);
+        assert!(Reset::Function.run(&f, None, |_| panic!()).is_err());
+        f.write32(0x68, 0x8000_0004);
+        let before = PciSavedHeader::capture(&f);
+        let reset = Reset::select(&f, false, Some(2000)).unwrap();
+        assert_eq!(reset, Reset::Function);
+        assert!(Reset::select(&f, true, None).is_err());
+        reset.run(&f, None, |us| {
+            assert_eq!(us, 100_000);
+            assert_eq!(f.read32(0x68), 0x8004, "never echo status bits");
+            f.write32(0x68, 0);
+            f.write32(PCI_COMMAND, 0);
+            f.write32(PCI_BAR0, 0);
+            true
+        }).unwrap();
+        assert_eq!(PciSavedHeader::capture(&f), before);
+        assert!(reset.run(&f, None, |_| false).is_err());
+        assert!(reset.run(&f, None, |_| {
+            f.write32(0x68, 0);
+            f.write32(PCI_COMMAND, 4);
+            true
+        }).is_err());
+    }
+
+    #[test]
+    fn pci_reset_sbr_requires_sole_ownership_and_releases_the_line_on_failure() {
+        use reset::Reset;
+        let f = device();
+        let port = device();
+        f.write32(PCI_COMMAND, 0x402);
+        f.write32(0x64, 0);
+        port.write32(0x0c, 1 << 16);
+        port.write32(0x6c, 1 << 20);
+        port.write32(0x70, 1 << 29);
+        assert!(Reset::select(&f, false, None).is_err());
+        let reset = Reset::select(&f, false, Some(2_000)).unwrap();
+        assert!(reset.run(&f, None, |_| panic!()).is_err());
+        let mut intervals = [2_000, 100_000, 100_000].into_iter();
+        reset.run(&f, Some(&port), |us| {
+            assert_eq!(intervals.next(), Some(us));
+            assert_eq!(port.read16(0x3e) & 64 != 0, us == 2_000);
+            true
+        }).unwrap();
+        assert!(intervals.next().is_none());
+        assert!(reset.run(&f, Some(&port), |_| false).is_err());
+        assert_eq!(port.read16(0x3e) & 64, 0);
+        port.write32(0x70, 0);
+        assert!(reset.check_port(&port).is_err());
+        assert!(reset.run(&f, Some(&port), |_| panic!("unavailable link must fail before reset")).is_err());
+        port.write32(0x70, 1 << 29);
+        assert!(reset.run(&f, Some(&port), |_| { port.write32(0x70, 0); true }).is_err());
+        f.write32(0x64, 1 << 28);
+        assert_eq!(Reset::select(&f, true, Some(2_000)).unwrap(), reset);
+    }
+
+    #[test]
+    fn pci_assignment_rechecks_identity_routes_and_addresses() {
+        let f = device();
+        let d = describe(&f, PciAddr::new(0, 7, 0, 0));
+        assignment::check_endpoint(&f, &d).unwrap();
+        for (reg, bad) in [(0, 0), (0x0c, 1 << 23), (PCI_COMMAND, 4), (0x84, 0),
+            (0x80, 0x0003_4011), (0x80, 0x0003_8111), (0x60, 0x0002_6410),
+            (0x64, 1 << 3), (0x100, 0x1001_0001), (0x200, 0x0001_0010), (0x10, 0)] {
+            let old = f.read32(reg);
+            f.write32(reg, bad);
+            assert!(assignment::check_endpoint(&f, &d).is_err(), "reg {reg:#x}");
+            f.write32(reg, old);
+        }
+        let port = device();
+        port.write32(0x0c, 1 << 16);
+        port.write32(PCI_COMMAND, 6);
+        port.write32(0x60, 0x0042_8010);
+        port.write32(0x100, 0x0001_000d);
+        port.write32(PCI_BRIDGE_BUSES, 0x070700);
+        port.write32(PCI_BRIDGE_MEM_WINDOW, 0xc1f0_c000);
+        port.write32(PCI_BRIDGE_PREF_WINDOW, 0xe2f1_e201);
+        port.write32(PCI_BRIDGE_PREF_BASE_HI, 1);
+        port.write32(PCI_BRIDGE_PREF_LIMIT_HI, 1);
+        for bad in [0x0000_000f, 0x004f_004f, 0x000d_000f] {
+            port.write32(0x104, bad);
+            assert!(assignment::check_root(&port, &d).is_err());
+        }
+        port.write32(0x104, 0x000f_000f);
+        assignment::check_root(&port, &d).unwrap();
+        port.write32(PCI_BRIDGE_BUSES, 0x080700);
+        assert!(assignment::check_root(&port, &d).is_err());
+        let mut p = PciDeviceDesc { vendor_id: PCI_VENDOR_INTEL, device_id: 0x4022,
+            addr: PciAddr::new(0, 0, 2, 0), class: 6, subclass: 4, ..Default::default() };
+        assert_eq!(reset::bridge_assertion_us(&p), Some(2000));
+        p.addr.func = 1;
+        assert_eq!(reset::bridge_assertion_us(&p), None);
+        p.addr.func = 0;
+        p.device_id = 0x3605;
+        assert_eq!(reset::bridge_assertion_us(&p), Some(2000));
+        p.device_id = 0x4023;
+        assert_eq!(reset::bridge_assertion_us(&p), None);
     }
 
     fn device() -> Fake {

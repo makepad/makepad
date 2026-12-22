@@ -1,6 +1,8 @@
 //! A child's window is drawn by its session and sampled by its parent's, each on a channel of
 //! its own: neither waits for the other on the CPU, so each frame asks whether it may go.
 
+use std::sync::{Arc, Weak};
+
 /// Who uses a child's window now: a frame of its own being handed to the GPU, and the other
 /// sessions whose frames sample it until a fence of theirs.
 #[derive(Debug, Default)]
@@ -8,6 +10,8 @@ pub(crate) struct WindowUse {
     drawing: bool,
     /// Reader, and the fence its frames read until (None: one is being handed over).
     reads: Vec<(u64, Option<u64>)>,
+    /// Host copies run on the independent copy engine, even with shared graphics queues.
+    captures: Weak<()>,
 }
 
 impl WindowUse {
@@ -22,6 +26,19 @@ impl WindowUse {
 
     pub(crate) fn drawing(&self) -> bool {
         self.drawing
+    }
+
+    /// A queued read keeps this slot pinned through its last copy fence. The
+    /// worker owns the pin, so a host timeout cannot release a live transfer.
+    pub(crate) fn capture(&mut self) -> Option<Arc<()>> {
+        if self.drawing { return None }
+        let pin = self.captures.upgrade().unwrap_or_default();
+        self.captures = Arc::downgrade(&pin);
+        Some(pin)
+    }
+
+    pub(crate) fn capturing(&self) -> bool {
+        self.captures.strong_count() != 0
     }
 
     /// `reader`'s frames sample it until `fence` of `reader`'s (None: while one is handed over).

@@ -19,8 +19,10 @@ impl Arm64Board for Board {
         apple_mmu::map_page_owned(va, pa, flags, true)
     }
 
-    fn release_mmap_pages(base: u64, len: u64) {
-        apple_mmu::unmap_range_batched(base, len, |pa| mm_heap::free_frames(pa, apple_mmu::PAGE_16K_ORDER));
+    fn release_mmap_pages(base: u64, len: u64) -> u64 {
+        let mut freed = 0;
+        apple_mmu::unmap_range_batched(base, len, |pa| { mm_heap::free_frames(pa, apple_mmu::PAGE_16K_ORDER); freed += 1; });
+        freed
     }
 
     // The 16 KiB-granule tables are not pruned yet.

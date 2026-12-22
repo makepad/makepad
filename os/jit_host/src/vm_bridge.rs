@@ -19,10 +19,7 @@ use std::sync::{Arc, Mutex, Weak};
 
 use crate::wm_bridge::clipboard_bridge;
 
-/// The store extent a VM's root image is installed as.
-pub const VM_ROOTFS_EXTENT_ID: u64 = u64::from_be_bytes(*b"MKPVMRT1");
-/// The writable build output disk.
-pub const VM_TARGET_EXTENT_ID: u64 = u64::from_be_bytes(*b"MKPVMTG1");
+use makepad_os_core::store::{VM_ROOTFS_EXTENT_ID, VM_TARGET_EXTENT_ID};
 
 fn factory(pal: &'static KernelPalTable) -> HypervisorFactory {
     Box::new(move || Ok(Box::new(PalHypervisor::create(pal)?)))

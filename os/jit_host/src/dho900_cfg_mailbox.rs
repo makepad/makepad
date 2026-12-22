@@ -16,6 +16,7 @@
 use core::sync::atomic::{fence, AtomicI64, AtomicU32, AtomicU64, Ordering};
 
 // The bridge's C-ABI errors (Linux numbering), returned negated.
+pub const EPERM: i32 = 1;
 pub const EIO: i32 = 5;
 pub const EAGAIN: i32 = 11;
 pub const ENODEV: i32 = 19;

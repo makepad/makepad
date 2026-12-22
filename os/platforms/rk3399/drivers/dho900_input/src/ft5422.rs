@@ -1,10 +1,11 @@
 //! FocalTech FT5422 capacitive touch controller: I2C2 at 0x38, reset GPIO4_A7 (active low),
 //! interrupt GPIO4_A6 (falling edge), 1024x600, up to 10 contacts.
 //!
-//! On every interrupt the driver reads registers 0x02..0x3f in one transfer: the contact count,
-//! then six bytes per contact (event flag and X, touch id and Y, weight, area). [`Tracker`] turns
-//! the frames into down / move / up events per touch id, and [`to_virtio`] into evdev
-//! multi-touch (protocol B) events with single-touch emulation.
+//! On every interrupt the driver reads the contact count and the first two contacts (six bytes
+//! each: event flag and X, touch id and Y, weight, area) in one transfer, and the rest of the
+//! frame only while more fingers are down. [`Tracker`] turns the frames into down / move / up
+//! events per touch id, and [`to_virtio`] into evdev multi-touch (protocol B) events with
+//! single-touch emulation.
 
 use crate::{GpioBus, I2cBus, I2cError, Pin};
 use makepad_os_core::drv::Clock;
@@ -28,8 +29,11 @@ pub mod reg {
     pub const ID_G_FOCALTECH_ID: u8 = 0xa8;
 }
 
-/// The frame read on each interrupt: TD_STATUS at 0x02 through the tenth contact's last byte.
+/// A whole frame: TD_STATUS at 0x02 through the tenth contact's last byte.
 pub const FRAME_LEN: usize = 0x3f - 0x02 + 1;
+/// The first read of each frame: TD_STATUS and two contacts, so one finger or a pinch costs one
+/// short transfer.
+pub const HEAD_LEN: usize = 1 + 6 * 2;
 pub const RESET_HOLD_NS: u64 = 5_000_000;
 pub const BOOT_WAIT_NS: u64 = 300_000_000;
 pub const CHIP_FT5422: u8 = 0x54;
@@ -285,7 +289,11 @@ impl<I: I2cBus> Ft5422<I> {
     /// Interrupt handler: one frame read, typed events, then the matching evdev events.
     pub fn on_irq(&mut self, events: &mut impl FnMut(TouchEvent), virtio: &mut impl FnMut(VirtioInputEvent)) -> Result<usize, I2cError> {
         let mut f = [0u8; FRAME_LEN];
-        self.i2c.write_read(I2C_ADDR, &[reg::TD_STATUS], &mut f)?;
+        self.i2c.write_read(I2C_ADDR, &[reg::TD_STATUS], &mut f[..HEAD_LEN])?;
+        let count = usize::from(f[0] & 0x0f).min(MAX_POINTS);
+        if count > 2 {
+            self.i2c.write_read(I2C_ADDR, &[reg::TD_STATUS + HEAD_LEN as u8], &mut f[HEAD_LEN..1 + 6 * count])?;
+        }
         let pts = decode_frame(&f, &self.transform);
         let mut list = [TouchEvent::Up { id: 0 }; 2 * MAX_POINTS];
         let mut n = 0;
@@ -321,16 +329,18 @@ mod tests {
         }
     }
 
-    /// The controller's register file; `frame` is what 0x02.. reads.
+    /// The controller's register file; `frame` is what 0x02..0x3f read. `reads` logs each
+    /// transfer's start register and length.
     struct Chip {
         regs: BTreeMap<u8, u8>,
         frame: [u8; FRAME_LEN],
         writes: Vec<Vec<u8>>,
+        reads: Vec<(u8, usize)>,
     }
 
     impl Default for Chip {
         fn default() -> Self {
-            Self { regs: BTreeMap::new(), frame: [0; FRAME_LEN], writes: Vec::new() }
+            Self { regs: BTreeMap::new(), frame: [0; FRAME_LEN], writes: Vec::new(), reads: Vec::new() }
         }
     }
 
@@ -346,8 +356,10 @@ mod tests {
             if addr != I2C_ADDR {
                 return Err(I2cError::Nack);
             }
-            if wr[0] == reg::TD_STATUS {
-                rd.copy_from_slice(&self.frame[..rd.len()]);
+            self.reads.push((wr[0], rd.len()));
+            if (reg::TD_STATUS..reg::TD_STATUS + FRAME_LEN as u8).contains(&wr[0]) {
+                let at = usize::from(wr[0] - reg::TD_STATUS);
+                rd.copy_from_slice(&self.frame[at..at + rd.len()]);
             } else {
                 rd[0] = self.regs.get(&wr[0]).copied().unwrap_or(0);
             }
@@ -436,5 +448,26 @@ mod tests {
         assert_eq!(&vi[vi.len() - 2..], &[VirtioInputEvent::new(EV_KEY, BTN_TOUCH, 0), VirtioInputEvent::new(EV_SYN, 0, 0)]);
         assert!(vi.contains(&abs(ABS_MT_TRACKING_ID, -1)));
         assert_eq!(ts.tracker.contacts(), 0);
+    }
+
+    /// One finger and a pinch cost one 13-byte transfer; more fingers read just their contacts
+    /// on top, and every count decodes as the whole frame does.
+    #[test]
+    fn short_reads_decode_as_the_whole_frame() {
+        for n in [0usize, 1, 2, 3, 5, MAX_POINTS] {
+            let pts: Vec<[u8; 6]> = (0..n).map(|i| point(0, i as u8, 10 + 90 * i as u16, 20 + 50 * i as u16)).collect();
+            let f = frame(&pts);
+            let mut chip = Chip { frame: f, ..Chip::default() };
+            let mut ts = Ft5422::new(&mut chip, Transform::IDENTITY);
+            let mut ev = Vec::new();
+            ts.on_irq(&mut |e| ev.push(e), &mut |_| {}).unwrap();
+            let whole: Vec<TouchEvent> = decode_frame(&f, &Transform::IDENTITY).iter().map(|p| TouchEvent::Down { id: p.id, x: p.x, y: p.y }).collect();
+            assert_eq!((ev.len(), &ev), (n, &whole), "{n} contacts");
+            let mut reads = vec![(reg::TD_STATUS, HEAD_LEN)];
+            if n > 2 {
+                reads.push((reg::P1_XH + 12, 6 * (n - 2)));
+            }
+            assert_eq!(chip.reads, reads, "{n} contacts");
+        }
     }
 }

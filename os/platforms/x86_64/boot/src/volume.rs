@@ -341,7 +341,7 @@ mod tests {
     use fs_exfat::image::{MakepadVolume, MpfsDevice};
     use makepad_os_core::{
         abi::crc32_ieee, jit_cache_pack::{JitCache, TableWriter, V2Entry, V2Kind, V2Writer, V2_MIN_CHUNK},
-        jit_manifest::{hash_target_tag, overlay_hasher, pool_app_seal, pristine_pool_source_seal, JitBootManifest, PackIdentity,
+        jit_manifest::{hash_target_tag, overlay_hasher, pool_app_seal, pristine_pool_source_seal, JitBootManifest, PackIdentity, SourcePacks,
             PoolSealInputs, PoolTarget, JIT_MANIFEST_BYTES, JIT_MANIFEST_MAGIC, JIT_MANIFEST_PATH, JIT_MANIFEST_VERSION},
         mkpos_img::{build_mkpos_image, inspect_cache_store, seed_cache_store, seed_cold_cache_store, seed_pool_cache_store, BootConfig,
             CacheState, Kernel, MkposImage, PoolState, Slot},
@@ -357,7 +357,7 @@ mod tests {
         let sha = |bytes: &[u8]| Digest32(Sha256::digest(bytes));
         let inputs = PoolSealInputs {
             app, target: PoolTarget::X86_64Linux, profile: "release", cpu_features: 0,
-            base: PackIdentity { head: [1; 20], root: [2; 20], idx_trailer: [3; 40] }, commercial: None, std_digest: "std",
+            packs: SourcePacks { base: PackIdentity { head: [1; 20], root: [2; 20], idx_trailer: [3; 40] }, commercial: None, apps: None }, std_digest: "std",
             cfgs: &[], binary: [4; 32], codegen_id: [5; 16], front_id: [6; 16], codegen_opts_hash: 1, host_abi: [7; 32],
             overlay_diff_sha256: overlay_hasher().finalize(),
         };
@@ -432,7 +432,16 @@ mod tests {
         let mut files = TableWriter::default();
         files.push(JIT_MANIFEST_PATH, &manifest).unwrap();
         let mut cache = vec![0; 64 * B];
-        seed_cache_store(&mut cache, &JitCache::decode(files.finish().unwrap()).unwrap()).unwrap();
+        // The current installer rejects legacy manifests. An existing Store
+        // can still contain one and must keep it when boot assets are installed.
+        let legacy = JitCache::decode(files.finish().unwrap()).unwrap();
+        assert_eq!(seed_cache_store(&mut cache, &legacy), Err(HalError::InvalidArg));
+        {
+            let mut work = vec![0; store::workspace_len(64)];
+            let mut store = Store::format(&mut cache[..], &mut work).unwrap();
+            store.put_kv(JIT_MANIFEST_PATH.as_bytes(), &manifest).unwrap();
+            store.flush().unwrap();
+        }
         let image = MkposImage {
             disk_guid: [1; 16],
             config: BootConfig { arch: BootArch::X86_64, active_slot: Slot::A, default_app: "wm",

@@ -366,6 +366,14 @@ fn open(make: fn(StoreDev, &'static mut [u8]) -> Result<Store<'static, StoreDev>
             STORE_MOUNT_SEQ.fetch_add(1, Ordering::AcqRel);
             store.set_block_pins(Some(pin_oracle));
             store.enable_index();
+            // Before anyone else may use the store, the OTA service's staged update commits,
+            // with the watchdog fed across it. A RAM disk does not outlive a boot, so no update
+            // can be waiting on one.
+            if !matches!(store.device().inner(), RawDev::RamDisk(_)) {
+                use crate::arch::x86_64::{time, watchdog};
+                makepad_os_core::store_update::apply_pending(&mut store, time::monotonic_ns, watchdog::system_feed,
+                    |line| kprintln!("{}", line));
+            }
             *slot = Some(store);
             STORE_SEQ.fetch_add(1, Ordering::Release);
             STORE_SOURCE_SEQ.fetch_add(1, Ordering::Release);

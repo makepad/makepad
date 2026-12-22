@@ -57,6 +57,9 @@ mod fs_store_lazy;
 #[path = "entropy.rs"]
 mod entropy;
 #[cfg(test)]
+#[path = "tgkill.rs"]
+mod tgkill;
+#[cfg(test)]
 pub(crate) use sync::SignalMutex as Lock;
 use crate::sync::{FutexRwLock, RawFutexMutex, RawFutexMutexGuard};
 #[cfg(test)]
@@ -84,7 +87,7 @@ use makepad_os_core::ota::Sha256;
 use makepad_os_core::store::{
     decode_overlay_manifest_count, decode_overlay_manifest_entry, Bundle, GitPackExtentHeader,
     StoreSuperblock, GIT_PACK_HEADER_LEN, STORE_BLOCK_SIZE, STORE_EXTENT_ID_GIT_PACK,
-    STORE_EXTENT_ID_GIT_PACK_COMMERCIAL, STORE_EXTENT_ID_STD_BUNDLE, STORE_MAX_KEY_LEN,
+    STORE_EXTENT_ID_GIT_PACK_APPS, STORE_EXTENT_ID_GIT_PACK_COMMERCIAL, STORE_EXTENT_ID_STD_BUNDLE, STORE_MAX_KEY_LEN,
     STORE_SUPERBLOCK_A, STORE_SUPERBLOCK_B,
 };
 
@@ -219,11 +222,9 @@ pub struct DomainEnv {
 
 /// Keep the immutable mount alive even if the desktop changes revisions.
 pub fn base_git(repo: &str) -> Option<Arc<GitTreeMount>> {
-    match repo {
-        "makepad" => git_mount(&GIT_MOUNT),
-        "commercial" => git_mount(&GIT_COMMERCIAL_MOUNT),
-        _ => None,
-    }
+    if repo == "makepad" { return git_mount(&GIT_MOUNT); }
+    let (_, _, slot) = NESTED_GIT.iter().find(|(name, _, _)| *name == repo)?;
+    git_mount(slot)
 }
 
 #[cfg(not(test))]

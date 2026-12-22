@@ -3,6 +3,8 @@
 
 use crate::tcp::{NetStack, EAGAIN, EINPROGRESS, OPT_ADD_MEMBERSHIP, POLLIN, POLLOUT};
 use std::net::Ipv4Addr;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 pub const DNS_PORT: u16 = 53;
 pub const MDNS_ADDR: [u8; 4] = [224, 0, 0, 251];
@@ -37,6 +39,20 @@ pub enum DnsError {
     Timeout,
     NoServers,
 }
+
+impl DnsError {
+    /// What `NetSocketOps::sock_resolve` answers: 0 where the name has no address, `-EAGAIN`
+    /// where nobody could say and a later lookup may.
+    pub fn resolve_code(self) -> i32 {
+        match self {
+            Self::NxDomain | Self::InvalidName => 0,
+            _ => -EAGAIN,
+        }
+    }
+}
+
+/// How long one server has to answer a UDP query.
+const UDP_ANSWER_WAIT: Duration = Duration::from_millis(1000);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DnsAnswer {
@@ -304,23 +320,15 @@ struct CacheEntry {
 
 /// Caching recursive DNS stub + mDNS `.local` resolver driven over `NetStack`.
 pub struct DnsResolver {
-    servers: Vec<[u8; 4]>,
+    state: Mutex<ResolverState>,
+}
+
+struct ResolverState {
+    servers: Arc<[[u8; 4]]>,
     cache: Vec<CacheEntry>,
 }
 
-impl DnsResolver {
-    pub fn new(servers: &[[u8; 4]]) -> Self {
-        Self { servers: servers.to_vec(), cache: Vec::new() }
-    }
-
-    pub fn set_servers(&mut self, servers: &[[u8; 4]]) {
-        self.servers = servers.to_vec();
-    }
-
-    pub fn servers(&self) -> &[[u8; 4]] {
-        &self.servers
-    }
-
+impl ResolverState {
     fn cache_lookup(&mut self, key: &str, now_ms: u64) -> Option<Result<Vec<[u8; 4]>, DnsError>> {
         self.cache.retain(|e| e.expires_ms > now_ms);
         for entry in &mut self.cache {
@@ -354,11 +362,29 @@ impl DnsResolver {
             last_used_ms: now_ms,
         });
     }
+}
+
+impl DnsResolver {
+    pub fn new(servers: &[[u8; 4]]) -> Self {
+        Self { state: Mutex::new(ResolverState { servers: servers.into(), cache: Vec::new() }) }
+    }
+
+    pub fn set_servers(&self, servers: &[[u8; 4]]) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if &*state.servers != servers {
+            state.servers = servers.into();
+            state.cache.clear();
+        }
+    }
+
+    pub fn servers(&self) -> Arc<[[u8; 4]]> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).servers.clone()
+    }
 
     /// Resolves `host` to IPv4 addresses: IPv4 literal -> `"localhost"` -> cache -> `.local` mDNS
     /// -> recursive DNS servers (UDP, TCP fallback on `TC=1`, 3 attempts across servers).
     pub fn resolve_a(
-        &mut self,
+        &self,
         stack: &NetStack,
         host: &str,
         now_ms: u64,
@@ -370,7 +396,7 @@ impl DnsResolver {
     /// Like [`Self::resolve_a`], invoking `flush` after queuing packets onto `stack` so a live
     /// network domain can transmit immediately without waiting for the next poll tick.
     pub fn resolve_a_with_flush(
-        &mut self,
+        &self,
         stack: &NetStack,
         host: &str,
         now_ms: u64,
@@ -387,34 +413,37 @@ impl DnsResolver {
         if key == "localhost" {
             return Ok(vec![[127, 0, 0, 1]]);
         }
-        if let Some(hit) = self.cache_lookup(&key, now_ms) {
-            return hit;
-        }
-        if key.ends_with(".local") {
-            let ans = query_mdns(stack, &key, &mut flush)?;
-            self.cache_insert(key, Some(ans.ips.clone()), ans.ttl_secs, now_ms);
-            return Ok(ans.ips);
-        }
-        if self.servers.is_empty() {
-            return Err(DnsError::NoServers);
-        }
-        let mut last_err = DnsError::Timeout;
-        for attempt in 0..3usize {
-            let server = self.servers[attempt % self.servers.len()];
-            let txid = rand_u16.wrapping_add(attempt as u16);
-            match query_dns_udp_or_tcp(stack, server, &key, txid, &mut flush) {
-                Ok(ans) => {
-                    self.cache_insert(key, Some(ans.ips.clone()), ans.ttl_secs, now_ms);
-                    return Ok(ans.ips);
-                }
-                Err(DnsError::NxDomain) => {
-                    self.cache_insert(key, None, NEGATIVE_CACHE_CAP_SECS, now_ms);
-                    return Err(DnsError::NxDomain);
-                }
-                Err(e) => last_err = e,
+        let servers = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(hit) = state.cache_lookup(&key, now_ms) {
+                return hit;
             }
+            state.servers.clone()
+        };
+
+        // Socket I/O (including flush and TCP fallback) owns only this snapshot.
+        let result = if key.ends_with(".local") {
+            query_mdns(stack, &key, &mut flush)
+        } else {
+            let mut result = Err(DnsError::NoServers);
+            for (attempt, &server) in servers.iter().cycle().take(3).enumerate() {
+                let txid = rand_u16.wrapping_add(attempt as u16);
+                result = query_dns_udp_or_tcp(stack, server, &key, txid, &mut flush);
+                if matches!(result, Ok(_) | Err(DnsError::NxDomain)) { break; }
+            }
+            result
+        };
+        let (ips, ttl) = match &result {
+            Ok(ans) => (Some(ans.ips.clone()), ans.ttl_secs),
+            Err(DnsError::NxDomain) => (None, NEGATIVE_CACHE_CAP_SECS),
+            Err(e) => return Err(*e),
+        };
+        // A DHCP change invalidates both cached and in-flight answers.
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if Arc::ptr_eq(&state.servers, &servers) {
+            state.cache_insert(key, ips, ttl, now_ms);
         }
-        Err(last_err)
+        result.map(|ans| ans.ips)
     }
 }
 
@@ -461,20 +490,22 @@ fn query_dns_udp_or_tcp(
         return Err(DnsError::Timeout);
     }
     let id = sock as u32;
-    let dst = (u32::from_ne_bytes(server), DNS_PORT);
-    let _ = stack.send(id, &query, Some(dst));
+    // Connected: only the server itself can answer.
+    let _ = stack.connect(id, u32::from_ne_bytes(server), DNS_PORT);
+    let _ = stack.send(id, &query, None);
     flush();
     let mut buf = [0u8; 1500];
-    let udp_res = if stack.wait(id, POLLIN, 1000) & POLLIN != 0 {
-        let mut from = (0, 0);
-        let n = stack.recv(id, &mut buf, 0, &mut from);
-        if n > 0 {
-            decode_response(&buf[..n as usize], txid, host)
-        } else {
-            Err(DnsError::Timeout)
+    let until = Instant::now() + UDP_ANSWER_WAIT;
+    let udp_res = loop {
+        let left = until.saturating_duration_since(Instant::now()).as_millis() as i32;
+        if left == 0 || stack.wait(id, POLLIN, left) & POLLIN == 0 { break Err(DnsError::Timeout); }
+        let n = stack.recv(id, &mut buf, 0, &mut (0, 0));
+        if n < 0 { break Err(DnsError::Timeout); }
+        match decode_response(&buf[..n as usize], txid, host) {
+            // Not an answer to this query (RFC 5452 9.1): the real one may still come.
+            Err(DnsError::MalformedPacket | DnsError::CompressionLoop) => {}
+            answer => break answer,
         }
-    } else {
-        Err(DnsError::Timeout)
     };
     let _ = stack.close(id);
     match udp_res {
@@ -788,6 +819,82 @@ pub fn parse_mdns_service_response(pkt: &[u8]) -> Option<MdnsServiceRecord> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stalled_udp_lookup_allows_other_queries_cache_hits_and_dhcp() {
+        let lo = [127, 0, 0, 1];
+        let resolver = DnsResolver::new(&[lo]);
+        let stack = NetStack::new(crate::tcp::NetConfig::static_ipv4([1; 6], lo, [0; 6], lo), [7; 32]);
+        let server = stack.open(2, 2, 17) as u32;
+        assert_eq!(stack.bind(server, 0, DNS_PORT), 0);
+        let reply = |ip: [u8; 4], before_send: &mut dyn FnMut()| {
+            let mut buf = [0; 512];
+            let mut from = (0, 0);
+            let n = stack.recv(server, &mut buf, 0, &mut from);
+            assert!(n > 12);
+            let mut response = buf[..n as usize].to_vec();
+            response[2..4].copy_from_slice(&0x8180u16.to_be_bytes());
+            response[7] = 1;
+            response.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4]);
+            response.extend_from_slice(&ip);
+            before_send();
+            assert_eq!(stack.send(server, &response, Some(from)), response.len() as isize);
+        };
+        std::thread::scope(|scope| {
+            let (started, waiting) = std::sync::mpsc::channel();
+            let (release, resume) = std::sync::mpsc::channel();
+            let (dns, net) = (&resolver, &stack);
+            let slow = scope.spawn(move || dns.resolve_a_with_flush(net, "slow.test", 1, 1, || {
+                reply(lo, &mut || {
+                    started.send(()).unwrap();
+                    resume.recv().unwrap();
+                });
+            }));
+            waiting.recv().unwrap();
+            assert!(resolver.state.try_lock().is_ok());
+            let ip = [192, 0, 2, 1];
+            let fast = resolver.resolve_a_with_flush(&stack, "fast.test", 2, 2, || reply(ip, &mut || {}));
+            assert_eq!(fast, Ok(vec![ip]));
+            assert_eq!(resolver.resolve_a_with_flush(&stack, "FAST.test.", 3, 3, || panic!("cache miss")), fast);
+            resolver.set_servers(&[]);
+            release.send(()).unwrap();
+            assert_eq!(slow.join().unwrap(), Ok(vec![lo]));
+            assert_eq!(resolver.resolve_a(&stack, "slow.test", 4, 4), Err(DnsError::NoServers));
+        });
+    }
+
+    #[test]
+    fn a_stray_reply_does_not_end_the_query_and_failures_say_whether_to_retry() {
+        let lo = [127, 0, 0, 1];
+        let resolver = DnsResolver::new(&[lo]);
+        let stack = NetStack::new(crate::tcp::NetConfig::static_ipv4([1; 6], lo, [0; 6], lo), [7; 32]);
+        let server = stack.open(2, 2, 17) as u32;
+        assert_eq!(stack.bind(server, 0, DNS_PORT), 0);
+        let mut asked = 0;
+        let ip = [192, 0, 2, 9];
+        // Header flags, answers: NOERROR with an address, SERVFAIL, NXDOMAIN.
+        let mut lookup = |name: &str, flags: u16, answers: u8| resolver.resolve_a_with_flush(&stack, name, 1, 9, || {
+            asked += 1;
+            let mut buf = [0; 512];
+            let mut from = (0, 0);
+            let n = stack.recv(server, &mut buf, 0, &mut from) as usize;
+            let mut reply = buf[..n].to_vec();
+            reply[2..4].copy_from_slice(&flags.to_be_bytes());
+            reply[7] = answers;
+            if answers == 1 {
+                reply.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4]);
+                reply.extend_from_slice(&ip);
+            }
+            let mut stray = reply.clone();
+            stray[0] ^= 0x55;
+            for packet in [&stray, &reply] { stack.send(server, packet, Some(from)); }
+        });
+        assert_eq!(lookup("cdn.test", 0x8180, 1), Ok(vec![ip]));
+        assert_eq!(lookup("busy.test", 0x8182, 0).map_err(DnsError::resolve_code), Err(-EAGAIN));
+        assert_eq!(lookup("gone.test", 0x8183, 0).map_err(DnsError::resolve_code), Err(0));
+        assert_eq!(asked, 1 + 3 + 1, "only a server failure is asked again");
+        assert_eq!(DnsError::Timeout.resolve_code(), -EAGAIN);
+    }
 
     #[test]
     fn dns_codec_compression_loop_cname_and_mdns() {

@@ -1,4 +1,4 @@
-//! Native AES-128-GCM engine shared by the resident and native TLS adapter.
+//! Native AES-GCM engine shared by the resident and native TLS adapter.
 //! Round keys are the little-endian lanes expanded by makepad-os-net.
 
 #[cfg(target_arch = "aarch64")]
@@ -6,41 +6,64 @@ use core::arch::aarch64::*;
 #[cfg(target_arch = "x86_64")]
 use core::arch::x86_64::*;
 
-pub(super) fn available() -> bool {
+pub(super) fn aes_available() -> bool {
     #[cfg(target_arch = "x86_64")]
-    { std::is_x86_feature_detected!("aes") && std::is_x86_feature_detected!("pclmulqdq") }
-    // The resident's getauxval synthesizes both bits from ID_AA64ISAR0_EL1.
+    { std::is_x86_feature_detected!("aes") }
     #[cfg(target_arch = "aarch64")]
-    { std::arch::is_aarch64_feature_detected!("aes") && std::arch::is_aarch64_feature_detected!("pmull") }
+    { std::arch::is_aarch64_feature_detected!("aes") }
+}
+
+fn ghash_available() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    { std::is_x86_feature_detected!("pclmulqdq") }
+    #[cfg(target_arch = "aarch64")]
+    { std::arch::is_aarch64_feature_detected!("pmull") }
+}
+
+pub(super) fn available() -> bool {
+    // The ARM resident's getauxval synthesizes both bits from ID_AA64ISAR0_EL1.
+    aes_available() && ghash_available()
 }
 
 #[inline]
 #[target_feature(enable = "aes")]
-fn encrypt<const N: usize>(keys: &[u128; 11], blocks: [u128; N]) -> [u128; N] {
+fn encrypt<const K: usize, const N: usize>(keys: &[u128; K], blocks: [u128; N]) -> [u128; N] {
+    const { assert!(K == 11 || K == 15) };
     // SAFETY: all conversions are bit casts of initialized 128-bit integers
     // and vectors. The byte order is the AES state order on both targets.
     #[cfg(target_arch = "x86_64")]
     unsafe {
-        let keys: &[__m128i; 11] = core::mem::transmute(keys);
+        let keys: &[__m128i; K] = core::mem::transmute(keys);
         let mut states = blocks.map(|b| _mm_xor_si128(core::mem::transmute(b), keys[0]));
-        for &key in &keys[1..10] {
+        for &key in &keys[1..K - 1] {
             for s in &mut states {
                 *s = _mm_aesenc_si128(*s, key);
             }
         }
-        states.map(|s| core::mem::transmute(_mm_aesenclast_si128(s, keys[10])))
+        states.map(|s| core::mem::transmute(_mm_aesenclast_si128(s, keys[K - 1])))
     }
     #[cfg(target_arch = "aarch64")]
     unsafe {
-        let keys: &[uint8x16_t; 11] = core::mem::transmute(keys);
+        let keys: &[uint8x16_t; K] = core::mem::transmute(keys);
         let mut states = blocks.map(|b| core::mem::transmute::<u128, uint8x16_t>(b));
-        for &key in &keys[..9] {
+        for &key in &keys[..K - 2] {
             for s in &mut states {
                 *s = vaesmcq_u8(vaeseq_u8(*s, key));
             }
         }
-        states.map(|s| core::mem::transmute(veorq_u8(vaeseq_u8(s, keys[9]), keys[10])))
+        states.map(|s| core::mem::transmute(veorq_u8(vaeseq_u8(s, keys[K - 2]), keys[K - 1])))
     }
+}
+
+/// One AES encryption for a QUIC header sample or a single counter block.
+pub(super) fn ecb<const K: usize>(keys: &[u128; K], block: &mut [u8; 16]) -> bool {
+    if !aes_available() {
+        return false;
+    }
+    // SAFETY: the CPU supports AES and the schedule has K initialized keys.
+    let [encrypted] = unsafe { encrypt(keys, [u128::from_le_bytes(*block)]) };
+    *block = encrypted.to_le_bytes();
+    true
 }
 
 #[inline]
@@ -52,12 +75,12 @@ fn counter(nonce: &[u8; 12], n: u32) -> u128 {
 }
 
 #[target_feature(enable = "aes")]
-fn ctr(keys: &[u128; 11], nonce: &[u8; 12], data: &mut [u8]) {
+fn ctr<const K: usize>(keys: &[u128; K], nonce: &[u8; 12], data: &mut [u8]) {
     let mut n = 2u32;
     let prefix = counter(nonce, 0);
     let (groups, tail) = data.as_chunks_mut::<128>();
     for group in groups {
-        let pads = encrypt::<8>(keys, core::array::from_fn(|i| prefix | (((n + i as u32).to_be() as u128) << 96)));
+        let pads = encrypt::<K, 8>(keys, core::array::from_fn(|i| prefix | (((n + i as u32).to_be() as u128) << 96)));
         for (block, pad) in group.as_chunks_mut::<16>().0.iter_mut().zip(pads) {
             *block = (u128::from_le_bytes(*block) ^ pad).to_le_bytes();
         }
@@ -72,12 +95,24 @@ fn ctr(keys: &[u128; 11], nonce: &[u8; 12], data: &mut [u8]) {
     }
 }
 
-#[cfg(target_arch = "aarch64")]
-pub(super) fn xor(keys: &[u128; 11], nonce: &[u8; 12], data: &mut [u8]) -> bool {
-    if !std::arch::is_aarch64_feature_detected!("aes") {
+pub(super) fn xor<const K: usize>(keys: &[u128; K], nonce: &[u8; 12], data: &mut [u8]) -> bool {
+    if data.is_empty() {
+        return aes_available();
+    }
+    if data.len() <= 16 {
+        let mut pad = counter(nonce, 2).to_le_bytes();
+        if !ecb(keys, &mut pad) {
+            return false;
+        }
+        for (byte, mask) in data.iter_mut().zip(pad) {
+            *byte ^= mask;
+        }
+        return true;
+    }
+    if !aes_available() {
         return false;
     }
-    // SAFETY: only the legacy CTR entry point can run without PMULL.
+    // SAFETY: CTR needs AES only.
     unsafe { ctr(keys, nonce, data) }
     true
 }
@@ -141,7 +176,7 @@ fn fold<const N: usize>(blocks: [u128; N], powers: &[u128; 4]) -> u128 {
 
 #[cfg_attr(target_arch = "x86_64", target_feature(enable = "aes,pclmulqdq"))]
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "aes"))]
-fn tag(keys: &[u128; 11], nonce: &[u8; 12], aad: &[u8], data: &[u8]) -> [u8; 16] {
+fn tag<const K: usize>(keys: &[u128; K], nonce: &[u8; 12], aad: &[u8], data: &[u8]) -> [u8; 16] {
     let [h, mask] = encrypt(keys, [0, counter(nonce, 1)]);
     let h = h.swap_bytes();
     let mut powers = [0; 4];
@@ -167,22 +202,16 @@ fn tag(keys: &[u128; 11], nonce: &[u8; 12], aad: &[u8], data: &[u8]) -> [u8; 16]
     (fold([y ^ lengths], &powers) ^ mask.swap_bytes()).to_be_bytes()
 }
 
-pub(super) fn seal(keys: &[u128; 11], nonce: &[u8; 12], aad: &[u8], data: &mut [u8], out: &mut [u8; 16]) -> bool {
-    if !available() {
+pub(super) fn seal<const K: usize>(keys: &[u128; K], nonce: &[u8; 12], aad: &[u8], data: &mut [u8], out: &mut [u8; 16]) -> bool {
+    if !ghash_available() || !xor(keys, nonce, data) {
         return false;
     }
-    #[cfg(target_arch = "aarch64")]
-    if !xor(keys, nonce, data) { return false; }
     // SAFETY: the feature check covers both accelerated operations.
-    unsafe {
-        #[cfg(target_arch = "x86_64")]
-        ctr(keys, nonce, data);
-        *out = tag(keys, nonce, aad, data);
-    }
+    *out = unsafe { tag(keys, nonce, aad, data) };
     true
 }
 
-pub(super) fn open(keys: &[u128; 11], nonce: &[u8; 12], aad: &[u8], data: &mut [u8], expected: &[u8; 16]) -> Option<bool> {
+pub(super) fn open<const K: usize>(keys: &[u128; K], nonce: &[u8; 12], aad: &[u8], data: &mut [u8], expected: &[u8; 16]) -> Option<bool> {
     if !available() {
         return None;
     }

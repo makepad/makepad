@@ -295,6 +295,12 @@ impl Aes128 {
         Self { round_keys }
     }
 
+    /// One block under the expanded AES-128 key, falling back if the host declines.
+    pub fn encrypt_block_with(&self, block: &[u8; 16], ecb: Aes128Ecb) -> [u8; 16] {
+        let mut out = *block;
+        if ecb(&self.round_keys, &mut out) { out } else { self.encrypt_block(block) }
+    }
+
     pub fn encrypt_block(&self, block: &[u8; 16]) -> [u8; 16] {
         let mut s = u128::from_le_bytes(*block) ^ self.round_keys[0];
         for round in 1..10 {
@@ -365,6 +371,9 @@ impl Ghash {
     }
 }
 
+/// Single-block backend for QUIC header protection.
+pub type Aes128Ecb = fn(&[u128; 11], &mut [u8; 16]) -> bool;
+
 /// Trusted AES-128-GCM counter backend. Round keys are in little-endian byte order.
 /// XOR the payload starting at counter 2, or return false with the payload unchanged.
 pub type Aes128Ctr = fn(&[u128; 11], &[u8; 12], &mut [u8]) -> bool;
@@ -372,11 +381,13 @@ pub type Aes128Ctr = fn(&[u128; 11], &[u8; 12], &mut [u8]) -> bool;
 /// Trusted whole-record backend. On seal, fill the tag. On open, authenticate
 /// before decrypting. A declined operation leaves both buffers untouched.
 #[derive(Clone, Copy)]
-pub struct Aes128GcmBackend {
-    pub seal: fn(&[u128; 11], &[u8; 12], &[u8], &mut [u8], &mut [u8; 16]) -> bool,
+pub struct AesGcmBackend<const K: usize> {
+    pub seal: fn(&[u128; K], &[u8; 12], &[u8], &mut [u8], &mut [u8; 16]) -> bool,
     /// None declines acceleration. Some(false) is a definitive authentication failure.
-    pub open: fn(&[u128; 11], &[u8; 12], &[u8], &mut [u8], &[u8; 16]) -> Option<bool>,
+    pub open: fn(&[u128; K], &[u8; 12], &[u8], &mut [u8], &[u8; 16]) -> Option<bool>,
 }
+
+pub type Aes128GcmBackend = AesGcmBackend<11>;
 
 /// AES-128-GCM with 96-bit nonces and 128-bit tags, keyed once.
 #[derive(Clone)]

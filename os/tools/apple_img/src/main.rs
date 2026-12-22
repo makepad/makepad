@@ -277,7 +277,8 @@ const USAGE: &str = "usage: apple-img matrix | inspect <dtb> | pack <Image> <dtb
        | ram-store <dev> <store.img[.lz4]> [--follow]
        | flash-store <dev> <store.img[.lz4]> (alias store-flash; writes the verified MakepadOS-Store over USB-C and reboots)
        | refresh-system <dev> <store.img.lz4> (cold boot only; preserves user data and settings)
-       | store-put <dev> </firmware/...|/etc/bt/paired.bin|/etc/bt/bd_addr> <file> (writes one firmware or checked Bluetooth key into the running board's store)
+       | store-put <dev> </firmware/...|/etc/bt/paired.bin|/etc/bt/bd_addr|/etc/ota.key> <file> (writes one firmware or checked
+         Bluetooth key into the running board's store, or provisions the TCP OTA key of a board that holds none)
        | patch-store --store <store.img[.lz4]> [--jit-cache <pack>] [--put <key>=<file> | --put-str <key>=<text>]...
        | unpack-store <in.store[.lz4]> <out.store.img>
        | hv <dev> <ping|rd|wr|mem-rd|mem-wr|watch-add|watch-del|watch-clear|watch-list|trace|guest|guest-load|agx-submit|jit-exec> ...
@@ -285,7 +286,7 @@ const USAGE: &str = "usage: apple-img matrix | inspect <dtb> | pack <Image> <dtb
        | net-reboot [--iface <ifname>] [--ota-key <64-hex>] <ipv4[:port]>
        | net-hotload [--iface <ifname>] [--ota-key <64-hex>] <ipv4[:port]> <Image_or_gz> [dtb]
          Ethernet OTA uses UDP port 9000 by default (MKP_OTA_KEY or --ota-key signs Reboot/KernelKexec). On macOS, --iface selects the outgoing interface.
-       | net status|refresh-system|put-cache|put-vm|apply [--ota-key-file <file>] <ipv4[:port]> ... (a running image's
+       | net status|refresh-system|put-cache|put-pool|put-vm|apply [--ota-key-file <file>] <ipv4[:port]> ... (a running image's
          authenticated TCP OTA service, port 9001: `apple-img net` prints each verb's arguments)
        | status
        | prepare --stage1 <makepad-stage1.bin> [--macho <makepad-stage1.macho>] [--volume <name>]

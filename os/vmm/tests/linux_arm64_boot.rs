@@ -152,6 +152,41 @@ impl Guest {
 }
 
 #[test]
+fn arm64_lease_uses_its_own_mmio_queue_and_interrupt() {
+    use makepad_os_vmm::snapshot::{SaveState, StateReader};
+    use makepad_os_vmm::src_pack_fs::SourceMount;
+    use makepad_os_vmm::virtio_fs::LeaseMount;
+    let devices = || LinuxDevices {
+        fs: Some(Box::new(SourceMount::default().fs())),
+        lease_fs: Some(Box::new(LeaseMount::default().fs())),
+        ..LinuxDevices::default()
+    };
+    let mut guest = Guest::boot(2, devices());
+    let mut blob = vec![0; 0x1_0000];
+    guest.machine.mem.read_bytes(DTB, &mut blob).unwrap();
+    let tree = DtbView::parse(&blob).unwrap();
+    for (offset, interrupt, tag) in [(0x4000, 41, *b"work"), (0x7000, 44, *b"leas")] {
+        let addr = VIRTIO_BASE + offset;
+        let node = tree.find_node(|n| n.is_compatible("virtio,mmio") && n.reg(0) == Some((addr, 4096))).unwrap();
+        assert_eq!(tree.interrupts(&node).next().unwrap().gic_intid(), Some(interrupt));
+        assert_eq!(guest.read(0, addr + reg::CONFIG, 4), u64::from(u32::from_le_bytes(tag)));
+    }
+
+    guest.machine.lease_fs.as_mut().unwrap().device_mut().errors = 31;
+    let mut state = Vec::new();
+    guest.machine.fs.as_ref().unwrap().save(&mut state).unwrap();
+    guest.machine.lease_fs.as_ref().unwrap().save(&mut state).unwrap();
+    drop(guest);
+    let mut clone = Guest::boot(2, devices());
+    let mut reader = StateReader::new(&state);
+    clone.machine.fs.as_mut().unwrap().load(&mut reader).unwrap();
+    clone.machine.lease_fs.as_mut().unwrap().load(&mut reader).unwrap();
+    reader.finish().unwrap();
+    assert_eq!(clone.machine.fs.as_ref().unwrap().device().errors, 0);
+    assert_eq!(clone.machine.lease_fs.as_ref().unwrap().device().errors, 31);
+}
+
+#[test]
 fn arm64_linux_cold_boot_on_the_mock_hypervisor() {
     let devices = LinuxDevices { root_disk: Some(Box::new(VecBlockBackend::new(vec![0; 1 << 20]))), ..LinuxDevices::default() };
     let mut g = Guest::boot(2, devices);
@@ -333,4 +368,218 @@ fn arm64_machine_checks_its_hypervisor_and_stops_on_reset_or_failure() {
     let reset = VcpuRunState { gpa_or_port: u64::from(PSCI_SYSTEM_RESET), raw_exit_code: SMC, ..exit(VcpuExitReason::Smc) };
     assert_eq!(g.step(0, reset), VcpuStep::Reset);
     assert_eq!(g.machine.run_vcpu_once(&mut g.hv, 0, 0).unwrap(), VcpuStep::Reset);
+}
+
+#[test]
+fn arm64_smp_restores_gic_timer_psci_and_private_devices() {
+    use makepad_os_vmm::arm64::Effect;
+    use makepad_os_vmm::src_pack_fs::SourceMount;
+    use makepad_os_vmm::virtio_fs::LeaseMount;
+    use makepad_os_vmm::{HypervisorBackend, SnapError};
+
+    let devices = |capacity, lease| LinuxDevices {
+        data_disk: Some(Box::new(VecBlockBackend::new(vec![0; capacity]))),
+        fs: Some(Box::new(SourceMount::default().fs())),
+        lease_fs: if lease { Some(Box::new(LeaseMount::default().fs())) } else { None },
+        ..LinuxDevices::default()
+    };
+    let mut guest = Guest::boot(3, devices(4096, true));
+    guest.write(0, UART_BASE, 4, u64::from(b'A'));
+    guest.write(0, GICD_BASE, 4, 0x13);
+    guest.write(0, GICD_BASE + 0x84, 4, 1 << (UART_IRQ - 32));
+    guest.write(0, GICD_BASE + 0x104, 4, 1 << (UART_IRQ - 32));
+    guest.cpu_interface(0, 1 << VTIMER);
+    assert_eq!(guest.psci(0, PSCI_CPU_ON_64, 1, RAM_BASE + 4, 7), 0);
+    guest.cpu_interface(1, 1 << VTIMER);
+    guest.machine.fs.as_mut().unwrap().device_mut().errors = 11;
+    guest.machine.lease_fs.as_mut().unwrap().device_mut().errors = 13;
+    let scratch = RAM_BASE + (8 << 20);
+    guest.machine.mem.write_u32(scratch, 37).unwrap();
+    let mut regs = guest.hv.vcpus[0].regs_arm64;
+    regs.q[31] = [u64::MAX, 42];
+    regs.fpcr = 0x400000;
+    regs.fpsr = 3;
+    regs.x[30] = 19;
+    regs.tpidr_el1 = 0x1234;
+    regs.cntkctl_el1 = 1;
+    regs.cntv_cval_el0 = 11;
+    regs.cntv_ctl_el0 = 5;
+    guest.hv.set_regs_arm64(0, &regs).unwrap();
+    guest.hv.vcpus[1].regs_arm64.cntv_ctl_el0 = 1;
+    guest.hv.vcpus[1].regs_arm64.cntv_cval_el0 = COUNTER_HZ / 1000;
+
+    // Freeze with CPU 0 in a timer handler, CPU 1 in WFI, CPU 2 starting,
+    // a distributor SPI pending and the CPU_ON return still to complete.
+    guest.hv.push_exit(0, exit(VcpuExitReason::VtimerActivated));
+    guest.hv.push_exit(0, sysreg(ICC_IAR1, true, 0));
+    guest.hv.push_exit(0, mmio(VcpuExitReason::MmioWrite, GICD_BASE + 0x204, 4, 1 << (UART_IRQ - 32)));
+    guest.hv.push_exit(0, VcpuRunState { gpa_or_port: u64::from(PSCI_CPU_ON_64), data: 2, data_hi: RAM_BASE + 8,
+        raw_exit_info1: 41, raw_exit_code: HVC, ..exit(VcpuExitReason::Hvc) });
+    guest.hv.push_exit(1, VcpuRunState { data: 1, data_hi: COUNTER_HZ / 1000, ..exit(VcpuExitReason::Hlt) });
+    let (bus, mut cpus) = guest.machine.into_smp(&mut guest.hv).unwrap();
+    assert!(matches!(guest.hv.take_vcpu(1), Err(VmmError::Hv(-16))));
+    assert_eq!(cpus[2].run_once(|| 0).unwrap(), VcpuStep::WaitingForSipi);
+    assert_eq!(cpus[1].run_once(|| 0).unwrap(), VcpuStep::Halted { wake_at_ns: Some(1_000_000) });
+    for _ in 0..4 {
+        assert_eq!(cpus[0].run_once(|| 0).unwrap(), VcpuStep::Continue);
+    }
+    assert_eq!(bus.tick(999_999), Some(1_000_000));
+    assert_eq!(bus.save_state(&mut cpus, 0), Err(VmmError::Snapshot(SnapError::Busy)));
+    bus.quiesce();
+    cpus.swap(0, 1);
+    assert_eq!(bus.save_state(&mut cpus, 0), Err(VmmError::Snapshot(SnapError::Layout)));
+    cpus.swap(0, 1);
+    let state = bus.save_state(&mut cpus, 999_999).unwrap();
+    assert_eq!(state, bus.save_state(&mut cpus, 999_999).unwrap());
+    assert_eq!((state.ram_bytes, state.vcpus, state.counter_hz), (RAM, 3, COUNTER_HZ));
+    bus.join_io();
+    drop(cpus);
+    drop(bus);
+    let template = Box::new(guest.hv).freeze().unwrap();
+    let mut first = template.spawn().unwrap();
+    let mut damaged = state.clone();
+    *damaged.bytes.last_mut().unwrap() ^= 1;
+    assert!(matches!(LinuxMachineArm64::restore(&mut *first, &damaged, devices(4096, true), COUNTER_HZ),
+        Err(VmmError::Snapshot(SnapError::Checksum))));
+    for (capacity, lease, hz) in [(4096, false, COUNTER_HZ), (8192, true, COUNTER_HZ), (4096, true, COUNTER_HZ + 1)] {
+        assert!(matches!(LinuxMachineArm64::restore(&mut *first, &state, devices(capacity, lease), hz),
+            Err(VmmError::Snapshot(SnapError::Layout))));
+        assert!(first.get_regs_arm64(0).is_err());
+    }
+    let mut machine = LinuxMachineArm64::restore(&mut *first, &state, devices(4096, true), COUNTER_HZ).unwrap();
+    assert_eq!(first.get_regs_arm64(0).unwrap(), regs);
+    assert_eq!(first.get_regs_arm64(1).unwrap().cntv_cval_el0, COUNTER_HZ / 1000);
+    assert_eq!(machine.fs.as_ref().unwrap().device().errors, 11);
+    assert_eq!(machine.lease_fs.as_ref().unwrap().device().errors, 13);
+    assert_eq!(machine.gic.pending(0), None);
+    assert!(machine.gic.timer_in_flight(0));
+    assert_eq!(machine.gic.sysreg(0, sysreg(ICC_EOIR1, false, VTIMER).raw_exit_code, VTIMER), Some(Effect::TimerEoi));
+    assert_eq!(machine.gic.pending(0), Some(UART_IRQ as u32));
+    machine.mem.write_u32(scratch, 43).unwrap();
+    let (bus, mut cpus) = machine.into_smp(&mut *first).unwrap();
+    assert_eq!(bus.take_console(), b"A");
+    assert_eq!(bus.tick(999_999), Some(1_000_000));
+    assert_eq!(bus.tick(1_000_000), None);
+    assert_eq!(cpus[1].run_once(|| 1_000_000).unwrap(), VcpuStep::Continue);
+    assert_eq!(cpus[2].run_once(|| 1_000_000).unwrap(), VcpuStep::Halted { wake_at_ns: None });
+    let ap = cpus[2].regs().unwrap();
+    assert_eq!((ap.pc, ap.x[0], ap.mpidr_el1), (RAM_BASE + 8, 41, 0x8000_0002));
+    let mut second = template.spawn().unwrap();
+    let machine = LinuxMachineArm64::restore(&mut *second, &state, devices(4096, true), COUNTER_HZ).unwrap();
+    assert_eq!(machine.mem.read_u32(scratch).unwrap(), 37);
+    assert_eq!(bus.vsock().mem.read_u32(scratch).unwrap(), 43);
+    let (other, mut owners) = machine.into_smp(&mut *second).unwrap();
+    other.quiesce();
+    assert_eq!(other.save_state(&mut owners, 999_999).unwrap(), state);
+    assert_eq!(other.take_console(), b"A");
+    bus.stop();
+    bus.join_io();
+    other.join_io();
+}
+
+#[test]
+fn arm64_smp_gpu_supports_entry_but_rejects_snapshot() {
+    use makepad_os_vmm::arm64::pci::GPU_CONFIG;
+    use makepad_os_vmm::boot_linux_arm64::GpuMachine;
+    use makepad_os_vmm::venus::VenusBackend;
+    use makepad_os_vmm::virtio_gpu::{EmulatedShm, VirtioGpu};
+    use makepad_os_vmm::SnapError;
+    let mut hv = MockHypervisor::new(2);
+    hv.caps.backend = HvBackendKind::Arm64El2 as u32;
+    let cfg = LinuxVmConfig { ram_bytes: RAM, vcpu_count: 2, ..LinuxVmConfig::default() };
+    let gpu = VirtioGpu::new(Box::new(VenusBackend::soft(1 << 20)), Box::new(EmulatedShm));
+    let vm = GpuMachine::new(&mut hv, &cfg, &kernel(), None, LinuxDevices::default(), COUNTER_HZ, Default::default(), gpu).unwrap();
+    hv.push_exit(0, mmio(VcpuExitReason::MmioRead, GPU_CONFIG, 2, 0));
+    let (bus, mut cpus) = vm.machine.into_smp(&mut hv).unwrap();
+    assert_eq!(cpus[1].run_once(|| 0).unwrap(), VcpuStep::WaitingForSipi);
+    assert_eq!(cpus[0].run_once(|| 0).unwrap(), VcpuStep::Continue);
+    assert!(!bus.poll_devices());
+    bus.quiesce();
+    assert_eq!(bus.save_state(&mut cpus, 0), Err(VmmError::Snapshot(SnapError::Busy)));
+}
+
+#[test]
+fn arm64_pci_template_keeps_cpu_clones_vacant_and_checks_attachment() {
+    use makepad_os_vmm::arm64::pci::{ECAM_BASE, GPU_CONFIG, MMIO_BASE};
+    use makepad_os_vmm::venus::VenusBackend;
+    use makepad_os_vmm::virtio_gpu::{EmulatedShm, VirtioGpu};
+    use makepad_os_vmm::SnapError;
+    let gpu = || VirtioGpu::new(Box::new(VenusBackend::soft(1 << 20)), Box::new(EmulatedShm));
+    let boot = |hv: &mut MockHypervisor| {
+        LinuxMachineArm64::new_with_pcie(hv, &LinuxVmConfig { ram_bytes: RAM, vcpu_count: 2, ..LinuxVmConfig::default() },
+            &kernel(), None, LinuxDevices::default(), COUNTER_HZ, Default::default())
+    };
+    let freeze = |mut g: Guest| {
+        let (bus, mut cpus) = g.machine.into_smp(&mut g.hv).unwrap();
+        bus.quiesce();
+        let state = bus.save_state(&mut cpus, 0).unwrap();
+        drop(cpus);
+        drop(bus);
+        (g.hv.freeze_mock(), state)
+    };
+    let mut hv = MockHypervisor::new(2);
+    hv.caps.backend = HvBackendKind::Arm64El2 as u32;
+    hv.caps.phys_addr_bits = 33;
+    assert!(matches!(boot(&mut hv), Err(VmmError::Layout(_))));
+    assert!(hv.mapped.is_empty());
+    hv.caps.phys_addr_bits = 36;
+    let machine = boot(&mut hv).unwrap();
+    let mut g = Guest { hv, machine, now_ns: 0 };
+    assert!(matches!(g.machine.attach_gpu(&mut g.hv, gpu()), Err(VmmError::Config(_))));
+    let mut dtb = vec![0; 16384];
+    g.machine.mem.read_bytes(DTB, &mut dtb).unwrap();
+    let tree = DtbView::parse(&dtb).unwrap();
+    let host = tree.find_by_compatible("pci-host-ecam-generic").unwrap();
+    assert_eq!(host.reg(0), Some((ECAM_BASE, 1 << 20)));
+    let ranges: Vec<_> = host.prop("ranges").unwrap().value.chunks_exact(4)
+        .map(|w| u32::from_be_bytes(w.try_into().unwrap())).collect();
+    assert_eq!(&ranges[7..], &[0x4300_0000, 2, 0, 2, 0, 1, 0]);
+    for addr in [ECAM_BASE, GPU_CONFIG, GPU_CONFIG + 4, MMIO_BASE, 8 << 30] {
+        for size in [1, 2, 4, 8] {
+            g.write(0, addr, size, 6);
+            assert_eq!(g.read(0, addr, size), u64::MAX >> (64 - 8 * size));
+        }
+    }
+    let (template, state) = freeze(g);
+    let restore = |hv: &mut MockHypervisor| LinuxMachineArm64::restore(hv, &state, LinuxDevices::default(), COUNTER_HZ);
+    let mut hv = template.spawn_mock();
+    hv.caps.phys_addr_bits = 33;
+    assert!(matches!(restore(&mut hv), Err(VmmError::Snapshot(SnapError::Layout))));
+    assert!(hv.vcpus.is_empty());
+    hv.caps.phys_addr_bits = 36;
+    let mut machine = restore(&mut hv).unwrap();
+    hv.caps.phys_addr_bits = 33;
+    assert!(matches!(machine.attach_gpu(&mut hv, gpu()), Err(VmmError::Layout(_))));
+    hv.caps.phys_addr_bits = 36;
+    for reset in [false, true] {
+        let mut used = gpu();
+        used.request(&mut makepad_os_vmm::GuestMemory::new(), 0, 1, 0, &[]);
+        if reset { used.reset(); }
+        assert!(matches!(machine.attach_gpu(&mut hv, used), Err(VmmError::Config(_))));
+    }
+    let mut bound = gpu();
+    bound.set_shm_base(8 << 30);
+    bound.set_shm_base(u64::MAX);
+    assert!(matches!(machine.attach_gpu(&mut hv, bound), Err(VmmError::Config(_))));
+    machine.attach_gpu(&mut hv, gpu()).unwrap();
+    assert!(matches!(machine.attach_gpu(&mut hv, gpu()), Err(VmmError::Config(_))));
+    let mut accelerated = Guest { hv, machine, now_ns: 0 };
+    assert_eq!(accelerated.read(0, GPU_CONFIG, 4), 0x1050_1af4);
+    assert_eq!(accelerated.read(0, GPU_CONFIG + 0x24, 4), 2);
+    let mut hv = template.spawn_mock();
+    let machine = restore(&mut hv).unwrap();
+    let mut cpu = Guest { hv, machine, now_ns: 0 };
+    assert_eq!(cpu.read(0, GPU_CONFIG, 4), u64::from(u32::MAX));
+    assert!(matches!(cpu.machine.attach_gpu(&mut cpu.hv, gpu()), Err(VmmError::Config(_))));
+    assert_eq!(freeze(cpu).1, state);
+    let (bus, mut owners) = accelerated.machine.into_smp(&mut accelerated.hv).unwrap();
+    bus.quiesce();
+    assert_eq!(bus.save_state(&mut owners, 0), Err(VmmError::Snapshot(SnapError::Busy)));
+
+    let (ordinary, state) = freeze(Guest::boot(2, LinuxDevices::default()));
+    let mut hv = ordinary.spawn_mock();
+    let mut machine = LinuxMachineArm64::restore(&mut hv, &state, LinuxDevices::default(), COUNTER_HZ).unwrap();
+    assert!(matches!(machine.attach_gpu(&mut hv, gpu()), Err(VmmError::Config(_))));
+    machine.mem.read_bytes(DTB, &mut dtb).unwrap();
+    assert!(DtbView::parse(&dtb).unwrap().find_by_compatible("pci-host-ecam-generic").is_none());
 }

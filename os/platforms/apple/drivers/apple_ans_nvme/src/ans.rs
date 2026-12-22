@@ -1,23 +1,44 @@
 //! ANS2/ANS3 controller, linear queues and independent Store and Home block devices.
+//!
+//! A linear submission queue has no order: a command goes into the entry of its tag, the
+//! doorbell takes the tag, and completions name it (`cid`) in whatever order the device
+//! finishes. A tag is used again only after its completion was taken, its TCB zeroed and the
+//! NVMMU confirmed the invalidation.
+//!
+//! `NVMMU_TCB_INVAL` and its status name a tag but no queue, so admin and I/O commands are
+//! never in flight together: admin commands run one at a time while the I/O queue is empty.
 
+use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::cell::Cell;
 use makepad_os_core::drv::{Clock, DmaAlloc, DmaMem};
 use makepad_os_core::gpt::{self, GptRefusal, LbaRead, NsGeometry, WriteWindow};
 use makepad_os_core::hal::HalError;
-use makepad_os_core::nvme::{self, reg, Cap, IdentifyNamespace, Sqe, CC_EN, CC_IOCQES, CC_IOSQES, CQE_LEN, CSTS_RDY, PAGE_SIZE, SQE_LEN};
+use makepad_os_core::nvme::{self, reg, slots_of, Cap, IdentifyNamespace, Sqe, CC_EN, CC_IOCQES, CC_IOSQES, CQE_LEN, CSTS_RDY, PAGE_SIZE, SQE_LEN};
 use makepad_os_core::safe_hw::poll_bounded;
 use makepad_os_core::store::{BlockDevice, STORE_BLOCK_SIZE};
 
+use crate::io::{alloc_pages, Cq, Io, IoPort, Op, Partition, Shared, Volume, SLOTS, SLOT_BYTES};
 use crate::mmio::MmioBus;
 use crate::regs::*;
 
-/// The bounce buffer: the largest transfer of one command.
-pub const XFER_BYTES: usize = 128 * 1024;
 /// How long the firmware may take to report it booted, and the controller to change state.
 pub const BOOT_TIMEOUT_NS: u64 = 2_000_000_000;
 /// Minimum LBA permitted for any verified MakepadOS store write (protects MBR + primary GPT).
 pub const MIN_STORE_FIRST_LBA: u64 = gpt::MIN_STORE_FIRST_LBA;
-const POLL_NS: u64 = 100_000;
+/// Looks at a condition before the first pause: a TCB is usually invalidated by then.
+const FAST_LOOKS: usize = 16;
+const MIN_PAUSE_NS: u64 = 1_000;
+const MAX_PAUSE_NS: u64 = 100_000;
+/// How often a wait serves the coprocessor's mailbox and looks for a dead controller.
+const PUMP_NS: u64 = 100_000;
+/// How long the fatal path lets commands in flight finish before it resets the controller.
+const FATAL_DRAIN_NS: u64 = 250_000_000;
+/// Create I/O Completion Queue, dword 11: physically contiguous, interrupts enabled (vector 0).
+const CQ_CONTIGUOUS: u32 = 1 << 0;
+const CQ_INTERRUPTS: u32 = 1 << 1;
+/// The probe reads the GPT in pieces of two pages, which need no PRP list.
+const PROBE_BYTES: usize = 2 * PAGE_SIZE;
 const NSID: u32 = 1;
 
 /// Controller generation (M1/M2 ANS2 vs M4/t8132 ANS3).
@@ -44,15 +65,17 @@ pub struct AnsConfig {
     pub gen: AnsGen,
     pub write_policy: WritePolicy,
     pub nvme_tl_wa: bool,
+    /// The board has a handler for the completion interrupt.
+    pub irq: bool,
 }
 
 impl AnsConfig {
     pub const fn ans2() -> Self {
-        Self { gen: AnsGen::Ans2, write_policy: WritePolicy::StorePartitionOnly, nvme_tl_wa: false }
+        Self { gen: AnsGen::Ans2, write_policy: WritePolicy::StorePartitionOnly, nvme_tl_wa: false, irq: false }
     }
 
     pub const fn ans3(write_policy: WritePolicy) -> Self {
-        Self { gen: AnsGen::Ans3, write_policy, nvme_tl_wa: false }
+        Self { gen: AnsGen::Ans3, write_policy, nvme_tl_wa: false, irq: false }
     }
 }
 
@@ -73,20 +96,34 @@ fn w64_lo_hi(mmio: &impl MmioBus, off: u32, v: u64) {
     mmio.w32(off + 4, (v >> 32) as u32);
 }
 
+/// Waits for `cond`: a few looks at once, then pauses of an eighth of the time already waited,
+/// so a short wait ends within microseconds of the event and a long one costs little.
 fn poll_coproc(
     clock: &impl Clock,
     timeout_ns: u64,
     coproc: &mut impl Coprocessor,
-    mut cond: impl FnMut() -> bool,
+    cond: impl Fn() -> bool,
 ) -> Result<(), HalError> {
-    let iters = u32::try_from(timeout_ns.div_ceil(POLL_NS)).unwrap_or(u32::MAX);
+    for _ in 0..FAST_LOOKS {
+        if cond() {
+            return Ok(());
+        }
+        core::hint::spin_loop();
+    }
+    let start = clock.now_ns();
+    let waited = || clock.now_ns().wrapping_sub(start);
+    let pump_at = Cell::new(0);
+    let iters = u32::try_from(timeout_ns.div_ceil(MIN_PAUSE_NS)).unwrap_or(u32::MAX);
     poll_bounded(
         || clock.now_ns(), timeout_ns, iters,
         || {
-            coproc.poll();
+            if waited() >= pump_at.get() {
+                coproc.poll();
+                pump_at.set(waited() + PUMP_NS);
+            }
             Ok(cond().then_some(()))
         },
-        || clock.wait(POLL_NS),
+        || clock.wait((waited() / 8).clamp(MIN_PAUSE_NS, MAX_PAUSE_NS)),
     ).map_err(|_| HalError::Io)
 }
 
@@ -206,28 +243,39 @@ fn validate_command(
 struct Queue<B: DmaMem> {
     qid: u16,
     sq: B,
-    cq: B,
+    cq: Arc<Cq<B>>,
     tcb: B,
     doorbell: u32,
-    cq_head: u16,
-    phase: u16,
+    /// Tags in flight. After a failure those whose TCB the reset has to invalidate.
+    busy: u64,
 }
 
 impl<B: DmaMem> Queue<B> {
-    fn new(qid: u16, sq: B, cq: B, tcb: B, doorbell: u32) -> Self {
-        Self { qid, sq, cq, tcb, doorbell, cq_head: 0, phase: 1 }
+    fn new(qid: u16, sq: B, cq: Arc<Cq<B>>, tcb: B, doorbell: u32) -> Self {
+        Self { qid, sq, cq, tcb, doorbell, busy: 0 }
     }
 
     /// The controller has acknowledged CC.EN=0. Discard even late completions from its old queues.
     fn reset(&mut self) {
         for slot in 0..usize::from(QUEUE_DEPTH) {
             self.sq.write(slot * SQE_LEN, &[0; SQE_LEN]);
-            self.cq.write(slot * CQE_LEN, &[0; CQE_LEN]);
             self.tcb.write(slot * TCB_LEN, &[0; TCB_LEN]);
         }
-        self.cq_head = 0;
-        self.phase = 1;
+        self.cq.reset();
     }
+}
+
+fn sqe_bytes(sqe: &Sqe) -> [u8; SQE_LEN] {
+    let mut out = [0; SQE_LEN];
+    out[0..4].copy_from_slice(&sqe.cdw0.to_le_bytes());
+    out[4..8].copy_from_slice(&sqe.nsid.to_le_bytes());
+    for (field, v) in out[8..40].chunks_exact_mut(8).zip([sqe.rsvd, sqe.mptr, sqe.prp1, sqe.prp2]) {
+        field.copy_from_slice(&v.to_le_bytes());
+    }
+    for (field, v) in out[40..].chunks_exact_mut(4).zip(sqe.cdw10) {
+        field.copy_from_slice(&v.to_le_bytes());
+    }
+    out
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -236,8 +284,9 @@ enum State {
     Booting,
     Configuring,
     Online,
-    /// Neither queue may use the shared bounce or PRP list until retirement or reset.
-    Pending(u16),
+    /// A command got no valid answer. The controller may still reach the pages of every tag in
+    /// `busy` and takes no command until it was reset.
+    Lost,
     Stopping,
     Stopped,
 }
@@ -252,8 +301,15 @@ pub struct AnsNvme<M: MmioBus, A: DmaAlloc, C: Clock, P: Coprocessor> {
     state: State,
     admin: Queue<A::Buf>,
     io: Queue<A::Buf>,
-    bounce: A::Buf,
-    prp_list: A::Buf,
+    shared: Arc<Shared<A::Buf>>,
+    /// Identify data and the GPT, read while no other command is in flight.
+    probe: A::Buf,
+    /// The GPT examiner's workspace: a reset on the fatal path must not allocate.
+    scratch: Vec<u8>,
+    /// When each I/O tag was submitted.
+    sent_ns: [u64; SLOTS],
+    pumped_ns: u64,
+    interrupts: bool,
     dstrd: u8,
     timeout_ns: u64,
     controller_nn: u32,
@@ -265,9 +321,6 @@ pub struct AnsNvme<M: MmioBus, A: DmaAlloc, C: Clock, P: Coprocessor> {
     home: Option<WriteWindow>,
     predecessor: Option<gpt::GptEntry>,
 }
-
-#[derive(Clone, Copy)]
-enum Partition { Probe, Store, Home }
 
 impl<M: MmioBus, A: DmaAlloc, C: Clock, P: Coprocessor> AnsNvme<M, A, C, P> {
     /// Boots an ANS2 coprocessor, brings the controller up with linear queues, identifies
@@ -306,39 +359,45 @@ impl<M: MmioBus, A: DmaAlloc, C: Clock, P: Coprocessor> AnsNvme<M, A, C, P> {
     ) -> Result<Self, HalError> {
         let entries = usize::from(QUEUE_DEPTH);
         let (sq, cq, tcb) = (entries * SQE_LEN, entries * CQE_LEN, entries * TCB_LEN);
-        let sizes = [sq, cq, tcb, sq, cq, tcb, XFER_BYTES, PAGE_SIZE];
-        let mut buffers = [const { None }; 8];
+        let mut scratch = Vec::new();
+        scratch.try_reserve_exact(2 * STORE_BLOCK_SIZE).map_err(|_| HalError::OutOfMemory)?;
+        let sizes = [sq, cq, tcb, sq, cq, tcb, PROBE_BYTES];
+        let mut buffers = [const { None }; 7];
         for (i, bytes) in sizes.into_iter().enumerate() {
-            let failure = match dma.alloc(bytes, false) {
-                Ok(buf) if buf.bus() % PAGE_SIZE as u64 == 0 => {
-                    buffers[i] = Some(buf);
-                    continue;
+            match alloc_pages(&mut dma, bytes) {
+                Ok(buf) => buffers[i] = Some(buf),
+                Err(e) => {
+                    buffers.into_iter().flatten().for_each(|buf| dma.free(buf));
+                    return Err(e);
                 }
-                Ok(buf) => {
-                    dma.free(buf);
-                    HalError::UnalignedAddress
-                }
-                Err(e) => e,
-            };
-            for buf in buffers.into_iter().flatten() {
-                dma.free(buf);
             }
-            return Err(failure);
         }
-        let [asq, acq, atcb, iosq, iocq, iotcb, bounce, prp_list] = buffers.map(Option::unwrap);
+        let [asq, acq, atcb, iosq, iocq, iotcb, probe] = buffers.map(Option::unwrap);
+        let iocq = Arc::new(Cq::new(iocq));
+        let shared = match Shared::alloc(&mut dma, iocq.clone()) {
+            Ok(shared) => Arc::new(shared),
+            Err(e) => {
+                let iocq = Arc::into_inner(iocq).map(|cq| cq.mem);
+                [asq, acq, atcb, iosq, iotcb, probe].into_iter().chain(iocq).for_each(|buf| dma.free(buf));
+                return Err(e);
+            }
+        };
         Ok(Self {
             mmio, queue_bar, dma, clock, coproc, config,
             state: State::Prepared,
-            admin: Queue::new(0, asq, acq, atcb, LINEAR_ASQ_DB),
+            admin: Queue::new(0, asq, Arc::new(Cq::new(acq)), atcb, LINEAR_ASQ_DB),
             io: Queue::new(1, iosq, iocq, iotcb, LINEAR_IOSQ_DB),
-            bounce, prp_list,
+            shared, probe, scratch,
+            sent_ns: [0; SLOTS],
+            pumped_ns: 0,
+            interrupts: false,
             dstrd: 0,
             timeout_ns: BOOT_TIMEOUT_NS,
             controller_nn: 0,
             controller_mdts: 0,
             lba_count: 0,
             lba_shift: 12,
-            xfer_bytes: XFER_BYTES,
+            xfer_bytes: SLOT_BYTES,
             access: Access::ReadOnly(GptRefusal::NoStorePartition),
             home: None,
             predecessor: None,
@@ -380,7 +439,7 @@ impl<M: MmioBus, A: DmaAlloc, C: Clock, P: Coprocessor> AnsNvme<M, A, C, P> {
                 mmio.w32(LINEAR_SQ_CTRL, LINEAR_SQ_CTRL_EN);
                 qbar.w32(reg::AQA, (depth - 1) << 16 | (depth - 1));
                 w64_lo_hi(qbar, reg::ASQ, self.admin.sq.bus());
-                w64_lo_hi(qbar, reg::ACQ, self.admin.cq.bus());
+                w64_lo_hi(qbar, reg::ACQ, self.admin.cq.mem.bus());
                 mmio.w32(NVMMU_NUM, depth - 1);
                 w64_lo_hi(mmio, NVMMU_ASQ_TCB_BASE, self.admin.tcb.bus());
                 w64_lo_hi(mmio, NVMMU_IOSQ_TCB_BASE, self.io.tcb.bus());
@@ -404,7 +463,7 @@ impl<M: MmioBus, A: DmaAlloc, C: Clock, P: Coprocessor> AnsNvme<M, A, C, P> {
 
                 qbar.w32(reg::AQA, (depth - 1) << 16 | (depth - 1));
                 w64_lo_hi(qbar, reg::ASQ, self.admin.sq.bus());
-                w64_lo_hi(qbar, reg::ACQ, self.admin.cq.bus());
+                w64_lo_hi(qbar, reg::ACQ, self.admin.cq.mem.bus());
             }
         }
         mmio.w32(reg::CC, CC_EN | CC_IOSQES | CC_IOCQES);
@@ -419,11 +478,11 @@ impl<M: MmioBus, A: DmaAlloc, C: Clock, P: Coprocessor> AnsNvme<M, A, C, P> {
     }
 
     /// Recovery never replays the failed request. Rebuild both queues from slot zero only after
-    /// DMA has stopped and the old tag has been invalidated. A failed reset leaves them pinned.
+    /// DMA has stopped and the old tags have been invalidated. A failed reset leaves them pinned.
     fn ensure_online(&mut self) -> Result<(), HalError> {
         match self.state {
             State::Online => return Ok(()),
-            State::Pending(_) | State::Configuring if self.lba_count != 0 => {}
+            State::Lost | State::Configuring if self.lba_count != 0 => {}
             _ => return Err(HalError::Io),
         }
         disable(&self.mmio, &self.clock, self.timeout_ns, &mut self.coproc)?;
@@ -432,9 +491,10 @@ impl<M: MmioBus, A: DmaAlloc, C: Clock, P: Coprocessor> AnsNvme<M, A, C, P> {
         }
         self.admin.reset();
         self.io.reset();
-        if let State::Pending(tag) = self.state {
-            self.retire_tcb(tag)?;
+        for tag in slots_of(self.admin.busy | self.io.busy) {
+            self.retire_tcb(tag as u16)?;
         }
+        (self.admin.busy, self.io.busy) = (0, 0);
         self.configure()?;
         // Never continue a mounted store against a changed partition after reset.
         if matches!(self.access, Access::Store(_)) {
@@ -477,6 +537,10 @@ impl<M: MmioBus, A: DmaAlloc, C: Clock, P: Coprocessor> AnsNvme<M, A, C, P> {
     pub fn lba_shift(&self) -> u8 {
         self.lba_shift
     }
+    /// The I/O completion queue raises the controller's interrupt.
+    pub fn interrupts(&self) -> bool {
+        self.interrupts
+    }
     pub fn mmio(&self) -> &M {
         &self.mmio
     }
@@ -516,115 +580,238 @@ impl<M: MmioBus, A: DmaAlloc, C: Clock, P: Coprocessor> AnsNvme<M, A, C, P> {
         }
     }
 
-    /// Places `sqe` in its queue's next linear slot with its TCB, rings the doorbell with the
-    /// tag, waits for the completion and retires the TCB. Returns completion dword 0.
-    fn exec(&mut self, io_queue: bool, sqe: Sqe, bytes: u32, to_device: bool) -> Result<u32, HalError> {
-        self.exec_for(Partition::Store, io_queue, sqe, bytes, to_device)
-    }
-
     fn window(&self, part: Partition) -> Option<&WriteWindow> {
         match part {
-            Partition::Probe => None, // GPT reads never have a write grant.
             Partition::Store => match &self.access { Access::Store(w) => Some(w), _ => None },
             Partition::Home => self.home.as_ref(),
+            Partition::Installer => None, // Its reads never have a write grant.
         }
     }
 
-    fn exec_for(&mut self, part: Partition, io_queue: bool, mut sqe: Sqe, bytes: u32, to_device: bool) -> Result<u32, HalError> {
-        validate_command(io_queue, &sqe, bytes, to_device, self.window(part), self.config.write_policy)?;
-        let prior = self.state;
-        if prior != State::Online && (io_queue || prior != State::Configuring) {
-            return Err(HalError::Io);
-        }
-
+    /// Writes the command and its TCB into the entries of `tag` and rings the doorbell. Nothing
+    /// is touched for a command that `window` and the write policy do not allow. The caller has
+    /// checked that the tag is free.
+    fn issue(&mut self, io_queue: bool, tag: usize, mut sqe: Sqe, bytes: u32, to_device: bool, part: Option<Partition>) -> Result<(), HalError> {
+        let window = part.and_then(|part| self.window(part));
+        validate_command(io_queue, &sqe, bytes, to_device, window, self.config.write_policy)?;
         let flags = self.tcb_dma_flags(bytes, to_device);
         let tcb_len = if io_queue && bytes > 0 { sqe.cdw10[2] & 0xffff } else { 0 };
         let q = if io_queue { &mut self.io } else { &mut self.admin };
-        // One request at a time. The linear submission tag advances with its matching CQE.
-        let tag = q.cq_head;
-        sqe.cdw0 = (sqe.cdw0 & 0xffff) | u32::from(tag) << 16;
+        sqe.cdw0 = (sqe.cdw0 & 0xffff) | (tag as u32) << 16;
+        q.sq.write(tag * SQE_LEN, &sqe_bytes(&sqe));
 
-        let at = usize::from(tag) * SQE_LEN;
-        q.sq.w32(at, sqe.cdw0);
-        q.sq.w32(at + 4, sqe.nsid);
-        q.sq.w64(at + 8, sqe.rsvd);
-        q.sq.w64(at + 16, sqe.mptr);
-        q.sq.w64(at + 24, sqe.prp1);
-        q.sq.w64(at + 32, sqe.prp2);
-        for (i, w) in sqe.cdw10.iter().enumerate() {
-            q.sq.w32(at + 40 + 4 * i, *w);
+        let mut tcb = [0u8; TCB_LEN];
+        tcb[TCB_OPCODE] = sqe.opcode();
+        tcb[TCB_DMA_FLAGS] = flags;
+        tcb[TCB_COMMAND_ID..TCB_COMMAND_ID + 2].copy_from_slice(&(tag as u16).to_le_bytes());
+        tcb[TCB_LENGTH..TCB_LENGTH + 4].copy_from_slice(&tcb_len.to_le_bytes());
+        tcb[TCB_PRP1..TCB_PRP1 + 8].copy_from_slice(&sqe.prp1.to_le_bytes());
+        tcb[TCB_PRP2..TCB_PRP2 + 8].copy_from_slice(&sqe.prp2.to_le_bytes());
+        q.tcb.write(tag * TCB_LEN, &tcb);
+
+        q.busy |= 1 << tag;
+        self.mmio.w32(q.doorbell, tag as u32);
+        Ok(())
+    }
+
+    /// Takes the completions there are: the tags answered, and those of them that failed. A
+    /// tag is in the answer only once its TCB is retired and its queue entry given back. An
+    /// error means the controller broke the protocol; the tags still in `busy` are then lost.
+    fn drain(&mut self, io_queue: bool) -> (u64, u64, Result<(), HalError>) {
+        let (mut answered, mut failed, mut head) = (0u64, 0u64, None);
+        let mut result = Ok(());
+        for _ in 0..QUEUE_DEPTH {
+            let q = if io_queue { &self.io } else { &self.admin };
+            if !q.cq.pending() {
+                break;
+            }
+            let entry = q.cq.next().0 * CQE_LEN;
+            let tail = q.cq.mem.r32(entry + 12);
+            let (tag, status) = (tail as u16, (tail >> 17) as u16);
+            if tag >= QUEUE_DEPTH || q.busy & !answered & 1 << tag == 0 || q.cq.mem.r32(entry + 8) >> 16 != u32::from(q.qid) {
+                result = Err(HalError::Io);
+                break;
+            }
+            // Zero and sync the TCB slot before asserting `NVMMU_TCB_INVAL` (spec §9.8.9).
+            q.tcb.write(usize::from(tag) * TCB_LEN, &[0u8; TCB_LEN]);
+            result = self.retire_tcb(tag);
+            if result.is_err() {
+                break;
+            }
+            let q = if io_queue { &self.io } else { &self.admin };
+            head = Some(q.cq.advance());
+            answered |= 1 << tag;
+            if status != 0 {
+                failed |= 1 << tag;
+            } else if io_queue {
+                self.coproc.io_completed();
+            }
         }
-
-        let t = usize::from(tag) * TCB_LEN;
-        q.tcb.write(t, &[0u8; TCB_LEN]);
-        let cid_le = tag.to_le_bytes();
-        q.tcb.write(t + TCB_OPCODE, &[sqe.opcode(), flags, cid_le[0], cid_le[1]]);
-        q.tcb.w32(t + TCB_LENGTH, tcb_len);
-        q.tcb.w64(t + TCB_PRP1, sqe.prp1);
-        q.tcb.w64(t + TCB_PRP2, sqe.prp2);
-
-        self.state = State::Pending(tag);
-        self.mmio.w32(q.doorbell, u32::from(tag));
-
-        let slot = usize::from(q.cq_head) * CQE_LEN;
-        let phase = q.phase;
-        let (cq, coproc, clock, timeout_ns) = (&q.cq, &mut self.coproc, &self.clock, self.timeout_ns);
-        poll_coproc(clock, timeout_ns, coproc, || cq.r32(slot + 12) >> 16 & 1 == u32::from(phase))?;
-        let dw0 = q.cq.r32(slot);
-        let tail = q.cq.r32(slot + 12);
-        let (cid, status) = (tail as u16, (tail >> 16) as u16);
-        if cid != tag || status & 1 != phase || q.cq.r32(slot + 8) >> 16 != u32::from(q.qid) {
-            return Err(HalError::Io);
-        }
-        // Zero and sync the TCB slot before asserting `NVMMU_TCB_INVAL` (spec §9.8.9).
-        q.tcb.write(t, &[0u8; TCB_LEN]);
-        self.retire_tcb(tag)?;
         let q = if io_queue { &mut self.io } else { &mut self.admin };
-        q.cq_head += 1;
-        if q.cq_head == QUEUE_DEPTH {
-            q.cq_head = 0;
-            q.phase ^= 1;
+        q.busy &= !answered;
+        if let Some(head) = head {
+            self.mmio.w32(nvme::cq_head_doorbell(q.qid, self.dstrd), head);
         }
-        let cq_db = nvme::cq_head_doorbell(q.qid, self.dstrd);
-        self.mmio.w32(cq_db, u32::from(q.cq_head));
-        self.state = prior;
-        if status >> 1 != 0 {
+        (answered, failed, result)
+    }
+
+    /// One command with both queues to itself: admin commands and the probe's reads.
+    fn exec(&mut self, io_queue: bool, sqe: Sqe, bytes: u32, to_device: bool, part: Option<Partition>) -> Result<(), HalError> {
+        let ready = self.state == State::Online || !io_queue && self.state == State::Configuring;
+        if !ready || self.admin.busy | self.io.busy != 0 {
             return Err(HalError::Io);
         }
-        if io_queue { self.coproc.io_completed(); }
-        Ok(dw0)
+        self.issue(io_queue, 0, sqe, bytes, to_device, part)?;
+        let cq = if io_queue { &self.io.cq } else { &self.admin.cq };
+        let answered = poll_coproc(&self.clock, self.timeout_ns, &mut self.coproc, || cq.pending());
+        let (_, failed, result) = self.drain(io_queue);
+        if answered.and(result).is_err() || self.admin.busy | self.io.busy != 0 {
+            self.state = State::Lost;
+            return Err(HalError::Io);
+        }
+        if failed != 0 { Err(HalError::Io) } else { Ok(()) }
     }
 
     #[cfg(test)]
-    pub(crate) fn exec_raw_for_test(&mut self, io_queue: bool, sqe: Sqe, bytes: u32, to_device: bool) -> Result<u32, HalError> {
-        self.exec(io_queue, sqe, bytes, to_device)
+    pub(crate) fn exec_raw_for_test(&mut self, io_queue: bool, sqe: Sqe, bytes: u32, to_device: bool) -> Result<(), HalError> {
+        self.exec(io_queue, sqe, bytes, to_device, Some(Partition::Store))
+    }
+
+    /// The tags, their pages and the look at the completion queue that callers use without
+    /// the controller.
+    pub fn shared(&self) -> &Arc<Shared<A::Buf>> {
+        &self.shared
+    }
+
+    /// I/O tags whose command will still be answered.
+    pub fn in_flight(&self) -> u64 {
+        if self.state == State::Online { self.io.busy } else { 0 }
+    }
+
+    /// Namespace LBA of a transfer that lies wholly inside its partition.
+    fn locate(&self, io: Io) -> Result<u64, HalError> {
+        let blocks = match (io.part, self.window(io.part)) {
+            (_, Some(w)) if io.bytes != 0 => return w.block_range(io.block, io.bytes),
+            (Partition::Home, None) => return Err(HalError::NotFound),
+            (Partition::Installer, _) => {
+                let (first, blocks) = self.installer_extent().ok_or(HalError::NotFound)?;
+                return if in_blocks(io, blocks) { Ok(first + io.block) } else { Err(HalError::InvalidArg) };
+            }
+            (Partition::Store, None) => self.lba_count / (STORE_BLOCK_SIZE >> self.lba_shift) as u64,
+            (_, Some(w)) => w.blocks_4k(),
+        };
+        if io.op == Op::Write && io.bytes == 0 || !in_blocks(io, blocks) {
+            return Err(HalError::InvalidArg);
+        }
+        Ok(io.block * (STORE_BLOCK_SIZE >> self.lba_shift) as u64)
+    }
+
+    /// Checks a whole transfer before its first command, and resets a controller that failed.
+    /// Returns the largest command. See [`IoPort::open`].
+    pub fn open(&mut self, io: Io) -> Result<usize, HalError> {
+        if io.op != Op::Read && (!self.is_writable() || self.window(io.part).is_none()) {
+            return Err(HalError::Unsupported);
+        }
+        if io.op != Op::Flush {
+            self.locate(io)?;
+        }
+        self.ensure_online()?;
+        Ok(self.xfer_bytes)
+    }
+
+    /// Sends one I/O command under a tag below `SLOTS` that has none in flight.
+    pub fn submit(&mut self, tag: usize, io: Io) -> Result<(), HalError> {
+        if self.state != State::Online {
+            return Err(HalError::Io);
+        }
+        if tag >= SLOTS || self.io.busy & 1 << tag != 0 || io.bytes > self.xfer_bytes || (io.op == Op::Flush) != (io.bytes == 0) {
+            return Err(HalError::InvalidArg);
+        }
+        let (prp1, prp2) = self.shared.prps(tag, io.bytes);
+        let nlb = (io.bytes >> self.lba_shift) as u32;
+        // `sqe_write` checks the range against the window once more: no Write outside it exists.
+        let sqe = match io.op {
+            Op::Read => nvme::sqe_read(NSID, self.locate(io)?, nlb, prp1, prp2),
+            Op::Write => {
+                let w = self.window(io.part).ok_or(HalError::Unsupported)?;
+                nvme::sqe_write(w, self.locate(io)?, nlb, prp1, prp2).ok_or(HalError::InvalidArg)?
+            }
+            Op::Flush => self.window(io.part).and_then(nvme::sqe_flush).ok_or(HalError::Unsupported)?,
+        };
+        self.sent_ns[tag] = self.clock.now_ns();
+        self.issue(true, tag, sqe, io.bytes as u32, io.op == Op::Write, Some(io.part))
+    }
+
+    /// Hands out the answers there are, in the controller's order: `done(tag, succeeded)`. When
+    /// the controller broke the protocol, died, or left a command without an answer for too long,
+    /// every command in flight is answered as failed; the next `open` resets it.
+    pub fn reap(&mut self, mut done: impl FnMut(usize, bool)) {
+        if self.state != State::Online {
+            return;
+        }
+        let (answered, failed, mut result) = self.drain(true);
+        slots_of(answered).for_each(|tag| done(tag, failed & 1 << tag == 0));
+        let now = self.clock.now_ns();
+        if answered == 0 && result.is_ok() && now.wrapping_sub(self.pumped_ns) >= PUMP_NS {
+            self.pumped_ns = now;
+            self.coproc.poll();
+            let overdue = slots_of(self.io.busy).any(|tag| now.wrapping_sub(self.sent_ns[tag]) >= self.timeout_ns);
+            if overdue || self.mmio.r32(reg::CSTS) & nvme::CSTS_CFS != 0 {
+                result = Err(HalError::Io);
+            }
+        }
+        if result.is_err() {
+            self.lose(done);
+        }
+    }
+
+    fn lose(&mut self, mut done: impl FnMut(usize, bool)) {
+        self.state = State::Lost;
+        slots_of(self.io.busy).for_each(|tag| done(tag, false));
+    }
+
+    /// For the fatal path, once no other CPU runs: makes the controller usable whatever its last
+    /// user was doing. `intact` when nobody was inside the driver. Commands in flight may finish;
+    /// if they do not, or the state is not to be trusted, the next `open` resets the controller.
+    pub fn take_over(&mut self, intact: bool) {
+        if self.state != State::Online {
+            return;
+        }
+        let start = self.clock.now_ns();
+        while intact && self.in_flight() != 0 && self.clock.now_ns().wrapping_sub(start) < FATAL_DRAIN_NS {
+            let _ = poll_coproc(&self.clock, FATAL_DRAIN_NS, &mut self.coproc, || self.io.cq.pending());
+            self.reap(|_, _| {});
+        }
+        if !intact || self.io.busy != 0 {
+            self.state = State::Lost;
+        }
     }
 
     fn identify(&mut self) -> Result<(), HalError> {
-        let bus = self.bounce.bus();
+        let bus = self.probe.bus();
         let ident = |cns: u32, nsid: u32| Sqe { cdw0: u32::from(nvme::ADMIN_IDENTIFY), nsid, prp1: bus, cdw10: [cns, 0, 0, 0, 0, 0], ..Sqe::default() };
-        self.exec(false, ident(nvme::IDENTIFY_CNS_CONTROLLER, 0), PAGE_SIZE as u32, false)?;
+        self.exec(false, ident(nvme::IDENTIFY_CNS_CONTROLLER, 0), PAGE_SIZE as u32, false, None)?;
         let mut b = [0u8; 4];
-        self.bounce.read(76, &mut b);
+        self.probe.read(76, &mut b);
         let mdts = b[1];
         self.controller_mdts = mdts;
         if mdts != 0 {
             // MDTS counts in minimum pages (4 KiB): 2^mdts pages.
-            self.xfer_bytes = XFER_BYTES.min(PAGE_SIZE << mdts.min(20));
+            self.xfer_bytes = SLOT_BYTES.min(PAGE_SIZE << mdts.min(20));
         }
-        let nn = self.bounce.r32(516);
+        let nn = self.probe.r32(516);
         self.controller_nn = nn;
         if nn < NSID {
             return Err(HalError::NotFound);
         }
 
-        self.exec(false, ident(nvme::IDENTIFY_CNS_NAMESPACE, NSID), PAGE_SIZE as u32, false)?;
-        self.bounce.read(24, &mut b);
+        self.exec(false, ident(nvme::IDENTIFY_CNS_NAMESPACE, NSID), PAGE_SIZE as u32, false, None)?;
+        self.probe.read(24, &mut b);
         let (nlbaf, flbas) = (b[1], b[2]);
         let format = usize::from(flbas & 0xf) | if nlbaf > 15 { usize::from((flbas >> 5) & 3) << 4 } else { 0 };
-        self.bounce.read(28, &mut b);
-        let lbaf = self.bounce.r32(128 + 4 * format);
-        let ns = IdentifyNamespace { nsze: self.bounce.r64(0), lba_shift: (lbaf >> 16) as u8, metadata_bytes: lbaf as u16, protection: b[1] & 7 };
+        self.probe.read(28, &mut b);
+        let lbaf = self.probe.r32(128 + 4 * format);
+        let ns = IdentifyNamespace { nsze: self.probe.r64(0), lba_shift: (lbaf >> 16) as u8, metadata_bytes: lbaf as u16, protection: b[1] & 7 };
         let geo = nvme::ns_geometry(&ns).map_err(|_| HalError::Unsupported)?;
         if geo.lba_shift > STORE_BLOCK_SIZE.trailing_zeros() as u8
             || (self.lba_count != 0 && (self.lba_count, self.lba_shift) != (geo.lba_count, geo.lba_shift))
@@ -638,95 +825,78 @@ impl<M: MmioBus, A: DmaAlloc, C: Clock, P: Coprocessor> AnsNvme<M, A, C, P> {
 
     fn create_io_queues(&mut self) -> Result<(), HalError> {
         let size = u32::from(QUEUE_DEPTH - 1) << 16 | u32::from(self.io.qid);
-        let cq = Sqe { cdw0: u32::from(nvme::ADMIN_CREATE_CQ), prp1: self.io.cq.bus(), cdw10: [size, 1, 0, 0, 0, 0], ..Sqe::default() };
-        self.exec(false, cq, 0, false)?;
+        let bus = self.io.cq.mem.bus();
+        let cq = |flags| Sqe { cdw0: u32::from(nvme::ADMIN_CREATE_CQ), prp1: bus, cdw10: [size, flags, 0, 0, 0, 0], ..Sqe::default() };
+        // The store must come up on firmware that refuses the interrupt too.
+        self.interrupts = self.config.irq && self.exec(false, cq(CQ_CONTIGUOUS | CQ_INTERRUPTS), 0, false, None).is_ok();
+        if !self.interrupts {
+            self.exec(false, cq(CQ_CONTIGUOUS), 0, false, None)?;
+        }
         let sq = Sqe { cdw0: u32::from(nvme::ADMIN_CREATE_SQ), prp1: self.io.sq.bus(), cdw10: [size, u32::from(self.io.qid) << 16 | 1, 0, 0, 0, 0], ..Sqe::default() };
-        self.exec(false, sq, 0, false)?;
+        self.exec(false, sq, 0, false, None)?;
         if self.config.gen == AnsGen::Ans3 {
             // Spec §9.8.9: mandatory post-Create mirror onto `queue_bar` (`reg[9]`) before the
             // first I/O command, or ANS3 faults with `I/O SQ: 0x0 / I/O CQ: 0x0`.
             let qbar = self.queue_bar.as_ref().unwrap_or(&self.mmio);
-            w64_lo_hi(qbar, ANS3_IOCQ_BASE, self.io.cq.bus());
+            w64_lo_hi(qbar, ANS3_IOCQ_BASE, self.io.cq.mem.bus());
             w64_lo_hi(qbar, ANS3_IOSQ_BASE, self.io.sq.bus());
         }
         Ok(())
     }
 
-    /// Mount the dedicated installer's Data volume for the duration of a
-    /// boot-time read. This borrow exposes no raw I/O or write operations.
-    pub fn installer_data(&mut self) -> Result<crate::apfs::DataVolume<impl FnMut(u64, &mut [u8]) -> Result<(), HalError> + '_>, crate::apfs::Error> {
-        use crate::apfs::{DataVolume, Error};
+    /// The dedicated installer's Data container, in namespace LBAs: first and count.
+    fn installer_extent(&self) -> Option<(u64, u64)> {
         const APFS: [u8; 16] = [0xef, 0x57, 0x34, 0x7c, 0, 0, 0xaa, 0x11, 0xaa, 0x11, 0, 0x30, 0x65, 0x43, 0xec, 0xac];
-        let part = self.predecessor.ok_or(Error::NoStub)?;
-        if part.type_guid != APFS || self.lba_shift != 12 || !matches!(self.access, Access::Store(_)) {
-            return Err(Error::NoStub);
-        }
+        let part = self.predecessor?;
         let blocks = part.last_lba - part.first_lba + 1;
-        if !(3 << 18..=16 << 18).contains(&blocks) { return Err(Error::NoStub); }
-        DataVolume::mount(blocks, move |block, out: &mut [u8]| {
-            if block >= blocks || out.len() != 4096 { return Err(HalError::InvalidArg); }
-            self.read_lbas(Partition::Probe, part.first_lba + block, out)
-        })
+        (part.type_guid == APFS && self.lba_shift == 12 && matches!(self.access, Access::Store(_)) && (3 << 18..=16 << 18).contains(&blocks))
+            .then_some((part.first_lba, blocks))
     }
 
     /// The GPT decides: a store window, or read-only with the reason.
     fn examine(&mut self) -> (Access, Option<WriteWindow>, Option<gpt::GptEntry>) {
         let ns = NsGeometry { lba_count: self.lba_count, lba_shift: self.lba_shift };
-        let mut scratch = Vec::new();
-        scratch.resize(2usize << self.lba_shift, 0u8);
-        match gpt::examine_namespace_windows(&mut RawReader(self), NSID, &ns, &mut scratch) {
+        let mut scratch = core::mem::take(&mut self.scratch);
+        let need = 2usize << self.lba_shift;
+        if scratch.capacity() < need {
+            // The fatal path stopped an examination that had it: refuse, never allocate.
+            return (Access::ReadOnly(GptRefusal::Geometry), None, None);
+        }
+        scratch.resize(need, 0u8);
+        let examined = gpt::examine_namespace_windows(&mut RawReader(self), NSID, &ns, &mut scratch);
+        self.scratch = scratch;
+        match examined {
             Ok(w) => (Access::Store(w.store), w.home, w.predecessor),
             Err(why) => (Access::ReadOnly(why), None, None),
         }
     }
 
-    /// PRPs for the first `bytes` of the bounce buffer.
-    fn bounce_prps(&self, bytes: usize) -> Result<(u64, u64), HalError> {
-        let mut pages = [0u64; XFER_BYTES / PAGE_SIZE];
-        let n = bytes.div_ceil(PAGE_SIZE);
-        for (i, p) in pages[..n].iter_mut().enumerate() {
-            *p = self.bounce.bus() + (i * PAGE_SIZE) as u64;
-        }
-        nvme::build_prps(&pages[..n], 0, &self.prp_list)
-    }
-
-    /// Reads whole LBAs from `lba` of the namespace, in bounce-buffer chunks.
-    fn read_lbas(&mut self, part: Partition, mut lba: u64, buf: &mut [u8]) -> Result<(), HalError> {
+    /// Reads whole LBAs of the namespace while nothing else is in flight.
+    fn probe_lbas(&mut self, mut lba: u64, buf: &mut [u8]) -> Result<(), HalError> {
         let lba_size = 1usize << self.lba_shift;
         if buf.len() % lba_size != 0 || lba.checked_add((buf.len() / lba_size) as u64).is_none_or(|end| end > self.lba_count) {
             return Err(HalError::InvalidArg);
         }
-        if self.state != State::Online { return Err(HalError::Io); }
-        for chunk in buf.chunks_mut(self.xfer_bytes) {
+        for chunk in buf.chunks_mut(PROBE_BYTES.min(self.xfer_bytes)) {
             let nlb = (chunk.len() >> self.lba_shift) as u32;
-            let (prp1, prp2) = self.bounce_prps(chunk.len())?;
-            self.exec_for(part, true, nvme::sqe_read(NSID, lba, nlb, prp1, prp2), chunk.len() as u32, false)?;
-            self.bounce.read(0, chunk);
+            let first = self.probe.bus();
+            let second = if chunk.len() > PAGE_SIZE { first + PAGE_SIZE as u64 } else { 0 };
+            self.exec(true, nvme::sqe_read(NSID, lba, nlb, first, second), chunk.len() as u32, false, None)?;
+            self.probe.read(0, chunk);
             lba += u64::from(nlb);
         }
         Ok(())
-    }
-
-    /// The namespace LBA of 4 KiB block `block` of what this device exposes, checked for `n` blocks.
-    fn block_lba(&self, block: u64, n: u64) -> Result<u64, HalError> {
-        if block.checked_add(n).is_none_or(|end| end > self.block_count()) {
-            return Err(HalError::InvalidArg);
-        }
-        Ok(match &self.access {
-            Access::Store(w) => w.lba_of_block(block),
-            Access::ReadOnly(_) => block * (STORE_BLOCK_SIZE >> self.lba_shift) as u64,
-        })
     }
 
     /// Deletes the I/O queue pair (best-effort), shuts the controller down cleanly, and puts the
     /// coprocessor to sleep.
     pub fn shutdown(&mut self) -> Result<(), HalError> {
         if self.state == State::Stopped { return Ok(()); }
-        if self.state == State::Online && self.config.gen == AnsGen::Ans3 {
+        if self.state == State::Online && self.io.busy == 0 && self.config.gen == AnsGen::Ans3 {
             let del_sq = Sqe { cdw0: 0x00, cdw10: [u32::from(self.io.qid), 0, 0, 0, 0, 0], ..Sqe::default() };
-            let _ = self.exec(false, del_sq, 0, false);
+            let _ = self.exec(false, del_sq, 0, false, None);
             let del_cq = Sqe { cdw0: 0x04, cdw10: [u32::from(self.io.qid), 0, 0, 0, 0, 0], ..Sqe::default() };
-            let _ = self.exec(false, del_cq, 0, false);
+            let _ = self.exec(false, del_cq, 0, false, None);
         }
         if !matches!(self.state, State::Prepared | State::Booting) {
             self.state = State::Stopping;
@@ -752,12 +922,22 @@ impl<M: MmioBus, A: DmaAlloc, C: Clock, P: Coprocessor> AnsNvme<M, A, C, P> {
             core::mem::forget(self);
             return Err(e);
         }
-        let Self { mut dma, admin, io, bounce, prp_list, .. } = self;
-        for buf in [admin.sq, admin.cq, admin.tcb, io.sq, io.cq, io.tcb, bounce, prp_list] {
+        let Self { mut dma, admin, io, shared, probe, .. } = self;
+        let (admin_cq, io_cq) = (Arc::into_inner(admin.cq), io.cq);
+        // Someone who still holds the pages keeps them from being reused.
+        if let Some(shared) = Arc::into_inner(shared) {
+            shared.free(&mut dma);
+        }
+        let queues = [admin_cq, Arc::into_inner(io_cq)].into_iter().flatten().map(|cq| cq.mem);
+        for buf in queues.chain([admin.sq, admin.tcb, io.sq, io.tcb, probe]) {
             dma.free(buf);
         }
         Ok(dma)
     }
+}
+
+fn in_blocks(io: Io, blocks: u64) -> bool {
+    io.block.checked_add((io.bytes / STORE_BLOCK_SIZE) as u64).is_some_and(|end| end <= blocks)
 }
 
 /// The GPT examiner's view of the namespace: reads only.
@@ -765,98 +945,91 @@ struct RawReader<'a, M: MmioBus, A: DmaAlloc, C: Clock, P: Coprocessor>(&'a mut 
 
 impl<M: MmioBus, A: DmaAlloc, C: Clock, P: Coprocessor> LbaRead for RawReader<'_, M, A, C, P> {
     fn read(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), HalError> {
-        self.0.read_lbas(Partition::Probe, lba, buf)
+        self.0.probe_lbas(lba, buf)
     }
 }
 
-impl<M: MmioBus, A: DmaAlloc, C: Clock, P: Coprocessor> BlockDevice for AnsNvme<M, A, C, P> {
-    /// The store partition's blocks, or the whole namespace's on a read-only disk.
-    fn block_count(&self) -> u64 {
-        match &self.access {
-            Access::Store(w) => w.blocks_4k(),
-            Access::ReadOnly(_) => self.lba_count / (STORE_BLOCK_SIZE >> self.lba_shift) as u64,
-        }
-    }
-
-    fn read_blocks(&mut self, start_block: u64, buf: &mut [u8]) -> Result<(), HalError> {
-        if buf.len() % STORE_BLOCK_SIZE != 0 {
-            return Err(HalError::InvalidArg);
-        }
-        let lba = self.block_lba(start_block, (buf.len() / STORE_BLOCK_SIZE) as u64)?;
-        self.ensure_online()?;
-        self.read_lbas(Partition::Store, lba, buf)
-    }
-
-    /// Writes inside the verified store partition only; refused (`Unsupported`) on any disk
-    /// that has none or when [`WritePolicy::ReadOnly`] is active.
-    fn write_blocks(&mut self, start_block: u64, buf: &[u8]) -> Result<(), HalError> {
-        if !self.is_writable() {
-            return Err(HalError::Unsupported);
-        }
-        self.write_partition(Partition::Store, start_block, buf)
-    }
-
-    fn flush(&mut self) -> Result<(), HalError> {
-        if !self.is_writable() {
-            return Ok(());
-        }
-        self.flush_partition(Partition::Store)
-    }
+/// The controller for one caller that has it to itself.
+pub struct Exclusive<'a, M: MmioBus, A: DmaAlloc, C: Clock, P: Coprocessor> {
+    ans: &'a mut AnsNvme<M, A, C, P>,
+    /// Tags answered and not waited for yet, and those of them that succeeded.
+    answered: u64,
+    succeeded: u64,
 }
 
-/// A borrowed device keeps the caller inside the controller's existing lock.
-struct Home<'a, M: MmioBus, A: DmaAlloc, C: Clock, P: Coprocessor>(&'a mut AnsNvme<M, A, C, P>);
+impl<M: MmioBus, A: DmaAlloc, C: Clock, P: Coprocessor> IoPort for Exclusive<'_, M, A, C, P> {
+    type Buf = A::Buf;
 
-impl<M: MmioBus, A: DmaAlloc, C: Clock, P: Coprocessor> BlockDevice for Home<'_, M, A, C, P> {
-    fn block_count(&self) -> u64 {
-        self.0.home.as_ref().map_or(0, WriteWindow::blocks_4k)
+    fn shared(&self) -> &Shared<A::Buf> {
+        &self.ans.shared
     }
-
-    fn read_blocks(&mut self, block: u64, buf: &mut [u8]) -> Result<(), HalError> {
-        let w = self.0.home.as_ref().ok_or(HalError::NotFound)?;
-        let lba = w.block_range(block, buf.len())?;
-        self.0.ensure_online()?;
-        self.0.read_lbas(Partition::Home, lba, buf)
+    /// Nothing is in flight between two transfers of the only caller.
+    fn claim(&mut self, want: usize) -> u64 {
+        u64::MAX >> (64 - want.clamp(1, SLOTS))
     }
-
-    fn write_blocks(&mut self, block: u64, buf: &[u8]) -> Result<(), HalError> {
-        self.0.write_partition(Partition::Home, block, buf)
+    fn release(&mut self, _tags: u64) {}
+    fn open(&mut self, io: Io) -> Result<usize, HalError> {
+        self.ans.open(io)
     }
-
-    fn flush(&mut self) -> Result<(), HalError> {
-        self.0.flush_partition(Partition::Home)
+    fn submit(&mut self, tag: usize, io: Io) -> Result<(), HalError> {
+        self.ans.submit(tag, io)
+    }
+    fn wait(&mut self, tag: usize) -> bool {
+        let Self { ans, answered, succeeded } = self;
+        let mut note = |tag: usize, ok: bool| {
+            *answered |= 1 << tag;
+            *succeeded = *succeeded & !(1 << tag) | u64::from(ok) << tag;
+        };
+        ans.reap(&mut note);
+        while ans.in_flight() & 1 << tag != 0 {
+            let cq = &ans.io.cq;
+            if poll_coproc(&ans.clock, ans.timeout_ns, &mut ans.coproc, || cq.pending()).is_err() {
+                ans.lose(&mut note);
+            } else {
+                ans.reap(&mut note);
+            }
+        }
+        let ok = *answered & *succeeded & 1 << tag != 0;
+        *answered &= !(1 << tag);
+        ok
     }
 }
 
 impl<M: MmioBus, A: DmaAlloc, C: Clock, P: Coprocessor> AnsNvme<M, A, C, P> {
-    pub fn with_home<T>(&mut self, f: impl FnOnce(&mut dyn BlockDevice) -> Result<T, HalError>) -> Result<T, HalError> {
-        if !self.is_writable() || self.home.as_ref().is_none_or(|w| w.first_lba() < MIN_STORE_FIRST_LBA) {
-            return Err(HalError::NotFound);
+    /// 4 KiB blocks of a partition: of the whole namespace for the store of a foreign disk.
+    pub fn blocks_of(&self, part: Partition) -> u64 {
+        match (part, self.window(part)) {
+            (_, Some(w)) => w.blocks_4k(),
+            (Partition::Store, None) => self.lba_count / (STORE_BLOCK_SIZE >> self.lba_shift) as u64,
+            (Partition::Home, None) => 0,
+            (Partition::Installer, None) => self.installer_extent().map_or(0, |(_, blocks)| blocks),
         }
-        f(&mut Home(self))
     }
 
-    fn write_partition(&mut self, part: Partition, block: u64, buf: &[u8]) -> Result<(), HalError> {
-        let mut lba = self.window(part).ok_or(HalError::NotFound)?.block_range(block, buf.len())?;
-        self.ensure_online()?;
-        for chunk in buf.chunks(self.xfer_bytes) {
-            let nlb = (chunk.len() >> self.lba_shift) as u32;
-            self.bounce.write(0, chunk);
-            let (prp1, prp2) = self.bounce_prps(chunk.len())?;
-            let Some(w) = self.window(part) else { return Err(HalError::Unsupported) };
-            // `sqe_write` checks the range against the window once more: no Write outside it exists.
-            let sqe = nvme::sqe_write(w, lba, nlb, prp1, prp2).ok_or(HalError::InvalidArg)?;
-            self.exec_for(part, true, sqe, chunk.len() as u32, true)?;
-            lba += u64::from(nlb);
-        }
-        Ok(())
+    /// A Home partition the driver would write to.
+    pub fn has_home(&self) -> bool {
+        self.is_writable() && self.home.as_ref().is_some_and(|w| w.first_lba() >= MIN_STORE_FIRST_LBA)
     }
 
-    fn flush_partition(&mut self, part: Partition) -> Result<(), HalError> {
-        self.ensure_online()?;
-        let w = self.window(part).ok_or(HalError::NotFound)?;
-        let sqe = nvme::sqe_flush(w).ok_or(HalError::Unsupported)?;
-        self.exec_for(part, true, sqe, 0, false).map(|_| ())
+    pub fn volume(&mut self, part: Partition) -> Volume<Exclusive<'_, M, A, C, P>> {
+        let (blocks, writable) = (self.blocks_of(part), self.is_writable() && self.window(part).is_some());
+        Volume { port: Exclusive { ans: self, answered: 0, succeeded: 0 }, part, blocks, writable }
+    }
+}
+
+/// The store partition, for the controller's only user.
+impl<M: MmioBus, A: DmaAlloc, C: Clock, P: Coprocessor> BlockDevice for AnsNvme<M, A, C, P> {
+    fn block_count(&self) -> u64 {
+        self.blocks_of(Partition::Store)
+    }
+    fn read_blocks(&mut self, start_block: u64, buf: &mut [u8]) -> Result<(), HalError> {
+        self.volume(Partition::Store).read_blocks(start_block, buf)
+    }
+    fn write_blocks(&mut self, start_block: u64, buf: &[u8]) -> Result<(), HalError> {
+        self.volume(Partition::Store).write_blocks(start_block, buf)
+    }
+    fn flush(&mut self) -> Result<(), HalError> {
+        self.volume(Partition::Store).flush()
     }
 }
 

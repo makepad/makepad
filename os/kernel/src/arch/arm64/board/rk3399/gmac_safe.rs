@@ -416,6 +416,10 @@ impl Gmac {
                 return;
             }
             self.mode = mode;
+            super::raw_net::set_link_mbps(match mode {
+                Some((fast, _)) => if fast { 100 } else { 10 },
+                None => 0,
+            });
             if let Some((fast, full)) = mode {
                 self.link_up_us = self.io.now_us();
                 self.rx_count = 0;

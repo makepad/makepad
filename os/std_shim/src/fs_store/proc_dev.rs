@@ -4,6 +4,16 @@ use super::*;
 
 /// Virtual read-only Linux-compatible boot identity synthesized from `pal().boot_epoch`.
 pub(super) const PROC_BOOT_ID_PATH: &[u8] = b"/proc/sys/kernel/random/boot_id";
+/// The machine's memory as Linux tells it, for whoever sizes a budget by it.
+pub(super) const PROC_MEMINFO_PATH: &[u8] = b"/proc/meminfo";
+
+pub(super) fn meminfo_bytes() -> Vec<u8> {
+    let total = pal().total_ram_bytes;
+    let free = (pal().free_frames)().saturating_mul(crate::heap::page_size() as u64).min(total);
+    let (total, free) = (total / 1024, free / 1024);
+    alloc::format!("MemTotal:       {total:8} kB\nMemFree:        {free:8} kB\nMemAvailable:   {free:8} kB\n").into_bytes()
+}
+
 /// Cached `(boot_epoch, uuid_with_newline)` so `/proc/sys/kernel/random/boot_id` is stable within
 /// a single boot and changes across kexecs and cold power-cycles.
 pub(super) static BOOT_ID_CACHE: Lock<Option<(u64, [u8; 37])>> = Lock::new(None);

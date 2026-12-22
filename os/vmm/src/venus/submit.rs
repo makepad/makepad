@@ -68,6 +68,7 @@ impl Submission {
         -> Result<()> {
         let n = r.count()?;
         ensure(values.is_empty() || values.len() == n)?;
+        let mut unique = HashSet::new();
         for i in 0..n {
             if v2 { r.header(1000314005)?; }
             let id = r.u64()?;
@@ -80,6 +81,9 @@ impl Submission {
             // Only stage the touched semaphores. No guest-visible changes until
             // this entire submission has passed validation and retired.
             let sem = self.changes.entry(id).or_insert(*vk.semaphores.get(&id).ok_or(Fatal)?);
+            // A binary wait consumes one signal. Waiting twice in a batch
+            // would park the ring forever after consuming a single signal.
+            if signal || matches!(sem, Semaphore::Binary(_)) { ensure(unique.insert(id))?; }
             match sem {
                 Semaphore::Binary(set) => {
                     if signal { ensure(!*set)?; } else { self.runnable &= *set; }
@@ -116,6 +120,7 @@ impl Submission {
             if v2 { r.header(1000314006)?; }
             let handle = vk.executable(r.u64()?, &mut self.remaining)?;
             if v2 { ensure(r.u32()? <= 1)?; }
+            self.commands.try_reserve(1).map_err(|_| Fatal)?;
             self.commands.push(handle);
         }
         self.dependencies(vk, r, v2, true, &signal)
@@ -338,6 +343,52 @@ impl Vulkan {
 mod tests {
     use super::*;
     use makepad_os_gpu_exec::soft::{MockIsaBackend, SoftContext};
+
+    #[test]
+    fn submit2_rejects_duplicate_binary_wait_and_publishes_only_after_retirement() {
+        let mut vk = Vulkan::soft().unwrap();
+        vk.insert(1, Kind::Queue, None).unwrap();
+        vk.semaphores.insert(2, Semaphore::Binary(true));
+        vk.semaphores.insert(3, Semaphore::Timeline(3));
+        let request = |waits: u32| {
+            let mut r = Writer::default();
+            r.u64(1);
+            r.u32(1);
+            r.u64(1);
+            r.chain(1000314004, &[]);
+            r.u32(0);
+            for (id, value, count) in [(2, 0, waits), (3, 5, 1)] {
+                r.u32(count);
+                r.u64(count.into());
+                for _ in 0..count {
+                    r.chain(1000314005, &[]);
+                    r.u64(id);
+                    r.u64(value);
+                    r.u64(0x10000);
+                    r.u32(0);
+                }
+                if id == 2 { r.zeros(12); } // no command buffers
+            }
+            r.u64(0);
+            r
+        };
+        let mut pending = Pending::None;
+        let mut w = Writer::default();
+        assert_eq!(vk.wait(206, &mut Reader::new(&request(2).0), &mut w, &mut pending), Err(Fatal));
+        assert!(vk.in_flight.is_none() && w.0.is_empty());
+        let submit = request(1);
+        assert!(!vk.wait(206, &mut Reader::new(&submit.0), &mut w, &mut pending).unwrap());
+        assert_eq!(vk.semaphores[&2], Semaphore::Binary(true));
+        assert_eq!(vk.semaphores[&3], Semaphore::Timeline(3));
+        vk.completion.recv_timeout(Duration::from_millis(800)).unwrap();
+        vk.retire().unwrap();
+        let mut r = Reader::new(&submit.0);
+        assert!(vk.wait(206, &mut r, &mut w, &mut pending).unwrap());
+        assert_eq!(r.remaining(), 0);
+        assert_eq!(w.0, 0u32.to_le_bytes());
+        assert_eq!(vk.semaphores[&2], Semaphore::Binary(false));
+        assert_eq!(vk.semaphores[&3], Semaphore::Timeline(5));
+    }
 
     #[test]
     fn lost_worker_marks_only_its_context() {

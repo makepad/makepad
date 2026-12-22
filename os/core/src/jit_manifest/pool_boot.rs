@@ -4,7 +4,7 @@
 //! the boot manifest the image carries name the same build as its seal. Any refusal sends the
 //! launch to the legacy or cold path; mismatched code never runs.
 
-use super::{domain_digest, pool_app_digest, seal_mismatch, JitBootManifest, PackIdentity, PoolApp, PoolSealInputs, PoolTarget, SealError,
+use super::{domain_digest, pool_app_digest, seal_mismatch, JitBootManifest, SourcePacks, PoolApp, PoolSealInputs, PoolTarget, SealError,
     SealField};
 use crate::pool_wire::index::Index;
 use crate::pool_wire::recipe::{AppRecipe, AppSeal};
@@ -34,9 +34,9 @@ pub const fn receiver_cpu_features(target: PoolTarget) -> u32 {
 /// Merkle SHA-256 of the unpacked resident ELF (see `crate::lz4_boot::elf_merkle_sha256`).
 /// The image producer and the resident both seal through this.
 pub fn receiver_seal_inputs<'a>(manifest: &JitBootManifest, app: PoolApp, target: PoolTarget,
-    (base, commercial): (PackIdentity, Option<PackIdentity>), cfgs: &'a [&'a str], std_digest: &'a str, binary: [u8; 32]) -> PoolSealInputs<'a> {
+    packs: SourcePacks, cfgs: &'a [&'a str], std_digest: &'a str, binary: [u8; 32]) -> PoolSealInputs<'a> {
     PoolSealInputs {
-        app: app.id(), target, profile: POOL_PROFILE, cpu_features: receiver_cpu_features(target), base, commercial, std_digest, cfgs, binary,
+        app: app.id(), target, profile: POOL_PROFILE, cpu_features: receiver_cpu_features(target), packs, std_digest, cfgs, binary,
         codegen_id: manifest.relax_codegen_id, front_id: manifest.relax_front_id, codegen_opts_hash: manifest.codegen_opts_hash,
         host_abi: manifest.provided_host_abi_sha256, overlay_diff_sha256: manifest.overlay_diff_sha256,
     }
@@ -47,17 +47,19 @@ impl PoolSealInputs<'_> {
     /// application. The resident checks the compiler and PAL at launch.
     pub fn check_pristine_index(&self, index: &Index<'_>) -> Result<(), WireError> {
         use crate::pool_wire::{index::{AppEntry, Section}, WireReader};
-        let apps = index.bytes(Section::Apps);
-        if apps.is_empty() { return Ok(()); } // A physical function batch.
-        let source = super::pristine_pool_source_seal(self).map_err(|_| WireError::Invalid { field: "source seal" })?;
-        let binary = domain_digest(b"MKPBIN02", &[&self.binary]);
-        let std = domain_digest(b"MKPSTD02", &[self.std_digest.as_bytes()]);
-        for row in apps.chunks_exact(AppEntry::LEN) {
+        for row in index.bytes(Section::Apps).chunks_exact(AppEntry::LEN) {
             let app = AppEntry::decode(&mut WireReader::new(row))?;
-            let seal = index.recipe(&app)?.seal;
-            if seal.source_seal != source.digest || seal.build_env_digest != binary || seal.std_digest != std {
-                return Err(WireError::Invalid { field: "pool has different JIT, std or source packs, or local edits" });
-            }
+            self.check_pristine_seal(&index.recipe(&app)?.seal)?;
+        }
+        Ok(())
+    }
+
+    /// The same three fields of one app seal.
+    pub fn check_pristine_seal(&self, seal: &AppSeal) -> Result<(), WireError> {
+        let source = super::pristine_pool_source_seal(self).map_err(|_| WireError::Invalid { field: "source seal" })?;
+        if seal.source_seal != source.digest || seal.build_env_digest != domain_digest(b"MKPBIN02", &[&self.binary])
+            || seal.std_digest != domain_digest(b"MKPSTD02", &[self.std_digest.as_bytes()]) {
+            return Err(WireError::Invalid { field: "pool has different JIT, std or source packs, or local edits" });
         }
         Ok(())
     }
@@ -215,7 +217,7 @@ mod tests {
     fn manifest_of(i: &PoolSealInputs<'_>) -> JitBootManifest {
         JitBootManifest {
             magic: JIT_MANIFEST_MAGIC, version: JIT_MANIFEST_VERSION, flags: 0, app_id_hash: 0, target_tag_hash: 0,
-            relax_codegen_id: i.codegen_id, relax_front_id: i.front_id, git_head_oid: i.base.head, git_root_tree_oid: i.base.root,
+            relax_codegen_id: i.codegen_id, relax_front_id: i.front_id, git_head_oid: i.packs.oids().0, git_root_tree_oid: i.packs.oids().1,
             overlay_diff_sha256: i.overlay_diff_sha256, provided_host_abi_sha256: i.host_abi, codegen_opts_hash: i.codegen_opts_hash,
             startup_slot_count: 0, last_cold_compile_ms: 0, last_warm_load_ms: 0, crc32: 0,
         }
@@ -284,7 +286,7 @@ mod tests {
     fn receiver_inputs_seal_what_the_manifest_names() {
         let i = inputs("wm", PoolTarget::Aarch64LinuxLse);
         let m = manifest_of(&i);
-        let r = receiver_seal_inputs(&m, PoolApp::Wm, PoolTarget::Aarch64LinuxLse, (i.base, i.commercial), i.cfgs, i.std_digest, i.binary);
+        let r = receiver_seal_inputs(&m, PoolApp::Wm, PoolTarget::Aarch64LinuxLse, i.packs, i.cfgs, i.std_digest, i.binary);
         let s = pool_app_seal(&r, &pristine_pool_source_seal(&r).unwrap()).unwrap();
         assert_eq!(s, seal(&i));
         assert_eq!(check_seal_against_manifest(&s, &m, "wm", PoolTarget::Aarch64LinuxLse), Ok(()));

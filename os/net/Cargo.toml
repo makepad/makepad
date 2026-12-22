@@ -13,3 +13,6 @@ path = "src/lib.rs"
 # Zero dependencies, by rule: the same sources are compiled on the device from the store,
 # where nothing but Relax's std is there. (No dev-dependencies either.)
 [dependencies]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(relax)'] }

@@ -1,8 +1,9 @@
 //! DMA memory for the Apple bring-up: frames of the heap's direct map (Normal, write-back
 //! cacheable), handed to the driver crates through `drv::DmaAlloc`.
 //!
-//! * [`AppleDma`]: one 16 KiB-aligned run of frames per buffer, for DART page tables and for
-//!   buffers behind a DART (`ApplePciDmaAlloc` gives them their IOVA).
+//! * [`AppleDma`]: one 16 KiB-aligned run of frames per buffer, exactly as many as it needs,
+//!   for DART page tables and for buffers behind a DART (`ApplePciDmaAlloc` gives them their
+//!   IOVA).
 //! * [`ArenaDma`]: buffers carved from one contiguous arena, for a device without a DART whose
 //!   DMA an allowlist bounds (ANS2 behind its SART); its bus addresses are physical.
 //!
@@ -20,6 +21,7 @@ use makepad_os_core::hal::HalError;
 
 /// The device's (or DART's) page: buffers start on it and are a whole number of them.
 pub const DMA_ALIGN: usize = 16384;
+const _: () = assert!(DMA_ALIGN % mm_heap::PAGE == 0);
 
 impl ResidentMedia {
     pub(super) fn drain(&self) {
@@ -40,8 +42,9 @@ pub struct AppleDmaBuf {
     va: u64,
     pa: u64,
     len: usize,
-    /// Standalone allocations outlive the wrapper once exposed, until DmaAlloc::free.
-    order: Option<usize>,
+    /// The frames of a standalone allocation, which outlives the wrapper once exposed, until
+    /// DmaAlloc::free.
+    frames: Option<usize>,
     exposed: AtomicBool,
     /// Video mappings share a pin with the setup transaction.
     pin: Option<Arc<VideoFrames>>,
@@ -49,9 +52,9 @@ pub struct AppleDmaBuf {
 
 impl Drop for AppleDmaBuf {
     fn drop(&mut self) {
-        if let Some(order) = self.order {
+        if let Some(frames) = self.frames {
             if !*self.exposed.get_mut() {
-                mm_heap::free_frames(self.pa, order);
+                mm_heap::free_exact(self.pa, frames);
             }
         }
     }
@@ -59,12 +62,12 @@ impl Drop for AppleDmaBuf {
 
 struct VideoFrames {
     pa: u64,
-    order: usize,
+    frames: usize,
 }
 
 impl Drop for VideoFrames {
     fn drop(&mut self) {
-        mm_heap::free_frames(self.pa, self.order);
+        mm_heap::free_exact(self.pa, self.frames);
     }
 }
 
@@ -87,8 +90,8 @@ impl VideoDma {
     pub(super) fn alloc(&mut self, bytes: usize) -> Result<AppleDmaBuf, HalError> {
         self.0.try_reserve(1).map_err(|_| HalError::OutOfMemory)?;
         let mut buf = AppleDma.alloc(bytes, false)?;
-        let order = buf.order.take().ok_or(HalError::Io)?;
-        let pin = Arc::new(VideoFrames { pa: buf.pa, order });
+        let frames = buf.frames.take().ok_or(HalError::Io)?;
+        let pin = Arc::new(VideoFrames { pa: buf.pa, frames });
         self.0.push(pin.clone());
         buf.pin = Some(pin);
         Ok(buf)
@@ -166,18 +169,18 @@ pub struct AppleDma;
 impl DmaAlloc for AppleDma {
     type Buf = AppleDmaBuf;
     fn alloc(&mut self, bytes: usize, below_4g: bool) -> Result<AppleDmaBuf, HalError> {
-        let order = mm_heap::order_for(bytes.max(1), DMA_ALIGN);
-        let len = mm_heap::PAGE << order;
-        let pa = mm_heap::alloc_frames(order).ok_or(HalError::OutOfMemory)?;
+        let len = bytes.max(1).checked_next_multiple_of(DMA_ALIGN).ok_or(HalError::OutOfMemory)?;
+        let frames = len / mm_heap::PAGE;
+        let pa = mm_heap::alloc_exact(frames).ok_or(HalError::OutOfMemory)?;
         if below_4g && pa + len as u64 > 1 << 32 {
-            mm_heap::free_frames(pa, order);
+            mm_heap::free_exact(pa, frames);
             return Err(HalError::OutOfMemory);
         }
         let va = phys_to_virt(pa);
         // SAFETY: fresh frames of the direct map that nobody else holds.
         unsafe { core::ptr::write_bytes(va as *mut u8, 0, len) };
         dma_sync(va, len);
-        Ok(AppleDmaBuf { va, pa, len, order: Some(order), exposed: AtomicBool::new(false), pin: None })
+        Ok(AppleDmaBuf { va, pa, len, frames: Some(frames), exposed: AtomicBool::new(false), pin: None })
     }
     fn free(&mut self, mut buf: AppleDmaBuf) {
         *buf.exposed.get_mut() = false;
@@ -233,7 +236,7 @@ impl DmaAlloc for ArenaDma {
         }
         let pa = self.carve(bytes)?;
         let len = bytes.max(1).next_multiple_of(DMA_ALIGN);
-        Ok(AppleDmaBuf { va: phys_to_virt(pa), pa, len, order: None, exposed: AtomicBool::new(false), pin: None })
+        Ok(AppleDmaBuf { va: phys_to_virt(pa), pa, len, frames: None, exposed: AtomicBool::new(false), pin: None })
     }
     fn free(&mut self, _buf: AppleDmaBuf) {}
 }

@@ -123,12 +123,17 @@ impl Framebuffer {
         Ok(Self { attachments, color, depth, area: [0, 0, width, height] })
     }
 
-    pub(super) fn begin(&self, r: &mut Reader<'_>, pass: &Pass, v2: bool) -> Result<RecordCmd> {
-        ensure(pass.attachments == self.attachments && four_words(r)? == self.area)?;
+    pub(super) fn begin(&self, r: &mut Reader<'_>, pass: &Pass, v2: bool) -> Result<(RecordCmd, [u32; 4])> {
+        ensure(pass.attachments == self.attachments)?;
+        let area @ [x, y, w, h] = four_words(r)?;
+        ensure(w > 0 && h > 0 && w <= self.area[2].saturating_sub(x) && h <= self.area[3].saturating_sub(y))?;
         let clear = pass.clears(r)?;
+        // A load pass can restrict every draw to the render area. VkExec's
+        // attachment clears cover the whole image, including outside scissors.
+        ensure(area == self.area || (clear.color.is_none() && clear.depth.is_none()))?;
         if v2 { r.ptr()?; r.header(1000109005)?; }
         ensure(r.u32()? == 0)?; // inline
-        Ok(RecordCmd::BeginRenderPass { color: self.color, depth: self.depth, clear })
+        Ok((RecordCmd::BeginRenderPass { color: self.color, depth: self.depth, clear }, area))
     }
 }
 
@@ -170,6 +175,13 @@ fn state(r: &mut Reader<'_>, ty: u32) -> Result<bool> {
     Ok(present)
 }
 
+pub(super) fn vertex_components(format: u32) -> Option<u32> {
+    match format {
+        100 => Some(1), 103 => Some(2), 106 => Some(3), 109 => Some(4), // R32 through R32G32B32A32 SFLOAT
+        _ => None,
+    }
+}
+
 fn vertex_input(r: &mut Reader<'_>, streams: &mut [Option<(usize, u32)>; 2]) -> Result<DrawVertexLayout> {
     let mut layout = DrawVertexLayout::default();
     if !state(r, 19)? { return Ok(layout) }
@@ -190,10 +202,7 @@ fn vertex_input(r: &mut Reader<'_>, streams: &mut [Option<(usize, u32)>; 2]) -> 
     for _ in 0..r.count()? {
         let [location, binding, format, offset] = four_words(r)?;
         ensure(location < 16 && locations.insert(location))?;
-        let words: u32 = match format {
-            100 => 1, 103 => 2, 106 => 3, 109 => 4, // R32 through R32G32B32A32 SFLOAT
-            _ => return Err(Fatal),
-        };
+        let words = vertex_components(format).ok_or(Fatal)?;
         let (step, stride) = streams.iter().enumerate().find_map(|(step, stream)| {
             stream.filter(|&(i, _)| i == binding as usize).map(|(_, stride)| (step, stride))
         }).ok_or(Fatal)?;
@@ -297,6 +306,40 @@ pub(super) fn pipeline(vk: &Vulkan, r: &mut Reader<'_>, passes: &HashMap<u64, Pa
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn partial_render_areas_must_fit_and_cannot_clear_outside_the_rect() {
+        let attachments = Attachments { formats: [44, 0], color: 0, depth: None };
+        let fb = Framebuffer { attachments, color: Handle(10), depth: None, area: [0, 0, 32, 16] };
+        let begin = |area: [u32; 4], clear, v2| -> Result<_> {
+            let pass = Pass { attachments, clear: [clear, false] };
+            let mut w = Writer::default();
+            w.words(&area);
+            w.u32(1);
+            w.u64(1);
+            w.words(&[0, 2]);
+            w.array(&[0; 4]);
+            if v2 { w.u64(1); w.chain(1000109005, &[]); }
+            w.u32(0);
+            let mut r = Reader::new(&w.0);
+            let result = fb.begin(&mut r, &pass, v2)?;
+            ensure(r.remaining() == 0)?;
+            Ok(result)
+        };
+        for v2 in [false, true] {
+            let area = [8, 2, 24, 8];
+            let (cmd, clipped) = begin(area, false, v2).unwrap();
+            assert_eq!(clipped, area);
+            assert!(matches!(cmd, RecordCmd::BeginRenderPass {
+                color: Handle(10), depth: None, clear: Clear { color: None, depth: None },
+            }));
+            assert!(begin(area, true, v2).is_err());
+            assert!(begin(fb.area, true, v2).is_ok());
+            for bad in [[8, 2, 25, 8], [0, 12, 8, 5], [0, 0, 0, 1], [u32::MAX, 0, 1, 1]] {
+                assert!(begin(bad, false, v2).is_err());
+            }
+        }
+    }
 
     #[test]
     fn graphics_stages_and_fixed_state_decode_in_wire_order() {

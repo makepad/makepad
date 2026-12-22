@@ -47,6 +47,41 @@ fn exchange(from: &mut TlsConn, to: &mut TlsConn, data: &[u8]) -> Vec<u8> {
 }
 
 #[test]
+fn configured_aes_backends_run_during_handshake_and_after_key_update() {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    static SEALED: AtomicUsize = AtomicUsize::new(0);
+    static OPENED: AtomicUsize = AtomicUsize::new(0);
+    fn counting<const K: usize>() -> crypto::AesGcmBackend<K> {
+        crypto::AesGcmBackend {
+            seal: |_, _, _, _, _| { SEALED.fetch_add(1, Relaxed); false },
+            open: |_, _, _, _, _| { OPENED.fetch_add(1, Relaxed); None },
+        }
+    }
+
+    let cfg = server_config();
+    for suite in [TlsCipherSuite::Aes128GcmSha256, TlsCipherSuite::Aes256GcmSha384] {
+        let mut cc = TlsClientConfig::pinned(None, crypto::sha256(&cfg.cert_der));
+        cc.aes128_gcm = Some(counting());
+        cc.aes256_gcm = Some(counting());
+        let mut client = TlsConn::new_client(cc, [1; 32], [2; 32], [3; 32]).unwrap();
+        let mut server = TlsConn::new_server(cfg.clone(), [4; 32], [5; 32], [6; 32]).unwrap();
+        server.prefer_suite = Some(suite);
+        pump(&mut client, &mut server).unwrap();
+        assert_eq!(client.cipher_suite(), Some(suite));
+        assert!(SEALED.swap(0, Relaxed) > 0);
+        assert!(OPENED.swap(0, Relaxed) > 0);
+        client.request_key_update().unwrap();
+        pump(&mut client, &mut server).unwrap();
+        SEALED.store(0, Relaxed);
+        OPENED.store(0, Relaxed);
+        assert_eq!(exchange(&mut client, &mut server, b"abc"), b"abc");
+        assert_eq!(exchange(&mut server, &mut client, b"xyz"), b"xyz");
+        assert_eq!(SEALED.swap(0, Relaxed), 1);
+        assert_eq!(OPENED.swap(0, Relaxed), 1);
+    }
+}
+
+#[test]
 fn server_sends_intermediates_after_the_leaf() {
     let cfg = server_config();
     let (mut client, mut server) = pair(&cfg, 0);

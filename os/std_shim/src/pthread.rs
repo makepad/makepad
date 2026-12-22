@@ -254,6 +254,12 @@ pub mod set_domain_fs_cap {
     pub use crate::fs_store::{base_git, DomainEnv, GitTreeMount, SourceOverlay};
     use alloc::sync::Arc;
 
+    /// Whether the calling thread runs bound to a domain's environment (a lease's), as the
+    /// threads it starts do.
+    pub fn bound() -> bool {
+        super::domain_env().is_some()
+    }
+
     /// Installs on the calling thread only. Children inherit a strong reference.
     pub fn set_domain_env(env: Option<Arc<DomainEnv>>) -> Option<Arc<DomainEnv>> {
         // SAFETY: only the current thread accesses this cell. A signal sees

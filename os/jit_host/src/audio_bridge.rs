@@ -4,6 +4,11 @@
 //! MakepadOS architectures (x86_64 with PCI HDA + USB Audio; ARM64 Apple Silicon and RK3399 with
 //! USB Audio). The control worker owns HDA codecs, USB stream lifecycles, and hot-plug polling;
 //! each active HDA controller or USB Audio stream owns its realtime pump thread.
+//!
+//! A silent output is always listed after the hardware ones, so it is the default output exactly
+//! while no healthy hardware output exists. Its stream runs the selected output callbacks at 1x on
+//! the monotonic clock and discards what they render: app clocks that follow their audio output
+//! (media playback, `AudioContext.currentTime`) advance without a speaker.
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use makepad_hal::audio_host::{self, MakepadOsAudioHost};
@@ -23,8 +28,15 @@ const _: () = assert!(audio_dir::OUTPUT == device_kind::OUTPUT);
 
 /// High-16-bit prefix for USB Audio HAL device IDs; PCI HDA IDs occupy only bits 0..48.
 pub const USB_AUDIO_ID_TAG: u64 = 0x5553_0000_0000_0000;
-/// Fixed per-callback block size for USB Audio streams (~5.33 ms at 48 kHz).
+/// Fixed per-callback block size for USB Audio and silent output streams (~5.33 ms at 48 kHz).
 pub const USB_PERIOD_FRAMES: usize = 256;
+/// HAL device ID of the silent output, outside the USB Audio and PCI HDA ID spaces.
+pub const SILENT_OUTPUT_ID: u64 = 0x4E55_4C4C_0000_0000;
+const SILENT_OUTPUT_NAME: &str = "Silent output";
+const SILENT_RATE: u32 = 48_000;
+const SILENT_CHANNELS: u8 = 2;
+/// How many blocks late a clock-paced block may start before its schedule restarts from now.
+const CLOCK_MAX_LAG_BLOCKS: u64 = 8;
 
 const CONTROL_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const USB_IO_TIMEOUT_NS: i64 = 20_000_000;
@@ -204,31 +216,31 @@ impl UsbAudioBackend for PalUsbAudioBackend {
     }
 }
 
-// --- Lock-free / off-RT callback handoff for active USB Audio stream threads --------------------
+// --- Lock-free / off-RT callback handoff for active stream threads -----------------------------
 
 #[derive(Default)]
-struct UsbCallbackSwap {
+struct CallbackSwap {
     pending: AtomicBool,
     slot: Mutex<Option<(Callbacks, bool)>>,
     returned: Condvar,
 }
 
-struct UsbStreamShared {
+struct StreamShared {
     stop: AtomicBool,
     exited: AtomicBool,
     disconnected: AtomicBool,
     failed: AtomicBool,
-    swap: UsbCallbackSwap,
+    swap: CallbackSwap,
 }
 
-impl UsbStreamShared {
+impl StreamShared {
     fn new() -> Self {
         Self {
             stop: AtomicBool::new(false),
             exited: AtomicBool::new(false),
             disconnected: AtomicBool::new(false),
             failed: AtomicBool::new(false),
-            swap: UsbCallbackSwap::default(),
+            swap: CallbackSwap::default(),
         }
     }
 
@@ -253,27 +265,81 @@ impl UsbStreamShared {
     }
 }
 
-struct UsbStreamWorker {
-    handle: u32,
-    shared: Arc<UsbStreamShared>,
+/// What paces a stream's blocks.
+#[derive(Clone, Copy)]
+enum Pacing {
+    /// The open USB Audio stream with this handle: its I/O waits for the device.
+    Usb(u32),
+    /// The monotonic clock, for the silent output: one block each `frames / sample_rate` seconds.
+    Clock,
+}
+
+impl Pacing {
+    fn close(self, backend: &dyn UsbAudioBackend) {
+        if let Pacing::Usb(handle) = self {
+            let _ = backend.close(handle);
+        }
+    }
+}
+
+/// The block schedule of a clock-paced stream: the block starting at frame `n` is due
+/// `n / rate` seconds after the epoch, so the rate is exact over any run length.
+struct BlockClock {
+    epoch_ns: u64,
+    epoch_frames: u64,
+    rate: u64,
+    max_lag_ns: u64,
+}
+
+impl BlockClock {
+    fn new(now_ns: u64, sample_rate: u32, frames: usize) -> Self {
+        let rate = u64::from(sample_rate.max(1));
+        let max_lag_ns = CLOCK_MAX_LAG_BLOCKS * frames as u64 * 1_000_000_000 / rate;
+        Self { epoch_ns: now_ns, epoch_frames: 0, rate, max_lag_ns }
+    }
+
+    /// When the block starting at frame `frames` is due on the monotonic clock. A block that is
+    /// already more than [`CLOCK_MAX_LAG_BLOCKS`] late at `now_ns` (a stalled thread) restarts the
+    /// schedule at `now_ns`: the stall is skipped, as a device underrun skips it, not rendered in
+    /// a burst. Smaller lateness is caught up by rendering the late blocks at once.
+    #[cfg_attr(relax, makepad::no_alloc)]
+    fn due(&mut self, frames: u64, now_ns: u64) -> u64 {
+        let elapsed = u128::from(frames.wrapping_sub(self.epoch_frames)) * 1_000_000_000 / u128::from(self.rate);
+        let due = self.epoch_ns.saturating_add(u64::try_from(elapsed).unwrap_or(u64::MAX));
+        if now_ns.saturating_sub(due) > self.max_lag_ns {
+            self.epoch_ns = now_ns;
+            self.epoch_frames = frames;
+            return now_ns;
+        }
+        due
+    }
+}
+
+struct StreamWorker {
+    pacing: Pacing,
+    shared: Arc<StreamShared>,
     thread: JoinHandle<Callbacks>,
 }
 
-impl UsbStreamWorker {
+impl StreamWorker {
     fn start(
         backend: Arc<dyn UsbAudioBackend>,
         host: Arc<Host>,
         device: u64,
         dir: u32,
-        handle: u32,
+        pacing: Pacing,
         sample_rate: u32,
         channels: usize,
         callbacks: Callbacks,
         io_timeout_ns: i64,
     ) -> std::io::Result<Self> {
-        let shared = Arc::new(UsbStreamShared::new());
+        let shared = Arc::new(StreamShared::new());
         let rt_shared = shared.clone();
-        let name = if dir == audio_dir::OUTPUT { "usb-audio-out" } else { "usb-audio-in" };
+        let name = match pacing {
+            Pacing::Clock => "silent-audio-out",
+            Pacing::Usb(_) if dir == audio_dir::OUTPUT => "usb-audio-out",
+            Pacing::Usb(_) => "usb-audio-in",
+        };
         let thread = thread::Builder::new().name(name.into()).spawn(move || {
             let mut callbacks = callbacks;
             // Pre-allocate all realtime working buffers once before entering the audio loop.
@@ -287,10 +353,23 @@ impl UsbStreamWorker {
             let rate_f64 = f64::from(sample_rate);
 
             if dir == audio_dir::OUTPUT {
+                let mut clock = BlockClock::new(backend.monotonic_ns(), sample_rate, frames);
                 'playback: while !rt_shared.stop.load(Ordering::Acquire) {
                     rt_shared.poll_swap(&mut callbacks);
                     let sample_time = frames_processed as f64;
-                    let host_time = backend.monotonic_ns();
+                    let host_time = match pacing {
+                        Pacing::Usb(_) => backend.monotonic_ns(),
+                        // Parked until the block is due; a stop or a callback swap unparks it.
+                        Pacing::Clock => {
+                            let now = backend.monotonic_ns();
+                            let due = clock.due(frames_processed, now);
+                            if now < due {
+                                thread::park_timeout(Duration::from_nanos(due - now));
+                                continue;
+                            }
+                            due
+                        }
+                    };
                     mix.fill(0.0);
                     for slot in &callbacks {
                         scratch.fill(0.0);
@@ -311,8 +390,10 @@ impl UsbStreamWorker {
                             *dst += src;
                         }
                     }
-                    interleave_clamped(&mix, &mut interleaved, frames, channels);
                     frames_processed = frames_processed.wrapping_add(frames as u64);
+                    // The silent output's block ends here: nothing plays it.
+                    let Pacing::Usb(handle) = pacing else { continue };
+                    interleave_clamped(&mix, &mut interleaved, frames, channels);
 
                     let mut offset = 0usize;
                     while offset < frames && !rt_shared.stop.load(Ordering::Acquire) {
@@ -336,7 +417,7 @@ impl UsbStreamWorker {
                         }
                     }
                 }
-            } else {
+            } else if let Pacing::Usb(handle) = pacing {
                 let mut filled = 0usize;
                 'capture: while !rt_shared.stop.load(Ordering::Acquire) {
                     rt_shared.poll_swap(&mut callbacks);
@@ -401,7 +482,7 @@ impl UsbStreamWorker {
             }
             callbacks
         })?;
-        Ok(Self { handle, shared, thread })
+        Ok(Self { pacing, shared, thread })
     }
 
     fn has_exited(&self) -> bool {
@@ -440,11 +521,11 @@ impl UsbStreamWorker {
         if let Ok(old_callbacks) = self.thread.join() {
             drop(old_callbacks);
         }
-        let _ = backend.close(self.handle);
+        self.pacing.close(backend);
     }
 }
 
-struct UsbRoute {
+struct DeviceRoute {
     id: u64,
     dev_id: u32,
     dir: u32,
@@ -452,19 +533,33 @@ struct UsbRoute {
     rates_mask: u32,
     name: String,
     callbacks: Callbacks,
-    stream: Option<UsbStreamWorker>,
+    stream: Option<StreamWorker>,
     failed: bool,
 }
 
 struct UsbAudioManager {
     backend: Arc<dyn UsbAudioBackend>,
-    routes: Vec<UsbRoute>,
+    routes: Vec<DeviceRoute>,
+    /// The silent output ([`SILENT_OUTPUT_ID`]), listed after every hardware device; no USB
+    /// device is behind it, so `dev_id` and `rates_mask` are unused and it never goes away.
+    silent: DeviceRoute,
     io_timeout_ns: i64,
 }
 
 impl UsbAudioManager {
     fn new(backend: Arc<dyn UsbAudioBackend>, io_timeout_ns: i64) -> Self {
-        Self { backend, routes: Vec::new(), io_timeout_ns }
+        let silent = DeviceRoute {
+            id: SILENT_OUTPUT_ID,
+            dev_id: 0,
+            dir: audio_dir::OUTPUT,
+            channels: SILENT_CHANNELS,
+            rates_mask: 0,
+            name: SILENT_OUTPUT_NAME.into(),
+            callbacks: Vec::new(),
+            stream: None,
+            failed: false,
+        };
+        Self { backend, routes: Vec::new(), silent, io_timeout_ns }
     }
 
     /// Synchronizes USB Audio endpoints against the kernel device list and reaps any exited
@@ -512,7 +607,7 @@ impl UsbAudioManager {
 
         // Reap streams that exited asynchronously (e.g. ENODEV race or I/O error).
         for route in &mut self.routes {
-            if route.stream.as_ref().is_some_and(UsbStreamWorker::has_exited) {
+            if route.stream.as_ref().is_some_and(StreamWorker::has_exited) {
                 let stream = route.stream.take().unwrap();
                 let failed = stream.shared.failed.load(Ordering::Acquire)
                     || stream.shared.disconnected.load(Ordering::Acquire);
@@ -535,7 +630,7 @@ impl UsbAudioManager {
                     changed = true;
                 }
             } else {
-                self.routes.push(UsbRoute {
+                self.routes.push(DeviceRoute {
                     id: usb_audio_device_id(dev_id, dir),
                     dev_id,
                     dir,
@@ -553,13 +648,16 @@ impl UsbAudioManager {
         changed
     }
 
-    fn open_stream(backend: &dyn UsbAudioBackend, route: &UsbRoute) -> Result<(u32, u32), i32> {
+    fn open_stream(backend: &dyn UsbAudioBackend, route: &DeviceRoute) -> Result<(Pacing, u32), i32> {
+        if route.id == SILENT_OUTPUT_ID {
+            return Ok((Pacing::Clock, SILENT_RATE));
+        }
         let pal_dir = pal_dir_for(route.dir);
         let channels = u16::from(route.channels);
         let mut last_err = EINVAL;
         for rate in candidate_rates(route.rates_mask) {
             match backend.open(route.dev_id, pal_dir, rate, channels) {
-                Ok(handle) => return Ok((handle, rate)),
+                Ok(handle) => return Ok((Pacing::Usb(handle), rate)),
                 Err(EINVAL) => last_err = EINVAL,
                 Err(err) => return Err(err),
             }
@@ -571,7 +669,7 @@ impl UsbAudioManager {
         let mut changed = false;
         // Close deselected streams before opening newly selected ones.
         for opening in [false, true] {
-            for route in &mut self.routes {
+            for route in self.routes.iter_mut().chain([&mut self.silent]) {
                 let next = wanted.get(&(route.dir, route.id)).map(Vec::as_slice).unwrap_or_default();
                 if opening == next.is_empty() {
                     continue;
@@ -600,13 +698,13 @@ impl UsbAudioManager {
                     continue;
                 }
                 match Self::open_stream(&*self.backend, route) {
-                    Ok((handle, rate)) => {
-                        match UsbStreamWorker::start(
+                    Ok((pacing, rate)) => {
+                        match StreamWorker::start(
                             self.backend.clone(),
                             host.clone(),
                             route.id,
                             route.dir,
-                            handle,
+                            pacing,
                             rate,
                             usize::from(route.channels),
                             next.to_vec(),
@@ -617,7 +715,7 @@ impl UsbAudioManager {
                                 route.callbacks = next.to_vec();
                             }
                             Err(err) => {
-                                let _ = self.backend.close(handle);
+                                pacing.close(&*self.backend);
                                 eprintln!("[usb-audio] spawn worker {:#x}: {err}", route.id);
                                 route.failed = true;
                                 changed = true;
@@ -639,7 +737,7 @@ impl UsbAudioManager {
 
     #[cfg(test)]
     fn shutdown(&mut self) {
-        for route in &mut self.routes {
+        for route in self.routes.iter_mut().chain([&mut self.silent]) {
             if let Some(stream) = route.stream.take() {
                 stream.stop_and_close(&*self.backend);
             }
@@ -702,7 +800,7 @@ impl Host {
             card.push_devices(&mut devices, &mut default);
         }
 
-        for route in &usb.routes {
+        for route in usb.routes.iter().chain([&usb.silent]) {
             let kind = route.dir;
             let is_default = !route.failed && std::mem::take(&mut default[kind as usize]);
             devices.push(AudioDeviceInfo {
@@ -1471,6 +1569,22 @@ mod tests {
         1u32 << USB_AUDIO_RATES.iter().position(|&r| r == hz).unwrap()
     }
 
+    /// The mock's monotonic clock: real time since `epoch`, never zero.
+    fn mock_clock_ns(epoch: Instant) -> u64 {
+        1_000_000 + epoch.elapsed().as_nanos() as u64
+    }
+
+    fn silent_output(is_default: bool) -> AudioDeviceInfo {
+        AudioDeviceInfo {
+            id: SILENT_OUTPUT_ID,
+            kind: device_kind::OUTPUT,
+            is_default,
+            has_failed: false,
+            channels: u32::from(SILENT_CHANNELS),
+            name: SILENT_OUTPUT_NAME.into(),
+        }
+    }
+
     struct MockStream {
         dev_id: u32,
         dir: u32,
@@ -1488,19 +1602,20 @@ mod tests {
         next_handle: u32,
         streams: BTreeMap<u32, MockStream>,
         closed_handles: Vec<u32>,
-        clock_ns: u64,
     }
 
     struct MockUsbBackend {
         state: Mutex<MockState>,
         io_cv: Condvar,
+        epoch: Instant,
     }
 
     impl MockUsbBackend {
         fn new() -> Arc<Self> {
             Arc::new(Self {
-                state: Mutex::new(MockState { next_handle: 1, clock_ns: 1_000_000, ..Default::default() }),
+                state: Mutex::new(MockState { next_handle: 1, ..Default::default() }),
                 io_cv: Condvar::new(),
+                epoch: Instant::now(),
             })
         }
 
@@ -1641,9 +1756,7 @@ mod tests {
         }
 
         fn monotonic_ns(&self) -> u64 {
-            let mut st = self.state.lock().unwrap();
-            st.clock_ns += 1_000_000;
-            st.clock_ns
+            mock_clock_ns(self.epoch)
         }
     }
 
@@ -1724,7 +1837,8 @@ mod tests {
     fn usb_audio_enumeration_hotplug_unplug_and_defaults() {
         let backend = MockUsbBackend::new();
         let harness = Harness::start(backend.clone());
-        assert!(harness.host.list_devices().is_empty());
+        wait_until("the silent output listed", || harness.host.list_devices() == [silent_output(true)]);
+        assert!(harness.host.take_devices_dirty(), "the first list sets dirty once");
         assert!(!harness.host.take_devices_dirty());
 
         // Hot-plug a duplex USB audio interface (2ch out, 1ch in) and a playback-only DAC.
@@ -1732,7 +1846,7 @@ mod tests {
             usb_info(1, USB_AUDIO_DIR_PLAYBACK | USB_AUDIO_DIR_CAPTURE, 2, 1, rate_bit(48_000), b"usb-audio 1209:0001"),
             usb_info(2, USB_AUDIO_DIR_PLAYBACK, 2, 0, rate_bit(44_100), b""),
         ]);
-        wait_until("hot-plugged USB devices published", || harness.host.list_devices().len() == 3);
+        wait_until("hot-plugged USB devices published", || harness.host.list_devices().len() == 4);
         assert!(harness.host.take_devices_dirty(), "hot-plug sets dirty once");
         assert!(!harness.host.take_devices_dirty(), "dirty clears after read");
 
@@ -1743,18 +1857,27 @@ mod tests {
         assert_eq!((list[1].kind, list[1].is_default, list[1].channels), (device_kind::OUTPUT, true, 2));
         assert_eq!(list[2].id, usb_audio_device_id(2, audio_dir::OUTPUT));
         assert_eq!((list[2].kind, list[2].is_default, list[2].name.as_str()), (device_kind::OUTPUT, false, "USB Audio 1209:0002"));
-        // All USB IDs sit in the USB_AUDIO_ID_TAG namespace, disjoint from 48-bit HDA IDs.
-        for dev in &list {
+        assert_eq!(list[3], silent_output(false), "the silent output stays listed, after the hardware");
+        // All USB IDs sit in the USB_AUDIO_ID_TAG namespace, disjoint from 48-bit HDA IDs; the
+        // silent output's ID is in neither.
+        for dev in &list[..3] {
             assert_eq!(dev.id & 0xFFFF_0000_0000_0000, USB_AUDIO_ID_TAG);
         }
+        assert!(SILENT_OUTPUT_ID & 0xFFFF_0000_0000_0000 != USB_AUDIO_ID_TAG && SILENT_OUTPUT_ID >> 48 != 0);
 
         // Unplug device 1 -> device 2 becomes default output, dirty fires again.
         backend.disconnect_device(1);
-        wait_until("unplugged USB device removed", || harness.host.list_devices().len() == 1);
+        wait_until("unplugged USB device removed", || harness.host.list_devices().len() == 2);
         assert!(harness.host.take_devices_dirty(), "unplug sets dirty");
         let after = harness.host.list_devices();
         assert_eq!(after[0].id, usb_audio_device_id(2, audio_dir::OUTPUT));
         assert!(after[0].is_default, "remaining output promoted to default");
+        assert_eq!(after[1], silent_output(false));
+
+        // The last hardware output gone: the silent output is the default.
+        backend.disconnect_device(2);
+        wait_until("last USB device removed", || harness.host.list_devices() == [silent_output(true)]);
+        assert!(harness.host.take_devices_dirty());
     }
 
     #[test]
@@ -1803,7 +1926,7 @@ mod tests {
             b"usb-audio 1209:0001",
         )]);
         let harness = Harness::start(backend.clone());
-        wait_until("duplex device ready", || harness.host.list_devices().len() == 2);
+        wait_until("duplex device ready", || harness.host.list_devices().len() == 3);
 
         let out_id = usb_audio_device_id(1, audio_dir::OUTPUT);
         let in_id = usb_audio_device_id(1, audio_dir::INPUT);
@@ -1872,7 +1995,7 @@ mod tests {
         let backend = MockUsbBackend::new();
         backend.set_devices(vec![usb_info(5, USB_AUDIO_DIR_PLAYBACK, 2, 0, rate_bit(48_000), b"usb-audio 1209:0005")]);
         let harness = Harness::start(backend.clone());
-        wait_until("device 5 listed", || harness.host.list_devices().len() == 1);
+        wait_until("device 5 listed", || harness.host.list_devices().len() == 2);
 
         let dev5 = usb_audio_device_id(5, audio_dir::OUTPUT);
         let ctx = Box::new(GateCtx {
@@ -1901,13 +2024,13 @@ mod tests {
 
         backend.disconnect_device(5);
         wait_until("unplugged stream closed and device removed", || {
-            backend.open_stream_count() == 0 && harness.host.list_devices().is_empty()
+            backend.open_stream_count() == 0 && harness.host.list_devices() == [silent_output(true)]
         });
         assert!(harness.host.take_devices_dirty());
 
         // Replug as device 6 -> streams cleanly again, then `session_closed` retires callback.
         backend.set_devices(vec![usb_info(6, USB_AUDIO_DIR_PLAYBACK, 2, 0, rate_bit(48_000), b"usb-audio 1209:0006")]);
-        wait_until("replugged device 6 listed", || harness.host.list_devices().len() == 1);
+        wait_until("replugged device 6 listed", || harness.host.list_devices().len() == 2);
         let dev6 = usb_audio_device_id(6, audio_dir::OUTPUT);
         let before_replug = ctx.calls.load(Ordering::Relaxed);
         harness.host.use_devices(20, audio_dir::OUTPUT, 0, &[dev6]);
@@ -1919,5 +2042,129 @@ mod tests {
         wait_until("replugged stream closed on session_closed", || backend.open_stream_count() == 0);
         assert_eq!(ctx.calls.load(Ordering::Relaxed), count_after_close, "zero callbacks after session_closed");
         assert!(backend.state.lock().unwrap().closed_handles.len() >= 2, "every opened USB handle was closed");
+    }
+
+    #[test]
+    fn silent_output_block_clock_is_exact_and_skips_long_stalls() {
+        let blocks = |n: u64| n * USB_PERIOD_FRAMES as u64;
+        let mut clock = BlockClock::new(7_000, SILENT_RATE, USB_PERIOD_FRAMES);
+        assert_eq!(clock.due(0, 7_000), 7_000, "the first block is due at once");
+        assert_eq!(clock.due(blocks(1), 7_000), 7_000 + 5_333_333);
+        // Counted from the frame total: 375 blocks are 2 s and an hour of frames is an hour.
+        assert_eq!(clock.due(blocks(375), 7_000), 7_000 + 2_000_000_000);
+        assert_eq!(clock.due(48_000 * 3600, 7_000), 7_000 + 3_600_000_000_000);
+        // A few blocks late: each keeps its time, so the late ones render at once and catch up.
+        let late = 7_000 + 5 * 5_333_334;
+        assert_eq!(clock.due(blocks(2), late), 7_000 + 10_666_666);
+        assert_eq!(clock.due(blocks(3), late), 7_000 + 16_000_000);
+        // A stall of many blocks restarts the schedule at now instead of a burst.
+        let stalled = 7_000 + 1_000_000_000;
+        assert_eq!(clock.due(blocks(4), stalled), stalled);
+        assert_eq!(clock.due(blocks(5), stalled), stalled + 5_333_333);
+    }
+
+    #[test]
+    fn silent_output_runs_callbacks_on_the_clock_and_hands_off_to_usb() {
+        /// A block of `USB_PERIOD_FRAMES` at 48 kHz, rounded down.
+        const BLOCK_NS: u64 = 5_333_333;
+        struct ClockCtx {
+            epoch: Instant,
+            silent_blocks: AtomicUsize,
+            usb_blocks: AtomicUsize,
+            prev_host_time: AtomicU64,
+            prev_sample_time: AtomicU64,
+            /// A silent block started before its time, came less than a block after the one
+            /// before it, skipped frames, or had another format.
+            wrong: AtomicBool,
+        }
+        extern "C" fn tick(ctx: *mut c_void, block: *mut AudioBlock) {
+            let ctx = unsafe { &*(ctx as *const ClockCtx) };
+            let b = unsafe { &*block };
+            if b.device != SILENT_OUTPUT_ID {
+                ctx.usb_blocks.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            let format = (b.sample_rate, b.frames as usize, b.channels, b.has_time);
+            let mut wrong = format != (f64::from(SILENT_RATE), USB_PERIOD_FRAMES, u32::from(SILENT_CHANNELS), 1)
+                || b.host_time > mock_clock_ns(ctx.epoch);
+            let prev_host_time = ctx.prev_host_time.swap(b.host_time, Ordering::Relaxed);
+            let prev_sample_time = ctx.prev_sample_time.swap(b.sample_time as u64, Ordering::Relaxed);
+            // A new stream starts its sample time at zero.
+            if b.sample_time != 0.0 {
+                wrong |= b.sample_time as u64 != prev_sample_time + USB_PERIOD_FRAMES as u64
+                    || b.host_time < prev_host_time + BLOCK_NS;
+            }
+            ctx.wrong.fetch_or(wrong, Ordering::Relaxed);
+            ctx.silent_blocks.fetch_add(1, Ordering::Relaxed);
+        }
+
+        let backend = MockUsbBackend::new();
+        let host = Arc::new(Host::default());
+        let mut usb = UsbAudioManager::new(backend.clone(), 5_000_000);
+        let publish = |usb: &UsbAudioManager| {
+            host.publish(
+                #[cfg(feature = "pci-hda")]
+                &[],
+                usb,
+            )
+        };
+        let routes = || host.requests.lock().unwrap().routes();
+        usb.refresh();
+        publish(&usb);
+        assert_eq!(host.list_devices(), [silent_output(true)], "no hardware: the silent output is the default");
+
+        let ctx = Box::new(ClockCtx {
+            epoch: backend.epoch,
+            silent_blocks: AtomicUsize::new(0),
+            usb_blocks: AtomicUsize::new(0),
+            prev_host_time: AtomicU64::new(0),
+            prev_sample_time: AtomicU64::new(0),
+            wrong: AtomicBool::new(false),
+        });
+        let entry = unsafe { AudioEntry::from_cmd(tick as *const () as u64, (&*ctx as *const ClockCtx) as u64) };
+        host.set_entry(30, audio_dir::OUTPUT, 0, entry);
+        host.use_devices(30, audio_dir::OUTPUT, 0, &[SILENT_OUTPUT_ID]);
+        let selected = Instant::now();
+        assert!(!usb.reconcile(&routes(), &host));
+        assert!(usb.silent.stream.is_some(), "the selected silent output runs");
+        wait_until("silent blocks", || ctx.silent_blocks.load(Ordering::Relaxed) >= 24);
+        assert!(selected.elapsed() >= Duration::from_nanos(23 * BLOCK_NS), "never faster than real time");
+
+        // A DAC arrives and becomes the default; the app follows it, and the silent stream
+        // stops before the DAC's opens.
+        backend.set_devices(vec![usb_info(3, USB_AUDIO_DIR_PLAYBACK, 2, 0, rate_bit(48_000), b"usb-audio 1209:0003")]);
+        assert!(usb.refresh());
+        publish(&usb);
+        let dac = usb_audio_device_id(3, audio_dir::OUTPUT);
+        let list = host.list_devices();
+        assert_eq!((list.len(), list[0].id, list[0].is_default), (2, dac, true));
+        assert_eq!(list[1], silent_output(false));
+        host.use_devices(30, audio_dir::OUTPUT, 0, &[dac]);
+        usb.reconcile(&routes(), &host);
+        assert!(usb.silent.stream.is_none(), "the silent stream stopped for the DAC");
+        let silent_blocks = ctx.silent_blocks.load(Ordering::Relaxed);
+        wait_until("the DAC plays the callback", || {
+            ctx.usb_blocks.load(Ordering::Relaxed) >= 4 && !backend.playback_samples(3).is_empty()
+        });
+        assert_eq!(ctx.silent_blocks.load(Ordering::Relaxed), silent_blocks, "no silent block after the handoff");
+
+        // Unplugged: the silent output is the default again and takes the callback back.
+        backend.disconnect_device(3);
+        assert!(usb.refresh());
+        publish(&usb);
+        assert_eq!(host.list_devices(), [silent_output(true)]);
+        host.use_devices(30, audio_dir::OUTPUT, 0, &[SILENT_OUTPUT_ID]);
+        usb.reconcile(&routes(), &host);
+        wait_until("the silent output resumed", || ctx.silent_blocks.load(Ordering::Relaxed) >= silent_blocks + 3);
+
+        // The session gone: its callback is retired and nothing keeps the silent stream running.
+        host.session_closed(30);
+        let after_close = ctx.silent_blocks.load(Ordering::Relaxed);
+        usb.reconcile(&routes(), &host);
+        assert!(usb.silent.stream.is_none(), "no output selected: the silent stream stopped");
+        assert_eq!(ctx.silent_blocks.load(Ordering::Relaxed), after_close, "zero callbacks after session_closed");
+        assert!(!ctx.wrong.load(Ordering::Relaxed), "every silent block came on time, in order, as 48 kHz stereo");
+        usb.shutdown();
+        assert_eq!(backend.open_stream_count(), 0);
     }
 }

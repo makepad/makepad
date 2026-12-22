@@ -6,7 +6,7 @@ use crate::display_mgr::{AmdDisplayDriver, DisplayImage, DisplayManager, IntelDi
 use crate::gpu_bridge::{AmdBridgeGpu, BridgeEndpoint, BridgeEngines, BridgeError, BridgeGpu, BridgeRequest,
     DmaQuarantine, IntelBridgeGpu, OsGpuBridge, PeerAperture};
 use crate::gpu_pm::{Demand, GpuRuntimePm, PciPower, Phase, PowerDriver, PowerRef};
-use crate::gpu_registry::{Driver, GpuAdapter, GpuRegistry, NvEndpoint};
+use crate::gpu_registry::{Driver, GpuAdapter, GpuRegistry, HostDriver, HostGpu, NvEndpoint};
 use crate::hal_amd::LiveAmdBackend;
 use crate::hal_intel::LiveIntelBackend;
 use crate::qos::GpuClass;
@@ -107,7 +107,7 @@ impl Resident for LiveIntelBackend {
     }
 }
 
-fn open(pal: &'static KernelPalTable, adapter: &GpuAdapter, displays: &Displays)
+fn open(pal: &'static KernelPalTable, adapter: &GpuAdapter, displays: &Displays, owner: &mut HostDriver)
     -> Result<Box<dyn Resident>, String>
 {
     let id = adapter.identity.id;
@@ -115,7 +115,7 @@ fn open(pal: &'static KernelPalTable, adapter: &GpuAdapter, displays: &Displays)
     let mut flip = PrimaryFlip::default();
     match adapter.driver {
         Driver::Amd(_) => {
-            let mut backend = LiveAmdBackend::open_live_at(pal, adapter.index, adapter.desc)?;
+            let mut backend = LiveAmdBackend::open_claimed(pal, adapter.index, adapter.desc, owner)?;
             backend.shader_dialect = adapter.identity.dialect;
             let driver = AmdDisplayDriver::new(id, backend.dev.mmio, backend.dev.bases);
             let mut manager = displays.lock().map_err(|_| "display manager poisoned")?;
@@ -127,7 +127,7 @@ fn open(pal: &'static KernelPalTable, adapter: &GpuAdapter, displays: &Displays)
             Ok(Box::new(backend))
         }
         Driver::Intel(_) => {
-            let mut backend = LiveIntelBackend::open_live_at(pal, adapter.index, adapter.desc)?;
+            let mut backend = LiveIntelBackend::open_claimed(pal, adapter.index, adapter.desc, owner)?;
             backend.shader_dialect = adapter.identity.dialect;
             let driver = IntelDisplayDriver::new(id, backend.dev.mmio);
             let mut manager = displays.lock().map_err(|_| "display manager poisoned")?;
@@ -147,6 +147,7 @@ type Parked = Arc<Mutex<Option<Box<dyn Resident>>>>;
 struct DisplayEndpoint {
     gpu: GpuId,
     _power: Option<PowerRef>,
+    _host: HostGpu,
 }
 
 impl BridgeEndpoint for DisplayEndpoint {
@@ -173,9 +174,17 @@ struct PciDriver {
     gpu: GpuId,
     parked: Parked,
     displays: Displays,
+    owner: HostDriver,
 }
 
 impl PowerDriver for PciDriver {
+    fn can_suspend(&self) -> bool {
+        self.registry.get(self.gpu).is_some_and(|adapter| {
+            let id = adapter.live_identity();
+            adapter.supports_pm && id.kind == GpuKind::Discrete && !id.owns_gop_fb
+        })
+    }
+
     fn quiesce(&mut self) -> bool {
         let device = {
             let Ok(mut parked) = self.parked.try_lock() else { return false };
@@ -192,16 +201,26 @@ impl PowerDriver for PciDriver {
     }
 
     fn set_power_state(&mut self, state: u8) -> Result<(), String> {
+        self.owner.activate(self.power.index)?;
         self.power.set(state)?;
         if state == 3 {
             self.displays.lock().map_err(|_| "display manager poisoned")?.device_stopped(self.gpu);
+            // All demand references are gone, display and peer removal
+            // completed, the backend was dropped, and PAL stopped IRQs/DMA.
+            self.owner.stopped()?;
         }
         Ok(())
     }
 
+    fn poll_wake(&mut self) -> Result<bool, String> { self.owner.poll_wake() }
+
     fn restore(&mut self) -> Result<(), String> {
         let adapter = self.registry.get(self.gpu).ok_or("lost adapter")?;
-        let device = open(self.power.pal, adapter, &self.displays)?;
+        let device = open(self.power.pal, adapter, &self.displays, &mut self.owner)?;
+        let mut identity = adapter.live_identity().clone();
+        device.describe(&mut identity);
+        identity.power_state = GpuPowerState::D0Active;
+        adapter.record_probe(&identity);
         *self.parked.lock().map_err(|_| "PM transfer poisoned")? = Some(device);
         Ok(())
     }
@@ -215,13 +234,16 @@ struct Slot {
     pm: Option<Arc<GpuRuntimePm>>,
     monitor: Option<PowerRef>,
     users: usize,
+    driver: Option<HostDriver>,
+    _resident: Option<HostGpu>,
 }
 
 impl Slot {
-    fn endpoint(&mut self, gpu: GpuId) -> Option<DisplayEndpoint> {
+    fn endpoint(&mut self, adapter: &GpuAdapter) -> Option<DisplayEndpoint> {
+        let host = adapter.try_host().ok()?;
         let power = self.pm.as_ref().map(|pm| pm.acquire(Demand::Bridge));
         if power.as_ref().is_some_and(|p| !p.ready()) { return None }
-        Some(DisplayEndpoint { gpu, _power: power })
+        Some(DisplayEndpoint { gpu: adapter.identity.id, _power: power, _host: host })
     }
 
     fn visit(&mut self, gpu: GpuId, f: &mut dyn FnMut(&mut dyn BridgeGpu)) {
@@ -257,6 +279,37 @@ struct Route {
     waking: Option<PowerRef>,
 }
 
+type Devices = Vec<(GpuId, Box<dyn Resident>, Option<HostDriver>)>;
+
+fn boot_devices(registry: &GpuRegistry,
+    mut open: impl FnMut(&GpuAdapter, &mut HostDriver) -> Result<Box<dyn Resident>, String>)
+    -> (Devices, BTreeMap<GpuId, HostDriver>)
+{
+    let mut devices = Vec::new();
+    let mut spare = BTreeMap::new();
+    // Try all display owners before any cold 3D-only adapter, regardless
+    // of PCI order. Keep one usable fallback on headless systems.
+    let (display, cold): (Vec<_>, Vec<_>) = registry.adapters.iter()
+        .filter(|a| matches!(a.driver, Driver::Amd(_) | Driver::Intel(_)))
+        .map(|a| (a, registry.defer_driver(a)))
+        .partition(|(_, parked)| parked.is_none());
+    for (adapter, parked) in display.into_iter().chain(cold) {
+        let gpu = adapter.identity.id;
+        if let Some(owner) = parked {
+            if !devices.is_empty() {
+                spare.insert(gpu, owner);
+                continue;
+            }
+        }
+        let Ok(mut owner) = adapter.try_driver() else { continue };
+        match open(adapter, &mut owner) {
+            Ok(driver) => devices.push((gpu, driver, Some(owner))),
+            Err(e) => eprintln!("[gpu] {} unavailable: {e}", adapter.identity.persistent_key),
+        }
+    }
+    (devices, spare)
+}
+
 pub struct OsCompositeBackend {
     registry: Arc<GpuRegistry>,
     identities: Vec<GpuIdentity>,
@@ -274,32 +327,46 @@ pub struct OsCompositeBackend {
 
 impl OsCompositeBackend {
     pub fn open_live(pal: &'static KernelPalTable, registry: Arc<GpuRegistry>) -> Result<Self, String> {
+        let boot = crate::gpu_registry::GPU_REGISTRY.get_or_init(|| registry.clone());
+        if !Arc::ptr_eq(boot, &registry) { return Err("PCI adapters require the boot registry".into()); }
         let displays = registry.displays.clone();
-        let mut devices = Vec::new();
-        for adapter in &registry.adapters {
-            if !matches!(adapter.driver, Driver::Amd(_) | Driver::Intel(_)) { continue }
-            match open(pal, adapter, &displays) {
-                Ok(driver) => devices.push((adapter.identity.id, driver)),
-                Err(e) => eprintln!("[gpu] {} unavailable: {e}", adapter.identity.persistent_key),
-            }
-        }
-        let mut composite = Self::from_devices(registry, devices, displays)?;
+        let (devices, mut spare) = boot_devices(&registry, |a, owner| open(pal, a, &displays, owner));
+        let mut composite = Self::assemble(registry, devices, displays)?;
         composite.clock = Some(pal.monotonic_ns);
         for adapter in &composite.registry.adapters {
             let gpu = adapter.identity.id;
             let slot = &mut composite.slots[usize::from(gpu.0)];
-            if !adapter.supports_pm || gpu == composite.primary || slot.active.is_none()
-                || composite.identities[usize::from(gpu.0)].kind != GpuKind::Discrete
-                || composite.identities[usize::from(gpu.0)].owns_gop_fb { continue }
+            let identity = &mut composite.identities[usize::from(gpu.0)];
+            let parked = spare.remove(&gpu);
+            let deferred = parked.is_some();
+            if !deferred && (!adapter.supports_pm || gpu == composite.primary || slot.active.is_none()
+                || identity.kind != GpuKind::Discrete || identity.owns_gop_fb) { continue }
             let driver = PciDriver {
                 power: PciPower { pal, index: adapter.index },
                 registry: composite.registry.clone(), gpu, parked: slot.parked.clone(),
                 displays: composite.displays.clone(),
+                owner: parked.or_else(|| slot.driver.take()).ok_or("missing PCI driver claim")?,
             };
-            match GpuRuntimePm::start(driver, composite.on_battery) {
+            let pm = if deferred { GpuRuntimePm::start_deferred(driver, composite.on_battery) }
+                else { GpuRuntimePm::start(driver, composite.on_battery) };
+            match pm {
                 Ok(pm) => {
                     slot.pm = Some(Arc::new(pm));
                     slot.park_idle();
+                }
+                Err(e) if deferred => {
+                    eprintln!("[gpu] {gpu:?} cannot defer open: {e}");
+                    let Ok(mut owner) = adapter.try_driver() else { continue };
+                    match open(pal, adapter, &composite.displays, &mut owner) {
+                        Ok(device) => {
+                            device.describe(identity);
+                            identity.power_state = GpuPowerState::D0Active;
+                            adapter.record_probe(identity);
+                            slot.active = Some(device);
+                            slot.driver = Some(owner);
+                        }
+                        Err(e) => eprintln!("[gpu] {gpu:?} unavailable: {e}"),
+                    }
                 }
                 Err(e) => eprintln!("[gpu] {gpu:?} remains awake: {e}"),
             }
@@ -311,13 +378,23 @@ impl OsCompositeBackend {
     pub fn from_devices(registry: Arc<GpuRegistry>, devices: Vec<(GpuId, Box<dyn Resident>)>,
         displays: Displays) -> Result<Self, String>
     {
+        Self::assemble(registry, devices.into_iter().map(|(id, d)| (id, d, None)).collect(), displays)
+    }
+
+    fn assemble(registry: Arc<GpuRegistry>, devices: Devices,
+        displays: Displays) -> Result<Self, String>
+    {
         let mut slots: Vec<_> = registry.adapters.iter().map(|a| Slot {
             external: a.nv_endpoint(), ..Slot::default()
         }).collect();
         let mut identities: Vec<_> = registry.adapters.iter().map(|a| a.live_identity().clone()).collect();
         for id in &mut identities { id.power_state = GpuPowerState::Faulted }
-        for (gpu, backend) in devices {
+        for (gpu, backend, driver) in devices {
             let slot = slots.get_mut(usize::from(gpu.0)).ok_or("unregistered adapter")?;
+            if driver.is_none() {
+                slot._resident = Some(registry.get(gpu).ok_or("unregistered adapter")?.try_host()?);
+            }
+            slot.driver = driver;
             let identity = &mut identities[usize::from(gpu.0)];
             if slot.active.is_some() || backend.info().dialect != identity.dialect {
                 return Err("duplicate adapter or incompatible shader dialect".into());
@@ -358,11 +435,18 @@ impl OsCompositeBackend {
         for (identity, slot) in self.identities.iter_mut().zip(&mut self.slots) {
             identity.display_heads = identity.display_heads.max(identity.connected_outputs);
             let Some(pm) = &slot.pm else { continue };
+            if let Some(adapter) = self.registry.get(identity.id) {
+                let live = adapter.live_identity();
+                identity.kind = live.kind;
+                identity.owns_gop_fb = live.owns_gop_fb;
+                identity.vram_bytes = live.vram_bytes;
+                identity.compute_score = live.compute_score;
+            }
             if identity.connected_outputs == 0 { slot.monitor = None }
             else if slot.monitor.is_none() { slot.monitor = Some(pm.acquire(Demand::Monitor)) }
             identity.power_state = match pm.phase() {
                 Phase::D0Active => GpuPowerState::D0Active,
-                Phase::D0Idle => GpuPowerState::D0Idle,
+                Phase::D0Idle | Phase::Unopened => GpuPowerState::D0Idle,
                 Phase::D3Cold => GpuPowerState::D3Cold,
                 Phase::Faulted => GpuPowerState::Faulted,
                 _ => GpuPowerState::D3Hot,
@@ -386,8 +470,10 @@ impl OsCompositeBackend {
         }
         let [source, target] = self.slots.get_disjoint_mut([usize::from(producer.0), usize::from(consumer.0)])
             .map_err(|_| BridgeError::WrongAdapter)?;
-        let src = source.endpoint(producer).ok_or(BridgeError::WrongAdapter)?;
-        let dst = target.endpoint(consumer).ok_or(BridgeError::WrongAdapter)?;
+        let src = source.endpoint(self.registry.get(producer).ok_or(BridgeError::WrongAdapter)?)
+            .ok_or(BridgeError::WrongAdapter)?;
+        let dst = target.endpoint(self.registry.get(consumer).ok_or(BridgeError::WrongAdapter)?)
+            .ok_or(BridgeError::WrongAdapter)?;
         // Take the paths from the PCI inventory, never a caller's cached topology.
         let registry = self.registry.clone();
         let peer = peer.and_then(|range| Some(PeerAperture {
@@ -464,6 +550,19 @@ impl OsCompositeBackend {
 impl Backend for OsCompositeBackend {
     fn info(&self) -> HalInfo {
         self.slots[usize::from(self.primary.0)].active.as_ref().expect("resident primary").info()
+    }
+
+    fn adapter_infos(&self) -> Vec<HalInfo> {
+        let mut infos = vec![self.info()];
+        for (i, slot) in self.slots.iter().enumerate() {
+            if i == usize::from(self.primary.0) { continue; }
+            if let Some(device) = &slot.active {
+                infos.push(device.info());
+            } else if let Ok(parked) = slot.parked.try_lock() {
+                if let Some(device) = parked.as_ref() { infos.push(device.info()); }
+            }
+        }
+        infos
     }
 
     fn embedded_surfaces(&self) -> makepad_hal::session::SurfaceSpec {
@@ -550,6 +649,11 @@ impl Backend for OsCompositeBackend {
         self.device_mut(sid)?.window_pixels(world, sid, window)
     }
 
+    fn begin_window_read(&mut self, world: &mut World, sid: u32, window: Option<Id>) -> Option<makepad_hal::WindowRead> {
+        self.service(world);
+        self.device_mut(sid)?.begin_window_read(world, sid, window)
+    }
+
     fn frame_completion(&mut self, sid: u32, notify: Arc<dyn Fn() + Send + Sync>)
         -> Result<makepad_hal::completion::Completion, String>
     {
@@ -629,6 +733,74 @@ mod tests {
     }
 
     #[test]
+    fn boot_prefers_display_over_a_cold_spare_and_keeps_a_headless_fallback() {
+        use makepad_os_core::abi::PciBar;
+        for (subclass, gop, fail_first, expected) in [
+            (0, false, false, vec![1]),
+            (2, true, false, vec![1]),
+            (2, false, false, vec![0]),
+            (2, false, true, vec![0, 1]),
+        ] {
+            let mut registry = GpuRegistry::default();
+            for index in 0..3 {
+                let mut desc = PciDeviceDesc {
+                    class: makepad_os_core::pci::PCI_CLASS_DISPLAY, subclass: if index == 1 { subclass } else { 2 },
+                    vendor_id: PCI_VENDOR_AMD, device_id: 0x744c, ..Default::default()
+                };
+                desc.addr.bus = index as u8;
+                desc.bars[0] = PciBar { phys: (u64::from(index) + 1) << 30, size: 1 << 29, ..Default::default() };
+                registry.add(index, desc, if gop { 2 << 30 } else { 0 }, 0, vec![], true, false);
+                registry.adapters[index as usize].record_config(0, 0);
+            }
+            let registry = Arc::new(registry);
+            let mut opened = Vec::new();
+            let (devices, mut spare) = boot_devices(&registry, |adapter, owner| {
+                opened.push(adapter.index);
+                if fail_first && adapter.index == 0 { return Err("unavailable".into()) }
+                owner.activate(adapter.index)?;
+                Ok(Box::new(Fake { backend: adapter.driver.backend(), dialect: adapter.identity.dialect, sid: None }))
+            });
+            assert_eq!(opened, expected);
+            assert_eq!(devices.len(), 1);
+            assert_eq!(spare.len() + opened.len(), 3);
+            assert!(registry.try_exclusive_vm(*opened.last().unwrap()).is_err());
+            let mut deferred = spare.remove(&GpuId(2)).unwrap();
+            assert!(registry.adapters[2].try_driver().is_err());
+            let vm = registry.try_exclusive_vm(2).unwrap().begin();
+            assert!(!deferred.poll_wake().unwrap());
+            assert!(vm.finish(true, true));
+            assert!(deferred.poll_wake().unwrap());
+            deferred.activate(2).unwrap();
+            assert!(registry.try_exclusive_vm(2).is_err());
+        }
+    }
+
+    #[test]
+    fn resident_and_retained_peer_both_exclude_assignment() {
+        let mut registry = GpuRegistry::default();
+        let desc = PciDeviceDesc { class: makepad_os_core::pci::PCI_CLASS_DISPLAY, subclass: 2,
+            vendor_id: PCI_VENDOR_NVIDIA, ..Default::default() };
+        registry.add(4, desc, 0, 0, vec![], true, false);
+        registry.adapters[0].record_config(0, 0);
+        let registry = Arc::new(registry);
+        let gpu = GpuId(0);
+        let open = || {
+            let resident = Fake { backend: backend_id::NVCHANNEL, dialect: dialect::SASS, sid: None };
+            OsCompositeBackend::from_devices(registry.clone(), vec![(gpu, Box::new(resident))], registry.displays.clone())
+        };
+        let mut backend = open().unwrap();
+        assert!(registry.try_exclusive_vm(4).is_err());
+        let peer = backend.slots[0].endpoint(registry.get(gpu).unwrap()).unwrap();
+        drop(backend);
+        assert!(registry.try_exclusive_vm(4).is_err());
+        drop(peer);
+        let vm = registry.try_exclusive_vm(4).unwrap().begin();
+        assert!(open().is_err());
+        assert!(vm.finish(true, true));
+        assert!(open().is_ok());
+    }
+
+    #[test]
     fn display_contention_keeps_the_nv_session_and_bridge_resident() {
         let mut registry = GpuRegistry::default();
         let desc = PciDeviceDesc { vendor_id: PCI_VENDOR_NVIDIA, ..Default::default() };
@@ -640,7 +812,7 @@ mod tests {
             vec![(gpu, Box::new(resident))], displays.clone()).unwrap();
         let mut world = World::new();
         backend.session_opened(&mut world, HOST);
-        let mut endpoint = backend.slots[0].endpoint(gpu).unwrap();
+        let mut endpoint = backend.slots[0].endpoint(backend.registry.get(gpu).unwrap()).unwrap();
         let mut visits = 0;
         std::thread::scope(|scope| {
             let _guard = displays.lock().unwrap();
@@ -677,6 +849,12 @@ mod tests {
             (a.identity.id, Box::new(fake) as Box<dyn Resident>)
         }).collect();
         let mut backend = OsCompositeBackend::from_devices(Arc::new(registry), drivers, Displays::default()).unwrap();
+        let infos = backend.adapter_infos();
+        assert_eq!(infos[0].backend, backend.info().backend);
+        assert_eq!(infos.len(), 3);
+        for id in [backend_id::INTEL, backend_id::AMD, backend_id::NVCHANNEL] {
+            assert_eq!(infos.iter().filter(|info| info.backend == id).count(), 1);
+        }
         let mut world = World::new();
         let a = world.open_session(1, 0, false, 1.0);
         let b = world.open_session(2, 0, false, 1.0);

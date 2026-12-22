@@ -38,12 +38,30 @@ fn sampler(info: vk::SamplerCreateInfo) -> SamplerDesc {
     }
 }
 
+/// A checked guest span, consumed only by the CPU after preceding work retires.
+/// The VDM receives a separate read-only array of rebased u32 vertex numbers.
+pub(crate) struct IndexSource {
+    pub va: u64,
+    pub ty: vk::IndexType,
+    pub count: u32,
+    pub base: i32,
+    pub vertices: u64,
+}
+
 pub(crate) fn record_guest<'a>(
     space: &mut dyn CommandSpace,
     cmds: &[Cmd<'_>],
     memory: impl Fn(MemId) -> Result<GpuMem, GpuError>,
     pipeline: impl Fn(vk::DrawProgId) -> Result<&'a AgxDrawBinary, GpuError>,
+    mut reserve_indices: impl FnMut(IndexSource) -> Result<u64, GpuError>,
 ) -> Result<RecordedPass, GpuError> {
+    // Guest D32F images currently have a linear pitch. Before enabling ZLS,
+    // probe payload::zls_plane's 64x64 Z32F tiles and ((pages-1)<<14)|1
+    // stride on Apple9 with clear, store and reload at 63/64/65 pixels on
+    // both axes. Guard both ends of the 16 KiB aligned, tile-rounded span
+    // and check depth occlusion and neighboring canaries.
+    // Only optimal attachment-only images can use that span until a proven
+    // linear transfer conversion exists.
     let [Cmd::BeginPass { color, depth: None, clear }, draws @ .., Cmd::EndPass] = cmds else {
         return Err(GpuError::Unsupported);
     };
@@ -60,17 +78,21 @@ pub(crate) fn record_guest<'a>(
             .map_err(GpuError::ShaderError)?;
         let mut programs = HashMap::new();
         for cmd in draws {
-            // Guest-writable indices cannot be checked once and then fetched again by the GPU.
-            // The direct draw packet also has no starting instance register.
-            let Cmd::Draw { prog, state, params, vertex, textures, index: None, count, instances, first,
-                base_vertex: 0, first_instance: 0 } = *cmd else { return Err(GpuError::Unsupported); };
+            // Apple9 direct packets have no starting instance register.
+            let Cmd::Draw { prog, state, params, vertex, textures, index, count, instances, first,
+                base_vertex, first_instance: 0 } = *cmd else { return Err(GpuError::Unsupported); };
+            if index.is_none() && base_vertex != 0 { return Err(GpuError::Unsupported); }
             let [x, y, w, h, near, far] = state.viewport;
             if state.depth_test || state.depth_write || near != 0. || far != 1. {
                 return Err(GpuError::Unsupported);
             }
-            if ![x, y, x + w, y + h].into_iter().all(f32::is_finite) || w <= 0. || h <= 0. {
+            if ![x, y, x + w, y + h].into_iter().all(f32::is_finite) || w <= 0. || h == 0. {
                 return Err(GpuError::OutOfBounds);
             }
+            // Apple9 encodes the bounds with positive extents and supplies
+            // the sign of the viewport's Y scale separately.
+            let flip_y = h < 0.;
+            let viewport = [x, if flip_y { y + h } else { y }, w, h.abs()];
             let [sx, sy, sw, sh] = state.scissor;
             let right = sx.checked_add(sw).ok_or(GpuError::OutOfBounds)?.min(target.width());
             let bottom = sy.checked_add(sh).ok_or(GpuError::OutOfBounds)?.min(target.height());
@@ -82,21 +104,36 @@ pub(crate) fn record_guest<'a>(
                 return Err(GpuError::OutOfBounds);
             }
             let mut streams = vertex.iter();
-            let mut stream = |words: u32, first: u32, count: u32| -> Result<u64, GpuError> {
-                let last = first.checked_add(count - 1).ok_or(GpuError::OutOfBounds)?;
-                if words == 0 { return Ok(0); }
+            let mut stream = |words: u32, first: u32, count: u32| -> Result<(u64, u64), GpuError> {
+                let end = u64::from(first) + u64::from(count);
+                if end > 1 << 32 { return Err(GpuError::OutOfBounds); }
+                if words == 0 { return Ok((0, 1 << 32)); }
                 let bind = streams.next().ok_or(GpuError::InvalidHandle)?;
                 // The shader uses a 32-bit word index and bakes the record width into IMAD.
-                last.checked_mul(words).and_then(|n| n.checked_add(words - 1)).ok_or(GpuError::OutOfBounds)?;
                 if words.checked_mul(4) != Some(bind.stride) { return Err(GpuError::Unsupported); }
+                let records = (bind.len / u64::from(bind.stride)).min((1 << 32) / u64::from(words));
+                if end > records { return Err(GpuError::OutOfBounds); }
                 bind.check_range(first, count, bind.stride)?;
                 let mem = memory(bind.mem)?;
                 encoder.pass.reads.push(mem.va);
-                span(mem, bind.offset, bind.len)
+                Ok((span(mem, bind.offset, bind.len)?, records))
             };
-            let vb = stream(bin.geometry_words, first, count)?;
-            let inst = stream(bin.instance_words, 0, instances)?;
+            let (vb, vertices) = if index.is_some() { stream(bin.geometry_words, 0, 1)? }
+                else { stream(bin.geometry_words, first, count)? };
+            let (inst, _) = stream(bin.instance_words, 0, instances)?;
             if streams.next().is_some() { return Err(GpuError::InvalidHandle); }
+            let index = if let Some(binding) = index {
+                let width = binding.ty.byte_len();
+                if binding.offset % width != 0 { return Err(GpuError::InvalidAlignment); }
+                first.checked_add(count - 1).ok_or(GpuError::OutOfBounds)?;
+                let offset = binding.offset.checked_add(u64::from(first) * width).ok_or(GpuError::OutOfBounds)?;
+                let mem = memory(binding.mem)?;
+                let va = span(mem, offset, u64::from(count) * width)?;
+                encoder.pass.reads.push(mem.va);
+                let extent = count.checked_mul(4).ok_or(GpuError::OutOfBounds)?;
+                let snapshot = reserve_indices(IndexSource { va, ty: binding.ty, count, base: base_vertex, vertices })?;
+                Some((4, snapshot, extent))
+            } else { None };
 
             let mut bank = Cow::Borrowed(params);
             let mut images = Vec::with_capacity(textures.len() * APPLE9_TEXTURE_TABLE_STRIDE);
@@ -136,11 +173,11 @@ pub(crate) fn record_guest<'a>(
                 }
             };
             let packet = DrawPacket {
-                bin, link, entries: *entries, color, viewport: [x, y, w, h], flip_y: false, scissor,
+                bin, link, entries: *entries, color, viewport, flip_y, scissor,
                 scissor_index: encoder.scissor(scissor).map_err(GpuError::ShaderError)?,
                 raster: Apple9RasterState { cull_front: state.cull == vk::Cull::Front,
                     cull_back: state.cull == vk::Cull::Back, front_ccw: state.front_ccw, ..Default::default() },
-                index: None, first, count,
+                index, first, count,
             };
             encoder.emit(&mut arena, &packet, bindings, instances).map_err(GpuError::ShaderError)?;
         }
@@ -152,7 +189,7 @@ pub(crate) fn record_guest<'a>(
 
 #[cfg(test)]
 #[path = "../../../../platform/shader/tests/ir_draw_bridge.rs"]
-mod draw_bridge;
+pub(crate) mod draw_bridge;
 
 #[test]
 fn textured_triangle_uses_private_tables_and_rejects_short_vertex_ranges() {
@@ -188,17 +225,27 @@ fn textured_triangle_uses_private_tables_and_rejects_short_vertex_ranges() {
         sampler: vk::SamplerCreateInfo { min_filter: vk::FilterMode::Nearest, mag_filter: vk::FilterMode::Linear,
             wrap_u: vk::WrapMode::Repeat, wrap_v: vk::WrapMode::ClampToEdge } };
     let mut space = Space::default();
-    let mut submit = |len| {
+    let mut submit = |len, state: vk::DrawState| {
         let vb = vk::VertexBind { mem: MemId(1), offset: 32, len, stride: 24 };
         record_guest(&mut space, &[
             Cmd::BeginPass { color, depth: None, clear },
             Cmd::Draw { prog: vk::DrawProgId(0), state: &state, params: &[0; 12], vertex: &[vb],
                 textures: &[tex], index: None, count: 3, instances: 1, first: 1, base_vertex: 0, first_instance: 0 },
             Cmd::EndPass,
-        ], memory, |_| Ok(&bin))
+        ], memory, |_| Ok(&bin), |_| panic!("direct draw reserved indices"))
     };
-    assert!(matches!(submit(95), Err(GpuError::OutOfBounds)));
-    let mut pass = submit(96).unwrap();
+    assert!(matches!(submit(95, state), Err(GpuError::OutOfBounds)));
+    let mut pass = submit(96, state).unwrap();
+    let mut flipped = submit(96, vk::DrawState { viewport: [4., 29., 52., -26., 0., 1.], ..state }).unwrap();
+    for (recording, transform) in [
+        (&pass, [32f32, 32., 16., 16., 0., 1.]),
+        (&flipped, [30., 26., 16., -13., 0., 1.]),
+    ] {
+        let expected = transform.map(f32::to_le_bytes).concat();
+        assert!(recording.segments.iter().flat_map(|s| s.bytes.chunks_exact(64)).any(|block|
+            block[..4] == 0xc00u32.to_le_bytes() && block[16..40] == expected));
+    }
+    space.recycle(flipped.take_chunks()).unwrap();
     assert_eq!(pass.reads, [memory(MemId(1)).unwrap().va, memory(MemId(2)).unwrap().va]);
     assert_eq!(pass.writes, [crate::DATA]);
     let bytes = |va: u64| pass.segments.iter().find_map(|s| {

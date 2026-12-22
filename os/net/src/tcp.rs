@@ -20,12 +20,12 @@ mod congestion;
 #[path = "packet_pool.rs"]
 mod packet_pool;
 
-use congestion::{Block, Congestion, Loss, RTO_MAX_NS, RTO_MIN_MS};
+use congestion::{Block, Congestion, Loss, RTO_INITIAL_NS, RTO_MAX_NS};
 use packet_pool::{checksum, copy_ring, FrameBuf, PacketPool};
 use crate::wireguard::{WgAction, WgConfig, WireGuardDevice, WG_MTU};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The text a connection to the banner port gets: what a live patch of this file changes.
@@ -44,6 +44,9 @@ pub struct NetConfig {
     pub subnet_mask: [u8; 4], // [255, 255, 255, 0]
     pub dns_servers: [[u8; 4]; 2],
     pub ntp_servers: [[u8; 4]; 2],
+    /// The link's speed in Mbit/s, which bounds how fast TCP sends; 0 while the device has not
+    /// said (taken as 1 GbE).
+    pub link_speed_mbps: u32,
 }
 
 impl NetConfig {
@@ -61,6 +64,7 @@ impl NetConfig {
             subnet_mask: [255, 255, 255, 0],
             dns_servers: [[1, 1, 1, 1], [9, 9, 9, 9]],
             ntp_servers: [[0; 4]; 2],
+            link_speed_mbps: 0,
         }
     }
 }
@@ -104,6 +108,12 @@ pub const OPT_SNDTIMEO: u32 = 0x106;
 pub const OPT_POLL_GEN: u32 = 0x107;
 /// `set_opt`: wakes the poll sets' waiters for a change outside the stack (a socket pair's).
 pub const OPT_POLL_SIGNAL: u32 = 0x108;
+/// `set_opt`: `SO_SNDBUF`, the most bytes a TCP socket holds to send (`TX_MIN..=TX_CAP`); a
+/// negative `val` reads it. A listener's connections start with its value.
+pub const OPT_SNDBUF: u32 = 0x109;
+/// `set_opt`: `SO_RCVBUF`, the most bytes of datagrams a UDP socket holds unread
+/// (`UDP_QUEUE_MIN..=UDP_QUEUE_MAX`); a negative `val` reads it. TCP's receive ring is fixed.
+pub const OPT_RCVBUF: u32 = 0x10A;
 const POLL_SET: u32 = 1 << 31;
 pub const MSG_PEEK: i32 = 2;
 
@@ -122,15 +132,20 @@ const TCP_ACK: u8 = 0x10;
 pub const MSS: usize = 1460;
 const RX_CAP: usize = 2 << 20;
 const TX_CAP: usize = 2 << 20;
+const TX_MIN: usize = 16 << 10;
 const WINDOW_SCALE: u8 = 6;
 const WINDOW_UPDATE: usize = 16 << 10;
 const MS: u64 = 1_000_000;
+const ACK_DELAY_NS: u64 = 25 * MS;
+const INITIAL_BURST: usize = 4;
 const MAX_RETRIES: u32 = 8;
 const TIME_WAIT_MS: u64 = 2000;
 /// How long an orphaned connection waits in FIN_WAIT_2 for the peer's FIN.
 const FIN_WAIT2_MS: u64 = 30_000;
 const UDP_MAX_PAYLOAD: usize = 1472;
 const UDP_QUEUE_BYTES: usize = 256 << 10;
+const UDP_QUEUE_MIN: usize = 4 << 10;
+const UDP_QUEUE_MAX: usize = 4 << 20;
 const EPHEMERAL_FIRST: u16 = 49152;
 
 type Addr = ([u8; 4], u16);
@@ -267,6 +282,7 @@ struct Tcp {
     congestion: Congestion,
     syn_ns: u64,
     pace_ns: Option<u64>,
+    ack_ns: Option<u64>,
     // rx holds the readable prefix followed by holes and received ranges.
     ready: usize,
     ranges: Vec<Block>,
@@ -275,6 +291,8 @@ struct Tcp {
     children: HashSet<u32>,
     /// The bytes from `snd_una` on: sent and unacknowledged, then not yet sent.
     tx: VecDeque<u8>,
+    /// The most bytes `tx` takes (`SO_SNDBUF`).
+    tx_cap: usize,
     /// The user wrote its last byte (shutdown or close): a FIN follows the data.
     fin_queued: bool,
     fin_sent: bool,
@@ -316,12 +334,14 @@ impl Tcp {
             congestion: Congestion::new(),
             syn_ns: 0,
             pace_ns: None,
+            ack_ns: None,
             ready: 0,
             ranges: Vec::new(),
             recent: 0,
             pending_fin: None,
             children: HashSet::new(),
             tx: VecDeque::new(),
+            tx_cap: TX_CAP,
             fin_queued: false,
             fin_sent: false,
             rcv_nxt: 0,
@@ -329,7 +349,7 @@ impl Tcp {
             rx_closed: false,
             read_shutdown: false,
             adv_wnd: RX_CAP,
-            rto: RTO_MIN_MS * MS,
+            rto: RTO_INITIAL_NS,
             deadline: None,
             retries: 0,
             dup_acks: 0,
@@ -346,6 +366,8 @@ impl Tcp {
     }
 
     fn advertise(&mut self) -> u16 {
+        // Both standalone and piggybacked ACKs cover the entire readable prefix.
+        self.ack_ns = None;
         let shift = if self.peer_scale.is_some() { WINDOW_SCALE } else { 0 };
         let field = (self.window() >> shift).min(u16::MAX as usize);
         self.adv_wnd = field << shift;
@@ -354,6 +376,9 @@ impl Tcp {
 
     fn next_deadline(&self) -> Option<u64> {
         let mut next = self.deadline;
+        if let Some(at) = self.ack_ns {
+            next = Some(next.map_or(at, |d| d.min(at)));
+        }
         if self.synchronized() && self.snd_wnd != 0 && !self.dead {
             for at in [self.pace_ns, self.congestion.probe_ns, self.congestion.rack_ns].into_iter().flatten() {
                 next = Some(next.map_or(at, |d| d.min(at)));
@@ -367,7 +392,7 @@ impl Tcp {
         self.snd_una = ack;
         self.snd_wnd = window;
         self.window_seq = self.rcv_nxt;
-        self.congestion.established(self.peer_mss, (self.retries == 0).then(|| now.saturating_sub(self.syn_ns)));
+        self.congestion.established(self.peer_mss, self.sack, (self.retries == 0).then(|| now.saturating_sub(self.syn_ns)));
         self.rto = self.congestion.rto_ns();
         self.deadline = None;
         self.retries = 0;
@@ -480,6 +505,8 @@ struct Udp {
     remote: Option<Addr>,
     queue: VecDeque<(Addr, Vec<u8>)>,
     queued: usize,
+    /// The most bytes `queue` takes (`SO_RCVBUF`).
+    queue_cap: usize,
     broadcast: bool,
     multicast_groups: Vec<[u8; 4]>,
 }
@@ -526,6 +553,7 @@ impl Sock {
         tcp.state = TcpState::Closed;
         tcp.dead = true;
         tcp.deadline = None;
+        tcp.ack_ns = None;
         tcp.tx.clear();
     }
 
@@ -556,7 +584,7 @@ impl Sock {
                         if t.ready != 0 || t.rx_closed || t.read_shutdown || t.dead {
                             ev |= POLLIN;
                         }
-                        let writable = matches!(t.state, TcpState::Established | TcpState::CloseWait) && !t.fin_queued && t.tx.len() < TX_CAP;
+                        let writable = matches!(t.state, TcpState::Established | TcpState::CloseWait) && !t.fin_queued && t.tx.len() < t.tx_cap;
                         if writable || t.dead {
                             ev |= POLLOUT;
                         }
@@ -578,13 +606,37 @@ struct Socket {
     send_ms: AtomicI32,
 }
 
+// Every lock of the stack is taken through a function that states its rank; a thread takes them
+// in rising order. Two sockets are only ever locked together under the table: with its read lock
+// always listener first, in any order with its write lock.
+impl Socket {
+    #[cfg_attr(relax, relax::lock_rank(20))]
+    fn lock(&self) -> MutexGuard<'_, Sock> {
+        self.data.lock().unwrap()
+    }
+
+    /// A second socket, while the caller holds one and the table.
+    #[cfg_attr(relax, relax::lock_rank(21))]
+    fn lock_nested(&self, _table: &Table) -> MutexGuard<'_, Sock> {
+        self.data.lock().unwrap()
+    }
+
+    /// The listener of a connection the caller unlinks from the table.
+    #[cfg_attr(relax, relax::lock_rank(22))]
+    fn lock_parent(&self, _table: &Table) -> MutexGuard<'_, Sock> {
+        self.data.lock().unwrap()
+    }
+}
+
 #[derive(Default)]
 struct Table {
     slots: Vec<Option<Arc<Socket>>>,
     free: Vec<u32>,
     connections: HashMap<(Addr, Addr), u32>,
     listeners: HashMap<Addr, u32>,
-    udp: HashMap<Addr, u32>,
+    /// The UDP sockets bound to an address, one except on the mDNS port: the first gets its unicast
+    /// datagrams.
+    udp: HashMap<Addr, Vec<u32>>,
     ports: HashMap<(bool, u16), Vec<u32>>,
     next_port: u16,
 }
@@ -629,9 +681,9 @@ impl Table {
         } else if let Some(owners) = self.ports.get(&(tcp, port)) {
             for &owner in owners {
                 let entry = self.get(owner).unwrap();
-                let other = entry.data.lock().unwrap();
+                let other = entry.lock_nested(self);
                 let overlaps = other.local.0 == ip || other.local.0 == [0; 4] || ip == [0; 4];
-                if overlaps && other.bound && (!tcp || !sock.reuse || other.tcp().is_some_and(|t|
+                if overlaps && other.bound && (tcp || port != crate::dns::MDNS_PORT) && (!tcp || !sock.reuse || other.tcp().is_some_and(|t|
                     t.state == TcpState::Listen || (other.user_open && t.parent.is_none() && t.state == TcpState::Closed))) {
                     return Err(-EADDRINUSE);
                 }
@@ -641,7 +693,7 @@ impl Table {
         sock.bound = true;
         self.ports.entry((tcp, port)).or_default().push(id);
         if !tcp {
-            self.udp.insert(sock.local, id);
+            self.udp.entry(sock.local).or_default().push(id);
         }
         Ok(())
     }
@@ -663,13 +715,16 @@ impl Table {
                 self.connections.remove(&(sock.local, tcp.remote));
             }
             if let Some(parent) = tcp.parent.and_then(|p| self.get(p)) {
-                if let Some(listener) = parent.data.lock().unwrap().tcp_mut() {
+                if let Some(listener) = parent.lock_parent(self).tcp_mut() {
                     listener.children.remove(&id);
                     listener.accept_q.retain(|&child| child != id);
                 }
             }
-        } else {
-            self.udp.remove(&sock.local);
+        } else if let Some(owners) = self.udp.get_mut(&sock.local) {
+            owners.retain(|&other| other != id);
+            if owners.is_empty() {
+                self.udp.remove(&sock.local);
+            }
         }
         self.slots[id as usize] = None;
         self.free.push(id);
@@ -678,29 +733,60 @@ impl Table {
 
 // One heap entry per armed socket. Updating an ACK deadline never leaves
 // stale entries or allocates a new tree node on the packet path.
+#[derive(Clone, Copy)]
+struct TimerSlot {
+    heap: usize,
+    ack: usize,
+}
+
 #[derive(Default)]
 struct Timers {
     heap: Vec<(u64, u32)>,
-    positions: Vec<usize>,
+    // Dense list of just the sockets awaiting the end of the RX burst.
+    pending_acks: Vec<u32>,
+    positions: Vec<TimerSlot>,
 }
 
 impl Timers {
-    fn swap(&mut self, a: usize, b: usize) {
-        self.heap.swap(a, b);
-        self.positions[self.heap[a].1 as usize] = a;
-        self.positions[self.heap[b].1 as usize] = b;
+    fn pop_pending_ack(&mut self) -> Option<u32> {
+        let id = self.pending_acks.pop()?;
+        self.positions[id as usize].ack = usize::MAX;
+        Some(id)
     }
 
-    fn set(&mut self, id: u32, deadline: Option<u64>) {
+    fn swap(&mut self, a: usize, b: usize) {
+        self.heap.swap(a, b);
+        self.positions[self.heap[a].1 as usize].heap = a;
+        self.positions[self.heap[b].1 as usize].heap = b;
+    }
+
+    fn set(&mut self, id: u32, tcp: Option<&Tcp>) {
+        self.schedule(id, tcp.and_then(Tcp::next_deadline));
+        let Some(slot) = self.positions.get_mut(id as usize) else { return };
+        if tcp.is_some_and(|t| t.ack_ns.is_some()) {
+            if slot.ack == usize::MAX {
+                slot.ack = self.pending_acks.len();
+                self.pending_acks.push(id);
+            }
+        } else if slot.ack != usize::MAX {
+            let i = std::mem::replace(&mut slot.ack, usize::MAX);
+            self.pending_acks.swap_remove(i);
+            if let Some(&moved) = self.pending_acks.get(i) {
+                self.positions[moved as usize].ack = i;
+            }
+        }
+    }
+
+    fn schedule(&mut self, id: u32, deadline: Option<u64>) {
         let slot = id as usize;
-        let mut i = self.positions.get(slot).copied().unwrap_or(usize::MAX);
+        let mut i = self.positions.get(slot).map_or(usize::MAX, |p| p.heap);
         if let Some(at) = deadline {
             if i == usize::MAX {
                 if slot >= self.positions.len() {
-                    self.positions.resize(slot + 1, usize::MAX);
+                    self.positions.resize(slot + 1, TimerSlot { heap: usize::MAX, ack: usize::MAX });
                 }
                 i = self.heap.len();
-                self.positions[slot] = i;
+                self.positions[slot].heap = i;
                 self.heap.push((at, id));
             } else {
                 self.heap[i].0 = at;
@@ -708,7 +794,7 @@ impl Timers {
         } else if i != usize::MAX {
             self.swap(i, self.heap.len() - 1);
             self.heap.pop();
-            self.positions[slot] = usize::MAX;
+            self.positions[slot].heap = usize::MAX;
             if i == self.heap.len() { return; }
         } else {
             return;
@@ -742,6 +828,11 @@ struct PollSet {
 }
 
 impl PollSet {
+    #[cfg_attr(relax, relax::lock_rank(70))]
+    fn gate(&self) -> MutexGuard<'_, ()> {
+        self.gate.lock().unwrap()
+    }
+
     fn generation(&self) -> u32 {
         self.generation.load(Ordering::SeqCst) & !POLL_SET
     }
@@ -749,13 +840,13 @@ impl PollSet {
     fn signal(&self) {
         self.generation.fetch_add(1, Ordering::SeqCst);
         if self.waiters.load(Ordering::SeqCst) != 0 {
-            let _guard = self.gate.lock().unwrap();
+            let _guard = self.gate();
             self.changed.notify_all();
         }
     }
 
     fn wait(&self, generation: u32, deadline: Option<Instant>) -> i16 {
-        let mut guard = self.gate.lock().unwrap();
+        let mut guard = self.gate();
         self.waiters.fetch_add(1, Ordering::SeqCst);
         #[cfg(test)]
         self.armed.notify_one();
@@ -885,24 +976,54 @@ impl NetStack {
         }
     }
 
+    #[cfg_attr(relax, relax::lock_rank(10))]
+    fn read_table(&self) -> RwLockReadGuard<'_, Table> {
+        self.table.read().unwrap()
+    }
+
+    #[cfg_attr(relax, relax::lock_rank(10))]
+    fn write_table(&self) -> RwLockWriteGuard<'_, Table> {
+        self.table.write().unwrap()
+    }
+
+    #[cfg_attr(relax, relax::lock_rank(30))]
+    fn link(&self) -> MutexGuard<'_, Link> {
+        self.link.lock().unwrap()
+    }
+
+    #[cfg_attr(relax, relax::lock_rank(40))]
+    fn timers(&self) -> MutexGuard<'_, Timers> {
+        self.timers.lock().unwrap()
+    }
+
+    #[cfg_attr(relax, relax::lock_rank(50))]
+    fn incidents(&self) -> MutexGuard<'_, TcpIncidents> {
+        self.incidents.lock().unwrap()
+    }
+
     pub fn config(&self) -> NetConfig {
-        self.link.lock().unwrap().cfg
+        self.link().cfg
     }
 
     pub fn reconfigure(&self, cfg: NetConfig) {
-        let mut link = self.link.lock().unwrap();
+        let mut link = self.link();
         link.cfg = cfg;
         if cfg.gateway_ip != [0; 4] && cfg.gateway_mac != [0; 6] {
             link.arp.learn(cfg.gateway_ip, cfg.gateway_mac, self.now() / MS);
         }
     }
 
+    /// The link came up, went down (0) or changed speed: live connections send at the new pace.
+    pub fn set_link_speed(&self, mbps: u32) {
+        self.link().cfg.link_speed_mbps = mbps;
+    }
+
     pub fn install_wireguard(&self, cfg: WgConfig) {
-        self.link.lock().unwrap().wg = Some(WireGuardDevice::new(cfg));
+        self.link().wg = Some(WireGuardDevice::new(cfg));
     }
 
     pub fn remove_wireguard(&self) {
-        self.link.lock().unwrap().wg = None;
+        self.link().wg = None;
     }
 
     fn now(&self) -> u64 {
@@ -915,18 +1036,18 @@ impl NetStack {
 
     fn isn(&self) -> u32 {
         let counter = self.isn_counter.fetch_add(1, Ordering::Relaxed);
-        let seed = self.link.lock().unwrap().seed;
+        let seed = self.link().seed;
         let digest = crate::crypto::sha256(&[&seed[..], &counter.to_le_bytes(), &self.now().to_le_bytes()].concat());
         u32::from_le_bytes(digest[..4].try_into().unwrap())
     }
 
     fn socket(&self, id: u32) -> Option<Arc<Socket>> {
-        self.table.read().unwrap().get(id)
+        self.read_table().get(id)
     }
 
     fn publish(&self, id: u32, entry: &Socket, sock: &Sock, old: i16) {
         if let Some(tcp) = sock.tcp() {
-            self.timers.lock().unwrap().set(id, tcp.next_deadline());
+            self.timers().set(id, Some(tcp));
         }
         if sock.events() & !old != 0 {
             entry.changed.notify_all();
@@ -936,6 +1057,7 @@ impl NetStack {
 
     pub fn on_rx_frame(&self, frame: &[u8], now_ms: u64, tx_out: &mut Vec<Vec<u8>>) {
         self.receive_frame(frame, now_ms.saturating_mul(MS));
+        self.finish_rx_batch();
         self.take_tx(tx_out);
     }
 
@@ -944,6 +1066,22 @@ impl NetStack {
         self.advance_clock(now_ns);
         self.input(frame);
         self.run_loopback();
+    }
+
+    /// Send the trailing ACK of each burst before the driver goes back to sleep.
+    pub fn finish_rx_batch(&self) {
+        loop {
+            let next = self.timers().pop_pending_ack();
+            let Some(id) = next else { break };
+            let Some(entry) = self.socket(id) else { continue };
+            let mut sock = entry.lock();
+            let local = sock.local;
+            if sock.retired { continue; }
+            if let Some(tcp) = sock.tcp_mut().filter(|t| t.ack_ns.is_some()) {
+                self.ack(local, tcp);
+                self.timers().set(id, Some(tcp));
+            }
+        }
     }
 
     /// Legacy millisecond driver. The return value is the delay until the next deadline.
@@ -955,7 +1093,7 @@ impl NetStack {
 
     /// Transfers frame ownership to the caller. Use `flush_tx` for buffer reuse.
     pub fn take_tx(&self, out: &mut Vec<Vec<u8>>) {
-        out.append(&mut self.link.lock().unwrap().tx);
+        out.append(&mut self.link().tx);
     }
 
     /// Preserve wire order through device backpressure and recycle completed frames.
@@ -965,7 +1103,7 @@ impl NetStack {
     }
 
     pub fn take_tcp_incidents(&self) -> TcpIncidents {
-        std::mem::take(&mut self.incidents.lock().unwrap())
+        std::mem::take(&mut self.incidents())
     }
 
     // --- the socket calls ----------------------------------------------------------------------
@@ -977,11 +1115,11 @@ impl NetStack {
         }
         let kind = match (kind, proto) {
             (SOCK_STREAM, 0 | 6) => Kind::Tcp(Box::new(Tcp::new())),
-            (SOCK_DGRAM, 0 | 17) => Kind::Udp(Udp { remote: None, queue: VecDeque::new(), queued: 0, broadcast: false, multicast_groups: Vec::new() }),
+            (SOCK_DGRAM, 0 | 17) => Kind::Udp(Udp { remote: None, queue: VecDeque::new(), queued: 0, queue_cap: UDP_QUEUE_BYTES, broadcast: false, multicast_groups: Vec::new() }),
             (SOCK_STREAM | SOCK_DGRAM, _) => return -EPROTONOSUPPORT,
             _ => return -EINVAL,
         };
-        self.table.write().unwrap().insert(Sock {
+        self.write_table().insert(Sock {
             kind, local: ([0; 4], 0), bound: false, reuse: false,
             user_open: true, error: 0, retired: false,
         }) as i32
@@ -989,19 +1127,19 @@ impl NetStack {
 
     pub fn bind(&self, id: u32, ip_be: u32, port: u16) -> i32 {
         let ip = ip_of(ip_be);
-        if ip != [0; 4] && !self.link.lock().unwrap().is_local(ip) {
+        if ip != [0; 4] && !self.link().is_local(ip) {
             return -EADDRNOTAVAIL;
         }
-        let mut table = self.table.write().unwrap();
+        let mut table = self.write_table();
         let Some(entry) = table.get(id) else { return -EBADF };
-        let mut sock = entry.data.lock().unwrap();
+        let mut sock = entry.lock();
         table.bind(id, &mut sock, (ip, port)).err().unwrap_or(0)
     }
 
     pub fn listen(&self, id: u32, backlog: i32) -> i32 {
-        let mut table = self.table.write().unwrap();
+        let mut table = self.write_table();
         let Some(entry) = table.get(id) else { return -EBADF };
-        let mut sock = entry.data.lock().unwrap();
+        let mut sock = entry.lock();
         if !sock.is_tcp() {
             return -EOPNOTSUPP;
         }
@@ -1019,15 +1157,15 @@ impl NetStack {
     }
 
     pub fn accept(&self, id: u32, out: &mut (u32, u16)) -> i32 {
-        let table = self.table.read().unwrap();
+        let table = self.read_table();
         let Some(entry) = table.get(id) else { return -EBADF };
-        let mut sock = entry.data.lock().unwrap();
+        let mut sock = entry.lock();
         let Some(tcp) = sock.tcp_mut() else { return -EBADF };
         if tcp.state != TcpState::Listen { return -EINVAL; }
         while let Some(child) = tcp.accept_q.pop_front() {
             tcp.children.remove(&child);
             let Some(connection) = table.get(child) else { continue };
-            let mut socket = connection.data.lock().unwrap();
+            let mut socket = connection.lock_nested(&table);
             if socket.tcp().unwrap().dead { continue; }
             socket.user_open = true;
             let tcp = socket.tcp_mut().unwrap();
@@ -1042,9 +1180,9 @@ impl NetStack {
     pub fn connect(&self, id: u32, ip_be_: u32, port: u16) -> i32 {
         let remote = (ip_of(ip_be_), port);
         if port == 0 || remote.0 == [0; 4] { return -EINVAL; }
-        let mut table = self.table.write().unwrap();
+        let mut table = self.write_table();
         let Some(entry) = table.get(id) else { return -EBADF };
-        let mut sock = entry.data.lock().unwrap();
+        let mut sock = entry.lock();
         if !sock.bound {
             if let Err(e) = table.bind(id, &mut sock, ([0; 4], 0)) { return e; }
         }
@@ -1058,7 +1196,7 @@ impl NetStack {
             TcpState::Listen | TcpState::Closed => return -EINVAL,
             _ => return -EISCONN,
         }
-        let local = (self.link.lock().unwrap().source_ip(remote.0, sock.local.0), sock.local.1);
+        let local = (self.link().source_ip(remote.0, sock.local.0), sock.local.1);
         if table.connections.contains_key(&(local, remote)) { return -EADDRINUSE; }
         table.connections.insert((local, remote), id);
         sock.local = local;
@@ -1075,7 +1213,7 @@ impl NetStack {
         drop(sock);
         drop(table);
         self.run_loopback();
-        let mut sock = entry.data.lock().unwrap();
+        let mut sock = entry.lock();
         if sock.tcp().unwrap().state == TcpState::Established {
             0
         } else if sock.error != 0 {
@@ -1088,12 +1226,12 @@ impl NetStack {
     /// Queue bytes, returning -EAGAIN when the send ring is full.
     pub fn send(&self, id: u32, data: &[u8], dst: Option<(u32, u16)>) -> isize {
         let Some(entry) = self.socket(id) else { return -EBADF as isize };
-        let mut sock = entry.data.lock().unwrap();
+        let mut sock = entry.lock();
         if !sock.user_open { return -EBADF as isize; }
         if !sock.is_tcp() && !sock.bound {
             drop(sock);
-            let mut table = self.table.write().unwrap();
-            sock = entry.data.lock().unwrap();
+            let mut table = self.write_table();
+            sock = entry.lock();
             if !sock.user_open { return -EBADF as isize; }
             if !sock.bound {
                 if let Err(e) = table.bind(id, &mut sock, ([0; 4], 0)) { return e as isize; }
@@ -1104,7 +1242,7 @@ impl NetStack {
             if data.len() > UDP_MAX_PAYLOAD { return -EMSGSIZE as isize; }
             let dst = dst.filter(|d| d.1 != 0).map(|(ip, port)| (ip_of(ip), port)).or(udp.remote);
             let Some(remote) = dst else { return -EDESTADDRREQ as isize };
-            let src = self.link.lock().unwrap().source_ip(remote.0, local.0);
+            let src = self.link().source_ip(remote.0, local.0);
             let frame = self.pool.frame(42).udp((src, local.1), remote, data);
             self.route(frame, src, remote.0, IP_PROTO_UDP);
             drop(sock);
@@ -1125,7 +1263,7 @@ impl NetStack {
             _ => return -EPIPE as isize,
         }
         let tcp = sock.tcp_mut().unwrap();
-        let n = data.len().min(TX_CAP - tcp.tx.len());
+        let n = data.len().min(tcp.tx_cap.saturating_sub(tcp.tx.len()));
         if n == 0 {
             return if data.is_empty() { 0 } else { -EAGAIN as isize };
         }
@@ -1140,7 +1278,7 @@ impl NetStack {
     /// Copy the readable prefix or one datagram. An empty live socket returns -EAGAIN.
     pub fn recv(&self, id: u32, out: &mut [u8], flags: i32, from: &mut (u32, u16)) -> isize {
         let Some(entry) = self.socket(id) else { return -EBADF as isize };
-        let mut sock = entry.data.lock().unwrap();
+        let mut sock = entry.lock();
         if !sock.user_open { return -EBADF as isize; }
         let local = sock.local;
         if let Kind::Udp(udp) = &mut sock.kind {
@@ -1172,13 +1310,16 @@ impl NetStack {
             };
         }
         let n = out.len().min(tcp.ready);
-        copy_ring(&tcp.rx, 0, &mut out[..n]);
+        let (rx, out) = (&tcp.rx, &mut out[..n]);
+        assert!(out.len() <= rx.len());
+        copy_ring(rx, 0, out);
         if flags & MSG_PEEK == 0 {
             tcp.rx.drain(..n);
             tcp.ready -= n;
             let window = tcp.window();
             if tcp.synchronized() && (window >= tcp.adv_wnd + WINDOW_UPDATE || (tcp.adv_wnd < MSS && window >= MSS)) {
                 self.ack(local, tcp);
+                self.timers().set(id, Some(tcp));
                 drop(sock);
                 self.run_loopback();
             }
@@ -1189,7 +1330,7 @@ impl NetStack {
     /// Stop reading (0), writing (1), or both (2). FIN follows queued bytes.
     pub fn shutdown(&self, id: u32, how: i32) -> i32 {
         let Some(entry) = self.socket(id) else { return -ENOTCONN };
-        let mut sock = entry.data.lock().unwrap();
+        let mut sock = entry.lock();
         let old = sock.events();
         let local = sock.local;
         let Some(tcp) = sock.tcp_mut() else { return -ENOTCONN };
@@ -1214,9 +1355,9 @@ impl NetStack {
 
     /// Release the descriptor. Outstanding data and FIN finish in the background.
     pub fn close(&self, id: u32) -> i32 {
-        let mut table = self.table.write().unwrap();
+        let mut table = self.write_table();
         let Some(entry) = table.get(id) else { return -EBADF };
-        let mut sock = entry.data.lock().unwrap();
+        let mut sock = entry.lock();
         if !sock.user_open { return -EBADF; }
         sock.user_open = false;
         let local = sock.local;
@@ -1225,11 +1366,11 @@ impl NetStack {
                 TcpState::Listen => {
                     for child in tcp.children.drain() {
                         let Some(connection) = table.get(child) else { continue };
-                        let mut data = connection.data.lock().unwrap();
+                        let mut data = connection.lock_nested(&table);
                         data.tcp_mut().unwrap().parent = None;
                         self.reset(&mut data, 0);
                         table.unlink(child, &mut data);
-                        self.timers.lock().unwrap().set(child, None);
+                        self.timers().set(child, None);
                     }
                 }
                 TcpState::Closed | TcpState::SynSent | TcpState::TimeWait => {}
@@ -1245,7 +1386,7 @@ impl NetStack {
         }
         if sock.tcp().is_none_or(|t| matches!(t.state, TcpState::Closed | TcpState::SynSent | TcpState::TimeWait | TcpState::Listen)) {
             table.unlink(id, &mut sock);
-            self.timers.lock().unwrap().set(id, None);
+            self.timers().set(id, None);
             entry.changed.notify_all();
             self.poll.signal();
         } else {
@@ -1259,7 +1400,7 @@ impl NetStack {
 
     pub fn poll_events(&self, id: u32, want: i16) -> i16 {
         let Some(entry) = self.socket(id) else { return POLLERR | POLLHUP };
-        let events = entry.data.lock().unwrap().events();
+        let events = entry.lock().events();
         events & (want | POLLERR | POLLHUP)
     }
 
@@ -1271,7 +1412,7 @@ impl NetStack {
             return self.poll.wait(id & !POLL_SET, deadline);
         }
         let Some(entry) = self.socket(id) else { return POLLERR | POLLHUP };
-        let mut sock = entry.data.lock().unwrap();
+        let mut sock = entry.lock();
         loop {
             let ready = sock.events() & (want | POLLERR | POLLHUP);
             if ready != 0 { return ready; }
@@ -1298,8 +1439,22 @@ impl NetStack {
             ms.store(val as i32, Ordering::Relaxed);
             return 0;
         }
-        let mut sock = entry.data.lock().unwrap();
+        let mut sock = entry.lock();
         match opt {
+            OPT_SNDBUF => {
+                let old = sock.events();
+                let Some(tcp) = sock.tcp_mut() else { return 0 };
+                if val < 0 { return tcp.tx_cap as i32; }
+                tcp.tx_cap = (val.min(TX_CAP as i64) as usize).max(TX_MIN);
+                self.publish(id, &entry, &sock, old);
+                0
+            }
+            OPT_RCVBUF => {
+                let Kind::Udp(udp) = &mut sock.kind else { return if val < 0 { RX_CAP as i32 } else { 0 } };
+                if val < 0 { return udp.queue_cap as i32; }
+                udp.queue_cap = (val.min(UDP_QUEUE_MAX as i64) as usize).max(UDP_QUEUE_MIN);
+                0
+            }
             OPT_TYPE => if sock.is_tcp() { SOCK_STREAM } else { SOCK_DGRAM },
             OPT_TAKE_ERROR => std::mem::take(&mut sock.error),
             OPT_REUSEADDR => {
@@ -1329,12 +1484,12 @@ impl NetStack {
     #[inline(never)]
     pub fn get_addr(&self, id: u32, peer: u32, out: &mut (u32, u16)) -> i32 {
         let Some(entry) = self.socket(id) else { return -EBADF };
-        let sock = entry.data.lock().unwrap();
+        let sock = entry.lock();
         let addr = if peer == 0 {
             // UDP keeps the original bind for reconnects and sendto. Report
             // the same route-selected address that send_datagram will use.
             Some(match &sock.kind {
-                Kind::Udp(Udp { remote: Some((ip, _)), .. }) => (self.link.lock().unwrap().source_ip(*ip, sock.local.0), sock.local.1),
+                Kind::Udp(Udp { remote: Some((ip, _)), .. }) => (self.link().source_ip(*ip, sock.local.0), sock.local.1),
                 _ => sock.local,
             })
         } else {
@@ -1355,7 +1510,7 @@ impl NetStack {
 
     /// Includes connections closing in the background.
     pub fn socket_count(&self) -> usize {
-        let table = self.table.read().unwrap();
+        let table = self.read_table();
         table.slots.len() - table.free.len()
     }
 }
@@ -1560,14 +1715,14 @@ impl Link {
 impl NetStack {
     fn route(&self, mut frame: FrameBuf, src: [u8; 4], dst: [u8; 4], proto: u8) {
         frame.ipv4(src, dst, proto, self.ident.fetch_add(1, Ordering::Relaxed) as u16);
-        let mut link = self.link.lock().unwrap();
+        let mut link = self.link();
         link.now = self.now() / MS;
         link.send_ip(self, dst, frame, false);
     }
 
     fn run_loopback(&self) {
         loop {
-            let mut link = self.link.lock().unwrap();
+            let mut link = self.link();
             if let Some(frame) = link.loopback.pop_front() {
                 drop(link);
                 self.input(&frame.0);
@@ -1587,13 +1742,30 @@ impl NetStack {
         }
         match [f[12], f[13]] {
             [0x08, 0x06] => {
-                let mut link = self.link.lock().unwrap();
+                let mut link = self.link();
                 link.now = self.now() / MS;
                 link.input_arp(&self.pool, &f[14..]);
             }
             [0x08, 0x00] => self.input_ipv4(&f[14..], false),
             _ => {}
         }
+    }
+
+    /// Queues a datagram on one socket, unless its address, groups, peer or queue refuse it.
+    fn queue_udp(&self, id: u32, entry: &Socket, from: Addr, dst: [u8; 4], mcast: bool, payload: &[u8]) {
+        let mut sock = entry.lock();
+        let old = sock.events();
+        let ip = sock.local.0;
+        let Kind::Udp(udp) = &mut sock.kind else { return };
+        if mcast && ip != [0; 4] && ip != dst && !udp.multicast_groups.contains(&dst) { return; }
+        if udp.remote.is_some_and(|r| r != from) { return; }
+        let size = payload.len().max(1);
+        if udp.queued + size > udp.queue_cap { return; }
+        let mut data = self.pool.frame(0).0;
+        data.extend_from_slice(payload);
+        udp.queue.push_back((from, data));
+        udp.queued += size;
+        self.publish(id, entry, &sock, old);
     }
 
     fn input_ipv4(&self, ip: &[u8], from_tunnel: bool) {
@@ -1615,12 +1787,13 @@ impl NetStack {
         if !no_udp_checksum && l4_checksum(src, dst, ip[9], l4) != 0 {
             return;
         }
-        let mut link = self.link.lock().unwrap();
+        let mut link = self.link();
         let local = link.is_local(dst);
         match ip[9] {
             IP_PROTO_TCP if local && l4.len() >= 20 => {
+                let loopback = link.is_local(src);
                 drop(link);
-                self.tcp_input(src, dst, l4);
+                self.tcp_input(src, dst, l4, loopback);
             }
             IP_PROTO_UDP if l4.len() >= 8 => {
                 let bcast = link.is_subnet_broadcast(dst);
@@ -1639,25 +1812,22 @@ impl NetStack {
                     return;
                 }
                 drop(link);
-                let table = self.table.read().unwrap();
+                let table = self.read_table();
+                let (from, payload) = ((src, sport), &l4[8..len]);
+                if mcast && dport == crate::dns::MDNS_PORT {
+                    // Every socket on the shared port hears the group.
+                    let owners = table.ports.get(&(false, dport)).map_or(&[][..], Vec::as_slice);
+                    let shared: Vec<_> = owners.iter().filter_map(|&id| Some((id, table.get(id)?))).collect();
+                    drop(table);
+                    for (id, entry) in &shared { self.queue_udp(*id, entry, from, dst, mcast, payload); }
+                    return;
+                }
                 let Some(&id) = table.udp.get(&(dst, dport)).or_else(|| table.udp.get(&([0; 4], dport)))
-                    .or_else(|| if bcast || mcast { table.ports.get(&(false, dport))?.first() } else { None })
-                    else { return };
+                    .or_else(|| if bcast || mcast { table.ports.get(&(false, dport)) } else { None })
+                    .and_then(|owners| owners.first()) else { return };
                 let Some(entry) = table.get(id) else { return };
                 drop(table);
-                let mut sock = entry.data.lock().unwrap();
-                let old = sock.events();
-                let ip = sock.local.0;
-                let Kind::Udp(udp) = &mut sock.kind else { return };
-                if mcast && ip != [0; 4] && ip != dst && !udp.multicast_groups.contains(&dst) { return; }
-                if udp.remote.is_some_and(|r| r != (src, sport)) { return; }
-                let size = (len - 8).max(1);
-                if udp.queued + size > UDP_QUEUE_BYTES { return; }
-                let mut data = self.pool.frame(0).0;
-                data.extend_from_slice(&l4[8..len]);
-                udp.queue.push_back(((src, sport), data));
-                udp.queued += size;
-                self.publish(id, &entry, &sock, old);
+                self.queue_udp(id, &entry, from, dst, mcast, payload);
             }
             _ => {}
         }
@@ -1674,8 +1844,9 @@ struct Options {
 }
 
 impl Options {
+    #[cfg_attr(relax, relax::no_panic, relax::no_alloc, relax::no_lock)]
     fn parse(mut bytes: &[u8]) -> Self {
-        let mut result = Self::default();
+        let mut result = Self { mss: None, scale: None, sack: false, blocks: [Block { start: 0, end: 0 }; 4], count: 0 };
         while let Some(&kind) = bytes.first() {
             if kind == 0 { break; }
             if kind == 1 {
@@ -1691,7 +1862,7 @@ impl Options {
                 (4, 2) => result.sack = true,
                 (5, 10 | 18 | 26 | 34) => {
                     for block in opt[2..].chunks_exact(8) {
-                        if result.count == result.blocks.len() { break; }
+                        if result.count >= result.blocks.len() { break; }
                         result.blocks[result.count] = Block {
                             start: u32::from_be_bytes(block[..4].try_into().unwrap()),
                             end: u32::from_be_bytes(block[4..].try_into().unwrap()),
@@ -1741,7 +1912,9 @@ impl NetStack {
         f.resize(34 + header, 0);
         if let Some((ring, offset, n)) = data {
             f.resize(34 + header + n, 0);
-            copy_ring(ring, offset, &mut f[34 + header..]);
+            let out = &mut f[34 + header..];
+            assert!(out.len() <= ring.len() && offset <= ring.len() - out.len());
+            copy_ring(ring, offset, out);
         }
         let t = &mut f[34..];
         t[..2].copy_from_slice(&local.1.to_be_bytes());
@@ -1758,7 +1931,7 @@ impl NetStack {
 
     fn syn(&self, local: Addr, tcp: &mut Tcp) {
         let active = tcp.state == TcpState::SynSent;
-        let mss = self.link.lock().unwrap().mss_for_dst(tcp.remote.0);
+        let mss = self.link().mss_for_dst(tcp.remote.0);
         let options = Options {
             mss: Some(mss), scale: (active || tcp.peer_scale.is_some()).then_some(WINDOW_SCALE),
             sack: active || tcp.sack, ..Options::default()
@@ -1813,7 +1986,7 @@ impl NetStack {
     fn retransmit(&self, local: Addr, tcp: &mut Tcp, reason: Loss) {
         if let Some(block) = tcp.congestion.retransmit(self.now(), tcp.snd_nxt, reason) {
             if matches!(reason, Loss::Fast | Loss::Rack) {
-                self.incidents.lock().unwrap().fast_retransmits += 1;
+                self.incidents().fast_retransmits += 1;
             }
             self.data(local, tcp, block.start, block.len(), 0);
         }
@@ -1822,14 +1995,14 @@ impl NetStack {
     fn output(&self, local: Addr, tcp: &mut Tcp, probe: bool) {
         if !tcp.synchronized() { return; }
         let now = self.now();
-        let scheduled = tcp.pace_ns.take();
+        let mut scheduled = tcp.pace_ns.take();
         if tcp.snd_wnd == 0 {
             if tcp.zero_since.is_none() {
                 tcp.zero_since = Some(now);
-                self.incidents.lock().unwrap().zero_windows += 1;
+                self.incidents().zero_windows += 1;
             }
         } else if let Some(at) = tcp.zero_since.take() {
-            let mut incidents = self.incidents.lock().unwrap();
+            let mut incidents = self.incidents();
             incidents.reopened += 1;
             incidents.max_zero_ms = incidents.max_zero_ms.max(now.saturating_sub(at) / MS);
             if tcp.probe_pending && !tcp.fin_sent && tcp.sent_data() == 1 {
@@ -1845,8 +2018,13 @@ impl NetStack {
         }
         let sent = tcp.sent_data();
         let unsent = tcp.tx.len().saturating_sub(sent);
-        let room = (tcp.snd_wnd as usize).saturating_sub(sent)
+        let mut room = (tcp.snd_wnd as usize).saturating_sub(sent)
             .min(tcp.congestion.cwnd.saturating_sub(tcp.congestion.in_flight));
+        // Sender silly-window avoidance (RFC 1122 4.2.3.4): a window that cuts a segment
+        // short sends full segments only, and waits for the ACK that is due for the rest.
+        if room < unsent && (sent > 0 || room >= tcp.peer_mss) {
+            room -= room % tcp.peer_mss;
+        }
         if unsent > 0 && !tcp.fin_sent {
             if room == 0 {
                 if sent == 0 && tcp.snd_wnd == 0 {
@@ -1855,25 +2033,37 @@ impl NetStack {
                         self.data(local, tcp, tcp.snd_una, 1, 0);
                         tcp.snd_nxt = tcp.snd_una.wrapping_add(1);
                         tcp.probe_pending = true;
-                        self.incidents.lock().unwrap().probes += 1;
+                        self.incidents().probes += 1;
                     }
                 }
                 return;
             }
-            let loopback = self.link.lock().unwrap().is_local(tcp.remote.0);
+            let (loopback, link_mbps) = {
+                let link = self.link();
+                (link.is_local(tcp.remote.0), link.cfg.link_speed_mbps)
+            };
             if !loopback && now < tcp.congestion.next_tx_ns {
                 tcp.pace_ns = Some(tcp.congestion.next_tx_ns);
                 return;
             }
-            let n = unsent.min(room).min(tcp.peer_mss);
-            let seq = tcp.snd_nxt;
-            self.data(local, tcp, seq, n, if n == unsent { TCP_PSH } else { 0 });
-            tcp.congestion.sent(seq, n, now, scheduled);
-            tcp.snd_nxt = seq.wrapping_add(n as u32);
+            // A fresh flight can leave together. Charge every byte to the
+            // send clock so a long transfer keeps its pacing after the burst.
+            let burst = if sent == 0 && scheduled.is_none() && !loopback { INITIAL_BURST } else { 1 };
+            let bytes = unsent.min(room).min(burst * tcp.peer_mss);
+            let mut written = 0;
+            while written < bytes {
+                let n = (bytes - written).min(tcp.peer_mss);
+                let seq = tcp.snd_nxt;
+                written += n;
+                self.data(local, tcp, seq, n, if written == unsent { TCP_PSH } else { 0 });
+                tcp.congestion.sent(seq, n, now, scheduled, link_mbps);
+                tcp.snd_nxt = seq.wrapping_add(n as u32);
+                scheduled = Some(tcp.congestion.next_tx_ns);
+            }
             tcp.deadline.get_or_insert(now + tcp.rto);
-            if n < unsent {
-                if n < room && !loopback {
-                    tcp.pace_ns = Some(tcp.congestion.next_tx_ns);
+            if written < unsent {
+                if written < room && !loopback {
+                    tcp.pace_ns = scheduled;
                 }
                 return; // loopback is clocked by its synchronous ACKs
             }
@@ -1893,7 +2083,8 @@ impl NetStack {
 }
 
 impl NetStack {
-    fn tcp_input(&self, src: [u8; 4], dst: [u8; 4], t: &[u8]) {
+    #[cfg_attr(relax, relax::requires(t.len() >= 20))]
+    fn tcp_input(&self, src: [u8; 4], dst: [u8; 4], t: &[u8], loopback: bool) {
         let remote = (src, u16::from_be_bytes([t[0], t[1]]));
         let local = (dst, u16::from_be_bytes([t[2], t[3]]));
         let off = usize::from(t[12] >> 4) * 4;
@@ -1904,24 +2095,24 @@ impl NetStack {
             flags: t[13], window: u16::from_be_bytes([t[14], t[15]]),
             options: Options::parse(&t[20..off]), data: &t[off..],
         };
-        let table = self.table.read().unwrap();
+        let table = self.read_table();
         if let Some(&id) = table.connections.get(&(local, remote)) {
             let entry = table.get(id).unwrap();
             drop(table);
-            let mut sock = entry.data.lock().unwrap();
+            let mut sock = entry.lock();
             if sock.retired { return; }
             let old = sock.events();
             let handshake = sock.tcp().unwrap().state == TcpState::SynRcvd;
-            self.tcp_segment(&mut sock, packet);
+            self.tcp_segment(&mut sock, packet, loopback);
             self.publish(id, &entry, &sock, old);
             let tcp = sock.tcp().unwrap();
             let parent = tcp.parent.filter(|_| handshake && tcp.state == TcpState::Established);
             let ended = tcp.state == TcpState::Closed;
             drop(sock);
             if let Some(parent) = parent {
-                let table = self.table.read().unwrap();
+                let table = self.read_table();
                 if let Some(listener) = table.get(parent) {
-                    let mut data = listener.data.lock().unwrap();
+                    let mut data = listener.lock();
                     let old = data.events();
                     if let Some(tcp) = data.tcp_mut().filter(|t| t.children.contains(&id)) {
                         if table.get(id).is_some_and(|s| Arc::ptr_eq(&s, &entry)) {
@@ -1941,7 +2132,7 @@ impl NetStack {
             self.rst(local, remote, ack, None);
             return;
         }
-        let mut table = self.table.write().unwrap();
+        let mut table = self.write_table();
         if table.connections.contains_key(&(local, remote)) { return; }
         let listener = table.listeners.get(&local).or_else(|| table.listeners.get(&([0; 4], local.1))).copied();
         let Some(parent) = listener.filter(|_| flags & TCP_SYN != 0) else {
@@ -1951,7 +2142,7 @@ impl NetStack {
             return;
         };
         let entry = table.get(parent).unwrap();
-        let mut listener = entry.data.lock().unwrap();
+        let mut listener = entry.lock();
         let queue = listener.tcp_mut().unwrap();
         if queue.children.len() >= queue.backlog { return; }
         let mut tcp = Tcp::new();
@@ -1961,9 +2152,10 @@ impl NetStack {
         tcp.snd_una = tcp.iss;
         tcp.snd_nxt = tcp.iss.wrapping_add(1);
         tcp.snd_wnd = u32::from(window);
-        tcp.peer_mss = options.mss.unwrap_or(536).clamp(64, self.link.lock().unwrap().mss_for_dst(remote.0));
+        tcp.peer_mss = options.mss.unwrap_or(536).clamp(64, self.link().mss_for_dst(remote.0));
         tcp.peer_scale = options.scale;
         tcp.sack = options.sack;
+        tcp.tx_cap = queue.tx_cap;
         tcp.rcv_nxt = seq.wrapping_add(1);
         tcp.parent = Some(parent);
         tcp.syn_ns = self.now();
@@ -1976,10 +2168,10 @@ impl NetStack {
         });
         queue.children.insert(id);
         table.connections.insert((local, remote), id);
-        self.timers.lock().unwrap().set(id, deadline);
+        self.timers().schedule(id, deadline);
     }
 
-    fn tcp_segment(&self, sock: &mut Sock, packet: Segment<&[u8]>) {
+    fn tcp_segment(&self, sock: &mut Sock, packet: Segment<&[u8]>, loopback: bool) {
         let Segment { seq, ack, flags, window, options, data } = packet;
         let now = self.now();
         let local = sock.local;
@@ -1997,7 +2189,7 @@ impl NetStack {
             }
             if flags & TCP_SYN == 0 || !ack_ok { return; }
             tcp.rcv_nxt = seq.wrapping_add(1);
-            tcp.peer_mss = options.mss.unwrap_or(536).clamp(64, self.link.lock().unwrap().mss_for_dst(tcp.remote.0));
+            tcp.peer_mss = options.mss.unwrap_or(536).clamp(64, self.link().mss_for_dst(tcp.remote.0));
             tcp.peer_scale = options.scale;
             tcp.sack = options.sack;
             tcp.established(now, ack, u32::from(window));
@@ -2057,7 +2249,8 @@ impl NetStack {
                 tcp.snd_wnd = was.saturating_sub(ack.wrapping_sub(old));
             }
             let sacks = if tcp.sack { &options.blocks[..options.count] } else { &[] };
-            let partial = tcp.congestion.ack(old, ack, tcp.snd_nxt, sacks, now);
+            let acked = tcp.congestion.ack(old, ack, tcp.snd_nxt, sacks, now);
+            let mut repair = acked.repair;
             if old != ack {
                 let fin_acked = tcp.fin_sent && ack == tcp.snd_nxt;
                 let n = ack.wrapping_sub(old) as usize - usize::from(fin_acked);
@@ -2081,28 +2274,40 @@ impl NetStack {
                         _ => {}
                     }
                 }
-                if partial { self.retransmit(local, tcp, Loss::Fast); }
-            } else if data.is_empty() && flags & TCP_FIN == 0 && tcp.snd_nxt != tcp.snd_una && window != 0 && window == was {
+            } else if data.is_empty() && flags & TCP_FIN == 0 && tcp.snd_nxt != tcp.snd_una && window != 0 && window == was
+                // A duplicate the peer reports (DSACK), one during recovery, or one that SACKs
+                // nothing new is no sign of a loss.
+                && !acked.dsack && !tcp.congestion.in_recovery() && (!tcp.sack || acked.sacked) {
                 tcp.dup_acks = tcp.dup_acks.saturating_add(1);
-                if tcp.dup_acks == 3 {
-                    self.retransmit(local, tcp, Loss::Fast);
-                }
+                repair |= tcp.dup_acks == 3;
             }
+            if repair { self.retransmit(local, tcp, Loss::Fast); }
         }
         if !data.is_empty() || flags & TCP_FIN != 0 {
+            // Only the first in-order segment of a pair may wait. A hole
+            // (including filling one) needs an immediate ACK for recovery.
+            let defer = !loopback && flags & (TCP_PSH | TCP_FIN) == 0 && tcp.ack_ns.is_none()
+                && seq == tcp.rcv_nxt && tcp.ranges.is_empty() && tcp.pending_fin.is_none();
             if matches!(tcp.state, TcpState::Established | TcpState::FinWait1 | TcpState::FinWait2) {
                 tcp.receive(seq, data, flags & TCP_FIN != 0, now);
-            } else if tcp.state == TcpState::TimeWait && flags & TCP_FIN != 0 {
-                tcp.deadline = Some(now + TIME_WAIT_MS * MS);
+                if defer && tcp.window() >= MSS && tcp.rcv_nxt == seq.wrapping_add(len) {
+                    tcp.ack_ns = Some(now + ACK_DELAY_NS);
+                } else {
+                    self.ack(local, tcp);
+                }
+            } else {
+                if tcp.state == TcpState::TimeWait && flags & TCP_FIN != 0 {
+                    tcp.deadline = Some(now + TIME_WAIT_MS * MS);
+                }
+                self.ack(local, tcp);
             }
-            self.ack(local, tcp);
         }
         self.output(local, tcp, false);
     }
 
     fn reap(&self, id: u32, entry: &Arc<Socket>) {
-        let mut table = self.table.write().unwrap();
-        let mut sock = entry.data.lock().unwrap();
+        let mut table = self.write_table();
+        let mut sock = entry.lock();
         if sock.retired || sock.tcp().is_none_or(|t| t.state != TcpState::Closed) { return; }
         let key = (sock.local, sock.tcp().unwrap().remote);
         if table.connections.get(&key) == Some(&id) {
@@ -2110,7 +2315,7 @@ impl NetStack {
         }
         if !sock.user_open {
             table.unlink(id, &mut sock);
-            self.timers.lock().unwrap().set(id, None);
+            self.timers().set(id, None);
         }
     }
 
@@ -2119,7 +2324,7 @@ impl NetStack {
         self.advance_clock(now);
         let now = self.now();
         {
-            let mut link = self.link.lock().unwrap();
+            let mut link = self.link();
             if let Some(port) = link.wg.as_ref().map(|w| w.listen_port) {
                 link.now = now / MS;
                 let rand = link.wg_rand64();
@@ -2128,10 +2333,10 @@ impl NetStack {
             }
         }
         loop {
-            let next = self.timers.lock().unwrap().heap.first().copied();
+            let next = self.timers().heap.first().copied();
             let Some((at, id)) = next.filter(|&(at, _)| at <= now) else { break };
             let Some(entry) = self.socket(id) else { continue };
-            let mut sock = entry.data.lock().unwrap();
+            let mut sock = entry.lock();
             if sock.retired || sock.tcp().and_then(Tcp::next_deadline) != Some(at) { continue; }
             let old = sock.events();
             self.timer(&mut sock, now);
@@ -2141,13 +2346,17 @@ impl NetStack {
             if ended { self.reap(id, &entry); }
         }
         self.run_loopback();
-        self.timers.lock().unwrap().heap.first().map_or(1000 * MS, |(at, _)| at.saturating_sub(now))
+        self.timers().heap.first().map_or(1000 * MS, |(at, _)| at.saturating_sub(now))
     }
 
     fn timer(&self, sock: &mut Sock, now: u64) {
         let local = sock.local;
         let user_open = sock.user_open;
         let tcp = sock.tcp_mut().unwrap();
+        if tcp.ack_ns.is_some_and(|at| at <= now) {
+            self.ack(local, tcp);
+            return;
+        }
         if let Some(deadline) = tcp.deadline.filter(|&d| d <= now) {
             tcp.deadline = None;
             match tcp.state {
@@ -2179,14 +2388,14 @@ impl NetStack {
                     tcp.deadline = Some(now + tcp.rto);
                     if closed && tcp.probe_pending {
                         self.data(local, tcp, tcp.snd_una, 1, 0);
-                        self.incidents.lock().unwrap().probes += 1;
+                        self.incidents().probes += 1;
                     } else if tcp.sent_data() > 0 {
                         if !closed {
-                            let mut incidents = self.incidents.lock().unwrap();
+                            let mut incidents = self.incidents();
                             incidents.timeouts += 1;
                             incidents.max_retry_wait_ms = incidents.max_retry_wait_ms.max(wait);
                             incidents.max_outstanding = incidents.max_outstanding.max(tcp.sent_data());
-                            tcp.congestion.timeout();
+                            tcp.congestion.timeout(now);
                         }
                         self.retransmit(local, tcp, Loss::Timeout);
                     } else if tcp.fin_sent {
@@ -2208,6 +2417,7 @@ impl NetStack {
 }
 
 /// The TCP or UDP checksum with its pseudo-header.
+#[cfg_attr(relax, relax::no_panic, relax::no_alloc, relax::no_lock)]
 fn l4_checksum(src: [u8; 4], dst: [u8; 4], proto: u8, l4: &[u8]) -> u16 {
     let len = (l4.len() as u16).to_be_bytes();
     checksum(&[&src, &dst, &[0, proto, len[0], len[1]], l4])
@@ -2216,6 +2426,7 @@ fn l4_checksum(src: [u8; 4], dst: [u8; 4], proto: u8, l4: &[u8]) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::congestion::RTO_MIN_MS;
 
     const A_MAC: [u8; 6] = [0x52, 0x54, 0, 0x12, 0x34, 0x56];
     const B_MAC: [u8; 6] = [0x52, 0x54, 0, 0x12, 0x34, 0x02];
@@ -2263,18 +2474,20 @@ mod tests {
                         self.lost += 1;
                     } else {
                         b.receive_frame(&f, clock);
-                        b.take_tx(&mut next_b);
                     }
                 }
+                b.finish_rx_batch();
+                b.take_tx(&mut next_b);
                 for f in from_b.drain(..) {
                     self.sent += 1;
                     if lose(self.sent, &f) {
                         self.lost += 1;
                     } else {
                         a.receive_frame(&f, clock);
-                        a.take_tx(&mut next_a);
                     }
                 }
+                a.finish_rx_batch();
+                a.take_tx(&mut next_a);
                 from_a = next_a;
                 from_b = next_b;
             }
@@ -2333,20 +2546,20 @@ mod tests {
     #[test]
     fn newreno_backoff_and_partial_sack_preserve_sequence_space() {
         let mut cc = Congestion::new();
-        cc.established(MSS, Some(1_200_000));
+        cc.established(MSS, false, Some(1_200_000));
         assert_eq!((cc.srtt_us, cc.rttvar_us), (1200, 600));
-        cc.sent(0, 1000, 0, None);
-        cc.sent(1000, 500, MS, None);
+        cc.sent(0, 1000, 0, None, 0);
+        cc.sent(1000, 500, MS, None, 0);
         cc.ack(0, 0, 1500, &[Block { start: 500, end: 1250 }], 2 * MS);
         assert_eq!(cc.in_flight, 750);
         let head = cc.retransmit(3 * MS, 1500, Loss::Fast).unwrap();
         assert_eq!(head, Block { start: 0, end: 500 });
         assert!(cc.cwnd < 10 * MSS);
-        assert!(cc.ack(0, 1250, 1500, &[], 4 * MS));
+        assert!(cc.ack(0, 1250, 1500, &[], 4 * MS).repair);
         assert_eq!(cc.in_flight, 250);
         let tail = cc.retransmit(4 * MS, 1500, Loss::Fast).unwrap();
         assert_eq!(tail, Block { start: 1250, end: 1500 });
-        cc.timeout();
+        cc.timeout(5 * MS);
         assert_eq!(cc.cwnd, MSS);
         assert_eq!(cc.ssthresh, 2 * MSS);
     }
@@ -2397,7 +2610,7 @@ mod tests {
         let mut out = Vec::new();
         assert_eq!(a.send(client, bytes, None), bytes.len() as isize);
         a.take_tx(&mut out);
-        assert_eq!(out.len(), 1);
+        assert_eq!(out.len(), bytes.len().div_ceil(MSS).min(INITIAL_BURST));
         while out.len() < bytes.len().div_ceil(MSS) {
             let delay = a.poll_timers_ns(a.now());
             assert!(delay > 0 && delay < MS);
@@ -2410,6 +2623,102 @@ mod tests {
     }
 
     #[test]
+    fn initial_burst_and_cumulative_acks_at_pairs_batch_end_and_push() {
+        let (a, client, b, _, _) = connected();
+        let start = a.now();
+        let frames = paced_frames(&a, client, &[1; 8 * MSS]);
+        assert!(a.now() - start < MS);
+        let first = u32::from_be_bytes(frames[0][38..42].try_into().unwrap());
+        let mut acks = Vec::new();
+        for (i, frame) in frames.iter().enumerate() {
+            b.receive_frame(frame, a.now());
+            b.take_tx(&mut acks);
+            assert_eq!(acks.len(), [0, 1, 1, 2, 2, 3, 4, 5][i]);
+            if i == 4 {
+                b.finish_rx_batch();
+                b.take_tx(&mut acks);
+                assert_eq!(acks.len(), 3);
+            }
+        }
+        b.finish_rx_batch();
+        b.take_tx(&mut acks);
+        assert_eq!(acks.len(), 5);
+        for (ack, count) in acks.iter().zip([2, 4, 5, 7, 8]) {
+            assert_eq!(ack[47], TCP_ACK);
+            assert_eq!(ack[42..46], first.wrapping_add((count * MSS) as u32).to_be_bytes());
+        }
+    }
+
+    #[test]
+    fn delayed_ack_timer_and_piggyback_cancel_each_other() {
+        let (a, client, b, server, _) = connected();
+        let frames = paced_frames(&a, client, &[2; 3 * MSS]);
+        let now = a.now();
+        b.receive_frame(&frames[0], now);
+        assert_eq!(b.poll_timers_ns(now), 25 * MS);
+        assert_eq!(b.poll_timers_ns(now + ACK_DELAY_NS - 1), 1);
+        let mut out = Vec::new();
+        b.take_tx(&mut out);
+        assert!(out.is_empty());
+        b.poll_timers_ns(now + ACK_DELAY_NS);
+        b.take_tx(&mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0][42..46], frames[1][38..42]);
+        b.receive_frame(&frames[1], b.now());
+        assert_eq!(b.send(server, b"reply", None), 5);
+        b.finish_rx_batch();
+        b.take_tx(&mut out);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[1][42..46], frames[2][38..42]);
+        assert_eq!(&out[1][54..], b"reply");
+        assert!(b.timers.lock().unwrap().pending_acks.is_empty());
+    }
+
+    #[test]
+    fn jitter_does_not_collapse_the_congestion_window() {
+        let (a, client, b, _, _) = connected();
+        let now = a.now();
+        let frames = paced_frames(&a, client, b"request");
+        b.receive_frame(&frames[0], now);
+        let mut acks = Vec::new();
+        b.take_tx(&mut acks);
+        assert_eq!(acks.len(), 1);
+        // The tail probe can fire, but the original RTO remains at 100 ms.
+        assert_eq!(a.poll_timers_ns(now + 25 * MS), 75 * MS);
+        assert_eq!(a.take_tcp_incidents(), TcpIncidents::default());
+        a.receive_frame(&acks[0], a.now());
+        let entry = a.socket(client).unwrap();
+        let sock = entry.data.lock().unwrap();
+        let tcp = sock.tcp().unwrap();
+        assert_eq!(tcp.congestion.in_flight, 0);
+        assert!(tcp.congestion.cwnd >= 10 * MSS);
+    }
+
+    #[test]
+    fn third_duplicate_ack_retransmits_without_waiting_for_a_timer() {
+        let (a, client, b, _, _) = connected();
+        let frames = paced_frames(&a, client, &[0; 5 * MSS]);
+        let mut acks = Vec::new();
+        // The second segment is lost: each later one brings a duplicate SACKing one more.
+        for frame in [&frames[0], &frames[2], &frames[3], &frames[4]] {
+            b.receive_frame(frame, a.now());
+            b.finish_rx_batch();
+            b.take_tx(&mut acks);
+        }
+        assert_eq!(acks.len(), 4);
+        let mut retry = Vec::new();
+        a.receive_frame(&acks[0], a.now());
+        for duplicate in 1..=3 {
+            a.receive_frame(&acks[duplicate], a.now());
+            a.take_tx(&mut retry);
+            assert_eq!(retry.len(), usize::from(duplicate == 3));
+        }
+        assert_eq!(retry[0][38..42], frames[1][38..42]);
+        let t = a.take_tcp_incidents();
+        assert_eq!((t.fast_retransmits, t.timeouts), (1, 0));
+    }
+
+    #[test]
     fn sack_reports_the_recent_range_and_rack_repairs_the_hole() {
         let (a, client, b, server, _) = connected();
         let bytes: Vec<u8> = (0..3 * MSS).map(|i| (i / MSS) as u8).collect();
@@ -2417,6 +2726,7 @@ mod tests {
         let mut acks = Vec::new();
         for index in [0, 2] {
             b.receive_frame(&frames[index], a.now());
+            b.finish_rx_batch();
             b.take_tx(&mut acks);
         }
         let sack = Options::parse(&acks[1][54..]);
@@ -2453,6 +2763,7 @@ mod tests {
         let lost_at = a.now();
         for frame in &frames[..3] {
             b.receive_frame(frame, a.now());
+            b.finish_rx_batch();
             let mut acks = Vec::new();
             b.take_tx(&mut acks);
             for ack in acks {
@@ -2487,22 +2798,27 @@ mod tests {
             let before = allocations();
             let start = a.now();
             assert_eq!(a.send(client, &payload, None), payload.len() as isize);
-            for i in 0..45 {
+            let mut delivered = 0;
+            while delivered < 45 {
                 let mut sent = 0;
                 assert!(a.flush_tx(&mut tx, 1 << 20, |f| {
                     sent += 1;
                     b.receive_frame(f, a.now());
                     0
                 }));
-                assert_eq!(sent, 1);
+                assert_eq!(sent, if delivered == 0 { 4 } else { 1 });
+                delivered += sent;
                 frames += sent;
-                assert_eq!(b.recv(server, &mut read, 0, &mut (0, 0)), MSS as isize);
-                assert_eq!(read, [42; MSS]);
+                b.finish_rx_batch();
+                for _ in 0..sent {
+                    assert_eq!(b.recv(server, &mut read, 0, &mut (0, 0)), MSS as isize);
+                    assert_eq!(read, [42; MSS]);
+                }
                 assert!(b.flush_tx(&mut rx, 1 << 20, |f| {
                     a.receive_frame(f, a.now());
                     0
                 }));
-                if i < 44 {
+                if delivered < 45 {
                     let wait = a.poll_timers_ns(a.now());
                     assert!(wait > 0 && wait < MS);
                     a.poll_timers_ns(a.now() + wait);
@@ -2526,14 +2842,15 @@ mod tests {
         let mut frames = Vec::new();
         let mut acks = Vec::new();
         let mut delivered = 0;
-        for tick in 0..=5 {
+        for tick in 0..=12 {
             a.poll_timers_ns(start + tick * 50_000);
             a.take_tx(&mut frames);
-            assert!(frames.len() <= 11);
+            assert!(frames.len() <= 5);
             delivered += frames.len();
             for frame in frames.drain(..) {
                 b.receive_frame(&frame, a.now());
             }
+            b.finish_rx_batch();
             b.take_tx(&mut acks);
             for ack in acks.drain(..) {
                 a.receive_frame(&ack, a.now());
@@ -2541,6 +2858,42 @@ mod tests {
         }
         assert_eq!(delivered, 45);
         assert_eq!(a.take_tcp_incidents(), TcpIncidents::default());
+    }
+
+    #[test]
+    fn a_segment_is_paced_no_faster_than_its_frame_time_on_the_link() {
+        // (Mbit/s, ns for 1460 bytes and 78 of framing): 0 is a device that has not said, taken
+        // as 1 GbE; 100 Mbit/s is the Rigol's GMAC, 1 GbE the M4's, then 2.5 and 10 GbE.
+        for (mbps, ns) in [(0, 12_304), (100, 123_040), (1000, 12_304), (2500, 4_922), (10_000, 1_231)] {
+            let mut cc = Congestion::new();
+            // A 1 us RTT puts the window's clock (80 ns a segment) below every frame time.
+            cc.established(MSS, true, Some(1000));
+            cc.sent(0, MSS, MS, None, mbps);
+            assert_eq!(cc.next_tx_ns - MS, ns, "{mbps} Mbit/s");
+            cc.sent(MSS as u32, MSS, MS, Some(cc.next_tx_ns), mbps);
+            assert_eq!(cc.next_tx_ns - MS, 2 * ns, "{mbps} Mbit/s");
+        }
+    }
+
+    #[test]
+    fn a_link_speed_change_paces_live_connections() {
+        let (a, client, _b, _, _) = connected();
+        assert_eq!(a.config().link_speed_mbps, 0);
+        // The link comes up at 100 Mbit/s after the connection was made.
+        a.set_link_speed(100);
+        assert_eq!(a.config().link_speed_mbps, 100);
+        assert_eq!(a.send(client, &[1; 6 * MSS], None), 6 * MSS as isize);
+        let mut out = Vec::new();
+        a.take_tx(&mut out);
+        assert_eq!(out.len(), INITIAL_BURST);
+        let start = a.now();
+        assert_eq!(a.poll_timers_ns(start), 4 * 123_040);
+        // The PHY renegotiates 1 GbE mid-transfer: the next segment is charged a tenth.
+        a.set_link_speed(1000);
+        a.poll_timers_ns(start + 4 * 123_040);
+        a.take_tx(&mut out);
+        assert_eq!(out.len(), 5);
+        assert_eq!(a.poll_timers_ns(a.now()), 12_304);
     }
 
     #[test]
@@ -2639,7 +2992,13 @@ mod tests {
         assert_eq!(a.send(client, &bytes[..first], None), first as isize);
         wire.round(a, b, &mut |_, _| false);
         assert_eq!(a.send(client, &bytes[first..], None), (bytes.len() - first) as isize);
-        wire.round(a, b, &mut |_, _| false);
+        // The window takes about 17 ms at 1 GbE: rounds until it is shut.
+        let shut = || a.socket(client).unwrap().data.lock().unwrap().tcp().unwrap().zero_since.is_some();
+        for _ in 0..4 {
+            wire.round(a, b, &mut |_, _| false);
+            if shut() { return; }
+        }
+        panic!("the receive window never closed");
     }
 
     #[test]
@@ -2716,6 +3075,251 @@ mod tests {
         assert_eq!((t.fast_retransmits, t.timeouts, t.zero_windows), (1, 0, 0));
     }
 
+    /// Frames cross in order, `delay` ns each way. `from_a` sees each frame `a` sends and
+    /// keeps it (true) or loses it. A burst ends (the receiver's trailing ACK goes) when the next
+    /// frame is two frame times away. Runs until `done` or the clock reaches `end`.
+    fn delayed(a: &NetStack, b: &NetStack, delay: u64, end: u64, from_a: &mut dyn FnMut(&[u8]) -> bool, done: &mut dyn FnMut() -> bool) {
+        let mut lines: [VecDeque<(u64, Vec<u8>)>; 2] = Default::default();
+        let mut now = a.now().max(b.now());
+        while now < end && !done() {
+            let next = [a, b].map(|stack| now + stack.poll_timers_ns(now));
+            let mut out = Vec::new();
+            a.take_tx(&mut out);
+            lines[0].extend(out.drain(..).filter(|f| from_a(f)).map(|f| (now + delay, f)));
+            b.take_tx(&mut out);
+            lines[1].extend(out.drain(..).map(|f| (now + delay, f)));
+            let arrival = lines.iter().filter_map(|line| line.front().map(|f| f.0));
+            now = arrival.chain(next).min().unwrap().min(end);
+            for (line, to) in lines.iter_mut().zip([b, a]) {
+                let burst = line.front().is_some_and(|f| f.0 <= now);
+                while line.front().is_some_and(|f| f.0 <= now) {
+                    to.receive_frame(&line.pop_front().unwrap().1, now);
+                }
+                if burst && line.front().is_none_or(|f| f.0 > now + 25_000) {
+                    to.finish_rx_batch();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn one_loss_in_a_sack_flight_with_delayed_acks_is_repaired_once() {
+        // 100 us each way; the receiver ACKs every second segment.
+        let (a, b) = stacks();
+        let listener = b.open(2, 1, 0) as u32;
+        assert_eq!((b.bind(listener, 0, 7000), b.listen(listener, 1)), (0, 0));
+        let client = a.open(2, 1, 0) as u32;
+        assert_eq!(a.connect(client, addr(b.config().local_ip), 7000), -EINPROGRESS);
+        let mut server = -EAGAIN;
+        delayed(&a, &b, 100_000, 10 * MS, &mut |_| true, &mut || {
+            server = b.accept(listener, &mut (0, 0));
+            server >= 0
+        });
+        let bytes: Vec<u8> = (0..100 * MSS).map(|i| (i % 251) as u8).collect();
+        assert_eq!(a.send(client, &bytes, None), bytes.len() as isize);
+        let (mut segments, mut got, mut buf) = (0, Vec::new(), vec![0; bytes.len()]);
+        delayed(&a, &b, 100_000, a.now() + 1000 * MS, &mut |f| {
+            segments += usize::from(has_payload(f));
+            !has_payload(f) || segments != 30
+        }, &mut || {
+            let n = b.recv(server as u32, &mut buf, 0, &mut (0, 0));
+            got.extend_from_slice(&buf[..n.max(0) as usize]);
+            got.len() == bytes.len()
+        });
+        assert!(got == bytes, "{} of {} bytes arrived", got.len(), bytes.len());
+        let t = a.take_tcp_incidents();
+        assert_eq!((t.fast_retransmits, t.timeouts, segments), (1, 0, 101));
+        let entry = a.socket(client).unwrap();
+        let sock = entry.data.lock().unwrap();
+        let cc = &sock.tcp().unwrap().congestion;
+        assert!(!cc.in_recovery() && cc.ssthresh >= 6 * MSS && cc.cwnd >= cc.ssthresh, "cwnd {} ssthresh {}", cc.cwnd, cc.ssthresh);
+    }
+
+    #[test]
+    fn duplicate_reports_never_start_a_recovery() {
+        let (a, client, b, server, _) = connected();
+        let frames = paced_frames(&a, client, &[5; 10 * MSS]);
+        let mut acks = Vec::new();
+        for frame in &frames[..6] {
+            b.receive_frame(frame, a.now());
+        }
+        b.finish_rx_batch();
+        b.take_tx(&mut acks);
+        for ack in acks.drain(..) {
+            a.receive_frame(&ack, a.now());
+        }
+        let cwnd = |a: &NetStack| a.socket(client).unwrap().data.lock().unwrap().tcp().unwrap().congestion.cwnd;
+        let before = cwnd(&a);
+        // The fifth segment arrives again (a spurious retransmit), then the peer reports it
+        // four times as a DSACK below its cumulative ACK while the rest is still in flight.
+        b.receive_frame(&frames[4], a.now());
+        b.take_tx(&mut acks);
+        assert_eq!(acks.len(), 1);
+        let entry = b.socket(server).unwrap();
+        let mut sock = entry.data.lock().unwrap();
+        let local = sock.local;
+        let tcp = sock.tcp_mut().unwrap();
+        let start = u32::from_be_bytes(frames[4][38..42].try_into().unwrap());
+        let mut options = Options { count: 1, ..Options::default() };
+        options.blocks[0] = Block { start, end: start.wrapping_add(MSS as u32) };
+        assert!(seq_le(options.blocks[0].end, tcp.rcv_nxt));
+        for _ in 0..4 {
+            let blocks = options.blocks;
+            b.segment(local, tcp.remote, Segment {
+                seq: tcp.snd_nxt, ack: tcp.rcv_nxt, flags: TCP_ACK, window: tcp.advertise(),
+                options: Options { blocks, ..options }, data: None,
+            });
+        }
+        drop(sock);
+        b.take_tx(&mut acks);
+        assert_eq!(acks.len(), 5);
+        let mut out = Vec::new();
+        for ack in &acks {
+            a.receive_frame(ack, a.now());
+            a.take_tx(&mut out);
+        }
+        assert!(out.is_empty(), "{} frames went out for duplicate reports", out.len());
+        assert_eq!(a.take_tcp_incidents().fast_retransmits, 0);
+        let entry = a.socket(client).unwrap();
+        let sock = entry.data.lock().unwrap();
+        let tcp = sock.tcp().unwrap();
+        assert_eq!((tcp.dup_acks, tcp.congestion.in_recovery()), (0, false));
+        assert!(tcp.congestion.cwnd >= before && tcp.snd_nxt != tcp.snd_una);
+    }
+
+    #[test]
+    fn a_late_original_after_a_retransmit_leaves_the_rest_of_the_flight_alone() {
+        let mut cc = Congestion::new();
+        cc.established(MSS, true, Some(200_000));
+        let seg = |i: usize| (i * MSS) as u32;
+        for i in 0..10 {
+            cc.sent(seg(i), MSS, i as u64 * 10_000, None, 0);
+        }
+        // The second segment's SACK makes RACK repair the first; the rest stays in flight.
+        let sack = Block { start: seg(1), end: seg(2) };
+        assert!(!cc.ack(0, 0, seg(10), &[sack], 210_000).repair);
+        let due = cc.rack_ns.unwrap();
+        assert_eq!(cc.retransmit(due, seg(10), Loss::Rack), Some(Block { start: 0, end: seg(1) }));
+        assert!(cc.in_recovery());
+        // Its original was late, not lost: the cumulative ACK comes more than the minimum RTT
+        // after the retransmit. It is a partial ACK, and nothing above it is lost.
+        let late = due + 250_000;
+        assert!(!cc.ack(0, seg(2), seg(10), &[], late).repair);
+        assert_eq!(cc.rack_ns, None);
+        assert_eq!(cc.retransmit(late, seg(10), Loss::Fast), None);
+        assert_eq!(cc.retransmit(late + MS, seg(10), Loss::Rack), None);
+        // After a timeout the same late ACK finds the whole flight lost.
+        cc.timeout(late);
+        assert_eq!(cc.retransmit(late, seg(10), Loss::Timeout), Some(Block { start: seg(2), end: seg(3) }));
+        cc.ack(seg(2), seg(3), seg(10), &[], late + 250_000);
+        assert!(cc.rack_ns.is_some_and(|due| due <= late + 250_000));
+        assert_eq!(cc.retransmit(late + 250_000, seg(10), Loss::Rack), Some(Block { start: seg(3), end: seg(4) }));
+    }
+
+    #[test]
+    fn send_buffer_option_caps_queued_bytes_without_losing_any() {
+        let (a, client, b, server, mut wire) = connected();
+        assert_eq!(a.set_opt(client, OPT_SNDBUF, -1), TX_CAP as i32);
+        assert_eq!(a.set_opt(client, OPT_SNDBUF, 1), 0);
+        assert_eq!(a.set_opt(client, OPT_SNDBUF, -1), TX_MIN as i32);
+        let cap = 64 << 10;
+        assert_eq!(a.set_opt(client, OPT_SNDBUF, cap as i64), 0);
+        let data: Vec<u8> = (0..256 << 10).map(|i: usize| (i * 7 + i / 4093) as u8).collect();
+        let mut sent = a.send(client, &data, None) as usize;
+        assert_eq!(sent, cap);
+        assert_eq!(a.send(client, &data[sent..], None), -EAGAIN as isize);
+        assert_eq!(a.poll_events(client, POLLOUT), 0);
+        let (mut got, mut buf) = (Vec::new(), vec![0; 8192]);
+        while got.len() < data.len() {
+            assert!(wire.now < 10_000, "the transfer stalled at {} bytes", got.len());
+            if sent < data.len() {
+                match a.send(client, &data[sent..], None) {
+                    n if n > 0 => sent += n as usize,
+                    n => assert_eq!(n, -EAGAIN as isize),
+                }
+            }
+            assert!(a.socket(client).unwrap().data.lock().unwrap().tcp().unwrap().tx.len() <= cap);
+            wire.round(&a, &b, &mut |_, _| false);
+            loop {
+                let n = b.recv(server, &mut buf, 0, &mut (0, 0));
+                if n <= 0 { break; }
+                got.extend_from_slice(&buf[..n as usize]);
+            }
+        }
+        assert!(got == data, "the stream arrived in order and intact");
+        // A listener's connections start with its send buffer.
+        let listener = b.open(2, 1, 0) as u32;
+        assert_eq!((b.bind(listener, 0, 7001), b.listen(listener, 1)), (0, 0));
+        assert_eq!(b.set_opt(listener, OPT_SNDBUF, 32 << 10), 0);
+        let second = a.open(2, 1, 0) as u32;
+        assert_eq!(a.connect(second, addr(b.config().local_ip), 7001), -EINPROGRESS);
+        wire.round(&a, &b, &mut |_, _| false);
+        let accepted = b.accept(listener, &mut (0, 0));
+        assert!(accepted >= 0);
+        assert_eq!(b.set_opt(accepted as u32, OPT_SNDBUF, -1), 32 << 10);
+    }
+
+    /// A 150 ms round trip, longer than the least RTO: nothing is lost, so nothing goes twice.
+    #[test]
+    fn a_path_slower_than_the_least_timeout_sends_each_segment_once() {
+        let (a, b) = stacks();
+        let listener = b.open(2, 1, 0) as u32;
+        assert_eq!((b.bind(listener, 0, 7000), b.listen(listener, 1)), (0, 0));
+        let client = a.open(2, 1, 0) as u32;
+        assert_eq!(a.connect(client, addr(b.config().local_ip), 7000), -EINPROGRESS);
+        let (mut air, mut syns, mut requests, mut asked) = (VecDeque::new(), 0, 0, false);
+        for now in (0..1000).step_by(5) {
+            let mut out = Vec::new();
+            a.poll_timers(now, &mut out);
+            for frame in out.drain(..) {
+                syns += usize::from(is_syn(&frame));
+                requests += usize::from(has_payload(&frame));
+                air.push_back((now + 75, true, frame));
+            }
+            b.poll_timers(now, &mut out);
+            air.extend(out.drain(..).map(|frame| (now + 75, false, frame)));
+            while air.front().is_some_and(|(at, ..)| *at <= now) {
+                let (_, to_b, frame) = air.pop_front().unwrap();
+                let stack = if to_b { &b } else { &a };
+                stack.receive_frame(&frame, now * MS);
+                stack.finish_rx_batch();
+            }
+            if !asked && a.poll_events(client, POLLOUT) == POLLOUT {
+                assert_eq!(a.send(client, b"request", None), 7);
+                asked = true;
+            }
+        }
+        assert!(asked, "the connection was made");
+        // The tail loss probe waits two round trips, longer than an answer takes.
+        assert_eq!((syns, requests), (1, 1));
+        assert_eq!(a.take_tcp_incidents(), TcpIncidents::default());
+        let sock = a.socket(client).unwrap();
+        let sock = sock.data.lock().unwrap();
+        assert!(sock.tcp().unwrap().congestion.srtt_us >= 150_000, "the handshake measured the path");
+    }
+
+    #[test]
+    fn a_larger_receive_buffer_holds_a_burst_of_datagrams() {
+        let (a, b) = stacks();
+        let (sender, receiver) = (a.open(2, 2, 0) as u32, b.open(2, 2, 0) as u32);
+        assert_eq!(b.bind(receiver, 0, 443), 0);
+        let burst = || {
+            let (mut frames, mut held, mut buf) = (Vec::new(), 0, [0; 1500]);
+            for _ in 0..1000 {
+                assert_eq!(a.send(sender, &[7; 1200], Some((addr([10, 0, 2, 2]), 443))), 1200);
+            }
+            a.take_tx(&mut frames);
+            for frame in &frames { b.receive_frame(frame, MS); }
+            while b.recv(receiver, &mut buf, 0, &mut (0, 0)) > 0 { held += 1; }
+            held
+        };
+        assert_eq!(b.set_opt(receiver, OPT_RCVBUF, -1), UDP_QUEUE_BYTES as i32);
+        assert_eq!(burst(), UDP_QUEUE_BYTES / 1200);
+        assert_eq!(b.set_opt(receiver, OPT_RCVBUF, i64::from(i32::MAX)), 0);
+        assert_eq!(b.set_opt(receiver, OPT_RCVBUF, -1), UDP_QUEUE_MAX as i32);
+        assert_eq!(burst(), 1000);
+    }
+
     #[test]
     fn raw_refusal_yields_and_preserves_order_across_service_passes() {
         let mut tx = RawTx::default();
@@ -2789,11 +3393,11 @@ mod tests {
         assert_eq!(b.bind(second, 0, 7000), -EADDRINUSE, "a second listener on the port");
         b.close(second);
 
-        // The handshake, its first SYN lost: the SYN goes again after the RTO.
+        // The handshake, its first SYN lost: the SYN goes again after the initial RTO.
         let client = a.open(2, 1, 0) as u32;
         assert_eq!(a.connect(client, addr([10, 0, 2, 2]), 7000), -EINPROGRESS);
         let mut first_syn = true;
-        for _ in 0..40 {
+        for _ in 0..RTO_INITIAL_NS / MS / 10 + 5 {
             wire.round(&a, &b, &mut |_, f| {
                 let lose = first_syn && is_syn(f);
                 first_syn &= !lose;
@@ -2963,6 +3567,33 @@ mod tests {
         b.on_rx_frame(&frames[0], wire.now, &mut reply_tx);
         let n = b.recv(mb, &mut buf, 0, &mut from);
         assert_eq!(&buf[..n as usize], b"mdns-ping");
+
+        // The host's responder and an app's share the mDNS port: both hear the group, and the
+        // first bound gets the unicast datagrams until it closes.
+        let second = b.open(2, 2, 0) as u32;
+        assert_eq!(b.bind(second, 0, 5353), 0);
+        assert_eq!(b.set_opt(second, OPT_ADD_MEMBERSHIP, i64::from(addr([224, 0, 0, 251]))), 0);
+        b.on_rx_frame(&frames[0], wire.now, &mut reply_tx);
+        for id in [mb, second] {
+            let n = b.recv(id, &mut buf, 0, &mut from);
+            assert_eq!(&buf[..n as usize], b"mdns-ping");
+            assert!(b.recv(id, &mut buf, 0, &mut from) < 0, "one copy each");
+        }
+        for owner in [mb, second] {
+            assert_eq!(a.send(ua, b"unicast", Some((addr([192, 0, 2, 20]), 5353))), 7);
+            wire.round(&a, &b, &mut |_, _| false);
+            let n = b.recv(owner, &mut buf, 0, &mut from);
+            assert_eq!(&buf[..n as usize], b"unicast");
+            if owner == mb {
+                assert!(b.recv(second, &mut buf, 0, &mut from) < 0, "a unicast datagram has one receiver");
+                b.close(mb);
+            }
+        }
+        b.on_rx_frame(&frames[0], wire.now, &mut reply_tx);
+        let n = b.recv(second, &mut buf, 0, &mut from);
+        assert_eq!(&buf[..n as usize], b"mdns-ping");
+        let other = b.open(2, 2, 0) as u32;
+        assert_eq!(b.bind(other, 0, 5000), -EADDRINUSE, "no other UDP port is shared");
 
         // 3. Reconfigure IP dynamically (DHCP bind).
         let mut new_cfg = a.config();

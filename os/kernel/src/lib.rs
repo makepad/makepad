@@ -22,6 +22,15 @@ mod jit_trace;
 #[cfg(test)]
 #[path = "arch/arm64/hv_pal.rs"]
 mod hv_pal;
+#[cfg(test)]
+#[path = "arch/x86_64/vmm/frames.rs"]
+mod hv_frames;
+#[cfg(test)]
+#[path = "arch/x86_64/dmar.rs"]
+mod dmar;
+#[cfg(test)]
+#[path = "arch/x86_64/iommu.rs"]
+mod iommu;
 pub mod telemetry;
 
 #[cfg(all(target_arch = "aarch64", feature = "board-rk3399"))]

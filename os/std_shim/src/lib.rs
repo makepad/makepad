@@ -33,6 +33,7 @@ pub(crate) use sync::SignalMutex as Lock;
 #[cfg(not(test))]
 #[path = "alloc.rs"]
 pub(crate) mod heap;
+pub use heap::{heap_usage, HeapUsage};
 #[cfg(not(test))]
 mod math;
 #[cfg(test)]

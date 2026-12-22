@@ -13,7 +13,7 @@ use std::ops::Bound;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use crate::virtio_fs::{check_name, FsAttr, FsBackend, FsDirEntry, EINVAL, EIO, EISDIR, ENOENT, ENOTDIR, FS_MAX_IO, FS_ROOT_INO, S_IFDIR, S_IFREG};
+use crate::virtio_fs::{check_name, FsAttr, FsBackend, FsDirEntry, FsTime, FsTimes, EINVAL, EIO, EISDIR, ENOENT, ENOTDIR, FS_MAX_IO, FS_ROOT_INO, S_IFDIR, S_IFREG};
 
 /// Snapshots with stable inode numbers, rooted at `FS_ROOT_INO`. All operations are scoped to
 /// the snapshot [`PackSource::snapshot`] names, including calls with unknown inode numbers.
@@ -446,10 +446,11 @@ fn join(dir: &str, name: &str) -> String {
 }
 
 fn attr(ino: u64, entry: SourceEntry, mtime_s: u64) -> FsAttr {
+    let times = FsTimes::all(FsTime { secs: mtime_s as i64, nanos: 0 });
     match entry {
-        SourceEntry::Dir => FsAttr { ino, size: 0, mode: S_IFDIR | 0o555, nlink: 2, mtime_s },
+        SourceEntry::Dir => FsAttr { ino, size: 0, mode: S_IFDIR | 0o555, nlink: 2, times },
         SourceEntry::File { len, executable } => {
-            FsAttr { ino, size: len, mode: S_IFREG | if executable { 0o555 } else { 0o444 }, nlink: 1, mtime_s }
+            FsAttr { ino, size: len, mode: S_IFREG | if executable { 0o555 } else { 0o444 }, nlink: 1, times }
         }
     }
 }
@@ -548,7 +549,7 @@ impl PackSource for MountPack {
             let children = shown.tree.children(&dir).map_err(errno)?;
             let mut entries = Vec::with_capacity(children.len());
             for (name, is_dir) in children {
-                entries.push(FsDirEntry { ino: self.intern(&join(&dir, &name))?, name: name.into_bytes(), is_dir });
+                entries.push(FsDirEntry { ino: self.intern(&join(&dir, &name))?, name: name.into_bytes(), kind: if is_dir { S_IFDIR } else { S_IFREG } });
             }
             self.listing = Some((ino, entries));
         }
@@ -577,7 +578,7 @@ mod tests {
                 _ => return Err(ENOENT),
             };
             let (mode, size) = if ino <= 2 { (S_IFDIR | 0o755, 0) } else { (S_IFREG | 0o644, self.0.len() as u64) };
-            Ok(FsAttr { ino, size, mode, nlink: 1, mtime_s: 7 })
+            Ok(FsAttr { ino, size, mode, nlink: 1, times: FsTimes::all(FsTime { secs: 7, nanos: 0 }) })
         }
 
         fn read(&mut self, ino: u64, offset: u64, buf: &mut [u8]) -> Result<usize, i32> {
@@ -592,10 +593,10 @@ mod tests {
 
         fn readdir(&mut self, ino: u64, offset: u64) -> Result<Vec<FsDirEntry>, i32> {
             match ino {
-                1 if offset == 0 => Ok(vec![FsDirEntry { ino: 2, name: b"src".to_vec(), is_dir: true }]),
+                1 if offset == 0 => Ok(vec![FsDirEntry { ino: 2, name: b"src".to_vec(), kind: S_IFDIR }]),
                 1 => Ok(Vec::new()),
                 2 => Ok((3..=u64::MAX).skip(offset as usize).take(2)
-                    .map(|ino| FsDirEntry { ino, name: ino.to_string().into_bytes(), is_dir: false }).collect()),
+                    .map(|ino| FsDirEntry { ino, name: ino.to_string().into_bytes(), kind: S_IFREG }).collect()),
                 _ => Err(ENOTDIR),
             }
         }
@@ -606,7 +607,7 @@ mod tests {
         let mut fs = SrcPackFs::new(Pack(b"source"));
         assert_eq!(fs.getattr(1).unwrap().mode, S_IFDIR | 0o555);
         assert_eq!(fs.lookup(1, b"src").unwrap().ino, 2);
-        assert_eq!(fs.readdir(1).unwrap(), [FsDirEntry { ino: 2, name: b"src".to_vec(), is_dir: true }]);
+        assert_eq!(fs.readdir(1).unwrap(), [FsDirEntry { ino: 2, name: b"src".to_vec(), kind: S_IFDIR }]);
         assert_eq!(fs.readdir_at(2, 1).unwrap()[0].name, b"4");
         let file = fs.lookup(2, b"4").unwrap();
         assert_eq!((file.ino, file.size, file.mode), (4, 6, S_IFREG | 0o444));
@@ -710,7 +711,7 @@ mod tests {
         assert!(mount.bind("two", second.clone(), 12).is_err(), "a guest's files never change under it");
         let dir = fs.lookup(FS_ROOT_INO, b"a").unwrap();
         let x = fs.lookup(dir.ino, b"x.rs").unwrap();
-        assert_eq!((x.mtime_s, fs.read(x.ino, 0, 64).unwrap()), (11, b"a/x.rs".to_vec()));
+        assert_eq!((x.times.mtime, fs.read(x.ino, 0, 64).unwrap()), (FsTime { secs: 11, nanos: 0 }, b"a/x.rs".to_vec()));
         mount.release();
         assert_eq!(mount.source_id(), None);
         mount.bind("two", second, 12).unwrap();

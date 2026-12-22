@@ -2,13 +2,16 @@
 //! generation, and carry a machine's own state into a full replacement image of its store.
 #![forbid(unsafe_code)]
 
+pub mod vm;
+
 use crate::hal::HalError;
+use crate::jit_cache_pack::{CODEDB_DIR, POOL_DIR};
 use crate::ota::Sha256;
 use crate::store::{
     decode_overlay_manifest_count, workspace_len, BlockDevice, Bundle, ExtentEntry, GitPackExtentHeader,
-    KvChunk, KvRecord, KvSnapshot, KvStream, Store, EXTENT_KIND_GIT_PACK, EXTENT_KIND_STD_BUNDLE, GIT_EXTENT_FLAG_THIN_OVERLAY,
+    KvChunk, KvRecord, Store, EXTENT_KIND_VM_DISK, EXTENT_KIND_GIT_PACK, EXTENT_KIND_STD_BUNDLE, GIT_EXTENT_FLAG_THIN_OVERLAY,
     OVERLAY_MANIFEST_HEADER_LEN, STORE_BLOCK_SIZE as B, STORE_EXTENT_2M_BLOCKS, STORE_EXTENT_ID_GIT_PACK as BASE,
-    STORE_EXTENT_ID_GIT_PACK_COMMERCIAL, STORE_EXTENT_ID_STD_BUNDLE, STORE_FIRST_DATA_BLOCK, STORE_MAX_KEY_LEN,
+    STORE_EXTENT_ID_GIT_PACK_COMMERCIAL, STORE_EXTENT_ID_GIT_PACK_APPS, STORE_EXTENT_ID_STD_BUNDLE, STORE_FIRST_DATA_BLOCK, STORE_KV_PER_BLOCK, STORE_MAX_KEY_LEN,
 };
 use alloc::{string::String, vec::Vec};
 
@@ -20,9 +23,9 @@ const HEAD_KEY: &[u8] = b"/git/HEAD";
 /// The trees a release replaces key by key. Device and user state (`/etc/`, `/firmware/`,
 /// `/home/`, `/secrets/`) lies outside them.
 const SYSTEM_TREES: [&[u8]; 4] = [b"/git/", b"/apps/", b"/std/", b"/vm/"];
-/// The packs a release may carry beside its base source pack: the commercial apps and the
-/// standard library.
-const OPTIONAL_PACKS: [(u64, u8); 2] = [
+/// Optional source packs and the standard library.
+const OPTIONAL_PACKS: [(u64, u8); 3] = [
+    (STORE_EXTENT_ID_GIT_PACK_APPS, EXTENT_KIND_GIT_PACK),
     (STORE_EXTENT_ID_GIT_PACK_COMMERCIAL, EXTENT_KIND_GIT_PACK), (STORE_EXTENT_ID_STD_BUNDLE, EXTENT_KIND_STD_BUNDLE),
 ];
 /// This machine's own keys besides its Bluetooth bonds: the Broadcom firmware, the fleet
@@ -46,8 +49,9 @@ pub const OTA_STAGE_PREFIX: &[u8] = b"/cache/ota/stage/";
 pub const OTA_STAGED_KEY: &[u8] = b"/cache/ota/staged";
 /// The [`OtaRecord`] that [`commit_staged`] replays until it has committed.
 pub const OTA_APPLY_KEY: &[u8] = b"/cache/ota/apply";
-/// Where a staged pool file may land: the code pool's own namespace, never another cache.
-const OTA_CACHE_TREE: &[u8] = b"/cache/code/";
+/// Where a staged cache file may land: the code pool and its sealed CodeDB generations, never
+/// another cache.
+const OTA_CACHE_TREES: [&str; 2] = [POOL_DIR, CODEDB_DIR];
 const OTA_RECORD_MAGIC: &str = "MKPOTA1";
 /// An apply record lists a release's files, not its file contents.
 pub const OTA_RECORD_MAX: usize = 1 << 20;
@@ -88,17 +92,20 @@ impl OverlayEdits {
 pub enum StagedTarget {
     /// The store key `/` + item.
     Key,
+    /// An OTA-only receipt for a complete guest upload.
+    VmManifest,
     /// One of the release packs `refresh_system` replaces.
     Pack { id: u64, kind: u8 },
 }
 
-/// The target of the OTA item `item`, or None for a name no update may write: `pack/base`,
-/// `pack/commercial` and `pack/std` name the release packs; any other item is the store key
-/// `/` + item, and must be a system key ([`is_system_key`]) or a file of the code pool under
-/// `/cache/code/`. Never a device key. Items are plain relative paths of `[A-Za-z0-9._+-]`
+/// OTA may install named release packs, build disks and system keys
+/// including the code pool and CodeDB. Items have plain relative path
 /// segments, so a record line or a stage key cannot be forged from one.
 pub fn staged_target(item: &str) -> Option<StagedTarget> {
+    if let Some((id, _)) = vm::part(item) { return Some(StagedTarget::Pack { id, kind: EXTENT_KIND_VM_DISK }); }
     match item {
+        vm::MANIFEST => return Some(StagedTarget::VmManifest),
+        "pack/apps" => return Some(StagedTarget::Pack { id: STORE_EXTENT_ID_GIT_PACK_APPS, kind: EXTENT_KIND_GIT_PACK }),
         "pack/base" => return Some(StagedTarget::Pack { id: BASE, kind: EXTENT_KIND_GIT_PACK }),
         "pack/commercial" => return Some(StagedTarget::Pack { id: STORE_EXTENT_ID_GIT_PACK_COMMERCIAL, kind: EXTENT_KIND_GIT_PACK }),
         "pack/std" => return Some(StagedTarget::Pack { id: STORE_EXTENT_ID_STD_BUNDLE, kind: EXTENT_KIND_STD_BUNDLE }),
@@ -110,8 +117,8 @@ pub fn staged_target(item: &str) -> Option<StagedTarget> {
         return None;
     }
     let key = target_key(item);
-    let pool = key.starts_with(OTA_CACHE_TREE) && key.len() > OTA_CACHE_TREE.len();
-    ((is_system_key(&key) || pool) && !is_device_key(&key)).then_some(StagedTarget::Key)
+    let cache = OTA_CACHE_TREES.iter().any(|tree| key.starts_with(tree.as_bytes()) && key.len() > tree.len());
+    ((is_system_key(&key) || cache) && !is_device_key(&key)).then_some(StagedTarget::Key)
 }
 
 /// The store key an item of [`StagedTarget::Key`] lands at.
@@ -140,7 +147,49 @@ pub struct OtaRecord {
     pub items: Vec<OtaItem>,
 }
 
+struct UpdateLayout {
+    packs: Vec<(u64, u8, u64)>,
+    moved: u64,
+}
+
+impl UpdateLayout {
+    /// Each pack needs a contiguous run while its old version stays
+    /// pinned. The transaction also copies the bitmap and directory.
+    fn blocks(&self, keys: u64, bitmap: u64) -> u64 {
+        let payload = self.packs.iter().map(|(_, _, len)| len.div_ceil(B as u64)).sum::<u64>();
+        let directory = (keys + self.moved).div_ceil(STORE_KV_PER_BLOCK as u64);
+        payload + bitmap + directory + 2 * self.packs.len() as u64 + 2
+    }
+}
+
 impl OtaRecord {
+    fn layout(&self) -> Result<UpdateLayout, HalError> {
+        let mut layout = UpdateLayout { packs: Vec::new(), moved: 0 };
+        for item in &self.items {
+            match staged_target(&item.item).ok_or(HalError::InvalidArg)? {
+                StagedTarget::Key => layout.moved += 1,
+                StagedTarget::VmManifest => {}
+                StagedTarget::Pack { id, kind } => {
+                    // One extent per disk even when the image spans many KVs.
+                    if let Some((_, _, len)) = layout.packs.iter_mut().find(|p| p.0 == id) {
+                        *len = len.checked_add(item.len).ok_or(HalError::Corrupt)?;
+                    } else {
+                        layout.packs.push((id, kind, item.len));
+                    }
+                }
+            }
+        }
+        Ok(layout)
+    }
+
+    /// Lower bound before draining leases. The boot transaction checks
+    /// the actual directory size and allocates each contiguous run.
+    pub fn activation_bytes(&self, store_bytes: u64) -> Result<u64, HalError> {
+        let bitmap = store_bytes.div_ceil(8 * B as u64 * B as u64);
+        let blocks = self.layout()?.blocks(self.items.len() as u64, bitmap);
+        blocks.checked_mul(B as u64).ok_or(HalError::NoSpace)
+    }
+
     pub fn new(overlay: OverlayEdits) -> Self {
         Self { overlay, items: Vec::new() }
     }
@@ -303,6 +352,13 @@ pub fn finish_trial<D: BlockDevice>(
     store.commit()
 }
 
+fn has_build_disks<D: BlockDevice>(store: &mut Store<'_, D>) -> Result<bool, HalError> {
+    for id in vm::DISKS {
+        if store.find_extent(id)?.is_some() { return Ok(true); }
+    }
+    Ok(false)
+}
+
 /// A key `refresh_system` takes from the release whenever the release has it: the resident
 /// JIT and everything under the system trees except the Git delta manifest. Never a
 /// preserved key ([`is_preserved_key`]).
@@ -370,7 +426,11 @@ pub fn refresh_system_with<D: BlockDevice, S: BlockDevice>(
     // largest contiguous runs before staging smaller files.
     packs.sort_by(|a, b| b.byte_len.cmp(&a.byte_len));
     let mut keys: Vec<KvRecord> = Vec::new();
-    release.for_each_kv(b"", |rec| if is_system_key(rec.key()) { keys.push(*rec) })?;
+    let keep_guest = has_build_disks(target)?;
+    release.for_each_kv(b"", |rec| {
+        let boot_file = keep_guest && vm::BOOT_FILES.iter().any(|name| rec.key().get(1..) == Some(name.as_bytes()));
+        if !boot_file && is_system_key(rec.key()) { keys.push(*rec); }
+    })?;
     if !keys.iter().any(|rec| rec.key() == HEAD_KEY) { return Err(HalError::NotFound); }
     for &key in trial {
         keys.push(release.stat_kv(key)?.ok_or(HalError::NotFound)?);
@@ -488,14 +548,15 @@ fn checked_pack<D: BlockDevice>(
         return Err(HalError::Corrupt);
     }
     store.read_extent(&ext, 0, block)?;
-    if !whole_pack(kind, block, ext.byte_len)? { return Err(HalError::Corrupt); }
+    if !whole_pack(id, kind, block, ext.byte_len)? { return Err(HalError::Corrupt); }
     Ok(Some(ext))
 }
 
 /// Whether `block`, the first block of a pack of `len` bytes, heads a whole Git pack (no thin
 /// overlay) or a standard-library bundle as `kind` says.
-fn whole_pack(kind: u8, block: &[u8], len: u64) -> Result<bool, HalError> {
+fn whole_pack(id: u64, kind: u8, block: &[u8], len: u64) -> Result<bool, HalError> {
     Ok(match kind {
+        EXTENT_KIND_VM_DISK => vm::whole(id, block, len),
         EXTENT_KIND_GIT_PACK => {
             let header = GitPackExtentHeader::decode(block, len)?;
             header.flags & GIT_EXTENT_FLAG_THIN_OVERLAY == 0 && header.total_len()? == len
@@ -509,35 +570,57 @@ fn whole_pack(kind: u8, block: &[u8], len: u64) -> Result<bool, HalError> {
 /// What [`commit_staged`] moved into place.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Committed {
-    /// Staged values copied to their system or pool keys.
+    /// Staged values moved to their system or pool keys.
     pub keys: usize,
     /// Release packs replaced.
     pub packs: usize,
 }
 
-/// Moves the update [`OTA_APPLY_KEY`] asks for into place: each staged item of its record goes
-/// to its [`staged_target`], and the staging area goes. `Ok(None)` without an apply record.
-/// The store must be idle and no JIT may map it: the caller runs this at boot, before the JIT.
-///
-/// Every staged value must have its recorded length and SHA-256, and a staged base pack needs
-/// a staged `git/HEAD` and the store's consent to its source edits (as [`refresh_system_with`],
-/// under the record's `overlay`); otherwise nothing is written. Values reach their keys one
-/// commit each (the store copies none within a transaction); then one generation replaces the
-/// packs, deletes the source edits a `Discard` drops with a new base pack, the staging area and
-/// the record. A crash before
-/// that generation leaves the record, and calling this again redoes the update: each copy
-/// replaces what an earlier attempt wrote. No preserved key is ever a target. One bounce buffer
-/// carries every byte, never a whole payload.
-pub fn commit_staged<D: BlockDevice>(store: &mut Store<'_, D>) -> Result<Option<Committed>, HalError> {
-    if store.in_transaction() { return Err(HalError::InvalidArg); }
+/// The update [`OTA_APPLY_KEY`] asks [`commit_staged`] to commit, if one is pending.
+pub fn pending_update<D: BlockDevice>(store: &mut Store<'_, D>) -> Result<Option<OtaRecord>, HalError> {
     let Some(rec) = store.stat_kv(OTA_APPLY_KEY)? else { return Ok(None) };
-    if rec.byte_len as usize > OTA_RECORD_MAX { return Err(HalError::Corrupt); }
+    let len = rec.byte_len as usize;
+    if len > OTA_RECORD_MAX { return Err(HalError::Corrupt); }
+    let mut raw = Vec::new();
+    raw.try_reserve_exact(len).map_err(|_| HalError::OutOfMemory)?;
+    raw.resize(len, 0);
+    let n = store.get_kv(OTA_APPLY_KEY, &mut raw)?;
+    OtaRecord::parse(&raw[..n]).map(Some)
+}
+
+/// Moves the update [`OTA_APPLY_KEY`] asks for into place in one generation: each staged value
+/// becomes its [`staged_target`] key, each staged pack replaces its release pack, and the source
+/// edits a `Discard` drops with a new base pack go, as do the staging area and the record.
+/// `Ok(None)` without an apply record. The store must be idle and no JIT may map it: the caller
+/// runs this at boot, before the JIT.
+///
+/// Every staged value must have its recorded length and SHA-256, a staged base pack needs a
+/// staged `git/HEAD` and the store's consent to its source edits (as [`refresh_system_with`],
+/// under the record's `overlay`), and the packs must fit beside the ones they replace;
+/// otherwise nothing is written. A staged value keeps its blocks ([`Store::stage_move_kvs`]):
+/// only packs are copied, so a whole code pool needs no room twice, and its selector never
+/// lands without the files it selects. Until that generation is published the store holds the
+/// record and the staged values as they were, and calling this again redoes the update. No
+/// preserved key is ever a target. One bounce buffer carries every byte, never a whole payload.
+pub fn commit_staged<D: BlockDevice>(store: &mut Store<'_, D>) -> Result<Option<Committed>, HalError> {
+    commit_staged_with(store, || {})
+}
+
+/// [`commit_staged`], calling `keepalive` after every bounce buffer it verifies or copies and
+/// every key it moves or deletes, so a kernel caller can kick a hardware watchdog across a
+/// pool that takes longer to verify than its timeout.
+pub fn commit_staged_with<D: BlockDevice>(
+    store: &mut Store<'_, D>, mut keepalive: impl FnMut(),
+) -> Result<Option<Committed>, HalError> {
+    if store.in_transaction() { return Err(HalError::InvalidArg); }
+    let Some(record) = pending_update(store)? else { return Ok(None) };
+    let vm = record.check_vm()?;
+    if !vm && record.has_vm_boot_files() && has_build_disks(store)? {
+        return Err(HalError::InvalidArg);
+    }
     let mut buffer = Vec::new();
-    buffer.try_reserve_exact(CHUNK.max(rec.byte_len as usize)).map_err(|_| HalError::OutOfMemory)?;
-    buffer.resize(CHUNK.max(rec.byte_len as usize), 0);
-    let n = store.get_kv(OTA_APPLY_KEY, &mut buffer)?;
-    let record = OtaRecord::parse(&buffer[..n])?;
-    buffer.truncate(CHUNK);
+    buffer.try_reserve_exact(CHUNK).map_err(|_| HalError::OutOfMemory)?;
+    buffer.resize(CHUNK, 0);
     let buf = buffer.as_mut_slice();
     let mut staged = Vec::new();
     staged.try_reserve_exact(record.items.len()).map_err(|_| HalError::OutOfMemory)?;
@@ -551,75 +634,86 @@ pub fn commit_staged<D: BlockDevice>(store: &mut Store<'_, D>) -> Result<Option<
     let base = record.items.iter().any(|i| i.item == "pack/base");
     if base && !record.items.iter().any(|i| i.item == "git/HEAD") { return Err(HalError::NotFound); }
     let discard = if base { overlay_edits(store, record.overlay, &mut buf[..B])? } else { Vec::new() };
+    let mut layout = record.layout()?;
+    if layout.blocks(u64::from(store.kv_count()), u64::from(store.superblock().bitmap_blocks)) > store.free_blocks() {
+        return Err(HalError::NoSpace);
+    }
+    let moved = layout.moved;
+    let packs = &mut layout.packs;
     for (item, target, source) in &staged {
         let mut sha = Sha256::new();
         let mut off = 0;
         while off < item.len {
             let n = store.read_snapshot(source, off, buf)?;
             if n == 0 { return Err(HalError::Io); }
-            if let (0, StagedTarget::Pack { kind, .. }) = (off, target) {
-                buf[n.min(B)..B].fill(0);
-                if !whole_pack(*kind, &buf[..B], item.len)? { return Err(HalError::Corrupt); }
+            if let (0, StagedTarget::Pack { id, kind }) = (off, target) {
+                if vm::part(&item.item).is_none_or(|(_, at)| at == 0) {
+                    let len = packs.iter().find(|p| p.0 == *id).ok_or(HalError::Corrupt)?.2;
+                    buf[n.min(B)..B].fill(0);
+                    if !whole_pack(*id, *kind, &buf[..B], len)? { return Err(HalError::Corrupt); }
+                }
             }
             sha.update(&buf[..n]);
             off += n as u64;
+            keepalive();
         }
         if sha.finalize() != item.sha256 { return Err(HalError::Corrupt); }
     }
-    let mut done = Committed::default();
-    for (item, _, source) in staged.iter().filter(|(_, t, _)| *t == StagedTarget::Key) {
-        let key = target_key(&item.item);
-        let mut stream = store.begin_kv_stream(&key, item.len)?;
-        if let Err(e) = fill_stream(store, &mut stream, source, buf) {
-            store.abort_kv_stream(stream);
-            return Err(e);
-        }
-        store.finish_kv_stream(stream)?;
-        let written = store.snapshot_kv(&key)?;
-        if written.byte_len != source.byte_len || written.payload_crc32 != source.payload_crc32 {
-            return Err(HalError::Corrupt);
-        }
-        done.keys += 1;
+    let mut moves = Vec::new();
+    moves.try_reserve_exact(moved as usize).map_err(|_| HalError::OutOfMemory)?;
+    for (item, ..) in staged.iter().filter(|(_, t, _)| *t == StagedTarget::Key) {
+        moves.push((stage_key(&item.item), target_key(&item.item)));
     }
-    let mut leftovers: Vec<KvRecord> = Vec::new();
-    store.for_each_kv(OTA_STAGE_PREFIX, |rec| leftovers.push(*rec))?;
-    if let Some(list) = store.stat_kv(OTA_STAGED_KEY)? { leftovers.push(list); }
-    leftovers.push(rec);
+    let mut done = Committed::default();
     // Store keeps every block of a committed pack pinned until commit. Reserve the
     // largest contiguous runs first.
-    let mut packs: Vec<_> = staged.iter().filter_map(|(item, target, source)| match target {
-        StagedTarget::Pack { id, kind } => Some((*item, *id, *kind, *source)),
-        StagedTarget::Key => None,
-    }).collect();
-    packs.sort_by(|a, b| b.0.len.cmp(&a.0.len));
+    packs.sort_by(|a, b| b.2.cmp(&a.2));
     let published = (|| {
-        for &(item, id, kind, source) in &packs {
+        for &(id, kind, len) in packs.iter() {
             if store.find_extent(id)?.is_some() { store.stage_free_extent(id)?; }
-            let next = store.stage_alloc_extent(id, item.len, false, kind)?;
-            let mut block = 0;
-            while block < next.block_count {
-                let count = (next.block_count - block).min((CHUNK / B) as u64);
-                let n = count as usize * B;
-                let used = store.read_snapshot(&source, block * B as u64, &mut buf[..n])?;
-                buf[used..n].fill(0);
-                store.write_extent(&next, block, &buf[..n])?;
-                block += count;
+            let next = store.stage_alloc_extent(id, len, false, kind)?;
+            for (item, _, source) in staged.iter().filter(|(_, t, _)| *t == (StagedTarget::Pack { id, kind })) {
+                let start = vm::part(&item.item).map_or(0, |(_, at)| at / B as u64);
+                let blocks = item.len.div_ceil(B as u64);
+                let mut block = 0;
+                while block < blocks {
+                    let count = (blocks - block).min((CHUNK / B) as u64);
+                    let n = count as usize * B;
+                    let used = store.read_snapshot(source, block * B as u64, &mut buf[..n])?;
+                    buf[used..n].fill(0);
+                    store.write_extent(&next, start + block, &buf[..n])?;
+                    block += count;
+                    keepalive();
+                }
+                let mut sha = Sha256::new();
+                let mut block = 0;
+                while block < blocks {
+                    let count = (blocks - block).min((CHUNK / B) as u64);
+                    let n = count as usize * B;
+                    store.read_extent(&next, start + block, &mut buf[..n])?;
+                    let used = (item.len - block * B as u64).min(n as u64) as usize;
+                    sha.update(&buf[..used]);
+                    block += count;
+                    keepalive();
+                }
+                if sha.finalize() != item.sha256 { return Err(HalError::Corrupt); }
             }
-            // Read the whole extent back against the verified digest.
-            let mut sha = Sha256::new();
-            let mut block = 0;
-            while block < next.block_count {
-                let count = (next.block_count - block).min((CHUNK / B) as u64);
-                let n = count as usize * B;
-                store.read_extent(&next, block, &mut buf[..n])?;
-                let used = (item.len - block * B as u64).min(n as u64) as usize;
-                sha.update(&buf[..used]);
-                block += count;
-            }
-            if sha.finalize() != item.sha256 { return Err(HalError::Corrupt); }
             done.packs += 1;
         }
-        for rec in discard.iter().chain(&leftovers) { store.stage_delete_kv(rec.key())?; }
+        if vm && !record.items.iter().any(|i| i.item == "vm/initrd") && store.stat_kv(b"/vm/initrd")?.is_some() {
+            store.stage_delete_kv(b"/vm/initrd")?;
+        }
+        let pairs: Vec<(&[u8], &[u8])> = moves.iter().map(|(from, to)| (from.as_slice(), to.as_slice())).collect();
+        store.stage_move_kvs(&pairs, &mut keepalive)?;
+        done.keys = pairs.len();
+        // What is left of the staging area: the staged packs, the records and any value no
+        // record names.
+        let mut leftovers: Vec<KvRecord> = Vec::new();
+        store.for_each_kv(OTA_ROOT, |rec| leftovers.push(*rec))?;
+        for rec in discard.iter().chain(&leftovers) {
+            store.stage_delete_kv(rec.key())?;
+            keepalive();
+        }
         Ok(())
     })();
     if let Err(e) = published {
@@ -630,18 +724,39 @@ pub fn commit_staged<D: BlockDevice>(store: &mut Store<'_, D>) -> Result<Option<
     Ok(Some(done))
 }
 
-/// Writes all of `source` into `stream`, a chunk of `buf` at a time.
-fn fill_stream<D: BlockDevice>(
-    store: &mut Store<'_, D>, stream: &mut KvStream, source: &KvSnapshot, buf: &mut [u8],
-) -> Result<(), HalError> {
-    let mut off = 0;
-    while off < u64::from(source.byte_len) {
-        let n = store.read_snapshot(source, off, buf)?;
-        if n == 0 { return Err(HalError::Io); }
-        store.write_kv_stream_chunk(stream, &buf[..n])?;
-        off += n as u64;
+/// Commits at boot the update [`OTA_APPLY_KEY`] asks for ([`commit_staged_with`]), and tells
+/// `log` what it is about to do and how that went, so the console shows what a long commit is
+/// busy with. Verifying a whole code pool can outlast a hardware watchdog, so `kick` runs as it
+/// starts and then at most once a second of `now_ns` until it ends. An update that fails stays
+/// for the next boot, or for the OTA service to discard.
+pub fn apply_pending<D: BlockDevice>(
+    store: &mut Store<'_, D>, now_ns: impl Fn() -> u64, mut kick: impl FnMut(), mut log: impl FnMut(core::fmt::Arguments<'_>),
+) {
+    match pending_update(store) {
+        Ok(None) => return,
+        Ok(Some(update)) => log(format_args!("[ota] applying {} staged item(s)", update.items.len())),
+        Err(e) => {
+            log(format_args!("[ota] the staged update is unreadable ({e:?}), continuing boot"));
+            return;
+        }
     }
-    Ok(())
+    kick();
+    let mut kicked = now_ns();
+    let keepalive = || {
+        let now = now_ns();
+        if now.wrapping_sub(kicked) >= 1_000_000_000 {
+            kicked = now;
+            kick();
+        }
+    };
+    match commit_staged_with(store, keepalive) {
+        Ok(Some(done)) => log(format_args!("[ota] committed {} keys and {} packs", done.keys, done.packs)),
+        Ok(None) => {}
+        Err(HalError::NoSpace) => {
+            log(format_args!("[ota] no room for the staged update ({} blocks free), continuing boot", store.free_blocks()));
+        }
+        Err(e) => log(format_args!("[ota] staged update failed ({e:?}), continuing boot")),
+    }
 }
 
 /// What a full store replacement carried over from the store it replaces.
@@ -727,8 +842,9 @@ fn stage_device_keys<D: BlockDevice, S: BlockDevice>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::jit_manifest::POOL_SELECTOR_KEY;
     use crate::store::{
-        bundle_encode, encode_overlay_manifest, git_delta_extent_id, overlay_manifest_len, OverlayPackEntry,
+        bundle_encode, encode_overlay_manifest, git_delta_extent_id, overlay_manifest_len, KvSnapshot, OverlayPackEntry,
         GIT_IDX_MIN_LEN,
     };
     use alloc::vec;
@@ -1300,9 +1416,15 @@ mod tests {
         assert_eq!(OtaRecord::parse(&record.encode()), Ok(record.clone()));
         for item in [
             "sys/makepad-jit.elf", "git/HEAD", "git/refs/heads/work", "apps/wm/src/main.rs", "std/core/src/lib.rs",
-            "vm/linux-arm64.img", "cache/code/packs/a.pack",
+            "vm/linux-arm64.img", "cache/code/packs/a.pack", "cache/code/selector.bin", "cache/codedb/ab/root",
         ] {
             assert_eq!(staged_target(item), Some(StagedTarget::Key), "{item}");
+        }
+        // The longest pool and CodeDB names still fit a stage key.
+        let (id, seal) = ("0f".repeat(16), "ab".repeat(32));
+        for item in [alloc::format!("cache/code/indices/{id}.idx"), alloc::format!("cache/codedb/{seal}/{seal}.meta")] {
+            assert_eq!(staged_target(&item), Some(StagedTarget::Key), "{item}");
+            assert!(stage_key(&item).len() <= STORE_MAX_KEY_LEN);
         }
         assert_eq!(staged_target("pack/std"), Some(StagedTarget::Pack { id: STORE_EXTENT_ID_STD_BUNDLE, kind: EXTENT_KIND_STD_BUNDLE }));
         let digest = "ab".repeat(32);
@@ -1310,7 +1432,8 @@ mod tests {
             "etc/ota.key", "etc/devhub.conf", "cache/devhub/lease.conf", "etc/bt/paired.bin", "firmware/brcm/a.bin",
             "etc/fleet/id.key", "home/user/notes.txt", "secrets/ota.key", "../x", "git/../etc/ota.key", "git//HEAD",
             "/git/HEAD", "git/packs/manifest.bin", "boot/active_slot", "boot/slot_b/Image", "kernel", "cache/code",
-            "cache/code/", "cache/relax/x", "overlay/src/lib.rs",
+            "cache/code/", "cache/codedb", "cache/codedb/", "cache/codedbx/root", "cache/relax/x", "cache/ota/staged",
+            "overlay/src/lib.rs",
         ] {
             let line = alloc::format!("MKPOTA1 overlay=refuse\n{digest} 1 {item}\n");
             assert_eq!(OtaRecord::parse(line.as_bytes()), Err(HalError::InvalidArg), "{item}");
@@ -1371,10 +1494,101 @@ mod tests {
         disk
     }
 
+    #[test]
+    fn vm_parts_publish_as_two_disks_or_leave_the_installed_guest_untouched() {
+        use crate::store::{VM_ROOTFS_EXTENT_ID as ROOT, VM_TARGET_EXTENT_ID as TARGET};
+        let volume = |id: u64, blocks: u32| {
+            let mut disk = vec![0; B * blocks as usize];
+            let sb = &mut disk[1024..2048];
+            sb[56..58].copy_from_slice(&0xef53u16.to_le_bytes());
+            sb[24..28].copy_from_slice(&2u32.to_le_bytes());
+            sb[4..8].copy_from_slice(&blocks.to_le_bytes());
+            sb[120..128].copy_from_slice(&id.to_be_bytes());
+            disk
+        };
+        let mut disk = device(128);
+        let mut workspace = [0; WS];
+        let mut store = Store::mount(&mut disk[..], &mut workspace).unwrap();
+        store.put_kv(b"/vm/Image-arm64", b"installed").unwrap();
+        store.put_kv(b"/vm/initrd", b"installed").unwrap();
+        let mut root = volume(ROOT, 3);
+        root[B..].fill(42);
+        let first = vm::part_name(ROOT, 0).unwrap();
+        let next = vm::part_name(ROOT, B as u64).unwrap();
+        let data = vm::part_name(TARGET, 0).unwrap();
+        let mut files = vec![
+            (first.as_str(), root[..B].to_vec()), (data.as_str(), volume(TARGET, 2)),
+            ("vm/Image-arm64", b"guest".to_vec()), (next.as_str(), root[B..].to_vec()),
+        ];
+        let staged = stage(&mut store, &files, OverlayEdits::Refuse);
+        assert_eq!(commit_staged(&mut store), Err(HalError::NotFound));
+        files.push((vm::MANIFEST, staged.vm_manifest().unwrap()));
+        files[3].1[B] ^= 1;
+        stage(&mut store, &files, OverlayEdits::Refuse);
+        let before = store.superblock().generation;
+        assert_eq!(commit_staged(&mut store), Err(HalError::Corrupt));
+        assert_eq!(store.superblock().generation, before);
+        assert_eq!(read(&mut store, b"/vm/Image-arm64"), b"installed");
+        assert_eq!(read(&mut store, b"/vm/initrd"), b"installed");
+        assert!(store.find_extent(ROOT).unwrap().is_none());
+        files[3].1[B] ^= 1;
+        let mut record = stage(&mut store, &files, OverlayEdits::Refuse);
+        let generation = store.superblock().generation;
+        let done = commit_staged(&mut store).unwrap().unwrap();
+        assert_eq!((done.keys, done.packs), (1, 2));
+        assert_eq!(store.superblock().generation, generation + 1);
+        assert_eq!(read(&mut store, b"/vm/Image-arm64"), b"guest");
+        assert!(store.stat_kv(b"/vm/initrd").unwrap().is_none());
+        for (id, expected) in [(ROOT, root), (TARGET, volume(TARGET, 2))] {
+            let extent = checked_pack(&mut store, id, EXTENT_KIND_VM_DISK, &mut [0; B]).unwrap().unwrap();
+            let mut output = vec![0; expected.len()];
+            store.read_extent(&extent, 0, &mut output).unwrap();
+            assert_eq!(output, expected);
+        }
+        let lone = stage(&mut store, &[("vm/Image-arm64", b"unrelated".to_vec())], OverlayEdits::Refuse);
+        assert!(lone.has_vm_boot_files());
+        assert_eq!(commit_staged(&mut store), Err(HalError::InvalidArg));
+        assert_eq!(read(&mut store, b"/vm/Image-arm64"), b"guest");
+        let mut release = image(128, 2, 64);
+        let mut release_ws = [0; WS];
+        let mut input = Store::mount(&mut release[..], &mut release_ws).unwrap();
+        input.put_kv(b"/vm/Image-arm64", b"other").unwrap();
+        refresh_system_with(&mut store, &mut input, &[], OverlayEdits::Keep).unwrap();
+        assert_eq!(read(&mut store, b"/vm/Image-arm64"), b"guest");
+        record.upsert(OtaItem { item: "git/HEAD".into(), len: 1, sha256: [0; 32] });
+        record.replace_vm(&first);
+        assert_eq!(record.items.len(), 1);
+        assert_eq!(record.items[0].item, "git/HEAD");
+    }
+
+    #[test]
+    fn disk_parts_are_canonical_contiguous_and_can_cross_the_kv_limit() {
+        use crate::store::{VM_ROOTFS_EXTENT_ID as ROOT, VM_TARGET_EXTENT_ID as TARGET};
+        assert!(vm::part_name(BASE, 0).is_none());
+        assert!(vm::part_name(TARGET, 512).is_none());
+        for name in ["disk/MKPVMRT1/0", "disk/MKPVMRT1/0000000000000001", "disk/MKPGIT01/0000000000000000",
+            "disk/MKPVMRT1/000000000000F000", "disk/MKPVMRT1/0000000000000000/../etc"] {
+            assert!(staged_target(name).is_none(), "{name}");
+        }
+        let mut r = OtaRecord::new(OverlayEdits::Refuse);
+        let item = |item: String, len| OtaItem { item, len, sha256: [1; 32] };
+        r.upsert(item(vm::part_name(ROOT, 0).unwrap(), vm::PART_BYTES));
+        r.upsert(item(vm::part_name(ROOT, vm::PART_BYTES).unwrap(), 2 * B as u64));
+        r.upsert(item(vm::part_name(TARGET, 0).unwrap(), B as u64));
+        assert_eq!(r.vm_manifest(), Err(HalError::Corrupt));
+        r.upsert(item("vm/vmlinux".into(), 1024));
+        let manifest = r.vm_manifest().unwrap();
+        r.items.reverse();
+        assert_eq!(r.vm_manifest().unwrap(), manifest);
+        r.items[3].len -= B as u64;
+        assert_eq!(r.vm_manifest(), Err(HalError::Corrupt));
+    }
+
     fn assert_committed(store: &mut Store<'_, impl BlockDevice>, files: &[(&str, Vec<u8>)]) {
         for (item, bytes) in files {
             match staged_target(item).unwrap() {
                 StagedTarget::Key => assert_eq!(&read(store, &target_key(item)), bytes, "{item}"),
+                StagedTarget::VmManifest => assert!(store.stat_kv(&stage_key(item)).unwrap().is_none()),
                 StagedTarget::Pack { id, kind } => {
                     let pack = checked_pack(store, id, kind, &mut [0; B]).unwrap().unwrap();
                     assert_eq!(pack.byte_len, bytes.len() as u64);
@@ -1445,6 +1659,163 @@ mod tests {
         assert_preserved(&mut store);
         assert_eq!(read(&mut store, b"/overlay/src/lib.rs"), b"edit");
         assert_eq!(store.stat_kv(b"/vm/linux-arm64.img"), Ok(None));
+    }
+
+    /// A pool and its CodeDB, its selector staged first so only the commit can hold it back.
+    fn staged_pool() -> Vec<(String, Vec<u8>)> {
+        let (id, seal) = ("0f".repeat(16), "ab".repeat(32));
+        vec![
+            (String::from(&POOL_SELECTOR_KEY[1..]), vec![1; 192]), (alloc::format!("cache/code/indices/{id}.idx"), vec![2; B + 3]),
+            (alloc::format!("cache/code/packs/{id}.pack"), vec![3; 2 * B + 5]),
+            (alloc::format!("cache/codedb/{seal}/{seal}.meta"), vec![4; 7]), (alloc::format!("cache/codedb/{seal}/root"), vec![5; 9]),
+        ]
+    }
+
+    #[test]
+    fn a_staged_pool_lands_whole_or_not_at_all_even_when_cut_short() {
+        let owned = staged_pool();
+        let files: Vec<(&str, Vec<u8>)> = owned.iter().map(|(item, bytes)| (item.as_str(), bytes.clone())).collect();
+        let mut old = device(256);
+        {
+            let mut ws = [0; WS];
+            let mut store = Store::mount(&mut old[..], &mut ws).unwrap();
+            // The pool it replaces: its selector (a preserved key) and one of its indices.
+            store.put_kv(&target_key(files[1].0), &[9; 5]).unwrap();
+            stage(&mut store, &files, OverlayEdits::Refuse);
+        }
+        let before = |n: usize| match n {
+            0 => Some(own_value(POOL_SELECTOR_KEY.as_bytes())),
+            1 => Some(vec![9; 5]),
+            _ => None,
+        };
+        let mut a = [0; WS];
+        for left in 0.. {
+            let mut disk = old.clone();
+            let done = commit_staged(&mut Store::mount(Disk { bytes: &mut disk, left }, &mut a).unwrap());
+            let mut store = Store::mount(&mut disk[..], &mut a).unwrap();
+            let landed = store.stat_kv(OTA_APPLY_KEY).unwrap().is_none();
+            for (n, (item, bytes)) in files.iter().enumerate() {
+                let key = target_key(item);
+                let now = store.stat_kv(&key).unwrap().map(|_| read(&mut store, &key));
+                assert_eq!(now, if landed { Some(bytes.clone()) } else { before(n) }, "{item} at write {left}");
+                let staged = store.stat_kv(&stage_key(item)).unwrap().map(|_| read(&mut store, &stage_key(item)));
+                assert_eq!(staged, (!landed).then(|| bytes.clone()), "{item} at write {left}");
+            }
+            assert_preserved_but_the_selector(&mut store);
+            if done.is_ok() {
+                assert!(landed);
+                assert_eq!(done, Ok(Some(Committed { keys: files.len(), packs: 0 })));
+                break;
+            }
+        }
+    }
+
+    fn assert_preserved_but_the_selector(store: &mut Store<'_, impl BlockDevice>) {
+        for key in PRESERVED.iter().filter(|&&key| key != POOL_SELECTOR_KEY.as_bytes()) {
+            assert_eq!(read(store, key), own_value(key));
+        }
+    }
+
+    /// Counts the writes that reach the disk.
+    struct Counted<'a> {
+        bytes: &'a mut [u8],
+        writes: &'a core::cell::Cell<usize>,
+    }
+    impl BlockDevice for Counted<'_> {
+        fn block_count(&self) -> u64 { self.bytes.block_count() }
+        fn read_blocks(&mut self, start: u64, buf: &mut [u8]) -> Result<(), HalError> {
+            self.bytes.read_blocks(start, buf)
+        }
+        fn write_blocks(&mut self, start: u64, buf: &[u8]) -> Result<(), HalError> {
+            self.writes.set(self.writes.get() + 1);
+            self.bytes.write_blocks(start, buf)
+        }
+        fn flush(&mut self) -> Result<(), HalError> { Ok(()) }
+    }
+
+    #[test]
+    fn a_whole_pool_moves_into_place_in_one_generation_without_copying_its_files() {
+        let seal = "cd".repeat(32);
+        let mut owned = staged_pool();
+        owned.extend((0..1200usize).map(|n| {
+            let item = if n % 3 == 0 { alloc::format!("cache/codedb/{seal}/{n:04}.meta") } else { alloc::format!("cache/code/packs/{n:032x}.pack") };
+            (item, vec![n as u8; 1 + n % 600])
+        }));
+        let files: Vec<(&str, Vec<u8>)> = owned.iter().map(|(item, bytes)| (item.as_str(), bytes.clone())).collect();
+        let mut disk = device(4096);
+        let mut a = [0; WS];
+        let staged: Vec<KvSnapshot> = {
+            let mut store = Store::mount(&mut disk[..], &mut a).unwrap();
+            store.enable_index();
+            store.put_kv(&target_key(files[1].0), &[9; 2 * B]).unwrap();
+            stage(&mut store, &files, OverlayEdits::Refuse);
+            files.iter().map(|(item, _)| store.snapshot_kv(&stage_key(item)).unwrap()).collect()
+        };
+        let writes = core::cell::Cell::new(0);
+        let mut kicks = Vec::new();
+        let mut store = Store::mount(Counted { bytes: &mut disk, writes: &writes }, &mut a).unwrap();
+        store.enable_index();
+        let (generation, free) = (store.superblock().generation, store.free_blocks());
+        assert_eq!(commit_staged_with(&mut store, || kicks.push(writes.get())), Ok(Some(Committed { keys: files.len(), packs: 0 })));
+        assert_eq!(store.superblock().generation, generation + 1, "one generation");
+        // Every file is verified before the first write, and every key is kicked as it leaves
+        // its staging key and as it lands.
+        assert!(kicks.iter().take_while(|&&w| w == 0).count() >= files.len(), "{:?}", &kicks[..16]);
+        assert!(kicks.len() >= 3 * files.len(), "{} kicks", kicks.len());
+        // A few directory writes a key, not a copy of the directory above each one.
+        assert!(writes.get() < 4 * files.len(), "{} writes", writes.get());
+        // The replaced index and both records are freed; no file took new blocks.
+        assert!(store.free_blocks() > free + 2, "{} then {}", free, store.free_blocks());
+        drop(store);
+        let mut store = Store::mount(&mut disk[..], &mut a).unwrap();
+        store.enable_index();
+        for ((item, bytes), before) in files.iter().zip(&staged) {
+            assert_eq!(&read(&mut store, &target_key(item)), bytes, "{item}");
+            assert_eq!(store.snapshot_kv(&target_key(item)).unwrap(), *before, "{item} keeps its blocks");
+        }
+        let mut left = 0;
+        store.for_each_kv(OTA_ROOT, |_| left += 1).unwrap();
+        assert_eq!(left, 0);
+        assert_preserved_but_the_selector(&mut store);
+        assert_eq!(read(&mut store, b"/overlay/src/lib.rs"), b"edit");
+    }
+
+    #[test]
+    fn a_boot_says_what_it_applies_and_leaves_an_update_without_room_staged() {
+        let files = staged_release(2, B + 9);
+        let mut disk = device(256);
+        let mut a = [0; WS];
+        let mut store = Store::mount(&mut disk[..], &mut a).unwrap();
+        stage(&mut store, &files, OverlayEdits::Discard);
+        let mut filler = 0;
+        while store.free_blocks() > 4 {
+            store.put_kv(alloc::format!("/home/user/filler{filler}").as_bytes(), &[7; B]).unwrap();
+            filler += 1;
+        }
+        let mut log = Vec::new();
+        let generation = store.superblock().generation;
+        apply_pending(&mut store, || 0, || {}, |line| log.push(alloc::format!("{line}")));
+        assert_eq!(log, [String::from("[ota] applying 6 staged item(s)"),
+            alloc::format!("[ota] no room for the staged update ({} blocks free), continuing boot", store.free_blocks())]);
+        assert_eq!(store.superblock().generation, generation, "nothing written");
+        assert!(store.stat_kv(OTA_APPLY_KEY).unwrap().is_some(), "left for the next boot");
+        store.delete_prefix(b"/home/user/filler").unwrap();
+        log.clear();
+        // A clock that moves 400 ms a reading: a kick at the start, then one every third reading.
+        let (reads, kicks) = (core::cell::Cell::new(0u64), core::cell::Cell::new(0u64));
+        let clock = || {
+            reads.set(reads.get() + 1);
+            reads.get() * 400_000_000
+        };
+        apply_pending(&mut store, clock, || kicks.set(kicks.get() + 1), |line| log.push(alloc::format!("{line}")));
+        assert_eq!(log, ["[ota] applying 6 staged item(s)", "[ota] committed 4 keys and 2 packs"]);
+        assert!(reads.get() > 6, "{} readings", reads.get());
+        assert_eq!(kicks.get(), 1 + (reads.get() - 1) / 3, "{} readings", reads.get());
+        log.clear();
+        apply_pending(&mut store, || 0, || {}, |line| log.push(alloc::format!("{line}")));
+        assert!(log.is_empty(), "{log:?}");
+        drop(store);
+        assert_committed(&mut Store::mount(&mut disk[..], &mut a).unwrap(), &files);
     }
 
     #[test]

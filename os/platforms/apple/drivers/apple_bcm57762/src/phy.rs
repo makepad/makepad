@@ -19,12 +19,16 @@ const LINK: u16 = 1 << 2;
 pub(super) const MDIO_BUSY_TIMEOUT_NS: u64 = 25_000_000;
 const PHY_READY_TIMEOUT_NS: u64 = 100_000_000;
 
+fn command(reg: u8, write: Option<u16>) -> u32 {
+    let op = write.map_or(MI_READ, |data| MI_WRITE | u32::from(data));
+    MI_BUSY | op | (u32::from(PHY_ADDR) << 21) | (u32::from(reg) << 16)
+}
+
 // A completed command with MI_READ_FAILED has no data. A busy timeout is an I/O error.
 fn try_transfer(mmio: &impl Mmio, clock: &impl Clock, reg: u8, write: Option<u16>) -> Result<Option<u16>, HalError> {
     let ready = || mmio.r32(MAC_MI_COM) & MI_BUSY == 0;
     wait_until(clock, MDIO_BUSY_TIMEOUT_NS, 10_000, ready)?;
-    let op = write.map_or(MI_READ, |data| MI_WRITE | u32::from(data));
-    mmio.w32(MAC_MI_COM, MI_BUSY | op | (u32::from(PHY_ADDR) << 21) | (u32::from(reg) << 16));
+    mmio.w32(MAC_MI_COM, command(reg, write));
     wait_until(clock, MDIO_BUSY_TIMEOUT_NS, 10_000, ready)?;
     let result = mmio.r32(MAC_MI_COM);
     Ok((result & MI_READ_FAILED == 0).then_some(result as u16))
@@ -63,13 +67,54 @@ pub(crate) fn init(mmio: &impl Mmio, clock: &impl Clock) -> Result<(), HalError>
     Ok(())
 }
 
-pub(crate) fn read_link(mmio: &impl Mmio, clock: &impl Clock) -> Result<NetLink, HalError> {
-    // BMSR link is latched low. The second sample reflects the current carrier.
-    transfer(mmio, clock, BMSR, None)?;
-    if transfer(mmio, clock, BMSR, None)? & LINK == 0 {
-        return Ok(NetLink::default());
+enum LinkRead { Start, Latched, Current, Speed }
+
+pub(crate) struct LinkPoll {
+    read: LinkRead,
+    issued_ns: u64,
+}
+
+impl LinkPoll {
+    pub(crate) fn new(now_ns: u64) -> Self {
+        Self { read: LinkRead::Start, issued_ns: now_ns }
     }
-    let aux = transfer(mmio, clock, AUX_STATUS, None)?;
+
+    /// Advance through ready results only. BMSR latches link loss until the first read.
+    pub(crate) fn advance(&mut self, mmio: &impl Mmio, now_ns: u64) -> Result<Option<NetLink>, HalError> {
+        loop {
+            let value = mmio.r32(MAC_MI_COM);
+            if value & MI_BUSY != 0 {
+                if now_ns.wrapping_sub(self.issued_ns) >= MDIO_BUSY_TIMEOUT_NS {
+                    return Err(HalError::Io);
+                }
+                return Ok(None);
+            }
+            if !matches!(self.read, LinkRead::Start) && value & MI_READ_FAILED != 0 {
+                return Err(HalError::Io);
+            }
+            let (next, reg) = match self.read {
+                LinkRead::Start => (LinkRead::Latched, BMSR),
+                LinkRead::Latched => (LinkRead::Current, BMSR),
+                LinkRead::Current if value as u16 & LINK == 0 => return Ok(Some(NetLink::default())),
+                LinkRead::Current => (LinkRead::Speed, AUX_STATUS),
+                LinkRead::Speed => return Ok(Some(decode_link(value as u16))),
+            };
+            mmio.w32(MAC_MI_COM, command(reg, None));
+            self.read = next;
+            self.issued_ns = now_ns;
+        }
+    }
+}
+
+pub(crate) fn read_link(mmio: &impl Mmio, clock: &impl Clock) -> Result<NetLink, HalError> {
+    let mut poll = LinkPoll::new(clock.now_ns());
+    loop {
+        if let Some(link) = poll.advance(mmio, clock.now_ns())? { return Ok(link); }
+        clock.wait(10_000);
+    }
+}
+
+fn decode_link(aux: u16) -> NetLink {
     let (speed_mbps, full_duplex) = match (aux >> 8) & 7 {
         1 => (10, false),
         2 => (10, true),
@@ -77,9 +122,9 @@ pub(crate) fn read_link(mmio: &impl Mmio, clock: &impl Clock) -> Result<NetLink,
         5 => (100, true),
         6 => (1000, false),
         7 => (1000, true),
-        _ => return Ok(NetLink::default()),
+        _ => return NetLink::default(),
     };
-    Ok(NetLink { up: true, speed_mbps, full_duplex })
+    NetLink { up: true, speed_mbps, full_duplex }
 }
 
 pub(crate) fn sync_mac(mmio: &impl Mmio, link: NetLink) {

@@ -121,7 +121,7 @@ pub mod image {
         use makepad_os_core::{
             abi::BootArch, ed25519::{boot_message, SigningKey, verify_boot_signature},
             extent_blk::ExtentBlockDevice, jit_cache_pack::{V2Entry, V2Kind, V2Writer, V2_MIN_CHUNK},
-            jit_manifest::{overlay_hasher, pool_app_seal, pristine_pool_source_seal, PackIdentity,
+            jit_manifest::{overlay_hasher, pool_app_seal, pristine_pool_source_seal, PackIdentity, SourcePacks,
                 PoolKey, PoolSealInputs, PoolTarget, POOL_SELECTOR_KEY},
             mkpos_img::{BootConfig, CacheState, Kernel, MkposImage, PoolState, Slot, build_mkpos_image, inspect_mkpos_image,
                 seed_cold_cache_store, seed_pool_cache_store},
@@ -139,7 +139,7 @@ pub mod image {
             let sha = |bytes: &[u8]| Digest32(Sha256::digest(bytes));
             let inputs = PoolSealInputs {
                 app, target, profile: "release", cpu_features: if target == PoolTarget::Aarch64LinuxLse { ABI_A64_LSE } else { 0 },
-                base: PackIdentity { head: [1; 20], root: [2; 20], idx_trailer: [3; 40] }, commercial: None, std_digest: "std",
+                packs: SourcePacks { base: PackIdentity { head: [1; 20], root: [2; 20], idx_trailer: [3; 40] }, commercial: None, apps: None }, std_digest: "std",
                 cfgs: &[], binary: [4; 32], codegen_id: [5; 16], front_id: [6; 16], codegen_opts_hash: 1, host_abi: [7; 32],
                 overlay_diff_sha256: overlay_hasher().finalize(),
             };

@@ -38,7 +38,7 @@ impl Arm64Board for VirtBoard {
         FourK::map_frame(va, pa, flags)
     }
 
-    fn release_mmap_pages(base: u64, len: u64) { FourK::release_mmap_pages(base, len) }
+    fn release_mmap_pages(base: u64, len: u64) -> u64 { FourK::release_mmap_pages(base, len) }
 
     fn release_mmap_tables(base: u64, len: u64) { FourK::release_mmap_tables(base, len) }
 

@@ -1,8 +1,10 @@
 //! PAL handles pin a version of a KV record on the mount on which it was opened.
 use super::boot_prof::{self, PalOp};
-use super::pal_arm64::{self, errno, staging, Kind, Region, EXT_IO_CHUNK};
+use super::pal_arm64::{self, bulk_buffer, errno, staging, Kind, Region};
 use super::{mm_heap, mmu, sched_arm64, timer, Arm64};
 use super::boot_store::{with_store, StoreDev};
+#[cfg(feature = "board-apple")]
+use super::boot_store::read_shared;
 use super::vectors::uaccess::{guest_range_ok, try_copy_from_guest, try_copy_to_guest, EFAULT};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -14,8 +16,12 @@ use makepad_os_core::hal::HalError;
 use makepad_os_core::lockdep::rank;
 use makepad_os_core::store::inflight::{Claim, InflightTable};
 use makepad_os_core::store::mmap_plan::{file_offset_for_va, plan_cluster_window, zero_tail_slice, ClusterPlan};
-use makepad_os_core::store::{KvSnapshot, Pin, PinStats, PinTable, STORE_BLOCK_SIZE, STORE_MAX_KEY_LEN};
+use makepad_os_core::store::{KvSnapshot, Pin, PinStats, PinTable, Store, STORE_BLOCK_SIZE, STORE_MAX_KEY_LEN};
 use makepad_os_core::sync::IrqSpinLock;
+#[cfg(feature = "board-apple")]
+use makepad_os_core::store::BlockDevice;
+#[cfg(feature = "board-apple")]
+use makepad_os_usb_class::telemetry::STORE_IO;
 
 static PINS: IrqSpinLock<PinTable, super::Arm64> = IrqSpinLock::new(PinTable::new());
 static STORE_MOUNT_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -122,12 +128,113 @@ pub(super) fn read_pinned(handle: u64, off: u64, out: *mut u8, len: usize) -> i6
     result.map_or_else(i64::from, |n| n as i64)
 }
 
+/// Where the blocks of a pin are read.
+enum PinSource<'a> {
+    /// The device itself, beside every other reader. `STORE` is not held.
+    #[cfg(feature = "board-apple")]
+    Shared { dev: &'a mut dyn BlockDevice, blocks: u64 },
+    /// The mounted store, under `STORE`.
+    Locked(&'a mut Store<'static, StoreDev>),
+}
+
+impl PinSource<'_> {
+    fn read(&mut self, snap: &KvSnapshot, off: u64, out: &mut [u8]) -> Result<usize, HalError> {
+        match self {
+            #[cfg(feature = "board-apple")]
+            Self::Shared { dev, blocks } => {
+                let n = snap.read(*dev, *blocks, &mut [0; STORE_BLOCK_SIZE], off, out)?;
+                STORE_IO.note_read(n);
+                Ok(n)
+            }
+            Self::Locked(s) => s.read_snapshot(snap, off, out),
+        }
+    }
+
+    fn read_blocks(&mut self, snap: &KvSnapshot, first: u64, out: &mut [u8]) -> Result<(), HalError> {
+        match self {
+            #[cfg(feature = "board-apple")]
+            Self::Shared { dev, blocks } => {
+                snap.read_blocks(*dev, *blocks, first, out)?;
+                STORE_IO.note_read(out.len());
+                Ok(())
+            }
+            Self::Locked(s) => s.read_snapshot_blocks(snap, first, out),
+        }
+    }
+}
+
+/// One step of a pinned read on mount `mount`; the caller holds a reader of the pin, so no
+/// transaction writes its blocks meanwhile. `Ok(false)`, at most once per read: the medium
+/// failed in a way worth another try, start over.
+fn read_pin_step(mount: u64, retried: &mut bool, mut read: impl FnMut(&mut PinSource<'_>) -> Result<(), HalError>) -> Result<bool, HalError> {
+    #[cfg(feature = "board-apple")]
+    if let Some(result) = read_shared(mount, |dev, blocks| read(&mut PinSource::Shared { dev, blocks })) {
+        return match result {
+            Err(HalError::Corrupt) if !*retried => { *retried = true; Ok(false) }
+            r => r.map(|()| true),
+        };
+    }
+    with_store(|s| {
+        if mount_seq() != mount { return Err(HalError::Io); }
+        let fast_sd = fast_sd(s.device());
+        match read(&mut PinSource::Locked(s)) {
+            Err(e) if !*retried && (e == HalError::Corrupt || (e == HalError::Io && fast_sd)) => {
+                super::boot_store::recover_store_corrupt(s)?;
+                *retried = true;
+                Ok(false)
+            }
+            r => r.map(|()| true),
+        }
+    })
+}
+
+/// A reader of a pin, released on drop.
+struct PinReader { id: u64, snap: KvSnapshot, mount: u64 }
+
+impl PinReader {
+    fn new(id: u64) -> Option<Self> {
+        let (snap, mount) = PINS.lock().hold(id)?;
+        Some(Self { id, snap, mount })
+    }
+}
+
+impl Drop for PinReader {
+    fn drop(&mut self) { PINS.lock().dec_reader(self.id); }
+}
+
+/// Reads whole blocks of an extent from `rel` on: `find` looks the extent up under `STORE`, then
+/// a pin keeps its blocks from being handed out again while the device is read without it.
+/// `None`: `find` wants the lock kept, or the device is not shared. The caller reads under it.
+#[cfg(feature = "board-apple")]
+pub(super) fn read_extent_shared(out: &mut [u8],
+    find: impl FnOnce(&mut Store<'static, StoreDev>) -> Result<Option<u64>, HalError>) -> Option<Result<(), HalError>> {
+    let pinned = with_store(|s| {
+        let Some(start_block) = find(s)? else { return Ok(None) };
+        let snap = KvSnapshot { start_block, block_count: (out.len() / STORE_BLOCK_SIZE) as u32, byte_len: out.len() as u32, payload_crc32: 0 };
+        let mut pins = PINS.lock();
+        let id = pins.open(snap, mount_seq(), b"extent").ok_or(HalError::OutOfMemory)?;
+        let held = pins.hold(id);
+        pins.close(id);
+        let (snap, mount) = held.ok_or(HalError::OutOfMemory)?;
+        Ok(Some(PinReader { id, snap, mount }))
+    });
+    let pin = match pinned { Ok(p) => p?, Err(e) => return Some(Err(e)) };
+    // An extent has no payload CRC: read its blocks as they are.
+    read_shared(pin.mount, |dev, blocks| {
+        let end = pin.snap.start_block + u64::from(pin.snap.block_count);
+        if end > blocks { return Err(HalError::Corrupt); }
+        dev.read_blocks(pin.snap.start_block, out)?;
+        STORE_IO.note_read(out.len());
+        Ok(())
+    })
+}
+
 fn read_range(snap: &KvSnapshot, mount: u64, off: u64, out: usize, len: usize) -> Result<usize, i32> {
     if mount != mount_seq() { return Err(-errno(HalError::Io)); }
     let count = len.min(u64::from(snap.byte_len).saturating_sub(off) as usize);
     if count == 0 { return Ok(0); }
     if !guest_range_ok(out, count) { return Err(EFAULT); }
-    let mut bounce = staging(count.min(EXT_IO_CHUNK)).map_err(|e| -errno(e))?;
+    let mut bounce = bulk_buffer(count).map_err(|e| -errno(e))?;
     let streaming_crc = off == 0 && count == snap.byte_len as usize && count > bounce.len();
     let mut retried = false;
     'read: loop {
@@ -135,30 +242,17 @@ fn read_range(snap: &KvSnapshot, mount: u64, off: u64, out: usize, len: usize) -
         let mut copied = 0;
         while copied < count {
             let n = bounce.len().min(count - copied);
-            let retry = with_store(|s| {
-                if mount_seq() != mount { return Err(HalError::Io); }
-                let fast_sd = fast_sd(s.device());
-                let result = s.read_snapshot(snap, off + copied as u64, &mut bounce[..n]).and_then(|got| {
-                    if got != n { return Err(HalError::Io); }
-                    if streaming_crc {
-                        crc.update(&bounce[..n]);
-                        if copied + n == count && crc.finish() != snap.payload_crc32 { return Err(HalError::Corrupt); }
+            let read = read_pin_step(mount, &mut retried, |source| {
+                if source.read(snap, off + copied as u64, &mut bounce[..n])? != n { return Err(HalError::Io); }
+                if streaming_crc {
+                    crc.update(&bounce[..n]);
+                    if copied + n == count && crc.finish() != snap.payload_crc32 {
+                        return Err(HalError::Corrupt);
                     }
-                    Ok(())
-                });
-                match result {
-                    Ok(()) => Ok(false),
-                    Err(e) if !retried && (e == HalError::Corrupt || (e == HalError::Io && fast_sd)) => {
-                        super::boot_store::recover_store_corrupt(s)?;
-                        Ok(true)
-                    }
-                    Err(e) => Err(e),
                 }
+                Ok(())
             }).map_err(|e| -errno(e))?;
-            if retry {
-                retried = true;
-                continue 'read;
-            }
+            if !read { continue 'read; }
             unsafe { try_copy_to_guest(out + copied, &bounce[..n]) }?;
             copied += n;
         }
@@ -290,7 +384,21 @@ pub(super) fn image_fault(frame: &TrapFrame, fill: impl FnOnce() -> Result<(), H
     }
 }
 
-struct IrqUnmaskGuard;
+/// Interrupts on again for work that needs neither a lock nor the fault's atomicity.
+#[cfg(feature = "board-apple")]
+pub(super) fn unmask_if_sleepable(frame: &TrapFrame) -> Option<IrqUnmaskGuard> {
+    may_sleep(frame).then(IrqUnmaskGuard::enter)
+}
+
+/// Runs `f` with the test for regions whose pages can be dropped and read again: readable file
+/// pages (`fill` serves no other protection) of the store that is mounted now.
+#[cfg(feature = "board-apple")]
+pub(super) fn with_evictable<T>(f: impl FnOnce(&dyn Fn(&Region) -> bool) -> T) -> T {
+    let (pins, mount) = (PINS.lock(), mount_seq());
+    f(&|r| matches!(r.kind, Kind::StoreFile { pin, prot: PAL_PROT_READ, .. } if pins.evictable(pin, mount)))
+}
+
+pub(super) struct IrqUnmaskGuard;
 impl IrqUnmaskGuard {
     fn enter() -> Self {
         use makepad_os_core::hal::Arch;
@@ -347,24 +455,24 @@ impl FillFrames {
 }
 
 fn read_cluster(pin: u64, first_block: u64, buf: &mut [u8]) -> Result<(), HalError> {
+    // The reader keeps the blocks from reuse even if the mapping goes away.
+    let pin = PinReader::new(pin).filter(|p| p.mount == mount_seq()).ok_or(HalError::NotFound)?;
     let mut retried = false;
-    loop {
-        let retry = with_store(|s| {
-            // After this lookup, STORE excludes block reuse even if the mapping goes away.
-            let snap = PINS.lock().get(pin).filter(|p| p.mount == mount_seq())
-                .map(|p| p.snap).ok_or(HalError::NotFound)?;
-            let fast = fast_sd(s.device());
-            match s.read_snapshot_blocks(&snap, first_block, buf) {
-                Err(e) if !retried && (e == HalError::Corrupt || (e == HalError::Io && fast)) => {
-                    super::boot_store::recover_store_corrupt(s)?;
-                    Ok(true)
-                }
-                r => r.map(|()| false),
-            }
-        })?;
-        if !retry { return Ok(()); }
-        retried = true;
+    while !read_pin_step(pin.mount, &mut retried, |source| source.read_blocks(&pin.snap, first_block, buf))? {}
+    Ok(())
+}
+
+/// The frame of the page that faulted. Clean file pages make room for it before the reserve does.
+fn fault_frame() -> Option<u64> {
+    #[cfg(feature = "board-apple")]
+    {
+        let mut retry = makepad_os_core::reclaim::Retry::new();
+        loop {
+            if let Some(pa) = mm_heap::alloc_frames(0) { return Some(pa); }
+            if !super::reclaim::on_oom(&mut retry) { break; }
+        }
     }
+    mm_heap::alloc_frames(0).or_else(mm_heap::alloc_fill_frame)
 }
 
 pub(super) fn fill(frame: &TrapFrame, req: StoreFillReq) -> bool {
@@ -404,22 +512,30 @@ pub(super) fn fill(frame: &TrapFrame, req: StoreFillReq) -> bool {
     let _irq = IrqUnmaskGuard::enter();
     let mut frames = FillFrames([0; MAX_PAGES]);
     for i in 0..plan.page_count {
-        let Some(pa) = mm_heap::alloc_frames(0) else {
+        let Some(pa) = (if i == 0 { fault_frame() } else { mm_heap::alloc_frames(0) }) else {
             if i == 0 { return false; }
             frames.shrink(&mut plan, req.fault_page);
             break;
         };
         frames.0[i] = pa;
     }
-    let mut bytes = loop {
-        if plan.disk_blocks == 0 { break Vec::new(); }
+    let mut staged = Vec::new();
+    let mut in_place = false;
+    while plan.disk_blocks != 0 {
         match staging(plan.disk_blocks * STORE_BLOCK_SIZE) {
-            Ok(b) => break b,
+            Ok(b) => { staged = b; break; }
             Err(_) if plan.page_count > 1 => frames.shrink(&mut plan, req.fault_page),
-            Err(_) => return false,
+            // No heap left: read the one page straight into its frame.
+            Err(_) => { in_place = true; break; }
         }
-    };
-    if !bytes.is_empty() && read_cluster(req.pin, plan.file_off / STORE_BLOCK_SIZE as u64, &mut bytes).is_err() {
+    }
+    let bytes = if in_place {
+        const _: () = assert!(PAGE as usize % STORE_BLOCK_SIZE == 0);
+        // SAFETY: the frame is this fault's alone until it is mapped, and one page holds the
+        // blocks of one page.
+        unsafe { core::slice::from_raw_parts_mut(mmu::phys_to_virt(frames.0[0]) as *mut u8, plan.disk_blocks * STORE_BLOCK_SIZE) }
+    } else { &mut staged[..] };
+    if !bytes.is_empty() && read_cluster(req.pin, plan.file_off / STORE_BLOCK_SIZE as u64, bytes).is_err() {
         let regions = pal_arm64::lock_regions();
         if !matches!(pal_arm64::find(&regions, req.fault_page).map(|r| r.kind),
             Some(Kind::StoreFile { seq, pin, prot, .. }) if seq == req.seq && pin == req.pin && prot != 0) {
@@ -430,38 +546,43 @@ pub(super) fn fill(frame: &TrapFrame, req: StoreFillReq) -> bool {
     }
     // Discard on-disk padding before copying. Initialize the rest of each private
     // frame, including entire pages past EOF, without reading its old contents.
-    zero_tail_slice(&mut bytes, plan.file_valid_bytes);
+    zero_tail_slice(bytes, plan.file_valid_bytes);
     for (i, &pa) in frames.0[..plan.page_count].iter().enumerate() {
         let dst = mmu::phys_to_virt(pa) as *mut u8;
         let offset = i * PAGE as usize;
         let n = bytes.len().saturating_sub(offset).min(PAGE as usize);
         unsafe {
-            if n != 0 { core::ptr::copy_nonoverlapping(bytes.as_ptr().add(offset), dst, n); }
+            if n != 0 && !in_place { core::ptr::copy_nonoverlapping(bytes.as_ptr().add(offset), dst, n); }
             core::ptr::write_bytes(dst.add(n), 0, PAGE as usize - n);
         }
     }
     let mut mapped = 0;
     let mut zero_pages = 0;
     let mut raced = 0;
-    let mut fault_map_failed = false;
+    let mut fault_map_error = None;
     for (i, pa) in frames.0[..plan.page_count].iter_mut().enumerate() {
         let p = plan.start_va + i as u64 * PAGE;
         let regions = pal_arm64::lock_regions();
-        let flags = pal_arm64::find(&regions, p).and_then(|r| match r.kind {
+        let region = pal_arm64::find(&regions, p);
+        let flags = region.and_then(|r| match r.kind {
             Kind::StoreFile { seq, prot, .. } if seq == req.seq && prot & (PAL_PROT_WRITE | PAL_PROT_EXEC) == 0 => {
                 pal_arm64::anon_flags(prot)
             }
             _ => None,
         });
         if let Some(flags) = flags.filter(|_| !pal_arm64::mmap_page_present(p)) {
-            if pal_arm64::map_mmap_page(p, *pa, flags).is_ok() {
-                *pa = 0;
-                mapped += 1;
-                if i * PAGE as usize >= plan.file_valid_bytes { zero_pages += 1; }
-                continue;
+            match pal_arm64::map_mmap_page(p, *pa, flags) {
+                Ok(()) => {
+                    *pa = 0;
+                    mapped += 1;
+                    if i * PAGE as usize >= plan.file_valid_bytes { zero_pages += 1; }
+                    #[cfg(feature = "board-apple")]
+                    if let Some(r) = region { super::reclaim::note_filled(&r, p); }
+                    continue;
+                }
+                Err(e) if p == req.fault_page => fault_map_error = Some(e),
+                Err(_) => {}
             }
-            // A page-table OOM on the faulting page cannot be resolved by retrying the instruction.
-            fault_map_failed |= p == req.fault_page;
         }
         raced += 1;
     }
@@ -477,7 +598,16 @@ pub(super) fn fill(frame: &TrapFrame, req: StoreFillReq) -> bool {
         s.fill_ns_total += dt;
         s.fill_ns_max = s.fill_ns_max.max(dt);
     }
-    !fault_map_failed
+    match fault_map_error {
+        None => true,
+        // The page table had no frame. The access faults again once there is one.
+        #[cfg(feature = "board-apple")]
+        Some(HalError::OutOfMemory) => {
+            drop(frames);
+            super::reclaim::on_oom(&mut makepad_os_core::reclaim::Retry::new())
+        }
+        Some(_) => false,
+    }
 }
 
 // Only the first-frame notification can publish a scrub job.
@@ -505,6 +635,7 @@ fn print_stats(label: &str, key: &str, len: u64, s: &PinStats) {
 }
 
 pub(super) fn dump_stats_at_first_frame() {
+    pal_arm64::log_memory("first frame");
     let (live, peak) = { let pins = PINS.lock(); (pins.len(), pins.peak()) };
     kprintln!("[boot-prof] mmap: inflight_waits={} inflight_full={} pins={live} pins_peak={peak}",
         INFLIGHT_WAITS.load(Ordering::Relaxed), INFLIGHT_FULL.load(Ordering::Relaxed));
@@ -556,10 +687,9 @@ fn scrub_pin(p: &Pin, buf: &mut [u8]) -> Result<(), HalError> {
     let len = p.snap.byte_len as usize;
     for off in (0..len).step_by(buf.len()) {
         let n = (len - off).min(buf.len());
-        with_store(|s| {
-            if mount_seq() != p.mount { return Err(HalError::Io); }
-            let got = s.read_snapshot(&p.snap, off as u64, &mut buf[..n])?;
-            if got != n { return Err(HalError::Io); }
+        // A scrub reports what the medium holds: no second try.
+        read_pin_step(p.mount, &mut true, |source| {
+            if source.read(&p.snap, off as u64, &mut buf[..n])? != n { return Err(HalError::Io); }
             Ok(())
         })?;
         // A single read already checked the complete payload CRC inside read_snapshot.
@@ -575,7 +705,7 @@ extern "C" fn scrub_worker(_: *mut u8) {
     let pins = core::mem::take(&mut *SCRUB_JOB.lock());
     sched_arm64::thread_set_sched(SCHED_CLASS_IDLE, CORE_PREF_ANY);
     let largest = pins.iter().map(|p| p.snap.byte_len as usize).max().unwrap_or(0);
-    let mut buf = staging(largest.clamp(1, EXT_IO_CHUNK));
+    let mut buf = bulk_buffer(largest.max(1));
     let mut checked = 0;
     let mut errors = 0;
     for p in pins.iter() {

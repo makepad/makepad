@@ -29,8 +29,10 @@ pub const HV_FEAT_HUGE_2M: u64 = 1 << 1;
 pub const HV_FEAT_NRIPS_OR_DECODE: u64 = 1 << 2;
 pub const HV_FEAT_VPID_OR_ASID_FLUSH: u64 = 1 << 3;
 pub const HV_FEAT_UNRESTRICTED_GUEST: u64 = 1 << 4;
-/// ARM64 EL2 can lend exclusive 16 KiB frames to the host and import them at guest IPAs.
+/// Exclusive host frames importable into a guest BAR (one PAL page each).
 pub const HV_FEAT_SHARED_FRAME: u64 = 1 << 5;
+/// PCI assignment is available for individual devices passing PCI_QUERY.
+pub const HV_FEAT_PCI_ASSIGN: u64 = 1 << 6;
 
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -412,6 +414,48 @@ pub struct HvSharedFrame {
     pub len: u64,
 }
 const _: () = assert!(core::mem::size_of::<HvSharedFrame>() == 40);
+
+/// All PCI operations use vcpu_id zero. QUERY takes the host index in
+/// HvPciInfo (vm_id zero) and is read-only. CLAIM only accepts an unstarted
+/// private VM with its final RAM layout. The result names the guest BARs,
+/// a host-allocated vector prefix and an opaque token bound to this VM.
+pub const VCPU_CTL_PCI_QUERY: u32 = 15;
+pub const VCPU_CTL_PCI_CLAIM: u32 = 16;
+/// Use HvPciCtl with the returned token. COMMAND controls MEM and MASTER
+/// only. WAIT blocks a device worker and returns a bit per signalled slot.
+/// RELEASE stops the waiter and only succeeds after complete device reset,
+/// CPU and IOMMU invalidation, and detach. No guest MSI address crosses PAL.
+pub const VCPU_CTL_PCI_COMMAND: u32 = 17;
+pub const VCPU_CTL_PCI_WAIT: u32 = 18;
+pub const VCPU_CTL_PCI_RELEASE: u32 = 19;
+pub const HV_PCI_IRQ_BITS: usize = u32::BITS as usize;
+/// Only a failed CLAIM with this explicit disposition proves that no
+/// device operation was issued. An absent or lost response proves nothing.
+pub const HV_PCI_UNTOUCHED: u32 = 1;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HvPciInfo {
+    pub index: u32,
+    pub subsystem: u32,
+    pub token: u64,
+    pub vectors: u32,
+    pub disposition: u32,
+    pub device: crate::pci::PciDeviceDesc,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HvPciCtl {
+    pub token: u64,
+    pub value: u32,
+    pub _pad: u32,
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<HvPciInfo>() == 208);
+    assert!(core::mem::size_of::<HvPciCtl>() == 16);
+};
 
 /// arm64 `VcpuRunState::request_irq_window` bits, set by the VMM for each entry.
 /// The virtual IRQ line (`HCR_EL2.VI`): the VMM's interrupt controller has an IRQ for this vCPU.

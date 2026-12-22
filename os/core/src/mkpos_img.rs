@@ -13,7 +13,8 @@ use alloc::{format, string::String, vec, vec::Vec};
 use crate::abi::{BootArch, crc32_ieee};
 use crate::gpt::{self, GptEntry, GptHeader, NsGeometry, GPT_ENTRY_LEN, GPT_TABLE_ENTRIES};
 use crate::hal::HalError;
-use crate::jit_cache_pack::{import_v2, is_warm_key, POOL_DIR, read_pool_file, read_selected, wire_sha, ArchiveError, ArchiveSource, ImportMode, ImportOutcome, JitCache, PackCheck, PackFrames};
+use crate::jit_cache_pack::{import_v2, inspect_stored_image, is_warm_key, POOL_DIR, read_pool_file, read_selected, wire_sha,
+    ArchiveError, ArchiveSource, ImportMode, ImportOutcome, JitCache, PackCheck, PackFrames, PackMode, Transfer};
 use crate::jit_manifest::{hash_target_tag, pool_app_digest, pool_o3_coverage, warm_pairing_digest, JitBootManifest, O3Coverage, PoolApp,
     PoolKey, PoolTarget, JIT_CODE_SNAP_PATH, JIT_MANIFEST_BYTES, JIT_MANIFEST_PATH};
 use crate::ota::Sha256;
@@ -295,11 +296,12 @@ fn read_root<D: BlockDevice>(store: &mut Store<'_, D>, tuple: GenTuple) -> core:
 }
 
 /// Streams one pack the root names through the same checks an import runs.
-fn check_pack<D: BlockDevice>(store: &mut Store<'_, D>, row: &PackEntry, bounce: &mut [u8]) -> core::result::Result<PackFrames, ArchiveError> {
+fn check_pack<D: BlockDevice>(store: &mut Store<'_, D>, row: &PackEntry, mode: PackMode, bounce: &mut [u8])
+    -> core::result::Result<PackFrames, ArchiveError> {
     let key = PoolKey::of(PoolFile { kind: PoolFileKind::Pack, id: row.pack_id });
     let rec = store.stat_kv(key.as_bytes())?.ok_or(ArchiveError::MissingPack(row.pack_id))?;
     if u64::from(rec.byte_len) != row.file_len { return Err(invalid("pack length")); }
-    let mut check = PackCheck::new(row.file_len)?;
+    let mut check = PackCheck::new_with_mode(row.file_len, mode)?;
     let mut sha = Sha256::new();
     let mut cursor = store.open_kv_read(key.as_bytes())?;
     loop {
@@ -317,37 +319,45 @@ fn check_pack<D: BlockDevice>(store: &mut Store<'_, D>, row: &PackEntry, bounce:
 }
 
 /// A generation's packs, each read through, and whether a locator names it.
-struct Packs(Vec<(FileId16, PackFrames, bool)>);
+struct Packs {
+    frames: Vec<(FileId16, PackFrames)>,
+    used: Vec<bool>,
+}
 
 impl Packs {
-    /// Reads the packs of `rows`, in the order of their ids. With them, their bytes.
-    fn read<D: BlockDevice>(store: &mut Store<'_, D>, count: u64, row: impl Fn(u64) -> core::result::Result<PackEntry, WireError>, bounce: &mut [u8])
+    /// Reads the packs in the order of their ids. With them, their bytes.
+    fn read<D: BlockDevice>(store: &mut Store<'_, D>, transfer: Transfer<'_>, bounce: &mut [u8])
         -> core::result::Result<(Packs, u64), ArchiveError> {
-        let mut packs = Vec::new();
-        packs.try_reserve_exact(usize::try_from(count).map_err(|_| WireError::Overflow { field: "pack count" })?).map_err(|_| HalError::OutOfMemory)?;
+        let count = usize::try_from(transfer.pack_count()).map_err(|_| WireError::Overflow { field: "pack count" })?;
+        let mut frames = Vec::new();
+        let mut used = Vec::new();
+        frames.try_reserve_exact(count).map_err(|_| HalError::OutOfMemory)?;
+        used.try_reserve_exact(count).map_err(|_| HalError::OutOfMemory)?;
+        used.resize(count, false);
         let mut bytes = 0u64;
         for i in 0..count {
-            let row = row(i)?;
-            packs.push((row.pack_id, check_pack(store, &row, bounce)?, false));
+            let row = transfer.pack(i as u64)?;
+            frames.push((row.pack_id, check_pack(store, &row, transfer.pack_mode(row.pack_id)?, bounce)?));
             bytes = bytes.checked_add(row.file_len).ok_or(WireError::Overflow { field: "pool bytes" })?;
         }
-        Ok((Packs(packs), bytes))
+        Ok((Packs { frames, used }, bytes))
     }
 
     /// Validate every reference and mark its pack in the shared catalog.
     fn locate(&mut self, index: &Index<'_>) -> core::result::Result<(), ArchiveError> {
         crate::jit_cache_pack::for_each_locator(index, |loc, target| {
-            let i = self.0.binary_search_by(|(id, ..)| id.cmp(&loc.pack_id)).map_err(|_| ArchiveError::MissingPack(loc.pack_id))?;
-            self.0[i].1.check_target(&loc, target)?;
-            self.0[i].2 = true;
+            let i = self.frames.binary_search_by_key(&loc.pack_id, |p| p.0).map_err(|_| ArchiveError::MissingPack(loc.pack_id))?;
+            if self.frames[i].1.startup.is_some() { return Err(invalid("ordinary index pack")); }
+            self.frames[i].1.check_target(&loc, target)?;
+            self.used[i] = true;
             Ok(())
         })
     }
 
     /// Every pack is named by a locator.
     fn finish(self) -> core::result::Result<u64, ArchiveError> {
-        if self.0.iter().any(|(.., used)| !used) { return Err(ArchiveError::Extra("unreferenced pack")); }
-        Ok(self.0.len() as u64)
+        if self.used.contains(&false) { return Err(ArchiveError::Extra("unreferenced pack")); }
+        Ok(self.frames.len() as u64)
     }
 }
 
@@ -375,7 +385,7 @@ fn check_generation<D: BlockDevice>(
     let apps = index.count(Section::Apps);
     if apps == 0 { return Err(invalid("no app")); }
     let app = check_apps(&index, target, app)?;
-    let (mut packs, bytes) = Packs::read(store, index.count(Section::Packs), |i| index.pack(i), bounce)?;
+    let (mut packs, bytes) = Packs::read(store, Transfer::Flat(index), bounce)?;
     packs.locate(&index)?;
     let bytes = bytes.checked_add(tuple.root_len).ok_or(WireError::Overflow { field: "pool bytes" })?;
     Ok(PoolGeneration { tuple, apps, app, builds: 0, packs: packs.finish()?, bytes })
@@ -386,10 +396,24 @@ fn check_paged<D: BlockDevice>(
     store: &mut Store<'_, D>, tuple: GenTuple, root: &[u8], target: PoolTarget, app: Digest32, bounce: &mut [u8],
 ) -> core::result::Result<PoolGeneration, ArchiveError> {
     let catalog = Catalog::decode(root, tuple, &wire_sha)?;
-    let (mut packs, mut bytes) = Packs::read(store, catalog.pack_count(), |i| catalog.pack(i), bounce)?;
+    let (mut packs, mut bytes) = Packs::read(store, Transfer::Paged(catalog), bounce)?;
     let (mut apps, mut last, mut image_app, mut builds) = (0, None, None, 0);
     for page in catalog.pages() {
         let page = page?;
+        apps += u64::from(last.replace(page.key) != Some(page.key));
+        bytes = bytes.checked_add(page.file_len).ok_or(WireError::Overflow { field: "pool bytes" })?;
+        if page.kind == PageKind::Image {
+            if let Some(report) = inspect_stored_image(store, &catalog, &page, &packs.frames, &mut packs.used, bounce)? {
+                if !warm_pairing_digest(target, &page.key) { return Err(ArchiveError::AppRefused(page.key)); }
+                if image_app.is_none() && page.key.app_id_digest == app {
+                    let o3 = O3Coverage { slots: report.total_syms.into(), selected: report.physical.into(),
+                        o3: u64::from(report.launch.mapped_o3_baseline) + u64::from(report.launch.mapped_o3_pgo),
+                        compile_only_cold: report.unselected.into(), compile_only_required: 0 };
+                    image_app = Some(PoolAppState { seal: report.launch.seal, o3 });
+                }
+                continue;
+            }
+        }
         let file = read_pool_file(store, PoolFile { kind: PoolFileKind::Index, id: page.file }, page.file_len)?;
         let tables = PageTables::open(&file, &page, &wire_sha)?;
         let mut decoded = Vec::new();
@@ -406,8 +430,6 @@ fn check_paged<D: BlockDevice>(
             }
             PageKind::Store => for i in 0..index.count(Section::Live) { builds += u64::from(index.live(i)?.kind == LiveKind::Code); },
         }
-        apps += u64::from(last.replace(page.key) != Some(page.key));
-        bytes = bytes.checked_add(page.file_len).ok_or(WireError::Overflow { field: "pool bytes" })?;
     }
     let bytes = bytes.checked_add(tuple.root_len).ok_or(WireError::Overflow { field: "pool bytes" })?;
     Ok(PoolGeneration { tuple, apps, app: image_app, builds, packs: packs.finish()?, bytes })

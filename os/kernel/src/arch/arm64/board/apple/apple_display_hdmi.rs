@@ -16,7 +16,7 @@ use apple_hid_display::dcplink::{self, DcpLink, LinkError, LinkPort};
 use apple_hid_display::dptx::{ApPortCommand, PhyAction, PortAttributes, PortEvent, PortModel, PortReply, PortResponder, PORT_TYPE_HDMI};
 use apple_hid_display::dptx_phy::{self, Block, PhyBus, PhySnapshot};
 use apple_hid_display::epic::{self, Packet};
-use apple_hid_display::iomfb::{self, calls, sel, IomfbState, RelayBuffer, SurfaceContents, SwapEvent, SwapLayout, SwapRec, SwapTracker};
+use apple_hid_display::iomfb::{self, calls, sel, IomfbState, PresentWatch, RelayBuffer, SurfaceContents, SwapEvent, SwapLayout, SwapRec, SwapTracker, SwapWait};
 use makepad_os_core::boot_splash;
 use core::fmt;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -98,6 +98,8 @@ const IRQ_SWAP_GUARD_NS: u64 = 16 * MS;
 const IRQ_IDLE_GUARD_NS: u64 = 100 * MS;
 /// Consecutive passes that contradict the receive interrupt before the pipe goes back to polling.
 const IRQ_DOUBT_LIMIT: u8 = 8;
+/// A swap without its `D590` this long, while a newer frame waits, is given up.
+const SWAP_OVERDUE_NS: u64 = 2_000 * MS;
 /// Quiets repetitive per-frame `D006`/`D590` logs once steady-state swapchain flipping is active.
 static DCP_QUIET: AtomicBool = AtomicBool::new(false);
 /// The receive-not-empty line among an ASC's mailbox interrupts. Its four lines are
@@ -506,7 +508,8 @@ impl Hub {
             }
             if !self.kit.mailbox().mmio().ok() {
                 self.fail(format!(
-                    "display bus fault (seam={} serror={})",
+                    "display bus fault (display_mmio={} seam={} serror={})",
+                    super::display_mmio_faults(),
                     apple_hw::seam_faults(),
                     apple_hw::serror_pending()
                 ));
@@ -1596,6 +1599,10 @@ pub(super) struct Live {
     swapchain_enabled: bool,
     tearing_down: bool,
     flip_modes: Option<u32>,
+    /// The mode export [`Self::follow_mode_export`] last weighed.
+    export_seen: Option<u32>,
+    /// Why presents are held, and the swap in flight's `D590`.
+    watch: PresentWatch,
     flips_submitted: u64,
     flips_completed: u64,
     /// Buffers whose mapping state is uncertain: freed only after both DARTs are released.
@@ -1725,19 +1732,54 @@ impl Live {
 
     pub(super) fn scanout(&self) -> Option<HdmiScanoutHandoff> { self.handoff }
 
+    /// The first check that keeps the session from being clean, `None` when it is.
+    fn dirty(&self, hub: &Hub) -> Option<&'static str> {
+        let link = self.link.as_ref();
+        [
+            (!self.rtkit_ok, "rtkit_boot"),
+            (hub.kit.state() != BootState::Running, "rtkit_state"),
+            (hub.kit.mailbox().mmio().session_fault.get(), "session_fault"),
+            (!hub.kit.mailbox().mmio().ok(), "display_mmio"),
+            (!hub.phy.as_ref().is_none_or(PhyRegs::ok), "phy_fault"),
+            (self.iomfb.ambiguous_swap_abort, "ambiguous_swap_abort"),
+            (self.iomfb.dart_faulted, "dart_faulted"),
+            (self.iomfb.lifecycle_fault, "lifecycle_fault"),
+            (hub.ool_seen, "ool_seen"),
+            (hub.link_started && link.is_none(), "link_missing"),
+            (link.is_some_and(|l| !l.is_ready()), "link_broken"),
+            (link.is_some_and(|l| l.has_pending()), "link_pending"),
+            (hub.fault.is_some(), "hub_fault"),
+            (hub.svcs.iter().any(|s| s.broken || s.ool_seen), "service_fault"),
+        ]
+        .into_iter()
+        .find_map(|(bad, why)| bad.then_some(why))
+    }
+
     fn state_clean(&self, hub: &Hub) -> bool {
-        self.rtkit_ok
-            && hub.kit.state() == BootState::Running
-            && !hub.kit.mailbox().mmio().session_fault.get()
-            && hub.phy.as_ref().is_none_or(PhyRegs::ok)
-            && !self.iomfb.ambiguous_swap_abort
-            && !self.iomfb.dart_faulted
-            && !self.iomfb.lifecycle_fault
-            && !hub.ool_seen
-            && (!hub.link_started || self.link.is_some())
-            && self.link.as_ref().is_none_or(|l| l.is_ready() && !l.has_pending())
-            && hub.fault.is_none()
-            && hub.svcs.iter().all(|s| !s.broken && !s.ool_seen)
+        self.dirty(hub).is_none()
+    }
+
+    /// Why presents and kexec are held: a dirty session or a DART fault the 1 ms sample latched.
+    fn kexec_block(&self) -> Option<&'static str> {
+        let hub = self.hub.borrow();
+        self.dirty(&hub).or_else(|| self.checks.iter().any(|c| c.latched.get().is_some()).then_some("dart_latched"))
+    }
+
+    /// One line of the pipe's state after `what`, whatever [`DCP_QUIET`] says.
+    fn log_state(&self, what: fmt::Arguments<'_>) {
+        let hub = self.hub.borrow();
+        let latched: Vec<_> = self.checks.iter().filter_map(|c| c.latched.get().map(|f| (c.name, f))).collect();
+        let link = self.link.as_ref().map(|l| (l.is_ready(), l.is_broken(), l.depth()));
+        let _ = writeln!(
+            LogWriter,
+            "[disp] hdmi: {what}: fault={:?} ambiguous_swap_abort={} dart_faulted={} lifecycle_fault={} link(ready,broken,depth)={link:?} \
+             dart_latched={latched:x?} rtkit={:?} mmio_ok={} display_mmio_faults={} seam={} serror={} swaps(pending,outstanding,expired)=({},{},{}) \
+             flips={}/{} hotplug={:x?} modes={:?}/{}",
+            hub.fault, self.iomfb.ambiguous_swap_abort, self.iomfb.dart_faulted, self.iomfb.lifecycle_fault,
+            hub.kit.state(), hub.kit.mailbox().mmio().ok(), super::display_mmio_faults(), apple_hw::seam_faults(), apple_hw::serror_pending(),
+            self.swaps.pending(), self.swaps.outstanding(), self.swaps.expired, self.flips_completed, self.flips_submitted,
+            self.iomfb.hotplug, self.flip_modes, self.iomfb.mode_generation,
+        );
     }
 
     /// True if RTKit booted, no DART/hub/endpoint/swap fault is recorded (fresh DART sample).
@@ -1748,8 +1790,7 @@ impl Live {
 
     /// Routine readiness check for the boot loop using the 1 ms sampled DART latch.
     pub(super) fn poll_kexec_ready(&self) -> bool {
-        let hub = self.hub.borrow();
-        self.state_clean(&hub) && self.checks.iter().all(|c| c.latched.get().is_none())
+        self.kexec_block().is_none()
     }
 
     /// Brings the pipe up as far as the hardware lets it. Errors only before any DMA reaches
@@ -1865,7 +1906,7 @@ impl Live {
         DCP_QUIET.store(false, Ordering::Relaxed);
         let mut live = Self {
             hub: Rc::new(RefCell::new(hub)), asc, fw, scan, scan16, scan_l2: [scan_l2_0, scan_l2_16], dart_disp_regs, link: None, iomfb, swaps: SwapTracker::default(),
-            free_frames: Vec::new(), swapchain_buffers: None, swapchain_enabled: false, tearing_down: false, flip_modes: None, flips_submitted: 0, flips_completed: 0,
+            free_frames: Vec::new(), swapchain_buffers: None, swapchain_enabled: false, tearing_down: false, flip_modes: None, export_seen: None, watch: PresentWatch::new(SWAP_OVERDUE_NS), flips_submitted: 0, flips_completed: 0,
             retained: Vec::new(), checks, phy_boot, handoff: None, rtkit_ok, iomfb_ok: false, stayed_off_gen: None, unusable_exports: None,
             scanout: ScanoutPhase::Idle, scanout_ready_ns: 0, status: "HDMI: DCP RTKit boot failed", displayed: false, output_width: 0, output_height: 0, attempts: 0, last_poll: 0,
             stepping: false, rx_irq, mode: None, change: None, change_result: None, mode_changes: 0, idle: Vec::new(), next_buffer: BOOT_SWAPCHAIN_BUFFERS, disp_slots: 0,
@@ -2609,10 +2650,11 @@ impl Live {
         if self.change.is_some() {
             return APPLE_SET_MODE_ERR_BUSY;
         }
-        let (Some(previous), Some([first, _]), Some(modes)) = (self.mode, self.swapchain_buffers, self.flip_modes) else {
+        let (Some(previous), Some([first, _])) = (self.mode, self.swapchain_buffers) else {
             return APPLE_SET_MODE_ERR_UNAVAILABLE;
         };
-        if !self.swapchain_enabled || self.tearing_down || !self.mode_still_current(modes) {
+        // The target comes from the current export, even one that no longer lists `previous`.
+        if !self.swapchain_enabled || self.tearing_down || self.iomfb.has_staged_property() || self.iomfb.timings.is_empty() || !self.can_quiesce_cleanly() {
             return APPLE_SET_MODE_ERR_UNAVAILABLE;
         }
         let target = iomfb::ranked_modes(&self.iomfb.timings, &self.iomfb.timing_color_modes, &self.iomfb.colors)
@@ -2878,17 +2920,81 @@ impl Live {
 
     /// DCP holds its current and in-flight frames. The renderer may replace
     /// the waiting frame until the display owner claims it for submission.
+    /// Held presents are logged once per reason, and an overdue swap is given up.
     pub(super) fn service_swapchain(&mut self, exchange: &iomfb::ScanoutExchange<4>) -> core::result::Result<bool, &'static str> {
         if self.change.is_some() {
             return self.step_mode_change(exchange);
         }
-        if !self.swapchain_enabled || self.tearing_down || !self.poll_kexec_ready() {
+        if !self.swapchain_enabled || self.tearing_down {
             return Ok(false);
         }
+        let hold = self.kexec_block().or_else(|| (!self.follow_mode_export()).then_some("mode_export"));
+        match (self.watch.hold(hold), hold) {
+            (Some(_), Some(why)) => {
+                DCP_QUIET.store(false, Ordering::Relaxed);
+                self.log_state(format_args!("presents held: {why}"));
+            }
+            (Some(Some(was)), None) => {
+                let _ = writeln!(LogWriter, "[disp] hdmi: presents resume, no longer held by {was}");
+            }
+            _ => {}
+        }
+        if hold.is_some() {
+            return Ok(false);
+        }
+        self.check_swap_in_flight(exchange);
         for frame in &self.free_frames {
             exchange.offer(frame.slot);
         }
         self.present_queued(exchange)
+    }
+
+    /// Gives up on a swap whose `D590` is overdue while the renderer has a newer frame, so the
+    /// screen moves on. Its buffer stays mapped and parked, as the DCP may still scan it; a
+    /// late `D590` puts it back on screen.
+    fn check_swap_in_flight(&mut self, exchange: &iomfb::ScanoutExchange<4>) {
+        let unplugged = self.iomfb.hotplug == Some(0);
+        match self.watch.check(TimerClock.now_ns(), self.swaps.pending() != 0, exchange.queued().is_some(), unplugged) {
+            SwapWait::OnTime => {}
+            SwapWait::Unplugged { swap_id, waited_ns } => {
+                DCP_QUIET.store(false, Ordering::Relaxed);
+                self.log_state(format_args!("swap {swap_id} has no D590 after {} ms; the monitor is unplugged, waiting for it", waited_ns / MS));
+            }
+            SwapWait::Overdue { swap_id, waited_ns } => {
+                DCP_QUIET.store(false, Ordering::Relaxed);
+                self.log_state(format_args!("swap {swap_id} has no D590 after {} ms; giving it up", waited_ns / MS));
+                while self.swaps.expire().is_some() {}
+            }
+        }
+    }
+
+    /// Carries the running mode across a mode export the pipe did not ask for (a monitor
+    /// coming back, a re-export by the DCP) when the new export still lists it, logged once
+    /// per export. False while presents must wait: the export still streams, or it no longer
+    /// lists the running mode and a mode change has to pick another.
+    fn follow_mode_export(&mut self) -> bool {
+        let generation = self.iomfb.mode_generation;
+        let (Some(modes), Some((color, timing))) = (self.flip_modes, self.mode) else { return true };
+        if modes == generation {
+            return true;
+        }
+        if self.iomfb.has_staged_property() || self.export_seen == Some(generation) {
+            return false;
+        }
+        self.export_seen = Some(generation);
+        let listed = iomfb::ranked_modes(&self.iomfb.timings, &self.iomfb.timing_color_modes, &self.iomfb.colors).iter().any(|(c, t)| {
+            (c.id, t.id, t.width, t.height, t.refresh_mhz) == (color.id, timing.id, timing.width, timing.height, timing.refresh_mhz)
+        });
+        let _ = writeln!(
+            LogWriter,
+            "[disp] hdmi: mode export {modes} -> {generation} (hotplug={:x?}, {} timings) {} {}x{}@{}mHz (timing={} colour={})",
+            self.iomfb.hotplug, self.iomfb.timings.len(), if listed { "still lists" } else { "no longer lists; presents wait for a mode change:" },
+            timing.width, timing.height, timing.refresh_mhz, timing.id, color.id
+        );
+        if listed {
+            self.flip_modes = Some(generation);
+        }
+        listed
     }
 
     /// Posts the renderer's newest completed frame once the DCP holds no swap in flight.
@@ -2917,6 +3023,7 @@ impl Live {
         if self.swaps.pending() != 0 {
             return Ok(false);
         }
+        self.follow_mode_export();
         let Some(modes) = self.flip_modes else {
             return Err("HDMI swapchain missing mode generation");
         };
@@ -3029,6 +3136,7 @@ impl Live {
             return Err((None, "HDMI duplicate swap_id rejected"));
         }
         if submit_status == 0 {
+            self.watch.posted(swap_id, TimerClock.now_ns());
             Ok(swap_id)
         } else {
             DCP_QUIET.store(false, Ordering::Relaxed);

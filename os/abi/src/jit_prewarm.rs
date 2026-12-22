@@ -75,19 +75,21 @@ impl O3Checkpoint {
     }
 }
 
-/// Scales background O3 workers with the host's cores: every core but two, so Core 0 and the
-/// interactive UI core always retain headroom, and at least one. Memory is guarded at run time
-/// (the free-RAM floor), and a cold domain load holds them back while it runs.
+/// Idle upgrades and explicit walks share the same background allowance. Leave at
+/// least two cores free where possible and use at most half a six-core efficiency cluster.
 pub const fn multicore_o3_workers(cpu_count: usize) -> usize {
-    let avail = cpu_count.saturating_sub(2);
-    if avail == 0 { 1 } else { avail }
+    match cpu_count {
+        0..=3 => 1,
+        4..=5 => 2,
+        _ => 3,
+    }
 }
 
 impl O3RuntimeTuning {
     /// Scale the lifetime allowance to the machine's available headroom. The
     /// worker still checks live free memory and the code window before installing.
     pub fn baseline_budget(&self, available: u64) -> u64 {
-        self.max_code_bytes.max(available.saturating_sub(self.min_free_ram_bytes))
+        self.max_code_bytes.min(available.saturating_sub(self.min_free_ram_bytes))
     }
 
     /// Derives background O3 baseline, run-ahead, and pre-warm budgets purely from host hardware
@@ -181,6 +183,7 @@ pub const SHIPPED_PREWARM_APPS: &[PrewarmAppSpec] = &[
     PrewarmAppSpec {
         app_id: "makepad-dso",
         package_name: "makepad-dso",
+        // Packed via commercial.pack and mounted at /src/apps/commercial (see AppTarget::rigol_dso).
         manifest_path: "/src/apps/commercial/dso/Cargo.toml",
         aliases: &["dso"],
         cargo_features: &[],
@@ -707,11 +710,19 @@ mod tests {
     }
 
     #[test]
+    fn baseline_budget_respects_both_headroom_and_code_limit() {
+        let t = O3RuntimeTuning::for_machine(10, 16 << 30, false);
+        assert!(t.baseline_budget(16 << 30) <= t.max_code_bytes);
+        assert_eq!(t.baseline_budget(16 << 30), 256 << 20);
+        assert_eq!(t.baseline_budget(t.min_free_ram_bytes + (7 << 20)), 7 << 20);
+        assert_eq!(t.baseline_budget(t.min_free_ram_bytes), 0);
+    }
+
+    #[test]
     fn machine_tuning_scales_by_cores_ram_and_storage() {
-        // 10-core host with 16 GiB RAM: 8 O3 workers (keeping Core 0 + UI headroom), 256 MiB code budget.
         let high = O3RuntimeTuning::for_machine(10, 16u64 << 30, false);
-        assert_eq!(high.baseline_workers, 8);
-        assert_eq!(high.prewarm_workers, 8);
+        assert_eq!(high.baseline_workers, 3);
+        assert_eq!(high.prewarm_workers, 3);
         assert!(high.ahead_o3_enabled);
         assert_eq!(high.start_delay_ns, 1_500_000_000);
         assert_eq!(high.demand_quiet_ns, 250_000_000);
@@ -719,17 +730,17 @@ mod tests {
         assert_eq!(high.max_code_bytes, 256 << 20);
         assert_eq!(high.pool_batch_entries, 4096);
 
-        // Workers follow the cores, two kept for headroom, at least one.
+        // Both pools use the same cap, including on larger machines.
         assert_eq!(multicore_o3_workers(1), 1);
         assert_eq!(multicore_o3_workers(2), 1);
         assert_eq!(multicore_o3_workers(3), 1);
         assert_eq!(multicore_o3_workers(4), 2);
-        assert_eq!(multicore_o3_workers(6), 4);
-        assert_eq!(multicore_o3_workers(8), 6);
-        assert_eq!(multicore_o3_workers(16), 14);
-        assert_eq!(multicore_o3_workers(32), 30);
+        assert_eq!(multicore_o3_workers(6), 3);
+        assert_eq!(multicore_o3_workers(8), 3);
+        assert_eq!(multicore_o3_workers(16), 3);
+        assert_eq!(multicore_o3_workers(32), 3);
         let workstation = O3RuntimeTuning::for_machine(32, 64u64 << 30, false);
-        assert_eq!((workstation.baseline_workers, workstation.prewarm_workers), (30, 30));
+        assert_eq!((workstation.baseline_workers, workstation.prewarm_workers), (3, 3));
         assert_eq!(O3RuntimeTuning::for_machine(4, 8u64 << 30, false).baseline_workers, 2);
 
         let mid = O3RuntimeTuning::for_machine(8, 8u64 << 30, false);
@@ -751,8 +762,8 @@ mod tests {
             assert_eq!(low.max_code_bytes, 32 << 20);
             // a promotion is one pool generation: thousands of upgrades, never one per flush
             assert_eq!(low.pool_batch_entries, 2048);
-            assert_eq!(low.baseline_budget(0), 32 << 20);
-            assert_eq!(low.baseline_budget(reserve + (256 << 20)), 256 << 20);
+            assert_eq!(low.baseline_budget(0), 0);
+            assert_eq!(low.baseline_budget(reserve + (256 << 20)), 32 << 20);
         }
     }
 
@@ -820,6 +831,8 @@ mod tests {
             present.iter().map(|a| a.app_id).collect::<Vec<_>>(),
             vec!["makepad-wm", "browser"]
         );
+        let dso = resolve_prewarm_apps(&PrewarmTargetPlan::All, |p| p == "/src/apps/commercial/dso/Cargo.toml");
+        assert_eq!(dso, vec![find_prewarm_app("dso").unwrap()]);
         let terminal = resolve_prewarm_apps(&PrewarmTargetPlan::All, |p| p == "/src/apps/apps/terminal/Cargo.toml");
         assert_eq!(terminal, vec![find_prewarm_app("terminal").unwrap()]);
     }

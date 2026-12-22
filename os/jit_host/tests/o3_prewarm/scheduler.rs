@@ -22,6 +22,94 @@ fn ids(st: &CoordinatorState) -> Vec<&'static str> {
 }
 
 #[test]
+fn warm_wm_requests_the_front_for_an_unwarmed_browser() {
+    let apps = ["wm", "browser", "terminal"].map(app);
+    let warm = Some(O3Coverage { selected: 1, slots: 1, o3: 1, ..Default::default() });
+    assert!(boot_wants_o3(false, warm, &apps, |child| {
+        assert_eq!(child, PoolApp::Child("browser"));
+        false
+    }));
+    assert!(!boot_wants_o3(false, warm, &apps, |_| true));
+    assert!(boot_wants_o3(true, warm, &apps, |_| panic!()));
+}
+
+#[test]
+fn boot_walks_wm_then_unopened_browser_and_installed_children() {
+    let mut st = CoordinatorState::default();
+    let wm = app("wm");
+    let mail = PoolApp::child("mail").unwrap().child_spec().unwrap();
+    let installed = [wm, app("browser"), app("terminal"), app("code"), app("files"), app("settings"), mail];
+    let resolve = |plan| CoordinatorState::available(wm.app_id, PoolTarget::Aarch64LinuxLse, &plan,
+        |path| installed.iter().any(|a| a.manifest_path == path));
+    st.restore(resolve(boot_plan(None).unwrap()), wm.app_id);
+    assert_eq!(ids(&st), ["makepad-wm", "browser", "terminal", "code", "files", "settings", "mail"]);
+    assert_eq!(st.begin(), Some(wm));
+    ready(&mut st, wm);
+    assert_eq!(st.begin(), Some(app("browser")));
+    ready(&mut st, app("browser"));
+    assert_eq!(st.begin(), Some(app("terminal")));
+
+    let mut explicit = CoordinatorState::default();
+    explicit.restore(resolve(boot_plan(Some("code,browser,notes,wm")).unwrap()), wm.app_id);
+    assert_eq!(ids(&explicit), ["makepad-wm", "browser", "code"]);
+}
+
+// This harness deliberately excludes the resident binary and its PAL allocator.
+// Guard the boundary between the host and Relax's private recording and launch tests.
+#[test]
+fn child_recording_never_loads_or_walks_the_wm() {
+    let boot = include_str!("../../src/app_boot/pool_boot.rs");
+    let (batch, recording) = boot.split_once("fn child_front(").unwrap();
+    let recording = recording.split_once("impl PoolPrewarmBatch").unwrap().0;
+    assert!(!boot.contains("load_package_for_prewarm"));
+    assert!(!recording.contains("PrewarmRuntimeContext") && !recording.contains("ctx.up"));
+    assert!(batch.contains("record_child(&launch.session,") && !batch.contains("try_precompile_o3_parallel("));
+    assert_eq!(recording.matches("try_precompile_o3_parallel(").count(), 1);
+    // A child's image keeps its cold bodies cold: its launch links them on demand.
+    assert!(recording.contains("snapshot_child(") && !recording.contains("prelink_child("));
+}
+
+#[test]
+fn cold_wm_hands_its_receiver_and_source_fence_to_installed_children() {
+    use makepad_os_core::jit_manifest::{pool_app_seal, pristine_pool_source_seal, receiver_cpu_features,
+        PackIdentity, SourcePacks, PoolSealInputs, POOL_PROFILE};
+    use makepad_os_core::pool_wire::image::LaunchHead;
+    let target = PoolTarget::Aarch64LinuxLse;
+    let inputs = PoolSealInputs {
+        app: "wm", target, profile: POOL_PROFILE, cpu_features: receiver_cpu_features(target),
+        packs: SourcePacks { base: PackIdentity { head: [1; 20], root: [2; 20], idx_trailer: [3; 40] }, commercial: None, apps: None },
+        std_digest: "std", cfgs: &["makepad_os"], binary: [4; 32], codegen_id: [5; 16], front_id: [6; 16],
+        codegen_opts_hash: 7, host_abi: [8; 32], overlay_diff_sha256: [0; 32],
+    };
+    let source = pristine_pool_source_seal(&inputs).unwrap();
+    let wm = pool_app_seal(&inputs, &source).unwrap();
+    let mut st = CoordinatorState::default();
+    let versions = (17, 8);
+    st.invalidate_pool(Some(versions));
+    st.restore(vec![app("wm"), app("browser")], "makepad-wm");
+    let primary = st.begin().unwrap();
+    ready(&mut st, primary);
+    let browser = st.begin().unwrap();
+    let child = PoolApp::child(browser.app_id).unwrap().child_seal(target, &wm).unwrap();
+    let id = PoolApp::child(browser.package_name).unwrap().id();
+    let receiver = pool_app_seal(&PoolSealInputs { app: id, ..inputs }, &source).unwrap();
+    let coverage = publish_checked(versions, &child, Some(versions), |fence, overlay| {
+        assert_eq!((fence.sequence, overlay), versions);
+        assert_eq!(fence.seal, wm.source_seal);
+        assert_eq!(child, receiver);
+        let head = LaunchHead { seal: child, sealed_inputs: child.build_env_digest, root_crate: Digest32([9; 32]),
+            ro_len: 0, rw_len: 0, exec_len: 64, mapped_o1: 2, mapped_o3_baseline: 0, mapped_o3_pgo: 0, startup_slot_count: 2 };
+        // (a launch links all of a child's mapped bodies before entry: Pack 0's prefix may be shorter)
+        assert_eq!(image_coverage(&LaunchHead { startup_slot_count: 1, ..head }, 2, 0), image_coverage(&head, 2, 0));
+        Ok(image_coverage(&head, 2, 0).unwrap())
+    }).unwrap();
+    st.finish_pool(browser, Instant::now(), Ok(coverage), false);
+    assert_eq!(st.history["browser"].state, AppState::Prelinked);
+    assert!(!st.promote(browser, 1, true));
+    assert_eq!(st.begin(), None);
+}
+
+#[test]
 fn boot_primary_then_launch_mru_then_catalog() {
     let mut st = CoordinatorState::default();
     for (id, now_ms) in [("files", 10), ("code", 30), ("terminal", 10)] {
@@ -50,12 +138,12 @@ fn launch_and_request_promote_without_restarting_active_or_ready() {
 }
 
 #[test]
-fn early_launch_beats_boot_order_and_clock_reset() {
+fn early_launch_beats_catalog_order_after_wm_even_on_clock_reset() {
     let mut st = CoordinatorState::default();
     st.promote(app("code"), 5000, false);
     st.promote(app("terminal"), 1, false);
-    st.restore(vec![app("wm"), app("code"), app("terminal")], "makepad-wm");
-    assert_eq!(ids(&st), ["terminal", "code", "makepad-wm"]);
+    st.restore(vec![app("wm"), app("browser"), app("code"), app("terminal")], "makepad-wm");
+    assert_eq!(ids(&st), ["makepad-wm", "terminal", "code", "browser"]);
     assert!(st.history["terminal"].last_used_ms > st.history["code"].last_used_ms);
 }
 

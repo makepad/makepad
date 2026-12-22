@@ -68,7 +68,7 @@ impl Guest {
             cmdline: "console=ttyS0 rdinit=/init quiet panic=-1".into(),
             ..Default::default()
         };
-        let devices = LinuxDevices { root_disk: None, data_disk: None, fs: None };
+        let devices = LinuxDevices::default();
         let vm = LinuxMachine::new(&mut hv, &cfg, &kernel, Some(&initrd), devices)
             .map_err(|e| format!("Invalid x86 Linux guest ({e:?})"))?;
         Ok(Self::Hardware(Box::new(hv), Box::new(vm)))

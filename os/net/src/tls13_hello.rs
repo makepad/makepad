@@ -385,10 +385,10 @@ impl TlsConn {
         self.group = group;
         self.hs_secret = self.derive_handshake_secrets(&shared, psk);
         self.key_change_aligned()?;
-        self.read = Some(Protect::tls13(self.suite, &self.hs_secrets.1));
+        self.read = Some(self.traffic_keys(&self.hs_secrets.1));
         // RFC 8446 §6: from here an alert (a certificate this client refuses) goes out under the
         // client handshake key, which the server now reads with.
-        self.write = Some(Protect::tls13(self.suite, &self.hs_secrets.0));
+        self.write = Some(self.traffic_keys(&self.hs_secrets.0));
         self.version = Some(NegotiatedVersion::Tls13);
         self.state = State::ClientWaitEncryptedExtensions;
         Ok(())
@@ -542,8 +542,8 @@ impl TlsConn {
         plain_record(&mut self.tx, CT_HANDSHAKE, 0x0303, &sh);
         let hs = self.derive_handshake_secrets(&shared, psk);
         self.key_change_aligned()?;
-        self.write = Some(Protect::tls13(self.suite, &self.hs_secrets.1));
-        self.read = Some(Protect::tls13(self.suite, &self.hs_secrets.0));
+        self.write = Some(self.traffic_keys(&self.hs_secrets.1));
+        self.read = Some(self.traffic_keys(&self.hs_secrets.0));
 
         // RFC 7301 §3.2: the server's most preferred protocol the client offered.
         self.negotiated_alpn = self.server_alpn.iter().find(|p| hello.alpn.contains(p)).cloned();
@@ -583,7 +583,7 @@ impl TlsConn {
         self.send_handshake(&flight)?;
         self.derive_application_secrets(&hs);
         self.write_secret = self.ap_secrets.1;
-        self.write = Some(Protect::tls13(self.suite, &self.write_secret));
+        self.write = Some(self.traffic_keys(&self.write_secret));
         self.state = if self.alps_code.is_some() { State::ServerWaitEncryptedExtensions } else { State::ServerWaitFinished };
         Ok(())
     }

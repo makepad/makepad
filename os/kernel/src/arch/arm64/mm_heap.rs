@@ -22,6 +22,7 @@ use makepad_os_core::abi::{PhysMemKind, PhysMemRegion, VA_WC_BASE};
 use makepad_os_core::buddy::{BuddyAllocator, BuddyNode, PhysNodeAccess};
 use makepad_os_core::dtb::DtbMemRegion;
 use makepad_os_core::hal::PhysAddr;
+use makepad_os_core::reclaim::Watermarks;
 use makepad_os_core::sync::IrqSpinLock;
 
 #[cfg(feature = "board-apple")]
@@ -96,19 +97,57 @@ pub fn init_frames(usable: &[DtbMemRegion]) -> usize {
     added
 }
 
+/// Frames only a page read back in may use: the fault that needs one cannot wait for memory.
+pub const RESERVE_FRAMES: u64 = 256;
+/// The fewest of them that were ever left.
+static RESERVE_MIN: AtomicU64 = AtomicU64::new(RESERVE_FRAMES);
+
+pub fn reserve_min() -> u64 { RESERVE_MIN.load(Ordering::Relaxed) }
+
+/// An ordinary allocation of `frames`: refused where it would cut into the reserve.
+fn take(frames: usize, alloc: impl FnOnce(&mut Buddy) -> Option<PhysAddr>) -> Option<u64> {
+    let mut buddy = BUDDY.lock();
+    let buddy = buddy.as_mut()?;
+    if !Watermarks::admits(RESERVE_FRAMES, buddy.free_frames() as u64, frames as u64) { return None; }
+    alloc(buddy).map(|p| p.0)
+}
+
+/// One frame, from the reserve too. For `store_mmap::fill` alone.
+pub(super) fn alloc_fill_frame() -> Option<u64> {
+    let mut buddy = BUDDY.lock();
+    let buddy = buddy.as_mut()?;
+    let pa = buddy.alloc_order(&Hhdm, 0)?;
+    RESERVE_MIN.fetch_min(buddy.free_frames() as u64, Ordering::Relaxed);
+    Some(pa.0)
+}
+
 /// A block of `2^order` frames, its physical address.
 pub fn alloc_frames(order: usize) -> Option<u64> {
-    BUDDY.lock().as_mut()?.alloc_order(&Hhdm, order).map(|p| p.0)
+    take(1 << order, |b| b.alloc_order(&Hhdm, order))
 }
 
 #[cfg(not(feature = "board-apple"))]
 pub fn alloc_frames_below(order: usize, limit: u64) -> Option<u64> {
-    BUDDY.lock().as_mut()?.alloc_order_below(&Hhdm, order, limit).map(|p| p.0)
+    take(1 << order, |b| b.alloc_order_below(&Hhdm, order, limit))
 }
 
 /// `2^order` contiguous frames, each an order-0 allocation of its own: freed one by one.
 fn alloc_run(order: usize) -> Option<u64> {
-    BUDDY.lock().as_mut()?.alloc_contiguous(&Hhdm, 1 << order).map(|p| p.0)
+    take(1 << order, |b| b.alloc_contiguous(&Hhdm, 1 << order))
+}
+
+/// Exactly `frames` contiguous frames, aligned as the power-of-two block that covers them.
+#[cfg(feature = "board-apple")]
+pub fn alloc_exact(frames: usize) -> Option<u64> {
+    take(frames, |b| b.alloc_contiguous(&Hhdm, frames))
+}
+
+/// Gives back a whole run of `alloc_exact`.
+#[cfg(feature = "board-apple")]
+pub fn free_exact(pa: u64, frames: usize) {
+    if let Some(b) = BUDDY.lock().as_mut() {
+        let _ = b.free_run(&Hhdm, PhysAddr(pa), frames);
+    }
 }
 
 pub fn free_frames(pa: u64, order: usize) {

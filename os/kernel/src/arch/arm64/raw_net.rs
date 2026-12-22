@@ -2,9 +2,37 @@
 extern crate alloc;
 
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use makepad_os_core::net_proto::ETH_MAX_FRAME;
 use makepad_os_core::sync::SpscByteRing;
+
+// RX has a queue the reader can check. A send that arms a timer has
+// no RX record, so keep its wake pending until an empty pass consumes it.
+struct NetWake {
+    seq: AtomicU32,
+    tx_pending: AtomicBool,
+}
+
+impl NetWake {
+    const fn new() -> Self {
+        Self { seq: AtomicU32::new(0), tx_pending: AtomicBool::new(false) }
+    }
+
+    fn signal(&self, wake: impl FnOnce(*const u32)) {
+        self.seq.fetch_add(1, Ordering::Release);
+        wake(self.seq.as_ptr());
+    }
+
+    fn kick_tx(&self, wake: impl FnOnce(*const u32)) {
+        if !self.tx_pending.swap(true, Ordering::Release) {
+            self.signal(wake);
+        }
+    }
+
+    fn take_tx(&self) -> bool {
+        self.tx_pending.swap(false, Ordering::Acquire)
+    }
+}
 
 struct RawRx {
     ring: SpscByteRing,
@@ -50,11 +78,10 @@ pub(super) use pal::*;
 
 #[cfg(not(test))]
 mod pal {
-use super::{RawRx, Vec, AtomicU64, Ordering, ETH_MAX_FRAME, SpscByteRing};
+use super::{NetWake, RawRx, Vec, AtomicBool, AtomicU32, AtomicU64, Ordering, ETH_MAX_FRAME, SpscByteRing};
 use super::super::sched_arm64::{self, KMutex};
 use super::super::timer;
 use super::super::vectors::uaccess::{guest_range_ok, try_copy_from_guest, try_copy_to_guest, EFAULT};
-use core::sync::atomic::{AtomicBool, AtomicU32};
 use makepad_os_core::{lockdep::rank, net_proto as net};
 use makepad_os_usb_class::telemetry::NET_IO;
 
@@ -62,9 +89,11 @@ static RAW_RX: RawRx = RawRx::new();
 static RAW_TX: SpscByteRing = SpscByteRing::new();
 static READER: KMutex<(), { rank::KMUTEX_HW_BUS }> = KMutex::new(());
 static WRITER: KMutex<(), { rank::KMUTEX_HW_BUS }> = KMutex::new(());
-static RX_SEQ: AtomicU32 = AtomicU32::new(0);
+static WAKE: NetWake = NetWake::new();
 static MAC: AtomicU64 = AtomicU64::new(0);
 static RX_ATTACHED: AtomicBool = AtomicBool::new(false);
+/// The bridged NIC's link speed in Mbit/s, as its owner last saw it; 0 without a link.
+static LINK_MBPS: AtomicU32 = AtomicU32::new(0);
 
 fn init_raw(mac: [u8; 6]) {
     // Same 1 MiB RX policy as the x86 network PAL. Failed allocation leaves the
@@ -104,12 +133,21 @@ pub fn push_raw_rx(frame: &[u8]) -> bool {
         return true;
     }
     if RAW_RX.push(frame) {
-        RX_SEQ.fetch_add(1, Ordering::Release);
-        sched_arm64::futex_wake(RX_SEQ.as_ptr(), 1);
+        WAKE.signal(|word| { sched_arm64::futex_wake(word, 1); });
         true
     } else {
         false
     }
+}
+
+/// The owner of the NIC that supplied the bridge's MAC saw its link come up at `mbps`, change
+/// speed, or go down (0).
+pub fn set_link_mbps(mbps: u32) {
+    LINK_MBPS.store(mbps, Ordering::Relaxed);
+}
+
+pub extern "C" fn net_link_mbps() -> u32 {
+    LINK_MBPS.load(Ordering::Relaxed)
 }
 
 pub extern "C" fn net_mac(out: *mut u8) -> i32 {
@@ -122,15 +160,24 @@ pub extern "C" fn net_mac(out: *mut u8) -> i32 {
 pub extern "C" fn net_tx_frame(frame: *const u8, len: usize) -> i32 {
     if sched_arm64::thread_is_rt() != 0 { return -1; }
     if MAC.load(Ordering::Acquire) == 0 { return -19; }
+    // A null, zero-length submission is a timer kick only. Coalesce
+    // concurrent writers without enqueueing an invalid Ethernet frame.
+    if frame.is_null() && len == 0 {
+        WAKE.kick_tx(|word| { sched_arm64::futex_wake(word, 1); });
+        return 0;
+    }
     if frame.is_null() || !(net::ETH_HDR_LEN..=ETH_MAX_FRAME).contains(&len) { return -22; }
     let mut buf = [0; ETH_MAX_FRAME];
     let data = &mut buf[..len];
     if let Err(e) = unsafe { try_copy_from_guest(data, frame as usize) } { return e; }
-    let _writer = WRITER.lock();
-    if RAW_TX.push(&[data]) {
+    let queued = {
+        let _writer = WRITER.lock();
+        RAW_TX.push(&[data])
+    };
+    if queued {
         NET_IO.note_write(len);
         #[cfg(feature = "board-apple")]
-        super::super::apple_boot::apple_jit::wake_svc();
+        super::super::apple_boot::apple_jit::wake_eth();
         0
     } else {
         -11
@@ -147,7 +194,7 @@ pub extern "C" fn net_rx_frame(out: *mut u8, cap: usize, timeout_ns: i64) -> i64
     let mut staging = [0; ETH_MAX_FRAME];
     let end = u64::try_from(timeout_ns).ok().map(|ns| timer::monotonic_ns().saturating_add(ns));
     loop {
-        let seq = RX_SEQ.load(Ordering::Acquire);
+        let seq = WAKE.seq.load(Ordering::Acquire);
         let frame = {
             let _reader = READER.lock();
             match RAW_RX.pop(&mut staging[..copy_cap]) {
@@ -162,15 +209,34 @@ pub extern "C" fn net_rx_frame(out: *mut u8, cap: usize, timeout_ns: i64) -> i64
             }
             return n as i64;
         }
+        if WAKE.take_tx() { return 0; }
         let left = end.map_or(-1, |end| end.saturating_sub(timer::monotonic_ns()) as i64);
         if left == 0 { return 0; }
-        match sched_arm64::futex_wait(RX_SEQ.as_ptr(), seq, left) {
+        match sched_arm64::futex_wait(WAKE.seq.as_ptr(), seq, left) {
             0 | -11 => {}
             -110 => return 0,
             e => return i64::from(e),
         }
     }
 }
+}
+
+#[test]
+fn paced_tx_kick_survives_both_sides_of_the_rx_sleep_check() {
+    let wake = NetWake::new();
+    let word = wake.seq.as_ptr().cast_const();
+    wake.kick_tx(|addr| assert_eq!(addr, word));
+    wake.kick_tx(|_| panic!("outstanding kick already woke the reader"));
+    let seen = wake.seq.load(Ordering::Acquire);
+    assert_eq!(seen, 1);
+    assert!(wake.take_tx(), "an earlier kick skips the wait even after reading the new sequence");
+    assert!(!wake.take_tx());
+    // A kick after the empty check invalidates the futex comparison.
+    wake.kick_tx(|addr| assert_eq!(addr, word));
+    assert_ne!(wake.seq.load(Ordering::Acquire), seen);
+    assert!(wake.take_tx());
+    wake.signal(|addr| assert_eq!(addr, word));
+    assert!(!wake.take_tx(), "ordinary RX does not leave a timer kick");
 }
 
 #[test]

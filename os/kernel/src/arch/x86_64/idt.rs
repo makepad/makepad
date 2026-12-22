@@ -42,6 +42,10 @@ pub const VEC_IRQ_BASE: u8 = 0x40;
 /// Message-signalled interrupts (PCIe MSI-X / MSI) arrive on `VEC_MSIX_BASE..+MSIX_VECTORS`,
 /// always at the boot core (an OsJit core): no device interrupt ever reaches a Hard-RT core.
 pub const VEC_MSIX_BASE: u8 = 0x60;
+/// Lower priority than the device vectors, above the last IOAPIC line.
+pub const VEC_PCI_DRAIN: u8 = 0x5F;
+const _: () = assert!(VEC_IRQ_BASE as usize + IRQ_LINES <= VEC_PCI_DRAIN as usize
+    && VEC_PCI_DRAIN >> 4 < VEC_MSIX_BASE >> 4);
 pub const MSIX_VECTORS: usize = 32;
 pub const IRQ_LINES: usize = 24;
 pub const VEC_TLB_SHOOTDOWN: u8 = 0xF0;
@@ -564,6 +568,11 @@ fn interrupt(frame: &mut TrapFrame) {
             let _irq = IrqDepthGuard::<X64>::enter();
             cpu_local().ipi_received.fetch_add(1, Ordering::Relaxed);
             cpuid(0, 0); // serialising: nothing decoded before the patch survives
+            apic::eoi();
+        }
+        v if v == VEC_PCI_DRAIN as u64 => {
+            let _irq = IrqDepthGuard::<X64>::enter();
+            crate::dev::pci::passthrough::on_drain();
             apic::eoi();
         }
         v if v == VEC_HV_SYNC as u64 => {

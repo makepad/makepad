@@ -429,13 +429,16 @@ pub fn combine_git_oids(base: [u8; 20], commercial: Option<[u8; 20]>, domain: &[
     }
 }
 
-/// Both the fast manifest probe and the source seal must see the same pair of packs.
+/// The fast manifest probe and source seal must see the same mounts.
+/// Each mount has its own domain. An absent pack preserves earlier keys.
 pub fn packed_git_oids(
-    head: [u8; 20], tree: [u8; 20], commercial: Option<([u8; 20], [u8; 20])>,
+    head: [u8; 20], tree: [u8; 20], commercial: Option<([u8; 20], [u8; 20])>, apps: Option<([u8; 20], [u8; 20])>,
 ) -> ([u8; 20], [u8; 20]) {
+    let head = combine_git_oids(head, commercial.map(|(h, _)| h), b"MKPGIT-HEAD2");
+    let tree = combine_git_oids(tree, commercial.map(|(_, t)| t), b"MKPGIT-TREE2");
     (
-        combine_git_oids(head, commercial.map(|(h, _)| h), b"MKPGIT-HEAD2"),
-        combine_git_oids(tree, commercial.map(|(_, t)| t), b"MKPGIT-TREE2"),
+        combine_git_oids(head, apps.map(|(h, _)| h), b"MKPGIT-APPS-HEAD"),
+        combine_git_oids(tree, apps.map(|(_, t)| t), b"MKPGIT-APPS-TREE"),
     )
 }
 
@@ -473,6 +476,36 @@ impl PackIdentity {
     }
 }
 
+/// The mounted Git sources shared by the front, boot and code caches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SourcePacks {
+    pub base: PackIdentity,
+    pub commercial: Option<PackIdentity>,
+    pub apps: Option<PackIdentity>,
+}
+
+impl SourcePacks {
+    pub fn oids(&self) -> ([u8; 20], [u8; 20]) {
+        let pair = |p: PackIdentity| (p.head, p.root);
+        packed_git_oids(self.base.head, self.base.root, self.commercial.map(pair), self.apps.map(pair))
+    }
+
+    fn hash_into(&self, h: &mut Sha256) {
+        self.base.hash_into(h);
+        h.update(&[u8::from(self.commercial.is_some())]);
+        if let Some(c) = &self.commercial { c.hash_into(h); }
+        if let Some(a) = &self.apps {
+            h.update(b"MKPGIT-APPS");
+            a.hash_into(h);
+        }
+    }
+
+    fn measured(&self) -> bool {
+        let valid = |p: PackIdentity| p.head != [0; 20] && p.root != [0; 20];
+        valid(self.base) && self.commercial.is_none_or(valid) && self.apps.is_none_or(valid)
+    }
+}
+
 /// Hashes every key under `prefix` with its value, in sorted order, and returns how many there
 /// are. `list` returns NUL-separated names. A failed enumeration or read returns None: it
 /// cannot certify an empty prefix.
@@ -494,20 +527,17 @@ fn hash_store_prefix(
 /// Bind the mounted packs and effective source edits to the front, provided and unit caches.
 /// The store lists NUL-separated names. A failed enumeration or read cannot certify an empty prefix.
 pub fn boot_tree_key_with_store(
-    base: &PackIdentity, commercial: Option<&PackIdentity>, manifest: &JitBootManifest,
+    sources: &SourcePacks, manifest: &JitBootManifest,
     std_digest: &str, cfgs: &[impl AsRef<str>], target: &str,
     list: impl Fn(&[u8]) -> Option<Vec<u8>>, get: impl Fn(&[u8]) -> Option<Vec<u8>>,
 ) -> Option<[u8; 32]> {
-    let oids = packed_git_oids(base.head, base.root, commercial.map(|c| (c.head, c.root)));
-    if oids != (manifest.git_head_oid, manifest.git_root_tree_oid) { return None; }
+    if !sources.measured() || sources.oids() != (manifest.git_head_oid, manifest.git_root_tree_oid) { return None; }
     let hash_prefix = |h: &mut Sha256, prefix: &[u8]| hash_store_prefix(h, prefix, &list, &get).map(|_| ());
 
     let mut packs = Sha256::new();
     packs.update(b"MKPPACK1");
-    base.hash_into(&mut packs);
-    packs.update(&[u8::from(commercial.is_some())]);
-    if let Some(c) = commercial { c.hash_into(&mut packs); }
-    // Delta packs and direct source keys may expose paths absent from both packs.
+    sources.hash_into(&mut packs);
+    // Delta packs and direct source keys may expose paths absent from the mounted packs.
     hash_prefix(&mut packs, b"/git/packs/manifest.bin")?;
     hash_prefix(&mut packs, b"/src/")?;
     hash_field(&mut packs, std_digest.as_bytes());
@@ -519,8 +549,8 @@ pub fn boot_tree_key_with_store(
 
     let mut tree = Sha256::new();
     tree.update(b"MKPTREE01");
-    tree.update(&base.head);
-    tree.update(&base.root);
+    tree.update(&sources.base.head);
+    tree.update(&sources.base.root);
     tree.update(&packs.finalize());
     tree.update(&overlay.finalize());
     tree.update(&manifest.relax_front_id);
@@ -790,8 +820,7 @@ pub struct PoolSealInputs<'a> {
     pub profile: &'a str,
     /// CPU capability bits of the receiver (`pool_wire::record::ABI_*`).
     pub cpu_features: u32,
-    pub base: PackIdentity,
-    pub commercial: Option<PackIdentity>,
+    pub packs: SourcePacks,
     pub std_digest: &'a str,
     pub cfgs: &'a [&'a str],
     /// The resident binary that runs the code: SHA-256 of the JIT host image.
@@ -824,11 +853,17 @@ pub struct SourceSeal {
 impl SourceSeal {
     /// The mounted packs alone: no delta, direct source key or overlay edit.
     pub fn pristine(&self) -> bool {
-        self.deltas == 0 && self.direct == 0 && self.overlay == 0 && self.overlay_digest_clean
+        self.deltas == 0 && self.direct == 0 && !self.edited()
+    }
+
+    /// Someone's edits are part of the tree: overlay changes or deletions, or a host overlay
+    /// digest beyond the empty one. Deltas and direct sources are shipped trees, not edits.
+    pub fn edited(&self) -> bool {
+        self.overlay != 0 || !self.overlay_digest_clean
     }
 }
 
-/// Seals the effective source tree: base and optional commercial pack identities, delta
+/// Seals the effective source tree: base and nested pack identities, delta
 /// manifests, direct source keys, the overlay digest, and overlay changes and deletions.
 /// `list` returns a prefix's NUL-separated names and `get` a key's value. Each prefix is hashed
 /// in full: a caller that needs a time budget reuses a seal it trusts for an unchanged source
@@ -838,9 +873,7 @@ pub fn pool_source_seal(
 ) -> Result<SourceSeal, SealError> {
     let mut h = Sha256::new();
     h.update(b"MKPSRC02");
-    inputs.base.hash_into(&mut h);
-    h.update(&[u8::from(inputs.commercial.is_some())]);
-    if let Some(c) = &inputs.commercial { c.hash_into(&mut h); }
+    inputs.packs.hash_into(&mut h);
     let count = |h: &mut Sha256, prefix: &[u8]| hash_store_prefix(h, prefix, &list, &get).ok_or(SealError::SourceUnreadable);
     let deltas = count(&mut h, b"/git/packs/manifest.bin")?;
     let direct = count(&mut h, b"/src/")?;
@@ -868,11 +901,11 @@ pub fn pool_app_seal(inputs: &PoolSealInputs<'_>, source: &SourceSeal) -> Result
     if inputs.std_digest.is_empty() {
         return Err(SealError::MissingStd);
     }
-    if PoolApp::parse(inputs.app).is_some_and(PoolApp::needs_commercial) && inputs.commercial.is_none() {
+    if PoolApp::parse(inputs.app).is_some_and(PoolApp::needs_commercial) && inputs.packs.commercial.is_none() {
         return Err(SealError::MissingCommercial);
     }
     let measured = inputs.codegen_id != [0; 16] && inputs.front_id != [0; 16] && inputs.host_abi != [0; 32] && inputs.binary != [0; 32]
-        && inputs.base.head != [0; 20] && inputs.base.root != [0; 20];
+        && inputs.packs.measured();
     if !measured {
         return Err(SealError::MissingIdentity);
     }
@@ -1264,8 +1297,11 @@ pub(crate) mod pool_fixture {
         let lse = matches!(target, PoolTarget::Aarch64LinuxLse | PoolTarget::Aarch64MacosLse);
         PoolSealInputs {
             app, target, profile: "release", cpu_features: if lse { ABI_A64_LSE } else { 0 },
-            base: PackIdentity { head: [1; 20], root: [2; 20], idx_trailer: [3; 40] },
-            commercial: (app == "dso").then_some(PackIdentity { head: [4; 20], root: [5; 20], idx_trailer: [6; 40] }),
+            packs: SourcePacks {
+                base: PackIdentity { head: [1; 20], root: [2; 20], idx_trailer: [3; 40] },
+                commercial: (app == "dso").then_some(PackIdentity { head: [4; 20], root: [5; 20], idx_trailer: [6; 40] }),
+                apps: None,
+            },
             std_digest: "std-1", cfgs: CFGS, binary: [7; 32], codegen_id: [8; 16], front_id: [9; 16], codegen_opts_hash: 0x0102,
             host_abi: [10; 32], overlay_diff_sha256: overlay_hasher().finalize(),
         }
@@ -1607,17 +1643,32 @@ mod tests {
         let base = PackIdentity { head: m.git_head_oid, root: m.git_root_tree_oid, idx_trailer: [1; 40] };
         let extra = PackIdentity { head: [2; 20], root: [3; 20], idx_trailer: [4; 40] };
         let cfgs = ["makepad_os"];
+        let key = |packs: SourcePacks, m: &JitBootManifest|
+            boot_tree_key_with_store(&packs, m, "std", &cfgs, "app", |_| Some(Vec::new()), |_| None);
         let clean_key = |commercial: Option<&PackIdentity>, m: &JitBootManifest|
-            boot_tree_key_with_store(&base, commercial, m, "std", &cfgs, "app", |_| Some(Vec::new()), |_| None);
+            key(SourcePacks { base, commercial: commercial.copied(), apps: None }, m);
         let single = clean_key(None, &m).unwrap();
-        (m.git_head_oid, m.git_root_tree_oid) = packed_git_oids(base.head, base.root, Some((extra.head, extra.root)));
+        let packs = SourcePacks { base, commercial: Some(extra), apps: None };
+        (m.git_head_oid, m.git_root_tree_oid) = packs.oids();
         assert!(clean_key(None, &m).is_none());
         let clean = clean_key(Some(&extra), &m).unwrap();
         assert_ne!(single, clean);
         let sparse = PackIdentity { idx_trailer: [5; 40], ..extra };
         assert_ne!(clean_key(Some(&sparse), &m).unwrap(), clean);
+        let apps_only = SourcePacks { base, commercial: None, apps: Some(extra) };
+        let both = SourcePacks { apps: Some(extra), ..packs };
+        for set in [apps_only, both] {
+            assert_ne!(set.oids(), packs.oids());
+            assert!(key(set, &m).is_none());
+            let mut matching = m.clone();
+            (matching.git_head_oid, matching.git_root_tree_oid) = set.oids();
+            let held = key(set, &matching).unwrap();
+            assert_ne!(held, clean);
+            assert_ne!(held, key(SourcePacks { apps: Some(sparse), ..set }, &matching).unwrap());
+            assert!(key(packs, &matching).is_none());
+        }
         let mounted = |keys: Option<&[u8]>, value: Option<&[u8]>| {
-            boot_tree_key_with_store(&base, Some(&extra), &m, "std", &cfgs, "app",
+            boot_tree_key_with_store(&packs, &m, "std", &cfgs, "app",
                 |prefix| if prefix == b"/src/" { keys.map(|s| s.to_vec()) } else { Some(Vec::new()) },
                 |_| value.map(|s| s.to_vec()))
         };
@@ -1909,11 +1960,11 @@ mod tests {
         let ok = inputs("dso", PoolTarget::Aarch64LinuxLlsc);
         let refuse = |i: PoolSealInputs<'_>| pool_app_seal(&i, &pristine_pool_source_seal(&i).unwrap()).unwrap_err();
         assert_eq!(refuse(PoolSealInputs { std_digest: "", ..ok }), SealError::MissingStd);
-        assert_eq!(refuse(PoolSealInputs { commercial: None, ..ok }), SealError::MissingCommercial);
+        assert_eq!(refuse(PoolSealInputs { packs: SourcePacks { commercial: None, ..ok.packs }, ..ok }), SealError::MissingCommercial);
         assert_eq!(refuse(PoolSealInputs { target: PoolTarget::Aarch64LinuxLse, cpu_features: ABI_A64_LSE, ..ok }), SealError::UnsupportedPairing);
         for unmeasured in [
             PoolSealInputs { codegen_id: [0; 16], ..ok }, PoolSealInputs { front_id: [0; 16], ..ok }, PoolSealInputs { binary: [0; 32], ..ok },
-            PoolSealInputs { host_abi: [0; 32], ..ok }, PoolSealInputs { base: PackIdentity { root: [0; 20], ..ok.base }, ..ok },
+            PoolSealInputs { host_abi: [0; 32], ..ok }, PoolSealInputs { packs: SourcePacks { base: PackIdentity { root: [0; 20], ..ok.packs.base }, ..ok.packs }, ..ok },
         ] {
             assert_eq!(refuse(unmeasured), SealError::MissingIdentity);
         }
@@ -1925,11 +1976,15 @@ mod tests {
         assert_eq!(moved(PoolSealInputs { codegen_opts_hash: 1, ..ok }), Some(SealField::Options));
         assert_eq!(moved(PoolSealInputs { binary: [1; 32], ..ok }), Some(SealField::Binary));
         assert_eq!(moved(PoolSealInputs { std_digest: "std-2", ..ok }), Some(SealField::Std));
-        assert_eq!(moved(PoolSealInputs { app: "wm", commercial: None, ..ok }), Some(SealField::App));
+        assert_eq!(moved(PoolSealInputs { app: "wm", packs: SourcePacks { commercial: None, ..ok.packs }, ..ok }), Some(SealField::App));
         assert_eq!(moved(PoolSealInputs { profile: "debug", ..ok }), Some(SealField::Profile));
-        assert_eq!(moved(PoolSealInputs { base: PackIdentity { head: [9; 20], ..ok.base }, ..ok }), Some(SealField::Source));
-        let commercial = PackIdentity { root: [9; 20], ..ok.commercial.unwrap() };
-        assert_eq!(moved(PoolSealInputs { commercial: Some(commercial), ..ok }), Some(SealField::Source));
+        assert_eq!(moved(PoolSealInputs { packs: SourcePacks { base: PackIdentity { head: [9; 20], ..ok.packs.base }, ..ok.packs }, ..ok }), Some(SealField::Source));
+        let commercial = PackIdentity { root: [9; 20], ..ok.packs.commercial.unwrap() };
+        assert_eq!(moved(PoolSealInputs { packs: SourcePacks { commercial: Some(commercial), ..ok.packs }, ..ok }), Some(SealField::Source));
+        let with_apps = PoolSealInputs { packs: SourcePacks { apps: Some(commercial), ..ok.packs }, ..ok };
+        assert_eq!(moved(with_apps), Some(SealField::Source));
+        let changed = PoolSealInputs { packs: SourcePacks { apps: Some(PackIdentity { idx_trailer: [8; 40], ..commercial }), ..ok.packs }, ..ok };
+        assert_ne!(pristine_pool_source_seal(&with_apps), pristine_pool_source_seal(&changed));
     }
 
     fn source_with(i: &PoolSealInputs<'_>, entries: &[(&str, &[u8])]) -> SourceSeal {
@@ -1952,8 +2007,9 @@ mod tests {
             assert!(!s.pristine());
             assert_ne!(s.digest, pristine.digest);
         }
+        assert_eq!([pristine, delta, direct, edits].map(|s| s.edited()), [false, false, false, true]);
         let dirty = pristine_pool_source_seal(&PoolSealInputs { overlay_diff_sha256: [1; 32], ..i }).unwrap();
-        assert!(!dirty.overlay_digest_clean && !dirty.pristine());
+        assert!(!dirty.overlay_digest_clean && !dirty.pristine() && dirty.edited());
         assert_ne!(dirty.digest, pristine.digest);
         assert_eq!(pool_source_seal(&i, |_| None, |_| None), Err(SealError::SourceUnreadable));
     }
@@ -1978,7 +2034,7 @@ mod tests {
         assert_eq!(qualify(&ReleaseSpec { target: PoolTarget::Aarch64LinuxLse, ..spec }, &i, &source, &hit(7)), Err(WrongTarget));
         assert_eq!(qualify(&ReleaseSpec { app: "wm", ..spec }, &i, &source, &hit(7)), Err(WrongApp));
         assert_eq!(qualify(&spec, &PoolSealInputs { std_digest: "", ..i }, &source, &hit(7)), Err(Seal(SealError::MissingStd)));
-        assert_eq!(qualify(&spec, &PoolSealInputs { commercial: None, ..i }, &source, &hit(7)), Err(Seal(SealError::MissingCommercial)));
+        assert_eq!(qualify(&spec, &PoolSealInputs { packs: SourcePacks { commercial: None, ..i.packs }, ..i }, &source, &hit(7)), Err(Seal(SealError::MissingCommercial)));
         for dirty in [SourceSeal { overlay: 1, ..source }, SourceSeal { direct: 1, ..source }, SourceSeal { overlay_digest_clean: false, ..source }] {
             assert_eq!(qualify(&spec, &i, &dirty, &hit(7)), Err(DirtyOverlay));
         }

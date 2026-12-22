@@ -285,8 +285,8 @@ impl TlsConn {
         let iv = if self.suite == TlsCipherSuite::ChaCha20Poly1305Sha256 { 12 } else { 4 };
         let mut block = [0u8; 2 * (32 + 12)];
         prf(&self.master12, b"key expansion", &[sr, cr].concat(), &mut block[..2 * (key + iv)]);
-        let client = Protect::tls12(self.suite, &block[..key], &block[2 * key..2 * key + iv]);
-        let server = Protect::tls12(self.suite, &block[key..2 * key], &block[2 * key + iv..2 * (key + iv)]);
+        let client = Protect::tls12(self.suite, &block[..key], &block[2 * key..2 * key + iv]).with_backends(&self.client_cfg);
+        let server = Protect::tls12(self.suite, &block[key..2 * key], &block[2 * key + iv..2 * (key + iv)]).with_backends(&self.client_cfg);
         block.fill(0);
         let (read, write) = if self.is_client { (server, client) } else { (client, server) };
         self.pending_read12 = Some(read);

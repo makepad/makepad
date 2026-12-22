@@ -96,10 +96,23 @@ pub(crate) fn record_readback(userd: u64, word: u32, put: u32) {
     READBACK.set(Some((userd, word, put)));
 }
 
+#[derive(Clone, Copy)]
+struct RuntimeChannel {
+    ring: u64,
+    userd: u64,
+    vas: u32,
+    handle: u32,
+    scheduled: bool,
+}
+
 #[derive(Default)]
 pub(crate) struct Peer {
     pub(crate) runtime: bool,
-    channels: BTreeMap<u32, (u64, u64)>, // engine -> (GPFIFO VA, USERD DMA)
+    roots: BTreeMap<u32, u64>,
+    channels: BTreeMap<u32, RuntimeChannel>, // work-submit token -> channel
+    promotions: BTreeMap<u32, Vec<u64>>, // VAS -> context virtual addresses
+    suppress_fence: Option<u32>,
+    rc_after_kick: Option<[u8; 48]>,
     copies: Vec<(u64, u64, usize)>,
     reject: Reject,
     sequence: u32,
@@ -160,7 +173,17 @@ impl Peer {
     // of the driver's page-table builder and the RPC 4 registrations.
     fn translate(&self, tx: &Channel, va: u64, sysmem: bool) -> u64 {
         assert!(self.bound && va < 1 << 57);
-        let mut table = self.pgd;
+        Self::physical(tx, self.pgd, va, sysmem)
+    }
+
+    fn physical(tx: &Channel, pgd: u64, va: u64, sysmem: bool) -> u64 {
+        let pte = Self::pte(tx, pgd, va);
+        assert_eq!(pte & 0xfff, if sysmem { 0x8d } else { 0x81 }, "VA {va:#x}");
+        (pte & !0xfff) | (va & 0xfff)
+    }
+
+    fn pte(tx: &Channel, pgd: u64, va: u64) -> u64 {
+        let mut table = pgd;
         let synced = tx.synced.lock().unwrap();
         for shift in [56, 47, 38, 29, 21] {
             assert_eq!(synced.get(&table), Some(&PAGE));
@@ -171,13 +194,12 @@ impl Peer {
             } else {
                 read64(tx, table + 8 * ((va >> shift) & 0x1ff))
             };
+            if pde == 0 { return 0; }
             assert_eq!(pde & 0xfff, 0x0c);
             table = pde & !0xfff;
         }
         assert_eq!(synced.get(&table), Some(&PAGE));
-        let pte = read64(tx, table + 8 * ((va >> 12) & 0x1ff));
-        assert_eq!(pte & 0xfff, if sysmem { 0x8d } else { 0x81 }, "VA {va:#x}");
-        (pte & !0xfff) | (va & 0xfff)
+        read64(tx, table + 8 * ((va >> 12) & 0x1ff))
     }
 
     fn alloc(&mut self, tx: &Channel, p: &mut [u8]) -> u32 {
@@ -606,18 +628,39 @@ impl Peer {
                 if function == 103 && le32(p, 12) == BLACKWELL_CHANNEL_GPFIFO_B {
                     let ch = &p[32..];
                     let ring = le64(ch, 8);
-                    if ring != 0 { self.channels.insert(le32(ch, 128), (ring, le64(ch, 0xa8))); }
+                    if ring != 0 {
+                        let flags = le32(ch, 0x14);
+                        assert_eq!(flags & 0x20, 0);
+                        assert_eq!(le32(ch, 0xf4), 0x14);
+                        let chid = ((flags >> 12) & 0x1ff) * 8 + ((flags >> 8) & 7);
+                        let token = 0x4000_0000 | (le32(ch, 128) << 16) | chid;
+                        let vas = le32(ch, 28);
+                        assert!(self.roots.contains_key(&vas));
+                        let channel = RuntimeChannel { ring, userd: le64(ch, 0xa8), vas, handle: le32(p, 8), scheduled: false };
+                        assert!(self.channels.insert(token, channel).is_none());
+                    }
                 }
                 assert!(self.objects.insert(le32(p, 8), (le32(p, 4), le32(p, 12))).is_none());
             }
-            10 => assert_eq!(self.objects.remove(&le32(p, 8)).unwrap().0, le32(p, 4)),
+            10 => {
+                let handle = le32(p, 8);
+                assert_eq!(self.objects.remove(&handle).unwrap().0, le32(p, 4));
+                self.channels.retain(|_, c| {
+                    if c.handle != handle { return true; }
+                    assert!(!c.scheduled);
+                    false
+                });
+            }
             76 => {
                 let cmd = le32(p, 8);
+                let target = le32(p, 4);
                 let data = &mut p[24..];
                 match cmd {
                     NV2080_CTRL_CMD_GPU_GET_FERMI_GPC_INFO => data[0] = 1,
                     NV2080_CTRL_CMD_GPU_GET_FERMI_TPC_INFO => data[4] = 1,
-                    NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_CONTEXT_BUFFERS_INFO => data[1] = 16,
+                    NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_CONTEXT_BUFFERS_INFO => {
+                        for i in [0x00, 0x10, 0x11, 0x0d, 0x13, 0x14, 0x17, 0x18] { data[i * 8 + 1] = 16; }
+                    }
                     NV2080_CTRL_CMD_GPU_GET_ENGINES_V2 => {
                         for (dst, engine) in data.chunks_exact_mut(4).zip([3u32, 1, 13, 0x1b]) {
                             dst.copy_from_slice(&engine.to_le_bytes());
@@ -638,18 +681,40 @@ impl Peer {
                         data[4] = 0x1b;
                         data[13] = 0x80;
                     }
-                    NV0080_CTRL_CMD_DMA_SET_PAGE_DIRECTORY if !self.bound => {
-                        self.pgd = le64(data, 0);
-                        self.vaspace = le32(data, 16);
-                        self.bound = true;
+                    NV0080_CTRL_CMD_DMA_SET_PAGE_DIRECTORY => {
+                        let (vas, pgd) = (le32(data, 16), le64(data, 0));
+                        assert!(!self.roots.values().any(|&v| v == pgd));
+                        assert!(self.roots.insert(vas, pgd).is_none());
+                        if !self.bound {
+                            self.pgd = pgd;
+                            self.vaspace = vas;
+                            self.bound = true;
+                        }
                     }
-                    NV0080_CTRL_CMD_DMA_UNSET_PAGE_DIRECTORY if le32(data, 0) == self.vaspace => self.bound = false,
+                    NV0080_CTRL_CMD_DMA_UNSET_PAGE_DIRECTORY => {
+                        let vas = le32(data, 0);
+                        assert!(!self.channels.values().any(|c| c.vas == vas));
+                        self.roots.remove(&vas).unwrap();
+                        self.promotions.remove(&vas);
+                        if vas == self.vaspace { self.bound = false; }
+                    }
+                    NVA06F_CTRL_CMD_GPFIFO_SCHEDULE => {
+                        let c = self.channels.values_mut().find(|c| c.handle == target).unwrap();
+                        assert_eq!(data, if c.scheduled { &[0, 0] } else { &[1, 0] });
+                        c.scheduled = !c.scheduled;
+                    }
+                    NV2080_CTRL_CMD_GPU_PROMOTE_CTX if le32(data, 0) == 1 => {
+                        if let Some(c) = self.channels.values().find(|c| c.handle == le32(data, 16)) {
+                            let n = le32(data, 40) as usize;
+                            let slices = (0..n).map(|k| le64(data, 0x38 + k * 0x20)).collect();
+                            assert!(self.promotions.insert(c.vas, slices).is_none());
+                        }
+                    }
                     disp::GET_STATIC_INFO => data[4] = 1,
                     disp::GET_NUM_HEADS => data[8] = 1,
                     disp::GET_ACTIVE => data[12] = 1,
                     0x0073_028b => data[12] = 2,
-                    NV0080_CTRL_CMD_DMA_SET_PAGE_DIRECTORY | NV0080_CTRL_CMD_DMA_UNSET_PAGE_DIRECTORY
-                    | NV2080_CTRL_CMD_GPU_PROMOTE_CTX | NVA06F_CTRL_CMD_BIND | NVA06F_CTRL_CMD_GPFIFO_SCHEDULE
+                    NV2080_CTRL_CMD_GPU_PROMOTE_CTX | NVA06F_CTRL_CMD_BIND
                     | disp::WRITE_INST_MEM | wire::PERF_BOOST | wire::PERF_NOTIFY_VIDEOEVENT
                     | wire::PERF_GET_POWERSTATE | wire::PERF_GET_CURRENT_PSTATE => {}
                     _ => panic!("unexpected runtime control {cmd:#x}"),
@@ -663,12 +728,19 @@ impl Peer {
     // linear CE transfers and signal the tail semaphore on every engine.
     fn runtime_submit(&mut self, tx: &Channel, token: u32) {
         let engine = (token >> 16) & 0x3fff;
-        let (ring, userd) = self.channels[&engine];
+        let RuntimeChannel { ring, userd, vas, scheduled, .. } = self.channels[&token];
+        assert!(scheduled);
+        let pgd = self.roots[&vas];
+        let translate = |va, sys| Self::physical(tx, pgd, va, sys);
         let put = read64(tx, userd + 0x88) >> 32;
-        let entry = read64(tx, self.translate(tx, ring + ((put + 127) % 128) * 8, true));
+        let entry = read64(tx, translate(ring + ((put + 127) % 128) * 8, true));
         let (push, words) = crate::pushbuf::decode_gpfifo_entry(entry);
-        let pa = self.translate(tx, push, true);
-        if engine == 13 && words == 15 && read64(tx, pa) as u32 == 0x2004_8100 {
+        let pa = translate(push, true);
+        // A pitch-to-block-linear setup also starts with OFFSET_IN_UPPER.
+        // Execute only a single linear transfer, optionally followed by
+        // the private queue's twelve-word system memory barrier.
+        let linear = words == 15 || (vas != self.vaspace && words == 27);
+        if engine == 13 && linear && read64(tx, pa) as u32 == 0x2004_8100 {
             let src = read64(tx, pa + 4).rotate_left(32);
             let dst = read64(tx, pa + 12).rotate_left(32);
             let bytes = read64(tx, pa + 24) as u32 as usize;
@@ -676,9 +748,15 @@ impl Peer {
             let upload = src < 0x4000_0000;
             let (sys, vram) = if upload { (src, dst) } else { (dst, src) };
             for off in (0..bytes).step_by(PAGE) {
-                let host = self.translate(tx, sys + off as u64, true);
-                let gpu = self.translate(tx, vram + off as u64, false);
+                let host = translate(sys + off as u64, true);
                 let n = (bytes - off).min(PAGE);
+                if dst >= 128 << 30 && vas != self.vaspace {
+                    let mut data = vec![0; n];
+                    assert!(tx.dma.sys_read(translate(src + off as u64, true), &mut data));
+                    write(tx, translate(dst + off as u64, true), &data);
+                    continue;
+                }
+                let gpu = translate(vram + off as u64, false);
                 if upload {
                     let page = self.vram.entry(gpu).or_insert_with(|| vec![0; PAGE]);
                     assert!(tx.dma.sys_read(host, &mut page[..n]));
@@ -689,7 +767,8 @@ impl Peer {
         }
         let tail = pa + u64::from(words - 6) * 4;
         assert_eq!(read64(tx, tail) as u32, 0x2005_0017);
-        let sem = self.translate(tx, read64(tx, tail + 4), true);
+        let sem = translate(read64(tx, tail + 4), true);
+        if self.suppress_fence == Some(token) { return; }
         write(tx, sem, &read64(tx, tail + 12).to_le_bytes());
     }
 
@@ -792,9 +871,13 @@ fn on_write(tx: &Channel, reg: u32, value: u32, shared: u64) {
     // An unsolicited fault consumes a status slot without consuming a command.
     let fault = reg == 0xbb0090;
     if fault {
-        if peer.runtime { return peer.runtime_submit(tx, value); }
-        peer.submit(tx, value);
-        if !matches!(peer.reject, Reject::Rc | Reject::RcWithFence | Reject::Mmu) { return; }
+        if peer.runtime {
+            peer.runtime_submit(tx, value);
+            if peer.rc_after_kick.is_none() { return; }
+        } else {
+            peer.submit(tx, value);
+            if !matches!(peer.reject, Reject::Rc | Reject::RcWithFence | Reject::Mmu) { return; }
+        }
     } else {
         assert_eq!(value, 0);
     }
@@ -805,7 +888,10 @@ fn on_write(tx: &Channel, reg: u32, value: u32, shared: u64) {
     let next = le32(&header, 16);
     assert_eq!(next, (sequence + 2 - u32::from(fault)) % 63);
     let mut page = [0; PAGE];
-    let (function, length, result) = if fault {
+    let (function, length, result) = if fault && peer.runtime {
+        page[80..128].copy_from_slice(&peer.rc_after_kick.take().unwrap());
+        (0x1004, 80, 0)
+    } else if fault {
         (if peer.reject == Reject::Mmu { 0x1005 } else { 0x1004 }, 32, 0)
     } else if reg == NV_FSP_QUEUE_HEAD0 {
         assert_eq!(sequence, 0);
@@ -885,15 +971,10 @@ fn copy_peer(reject: Reject) -> Channel {
     tx
 }
 
-fn runtime_staging(cfg: NvConfig) -> Result<(), NvError> {
+fn runtime_device(tx: &Channel, cfg: NvConfig) -> Result<crate::NvDevice<'_, Channel>, NvError> {
     use crate::disp_gb202::{nvca7d, HeadMirrorSnapshot};
-    use crate::gpu_exec::{exec::GpuContext, NvGpuContext};
-    use crate::{DeviceBackend, GpuPtr, NvDevice};
-    use std::sync::{Arc, Mutex};
-    const CHUNK: usize = 4 << 20;
     let (rm, fmc, loader) = tests::release_containers();
     let bundle = GspFirmwareBundle { rm: &rm, fmc: &fmc, bootloader: &loader };
-    let tx = copy_peer(Reject::None);
     tx.peer.lock().unwrap().runtime = true;
     tx.samples(NV_PMC_BOOT_42, [MOCK_GB202_BOOT42]);
     tx.samples(0x0064_0000, [0]);
@@ -901,7 +982,16 @@ fn runtime_staging(cfg: NvConfig) -> Result<(), NvError> {
     HeadMirrorSnapshot::read(0, 0, |reg| { tx.samples(reg, [0]); Ok(0) })?;
     tx.samples(nvca7d::ARMED_BASE + nvca7d::HEAD_SET_VIEWPORT_SIZE_IN, [1920 | (1080 << 16)]);
 
-    let mut dev = NvDevice::probe_and_boot_gb202(&tx, bundle, cfg)?;
+    crate::NvDevice::probe_and_boot_gb202(tx, bundle, cfg)
+}
+
+fn runtime_staging(cfg: NvConfig) -> Result<(), NvError> {
+    use crate::gpu_exec::{exec::GpuContext, NvGpuContext};
+    use crate::{DeviceBackend, GpuPtr};
+    use std::sync::{Arc, Mutex};
+    const CHUNK: usize = 4 << 20;
+    let tx = copy_peer(Reject::None);
+    let mut dev = runtime_device(&tx, cfg)?;
     assert_eq!(dev.info().nvenc_class, Some(NV_CFB7_VIDEO_ENCODER));
     let DeviceBackend::Gb202(rt) = &dev.backend else { panic!("expected GB202 runtime") };
     let base = rt.ce_staging.va;
@@ -954,6 +1044,424 @@ fn gb202_dma_max_order_bare_metal() -> Result<(), NvError> { runtime_staging(NvC
 
 #[test]
 fn gb202_dma_max_order_bare_metal_llm() -> Result<(), NvError> { runtime_staging(NvConfig::bare_metal_llm()) }
+
+#[test]
+fn gb202_guest_directories_channels_and_sealed_dispatch() -> Result<(), NvError> {
+    use crate::gb202_runtime::guest::{BANK, QMD, TEXTURES, UPLOAD};
+    use crate::gpu_exec::exec::{Cmd, GpuContext, GpuError, Placement};
+    use crate::{GpuPtr, launch};
+    use std::sync::{Arc, atomic::AtomicU64};
+    let tx = copy_peer(Reject::None);
+    let mut dev = runtime_device(&tx, NvConfig::bare_metal())?;
+    let factory = dev.guest_factory().unwrap();
+    let initial = tx.dma.live_dma_allocs();
+    let desktop = tx.peer.lock().unwrap().objects.clone();
+    let used = Arc::new(AtomicU64::new(0));
+    assert!(matches!(factory.open(4096, used.clone()), Err(GpuError::BudgetExceeded)));
+    assert_eq!(used.load(Ordering::Acquire), 0);
+    let mut a = factory.open(32 << 20, used.clone()).unwrap();
+    let mut b = factory.open(32 << 20, used.clone()).unwrap();
+    let x = a.alloc(4096, 4096, Placement::HostVisible).unwrap();
+    let y = b.alloc(4096, 4096, Placement::HostVisible).unwrap();
+    assert_eq!(x.va, y.va);
+    assert_eq!(x.host, None);
+    assert_eq!(a.host_len(x), Some(4096));
+    let (a_pgd, b_pgd) = {
+        let p = tx.peer.lock().unwrap();
+        assert_eq!((p.roots.len(), p.channels.len()), (3, 7));
+        let vas = [1, 2, 3].map(|chid| {
+            let ce = p.channels[&(0x400d_0000 | chid)];
+            let gr = p.channels[&(0x4001_0000 | chid)];
+            assert_eq!(ce.vas, gr.vas);
+            assert_ne!(ce.userd, gr.userd);
+            ce.vas
+        });
+        let roots = vas.map(|v| p.roots[&v]);
+        assert_eq!(roots[0], p.pgd);
+        assert_eq!(Peer::pte(&tx, roots[0], x.va), 0);
+        for va in [QMD, BANK, TEXTURES, UPLOAD, x.va, 0x28_0000, 0x28_1000, 0x29_0000, 0x2a_0000, 0x2a_2000] {
+            let pa = roots.map(|root| Peer::pte(&tx, root, va));
+            assert_eq!([pa[1] & 0xfff, pa[2] & 0xfff], [0x8d; 2]);
+            assert_ne!(pa[1], pa[2]);
+            assert!(!pa[1..].contains(&pa[0]));
+        }
+        for root in &roots[1..] {
+            assert_eq!(Peer::pte(&tx, *root, 0x28_2000), 0);
+            assert_eq!(Peer::pte(&tx, *root, 0x2a_1000), 0);
+        }
+        assert_eq!(p.promotions.len(), 3);
+        assert_eq!(p.promotions[&vas[0]].len(), 8);
+        for i in 0..8 {
+            let pa = vas.map(|v| Peer::pte(&tx, p.roots[&v], p.promotions[&v][i]));
+            assert!(pa.iter().all(|v| v & 0xfff == if i == 7 { 0xb1 } else { 0x91 }));
+            if i < 2 {
+                assert_ne!(pa[1], pa[2]);
+                assert!(!pa[1..].contains(&pa[0]));
+            } else {
+                assert_eq!(pa, [pa[0]; 3]);
+            }
+        }
+        (roots[1], roots[2])
+    };
+
+    let (ir, entry, _) = launch::vec_add_ir()?;
+    let (native, layout) = a.isa_backend().compile_compute(&ir, entry).unwrap();
+    assert_eq!(a.load_kernel(&native), Err(GpuError::Unsupported));
+    assert_eq!(b.load_kernel_with_layout(&native, &layout), Err(GpuError::Unsupported));
+    let kernel = a.load_kernel_with_layout(&native, &layout).unwrap();
+    assert_eq!(a.load_kernel_with_layout(&native, &layout), Err(GpuError::Unsupported));
+    let code = {
+        let p = tx.peer.lock().unwrap();
+        let &(src, va, _) = p.copies.last().unwrap();
+        assert_eq!(src, UPLOAD);
+        let pte = Peer::pte(&tx, a_pgd, va);
+        assert_eq!(pte & 0xfff, 0xa1);
+        assert_eq!(p.vram[&(pte & !0xfff)][..16], native.code[..16]);
+        assert_eq!(Peer::pte(&tx, b_pgd, va), 0);
+        va
+    };
+    for bad in [BANK, QMD, UPLOAD, code, x.va + x.len] {
+        let params = launch::vec_add_params(&layout, GpuPtr(bad), GpuPtr(x.va), GpuPtr(x.va), 1)?;
+        assert_eq!(a.try_submit(&[Cmd::Dispatch { kernel, params: &params, groups: [1; 3] }]), Err(GpuError::InvalidHandle));
+    }
+    let mut params = launch::vec_add_params(&layout, GpuPtr(x.va), GpuPtr(x.va), GpuPtr(x.va), 1)?;
+    let mut bytes = 77u32.to_le_bytes();
+    assert_eq!(a.try_submit(&[
+        Cmd::Write { dst: x.id, off: 0, data: &bytes },
+        Cmd::Dispatch { kernel, params: &params, groups: [1; 3] },
+    ]), Ok(Some(1)));
+    bytes.fill(0);
+    params.fill(0);
+    assert_eq!(a.try_submit(&[]), Ok(None));
+    assert_eq!(a.poll().done, 0);
+    assert_eq!(a.poll().done, 0);
+    let bank = Peer::physical(&tx, a_pgd, BANK, true);
+    assert_eq!(read64(&tx, bank + 0x380 + u64::from(layout.buffers[0].offset)), x.va);
+    assert_eq!(a.poll().done, 1);
+    a.read_host(x.id, 0, &mut bytes).unwrap();
+    assert_eq!(u32::from_le_bytes(bytes), 77);
+    b.read_host(y.id, 0, &mut bytes).unwrap();
+    assert_eq!(bytes, [0; 4]);
+    let live = tx.dma.live_dma_allocs();
+    a.free(x.id, 1);
+    assert_eq!(tx.dma.live_dma_allocs(), live);
+    let z = a.alloc(4096, 4096, Placement::HostVisible).unwrap();
+    assert_eq!(x.va, z.va);
+    assert_ne!(x.id, z.id);
+    a.read_host(z.id, 0, &mut bytes).unwrap();
+    assert_eq!(bytes, [0; 4]);
+    let charged = used.load(Ordering::Acquire);
+    assert_eq!(charged, a.budget().used + b.budget().used);
+    let ta = Box::new(a).destroy();
+    assert_eq!(ta.quarantined_bytes, 0);
+    assert_eq!(tx.peer.lock().unwrap().roots.len(), 2);
+    assert_eq!(b.try_submit(&[Cmd::Write { dst: y.id, off: 0, data: &17u32.to_le_bytes() }]), Ok(Some(1)));
+    assert_eq!(b.poll().done, 0);
+    assert_eq!(b.poll().done, 1);
+    b.read_host(y.id, 0, &mut bytes).unwrap();
+    assert_eq!(u32::from_le_bytes(bytes), 17);
+    let tb = Box::new(b).destroy();
+    assert_eq!(tb.quarantined_bytes, 0);
+    assert_eq!(ta.reclaimed_bytes + tb.reclaimed_bytes, charged);
+    assert_eq!(used.load(Ordering::Acquire), 0);
+    assert_eq!(tx.peer.lock().unwrap().objects, desktop);
+    assert_eq!(tx.dma.live_dma_allocs(), initial);
+    dev.shutdown()?;
+    assert!(!factory.healthy());
+    assert_eq!(tx.dma.live_dma_allocs(), 0);
+    Ok(())
+}
+
+fn channel_report(engine: u32, chid: u32, va: u64) -> [u8; 48] {
+    let mut rc = [0; 48];
+    for (offset, value) in [(0, engine), (4, chid), (12, 2), (16, 32), (20, 1)] {
+        rc[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    rc[28..36].copy_from_slice(&va.to_le_bytes());
+    rc
+}
+
+#[test]
+fn gb202_guest_rc_owner_and_late_report_after_destroy() -> Result<(), NvError> {
+    use crate::gpu_exec::exec::{Cmd, Fault, GpuContext, Placement};
+    use std::sync::{Arc, atomic::{AtomicBool, AtomicU64}};
+    let tx = copy_peer(Reject::None);
+    let mut dev = runtime_device(&tx, NvConfig::bare_metal())?;
+    let factory = dev.guest_factory().unwrap();
+    let used = Arc::new(AtomicU64::new(0));
+    let lost = Arc::new(AtomicBool::new(false));
+    let mut a = factory.open(32 << 20, used.clone()).unwrap().with_shared_memory(|_| None, lost.clone());
+    let x = a.alloc(4, 4, Placement::Device).unwrap();
+    let rc = channel_report(13, 2, x.va);
+    let work = [Cmd::Fill { dst: x.id, off: 0, len: 4, word: 1 }];
+    tx.peer.lock().unwrap().rc_after_kick = Some(rc);
+    assert_eq!(a.try_submit(&work), Ok(Some(1)));
+    assert_eq!(a.poll().done, 0);
+    dev.poll_events()?;
+    assert_eq!(a.poll().fault, Some(Fault::Mmu { va: x.va }));
+    assert!(!lost.load(Ordering::Acquire));
+    assert_eq!(Box::new(a).destroy().quarantined_bytes, 0);
+    assert!(factory.healthy());
+    let mut b = factory.open(32 << 20, used.clone()).unwrap();
+    let y = b.alloc(4, 4, Placement::Device).unwrap();
+    assert_eq!(x.id, y.id);
+    tx.peer.lock().unwrap().rc_after_kick = Some(rc);
+    assert_eq!(b.try_submit(&work), Ok(Some(1)));
+    assert_eq!(b.poll().done, 0);
+    assert_eq!(b.poll().done, 1);
+    assert_eq!(b.poll().fault, None);
+    dev.poll_events()?;
+    assert!(factory.healthy());
+    // The host can shut down with a live worker. No guest child may
+    // outlive the parent DEVICE. The worker keeps the DMA until close.
+    dev.shutdown()?;
+    assert!(!factory.healthy());
+    assert!(tx.peer.lock().unwrap().roots.is_empty());
+    assert_ne!(tx.dma.live_dma_allocs(), 0);
+    assert_eq!(Box::new(b).destroy().quarantined_bytes, 0);
+    assert_eq!(tx.dma.live_dma_allocs(), 0);
+    assert_eq!(used.load(Ordering::Acquire), 0);
+    Ok(())
+}
+
+#[test]
+fn gb202_unowned_engine_rc_stops_admission_and_retains_backing() -> Result<(), NvError> {
+    use crate::gpu_exec::exec::{Cmd, GpuContext, Placement};
+    use std::sync::{Arc, atomic::{AtomicBool, AtomicU64}};
+    let tx = copy_peer(Reject::None);
+    let mut dev = runtime_device(&tx, NvConfig::bare_metal())?;
+    let factory = dev.guest_factory().unwrap();
+    let used = Arc::new(AtomicU64::new(0));
+    let lost = Arc::new(AtomicBool::new(false));
+    let mut a = factory.open(32 << 20, used.clone()).unwrap().with_shared_memory(|_| None, lost.clone());
+    let x = a.alloc(4, 4, Placement::Device).unwrap();
+    // CHID is live but this engine was never assigned to the VM.
+    tx.peer.lock().unwrap().rc_after_kick = Some(channel_report(0x1b, 2, x.va));
+    assert_eq!(a.try_submit(&[Cmd::Fill { dst: x.id, off: 0, len: 4, word: 1 }]), Ok(Some(1)));
+    assert_eq!(a.poll().done, 0);
+    assert!(matches!(dev.poll_events(), Err(NvError::FirmwareBad("R570 RC_TRIGGERED"))));
+    assert!(!factory.healthy());
+    assert!(factory.open(32 << 20, used.clone()).is_err());
+    assert!(matches!(dev.poll_events(), Err(NvError::Mmu(_))));
+    let alive = tx.dma.live_dma_allocs();
+    let t = Box::new(a).destroy();
+    assert!(lost.load(Ordering::Acquire));
+    assert_eq!(t.reclaimed_bytes, 0);
+    assert_ne!(t.quarantined_bytes, 0);
+    assert_eq!(t.quarantined_bytes, used.load(Ordering::Acquire));
+    assert_eq!(tx.dma.live_dma_allocs(), alive);
+    assert!(dev.shutdown().is_err());
+    assert!(tx.peer.lock().unwrap().unloaded);
+    assert_eq!(tx.dma.live_dma_allocs(), 0);
+    assert_eq!(used.load(Ordering::Acquire), 0);
+    Ok(())
+}
+
+fn guest_draw_ir() -> (makepad_shader::shader_ir::IrModule, makepad_shader::shader_ir_draw::SassDrawInfo) {
+    use makepad_shader::makepad_live_id::LiveId;
+    use makepad_shader::shader_ir::{ExprKind, IrFunction, IrGlobalKind, IrIo, IrLit, IrModule, IrScalar, IrTy, Stmt, TY_F32, TY_VOID};
+    use makepad_shader::shader_ir_draw::{SassDrawInfo, SassLane, SassInterp, SASS_ATTR_GENERIC, SASS_ATTR_POSITION};
+    let mut m = IrModule::new();
+    let vec4 = m.ty(IrTy::Vec(4, IrScalar::F32));
+    let input = m.global(IrGlobalKind::Io(IrIo::Geometry), LiveId::from_str("input"), vec4);
+    let position = m.global(IrGlobalKind::VertexPosition, LiveId::from_str("position"), vec4);
+    let color = m.global(IrGlobalKind::Io(IrIo::FragmentOutput(0)), LiveId::from_str("color"), vec4);
+    let mut vs = IrFunction::new("vs".into(), TY_VOID);
+    let src = vs.expr(ExprKind::Global(input), vec4);
+    let dst = vs.expr(ExprKind::Global(position), vec4);
+    vs.body.push(Stmt::Assign(dst, src));
+    let mut fs = IrFunction::new("fs".into(), TY_VOID);
+    let one = fs.expr(ExprKind::Lit(IrLit::F32(1.)), TY_F32);
+    let white = fs.expr(ExprKind::Construct(vec![one; 4]), vec4);
+    let out = fs.expr(ExprKind::Global(color), vec4);
+    fs.body.push(Stmt::Assign(out, white));
+    m.functions.extend([vs, fs]);
+    let lanes = |global, base| (0..4).map(|comp| SassLane {
+        global, comp, addr: base + 4 * comp, interp: SassInterp::ScreenLinear,
+    }).collect();
+    (m, SassDrawInfo {
+        vertex: 0, fragment: 1, geometry_words: 4, vs_in: lanes(input, SASS_ATTR_GENERIC),
+        varyings: lanes(position, SASS_ATTR_POSITION), fs_out: lanes(color, 0), ..SassDrawInfo::default()
+    })
+}
+
+#[test]
+fn gb202_guest_draw_uses_private_indices_after_copy() -> Result<(), NvError> {
+    use crate::gb202_runtime::guest::INDICES;
+    use crate::gpu_exec::exec::{Clear, Cmd, Cull, DrawState, Fault, GpuContext, GpuError, ImageFormat,
+        IndexBind, IndexType, Placement, Target, VertexBind};
+    use std::sync::{Arc, atomic::{AtomicBool, AtomicU64}};
+    let tx = Arc::new(copy_peer(Reject::None));
+    let mut dev = runtime_device(&tx, NvConfig::bare_metal())?;
+    let factory = dev.guest_factory().unwrap();
+    let used = Arc::new(AtomicU64::new(0));
+    let fault = Arc::new(AtomicBool::new(false));
+    let indices_page = crate::transport::DmaBuf::new(&*tx, PAGE, 0)?;
+    let addr = indices_page.dma();
+    let provider = tx.clone();
+    let mut a = factory.open(32 << 20, used.clone()).unwrap().with_shared_memory(move |len| {
+        (len == 8).then(|| pinned_pages(&provider, [addr]))
+    }, fault.clone());
+    let (ir, info) = guest_draw_ir();
+    let d = a.isa_backend().compile_draw(&ir, &info).unwrap();
+    let prog = a.load_draw(&d).unwrap();
+    assert_eq!(a.load_draw(&d), Err(GpuError::Unsupported));
+    let target = a.alloc(4096, 4096, Placement::Device).unwrap();
+    let geometry = a.alloc(48, 16, Placement::Device).unwrap();
+    let indices = a.alloc(8, 4, Placement::HostVisible).unwrap();
+    let state = DrawState {
+        viewport: [0., 8., 8., -8., 0., 1.], scissor: [0, 0, 8, 8], cull: Cull::None, front_ccw: true,
+        depth_test: false, depth_write: false, blend: false,
+    };
+    let target = Target { mem: target.id, offset: 0, width: 8, height: 8, row_pitch: 256, format: ImageFormat::Rgba8 };
+    let vertex = [VertexBind { mem: geometry.id, offset: 0, len: 48, stride: 16 }];
+    let cmds = [
+        Cmd::Write { dst: indices.id, off: 0, data: &[255, 255, 2, 0, 3, 0, 4, 0] },
+        Cmd::BeginPass { color: target, depth: None, clear: Clear { color: Some([0.; 4]), depth: None } },
+        Cmd::Draw {
+            prog, state: &state, params: &[], vertex: &vertex, textures: &[],
+            index: Some(IndexBind { mem: indices.id, offset: 0, ty: IndexType::U16 }),
+            count: 3, instances: 1, first: 1, base_vertex: -2, first_instance: 0,
+        },
+        Cmd::EndPass,
+    ];
+    a.write_host(indices.id, 0, &[255; 8]).unwrap();
+    assert_eq!(a.try_submit(&cmds), Ok(Some(1)));
+    assert_eq!(a.poll().done, 0); // CE writes valid indices
+    assert_eq!(a.poll().done, 0); // begin pass
+    assert_eq!(a.poll().done, 0); // GR draw
+    a.write_host(indices.id, 0, &[255; 8]).unwrap();
+    let (userd, before) = {
+        let p = tx.peer.lock().unwrap();
+        let c = p.channels[&0x4001_0002];
+        let pgd = p.roots[&c.vas];
+        let address = |va| Peer::physical(&tx, pgd, va, true);
+        assert_eq!(read64(&tx, address(INDICES)), 1 << 32);
+        assert_eq!(read64(&tx, address(INDICES + 8)) as u32, 2);
+        assert_ne!(address(INDICES), address(indices.va));
+        let put = read64(&tx, c.userd + 0x88) >> 32;
+        let entry = read64(&tx, address(c.ring + ((put + 127) % 128) * 8));
+        let (push, words) = crate::pushbuf::decode_gpfifo_entry(entry);
+        let stream: Vec<_> = (0..words).map(|k| read64(&tx, address(push) + u64::from(k) * 4) as u32).collect();
+        let methods = crate::pushbuf::decode_methods(&stream).unwrap();
+        let value = |m| methods.iter().find(|&&(_, method, _)| method == m).unwrap().2;
+        assert_eq!(value(0x17c8), 0);
+        assert_eq!(value(0x17cc), INDICES as u32);
+        assert_eq!(value(0x0a04), 4f32.to_bits());
+        assert_eq!(value(0x0c04), 8 << 16);
+        (c.userd, put)
+    };
+    assert_eq!(a.poll().done, 1);
+    // The source is now invalid. No second draw may reach the doorbell.
+    assert_eq!(a.try_submit(&cmds[1..]), Ok(Some(2)));
+    assert_eq!(a.poll().done, 1);
+    assert_eq!(a.poll().fault, Some(Fault::Lost));
+    assert!(!fault.load(Ordering::Acquire));
+    assert_eq!(read64(&tx, userd + 0x88) >> 32, before + 1);
+    assert_eq!(Box::new(a).destroy().quarantined_bytes, 0);
+    assert!(factory.healthy());
+    assert_eq!(used.load(Ordering::Acquire), 0);
+    dev.shutdown()?;
+    drop(indices_page);
+    assert_eq!(tx.dma.live_dma_allocs(), 0);
+    Ok(())
+}
+
+// An actual scatter list in the transport DMA space, retained by the VM
+// until successful teardown or GSP shutdown. Accesses are serialized by
+// the peer DMA lock, with the same page boundaries as PAL atomic access.
+fn pinned_pages<const N: usize>(tx: &std::sync::Arc<Channel>, pages: [u64; N]) -> crate::gb202_runtime::guest::Pinned {
+    let read = tx.clone();
+    let write = tx.clone();
+    let visit = move |offset: u64, len: usize, op: &mut dyn FnMut(u64, std::ops::Range<usize>) -> bool| {
+        let mut i = 0;
+        while i < len {
+            let at = offset as usize + i;
+            let Some(&base) = pages.get(at / PAGE) else { return false; };
+            let n = (len - i).min(PAGE - at % PAGE);
+            if !op(base + (at % PAGE) as u64, i..i + n) { return false; }
+            i += n;
+        }
+        true
+    };
+    (pages.to_vec(), Box::new(move |off, bytes| {
+        visit(off, bytes.len(), &mut |at, part| read.dma.sys_read(at, &mut bytes[part]))
+    }), Box::new(move |off, bytes| {
+        visit(off, bytes.len(), &mut |at, part| write.dma.with_hw(|_, mem| mem.sys_write(at, &bytes[part])))
+    }))
+}
+
+#[test]
+fn gb202_guest_import_recycle_and_lost_release_retains_backing_until_shutdown() -> Result<(), NvError> {
+    use crate::gpu_exec::exec::{Cmd, GpuContext, Placement};
+    use crate::transport::DmaBuf;
+    use std::sync::{Arc, atomic::{AtomicBool, AtomicU64}};
+    let tx = Arc::new(copy_peer(Reject::None));
+    let mut dev = runtime_device(&tx, NvConfig::bare_metal())?;
+    let factory = dev.guest_factory().unwrap();
+    let frames = [DmaBuf::new(&*tx, PAGE, 0)?, DmaBuf::new(&*tx, PAGE, 0)?];
+    let pages = [frames[1].dma(), frames[0].dma()];
+    let pinned = (2 * PAGE) as u64;
+    let used = Arc::new(AtomicU64::new(pinned));
+    let fault = Arc::new(AtomicBool::new(false));
+    let provider = tx.clone();
+    let mut a = factory.open(32 << 20, used.clone()).unwrap().with_shared_memory(move |len| {
+        (len == pinned - 1).then(|| pinned_pages(&provider, pages))
+    }, fault.clone());
+    let base_refs = Arc::strong_count(&tx);
+    let pgd = {
+        let p = tx.peer.lock().unwrap();
+        p.roots[&p.channels[&0x400d_0002].vas]
+    };
+    let m = a.alloc(pinned - 1, 4096, Placement::HostVisible).unwrap();
+    assert_eq!(a.host_len(m), Some(pinned - 1));
+    assert_eq!(used.load(Ordering::Acquire), a.budget().used + pinned);
+    assert_eq!(Arc::strong_count(&tx), base_refs + 2);
+    assert_eq!(Peer::physical(&tx, pgd, m.va, true), pages[0]);
+    assert_eq!(Peer::physical(&tx, pgd, m.va + 4096, true), pages[1]);
+    a.write_host(m.id, 4094, &[4, 3, 2, 1]).unwrap();
+    assert_eq!(read64(&tx, pages[0] + 4088) >> 48, 0x304);
+    assert_eq!(read64(&tx, pages[1]) & 0xffff, 0x102);
+    assert!(a.write_host(m.id, pinned - 2, &[1, 1]).is_err());
+    let mut bytes = [0; 4];
+    a.read_host(m.id, 4094, &mut bytes).unwrap();
+    assert_eq!(bytes, [4, 3, 2, 1]);
+    assert_eq!(a.try_submit(&[Cmd::Write { dst: m.id, off: 4096, data: &[9, 8, 7, 6] }]), Ok(Some(1)));
+    a.free(m.id, 0);
+    assert_eq!(a.host_len(m), None);
+    assert_eq!(a.poll().done, 0);
+    assert_eq!(read64(&tx, pages[1]) as u32, 0x0607_0809);
+    assert_eq!(Arc::strong_count(&tx), base_refs + 2);
+    let before = tx.writes.lock().unwrap().len();
+    assert_eq!(a.poll().done, 1);
+    assert_eq!(Arc::strong_count(&tx), base_refs);
+    assert_eq!(Peer::pte(&tx, pgd, m.va), 0);
+    assert_eq!(Peer::pte(&tx, pgd, m.va + 4096), 0);
+    assert!(tx.writes.lock().unwrap()[before..].contains(&(0xb830b0, 0x8000_0003)));
+    let m = a.alloc(pinned - 1, 4096, Placement::HostVisible).unwrap();
+    assert_eq!(Peer::physical(&tx, pgd, m.va, true), pages[0]);
+    tx.peer.lock().unwrap().suppress_fence = Some(0x400d_0002);
+    assert_eq!(a.try_submit(&[Cmd::Fill { dst: m.id, off: 0, len: 4, word: 1 }]), Ok(Some(2)));
+    assert_eq!(a.poll().done, 1);
+    assert_eq!(a.poll().done, 1);
+    let live = tx.dma.live_dma_allocs();
+    let t = Box::new(a).destroy();
+    assert!(t.quarantined_bytes > 4096);
+    assert_eq!(t.reclaimed_bytes, 0);
+    assert_eq!(used.load(Ordering::Acquire), t.quarantined_bytes);
+    assert_eq!(tx.dma.live_dma_allocs(), live);
+    assert_eq!(Arc::strong_count(&tx), base_refs + 2);
+    assert!(fault.load(Ordering::Acquire));
+    assert!(!factory.healthy());
+    assert!(factory.open(32 << 20, used.clone()).is_err());
+    assert_eq!(tx.peer.lock().unwrap().roots.len(), 1);
+    dev.shutdown()?;
+    assert_eq!(Arc::strong_count(&tx), 1);
+    assert_eq!(used.load(Ordering::Acquire), pinned);
+    drop(frames);
+    assert_eq!(tx.dma.live_dma_allocs(), 0);
+    Ok(())
+}
 
 fn trial(reject: Reject) {
     thread_local! { static LOG: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) }; }

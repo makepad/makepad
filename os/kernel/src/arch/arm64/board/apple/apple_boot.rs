@@ -1306,9 +1306,29 @@ fn boot_stack_guard() -> u64 {
     (super::entry::BOOT_STACK.get() as u64).next_multiple_of(PAGE_SIZE_16K as u64)
 }
 
+fn host_mode() -> apple_m0_contract::HostMode {
+    let (current_el, sctlr): (u64, u64);
+    // SAFETY: these names are readable at both host levels. Under VHE the
+    // EL1 access reads the EL2 translation control used by the running kernel.
+    unsafe {
+        asm!("mrs {}, CurrentEL", "mrs {}, sctlr_el1", out(reg) current_el, out(reg) sctlr,
+             options(nomem, nostack, preserves_flags));
+    }
+    apple_m0_contract::HostMode::sample(current_el, sctlr, || {
+        let hcr: u64;
+        // SAFETY: sample only calls this reader when CurrentEL reports EL2.
+        unsafe { asm!("mrs {}, hcr_el2", out(reg) hcr, options(nomem, nostack, preserves_flags)) };
+        hcr
+    })
+}
+
+fn stage2_ping(chip: u16, kexec: bool) -> u32 {
+    host_mode().ping(chip, kexec, apple_wdt::ap_wdt_ok())
+}
+
 /// The temporary identity map is no longer needed. x0 points at the read-only, high FDT
 /// mapping. Entry checked the size against the arm64 boot protocol before mapping it.
-pub extern "C" fn boot(fdt: u64, kernel_phys: u64) -> ! {
+pub extern "C" fn boot(fdt: u64, kernel_phys: u64, entry_el: u64) -> ! {
     unsafe { asm!("msr tpidr_el1, xzr", "isb", options(nostack)) };
     apple_wdt::mark_apple_active();
     apple_hw::install_guard();
@@ -1350,15 +1370,24 @@ pub extern "C" fn boot(fdt: u64, kernel_phys: u64) -> ! {
         screen.set_top(Dashboard::HEIGHT.div_ceil(font::GLYPH_HEIGHT as u32));
     }
     let _ = writeln!(console, "MakepadOS  /  Apple Silicon");
-    let (mpidr, midr, pfr1): (u64, u64, u64);
+    let host = host_mode();
+    let el = host.el;
+    let mmu = if host.mmu { "on" } else { "off" };
+    let vhe = host.vhe;
+    let port = super::apple_el2::AppleEl2Port::probe().is_some();
+    let _ = writeln!(console, "[boot] entry=EL{entry_el} EL={el} MMU={mmu} VHE={vhe} AppleEl2Port={port}");
+    super::reclaim::configure(dtb.chosen_bootargs().unwrap_or(""));
+    let (mpidr, midr, pfr1, mmfr1): (u64, u64, u64, u64);
     unsafe {
-        asm!("mrs {}, mpidr_el1", "mrs {}, midr_el1", "mrs {}, id_aa64pfr1_el1",
-             out(reg) mpidr, out(reg) midr, out(reg) pfr1, options(nomem, nostack));
+        asm!("mrs {}, mpidr_el1", "mrs {}, midr_el1", "mrs {}, id_aa64pfr1_el1", "mrs {}, id_aa64mmfr1_el1",
+             out(reg) mpidr, out(reg) midr, out(reg) pfr1, out(reg) mmfr1, options(nomem, nostack));
     }
     if let Err(e) = watchdog {
         let _ = writeln!(console, "[wdt] hardware reset unavailable: {e}");
     }
     let _ = writeln!(console, "CNTFRQ={} MHz  MPIDR_EL1={mpidr:#x}  MIDR_EL1={midr:#x}  ID_AA64PFR1_EL1={pfr1:#x}", timer::freq_hz() / 1_000_000);
+    // HAFDBS: 0 none, 1 hardware sets the accessed flag, 2 the dirty state too. Reclaim uses faults.
+    let _ = writeln!(console, "ID_AA64MMFR1_EL1={mmfr1:#x}  HAFDBS={}", mmfr1 & 0xf);
     if let Some(s) = info.soc {
         let _ = writeln!(console, "{:?} {:?}  ({})", s.gen, s.tier, s.compatible);
     }
@@ -1695,8 +1724,8 @@ pub extern "C" fn boot(fdt: u64, kernel_phys: u64) -> ! {
         d.set(1, &format!("CPU {}P {}E {}M{dvfs_text}  RAM {} MiB  16K pages  {aic_text}", info.p_cores, info.e_cores, info.m_cores, ram >> 20));
     }
 
-    // When the USB console or Ethernet is active, poll directly from CNTVCT_EL0 rather than
-    // blocking in WFI: iBoot leaves Apple's EL2 timer-FIQ gate closed, so EL1 timer FIQs may not wake WFI.
+    // Poll USB and Ethernet from CNTVCT_EL0. Without either device the
+    // host timer FIQ wakes WFE (CNTHP under VHE, CNTP at EL1).
     let busy_poll = aic.is_none() || usb.is_some() || bringup.has_net();
     timer::arm_tick_ms(if busy_poll { 1 } else { 10 });
     // Start the standalone grace period when the USB console can actually receive uploads.
@@ -1970,12 +1999,12 @@ pub extern "C" fn boot(fdt: u64, kernel_phys: u64) -> ! {
                 let pm = super::apple_cpu_dvfs::pstate_mhz(super::apple_cpu_dvfs::Cluster::Pcpu0, pc).unwrap_or(0);
                 let _ = writeln!(
                     apple_hw::LogWriter,
-                    "MAKEPAD1 T{chip:04X} EL=1 MMU=on t={secs} s ticks={ticks} DVFS E:P{ec}/{et}({em}MHz) P:P{pc}/{pt}({pm}MHz) MMIO faults {}",
+                    "MAKEPAD1 T{chip:04X} EL={el} MMU={mmu} VHE={vhe} t={secs} s ticks={ticks} DVFS E:P{ec}/{et}({em}MHz) P:P{pc}/{pt}({pm}MHz) MMIO faults {}",
                     apple_hw::seam_faults()
                 );
             } else {
                 let _ = writeln!(
-                    apple_hw::LogWriter, "MAKEPAD1 T{chip:04X} EL=1 MMU=on t={secs} s ticks={ticks} MMIO faults {}",
+                    apple_hw::LogWriter, "MAKEPAD1 T{chip:04X} EL={el} MMU={mmu} VHE={vhe} t={secs} s ticks={ticks} MMIO faults {}",
                     apple_hw::seam_faults()
                 );
             }

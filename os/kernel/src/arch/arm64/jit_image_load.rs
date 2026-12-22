@@ -3,16 +3,56 @@
 use super::board::{self, Arm64Board, Board};
 use super::{boot_prof, mm_heap, mmu, pal_arm64, sched_arm64, store_mmap::ImagePin, timer, Arm64};
 use makepad_os_core::sync::IrqSpinLock;
-use super::pal_arm64::{anon_flags, lock_regions, release_pages, staging, Kind, Region, EXT_IO_CHUNK, IMAGE_TLS};
+use super::pal_arm64::{anon_flags, lock_regions, release_pages, staging, Kind, PageOwner, Region, EXT_IO_CHUNK, IMAGE_TLS};
 use super::boot_store::with_store;
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
-use core::{ops::Range, ptr, slice, sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::{AcqRel, Acquire, Release}}};
+use core::{ops::Range, ptr, slice, sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering::{AcqRel, Acquire, Release}}};
 use makepad_os_core::{
-    abi::{CORE_PREF_PREFER_BIG, JIT_STACK_MAX, PAL_PROT_EXEC, PAL_PROT_READ, PAL_PROT_WRITE, SCHED_CLASS_NORMAL, VA_JIT_HOST_BASE, VA_JIT_HOST_END},
+    boot_splash::milestone,
+    abi::{BOOT_NOTIFY_APP_FIRST_FRAME, CORE_PREF_PREFER_BIG, JIT_STACK_MAX, PAL_PROT_EXEC, PAL_PROT_READ, PAL_PROT_WRITE, SCHED_CLASS_NORMAL, VA_JIT_HOST_BASE, VA_JIT_HOST_END},
     elf::{ElfSegment, ParsedElf64, EM_AARCH64, PF_W, PF_X}, hal::HalError,
     crc32::Crc32, lz4_boot::{self, BlockEntry, ElfHotPrefix, Lz4BootHeader, ELF_MERKLE_BLOCK_SIZE as BLOCK, MKPLZ4_FLAG_BLOCK_SHA256},
     ota::{store_key, Sha256, MAX_JIT_IMAGE_BYTES}, store::STORE_BLOCK_SIZE,
 };
+
+// Different CPUs can publish disjoint runs concurrently. Reserve consecutive
+// slots for each run and stop touching the counter once the trace is full.
+const _: () = assert!(MAX_JIT_IMAGE_BYTES / (BLOCK as u64) < u16::MAX as u64);
+static FAULT_BLOCKS: [AtomicU16; 32] = [const { AtomicU16::new(u16::MAX) }; 32];
+static FAULT_COUNT: AtomicUsize = AtomicUsize::new(0);
+static FAULT_DUMPED: AtomicBool = AtomicBool::new(false);
+
+fn record_blocks(run: Range<usize>) {
+    if FAULT_COUNT.load(Acquire) >= FAULT_BLOCKS.len() || !boot_prof::collecting() { return; }
+    let first = FAULT_COUNT.fetch_add(run.len(), AcqRel);
+    for (slot, index) in FAULT_BLOCKS.iter().skip(first).zip(run) {
+        slot.store(index as u16, Release);
+    }
+}
+
+// The caller can still be on a faultable JIT stack. Use the same stack-switching
+// PAL veneers as pal_arm64::build for both the boot summary and console output.
+extern "C" fn image_boot_notify(event: u32) -> i32 {
+    extern "C" {
+        fn arm64_pal_boot_notify();
+        fn arm64_pal_console_write();
+    }
+    // SAFETY: the two veneers preserve the corresponding KernelPalTable ABIs.
+    let notify: extern "C" fn(u32) -> i32 = unsafe { core::mem::transmute(arm64_pal_boot_notify as unsafe extern "C" fn()) };
+    let result = notify(event);
+    if result == 0 && event == BOOT_NOTIFY_APP_FIRST_FRAME && !FAULT_DUMPED.swap(true, AcqRel) {
+        let ids: [u16; 32] = FAULT_BLOCKS.each_ref().map(|slot| slot.load(Acquire));
+        let count = ids.iter().position(|&id| id == u16::MAX).unwrap_or(ids.len());
+        let mut line = [0; 256];
+        let len = makepad_os_core::arm64::format_snapshot(&mut line, |w| {
+            writeln!(w, "[boot-prof] elf-demand-blocks: {:?}", &ids[..count])
+        });
+        // SAFETY: the console veneer takes a readable buffer for the duration of the call.
+        let write: extern "C" fn(*const u8, usize) = unsafe { core::mem::transmute(arm64_pal_console_write as unsafe extern "C" fn()) };
+        write(line.as_ptr(), len);
+    }
+    result
+}
 
 pub(super) fn parse_jit_elf(elf: &[u8]) -> Result<ParsedElf64, &'static str> {
     let parsed = ParsedElf64::parse_in_range(elf, EM_AARCH64, VA_JIT_HOST_BASE, VA_JIT_HOST_END)
@@ -49,11 +89,14 @@ pub(super) enum JitElf {
 type Image = Result<JitElf, &'static str>;
 pub(super) const LOADING_JIT: &str = "Loading JIT runtime...";
 
-/// Whether a load draws its progress on the boot splash: the boot's own load does, from 100
-/// (nothing read) to 350 (mapped).
+/// The boot bar while the image is read: from 100 (nothing read) to `READ` (all of it),
+/// `UNPACKED` once decoded, and the resident's `milestone::RUNTIME` once mapped.
+const READ: u16 = milestone::RUNTIME - 20;
+const UNPACKED: u16 = milestone::RUNTIME - 10;
+
+/// Whether a load draws its progress on the boot splash: the boot's own load does.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Splash {
-    #[cfg(not(feature = "board-apple"))]
     Boot,
     Off,
 }
@@ -65,12 +108,39 @@ impl Splash {
         Ok(())
     }
 
-    fn draw(self, _permille: u16, _status: &str) {
+    fn draw(self, permille: u16, status: &str) {
+        if self != Splash::Boot { return; }
         #[cfg(not(feature = "board-apple"))]
-        if self == Splash::Boot {
-            super::dho900_display::update_boot_splash(_permille, _status, false);
-        }
+        super::dho900_display::update_boot_splash(permille, status, false);
+        #[cfg(feature = "board-apple")]
+        draw_linear_splash(permille, status);
     }
+}
+
+/// The bar on the board's linear boot framebuffer (`Board::framebuffer`, the one the resident
+/// draws on next): it never moves back, and only the bar's and label's rows are written and
+/// cleaned to the point of coherency for the display's DMA. One drawer at a time.
+#[cfg(feature = "board-apple")]
+fn draw_linear_splash(permille: u16, status: &str) {
+    use makepad_os_core::boot_splash::{update_bar, SplashLayout};
+    static SHOWN: IrqSpinLock<u16, Arm64> = IrqSpinLock::new(0);
+    let mut shown = SHOWN.lock();
+    let (info, va) = Board::framebuffer();
+    let Some(layout) = SplashLayout::compute(info.width, info.height) else { return };
+    let Some(pixels) = (info.stride_pixels as usize).checked_mul(info.height as usize) else { return };
+    if info.present == 0 || info.bpp != 32 || va == 0 || va & 3 != 0 || info.stride_pixels < info.width
+        || (info.size != 0 && pixels as u64 * 4 > info.size) || layout.text_y + layout.text_h > info.height {
+        return;
+    }
+    let permille = permille.max(*shown);
+    // SAFETY: the board maps these checked, aligned pixels for the kernel, and the resident that
+    // draws on them next is not running yet; `SHOWN` excludes this function's other callers.
+    let fb = unsafe { slice::from_raw_parts_mut(va as *mut u32, pixels) };
+    update_bar(fb, &info, permille, status, false);
+    let row = u64::from(info.stride_pixels) * 4;
+    let rows = u64::from(layout.text_y + layout.text_h - layout.bar_y);
+    mmu::dcache_clean_range(va + u64::from(layout.bar_y) * row, (rows * row) as usize);
+    *shown = permille;
 }
 
 #[cfg(not(feature = "board-apple"))]
@@ -278,7 +348,7 @@ impl Reader {
             if self.pos == total && self.crc.finish() != self.pin.crc { return Err(HalError::Corrupt.into()); }
             publish(self.pos);
             if before >> 20 != self.pos >> 20 || self.pos == total {
-                self.splash.draw(100 + (self.pos.min(end) * 220 / end) as u16, LOADING_JIT);
+                self.splash.draw(100 + (self.pos.min(end) * usize::from(READ - 100) / end) as u16, LOADING_JIT);
             }
         }
         Ok(())
@@ -359,7 +429,7 @@ fn load_elf_from_store(key: &[u8], cancel: &'static AtomicBool, splash: Splash) 
         if cancel.load(Acquire) { return Err(CANCELLED); }
         match image {
             Ok(elf) => {
-                splash.draw(340, LOADING_JIT);
+                splash.draw(UNPACKED, LOADING_JIT);
                 return Ok(elf);
             }
             Err(LoadError::Store(HalError::Corrupt)) if !recovered &&
@@ -580,7 +650,7 @@ impl DemandImage {
             while hi < run.pages.end && Board::translate(hi).is_none() { hi += leaf; }
         }
         let origin = (run.blocks.start * BLOCK) as u64;
-        let raw = self.read(run.blocks)?;
+        let raw = self.read(run.blocks.clone())?;
         let mut pages = loop {
             if let Ok(mut pages) = SegmentPages::new(((hi - lo) / leaf) as usize) {
                 if fill_pages(&raw, origin, seg, lo, &mut pages.leaves) { break pages; }
@@ -591,8 +661,8 @@ impl DemandImage {
             hi = page + leaf;
         };
         drop(raw);
-        // Invalidate all I-side aliases after the writer's PoU cleans and
-        // before any CPU can acquire an executable translation.
+        // Only this PT_LOAD's leaves are published, even for a shared block.
+        // Invalidate I-side aliases after PoU cleans and before publishing RX.
         if seg.flags & PF_X != 0 { mmu::icache_invalidate_all(); }
         {
             let regions = lock_regions();
@@ -601,9 +671,11 @@ impl DemandImage {
                 return Err(HalError::NotMapped);
             }
             board::vm::map_pages_owned(lo, &pages.leaves, anon_flags(run.prot).unwrap())?;
+            PageOwner::Image.mapped(pages.frames());
             pages.leaves.clear();
         }
         if demand {
+            record_blocks(run.blocks);
             let bytes = blocks.iter().map(|b| b.entry.comp_len).sum();
             boot_prof::record_elf_fill(blocks.len(), bytes, timer::monotonic_ns().saturating_sub(start));
         }
@@ -653,7 +725,7 @@ struct ImageMapping {
 impl Drop for ImageMapping {
     fn drop(&mut self) {
         let mut regions = lock_regions();
-        release_pages(self.base, self.mapped);
+        release_pages(self.base, self.mapped, PageOwner::Image);
         regions.retain(|r| !(r.base >= self.base && r.base < self.base + self.mapped
             && matches!(r.kind, Kind::Image(_) | Kind::Lz4Image { .. })));
     }
@@ -663,6 +735,8 @@ impl Drop for ImageMapping {
 // allocation on OOM. Only the base leaf of each allocator frame carries ownership.
 struct SegmentPages { leaves: Vec<(u64, bool)> }
 impl SegmentPages {
+    fn frames(&self) -> u64 { self.leaves.iter().filter(|(_, owned)| *owned).count() as u64 }
+
     fn new(count: usize) -> Result<Self, HalError> {
         let mut leaves = Vec::new();
         leaves.try_reserve_exact(count).map_err(|_| HalError::OutOfMemory)?;
@@ -856,6 +930,7 @@ fn map_segment(elf: &[u8], seg: &ElfSegment, index: usize, image: Option<&Demand
             board::vm::map_pages_owned(lo, &pages.leaves, anon_flags(prot).unwrap()).map_err(|e| match e {
                 HalError::AlreadyMapped => "JIT image overlaps an existing mapping", _ => "cannot map JIT image",
             })?;
+            PageOwner::Image.mapped(pages.frames());
             pages.leaves.clear(); // The installed leaves own the frames.
             regions.push(Region { base: lo, len: hi - lo, kind: Kind::Image(prot) });
         }
@@ -926,10 +1001,11 @@ fn launch(elf: &[u8], image: Option<Box<DemandImage>>, source: &str, splash: Spl
         mmu::icache_invalidate_all();
     }
     boot_prof::mark("map_done");
-    splash.draw(350, "Starting JIT runtime...");
+    splash.draw(milestone::RUNTIME, "Starting JIT runtime...");
     let base = parsed.segments().iter().map(|s| s.vaddr).min().unwrap();
     let end = parsed.segments().iter().map(|s| s.vaddr + s.memsz).max().unwrap();
     let mut table = mm_heap::try_box(pal_arm64::build()).map_err(|_| "no memory for JIT PAL")?;
+    if image.is_some() { table.boot_notify = image_boot_notify; }
     table.jit_image_base = base;
     table.jit_image_len = end - base;
     table.jit_eh_frame_hdr_va = parsed.eh_frame_hdr_va;

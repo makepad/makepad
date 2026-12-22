@@ -3,13 +3,14 @@
 //! (created lazily after port enable so gated M4 DARTs never abort), then the endpoints behind them:
 //!
 //! * Broadcom BCM57762 (1 GbE) and Realtek RTL8127 / RTL8126 (10 / 5 GbE): polled from the boot
-//!   loop, answering ARP, ICMP echo, and UDP OTA (`NET_SAFE_UDP_PORT = 9000`: Ping, Reboot,
+//!   loop and then serviced by `apple-eth`, answering ARP, ICMP echo, and UDP OTA (`NET_SAFE_UDP_PORT = 9000`: Ping, Reboot,
 //!   chunked `KernelKexec`) on a link-local address `169.254.x.y` derived from the MAC;
 //! * xHCI controllers (ASMedia ASM3142 USB-A ports).
 use super::super::{apple_kexec::{Prepared, SmpKexecHandoff}, boot_store, timer};
 use super::apple_dma::{AppleDma, AppleDmaBuf};
 use super::apple_hw::{self, pmgr_power_on, Regs, TimerClock, DMA_OWNER_PCIE, DMA_OWNER_SERROR};
 use super::apple_net_ota::{NetOta, NetOtaContext};
+use super::apple_jit;
 use super::apple_usb_host::{describe, XhciHost};
 use alloc::{boxed::Box, collections::VecDeque, format, string::String, vec, vec::Vec};
 use apple_bcm57762::{Bcm57762, PCI_DEV_BCM57762, PCI_VENDOR_BROADCOM};
@@ -181,6 +182,10 @@ struct Nic {
     ep: usize,
     chip: Chip,
     dma: PDma,
+    io: NicIo,
+}
+
+struct NicIo {
     local: Endpoint,
     lan_ip: Option<[u8; 4]>,
     ident: u16,
@@ -202,13 +207,38 @@ impl Nic {
             Chip::Rtl(_) => "RTL8127",
         }
     }
-    fn poll(&mut self, ota: &mut NetOta, log: &mut dyn Write) {
+    fn poll(&mut self, ota: &mut NetOta, log: &mut dyn Write) -> bool {
+        let name = self.name();
+        match &mut self.chip {
+            Chip::Bcm(n) => self.io.poll(&mut n.batch(), name, ota, log),
+            Chip::Rtl(n) => self.io.poll(n, name, ota, log),
+        }
+    }
+    fn stop(&mut self) -> Result<(), HalError> {
+        let start = timer::monotonic_ns();
+        while !self.dev().tx_idle() && timer::monotonic_ns().saturating_sub(start) < 10_000_000 {
+            core::hint::spin_loop();
+        }
+        match &mut self.chip {
+            Chip::Bcm(n) => n.stop(&TimerClock),
+            Chip::Rtl(n) => {
+                n.stop(&TimerClock);
+                Ok(())
+            }
+        }
+    }
+}
+
+impl NicIo {
+    fn poll(&mut self, dev: &mut dyn NetDevice, name: &str, ota: &mut NetOta, log: &mut dyn Write) -> bool {
         let (mut frame, mut out) = ([0u8; 1536], [0u8; 1536]);
         // Only the NIC that supplied the PAL MAC consumes the shared TX queue.
         let mut raw = self.raw_tx.take();
+        let mut sent = 0;
         if let Some(tx) = &mut raw {
             tx.drain(timer::monotonic_ns(), FRAMES_PER_TICK, super::super::raw_net::pop_raw_tx, |out| {
-                if !self.dev().send(out) { return false }
+                if !dev.send(out) { return false }
+                sent += 1;
                 // Snoop the active DHCP/LAN IPv4 source address so kernel UDP 9000 OTA + ARP + ICMP
                 // stay reachable on the LAN IP independently of `makepad-jit` / `apps/wm`.
                 if out.len() >= 34 && out[12] == 0x08 && out[13] == 0x00 && (out[14] >> 4) == 4 {
@@ -218,7 +248,7 @@ impl Nic {
                         let _ = writeln!(
                             log,
                             "[eth] {} kernel OTA active on LAN {}.{}.{}.{} udp/{NET_SAFE_UDP_PORT}",
-                            self.name(), src_ip[0], src_ip[1], src_ip[2], src_ip[3]
+                            name, src_ip[0], src_ip[1], src_ip[2], src_ip[3]
                         );
                     }
                 }
@@ -231,14 +261,14 @@ impl Nic {
             if ota.kexec.is_some() || ota.reboot {
                 break;
             }
-            let Some(n) = self.dev().recv(&mut frame) else { break };
+            let Some(n) = dev.recv(&mut frame) else { break };
             let n = n.min(frame.len());
             self.rx += 1;
             let packet = parse_frame(&frame[..n]);
             if let Ok(ref pkt) = packet {
                 if let Some(m) = auto_reply(&self.local, pkt, self.ident, &mut out) {
                     self.ident = self.ident.wrapping_add(1);
-                    if self.dev().send(&out[..m]) {
+                    if dev.send(&out[..m]) {
                         self.replies += 1;
                     }
                     continue;
@@ -247,7 +277,7 @@ impl Nic {
                     let lan_ep = Endpoint::new(self.local.mac, lan_ip, NET_SAFE_UDP_PORT);
                     if let Some(m) = auto_reply(&lan_ep, pkt, self.ident, &mut out) {
                         self.ident = self.ident.wrapping_add(1);
-                        if self.dev().send(&out[..m]) {
+                        if dev.send(&out[..m]) {
                             self.replies += 1;
                         }
                         continue;
@@ -259,7 +289,7 @@ impl Nic {
                     if for_ota {
                         let mut ident = self.ident;
                         let reply_ep = Endpoint::new(self.local.mac, dst.ip, NET_SAFE_UDP_PORT);
-                        let sent = ota.on_udp(self.dev(), &reply_ep, src, dst.port, payload, &mut ident, log);
+                        let sent = ota.on_udp(dev, &reply_ep, src, dst.port, payload, &mut ident, log);
                         self.ident = ident;
                         if sent {
                             self.replies += 1;
@@ -277,19 +307,7 @@ impl Nic {
                 t.full_batches, t.refused, t.max_retry_ns / 1000, t.received, t.rx_lost);
         }
         self.raw_tx = raw;
-    }
-    fn stop(&mut self) -> Result<(), HalError> {
-        let start = timer::monotonic_ns();
-        while !self.dev().tx_idle() && timer::monotonic_ns().saturating_sub(start) < 10_000_000 {
-            core::hint::spin_loop();
-        }
-        match &mut self.chip {
-            Chip::Bcm(n) => n.stop(&TimerClock),
-            Chip::Rtl(n) => {
-                n.stop(&TimerClock);
-                Ok(())
-            }
-        }
+        sent == FRAMES_PER_TICK || self.rx - rx_before == FRAMES_PER_TICK as u64
     }
 }
 
@@ -626,17 +644,57 @@ impl PciePlatform for Platform {
     }
 }
 
+/// Moves as one unit between the boot loop and the resident Ethernet worker.
+/// Only the PCIe owner may detach a failed endpoint or tear down its stream.
+pub(super) struct Ethernet {
+    nics: Vec<Nic>,
+    ota: NetOta,
+    fault: Option<usize>,
+}
+
+impl Ethernet {
+    pub(super) fn poll(&mut self, check_faults: bool, log: &mut dyn Write) -> bool {
+        let mut more = false;
+        for (i, nic) in self.nics.iter_mut().enumerate() {
+            if let Chip::Bcm(n) = &mut nic.chip {
+                let prev = n.link();
+                let cur = n.service_link(&TimerClock, check_faults);
+                if prev != cur {
+                    let _ = writeln!(log, "[eth] BCM57762 link up={} {} Mb/s fd={}", cur.up, cur.speed_mbps, cur.full_duplex);
+                }
+            }
+            if check_faults {
+                if let Some(f) = nic.dma.take_fault() {
+                    let _ = writeln!(log, "[eth] {} stopped: DART fault {f:?}", nic.name());
+                    self.fault = Some(i);
+                    break;
+                }
+                // The image's TCP is paced to the link of the NIC that carries its frames.
+                if nic.io.raw_tx.is_some() {
+                    super::super::raw_net::set_link_mbps(u32::from(nic.dev().link().speed_mbps));
+                }
+            }
+            more |= nic.poll(&mut self.ota, log);
+            if self.ota.reboot || self.ota.kexec.is_some() { break; }
+        }
+        more
+    }
+
+    pub(super) fn needs_service(&self) -> bool {
+        self.fault.is_some() || self.ota.reboot || self.ota.kexec.is_some()
+    }
+}
+
 pub struct PcieHw {
     is_gen4: bool,
     pcie: ApplePcie<Regs, TimerClock>,
     platform: Platform,
-    nics: Vec<Nic>,
+    net: Option<Box<Ethernet>>,
     xhcis: Vec<(usize, XhciHost<Regs, PDma>)>,
     bt: Option<BtSlot>,
     bt_mac: Option<[u8; 6]>,
     bt_board: Option<String>,
     bt_input: VecDeque<VirtioInputEvent>,
-    ota: NetOta,
     links: usize,
     ports: usize,
     probed_ports: Vec<u8>,
@@ -963,8 +1021,9 @@ impl PcieHw {
         let pcie = ApplePcie::probe(cfg, ecam, rc, ports, &ranges, &mut platform, TimerClock)
             .map_err(|e| format!("root complex: {e:?}"))?;
         let mut hw = Self {
-            is_gen4, pcie, platform, nics: Vec::new(), xhcis: Vec::new(), bt: None, bt_mac, bt_board,
-            bt_input: VecDeque::new(), ota: NetOta::new(ota_ctx),
+            is_gen4, pcie, platform, xhcis: Vec::new(), bt: None, bt_mac, bt_board,
+            bt_input: VecDeque::new(),
+            net: Some(Box::new(Ethernet { nics: Vec::new(), ota: NetOta::new(ota_ctx), fault: None })),
             links: 0, ports: port_count, probed_ports, errors: Vec::new(), quiesce_ok: true, dma_active: false,
         };
         for &i in &hw.probed_ports {
@@ -1050,7 +1109,7 @@ impl PcieHw {
                 let _ = slot.1.disable_stream(sid);
             }
         }
-        if hw.dma_active && hw.nics.is_empty() && hw.xhcis.is_empty() && hw.bt.is_none() {
+        if hw.dma_active && !hw.has_net() && hw.xhcis.is_empty() && hw.bt.is_none() {
             hw.quiesce_ports();
         }
         Ok(hw)
@@ -1298,36 +1357,44 @@ impl PcieHw {
                 return Ok(());
             }
         };
-        let mut nic = Nic { ep, chip, dma, local: Endpoint::new([0; 6], [0; 4], NET_SAFE_UDP_PORT), lan_ip: None, ident: 1, rx: 0, replies: 0, raw_tx: None };
+        let mut nic = Nic { ep, chip, dma, io: NicIo {
+            local: Endpoint::new([0; 6], [0; 4], NET_SAFE_UDP_PORT), lan_ip: None, ident: 1, rx: 0, replies: 0, raw_tx: None,
+        } };
         let mac = nic.dev().mac();
-        nic.local = Endpoint::new(mac, [169, 254, 1 + mac[4] % 254, mac[5]], NET_SAFE_UDP_PORT);
-        let ip = nic.local.ip;
+        nic.io.local = Endpoint::new(mac, [169, 254, 1 + mac[4] % 254, mac[5]], NET_SAFE_UDP_PORT);
+        let ip = nic.io.local.ip;
         let _ = writeln!(
             log,
             "[eth] {} {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} ip {}.{}.{}.{} udp/{NET_SAFE_UDP_PORT}",
             nic.name(), mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], ip[0], ip[1], ip[2], ip[3]
         );
-        if self.nics.is_empty() {
+        let net = self.net.as_mut().expect("boot owns Ethernet");
+        if net.nics.is_empty() {
             super::super::raw_net::init_raw_bridge(mac);
-            nic.raw_tx = Some(Box::new(apple_net_tx::RawTx::new(timer::monotonic_ns())));
+            nic.io.raw_tx = Some(Box::new(apple_net_tx::RawTx::new(timer::monotonic_ns())));
         }
-        self.nics.push(nic);
+        net.nics.push(nic);
         Ok(())
     }
 
-    pub fn has_net(&self) -> bool { !self.nics.is_empty() }
-    pub fn has_net_control(&self) -> bool { !self.nics.is_empty() && self.ota.has_key() }
-    pub fn set_ota_key(&mut self, key: [u8; 32]) { self.ota.set_ota_key(key); }
-    pub fn take_kexec(&mut self) -> Option<Prepared> { self.ota.kexec.take() }
-    pub fn take_reboot(&mut self) -> bool { core::mem::replace(&mut self.ota.reboot, false) }
+    pub fn has_net(&self) -> bool { self.net.as_ref().is_none_or(|net| !net.nics.is_empty()) }
+    pub fn has_net_control(&self) -> bool { self.net.as_ref().is_some_and(|net| !net.nics.is_empty() && net.ota.has_key()) }
+    pub fn set_ota_key(&mut self, key: [u8; 32]) {
+        if let Some(net) = &mut self.net { net.ota.set_ota_key(key); }
+    }
+    pub fn take_kexec(&mut self) -> Option<Prepared> { self.net.as_mut()?.ota.kexec.take() }
+    pub fn take_reboot(&mut self) -> bool {
+        self.net.as_mut().is_some_and(|net| core::mem::take(&mut net.ota.reboot))
+    }
     pub fn configure_smp_kexec(&mut self, safe: bool, handoff: Option<SmpKexecHandoff>) {
-        self.ota.configure_smp_kexec(safe, handoff);
+        if let Some(net) = &mut self.net { net.ota.configure_smp_kexec(safe, handoff); }
     }
 
     pub fn poll_net(&mut self, log: &mut dyn Write) {
-        for nic in &mut self.nics {
-            nic.poll(&mut self.ota, log);
+        if super::super::sched_arm64::thread_current() != 0 && self.has_net() {
+            apple_jit::start_eth(&mut self.net);
         }
+        if let Some(net) = &mut self.net { net.poll(false, log); }
     }
 
     pub fn drain_input_events(&mut self, out: &mut Vec<VirtioInputEvent>) {
@@ -1340,31 +1407,24 @@ impl PcieHw {
     }
 
     pub fn poll(&mut self, check_faults: bool, log: &mut dyn Write) {
-        let mut i = 0;
-        while i < self.nics.len() {
-            let nic = &mut self.nics[i];
-            if check_faults {
-                if let Chip::Bcm(n) = &mut nic.chip {
-                    let prev = n.link();
-                    let cur = n.poll_link(&TimerClock);
-                    if prev != cur {
-                        let _ = writeln!(log, "[eth] BCM57762 link up={} {} Mb/s fd={}", cur.up, cur.speed_mbps, cur.full_duplex);
-                    }
-                }
-                if let Some(f) = nic.dma.take_fault() {
-                    let _ = writeln!(log, "[eth] {} stopped: DART fault {f:?}", nic.name());
-                    let mut nic = self.nics.remove(i);
-                    let sid = nic.dma.sid();
-                    let stop_ok = nic.stop().is_ok();
-                    self.pcie.detach_endpoint(nic.ep);
-                    let dart_ok = nic.dma.dart_mut().disable_stream(sid).is_ok();
-                    self.quiesce_ok &= stop_ok && dart_ok;
-                    self.errors.push(format!("{} DART fault", nic.name()));
-                    continue;
+        let worker = self.net.is_none();
+        if worker {
+            self.net = apple_jit::returned_eth();
+        }
+        if let Some(net) = &mut self.net {
+            if !worker { net.poll(check_faults, log); }
+            if let Some(i) = net.fault.take() {
+                let mut nic = net.nics.remove(i);
+                self.errors.push(format!("{} DART fault", nic.name()));
+                let sid = nic.dma.sid();
+                let stop_ok = nic.stop().is_ok();
+                self.pcie.detach_endpoint(nic.ep);
+                let dart_ok = nic.dma.dart_mut().disable_stream(sid).is_ok();
+                self.quiesce_ok &= stop_ok && dart_ok;
+                if worker && !net.nics.is_empty() && !net.needs_service() {
+                    apple_jit::start_eth(&mut self.net);
                 }
             }
-            nic.poll(&mut self.ota, log);
-            i += 1;
         }
         let mut i = 0;
         while i < self.xhcis.len() {
@@ -1452,11 +1512,11 @@ impl PcieHw {
 
     pub fn status(&mut self) -> String {
         let mut text = format!("PCIe {}/{} links", self.links, self.ports);
-        for nic in &mut self.nics {
+        for nic in self.net.iter_mut().flat_map(|net| &mut net.nics) {
             let link = nic.dev().link();
-            let ip = nic.local.ip;
+            let ip = nic.io.local.ip;
             let state = if link.up { format!("{} Mb/s", link.speed_mbps) } else { String::from("no link") };
-            text += &format!("  {} {state} {}.{}.{}.{} rx {} re {}", nic.name(), ip[0], ip[1], ip[2], ip[3], nic.rx, nic.replies);
+            text += &format!("  {} {state} {}.{}.{}.{} rx {} re {}", nic.name(), ip[0], ip[1], ip[2], ip[3], nic.io.rx, nic.io.replies);
         }
         for (_, x) in &self.xhcis {
             text += &format!("  xHCI {}", describe(&x.summary(), x.input_events));
@@ -1504,7 +1564,8 @@ impl PcieHw {
 
     pub fn quiesce_net(&mut self) {
         let faults_before = apple_hw::seam_faults();
-        for mut nic in self.nics.drain(..) {
+        let net = self.net.get_or_insert_with(|| apple_jit::returned_eth().expect("Ethernet worker drained before teardown"));
+        for mut nic in net.nics.drain(..) {
             let sid = nic.dma.sid();
             let stop_ok = nic.stop().is_ok();
             self.pcie.detach_endpoint(nic.ep);

@@ -39,6 +39,7 @@ use apple_agx::{AgxMmio, GfxRtkitTransport, LinearSurfaceTarget, PixelFormat, Te
 use apple_agx::uat::UAT_PAGE_SIZE;
 use apple_agx::payload::ZlsBuffer;
 use apple_agx::ring::is_stamp_reached;
+use makepad_hal::clipboard::ClipboardData;
 use makepad_hal::direct::{self, LinuxDisplayOutput, LinuxDisplaySnapshot};
 use makepad_hal::types::clock_ns;
 use makepad_hal::{Backend, BackendCtx, Hal, buffers::{CmdView, PipelineBlob}, completion::{Answer, CompletionReply}, exec::{self, Gpu, PipeStatus, SubmittedFrame},
@@ -49,7 +50,7 @@ use makepad_shader::{shader_ir::IrModule, shader_output::ShaderOutput, shader_ty
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex, OnceLock,
     },
 };
@@ -62,6 +63,8 @@ const BUSY_POLL_NS: u64 = 250_000;
 
 static ON_APP_FIRST_FRAME: Mutex<Option<fn(u64)>> = Mutex::new(None);
 static ON_APP_FIRST_FRAME_ARMED: AtomicBool = AtomicBool::new(false);
+/// A `fn()` taken once, right before the first app frame goes to scanout; 0: none.
+static ON_APP_PRE_FIRST_FRAME: AtomicUsize = AtomicUsize::new(0);
 static DISPLAY_PERIOD_NS: AtomicU64 = AtomicU64::new(DEFAULT_DISPLAY_PERIOD_NS);
 static SCANOUT: Scanout = Scanout::new();
 static INJECTED_INPUT: Mutex<InputQueue<AgxInputEvent>> = Mutex::new(InputQueue::new(INJECTED_INPUT_COALESCE_AT));
@@ -188,29 +191,18 @@ fn app_first_frame(now: u64) {
     if let Some(callback) = callback { callback(now); }
 }
 
+/// Runs the pre-first-frame callback, at most once.
+fn app_pre_first_frame() {
+    let callback = ON_APP_PRE_FIRST_FRAME.swap(0, Ordering::AcqRel);
+    if callback != 0 {
+        // SAFETY: only `on_app_pre_first_frame_callback` stores here, and it stores a `fn()`.
+        let callback: fn() = unsafe { core::mem::transmute(callback) };
+        callback();
+    }
+}
+
 pub fn try_read_presented_surface() -> Option<AgxSurfaceRead<'static>> {
     SCANOUT.try_read()
-}
-
-/// A private, windowless parent for a hidden domain. The HAL gives each child
-/// window an AGX render-target ring and a frame clock, and lends its texture
-/// only to this session. The desktop never gets a window or an input target.
-pub struct HiddenSession<'a> {
-    hal: &'a Hal,
-    id: u32,
-}
-
-impl<'a> HiddenSession<'a> {
-    pub fn new(hal: &'a Hal) -> Self {
-        let id = hal.with_world(|world| world.open_session(0, makepad_hal::session::HOST, false, 1.0));
-        Self { hal, id }
-    }
-
-    pub fn id(&self) -> u32 { self.id }
-}
-
-impl Drop for HiddenSession<'_> {
-    fn drop(&mut self) { self.hal.close(self.id); }
 }
 
 type Capture = std::sync::mpsc::SyncSender<makepad_hal::Pixels>;
@@ -222,7 +214,7 @@ thread_local! {
 }
 
 /// Called on the inspect thread. Wait for the worker only outside the HAL locks.
-pub fn hidden_pixels(hal: &Hal, sid: u32, window: Id) -> Option<makepad_hal::Pixels> {
+pub fn hidden_pixels(hal: &Hal, sid: u32, window: Id, timeout: std::time::Duration) -> Option<makepad_hal::Pixels> {
     if hal.backend_info()?.backend != BACKEND_ID { return None; }
     let mut cmd = makepad_hal::CmdWriter::new(sid);
     cmd.snapshot(window, 0);
@@ -231,7 +223,7 @@ pub fn hidden_pixels(hal: &Hal, sid: u32, window: Id) -> Option<makepad_hal::Pix
     hal.submit(&cmd.buf());
     // A close racing the submission can consume the command before recording.
     CAPTURE.set(None);
-    receive.recv().ok()
+    receive.recv_timeout(timeout).ok()
 }
 
 /// Override the display clock cadence (e.g. `8_333_333` ns for 120 Hz DeskLink streaming).
@@ -243,6 +235,13 @@ pub fn set_display_period_ns(period_ns: u64) {
 
 fn display_period_ns() -> u64 {
     DISPLAY_PERIOD_NS.load(Ordering::Acquire)
+}
+
+/// Register a one-shot callback invoked right before the first application frame goes to
+/// scanout, on the thread that queues it: the boot splash ends its last frame there. It must not
+/// take a lock of this backend's.
+pub fn on_app_pre_first_frame_callback(cb: fn()) {
+    ON_APP_PRE_FIRST_FRAME.store(cb as usize, Ordering::Release);
 }
 
 /// Register a one-shot callback invoked with the monotonic timestamp (`ns`) on the first
@@ -787,6 +786,8 @@ enum Done {
     Display { sid: u32, req: u64, tag: u32, refused: Option<String> },
     /// A readback's pixels, None when the GPU could not deliver them.
     Readback { sid: u32, req: u32, status: u32, rect: [u32; 4], pixels: Option<Vec<u8>> },
+    /// The answer to a session's clipboard read: the packed `ClipboardData` of the slot it read.
+    Clipboard { sid: u32, req: u64, content: Arc<[u8]> },
     DeviceLost,
 }
 
@@ -832,6 +833,9 @@ struct Core<M,R,T,S> {
     mode_change: Option<ModeChange>,
     /// The direct windows are owed the inventory and their geometry again.
     monitor_changed: bool,
+    /// The system clipboard every session on this display shares, packed as the last copy wrote
+    /// it (`ClipboardData::pack`): `[clipboard, primary selection]`.
+    clipboard: [Arc<[u8]>; 2],
 }
 
 impl<M: AgxMmio, R: UatMemory, T: GfxRtkitTransport, S: AgxScanoutTarget> Core<M,R,T,S> {
@@ -850,7 +854,8 @@ impl<M: AgxMmio, R: UatMemory, T: GfxRtkitTransport, S: AgxScanoutTarget> Core<M
             shares: HashMap::new(), next_share: 0, finishing: VecDeque::new(), tickets: HashMap::new(), next_ticket: 0, timings: HashMap::new(),
             direct_windows: Vec::new(), pending_os_geom: Vec::new(), fault: None,
             done: Vec::new(), replies: Vec::new(), first_frame: None,
-            monitor, mode_change: None, monitor_changed: false})
+            monitor, mode_change: None, monitor_changed: false,
+            clipboard: std::array::from_fn(|_| ClipboardData::default().pack().into())})
     }
 
     /// The surface a set of scanout buffers shares, if they can be one swapchain.
@@ -1298,6 +1303,7 @@ impl<M: AgxMmio, R: UatMemory, T: GfxRtkitTransport, S: AgxScanoutTarget> Core<M
                         let fb = self.buffers[i];
                         let surface = AgxPresentedSurface { phys_addr: fb.pa, width: fb.width, height: fb.height,
                             stride_bytes: fb.stride, frame, present_ns: now };
+                        if ON_APP_FIRST_FRAME_ARMED.load(Ordering::Acquire) { app_pre_first_frame(); }
                         if !SCANOUT.try_present(surface, || self.scanout.present(i))? {
                             self.finishing.push_front(Finishing::Frame { stamp, ticket, sid, target, kind, frame, queued_ns, scanout });
                             return Ok(());
@@ -1365,7 +1371,8 @@ impl<M: AgxMmio, R: UatMemory, T: GfxRtkitTransport, S: AgxScanoutTarget> Core<M
 
     fn session_closed(&mut self, sid: u32) {
         if self.active_session == Some(sid) { self.active_session = None; }
-        self.done.retain(|d| !matches!(d, Done::Frame { sid: owner, .. } | Done::Readback { sid: owner, .. } if *owner == sid));
+        self.done.retain(|d| !matches!(d, Done::Frame { sid: owner, .. } | Done::Readback { sid: owner, .. }
+            | Done::Clipboard { sid: owner, .. } if *owner == sid));
         self.direct_windows.retain(|&(s, _)| s != sid);
         self.pending_os_geom.retain(|&(s, _, _)| s != sid);
         if let Err(e) = self.drop_passes(|owner, _| owner == sid) { self.lose(e); }
@@ -1684,6 +1691,20 @@ impl<M: AgxMmio, R: UatMemory, T: GfxRtkitTransport, S: AgxScanoutTarget> Gpu fo
                 self.pending_os_geom.push((sid, id, false));
                 true
             }
+            // A copy replaces the clipboard, a selection the primary selection; a read answers
+            // with every representation the slot's writer left, with the turn's other replies.
+            exec::OsCmd::ClipSet { data } => {
+                self.clipboard[0] = data.pack().into();
+                true
+            }
+            exec::OsCmd::SelectionSet { text } => {
+                self.clipboard[1] = ClipboardData { text, ..Default::default() }.pack().into();
+                true
+            }
+            exec::OsCmd::ClipRead { req, primary } => {
+                self.done.push(Done::Clipboard { sid, req, content: self.clipboard[usize::from(primary)].clone() });
+                true
+            }
             #[cfg(target_os = "linux")]
             exec::OsCmd::DirectDisplay { req, command } => {
                 self.display_command(sid, req, command);
@@ -1729,8 +1750,8 @@ mod display_tests {
         register(&hal, move |_| Ok(backend.lock().unwrap().take().unwrap()));
         let req = OpenReq { backend: BACKEND_ID, dpi_hint: 1., ..Default::default() };
         let desktop = hal.open(&req).session;
-        let hidden = HiddenSession::new(&hal);
-        let parent = hidden.id();
+        // a hidden domain's windowless parent, as devhub's domain runner opens it
+        let parent = hal.with_world(|world| world.open_session(0, makepad_hal::session::HOST, false, 1.0));
         let launch = hal.with_world(|world| world.start_domain(parent, 1, "app".into(), String::new()));
         let info = hal.open(&OpenReq { parent, app_key: launch.app_key, ..req });
         let sid = info.session;
@@ -1745,7 +1766,7 @@ mod display_tests {
         cmd.frame_end(win, target::WINDOW);
         hal.submit(&cmd.buf());
         assert_eq!(peer.kicks(), 1);
-        assert!(hidden_pixels(&hal, sid, win).is_none());
+        assert!(hidden_pixels(&hal, sid, win, std::time::Duration::from_secs(1)).is_none());
         hal.with_world(|world| {
             let ring = world.session(sid).unwrap().windows.get(sid, win).unwrap().val.embedded.unwrap();
             assert!(world.session(parent).unwrap().textures.get(parent, ring.alias).is_ok());
@@ -1758,14 +1779,14 @@ mod display_tests {
         peer.retire(1);
         let mut events = EventStore::new(sid, 32, 4096);
         hal.pump(0, &mut events.buf());
-        let pixels = hidden_pixels(&hal, sid, win).expect("completed AGX surface");
+        let pixels = hidden_pixels(&hal, sid, win, std::time::Duration::from_secs(1)).expect("completed AGX surface");
         assert_eq!((pixels.w, pixels.h, pixels.rgba.len()), (64, 32, 64 * 32 * 4));
         assert_eq!(&pixels.rgba[..4], &[64, 128, 0, 255]);
         let mut buf = events.buf();
         let count = hal.pump(0, &mut buf);
         assert!(!events.reader(count, buf.arena_len).any(|(_, ev)| matches!(ev, HalEvent::Readback { .. })));
         assert!(hal.close(sid));
-        drop(hidden);
+        hal.close(parent);
         assert!(hal.with_world(|world| world.session(parent).is_none() && world.session(desktop).is_some()));
         hal.before_exit();
         assert_eq!(peer.live_pages(), 0);

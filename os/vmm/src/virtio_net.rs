@@ -297,7 +297,7 @@ impl VirtioDevice for VirtioNetDevice {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::machine::LinuxVmConfig;
+    use crate::machine::{LinuxDevices, LinuxVmConfig};
     use crate::virtio_mmio::test_driver::{bring_up, notify};
     use crate::virtio_mmio::{DeviceSlot, MmioDevice, VirtioMmio};
     use makepad_os_core::net_proto::{build_arp, build_tcp, ARP_OP_REPLY, ARP_OP_REQUEST, TCP_SYN};
@@ -307,9 +307,9 @@ mod tests {
     fn virtio_net_default_disabled_and_ssrf_blocked() {
         let cfg = LinuxVmConfig::default();
         assert!(!cfg.enable_net, "networking is off unless a configuration turns it on");
-        assert!(!cfg.device_slots(false, false, false).contains(&DeviceSlot::Net), "no net device by default");
+        assert!(!cfg.device_slots(&LinuxDevices::default()).contains(&DeviceSlot::Net), "no net device by default");
         let on = LinuxVmConfig { enable_net: true, ..LinuxVmConfig::default() };
-        assert!(on.device_slots(false, false, false).contains(&DeviceSlot::Net));
+        assert!(on.device_slots(&LinuxDevices::default()).contains(&DeviceSlot::Net));
 
         let mut mem = GuestMemory::new();
         mem.add_slot(0, Box::new(vec![0u8; 1 << 20])).unwrap();

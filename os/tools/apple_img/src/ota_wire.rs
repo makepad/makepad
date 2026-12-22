@@ -16,8 +16,10 @@ use std::io::{self, Read, Write};
 pub const OTA_TCP_PORT: u16 = 9001;
 /// The largest piece of a payload either side buffers (the store's staging chunk).
 pub const CHUNK_MAX: usize = 2 << 20;
-/// The largest frame text: an item name, a drain time, a status or a refusal.
-pub const TEXT_MAX: usize = 64 << 10;
+/// The largest frame text: an item name, a drain time, a refusal, or a status that lists every
+/// staged item (a whole pool and its CodeDB: about 180 bytes an item). It holds the largest
+/// apply record (`OTA_RECORD_MAX`) as JSON; a longer status lists fewer items.
+pub const TEXT_MAX: usize = 2 << 20;
 /// The item whose payload is a kernel image for the inactive A/B slot.
 pub const KERNEL_ITEM: &str = "kernel";
 /// [`Frame::flags`] of an apply: go ahead even while leases still run.
@@ -302,6 +304,20 @@ mod tests {
         assert_eq!((answer.response, answer.verb, answer.seq, answer.payload_len), (true, Verb::Stage, 3, 0));
         assert_eq!(Frame::read_sealed(&mut io::empty(), &KEY, &NONCE).unwrap(), None, "a close between frames");
         assert!(Frame::read_sealed(&mut &wire[..10], &KEY, &NONCE).is_err(), "a close inside one");
+    }
+
+    #[test]
+    fn a_status_of_a_whole_pool_fits_one_frame_and_a_longer_text_never_leaves() {
+        let listing = "x".repeat(TEXT_MAX);
+        let status = Frame::answer(&Frame::request(Verb::Status, 1, 0, ""), Status::Ok, &listing);
+        let mut wire = Vec::new();
+        status.write_sealed(&mut wire, &KEY, &NONCE).unwrap();
+        assert_eq!(Frame::read_sealed(&mut wire.as_slice(), &KEY, &NONCE).unwrap(), Some(status));
+        let longer = Frame::answer(&Frame::request(Verb::Status, 1, 0, ""), Status::Ok, &format!("{listing}x"));
+        assert!(longer.write_sealed(&mut Vec::new(), &KEY, &NONCE).is_err());
+        // A header that claims more is refused before its text is read.
+        wire[12..16].copy_from_slice(&(TEXT_MAX as u32 + 1).to_le_bytes());
+        assert!(matches!(Frame::read_sealed(&mut wire.as_slice(), &KEY, &NONCE), Err(WireError::Malformed("text too long"))));
     }
 
     #[test]

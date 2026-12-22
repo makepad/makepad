@@ -1,7 +1,7 @@
 use super::*;
 use makepad_shader::shader_ir::IrStage;
 use makepad_shader::shader_ir_draw::{build_sass_entries_from_ir, merge_draw_ir};
-use pipeline::{DescriptorSetLayout, DrawBindPlan, ParamCopy, PipelineLayout, ShaderCache, ShaderModule};
+use pipeline::{DescriptorSetLayout, DrawBindPlan, DrawSampler, ParamCopy, PipelineLayout, ShaderCache, ShaderModule};
 use slab::{Kind, Slab};
 use std::collections::BTreeMap;
 
@@ -100,11 +100,15 @@ struct Region {
 pub enum DescriptorWrite {
     Buffer { binding: u32, buffer: Handle, offset: u64, range: u64 },
     Image { binding: u32, image: Handle, sampler: Handle },
+    SampledImage { binding: u32, image: Handle },
+    Sampler { binding: u32, sampler: Handle },
 }
 
 enum Descriptor {
     Buffer(Region, u64),
     Image(Target, SamplerCreateInfo),
+    SampledImage(Target),
+    Sampler(SamplerCreateInfo),
 }
 
 struct DescriptorSet {
@@ -321,7 +325,7 @@ impl<C: GpuContext> VkExec<C> {
         check_alignment(0, align)?;
         let budget = self.ctx.budget();
         if len > budget.cap.saturating_sub(budget.used) { return Err(GpuError::BudgetExceeded) }
-        let align = align.max(self.ctx.caps().buffer_alignment);
+        let align = align.max(self.ctx.caps().allocation_alignment());
         let gpu = self.ctx.alloc(len, align, place)?;
         let result = if gpu.len < len || gpu.va.checked_add(len).is_none() {
             Err(GpuError::OutOfBounds)
@@ -371,14 +375,7 @@ impl<C: GpuContext> VkExec<C> {
         let ImageCreateInfo { width, height, format, row_pitch, usage } = info;
         if width == 0 || height == 0 { return Err(GpuError::OutOfBounds) }
         let row = width.checked_mul(4).ok_or(GpuError::OutOfBounds)?;
-        let row_pitch = match row_pitch {
-            Some(pitch) => pitch,
-            None => {
-                let align = self.ctx.caps().buffer_alignment.max(256);
-                u64::from(row).checked_next_multiple_of(align)
-                    .and_then(|n| u32::try_from(n).ok()).ok_or(GpuError::OutOfBounds)?
-            }
-        };
+        let row_pitch = row_pitch.or_else(|| self.ctx.caps().image_pitch(width)).ok_or(GpuError::OutOfBounds)?;
         if row_pitch < row { return Err(GpuError::OutOfBounds) }
         check_alignment(row_pitch.into(), 4)?;
         let color = usage.contains(ImageUsage::COLOR_ATTACHMENT);
@@ -400,8 +397,8 @@ impl<C: GpuContext> VkExec<C> {
             return Err(GpuError::InvalidHandle)
         }
         let mem = self.memory.get(memory)?;
-        check_alignment(offset, self.ctx.caps().buffer_alignment)?;
-        if image { check_alignment(offset, 4)?; }
+        let caps = self.ctx.caps();
+        check_alignment(offset, if image { caps.allocation_alignment() } else { caps.buffer_alignment })?;
         check_range(offset, resource.size, mem.size)?;
         resource.binding = Some((memory, offset));
         Ok(())
@@ -531,7 +528,8 @@ impl<C: GpuContext> VkExec<C> {
     pub fn update_descriptor(&mut self, set: Handle, write: DescriptorWrite) -> Result<(), GpuError> {
         let layout = self.set_layouts.get(self.sets.get(set)?.layout)?;
         let binding = match write {
-            DescriptorWrite::Buffer { binding, .. } | DescriptorWrite::Image { binding, .. } => binding,
+            DescriptorWrite::Buffer { binding, .. } | DescriptorWrite::Image { binding, .. }
+            | DescriptorWrite::SampledImage { binding, .. } | DescriptorWrite::Sampler { binding, .. } => binding,
         };
         let index = layout.index(binding)?;
         self.descriptor(write, layout.bindings[index].ty, 0)?;
@@ -631,7 +629,10 @@ impl<C: GpuContext> VkExec<C> {
         let layout = self.layouts.get(pipe.layout)?;
         let cb = self.commands.get_mut(cmd)?.recording()?;
         let previous = cb.pipeline.and_then(|id| self.pipelines.get(id).ok());
-        if previous.is_none_or(|p| p.layout != pipe.layout) {
+        // Graphics and compute have independent bindings even when the
+        // guest uses one layout for both. The decoder restores each point.
+        if previous.is_none_or(|p| p.layout != pipe.layout
+            || std::mem::discriminant(&p.stages) != std::mem::discriminant(&pipe.stages)) {
             cb.sets.clear();
             cb.sets.resize_with(layout.sets.len(), || None);
             cb.push.clear();
@@ -652,6 +653,14 @@ impl<C: GpuContext> VkExec<C> {
             DescriptorWrite::Image { image, sampler, .. } => {
                 if ty != DescriptorType::CombinedImageSampler { return Err(GpuError::Unsupported) }
                 Ok(Descriptor::Image(self.target(image, ImageUsage::SAMPLED)?, self.sampler(sampler)?))
+            }
+            DescriptorWrite::SampledImage { image, .. } => {
+                if ty != DescriptorType::SampledImage { return Err(GpuError::Unsupported) }
+                Ok(Descriptor::SampledImage(self.target(image, ImageUsage::SAMPLED)?))
+            }
+            DescriptorWrite::Sampler { sampler, .. } => {
+                if ty != DescriptorType::Sampler { return Err(GpuError::Unsupported) }
+                Ok(Descriptor::Sampler(self.sampler(sampler)?))
             }
         }
     }
@@ -714,6 +723,8 @@ impl<C: GpuContext> VkExec<C> {
         let desc = self.descriptor(write, ty, bound.offsets[index])?;
         match write {
             DescriptorWrite::Buffer { buffer, .. } => params.bindings.push((bound.set, buffer)),
+            DescriptorWrite::SampledImage { image, .. } => params.bindings.push((bound.set, image)),
+            DescriptorWrite::Sampler { sampler, .. } => params.bindings.push((bound.set, sampler)),
             DescriptorWrite::Image { image, sampler, .. } => {
                 params.bindings.extend([(bound.set, image), (bound.set, sampler)]);
             }
@@ -777,8 +788,10 @@ impl<C: GpuContext> VkExec<C> {
     }
 
     pub fn set_viewport(&mut self, cmd: Handle, viewport: [f32; 6]) -> Result<(), GpuError> {
-        let [_, _, w, h, near, far] = viewport;
-        if !viewport.into_iter().all(f32::is_finite) || w <= 0. || h <= 0.
+        let [x, y, w, h, near, far] = viewport;
+        // Vulkan 1.1 uses a negative height to reverse the Y transform.
+        if !viewport.into_iter().all(f32::is_finite) || !(x + w).is_finite() || !(y + h).is_finite()
+            || w <= 0. || h == 0.
             || !(0.0..=1.0).contains(&near) || !(0.0..=1.0).contains(&far) {
             return Err(GpuError::OutOfBounds)
         }
@@ -882,8 +895,22 @@ impl<C: GpuContext> VkExec<C> {
         }
         let mut textures = Vec::with_capacity(plan.textures.len());
         for slot in &plan.textures {
-            let Descriptor::Image(target, sampler) = self.resolve_descriptor(cb, slot.set, slot.index, &mut params)?
-                else { return Err(GpuError::Unsupported) };
+            let image = self.resolve_descriptor(cb, slot.set, slot.index, &mut params)?;
+            let (target, sampler) = match (image, slot.sampler) {
+                (Descriptor::Image(target, sampler), DrawSampler::Combined) => (target, sampler),
+                (Descriptor::SampledImage(target), DrawSampler::Separate { set, index }) => {
+                    let Descriptor::Sampler(sampler) = self.resolve_descriptor(cb, set, index, &mut params)?
+                        else { return Err(GpuError::Unsupported) };
+                    (target, sampler)
+                }
+                // A dimensions-only shader has no sampler descriptor. The
+                // native ABI still reserves a complete texture header.
+                (Descriptor::SampledImage(target), DrawSampler::SizeOnly) => (target, SamplerCreateInfo {
+                    mag_filter: FilterMode::Nearest, min_filter: FilterMode::Nearest,
+                    wrap_u: WrapMode::ClampToEdge, wrap_v: WrapMode::ClampToEdge,
+                }),
+                _ => return Err(GpuError::Unsupported),
+            };
             if target.overlaps(color)? { return Err(GpuError::OutOfBounds) }
             if let Some(depth) = depth {
                 if target.overlaps(self.target(depth, ImageUsage::DEPTH_ATTACHMENT)?)? {

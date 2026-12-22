@@ -34,7 +34,7 @@ use core::fmt::Write;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use makepad_os_core::abi::{
     check_home_io, HOME_BLOCK_SIZE, BootInfo, CpuTopoEntry, FramebufferInfo, IrqInject, KernelPalTable, StoreKvSnap, PalFaultHandler, PciDeviceDesc, RtThreadConfig, VcpuRunState, VirtioInputEvent, BOOT_FLAG_HW_CSPRNG, BOOT_FLAG_KVM,
-    JIT_STACK_MAX, KERNEL_PAL_MAGIC, KERNEL_PAL_VERSION, PAL_MAP_DECOMMIT, PAL_MAP_FIXED, PAL_MAP_FIXED_NOREPLACE, PAL_PROT_EXEC, PAL_PROT_READ, PAL_PROT_WRITE,
+    JIT_STACK_MAX, KERNEL_PAL_MAGIC, KERNEL_PAL_VERSION, OTA_PATCH_REPLY_TEXT_MAX, PAL_MAP_DECOMMIT, PAL_MAP_FIXED, PAL_MAP_FIXED_NOREPLACE, PAL_PROT_EXEC, PAL_PROT_READ, PAL_PROT_WRITE,
     VA_JIT_HOST_BASE, VA_JIT_HOST_END, VA_WC_BASE, WALL_CLOCK_FALLBACK_SECS, WX_ALIAS_DELTA,
 };
 use makepad_os_core::abi::{
@@ -1647,6 +1647,25 @@ extern "C" fn ota_patch_ack(meta: *const OtaPatchMeta, status: u16, detail: u32)
     }
 }
 
+/// `ota_patch_ack` with `text` after the verdict (`KernelPalTable::ota_patch_reply`).
+extern "C" fn ota_patch_reply(meta: *const OtaPatchMeta, status: u16, text: *const u8, text_len: usize) -> i32 {
+    probe_stack();
+    if meta.is_null() || text_len > OTA_PATCH_REPLY_TEXT_MAX {
+        return -EINVAL;
+    }
+    let Ok(meta) = (unsafe { read_user(meta) }) else { return -EFAULT };
+    let text = match user_input(text, text_len) {
+        Ok(text) => alloc::sync::Arc::<[u8]>::from(text),
+        Err(e) => return e,
+    };
+    let peer = Endpoint::new(meta.peer_mac, meta.peer_ip, meta.peer_port);
+    if net_safe::send_patch_reply(&peer, OtaStatus::from_u16(status), meta.seq, text) {
+        0
+    } else {
+        -EIO
+    }
+}
+
 /// The next frame the safe-mode responder left for the image's network stack: its length,
 /// with the frame copied to `out` when it fits `cap` (a longer one stays queued), or 0 when
 /// none came within `timeout_ns` (0: no wait; negative: no limit). The responder keeps the
@@ -1732,6 +1751,11 @@ extern "C" fn pal_net_mac(out_mac: *mut u8) -> i32 {
         return -EFAULT;
     }
     unsafe { write_users(out_mac, &net::mac()) }.err().unwrap_or(0)
+}
+
+extern "C" fn pal_net_link_mbps() -> u32 {
+    probe_stack();
+    net::link_mbps()
 }
 
 static WALL_CLOCK: AtomicWallClock = AtomicWallClock::new_fallback();
@@ -2460,6 +2484,8 @@ static KERNEL_PAL: RacyCell<KernelPalTable> = RacyCell::new(KernelPalTable {
     store_stage_open,
     store_stage_write,
     store_stage_close,
+    net_link_mbps: pal_net_link_mbps,
+    ota_patch_reply,
 });
 
 /// The image file read from the store into anonymous memory of its own, which `release`

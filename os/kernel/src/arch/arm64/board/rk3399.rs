@@ -29,8 +29,10 @@ impl Arm64Board for Board {
         Ok(())
     }
 
-    fn release_mmap_pages(base: u64, len: u64) {
-        mmu::unmap_range_batched(base, len, |pa| mm_heap::free_frames(pa & !((mm_heap::PAGE as u64) - 1), 0));
+    fn release_mmap_pages(base: u64, len: u64) -> u64 {
+        let mut freed = 0;
+        mmu::unmap_range_batched(base, len, |pa| { mm_heap::free_frames(pa & !((mm_heap::PAGE as u64) - 1), 0); freed += 1; });
+        freed
     }
 
     fn release_mmap_tables(base: u64, len: u64) {

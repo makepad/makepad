@@ -69,7 +69,7 @@ fn check_put(key: &str, len: u64) -> Result<()> {
 pub fn check_pool_inputs(pool: &PoolArchive, jit: &[u8], std: &[u8], base: &[u8], commercial: Option<&[u8]>) -> Result<()> {
     use dho900_pkg::entries::{check_elf_aarch64, unpack_jit};
     use makepad_os_core::{
-        jit_manifest::{overlay_hasher, PackIdentity, PoolSealInputs, POOL_PROFILE},
+        jit_manifest::{overlay_hasher, PackIdentity, SourcePacks, PoolSealInputs, POOL_PROFILE},
         lz4_boot::{elf_merkle_sha256, is_mkplz4},
         ota::{pool, Sha256},
         store::GIT_EXTENT_FLAG_THIN_OVERLAY,
@@ -106,7 +106,7 @@ pub fn check_pool_inputs(pool: &PoolArchive, jit: &[u8], std: &[u8], base: &[u8]
     }
     let inputs = PoolSealInputs {
         app: app.id(), target: RIGOL_TARGET, profile: POOL_PROFILE, cpu_features: 0,
-        base: source(base)?, commercial: commercial.map(source).transpose()?,
+        packs: SourcePacks { base: source(base)?, commercial: commercial.map(source).transpose()?, apps: None },
         overlay_diff_sha256: overlay_hasher().finalize(), std_digest: &dho900_pkg::hex(&hash.finalize()),
         binary: elf_merkle_sha256(elf), cfgs: &[], codegen_id: [0; 16], front_id: [0; 16],
         codegen_opts_hash: 0, host_abi: [0; 32],
@@ -206,6 +206,13 @@ pub fn read_std_bundle(path: &Path) -> Result<Vec<u8>> {
         Bundle::parse(&bytes).map_err(|e| format!("{}: invalid std.bundle: {e:?}", path.display()))?;
         Ok(bytes)
     }
+}
+
+/// The web clients in `dir`, one folder an app (`<app>/<app>.meta.json` and the files it names).
+pub fn read_web_clients(dir: &Path) -> Result<Vec<u8>> {
+    let bytes = encode_std_bundle(&collect_tree(dir, &|path| !path.ends_with(".cache"))?)?;
+    dho900_pkg::entries::web_client_files(&bytes).map_err(|e| format!("{}: {e}", dir.display()))?;
+    Ok(bytes)
 }
 
 pub fn encode_std_bundle(files: &[(String, Vec<u8>)]) -> Result<Vec<u8>> {
@@ -579,6 +586,33 @@ pub fn export_pool(image: &Path, receipts: &[ReleaseQualification], release: Opt
     })
 }
 
+const STARTUP_DIR: &str = "/cache/startup/";
+
+/// The startup cohorts a reference boot recorded (`/cache/startup/<app>.order`:
+/// its boot order, then its interactive demand), by file name, for
+/// jit-prewarm to seal into Pack 0. Reads only.
+pub fn export_cohorts(image: &Path) -> Result<Vec<(String, Vec<u8>)>> {
+    // The device names each file by a hex digest of its app key: no other key leaves.
+    let cohort = |key: &str| key.strip_prefix(STARTUP_DIR).and_then(|name| name.strip_suffix(".order"))
+        .is_some_and(|stem| !stem.is_empty() && stem.bytes().all(|c| c.is_ascii_hexdigit()));
+    with_image(image, false, |store| {
+        let mut keys = Vec::new();
+        store.for_each_kv(STARTUP_DIR.as_bytes(), |rec| {
+            let key = std::str::from_utf8(rec.key()).unwrap_or_default();
+            if rec.flags & KV_FLAG_TOMBSTONE == 0 && cohort(key) { keys.push((key.to_string(), rec.byte_len as usize)); }
+        }).map_err(|e| format!("list {STARTUP_DIR}: {e:?}"))?;
+        keys.sort_unstable();
+        keys.into_iter().map(|(key, len)| {
+            let mut bytes = vec![0; len];
+            match store.get_kv(key.as_bytes(), &mut bytes) {
+                Ok(n) if n == len && bytes.starts_with(b"RLXCOHO") => Ok((key[STARTUP_DIR.len()..].to_string(), bytes)),
+                Ok(_) => Err(format!("{key}: not a startup cohort")),
+                Err(e) => Err(format!("{key}: {e:?}")),
+            }
+        }).collect()
+    })
+}
+
 fn export_cache(image: &Path, check: impl FnOnce(&mut Store<'_, FileDisk<'_>>) -> Result<()>) -> Result<Vec<u8>> {
     with_image(image, false, |store| {
         check(store)?;
@@ -656,6 +690,25 @@ mod tests {
             assert_eq!(header.flags & MKPLZ4_FLAG_BLOCK_SHA256 != 0, arm64);
             assert_eq!(&decoded[..len], elf);
         }
+    }
+
+    #[test]
+    fn a_reference_store_exports_only_its_device_startup_cohorts() {
+        let cohort = |n: u8| [&b"RLXCOHO2"[..], &[n]].concat();
+        let image = |kv: &[(&str, Vec<u8>)]| {
+            let kv: Vec<_> = kv.iter().map(|(k, v)| (k.to_string(), v.clone())).collect();
+            let path = std::env::temp_dir().join(format!("dho900-cohort-{}-{}", std::process::id(), kv.len()));
+            std::fs::write(&path, build_with_kv(64, &[], &[], &kv).unwrap().0).unwrap();
+            path
+        };
+        let path = image(&[("/cache/startup/fedcba9876543210.order", cohort(2)), ("/cache/startup/0123456789abcdef.order", cohort(1)),
+            ("/cache/startup/notes.order", cohort(3)), ("/cache/codedb/root", b"db".to_vec())]);
+        assert_eq!(export_cohorts(&path).unwrap(),
+            [("0123456789abcdef.order".to_string(), cohort(1)), ("fedcba9876543210.order".to_string(), cohort(2))]);
+        std::fs::remove_file(path).unwrap();
+        let path = image(&[("/cache/startup/0123456789abcdef.order", b"junk".to_vec())]);
+        assert!(export_cohorts(&path).unwrap_err().contains("not a startup cohort"));
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

@@ -40,6 +40,9 @@ pub const APPLE_STORE_UNPACKED_MAX: usize = 1 << 30;
 
 /// Apple Stage-2 Ping capability: booting a RAM store needs a cold GPU.
 pub const APPLE_COLD_RESCUE: u32 = 1 << 7;
+/// Stage-2 observed EL2 with translation on and HCR_EL2.E2H + TGE.
+/// Distinct from the separate Apple-HV tracer (bit 6).
+pub const APPLE_STAGE2_VHE: u32 = 1 << 8;
 /// Passive CDC announcement lets a host wait for Stage-2 without cancelling Stage-1 auto-boot.
 pub const APPLE_STAGE2_READY: &[u8] = b"MAKEPAD1 Stage-2 rescue ready\n";
 
