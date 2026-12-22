@@ -308,6 +308,33 @@
         });
     }
 
+    /// A list sized to its labels still takes the width of a wider control.
+    #[test]
+    fn a_fit_list_is_no_narrower_than_its_control() {
+        crate::on_test_cx(|| {
+            let mut cx = crate::checkout_test_cx();
+            let root = cx.with_vm(|vm| {
+                let value = crate::script_eval!(vm, {
+                    use mod.prelude.widgets.*
+                    use mod.widgets.*
+                    View{
+                        width: Fill
+                        height: Fill
+                        pick := DropDown{width: 300. popup_menu: PopupMenu{width: Fit}}
+                    }
+                });
+                WidgetRef::script_from_value(vm, value)
+            });
+            root.drop_down(&mut cx, ids!(pick)).set_labels(&mut cx, vec!["A".into(), "B".into()]);
+            let mut target = Target::new(&mut cx);
+            target.draw(&mut cx, &root);
+            let pick = root.widget(&mut cx, ids!(pick));
+            open(&mut cx, &root, &pick, &mut target);
+            let list = menu_rect(&mut cx, &pick);
+            assert!((list.size.x - 300.0).abs() < 0.5, "the list under a 300 wide control is {list:?}");
+        });
+    }
+
     /// Sixty rows in a dropdown near the bottom edge, with no cap of its
     /// own: the list stays inside the window, taller rows than the window
     /// holds scroll inside it, and the wheel and the keys both reach the last

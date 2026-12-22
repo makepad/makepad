@@ -485,6 +485,11 @@ pub struct PopupMenu {
     /// one menu instance serves every dropdown on the same template.
     #[rust]
     pub max_height: f64,
+    /// The narrowest a Fit menu may be, in points: the width of the control
+    /// it opens from, so a menu under a wide field is as wide as the field.
+    /// Set per open, alongside `max_height`, for the same reason.
+    #[rust]
+    pub min_width: f64,
     /// The scroll area the items stand in.
     #[live]
     scroll_bars: ScrollBars,
@@ -850,8 +855,8 @@ impl PopupMenu {
     }
 
     /// Seed a Fit menu's content width before its Fill rows are drawn, so
-    /// every row has the width of the widest label, padding and icon included.
-    /// Fixed-width menus keep their declared size.
+    /// every row has the width of the widest label, padding and icon included,
+    /// and the menu is at least `min_width` wide. Fixed-width menus keep their declared size.
     pub fn fit_width_to_items<'a>(
         &mut self,
         cx: &mut Cx2d,
@@ -880,6 +885,7 @@ impl PopupMenu {
             }
             widest = widest.max(width.ceil() + item.layout.padding.width() + item.walk.margin.width());
         }
+        let widest = widest.max(self.min_width - self.layout.padding.width());
         // The rows stand in the scroll area, whose used width counts from
         // its own (unpadded) left edge.
         let height = cx.turtle().used_height();
