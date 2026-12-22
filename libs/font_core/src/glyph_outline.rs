@@ -2,10 +2,11 @@ use {
     super::{
         geom::{Point, Rect, Size, Transform},
         image::{SubimageMut, R},
-        num::Zero,
     },
     ttf_parser,
 };
+
+mod grid_fit;
 
 #[derive(Clone, Debug)]
 pub struct GlyphOutline {
@@ -45,53 +46,46 @@ impl GlyphOutline {
     }
 
     pub fn rasterize(&self, dpxs_per_em: f32, output: &mut SubimageMut<R>) {
+        let transform = self.rasterize_transform(dpxs_per_em);
+        self.rasterize_with(output, |p| p.apply_transform(transform));
+    }
+
+    fn rasterize_with(&self, output: &mut SubimageMut<R>, map: impl Fn(Point<f32>) -> Point<f32>) {
         use ab_glyph_rasterizer::Rasterizer;
 
-        fn to_ab_glyph(p: Point<f32>) -> ab_glyph_rasterizer::Point {
+        let point = |p| {
+            let p = map(p);
             ab_glyph_rasterizer::point(p.x, p.y)
-        }
+        };
 
         let output_size = output.bounds().size;
         let mut rasterizer = Rasterizer::new(output_size.width, output_size.height);
-        let transform = self.rasterize_transform(dpxs_per_em);
-        let mut last = Point::ZERO;
+        let mut last = ab_glyph_rasterizer::point(0.0, 0.0);
         let mut last_move = None;
         for command in self.commands.iter().copied() {
             match command {
                 Command::MoveTo(p) => {
-                    last = p;
-                    last_move = Some(p);
+                    last = point(p);
+                    last_move = Some(last);
                 }
                 Command::LineTo(p) => {
-                    rasterizer.draw_line(
-                        to_ab_glyph(last.apply_transform(transform)),
-                        to_ab_glyph(p.apply_transform(transform)),
-                    );
+                    let p = point(p);
+                    rasterizer.draw_line(last, p);
                     last = p;
                 }
                 Command::QuadTo(p1, p) => {
-                    rasterizer.draw_quad(
-                        to_ab_glyph(last.apply_transform(transform)),
-                        to_ab_glyph(p1.apply_transform(transform)),
-                        to_ab_glyph(p.apply_transform(transform)),
-                    );
+                    let p = point(p);
+                    rasterizer.draw_quad(last, point(p1), p);
                     last = p;
                 }
                 Command::CurveTo(p1, p2, p) => {
-                    rasterizer.draw_cubic(
-                        to_ab_glyph(last.apply_transform(transform)),
-                        to_ab_glyph(p1.apply_transform(transform)),
-                        to_ab_glyph(p2.apply_transform(transform)),
-                        to_ab_glyph(p.apply_transform(transform)),
-                    );
+                    let p = point(p);
+                    rasterizer.draw_cubic(last, point(p1), point(p2), p);
                     last = p;
                 }
                 Command::Close => {
                     if let Some(last_move) = last_move.take() {
-                        rasterizer.draw_line(
-                            to_ab_glyph(last.apply_transform(transform)),
-                            to_ab_glyph(last_move.apply_transform(transform)),
-                        );
+                        rasterizer.draw_line(last, last_move);
                         last = last_move;
                     }
                 }

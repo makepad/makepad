@@ -1001,7 +1001,7 @@ impl Repository {
                 let commit = repo.read_commit(&head_oid)?;
                 let tree = repo.read_tree(&commit.tree)?;
                 let (git_dir, packs, alts) = (&repo.common_dir, &repo.packs, &repo.alternates);
-                worktree::flatten_tree(&tree, "", &mut |oid| read_tree_standalone(git_dir, oid, packs, alts))
+                merge::flatten_tree_with_mode(&tree, "", &mut |oid| read_tree_standalone(git_dir, oid, packs, alts))
             }
             Err(GitError::RefNotFound(_)) => Ok(HashMap::new()),
             Err(e) => Err(e),
@@ -1021,7 +1021,7 @@ impl Repository {
         if cancel() {
             return Err(GitError::Cancelled);
         }
-        match worktree::compute_status_cancellable(&head_files, &index, &self.workdir, options, cancel) {
+        match worktree::status_with_head(&head_files, &index, &self.workdir, options, cancel) {
             Ok(status) => Ok(status),
             // Some repos (e.g. partial clones) may miss HEAD objects locally.
             // Fall back to index/worktree comparison so modified/untracked files
@@ -1068,8 +1068,8 @@ impl Repository {
             skip_untracked: false,
         };
 
-        let head_oid = match self.head_blob_oid_for_path(&path) {
-            Ok(oid) => oid,
+        let head = match self.head_file_for_path(&path) {
+            Ok(file) => file,
             Err(GitError::ObjectNotFound(_)) => {
                 return worktree::compute_status_for_path_worktree_only_with_options(
                     &index,
@@ -1081,8 +1081,8 @@ impl Repository {
             Err(err) => return Err(err),
         };
 
-        match worktree::compute_status_for_path_with_options(
-            head_oid,
+        match worktree::status_for_path_with_head(
+            head.as_ref(),
             &index,
             &self.workdir,
             &path,
@@ -1119,11 +1119,12 @@ impl Repository {
         let mut trees: HashMap<String, Option<Tree>> = HashMap::new();
         let mut ignore = None;
         let options = worktree::StatusOptions::default();
+        let filemode = std::cell::OnceCell::new();
         let mut out = Vec::with_capacity(paths.len());
         for path in paths {
             let path = normalize_rel_path(path);
             let (dir, name) = path.rsplit_once('/').unwrap_or(("", path.as_str()));
-            let head_oid = match root {
+            let head = match root {
                 None => None,
                 Some(root) => {
                     if !trees.contains_key(dir) {
@@ -1137,20 +1138,16 @@ impl Repository {
                         }
                         trees.insert(dir.to_string(), tree);
                     }
-                    trees[dir].as_ref().and_then(|t| t.entries.iter().find(|e| e.name == name && !e.is_tree()).map(|e| e.oid))
+                    trees[dir].as_ref().and_then(|t| t.entries.iter().find(|e| e.name == name && !e.is_tree()).map(|e| (e.oid, e.mode)))
                 }
             };
             let status = if let Some(entry) = staged.get(path.as_str()) {
-                let staged = match head_oid {
-                    Some(oid) if oid == entry.oid => None,
-                    Some(_) => Some(worktree::FileStatus::Staged),
-                    None => Some(worktree::FileStatus::StagedNew),
-                };
-                let unstaged = worktree::worktree_vs_index_status_for_path(entry, &self.workdir, &path, options)?;
+                let staged = worktree::staged_status(entry, head.as_ref());
+                let unstaged = worktree::worktree_vs_index_status_for_path(entry, &self.workdir, &path, options, &filemode)?;
                 staged.or(unstaged)
             } else if unmerged.contains(path.as_str()) {
                 Some(worktree::FileStatus::Modified)
-            } else if head_oid.is_some() {
+            } else if head.is_some() {
                 Some(worktree::FileStatus::StagedDeleted)
             } else {
                 match fs::symlink_metadata(self.workdir.join(&path)) {
@@ -1164,7 +1161,7 @@ impl Repository {
                     _ => None,
                 }
             };
-            out.push(worktree::PathStatus { path, status, in_head: head_oid.is_some() });
+            out.push(worktree::PathStatus { path, status, in_head: head.is_some() });
         }
         Ok(out)
     }
@@ -1174,7 +1171,7 @@ impl Repository {
         crate::tree::entry_at(*tree, path, &mut |oid| self.read_tree(oid))
     }
 
-    fn head_blob_oid_for_path(&mut self, path: &str) -> Result<Option<ObjectId>, GitError> {
+    fn head_file_for_path(&mut self, path: &str) -> Result<Option<(ObjectId, u32)>, GitError> {
         let head_oid = match self.head_oid() {
             Ok(head_oid) => head_oid,
             Err(GitError::RefNotFound(_)) => return Ok(None),
@@ -1194,7 +1191,7 @@ impl Repository {
                 if entry.is_tree() {
                     return Ok(None);
                 }
-                return Ok(Some(entry.oid));
+                return Ok(Some((entry.oid, entry.mode)));
             }
             if !entry.is_tree() {
                 return Ok(None);

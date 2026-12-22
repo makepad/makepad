@@ -135,10 +135,28 @@ pub fn smudge(raw: &[u8], oid: ObjectId, c: &Conversion, config: &str) -> Result
     Ok(out)
 }
 
+/// Match one snapshot of a regular checkout file against a committed blob.
+/// Only mismatches with a possible built-in conversion need repository
+/// settings. An unreadable or external conversion cannot prove a match.
+pub fn worktree_matches_blob(root: &Path, path: &str, bytes: &[u8], oid: ObjectId) -> bool {
+    if crate::oid::hash_object("blob", bytes) == oid { return true; }
+    if !bytes.contains(&b'\r') && !bytes.windows(4).any(|w| w == b"$Id:") { return false; }
+    let Ok(Some(paths)) = crate::repo::repository_paths(root) else { return false };
+    let Ok(config) = conversion_config(&paths) else { return false };
+    let Ok(c) = conversion(&paths.common_dir, path, |dir| read_attributes(&root.join(dir).join(".gitattributes"))) else {
+        return false;
+    };
+    supported(&c).and_then(|_| converted_bytes_match(bytes, oid, &c, &config)).unwrap_or(false)
+}
+
 /// Whether worktree bytes are this blob, directly or after built-in cleaning.
 pub fn bytes_clean_to(bytes: &[u8], oid: ObjectId, c: &Conversion, config: &str) -> Result<bool, String> {
     supported(c)?;
     if crate::oid::hash_object("blob", bytes) == oid { return Ok(true); }
+    converted_bytes_match(bytes, oid, c, config)
+}
+
+fn converted_bytes_match(bytes: &[u8], oid: ObjectId, c: &Conversion, config: &str) -> Result<bool, String> {
     let normalize = match text_mode(c, config)? {
         Text::Set => true,
         Text::Auto => text_reader(&mut std::io::Cursor::new(bytes)).map_err(|e| e.to_string())?,

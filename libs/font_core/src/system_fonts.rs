@@ -215,7 +215,6 @@ mod imp {
     //! CoreText: installed families and the OS's own fallback fonts.
     use super::{standard_cut_label, SystemCut, SystemFont, SYSTEM_UI_FAMILY};
     use std::ffi::c_void;
-    use std::sync::OnceLock;
 
     type CFIndex = isize;
     type CFStringRef = *const c_void;
@@ -493,32 +492,31 @@ mod imp {
     }
 
     pub(super) fn list_families() -> Vec<String> {
-        static FAMILIES: OnceLock<Vec<String>> = OnceLock::new();
-        FAMILIES
-            .get_or_init(|| unsafe {
-                let Some(array) = OwnedCf::new(CTFontManagerCopyAvailableFontFamilyNames()) else {
-                    return Vec::new();
-                };
-                let count = CFArrayGetCount(array.0);
-                let mut out = Vec::with_capacity(count.max(0) as usize);
-                for i in 0..count {
-                    let item = CFArrayGetValueAtIndex(array.0, i);
-                    let Some(name) = cf_to_string(item) else { continue };
-                    let trimmed = name.trim();
-                    if trimmed.is_empty()
-                        || trimmed.starts_with('.')
-                        || trimmed.eq_ignore_ascii_case("Apple Color Emoji")
-                        || trimmed.eq_ignore_ascii_case("LastResort")
-                    {
-                        continue;
-                    }
-                    out.push(trimmed.to_string());
+        // A new run can see newly installed families. The picker caches its own list.
+        // SAFETY: the owned CoreText array keeps its borrowed family names alive.
+        unsafe {
+            let Some(array) = OwnedCf::new(CTFontManagerCopyAvailableFontFamilyNames()) else {
+                return Vec::new();
+            };
+            let count = CFArrayGetCount(array.0);
+            let mut out = Vec::with_capacity(count.max(0) as usize);
+            for i in 0..count {
+                let item = CFArrayGetValueAtIndex(array.0, i);
+                let Some(name) = cf_to_string(item) else { continue };
+                let trimmed = name.trim();
+                if trimmed.is_empty()
+                    || trimmed.starts_with('.')
+                    || trimmed.eq_ignore_ascii_case("Apple Color Emoji")
+                    || trimmed.eq_ignore_ascii_case("LastResort")
+                {
+                    continue;
                 }
-                out.sort_by(|a, b| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()).then_with(|| a.cmp(b)));
-                out.dedup();
-                out
-            })
-            .clone()
+                out.push(trimmed.to_string());
+            }
+            out.sort_by(|a, b| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()).then_with(|| a.cmp(b)));
+            out.dedup();
+            out
+        }
     }
 
     pub(super) fn family_cuts(name: &str) -> Vec<SystemCut> {

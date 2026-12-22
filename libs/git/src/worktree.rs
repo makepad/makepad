@@ -1,3 +1,4 @@
+use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -63,6 +64,28 @@ pub struct StatusOptions {
     pub skip_untracked: bool,
 }
 
+// Repository status has both pieces of a HEAD entry. The public helpers
+// also accept callers that have flattened HEAD to object IDs alone.
+pub(crate) trait HeadFile {
+    fn matches_index(&self, entry: &IndexEntry) -> bool;
+}
+
+impl HeadFile for ObjectId {
+    fn matches_index(&self, entry: &IndexEntry) -> bool { *self == entry.oid }
+}
+
+impl HeadFile for (ObjectId, u32) {
+    fn matches_index(&self, entry: &IndexEntry) -> bool { *self == (entry.oid, entry.mode) }
+}
+
+pub(crate) fn staged_status(entry: &IndexEntry, head: Option<&impl HeadFile>) -> Option<FileStatus> {
+    match head {
+        Some(file) if file.matches_index(entry) => None,
+        Some(_) => Some(FileStatus::Staged),
+        None => Some(FileStatus::StagedNew),
+    }
+}
+
 /// Compute full working tree status by comparing HEAD tree, index, and worktree.
 ///
 /// - `head_files`: flat map of path -> OID from the HEAD commit's tree (recursively flattened).
@@ -96,6 +119,16 @@ pub fn compute_status_cancellable(
     options: StatusOptions,
     cancel: &dyn Fn() -> bool,
 ) -> Result<Status, GitError> {
+    status_with_head(head_files, index, workdir, options, cancel)
+}
+
+pub(crate) fn status_with_head(
+    head_files: &HashMap<String, impl HeadFile>,
+    index: &Index,
+    workdir: &Path,
+    options: StatusOptions,
+    cancel: &dyn Fn() -> bool,
+) -> Result<Status, GitError> {
     let mut entries = Vec::new();
 
     // Build index map (only stage 0 entries)
@@ -108,21 +141,8 @@ pub fn compute_status_cancellable(
 
     // 1. Compare index vs HEAD (staged changes)
     for (path, idx_entry) in &index_map {
-        match head_files.get(*path) {
-            Some(head_oid) => {
-                if idx_entry.oid != *head_oid {
-                    entries.push(StatusEntry {
-                        path: path.to_string(),
-                        status: FileStatus::Staged,
-                    });
-                }
-            }
-            None => {
-                entries.push(StatusEntry {
-                    path: path.to_string(),
-                    status: FileStatus::StagedNew,
-                });
-            }
+        if let Some(status) = staged_status(idx_entry, head_files.get(*path)) {
+            entries.push(StatusEntry { path: path.to_string(), status });
         }
     }
 
@@ -137,11 +157,12 @@ pub fn compute_status_cancellable(
     }
 
     // 2. Compare worktree vs index (unstaged changes)
+    let filemode = OnceCell::new();
     for (path, idx_entry) in &index_map {
         if cancel() {
             return Err(GitError::Cancelled);
         }
-        if let Some(status) = worktree_vs_index_status_for_path(idx_entry, workdir, path, options)? {
+        if let Some(status) = worktree_vs_index_status_for_path(idx_entry, workdir, path, options, &filemode)? {
             entries.push(StatusEntry {
                 path: path.to_string(),
                 status,
@@ -211,11 +232,12 @@ pub fn compute_status_worktree_only_cancellable(
         .collect();
 
     // Compare worktree vs index (unstaged changes)
+    let filemode = OnceCell::new();
     for (path, idx_entry) in &index_map {
         if cancel() {
             return Err(GitError::Cancelled);
         }
-        if let Some(status) = worktree_vs_index_status_for_path(idx_entry, workdir, path, options)? {
+        if let Some(status) = worktree_vs_index_status_for_path(idx_entry, workdir, path, options, &filemode)? {
             entries.push(StatusEntry {
                 path: path.to_string(),
                 status,
@@ -251,6 +273,16 @@ pub fn compute_status_for_path_with_options(
     path: &str,
     options: StatusOptions,
 ) -> Result<Option<FileStatus>, GitError> {
+    status_for_path_with_head(head_oid.as_ref(), index, workdir, path, options)
+}
+
+pub(crate) fn status_for_path_with_head(
+    head: Option<&impl HeadFile>,
+    index: &Index,
+    workdir: &Path,
+    path: &str,
+    options: StatusOptions,
+) -> Result<Option<FileStatus>, GitError> {
     let path = normalize_status_path(path);
     if path.is_empty() {
         return Ok(None);
@@ -262,15 +294,11 @@ pub fn compute_status_for_path_with_options(
         .find(|entry| entry.stage() == 0 && entry.path == path);
 
     let mut status = if let Some(idx_entry) = idx_entry {
-        let staged = match head_oid {
-            Some(oid) if idx_entry.oid != oid => Some(FileStatus::Staged),
-            None => Some(FileStatus::StagedNew),
-            _ => None,
-        };
-        let unstaged = worktree_vs_index_status_for_path(idx_entry, workdir, &path, options)?;
+        let staged = staged_status(idx_entry, head);
+        let unstaged = worktree_vs_index_status_for_path(idx_entry, workdir, &path, options, &OnceCell::new())?;
         // Keep staged state when both staged + unstaged are present.
         staged.or(unstaged)
-    } else if head_oid.is_some() {
+    } else if head.is_some() {
         Some(FileStatus::StagedDeleted)
     } else {
         None
@@ -303,7 +331,7 @@ pub fn compute_status_for_path_worktree_only_with_options(
         .find(|entry| entry.stage() == 0 && entry.path == path);
     let mut status = None;
     if let Some(idx_entry) = idx_entry {
-        status = worktree_vs_index_status_for_path(idx_entry, workdir, &path, options)?;
+        status = worktree_vs_index_status_for_path(idx_entry, workdir, &path, options, &OnceCell::new())?;
     }
     if status.is_none() {
         status = compute_untracked_status_for_path(index, workdir, &path, options)?;
@@ -338,11 +366,20 @@ fn symlink_text(path: &Path) -> Result<Vec<u8>, GitError> {
     }
 }
 
+#[cfg(unix)]
+fn trust_filemode(workdir: &Path) -> bool {
+    let Some(paths) = crate::repo::repository_paths(workdir).ok().flatten() else { return true };
+    crate::text_clean::conversion_config(&paths).ok()
+        .and_then(|text| crate::config::get(&text, "core.filemode").ok().flatten())
+        .as_deref().and_then(crate::config::parse_bool).unwrap_or(true)
+}
+
 pub(crate) fn worktree_vs_index_status_for_path(
     idx_entry: &IndexEntry,
     workdir: &Path,
     path: &str,
     options: StatusOptions,
+    filemode: &OnceCell<bool>,
 ) -> Result<Option<FileStatus>, GitError> {
     let file_path = workdir.join(path);
     // lstat, as git does: a tracked symlink is compared as its link text
@@ -377,6 +414,15 @@ pub(crate) fn worktree_vs_index_status_for_path(
     if cfg!(unix) && file_type.is_symlink() != index_is_link {
         return Ok(Some(FileStatus::Modified));
     }
+    // Chmod leaves the size, mtime and blob unchanged. Git tracks only the
+    // owner's execute bit on regular files. Read config once per status pass.
+    #[cfg(unix)]
+    if file_type.is_file() && (metadata.mode() ^ idx_entry.mode) & 0o100 != 0
+        && *filemode.get_or_init(|| trust_filemode(workdir)) {
+        return Ok(Some(FileStatus::Modified));
+    }
+    #[cfg(not(unix))]
+    let _ = filemode;
 
     // as git: the size and mtime, to the nanosecond where the entry has it (an entry written
     // without it keeps 0). A racily clean entry is smudged to size 0 first (see
@@ -394,26 +440,12 @@ pub(crate) fn worktree_vs_index_status_for_path(
     } else {
         fs::read(&file_path)?
     };
-    let worktree_oid = hash_object("blob", &content);
-    if worktree_oid == idx_entry.oid || (!file_type.is_symlink() && converts_to_blob(workdir, path, &content, idx_entry.oid)) {
-        Ok(None)
+    let matches = if file_type.is_symlink() {
+        hash_object("blob", &content) == idx_entry.oid
     } else {
-        Ok(Some(FileStatus::Modified))
-    }
-}
-
-/// Whether a file that differs from its blob byte for byte is that blob once git's text conversion
-/// is undone, as `git status` reads it: a racily clean `eol=crlf` script has its content compared,
-/// and its checkout CRLFs refused a lane's retire as uncommitted. What can't be proved is Modified.
-fn converts_to_blob(workdir: &Path, path: &str, content: &[u8], oid: ObjectId) -> bool {
-    // (what the conversion undoes is all it can change)
-    if !content.contains(&b'\r') && !content.windows(4).any(|w| w == b"$Id:") {
-        return false;
-    }
-    let Ok(Some(paths)) = crate::repo::repository_paths(workdir) else { return false };
-    crate::text_clean::conversion_config(&paths)
-        .and_then(|config| crate::text_clean::cleans_to(workdir, &paths.common_dir, path, oid, &config))
-        .unwrap_or(false)
+        crate::text_clean::worktree_matches_blob(workdir, path, &content, idx_entry.oid)
+    };
+    Ok((!matches).then_some(FileStatus::Modified))
 }
 
 fn compute_untracked_status_for_path(
@@ -1032,6 +1064,71 @@ mod tests {
         assert_eq!(status.entries.len(), 1);
         assert_eq!(status.entries[0].path, "new_file.txt");
         assert_eq!(status.entries[0].status, FileStatus::Untracked);
+    }
+
+    fn assert_script_status(repo: &mut crate::Repository, expected: &[FileStatus]) {
+        let path = "tools/run";
+        for status in [repo.status().unwrap(), repo.status_for_file_tree().unwrap()] {
+            assert!(status.entries.iter().all(|e| e.path == path));
+            assert_eq!(status.entries.into_iter().map(|e| e.status).collect::<Vec<_>>(), expected);
+        }
+        let single = expected.first().cloned();
+        assert_eq!(repo.status_for_path_for_file_tree(path).unwrap(), single);
+        let batch = repo.status_of_paths(&[path.into()]).unwrap();
+        assert_eq!(batch, [PathStatus { path: path.into(), status: single, in_head: true }]);
+    }
+
+    #[test]
+    fn status_reports_unstaged_and_staged_executable_changes() {
+        let dir = crate::test_support::tempdir().unwrap();
+        let mut repo = crate::test_support::init_repo(dir.path());
+        crate::test_support::commit_files(&mut repo, "base", &[("tools/run", Some("same"))]);
+        let mut index = repo.read_index().unwrap();
+        assert_script_status(&mut repo, &[]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let path = dir.path().join("tools/run");
+            let before = fs::metadata(&path).unwrap().modified().unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o744)).unwrap();
+            assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), before);
+            assert_script_status(&mut repo, &[FileStatus::Modified]);
+            assert_eq!(compute_status_worktree_only(&index, dir.path()).unwrap().entries[0].status, FileStatus::Modified);
+        }
+        // Change just the fixture index's mode, leaving the blob untouched.
+        index.entries[0].mode = 0o100755;
+        repo.write_index(&index).unwrap();
+        assert_script_status(&mut repo, &[FileStatus::Staged]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(dir.path().join("tools/run"), fs::Permissions::from_mode(0o644)).unwrap();
+            assert_script_status(&mut repo, &[FileStatus::Staged, FileStatus::Modified]);
+            fs::write(repo.common_dir.join("config"), "[core]\nfilemode = false\n").unwrap();
+            assert_script_status(&mut repo, &[FileStatus::Staged]);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn status_honors_filemode_and_worktree_config() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::test_support::tempdir().unwrap();
+        let mut repo = crate::test_support::init_repo(dir.path());
+        crate::test_support::commit_files(&mut repo, "base", &[("tools/run", Some("same"))]);
+        let path = dir.path().join("tools/run");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o655)).unwrap();
+        assert_script_status(&mut repo, &[]);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        let config = repo.common_dir.join("config");
+        fs::write(&config, "[core]\nfilemode = false\n").unwrap();
+        fs::write(repo.git_dir.join("config.worktree"), "[core]\nfilemode = true\n").unwrap();
+        assert_script_status(&mut repo, &[]);
+        fs::write(&config, "[core]\nfilemode = false\n[extensions]\nworktreeConfig = true\n").unwrap();
+        assert_script_status(&mut repo, &[FileStatus::Modified]);
+        fs::write(repo.git_dir.join("config.worktree"), "[core]\nfilemode = false\n").unwrap();
+        fs::write(path, b"changed").unwrap();
+        assert_script_status(&mut repo, &[FileStatus::Modified]);
     }
 
     #[test]

@@ -148,6 +148,8 @@ pub enum OutlineSdf {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AtlasKind {
     Grayscale,
+    /// Bounds name the first of these adjacent, independently padded cells.
+    Coverage { phases: u8 },
     Color,
     Msdf,
     /// Valid glyph metrics whose pixels have not arrived from the HAL yet. The draw samples
@@ -194,19 +196,53 @@ pub fn is_msdf_complexity_acceptable(
 
 // ---- plans: what rasterising a glyph needs, known from the outline's bounds alone
 
-/// A glyph outline as a signed distance field: the atlas key and metrics of the result, and the
-/// outline to render it from.
+/// At this size the default distance field no longer needs minification.
+pub const MAX_COVERAGE_DPXS_PER_EM: f32 = 32.0;
+
+/// One atlas allocation, lookup and upload. The vertex shader selects a
+/// padded cell after layout and scrolling, on the final device pixel grid.
+pub const COVERAGE_PHASES: usize = 2;
+
+pub fn coverage_phase_rect(mut strip: Rect<usize>, phase: usize) -> Rect<usize> {
+    debug_assert!(phase < COVERAGE_PHASES && strip.size.width % COVERAGE_PHASES == 0);
+    strip.size.width /= COVERAGE_PHASES;
+    strip.origin.x += phase * strip.size.width;
+    strip
+}
+
+pub fn supports_native_coverage(dpxs_per_em: f32) -> bool {
+    dpxs_per_em > 0.0 && dpxs_per_em <= MAX_COVERAGE_DPXS_PER_EM
+}
+
+/// A single-plane outline. Coverage also needs the exact scale in its cache key:
+/// two sizes with the same rounded bounds do not have the same stem weights.
 pub struct SdfPlan {
     pub key: GlyphImageKey,
+    pub coverage: bool,
     pub padding: usize,
     pub origin_in_dpxs: Point<f32>,
     pub dpxs_per_em: f32,
+    zones: [f32; 3],
     outline: Rc<GlyphOutline>,
 }
 
 impl SdfPlan {
-    /// The distance field, `key.size` pixels (the coverage plus the padding all around).
+    /// The quad spans one cell even when the atlas holds multiple phases.
+    pub fn image_size(&self) -> Size<usize> {
+        if self.coverage { coverage_phase_rect(self.key.size.into(), 0).size } else { self.key.size }
+    }
+
+    /// The atlas pixels including transparent padding.
     pub fn render(&self, sdfer: &mut Sdfer) -> Image<R> {
+        if self.coverage {
+            let mut image = Image::new(self.key.size);
+            let fit = self.outline.grid_fit(self.dpxs_per_em, &self.zones);
+            for i in 0..COVERAGE_PHASES {
+                let inner = coverage_phase_rect(self.key.size.into(), i).unpad(self.padding);
+                fit.rasterize(i, self.origin_in_dpxs.y, &mut image.subimage_mut(inner));
+            }
+            return image;
+        }
         render_sdf(sdfer, &self.outline, self.dpxs_per_em, self.key.size)
     }
 
@@ -232,27 +268,59 @@ pub fn render_sdf(sdfer: &mut Sdfer, outline: &GlyphOutline, dpxs_per_em: f32, s
 pub fn plan_outline_sdf(
     font: &Font,
     glyph_id: GlyphId,
-    mut dpxs_per_em: f32,
+    dpxs_per_em: f32,
     settings: &Settings,
 ) -> Option<SdfPlan> {
+    plan_outline_raster(font, glyph_id, dpxs_per_em, settings, false)
+}
+
+/// Raster text drawn at its native size can keep small glyphs as analytical coverage.
+/// Clients that require distance fields (including scaled text) use `plan_outline_sdf`.
+pub fn plan_outline_raster(
+    font: &Font,
+    glyph_id: GlyphId,
+    mut dpxs_per_em: f32,
+    settings: &Settings,
+    prefer_coverage: bool,
+) -> Option<SdfPlan> {
     debug_assert_eq!(settings.sdfer.padding, settings.msdfer.padding);
-    dpxs_per_em = dpxs_per_em.max(settings.msdf_resolution.min_dpxs_per_em);
+    let coverage = prefer_coverage && supports_native_coverage(dpxs_per_em);
+    if !coverage {
+        dpxs_per_em = dpxs_per_em.max(settings.msdf_resolution.min_dpxs_per_em);
+    }
     let mut outline = None;
     let bounds_in_ems = font.glyph_outline_bounds_in_ems(glyph_id, &mut outline)?;
     let outline = outline.unwrap_or_else(|| font.glyph_outline_rc(glyph_id).unwrap());
-    let padding = settings.sdfer.padding;
-    dpxs_per_em = dpxs_per_em.min(max_outline_dpxs_per_em(bounds_in_ems.size, padding, settings.atlas_size));
-    let image_size = glyph_outline_image_size(bounds_in_ems.size, dpxs_per_em);
+    let padding = if coverage { 1 } else { settings.sdfer.padding };
+    let mut room = settings.atlas_size;
+    if coverage {
+        room.width /= COVERAGE_PHASES;
+    }
+    dpxs_per_em = dpxs_per_em.min(max_outline_dpxs_per_em(bounds_in_ems.size, padding, room));
+    let mut origin_in_dpxs = bounds_in_ems.origin * dpxs_per_em;
+    let size = if coverage {
+        // Integrate in baseline coordinates, including the fractional row
+        // under a curved bottom or a descender. Allow for the rightmost phase.
+        origin_in_dpxs.y = origin_in_dpxs.y.floor();
+        let last = (COVERAGE_PHASES - 1) as f32 / COVERAGE_PHASES as f32;
+        let w = (bounds_in_ems.size.width * dpxs_per_em + last).ceil() as usize;
+        let h = ((bounds_in_ems.max().y * dpxs_per_em).ceil() - origin_in_dpxs.y) as usize;
+        Size::new((w + 2 * padding) * COVERAGE_PHASES, h + 2 * padding)
+    } else {
+        glyph_outline_image_size(bounds_in_ems.size, dpxs_per_em) + Size::from(padding) * 2
+    };
     Some(SdfPlan {
+        coverage,
         key: GlyphImageKey {
             font_id: font.id(),
             glyph_id,
-            size: image_size + Size::from(padding) * 2,
+            size,
             kind: GlyphImageKind::OutlineSdf,
         },
         padding,
-        origin_in_dpxs: bounds_in_ems.origin * dpxs_per_em,
+        origin_in_dpxs,
         dpxs_per_em,
+        zones: [0.0, font.x_height_in_ems() * dpxs_per_em, font.cap_height_in_ems() * dpxs_per_em],
         outline,
     })
 }
@@ -443,6 +511,7 @@ impl AtlasPlane {
         }
     }
 
+    #[inline]
     pub fn set(self, pixel: Bgra, value: u8) -> Bgra {
         match self {
             Self::R => Bgra::new(pixel.b(), pixel.g(), value, pixel.a()),
@@ -510,28 +579,13 @@ impl MultiPlaneAllocator {
     }
 
     pub fn allocate_sdf_slot(&mut self, size: Size<usize>) -> Option<AtlasSlot> {
-        let mut best_plane = None;
-        let mut best_rank = (usize::MAX, usize::MAX, usize::MAX, usize::MAX, usize::MAX);
-        for offset in 0..4 {
-            let plane = (self.round_robin_cursor + offset) & 3;
-            let Some(score) = self.planes[plane].peek_best_fit(size) else {
-                continue;
-            };
-            // Keep single-channel occupancy balanced while still using best-fit packing.
-            let rank = (
-                self.plane_used_area[plane],
-                offset,
-                score.short,
-                score.long,
-                score.area,
-            );
-            if rank < best_rank {
-                best_rank = rank;
-                best_plane = Some(plane);
-            }
-        }
-        let plane = best_plane?;
-        let rect = self.planes[plane].allocate(size)?;
+        // Try the least occupied plane first. Stable ordering breaks ties
+        // in round-robin order. Search for a fit only until one succeeds.
+        let mut order = [0, 1, 2, 3].map(|i| (self.round_robin_cursor + i) & 3);
+        order.sort_by_key(|&plane| self.plane_used_area[plane]);
+        let (plane, rect) = order.into_iter().find_map(|plane| {
+            self.planes[plane].allocate(size).map(|rect| (plane, rect))
+        })?;
         let area = size.width.saturating_mul(size.height);
         self.plane_used_area[plane] = self.plane_used_area[plane].saturating_add(area);
         self.round_robin_cursor = (plane + 1) & 3;
@@ -580,14 +634,6 @@ impl MultiPlaneAllocator {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-struct PlacementScore {
-    origin: Point<usize>,
-    short: usize,
-    long: usize,
-    area: usize,
-}
-
 #[derive(Clone, Debug)]
 pub struct RectPacker {
     size: Size<usize>,
@@ -606,40 +652,14 @@ impl RectPacker {
         &self.free_rects
     }
 
-    fn peek_best_fit(&self, size: Size<usize>) -> Option<PlacementScore> {
-        let mut best: Option<PlacementScore> = None;
-        let mut best_rank = (usize::MAX, usize::MAX, usize::MAX);
-        for free in self.free_rects.iter().copied() {
-            if size.width > free.size.width || size.height > free.size.height {
-                continue;
-            }
-            let leftover_w = free.size.width - size.width;
-            let leftover_h = free.size.height - size.height;
-            let short = leftover_w.min(leftover_h);
-            let long = leftover_w.max(leftover_h);
-            let area = free.size.width * free.size.height - size.width * size.height;
-            let rank = (short, long, area);
-            if rank < best_rank {
-                best_rank = rank;
-                best = Some(PlacementScore {
-                    origin: free.origin,
-                    short,
-                    long,
-                    area,
-                });
-            }
-        }
-        best
-    }
-
     fn allocate(&mut self, size: Size<usize>) -> Option<Rect<usize>> {
-        let score = self.peek_best_fit(size)?;
-        let rect = Rect::new(score.origin, size);
-        if self.reserve(rect) {
-            Some(rect)
-        } else {
-            None
+        if size.width == 0 || size.height == 0 {
+            return None;
         }
+        let origin = choose_best_fit_origin(&self.free_rects, size)?;
+        let rect = Rect::new(origin, size);
+        self.subtract(rect);
+        Some(rect)
     }
 
     fn reserve(&mut self, used: Rect<usize>) -> bool {
@@ -657,22 +677,35 @@ impl RectPacker {
         {
             return false;
         }
+        self.subtract(used);
+        true
+    }
+
+    /// Remove a rectangle already known to fit.
+    fn subtract(&mut self, used: Rect<usize>) {
         // No free rect is inside another, so none of the ones `used` misses can be inside a piece
         // cut from one it hits: only the pieces need pruning, which keeps a big atlas's rebuild fast.
-        let mut kept = Vec::with_capacity(self.free_rects.len().saturating_mul(2));
         let mut pieces = Vec::new();
-        for free in self.free_rects.drain(..) {
+        self.free_rects.retain(|&free| {
             if rects_intersect(free, used) {
                 split_free_rect(free, used, &mut pieces);
+                false
             } else {
-                kept.push(free);
+                true
+            }
+        });
+        prune_contained_rects(&mut pieces);
+        // A piece spans its parent's full width or height up to the cut.
+        // A free rectangle containing it must touch that cut, since going
+        // any further would have intersected `used`.
+        let max = used.max();
+        for &free in &self.free_rects {
+            if free.origin.x == max.x || free.origin.y == max.y
+                || free.max().x == used.origin.x || free.max().y == used.origin.y {
+                pieces.retain(|piece| !free.contains_rect(*piece));
             }
         }
-        prune_contained_rects(&mut pieces);
-        pieces.retain(|piece| !kept.iter().any(|free| free.contains_rect(*piece)));
-        kept.append(&mut pieces);
-        self.free_rects = kept;
-        true
+        self.free_rects.append(&mut pieces);
     }
 }
 
@@ -685,6 +718,9 @@ fn choose_best_fit_origin(rects: &[Rect<usize>], size: Size<usize>) -> Option<Po
         }
         let leftover_w = rect.size.width - size.width;
         let leftover_h = rect.size.height - size.height;
+        if leftover_w == 0 && leftover_h == 0 {
+            return Some(rect.origin);
+        }
         let short = leftover_w.min(leftover_h);
         let long = leftover_w.max(leftover_h);
         let area = rect.size.width * rect.size.height - size.width * size.height;
@@ -798,7 +834,206 @@ fn push_non_empty_rect(out: &mut Vec<Rect<usize>>, rect: Rect<usize>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_text_atlas_size_value, plan_outline_msdf, plan_outline_sdf, Settings, Size};
+    use super::{
+        coverage_phase_rect, parse_text_atlas_size_value, plan_outline_msdf, plan_outline_raster,
+        plan_outline_sdf, Point, Settings, Size, COVERAGE_PHASES,
+    };
+
+    fn test_font(file: &str) -> super::Font {
+        use crate::{font::{Font, FontId}, font_face::FontFace, HostBuf};
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../widgets/resources").join(file);
+        let data = HostBuf::from_file_mmap_or_read(path).unwrap();
+        Font::new(FontId::from(1), FontFace::from_data_and_index(data, 0).unwrap(), 0.0, 0.0)
+    }
+
+    #[test]
+    fn single_plane_strips_balance_load_and_skip_fragmented_planes() {
+        use super::{AtlasPlane, MultiPlaneAllocator, Rect};
+        let size = Size::new(16, 16);
+        let mut atlas = MultiPlaneAllocator::new(size);
+        // The least occupied plane has room on both sides, but neither
+        // gap can take a full strip. The other three tie on occupied area.
+        let middle = Rect::new(Point::new(7, 0), Size::new(2, 16));
+        let top = Rect::new(Point::new(0, 0), Size::new(16, 4));
+        assert!(atlas.rebuild(size, [
+            (middle, Some(AtlasPlane::R)), (top, Some(AtlasPlane::G)),
+            (top, Some(AtlasPlane::B)), (top, Some(AtlasPlane::A)),
+        ]));
+        for plane in [AtlasPlane::G, AtlasPlane::B, AtlasPlane::A] {
+            let slot = atlas.allocate_sdf_slot(Size::new(12, 8)).unwrap();
+            assert_eq!(slot.plane, plane);
+            assert_eq!(slot.rect.origin, Point::new(0, 4));
+        }
+        assert_eq!(atlas.allocate_sdf_slot(Size::new(6, 8)).unwrap().plane, AtlasPlane::R);
+    }
+
+    #[test]
+    fn atlas_cuts_keep_exactly_the_maximal_free_rectangles() {
+        use super::{rects_intersect, Rect, RectPacker};
+        let size = Size::new(7, 6);
+        let mut packer = RectPacker::new(size);
+        let mut taken = Vec::new();
+        assert!(packer.allocate(Size::new(0, 1)).is_none());
+        for (x, y, w, h) in [(2, 1, 2, 2), (0, 3, 5, 1), (6, 0, 1, 4), (0, 0, 2, 3)] {
+            let used = Rect::new(Point::new(x, y), Size::new(w, h));
+            assert!(packer.reserve(used));
+            assert!(!packer.reserve(used));
+            taken.push(used);
+            let free = packer.free_rects();
+            for (i, a) in free.iter().enumerate() {
+                assert!(free.iter().enumerate().all(|(j, b)| i == j || !b.contains_rect(*a)));
+            }
+            // Exhaustively check the remaining space against the occupied cells.
+            for x in 0..size.width {
+                for y in 0..size.height {
+                    for w in 1..=size.width - x {
+                        for h in 1..=size.height - y {
+                            let r = Rect::new(Point::new(x, y), Size::new(w, h));
+                            assert_eq!(free.iter().any(|f| f.contains_rect(r)),
+                                !taken.iter().any(|u| rects_intersect(*u, r)), "{r:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn small_outlines_keep_native_coverage_with_a_clear_border() {
+        use super::{glyph_outline_image_size, Image, Sdfer};
+        let font = test_font("IBMPlexSans-Text.ttf");
+        let settings = Settings::default();
+        let mut sdfer = Sdfer::new(settings.sdfer);
+        for ch in ['e', 'm', '8', 'H'] {
+            let glyph = font.face().with_ttf_parser_face(|face| face.glyph_index(ch)).unwrap().0;
+            let outline = font.glyph_outline_rc(glyph).unwrap();
+            for px in [9.0, 10.5, 12.0, 20.0] {
+                let raw = glyph_outline_image_size(outline.size_in_ems(), px);
+                let mut unhinted = Image::new(raw);
+                outline.rasterize(px, &mut unhinted.subimage_mut(raw.into()));
+                assert!(unhinted.as_pixels().chunks(raw.width).all(|row| row.iter().any(|p| p.r() > 0)));
+            }
+            for px in [9.0, 10.5, 12.0, 20.0, 20.01, 24.0, 32.0] {
+                let plan = plan_outline_raster(&font, glyph, px, &settings, true).unwrap();
+                assert!(plan.coverage);
+                assert_eq!((plan.dpxs_per_em, plan.padding), (px, 1));
+                let bounds = outline.bounds_in_ems();
+                let bottom = (bounds.origin.y * px).floor();
+                assert_eq!(plan.origin_in_dpxs, Point::new(bounds.origin.x * px, bottom));
+                let size = Size::new(
+                    (bounds.size.width * px + 0.5).ceil() as usize,
+                    ((bounds.max().y * px).ceil() - bottom) as usize,
+                );
+                let cell = size + Size::from(2);
+                assert_eq!(plan.image_size(), cell);
+                assert_eq!(plan.key.size, Size::new(2 * cell.width, cell.height));
+                let image = plan.render(&mut sdfer);
+                let fit = outline.grid_fit(px, &[0.0, font.x_height_in_ems() * px, font.cap_height_in_ems() * px]);
+                for i in 0..2 {
+                    let mut expected = Image::new(size);
+                    fit.rasterize(i, bottom, &mut expected.subimage_mut(size.into()));
+                    for y in 0..cell.height {
+                        for x in 0..cell.width {
+                            let border = x == 0 || y == 0 || x > size.width || y > size.height;
+                            let alpha = if border { 0 } else { expected[Point::new(x - 1, y - 1)].r() };
+                            assert_eq!(image[Point::new(i * cell.width + x, y)].r(), alpha);
+                        }
+                    }
+                    // A fractional extremum can round onto the next grid line.
+                    // Every row between the two extremities must contain ink.
+                    let ink = |row: &[super::R]| row.iter().any(|p| p.r() > 0);
+                    let rows = expected.as_pixels().chunks_exact(size.width);
+                    let first = rows.clone().position(ink).unwrap();
+                    let last = rows.clone().rposition(ink).unwrap();
+                    assert!(first <= 1 && last + 2 >= size.height);
+                    assert!(rows.take(last + 1).skip(first).all(ink));
+                }
+            }
+            for (px, native) in [(32.01, true), (12.0, false)] {
+                let plan = plan_outline_raster(&font, glyph, px, &settings, native).unwrap();
+                assert!(!plan.coverage);
+                assert_eq!((plan.dpxs_per_em, plan.padding), (px.max(32.0), settings.sdfer.padding));
+                assert_eq!(plan.render(&mut sdfer).size(), plan.key.size);
+            }
+        }
+    }
+
+    #[test]
+    fn native_caps_keep_a_solid_bar_and_even_stems_at_both_x_phases() {
+        let settings = Settings::default();
+        let mut sdfer = super::Sdfer::new(settings.sdfer);
+        for file in ["IBMPlexSans-Text.ttf", "IBMPlexSans-SemiBold.ttf", "LiberationMono-Regular.ttf",
+            "NotoSans-Regular.ttf", "jetbrains_mono_variable.ttf"] {
+            let font = test_font(file);
+            for pt in 9..=24 {
+                let px = pt as f32 * 96.0 / 72.0;
+                let cap = (font.cap_height_in_ems() * px).round() as usize;
+                let mut widths = Vec::new();
+                for ch in ['T', 'H'] {
+                    let glyph = font.face().with_ttf_parser_face(|face| face.glyph_index(ch)).unwrap().0;
+                    let plan = plan_outline_raster(&font, glyph, px, &settings, true).unwrap();
+                    assert!(plan.coverage);
+                    let image = plan.render(&mut sdfer);
+                    let baseline = (image.size().height as f32 + plan.origin_in_dpxs.y) as usize - plan.padding;
+                    let top = baseline - cap;
+                    for i in 0..COVERAGE_PHASES {
+                        let cell = coverage_phase_rect(image.size().into(), i);
+                        let alpha = |x, y| image[Point::new(cell.origin.x + x, y)].r() as f32 / 255.0;
+                        let w = cell.size.width;
+                        let peak = |y| (0..w).map(|x| alpha(x, y)).fold(0.0f32, f32::max);
+                        assert!(peak(top - 1) < 0.2 && peak(baseline) < 0.2, "{file} {pt} {ch} {i}");
+                        assert!(peak(top) > 0.8 && peak(baseline - 1) > 0.8, "{file} {pt} {ch} {i}");
+                        if ch == 'T' {
+                            // Away from the junction with the vertical stem.
+                            let bar = alpha(1 + w / 4, top);
+                            assert!(bar >= 0.85, "{file} {pt} {i} bar {bar}");
+                        }
+                        let (end, y) = if ch == 'T' { (w, top + cap / 2) } else { (w / 2, top + cap / 4) };
+                        let stem = (0..end).map(|x| alpha(x, y));
+                        assert!(stem.clone().fold(0.0f32, f32::max) >= 0.85, "{file} {pt} {ch} {i}");
+                        widths.push(stem.sum::<f32>());
+                    }
+                }
+                assert!(widths.iter().all(|w| (w - widths[0]).abs() < 0.2), "{file} {pt} {widths:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_nearby_dot_or_terminal_does_not_distort_a_thin_stroke() {
+        let settings = Settings::default();
+        let mut sdfer = super::Sdfer::new(settings.sdfer);
+        for (file, ch, pt) in [
+            ("NotoSans-Regular.ttf", 'i', 9.0),
+            ("IBMPlexSans-SemiBold.ttf", 'i', 10.0),
+            ("jetbrains_mono_variable.ttf", 'e', 10.0),
+            ("jetbrains_mono_variable.ttf", 'e', 11.0),
+        ] {
+            let font = test_font(file);
+            let glyph = font.face().with_ttf_parser_face(|face| face.glyph_index(ch)).unwrap().0;
+            let px = pt * 96.0 / 72.0;
+            let plan = plan_outline_raster(&font, glyph, px, &settings, true).unwrap();
+            let image = plan.render(&mut sdfer);
+            let baseline = (image.size().height as f32 + plan.origin_in_dpxs.y) as usize - plan.padding;
+            let height = (font.x_height_in_ems() * px).round() as usize;
+            let mut widths = [0.0; COVERAGE_PHASES];
+            for (i, width) in widths.iter_mut().enumerate() {
+                let cell = coverage_phase_rect(image.size().into(), i);
+                let alpha = |x, y| image[Point::new(cell.origin.x + x, y)].r() as f32 / 255.0;
+                let w = cell.size.width;
+                if ch == 'i' {
+                    *width = (0..w).map(|x| alpha(x, baseline - height / 2)).sum();
+                    assert!(*width >= 0.95);
+                } else {
+                    let middle = height / 2;
+                    assert!((middle - 1..=middle + 1).any(|y| alpha(w / 2, baseline - y) >= 0.85));
+                }
+            }
+            if ch == 'i' {
+                assert!((widths[0] - widths[1]).abs() < 0.1, "{file} {pt} {widths:?}");
+            }
+        }
+    }
 
     /// A glyph asked for at a huge size (a label zoomed far in, 3D text seen up close) plans and
     /// renders at the size its atlas can hold, and draws scaled: the 16,000 px request that once

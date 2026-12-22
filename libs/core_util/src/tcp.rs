@@ -132,10 +132,42 @@ pub fn connect_race(
     }
 }
 
+/// Caps what the kernel holds to send on `tcp` (`SO_SNDBUF`), so a writer that falls behind
+/// finds out at once instead of behind a deep queue. Returns the size granted (Linux counts its
+/// bookkeeping in, doubling the request).
+pub fn limit_send_buffer(tcp: &TcpStream, bytes: usize) -> io::Result<usize> {
+    extern "C" {
+        fn getsockopt(fd: i32, level: i32, name: i32, value: *mut core::ffi::c_void, len: *mut u32) -> i32;
+        fn setsockopt(fd: i32, level: i32, name: i32, value: *const core::ffi::c_void, len: u32) -> i32;
+    }
+    #[cfg(target_vendor = "apple")]
+    let (level, option) = (0xffff, 0x1001);
+    #[cfg(not(target_vendor = "apple"))]
+    let (level, option) = (1, 7);
+    let mut size = i32::try_from(bytes).unwrap_or(i32::MAX);
+    let mut len = 4u32;
+    // SAFETY: tcp owns the live fd; the option takes one int from the local, and reads one
+    // back into it with len its writable size.
+    if unsafe { setsockopt(tcp.as_raw_fd(), level, option, (&size as *const i32).cast(), len) } != 0
+        || unsafe { getsockopt(tcp.as_raw_fd(), level, option, (&mut size as *mut i32).cast(), &mut len) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(size.max(0) as usize)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::net::{Shutdown, TcpListener};
+
+    #[test]
+    fn a_send_buffer_limit_is_granted_on_a_live_stream() -> io::Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let stream = TcpStream::connect(listener.local_addr()?)?;
+        let granted = limit_send_buffer(&stream, 64 << 10)?;
+        assert!((64 << 10..=128 << 10).contains(&granted), "granted {granted}");
+        Ok(())
+    }
 
     #[test]
     fn tcp_race_interrupts_and_advances_past_a_refused_candidate() -> io::Result<()> {
