@@ -571,7 +571,8 @@ pub fn build_clip_l_graph(
         .ctx
         .new_named_tensor(
             "clip_l.attention_mask",
-            TensorType::F32,
+            // flash_attn_ext takes its mask as F16 only.
+            TensorType::F16,
             4,
             &[n_tokens as i64, n_tokens as i64, 1, 1],
             BufferUsage::Activations,
@@ -579,7 +580,7 @@ pub fn build_clip_l_graph(
         .map_err(DiffusionError::model)?;
     weights
         .ctx
-        .write_tensor_data(attention_mask, &causal_mask_f32_bytes(n_tokens))
+        .write_tensor_data(attention_mask, &causal_mask_f16_bytes(n_tokens))
         .map_err(DiffusionError::model)?;
 
     let token_embeddings = weights
@@ -1642,11 +1643,14 @@ fn require_tensor<'a>(ctx: &'a Context, id: TensorId) -> Result<&'a Tensor> {
         .ok_or_else(|| DiffusionError::model(format!("invalid clip_l tensor id {}", id)))
 }
 
-fn causal_mask_f32_bytes(n_tokens: usize) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(n_tokens * n_tokens * std::mem::size_of::<f32>());
+fn causal_mask_f16_bytes(n_tokens: usize) -> Vec<u8> {
+    // F16 bit patterns: 0.0 lets a query see a key, -inf hides a later one.
+    const ZERO: u16 = 0x0000;
+    const NEG_INFINITY: u16 = 0xFC00;
+    let mut bytes = Vec::with_capacity(n_tokens * n_tokens * std::mem::size_of::<u16>());
     for query in 0..n_tokens {
         for key in 0..n_tokens {
-            let value = if key > query { f32::NEG_INFINITY } else { 0.0 };
+            let value = if key > query { NEG_INFINITY } else { ZERO };
             bytes.extend_from_slice(&value.to_le_bytes());
         }
     }
