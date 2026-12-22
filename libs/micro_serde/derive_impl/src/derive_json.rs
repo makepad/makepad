@@ -22,6 +22,54 @@ fn get_json_field_name(field: &StructField) -> String {
     }
 }
 
+fn is_option(field: &StructField) -> bool {
+    field.ty.clone().into_iter().next().unwrap().to_string() == "Option"
+}
+
+/// The value built from the field slots (`_name`): a missing `Option` field is
+/// `None`, a missing other field an error naming the first one. All required
+/// slots are matched at once, so a missing one leaves by a single exit that
+/// drops every slot alike, rather than by an exit per field.
+fn emit_construct(tb: &mut TokenBuilder, variant: Option<&str>, fields: &[StructField]) {
+    let required: Vec<&StructField> = fields.iter().filter(|field| !is_option(field)).collect();
+    if !required.is_empty() {
+        tb.add("match (");
+        for field in &required {
+            tb.ident(&format!("_{}", field.name)).add(",");
+        }
+        tb.add(") { (");
+        for field in &required {
+            tb.add("Some (").ident(&format!("_{}", field.name)).add(") ,");
+        }
+        tb.add(") =>");
+    }
+    match variant {
+        Some(variant) => tb.add("Self ::").ident(variant),
+        None => tb.add("Self"),
+    };
+    tb.add("{");
+    for field in fields {
+        tb.ident(&field.name).add(":").ident(&format!("_{}", field.name));
+        if is_option(field) {
+            tb.add(". flatten ( )");
+        }
+        tb.add(",");
+    }
+    tb.add("}");
+    if let Some((last, rest)) = required.split_last() {
+        tb.add(", (");
+        for field in &required {
+            tb.ident(&format!("_{}", field.name)).add(",");
+        }
+        tb.add(") => return std :: result :: Result :: Err ( s . err_nf (");
+        for field in rest {
+            tb.add("if").ident(&format!("_{}", field.name)).add(". is_none ( ) {");
+            tb.string(&get_json_field_name(field)).add("} else");
+        }
+        tb.add("{").string(&get_json_field_name(last)).add("} ) ) , }");
+    }
+}
+
 pub fn derive_ser_json_impl(input: TokenStream) -> TokenStream {
     let mut parser = TokenParser::new(input);
     let mut tb = TokenBuilder::new();
@@ -64,7 +112,7 @@ pub fn derive_ser_json_impl(input: TokenStream) -> TokenStream {
                 // is only needed when Option fields come before it.
                 let is_option: Vec<bool> = fields
                     .iter()
-                    .map(|field| field.ty.clone().into_iter().next().unwrap().to_string() == "Option")
+                    .map(|field| is_option(field))
                     .collect();
                 let first_required = is_option.iter().position(|o| !o).unwrap_or(fields.len());
                 let use_flag = first_required > 0;
@@ -162,8 +210,7 @@ pub fn derive_ser_json_impl(input: TokenStream) -> TokenStream {
                         let fields_len = fields.len();
                         for (i, field) in fields.iter().enumerate() {
                             let json_name = get_json_field_name(field);
-                            if field.ty.clone().into_iter().next().unwrap().to_string() == "Option"
-                            {
+                            if is_option(field) {
                                 tb.add("if let Some ( t ) = ").ident(&field.name).add("{");
                                 tb.add("s . field ( d + 1 ,").string(&json_name).add(") ;");
                                 tb.add("t . ser_json ( d + 1 , s ) ;");
@@ -244,25 +291,17 @@ pub fn derive_de_json_impl(input: TokenStream) -> TokenStream {
                 for field in &fields {
                     let json_name = get_json_field_name(field);
                     tb.string(&json_name).add("=>");
-                    tb.ident(&format!("_{}", field.name))
-                        .add("= Some ( s . de_field ( i ) ? ) ,");
+                    tb.add("s . de_field_into ( i , & mut")
+                        .ident(&format!("_{}", field.name))
+                        .add(") ? ,");
                 }
                 tb.add("_ => s . de_unknown_field ( i ) ? ,");
                 tb.add("} ; s . eat_comma_curly ( i ) ? ;");
                 tb.add("} ; s . curly_close ( i ) ? ;");
 
-                tb.add("std :: result :: Result :: Ok ( Self {");
-                for field in &fields {
-                    let json_name = get_json_field_name(field);
-                    tb.ident(&field.name).add(":");
-                    if field.ty.clone().into_iter().next().unwrap().to_string() == "Option" {
-                        tb.ident(&format!("_{}", field.name)).add(". flatten ( ) ,");
-                    } else {
-                        tb.add("s . de_required (").ident(&format!("_{}", field.name)).add(",");
-                        tb.string(&json_name).add(") ? ,");
-                    }
-                }
-                tb.add("} )");
+                tb.add("std :: result :: Result :: Ok (");
+                emit_construct(&mut tb, None, &fields);
+                tb.add(")");
             } else {
                 return parser.unexpected();
             }
@@ -315,26 +354,15 @@ pub fn derive_de_json_impl(input: TokenStream) -> TokenStream {
                         for field in &fields {
                             let json_name = get_json_field_name(field);
                             tb.string(&json_name).add("=>");
-                            tb.ident(&format!("_{}", field.name))
-                                .add("= Some ( s . de_field ( i ) ? ) ,");
+                            tb.add("s . de_field_into ( i , & mut")
+                                .ident(&format!("_{}", field.name))
+                                .add(") ? ,");
                         }
                         tb.add("_ => s . de_unknown_field ( i ) ? ,");
                         tb.add("} s . eat_comma_curly ( i ) ? ;");
                         tb.add("} s . curly_close ( i ) ? ;");
 
-                        tb.add("Self ::").ident(&variant).add("{");
-                        for field in &fields {
-                            let json_name = get_json_field_name(field);
-                            tb.ident(&field.name).add(":");
-                            if field.ty.clone().into_iter().next().unwrap().to_string() == "Option"
-                            {
-                                tb.ident(&format!("_{}", field.name)).add(". flatten ( ) ,");
-                            } else {
-                                tb.add("s . de_required (").ident(&format!("_{}", field.name)).add(",");
-                                tb.string(&json_name).add(") ? ,");
-                            }
-                        }
-                        tb.add("}");
+                        emit_construct(&mut tb, Some(&variant), &fields);
                     } else if parser.is_punct_alone(',') || parser.is_eot() {
                         // bare variant
                         tb.add("s . de_unit_variant ( i ) ? ; Self ::")

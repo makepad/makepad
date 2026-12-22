@@ -230,6 +230,18 @@ impl DeJsonState {
         T::de_json(self, i)
     }
 
+    /// A struct field's value after its name, into the field's slot: the colon,
+    /// then the value, which replaces one an earlier repeat of the name left.
+    /// Out of line, so each field type has one body and a derived struct a
+    /// call per field.
+    #[doc(hidden)]
+    #[inline(never)]
+    pub fn de_field_into<T: DeJson>(&mut self, i: &mut Chars, slot: &mut Option<T>) -> Result<(), DeJsonErr> {
+        self.next_colon(i)?;
+        *slot = Some(T::de_json(self, i)?);
+        Ok(())
+    }
+
     /// A field name the struct does not have: skipped when lenient, else an error.
     #[doc(hidden)]
     pub fn de_unknown_field(&mut self, i: &mut Chars) -> Result<(), DeJsonErr> {
@@ -1756,6 +1768,37 @@ mod tests {
         assert_eq!(empty.serialize_json_pretty(), "[]");
         let empty: HashMap<String, u8> = HashMap::new();
         assert_eq!(empty.serialize_json_pretty(), "{}");
+    }
+
+    #[derive(DeJson, PartialEq, Debug)]
+    enum Shape {
+        Dot,
+        Circle { r: f64, label: Option<String>, id: u32 },
+        Pair(u32, String),
+    }
+
+    /// Derived structs and named variants: fields come in any order, a
+    /// repeated name keeps its last value, an absent or null `Option` is
+    /// `None`, and a missing required field is an error naming the first one
+    /// in declaration order.
+    #[test]
+    fn derived_fields_fill_their_slots_and_name_the_first_missing_one() {
+        let r = Record::deserialize_json(r#"{"tags":["a"],"t":2,"event":"x","t":3}"#).unwrap();
+        assert_eq!(r, Record { event: "x".into(), t: 3.0, speed: None, tags: vec!["a".into()] });
+        assert_eq!(Record::deserialize_json(r#"{"event":"x","t":1,"speed":null,"tags":[]}"#).unwrap().speed, None);
+        assert_eq!(Record::deserialize_json(r#"{"event":"x","t":1,"speed":4.5,"tags":[]}"#).unwrap().speed, Some(4.5));
+        assert_eq!(Record::deserialize_json(r#"{"tags":[]}"#).unwrap_err().msg, "Key not found event");
+        assert_eq!(Record::deserialize_json(r#"{"event":"x","tags":[]}"#).unwrap_err().msg, "Key not found t");
+        assert_eq!(Record::deserialize_json(r#"{"event":"x","t":1}"#).unwrap_err().msg, "Key not found tags");
+        assert_eq!(
+            Shape::deserialize_json(r#"{"Circle":{"id":7,"r":1.5}}"#).unwrap(),
+            Shape::Circle { r: 1.5, label: None, id: 7 }
+        );
+        assert_eq!(Shape::deserialize_json(r#"{"Circle":{"label":"c"}}"#).unwrap_err().msg, "Key not found r");
+        assert_eq!(Shape::deserialize_json(r#"{"Circle":{"r":1}}"#).unwrap_err().msg, "Key not found id");
+        assert_eq!(Shape::deserialize_json(r#"{"Dot":[]}"#).unwrap(), Shape::Dot);
+        assert_eq!(Shape::deserialize_json(r#"{"Pair":[1,"p"]}"#).unwrap(), Shape::Pair(1, "p".into()));
+        assert_eq!(Shape::deserialize_json(r#"{"Oval":[]}"#).unwrap_err().msg, "Unexpected key Oval");
     }
 
     #[test]

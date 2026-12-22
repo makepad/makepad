@@ -187,11 +187,9 @@ pub fn derive_de_bin_impl(input: TokenStream) -> TokenStream {
                     return parser.unexpected();
                 }
             }
-            tb.add("_ => std :: result :: Result :: Err ( DeBinErr { o : * o , l :");
-            tb.unsuf_usize(1)
-                .add(", s : d . len ( ) , msg : ")
+            tb.add("_ => std :: result :: Result :: Err ( DeBinErr :: new (")
                 .string(&name)
-                .add(". to_string ( ) } )");
+                .add(", * o , 1 , d . len ( ) ) )");
             tb.add("} } } ;");
             return tb.end();
         }
