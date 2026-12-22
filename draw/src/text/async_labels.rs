@@ -467,7 +467,8 @@ impl LabelCache {
         text: &str,
         storage: Option<&mut RecordingBuffer>,
     ) -> bool {
-        let key = self.key(draw, cx.current_dpi_factor(), text);
+        let dpi = cx.current_dpi_factor();
+        let key = self.key(draw, dpi, text);
         #[cfg(target_arch = "wasm32")]
         {
             let fonts = cx.get_global::<Rc<RefCell<Fonts>>>().clone();
@@ -502,7 +503,12 @@ impl LabelCache {
                 let Some(font) = fonts.font(glyph.font) else {
                     continue;
                 };
-                let Some(image) = rasterizer.rasterize_glyph(&font, glyph.glyph, glyph.dpxs) else {
+                let image = match fonts.coverage_size(dpi, glyph.dpxs) {
+                    Some(size) if !font.has_glyph_raster_image(glyph.glyph, glyph.dpxs) =>
+                        rasterizer.rasterize_coverage(&font, glyph.glyph, size),
+                    _ => rasterizer.rasterize_glyph(&font, glyph.glyph, glyph.dpxs),
+                };
+                let Some(image) = image else {
                     continue;
                 };
                 run.glyphs.push((

@@ -3,9 +3,14 @@
 
 use super::emoji::EMOJI_CATEGORIES;
 use super::engine::{KeyboardEngine, PanelMode, ShiftState, VirtualKeyboardOutput as Out, TRACKING_LABEL_ALPHA};
-use super::layout::{compute_metrics, key_at, layout_layer, FlickAction, FlickDir, KeyKind, KeyRect, Layer, PanelRect};
+use super::layout::{
+    compute_docked_metrics, compute_metrics, key_at, layout_emoji_panel, layout_layer, FlickAction, FlickDir, KeyKind, KeyRect,
+    KeyboardDock, Layer, PanelRect, MAX_DOCKED_KEYBOARD_WIDTH, MAX_DOCKED_ROW_HEIGHT, MAX_KEYBOARD_WIDTH,
+};
 use super::predict::{InlineKind, Predictor, WORDS};
-use crate::makepad_platform::event::{CharOffset, ImeAction};
+use crate::makepad_draw::{dvec2, Rect};
+use crate::makepad_platform::display_context::{DevicePosture, FoldHinge};
+use crate::makepad_platform::event::{CharOffset, ImeAction, SafeAreaInsets};
 use crate::makepad_platform::ime::{ImeTextState, ImeVocabulary, InputMode, ReturnKeyType, TextInputConfig};
 
 /// A chat composer: many lines, and the return key sends.
@@ -33,7 +38,7 @@ impl Rig {
 
     fn with(value: &str, config: TextInputConfig, vocab: ImeVocabulary) -> Rig {
         let mut kb = KeyboardEngine::new();
-        kb.resize(390.0, 844.0, 0.0);
+        kb.resize(390.0, 844.0, SafeAreaInsets::default(), KeyboardDock::Bottom);
         let mut rig = Rig { kb, now: 1000.0, id: 0, revision: 0, vocab, out: Vec::new() };
         rig.config(config);
         let caret = value.chars().count();
@@ -230,7 +235,7 @@ fn keyboard_slides_to_neighbor_and_rolls_over_two_thumbs() {
     let m = *k.kb.metrics();
     assert_eq!(m.keys_height, 4.0 * m.row_height + 3.0 * m.gap, "four rows and their gaps");
     for layer in [Layer::Abc, Layer::Num, Layer::Sym] {
-        let keys = layout_layer(&compute_metrics(390.0, 844.0, 0.0, true), layer, InputMode::Text, true);
+        let keys = layout_layer(&compute_metrics(390.0, 844.0, bottom(0.0), true), layer, InputMode::Text, true);
         assert!(
             keys.iter().all(|key| key.x >= 0.0 && key.x + key.w <= 390.01 && key.w >= 25.0),
             "every key of {layer:?} fits a narrow phone"
@@ -417,7 +422,12 @@ fn keyboard_menu_key_flicks_layers_emoji_and_hide() {
 
     k.kb.set_has_dictate(false);
     let KeyKind::Flick { left, hint, .. } = menu(&k).kind else { unreachable!() };
-    assert_eq!((left, hint), (None, "\u{1F600}"), "without a dictation hook there is no dead microphone");
+    assert_eq!((left, hint), (Some(FlickAction::Paste), "\u{1F4CB} \u{b7} \u{1F600}"),
+        "without a dictation hook left pastes: no dead microphone");
+    k.kb.set_layer(Layer::Abc);
+    k.flick("123", -30.0, 0.0);
+    assert_eq!(k.take(), vec![Out::Paste], "the host reads the clipboard");
+    assert_eq!(k.value(), "x", "the engine types nothing of its own");
 }
 
 #[test]
@@ -818,26 +828,31 @@ fn numeric_input_mode_opens_keypad_and_password_disables_predictions() {
     assert_eq!(k.value(), "me@. ", "@ is a tap and . a flick");
 }
 
+/// A safe area with a home indicator alone.
+fn bottom(bottom: f64) -> SafeAreaInsets {
+    SafeAreaInsets { bottom, ..Default::default() }
+}
+
 #[test]
 fn responsive_metrics_clamp_landscape_height_and_tablet_width() {
-    let phone = compute_metrics(390.0, 844.0, 34.0, true);
+    let phone = compute_metrics(390.0, 844.0, bottom(34.0), true);
     assert_eq!((phone.keyboard_width, phone.origin_x, phone.row_height), (390.0, 0.0, 46.0), "a tall phone: full width, rows clamped to 46");
     assert_eq!(phone.suggestion_height, 30.0);
     assert_eq!(phone.total_height, phone.suggestion_height + phone.pad_top + phone.keys_height + phone.pad_bottom);
     assert!(phone.pad_bottom >= 34.0, "the home indicator stays clear");
-    assert_eq!(compute_metrics(320.0, 568.0, 0.0, false).row_height, 38.0, "a small phone's rows stay at least 38");
-    assert_eq!(compute_metrics(320.0, 568.0, 0.0, false).suggestion_height, 0.0);
+    assert_eq!(compute_metrics(320.0, 568.0, bottom(0.0), false).row_height, 38.0, "a small phone's rows stay at least 38");
+    assert_eq!(compute_metrics(320.0, 568.0, bottom(0.0), false).suggestion_height, 0.0);
 
     for (w, h) in [(844.0, 390.0), (932.0, 430.0), (667.0, 375.0)] {
-        let m = compute_metrics(w, h, 0.0, true);
+        let m = compute_metrics(w, h, bottom(0.0), true);
         assert!((30.0..=38.0).contains(&m.row_height), "landscape rows stay compact: {}", m.row_height);
         assert!(m.total_height <= h * 0.46 + 1e-9, "a landscape keyboard takes at most 46% of {h}: {}", m.total_height);
         assert!(m.keyboard_width <= 680.0 && (m.origin_x * 2.0 + m.keyboard_width - w).abs() < 1e-9, "centred");
     }
-    assert_eq!(compute_metrics(568.0, 320.0, 0.0, true).row_height, 30.0, "never below 30 pt rows");
+    assert_eq!(compute_metrics(568.0, 320.0, bottom(0.0), true).row_height, 30.0, "never below 30 pt rows");
 
     for (w, h) in [(820.0, 1180.0), (1180.0, 820.0), (1366.0, 1024.0)] {
-        let m = compute_metrics(w, h, 20.0, true);
+        let m = compute_metrics(w, h, bottom(20.0), true);
         assert_eq!((m.keyboard_width, m.origin_x), (680.0, (w - 680.0) / 2.0), "a tablet's keys are a centred track");
         assert_eq!(m.row_height, 46.0, "with full rows");
         let keys = layout_layer(&m, Layer::Abc, InputMode::Text, false);
@@ -846,7 +861,7 @@ fn responsive_metrics_clamp_landscape_height_and_tablet_width() {
     }
 
     // Gaps are never dead: every point of the key block hits a key.
-    let m = compute_metrics(390.0, 844.0, 0.0, true);
+    let m = compute_metrics(390.0, 844.0, bottom(0.0), true);
     for layer in [Layer::Abc, Layer::Num, Layer::Sym, Layer::NumericPad] {
         let keys = layout_layer(&m, layer, InputMode::Numeric, false);
         let mut y = m.keys_top() - m.pad_top;
@@ -860,9 +875,105 @@ fn responsive_metrics_clamp_landscape_height_and_tablet_width() {
         }
         assert_eq!(key_at(&keys, &m, 100.0, m.keys_top() + m.keys_height + 1.0, None), None, "below the keys is the safe area");
     }
-    let broken = compute_metrics(f64::NAN, f64::INFINITY, -3.0, true);
+    let broken = compute_metrics(f64::NAN, f64::INFINITY, bottom(-3.0), true);
     assert!(broken.total_height.is_finite() && broken.keyboard_width == 0.0, "a broken viewport gives an empty, finite keyboard");
     assert!(matches!(FlickAction::Hide.label(), "\u{2304} Hide"));
+}
+
+#[test]
+fn landscape_keys_stay_clear_of_the_side_cutouts() {
+    // A phone on its side: the camera cutout on one side, the same inset mirrored on the other.
+    let safe = SafeAreaInsets { left: 59.0, right: 59.0, bottom: 21.0, top: 0.0 };
+    let m = compute_metrics(932.0, 430.0, safe, true);
+    assert_eq!((m.keyboard_width, m.origin_x), (680.0, 59.0 + (932.0 - 118.0 - 680.0) / 2.0), "the track is centred in the safe span");
+    // A narrower phone: the track fills the span between the cutouts.
+    let m = compute_metrics(844.0, 390.0, SafeAreaInsets { left: 47.0, right: 47.0, ..Default::default() }, true);
+    assert_eq!((m.keyboard_width, m.origin_x), (680.0, 47.0 + (844.0 - 94.0 - 680.0) / 2.0));
+    let m = compute_metrics(740.0, 360.0, SafeAreaInsets { left: 32.0, ..Default::default() }, true);
+    assert_eq!((m.keyboard_width, m.origin_x), (680.0, 32.0 + (740.0 - 32.0 - 680.0) / 2.0), "one cutout moves it over");
+    let m = compute_metrics(700.0, 360.0, SafeAreaInsets { right: 40.0, ..Default::default() }, true);
+    assert_eq!((m.keyboard_width, m.origin_x), (660.0, 0.0), "a span under the widest track is filled from its left edge");
+    for layer in [Layer::Abc, Layer::Num, Layer::Sym, Layer::NumericPad] {
+        let keys = layout_layer(&m, layer, InputMode::Text, false);
+        assert!(keys.iter().all(|k| k.x >= 0.0 && k.x + k.w <= 660.0 + 1e-9), "{layer:?}: no key under the cutout");
+    }
+    // Insets over the whole width leave an empty, finite keyboard.
+    let squeezed = compute_metrics(300.0, 200.0, SafeAreaInsets { left: 250.0, right: 250.0, ..Default::default() }, true);
+    assert!(squeezed.keyboard_width == 0.0 && squeezed.origin_x == 250.0 && squeezed.total_height.is_finite());
+}
+
+/// A window bent along a horizontal crease from `crease_top` to `segment_top`.
+fn tabletop(width: f64, height: f64, crease_top: f64, segment_top: f64) -> Option<FoldHinge> {
+    let segment = |y: f64, h: f64| Rect { pos: dvec2(0.0, y), size: dvec2(width, h) };
+    FoldHinge::from_posture(DevicePosture::Folded, &[segment(0.0, crease_top), segment(segment_top, height - segment_top)])
+}
+
+#[test]
+fn tabletop_fold_docks_every_key_below_the_crease_and_reports_the_height_from_it() {
+    // A book fold on its side with a home indicator, and a flip phone folded low.
+    for (w, h, crease_top, segment_top, safe_bottom) in [(768.0, 1024.0, 500.0, 524.0, 20.0), (390.0, 844.0, 640.0, 652.0, 0.0)] {
+        let case = format!("{w} x {h} folded at {crease_top}");
+        let dock = KeyboardDock::for_hinge(tabletop(w, h, crease_top, segment_top));
+        assert_eq!(dock, KeyboardDock::BelowCrease { crease_top, segment_top }, "{case}");
+        let flat = compute_metrics(w, h, bottom(safe_bottom), true);
+        let m = compute_docked_metrics(w, h, bottom(safe_bottom), dock, true);
+        assert_eq!(m.total_height, h - crease_top, "{case}: the app's content ends at the crease");
+        let top = h - m.total_height;
+        assert!(top + m.strip_top() >= segment_top, "{case}: the strip is below the crease");
+        let below = |y: f64, rect_h: f64| y + top >= segment_top && y + rect_h + top <= h - safe_bottom;
+        for (layer, mode) in [(Layer::Abc, InputMode::Text), (Layer::Num, InputMode::Text), (Layer::Sym, InputMode::Text),
+            (Layer::NumericPad, InputMode::Numeric)] {
+            for k in layout_layer(&m, layer, mode, true) {
+                assert!(below(k.y, k.h), "{case}: {:?} on {layer:?} at {}..{} straddles the crease", k.kind, top + k.y, top + k.y + k.h);
+            }
+        }
+        let emoji = layout_emoji_panel(&m, EMOJI_CATEGORIES.len());
+        assert!(below(emoji.grid.y, emoji.grid.h) && emoji.tabs.iter().all(|t| below(t.y, t.h)), "{case}: the emoji panel too");
+        assert_eq!(m.keys_top() + m.keys_height + m.pad_bottom, m.total_height, "{case}: on the bottom edge");
+        if h - segment_top >= flat.total_height {
+            assert_eq!(m.row_height, MAX_DOCKED_ROW_HEIGHT, "{case}: keys with room grow to a laptop's");
+        } else {
+            assert!(m.row_height < flat.row_height, "{case}: keys that do not fit shrink");
+        }
+    }
+    // A fold down the middle, a flat screen, and a crease too low for keys keep to the bottom.
+    let flat = compute_metrics(768.0, 1024.0, bottom(0.0), true);
+    let book = FoldHinge::from_posture(DevicePosture::Folded, &[Rect { pos: dvec2(0.0, 0.0), size: dvec2(380.0, 1024.0) },
+        Rect { pos: dvec2(388.0, 0.0), size: dvec2(380.0, 1024.0) }]);
+    assert_eq!(KeyboardDock::for_hinge(book), KeyboardDock::Bottom);
+    assert_eq!(KeyboardDock::for_hinge(None), KeyboardDock::Bottom);
+    let low = KeyboardDock::for_hinge(tabletop(768.0, 1024.0, 980.0, 990.0));
+    assert_eq!(compute_docked_metrics(768.0, 1024.0, bottom(0.0), low, true), flat);
+    assert_eq!(compute_docked_metrics(768.0, 1024.0, bottom(0.0), KeyboardDock::Bottom, true), flat);
+}
+
+#[test]
+fn a_wide_foldable_bent_into_a_laptop_spreads_its_keys_under_the_crease() {
+    // An unfolded foldable on its side, bent along the middle, with a home indicator.
+    let (w, h, crease) = (880.0, 820.0, 410.0);
+    let safe = bottom(20.0);
+    let flat = compute_metrics(w, h, safe, true);
+    assert_eq!((flat.keyboard_width, flat.row_height), (MAX_KEYBOARD_WIDTH, 46.0), "flat, it keeps a phone's keys");
+    let m = compute_docked_metrics(w, h, safe, KeyboardDock::for_hinge(tabletop(w, h, crease, crease)), true);
+    assert_eq!((m.keyboard_width, m.origin_x), (MAX_DOCKED_KEYBOARD_WIDTH, (w - MAX_DOCKED_KEYBOARD_WIDTH) / 2.0), "a laptop's span, centred");
+    assert_eq!((m.row_height, m.total_height), (MAX_DOCKED_ROW_HEIGHT, h - crease));
+    let top = h - m.total_height;
+    for (layer, mode) in [(Layer::Abc, InputMode::Text), (Layer::Num, InputMode::Text), (Layer::NumericPad, InputMode::Numeric)] {
+        for k in layout_layer(&m, layer, mode, true) {
+            assert!(k.x >= m.origin_x - 1e-9 && k.x + k.w <= m.origin_x + m.keyboard_width + 1e-9, "{layer:?}: {:?} in the track", k.kind);
+            assert!(top + k.y >= crease && top + k.y + k.h <= h - 20.0, "{layer:?}: {:?} under the crease, over the indicator", k.kind);
+        }
+    }
+    // A shorter segment grows its rows less, never under their flat size, over a track that fills its span.
+    let (w, h, crease) = (720.0, 640.0, 320.0);
+    let flat = compute_metrics(w, h, bottom(0.0), true);
+    let m = compute_docked_metrics(w, h, bottom(0.0), KeyboardDock::for_hinge(tabletop(w, h, crease, crease)), true);
+    assert!(m.row_height > flat.row_height && m.row_height < MAX_DOCKED_ROW_HEIGHT, "{} over {}", m.row_height, flat.row_height);
+    assert_eq!((m.keyboard_width, m.origin_x), (720.0, 0.0));
+    // A camera cutout on one side moves the wide track clear of it.
+    let side = SafeAreaInsets { left: 40.0, ..Default::default() };
+    let m = compute_docked_metrics(880.0, 820.0, side, KeyboardDock::for_hinge(tabletop(880.0, 820.0, 410.0, 410.0)), true);
+    assert_eq!((m.keyboard_width, m.origin_x), (MAX_DOCKED_KEYBOARD_WIDTH, 40.0));
 }
 
 /// The keyboard in a window: a text field (or a stand-in editor that never syncs its text)
@@ -871,9 +982,12 @@ fn responsive_metrics_clamp_landscape_height_and_tablet_width() {
 /// through the platform's own dispatch.
 mod renderstack {
     use super::super::{InterceptResult, VirtualKeyboard, VirtualKeyboardAnim};
-    use super::{FlickAction, FlickDir, KeyKind, KeyRect};
+    use super::{tabletop, FlickAction, FlickDir, KeyKind, KeyRect};
+    use crate::makepad_platform::display_context::FoldHinge;
     use crate::makepad_draw::cx_draw::CxDraw;
-    use crate::makepad_platform::event::{PhysicalKeyboardEvent, TouchPoint, TouchState, TouchUpdateEvent};
+    use crate::makepad_platform::clipboard_read::{ClipboardContent, ClipboardEvent};
+    use crate::makepad_platform::event::{PhysicalKeyboardEvent, SafeAreaInsets, TouchPoint, TouchState, TouchUpdateEvent};
+    use std::sync::Arc;
     use crate::makepad_platform::ime::TextInputConfig;
     use crate::makepad_script::script;
     use crate::{makepad_draw::*, widget::*};
@@ -890,6 +1004,8 @@ mod renderstack {
         overlay: Overlay,
         /// A widget that shows the IME while it has the key focus but never syncs its text.
         editor: Option<LiveId>,
+        /// The window's fold, as `Window` hands it to the keyboard.
+        hinge: Option<FoldHinge>,
         seen: Vec<String>,
     }
 
@@ -916,7 +1032,7 @@ mod renderstack {
                 _ => {}
             }
             let mut scope = Scope::empty();
-            match self.keyboard.handle_window_event(cx, event, SIZE, 0.0) {
+            match self.keyboard.handle_window_event(cx, event, SIZE, SafeAreaInsets::default(), self.hinge) {
                 InterceptResult::Consumed => {}
                 InterceptResult::Filtered(event) => self.root.handle_event(cx, &event, &mut scope),
                 InterceptResult::NotHandled => self.root.handle_event(cx, event, &mut scope),
@@ -936,7 +1052,7 @@ mod renderstack {
                 // A code editor shows the IME from its draw, as a text field does, and syncs nothing.
                 cx2d.show_text_ime_with_config(area, Rect::default(), TextInputConfig::default());
             }
-            self.keyboard.draw_overlay(&mut cx2d, SIZE, 0.0);
+            self.keyboard.draw_overlay(&mut cx2d, SIZE, SafeAreaInsets::default(), self.hinge);
             cx2d.end_pass_sized_turtle();
             self.overlay.end(&mut cx2d);
             self.list.end(&mut cx2d);
@@ -985,6 +1101,7 @@ mod renderstack {
                 list: DrawList2d::new(&mut cx),
                 overlay: Overlay { draw_list: DrawList::new(&mut cx) },
                 editor: None,
+                hinge: None,
                 seen: Vec::new(),
             };
             scene.pass.set_size(&mut cx, SIZE);
@@ -1230,6 +1347,38 @@ mod renderstack {
     }
 
     #[test]
+    fn flicking_paste_reads_the_clipboard_into_the_focused_field_as_a_paste() {
+        with_scene(form, |rig| {
+            rig.focus_and_open(id!(field));
+            let (_, at) = rig.key(|k| k.kind.flick_slot(FlickDir::Left) == Some(FlickAction::Paste));
+            rig.touch(1, TouchState::Start, at);
+            rig.touch(1, TouchState::Move, at + dvec2(-40.0, 0.0));
+            rig.touch(1, TouchState::Stop, at + dvec2(-40.0, 0.0));
+            let request = rig.scene(|s| s.keyboard.paste_read);
+            assert_ne!(request, 0, "the flick asks for the clipboard in the tap's own turn");
+            rig.seen();
+            // Another widget's read is not the keyboard's.
+            let reply = |request, text: &str| Event::Clipboard(ClipboardEvent {
+                request,
+                content: Arc::new(ClipboardContent { supported: true, text: Some(text.into()), ..Default::default() }),
+            });
+            rig.send(reply(request + 1000, "other"));
+            assert_eq!(rig.seen(), Vec::<String>::new(), "a read the keyboard did not ask for types nothing");
+            rig.send(reply(request, "pasted"));
+            assert_eq!(rig.seen(), ["text pasted"], "the clipboard's text goes in as the platform's paste does");
+            assert_eq!(rig.field(id!(field)).text(), "pasted");
+            assert_eq!(rig.cx.key_focus(), rig.field(id!(field)).area(), "the field keeps the focus");
+            rig.send(reply(request, "again"));
+            assert_eq!(rig.seen(), Vec::<String>::new(), "one read pastes once");
+            assert_eq!(rig.anim(), VirtualKeyboardAnim::Open, "and the keyboard stays up");
+            // The injected read's own (empty) answer goes out with the next frame.
+            let time = rig.tick(0.1);
+            rig.cx.call_next_frame_event(time);
+            assert_eq!(rig.field(id!(field)).text(), "pasted");
+        });
+    }
+
+    #[test]
     fn keyboard_view_shifts_or_resizes_composer_above_renderstack_keyboard() {
         with_scene(chat, |rig| {
             rig.draw();
@@ -1244,6 +1393,35 @@ mod renderstack {
             assert!((top - (after.pos.y + after.size.y) - gap).abs() < 1.0,
                 "the composer sits on the keyboard as it sat on the edge: {after:?} over a keyboard at {top}");
             assert_eq!(after.size, before.size, "the list above it shrank, not the composer");
+        });
+    }
+
+    #[test]
+    fn tabletop_fold_docks_keyboard_below_the_crease_and_keyboard_view_keeps_the_app_above_it() {
+        with_scene(chat, |rig| {
+            // A flip phone in tabletop: bent along a crease from 400 to 412 down.
+            rig.scene(|s| s.hinge = tabletop(SIZE.x, SIZE.y, 400.0, 412.0));
+            rig.focus_and_open(id!(composer));
+            rig.draw();
+            let height = SIZE.y - 400.0;
+            let seen = rig.seen();
+            assert!(seen.contains(&format!("WillShow {height}")) && seen.contains(&format!("DidShow {height}")),
+                "the keyboard reports the height from the crease down: {seen:?}");
+            assert_eq!(rig.cx.keyboard.virtual_keyboard_height(), height);
+            let rect = rig.scene(|s| s.keyboard.rect());
+            assert_eq!((rect.pos.y, rect.size.y), (400.0, height), "its panel covers the crease");
+            let keys = rig.scene(|s| s.keyboard.engine().keys().to_vec());
+            assert!(keys.iter().all(|k| rect.pos.y + k.y >= 412.0 && rect.pos.y + k.y + k.h <= SIZE.y), "no key in the crease");
+            let composer = rig.field(id!(composer)).area().rect(&rig.cx);
+            assert!(composer.pos.y + composer.size.y <= 400.0, "the composer sits above the crease: {composer:?}");
+            rig.type_letters("hi");
+            assert_eq!(rig.field(id!(composer)).text().to_lowercase(), "hi", "the docked keys type");
+            // Opened out flat, the keyboard goes back to the bottom edge and says so.
+            rig.scene(|s| s.hinge = None);
+            rig.draw();
+            let flat = rig.scene(|s| s.keyboard.engine().metrics().total_height);
+            assert!(flat < height && rig.seen().contains(&format!("DidShow {flat}")), "unfolding announces the new height");
+            assert_eq!(rig.scene(|s| s.keyboard.rect().pos.y), SIZE.y - flat);
         });
     }
 

@@ -363,3 +363,25 @@ fn windows_caption_buttons_match_the_title_and_compile_in_both_appearances() {
         }
     });
 }
+
+#[test]
+fn windows_2000_caption_buttons_are_16_by_14_with_close_set_apart() {
+    use crate::desktop_style::{install, DesktopStyle, StyleSheet};
+
+    let mut cx = Cx::new(Box::new(|_, _| {}));
+    cx.with_vm(|vm| {
+        install(vm, StyleSheet::load(DesktopStyle::Windows2000.sheet(false)));
+        crate::script_mod(vm);
+        let buttons = crate::script_eval!(vm, {mod.widgets.Window.caption_bar.windows_buttons}).as_object().unwrap();
+        for (name, gap) in [(id!(min), 0.0), (id!(max), 0.0), (id!(close), 2.0)] {
+            let template = vm.value(buttons, name);
+            vm.capture_errors();
+            let mut button = DesktopButton::script_from_value(vm, template);
+            let shader = button.draw_bg.draw_vars.shader_id_in(vm);
+            assert_eq!((button.walk.width, button.walk.height), (Size::Fixed(16.0), Size::Fixed(14.0)));
+            assert_eq!(button.walk.margin.left, gap, "{name}");
+            let errors = vm.take_errors();
+            assert!(errors.is_empty() && shader.is_some(), "{name}: {errors:?}");
+        }
+    });
+}

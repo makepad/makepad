@@ -71,18 +71,18 @@ mod.widgets.WellInput.min_height = 0.0
 
 mod.widgets.Window.pass.clear_color = #d4d0c8
 
-// Win32 BF_SOFT and DFCS_PUSHED. Compare the nearest edges so the
-// highlight and shadow meet on a diagonal at the corners.
+// Win32 BF_SOFT and DFCS_PUSHED. The rings are whole points, and the
+// bottom and right edges own the two corners they share with the highlight.
 let button_face = fn(p: vec2, size: vec2, fill: vec4, pressed: float) -> vec4 {
-    let tl = min(p.x, p.y)
-    let br = min(size.x - p.x, size.y - p.y)
+    let tl = floor(min(p.x, p.y))
+    let br = floor(min(size.x - p.x, size.y - p.y))
     let d = min(tl, br)
     if d >= 2.0 { return fill }
     if pressed > 0.5 {
         if tl < br { return if d < 1.0 {#404040} else {#808080} }
         return if d < 1.0 {#ffffff} else {#d4d0c8}
     }
-    if tl < br { return if d < 1.0 {#ffffff} else {#dfdfdf} }
+    if tl < br { return if d < 1.0 {#ffffff} else {#d4d0c8} }
     return if d < 1.0 {#404040} else {#808080}
 }
 
@@ -127,34 +127,36 @@ mod.widgets.Window.caption_bar.caption_label.label.draw_text.color_unfocused = #
 // 16 by 14, 2 points in from the top and the right; the bar is 20 tall.
 mod.widgets.Window.caption_bar.windows_buttons.margin = mod.turtle.Inset{left: 0.0 top: 2.0 right: 2.0 bottom: 4.0}
 // A raised grey face with its glyph in black, pressed in while held. The
-// glyphs are the classic pixel drawings on a 10 point grid. `color` is the
+// glyphs are the classic pixel drawings in the button's own points, the same
+// as the window manager's (`draw_retro_caption`). `color` is the
 // glyph a caption without faces draws on the bar (the load screen): white.
 let caption_button = fn() {
     let p=self.pos*self.rect_size
     let size=self.rect_size
     let pressed=if self.down>0.5 {1.0}else{0.0}
     let face=button_face(p,size,#d4d0c8,pressed)
-    // the glyph's 10 point cell, a point down and right while pressed
-    let q=floor(p-floor((size-vec2(10.0))*0.5)-vec2(pressed))
+    // the point in the 16 by 14 button, a point down and right while pressed
+    let q=floor(p)-vec2(pressed)
     let x=q.x
     let y=q.y
     let kind=match self.button_type {
         DesktopButtonType.WindowsMin => 1.0
-        DesktopButtonType.WindowsMax => 2.0
+        DesktopButtonType.WindowsMax => if self.native_window.y>0.5 {3.0}else{2.0}
         DesktopButtonType.WindowsMaxToggled => 3.0
         DesktopButtonType.WindowsClose => 4.0
         _ => 0.0
     }
     // minimise: a bar on the floor
-    let low=x>=1.0 && x<7.0 && y>=7.0 && y<9.0
+    let low=x>=4.0 && x<10.0 && y>=9.0 && y<11.0
     // maximise: a window, its title edge thick
-    let win=x>=0.0 && x<10.0 && y>=1.0 && y<10.0 && (y<3.0 || y>=9.0 || x<1.0 || x>=9.0)
-    // restore: a window over the corner of another
-    let back=x>=3.0 && x<9.0 && y>=0.0 && y<6.0 && (y<2.0 || x>=8.0 || (y<3.0 && x<4.0) || (y>=5.0 && x>=6.0))
-    let front=x>=0.0 && x<6.0 && y>=3.0 && y<9.0 && (y<5.0 || y>=8.0 || x<1.0 || x>=5.0)
-    // close: two strokes two points wide
-    let cross=x>=1.0 && x<9.0 && y>=1.0 && y<9.0 && (abs(x-y)<=1.0 || abs(x+y-9.0)<=1.0)
-    let ink=(kind==1.0 && low) || (kind==2.0 && win) || (kind==3.0 && (back || front)) || (kind==4.0 && cross)
+    let win=x>=3.0 && x<12.0 && y>=2.0 && y<11.0 && (y<4.0 || y>=10.0 || x<4.0 || x>=11.0)
+    // restore: a window over the corner of another, which shows only past it
+    let front=x>=3.0 && x<9.0 && y>=5.0 && y<11.0
+    let front_ink=front && (y<7.0 || y>=10.0 || x<4.0 || x>=8.0)
+    let back_ink=x>=5.0 && x<11.0 && y>=2.0 && y<8.0 && (y<4.0 || y>=7.0 || x<6.0 || x>=10.0) && !front
+    // close: two strokes two points wide, crossing in the middle row
+    let cross=y>=3.0 && y<10.0 && abs(abs(x-7.5)-abs(y-6.0))<1.0
+    let ink=(kind==1.0 && low) || (kind==2.0 && win) || (kind==3.0 && (front_ink || back_ink)) || (kind==4.0 && cross)
     return if ink {#000000}else{face}
 }
 mod.widgets.Window.caption_bar.windows_buttons.min.width = 16.0

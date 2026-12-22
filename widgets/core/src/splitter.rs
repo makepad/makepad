@@ -1246,6 +1246,11 @@ impl Splitter {
         self.room()
     }
 
+    /// The rect this splitter last laid out in, whichever of its panes it showed.
+    pub fn rect(&self) -> Rect {
+        self.rect
+    }
+
     /// Temporarily lift floor clamping and pointer handling on the bar while
     /// animating a pane smoothly to zero before removing it from the layout.
     pub fn set_unclamp(&mut self, cx: &mut Cx, unclamp: bool) {

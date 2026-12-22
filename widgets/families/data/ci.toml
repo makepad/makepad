@@ -7,10 +7,10 @@ main = "5f4597d2fb65f354696542829214d4c6b99c39ab"
 work = "7d8695372c6cd232c174a43ee12e1ee51ba72023"
 
 [tests.linux]
-date = "2026-12-18"
-digest = "879a224e2dd9270681080e493f3e123d903af39c87176510bb5d5eba4025c895"
-main = "d7274ae751e2df5cb1c559e47f9f5847a5d4a9a3"
-work = "6503ef9aeff63a2ea0e45b8b6ca358246ce6f470"
+date = "2026-12-22"
+digest = "6b39f76e9df8de66e86adb48d5aab48fcf93af0c7c44ab454cfc3e19fd8ba568"
+main = "063eb1e47e58cd71ac5e2ca2c64339dd4e5a26bd"
+work = "42cef6555fd82b3becfd15b3d4ee57d271fb0dd1"
 
 [tests.windows]
 date = "2026-11-02"

@@ -155,6 +155,11 @@
     "policy": "or_focus", "menu_visible": true, "wm_launchable": true, "features": [], "mobile": false
   },
   {
+    "id": "dso", "label": "Oscilloscope", "package": "makepad-dso",
+    "dir": "apps/apps/dso", "bin": "makepad-dso", "manifest": null, "args": ["--stream-tcp", "127.0.0.1"],
+    "policy": "or_focus", "menu_visible": true, "wm_launchable": true, "features": [], "mobile": false
+  },
+  {
     "id": "town", "label": "Town", "package": "makepad-town",
     "dir": "apps/commercial/town/app", "bin": "makepad-town", "manifest": null, "args": [],
     "policy": "or_focus", "menu_visible": true, "wm_launchable": true, "features": [], "mobile": false, "o3_expected_fns": 419000

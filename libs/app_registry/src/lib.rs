@@ -39,6 +39,9 @@
 //!   Runner's phone APK packs them as source beside the phone WM, which offers the `mobile` ones
 //!   on its home screen and the rest in its drawer. flow and browser are not marked until their
 //!   Android build is fixed; box3d and counter are rigs the phone never shows, so not packed.
+//! - dso as a window is a viewer of the scope on its own machine (`--stream-tcp`): on the
+//!   instrument the resident scope alone owns the acquisition hardware. Without arguments it is
+//!   the instrument.
 //! - desklink is the viewer of the WM's remote desktop (apps/wm/src/desk_link): desktop only, so
 //!   the Runner's list does not mark it `android`.
 //! - runner is the Runner itself (apps/commercial/runner, `makepad` with no arguments): a
@@ -725,7 +728,7 @@ mod tests {
         for id in ["scope", "stage", "sandbox"] {
             assert!(find(id).unwrap().target().dir.starts_with("apps/commercial/"), "{id}");
         }
-        for id in ["synth", "fab", "story", "terminal", "code", "score", "calculator"] {
+        for id in ["synth", "fab", "dso", "story", "terminal", "code", "score", "calculator"] {
             assert!(find(id).unwrap().target().dir.starts_with("apps/apps/"), "{id}");
         }
         // A row builds its binary with `--no-default-features` and its features: the features its

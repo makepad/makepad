@@ -14,6 +14,7 @@ use crate::{
     makepad_derive_widget::*,
     makepad_draw::shader::draw_sploded_hairline::DrawSplodedHairline,
     makepad_draw::*,
+    makepad_platform::display_context::FoldHinge,
     live_annotate::LiveAnnotate,
     virtual_keyboard::{InterceptResult, VirtualKeyboard},
     nav_control::NavControl,
@@ -2237,8 +2238,8 @@ impl Window {
             },
         );
         // The soft keyboard: over the body and every overlay, under the cursor and the REC dot.
-        let safe_bottom = self.safe_bottom(cx);
-        self.virtual_keyboard.draw_overlay(cx, overlay_size, safe_bottom);
+        let (safe_area, hinge) = (self.safe_area(cx), self.fold_hinge(cx));
+        self.virtual_keyboard.draw_overlay(cx, overlay_size, safe_area, hinge);
 
         // Only the direct display owner draws a cursor, above every child (suppressed on
         // touch-first screens or when the cursor is explicitly hidden).
@@ -3064,9 +3065,15 @@ mod tests {
 }
 
 impl Window {
-    /// The home indicator's height under the window's content, which the soft keyboard pads.
-    fn safe_bottom(&self, cx: &Cx) -> f64 {
-        cx.windows[self.window.handle.window_id()].window_geom.safe_area_insets.bottom
+    /// The window's safe area, which the soft keyboard keeps its keys inside (a home indicator
+    /// under them, a camera cutout beside them).
+    fn safe_area(&self, cx: &Cx) -> SafeAreaInsets {
+        cx.windows[self.window.handle.window_id()].window_geom.safe_area_insets
+    }
+
+    /// The window's fold, under which the soft keyboard docks when its crease runs across.
+    fn fold_hinge(&self, cx: &Cx) -> Option<FoldHinge> {
+        cx.windows[self.window.handle.window_id()].window_geom.fold_hinge()
     }
 
     /// Freeze what the window shows now, then fade from it to what is drawn
@@ -3636,8 +3643,8 @@ impl Widget for Window {
         // The soft keyboard follows the window's size, which the arm below returns early on.
         if let Event::WindowGeomChange(ev) = event {
             if ev.window_id == self.window.window_id() {
-                let (viewport, safe_bottom) = (ev.new_geom.inner_size, ev.new_geom.safe_area_insets.bottom);
-                self.virtual_keyboard.sync_ime_visibility(cx, viewport, safe_bottom);
+                let (viewport, safe_area) = (ev.new_geom.inner_size, ev.new_geom.safe_area_insets);
+                self.virtual_keyboard.sync_ime_visibility(cx, viewport, safe_area, ev.new_geom.fold_hinge());
             }
         }
         let is_for_other_window = match event {
@@ -3677,14 +3684,9 @@ impl Widget for Window {
                     self.drag_query_cache = None;
                     self.drag_query_layout_valid = false;
 
-                    // Update the display context if the screen size has changed.
-                    // Some platforms send spurious zero-size geometry at startup (notably macOS);
-                    // don't let it clobber a good size and flip adaptive layouts to their fallback.
+                    // The display context follows the window: its size, safe area and fold.
                     let old_insets = cx.display_context.safe_area_insets;
-                    if ev.new_geom.inner_size.x > 0.0 && ev.new_geom.inner_size.y > 0.0 {
-                        cx.display_context.screen_size = ev.new_geom.inner_size;
-                    }
-                    cx.display_context.safe_area_insets = ev.new_geom.safe_area_insets;
+                    cx.display_context.follow_window_geom(&ev.new_geom);
                     cx.display_context.updated_on_event_id = cx.event_id();
 
                     // Update safe area inset values on the script heap so
@@ -3721,8 +3723,14 @@ impl Widget for Window {
                     // new values re-baked. `request_script_reapply` would
                     // not work here: those expressions are evaluated when
                     // `script_mod` runs, and `Apply::ScriptReapply` does
-                    // not re-evaluate them.
-                    if old_insets != ev.new_geom.safe_area_insets {
+                    // not re-evaluate them. Not on the web: a page turns,
+                    // folds and resizes its viewport often, each re-run
+                    // evaluates the whole app again, and Startup already
+                    // read the page's safe area (`display_context`). Web
+                    // layouts follow later changes from
+                    // `cx.display_context.safe_area_insets`, redrawn on
+                    // this event.
+                    if old_insets != ev.new_geom.safe_area_insets && !matches!(cx.os_type(), OsType::Web(_)) {
                         cx.request_live_edit();
                     }
 
@@ -3934,8 +3942,8 @@ impl Widget for Window {
                 InterceptResult::NotHandled
             } else {
                 let viewport = cx.windows[self.window.handle.window_id()].window_geom.inner_size;
-                let safe_bottom = self.safe_bottom(cx);
-                self.virtual_keyboard.handle_window_event(cx, event, viewport, safe_bottom)
+                let (safe_area, hinge) = (self.safe_area(cx), self.fold_hinge(cx));
+                self.virtual_keyboard.handle_window_event(cx, event, viewport, safe_area, hinge)
             };
             let keyboard_took = matches!(keyboard, InterceptResult::Consumed);
             let filtered = match &keyboard {

@@ -40,6 +40,31 @@ fn library_shader(vm: &mut ScriptVm, name: &str) -> ScriptObject {
     eval(vm, &format!("pack://{name}"), format!("use mod.draw.*\n{name}{{}}\n"))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn draw_text_compiles_with_both_atlas_and_slug_backends() {
+    use makepad_platform::makepad_hal::{info_flags, HalInfo};
+    use makepad_script::{
+        shader_backend::ShaderBackend,
+        shader_ir_draw::{compile_draw_shader_ir_with, IrCompileOptions},
+        shader_ir_wgsl::compile_draw_shader_wgsl_source,
+    };
+    for flags in [0, info_flags::PREFER_SDF_TEXT] {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.hal_attach_session(HalInfo { flags, ..Default::default() });
+        cx.with_vm(|vm| {
+            makepad_platform::script::script_mod(vm);
+            makepad_draw::script_mod(vm);
+            let shader = library_shader(vm, "DrawText");
+            for backend in [ShaderBackend::Metal, ShaderBackend::Glsl, ShaderBackend::Hlsl, ShaderBackend::Rust] {
+                let out = compile_draw_shader_ir_with(vm, shader, &IrCompileOptions { backend, ..Default::default() });
+                assert!(!out.has_errors, "{flags} {backend:?}: {:?}", out.errors);
+            }
+            compile_draw_shader_wgsl_source(vm, shader, false).unwrap();
+        });
+    }
+}
+
 #[test]
 fn shaders_round_trip_through_a_pack() {
     let mut cx = Cx::new(Box::new(|_, _| {}));

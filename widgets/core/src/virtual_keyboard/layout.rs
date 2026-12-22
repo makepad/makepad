@@ -2,9 +2,14 @@
 //! each layer, the emoji panel's places, and gravity-weighted hit testing.
 //!
 //! All coordinates are panel-local points: `x` from the viewport's left edge, `y` from the top
-//! of the keyboard panel (the suggestion strip, when there is one, is at `y = 0`).
+//! of the keyboard panel (the suggestion strip, when there is one, is at `y = 0`, or below the
+//! band the panel covers under a fold: [`KeyboardMetrics::strip_top`]).
 
-use crate::makepad_platform::ime::InputMode;
+use crate::makepad_platform::{
+    display_context::{FoldHinge, FoldHingeOrientation},
+    ime::InputMode,
+    SafeAreaInsets,
+};
 
 /// The key grid's spacing, from the Town phone keyboard.
 pub const GAP: f64 = 5.0;
@@ -13,8 +18,15 @@ pub const PAD_X: f64 = 3.0;
 pub const GRAVITY: f64 = 0.25;
 /// Travel that turns a press on a flick key into a flick.
 pub const FLICK: f64 = 14.0;
-/// The widest the key track gets; wider viewports centre it.
+/// The widest the key track gets; wider safe spans centre it.
 pub const MAX_KEYBOARD_WIDTH: f64 = 680.0;
+/// The widest the key track gets under a fold's crease: a foldable bent into a small laptop
+/// spreads its keys like a laptop's.
+pub const MAX_DOCKED_KEYBOARD_WIDTH: f64 = 840.0;
+/// The tallest key row under a crease.
+pub const MAX_DOCKED_ROW_HEIGHT: f64 = 54.0;
+/// The share of the segment under a crease the keyboard grows into.
+pub const DOCKED_SEGMENT_SHARE: f64 = 0.72;
 /// Below this height a viewport wider than tall is a phone on its side.
 pub const LANDSCAPE_MAX_HEIGHT: f64 = 460.0;
 /// The most of a landscape viewport's height the whole keyboard may take.
@@ -47,6 +59,8 @@ pub enum FlickAction {
     Hide,
     Emoji,
     Dictate,
+    /// The clipboard's text into the field, as the platform's own Paste.
+    Paste,
 }
 
 impl FlickAction {
@@ -58,6 +72,7 @@ impl FlickAction {
             FlickAction::Hide => "\u{2304} Hide",
             FlickAction::Emoji => "\u{1F600}",
             FlickAction::Dictate => "\u{1F3A4}",
+            FlickAction::Paste => "\u{1F4CB} Paste",
         }
     }
 }
@@ -153,13 +168,23 @@ pub struct KeyboardMetrics {
     pub pad_bottom: f64,
     pub suggestion_height: f64,
     pub keys_height: f64,
+    /// Backdrop above the strip: docked under a fold, the crease and what of the segment below
+    /// it the keys leave, so the panel reaches up to the crease and no key sits in it; 0 at
+    /// the bottom of a flat screen.
+    pub cover_height: f64,
+    /// The whole panel, `cover_height` included: the height the keyboard reports.
     pub total_height: f64,
 }
 
 impl KeyboardMetrics {
+    /// The top of the suggestion strip, panel-local.
+    pub fn strip_top(&self) -> f64 {
+        self.cover_height
+    }
+
     /// The top of the first key row, panel-local.
     pub fn keys_top(&self) -> f64 {
-        self.suggestion_height + self.pad_top
+        self.cover_height + self.suggestion_height + self.pad_top
     }
 
     /// The top of key row `row`, panel-local.
@@ -181,14 +206,14 @@ fn finite(v: f64) -> f64 {
 /// `LANDSCAPE_MAX_HEIGHT` tall) uses rows of `6.2 %` of the height clamped to 38..46 pt; a
 /// landscape phone uses compact rows of `9.5 %` clamped to 30..38 pt, shrunk further (never
 /// below 30 pt) so the whole keyboard stays within `LANDSCAPE_MAX_SHARE` of the height. The key
-/// track is at most `MAX_KEYBOARD_WIDTH` wide, centred. `safe_bottom` (the home indicator)
-/// is added below the keys.
-pub fn compute_metrics(viewport_w: f64, viewport_h: f64, safe_bottom: f64, has_suggestions: bool) -> KeyboardMetrics {
+/// track is at most `MAX_KEYBOARD_WIDTH` wide, centred in the safe span between `safe.left` and
+/// `safe.right` (a phone on its side keeps its keys clear of the camera cutout). `safe.bottom`
+/// (the home indicator) is added below the keys.
+pub fn compute_metrics(viewport_w: f64, viewport_h: f64, safe: SafeAreaInsets, has_suggestions: bool) -> KeyboardMetrics {
     let viewport_width = finite(viewport_w);
     let viewport_height = finite(viewport_h);
-    let safe_bottom = finite(safe_bottom);
-    let keyboard_width = viewport_width.min(MAX_KEYBOARD_WIDTH);
-    let origin_x = (viewport_width - keyboard_width) / 2.0;
+    let safe_bottom = finite(safe.bottom);
+    let (keyboard_width, origin_x) = key_track(viewport_width, safe, MAX_KEYBOARD_WIDTH);
     let landscape = viewport_height < LANDSCAPE_MAX_HEIGHT && viewport_width > viewport_height;
     let (gap, pad_top, pad_bottom, suggestion_height, row_height) = if landscape {
         let (gap, pad_top, pad_bottom) = (4.0, 4.0, 4.0 + safe_bottom);
@@ -213,7 +238,81 @@ pub fn compute_metrics(viewport_w: f64, viewport_h: f64, safe_bottom: f64, has_s
         pad_bottom,
         suggestion_height,
         keys_height,
+        cover_height: 0.0,
         total_height: suggestion_height + pad_top + keys_height + pad_bottom,
+    }
+}
+
+/// The key track's width and left edge: at most `max_width`, centred in the safe span between
+/// `safe.left` and `safe.right`.
+fn key_track(viewport_width: f64, safe: SafeAreaInsets, max_width: f64) -> (f64, f64) {
+    let safe_left = finite(safe.left).min(viewport_width);
+    let span = (viewport_width - safe_left - finite(safe.right)).max(0.0);
+    let width = span.min(max_width);
+    (width, safe_left + (span - width) / 2.0)
+}
+
+/// Where the keyboard sits in the viewport.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum KeyboardDock {
+    /// Along the bottom edge.
+    #[default]
+    Bottom,
+    /// In the bottom segment of a foldable bent along a horizontal crease (tabletop, a small
+    /// laptop), with the crease's top and the segment's top from the viewport's top.
+    BelowCrease { crease_top: f64, segment_top: f64 },
+}
+
+impl KeyboardDock {
+    /// Below a window's fold when its crease runs across, at the bottom otherwise.
+    pub fn for_hinge(hinge: Option<FoldHinge>) -> Self {
+        match hinge {
+            Some(hinge) if hinge.orientation == FoldHingeOrientation::Horizontal => KeyboardDock::BelowCrease {
+                crease_top: hinge.first.pos.y + hinge.first.size.y,
+                segment_top: hinge.second.pos.y,
+            },
+            _ => KeyboardDock::Bottom,
+        }
+    }
+}
+
+/// [`compute_metrics`] for a dock. Below a crease the keyboard sits at the bottom of the segment
+/// under it like a small laptop's: its track up to `MAX_DOCKED_KEYBOARD_WIDTH` wide, its rows
+/// growing from their flat size towards `MAX_DOCKED_ROW_HEIGHT` as it fills
+/// `DOCKED_SEGMENT_SHARE` of the segment, and shrinking only where they would not fit there. Its
+/// panel reaches up over the rest of the segment and the crease (`cover_height`): the app's
+/// content ends at the crease, and no key straddles it. A crease outside the viewport, or one
+/// with no room for keys below it, leaves the keyboard at the bottom.
+pub fn compute_docked_metrics(
+    viewport_w: f64,
+    viewport_h: f64,
+    safe: SafeAreaInsets,
+    dock: KeyboardDock,
+    has_suggestions: bool,
+) -> KeyboardMetrics {
+    let m = compute_metrics(viewport_w, viewport_h, safe, has_suggestions);
+    let KeyboardDock::BelowCrease { crease_top, segment_top } = dock else { return m };
+    let segment_height = m.viewport_height - segment_top;
+    if !(crease_top > 0.0 && segment_top >= crease_top && segment_height > 0.0) {
+        return m;
+    }
+    let around = m.suggestion_height + m.pad_top + m.pad_bottom + 3.0 * m.gap;
+    let grown = ((segment_height * DOCKED_SEGMENT_SHARE - around) / 4.0).min(MAX_DOCKED_ROW_HEIGHT).max(m.row_height);
+    let row_height = grown.min((segment_height - around) / 4.0);
+    if !(row_height > 0.0) {
+        return m;
+    }
+    let (keyboard_width, origin_x) = key_track(m.viewport_width, safe, MAX_DOCKED_KEYBOARD_WIDTH);
+    let keys_height = 4.0 * row_height + 3.0 * m.gap;
+    let total_height = m.viewport_height - crease_top;
+    KeyboardMetrics {
+        keyboard_width,
+        origin_x,
+        row_height,
+        keys_height,
+        cover_height: total_height - (m.suggestion_height + m.pad_top + keys_height + m.pad_bottom),
+        total_height,
+        ..m
     }
 }
 
@@ -252,13 +351,16 @@ const AT_KEY: KeyKind = KeyKind::Flick {
     down: Some(FlickAction::Punctuation("!")),
 };
 
+/// The menu key: a tap changes layer; up the other layer, right the emojis, down hides, and
+/// left dictates where the app has dictation, else pastes (a touch browser offers no Paste of
+/// its own over the canvas).
 fn menu_key(label: &'static str, to: Layer, up: Layer, up_label: &'static str, has_dictate: bool) -> KeyKind {
     KeyKind::Flick {
         label,
-        hint: if has_dictate { "\u{1F3A4} \u{b7} \u{1F600}" } else { "\u{1F600}" },
+        hint: if has_dictate { "\u{1F3A4} \u{b7} \u{1F600}" } else { "\u{1F4CB} \u{b7} \u{1F600}" },
         teal: false,
         center: FlickAction::Layer(to, label),
-        left: if has_dictate { Some(FlickAction::Dictate) } else { None },
+        left: Some(if has_dictate { FlickAction::Dictate } else { FlickAction::Paste }),
         up: Some(FlickAction::Layer(up, up_label)),
         right: Some(FlickAction::Emoji),
         down: Some(FlickAction::Hide),

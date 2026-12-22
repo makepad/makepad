@@ -254,7 +254,7 @@ impl VirtualKeyboard {
             words.push((other.clone(), other.clone(), false));
         }
         let h = (metrics.suggestion_height - 6.0).max(12.0);
-        let y = top + 3.0;
+        let y = top + metrics.strip_top() + 3.0;
         let mut x = metrics.origin_x + metrics.pad_x;
         let right = metrics.origin_x + metrics.keyboard_width - metrics.pad_x;
         let size = 14.0;

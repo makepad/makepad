@@ -31,7 +31,7 @@ use std::mem::ManuallyDrop;
 /// How we draw glyphs that have outlines. Color glyphs like emoji always come from the atlas.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum GlyphRendering {
-    /// Slug at every size, on every platform.
+    /// Native coverage for small, low-density text. Otherwise Slug or the backend's atlas.
     #[default]
     PlatformDefault,
     /// The GPU draws every glyph from its outline's curves.
@@ -111,8 +111,7 @@ pub struct Fonts {
     slug_band_texture: Texture,
     #[cfg(target_arch = "wasm32")]
     slug_atlas: SlugAtlas,
-    /// Outline glyphs at or above this size draw as slug curves, smaller ones from the
-    /// SDF/MSDF atlas. 0 (the default when the backend does not prefer SDF): all text is slug.
+    /// Outside native coverage, outline glyphs at or above this size draw as Slug curves.
     slug_min_dpxs_per_em: f32,
     prefer_sdf_text: bool,
     glyph_rendering: GlyphRendering,
@@ -328,6 +327,20 @@ impl Fonts {
         &self.slug_band_texture
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn coverage_size(&self, dpi: f64, dpxs_per_em: f32) -> Option<f32> {
+        if self.glyph_rendering != GlyphRendering::PlatformDefault || (dpi >= 2.0 && !self.prefer_sdf_text) {
+            return None;
+        }
+        // Equivalent point sizes and font scales can differ by a few ulps.
+        // Round only the strike key, well below a texel, before choosing a
+        // renderer or fitting edges. Layout keeps the original advances.
+        let size = (dpxs_per_em * 32768.0).round() / 32768.0;
+        // Dense displays keep their continuous outlines, except for tiny atlas text.
+        (makepad_font_core::raster::supports_native_coverage(size) && (dpi < 2.0 || size <= 20.0))
+            .then_some(size)
+    }
+
     pub fn should_use_slug_glyph(&self, dpxs_per_em: f32) -> bool {
         dpxs_per_em >= self.slug_min_dpxs_per_em
     }
@@ -343,8 +356,8 @@ impl Fonts {
     }
 
     /// Selects the SDF/MSDF atlas for outline glyphs below `dpxs_per_em` (`f32::INFINITY`: the
-    /// atlas at every size; `outline_rasterization_mode` picks SDF or MSDF). Slug is the default
-    /// at every size (0).
+    /// atlas at every size; `outline_rasterization_mode` picks SDF or MSDF). This threshold
+    /// applies outside native coverage.
     pub fn set_slug_min_dpxs_per_em(&mut self, dpxs_per_em: f32) {
         self.slug_min_dpxs_per_em = dpxs_per_em.max(0.0);
     }
@@ -967,6 +980,9 @@ mod tests {
         assert!(!slug_cx.prefers_sdf_text());
         let slug_fonts = super::Fonts::new(&mut slug_cx, super::layouter::Settings::default());
         assert_eq!(slug_fonts.slug_min_dpxs_per_em, 0.0);
+        assert_eq!(slug_fonts.coverage_size(1.0, 32.0_f32.next_up()), Some(32.0));
+        assert_eq!(slug_fonts.coverage_size(1.0, 32.001), None);
+        assert_eq!(slug_fonts.coverage_size(2.0, 24.0), None);
 
         let mut sdf_cx = crate::makepad_platform::Cx::new(Box::new(|_, _| {}));
         sdf_cx.hal_attach_session(HalInfo {
@@ -977,10 +993,19 @@ mod tests {
         assert!(sdf_cx.prefers_sdf_text());
         let mut sdf_fonts = super::Fonts::new(&mut sdf_cx, super::layouter::Settings::default());
         assert!(sdf_fonts.slug_min_dpxs_per_em.is_infinite());
+        assert_eq!(sdf_fonts.coverage_size(1.25, 24.0), Some(24.0));
+        assert_eq!(sdf_fonts.coverage_size(2.0, 20.0), Some(20.0));
+        assert_eq!(sdf_fonts.coverage_size(2.0, 24.0), None);
 
+        for mode in [super::GlyphRendering::Atlas, super::GlyphRendering::Hybrid] {
+            sdf_fonts.apply_glyph_rendering(mode);
+            assert_eq!(sdf_fonts.coverage_size(1.0, 16.0), None);
+        }
         sdf_fonts.apply_glyph_rendering(super::GlyphRendering::Slug);
         assert_eq!(sdf_fonts.slug_min_dpxs_per_em, 0.0);
+        assert_eq!(sdf_fonts.coverage_size(1.0, 16.0), None);
         sdf_fonts.apply_glyph_rendering(super::GlyphRendering::PlatformDefault);
         assert!(sdf_fonts.slug_min_dpxs_per_em.is_infinite());
+        assert_eq!(sdf_fonts.coverage_size(1.0, 16.0), Some(16.0));
     }
 }

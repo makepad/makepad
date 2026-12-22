@@ -18,7 +18,7 @@ pub use makepad_font_core::raster::{
     AtlasKind, GlyphSource, MsdfComplexitySettings, MsdfResolutionSettings, OutlineRasterizationMode,
     OutlineSdf, RasterizedGlyph, Settings,
 };
-use makepad_font_core::raster::{plan_color, plan_outline_sdf, COLOR_PADDING};
+use makepad_font_core::raster::{plan_color, plan_outline_raster, COLOR_PADDING};
 
 /// Frames a glyph may go undrawn before the session lets go of its atlas slot.
 const IDLE_FRAMES: u64 = 600;
@@ -398,9 +398,9 @@ impl GlyphClient {
                         plan.dpxs_per_em,
                     )
                 } else {
-                    let plan = plan_outline_sdf(font, glyph, dpxs, settings)?;
+                    let plan = plan_outline_raster(font, glyph, dpxs, settings, kind == wire::kind::COVERAGE)?;
                     (
-                        plan.key.size,
+                        plan.image_size(),
                         plan.padding,
                         plan.origin_in_dpxs,
                         plan.dpxs_per_em,
@@ -447,6 +447,7 @@ impl GlyphClient {
             atlas_kind: match e.atlas_kind {
                 wire::glyph::COLOR => AtlasKind::Color,
                 wire::glyph::MSDF => AtlasKind::Msdf,
+                wire::glyph::COVERAGE => AtlasKind::Coverage { phases: (e.size_h as u8).max(1) },
                 _ => AtlasKind::Grayscale,
             },
             atlas_image_bounds: Rect::new(Point::new(e.rect[0] as usize, e.rect[1] as usize), Size::new(e.rect[2] as usize, e.rect[3] as usize)),
@@ -870,6 +871,10 @@ impl Rasterizer {
             .raster(font, glyph_id, dpxs_per_em, kind, &self.settings)
     }
 
+    pub(crate) fn rasterize_coverage(&mut self, font: &Font, glyph: GlyphId, dpxs: f32) -> Option<RasterizedGlyph> {
+        self.client.raster(font, glyph, dpxs, wire::kind::COVERAGE, &self.settings)
+    }
+
     /// See `GlyphClient::get_or_request_outline_sdf`. Sizes below the minimum all use the same
     /// atlas image, so they all ask for it at the minimum.
     pub fn get_or_queue_glyph_outline_sdf(&mut self, font: &Font, glyph_id: GlyphId, dpxs_per_em: f32) -> OutlineSdf {
@@ -914,6 +919,38 @@ mod tests {
             glyph, dpxs_bits: size.to_bits(), kind: wire::kind::SDF, atlas_kind: wire::glyph::GRAY, plane: 0,
             rect: [8, 8, 12, 14], padding: 2, origin: [1.0, 9.0], scale: size, size_h: 0.0, slot, slot_gen: 1, replaces: 0, replaces_gen: 0,
         }
+    }
+
+    #[test]
+    fn coverage_answer_keeps_native_metrics_and_plane() {
+        let font = instance(0xB0, 400.0);
+        let mut rasterizer = Rz::new(Settings::default());
+        let pending = rasterizer.rasterize_coverage(&font, 44, 11.5).unwrap();
+        let local = pending.source.font;
+        assert_eq!(pending.atlas_kind, AtlasKind::Unresolved);
+        assert_eq!((pending.dpxs_per_em, pending.atlas_image_padding), (11.5, 1));
+        assert_eq!(rasterizer.client.take_outbox().requests, [(local, wire::kind::COVERAGE, vec![(44, 11.5)])]);
+        let size = pending.atlas_image_bounds.size;
+        let answer = HalGlyphEntry {
+            kind: wire::kind::COVERAGE, atlas_kind: wire::glyph::COVERAGE, plane: 2, padding: 1,
+            rect: [8, 8, size.width as u32, size.height as u32], size_h: 2.0, ..entry(44, 11.5, 7)
+        };
+        // A single-cell host leaves size_h zero. Never sample its neighbour.
+        let single = rasterizer.client.rasterized(&HalGlyphEntry { size_h: 0.0, ..answer });
+        assert_eq!(single.atlas_kind, AtlasKind::Coverage { phases: 1 });
+        rasterizer.client.on_ready(local, &wire::read_entries(&wire::pack_entries(&[answer]), 1));
+        let ready = rasterizer.refresh_glyph(pending);
+        assert_eq!((ready.atlas_kind, ready.atlas_plane), (AtlasKind::Coverage { phases: 2 }, 2));
+        assert_eq!(ready.atlas_image_bounds.size, size);
+        assert_eq!(ready.source, pending.source);
+        // A neighbouring strike can stand in. Preserve its true scale so
+        // the vertex shader won't snap a scaled bitmap to the device grid.
+        let stand_in = rasterizer.rasterize_coverage(&font, 44, 13.0).unwrap();
+        assert_eq!(stand_in.dpxs_per_em, 11.5);
+        assert_eq!(stand_in.atlas_image_bounds, ready.atlas_image_bounds);
+        assert_eq!(stand_in.source.dpxs_bits, 13.0f32.to_bits());
+        assert_eq!(rasterizer.client.take_outbox().requests, [(local, wire::kind::COVERAGE, vec![(44, 13.0)])]);
+        assert_eq!(rasterizer.rasterize_glyph(&font, 44, 11.5).unwrap().dpxs_per_em, 32.0);
     }
 
     /// A glyph kept from a draw while it was still on its way (a prepared run a widget caches,

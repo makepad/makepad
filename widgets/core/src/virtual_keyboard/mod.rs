@@ -24,12 +24,13 @@ mod tests;
 pub use emoji::{EmojiCategory, EMOJI_CATEGORIES};
 pub use engine::{KeyboardEngine, PanelMode, PressView, ShiftState, VirtualKeyboardOutput};
 pub use layout::{
-    compute_metrics, flick_direction, key_at, layout_layer, EmojiPanelLayout, FlickAction, FlickDir, KeyKind, KeyRect,
-    KeyboardMetrics, Layer as VirtualKeyboardLayer,
+    compute_docked_metrics, compute_metrics, flick_direction, key_at, layout_layer, EmojiPanelLayout, FlickAction, FlickDir,
+    KeyKind, KeyRect, KeyboardDock, KeyboardMetrics, Layer as VirtualKeyboardLayer,
 };
 pub use predict::{InlineKind, InlineOffer, Predictor};
 pub use render::{script_mod, DrawKeyboardBackdrop, DrawVirtualKeyboardKey};
 
+use crate::makepad_platform::display_context::FoldHinge;
 use crate::makepad_platform::event::{Ease, TouchState, TouchUpdateEvent};
 use crate::makepad_draw::*;
 use std::collections::HashSet;
@@ -127,7 +128,13 @@ pub struct VirtualKeyboard {
     #[rust]
     viewport: Vec2d,
     #[rust]
-    safe_bottom: f64,
+    safe_area: SafeAreaInsets,
+    /// At the bottom, or in the bottom segment of a fold bent along a horizontal crease.
+    #[rust]
+    dock: KeyboardDock,
+    /// The clipboard read a Paste asked for (`Cx::read_clipboard`), 0 for none.
+    #[rust]
+    paste_read: u64,
     /// The suggestion chips last drawn, with the word each puts in.
     #[rust]
     chips: Vec<(Rect, String)>,
@@ -229,7 +236,7 @@ impl VirtualKeyboard {
         let (vocab, vocab_rev) = cx.keyboard.ime_vocabulary();
         let key = (config, synced.then_some(state.revision), vocab_rev);
         let before = self.engine.metrics().total_height;
-        self.engine.resize(self.viewport.x, self.viewport.y, self.safe_bottom);
+        self.engine.resize(self.viewport.x, self.viewport.y, self.safe_area, self.dock);
         let changed = self.context_key != Some(key);
         if changed {
             self.context_key = Some(key);
@@ -245,12 +252,13 @@ impl VirtualKeyboard {
     ///
     /// Called for the events that can change it. A close found here waits for the next draw: a
     /// field handing the focus to another hides the keyboard for a moment, and the new field
-    /// shows it again when it draws.
-    pub fn sync_ime_visibility(&mut self, cx: &mut Cx, viewport: Vec2d, safe_bottom: f64) {
-        self.reconcile(cx, viewport, safe_bottom, false);
+    /// shows it again when it draws. A window bent along a horizontal crease (`hinge`) gets
+    /// the keyboard in its bottom segment, its reported height reaching up to the crease.
+    pub fn sync_ime_visibility(&mut self, cx: &mut Cx, viewport: Vec2d, safe_area: SafeAreaInsets, hinge: Option<FoldHinge>) {
+        self.reconcile(cx, viewport, safe_area, hinge, false);
     }
 
-    fn reconcile(&mut self, cx: &mut Cx, viewport: Vec2d, safe_bottom: f64, settled: bool) {
+    fn reconcile(&mut self, cx: &mut Cx, viewport: Vec2d, safe_area: SafeAreaInsets, hinge: Option<FoldHinge>, settled: bool) {
         if !cx.keyboard.uses_renderstack_keyboard() && self.anim_state == VirtualKeyboardAnim::Closed {
             return;
         }
@@ -261,7 +269,8 @@ impl VirtualKeyboard {
         if viewport.x > 0.0 && viewport.y > 0.0 {
             self.viewport = viewport;
         }
-        self.safe_bottom = safe_bottom.max(0.0);
+        self.safe_area = safe_area;
+        self.dock = KeyboardDock::for_hinge(hinge);
         let height_before = self.engine.metrics().total_height;
         let changed = self.sync_engine(cx);
         match self.anim_state {
@@ -276,7 +285,7 @@ impl VirtualKeyboard {
             VirtualKeyboardAnim::Open => {
                 let height = self.engine.metrics().total_height;
                 if height != height_before {
-                    // The suggestion strip came or went, or the viewport turned.
+                    // The suggestion strip came or went, the viewport turned, or it folded.
                     let time = cx.seconds_since_app_start();
                     Self::announce(cx, VirtualKeyboardEvent::DidShow { time, height });
                 }
@@ -375,7 +384,10 @@ impl VirtualKeyboard {
     }
 
     fn on_strip(&self, local_y: f64) -> bool {
-        self.engine.panel() == PanelMode::Keys && local_y >= 0.0 && local_y < self.engine.metrics().suggestion_height
+        let metrics = self.engine.metrics();
+        self.engine.panel() == PanelMode::Keys
+            && local_y >= metrics.strip_top()
+            && local_y < metrics.strip_top() + metrics.suggestion_height
     }
 
     fn pointer_down(&mut self, cx: &mut Cx, id: u64, abs: Vec2d, now: f64) -> Vec<VirtualKeyboardOutput> {
@@ -431,6 +443,16 @@ impl VirtualKeyboard {
         if let Some(frame) = self.next_frame.is_event(event) {
             self.step_slide(cx, frame.time);
             return InterceptResult::NotHandled;
+        }
+        // The clipboard a Paste read goes in as the platform's own paste does.
+        if let Event::Clipboard(e) = event {
+            if self.paste_read != 0 && e.request == self.paste_read {
+                self.paste_read = 0;
+                if let Some(input) = e.content.text.clone().filter(|text| !text.is_empty()) {
+                    cx.push_synthetic_event(Event::TextInput(TextInputEvent { input, was_paste: true, ..Default::default() }));
+                }
+                return InterceptResult::Consumed;
+            }
         }
         if let Some(timer) = self.repeat_timer.is_event(event) {
             self.repeat_timer = Timer::empty();
@@ -538,12 +560,19 @@ impl VirtualKeyboard {
 
     /// The keyboard's part of `Window::handle_event`: follows the focused field on the events
     /// that can change it, then takes what is the keyboard's.
-    pub fn handle_window_event(&mut self, cx: &mut Cx, event: &Event, viewport: Vec2d, safe_bottom: f64) -> InterceptResult {
+    pub fn handle_window_event(
+        &mut self,
+        cx: &mut Cx,
+        event: &Event,
+        viewport: Vec2d,
+        safe_area: SafeAreaInsets,
+        hinge: Option<FoldHinge>,
+    ) -> InterceptResult {
         if matches!(
             event,
             Event::Actions(_) | Event::TouchUpdate(_) | Event::KeyFocus(_) | Event::PhysicalKeyboard(_) | Event::WindowGeomChange(_)
         ) {
-            self.sync_ime_visibility(cx, viewport, safe_bottom);
+            self.sync_ime_visibility(cx, viewport, safe_area, hinge);
         }
         self.intercept_event(cx, event)
     }
@@ -613,18 +642,21 @@ impl VirtualKeyboard {
                 }
                 // No dictation hook in the core widgets: the engine offers no dictation key.
                 VirtualKeyboardOutput::Dictate => {}
+                // Asked in the tap's own turn: a browser reads the clipboard only in the
+                // user's gesture.
+                VirtualKeyboardOutput::Paste => self.paste_read = cx.read_clipboard(),
             }
         }
     }
 
     /// Draws the keyboard into its own last overlay list, over the window's body and its
     /// overlays. Call it from `Window::end`, right before the window's overlay ends.
-    pub fn draw_overlay(&mut self, cx: &mut Cx2d, viewport: Vec2d, safe_bottom: f64) {
+    pub fn draw_overlay(&mut self, cx: &mut Cx2d, viewport: Vec2d, safe_area: SafeAreaInsets, hinge: Option<FoldHinge>) {
         if !self.drawn && self.anim_state == VirtualKeyboardAnim::Closed && !cx.keyboard.uses_renderstack_keyboard() {
             return;
         }
         // The fields drew this frame: whether one wants the keyboard is settled now.
-        self.reconcile(cx, viewport, safe_bottom, true);
+        self.reconcile(cx, viewport, safe_area, hinge, true);
         if self.anim_state == VirtualKeyboardAnim::Closed {
             if self.drawn {
                 self.draw_list.begin_overlay_last(cx);

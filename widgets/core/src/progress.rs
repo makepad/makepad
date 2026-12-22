@@ -937,9 +937,13 @@ impl ProgressBar {
 
     /// Set the target. A value at or above the shown one eases there; a
     /// lower one snaps, because the easing only ever runs forward. Any
-    /// negative value is indeterminate and snaps too.
+    /// negative value is indeterminate and snaps too. The same value again
+    /// changes nothing: an ease under way runs on from where it started.
     pub fn set_value(&mut self, cx: &mut Cx, value: f64) {
         let value = if value < 0.0 { -1.0 } else { value.min(1.0) };
+        if value == self.value {
+            return;
+        }
         let was = self.value;
         self.value = value;
         self.aim(cx.seconds_since_app_start());
@@ -1243,6 +1247,9 @@ impl ProgressRing {
 
     pub fn set_value(&mut self, cx: &mut Cx, value: f64) {
         let value = if value < 0.0 { -1.0 } else { value.min(1.0) };
+        if value == self.value {
+            return;
+        }
         let was = self.value;
         self.value = value;
         self.aim(cx.seconds_since_app_start());
@@ -1552,6 +1559,9 @@ impl Gauge {
     /// eases in BOTH directions, because a needle that jumps down reads as
     /// a fault, not a reset.
     pub fn set_value(&mut self, cx: &mut Cx, value: f64) {
+        if value == self.value {
+            return;
+        }
         self.value = value;
         self.aim(cx.seconds_since_app_start());
         if self.ease.running {
@@ -2022,6 +2032,31 @@ mod tests {
         assert!(ease.step(10.3, 0.25, 0.6).is_none());
         assert!(!ease.running);
         assert!(ease.step(10.4, 0.25, 0.6).is_none());
+    }
+
+    /// The same value again leaves an ease under way alone: a caller that
+    /// repeats its value on every update must not hold the bar back.
+    #[test]
+    fn the_same_value_again_leaves_the_ease_alone() {
+        crate::on_test_cx(|| {
+            let mut cx = crate::checkout_test_cx();
+            let widget = cx.with_vm(|vm| {
+                let value = crate::script_eval!(vm, {
+                    use mod.widgets.*
+                    ProgressBar{}
+                });
+                WidgetRef::script_from_value(vm, value)
+            });
+            let mut bar = widget.borrow_mut::<ProgressBar>().unwrap();
+            bar.drawn = true;
+            bar.set_value(&mut cx, 0.48);
+            assert!(bar.ease.running && bar.ease.from == 0.0, "a value ahead eases there");
+            bar.ease.started = -1.0;
+            bar.set_value(&mut cx, 0.48);
+            assert!(bar.ease.running && bar.ease.started == -1.0, "the same value started the ease again");
+            bar.set_value(&mut cx, 0.72);
+            assert!(bar.ease.running && bar.ease.started >= 0.0 && bar.value == 0.72, "a new value aims again");
+        });
     }
 
     #[test]

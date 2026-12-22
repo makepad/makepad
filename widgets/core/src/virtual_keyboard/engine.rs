@@ -12,11 +12,11 @@
 
 use super::emoji::EMOJI_CATEGORIES;
 use super::layout::{
-    compute_metrics, default_layer, flick_direction, key_at, layout_emoji_panel, layout_layer, EmojiPanelLayout, FlickAction,
-    FlickDir, KeyKind, KeyRect, KeyboardMetrics, Layer,
+    compute_docked_metrics, compute_metrics, default_layer, flick_direction, key_at, layout_emoji_panel, layout_layer,
+    EmojiPanelLayout, FlickAction, FlickDir, KeyKind, KeyRect, KeyboardDock, KeyboardMetrics, Layer,
 };
 use super::predict::{InlineOffer, Predictor};
-use crate::makepad_platform::event::ImeAction;
+use crate::makepad_platform::event::{ImeAction, SafeAreaInsets};
 use crate::makepad_platform::ime::{
     AutoCapitalize, AutoCorrect, ImeTextState, ImeVocabulary, InputMode, ReturnKeyType, TextInputConfig,
 };
@@ -78,6 +78,8 @@ pub enum VirtualKeyboardOutput {
     Submit(ImeAction),
     Dismiss,
     Dictate,
+    /// Paste the clipboard into the field (the host reads it).
+    Paste,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -284,7 +286,7 @@ pub struct KeyboardEngine {
     config: TextInputConfig,
     text_snapshot: Option<Mirror>,
     text_revision: Option<u64>,
-    viewport: (f64, f64, f64),
+    viewport: (f64, f64, SafeAreaInsets, KeyboardDock),
     has_dictate: bool,
     now: f64,
     gravity_token: String,
@@ -300,7 +302,7 @@ impl Default for KeyboardEngine {
 
 impl KeyboardEngine {
     pub fn new() -> Self {
-        let viewport = (390.0, 844.0, 0.0);
+        let viewport = (390.0, 844.0, SafeAreaInsets::default(), KeyboardDock::Bottom);
         let config = TextInputConfig::default();
         let metrics = compute_metrics(viewport.0, viewport.1, viewport.2, false);
         let keys = layout_layer(&metrics, Layer::Abc, config.soft_keyboard.input_mode, false);
@@ -491,16 +493,16 @@ impl KeyboardEngine {
         self.gravity = None;
     }
 
-    pub fn resize(&mut self, viewport_w: f64, viewport_h: f64, safe_bottom: f64) {
-        if self.viewport != (viewport_w, viewport_h, safe_bottom) {
-            self.viewport = (viewport_w, viewport_h, safe_bottom);
+    pub fn resize(&mut self, viewport_w: f64, viewport_h: f64, safe: SafeAreaInsets, dock: KeyboardDock) {
+        if self.viewport != (viewport_w, viewport_h, safe, dock) {
+            self.viewport = (viewport_w, viewport_h, safe, dock);
             self.relayout();
         }
     }
 
     fn relayout(&mut self) {
-        let (w, h, safe_bottom) = self.viewport;
-        self.metrics = compute_metrics(w, h, safe_bottom, self.predictions_on());
+        let (w, h, safe, dock) = self.viewport;
+        self.metrics = compute_docked_metrics(w, h, safe, dock, self.predictions_on());
         self.keys = layout_layer(&self.metrics, self.layer, self.config.soft_keyboard.input_mode, self.has_dictate);
     }
 
@@ -759,6 +761,7 @@ impl KeyboardEngine {
             }
             FlickAction::Emoji => self.panel = PanelMode::Emoji { category: 0, scroll_y: 0 },
             FlickAction::Dictate => self.emit(VirtualKeyboardOutput::Dictate),
+            FlickAction::Paste => self.emit(VirtualKeyboardOutput::Paste),
             FlickAction::Layer(layer, _) => self.to_layer(layer),
         }
     }

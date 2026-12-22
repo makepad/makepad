@@ -139,10 +139,43 @@ script_mod! {
         // The glyph's atlas texels as UVs of the atlas as it is now, so a draw recorded before
         // the atlas grew still samples its glyph. `t`, `t_min` and `t_max` are UVs.
         set_atlas_uvs: fn(p: vec2) {
+            self.set_phase_uvs(p, 0.0)
+        }
+
+        set_phase_uvs: fn(p: vec2, phase: float) {
             let atlas_size = self.color_texture.size()
-            self.t_min = self.atlas_min / atlas_size
-            self.t_max = self.atlas_max / atlas_size
+            let offset = vec2(phase * (self.atlas_max.x - self.atlas_min.x), 0.0)
+            self.t_min = (self.atlas_min + offset) / atlas_size
+            self.t_max = (self.atlas_max + offset) / atlas_size
             self.t = mix(self.t_min, self.t_max, p)
+        }
+
+        // Snap after layout, scrolling and translation. A scaled stand-in or
+        // transformed bitmap needs interpolation and keeps its original position.
+        glyph_position: fn(dpi: float) -> vec3 {
+            let baseline = self.rect_pos.y + self.baseline_y + self.draw_list.view_shift.y
+            if self.texture_index < -1.5 {
+                let m = self.draw_list.view_transform
+                let ex = m * vec4(1.0, 0.0, 0.0, 0.0) - vec4(1.0, 0.0, 0.0, 0.0)
+                let ey = m * vec4(0.0, 1.0, 0.0, 0.0) - vec4(0.0, 1.0, 0.0, 0.0)
+                let delta = self.rect_size * dpi - (self.atlas_max - self.atlas_min)
+                if dot(ex, ex) + dot(ey, ey) + dot(delta, delta) < 0.000001 {
+                    // Align both the pen baseline and the bitmap grid, including
+                    // the fractional bearing between the two.
+                    let shift = self.draw_list.view_shift + (m * vec4(0.0, 0.0, 0.0, 1.0)).xy
+                    let pen = self.rect_pos + vec2(0.0, self.baseline_y) + shift
+                    let phases = -self.texture_index - 1.0
+                    // Scaling and accumulating advances can put the same pen
+                    // a few ulps either side of an exact phase tie.
+                    let device = pen * dpi * vec2(phases, 1.0)
+                    let cell = floor(device + vec2(0.5 + abs(device.x) * #(f32::EPSILON * 4.0), 0.5))
+                    let x = floor((cell.x + 0.5) / phases)
+                    let snapped = vec2(x, cell.y - floor(self.baseline_y * dpi + 0.5)) / dpi
+                    return vec3(snapped - shift, cell.x - x * phases)
+                }
+                return vec3(self.rect_pos, 0.0)
+            }
+            return vec3(self.rect_pos.x, self.rect_pos.y + floor(baseline * dpi + 0.5) / dpi - baseline, 0.0)
         }
 
         slug_curve_offset: fn() -> float {
@@ -180,39 +213,57 @@ script_mod! {
             self.fb0 = depth_clip(self.world, self.pixel(), self.depth_clip);
         }
 
+        // A mild S curve for partially covered pixels. Compensate for encoded
+        // blending in opposite directions on light and dark strokes. Both
+        // endpoints stay fixed so the border is clear and solids keep their color.
+        native_coverage: fn(p, color) {
+            let half_texel = vec2(0.5) / self.grayscale_texture.size()
+            let uv = clamp(p, self.t_min + half_texel, self.t_max - half_texel)
+            let a = self.gray_sample(uv, self.atlas_plane)
+            let luma = dot(color.rgb, vec3(0.299, 0.587, 0.114))
+            let bias = (luma - 0.5) * self.sdf_luma_bias * 12.0
+            return clamp(a + a * (1.0 - a) * ((a - 0.5) * 1.25 + bias), 0.0, 1.0)
+        }
+
+        // Theme shaders can also call these with their own sampling offsets.
+        sdf: fn(scale, p, color) {
+            if self.texture_index < -1.5 {
+                return self.native_coverage(p, color)
+            }
+            let half_texel = vec2(0.5) / self.grayscale_texture.size()
+            return self.field_coverage(scale, p, color, self.atlas_plane, self.t_min + half_texel, self.t_max - half_texel)
+        }
+
+        msdf: fn(scale, p, color) {
+            let half_texel = vec2(0.5) / self.msdf_texture.size()
+            return self.field_coverage(scale, p, color, 3.0, self.t_min + half_texel, self.t_max - half_texel)
+        }
+
         sample_text_pixel: fn() {
+            if self.texture_index < -1.5 {
+                let c = self.get_color()
+                return self.native_coverage(self.t.xy, c) * vec4(c.rgb * c.a, c.a)
+            }
             if self.texture_index < -0.5 {
                 return self.color_texture.sample(vec2(0.5, 0.5) / self.color_texture.size())
             }
-            if self.texture_index < 0.5 {
-                let dxt = length(dFdx(self.t))
-                let dyt = length(dFdy(self.t))
-                let c = self.get_color()
-                let scale = (dxt + dyt) * self.grayscale_texture.size().x * 0.5
-                let tex_size = self.grayscale_texture.size()
-                let half_texel = vec2(0.5 / tex_size.x, 0.5 / tex_size.y)
-                let p = clamp(self.t.xy, self.t_min + half_texel, self.t_max - half_texel)
-                let s = self.sdf(scale, p, c)
-                return s * vec4(c.rgb * c.a, c.a)
-            } else if self.texture_index < 1.5 {
+            if self.texture_index > 2.5 {
+                return self.sample_slug_pixel()
+            }
+            if self.texture_index > 0.5 && self.texture_index < 1.5 {
                 let tex_size = self.color_texture.size()
                 let half_texel = vec2(0.5 / tex_size.x, 0.5 / tex_size.y)
                 let p = clamp(self.t.xy, self.t_min + half_texel, self.t_max - half_texel)
                 let c = self.color_texture.sample(p)
                 return vec4(c.rgb * c.a, c.a)
-            } else if self.texture_index < 2.5 {
-                let dxt = length(dFdx(self.t))
-                let dyt = length(dFdy(self.t))
-                let c = self.get_color()
-                let scale = (dxt + dyt) * self.msdf_texture.size().x * 0.5
-                let tex_size = self.msdf_texture.size()
-                let half_texel = vec2(0.5 / tex_size.x, 0.5 / tex_size.y)
-                let p = clamp(self.t.xy, self.t_min + half_texel, self.t_max - half_texel)
-                let s = self.msdf(scale, p, c)
-                return s * vec4(c.rgb * c.a, c.a)
-            } else {
-                return self.sample_slug_pixel()
             }
+            let size = self.grayscale_texture.size()
+            let scale = (length(dFdx(self.t) * size) + length(dFdy(self.t) * size)) * 0.5
+            let half_texel = vec2(0.5) / size
+            let plane = if self.texture_index < 0.5 {self.atlas_plane} else {3.0}
+            let c = self.get_color()
+            let s = self.field_coverage(scale, self.t, c, plane, self.t_min + half_texel, self.t_max - half_texel)
+            return s * vec4(c.rgb * c.a, c.a)
         }
 
         pixel: fn() {
@@ -237,8 +288,8 @@ pub(crate) mod platform_text_override {
             mod.draw._DrawTextOverride = {
                 vertex: fn() {
                     let dpi = max(self.draw_pass.dpi_factor, 0.0001)
-                    let baseline = self.rect_pos.y + self.baseline_y + self.draw_list.view_shift.y
-                    let quad_pos = vec2(self.rect_pos.x, self.rect_pos.y + floor(baseline * dpi + 0.5) / dpi - baseline)
+                    let glyph = self.glyph_position(dpi)
+                    let quad_pos = glyph.xy
 
                     let p_raster = mix(quad_pos, quad_pos + self.rect_size, self.geom.pos)
                     let p_clipped_raster = clamp(
@@ -249,7 +300,7 @@ pub(crate) mod platform_text_override {
                     let p_normalized_raster = (p_clipped_raster - self.draw_list.view_shift - quad_pos) / self.rect_size
 
                     self.pos = p_normalized_raster
-                    self.set_atlas_uvs(p_normalized_raster.xy)
+                    self.set_phase_uvs(p_normalized_raster.xy, glyph.z)
                     self.world = self.draw_list.view_transform * vec4(
                         p_clipped_raster.x,
                         p_clipped_raster.y,
@@ -278,11 +329,9 @@ pub(crate) mod platform_text_override {
                 vertex: fn() {
                     let use_slug = if self.texture_index > 2.5 {1.0} else {0.0}
 
-                    // The baseline on a device pixel, where it lands after layout and scrolling: the
-                    // glyph moves by less than half a device pixel, and a row's glyphs all alike.
                     let dpi = max(self.draw_pass.dpi_factor, 0.0001)
-                    let baseline = self.rect_pos.y + self.baseline_y + self.draw_list.view_shift.y
-                    let quad_pos = vec2(self.rect_pos.x, self.rect_pos.y + floor(baseline * dpi + 0.5) / dpi - baseline)
+                    let glyph = self.glyph_position(dpi)
+                    let quad_pos = glyph.xy
 
                     let p_raster = mix(quad_pos, quad_pos + self.rect_size, self.geom.pos)
                     let p_clipped_raster = clamp(
@@ -319,7 +368,7 @@ pub(crate) mod platform_text_override {
                     )
 
                     self.pos = mix(p_normalized_raster, pos_slug, use_slug)
-                    self.set_atlas_uvs(p_normalized_raster.xy)
+                    self.set_phase_uvs(p_normalized_raster.xy, glyph.z)
                     let final_pos = mix(p_clipped_raster, p_clipped_slug, use_slug)
                     self.world = self.draw_list.view_transform * vec4(
                         final_pos.x,
@@ -556,8 +605,8 @@ pub struct DrawText {
     pub stem_darken_max: f32,
 }
 
-/// A glyph as it draws: slug curves (outline text) or an atlas image (colour/bitmap glyphs,
-/// and outline text when the SDF/MSDF atlas is selected for its size).
+/// A glyph as it draws, either Slug curves or an atlas image (native
+/// coverage, a distance field or a colour bitmap).
 #[derive(Clone, Copy, Debug)]
 pub enum PreparedGlyph {
     Raster(RasterizedGlyph),
@@ -597,16 +646,10 @@ fn note_glyph_uses(cx: &mut Cx2d) {
     }
 }
 
-/// How a laid-out glyph draws at `dpxs_per_em`: slug curves for outline glyphs (unless the
-/// SDF/MSDF atlas is selected for this size), the atlas for colour/bitmap glyphs and outlines slug
-/// cannot hold. A glyph without an outline or image (a space) is nothing: it never asks the host
-/// for an atlas image. Also answers the slug generation a draw must upload (web), or 0.
-fn prepare_glyph(cx: &mut Cx2d, glyph: &LaidoutGlyph, dpxs_per_em: f32) -> (Option<PreparedGlyph>, u64) {
-    prepare_glyph_with(cx, glyph, dpxs_per_em, false)
-}
-
-/// [`prepare_glyph`]; `force_slug` draws outline glyphs as slug curves whatever the policy.
-fn prepare_glyph_with(
+/// Choose native coverage, Slug or a distance field for the final device size.
+/// Embedded bitmaps keep their own strike. The second result is the Slug
+/// generation the draw must upload on the web, or zero.
+fn prepare_glyph(
     cx: &mut Cx2d,
     glyph: &LaidoutGlyph,
     dpxs_per_em: f32,
@@ -617,6 +660,14 @@ fn prepare_glyph_with(
         return (glyph.rasterize(dpxs_per_em).map(PreparedGlyph::Raster), 0);
     }
     let raster_image = glyph.font.has_glyph_raster_image(glyph.id, dpxs_per_em);
+    #[cfg(not(target_arch = "wasm32"))]
+    if !force_slug && !raster_image {
+        let fonts = cx.fonts.borrow();
+        if let Some(size) = fonts.coverage_size(cx.current_dpi_factor(), dpxs_per_em) {
+            let raster = fonts.rasterizer().borrow_mut().rasterize_coverage(&glyph.font, glyph.id, size);
+            return (raster.map(PreparedGlyph::Raster), 0);
+        }
+    }
     // `GlyphRendering::Hybrid`: a missing SDF doesn't hold the frame, its slug curves draw meanwhile
     let sdf = if !force_slug && !raster_image && cx.fonts.borrow().should_use_hybrid_glyph(dpxs_per_em) {
         Some(cx.fonts.borrow().rasterizer().borrow_mut().get_or_queue_glyph_outline_sdf(&glyph.font, glyph.id, dpxs_per_em))
@@ -871,10 +922,11 @@ impl DrawText {
         );
     }
 
-    /// A drawable first line of `text` (its glyphs as they draw: slug curves, or atlas images
-    /// for colour glyphs), and its metrics.
+    /// The first line of `text` with its metrics and the same glyphs as a direct draw.
     pub fn prepare_single_line_run(&self, cx: &mut Cx2d, text: &str) -> Option<PreparedTextRun> {
-        self.prepare_single_line_with(cx, text, |cx, glyph, dpx_per_em| prepare_glyph(cx, glyph, dpx_per_em).0)
+        self.prepare_single_line_with(cx, text, |cx, glyph, dpx_per_em| {
+            prepare_glyph(cx, glyph, dpx_per_em, self.force_slug).0
+        })
     }
 
     /// The first line of `text` as atlas images, for shaders that sample the glyph atlas
@@ -901,7 +953,7 @@ impl DrawText {
             // font_scale must scale the drawn glyph size together with the pen
             // advances below, or scaled runs render letter-spaced/overlapped;
             // rasterize at the scaled size so scaled-up text stays crisp
-            let dpx_per_em = glyph.font_size_in_lpxs * dpx_factor * self.font_scale;
+            let dpx_per_em = glyph.font_size_in_lpxs * self.font_scale * dpx_factor;
             let Some(prepared) = prepare(cx, glyph, dpx_per_em) else {
                 continue;
             };
@@ -2027,11 +2079,12 @@ impl DrawText {
     }
 
     fn resolve_glyph(&mut self, cx: &mut Cx2d, glyph: &LaidoutGlyph) -> Option<PreparedGlyph> {
-        // The size the glyph lands at on screen, so a scaled draw picks the right bitmap strike.
+        // Scale in layout space first, as in prepared runs and async labels.
+        // Reordering this product can change the strike at a size boundary.
         let font_size_in_dpxs =
-            glyph.font_size_in_lpxs * cx.current_dpi_factor() as f32 * self.font_scale.max(0.01);
+            glyph.font_size_in_lpxs * self.font_scale.max(0.01) * cx.current_dpi_factor() as f32;
         let (prepared, upload_generation) =
-            prepare_glyph_with(cx, glyph, font_size_in_dpxs, self.force_slug);
+            prepare_glyph(cx, glyph, font_size_in_dpxs, self.force_slug);
         self.pending_slug_flush_generation = self.pending_slug_flush_generation.max(upload_generation);
         prepared
     }
@@ -2133,6 +2186,8 @@ impl DrawText {
     ) {
         let texture_index = match glyph.atlas_kind {
             AtlasKind::Grayscale => 0.0,
+            // Below -1 (unresolved), the distance to -1 is the phase count.
+            AtlasKind::Coverage { phases } => -1.0 - phases as f32,
             AtlasKind::Color => 1.0,
             AtlasKind::Msdf => 2.0,
             AtlasKind::Unresolved => -1.0,
@@ -2987,6 +3042,62 @@ mod tests {
     #[test]
     fn draw_text_size_stays_16_byte_aligned() {
         assert_eq!(std::mem::size_of::<DrawText>() % 16, 0);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn small_native_outlines_use_coverage_on_both_backends() {
+        use super::{prepare_glyph, PreparedGlyph};
+        use crate::makepad_platform::{hal_font_wire::kind, makepad_hal::{info_flags, HalInfo}, DrawPass};
+        for flags in [0, info_flags::PREFER_SDF_TEXT] {
+            let mut cx = Cx::new(Box::new(|_, _| {}));
+            cx.hal_attach_session(HalInfo { flags, ..Default::default() });
+            let mut draw = cx.with_vm(|vm| DrawText::script_new(vm));
+            let resources = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../widgets/resources");
+            let members = ["IBMPlexSans-Text.ttf", "NotoColorEmoji.ttf"].map(|file| FontMemberDef {
+                resource_path: resources.join(file).to_string_lossy().into_owned(), id: file.into(), ..Default::default()
+            });
+            draw.text_style.font_family = FontFamily {
+                id: LiveId(0xE002), members: Rc::from(members), diagnostic_role: "regular".into(),
+                diagnostic_set: "test".into(), loaded_fonts_generation: Default::default(),
+            };
+            let text = draw.layout(&mut cx, 0.0, 0.0, None, false, Default::default(), "e😀");
+            let glyphs = &text.rows[0].glyphs;
+            let pass = DrawPass::new(&mut cx);
+            let event = DrawEvent::default();
+            let mut frame = CxDraw::new(&mut cx, &event);
+            let mut cx = Cx2d::new(&mut frame);
+            cx.begin_pass(&pass, Some(1.0));
+            for (px, size) in [(12.0, 12.0), (20.0, 20.0), (20.000002, 20.0), (21.0, 21.0), (32.0, 32.0)] {
+                let Some(PreparedGlyph::Raster(g)) = prepare_glyph(&mut cx, &glyphs[0], px, false).0 else { panic!("expected coverage") };
+                assert_eq!((g.source.kind, g.dpxs_per_em), (kind::COVERAGE, size));
+                assert_eq!(g.source.dpxs_bits, size.to_bits());
+            }
+            assert!(matches!(prepare_glyph(&mut cx, &glyphs[0], 12.0, true).0, Some(PreparedGlyph::Slug(_))));
+            let Some(PreparedGlyph::Raster(g)) = prepare_glyph(&mut cx, &glyphs[1], 12.0, false).0 else { panic!("expected a bitmap") };
+            assert_ne!(g.source.kind, kind::COVERAGE);
+            assert_eq!(g.atlas_image_padding, makepad_font_core::raster::COLOR_PADDING);
+            cx.end_pass(&pass);
+            cx.begin_pass(&pass, Some(1.5));
+            draw.text_style.font_size = 12.8;
+            draw.font_scale = 1.25;
+            let run = draw.prepare_single_line_run(&mut cx, "T").unwrap();
+            let scaled = draw.layout(&mut cx, 0.0, 0.0, None, false, Default::default(), "T");
+            let direct = draw.resolve_glyph(&mut cx, &scaled.rows[0].glyphs[0]).unwrap();
+            for glyph in [direct, run.glyphs[0].glyph] {
+                let PreparedGlyph::Raster(g) = glyph else { panic!("expected scaled coverage") };
+                assert_eq!((g.source.kind, g.dpxs_per_em), (kind::COVERAGE, 32.0));
+            }
+            cx.end_pass(&pass);
+            cx.begin_pass(&pass, Some(2.0));
+            if flags == 0 {
+                assert!(matches!(prepare_glyph(&mut cx, &glyphs[0], 12.0, false).0, Some(PreparedGlyph::Slug(_))));
+            } else {
+                let Some(PreparedGlyph::Raster(g)) = prepare_glyph(&mut cx, &glyphs[0], 21.0, false).0 else { panic!("expected a field") };
+                assert_eq!(g.dpxs_per_em, 32.0);
+            }
+            cx.end_pass(&pass);
+        }
     }
 
     #[test]

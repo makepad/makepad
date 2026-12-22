@@ -20,6 +20,7 @@ const CLIP: [usize; 4] = [96, 72, 224, 168];
 
 #[derive(Clone, Copy, Debug)]
 enum GlyphPath {
+    Coverage,
     Sdf,
     Slug,
     Emoji,
@@ -30,6 +31,7 @@ struct Scene {
     glyph_path: GlyphPath,
     translation: Vec2d,
     shift: Vec2d,
+    text_offset: Vec2d,
     list_clip: Option<[usize; 4]>,
     instance_clip: bool,
 }
@@ -135,12 +137,23 @@ fn render(scene: Scene, directory: &Path) -> Vec<u8> {
             );
             let run = if matches!(scene.glyph_path, GlyphPath::Emoji) {
                 "😀😀😀😀😀"
+            } else if matches!(scene.glyph_path, GlyphPath::Coverage) {
+                text.text_style.font_size = 15.0;
+                "T HEITHEITHEI"
             } else {
                 "HHHHHHHH"
             };
             cx.fonts.borrow_mut().set_outline_rasterization_mode(OutlineRasterizationMode::Sdf);
             for y in [40.0, 120.0] {
-                if matches!(scene.glyph_path, GlyphPath::Slug) {
+                if matches!(scene.glyph_path, GlyphPath::Coverage) {
+                    let x = if y == 40.0 { 24.0 } else { 24.5 };
+                    text.draw_abs(&mut cx, dvec2(x, y) + scene.text_offset, run);
+                    if text.texture_index == -1.0 {
+                        draw_glyphs_ready.set(false);
+                    } else {
+                        assert_eq!(text.texture_index, -3.0, "must exercise both coverage phases");
+                    }
+                } else if matches!(scene.glyph_path, GlyphPath::Slug) {
                     text.draw_abs(&mut cx, dvec2(24.0, y), run);
                     assert_eq!(text.texture_index, 3.0, "must exercise vector glyphs");
                 } else {
@@ -155,7 +168,7 @@ fn render(scene: Scene, directory: &Path) -> Vec<u8> {
                             let expected = match scene.glyph_path {
                                 GlyphPath::Sdf => AtlasKind::Grayscale,
                                 GlyphPath::Emoji => AtlasKind::Color,
-                                GlyphPath::Slug => unreachable!(),
+                                GlyphPath::Slug | GlyphPath::Coverage => unreachable!(),
                             };
                             if raster.atlas_kind != expected {
                                 // HAL rasterisation is asynchronous. Capture only the requested kind.
@@ -231,6 +244,7 @@ fn text_clips_like_quads_after_view_transform() {
             std::env::temp_dir().join(format!("makepad-text-clip-{}", std::process::id()))
         });
     for glyph_path in [
+        GlyphPath::Coverage,
         GlyphPath::Sdf,
         GlyphPath::Slug,
         GlyphPath::Emoji,
@@ -240,10 +254,34 @@ fn text_clips_like_quads_after_view_transform() {
             glyph_path,
             translation: dvec2(0.0, 0.0),
             shift: dvec2(0.0, 0.0),
+            text_offset: dvec2(0.0, 0.0),
             list_clip: None,
             instance_clip: false,
         };
         let baseline = render(base, &directory.join(format!("{name}_baseline")));
+        if matches!(glyph_path, GlyphPath::Coverage) {
+            // The second T is half a pixel to the right. It must have its
+            // own coverage, even after undoing either whole-pixel translation.
+            let ink = |x: usize, y: usize| baseline[(y * WIDTH + x) * 4 + 1];
+            for dx in [0, 1] {
+                assert!((40..80).any(|y| (22..36).any(|x| {
+                    ink(x, y).abs_diff(ink(x + dx, y + 80)) > 8
+                })));
+            }
+            // Same final pen, reached through fractional layout, scrolling and translation.
+            let shifted = render(
+                Scene {
+                    text_offset: dvec2(-0.375, 0.375),
+                    translation: dvec2(0.25, -0.25),
+                    shift: dvec2(0.125, -0.125),
+                    ..base
+                },
+                &directory.join("Coverage_fractional"),
+            );
+            // Green is just the white ink over the red quad.
+            assert!(baseline.chunks_exact(4).zip(shifted.chunks_exact(4))
+                .all(|(a, b)| a[1].abs_diff(b[1]) <= 1));
+        }
         let control = render(
             Scene {
                 list_clip: Some([0, 0, WIDTH, HEIGHT]),
