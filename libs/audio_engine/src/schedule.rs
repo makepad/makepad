@@ -21,7 +21,7 @@ use makepad_flow::document::ident::DPort;
 use makepad_flow::live::owner::PrepareControl;
 use makepad_flow::live::plan::{qualified, EndpointKind, LiveNode, OwnerSlice, PlanError};
 use makepad_flow::Literal;
-use makepad_audio_dsp::svf::Svf;
+use makepad_audio_synth::svf::Svf;
 use makepad_score_player::shader::{align, AlignEdge, AlignNode, AudioBindings, AudioShader, AudioShaderRef, ProbeRecord, ProbeTap, SongTimeDelay};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -227,7 +227,7 @@ pub enum NodeState<X> {
     /// frames played since, at `bpm` (NaN before the first pass).
     Transport(Box<TransportState>),
     Delay(Box<DelayState>),
-    Filter { left: Svf, right: Svf, cutoff: f32, q: f32, coeffs: makepad_audio_dsp::svf::SvfCoeffs },
+    Filter { left: Svf, right: Svf, cutoff: f32, q: f32, coeffs: makepad_audio_synth::svf::SvfCoeffs },
     Gain { left: GainRamp, right: GainRamp, peak: f32 },
     Mixer { master: GainRamp },
     StemMixer { gains: [GainRamp; 4] },
@@ -1408,7 +1408,7 @@ pub fn compile_with_note_labels_controlled<E: Ext, B: Default>(slice: &OwnerSlic
                 spans.insert((node.id.clone(), "audio".into()), out);
                 let (cutoff, resonance) = (control(&mut layout, "cutoff")?, control(&mut layout, "resonance")?);
                 sounding = true;
-                states.push(NodeState::Filter { left: Svf::default(), right: Svf::default(), cutoff: bank[cutoff as usize], q: bank[resonance as usize], coeffs: makepad_audio_dsp::svf::SvfCoeffs::new(bank[cutoff as usize], bank[resonance as usize], rate as f32) });
+                states.push(NodeState::Filter { left: Svf::default(), right: Svf::default(), cutoff: bank[cutoff as usize], q: bank[resonance as usize], coeffs: makepad_audio_synth::svf::SvfCoeffs::new(bank[cutoff as usize], bank[resonance as usize], rate as f32) });
                 ops.push(Op::Filter { state, input, out, cutoff, resonance });
             }
             "Gain" => {

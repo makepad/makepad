@@ -4,7 +4,7 @@
 
 use crate::schedule::{ClockChunk, ControlBank, DelayTap, NodeState, Op, Schedule, TransportState, SPAN};
 use crate::CHUNK;
-use makepad_audio_dsp::svf::SvfCoeffs;
+use makepad_audio_synth::svf::SvfCoeffs;
 
 /// Per-pass decay of a peak reading: about 300 ms to fall 20 dB at 48 kHz.
 pub const PEAK_DECAY: f32 = 0.96;

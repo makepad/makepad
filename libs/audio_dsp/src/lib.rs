@@ -1,12 +1,8 @@
-//! Stage's DSP, now a re-export of Makepad's shared synthesis crate
-//! (`libs/audio_synth`), where the Ironfish synth and the SVF moved so the
-//! games and Stage share one synth system.
+//! Dependency-free DSP for scores and decks. The synths and the state-variable
+//! filter are in `libs/audio_synth`.
 //!
-//! [`ironfish`] is the self-contained Ironfish synth; [`svf`] is the
-//! trapezoidal state-variable filter; [`loudness`] is the one BS.1770
-//! loudness meter; [`grain`] is the two-grain time stretch.
-
-pub use makepad_audio_synth::{ironfish, svf};
+//! [`loudness`] is the one BS.1770 loudness meter; [`grain`] is the two-grain
+//! time stretch.
 
 pub mod grain;
 pub mod loudness;
