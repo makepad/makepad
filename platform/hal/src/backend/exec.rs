@@ -1182,6 +1182,12 @@ fn exec(gpu: &mut dyn Gpu, world: &mut World, sid: u32, c: HalCmd, view: &CmdVie
             };
             if w.val.is_hosted() { return; }
             let (dpi, state) = (w.val.dpi.unwrap_or(s.dpi), w.val.state);
+            if w.val.embedded.is_some() {
+                let geom = unplaced_at_origin(geom);
+                world.window_geom(sid, id, geom, dpi, state);
+                world.resize_embedded(sid, id, [geom[2], geom[3]], dpi, now);
+                return;
+            }
             let badge = sid == HOST && w.val.kind & 0xff == window_kind::BADGE;
             if badge {
                 badge_moved(world, id, Some(geom));

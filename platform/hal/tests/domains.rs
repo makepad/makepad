@@ -850,7 +850,10 @@ fn child_frames_notify_the_parent_and_coalesce_per_window() {
     present(plain, 1, target::WINDOW);
     present(child, 4, target::TEXTURE);
     assert!(pump(&mut store).is_empty(), "neither an ordinary window nor a texture target notifies the parent");
+    let presented = || hal.with_world(|w| w.session(child).unwrap().windows.get(child, WIN).unwrap().val.presented_frame);
+    assert_eq!(presented(), 3, "the texture pass must not advance the window's frame");
     present(child, 5, target::WINDOW);
+    assert_eq!(presented(), 5);
     hal.with_world(|w| assert!(w.resize_embedded(child, WIN, [300.0, 150.0], 1.0, 0)));
     present(child, 6, target::WINDOW);
     let mut buf = store.buf();
@@ -860,6 +863,16 @@ fn child_frames_notify_the_parent_and_coalesce_per_window() {
     let HalEvent::ChildWindow { texture: resized, w, h, .. } = events[0] else { panic!("resize must precede the frame") };
     assert_eq!((resized, w, h), (texture, 300, 150), "the parent's alias stays and shows the new size at the first frame drawn at it");
     assert_eq!(events[1], HalEvent::ChildFrame { child, window: WIN, texture, frame: 6 });
+    let mut resize = CmdWriter::new(child);
+    resize.window_geom(WIN, [0.0, 0.0, 180.0, 90.0]);
+    hal.submit(&resize.buf());
+    assert_eq!(presented(), 6);
+    present(child, 7, target::WINDOW | target::SNAPSHOT);
+    let mut buf = store.buf();
+    let n = hal.pump(0, &mut buf);
+    let events: Vec<_> = store.reader(n, buf.arena_len).map(|(_, e)| e).collect();
+    assert!(matches!(events.as_slice(), [HalEvent::ChildWindow { w: 180, h: 90, .. }, HalEvent::ChildFrame { frame: 7, .. }]));
+    assert_eq!(presented(), 7);
     assert!(hal.close(parent));
     assert!(hal.close(plain));
 }

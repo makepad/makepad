@@ -44,6 +44,7 @@ pub use backend::apple::metal::compile_msl;
 pub use backend::exec::{device_lost, texture_bytes};
 /// One-shot first-window-frame notification for the headless HAL backend.
 pub use backend::headless::{clear_headless_first_frame_callback, on_headless_first_frame_callback};
+pub use backend::WindowRead;
 /// What a backend made outside this crate implements and uses ([`Hal::register_backend`]): the
 /// backend's trait, the executor that walks a session's commands into [`exec::Gpu`] calls, and
 /// the signal that makes one session's pump look. Named only where the backend is outside the
@@ -785,6 +786,38 @@ mod state_contention_tests {
     use std::sync::atomic::AtomicBool;
     use std::sync::mpsc;
 
+    #[test]
+    fn a_host_capture_releases_the_hal_and_late_replies_cannot_reach_the_next_read() {
+        struct Captures(mpsc::Sender<mpsc::SyncSender<Option<backend::Pixels>>>);
+        impl Backend for Captures {
+            fn info(&self) -> HalInfo { HalInfo { backend: backend_id::NVCHANNEL, ..Default::default() } }
+            fn submit(&mut self, _: &mut World, _: u32, _: &CmdView) {}
+            fn step(&mut self, _: &mut World, _: u32) {}
+            fn next_due(&self, _: &World, _: u32) -> Option<u64> { None }
+            fn begin_window_read(&mut self, _: &mut World, _: u32, _: Option<Id>) -> Option<WindowRead> {
+                let (reply, rx) = mpsc::sync_channel(1);
+                self.0.send(reply).ok()?;
+                Some(WindowRead::Pending(rx))
+            }
+        }
+
+        let hal = Hal::new();
+        let (tx, rx) = mpsc::channel();
+        hal.register_backend(backend_id::NVCHANNEL, Box::new(move |_| Ok(Box::new(Captures(tx.clone())))));
+        let sid = hal.open(&OpenReq { backend: backend_id::NVCHANNEL, ..Default::default() }).session;
+        let timeout = Duration::from_secs(1);
+        assert!(hal.window_pixels_timeout(sid, None, Duration::ZERO).is_none());
+        let late = rx.recv_timeout(timeout).unwrap();
+        std::thread::scope(|scope| {
+            let capture = scope.spawn(|| hal.window_pixels_timeout(sid, None, timeout));
+            let reply = rx.recv_timeout(timeout).unwrap();
+            assert!(hal.with_world(|world| world.session(sid).is_some()));
+            assert!(late.send(None).is_err());
+            assert!(reply.send(Some(backend::Pixels { w: 1, h: 1, rgba: vec![1, 2, 3, 255] })).is_ok());
+            assert_eq!(capture.join().unwrap().unwrap().rgba, [1, 2, 3, 255]);
+        });
+    }
+
     /// A backend whose submit of a child session works under the state lock until the test lets
     /// it go (a long pipeline compile, an upload), then tells the parent.
     struct Busy {
@@ -841,6 +874,8 @@ mod state_contention_tests {
         // with nothing published it waits out its own timeout, not the call
         assert_eq!(hal.pump(20_000_000, &mut out), 0);
         assert!(busy.load(Ordering::SeqCst), "the pump waited for the child's call");
+        assert!(hal.window_pixels_timeout(wm, None, Duration::from_millis(10)).is_none());
+        assert!(busy.load(Ordering::SeqCst), "a host capture waited past its deadline for the child's call");
         let counts = hal.pump_counts().into_iter().find(|(id, _)| *id == wm).unwrap().1;
         assert!(counts.contended >= 2, "{counts:?}");
 
@@ -1363,6 +1398,11 @@ impl Hal {
         self.state().backend.as_ref().map(|(_, b)| backend_info_of(&**b))
     }
 
+    /// Ready GPU adapters. Querying inventory never powers up a device.
+    pub fn adapter_infos(&self) -> Vec<HalInfo> {
+        self.state().backend.as_ref().map_or_else(Vec::new, |(_, b)| b.adapter_infos())
+    }
+
     /// Executes a batch. The slices in `buf` are read during this call only.
     pub fn submit(&self, buf: &CmdBuf) {
         let sid = buf.session;
@@ -1652,6 +1692,43 @@ impl Hal {
         let st = &mut *guard;
         let (_, b) = st.backend.as_mut()?;
         b.window_pixels(&mut st.world, session, window)
+    }
+
+    /// Capture on a host thread. Release the HAL before waiting for a GPU
+    /// worker so other sessions can present and the owner can keep pumping.
+    pub fn window_pixels_timeout(&self, session: u32, window: Option<Id>, timeout: Duration) -> Option<backend::Pixels> {
+        let start = std::time::Instant::now();
+        let read = {
+            let mut guard = self.state_timeout(timeout)?;
+            let st = &mut *guard;
+            let (_, b) = st.backend.as_mut()?;
+            b.begin_window_read(&mut st.world, session, window)?
+        };
+        read.wait(timeout.saturating_sub(start.elapsed()))
+    }
+
+    /// Read host metadata without waiting indefinitely behind a guest submit.
+    pub fn read_world<R>(&self, timeout: Duration, f: impl FnOnce(&World) -> R) -> Option<R> {
+        Some(f(&self.state_timeout(timeout)?.world))
+    }
+
+    fn state_timeout(&self, timeout: Duration) -> Option<StateGuard<'_>> {
+        let start = std::time::Instant::now();
+        loop {
+            // A pipeline compile can hold the state longer than the whole
+            // capture budget. Wait on releases without consuming app events.
+            let released = lock(&self.sig.signal).ticks(session::HOST).released;
+            let Some(guard) = self.try_state(session::HOST) else {
+                let mut sig = lock(&self.sig.signal);
+                let left = timeout.saturating_sub(start.elapsed());
+                if left.is_zero() { return None }
+                let cv = sig.cv(session::HOST);
+                let wait = cv.wait_timeout_while(sig, left, |s| s.ticks(session::HOST).released == released);
+                if wait.unwrap_or_else(|e| e.into_inner()).1.timed_out() { return None }
+                continue;
+            };
+            return Some(guard);
+        }
     }
 
     // ---- host / automation API (plain Rust, not relax ops)

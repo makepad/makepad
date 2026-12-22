@@ -336,14 +336,14 @@ pub fn run_line(client: &Client, line: &str, each: &mut dyn FnMut(&str) -> bool)
 /// Runs one command: `each` gets every answer line (the `end` line left out; false stops the
 /// reading). Ok(true) when the answer had an error.
 pub fn run(client: &Client, argv: &[String], each: &mut dyn FnMut(&str) -> bool) -> Result<bool, Error> {
-    run_inner(client, argv, each, false).map(|r| r.0)
+    run_inner(client, argv, each, false, None).map(|r| r.0)
 }
 
 /// As [`run`], also returning the `end` line of the answer (it carries the fields the app adds,
 /// such as `"user_seq"`). The client-side commands have no end line of their own: the line of
 /// a `ping` that follows them stands in, and `gq` has none (the app is gone).
 pub fn run_end(client: &Client, argv: &[String], each: &mut dyn FnMut(&str) -> bool) -> Result<(bool, Option<String>), Error> {
-    run_inner(client, argv, each, true)
+    run_inner(client, argv, each, true, None)
 }
 
 /// Whether this side answers `argv` itself by reading the app's `frames` service (`grab`, `gseq`,
@@ -359,17 +359,29 @@ pub fn client_side(argv: &[String]) -> bool {
     }
 }
 
-fn run_inner(client: &Client, argv: &[String], each: &mut dyn FnMut(&str) -> bool, want_end: bool) -> Result<(bool, Option<String>), Error> {
+/// Run a finite capture through a routed client. The caller owns every output
+/// path, including the individual windows of a grab-and-quit.
+pub fn run_capture(client: &Client, argv: &[String], save: &mut FrameWriter<'_>, each: &mut dyn FnMut(&str) -> bool) -> Result<bool, Error> {
+    if !client_side(argv) || split_args(argv).0.first().is_some_and(|s| s == "rec") {
+        return Ok(emit(Err("expected a finite frame capture".into()), each));
+    }
+    run_inner(client, argv, each, false, Some(save)).map(|r| r.0)
+}
+
+pub type FrameWriter<'a> = dyn FnMut(&Record) -> Result<PathBuf, String> + 'a;
+
+fn run_inner(client: &Client, argv: &[String], each: &mut dyn FnMut(&str) -> bool, want_end: bool,
+    save: Option<&mut FrameWriter<'_>>) -> Result<(bool, Option<String>), Error> {
     let (words, kv) = split_args(argv);
     let first = words.first().map(String::as_str).unwrap_or("help");
     let second = words.get(1).map(String::as_str);
     let reply = match (first, second) {
-        ("grab", _) | ("tweak", Some("grab")) => grab(client, &kv),
-        ("gseq", _) => gseq(client, &kv),
+        ("grab", _) | ("tweak", Some("grab")) => grab(client, &kv, save),
+        ("gseq", _) => gseq(client, &kv, save),
         // `rec save|status|mark|on|off` is the flight recorder (an app command); bare `rec` records frames
         ("rec", s) if !matches!(s, Some("save" | "status" | "mark" | "on" | "off")) => rec(client, &kv),
-        ("gq", _) => gq(client, &kv),
-        ("tweak", Some("final")) => return tweak_final(client, &words, &kv, each),
+        ("gq", _) => gq(client, &kv, save),
+        ("tweak", Some("final")) => return tweak_final(client, &words, &kv, each, save),
         ("tools" | "call", _) => {
             if let Err(e) = crate::params::validate(kv.iter().map(|(k, _)| k.as_str()), "") {
                 return Ok((emit(Err(e), each), None));
@@ -635,7 +647,7 @@ fn grab_json(r: &Record, path: &Path) -> String {
 }
 
 /// One frame of `window`, written to `out` or the next file of the grab folder.
-fn grab_one(client: &Client, window: Option<usize>, scale: f64, out: Option<&str>) -> Result<(Record, PathBuf), String> {
+fn grab_one(client: &Client, window: Option<usize>, scale: f64, out: Option<&str>, save: Option<&mut FrameWriter<'_>>) -> Result<(Record, PathBuf), String> {
     let req = frames::Request { window, scale: Some(scale), raw: false, full_chroma: false, codec: None, n: Some(1), fps: None, cap: false, credits: None };
     let mut got = None;
     frames::fetch(client, &req, &mut |r| {
@@ -643,19 +655,20 @@ fn grab_one(client: &Client, window: Option<usize>, scale: f64, out: Option<&str
         Ok(())
     })?;
     let record = got.ok_or("the app sent no frame")?;
-    let path = match out {
-        Some(file) => {
+    let path = match (save, out) {
+        (Some(write), _) => write(&record)?,
+        (None, Some(file)) => {
             std::fs::write(file, &record.bytes).map_err(|e| format!("grab write: {e}"))?;
             PathBuf::from(file)
         }
-        None => write_grab(&grab_dir(client)?, record.num("window").unwrap_or(0.0) as usize, &record.bytes, &[], drawn(&record))?,
+        (None, None) => write_grab(&grab_dir(client)?, record.num("window").unwrap_or(0.0) as usize, &record.bytes, &[], drawn(&record))?,
     };
     Ok((record, path))
 }
 
-fn grab(client: &Client, kv: &[(String, String)]) -> Result<String, String> {
+fn grab(client: &Client, kv: &[(String, String)], save: Option<&mut FrameWriter<'_>>) -> Result<String, String> {
     crate::params::validate(kv.iter().map(|(k, _)| k.as_str()), crate::params::GRAB)?;
-    let (record, path) = grab_one(client, window_of(kv), scale_of(kv), get(kv, &["out"]))?;
+    let (record, path) = grab_one(client, window_of(kv), scale_of(kv), get(kv, &["out"]), save)?;
     Ok(grab_json(&record, &path))
 }
 
@@ -667,6 +680,9 @@ fn rec(client: &Client, kv: &[(String, String)]) -> Result<String, String> {
     crate::params::validate(kv.iter().map(|(k, _)| k.as_str()), crate::params::REC)?;
     let seconds: f64 = get(kv, &["seconds", "s"]).unwrap_or("5").parse().map_err(|_| "rec seconds must be a number".to_string())?;
     let fps: f64 = get(kv, &["fps"]).unwrap_or("30").parse().map_err(|_| "rec fps must be a number".to_string())?;
+    if !seconds.is_finite() || seconds <= 0.0 || !fps.is_finite() || fps <= 0.0 {
+        return Err("rec seconds and fps must be positive finite numbers".into());
+    }
     let codec = get(kv, &["codec"]).unwrap_or("rle");
     if !matches!(codec, "rle" | "png" | "raw") { return Err("rec codec must be rle, png or raw".into()); }
     let raw = codec == "raw";
@@ -732,7 +748,7 @@ fn rle_to_bmp(w: u32, h: u32, rle: &[u8]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-fn gseq(client: &Client, kv: &[(String, String)]) -> Result<String, String> {
+fn gseq(client: &Client, kv: &[(String, String)], mut save: Option<&mut FrameWriter<'_>>) -> Result<String, String> {
     crate::params::validate(kv.iter().map(|(k, _)| k.as_str()), crate::params::GSEQ)?;
     let n = match get(kv, &["n"]).unwrap_or("8").parse::<usize>() {
         Ok(n @ 1..) => n,
@@ -743,17 +759,21 @@ fn gseq(client: &Client, kv: &[(String, String)]) -> Result<String, String> {
         _ => return Err("gseq every_ms must be 8..=60000".into()),
     };
     let dir = match get(kv, &["out"]) {
+        _ if save.is_some() => None,
         Some(d) => {
             std::fs::create_dir_all(d).map_err(|e| format!("gseq out: {e}"))?;
-            PathBuf::from(d)
+            Some(PathBuf::from(d))
         }
-        None => grab_dir(client)?,
+        None => Some(grab_dir(client)?),
     };
     let req = frames::Request { window: window_of(kv), scale: Some(scale_of(kv)), raw: false, full_chroma: false, codec: None, n: Some(n), fps: Some(1000.0 / every_ms as f64), cap: false, credits: None };
     let (mut paths, mut frame_json, mut pinned) = (Vec::new(), Vec::new(), Vec::new());
     frames::fetch(client, &req, &mut |r| {
         let index = frame_json.len();
-        let path = write_grab(&dir, r.num("window").unwrap_or(0.0) as usize, &r.bytes, &pinned, drawn(&r))?;
+        let path = match &mut save {
+            Some(write) => write(&r)?,
+            None => write_grab(dir.as_ref().unwrap(), r.num("window").unwrap_or(0.0) as usize, &r.bytes, &pinned, drawn(&r))?,
+        };
         paths.push(crate::json_str(&path.display().to_string()));
         let mut frame = grab_json(&r, &path);
         frame.pop();
@@ -814,7 +834,7 @@ pub fn drawn_window_ids(status: &str) -> Vec<usize> {
 }
 
 /// A frame of every window (or `w=`), then `quit`: the last call of a session.
-fn gq(client: &Client, kv: &[(String, String)]) -> Result<String, String> {
+fn gq(client: &Client, kv: &[(String, String)], mut save: Option<&mut FrameWriter<'_>>) -> Result<String, String> {
     crate::params::validate(kv.iter().map(|(k, _)| k.as_str()), crate::params::GQ)?;
     let scale = scale_of(kv);
     let targets = match window_of(kv) {
@@ -823,7 +843,7 @@ fn gq(client: &Client, kv: &[(String, String)]) -> Result<String, String> {
     };
     let (mut paths, mut problems) = (Vec::new(), Vec::new());
     for window in targets {
-        match grab_one(client, Some(window), scale, None) {
+        match grab_one(client, Some(window), scale, None, save.as_deref_mut()) {
             Ok((_, path)) => paths.push(crate::json_str(&path.display().to_string())),
             Err(msg) => problems.push(format!("w{window}: {msg}")),
         }
@@ -849,7 +869,8 @@ fn gq(client: &Client, kv: &[(String, String)]) -> Result<String, String> {
 
 /// The app's `tweak final`; when it says the user drew (`"drew":1`) a frame of the window is
 /// written too and named in the same JSON.
-fn tweak_final(client: &Client, words: &[String], kv: &[(String, String)], each: &mut dyn FnMut(&str) -> bool) -> Result<(bool, Option<String>), Error> {
+fn tweak_final(client: &Client, words: &[String], kv: &[(String, String)], each: &mut dyn FnMut(&str) -> bool,
+    save: Option<&mut FrameWriter<'_>>) -> Result<(bool, Option<String>), Error> {
     let mut lines = Vec::new();
     let mut err = false;
     let mut answer = client.cmd(&request_line(words, kv))?;
@@ -862,7 +883,7 @@ fn tweak_final(client: &Client, words: &[String], kv: &[(String, String)], each:
     if let Some(json) = lines.first_mut() {
         if json.contains("\"drew\":1") && json.ends_with('}') {
             json.pop();
-            match grab_one(client, window_of(kv), scale_of(kv), None) {
+            match grab_one(client, window_of(kv), scale_of(kv), None, save) {
                 Ok((_, path)) => json.push_str(&format!(",\"png\":{}}}", crate::json_str(&path.display().to_string()))),
                 Err(msg) => json.push_str(&format!(",\"png_err\":{}}}", crate::json_str(&msg))),
             }

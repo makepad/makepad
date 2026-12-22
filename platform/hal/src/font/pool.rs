@@ -5,13 +5,13 @@
 
 use makepad_font_core::{
     font::{Font, FontId, GlyphId},
-    font_atlas::GlyphImageKey,
+    font_atlas::{GlyphImageKey, GlyphImageKind},
     font_face::FontFace,
     geom::{Point, Rect, Size},
     glyph_outline::GlyphOutline,
     image::{Bgra, Image},
     msdfer::Msdfer,
-    raster::{plan_color, plan_outline_msdf, plan_outline_sdf, render_msdf, OutlineRasterizationMode, Settings},
+    raster::{plan_color, plan_outline_msdf, plan_outline_raster, render_msdf, OutlineRasterizationMode, Settings},
     sdfer::Sdfer,
     slug::{slug_curves, SlugCurves},
     MappedBytes, HostBuf,
@@ -45,11 +45,30 @@ pub struct ReqKey {
     pub kind: u32,
 }
 
+/// Distance fields can share a rounded image size. Native coverage is scale-specific.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct RasterKey {
+    pub image: GlyphImageKey,
+    coverage_dpxs: Option<u32>,
+}
+
+impl RasterKey {
+    pub fn atlas_kind(&self) -> u32 {
+        use super::wire::glyph;
+        match self.image.kind {
+            GlyphImageKind::OutlineSdf if self.coverage_dpxs.is_some() => glyph::COVERAGE,
+            GlyphImageKind::OutlineSdf => glyph::GRAY,
+            GlyphImageKind::OutlineMsdf => glyph::MSDF,
+            GlyphImageKind::Color => glyph::COLOR,
+        }
+    }
+}
+
 pub enum JobKind {
     /// Rasterise a requested glyph.
     Glyph { req: ReqKey },
     /// Upgrade a plain distance field to a multi-channel one.
-    Msdf { key: GlyphImageKey, outline: GlyphOutline, dpxs: f32, sdf_slot: u32 },
+    Msdf { key: RasterKey, outline: GlyphOutline, dpxs: f32, sdf_slot: u32 },
 }
 
 pub struct Job {
@@ -71,22 +90,22 @@ pub enum Work<T> {
 /// result, so two requests that need the same image render it once.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Claim {
-    Raster(GlyphImageKey),
+    Raster(RasterKey),
     Slug(u32, u16),
 }
 
 /// What a worker found out about a glyph.
 pub enum Payload {
-    Sdf {
-        key: GlyphImageKey,
+    Gray {
+        key: RasterKey,
         pixels: Work<Vec<u8>>,
         padding: usize,
         origin: Point<f32>,
         dpxs: f32,
-        msdf: Option<(GlyphImageKey, GlyphOutline, f32)>,
+        msdf: Option<(RasterKey, GlyphOutline, f32)>,
     },
     Color {
-        key: GlyphImageKey,
+        key: RasterKey,
         pixels: Work<Vec<u32>>,
         padding: usize,
         origin: Point<f32>,
@@ -94,7 +113,7 @@ pub enum Payload {
     },
     Slug(Work<SlugCurves>),
     Msdf {
-        key: GlyphImageKey,
+        key: RasterKey,
         pixels: Vec<u32>,
     },
     /// nothing to draw (no outline, no bitmap, or the font cannot be read)
@@ -115,7 +134,7 @@ pub struct Done {
 /// rendered again).
 #[derive(Default)]
 pub struct Known {
-    pub raster: HashSet<GlyphImageKey>,
+    pub raster: HashSet<RasterKey>,
     pub slug: HashSet<(u32, u16)>,
     claimed: HashSet<Claim>,
 }
@@ -361,7 +380,7 @@ fn to_image_bytes(sdf: &Image<makepad_font_core::image::R>, size: Size<usize>) -
 fn run(state: &mut WorkerState, known: &RwLock<Known>, host: &HostFont, glyph: GlyphId, dpxs: f32, job: &JobKind, claim: &mut Option<Claim>) -> (Payload, bool) {
     let settings = state.settings;
     if let JobKind::Msdf { key, outline, dpxs, .. } = job {
-        let msdf = render_msdf(&mut state.msdfer, outline, *dpxs, key.size);
+        let msdf = render_msdf(&mut state.msdfer, outline, *dpxs, key.image.size);
         let pixels = msdf.into_pixels().into_iter().map(|p| p.bits).collect();
         return (Payload::Msdf { key: key.clone(), pixels }, false);
     }
@@ -392,7 +411,8 @@ fn run(state: &mut WorkerState, known: &RwLock<Known>, host: &HostFont, glyph: G
     // the embedded bitmap first
     if let Some(plan) = plan_color(font, glyph, dpxs) {
         let padding = makepad_font_core::raster::COLOR_PADDING;
-        let (pixels, cached) = match take(Claim::Raster(plan.key.clone())) {
+        let key = RasterKey { image: plan.key.clone(), coverage_dpxs: None };
+        let (pixels, cached) = match take(Claim::Raster(key.clone())) {
             ClaimResult::InAtlas => (Work::InAtlas, true),
             ClaimResult::Elsewhere => (Work::Elsewhere, true),
             ClaimResult::Mine => {
@@ -402,18 +422,23 @@ fn run(state: &mut WorkerState, known: &RwLock<Known>, host: &HostFont, glyph: G
                 (Work::Rendered(image.into_pixels().into_iter().map(|p| p.bits).collect()), false)
             }
         };
-        return (Payload::Color { key: plan.key, pixels, padding, origin: plan.origin_in_dpxs, dpxs: plan.dpxs_per_em }, cached);
+        return (Payload::Color { key, pixels, padding, origin: plan.origin_in_dpxs, dpxs: plan.dpxs_per_em }, cached);
     }
     let msdf_plan = (kind == super::wire::kind::AUTO && settings.outline_rasterization_mode == OutlineRasterizationMode::Msdf)
         .then(|| plan_outline_msdf(font, glyph, dpxs, &settings))
         .flatten();
-    let Some(plan) = plan_outline_sdf(font, glyph, dpxs, &settings) else { return (Payload::Empty, false) };
-    let (pixels, cached) = match take(Claim::Raster(plan.key.clone())) {
+    let coverage = kind == super::wire::kind::COVERAGE;
+    let Some(plan) = plan_outline_raster(font, glyph, dpxs, &settings, coverage) else { return (Payload::Empty, false) };
+    let key = RasterKey { image: plan.key.clone(), coverage_dpxs: plan.coverage.then_some(plan.dpxs_per_em.to_bits()) };
+    let (pixels, cached) = match take(Claim::Raster(key.clone())) {
         ClaimResult::InAtlas => (Work::InAtlas, true),
         ClaimResult::Elsewhere => (Work::Elsewhere, true),
         ClaimResult::Mine => (Work::Rendered(to_image_bytes(&plan.render(sdfer), plan.key.size)), false),
     };
     // the multi-channel upgrade is worth a job when its slot is not there yet
-    let msdf = msdf_plan.and_then(|m| (!known.read().unwrap_or_else(|e| e.into_inner()).raster.contains(&m.key)).then(|| (m.key.clone(), m.outline(), m.dpxs_per_em)));
-    (Payload::Sdf { key: plan.key.clone(), pixels, padding: plan.padding, origin: plan.origin_in_dpxs, dpxs: plan.dpxs_per_em, msdf }, cached)
+    let msdf = msdf_plan.and_then(|m| {
+        let key = RasterKey { image: m.key.clone(), coverage_dpxs: None };
+        (!known.read().unwrap_or_else(|e| e.into_inner()).raster.contains(&key)).then(|| (key, m.outline(), m.dpxs_per_em))
+    });
+    (Payload::Gray { key, pixels, padding: plan.padding, origin: plan.origin_in_dpxs, dpxs: plan.dpxs_per_em, msdf }, cached)
 }

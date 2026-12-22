@@ -149,6 +149,22 @@ fn log_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("MAKEPAD_HAL_LOG").is_some())
 }
 
+/// Whether touch batch `cur` tells the app nothing the `next` event does not: `next` is a touch
+/// batch of the same window with the same contacts in the same order, none starting or stopping
+/// in either, and every contact moving in `cur` moves again in `next` (a `STABLE` contact
+/// dispatches nothing, so a move it replaced would be lost).
+fn touch_superseded(cur: &makepad_hal::HalEvent<'_>, next: &makepad_hal::HalEvent<'_>) -> bool {
+    use makepad_hal::{buffers::{read_items, Wire}, input::touch, HalEvent, TouchPoint};
+    let (HalEvent::Touch { window, count, touches }, HalEvent::Touch { window: next_window, count: next_count, touches: next_touches }) = (cur, next) else {
+        return false;
+    };
+    let whole = |bytes: &[u8]| bytes.len() >= *count as usize * TouchPoint::SIZE;
+    let held = |phase: u32| matches!(phase, touch::MOVE | touch::STABLE);
+    window == next_window && *count > 0 && count == next_count && whole(*touches) && whole(*next_touches)
+        && read_items::<TouchPoint>(*touches, *count).zip(read_items::<TouchPoint>(*next_touches, *count))
+            .all(|(a, b)| a.id == b.id && held(a.phase) && held(b.phase) && (a.phase == touch::STABLE || b.phase == touch::MOVE))
+}
+
 fn app_key() -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -850,11 +866,15 @@ impl Cx {
         let mut alive = true;
         // Pointer moves are coalesced per batch: a move directly followed by another move of
         // the same window and modifiers is dropped and its delta carried into the next, so a
-        // fast pointer costs the app one move per pump, not one per hardware sample.
+        // fast pointer costs the app one move per pump, not one per hardware sample. Touch
+        // batches likewise give way to a next batch that moves the same contacts again.
         let mut events = store.reader(n, buf.arena_len).peekable();
         let mut carry = (0.0, 0.0);
         while let Some((time_ns, mut event)) = events.next() {
             use makepad_hal::HalEvent;
+            if events.peek().is_some_and(|(_, next)| touch_superseded(&event, next)) {
+                continue;
+            }
             if let HalEvent::MouseMove { window, dx, dy, mods, .. } = event {
                 if let Some((_, HalEvent::MouseMove { window: next_window, mods: next_mods, .. })) = events.peek() {
                     if *next_window == window && *next_mods == mods {
@@ -1635,5 +1655,51 @@ mod tests {
         assert_eq!(pump(1 + 10 * idle_s, &mut q, &mut store), (EVENT_ARENA_BASE, vec![]), "stays at the base");
         drop(pump);
         assert_eq!(gave_back, [(1 + idle_s, (3 << 20) - EVENT_ARENA_BASE)], "the room above the base goes back (and is logged) once");
+    }
+
+    /// A touch batch gives way only to a next batch of the same window that moves the same
+    /// contacts again: starts, stops, other counts, ids, orders and windows, and moves the next
+    /// batch would report as `STABLE`, all reach the app.
+    #[test]
+    fn touch_moves_coalesce_only_into_a_batch_moving_the_same_contacts() {
+        use super::touch_superseded;
+        use makepad_hal::{buffers::{read_items, Wire}, input::touch::{MOVE, STABLE, START, STOP}, TouchPoint};
+        let (a, b) = (Id::new(1, 1), Id::new(2, 1));
+        let batches: [(Id, &[(u32, u32)]); 13] = [
+            (a, &[(0, START)]),
+            (a, &[(0, MOVE)]),
+            (a, &[(0, MOVE)]),
+            (a, &[(0, MOVE)]),
+            (a, &[(0, MOVE), (1, START)]),
+            (a, &[(0, MOVE), (1, STABLE)]),
+            (a, &[(0, MOVE), (1, MOVE)]),
+            (a, &[(0, MOVE), (1, STABLE)]),
+            (a, &[(1, MOVE), (0, MOVE)]),
+            (b, &[(1, MOVE), (0, MOVE)]),
+            (a, &[(1, MOVE), (0, MOVE)]),
+            (a, &[(1, STOP), (0, MOVE)]),
+            (a, &[(0, MOVE)]),
+        ];
+        let mut q = EventQueue::new();
+        for (label, (window, points)) in batches.iter().enumerate() {
+            let mut bytes = Vec::new();
+            for &(id, phase) in points.iter() {
+                TouchPoint { id, phase, x: 0.0, y: label as f32, force: 1.0 }.write(&mut bytes);
+            }
+            q.touch(*window, points.len() as u32, &bytes);
+        }
+        let mut store = EventStore::new(1, 64, 1 << 16);
+        let mut buf = store.buf();
+        let n = q.drain_into(&mut buf);
+        let mut events = store.reader(n, buf.arena_len).peekable();
+        let mut kept = Vec::new();
+        while let Some((_, event)) = events.next() {
+            if events.peek().is_some_and(|(_, next)| touch_superseded(&event, next)) {
+                continue;
+            }
+            let HalEvent::Touch { count, touches, .. } = event else { panic!("{event:?}") };
+            kept.push(read_items::<TouchPoint>(touches, count).next().unwrap().y as usize);
+        }
+        assert_eq!(kept, [0, 3, 4, 6, 7, 8, 9, 10, 11, 12]);
     }
 }

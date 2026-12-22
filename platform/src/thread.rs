@@ -678,6 +678,22 @@ impl ThreadSpawner {
         F: FnOnce() -> T + Send + 'static,
         T: Send + 'static,
     {
+        self.spawn_worker_or_lost(options, f, || {})
+    }
+
+    /// [`Self::spawn_worker`], and `lost` called if the thread is lost without unwinding (a
+    /// Web Worker that trapped): `f`'s captures are then never dropped. A native thread
+    /// unwinds, or takes the process with it.
+    pub(crate) fn spawn_worker_or_lost<F, T>(
+        &self,
+        options: ThreadOptions,
+        f: F,
+        lost: impl FnOnce() + Send + 'static,
+    ) -> Result<TaskHandle<T>, SpawnError>
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
+    {
         if !self.runtime_open.load(Ordering::Acquire) {
             return Err(SpawnError::RuntimeClosed);
         }
@@ -706,6 +722,7 @@ impl ThreadSpawner {
 
         #[cfg(not(target_arch = "wasm32"))]
         {
+            drop(lost);
             let mut builder = std::thread::Builder::new();
             if let Some(name) = &options.name {
                 builder = builder.name(name.to_string());
@@ -735,13 +752,13 @@ impl ThreadSpawner {
 
         #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
         {
-            let _ = (options, run, state, token);
+            let _ = (options, run, state, token, lost);
             Err(SpawnError::Unsupported)
         }
 
         #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
         {
-            spawn_web_task(self.ui_thread, options, state, token, run)
+            spawn_web_task(self.ui_thread, options, state, token, run, Box::new(lost))
         }
     }
 
@@ -1100,6 +1117,18 @@ impl Cx {
     /// run on.
     pub fn use_closed_task_pool(&mut self) {
         self.task_pool = std::cell::OnceCell::from(TaskPool::closed());
+    }
+
+    /// From now on this Cx's pool is one of its own whose one worker has not started, as a
+    /// browser's Web Workers are for their first moments: it takes jobs and runs none. The
+    /// returned call fails its worker as a Web Worker fails to start, which closes the pool
+    /// and cancels what it queued (tests of callers' inline fallbacks).
+    #[doc(hidden)]
+    pub fn use_unstarted_task_pool(&mut self) -> impl FnOnce() {
+        let pool = PoolInner::unspawned(self.thread_spawner.ui_thread, 1, 0, 0, 0, BudgetHandle::of_cores(2));
+        let inner = pool.inner.clone();
+        self.task_pool = std::cell::OnceCell::from(pool);
+        move || drop(PoolWorkerExit(inner, 0))
     }
 
     /// Configure this Cx before taking pool handles to drive their frame jobs inline. Call
@@ -1656,6 +1685,9 @@ struct PoolJob {
     /// The work, then its handle's answer: it counts the job in `completed` between the two.
     run: Option<Box<dyn FnOnce(&AtomicU64) + Send>>,
     cancel: Option<Box<dyn FnOnce() + Send>>,
+    /// Its handle's answer should its worker be lost while it runs ([`RunningJob`]); none for
+    /// a scope's job, whose answer borrows the scope.
+    lost: Option<Box<dyn FnOnce() + Send>>,
     /// Its place in the jobs of the handle it was submitted through (`JobSet`): left once it
     /// ran or was dropped, after its handle is answered.
     member: Option<SetMember>,
@@ -1724,6 +1756,7 @@ where
     let state = Arc::new(TaskState::default());
     let run_state = state.clone();
     let cancel_state = state.clone();
+    let lost_state = state.clone();
     let priority_status = priority_state(PriorityStatus::Pending);
     let status = priority_status.clone();
     let job = PoolJob {
@@ -1751,6 +1784,10 @@ where
         })),
         cancel: Some(Box::new(move || {
             cancel_state.complete(Err(TaskError::Cancelled));
+            signal_completion(internal);
+        })),
+        lost: Some(Box::new(move || {
+            lost_state.complete(Err(TaskError::WorkerLost));
             signal_completion(internal);
         })),
         member: None,
@@ -1933,7 +1970,7 @@ struct PoolState {
     queues: [VecDeque<PoolJob>; 3],
     waiting: [bool; 3],
     closed: u8,
-    running: Vec<Option<CancellationToken>>,
+    running: Vec<Option<RunningJob>>,
     starts: HashMap<&'static str, u64>,
     /// All-class workers reserved for or running Visible and Background jobs, excluding parked jobs.
     active: usize,
@@ -1946,12 +1983,20 @@ struct PoolState {
     /// The stretch reports a worker writes outside the lock.
     pending_log: Vec<SpareReport>,
 }
+/// A job on a worker: its token, which the pool's close cancels, and its handle's answer should
+/// the worker be lost on it (a trapped Web Worker never returns to answer it).
+struct RunningJob {
+    token: CancellationToken,
+    lost: Option<Box<dyn FnOnce() + Send>>,
+}
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum WorkerCount {
     Free,
     Interactive,
     Active,
     Parked,
+    /// Exited, never started or lost: it holds no place.
+    Gone,
 }
 impl WorkerCount {
     fn for_class(class: usize) -> Self {
@@ -2075,13 +2120,13 @@ impl PoolState {
             WorkerCount::Active => self.active -= 1,
             WorkerCount::Parked => self.parked -= 1,
             WorkerCount::Free => self.free -= 1,
-            WorkerCount::Interactive => {}
+            WorkerCount::Interactive | WorkerCount::Gone => {}
         }
         match next {
             WorkerCount::Active => self.active += 1,
             WorkerCount::Parked => self.parked += 1,
             WorkerCount::Free => self.free += 1,
-            WorkerCount::Interactive => {}
+            WorkerCount::Interactive | WorkerCount::Gone => {}
         }
         *slot = next;
     }
@@ -2106,6 +2151,8 @@ struct WorkerSlot {
     admitting: AtomicU8,
     /// Number of classes it takes, from Interactive through Visible to Background.
     takes: usize,
+    /// The worker is gone and counted in `exited` ([`PoolInner::worker_exited`]).
+    gone: AtomicBool,
 }
 struct PoolInner {
     budget: BudgetHandle,
@@ -2370,7 +2417,7 @@ impl PoolInner {
             ShutdownMode::CancelPending => POOL_CANCELLED,
         });
         let (discarded, running) = if state.closed == POOL_CANCELLED {
-            (std::mem::take(&mut state.queues), state.running.iter().flatten().cloned().collect::<Vec<_>>())
+            (std::mem::take(&mut state.queues), state.running.iter().flatten().map(|job| job.token.clone()).collect::<Vec<_>>())
         } else {
             (std::array::from_fn(|_| VecDeque::new()), Vec::new())
         };
@@ -2584,14 +2631,14 @@ fn pool_worker(inner: Arc<PoolInner>, index: usize) {
         let (job, wake) = inner.with_worker_state(|state| {
             inner.set_waiting(state, waiting, false);
             let eligible = inner.eligible_classes(state, index);
-            let job = state.queues[..eligible].iter_mut().find_map(VecDeque::pop_front);
-            if let Some(job) = &job {
+            let mut job = state.queues[..eligible].iter_mut().find_map(VecDeque::pop_front);
+            if let Some(job) = &mut job {
                 state.set_slot(index, WorkerCount::for_class(job.class.budget() as usize));
                 inner.budget.queued(job.class.budget(), makepad_cpu_budget::APP, -1);
                 inner.queued[job.class.budget() as usize].fetch_sub(1, Ordering::Relaxed);
                 inner.taken.fetch_add(1, Ordering::Relaxed);
                 *state.starts.entry(job.label).or_default() += 1;
-                state.running[index] = Some(job.token.clone());
+                state.running[index] = Some(RunningJob { token: job.token.clone(), lost: job.lost.take() });
                 state.record_exhaustion();
             } else {
                 state.set_slot(index, WorkerCount::Free);
@@ -2604,11 +2651,12 @@ fn pool_worker(inner: Arc<PoolInner>, index: usize) {
                 inner.budget.reclass(permit, job.class.budget());
             }
             inner.run_job(job, Some(permit), Turn::Pool);
-            let wake = inner.with_worker_state(|state| {
-                state.running[index] = None;
+            // (its answer goes outside the lock: it may hold the last reference to a result)
+            let (wake, _ran) = inner.with_worker_state(|state| {
+                let ran = state.running[index].take();
                 let counted = state.slots.get(index) == Some(&WorkerCount::Active);
                 state.set_slot(index, WorkerCount::Free);
-                if counted { inner.idle_candidates(state) } else { None }
+                (if counted { inner.idle_candidates(state) } else { None }, ran)
             });
             inner.wake_one(wake);
         } else {
@@ -2617,12 +2665,42 @@ fn pool_worker(inner: Arc<PoolInner>, index: usize) {
     }
     WORKER_POOL.with(|p| *p.borrow_mut() = None);
 }
-struct PoolWorkerExit(Arc<PoolInner>);
+/// Worker `index`'s exit, held by its thread's closure: it drops as the worker returns, and
+/// also when the closure never runs (a Web Worker that failed to start).
+struct PoolWorkerExit(Arc<PoolInner>, usize);
 impl Drop for PoolWorkerExit {
     fn drop(&mut self) {
-        self.0.unpark_all();
-        if self.0.exited.fetch_add(1, Ordering::AcqRel) + 1 == self.0.workers.len() {
-            self.0.shutdown_state.complete(Ok(()));
+        self.0.worker_exited(self.1);
+    }
+}
+impl PoolInner {
+    /// Worker `index` is gone, counted once: it returned, never ran, or was lost without
+    /// unwinding (a trapped Web Worker). Workers leave an open pool only the last two ways.
+    /// With no worker that takes every class left, nothing would take its Background work:
+    /// the pool closes and cancels its queued jobs, so callers run their work themselves.
+    fn worker_exited(&self, index: usize) {
+        if self.workers[index].gone.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let exited = self.exited.fetch_add(1, Ordering::AcqRel) + 1;
+        let (lost_on, stranded) = {
+            let mut state = self.state.lock().unwrap();
+            state.set_slot(index, WorkerCount::Gone);
+            // (a pool closed first drains as it was asked: its reserves finish their jobs)
+            let stranded = state.closed == POOL_OPEN
+                && self.workers[..self.all_class].iter().all(|worker| worker.gone.load(Ordering::Acquire));
+            (state.running[index].take(), stranded)
+        };
+        // A worker lost on a job never answers it: the pool answers for it.
+        if let Some(lost) = lost_on.and_then(|job| job.lost) {
+            lost();
+        }
+        if stranded {
+            self.close(ShutdownMode::CancelPending);
+        }
+        self.unpark_all();
+        if exited == self.workers.len() {
+            self.shutdown_state.complete(Ok(()));
         }
     }
 }
@@ -2774,13 +2852,64 @@ impl PoolInner {
         spawner: ThreadSpawner, general: usize, spares: usize, visible_reserve: usize,
         interactive_reserve: usize, budget: BudgetHandle,
     ) -> Result<TaskPool, SpawnError> {
+        let pool = Self::unspawned(spawner.ui_thread, general, spares, visible_reserve, interactive_reserve, budget);
+        let inner = &pool.inner;
+        let worker_len = inner.workers.len();
+        makepad_core_util::blocking::install(blocking_wait);
+        spawner.register_pool(inner)?;
+        for index in 0..worker_len {
+            let worker_inner = inner.clone();
+            let exit = PoolWorkerExit(inner.clone(), index);
+            let run = move || {
+                let _exit = exit;
+                pool_worker(worker_inner, index);
+            };
+            #[cfg(not(target_arch = "wasm32"))]
+            let spawned = std::thread::Builder::new()
+                .name(format!("makepad-pool-{index}"))
+                .spawn(run)
+                .map(|_| ())
+                .map_err(map_spawn_io_error);
+            #[cfg(target_arch = "wasm32")]
+            let spawned = {
+                let lost = inner.clone();
+                spawner
+                    .spawn_worker_or_lost(
+                        ThreadOptions {
+                            name: Some(format!("makepad-pool-{index}").into()),
+                            ..Default::default()
+                        },
+                        run,
+                        move || lost.worker_exited(index),
+                    )
+                    .map(TaskHandle::detach)
+            };
+            if let Err(error) = spawned {
+                // (the refused worker's closure is dropped: it counted itself)
+                inner.close(ShutdownMode::CancelPending);
+                for missing in index + 1..worker_len {
+                    inner.worker_exited(missing);
+                }
+                return Err(error);
+            }
+        }
+        if worker_len == 0 {
+            inner.shutdown_state.complete(Ok(()));
+        }
+        Ok(pool)
+    }
+    /// The pool's state and its first handle, before any worker is spawned.
+    fn unspawned(
+        ui_thread: ThreadId, general: usize, spares: usize, visible_reserve: usize,
+        interactive_reserve: usize, budget: BudgetHandle,
+    ) -> TaskPool {
         let all_class = general + spares;
         let visible_end = all_class + visible_reserve;
         let worker_len = visible_end + interactive_reserve;
         let inner = Arc::new(Self {
             budget,
             state: Mutex::new(PoolState {
-                running: vec![None; worker_len],
+                running: (0..worker_len).map(|_| None).collect(),
                 free: all_class,
                 slots: vec![WorkerCount::Free; all_class],
                 ..Default::default()
@@ -2795,6 +2924,7 @@ impl PoolInner {
                     wake: OnceLock::new(),
                     admitting: AtomicU8::new(0),
                     takes: if index < all_class { 3 } else if index < visible_end { 2 } else { 1 },
+                    gone: AtomicBool::new(false),
                 })
                 .collect(),
             general,
@@ -2806,52 +2936,9 @@ impl PoolInner {
             taken: AtomicU64::new(0),
             handles: AtomicUsize::new(1),
             shutdown_state: Arc::new(TaskState::default()),
-            ui_thread: spawner.ui_thread,
+            ui_thread,
         });
-        let pool = TaskPool {
-            inner: inner.clone(),
-            set: Arc::default(),
-            inline_frame_jobs: FRAME_JOBS_INLINE,
-        };
-        makepad_core_util::blocking::install(blocking_wait);
-        spawner.register_pool(&inner)?;
-        for index in 0..worker_len {
-            let worker_inner = inner.clone();
-            let exit = PoolWorkerExit(inner.clone());
-            let run = move || {
-                let _exit = exit;
-                pool_worker(worker_inner, index);
-            };
-            #[cfg(not(target_arch = "wasm32"))]
-            let spawned = std::thread::Builder::new()
-                .name(format!("makepad-pool-{index}"))
-                .spawn(run)
-                .map(|_| ())
-                .map_err(map_spawn_io_error);
-            #[cfg(target_arch = "wasm32")]
-            let spawned = spawner
-                .spawn_worker(
-                    ThreadOptions {
-                        name: Some(format!("makepad-pool-{index}").into()),
-                        ..Default::default()
-                    },
-                    run,
-                )
-                .map(TaskHandle::detach);
-            if let Err(error) = spawned {
-                let missing = worker_len - index - 1;
-                let exited = inner.exited.fetch_add(missing, Ordering::AcqRel) + missing;
-                pool.inner.close(ShutdownMode::CancelPending);
-                if exited == worker_len {
-                    inner.shutdown_state.complete(Ok(()));
-                }
-                return Err(error);
-            }
-        }
-        if worker_len == 0 {
-            inner.shutdown_state.complete(Ok(()));
-        }
-        Ok(pool)
+        TaskPool { inner, set: Arc::default(), inline_frame_jobs: FRAME_JOBS_INLINE }
     }
 }
 impl TaskPool {
@@ -2877,9 +2964,11 @@ impl TaskPool {
     pub(crate) fn is_open(&self) -> bool {
         self.inner.state.lock().unwrap().closed == POOL_OPEN && self.set.is_open()
     }
-    /// General-worker width used to split work. Spares and reserves serve queued jobs.
+    /// General-worker width used to split work. Spares and reserves serve queued jobs. Zero
+    /// once the pool or this handle is closed (its workers gone, as a Web Worker that failed to
+    /// start leaves it): a job submitted through it is refused, and callers work inline.
     pub fn worker_count(&self) -> usize {
-        self.inner.general
+        if self.is_open() { self.inner.general } else { 0 }
     }
     /// The jobs of `class` or a higher one that wait for a worker, besides those submitted under
     /// the label `besides` and the helpers of work already running (a fan-out's, a scope's: they
@@ -3497,6 +3586,7 @@ impl<'scope, 'env> TaskScope<'scope, 'env> {
                 token: token.clone(),
                 run: Some(run),
                 cancel: Some(cancel),
+                lost: None,
                 // borrowing jobs end inside their scope: its caller waits for them
                 member: None,
                 raised: None,
@@ -4284,6 +4374,8 @@ struct WebRequest {
     context_ptr: u32,
     completion: Arc<dyn WebCompletion>,
     stage: WebWorkerStage,
+    /// Called if the worker traps: the closure it took is never dropped.
+    lost: Box<dyn FnOnce() + Send>,
 }
 
 #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
@@ -4299,6 +4391,7 @@ fn spawn_web_task<T: Send + 'static>(
     state: Arc<TaskState<T>>,
     token: CancellationToken,
     run: impl FnOnce() + Send + 'static,
+    lost: Box<dyn FnOnce() + Send>,
 ) -> Result<TaskHandle<T>, SpawnError> {
     static NEXT_REQUEST: AtomicU32 = AtomicU32::new(1);
     let request_id = NEXT_REQUEST.fetch_add(1, Ordering::Relaxed).max(1);
@@ -4310,6 +4403,7 @@ fn spawn_web_task<T: Send + 'static>(
             context_ptr,
             completion: state.clone(),
             stage: WebWorkerStage::Requested,
+            lost,
         },
     );
     let stack_size = options.stack_size.unwrap_or(DEFAULT_WEB_THREAD_STACK_SIZE) as u32;
@@ -4324,7 +4418,8 @@ fn spawn_web_task<T: Send + 'static>(
         )
     };
     if accepted == 0 {
-        if let Some(request) = web_requests().lock().unwrap_or_else(|e| e.into_inner()).remove(&request_id) {
+        let request = web_requests().lock().unwrap_or_else(|e| e.into_inner()).remove(&request_id);
+        if let Some(request) = request {
             unsafe { drop(Box::from_raw(request.context_ptr as *mut WebClosure)) };
         }
         return Err(SpawnError::Unsupported);
@@ -4372,7 +4467,10 @@ pub extern "C" fn wasm_thread_started(request_id: u32) {
 #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
 #[export_name = "wasm_thread_failed_to_start"]
 pub unsafe extern "C" fn wasm_thread_failed_to_start(request_id: u32) {
-    if let Some(request) = web_requests().lock().unwrap_or_else(|e| e.into_inner()).remove(&request_id) {
+    // The closure drops outside the lock: a pool worker's exit can close its pool and drop
+    // the jobs it queued.
+    let request = web_requests().lock().unwrap_or_else(|e| e.into_inner()).remove(&request_id);
+    if let Some(request) = request {
         drop(Box::from_raw(request.context_ptr as *mut WebClosure));
         request
             .completion
@@ -4385,8 +4483,10 @@ pub unsafe extern "C" fn wasm_thread_failed_to_start(request_id: u32) {
 #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
 #[export_name = "wasm_thread_worker_lost"]
 pub extern "C" fn wasm_thread_worker_lost(request_id: u32) {
-    if let Some(request) = web_requests().lock().unwrap_or_else(|e| e.into_inner()).remove(&request_id) {
+    let request = web_requests().lock().unwrap_or_else(|e| e.into_inner()).remove(&request_id);
+    if let Some(request) = request {
         request.completion.complete_error(TaskError::WorkerLost);
+        (request.lost)();
     }
 }
 

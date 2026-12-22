@@ -5,6 +5,7 @@
 //! `VideoStreamDecoder` contract. What decodes which codec is [`decode_path`]'s to say: every
 //! codec only on hardware that takes it.
 
+use crate::annex_b::{nal_unit_type, split_annex_b};
 use crate::color::{VideoColor, VideoMatrix, VideoPrimaries, VideoRange, VideoTransfer};
 use crate::makepados_hwdec::{self, HostHwDecError, HostHwDecFrameMeta, HostHwDecSession};
 use crate::stream_decoder::{DecodedFrame, DecodedPicture, PictureBuffers, PictureStore};
@@ -14,6 +15,7 @@ use makepad_os_video_codec::bitstream::{parse_annex_b_nals, BitReader, NalUnitTy
 use makepad_os_video_codec::h264::slice::{peek_slice_pps_id, SliceHeader};
 use makepad_os_video_codec::h264::sps_pps::{Pps, Sps};
 use makepad_os_video_codec::hw_accel::{HwDecodeJob, HwDecodeParams, HwDecodedPicture, HwVideoAccel};
+use makepad_os_video_codec::vp9_av1::{av1::parse_av1_obus, ObuType};
 use makepad_os_video_codec::{ColorMatrix, FrameColorInfo, VideoCodecId};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -119,9 +121,63 @@ pub struct MakepadOsStreamDecoder {
     // Lightweight parameter-set cache for stateless HW decode job construction.
     hw_sps: [Option<Sps>; 32],
     hw_pps: [Option<Pps>; 256],
+    host_resync: HostResync,
 }
 
 const DEFAULT_HWDEC_BUF_CAP: usize = 64 * 1024;
+
+/// Key pictures the host session fails in a row before it counts as gone.
+const HOST_KEY_FAULTS_FATAL: u8 = 3;
+
+/// The host session after it dropped an access unit: the pictures that predict from what the
+/// hardware lost wait for the next key picture.
+#[derive(Clone, Copy, Debug, Default)]
+struct HostResync {
+    awaiting_key: bool,
+    /// Key pictures failed in a row.
+    failed_keys: u8,
+}
+
+/// Whether the packet's picture decodes alone (`Some(true)`: IDR, IRAP, key frame) or predicts
+/// from earlier pictures (`Some(false)`); `None` when it carries no picture (parameter sets).
+fn key_picture(codec: StreamVideoCodec, packet: &[u8]) -> Option<bool> {
+    match codec {
+        // The access unit's first slice: IDR (5), or another (1 to 4).
+        StreamVideoCodec::H264 => split_annex_b(packet).into_iter().find_map(|nal| match nal_unit_type(nal) {
+            5 => Some(true),
+            1..=4 => Some(false),
+            _ => None,
+        }),
+        // Units 0 to 31 carry slices; the random access points (BLA, IDR, CRA) are 16 to 23.
+        StreamVideoCodec::Hevc => split_annex_b(packet).into_iter().find_map(|nal| {
+            let kind = (nal[0] >> 1) & 0x3f;
+            (kind < 32).then_some((16..=23).contains(&kind))
+        }),
+        // The first frame's uncompressed header: frame marker 2, the profile bits (profile 3 adds a
+        // reserved bit), show_existing_frame, then frame_type 0 for a key frame.
+        StreamVideoCodec::Vp9 => {
+            let header = *packet.first()?;
+            if header >> 6 != 2 {
+                return None;
+            }
+            let show_existing_bit = if (header >> 4) & 3 == 3 { 2 } else { 3 };
+            Some((header >> (show_existing_bit - 1)) & 3 == 0)
+        }
+        // The temporal unit's first frame header: show_existing_frame 0 and frame_type KEY_FRAME (0),
+        // or any frame of a reduced still picture header.
+        StreamVideoCodec::Av1 => {
+            let mut reduced_still = false;
+            parse_av1_obus(packet).ok()?.into_iter().find_map(|obu| match obu.obu_type {
+                ObuType::SequenceHeader => {
+                    reduced_still = obu.payload.first().is_some_and(|b| b & 0x08 != 0);
+                    None
+                }
+                ObuType::FrameHeader | ObuType::Frame => Some(reduced_still || obu.payload.first().is_some_and(|b| b & 0xe0 == 0)),
+                _ => None,
+            })
+        }
+    }
+}
 
 fn host_hw_emit_frame(
     meta: HostHwDecFrameMeta,
@@ -273,6 +329,7 @@ impl MakepadOsStreamDecoder {
             codec,
             hw_sps: std::array::from_fn(|_| None),
             hw_pps: std::array::from_fn(|_| None),
+            host_resync: HostResync::default(),
         })
     }
 
@@ -300,11 +357,24 @@ impl MakepadOsStreamDecoder {
     ) -> Result<(), VideoFileError> {
         // The host's hardware decoder session, while it takes the stream.
         if let Some(host_hw) = self.host_hw.as_mut() {
-            return host_hw_decode_step(host_hw, packet, pts_100ns, &mut self.buffers, out).map_err(|e| {
-                // Unsupported stream feature (e.g., 10-bit/interlaced) or HW fault: drop the session.
-                self.host_hw = None;
-                VideoFileError::new(format!("MakepadOS hardware decode of {:?}: {e:?}", self.codec))
-            });
+            let resyncing = self.host_resync.awaiting_key;
+            let key = if resyncing { key_picture(self.codec, packet) } else { None };
+            if resyncing && key == Some(false) {
+                // Its reference pictures went with the dropped access unit.
+                return Ok(());
+            }
+            return match host_hw_decode_step(host_hw, packet, pts_100ns, &mut self.buffers, out) {
+                Ok(()) => {
+                    if key == Some(true) {
+                        self.host_resync = HostResync::default();
+                    }
+                    Ok(())
+                }
+                Err(e) => {
+                    let key = if resyncing { key } else { key_picture(self.codec, packet) };
+                    Err(self.host_fault(e, key == Some(true)))
+                }
+            };
         }
 
         // The registered in-process accelerator.
@@ -363,6 +433,23 @@ impl MakepadOsStreamDecoder {
             color,
         });
         Ok(())
+    }
+
+    /// The host dropped an access unit: the session waits for the next key picture, unless the
+    /// fault is one the host does not recover from or key pictures keep failing.
+    fn host_fault(&mut self, e: HostHwDecError, key: bool) -> VideoFileError {
+        let (codec, failed_keys) = (self.codec, self.host_resync.failed_keys + u8::from(key));
+        if e.recoverable() && failed_keys < HOST_KEY_FAULTS_FATAL {
+            eprintln!("[hwdec] {codec:?}: access unit dropped ({e:?}); resuming at the next key picture");
+            self.host_resync = HostResync { awaiting_key: true, failed_keys };
+            return VideoFileError::new(format!("MakepadOS hardware decode of {codec:?}: {e:?}; resuming at the next key picture"));
+        }
+        // An unsupported stream feature (e.g. 10-bit or interlaced), a decoder that is gone, or
+        // key pictures that keep failing: the session ends.
+        eprintln!("[hwdec] {codec:?}: session closed ({e:?}, {failed_keys} key pictures failed in a row)");
+        self.host_hw = None;
+        self.host_resync = HostResync::default();
+        VideoFileError::new(format!("MakepadOS hardware decode of {codec:?}: {e:?}"))
     }
 
     pub fn ready_into(&mut self, _out: &mut Vec<DecodedFrame>) -> Result<(), VideoFileError> {
@@ -487,6 +574,7 @@ mod tests {
             codec: StreamVideoCodec::H264,
             hw_sps: std::array::from_fn(|_| None),
             hw_pps: std::array::from_fn(|_| None),
+            host_resync: HostResync::default(),
         };
         let err = dec.build_hw_params(&h264_idr(false)).unwrap_err();
         assert!(err.to_string().contains("no PPS"), "{err}");
@@ -506,22 +594,30 @@ mod tests {
         use crate::makepados_hwdec::test_hook::{self, TestHwDecHost};
         use crate::makepados_hwdec::{codec_code, codec_mask_bit, HostHwDecCaps};
         use std::collections::VecDeque;
-        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        /// What the mock host saw: the sessions it closed, the time of each packet that reached its
+        /// hardware, and the faults the next packets meet.
+        #[derive(Default)]
+        pub(super) struct MockLog {
+            pub(super) closed: usize,
+            pub(super) decoded: Vec<i64>,
+            pub(super) faults: VecDeque<HostHwDecError>,
+        }
 
         /// A host whose hardware decodes `codec` alone, or refuses every stream of it.
         struct MockHost {
             codec: StreamVideoCodec,
-            closed: Arc<AtomicUsize>,
+            log: Arc<Mutex<MockLog>>,
             fail_unsupported: bool,
             queue: VecDeque<(HostHwDecFrameMeta, Vec<u8>)>,
         }
 
-        /// Installs the mock host until the guard goes, and counts the sessions it closed.
-        pub(super) fn install(codec: StreamVideoCodec, fail_unsupported: bool) -> (HookGuard, Arc<AtomicUsize>) {
-            let closed = Arc::new(AtomicUsize::new(0));
-            let host = MockHost { codec, closed: Arc::clone(&closed), fail_unsupported, queue: VecDeque::new() };
+        /// Installs the mock host until the guard goes, with what it sees.
+        pub(super) fn install(codec: StreamVideoCodec, fail_unsupported: bool) -> (HookGuard, Arc<Mutex<MockLog>>) {
+            let log = Arc::new(Mutex::new(MockLog::default()));
+            let host = MockHost { codec, log: Arc::clone(&log), fail_unsupported, queue: VecDeque::new() };
             test_hook::install(Some(Box::new(host)));
-            (HookGuard, closed)
+            (HookGuard, log)
         }
 
         impl TestHwDecHost for MockHost {
@@ -550,6 +646,11 @@ mod tests {
                     return Err(HostHwDecError::Unsupported);
                 }
                 if !pkt.is_empty() {
+                    let mut log = self.log.lock().unwrap();
+                    log.decoded.push(pts_100ns);
+                    if let Some(fault) = log.faults.pop_front() {
+                        return Err(fault);
+                    }
                     // Simulate a 320x240 NV12 frame (> DEFAULT_HWDEC_BUF_CAP = 64 KiB) so the
                     // first call exercises `-ENOSPC` resize retry without re-decoding.
                     let (w, h) = (320u32, 240u32);
@@ -584,7 +685,7 @@ mod tests {
                 self.decode(1, &[], 0, out_cap, out)
             }
             fn close(&mut self, _session: u64) {
-                self.closed.fetch_add(1, Ordering::Relaxed);
+                self.log.lock().unwrap().closed += 1;
             }
         }
 
@@ -600,10 +701,8 @@ mod tests {
     #[cfg(not(makepad_os))]
     #[test]
     fn platform_video_makepados_hwdec_roundtrip_and_buffer_reuse() {
-        use std::sync::atomic::Ordering;
-
         // Hardware decode round-trip with `BufferTooSmall` resize, buffer reuse, and drop-close.
-        let (_guard, closed) = mock::install(StreamVideoCodec::H264, false);
+        let (_guard, log) = mock::install(StreamVideoCodec::H264, false);
         {
             let mut dec = MakepadOsStreamDecoder::new(StreamVideoCodec::H264, false).unwrap();
             assert_eq!(dec.hardware(), Some(true));
@@ -620,7 +719,7 @@ mod tests {
             }
             assert!(dec.allocated_buffers() <= 3);
         }
-        assert_eq!(closed.load(Ordering::Relaxed), 1);
+        assert_eq!(log.lock().unwrap().closed, 1);
     }
 
     /// Every codec decodes on hardware that says it can, or not at all: there is no software H.264
@@ -631,7 +730,6 @@ mod tests {
     fn makepados_decodes_every_codec_on_real_hardware_or_not_at_all() {
         use makepad_os_video_codec::vp9_av1::{av1::encode_av1_keyframe_dc, vp9::encode_vp9_keyframe_dc};
         use makepad_os_video_codec::SwVideoDecoder;
-        use std::sync::atomic::Ordering;
 
         let flat = [
             (StreamVideoCodec::Vp9, VideoCodecId::Vp9, encode_vp9_keyframe_dc(128, 64, 90, 110, 140)),
@@ -652,16 +750,16 @@ mod tests {
             let refused = MakepadOsStreamDecoder::new(codec, false).err().expect("no decoder opens");
             assert!(refused.to_string().contains("not supported"), "{refused}");
 
-            let (guard, closed) = mock::install(codec, false);
+            let (guard, log) = mock::install(codec, false);
             assert!(MakepadOsStreamDecoder::decodes(codec), "{codec:?} on hardware that takes it");
             let mut dec = MakepadOsStreamDecoder::new(codec, false).unwrap();
             let mut out = Vec::new();
             dec.push_packet_into(&packet, 7, &mut out).unwrap();
             assert_eq!((dec.hardware(), out.len(), out[0].width, out[0].pts_100ns), (Some(true), 1, 320, 7));
             drop((dec, guard));
-            assert_eq!(closed.load(Ordering::Relaxed), 1);
+            assert_eq!(log.lock().unwrap().closed, 1);
 
-            let (_guard, closed) = mock::install(codec, true);
+            let (_guard, log) = mock::install(codec, true);
             let mut dec = MakepadOsStreamDecoder::new(codec, false).unwrap();
             out.clear();
             for _ in 0..2 {
@@ -669,7 +767,79 @@ mod tests {
             }
             dec.flush_into(&mut out).unwrap();
             assert!(out.is_empty());
-            assert_eq!((dec.hardware(), closed.load(Ordering::Relaxed)), (Some(false), 1));
+            assert_eq!((dec.hardware(), log.lock().unwrap().closed), (Some(false), 1));
         }
+    }
+
+    /// Each codec's key pictures, the pictures that predict from earlier ones, and packets of no
+    /// picture.
+    #[test]
+    fn makepados_key_pictures_of_each_codec() {
+        use makepad_os_video_codec::vp9_av1::{av1::encode_av1_keyframe_dc, vp9::encode_vp9_keyframe_dc};
+
+        let idr = h264_idr(true);
+        let sets = &idr[..idr.windows(5).rposition(|w| w == [0, 0, 0, 1, 0x65]).unwrap()];
+        let cases: [(StreamVideoCodec, &[u8], Option<bool>); 13] = [
+            (StreamVideoCodec::H264, &idr, Some(true)),
+            (StreamVideoCodec::H264, &[0, 0, 0, 1, 0x41, 0x9a], Some(false)),
+            (StreamVideoCodec::H264, sets, None),
+            (StreamVideoCodec::Hevc, &[0, 0, 0, 1, 0x40, 0x01, 0x0c, 0, 0, 1, 0x26, 0x01, 0xaf], Some(true)),
+            (StreamVideoCodec::Hevc, &[0, 0, 1, 0x02, 0x01, 0xd0], Some(false)),
+            (StreamVideoCodec::Hevc, &[0, 0, 1, 0x40, 0x01, 0x0c], None),
+            (StreamVideoCodec::Vp9, &encode_vp9_keyframe_dc(64, 64, 90, 110, 140), Some(true)),
+            (StreamVideoCodec::Vp9, &[0x84, 0], Some(false)),
+            (StreamVideoCodec::Vp9, &[0x88], Some(false)),
+            (StreamVideoCodec::Av1, &encode_av1_keyframe_dc(64, 64, 90, 110, 140), Some(true)),
+            (StreamVideoCodec::Av1, &[0x12, 0x00, 0x32, 0x01, 0x10], Some(true)),
+            (StreamVideoCodec::Av1, &[0x12, 0x00, 0x32, 0x01, 0x20], Some(false)),
+            (StreamVideoCodec::Av1, &[0x12, 0x00], None),
+        ];
+        for (codec, packet, key) in cases {
+            assert_eq!(key_picture(codec, packet), key, "{codec:?} {packet:02x?}");
+        }
+    }
+
+    /// A fault the host recovers from drops one access unit: the session stays, the pictures that
+    /// predict from it never reach the hardware, and the next key picture decodes. A decoder that
+    /// is gone, or key pictures that keep failing, close the session.
+    #[cfg(not(makepad_os))]
+    #[test]
+    fn makepados_host_fault_resyncs_at_the_next_key_picture() {
+        let (idr, delta) = (h264_idr(true), [0, 0, 0, 1, 0x41, 0x9a]);
+        let (_guard, log) = mock::install(StreamVideoCodec::H264, false);
+        let mut dec = MakepadOsStreamDecoder::new(StreamVideoCodec::H264, false).unwrap();
+        let mut out = Vec::new();
+        dec.push_packet_into(&idr, 0, &mut out).unwrap();
+        log.lock().unwrap().faults.extend([HostHwDecError::Io(-5), HostHwDecError::InputTooLarge]);
+        let err = dec.push_packet_into(&delta, 1, &mut out).unwrap_err();
+        assert!(err.to_string().contains("Io(-5)"), "{err}");
+        for pts in 2..4 {
+            dec.push_packet_into(&delta, pts, &mut out).unwrap();
+        }
+        // A key picture the hardware drops as well: the next one decodes.
+        assert!(dec.push_packet_into(&idr, 4, &mut out).is_err());
+        dec.push_packet_into(&delta, 5, &mut out).unwrap();
+        dec.push_packet_into(&idr, 6, &mut out).unwrap();
+        dec.push_packet_into(&delta, 7, &mut out).unwrap();
+        assert_eq!(log.lock().unwrap().decoded, [0, 1, 4, 6, 7], "what predicts from a dropped unit never reaches the hardware");
+        assert_eq!(out.iter().map(|f| f.pts_100ns).collect::<Vec<_>>(), [0, 6, 7]);
+        assert_eq!((dec.hardware(), log.lock().unwrap().closed), (Some(true), 0), "the session stays");
+
+        // Key pictures that keep failing close the session.
+        log.lock().unwrap().faults.extend([HostHwDecError::Io(-5); 3]);
+        for (round, pts) in [8, 10, 12].into_iter().enumerate() {
+            assert!(dec.push_packet_into(&idr, pts, &mut out).is_err());
+            assert_eq!(dec.push_packet_into(&delta, pts + 1, &mut out).is_ok(), round < 2, "dropped until the session closes");
+        }
+        assert_eq!((dec.hardware(), log.lock().unwrap().closed), (Some(false), 1));
+        assert!(dec.push_packet_into(&idr, 14, &mut out).unwrap_err().to_string().contains("nothing decodes"));
+        drop(dec);
+
+        // A decoder that is gone closes the session at once.
+        let mut dec = MakepadOsStreamDecoder::new(StreamVideoCodec::H264, false).unwrap();
+        dec.push_packet_into(&idr, 20, &mut out).unwrap();
+        log.lock().unwrap().faults.push_back(HostHwDecError::Io(-19));
+        assert!(dec.push_packet_into(&delta, 21, &mut out).is_err());
+        assert_eq!((dec.hardware(), log.lock().unwrap().closed), (Some(false), 2));
     }
 }

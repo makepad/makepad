@@ -993,6 +993,34 @@ test("WebGPU textures go up as they are, update in place and build their mips on
   assert.deepEqual(passes.slice(0, 2).map(p => pass_ops(p, "draw")), [[[3]], [[3]]]);
 });
 
+test("WebGPU float images bind to nearest-sampled textures on any device, to filtered ones with float32-filterable", async () => {
+  for (const filterable of [false, true]) {
+    const { gpu, page, device } = await start_webgpu();
+    if (!filterable) gpu.features.delete("float32-filterable");
+    await upload_quad(gpu, page);
+    const nearest = quad_shader({ shader_id: 1, name: "nearest" });
+    nearest.bindings.textures[0].filterable = false;
+    Object.assign(nearest.bindings.samplers[0], { filtering: false, filter: 0 });
+    gpu.compile_webgpu_shader(nearest);
+    gpu.on_pump_begin();
+    gpu.FromWasmAllocTextureImage2D_Rf32({ texture_id: 4, width: 3, height: 2, data: { ptr: 5000, len: 6 } });
+    gpu.FromWasmAllocTextureImage2D_RGBAf32({ texture_id: 5, width: 3, height: 2, data: { ptr: 5000, len: 24 } });
+    gpu.FromWasmAllocTextureImage2D_Rf32({ texture_id: 6, width: 3, height: 2, data: { ptr: 5000, len: 5 } });
+    gpu.on_pump_end();
+    await settle();
+    const [single, rgba] = device.writes.filter(w => w.texture).slice(1);
+    assert.deepEqual([single.texture.desc.format, single.layout], ["r32float", { offset: 5000, bytesPerRow: 12, rowsPerImage: 2 }]);
+    assert.deepEqual([rgba.texture.desc.format, rgba.layout], ["rgba32float", { offset: 5000, bytesPerRow: 48, rowsPerImage: 2 }]);
+    assert.equal(gpu.textures[6], undefined, "a source shorter than the image");
+    for (const texture of [4, 5]) {
+      canvas_frame(gpu, [quad_draw({ shader_id: 1, textures: [texture] })]);
+      assert.equal(pass_ops(last_pass(device), "drawIndexed").length, 1);
+      canvas_frame(gpu, [quad_draw({ textures: [texture] })]);
+      assert.equal(pass_ops(last_pass(device), "drawIndexed").length, filterable ? 1 : 0);
+    }
+  }
+});
+
 test("WebGPU texture passes clear or load, never sample their own targets, and read back as RGBA", async () => {
   const { gpu, page, device } = await start_webgpu();
   await upload_quad(gpu, page);
@@ -1182,28 +1210,90 @@ test("WebGPU asked for by name, or a shader rejected after a frame drew, never l
   });
 });
 
-test("a page without a usable sessionStorage never reloads for WGSL and starts as before", async () => {
+test("a page without a usable sessionStorage never reloads for WGSL; its realm alone keeps the fallback", async () => {
+  const restarted = async (kind, backend, reason) => {
+    await with_page_state({ factory: async () => ({ backend: "webgpu" }) }, async () => {
+      const next = gpu_page();
+      assert.equal((await next.init_gpu()).backend, backend, kind);
+      assert.deepEqual(next.gpu_choice, { backend, reason }, kind);
+    });
+  };
   for (const kind of ["throws", "full"]) {
     await with_session(kind, async () => {
-      assert.equal(web.makepad_webgpu_fell_back(web.makepad_session_storage()), false, kind);
-      const { gpu, page, device } = await start_fallback_page({ backend: "webgpu", reason: "default" });
-      device.reject_wgsl = "unsupported extension";
-      gpu.compile_webgpu_shader(quad_shader());
-      await settle_all();
-      assert.equal(gpu.shaders[0].failed, true, kind);
-      assert.equal(page.reloads, 0, kind);
-      await with_page_state({ factory: async () => ({ backend: "webgpu" }) }, async () => {
-        const next = gpu_page();
-        assert.equal((await next.init_gpu()).backend, "webgpu", kind);
-        assert.deepEqual(next.gpu_choice, { backend: "webgpu", reason: "default" }, kind);
-      });
+      try {
+        assert.equal(web.makepad_webgpu_fell_back(web.makepad_session_storage()), false, kind);
+        const { gpu, page, device } = await start_fallback_page({ backend: "webgpu", reason: "default" });
+        device.reject_wgsl = "unsupported extension";
+        gpu.compile_webgpu_shader(quad_shader());
+        await settle_all();
+        assert.equal(gpu.shaders[0].failed, true, kind);
+        assert.equal(page.reloads, 0, kind);
+        // An app started again in the same frame draws with WebGL2; a reload (a new realm) would not.
+        assert.equal(web_window.makepad_webgpu_fallback, "shader quad 1:5 unsupported extension", kind);
+        await restarted(kind, "webgl2", "session");
+        delete web_window.makepad_webgpu_fallback;
+        await restarted(kind, "webgpu", "default");
+      } finally {
+        delete web_window.makepad_webgpu_fallback;
+      }
     });
   }
   // A store whose reads throw counts as none.
   const broken = { getItem() { throw new Error("SecurityError"); }, setItem() {} };
   assert.equal(web.makepad_webgpu_fell_back(broken), false);
   assert.equal(web.makepad_webgpu_record_fallback(broken, "x"), false);
-  assert.equal(web.makepad_webgpu_record_fallback(null, "x"), false);
+  assert.equal(web_window.makepad_webgpu_fallback, "x", "kept in the realm alone");
+  assert.equal(web.makepad_webgpu_record_fallback(null, "y"), false, "once");
+  delete web_window.makepad_webgpu_fallback;
+  assert.equal(web.makepad_webgpu_record_fallback(null, "z"), false);
+  assert.equal(web_window.makepad_webgpu_fallback, "z");
+  delete web_window.makepad_webgpu_fallback;
+});
+
+test("a host's onWebGpuFallback takes a rejected WGSL in place of a reload, once", async () => {
+  for (const kind of ["store", "throws"]) {
+    await with_session(kind, async (items) => {
+      try {
+        const { gpu, page, device } = await start_fallback_page({ backend: "webgpu", reason: "default" });
+        const asked = [];
+        page.on_webgpu_fallback = (fallback) => asked.push(fallback);
+        device.reject_wgsl = "unsupported extension";
+        gpu.compile_webgpu_shader(quad_shader());
+        await settle_all();
+        gpu.compile_webgpu_shader(quad_shader({ shader_id: 1, name: "text" }));
+        await settle_all();
+        assert.equal(page.reloads, 0, kind);
+        assert.deepEqual(asked, [{ reason: "shader quad 1:5 unsupported extension", kept: kind === "store" }], kind);
+        assert.equal(items.size, kind === "store" ? 1 : 0, kind);
+        // The host's restart, in this frame, draws with WebGL2.
+        await with_page_state({ factory: async () => ({ backend: "webgpu" }) }, async () => {
+          assert.equal((await gpu_page().init_gpu()).backend, "webgl2", kind);
+        });
+      } finally {
+        delete web_window.makepad_webgpu_fallback;
+      }
+    });
+  }
+});
+
+test("a hidden page restores its lost WebGPU device once it is in front again", async () => {
+  const { gpu, page, mock } = await start_webgpu();
+  page.lifecycle_is_visible = false;
+  assert.equal(gpu.simulate_device_loss(), true);
+  for (let i = 0; i < 10; i++) await settle();
+  assert.deepEqual([gpu.context_lost, mock.devices.length], [true, 1], "no device is asked for while hidden");
+  assert.equal(page.sent.some(([name]) => name === "ToWasmGpuReset"), false);
+  // Back in front, the restore has its attempts.
+  page.lifecycle_is_visible = true;
+  gpu.on_page_visible();
+  for (let i = 0; i < 10 && gpu.context_lost; i++) await settle();
+  assert.deepEqual([gpu.context_lost, mock.devices.length], [false, 2]);
+  assert.equal(gpu.device, mock.devices[1]);
+  assert.deepEqual(page.sent.filter(([name]) => name === "ToWasmGpuReset"), [["ToWasmGpuReset", {}]]);
+  // A device that is not lost asks for nothing.
+  gpu.on_page_visible();
+  await settle();
+  assert.equal(mock.devices.length, 2);
 });
 
 test("a WebGL page hands every GPU command to its WebGPU driver", () => {
@@ -1211,7 +1301,7 @@ test("a WebGL page hands every GPU command to its WebGPU driver", () => {
   const names = (list) => [...source.slice(source.indexOf(`const ${list} = [`)).split("];")[0].matchAll(/"(FromWasm\w+)"/g)]
     .map(match => match[1]);
   const webgpu_only = names("MAKEPAD_WEBGPU_ONLY_COMMANDS");
-  assert.deepEqual(webgpu_only, ["FromWasmAllocTextureCompressed2D", "FromWasmAllocTextureCompressedArray", "FromWasmAllocTextureVolume"]);
+  assert.deepEqual(webgpu_only, ["FromWasmAllocTextureVolume"]);
   const commands = [...names("MAKEPAD_WEBGL_COMMANDS"), ...names("MAKEPAD_GPU_DRIVER_COMMANDS"), ...webgpu_only];
   assert.ok(commands.length >= 25, commands.join());
   const routed = [];
@@ -1224,7 +1314,7 @@ test("a WebGL page hands every GPU command to its WebGPU driver", () => {
   const page = Object.assign(Object.create(web_gl.WasmWebGL.prototype), { gpu, webgl_context_lost: true });
   for (const name of commands) page[name]({ name });
   assert.deepEqual(routed, commands);
-  // A WebGL2 page reports neither compressed nor volume textures: their uploads do nothing.
+  // A WebGL2 page reports no volume textures: their uploads do nothing.
   const webgl_page = Object.assign(Object.create(web_gl.WasmWebGL.prototype), { gpu: { backend: "webgl2" } });
   for (const name of webgpu_only) assert.equal(webgl_page[name]({ name }), undefined);
 });

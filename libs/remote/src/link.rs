@@ -46,6 +46,18 @@ impl From<io::Error> for Error {
 /// Makes a fresh carrier for a [`Target::Dialer`] client (authenticated, before the HELLO).
 pub type Dialer = dyn Fn() -> io::Result<Carrier> + Send + Sync;
 
+/// A TCP target owns its authentication policy. Every new connection
+/// presents fresh credentials before the remote protocol starts.
+#[cfg(not(target_arch = "wasm32"))]
+pub trait TcpCredentials: Send + Sync {
+    fn dial(&self, addr: &str) -> io::Result<Carrier>;
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl TcpCredentials for makepad_network::tunnel::ClientCredentials {
+    fn dial(&self, addr: &str) -> io::Result<Carrier> { carrier::tcp::dial(addr, self) }
+}
+
 /// Where a client dials.
 #[derive(Clone)]
 pub enum Target {
@@ -54,9 +66,9 @@ pub enum Target {
     /// Unix sockets)
     #[cfg(not(target_arch = "wasm32"))]
     Loopback(String, String),
-    /// `host:port` and the credentials of the pairing
+    /// `host:port` and its authenticated TCP carrier
     #[cfg(not(target_arch = "wasm32"))]
-    Tcp(String, Arc<makepad_network::tunnel::ClientCredentials>),
+    Tcp(String, Arc<dyn TcpCredentials>),
     /// a carrier made by the caller (its own transport and authentication); called on every dial
     Dialer(Arc<Dialer>),
     /// a command whose stdin/stdout speak makepad-remote (`ssh host makepad remote-relay`)
@@ -212,7 +224,7 @@ impl Client {
                 Ok((c, Some(Box::new(move || carrier::loopback::settle(&keep))), token.clone(), carrier::loopback::own_secret_for(addr)))
             }
             #[cfg(not(target_arch = "wasm32"))]
-            Target::Tcp(addr, creds) => Ok((carrier::tcp::dial(addr, creds)?, None, String::new(), String::new())),
+            Target::Tcp(addr, creds) => Ok((creds.dial(addr)?, None, String::new(), String::new())),
             Target::Dialer(dial) => Ok((dial()?, None, String::new(), String::new())),
             Target::Routed(..) => Err(io::Error::new(io::ErrorKind::Unsupported, "a routed client opens its channels through the hub")),
             Target::Command(argv) => {
@@ -238,7 +250,13 @@ impl Client {
         if let Some(why) = self.no_redial(asked) {
             return Err(Error::LinkLost(why));
         }
-        let opened = self.carrier().map_err(|e| Error::LinkLost(e.to_string())).and_then(|(mut car, settle, token, own)| {
+        let opened = self.carrier().map_err(|e| {
+            if e.kind() == io::ErrorKind::PermissionDenied {
+                Error::Refused(crate::conn::CLOSE_REFUSED, e.to_string())
+            } else {
+                Error::LinkLost(e.to_string())
+            }
+        }).and_then(|(mut car, settle, token, own)| {
             car.reader.deadline = Some(Instant::now() + Duration::from_secs(10));
             let hello = Hello { name: self.0.name.clone(), link_id: self.0.link_id.clone(), token, own, ..Hello::default() };
             match hello::client_handshake(&mut car.reader, &mut *car.writer, &hello) {

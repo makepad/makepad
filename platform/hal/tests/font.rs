@@ -319,6 +319,78 @@ fn plane_of(bytes: &[u8], plane: u32) -> Vec<u8> {
     bytes.chunks(4).map(|p| p[at]).collect()
 }
 
+fn coverage_cells(hal: &Hal, e: GlyphEntry) -> [Vec<u8>; 2] {
+    assert_eq!((e.atlas_kind, e.padding, e.scale.to_bits()), (glyph::COVERAGE, 1, e.dpxs_bits));
+    assert_eq!(e.size_h, 2.0);
+    assert!(e.plane < 4);
+    let [x, y, w, h] = e.rect;
+    let cells = [x, x + w].map(|left| {
+        let bytes = hal.with_world(|world| world.font_service().raster_rect_bytes([left, y, w, h])).unwrap();
+        let plane = plane_of(&bytes, e.plane);
+        assert!(plane.iter().any(|&v| v > 0));
+        for (i, row) in plane.chunks_exact(w as usize).enumerate() {
+            assert_eq!((row[0], row.last()), (0, Some(&0)));
+            if i == 0 || i + 1 == h as usize {
+                assert!(row.iter().all(|&v| v == 0));
+            }
+        }
+        plane
+    });
+    assert_ne!(cells[0], cells[1]);
+    cells
+}
+
+#[test]
+fn coverage_keeps_the_requested_scale_in_each_atlas_slot() {
+    let hal = Hal::new();
+    let mut c = Client::new(&hal, 1);
+    c.open_font(1, PLEX);
+    c.open_font(2, EMOJI);
+    let g = glyph_ids(PLEX, "e")[0];
+    let emoji = glyph_ids(EMOJI, "😀")[0];
+    for px in [11.0, 11.05, 21.0, 32.0, 33.0] {
+        c.request(1, kind::COVERAGE, &[g], px);
+    }
+    c.request(2, kind::COVERAGE, &[emoji], 12.0);
+    assert!(c.wait(5, |s| s.ready.len() == 6));
+    let a = c.entry(g, 11.0, kind::COVERAGE);
+    let b = c.entry(g, 11.05, kind::COVERAGE);
+    assert_eq!(&a.rect[2..], &b.rect[2..]);
+    assert_ne!(a.slot, b.slot);
+    let first = coverage_cells(&hal, a);
+    let second = coverage_cells(&hal, b);
+    assert_ne!(first[0], second[0]);
+    assert_ne!(first[1], second[1]);
+    for px in [21.0, 32.0] {
+        coverage_cells(&hal, c.entry(g, px, kind::COVERAGE));
+    }
+    let large = c.entry(g, 33.0, kind::COVERAGE);
+    assert_eq!((large.atlas_kind, large.padding, large.scale), (glyph::GRAY, 4, 33.0));
+    assert_eq!(c.entry(emoji, 12.0, kind::COVERAGE).atlas_kind, glyph::COLOR);
+    assert!(c.seen.upgrades.is_empty());
+}
+
+#[test]
+fn coverage_starts_small_and_keeps_its_pixels_when_a_tall_glyph_arrives() {
+    let hal = Hal::new();
+    hal.with_world(|w| w.font_service().set_atlas_size(Size::new(256, 256)));
+    let mut c = Client::new(&hal, 1);
+    c.open_font(1, PLEX);
+    let g = glyph_ids(PLEX, "H")[0];
+    c.request(1, kind::COVERAGE, &[g], 16.0);
+    assert!(c.wait(5, |s| s.ready.len() == 1));
+    let small = c.entry(g, 16.0, kind::COVERAGE);
+    let before = coverage_cells(&hal, small);
+    assert_eq!(hal.font_stats().raster_bytes, 256 * 64 * 4);
+    c.request(1, kind::SDF, &[g], 128.0);
+    assert!(c.wait(5, |s| s.ready.len() == 2));
+    let tall = c.entry(g, 128.0, kind::SDF);
+    assert!(tall.atlas_kind == glyph::GRAY && tall.rect[3] > 64);
+    let stats = hal.font_stats();
+    assert_eq!((stats.growths, stats.evictions, stats.no_room, stats.oversized), (1, 0, 0, 0));
+    assert_eq!(coverage_cells(&hal, small), before);
+}
+
 /// What a glyph looks like in an atlas big enough that nothing was ever taken back.
 fn reference_plane(glyph: u32, dpxs: f32) -> (Vec<u8>, [u32; 4]) {
     let hal = Hal::new();

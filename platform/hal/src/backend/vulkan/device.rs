@@ -786,6 +786,12 @@ fn pipeline_cache_size(raw: &makepad_vulkan::Device, cache: vk::PipelineCache) -
 /// an app's warm start spent seconds of its HAL thread in vkCreateGraphicsPipelines
 /// (every variant compiled from SPIR-V, every launch) before this.
 fn open_pipeline_cache(raw: &makepad_vulkan::Device, properties: &vk::PhysicalDeviceProperties) -> (vk::PipelineCache, Option<PipelineCacheFile>, bool) {
+    // Persist only caches the device can identify and round-trip. Pipeline
+    // creation also accepts a null cache on devices with no cache identity.
+    if properties.pipeline_cache_uuid == [0; 16] || raw.table.create_pipeline_cache.is_none()
+        || raw.table.destroy_pipeline_cache.is_none() || raw.table.get_pipeline_cache_data.is_none() {
+        return (vk::PipelineCache::null(), None, false);
+    }
     let path = pipeline_cache_file(properties);
     // we delete files no launch will read: temp files of saves that died midway, and this app's files
     // for other drivers of its GPU (or on Android, where the folder is the app's own, every other file)

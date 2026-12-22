@@ -1,13 +1,13 @@
 //! The two atlases the font service owns, on the CPU: the glyph image atlas (BGRA8, four
-//! distance-field planes that colour and multi-channel glyphs share) and the slug curve store
+//! grayscale planes that colour and multi-channel glyphs share) and the slug curve store
 //! (RGBA32F texels, two per curve). Both are bounded by their texture and give slots back under
 //! pressure, least recently used first (the image atlas can move to a taller texture first); a
 //! slot's id is never reused, so an event that names a slot can never mean another glyph.
 
-use super::pool::Known;
+use super::pool::{Known, RasterKey};
 use super::RetireFence;
 use makepad_font_core::{
-    font_atlas::GlyphImageKey,
+    font_atlas::GlyphImageKind,
     geom::{Point, Rect, Size},
     image::{Bgra, Image},
     raster::{AtlasPlane, AtlasSlot, MultiPlaneAllocator, UNRESOLVED_RASTER_RECT},
@@ -25,12 +25,10 @@ fn known_write(known: &RwLock<Known>) -> std::sync::RwLockWriteGuard<'_, Known> 
 
 /// One glyph image in the raster atlas.
 pub struct SlotRec {
-    pub key: GlyphImageKey,
+    pub key: RasterKey,
     pub slot: AtlasSlot,
     /// the rectangle is taken in all four planes (colour, multi-channel)
     pub shared: bool,
-    /// `wire::glyph::GRAY` / `COLOR` / `MSDF`
-    pub kind: u32,
     pub padding: usize,
     pub last_use: u64,
     /// the sessions that were told about this slot and have not let go of it
@@ -46,7 +44,7 @@ pub struct RasterAtlas {
     slots: HashMap<u32, SlotRec>,
     /// Evicted rectangles remain allocated until every pre-eviction frame has completed.
     retired: Vec<(AtlasSlot, bool, Arc<RetireFence>)>,
-    by_key: HashMap<GlyphImageKey, u32>,
+    by_key: HashMap<RasterKey, u32>,
     known: Arc<RwLock<Known>>,
 }
 
@@ -56,7 +54,7 @@ impl RasterAtlas {
             tex,
             size,
             generation: 1,
-            image: Image::new(size),
+            image: Image::new_zeroed(size),
             alloc: MultiPlaneAllocator::new(size),
             slots: HashMap::new(),
             retired: Vec::new(),
@@ -83,35 +81,36 @@ impl RasterAtlas {
         self.slots.get_mut(&id)
     }
 
-    pub fn find(&self, key: &GlyphImageKey) -> Option<u32> {
+    pub fn find(&self, key: &RasterKey) -> Option<u32> {
         self.by_key.get(key).copied()
     }
 
     /// Takes room for `key`'s image as slot `id` (the service's counter); `None` when the atlas
     /// has none.
-    pub fn alloc(&mut self, id: u32, key: GlyphImageKey, shared: bool, kind: u32, padding: usize, tick: u64) -> Option<u32> {
-        let (slot, shared) = if shared {
-            let rect = self.alloc.allocate_shared_slot(key.size)?;
+    pub fn alloc(&mut self, id: u32, key: RasterKey, padding: usize, tick: u64) -> Option<u32> {
+        let (slot, shared) = if key.image.kind != GlyphImageKind::OutlineSdf {
+            let rect = self.alloc.allocate_shared_slot(key.image.size)?;
             (AtlasSlot { rect, plane: AtlasPlane::R }, true)
         } else {
-            (self.alloc.allocate_sdf_slot(key.size)?, false)
+            (self.alloc.allocate_sdf_slot(key.image.size)?, false)
         };
         self.by_key.insert(key.clone(), id);
         known_write(&self.known).raster.insert(key.clone());
-        self.slots.insert(id, SlotRec { key, slot, shared, kind, padding, last_use: tick, sessions: Vec::new() });
+        self.slots.insert(id, SlotRec { key, slot, shared, padding, last_use: tick, sessions: Vec::new() });
         Some(id)
     }
 
-    /// Writes a distance field (one byte per pixel) into the slot's plane.
-    pub fn write_sdf(&mut self, id: u32, values: &[u8]) {
+    /// Writes a grayscale image (one byte per pixel) into the slot's plane.
+    pub fn write_gray(&mut self, id: u32, values: &[u8]) {
         let Some(rec) = self.slots.get(&id) else { return };
         let (rect, plane) = (rec.slot.rect, rec.slot.plane);
         let w = rect.size.width;
+        let image = self.image.as_mut_pixels();
         for y in 0..rect.size.height {
-            for x in 0..w {
-                let at = Point::new(rect.origin.x + x, rect.origin.y + y);
-                let old = self.image[at];
-                self.image[at] = plane.set(old, values[y * w + x]);
+            let at = (rect.origin.y + y) * self.size.width + rect.origin.x;
+            let row = &mut image[at..at + w];
+            for (dst, &value) in row.iter_mut().zip(&values[y * w..(y + 1) * w]) {
+                *dst = plane.set(*dst, value);
             }
         }
     }
@@ -150,7 +149,10 @@ impl RasterAtlas {
     /// The first `rows` rows as the texture holds them. They're one run of pixels, and on a
     /// little-endian target each pixel's bytes are already its BGRA8 bytes, so nothing is copied.
     pub fn rows_bytes(&self, rows: usize) -> Cow<'_, [u8]> {
-        let pixels = &self.image.as_pixels()[..self.size.width * rows];
+        Self::bgra_bytes(&self.image.as_pixels()[..self.size.width * rows])
+    }
+
+    fn bgra_bytes(pixels: &[Bgra]) -> Cow<'_, [u8]> {
         if cfg!(target_endian = "little") {
             // SAFETY: `Bgra` is a transparent `u32`, so the slice is `len * 4` initialised bytes
             Cow::Borrowed(unsafe { std::slice::from_raw_parts(pixels.as_ptr() as *const u8, pixels.len() * 4) })
@@ -162,10 +164,10 @@ impl RasterAtlas {
     /// The rectangle's pixels as the texture holds them (BGRA8 rows).
     pub fn rect_bytes(&self, rect: Rect<usize>) -> Vec<u8> {
         let mut out = Vec::with_capacity(rect.size.width * rect.size.height * 4);
-        for y in 0..rect.size.height {
-            for x in 0..rect.size.width {
-                out.extend_from_slice(&self.image[Point::new(rect.origin.x + x, rect.origin.y + y)].bits.to_le_bytes());
-            }
+        let end = rect.max();
+        let rows = &self.image.as_pixels()[rect.origin.y * self.size.width..end.y * self.size.width];
+        for row in rows.chunks_exact(self.size.width) {
+            out.extend_from_slice(&Self::bgra_bytes(&row[rect.origin.x..end.x]));
         }
         out
     }
@@ -182,7 +184,7 @@ impl RasterAtlas {
         let mut taken = Vec::new();
         for (_, _, id) in order {
             let rec = self.slots.remove(&id).expect("listed slot");
-            freed += rec.key.size.width * rec.key.size.height * if rec.shared { 4 } else { 1 };
+            freed += rec.key.image.size.width * rec.key.image.size.height * if rec.shared { 4 } else { 1 };
             self.by_key.remove(&rec.key);
             if !fence.complete() {
                 self.retired.push((rec.slot, rec.shared, fence.clone()));

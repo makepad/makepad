@@ -4,6 +4,7 @@ use crate::{
     area::Area,
     cx::Cx,
     draw_list::DrawListId,
+    event::DisplayRotation,
     id_pool::*,
     makepad_math::*,
     //makepad_live_id::*,
@@ -828,6 +829,20 @@ impl DrawPassUniforms {
     pub fn as_slice(&self) -> &[f32; std::mem::size_of::<DrawPassUniforms>() >> 2] {
         crate::makepad_math::bytemuck::cast_ref(self)
     }
+
+    /// These uniforms as a window pass draws them on a display that turns its picture by
+    /// `rotation`: each eye's projection turned in clip space (`DisplayRotation::ndc_matrix`),
+    /// so every vertex lands turned while the drawable keeps its size. All else stays the
+    /// picture's: a depth projection or a view matrix looks up textures painted upright.
+    pub fn on_display(&self, rotation: DisplayRotation) -> Self {
+        let mut uniforms = *self;
+        if rotation != DisplayRotation::Upright {
+            let turn = rotation.ndc_matrix();
+            uniforms.camera_projection = Mat4f::mul(&turn, &self.camera_projection);
+            uniforms.camera_projection_r = Mat4f::mul(&turn, &self.camera_projection_r);
+        }
+        uniforms
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1332,5 +1347,107 @@ mod gpu_time_tests {
         assert!(samples.is_empty());
         pass.set_gpu_timing_enabled(false);
         assert_eq!(pass.gpu_time_samples_dropped(), 0);
+    }
+}
+
+#[cfg(test)]
+mod display_rotation_tests {
+    use super::*;
+
+    const TURNS: [DisplayRotation; 4] = [
+        DisplayRotation::Upright,
+        DisplayRotation::Clockwise90,
+        DisplayRotation::Clockwise180,
+        DisplayRotation::Clockwise270,
+    ];
+
+    fn near(a: Vec4f, b: Vec4f) -> bool {
+        (a.x - b.x).abs() < 1e-5 && (a.y - b.y).abs() < 1e-5 && (a.z - b.z).abs() < 1e-5 && (a.w - b.w).abs() < 1e-5
+    }
+
+    #[test]
+    fn ndc_matrix_turns_each_corner_clockwise_and_keeps_winding() {
+        // NDC corners: +x right, +y up. A clockwise quarter turn moves top-left to top-right.
+        let (tl, tr, br, bl) = (vec2(-1.0, 1.0), vec2(1.0, 1.0), vec2(1.0, -1.0), vec2(-1.0, -1.0));
+        let expect = [
+            [tl, tr, br, bl],
+            [tr, br, bl, tl],
+            [br, bl, tl, tr],
+            [bl, tl, tr, br],
+        ];
+        for (turn, corners) in TURNS.into_iter().zip(expect) {
+            let m = turn.ndc_matrix();
+            for (from, to) in [tl, tr, br, bl].into_iter().zip(corners) {
+                let got = m.transform_vec4(vec4(from.x, from.y, 0.25, 1.0));
+                assert!(near(got, vec4(to.x, to.y, 0.25, 1.0)), "{turn:?}: {from:?} went to {got:?}, not {to:?}");
+            }
+            // The 2x2 part's determinant: +1 keeps every triangle's winding (and its culling).
+            let v = &m.v;
+            assert_eq!(v[0] * v[5] - v[4] * v[1], 1.0, "{turn:?}");
+            // Depth and w pass through untouched.
+            assert!(near(m.transform_vec4(vec4(0.0, 0.0, 0.7, 2.0)), vec4(0.0, 0.0, 0.7, 2.0)));
+        }
+        // Clockwise quarter turns compose: four of them are no turn at all.
+        let quarter = DisplayRotation::Clockwise90.ndc_matrix();
+        let mut m = Mat4f::identity();
+        for (k, turn) in TURNS.into_iter().enumerate() {
+            assert!(m.v.iter().zip(turn.ndc_matrix().v).all(|(a, b)| (a - b).abs() < 1e-6), "{k} quarter turns");
+            m = Mat4f::mul(&quarter, &m);
+        }
+        assert!(m.v.iter().zip(Mat4f::identity().v).all(|(a, b)| (a - b).abs() < 1e-6));
+    }
+
+    /// The picture's `(x, y)` on a `w x h` display (CSS px, top-left origin) as the spec
+    /// writes it, for the picture's own size (`h x w` when the turn swaps the axes).
+    fn on_display(turn: DisplayRotation, (x, y): (f32, f32), (w, h): (f32, f32)) -> (f32, f32) {
+        match turn {
+            DisplayRotation::Upright => (x, y),
+            DisplayRotation::Clockwise90 => (w - y, x),
+            DisplayRotation::Clockwise180 => (w - x, h - y),
+            DisplayRotation::Clockwise270 => (y, h - x),
+        }
+    }
+
+    #[test]
+    fn a_window_ortho_turned_lands_the_pictures_corners_on_the_displays() {
+        // A 390 x 844 portrait display; turned a quarter, the picture is 844 x 390.
+        let display = (390.0f32, 844.0f32);
+        for turn in TURNS {
+            let picture = if turn.swaps_axes() { (display.1, display.0) } else { display };
+            let mut pass = CxDrawPass::default();
+            pass.set_ortho_matrix(dvec2(0.0, 0.0), dvec2(picture.0 as f64, picture.1 as f64), 1);
+            let stored = pass.pass_uniforms.camera_projection;
+            let uniforms = pass.pass_uniforms.on_display(turn);
+            // The pass keeps the picture's projection for its next paint.
+            assert_eq!(pass.pass_uniforms.camera_projection.v, stored.v);
+            for point in [(0.0, 0.0), (picture.0, 0.0), (0.0, picture.1), (picture.0, picture.1), (100.0, 30.0)] {
+                let clip = uniforms.camera_projection.transform_vec4(vec4(point.0, point.1, 0.0, 1.0));
+                let (px, py) = on_display(turn, point, display);
+                let ndc = vec2(px / display.0 * 2.0 - 1.0, 1.0 - py / display.1 * 2.0);
+                assert!((clip.x / clip.w - ndc.x).abs() < 1e-5 && (clip.y / clip.w - ndc.y).abs() < 1e-5,
+                    "{turn:?}: picture {point:?} at NDC {clip:?}, display wants {ndc:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_kept_camera_turns_its_projection_only() {
+        let mut uniforms = DrawPassUniforms::default();
+        let projection = Mat4f::perspective(60.0, 2.0, 0.1, 100.0);
+        let right_eye = Mat4f::mul(&Mat4f::translation(vec3(-0.1, 0.0, 0.0)), &projection);
+        uniforms.camera_projection = projection;
+        uniforms.camera_projection_r = right_eye;
+        uniforms.depth_projection = projection;
+        uniforms.camera_view = Mat4f::translation(vec3(1.0, 2.0, 3.0));
+        let turned = uniforms.on_display(DisplayRotation::Clockwise270);
+        let p = vec4(0.3, -0.2, -5.0, 1.0);
+        // Each eye: (x, y) -> (-y, x) in clip space, depth and w as they were.
+        for (eye, turned_eye) in [(projection, turned.camera_projection), (right_eye, turned.camera_projection_r)] {
+            let (clip, turned_clip) = (eye.transform_vec4(p), turned_eye.transform_vec4(p));
+            assert!(near(turned_clip, vec4(-clip.y, clip.x, clip.z, clip.w)));
+        }
+        assert_eq!(turned.depth_projection.v, projection.v);
+        assert_eq!(turned.camera_view.v, uniforms.camera_view.v);
+        assert_eq!(uniforms.on_display(DisplayRotation::Upright).as_slice(), uniforms.as_slice());
     }
 }

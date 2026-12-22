@@ -1186,6 +1186,9 @@ impl CxWindow {
         geom.inner_size *= scale;
         geom.outer_size *= scale;
         geom.safe_area_insets = geom.safe_area_insets.scale(scale);
+        for segment in &mut geom.viewport_segments {
+            *segment = Self::scale_rect(*segment, scale);
+        }
         geom.window_chrome_buttons = if self.draws_chrome_buttons {
             Rect {
                 pos: dvec2(geom.inner_size.x - Self::DRAWN_CHROME_BUTTONS_SIZE.x, 0.0),

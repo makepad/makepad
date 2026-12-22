@@ -50,6 +50,14 @@ const MAKEPAD_WEBGL_VIDEO_UPLOAD_FORMAT = "video-rgba8";
 // when no earlier frame is still on the GPU, else at most this often.
 const MAKEPAD_WEBGL_ALLOCATION_CHECK_MS = 2000;
 
+// FromWasmAllocTextureCompressed* format codes (from_wasm.rs web_compressed_format_code): the
+// extension that samples the format and its name there. Each 4x4 block is 16 bytes.
+const MAKEPAD_WEBGL_COMPRESSED_FORMATS = [
+  ["EXT_texture_compression_bptc", "COMPRESSED_RGBA_BPTC_UNORM_EXT"],
+  ["EXT_texture_compression_rgtc", "COMPRESSED_RED_GREEN_RGTC2_EXT"],
+  ["WEBGL_compressed_texture_astc", "COMPRESSED_RGBA_ASTC_4x4_KHR"],
+];
+
 const MAKEPAD_WEBGL_BGRA_IMAGE_UPLOAD = {
   faces: 1,
   bytes_per_texel: 4,
@@ -1267,12 +1275,16 @@ export class WasmWebGL extends WasmWebBrowser {
     const texels = face_texels === null
       ? null
       : makepad_safe_product(face_texels, options.faces);
-    const allocation_bytes = texels === null
+    // A block-compressed image counts the bytes of its mip chain, not texels.
+    const [units, bytes_per_unit, elements_per_unit] = options.chain_bytes === undefined
+      ? [texels, options.bytes_per_texel, options.elements_per_texel]
+      : [makepad_safe_product(options.chain_bytes, options.faces), 1, 1];
+    const allocation_bytes = units === null
       ? null
-      : makepad_safe_product(texels, options.bytes_per_texel);
-    const required_elements = texels === null
+      : makepad_safe_product(units, bytes_per_unit);
+    const required_elements = units === null
       ? null
-      : makepad_safe_product(texels, options.elements_per_texel);
+      : makepad_safe_product(units, elements_per_unit);
     if (
       face_texels === null ||
       texels === null ||
@@ -1544,6 +1556,16 @@ export class WasmWebGL extends WasmWebBrowser {
     );
   }
 
+  // Frees a 2D texture whose storage is immutable (texStorage*), for a writer that is about to
+  // specify its own storage under this id.
+  drop_immutable_texture(texture_id) {
+    const texture = this.textures[texture_id];
+    if (!texture || !texture._immutable || texture._texture_target !== this.gl.TEXTURE_2D) return;
+    this.invalidate_texture_dependencies(texture);
+    this.delete_texture(texture);
+    this.textures[texture_id] = undefined;
+  }
+
   upload_admitted_texture(admission, upload_format, source, upload) {
     const gl = this.gl;
     const args = admission.args;
@@ -1553,7 +1575,12 @@ export class WasmWebGL extends WasmWebBrowser {
         ? gl.TEXTURE_CUBE_MAP
         : gl.TEXTURE_2D;
     const old_texture = this.textures[args.texture_id];
-    const replace = !!old_texture && old_texture._texture_target !== target;
+    // A texture keeps its first target, and storage made with texStorage* its size and format.
+    const replace = !!old_texture && (
+      old_texture._texture_target !== target ||
+      ((old_texture._immutable || !!admission.options.levels) &&
+        !this.can_update_texture_in_place(old_texture, args.width, args.height, upload_format))
+    );
     let texture = replace ? null : old_texture;
     let created = false;
 
@@ -1586,20 +1613,21 @@ export class WasmWebGL extends WasmWebBrowser {
     texture._render_target_valid = false;
     try {
       this.bind_texture(target, texture);
-      const mipmapped = !!admission.options.mipmaps;
-      const levels = mipmapped ? Math.floor(Math.log2(Math.max(args.width, args.height))) + 1 : 1;
-      this.set_texture_storage_info(target, texture, upload_format !== "rgba32f" || this.float_linear, levels);
+      const generate = !!admission.options.mipmaps;
+      const levels = admission.options.levels ||
+        (generate ? Math.floor(Math.log2(Math.max(args.width, args.height))) + 1 : 1);
+      this.set_texture_storage_info(target, texture, (upload_format !== "r32f" && upload_format !== "rgba32f") || this.float_linear, levels);
       if (allocation_changed) {
         this.configure_texture_parameters(
           gl,
           target,
           admission.options.nearest,
           admission.options.faces === 6 && !admission.options.array,
-          mipmapped,
+          generate || levels > 1,
         );
       }
       upload(gl, target, allocation_changed, source, admission);
-      if (mipmapped) gl.generateMipmap(target);
+      if (generate) gl.generateMipmap(target);
       if (allocation_changed) {
         this.defer_allocation_check((allocation_error) => {
           const current = this.textures[args.texture_id] === texture;
@@ -1632,6 +1660,7 @@ export class WasmWebGL extends WasmWebBrowser {
     }
 
     texture._texture_target = target;
+    texture._immutable = !!admission.options.levels;
     texture._texture_upload_width = args.width;
     texture._texture_upload_height = args.height;
     texture._texture_upload_format = upload_format;
@@ -1643,9 +1672,9 @@ export class WasmWebGL extends WasmWebBrowser {
     }
 
     if (replace) {
-      // A WebGLTexture cannot change its first-bound target. Publishing only
-      // after success keeps the old object available for invalidation, while
-      // deleting it prevents an attached FBO from retaining stale storage.
+      // Publishing only after success keeps the old object available for
+      // invalidation, while deleting it prevents an attached FBO from
+      // retaining stale storage.
       this.invalidate_texture_dependencies(old_texture);
       try {
         this.delete_texture(old_texture);
@@ -3814,11 +3843,20 @@ export class WasmWebGL extends WasmWebBrowser {
     );
   }
 
+  FromWasmAllocTextureImage2D_Rf32(args) {
+    this.upload_float_texture(args, "r32f", 1, this.gl.R32F, this.gl.RED);
+  }
+
   FromWasmAllocTextureImage2D_RGBAf32(args) {
+    this.upload_float_texture(args, "rgba32f", 4, this.gl.RGBA32F, this.gl.RGBA);
+  }
+
+  // An image of `channels` 32-bit floats a texel.
+  upload_float_texture(args, upload_format, channels, internal_format, format) {
     const admission = this.admit_texture_upload(args, {
       faces: 1,
-      bytes_per_texel: 16,
-      elements_per_texel: 4,
+      bytes_per_texel: channels * 4,
+      elements_per_texel: channels,
       element_size: 4,
       nearest: true,
     });
@@ -3827,18 +3865,18 @@ export class WasmWebGL extends WasmWebBrowser {
     if (!source) return;
     this.upload_admitted_texture(
       admission,
-      "rgba32f",
+      upload_format,
       source,
       (gl, target, allocate, data, checked) => {
         if (allocate) {
           gl.texImage2D(
             target,
             0,
-            gl.RGBA32F,
+            internal_format,
             checked.args.width,
             checked.args.height,
             0,
-            gl.RGBA,
+            format,
             gl.FLOAT,
             data,
           );
@@ -3850,7 +3888,7 @@ export class WasmWebGL extends WasmWebBrowser {
             0,
             checked.args.width,
             checked.args.height,
-            gl.RGBA,
+            format,
             gl.FLOAT,
             data,
           );
@@ -3948,6 +3986,76 @@ export class WasmWebGL extends WasmWebBrowser {
         }
       },
     );
+  }
+
+  // A block-compressed chain (2D, or `layers` equal chains layer-major), its 4x4 blocks written as
+  // they are. Immutable storage: WebGL sizes the smaller levels itself, so any level of a
+  // whole-block image is valid, and each layer's level goes up from where it lies.
+  alloc_compressed(args, layers, array) {
+    const internal_format = this.compressed_formats && this.compressed_formats[args && args.format];
+    if (!internal_format) {
+      return this.reject_texture_upload(args, "compressed-format", "the context does not sample this compressed format", { format: args && args.format });
+    }
+    const { width, height } = args;
+    if (width % 4 || height % 4) {
+      return this.reject_texture_upload(args, "compressed-size", "a compressed texture's size must be whole 4x4 blocks");
+    }
+    if (!Number.isSafeInteger(layers) || layers <= 0 || layers > this.webgl_limits.max_array_texture_layers) {
+      return this.reject_texture_upload(args, "invalid-layers", "array texture layer count is invalid or over the device limit", { layers });
+    }
+    const levels = Math.max(1, Math.min(args.mip_levels, Math.floor(Math.log2(Math.max(width, height))) + 1));
+    const chain = [];
+    let chain_bytes = 0;
+    for (let level = 0; level < levels; level++) {
+      const w = Math.max(1, Math.floor(width / 2 ** level));
+      const h = Math.max(1, Math.floor(height / 2 ** level));
+      const bytes = Math.ceil(w / 4) * Math.ceil(h / 4) * 16;
+      chain.push({ w, h, bytes, offset: chain_bytes });
+      chain_bytes += bytes;
+    }
+    const admission = this.admit_texture_upload(args, {
+      faces: layers,
+      array,
+      chain_bytes,
+      levels,
+      element_size: 1,
+      nearest: false,
+    });
+    if (!admission) return;
+    // Layers are equal chains: a stride of the source's length over the layers.
+    const stride = args.data.len / layers;
+    if (!Number.isSafeInteger(stride)) {
+      return this.reject_texture_upload(args, "invalid-stride", "array layers must have equal byte counts");
+    }
+    const source = this.make_texture_source_view(admission, Uint8Array, args.data.len);
+    if (!source) return;
+    this.upload_admitted_texture(
+      admission,
+      `compressed-${internal_format}x${layers}:${levels}`,
+      source,
+      (gl, target, allocate, data) => {
+        if (allocate) {
+          if (array) gl.texStorage3D(target, levels, internal_format, width, height, layers);
+          else gl.texStorage2D(target, levels, internal_format, width, height);
+        }
+        for (let layer = 0; layer < layers; layer++) {
+          for (let level = 0; level < levels; level++) {
+            const { w, h, bytes, offset } = chain[level];
+            const at = layer * stride + offset;
+            if (array) gl.compressedTexSubImage3D(target, level, 0, 0, layer, w, h, 1, internal_format, data, at, bytes);
+            else gl.compressedTexSubImage2D(target, level, 0, 0, w, h, internal_format, data, at, bytes);
+          }
+        }
+      },
+    );
+  }
+
+  FromWasmAllocTextureCompressed2D(args) {
+    this.alloc_compressed(args, 1, false);
+  }
+
+  FromWasmAllocTextureCompressedArray(args) {
+    this.alloc_compressed(args, args && args.layers, true);
   }
 
   // A pass that declared its color targets scratch has finished once the next
@@ -4070,6 +4178,7 @@ export class WasmWebGL extends WasmWebBrowser {
     for (let i = 0; i < args.color_targets.length; i++) {
       let tgt = args.color_targets[i];
 
+      this.drop_immutable_texture(tgt.texture_id);
       var gl_tex =
         this.textures[tgt.texture_id] ||
         (this.textures[tgt.texture_id] = gl.createTexture());
@@ -4175,6 +4284,7 @@ export class WasmWebGL extends WasmWebBrowser {
     // the walls drawn after them, buildings hollow, landmarks buried.
     let dt = args.depth_target;
     if (dt.attached) {
+      this.drop_immutable_texture(dt.texture_id);
       var gl_dtex =
         this.textures[dt.texture_id] ||
         (this.textures[dt.texture_id] = gl.createTexture());
@@ -4890,6 +5000,7 @@ export class WasmWebGL extends WasmWebBrowser {
         continue;
       }
 
+      this.drop_immutable_texture(player.texture_id);
       const old_texture = this.textures[player.texture_id];
       let gl_tex = old_texture;
       if (
@@ -5097,12 +5208,14 @@ export class WasmWebGL extends WasmWebBrowser {
       return;
     }
     const gl = this.gl;
-    let gl_tex = this.textures[args.texture_id];
+    let gl_tex;
     try {
       // While the context is lost the picture is not shown, and still closed below.
       if (!gl || this.webgl_context_lost) {
         return;
       }
+      this.drop_immutable_texture(args.texture_id);
+      gl_tex = this.textures[args.texture_id];
       if (gl_tex && gl_tex._texture_target !== undefined && gl_tex._texture_target !== gl.TEXTURE_2D) {
         this.report_texture_upload_once(
           "external-video-texture-target",
@@ -5502,6 +5615,10 @@ export class WasmWebGL extends WasmWebBrowser {
       : gl.getExtension("EXT_color_buffer_half_float");
     this.ext_float_blend = gl.getExtension("EXT_float_blend");
     this.float_linear = !!gl.getExtension("OES_texture_float_linear");
+    // The GL format of each compressed format code, null where the context has no such format.
+    this.compressed_formats = MAKEPAD_WEBGL_COMPRESSED_FORMATS.map(([extension, format]) =>
+      gl.getExtension(extension)?.[format] || null);
+    const [bc7, bc5, astc4x4] = this.compressed_formats;
     this.anisotropy_ext = gl.getExtension("EXT_texture_filter_anisotropic");
     // Draws start at their rows as a base instance (draw_webgl_instance_ranges).
     this.base_instance_ext = gl.getExtension("WEBGL_draw_instanced_base_vertex_base_instance") || null;
@@ -5540,9 +5657,10 @@ export class WasmWebGL extends WasmWebBrowser {
       shader_f16: false,
       float32_filterable: this.float_linear,
       float32_blendable: !!this.ext_float_blend,
-      texture_bc7: false,
-      texture_astc4x4: false,
-      texture_etc2: false,
+      // BC5 has no flag of its own (CompressedTextureFormat::Bc5): BC7 stands for both.
+      texture_bc7: !!(bc7 && bc5),
+      texture_astc4x4: !!astc4x4,
+      texture_etc2: !!gl.getExtension("WEBGL_compressed_texture_etc"),
       timestamp_query: false,
       max_color_attachment_bytes: 0,
       // WebGL 2's minimum when the context does not say
@@ -5573,9 +5691,12 @@ const MAKEPAD_WEBGL_COMMANDS = [
   "FromWasmAllocTextureImage2D_BGRAu8_32",
   "FromWasmUpdateTextureRect_BGRAu8_32",
   "FromWasmAllocTextureImage2D_Ru8",
+  "FromWasmAllocTextureImage2D_Rf32",
   "FromWasmAllocTextureImage2D_RGBAf32",
   "FromWasmAllocTextureCube_BGRAu8_32",
   "FromWasmAllocTextureArray_BGRAu8_32",
+  "FromWasmAllocTextureCompressed2D",
+  "FromWasmAllocTextureCompressedArray",
   "FromWasmBeginRenderTexture",
   "FromWasmBeginRenderCanvas",
   "FromWasmSetDefaultDepthAndBlendMode",
@@ -5602,11 +5723,9 @@ for (const name of MAKEPAD_WEBGL_COMMANDS) {
   };
 }
 
-// The texture uploads web_gl.rs sends a WebGPU page only (compressed and volume textures: the
-// WebGL2 driver reports neither, so the app makes none there).
+// The texture uploads web_gl.rs sends a WebGPU page only (volume textures: the WebGL2 driver
+// reports none, so the app makes none there).
 const MAKEPAD_WEBGPU_ONLY_COMMANDS = [
-  "FromWasmAllocTextureCompressed2D",
-  "FromWasmAllocTextureCompressedArray",
   "FromWasmAllocTextureVolume",
 ];
 for (const name of MAKEPAD_WEBGPU_ONLY_COMMANDS) {

@@ -369,6 +369,7 @@ export class WebGpuDriver {
     this.device = null;
     this.device_generation = 0;
     this.loss_requested = false;
+    this.restoring = false;
     this.spread_first_draws = false;
     this.pump_depth = 0;
     this.reports = new Set();
@@ -858,30 +859,47 @@ export class WebGpuDriver {
     this.reset_tables();
   }
 
+  // A hidden page asks for no device: a phone loses it as the page goes to the background and
+  // gives none back there, so attempts spent hidden would leave the page without graphics when
+  // it returns. on_page_visible restores it then.
   async restore_device() {
     const page = this.page;
-    for (let attempt = 0; attempt < MAKEPAD_WEBGPU_RESTORE_ATTEMPTS; attempt++) {
-      if (page.wasm == null) return false;
-      const acquired = await WebGpuDriver.acquire_device_in_time(this.navigator_gpu, page.canvas, this.choice);
-      if (acquired && WebGpuDriver.configure_context(this.navigator_gpu, page.canvas, acquired.device, this.context)) {
-        this.attach_device(acquired);
-        this.context_lost = false;
-        this.stats.restores += 1;
-        if (typeof page.hide_webgl_context_lost_message === "function") page.hide_webgl_context_lost_message();
-        makepad_page_console.warn("makepad: a new WebGPU device draws; rebuilding the GPU resources");
-        // The app forgets its GPU state, redraws everything and asks for a frame.
-        page.to_wasm.ToWasmGpuReset({});
-        page.do_wasm_pump();
-        return true;
+    if (this.restoring) return false;
+    this.restoring = true;
+    try {
+      for (let attempt = 0; attempt < MAKEPAD_WEBGPU_RESTORE_ATTEMPTS; attempt++) {
+        if (page.wasm == null || page.lifecycle_is_visible === false) return false;
+        const acquired = await WebGpuDriver.acquire_device_in_time(this.navigator_gpu, page.canvas, this.choice);
+        if (acquired && page.lifecycle_is_visible !== false
+          && WebGpuDriver.configure_context(this.navigator_gpu, page.canvas, acquired.device, this.context)) {
+          this.attach_device(acquired);
+          this.context_lost = false;
+          this.stats.restores += 1;
+          if (typeof page.hide_webgl_context_lost_message === "function") page.hide_webgl_context_lost_message();
+          makepad_page_console.warn("makepad: a new WebGPU device draws; rebuilding the GPU resources");
+          // The app forgets its GPU state, redraws everything and asks for a frame.
+          page.to_wasm.ToWasmGpuReset({});
+          page.do_wasm_pump();
+          return true;
+        }
+        if (acquired) acquired.device.destroy();
+        await new Promise((resolve) => setTimeout(resolve, 250 * (attempt + 1)));
       }
-      if (acquired) acquired.device.destroy();
-      await new Promise((resolve) => setTimeout(resolve, 250 * (attempt + 1)));
+      if (page.lifecycle_is_visible === false) return false;
+      makepad_page_console.warn("makepad: no WebGPU device came back; graphics paused");
+      if (typeof page.show_webgl_context_lost_message === "function") {
+        page.show_webgl_context_lost_message("Graphics paused: the GPU device was lost and did not come back.");
+      }
+      return false;
+    } finally {
+      this.restoring = false;
     }
-    makepad_page_console.warn("makepad: no WebGPU device came back; graphics paused");
-    if (typeof page.show_webgl_context_lost_message === "function") {
-      page.show_webgl_context_lost_message("Graphics paused: the GPU device was lost and did not come back.");
-    }
-    return false;
+  }
+
+  // The page is in front again: a lost device whose restore waited for it, or ran out of
+  // attempts, tries again.
+  on_page_visible() {
+    if (this.context_lost && !this.restoring && this.page.wasm != null) this.restore_device();
   }
 
   // --- objects ---
@@ -1764,18 +1782,28 @@ export class WebGpuDriver {
     this.write_texture(record, 0, 0, 0, args.width, args.height, 1, args.data.ptr, args.width, args.width * args.height);
   }
 
+  FromWasmAllocTextureImage2D_Rf32(args) {
+    this.upload_float_texture(args, "r32f", "r32float", 1);
+  }
+
   FromWasmAllocTextureImage2D_RGBAf32(args) {
-    if (this.context_lost || !this.texture_source(args, 4, args && args.width * args.height * 4)) return;
+    this.upload_float_texture(args, "rgba32f", "rgba32float", 4);
+  }
+
+  // An image of `channels` 32-bit floats a texel.
+  upload_float_texture(args, kind, format, channels) {
+    if (this.context_lost || !this.texture_source(args, 4, args && args.width * args.height * channels)) return;
+    const texel_bytes = channels * 4;
     const record = this.texture_for_upload(args.texture_id, {
-      kind: "rgba32f",
-      format: "rgba32float",
+      kind,
+      format,
       width: args.width,
       height: args.height,
       view_dimension: "2d",
       filterable: this.features.has("float32-filterable"),
-      texel_bytes: 16,
+      texel_bytes,
     });
-    this.write_texture(record, 0, 0, 0, args.width, args.height, 1, args.data.ptr, args.width * 16, args.width * args.height * 16);
+    this.write_texture(record, 0, 0, 0, args.width, args.height, 1, args.data.ptr, args.width * texel_bytes, args.width * args.height * texel_bytes);
   }
 
   // Six square faces (+X, -X, +Y, -Y, +Z, -Z), one after the other.

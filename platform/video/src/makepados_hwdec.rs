@@ -65,21 +65,40 @@ pub struct HostHwDecCaps {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HostHwDecError {
+    /// The picture needs `required_bytes` of output; the host keeps it for a call with more room.
     BufferTooSmall { required_bytes: usize },
+    /// The access unit outgrows the hardware's bitstream buffer: the host dropped it.
+    InputTooLarge,
     Unsupported,
     Io(i32),
 }
 
+/// `-ENODEV`: no hardware decoder answers any longer.
+const NO_DEVICE: i32 = -19;
+
 impl HostHwDecError {
-    /// A `mkp_hwdec_*` call's negative errno: `-ENOSPC` asks for `meta.nv12_bytes` of room,
-    /// `-EOPNOTSUPP` refuses the stream.
-    fn from_errno(err: i32, meta: &HostHwDecFrameMeta) -> Self {
+    /// A `mkp_hwdec_*` call's negative errno for an output of `out_cap` bytes: `-ENOSPC` with a
+    /// picture larger than `out_cap` asks for `meta.nv12_bytes` of room, and is otherwise an access
+    /// unit too large for the hardware; `-EOPNOTSUPP` refuses the stream.
+    fn from_errno(err: i32, meta: &HostHwDecFrameMeta, out_cap: usize) -> Self {
         const NO_SPACE: i32 = -28;
         const NOT_SUPPORTED: i32 = -95;
         match err {
-            NO_SPACE => Self::BufferTooSmall { required_bytes: meta.nv12_bytes as usize },
+            NO_SPACE if meta.nv12_bytes as usize > out_cap => Self::BufferTooSmall { required_bytes: meta.nv12_bytes as usize },
+            NO_SPACE => Self::InputTooLarge,
             NOT_SUPPORTED => Self::Unsupported,
             _ => Self::Io(err),
+        }
+    }
+
+    /// Whether the session decodes again from the next key picture: the host dropped one access
+    /// unit (a hardware fault it recovered from, a malformed or oversized unit, a busy session).
+    /// A refused stream, or a decoder that is gone (`-ENODEV`), never decodes again.
+    pub fn recoverable(&self) -> bool {
+        match self {
+            Self::BufferTooSmall { .. } | Self::InputTooLarge => true,
+            Self::Unsupported => false,
+            Self::Io(err) => *err != NO_DEVICE,
         }
     }
 }
@@ -185,7 +204,7 @@ mod sys {
             )
         };
         if rc < 0 {
-            return Err(HostHwDecError::from_errno(rc as i32, &meta));
+            return Err(HostHwDecError::from_errno(rc as i32, &meta, out.capacity()));
         }
         if rc == 0 {
             return Ok(None);
@@ -212,7 +231,7 @@ mod sys {
             )
         };
         if rc < 0 {
-            return Err(HostHwDecError::from_errno(rc as i32, &meta));
+            return Err(HostHwDecError::from_errno(rc as i32, &meta, out.capacity()));
         }
         if rc == 0 {
             return Ok(None);
@@ -320,13 +339,13 @@ mod sys {
         _pts_100ns: i64,
         _out: &mut Vec<u8>,
     ) -> Result<Option<HostHwDecFrameMeta>, HostHwDecError> {
-        Err(HostHwDecError::from_errno(-19, &HostHwDecFrameMeta::default()))
+        Err(HostHwDecError::from_errno(NO_DEVICE, &HostHwDecFrameMeta::default(), 0))
     }
     pub fn flush(
         _session: u64,
         _out: &mut Vec<u8>,
     ) -> Result<Option<HostHwDecFrameMeta>, HostHwDecError> {
-        Err(HostHwDecError::from_errno(-19, &HostHwDecFrameMeta::default()))
+        Err(HostHwDecError::from_errno(NO_DEVICE, &HostHwDecFrameMeta::default(), 0))
     }
     pub fn close(_session: u64) {}
 }
@@ -416,10 +435,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn host_errno_names_the_room_a_picture_needs_and_a_refused_stream() {
+    fn host_errno_names_the_room_a_picture_needs_an_oversized_unit_and_a_refused_stream() {
         let meta = HostHwDecFrameMeta { nv12_bytes: 115_200, ..Default::default() };
-        assert_eq!(HostHwDecError::from_errno(-28, &meta), HostHwDecError::BufferTooSmall { required_bytes: 115_200 });
-        assert_eq!(HostHwDecError::from_errno(-95, &meta), HostHwDecError::Unsupported);
-        assert_eq!(HostHwDecError::from_errno(-19, &meta), HostHwDecError::Io(-19));
+        assert_eq!(HostHwDecError::from_errno(-28, &meta, 65_536), HostHwDecError::BufferTooSmall { required_bytes: 115_200 });
+        // Without a picture past the output's room, `-ENOSPC` is the bitstream outgrowing the hardware.
+        assert_eq!(HostHwDecError::from_errno(-28, &HostHwDecFrameMeta::default(), 65_536), HostHwDecError::InputTooLarge);
+        assert_eq!(HostHwDecError::from_errno(-28, &meta, 115_200), HostHwDecError::InputTooLarge);
+        assert_eq!(HostHwDecError::from_errno(-95, &meta, 0), HostHwDecError::Unsupported);
+        assert_eq!(HostHwDecError::from_errno(-19, &meta, 0), HostHwDecError::Io(-19));
+        // A fault the hardware recovered from, a malformed or oversized unit: the next key picture decodes.
+        for err in [HostHwDecError::Io(-5), HostHwDecError::Io(-22), HostHwDecError::Io(-11), HostHwDecError::InputTooLarge] {
+            assert!(err.recoverable(), "{err:?}");
+        }
+        assert!(!HostHwDecError::Io(-19).recoverable() && !HostHwDecError::Unsupported.recoverable());
     }
 }

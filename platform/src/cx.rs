@@ -1597,6 +1597,22 @@ pub fn first_present_seen() -> bool {
     FIRST_PRESENT_SEEN.load(std::sync::atomic::Ordering::Acquire)
 }
 
+/// Whether optional idle work can start after the runtime's early prelink.
+/// A runtime without this hook has no work to wait for.
+pub fn runtime_early_prelink_ready() -> bool {
+    #[cfg(all(makepad_os, unix))]
+    {
+        static HOOK: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let hook = *HOOK.get_or_init(|| relax_host_symbol(c"relax_early_prelink_ready") as usize);
+        if hook != 0 {
+            // SAFETY: the resident loader registers this C function for the process lifetime.
+            let ready = unsafe { std::mem::transmute::<usize, extern "C" fn() -> u32>(hook) };
+            return ready() != 0;
+        }
+    }
+    true
+}
+
 /// Launcher-started windows stay invisible until their first frame.
 pub fn launched_hidden_until_first_present() -> bool {
     static WANTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

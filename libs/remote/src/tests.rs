@@ -1018,6 +1018,38 @@ fn app_cmd_goes_through_with_words_and_arguments() {
 }
 
 #[test]
+fn a_routed_capture_gives_each_frame_to_the_callers_writer() {
+    shared();
+    let client = Client::connect(&std::process::id().to_string()).unwrap();
+    for (command, want) in [
+        ("grab w=2", vec!["PNG2-0"]),
+        ("gseq n=2 w=1", vec!["PNG1-0", "PNG1-1"]),
+        ("gq", vec!["PNG0-0", "PNG2-0"]),
+        ("tweak grab", vec!["PNG1-0"]),
+    ] {
+        let words = command.split_whitespace().map(str::to_string).collect::<Vec<_>>();
+        let mut got = Vec::new();
+        let mut lines = Vec::new();
+        let failed = crate::app::run_capture(&client, &words, &mut |r| {
+            got.push(String::from_utf8(r.bytes.clone()).unwrap());
+            Ok(format!("owned-{}.png", got.len()).into())
+        }, &mut |line| { lines.push(line.to_owned()); true }).unwrap();
+        assert!(!failed, "{command}: {lines:?}");
+        assert_eq!(got, want);
+        assert!(lines[0].contains("owned-1.png"));
+        if command == "gq" { assert!(lines[0].contains(r#""quit":1"#)); }
+    }
+    let mut why = String::new();
+    assert!(crate::app::run_capture(&client, &["w=2".into(), "rec".into()], &mut |_| panic!("unexpected write"),
+        &mut |line| { why.push_str(line); true }).unwrap());
+    assert!(why.contains("finite frame capture"));
+    for args in [["rec", "seconds=NaN"], ["rec", "fps=inf"]] {
+        let (lines, err) = run_app(&args);
+        assert!(err && lines[0].contains("positive finite"));
+    }
+}
+
+#[test]
 fn grab_writes_the_png_on_the_clients_side() {
     let dir = scratch("grab");
     let file = dir.join("one.png");

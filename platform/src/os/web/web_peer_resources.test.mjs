@@ -200,6 +200,22 @@ test("resources go in before init in batches of at most 512 KiB", () => {
   assert.ok(provide_at > 0 && provide_at < source.indexOf("this.to_wasm.ToWasmInit({"));
 });
 
+test("a file that is a view into the page's bundle is kept as its own copy, and the page's map let go", () => {
+  // One unpacked bundle holds the wasm and every file; the page hands views into it.
+  const bundle = new Uint8Array(1 << 20);
+  bundle.set([1, 2, 3], 4096);
+  const own = new Uint8Array(64);
+  const resources = new Map([["a/resources/font.ttf", bundle.subarray(4096, 4096 + 300)], ["a/resources/icon.svg", own]]);
+  const b = browser({ resources });
+  b.provide_peer_resources();
+  assert.equal(b.peer_resources, null, "the runtime keeps no hold on the page's map");
+  const font = b.preloaded_resources.get("a/resources/font.ttf");
+  assert.ok(font.buffer !== bundle.buffer && font.buffer.byteLength === 300, "the font no longer pins the bundle");
+  assert.deepEqual(Array.from(font.subarray(0, 3)), [1, 2, 3]);
+  assert.equal(b.preloaded_resources.get("a/resources/icon.svg").buffer, own.buffer, "a file with a buffer of its own is not copied");
+  assert.deepEqual(b.batch, [["dep", "a/resources/font.ttf", 300], ["dep", "a/resources/icon.svg", 64]]);
+});
+
 test("an app without peer resources sends no mode and provides nothing", () => {
   const b = browser({});
   b.provide_peer_resources();

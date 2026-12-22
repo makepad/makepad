@@ -23,6 +23,21 @@ pub(super) struct PassKey { pub colors: [u32; MAX_COLOR_ATTACHMENTS], pub depth:
 
 pub(super) struct RenderPass { pub dev: Arc<Device>, pub raw: vk::RenderPass, pub key: PassKey }
 
+fn predicted_variant(colors: [u32; MAX_COLOR_ATTACHMENTS], blend: u32, depth_features: vk::FormatFeatureFlags) -> Option<(PassKey, u32)> {
+    let raw = blend & pipeline_blend::RAW != 0;
+    if raw && !matches!(colors[0], format::RGBA16F | format::RGBA32F | format::R32F) { return None; }
+    let has_depth = depth_features.contains(vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT);
+    if !has_depth && colors == [ABSENT; MAX_COLOR_ATTACHMENTS] { return None; }
+    let key = PassKey { colors, depth: if has_depth { format::DEPTH32F } else { ABSENT },
+        color_load: [pass_load::DONT_CARE; MAX_COLOR_ATTACHMENTS], depth_load: pass_load::DONT_CARE, stencil_load: pass_load::DONT_CARE,
+        views: 1, fdm: false, samples: 1, depth_kept: has_depth, ms_kept: false };
+    // data targets are drawn raw unless the shader explicitly requests Add
+    let blends = !raw && (blend & pipeline_blend::ADD != 0 || matches!(colors[0], format::BGRA8 | format::RGBA8 | format::RGBA16F));
+    let mut flags = if has_depth { Draw::DEPTH_WRITE } else { 0 };
+    if blends { flags |= Draw::BLEND; }
+    Some((key, flags))
+}
+
 fn load_op(load: u8) -> vk::AttachmentLoadOp {
     match load {
         pass_load::LOAD => vk::AttachmentLoadOp::LOAD,
@@ -455,7 +470,7 @@ impl State {
     }
 
     /// Builds, with the program and before it is announced ready, the pipeline its draws most
-    /// often need: its own colour layout over a depth target, writing depth, blending into a
+    /// often need: its own colour layout, writing depth where supported, blending into a
     /// colour format (scene, UI and shadow-value passes). That is the first pipeline of about
     /// two thirds of the programs an app draws with, and nearly every program draws with one
     /// pipeline only; those draws are complete in the first frame after PipelineReady. A
@@ -467,12 +482,8 @@ impl State {
         for (i, f) in program.desc.all_color_formats(program.render_state.as_ref()).into_iter().enumerate() {
             if program.desc.outputs & (1 << i) != 0 { colors[i] = f; }
         }
-        let raw = program.desc.blend & pipeline_blend::RAW != 0;
-        if raw && !matches!(colors[0], format::RGBA16F | format::RGBA32F | format::R32F) { return; }
-        let key = PassKey { colors, depth: format::DEPTH32F, color_load: [pass_load::DONT_CARE; MAX_COLOR_ATTACHMENTS], depth_load: pass_load::DONT_CARE, stencil_load: pass_load::DONT_CARE, views: 1, fdm: false, samples: 1, depth_kept: true, ms_kept: false };
-        // data targets are drawn raw unless the shader explicitly requests Add
-        let blends = !raw && (program.desc.blend & pipeline_blend::ADD != 0 || matches!(colors[0], format::BGRA8 | format::RGBA8 | format::RGBA16F));
-        let flags = Draw::DEPTH_WRITE | if blends { Draw::BLEND } else { 0 };
+        let depth_features = super::resources::format_features(&program.dev, format::DEPTH32F);
+        let Some((key, flags)) = predicted_variant(colors, program.desc.blend, depth_features) else { return };
         let made = RenderPass::new(program.dev.clone(), key).and_then(|pass| create_variant(program.clone(), &pass, flags, 0, [0.0; 4]));
         if let Err(e) = &made { eprintln!("[hal-vulkan] pipeline variant: {e}"); note_refusal(e); }
         // out of memory is not this pipeline's failure: the first draw that needs it tries again
@@ -799,9 +810,21 @@ fn create_variant(program: Arc<Program>, pass: &RenderPass, flags: u32, stencil_
 
 #[cfg(test)]
 mod tests {
-    use super::draw_sampler_for;
+    use super::{draw_sampler_for, predicted_variant, vk, ABSENT};
     use crate::spirv::SpirvSampler;
-    use crate::types::HalSamplerDesc;
+    use crate::types::{format, Draw, HalSamplerDesc, MAX_COLOR_ATTACHMENTS};
+
+    #[test]
+    fn predicted_depth_requires_attachment_support() {
+        let mut colors = [ABSENT; MAX_COLOR_ATTACHMENTS];
+        let transfer = vk::FormatFeatureFlags::TRANSFER_SRC;
+        assert!(predicted_variant(colors, 0, transfer).is_none());
+        colors[0] = format::RGBA8;
+        let (pass, flags) = predicted_variant(colors, 0, transfer).unwrap();
+        assert_eq!((pass.colors, pass.depth, pass.depth_kept, flags), (colors, ABSENT, false, Draw::BLEND));
+        let (pass, flags) = predicted_variant(colors, 0, transfer | vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT).unwrap();
+        assert_eq!((pass.colors, pass.depth, pass.depth_kept, flags), (colors, format::DEPTH32F, true, Draw::BLEND | Draw::DEPTH_WRITE));
+    }
 
     /// A draw's sampler compares exactly when the shader's does: a web page's compare mode on a
     /// plain sampler is dropped, and a shadow sampler without one compares less-or-equal.

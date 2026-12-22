@@ -45,7 +45,9 @@ const load_web = new Function(
   "console",
   `${web_source}\nreturn {
     MAKEPAD_WEBGL_PIXEL_BUDGET,
+    MAKEPAD_PHONE_MAX_DPR,
     WasmWebBrowser,
+    makepad_safe_area_insets,
     makepad_crash_reporter,
     makepad_compute_webgl_size,
     makepad_device_pixel_ratio
@@ -194,15 +196,25 @@ test("large, retina, phone, and hidden viewports use a uniform DPI within the de
   assert.equal(phone.scale, 1.0);
   assert.deepEqual([phone.width, phone.height], [390, 844]);
 
-  MockWasmBridge.phone = true;
-  const phone_browser = Object.assign(Object.create(web.WasmWebBrowser.prototype), {
-    canvas: { getAttribute() { return null; } },
-    render_quality: null,
-  });
-  // No DPR ceiling of its own: the device's pixel ratio, phone or not.
-  assert.equal(phone_browser.ensure_render_quality().dpr_ceiling, Infinity);
-  assert.equal(phone_browser.ensure_render_quality().pixel_budget, Infinity);
-  MockWasmBridge.phone = false;
+  const quality = (phone, maxdpr = null) => {
+    MockWasmBridge.phone = phone;
+    try {
+      return Object.assign(Object.create(web.WasmWebBrowser.prototype), {
+        canvas: { getAttribute: (name) => name === "maxdpr" ? maxdpr : null },
+        render_quality: null,
+      }).ensure_render_quality();
+    } finally {
+      MockWasmBridge.phone = false;
+    }
+  };
+  // A phone draws at most at 2x unless its page says otherwise; elsewhere the device's ratio.
+  assert.equal(web.MAKEPAD_PHONE_MAX_DPR, 2);
+  assert.deepEqual([quality(true).dpr_ceiling, quality(true).pixel_budget], [2, Infinity]);
+  assert.equal(quality(true, "3").dpr_ceiling, 3, "a page's own maxdpr holds on a phone");
+  assert.equal(quality(true, "1.5").dpr_ceiling, 1.5);
+  assert.equal(quality(false).dpr_ceiling, Infinity);
+  const phone_3x = web.makepad_compute_webgl_size(390, 844, Math.min(3, quality(true).dpr_ceiling), limits);
+  assert.deepEqual([phone_3x.scale, phone_3x.width, phone_3x.height], [2, 780, 1688], "a 3x phone draws 4/9 of the pixels");
   // A page author's budget still bounds the drawable.
   const budgeted = web.makepad_compute_webgl_size(1920, 1080, 2, limits, 1024 * 1024);
   assert_bounded(budgeted, 1024 * 1024);
@@ -299,6 +311,194 @@ test("the canvas backing is the canvas's own device-pixel box at any ratio", () 
   } finally {
     web_window.devicePixelRatio = previous_dpr;
   }
+});
+
+test("a host's safe area reaches a frame that reads none; a turn settles; the app hears changes only", () => {
+  const rect = { left: 0, top: 0, width: 1920, height: 1080 };
+  // A real element, as the ResizeObserver takes only one.
+  const canvas = globalThis.document.createElement("canvas");
+  canvas.getBoundingClientRect = () => rect;
+  const sent = [];
+  const frames = [];
+  const window_listeners = {};
+  const previous = {
+    add: web_window.addEventListener, raf: web_window.requestAnimationFrame, doc: web_document.addEventListener,
+  };
+  web_window.addEventListener = (name, listener) => { window_listeners[name] = listener; };
+  web_window.requestAnimationFrame = (callback) => frames.push(callback);
+  web_document.addEventListener = () => {};
+  const browser = Object.assign(Object.create(web.WasmWebBrowser.prototype), {
+    canvas,
+    detect: { is_add_to_homescreen_safari: false },
+    render_quality: null,
+    window_info: {},
+    handlers: {},
+    // Out of range sides count as none.
+    external_safe_area_insets: web.makepad_safe_area_insets({ top: 47, bottom: 34, left: -5, right: "x" }),
+    to_wasm: { ToWasmResizeWindow: ({ window_info }) => sent.push({ ...window_info }) },
+    FromWasmRequestAnimationFrame() {},
+  });
+  const safe = () => {
+    const info = sent.at(-1);
+    return [info.safe_top, info.safe_right, info.safe_bottom, info.safe_left];
+  };
+  try {
+    // An opaque-origin frame's own `env()` is 0 (here: no DOM to probe); ToWasmInit carries the host's.
+    browser.update_window_info();
+    const info = browser.window_info;
+    assert.deepEqual([info.safe_top, info.safe_right, info.safe_bottom, info.safe_left], [47, 0, 34, 0]);
+    browser.bind_screen_resize();
+    browser.handlers.on_screen_resize();
+    assert.equal(sent.length, 0, "nothing changed: nothing sent");
+
+    // The phone turns: the host measures again, and the app hears it at once.
+    rect.width = 1080;
+    rect.height = 1920;
+    web_window.innerWidth = 1080;
+    web_window.innerHeight = 1920;
+    browser.set_external_safe_area_insets({ top: 0, right: 59, bottom: 21, left: 59 });
+    assert.equal(sent.length, 1);
+    assert.deepEqual(safe(), [0, 59, 21, 59]);
+    assert.deepEqual([sent[0].inner_width, sent[0].inner_height], [1080, 1920]);
+    browser.set_external_safe_area_insets({ top: 0, right: 59, bottom: 21, left: 59 });
+    browser.handlers.on_screen_resize();
+    assert.equal(sent.length, 1, "the same insets again send nothing");
+
+    // iOS reports a turn's bounds a moment after `orientationchange`: the next frames measure again.
+    window_listeners.orientationchange();
+    assert.equal(sent.length, 1, "the old bounds at the event");
+    rect.width = web_window.innerWidth = 1920;
+    rect.height = web_window.innerHeight = 1080;
+    frames.shift()();
+    assert.equal(sent.length, 2, "the settled bounds a frame later");
+    assert.deepEqual([sent[1].inner_width, sent[1].inner_height], [1920, 1080]);
+    assert.equal(frames.length, 1, "one more frame measures");
+    frames.shift()();
+    assert.deepEqual([frames.length, sent.length], [0, 2], "and the settle stops");
+
+    // null hands the frame its own safe area back.
+    browser.set_external_safe_area_insets(null);
+    assert.deepEqual(safe(), [0, 0, 0, 0]);
+  } finally {
+    browser.canvas_resize_observer?.disconnect();
+    web_window.addEventListener = previous.add;
+    web_window.requestAnimationFrame = previous.raf;
+    web_document.addEventListener = previous.doc;
+    web_window.innerWidth = 1920;
+    web_window.innerHeight = 1080;
+  }
+});
+
+test("a turned display keeps the canvas's device pixels and hands the app the turned picture", () => {
+  // A phone's portrait canvas, `100lvw x 100lvh` at DPR 2, its host turning the picture.
+  const rect = { left: 0, top: 0, width: 390, height: 844 };
+  // A real element, as the ResizeObserver takes only one.
+  const canvas = globalThis.document.createElement("canvas");
+  canvas.getBoundingClientRect = () => rect;
+  const sent = [];
+  const resized = [];
+  let timer_resets = 0;
+  const browser = Object.assign(Object.create(web.WasmWebBrowser.prototype), {
+    canvas,
+    detect: { is_add_to_homescreen_safari: false },
+    render_quality: { pixel_budget: Infinity, dpr_ceiling: Infinity },
+    window_info: {},
+    handlers: {},
+    gpu: { on_canvas_resized: (width, height) => resized.push([width, height]) },
+    gpu_timer_reset() { timer_resets += 1; },
+    external_safe_area_insets: web.makepad_safe_area_insets({ top: 47, right: 0, bottom: 34, left: 0 }),
+    to_wasm: { ToWasmResizeWindow: ({ window_info }) => sent.push({ ...window_info }) },
+    FromWasmRequestAnimationFrame() {},
+  });
+  const previous = { add: web_window.addEventListener, doc: web_document.addEventListener };
+  web_window.addEventListener = () => {};
+  web_document.addEventListener = () => {};
+  try {
+    web_window.innerWidth = 390;
+    web_window.innerHeight = 844;
+    browser.update_window_info();
+    browser.bind_screen_resize();
+    assert.deepEqual([canvas.width, canvas.height, timer_resets], [780, 1688, 1]);
+    const rows = [
+      [90, [844, 390], [0, 34, 0, 47]],
+      [180, [390, 844], [34, 0, 47, 0]],
+      [-90, [844, 390], [0, 47, 0, 34]],
+      [0, [390, 844], [47, 0, 34, 0]],
+    ];
+    for (const [deg, size, safe] of rows) {
+      browser.set_display_rotation(deg);
+      const info = sent.at(-1);
+      assert.deepEqual([info.inner_width, info.inner_height, info.dpi_factor], [...size, 2], `${deg}: the turned picture`);
+      assert.deepEqual([info.safe_top, info.safe_right, info.safe_bottom, info.safe_left], safe, `${deg}: its safe area`);
+      // Not one pixel of the drawable changes: no reallocation, no new GPU timer.
+      assert.deepEqual([canvas.width, canvas.height, resized.at(-1), timer_resets], [780, 1688, [780, 1688], 1], `${deg}`);
+      // The app's pass at its DPI is the drawable, turned.
+      assert.deepEqual([Math.ceil(info.inner_width * 2 - 0.01), Math.ceil(info.inner_height * 2 - 0.01)],
+        deg % 180 ? [1688, 780] : [780, 1688]);
+    }
+    assert.deepEqual(sent.map((info) => info.display_rotation), [90, 180, 270, 0], "one message per turn");
+    browser.set_display_rotation(360);
+    assert.equal(sent.length, 4, "the same turn again sends nothing");
+  } finally {
+    browser.canvas_resize_observer?.disconnect();
+    web_window.addEventListener = previous.add;
+    web_document.addEventListener = previous.doc;
+    web_window.innerWidth = 1920;
+    web_window.innerHeight = 1080;
+  }
+});
+
+test("a canvas taller than a shrunk layout viewport takes the edge's inset, never more", () => {
+  // A home-screen app sized to `100lvw x 100lvh` after iOS shrank `innerHeight` on a turn back.
+  const rect = { left: 0, top: 0, width: 400, height: 844 };
+  const browser = Object.assign(Object.create(web.WasmWebBrowser.prototype), {
+    canvas: { getBoundingClientRect: () => rect, getAttribute: () => null },
+    detect: { is_add_to_homescreen_safari: false },
+    render_quality: null,
+    window_info: {},
+    external_safe_area_insets: web.makepad_safe_area_insets({ top: 47, right: 12, bottom: 34, left: 0 }),
+  });
+  try {
+    web_window.innerWidth = 390;
+    web_window.innerHeight = 760;
+    browser.update_window_info();
+    const info = browser.window_info;
+    assert.deepEqual([info.safe_top, info.safe_right, info.safe_bottom, info.safe_left], [47, 12, 34, 0]);
+    // A canvas that ends short of the viewport's edge still sheds what it does not reach.
+    rect.height = 740;
+    web_window.innerHeight = 760;
+    browser.update_window_info();
+    assert.equal(browser.window_info.safe_bottom, 14);
+  } finally {
+    web_window.innerWidth = 1920;
+    web_window.innerHeight = 1080;
+  }
+});
+
+test("back in front, the page measures again, finds a GPU it lost while hidden and resumes its audio", () => {
+  const calls = [];
+  const browser = Object.assign(Object.create(web.WasmWebBrowser.prototype), {
+    handlers: { on_screen_settle: () => calls.push("settle") },
+    gpu: {
+      context_lost: false,
+      is_context_lost: () => true,
+      on_context_lost() { calls.push("gpu lost"); },
+      on_page_visible() { calls.push("gpu visible"); },
+    },
+    audio_context: { state: "suspended", resume() { calls.push("audio resume"); return Promise.resolve(); } },
+    had_user_gesture: true,
+  });
+  browser.recover_after_hidden();
+  assert.deepEqual(calls, ["settle", "gpu lost", "gpu visible", "audio resume"]);
+  // Audio that never had the user's gesture, or that runs, is left alone; a GPU that is fine too.
+  calls.length = 0;
+  browser.had_user_gesture = false;
+  browser.gpu.is_context_lost = () => false;
+  browser.recover_after_hidden();
+  browser.had_user_gesture = true;
+  browser.audio_context.state = "running";
+  browser.recover_after_hidden();
+  assert.deepEqual(calls, ["settle", "gpu visible", "settle", "gpu visible"]);
 });
 
 test("unchanged canvas dimensions do not reallocate its backbuffer", () => {
@@ -548,6 +748,57 @@ test("float16 blend targets are reported apart from the full float set", () => {
     assert.equal(subject.gpu_info.float16_blend_targets, half, available.join());
     assert.equal(gl_messages.errors.length, before + (full ? 0 : 1));
   }
+});
+
+test("compressed formats are asked of each context, and BC7 is reported only with BC5", () => {
+  const extensions = {
+    EXT_texture_compression_bptc: { COMPRESSED_RGBA_BPTC_UNORM_EXT: 0x8e8c },
+    EXT_texture_compression_rgtc: { COMPRESSED_RED_GREEN_RGTC2_EXT: 0x8dbd },
+    WEBGL_compressed_texture_astc: { COMPRESSED_RGBA_ASTC_4x4_KHR: 0x93b0 },
+    WEBGL_compressed_texture_etc: {},
+  };
+  const [bptc, rgtc, astc, etc] = Object.keys(extensions);
+  const { subject, gl } = webgl_subject();
+  let available = [];
+  gl.getExtension = (name) => available.includes(name) ? extensions[name] : null;
+  subject.init_webgl_context();
+  for (const [names, flags, formats] of [
+    [[], [false, false, false], [null, null, null]],
+    [[bptc], [false, false, false], [0x8e8c, null, null]],
+    [[rgtc], [false, false, false], [null, 0x8dbd, null]],
+    [[bptc, rgtc], [true, false, false], [0x8e8c, 0x8dbd, null]],
+    [[astc, etc], [false, true, true], [null, null, 0x93b0]],
+  ]) {
+    available = names;
+    // As at the start and after a restored context.
+    subject.setup_webgl_context();
+    const { texture_bc7, texture_astc4x4, texture_etc2 } = subject.gpu_info;
+    assert.deepEqual([texture_bc7, texture_astc4x4, texture_etc2], flags, names.join());
+    assert.deepEqual(subject.compressed_formats, formats, names.join());
+  }
+});
+
+test("compressed uploads pass a real context's checks, partial blocks and layers included", () => {
+  const canvas = document.createElement("canvas");
+  const gl = canvas.getContext("webgl2");
+  assert.ok(gl, "the pixel guard requires a WebGL2 context");
+  const subject = Object.assign(Object.create(web_gl.WasmWebGL.prototype), {
+    gl, canvas, memory: { buffer: new ArrayBuffer(1024) },
+  });
+  subject.reset_webgl_objects();
+  subject.setup_webgl_context();
+  const image = { texture_id: 1, width: 12, height: 20, mip_levels: 5, data: { ptr: 16, len: 400 } };
+  subject.compressed_formats.forEach((internal_format, format) => {
+    if (!internal_format) return;
+    subject.FromWasmAllocTextureCompressed2D({ ...image, format });
+    assert.equal(gl.getError(), gl.NO_ERROR, `format ${format}`);
+    assert.equal(gl.getTexParameter(gl.TEXTURE_2D, gl.TEXTURE_IMMUTABLE_LEVELS), 5);
+    subject.FromWasmAllocTextureCompressedArray({ ...image, format, texture_id: 2, layers: 2, data: { ptr: 16, len: 800 } });
+    assert.equal(gl.getError(), gl.NO_ERROR, `format ${format} array`);
+    assert.equal(gl.getTexParameter(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_IMMUTABLE_LEVELS), 5);
+  });
+  subject.FromWasmFreeWebGLResources({ texture_ids: [1, 2] });
+  assert.equal(gl.getError(), gl.NO_ERROR);
 });
 
 test("masked WebGL renderers are resolved through the debug extension only when generic", () => {

@@ -7,7 +7,9 @@ const sources = ["./a11y.js", "./web.js"].map(file => read(new URL(file, import.
     .replace(/^import .*\n/gm, "").replace(/^export /gm, ""));
 // The packer places both classes in one scope. Give each test its own host and document.
 const load = new Function("WasmBridge", "window", "document", "navigator", "console", "location", "ResizeObserver",
-    sources.join("\n") + "\nreturn {MakepadA11y, WasmWebBrowser, makepad_use_renderstack_keyboard};");
+    sources.join("\n") + "\nreturn {MakepadA11y, WasmWebBrowser, makepad_use_renderstack_keyboard, makepad_is_touch_mac, makepad_measure_fold,"
+    + " makepad_normalize_display_rotation, makepad_rotate_safe_area_insets, makepad_physical_to_logical_point,"
+    + " makepad_logical_to_physical_point, makepad_physical_to_logical_delta, makepad_turn_rect};");
 
 class Element extends EventTarget {
     constructor(tag, doc) {
@@ -205,6 +207,50 @@ test("clipboard_a11y_copy_cut_paste_and_semantic_passthrough", () => {
         assert.equal(event.defaultPrevented, false);
         assert.deepEqual(messages.map(([type]) => type), [op, "ToWasmKeyDown"]);
     }
+});
+
+test("clipboard_read_outside_a_paste_reads_in_the_gesture_and_a_paste_key_waits_for_its_paste", async () => {
+    let reads = 0, text = "pasted";
+    const nav = {clipboard: {readText() {
+        reads++;
+        return text === null ? Promise.reject(Error("NotAllowedError")) : Promise.resolve(text);
+    }}};
+    const {doc, app, ime, win, messages} = browser(nav);
+    const tick = () => new Promise(resolve => setTimeout(resolve, 0));
+    const flavours = () => messages.filter(([type]) => type === "ToWasmPasteFlavours").map(([, args]) => args);
+    // A Paste button's tap: the page reads in the turn that asked, inside the gesture.
+    app.FromWasmReadClipboard();
+    assert.equal(reads, 1, "read in the turn that asked");
+    await tick();
+    assert.deepEqual(flavours(), [{text: "pasted", html: "", markdown: ""}]);
+    // Where the page may not read (an opaque frame without clipboard-read) the reads still get
+    // their answer, empty.
+    messages.length = 0;
+    text = null;
+    app.FromWasmReadClipboard();
+    await tick();
+    assert.deepEqual(flavours(), [{text: "", html: "", markdown: ""}]);
+    // Asked in a paste shortcut's key: the paste event that follows answers, and the page never
+    // reads by itself (no second prompt).
+    messages.length = 0;
+    ime.focus();
+    win.event = {type: "keydown", metaKey: true, ctrlKey: false, key: "v", code: "KeyV"};
+    app.FromWasmReadClipboard();
+    win.event = undefined;
+    const data = clipboard();
+    data.setData("text/plain", "hello");
+    fire(doc, "paste", {clipboardData: data});
+    await tick();
+    assert.equal(reads, 2, "no read of its own");
+    assert.deepEqual(flavours().map(f => f.text), ["hello"]);
+    // A paste key that brings no paste event still answers, empty.
+    messages.length = 0;
+    win.event = {type: "keydown", ctrlKey: true, key: "V", code: "KeyV"};
+    app.FromWasmReadClipboard();
+    win.event = undefined;
+    await tick();
+    assert.equal(reads, 2);
+    assert.deepEqual(flavours(), [{text: "", html: "", markdown: ""}]);
 });
 
 test("web_js_file_drop_hover_on_linux_firefox_types_and_overlay_dragleave", async () => {
@@ -632,4 +678,282 @@ test("renderstack_keyboard_detection_by_pointer_platform_and_page_override", () 
     assert.equal(detect(win(false, true, {makepadVirtualKeyboard: true}), mac, ""), true, "the page's flag");
     assert.equal(detect(win(true, false, {makepadVirtualKeyboard: false}), phone, ""), false);
     assert.equal(detect({}, {}, ""), false, "no media queries, no touch: a desktop");
+    // iPadOS and a folding Apple device say "Macintosh" and may leave the deprecated platform empty.
+    const fold = {userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15", platform: "", maxTouchPoints: 5};
+    assert.equal(detect(win(false, true), fold, ""), true, "a fold with an empty platform, also with a trackpad");
+    assert.equal(detect(win(false, true), {...fold, platform: undefined}), true, "or none at all");
+    assert.equal(detect(win(false, true), {...fold, maxTouchPoints: 1}, ""), false, "one touch point is no touch screen");
+    assert.equal(detect(win(false, true), {...mac, platform: ""}, ""), false, "a Mac");
+});
+
+test("ipados_and_fold_safari_count_as_mobile_safari_by_user_agent", () => {
+    const {makepad_is_touch_mac: is_touch_mac} = load(class {}, new EventTarget(), {}, {}, {}, {search: ""}, class {});
+    const ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)";
+    assert.equal(is_touch_mac({userAgent: ua, platform: "", maxTouchPoints: 5}), true);
+    assert.equal(is_touch_mac({userAgent: "", platform: "MacIntel", maxTouchPoints: 5}), true);
+    assert.equal(is_touch_mac({userAgent: ua, platform: "MacIntel", maxTouchPoints: 0}), false);
+    assert.equal(is_touch_mac({userAgent: "Mozilla/5.0 (Windows NT 10.0)", maxTouchPoints: 10}), false);
+    const nav = {userAgent: ua, platform: "", maxTouchPoints: 5};
+    const {app, win} = browser(nav, {renderstack: true});
+    win.navigator = nav;
+    app.init_detection();
+    assert.equal(app.detect.is_mobile_safari, true, "the DOM textarea path stays off");
+    assert.equal(app.use_renderstack_keyboard, true);
+});
+
+test("renderstack_keyboard_seals_every_semantic_text_input", () => {
+    const {app, doc, canvas, update, textNode} = browser({}, {renderstack: true});
+    // A mirror is sealed from its creation, before anything describes it.
+    const node = textNode(1 | 2);
+    const field = app.a11y.create(node);
+    assert.equal(field.tagName, "TEXTAREA");
+    assert.deepEqual([field.readOnly, field.tabIndex, field.getAttribute("inputmode")], [true, -1, "none"]);
+    app.a11y.layer.appendChild(field);
+    app.a11y.elements.set(3n, field);
+    app.a11y.nodes.set(3n, {...node, states: node.states | 1n << 8n});
+    app.msg_class.a11y.states.focusable = 1n << 8n;
+    app.a11y.attributes(app.a11y.nodes.get(3n), field, null);
+    assert.equal(field.tabIndex, -1, "a focusable field is no tab stop: the canvas keeps the focus");
+    assert.equal(field.readOnly, true);
+    app.key_focus_takes_text = true;
+    update(3n);
+    // A screen reader or the page focusing the mirror anyway still makes no text input of it.
+    field.focus();
+    assert.equal(app.text_area, null, "a focused mirror is not the text area");
+    app.a11y.suppressTextFocus = true;
+    canvas.focus();
+    app.a11y.syncFocus(true);
+    assert.equal(app.text_area, null);
+    app.a11y.focusKeyboard(true, {x: 4, y: 8});
+    assert.equal(app.text_area, null);
+    // No IME textarea exists with the in-app keyboard; one put there is never focused for text.
+    const stray = app.ime_input = doc.createElement("textarea");
+    app.a11y.restoreFocus = true;
+    app.a11y.onKeyFocusTakesText(true);
+    assert.equal(stray.focusCount, 0, "taking text focuses no DOM input");
+    assert.equal(doc.activeElement, canvas);
+});
+
+test("fold_posture_and_viewport_segments_are_probed_relative_to_the_canvas", () => {
+    const {makepad_measure_fold: measure} = load(class {}, new EventTarget(), {}, {}, {}, {search: ""}, class {});
+    const canvas = {left: 0, top: 0, width: 800, height: 800};
+    const media = matches => ({matchMedia: query => ({matches: matches.includes(query)})});
+    const halves = [{x: 0, y: 0, width: 800, height: 400}, {x: 0, y: 420, width: 800, height: 380}];
+    const none = {posture_folded: false, posture_api_available: false, viewport_segments: []};
+    assert.deepEqual(measure({}, {}, canvas), none, "a browser without either API");
+    assert.deepEqual(measure({viewport: {segments: halves}}, {devicePosture: {type: "folded"}}, canvas),
+        {posture_folded: true, posture_api_available: true, viewport_segments: halves}, "Safari 27.1, tabletop");
+    assert.deepEqual(measure({viewport: {segments: [halves[0]]}}, {devicePosture: {type: "continuous"}}, canvas),
+        {posture_folded: false, posture_api_available: true, viewport_segments: []}, "one segment is one piece");
+    assert.deepEqual(measure(media(["(device-posture: folded)"]), {}, canvas),
+        {posture_folded: true, posture_api_available: true, viewport_segments: []}, "the posture by media query alone");
+    assert.deepEqual(measure(media(["(device-posture: continuous)"]), {}, canvas).posture_api_available, true);
+    // Without `window.viewport.segments`, CSS env() gives the segments the media queries count.
+    const asked = [];
+    const env = (column, row) => {
+        asked.push([column, row]);
+        return row ? {x: 0, y: 420, width: 800, height: 380} : column ? {x: 420, y: 0, width: 380, height: 800}
+            : {x: 0, y: 0, width: 800, height: 400};
+    };
+    assert.deepEqual(measure(media(["(vertical-viewport-segments: 2)"]), {}, canvas, env).viewport_segments, halves);
+    assert.deepEqual(asked, [[0, 0], [0, 1]], "one above the other");
+    asked.length = 0;
+    assert.equal(measure(media(["(horizontal-viewport-segments: 2)"]), {}, canvas, env).viewport_segments.length, 2);
+    assert.deepEqual(asked, [[0, 0], [1, 0]], "side by side");
+    assert.deepEqual(measure(media([]), {}, canvas, env).viewport_segments, [], "no split, no probe");
+    // A canvas inside the page: its own coordinates, clipped to it; a fold that misses it is no split.
+    const inset = {left: 20, top: 30, width: 300, height: 600};
+    assert.deepEqual(measure({viewport: {segments: halves}}, {}, inset).viewport_segments,
+        [{x: 0, y: 0, width: 300, height: 370}, {x: 0, y: 390, width: 300, height: 210}]);
+    assert.deepEqual(measure({viewport: {segments: halves}}, {}, {...inset, height: 300}).viewport_segments, []);
+    assert.deepEqual(measure({viewport: {segments: [halves[0], {x: 0, y: NaN, width: 800, height: 380}]}}, {}, canvas)
+        .viewport_segments, [], "a segment that is no number");
+    // A host's fold takes the place of the browser's own, clipped to the canvas the same way.
+    const split = {posture_folded: true, posture_api_available: false,
+        viewport_segments: [{x: 0, y: 0, width: 800, height: 400}, {x: 0, y: 400, width: 800, height: 400}]};
+    assert.deepEqual(measure({viewport: {segments: [halves[0]]}}, {devicePosture: {type: "continuous"}}, inset, undefined, split),
+        {posture_folded: true, posture_api_available: false,
+            viewport_segments: [{x: 0, y: 0, width: 300, height: 370}, {x: 0, y: 370, width: 300, height: 230}]});
+    assert.deepEqual(measure({viewport: {segments: halves}}, {devicePosture: {type: "folded"}}, canvas, undefined,
+        {posture_folded: false, posture_api_available: true, viewport_segments: []}),
+        {posture_folded: false, posture_api_available: true, viewport_segments: []}, "a host's flat screen too");
+});
+
+test("a_fold_reaches_the_app_in_its_window_info_and_a_posture_change_resends_it", () => {
+    const posture = Object.assign(new EventTarget(), {type: "continuous"});
+    const {app, win, messages} = browser({devicePosture: posture}, {renderstack: true});
+    const queries = new Map();
+    Object.assign(win, {
+        requestAnimationFrame: () => 1,
+        matchMedia: query => {
+            if (!queries.has(query)) queries.set(query, Object.assign(new EventTarget(), {matches: false}));
+            return queries.get(query);
+        },
+    });
+    Object.assign(app, {render_quality: {pixel_budget: Infinity, dpr_ceiling: Infinity}, window_info: {},
+        detect: {is_add_to_homescreen_safari: false}});
+    app.update_window_info();
+    assert.deepEqual([app.window_info.posture_folded, app.window_info.posture_api_available, app.window_info.viewport_segments],
+        [false, true, []]);
+    app.bind_screen_resize();
+    assert.deepEqual([...queries.keys()].filter(q => q.includes("segments") || q === "(device-posture: folded)").length, 3,
+        "it listens to the fold's media queries");
+    // The canvas is 300 x 200 at (20, 30); the fold crosses it 100 px down the page.
+    win.viewport = {segments: [{x: 0, y: 0, width: 400, height: 130}, {x: 0, y: 150, width: 400, height: 250}]};
+    posture.type = "folded";
+    messages.length = 0;
+    posture.dispatchEvent(new Event("change"));
+    const sent = messages.filter(([type]) => type === "ToWasmResizeWindow");
+    assert.equal(sent.length, 1, "a bend resends the window info once");
+    assert.deepEqual([sent[0][1].window_info.posture_folded, sent[0][1].window_info.viewport_segments],
+        [true, [{x: 0, y: 0, width: 300, height: 100}, {x: 0, y: 120, width: 300, height: 80}]]);
+    win.viewport = {segments: null};
+    queries.get("(vertical-viewport-segments: 2)").dispatchEvent(new Event("change"));
+    assert.deepEqual(messages.filter(([type]) => type === "ToWasmResizeWindow").at(-1)[1].window_info.viewport_segments, [],
+        "a segment query's change measures again");
+    // The host page's fold for this frame reaches the app at once, a repeat sends nothing, and
+    // null hands the frame its own measure back.
+    const resizes = () => messages.filter(([type]) => type === "ToWasmResizeWindow");
+    const before = resizes().length;
+    const split = {posture_folded: true, posture_api_available: false, viewport_segments: [
+        {x: 0, y: 0, width: 400, height: 130}, {x: 0, y: 130, width: 400, height: 270}, ]};
+    app.set_external_fold(split);
+    app.set_external_fold(JSON.parse(JSON.stringify(split)));
+    assert.equal(resizes().length, before + 1, "one resend for one change");
+    assert.deepEqual([resizes().at(-1)[1].window_info.posture_folded, resizes().at(-1)[1].window_info.viewport_segments],
+        [true, [{x: 0, y: 0, width: 300, height: 100}, {x: 0, y: 100, width: 300, height: 100}]]);
+    app.set_external_fold(null);
+    assert.deepEqual([resizes().length, resizes().at(-1)[1].window_info.posture_folded], [before + 2, true],
+        "the browser's own folded posture again");
+    assert.deepEqual(resizes().at(-1)[1].window_info.viewport_segments, []);
+});
+
+test("display_rotation_helpers_turn_the_picture_clockwise_and_compose_to_identity", () => {
+    const {makepad_normalize_display_rotation: normalize, makepad_rotate_safe_area_insets: rotate_insets,
+        makepad_physical_to_logical_point: to_logical, makepad_logical_to_physical_point: to_physical,
+        makepad_physical_to_logical_delta: to_logical_delta, makepad_turn_rect: turn_rect,
+    } = load(class {}, new EventTarget(), {}, {}, {}, {search: ""}, class {});
+    assert.deepEqual([0, 90, 180, 270, -90, -180, -270, -360, 360, 450, 44, 45, -45, -135, "90", null, undefined, NaN, Infinity, "x"]
+        .map(normalize), [0, 90, 180, 270, 270, 180, 90, 0, 0, 90, 0, 90, 0, 270, 90, 0, 0, 0, 0, 0]);
+    // A 300 x 200 canvas; turned a quarter, the picture is 200 x 300.
+    const [W, H] = [300, 200];
+    const picture = deg => deg % 180 ? [H, W] : [W, H];
+    // The picture's top-left and top-right on the canvas: a clockwise turn, corner by corner.
+    const top_corners = {0: [[0, 0], [W, 0]], 90: [[W, 0], [W, H]], 180: [[W, H], [0, H]], 270: [[0, H], [0, 0]]};
+    // The canvas point (50, 40) in the picture, as the spec writes it.
+    const at = {0: [50, 40], 90: [40, W - 50], 180: [W - 50, H - 40], 270: [H - 40, 50]};
+    for (const deg of [0, 90, 180, 270]) {
+        const [pw] = picture(deg);
+        const corners = [to_physical(0, 0, W, H, deg), to_physical(pw, 0, W, H, deg)].map(({x, y}) => [x, y]);
+        assert.deepEqual(corners, top_corners[deg], `${deg}: the picture's top edge`);
+        const p = to_logical(50, 40, W, H, deg);
+        assert.deepEqual([p.x, p.y], at[deg], `${deg}: a canvas point`);
+        for (const [x, y] of [[0, 0], [W, H], [50, 40], [299.5, 0.25], [12, 187]]) {
+            const l = to_logical(x, y, W, H, deg), back = to_physical(l.x, l.y, W, H, deg);
+            assert.deepEqual([back.x, back.y], [x, y], `${deg}: physical -> logical -> physical`);
+            const q = to_physical(x % H, y % H, W, H, deg), again = to_logical(q.x, q.y, W, H, deg);
+            assert.deepEqual([again.x, again.y], [x % H, y % H], `${deg}: logical -> physical -> logical`);
+            // A movement turns as the points at its ends do.
+            const d = to_logical_delta(3, -8, deg), end = to_logical(x + 3, y - 8, W, H, deg);
+            assert.deepEqual([d.x, d.y], [end.x - l.x, end.y - l.y], `${deg}: a delta`);
+        }
+    }
+    // The canvas's safe area as the picture's, edge by edge.
+    const insets = {top: 1, right: 2, bottom: 3, left: 4};
+    assert.deepEqual([0, 90, 180, 270, -90].map(deg => rotate_insets(insets, deg)), [
+        {top: 1, right: 2, bottom: 3, left: 4},
+        {top: 2, right: 3, bottom: 4, left: 1},
+        {top: 3, right: 4, bottom: 1, left: 2},
+        {top: 4, right: 1, bottom: 2, left: 3},
+        {top: 4, right: 1, bottom: 2, left: 3},
+    ]);
+    // At 90 the picture's top edge is the canvas's right edge, which is where its top inset came from.
+    assert.equal(to_physical(10, 0, W, H, 90).x, W);
+    assert.equal(to_physical(10, 0, W, H, 270).x, 0);
+    // A fold's band across the canvas's top, turned a quarter, is the picture's left band.
+    const map = deg => (x, y) => to_logical(x, y, W, H, deg);
+    assert.deepEqual(turn_rect({x: 0, y: 0, width: W, height: 90}, map(90)), {x: 0, y: 0, width: 90, height: W});
+    assert.deepEqual(turn_rect({x: 0, y: 0, width: W, height: 90}, map(270)), {x: H - 90, y: 0, width: 90, height: W});
+    assert.deepEqual(turn_rect({x: 10, y: 20, width: 30, height: 40}, map(180)), {x: W - 40, y: H - 60, width: 30, height: 40});
+});
+
+test("display_rotation_turns_window_info_and_every_pointer_while_the_canvas_keeps_its_size", () => {
+    const {app, win, messages, canvas} = browser();
+    Object.assign(win, {requestAnimationFrame: () => 1});
+    // The canvas is 300 x 200 CSS px at (20, 30) on the page, at DPR 1.
+    Object.assign(app, {render_quality: {pixel_budget: Infinity, dpr_ceiling: Infinity}, window_info: {},
+        detect: {is_add_to_homescreen_safari: false, is_firefox: true},
+        external_safe_area_insets: {top: 47, right: 5, bottom: 34, left: 21}});
+    app.update_window_info();
+    app.bind_screen_resize();
+    const info = () => ({...app.window_info});
+    const upright = info();
+    assert.deepEqual([upright.display_rotation, upright.inner_width, upright.inner_height, canvas.width, canvas.height],
+        [0, 300, 200, 300, 200]);
+    // The canvas's own safe area: (47, 21) less its place on the page.
+    const safe = i => [i.safe_top, i.safe_right, i.safe_bottom, i.safe_left];
+    assert.deepEqual(safe(upright), [17, 5, 34, 1]);
+    const sent = type => messages.filter(([t]) => t === type).map(([, args]) => args);
+    const page = {x: 70, y: 70}; // (50, 40) on the canvas
+    const turns = {
+        0: {size: [300, 200], safe: [17, 5, 34, 1], at: [70, 70], wheel: [3, -8], radii: [3, 7]},
+        90: {size: [200, 300], safe: [5, 34, 1, 17], at: [20 + 40, 30 + 250], wheel: [-8, -3], radii: [7, 3]},
+        180: {size: [300, 200], safe: [34, 1, 17, 5], at: [20 + 250, 30 + 160], wheel: [-3, 8], radii: [3, 7]},
+        270: {size: [200, 300], safe: [1, 17, 5, 34], at: [20 + 160, 30 + 50], wheel: [8, 3], radii: [7, 3]},
+    };
+    for (const deg of [90, 180, 270, 0]) {
+        const want = turns[deg];
+        const resizes = sent("ToWasmResizeWindow").length;
+        app.set_display_rotation(deg);
+        const now = info();
+        assert.equal(sent("ToWasmResizeWindow").length, resizes + 1, `${deg}: the app hears the turn at once`);
+        assert.deepEqual([now.display_rotation, now.inner_width, now.inner_height], [deg, ...want.size], `${deg}: size`);
+        assert.deepEqual(safe(now), want.safe, `${deg}: safe area`);
+        assert.deepEqual([canvas.width, canvas.height, now.dpi_factor], [300, 200, 1], `${deg}: the canvas keeps its pixels`);
+
+        messages.length = 0;
+        fire(canvas, "mousedown", {pageX: page.x, pageY: page.y, clientX: page.x, clientY: page.y, button: 0, buttons: 1});
+        fire(win, "mouseup", {pageX: page.x, pageY: page.y, clientX: page.x, clientY: page.y, button: 0, buttons: 0});
+        const [down] = sent("ToWasmMouseDown"), [up] = sent("ToWasmMouseUp");
+        assert.deepEqual([down.mouse.x, down.mouse.y, up.mouse.x, up.mouse.y], [...want.at, ...want.at], `${deg}: mouse`);
+        const back = app.logical_to_page_point(down.mouse.x, down.mouse.y);
+        assert.deepEqual([back.x, back.y], [page.x, page.y], `${deg}: the app's point is where the pointer was`);
+
+        const finger = {identifier: 4, pageX: page.x, pageY: page.y, clientX: page.x, clientY: page.y, radiusX: 3, radiusY: 7, rotationAngle: 15};
+        fire(canvas, "touchstart", {changedTouches: [finger], touches: [finger]});
+        fire(canvas, "touchend", {changedTouches: [finger], touches: []});
+        for (const {touches: [t]} of sent("ToWasmTouchUpdate")) {
+            assert.deepEqual([t.x, t.y, t.radius_x, t.radius_y, t.rotation_angle], [...want.at, ...want.radii, 15], `${deg}: touch`);
+        }
+
+        fire(canvas, "wheel", {pageX: page.x, pageY: page.y, deltaX: 3, deltaY: -8, deltaMode: 0});
+        app.flush_coalesced_input();
+        const [wheel] = sent("ToWasmScroll");
+        assert.deepEqual([wheel.x, wheel.y, wheel.scroll_x, wheel.scroll_y], [...want.at, ...want.wheel], `${deg}: wheel`);
+
+        // A locked pointer stays at the lock point; its movement turns with the picture.
+        app.pointer_lock_point = {x: page.x, y: page.y};
+        fire(win, "mousemove", {pageX: 900, pageY: 900, movementX: 3, movementY: -8, buttons: 0});
+        app.flush_coalesced_input();
+        app.pointer_lock_point = null;
+        const [locked] = sent("ToWasmMouseMove");
+        assert.deepEqual([locked.mouse.x, locked.mouse.y, locked.dx, locked.dy], [...want.at, ...want.wheel], `${deg}: pointer lock`);
+
+        // The app's caret goes back onto the canvas for the browser's IME.
+        const caret = app.physical_to_logical_point(50, 40);
+        app.update_ime_input_pos(caret);
+        assert.deepEqual([app.ime_input.style.left, app.ime_input.style.top], ["70px", "70px"], `${deg}: IME`);
+        // The accessibility mirror is the picture, turned onto the canvas with it.
+        const layer = app.a11y.layer.style;
+        assert.deepEqual([layer.width, layer.height], want.size.map(v => `${v}px`), `${deg}: mirror size`);
+        assert.equal(layer.transform, {0: "", 90: "translate(300px, 0px) rotate(90deg)",
+            180: "translate(300px, 200px) rotate(180deg)", 270: "translate(0px, 200px) rotate(270deg)"}[deg]);
+    }
+    // The same turn again, or one that normalises to it, sends nothing; -90 is 270.
+    const resizes = sent("ToWasmResizeWindow").length;
+    app.set_display_rotation(0);
+    app.set_display_rotation(-360);
+    assert.equal(sent("ToWasmResizeWindow").length, resizes);
+    app.set_display_rotation(-90);
+    assert.deepEqual([app.display_rotation, info().display_rotation, info().inner_width], [270, 270, 200]);
 });

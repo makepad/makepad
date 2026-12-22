@@ -1,13 +1,19 @@
 import { WasmBridge } from "../makepad_wasm_bridge/wasm_bridge.js"
 import { MakepadA11y } from "./a11y.js"
 
-// The drawable has no pixel budget and no DPR ceiling of its own: the
-// canvas is the CSS size at the device's pixel ratio, bounded only by the
-// device's reported limits (MAX_TEXTURE_SIZE, MAX_RENDERBUFFER_SIZE,
-// MAX_VIEWPORT_DIMS). A page author can still choose a budget
-// (`renderpixelbudget`) or a ceiling (`maxdpr`) on the canvas. Nothing in
-// the runtime lowers it: an app scales its own targets on measured GPU time.
+// The drawable has no pixel budget of its own: the canvas is the CSS size at
+// the device's pixel ratio, bounded only by the device's reported limits
+// (MAX_TEXTURE_SIZE, MAX_RENDERBUFFER_SIZE, MAX_VIEWPORT_DIMS) and, on a phone,
+// by MAKEPAD_PHONE_MAX_DPR. A page author can still choose a budget
+// (`renderpixelbudget`) or a ceiling (`maxdpr`, which a phone honours too) on
+// the canvas. Nothing else in the runtime lowers it: an app scales its own
+// targets on measured GPU time.
 export const MAKEPAD_WEBGL_PIXEL_BUDGET = Infinity;
+
+// A phone's DPR ceiling where its canvas sets no `maxdpr`: a 3x screen draws at 2x, which
+// takes 4/9 of the pixels (and of each full-screen target's memory) for a picture the eye
+// barely tells apart at arm's length, and keeps the tab further from the OS memory limit.
+export const MAKEPAD_PHONE_MAX_DPR = 2.0;
 
 function makepad_positive_number(value, fallback) {
     const number = Number(value);
@@ -16,6 +22,13 @@ function makepad_positive_number(value, fallback) {
 
 export function makepad_device_pixel_ratio(value) {
     return makepad_positive_number(value, 1.0);
+}
+
+// An iPad or a folding Apple device, which Safari presents as a Mac: a Mac has no touch
+// screen. `navigator.platform` is deprecated and may be empty, so the user agent counts too.
+export function makepad_is_touch_mac(nav) {
+    return (nav.maxTouchPoints || 0) > 1
+        && (nav.platform === "MacIntel" || /Macintosh/i.test(nav.userAgent || ""));
 }
 
 // Whether the in-app (renderstack) soft keyboard is the only text input path: a touch-first
@@ -28,11 +41,136 @@ export function makepad_use_renderstack_keyboard(win, nav, search) {
     const coarse = media("(pointer: coarse)");
     const any_fine = media("(any-pointer: fine)");
     const mobile_platform = /Android|iPhone|iPad|iPod|Mobile/i.test(nav.userAgent || "")
-        || (nav.platform === "MacIntel" && touch_points > 1);
+        || makepad_is_touch_mac(nav);
     const query_vkbd = new URLSearchParams(search || "").get("vkbd");
     if (query_vkbd === "1" || win.makepadVirtualKeyboard === true) return true;
     if (query_vkbd === "0" || win.makepadVirtualKeyboard === false) return false;
     return (coarse && !any_fine) || (mobile_platform && touch_points > 0);
+}
+
+// The media queries that change with a foldable's posture and segments, for its listeners.
+export const MAKEPAD_FOLD_MEDIA_QUERIES = [
+    "(device-posture: folded)",
+    "(horizontal-viewport-segments: 2)",
+    "(vertical-viewport-segments: 2)",
+];
+
+// A foldable's posture and the parts its fold splits the canvas into (the Device Posture and
+// Viewport Segments APIs): `{posture_folded, posture_api_available, viewport_segments}`.
+// `canvas` is the canvas's client rect; each segment is `{x, y, width, height}` in CSS px from
+// its top-left, clipped to it, and there are none unless the fold crosses it.
+// `read_env_segment(column, row)` reads CSS `env(viewport-segment-*)` for a page without
+// `window.viewport.segments`. `external` (makepad_fold_state), the fold a host page measured
+// for this frame, takes the place of the browser's own: the host sees what a frame cannot (the
+// device's posture where the browser reports none, a frame it turned, the person's own split).
+export function makepad_measure_fold(win, nav, canvas, read_env_segment, external) {
+    const {posture_folded, posture_api_available, viewport_segments: segments} = external || makepad_own_fold(win, nav, read_env_segment);
+    const number = value => Number.isFinite(Number(value)) ? Number(value) : NaN;
+    const viewport_segments = [];
+    for (const segment of segments) {
+        const x = number(segment?.x ?? segment?.left), y = number(segment?.y ?? segment?.top);
+        const left = Math.max(0, x - canvas.left), top = Math.max(0, y - canvas.top);
+        const right = Math.min(canvas.width, x + number(segment?.width) - canvas.left);
+        const bottom = Math.min(canvas.height, y + number(segment?.height) - canvas.top);
+        if (right > left && bottom > top) viewport_segments.push({x: left, y: top, width: right - left, height: bottom - top});
+    }
+    return {posture_folded, posture_api_available,
+        viewport_segments: viewport_segments.length > 1 ? viewport_segments : []};
+}
+
+function makepad_own_fold(win, nav, read_env_segment) {
+    const media = query => typeof win.matchMedia === "function" && Boolean(win.matchMedia(query)?.matches);
+    const posture_type = nav?.devicePosture?.type;
+    const has_posture_type = typeof posture_type === "string";
+    const folded_media = media("(device-posture: folded)");
+    // Exactly one posture matches where the media feature exists.
+    const posture_api_available = has_posture_type || folded_media || media("(device-posture: continuous)");
+    const posture_folded = has_posture_type ? posture_type === "folded" : folded_media;
+    let segments = win.viewport?.segments;
+    if (!Array.isArray(segments)) {
+        const columns = media("(horizontal-viewport-segments: 2)");
+        const rows = !columns && media("(vertical-viewport-segments: 2)");
+        segments = (columns || rows) && typeof read_env_segment === "function"
+            ? [[0, 0], columns ? [1, 0] : [0, 1]].map(([column, row]) => read_env_segment(column, row))
+            : [];
+    }
+    return {posture_folded, posture_api_available, viewport_segments: segments};
+}
+
+// A host's fold for a frame (set_external_fold): `{posture_folded, posture_api_available,
+// viewport_segments: [{x, y, width, height}]}` in CSS px over the frame's viewport, or null.
+export function makepad_fold_state(fold) {
+    if (!fold || typeof fold !== "object") return null;
+    const segments = Array.isArray(fold.viewport_segments) ? fold.viewport_segments : [];
+    return {
+        posture_folded: fold.posture_folded === true,
+        posture_api_available: fold.posture_api_available === true,
+        viewport_segments: segments.map(s => ({x: Number(s?.x), y: Number(s?.y), width: Number(s?.width), height: Number(s?.height)})),
+    };
+}
+
+// The display rotation (WasmWebBrowser.set_display_rotation): the app's picture turned `deg`
+// clockwise on its canvas, a quarter turn at a time. The canvas keeps its size and place; the
+// app lays out the turned picture (its width is the canvas's height at 90 and 270), draws it
+// turned (its window pass's projection and scissors, DisplayRotation in Rust) and hears every
+// pointer turned back by the helpers below. Points are CSS px from the canvas's top-left;
+// `phys_w` x `phys_h` is the canvas's own (unturned) size.
+
+// The quarter turn nearest `deg`, in degrees clockwise: 0, 90, 180 or 270 (-90 is 270, a half
+// rounds up). Anything that is not a finite number is upright.
+export function makepad_normalize_display_rotation(deg) {
+    const turns = Math.round(Number(deg) / 90);
+    return Number.isFinite(turns) ? ((turns % 4 + 4) % 4) * 90 : 0;
+}
+
+// The canvas's safe area `{top, right, bottom, left}` as the turned picture's: at 90 the
+// picture's top lies along the canvas's right edge, at 270 along its left.
+export function makepad_rotate_safe_area_insets(insets, deg) {
+    const {top, right, bottom, left} = insets;
+    switch (makepad_normalize_display_rotation(deg)) {
+        case 90: return {top: right, right: bottom, bottom: left, left: top};
+        case 180: return {top: bottom, right: left, bottom: top, left: right};
+        case 270: return {top: left, right: top, bottom: right, left: bottom};
+        default: return {top, right, bottom, left};
+    }
+}
+
+// A point on the canvas as the turned picture's (makepad_logical_to_physical_point undoes it).
+export function makepad_physical_to_logical_point(x, y, phys_w, phys_h, deg) {
+    switch (makepad_normalize_display_rotation(deg)) {
+        case 90: return {x: y, y: phys_w - x};
+        case 180: return {x: phys_w - x, y: phys_h - y};
+        case 270: return {x: phys_h - y, y: x};
+        default: return {x, y};
+    }
+}
+
+// A point of the turned picture on the canvas: at 90 the picture's top-left is the canvas's
+// top-right, at 270 its bottom-left.
+export function makepad_logical_to_physical_point(x, y, phys_w, phys_h, deg) {
+    switch (makepad_normalize_display_rotation(deg)) {
+        case 90: return {x: phys_w - y, y: x};
+        case 180: return {x: phys_w - x, y: phys_h - y};
+        case 270: return {x: y, y: phys_h - x};
+        default: return {x, y};
+    }
+}
+
+// A movement on the canvas (a wheel's scroll, a locked pointer's movement) as the picture's.
+export function makepad_physical_to_logical_delta(dx, dy, deg) {
+    switch (makepad_normalize_display_rotation(deg)) {
+        case 90: return {x: dy, y: -dx};
+        case 180: return {x: -dx, y: -dy};
+        case 270: return {x: -dy, y: dx};
+        default: return {x: dx, y: dy};
+    }
+}
+
+// A rect `{x, y, width, height}` mapped by `map(x, y)`, one of the point maps above: a quarter
+// turn keeps a rect a rect, so its two corners make the other.
+export function makepad_turn_rect(rect, map) {
+    const a = map(rect.x, rect.y), b = map(rect.x + rect.width, rect.y + rect.height);
+    return {x: Math.min(a.x, b.x), y: Math.min(a.y, b.y), width: Math.abs(b.x - a.x), height: Math.abs(b.y - a.y)};
 }
 
 // One uniform scale for both axes, lowered only to fit a page's pixel budget and
@@ -173,6 +311,14 @@ export function makepad_gpu_choice({
 // The sessionStorage key of a tab session's one fallback from WebGPU to WebGL2 (its value: why).
 export const MAKEPAD_WEBGPU_FALLBACK_KEY = "makepad_webgpu_fallback";
 
+// The realm's own record of that fallback (`window.makepad_webgpu_fallback`, its value: why),
+// for a frame whose sessionStorage cannot keep it (an opaque-origin frame throws on reading
+// it): an app started again in the same frame (a host restarting it on `onWebGpuFallback`)
+// draws with WebGL2. A reload forgets it.
+function makepad_webgpu_fallback_in_realm() {
+    return typeof window.makepad_webgpu_fallback === "string";
+}
+
 // The page's sessionStorage, or null where it has none or may not read it (a sandboxed frame
 // throws on the property itself).
 export function makepad_session_storage() {
@@ -183,8 +329,10 @@ export function makepad_session_storage() {
     }
 }
 
-// Whether this tab session fell back to WebGL2 before (makepad_webgpu_record_fallback).
+// Whether this tab session (or this frame's realm) fell back to WebGL2 before
+// (makepad_webgpu_record_fallback).
 export function makepad_webgpu_fell_back(storage) {
+    if (makepad_webgpu_fallback_in_realm()) return true;
     try {
         return !!storage && storage.getItem(MAKEPAD_WEBGPU_FALLBACK_KEY) !== null;
     } catch (_error) {
@@ -192,17 +340,30 @@ export function makepad_webgpu_fell_back(storage) {
     }
 }
 
-// Records this tab session's one fallback to WebGL2; false when it fell back before, or when
-// the record cannot be kept (no sessionStorage, a sandboxed frame, a full quota): a page that
-// reloaded without it would start WebGPU again.
+// Records this tab session's one fallback to WebGL2. True when a reload will find it; false
+// when it fell back before, or when sessionStorage cannot keep it (none, a sandboxed frame, a
+// full quota): a page that reloaded without it would start WebGPU again, so the record stays
+// in the realm alone (makepad_webgpu_fallback_in_realm).
 export function makepad_webgpu_record_fallback(storage, reason) {
+    if (makepad_webgpu_fell_back(storage)) return false;
+    const why = String(reason).slice(0, 500);
     try {
-        if (!storage || storage.getItem(MAKEPAD_WEBGPU_FALLBACK_KEY) !== null) return false;
-        storage.setItem(MAKEPAD_WEBGPU_FALLBACK_KEY, String(reason).slice(0, 500));
-        return storage.getItem(MAKEPAD_WEBGPU_FALLBACK_KEY) !== null;
+        if (storage) {
+            storage.setItem(MAKEPAD_WEBGPU_FALLBACK_KEY, why);
+            if (storage.getItem(MAKEPAD_WEBGPU_FALLBACK_KEY) !== null) return true;
+        }
     } catch (_error) {
-        return false;
     }
+    window.makepad_webgpu_fallback = why;
+    return false;
+}
+
+// Insets a host measured for a frame that cannot read its own (`{top, right, bottom, left}`
+// in CSS px): each side finite and non-negative (0 otherwise); null for none.
+export function makepad_safe_area_insets(insets) {
+    if (!insets || typeof insets !== "object") return null;
+    const side = value => makepad_positive_number(value, 0);
+    return {top: side(insets.top), right: side(insets.right), bottom: side(insets.bottom), left: side(insets.left)};
 }
 
 export function makepad_create_gpu_watchdog() {
@@ -250,6 +411,12 @@ export function makepad_gpu_texel_bytes(gl, internal_format, type) {
         case gl.DEPTH_COMPONENT24: case gl.DEPTH32F_STENCIL8: return 4;
         case gl.R16F: case gl.RG8: case gl.DEPTH_COMPONENT16: case gl.R16UI: return 2;
         case gl.R8: case gl.R8UI: case gl.ALPHA: case gl.LUMINANCE: return 1;
+        // Block-compressed formats, named by their extensions and not by the
+        // context: 16-byte 4x4 blocks (BC7 and BC6H, BC5, EAC RG11, ETC2 RGBA8,
+        // ASTC 4x4), then ETC2's 8-byte blocks.
+        case 0x8E8C: case 0x8E8D: case 0x8E8E: case 0x8E8F: case 0x8DBD: case 0x8DBE:
+        case 0x9272: case 0x9273: case 0x9278: case 0x9279: case 0x93B0: case 0x93D0: return 1;
+        case 0x9270: case 0x9271: case 0x9274: case 0x9275: case 0x9276: case 0x9277: return 0.5;
         default:
             // RGBA8, SRGB8_ALPHA8 and the unsized formats, whose size the
             // component type gives.
@@ -1171,7 +1338,10 @@ export class WasmWebBrowser extends WasmBridge {
     // A peer-shipped app's page also passes `resources` (a Map or plain object of
     // dependency path -> Uint8Array: its fonts and icons, provided before `ToWasmInit`),
     // `offlineResourcesOnly` (nothing is ever fetched; a resource left out fails at once),
-    // `onPhase(name)` (startup steps) and `onFirstFrame()` (the loader came off).
+    // `onPhase(name)` (startup steps) and `onFirstFrame()` (the loader came off). Any page may
+    // pass `safeAreaInsets` (set_external_safe_area_insets), `fold` (set_external_fold),
+    // `displayRotation` (set_display_rotation) and `onWebGpuFallback({reason})`
+    // (webgpu_rejected_wgsl).
     constructor(wasm, dispatch, canvas, options) {
         super(wasm, dispatch);
         if (wasm === undefined) {
@@ -1192,6 +1362,14 @@ export class WasmWebBrowser extends WasmBridge {
         this.offline_resources_only = !!(options && options.offlineResourcesOnly);
         this.on_phase = (options && typeof options.onPhase === "function") ? options.onPhase : null;
         this.on_first_frame = (options && typeof options.onFirstFrame === "function") ? options.onFirstFrame : null;
+        this.on_webgpu_fallback = (options && typeof options.onWebGpuFallback === "function") ? options.onWebGpuFallback : null;
+        this.external_safe_area_insets = makepad_safe_area_insets(options && options.safeAreaInsets);
+        this.external_fold = makepad_fold_state(options && options.fold);
+        this.display_rotation = makepad_normalize_display_rotation(options && options.displayRotation);
+        // The canvas the picture turns on (update_window_info): its top-left on the page and
+        // its CSS size, which input is turned about.
+        this.display_frame = {left: 0, top: 0, width: 0, height: 0};
+        this.sent_window_info = "";
 
         this.dispatch = dispatch;
         this.canvas = canvas;
@@ -1530,6 +1708,7 @@ export class WasmWebBrowser extends WasmBridge {
                 this.emit_app_inactive();
             } else {
                 this.emit_app_active();
+                this.recover_after_hidden();
             }
             this.do_wasm_pump();
         });
@@ -1548,10 +1727,29 @@ export class WasmWebBrowser extends WasmBridge {
         window.addEventListener("pageshow", (event) => {
             if (event.persisted) {
                 this.emit_app_active();
+                this.recover_after_hidden();
                 this.do_wasm_pump();
             }
         });
 
+    }
+
+    // Back in front (a phone's app switcher, a locked screen, the back-forward cache): the
+    // screen may have turned or folded meanwhile, the OS may have taken the GPU without the
+    // page hearing of it yet, and may have suspended the audio (or a call interrupted it). A
+    // resume WebKit holds for a gesture stays pending until resume_audio_from_gesture asks.
+    recover_after_hidden() {
+        this.handlers?.on_screen_settle?.();
+        const gpu = this.gpu;
+        if (gpu && !gpu.context_lost && gpu.is_context_lost()) {
+            gpu.on_context_lost();
+        }
+        gpu?.on_page_visible?.();
+        const audio_context = this.audio_context;
+        if (audio_context && this.had_user_gesture
+            && (audio_context.state === "suspended" || audio_context.state === "interrupted")) {
+            audio_context.resume().catch(() => {});
+        }
     }
 
     // @section history
@@ -1666,6 +1864,7 @@ export class WasmWebBrowser extends WasmBridge {
     //   ledger_stats()                   live GPU bytes (makepad_gpu_ledger_stats), or null
     //   forget_lost_gpu_state()          a restored device starts without the lost one's queries
     //   compile_webgpu_shader(args)      FromWasmCompileWebGpuShader (WebGPU drivers)
+    //   on_page_visible()                optional: the page is in front again (recover_after_hidden)
     // A WebGPU driver registers `WasmWebBrowser.webgpu_driver_factory = (browser, choice) =>
     // driver | null` (async allowed); null, or a throw, falls back to WebGL2. A driver that took
     // the canvas's WebGPU context and then failed replaces the canvas (replace_canvas).
@@ -1719,12 +1918,26 @@ export class WasmWebBrowser extends WasmBridge {
     // The WebGPU driver's word that the browser rejected a WGSL module (`message`) before any
     // frame drew. A page on WebGPU by default (neither the URL nor the page asked for it) records
     // that for the tab session and reloads, drawing with WebGL2 from then on (makepad_gpu_choice
-    // `fell_back`): once a session at most, and never where the record cannot be kept. True when
-    // it reloads.
+    // `fell_back`): once a session at most, and never where the record cannot be kept. A page
+    // whose host passed `onWebGpuFallback` hands it `{reason, kept}` instead (kept: a reload
+    // would find the record): an opaque-origin frame keeps it only in its realm, so its host
+    // starts the app again on a fresh canvas, or reloads the frame with `?backend=webgl2`. True
+    // when it reloads or the host took it.
     webgpu_rejected_wgsl(message) {
         if (!this.gpu_choice || this.gpu_choice.reason !== "default" || this.gpu_reloading) return false;
-        if (!makepad_webgpu_record_fallback(makepad_session_storage(), message)) return false;
+        const kept = makepad_webgpu_record_fallback(makepad_session_storage(), message);
+        const host = this.on_webgpu_fallback;
+        if (!kept && !host) return false;
         this.gpu_reloading = true;
+        if (host) {
+            makepad_page_console.warn(`makepad: this browser rejected the page's WGSL (${message}): its host starts it again with WebGL2`);
+            try {
+                host({ reason: String(message), kept });
+            } catch (error) {
+                makepad_page_console.warn("makepad: onWebGpuFallback failed:", error);
+            }
+            return true;
+        }
         makepad_page_console.warn(`makepad: this browser rejected the page's WGSL (${message}): reloading to draw with WebGL2 for this tab`);
         this.reload_page();
         return true;
@@ -1773,11 +1986,15 @@ export class WasmWebBrowser extends WasmBridge {
     // `ToWasmInit`: the mode first, then each file as `ToWasmProvideDependency`, pumped
     // in batches of at most 512 KiB so the bridge never holds the whole bundle at once
     // (one file over that goes alone). The last batch travels with `ToWasmInit`.
+    // The page's map is let go, and a file that is a view into a larger buffer (one unpacked
+    // bundle of the wasm and all its files, tens of MB) is kept as its own copy, so the
+    // bundle is freed once the page drops it.
     provide_peer_resources() {
         if (this.offline_resources_only) {
             this.to_wasm.ToWasmPeerResourceMode({ offline_only: true });
         }
         const resources = this.peer_resources;
+        this.peer_resources = null;
         if (!resources) {
             return;
         }
@@ -1786,9 +2003,12 @@ export class WasmWebBrowser extends WasmBridge {
         const batch_limit = 512 * 1024;
         let batch_bytes = 0;
         for (const [path, value] of entries) {
-            const bytes = ArrayBuffer.isView(value)
+            let bytes = ArrayBuffer.isView(value)
                 ? new Uint8Array(value.buffer, value.byteOffset, value.byteLength)
                 : new Uint8Array(value);
+            if (bytes.byteLength !== bytes.buffer.byteLength) {
+                bytes = bytes.slice();
+            }
             this.preloaded_resources.set(String(path), bytes);
             if (batch_bytes > 0 && batch_bytes + bytes.byteLength > batch_limit) {
                 this.do_wasm_pump();
@@ -2444,6 +2664,7 @@ export class WasmWebBrowser extends WasmBridge {
             if (!should_handle(e) || !e.clipboardData) return;
             e.preventDefault();
             const text = e.clipboardData.getData("text/plain");
+            this.clipboard_read_awaits_paste = false;
             this.to_wasm.ToWasmPasteFlavours({text, html: e.clipboardData.getData("text/html"),
                 markdown: e.clipboardData.getData("text/markdown")});
             if (text) this.to_wasm.ToWasmTextInput({was_paste: true, replace_last: false, input: text});
@@ -2480,6 +2701,35 @@ export class WasmWebBrowser extends WasmBridge {
                 }
             } finally { this.programmatic_copy = null; }
         }
+    }
+
+    // A read the app asked for outside a paste event (`Cx::read_clipboard`, from a Paste
+    // button's tap): the page reads the clipboard now, in the turn of the user's gesture that
+    // asked, as a browser requires (it may ask the user first), and answers as a paste event's
+    // flavours do (ToWasmPasteFlavours), empty where it may not read (an opaque-origin frame
+    // without `allow="clipboard-read"`). Asked in a paste shortcut's key, the paste event that
+    // follows answers instead.
+    FromWasmReadClipboard() {
+        const answer = (text) => {
+            this.clipboard_read_awaits_paste = false;
+            this.to_wasm.ToWasmPasteFlavours({text, html: "", markdown: ""});
+            this.do_wasm_pump();
+        };
+        const key = window.event;
+        if (key && key.type === "keydown" && (key.ctrlKey || key.metaKey)
+            && (key.code === "KeyV" || String(key.key).toLowerCase() === "v")) {
+            this.clipboard_read_awaits_paste = true;
+            setTimeout(() => {
+                if (this.clipboard_read_awaits_paste) answer("");
+            }, 0);
+            return;
+        }
+        let reading;
+        try {
+            reading = navigator.clipboard?.readText?.();
+        } catch (_error) {
+        }
+        Promise.resolve(reading).then(text => answer(typeof text === "string" ? text : ""), () => answer(""));
     }
 
     async FromWasmCopyToClipboard(args) {
@@ -2893,15 +3143,16 @@ export class WasmWebBrowser extends WasmBridge {
     update_ime_input_pos(pos) {
         if (!this.ime_input) return;
         const r = pos && this.canvas.getBoundingClientRect();
-        this.ime_input.style.left = (pos ? r.left + pos.x : -100) + "px";
-        this.ime_input.style.top = (pos ? r.top + pos.y : -100) + "px";
+        const at = pos && this.logical_to_physical_point(pos.x, pos.y);
+        this.ime_input.style.left = (pos ? r.left + at.x : -100) + "px";
+        this.ime_input.style.top = (pos ? r.top + at.y : -100) + "px";
     }
 
     FromWasmShowTextIME(args) {
         if (this.use_renderstack_keyboard) return;
         if (this.a11y?.enabled) {
             if (!this.a11y.isSemanticEditableFocus()) this.update_ime_input_pos(args);
-        } else this.update_text_area_pos(args);
+        } else this.update_text_area_pos(this.logical_to_page_point(args.x, args.y));
     }
 
     FromWasmA11yUpdate(args) {
@@ -4609,8 +4860,7 @@ export class WasmWebBrowser extends WasmBridge {
         this.detect = {
             user_agent: nav.userAgent,
             // iPadOS reports itself as a Mac: its touch points tell it apart.
-            is_mobile_safari: /iPhone|iPad|iPod/i.test(nav.platform || "")
-                || (nav.platform === "MacIntel" && (nav.maxTouchPoints || 0) > 1),
+            is_mobile_safari: /iPhone|iPad|iPod/i.test(nav.platform || "") || makepad_is_touch_mac(nav),
             is_touch_device: ('ontouchstart' in window || navigator.maxTouchPoints),
             is_firefox: navigator.userAgent.toLowerCase().indexOf('firefox') > -1,
             use_touch_scroll_overlay: window.ontouchstart === null,
@@ -4631,10 +4881,11 @@ export class WasmWebBrowser extends WasmBridge {
             return makepad_positive_number(attribute, fallback);
         };
         // Optional page-author choices; without them the drawable follows
-        // the device (see MAKEPAD_WEBGL_PIXEL_BUDGET).
+        // the device (see MAKEPAD_WEBGL_PIXEL_BUDGET), a phone's at most at
+        // MAKEPAD_PHONE_MAX_DPR.
         this.render_quality = {
             pixel_budget: read_number("renderpixelbudget", MAKEPAD_WEBGL_PIXEL_BUDGET),
-            dpr_ceiling: read_number("maxdpr", Infinity),
+            dpr_ceiling: read_number("maxdpr", WasmBridge.is_phone() ? MAKEPAD_PHONE_MAX_DPR : Infinity),
         };
         return this.render_quality;
     }
@@ -4688,23 +4939,133 @@ export class WasmWebBrowser extends WasmBridge {
         if (this.gpu) this.gpu.on_canvas_resized(size.width, size.height);
 
         this.dpi_factor = size.scale;
+        // The drawable stays the canvas's own size whatever the display rotation: the app gets
+        // the turned picture's size and draws it turned (set_display_rotation).
+        const rotation = makepad_normalize_display_rotation(this.display_rotation);
+        const swap = rotation === 90 || rotation === 270;
+        this.display_frame = {left: left + (window.scrollX || 0), top: top + (window.scrollY || 0),
+            width: size.logical_width, height: size.logical_height};
+        this.window_info.display_rotation = rotation;
         this.window_info.dpi_factor = size.scale;
-        this.window_info.inner_width = size.logical_width;
-        this.window_info.inner_height = size.logical_height;
+        this.window_info.inner_width = swap ? size.logical_height : size.logical_width;
+        this.window_info.inner_height = swap ? size.logical_width : size.logical_height;
         this.window_info.is_fullscreen = is_fullscreen();
         this.window_info.can_fullscreen = can_fullscreen();
-        // The page's safe area (a notch, a home indicator) where it overlaps the canvas.
+        // The page's safe area (a notch, a home indicator) where it overlaps the canvas. A canvas
+        // that reaches past the layout viewport (sized to `100lvh` while iOS shrinks `innerHeight`)
+        // still ends at the screen's edge: there it takes the edge's whole inset, never more.
         const insets = this.measure_safe_area_insets();
         const view_w = window.innerWidth || 0, view_h = window.innerHeight || 0;
-        this.window_info.safe_top = Math.max(0, insets.top - top);
-        this.window_info.safe_left = Math.max(0, insets.left - left);
-        this.window_info.safe_bottom = view_h > 0 ? Math.max(0, insets.bottom - (view_h - (top + h))) : insets.bottom;
-        this.window_info.safe_right = view_w > 0 ? Math.max(0, insets.right - (view_w - (left + w))) : insets.right;
+        const safe = makepad_rotate_safe_area_insets({
+            top: Math.max(0, insets.top - top),
+            left: Math.max(0, insets.left - left),
+            bottom: view_h > 0 ? Math.max(0, insets.bottom - Math.max(0, view_h - (top + h))) : insets.bottom,
+            right: view_w > 0 ? Math.max(0, insets.right - Math.max(0, view_w - (left + w))) : insets.right,
+        }, rotation);
+        this.window_info.safe_top = safe.top;
+        this.window_info.safe_left = safe.left;
+        this.window_info.safe_bottom = safe.bottom;
+        this.window_info.safe_right = safe.right;
+        // Measured on the canvas, then turned with the picture, top-left first again.
+        const fold = makepad_measure_fold(window, navigator, {left, top, width: w, height: h},
+            (column, row) => this.measure_env_viewport_segment(column, row), this.external_fold);
+        this.window_info.posture_folded = fold.posture_folded;
+        this.window_info.posture_api_available = fold.posture_api_available;
+        this.window_info.viewport_segments = rotation === 0 ? fold.viewport_segments : fold.viewport_segments
+            .map(segment => makepad_turn_rect(segment, (x, y) => this.physical_to_logical_point(x, y)))
+            .sort((a, b) => a.y - b.y || a.x - b.x);
+    }
+
+    // Turns the app's picture `deg` clockwise on its canvas, a quarter turn at a time (-90 is
+    // 270; makepad_normalize_display_rotation), for a host that holds its display sideways:
+    // the canvas keeps its size and its place on the page, so the browser composites nothing
+    // new and reallocates nothing. The app gets the turned picture's size, safe area and fold,
+    // draws it turned and hears every pointer turned back. A change reaches the app at once;
+    // before it starts, ToWasmInit carries it.
+    set_display_rotation(deg) {
+        const next = makepad_normalize_display_rotation(deg);
+        if (next === this.display_rotation) return;
+        // Input already turned the old way goes first.
+        if (this.to_wasm !== undefined && !makepad_crash_reporter.is_wasm_dead()) this.flush_coalesced_input();
+        this.display_rotation = next;
+        if (typeof this.handlers?.on_screen_resize === "function") {
+            this.handlers.on_screen_resize();
+        }
+        this.a11y?.syncGeometry();
+    }
+
+    // A point on the canvas (CSS px from its top-left) as the app sees it, for a host that
+    // hands the app a position of its own (a drop it caught); logical_to_physical_point is
+    // the way back.
+    physical_to_logical_point(x, y) {
+        if (!this.display_rotation) return {x, y};
+        const frame = this.display_frame;
+        return makepad_physical_to_logical_point(x, y, frame.width, frame.height, this.display_rotation);
+    }
+
+    logical_to_physical_point(x, y) {
+        if (!this.display_rotation) return {x, y};
+        const frame = this.display_frame;
+        return makepad_logical_to_physical_point(x, y, frame.width, frame.height, this.display_rotation);
+    }
+
+    // A rect of the app's picture `{x, y, width, height}` as the canvas's (an overlay a host
+    // lays over something the app drew).
+    logical_to_physical_rect(rect) {
+        return makepad_turn_rect(rect, (x, y) => this.logical_to_physical_point(x, y));
+    }
+
+    // A point on the page (pointer events' `pageX`/`pageY`) as the app's: as it is upright;
+    // otherwise turned about the canvas, which keeps its place on the page.
+    page_to_logical_point(x, y) {
+        if (!this.display_rotation) return {x, y};
+        const frame = this.display_frame;
+        const point = this.physical_to_logical_point(x - frame.left, y - frame.top);
+        return {x: point.x + frame.left, y: point.y + frame.top};
+    }
+
+    logical_to_page_point(x, y) {
+        if (!this.display_rotation) return {x, y};
+        const frame = this.display_frame;
+        const point = this.logical_to_physical_point(x - frame.left, y - frame.top);
+        return {x: point.x + frame.left, y: point.y + frame.top};
+    }
+
+    // One viewport segment from CSS `env(viewport-segment-* column row)`, read off a hidden
+    // probe of its own, in CSS px over the layout viewport; null where there is no DOM to probe.
+    measure_env_viewport_segment(column, row) {
+        if (typeof document.createElement !== "function" || typeof window.getComputedStyle !== "function"
+            || !document.body) return null;
+        const probes = this.viewport_segment_probes ??= new Map();
+        const key = column + " " + row;
+        let probe = probes.get(key);
+        if (!probe) {
+            probe = document.createElement("div");
+            probe.setAttribute("aria-hidden", "true");
+            const env = name => `env(viewport-segment-${name} ${column} ${row}, 0px)`;
+            probe.style.cssText = "position:fixed;visibility:hidden;pointer-events:none;"
+                + `left:${env("left")};top:${env("top")};width:${env("width")};height:${env("height")}`;
+            document.body.appendChild(probe);
+            probes.set(key, probe);
+        }
+        const style = window.getComputedStyle(probe);
+        return {x: parseFloat(style?.left), y: parseFloat(style?.top),
+            width: parseFloat(style?.width), height: parseFloat(style?.height)};
     }
 
     // CSS `env(safe-area-inset-*)` in CSS pixels, read from one hidden probe whose padding is
-    // those insets. All zero where the page has no safe area or no DOM to probe.
+    // those insets, each side at least what the host measured for this frame
+    // (set_external_safe_area_insets). All zero where the page has no safe area or no DOM to
+    // probe, and no host said otherwise.
     measure_safe_area_insets() {
+        const external = this.external_safe_area_insets;
+        const own = this.measure_own_safe_area_insets();
+        if (!external) return own;
+        return {top: Math.max(own.top, external.top), right: Math.max(own.right, external.right),
+            bottom: Math.max(own.bottom, external.bottom), left: Math.max(own.left, external.left)};
+    }
+
+    measure_own_safe_area_insets() {
         const none = {top: 0, right: 0, bottom: 0, left: 0};
         if (typeof document.createElement !== "function" || typeof window.getComputedStyle !== "function"
             || !document.body) return none;
@@ -4722,6 +5083,38 @@ export class WasmWebBrowser extends WasmBridge {
             bottom: px(style?.paddingBottom), left: px(style?.paddingLeft)};
     }
 
+    // The safe area a host page measured for this frame, which cannot read its own: inside an
+    // opaque-origin (sandboxed) iframe `env(safe-area-inset-*)` is 0. `{top, right, bottom,
+    // left}` in CSS px over this frame's viewport (the host's insets less where the frame sits
+    // in it), each side finite and non-negative; null hands the frame back its own. A change
+    // reaches the app at once.
+    set_external_safe_area_insets(insets) {
+        const next = makepad_safe_area_insets(insets);
+        const prev = this.external_safe_area_insets;
+        const same = prev === next || (prev && next && prev.top === next.top && prev.right === next.right
+            && prev.bottom === next.bottom && prev.left === next.left);
+        if (same) return;
+        this.external_safe_area_insets = next;
+        // Before the app started, ToWasmInit carries them.
+        if (typeof this.handlers?.on_screen_resize === "function") {
+            this.handlers.on_screen_resize();
+        }
+    }
+
+    // The fold a host page measured for this frame (makepad_fold_state), in CSS px over this
+    // frame's viewport: what an opaque-origin frame or a browser without the Device Posture API
+    // cannot see, or a split the person chose. It takes the place of the frame's own measure
+    // (makepad_measure_fold); null hands that back. A change reaches the app at once.
+    set_external_fold(fold) {
+        const next = makepad_fold_state(fold);
+        if (JSON.stringify(next) === JSON.stringify(this.external_fold ?? null)) return;
+        this.external_fold = next;
+        // Before the app started, ToWasmInit carries it.
+        if (typeof this.handlers?.on_screen_resize === "function") {
+            this.handlers.on_screen_resize();
+        }
+    }
+
     // @section xr
     query_xr_capabilities() {
         return Promise.all([]);
@@ -4729,12 +5122,31 @@ export class WasmWebBrowser extends WasmBridge {
     // @end xr
 
     bind_screen_resize() {
+        this.sent_window_info = JSON.stringify(this.window_info);
+        // Many sources ask (below); the app hears of a change only.
         this.handlers.on_screen_resize = () => {
             this.update_window_info();
+            const info = JSON.stringify(this.window_info);
+            if (info === this.sent_window_info) return;
+            this.sent_window_info = info;
             if (this.to_wasm !== undefined) {
                 this.to_wasm.ToWasmResizeWindow({ window_info: this.window_info });
                 this.FromWasmRequestAnimationFrame();
             }
+        }
+        // A turn or a fold can land after its events: iOS reports the old bounds and safe area
+        // in `orientationchange` and a moment after, so the next two frames measure again.
+        let settle_frames = 0;
+        const settle = () => {
+            settle_frames -= 1;
+            this.handlers.on_screen_resize();
+            if (settle_frames > 0) window.requestAnimationFrame(settle);
+        };
+        this.handlers.on_screen_settle = () => {
+            const idle = settle_frames === 0;
+            settle_frames = 2;
+            this.handlers.on_screen_resize();
+            if (idle) window.requestAnimationFrame(settle);
         }
 
         // TODO! BIND THESE SOMEWHERE USEFUL
@@ -4749,7 +5161,31 @@ export class WasmWebBrowser extends WasmBridge {
         }
 
         window.addEventListener('resize', _ => this.handlers.on_screen_resize())
-        window.addEventListener('orientationchange', _ => this.handlers.on_screen_resize())
+        window.addEventListener('orientationchange', _ => this.handlers.on_screen_settle())
+        // A foldable can bend without resizing the window; its posture and segment queries say so.
+        const posture = navigator.devicePosture;
+        if (posture && typeof posture.addEventListener === "function") {
+            posture.addEventListener('change', _ => this.handlers.on_screen_settle());
+        }
+        this.fold_media = typeof window.matchMedia === "function"
+            ? MAKEPAD_FOLD_MEDIA_QUERIES.map(query => window.matchMedia(query)) : [];
+        for (const list of this.fold_media) {
+            if (typeof list?.addEventListener === "function") {
+                list.addEventListener('change', _ => this.handlers.on_screen_settle());
+            }
+        }
+        // The canvas's own box (a host's layout, a folding phone's frame) and the visual
+        // viewport (pinch zoom, a browser's bars) change without a window resize. The
+        // canvas's CSS box is the page's: its backing size never feeds back into it.
+        if (typeof ResizeObserver === "function") {
+            this.canvas_resize_observer = new ResizeObserver(_ => this.handlers.on_screen_resize());
+            this.canvas_resize_observer.observe(this.canvas);
+        }
+        const visual_viewport = window.visualViewport;
+        if (visual_viewport && typeof visual_viewport.addEventListener === "function") {
+            visual_viewport.addEventListener('resize', _ => this.handlers.on_screen_settle());
+            visual_viewport.addEventListener('scroll', _ => this.handlers.on_screen_resize());
+        }
         // Fullscreen is part of the window geometry (`is_fullscreen`), and
         // the browser leaves it on its own Esc without telling the page a
         // key was pressed — this is how the app learns. A resize does not
@@ -4867,12 +5303,15 @@ export class WasmWebBrowser extends WasmBridge {
             return mf
         }*/
 
+        // Pointers are kept as the page reports them and turned into the app's picture as
+        // they go to it (page_to_logical_point).
         const mouse_to_wasm_wmouse = e => {
             // While the pointer is locked the app sees it pinned at the lock point.
             const pin = this.pointer_lock_point;
+            const at = this.page_to_logical_point(pin ? pin.x : e.pageX, pin ? pin.y : e.pageY);
             return {
-                x: pin ? pin.x : e.pageX,
-                y: pin ? pin.y : e.pageY,
+                x: at.x,
+                y: at.y,
                 button: e.button,
                 time: e.timeStamp / 1000.0,
                 modifiers: pack_key_modifier(e)
@@ -4916,9 +5355,11 @@ export class WasmWebBrowser extends WasmBridge {
             else if (typeof performance !== "undefined" && typeof performance.now === "function") {
                 time = performance.now() / 1000;
             }
+            const at = this.page_to_logical_point(last?.x ?? (Number.isFinite(e?.pageX) ? e.pageX : 0),
+                last?.y ?? (Number.isFinite(e?.pageY) ? e.pageY : 0));
             return {
-                x: last?.x ?? (Number.isFinite(e?.pageX) ? e.pageX : 0),
-                y: last?.y ?? (Number.isFinite(e?.pageY) ? e.pageY : 0),
+                x: at.x,
+                y: at.y,
                 time, button, modifiers: use_event_modifiers && e ? pack_key_modifier(e) : 0,
             };
         };
@@ -4972,7 +5413,7 @@ export class WasmWebBrowser extends WasmBridge {
 
         const focus_mouse = e => {
             const r = canvas.getBoundingClientRect();
-            this.focus_keyboard_input(true, {x: e.clientX - r.left, y: e.clientY - r.top});
+            this.focus_keyboard_input(true, this.physical_to_logical_point(e.clientX - r.left, e.clientY - r.top));
         };
         this.handlers.on_mouse_down = e => {
             const button = normalize_mouse_button(e);
@@ -5042,8 +5483,10 @@ export class WasmWebBrowser extends WasmBridge {
             this._pending_mouse_move = mouse_to_wasm_wmouse(e);
             // Coalesced moves add up; the browser reports movement only while locked.
             if (this.pointer_lock_point) {
-                this._pending_mouse_dx += Number.isFinite(e.movementX) ? e.movementX : 0;
-                this._pending_mouse_dy += Number.isFinite(e.movementY) ? e.movementY : 0;
+                const moved = makepad_physical_to_logical_delta(Number.isFinite(e.movementX) ? e.movementX : 0,
+                    Number.isFinite(e.movementY) ? e.movementY : 0, this.display_rotation);
+                this._pending_mouse_dx += moved.x;
+                this._pending_mouse_dy += moved.y;
             }
             this._mouse_move_last = true;
             this.request_animation_frame();
@@ -5131,21 +5574,25 @@ export class WasmWebBrowser extends WasmBridge {
 
         canvas.addEventListener('contextmenu', e => this.handlers.on_contextmenu(e))
 
-        function touch_to_wasm_wtouch(t, state, time, i) {
+        const touch_to_wasm_wtouch = (t, state, time, i) => {
+            const at = this.page_to_logical_point(t.pageX, t.pageY);
+            // A quarter turn lays the contact ellipse's x radius along the picture's y; its
+            // angle stays.
+            const swap = this.display_rotation === 90 || this.display_rotation === 270;
             return {
                 time,
                 state,
-                x: t.pageX,
-                y: t.pageY,
-                radius_x: t.radiusX,
-                radius_y: t.radiusY,
+                x: at.x,
+                y: at.y,
+                radius_x: swap ? t.radiusY : t.radiusX,
+                radius_y: swap ? t.radiusX : t.radiusY,
                 rotation_angle: t.rotationAngle,
                 force: t.force,
                 uid: t.identifier === undefined ? i : t.identifier,
             }
-        }
+        };
 
-        function touches_to_wasm_wtouches(e, state) {
+        const touches_to_wasm_wtouches = (e, state) => {
             let f = [];
 
             for (let i = 0; i < e.changedTouches.length; i++) {
@@ -5170,23 +5617,24 @@ export class WasmWebBrowser extends WasmBridge {
             }
             console.log(dump);*/
             return f
-        }
+        };
 
         const TOUCH_DRAG_SLOP = 5; // matches Makepad TAP_COUNT_DISTANCE
         const touch_coords = t => ({
             x: t.clientX ?? t.pageX ?? 0,
             y: t.clientY ?? t.pageY ?? 0,
         });
+        // Where a finger is on the canvas, as the app's picture (a semantic field's bounds).
         const touch_canvas_point = t => {
             if (!t) return null;
             const r = canvas.getBoundingClientRect();
             if (t.clientX !== undefined && t.clientY !== undefined) {
-                return { x: t.clientX - r.left, y: t.clientY - r.top };
+                return this.physical_to_logical_point(t.clientX - r.left, t.clientY - r.top);
             }
-            return {
-                x: (t.pageX ?? 0) - (r.left + (window.scrollX || 0)),
-                y: (t.pageY ?? 0) - (r.top + (window.scrollY || 0)),
-            };
+            return this.physical_to_logical_point(
+                (t.pageX ?? 0) - (r.left + (window.scrollX || 0)),
+                (t.pageY ?? 0) - (r.top + (window.scrollY || 0)),
+            );
         };
 
         this.handlers.on_touchstart = e => {
@@ -5342,11 +5790,13 @@ export class WasmWebBrowser extends WasmBridge {
                 wheel = { modifiers, is_touch, scroll_x: 0, scroll_y: 0 };
                 this._pending_wheel = wheel;
             }
-            wheel.x = e.pageX;
-            wheel.y = e.pageY;
+            const at = this.page_to_logical_point(e.pageX, e.pageY);
+            const scroll = makepad_physical_to_logical_delta(e.deltaX * fac, e.deltaY * fac, this.display_rotation);
+            wheel.x = at.x;
+            wheel.y = at.y;
             wheel.time = e.timeStamp / 1000.0;
-            wheel.scroll_x += e.deltaX * fac;
-            wheel.scroll_y += e.deltaY * fac;
+            wheel.scroll_x += scroll.x;
+            wheel.scroll_y += scroll.y;
             this._mouse_move_last = false;
             this.request_animation_frame();
         };
@@ -5372,10 +5822,7 @@ export class WasmWebBrowser extends WasmBridge {
         };
         const position = event => {
             const rect = canvas.getBoundingClientRect();
-            return {
-                x: event.clientX - rect.left,
-                y: event.clientY - rect.top,
-            };
+            return this.physical_to_logical_point(event.clientX - rect.left, event.clientY - rect.top);
         };
         const emit_drag = (event, count, left) => {
             const pos = position(event);
@@ -5528,6 +5975,7 @@ export class WasmWebBrowser extends WasmBridge {
             // the reads this paste asks for get what its clipboard holds
             const data = e.clipboardData;
             if (data) {
+                this.clipboard_read_awaits_paste = false;
                 this.to_wasm.ToWasmPasteFlavours({
                     text: data.getData('text/plain'),
                     html: data.getData('text/html'),

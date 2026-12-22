@@ -13,11 +13,13 @@ pub mod kind {
     pub const SDF: u32 = 1;
     /// The outline's curves for the slug coverage shader.
     pub const SLUG: u32 = 2;
+    /// Native analytical coverage for small text, otherwise a plain distance field.
+    pub const COVERAGE: u32 = 3;
 }
 
 /// `AtlasInfo::kind` / `AtlasEvicted::kind`: which atlas.
 pub mod atlas {
-    /// The glyph image atlas: BGRA8, four distance-field planes (or colour / MSDF in all four).
+    /// The glyph image atlas: BGRA8, four grayscale planes (or colour / MSDF in all four).
     pub const RASTER: u32 = 0;
     /// The slug curve texture: RGBA32F, two texels per curve.
     pub const SLUG: u32 = 1;
@@ -34,6 +36,10 @@ pub mod glyph {
     /// The glyphs on screen fill the atlas, so this one has no room for now: it's drawn as nothing,
     /// and asked for again once there may be room (after an eviction, a release or a new atlas size).
     pub const NO_ROOM: u32 = 5;
+    /// Direct grayscale coverage in one raster plane. The rectangle names
+    /// phase zero, followed on its right by the other equal-sized cells.
+    /// `size_h` is the cell count (zero for a single-cell host).
+    pub const COVERAGE: u32 = 6;
 }
 
 /// `FontOpened::status`.

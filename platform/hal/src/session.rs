@@ -24,6 +24,29 @@ use std::collections::BTreeMap;
 /// Session 0: the host.
 pub const HOST: u32 = 0;
 
+/// A windowless parent. Child windows render to private textures and never
+/// acquire the desktop's display or device input.
+#[cfg(not(relax))]
+pub struct HiddenSession<'a> {
+    hal: &'a crate::Hal,
+    id: u32,
+}
+
+#[cfg(not(relax))]
+impl<'a> HiddenSession<'a> {
+    pub fn new(hal: &'a crate::Hal) -> Self {
+        let id = hal.with_world(|world| world.open_session(0, HOST, false, 1.0));
+        Self { hal, id }
+    }
+
+    pub fn id(&self) -> u32 { self.id }
+}
+
+#[cfg(not(relax))]
+impl Drop for HiddenSession<'_> {
+    fn drop(&mut self) { self.hal.close(self.id); }
+}
+
 /// Who asked for a lent window's next display beat (`WindowObj::beat_asked`).
 pub const BEAT_HOST: u8 = 1;
 pub const BEAT_BORROWER: u8 = 2;
@@ -472,6 +495,9 @@ pub struct WindowObj {
     pub hosted_dpi: f32,
     /// Last window-system scale; session defaults cannot describe windows on different displays.
     pub dpi: Option<f32>,
+    /// The newest completed window frame. A dropped or offscreen pass
+    /// advances the session serial without replacing the displayed image.
+    pub presented_frame: u64,
     /// The refresh its window system last said (`Display`), 0 while none did: embedded windows
     /// of child sessions shown in it are paced at it (`World::embedded_frame_ns`).
     pub refresh_hz: f32,
@@ -1279,8 +1305,13 @@ impl World {
         // a window frame (not a pick pass) of a window lent to the parent is also the parent's
         // news: the render target it completed is the one the parent samples from now on
         let lent = if kind & !(crate::types::target::CAPTURE | crate::types::target::SNAPSHOT) == crate::types::target::WINDOW {
-            s.windows.get_mut(sid, target).ok().and_then(|w| w.val.embedded.as_mut())
-                .map(|em| (s.parent, em.alias, em.complete(frame)))
+            s.windows.get_mut(sid, target).ok().and_then(|w| {
+                let lent = w.val.embedded.as_mut().map(|em| (s.parent, em.alias, em.complete(frame)));
+                if !matches!(lent, Some((_, _, None))) {
+                    w.val.presented_frame = w.val.presented_frame.max(frame);
+                }
+                lent
+            })
         } else {
             None
         };

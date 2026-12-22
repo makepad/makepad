@@ -1,6 +1,8 @@
 //! Explicit asynchronous clipboard reads. `Cx::read_clipboard` returns a request id;
 //! `Event::Clipboard` delivers all available representations to the requesting widget.
-//! Ordinary text-field paste still arrives as `TextInput { was_paste: true }`.
+//! Ordinary text-field paste still arrives as `TextInput { was_paste: true }`. On the web a
+//! read asked during a paste event gets that event's clipboard; one asked outside (a Paste
+//! button's tap) has the page read it, which a browser allows only in the user's gesture.
 //! A copy writes its text with richer flavours beside it (`ClipboardWrite`).
 
 use crate::{cx::Cx, script::HostGrants};
@@ -93,10 +95,22 @@ pub(crate) struct ClipboardRequests {
     pub(crate) hosted_flavours: Option<HostedClipboard>,
     #[cfg(target_arch = "wasm32")]
     pending: Vec<u64>,
-    /// On the web: what the last paste event's clipboard held, for the reads that paste asked for
-    /// (a page reads the clipboard only in a paste event).
+    /// On the web: what the last paste event's clipboard held, for the reads that paste asked for,
+    /// or what the page read for reads asked outside one (`web_reading` until it answers).
     #[cfg(target_arch = "wasm32")]
     pub(crate) web_paste: Option<ClipboardContent>,
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) web_reading: bool,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl ClipboardRequests {
+    /// A paste event's clipboard answers the reads asked in its own turn, never a later one's.
+    pub(crate) fn forget_stale_web_paste(&mut self) {
+        if self.pending.is_empty() && !self.web_reading {
+            self.web_paste = None;
+        }
+    }
 }
 
 impl Cx {
@@ -156,6 +170,7 @@ impl Cx {
         #[cfg(target_arch = "wasm32")]
         {
             self.clipboard.pending.push(request);
+            self.platform_ops.push_back(crate::cx_api::CxOsOp::ReadClipboard(request));
             self.new_next_frame();
         }
         request
@@ -184,6 +199,9 @@ impl Cx {
 
     #[cfg(target_arch = "wasm32")]
     pub(crate) fn dispatch_clipboard_reads(&mut self) {
+        if self.clipboard.web_reading {
+            return;
+        }
         let pending = std::mem::take(&mut self.clipboard.pending);
         if pending.is_empty() {
             return;

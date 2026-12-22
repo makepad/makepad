@@ -125,6 +125,11 @@ pub struct FromWasmCopyToClipboard {
     pub html: String,
 }
 
+/// A clipboard read asked outside a paste event (`Cx::read_clipboard`): the page reads the
+/// clipboard and answers with `ToWasmPasteFlavours`, empty where it may not.
+#[derive(FromWasm)]
+pub struct FromWasmReadClipboard {}
+
 /// Measure each frame's GPU time where the browser offers a timer query
 /// (EXT_disjoint_timer_query_webgl2), for window timing and profiling.
 #[derive(FromWasm)]
@@ -736,6 +741,15 @@ pub struct FromWasmAllocTextureImage2D_Ru8 {
 
 #[allow(non_camel_case_types)]
 #[derive(FromWasm)]
+pub struct FromWasmAllocTextureImage2D_Rf32 {
+    pub texture_id: usize,
+    pub width: usize,
+    pub height: usize,
+    pub data: WasmPtrF32,
+}
+
+#[allow(non_camel_case_types)]
+#[derive(FromWasm)]
 pub struct FromWasmAllocTextureImage2D_RGBAf32 {
     pub texture_id: usize,
     pub width: usize,
@@ -793,7 +807,7 @@ pub fn web_compressed_format_code(format: crate::texture::CompressedTextureForma
 }
 
 /// A block-compressed mip chain (`mip_levels` levels, level 0 first, each level's blocks in
-/// raster order) uploaded as is; only sent to a driver that reports the format (WebGPU).
+/// raster order) uploaded as is; only for a driver that reports the format.
 #[derive(FromWasm)]
 pub struct FromWasmAllocTextureCompressed2D {
     pub texture_id: usize,
@@ -1194,10 +1208,25 @@ mod tests {
         // 16x8 BC7: 8, 2, 1, 1 blocks of 16 bytes.
         assert_eq!(web_mip_levels(16, 8, Some(3), 12 * 16, CompressedTextureFormat::level_bytes), 4);
         assert_eq!(web_mip_levels(16, 8, Some(3), 11 * 16, CompressedTextureFormat::level_bytes), 3);
+        // 12x20, 6x10, 3x5, 1x2, 1x1: 15, 6, 2, 1, 1 blocks.
+        assert_eq!(web_mip_levels(12, 20, Some(4), 25 * 16, CompressedTextureFormat::level_bytes), 5);
+        assert_eq!(web_mip_levels(12, 20, Some(4), 24 * 16, CompressedTextureFormat::level_bytes), 4);
         assert_eq!(
             [CompressedTextureFormat::Bc7, CompressedTextureFormat::Bc5, CompressedTextureFormat::Astc4x4].map(web_compressed_format_code),
             [0, 1, 2]
         );
+    }
+
+    #[test]
+    fn single_channel_float_images_reach_the_page_as_their_own_command() {
+        let js = FromWasmAllocTextureImage2D_Rf32::to_js_code();
+        assert!(js.contains("app.FromWasmAllocTextureImage2D_Rf32(args.FromWasmAllocTextureImage2D_Rf32);"), "{js}");
+        // texture_id, width, height, then the slice's address and its length in floats
+        let words = [4 | 3 << 32, 2 | 5000 << 32, 6];
+        let mut inp = ToWasmMsgRef::from_words(&words, 0);
+        let msg = FromWasmAllocTextureImage2D_Rf32::read_from_wasm(&mut inp);
+        assert_eq!((msg.texture_id, msg.width, msg.height, msg.data.ptr, msg.data.len), (4, 3, 2, 5000, 6));
+        assert_eq!(inp.u32_offset, 5);
     }
 
     #[test]

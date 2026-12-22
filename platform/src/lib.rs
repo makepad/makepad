@@ -48,6 +48,7 @@ pub mod midi;
 pub mod midi_inject;
 pub mod script;
 pub mod thread;
+pub mod boot_progress;
 pub mod ui_progress;
 pub mod storage;
 pub mod video;
@@ -224,7 +225,7 @@ pub use crate::app_main::{
 };
 // Working-tree startup instrumentation (`MAKEPAD_TRACE=startup`).
 pub use crate::cx::{
-    first_present_seen, launched_hidden_until_first_present, relax_app_main, startup_trace_first_present,
+    first_present_seen, launched_hidden_until_first_present, relax_app_main, runtime_early_prelink_ready, startup_trace_first_present,
     startup_acc, startup_since_exec_ms, startup_trace, startup_trace_enabled, startup_trace_flush,
 };
 pub use crate::cx_api::can_play_type;

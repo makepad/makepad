@@ -148,11 +148,23 @@ export class MakepadA11y {
         for (const el of this.live.slice(1)) el.replaceChildren();
     }
 
+    // The mirror is laid out as the app's picture and turned onto the canvas with it
+    // (WasmWebBrowser.set_display_rotation), so each node's box is where it is drawn.
     syncGeometry() {
         if (!this.enabled) return;
         const r = this.app.canvas.getBoundingClientRect();
+        const rotation = this.app.display_rotation || 0;
+        const swap = rotation === 90 || rotation === 270;
         setA11yBounds(this.layer.style, this._canvasRect, r.left + window.scrollX,
-            r.top + window.scrollY, r.width, r.height);
+            r.top + window.scrollY, swap ? r.height : r.width, swap ? r.width : r.height);
+        const transform = rotation === 90 ? `translate(${r.width}px, 0px) rotate(90deg)`
+            : rotation === 180 ? `translate(${r.width}px, ${r.height}px) rotate(180deg)`
+            : rotation === 270 ? `translate(0px, ${r.height}px) rotate(270deg)` : "";
+        if (this._canvasRect.transform !== transform) {
+            this.layer.style.transformOrigin = transform ? "0 0" : "";
+            this.layer.style.transform = transform;
+            this._canvasRect.transform = transform;
+        }
     }
 
     has(node, state) {
@@ -168,6 +180,17 @@ export class MakepadA11y {
         return Boolean(node && this.isText(node) && !this.has(node, "disabled") && !this.has(node, "read_only") && this.supportsEdit(node));
     }
     isSemanticEditableFocus() { return this.isSemanticEditable(this.nodes.get(this.focus)); }
+    // The element that takes text as the app's `text_area`: a field's mirror, never with the
+    // in-app keyboard (the canvas takes the keys, and a DOM field would open the browser's).
+    textAreaFor(node, el) {
+        return !this.app.use_renderstack_keyboard && this.isSemanticEditable(node) ? el : null;
+    }
+    // Whether Tab stops on a node's mirror. With the in-app keyboard a text field's mirror
+    // never takes the focus: the canvas keeps it.
+    isTabStop(node) {
+        return this.has(node, "focusable") && !this.has(node, "disabled") && !this.has(node, "hidden")
+            && !(this.app.use_renderstack_keyboard && this.isText(node));
+    }
     usesNativeTextSelection(node) {
         return Boolean(node && this.isText(node) && (this.supportsEdit(node) || this.supports(node, "set_text_selection")));
     }
@@ -260,6 +283,13 @@ export class MakepadA11y {
         el.style.cssText = "position:absolute;box-sizing:border-box;margin:0;padding:0;border:0;pointer-events:none";
         if (el.tagName === "BUTTON") el.type = "button";
         if (this.isText(node)) {
+            // Sealed before it is ever in the page: with the in-app keyboard no focus on it,
+            // a screen reader's included, opens the browser's keyboard.
+            if (this.app.use_renderstack_keyboard) {
+                el.readOnly = true;
+                el.tabIndex = -1;
+                this.attr(el, "inputmode", "none");
+            }
             el.autocomplete = "off";
             el.spellcheck = false;
             el.style.resize = "none";
@@ -281,7 +311,7 @@ export class MakepadA11y {
         }
         el.addEventListener("focus", () => {
             if (!this.syncing) this.suppressTextFocus = false;
-            this.app.text_area = this.isSemanticEditable(this.nodes.get(node.id)) ? el : null;
+            this.app.text_area = this.textAreaFor(this.nodes.get(node.id), el);
             if (!this.syncing) this.act(node.id, "focus");
         });
         el.addEventListener("click", event => {
@@ -333,7 +363,7 @@ export class MakepadA11y {
         }
         attr("aria-rowindex", node.table ? node.table.row + 1 : null);
         attr("aria-colindex", node.table ? node.table.col + 1 : null);
-        el.tabIndex = s("focusable") && !s("disabled") && !s("hidden") ? 0 : -1;
+        el.tabIndex = this.isTabStop(node) ? 0 : -1;
         if (this.isText(node)) {
             if (el.tagName === "INPUT") el.type = s("protected") || roleName === "password_field" ? "password" : "text";
             // With the in-app keyboard the mirror only describes the field: it never takes text,
@@ -515,7 +545,7 @@ export class MakepadA11y {
         const target = this.targetFocusElement();
         if (this.suppressTextFocus && this.isTextFocusTarget(target)) {
             if (document.activeElement === target) {
-                this.app.text_area = node && this.isSemanticEditable(node) ? el : null;
+                this.app.text_area = this.textAreaFor(node, el);
                 return;
             }
             this.app.text_area = null;
@@ -524,7 +554,7 @@ export class MakepadA11y {
             }
             return;
         }
-        this.app.text_area = !this.app.use_renderstack_keyboard && node && this.isSemanticEditable(node) ? el : null;
+        this.app.text_area = this.textAreaFor(node, el);
         this.focusElement(target);
     }
 
@@ -562,7 +592,7 @@ export class MakepadA11y {
         }
         if (!target) target = this.targetFocusElement();
         const targetId = target?.dataset?.a11yId ? BigInt(target.dataset.a11yId) : null;
-        this.app.text_area = targetId !== null && this.isSemanticEditable(this.nodes.get(targetId)) ? target : null;
+        this.app.text_area = targetId !== null ? this.textAreaFor(this.nodes.get(targetId), target) : null;
         this.focusElement(target);
     }
 
@@ -580,7 +610,8 @@ export class MakepadA11y {
     }
 
     onKeyFocusTakesText(takesText) {
-        if (!this.enabled) return;
+        // The in-app keyboard follows the focus itself; no DOM input takes text.
+        if (!this.enabled || this.app.use_renderstack_keyboard) return;
         if (!takesText) {
             this.suppressTextFocus = false;
             if (!this.isFocusSuppressed() && this.app.ime_input && document.activeElement === this.app.ime_input) {
@@ -819,11 +850,13 @@ export class MakepadA11y {
             if (!el || !this.layer.contains(el)) { errors.push(`${label}: missing element`); continue; }
             if ((el.getAttribute("role") || "") !== this.codec.roles[node.role]) errors.push(`${label}: role`);
             if ((el.getAttribute("aria-label") || "") !== node.name) errors.push(`${label}: name`);
-            const focusable = this.has(node, "focusable") && !this.has(node, "disabled") && !this.has(node, "hidden");
-            if (el.tabIndex !== (focusable ? 0 : -1)) errors.push(`${label}: tabindex`);
-            const r = el.getBoundingClientRect(), b = node.bounds;
+            if (el.tabIndex !== (this.isTabStop(node) ? 0 : -1)) errors.push(`${label}: tabindex`);
+            // A node's box on the canvas: its bounds, turned with the picture.
+            const r = el.getBoundingClientRect();
+            const bounds = {x: node.bounds.x, y: node.bounds.y, width: Math.max(0, node.bounds.w), height: Math.max(0, node.bounds.h)};
+            const b = this.app.display_rotation ? this.app.logical_to_physical_rect(bounds) : bounds;
             if (Math.abs(r.left - canvas.left - b.x) > 0.5 || Math.abs(r.top - canvas.top - b.y) > 0.5
-                || Math.abs(r.width - Math.max(0, b.w)) > 0.5 || Math.abs(r.height - Math.max(0, b.h)) > 0.5) errors.push(`${label}: bounds`);
+                || Math.abs(r.width - b.width) > 0.5 || Math.abs(r.height - b.height) > 0.5) errors.push(`${label}: bounds`);
             const parent = this.elements.get(this.parents.get(id)) || this.layer;
             if (el.parentElement !== parent) errors.push(`${label}: parent`);
             if (node.children.some((child, i) => el.children[i] !== this.elements.get(child))) errors.push(`${label}: child order`);

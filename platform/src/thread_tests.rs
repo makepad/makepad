@@ -1037,6 +1037,59 @@
         ));
     }
 
+    /// A Web Worker that fails to start drops its closure unrun; one that traps is reported lost
+    /// (maybe after its closure dropped). Either is its worker's exit, counted once. Once no
+    /// worker that takes every class is left, the open pool closes and cancels what it queued:
+    /// callers see no width and a refusal and work inline, never waiting on a dead queue.
+    #[test]
+    fn a_pool_whose_workers_never_run_closes_and_cancels_its_queue() {
+        let _serial = POOL_TESTS.lock().unwrap_or_else(|p| p.into_inner());
+        let budget = BudgetHandle::of_cores(POOL_TEST_CORES as u32);
+        // two general workers, a spare and an Interactive reserve
+        let pool = PoolInner::unspawned(std::thread::current().id(), 2, 1, 0, 1, budget);
+        let mut background = pool.submit(Class::Background, || 1).unwrap();
+        let mut interactive = pool.submit(Class::Interactive, || 2).unwrap();
+        drop(PoolWorkerExit(pool.inner.clone(), 0));
+        pool.inner.worker_exited(1);
+        pool.inner.worker_exited(1);
+        assert_eq!(pool.inner.exited.load(Ordering::Acquire), 2, "a lost worker counts once");
+        assert_eq!(pool.worker_count(), 2, "the spare still takes every class");
+        assert!(background.try_take().is_none() && interactive.try_take().is_none());
+
+        drop(PoolWorkerExit(pool.inner.clone(), 2));
+        assert_eq!(pool.worker_count(), 0);
+        assert!(matches!(background.try_take(), Some(Err(TaskError::Cancelled))));
+        assert!(matches!(interactive.try_take(), Some(Err(TaskError::Cancelled))), "an Interactive reserve alone is no pool");
+        assert!(matches!(pool.submit(Class::Interactive, || ()), Err(SubmitError::Closed)));
+        let mut exited = pool.shutdown_handle();
+        assert!(exited.try_take().is_none(), "the reserve has not exited");
+        drop(PoolWorkerExit(pool.inner.clone(), 3));
+        assert!(matches!(exited.try_take(), Some(Ok(()))));
+        assert_eq!(pool.inner.exited.load(Ordering::Acquire), 4);
+    }
+
+    /// A worker lost on a job (a trapped Web Worker) never returns to answer it: the pool
+    /// answers the job's handle, so no caller waits on it forever.
+    #[test]
+    fn the_job_of_a_lost_worker_is_answered() {
+        let _serial = POOL_TESTS.lock().unwrap_or_else(|p| p.into_inner());
+        let pool = test_pool(1);
+        let (started_tx, started) = mpsc::channel();
+        let (release, gate) = mpsc::channel::<()>();
+        let mut job = pool.submit(Class::Background, move || {
+            started_tx.send(()).unwrap();
+            let _ = gate.recv();
+            5
+        }).unwrap();
+        started.recv().unwrap();
+        pool.inner.worker_exited(0);
+        assert!(matches!(job.try_take(), Some(Err(TaskError::WorkerLost))));
+        assert_eq!(pool.worker_count(), 0, "its one worker lost, the pool is closed");
+        drop(release);
+        worker_join(pool.shutdown_handle()).unwrap();
+        assert_eq!(pool.inner.exited.load(Ordering::Acquire), 1, "the worker counts once");
+    }
+
     #[test]
     fn pool_jobs_complete_in_order_of_availability() {
         let _serial = POOL_TESTS.lock().unwrap_or_else(|p| p.into_inner());

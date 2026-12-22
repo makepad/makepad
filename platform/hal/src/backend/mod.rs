@@ -95,6 +95,22 @@ pub struct Pixels {
     pub rgba: Vec<u8>,
 }
 
+/// One host capture. A worker replies directly to its caller, outside the
+/// session's event queue, even when the caller has stopped waiting.
+pub enum WindowRead {
+    Ready(Pixels),
+    Pending(std::sync::mpsc::Receiver<Option<Pixels>>),
+}
+
+impl WindowRead {
+    pub fn wait(self, timeout: std::time::Duration) -> Option<Pixels> {
+        match self {
+            Self::Ready(pixels) => Some(pixels),
+            Self::Pending(rx) => rx.recv_timeout(timeout).ok().flatten(),
+        }
+    }
+}
+
 /// Every backend reports completed frames through `World::frame_done`, including asynchronous
 /// GPU completions, so presenters and parent compositors receive the same notifications.
 pub trait Backend: Send {
@@ -107,6 +123,8 @@ pub trait Backend: Send {
     }
     /// The capabilities `hal_open` answers with (session id filled in by the caller).
     fn info(&self) -> HalInfo;
+    /// Ready adapters in this backend, starting with the default adapter.
+    fn adapter_infos(&self) -> Vec<HalInfo> { vec![self.info()] }
     /// Optional per-session capability override (e.g. a composite backend routing each session
     /// to a different adapter/shader dialect). `None` keeps [`Backend::info`].
     fn session_info(&self, _world: &World, _session: u32) -> Option<HalInfo> {
@@ -130,6 +148,11 @@ pub trait Backend: Send {
     /// Waits for the GPU: never called from the app's thread, only by the host.
     fn window_pixels(&mut self, _world: &mut World, _session: u32, _window: Option<Id>) -> Option<Pixels> {
         None
+    }
+    /// Begin a host read while the session and window are pinned by the HAL.
+    /// Asynchronous backends enqueue the copy here and leave the wait to the host.
+    fn begin_window_read(&mut self, world: &mut World, session: u32, window: Option<Id>) -> Option<WindowRead> {
+        self.window_pixels(world, session, window).map(WindowRead::Ready)
     }
     /// The device side of the host's own objects (the font service's atlas textures, which belong
     /// to session 0): the hooks the executor uses for a session's commands, for the HAL itself.

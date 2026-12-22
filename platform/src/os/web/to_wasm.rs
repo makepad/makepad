@@ -2,14 +2,15 @@ use {
     crate::{
         area::Area,
         cx::{OsType, WebParams, XrCapabilities},
+        display_context::DevicePosture,
         //midi::{MidiData},
         event::{
-            KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
+            DisplayRotation, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
             MouseUpEvent, SafeAreaInsets, ScrollEvent, TextInputEvent, TouchPoint, TouchState,
             TouchUpdateEvent, WindowGeom,
         },
         makepad_live_id::*,
-        makepad_math::{dvec2, Vec2d},
+        makepad_math::{dvec2, Rect, Vec2d},
         makepad_wasm_bridge::*,
         window::CxWindowPool,
     },
@@ -181,6 +182,26 @@ pub struct WWindowInfo {
     pub safe_right: f64,
     pub safe_bottom: f64,
     pub safe_left: f64,
+    /// The Device Posture API's `folded` (`navigator.devicePosture`, `(device-posture: folded)`).
+    pub posture_folded: bool,
+    /// Whether the page has the Device Posture API.
+    pub posture_api_available: bool,
+    /// The Viewport Segments API's parts of the canvas (`window.viewport.segments`, CSS
+    /// `env(viewport-segment-*)`), top-left first; none while one piece covers it.
+    pub viewport_segments: Vec<WViewportSegment>,
+    /// How far the host turned the picture clockwise on the canvas, in degrees (0, 90, 180,
+    /// 270): `inner_*`, `safe_*` and `viewport_segments` are already the turned picture's;
+    /// the canvas's backing size is not.
+    pub display_rotation: u32,
+}
+
+/// A part of the canvas a fold splits off, in CSS pixels from the canvas's top-left.
+#[derive(ToWasm)]
+pub struct WViewportSegment {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
 }
 
 impl Into<WindowGeom> for WWindowInfo {
@@ -203,6 +224,14 @@ impl Into<WindowGeom> for WWindowInfo {
                 bottom: self.safe_bottom,
                 left: self.safe_left,
             },
+            device_posture: if self.posture_folded { DevicePosture::Folded } else { DevicePosture::Continuous },
+            viewport_segments: self
+                .viewport_segments
+                .iter()
+                .map(|s| Rect { pos: dvec2(s.x, s.y), size: dvec2(s.width, s.height) })
+                .collect(),
+            posture_api_available: self.posture_api_available,
+            display_rotation: DisplayRotation::from_degrees(self.display_rotation as f64),
             ..Default::default()
         }
     }
@@ -1059,6 +1088,7 @@ mod tests {
         );
         info.backend = "webgl2".into();
         assert_eq!(info.backend(), Some(WebGpuBackend::WebGl2));
+        assert_eq!(info.caps(), caps, "a WebGL2 page's formats count as they are reported");
         for unknown in ["", "WebGPU", "webgl"] {
             info.backend = unknown.into();
             assert_eq!(info.backend(), None);

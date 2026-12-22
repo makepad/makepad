@@ -1559,11 +1559,34 @@ mod native_gcm;
 /// portable implementation remains in charge when hardware is unavailable.
 #[cfg(any(makepad_os, feature = "pure-rust-tls", feature = "makepados"))]
 pub fn aes128_gcm_backend() -> Option<makepad_os_net::crypto::Aes128GcmBackend> {
-    #[cfg(all(makepad_os, target_os = "linux"))]
+    aes_gcm_backend()
+}
+
+/// Optional whole-record AES-256-GCM, as for `aes128_gcm_backend`.
+#[cfg(any(makepad_os, feature = "pure-rust-tls", feature = "makepados"))]
+pub fn aes256_gcm_backend() -> Option<makepad_os_net::aead_ext::Aes256GcmBackend> {
+    aes_gcm_backend()
+}
+
+/// One hardware AES block for QUIC header protection.
+#[cfg(any(makepad_os, feature = "pure-rust-tls", feature = "makepados"))]
+pub fn aes128_ecb_backend() -> Option<makepad_os_net::crypto::Aes128Ecb> {
+    #[cfg(any(all(makepad_os, target_os = "linux"), all(relax, unix)))]
+    if record_crypto::block().is_some() { return Some(record_crypto::ecb); }
+    #[cfg(all(not(relax), any(target_arch = "aarch64", target_arch = "x86_64")))]
+    if native_gcm::aes_available() { return Some(native_gcm::ecb); }
+    None
+}
+
+// Code the JIT compiles has no AES instructions: the resident or the JIT host
+// lends its own (os/jit_host/src/hw_aes.rs, relax-compiler host_syms.rs).
+#[cfg(any(makepad_os, feature = "pure-rust-tls", feature = "makepados"))]
+fn aes_gcm_backend<const K: usize>() -> Option<makepad_os_net::crypto::AesGcmBackend<K>> {
+    #[cfg(any(all(makepad_os, target_os = "linux"), all(relax, unix)))]
     if let Some(backend) = record_crypto::backend() { return Some(backend); }
     #[cfg(all(not(relax), any(target_arch = "aarch64", target_arch = "x86_64")))]
     if native_gcm::available() {
-        return Some(makepad_os_net::crypto::Aes128GcmBackend { seal: native_gcm::seal, open: native_gcm::open });
+        return Some(makepad_os_net::crypto::AesGcmBackend { seal: native_gcm::seal, open: native_gcm::open });
     }
     None
 }
@@ -1572,25 +1595,36 @@ pub fn aes128_gcm_backend() -> Option<makepad_os_net::crypto::Aes128GcmBackend> 
 #[path = "../../../os/jit_host/src/hw_aes.rs"]
 mod hw_aes;
 
-#[cfg(any(all(target_os = "linux", makepad_os),
+#[cfg(any(all(target_os = "linux", makepad_os), all(relax, unix, any(feature = "pure-rust-tls", feature = "makepados")),
           all(test, feature = "pure-rust-tls", not(relax), any(target_arch = "aarch64", target_arch = "x86_64"))))]
 mod record_crypto {
-    use makepad_os_net::crypto::Aes128GcmBackend;
+    use makepad_os_net::crypto::AesGcmBackend;
 
     type Seal = unsafe extern "C" fn(*const u8, *const u8, *const u8, usize, *mut u8, usize, *mut u8) -> i32;
     type Open = unsafe extern "C" fn(*const u8, *const u8, *const u8, usize, *mut u8, usize, *const u8) -> i32;
+    #[cfg(any(makepad_os, relax))]
+    type Ecb = unsafe extern "C" fn(*const u8, *mut u8) -> i32;
 
-    #[cfg(makepad_os)]
-    fn resident() -> Option<(Seal, Open)> {
-        use std::ffi::{c_char, c_void};
-        unsafe extern "C" {
-            fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;
-        }
-        static SYMBOLS: std::sync::OnceLock<Option<(Seal, Open)>> = std::sync::OnceLock::new();
-        // SAFETY: the resident owns these versioned functions for its lifetime.
-        *SYMBOLS.get_or_init(|| unsafe {
-            let seal = dlsym(std::ptr::null_mut(), c"mkp_aes128_gcm_seal_v1".as_ptr());
-            let open = dlsym(std::ptr::null_mut(), c"mkp_aes128_gcm_open_v1".as_ptr());
+    #[cfg(any(makepad_os, relax))]
+    unsafe extern "C" {
+        fn dlsym(handle: *mut std::ffi::c_void, name: *const std::ffi::c_char) -> *mut std::ffi::c_void;
+    }
+
+    /// The versioned seal and open functions for K round keys (11: AES-128, 15: AES-256).
+    #[cfg(any(makepad_os, relax))]
+    fn resident<const K: usize>() -> Option<(Seal, Open)> {
+        use std::ffi::c_void;
+        static SYMBOLS: [std::sync::OnceLock<Option<(Seal, Open)>>; 2] = [const { std::sync::OnceLock::new() }; 2];
+        let (seal, open) = match K {
+            11 => (c"mkp_aes128_gcm_seal_v1", c"mkp_aes128_gcm_open_v1"),
+            15 => (c"mkp_aes256_gcm_seal_v1", c"mkp_aes256_gcm_open_v1"),
+            _ => return None,
+        };
+        // SAFETY: the resident or JIT host owns these versioned functions for its lifetime.
+        // An older host returns null and the portable implementation stays in charge.
+        *SYMBOLS[usize::from(K == 15)].get_or_init(|| unsafe {
+            let seal = dlsym(std::ptr::null_mut(), seal.as_ptr());
+            let open = dlsym(std::ptr::null_mut(), open.as_ptr());
             if seal.is_null() || open.is_null() {
                 return None;
             }
@@ -1598,23 +1632,44 @@ mod record_crypto {
         })
     }
 
-    #[cfg(not(makepad_os))]
-    fn resident() -> Option<(Seal, Open)> {
-        Some((super::hw_aes::mkp_aes128_gcm_seal_v1, super::hw_aes::mkp_aes128_gcm_open_v1))
+    #[cfg(not(any(makepad_os, relax)))]
+    fn resident<const K: usize>() -> Option<(Seal, Open)> {
+        match K {
+            11 => Some((super::hw_aes::mkp_aes128_gcm_seal_v1, super::hw_aes::mkp_aes128_gcm_open_v1)),
+            15 => Some((super::hw_aes::mkp_aes256_gcm_seal_v1, super::hw_aes::mkp_aes256_gcm_open_v1)),
+            _ => None,
+        }
     }
 
-    pub(super) fn backend() -> Option<Aes128GcmBackend> {
-        resident().map(|_| Aes128GcmBackend { seal, open })
+    #[cfg(any(makepad_os, relax))]
+    pub(super) fn block() -> Option<Ecb> {
+        static SYMBOL: std::sync::OnceLock<Option<Ecb>> = std::sync::OnceLock::new();
+        // SAFETY: the host's v1 single-block function has the Ecb signature.
+        *SYMBOL.get_or_init(|| unsafe {
+            let ptr = dlsym(std::ptr::null_mut(), c"mkp_aes128_ecb_v1".as_ptr());
+            if ptr.is_null() { None } else { Some(std::mem::transmute::<*mut std::ffi::c_void, Ecb>(ptr)) }
+        })
     }
 
-    fn seal(keys: &[u128; 11], nonce: &[u8; 12], aad: &[u8], data: &mut [u8], tag: &mut [u8; 16]) -> bool {
-        let Some((seal, _)) = resident() else { return false };
+    #[cfg(any(makepad_os, relax))]
+    pub(super) fn ecb(keys: &[u128; 11], sample: &mut [u8; 16]) -> bool {
+        let Some(encrypt) = block() else { return false };
+        // SAFETY: 176 key bytes and a separate writable sample live for the call.
+        unsafe { encrypt(keys.as_ptr().cast(), sample.as_mut_ptr()) == 1 }
+    }
+
+    pub(super) fn backend<const K: usize>() -> Option<AesGcmBackend<K>> {
+        resident::<K>().map(|_| AesGcmBackend { seal, open })
+    }
+
+    fn seal<const K: usize>(keys: &[u128; K], nonce: &[u8; 12], aad: &[u8], data: &mut [u8], tag: &mut [u8; 16]) -> bool {
+        let Some((seal, _)) = resident::<K>() else { return false };
         // SAFETY: disjoint borrows lend all buffers for this call only.
         unsafe { seal(keys.as_ptr().cast(), nonce.as_ptr(), aad.as_ptr(), aad.len(), data.as_mut_ptr(), data.len(), tag.as_mut_ptr()) == 1 }
     }
 
-    fn open(keys: &[u128; 11], nonce: &[u8; 12], aad: &[u8], data: &mut [u8], tag: &[u8; 16]) -> Option<bool> {
-        let (_, open) = resident()?;
+    fn open<const K: usize>(keys: &[u128; K], nonce: &[u8; 12], aad: &[u8], data: &mut [u8], tag: &[u8; 16]) -> Option<bool> {
+        let (_, open) = resident::<K>()?;
         // SAFETY: only the payload is writable, all borrows live through this call.
         let result = unsafe { open(keys.as_ptr().cast(), nonce.as_ptr(), aad.as_ptr(), aad.len(), data.as_mut_ptr(), data.len(), tag.as_ptr()) };
         match result {
@@ -1624,6 +1679,7 @@ mod record_crypto {
         }
     }
 
+    // Under Relax these exercise the JIT host's exports through the program's dlsym.
     #[cfg(all(test, not(makepad_os)))]
     mod tests {
         use super::backend;
@@ -1631,7 +1687,7 @@ mod record_crypto {
 
         fn accelerated(key: &[u8; 16]) -> Aes128Gcm {
             let mut gcm = Aes128Gcm::new(key);
-            gcm.set_backend(backend().unwrap());
+            gcm.set_backend(backend().expect("hardware AES-GCM from the CPU or the JIT host"));
             gcm
         }
 
@@ -1694,7 +1750,6 @@ mod record_crypto {
             if std::env::var_os("MAKEPAD_AES_BENCH").is_none() {
                 return;
             }
-            assert!(super::super::hw_aes::available(), "benchmark requires hardware AES-GCM");
             let gcm = accelerated(&[0x76; 16]);
             let plain = vec![0x4a; 16385];
             let mut sealed = Vec::with_capacity(plain.len() + 16);

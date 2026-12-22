@@ -9,7 +9,7 @@
 //! raster atlas first grows to a taller texture, and goes back to its base size once it's idle.
 
 use super::atlas::{RasterAtlas, SlotRec, SlugStore};
-use super::pool::{Claim, Done, HostFont, HostSource, Job, JobKind, Known, Payload, Pool, ReqKey, Work};
+use super::pool::{Claim, Done, HostFont, HostSource, Job, JobKind, Known, Payload, Pool, RasterKey, ReqKey, Work};
 use super::wire::{self, atlas, font_status, glyph, kind, FontSource, GlyphEntry};
 use super::{FrameProgress, RetireFence};
 use crate::backend::exec::{self, Gpu};
@@ -18,9 +18,8 @@ use crate::ledger::Kind;
 use crate::session::{LentRef, TextureObj, World, HOST};
 use crate::types::*;
 use makepad_font_core::{
-    font_atlas::GlyphImageKey,
     geom::{Point, Size},
-    raster::{default_text_atlas_size, Settings, UNRESOLVED_RASTER_RECT},
+    raster::{coverage_phase_rect, default_text_atlas_size, Settings, COVERAGE_PHASES, UNRESOLVED_RASTER_RECT},
     slug::{SlugCurves, ROW_TEXELS},
     MappedBytes,
 };
@@ -124,7 +123,7 @@ pub struct FontService {
     slug: Option<SlugStore>,
     /// requests being rendered, and who is waiting: (session, the app's font id)
     inflight: HashMap<ReqKey, Vec<(u32, u32)>>,
-    msdf_pending: HashSet<GlyphImageKey>,
+    msdf_pending: HashSet<RasterKey>,
     /// requests waiting for the worker that holds the claim on their image
     parked: HashMap<Claim, Vec<ReqKey>>,
     /// Finished rasters keep their pixels and claims while evicted storage drains on the GPU.
@@ -418,12 +417,12 @@ impl FontService {
             return;
         };
         let Some(host) = self.fonts.get(&gfont).and_then(|e| e.host.clone()) else { return };
-        if req_kind > kind::SLUG {
+        if req_kind > kind::COVERAGE {
             self.stats.bad += 1;
             return;
         }
-        let atlas_kind = if req_kind == kind::SLUG { atlas::SLUG } else { atlas::RASTER };
-        if !self.ensure_atlas(gpu, world, atlas_kind) || self.ensure_alias(world, sid, atlas_kind).is_none() {
+        let Some(atlas_kind) = self.ensure_atlas(gpu, world, req_kind) else { return };
+        if self.ensure_alias(world, sid, atlas_kind).is_none() {
             return;
         }
         for (glyph, dpxs) in wire::read_glyphs(glyphs, count) {
@@ -529,15 +528,20 @@ impl FontService {
         None
     }
 
-    /// Creates the atlas of `kind` on first use. False when the device refused it.
-    fn ensure_atlas(&mut self, gpu: &mut dyn Gpu, world: &mut World, kind: u32) -> bool {
+    /// Creates the requested atlas on first use. None when the device refused it.
+    fn ensure_atlas(&mut self, gpu: &mut dyn Gpu, world: &mut World, request: u32) -> Option<u32> {
         let now = world.now();
-        if kind == atlas::RASTER {
+        if request != kind::SLUG {
             if self.raster.is_some() {
-                return true;
+                return Some(atlas::RASTER);
             }
-            let size = self.settings.atlas_size;
-            let Some(tex) = self.host_texture(gpu, world, format::BGRA8, size.width, size.height, LABEL_RASTER, now) else { return false };
+            // Coverage needs one of four planes. Start with one plane's worth
+            // of storage and grow on demand, keeping the full planning bounds.
+            let mut size = self.settings.atlas_size;
+            if request == kind::COVERAGE {
+                size.height = size.height.div_ceil(4);
+            }
+            let tex = self.host_texture(gpu, world, format::BGRA8, size.width, size.height, LABEL_RASTER, now)?;
             self.raster = Some(RasterAtlas::new(tex, size, self.known.clone()));
             // Texture allocation need not clear GPU storage. Initialise the reserved slot before
             // lending the atlas, so pending glyphs always sample transparent pixels.
@@ -554,16 +558,17 @@ impl FontService {
                 ],
                 &[0; 4],
             );
+            Some(atlas::RASTER)
         } else {
             if self.slug.is_some() {
-                return true;
+                return Some(atlas::SLUG);
             }
             // the curve store follows the atlas size (MAKEPAD_TEXT_ATLAS_SIZE shrinks both for tests)
             let rows = (SLUG_ROWS * self.settings.atlas_size.width / 2048).clamp(4, SLUG_ROWS * 4);
-            let Some(tex) = self.host_texture(gpu, world, format::RGBA32F, SLUG_WIDTH, rows, LABEL_SLUG, now) else { return false };
+            let tex = self.host_texture(gpu, world, format::RGBA32F, SLUG_WIDTH, rows, LABEL_SLUG, now)?;
             self.slug = Some(SlugStore::new(tex, SLUG_WIDTH, rows, self.known.clone()));
+            Some(atlas::SLUG)
         }
-        true
     }
 
     /// The id `sid` samples the atlas by; the first time, its `AtlasInfo` is queued.
@@ -755,11 +760,11 @@ impl FontService {
                     }
                 }
             }
-            Payload::Sdf { key, pixels, padding, origin, dpxs, msdf } => {
-                match self.place_image(gpu, world, key.clone(), glyph::GRAY, padding, Image::Sdf(pixels), tick, req) {
+            Payload::Gray { key, pixels, padding, origin, dpxs, msdf } => {
+                match self.place_image(gpu, world, key.clone(), padding, Image::Gray(pixels), tick, req) {
                     Place::Waiting => return None,
-                    Place::Deferred(ImageData::Sdf(pixels)) => return Some(Payload::Sdf { key, pixels: Work::Rendered(pixels), padding, origin, dpxs, msdf }),
-                    Place::Deferred(ImageData::Pixels(_)) => unreachable!("SDF placement retains SDF pixels"),
+                    Place::Deferred(ImageData::Gray(pixels)) => return Some(Payload::Gray { key, pixels: Work::Rendered(pixels), padding, origin, dpxs, msdf }),
+                    Place::Deferred(ImageData::Pixels(_)) => unreachable!("grayscale placement retains grayscale pixels"),
                     Place::None => {}
                     Place::NoRoom => entry.atlas_kind = glyph::NO_ROOM,
                     Place::Slot(slot) => {
@@ -771,10 +776,10 @@ impl FontService {
                 }
             }
             Payload::Color { key, pixels, padding, origin, dpxs } => {
-                match self.place_image(gpu, world, key.clone(), glyph::COLOR, padding, Image::Pixels(pixels), tick, req) {
+                match self.place_image(gpu, world, key.clone(), padding, Image::Pixels(pixels), tick, req) {
                     Place::Waiting => return None,
                     Place::Deferred(ImageData::Pixels(pixels)) => return Some(Payload::Color { key, pixels: Work::Rendered(pixels), padding, origin, dpxs }),
-                    Place::Deferred(ImageData::Sdf(_)) => unreachable!("color placement retains color pixels"),
+                    Place::Deferred(ImageData::Gray(_)) => unreachable!("color placement retains color pixels"),
                     Place::None => {}
                     Place::NoRoom => entry.atlas_kind = glyph::NO_ROOM,
                     Place::Slot(slot) => self.fill_raster_entry(&mut entry, slot, origin, dpxs),
@@ -818,9 +823,14 @@ impl FontService {
     fn fill_raster_entry(&self, entry: &mut GlyphEntry, slot: u32, origin: Point<f32>, dpxs: f32) {
         let Some(a) = self.raster.as_ref() else { return };
         let Some(rec) = a.slot(slot) else { return };
-        entry.atlas_kind = rec.kind;
+        entry.atlas_kind = rec.key.atlas_kind();
         entry.plane = rec.slot.plane.index() as u32;
-        let r = rec.slot.rect;
+        let r = if entry.atlas_kind == glyph::COVERAGE {
+            entry.size_h = COVERAGE_PHASES as f32;
+            coverage_phase_rect(rec.slot.rect, 0)
+        } else {
+            rec.slot.rect
+        };
         entry.rect = [r.origin.x as u32, r.origin.y as u32, r.size.width as u32, r.size.height as u32];
         entry.padding = rec.padding as u32;
         entry.origin = [origin.x, origin.y];
@@ -830,7 +840,7 @@ impl FontService {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn place_image(&mut self, gpu: &mut dyn Gpu, world: &mut World, key: GlyphImageKey, kind: u32, padding: usize, image: Image, tick: u64, req: ReqKey) -> Place {
+    fn place_image(&mut self, gpu: &mut dyn Gpu, world: &mut World, key: RasterKey, padding: usize, image: Image, tick: u64, req: ReqKey) -> Place {
         let Some(a) = self.raster.as_mut() else { return Place::None };
         if let Some(slot) = a.find(&key) {
             if let Some(rec) = a.slot_mut(slot) {
@@ -840,27 +850,34 @@ impl FontService {
         }
         // not in the atlas: the pixels are needed
         let image = match image {
-            Image::Sdf(Work::Rendered(v)) => ImageData::Sdf(v),
+            Image::Gray(Work::Rendered(v)) => ImageData::Gray(v),
             Image::Pixels(Work::Rendered(v)) => ImageData::Pixels(v),
-            Image::Sdf(Work::Elsewhere) | Image::Pixels(Work::Elsewhere) => {
+            Image::Gray(Work::Elsewhere) | Image::Pixels(Work::Elsewhere) => {
                 self.park(Claim::Raster(key), req);
                 return Place::Waiting;
             }
             // the worker found it in the atlas, and it has been taken back since
-            Image::Sdf(Work::InAtlas) | Image::Pixels(Work::InAtlas) => {
+            Image::Gray(Work::InAtlas) | Image::Pixels(Work::InAtlas) => {
                 self.retry(req);
                 return Place::Waiting;
             }
         };
-        let shared = kind != glyph::GRAY;
         let slot = loop {
             let id = self.next_slot;
             let a = self.raster.as_mut().expect("raster atlas");
-            if key.size.width > a.size.width || key.size.height > a.size.height {
+            if key.image.size.height > a.size.height && key.image.size.height <= self.settings.atlas_size.height {
+                // A taller glyph can follow a first batch of small coverage glyphs.
+                if self.grow_raster(gpu, world) {
+                    continue;
+                }
+                self.stats.no_room += 1;
+                return Place::NoRoom;
+            }
+            if key.image.size.width > a.size.width || key.image.size.height > a.size.height {
                 self.stats.oversized += 1;
                 return Place::None;
             }
-            if a.alloc(id, key.clone(), shared, kind, padding, tick).is_some() {
+            if a.alloc(id, key.clone(), padding, tick).is_some() {
                 self.next_slot += 1;
                 break id;
             }
@@ -879,7 +896,7 @@ impl FontService {
         self.note_raster_placed(world.now());
         let a = self.raster.as_mut().expect("raster atlas");
         match image {
-            ImageData::Sdf(values) => a.write_sdf(slot, &values),
+            ImageData::Gray(values) => a.write_gray(slot, &values),
             ImageData::Pixels(pixels) => a.write_pixels(slot, &pixels),
         }
         let (tex, rect) = {
@@ -946,7 +963,8 @@ impl FontService {
         let fence = RetireFence::capture(world, &self.closed_frames);
         let base = self.settings.atlas_size;
         let Some(a) = self.raster.as_mut() else { return false };
-        let taken = a.evict(((base.width * base.height * 4) as f32 * EVICT_FRACTION) as usize, below, fence);
+        let bytes = base.width * base.height.min(a.size.height) * 4;
+        let taken = a.evict((bytes as f32 * EVICT_FRACTION) as usize, below, fence);
         if taken.is_empty() {
             return false;
         }
@@ -1043,7 +1061,7 @@ impl FontService {
         }
     }
 
-    fn apply_msdf(&mut self, gpu: &mut dyn Gpu, world: &mut World, key: GlyphImageKey, pixels: Vec<u32>, sdf_slot: u32) -> Option<Payload> {
+    fn apply_msdf(&mut self, gpu: &mut dyn Gpu, world: &mut World, key: RasterKey, pixels: Vec<u32>, sdf_slot: u32) -> Option<Payload> {
         let tick = self.tick;
         let Some(a) = self.raster.as_mut() else { return None };
         // the plain field it upgrades must still be there, and so must someone who holds it
@@ -1055,7 +1073,7 @@ impl FontService {
         let new_slot = loop {
             let id = self.next_slot;
             let a = self.raster.as_mut().expect("raster atlas");
-            if a.alloc(id, key.clone(), true, glyph::MSDF, padding, tick).is_some() {
+            if a.alloc(id, key.clone(), padding, tick).is_some() {
                 self.next_slot += 1;
                 break id;
             }
@@ -1089,7 +1107,7 @@ impl FontService {
             rec.sessions = sessions.clone();
         }
         let entry = GlyphEntry {
-            glyph: key.glyph_id as u32,
+            glyph: key.image.glyph_id as u32,
             dpxs_bits: 0,
             kind: kind::AUTO,
             atlas_kind: glyph::MSDF,
@@ -1130,13 +1148,13 @@ impl FontService {
 
 /// What a worker made of a glyph's image.
 enum Image {
-    Sdf(Work<Vec<u8>>),
+    Gray(Work<Vec<u8>>),
     Pixels(Work<Vec<u32>>),
 }
 
 /// The pixels to place.
 enum ImageData {
-    Sdf(Vec<u8>),
+    Gray(Vec<u8>),
     Pixels(Vec<u32>),
 }
 

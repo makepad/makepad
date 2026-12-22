@@ -317,6 +317,7 @@ impl Cx {
         let mut storage_responses = Vec::new();
         self.os.from_wasm = Some(FromWasmMsg::new());
         self.os.window_gpu_time.begin_turn();
+        self.clipboard.forget_stale_web_paste();
         let mut to_wasm = to_wasm_msg.as_ref();
         let mut is_animation_frame = None;
         while !to_wasm.was_last_block() {
@@ -364,9 +365,9 @@ impl Cx {
                     self.gpu_backend().publish_web();
                     let webgpu = self.os.gpu_backend == WebGpuBackend::WebGpu;
                     self.gpu_info.mixed_output_passes = webgpu;
-                    // Compressed and volume textures upload to WebGPU only (web_gl.rs).
-                    self.gpu_info.texture_bc7 = webgpu && tw.gpu_info.texture_bc7;
-                    self.gpu_info.texture_astc4x4 = webgpu && tw.gpu_info.texture_astc4x4;
+                    self.gpu_info.texture_bc7 = tw.gpu_info.texture_bc7;
+                    self.gpu_info.texture_astc4x4 = tw.gpu_info.texture_astc4x4;
+                    // Volume textures upload to WebGPU only (web_gl.rs).
                     let volumes = webgpu && tw.gpu_info.max_texture_3d_size > 0;
                     self.gpu_info.volume = Some(crate::texture::VolumeCaps {
                         max_dimension: if volumes { tw.gpu_info.max_texture_3d_size } else { 0 },
@@ -390,6 +391,8 @@ impl Cx {
                     self.os_type = browser_info.into();
                     self.xr_capabilities = tw.xr_capabilities.into();
                     let mut new_geom: WindowGeom = tw.window_info.into();
+                    // A camera's frames turn upright against the picture's turn, as on a phone.
+                    crate::video::set_display_rotation(new_geom.display_rotation.quarter_turns());
                     self.os.native_window_geom = new_geom.clone();
                     if let Some(id_zero) = self.windows.current_id_zero() {
                         let window = &mut self.windows[id_zero];
@@ -397,6 +400,11 @@ impl Cx {
                         new_geom = window.native_window_geom_to_layout(new_geom);
                         window.window_geom = new_geom.clone();
                     }
+                    // The app's `script_mod` reads the safe area at Startup
+                    // (`mod.widgets.SAFE_INSET_PAD_*`); a later change on the web
+                    // reaches it through `display_context` alone (`Window`), as does
+                    // a fold's posture and segments.
+                    self.display_context.follow_window_geom(&new_geom);
                     self.os.window_geom = new_geom;
                     //self.default_inner_window_size = self.os.window_geom.inner_size;
 
@@ -435,10 +443,12 @@ impl Cx {
                 }
                 live_id!(ToWasmResizeWindow) => {
                     let tw = ToWasmResizeWindow::read_to_wasm(&mut to_wasm);
+                    let new_geom: WindowGeom = tw.window_info.into();
+                    crate::video::set_display_rotation(new_geom.display_rotation.quarter_turns());
                     if let Some(event) = self.windows.web_resize_window_geom(
                         &mut self.os.native_window_geom,
                         &mut self.os.window_geom,
-                        tw.window_info.into(),
+                        new_geom,
                     ) {
                         self.call_event_handler(&Event::WindowGeomChange(event));
                         self.redraw_all();
@@ -575,6 +585,10 @@ impl Cx {
                         markdown: some(tw.markdown),
                         ..Default::default()
                     });
+                    // The page's answer to a read it was asked for: the reads go out next frame.
+                    if std::mem::take(&mut self.clipboard.web_reading) {
+                        self.new_next_frame();
+                    }
                 }
 
                 live_id!(ToWasmGpuFrameTimes) => {
@@ -1430,8 +1444,15 @@ impl Cx {
                         html: write.html.unwrap_or_default(),
                     });
                 }
-                // a page reads its clipboard in a paste event (`dispatch_clipboard_reads`)
-                CxOsOp::ReadClipboard(_) => {}
+                // A read in a paste event's turn gets that event's clipboard
+                // (`dispatch_clipboard_reads`); outside one the page reads it, in the gesture
+                // whose turn this is, and the reads wait for its answer.
+                CxOsOp::ReadClipboard(_) => {
+                    if self.clipboard.web_paste.is_none() && !self.clipboard.web_reading {
+                        self.clipboard.web_reading = true;
+                        self.os.from_wasm(FromWasmReadClipboard {});
+                    }
+                }
                 CxOsOp::SetPrimarySelection(_) => {}
                 CxOsOp::ShowSelectionHandles { .. } => {}
                 CxOsOp::UpdateSelectionHandles { .. } => {}
@@ -1933,6 +1954,7 @@ impl CxOsApi for Cx {
             FromWasmSetMouseCursor::to_js_code(),
             FromWasmTextCopyResponse::to_js_code(),
             FromWasmCopyToClipboard::to_js_code(),
+            FromWasmReadClipboard::to_js_code(),
             FromWasmStorageGet::to_js_code(),
             FromWasmLinkModule::to_js_code(),
             FromWasmGpuFrameTimer::to_js_code(),
@@ -1974,6 +1996,7 @@ impl CxOsApi for Cx {
             FromWasmAllocTextureImage2D_BGRAu8_32::to_js_code(),
             FromWasmUpdateTextureRect_BGRAu8_32::to_js_code(),
             FromWasmAllocTextureImage2D_Ru8::to_js_code(),
+            FromWasmAllocTextureImage2D_Rf32::to_js_code(),
             FromWasmAllocTextureImage2D_RGBAf32::to_js_code(),
             FromWasmAllocTextureCube_BGRAu8_32::to_js_code(),
             FromWasmAllocTextureArray_BGRAu8_32::to_js_code(),

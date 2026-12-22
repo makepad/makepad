@@ -62,7 +62,7 @@ makepad-apple-sys = { path = "../../libs/apple_sys", version = "1.0.0" }
 makepad-objc-sys = { path = "../../libs/objc-sys", version = "1.0.0" }
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(makepad_os)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(makepad_os)', 'cfg(relax)'] }
 
 [features]
 # the #[relax_api] wrappers and table entries; only the `makepad` loader enables it

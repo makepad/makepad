@@ -26,6 +26,8 @@ function makeMockGl() {
     images: [],
     mipmaps: [],
     sub_images: [],
+    storage: [],
+    blocks: [],
     pixel_store: [],
     get_errors: 0,
     get_parameters: 0,
@@ -65,6 +67,7 @@ function makeMockGl() {
     TEXTURE_2D_ARRAY: 28,
     TEXTURE_MAX_LEVEL: 29,
     LINEAR_MIPMAP_LINEAR: 30,
+    R32F: 31,
     COLOR_BUFFER_BIT: 1,
     DEPTH_BUFFER_BIT: 2,
     STENCIL_BUFFER_BIT: 4,
@@ -89,6 +92,18 @@ function makeMockGl() {
     },
     texImage3D(...args) {
       calls.images.push(args);
+    },
+    texStorage2D(...args) {
+      calls.storage.push(args);
+    },
+    texStorage3D(...args) {
+      calls.storage.push(args);
+    },
+    compressedTexSubImage2D(...args) {
+      calls.blocks.push(args);
+    },
+    compressedTexSubImage3D(...args) {
+      calls.blocks.push(args);
     },
     generateMipmap(target) {
       calls.mipmaps.push(target);
@@ -198,7 +213,7 @@ function render_target_args(texture_id, width, height, pass_id = 1) {
   };
 }
 
-test("valid BGRA, odd-width R8, RGBA32F, and cube uploads preserve their formats", () => {
+test("valid BGRA, odd-width R8, R32F, RGBA32F, and cube uploads preserve their formats", () => {
   const bgra = subject();
   new Uint32Array(bgra.memory.buffer, 4, 2).set([0x44332211, 0xddccbbaa]);
   bgra.FromWasmAllocTextureImage2D_BGRAu8_32(upload_args(1, 1, 1, 4, 2));
@@ -226,6 +241,14 @@ test("valid BGRA, odd-width R8, RGBA32F, and cube uploads preserve their formats
   assert.equal(float.gl.calls.images[0][2], float.gl.RGBA32F);
   assert.equal(float.gl.calls.images[0].at(-1)[0], Number.NaN);
   assert.ok(float.gl.calls.parameters.some((entry) => entry[2] === float.gl.NEAREST));
+
+  const single = subject();
+  new Float32Array(single.memory.buffer, 4, 6).set([-60.5, 0.25, 1, 2, 3, 4]);
+  single.FromWasmAllocTextureImage2D_Rf32(upload_args(5, 3, 2, 4, 6));
+  const { gl } = single;
+  assert.deepEqual(gl.calls.images[0].slice(0, 8), [gl.TEXTURE_2D, 0, gl.R32F, 3, 2, 0, gl.RED, gl.FLOAT]);
+  assert.deepEqual([...gl.calls.images[0].at(-1)], [-60.5, 0.25, 1, 2, 3, 4]);
+  assert.ok(gl.calls.parameters.some((entry) => entry[2] === gl.NEAREST));
 
   const cube = subject();
   new Uint32Array(cube.memory.buffer, 4, 24).fill(0xff102030);
@@ -313,6 +336,7 @@ test("bad dimensions and slices reject before typed scratch or any GL call", () 
   const cases = [
     (s) => s.FromWasmAllocTextureImage2D_BGRAu8_32(upload_args(1, 0, 1, 4, 1)),
     (s) => s.FromWasmAllocTextureImage2D_Ru8(upload_args(1, 1.5, 1, 4, 2)),
+    (s) => s.FromWasmAllocTextureImage2D_Rf32(upload_args(1, 2, 2, 4, 3)),
     (s) => s.FromWasmAllocTextureImage2D_RGBAf32(
       upload_args(1, Number.MAX_SAFE_INTEGER + 1, 1, 4, 4),
     ),
@@ -441,10 +465,22 @@ test("createTexture null/throw and R8 exceptions fail closed with alignment rest
   assert.equal(failed_update.textures[7]._render_target_valid, false);
 });
 
+test("32-bit float images take a linear sampler only with OES_texture_float_linear", () => {
+  for (const float_linear of [false, true]) {
+    const s = subject();
+    s.float_linear = float_linear;
+    s.FromWasmAllocTextureImage2D_Rf32(upload_args(1, 1, 1, 4, 1));
+    s.FromWasmAllocTextureImage2D_RGBAf32(upload_args(2, 1, 1, 4, 4));
+    s.FromWasmAllocTextureImage2D_Ru8(upload_args(3, 1, 1, 4, 1));
+    assert.deepEqual([1, 2, 3].map((id) => s.textures[id]._filterable), [float_linear, float_linear, true]);
+  }
+});
+
 test("same-size updates use sub-images without new allocation or device queries", () => {
   const variants = [
     ["FromWasmAllocTextureImage2D_BGRAu8_32", upload_args(1, 1, 1, 4, 1), 1],
     ["FromWasmAllocTextureImage2D_Ru8", upload_args(2, 3, 1, 4, 3), 1],
+    ["FromWasmAllocTextureImage2D_Rf32", upload_args(6, 3, 1, 4, 3), 1],
     ["FromWasmAllocTextureImage2D_RGBAf32", upload_args(3, 1, 1, 4, 4), 1],
     ["FromWasmAllocTextureCube_BGRAu8_32", upload_args(4, 1, 1, 4, 6), 6],
     // The first rect has no texture to go into, so the whole image allocates one.
@@ -951,4 +987,119 @@ test("only scratch color attachments are invalidated, after their pass, while it
   s.FromWasmBeginRenderTexture(scratch);
   delete gl.invalidateFramebuffer;
   assert.doesNotThrow(() => s.FromWasmBeginRenderTexture(plain));
+});
+
+const BC7 = 0x8e8c, BC5 = 0x8dbd, ASTC = 0x93b0;
+
+function compressed_subject(formats = [BC7, BC5, ASTC]) {
+  const s = subject(8192);
+  s.webgl_limits.max_array_texture_layers = 256;
+  s.compressed_formats = formats;
+  return s;
+}
+
+test("a compressed chain goes up block for block down to 1x1", () => {
+  const s = compressed_subject();
+  const gl = s.gl;
+  // 12x20, 6x10, 3x5, 1x2, 1x1: 15, 6, 2, 1, 1 blocks.
+  const image = { ...upload_args(1, 12, 20, 32, 400), format: 0, mip_levels: 5 };
+  s.FromWasmAllocTextureCompressed2D(image);
+  assert.deepEqual(gl.calls.storage, [[gl.TEXTURE_2D, 5, BC7, 12, 20]]);
+  assert.deepEqual(gl.calls.blocks.map(([target, level, x, y, w, h, format, , at, len]) => [target, level, x, y, w, h, format, at, len]), [
+    [gl.TEXTURE_2D, 0, 0, 0, 12, 20, BC7, 0, 240],
+    [gl.TEXTURE_2D, 1, 0, 0, 6, 10, BC7, 240, 96],
+    [gl.TEXTURE_2D, 2, 0, 0, 3, 5, BC7, 336, 32],
+    [gl.TEXTURE_2D, 3, 0, 0, 1, 2, BC7, 368, 16],
+    [gl.TEXTURE_2D, 4, 0, 0, 1, 1, BC7, 384, 16],
+  ]);
+  const view = gl.calls.blocks[0][7];
+  assert.deepEqual([view.buffer === s.memory.buffer, view.byteOffset, view.length], [true, 32, 400], "read in place");
+  const parameter = (key) => gl.calls.parameters.filter(p => p[1] === key).map(p => p[2]);
+  assert.deepEqual(parameter(gl.TEXTURE_MAX_LEVEL), [4]);
+  assert.deepEqual(parameter(gl.TEXTURE_MIN_FILTER), [gl.LINEAR_MIPMAP_LINEAR]);
+  assert.deepEqual(parameter(gl.TEXTURE_WRAP_S), [gl.CLAMP_TO_EDGE]);
+  assert.equal(gl.calls.mipmaps.length, 0);
+  assert.equal(s.textures[1]._filterable, true);
+
+  // One level (levels asked past the chain are cut to it) filters without mips.
+  s.FromWasmAllocTextureCompressed2D({ ...upload_args(2, 4, 4, 32, 16), format: 1, mip_levels: 1 });
+  assert.deepEqual(gl.calls.storage.at(-1), [gl.TEXTURE_2D, 1, BC5, 4, 4]);
+  assert.equal(parameter(gl.TEXTURE_MIN_FILTER).at(-1), gl.LINEAR);
+  s.FromWasmAllocTextureCompressed2D({ ...upload_args(3, 4, 4, 32, 48), format: 2, mip_levels: 9 });
+  assert.deepEqual(gl.calls.storage.at(-1), [gl.TEXTURE_2D, 3, ASTC, 4, 4]);
+});
+
+test("a compressed array reads each layer's levels from its layer-major chain", () => {
+  const s = compressed_subject();
+  const gl = s.gl;
+  // 8x4 and 4x2 (2 and 1 blocks) of three layers, each layer's chain 48 bytes.
+  s.FromWasmAllocTextureCompressedArray({ ...upload_args(1, 8, 4, 16, 144), layers: 3, format: 2, mip_levels: 2 });
+  assert.deepEqual(gl.calls.storage, [[gl.TEXTURE_2D_ARRAY, 2, ASTC, 8, 4, 3]]);
+  assert.deepEqual(gl.calls.blocks.map(([target, level, , , layer, w, h, depth, format, , at, len]) => [target, level, layer, w, h, depth, format, at, len]), [
+    [gl.TEXTURE_2D_ARRAY, 0, 0, 8, 4, 1, ASTC, 0, 32],
+    [gl.TEXTURE_2D_ARRAY, 1, 0, 4, 2, 1, ASTC, 32, 16],
+    [gl.TEXTURE_2D_ARRAY, 0, 1, 8, 4, 1, ASTC, 48, 32],
+    [gl.TEXTURE_2D_ARRAY, 1, 1, 4, 2, 1, ASTC, 80, 16],
+    [gl.TEXTURE_2D_ARRAY, 0, 2, 8, 4, 1, ASTC, 96, 32],
+    [gl.TEXTURE_2D_ARRAY, 1, 2, 4, 2, 1, ASTC, 128, 16],
+  ]);
+  assert.equal(s.textures[1]._texture_target, gl.TEXTURE_2D_ARRAY);
+  // One layer is an array too.
+  s.FromWasmAllocTextureCompressedArray({ ...upload_args(2, 4, 4, 16, 16), layers: 1, format: 0, mip_levels: 1 });
+  assert.equal(s.textures[2]._texture_target, gl.TEXTURE_2D_ARRAY);
+});
+
+test("immutable compressed storage updates in place and is replaced by any other image", () => {
+  const s = compressed_subject();
+  const gl = s.gl;
+  const image = { ...upload_args(1, 8, 8, 16, 64), format: 0, mip_levels: 1 };
+  s.FromWasmAllocTextureCompressed2D(image);
+  const first = s.textures[1];
+  s.FromWasmAllocTextureCompressed2D(image);
+  assert.equal(s.textures[1], first);
+  assert.deepEqual([gl.calls.storage.length, gl.calls.blocks.length], [1, 2]);
+
+  // Another size, format, level count, target or kind of image: a new object each time.
+  const writers = [
+    () => s.FromWasmAllocTextureCompressed2D({ ...image, width: 4 }),
+    () => s.FromWasmAllocTextureCompressed2D({ ...image, width: 4, format: 2 }),
+    () => s.FromWasmAllocTextureCompressed2D({ ...image, width: 4, format: 2, mip_levels: 2 }),
+    () => s.FromWasmAllocTextureCompressedArray({ ...image, layers: 1 }),
+    () => s.FromWasmAllocTextureImage2D_BGRAu8_32(upload_args(1, 2, 2, 16, 4)),
+    () => s.FromWasmAllocTextureCompressed2D(image),
+    () => s.FromWasmBeginRenderTexture(render_target_args(1, 8, 8)),
+    () => s.FromWasmAllocTextureCompressed2D(image),
+  ];
+  for (const write of writers) {
+    const old = s.textures[1];
+    write();
+    assert.notEqual(s.textures[1], old);
+    assert.equal(gl.calls.deleted.at(-1), old);
+    assert.equal(s.textures[1]._render_target_valid, true);
+  }
+  assert.equal(gl.calls.deleted.length, writers.length);
+});
+
+test("compressed uploads the context or the data cannot serve are rejected before any GL call", () => {
+  const image = { ...upload_args(1, 8, 8, 16, 64), format: 0, mip_levels: 1 };
+  const cases = [
+    [{ ...image }, [null, BC5, ASTC]],
+    [{ ...image, format: 3 }],
+    [{ ...image, width: 6 }],
+    [{ ...image, mip_levels: 2 }],
+    [{ ...image, width: 0 }],
+    [{ ...image, width: 16384 }],
+    [{ ...image, data: { ptr: 8160, len: 64 } }],
+  ];
+  for (const [args, formats] of cases) {
+    const s = compressed_subject(formats);
+    s.FromWasmAllocTextureCompressed2D(args);
+    assert.deepEqual([s.gl.calls.create, s.gl.calls.storage.length], [0, 0], JSON.stringify(args));
+    assert.ok(s._invalid_texture_upload_ids.has(1));
+  }
+  for (const layers of [0, 257, undefined, 3]) {
+    const s = compressed_subject();
+    s.FromWasmAllocTextureCompressedArray({ ...image, width: 4, height: 4, layers });
+    assert.equal(s.gl.calls.create, 0, `${layers} layers`);
+  }
 });

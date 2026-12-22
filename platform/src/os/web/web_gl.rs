@@ -1,9 +1,10 @@
 use crate::{
     cx::Cx,
     draw_list::DrawListId,
-    draw_pass::{DrawPassClearColor, DrawPassClearDepth, DrawPassId},
+    draw_pass::{CxDrawPassParent, DrawPassClearColor, DrawPassClearDepth, DrawPassId},
     draw_shader::{CxDrawShaderCode, CxDrawShaderMapping, DrawShaderBlendOp, DrawShaderColorFormat, DrawShaderInputs},
     draw_vars::DRAW_CALL_TEXTURE_SLOTS,
+    event::DisplayRotation,
     makepad_math::*,
     makepad_wasm_bridge::*,
     os::cx_shared::{sampled_picture, PassPaintOutcome},
@@ -252,20 +253,36 @@ impl Cx {
         let rect = self.get_pass_rect(draw_pass_id, dpi).unwrap();
         let (w, h) = Self::pass_pixel_size(rect.size, dpi);
         let pass = &self.passes[draw_pass_id];
-        let canvas = matches!(pass.parent, crate::draw_pass::CxDrawPassParent::Window(_));
+        let canvas = matches!(pass.parent, CxDrawPassParent::Window(_));
         // The default canvas framebuffer has a depth buffer of its own.
         let reset = self.depth_reset_for_pass(draw_pass_id, canvas, canvas || pass.depth_texture.is_some());
         self.webgl_compile_draw_list_shaders(draw_list_id, reset);
+        let turn = self.canvas_display_rotation(draw_pass_id);
         let mut outcome = PassPaintOutcome::default();
         self.render_view_clipped(draw_pass_id, draw_list_id, pass_uniforms, zbias, zbias_step,
-            (rect.pos.x as f32, rect.pos.y as f32, dpi as f32), [w as f32, h as f32], None, reset, &mut outcome);
+            (rect.pos.x as f32, rect.pos.y as f32, dpi as f32), [w as f32, h as f32], turn, None, reset, &mut outcome);
         outcome
+    }
+
+    /// The turn a window pass's picture takes on the canvas (`WindowGeom::display_rotation`):
+    /// the canvas keeps its size and the pass is drawn turned, its projection
+    /// (`DrawPassUniforms::on_display`) and scissors alike. Upright for a texture pass, whose
+    /// picture turns with whatever draws it, and while XR presents.
+    fn canvas_display_rotation(&self, draw_pass_id: DrawPassId) -> DisplayRotation {
+        let CxDrawPassParent::Window(window_id) = self.passes[draw_pass_id].parent else {
+            return DisplayRotation::Upright;
+        };
+        if !self.windows.is_valid(window_id) {
+            return DisplayRotation::Upright;
+        }
+        let geom = &self.windows[window_id].window_geom;
+        if geom.xr_is_presenting { DisplayRotation::Upright } else { geom.display_rotation }
     }
 
     #[allow(clippy::too_many_arguments)]
     fn render_view_clipped(
         &mut self, draw_pass_id: DrawPassId, draw_list_id: DrawListId, pass_uniforms: WUniformRange,
-        zbias: &mut f32, zbias_step: f32, pass_px: (f32, f32, f32), viewport: [f32; 2],
+        zbias: &mut f32, zbias_step: f32, pass_px: (f32, f32, f32), viewport: [f32; 2], turn: DisplayRotation,
         inherited: Option<[f32; 4]>, reset: Option<DrawListId>, outcome: &mut PassPaintOutcome,
     ) {
         let scissor = self.draw_lists[draw_list_id].list_scissor(inherited, pass_px, viewport);
@@ -314,10 +331,10 @@ impl Cx {
                 // list reported. See `CxDrawList::zbias_hold`.
                 if let Some(steps) = self.draw_lists[sub_list_id].zbias_hold {
                     let mut held = *child_zbias;
-                    self.render_view_clipped(draw_pass_id, sub_list_id, pass_uniforms, &mut held, 0.0, pass_px, viewport, scissor, reset, outcome);
+                    self.render_view_clipped(draw_pass_id, sub_list_id, pass_uniforms, &mut held, 0.0, pass_px, viewport, turn, scissor, reset, outcome);
                     *child_zbias += steps as f32 * zbias_step;
                 } else {
-                    self.render_view_clipped(draw_pass_id, sub_list_id, pass_uniforms, child_zbias, zbias_step, pass_px, viewport, scissor, reset, outcome);
+                    self.render_view_clipped(draw_pass_id, sub_list_id, pass_uniforms, child_zbias, zbias_step, pass_px, viewport, turn, scissor, reset, outcome);
                 }
             } else {
                 // the reader serial of this pass: it submits after its walk
@@ -615,7 +632,9 @@ impl Cx {
                     .put_scope(shader_index, sh.mapping.scope_uniforms_gen, &sh.mapping.scope_uniforms_buf)
                     .into();
                 self.os.from_wasm(FromWasmDrawCall {
-                    scissor: draw_scissor(draw_call.options.scissor, scissor),
+                    // Clipped in the picture's pixels, then turned onto the canvas's.
+                    scissor: draw_scissor(draw_call.options.scissor, scissor)
+                        .map(|rect| turn.scissor_to_display(rect, viewport)),
                     instance_ranges,
                     custom_uniforms: sh
                         .mapping
@@ -687,7 +706,7 @@ impl Cx {
         }
         if self.draw_lists[draw_list_id].hard_clip.is_some() {
             if let Some(reset) = reset {
-                self.render_view_clipped(draw_pass_id, reset, pass_uniforms, &mut 0.0, 0.0, pass_px, viewport, scissor, None, outcome);
+                self.render_view_clipped(draw_pass_id, reset, pass_uniforms, &mut 0.0, 0.0, pass_px, viewport, turn, scissor, None, outcome);
             }
         }
         // a list that recorded fewer items lets go of the discarded tail's rows
@@ -768,7 +787,7 @@ impl Cx {
                         });
                     }
                     // Block-compressed chains go up as they are, to a driver that reports the
-                    // format (GpuInfo::texture_bc7 / texture_astc4x4 are WebGPU's only).
+                    // format (GpuInfo::texture_bc7 / texture_astc4x4).
                     TextureFormat::VecMipCompressed {
                         width,
                         height,
@@ -776,7 +795,7 @@ impl Cx {
                         data: Some(data),
                         max_level,
                         ..
-                    } if os.gpu_backend == WebGpuBackend::WebGpu => {
+                    } => {
                         let data = data.as_slice();
                         os.pre_pass_uploads.from_wasm(FromWasmAllocTextureCompressed2D {
                             texture_id: texture_id.0,
@@ -796,7 +815,7 @@ impl Cx {
                         data: Some(data),
                         max_level,
                         ..
-                    } if os.gpu_backend == WebGpuBackend::WebGpu => {
+                    } => {
                         os.pre_pass_uploads.from_wasm(FromWasmAllocTextureCompressedArray {
                             texture_id: texture_id.0,
                             width: *width,
@@ -818,6 +837,22 @@ impl Cx {
                             width: *width,
                             height: *height,
                             data: WasmPtrU8::new(match data {
+                                Some(data) => data,
+                                None => return,
+                            }),
+                        });
+                    }
+                    TextureFormat::VecRf32 {
+                        width,
+                        height,
+                        data,
+                        ..
+                    } => {
+                        os.pre_pass_uploads.from_wasm(FromWasmAllocTextureImage2D_Rf32 {
+                            texture_id: texture_id.0,
+                            width: *width,
+                            height: *height,
+                            data: WasmPtrF32::new(match data {
                                 Some(data) => data,
                                 None => return,
                             }),
@@ -1021,8 +1056,11 @@ impl Cx {
         let mut zbias = 0.0;
         let zbias_step = self.passes[draw_pass_id].zbias_step;
 
+        // The canvas keeps its size when the picture turns: the turn is the uploaded
+        // projection's alone, so the pass's own uniforms stay the picture's.
+        let turn = self.canvas_display_rotation(draw_pass_id);
         let pass_uniforms = self.os.uniforms
-            .put_f32s(self.passes[draw_pass_id].pass_uniforms.as_slice())
+            .put_f32s(self.passes[draw_pass_id].pass_uniforms.on_display(turn).as_slice())
             .into();
         let outcome = self.render_view(draw_pass_id, draw_list_id, pass_uniforms, &mut zbias, zbias_step);
         let serial = self.textures.1.serials.submit();
@@ -1902,6 +1940,7 @@ fn repaint_uploads_sampled_pixels_and_geometry_before_opening_the_pass() {
     });
     mapping.instances.total_slots = 1;
     mapping.textures.push(DrawShaderTextureInput { id: LiveId(1), tex_type: TextureType::Texture2d });
+    mapping.textures.push(DrawShaderTextureInput { id: LiveId(2), tex_type: TextureType::Texture2d });
     let index = cx.draw_shaders.shaders.len();
     cx.draw_shaders.shaders.push(CxDrawShader { debug_id: LiveId(0), pipeline_id: Some(0), mapping });
     let geometry = Geometry::new(&mut cx);
@@ -1913,6 +1952,10 @@ fn repaint_uploads_sampled_pixels_and_geometry_before_opening_the_pass() {
     vars.draw_shader_id = Some(DrawShaderId { index });
     vars.geometry_id = Some(geometry.geometry_id());
     vars.set_texture(0, &texture);
+    let single = Texture::new_with_format(&mut cx, TextureFormat::VecRf32 {
+        width: 3, height: 2, data: Some(vec![0.5; 6]), updated: TextureUpdated::Full,
+    });
+    vars.set_texture(1, &single);
     let gen = cx.next_uniform_gen();
     let item = cx.draw_lists[list.id()].append_draw_call(cx.redraw_id, &cx.draw_shaders[index], &vars, 0.0, gen);
     item.instances.as_mut().unwrap().push(1.0);
@@ -1924,12 +1967,19 @@ fn repaint_uploads_sampled_pixels_and_geometry_before_opening_the_pass() {
     let mut ids = Vec::new();
     while !reader.was_last_block() {
         let start = reader.u32_offset;
-        ids.push(LiveId(reader.read_u64()));
+        let id = LiveId(reader.read_u64());
+        ids.push(id);
         // FromWasm message lengths are relative, in u64 words.
-        reader.u32_offset = start + reader.read_u32() as usize * 2;
+        let next = start + reader.read_u32() as usize * 2;
+        if id == FromWasmAllocTextureImage2D_Rf32::live_id() {
+            let [texture_id, width, height, _ptr, len] = std::array::from_fn(|_| reader.read_u32());
+            assert_eq!([texture_id as usize, width as usize, height as usize, len as usize], [single.texture_id().0, 3, 2, 6]);
+        }
+        reader.u32_offset = next;
     }
     let position = |id| ids.iter().position(|&x| x == id).unwrap();
     let begin = position(FromWasmBeginRenderTexture::live_id());
+    assert!(position(FromWasmAllocTextureImage2D_Rf32::live_id()) < begin);
     assert!(position(FromWasmAllocTextureImage2D_RGBAf32::live_id()) < begin);
     assert!(position(FromWasmAllocArrayBuffer::live_id()) < begin);
     assert!(position(FromWasmAllocIndexBuffer::live_id()) < begin);
