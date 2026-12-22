@@ -572,12 +572,26 @@ impl ScriptVm<'_> {
         if let Some(value) = <T as ScriptHook>::on_custom_to_value(this, self) {
             return value;
         }
-        let proto = T::script_proto(self).into();
-        if self.heap().allocation_error_pending() { return NIL; }
+        let proto = T::script_proto(self);
+        match self.script_derive_object(proto) {
+            Ok(obj) => {
+                this.script_to_value_props(self, obj);
+                obj.into()
+            }
+            Err(value) => value,
+        }
+    }
+
+    /// The object `script_derive_to_value` fills: a new one with proto `proto`,
+    /// or, when the heap is out of memory, the value to return instead. Out of
+    /// line, so every derived struct shares one body.
+    #[doc(hidden)]
+    #[inline(never)]
+    pub fn script_derive_object(&mut self, proto: ScriptValue) -> Result<ScriptObject, ScriptValue> {
+        if self.heap().allocation_error_pending() { return Err(NIL); }
         let obj = self.new_with_proto_of(proto);
-        if self.heap().allocation_error_pending() { return obj.into(); }
-        this.script_to_value_props(self, obj);
-        obj.into()
+        if self.heap().allocation_error_pending() { return Err(obj.into()); }
+        Ok(obj)
     }
 
     /// A run of `#[live]` / `#[apply_default]` fields of `script_to_value_props`: `obj.ids[i] =

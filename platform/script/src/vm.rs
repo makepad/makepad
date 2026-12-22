@@ -4795,6 +4795,7 @@ impl ScriptVmBase {
     pub fn body_module_read(&self, index: usize) -> ScriptModuleRead<'_> {
         ScriptModuleRead { bodies: self.code.bodies.borrow(), index }
     }
+    #[relax_api(run)]
     pub fn thread_is_paused(&self, index: usize) -> Option<bool> { self.threads.get(index).map(|t| t.is_paused()) }
 
     #[inline(never)]

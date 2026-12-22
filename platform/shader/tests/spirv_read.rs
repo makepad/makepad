@@ -53,6 +53,59 @@ fn passthrough_draw_and_fullscreen_blit() {
 }
 
 #[test]
+fn draw_depth_binding_follows_live_depth_clip() {
+    use makepad_shader::shader_ids::ShaderTypeId;
+    use makepad_shader::shader_ir_draw::{draw_pick_spirv_result, draw_spirv};
+    use makepad_shader::shader_output::{ShaderIo, ShaderIoKind, ShaderOutput};
+    use makepad_shader::shader_schema::{ShaderTypeData, ShaderTypeKind, ShaderVec};
+    use makepad_shader::shader_types::ShaderTypes;
+
+    struct Types(ShaderTypeData);
+    impl ShaderTypes for Types {
+        fn type_data(&self, ty: ShaderTypeId) -> &ShaderTypeData {
+            assert_eq!(ty, ShaderTypeId(1));
+            &self.0
+        }
+    }
+    let types = Types(ShaderTypeData::new(None, ShaderTypeKind::Vec(ShaderVec::Vec4f)));
+    let mut out = ShaderOutput::default();
+    for (kind, name) in [(ShaderIoKind::DynInstance, id!(tint)), (ShaderIoKind::FragmentOutput(0), id!(color))] {
+        out.io.push(ShaderIo { kind, name, ty: ShaderTypeId(1), buffer_index: None, instance_lane: None });
+    }
+    let mat = out.ir.ty(IrTy::Mat(4, 4));
+    let pass = out.ir.synthetic_struct("DrawPass", vec![
+        IrField { name: id!(depth_projection), ty: mat }, IrField { name: id!(depth_view), ty: mat },
+    ]);
+    let pass = out.ir.global(IrGlobalKind::Io(IrIo::UniformBuffer), id!(draw_pass), pass);
+    out.ir.globals[pass as usize].binding = Some(0);
+    let v4 = out.ir.vec_ty(4, IrScalar::F32);
+    let tint = out.ir.global(IrGlobalKind::Io(IrIo::DynInstance), id!(tint), v4);
+    let color = out.ir.global(IrGlobalKind::Io(IrIo::FragmentOutput(0)), id!(color), v4);
+    let mut f = IrFunction::new("io_fragment".into(), TY_VOID);
+    let value = f.expr(ExprKind::Global(tint), v4);
+    let one = f.expr(ExprKind::Lit(IrLit::F32(1.0)), TY_F32);
+    let world = f.expr(ExprKind::Construct(vec![one; 4]), v4);
+    let clipped = f.expr(ExprKind::DepthClip(world, value, one), v4);
+    let dst = f.expr(ExprKind::Global(color), v4);
+    out.ir.functions.push(f);
+    for live in [false, true] {
+        out.ir.functions[0].body = vec![Stmt::Assign(dst, if live { clipped } else { value }), Stmt::Return(NO_EXPR)];
+        let [window, xr] = draw_spirv(&out, &types).unwrap();
+        let pick = draw_pick_spirv_result(&out, &types);
+        let pick = pick.source(0).unwrap();
+        assert_eq!(pick.info.pick_binding, Some(5));
+        for (stage, arrayed) in [(&window, false), (&xr, true), (pick, false)] {
+            assert_eq!(stage.info.instance_binding, Some(4));
+            assert_eq!(stage.info.xr_depth_binding(), if live { 3 } else { u32::MAX });
+            let mut images = instructions(stage.fragment()).filter(|(op, _)| *op == OP_TYPE_IMAGE);
+            assert_eq!(images.next().map(|(_, a)| (a[3], a[4])), live.then_some((1, u32::from(arrayed))));
+            assert!(images.next().is_none());
+            assert_eq!(instructions(stage.fragment()).any(|(op, args)| op == OP_DECORATE && args[1..] == [DECO_BINDING, 3]), live);
+        }
+    }
+}
+
+#[test]
 fn interface_normalizes_ids_but_preserves_nested_layout() {
     let make = |shift, count, offset, binding| {
         let mut b = SpvBuilder::new();

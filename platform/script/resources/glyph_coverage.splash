@@ -572,51 +572,56 @@ mod.glyph_coverage.Feather = {
 }
 
 mod.glyph_coverage.AtlasCoverage = {
-    // ---- distance-field coverage from the glyph atlas. The shader declares `grayscale_texture` and
-    // `msdf_texture`, `atlas_plane` (which channel holds the field), `cutoff`, `radius`,
-    // `sdf_sharpness` and `sdf_luma_bias`.
-
-    sdf: fn(scale, p, color) {
+    // All four planes share the same atlas. A multi-channel glyph keeps
+    // its plain distance field in alpha.
+    gray_sample: fn(p, plane) {
         let sampled = self.grayscale_texture.sample(p)
-        let s = if self.atlas_plane < 0.5 {
+        let value = if plane < 0.5 {
             sampled.r
-        } else if self.atlas_plane < 1.5 {
+        } else if plane < 1.5 {
             sampled.g
-        } else if self.atlas_plane < 2.5 {
+        } else if plane < 2.5 {
             sampled.b
         } else {
             sampled.a
         }
-        let safe_scale = max(scale, 0.0001)
-        let luma = dot(color.rgb, vec3(0.299, 0.587, 0.114))
-        var a = clamp(
-            (s - (1.0 - self.cutoff)) * self.radius / safe_scale * self.sdf_sharpness + 0.5,
-            0.0,
-            1.0,
-        )
-        let bias = (0.5 - luma) * self.sdf_luma_bias
-        // Light text lifts coverage by a constant: not where there is none, or
-        // every glyph cell shows as a faint quad over the scene.
-        if a > self.sdf_luma_bias * 0.5 {
-            a = clamp(a - bias, 0.0, 1.0)
-        }
-        return a
+        return value
     }
 
-    msdf: fn(scale, p, color) {
-        let s = self.msdf_texture.sample(p)
-        let dist = s.a
-        let safe_scale = max(scale, 0.0001)
-        let luma = dot(color.rgb, vec3(0.299, 0.587, 0.114))
-        var a = clamp(
-            (dist - (1.0 - self.cutoff)) * self.radius / safe_scale * self.sdf_sharpness + 0.5,
-            0.0,
-            1.0,
-        )
-        let bias = (0.5 - luma) * self.sdf_luma_bias
-        if a > self.sdf_luma_bias * 0.5 {
-            a = clamp(a - bias, 0.0, 1.0)
+    field_tap: fn(p, plane, sharpness) {
+        let dist = self.gray_sample(p, plane) - (1.0 - self.cutoff)
+        return clamp(dist * sharpness + 0.5, 0.0, 1.0)
+    }
+
+    field_coverage: fn(scale, p, color, plane, lo, hi) {
+        let sharpness = self.radius * self.sdf_sharpness / max(scale, 0.0001)
+        var a = 0.0
+        if scale > 1.25 {
+            // Four rotated grid samples. Integrate each over half a pixel
+            // before averaging, keeping every tap inside this glyph's slot.
+            let dx = dFdx(p)
+            let dy = dFdy(p)
+            let u = dx * 0.375 + dy * 0.125
+            let v = dy * 0.375 - dx * 0.125
+            let k = sharpness * 2.0
+            a = self.field_tap(clamp(p + u, lo, hi), plane, k)
+            a = a + self.field_tap(clamp(p - u, lo, hi), plane, k)
+            a = a + self.field_tap(clamp(p + v, lo, hi), plane, k)
+            a = a + self.field_tap(clamp(p - v, lo, hi), plane, k)
+            a = a * 0.25
+        } else {
+            a = self.field_tap(clamp(p, lo, hi), plane, sharpness)
         }
-        return a
+        let luma = dot(color.rgb, vec3(0.299, 0.587, 0.114))
+        let bias = (0.5 - luma) * self.sdf_luma_bias
+        return clamp(a - bias * smoothstep(0.0, 0.08, a), 0.0, 1.0)
+    }
+
+    // The boot glyph supplies texel bounds directly. DrawText has varying UV bounds.
+    sdf: fn(scale, p, color) {
+        let size = self.grayscale_texture.size()
+        let lo = (self.uv.xy + vec2(0.5)) / size
+        let hi = (self.uv.zw - vec2(0.5)) / size
+        return self.field_coverage(scale, p, color, self.atlas_plane, lo, hi)
     }
 }

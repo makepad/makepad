@@ -31,6 +31,7 @@ pub struct IrDrawInfo {
     pub dyn_uniform_binding: u32,
     pub texture_binding_base: u32,
     pub sampler_binding_base: u32,
+    /// Vulkan uses `u32::MAX` when the draw has no XR depth descriptor.
     pub xr_depth_binding: u32,
     pub instance_binding: Option<u32>,
     pub geometry_slots: usize,
@@ -50,8 +51,7 @@ pub const SAMPLER_TEXTURE_MASKS: usize = 16;
 /// The layout [`build_draw_entries`] gives a draw: its bindings and its geometry inputs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum DrawEntryTarget {
-    /// Vulkan SPIR-V: one descriptor set, the geometry record words as float attributes and
-    /// the XR depth texture always declared (the HAL binds it on every draw).
+    /// Vulkan SPIR-V: one descriptor set and the geometry record words as float attributes.
     #[default]
     Vulkan,
     /// WGSL with Vulkan's binding numbers, all in `@group(0)`.
@@ -703,24 +703,16 @@ pub fn build_draw_entries(output: &ShaderOutput, ir: &mut IrModule, types: &impl
     }
     info.texture_binding_base = texture_base.unwrap_or(0);
     info.sampler_binding_base = sampler_base.unwrap_or(0);
-    info.xr_depth_binding = next;
-    let depth_tex = if xr { TextureType::TextureDepthArray } else { TextureType::TextureDepth };
-    let dt = ir.ty(IrTy::Texture(depth_tex));
-    // Vulkan declares the XR depth texture on every draw; WGSL only where `depth_clip` reads it.
-    let xr_depth = match target.is_wgsl() && !depth_clip_used(ir) {
-        true => None,
-        // Both variants keep one global (the type follows the variant).
-        false => Some(match ir.find_global(IrGlobalKind::XrDepth, id!(tex_xr_depth)) {
-            Some(g) => {
-                ir.globals[g as usize].ty = dt;
-                g
-            }
-            None => ir.global(IrGlobalKind::XrDepth, id!(tex_xr_depth), dt),
-        }),
-    };
-    if let Some(g) = xr_depth {
+    let xr_depth = if depth_clip_used(ir) {
+        let depth_tex = if xr { TextureType::TextureDepthArray } else { TextureType::TextureDepth };
+        let dt = ir.ty(IrTy::Texture(depth_tex));
+        let g = ir.global(IrGlobalKind::XrDepth, id!(tex_xr_depth), dt);
+        ir.globals[g as usize].ty = dt;
         ir.globals[g as usize].binding = Some(next);
-    }
+        Some(g)
+    } else { None };
+    // Keep the reserved slot for instance numbering and the one-group WGSL layout.
+    info.xr_depth_binding = if xr_depth.is_some() || target.is_wgsl() { next } else { u32::MAX };
     let instance_binding = match webgpu {
         true => WEBGPU_INSTANCE_BINDING,
         false => crate::shader_ir_wgsl::wgsl_instance_binding(next),
@@ -1200,9 +1192,6 @@ fn xr_clip_volume(b: &mut Bld, world: u32, vec4: TyId, vec3: TyId, mat4: TyId) {
 /// `depth_clip(world, color, clip)` as an IR function (the XR depth clip:
 /// fragments behind the XR depth texture are discarded).
 fn build_depth_clip(ir: &mut IrModule, xr: bool, xr_depth: GlobalId, view_id: GlobalId) {
-    if !depth_clip_used(ir) {
-        return;
-    }
     let vec4 = ir.vec_ty(4, IrScalar::F32);
     let vec3 = ir.vec_ty(3, IrScalar::F32);
     let vec2u = ir.vec_ty(2, IrScalar::U32);
