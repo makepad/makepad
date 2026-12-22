@@ -229,6 +229,45 @@ fn clustered_daylight_and_primitive_paint_do_not_rekey_static_lighting() {
 }
 
 #[test]
+fn realtime_world_casters_keep_fixed_shapes_separate_from_live_parts() {
+    let mut r = Renderer::default();
+    r.set_clustered_lighting(true);
+    r.set_gpu_lightmap_mode(crate::GpuLightmapMode::Realtime);
+    let mut world = World::new();
+    let mut cx = Cx::new(Box::new(|_, _| {}));
+    for id in 1..=2 {
+        world.push_entity(Entity {
+            id, pos: vec3f(id as f32, 0.0, 0.0), bake_skip: id == 2,
+            half: Vec3f::all(1.0), color: Vec4f::all(1.0), ..Default::default()
+        }).unwrap();
+        world.parts.push(makepad_scene::Part {
+            id, owner: 1, animated: id == 2, offset: vec3f(0.0, id as f32, 0.0),
+            half: Vec3f::all(0.5), color: Vec4f::all(1.0), ..Default::default()
+        });
+    }
+    let mut live = Vec::new();
+    r.append_unbaked_world_casters(&mut cx, &world, &mut live);
+    assert_eq!((r.csm_world_primitives.len(), live.len()), (2, 2));
+    let fixed = r.csm_world_primitives.as_ptr();
+    let before = live[1].transform;
+    world.parts[1].offset.y += 1.0;
+    world.entities[1].pos.x += 3.0;
+    world.mark_paint_dirty();
+    live.clear();
+    r.append_unbaked_world_casters(&mut cx, &world, &mut live);
+    assert_eq!(r.csm_world_primitives.as_ptr(), fixed);
+    assert_eq!(live.len(), 2);
+    assert_eq!(live[0].transform.v[12], 5.0);
+    assert_eq!(live[1].transform.v[13], before.v[13] + 1.0);
+    world.entities[0].hidden = true;
+    world.mark_render_dirty();
+    live.clear();
+    r.append_unbaked_world_casters(&mut cx, &world, &mut live);
+    assert!(r.csm_world_primitives.is_empty());
+    assert_eq!(live.len(), 1);
+}
+
+#[test]
 fn pbr_material_policy_defaults_on_and_can_be_disabled() {
     let mut renderer = Renderer::default();
     assert!(renderer.pbr_materials_enabled());
@@ -415,7 +454,7 @@ fn entering_a_realm_clears_world_identity_but_preserves_device_policy() {
     settings.max_probes = 19;
     renderer.set_bake_settings(settings);
 
-    renderer.slab_key = Some((1, 1, 1));
+    renderer.slab_key = Some((1, 1, 1, 1));
     renderer.slab_instance_count = 23;
     renderer.terrain_revision = 1;
     renderer.water.bed_key = Some((1, 1));

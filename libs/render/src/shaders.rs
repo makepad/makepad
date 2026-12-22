@@ -55,6 +55,7 @@ pub(crate) const SCRIPT_MOD_STEPS: &[crate::ScriptModStep] = &[
     ("shaders: world", world::script_mod),
     // The planar mirror's sampling, which the water and the reflections' apply spread.
     ("shaders: planar mirror", crate::planar_mirror::script_mod),
+    ("shaders: scene captures", crate::scene_captures::script_mod),
     ("shaders: water", water::script_mod),
     ("shaders: lm_depth", lm_depth::script_mod),
     ("shaders: lm_gather", lm_gather::script_mod),
@@ -808,6 +809,24 @@ pub struct DrawSceneWater {
 // applies throughout: ONLY #[live] instance lanes after the DrawVars deref,
 // vec4/mat4-packed (the DrawSceneFirework ABI lesson).
 // ---------------------------------------------------------------------------
+
+/// Rigid casters inside a sun or lamp tile. Each row is a world transform.
+#[derive(Script, ScriptHook)]
+#[repr(C)]
+pub struct DrawLmRigidDepth {
+    #[deref]
+    pub draw_vars: DrawVars,
+    #[live]
+    pub transform: Mat4f,
+}
+
+/// Static mask and directional card draws reuse the rigid transform rows.
+#[derive(Script, ScriptHook)]
+#[repr(C)]
+pub struct DrawLmRigidDepthCutout {
+    #[deref]
+    pub depth: DrawLmRigidDepth,
+}
 
 /// Sun-view depth pass: geometry from a region's fitted ortho sun camera.
 /// `sun_r*` are the camera rows: dot(row.xyz, world) + row.w = ndc x/y/z01.
@@ -1716,9 +1735,9 @@ pub(crate) mod shader_registration_tests {
     #[test]
     fn the_stand_in_caster_cuts_by_filtered_coverage_alone() {
         let source = include_str!("shaders/lm_depth.rs");
-        let block = &source[source.find("mod.draw.DrawLmSunDepthImpostor =").expect("stand-in caster")..];
+        let block = &source[source.find("mod.draw.ShadowCard =").expect("stand-in caster")..];
         let block = &block[..block.find("\n    mod.draw.").expect("the next caster")];
-        let pixel = &block[block.find("pixel: fn()").expect("stand-in pixel")..];
+        let pixel = &block[block.find("card_pixel: fn()").expect("stand-in pixel")..];
         assert!(pixel.contains("if self.tex.sample(self.v_uv).w < 0.5 {"), "the coverage cutoff");
         assert_eq!(pixel.matches("discard()").count(), 2, "only the tile clip and the coverage cutoff discard");
         assert!(!pixel.contains("tex.size()") && !pixel.contains("floor("), "no per-atlas-texel hash");
@@ -1984,6 +2003,7 @@ pub(crate) mod shader_registration_tests {
                 ("foliage", script_eval!(vm, {mod.shader.test_compile_draw_errors(mod.draw.DrawSceneFoliageLit)})),
                 ("impostor", script_eval!(vm, {mod.shader.test_compile_draw_errors(mod.draw.DrawSceneImpostor)})),
                 ("local shadow skin", script_eval!(vm, {mod.shader.test_compile_draw_errors(mod.draw.DrawLocalShadowSkinned)})),
+                ("rigid depth", script_eval!(vm, {mod.shader.test_compile_draw_errors(mod.draw.DrawLmRigidDepth)})),
                 ("sun depth", script_eval!(vm, {mod.shader.test_compile_draw_errors(mod.draw.DrawLmSunDepth)})),
                 ("sun impostor depth", script_eval!(vm, {mod.shader.test_compile_draw_errors(mod.draw.DrawLmSunDepthImpostor)})),
                 ("sun skin depth", script_eval!(vm, {mod.shader.test_compile_draw_errors(mod.draw.DrawLmSunDepthSkinned)})),
@@ -2182,6 +2202,7 @@ mod skin_ibl_tests {
             check_program!(vm, DrawSceneCity, pbr.skinned.draw_vars);
             check_program!(vm, DrawGlassPrefilter, draw_super.draw_vars);
             check_program!(vm, DrawGlassSeed, draw_super.draw_vars);
+            check_program!(vm, DrawLmRigidDepthCutout, depth.draw_vars);
             check_program!(vm, DrawLmSunDepthCutout, depth.draw_vars);
             check_program!(vm, DrawLmSunDepthSkinnedCutout, depth.draw_vars);
             check_program!(vm, DrawLmLampDepthCutout, depth.draw_vars);
@@ -2387,6 +2408,8 @@ mod skin_ibl_tests {
                 ("DrawSceneFoliageLit", script_eval!(vm, { mod.draw.DrawSceneFoliageLit })),
                 ("DrawSceneImpostor", script_eval!(vm, { mod.draw.DrawSceneImpostor })),
                 ("DrawSceneSkinnedGpu", script_eval!(vm, { mod.draw.DrawSceneSkinnedGpu })),
+                ("DrawLmRigidDepth", script_eval!(vm, { mod.draw.DrawLmRigidDepth })),
+                ("DrawLmRigidDepthCutout", script_eval!(vm, { mod.draw.DrawLmRigidDepthCutout })),
                 ("DrawLmSunDepth", script_eval!(vm, { mod.draw.DrawLmSunDepth })),
                 ("DrawLmSunDepthSkinned", script_eval!(vm, { mod.draw.DrawLmSunDepthSkinned })),
                 ("DrawLmLampDepth", script_eval!(vm, { mod.draw.DrawLmLampDepth })),
@@ -2399,6 +2422,15 @@ mod skin_ibl_tests {
                 let compiled = crate::shaders::compile_scene_webgl2(vm, program, name);
                 let view = compiled.view();
                 let info = view.glsl.unwrap_or_else(|| panic!("{name}: WebGL2 sources")).info();
+                if name == "DrawLmRigidDepthCutout" {
+                    assert_eq!(info.instance_slots, 16, "mask state must stay off the transform rows");
+                    assert!(view.glsl_fragment.contains("discard;"), "the masked draw cuts alpha");
+                    assert!(view.glsl_vertex.contains("card_view("), "stand-ins share the directional projection");
+                }
+                if name == "DrawLmRigidDepth" {
+                    assert_eq!(info.instance_slots, 16, "only the transform is per caster");
+                    assert!(!view.glsl_fragment.contains("discard"), "inside casters retain early depth rejection");
+                }
                 assert_eq!(info.instance_fetch_from, None, "{name}: {} instance floats leave the attributes", info.instance_slots);
                 assert!(!view.glsl_vertex.contains("mp_inst_data"), "{name}: the vertex stage reads the instance data texture");
             }

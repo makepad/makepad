@@ -40,7 +40,7 @@
 //   upsample, preserving the host's prepass surface hook and output size.
 
 //! A self-contained CORTAO chain: packed depth and normals → visibility → filter
-//! → (with history) the temporal resolve → (at half resolution) the upsample.
+//! → (with history) the temporal resolve → (at half resolution, or following the camera) the upsample.
 
 use super::params::*;
 use super::shaders::{
@@ -301,7 +301,7 @@ struct CortaoTargets {
     normals: Texture,
     raw: Texture,
     output: Texture,
-    /// Only Half allocates a separate, full-resolution output.
+    /// Only the upsample has a separate, full-resolution output.
     upsampled: Option<Texture>,
     /// The resolve's two (pack, geometry) RGBA16F target pairs, made on the
     /// first frame with history.
@@ -314,6 +314,7 @@ impl CortaoTargets {
         full_size: [u32; 2],
         [width, height]: [u32; 2],
         half: bool,
+        upsample: bool,
     ) -> Self {
         let atlas = CortaoAtlas::new(width, height);
         let atlas_size = TextureSize::Fixed {
@@ -332,7 +333,7 @@ impl CortaoTargets {
             half,
             atlas,
             history: None,
-            upsampled: half.then(|| {
+            upsampled: upsample.then(|| {
                 let [upsampled] = UPSAMPLE_COLORS.formats(TextureSize::Fixed {
                     width: full_size[0] as usize,
                     height: full_size[1] as usize,
@@ -363,6 +364,8 @@ pub struct CortaoPass {
     draw_upsample: Option<Box<DrawCortaoUpsample>>,
     upsample_source: Option<(DrawShaderId, u64)>,
     near: Option<CortaoNearLight>,
+    /// See [`CortaoPass::set_follow_camera`].
+    follow: bool,
     /// The half-size upsample cannot run here: the host prepass binds so many
     /// textures that it (two more) would not fit a draw call's slots, or its
     /// pipeline failed to build. Said once, then the chain stays Full.
@@ -528,6 +531,23 @@ impl CortaoPass {
         self.near = near;
     }
 
+    /// For a host whose picture is drawn a frame after the depth ([`CortaoDepth::Previous`]):
+    /// the upsample, which then runs at Full too, puts the pack where the picture shows its
+    /// surfaces, once [`CortaoPass::follow_camera`] says how the camera moved.
+    pub fn set_follow_camera(&mut self, on: bool) {
+        self.follow = on;
+    }
+
+    /// Of the last [`CortaoPass::run`]: the clip space the picture is drawn with from the view
+    /// space of its [`CortaoInput::camera`], for what stands still in the world.
+    pub fn follow_camera(&mut self, cx: &mut Cx, clip_from_view: &Mat4f) {
+        let (true, Some(draw), Some(stage)) = (self.follow, self.draw_upsample.as_mut(), self.stages.get(4)) else { return };
+        let list = Area::Rect(RectArea { draw_list_id: stage.list.id(), rect_id: 0, redraw_id: 0 });
+        let dv = &mut draw.draw_super.draw_vars;
+        dv.set_uniform_on_draw_list(cx, list, live_id!(u_clip_from_view), &clip_from_view.v);
+        dv.set_uniform_on_draw_list(cx, list, live_id!(u_pack), &[if self.near.is_some() { 1.0 } else { 0.0 }, 1.0, 0.0, 0.0]);
+    }
+
     /// Replace the prepass by a host-derived draw with surface callbacks.
     /// Half mirrors its surface hook into the upsample automatically.
     pub fn set_prepass_draw(&mut self, draw: Box<DrawCortaoPrepass>) {
@@ -610,6 +630,8 @@ impl CortaoPass {
         let dpi = cx.current_dpi_factor();
         let full_size @ [full_width, full_height] = frame_size(input.size, dpi)?;
         let half = !self.upsample_unfit && input.config.resolution.is_half(full_size);
+        let follow = !self.upsample_unfit && self.follow;
+        let upsample = half || follow;
         let [width, height] = if half {
             [full_width.div_ceil(2), full_height.div_ceil(2)]
         } else {
@@ -664,7 +686,7 @@ impl CortaoPass {
             self.pipelines_pending = !self.pipelines_failed;
             return None;
         }
-        if half {
+        if upsample {
             self.ensure_stages(cx.cx, 5);
             self.ready = self.prepare_upsample(cx.cx);
             if !self.ready {
@@ -685,13 +707,14 @@ impl CortaoPass {
         if self
             .targets
             .as_ref()
-            .is_none_or(|t| t.full_size != full_size || t.half != half)
+            .is_none_or(|t| t.full_size != full_size || t.half != half || t.upsampled.is_some() != upsample)
         {
             self.targets = Some(CortaoTargets::new(
                 cx.cx,
                 full_size,
                 [width, height],
                 half,
+                upsample,
             ));
             self.history_last = None;
         }
@@ -718,7 +741,7 @@ impl CortaoPass {
         if !input.history {
             self.stages[3].pass.withdraw(cx.cx);
         }
-        let after_resolve = if half {
+        let after_resolve = if upsample {
             self.stages[4].pass.draw_pass_id()
         } else {
             parent
@@ -914,7 +937,7 @@ impl CortaoPass {
                 &[previous.skew, if previous.ortho { 1.0 } else { 0.0 }, 0.0, 0.0],
             );
             dv.set_uniform(cx.cx, live_id!(u_previous_from_view), &previous_from_view);
-            dv.set_uniform(cx.cx, live_id!(u_pack), &[colored, 0.0, 0.0, 0.0]);
+            dv.set_uniform(cx.cx, live_id!(u_pack), &[colored, if follow { 1.0 } else { 0.0 }, 0.0, 0.0]);
             run_stage(
                 cx,
                 &mut self.stages,
@@ -931,7 +954,7 @@ impl CortaoPass {
             self.history_last = None;
         }
 
-        if half {
+        if upsample {
             let draw_upsample = self.draw_upsample.as_mut()?;
             let dv = &mut draw_upsample.draw_super.draw_vars;
             copy_surface_bindings(cx.cx, &self.draw_prepass.as_ref()?.draw_vars, dv);

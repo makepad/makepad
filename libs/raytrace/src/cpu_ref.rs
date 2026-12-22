@@ -10,7 +10,8 @@ use crate::bsdf::{
     sample_principled, sample_rough_dielectric, sss_single_scatter_albedo, PrincipledParams,
     PrincipledSample, ShadingFrame, MAX_SSS_STEPS, SMOOTH_DIELECTRIC_ROUGHNESS,
 };
-use crate::bvh::{ray_error, Hit, ShadowBlock};
+use makepad_ray_bvh::coplanar::{ray_error, Hit, ShadowBlock};
+use makepad_ray_bvh::Tri;
 use crate::env_map::{EnvironmentFrame, EnvironmentLight};
 use crate::lights::{eval_distant_lights, intersect_area_lights, sample_light};
 use crate::pack::{emission_pdf, PackedScene, ENV_DIR_BINS, ENV_PHI_BINS, ENV_THETA_BINS, MAX_SHADOW_GLASS_HITS, MEDIUM_NEE_GAIN};
@@ -261,12 +262,12 @@ fn offset_ray(p: Vec3f, ng: Vec3f, dir: Vec3f, scene_scale: f32) -> Vec3f {
     p + n * eps + dir * eps
 }
 
-fn geom_ng(tri: &crate::bvh::Tri) -> Vec3f {
+fn geom_ng(tri: &Tri) -> Vec3f {
     unit(Vec3f::cross(tri.v1 - tri.v0, tri.v2 - tri.v0))
 }
 
 /// Offset origin sits behind an adjacent face within the scene-relative band.
-fn spurious_neighbour(hit: &Hit, rd: Vec3f, tris: &[crate::bvh::Tri], scene_scale: f32) -> bool {
+fn spurious_neighbour(hit: &Hit, rd: Vec3f, tris: &[Tri], scene_scale: f32) -> bool {
     if !hit.is_hit() || hit.t >= scene_scale * 5.0e-5 {
         return false;
     }
@@ -2932,7 +2933,7 @@ mod tests {
 
     #[test]
     fn relative_origin_offset_avoids_self_hit_without_skipping_neighbour() {
-        use crate::bvh::{Bvh, Tri};
+        use makepad_ray_bvh::coplanar::Bvh;
         let face = |z| Tri { v0: vec3f(-1.0, -1.0, z), v1: vec3f(1.0, -1.0, z), v2: vec3f(0.0, 1.0, z) };
         let bvh = Bvh::build(&[face(0.0), face(0.01)]);
         let p = vec3f(0.0, 0.0, 0.0);

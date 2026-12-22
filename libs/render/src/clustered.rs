@@ -359,16 +359,8 @@ impl ClusteredLights {
     }
 
     pub fn render_shadows(&mut self,cx:&mut CxDraw,eye:Vec3f,statics:&[crate::gpu_lightmap::GpuBakeMesh],movers:&[crate::gpu_lightmap::GpuLmMover]) {
-        self.active.clear();
-        self.active.resize(self.lights.len(), false);
+        self.render_shadow_casters(cx, eye, crate::local_shadows::Casters::Slice(statics), movers);
         let grid = &mut self.scene;
-        for (cell, &count) in grid.counts.iter().enumerate() {
-            for k in 0..count {
-                self.active[grid.indices[cell * grid.config.lights_per_cluster + k]] = true;
-            }
-        }
-        self.shadows.render(cx, &self.lights, &self.active, eye, statics, movers);
-        grid.stats.shadows = self.shadows.stats;
         if grid.texture.is_none() { return; }
         let metadata = self.shadows.metadata();
         if metadata.is_empty() && !grid.wrote_shadow_rows { return; }
@@ -379,11 +371,31 @@ impl ClusteredLights {
         grid.upload(cx.cx, data, old_height);
     }
 
+    fn render_shadow_casters(
+        &mut self, cx: &mut CxDraw, eye: Vec3f, statics: crate::local_shadows::Casters<'_>,
+        movers: &[crate::gpu_lightmap::GpuLmMover],
+    ) {
+        self.active.clear();
+        let grid = &mut self.scene;
+        if self.lights.iter().any(|light| light.shadows) {
+            self.active.resize(self.lights.len(), false);
+            for (cell, &count) in grid.counts.iter().enumerate() {
+                for k in 0..count {
+                    self.active[grid.indices[cell * grid.config.lights_per_cluster + k]] = true;
+                }
+            }
+        }
+        self.shadows.render_casters(cx, &self.lights, &self.active, eye, statics, movers);
+        grid.stats.shadows = self.shadows.stats;
+    }
+
     fn filter_lights(&mut self, lights: &[LmLight], camera: Option<(Mat4f, Mat4f)>) -> usize {
         self.lights.clear();
         let mut rejected = 0;
         let max_lights = self.scene.config.max_lights;
         for light in lights {
+            // A lamp its photocell switched off is no fault: nothing to draw or report.
+            if light.color == Vec3f::default() { continue; }
             if valid_light(light) {
                 self.lights.push(light.clone());
             } else {
@@ -424,27 +436,50 @@ impl ClusteredLights {
         view: Option<(Mat4f, Mat4f)>,
     ) -> ClusterStats {
         let start = Cx::monotonic_now();
+        self.begin_update(cx, lights, view);
+        self.finish_update(cx);
+        self.scene.stats.build_us = ((Cx::monotonic_now() - start) * 1_000_000.0) as u64;
+        self.scene.stats
+    }
+
+    /// The scene knows both inputs at once. Pack the grid and this frame's
+    /// shadow rows in one pass so a moving lamp never copies the whole table.
+    pub(crate) fn update_with_shadows(
+        &mut self, cx: &mut CxDraw, lights: &[LmLight], view: Option<(Mat4f, Mat4f)>, eye: Vec3f,
+        statics: &crate::local_shadows::StaticCasters, movers: &[crate::gpu_lightmap::GpuLmMover],
+    ) -> ClusterStats {
+        let start = Cx::monotonic_now();
+        self.begin_update(cx.cx, lights, view);
+        let assigned = Cx::monotonic_now() - start;
+        self.render_shadow_casters(cx, eye, crate::local_shadows::Casters::Indexed(statics), movers);
+        let pack = Cx::monotonic_now();
+        self.finish_update(cx.cx);
+        self.scene.stats.build_us = ((assigned + (Cx::monotonic_now() - pack)) * 1_000_000.0) as u64;
+        self.scene.stats
+    }
+
+    fn begin_update(&mut self, cx: &mut Cx, lights: &[LmLight], view: Option<(Mat4f, Mat4f)>) {
         self.build(lights, view);
         self.cookies.prepare(cx);
         self.unbind();
         if let Some(previous) = self.drawing.replace(cx.drawing_id()) {
             self.views.retain(|view| view.drawing >= previous);
         }
+    }
+
+    fn finish_update(&mut self, cx: &mut Cx) {
         let grid = &mut self.scene;
         // An empty grid packs to zeros whatever the camera: the texture
         // already holds exactly that.
         let empty = self.lights.is_empty();
         if empty && grid.uploaded_empty && grid.texture.is_some() && grid.light_texel == grid.config.count() {
-            grid.stats.build_us = ((Cx::monotonic_now() - start) * 1_000_000.0) as u64;
-            return grid.stats;
+            return;
         }
         grid.uploaded_empty = empty;
         let old_height = grid.texture_height;
         let mut data = grid.take_data();
         grid.pack(&mut data, &self.lights, &self.cookies.rows, self.shadows.metadata());
         grid.upload(cx, data, old_height);
-        grid.stats.build_us = ((Cx::monotonic_now() - start) * 1_000_000.0) as u64;
-        grid.stats
     }
 
     pub(crate) fn view(
@@ -1140,7 +1175,8 @@ script_mod! {
         // being the density AT the base height, so a view from above looks
         // through far less haze than one along the ground; 1 = linear with
         // distance, fog_ctl = (start, end, 1, on); 2 = exp2 with distance
-        // (the density). fog_eye = the true world camera.
+        // (the density). fog_eye.xyz = the true world camera, .w = the
+        // current view's density for retained primitives.
         fog_ctl: uniform(vec4(0.0, 0.0, 0.0, 0.0))
         fog_eye: uniform(vec4(0.0, 0.0, 0.0, 0.0))
         // Aerial perspective over the fog above (Renderer frame setup):
@@ -1838,6 +1874,13 @@ mod tests {
         assert!(c.scene.cluster_at(point).is_none(), "the spot lies outside the scene frustum");
         assert_eq!(c.stats().shadows.rendered_faces, 1, "the scene records the offscreen spot face");
         let scene_bits = texture_bits(draw.cx, &c.scene);
+        let mut joined = ClusteredLights::default();
+        joined.set_config(c.config());
+        joined.shadows.set_config(c.shadows.config());
+        let statics = crate::local_shadows::StaticCasters::default();
+        joined.update_with_shadows(&mut draw, &lamps, camera(), Vec3f::default(), &statics, &[]);
+        assert_eq!(texture_bits(draw.cx, &joined.scene), scene_bits,
+            "packing current shadow rows with the grid matches the separate API calls");
         draw.end_pass(&scene);
 
         draw.begin_pass(&view, Some(1.0));
@@ -1909,10 +1952,11 @@ mod tests {
             &[
                 light(vec3f(f32::NAN, 0.0, 0.0), 2.0),
                 light(vec3f(0.0, 0.0, -5.0), -1.0),
+                LmLight { color: Vec3f::default(), ..light(vec3f(0.0, 0.0, -5.0), 5.0) },
             ],
             None,
         );
-        assert_eq!(c.stats().rejected_lights, 2);
+        assert_eq!(c.stats().rejected_lights, 2, "a lamp that is off is left out, not rejected");
         assert_eq!(c.stats().references, 0);
         assert_eq!(c.config().lights_per_cluster, MAX_CLUSTER_LIGHTS);
     }

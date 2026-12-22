@@ -13,19 +13,90 @@ script_mod! {
     // are double-sided and the CPU rays hit both faces.
     // Alpha coverage of a masked caster, the test its visible surface makes:
     // mask_ctl = (cutoff, factor, texture alpha, vertex alpha).
-    mod.draw.ShadowCoverage = {
+    mod.draw.ShadowAlpha = {
         mask_ctl: uniform(vec4(0.5, 1.0, 1.0, 0.0))
         tex: texture_2d(float)
-        v_mask: varying(vec3f)
-        mask_cut: fn() {
-            let texel = mix(1.0, self.tex.sample_repeat(self.v_mask.xy).w, self.mask_ctl.z)
-            if texel * self.mask_ctl.y * mix(1.0, self.v_mask.z, self.mask_ctl.w) < self.mask_ctl.x {
+        cut_alpha: fn(uv: vec2, alpha: float) {
+            let texel = mix(1.0, self.tex.sample_repeat(uv).w, self.mask_ctl.z)
+            if texel * self.mask_ctl.y * mix(1.0, alpha, self.mask_ctl.w) < self.mask_ctl.x {
                 discard()
             }
         }
+        cut_face: fn(v: vec3) {
+            let vz = max(v.z, 0.0001)
+            if abs(v.x / vz) > 0.999 || abs(v.y / vz) > 0.999 { discard() }
+        }
+    }
+
+    mod.draw.ShadowCoverage = {
+        ..mod.draw.ShadowAlpha
+        v_mask: varying(vec3f)
+        mask_cut: fn() { self.cut_alpha(self.v_mask.xy, self.v_mask.z) }
+    }
+
+    // Both the fixed and immediate paths use exactly the same projection
+    // and depth window, including the colour depth on non-comparison maps.
+    mod.draw.ShadowProjection = {
+        light_view: fn(p: vec3, rx: vec4, ry: vec4, rz: vec4) -> vec3 {
+            return vec3(dot(rx.xyz, p) + rx.w, dot(ry.xyz, p) + ry.w, dot(rz.xyz, p) + rz.w)
+        }
+        sun_tile: fn(v: vec3, tile: vec4, flip: vec4) -> vec4 {
+            // A flipped test (1 - z01) keeps the surface nearest the ground
+            // for the shadow-top plane. flip.yz selects the depth window.
+            let zq = v.z + flip.x * (1.0 - 2.0 * v.z)
+            return vec4(v.x * tile.x + tile.z, v.y * tile.y + tile.w, zq * (1.0 - flip.y) + flip.z, 1.0)
+        }
+        lamp_tile: fn(v: vec3, tile: vec4, span: vec4) -> vec4 {
+            // span.zw selects this face's depth window, identity at zero.
+            let z = (v.z - span.x) * span.y / max(span.y - span.x, 0.0001)
+            return vec4(v.x * tile.x + v.z * tile.z, v.y * tile.y + v.z * tile.w,
+                z * (1.0 - span.z) + span.w * v.z, v.z)
+        }
+        lamp_depth: fn(z: float, span: vec4) -> float {
+            return (z - span.x) / max(span.y - span.x, 0.0001)
+        }
+    }
+
+    // Only opaque casters safely confined to their tile use this program.
+    // One projection per tile, one immutable transform per world placement.
+    mod.draw.DrawLmRigidDepth = mod.std.set_type_default() do #(DrawLmRigidDepth::script_shader(vm)){
+        ..mod.draw.ShadowProjection
+        alpha_blend: false
+        cull_mode: @None
+        color_format: @Rf32
+        vertex_pos: vertex_position(vec4f)
+        fb0: fragment_output(0, vec4f)
+        draw_call: uniform_buffer(draw.DrawCallUniforms)
+        draw_pass: uniform_buffer(draw.DrawPassUniforms)
+        draw_list: uniform_buffer(draw.DrawListUniforms)
+        geom: vertex_buffer(geom.GameMeshVertexAo, geom.GameMeshAoGeom)
+        view_rx: uniform(vec4(1.0, 0.0, 0.0, 0.0))
+        view_ry: uniform(vec4(0.0, 1.0, 0.0, 0.0))
+        view_rz: uniform(vec4(0.0, 0.0, 1.0, 0.0))
+        view_tile: uniform(vec4(1.0, 1.0, 0.0, 0.0))
+        depth_window: uniform(vec4(0.0, 0.0, 0.0, 0.0))
+        lamp_face: uniform(0.0)
+        v_d: varying(float)
+        rigid_view: fn() -> vec3 {
+            let wp = self.transform * vec4(self.geom.px, self.geom.py, self.geom.pz, 1.0)
+            return self.light_view(wp.xyz, self.view_rx, self.view_ry, self.view_rz)
+        }
+        rigid_tile: fn(v: vec3) -> vec4 {
+            self.v_d = v.z
+            if self.lamp_face > 0.5 { return self.lamp_tile(v, self.view_tile, self.depth_window) }
+            return self.sun_tile(v, self.view_tile, self.depth_window)
+        }
+        rigid_depth: fn() -> vec4 {
+            var d = self.v_d
+            if self.lamp_face > 0.5 { d = self.lamp_depth(d, self.depth_window) }
+            return vec4(d, 0.0, 0.0, 1.0)
+        }
+        vertex: fn() { self.vertex_pos = self.rigid_tile(self.rigid_view()) }
+        fragment: fn() { self.fb0 = self.rigid_depth() }
     }
 
     mod.draw.DrawLmSunDepth = mod.std.set_type_default() do #(DrawLmSunDepth::script_shader(vm)){
+        ..mod.draw.ShadowProjection
         alpha_blend: false
         cull_mode: @None
         color_format: @Rf32
@@ -80,27 +151,10 @@ script_mod! {
                 }
             }
             let wp = self.transform * vec4(pos, 1.0)
-            let nx = dot(self.sun_rx.xyz, wp.xyz) + self.sun_rx.w
-            let ny = dot(self.sun_ry.xyz, wp.xyz) + self.sun_ry.w
-            let nz = dot(self.sun_rz.xyz, wp.xyz) + self.sun_rz.w
-            self.v_d = nz
-            self.v_clip = vec2(nx, ny)
-            // flip_a.x = 1: FLIPPED depth test — LessEqual on (1 - z01)
-            // keeps the LARGEST z01 = the surface nearest the GROUND along
-            // the sun ray. The far map feeds the shadow-top plane, which
-            // wants the CPU rays' first-hit (a slab's underside), not the
-            // sun's view of its top.
-            let zq = nz + self.flip_a.x * (1.0 - 2.0 * nz)
-            // tile_a places the cascade pass's tiles in the grid; the atlas
-            // passes use the identity tile. flip_a.yz = the cascade tiles'
-            // depth window (shadow_csm::CSM_DEPTH_WINDOW):
-            // z * (1 - y) + z_offset; zero = identity for the atlas passes.
-            return vec4(
-                nx * self.tile_a.x + self.tile_a.z,
-                ny * self.tile_a.y + self.tile_a.w,
-                zq * (1.0 - self.flip_a.y) + self.flip_a.z,
-                1.0
-            )
+            let v = self.light_view(wp.xyz, self.sun_rx, self.sun_ry, self.sun_rz)
+            self.v_d = v.z
+            self.v_clip = v.xy
+            return self.sun_tile(v, self.tile_a, self.flip_a)
         }
 
         pixel: fn() {
@@ -351,9 +405,8 @@ script_mod! {
     mod.draw.DrawLmSunDepthCutout = mod.std.set_type_default() do #(DrawLmSunDepthCutout::script_shader(vm)){
         ..mod.draw.DrawLmSunDepth,
         ..mod.draw.SceneMsdfText,
+        ..mod.draw.ShadowAlpha
         msdf_number: uniform(0.0)
-        mask_ctl: uniform(vec4(0.5, 1.0, 1.0, 0.0))
-        tex: texture_2d(float)
         v_uv: varying(vec2f)
         v_alpha: varying(float)
 
@@ -371,8 +424,7 @@ script_mod! {
             if self.msdf_ctl.y > 0.0 {
                 if self.msdf_texel(self.v_uv, vec3(0.0, 0.0, 0.0), self.msdf_number, step(0.000001, self.msdf_plate_cells.y)).w < 0.5 { discard() }
             } else {
-                let texel = mix(1.0, self.tex.sample_repeat(self.v_uv).w, self.mask_ctl.z)
-                if texel * self.mask_ctl.y * mix(1.0, self.v_alpha, self.mask_ctl.w) < self.mask_ctl.x { discard() }
+                self.cut_alpha(self.v_uv, self.v_alpha)
             }
             return vec4(self.v_d, 0.0, 0.0, 1.0)
         }
@@ -386,10 +438,8 @@ script_mod! {
     // (positions = centre + corner x radius, uv = corner x radius). Depth
     // is the crown centre's: at the outer cascades' texel size the crown's
     // own depth range does not matter.
-    mod.draw.DrawLmSunDepthImpostor = mod.std.set_type_default() do #(DrawLmSunDepthImpostor::script_shader(vm)){
-        ..mod.draw.DrawLmSunDepthCutout
-
-        vertex: fn() {
+    mod.draw.ShadowCard = {
+        card_view: fn(sun_rx: vec4, sun_ry: vec4, sun_rz: vec4) -> vec3 {
             let corner_r = unpack2f16(self.geom.uv)
             let r = max(abs(corner_r.x), 0.001)
             let corner = vec2(corner_r.x / r, corner_r.y / r)
@@ -399,10 +449,10 @@ script_mod! {
             let az = (self.transform * vec4(0.0, 0.0, 1.0, 0.0)).xyz
             let s = length(ax)
             let cw = (self.transform * vec4(center.x, center.y, center.z, 1.0)).xyz
-            let rx = normalize(self.sun_rx.xyz)
-            let ry = normalize(self.sun_ry.xyz)
+            let rx = normalize(sun_rx.xyz)
+            let ry = normalize(sun_ry.xyz)
             // Depth grows away from the sun: the view toward the sun is -rz.
-            let ts = 0.0 - normalize(self.sun_rz.xyz)
+            let ts = 0.0 - normalize(sun_rz.xyz)
             let vd = normalize(vec3(dot(ax, ts), dot(ay, ts), dot(az, ts)))
             let rl = normalize(vec3(dot(ax, rx), dot(ay, rx), dot(az, rx)))
             let ul = normalize(vec3(dot(ax, ry), dot(ay, ry), dot(az, ry)))
@@ -421,22 +471,12 @@ script_mod! {
             let cuv = clamp(vec2(dot(off, right) / r * (0.5 * #(crate::impostor::FILL_F)) + 0.5, 0.5 - dot(off, up) / r * (0.5 * #(crate::impostor::FILL_F))), vec2(0.0, 0.0), vec2(1.0, 1.0))
             self.v_uv = (g + cuv) / #(crate::impostor::GRID_F)
             let wp = cw + (rx * corner.x + ry * corner.y) * (r * s)
-            let nx = dot(self.sun_rx.xyz, wp) + self.sun_rx.w
-            let ny = dot(self.sun_ry.xyz, wp) + self.sun_ry.w
-            let nz = dot(self.sun_rz.xyz, cw) + self.sun_rz.w
-            self.v_d = nz
-            self.v_clip = vec2(nx, ny)
-            let zq = nz + self.flip_a.x * (1.0 - 2.0 * nz)
-            self.vertex_pos = vec4(
-                nx * self.tile_a.x + self.tile_a.z,
-                ny * self.tile_a.y + self.tile_a.w,
-                zq * (1.0 - self.flip_a.y) + self.flip_a.z,
-                1.0
-            )
+            let nx = dot(sun_rx.xyz, wp) + sun_rx.w
+            let ny = dot(sun_ry.xyz, wp) + sun_ry.w
+            let nz = dot(sun_rz.xyz, cw) + sun_rz.w
+            return vec3(nx, ny, nz)
         }
-
-        pixel: fn() {
-            self.shadow_lod()
+        card_pixel: fn() -> vec4 {
             if abs(self.v_clip.x) > 1.001 || abs(self.v_clip.y) > 1.001 {
                 discard()
             }
@@ -451,7 +491,58 @@ script_mod! {
         }
     }
 
+    mod.draw.DrawLmSunDepthImpostor = mod.std.set_type_default() do #(DrawLmSunDepthImpostor::script_shader(vm)){
+        ..mod.draw.DrawLmSunDepthCutout,
+        ..mod.draw.ShadowCard
+        vertex: fn() {
+            let v = self.card_view(self.sun_rx, self.sun_ry, self.sun_rz)
+            self.v_d = v.z
+            self.v_clip = v.xy
+            self.vertex_pos = self.sun_tile(v, self.tile_a, self.flip_a)
+        }
+        pixel: fn() {
+            self.shadow_lod()
+            return self.card_pixel()
+        }
+    }
+
+    // One static mask program for ordinary leaves, fences and directional
+    // cards. The opaque depth draw above remains entirely free of discard.
+    mod.draw.DrawLmRigidDepthCutout = mod.std.set_type_default() do #(DrawLmRigidDepthCutout::script_shader(vm)){
+        ..mod.draw.DrawLmRigidDepth,
+        ..mod.draw.ShadowAlpha,
+        ..mod.draw.ShadowCard
+        shadow_card: uniform(0.0)
+        v_uv: varying(vec2f)
+        v_clip: varying(vec2f)
+        v_alpha: varying(float)
+        vertex: fn() {
+            var v = vec3(0.0, 0.0, 0.0)
+            if self.shadow_card > 0.5 {
+                v = self.card_view(self.view_rx, self.view_ry, self.view_rz)
+                self.v_alpha = 1.0
+            } else {
+                v = self.rigid_view()
+                self.v_uv = unpack2f16(self.geom.uv)
+                self.v_alpha = unpack4u8(self.geom.color).w
+            }
+            self.v_clip = v.xy
+            self.vertex_pos = self.rigid_tile(v)
+        }
+        fragment: fn() {
+            if self.shadow_card > 0.5 {
+                self.fb0 = self.card_pixel()
+            } else {
+                if self.lamp_face < 0.5 && (abs(self.v_clip.x) > 1.001 || abs(self.v_clip.y) > 1.001) { discard() }
+                self.cut_alpha(self.v_uv, self.v_alpha)
+                if self.lamp_face > 0.5 { self.cut_face(vec3(self.v_clip, self.v_d)) }
+                self.fb0 = self.rigid_depth()
+            }
+        }
+    }
+
     mod.draw.DrawLmLampDepth = mod.std.set_type_default() do #(DrawLmLampDepth::script_shader(vm)){
+        ..mod.draw.ShadowProjection
         alpha_blend: false
         cull_mode: @None
         color_format: @Rf32
@@ -471,20 +562,9 @@ script_mod! {
             var pos=vec3(self.geom.px,self.geom.py,self.geom.pz)
             if self.morph_ctl.w > 0.5 { pos=pos+self.morph_delta(self.geom.ao_uv,0.0) }
             let wp = self.transform * vec4(pos, 1.0)
-            let vx = dot(self.face_rx.xyz, wp.xyz) + self.face_rx.w
-            let vy = dot(self.face_ry.xyz, wp.xyz) + self.face_ry.w
-            let vz = dot(self.face_rz.xyz, wp.xyz) + self.face_rz.w
-            self.v_view = vec3(vx, vy, vz)
-            let near = self.lamp_range.x
-            let far = self.lamp_range.y
-            // lamp_range.zw = the local atlas face's depth generation
-            // (local_shadows.rs): clip z * (1 - z) + w * vz, identity at 0.
-            return vec4(
-                vx * self.tile_a.x + vz * self.tile_a.z,
-                vy * self.tile_a.y + vz * self.tile_a.w,
-                (vz - near) * far / max(far - near, 0.0001) * (1.0 - self.lamp_range.z) + self.lamp_range.w * vz,
-                vz
-            )
+            let v = self.light_view(wp.xyz, self.face_rx, self.face_ry, self.face_rz)
+            self.v_view = v
+            return self.lamp_tile(v, self.tile_a, self.lamp_range)
         }
 
         pixel: fn() {
@@ -497,8 +577,7 @@ script_mod! {
             if abs(ny) > 0.999 {
                 discard()
             }
-            let d01 = (self.v_view.z - self.lamp_range.x)
-                / max(self.lamp_range.y - self.lamp_range.x, 0.0001)
+            let d01 = self.lamp_depth(self.v_view.z, self.lamp_range)
             return vec4(d01, 0.0, 0.0, 1.0)
         }
 
@@ -578,8 +657,7 @@ script_mod! {
     mod.draw.DrawLmLampDepthInside = mod.std.set_type_default() do #(DrawLmLampDepthInside::script_shader(vm)){
         ..mod.draw.DrawLmLampDepth
         pixel: fn() {
-            let d01 = (self.v_view.z - self.lamp_range.x)
-                / max(self.lamp_range.y - self.lamp_range.x, 0.0001)
+            let d01 = self.lamp_depth(self.v_view.z, self.lamp_range)
             return vec4(d01, 0.0, 0.0, 1.0)
         }
     }
@@ -594,12 +672,8 @@ script_mod! {
         }
         pixel: fn() {
             self.mask_cut()
-            let vz = max(self.v_view.z, 0.0001)
-            if abs(self.v_view.x / vz) > 0.999 || abs(self.v_view.y / vz) > 0.999 {
-                discard()
-            }
-            let d01 = (self.v_view.z - self.lamp_range.x)
-                / max(self.lamp_range.y - self.lamp_range.x, 0.0001)
+            self.cut_face(self.v_view)
+            let d01 = self.lamp_depth(self.v_view.z, self.lamp_range)
             return vec4(d01, 0.0, 0.0, 1.0)
         }
     }

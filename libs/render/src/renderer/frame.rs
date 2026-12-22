@@ -457,12 +457,15 @@ impl Renderer {
         // The placed list's static blocks for this frame (draw_models.rs):
         // the cascades' mover collection and the model lanes' cull read them.
         self.apply_model_lod_chains();
+        self.placed_blocks.set_padded(self.custom_draws.iter().filter(|(_, d)| d.bounds_pad > 0.0).map(|(name, _)| name.as_str()));
         self.placed_blocks.refresh(&self.static_models, &self.placed_models, self.placed_scene_signature);
         let camera_pos = scene_state.camera_pos;
         // Target pixels, including this pass's DPI or offscreen render scale.
         // XR records one model list for both eyes; like eye_pos below, use
         // the left eye, with the runtime's actual projection and target size.
         let pass_id = cx.current_pass_id();
+        let mut raster = (0, 0);
+        let mut cull_projection = scene_state.projection;
         let lod_scale = if matches!(cx.passes[pass_id].parent, CxDrawPassParent::Xr) {
             cx.cx.xr_pass_eyes().map_or(1.0, |([(_, projection), _], size)| {
                 crate::lod_view::lod_projection_scale(&projection, size.y as f32)
@@ -471,7 +474,23 @@ impl Renderer {
             // The recording stack may carry display DPI; the pass's own DPI
             // is the raster density (also handles hosts changing it after begin).
             let view_height_px = cx.passes[pass_id].dpi_factor.and_then(|dpi| {
-                cx.cx.get_pass_rect(pass_id, dpi).map(|rect| Cx::pass_pixel_size(rect.size, dpi).1 as f32)
+                cx.cx.get_pass_rect(pass_id, dpi).map(|rect| {
+                    let size = Cx::pass_pixel_size(rect.size, dpi);
+                    if self.element_reach.is_none() && cx.passes[pass_id].pass_uniforms.msaa_samples <= 1.0
+                        && scene_state.viewport_rect.size == rect.size
+                    {
+                        // TAA moves the sample relative to the scene. Only a
+                        // known projection can reject subpixel footprints.
+                        let projection = cx.passes[pass_id].pass_uniforms.camera_projection;
+                        if projection == scene_state.projection || projection == crate::jittered_projection(
+                            scene_state.projection, self.taa_jitter(), (size.0 as f32, size.1 as f32),
+                        ) {
+                            cull_projection = projection;
+                            raster = size;
+                        }
+                    }
+                    size.1 as f32
+                })
             }).unwrap_or(0.0);
             crate::lod_view::lod_projection_scale(&scene_state.projection, view_height_px)
         } * self.lod_bias;
@@ -491,16 +510,15 @@ impl Renderer {
         // In XR the runtime draws with its own eye matrices (see stage.rs),
         // not scene_state's camera: the frustum is then the union of the
         // eyes the next XR frame draws with (what either eye sees draws).
-        // Only per-frame packing points consult this — cached static slabs
-        // are never culled, because they outlive the camera that built them.
+        // Static slabs keep all rows. Only the ranges drawn change with the view.
         // An MR box stage: what lies in the box draws (it is small; the eyes see all of it).
         let frustum_val = if let Some(clip) = self.clip_box_from_world() {
             Some(Frustum::from_clip_matrix(&clip))
         } else if self.stage.mode == StageMode::Flat {
             Some(Frustum::from_clip_matrix(&Mat4f::mul(
-                &scene_state.projection,
+                &cull_projection,
                 &Mat4f::mul(&scene_state.view, &stage_matrix),
-            )))
+            )).rasterized(raster.0, raster.1))
         } else {
             cx.cx.xr_eye_matrices().map(|[(view_l, projection_l), (view_r, projection_r)]| Frustum::from_clip_matrices(
                 &Mat4f::mul(&projection_l, &Mat4f::mul(&view_l, &stage_matrix)),
@@ -626,9 +644,9 @@ impl Renderer {
             let mut static_movers = std::mem::take(&mut self.frame_static_movers);
             self.collect_lm_movers(world, eye_pos, lod_scale, skinned.as_ref().map(|b| b.items.as_slice()), &mut static_movers, &mut lm_movers);
             self.frame_static_movers = static_movers;
-        }
-        if sun_casters && !self.world_atlas_required() {
-            self.append_unbaked_world_casters(cx.cx, world, &mut lm_movers);
+            if !self.world_atlas_required() {
+                self.append_unbaked_world_casters(cx.cx, world, &mut lm_movers);
+            }
         }
         // The camera slice the Realtime cascades fit to: the far-plane
         // corners of the host's stable projection or this view, unprojected
@@ -679,7 +697,17 @@ impl Renderer {
             ));
             self.stream_prepare(cx.cx, camera_pos, clip.as_ref(), frustum);
         }
+        if local_shadows && build_lights {
+            self.sync_local_static_casters(cx.cx, world);
+        }
+        if sun_casters || local_shadows && build_lights {
+            crate::gpu_lightmap::ShadowRows::register(
+                &mut self.gpu_baker.csm_rows, self.csm_static_casters.iter().chain(&self.csm_world_primitives),
+                &mut self.clustered.shadows.static_rows, &self.frame_local_statics.meshes,
+            );
+        }
         if cascades {
+            self.gpu_baker.set_grid_lod_scale(lod_scale);
             // Contact-hardening shadows turn with the temporal resolve's frame.
             self.gpu_baker.set_csm_temporal_phase(self.taa_active().then(|| self.taa_frame_index()));
             let sun_movers = if tiers.csm { lm_movers.as_slice() } else { &[] };
@@ -694,18 +722,11 @@ impl Renderer {
             stats.csm_gpu_ms = self.gpu_baker.csm_gpu_ms();
         }
         if self.clustered_enabled && build_lights {
-            self.clustered.update(cx.cx, &self.frame_lights, cluster_view);
-            let mut statics = std::mem::take(&mut self.frame_local_statics);
-            statics.clear();
-            if local_shadows {
-                if !(sun_casters && !self.world_atlas_required()) {
-                    self.append_unbaked_world_casters(cx.cx, world, &mut lm_movers);
-                }
-                self.collect_local_static_casters(cx.cx, world, &mut statics);
+            if local_shadows && self.world_atlas_required() {
+                self.append_unbaked_world_casters(cx.cx, world, &mut lm_movers);
             }
-            self.clustered.render_shadows(cx.cx, camera_pos, &statics, &lm_movers);
-            stats.clustered = self.clustered.stats();
-            self.frame_local_statics = statics;
+            stats.clustered = self.clustered.update_with_shadows(cx.cx, &self.frame_lights, cluster_view,
+                camera_pos, &self.frame_local_statics, &lm_movers);
         } else if self.clustered.active(self.clustered_enabled) {
             if matches!(scope, EnvScope::View) && self.clustered.drawing == Some(cx.drawing_id()) {
                 stats.clustered = self.clustered.view(cx.cx, pass_id, cluster_view);
@@ -773,6 +794,7 @@ impl Renderer {
             shift.v[14] = -origin.z;
             Mat4f::mul(&shift, &stage_matrix)
         };
+        if cascades { self.gi.set_scene_view(cx, pass_id, scene_view_transform); }
         let previous_world = cx.set_scene_world_transform_3d(scene_view_transform);
         // The stage rides on the draw list's view transform: every game
         // shader computes `draw_list.view_transform * transform`, so one
@@ -895,7 +917,7 @@ impl Renderer {
         } else {
             [[0.0; 4]; 3]
         };
-        self.clustered.fog_eye = [camera_pos.x, camera_pos.y, camera_pos.z, 0.0];
+        self.clustered.fog_eye = [camera_pos.x, camera_pos.y, camera_pos.z, fog_density];
         // Aerial perspective (clustered.rs scene_fogged) for the HDR lane's
         // air; under water the water is the fog and scatters no sunlight.
         let hue = sun.color * (1.0 / sun.color.x.max(sun.color.y).max(sun.color.z).max(1e-4));
@@ -1121,8 +1143,8 @@ impl Renderer {
         // (bump it — mark_render_dirty — or your static edit won't show);
         // dynamics (movers, their parts, beams, blob shadows) re-pack every
         // frame. One draw call per shape per pass; empty batches are skipped.
-        // fog_color is a uniform now (set in apply_sun); only the density
-        // stays per-instance, because shadows switch it off individually.
+        // Immediate cubes carry their own density so blob shadows can turn
+        // fog off. The retained slabs read this view's fog_eye.w instead.
         if let Some(draw) = draws.cube.as_deref_mut() {
             draw.fog_density = fog_density;
         }
@@ -1150,9 +1172,8 @@ impl Renderer {
         stats.dyn_instances = 0;
         stats.instance_floats = draws.cube.as_ref().map_or(0, |d| d.cube.draw_vars.as_slice().len() as u32);
 
-        // Slab chunk visibility, once per frame — both passes below memcpy
-        // only the chunks whose content bounds touch the frustum. The chunks
-        // themselves are camera-independent, so this never invalidates them.
+        // Both primitive passes select ranges of the same visible chunks.
+        // Camera motion never invalidates their instance streams.
         self.chunk_visible.clear();
         for chunk in &self.static_chunks {
             let visible = match frustum {
@@ -1270,37 +1291,28 @@ impl Renderer {
             dyn_part_shapes[world.parts[*part_index].shape.index()] = true;
         }
 
-        // 3. Opaque pass, one batch per shape. Statics stream in from the
-        // VISIBLE chunks only — still the same single draw item per shape,
-        // the culling just shrinks what gets memcpy'd into it.
+        // 3. Opaque pass. Each shape has a resident static batch and a
+        // separate immediate batch when there are moving instances.
         if let Some(draw_cube) = draws.cube.as_deref_mut() {
             for shape in Shape::ALL {
                 let shape_index = shape.index();
-                let has_static = self
-                    .static_chunks
-                    .iter()
-                    .zip(&self.chunk_visible)
-                    .any(|(c, v)| *v && !c.slab[shape_index].is_empty());
+                let has_static = self.static_opaque[shape_index].select(&self.chunk_visible);
                 let has_dynamic_entity = dyn_entity_shapes[shape_index];
                 let has_dynamic_part = dyn_part_shapes[shape_index];
                 let has_beams = shape == Shape::Box && !world.beams.is_empty();
                 let has_loose_boxes = shape == Shape::Box && !self.loose_boxes.is_empty();
-                if !has_static && !has_dynamic_entity && !has_dynamic_part && !has_beams && !has_loose_boxes {
+                let has_immediate = has_dynamic_entity || has_dynamic_part || has_beams || has_loose_boxes;
+                if !has_static && !has_immediate {
                     continue;
                 }
                 let geometry_id = self.ensure_shape_geometry(cx.cx, shape);
                 draw_cube.cube.draw_vars.geometry_id = Some(geometry_id);
+                if has_static {
+                    self.static_opaque[shape_index].draw(cx, &mut self.row_recordings, &mut draw_cube.cube.draw_vars);
+                }
+                if !has_immediate { continue; }
                 draw_cube.cube.many_instances =
                     cx.begin_many_instances(&mut draw_cube.cube.draw_vars);
-                if has_static {
-                    if let Some(mi) = &mut draw_cube.cube.many_instances {
-                        for (chunk, visible) in self.static_chunks.iter().zip(&self.chunk_visible) {
-                            if *visible {
-                                mi.instances.extend_from_slice(&chunk.slab[shape_index]);
-                            }
-                        }
-                    }
-                }
                 // Dynamic entities: movers/kinematics/projectiles of this shape.
                 for e in world
                     .entities
@@ -1868,9 +1880,11 @@ impl Renderer {
             );
             self.draw_splat_models(cx, eye_pos, lod_scale, &instances, WorldModelLane::Placed,
                 (fog_color, fog_density), &sun, frustum, focal_px, &mut stats);
-            self.draw_foliage_models(cx, eye_pos, lod_scale, &instances, WorldModelLane::Placed,
-                (fog_color, fog_density), &sun, frustum, &mut stats);
+            // Cut-out crowns last: a tile GPU shades what is in front so far
+            // before each one, so a wall drawn after them hides nothing.
             self.draw_custom_models(cx, eye_pos, lod_scale, &instances, WorldModelLane::Placed,
+                (fog_color, fog_density), &sun, frustum, &mut stats);
+            self.draw_foliage_models(cx, eye_pos, lod_scale, &instances, WorldModelLane::Placed,
                 (fog_color, fog_density), &sun, frustum, &mut stats);
             self.placed_models = instances;
             let owner = cx.enter_draw_name("stream");
@@ -2084,11 +2098,7 @@ impl Renderer {
         if let Some(draw_alpha) = draws.alpha.as_deref_mut() {
             for shape in Shape::ALL {
                 let shape_index = shape.index();
-                let has_static = self
-                    .static_chunks
-                    .iter()
-                    .zip(&self.chunk_visible)
-                    .any(|(c, v)| *v && !c.slab_alpha[shape_index].is_empty());
+                let has_static = self.static_alpha[shape_index].select(&self.chunk_visible);
                 let has_dynamic_sensor = dyn_sensor_shapes[shape_index];
                 // Entity casters (crates, movers): runtime-spawned primitive
                 // bodies with no offline atlas, so in OnChange their ONLY tier
@@ -2103,22 +2113,18 @@ impl Renderer {
                             && e.parent == 0
                     });
                 let has_deferred = !deferred_alpha[shape_index].is_empty();
-                if !has_static && !has_dynamic_sensor && !has_shadows && !has_deferred {
+                let has_immediate = has_dynamic_sensor || has_shadows || has_deferred;
+                if !has_static && !has_immediate {
                     continue;
                 }
                 let geometry_id = self.ensure_shape_geometry(cx.cx, shape);
                 draw_alpha.cube.cube.draw_vars.geometry_id = Some(geometry_id);
+                if has_static {
+                    self.static_alpha[shape_index].draw(cx, &mut self.row_recordings, &mut draw_alpha.cube.cube.draw_vars);
+                }
+                if !has_immediate { continue; }
                 draw_alpha.cube.cube.many_instances =
                     cx.begin_many_instances(&mut draw_alpha.cube.cube.draw_vars);
-                if has_static {
-                    if let Some(mi) = &mut draw_alpha.cube.cube.many_instances {
-                        for (chunk, visible) in self.static_chunks.iter().zip(&self.chunk_visible) {
-                            if *visible {
-                                mi.instances.extend_from_slice(&chunk.slab_alpha[shape_index]);
-                            }
-                        }
-                    }
-                }
                 if has_shadows {
                     // Tiered cast shadows: the nearest casters get a real
                     // silhouette MESH (shadow_mesh.rs, accumulated below and

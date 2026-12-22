@@ -203,8 +203,9 @@ fn fixture_palette() -> Palette {
 /// The control skeleton is scattered across the full native hierarchy. Each
 /// authored polygon corner gets a UV wedge while positions remain welded.
 fn anatomical_archive() -> Archive {
-    use crate::humanoid::{anatomy, HumanoidSpec};
-    let spec = HumanoidSpec::default();
+    use crate::humanoid::{anatomy, HumanoidLod, HumanoidSpec};
+    // Keep a dense scan as input even when the destination uses game topology.
+    let spec = HumanoidSpec { lod: HumanoidLod::Medium, ..Default::default() };
     let form = anatomy::Form::new(&spec);
     let palette = fixture_palette();
     let body = anatomy::build(&form, &spec, &palette);
@@ -278,7 +279,8 @@ fn anatomical_archive_exports_dressed_native_motion_and_seven_live_morphs() {
     use crate::humanoid::{self, Expressions, GarmentSpec, HumanoidSpec};
     use makepad_render::asset_morph::AssetMorph;
     let archive = anatomical_archive();
-    assert!(archive.base.len() > 5_000 && archive.triangles.len() > 10_000);
+    assert!(archive.base.len() > 5_000 && archive.triangles.len() > 10_000,
+        "{} vertices, {} triangles", archive.base.len(), archive.triangles.len());
     let mut spec = HumanoidSpec { pose: Pose::Stride, ..Default::default() };
     spec.body.height = 178.;
     spec.face.eye_spacing = 28.;
@@ -708,7 +710,7 @@ fn retarget_preserves_world_pose_and_compiles_a_seamed_skinned_glb() {
         clip.validate(&skeleton, &limits, &mut ctx).unwrap();
         clip
     });
-    let (import, paint) = Part::export_merged("humanoid", &[part], &limits).unwrap();
+    let (import, paint) = Part::export_merged_indexed("humanoid", &[part], &limits, None).unwrap();
     let mut operations = vec![
         Operation::SetSkeleton { skeleton },
         Operation::Surface(SurfaceOperation::Material { material: 0, value: SurfaceMaterial::default() }),

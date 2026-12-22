@@ -17,6 +17,33 @@ script_mod! {
         sky_time: fn() -> float { return self.draw_pass.time }
         sky_ray: fn() -> vec3 { return normalize(self.v_dir) }
 
+        // Single scattering for painted skies. Integrate the molecular
+        // and aerosol phase functions over a slant column of air, with a
+        // finite path at the geometric horizon. The input is linear RGB.
+        sky_scatter: fn(dir: vec3, background: vec3, haze: float) -> vec3 {
+            let sun = self.sky_sun()
+            let mu = clamp(dot(sun, dir), -1.0, 1.0)
+            let h = max(0.0, dir.y)
+            let path = 1.0 / sqrt(h * h + 0.0016)
+            let sun_h = max(0.0, sun.y)
+            let incident = 1.0 / sqrt(sun_h * sun_h + 0.0016)
+            let rayleigh = vec3(0.047, 0.109, 0.249)
+            let aerosol = clamp(haze, 0.0, 4.0) * 0.047
+            let extinction = rayleigh + vec3(aerosol)
+            let trans = exp(extinction * (0.0 - path))
+            let daylight = smoothstep(-0.14, 0.04, sun.y)
+            let incoming = exp(extinction * (0.0 - incident)) * daylight
+            let phase_r = 0.75 * (1.0 + mu * mu)
+            let g = 0.79
+            let d = 1.0 + g * g - 2.0 * g * mu
+            let phase_m = (1.0 - g * g) / (d * sqrt(d))
+            let scatter = (rayleigh * phase_r + vec3(aerosol * phase_m)) / extinction
+            let source = scatter * incoming * 1.37 + background * 0.44
+            let air = background * trans + source * (vec3(1.0) - trans)
+            let disc = smoothstep(0.999978, 0.999998, mu)
+            return mix(background, air + incoming * (disc * 42.0), smoothstep(-0.035, 0.016, dir.y))
+        }
+
         sky_color: fn(dir: vec3, stock: vec3) -> vec3 {
             var base = stock
             if self.sky_frame.w < 0.5 { base = srgb_to_linear(stock) }

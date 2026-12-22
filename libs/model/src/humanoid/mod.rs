@@ -18,18 +18,20 @@
 //! and the original editor are separate from this Rust implementation.
 #![forbid(unsafe_code)]
 
+mod accessories;
 mod anatomy;
 mod clips;
 mod face;
 mod garments;
 mod hair;
+mod legacy;
 pub mod mhr;
 pub mod params;
 mod skin;
 
 pub use params::*;
 use anatomy::Form;
-use crate::character::{clips::grip_socket, CharacterBuild};
+use crate::character::{clips::grip_socket, CharacterBuild, CharacterSpec};
 use crate::character_mesh::Part;
 use crate::transform::{add, mul, quat_mul, sub, transform_vector, Vector3 as V};
 use crate::{Attachment, Error, Limits, Material, Operation, Result, RigOperation, SceneOperation,
@@ -37,7 +39,7 @@ use crate::{Attachment, Error, Limits, Material, Operation, Result, RigOperation
 use std::collections::BTreeMap;
 
 /// Part of the canonical program key, specific to the humanoid operation.
-pub const HUMANOID_GENERATOR_VERSION: i64 = 13;
+pub const HUMANOID_GENERATOR_VERSION: i64 = 27;
 
 /// Origin of the geometry embedded in a document. Momentum takes precedence
 /// when composing assets because it also uses the Humanoit controls.
@@ -72,6 +74,7 @@ impl HumanoidSource {
         let mut imports = false;
         for op in program {
             let credit = match op {
+                ProgramOp::Character(spec) if spec.mesh => Self::BuiltIn,
                 ProgramOp::Humanoid(spec) => if spec.has_mhr() { Self::Momentum } else { Self::BuiltIn },
                 ProgramOp::Op(Operation::Scene(SceneOperation::CreditHumanoid(credit))) => *credit,
                 ProgramOp::ImportGlb { .. } => { imports = true; continue; }
@@ -109,15 +112,28 @@ pub fn build_from_spec(spec: &HumanoidSpec, limits: &Limits) -> Result<Character
 
 /// The archive may be shared across builds by an embedding worker.
 pub fn build(spec: &HumanoidSpec, limits: &Limits, archive: Option<&mhr::Archive>) -> Result<CharacterBuild> {
+    build_fitted(spec, limits, archive, None)
+}
+
+pub(crate) fn build_character(sp: &CharacterSpec, limits: &Limits) -> Result<CharacterBuild> {
+    build_fitted(&legacy::design(sp), limits, None, Some(sp))
+}
+
+pub(crate) fn character_skeleton(sp: &CharacterSpec) -> Skeleton {
+    Form::fit(&legacy::design(sp), Some(sp)).skeleton()
+}
+
+fn build_fitted(spec: &HumanoidSpec, limits: &Limits, archive: Option<&mhr::Archive>,
+    character: Option<&CharacterSpec>) -> Result<CharacterBuild> {
     // The palette, distinct fabric swatches and two groom materials all
     // use consecutive document ordinals.
-    let material_count = 8 + FABRICS.len() as u32 + 2 + 2;
+    let material_count = 8 + FABRICS.len() as u32 + 2 + 2 + 3;
     if spec.material_base.checked_add(material_count - 1).is_none() {
         return Err(Error::Invalid("humanoid material ordinal overflow"));
     }
-    let form = Form::new(spec);
+    let form = Form::fit(spec, character);
     let mut materials = Vec::new();
-    let palette = skin::Palette::new(spec, &mut materials);
+    let palette = skin::Palette::new(spec, &form.head, &mut materials);
     let static_pose = if spec.pose == Pose::Neutral { Pose::Relaxed } else { spec.pose };
     let (mut skeleton, mut body, head, stances, corrections) = if let Some(archive) = archive {
         let mhr::Prepared { skeleton, mut part, stances, corrections } = archive.prepare(
@@ -135,11 +151,22 @@ pub fn build(spec: &HumanoidSpec, limits: &Limits, archive: Option<&mhr::Archive
     };
 
     let points = skeleton.global_translations()?;
-    let rig = clips::rig(&form, &points);
-    let wardrobe = garments::build(spec, &mut body, &points, &mut materials, limits)?;
+    let mut rig = clips::rig(&form, &points);
+    let wardrobe = garments::build(spec, &mut body, &points, form.u, &mut materials, limits)?;
+    if archive.is_none() { spec.hair.cover_scalp(&head, &mut body, &palette); }
     let mut parts = vec![body];
     parts.extend(wardrobe);
     hair::build(spec, &head, &mut parts, &mut materials);
+    accessories::build(spec, &head, &mut parts, &mut materials);
+    if spec.lod == HumanoidLod::Game {
+        skin::pack_swatches(spec.material_base, &mut parts, &mut materials);
+    }
+    let gear = if let Some(sp) = character {
+        let base = spec.material_base.checked_add(materials.len() as u32)
+            .ok_or(Error::Invalid("character material ordinal overflow"))?;
+        Some(legacy::gear(sp, &form, &mut parts, base)?)
+    } else { None };
+    if spec.animated { clips::fit_soles(&mut rig, &parts); }
     let mut poses = stances.unwrap_or_else(|| {
         let mut poses = clips::stances(spec, &rig);
         for pose in &mut poses { clips::fingertips(pose, &skeleton); }
@@ -175,8 +202,16 @@ pub fn build(spec: &HumanoidSpec, limits: &Limits, archive: Option<&mhr::Archive
         early.push(Operation::Surface(SurfaceOperation::Material { material, value: m }));
     }
     let mut ids = Vec::new();
-    let (mesh, mut late) = Part::export_merged_indexed("humanoid", &parts, limits, Some(&mut ids))?;
-    let operations = vec![Operation::SetSkeleton { skeleton: skeleton.clone() }, mesh];
+    let object = if character.is_some() { "character" } else { "humanoid" };
+    let (mesh, mut late) = Part::export_merged_indexed(object, &parts, limits, Some(&mut ids))?;
+    if let Some(gear) = gear {
+        early.extend(gear.mats.ops(limits)?);
+        for (name, joint, p, rotation) in gear.sockets {
+            let transform = Transform { translation: sub(p, points[joint as usize]), rotation, scale: [1.; 3] };
+            late.push(Operation::Scene(SceneOperation::Socket(Socket { name, attachment: Attachment::Joint(joint), transform })));
+        }
+    }
+    let mut operations = vec![Operation::SetSkeleton { skeleton: skeleton.clone() }, mesh];
     for (k, name) in Expressions::NAMES.into_iter().enumerate() {
         let mut deltas = BTreeMap::new();
         for &(i, ref d) in &features {
@@ -188,10 +223,15 @@ pub fn build(spec: &HumanoidSpec, limits: &Limits, archive: Option<&mhr::Archive
             } else { d[k] };
             deltas.insert(id, delta);
         }
-        late.push(Operation::Rig(RigOperation::Morph { name: name.into(), object: "humanoid".into(),
+        late.push(Operation::Rig(RigOperation::Morph { name: name.into(), object: object.into(),
             deltas, weight: if spec.animated { weights[k] } else { 0. } }));
     }
-    if spec.animated { late.extend(clips::operations(spec, &rig, &skeleton, poses, &parts)?); }
+    if spec.animated {
+        for op in clips::operations(spec, &rig, &skeleton, poses, &parts, character)? {
+            if character.is_some() && matches!(op, Operation::SetClip { .. }) { operations.push(op); }
+            else { late.push(op); }
+        }
+    }
     for (side, joint, key) in [(0, 8, "hand.l"), (1, 12, "hand.r")] {
         let (grip, rotation) = grip_socket(&rig, side);
         let offset = sub(grip, points[joint]);

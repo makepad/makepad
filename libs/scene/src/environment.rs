@@ -109,6 +109,19 @@ impl SsrSettings {
     pub fn active(self) -> bool { self.strength.is_finite() && self.strength > 0.0 }
 }
 
+/// A place the static scene is captured from, for glass and polished walls
+/// around it to reflect, and the box its walls stand on (a street between its
+/// facades): a reflection is read where its ray leaves the box.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CapturePoint {
+    pub pos: Vec3f,
+    pub min: Vec3f,
+    pub max: Vec3f,
+}
+
+/// The places one world may capture.
+pub const MAX_CAPTURES: usize = 6;
+
 /// Temporal anti-aliasing of a live HDR view (`Renderer::set_taa`): every
 /// frame is drawn a sub-pixel apart and averaged with the previous ones,
 /// reprojected from depth, so a still view converges to `samples` times

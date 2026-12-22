@@ -55,8 +55,9 @@ fn all_editor_and_extended_sliders_reset_and_clamp() {
 
 fn sculpt_controls(indices: std::ops::Range<usize>) {
     let spec = HumanoidSpec::default();
-    let palette = skin::Palette::new(&spec, &mut Vec::new());
-    let base = anatomy::build(&Form::new(&spec), &spec, &palette);
+    let form = Form::new(&spec);
+    let palette = skin::Palette::new(&spec, &form.head, &mut Vec::new());
+    let base = anatomy::build(&form, &spec, &palette);
     for i in indices {
         let mut edited = spec.clone();
         let key = if i < BodySpec::CONTROLS.len() {
@@ -232,36 +233,82 @@ fn verify_shell(spec: HumanoidSpec) {
 
 pub(super) fn posed_surface(part: &Part, bind: &[V], world: &[crate::transform::Matrix4],
     include: impl Fn(V) -> bool) -> makepad_csg_mesh::bvh::Bvh {
-    use crate::transform::transform_point;
+    posed_layers(std::slice::from_ref(part), bind, world, include)
+}
+
+pub(super) fn posed_layers(parts: &[Part], bind: &[V], world: &[crate::transform::Matrix4],
+    include: impl Fn(V) -> bool) -> makepad_csg_mesh::bvh::Bvh {
     use makepad_csg_math::dvec3;
     use makepad_csg_mesh::{bvh::Bvh, TriMesh};
     let mut mesh = TriMesh::new();
-    for (&p, w) in part.positions.iter().zip(&part.weights) {
-        let mut v = [0.; 3];
-        for weight in w {
-            let j = weight.joint as usize;
-            let point = transform_point(world[j], sub(p, bind[j]));
-            v = add(v, mul(point, weight.weight));
+    let mut base = 0;
+    for part in parts {
+        for i in 0..part.positions.len() {
+            let v = part.posed(i, bind, world);
+            mesh.add_vertex(dvec3(v[0], v[1], v[2]));
         }
-        mesh.add_vertex(dvec3(v[0], v[1], v[2]));
-    }
-    for poly in &part.polys {
-        let ids = &poly.vertices;
-        if !include(part.positions[ids[0] as usize]) { continue; }
-        for edge in ids[1..].windows(2) { mesh.add_triangle(ids[0], edge[0], edge[1]); }
+        for poly in &part.polys {
+            let ids = &poly.vertices;
+            if !include(part.positions[ids[0] as usize]) { continue; }
+            for edge in ids[1..].windows(2) { mesh.add_triangle(base + ids[0], base + edge[0], base + edge[1]); }
+        }
+        base += part.positions.len() as u32;
     }
     assert!(mesh.triangle_count() > 200);
     Bvh::build(&mesh)
 }
 
-fn check_groom_clearance(name: &str, lod: HumanoidLod, samples: usize) {
+#[test]
+fn the_hairline_follows_the_nape_at_every_resolution() {
+    use makepad_csg_math::dvec3;
+    for lod in [HumanoidLod::Game, HumanoidLod::Medium, HumanoidLod::High, HumanoidLod::Studio] {
+        let mut spec = HumanoidSpec { lod, ..Default::default() };
+        spec.hair.style = "buzz".into();
+        let form = Form::new(&spec);
+        let mut materials = Vec::new();
+        let palette = skin::Palette::new(&spec, &form.head, &mut materials);
+        let mut parts = vec![anatomy::build(&form, &spec, &palette)];
+        let world: Vec<_> = form.joints.iter().map(|&translation| {
+            Transform { translation, ..Default::default() }.matrix().unwrap()
+        }).collect();
+        let skin = posed_surface(&parts[0], &form.joints, &world, |p| p[1] > form.head.chin);
+        // The opaque scalp has a single boundary. The combed tips
+        // above it have a separate strand material and free edges.
+        let base = spec.material_base + materials.len() as u32;
+        hair::build(&spec, &form.head, &mut parts, &mut materials);
+        let cap = &parts[1];
+        let mut edges = BTreeMap::new();
+        for poly in cap.polys.iter().filter(|p| p.material == base) {
+            let v = &poly.vertices;
+            for (&a, &b) in v.iter().zip(v.iter().cycle().skip(1)) {
+                *edges.entry((a.min(b), a.max(b))).or_insert(0) += 1;
+            }
+        }
+        let mut rim = std::collections::BTreeSet::new();
+        for ((a, b), n) in edges {
+            if n == 1 { rim.extend([a, b]); }
+        }
+        let mut roots = 0;
+        for id in rim {
+            let p = cap.positions[id as usize];
+            if form.head.local(p)[2] > -29. { continue; }
+            let (distance, _, _) = skin.closest(dvec3(p[0], p[1], p[2])).unwrap();
+            let gap = distance / form.head.k;
+            assert!(gap < 3., "{lod:?} hairline {gap} mm from scalp at {:?}", form.head.local(p));
+            roots += 1;
+        }
+        assert!(roots > 6);
+    }
+}
+
+fn check_groom_clearance(style: &str, name: &str, lod: HumanoidLod, samples: usize) {
     use makepad_csg_mesh::mesh_min_distance;
     let mut spec = HumanoidSpec { lod, ..HumanoidSpec::default() };
     spec.body.frame = -32.;
     spec.body.neck_length = 17.;
     spec.body.bust = 34.;
     spec.body.shoulders = -22.;
-    spec.hair.style = "layered_waves".into();
+    spec.hair.style = style.into();
     spec.hair.length = 0.73;
     spec.hair.volume = 0.51;
     spec.hair.wave = 0.64;
@@ -272,15 +319,15 @@ fn check_groom_clearance(name: &str, lod: HumanoidLod, samples: usize) {
     let form = Form::new(&spec);
     let skeleton = form.skeleton();
     let mut materials = Vec::new();
-    let palette = skin::Palette::new(&spec, &mut materials);
+    let palette = skin::Palette::new(&spec, &form.head, &mut materials);
     let mut body = anatomy::build(&form, &spec, &palette);
-    let clothes = garments::build(&spec, &mut body, &form.joints, &mut materials, &Limits::default()).unwrap();
+    let clothes = garments::build(&spec, &mut body, &form.joints, form.u, &mut materials, &Limits::default()).unwrap();
     let mut parts = vec![body];
     parts.extend(clothes);
     hair::build(&spec, &form.head, &mut parts, &mut materials);
     let groom = parts.last().unwrap();
     let rig = clips::rig(&form, &form.joints);
-    let clip = clips::operations(&spec, &rig, &skeleton, clips::stances(&spec, &rig), &parts).unwrap()
+    let clip = clips::operations(&spec, &rig, &skeleton, clips::stances(&spec, &rig), &parts, None).unwrap()
         .into_iter().find_map(|op| match op {
             Operation::SetClip { clip } if clip.name == name => Some(clip), _ => None,
         }).unwrap();
@@ -308,19 +355,23 @@ fn check_groom_clearance(name: &str, lod: HumanoidLod, samples: usize) {
 }
 
 #[test]
-fn waves_clear_the_foldover_collar_at_rest() { check_groom_clearance("idle", HumanoidLod::Game, 8); }
+fn waves_clear_the_foldover_collar_at_rest() { check_groom_clearance("layered_waves", "idle", HumanoidLod::Game, 8); }
 
 #[test]
-fn waves_clear_the_foldover_collar_at_speed() { check_groom_clearance("run", HumanoidLod::Game, 24); }
+fn waves_clear_the_foldover_collar_at_speed() { check_groom_clearance("layered_waves", "run", HumanoidLod::Game, 24); }
 
 #[test]
-fn outer_locks_clear_the_yoke_at_speed() { check_groom_clearance("run", HumanoidLod::Studio, 8); }
+fn outer_locks_clear_the_yoke_at_speed() { check_groom_clearance("layered_waves", "run", HumanoidLod::Studio, 8); }
+
+#[test]
+fn the_bob_clears_the_sweater_as_the_shoulders_turn() { check_groom_clearance("bob", "run", HumanoidLod::Game, 16); }
+
+#[test]
+fn the_tail_clears_the_collar_in_a_sprint() { check_groom_clearance("ponytail", "sprint", HumanoidLod::Game, 16); }
 
 fn verify_motion(spec: HumanoidSpec, gait: Option<(&str, f64)>) {
-    use makepad_csg_math::dvec3;
-    use makepad_csg_mesh::{bvh::Bvh, TriMesh};
     let form = Form::new(&spec);
-    let palette = skin::Palette::new(&spec, &mut Vec::new());
+    let palette = skin::Palette::new(&spec, &form.head, &mut Vec::new());
     let mut body = anatomy::build(&form, &spec, &palette);
     if gait.is_some() || Pose::STANCES.contains(&spec.pose) {
         let rig = clips::rig(&form, &form.joints);
@@ -335,6 +386,61 @@ fn verify_motion(spec: HumanoidSpec, gait: Option<(&str, f64)>) {
         let time = gait.map_or(0., |(_, phase)| phase * pose.duration());
         clips::bake_stance(&mut skeleton, &pose, time, std::slice::from_mut(&mut body), None).unwrap();
     }
+    let joints = connected_shell(&body, &form, &spec, gait);
+    for i in [0, 1, 2, 3, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 23, 26, 27, 44, 46, 51, 52, 54, 59] {
+        assert!(joints[i], "joint {i} is detached");
+    }
+}
+
+#[test]
+fn the_pelvic_fold_stays_open_in_a_seat() {
+    for name in ["sit", "drive"] {
+        verify_motion(HumanoidSpec::default(), Some((name, 0.)));
+    }
+}
+
+#[test]
+fn seated_thighs_clear_the_abdomen_on_a_broad_frame() {
+    let body = BodySpec {
+        frame: 55., muscle: 65., thighs: 32., fullness: 33., depth: 19., hips: 23.,
+        ..BodySpec::default()
+    };
+    for name in ["sit", "drive"] {
+        verify_motion(HumanoidSpec { body, ..Default::default() }, Some((name, 0.)));
+    }
+}
+
+#[test]
+fn the_high_resolution_saddle_follows_the_hip_fold() {
+    verify_motion(HumanoidSpec { lod: HumanoidLod::High, ..Default::default() }, Some(("drive", 0.)));
+}
+
+#[test]
+fn the_mitten_has_a_mobile_thumb_and_a_joined_palm() {
+    let mut request = crate::character::test_spec::spec(Vec::new());
+    request.ears = "pointy".into();
+    request.nose = "pointy".into();
+    request.hand_style = "mitten".into();
+    let spec = legacy::design(&request);
+    let form = Form::fit(&spec, Some(&request));
+    assert!(matches!(form.head.ears, face::Ears::Pointed));
+    assert!(form.head.face.nose_bridge > 0. && form.head.face.nose_width < 0.);
+    let palette = skin::Palette::new(&spec, &form.head, &mut Vec::new());
+    let mut body = anatomy::build(&form, &spec, &palette);
+    let mut skeleton = form.skeleton();
+    assert_eq!(skeleton.joints.len(), 44);
+    let pose = crate::character::clips::clip("drive", &clips::rig(&form, &form.joints)).unwrap();
+    clips::bake_stance(&mut skeleton, &pose, 0., std::slice::from_mut(&mut body), None).unwrap();
+    let joints = connected_shell(&body, &form, &spec, Some(("drive", 0.)));
+    for i in [30, 36] {
+        assert!(joints[i] && joints[i + 1] && joints[i + 4] && joints[i + 5]);
+        assert!(!joints[i + 2] && !joints[i + 3]);
+    }
+}
+
+fn connected_shell(body: &Part, form: &Form, spec: &HumanoidSpec, gait: Option<(&str, f64)>) -> Vec<bool> {
+    use makepad_csg_math::dvec3;
+    use makepad_csg_mesh::{bvh::Bvh, TriMesh};
     let mut neighbours = vec![Vec::new(); body.positions.len()];
     let mut incidence = BTreeMap::<(u32, u32), (u32, i32)>::new();
     for poly in &body.polys {
@@ -369,9 +475,6 @@ fn verify_motion(spec: HumanoidSpec, gait: Option<(&str, f64)>) {
         }
         assert!((sum - 1.).abs() < 1e-10);
     }
-    for i in [0, 1, 2, 3, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 23, 26, 27, 44, 46, 51, 52, 54, 59] {
-        assert!(joints[i], "joint {i} is detached");
-    }
     for ((a, b), count) in incidence {
         if shell[a as usize] {
             assert_eq!(count, (2, 0), "edge {a}–{b} at {:?}", body.positions[a as usize]);
@@ -390,13 +493,14 @@ fn verify_motion(spec: HumanoidSpec, gait: Option<(&str, f64)>) {
         panic!("self-crossing at {:?} between {:?} and {:?} in {:?} {:?} {gait:?}",
             hit.at, triangle(hit.tri_a), triangle(hit.tri_b), spec.pose, spec.lod);
     }
+    joints
 }
 
 #[test]
 fn saddle_edges_reflect_across_the_pelvis_at_all_resolutions() {
     let mut spec = HumanoidSpec::default();
     let form = Form::new(&spec);
-    let palette = skin::Palette::new(&spec, &mut Vec::new());
+    let palette = skin::Palette::new(&spec, &form.head, &mut Vec::new());
     for lod in [HumanoidLod::Game, HumanoidLod::Medium, HumanoidLod::High, HumanoidLod::Studio] {
         spec.lod = lod;
         let body = anatomy::build(&form, &spec, &palette);
@@ -503,9 +607,39 @@ fn studio_waves_and_pleats_fit_a_concurrent_build() {
 }
 
 #[test]
+fn game_swatches_keep_each_finish_and_leave_coated_lenses_separate() {
+    use crate::SurfaceChannel::{BaseColor, MetallicRoughness};
+    let mut part = Part::new("details");
+    for p in [[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]] { part.vertex(p, Vec::new()); }
+    let uv = vec![[0., 0.], [1., 0.], [0., 1.]];
+    part.poly(vec![0, 1, 2], Vec::new(), 9);
+    part.poly(vec![0, 1, 2], uv.clone(), 10);
+    part.poly(vec![0, 1, 2], uv.clone(), 11);
+    let mut lens = skin::solid([0.6; 3], 0.2);
+    lens.optics.clearcoat_roughness = 0.1;
+    let mut metal = skin::solid([1.; 3], 0.29);
+    metal.metallic = 0.82;
+    metal.double_sided = true;
+    let nail = [0.74, 0.41, 0.31];
+    let mut materials = vec![skin::solid(nail, 0.3), lens.clone(), metal];
+    skin::pack_swatches(9, std::slice::from_mut(&mut part), &mut materials);
+    assert_eq!(materials.len(), 2);
+    assert_eq!(materials[0], lens);
+    assert!(materials[1].double_sided);
+    let channels = &materials[1].channels;
+    assert_eq!(&channels[&BaseColor][0].image.pixels[..4], &skin::encode(nail, 1.));
+    assert_eq!(channels[&MetallicRoughness][0].image.pixels, [255, 77, 0, 255, 255, 74, 209, 255]);
+    assert_eq!(part.polys.iter().map(|p| p.material).collect::<Vec<_>>(), [10, 9, 10]);
+    assert_eq!(part.polys[0].uvs, [[0.25, 0.5]; 3]);
+    assert_eq!(part.polys[1].uvs, uv);
+    assert_eq!(part.polys[2].uvs, [[0.75, 0.5]; 3]);
+}
+
+#[test]
 fn default_humanoid_exports_skin_motion_and_indexed_morphs() {
     let spec = HumanoidSpec::default();
     let built = compile(&spec);
+    assert!(built.compiled.triangles <= 12_000);
     let asset = makepad_gltf::parse_glb_bytes(&built.compiled.glb).unwrap().document.asset;
     assert_eq!(asset.copyright.as_deref(), Some(HumanoidSource::BuiltIn.credits()));
     let model = SkinnedModel::parse_glb_validated(&built.compiled.glb).unwrap();
@@ -656,7 +790,7 @@ fn shortest_neck_on_a_long_torso_keeps_room_for_the_jaw() {
     };
     spec.face.chin_length = 100.;
     let form = Form::new(&spec);
-    let palette = skin::Palette::new(&spec, &mut Vec::new());
+    let palette = skin::Palette::new(&spec, &form.head, &mut Vec::new());
     let body = anatomy::build(&form, &spec, &palette);
     let neck = form.joints[3][1];
     let chin = form.head.chin;
@@ -669,9 +803,125 @@ fn shortest_neck_on_a_long_torso_keeps_room_for_the_jaw() {
 }
 
 #[test]
+fn groom_aliases_share_a_key_and_facial_hair_changes_it() {
+    let a = HumanoidSpec::from_humanoit_json(r#"{"hair":"waves","facial_hair":"mustache"}"#).unwrap();
+    let mut b = HumanoidSpec::from_humanoit_json(r#"{"hair":{"style":"layered_waves","facial_hair":"moustache"}}"#).unwrap();
+    let key = |spec| program_bytes(&[ProgramOp::Humanoid(Box::new(spec))]).unwrap();
+    let mustache = key(a);
+    assert_eq!(mustache, key(b.clone()));
+    b.hair.facial_hair = FacialHair::Beard;
+    assert_ne!(mustache, key(b.clone()));
+    let head = face::Head::new(&b, 0.229, 1.73);
+    assert!(FacialHair::Beard.coverage(&head, 7., 13.) > 0.95);
+    assert_eq!(FacialHair::Mustache.coverage(&head, 7., 13.), 0.);
+    assert_eq!(FacialHair::Beard.coverage(&head, 0., 43.), 0.);
+}
+
+#[test]
+fn sunglasses_frame_both_eyes_and_face_outward_at_extreme_widths() {
+    let mut spec = HumanoidSpec::default();
+    spec.outfit = vec![GarmentSpec::new("sunglasses")];
+    for width in [-100., 100.] {
+        spec.face.face_width = width;
+        spec.face.eye_spacing = -width;
+        let head = face::Head::new(&spec, 0.229, 1.73);
+        let mut parts = Vec::new();
+        accessories::build(&spec, &head, &mut parts, &mut Vec::new());
+        let frame = &parts[0];
+        let mut lens = [0; 2];
+        for poly in &frame.polys {
+            if poly.material != spec.material_base + 1 { continue; }
+            let [a, b, c] = [0, 1, 2].map(|i| frame.positions[poly.vertices[i] as usize]);
+            assert!(cross(sub(b, a), sub(c, a))[2] < 0.);
+            let [x, y, d] = head.local(a);
+            let side = usize::from(x > 0.);
+            if (x.abs() - head.eye_center()).abs() < 1. && (y - 108.).abs() < 1. {
+                assert!((90. ..105.).contains(&d));
+            }
+            lens[side] += 1;
+        }
+        assert!(lens[0] > 0 && lens[0] == lens[1]);
+        assert!(frame.weights.iter().all(|w| w.len() == 1 && w[0].joint == 4));
+    }
+}
+
+#[test]
+fn opening_the_jaw_moves_the_lower_lip_in_head_units_only() {
+    for h in [0.16, 0.229, 0.38] {
+        let head = face::Head::new(&HumanoidSpec::default(), h, 1.73);
+        let jaw = |x, y| head.deltas(head.point(x, y, 89.))[6][1] / head.k;
+        assert!(jaw(0., 48.).abs() < 0.01);
+        assert!((-17. ..-8.).contains(&jaw(0., 38.)));
+        for y in 0..=159 {
+            for x in 0..=71 {
+                let opening = jaw(x as f64, y as f64);
+                assert!((-17. ..=0.).contains(&opening), "jaw offset {opening} at {x},{y}");
+            }
+        }
+    }
+}
+
+#[test]
+fn the_bridge_descends_continuously_and_none_removes_the_nostrils() {
+    for shape in ["normal", "pointy", "none"] {
+        let mut request = crate::character::test_spec::spec(Vec::new());
+        request.nose = shape.into();
+        let spec = legacy::design(&request);
+        let form = Form::fit(&spec, Some(&request));
+        let head = &form.head;
+        let palette = skin::Palette::new(&spec, head, &mut Vec::new());
+        let body = anatomy::build(&form, &spec, &palette);
+        let openings = body.polys.iter().filter(|p| p.material == palette.shadow).any(|p| {
+            let [x, y, z] = head.local(body.positions[p.vertices[0] as usize]);
+            x.abs() < 15. && (y - head.nose().0 + 6.).abs() < 4. && z > 65.
+        });
+        assert_eq!(openings, shape != "none");
+        let mut bridge: Vec<_> = body.positions.iter().map(|&p| head.local(p)).filter(|&[x, y, z]| {
+            x.abs() < 0.01 && y > head.nose().0 + 1. && y < 109. && z > 57.
+        }).collect();
+        bridge.sort_by(|a, b| a[1].total_cmp(&b[1]));
+        assert!(bridge.len() >= 7);
+        let fall = bridge[0][2] - bridge.last().unwrap()[2];
+        if shape == "none" {
+            assert!(fall.abs() < 7., "{bridge:?}");
+        } else {
+            assert!(fall > 11., "{shape} {bridge:?}");
+            assert!(bridge.windows(2).all(|p| p[0][2] > p[1][2]), "{shape} {bridge:?}");
+        }
+    }
+}
+
+#[test]
+fn the_beard_continues_under_the_chin_without_wrapping_the_atlas() {
+    let mut spec = HumanoidSpec::default();
+    spec.hair.facial_hair = FacialHair::Beard;
+    let form = Form::new(&spec);
+    let palette = skin::Palette::new(&spec, &form.head, &mut Vec::new());
+    let body = anatomy::build(&form, &spec, &palette);
+    let mut chin = false;
+    let mut throat = false;
+    for poly in body.polys.iter().filter(|p| p.material == palette.face) {
+        for (&id, &uv) in poly.vertices.iter().zip(&poly.uvs) {
+            let [x, y, z] = form.head.local(body.positions[id as usize]);
+            if y < -0.5 && y > -19. && z > 22. && x.abs() < 34. {
+                assert!(uv[1] > 0.90 && uv[1] < 0.99);
+                let expected = skin::face_uv(x, y, z);
+                assert!((uv[0] - expected[0]).abs() < 1e-12 && (uv[1] - expected[1]).abs() < 1e-12);
+                chin = true;
+            }
+            if z < 5. && (-16. ..84.).contains(&y) && x.abs() > 20. {
+                assert!((uv[0] - 0.5).abs() > 0.38);
+                throat = true;
+            }
+        }
+    }
+    assert!(chin && throat);
+}
+
+#[test]
 fn each_blink_closes_only_its_own_sculpted_aperture() {
     let mut spec = HumanoidSpec::default();
-    let palette = skin::Palette::new(&spec, &mut Vec::new());
+    let palette = skin::Palette::new(&spec, &Form::new(&spec).head, &mut Vec::new());
     for sign in [-1., 0., 1.] {
         spec.body.frame = -100. * sign;
         spec.face.eye_size = 100. * sign;
@@ -757,4 +1007,220 @@ fn standing_poses_keep_the_soles_planted_at_measured_leg_length() {
             }
         }
     }
+}
+
+fn dressed_motion(outfit: &[&str], actions: &[&str]) -> (Form, Vec<Part>, Vec<crate::AnimationClip>) {
+    dressed_body(BodySpec::default(), outfit, actions)
+}
+
+fn dressed_body(body: BodySpec, outfit: &[&str], actions: &[&str]) -> (Form, Vec<Part>, Vec<crate::AnimationClip>) {
+    let spec = HumanoidSpec {
+        body, outfit: outfit.iter().map(|k| GarmentSpec::new(k)).collect(), ..Default::default()
+    };
+    let form = Form::new(&spec);
+    let mut materials = Vec::new();
+    let palette = skin::Palette::new(&spec, &form.head, &mut materials);
+    let mut body = anatomy::build(&form, &spec, &palette);
+    let wear = garments::build(&spec, &mut body, &form.joints, form.u, &mut materials, &Limits::default()).unwrap();
+    let mut parts = vec![body];
+    parts.extend(wear);
+    let mut rig = clips::rig(&form, &form.joints);
+    clips::fit_soles(&mut rig, &parts);
+    let mut request = crate::character::test_spec::spec(Vec::new());
+    request.clips = Some(actions.iter().map(|s| s.to_string()).collect());
+    let ops = clips::operations(&spec, &rig, &form.skeleton(), vec![], &parts, Some(&request)).unwrap();
+    let clips: Vec<_> = ops.into_iter().filter_map(|op| match op {
+        Operation::SetClip { clip } => Some(clip), _ => None,
+    }).collect();
+    assert_eq!(clips.len(), actions.len());
+    (form, parts, clips)
+}
+
+#[test]
+fn elbows_and_knees_retain_depth_through_the_bend() {
+    use crate::character_mesh::norm;
+    use crate::transform::{lerp, transform_point};
+    let (form, parts, actions) = dressed_motion(&[], &["walk", "run", "sprint", "sit", "drive"]);
+    let skeleton = form.skeleton();
+    let body = &parts[0];
+    // Measure the actual outline in a plane bisecting the two bones.
+    // A flat or inverted inside fold gives a small sagittal section even
+    // with an unchanged width across the epicondyles.
+    for (joint, width, depth) in [(7, 0.057, 0.042), (14, 0.078, 0.046)] {
+        let edges: Vec<_> = body.polys.iter().flat_map(|poly| {
+            let v = &poly.vertices;
+            (0..v.len()).map(move |i| (v[i] as usize, v[(i + 1) % v.len()] as usize))
+        }).filter(|&(a, b)| a < b && [a, b].iter().all(|&i|
+            length(sub(body.positions[i], form.joints[joint])) < 0.115 * form.u)).collect();
+        for action in &actions {
+            for frame in 0..16 {
+                let t = frame as f64 * action.duration() / 16.;
+                let local = crate::RigState::default().sample_clip(&skeleton, action, t).unwrap();
+                let (world, _) = crate::rig_control::globals(&skeleton, &local).unwrap();
+                let [a, centre, c] = [joint - 1, joint, joint + 1].map(|i| transform_point(world[i], [0.; 3]));
+                let (upper, lower) = (norm(sub(centre, a)), norm(sub(c, centre)));
+                if dot(upper, lower) > 0.95 { continue; }
+                let normal = norm(add(upper, lower));
+                let across = norm(cross(upper, lower));
+                let along = cross(across, normal);
+                let mut low = [f64::INFINITY; 2];
+                let mut high = [f64::NEG_INFINITY; 2];
+                for &(a, b) in &edges {
+                    let [p, q] = [a, b].map(|i| sub(body.posed(i, &form.joints, &world), centre));
+                    let (l, r) = (dot(p, normal), dot(q, normal));
+                    if (l > 0.) == (r > 0.) { continue; }
+                    let v = lerp(p, q, l / (l - r));
+                    for (i, axis) in [across, along].into_iter().enumerate() {
+                        low[i] = low[i].min(dot(v, axis));
+                        high[i] = high[i].max(dot(v, axis));
+                    }
+                }
+                let [w, d] = [0, 1].map(|i| (high[i] - low[i]) / form.u);
+                assert!(w >= width && d >= depth, "{} frame {frame}, joint {joint}: {w} × {d}", action.name);
+            }
+        }
+    }
+}
+
+#[test]
+fn tight_loops_do_not_bias_smooth_normals_towards_the_larger_panel() {
+    let mut corner = Part::new("fold");
+    for p in [[0., 0., 0.], [1., 0., 0.], [0., 1., 0.], [0., 0., 0.01]] {
+        corner.vertex(p, Vec::new());
+    }
+    corner.poly(vec![0, 1, 2], Vec::new(), 0);
+    corner.poly(vec![0, 3, 1], Vec::new(), 0);
+    let normals = corner.corner_normals();
+    assert_eq!(normals[0], normals[3]);
+    assert!((normals[0][1] - std::f64::consts::FRAC_1_SQRT_2).abs() < 1e-10);
+    let hard = corner.hard(60.).corner_normals();
+    assert_eq!(hard[0], [0., 0., 1.]);
+    assert_eq!(hard[3], [0., 1., 0.]);
+}
+
+#[test]
+fn planted_soles_keep_contact_and_match_forward_travel() {
+    use crate::transform::transform_point;
+    let (form, parts, clips) = dressed_motion(&["sneakers"], &["idle", "walk", "walk_back", "run", "sprint"]);
+    let rig = clips::rig(&form, &form.joints);
+    let skeleton = form.skeleton();
+    let shoe = parts.iter().find(|p| p.name == "sneakers").unwrap();
+    let sole: Vec<_> = shoe.positions.iter().enumerate().filter(|(_, p)| p[1] < 0.02 * form.u && p[0] < 0.)
+        .map(|(i, _)| i).collect();
+    let sprint_duty = (0.33 * rig.leg_len / rig.u / 0.88).clamp(0.31, 0.33);
+    for clip in clips {
+        let (duty, travel) = match clip.name.as_str() {
+            "idle" => (1., 0.), "walk" => (0.6, 0.62 / 0.6), "walk_back" => (0.6, -0.5 / 0.6),
+            "run" => (9. / 32., 1.25 / 0.38), "sprint" => (0.2, 1.55 / sprint_duty), _ => unreachable!(),
+        };
+        let mut planted = None;
+        for i in 0..=96 {
+            let t = i as f64 / 96.;
+            let phase = duty * t;
+            let local = crate::RigState::default().sample_clip(&skeleton, &clip, phase * clip.duration()).unwrap();
+            let (world, _) = crate::rig_control::globals(&skeleton, &local).unwrap();
+            let y = sole.iter().map(|&v| shoe.posed(v, &form.joints, &world)[1]).fold(f64::INFINITY, f64::min);
+            assert!(y.abs() < 0.0025 * form.u, "{} phase {phase} sole at {y}", clip.name);
+            if travel == 0. || (0.21..=0.57).contains(&t) {
+                let ankle = transform_point(world[15], [0.; 3]);
+                let fixed = sub(ankle, [0., 0., travel * phase * rig.leg_len]);
+                let drift = length(sub(fixed, *planted.get_or_insert(fixed)));
+                assert!(drift < 0.002 * form.u, "{} phase {phase} ankle drift {drift}", clip.name);
+            }
+        }
+    }
+}
+
+#[test]
+fn seated_trousers_rest_on_the_cushion_and_both_hands_follow_the_wheel() {
+    use crate::transform::transform_point;
+    let (form, parts, clips) = dressed_motion(&["trousers", "boots"], &["sit", "drive"]);
+    let skeleton = form.skeleton();
+    let rig = clips::rig(&form, &form.joints);
+    for clip in clips {
+        let fit = clips::support_fit(&clip, &rig, &skeleton, &parts).unwrap();
+        assert!(fit.rise.abs() < 0.002, "{} cushion gap {}", clip.name, fit.rise);
+        if clip.name == "sit" {
+            assert!(fit.wrist.iter().all(|d| d.abs() < 0.002), "lap gaps {:?}", fit.wrist);
+            continue;
+        }
+        for i in 0..40 {
+            let phase = i as f64 / 40.;
+            let local = crate::RigState::default().sample_clip(&skeleton, &clip, phase * clip.duration()).unwrap();
+            let (world, _) = crate::rig_control::globals(&skeleton, &local).unwrap();
+            for side in 0..2 {
+                let hand = 8 + side * 4;
+                let grip = transform_point(world[hand], sub(grip_socket(&rig, side).0, form.joints[hand]));
+                let steer = 4.2 * (phase * std::f64::consts::TAU).sin();
+                let a = (if side == 0 { -69. } else { 69. } + steer).to_radians();
+                let tilt = 25f64.to_radians();
+                let rim = [0.18 * a.sin(), 0.85 + 0.18 * a.cos() * tilt.cos(), -0.52 - 0.18 * a.cos() * tilt.sin()];
+                assert!(length(sub(grip, rim)) < 0.0005, "phase {phase} palm {grip:?}, rim {rim:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_conversational_gesture_keeps_the_elbow_clear() {
+    for i in 0..4 { verify_motion(HumanoidSpec::default(), Some(("chat", i as f64 / 4.))); }
+}
+
+#[test]
+fn a_raised_palm_opens_the_armpit() {
+    for i in 0..8 { verify_motion(HumanoidSpec::default(), Some(("wave", i as f64 / 8.))); }
+}
+
+#[test]
+fn leaning_keeps_the_hand_outside_the_hip() {
+    verify_motion(HumanoidSpec::default(), Some(("lean", 0.5)));
+}
+
+#[test]
+fn the_folded_hand_rests_on_the_opposite_cuff() {
+    for (height, frame, shirt) in [(173., 0., "tshirt"), (160., -46., "sweater"), (186., 52., "shirt")] {
+        let body = BodySpec { height, frame, ..Default::default() };
+        let (form, parts, clips) = dressed_body(body, &[shirt, "jeans"], &["lean"]);
+        let skeleton = form.skeleton();
+        let bind = &form.joints;
+        for i in 0..12 {
+            let t = clips[0].duration() * i as f64 / 12.;
+            let local = crate::RigState::default().sample_clip(&skeleton, &clips[0], t).unwrap();
+            let (world, _) = crate::rig_control::globals(&skeleton, &local).unwrap();
+            let cuff = posed_layers(&parts, bind, &world, |p| p[0] < bind[7][0]);
+            let hand = posed_surface(&parts[0], bind, &world, |p| p[0] > bind[12][0] - 0.018 * form.u);
+            let hit = makepad_csg_mesh::mesh_min_distance(&cuff, &hand, 0.08 * form.u).unwrap();
+            assert!(!hit.intersecting && hit.distance < 0.006 * form.u, "{shirt} sample {i}: {hit:?}");
+        }
+    }
+}
+
+#[test]
+fn the_drivers_thumbs_oppose_the_fingers_around_the_rim() {
+    let (form, parts, clips) = dressed_motion(&[], &["drive"]);
+    let skeleton = form.skeleton();
+    let local = crate::RigState::default().sample_clip(&skeleton, &clips[0], 0.).unwrap();
+    let (world, _) = crate::rig_control::globals(&skeleton, &local).unwrap();
+    let mut clearance = [[f64::INFINITY; 4]; 2];
+    let (s, c) = 25f64.to_radians().sin_cos();
+    let body = &parts[0];
+    for (i, weights) in body.weights.iter().enumerate() {
+        let j = weights.iter().max_by(|a, b| a.weight.total_cmp(&b.weight)).unwrap().joint;
+        let digit = match j {
+            8 | 12 => 0, 30 | 31 | 36 | 37 => 1, 32 | 33 | 38 | 39 | 44 | 52 => 2,
+            34 | 35 | 40 | 41 | 45..=51 | 53..=59 => 3, _ => continue,
+        };
+        let [x, y, z] = sub(body.posed(i, &form.joints, &world), [0., 0.85, -0.52]);
+        let gap = ((x.hypot(y * c - z * s) - 0.18).hypot(y * s + z * c)) - 0.016;
+        let side = usize::from(x > 0.);
+        clearance[side][digit] = clearance[side][digit].min(gap);
+    }
+    for gap in clearance {
+        assert!(gap.iter().all(|d| (-0.001..0.004).contains(d)), "palm, thumb, index, fingers {gap:?}");
+    }
+}
+
+#[test]
+fn seated_limb_folds_keep_an_oriented_skin() {
+    for name in ["sit", "drive"] { verify_motion(HumanoidSpec::default(), Some((name, 0.25))); }
 }

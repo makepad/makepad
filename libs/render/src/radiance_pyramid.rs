@@ -134,7 +134,10 @@ impl RadiancePyramid {
         }
         let write = 1 - self.last;
         let sets = self.sets.as_ref()?;
-        let parents: Vec<DrawPassId> = self.levels.iter().skip(1).map(|l| l.pass.draw_pass_id()).chain(std::iter::once(parent)).collect();
+        let mut parents = [parent; RADIANCE_LEVELS];
+        for (id, next) in parents.iter_mut().zip(self.levels.iter().skip(1)) {
+            *id = next.pass.draw_pass_id();
+        }
         for (k, level) in self.levels.iter_mut().enumerate() {
             let (source, source_size) = if k == 0 { (scene, full) } else { (&sets[write][k - 1], sizes[k - 1]) };
             let target = &sets[write][k];

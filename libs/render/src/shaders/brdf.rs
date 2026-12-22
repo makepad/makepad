@@ -21,6 +21,17 @@ script_mod! {
             return sqrt(clamp(rough * rough + kernel, 0.002, 1.0))
         }
 
+        // GGX under a finite sun. The disc broadens the half-vector by
+        // half its angular radius. Work with ratios to keep the smooth
+        // limit representable, including at the peak of a polished lobe.
+        brdf_sun_ndf: fn(ndh: float, rough: float) -> float {
+            let a = rough * rough
+            let a2 = a * a + 0.00000541
+            let h2 = min(1.0, ndh * ndh)
+            let den = (1.0 - h2) + h2 * a2
+            return (a2 / den) / (3.14159265 * den)
+        }
+
         // Karis' analytic split-sum environment BRDF (scale, bias): the
         // reflectance of an environment is f0 * x + y, with no lookup texture.
         // The fit's bias dips under zero near roughness one; no surface

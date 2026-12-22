@@ -68,6 +68,11 @@ impl Renderer {
         out.into_slice()
     }
 
+    /// Read `id`'s driven parts in place, for a caller that needs them only while `read` runs.
+    pub fn with_driven_parts<R>(&self, id: &str, read: impl FnOnce(&[DrivenPartInfo<'_>]) -> R) -> R {
+        makepad_stack::with_frame(|f| read(&self.model_driven_parts(f, id)))
+    }
+
     /// Advance the sky clock — what the scrolling layers of a Quake sky
     /// ride. The host ticks it beside its other presentation clocks; a
     /// paused game keeps a still sky, and a capture that sets the time
@@ -166,33 +171,40 @@ impl Renderer {
     /// the base cannot give the shape wanted. The members are ordinary
     /// models built and installed on their own; once all are resident they
     /// become the base's LOD levels (the draw picks by distance like any
-    /// authored LOD) and a chained base casts its shadow from its LAST
-    /// level. An empty chain removes it.
+    /// authored LOD). A still copy casts its sun shadow from the level of its
+    /// distance, a moving one from its LAST level. An empty chain removes it.
     pub fn set_model_lod_chain(&mut self, base: &str, chain: Vec<(f32, String)>) {
         let mut chain = chain;
         chain.sort_by(|a, b| a.0.total_cmp(&b.0));
         let changed = if chain.is_empty() { self.model_lod_chains.remove(base).is_some() } else { self.model_lod_chains.insert(base.to_string(), chain.clone()) != Some(chain) };
         if changed {
-            if let Some((_, m)) = self.static_models.iter_mut().find(|(k, _)| k == base) { m.lods.clear(); }
             self.model_lod_chains_dirty = true;
+            let cast = self.static_models.iter_mut().find(|(k, _)| k == base).is_some_and(|(_, m)| !std::mem::take(&mut m.lods).is_empty());
+            if cast { self.rebuild_csm_static_casters(); }
         }
     }
 
-    /// Whether `id` is the base of a LOD chain (its shadow uses the last level).
+    /// Whether `id` is the base of a LOD chain (a moving copy's shadow uses the last level).
     pub(super) fn is_lod_chain_base(&self, id: &str) -> bool { self.model_lod_chains.contains_key(id) }
 
     /// Fold resident chain members into their bases' `lods` (after any
-    /// install or chain change; free otherwise).
+    /// install or chain change; free otherwise). Still copies then cast from
+    /// the new levels.
     pub(super) fn apply_model_lod_chains(&mut self) {
         if !self.model_lod_chains_dirty { return; }
         self.model_lod_chains_dirty = false;
+        let mut folded = false;
         for (base, chain) in &self.model_lod_chains {
             let Some(at) = self.static_models.iter().position(|(k, _)| k == base) else { continue };
             let levels: Option<Vec<(f32, super::prepared::LoadedModel)>> = chain.iter().map(|(d, id)| {
                 self.static_models.iter().find(|(k, _)| k == id).map(|(_, m)| { let mut m = m.clone(); m.lods.clear(); (*d, m) })
             }).collect();
-            if let Some(levels) = levels { self.static_models[at].1.lods = levels; }
+            if let Some(levels) = levels {
+                self.static_models[at].1.lods = levels;
+                folded = true;
+            }
         }
+        if folded { self.rebuild_csm_static_casters(); }
     }
 
     pub fn set_model_casts_shadow(&mut self, id: &str, casts: bool) {

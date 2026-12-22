@@ -451,6 +451,7 @@ impl MaterialOptics {
 /// diffuse lobe and render black.
 #[derive(Clone)]
 pub(super) struct LayerMaterial {
+    pub(super) cluster_bounds: Option<(Vec3f, Vec3f)>,
     pub(super) name: std::sync::Arc<str>,
     pub(super) traced_required: Option<(std::sync::Arc<str>, TracedLayerRole)>,
     pub(super) surface: Option<crate::material_surface::UploadedSurface>,
@@ -466,6 +467,14 @@ pub(super) struct LayerMaterial {
     /// needs the shader that can discard (opaque.rs).
     pub(super) cutout: bool,
     pub(super) optics: MaterialOptics,
+}
+
+impl LayerMaterial {
+    /// A directional atlas card is a replacement for the body, not
+    /// another opaque surface or a source of indirect light.
+    pub(super) fn is_impostor(&self) -> bool {
+        self.surface.as_ref().is_some_and(|s| s.definition.impostor > 0.0)
+    }
 }
 
 /// Which shader a model pass drives.
@@ -672,6 +681,23 @@ impl ModelDraw<'_> {
         // One recipe per layer: only the shell FRACTION differs between the
         // instances a layer emits, and that stays on the instance stream.
         self.base().draw_vars.set_uniform(cx, live_id!(fur), &[fur.x, fur.y, fur.z, fur.w]);
+        // A hooked program's own pictures and the layer's paint terms, which it
+        // composes over the layer's plain maps (custom_material.rs SceneLayerPaint).
+        if let ModelDraw::Custom(_, d) = &mut *self {
+            let vars = &mut d.draw.pbr.skinned.draw_vars;
+            if let (Some(id), Some(pictures)) = (vars.draw_shader_id, &d.pictures) {
+                if let Some(slot) = cx.draw_shaders[id.index].mapping.textures.iter().position(|t| t.id == live_id!(emissive_map)).filter(|slot| *slot < vars.texture_slots.len()) {
+                    vars.set_texture(slot, pictures);
+                }
+            }
+            let paint = m.surface.as_ref().and_then(|s| s.splat.as_ref());
+            let hex = paint.map_or(0.0, |p| p.stochastic[0][0]);
+            vars.set_uniform(cx, live_id!(layer_on), &[if paint.is_some() { 1.0 } else { 0.0 }, hex, 0.0, 0.0]);
+            if let Some(p) = paint {
+                vars.set_uniform(cx, live_id!(layer_surface), &p.surface[0]);
+                vars.set_uniform(cx, live_id!(layer_macro), &p.macro_variation[0]);
+            }
+        }
         // A terrain tile's paint: the layer arrays, the weight map (on the
         // cookie atlas slot: the lane reads no cookie) and the per-layer
         // terms. Slot 0 (the albedo array) is bound per draw by the lane.

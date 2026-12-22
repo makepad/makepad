@@ -15,9 +15,9 @@
 //! (the colour its own lane lights, without occlusion), alpha = coverage,
 //! colour bled into the cut-out texels so mips never fringe; and the normal
 //! in that view's own frame, x and y in red and green (normal layers are
-//! block-compressed to two channels on the GPU; z is rebuilt, the viewer's
-//! side); and the depth of the nearest surface toward that view's viewer
-//! (16 bits split over red and green) with that surface's occlusion in blue
+//! block-compressed to two channels on the GPU); and the depth of the
+//! nearest surface toward that view's viewer (16 bits split over red and
+//! green) with that surface's occlusion in blue and its normal's z in alpha
 //! (see [`ImpostorBake::depth`]). The draw (shaders/impostor.rs) blends the
 //! three frames nearest to the view, lights the result with the real sun as
 //! the foliage lane lights the mesh (the occlusion shading the fill and the
@@ -57,17 +57,19 @@ pub const LEAF_ALPHA: u8 = 200;
 pub struct ImpostorBake {
     /// size x size RGBA8 (straight alpha): albedo, alpha = coverage.
     pub albedo: Vec<u8>,
-    /// size/2 x size/2 RGBA8: the view-space normal's x, y * 0.5 + 0.5
-    /// in rg. Half the albedo's resolution: shading varies slower than the
-    /// silhouette, and every texel here is block-compressed on first load.
+    /// size/2 x size/2 RGBA8: the view-space normal * 0.5 + 0.5 in rgb (the
+    /// loader keeps x and y; z rides in the depth atlas's alpha). Half the
+    /// albedo's resolution: shading varies slower than the silhouette, and
+    /// every texel here is block-compressed on first load.
     pub normal: Vec<u8>,
     /// size/2 x size/2 RGBA8: per texel the nearest surface's depth toward
     /// its view's viewer, dot(p - center, f) / radius in -1..1, quantised to
     /// 16 bits q = (d * 0.5 + 0.5) * 65535, high byte in red, low byte in
     /// green; that surface's occlusion in blue (the value its mesh's lane
     /// reads: a crown layer's vertex green, else the vertex AO, 1 under a
-    /// surface material), alpha 255. Linear filtering of both depth bytes is
-    /// linear in q, so the GPU's bilinear reads blend depths exactly; 8 bits
+    /// surface material), and its normal's z toward the viewer * 0.5 + 0.5 in
+    /// alpha (negative where a crown's normal faces away). Linear filtering
+    /// of both depth bytes is linear in q, so the GPU's bilinear reads blend depths exactly; 8 bits
     /// banded at r / 128 (10 cm on a large crown). It rides in the stand-in
     /// material's OCCLUSION layer, which only shaders/impostor.rs reads. The
     /// normal layer has no room: normal maps load as two-channel BC5
@@ -114,7 +116,7 @@ fn norm(a: [f32; 3]) -> [f32; 3] {
     [a[0] / l, a[1] / l, a[2] / l]
 }
 
-struct Layer<'a> {
+pub(crate) struct Layer<'a> {
     vertices: &'a [f32],
     indices: &'a [u32],
     uvs: Option<&'a [[f32; 2]]>,
@@ -128,6 +130,20 @@ struct Layer<'a> {
     /// The image's box-filtered mip chain (level 0 = the image): a view
     /// texel reads the level that matches its footprint on the image.
     mips: Vec<(usize, usize, Vec<u32>)>,
+    /// Per mip the alpha a texel is covered from ([`mip_cuts`]).
+    cuts: Vec<u32>,
+}
+
+impl<'a> Layer<'a> {
+    pub(crate) fn new(
+        vertices: &'a [f32], indices: &'a [u32], uvs: Option<&'a [[f32; 2]]>,
+        image: Option<ImageBuffer>, surface: Option<&crate::material_surface::MaterialSurface>,
+    ) -> Option<Self> {
+        if surface.is_some_and(|s| s.impostor > 0.0) { return None; }
+        let cutoff = surface.filter(|s| s.alpha_mode == 1).map(|s| s.alpha_cutoff);
+        let crown = surface.is_some_and(|s| s.crown);
+        Some(Self { vertices, indices, uvs, image, cutoff, crown, surface: surface.is_some(), mips: Vec::new(), cuts: Vec::new() })
+    }
 }
 
 /// Box-filtered mips of a straight-alpha ARGB image, down to 1x1: colour
@@ -136,9 +152,10 @@ struct Layer<'a> {
 /// (material_surface.rs): an average of the sRGB bytes darkens a varied
 /// leaf texture, and the bake reads coarser levels than the mesh does at
 /// its switch distance (one view texel spans several screen pixels).
-fn image_mips(img: &ImageBuffer) -> Vec<(usize, usize, Vec<u32>)> {
+fn image_mips(mut img: ImageBuffer) -> Vec<(usize, usize, Vec<u32>)> {
     let lin: [f32; 256] = std::array::from_fn(|b| crate::material_surface::linear(b as f32 / 255.0));
-    let mut out = vec![(img.width, img.height, img.data[..img.width * img.height].to_vec())];
+    img.data.truncate(img.width * img.height);
+    let mut out = vec![(img.width, img.height, img.data)];
     while let Some((w, h, d)) = out.last().filter(|(w, h, _)| *w > 1 || *h > 1) {
         let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
         let mut nd = vec![0u32; nw * nh];
@@ -160,6 +177,29 @@ fn image_mips(img: &ImageBuffer) -> Vec<(usize, usize, Vec<u32>)> {
     out
 }
 
+/// Per mip the alpha cutoff that comes nearest to covering the share of its
+/// texels the image itself covers at `cutoff`. A coarse texel holds the mean of the leaves and
+/// gaps under it: at the image's own cutoff thin foliage would vanish from
+/// the stand-in and dense foliage close up.
+fn mip_cuts(mips: &[(usize, usize, Vec<u32>)], cutoff: f32) -> Vec<u32> {
+    let own = ((cutoff * 255.0).ceil() as u32).clamp(1, 255);
+    let Some((_, _, full)) = mips.first() else { return Vec::new() };
+    let share = full.iter().filter(|p| **p >> 24 >= own).count() as f64 / full.len().max(1) as f64;
+    mips.iter().enumerate().map(|(level, (_, _, data))| {
+        if level == 0 { return own; }
+        if share == 0.0 { return 256; }
+        let mut texels = [0usize; 256];
+        for p in data { texels[(p >> 24) as usize] += 1; }
+        let want = ((share * data.len() as f64).round() as usize).max(1);
+        let (mut covered, mut best) = (0, (want, 256));
+        for alpha in (1..256).rev() {
+            covered += texels[alpha];
+            if covered.abs_diff(want) < best.0 { best = (covered.abs_diff(want), alpha as u32); }
+        }
+        best.1
+    }).collect()
+}
+
 /// A triangle ready to rasterise into every frame: model-space corners, uvs,
 /// vertex tint+AO, and the normal it shades with.
 struct Tri<'a> {
@@ -176,21 +216,21 @@ struct Tri<'a> {
 /// None when the model has nothing to draw (or is itself only an impostor).
 /// `cell`: each view's pixels per side (even; the atlas is GRID cells).
 pub fn bake(glb: &[u8], cell: usize) -> Option<ImpostorBake> {
-    let cell = (cell.max(8) + 1) & !1;
     let model = StaticModel::parse_glb(glb).ok()?;
     let image = |png: &Option<Vec<u8>>| png.as_ref().and_then(|p| ImageBuffer::from_png(p).ok());
     let mut layers = Vec::new();
     if model.draw_layers.is_empty() {
-        layers.push(Layer { vertices: &model.vertices, indices: &model.indices, uvs: None, image: image(&model.texture_png), cutoff: None, crown: false, surface: false, mips: Vec::new() });
+        layers.push(Layer::new(&model.vertices, &model.indices, None, image(&model.texture_png), model.pbr.surface.as_deref())?);
     } else {
         for l in &model.draw_layers {
-            let surface = l.pbr.surface.as_ref();
-            if surface.is_some_and(|s| s.impostor > 0.0) { continue; }
-            let cutoff = surface.filter(|s| s.alpha_mode == 1).map(|s| s.alpha_cutoff);
-            let crown = surface.is_some_and(|s| s.crown);
-            layers.push(Layer { vertices: &l.vertices, indices: &l.indices, uvs: Some(&l.uvs), image: image(&l.texture_png), cutoff, crown, surface: surface.is_some(), mips: Vec::new() });
+            layers.extend(Layer::new(&l.vertices, &l.indices, Some(&l.uvs), image(&l.texture_png), l.pbr.surface.as_deref()));
         }
     }
+    bake_layers(layers, cell)
+}
+
+pub(crate) fn bake_layers(mut layers: Vec<Layer<'_>>, cell: usize) -> Option<ImpostorBake> {
+    let cell = (cell.max(8) + 1) & !1;
     const F: usize = crate::model::MODEL_VERTEX_FLOATS;
     let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
     for l in &layers {
@@ -220,7 +260,10 @@ pub fn bake(glb: &[u8], cell: usize) -> Option<ImpostorBake> {
 
     // Triangles once; every frame reuses them.
     for l in &mut layers {
-        if let Some(img) = &l.image { l.mips = image_mips(img); }
+        if let Some(img) = l.image.take() {
+            l.mips = image_mips(img);
+            if let Some(cutoff) = l.cutoff { l.cuts = mip_cuts(&l.mips, cutoff); }
+        }
     }
     let mut tris = Vec::new();
     for l in &layers {
@@ -252,13 +295,15 @@ pub fn bake(glb: &[u8], cell: usize) -> Option<ImpostorBake> {
     let w = GRID * cell;
     let mut albedo = vec![0u8; w * w * 4];
     let mut normal = vec![0u8; w * w * 4];
-    let mut deep = vec![0u16; w * w];
+    // Uncovered texels past the bleed stand on the plane through the centre:
+    // the pixel reads a depth before it knows whether its ray hits.
+    let mut deep = vec![32768u16; w * w];
     let mut ao = vec![0u8; w * w];
     let mut depth = vec![f32::MIN; cell * cell];
     for j in 0..GRID {
         for i in 0..GRID {
             // A follow-up's bake took 0.41 s at a 2-core share: its job gives way between views.
-            let _ = makepad_draw::makepad_platform::thread::checkpoint_when_due();
+            makepad_draw::makepad_platform::thread::checkpoint_when_due().ok()?;
             let f = frame_dir(i, j);
             let (right, up) = frame_basis(f);
             let (x_off, y_off) = (i * cell, j * cell);
@@ -304,18 +349,17 @@ pub fn bake(glb: &[u8], cell: usize) -> Option<ImpostorBake> {
                         if z <= depth[cell] { continue; }
                         let u = w0 * t.uv[0][0] + w1 * t.uv[1][0] + w2 * t.uv[2][0];
                         let v = w0 * t.uv[0][1] + w1 * t.uv[1][1] + w2 * t.uv[2][1];
-                        let (mut r, mut g, mut bl, mut al) = (1.0f32, 1.0f32, 1.0f32, 1.0f32);
+                        let (mut r, mut g, mut bl) = (1.0f32, 1.0f32, 1.0f32);
                         if let Some((iw, ih, data)) = t.layer.mips.get(level) {
                             let (iw, ih) = (*iw, *ih);
                             let tx = ((u.rem_euclid(1.0) * iw as f32) as usize).min(iw - 1);
                             let ty = ((v.rem_euclid(1.0) * ih as f32) as usize).min(ih - 1);
                             let p = data[ty * iw + tx];
+                            if t.layer.cuts.get(level).is_some_and(|cut| p >> 24 < *cut) { continue; }
                             r = ((p >> 16) & 0xff) as f32 / 255.0;
                             g = ((p >> 8) & 0xff) as f32 / 255.0;
                             bl = (p & 0xff) as f32 / 255.0;
-                            al = ((p >> 24) & 0xff) as f32 / 255.0;
                         }
-                        if let Some(cut) = t.layer.cutoff { if al < cut { continue; } }
                         let c = [0, 1, 2, 3].map(|k| w0 * t.col[0][k] + w1 * t.col[1][k] + w2 * t.col[2][k]);
                         depth[cell] = z;
                         let o = ((y_off + py) * w + x_off + px) * 4;
@@ -356,7 +400,7 @@ pub fn bake(glb: &[u8], cell: usize) -> Option<ImpostorBake> {
                         let e = view_encode(n, right, up, f);
                         normal[o] = ((e[0] * 0.5 + 0.5) * 255.0).round() as u8;
                         normal[o + 1] = ((e[1] * 0.5 + 0.5) * 255.0).round() as u8;
-                        normal[o + 2] = 128;
+                        normal[o + 2] = ((e[2] * 0.5 + 0.5) * 255.0).round() as u8;
                         normal[o + 3] = 255;
                         deep[o / 4] = ((z / radius * 0.5 + 0.5).clamp(0.0, 1.0) * 65535.0).round() as u16;
                     }
@@ -366,19 +410,17 @@ pub fn bake(glb: &[u8], cell: usize) -> Option<ImpostorBake> {
     }
     bleed(&mut albedo, &mut normal, &mut deep, &mut ao, w);
     let normal = half(&normal, w);
-    let depth = half_depth(&deep, &ao, w);
+    let depth = half_depth(&deep, &ao, &normal, w);
     Some(ImpostorBake { albedo, normal, depth, size: w, center, radius, crown: crowned })
 }
 
-/// A normal in its view's own frame (right, up, toward the viewer), the
-/// viewer's side only: x and y are stored, z is rebuilt. Every texel then
-/// lies on one smooth hemisphere, so the GPU's filtering and the half-size
-/// average blend neighbours correctly (an octahedral encoding of the
-/// model-space normal folds at the back hemisphere, and filtering across the
+/// A normal in its view's own frame: right, up, toward the viewer. All
+/// three are kept (a crown's normals may face away from the viewer), so the
+/// GPU's filtering and the half-size average blend neighbours linearly (an
+/// octahedral encoding folds at the back hemisphere, and filtering across the
 /// fold drew dark seams through the crowns).
-fn view_encode(n: [f32; 3], right: [f32; 3], up: [f32; 3], f: [f32; 3]) -> [f32; 2] {
-    let v = norm([dot(n, right), dot(n, up), dot(n, f).max(0.05)]);
-    [v[0], v[1]]
+fn view_encode(n: [f32; 3], right: [f32; 3], up: [f32; 3], f: [f32; 3]) -> [f32; 3] {
+    norm([dot(n, right), dot(n, up), dot(n, f)])
 }
 
 /// The normal atlas at half resolution: each 2x2 block's view-space normals
@@ -387,8 +429,7 @@ fn half(normal: &[u8], w: usize) -> Vec<u8> {
     let h = w / 2;
     let mut out = vec![0u8; h * h * 4];
     let dec = |o: usize| -> [f32; 3] {
-        let e = [normal[o] as f32 / 255.0 * 2.0 - 1.0, normal[o + 1] as f32 / 255.0 * 2.0 - 1.0];
-        [e[0], e[1], (1.0 - e[0] * e[0] - e[1] * e[1]).max(0.0).sqrt()]
+        [0, 1, 2].map(|c| normal[o + c] as f32 / 255.0 * 2.0 - 1.0)
     };
     for y in 0..h {
         for x in 0..h {
@@ -398,29 +439,27 @@ fn half(normal: &[u8], w: usize) -> Vec<u8> {
                 for c in 0..3 { n[c] += d[c]; }
             }
             let n = norm(n);
-            let e = [n[0], n[1]];
             let o = (y * h + x) * 4;
-            out[o] = ((e[0] * 0.5 + 0.5) * 255.0).round() as u8;
-            out[o + 1] = ((e[1] * 0.5 + 0.5) * 255.0).round() as u8;
-            out[o + 2] = 128;
+            for c in 0..3 { out[o + c] = ((n[c] * 0.5 + 0.5) * 255.0).round() as u8; }
             out[o + 3] = 255;
         }
     }
     out
 }
 
-/// The depth and occlusion atlas at half resolution (each 2x2 block's
-/// means), as the RGBA8 bytes [`ImpostorBake::depth`] describes.
-fn half_depth(deep: &[u16], ao: &[u8], w: usize) -> Vec<u8> {
+/// The depth and occlusion atlas at half resolution, as the RGBA8 bytes
+/// [`ImpostorBake::depth`] describes: each 2x2 block's nearest surface (a mean
+/// over an open crown's gaps would sink its front leaves into it), mean
+/// occlusion and the half-size `normal`'s z.
+fn half_depth(deep: &[u16], ao: &[u8], normal: &[u8], w: usize) -> Vec<u8> {
     let h = w / 2;
     let mut out = vec![0u8; h * h * 4];
     for y in 0..h {
         for x in 0..h {
-            let s: u32 = [(0, 0), (1, 0), (0, 1), (1, 1)].iter().map(|&(dx, dy)| deep[(2 * y + dy) * w + 2 * x + dx] as u32).sum();
-            let q = ((s + 2) / 4).min(65535);
+            let q = [(0, 0), (1, 0), (0, 1), (1, 1)].iter().map(|&(dx, dy)| deep[(2 * y + dy) * w + 2 * x + dx]).max().unwrap_or(0);
             let a: u32 = [(0, 0), (1, 0), (0, 1), (1, 1)].iter().map(|&(dx, dy)| ao[(2 * y + dy) * w + 2 * x + dx] as u32).sum();
             let o = (y * h + x) * 4;
-            out[o..o + 4].copy_from_slice(&[(q >> 8) as u8, q as u8, ((a + 2) / 4) as u8, 255]);
+            out[o..o + 4].copy_from_slice(&[(q >> 8) as u8, q as u8, ((a + 2) / 4) as u8, normal[o + 2]]);
         }
     }
     out
@@ -473,6 +512,31 @@ mod tests {
         assert_eq!(f16_to_f32(0x3c00), 1.0);
         assert_eq!(f16_to_f32(0x3800), 0.5);
         assert_eq!(f16_to_f32(0xc000), -2.0);
+    }
+
+    /// Sparse foliage (a third of the image) keeps its share of the texels in
+    /// every mip, where the image's own cutoff would leave none.
+    #[test]
+    fn a_minified_cut_out_keeps_its_coverage() {
+        let n = 64;
+        let mut img = ImageBuffer::default();
+        (img.width, img.height, img.data) = (n, n, vec![0x0040_8020; n * n]);
+        for (i, p) in img.data.iter_mut().enumerate() {
+            let h = (i as u32).wrapping_mul(0x9e37_79b9);
+            if (h ^ (h >> 15)) % 3 == 0 { *p |= 0xff00_0000; }
+        }
+        let mips = image_mips(img);
+        let cuts = mip_cuts(&mips, 0.5);
+        let share = |level: usize, cut: u32| {
+            let data = &mips[level].2;
+            data.iter().filter(|p| **p >> 24 >= cut).count() as f32 / data.len() as f32
+        };
+        let full = share(0, cuts[0]);
+        assert!((0.25..0.42).contains(&full), "{full}");
+        for level in 1..4 {
+            assert!((share(level, cuts[level]) - full).abs() < 0.12, "mip {level}: {} of {full}", share(level, cuts[level]));
+        }
+        assert_eq!(share(3, 128), 0.0, "the image's cutoff strips the coarse mip");
     }
 
     /// The grid's centre is the view from above, its rim the views along

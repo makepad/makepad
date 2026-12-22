@@ -4,7 +4,7 @@
 //! parent patch, including the saddle between two legs or adjacent digits.
 #![forbid(unsafe_code)]
 
-use super::face::Head;
+use super::face::{Ears, Head};
 use super::params::{BodySpec, HumanoidLod, HumanoidSpec};
 use super::skin::Palette;
 use crate::character::{j, CHARACTER_JOINTS};
@@ -35,6 +35,7 @@ pub(super) struct Form {
     pub joints: Vec<V>,
     pub hand_len: f64,
     pub palm_width: f64,
+    mitten: bool,
     pub shoulder: f64,
     pub hip: f64,
     pub waist: f64,
@@ -48,17 +49,34 @@ pub(super) struct Form {
 pub(super) const SIDES: [(f64, &str); 2] = [(-1., "l"), (1., "r")];
 
 impl Form {
-    pub fn new(spec: &HumanoidSpec) -> Self {
+    pub fn new(spec: &HumanoidSpec) -> Self { Self::fit(spec, None) }
+
+    pub fn fit(spec: &HumanoidSpec, character: Option<&crate::character::CharacterSpec>) -> Self {
         let b = spec.body.normalized();
-        let h = b.height * 0.01;
-        let u = h / 1.73;
-        let hh = 0.229 * (0.56 + 0.44 * u) * (1. + 0.105 * b.head_size + 0.058 * b.head_length);
-        let head = Head::new(spec, hh, h);
+        // The character interface specifies metres and a literal head count,
+        // including stylised proportions outside the adult slider range.
+        let (h, hh, u) = if let Some(sp) = character {
+            let hh = sp.height / sp.heads;
+            (sp.height, hh, (sp.height - hh) / (1.73 - 0.229))
+        } else {
+            let u = b.height / 173.;
+            let hh = 0.229 * (0.56 + 0.44 * u) * (1. + 0.105 * b.head_size + 0.058 * b.head_length);
+            (b.height * 0.01, hh, u)
+        };
+        let mut head = Head::new(spec, hh, h);
+        if let Some(sp) = character {
+            head.has_nose = sp.nose != "none";
+            head.lid_drop = 3.7 * (sp.lid - 0.35);
+            head.brow_slope = 0.42 * sp.brow_angle;
+            head.ears = if crate::character::gear::head_cover(sp).ears || sp.ears == "none" { Ears::Hidden }
+                else if matches!(sp.ears.as_str(), "pointy" | "pointed" | "elf") { Ears::Pointed }
+                else { Ears::Round };
+        }
         let shoulder = h - hh - (0.090 + 0.031 * b.neck_length - 0.009 * b.muscle) * u;
         let ankle = 0.076 * u;
         // Redistribute the available stature instead of stretching the body
         // a second time after fitting the arms, head and feet.
-        let leg = 0.839 * (1. + 0.136 * b.leg_length);
+        let leg = 0.839 * (1. + 0.136 * b.leg_length) * character.map_or(1., |sp| sp.legs);
         let trunk = 0.496 * (1. + 0.144 * b.torso_length);
         let hip = ankle + (shoulder - ankle) * leg / (leg + trunk);
         let knee = ankle + (hip - ankle) * (0.488 - 0.054 * b.thigh_length);
@@ -70,11 +88,13 @@ impl Form {
         let neck_width = 0.049 * u * (1. + 0.097 * b.frame + 0.121 * b.fullness + 0.085 * b.muscle + 0.186 * b.neck_width);
         let socket = (0.180 * u * (1. + 0.12 * b.frame + 0.156 * b.shoulders + 0.06 * b.muscle + 0.048 * b.fullness))
             .max(0.91 * chest_width + 0.018 * u);
-        let arms = u * (1. + 0.137 * b.arm_length + 0.016 * b.frame);
-        let hand_len = 0.185 * u * (1. + 0.14 * b.hand_size + 0.048 * b.frame);
-        let palm_width = 0.081 * u * (1. + 0.126 * b.hand_size + 0.082 * b.frame + 0.044 * b.fullness);
-        let foot_length = 0.252 * u * (1. + 0.158 * b.foot_length + 0.042 * b.frame);
-        let foot_width = 0.098 * u * (1. + 0.166 * b.foot_width + 0.047 * b.frame + 0.063 * b.fullness);
+        let arms = u * character.map_or(1., |sp| sp.arms) * (1. + 0.137 * b.arm_length + 0.016 * b.frame);
+        let hands = character.map_or(1., |sp| sp.hands);
+        let feet = character.map_or(1., |sp| sp.feet);
+        let hand_len = 0.185 * u * hands * (1. + 0.14 * b.hand_size + 0.048 * b.frame);
+        let palm_width = 0.081 * u * hands * (1. + 0.126 * b.hand_size + 0.082 * b.frame + 0.044 * b.fullness);
+        let foot_length = 0.252 * u * feet * (1. + 0.158 * b.foot_length + 0.042 * b.frame);
+        let foot_width = 0.098 * u * feet * (1. + 0.166 * b.foot_width + 0.047 * b.frame + 0.063 * b.fullness);
         let mut joints = vec![[0.; 3]; CHARACTER_JOINTS.len()];
         joints[0] = [0., hip + 0.043 * u, 0.002 * u];
         joints[1] = [0., waist, 0.009 * u];
@@ -101,9 +121,11 @@ impl Form {
             set(&mut joints, "foot", [s * ankle_x, ankle, 0.013 * u]);
             set(&mut joints, "toe", [s * (ankle_x + 0.009 * u), 0.027 * u, 0.013 * u - 0.54 * foot_length]);
         }
-        let mut form = Self { body: b, u, head, joints, hand_len, palm_width, shoulder, hip, waist,
+        let mitten = character.is_some_and(|sp| sp.hand_style == "mitten");
+        let mut form = Self { body: b, u, head, joints, hand_len, palm_width, mitten, shoulder, hip, waist,
             foot_length, foot_width, hip_width, chest_width, neck_width };
         digits::place_joints(&mut form);
+        if character.is_some() { form.joints.truncate(CHARACTER_JOINTS.len()); }
         form
     }
 
@@ -113,10 +135,18 @@ impl Form {
             let translation = parent.map_or(self.joints[i], |p| sub(self.joints[i], self.joints[p]));
             joints.push(Joint { name: name.to_string(), parent: parent.map(|p| p as u32), translation });
         }
-        digits::append_joints(&mut joints, &self.joints);
+        if self.joints.len() > joints.len() { digits::append_joints(&mut joints, &self.joints); }
         Skeleton { joints }
     }
 
+    pub fn waist_width(&self) -> f64 {
+        let b = self.body;
+        0.132 * self.u * (1. + 0.23 * b.waist + 0.25 * b.fullness + 0.10 * b.frame + 0.03 * b.muscle)
+    }
+    pub fn depth(&self) -> f64 {
+        let b = self.body;
+        1. + 0.187 * b.depth + 0.211 * b.fullness + 0.057 * b.frame
+    }
     pub fn at(&self, name: &str) -> V { self.joints[j(name) as usize] }
     fn side(&self, name: &str, side: &str) -> V { self.at(&format!("{name}_{side}")) }
 }
@@ -130,10 +160,12 @@ pub(super) fn tint(part: &mut Part, p: V, weights: W, color: [f64; 3]) -> u32 {
 /// Join two closed cross sections. A change in circumference resolution
 /// inserts fans between adjacent columns without duplicating seam vertices.
 pub(super) fn join(part: &mut Part, a: &[u32], b: &[u32], mat: u32, va: f64, vb: f64) {
-    join_except(part, a, b, mat, va, vb, |_| false);
+    join_cells(part, a, b, mat, va, vb, |_| Cell::Face);
 }
 
-fn join_except(part: &mut Part, a: &[u32], b: &[u32], mat: u32, va: f64, vb: f64, omit: impl Fn(usize) -> bool) {
+enum Cell { Face, Mirror, Open }
+
+fn join_cells(part: &mut Part, a: &[u32], b: &[u32], mat: u32, va: f64, vb: f64, cell: impl Fn(usize) -> Cell) {
     let (n, m) = (a.len(), b.len());
     let (mut i, mut k) = (0, 0);
     while i < n || k < m {
@@ -153,7 +185,12 @@ fn join_except(part: &mut Part, a: &[u32], b: &[u32], mat: u32, va: f64, vb: f64
         v.push(b[k % m]);
         uv.push([k as f64 / m as f64, vb]);
         if aa >= bb { k += 1; }
-        if !omit(old_i) { part.poly(v, uv, mat); }
+        match cell(old_i) {
+            Cell::Open => continue,
+            Cell::Mirror => { v.rotate_left(1); uv.rotate_left(1); }
+            Cell::Face => {}
+        }
+        part.poly(v, uv, mat);
     }
 }
 
@@ -234,12 +271,12 @@ pub(super) fn build(f: &Form, spec: &HumanoidSpec, palette: &Palette) -> Part {
     let mat = palette.skin;
     let b = f.body;
     let u = f.u;
-    let n = match spec.lod { HumanoidLod::Game => 32, HumanoidLod::Medium => 40, HumanoidLod::High => 48, HumanoidLod::Studio => 56 };
+    let n = match spec.lod { HumanoidLod::Game => 24, HumanoidLod::Medium => 40, HumanoidLod::High => 48, HumanoidLod::Studio => 56 };
     let half = n / 8 - 1;
     let (hip, shoulder) = (f.hip, f.shoulder);
     let y = |t| mix(hip, shoulder, t);
-    let waist = 0.132 * u * (1. + 0.23 * b.waist + 0.25 * b.fullness + 0.10 * b.frame + 0.03 * b.muscle);
-    let depth = 1. + 0.187 * b.depth + 0.211 * b.fullness + 0.057 * b.frame;
+    let waist = f.waist_width();
+    let depth = f.depth();
     let d_waist = depth + 0.18 * b.waist;
     let d_rib = depth + 0.102 * b.chest + 0.06 * b.ribcage + 0.058 * b.muscle;
     let hw = f.hip_width;
@@ -288,8 +325,10 @@ pub(super) fn build(f: &Form, spec: &HumanoidSpec, palette: &Palette) -> Part {
             row.push(tint(&mut part, p, w, c));
         }
         if i > 0 {
-            join_except(&mut part, &rows[i - 1], &row, mat, (sections[i - 1].0 - hip) * 2., (y - hip) * 2.,
-                |k| i > start && i <= end && [n / 4, n * 3 / 4].iter().any(|&a| (a - half..a + half).contains(&k)));
+            join_cells(&mut part, &rows[i - 1], &row, mat, (sections[i - 1].0 - hip) * 2., (y - hip) * 2.,
+                |k| if i > start && i <= end && [n / 4, n * 3 / 4].iter().any(|&a| (a - half..a + half).contains(&k)) {
+                    Cell::Open
+                } else { Cell::Face });
         }
         rows.push(row);
     }
@@ -306,36 +345,40 @@ pub(super) fn build(f: &Form, spec: &HumanoidSpec, palette: &Palette) -> Part {
 }
 
 fn build_arm(f: &Form, s: f64, side: &str, mut ring: Vec<u32>, part: &mut Part, palette: &Palette) {
-    let n = ring.len();
+    let root = ring.len();
     let b = f.body;
     let (a, e, w) = (f.side("upper_arm", side), f.side("lower_arm", side), f.side("hand", side));
     let (upper, lower) = (j(&format!("upper_arm_{side}")), j(&format!("lower_arm_{side}")));
     let d1 = norm(sub(e, a));
     let d2 = norm(sub(w, e));
     let frame = hand_frame(e, w, s);
-    let common = 1. + 0.105 * b.frame + 0.185 * b.fullness;
-    let deltoid = 0.949 * common + 0.102 * b.muscle + 0.153 * b.deltoids + 0.049 * b.shoulders;
-    let biceps = common + 0.21 * b.upper_arms + 0.155 * b.muscle;
+    let common = 1. + 0.076 * b.frame + 0.185 * b.fullness;
+    let deltoid = 0.973 * common + 0.079 * b.muscle + 0.153 * b.deltoids + 0.049 * b.shoulders;
+    let biceps = common + 0.196 * b.upper_arms + 0.133 * b.muscle;
     let forearm = common + 0.193 * b.forearms + 0.108 * b.muscle;
     let wrist = 1. + 0.155 * b.wrists + 0.064 * b.frame + 0.075 * b.fullness;
     let profile = [
-        (0.075, 0.046 * deltoid, 0.062 * deltoid),
-        (0.12, 0.053 * deltoid, 0.066 * deltoid),
-        (0.172, 0.056 * deltoid, 0.066 * deltoid),
+        (0.075, 0.052 * deltoid, 0.061 * deltoid),
+        (0.12, 0.056 * deltoid, 0.065 * deltoid),
+        (0.172, 0.058 * deltoid, 0.066 * deltoid),
         (0.222, 0.057 * mix(deltoid, biceps, 0.17), 0.064 * mix(deltoid, biceps, 0.17)),
-        (0.28, 0.053 * mix(deltoid, biceps, 0.42), 0.061 * mix(deltoid, biceps, 0.42)),
-        (0.38, 0.048 * mix(deltoid, biceps, 0.72), 0.057 * biceps),
-        (0.51, 0.044 * biceps, 0.056 * biceps), (0.64, 0.043 * biceps, 0.055 * biceps),
-        (0.76, 0.04 * biceps, 0.05 * biceps), (0.87, 0.036 * mix(biceps, common, 0.52), 0.042 * mix(biceps, common, 0.53)),
-        (0.952, 0.036 * common, 0.037 * common), (1., 0.0365 * common, 0.035 * common),
-        (1.061, 0.034 * common, 0.037 * common), (1.15, 0.036 * forearm, 0.042 * forearm),
-        (1.27, 0.037 * forearm, 0.044 * forearm), (1.4, 0.036 * forearm, 0.043 * forearm),
-        (1.55, 0.031 * forearm, 0.04 * forearm), (1.716, 0.025 * mix(forearm, wrist, 0.4), 0.035 * mix(forearm, wrist, 0.4)),
-        (1.86, 0.021 * wrist, 0.031 * wrist), (1.945, 0.020 * wrist, 0.03 * wrist),
+        (0.28, 0.054 * mix(deltoid, biceps, 0.42), 0.06 * mix(deltoid, biceps, 0.42)),
+        (0.38, 0.05 * mix(deltoid, biceps, 0.72), 0.056 * biceps),
+        (0.51, 0.047 * biceps, 0.054 * biceps), (0.64, 0.045 * biceps, 0.052 * biceps),
+        (0.76, 0.042 * biceps, 0.048 * biceps), (0.87, 0.038 * mix(biceps, common, 0.59), 0.043 * mix(biceps, common, 0.5)),
+        (0.93, 0.037 * common, 0.039 * common), (0.965, 0.0372 * common, 0.0372 * common),
+        (1., 0.0375 * common, 0.0368 * common), (1.035, 0.0369 * common, 0.0374 * common),
+        (1.079, 0.0366 * common, 0.039 * common), (1.16, 0.038 * forearm, 0.042 * forearm),
+        (1.27, 0.039 * forearm, 0.044 * forearm), (1.4, 0.037 * forearm, 0.043 * forearm),
+        (1.55, 0.032 * forearm, 0.04 * forearm), (1.703, 0.026 * mix(forearm, wrist, 0.4), 0.035 * mix(forearm, wrist, 0.4)),
+        (1.831, 0.022 * wrist, 0.031 * wrist), (1.932, 0.020 * wrist, 0.03 * wrist),
         (2., 0.0195 * wrist, 0.03 * wrist),
     ];
     let mut prev = 0.;
     for (r, &(t, rx, rz)) in profile.iter().enumerate() {
+        // Keep the full branch resolution around the deltoid. The shaft
+        // needs fewer meridians, but all the axial rings around the elbow.
+        let n = if root == 16 && r >= 4 { 12 } else { root };
         let c = if t < 1. { lerp(a, e, t) } else { lerp(e, w, t - 1.) };
         let axis = norm(lerp(d1, d2, smooth01(0.86, 1.12, t)));
         let x = norm(mul(cross(axis, [0., 0., -1.]), -s));
@@ -350,14 +393,15 @@ fn build_arm(f: &Form, s: f64, side: &str, mut ring: Vec<u32>, part: &mut Part, 
             let insertion = bell(t, 0.389 + 0.067 * cs, 0.106) * bell(front, 0.64, 0.42);
             let elbow = bell(t, 1., 0.112);
             let carpal = bell(t, 1.95, 0.075) * bell(front, -0.85, 0.4);
-            let axilla = bell(t, 0.313, 0.325) * cs.max(0.);
-            let dx = cs * (rx * (1. - 0.179 * axilla) + 0.0035 * carpal + 0.003 * ridge
+            let axilla = bell(t, 0.329, 0.36) * cs.max(0.);
+            let acromion = bell(t, 0.12, 0.291) * (-cs).max(0.);
+            let dx = cs * (rx * (1. - 0.256 * axilla) + 0.003 * carpal + 0.0035 * acromion + 0.003 * ridge
                 + 0.002 * bell(t, 1.24, 0.36) * (s * sn + 0.5));
             let dz = sn * (rz + peak * front.max(0.) + (triceps + 0.006 * elbow) * (-front).max(0.)
                 + 0.002 * ridge - (0.0025 + 0.0018 * b.muscle) * insertion);
             // The outside deltoid rises above the socket. The armpit is
             // further along the humerus than the top of the shoulder.
-            let skew = (0.022 + 0.019 * cs) * cs * smooth01(0.41, 0., t) - elbow * 0.006 * front;
+            let skew = (0.026 + 0.012 * cs) * cs * smooth01(0.39, 0., t) - elbow * 0.006 * front;
             let p = add(c, mul(add(add(mul(x, dx), mul(z, dz)), mul(axis, skew)), f.u));
             // The acromion turns with the upper arm. The axillary fold
             // stays on the thorax much longer as the arm comes down.
@@ -366,7 +410,7 @@ fn build_arm(f: &Form, s: f64, side: &str, mut ring: Vec<u32>, part: &mut Part, 
             let mut weights = wmix(&w1(upper - 1), &w1(upper), shoulder_weight);
             // Spread the bend over the inside of the elbow to leave
             // room for the biceps and flexors in a running swing.
-            let span = 0.19 + 0.262 * smooth01(-0.1, 0.934, front) * (0.5 * (biceps + forearm));
+            let span = 0.195 + 0.302 * smooth01(-0.21, 0.903, front) * (0.5 * (biceps + forearm));
             weights = wmix(&weights, &w1(lower), smooth01(1. - span, 1. + span, t + 0.012 * front));
             weights = wmix(&weights, &w1(lower + 1), smooth01(1.84, 2.094, t));
             let redness = elbow * (0.5 - front * 0.5);
@@ -387,7 +431,7 @@ fn build_arm(f: &Form, s: f64, side: &str, mut ring: Vec<u32>, part: &mut Part, 
                     let (i, j) = (edge[k] as usize, row[k] as usize);
                     let (a, b) = (part.positions[i], part.positions[j]);
                     let top = (-cs).max(0.);
-                    let arch = [s * 0.004 * top, 0.0068 * top - 0.003 * cs.max(0.), -s * 0.005 * sn];
+                    let arch = [s * 0.004 * top, 0.0032 * top - 0.005 * cs.max(0.), -s * 0.005 * sn];
                     let p = add(lerp(a, b, q), mul(arch, f.u * 4. * q * (1. - q)));
                     let w = wmix(&part.weights[i], &part.weights[j], q);
                     cap.push(tint(part, p, w, [1. - 0.127 * cs.max(0.); 3]));
@@ -423,11 +467,17 @@ fn pelvis(f: &Form, root: &[u32], part: &mut Part, palette: &Palette) {
     let front = part.positions[root[0] as usize];
     let back = part.positions[root[half] as usize];
     let rise = (front[1] - mix(f.hip, f.joints[14][1], 0.245)).clamp(0.006 * f.u, 0.044 * f.u);
+    let thighs = wmix(&w1(13), &w1(17), 0.5);
     for i in 1..steps {
         let t = PI * i as f64 / steps as f64;
-        let mut p = lerp(front, back, 0.5 - 0.5 * t.pcos());
+        let v = 0.5 - 0.5 * t.pcos();
+        // Keep the front tangent nearly vertical through hip flexion.
+        let mut p = lerp(front, back, mix(v, smooth01(0., 1., v), 0.81));
         p[1] -= rise * t.psin();
-        saddle.push(tint(part, p, w1(0), [0.85; 3]));
+        // Blend the front of the saddle into both adductors. With the
+        // hips flexed it must lift with the inner thighs, unlike the seat.
+        let weights = wmix(&w1(0), &thighs, 0.27 * smooth01(0.57 * PI, 0., t));
+        saddle.push(tint(part, p, weights, [0.85; 3]));
     }
     for (s, side) in SIDES {
         let mut ring: Vec<_> = (0..=half).map(|k| root[if s < 0. { k } else { (root.len() - k) % root.len() }]).collect();
@@ -444,7 +494,7 @@ fn pelvis(f: &Form, root: &[u32], part: &mut Part, palette: &Palette) {
 }
 
 fn build_leg(f: &Form, s: f64, side: &str, mut ring: Vec<u32>, part: &mut Part, palette: &Palette) {
-    let n = ring.len();
+    let root = ring.len();
     let b = f.body;
     let (hip, knee, ankle) = (f.side("upper_leg", side), f.side("lower_leg", side), f.side("foot", side));
     let upper = j(&format!("upper_leg_{side}"));
@@ -456,22 +506,24 @@ fn build_leg(f: &Form, s: f64, side: &str, mut ring: Vec<u32>, part: &mut Part, 
     let profile = [
         (0.275, 0.087 * mix(f.hip_width / (0.174 * f.u), thigh, 0.51), 0.091 * thigh, 0.009),
         (0.35, 0.084 * thigh, 0.089 * thigh, 0.006),
-        (0.448, 0.078 * thigh, 0.082 * thigh, 0.004),
-        (0.58, 0.07 * thigh, 0.075 * thigh, 0.),
-        (0.699, 0.061 * mix(thigh, kn, 0.14), 0.067 * mix(thigh, kn, 0.15), 0.),
-        (0.808, 0.054 * mix(thigh, kn, 0.44), 0.058 * mix(thigh, kn, 0.49), 0.002),
-        (0.884, 0.05 * kn, 0.054 * kn, 0.004), (0.94, 0.048 * kn, 0.05 * kn, 0.004),
-        (1., 0.047 * kn, 0.049 * kn, 0.004), (1.056, 0.045 * kn, 0.048 * kn, 0.005),
-        (1.115, 0.044 * mix(kn, calf, 0.39), 0.046 * mix(kn, calf, 0.41), 0.006),
-        (1.217, 0.049 * calf, 0.051 * calf, 0.011), (1.329, 0.055 * calf, 0.059 * calf, 0.018),
-        (1.424, 0.054 * calf, 0.059 * calf, 0.019), (1.525, 0.048 * calf, 0.052 * calf, 0.016),
-        (1.651, 0.039 * mix(calf, an, 0.33), 0.044 * mix(calf, an, 0.33), 0.013),
-        (1.782, 0.031 * mix(calf, an, 0.78), 0.037 * mix(calf, an, 0.78), 0.009),
-        (1.865, 0.028 * an, 0.035 * an, 0.007), (1.945, 0.029 * an, 0.036 * an, 0.006),
+        (0.448, 0.079 * thigh, 0.084 * thigh, 0.004),
+        (0.58, 0.072 * thigh, 0.076 * thigh, 0.001),
+        (0.69, 0.064 * mix(thigh, kn, 0.14), 0.068 * mix(thigh, kn, 0.15), 0.),
+        (0.792, 0.057 * mix(thigh, kn, 0.44), 0.061 * mix(thigh, kn, 0.49), 0.001),
+        (0.873, 0.052 * kn, 0.056 * kn, 0.002), (0.931, 0.049 * kn, 0.052 * kn, 0.003),
+        (0.965, 0.048 * kn, 0.051 * kn, 0.0035), (1., 0.0476 * kn, 0.051 * kn, 0.004),
+        (1.033, 0.047 * kn, 0.05 * kn, 0.0045), (1.068, 0.046 * kn, 0.049 * kn, 0.005),
+        (1.135, 0.046 * mix(kn, calf, 0.34), 0.048 * mix(kn, calf, 0.39), 0.007),
+        (1.215, 0.049 * calf, 0.052 * calf, 0.011), (1.3, 0.053 * calf, 0.056 * calf, 0.014),
+        (1.382, 0.055 * calf, 0.058 * calf, 0.016), (1.47, 0.053 * calf, 0.056 * calf, 0.016),
+        (1.587, 0.046 * mix(calf, an, 0.14), 0.049 * mix(calf, an, 0.14), 0.014),
+        (1.717, 0.036 * mix(calf, an, 0.59), 0.041 * mix(calf, an, 0.59), 0.011),
+        (1.846, 0.029 * an, 0.035 * an, 0.008), (1.935, 0.029 * an, 0.035 * an, 0.006),
         (2., 0.031 * an, 0.037 * an, 0.004),
     ];
     let mut prev = 0.;
     for (r, &(t, rx, rz, cz)) in profile.iter().enumerate() {
+        let n = if root == 20 && r >= 2 { 12 } else { root };
         let center = if t < 1. { lerp(hip, knee, t) } else { lerp(knee, ankle, t - 1.) };
         let mut row = Vec::new();
         for k in 0..n {
@@ -479,27 +531,36 @@ fn build_leg(f: &Form, s: f64, side: &str, mut ring: Vec<u32>, part: &mut Part, 
             let outside = cs * s;
             let quad = bell(t, 0.566, 0.36) * (0.003 + 0.006 * b.muscle.max(0.));
             let patella = bell(t, 0.987, 0.126) * bell(cs, 0., 0.77) * (-sn).max(0.);
-            let gastroc = bell(t, 1.34 - 0.054 * outside, 0.246) * sn.max(0.);
+            // The medial head descends lower and is fuller than the
+            // lateral head. Both taper into the Achilles tendon.
+            let gastroc = bell(t, 1.376 - 0.058 * outside, 0.331) * sn.max(0.);
+            let soleus = bell(t, 1.474 - 0.089 * outside, 0.317) * (0.5 - 0.5 * outside);
             let hamstring = bell(t, 0.584, 0.365) * sn.max(0.);
             let malleolus = bell(t, 1.977 + 0.02 * outside, 0.091) * cs.abs();
             let dx = cs * (rx + quad * 0.48 + 0.005 * malleolus + 0.004 * gastroc
-                + 0.005 * bell(t, 0.84, 0.145) * (-outside).max(0.));
+                + 0.0031 * soleus + 0.004 * bell(t, 0.827, 0.174) * (-outside).max(0.));
             let dz = sn * (rz + 0.004 * hamstring + (0.007 + 0.004 * b.muscle) * gastroc
-                + quad * (-sn).max(0.) + 0.008 * patella + 0.004 * bell(t, 1.48, 0.44) * bell(sn, -1., 0.25));
+                + quad * (-sn).max(0.) + 0.007 * patella + 0.003 * bell(t, 1.48, 0.44) * bell(sn, -1., 0.25));
             let x = s * (s * (center[0] + dx * f.u)).max(0.003 * f.u);
             let mut p = [x, center[1], center[2] + (cz + dz) * f.u];
             if r < 2 { p[1] += 0.034 * f.u * smooth01(0.445, 0.275, t) * (0.5 + 0.5 * outside); }
-            let mut weights = wmix(&w1(0), &w1(upper), smooth01(-0.035, 0.38, t));
+            // Keep the gluteal fold with the pelvis as the thigh swings.
+            // The anterior and lateral surfaces follow the femur earlier.
+            let fold = 0.077 * sn.max(0.) * (1. - outside.max(0.));
+            let mut weights = wmix(&w1(0), &w1(upper), smooth01(-0.035, 0.38 + fold, t));
             // Spread rotation over a longer arc at the hollow behind
             // the knee. The patella keeps a short anterior transition.
-            let span = 0.164 + 0.134 * sn.max(0.);
+            let span = 0.165 + 0.197 * smooth01(-0.32, 0.96, sn);
             weights = wmix(&weights, &w1(upper + 1), smooth01(1. - span, 1. + span, t + sn * 0.008));
             weights = wmix(&weights, &w1(upper + 2), smooth01(1.813, 2.072, t));
             let shade = 1. - 0.11 * smooth01(0.61, 0.26, t) * (-outside).max(0.);
             row.push(tint(part, p, weights, [shade, shade - 0.093 * patella, shade - 0.08 * patella]));
         }
+        // The saddle flexes across the same diagonal on both sides.
         let v = t * 1.51;
-        join(part, &ring, &row, palette.skin, prev, v);
+        join_cells(part, &ring, &row, palette.skin, prev, v, |_| {
+            if r == 0 && s > 0. { Cell::Mirror } else { Cell::Face }
+        });
         ring = row;
         prev = v;
     }

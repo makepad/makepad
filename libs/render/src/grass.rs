@@ -60,6 +60,9 @@ const COVER_PER_M2: f32 = 20.0;
 /// a sixteenth, each with fewer segments per blade.
 pub(crate) const LEVELS: usize = 5;
 const SEGMENTS: [usize; LEVELS] = [5, 4, 3, 2, 1];
+/// The most segments of a turf blade: short and down between the others,
+/// it needs no fine bend.
+const TURF_SEGMENTS: usize = 2;
 /// Patches per block side: the CPU tests a block before its patches.
 const BLOCK: usize = 8;
 /// Where the farthest blades end, in `GrassLod::full`s.
@@ -67,9 +70,22 @@ const REACH: f32 = 3.0;
 /// The widest a thinned blade grows, in authored widths (the shader's
 /// `grass_lod.z`): past it the cover thins and the carpet takes over.
 pub(crate) const WIDTH_CAP: f32 = 4.0;
+/// The meadow starts to thin at this share of the distance where a blade is the
+/// tier's `pixels` wide: its turf and its widening blades close it from there.
+const THIN_FROM: f32 = 0.8;
+/// The short turf between the taller blades grows up to this many times as
+/// thick as the cover (the shader's `thick`), so thin cover still closes out
+/// to `GrassLod::full`; by twice that the terrain's carpet does it alone.
+pub(crate) const TURF_COVER: f32 = 1.6;
+
+/// A blade's kind from its shape and yaw randoms, 0..1: under a half it is
+/// turf, past nine tenths a stalk (the shader's `kin`).
+fn kin(shape: f32, yaw: f32) -> f32 {
+    (shape * 17.31 + yaw * 5.77).fract()
+}
 /// How far the shader may move a root toward its clump's centre, metres:
 /// the slack around a patch's roots.
-const ROOT_SLACK: f32 = 0.4;
+pub(crate) const ROOT_SLACK: f32 = 0.4;
 /// The kinds of flower a field may grow (the shader's uniform layout).
 pub const MAX_FLOWER_KINDS: usize = 4;
 /// Stem segments of a flower in each level.
@@ -201,8 +217,8 @@ impl GrassField {
 /// last ones end.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct GrassLod {
-    /// Metres out to which every blade is kept: where a blade of the
-    /// authored width is `pixels` wide on screen.
+    /// Metres out to which every blade is kept: THIN_FROM of the distance
+    /// where a blade of the authored width is `pixels` wide on screen.
     pub full: f32,
     /// Metres at which the last blades have sunk into the ground.
     pub reach: f32,
@@ -213,7 +229,7 @@ impl GrassLod {
     /// twice the tangent of half the vertical field of view); `pixels`: the
     /// tier's narrowest blade on screen.
     pub fn new(blades: &GrassBlades, focal_px: f32, pixels: f32) -> Self {
-        let full = (blades.width * focal_px / pixels.max(0.25)).max(0.5);
+        let full = (THIN_FROM * blades.width * focal_px / pixels.max(0.25)).max(0.5);
         Self { full, reach: (full * REACH).min(blades.radius).max(PATCH) }
     }
 
@@ -232,6 +248,12 @@ impl GrassLod {
     pub fn kept(&self, d: f32) -> f32 {
         let r = self.full / d.max(1.0e-3);
         (r * r).min(1.0)
+    }
+
+    /// How many times the cover the turf grows at `d` metres (the shader's
+    /// `thicken`).
+    fn thicken(&self, d: f32) -> f32 {
+        TURF_COVER + (1.0 - TURF_COVER) * (d / self.full - 1.0).clamp(0.0, 1.0)
     }
 }
 
@@ -332,7 +354,8 @@ fn hash(i: u32, salt: u32) -> f32 {
 /// The first `take` of a patch's `blades`, sorted by keep threshold: each
 /// sparser level is EXACTLY the first blades of the denser ones (the same
 /// roots and thresholds). A blade is a strip of `segments` quads (it bends)
-/// ending in a tip; the sparser levels, drawn farther off, use fewer.
+/// ending in a tip; the sparser levels, drawn farther off, use fewer, and so
+/// does the turf.
 pub(crate) fn patch_vertices(blades: usize, take: usize, segments: usize) -> (Vec<f32>, Vec<u32>) {
     let mut roots: Vec<(f32, f32, f32, f32, f32)> = (0..blades as u32).map(|i| {
         // Jittered grid roots: even cover without clumps of three.
@@ -349,6 +372,7 @@ pub(crate) fn patch_vertices(blades: usize, take: usize, segments: usize) -> (Ve
     let mut idx = Vec::with_capacity(blades * (segments * 2 - 1) * 3);
     for (keep, x, z, shape, yaw) in roots {
         let base = (verts.len() / VERTEX_FLOATS) as u32;
+        let segments = if kin(shape, yaw) < 0.5 { segments.min(TURF_SEGMENTS) } else { segments };
         for s in 0..segments {
             let t = s as f32 / segments as f32;
             for side in [-1.0f32, 1.0] { verts.extend_from_slice(&[x, t, z, side, keep, shape, yaw]); }
@@ -442,18 +466,27 @@ impl GrassCull {
         let (nx, nz) = (field.nx, field.nz);
         // Per-patch summary: the densest texel (an empty patch is never
         // drawn), the fullest bloom and the ground range (the patch's
-        // culling box).
-        let texels = (PATCH / field.cell).ceil().max(1.0) as usize;
-        let (px, pz) = (nx.div_ceil(texels), nz.div_ceil(texels));
+        // culling box). A texel counts for every patch it reaches into: the
+        // cell need not divide the patch.
+        let count = |n: usize| ((n as f32 * field.cell / PATCH - 1e-3).ceil() as usize).max(1);
+        let (px, pz) = (count(nx), count(nz));
+        let reach = |i: usize, n: usize| {
+            let at = |v: f32| ((v * field.cell / PATCH).max(0.0) as usize).min(n - 1);
+            at(i as f32 + 1e-3)..=at((i + 1) as f32 - 1e-3)
+        };
         let mut patches = vec![(0u8, 0u8, f32::MAX, f32::MIN); px * pz];
         for z in 0..nz {
             for x in 0..nx {
-                let p = &mut patches[(z / texels) * px + x / texels];
                 let i = z * nx + x;
-                p.0 = p.0.max(field.cover[i][0]);
-                p.1 = p.1.max(field.cover[i][2]);
-                p.2 = p.2.min(field.height[i]);
-                p.3 = p.3.max(field.height[i]);
+                for tz in reach(z, pz) {
+                    for tx in reach(x, px) {
+                        let p = &mut patches[tz * px + tx];
+                        p.0 = p.0.max(field.cover[i][0]);
+                        p.1 = p.1.max(field.cover[i][2]);
+                        p.2 = p.2.min(field.height[i]);
+                        p.3 = p.3.max(field.height[i]);
+                    }
+                }
             }
         }
         // Blocks of BLOCK x BLOCK patches, the same summary.
@@ -487,8 +520,8 @@ impl GrassCull {
 
     /// The patches to draw from `eye` this frame, by level: (x, z) of each
     /// patch's corner. A patch draws the sparsest level that still holds
-    /// every blade the shader can keep in it (its densest cover at its
-    /// nearest point); one that can keep none is not drawn. With `flowers`
+    /// every blade the shader can keep in it (its densest cover, as the
+    /// turf grows on it, at its nearest point); one that can keep none is not drawn. With `flowers`
     /// (their screen density and their levels) a patch that blooms is
     /// sorted into the flower levels the same way, by its fullest bloom.
     pub fn visible(
@@ -504,7 +537,7 @@ impl GrassCull {
         // The tallest blade or flower, and how far past its patch a blade
         // can lean or be pulled into a clump.
         let tallest = f.flowers.iter().map(|k| k.height).fold(f.blades.height, f32::max);
-        let rise = tallest * 1.4;
+        let rise = tallest * 2.1;
         let spread = rise + ROOT_SLACK;
         // Metres from the eye to the nearest point of a box.
         let near = |lo: Vec3f, hi: Vec3f| {
@@ -536,7 +569,7 @@ impl GrassCull {
                         // The roots' box: the ground under them may sit a
                         // texel's interpolation past the patch's range.
                         let d = near(vec3f(x - ROOT_SLACK, lo - ROOT_SLACK, z - ROOT_SLACK), vec3f(x + PATCH + ROOT_SLACK, hi + ROOT_SLACK, z + PATCH + ROOT_SLACK));
-                        let kept = if d > lod.reach { 0.0 } else { lod.kept(d) * dens as f32 / 255.0 };
+                        let kept = if d > lod.reach { 0.0 } else { lod.kept(d) * (dens as f32 / 255.0 * lod.thicken(d)).min(1.0) };
                         let blossom = match flowers.as_ref() {
                             Some((fl, _)) if bloom >= 8 && d <= fl.reach => fl.kept(d) * bloom as f32 / 255.0,
                             _ => 0.0,
@@ -597,17 +630,49 @@ mod tests {
         assert!((large / small - 4.0).abs() < 0.4, "a twice as wide image draws {large} blades, {small} at half: x{}", large / small);
     }
 
+    /// A patch is culled by the ground it stands on whatever the field's
+    /// cell: one planted corner far from the origin draws there and nowhere
+    /// else, with the hill's own height.
+    #[test]
+    fn a_patch_reads_its_own_ground_at_any_cell() {
+        for cell in [0.5f32, 0.65, 1.0, 1.7, 3.0] {
+            let n = (120.0 / cell) as usize;
+            let at = |i: usize| (i % n) as f32 * cell > 100.0 && (i / n) as f32 * cell > 100.0;
+            let field = GrassField {
+                origin: [0.0, 0.0], cell, nx: n, nz: n,
+                height: (0..n * n).map(|i| if at(i) { 9.0 } else { 0.0 }).collect(),
+                cover: (0..n * n).map(|i| [if at(i) { 255 } else { 0 }, 0, 0, 0]).collect(),
+                blades: GrassBlades { radius: 60.0, ..Default::default() }, flowers: vec![],
+            };
+            let cull = GrassCull::new(&field);
+            let lod = GrassLod::new(&field.blades, 900.0, 2.5);
+            let mut out: [Vec<(f32, f32)>; LEVELS] = Default::default();
+            cull.visible(&field, vec3f(110.0, 10.5, 110.0), None, &lod, &mut out, None);
+            let drawn: Vec<_> = out.iter().flatten().copied().collect();
+            for x in (102..116).step_by(2) {
+                assert!(drawn.contains(&(x as f32, x as f32)), "cell {cell}: bare at {x} m");
+            }
+            assert!(drawn.iter().all(|p| p.0 > 100.0 - PATCH - cell && p.1 > 100.0 - PATCH - cell), "cell {cell}: {drawn:?}");
+        }
+    }
+
     #[test]
     fn sparser_rings_are_prefixes_of_the_near_patch() {
         let (near, ni) = patch_vertices(64, 64, 3);
         let (mid, mi) = patch_vertices(64, 32, 2);
-        assert_eq!(ni.len(), 64 * 5 * 3);
-        assert_eq!(mi.len(), 32 * 3 * 3);
+        // A blade's tip carries its root, keep threshold and kind.
+        let tips = |v: &[f32]| v.chunks_exact(VERTEX_FLOATS).filter(|v| v[1] == 1.0).map(|v| (v[0], v[2], v[4], kin(v[5], v[6]) < 0.5)).collect::<Vec<_>>();
+        let (near_tips, mid_tips) = (tips(&near), tips(&mid));
+        assert_eq!((near_tips.len(), mid_tips.len()), (64, 32));
+        assert!(near_tips.windows(2).all(|w| w[0].2 <= w[1].2), "sorted by keep");
         // Blade k of every ring has the same root and keep threshold.
+        assert_eq!(near_tips[..32], mid_tips[..]);
+        // Three segments a blade, two for the turf (some of each grow).
+        let turf = near_tips.iter().filter(|t| t.3).count();
+        assert!((16..48).contains(&turf), "{turf} of 64 are turf");
+        assert_eq!(ni.len(), (turf * 3 + (64 - turf) * 5) * 3);
+        assert_eq!(mi.len(), 32 * 3 * 3);
         let root = |v: &[f32], per: usize, k: usize| (v[k * per * VERTEX_FLOATS], v[k * per * VERTEX_FLOATS + 2], v[k * per * VERTEX_FLOATS + 4]);
-        let keeps: Vec<f32> = (0..64).map(|k| root(&near, 7, k).2).collect();
-        assert!(keeps.windows(2).all(|w| w[0] <= w[1]), "sorted by keep");
-        for k in 0..32 { assert_eq!(root(&near, 7, k), root(&mid, 5, k)); }
         // Flowers: the same, with their head after the stem, and every
         // vertex marked (yaw lane past 2).
         let per = |segments: usize| segments * 2 + 1 + PETALS * 3;

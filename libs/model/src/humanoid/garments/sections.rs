@@ -53,15 +53,21 @@ impl Contour {
     /// Sweep all pattern stations through the triangles in one pass. The
     /// original cut order is preserved for drafting and UV coordinates.
     pub fn slices(body: &Part, heights: &[f64], keep: impl Fn(V) -> bool) -> Vec<Option<Self>> {
+        Self::layers(&[body], heights, keep, std::convert::identity)
+    }
+
+    fn layers(parts: &[&Part], heights: &[f64], keep: impl Fn(V) -> bool,
+        section: impl Fn(V) -> V) -> Vec<Option<Self>> {
         let mut ordered: Vec<_> = heights.iter().copied().enumerate().collect();
         ordered.sort_by(|a, b| a.1.total_cmp(&b.1));
         let mut samples = vec![Vec::new(); heights.len()];
-        for (i, face) in body.polys.iter().enumerate() {
+        let faces = parts.iter().flat_map(|p| p.polys.iter().map(move |face| (p, face)));
+        for (i, (body, face)) in faces.enumerate() {
             if i % 1024 == 0 { mesh::pace(); }
             let v = &face.vertices;
             for k in 0..v.len() {
                 let (a, b) = (v[k] as usize, v[(k + 1) % v.len()] as usize);
-                let (p, q) = (body.positions[a], body.positions[b]);
+                let (p, q) = (section(body.positions[a]), section(body.positions[b]));
                 // A closed surface uses each crossing edge once upwards.
                 if p[1] >= q[1] { continue; }
                 let first = ordered.partition_point(|&(_, y)| y < p[1]);
@@ -69,11 +75,24 @@ impl Contour {
                     if y >= q[1] { break; }
                     let t = (y - p[1]) / (q[1] - p[1]);
                     let x = lerp3(p, q, t);
-                    if keep(x) { samples[row].push(Anchor { p: x, w: wmix(&body.weights[a], &body.weights[b], t) }); }
+                    if keep(lerp3(body.positions[a], body.positions[b], t)) { samples[row].push(Anchor { p: x, w: wmix(&body.weights[a], &body.weights[b], t) }); }
                 }
             }
         }
         samples.into_iter().map(Self::hull).collect()
+    }
+
+    pub(super) fn shoulders(layers: &[&Part], f: &Measures, xs: &[f64]) -> Vec<Option<Self>> {
+        Self::layers(layers, xs, |p| p[1] < f.shoulder + 0.078 * f.u && p[1] >= f.waistband, |[x, y, z]| [y, x, z])
+    }
+
+    pub(super) fn strap(&self, y: f64, angle: f64, offset: f64) -> (Anchor, V) {
+        let (s, c) = angle.psin_cos();
+        let outward = [0., s, -c];
+        let mut pin = self.ray([y, self.centre[1], 0.], [s, 0., -c]);
+        pin.p.swap(0, 1);
+        pin.p = add(pin.p, mul(outward, offset));
+        (pin, outward)
     }
 
     pub fn at(&self, dir: V) -> Anchor {
@@ -98,12 +117,163 @@ impl Contour {
 
 /// A continuous front grain runs down the panels. Duplicate UVs only at the
 /// centre seam, so the two sides can share positions, normals and weights.
-fn strip(part: &mut Part, high: &[u32], low: &[u32], width: f64, top: f64, bottom: f64, mat: u32) {
+pub(super) fn strip(part: &mut Part, high: &[u32], low: &[u32], width: f64, top: f64, bottom: f64, mat: u32) {
     for k in 0..high.len() {
         let j = (k + 1) % high.len();
         let x = width * k as f64 / high.len() as f64;
         let y = width * (k + 1) as f64 / high.len() as f64;
         quad(part, [high[k], high[j], low[j], low[k]], [[x, top], [y, top], [y, bottom], [x, bottom]], mat);
+    }
+}
+
+/// Sample both limbs in planes normal to their bones. The outer envelope
+/// may run over a sleeve, bare skin and a glove in the same short span.
+#[derive(Clone, Copy)]
+pub(in super::super) enum Band { UpperArm, Forearm, Shin }
+
+impl Band {
+    pub(in super::super) fn wrap(self, name: &str, parts: &[Part], form: &super::super::anatomy::Form,
+        mat: u32, span: [f64; 2], rise: f64) -> Part {
+        let u = form.u;
+        let mut part = Part::new(name).hard(54.);
+        let layers = parts.iter().collect::<Vec<_>>();
+        let first = match self { Self::UpperArm => 6, Self::Forearm => 7, Self::Shin => 14 };
+        let n = 16;
+        for side in 0..2 {
+            let j = first + side * 4;
+            let a = form.joints[j];
+            let bone = sub(form.joints[j + 1], a);
+            let dir = norm(bone);
+            let x = norm(cross(dir, [0., 0., -1.]));
+            let z = cross(dir, x);
+            let local = |p| {
+                let v = sub(p, a);
+                [dot(v, x), dot(v, dir), dot(v, z)]
+            };
+            let keep = |p: V| {
+                let [r, _, t] = local(p);
+                p[0] * a[0] > 0. && r * r + t * t < (0.124 * u).powi(2)
+                    && (matches!(self, Self::Shin) || p[0].abs() > form.joints[6][0].abs() - 0.011 * u)
+            };
+            let [start, end] = span.map(|t| t * length(bone));
+            let bevel = (0.005 * u).min((end - start) * 0.18);
+            let steps = ((end - start) / (0.036 * u)).ceil() as usize;
+            let mut rows = vec![(start, -0.0015), (start, rise * 0.64)];
+            for k in 0..=steps {
+                rows.push((mix(start + bevel, end - bevel, k as f64 / steps as f64), rise));
+            }
+            rows.extend([(end, rise * 0.64), (end, -0.0015)]);
+            let heights: Vec<_> = rows.iter().map(|r| r.0).collect();
+            let contours = Contour::layers(&layers, &heights, keep, local);
+            let mut last = Vec::new();
+            for (i, section) in contours.into_iter().enumerate() {
+                let Some(section) = section else { continue };
+                let (h, offset) = rows[i];
+                let row = (0..n).map(|k| {
+                    let (sn, cs) = (TAU * k as f64 / n as f64).psin_cos();
+                    let pin = section.at([cs, 0., sn]);
+                    let radial = add(mul(x, pin.p[0] + cs * offset * u), mul(z, pin.p[2] + sn * offset * u));
+                    let p = add(add(a, mul(dir, h)), radial);
+                    let color = if offset < 0. { 0.39 } else if offset < rise { 0.71 } else { 1. };
+                    vertex(&mut part, p, pin.w, [color; 3])
+                }).collect::<Vec<_>>();
+                if !last.is_empty() {
+                    strip(&mut part, &last, &row, section.perimeter() * 12., heights[i - 1] * 12., h * 12., mat);
+                }
+                last = row;
+            }
+        }
+        part
+    }
+}
+
+/// Wrap the belt around the dressed waist. The section includes the
+/// outer hem, so a buckle moves with the layer it is fastened to.
+pub(super) fn belt(part: &mut Part, layers: &[&Part], f: &Measures, g: &GarmentSpec, mat: u32, trim: u32) {
+    let sash = g.kind == "gi";
+    let u = f.u;
+    let dye = if sash { g.accent_color } else { g.color };
+    let middle = f.waistband - u * if sash { 0.012 } else { 0.038 };
+    let heights = [-0.023, -0.019, 0., 0.019, 0.023].map(|d| middle + d * u);
+    let slices = Contour::layers(layers, &heights, |p| f.armhole(p) < 0., std::convert::identity);
+    let n = if f.lod == HumanoidLod::Game { 24 } else { 40 };
+    let mut last = Vec::new();
+    for (i, section) in slices.iter().enumerate() {
+        let Some(section) = section else { continue };
+        let row: Vec<_> = (0..n).map(|k| {
+            let (s, c) = (TAU * k as f64 / n as f64).psin_cos();
+            let normal = [s, 0., -c];
+            let pin = section.at(normal);
+            let edge = i == 0 || i + 1 == slices.len();
+            let p = add(pin.p, mul(normal, u * if edge { 0.003 } else { 0.009 }));
+            vertex(part, p, pin.w, mul(dye, if edge { 0.38 } else { 1. }))
+        }).collect();
+        if !last.is_empty() {
+            strip(part, &row, &last, 16. * section.perimeter(), -16. * heights[i], -16. * heights[i - 1], mat);
+        }
+        last = row;
+    }
+    let Some(front) = &slices[2] else { return };
+    let pin = front.at([0., 0., -1.]);
+    if sash {
+        let gi = layers.iter().find(|p| p.name == "gi").unwrap_or(&layers[0]);
+        let surface = detail::Front::new(gi);
+        for sign in [-1., 1.] {
+            patch(part, mat, 2, 8, |_, a, b| {
+                let x = sign * (0.008 + 0.063 * b + 0.034 * (a - 0.5)) * u;
+                let y = middle - (0.14 - 0.016 * sign) * b * u;
+                let mut pin = surface.trace(gi, x, y, -1.)?;
+                pin.p[2] -= (0.012 + 0.016 * b) * u;
+                Some((pin, [0., 0., -1.], [a, b * 3.], mul(dye, if a == 0. { 0.47 } else { 1. })))
+            });
+        }
+    }
+    let (width, height) = if sash { (0.034, 0.026) } else { (0.031, 0.021) };
+    patch(part, if sash { mat } else { trim }, 4, 4, |_, a, b| {
+        let (x, y) = (2. * a - 1., 2. * b - 1.);
+        let edge = x.abs().max(y.abs());
+        let depth = if sash { 0.034 - 0.012 * edge } else { 0.017 - 0.004 * edge };
+        let c = if sash { mul(dye, 1. - 0.33 * edge) }
+            else if edge == 1. { g.accent_color } else { [0.49, 0.42, 0.34] };
+        let p = add(pin.p, mul([width * x, height * y, -depth], u));
+        Some((Anchor { p, w: pin.w.clone() }, [0., 0., -1.], [a, b], c))
+    });
+}
+
+/// Front bib, back yoke and two straps cut over the dressed shoulders.
+pub(super) fn bib(part: &mut Part, layers: &[&Part], f: &Measures, g: &GarmentSpec, mat: u32, metal: u32) {
+    let u = f.u;
+    let top = mix(f.waistband, f.shoulder, 0.66);
+    let span = f.arms[1][0][0].abs();
+    let levels: [f64; 9] = std::array::from_fn(|k| mix(f.waistband - 0.014 * u, top, k as f64 / 8.));
+    let sections = Contour::layers(layers, &levels, |p| f.armhole(p) < 0., std::convert::identity);
+    for side in [-1., 1.] {
+        let axis = [0., 0., side];
+        patch(part, mat, 10, 8, |_, a, b| {
+            let idx = (8. * b) as usize;
+            let x = (2. * a - 1.) * span * mix(0.82, 0.635, b);
+            let mut pin = sections[idx].as_ref()?.ray([x, levels[idx], 0.], axis);
+            pin.p[2] += side * 0.009 * u;
+            let seam = if a == 0. || a == 1. || b == 1. { 0.59 } else { 1. };
+            Some((pin, axis, [16. * x, -16. * levels[idx]], mul(g.color, seam)))
+        });
+    }
+    let surface = detail::Front::new(part);
+    surface.patch(part, mat, -1., 6, 4, |a, b| {
+        let x = (a - 0.5) * 0.68 * span;
+        let y = top - (0.032 + b * (0.083 + 0.015 * (PI * a).psin())) * u;
+        (x, y, 0.005 * u, mul(g.color, if b == 0. { 0.61 } else { 1.08 }))
+    });
+    // In a sagittal section the same convex hull rolls from chest to back.
+    for sign in [-1., 1.] {
+        let xs: [f64; 3] = std::array::from_fn(|i| sign * (0.51 * span + 0.019 * u * (i as f64 - 1.)));
+        let over = Contour::shoulders(layers, f, &xs);
+        patch(part, mat, 2, 16, |_, a, b| {
+            let i = (a * 2.) as usize;
+            let (pin, axis) = over[i].as_ref()?.strap(top, b * PI, 0.009 * u);
+            Some((pin, axis, [a * 0.62, b * 8.], mul(g.color, if a == 0. { 0.64 } else { 1. })))
+        });
+        surface.button(part, metal, xs[1], top - 0.014 * u, 0.009 * u, [0.85, 0.55, 0.18]);
     }
 }
 
@@ -129,13 +299,13 @@ pub(super) fn skirt(part: &mut Part, f: &Measures, g: &GarmentSpec, lod: Humanoi
         HumanoidLod::Game => (36usize, 10), HumanoidLod::Medium => (48, 13),
         HumanoidLod::High => (64, 16), HumanoidLod::Studio => (80, 20),
     };
-    let height = f.waist - hem;
+    let height = f.waistband - hem;
     let mut drops = vec![0., 0.005 * u, 0.032 * u];
     for j in 0..=rows {
         drops.push(mix(0.038 * u, height - 0.014 * u, j as f64 / rows as f64));
     }
     drops.extend([height - 0.006 * u, height]);
-    let mut heights: Vec<_> = drops.iter().map(|d| f.waist - d).collect();
+    let mut heights: Vec<_> = drops.iter().map(|d| f.waistband - d).collect();
     heights.extend([f.hip, mix(f.hip, knee, 0.56)]);
     let mut sections = Contour::slices(body, &heights, include);
     let Some(Some(thigh)) = sections.pop() else { return Ok(()) };
@@ -161,7 +331,7 @@ pub(super) fn skirt(part: &mut Part, f: &Measures, g: &GarmentSpec, lod: Humanoi
     }
     let mut pattern = Vec::with_capacity(vertices);
     for (&d, section) in drops.iter().zip(sections) {
-        let y = f.waist - d;
+        let y = f.waistband - d;
         let Some(section) = section else { return Ok(()) };
         let open = smooth01(0.032 * u, 0.202 * u, d);
         let swing = smooth01(f.hip + 0.022 * u, hem, y);
@@ -253,7 +423,7 @@ pub(super) fn skirt(part: &mut Part, f: &Measures, g: &GarmentSpec, lod: Humanoi
     for (i, &p) in body.positions.iter().enumerate() {
         if include(p) {
             let overlap = if pleated { 0.072 } else { 0.045 };
-            let distance = (f.waist - p[1]).min(p[1] - hem - overlap * u);
+            let distance = (f.waistband - p[1]).min(p[1] - hem - overlap * u);
             covered[i] = covered[i].max(distance);
         }
     }
@@ -332,7 +502,7 @@ impl Upper<'_> {
         for side in [-1., 1.] {
             if boots && self.rows.len() > 13 {
                 let band = (self.rows.len() - 2) as f64;
-                self.piece(part, 1, (self.rows.len() - 10) * 4, |a, b| {
+                self.piece(part, 1, (self.rows.len() - 10) * if n == 16 { 1 } else { 4 }, |a, b| {
                     let row = mix(8.36, band, b);
                     let angle = boot_seam(row) + 0.055 + a * 0.031;
                     let stitch = 0.54 + 0.46 * (4. * PI * row).pcos();
@@ -353,7 +523,7 @@ impl Upper<'_> {
             (7. + 3. * b, (2. * a - 1.) * 0.57, 0.0015 + 0.001 * middle, mul(dye, 0.39 + 0.38 * middle))
         });
         for side in [-1., 1.] {
-            self.piece(part, 3, 4, |a, b| {
+            self.piece(part, if n == 16 { 2 } else { 3 }, 4, |a, b| {
                 let edge = (PI * a).psin();
                 let leather = lerp3(dye, trim, if boots { 0.06 } else { 0.28 });
                 (6.87 + b * 3.12, side * (0.42 + a * 0.39), 0.0023 + 0.0016 * edge, mul(leather, 0.38 + 0.65 * edge))
@@ -368,12 +538,12 @@ impl Upper<'_> {
         let cord = lerp3(dye, trim, if boots { 0.42 } else { 0.86 });
         for j in 0..3 {
             for crossed in [false, true] {
-                self.piece(part, n / 4, 2, |a, b| {
+                self.piece(part, n / 4, if n == 16 { 1 } else { 2 }, |a, b| {
                     let t = if crossed { 1. - a } else { a };
                     let row = 7.12 + (j as f64 + t) * 0.85 + (b - 0.5) * 0.152;
                     let arch = (PI * t).psin();
                     let rise = 0.0048 + arch * if crossed { 0.0042 } else { 0.0015 };
-                    let crest = (PI * b).psin();
+                    let crest = if n == 16 { 0.71 } else { (PI * b).psin() };
                     (row, (2. * a - 1.) * 0.603, rise + crest * 0.0007, mul(cord, 0.46 + 0.54 * crest))
                 });
             }
@@ -407,7 +577,7 @@ fn lace_and_eyelet_follow_the_two_halves_of_a_warped_upper() {
 
 pub(super) fn shoes(part: &mut Part, f: &Measures, g: &GarmentSpec, lod: HumanoidLod, mat: u32,
     rubber: u32, metal: u32, body: &Part, covered: &mut [f64]) {
-    let n = match lod { HumanoidLod::Game => 24, HumanoidLod::Medium => 28,
+    let n = match lod { HumanoidLod::Game => 16, HumanoidLod::Medium => 28,
         HumanoidLod::High => 32, HumanoidLod::Studio => 36 };
     let (u, dye, trim) = (f.u, g.color, g.accent_color);
     let kind = g.kind.as_str();
@@ -443,7 +613,12 @@ pub(super) fn shoes(part: &mut Part, f: &Measures, g: &GarmentSpec, lod: Humanoi
             let (sin, cos) = (TAU * k as f64 / n as f64).psin_cos();
             let radial = add(mul(axis, cos), mul(lateral, sin));
             let ray = norm(add(mul(axis, cos), mul(lateral, sin * 0.42)));
-            let foot = sole.at(ray);
+            // The heel counter and outsole sit on the foot, even when
+            // the last was measured from skin blending into the calf.
+            let mut foot = sole.at(ray);
+            let joint = 15 + s as u32 * 4;
+            let flex = foot.w.iter().find(|w| w.joint == joint + 1).map_or(0., |w| w.weight);
+            foot.w = wmix(&crate::character_mesh::w1(joint), &crate::character_mesh::w1(joint + 1), flex);
             let throat_point = ankle_cut.at(radial);
             let along = dot(sub(foot.p, ankle), axis);
             let ball = dot(sub(toe, ankle), axis).max(0.06 * u);

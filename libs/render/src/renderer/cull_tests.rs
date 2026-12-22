@@ -142,3 +142,40 @@ fn stereo_frustum_keeps_what_either_eye_sees() {
     assert!(!stereo.intersects_obb(neither.0, neither.1, &neither.2));
     assert!(!stereo.intersects_sphere(vec3f(0.0, 80.0, -10.0), 1.0));
 }
+
+#[test]
+fn raster_cull_keeps_sample_crossings_odd_sizes_and_stereo() {
+    let identity = Mat4f::identity();
+    let fr = Frustum::from_clip_matrix(&identity);
+    let half = Vec3f::all(0.0001);
+    let between = Vec3f::default();
+    let on_sample = vec3f(1.0 / 128.0, 1.0 / 64.0, 0.0);
+    let hits = |f: Frustum, p: Vec3f| f.intersects_obb(p - half, p + half, &identity);
+    assert!(hits(fr, between));
+    assert!(!hits(fr.rasterized(128, 64), between));
+    assert!(hits(fr.rasterized(128, 64), on_sample));
+    assert!(hits(fr.rasterized(128, 64).geometric(), between));
+    assert!(hits(fr.rasterized(127, 65), between));
+    let offset = crate::jittered_projection(identity, (0.25, -0.25), (128.0, 64.0));
+    let quarter = on_sample * 0.5;
+    assert!(!hits(fr.rasterized(128, 64), quarter));
+    assert!(hits(Frustum::from_clip_matrix(&offset).rasterized(128, 64), quarter));
+    assert!(hits(Frustum::from_clip_matrices(&identity, &identity).rasterized(128, 64), between));
+    assert!(hits_sample(-0.02, 0.02, 64.0));
+    assert!(!hits_sample(-0.01, 0.01, 64.0));
+    assert!(hits_sample(0.014, 0.015, 64.0));
+}
+
+#[test]
+fn slab_visibility_selects_only_populated_cells_and_coalesces_adjacent_rows() {
+    let mut slab = SlabStream {
+        chunks: vec![(0, 0..2), (2, 2..6), (3, 6..9), (4, 9..10)],
+        ..Default::default()
+    };
+    assert!(slab.select(&[true, false, true, false, true]));
+    assert_eq!(slab.ranges, [0..6, 9..10]);
+    assert!(!slab.select(&[false, true, false, false, false]));
+    assert!(slab.ranges.is_empty());
+    assert!(slab.select(&[true; 5]));
+    assert_eq!(slab.ranges, [0..10]);
+}

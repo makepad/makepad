@@ -146,6 +146,7 @@ fn prepared_from_stream(mut mesh: StreamMesh, merge: bool) -> Result<(PreparedSt
     // The layer's surface kind rides the metallic slot (DrawSceneCity reads
     // it); orm_on keeps upload from zeroing it as "not shiny".
     let mut layers = mesh.layers.into_iter().map(|l| PreparedStaticLayer {
+        cluster_bounds: None,
         name: Default::default(),
         detail: l.detail.as_ref().map_or_else(|| detail.clone(), |(t, _)| t.clone()), detail_scale: l.detail.as_ref().map_or([0.0, 0.0], |(_, s)| *s),
         cutout: l.texture.cutout(), vertices: l.vertices, indices: l.indices, texture: l.texture,

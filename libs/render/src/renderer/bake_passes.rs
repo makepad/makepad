@@ -4,6 +4,18 @@ use super::*;
 use crate::gpu_lightmap::ShadowMask;
 use super::prepared::UploadedSkinMaterial;
 
+enum PrimitiveCasters { All, Fixed, Live }
+
+impl PrimitiveCasters {
+    fn includes(&self, fixed: bool) -> bool {
+        match self {
+            Self::All => true,
+            Self::Fixed => fixed,
+            Self::Live => !fixed,
+        }
+    }
+}
+
 /// How a layer casts: `None` casts nothing (blended surfaces, glass, a mask
 /// that can never pass), `Some(None)` casts solid, `Some(Some(_))` casts its
 /// cut-out.
@@ -34,6 +46,58 @@ pub(super) fn definition_coverage(texture: &Texture, definition: &crate::materia
     }
 }
 
+#[test]
+fn local_shadow_registry_tracks_geometry_across_retirement_and_atlas_changes() {
+    use crate::model::tests::{rooms_and_door_glb, Door};
+    let mut cx = Cx::new(Box::new(|_, _| {}));
+    let mut renderer = Renderer::default();
+    renderer.set_clustered_lighting(true);
+    renderer.set_gpu_lightmap_mode(crate::GpuLightmapMode::Realtime);
+    let mut world = World::default();
+    world.entities.push(Entity { id: 1, kind: BodyKind::Static, half: Vec3f::all(1.0), ..Default::default() });
+    renderer.sync_world_primitives(&mut cx, &world);
+    let model = StaticModel::parse_glb(&rooms_and_door_glb(Door::Plain)).unwrap();
+    let ao = Cx::encode_rgba_as_png(1, 1, &[255; 4]).unwrap();
+    let prepared = PreparedStaticPreview::prepare_with_sidecars(model, Some(&ao), None).unwrap();
+    renderer.install_static_preview(&mut cx, "room", prepared.clone(), false).unwrap();
+    let mut fixed = ModelInstance::on_body_authored("room".into(), 1.0, Vec3f::default(), &Mat4f::identity());
+    fixed.dynamic = false;
+    let mut moving = fixed.clone();
+    moving.dynamic = true;
+    renderer.set_models(vec![fixed.clone(), moving.clone()]);
+    assert!(renderer.sync_local_static_casters(&mut cx, &world));
+    let count = renderer.frame_local_statics.meshes.len();
+    assert!(count >= 2, "placed layers and a world primitive");
+    let first = renderer.frame_local_statics.meshes[0].geometry;
+    moving.transform.v[12] += 7.0;
+    renderer.set_models(vec![fixed, moving]);
+    world.paint_rev += 1;
+    assert!(!renderer.sync_local_static_casters(&mut cx, &world), "paint and motion keep the index");
+    world.mark_render_dirty();
+    renderer.sync_world_primitives(&mut cx, &world);
+    assert!(!renderer.sync_local_static_casters(&mut cx, &world), "the same primitive and model keep the index");
+    renderer.install_static_preview(&mut cx, "spare", prepared.clone(), false).unwrap();
+    assert!(!renderer.sync_local_static_casters(&mut cx, &world), "an unrelated installation leaves the casters alone");
+    let revision = renderer.bake_models_revision();
+    renderer.install_static_preview(&mut cx, "room", prepared, false).unwrap();
+    assert_eq!(renderer.bake_models_revision(), revision, "replacement preserves its lightmap chart");
+    assert!(renderer.sync_local_static_casters(&mut cx, &world));
+    assert_ne!(first, renderer.frame_local_statics.meshes[0].geometry, "replacement geometry is live");
+    renderer.retire_placed_copy(0);
+    assert!(renderer.sync_local_static_casters(&mut cx, &world));
+    assert_eq!(renderer.frame_local_statics.meshes.len(), 1, "only the primitive remains");
+    world.entities[0].pos.x = 9.0;
+    world.render_rev += 1;
+    renderer.sync_world_primitives(&mut cx, &world);
+    assert!(renderer.sync_local_static_casters(&mut cx, &world));
+    assert_eq!(renderer.frame_local_statics.meshes[0].transform.v[12], 9.0);
+    renderer.set_clustered_lighting(false);
+    assert!(renderer.sync_local_static_casters(&mut cx, &world));
+    assert!(renderer.frame_local_statics.meshes.is_empty(), "the atlas path supplies primitives separately");
+    renderer.enter_realm();
+    assert!(renderer.frame_local_statics.key.is_none());
+}
+
 impl Renderer {
     pub(super) fn admit_traced_casters(&mut self, scene: crate::custom_material::TracedScene) {
         self.gpu_baker.traced_casters.clear();
@@ -41,25 +105,49 @@ impl Renderer {
             .filter_map(|p| p.sun(scene)).filter(|b| !b.borrow().groups.is_empty()).cloned());
     }
 
-    /// Local lights must see all opaque architecture, not just the subset
-    /// owned by CSM when a world atlas is present. Reuse resident geometry;
-    /// terrain/voxel conversions are cached with each tile's revision.
-    /// Fills `out` (cleared first): the frame passes the same buffer every
-    /// time, so a city's tens of thousands of casters allocate nothing.
+    /// Placed model replacement and changed primitive casters explicitly
+    /// invalidate the index. Unrelated asset arrivals leave it in place.
+    pub(super) fn sync_local_static_casters(&mut self, cx: &mut Cx, world: &World) -> bool {
+        let environment = self.stage.shows_environment();
+        let key = crate::local_shadows::StaticKey {
+            models: self.bake_models_revision(),
+            world: !self.world_atlas_required(),
+            terrain: world.terrain.as_ref().filter(|_| environment).map(|t| t.revision),
+            voxels: world.voxel.as_ref().filter(|_| environment).map(|_| self.gi_scene_key(world)[3]),
+        };
+        if self.frame_local_statics.key == Some(key) { return false; }
+        let mut registry = std::mem::take(&mut self.frame_local_statics);
+        self.collect_local_static_casters(cx, world, &mut registry.meshes);
+        if key.world {
+            registry.meshes.extend_from_slice(&self.csm_world_primitives);
+        }
+        registry.index(key);
+        self.frame_local_statics = registry;
+        self.clustered.shadows.static_rows.invalidate();
+        true
+    }
+
+    /// Lamps see all opaque architecture, including charted layers owned by
+    /// the world atlas. Terrain and voxel tiles retain their depth geometry.
     pub(super) fn collect_local_static_casters(&mut self, cx: &mut Cx, world: &World, out: &mut Vec<crate::gpu_lightmap::GpuBakeMesh>) {
         use crate::gpu_lightmap::GpuBakeMesh;
         out.clear();
+        let mut by_id = std::collections::HashMap::with_capacity(self.static_models.len());
+        for (id, model) in &self.static_models {
+            by_id.entry(id.as_str()).or_insert(model);
+        }
         for (_, inst) in self.placed_models.live().filter(|(_, i)| !i.dynamic) {
             if self.model_casts_shadow.get(&inst.model) == Some(&false) { continue; }
-            let Some((_,model)) = self.static_models.iter().find(|(id,_)|id == &inst.model) else {continue;};
+            let Some(&model) = by_id.get(inst.model.as_str()) else { continue; };
             if model.morph.is_some(){continue;}
             let Some(bounds) = model.fixed_shadow_bounds() else { continue };
-            let (min,max) = crate::lightmap::world_bounds(&inst.transform,bounds);
+            let model_box = crate::lightmap::world_bounds(&inst.transform, bounds);
             for (geometry, texture, material) in std::iter::once((&model.geometry, &model.texture, &model.material))
                 .chain(model.extra_draws.iter().map(|(g, t, _, _, m)| (g, t, m))) {
-                if material.traced_required.is_some() { continue }
+                if material.traced_required.is_some() || material.is_impostor() { continue }
                 let Some(coverage) = caster_coverage(texture, material) else { continue };
                 let cutout = coverage.filter(|_| material.surface.as_ref().is_none_or(|s| s.definition.msdf.is_none()));
+                let (min, max) = material.cluster_bounds.map_or(model_box, |b| crate::lightmap::world_bounds(&inst.transform, b));
                 out.push(GpuBakeMesh {geometry:geometry.geometry_id(),transform:inst.transform,min,max, material: None, cutout, msdf: None, band: Default::default() });
             }
         }
@@ -95,21 +183,27 @@ impl Renderer {
         }
     }
 
-    /// World primitives used to enter CSM through the realized atlas. Keep
-    /// them as ordinary caster instances when clustered lighting skips it.
+    /// Atlas-free lights share the same fixed primitive set. A visible
+    /// bake-skip primitive can change without advancing the geometry revision.
     pub(super) fn append_unbaked_world_casters(
         &mut self, cx: &mut Cx, world: &World,
         out: &mut Vec<crate::gpu_lightmap::GpuLmMover>,
     ) {
-        self.world_primitive_casters(cx, world, false, |caster| out.push(caster));
+        let set = if self.world_atlas_required() {
+            PrimitiveCasters::All
+        } else {
+            self.sync_world_primitives(cx, world);
+            PrimitiveCasters::Live
+        };
+        self.world_primitive_casters(cx, world, set, |caster| out.push(caster));
     }
 
     fn world_primitive_casters(
-        &mut self, cx: &mut Cx, world: &World, static_only: bool,
+        &mut self, cx: &mut Cx, world: &World, set: PrimitiveCasters,
         mut emit: impl FnMut(crate::gpu_lightmap::GpuLmMover),
     ) {
         for e in &world.entities {
-            if e.kind != BodyKind::Static || e.hidden || (static_only && e.bake_skip)
+            if e.kind != BodyKind::Static || e.hidden || !set.includes(!e.bake_skip)
                 || primitive_bucket(e) != Some(PrimitiveBucket::Opaque) { continue; }
             let size = vec3f(e.half.x*2.0*e.scale.x,e.half.y*2.0*e.scale.y,e.half.z*2.0*e.scale.z);
             let transform = Self::rigid_transform(e);
@@ -118,7 +212,7 @@ impl Renderer {
         for p in &world.parts {
             let Some(owner) = entity_index_sorted(&world.entities,p.owner).map(|i|&world.entities[i]) else { continue; };
             if owner.hidden || p.color.w < 0.999 { continue; }
-            if static_only && (owner.kind != BodyKind::Static || p.animated) { continue; }
+            if !set.includes(owner.kind == BodyKind::Static && !owner.bake_skip && !p.animated) { continue; }
             let size=vec3f(p.half.x*2.0*owner.scale.x,p.half.y*2.0*owner.scale.y,p.half.z*2.0*owner.scale.z);
             emit(self.primitive_caster(cx,p.shape,Self::part_transform(owner,p),size));
         }
@@ -135,22 +229,35 @@ impl Renderer {
         }
     }
 
-    /// The settled cascades keep the world's primitive casters until geometry changes.
+    /// Keep the world's fixed primitive casters until geometry changes.
     pub(super) fn sync_world_primitives(&mut self, cx: &mut Cx, world: &World) {
         let key = (world.render_rev, world.content_generation, 0, 0);
         if self.shadow_gate.built == Some(key) { return; }
         self.refresh_shadow_receivers(world);
         let mut primitives = std::mem::take(&mut self.csm_world_primitives);
-        primitives.clear();
-        self.world_primitive_casters(cx, world, true, |m| {
+        // A world revision can also mean an edit to a hidden collider.
+        // Compare the rigid prefix before invalidating an entire model forest.
+        let mut next = 0;
+        let mut changed = false;
+        self.world_primitive_casters(cx, world, PrimitiveCasters::Fixed, |m| {
+            let at = next;
+            next += 1;
+            if primitives.get(at).is_some_and(|p| p.geometry == m.geometry && p.transform == m.transform) { return; }
+            changed = true;
             let (min, max) = crate::lightmap::world_bounds(&m.transform, (m.min, m.max));
-            primitives.push(crate::gpu_lightmap::GpuBakeMesh {
+            let mesh = crate::gpu_lightmap::GpuBakeMesh {
                 geometry: m.geometry, transform: m.transform, min, max,
                 material: None, cutout: None, msdf: None, band: Default::default(),
-            });
+            };
+            if at < primitives.len() { primitives[at] = mesh; } else { primitives.push(mesh); }
         });
+        if changed || primitives.len() != next {
+            primitives.truncate(next);
+            self.frame_local_statics.key = None;
+            self.gpu_baker.csm_rows.invalidate();
+            self.gpu_baker.csm_casters_changed();
+        }
         self.csm_world_primitives = primitives;
-        self.gpu_baker.csm_casters_changed();
         self.shadow_gate.mark_built(key);
     }
 
@@ -261,7 +368,7 @@ impl Renderer {
             let shared_caster = inst.layer_materials.is_empty().then(|| inst.material_of("").and_then(caster_for));
             let mut push_layer = |geometry: &Geometry, texture: &Texture, layer: &LayerMaterial,
                                   transform: Mat4f, min: Vec3f, max: Vec3f| {
-                if layer.traced_required.is_some() { return }
+                if layer.traced_required.is_some() || layer.is_impostor() { return }
                 let caster = shared_caster.unwrap_or_else(|| inst.material_of(&layer.name).and_then(caster_for));
                 let coverage = caster_coverage(texture, layer);
                 if caster.is_none() && coverage.is_none() { return }
@@ -581,6 +688,7 @@ impl Renderer {
             let mut min = eye;
             let mut max = eye;
             for (lo, hi) in self.csm_static_blocks.iter().map(|b| (b.min, b.max)).chain(self.stream_casters.iter().map(|m| (m.min, m.max)))
+                .chain(self.csm_world_primitives.iter().map(|m| (m.min, m.max)))
                 .chain(movers.iter().map(|m| crate::lightmap::world_bounds(&m.transform, (m.min, m.max))))
             {
                 min = vec3f(min.x.min(lo.x), min.y.min(lo.y), min.z.min(lo.z));
@@ -588,25 +696,23 @@ impl Renderer {
             }
             Some((min, max))
         });
-        // Streamed casters ride along with the placed ones, in that order
-        // (the two lists as they are: a city's 20k placed casters were
-        // copied into a scratch list every frame).
+        // The first slices follow ShadowRows::register. The streamed tail
+        // changes independently and stays on the immediate path.
         // Only the cascades take the disc sample: `sun` stays at the centre,
         // so moving the sample never re-bakes the lightmap atlas.
-        let delivery = self.gpu_baker.run_frame(
-            cx,
-            sun.dir,
-            self.sun_disc_sample.map(|point| (point, cos_radius)),
-            &[
+        let delivery = self.gpu_baker.run_registered_frame(cx, crate::gpu_lightmap::GpuLmFrame {
+            sun_dir: sun.dir,
+            sun_disc: self.sun_disc_sample.map(|point| (point, cos_radius)),
+            static_casters: &[
                 crate::gpu_lightmap::CasterSlice { casters: &self.csm_static_casters, blocks: &self.csm_static_blocks },
-                crate::gpu_lightmap::CasterSlice { casters: &self.stream_casters, blocks: &[] },
                 crate::gpu_lightmap::CasterSlice { casters: &self.csm_world_primitives, blocks: &[] },
+                crate::gpu_lightmap::CasterSlice { casters: &self.stream_casters, blocks: &[] },
             ],
             movers,
             csm_view,
             eye,
-            csm_scene_bounds,
-        );
+            scene_bounds: csm_scene_bounds,
+        });
         self.gpu_baker.traced_casters.clear();
         if let Some(d) = delivery {
             // Geometry can change during the settle debounce while an older
@@ -759,6 +865,7 @@ impl Renderer {
         if !pbr.is_shiny() {
             return LayerMaterial {
                 name,
+                cluster_bounds: None,
                 traced_required: None,
                 surface: None,
                 metallic: 0.0,
@@ -781,6 +888,7 @@ impl Renderer {
             Some(tex) => LayerMaterial {
                 optics,
                 name,
+                cluster_bounds: None,
                 traced_required: None,
                 surface: None,
                 metallic: pbr.metallic,
@@ -794,6 +902,7 @@ impl Renderer {
             None => LayerMaterial {
                 optics,
                 name,
+                cluster_bounds: None,
                 traced_required: None,
                 surface: None,
                 metallic: pbr.metallic,

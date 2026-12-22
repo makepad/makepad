@@ -147,15 +147,19 @@ fn pose_on_weapon<'a>(rig: &'a RigInfo, arms: &FpsArms, grip: [f64; 3]) -> (Pose
         Hold::Rifle | Hold::Long => {
             let far = if arms.hold == Hold::Long { -0.36 } else { -0.32 };
             let mut s = add(grip, arms.support.unwrap_or([0., 0.075, far]));
-            // Palm under the handguard, fingers wrapping up its right side;
+            // Palm under the handguard, rolled a little up its near side,
+            // and the hand turned forward along it so the wrist stays
+            // straight; fingers wrapping up the far side;
             // as far forward as the arm reaches (sliding back along it).
-            let d = norm([1., 0.1, 0.]);
-            let n = norm(sub([0., 1., 0.], mul(d, dot([0., 1., 0.], d))));
+            // The heel is thicker than the knuckles, so it stands off a little.
+            let up = norm([0.35, 0.94, 0.]);
+            let d = norm(add([0.89 * up[1], -0.89 * up[0], -0.45], mul(up, 0.1)));
+            let n = norm(sub(up, mul(d, dot(up, d))));
             for _ in 0..30 {
-                if grip_hand(&mut p, rig, 0, s, arms.support_radius, d, n, [-1., -1., 0.2], 0.8) { break; }
+                if grip_hand(&mut p, rig, 0, s, arms.support_radius + 0.002, d, n, [-1., -1., 0.2], 0.8) { break; }
                 s = add(s, [0., 0., 0.01]);
             }
-            handles.push(Handle { side: 0, point: s, dir: norm(cross(d, n)), r: arms.support_radius, index_extra: 0.0 });
+            handles.push(Handle { side: 0, point: s, dir: [0., 0., 1.], r: arms.support_radius, index_extra: 0.0 });
         }
         Hold::Pistol => {
             // Support hand wraps the trigger hand's fingers from the left:
@@ -328,7 +332,7 @@ pub(super) fn posed_arms(spec: &CharacterSpec, arms: &FpsArms) -> PosedArms {
     let mut g = Gen { spec, b, mats: Mats { list: Vec::new(), base: spec.material_base }, parts: Vec::new(), sockets: Vec::new() };
     body::build(&mut g);
     head::place_face_joints(spec, &mut g.b);
-    gear::build(&mut g);
+    gear::build(&mut g, spec.outfit.iter());
     let rig = RigInfo::new(&g.b);
     // First-person grip placement relative to the eyes (camera space).
     let eyes = mul(add(g.b.jp("eye_l"), g.b.jp("eye_r")), 0.5);
@@ -450,6 +454,21 @@ fn outer_profile(part: &Part, vmat: &[u32], a: [f64; 3], b: [f64; 3], samples: u
     }).collect()
 }
 
+/// The measured radii as one smooth envelope: the body's coarse rings fall
+/// unevenly into the samples, and following them stacks the sleeve in steps.
+fn smooth_envelope(profile: &mut [(f64, u32)]) {
+    let near = |values: &[f64], k: usize| -> Vec<(f64, f64)> {
+        (k.saturating_sub(2)..(k + 3).min(values.len())).filter(|&i| values[i] > 0.)
+            .map(|i| (values[i], 3. - i.abs_diff(k) as f64)).collect()
+    };
+    let raw: Vec<f64> = profile.iter().map(|p| p.0).collect();
+    let hull: Vec<f64> = (0..raw.len()).map(|k| near(&raw, k).iter().fold(0., |m, v| v.0.max(m))).collect();
+    for (k, p) in profile.iter_mut().enumerate().filter(|(_, p)| p.0 > 0.) {
+        let (sum, weight) = near(&hull, k).iter().fold((0., 0.), |s, v| (s.0 + v.0 * v.1, s.1 + v.1));
+        p.0 = sum / weight;
+    }
+}
+
 /// Returns the faces added on the left, including for a bare hand without glove detail.
 fn fps_detail(g: &mut Gen, part: &mut Part, frames: &[([f64; 4], [f64; 3])], grip: [f64; 3], sides: &[usize]) -> std::ops::Range<usize> {
     let u = g.b.u;
@@ -461,16 +480,20 @@ fn fps_detail(g: &mut Gen, part: &mut Part, frames: &[([f64; 4], [f64; 3])], gri
     // Moulded knuckles on tactical (nylon) gloves, a thicker leather pad on
     // leather ones; the strap is dark webbing either way.
     let (guard_m, strap_m) = match glove {
-        Some((c, Some(Tex::Leather))) => (g.mats.id(MatDef::new(c.map(|v| v * 0.8), Tex::Leather)), g.mats.id(MatDef::new(c.map(|v| v * 0.6), Tex::Leather))),
+        Some((c, Some(Tex::Leather))) => (g.mats.id(MatDef::new(c.map(|v| v * 0.55), Tex::Leather)), g.mats.id(MatDef::new(c.map(|v| v * 0.6), Tex::Leather))),
         Some((c, _)) => (g.mats.id(MatDef::new(c.map(|v| v * 0.55), Tex::Rubber)), g.mats.id(MatDef::new(c.map(|v| v * 0.7), Tex::Nylon))),
         None => (u32::MAX, u32::MAX),
     };
+    let watch = (glove.is_some() && sides.contains(&0)).then(|| (
+        g.mats.id(MatDef::new([0.16, 0.17, 0.18], Tex::Metal)), g.mats.id(MatDef::new([0.012, 0.02, 0.028], Tex::Glossy))));
     let w0: W = Vec::new();
     let add_side = |part: &mut Part, side| {
         let x = if side == 0 { "l" } else { "r" };
         let (sh, el, wr) = (pos(&format!("upper_arm_{x}")), pos(&format!("lower_arm_{x}")), pos(&format!("hand_{x}")));
-        let fore = outer_profile(part, &vmat, el, wr, 24, 0.09 * u);
-        let upper = outer_profile(part, &vmat, sh, el, 24, 0.11 * u);
+        let mut fore = outer_profile(part, &vmat, el, wr, 24, 0.09 * u);
+        let mut upper = outer_profile(part, &vmat, sh, el, 24, 0.11 * u);
+        smooth_envelope(&mut fore);
+        smooth_envelope(&mut upper);
         // The sleeve is the commonest outer material over the mid forearm.
         let mut counts: Vec<(u32, usize)> = Vec::new();
         for &(_, m) in &fore[4..14] { if m == u32::MAX { continue; } match counts.iter_mut().find(|c| c.0 == m) { Some(c) => c.1 += 1, None => counts.push((m, 1)) } }
@@ -499,20 +522,30 @@ fn fps_detail(g: &mut Gen, part: &mut Part, frames: &[([f64; 4], [f64; 3])], gri
         while t <= end - 0.02 { let d = t * flen; let blend = 0.5 + smooth01(0.0, 0.04 * u, d) * 0.5; line.push((lerp3(el, wr, t), norm(lerp3(ud, fd, blend)), radius(&fore, t), d)); t += step / flen; }
         if line.len() < 4 { return; }
         let cuff_d = (end - 0.02) * flen;
-        let rings: Vec<Ring> = line.iter().enumerate().map(|(i, &(c, axis, r, d))| {
-            // Folds: rings of fabric bunched either side of the elbow and
-            // stacked above the cuff, each crease a little tilted, plus a
-            // slow spiral of shallow drag lines along the forearm.
+        // (place round the arm in turns, winding in radians per metre, length
+        // of one swell in metres, half width in radians, depth in metres).
+        const CREASES: [(f64, f64, f64, f64, f64); 6] = [
+            (0.03, 5.0, 0.21, 0.34, 0.0046), (0.19, -6.0, 0.17, 0.28, 0.0036), (0.36, 4.0, 0.26, 0.38, 0.0042),
+            (0.52, -5.0, 0.19, 0.30, 0.0044), (0.69, 6.5, 0.23, 0.34, 0.0038), (0.85, -4.0, 0.16, 0.28, 0.0036),
+        ];
+        let rings: Vec<Ring> = line.iter().map(|&(c, axis, r, d)| {
+            // Folds: creases that wind round the arm and die away again,
+            // deepest at the elbow and above the cuff. None closes into a
+            // ring: a stack of rings reads as a hose, not cloth.
             let elbow = (-(d / (0.07 * u)).powi(2)).pexp();
             let cuff = smooth01(cuff_d - 0.12 * u, cuff_d - 0.02 * u, d);
-            let fold = (d / (0.018 * u) * TAU).psin().max(0.).powi(3) * (0.0045 * elbow + 0.0035 * cuff) * u;
-            let mut ring = Ring::around(c, axis, up, r + 0.004 * u + fold, r + 0.004 * u + fold, w0.clone());
-            let phase = i as f64 * 0.11 + side as f64 * 1.7;
-            ring.bumps = vec![(phase, 0.35, 0.0022 * u), (phase + 2.4, 0.3, -0.0016 * u), (phase + 4.1, 0.45, 0.0018 * u * (1. + elbow))];
+            let mut ring = Ring::around(c, axis, up, r + 0.005 * u, r + 0.005 * u, w0.clone());
+            // Flat under the cuff band.
+            let bunch = (0.75 + 0.6 * elbow + 0.5 * cuff) * (1. - smooth01(cuff_d - 0.055 * u, cuff_d - 0.036 * u, d));
+            ring.bumps = CREASES.iter().map(|&(start, wind, pitch, width, depth)| {
+                let along = d / u;
+                let swell = ((along / pitch + start) * TAU).psin();
+                (start * TAU + side as f64 * 1.7 + along * wind, width, depth * swell * bunch * u)
+            }).collect();
             ring
         }).collect();
         let mat = |_: usize, _: f64| sleeve;
-        tube(part, &rings, 28, Cap::Open, Cap::Open, &mat, 1., 0., None);
+        tube(part, &rings, 32, Cap::Open, Cap::Open, &mat, 1., 0., None);
         // Cuff: a doubled band just proud of the sleeve end, turned in at
         // the lip, and its hook-and-loop tab on top.
         if let Some(&(c, axis, r, _)) = line.last() {
@@ -529,8 +562,22 @@ fn fps_detail(g: &mut Gen, part: &mut Part, frames: &[([f64; 4], [f64; 3])], gri
             tube(part, &cuff_rings, 28, Cap::Open, Cap::Open, &mat, 1., 0., None);
             let top = norm(sub(up, mul(axis, dot(up, axis))));
             let side_v = cross(axis, top);
-            let tab_c = add(sub(c, mul(axis, band * 0.5)), mul(top, rb + 0.0025 * u));
-            rounded_box(part, add(tab_c, mul(side_v, 0.012 * u)), [0.016 * u, 0.0025 * u, band * 0.42], [side_v, top, axis], 5., w0.clone(), sleeve, 12);
+            let mid = sub(c, mul(axis, band * 0.5));
+            if let (0, Some((case_m, glass_m))) = (side, watch) {
+                // The support wrist wears a watch over the cuff: strap,
+                // case, bezel, crown and glass.
+                let strap: Vec<Ring> = [(-0.0105, -0.001), (-0.0085, 0.002), (0.0085, 0.002), (0.0105, -0.001)].iter()
+                    .map(|&(o, dr)| Ring::around(add(mid, mul(axis, o * u)), axis, up, rb + dr * u, rb + dr * u, w0.clone())).collect();
+                tube(part, &strap, 28, Cap::Open, Cap::Open, &|_: usize, _: f64| strap_m, 1., 0., None);
+                let at = |out: f64| add(mid, mul(top, rb + out * u));
+                rounded_box(part, at(0.0045), [0.0175 * u, 0.0045 * u, 0.0170 * u], [side_v, top, axis], 5., w0.clone(), case_m, 20);
+                rounded_box(part, at(0.0088), [0.0148 * u, 0.0015 * u, 0.0148 * u], [side_v, top, axis], 2.4, w0.clone(), case_m, 20);
+                rounded_box(part, at(0.0100), [0.0122 * u, 0.0010 * u, 0.0122 * u], [side_v, top, axis], 2.2, w0.clone(), glass_m, 20);
+                rounded_box(part, add(at(0.0045), mul(side_v, 0.0185 * u)), [0.0018 * u, 0.0022 * u, 0.0026 * u], [side_v, top, axis], 3., w0.clone(), case_m, 8);
+            } else {
+                let tab_c = add(mid, mul(top, rb + 0.0025 * u));
+                rounded_box(part, add(tab_c, mul(side_v, 0.012 * u)), [0.016 * u, 0.0025 * u, band * 0.42], [side_v, top, axis], 5., w0.clone(), sleeve, 12);
+            }
         }
         if guard_m == u32::MAX { return; }
         // ── the glove ──
@@ -552,11 +599,18 @@ fn fps_detail(g: &mut Gen, part: &mut Part, frames: &[([f64; 4], [f64; 3])], gri
         let span = length(sub(f1, i1));
         let guard_c = add(add(knuck, mul(spread, span * 0.55)), mul(back, tk + 0.002 * u));
         let across = norm(cross(back, fwd));
-        rounded_box(part, guard_c, [span * 1.05 + 0.008 * u, 0.0045 * u, 0.011 * u], [across, back, fwd], 3.2, w0.clone(), guard_m, 16);
-        // Segmented ridges on the guard.
+        rounded_box(part, guard_c, [span * 1.05 + 0.008 * u, 0.0035 * u, 0.012 * u], [across, back, fwd], 3.2, w0.clone(), guard_m, 16);
+        // One moulded cap over each knuckle.
+        for k in 0..4 {
+            let o = (k as f64 - 1.5) * (span * 0.5 + 0.0038 * u);
+            rounded_box(part, add(add(guard_c, mul(across, o)), mul(back, 0.0032 * u)), [0.0068 * u, 0.0042 * u, 0.0095 * u], [across, back, fwd], 2.3, w0.clone(), guard_m, 14);
+        }
+        // A stitched panel over the tendons, from the knuckles to the wrist.
+        let hand = length(sub(knuck, wr));
         for k in 0..3 {
-            let o = (k as f64 - 1.) * (span * 0.7 + 0.005 * u);
-            rounded_box(part, add(add(guard_c, mul(across, o)), mul(back, 0.004 * u)), [0.0065 * u, 0.0025 * u, 0.008 * u], [across, back, fwd], 3., w0.clone(), guard_m, 10);
+            let c = add(add(wr, mul(fwd, hand * (0.38 + 0.17 * k as f64))), mul(spread, span * 0.55));
+            let t = thick(part, &vmat, c, back, 0.018 * u, 0.004 * u);
+            rounded_box(part, add(c, mul(back, t + 0.0004 * u)), [span * 0.8 + (0.002 + 0.0016 * k as f64) * u, 0.0016 * u, 0.0052 * u], [across, back, fwd], 3.4, w0.clone(), strap_m, 12);
         }
         // Knuckle pads on the middle joints: index, then the three fingers.
         let pads = [(i2, i1, 0.), (f2, f1, -0.019), (f2, f1, 0.), (f2, f1, 0.019)];
@@ -606,7 +660,7 @@ mod grip_tests {
                 let mut g = Gen { spec: &spec, b, mats: Mats { list: Vec::new(), base: spec.material_base }, parts: Vec::new(), sockets: Vec::new() };
                 body::build(&mut g);
                 head::place_face_joints(&spec, &mut g.b);
-                gear::build(&mut g);
+                gear::build(&mut g, spec.outfit.iter());
                 let rig = RigInfo::new(&g.b);
                 let eyes = mul(add(g.b.jp("eye_l"), g.b.jp("eye_r")), 0.5);
                 let grip = add(eyes, [0.17, -0.215, -0.36]);

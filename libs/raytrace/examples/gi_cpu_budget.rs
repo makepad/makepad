@@ -1,6 +1,7 @@
 //! Release-only probe-ray baseline, not an end-to-end GI or Quest benchmark.
 use makepad_draw::*;
-use makepad_raytrace::{building::building, bvh::{Bvh, Tri}};
+use makepad_ray_bvh::{coplanar::Bvh, Tri};
+use makepad_raytrace::building::building;
 
 fn main() {
     for (floors, bays) in [(1, 2), (4, 6), (8, 10)] {

@@ -56,7 +56,8 @@ struct Pin {
     normal: V,
     rest: V,
     clearance: f64,
-    grain: Option<(Panel, f64, f64)>,
+    grain: Option<(Panel, f64)>,
+    covered: f64,
     welt: f64,
     edge: bool,
     binding: bool,
@@ -67,20 +68,46 @@ impl<'a> Pattern<'a> {
         matches!(self.g.kind.as_str(), "blazer" | "jacket" | "shirt")
     }
 
+    pub fn lapel_end(&self) -> f64 {
+        let length = match self.g.kind.as_str() {
+            "blazer" => 0.302, "shirt" => 0.105, _ => 0.177,
+        };
+        self.fit.shoulder - length * self.fit.u
+    }
+
+    /// Half width of the front cut. A buttoned shirt closes below
+    /// the collar. An unbuttoned front flares out over the pelvis.
+    pub fn opening(&self, y: f64) -> f64 {
+        let f = self.fit;
+        let span = f.arms[1][0][0].abs();
+        if !self.g.open {
+            return if self.g.kind == "shirt" {
+                0.32 * span * ((y - self.lapel_end()) / (0.127 * f.u)).min(1.)
+            } else { 0. };
+        }
+        if !self.has_lapels() { return 0.; }
+        let top = smooth01(f.shoulder - 0.22 * f.u, f.shoulder, y);
+        let hem = smooth01(f.waistband + 0.055 * f.u, self.hem, y);
+        span * (0.206 + 0.121 * top + 0.108 * hem)
+    }
+
     pub fn draft(g: &'a GarmentSpec, fit: &'a Measures) -> Result<Self> {
         // Hem (relative to hip), shoulder-to-wrist coverage, ease in mm.
         let (hem, sleeve, room) = match g.kind.as_str() {
-            "tshirt" => (-0.025, 0.36, 10.),
-            "sweater" => (0.008, 1., 19.),
+            "tshirt" => (0.004, 0.36, 10.),
+            "mockneck" => (0.004, 0.99, 9.),
+            "sweater" => (0.008, 0.976, 19.),
             "foldover_sweater" => (0.080, 0.98, 21.),
-            "hoodie" => (-0.020, 1., 27.),
+            "hoodie" => (-0.020, 0.976, 27.),
             "shirt" => (-0.053, 0.98, 12.),
             "jacket" => (0.018, 0.99, 23.),
             "blazer" => (-0.091, 0.97, 21.),
             "tank" => (0.034, 0., 6.),
             "bodysuit" => (-0.148, 0., 3.),
             "tactical_vest" => (0.095, 0., 29.),
-            "jeans" => (0., -1., 10.),
+            "armor" => (0.117, 0., 33.),
+            "gi" => (-0.067, 0.74, 22.),
+            "jeans" | "overalls" => (0., -1., 10.),
             "trousers" => (0., -1., 16.),
             "cargo" => (0., -1., 20.),
             "shorts" => (-0.284, -1., 16.),
@@ -95,7 +122,7 @@ impl<'a> Pattern<'a> {
                 if hem == 0. { ankle + 0.02 * u } else { fit.hip + hem * u }
             })
         } else {
-            g.hem.map(|t| mix(fit.waist + 0.07 * u, fit.hip - 0.175 * u, t)).unwrap_or(fit.hip + hem * u)
+            g.hem.map(|t| mix(fit.waistband + 0.07 * u, fit.hip - 0.175 * u, t)).unwrap_or(fit.hip + hem * u)
         };
         let ease = g.ease.clamp(-1., 1.);
         let slack = u * 0.001 * (room + ease * if ease < 0. { room - 2.5 } else { 23. });
@@ -104,12 +131,12 @@ impl<'a> Pattern<'a> {
 
     /// Distance inside the sewn pattern. Lengths live on their local grain
     /// direction, so a change to the arm length also moves its cuff.
-    fn inside(&self, p: V) -> f64 {
+    pub(super) fn inside(&self, p: V) -> f64 {
         let f = self.fit;
         let u = f.u;
         let axilla = f.armhole(p);
         if self.bottom {
-            return (f.waist - p[1]).min(p[1] - self.hem).min(-axilla);
+            return (f.waistband - p[1]).min(p[1] - self.hem).min(-axilla);
         }
         let kind = self.g.kind.as_str();
         let [shoulder, _, wrist] = f.arms[side(p)];
@@ -122,6 +149,7 @@ impl<'a> Pattern<'a> {
             arch.sqrt() * smooth01(0., 0.22, arch)
         };
         let neck = match kind {
+            "mockneck" => 0.095,
             "foldover_sweater" => 0.061 - (0.033 + 0.040 * front) * smooth01(0.185, 0., scoop),
             "tank" | "bodysuit" => 0.088 - (0.054 + 0.125 * front) * neckline(0.086),
             _ if self.has_lapels() || kind == "tshirt" => {
@@ -130,7 +158,7 @@ impl<'a> Pattern<'a> {
                 // can cross the same strip of cloth three times.
                 let facing = smooth01(-0.019, 0.022, -p[2] / u);
                 if kind == "tshirt" {
-                    0.084 - (0.030 + 0.061 * facing) * smooth01(0.112, 0., scoop)
+                    0.075 - (0.031 + 0.069 * facing) * smooth01(0.126, 0., scoop)
                 } else {
                     0.079 - (0.029 + 0.051 * facing) * smooth01(0.118, 0., scoop)
                 }
@@ -140,16 +168,26 @@ impl<'a> Pattern<'a> {
         };
         let below_jaw = f.neck + 0.065 * u * smooth01(0.055, 0.12, x);
         let opening = f.shoulder + (neck * u).min(below_jaw) - p[1];
-        let tail = if kind == "shirt" { 0.025 * u * smooth01(0.1, 0., x) } else { 0. };
+        let tail = match kind {
+            "shirt" if !self.g.open => 0.025 * u * smooth01(0.1, 0., x) * smooth01(0., 0.06, p[2] / u),
+            "jacket" => -0.018 * u * smooth01(0.01, 0.07, -p[2] / u),
+            _ => 0.,
+        };
         let hem = (p[1] - self.hem + tail).max(axilla);
         let cuff = if self.sleeve <= 0. {
-            let strap = if kind == "tank" { 0.205 * span } else { 0.006 * u };
+            // Widen at the clavicle. The strap must cross a full row
+            // of the shoulder cage between the neck and arm openings.
+            let strap = if kind == "tank" {
+                span * mix(0.106, 0.205, smooth01(0., 0.095, (f.shoulder - p[1]) / u))
+            } else { 0.006 * u };
             -axilla - strap
         } else {
             let arm = sub(wrist, shoulder);
             (self.sleeve * length(arm) - dot(sub(p, shoulder), norm(arm))).max(-axilla)
         };
-        opening.min(hem).min(cuff)
+        let gap = self.opening(p[1]);
+        let front = if kind == "shirt" || gap > 0. { (p[0].abs() - gap).max(p[2] + 0.017 * u) } else { f64::INFINITY };
+        opening.min(hem).min(cuff).min(front)
     }
 
     fn panel(&self, p: V) -> Panel {
@@ -240,7 +278,7 @@ impl<'a> Pattern<'a> {
                 folds += 0.42 * crease((h - 0.102 - side * 0.107) / 0.023) * side;
                 folds += 0.24 * crease((h - 0.176 + 0.053 * drift) / 0.026) * (1. - side);
                 // The webbing stiffens the lower front of a fitted vest.
-                if kind == "tactical_vest" { folds *= 0.25; }
+                if matches!(kind, "tactical_vest" | "armor") { folds *= 0.25; }
                 else { detail = h < 0.21; }
             }
             Panel::Sleeve(s) => {
@@ -252,8 +290,8 @@ impl<'a> Pattern<'a> {
                 let inside = smooth01(-0.88, 0.74, a.pcos());
                 // A dart closes on the inside of the elbow. Opposed
                 // creases fan out into the slack above the ribbed cuff.
-                folds += (0.23 + 0.29 * inside) * crease((elbow + bias * 0.039) / 0.023);
-                folds += 0.37 * crease((elbow + 0.050 - tilt * 0.021) / 0.022) * inside;
+                folds += (0.18 + 0.21 * inside) * crease((elbow + bias * 0.045) / 0.026);
+                folds += 0.28 * crease((elbow + 0.056 - tilt * 0.021) / 0.023) * inside;
                 folds += 0.34 * crease((elbow - 0.055 + tilt * 0.027) / 0.024) * (1. - 0.55 * inside);
                 folds += (0.50 * crease((cuff - 0.032 + 0.026 * bias) / 0.020)
                     + 0.34 * crease((cuff - 0.080 - 0.022 * tilt) / 0.023)) * (1. - roll);
@@ -267,8 +305,8 @@ impl<'a> Pattern<'a> {
                 let ankle = mix(h, h.min(-covered / u), smooth01(0.1, -0.05, knee));
                 let length = smooth01(0., 0.14, (f.legs[s][1][1] - self.hem) / u);
                 let tilt = (a + 0.32 * s as f64).psin();
-                folds += 0.47 * crease((knee - 0.043 + 0.032 * tilt) / 0.022);
-                folds += 0.44 * crease((knee + 0.033 - 0.028 * (a + 0.6).psin()) / 0.021);
+                folds += 0.33 * crease((knee - 0.049 + 0.032 * tilt) / 0.025);
+                folds += 0.31 * crease((knee + 0.039 - 0.028 * (a + 0.6).psin()) / 0.026);
                 folds += length * (0.53 * crease((ankle - 0.057 + 0.023 * tilt) / 0.021)
                     + 0.33 * crease((ankle - 0.103 - 0.031 * tilt) / 0.022));
                 detail = (length > 0. && ankle < 0.16) || knee.abs() < 0.124;
@@ -293,7 +331,7 @@ impl<'a> Pattern<'a> {
         slack *= (1. - 0.34 * crown) * (1. - facing * smooth01(0.040, 0., distance));
         slack += roll * (0.004 * edging + 0.002 * ridge((welt + 0.012) / 0.019)) * u;
         let gather = if knit { 1. - 0.58 * edging * (1. - roll) } else { 1. };
-        let relief = folds * (1. - edging) * slack.min(0.022 * u);
+        let relief = folds * (1. - edging) * slack.min(0.015 * u);
         let allowance = ((slack + relief) * gather + 0.0016 * u * seam).max(0.002 * u);
         // Ease the inner piece down to a single layer where it passes
         // under a shirt or into the shaft of a boot.
@@ -309,8 +347,14 @@ impl<'a> Pattern<'a> {
         let rest = add(skin, mul(n, amount));
         let dark = 0.27 * ridge(welt / 0.009) + 0.095 * seam + 0.66 * (-relief).max(0.) / slack.max(0.013 * u)
             + 0.16 * edging * (1. - 0.54 * roll) + 0.20 * tuck;
-        let mut accent = 0.03 * edging;
-        if matches!(kind, "leggings" | "bodysuit") {
+        let mut accent = if kind == "tank" { 0.075 * edging } else { 0.03 * edging };
+        if kind == "mockneck" {
+            // Printed piping follows the high collar and the shoulder seam.
+            let outer = smooth01(0.103, 0.151, skin[0].abs() / u);
+            let above = smooth01(-0.02, 0.025, (skin[1] - f.shoulder) / u);
+            let band = ridge((skin[2] / u - 0.010) / 0.027);
+            accent = accent.max(above * (0.55 * edging).max(0.89 * outer * band));
+        } else if matches!(kind, "leggings" | "bodysuit") {
             // A curved side insert continues from the yoke onto the outer
             // leg. Keep the inseam in the main cloth.
             let seam = a.abs() - 1.36 + 0.18 * (6. * h).psin();
@@ -325,8 +369,8 @@ impl<'a> Pattern<'a> {
         let clearance = (0.74 + 0.21 * smooth01(0., 0.008 * u, relief)) * amount;
         let binding = edge && distance < 0.009 && covered < 0.008 * u;
         let grain = (detail && !edge && tuck == 0. && welt > 0. &&
-            self.slack >= 0.009 * u).then_some((panel, v / u, covered));
-        Pin { skin, normal: n, rest, clearance, grain, welt, edge, binding }
+            self.slack >= 0.009 * u).then_some((panel, v / u));
+        Pin { skin, normal: n, rest, clearance, grain, covered, welt, edge, binding }
     }
 
     // Sample compressive folds along the grain. Adjacent triangles share
@@ -336,16 +380,17 @@ impl<'a> Pattern<'a> {
         let points = [0usize, 1, 2].map(|i| {
             let (a, b) = (tri[i], tri[(i + 1) % 3]);
             let (p, q) = (&pins[a as usize], &pins[b as usize]);
-            let (l, s, left) = p.grain?;
-            let (r, t, right) = q.grain?;
-            if l != r || (s - t).abs() < 0.032 { return None; }
+            let (l, s) = p.grain?;
+            let (r, t) = q.grain?;
+            let pitch = if self.fit.lod == HumanoidLod::Game { 0.061 } else { 0.032 };
+            if l != r || (s - t).abs() < pitch { return None; }
             let key = (a.min(b), a.max(b));
             if let Some(&v) = mid.get(&key) { return Some(v); }
             let skin = lerp3(p.skin, q.skin, 0.5);
             let n = norm(add(p.normal, q.normal));
             let w = wmix(&part.weights[a as usize], &part.weights[b as usize], 0.5);
             let v = pins.len() as u32;
-            pins.push(self.pin(part, skin, n, w, false, 0.5 * (left + right)));
+            pins.push(self.pin(part, skin, n, w, false, 0.5 * (p.covered + q.covered)));
             mid.insert(key, v);
             Some(v)
         });
@@ -399,12 +444,16 @@ impl<'a> Pattern<'a> {
     fn welts(&self, part: &mut Part, pins: &[Pin], mat: u32) {
         let kind = self.g.kind.as_str();
         let knit = matches!(kind, "foldover_sweater" | "hoodie" | "sweater");
+        if self.fit.lod == HumanoidLod::Game && !knit { return; }
         let width = if knit { 0.0045 } else if kind == "tank" { 0.003 } else { 0.0034 };
         let trim = if kind == "tank" { 0.54 } else if kind == "jeans" { 0.22 } else { 0.04 };
         let dye = lerp3(self.g.color, self.g.accent_color, trim);
         let mut columns = BTreeMap::new();
-        let profile = [(-1.44, -0.06, 0.78), (-0.49, 0.49, 1.),
-            (0.16, 0.31, 0.67), (0.52, -0.11, 0.24)];
+        let profile: &[_] = if self.fit.lod == HumanoidLod::Game {
+            &[(-0.88, 0.34, 1.), (0.43, 0.19, 0.46)]
+        } else {
+            &[(-1.44, -0.06, 0.78), (-0.49, 0.49, 1.), (0.16, 0.31, 0.67), (0.52, -0.11, 0.24)]
+        };
         for i in 0..part.polys.len() {
             if i % 512 == 0 { mesh::pace(); }
             let src = &part.polys[i].vertices;
@@ -425,10 +474,10 @@ impl<'a> Pattern<'a> {
                     let roll = self.fold(skin).0;
                     let down = mul(self.outward(skin, n, roll > 0.5), -1.);
                     let radius = mix(width, 0.007, roll) * self.fit.u;
-                    profile.map(|(along, lift, tone)| {
+                    profile.iter().map(|&(along, lift, tone)| {
                         let offset = mul(add(mul(down, along), mul(n, lift * (1. - 0.28 * roll))), radius);
                         vertex(part, add(centre, offset), w.clone(), mul(dye, tone))
-                    })
+                    }).collect::<Vec<_>>()
                 });
             }
             let [Some(a), Some(b)] = ends else { continue };
@@ -446,17 +495,20 @@ impl<'a> Pattern<'a> {
     // branches into two legs, while a long shirt or coat stays in one piece.
     fn tail(&self, body: &Part, yoke: f64, covered: &[f64], overlap: f64) -> Vec<Contour> {
         let u = self.fit.u;
-        if self.bottom || self.g.kind == "bodysuit" || yoke - self.hem < 0.042 * u { return Vec::new(); }
+        if self.bottom || self.g.open || self.g.kind == "bodysuit" || yoke - self.hem < 0.042 * u { return Vec::new(); }
         let trunk = |p| self.fit.armhole(p) < 0.;
         if body.positions.iter().zip(covered).any(|(&p, &d)|
             d > overlap && (p[1] - yoke).abs() < 0.025 * u && trunk(p)) { return Vec::new(); }
-        let heights = [0.20, 0.44, 0.67, 0.86, 0.96, 1.].map(|t| mix(yoke, self.hem, t));
+        let profile: &[f64] = if self.fit.lod == HumanoidLod::Game { &[0.48, 0.91, 1.] }
+            else { &[0.20, 0.44, 0.67, 0.86, 0.96, 1.] };
+        let heights: Vec<_> = profile.iter().map(|&t| mix(yoke, self.hem, t)).collect();
         Contour::slices(body, &heights, trunk).into_iter().collect::<Option<Vec<_>>>().unwrap_or_default()
     }
 
     fn drop_tail(&self, part: &mut Part, mat: u32, yoke: f64, sections: &[Contour], edges: &[(u32, u32)]) {
         let u = self.fit.u;
         let mut columns = BTreeMap::new();
+        let thighs = [13, 17].map(crate::character_mesh::w1);
         for &(a, b) in edges {
             for index in [a, b] {
                 if columns.contains_key(&index) { continue; }
@@ -464,14 +516,19 @@ impl<'a> Pattern<'a> {
                 let dir = norm([top[0], 0., top[2]]);
                 let angle = dir[0].patan2(-dir[2]);
                 let mut column = vec![index];
+                // Across the fly the body is anchored to the pelvis,
+                // but the shirt is supported by both raised thighs.
+                let front = smooth01(0., 0.48, -dir[2]);
+                let support = wmix(&thighs[0], &thighs[1], smooth01(-0.49, 0.49, dir[0]));
                 for contour in sections {
                     let Anchor { mut p, w } = contour.ray([0.; 3], dir);
                     let t = (yoke - p[1]) / (yoke - self.hem);
+                    let w = wmix(&w, &support, 0.74 * front * smooth01(0., 0.93, t));
                     let wave = (7. * angle + 1.2 * (3. * angle).psin() + t * 0.6).psin();
                     let swing = 0.006 * u + 0.22 * self.slack * wave;
                     let room = self.slack.max(dot(sub(top, p), dir) + t * swing);
                     p = add(p, mul(dir, room));
-                    let tail = if self.g.kind == "shirt" { 0.025 * u * smooth01(0.10 * u, 0., p[0].abs()) } else { 0. };
+                    let tail = if self.g.kind == "shirt" { 0.025 * u * (1. - front) * smooth01(0.10 * u, 0., p[0].abs()) } else { 0. };
                     p[1] = mix(top[1], self.hem, t) - tail * t * t;
                     let seam = smooth01(0.85, 0.96, t) * smooth01(1., 0.96, t);
                     let dye = mul(self.g.color, 1. - 0.16 * seam + 0.058 * t * wave);
@@ -493,7 +550,7 @@ impl<'a> Pattern<'a> {
         }
     }
 
-    pub fn cut(&self, part: &mut Part, body: &Part, normals: &[V], mat: u32, covered: &[f64], cut: &mut [f64]) {
+    pub fn cut(&self, part: &mut Part, body: &Part, normals: &[V], mat: u32, covered: &[f64], cut: &mut [f64]) -> detail::Front {
         let mut mapped = vec![u32::MAX; body.positions.len()];
         let mut crossings = BTreeMap::new();
         let mut midpoints = BTreeMap::new();
@@ -507,15 +564,17 @@ impl<'a> Pattern<'a> {
         for (i, &p) in body.positions.iter().enumerate() {
             if i % 512 == 0 { mesh::pace(); }
             let own = self.inside(p);
-            let visible = overlap - covered[i];
             let fitted = if sections.is_empty() { own } else { own.min((p[1] - yoke).max(self.fit.armhole(p))) };
-            distance.push(fitted.min(visible));
+            distance.push(fitted);
             cut[i] = own;
         }
         for (i, face) in body.polys.iter().enumerate() {
             if i % 512 == 0 { mesh::pace(); }
             let src = &face.vertices;
-            if src.iter().all(|&a| distance[a as usize] < 0.) { continue; }
+            // Cull whole covered faces. Intersecting both cuts on the same
+            // edge can otherwise lose the cloth between two negative ends.
+            if src.iter().all(|&a| distance[a as usize] < 0.) ||
+                src.iter().all(|&a| covered[a as usize] > overlap) { continue; }
             for pair in src[1..].windows(2) {
                 let v = [src[0], pair[0], pair[1]].map(|x| x as usize);
                 let mut out = [0u32; 4];
@@ -537,7 +596,7 @@ impl<'a> Pattern<'a> {
                         let id = pins.len() as u32;
                         // The neckline can turn within one edge. Refine the
                         // crossing on that edge without detaching the skin.
-                        if !self.bottom && body.positions[a][1] > self.fit.shoulder - 0.18 * self.fit.u &&
+                        if !self.bottom && (self.g.open || body.positions[a][1] > self.fit.shoulder - 0.18 * self.fit.u) &&
                             distance[a] == cut[a] && distance[b] == cut[b] {
                             let (mut lo, mut hi) = (0., 1.);
                             let (mut x, mut y) = (distance[a], distance[b]);
@@ -583,24 +642,52 @@ impl<'a> Pattern<'a> {
                 let i = id as usize;
                 if rolled[i].is_some() { continue; }
                 let pin = &pins[i];
-                let trim = if self.g.kind == "tank" { 0.48 } else { 0.10 };
+                let u = self.fit.u;
+                let trim = if self.g.kind == "tank" { 0.14 } else { 0.10 };
                 let dye = lerp3(self.g.color, self.g.accent_color, trim);
-                let tangent = self.outward(pin.skin, pin.normal, false);
-                let lapel = self.has_lapels() && pin.skin[1] > self.fit.shoulder - 0.065 * self.fit.u;
-                let width = if lapel { 0.001 } else { 0.0018 };
-                let outer = add(pin.rest, mul(add(pin.normal, mul(tangent, 1.8)), width * self.fit.u));
-                let inner = sub(pin.skin, mul(pin.normal, 0.001 * self.fit.u));
+                let inner = sub(pin.skin, mul(pin.normal, 0.001 * u));
                 let w = part.weights[i].clone();
-                let ridge = vertex(part, outer, w.clone(), dye);
+                let ridge = if self.fit.lod == HumanoidLod::Game {
+                    id
+                } else {
+                    let tangent = self.outward(pin.skin, pin.normal, false);
+                    let lapel = self.has_lapels() && pin.skin[1] > self.fit.shoulder - 0.065 * u;
+                    let width = if lapel { 0.001 } else { 0.0018 };
+                    let outer = add(pin.rest, mul(add(pin.normal, mul(tangent, 1.8)), width * u));
+                    vertex(part, outer, w.clone(), dye)
+                };
+                // Grow the collar stand and fall from the actual neckline.
+                // At the clavicles the raised edge runs into the lapels.
+                let [x, y, z] = pin.skin;
+                let rise = if self.has_lapels() {
+                    smooth01(-0.029, 0.018, (y - self.fit.shoulder) / u) * smooth01(-0.092, -0.011, z / u)
+                        * smooth01(0.118, 0.081, x.abs() / u)
+                } else { 0. };
+                let (stand, fall) = if rise > 0. {
+                    let radial = norm([x, 0., z - 0.007 * u]);
+                    let up = add(pin.rest, mul(add(mul(radial, 0.002), [0., 0.022, 0.]), rise * u));
+                    let out = add(pin.rest, mul(add(mul(radial, 0.016), [0., 0.001, 0.]), rise * u));
+                    (vertex(part, up, w.clone(), dye), vertex(part, out, w.clone(), mul(self.g.color, 0.79)))
+                } else { (ridge, ridge) };
                 let backing = vertex(part, inner, w, mul(self.g.color, 0.48));
-                rolled[i] = Some((ridge, backing));
+                rolled[i] = Some((ridge, backing, stand, fall));
             }
-            let Some((ar, ai)) = rolled[a as usize] else { continue };
-            let Some((br, bi)) = rolled[b as usize] else { continue };
+            let Some((ar, ai, ac, af)) = rolled[a as usize] else { continue };
+            let Some((br, bi, bc, bf)) = rolled[b as usize] else { continue };
             let width = length(sub(part.positions[a as usize], part.positions[b as usize])) * 16.;
-            quad(part, [b, a, ar, br], [[0., 0.], [width, 0.], [width, 0.04], [0., 0.04]], mat);
-            quad(part, [br, ar, ai, bi], [[0., 0.04], [width, 0.04], [width, 0.26], [0., 0.26]], mat);
+            if a != ar {
+                quad(part, [b, a, ar, br], [[0., 0.], [width, 0.], [width, 0.04], [0., 0.04]], mat);
+            }
+            if ac != ar || bc != br {
+                quad(part, [br, ar, af, bf], [[0., 0.], [width, 0.], [width, 0.42], [0., 0.42]], mat);
+                quad(part, [bf, af, ac, bc], [[0., 0.42], [width, 0.42], [width, 0.96], [0., 0.96]], mat);
+            }
+            quad(part, [bc, ac, ai, bi], [[0., 0.04], [width, 0.04], [width, 0.26], [0., 0.26]], mat);
         }
+        // A turned waistband stays under the hem above it. Exclude
+        // tucked faces from the support for raised fly and pocket trim.
+        detail::Front::select(part, |i| !self.bottom || pins.get(i)
+            .is_some_and(|p| p.covered < -0.003 * self.fit.u))
     }
 }
 

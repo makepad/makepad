@@ -12,8 +12,9 @@ script_mod! {
     // The sun and fog COLOUR are uniforms, not instances. They are identical
     // for every instance in a batch, so as instance fields they cost 12
     // floats (48 bytes) per cube of pure duplication — the single largest
-    // waste in the stream on a bandwidth-bound tiler. `fog_density` stays
-    // per-instance because shadows switch it off individually.
+    // waste in the stream on a bandwidth-bound tiler. Direct draws keep
+    // their per-instance density, including zero on blob shadows. Static
+    // slabs use a negative marker to follow the current view's fog.
     mod.draw.DrawSceneCube = mod.std.set_type_default() do #(DrawSceneCube::script_shader(vm)){
         ..mod.draw.DrawCube,
         ..mod.draw.SceneColorAdjust,
@@ -177,6 +178,11 @@ script_mod! {
             return sun_vis + (1.0 - sun_vis) * fill
         }
 
+        cube_density: fn() -> float {
+            if self.fog_density < 0.0 { return self.fog_eye.w }
+            return self.fog_density
+        }
+
         vertex: fn() {
             let pos = self.get_size() * self.geom.geom_pos + self.get_pos()
             // TRUE world position first (the stage/view transform must not
@@ -221,7 +227,7 @@ script_mod! {
                 self.geom.geom_normal.z,
                 0.0
             )).xyz)
-            self.v_fog = 1.0 - exp(0.0 - length(view_pos.xyz) * self.fog_density)
+            self.v_fog = 1.0 - exp(0.0 - length(view_pos.xyz) * self.cube_density())
             self.vertex_pos = self.draw_pass.camera_projection * view_pos
             self.v_spos = self.vertex_pos
         }
@@ -277,7 +283,7 @@ script_mod! {
             let c = (self.lit_color.xyz + self.v_albedo*gi - self.v_albedo*(ambient+gi)*(vec3(1.0, 1.0, 1.0)-sao)
                 + self.v_direct * self.sun_filled(sun_vis, local)
                 + self.v_albedo * local) * self.weather_shade_factor(self.v_dl_pos, normalize(self.v_dl_nrm))
-            let fogged = self.scene_fogged(c, self.v_fog, self.v_dl_pos, self.fog_density)
+            let fogged = self.scene_fogged(c, self.v_fog, self.v_dl_pos, self.cube_density())
             return self.csm_debug_view(self.gi_display(vec4(fogged, self.lit_color.w),self.v_dl_pos,self.v_dl_nrm),self.v_dl_pos,self.v_dl_nrm)
         }
     }

@@ -8,7 +8,7 @@ use crate::character_mesh::{smooth01 as smooth, Part};
 use crate::humanoid::anatomy::bell;
 use crate::humanoid::face::Head;
 use crate::humanoid::params::{FaceSpec, HumanoidSpec};
-use crate::humanoid::skin::Palette;
+use crate::humanoid::skin::{face_uv, Palette};
 use crate::mesh;
 use crate::transform::{add, dot, lerp, mul, sub, Vector3 as V};
 use makepad_csg_math::portable::PortableFloat;
@@ -140,12 +140,12 @@ impl Archive {
                 palette.lip
             } else { palette.face };
             for (&id, uv) in poly.vertices.iter().zip(&mut poly.uvs) {
-                let [vx, vy, _] = head.local(part.positions[id as usize]);
+                let [vx, vy, depth] = head.local(part.positions[id as usize]);
                 *uv = if poly.material == palette.eye {
                     head.eye_uv(vx, vy)
                 } else if poly.material == palette.lip {
                     head.lip_uv(vx, vy)
-                } else { [0.5 + vx / 224., 1. - vy / 224.] };
+                } else { face_uv(vx, vy, depth) };
             }
         }
     }

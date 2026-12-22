@@ -9,7 +9,6 @@
 
 pub mod bsdf;
 pub mod building;
-pub mod bvh;
 pub mod cpu_ref;
 pub mod env_map;
 pub mod exr;
@@ -33,5 +32,6 @@ use makepad_draw::*;
 pub fn script_mod(vm: &mut ScriptVm) {
     // The tone map takes its curves from the shared copy.
     makepad_render_graph::curves::register(vm);
+    makepad_ray_bvh::register(vm);
     crate::gpu::script_mod(vm);
 }

@@ -11,7 +11,7 @@
 //!                 (v2.xyz, light group; 0 = none)
 //! attr  (4/tri):  (n0.xyz, u0) (n1.xyz, v0) (n2.xyz, u1)
 //!                 (v1, u2, v2, coplanar-group/priority code)
-//! bvh   (2/node): see bvh.rs (threaded skip-link layout)
+//! bvh   (2/node): see makepad-ray-bvh (threaded skip-link layout)
 //! mat  (17/mat):  (albedo.rgb, roughness) (emission.rgb, metal)
 //!                 (ior, transmission, base map present +1/-1, two_sided)
 //!                 (base atlas rect x, y, w, h) (absorption.rgb, solid)
@@ -31,7 +31,7 @@
 //!
 //! Triangles are in BVH order; `tri_material`/attributes follow.
 
-use crate::bvh::{Bvh, Tri};
+use makepad_ray_bvh::{coplanar::Bvh, Tri};
 use crate::scene::{thin_glass_haze, Image, Material, SceneInput, VolumeMedium};
 use makepad_draw::*;
 
@@ -297,7 +297,7 @@ impl PackedScene {
             let lo = vec3f(t.v0.x.min(t.v1.x).min(t.v2.x), t.v0.y.min(t.v1.y).min(t.v2.y), t.v0.z.min(t.v1.z).min(t.v2.z));
             let hi = vec3f(t.v0.x.max(t.v1.x).max(t.v2.x), t.v0.y.max(t.v1.y).max(t.v2.y), t.v0.z.max(t.v1.z).max(t.v2.z));
             let far = vec3f(lo.x.abs().max(hi.x.abs()), lo.y.abs().max(hi.y.abs()), lo.z.abs().max(hi.z.abs()));
-            let pad = 32.0 * crate::bvh::ray_error(far, scene_scale);
+            let pad = 32.0 * makepad_ray_bvh::coplanar::ray_error(far, scene_scale);
             accel.any_tri_in_box(lo - vec3f(pad, pad, pad), hi + vec3f(pad, pad, pad), glass)
         };
         let mut tri_certain_blocker = Vec::with_capacity(tri_count);

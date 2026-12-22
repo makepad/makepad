@@ -121,46 +121,75 @@ impl Default for EyeSpec {
     fn default() -> Self { Self { iris: hex("826840"), limbal_ring: 0.8, pupil: 0.43, clarity: 0.8 } }
 }
 
-pub const HAIR_STYLES: [&str; 11] = ["bob", "layered_waves", "long_straight", "ponytail", "curly",
-    "short_textured", "undercut", "buzz", "braids", "updo", "bald"];
+pub const HAIR_STYLES: [&str; 15] = ["bob", "layered_waves", "long_straight", "ponytail", "curly",
+    "short_textured", "undercut", "buzz", "braids", "updo", "bald", "swept", "afro", "spiky", "mohawk"];
+
+pub(super) fn hair_style(name: &str) -> Option<&str> {
+    Some(match name {
+        "waves" => "layered_waves", "short" => "short_textured", "quiff" => "swept",
+        "bun" => "updo", "none" => "bald", "long" => "long_straight",
+        name if HAIR_STYLES.contains(&name) => name,
+        _ => return None,
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum FacialHair { #[default] None, Stubble, Mustache, Goatee, Beard }
+
+impl FacialHair {
+    pub fn parse(name: &str) -> Option<Self> {
+        Some(match name {
+            "none" => Self::None, "stubble" => Self::Stubble, "mustache" | "moustache" => Self::Mustache,
+            "goatee" => Self::Goatee, "beard" | "full" => Self::Beard, _ => return None,
+        })
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct HairSpec {
+    pub facial_hair: FacialHair, pub brow_color: Option<Color>,
     pub style: String, pub color: Color, pub tip_color: Option<Color>, pub streak_color: Option<Color>,
     pub streak_amount: f64, pub length: f64, pub volume: f64, pub wave: f64, pub part: f64, pub bangs: f64,
 }
 impl Default for HairSpec {
     fn default() -> Self {
-        Self { style: "short_textured".into(), color: hex("39251e"), tip_color: None, streak_color: None,
+        Self { facial_hair: FacialHair::None, brow_color: None, style: "short_textured".into(), color: hex("39251e"), tip_color: None, streak_color: None,
             streak_amount: 0., length: 0.5, volume: 0.45, wave: 0.35, part: -0.22, bangs: 0. }
     }
 }
 
-pub const GARMENT_KINDS: [&str; 22] = ["tshirt", "sweater", "foldover_sweater", "hoodie", "shirt",
+pub const GARMENT_KINDS: [&str; 32] = ["tshirt", "mockneck", "sweater", "foldover_sweater", "hoodie", "shirt",
     "jacket", "blazer", "tank", "bodysuit", "tactical_vest", "jeans", "trousers", "cargo", "shorts",
-    "pleated_skirt", "pencil_skirt", "leggings", "sneakers", "boots", "heels", "loafers", "barefoot"];
-pub const FABRICS: [&str; 7] = ["cotton", "knit", "denim", "leather", "satin", "nylon", "wool"];
+    "pleated_skirt", "pencil_skirt", "leggings", "sneakers", "boots", "heels", "loafers", "barefoot",
+    "belt", "overalls", "gi", "armor", "cap", "beanie", "headband", "glasses", "sunglasses"];
+pub const FABRICS: [&str; 9] = ["cotton", "linen", "printed_linen", "knit", "denim", "leather", "satin", "nylon", "wool"];
 
 #[derive(Clone, Debug)]
 pub struct GarmentSpec {
     pub kind: String, pub color: Color, pub accent_color: Color, pub material: String,
     /// -1 fitted, 0 designed fit, +1 oversized.
-    pub ease: f64, pub sleeve: Option<f64>, pub hem: Option<f64>, pub pleats: Option<u32>,
+    pub ease: f64,
+    /// Separate front panels on shirts, jackets and blazers.
+    pub open: bool, pub sleeve: Option<f64>, pub hem: Option<f64>, pub pleats: Option<u32>,
 }
 impl GarmentSpec {
     pub fn new(kind: &str) -> Self {
         let (fabric, dye, trim) = match kind {
-            "sweater" | "foldover_sweater" => ("knit", "d59c76", "ad624c"),
-            "jeans" => ("denim", "334767", "c08c57"),
+            "glasses" | "sunglasses" => ("nylon", "3d2c21", "263038"),
+            "cap" | "headband" => ("cotton", "215557", "d8ccab"),
+            "beanie" | "sweater" | "foldover_sweater" => ("knit", "d59c76", "ad624c"),
+            "jeans" | "overalls" => ("denim", "334767", "c08c57"),
+            "gi" => ("cotton", "f2efe6", "252325"),
             "shirt" | "tank" => ("cotton", "f4e9d8", "a7a4a1"),
             "trousers" | "blazer" | "pleated_skirt" => ("wool", "283747", "967853"),
-            "jacket" | "boots" | "heels" | "loafers" => ("leather", "47322a", "bd9270"),
+            "belt" | "jacket" | "boots" | "heels" | "loafers" => ("leather", "47322a", "bd9270"),
             "sneakers" => ("leather", "eee8de", "49605f"),
-            "leggings" | "bodysuit" | "tactical_vest" | "cargo" => ("nylon", "3e4947", "a2ac94"),
+            "leggings" | "bodysuit" | "mockneck" | "tactical_vest" | "armor" | "cargo" => ("nylon", "3e4947", "a2ac94"),
             "shorts" | "pencil_skirt" => ("cotton", "4b4851", "baa983"),
             _ => ("cotton", "407373", "e7d8b8"),
         };
         Self { kind: kind.into(), color: hex(dye), accent_color: hex(trim), material: fabric.into(),
-            ease: 0., sleeve: None, hem: None, pleats: None }
+            ease: 0., open: false, sleeve: None, hem: None, pleats: None }
     }
 }
 impl Default for GarmentSpec { fn default() -> Self { Self::new("tshirt") } }
@@ -273,9 +302,9 @@ impl HumanoidSpec {
         if let Some(hair) = v.get("hair") {
             let h = &mut self.hair;
             if let Some(style) = hair.text().or_else(|| hair.get("style").and_then(|v| v.text())) {
-                if !HAIR_STYLES.contains(&style.as_str()) { return Err(format!("unknown hairstyle '{style}'")); }
-                h.style = style;
+                h.style = hair_style(&style).ok_or_else(|| format!("unknown hairstyle '{style}'"))?.into();
             }
+            h.brow_color = swatch(&hair, "brow_color").or(h.brow_color);
             h.color = swatch(&hair, "color").unwrap_or(h.color);
             h.tip_color = swatch(&hair, "tip_color").or(h.tip_color);
             h.streak_color = swatch(&hair, "streak_color").or(h.streak_color);
@@ -285,6 +314,9 @@ impl HumanoidSpec {
             h.wave = unit(&hair, "wave", h.wave);
             h.part = number(&hair, "part").unwrap_or(h.part).clamp(-1., 1.);
             h.bangs = unit(&hair, "bangs", h.bangs);
+        }
+        if let Some(cut) = v.get("facial_hair").or_else(|| v.get("hair")?.get("facial_hair")).and_then(|v| v.text()) {
+            self.hair.facial_hair = FacialHair::parse(&cut).ok_or_else(|| format!("unknown facial hair '{cut}'"))?;
         }
         if let Some(outfit) = v.get("outfit") {
             let layers = outfit.items().ok_or("humanoid outfit needs a list")?;
@@ -301,6 +333,7 @@ impl HumanoidSpec {
                 g.color = swatch(&item, "color").unwrap_or(g.color);
                 g.accent_color = swatch(&item, "accent_color").unwrap_or(g.accent_color);
                 g.ease = number(&item, "ease").or_else(|| number(&item, "fit")).unwrap_or(0.).clamp(-1., 1.);
+                g.open = item.get("open").and_then(|v| v.boolean()).unwrap_or(false);
                 g.sleeve = number(&item, "sleeve").map(|v| v.clamp(0., 1.));
                 g.hem = number(&item, "hem").map(|v| v.clamp(0., 1.));
                 g.pleats = number(&item, "pleats").map(|v| v.round().max(0.) as u32);
@@ -308,7 +341,7 @@ impl HumanoidSpec {
             }
         }
         for k in v.keys().unwrap_or_default() {
-            if !["name", "op", "preset", "body", "face", "expressions", "skin", "eyes", "hair", "outfit",
+            if !["name", "op", "preset", "body", "face", "expressions", "skin", "eyes", "hair", "facial_hair", "outfit",
                 "pose", "animated", "lod", "fighter", "material_base", "blink", "generator"].contains(&k.as_str())
                 && !BodySpec::CONTROLS.contains(&k.as_str()) && !FaceSpec::CONTROLS.contains(&k.as_str())
                 && !Expressions::NAMES.contains(&k.as_str()) {
@@ -328,18 +361,20 @@ impl HumanoidSpec {
         for n in expressions.weights() { w.f64(n)?; }
         let SkinSpec { melanin, warmth, redness, freckles, age, pores, lip_tint, roughness, subsurface, color } = skin;
         let EyeSpec { iris, limbal_ring, pupil, clarity } = eyes;
-        let HairSpec { style, color: root, tip_color, streak_color, streak_amount, length, volume, wave, part, bangs } = hair;
+        let HairSpec { facial_hair, brow_color, style, color: root, tip_color, streak_color, streak_amount, length, volume, wave, part, bangs } = hair;
         for n in [melanin, warmth, redness, freckles, age, pores, roughness, subsurface, limbal_ring, pupil, clarity,
             streak_amount, length, volume, wave, part, bangs] { w.f64(*n)?; }
         w.string(style)?;
-        for c in [*lip_tint, *color, Some(*iris), Some(*root), *tip_color, *streak_color] {
+        w.u8(*facial_hair as u8)?;
+        for c in [*lip_tint, *color, Some(*iris), Some(*root), *tip_color, *streak_color, *brow_color] {
             w.u8(c.is_some() as u8)?;
             if let Some(rgb) = c { for n in rgb { w.f64(n)?; } }
         }
         w.count(outfit.len())?;
-        for GarmentSpec { kind, color, accent_color, material, ease, sleeve, hem, pleats } in outfit {
+        for GarmentSpec { kind, color, accent_color, material, ease, open, sleeve, hem, pleats } in outfit {
             w.string(kind)?;
             w.string(material)?;
+            w.u8(*open as u8)?;
             for n in color.iter().chain(accent_color).chain([ease]) { w.f64(*n)?; }
             for v in [*sleeve, *hem, pleats.map(f64::from)] {
                 w.u8(v.is_some() as u8)?;

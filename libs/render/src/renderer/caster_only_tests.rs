@@ -104,3 +104,60 @@ fn the_graphics_tier_reaches_the_shadow_stand_in_switch() {
         assert_eq!(renderer.gpu_baker.impostor_scale(), tier.budget().impostor_scale, "{tier:?}");
     }
 }
+
+#[test]
+fn the_ground_field_counts_a_partitioned_model_once_at_its_full_extent() {
+    use crate::model::tests::{rooms_and_door_glb, Door};
+    use crate::gpu_lightmap::BakeTrigger;
+    let mut cx = Cx::new(Box::new(|_, _| {}));
+    let mut r = Renderer::default();
+    let model = StaticModel::parse_glb(&rooms_and_door_glb(Door::Plain)).unwrap();
+    let mut upload = r.upload_static_preview(&mut cx, PreparedStaticPreview::prepare(model).unwrap());
+    let offset = vec3f(120.0, 0.0, 0.0);
+    let (a, b) = bounds(4.0);
+    upload.min = a;
+    upload.max = b + offset;
+    upload.material.cluster_bounds = Some((a, b));
+    let mut other = upload.material.clone();
+    other.cluster_bounds = Some((a + offset, b + offset));
+    let geometry = std::rc::Rc::new(Geometry::new(&mut cx));
+    let ids = [upload.geometry.geometry_id(), geometry.geometry_id()];
+    upload.extra_draws = vec![(geometry, upload.texture.clone(), upload.detail.clone(), [1.0; 2], other)];
+    r.install_uploaded_static("split", upload);
+    r.set_model_casts_shadow("split", true);
+    let mut copy = ModelInstance::on_body_authored("split".into(), 1.0, Vec3f::default(), &Mat4f::identity());
+    copy.dynamic = false;
+    copy.transform = Mat4f::identity();
+    r.set_models(vec![copy]);
+    assert_eq!(r.csm_static_casters.iter().map(|m| (m.min, m.max)).collect::<Vec<_>>(), [(a, b), (a + offset, b + offset)]);
+    let job = r.lightmap_bake_job(&World::default(), &SunLight::default(), BakeTrigger::FirstBake).unwrap();
+    let rect = job.terrain_world.unwrap();
+    assert!(rect.x <= a.x && rect.x + rect.z >= b.x + offset.x);
+    assert_eq!(job.casters_only.iter().map(|m| m.geometry).collect::<Vec<_>>(), ids);
+}
+
+#[test]
+fn changing_a_plate_updates_only_its_number_in_the_shadow_registry() {
+    use crate::model::tests::{rooms_and_door_glb, Door};
+    use crate::material_surface::MsdfText;
+    let mut cx = Cx::new(Box::new(|_, _| {}));
+    let mut r = Renderer::default();
+    let model = StaticModel::parse_glb(&rooms_and_door_glb(Door::Plain)).unwrap();
+    let upload = r.upload_static_preview(&mut cx, PreparedStaticPreview::prepare(model).unwrap());
+    r.install_uploaded_static("sign", upload);
+    r.set_model_casts_shadow("sign", true);
+    let mut copy = ModelInstance::on_body_authored("sign".into(), 1.0, Vec3f::default(), &Mat4f::identity());
+    copy.dynamic = false;
+    let mut other = copy.clone();
+    other.transform.v[12] = 3.0;
+    r.set_models(vec![copy, other]);
+    let idx = |x| r.csm_static_casters.iter().position(|m| m.transform.v[12] == x).unwrap();
+    let (a, b) = (idx(0.0), idx(3.0));
+    let digits = MsdfText { fill: [1.0; 4], border: [0.0; 4], border_width: 0.0, range: 3.0, plate_cells: Some([1.0; 4]) };
+    for index in [a, b] { r.csm_static_casters[index].msdf = Some((digits, 1.0, 0.0)); }
+    let before = r.bake_models_revision();
+    r.rebuild_models(|copies| copies[1].color_adjust.w = -213.0);
+    assert_eq!(r.bake_models_revision(), before);
+    assert_eq!(r.csm_static_casters[a].msdf.unwrap().2, 0.0);
+    assert_eq!(r.csm_static_casters[b].msdf.unwrap().2, -213.0);
+}

@@ -4,6 +4,13 @@ use super::*;
 use crate::material_surface::{ImageBudget, ImageSize, MapPlan, SurfacePlan};
 pub use crate::material_surface::{TextureCharge, TextureSlot};
 
+mod clusters;
+mod resident_impostor;
+pub use resident_impostor::{ImpostorSource, PreparedImpostor, UploadedImpostor};
+mod terrain;
+#[cfg(test)]
+pub(super) use terrain::fixture as terrain_fixture;
+
 /// Decode generated PNG pixels with limits enforced by the decoder before
 /// allocation. Animated PNGs are decoded as a single frame in this lane.
 pub fn decode_generated_png(bytes: &[u8], dimension: usize, byte_limit: usize) -> Result<ImageBuffer, String> {
@@ -69,7 +76,11 @@ fn halve_image(image: &mut ImageBuffer, levels: usize) {
 }
 
 pub(crate) fn decode_model_image(bytes: &[u8], dimension: usize, level: usize) -> Result<ImageBuffer, String> {
-    let mut image = decode_generated_png(bytes, dimension, usize::MAX)?;
+    let mut image = if crate::material_surface::is_jpeg(bytes) {
+        ImageBuffer::from_jpg(bytes).map_err(|e| format!("JPEG pixels: {e:?}"))?
+    } else {
+        decode_generated_png(bytes, dimension, usize::MAX)?
+    };
     halve_image(&mut image, level);
     Ok(image)
 }
@@ -384,7 +395,7 @@ impl PreparedStaticPreview {
             let surface = plan.surface.zip(pbr.surface.as_deref()).map(|(plan, surface)| plan.prepare(surface.clone(), remaining, level)).transpose()?;
             pbr.orm_png=None;
             let cutout=msdf || texture.cutout();
-            Ok(PreparedStaticLayer { name, vertices,indices,texture,detail,detail_scale:if detail_on{detail_scale}else{[0.0,0.0]},orm,orm_on,surface,pbr,cutout })
+            Ok(PreparedStaticLayer { cluster_bounds: None, name, vertices,indices,texture,detail,detail_scale:if detail_on{detail_scale}else{[0.0,0.0]},orm,orm_on,surface,pbr,cutout })
         };
         let split_layer = |(value, plan): (crate::model::StaticDrawLayer, LayerImages), remaining: &mut usize| {
             layer(value.name, value.vertices, value.indices, value.texture_png, value.detail_png, value.detail_scale, value.pbr, plan, remaining)
@@ -444,9 +455,12 @@ impl PreparedStaticPreview {
         }else{None};
         let positions=std::sync::Arc::new(positions);let occluder_parts=std::sync::Arc::new(occluder_parts);
         let collider_parts=Colliders::from_mesh(positions.clone(),mesh_indices.clone(),model.min,model.max,occluder_parts.clone());
-        Ok(Self{lods:Vec::new(),morph:None,ao,lm_source,bake_stream,sdf,emitters:Default::default(),main,extra,positions,mesh_indices,
+        let mut preview = Self{lods:Vec::new(),morph:None,ao,lm_source,bake_stream,sdf,emitters:Default::default(),main,extra,positions,mesh_indices,
             authored_collisions:Default::default(),collider_parts,occluder_parts,anim_parts,driven_parts,sky,liquids:std::sync::Arc::new(std::mem::take(&mut model.liquids)),
-            min:model.min,max:model.max,prelit:model.prelit})
+            min:model.min,max:model.max,prelit:model.prelit};
+        preview.lods = terrain::levels(&preview, remaining);
+        clusters::split(&mut preview, remaining);
+        Ok(preview)
     }
     /// GPU textures shared through the renderer's content cache, once per key
     /// across every distance level. A key used in several slots keeps its first slot.
@@ -498,6 +512,7 @@ impl PreparedStaticPreview {
 }
 #[derive(Clone)]
 pub(super) struct PreparedStaticLayer {
+    pub(super) cluster_bounds: Option<(Vec3f, Vec3f)>,
     pub(super) name: std::sync::Arc<str>,
     pub(super) vertices:Vec<f32>,pub(super) indices:Vec<u32>,pub(super) texture:std::sync::Arc<crate::material_surface::PreparedTexture>,pub(super) detail:std::sync::Arc<crate::material_surface::PreparedTexture>,pub(super) detail_scale:[f32;2],
     pub(super) orm:std::sync::Arc<crate::material_surface::PreparedTexture>,pub(super) orm_on:bool,pub(super) surface:Option<crate::material_surface::PreparedSurface>,pub(super) pbr:crate::model::PbrMaterial,
@@ -701,6 +716,11 @@ pub(super) struct LoadedModel {
 }
 
 impl LoadedModel {
+    pub(super) fn has_grid_lod(&self) -> bool {
+        !self.lods.is_empty() && self.material.surface.as_ref()
+            .and_then(|s| s.splat.as_ref()).is_some_and(|s| s.grid_lod)
+    }
+
     /// Some layer of some level of detail is transmissive, and the model's
     /// own material shades it (a prelit model carries its light already).
     pub(super) fn has_glass(&self) -> bool {

@@ -12,7 +12,7 @@ use std::f64::consts::{PI, TAU};
 pub const LAYER_KINDS: &[&str] = &[
     "shirt", "tshirt", "tank", "sweater", "hoodie", "jacket", "vest", "plate_carrier", "chest_rig", "armor",
     "pants", "cargo", "shorts", "suit", "gi", "overalls", "belt", "gloves", "wraps", "boots", "shoes", "sneakers",
-    "helmet", "cap", "beanie", "balaclava", "headband", "headset", "goggles", "glasses", "scarf",
+    "helmet", "cap", "beanie", "balaclava", "headband", "headset", "goggles", "glasses", "sunglasses", "scarf",
     "backpack", "holster", "armband", "dump_pouch", "sling", "patch", "barefoot", "shin_wraps", "gauntlets", "knee_pads", "elbow_pads", "shoulder_pads", "bracers", "greaves", "cape_collar",
 ];
 
@@ -21,7 +21,7 @@ pub(crate) fn default_colors(kind: &str, p: [f64; 3], s: [f64; 3], a: [f64; 3]) 
     match kind {
         "pants" | "cargo" | "shorts" | "boots" | "belt" | "gloves" | "holster" | "backpack" | "knee_pads" | "elbow_pads" | "balaclava" | "beanie" => (s, a),
         "shoes" | "sneakers" | "headband" | "scarf" | "bandana" | "goggles" => (a, p),
-        "glasses" => (hex("#1c1c20"), hex("#101418")),
+        "glasses" | "sunglasses" => (hex("#2a211e"), hex("#243037")),
         "wraps" => (hex("#e9e2d2"), a),
         _ => (p, a),
     }
@@ -29,7 +29,7 @@ pub(crate) fn default_colors(kind: &str, p: [f64; 3], s: [f64; 3], a: [f64; 3]) 
 
 pub(crate) fn tex_for(l: &Layer, d: Tex) -> Tex { l.tex.unwrap_or(d) }
 
-pub(crate) struct HeadCover { pub balaclava: Option<[f64; 3]>, pub hair: bool, pub ears: bool, pub mouth_visible: bool }
+pub(crate) struct HeadCover { pub balaclava: Option<[f64; 3]>, pub hair: bool, pub ears: bool, pub face: bool }
 pub(crate) fn head_cover(sp: &CharacterSpec) -> HeadCover {
     let bal = sp.layer("balaclava").map(|l| l.color);
     let full_helmet = sp.layer("helmet").is_some_and(|l| l.style == "racing" || l.style == "full" || l.style == "visor");
@@ -37,8 +37,7 @@ pub(crate) fn head_cover(sp: &CharacterSpec) -> HeadCover {
         balaclava: bal,
         // Short hair stays under a helmet: it shows at the temples and nape.
         hair: bal.is_some() || full_helmet || sp.has("helmet") && !matches!(sp.hair.as_str(), "long" | "ponytail" | "bob"),
-        ears: bal.is_some() || full_helmet,
-        mouth_visible: bal.is_none() && !full_helmet,
+        ears: bal.is_some() || full_helmet, face: full_helmet,
     }
 }
 
@@ -120,81 +119,6 @@ pub(crate) fn wardrobe(g: &mut Gen) -> Wardrobe {
     w
 }
 
-/// Beard coverage for a head direction (0..1).
-pub(crate) fn beard_mask(face: &Face, d: [f64; 3]) -> f64 {
-    let (fx, fy) = (d[0], d[1]);
-    if d[2] > 0.35 { return 0.; }
-    let below_cheek = smooth01(face.eye_y - 0.3, face.eye_y - 0.45, fy);
-    let lips = 1. - gauss2(fx / (face.mouth_w * 1.35), (fy - face.mouth_y) / 0.085);
-    let side = 1. - smooth01(0.82, 0.95, fx.abs() + 0.25 * d[2].max(0.));
-    (below_cheek * lips * side).clamp(0., 1.)
-}
-fn gauss2(a: f64, b: f64) -> f64 { (-(a * a + b * b)).pexp() }
-
-pub(crate) fn facial_hair(g: &mut Gen, face: &Face) {
-    let sp = g.spec;
-    let kind = sp.facial_hair.as_str();
-    if !matches!(kind, "beard" | "full" | "goatee" | "mustache" | "moustache") { return; }
-    let m = g.mats.id(MatDef { color2: sp.hair_color2, ..MatDef::new(sp.hair_color, Tex::Hair) });
-    let u = g.b.u;
-    let (jaw, headw) = (w1(j("jaw")), w1(j("head")));
-    let mouth_world_y = face.point(face.dir(0., face.mouth_y))[1];
-    let mut part = Part::new("beard");
-    let a = face.r[0];
-    if kind != "mustache" && kind != "moustache" {
-        let (nth, nph) = (48usize, 22usize);
-        let mask = |d: [f64; 3]| { let b = beard_mask(face, d); if kind == "goatee" { b * gauss2(d[0] / 0.3, 0.) } else { b } };
-        let mut grid: Vec<Vec<(u32, f64)>> = Vec::new();
-        for i in 0..=nph {
-            let phi = mix(PI * 0.03, PI * 0.58, i as f64 / nph as f64);
-            let mut row = Vec::new();
-            for k in 0..=nth {
-                let theta = mix(-PI * 0.62, PI * 0.62, k as f64 / nth as f64);
-                let d = [phi.psin() * theta.psin(), -phi.pcos(), -phi.psin() * theta.pcos()];
-                let c = mask(d);
-                let p = face.point(d);
-                let out = face.outward(d);
-                let t = a * 0.045 * sp.hair_volume * c.ppowf(0.7) * (1. + 0.6 * smooth01(-0.6, -0.95, d[1])) + 0.0008 * u;
-                let q = add(p, mul(out, t));
-                let w = wmix(&headw, &jaw, smooth01(mouth_world_y, mouth_world_y - 0.03 * u, q[1]));
-                row.push((part.vertex(q, w), c));
-            }
-            grid.push(row);
-        }
-        for i in 0..nph { for k in 0..nth {
-            let cs = [grid[i][k].1, grid[i][k + 1].1, grid[i + 1][k + 1].1, grid[i + 1][k].1];
-            if cs.iter().sum::<f64>() / 4. < 0.3 { continue; }
-            let v = vec![grid[i][k].0, grid[i][k + 1].0, grid[i + 1][k + 1].0, grid[i + 1][k].0];
-            let p: Vec<[f64; 3]> = v.iter().map(|&x| part.positions[x as usize]).collect();
-            let n = cross(sub(p[1], p[0]), sub(p[2], p[0]));
-            let mut v = v;
-            if dot(n, sub(p[0], face.c)) < 0. { v.reverse(); }
-            part.poly(v, vec![[k as f64 * 0.01, i as f64 * 0.01]; 4], m);
-        } }
-    }
-    // Moustache: a tapered lock along the upper lip.
-    let n = 9;
-    let pts: Vec<[f64; 3]> = (0..n).map(|k| {
-        let t = k as f64 / (n - 1) as f64;
-        let fx = face.mouth_w * 1.25 * (2. * t - 1.);
-        let fy = face.mouth_y + 0.075 - 0.05 * (2. * t - 1.).powi(2);
-        let d = face.dir(fx, fy);
-        add(face.point(d), mul(face.outward(d), 0.004 * u))
-    }).collect();
-    let rings: Vec<Ring> = (0..n).map(|k| {
-        let t = k as f64 / (n - 1) as f64;
-        let tan = norm(sub(pts[(k + 1).min(n - 1)], pts[k.saturating_sub(1)]));
-        let r = a * 0.06 * (1. - (2. * t - 1.).powi(4)).max(0.25);
-        let w = if t < 0.2 { wmix(&headw, &w1(j("mouth_l")), 0.5) } else if t > 0.8 { wmix(&headw, &w1(j("mouth_r")), 0.5) } else { headw.clone() };
-        Ring::around(pts[k], tan, norm(sub(pts[k], face.c)), r * 0.55, r, w)
-    }).collect();
-    tube(&mut part, &rings, 8, Cap::Point(pts[0]), Cap::Point(pts[n - 1]), &|_, _| m, 1., 0., None);
-    g.parts.push(part);
-}
-
-// ── shells ──────────────────────────────────────────────────────────────
-
-/// Body torso rings (as in `body::torso`) between two heights, pushed out.
 fn torso_shell_rings(b: &Body, y0: f64, y1: f64, grow: f64, boxy: f64) -> Vec<Ring> {
     let u = b.u;
     let (hw, ww, cw) = (b.hip_w, b.waist_w, b.chest_w);
@@ -305,17 +229,16 @@ fn shell(part: &mut Part, rings: &[Ring], segs: usize, m: u32, hem: u32, hem_dep
 
 fn front_angle(theta: f64) -> f64 { let mut d = (theta - 1.5 * PI).rem_euclid(TAU); if d > PI { d -= TAU; } d }
 
-pub(crate) fn build(g: &mut Gen) {
+pub(crate) fn build<'a>(g: &mut Gen, layers: impl Iterator<Item = &'a Layer>) {
     let sp = g.spec;
     let u = g.b.u;
     let face = Face::new(sp, &g.b);
     let mut part = Part::new("gear");
     let mut hard = Part::new("gear_hard").hard(40.);
-    let outfit = sp.outfit.clone();
     // The shells read the body while materials and sockets are added to `g`.
     let body = g.b.clone_layout();
     let b: &Body = &body;
-    for l in &outfit {
+    for l in layers {
         crate::mesh::pace();
         let mat = |g: &mut Gen, t: Tex| g.mats.id(MatDef { color2: Some(l.color2), ..MatDef::new(l.color, tex_for(l, t)) });
         match l.kind.as_str() {
@@ -607,20 +530,22 @@ pub(crate) fn build(g: &mut Gen) {
                 for side in 0..2 {
                     let x = sfx(side);
                     let [_, el, wr, kn] = b.arm[side];
-                    let [d, n, t] = b.hand_frame[side];
-                    let frame = [t, mul(n, -1.), d];
+                    let [d, n, _] = b.hand_frame[side];
                     let len = length(sub(wr, el));
                     let fc = add(lerp3(el, wr, 0.6), mul(n, 0.004 * u));
                     let fr = [norm(cross(d, n)), n, d];
-                    let _ = frame;
                     // An oversized forearm housing with a cuff ring, a glowing
                     // core on the back of the forearm and a knuckle block.
                     let la = w1(j(&format!("lower_arm_{x}")));
                     rounded_box(&mut hard, fc, [0.085 * u * b.limb, 0.08 * u * b.limb, len * 0.5], fr, 3.4, la.clone(), m, 20);
                     rounded_box(&mut hard, add(fc, mul(d, len * 0.47)), [0.095 * u * b.limb, 0.09 * u * b.limb, 0.02 * u], fr, 4., la.clone(), trim, 16);
                     rounded_box(&mut hard, add(fc, mul(n, -0.075 * u * b.limb)), [0.028 * u, 0.012 * u, len * 0.3], fr, 4., la, glow, 10);
-                    rounded_box(&mut hard, lerp3(wr, kn, 0.9), [0.07 * u, 0.05 * u, 0.06 * u], fr, 3.5, w1(j(&format!("hand_{x}"))), m, 16);
-                    rounded_box(&mut hard, add(lerp3(wr, kn, 1.25), mul(n, -0.02 * u)), [0.066 * u, 0.02 * u, 0.02 * u], fr, 4., w1(j(&format!("hand_{x}"))), trim, 10);
+                    let hand = w1(j(&format!("hand_{x}")));
+                    let plate = add(lerp3(wr, kn, 0.72), mul(n, -0.019 * u));
+                    rounded_box(&mut hard, plate, [b.palm_w * 0.52, 0.014 * u, 0.31 * b.hand_len],
+                        fr, 3.5, hand.clone(), m, 12);
+                    let edge = add(plate, mul(d, 0.22 * b.hand_len));
+                    rounded_box(&mut hard, edge, [b.palm_w * 0.53, 0.015 * u, 0.011 * u], fr, 4., hand, trim, 10);
                 }
             }
             "knee_pads" => {
@@ -668,14 +593,6 @@ pub(crate) fn build(g: &mut Gen) {
                 rounded_box(&mut hard, add(c, [0.004 * u, 0.09 * u, -0.012 * u]), [0.014 * u, 0.03 * u, 0.018 * u], rot_x(-15.), 4., w1(j("upper_leg_r")), dark, 10);
                 g.sockets.push(("hip.r".into(), j("upper_leg_r"), c, [0., 0., 0., 1.]));
             }
-            "backpack" => {
-                let m = mat(g, tex_for(l, Tex::Nylon));
-                let trim = g.mats.id(MatDef::new(l.color2, Tex::Nylon));
-                let c = [0., mix(b.waist_y, b.armpit, 0.55), b.chest_w[2] + 0.075 * u];
-                rounded_box(&mut hard, c, [0.12 * u, 0.15 * u, 0.065 * u], ID3, 3.2, w1(j("chest")), m, 20);
-                rounded_box(&mut hard, add(c, [0., -0.07 * u, 0.06 * u]), [0.09 * u, 0.06 * u, 0.025 * u], ID3, 3.5, w1(j("chest")), trim, 14);
-                g.sockets.push(("back".into(), j("chest"), add(c, [0., 0., 0.07 * u]), [0., 0., 0., 1.]));
-            }
             "scarf" => {
                 let m = mat(g, tex_for(l, Tex::Knit));
                 let y = b.nb + 0.012 * u;
@@ -704,16 +621,6 @@ pub(crate) fn build(g: &mut Gen) {
             _ => {}
         }
     }
-    // Weapon grip on the right hand: palm centre, rotation set by the clips
-    // module so the barrel points forward in the aim pose.
-    let rig = clips::RigInfo::new(&g.b);
-    for side in 0..2 {
-        let (pos, rot) = clips::grip_socket(&rig, side);
-        let x = sfx(side);
-        g.sockets.push((format!("hand.{x}"), j(&format!("hand_{x}")), pos, rot));
-    }
-    let hp = g.b.jp("head");
-    g.sockets.push(("head".into(), j("head"), add(hp, [0., g.b.hh * 0.45, 0.]), [0., 0., 0., 1.]));
     if !part.is_empty() { g.parts.push(part); }
     if !hard.is_empty() { g.parts.push(hard); }
 }
@@ -844,14 +751,14 @@ fn belt_ring(part: &mut Part, b: &Body, y: f64, h: f64, grow: f64, m: u32) {
 
 /// Shell over the head following the face shape, limited by a polar edge
 /// (degrees from the crown at front / side / back).
-fn head_shell(part: &mut Part, face: &Face, edge: [f64; 3], thick: f64, rim: f64, m: u32, rim_m: u32, w: W, skip: Option<&dyn Fn([f64; 3]) -> bool>) {
+fn head_shell(part: &mut Part, face: &Face, edge: [f64; 3], thick: f64, rim: f64, m: u32, rim_m: u32, w: W) {
     let (nth, nph) = (56usize, 16usize);
     let az = |theta: f64| { let f = theta.pcos(); if f >= 0. { mix(edge[1], edge[0], f.ppowf(1.3)) } else { mix(edge[1], edge[2], (-f).ppowf(1.1)) } };
     let dir = |phi: f64, theta: f64| [phi.psin() * theta.psin(), phi.pcos(), -phi.psin() * theta.pcos()];
-    let mut outer = Vec::new(); let mut inner = Vec::new(); let mut dirs = Vec::new();
+    let mut outer = Vec::new(); let mut inner = Vec::new();
     for i in 0..=nph {
         let t = i as f64 / nph as f64;
-        let mut ro = Vec::new(); let mut ri = Vec::new(); let mut rd = Vec::new();
+        let mut ro = Vec::new(); let mut ri = Vec::new();
         for k in 0..nth {
             let theta = TAU * k as f64 / nth as f64;
             let phi = t * az(theta).to_radians();
@@ -861,9 +768,8 @@ fn head_shell(part: &mut Part, face: &Face, edge: [f64; 3], thick: f64, rim: f64
             let tt = thick + rim * smooth01(0.8, 1., t);
             ro.push(part.vertex(add(s, mul(out, tt)), w.clone()));
             ri.push(part.vertex(add(s, mul(out, thick * 0.3)), w.clone()));
-            rd.push(d);
         }
-        outer.push(ro); inner.push(ri); dirs.push(rd);
+        outer.push(ro); inner.push(ri);
     }
     let c = face.c;
     let put = |part: &mut Part, v: Vec<u32>, m: u32, outward: bool| {
@@ -876,14 +782,68 @@ fn head_shell(part: &mut Part, face: &Face, edge: [f64; 3], thick: f64, rim: f64
     };
     for i in 0..nph { for k in 0..nth {
         let k1 = (k + 1) % nth;
-        if skip.is_some_and(|s| s(dirs[i][k])) { continue; }
         let m_ = if i >= nph - 2 { rim_m } else { m };
         if i == 0 { put(part, vec![outer[0][k], outer[1][k1], outer[1][k]], m_, true); continue; }
         put(part, vec![outer[i][k], outer[i][k1], outer[i + 1][k1], outer[i + 1][k]], m_, true);
     } }
     // Rim underside back to the skull.
     let l = nph;
-    for k in 0..nth { let k1 = (k + 1) % nth; if skip.is_some_and(|s| s(dirs[l][k])) { continue; } put(part, vec![outer[l][k], outer[l][k1], inner[l][k1], inner[l][k]], rim_m, true); }
+    for k in 0..nth { let k1 = (k + 1) % nth; put(part, vec![outer[l][k], outer[l][k1], inner[l][k1], inner[l][k]], rim_m, true); }
+}
+
+/// A single shell carries the gasket, face shield and chin guard. Keeping
+/// their edge loops shared also keeps the shield seated on a turning head.
+fn full_helmet(part: &mut Part, face: &Face, shell: u32, trim: u32, glass: u32, light: u32) {
+    // Height and lateral, front and rear radii in half-head units. The
+    // lower lip returns under the chin to meet the neck.
+    let profile = [
+        (1.10, 0.32, 0.26, 0.37), (1.03, 0.61, 0.55, 0.72),
+        (0.90, 0.88, 0.82, 0.96), (0.73, 1.09, 1.03, 1.12),
+        (0.49, 1.23, 1.17, 1.23), (0.39, 1.26, 1.23, 1.25),
+        (0.34, 1.27, 1.25, 1.26), (0.30, 1.27, 1.22, 1.26),
+        (0.16, 1.28, 1.28, 1.27), (0.09, 1.28, 1.31, 1.27),
+        (-0.08, 1.28, 1.34, 1.25), (-0.28, 1.27, 1.35, 1.20),
+        (-0.37, 1.26, 1.34, 1.16), (-0.42, 1.26, 1.37, 1.12),
+        (-0.51, 1.25, 1.39, 1.05), (-0.80, 1.16, 1.37, 0.92),
+        (-0.97, 1.06, 1.31, 0.80), (-1.04, 1.00, 1.26, 0.75),
+        (-1.09, 0.94, 1.17, 0.72), (-1.12, 0.67, 0.55, 0.53),
+    ];
+    let [a, b, c] = face.r;
+    let n = 28;
+    let joint = j("head");
+    let crown = part.vertex(add(face.c, [0., 1.125 * b, 0.]), w1(joint));
+    let mut prev = Vec::new();
+    for (i, (y, width, front, rear)) in profile.into_iter().enumerate() {
+        let row: Vec<_> = (0..n).map(|k| {
+            let (s, f) = (TAU * k as f64 / n as f64).psin_cos();
+            let cheek = smooth01(0., 0.96, f);
+            let slope = smooth01(0., -1., y) * (0.26 * (1. - cheek) - 0.05 * cheek);
+            let depth = if f > 0. { front * (1. + 0.155 * s * s) } else { rear };
+            let mid = [a * width * s, b * (y + slope), -c * depth * f];
+            part.vertex(add(face.c, mid), w1(joint))
+        }).collect();
+        for k in 0..n {
+            let next = (k + 1) % n;
+            if i == 0 {
+                part.poly(vec![crown, row[next], row[k]], vec![[0.; 2]; 3], shell);
+                continue;
+            }
+            let side = k.min(n - k - 1);
+            let mat = match (i, side) {
+                (7 | 13, 0..=5) | (8..=12, 5) => trim,
+                (10, 0..=4) => light,
+                (8..=12, 0..=4) => glass,
+                (16, 1..=3) | (18.., _) => trim,
+                _ => shell,
+            };
+            let u = k as f64 / n as f64;
+            let v = i as f64 / profile.len() as f64;
+            let (du, dv) = (1. / n as f64, 1. / profile.len() as f64);
+            part.poly(vec![prev[k], prev[next], row[next], row[k]],
+                vec![[u, v - dv], [u + du, v - dv], [u + du, v], [u, v]], mat);
+        }
+        prev = row;
+    }
 }
 
 fn headgear(g: &mut Gen, part: &mut Part, hard: &mut Part, face: &Face, l: &Layer) {
@@ -896,28 +856,12 @@ fn headgear(g: &mut Gen, part: &mut Part, hard: &mut Part, face: &Face, l: &Laye
         "helmet" => match l.style.as_str() {
             "racing" | "full" | "visor" => {
                 let m = mat(g, Tex::Plastic);
-                // `visor`: a sealed helmet whose visor glows in color2 (a
-                // readable team light at any distance).
-                let visor = if l.style == "visor" {
+                let trim = g.mats.id(MatDef::new(l.color.map(|c| c * 0.12), Tex::Plastic));
+                let glass = g.mats.id(MatDef::new(l.color2.map(|c| c * 0.065), Tex::Glossy).metal(0.55));
+                let light = if l.style == "visor" {
                     g.mats.id(MatDef::new(l.color2, Tex::Emissive))
-                } else {
-                    g.mats.id(MatDef::new(l.color2.map(|c| c * 0.25), Tex::Glossy).metal(0.5))
-                };
-                let stripe = g.mats.id(MatDef::new(g.spec.accent, Tex::Plastic));
-                let fy = face.eye_y; let re = face.re / face.r[1];
-                let opening = move |d: [f64; 3]| d[2] < -0.45 && (d[1] - fy).abs() < re * 2.4 + 0.06 && d[0].abs() < 0.72;
-                let _ = stripe;
-                head_shell(part, face, [150., 150., 150.], a * 0.2, a * 0.02, m, m, headw.clone(), Some(&opening));
-                // Visor: a glossy curved plate across the opening.
-                let rings: Vec<Ring> = (0..9).map(|i| {
-                    let t = i as f64 / 8.;
-                    let fx = mix(-0.78, 0.78, t);
-                    let d = face.dir(fx, fy);
-                    let p = add(face.point_opt(d, false), mul(norm(sub(face.point_opt(d, false), face.c)), a * 0.2));
-                    Ring::around(p, [1., 0., 0.], [0., 0., -1.], a * 0.03, (re * 2.4 + 0.075) * face.r[1] * 1.05 * (1. - 0.25 * (2. * t - 1.).powi(4)), headw.clone())
-                }).collect();
-                let (s0, e) = (rings[0].c, rings[8].c);
-                tube(hard, &rings, 10, Cap::Point(s0), Cap::Point(e), &|_, _| visor, 1., 0., None);
+                } else { glass };
+                full_helmet(hard, face, m, trim, glass, light);
             }
             "cap" => {}
             _ => {
@@ -926,7 +870,7 @@ fn headgear(g: &mut Gen, part: &mut Part, hard: &mut Part, face: &Face, l: &Laye
                 let dark = g.mats.id(MatDef::new(l.color.map(|c| c * 0.45), Tex::Plastic));
                 let tactical = l.style != "round";
                 let edge = if tactical { [70., 92., 104.] } else { [74., 98., 108.] };
-                head_shell(part, face, edge, (a * 0.17).max(hair + a * 0.03), a * 0.05, m, dark, headw.clone(), None);
+                head_shell(part, face, edge, (a * 0.17).max(hair + a * 0.03), a * 0.05, m, dark, headw.clone());
                 if tactical {
                     for side in 0..2 {
                         let sg = side_sign(side);
@@ -948,7 +892,7 @@ fn headgear(g: &mut Gen, part: &mut Part, hard: &mut Part, face: &Face, l: &Laye
         },
         "cap" => {
             let m = mat(g, Tex::Fabric);
-            head_shell(part, face, [60., 84., 100.], (a * 0.07).max(hair + a * 0.02), a * 0.015, m, m, headw.clone(), None);
+            head_shell(part, face, [60., 84., 100.], (a * 0.07).max(hair + a * 0.02), a * 0.015, m, m, headw.clone());
             // Brim.
             let d = face.dir(0., 0.52);
             let s = face.point_opt(d, false);
@@ -959,7 +903,7 @@ fn headgear(g: &mut Gen, part: &mut Part, hard: &mut Part, face: &Face, l: &Laye
         }
         "beanie" => {
             let m = mat(g, Tex::Knit);
-            head_shell(part, face, [58., 86., 104.], (a * 0.12).max(hair + a * 0.03), a * 0.06, m, m, headw.clone(), None);
+            head_shell(part, face, [58., 86., 104.], (a * 0.12).max(hair + a * 0.03), a * 0.06, m, m, headw.clone());
         }
         "headband" => {
             let m = mat(g, Tex::Fabric);
@@ -1075,4 +1019,32 @@ fn headgear(g: &mut Gen, part: &mut Part, hard: &mut Part, face: &Face, l: &Laye
         }
         _ => {}
     }
+}
+
+#[cfg(test)]
+#[test]
+fn the_only_open_edge_of_a_full_helmet_is_at_the_neck() {
+    let spec = super::test_spec::armoured();
+    let face = Face::new(&spec, &Body::new(&spec));
+    let mut part = Part::new("shell");
+    full_helmet(&mut part, &face, 1, 2, 3, 4);
+    let mut edges = std::collections::BTreeMap::new();
+    for poly in &part.polys {
+        let v = &poly.vertices;
+        for (&a, &b) in v.iter().zip(v.iter().cycle().skip(1)) {
+            let count = edges.entry((a.min(b), a.max(b))).or_insert((0, 0));
+            if a < b { count.0 += 1; } else { count.1 += 1; }
+        }
+    }
+    let mut rim = 0;
+    for ((a, b), count) in edges {
+        if count == (1, 1) { continue; }
+        assert_eq!(count.0 + count.1, 1);
+        for id in [a, b] {
+            let [x, y, z] = sub(part.positions[id as usize], face.c);
+            assert!(y < -0.81 * face.r[1] && x.abs() < 0.7 * face.r[0] && z.abs() < 0.61 * face.r[2]);
+        }
+        rim += 1;
+    }
+    assert!(rim > 0);
 }

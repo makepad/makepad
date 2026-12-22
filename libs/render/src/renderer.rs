@@ -287,6 +287,9 @@ pub struct Renderer {
     // PERF: packed static instance data per shape (opaque / alpha passes),
     // valid while slab_rev == world.render_rev.
     static_chunks: Vec<SlabChunk>,
+    row_recordings: RowRecordings,
+    static_opaque: [SlabStream; 5],
+    static_alpha: [SlabStream; 5],
     /// Per-frame visibility scratch, index-aligned with `static_chunks`;
     /// reused so a steady scene does not reallocate.
     chunk_visible: Vec<bool>,
@@ -295,7 +298,7 @@ pub struct Renderer {
     /// rebake invalidate them exactly like a world edit does. The light
     /// bake itself keys on [`lightmap_world_key`], which a repaint never
     /// moves.
-    slab_key: Option<(u64, u64, u64)>,
+    slab_key: Option<(u64, u64, u64, u64)>,
     slab_instance_count: u64,
     /// GPU mesh for the smooth terrain, rebuilt when the revision changes.
     terrain_tiles: Vec<TerrainTile>,
@@ -336,6 +339,8 @@ pub struct Renderer {
     /// model.rs.
     static_models: Vec<(String, LoadedModel)>,
     model_asset_revision: u64,
+    /// Only populated inside `collect_impostor_candidates`.
+    impostor_installs: Option<Vec<ImpostorSource>>,
     /// The model lanes' draw names for the GPU profiler, made once each.
     draw_names: draw_models::DrawNames,
     preview_originals: std::collections::HashMap<String, (LoadedModel, Option<String>)>,
@@ -412,15 +417,15 @@ pub struct Renderer {
     /// world so an FPS held model can never enter scene identity, lightmap or
     /// shadow-caster ownership. Drawn in a late, depth-overlay layer.
     view_models: Vec<ModelInstance>,
-    /// Eased sun visibility at the first-person camera (set_view_model_sun).
-    view_model_sun: f32,
+    /// The held models' own light (set_view_model_sun, set_view_model_glow).
+    held_light: held_lights::HeldLight,
     /// Deterministic identity of the placed scene relevant to static
     /// lighting. Unlike the old length-only check this includes every
     /// static model, transform, depth order, and list slot. Dynamic
     /// transforms are deliberately excluded: cars move every frame without
     /// changing the baked scene.
     placed_scene_signature: Option<u64>,
-    /// RGB tints of the static copies in the GI snapshot, in placed order.
+    /// Static tints and colour adjustments in placed order, shared by GI and instance streams.
     placed_paint_signature: Option<u64>,
     /// `rebuild_models_with_prefix`: the host's key for the list's leading
     /// copies, how many they are and their scene and paint signatures.
@@ -689,12 +694,11 @@ pub struct Renderer {
     /// flashes, host lights). Rebuilt per frame into the same buffer.
     frame_lights: Vec<crate::lightmap::LmLight>,
     frame_baked_count: usize,
-    /// This frame's dynamic casters and the local lights' static casters
-    /// (`collect_lm_movers`, `collect_local_static_casters`): rebuilt per
-    /// frame into the same buffers, which keep their capacity.
+    /// Dynamic casters reuse these frame buffers.
     frame_movers: Vec<crate::gpu_lightmap::GpuLmMover>,
     frame_static_movers: std::collections::HashSet<u64>,
-    frame_local_statics: Vec<crate::gpu_lightmap::GpuBakeMesh>,
+    /// Lamp geometry and its spatial index live across frame submissions.
+    frame_local_statics: crate::local_shadows::StaticCasters,
     /// Host-supplied transient lights ([`Self::add_frame_lights`]), drained
     /// into `frame_lights` each frame.
     host_lights: Vec<crate::lightmap::LmLight>,
@@ -843,6 +847,7 @@ mod realm;
 mod world_geometry;
 mod model_load;
 mod lights;
+mod held_lights;
 mod settings;
 mod bake_passes;
 mod model_query;
@@ -916,6 +921,9 @@ impl Default for Renderer {
             shape_geometries: Default::default(),
             shadow_shape_geometries: Default::default(),
             static_chunks: Vec::new(),
+            row_recordings: RowRecordings::default(),
+            static_opaque: Default::default(),
+            static_alpha: Default::default(),
             chunk_visible: Vec::new(),
             slab_key: None,
             slab_instance_count: 0,
@@ -934,6 +942,7 @@ impl Default for Renderer {
             skin_morph_bases: Vec::new(),
             static_models: Vec::new(),
             model_asset_revision: 0,
+            impostor_installs: None,
             draw_names: Default::default(),
             preview_originals: std::collections::HashMap::new(),
             preview_new: std::collections::HashSet::new(),
@@ -961,7 +970,7 @@ impl Default for Renderer {
             stream_caster_key: None,
             world_attachments: Vec::new(),
             view_models: Vec::new(),
-            view_model_sun: 1.0,
+            held_light: Default::default(),
             placed_scene_signature: None,
             placed_paint_signature: None,
             placed_prefix: None,
@@ -1094,7 +1103,7 @@ impl Default for Renderer {
             frame_baked_count: 0,
             frame_movers: Vec::new(),
             frame_static_movers: std::collections::HashSet::new(),
-            frame_local_statics: Vec::new(),
+            frame_local_statics: Default::default(),
             host_lights: Vec::new(),
             host_asset_lights:Vec::new(),asset_light_error:None,light_eye:Vec3f::default(),light_daylight:SunLight::default().dir,camera_relative:false,
             model_headlight_owners: Vec::new(),
@@ -1197,7 +1206,6 @@ impl Renderer {
         };
         let size = mirror_size(pixels, budget.planar_mirror_scale, plane.crop);
         let key = MirrorKey::new(&scene.view, &scene.projection, eye, &plane, size, content_key(world, movers ^ self.model_motion_key()));
-        let origin = self.render_origin_for(eye);
         let time = self.scene_time;
         let mirror = &mut self.planar_mirror;
         let targets = mirror.targets.get_or_insert_with(|| MirrorTargets::new(cx, time));
@@ -1208,7 +1216,8 @@ impl Renderer {
             });
         }
         mirror.plan = Some(MirrorPlan { camera, key, size, record });
-        let floor = mirror.floor().map(|sample| sample.relative_to(origin));
+        // The post camera reconstructs absolute world positions for SSR.
+        let floor = mirror.floor().cloned();
         self.ssr.pass.set_mirror(floor);
         true
     }
@@ -1269,6 +1278,61 @@ impl Renderer {
         MirrorRecord::Drawn(stats)
     }
 
+    /// The places the static scene is captured from (scene_captures.rs), for
+    /// materials built with `MaterialInputs::captures`. Empty: none.
+    pub fn set_scene_captures(&mut self, cx: &mut Cx, points: &[crate::scene_captures::CapturePoint]) {
+        self.reflection_probes.captures.set_points(cx, points);
+    }
+
+    /// After the view's scene draw, inside the view's pass: draws the next
+    /// face of a pending capture through [`Self::draw_scene_view`], painted
+    /// before the view, and what it drew. `None` once every capture holds the
+    /// world as it stands, which is every frame after the first moments of a
+    /// level: then this compares one key.
+    pub fn record_scene_captures(
+        &mut self,
+        cx: &mut Cx3d,
+        draws: &mut SceneDraws,
+        world: &World,
+        scene: &SceneState3D,
+        models_draw: Option<&mut DrawSceneSkinned>,
+    ) -> Option<RenderStats> {
+        use crate::scene_captures::SceneCaptures;
+        if !self.hdr_output || self.stage.mode != StageMode::Flat || !cx.cx.gpu_info().float16_blend_targets { return None; }
+        let content = world.render_rev ^ world.content_generation.rotate_left(21) ^ self.bake_models_revision().rotate_left(42);
+        let face = self.reflection_probes.captures.next_face(cx.cx, content, &scene.projection)?;
+        let time = scene.time as f32;
+        let mut targets = self.reflection_probes.captures.take_targets(cx.cx, Some(time))?;
+        let host = cx.current_pass_id();
+        let origin = self.render_origin_for(face.eye);
+        let size = SceneCaptures::size();
+        let linear = cx.cx.passes[host].holds_linear_light();
+        let pass = &targets.pass;
+        pass.set_pass_parent(cx.cx, host);
+        pass.set_color_texture(cx.cx, &targets.colour, DrawPassClearColor::ClearWith(vec4(0.0, 0.0, 0.0, 0.0)));
+        pass.set_depth_texture(cx.cx, &targets.depth, DrawPassClearDepth::ClearWith(1.0));
+        pass.set_linear_light(cx.cx, linear);
+        pass.set_camera(cx.cx, crate::scene::relative_view(&face.view, face.eye, origin), face.projection);
+        pass.set_keep_camera_matrix(cx.cx, true);
+        pass.set_own_time(cx.cx, Some(time));
+        pass.set_size(cx.cx, size);
+        cx.cx.begin_pass(pass, Some(1.0));
+        let mut view_draws = SceneDraws {
+            cube: draws.cube.as_deref_mut(), alpha: draws.alpha.as_deref_mut(), sky: &mut *draws.sky,
+            sky_analytic: draws.sky_analytic.as_deref_mut(), terrain: draws.terrain.as_deref_mut(),
+            shadow: draws.shadow.as_deref_mut(), firework: None, flare: None, shadow_sdf: draws.shadow_sdf.as_deref_mut(),
+            water: draws.water.as_deref_mut(), screen: None, screen_instances: &[], view_model: None,
+        };
+        let state = SceneState3D {
+            time: scene.time, camera_pos: face.eye, view: face.view, projection: face.projection,
+            viewport_rect: Rect { pos: dvec2(0.0, 0.0), size },
+        };
+        let stats = self.draw_scene_view(&mut Cx3d::new(cx.cx), &mut targets.list, &mut view_draws, world, state, models_draw);
+        cx.cx.end_pass(&targets.pass);
+        self.reflection_probes.captures.fold(cx.cx, targets, &face, host, time);
+        Some(stats)
+    }
+
     /// A key of where every model clock stands: a door swinging or a clip
     /// playing changes it, and so does the idle clock while a loaded model
     /// has animated parts or morphs (an idle loop may run on it).
@@ -1303,6 +1367,8 @@ mod post_tests;
 mod env_prepare_tests;
 #[cfg(test)]
 mod cull_tests;
+#[cfg(test)]
+mod growth_tests;
 #[cfg(test)]
 mod part_attachment_tests;
 #[cfg(test)]

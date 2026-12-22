@@ -137,6 +137,32 @@ fn an_unresolved_frame_never_leaves_the_camera_jittered() {
 }
 
 #[test]
+fn wet_floor_reflections_use_the_post_cameras_absolute_coordinates() {
+    let mut cx = Cx::new(Box::new(|_, _| {}));
+    let mut renderer = Renderer::default();
+    renderer.set_hdr_output(true);
+    renderer.set_camera_relative(true);
+    renderer.set_graphics_tier(crate::quality_tier::GraphicsTier::High);
+    renderer.set_ssr(crate::SsrSettings { strength: 1.0, ..Default::default() });
+    renderer.set_weather(&makepad_scene::WeatherState { wetness: 1.0, ..Default::default() });
+    renderer.planar_mirror.assume_float_targets = true;
+    renderer.planar_mirror.ready = true;
+    let eye = vec3f(4096.0, 2.0, 8.0);
+    let camera = SceneState3D {
+        view: Mat4f::look_at(eye, vec3f(eye.x, 0.0, -6.0), vec3f(0.0, 1.0, 0.0)),
+        projection: Mat4f::perspective(60.0, 1.5, 0.1, 200.0),
+        camera_pos: eye,
+        ..Default::default()
+    };
+    assert_ne!(renderer.render_origin_for(eye), Vec3f::default());
+    assert!(renderer.prepare_planar_mirror(&mut cx, &World::default(), &camera, dvec2(96.0, 64.0), 0));
+    let world = renderer.planar_mirror.floor().unwrap();
+    let sample = renderer.ssr.pass.mirror().unwrap();
+    assert_eq!(sample.clip, world.clip);
+    assert_eq!(sample.unclip, world.unclip);
+}
+
+#[test]
 fn stock_reflections_and_fog_share_one_apply() {
     let mut cx = Cx::new(Box::new(|_, _| {}));
     cx.with_vm(|vm| {
@@ -152,7 +178,7 @@ fn stock_reflections_and_fog_share_one_apply() {
     renderer.set_ssr(crate::SsrSettings { strength: 1.0, ..Default::default() });
     renderer.set_volume_fog(makepad_scene::VolumeFog { density: 0.03, ..Default::default() });
 
-    let size = dvec2(64.0, 48.0);
+    let size = dvec2(64.25, 48.25);
     let mut world = World::new();
     world.camera.target = vec3f(9000.0, 2.0, -3100.0);
     let rig = crate::CameraRig { yaw: 0.3, pitch: -0.2, in_test: true, effects: Default::default() };
@@ -192,7 +218,8 @@ fn stock_reflections_and_fog_share_one_apply() {
         counts.last_reason.unwrap_or("both effects did not record"));
     let fogged = renderer.volume_fog.pass.applied().unwrap().texture_id();
     let reflected = renderer.ssr.pass.applied().unwrap().texture_id();
-    assert!(cx.passes.id_iter().any(|id| matches!(cx.passes[id].color_textures.as_slice(),
-        [fog, ssr] if fog.texture.texture_id() == fogged && ssr.texture.texture_id() == reflected)),
-        "the merged pass must write fogged colour and reflection history together");
+    let apply = cx.passes.id_iter().find(|&id| matches!(cx.passes[id].color_textures.as_slice(),
+        [fog, ssr] if fog.texture.texture_id() == fogged && ssr.texture.texture_id() == reflected))
+        .expect("the merged pass must write fogged colour and reflection history together");
+    assert_eq!(cx.get_pass_rect(apply, 1.0).unwrap().size, dvec2(65.0, 49.0), "round to the scene pixel grid");
 }

@@ -280,11 +280,6 @@ impl TriGrid {
     /// Does ANY triangle block the ray within `max_t`? Returns at the first
     /// hit found — for shadow rays, where which triangle blocked is
     /// irrelevant and most rays that hit at all hit early.
-    ///
-    /// `front_only` applies embree-style backface culling (a triangle facing
-    /// away from the ray does not block); triangles indexed `skip_from` or
-    /// higher are ignored entirely (the aobaker port uses it to exclude the
-    /// virtual ground quad — aobaker's scene is the mesh alone).
     fn any_hit(
         &self,
         positions: &[Vec3f],
@@ -292,8 +287,6 @@ impl TriGrid {
         origin: Vec3f,
         dir: Vec3f,
         max_t: f32,
-        front_only: bool,
-        skip_from: usize,
     ) -> bool {
         let inv = [self.inv_cell.x, self.inv_cell.y, self.inv_cell.z];
         let d = [dir.x, dir.y, dir.z];
@@ -325,10 +318,7 @@ impl TriGrid {
             let s = self.starts[ci] as usize;
             let e = self.starts[ci + 1] as usize;
             for &t in &self.items[s..e] {
-                if (t as usize) < skip_from
-                    && ray_hits_tri(positions, indices, t as usize, origin, dir, max_t, front_only)
-                        .is_some()
-                {
+                if ray_hits_tri(positions, indices, t as usize, origin, dir, max_t, false).is_some() {
                     return true;
                 }
             }
@@ -505,7 +495,7 @@ impl MeshRaycaster {
             z: origin.z + dir.z * t0,
         };
         self.grid
-            .any_hit(&self.positions, &self.indices, entry, dir, t1 - t0, false, usize::MAX)
+            .any_hit(&self.positions, &self.indices, entry, dir, t1 - t0)
     }
 
     /// Nearest hit as `(distance_from_origin, triangle)`.
@@ -852,7 +842,7 @@ fn sample_ao(
         1.0 - x * x * (3.0 - 2.0 * x)
     };
     let (mut occ_self, mut occ_all) = (0.0f32, 0.0f32);
-    // AO_BAKE_INFINITE=1: the aobaker/reference integral — any hit at any
+    // AO_BAKE_INFINITE=1: the reference integral — any hit at any
     // distance occludes, full weight; occlusion is pure sky visibility and
     // a strength knob does the art. Default remains the contact falloff.
     let infinite = std::env::var("AO_BAKE_INFINITE").is_ok();
@@ -954,29 +944,6 @@ impl AoSampler {
             rays: rays.clamp(3, AO_RAYS_OFFLINE),
             ground_start,
         }
-    }
-
-    /// The `span * 1e-3` surface offset this sampler computed from the model
-    /// bounds at construction — the aobaker port reuses it as its `tnear`.
-    pub(crate) fn epsilon(&self) -> f32 {
-        self.epsilon
-    }
-
-    /// Any-hit for the aobaker port ([`crate::aobaker_port`]): optionally
-    /// embree-backface-culled, and this sampler's virtual-ground triangles
-    /// are NEVER counted — aobaker's scene is the mesh alone, and the ground
-    /// quad is this machinery's addition.
-    pub(crate) fn any_hit_aobaker(
-        &self,
-        positions: &[Vec3f],
-        indices: &[u32],
-        origin: Vec3f,
-        dir: Vec3f,
-        max_t: f32,
-        front_only: bool,
-    ) -> bool {
-        self.grid
-            .any_hit(positions, indices, origin, dir, max_t, front_only, self.ground_start)
     }
 
     /// Nearest self-geometry hit from `origin` along `dir` within `max_t`

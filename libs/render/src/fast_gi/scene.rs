@@ -104,7 +104,7 @@ impl Renderer {
             let m=&self.static_models[mi].1;
             if m.morph.is_some() || m.fixed_shadow_bounds().is_none(){continue;}
             for (g,t,mat) in std::iter::once((&m.geometry,&m.texture,&m.material)).chain(m.extra_draws.iter().map(|(g,t,_,_,mat)|(g,t,mat))){
-                if mat.traced_required.is_some() || mat.surface.as_ref().is_some_and(|s|s.definition.alpha_mode==2){continue;}
+                if mat.traced_required.is_some() || mat.is_impostor() || mat.surface.as_ref().is_some_and(|s|s.definition.alpha_mode==2){continue;}
                 let (emission,diffuse)=material(mat);
                 let m=gi_mesh(&mut self.gi.meshes,cx,g,7,5,Some(t));
                 push(m.and_then(|m|Instance::new(m,inst.transform,rgb(inst.tint),emission,diffuse)),&mut out);

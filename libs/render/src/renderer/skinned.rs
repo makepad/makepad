@@ -461,7 +461,7 @@ impl Renderer {
             // joint spheres (posed_bounds), conservative for any pose.
             if let (Some(frustum), Some((min, max))) = (frustum, item.bounds) {
                 let fur_margin = vec3f(0.05, 0.05, 0.05);
-                if !frustum.intersects_obb(min-fur_margin, max+fur_margin, &item.transform) {
+                if !frustum.geometric().intersects_obb(min-fur_margin, max+fur_margin, &item.transform) {
                     stats.skinned_culled += 1;
                     continue;
                 }

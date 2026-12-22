@@ -23,7 +23,28 @@ pub(super) fn rig(form: &Form, points: &[V]) -> RigInfo {
         hand_len: form.hand_len, palm_w: form.palm_width,
         leg_len: length(sub(c, b)) + length(sub(b, a)), hips_y: points[0][1],
         ankle_y: c[1], foot_fwd: c[2] - points[16][2], sh: points[6][1] + 0.045 * form.u,
-        hh: form.head.k * 229.,
+        hh: form.head.k * 229., soles: Default::default(),
+    }
+}
+
+/// Fit support to the visible outsole. Cut-away skin vertices underneath
+/// a boot or a heel have no bearing on where the foot meets the ground.
+pub(super) fn fit_soles(rig: &mut RigInfo, parts: &[Part]) {
+    for part in parts {
+        if !part.positions.iter().any(|p| p[1] < rig.ankle_y) { continue; }
+        let mut used = vec![false; part.positions.len()];
+        for &id in part.polys.iter().flat_map(|poly| &poly.vertices) {
+            let i = id as usize;
+            if std::mem::replace(&mut used[i], true) { continue; }
+            let p = part.positions[i];
+            if p[1] >= rig.ankle_y { continue; }
+            let side = usize::from(p[0] > 0.);
+            let j = 15 + side * 4;
+            let weights = &part.weights[i];
+            if weights.iter().any(|w| ![j, j + 1].contains(&(w.joint as usize))) { continue; }
+            let flex = weights.iter().find(|w| w.joint as usize == j + 1).map_or(0., |w| w.weight);
+            rig.soles[side].include(p, rig.rest[j], rig.rest[j + 1], flex);
+        }
     }
 }
 
@@ -40,10 +61,14 @@ pub(super) fn stances(spec: &HumanoidSpec, rig: &RigInfo) -> Vec<AnimationClip> 
                     for side in 0..2 { p.arm(side, 0., 90., 0.); }
                 }
                 Pose::Relaxed => {
-                    p.arm(0, -4., space + 2.4, 17.);
-                    p.arm(1, -2., space + 1.9, 13.);
-                    p.rot("chest", qx(-0.86));
-                    p.look(0., 1.);
+                    p.rot("hips", qy(2.4));
+                    p.rot("spine", quat_mul(qz(-1.2), qx(-2.2)));
+                    p.rot("chest", quat_mul(qy(-5.1), qz(-1.3)));
+                    p.rot("shoulder_l", qz(2.));
+                    p.rot("shoulder_r", qz(-3.7));
+                    p.arm(0, -4., space + 0.7, 23.);
+                    p.arm(1, -8., space + 4.5, 18.);
+                    p.look(4., 1.1);
                 }
                 Pose::Contrapposto => {
                     p.shift([0.048 * u, -0.014 * u, 0.]);
@@ -93,7 +118,11 @@ pub(super) fn stances(spec: &HumanoidSpec, rig: &RigInfo) -> Vec<AnimationClip> 
                     _ => (0., 0., 0., 0.),
                 };
                 p.plant_foot(side, add(base, mul([s * out, lift, -forward], u)), angle, -angle.min(0.), -s * 5.);
-                if stance != Pose::T { p.fingers(side, 0.235, 0.163, 0.29); }
+                if matches!(stance, Pose::Relaxed | Pose::Contrapposto) {
+                    p.fingers(side, 0.397 - s * 0.047, 0.24, 0.32);
+                } else if stance != Pose::T {
+                    p.fingers(side, 0.235, 0.163, 0.29);
+                }
             }
         })
     }).collect()
@@ -112,6 +141,17 @@ pub(super) fn fingertips(clip: &mut AnimationClip, skeleton: &Skeleton) {
         if !matches!(side, "l" | "r") || clip.channels.iter().any(|c| c.joint == id as u32 && c.path == AnimationPath::Rotation) {
             continue;
         }
+        // The outer knuckles fall back from the middle finger. Give
+        // them more reach on a cylindrical grip and soften the tips.
+        let strength = if clip.name == "drive" {
+            match finger {
+                "ring_1" | "mhr_ring_01" => 0.91,
+                "little_1" | "mhr_pinky_01" => 0.58,
+                "little_2" | "mhr_pinky_02" => 0.86,
+                _ if strength < 1. => 0.10,
+                _ => strength,
+            }
+        } else { strength };
         let src = crate::character::j(&format!("{source}_{side}"));
         let Some(ch) = clip.channels.iter().find(|c| c.joint == src && c.path == AnimationPath::Rotation) else { continue; };
         let mut copy = ch.clone();
@@ -224,7 +264,7 @@ fn carrying_angle(skirt: &[V], hand: &[V], margin: f64) -> f64 {
 /// through a walk cycle preserves the authored swing and loop closure.
 pub(super) fn fit_hands(clip: &mut AnimationClip, skeleton: &Skeleton, parts: &[Part], u: f64) -> Result<()> {
     if !matches!(clip.name.as_str(), "stance_relaxed" | "stance_contrapposto" | "stance_stride"
-        | "walk" | "walk_back" | "walk_fwd" | "backdash") { return Ok(()); }
+        | "idle" | "chat" | "lean" | "wave" | "walk" | "walk_back" | "walk_fwd" | "backdash") { return Ok(()); }
     let Some(skirt) = parts.iter().find(|p| p.name == "pleated_skirt" || p.name == "pencil_skirt")
         else { return Ok(()) };
     let body = &parts[0];
@@ -251,14 +291,8 @@ pub(super) fn fit_hands(clip: &mut AnimationClip, skeleton: &Skeleton, parts: &[
         crate::mesh::pace();
         let local = RigState::default().sample_clip(skeleton, clip, key.time)?;
         let (world, rotations) = crate::rig_control::globals(skeleton, &local)?;
-        let posed = |part: &Part, i: usize| {
-            part.weights[i].iter().fold([0.; 3], |p, w| {
-                let j = w.joint as usize;
-                add(p, mul(transform_point(world[j], sub(part.positions[i], bind[j])), w.weight))
-            })
-        };
         folds.clear();
-        folds.extend((0..skirt.positions.len()).map(|i| posed(skirt, i)));
+        folds.extend((0..skirt.positions.len()).map(|i| skirt.posed(i, &bind, &world)));
         for (side, joint) in arms.into_iter().enumerate() {
             let Some(parent) = skeleton.joints[joint].parent else { continue };
             let origin = transform_point(world[joint], [0.; 3]);
@@ -270,7 +304,7 @@ pub(super) fn fit_hands(clip: &mut AnimationClip, skeleton: &Skeleton, parts: &[
             cloth.clear();
             cloth.extend(folds.iter().copied().map(shoulder));
             hand.clear();
-            hand.extend(hands[side].iter().map(|&i| shoulder(posed(body, i))));
+            hand.extend(hands[side].iter().map(|&i| shoulder(body.posed(i, &bind, &world))));
             angles[side] = angles[side].max(carrying_angle(&cloth, &hand, margin));
         }
     }
@@ -283,17 +317,80 @@ pub(super) fn fit_hands(clip: &mut AnimationClip, skeleton: &Skeleton, parts: &[
     Ok(())
 }
 
+/// Fit to the dressed contact surface once at clip construction. The
+/// steering wheel and heels stay fixed when the seat takes the load.
+pub(super) fn support_fit(clip: &AnimationClip, rig: &RigInfo, skeleton: &Skeleton, parts: &[Part]) -> Result<motion::SupportFit> {
+    use makepad_csg_math::dvec3;
+    use makepad_csg_mesh::{bvh::Bvh, TriMesh};
+
+    let local = RigState::default().sample_clip(skeleton, clip, 0.)?;
+    let (world, _) = crate::rig_control::globals(skeleton, &local)?;
+    let bind = skeleton.global_translations()?;
+    let u = rig.u;
+    let mut bottom = f64::INFINITY;
+    let mut support = TriMesh::new();
+    let sit = clip.name == "sit";
+    let folded = clip.name == "lean";
+    for part in parts {
+        // A folded hand rests on the opposite cuff. For a seated pose
+        // include the gluteal fold and the panels covering the thighs.
+        let mut ids = Vec::with_capacity(part.positions.len());
+        for (i, p) in part.positions.iter().enumerate() {
+            let include = if folded { p[0] < bind[7][0] }
+                else { p[1] >= bind[14][1] - 0.06 * u && p[1] <= bind[0][1] + 0.16 * u
+                    && part.weights[i].iter().any(|w| matches!(w.joint, 0 | 13 | 14 | 17 | 18)) };
+            if !include { ids.push(None); continue; }
+            let [x, y, z] = part.posed(i, &bind, &world);
+            if !folded && x.abs() < 0.20 * u && z > -0.17 * u && z < 0.20 * u { bottom = bottom.min(y); }
+            ids.push((folded || sit && z < -0.04 * u).then(|| support.add_vertex(dvec3(x, y, z))));
+        }
+        if !sit && !folded { continue; }
+        for poly in &part.polys {
+            let v = &poly.vertices;
+            let Some(a) = ids[v[0] as usize] else { continue; };
+            for e in v[1..].windows(2) {
+                if let (Some(b), Some(c)) = (ids[e[0] as usize], ids[e[1] as usize]) { support.add_triangle(a, b, c); }
+            }
+        }
+    }
+    let mut fit = motion::SupportFit::default();
+    if bottom.is_finite() { fit.rise = motion::seat_height(rig) - bottom; }
+    if support.triangle_count() == 0 { return Ok(fit); }
+    let surface = Bvh::build(&support);
+    let body = &parts[0];
+    let start = 0.09 * u;
+    let normal = if folded { motion::WRIST_NORMAL } else { [0., 1., 0.] };
+    let ray = dvec3(-normal[0], -normal[1], -normal[2]);
+    let mut gap = [f64::INFINITY; 2];
+    for (i, p) in body.positions.iter().enumerate() {
+        let side = usize::from(p[0] > 0.);
+        if p[0].abs() < bind[8 + side * 4][0].abs() - 0.018 * u { continue; }
+        if folded && side == 0 { continue; }
+        let [x, y, z] = add(body.posed(i, &bind, &world), mul(normal, start));
+        if let Some((dist, _)) = surface.ray(dvec3(x, y, z), ray, 0.26 * u, None) {
+            gap[side] = gap[side].min(dist - start);
+        }
+    }
+    fit.wrist = gap.map(|d| if d.is_finite() { 0.003 * u - d } else { 0. });
+    Ok(fit)
+}
+
 pub(super) fn operations(spec: &HumanoidSpec, rig: &RigInfo, skeleton: &Skeleton,
-    mut poses: Vec<AnimationClip>, parts: &[Part]) -> Result<Vec<Operation>> {
+    mut poses: Vec<AnimationClip>, parts: &[Part], character: Option<&crate::character::CharacterSpec>) -> Result<Vec<Operation>> {
     for pose in &mut poses { fit_hands(pose, skeleton, parts, rig.u)?; }
     let mut out = Vec::new();
     let fighter = if spec.fighter { motion::FIGHT_CLIP_NAMES } else { &[] };
     let actions = ["strafe", "aim", "fire", "hit"];
-    for name in motion::CLIP_NAMES.iter().chain(motion::TRAVERSE_CLIP_NAMES).chain(&actions).chain(fighter) {
+    let names = match character {
+        Some(sp) => sp.clip_names(),
+        None => motion::CLIP_NAMES.iter().chain(motion::TRAVERSE_CLIP_NAMES).chain(&actions).chain(fighter).copied().collect(),
+    };
+    for name in names {
         crate::mesh::pace();
-        let mut clip = motion::clip(name, rig).ok_or(Error::Invalid("unknown humanoid clip"))?;
-        if *name == "idle" {
-            let pose = match spec.pose { Pose::Neutral => Pose::Relaxed, Pose::Rest => Pose::A, p => p };
+        let mut clip = motion::clip(name, rig).ok_or(Error::Invalid(
+            if character.is_some() { "unknown character clip" } else { "unknown humanoid clip" }))?;
+        if name == "idle" && spec.pose != Pose::Neutral {
+            let pose = if spec.pose == Pose::Rest { Pose::A } else { spec.pose };
             let name = format!("stance_{}", pose.name());
             let baseline = poses.iter().find(|p| p.name == name).ok_or(Error::Invalid("missing humanoid stance"))?;
             // Breathe about the authored stance. Counterbalance the chest
@@ -311,12 +408,7 @@ pub(super) fn operations(spec: &HumanoidSpec, rig: &RigInfo, skeleton: &Skeleton
                         2 => quat_mul(qx(0.91 * phase.psin()), qz(0.37 * phase.pcos())),
                         3 => quat_mul(qx(-0.47 * phase.psin()), qy(0.83 * phase.pcos())),
                         4 => quat_mul(qx(-0.32 * (phase * 2.).psin()), qy(1.34 * (phase + 0.45).pcos())),
-                        _ => {
-                            let yaw = motion::curve(time, &[(0., 0.), (0.25, 0.), (0.38, -2.95),
-                                (0.94, -2.3), (1.125, 0.), (1.375, 0.), (1.52, 2.6), (2.12, 2.12),
-                                (2.31, -0.52), (2.94, -0.42), (3.25, 0.), (4., 0.)]);
-                            qy(yaw)
-                        }
+                        _ => motion::eye_turn(time),
                     };
                     Keyframe { time, value: quat_mul(base, turn) }
                 }).collect();
@@ -324,6 +416,19 @@ pub(super) fn operations(spec: &HumanoidSpec, rig: &RigInfo, skeleton: &Skeleton
             }
         } else {
             fingertips(&mut clip, skeleton);
+            if matches!(name, "sit" | "drive" | "lean") {
+                let mut fit = support_fit(&clip, rig, skeleton, parts)?;
+                // With heels constrained, a change in hip height also
+                // rotates the loaded thigh. Measure its vertical response.
+                if fit.rise.abs() > 0.001 * rig.u {
+                    let trial = motion::supported(name, rig, fit);
+                    let residual = support_fit(&trial, rig, skeleton, parts)?.rise;
+                    let response = 1. - residual / fit.rise;
+                    if response > 0.25 { fit.rise /= response; }
+                }
+                clip = motion::supported(name, rig, fit);
+                fingertips(&mut clip, skeleton);
+            }
             fit_hands(&mut clip, skeleton, parts, rig.u)?;
         }
         if spec.hair.style != "bald" { hair_motion(&mut clip); }
@@ -333,7 +438,7 @@ pub(super) fn operations(spec: &HumanoidSpec, rig: &RigInfo, skeleton: &Skeleton
             out.push(Operation::Rig(RigOperation::ClipOptions { name: name.to_string(), options }));
         }
     }
-    out.extend(poses.into_iter().map(|clip| Operation::SetClip { clip }));
+    if character.is_none() { out.extend(poses.into_iter().map(|clip| Operation::SetClip { clip })); }
     Ok(out)
 }
 

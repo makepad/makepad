@@ -275,7 +275,7 @@ impl Renderer {
             let surface=layer.surface.map(|s|crate::material_surface::UploadedSurface{definition:std::sync::Arc::new(s.definition),
                 normal:shared(cx,cache,std::sync::Arc::new(s.normal),first_level),occlusion:shared(cx,cache,std::sync::Arc::new(s.occlusion),first_level),emissive:shared(cx,cache,std::sync::Arc::new(s.emissive),first_level),
                 splat:s.splat.map(|p|p.upload(cx,cache,first_level))});
-            let material=LayerMaterial{name:layer.name,traced_required:None,surface,metallic:if shiny{layer.pbr.metallic}else{0.0},roughness:layer.pbr.roughness,
+            let material=LayerMaterial{cluster_bounds:layer.cluster_bounds,name:layer.name,traced_required:None,surface,metallic:if shiny{layer.pbr.metallic}else{0.0},roughness:layer.pbr.roughness,
                 orm:shared(cx,cache,layer.orm,first_level),orm_on:layer.orm_on,mag_nearest:layer.pbr.mag_nearest,cutout:layer.cutout,optics:MaterialOptics::of(&layer.pbr)};
             (std::rc::Rc::new(geometry),shared(cx,cache,layer.texture,first_level),shared(cx,cache,layer.detail,first_level),layer.detail_scale,material)
         };
@@ -319,12 +319,18 @@ impl Renderer {
         let model = Self::uploaded_static_model(uploaded);
         self.model_lod_chains_dirty = true;
         self.restore_walk = true;
-        let previous_layers = if let Some((_, old)) = self.static_models.iter_mut().find(|(key, _)| key == id) {
-            std::mem::replace(old, model).ordinary_shadow_bounds
+        let (slot, previous_layers) = if let Some((slot, (_, old))) = self.static_models.iter_mut().enumerate().find(|(_, (key, _))| key == id) {
+            (slot, std::mem::replace(old, model).ordinary_shadow_bounds)
         } else {
             self.static_models.push((id.to_string(), model));
-            None
+            (self.static_models.len() - 1, None)
         };
+        if let Some(installs) = &mut self.impostor_installs {
+            let model = &self.static_models[slot].1;
+            if model.stand_in.is_none() && model.morph.is_none() && !model.has_grid_lod() {
+                installs.push(ImpostorSource::new(id, slot, model.geometry.geometry_id()));
+            }
+        }
         self.model_pack.retain(|(key, _)| key != id);
         if let Some(ao)=ao{self.ao_textures.retain(|(key,_)|key!=id);self.ao_textures.push((id.to_string(),ao));self.model_pack.push((id.to_string(),id.to_string()));}
         self.preview_originals.remove(id);
@@ -361,6 +367,9 @@ impl Renderer {
             self.models_rev = self.models_rev.wrapping_add(1);
         }
         if layers_changed || model.is_none() {
+            // A new layer program can keep the geometry handle while
+            // changing whether the copies can use a shared submission.
+            self.placed_blocks.invalidate();
             // The old job can still *draw* its casters during the settle
             // debounce. Rejecting only its eventual delivery is too late.
             self.gpu_baker.clear_atlas();
@@ -370,15 +379,14 @@ impl Renderer {
         self.rebuild_csm_static_casters();
     }
 
-    /// Drop cached textures no loaded model references any more (the cache's
-    /// refcount is the set of live models; O(models) and only on replace or
-    /// unload, never per frame).
+    /// Drop unreferenced textures once per install or unload. Layers and
+    /// distance levels frequently share maps, so index each texture once.
     pub(super) fn prune_texture_cache(&mut self) {
         if self.texture_cache.is_empty() {
             return;
         }
-        let mut live = Vec::new();
-        self.for_each_model_texture(&mut |t| live.push(t.texture_id()));
+        let mut live = std::collections::HashSet::with_capacity(self.texture_cache.len());
+        self.for_each_model_texture(&mut |t| { live.insert(t.texture_id()); });
         self.texture_cache.retain(|_, t| {
             let keep = live.contains(&t.texture_id());
             // The cache held the last handle: the texture goes now.
@@ -942,6 +950,9 @@ impl Renderer {
         self.preview_new.remove(id);
         let Some(at) = self.static_models.iter().position(|(k, _)| k == id) else { return false };
         let previous_layers = self.static_models.remove(at).1.ordinary_shadow_bounds;
+        // The same uploaded geometry can be installed under a new name
+        // before another frame observes the empty slot.
+        self.placed_blocks.invalidate();
         // Compact catalogue indices without rebuilding unrelated static casters.
         let slots = &mut self.placed_models.static_by_model;
         if at < slots.len() { slots.remove(at); }

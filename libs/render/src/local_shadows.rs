@@ -19,13 +19,16 @@
 //!   filter footprint at a face edge reads real depth instead of a clamped
 //!   border (the seam between cube faces).
 use crate::{
-    gpu_lightmap::{GpuBakeMesh, GpuLmMover},
+    gpu_lightmap::{GpuLmMover, ShadowPaint, ShadowRows},
     lightmap::LmLight,
     shaders::*,
 };
 use makepad_draw::*;
 use crate::gpu_lightmap::ShadowMask;
 use std::hash::{Hash, Hasher};
+
+mod casters;
+pub(crate) use casters::{Casters, StaticCasters, StaticKey};
 
 /// Hard cap on faces per frame (metadata rows, draw lists).
 const MAX_FACES: usize = 64;
@@ -134,6 +137,8 @@ struct Face {
     /// Which face of the light (0 for a spot, 0..6 for a point).
     index: usize,
     key: u64,
+    origin: Vec3f,
+    radius: f32,
     rx: Vec4f,
     ry: Vec4f,
     rz: Vec4f,
@@ -174,6 +179,11 @@ fn camera_rows(pos: Vec3f, dir: Vec3f, focal: f32) -> (Vec4f, Vec4f, Vec4f) {
 }
 
 fn in_face(face: &Face, near: f32, far: f32, min: Vec3f, max: Vec3f) -> bool {
+    // The projected far plane is a square. Beyond the lamp sphere even a
+    // caster inside one of its corners cannot reach a lit receiver.
+    let delta = Vec3f::max_componentwise(face.origin - max, min - face.origin);
+    let outside = Vec3f::max_componentwise(delta, Vec3f::default());
+    if outside.dot(outside) > far * far { return false; }
     let center = (min + max) * 0.5;
     let half = (max - min) * 0.5;
     let extent = |r: Vec4f| r.x.abs() * half.x + r.y.abs() * half.y + r.z.abs() * half.z;
@@ -198,6 +208,29 @@ fn in_face(face: &Face, near: f32, far: f32, min: Vec3f, max: Vec3f) -> bool {
     true
 }
 
+/// A subtexel rail can still shadow a whole row of samples. Reject it only
+/// when its entire projected interval misses the single-sample depth grid.
+fn casts_into(face: &Face, record: &ShadowRecord, min: Vec3f, max: Vec3f) -> bool {
+    if !in_face(face, record.near, record.far, min, max) { return false; }
+    let center = (min + max) * 0.5;
+    let half = (max - min) * 0.5;
+    let extent = |r: Vec4f| r.x.abs() * half.x + r.y.abs() * half.y + r.z.abs() * half.z;
+    let z = dot(face.rz, center);
+    let ze = extent(face.rz);
+    if z - ze <= record.near { return true; }
+    let half_tile = (face.rect.2 - 2) as f32 * 0.5;
+    for r in [face.rx, face.ry] {
+        let e = extent(r);
+        if (e + ze) * 2.0 * half_tile < z - ze {
+            let x = dot(r, center);
+            let lo = (x - e) / if x < e { z - ze } else { z + ze };
+            let hi = (x + e) / if x < -e { z + ze } else { z - ze };
+            if !crate::renderer::hits_sample(lo, hi, half_tile * 2.0) { return false; }
+        }
+    }
+    true
+}
+
 /// A mover as the face cache sees it: bounds for culling, an identity
 /// (geometry + exact transform) and whether its shape changes by itself.
 /// Rigid movers cull by their posed AABB; skinned and morphed ones by the
@@ -208,6 +241,7 @@ struct MoverBox {
     min: Vec3f,
     max: Vec3f,
     id: u64,
+    group: u64,
     live: bool,
 }
 
@@ -225,17 +259,18 @@ fn mover_box(m: &GpuLmMover) -> MoverBox {
     let live = m.skin.is_some() || m.morph.is_some();
     let mut h = std::collections::hash_map::DefaultHasher::new();
     m.geometry.hash(&mut h);
+    hash_mask(m.cutout.as_ref(), &mut h);
+    let group = h.finish();
     for v in m.transform.v {
         v.to_bits().hash(&mut h);
     }
-    hash_mask(m.cutout.as_ref(), &mut h);
     let (min, max) = if live {
         let pad = (hi - lo) * 0.5 + vec3f(1.0, 1.0, 1.0);
         (lo - pad, hi + pad)
     } else {
         (lo, hi)
     };
-    MoverBox { min, max, id: h.finish(), live }
+    MoverBox { min, max, id: h.finish(), group, live }
 }
 
 /// Buddy allocator over the atlas: ROOT_COLS x ROOT_ROWS blocks of `max`
@@ -319,6 +354,7 @@ pub(crate) struct LocalShadows {
     dirty: Vec<usize>,
     /// Whether unchanged tiles can be reused on the next render.
     atlas_valid: bool,
+    paint: ShadowPaint,
     /// The last render drew shadowed lamps short of whole.
     drew_unready: bool,
     statics_hash: u64,
@@ -327,6 +363,9 @@ pub(crate) struct LocalShadows {
     acc_full: usize,
     miss_reasons: [usize; 5],
     movers: Vec<MoverBox>,
+    visible_movers: Vec<Vec<usize>>,
+    visible_statics: Vec<usize>,
+    pub(crate) static_rows: ShadowRows,
     pub texture: Option<Texture>,
     metadata: Vec<f32>,
     depth: Option<Texture>,
@@ -362,6 +401,7 @@ impl Default for LocalShadows {
             plan: Vec::new(),
             dirty: Vec::new(),
             atlas_valid: false,
+            paint: ShadowPaint::default(),
             drew_unready: false,
             statics_hash: 0,
             frames: 0,
@@ -369,6 +409,9 @@ impl Default for LocalShadows {
             acc_full: 0,
             miss_reasons: [0; 5],
             movers: Vec::new(),
+            visible_movers: Vec::new(),
+            visible_statics: Vec::new(),
+            static_rows: ShadowRows::default(),
             texture: None,
             metadata: Vec::new(),
             depth: None,
@@ -393,6 +436,11 @@ impl Default for LocalShadows {
 const FACE_FLOATS: usize = 20;
 
 impl LocalShadows {
+    /// A replaced device has the atlas allocation but none of its depths.
+    pub(crate) fn invalidate(&mut self) {
+        self.atlas_valid = false;
+    }
+
     pub(crate) fn set_scene_time(&mut self, cx: &mut Cx, time: Option<f32>) {
         self.scene_time = time;
         if let Some(pass) = &self.pass { pass.set_own_time(cx, time); }
@@ -736,6 +784,8 @@ impl LocalShadows {
                 dirty_reason: None,
                 index: f,
                 key,
+                origin: l.pos,
+                radius: l.radius,
                 rx,
                 ry,
                 rz,
@@ -758,6 +808,9 @@ impl LocalShadows {
     /// Misses redraw their own tiles. An invalid atlas needs a full clear.
     fn plan_cache(&mut self, statics_changed: bool) -> bool {
         self.dirty.clear();
+        if self.visible_movers.len() < self.faces.len() {
+            self.visible_movers.resize_with(self.faces.len(), Vec::new);
+        }
         for f in 0..self.faces.len() {
             let face = self.faces[f];
             let record = self.records[face.light];
@@ -767,11 +820,14 @@ impl LocalShadows {
             // cached; one that moves (or leaves) re-renders it.
             let mut movers_hash = 0u64;
             let mut live = false;
+            let visible = &mut self.visible_movers[f];
+            visible.clear();
             // An off-screen face compares an empty mover set with its last
             // render, so leaving view clears previously drawn movers once.
             if !face.static_only {
-                for m in &self.movers {
-                    if in_face(&face, record.near, record.far, m.min, m.max) {
+                for (i, m) in self.movers.iter().enumerate() {
+                    if casts_into(&face, &record, m.min, m.max) {
+                        visible.push(i);
                         movers_hash = movers_hash.wrapping_add(m.id.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
                         live |= m.live;
                     }
@@ -783,7 +839,7 @@ impl LocalShadows {
             // available, the exact cached rect as in the original cache lookup.
             let mut previous = None;
             for p in self.prev_faces.iter().filter(|p| p.key == face.key && p.index == face.index) {
-                let same_camera = p.rx == face.rx && p.ry == face.ry && p.rz == face.rz;
+                let same_camera = p.rx == face.rx && p.ry == face.ry && p.rz == face.rz && p.radius == face.radius;
                 if previous.is_none() || same_camera {
                     previous = Some((p, same_camera));
                 }
@@ -809,6 +865,24 @@ impl LocalShadows {
         }
         let full = !self.atlas_valid;
         self.atlas_valid = true;
+        full
+    }
+
+    /// Face keys describe what was recorded. If the recording missed its
+    /// paint, even a face whose last mover just left still needs a clear.
+    fn plan_recording(&mut self, cx: &Cx, statics_changed: bool) -> bool {
+        if self.atlas_valid && self.pass_id().is_none_or(|pass| !self.paint.intact(cx, pass)) {
+            self.atlas_valid = false;
+        }
+        let full = self.plan_cache(statics_changed);
+        if !self.dirty.is_empty() {
+            let repaint = ShadowPaint::next_repaint(cx);
+            if full {
+                self.paint = ShadowPaint::new(repaint, cx.frame_submission_serial());
+            } else {
+                self.paint.repaint = repaint;
+            }
+        }
         full
     }
 
@@ -906,13 +980,26 @@ impl LocalShadows {
         self.faces.clear();
     }
 
-    pub fn render(
+    #[cfg(test)]
+    pub(crate) fn render(
         &mut self,
         cx: &mut CxDraw,
         lights: &[LmLight],
         active: &[bool],
         eye: Vec3f,
-        statics: &[GpuBakeMesh],
+        statics: &[crate::gpu_lightmap::GpuBakeMesh],
+        movers: &[GpuLmMover],
+    ) {
+        self.render_casters(cx, lights, active, eye, Casters::Slice(statics), movers);
+    }
+
+    pub(crate) fn render_casters(
+        &mut self,
+        cx: &mut CxDraw,
+        lights: &[LmLight],
+        active: &[bool],
+        eye: Vec3f,
+        statics: Casters<'_>,
         movers: &[GpuLmMover],
     ) {
         let start = Cx::monotonic_now();
@@ -975,31 +1062,19 @@ impl LocalShadows {
             ));
         }
         // Cache inputs: the static set's identity and every mover's bounds.
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        statics.len().hash(&mut hasher);
-        for m in statics {
-            m.geometry.hash(&mut hasher);
-            for v in m.transform.v {
-                v.to_bits().hash(&mut hasher);
-            }
-            hash_mask(m.cutout.as_ref(), &mut hasher);
-            // A mask's texels can arrive after its face was cached.
-            if let Some(mask) = &m.cutout {
-                mask.texture.uploaded_texel_generation(cx.cx).hash(&mut hasher);
-            }
-        }
-        let statics_hash = hasher.finish();
+        let statics_hash = statics.signature(cx.cx);
         let statics_changed = statics_hash != self.statics_hash;
         self.statics_hash = statics_hash;
         self.movers.clear();
         self.movers.extend(movers.iter().map(|m| {
             let mut held = mover_box(m);
+            held.id ^= cx.cx.geometries[m.geometry].data_generation.rotate_left(31);
             if let Some(generation) = m.cutout.as_ref().and_then(|mask| mask.texture.uploaded_texel_generation(cx.cx)) {
                 held.id = held.id.wrapping_add(generation.wrapping_mul(0x9E37_79B9_7F4A_7C15));
             }
             held
         }));
-        let full = self.plan_cache(statics_changed);
+        let full = self.plan_recording(cx.cx, statics_changed);
         self.stats.rendered_faces = self.dirty.len();
         self.frames += 1;
         self.acc_rendered += self.dirty.len();
@@ -1080,6 +1155,7 @@ impl LocalShadows {
         // and rigid casters take the discard-free pipeline. Elsewhere the
         // face clip in the shader does the confining.
         let scissored = cx.cx.gpu_backend().honors_scissor();
+        let resident = scissored && matches!(&statics, Casters::Indexed(_)) && self.static_rows.ready(cx);
         let (scale, offset) = LOCAL_DEPTH_WINDOW;
         for &f in &self.dirty {
             let face = self.faces[f];
@@ -1122,26 +1198,53 @@ impl LocalShadows {
             inside.tile_a = face.tile;
             inside.lamp_range = rigid.lamp_range;
             inside.set_morph(cx.cx, None);
-            for m in statics {
-                if !in_face(&face, record.near, far, m.min, m.max) {
+            statics.select(&face, &record, &mut self.visible_statics);
+            let meshes = statics.meshes();
+            let mut rows = self.visible_statics.as_slice();
+            if resident {
+                self.static_rows.project(cx.cx, true, [face.rx, face.ry, face.rz, face.tile, rigid.lamp_range], scissor);
+            }
+            while let Some(&first) = rows.first() {
+                let mut count = 1;
+                while count < rows.len() && statics.same_group(first, rows[count]) { count += 1; }
+                let (group, rest) = rows.split_at(count);
+                rows = rest;
+                let m = &meshes[first];
+                if resident && group.iter().all(|&i| self.static_rows.contains(i))
+                    && (m.cutout.is_none() || self.static_rows.accepts_mask(first)) {
+                    if let Some(mask) = &m.cutout {
+                        for &i in group { self.static_rows.push_mask(cx, m.geometry, i, mask, false); }
+                    } else {
+                        for &i in group { self.static_rows.push(cx, m.geometry, i); }
+                    }
+                    self.static_rows.flush(cx);
+                    self.stats.caster_draws += 1;
                     continue;
                 }
                 let draw = if let Some(mask) = &m.cutout {
                     mask.bind(cx.cx, &mut masked.depth.draw_vars);
                     &mut masked.depth
                 } else if scissored { &mut inside.depth } else { &mut *rigid };
-                draw.transform = m.transform;
                 draw.draw_vars.geometry_id = Some(m.geometry);
-                if draw.draw_vars.can_instance() {
+                if !draw.draw_vars.can_instance() { continue; }
+                if count == 1 {
+                    draw.transform = m.transform;
                     cx.add_instance(&mut draw.draw_vars);
+                    self.stats.caster_draws += 1;
+                } else if let Some(mut batch) = cx.begin_many_instances(&mut draw.draw_vars) {
+                    for &i in group {
+                        draw.transform = meshes[i].transform;
+                        batch.instances.extend_from_slice(draw.draw_vars.as_slice());
+                    }
+                    cx.end_many_instances(batch);
                     self.stats.caster_draws += 1;
                 }
             }
             if face.static_only { continue; }
-            for (m, b) in movers.iter().zip(&self.movers) {
-                if !in_face(&face, record.near, far, b.min, b.max) {
-                    continue;
-                }
+            let visible = &mut self.visible_movers[f];
+            visible.sort_unstable_by_key(|&i| self.movers[i].group);
+            for &i in visible.iter() {
+                let m = &movers[i];
                 if let Some(skin) = &m.skin {
                     let skinned = match &m.cutout {
                         Some(mask) => {
@@ -1521,6 +1624,104 @@ pub struct DrawLocalShadowSkinnedCutout {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn indexed_casters_match_a_full_scan_and_group_by_geometry_and_coverage() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let geometry = [Geometry::new(&mut cx), Geometry::new(&mut cx)];
+        let texture = Texture::new_with_format(&mut cx, TextureFormat::VecBGRAu8_32 {
+            width: 1, height: 1, data: Some(vec![0xffff_ffff]), updated: TextureUpdated::Full,
+        });
+        let mut index = StaticCasters::default();
+        for i in 0..513 {
+            let center = if i < 12 { vec3f(0.0, 0.0, -4.0) } else {
+                vec3f((i * 13 % 87) as f32 - 40.0, (i * 17 % 31) as f32 - 13.0, (i * 29 % 101) as f32 - 51.0)
+            };
+            let cutout = (i % 3 != 0).then(|| ShadowMask {
+                texture: texture.clone(), cutoff: if i % 3 == 1 { 0.5 } else { 0.75 },
+                factor: 1.0, tex_alpha: 1.0, vertex_alpha: 1.0,
+            });
+            let half = Vec3f::all(0.25 + (i % 5) as f32);
+            index.meshes.push(crate::gpu_lightmap::GpuBakeMesh {
+                geometry: geometry[i % 2].geometry_id(), transform: Mat4f::identity(),
+                min: center - half, max: center + half, cutout,
+                msdf: None, material: None, band: Default::default(),
+            });
+        }
+        index.index(StaticKey { models: 1, world: false, terrain: None, voxels: None });
+        let casters = Casters::Indexed(&index);
+        assert!(casters.same_group(1, 7));
+        assert!(!casters.same_group(1, 5), "different cutoffs");
+        assert!(!casters.same_group(1, 4), "different geometry");
+        assert!(!casters.same_group(1, 3), "solid versus masked");
+        let pending = casters.signature(&cx);
+        let TextureFormat::VecBGRAu8_32 { updated, .. } = texture.get_format(&mut cx) else { unreachable!() };
+        *updated = TextureUpdated::Empty;
+        assert_ne!(pending, casters.signature(&cx), "a late mask upload invalidates cached faces");
+
+        let mut shadows = LocalShadows::default();
+        let lights = [spot(Vec3f::default()), LmLight { cone: None, ..spot(vec3f(9.0, 2.0, -8.0)) }];
+        shadows.prepare(&lights, &[true, true], Vec3f::default());
+        let (mut indexed, mut linear) = (Vec::new(), Vec::new());
+        for face in &shadows.faces {
+            let record = &shadows.records[face.light];
+            casters.select(face, record, &mut indexed);
+            Casters::Slice(&index.meshes).select(face, record, &mut linear);
+            if face.light == 0 {
+                let runs = indexed.windows(2).filter(|pair| !casters.same_group(pair[0], pair[1])).count() + 1;
+                assert_eq!(runs, 6, "two geometries by three coverage modes");
+            }
+            indexed.sort_unstable();
+            assert_eq!(indexed, linear, "every visible layer reaches its lamp face exactly once");
+        }
+    }
+
+    #[test]
+    fn lamp_range_and_subtexel_culling_preserve_a_sample_crossing() {
+        let mut shadows = LocalShadows::default();
+        shadows.prepare(&[spot(Vec3f::default())], &[true], Vec3f::default());
+        let face = &shadows.faces[0];
+        let record = &shadows.records[0];
+        let visible = |center: Vec3f, half: Vec3f| casts_into(face, record, center - half, center + half);
+        assert!(!visible(vec3f(12.0, 0.0, -29.8), Vec3f::all(0.1)), "inside the square, outside the lamp");
+        let texel = 20.0 / (face.rx.x * (record.tile - 2) as f32);
+        let rail = vec3f(texel * 0.1, 1.0, texel * 0.1);
+        assert!(!visible(vec3f(0.0, 0.0, -10.0), rail), "entirely between sample centres");
+        for x in [-0.5, 0.5, 400.5] {
+            assert!(visible(vec3f(x * texel, 0.0, -10.0), rail), "thin but covers texels at {x}");
+        }
+        assert!(visible(Vec3f::default(), Vec3f::all(1.0)), "spans the near plane");
+    }
+
+    #[test]
+    fn a_skipped_retirement_repaints_even_when_the_face_keys_match() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut s = LocalShadows::default();
+        s.pass = Some(DrawPass::new(&mut cx));
+        let pass = s.pass_id().unwrap();
+        let lights = [spot(Vec3f::default()), spot(vec3f(50.0, 0.0, 0.0))];
+        let prepare = |s: &mut LocalShadows| s.prepare(&lights, &[true, true], Vec3f::default());
+        prepare(&mut s);
+        s.movers.push(MoverBox {
+            min: vec3f(-0.5, -0.5, -5.5), max: vec3f(0.5, 0.5, -4.5),
+            id: 1, group: 1, live: false,
+        });
+        assert!(s.plan_cache(false));
+        cx.passes[pass].painted_serial = cx.repaint_id();
+        s.movers.clear();
+        prepare(&mut s);
+        assert!(!s.plan_recording(&cx, false));
+        assert_eq!(s.dirty, [s.records[0].first], "the mover left just one spot");
+        // A second Draw replaces the first before its clear reaches the atlas.
+        prepare(&mut s);
+        assert!(s.plan_recording(&cx, false));
+        assert_eq!(s.dirty.len(), 2);
+        cx.passes[pass].painted_serial = cx.repaint_id() + 1;
+        prepare(&mut s);
+        assert!(!s.plan_recording(&cx, false));
+        assert!(s.dirty.is_empty(), "the replacement landed and can now be reused");
+    }
+
     /// The v2 atlas: a 4:2 target of the configured maximum tile, faces in
     /// power-of-two tiles that stay inside the atlas and never overlap, and
     /// the per-face metadata stride the shader reads (FACE_FLOATS).
@@ -1587,7 +1788,7 @@ mod tests {
             LmLight { cone: None, ..spot(vec3f(60.0, 3.0, 0.0)) },
         ];
         let active = [true, true];
-        let rigid = |(min, max): (Vec3f, Vec3f), id: u64| MoverBox { min, max, id, live: false };
+        let rigid = |(min, max): (Vec3f, Vec3f), id: u64| MoverBox { min, max, id, group: id, live: false };
         let frame = |s: &mut LocalShadows, movers: Vec<MoverBox>, statics_changed: bool| {
             s.prepare(&lights, &active, Vec3f::default());
             s.movers = movers;
@@ -1625,7 +1826,7 @@ mod tests {
         assert_eq!(frame(&mut s, vec![live], false), 1, "a live mover's face never caches");
         assert!(s.settled(), "selecting a skinned face every frame queues no deferred faces");
         // Invalidate the atlas with the live mover still in the spot.
-        s.atlas_valid = false;
+        s.invalidate();
         s.prepare(&lights, &active, Vec3f::default());
         assert!(s.plan_cache(false), "an invalid atlas requires a full clear");
         assert_eq!(s.dirty, [0, 1, 2, 3, 4, 5, 6], "an invalid atlas redraws every face");

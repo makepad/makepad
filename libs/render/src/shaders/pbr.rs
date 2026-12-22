@@ -209,7 +209,7 @@ script_mod! {
             let sd = max(dot(r, normalize(self.light_dir)), 0.0)
             let sd4 = sd * sd * sd * sd
             sky = sky + self.sun_color * (sd4 * sd4 * (0.12 - 0.08 * rough))
-            let below = smoothstep(0.0, 0.0 - band - 0.04, r.y)
+            let below = 1.0 - smoothstep(0.0 - band - 0.04, 0.0, r.y)
             let env = mix(sky, self.sun_ground * 0.7, below)
             let avg = mix(self.sun_ground, self.sun_sky, clamp(r.y * 0.5 + 0.5, 0.0, 1.0))
             return mix(env, avg, rough)
@@ -241,14 +241,18 @@ script_mod! {
             return mix(env, self.sun_ground * 0.28 + self.fog_color * 0.12, tree * 0.85)
         }
 
+        // Traced surfaces have no interpolated mesh position. They take
+        // the integrated lobe even on pixels that hit a single facet.
+        flake_cell: fn(wp: vec3) -> vec4 { return vec4(wp, 0.0) }
+
         // Race paint and toy gloss (tex_mag.y packs rim * 255 * 65536 +
         // clearcoat * 255 * 256 + flake * 255): a mirror-smooth lacquer over
         // the base lobe. Its own Fresnel takes
         // light from the base, and it reflects the sky environment sharply
         // with a treeline silhouette along the horizon (coat_treeline), so
         // the reflection reads as a place and slides over the
-        // body as the car turns. Flakes are hashed facets ~1 mm across that
-        // catch the sun a little off the mirror direction.
+        // body as the object turns. Flakes beneath the coat have their
+        // own broad lobe and locally tilted normals.
         clear_coat: fn(wp: vec3, base: vec3, n: vec3, v: vec3, l: vec3, albedo: vec3, sun: vec3, amb_occ: float, spec_occ: float, sun_vis: float) -> vec3 {
             let packed_all = floor(self.tex_mag.y + 0.5)
             let rim = floor(packed_all / 65536.0)
@@ -263,7 +267,7 @@ script_mod! {
             coat: float, coat_rough: float, flake: float, rim: float) -> vec3 {
             let ndv = max(dot(n, v), 0.0001)
             let r = n * (2.0 * ndv) - v
-            let r_c = clamp(coat_rough, 0.03, 1.0)
+            let r_c = self.brdf_aa_roughness(n, coat_rough)
             let fc = (0.04 + 0.96 * self.pow5(1.0 - ndv)) * coat
             var env = self.sky_env_lit(normalize(r), r_c, sun_vis)
             // The treeline is car paint's; a toy (rim set) reflects a plain
@@ -272,22 +276,30 @@ script_mod! {
             env = env * spec_occ
             let h = normalize(l + v)
             let ndh = max(dot(n, h), 0.0)
-            let r2 = r_c * r_c
-            let a2 = max(r2 * r2, 0.0016)
-            let den = ndh * ndh * (a2 - 1.0) + 1.0
-            let glint = a2 / max(3.14159265 * den * den, 0.0001) * 0.25
+            let ndl = max(dot(n, l), 0.0001)
+            let vdh = clamp(dot(v, h), 0.0, 1.0)
+            let fresnel = coat * (0.04 + 0.96 * self.pow5(1.0 - vdh))
+            let glint = self.brdf_sun_ndf(ndh, r_c) * self.brdf_v_smith_ggx(ndv, ndl, r_c * r_c)
+                * fresnel * mix(1.0, 3.14159265, self.lin_ctl.x)
             let coat_env = env * (fc * amb_occ)
             self.ssr_coat(coat_env, vec3(fc, fc, fc), 1.0 - fc)
-            var out = base * (1.0 - fc) + coat_env + sun * (glint * fc) * self.key_lobe_gain(r_c)
+            var out = base * (1.0 - fc) + coat_env + sun * glint * self.key_lobe_gain(r_c)
             if flake > 0.0 {
-                let cell = floor(wp * 900.0)
-                let fh = fract(sin(dot(cell, vec3(12.9898, 78.233, 37.719))) * 43758.5453)
-                let fh2 = fract(fh * 17.13 + 0.37)
-                let tilt = normalize(n + (vec3(fh, fh2, fract(fh * 7.7)) - vec3(0.5, 0.5, 0.5)) * 0.5)
-                let sparkle = pow(max(dot(tilt, h), 0.0), 220.0) * step(0.55, fh2)
-                let flake_env = env * albedo * (flake * 0.12 * amb_occ)
-                self.ssr_coat(flake_env, albedo * (flake * 0.12), 1.0)
-                out = out + sun * albedo * (sparkle * flake * 6.0) * self.key_lobe_gain(r_c) + flake_env
+                let cell = self.flake_cell(wp)
+                var p = fract(floor(cell.xyz) * vec3(0.1031, 0.11369, 0.13787))
+                p = p + dot(p, p.yzx + vec3(19.19))
+                let hash = fract((p.xxy + p.yxx) * p.zyx)
+                let offset = (hash - vec3(0.5)) * 0.68
+                let tilt = normalize(n + offset - n * dot(offset, n))
+                let facet = pow(max(dot(tilt, h), 0.0), 256.0) * step(0.38, hash.z)
+                // As a flake falls below a pixel, integrate its light into
+                // the base lobe. The mean is independent of camera motion.
+                let envelope = pow(clamp(ndh, 0.0, 1.0), 27.0)
+                let sparkle = mix(envelope * 0.082, facet, cell.w)
+                let share = flake * (1.0 - fc)
+                let flake_env = env * albedo * (share * 0.10 * amb_occ)
+                self.ssr_coat(flake_env, albedo * (share * 0.10), 1.0)
+                out = out + sun * albedo * (sparkle * share * 5.0) * self.key_lobe_gain(0.31) + flake_env
             }
             if rim > 0.0 { out = out + self.toy_rim(n, v, l, amb_occ) * (rim / 255.0) }
             return out
@@ -329,6 +341,7 @@ script_mod! {
         // Only the reflection attachment variant supplies capture operations.
         ssr_surface: fn(n: vec3, rough: float, env: vec3, reflectance: vec3, to_eye: vec3) {}
         ssr_coat: fn(env: vec3, reflectance: vec3, base_share: float) {}
+        ssr_gloss_none: fn() {}
         ssr_finish: fn(lit: vec3, least: vec3, fin: vec4, fog: float, wp: vec3) {}
 
         material_occlusion_at: fn(uv: vec2) -> float { return 1.0 }
@@ -502,9 +515,7 @@ script_mod! {
             // its own albedo (that colour shift IS what reads as metal), and
             // the energy a single scattering loses on rough surfaces restored.
             let f = f0 + (vec3(1.0, 1.0, 1.0) - f0) * self.pow5(1.0 - vdh)
-            let a2 = r_spec * r_spec * r_spec * r_spec
-            let den = ndh * ndh * (a2 - 1.0) + 1.0
-            let dist = a2 / max(3.14159265 * den * den, 0.0001)
+            let dist = self.brdf_sun_ndf(ndh, r_spec)
             let vis = self.brdf_v_smith_ggx(ndv, ndl, r_spec * r_spec)
             let dfg = self.brdf_env_dfg(r_spec, ndv)
             let ms = self.brdf_multiscatter(f0, dfg)
@@ -620,6 +631,15 @@ script_mod! {
 
     mod.draw.DrawScenePbr = mod.std.set_type_default() do #(DrawScenePbr::script_shader(vm)){
         ..mod.draw.ScenePbrSurface
+        // Grain stays on the moving, rotating surface. Use the same
+        // undeformed coordinates already carried by the paint chart.
+        flake_cell: fn(wp: vec3) -> vec4 {
+            let p = self.v_paint.xyz * 316.0
+            let dx = dFdx(p)
+            let dy = dFdy(p)
+            let size2 = max(dot(dx, dx), dot(dy, dy))
+            return vec4(p, 1.0 - smoothstep(0.38, 6.25, size2))
+        }
         // Keep the stock maps in their existing slots after the common lighting textures.
         orm_map: texture_2d(float)
         normal_map: texture_2d(float)
@@ -648,6 +668,15 @@ script_mod! {
             }
             return vec3(0.0, 0.0, 0.0)
         }
+
+        // The layer's normal and ORM texels, and what its paint adds to the
+        // map's (metal, roughness) before the material's hook sees them. A
+        // program that composes a layered surface replaces these.
+        normal_texel: fn() -> vec4 { return self.normal_map.sample_repeat(self.v_uv) }
+        orm_texel: fn() -> vec4 { return self.orm_map.sample_repeat(self.v_uv) }
+        surface_mr: fn(mr: vec2) -> vec2 { return mr }
+        // ... and on the albedo, a linear gain over a texel of this height.
+        surface_gain: fn(height: float) -> vec3 { return vec3(1.0, 1.0, 1.0) }
 
         pixel: fn() {
             self.host_cut()
@@ -717,7 +746,7 @@ script_mod! {
                 let drift = self.tn_noise(self.v_csm.xz * 0.017) * 0.65 + self.tn_noise(self.v_csm.xz * 0.061) * 0.35
                 tex = vec4(tex.xyz * (0.86 + 0.28 * drift), tex.w)
             }
-            let base = self.to_scene(vec3(tex.x, tex.y, tex.z))
+            let base = self.to_scene(vec3(tex.x, tex.y, tex.z)) * self.surface_gain(tex.w)
             var material_tint = self.to_scene(self.v_tint.xyz)
             // The text decoder already used the material factor as ink;
             // multiplying it again would tint the badge fill and border.
@@ -767,17 +796,17 @@ script_mod! {
             // a factors-only material so the sample folds out to 1.
             // Factors only (orm_on 0): the map would fold out, so it is not read.
             var orm = vec4(1.0, 1.0, 1.0, 1.0)
-            if self.orm_on > 0.0 { orm = self.orm_map.sample_repeat(self.v_uv) }
+            if self.orm_on > 0.0 { orm = self.orm_texel() }
             // Roughness floored at 0.045: a2 goes to zero below that and the
             // GGX denominator collapses to a single blown-out pixel that
             // aliases into a crawling white dot as the camera moves.
             // Glass keeps its authored roughness for what shows through.
             var rough_floor = 0.045
             if self.glass_share() > 0.0 { rough_floor = 0.0 }
-            let mr = self.mat_metal_rough(vec2(
+            let mr = self.mat_metal_rough(self.surface_mr(vec2(
                 clamp(self.paint_metal(self.paint_header(), self.metallic * mix(1.0, orm.z, self.orm_on)), 0.0, 1.0),
                 clamp(self.roughness * mix(1.0, orm.y, self.orm_on), rough_floor, 1.0)
-            ))
+            )))
             var n=normalize(self.v_csm_n)
             if self.double_sided>0.5 && dot(n,self.toward_eye(self.v_csm.xyz))<0.0 {n=n*(-1.0)}
             let geo_n=n
@@ -792,7 +821,7 @@ script_mod! {
                     let tangent=normalize(dp1*du2.y-dp2*du1.y)*orientation
                     let bitangent=normalize(dp2*du1.x-dp1*du2.x)*orientation
                     // Tangent-space X and Y; Z is rebuilt (BC5 normal maps store only XY).
-                    let xy=self.normal_map.sample_repeat(self.v_uv).xy*2.0-vec2(1.0,1.0)
+                    let xy=self.normal_texel().xy*2.0-vec2(1.0,1.0)
                     let mapped=vec3(xy.x,xy.y,sqrt(max(1.0-dot(xy,xy),0.0)))
                     n=normalize(tangent*(mapped.x*self.normal_scale)+bitangent*(mapped.y*self.normal_scale)+n*mapped.z)
                 }
@@ -838,7 +867,7 @@ script_mod! {
                     let orientation=sign(determinant)
                     let tangent=normalize(dp1*du2.y-dp2*du1.y)*orientation
                     let bitangent=normalize(dp2*du1.x-dp1*du2.x)*orientation
-                    let xy=self.normal_map.sample_repeat(self.v_uv).xy*2.0-vec2(1.0,1.0)
+                    let xy=self.normal_texel().xy*2.0-vec2(1.0,1.0)
                     let mapped=vec3(xy.x,xy.y,sqrt(max(1.0-dot(xy,xy),0.0)))
                     n=normalize(tangent*(mapped.x*self.normal_scale)+bitangent*(mapped.y*self.normal_scale)+n*mapped.z)
                 }
@@ -883,6 +912,20 @@ script_mod! {
         orm_map: texture_2d(float)
         normal_map: texture_2d(float)
         emissive_map: texture_2d(float)
+        // The strongest local lamps and flashes (renderer/held_lights.rs):
+        // position and reach, then colour.
+        lamp_pos_a: uniform(vec4(0.0, 0.0, 0.0, 1.0))
+        lamp_pos_b: uniform(vec4(0.0, 0.0, 0.0, 1.0))
+        lamp_pos_c: uniform(vec4(0.0, 0.0, 0.0, 1.0))
+        lamp_color_a: uniform(vec4(0.0, 0.0, 0.0, 0.0))
+        lamp_color_b: uniform(vec4(0.0, 0.0, 0.0, 0.0))
+        lamp_color_c: uniform(vec4(0.0, 0.0, 0.0, 0.0))
+        // The emissive parts' gain this frame.
+        glow: uniform(1.0)
+        // Where the bright side of the sunlit surroundings sits for the
+        // viewer, and the weaker one across from it (world).
+        v_key: varying(vec3f)
+        v_rim: varying(vec3f)
         v_uv: varying(vec2f)
         v_world: varying(vec3f)
         v_n: varying(vec3f)
@@ -907,6 +950,8 @@ script_mod! {
             self.v_n = normalize((model_view * vec4(normal_in.x, normal_in.y, normal_in.z, 0.0)).xyz)
             self.v_world = world.xyz
             self.v_eye = (self.draw_pass.camera_inv * vec4(0.0, 0.0, 0.0, 1.0)).xyz
+            self.v_key = (self.draw_pass.camera_inv * vec4(-0.50, 0.81, 0.30, 0.0)).xyz
+            self.v_rim = (self.draw_pass.camera_inv * vec4(0.80, 0.42, -0.43, 0.0)).xyz
             self.v_vc = unpack4u8(self.geom.color)
             self.v_uv = unpack2f16(self.geom.uv)
             // Portable late overlay: 0..w clip depth is valid on Metal/D3D/
@@ -941,10 +986,30 @@ script_mod! {
             let sd = max(dot(r, normalize(self.light_dir)), 0.0)
             let sd4 = sd * sd * sd * sd
             sky = sky + self.sun_color * (sd4 * sd4 * (0.12 - 0.08 * rough))
-            let below = smoothstep(0.0, 0.0 - band - 0.04, r.y)
+            let below = 1.0 - smoothstep(0.0 - band - 0.04, 0.0, r.y)
             let env = mix(sky, self.sun_ground * 0.7, below)
             let avg = mix(self.sun_ground, self.sun_sky, clamp(r.y * 0.5 + 0.5, 0.0, 1.0))
             return mix(env, avg, rough)
+        }
+
+        // One lamp by the clustered lights' response (clustered.rs), so a
+        // held model and the wall beside it answer a flash alike. `pa` is
+        // (ndv, the geometry term's k, its view half, a^2).
+        lamp: fn(pos: vec4, color: vec3, n: vec3, v: vec3, f0: vec3, dalb: vec3, pa: vec4) -> vec3 {
+            let delta = pos.xyz - self.v_world
+            let distance = length(delta)
+            let l = delta / max(distance, 0.0001)
+            let ndl = dot(n, l)
+            if ndl <= 0.0 || distance >= pos.w { return vec3(0.0, 0.0, 0.0) }
+            let near = 1.0 - distance / pos.w
+            let h = normalize(l + v)
+            let ndh = max(dot(n, h), 0.0)
+            let f = f0 + (vec3(1.0, 1.0, 1.0) - f0) * self.pow5(1.0 - max(dot(v, h), 0.0))
+            let den = ndh * ndh * (pa.w - 1.0) + 1.0
+            let dist = pa.w / max(3.14159265 * den * den, 0.000001)
+            let geo = pa.z * (ndl / max(ndl * (1.0 - pa.y) + pa.y, 0.0001))
+            let spec = f * (dist * geo / max(4.0 * pa.x * ndl, 0.0001))
+            return color * (near * near * ndl) * ((vec3(1.0, 1.0, 1.0) - f) * dalb + spec) * mix(1.0, 3.14159265, step(0.5, self.lin))
         }
 
         pixel: fn() {
@@ -987,18 +1052,31 @@ script_mod! {
             let den = ndh * ndh * (a2 - 1.0) + 1.0
             let dist = a2 / max(3.14159265 * den * den, 0.0001)
             let k = (rough + 1.0) * (rough + 1.0) * 0.125
-            let geo = (ndv / max(ndv * (1.0 - k) + k, 0.0001)) * (max(ndl, 0.0001) / max(ndl * (1.0 - k) + k, 0.0001))
+            let geo_v = ndv / max(ndv * (1.0 - k) + k, 0.0001)
+            let geo = geo_v * (max(ndl, 0.0001) / max(ndl * (1.0 - k) + k, 0.0001))
             let direct = self.sun_color * (ndl * self.sun_vis)
             let sun_spec = direct * (dist * geo / max(4.0 * ndv * max(ndl, 0.0001), 0.0001)) * mix(1.0, 3.14159265, step(0.5, self.lin))
             let ambient = mix(self.sun_ground, self.sun_sky, clamp(n.y * 0.5 + 0.5, 0.0, 1.0))
-            let refl = n * (2.0 * ndv) - v
-            let env = self.sky_env(normalize(refl), rough)
+            let refl = normalize(n * (2.0 * ndv) - v)
+            // Light the sunlit surroundings throw back: most of what a held
+            // model gets once its holder steps into shade. Metal shows it as
+            // two broad soft windows, matt parts as a wash from above.
+            let bounce = self.sun_color * (0.16 - 0.10 * self.sun_vis)
+            let edge = 0.74 - 0.5 * rough
+            let windows = 5.2 * smoothstep(edge, 1.0, dot(refl, self.v_key)) + 3.6 * smoothstep(edge, 1.0, dot(refl, self.v_rim))
+            let env = self.sky_env(refl, rough) + bounce * (0.2 + windows)
+            let wash = bounce * (0.55 + 0.45 * dot(n, self.v_key))
             let smooth3 = 1.0 - rough
             let fr = max(vec3(smooth3, smooth3, smooth3), f0)
             let f_env = f0 + (fr - f0) * self.pow5(1.0 - ndv)
-            let emission = self.lin3(self.emissive_map.sample_repeat(self.v_uv).xyz) * self.emissive
-            let lit = albedo * ((1.0 - metal) * (ambient * ao + direct * mix(1.0, ao, 0.35)))
-                + sun_spec * f + env * f_env * ao + emission
+            let emission = self.lin3(self.emissive_map.sample_repeat(self.v_uv).xyz) * self.emissive * self.glow
+            let pa = vec4(ndv, k, geo_v, a2)
+            let dalb = albedo * ((1.0 - metal) * mix(1.0, ao, 0.35) * 0.318309886)
+            let lamps = self.lamp(self.lamp_pos_a, self.lamp_color_a.xyz, n, v, f0, dalb, pa)
+                + self.lamp(self.lamp_pos_b, self.lamp_color_b.xyz, n, v, f0, dalb, pa)
+                + self.lamp(self.lamp_pos_c, self.lamp_color_c.xyz, n, v, f0, dalb, pa)
+            let lit = albedo * ((1.0 - metal) * ((ambient + wash) * ao + direct * mix(1.0, ao, 0.35)))
+                + sun_spec * f + env * f_env * ao + lamps + emission
             return vec4(lit, 1.0)
         }
 

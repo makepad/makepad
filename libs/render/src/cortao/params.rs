@@ -35,6 +35,8 @@
 
 //! Camera decomposition, pass uniforms, and packed-depth atlas coordinates.
 
+use makepad_draw::Mat4f;
+
 /// Resolution of the internal AO chain; the output always has the input's size.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CortaoResolution {
@@ -212,6 +214,12 @@ impl CortaoCamera {
             pw,
             skew,
         })
+    }
+
+    /// Its view space -> the world of what is drawn through `scene`, the transform (stage,
+    /// render origin) that carries that world into the camera's.
+    pub fn scene_from_view(&self, scene: &Mat4f) -> Mat4f {
+        Mat4f::mul(&scene.invert(), &Mat4f { v: self.view_from_world }.invert())
     }
 }
 
@@ -784,6 +792,7 @@ fn reference_main_params(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use makepad_draw::{vec3f, vec4};
 
     fn from_rows(rows: [[f64; 4]; 4]) -> [f64; 16] {
         std::array::from_fn(|i| rows[i % 4][i / 4])
@@ -1372,6 +1381,29 @@ mod tests {
             let mut invalid = identity().map(|x| x as f32);
             invalid[0] = value;
             assert!(CortaoCamera::from_clip(&invalid).is_none());
+        }
+    }
+
+    /// What `FastGi::set_scene_view` hands the upsample: a point of the depth's view lands
+    /// where the next camera draws it, though the render origin moved with the camera.
+    #[test]
+    fn a_still_surface_is_followed_into_the_next_frames_picture() {
+        let (sin, cos) = 0.4f32.sin_cos();
+        let stage = |x: f32, z: f32| Mat4f { v: [cos, 0.0, -sin, 0.0, 0.0, 1.0, 0.0, 0.0, sin, 0.0, cos, 0.0, x, 0.25, z, 1.0] };
+        let look = |x: f32| Mat4f::look_at(vec3f(x, 4.0, 9.0), vec3f(0.5, 1.0, -2.0), vec3f(0.0, 1.0, 0.0));
+        let ortho = Mat4f { v: [0.1, 0.0, 0.0, 0.0, 0.0, 0.16, 0.0, 0.0, 0.0, 0.0, -0.01, 0.0, 0.2, -0.1, 0.0, 1.0] };
+        for projection in [Mat4f::perspective(50.0, 1.6, 0.1, 200.0), ortho] {
+            let (then, now) = (stage(-1.5, 2.0), stage(-9.5, 6.0));
+            let camera = CortaoCamera::from_clip(&Mat4f::mul(&projection, &look(3.0)).v).unwrap();
+            let clip_now = Mat4f::mul(&projection, &Mat4f::mul(&look(4.0), &now));
+            let clip_from_view = Mat4f::mul(&clip_now, &camera.scene_from_view(&then));
+            for p in [vec4(0.0, 0.0, 0.0, 1.0), vec4(1.5, 2.0, -3.0, 1.0), vec4(-2.0, 0.15, 1.0, 1.0)] {
+                let seen = Mat4f { v: camera.view_from_world }.transform_vec4(then.transform_vec4(p));
+                let (moved, drawn) = (clip_from_view.transform_vec4(seen), clip_now.transform_vec4(p));
+                for (a, b) in [(moved.x / moved.w, drawn.x / drawn.w), (moved.y / moved.w, drawn.y / drawn.w)] {
+                    assert!((a - b).abs() < 1e-4, "{moved:?} {drawn:?}");
+                }
+            }
         }
     }
 

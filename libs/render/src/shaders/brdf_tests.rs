@@ -48,6 +48,32 @@ fn the_scene_brdf_is_the_one_these_tests_check() {
     }
 }
 
+/// Integrate D(h) (n.h) over the hemisphere. Subdivide by slope
+/// rather than angle so even a polished lobe samples its narrow peak.
+#[test]
+fn the_solar_disc_broadens_the_peak_without_removing_light() {
+    let source = crate::shaders::SHADER_SOURCE;
+    assert!(source.contains("let a2 = a * a + 0.00000541"));
+    assert!(source.contains("return (a2 / den) / (3.14159265 * den)"));
+    assert!(source.contains("let p = self.v_paint.xyz * 316.0"));
+    assert!(source.contains("let sheet = self.sheet_response()"));
+    for r in [0.0_f64, 0.045, 0.08, 0.18, 0.3, 0.65, 1.0] {
+        let a2 = r.powi(4) + 0.00000541;
+        let mut energy = 0.0;
+        let mut edge = 0.0;
+        // x = sin^2(theta). Its differential absorbs the cosine and
+        // the spherical area element, leaving pi times the distribution.
+        for i in 1..=1024 {
+            let x = (f64::from(i) / 1024.0).powi(5);
+            let mid = (x + edge) * 0.5;
+            let den = mid + (1.0 - mid) * a2;
+            energy += (x - edge) * (a2 / den) / den;
+            edge = x;
+        }
+        assert!((energy - 1.0).abs() < 0.0005, "roughness {r} integrated to {energy}");
+    }
+}
+
 /// A white furnace: a uniform environment around a white body comes back
 /// whole at every roughness and angle. A mirror metal reflects all of it,
 /// and a dielectric's specular plus its Fresnel-conserved diffuse sum to it.

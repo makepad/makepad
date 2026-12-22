@@ -463,8 +463,8 @@ pub(super) fn world_boxes(m: &Mat4f, boxes: &[(Vec3f, Vec3f)]) -> (Vec<(Vec3f, V
 /// What the packed static slabs are valid for: the static geometry, its
 /// paint, and the light baked into its colours. A repaint (`paint_rev`)
 /// repacks the slabs and nothing else.
-pub(super) fn static_slab_key(world: &World, bake_generation: u64) -> (u64, u64, u64) {
-    (world.render_rev, world.paint_rev, bake_generation)
+pub(super) fn static_slab_key(world: &World, bake_generation: u64) -> (u64, u64, u64, u64) {
+    (world.content_generation, world.render_rev, world.paint_rev, bake_generation)
 }
 
 /// What a GPU lightmap job is valid for: the static geometry — never its
@@ -490,7 +490,7 @@ pub(super) fn placed_scene_signature(instances: &[ModelInstance]) -> u64 {
     extend_placed_signatures((0, 0), 0, instances).0
 }
 
-/// The baked scene signature and the static tint RGB signature used by GI.
+/// Baked geometry and the paint carried by static instances, including the GI tint.
 pub(super) fn extend_placed_signatures((mut hash, mut paint_hash): (u64, u64), start: usize, instances: &[ModelInstance]) -> (u64, u64) {
     const PRIME: u64 = 0x0000_0100_0000_01b3;
     // Word at a time: this runs over every placed instance on every drawn
@@ -524,7 +524,10 @@ pub(super) fn extend_placed_signatures((mut hash, mut paint_hash): (u64, u64), s
         word(&mut hash, instance.depth_order.to_bits() as u64);
         let tint = instance.tint;
         word(&mut paint_hash, u64::from(tint.x.to_bits()) | (u64::from(tint.y.to_bits()) << 32));
-        word(&mut paint_hash, u64::from(tint.z.to_bits()));
+        word(&mut paint_hash, u64::from(tint.z.to_bits()) | (u64::from(tint.w.to_bits()) << 32));
+        let a = instance.color_adjust;
+        word(&mut paint_hash, u64::from(a.x.to_bits()) | (u64::from(a.y.to_bits()) << 32));
+        word(&mut paint_hash, u64::from(a.z.to_bits()) | (u64::from(a.w.to_bits()) << 32));
     }
     (hash, paint_hash)
 }

@@ -901,11 +901,8 @@ pub fn fit_play_area_frame(
 /// `z_clip = z01 * scale + offset` (the top sixteenth of the depth range).
 pub const CSM_DEPTH_WINDOW: (f32, f32) = (1.0 / 16.0, 15.0 / 16.0);
 
-/// Can a caster with this world AABB put depth into cascade `c`'s tile?
-/// Its light-space box must overlap the tile's square and reach the z
-/// window: a caster farther from the sun than the slice cannot shadow it,
-/// and one outside the square projects outside the tile (ortho along z).
-pub fn cascade_overlaps(c: &CsmCascade, min: Vec3f, max: Vec3f) -> bool {
+/// The light-space bounds of a world AABB, in tile NDC and cascade depth.
+pub(crate) fn cascade_bounds(c: &CsmCascade, min: Vec3f, max: Vec3f) -> (Vec3f, Vec3f) {
     let center = (min + max) * 0.5;
     let half = (max - min) * 0.5;
     let span = |r: Vec4f| {
@@ -916,21 +913,33 @@ pub fn cascade_overlaps(c: &CsmCascade, min: Vec3f, max: Vec3f) -> bool {
     let (x0, x1) = span(c.rx);
     let (y0, y1) = span(c.ry);
     let (z0, z1) = span(c.rz);
-    x0 <= 1.0 && x1 >= -1.0 && y0 <= 1.0 && y1 >= -1.0 && z0 <= 1.0 && z1 >= 0.0
+    (v3(x0, y0, z0), v3(x1, y1, z1))
+}
+
+/// Can a caster with this world AABB put depth into cascade `c`'s tile?
+/// Its light-space box must overlap the tile's square and reach the z
+/// window: a caster farther from the sun than the slice cannot shadow it,
+/// and one outside the square projects outside the tile (ortho along z).
+pub fn cascade_overlaps(c: &CsmCascade, min: Vec3f, max: Vec3f) -> bool {
+    let (a, b) = cascade_bounds(c, min, max);
+    a.x <= 1.0 && b.x >= -1.0 && a.y <= 1.0 && b.y >= -1.0 && a.z <= 1.0 && b.z >= 0.0
+}
+
+/// A thin caster still matters whenever it covers even one depth texel.
+/// Test the actual tile dimensions, including rectangular play areas.
+pub(crate) fn cascade_samples(c: &CsmCascade, min: Vec3f, max: Vec3f, tile: [u32; 4]) -> bool {
+    let (a, b) = cascade_bounds(c, min, max);
+    a.x <= 1.0 && b.x >= -1.0 && a.y <= 1.0 && b.y >= -1.0 && a.z <= 1.0 && b.z >= 0.0
+        && crate::renderer::hits_sample(a.x, b.x, tile[2] as f32)
+        && crate::renderer::hits_sample(a.y, b.y, tile[3] as f32)
 }
 
 /// Does a caster with this world AABB project wholly inside cascade `c`'s
 /// tile (light-space XY within the square)? Then none of its fragments can
 /// land in a neighbour tile, and it needs no per-fragment tile clip.
 pub fn cascade_contains_xy(c: &CsmCascade, min: Vec3f, max: Vec3f) -> bool {
-    let center = (min + max) * 0.5;
-    let half = (max - min) * 0.5;
-    let inside = |r: Vec4f| {
-        let at = r.x * center.x + r.y * center.y + r.z * center.z + r.w;
-        let ext = r.x.abs() * half.x + r.y.abs() * half.y + r.z.abs() * half.z;
-        at - ext >= -1.0 && at + ext <= 1.0
-    };
-    inside(c.rx) && inside(c.ry)
+    let (a, b) = cascade_bounds(c, min, max);
+    a.x >= -1.0 && b.x <= 1.0 && a.y >= -1.0 && b.y <= 1.0
 }
 
 /// Does cascade `c` alone serve every receiver a caster in `min..max` can
@@ -947,21 +956,12 @@ pub fn cascade_contains_xy(c: &CsmCascade, min: Vec3f, max: Vec3f) -> bool {
 /// finer tile's depth window into a coarser one that no longer drew it, and
 /// the tail ended in a straight cut across the ground.)
 pub fn cascade_holds_shadow(c: &CsmCascade, min: Vec3f, max: Vec3f, drop: f32) -> bool {
-    let center = (min + max) * 0.5;
-    let half = (max - min) * 0.5;
-    let span = |r: Vec4f| {
-        let at = r.x * center.x + r.y * center.y + r.z * center.z + r.w;
-        let ext = r.x.abs() * half.x + r.y.abs() * half.y + r.z.abs() * half.z;
-        (at - ext, at + ext)
-    };
     const CORE: f32 = 0.9;
-    let (x0, x1) = span(c.rx);
-    let (y0, y1) = span(c.ry);
-    let (z0, z1) = span(c.rz);
+    let (a, b) = cascade_bounds(c, min, max);
     let dir = v3(c.rz.x, c.rz.y, c.rz.z);
     let sin_elev = (dir.y.abs() / dir.length().max(1e-6)).max(1e-3);
     let reach = (max.y - min.y + drop) / sin_elev;
-    x0 >= -CORE && x1 <= CORE && y0 >= -CORE && y1 <= CORE && z0 >= 0.0 && z1 + reach * c.z_per_world <= 1.0
+    a.x >= -CORE && b.x <= CORE && a.y >= -CORE && b.y <= CORE && a.z >= 0.0 && b.z + reach * c.z_per_world <= 1.0
 }
 
 /// Project a world point through a cascade: (ndc_x, ndc_y, z01).

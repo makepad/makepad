@@ -2037,7 +2037,21 @@ fn gltf_splat(json:&Val,bin:&[u8],splat:&Val)->Option<crate::material_surface::S
         wear:std::array::from_fn(|i|b.get("wear").and_then(|w|w.idx(i)).and_then(Val::f64).map_or(0.0,|v|(v as f32).clamp(0.0,1.0))),
     });
     let weights=band.as_ref().map_or(splat.get("weights"),|_|splat.get("band").and_then(|b|b.get("map")));
-    Some(crate::material_surface::SplatSurface{layers,weights_png:texture(weights).unwrap_or_default(),origin:[m(0,0.0),m(1,0.0)],cell:m(2,1.0),width:m(3,1.0),rows:m(4,1.0),band})
+    // A heightfield may opt in to distance levels. Invalid hints keep the authored mesh.
+    let lod = splat.get("lod").and_then(|levels| {
+        let [a, b, c] = levels.arr() else { return None };
+        let distances = [a.f64()? as f32, b.f64()? as f32, c.f64()? as f32];
+        let pins = match splat.get("pins") {
+            None => Vec::new(),
+            Some(Val::Arr(values)) => values.iter().map(|v| {
+                let index = v.f64()?;
+                (index as u32 as f64 == index).then_some(index as u32)
+            }).collect::<Option<Vec<_>>>()?,
+            _ => return None,
+        };
+        Some(crate::material_surface::TerrainLod { distances, pins })
+    });
+    Some(crate::material_surface::SplatSurface{layers,weights_png:texture(weights).unwrap_or_default(),origin:[m(0,0.0),m(1,0.0)],cell:m(2,1.0),width:m(3,1.0),rows:m(4,1.0),band,lod})
 }
 
 impl PrimSpan {

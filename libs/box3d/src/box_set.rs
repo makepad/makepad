@@ -68,6 +68,23 @@ const ALL_FACES_PARTIAL: u16 = 0xAAA;
 // The area shortcut compares this many clipped neighbour rectangles pairwise.
 const MAX_BURIAL_RECTS: usize = 8;
 
+// Keep short lists of opposing boxes found while classifying partial faces.
+// Each end indexes the shared slot array. An empty range on a partial face
+// means the point test must query the tree.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct FaceTests {
+    mask: u16,
+    ends: [u8; 6],
+    slots: [i32; MAX_BURIAL_RECTS],
+}
+
+impl FaceTests {
+    fn neighbors(&self, face: usize) -> &[i32] {
+        let start = if face == 0 { 0 } else { self.ends[face - 1] };
+        &self.slots[start as usize..self.ends[face] as usize]
+    }
+}
+
 #[derive(Clone, Debug)]
 struct Slot {
     value: Option<SetBox>,
@@ -150,9 +167,9 @@ pub struct BoxSetData {
     slots: Vec<Slot>,
     ids: IdPool,
     moments: Moments,
-    // Indexed by slot, two bits per face. Derived from the boxes: a snapshot
+    // Indexed by slot. Derived from the boxes: a snapshot
     // does not carry it, and reading one computes it again.
-    face_burial: Vec<u16>,
+    face_burial: Vec<FaceTests>,
     pub(crate) revision: u64,
 }
 
@@ -385,7 +402,7 @@ impl BoxSetData {
             }
             if self.remove(child) {
                 changed = true;
-                self.face_burial[child as usize] = 0;
+                self.face_burial[child as usize] = FaceTests::default();
             }
         }
         for &value in add {
@@ -404,14 +421,14 @@ impl BoxSetData {
 
     fn recompute_face_burial_all(&mut self) {
         self.face_burial.clear();
-        self.face_burial.resize(self.slots.len(), 0);
+        self.face_burial.resize(self.slots.len(), FaceTests::default());
         for slot in 0..self.slots.len() {
             self.face_burial[slot] = self.classify_slot(slot as i32);
         }
     }
 
     fn recompute_face_burial_local(&mut self, touched: &[AABB], added: &[i32]) {
-        self.face_burial.resize(self.slots.len(), 0);
+        self.face_burial.resize(self.slots.len(), FaceTests::default());
         let mut affected = added.to_vec();
         for &bounds in touched {
             let reach = coords(max(abs(bounds.lower_bound), abs(bounds.upper_bound)));
@@ -428,22 +445,35 @@ impl BoxSetData {
         }
     }
 
-    fn classify_slot(&self, slot: i32) -> u16 {
+    fn classify_slot(&self, slot: i32) -> FaceTests {
         let entry = &self.slots[slot as usize];
-        let Some(value) = entry.value else { return 0 };
+        let Some(value) = entry.value else { return FaceTests::default() };
         if entry.proxy == NULL_INDEX {
-            return ALL_FACES_PARTIAL;
+            return FaceTests { mask: ALL_FACES_PARTIAL, ..Default::default() };
         }
-        let mut mask = 0;
+        let mut tests = FaceTests::default();
+        let mut end = 0;
         for face in 0..6 {
-            mask |= (self.classify_face(slot, value.bounds, face / 2, face % 2 == 1) as u16) << (2 * face);
+            let mut neighbors = [0; MAX_BURIAL_RECTS];
+            let mut count = 0;
+            let class = self.classify_face(slot, value.bounds, face / 2, face % 2 == 1, |other| {
+                if count < neighbors.len() { neighbors[count] = other; }
+                count += 1;
+            });
+            tests.mask |= (class as u16) << (2 * face);
+            if class == FaceBurial::Partial && end + count <= tests.slots.len() {
+                neighbors[..count].sort_unstable();
+                tests.slots[end..end + count].copy_from_slice(&neighbors[..count]);
+                end += count;
+            }
+            tests.ends[face] = end as u8;
         }
-        mask
+        tests
     }
 
     // Exposed and FullyBuried must agree with buried_face at every point of the
     // face, since exterior_normal then skips it. Anything else is Partial.
-    fn classify_face(&self, slot: i32, bounds: AABB, axis: usize, positive: bool) -> FaceBurial {
+    fn classify_face(&self, slot: i32, bounds: AABB, axis: usize, positive: bool, mut neighbor: impl FnMut(i32)) -> FaceBurial {
         let tol = seam_tolerance();
         let lo = coords(bounds.lower_bound);
         let hi = coords(bounds.upper_bound);
@@ -467,6 +497,8 @@ impl BoxSetData {
         };
         let mut near = false;
         let mut covered = false;
+        let far = lo.into_iter().chain(hi).fold(0.0f32, |far, x| far.max(x.abs()));
+        let exact = far * 4.0 * f32::EPSILON > tol;
         let mut count = 0;
         let mut rects = [[0.0f32; 4]; MAX_BURIAL_RECTS];
         self.query(query, &mut |other, child| {
@@ -482,7 +514,8 @@ impl BoxSetData {
                 return true;
             }
             near = true;
-            if nlo[u] <= lo[u] - tol && nhi[u] >= hi[u] + tol && nlo[v] <= lo[v] - tol && nhi[v] >= hi[v] + tol {
+            neighbor(other);
+            if !exact && nlo[u] <= lo[u] - tol && nhi[u] >= hi[u] + tol && nlo[v] <= lo[v] - tol && nhi[v] >= hi[v] + tol {
                 covered = true;
                 return false;
             }
@@ -501,8 +534,7 @@ impl BoxSetData {
         // The shortcuts below leave half a tolerance for the rounding of
         // buried_face's sample and query arithmetic. Far from the origin a
         // coordinate's spacing uses that up, so those faces keep the point test.
-        let far = lo.into_iter().chain(hi).fold(0.0f32, |far, x| far.max(x.abs()));
-        if far * 4.0 * f32::EPSILON > tol {
+        if exact {
             return FaceBurial::Partial;
         }
         if covered {
@@ -537,7 +569,7 @@ impl BoxSetData {
 
     #[inline]
     pub(crate) fn face_burial(&self, slot: i32, axis: usize, positive: bool) -> FaceBurial {
-        match (self.face_burial[slot as usize] >> (2 * (axis * 2 + usize::from(positive)))) & 3 {
+        match (self.face_burial[slot as usize].mask >> (2 * (axis * 2 + usize::from(positive)))) & 3 {
             0 => FaceBurial::Exposed,
             1 => FaceBurial::FullyBuried,
             _ => FaceBurial::Partial,
@@ -545,7 +577,7 @@ impl BoxSetData {
     }
 
     /// Fast burial check at point `p` on face `(axis, positive)` of `slot`.
-    /// O(1) for Exposed and FullyBuried; falls back to the tree query only for Partial.
+    /// Only partial faces without a complete neighbor list need a tree query.
     #[inline]
     pub(crate) fn is_face_point_buried(&self, slot: i32, axis: usize, positive: bool, point: Vec3) -> bool {
         match self.face_burial(slot, axis, positive) {
@@ -553,7 +585,8 @@ impl BoxSetData {
             FaceBurial::FullyBuried => true,
             FaceBurial::Partial => {
                 let bounds = self.slots[slot as usize].value.as_ref().unwrap().bounds;
-                buried_face(self, slot, bounds, point, axis, positive)
+                let neighbors = self.face_burial[slot as usize].neighbors(axis * 2 + usize::from(positive));
+                buried_face(self, slot, bounds, point, axis, positive, neighbors)
             }
         }
     }
@@ -839,7 +872,7 @@ fn coords(v: Vec3) -> [f32; 3] {
 
 // At flush faces the witness and its four clamped neighbours can be covered
 // by different children (a T-junction). A ledge must retain its exposed face.
-fn buried_face(set: &BoxSetData, slot: i32, bounds: AABB, point: Vec3, axis: usize, positive: bool) -> bool {
+fn buried_face(set: &BoxSetData, slot: i32, bounds: AABB, point: Vec3, axis: usize, positive: bool, neighbors: &[i32]) -> bool {
     let slop = linear_slop();
     let tol = seam_tolerance();
     let lo = coords(bounds.lower_bound);
@@ -853,7 +886,8 @@ fn buried_face(set: &BoxSetData, slot: i32, bounds: AABB, point: Vec3, axis: usi
     let samples = [(q[u], q[v]), ((q[u] - slop).max(lo[u]), q[v]), ((q[u] + slop).min(hi[u]), q[v]),
         (q[u], (q[v] - slop).max(lo[v])), (q[u], (q[v] + slop).min(hi[v]))];
     let mut covered = [false; 5];
-    set.query(aabb_inflate(AABB { lower_bound: center, upper_bound: center }, slop + tol), &mut |other, child| {
+    let query = aabb_inflate(AABB { lower_bound: center, upper_bound: center }, slop + tol);
+    let mut visit = |other, child: &SetBox| {
         let nlo = coords(child.bounds.lower_bound);
         let nhi = coords(child.bounds.upper_bound);
         let opposed = if positive { nlo[axis] } else { nhi[axis] };
@@ -863,7 +897,15 @@ fn buried_face(set: &BoxSetData, slot: i32, bounds: AABB, point: Vec3, axis: usi
             }
         }
         !covered.iter().all(|&hit| hit)
-    });
+    };
+    if neighbors.is_empty() {
+        set.query(query, &mut visit);
+    } else {
+        for &other in neighbors {
+            let child = box_set_get(set, other).unwrap();
+            if aabb_overlaps(query, child.bounds) && !visit(other, child) { break; }
+        }
+    }
     covered.into_iter().all(|hit| hit)
 }
 
@@ -1329,6 +1371,33 @@ mod tests {
     }
 
     #[test]
+    fn partial_face_falls_back_to_the_tree_and_recaches_after_an_edit() {
+        let slab = |x: f32, y: f32, height: f32| SetBox {
+            bounds: AABB { lower_bound: vec3(x, y, 0.), upper_bound: vec3(x + 1., y + height, 1.) },
+            material: 0, user_data: 0,
+        };
+        let mut boxes = vec![slab(0., 0., MAX_BURIAL_RECTS as f32 + 2.)];
+        boxes.extend((0..=MAX_BURIAL_RECTS).map(|i| slab(1., i as f32, 1.)));
+        let mut set = create_box_set(&boxes);
+        let check = |set: &BoxSetData, y, buried| {
+            assert_eq!(set.face_burial(0, 0, true), FaceBurial::Partial);
+            assert_eq!(set.is_face_point_buried(0, 0, true, vec3(1., y, 0.5)), buried);
+        };
+        assert!(set.face_burial[0].neighbors(1).is_empty());
+        check(&set, MAX_BURIAL_RECTS as f32 + 0.5, true);
+        let set = Arc::make_mut(&mut set);
+        let mut added = Vec::new();
+        set.edit(&[1], &[], &mut added);
+        assert_eq!(set.face_burial[0].neighbors(1).len(), MAX_BURIAL_RECTS);
+        check(set, 0.5, false);
+        check(set, 1., false);
+        check(set, 2., true);
+        set.edit(&[2], &[boxes[1]], &mut added);
+        check(set, 0.5, true);
+        check(set, 1.5, false);
+    }
+
+    #[test]
     fn test_face_burial_mask_matches_bvh_query() {
         let mut seed = 0x2545_f491u32;
         let mut next = move || {
@@ -1437,7 +1506,7 @@ mod tests {
                         expected,
                         "shape {shape} round {round}: slot {slot} axis {axis} positive {positive} at {point:?}, classed {class:?}"
                     );
-                    assert_eq!(buried_face(&set, slot, bounds, point, axis, positive), expected,
+                    assert_eq!(buried_face(&set, slot, bounds, point, axis, positive, &[]), expected,
                         "the tree query must agree with the scan over every box");
                     samples += 1;
                     resolved += usize::from(class != FaceBurial::Partial);

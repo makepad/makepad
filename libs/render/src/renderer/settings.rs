@@ -221,7 +221,7 @@ impl Renderer {
         let first = self.run_post_chain(cx, size, scene, parent);
         // The radiance pyramid reads the finished scene before the chain runs: the
         // scene goes under it, it under the chain (or the composite).
-        if self.radiance_wanted() {
+        if self.radiance_wanted(self.ssr.pass.applied().is_some()) {
             if let Some(pyramid) = self.radiance.record(cx, scene, size, first.unwrap_or(parent)) {
                 return Some(pyramid);
             }
@@ -231,12 +231,11 @@ impl Renderer {
         first
     }
 
-    /// Whether this frame reads the radiance pyramid: the screen AO's near-field
-    /// bounce (a tier with `ssgi`, on a view whose host binds screen AO), or
-    /// reflections that widen with roughness. A view with neither builds none.
-    fn radiance_wanted(&self) -> bool {
-        let budget = self.graphics_tier.budget();
-        self.hdr_output && ((budget.ssgi && self.ssao.is_some()) || (budget.ssr_rough_cone && self.ssr.settings.active()))
+    /// Only a live near-field bounce or a recorded cone trace needs next
+    /// frame's pyramid. A host may request reflections without the attachments.
+    fn radiance_wanted(&self, ssr_applied: bool) -> bool {
+        self.hdr_output && ((self.ssao.is_some() && self.screen_bounce_wanted())
+            || (ssr_applied && self.graphics_tier.budget().ssr_rough_cone))
     }
 
     fn run_post_chain(&mut self, cx: &mut Cx2d, size: DVec2, scene: &Texture, parent: DrawPassId) -> Option<DrawPassId> {
@@ -592,6 +591,7 @@ impl Renderer {
 
     pub(super) fn clear_world_atlas(&mut self) {
         self.csm_world_primitives.clear();
+        self.frame_local_statics.key = None;
         self.gpu_baker.enter_realm();
         // The old CPU sun/probe colours must not survive a mode switch:
         // clustered realtime uses CSM for visibility, not a second sun bake.
@@ -644,8 +644,8 @@ impl Renderer {
     /// The pass camera for this renderer's scene draw: absolute, or rebuilt
     /// around the render origin when camera-relative; with temporal
     /// anti-aliasing, its projection moved by this frame's sub-pixel sample
-    /// ([`Renderer::set_taa`]). Culling and the sun cascades keep `scene`'s
-    /// own projection.
+    /// ([`Renderer::set_taa`]). Pixel coverage follows that sample. The sun
+    /// cascades keep `scene`'s own projection.
     pub fn set_pass_camera(&mut self, cx: &mut Cx, pass: &DrawPass, scene: &SceneState3D) {
         let origin = self.render_origin_for(scene.camera_pos);
         let view = crate::scene::relative_view(&scene.view, scene.camera_pos, origin);
@@ -859,16 +859,17 @@ mod tests {
         renderer.set_gi_mode(crate::GiMode::Off);
         renderer.set_bloom(1.0);
         assert!(!renderer.ssr.settings.active() && renderer.ssao.is_none());
-        assert!(!renderer.radiance_wanted(), "GI off, bloom on, no reflections and no screen AO: nothing reads it");
+        assert!(!renderer.radiance_wanted(false), "GI off, bloom on, no reflections and no screen AO: nothing reads it");
         renderer.set_ssao(Some((Texture::new(&mut cx), 1.0)));
-        assert!(renderer.radiance_wanted(), "the screen AO's near bounce reads it");
+        assert!(renderer.radiance_wanted(false), "the screen AO's near bounce reads it");
         renderer.set_ssao(None);
         renderer.set_ssr(crate::ssr::SsrSettings { strength: 0.5, max_distance: 30.0 });
-        assert!(renderer.radiance_wanted(), "rough reflections read it");
+        assert!(!renderer.radiance_wanted(false), "requested reflections without a recorded pass have no reader");
+        assert!(renderer.radiance_wanted(true), "rough reflections read it");
         renderer.set_graphics_tier(crate::quality_tier::GraphicsTier::Medium);
-        assert!(!renderer.radiance_wanted(), "a tier without either reads none");
+        assert!(!renderer.radiance_wanted(true), "a tier without either reads none");
         renderer.set_graphics_tier(crate::quality_tier::GraphicsTier::Ultra);
         renderer.set_hdr_output(false);
-        assert!(!renderer.radiance_wanted(), "the display-space lane has no pyramid");
+        assert!(!renderer.radiance_wanted(true), "the display-space lane has no pyramid");
     }
 }

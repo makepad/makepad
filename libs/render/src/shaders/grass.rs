@@ -108,6 +108,8 @@ script_mod! {
             return vec3(0.0, 0.0, 0.0)
         }
 
+        grass_pixel: fragment_position()
+
         vertex: fn() {
             let t = self.geom.py
             let side = self.geom.nrm
@@ -124,6 +126,16 @@ script_mod! {
             u = mix(u, vec2(u.y, u.x), r - 2.0 * floor(r * 0.5))
             u = vec2(mix(u.x, 1.0 - u.x, step(0.5, r) * step(r, 2.5)), mix(u.y, 1.0 - u.y, step(1.5, r)))
             let seed = corner + u * self.grass_patch.w
+            // A blade that its distance alone thins away costs no more than
+            // this: its root is no nearer than its place on the plan, less
+            // the slack its clump may pull it by.
+            let plan = max(length(seed - self.morph_weights5.xz) - #(crate::grass::ROOT_SLACK), 0.001)
+            var full = self.grass_lod.x
+            if self.geom.ao_uv > 1.5 { full = self.grass_flower_lod.x }
+            if keep * plan * plan >= full * full {
+                self.vertex_pos = vec4(0.0, 0.0, 2.0, 1.0)
+                return
+            }
             // Clumps (0.7 m cells, the nearest of the four jittered centres
             // around): the roots draw together toward their clump's centre,
             // and a clump's blades share their height, colour and density
@@ -138,6 +150,13 @@ script_mod! {
             let tuft = self.wind_hash(vec2(cl.x, cl.y) * 3.7 + vec2(11.3, 2.9))
             let root = mix(seed, centre, 0.2)
             let cover = self.ao_map.sample_nearest((root - self.morph_weights0.xy) * self.morph_weights0.zw, 0.0)
+            // Nor one the cover here cannot hold at its densest.
+            var most = min(cover.x * #(crate::grass::TURF_COVER), 1.0)
+            if self.geom.ao_uv > 1.5 { most = cover.z }
+            if cover.x < 0.03 || keep * plan * plan >= full * full * most {
+                self.vertex_pos = vec4(0.0, 0.0, 2.0, 1.0)
+                return
+            }
             let ground = self.grass_ground(root)
             // The screen's density: every blade out to grass_lod.x metres,
             // then the square of (grass_lod.x / distance) of them, widened to
@@ -153,7 +172,7 @@ script_mod! {
                 let kept_f = min(near_f * near_f, 1.0)
                 let bloom = cover.z * kept_f * (1.0 - smoothstep(fl.y * 0.8, fl.y, dist))
                 let margin_f = 1.0 - keep / max(bloom, 0.0001)
-                if margin_f <= 0.0 || cover.x < 0.03 {
+                if margin_f <= 0.0 {
                     self.vertex_pos = vec4(0.0, 0.0, 2.0, 1.0)
                     return
                 }
@@ -226,9 +245,8 @@ script_mod! {
                 let to_eye_f = self.morph_weights5.xyz - pos_f
                 let n_f0 = mix(n_stem, n_head, is_head)
                 let n_f = n_f0 * sign(dot(n_f0, to_eye_f) + 0.0001)
-                self.world = self.draw_list.view_transform * vec4(pos_f.x, pos_f.y, pos_f.z, 1.0)
-                let view_f = self.draw_pass.camera_view * self.world
-                self.v_csm = vec4(pos_f.x, pos_f.y, pos_f.z, max(dot(n_f, sun_f), 0.0))
+                let view_f = self.draw_pass.camera_view * (self.draw_list.view_transform * vec4(pos_f, 1.0))
+                self.v_csm = vec4(pos_f, 1.0 - exp(0.0 - length(view_f.xyz) * self.fog_density))
                 self.v_csm_n = n_f
                 // The eye in the middle, the petals' colour out to their
                 // tips (lighter there); a green stem. The head takes the
@@ -239,21 +257,28 @@ script_mod! {
                 let stem_col = self.morph_weights3.xyz * mix(0.5, 0.9, st)
                 let lift_f = 1.0 + (gust_f.z - 0.5) * 0.12 * self.morph_weights2.w
                 self.v_tint = vec4(mix(stem_col, head_col, is_head) * (0.9 + 0.2 * shape) * lift_f, mix(st * 0.8, 1.0, is_head))
-                self.v_fog = 1.0 - exp(0.0 - length(view_f.xyz) * self.fog_density)
-                let clip_f = self.draw_pass.camera_projection * view_f
-                self.v_spos = clip_f
-                self.vertex_pos = clip_f
+                self.vertex_pos = self.draw_pass.camera_projection * view_f
                 return
             }
             let near = lod.x / max(dist, 0.001)
             let kept = min(near * near, 1.0)
             let fade = 1.0 - smoothstep(lod.y * 0.8, lod.y, dist)
-            let density = cover.x * mix(0.55, 1.0, tuft) * kept * fade
+            // A meadow is several plants: half its blades are the short turf
+            // that closes over the ground (it grows wherever anything does,
+            // up to TURF_COVER times the cover while every blade is kept), a
+            // tenth are tall thin stalks gone to straw, the rest arch between
+            // them.
+            let kin = fract(shape * 17.31 + self.geom.ao_uv * 5.77)
+            let turf = 1.0 - step(0.5, kin)
+            let stalk = step(0.9, kin)
+            let thicken = mix(#(crate::grass::TURF_COVER), 1.0, clamp(dist / lod.x - 1.0, 0.0, 1.0))
+            let thick = mix(cover.x * mix(0.55, 1.0, tuft), min(cover.x * thicken, 1.0) * mix(0.85, 1.0, tuft), turf)
+            let density = thick * kept * fade
             // A blade the shader starts to keep grows out of the ground over
             // the last 15% of its keep margin, so a moving camera never pops
             // one in.
             let margin = 1.0 - keep / max(density, 0.0001)
-            if margin <= 0.0 || cover.x < 0.03 {
+            if margin <= 0.0 {
                 // Outside clip space: the whole blade rasterises nothing.
                 self.vertex_pos = vec4(0.0, 0.0, 2.0, 1.0)
                 return
@@ -264,7 +289,7 @@ script_mod! {
             // Short where the cover is thin, and sinking into the ground
             // toward the reach, where the terrain's carpet of the same
             // grass takes over (shaders/splat.rs `grass_carpet`).
-            let h = self.morph_weights2.x * (0.55 + 0.7 * shape) * (0.45 + 0.55 * cover.x) * mix(0.7, 1.25, cl.w) * grow * (1.0 - smoothstep(0.55, 1.0, dist / lod.y) * 0.85)
+            let h = self.morph_weights2.x * (0.55 + 0.7 * shape) * (0.45 + 0.55 * cover.x) * mix(0.7, 1.25, cl.w) * mix(mix(1.08, 1.5, stalk), 0.48, turf) * grow * (1.0 - smoothstep(0.55, 1.0, dist / lod.y) * 0.85)
             let across = vec2(cos(yaw), sin(yaw))
             // Splayed out from the clump's middle, plus the blade's own way.
             let splay = (root - centre) * 2.2 + vec2(cos(yaw * 1.7 + 1.3), sin(yaw * 1.7 + 1.3)) * 0.45
@@ -285,44 +310,48 @@ script_mod! {
             // The blade keeps its length: its tip turns from upright by
             // atan(|lean|) and the blade arcs there, so a gale lays it over
             // instead of stretching it.
-            let lean = splay * (0.2 + 0.35 * shape) * (1.0 + 2.5 * lay) + tread * (3.0 * lay) + wind * 0.55
+            // Some of the long blades arch right over, tips to the ground.
+            let nod = fract(kin * 7.7)
+            let arch = mix(mix(0.9 + 2.0 * nod * nod, 0.8, stalk), 1.5, turf)
+            let lean = splay * (0.2 + 0.35 * shape) * (arch + 2.5 * lay) + tread * (3.0 * lay) + wind * 0.55
             let upright = 1.0 / sqrt(1.0 + dot(lean, lean))
             let bend = lean * (upright * t * t * h)
-            // Thinned blades widen to keep the cover (up to grass_lod.z).
-            let width = self.morph_weights2.y * (0.7 + 0.6 * shape) * (1.0 - 0.8 * t) * grow * min(1.0 / kept, lod.z)
+            // Widest a third of the way up, then a long taper. Thinned blades
+            // widen to keep the cover (up to grass_lod.z).
+            let width = self.morph_weights2.y * (0.6 + 0.7 * shape) * mix(1.0, 0.6, stalk) * (1.0 - t * t) * (0.82 + 0.5 * t) * grow * min(1.0 / kept, lod.z)
             let pos = vec3(
                 root.x + across.x * side * width * 0.5 + bend.x,
                 ground + t * h * (1.0 - t * (1.0 - upright)),
                 root.y + across.y * side * width * 0.5 + bend.y
             )
-            // The blade faces across its width and is rounded across it (its
-            // edges' normals turn outward); half its normal is bent up and it
+            // The blade faces across its width and is folded on its rib (its
+            // two halves' normals turn apart); half its normal is bent up and it
             // tilts with the bend, so a meadow shades as a surface and the
             // sheen rolls with the wind.
             let face = normalize(vec3(0.0 - across.y, 0.0, across.x))
             let to_eye = self.morph_weights5.xyz - pos
             let facing = face * sign(dot(face, to_eye) + 0.0001)
-            let n = normalize(facing + vec3(across.x, 0.0, across.y) * (side * 0.55) + vec3(0.0, 0.9 + 1.5 * lay, 0.0) + vec3(lean.x, 0.0, lean.y) * (t * 0.8))
-            self.world = self.draw_list.view_transform * vec4(pos.x, pos.y, pos.z, 1.0)
-            let view_pos = self.draw_pass.camera_view * self.world
-            let l = normalize(self.light_dir)
-            self.v_csm = vec4(pos.x, pos.y, pos.z, max(dot(n, l), 0.0))
+            let n = normalize(facing + vec3(across.x, 0.0, across.y) * (side * 0.8) + vec3(0.0, 0.9 + 1.5 * lay, 0.0) + vec3(lean.x, 0.0, lean.y) * (t * 0.8))
+            let view_pos = self.draw_pass.camera_view * (self.draw_list.view_transform * vec4(pos, 1.0))
+            // A meadow is most of a frame's vertices, so a blade interpolates only
+            // what its pixel cannot derive: the point and its fog, no `world`
+            // or `v_spos`.
+            self.v_csm = vec4(pos, 1.0 - exp(0.0 - length(view_pos.xyz) * self.fog_density))
             self.v_csm_n = n
-            // Root dark (the thatch shades it, more where the clump is
-            // thick), tip lighter and drier; a clump's and a blade's own hue
+            // Root dark and earthy (the thatch shades it, more where the clump
+            // is thick; the turf stays down in it), tip lighter and drier; a clump's and a blade's own hue
             // drift on top (yellower or bluer greens); a gust lifts the
             // meadow's light a little as it passes.
-            let dry = clamp(cover.y + (patch - 0.5) * 0.7 + (cl.w - 0.5) * 0.3 + t * 0.25 * shape + lay * 0.25, 0.0, 1.0)
+            let dry = clamp(cover.y + (patch - 0.5) * 0.7 + (cl.w - 0.5) * 0.3 + t * 0.25 * shape + lay * 0.25 + stalk * 0.45 - turf * 0.1, 0.0, 1.0)
             let col = mix(self.morph_weights3.xyz, self.morph_weights4.xyz, dry)
             let hue = (shape - 0.5) * 0.1 + (tuft - 0.5) * 0.1 + (patch - 0.5) * 0.08
             let tinted = col * vec3(1.0 + hue, 1.0, 1.0 - hue * 1.5)
-            let root_dark = mix(0.55, 0.3, cover.x * tuft)
+            let root_dark = mix(0.42, 0.2, cover.x * tuft)
+            let rise = (1.0 - (1.0 - t) * (1.0 - t)) * mix(1.0, 0.72, turf)
+            let earth = mix(vec3(1.14, 0.94, 0.78), vec3(1.0, 1.0, 1.0), smoothstep(0.0, 0.4, rise))
             let lift = 1.0 + (gust.z - 0.5) * 0.12 * self.morph_weights2.w
-            self.v_tint = vec4(tinted * mix(root_dark, 1.12, t) * (0.84 + 0.32 * shape) * lift * (1.0 + 0.12 * lay), t)
-            self.v_fog = 1.0 - exp(0.0 - length(view_pos.xyz) * self.fog_density)
-            let clip_out = self.draw_pass.camera_projection * view_pos
-            self.v_spos = clip_out
-            self.vertex_pos = clip_out
+            self.v_tint = vec4(tinted * earth * mix(root_dark, 1.14, rise) * (0.84 + 0.32 * shape) * lift * (1.0 + 0.12 * lay), rise)
+            self.vertex_pos = self.draw_pass.camera_projection * view_pos
         }
 
         pixel: fn() {
@@ -334,23 +363,27 @@ script_mod! {
             // The scene's screen occlusion (the lane binding sets it as for
             // the model lanes): a blade at a rock's foot sits in its crease
             // and in its contact shadow.
-            let sp = self.v_spos.xy / max(self.v_spos.w, 0.000001)
-            let ao_pack = self.screen_ao_pack(vec2(sp.x * 0.5 + 0.5, 0.5 - sp.y * 0.5))
+            let ao_pack = self.screen_ao_pack(self.grass_pixel.xy / self.ssao_map.size())
             let vis = self.csm_vis_fast(wp, n, ndl) * self.screen_ao_contact(ao_pack)
             let albedo = self.to_scene(self.v_tint.xyz)
-            let ambient = self.gi_ambient(wp, n, mix(self.sun_ground, self.sun_sky, clamp(n.y * 0.5 + 0.5, 0.0, 1.0))) * self.screen_ao_diffuse(ao_pack, mix(0.35, 1.0, self.v_tint.w), albedo)
+            let ambient = self.gi_ambient(wp, n, mix(self.sun_ground, self.sun_sky, clamp(n.y * 0.5 + 0.5, 0.0, 1.0))) * self.screen_ao_diffuse(ao_pack, mix(0.18, 1.0, self.v_tint.w), albedo)
             // Sun through the blade toward the eye: a thin leaf glows.
             let back = max(dot(v * (0.0 - 1.0), l), 0.0)
             let through = back * back * back * 0.45 * self.v_tint.w
             // A waxy blade's sheen, strongest toward the tip.
             let hv = normalize(l + v)
-            let sheen = pow(max(dot(n, hv), 0.0), 24.0) * 0.16 * self.v_tint.w
-            let lit = albedo * (ambient + self.sun_color * ((ndl * 0.85 + 0.15) * vis + through * vis)) + self.sun_color * (sheen * vis)
-            return self.csm_debug_view(self.gi_display(vec4(self.scene_fogged(self.to_display(lit), self.v_fog, wp, self.fog_density), 1.0), wp, n), wp, n)
+            let s = max(dot(n, hv), 0.0)
+            let s2 = s * s
+            let s8 = s2 * s2 * s2 * s2
+            let sheen = s8 * s8 * s8 * 0.16 * self.v_tint.w
+            // Damp blades mirror the sky at a grazing look.
+            let grazing = self.pow5(1.0 - max(dot(n, v), 0.0)) * 0.12 * self.v_tint.w
+            let lit = self.sun_sky * grazing + albedo * (ambient + self.sun_color * ((ndl * 0.85 + 0.15) * vis + through * vis)) + self.sun_color * (sheen * vis)
+            return self.csm_debug_view(self.gi_display(vec4(self.scene_fogged(self.to_display(lit), self.v_csm.w, wp, self.fog_density), 1.0), wp, n), wp, n)
         }
 
         fragment: fn() {
-            self.fb0 = depth_clip(self.world, self.pixel(), self.depth_clip)
+            self.fb0 = depth_clip(self.draw_list.view_transform * vec4(self.v_csm.xyz, 1.0), self.pixel(), self.depth_clip)
         }
     }
 }

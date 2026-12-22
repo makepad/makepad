@@ -105,7 +105,7 @@ impl Renderer {
         self.volume_fog.pass.shadow_atlas = self.clustered.shadows_active(self.clustered_enabled)
             .then(|| self.clustered.shadows.pass_id()).flatten();
         let tier = self.graphics_tier.budget();
-        let table = self.clustered.active(self.clustered_enabled);
+        let table = self.clustered.active(self.clustered_enabled) && !self.clustered.final_lights().is_empty();
         self.volume_fog.pass.record(cx, VolumeFogFrame {
             fog: self.volume_fog.params, steps: self.fog_steps, march_pixels: tier.fog_march_pixels,
             clustered_lamps: tier.volumetric_clustered && table,

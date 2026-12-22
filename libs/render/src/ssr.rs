@@ -185,36 +185,39 @@ script_mod! {
             if start_clip.w <= 0.000001 || finish_clip.w <= 0.000001 { return none }
             let uv0 = self.ssr_uv(start_clip)
             let uv1 = self.ssr_uv(finish_clip)
-            let a = vec4(start, 1.0) / start_clip.w
-            let b = vec4(end, 1.0) / finish_clip.w
+            // Screen XY and hardware Z interpolate with the same parameter.
+            // Only the refined hit needs world positions and metre thickness.
+            let z0 = start_clip.z / start_clip.w
+            let z1 = finish_clip.z / finish_clip.w
+            // At least one trace pixel per stride. A rough cone can cover a
+            // wider stride, while a sharp reflection keeps all 24 samples.
+            let extent = abs(uv1 - uv0) * self.depth_tex.size()
+            let budget = ceil(24.0 - self.u_cone.x * 12.0 * (1.0 - smoothstep(0.2, 0.85, surface.z)))
+            let steps = clamp(floor(max(extent.x, extent.y) * 0.5), 1.0, budget)
             let noise = fract(52.9829189 * fract(dot(self.frag.xy + vec2(self.u_ssr.z * 5.588238, self.u_ssr.z * 5.588238), vec2(0.06711056, 0.00583715))))
             var before = 0.0
-            var before_gap = -0.02
             for i in 0..24 {
-                let along = (float(i) + 1.0 - noise) / 24.0
+                if float(i) >= steps { break }
+                let along = (float(i) + 1.0 - noise) / steps
                 let uv = mix(uv0, uv1, along)
                 if !self.ssr_inside(uv) { return none }
                 let d = self.depth_tex.sample_nearest(uv).x
-                let q = self.ssr_point(a, b, along)
-                var gap = -1.0
-                if self.background(d) < 0.5 { gap = self.ssr_distance(q) - self.ssr_distance(self.unproject(uv, d)) }
-                if gap >= 0.0 && before_gap < 0.0 {
+                if self.background(d) < 0.5 && mix(z0, z1, along) >= d {
                     var lo = before
                     var hi = along
                     var hit_uv = uv
                     var hit_raw = d
-                    var hit_gap = gap
                     for j in 0..4 {
                         let mid = (lo + hi) * 0.5
                         let mu = mix(uv0, uv1, mid)
                         let md = self.depth_tex.sample_nearest(mu).x
-                        var mg = -1.0
-                        if self.background(md) < 0.5 { mg = self.ssr_distance(self.ssr_point(a, b, mid)) - self.ssr_distance(self.unproject(mu, md)) }
-                        if mg >= 0.0 { hi = mid; hit_uv = mu; hit_raw = md; hit_gap = mg }
+                        if self.background(md) < 0.5 && mix(z0, z1, mid) >= md { hi = mid; hit_uv = mu; hit_raw = md }
                         else { lo = mid }
                     }
-                    if hit_gap > 0.3 { return none }
                     let hit = self.unproject(hit_uv, hit_raw)
+                    let a = vec4(start, 1.0) / start_clip.w
+                    let b = vec4(end, 1.0) / finish_clip.w
+                    if length(self.ssr_point(a, b, hi) - hit) > 0.3 { return none }
                     let hit_surface = self.surface_tex.sample_nearest(hit_uv)
                     if abs(hit_surface.w - #(crate::ssr::SSR_HELD_SURFACE)) < 0.125 { return none }
                     var hit_n = vec3(0.0, 1.0, 0.0)
@@ -236,7 +239,6 @@ script_mod! {
                     return vec4(radiance, edge * length_fade * self.ssr_rough_fade(surface.z))
                 }
                 before = along
-                before_gap = gap
             }
             return none
         }
@@ -514,7 +516,7 @@ struct Resources {
 pub struct SsrPass {
     scene_time: Option<f32>,
     resources: Option<Resources>, history: SsrHistory, size: DVec2, flip: usize, output_valid: bool,
-    /// The planar mirror over a wet floor, camera-relative like the apply's world.
+    /// The planar mirror over a wet floor, in the post camera's absolute world.
     mirror: Option<crate::planar_mirror::MirrorSample>,
 }
 impl SsrPass {
@@ -553,6 +555,8 @@ impl SsrPass {
     }
     /// The wet floor's planar mirror the next recordings read (`None`: the trace alone).
     pub(crate) fn set_mirror(&mut self, mirror: Option<crate::planar_mirror::MirrorSample>) { self.mirror = mirror; }
+    #[cfg(test)]
+    pub(crate) fn mirror(&self) -> Option<&crate::planar_mirror::MirrorSample> { self.mirror.as_ref() }
     pub fn applied(&self) -> Option<&Texture> {
         self.resources.as_ref().filter(|_| self.output_valid).map(|r| &r.applied[self.flip])
     }
@@ -569,8 +573,8 @@ impl SsrPass {
     pub(crate) fn record(&mut self, cx: &mut Cx2d, frame: SsrFrame<'_>) -> Option<SsrApply> {
         if !frame.settings.active() || !cx.cx.gpu_info().mixed_output_passes { self.disable(cx.cx); return None; }
         if !self.ensure(cx.cx) { return None; }
-        let pixels = frame.size * cx.current_dpi_factor();
-        let pixels = dvec2(pixels.x.floor().max(1.0), pixels.y.floor().max(1.0));
+        let (width, height) = Cx::pass_pixel_size(frame.size, cx.current_dpi_factor());
+        let pixels = dvec2(width.max(1) as f64, height.max(1) as f64);
         if self.size != pixels { self.reset_history(); self.size = pixels; }
         let half = dvec2((pixels.x * 0.5).floor().max(1.0), (pixels.y * 0.5).floor().max(1.0));
         let uniforms = self.history.uniforms(frame.settings, frame.camera, cx.cx.gpu_info().mixed_output_passes);
@@ -675,6 +679,25 @@ pub struct SsrFrame<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn screen_ray_depth_matches_the_projected_world_point() {
+        for (projection, near, far) in [
+            (Mat4f::perspective(65.0, 1.5, 0.1, 200.0), -2.0, -70.0),
+            (Mat4f::ortho(-3.0, 3.0, 2.0, -2.0, 0.1, 80.0, 1.0, 1.0), 42.0, 65.0),
+        ] {
+            let a = vec4(-0.75, 0.25, near, 1.0);
+            let b = vec4(1.0, -0.5, far, 1.0);
+            let (start, end) = (projection.transform_vec4(a), projection.transform_vec4(b));
+            for i in 0..=24 {
+                let t = i as f32 / 24.0;
+                let point = a * ((1.0 - t) / start.w) + b * (t / end.w);
+                let clip = projection.transform_vec4(point / point.w);
+                let depth = (1.0 - t) * start.z / start.w + t * end.z / end.w;
+                assert!((depth - clip.z / clip.w).abs() < 1.0e-6, "step {i}");
+            }
+        }
+    }
 
     /// The cone's spread per GGX alpha sits where the reflected lobe falls to
     /// 1/e of its peak: the half vector's distribution at half the reflected

@@ -1,6 +1,7 @@
 //! Frame helpers: light selection, frustum/chunk culling, terrain tiles, sun and sky uniforms.
 
 use super::*;
+use std::rc::Rc;
 
 pub(super) fn perf_us(t0: f64) -> u64 {
     ((Cx::monotonic_now() - t0) * 1_000_000.0) as u64
@@ -263,6 +264,22 @@ impl Frustum {
         Self { first: Planes::from_clip_matrix(clip), second: None }
     }
 
+    /// Full-target single-sample rendering. Stereo, MSAA and arbitrary
+    /// subviews keep the conservative geometric plane test alone.
+    pub(super) fn rasterized(mut self, width: usize, height: usize) -> Self {
+        if width != 0 && height != 0 && self.second.is_none() {
+            self.first.pixels = Some([width as f32, height as f32]);
+        }
+        self
+    }
+
+    /// A moving vertex can cross a sample even if its rest bounds fit
+    /// between two. Keep the plane margins for those models.
+    pub(super) fn geometric(mut self) -> Self {
+        self.first.pixels = None;
+        self
+    }
+
     /// The union of two views (the eyes of a stereo frame): a test rejects only what
     /// both views reject.
     pub fn from_clip_matrices(a: &Mat4f, b: &Mat4f) -> Self {
@@ -289,6 +306,17 @@ impl Frustum {
 #[derive(Clone, Copy, Debug)]
 struct Planes {
     planes: [Vec4f; 6],
+    clip_xy: [Vec4f; 2],
+    clip_w: Vec4f,
+    pixels: Option<[f32; 2]>,
+}
+
+/// A closed NDC interval can miss a single-sample raster even inside
+/// the view. Keep 1/16 pixel on both sides for rasterizer rounding.
+pub(crate) fn hits_sample(lo: f32, hi: f32, edge: f32) -> bool {
+    if (hi - lo) * edge >= 2.0 || !lo.is_finite() || !hi.is_finite() { return true; }
+    let scale = edge * 0.5;
+    ((lo + 1.0) * scale - 0.5625).ceil() <= (hi + 1.0) * scale - 0.4375
 }
 
 impl Planes {
@@ -306,7 +334,7 @@ impl Planes {
                 *p = *p * (1.0 / len);
             }
         }
-        Self { planes }
+        Self { planes, clip_xy: [r0, r1], clip_w: r3, pixels: None }
     }
 
     fn distance(p: Vec4f, v: Vec3f) -> f32 {
@@ -334,74 +362,207 @@ impl Planes {
         })
     }
 
-    /// Model-space AABB under `transform` vs the frustum: the 8 transformed
-    /// corners, rejected only when all of them sit beyond one plane. That is
-    /// exact for "entirely outside plane P" and never false-culls, because a
-    /// box with any part inside keeps at least one corner inside every plane's
-    /// reject test.
+    /// Test only planes outside the centre. Projecting the three local
+    /// half-axes gives the same positive vertex as testing all eight corners,
+    /// including under shear and reflection.
     fn intersects_obb(&self, min: Vec3f, max: Vec3f, transform: &Mat4f) -> bool {
         let t = &transform.v;
-        // The bounding sphere of the transformed box decides first: beyond
-        // a plane by more than its radius puts every corner beyond it (the
-        // corner test's reject), and inside every plane by its radius keeps
-        // a corner inside each (its accept). Only a straddler takes the
-        // eight corners. A forest's thousands of copies a frame.
         let (mid, half) = ((min + max) * 0.5, (max - min) * 0.5);
         let center = vec3f(
             t[0] * mid.x + t[4] * mid.y + t[8] * mid.z + t[12],
             t[1] * mid.x + t[5] * mid.y + t[9] * mid.z + t[13],
             t[2] * mid.x + t[6] * mid.y + t[10] * mid.z + t[14],
         );
-        let column = |k: usize| (t[k] * t[k] + t[k + 1] * t[k + 1] + t[k + 2] * t[k + 2]).sqrt();
-        let radius = half.x.abs() * column(0) + half.y.abs() * column(4) + half.z.abs() * column(8);
-        let mut straddles = false;
-        for p in &self.planes {
-            let d = Self::distance(*p, center);
-            if d < -(radius + CULL_MARGIN) {
-                return false;
-            }
-            straddles |= d < radius;
+        let extent = |p: Vec4f| {
+            let axis = |k: usize| (p.x * t[k] + p.y * t[k + 1] + p.z * t[k + 2]).abs();
+            axis(0) * half.x + axis(4) * half.y + axis(8) * half.z
+        };
+        for &plane in &self.planes {
+            let d = Self::distance(plane, center) + CULL_MARGIN;
+            if d < 0.0 && d < -extent(plane) { return false; }
         }
-        if !straddles {
-            return true;
-        }
-        let mut corners = [Vec3f::default(); 8];
-        for (i, c) in corners.iter_mut().enumerate() {
-            let l = vec3f(
-                if i & 1 == 0 { min.x } else { max.x },
-                if i & 2 == 0 { min.y } else { max.y },
-                if i & 4 == 0 { min.z } else { max.z },
-            );
-            *c = vec3f(
-                t[0] * l.x + t[4] * l.y + t[8] * l.z + t[12],
-                t[1] * l.x + t[5] * l.y + t[9] * l.z + t[13],
-                t[2] * l.x + t[6] * l.y + t[10] * l.z + t[14],
-            );
-        }
-        for p in &self.planes {
-            if corners
-                .iter()
-                .all(|c| Self::distance(*p, *c) < -CULL_MARGIN)
-            {
-                return false;
-            }
+        let Some([width, height]) = self.pixels else { return true };
+        let w = Self::distance(self.clip_w, center);
+        let dw = extent(self.clip_w);
+        if w <= dw { return true; }
+        for (&axis, edge) in self.clip_xy.iter().zip([width, height]) {
+            let radius = extent(axis);
+            // The orthographic or perspective footprint can only miss
+            // every sample if it fits between adjacent pixel centres.
+            if radius * edge >= w + dw { continue; }
+            let at = Self::distance(axis, center);
+            let lo = (at - radius) / if at < radius { w - dw } else { w + dw };
+            let hi = (at + radius) / if at < -radius { w + dw } else { w - dw };
+            if !hits_sample(lo, hi, edge) { return false; }
         }
         true
     }
 }
 
-/// One world-grid cell's packed static instances, per shape and pass. The
-/// bounds are CONTENT bounds — the union of what is actually packed here
-/// (height included), never the cell footprint — so a tall tower culls by
-/// what it is, and a cell whose content leans over the border still tests
-/// correctly. Chunks exist only when something packed into them, so an
-/// empty cell x shape combination costs nothing anywhere.
+// Traverse the ground plane in Hilbert order. Adjacent squares stay
+// neighbours even at quadrant boundaries. Each break in a visible run
+// otherwise costs a native draw on backends without multi-draw.
+fn hilbert(mut x: u16, mut z: u16) -> u32 {
+    let mut key = 0;
+    for _ in 0..16 {
+        let east = x >> 15;
+        let north = z >> 15;
+        key = (key << 2) | u32::from((east * 3) ^ north);
+        if north == 0 {
+            std::mem::swap(&mut x, &mut z);
+            if east != 0 {
+                x = !x;
+                z = !z;
+            }
+        }
+        x <<= 1;
+        z <<= 1;
+    }
+    key
+}
+
+pub(super) fn ground_order(min: Vec3f, max: Vec3f) -> impl Fn(Vec3f) -> u32 {
+    let span = max - min;
+    let scale = u16::MAX as f32 / span.x.max(span.z).max(1.0);
+    move |position| {
+        let p = (position - min) * scale;
+        hilbert(p.x as u16, p.z as u16)
+    }
+}
+
+#[test]
+fn adjacent_rows_stay_neighbours_across_quadrants() {
+    let mut cells: Vec<_> = (0..16u16).flat_map(|x| (0..16u16).map(move |z| (x, z))).collect();
+    cells.sort_unstable_by_key(|&(x, z)| hilbert(x << 12, z << 12));
+    for pair in cells.windows(2) {
+        let [(x, z), (u, v)] = pair else { unreachable!() };
+        assert_eq!(x.abs_diff(*u) + z.abs_diff(*v), 1);
+    }
+    for quadrant in cells.chunks_exact(64) {
+        let (x, z) = quadrant[0];
+        assert!(quadrant.iter().all(|&(u, v)| x / 8 == u / 8 && z / 8 == v / 8));
+    }
+}
+
+/// Rows in one opaque submission can be visited in any order. Coalesce
+/// adjacent rows without padding over culled or retired neighbours.
+pub(crate) fn resident_ranges(selected: &mut [u32], ranges: &mut Vec<std::ops::Range<u32>>) {
+    ranges.clear();
+    selected.sort_unstable();
+    for &row in selected.iter() {
+        if let Some(run) = ranges.last_mut().filter(|r| r.end == row) {
+            run.end += 1;
+        } else {
+            ranges.push(row..row + 1);
+        }
+    }
+}
+
+/// A parent records only a child ID. Keep the handle alive until that
+/// parent records again, even if a different view replaces all the rows.
+#[derive(Default)]
+pub(crate) struct RowRecordings {
+    parents: Vec<(DrawListId, u64, Vec<Rc<DrawList>>)>,
+}
+
+impl RowRecordings {
+    fn begin(&mut self, cx: &Cx, parent: DrawListId) -> &mut Vec<Rc<DrawList>> {
+        let generation = cx.draw_lists[parent].recording_gen;
+        let at = self.parents.iter().position(|v| v.0 == parent).unwrap_or_else(|| {
+            self.parents.retain(|v| !cx.draw_lists.is_id_freed(v.0));
+            self.parents.push((parent, generation, Vec::new()));
+            self.parents.len() - 1
+        });
+        let (_, recorded, children) = &mut self.parents[at];
+        if *recorded != generation {
+            *recorded = generation;
+            children.clear();
+        }
+        children
+    }
+}
+
+/// A retained upload is bound to physical draw slots. A change to the
+/// order of nearby geometry must not evict the last slot of a publication
+/// just before another one reads it. Give the first use in each view a
+/// stable slot, leaving subsequent layers free to share its GPU allocation.
+pub(crate) struct ResidentRows {
+    pub(crate) rows: makepad_platform::retained_instances::RetainedInstances,
+    views: Vec<(DrawListId, Rc<DrawList>)>,
+}
+
+impl ResidentRows {
+    pub(crate) fn new(rows: makepad_platform::retained_instances::RetainedInstances) -> Self {
+        Self { rows, views: Vec::new() }
+    }
+
+    pub(crate) fn draw(&mut self, cx: &mut CxDraw, recordings: &mut RowRecordings,
+        vars: &mut DrawVars, ranges: &[std::ops::Range<u32>],
+    ) -> Area {
+        let parent = cx.get_current_draw_list_id().unwrap();
+        let at = self.views.iter().position(|(id, _)| *id == parent).unwrap_or_else(|| {
+            self.views.retain(|(id, _)| !cx.draw_lists.is_id_freed(*id));
+            self.views.push((parent, Rc::new(DrawList::new(cx.cx))));
+            self.views.len() - 1
+        });
+        let children = recordings.begin(cx.cx, parent);
+        let handle = &mut self.views[at].1;
+        // The first use owns the list exclusively. Later layers in the
+        // same recording share its allocation via the parent.
+        let mut first = Rc::get_mut(handle);
+        if let Some(child) = &mut first {
+            child.begin_always(cx);
+            cx.draw_lists[child.id()].draw_list_uniforms = cx.draw_lists[parent].draw_list_uniforms;
+        }
+        // Immediate draws may never append to an immutable slot.
+        let group = vars.append_group_id;
+        vars.append_group_id = live_id!(retained_scene_rows).0;
+        let area = cx.add_retained_instances(vars, &self.rows);
+        vars.append_group_id = group;
+        if let Area::Instance(ia) = area {
+            cx.draw_lists[ia.draw_list_id].draw_items.set_instance_ranges(ia.draw_item_id, ranges);
+        }
+        if let Some(child) = first {
+            child.end(cx);
+            children.push(handle.clone());
+        }
+        area
+    }
+}
+
+/// The actual union of the chunk's instances, including height and any
+/// parts extending beyond the cell that owns their centre.
 pub(super) struct SlabChunk {
-    pub(super) cell: (i32, i32),
     pub(super) min: Vec3f,
     pub(super) max: Vec3f,
-    pub(super) slab: [Vec<f32>; 5],
-    pub(super) slab_alpha: [Vec<f32>; 5],
+}
+
+#[derive(Default)]
+pub(super) struct SlabStream {
+    pub(super) rows: Option<ResidentRows>,
+    pub(super) chunks: Vec<(usize, std::ops::Range<u32>)>,
+    pub(super) ranges: Vec<std::ops::Range<u32>>,
+}
+
+impl SlabStream {
+    pub(super) fn select(&mut self, visible: &[bool]) -> bool {
+        self.ranges.clear();
+        for (i, rows) in &self.chunks {
+            if !visible[*i] { continue; }
+            if let Some(run) = self.ranges.last_mut().filter(|r| r.end == rows.start) {
+                run.end = rows.end;
+            } else {
+                self.ranges.push(rows.clone());
+            }
+        }
+        !self.ranges.is_empty()
+    }
+
+    pub(super) fn draw(&mut self, cx: &mut Cx3d, recordings: &mut RowRecordings, vars: &mut DrawVars) {
+        if let Some(rows) = &mut self.rows {
+            rows.draw(cx, recordings, vars, &self.ranges);
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

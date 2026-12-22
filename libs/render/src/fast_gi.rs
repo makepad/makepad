@@ -492,6 +492,8 @@ pub(crate) struct FastGi {
     receivers: GiReceivers,
     screen_fill: Option<Box<GiScreenFill>>,
     pub(crate) last_scene_origin: Vec3f,
+    /// The scene draw list's transform (stage and render origin) at the last scene draw.
+    last_scene_transform: Mat4f,
     /// Idle voxel builder; None while a job owns it.
     voxels:Option<Box<VoxelWorld>>,
     voxel_job:Option<VoxelJob>,
@@ -532,6 +534,8 @@ pub(crate) struct FastGi {
     pub(crate) meshes:MeshCache,
     /// This view's screen AO, independent of the probe field.
     ao:CortaoPass,
+    /// The view space of its depth -> the scene's world, once `run_screen_ao` ran this frame.
+    ao_world_from_view:Option<Mat4f>,
     /// Lazily generated once per ray count (16 and 32).
     ao_tables:[Option<CortaoTable>;2],
     /// The settled world's frozen ambient cubes (settled_gi.rs): baked
@@ -540,9 +544,9 @@ pub(crate) struct FastGi {
     pub stats:GiStats,
 }
 impl Default for FastGi {
-    fn default()->Self{Self{scene_time:None,mode:GiMode::Off,config:GiConfig::default(),debug:GiDebug::Off,linear_albedo:false,emission_gain:1.0,gpu:None,probe_counts:diagnostics::ProbeCounts::default(),retired:Vec::new(),screen:None,receivers:GiReceivers::default(),screen_fill:None,last_scene_origin:Vec3f::default(),voxels:None,voxel_job:None,generation:0,
+    fn default()->Self{Self{scene_time:None,mode:GiMode::Off,config:GiConfig::default(),debug:GiDebug::Off,linear_albedo:false,emission_gain:1.0,gpu:None,probe_counts:diagnostics::ProbeCounts::default(),retired:Vec::new(),screen:None,receivers:GiReceivers::default(),screen_fill:None,last_scene_origin:Vec3f::default(),last_scene_transform:Mat4f::identity(),voxels:None,voxel_job:None,generation:0,
         scene_key:None,scene_center:None,pending_scene:None,scene_bounds:Default::default(),has_scene:false,requested:Vec::new(),committed:Vec::new(),cascades:Vec::new(),
-        controller:BatchController::default(),frame_times:FrameTimes::default(),stage_samples:Default::default(),batch:Vec::new(),frame:0,transport_key:None,shadow_faces:Default::default(),shadow_touched:Vec::new(),producer_recording:None,awake:None,wake_counts:WakeCounts::default(),recentred:None,scene_stale:false,center:None,worker_failed:false,meshes:MeshCache::default(),ao:CortaoPass::default(),ao_tables:[None,None],settled:Default::default(),stats:GiStats::default()}}
+        controller:BatchController::default(),frame_times:FrameTimes::default(),stage_samples:Default::default(),batch:Vec::new(),frame:0,transport_key:None,shadow_faces:Default::default(),shadow_touched:Vec::new(),producer_recording:None,awake:None,wake_counts:WakeCounts::default(),recentred:None,scene_stale:false,center:None,worker_failed:false,meshes:MeshCache::default(),ao:CortaoPass::default(),ao_world_from_view:None,ao_tables:[None,None],settled:Default::default(),stats:GiStats::default()}}
 }
 impl FastGi {
     pub(crate) fn set_scene_time(&mut self, cx: &mut Cx, time: Option<f32>) {
@@ -1362,11 +1366,23 @@ impl FastGi {
     pub(crate) fn screen_ao_draws_ready(&self)->bool { self.ao.draws_ready() }
     pub(crate) fn screen_ao_pending(&self)->bool { self.ao.pipelines_pending() }
 
+    /// The camera (in `pass`) and scene transform the scene is about to be drawn with: the
+    /// screen AO made from the last frame's depth moves to where they show its surfaces.
+    pub(crate) fn set_scene_view(&mut self,cx:&mut Cx,pass:DrawPassId,scene:Mat4f) {
+        self.last_scene_transform=scene;
+        let Some(world_from_view)=self.ao_world_from_view.take() else {return};
+        let uniforms=&cx.passes[pass].pass_uniforms;
+        let clip_from_world=Mat4f::mul(&uniforms.camera_projection,&Mat4f::mul(&uniforms.camera_view,&scene));
+        self.ao.follow_camera(cx,&Mat4f::mul(&clip_from_world,&world_from_view));
+    }
+
     /// Run CORTAO over `depth` (the scene pass's hardware depth, holding the
     /// PREVIOUS frame) as child passes of `scene_pass`; returns visibility in
     /// red at the frame's size (the chain itself may run at half size). The scene pass's camera
-    /// uniforms still hold the matrices that depth was drawn with.
+    /// uniforms still hold the matrices that depth was drawn with; `set_scene_view` brings
+    /// the result to this frame's.
     pub fn run_screen_ao(&mut self,cx:&mut Cx2d,scene_pass:DrawPassId,depth:&Texture,size:DVec2,params:crate::renderer::ScreenAoParams,contact:crate::cortao::CortaoContact,near:Option<crate::cortao::CortaoNearLight>)->Option<Texture> {
+        self.ao_world_from_view=None;
         let uniforms=&cx.passes[scene_pass].pass_uniforms;
         let p=uniforms.camera_projection;
         // Nothing is drawn before the first frame (no projection yet).
@@ -1376,12 +1392,14 @@ impl FastGi {
         let rays=params.tier.rays();
         let table=self.ao_tables[usize::from(rays==32)].get_or_insert_with(||CortaoTable::new(cx.cx,rays));
         self.ao.set_near_light(near);
+        self.ao.set_follow_camera(true);
         let output=self.ao.run(cx,&CortaoInput{
             size,depth,depth_frame:CortaoDepth::Previous,camera,tier:params.tier,
             config:CortaoConfig{radius:params.radius,resolution:params.resolution,contact,..Default::default()},
             frame:params.frame,history:params.history,reset:params.reset,table,
         },scene_pass);
         self.stats.ao_gpu_ms=self.ao.gpu_ms();
+        self.ao_world_from_view=output.is_some().then(||camera.scene_from_view(&self.last_scene_transform));
         output.map(|CortaoOutput::Visibility(texture)|texture)
     }
 

@@ -5,9 +5,9 @@
 //! occlusion baked from lightmap-UV space, with the header's conservative
 //! rasterizer, hierarchical interpolation passes, weighting kernel and
 //! validity handling ported 1:1 and the OpenGL renderer replaced by a small
-//! software rasterizer. This is the DEFAULT atlas evaluator (see
-//! [`crate::ao_atlas::AoBakerKind`]); [`dedup_twins`] is the engine's own
-//! preprocessing, run by `bake_into` before charts are grown.
+//! software rasterizer. This answers the atlas's texels
+//! ([`crate::ao_atlas`]); [`dedup_twins`] is its own preprocessing, run by
+//! `bake_into` before charts are grown.
 //!
 //! # Art knobs (env vars, also `ao-bake --lm-strength/--lm-gamma`)
 //!

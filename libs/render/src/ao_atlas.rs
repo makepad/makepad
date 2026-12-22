@@ -26,17 +26,16 @@
 //! # The evaluator
 //!
 //! WHERE the texels live is this module's job; HOW DARK each one is belongs
-//! to a selectable engine ([`AoBakerKind`]): ports of ands/lightmapper (the
-//! default), Fewes/BakerBoy and prideout/aobaker, chosen per bake via
-//! `AO_BAKER`. Each engine runs its OWN twin-dedup + orientation
-//! preprocessing, port-verbatim — the engines were picked from their ports'
-//! comparison bakes, and this pipeline reproduces those bakes rather than
-//! unifying them.
+//! to [`crate::ao_lightmapper`], ands/lightmapper's hemicube renderer:
+//! rasterized sky visibility with backface validity, cosine kernel,
+//! example.c's dilate/smooth post chain and display gamma. It answers by
+//! rendering the scene the way the player sees it, so interpenetrating kit
+//! joints are rejected by the validity gate instead of shading as false
+//! creases.
 
 use makepad_draw::{
     makepad_math::*,
     makepad_platform::thread::{TaskPool},
-    Cx,
 };
 
 /// Texels per world unit of triangle edge. Kenney props are authored around
@@ -70,97 +69,6 @@ pub const MODEL_TEXELS_PER_UNIT: f32 = 64.0;
 /// silently dropping models.
 pub const ATLAS_MAX: usize = 1024;
 
-/// Which engine answers "how dark is this texel" for the atlas bake.
-///
-/// Three ports of reference bakers, selected once per bake from the
-/// `AO_BAKER` env var (or a thread-local override for tests):
-///
-/// * `lightmapper` — [`crate::ao_lightmapper`], ands/lightmapper's hemicube
-///   renderer: rasterized sky visibility with backface validity, cosine
-///   kernel, example.c's dilate/smooth post chain and display gamma. THE
-///   DEFAULT: the only evaluator whose occlusion answer comes from rendering
-///   the scene the way the player sees it, so interpenetrating kit joints
-///   are rejected by the validity gate instead of shading as false creases.
-/// * `bakerboy` — [`crate::bakerboy`], Fewes/BakerBoy's directional
-///   depth-map gather: shadow-mapping over a Fibonacci sphere with PCF and
-///   the `saturate(4x)` output curve.
-/// * `aobaker` — [`crate::aobaker_port`], prideout/aobaker's ray integral:
-///   256 uniform-sphere rays, any hit at any distance occludes.
-///
-/// The old in-house per-texel evaluator (AoSampler's contact-falloff
-/// hemisphere) is deleted from the atlas path; the sampler machinery itself
-/// remains for the consumers that want contact AO ([`crate::bake`], the
-/// ground drape, vertex bakes).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum AoBakerKind {
-    Lightmapper,
-    BakerBoy,
-    Aobaker,
-}
-
-thread_local! {
-    /// Per-thread evaluator override. The env var is process-global: while it
-    /// is set, every concurrent `bake_into` in the process changes evaluator —
-    /// in a parallel test run that is a race. Tests bake on the calling
-    /// thread, so a thread-local switch is the exact scope they mean.
-    static THREAD_BAKER: std::cell::Cell<Option<AoBakerKind>> =
-        const { std::cell::Cell::new(None) };
-}
-
-/// Override the evaluator for bakes on THIS thread (`None` = back to the
-/// `AO_BAKER` env var / default). Test scaffolding.
-pub fn set_thread_baker(kind: Option<AoBakerKind>) {
-    THREAD_BAKER.with(|b| b.set(kind));
-}
-
-impl AoBakerKind {
-    /// The evaluator for this bake: thread override, else `AO_BAKER`
-    /// (`lightmapper` when unset — the default), read ONCE per bake on the
-    /// calling thread.
-    pub fn current() -> Self {
-        if let Some(k) = THREAD_BAKER.with(|b| b.get()) {
-            return k;
-        }
-        match std::env::var("AO_BAKER").as_deref() {
-            Ok("bakerboy") => AoBakerKind::BakerBoy,
-            Ok("aobaker") => AoBakerKind::Aobaker,
-            Ok("lightmapper") | Err(_) => AoBakerKind::Lightmapper,
-            Ok(other) => {
-                eprintln!("AO_BAKER={other}: unknown evaluator, using lightmapper");
-                AoBakerKind::Lightmapper
-            }
-        }
-    }
-
-    pub fn name(self) -> &'static str {
-        match self {
-            AoBakerKind::Lightmapper => "lightmapper",
-            AoBakerKind::BakerBoy => "bakerboy",
-            AoBakerKind::Aobaker => "aobaker",
-        }
-    }
-}
-
-/// Rays per texel.
-///
-/// 10 was a runtime budget and it was the visible defect: occlusion quantised
-/// to 1/10, so a smooth corner came out in steps and read as triangular
-/// banding across every wall. The bake is offline now, so this costs the tool
-/// seconds and the player nothing.
-pub const ATLAS_RAYS: usize = crate::ao::AO_RAYS_OFFLINE;
-
-/// Sub-samples per texel, spread across the texel's own AREA and averaged
-/// over every triangle that touches the texel.
-///
-/// Sampling the centre alone is the standard mistake twice over. Within a
-/// triangle it puts every sample on a perfect lattice, so error between
-/// neighbours is correlated and shows as structure — facets and banding —
-/// rather than noise that averages away. And low-poly trim is routinely
-/// SMALLER than a texel: under one centre sample per texel, whichever tiny
-/// face happened to rasterise first stamped its value over its neighbours',
-/// which is where the bright speckles on dark window reveals came from.
-pub const TEXEL_SUBSAMPLES: usize = 4;
-
 /// A growable atlas SHARED by every model in a pack.
 ///
 /// Granularity is the whole point. An atlas per mesh would mean a texture per
@@ -185,11 +93,6 @@ pub struct AoAtlas {
     /// without this it was measured using 4% of it, which put a whole facade
     /// on ~30 texels and every window frame on fractions of one.
     pub fill: bool,
-    /// Which evaluator answered the texels ([`AoBakerKind::name`]), and its
-    /// accumulated wall clock across every model baked into this atlas —
-    /// the tool's timing line reads these.
-    pub bake_evaluator: &'static str,
-    pub bake_seconds: f64,
     /// Shelf allocator state: current row origin and its height.
     shelf_x: usize,
     shelf_y: usize,
@@ -204,8 +107,6 @@ impl AoAtlas {
             size,
             overflowed: 0,
             fill: false,
-            bake_evaluator: "",
-            bake_seconds: 0.0,
             shelf_x: 0,
             shelf_y: 0,
             shelf_h: 0,
@@ -341,35 +242,19 @@ const CHART_WELD: f64 = 1.0e-5;
 /// bilinear can reach from a sample point half a texel inside the chart; the
 /// second texel the old value carried was pure padding, and on the small
 /// charts low-poly art is mostly made of it was a third of the area.
-pub(crate) const GUTTER: usize = 1;
-
-/// Sub-texel sample offsets, shared with the reference evaluator so both
-/// rasterise the exact same coverage. Rotated-grid: no two share a row or
-/// column, so gradients in any direction get four distinct positions rather
-/// than an aligned lattice.
-pub(crate) const TEXEL_SUB_OFFSETS: [(f32, f32); TEXEL_SUBSAMPLES] =
-    [(0.375, 0.125), (0.875, 0.375), (0.125, 0.625), (0.625, 0.875)];
+const GUTTER: usize = 1;
 
 /// A group of adjacent triangles sharing one continuous mapping.
-///
-/// `pub(crate)` for the reference evaluator ([`crate::ao_reference`]), which
-/// must rasterise the SAME charts so its atlas diffs texel-for-texel.
-pub(crate) struct Chart {
-    pub(crate) tris: Vec<usize>,
+struct Chart {
+    tris: Vec<usize>,
     /// Corner positions of each of `tris`, in texels of this chart's block.
-    pub(crate) tex: Vec<[[f32; 2]; 3]>,
+    tex: Vec<[[f32; 2]; 3]>,
     /// Size in texels, gutter included.
-    pub(crate) w: usize,
-    pub(crate) h: usize,
-    /// Where it landed in the atlas. `pub(crate)` for the BakerBoy port
-    /// ([`crate::bakerboy`]), which assembles and dilates the FULL atlas
-    /// image (its dilation crosses chart boundaries by design) and so needs
-    /// to know where each chart's block sits.
-    pub(crate) x: usize,
-    pub(crate) y: usize,
-    /// Which texels of the block are this chart's, gutter included. Charts
-    /// nest, so one chart's block can hold parts of its neighbours.
-    pub(crate) owned: Vec<bool>,
+    w: usize,
+    h: usize,
+    /// Where it landed in the atlas.
+    x: usize,
+    y: usize,
 }
 
 fn face_normal(a: Vec3f, b: Vec3f, c: Vec3f) -> Vec3f {
@@ -454,27 +339,16 @@ fn lay_out_charts(atlas: &mut AoAtlas, positions: &[Vec3f], indices: &[u32]) -> 
         let middle = [atlas.size as f32 * 0.5; 2];
         let tris: Vec<usize> = (0..charting.triangle_chart.len()).collect();
         let tex = vec![[middle; 3]; tris.len()];
-        let chart = Chart { tris, tex, w: 0, h: 0, x: 0, y: 0, owned: Vec::new() };
+        let chart = Chart { tris, tex, w: 0, h: 0, x: 0, y: 0 };
         return vec![chart];
     };
     let (origin_x, origin_y) = atlas.alloc_rect(layout.width as usize, layout.height as usize);
-    let gutter = GUTTER as i64;
     let mut charts = Vec::with_capacity(charting.charts.len());
     for (source, placed) in charting.charts.iter().zip(&layout.placements) {
         let (mw, mh) = (placed.mask.width as usize, placed.mask.height as usize);
         let (w, h) = (mw + 2 * GUTTER, mh + 2 * GUTTER);
-        let mut owned = vec![false; w * h];
-        for row in 0..placed.mask.height {
-            for &(first, last) in placed.mask.row(row) {
-                for y in row as i64..=row as i64 + 2 * gutter {
-                    for x in first as i64..=last as i64 + 2 * gutter {
-                        owned[y as usize * w + x as usize] = true;
-                    }
-                }
-            }
-        }
         let tris: Vec<usize> = source.triangles.iter().map(|&t| t as usize).collect();
-        let (left, top) = (placed.x as f64 - gutter as f64, placed.y as f64 - gutter as f64);
+        let (left, top) = (placed.x as f64 - GUTTER as f64, placed.y as f64 - GUTTER as f64);
         let tex = tris
             .iter()
             .map(|&t| {
@@ -491,7 +365,6 @@ fn lay_out_charts(atlas: &mut AoAtlas, positions: &[Vec3f], indices: &[u32]) -> 
             h,
             x: origin_x + placed.x as usize - GUTTER,
             y: origin_y + placed.y as usize - GUTTER,
-            owned,
         });
     }
     charts
@@ -606,40 +479,13 @@ fn bake_into_authored_inner(
     // the sampler. Callers must pre-size the atlas to its final size.
     let size_in = atlas.size;
 
-    // WHICH ENGINE answers the texels — read once, on the calling thread —
-    // and that engine's own preprocessing, port-verbatim: each reference
-    // baker was validated end to end with its own twin-dedup + orientation
-    // pass in front of this chart machinery, and the pipelines here
-    // reproduce those validated bakes rather than sharing one
-    // reinterpretation. (Kenney's modular kits author every face twice with
-    // opposite winding; all three ports collapse the pairs to one
-    // consistently-oriented triangle per surface, each by its own method.)
-    let baker = AoBakerKind::current();
-    let t_bake = Cx::monotonic_now();
-    match baker {
-        AoBakerKind::Lightmapper => {
-            // The port tool's dedup: keep the FIRST twin of each coincident
-            // pair, then orient every kept triangle by majority-parity —
-            // flip the winding of any face whose front stares into matter.
-            // (The tool also rebuilt flat normals afterwards; unnecessary
-            // here — the chart machinery keys on winding face normals and
-            // the hemicube bake runs LM_NONE, so the authored vertex
-            // normals pass through untouched for the renderer's lighting.)
-            crate::ao_lightmapper::dedup_twins(
-                positions,
-                authored.unwrap_or(normals),
-                indices,
-                min,
-                max,
-            );
-        }
-        AoBakerKind::BakerBoy => {
-            crate::bakerboy::dedup_double_sided(positions, normals, indices, min, max);
-        }
-        AoBakerKind::Aobaker => {
-            crate::aobaker_port::dedup_double_sided(positions, indices, min, max);
-        }
-    }
+    // Kenney's modular kits author every face twice with opposite winding:
+    // keep the FIRST twin of each coincident pair, then orient every kept
+    // triangle by majority-parity (flip the winding of any face whose front
+    // stares into matter). The chart machinery keys on winding face normals,
+    // so the authored vertex normals pass through untouched for the
+    // renderer's lighting.
+    crate::ao_lightmapper::dedup_twins(positions, authored.unwrap_or(normals), indices, min, max);
 
     let tri_count = indices.len() / 3;
     if tri_count == 0 || positions.is_empty() {
@@ -651,95 +497,9 @@ fn bake_into_authored_inner(
         };
     }
 
-    // The occluder set is the ORIGINAL indexed mesh plus a virtual ground.
-    let mut occ_pos = positions.clone();
-    let mut occ_idx = indices.clone();
-    let gx = (max.x - min.x).max(max.z - min.z) * 2.0 + 1.0;
-    let base = occ_pos.len() as u32;
-    let y = min.y;
-    let cx = (min.x + max.x) * 0.5;
-    let cz = (min.z + max.z) * 0.5;
-    occ_pos.extend_from_slice(&[
-        Vec3f { x: cx - gx, y, z: cz - gx },
-        Vec3f { x: cx + gx, y, z: cz - gx },
-        Vec3f { x: cx + gx, y, z: cz + gx },
-        Vec3f { x: cx - gx, y, z: cz + gx },
-    ]);
-    occ_idx.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
-
-    // Grid spans the ground quad too; reach stays keyed to the model.
-    let (mut occ_min, mut occ_max) = (min, max);
-    for p in &occ_pos {
-        occ_min.x = occ_min.x.min(p.x);
-        occ_min.y = occ_min.y.min(p.y);
-        occ_min.z = occ_min.z.min(p.z);
-        occ_max.x = occ_max.x.max(p.x);
-        occ_max.y = occ_max.y.max(p.y);
-        occ_max.z = occ_max.z.max(p.z);
-    }
-    // Rays divided across the subsamples, so a texel's total budget stays
-    // ATLAS_RAYS: position jitter buys its decorrelation with rays the single
-    // centre sample was spending on directions it had already covered.
-    let sampler = crate::ao::AoSampler::with_reach(
-        &occ_pos, &occ_idx, occ_min, occ_max, min, max,
-        (ATLAS_RAYS / TEXEL_SUBSAMPLES).max(32), tri_count,
-    );
-
     let charts = lay_out_charts(atlas, positions, indices);
 
-    // --- Evaluate the charts with the selected engine ----------------------
-    // aobaker answers per chart, in parallel, with the machinery's
-    // chart-local dilation; BakerBoy is DIRECTION-major — one ortho depth
-    // map per direction serves every texel — so it takes the whole chart set
-    // at once and hands back the same per-chart blocks (its gutter fill is
-    // BakerBoy's own atlas-wide dilation); the lightmapper renders hemicubes
-    // from lightmap-uv space, so it runs AFTER the uv emission below and
-    // writes the atlas there.
-    let chart_px: Vec<Vec<u8>> = match baker {
-        AoBakerKind::Aobaker => {
-            let params = crate::aobaker_port::AobakerParams::from_env();
-            let pos: &[Vec3f] = positions;
-            let nrm: &[Vec3f] = normals;
-            let idx: &[u32] = indices;
-            let charts_ref = &charts;
-            let sampler = &sampler;
-            let (occ_pos, occ_idx) = (&occ_pos, &occ_idx);
-            let mut out: Vec<Vec<u8>> = vec![Vec::new(); charts.len()];
-            let (tx, rx) = std::sync::mpsc::channel();
-            let work = |ci: usize| {
-                let bytes = crate::aobaker_port::bake_aobaker_chart(
-                    &charts_ref[ci], sampler, occ_pos, occ_idx, pos, nrm, idx, &params,
-                );
-                let _ = tx.send((ci, bytes));
-            };
-            match pool {
-                Some(pool) => pool.fan_out(charts.len(), work),
-                None => (0..charts.len()).for_each(work),
-            }
-            drop(tx);
-            for (ci, bytes) in rx {
-                out[ci] = bytes;
-            }
-            out
-        }
-        AoBakerKind::BakerBoy => crate::bakerboy::bake_all_charts(
-            &charts, atlas.size, positions, normals, indices, min, max, pool,
-        ),
-        AoBakerKind::Lightmapper => Vec::new(),
-    };
-
     let sz = atlas.size;
-    if !chart_px.is_empty() {
-        for (ci, c) in charts.iter().enumerate() {
-            for ty in 0..c.h {
-                for tx in 0..c.w {
-                    if c.owned[ty * c.w + tx] {
-                        atlas.pixels[(c.y + ty) * sz + c.x + tx] = chart_px[ci][ty * c.w + tx];
-                    }
-                }
-            }
-        }
-    }
 
     // Ground AO is RETIRED (user call, 2026-08-12): the drape that consumed
     // this plane sliced legs and floated on uneven ground; ambient grounding
@@ -751,7 +511,7 @@ fn bake_into_authored_inner(
 
     // --- Emit geometry: one vertex per (source vertex, chart, uv) -----------
     // The uv is in the key because two fans touching at one vertex of a chart
-    // are mapped apart. Triangles are in input order, as the bakers expect.
+    // are mapped apart. Triangles are in input order, as the baker expects.
     let mut out_pos = Vec::with_capacity(positions.len());
     let mut out_nrm = Vec::with_capacity(positions.len());
     let mut source_vertex: Vec<u32> = Vec::with_capacity(positions.len());
@@ -785,7 +545,7 @@ fn bake_into_authored_inner(
         }
     }
 
-    // --- Lightmapper engine: hemicubes rendered from the emitted uvs -------
+    // --- Occlusion: hemicubes rendered from the emitted uvs -------
     // The port's `--sidecars` bake — example.c's AO parameters with the
     // Lambertian cosine kernel, the open-sky rescale, its dilate/smooth/
     // dilate post chain run to fixpoint, and its display gamma — with ONE
@@ -803,7 +563,7 @@ fn bake_into_authored_inner(
     // carries the OTHER side's authored normals.
     // Two art knobs on top (documented in `ao_lightmapper`):
     // `AO_LM_STRENGTH` and `AO_LM_GAMMA`.
-    if baker == AoBakerKind::Lightmapper {
+    {
         let lm_nrm: Vec<Vec3f> = {
             let mut n = out_nrm.clone();
             for t in 0..out_idx.len() / 3 {
@@ -1149,8 +909,6 @@ fn bake_into_authored_inner(
         // else: nothing rasterised a single valid texel — leave the atlas
         // white (neutral) rather than black.
     }
-    atlas.bake_evaluator = baker.name();
-    atlas.bake_seconds += Cx::monotonic_now() - t_bake;
 
     *positions = out_pos;
     *normals = out_nrm;
@@ -1194,8 +952,8 @@ mod tests {
             v(-4.0, 0.0, -4.0), v(4.0, 0.0, -4.0), v(4.0, 0.0, 4.0), v(-4.0, 0.0, 4.0),
         ];
         let mut n = vec![v(0.0, 1.0, 0.0); 4];
-        // Winding agrees with the authored facing (floor up): the engines
-        // orient open sheets by their winding, so a fixture whose winding
+        // Winding agrees with the authored facing (floor up): the baker
+        // orients open sheets by their winding, so a fixture whose winding
         // lies about its side would bake the underside.
         let mut i = vec![0, 2, 1, 0, 3, 2];
         let base = p.len() as u32;
@@ -1492,12 +1250,7 @@ mod ao_truth_suite {
         // --model sets fill): the fixtures assert per-face values, which
         // need more than a texel or two per face.
         at.fill = true;
-        // The suite's numeric contracts are calibrated against the DEFAULT
-        // evaluator; pin it so a stray AO_BAKER in the environment cannot
-        // change what is being asserted.
-        set_thread_baker(Some(AoBakerKind::Lightmapper));
         let baked = bake_into(&mut at, &mut p, &mut n, &mut i, lo, hi);
-        set_thread_baker(None);
         (at, p, baked.ao_uv, i)
     }
 

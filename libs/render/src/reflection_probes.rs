@@ -164,6 +164,8 @@ pub struct ReflectionProbes {
     packed_rev: Option<u64>,
     revision: u64,
     active: [f32; ACTIVE_PROBES],
+    /// The scene seen from the places the host declared (scene_captures.rs).
+    pub(crate) captures: crate::scene_captures::SceneCaptures,
 }
 
 impl ReflectionProbes {

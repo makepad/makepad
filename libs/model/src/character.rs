@@ -1,13 +1,9 @@
 //! Parametric character generator: the `character {...}` program macro.
 //!
-//! One spec (body type, face, hair, outfit layers, accessories, colours)
-//! expands into ordinary model operations: a skinned body built from ring
-//! tubes with analytic weights, a face on bones (jaw, eyes, lids, brows,
-//! mouth corners), hair and clothing shells that share the body's weights,
-//! rigid gear on joints and sockets, PBR materials with procedural textures,
-//! and a keyframed animation set (locomotion, air, crouch, strafe, aim,
-//! fire/reload, hits, deaths, emotes, fighting). The result is an ordinary
-//! compiled character: `game.character({model})` drives it.
+//! Full characters use the connected humanoid surface, fitted patterns,
+//! shape keys and animation library. The character contract keeps its
+//! 44-joint layout, outfit layers and named sockets. Mesh-free authored
+//! rigs and the first-person grip solver keep their own bind dimensions.
 //!
 //! Characters face -Z, Y up; the character's right is +X and `_l` joints
 //! sit at -X, the same basis as the humanoid template. The rest pose is an
@@ -15,11 +11,11 @@
 //! rotations are expressed in world-aligned parent frames.
 use makepad_csg_math::portable::PortableFloat;
 #[path = "character_body.rs"]
-mod body;
+pub(crate) mod body;
 #[path = "character_head.rs"]
 mod head;
 #[path = "character_gear.rs"]
-mod gear;
+pub(crate) mod gear;
 #[path = "character_clips.rs"]
 pub mod clips;
 #[path = "character_fps.rs"]
@@ -43,12 +39,8 @@ pub const CHARACTER_JOINTS: [(&str, Option<usize>); 44] = [
     ("thumb_1_r", Some(12)), ("thumb_2_r", Some(36)), ("index_1_r", Some(12)), ("index_2_r", Some(38)), ("fingers_1_r", Some(12)), ("fingers_2_r", Some(40)),
     ("hair_1", Some(4)), ("hair_2", Some(42)),
 ];
-/// Bumped whenever generated geometry, materials or clips change, so
-/// content-addressed caches of script characters rebuild. 42: portable
-/// transcendentals (`makepad_csg_math::portable`), the same bits on every
-/// platform. 43: the `tread` and `swim` clips. 44: first-person arms close
-/// the thumb onto the handle. 45: the support forearm is a driven part.
-pub const CHARACTER_GENERATOR_VERSION: i64 = 45;
+/// Part of the content key for character and first-person products.
+pub const CHARACTER_GENERATOR_VERSION: i64 = 59;
 
 pub fn joint_index(name: &str) -> u32 { CHARACTER_JOINTS.iter().position(|j| j.0 == name).unwrap_or_else(|| panic!("joint {name}")) as u32 }
 pub(crate) fn j(name: &str) -> u32 { joint_index(name) }
@@ -56,10 +48,10 @@ pub(crate) fn j(name: &str) -> u32 { joint_index(name) }
 // ── spec ────────────────────────────────────────────────────────────────
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Tex { Plain, Skin, Fabric, Knit, Denim, Leather, Nylon, Rubber, Metal, Plastic, Camo, Check, Hair, Glossy, Emissive }
+pub enum Tex { Plain, Skin, Fabric, Knit, Denim, Leather, Nylon, Rubber, Metal, Plastic, Camo, Check, Hair, Glossy, Emissive, Linen, PrintedLinen }
 impl Tex {
     fn parse(s: &str) -> Option<Tex> {
-        Some(match s { "plain" => Tex::Plain, "skin" => Tex::Skin, "fabric" | "cotton" | "cloth" => Tex::Fabric, "knit" | "wool" => Tex::Knit, "denim" => Tex::Denim,
+        Some(match s { "plain" => Tex::Plain, "skin" => Tex::Skin, "fabric" | "cotton" | "cloth" => Tex::Fabric, "linen" => Tex::Linen, "printed_linen" => Tex::PrintedLinen, "knit" | "wool" => Tex::Knit, "denim" => Tex::Denim,
             "leather" => Tex::Leather, "nylon" | "cordura" | "tactical" => Tex::Nylon, "rubber" => Tex::Rubber, "metal" => Tex::Metal, "plastic" | "polymer" => Tex::Plastic,
             "camo" => Tex::Camo, "check" | "shemagh" | "plaid" => Tex::Check, "hair" => Tex::Hair, "glossy" | "visor" | "glass" => Tex::Glossy, "glow" | "emissive" => Tex::Emissive, _ => return None })
     }
@@ -227,9 +219,10 @@ impl CharacterSpec {
         let f = |o: Option<&T>, k: &str, d: f64, lo: f64, hi: f64| o.and_then(|o| o.get(k)).and_then(|x| x.num()).unwrap_or(d).clamp(lo, hi);
         let t = |o: Option<&T>, k: &str, d: &str| o.and_then(|o| o.get(k)).and_then(|x| x.text()).unwrap_or_else(|| d.to_string());
         let c = |o: Option<&T>, k: &str| o.and_then(|o| o.get(k)).and_then(|x| x.color());
-        let stylize = f(Some(v), "stylize", 0.25, 0., 1.);
+        let mesh = v.get("mesh").and_then(|x| x.boolean()).unwrap_or(true);
+        let stylize = f(Some(v), "stylize", if mesh { 0. } else { 0.25 }, 0., 1.);
         let height = f(Some(v), "height", 1.8, 0.4, 4.);
-        let heads = f(Some(v), "heads", mix(7.2, 2.8, stylize), 2., 9.);
+        let heads = f(Some(v), "heads", mix(if mesh && v.get("stylize").is_none() { 7.55 } else { 7.2 }, 2.8, stylize), 2., 9.);
         let skin = c(Some(v), "skin").unwrap_or(hex("#e0ac8a"));
         let primary = c(colors, "primary").unwrap_or(hex("#3a5ba0"));
         let secondary = c(colors, "secondary").unwrap_or(hex("#2b2f38"));
@@ -271,7 +264,7 @@ impl CharacterSpec {
             hand_style: t(Some(v), "hands", if stylize > 0.6 { "mitten" } else { "fingers" }),
             material_base: v.get("material_base").and_then(|x| x.num()).map_or(1, |b| b.clamp(1., 400.) as u32),
             fighter: v.get("fighter").and_then(|x| x.boolean()).unwrap_or(false),
-            mesh: v.get("mesh").and_then(|x| x.boolean()).unwrap_or(true),
+            mesh,
             outfit, primary, secondary, accent, clips, warnings,
         })
     }
@@ -285,7 +278,7 @@ impl CharacterSpec {
 pub(crate) struct MatDef { pub color: [f64; 3], pub color2: Option<[f64; 3]>, pub tex: Tex, pub rough: f64, pub metal: f64, pub emissive: f64, pub scale: f64 }
 impl MatDef {
     pub fn new(color: [f64; 3], tex: Tex) -> Self {
-        let (rough, metal) = match tex { Tex::Skin => (0.5, 0.), Tex::Fabric | Tex::Knit | Tex::Denim => (0.88, 0.), Tex::Leather => (0.62, 0.), Tex::Nylon => (0.8, 0.), Tex::Rubber => (0.92, 0.),
+        let (rough, metal) = match tex { Tex::Skin => (0.5, 0.), Tex::Fabric | Tex::Linen | Tex::PrintedLinen | Tex::Knit | Tex::Denim => (0.88, 0.), Tex::Leather => (0.62, 0.), Tex::Nylon => (0.8, 0.), Tex::Rubber => (0.92, 0.),
             Tex::Metal => (0.32, 0.9), Tex::Plastic => (0.45, 0.), Tex::Camo => (0.85, 0.), Tex::Check => (0.86, 0.), Tex::Hair => (0.58, 0.), Tex::Glossy => (0.08, 0.2), Tex::Emissive => (0.4, 0.), Tex::Plain => (0.6, 0.) };
         Self { color, color2: None, tex, rough, metal, emissive: if tex == Tex::Emissive { 3. } else { 0. }, scale: 1. }
     }
@@ -313,7 +306,7 @@ impl Mats {
                 let s = m.scale;
                 match m.tex {
                     Tex::Skin => ([1.; 4], Some((PatternKind::Perlin, [(c[0] * 1.02).min(1.), c[1] * 0.86, c[2] * 0.82], c, [18. * s, 18. * s], 0.25))),
-                    Tex::Fabric => ([1.; 4], Some((PatternKind::Stripes, dk(0.95), c, [640. * s, 640. * s], 0.06))),
+                    Tex::Fabric | Tex::Linen | Tex::PrintedLinen => ([1.; 4], Some((PatternKind::Stripes, dk(0.95), c, [640. * s, 640. * s], 0.06))),
                     Tex::Knit => ([1.; 4], Some((PatternKind::Yarn, dk(0.82), c, [48. * s, 48. * s], 0.5))),
                     // Twill in its own darker shade (a layer's colour2 is its trim, not the weave).
                     Tex::Denim => ([1.; 4], Some((PatternKind::Stripes, dk(0.82), c, [700. * s, 700. * s], 0.08))),
@@ -321,7 +314,6 @@ impl Mats {
                     Tex::Nylon => ([1.; 4], Some((PatternKind::Checker, dk(0.93), c, [420. * s, 420. * s], 0.12))),
                     Tex::Rubber => ([1.; 4], Some((PatternKind::Noise, dk(0.85), c, [160. * s, 160. * s], 0.6))),
                     Tex::Metal => ([1.; 4], Some((PatternKind::Fbm, dk(0.82), c, [10. * s, 10. * s], 0.25))),
-                    Tex::Plastic => ([1.; 4], Some((PatternKind::Fbm, dk(0.88), c, [24. * s, 24. * s], 0.35))),
                     Tex::Camo => ([1.; 4], Some((PatternKind::Camo, c2.unwrap_or(dk(0.5)), c, [5. * s, 5. * s], 0.25))),
                     // Woven check (shemagh): a coarse two-colour grid.
                     Tex::Check => ([1.; 4], Some((PatternKind::Checker, c2.unwrap_or(dk(0.6)), c, [180. * s, 180. * s], 0.04))),
@@ -342,7 +334,7 @@ impl Mats {
                 // Skin gets only a whisper of relief from its mottle (pores and soft
                 // unevenness catch the light); a stronger derive reads as lumps.
                 let bump = if m.tex == Tex::Skin { 0.05 } else { bump };
-                if bump > 0. && matches!(m.tex, Tex::Skin | Tex::Fabric | Tex::Knit | Tex::Denim | Tex::Leather | Tex::Nylon | Tex::Plastic | Tex::Camo | Tex::Check) {
+                if bump > 0. && matches!(m.tex, Tex::Skin | Tex::Fabric | Tex::Linen | Tex::PrintedLinen | Tex::Knit | Tex::Denim | Tex::Leather | Tex::Nylon | Tex::Camo | Tex::Check) {
                     let recipe = SurfaceDerivation { source_channel: base_color, source_layer: None, strength: bump, roughness_min: 0.2, roughness_max: 0.9, metallic: 0., wrap: true };
                     out.push(Operation::Surface(SurfaceOperation::Derive { material: id, channel: SurfaceChannel::Normal, layer: "bump".into(), recipe }));
                     out.push(Operation::Surface(SurfaceOperation::Mips { material: id, channel: SurfaceChannel::Normal, layer: "bump".into() }));
@@ -373,55 +365,45 @@ pub struct CharacterBuild {
     pub joints: Vec<(String, [f64; 3])>,
 }
 
-pub fn build_from_spec(spec: &CharacterSpec, limits: &Limits) -> Result<CharacterBuild> {
-    let b = body::Body::new(spec);
-    let mut g = Gen { spec, b, mats: Mats { list: Vec::new(), base: spec.material_base }, parts: Vec::new(), sockets: Vec::new() };
-    if spec.mesh {
-        body::build(&mut g);
-        head::build(&mut g);
-        gear::build(&mut g);
-    } else {
-        head::place_face_joints(spec, &mut g.b);
+impl CharacterSpec {
+    pub(crate) fn clip_names(&self) -> Vec<&str> {
+        if let Some(clips) = &self.clips { return clips.iter().map(String::as_str).collect(); }
+        let actions = if self.has("gi") || self.name.contains("fighter") || self.fighter {
+            clips::FIGHT_CLIP_NAMES
+        } else { clips::TRAVERSE_CLIP_NAMES };
+        clips::CLIP_NAMES.iter().chain(actions).copied().collect()
     }
-    let skeleton = g.b.skeleton();
-    let mut operations = vec![Operation::SetSkeleton { skeleton: skeleton.clone() }];
-    let mut late = Vec::new();
-    if spec.mesh {
-        // One object: every primitive then shares its material's textures
-        // instead of each part preparing its own copy.
-        let (op, paint) = Part::export_merged("character", &g.parts, limits)?;
-        operations.push(op);
-        late.extend(paint);
-    }
-    let wanted: Vec<String> = spec.clips.clone().unwrap_or_else(|| {
-        let mut v: Vec<String> = clips::CLIP_NAMES.iter().map(|s| s.to_string()).collect();
-        if spec.has("gi") || spec.name.contains("fighter") || spec.fighter { v.extend(clips::FIGHT_CLIP_NAMES.iter().map(|s| s.to_string())); }
-        else { v.extend(clips::TRAVERSE_CLIP_NAMES.iter().map(|s| s.to_string())); }
-        v
-    });
-    let rig = clips::RigInfo::new(&g.b);
-    for name in &wanted {
-        crate::mesh::pace();
-        match clips::clip(name, &rig) { Some(c) => operations.push(Operation::SetClip { clip: c }), None => return Err(Error::Invalid("unknown character clip")) }
-    }
-    // Sockets: weapon grip on the right hand, and named gear anchors.
-    for (name, joint, pos, rot) in &g.sockets {
-        let rest = g.b.joints[*joint as usize];
-        let local = crate::transform::sub(*pos, rest);
-        let transform = crate::Transform { translation: local, rotation: *rot, scale: [1.; 3] };
-        late.push(Operation::Scene(crate::SceneOperation::Socket(crate::Socket { name: name.clone(), attachment: crate::Attachment::Joint(*joint), transform })));
-    }
-    let early = g.mats.ops(limits)?;
-    let joints = CHARACTER_JOINTS.iter().zip(&g.b.joints).map(|(j, p)| (j.0.to_string(), *p)).collect();
-    Ok(CharacterBuild { operations, late, early, warnings: spec.warnings.clone(), joints })
 }
 
-/// World rest positions of every joint for a spec (proportions and face
-/// layout only; no geometry is built).
-pub fn rest_joints(spec: &CharacterSpec) -> Vec<(String, [f64; 3])> {
+fn authored_rig(spec: &CharacterSpec) -> body::Body {
     let mut b = body::Body::new(spec);
     head::place_face_joints(spec, &mut b);
-    CHARACTER_JOINTS.iter().zip(&b.joints).map(|(j, p)| (j.0.to_string(), *p)).collect()
+    b
+}
+
+pub fn build_from_spec(spec: &CharacterSpec, limits: &Limits) -> Result<CharacterBuild> {
+    if spec.mesh { return crate::humanoid::build_character(spec, limits); }
+    let b = authored_rig(spec);
+    let mut operations = vec![Operation::SetSkeleton { skeleton: b.skeleton() }];
+    let rig = clips::RigInfo::new(&b);
+    for name in spec.clip_names() {
+        crate::mesh::pace();
+        let clip = clips::clip(name, &rig).ok_or(Error::Invalid("unknown character clip"))?;
+        operations.push(Operation::SetClip { clip });
+    }
+    let joints = CHARACTER_JOINTS.iter().zip(b.joints).map(|(j, p)| (j.0.to_string(), p)).collect();
+    Ok(CharacterBuild { operations, late: Vec::new(), early: Vec::new(), warnings: spec.warnings.clone(), joints })
+}
+
+/// Rest frames for sockets and authored clips, without generating geometry.
+pub fn rest_skeleton(spec: &CharacterSpec) -> crate::Skeleton {
+    if spec.mesh { crate::humanoid::character_skeleton(spec) } else { authored_rig(spec).skeleton() }
+}
+
+pub fn rest_joints(spec: &CharacterSpec) -> Vec<(String, [f64; 3])> {
+    let skeleton = rest_skeleton(spec);
+    let positions = skeleton.global_translations().expect("character parents precede their children");
+    skeleton.joints.into_iter().zip(positions).map(|(j, p)| (j.name, p)).collect()
 }
 
 #[cfg(test)]
@@ -627,6 +609,51 @@ mod tests {
                 assert!(slide < -0.05 * rig.leg_len, "{name} foot {side}: the planted foot moves {slide:.3} along the travel (it must slide back)");
             }
         }
+    }
+
+    #[test]
+    fn fitted_characters_keep_the_authored_rig_and_clip_contract() {
+        let sp = spec(vec![
+            ("height", S::N(1.69)), ("body", S::O(vec![("fem", S::N(1.)), ("legs", S::N(1.06))])),
+            ("clips", S::L(vec![S::T("idle"), S::T("fire"), S::T("walk_fwd")])),
+            ("outfit", S::L(vec![S::T("tank"), S::T("shorts"), S::T("backpack"), S::T("holster")])),
+        ]);
+        assert!((7. ..=8.).contains(&sp.heads));
+        let built = build(&[crate::ProgramOp::Character(Box::new(sp.clone()))]);
+        let doc = &built.document;
+        let skeleton = doc.skeleton().unwrap();
+        assert_eq!(*skeleton, rest_skeleton(&sp));
+        assert_eq!(skeleton.joints.len(), CHARACTER_JOINTS.len());
+        for (joint, &(name, parent)) in skeleton.joints.iter().zip(&CHARACTER_JOINTS) {
+            assert_eq!(joint.name, name);
+            assert_eq!(joint.parent, parent.map(|id| id as u32));
+        }
+        let mesh = doc.object("character").unwrap();
+        for v in mesh.vertices() {
+            assert!((1..=4).contains(&v.weights.len()));
+            assert!(v.weights.iter().all(|w| w.joint < 44 && w.weight > 0.));
+            assert!((v.weights.iter().map(|w| w.weight).sum::<f64>() - 1.).abs() < 1e-8);
+        }
+        assert_eq!(doc.clips().keys().map(String::as_str).collect::<Vec<_>>(), ["fire", "idle", "walk_fwd"]);
+        for (socket, joint) in [("hand.l", 8), ("hand.r", 12), ("head", 4), ("hip.r", 17), ("back", 2)] {
+            assert_eq!(doc.scene().sockets[socket].attachment, crate::Attachment::Joint(joint));
+        }
+    }
+
+    #[test]
+    fn rig_only_keeps_its_bind_dimensions_and_empty_clip_selection() {
+        let sp = spec(vec![("mesh", S::B(false)), ("clips", S::B(false))]);
+        let original = authored_rig(&sp);
+        assert_eq!(sp.stylize, 0.25);
+        assert!((sp.heads - 6.1).abs() < 1e-12);
+        let built = build_from_spec(&sp, &Limits::default()).unwrap();
+        assert!(built.early.is_empty() && built.late.is_empty());
+        assert!(matches!(&built.operations[..], [Operation::SetSkeleton { skeleton }] if *skeleton == original.skeleton()));
+        assert_eq!(rest_skeleton(&sp), original.skeleton());
+        let child = spec(vec![("height", S::N(0.94)), ("heads", S::N(3.2)), ("stylize", S::N(0.9))]);
+        let bind = rest_joints(&child);
+        let head = child.height / child.heads;
+        assert!((bind[4].1[1] - (child.height - head + head * 44. / 229.)).abs() < 1e-10);
     }
 
     /// Vertex tints go in as one op covering every vertex: one op per colour

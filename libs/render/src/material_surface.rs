@@ -12,7 +12,7 @@ impl ImageSize {
             let reader = makepad_texcomp::ktx2::Reader::new(bytes)?;
             (reader.header().width as usize, reader.header().height.max(1) as usize)
         } else {
-            png_size(bytes).ok_or("generated PNG has no dimensions")?
+            png_size(bytes).or_else(|| jpeg_size(bytes)).ok_or("generated PNG has no dimensions")?
         };
         if w == 0 || h == 0 || w > dimension || h > dimension {
             return Err("generated PNG exceeds dimension limit".into());
@@ -171,6 +171,16 @@ pub struct SplatSurface {
     pub width: f32,
     pub rows: f32,
     pub band: Option<SplatBand>,
+    /// Opt in to resident grid simplification on a regular heightfield tile.
+    pub lod: Option<TerrainLod>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TerrainLod {
+    /// View distances at which to use 2, 4 and 8 cell strides.
+    pub distances: [f32; 3],
+    /// Row-major weight texels whose incident triangles must stay intact.
+    pub pins: Vec<u32>,
 }
 
 /// A worn road part's paint (gen level road.rs, glb.rs `band`): the
@@ -919,6 +929,27 @@ fn png_size(bytes: &[u8]) -> Option<(usize, usize)> {
     Some((read(16)?, read(20)?))
 }
 
+/// Whether `bytes` are a JPEG (its start-of-image marker).
+pub(crate) fn is_jpeg(bytes: &[u8]) -> bool { bytes.starts_with(&[0xff, 0xd8, 0xff]) }
+
+/// Width and height from a JPEG's frame header, without decoding it.
+fn jpeg_size(bytes: &[u8]) -> Option<(usize, usize)> {
+    if !is_jpeg(bytes) { return None; }
+    let mut at = 2;
+    loop {
+        let (&mark, &kind) = (bytes.get(at)?, bytes.get(at + 1)?);
+        if mark != 0xff { return None; }
+        // A fill byte before a marker.
+        if kind == 0xff { at += 1; continue; }
+        let word = |at: usize| Some(u16::from_be_bytes(bytes.get(at..at + 2)?.try_into().ok()?) as usize);
+        // The frame headers; C4, C8 and CC in their range are tables.
+        if (0xc0..=0xcf).contains(&kind) && !matches!(kind, 0xc4 | 0xc8 | 0xcc) {
+            return Some((word(at + 7)?, word(at + 5)?));
+        }
+        at += 2 + word(at + 2)?;
+    }
+}
+
 /// The store key of `source`'s stored form: BC5 and UASTC forms of one image differ.
 fn stored_form_key(source: &[u8], semantic: PixelSemantic, bc5: bool) -> u64 {
     basis_texture_key(source, semantic) ^ (bc5 as u64) << 63
@@ -1466,6 +1497,7 @@ pub struct UploadedSurface {pub definition:std::sync::Arc<MaterialSurface>,pub n
 /// and the weight map.
 #[derive(Clone)]
 pub struct PreparedSplat {
+    pub grid_lod: bool,
     pub albedo: Vec<std::sync::Arc<PreparedTexture>>,
     pub normal: Vec<std::sync::Arc<PreparedTexture>>,
     /// Each kind's layers gathered layer-major, the array upload's layout ([`gather_layers`]),
@@ -1494,6 +1526,7 @@ pub struct PreparedSplat {
 /// per layer (UV scale, roughness, metallic, normal strength).
 #[derive(Clone)]
 pub struct UploadedSplat {
+    pub grid_lod: bool,
     pub albedo: Texture,
     pub normal: Texture,
     pub weights: Texture,
@@ -1528,6 +1561,10 @@ struct SplatKindPlan {
 
 impl SplatKindPlan {
     fn new(sources: &[Option<&[u8]>], semantic: PixelSemantic) -> Result<Self, String> {
+        Self::with_semantics(sources, |_| semantic)
+    }
+
+    fn with_semantics(sources: &[Option<&[u8]>], semantic: impl Fn(usize) -> PixelSemantic) -> Result<Self, String> {
         let sizes = sources.iter().map(|source| source.map(|b| {
             if crate::texture_pack::is_ktx2(b) { return Err("terrain paint layers are PNG images".into()); }
             ImageSize::read(b, 4096)
@@ -1535,9 +1572,9 @@ impl SplatKindPlan {
         // A missing or small source keeps this whole array in RGBA.
         let size = sizes.iter().flatten().copied().next().unwrap_or(ImageSize(1, 1));
         let store = sizes.iter().all(|s| s.is_some_and(|s| s.0 * s.1 >= COMPRESS_MIN_TEXELS));
-        let maps: Vec<_> = sources.iter().zip(sizes).map(|(source, dims)| source.zip(dims).map(|(b, dims)| {
+        let maps: Vec<_> = sources.iter().zip(sizes).enumerate().map(|(i, (source, dims))| source.zip(dims).map(|(b, dims)| {
             let hash = texture_work(TextureWork::Hash, || image_content_hash(b));
-            let png = PngMap::new(b, dims, hash, semantic, store.then_some(size), false);
+            let png = PngMap::new(b, dims, hash, semantic(i), store.then_some(size), false);
             SplatMap { stored: png.lookup(size), png }
         })).collect();
         let layout = maps.iter().flatten().next().and_then(|m| m.stored.as_ref()).map(|s| s.layout);
@@ -1557,7 +1594,7 @@ impl SplatKindPlan {
         }
     }
 
-    fn prepare<'a>(&self, sources: impl Iterator<Item = Option<&'a [u8]>>, fill: impl Fn(usize) -> u32, semantic: PixelSemantic, remaining: &mut usize, level: usize) -> Result<Vec<std::sync::Arc<PreparedTexture>>, String> {
+    fn prepare<'a>(&self, sources: impl Iterator<Item = Option<&'a [u8]>>, fill: impl Fn(usize) -> u32, semantic: impl Fn(usize) -> PixelSemantic, remaining: &mut usize, level: usize) -> Result<Vec<std::sync::Arc<PreparedTexture>>, String> {
         let level = self.size.fit(level, *remaining / self.maps.len(), true);
         let ImageSize(w, h) = self.size.at(level);
         let mut layers = Vec::with_capacity(self.maps.len());
@@ -1568,13 +1605,13 @@ impl SplatKindPlan {
                 } else {
                     let bytes = bytes.expect("planned terrain PNG");
                     let texture = if map.size.at(level) == ImageSize(w, h) {
-                        map.decoded(bytes, semantic, level)?
+                        map.decoded(bytes, semantic(i), level)?
                     } else {
                         let image = crate::renderer::decode_model_image(bytes, 4096, level)?;
                         let mut out = ImageBuffer::default();
                         out.width = w; out.height = h;
                         out.data = (0..w * h).map(|k| image.data[(k / w) * image.height / h * image.width + (k % w) * image.width / w]).collect();
-                        std::sync::Arc::new(PreparedTexture::prepare(out, semantic))
+                        std::sync::Arc::new(PreparedTexture::prepare(out, semantic(i)))
                     };
                     if let Some((_, key)) = map.store_key.filter(|_| level == 0 && stored.is_none()) {
                         owe(key, &texture, false);
@@ -1584,13 +1621,83 @@ impl SplatKindPlan {
             } else {
                 let mut image = ImageBuffer::default();
                 image.width = w; image.height = h; image.data = vec![fill(i); w * h];
-                std::sync::Arc::new(PreparedTexture::prepare(image, semantic))
+                std::sync::Arc::new(PreparedTexture::prepare(image, semantic(i)))
             };
             *remaining = remaining.saturating_sub(texture.bytes());
             layers.push(texture);
         }
         Ok(layers)
     }
+}
+
+/// Upload `layers`, gathered as `prepared`, as one array texture from mip `first_level` on.
+fn upload_array(cx: &mut Cx, prepared: &PreparedTexture, layers: &[std::sync::Arc<PreparedTexture>], first_level: usize) -> Texture {
+    let k = first_level.min(prepared.deepest_first_level());
+    let reduced;
+    let upload = if k > 0 {
+        // Each layer's kept levels, gathered in this frame: at most a quarter of the array.
+        reduced = gathered_from(layers, k);
+        UPLOAD_UI[3].fetch_add(reduced.bytes(), std::sync::atomic::Ordering::Relaxed);
+        &reduced
+    } else { prepared };
+    let stored = layers_stored(layers);
+    let layers = layers.len();
+    let (width, height, max_level) = (upload.width, upload.height, Some(upload.max_level));
+    let texture = match &upload.compressed {
+        Some((format, blocks)) => Texture::new_with_format(cx, TextureFormat::VecArrayMipCompressed { width, height, layers, format: *format, data: Some(blocks.clone()), max_level, wrap: TextureWrap::Repeat, updated: TextureUpdated::Full }),
+        None => Texture::new_with_format(cx, TextureFormat::VecArrayMipBGRAu8_32 { width, height, layers, data: Some(upload.data.clone()), max_level, wrap: TextureWrap::Repeat, updated: TextureUpdated::Full }),
+    };
+    crate::texture_restore::note(cx, &texture, upload.compressed.is_some(), &stored, k, prepared.hash);
+    texture
+}
+
+/// One picture a material samples by name: a PNG, JPEG or load-ready KTX2 file.
+/// `data` pictures hold numbers (a depth, a mask): their texels filter as
+/// they are, where a colour's average in linear light.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Picture {
+    pub bytes: std::sync::Arc<[u8]>,
+    pub data: bool,
+}
+
+impl Picture {
+    fn semantic(&self) -> PixelSemantic {
+        if self.data { PixelSemantic::Data } else { PixelSemantic::Color }
+    }
+}
+
+/// The key of a picture set: its pictures' contents, kinds and order.
+pub fn picture_set_key(pictures: &[Picture]) -> u64 {
+    pictures.iter().fold(0x71c7_u64 ^ pictures.len() as u64, |h, p| {
+        (h ^ image_content_hash(&p.bytes) ^ p.data as u64).wrapping_mul(0x100_0000_01b3).rotate_left(31)
+    })
+}
+
+/// A material's pictures decoded and gathered on a worker into the layers of
+/// one mipmapped array, layer i being picture i.
+pub struct PreparedPictures {
+    layers: Vec<std::sync::Arc<PreparedTexture>>,
+    array: std::sync::Arc<PreparedTexture>,
+}
+
+impl PreparedPictures {
+    /// Every layer takes the first picture's size: a picture of another size
+    /// is resampled to it.
+    pub fn prepare(pictures: &[Picture]) -> Result<Self, String> {
+        if pictures.is_empty() { return Err("no pictures".into()); }
+        let mut remaining = usize::MAX;
+        let sources: Vec<_> = pictures.iter().map(|p| Some(&*p.bytes)).collect();
+        let layers = storing_device_textures(|| {
+            let plan = SplatKindPlan::with_semantics(&sources, |i| pictures[i].semantic())?;
+            plan.prepare(sources.iter().copied(), |_| 0xffff_ffff, |i| pictures[i].semantic(), &mut remaining, 0)
+        })?;
+        let array = gather_layers(&layers);
+        Ok(Self { layers, array })
+    }
+
+    pub fn upload(self, cx: &mut Cx) -> Texture { upload_array(cx, &self.array, &self.layers, 0) }
+
+    pub fn size(&self) -> (usize, usize, usize) { (self.array.width, self.array.height, self.layers.len()) }
 }
 
 struct SplatPlan {
@@ -1632,9 +1739,9 @@ impl PreparedSplat {
         let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
         let albedo = plan.albedo.prepare(layers.iter().map(|l| l.albedo_png.as_deref()),
             |i| { let c = layers[i].color; 0x8000_0000 | byte(c[0]) << 16 | byte(c[1]) << 8 | byte(c[2]) },
-            PixelSemantic::MaskedColor, remaining, level)?;
+            |_| PixelSemantic::MaskedColor, remaining, level)?;
         let normal = plan.normal.prepare(layers.iter().map(|l| l.normal_png.as_deref()), |_| 0x8080_80ff,
-            PixelSemantic::Normal, remaining, level)?;
+            |_| PixelSemantic::Normal, remaining, level)?;
         let image = if splat.weights_png.is_empty() && layers.len() == 1 {
             let mut image = ImageBuffer::default();
             image.width = 1;
@@ -1678,7 +1785,7 @@ impl PreparedSplat {
         let pages = layers.len().div_ceil(4) as f32;
         let band = splat.band.as_ref().map_or([[0.0; 4]; 3], |b| [[b.base, b.span, b.lateral, b.half], [b.cell, b.row, b.rows, b.length], b.wear]);
         let (albedo_array, normal_array) = (gather_layers(&albedo), gather_layers(&normal));
-        Ok(Self { albedo, normal, albedo_array, normal_array, weights, params, surface, macro_variation, stochastic, map: [splat.origin[0], splat.origin[1], 1.0 / splat.cell.max(1e-6), 0.0], size: [splat.width, splat.rows, pages, layers.len() as f32], band })
+        Ok(Self { grid_lod: splat.lod.is_some(), albedo, normal, albedo_array, normal_array, weights, params, surface, macro_variation, stochastic, map: [splat.origin[0], splat.origin[1], 1.0 / splat.cell.max(1e-6), 0.0], size: [splat.width, splat.rows, pages, layers.len() as f32], band })
     }
 
     /// Gather the arrays again after the layers changed (they are gathered at preparation).
@@ -1694,22 +1801,7 @@ impl PreparedSplat {
     pub fn upload(self, cx: &mut Cx, cache: &mut std::collections::HashMap<u64, Texture>, first_level: &dyn Fn(u64) -> usize) -> UploadedSplat {
         let array = |cx: &mut Cx, cache: &mut std::collections::HashMap<u64, Texture>, prepared: &PreparedTexture, layers: &[std::sync::Arc<PreparedTexture>]| -> Texture {
             if let Some(t) = cache.get(&prepared.hash) { return t.clone(); }
-            let k = first_level(prepared.hash).min(prepared.deepest_first_level());
-            let reduced;
-            let upload = if k > 0 {
-                // Each layer's kept levels, gathered in this frame: at most a quarter of the array.
-                reduced = gathered_from(layers, k);
-                UPLOAD_UI[3].fetch_add(reduced.bytes(), std::sync::atomic::Ordering::Relaxed);
-                &reduced
-            } else { prepared };
-            let stored = layers_stored(layers);
-            let layers = layers.len();
-            let (width, height, max_level) = (upload.width, upload.height, Some(upload.max_level));
-            let texture = match &upload.compressed {
-                Some((format, blocks)) => Texture::new_with_format(cx, TextureFormat::VecArrayMipCompressed { width, height, layers, format: *format, data: Some(blocks.clone()), max_level, wrap: TextureWrap::Repeat, updated: TextureUpdated::Full }),
-                None => Texture::new_with_format(cx, TextureFormat::VecArrayMipBGRAu8_32 { width, height, layers, data: Some(upload.data.clone()), max_level, wrap: TextureWrap::Repeat, updated: TextureUpdated::Full }),
-            };
-            crate::texture_restore::note(cx, &texture, upload.compressed.is_some(), &stored, k, prepared.hash);
+            let texture = upload_array(cx, prepared, layers, first_level(prepared.hash));
             cache.insert(prepared.hash, texture.clone());
             texture
         };
@@ -1727,7 +1819,7 @@ impl PreparedSplat {
             crate::texture_restore::note(cx, &texture, compressed, stored.as_slice(), k, hash);
             texture
         };
-        UploadedSplat { albedo, normal, weights, params: self.params, surface: self.surface, macro_variation: self.macro_variation, stochastic: self.stochastic, map: self.map, size: self.size, band: self.band }
+        UploadedSplat { grid_lod: self.grid_lod, albedo, normal, weights, params: self.params, surface: self.surface, macro_variation: self.macro_variation, stochastic: self.stochastic, map: self.map, size: self.size, band: self.band }
     }
 
     pub fn bytes(&self) -> usize { self.albedo.iter().chain(&self.normal).map(|t| t.bytes()).sum::<usize>() + self.weights.bytes() }
@@ -1943,7 +2035,7 @@ mod tests{
             normal_png: Some(Cx::encode_rgba_as_png(2, 2, &normal).unwrap()),
             scale: 0.5, roughness: 0.7, metallic: 0.0, bump: 0.0, relief: 0.04, wet: 0.6, puddles: 0.25, macro_variation: [0.2, 0.05, 0.1, 14.0], stochastic: true,
         };
-        let source = SplatSurface { layers: vec![layer], weights_png: Vec::new(), origin: [0.0; 2], cell: 1.0, width: 1.0, rows: 1.0, band: None };
+        let source = SplatSurface { layers: vec![layer], weights_png: Vec::new(), origin: [0.0; 2], cell: 1.0, width: 1.0, rows: 1.0, band: None, lod: None };
         let prepared = PreparedSplat::prepare(&source, &mut 4096).unwrap();
         assert_eq!(prepared.params[0], [0.5, 0.7, 0.0, 0.0], "roughness remains available with bump zero");
         assert_eq!(prepared.surface[0], [0.04, 0.6, 0.25, 32.0 / 255.0], "puddle share selects the lowest quarter");

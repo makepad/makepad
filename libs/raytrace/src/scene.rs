@@ -3,7 +3,7 @@
 //! App-agnostic on purpose. A model format `Scene`, a GLB, or a hand-built Cornell
 //! box all reduce to the same triangle soup + material table + camera + sun.
 //! Nothing here touches the GPU; `gpu.rs` packs a `SceneInput` into data
-//! textures and `bvh.rs` builds the acceleration structure over it.
+//! textures and `makepad-ray-bvh` builds the acceleration structure over it.
 //!
 //! Coordinate law: whatever the caller uses. The only orientation the tracer
 //! needs is `up` (for the sky dome and the sun); a model format scene passes +Z, a

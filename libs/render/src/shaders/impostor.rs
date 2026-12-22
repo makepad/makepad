@@ -19,10 +19,14 @@ script_mod! {
     // the copy's own frame (yawed, leaned and scaled copies included),
     // encodes it hemi-octahedrally onto the impostor.rs GRID x GRID view grid and picks the
     // grid triangle around it: three views and their barycentric weights.
-    // For each view it projects the quad's corners onto that view's image
-    // plane, which is affine across the quad, so the per-view uvs
-    // interpolate exactly. The pixel reads the three albedo, normal and
-    // depth texels, blends them, and lights the copy with the foliage lane's
+    // The pixel follows its own ray in the copy's frame: per view it reads
+    // the baked depth where the ray crosses the plane through the centre,
+    // slides along the ray to that depth and reads the view's colour and
+    // normal THERE. The three views then agree on where a bough is, so a
+    // crown keeps its gaps and its leaves crisp between two baked
+    // directions instead of showing three ghosts of itself. It costs no more
+    // reads than an unshifted blend: three depths, three colours, three
+    // normals. The pixel blends them and lights the copy with the foliage lane's
     // own terms (shaders/foliage.rs), so a tree keeps its brightness when it
     // switches: wrapped sun, light through the leaves toward the sun (a
     // crown's tinted, `crown` set from the stand-in material), the
@@ -46,10 +50,11 @@ script_mod! {
         cluster_cookie: mod.draw.ClusteredLighting.cluster_cookie
         caustic_lift: mod.draw.ClusteredLighting.caustic_lift
 
-        // In-cell uvs of views 0 and 1, of view 2 plus weights 0 and 1, and
-        // the three views' cells (i + GRID j).
-        v_imp_a: varying(vec4f)
-        v_imp_b: varying(vec4f)
+        // In the copy's frame and radii: the quad's point from the centre
+        // (w: view 0's weight) and the way to the eye from it (w: view 1's
+        // weight); then the three views' cells (i + GRID j) and the world radius.
+        v_imp_off: varying(vec4f)
+        v_imp_eye: varying(vec4f)
         v_imp_c: varying(vec4f)
         depth_out: mod.shader.fragment_depth(@greater)
 
@@ -62,14 +67,24 @@ script_mod! {
             return normalize(vec3(x, max(1.0 - abs(x) - abs(z), 0.0), z))
         }
 
-        // The in-cell uv of a model-space offset from the centre in view g's
-        // image (impostor.rs `frame_basis`, cells top-down).
-        imp_cell_uv: fn(g: vec2, off: vec3, r: float) -> vec2 {
-            let f = self.imp_frame_dir(g)
-            var right = vec3(1.0, 0.0, 0.0)
-            if f.y < 0.999 { right = normalize(cross(vec3(0.0, 1.0, 0.0), f)) }
-            let up = cross(f, right)
-            return vec2(dot(off, right) / r * (0.5 * #(crate::impostor::FILL_F)) + 0.5, 0.5 - dot(off, up) / r * (0.5 * #(crate::impostor::FILL_F)))
+        // View f's image axes (impostor.rs `frame_basis`).
+        imp_right: fn(f: vec3) -> vec3 {
+            if f.y < 0.999 { return normalize(cross(vec3(0.0, 1.0, 0.0), f)) }
+            return vec3(1.0, 0.0, 0.0)
+        }
+
+        // The in-cell uv of an offset from the centre (radii) in the image
+        // of the view with these axes (cells top-down).
+        imp_cell_uv: fn(right: vec3, up: vec3, off: vec3) -> vec2 {
+            return vec2(0.5 + dot(off, right) * (0.5 * #(crate::impostor::FILL_F)), 0.5 - dot(off, up) * (0.5 * #(crate::impostor::FILL_F)))
+        }
+
+        // The ray's surface in the view facing f, which shows the quad's point
+        // at uv: its distance from that point toward the eye (radii), the surface's occlusion and its
+        // normal's part toward that view.
+        imp_hit: fn(f: vec3, uv: vec2, cell: vec2, off: vec3, ray: vec3) -> vec3 {
+            let d = self.imp_depth_ao(uv, cell)
+            return vec3(clamp((d.x - dot(off, f)) / max(dot(ray, f), 0.35), -1.0, 1.0), d.y, d.z)
         }
 
         vertex: fn() {
@@ -114,11 +129,10 @@ script_mod! {
                 w0 = fr.x + fr.y - 1.0
                 w1 = 1.0 - fr.x
             }
-            let uv0 = self.imp_cell_uv(g0, off, r)
-            let uv1 = self.imp_cell_uv(g1, off, r)
-            let uv2 = self.imp_cell_uv(g2, off, r)
-            self.v_imp_a = vec4(uv0.x, uv0.y, uv1.x, uv1.y)
-            self.v_imp_b = vec4(uv2.x, uv2.y, w0, w1)
+            let ro = off / r
+            let er = vec3(dot(ax, to_eye), dot(ay, to_eye), dot(az, to_eye)) / (s2 * r) - ro
+            self.v_imp_off = vec4(ro.x, ro.y, ro.z, w0)
+            self.v_imp_eye = vec4(er.x, er.y, er.z, w1)
             let s = sqrt(s2)
             self.v_imp_c = vec4(g0.x + g0.y * #(crate::impostor::GRID_F), g1.x + g1.y * #(crate::impostor::GRID_F), g2.x + g2.y * #(crate::impostor::GRID_F), r * s)
             // The quad faces the camera through the crown's centre; world
@@ -145,69 +159,107 @@ script_mod! {
             self.vertex_pos = vec4(clip_out.x, clip_out.y, front.z / front.w * clip_out.w, clip_out.w)
         }
 
+        // A view's cell index as its grid point.
+        imp_cell: fn(cell: float) -> vec2 {
+            let cy = floor((cell + 0.5) / #(crate::impostor::GRID_F))
+            return vec2(floor(cell + 0.5 - cy * #(crate::impostor::GRID_F)), cy)
+        }
+        // An in-cell uv in the atlas, kept off the neighbouring cells.
+        imp_atlas: fn(uv: vec2, cell: vec2) -> vec2 {
+            return (cell + clamp(uv, vec2(0.004, 0.004), vec2(0.996, 0.996))) / #(crate::impostor::GRID_F)
+        }
+
         // One view's texels: albedo (alpha = coverage) and the decoded
         // model-space normal; outside the view's cell nothing is covered.
-        imp_albedo: fn(uv: vec2, cell: float) -> vec4 {
+        // The mip level is the unshifted uv's: the depth jumps between
+        // neighbouring pixels, and a level chosen from the jump would blur
+        // every bough's edge.
+        imp_albedo: fn(uv: vec2, cell: vec2, level: float) -> vec4 {
             let inside = step(0.0, uv.x) * step(uv.x, 1.0) * step(0.0, uv.y) * step(uv.y, 1.0)
-            let cy = floor((cell + 0.5) / #(crate::impostor::GRID_F))
-            let cx = floor(cell + 0.5 - cy * #(crate::impostor::GRID_F))
-            let a = self.tex.sample((vec2(cx, cy) + clamp(uv, vec2(0.004, 0.004), vec2(0.996, 0.996))) / #(crate::impostor::GRID_F))
+            let a = self.tex.sample_lod(self.imp_atlas(uv, cell), level)
             return vec4(a.x, a.y, a.z, a.w * inside)
         }
         // One view's baked depth toward its viewer, -1..1 of the radius
-        // (16 bits over red and green), and the surface's occlusion (blue;
-        // impostor.rs `ImpostorBake::depth`).
-        imp_depth_ao: fn(uv: vec2, cell: float) -> vec2 {
-            let cy = floor((cell + 0.5) / #(crate::impostor::GRID_F))
-            let cx = floor(cell + 0.5 - cy * #(crate::impostor::GRID_F))
-            let q = self.cookie_atlas.sample((vec2(cx, cy) + clamp(uv, vec2(0.004, 0.004), vec2(0.996, 0.996))) / #(crate::impostor::GRID_F))
-            return vec2((q.x * (65280.0 / 65535.0) + q.y * (255.0 / 65535.0)) * 2.0 - 1.0, q.z)
+        // (16 bits over red and green), the surface's occlusion (blue) and
+        // its normal's z (alpha; impostor.rs `ImpostorBake::depth`).
+        imp_depth_ao: fn(uv: vec2, cell: vec2) -> vec3 {
+            let q = self.cookie_atlas.sample(self.imp_atlas(uv, cell))
+            return vec3((q.x * (65280.0 / 65535.0) + q.y * (255.0 / 65535.0)) * 2.0 - 1.0, q.z, q.w * 2.0 - 1.0)
         }
-        imp_normal: fn(uv: vec2, cell: float) -> vec3 {
-            let cy = floor((cell + 0.5) / #(crate::impostor::GRID_F))
-            let cx = floor(cell + 0.5 - cy * #(crate::impostor::GRID_F))
-            let e = self.normal_map.sample((vec2(cx, cy) + clamp(uv, vec2(0.004, 0.004), vec2(0.996, 0.996))) / #(crate::impostor::GRID_F)).xy * 2.0 - vec2(1.0, 1.0)
-            // The view's own frame (impostor.rs view_encode): x right, y up,
-            // z toward that view's viewer, rebuilt.
-            let f = self.imp_frame_dir(vec2(cx, cy))
-            var right = vec3(1.0, 0.0, 0.0)
-            if f.y < 0.999 { right = normalize(cross(vec3(0.0, 1.0, 0.0), f)) }
-            let up = cross(f, right)
-            return right * e.x + up * e.y + f * sqrt(max(1.0 - dot(e, e), 0.0))
+        // The view's own frame (impostor.rs view_encode): x right, y up, z
+        // toward that view's viewer (imp_hit).
+        imp_normal: fn(uv: vec2, cell: vec2, level: float, right: vec3, up: vec3, f: vec3, z: float) -> vec3 {
+            let e = self.normal_map.sample_lod(self.imp_atlas(uv, cell), level).xy * 2.0 - vec2(1.0, 1.0)
+            return right * e.x + up * e.y + f * z
         }
 
         pixel: fn() {
             // The mesh <-> stand-in crossfade (draw_models.rs).
             self.door_window()
-            let w0 = self.v_imp_b.z
-            let w1 = self.v_imp_b.w
+            let w0 = self.v_imp_off.w
+            let w1 = self.v_imp_eye.w
             let w2 = max(1.0 - w0 - w1, 0.0)
-            let a0 = self.imp_albedo(self.v_imp_a.xy, self.v_imp_c.x)
-            let a1 = self.imp_albedo(self.v_imp_a.zw, self.v_imp_c.y)
-            let a2 = self.imp_albedo(self.v_imp_b.xy, self.v_imp_c.z)
+            let off = self.v_imp_off.xyz
+            let ray = normalize(self.v_imp_eye.xyz)
+            let c0 = self.imp_cell(self.v_imp_c.x)
+            let c1 = self.imp_cell(self.v_imp_c.y)
+            let c2 = self.imp_cell(self.v_imp_c.z)
+            let f0 = self.imp_frame_dir(c0)
+            let f1 = self.imp_frame_dir(c1)
+            let f2 = self.imp_frame_dir(c2)
+            let r0 = self.imp_right(f0)
+            let r1 = self.imp_right(f1)
+            let r2 = self.imp_right(f2)
+            let u0 = cross(f0, r0)
+            let u1 = cross(f1, r1)
+            let u2 = cross(f2, r2)
+            let p0 = self.imp_cell_uv(r0, u0, off)
+            let p1 = self.imp_cell_uv(r1, u1, off)
+            let p2 = self.imp_cell_uv(r2, u2, off)
+            let h0 = self.imp_hit(f0, p0, c0, off, ray)
+            let h1 = self.imp_hit(f1, p1, c1, off, ray)
+            let h2 = self.imp_hit(f2, p2, c2, off, ray)
+            let uv0 = self.imp_cell_uv(r0, u0, off + ray * h0.x)
+            let uv1 = self.imp_cell_uv(r1, u1, off + ray * h1.x)
+            let uv2 = self.imp_cell_uv(r2, u2, off + ray * h2.x)
+            // The three views face the camera within a grid step of each
+            // other: the first one's texel step serves all.
+            let texels = self.tex.size() / #(crate::impostor::GRID_F)
+            let dx = dFdx(p0) * texels
+            let dy = dFdy(p0) * texels
+            let level = 0.5 * log2(max(max(dot(dx, dx), dot(dy, dy)), 1.0))
+            let a0 = self.imp_albedo(uv0, c0, level)
+            let a1 = self.imp_albedo(uv1, c1, level)
+            let a2 = self.imp_albedo(uv2, c2, level)
             let cover = a0.w * w0 + a1.w * w1 + a2.w * w2
-            let cut = self.cut_coverage(cover, 0.5)
-            if cut <= 0.0 { self.clip() }
+            // A leaf the nearest view alone carries stays (its weight is a
+            // third at least).
+            let cut = self.cut_coverage(cover, self.leaf_cutoff(0.44, 0.26, dx, dy))
+            // A gap is not lit: no screen derivative is taken below.
+            if cut <= 0.0 {
+                self.clip()
+                return vec4(0.0, 0.0, 0.0, 0.0)
+            }
             // Colour and normal from the views that cover this pixel.
             let k0 = w0 * a0.w
             let k1 = w1 * a1.w
             let k2 = w2 * a2.w
             let ks = max(k0 + k1 + k2, 0.0001)
             let alb = (a0.xyz * k0 + a1.xyz * k1 + a2.xyz * k2) / ks
-            let nl = self.imp_normal(self.v_imp_a.xy, self.v_imp_c.x) * k0
-                + self.imp_normal(self.v_imp_a.zw, self.v_imp_c.y) * k1
-                + self.imp_normal(self.v_imp_b.xy, self.v_imp_c.z) * k2
+            // The normal atlas is half the colour's size.
+            let half_level = max(level - 1.0, 0.0)
+            let nl = self.imp_normal(uv0, c0, half_level, r0, u0, f0, h0.z) * k0
+                + self.imp_normal(uv1, c1, half_level, r1, u1, f1, h1.z) * k1
+                + self.imp_normal(uv2, c2, half_level, r2, u2, f2, h2.z) * k2
             // Model space to world through the copy's axes.
             let m = self.draw_list.view_transform * self.transform
             var n = normalize((m * vec4(nl.x, nl.y, nl.z, 0.0)).xyz)
             let wq = self.v_csm.xyz
             let v = normalize(self.eye.xyz - wq)
-            // The baked surface on this pixel's ray (the views' depths with
+            // The baked surface on this pixel's ray (the views' hits with
             // the colour's weights), its depth written at or behind the
             // quad's front raster depth, and its occlusion.
-            let da = (self.imp_depth_ao(self.v_imp_a.xy, self.v_imp_c.x) * k0
-                + self.imp_depth_ao(self.v_imp_a.zw, self.v_imp_c.y) * k1
-                + self.imp_depth_ao(self.v_imp_b.xy, self.v_imp_c.z) * k2) / ks
+            let da = (h0 * k0 + h1 * k1 + h2 * k2) / ks
             let ao = clamp(da.y, 0.0, 1.0)
             // Leaf texels (alpha impostor.rs LEAF_ALPHA) let the sun through;
             // the trunk and the solid core (255) do not, as in the mesh's lane.
@@ -228,7 +280,7 @@ script_mod! {
                 through = vec3(1.1, 1.2, 0.45) * (back * back * back * 0.8 * ao * leaf)
             }
             let vis = self.csm_vis_fast(wp, n, max(ndl, 0.0)) * self.screen_ao_contact(ao_pack)
-            let lit = self.foliage_lit(albedo, n, v, l, wp, ao, ao_pack, vis, through)
+            let lit = self.foliage_lit(albedo, n, n, v, l, wp, ao, ao_pack, vis, through)
             return vec4(self.scene_fogged(self.to_display(lit), self.v_fog, wp, self.fog_density), self.cut_alpha(cut))
         }
 

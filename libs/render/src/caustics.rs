@@ -278,13 +278,14 @@ impl CausticPass {
         }
         let size = dvec2(ATLAS as f64, ATLAS as f64);
         let mut cx2 = Cx2d::new(cx);
-        let ready = [g.grid.draw_vars.draw_shader_id, g.copy.draw_vars.draw_shader_id].into_iter().all(|id| id.is_some_and(|id| cx2.draw_shader_ready_here(id)));
         cx2.make_child_pass(&g.pass);
         cx2.begin_pass(&g.pass, Some(1.0));
         g.pass.set_size(cx2.cx, size);
         g.pass.set_own_time(cx2.cx, frame.scene_time);
         g.pass.clear_color_textures(cx2.cx);
         g.pass.set_color_texture(cx2.cx, &g.target, DrawPassClearColor::ClearWith(vec4(0.0, 0.0, 0.0, 0.0)));
+        let ready = g.grid.draw_vars.draw_shader_id.is_some_and(|id| cx2.draw_shader_ready_here(id))
+            && (frame.atlas.is_none() || g.copy.draw_vars.draw_shader_id.is_some_and(|id| cx2.draw_shader_ready_here(id)));
         g.list.begin_always(&mut cx2);
         cx2.begin_root_turtle(size, Layout::flow_overlay());
         if frame.atlas.is_some() {

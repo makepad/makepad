@@ -162,7 +162,7 @@ fn splat_charges_follow_array_order_and_upload_format() {
         splat: Some(std::sync::Arc::new(SplatSurface {
             layers: vec![layer([1.0, 0.0, 0.0]), layer([0.0, 1.0, 0.0])],
             weights_png: Cx::encode_rgba_as_png(1, 1, &[255, 0, 0, 0]).unwrap(),
-            origin: [0.0; 2], cell: 1.0, width: 1.0, rows: 1.0, band: None,
+            origin: [0.0; 2], cell: 1.0, width: 1.0, rows: 1.0, band: None, lod: None,
         })), ..Default::default()
     }, &mut 4096).unwrap();
     // Compressed layers need no transcoding here: the test checks the array upload contract.

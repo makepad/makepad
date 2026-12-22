@@ -183,8 +183,15 @@ impl LoadedModel {
     }
 
     pub(super) fn same_shadow_layers(&self, other: &Self) -> bool {
+        // A follow-up may add a new caster without replacing the body.
+        let stand_in = |model: &Self| {
+            model.stand_in?;
+            model.extra_draws.iter().rev().find(|l| l.4.is_impostor())
+                .map(|l| l.0.geometry_id())
+        };
         self.ordinary_shadow_bounds.as_ref().map(std::rc::Rc::as_ptr)
             == other.ordinary_shadow_bounds.as_ref().map(std::rc::Rc::as_ptr)
+            && stand_in(self) == stand_in(other)
             && self.lods.len() == other.lods.len()
             && self.lods.iter().zip(&other.lods).all(|((_, a), (_, b))| a.same_shadow_layers(b))
     }

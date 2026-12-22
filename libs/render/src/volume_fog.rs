@@ -250,16 +250,16 @@ script_mod! {
             let i = floor(q)
             let f = q - i
             let s = f * f * (vec3(3.0, 3.0, 3.0) - f * 2.0)
-            var sum = 0.0
-            for corner in 0..8 {
-                let c = float(corner)
-                let o = vec3(fract(c * 0.5) * 2.0, fract(floor(c * 0.5) * 0.5) * 2.0, floor(c * 0.25))
-                let cell = i + o
-                let w = mix(vec3(1.0, 1.0, 1.0) - s, s, o)
-                let wrapped = vec3(cell.x - floor(cell.x / period) * period, cell.y, cell.z - floor(cell.z / period) * period)
-                sum = sum + self.wisp_hash(wrapped) * (w.x * w.y * w.z)
-            }
-            return sum
+            // Wrap each axis once for the whole cell, including negative cells.
+            let x0 = i.x - floor(i.x / period) * period
+            let z0 = i.z - floor(i.z / period) * period
+            let x1 = x0 + 1.0 - step(period, x0 + 1.0) * period
+            let z1 = z0 + 1.0 - step(period, z0 + 1.0) * period
+            let a = mix(self.wisp_hash(vec3(x0, i.y, z0)), self.wisp_hash(vec3(x1, i.y, z0)), s.x)
+            let b = mix(self.wisp_hash(vec3(x0, i.y + 1.0, z0)), self.wisp_hash(vec3(x1, i.y + 1.0, z0)), s.x)
+            let c = mix(self.wisp_hash(vec3(x0, i.y, z1)), self.wisp_hash(vec3(x1, i.y, z1)), s.x)
+            let d = mix(self.wisp_hash(vec3(x0, i.y + 1.0, z1)), self.wisp_hash(vec3(x1, i.y + 1.0, z1)), s.x)
+            return mix(mix(a, b, s.y), mix(c, d, s.y), s.z)
         }
         // The density's drifting wisps at p: two octaves carried by the
         // world's wind, mean one, within 1 -+ u_shape.z / 2.
@@ -442,7 +442,7 @@ script_mod! {
             var lit = -1.0
             for i in 0..24 {
                 let k = float(i)
-                if k >= steps {break}
+                if k >= steps || trans <= 0.0 {break}
                 // The step's span, and its sample at the jittered point inside it.
                 let t0 = self.march_depth(k / steps, distance)
                 let span = self.march_depth((k + 1.0) / steps, distance) - t0
@@ -458,7 +458,8 @@ script_mod! {
                 let attenuation = exp(clamp(0.0 - extinction * span, -80.0, 0.0))
                 // The sky reaches the medium as far as it is open: neither a
                 // roof (the GI field) nor the medium above it hides it.
-                let sky = self.u_shape.y * self.open_at(open, u, jitter) * self.column_open(p.y, eye_column)
+                var sky = self.u_shape.y * self.open_at(open, u, jitter)
+                if p.y < origin.y { sky = sky * self.column_open(p.y, eye_column) }
                 var illumination = self.sun_sky * sky + self.local_light(p, ray)
                 if self.u_scatter.y > 0.0 {
                     let vis = self.sun_visibility(p)
@@ -574,8 +575,12 @@ script_mod! {
             self.vertex_pos = vec4(self.geom.pos.x * 2.0 - 1.0, 1.0 - self.geom.pos.y * 2.0, 0.0, 1.0)
         }
         fog_apply: fn(scene: vec4f, raw: float) -> vec4f {
-            let p = self.ray_origin(self.pos) + self.ray_dir(self.pos) * self.march_distance(self.pos, raw)
-            let depth = self.fog_scene_depth(p, self.u_eye, self.u_axis, self.u_ref)
+            // Perspective history stores radial depth, already the march length.
+            var depth = self.march_distance(self.pos, raw)
+            if self.u_eye.w < 0.5 {
+                let p = self.ray_origin(self.pos) + self.ray_dir(self.pos) * depth
+                depth = self.fog_scene_depth(p, self.u_eye, self.u_axis, self.u_ref)
+            }
             let background = self.background(raw)
             let size = self.fog_tex.size()
             let pixel = self.pos * size - vec2(0.5, 0.5)
@@ -583,8 +588,9 @@ script_mod! {
             let f = fract(pixel)
             var sum = vec4(0.0, 0.0, 0.0, 0.0)
             var weight = 0.0
-            var closest = self.fog_tex.sample_nearest(self.pos)
-            var best = 1000000.0
+            var closest = vec4(0.0, 0.0, 0.0, 1.0)
+            var nearest_depth = depth
+            var best = 1000000000.0
             for i in 0..4 {
                 let y = floor(float(i) * 0.5)
                 let x = float(i) - y * 2.0
@@ -592,7 +598,7 @@ script_mod! {
                 let d = self.fog_depth.sample_nearest(uv)
                 let fog = self.fog_tex.sample_nearest(uv)
                 let gap = abs(d.x - depth) / max(depth, 0.001) + abs(d.y - background)
-                if gap < best { best = gap; closest = fog }
+                if gap < best { best = gap; closest = fog; nearest_depth = d.x }
                 let spatial = mix(1.0 - f.x, f.x, x) * mix(1.0 - f.y, f.y, y)
                 let w = spatial * exp(clamp(0.0 - gap * 100.0, -80.0, 0.0))
                 sum = sum + fog * w
@@ -600,6 +606,15 @@ script_mod! {
             }
             var fog = closest
             if weight > 0.000001 { fog = sum / weight }
+            else if nearest_depth > depth {
+                // A thin foreground edge can miss every march sample. Shorten
+                // the closest ray's optical depth and its integrated scatter.
+                let fraction = depth / max(nearest_depth, 0.001)
+                let trans = pow(clamp(closest.w, 0.000001, 1.0), fraction)
+                var scale = fraction
+                if closest.w < 0.999 { scale = (1.0 - trans) / (1.0 - closest.w) }
+                fog = vec4(closest.xyz * scale, trans)
+            }
             return vec4(scene.xyz * fog.w + fog.xyz, scene.w)
         }
         pixel: fn() -> vec4f {
@@ -907,8 +922,8 @@ impl VolumeFogPass {
     pub(crate) fn record(&mut self, cx: &mut Cx2d, frame: VolumeFogFrame<'_>) -> Option<FogApply> {
         if !frame.fog.active() { self.disable(cx.cx); return None; }
         if !self.ensure(cx.cx) { return None; }
-        let pixels = frame.size * cx.current_dpi_factor();
-        let pixels = dvec2(pixels.x.floor().max(1.0), pixels.y.floor().max(1.0));
+        let (width, height) = Cx::pass_pixel_size(frame.size, cx.current_dpi_factor());
+        let pixels = dvec2(width.max(1) as f64, height.max(1) as f64);
         let march = march_size(pixels, frame.march_pixels);
         if self.size != pixels || self.march != march { self.reset_history(); self.size = pixels; self.march = march; }
         if self.shadow_set != self.recorded_shadow_set { self.reset_history(); self.recorded_shadow_set = self.shadow_set; }
@@ -1112,6 +1127,10 @@ mod tests {
 
     #[test]
     fn the_march_fits_the_tier_budget_at_most_half_the_view() {
+        use crate::quality_tier::GraphicsTier;
+        let view = dvec2(1920.0, 1080.0);
+        assert_eq!(march_size(view, GraphicsTier::High.budget().fog_march_pixels), dvec2(480.0, 270.0));
+        assert_eq!(march_size(view, GraphicsTier::Ultra.budget().fog_march_pixels), dvec2(640.0, 360.0));
         // A dense laptop view scales evenly down to the budget.
         let dense = march_size(dvec2(2848.0, 1656.0), 300_000.0);
         assert!(dense.x * dense.y <= 300_000.0 && dense.x * dense.y > 290_000.0, "{dense:?}");

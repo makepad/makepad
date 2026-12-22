@@ -28,7 +28,7 @@ fn verify(part: &Part, joints: usize, first: u32, end: u32) {
 fn clipped_pattern_keeps_barycentric_binding_and_clearance() {
     let spec = HumanoidSpec::default();
     let form = Form::new(&spec);
-    let fit = Measures::new(&form.joints, form.u);
+    let fit = Measures::new(&form.joints, form.u, HumanoidLod::Game);
     let make = |ease| {
         let mut g = GarmentSpec::new("tshirt");
         g.ease = ease;
@@ -60,7 +60,7 @@ fn clipped_pattern_keeps_barycentric_binding_and_clearance() {
 #[test]
 fn adjacent_folds_share_the_binding_on_their_diagonal() {
     let form = Form::new(&HumanoidSpec::default());
-    let fit = Measures::new(&form.joints, form.u);
+    let fit = Measures::new(&form.joints, form.u, HumanoidLod::Game);
     let g = GarmentSpec::new("tshirt");
     let draft = panels::Pattern::draft(&g, &fit).unwrap();
     let mut body = Part::new("front");
@@ -92,7 +92,7 @@ fn adjacent_folds_share_the_binding_on_their_diagonal() {
 #[test]
 fn wide_trousers_tuck_inside_a_boot() {
     let form = Form::new(&HumanoidSpec::default());
-    let fit = Measures::new(&form.joints, form.u);
+    let fit = Measures::new(&form.joints, form.u, HumanoidLod::Game);
     let mut g = GarmentSpec::new("trousers");
     g.ease = 1.;
     let pattern = panels::Pattern::draft(&g, &fit).unwrap();
@@ -129,15 +129,199 @@ fn two_patterns_cannot_remove_the_skin_in_a_gap() {
     spec.outfit = ["tshirt", "shorts"].map(GarmentSpec::new).into();
     spec.outfit[0].hem = Some(0.1);
     let form = Form::new(&spec);
-    let fit = Measures::new(&form.joints, form.u);
+    let fit = Measures::new(&form.joints, form.u, HumanoidLod::Game);
     let mut body = Part::new("waist");
     for (x, y) in [(-0.04, 0.065), (0.04, 0.065), (0.04, -0.027), (-0.04, -0.027)] {
-        body.vertex([x, fit.waist + y, -0.08], w1(1));
+        body.vertex([x, fit.waistband + y, -0.08], w1(1));
     }
     body.poly(vec![0, 1, 2, 3], Vec::new(), 0);
-    let garments = build(&spec, &mut body, &form.joints, &mut Vec::new(), &Limits::default()).unwrap();
+    let garments = build(&spec, &mut body, &form.joints, form.u, &mut Vec::new(), &Limits::default()).unwrap();
     assert_eq!(garments.len(), 2);
     assert_eq!(body.polys.len(), 1);
+}
+
+#[test]
+fn open_front_reveals_the_inner_panel_at_the_chest_and_waist() {
+    let mut spec = HumanoidSpec::from_humanoit_json(r#"{"outfit":[
+        {"kind":"tshirt","material":"linen"},{"kind":"jacket","open":true}
+    ]}"#).unwrap();
+    assert!(spec.outfit[1].open);
+    let key = |spec| crate::program_bytes(&[crate::ProgramOp::Humanoid(Box::new(spec))]).unwrap();
+    let open = key(spec.clone());
+    spec.outfit[1].open = false;
+    assert_ne!(open, key(spec.clone()));
+    spec.outfit[1].open = true;
+    let form = Form::new(&spec);
+    let mut materials = Vec::new();
+    let palette = Palette::new(&spec, &form.head, &mut materials);
+    let mut body = anatomy::build(&form, &spec, &palette);
+    let parts = build(&spec, &mut body, &form.joints, form.u, &mut materials, &Limits::default()).unwrap();
+    let find = |name| parts.iter().find(|p| p.name == name).unwrap();
+    let (tee, coat) = (find("tshirt"), find("jacket"));
+    let inner = detail::Front::new(tee);
+    let outer = detail::Front::new(coat);
+    for i in 0..10 {
+        let y = mix(form.waist, form.shoulder - 0.073 * form.u, i as f64 / 9.);
+        assert!(inner.trace(tee, 0., y, -1.).is_some(), "uncovered chest at {y}");
+        assert!(outer.trace(coat, 0., y, -1.).is_none(), "front sewn shut at {y}");
+        for side in [-1., 1.] {
+            assert!(outer.trace(coat, side * 0.089 * form.u, y, -1.).is_some(), "missing facing at {y}");
+        }
+    }
+}
+
+#[test]
+fn the_undershirt_keeps_one_continuous_neckline_behind_each_lapel() {
+    for over in ["shirt", "jacket"] {
+        let mut spec = HumanoidSpec::default();
+        spec.outfit = ["tshirt", over].map(GarmentSpec::new).into();
+        spec.outfit[1].open = true;
+        let form = Form::new(&spec);
+        let mut materials = Vec::new();
+        let palette = Palette::new(&spec, &form.head, &mut materials);
+        let mut body = anatomy::build(&form, &spec, &palette);
+        let parts = build(&spec, &mut body, &form.joints, form.u, &mut materials, &Limits::default()).unwrap();
+        let tee = parts.iter().find(|p| p.name == "tshirt").unwrap();
+        let inner = detail::Front::new(tee);
+        for col in -25..=25 {
+            let x = col as f64 * 0.002 * form.u;
+            let mut covered = false;
+            for row in -30..=55 {
+                let y = form.shoulder - row as f64 * 0.001 * form.u;
+                let cloth = inner.trace(tee, x, y, -1.).is_some();
+                assert!(cloth || !covered, "broken neckline under {over} at {x}, {y}");
+                covered |= cloth;
+            }
+            assert!(covered, "missing front under {over} at {x}");
+        }
+    }
+}
+
+#[test]
+fn the_belt_and_bib_wrap_the_dressed_waist_and_shoulders() {
+    for outfit in [vec!["shirt", "overalls", "boots"], vec!["gi"], vec!["mockneck", "trousers", "armor", "belt"]] {
+        let bib = outfit.contains(&"overalls");
+        let spec = HumanoidSpec { outfit: outfit.into_iter().map(GarmentSpec::new).collect(), ..Default::default() };
+        let form = Form::new(&spec);
+        let mut materials = Vec::new();
+        let palette = Palette::new(&spec, &form.head, &mut materials);
+        let mut body = anatomy::build(&form, &spec, &palette);
+        let first = spec.material_base + materials.len() as u32;
+        let mut parts = build(&spec, &mut body, &form.joints, form.u, &mut materials, &Limits::default()).unwrap();
+        let last = parts.pop().unwrap();
+        verify(&last, form.joints.len(), first, spec.material_base + materials.len() as u32);
+        assert_eq!(last.name, if bib { "bib" } else { "belt" });
+        let u = form.u;
+        let waist = Measures::new(&form.joints, u, spec.lod).waistband;
+        let y = waist + if bib { 0.061 } else if spec.outfit[0].kind == "gi" { -0.012 } else { -0.038 } * u;
+        let front = detail::Front::new(&last);
+        let base = parts.iter().map(|p| (p, detail::Front::new(p))).collect::<Vec<_>>();
+        for sign in [-1., 1.] {
+            for at in -5..=5 {
+                let x = at as f64 * 0.014 * u;
+                let pin = front.trace(&last, x, y, sign).unwrap_or_else(|| panic!("missing {} at {x}, {y}, {sign}", last.name));
+                for (p, layer) in &base {
+                    if let Some(q) = layer.trace(p, x, y, sign) {
+                        assert!(sign * (pin.p[2] - q.p[2]) > 0., "{} through {} at {x}", p.name, last.name);
+                    }
+                }
+            }
+            if bib {
+                assert!(last.positions.iter().any(|p| p[0] * sign > 0.071 * u && p[1] > form.shoulder));
+            }
+        }
+    }
+}
+
+#[test]
+fn straps_and_limb_guards_follow_the_clothed_surface() {
+    use crate::humanoid::tests::posed_layers;
+    use makepad_csg_math::dvec3;
+    let spec = HumanoidSpec { outfit: ["shirt", "trousers"].map(GarmentSpec::new).into(), ..Default::default() };
+    let form = Form::new(&spec);
+    let mut materials = Vec::new();
+    let palette = Palette::new(&spec, &form.head, &mut materials);
+    let mut body = anatomy::build(&form, &spec, &palette);
+    let clothes = build(&spec, &mut body, &form.joints, form.u, &mut materials, &Limits::default()).unwrap();
+    let mut layers = vec![body];
+    layers.extend(clothes);
+    let guards = [
+        Band::UpperArm.wrap("band", &layers, &form, 0, [0.28, 0.48], 0.005),
+        Band::Forearm.wrap("cuff", &layers, &form, 0, [0.87, 1.02], 0.004),
+        Band::Shin.wrap("greave", &layers, &form, 0, [0.10, 0.82], 0.01),
+        backpack(&layers, &form, 0, 1).0,
+    ];
+    let rig = clips::rig(&form, &form.joints);
+    let skeleton = form.skeleton();
+    for guard in &guards { verify(guard, form.joints.len(), 0, 2); }
+    for (name, phase) in [("idle", 0.), ("run", 0.29), ("drive", 0.)] {
+        let clip = crate::character::clips::clip(name, &rig).unwrap();
+        let local = crate::RigState::default().sample_clip(&skeleton, &clip, phase * clip.duration()).unwrap();
+        let (world, _) = crate::rig_control::globals(&skeleton, &local).unwrap();
+        let skin = posed_layers(&layers, &form.joints, &world, |_| true);
+        for guard in &guards {
+            let webbing = guard.name == "backpack";
+            let mut count = 0;
+            for (i, p) in guard.positions.iter().enumerate() {
+                if webbing && (p[1] < form.shoulder || p[2].abs() > 0.063) { continue; }
+                let [x, y, z] = guard.posed(i, &form.joints, &world);
+                let gap = skin.closest(dvec3(x, y, z)).unwrap().0 / form.u;
+                let limit = if guard.name == "greave" { 0.013 } else { 0.009 };
+                assert!(gap < limit, "{name} {} gap {gap} at {p:?}", guard.name);
+                count += 1;
+            }
+            assert!(count >= 16, "missing {}", guard.name);
+        }
+    }
+}
+
+#[test]
+fn the_fly_and_pocket_welts_stay_below_the_untucked_hem() {
+    for (top, bottom) in [("tank", "shorts"), ("tshirt", "jeans"), ("sweater", "trousers")] {
+        let outfit = [top, bottom].map(GarmentSpec::new).into();
+        let spec = HumanoidSpec { outfit, ..Default::default() };
+        let form = Form::new(&spec);
+        let mut materials = Vec::new();
+        let palette = Palette::new(&spec, &form.head, &mut materials);
+        let mut body = anatomy::build(&form, &spec, &palette);
+        let parts = build(&spec, &mut body, &form.joints, form.u, &mut materials, &Limits::default()).unwrap();
+        let [shirt, pants] = &parts[..] else { panic!("missing layer"); };
+        let upper = detail::Front::new(shirt);
+        let lower = detail::Front::new(pants);
+        let fit = Measures::new(&form.joints, form.u, spec.lod);
+        let hem = panels::Pattern::draft(&spec.outfit[0], &fit).unwrap().hem;
+        for i in -35..=35 {
+            let x = i as f64 * 0.0035 * form.u;
+            for step in 1..=16 {
+                let y = hem + step as f64 * 0.002 * form.u;
+                let Some(inner) = lower.trace(pants, x, y, -1.) else { continue; };
+                let outer = upper.trace(shirt, x, y, -1.).unwrap();
+                assert!(inner.p[2] > outer.p[2], "{bottom} through {top} at {x}, {y}");
+            }
+        }
+    }
+}
+
+#[test]
+fn shirt_opens_at_the_throat_and_closes_at_the_placket() {
+    for lod in [HumanoidLod::Game, HumanoidLod::Studio] {
+        let spec = HumanoidSpec { lod, outfit: vec![GarmentSpec::new("shirt")], ..HumanoidSpec::default() };
+        let form = Form::new(&spec);
+        let mut materials = Vec::new();
+        let palette = Palette::new(&spec, &form.head, &mut materials);
+        let mut body = anatomy::build(&form, &spec, &palette);
+        let parts = build(&spec, &mut body, &form.joints, form.u, &mut materials, &Limits::default()).unwrap();
+        let shirt = &parts[0];
+        let front = detail::Front::new(shirt);
+        for i in 1..=16 {
+            let y = form.shoulder - i as f64 * 0.005 * form.u;
+            assert!(front.trace(shirt, 0., y, -1.).is_none(), "{lod:?} closed across throat at {y}");
+            for x in [-0.08, 0.08] {
+                assert!(front.trace(shirt, x * form.u, y, -1.).is_some(), "{lod:?} missing facing at {y}");
+            }
+        }
+        assert!(front.trace(shirt, 0., form.shoulder - 0.124 * form.u, -1.).is_some());
+    }
 }
 
 #[test]
@@ -148,9 +332,9 @@ fn trousers_have_front_and_back_depth_across_both_hip_joins() {
     spec.body.waist = -42.;
     let form = Form::new(&spec);
     let mut materials = Vec::new();
-    let palette = Palette::new(&spec, &mut materials);
+    let palette = Palette::new(&spec, &form.head, &mut materials);
     let mut body = anatomy::build(&form, &spec, &palette);
-    let parts = build(&spec, &mut body, &form.joints, &mut materials, &Limits::default()).unwrap();
+    let parts = build(&spec, &mut body, &form.joints, form.u, &mut materials, &Limits::default()).unwrap();
     let cloth = parts.iter().find(|p| p.name == "leggings").unwrap();
     let surface = detail::Front::new(cloth);
     for j in [13, 17] {
@@ -181,11 +365,11 @@ fn pressed_skirt_bridges_both_thighs_and_shoes_follow_the_last() {
     spec.outfit[1].hem = Some(0.61);
     let form = Form::new(&spec);
     let mut materials = Vec::new();
-    let palette = Palette::new(&spec, &mut materials);
+    let palette = Palette::new(&spec, &form.head, &mut materials);
     let mut body = anatomy::build(&form, &spec, &palette);
     let first = spec.material_base + materials.len() as u32;
     let before = body.polys.len();
-    let mut garments = build(&spec, &mut body, &form.joints, &mut materials, &Limits::default()).unwrap();
+    let mut garments = build(&spec, &mut body, &form.joints, form.u, &mut materials, &Limits::default()).unwrap();
     assert_eq!(garments.len(), 3);
     for part in &garments {
         verify(part, form.joints.len(), first, spec.material_base + materials.len() as u32);
@@ -228,9 +412,9 @@ fn fitted_skirt(spec: &mut HumanoidSpec, hem: f64) -> (Form, Part, Part) {
     spec.outfit = vec![g];
     let form = Form::new(spec);
     let mut materials = Vec::new();
-    let palette = Palette::new(spec, &mut materials);
+    let palette = Palette::new(spec, &form.head, &mut materials);
     let mut body = anatomy::build(&form, spec, &palette);
-    let mut parts = build(spec, &mut body, &form.joints, &mut materials, &Limits::default()).unwrap();
+    let mut parts = build(spec, &mut body, &form.joints, form.u, &mut materials, &Limits::default()).unwrap();
     (form, body, parts.pop().unwrap())
 }
 
@@ -266,6 +450,120 @@ fn pleated_hem_clears_the_running_legs() { running_clearance(0.31); }
 #[test]
 fn below_knee_pleats_clear_the_running_legs() { running_clearance(0.61); }
 
+fn check_panel_clearance(kind: &str) {
+    let mut g = GarmentSpec::new(kind);
+    g.open = kind == "jacket";
+    let spec = HumanoidSpec { outfit: vec![g], ..HumanoidSpec::default() };
+    let form = Form::new(&spec);
+    let mut materials = Vec::new();
+    let palette = Palette::new(&spec, &form.head, &mut materials);
+    let mut body = anatomy::build(&form, &spec, &palette);
+    let cloth = build(&spec, &mut body, &form.joints, form.u, &mut materials, &Limits::default()).unwrap().pop().unwrap();
+    let fit = Measures::new(&form.joints, form.u, spec.lod);
+    let panel = panels::Pattern::draft(&spec.outfit[0], &fit).unwrap();
+    // At the cut line, the turned-in binding deliberately meets the
+    // body. Faces fully outside the cut must clear the entire garment.
+    body.polys.retain(|p| p.vertices.iter().all(|&id| panel.inside(body.positions[id as usize]) < 0.));
+    assert!(!body.polys.is_empty());
+    let skeleton = form.skeleton();
+    let rig = clips::rig(&form, &form.joints);
+    let mut hits = Vec::new();
+    for (name, count) in [("idle", 4), ("walk", 8), ("run", 8), ("sit", 1), ("drive", 2),
+        ("sprint", 16), ("walk_back", 8), ("wave", 4), ("lean", 2), ("chat", 4)] {
+        let clip = crate::character::clips::clip(name, &rig).unwrap();
+        for i in 0..count {
+            let t = clip.duration() * i as f64 / count as f64;
+            let local = crate::RigState::default().sample_clip(&skeleton, &clip, t).unwrap();
+            let (world, _) = crate::rig_control::globals(&skeleton, &local).unwrap();
+            let skin = posed_surface(&body, &form.joints, &world, |_| true);
+            let panel = posed_surface(&cloth, &form.joints, &world, |_| true);
+            if let Some(hit) = mesh_min_distance(&skin, &panel, 0.00005) {
+                hits.push((name, i, hit.tri_a, hit.tri_b, hit.point_a));
+            }
+        }
+    }
+    assert!(hits.is_empty(), "visible skin in {kind} {hits:?}");
+}
+
+#[test]
+fn open_jacket_clears_exposed_skin() { check_panel_clearance("jacket"); }
+
+#[test]
+fn tank_clears_exposed_skin() { check_panel_clearance("tank"); }
+
+#[test]
+fn shorts_clear_exposed_skin() { check_panel_clearance("shorts"); }
+
+#[test]
+fn sweater_clears_exposed_skin() { check_panel_clearance("sweater"); }
+
+#[test]
+fn tee_clears_exposed_skin() { check_panel_clearance("tshirt"); }
+
+#[test]
+fn mockneck_clears_exposed_skin() { check_panel_clearance("mockneck"); }
+
+#[test]
+fn shirt_clears_exposed_skin() { check_panel_clearance("shirt"); }
+
+#[test]
+fn jeans_clear_exposed_skin() { check_panel_clearance("jeans"); }
+
+#[test]
+fn cargo_pants_clear_exposed_skin() { check_panel_clearance("cargo"); }
+
+#[test]
+fn trousers_clear_exposed_skin() { check_panel_clearance("trousers"); }
+
+#[test]
+fn hoodie_clears_exposed_skin() { check_panel_clearance("hoodie"); }
+
+#[test]
+fn blazer_clears_exposed_skin() { check_panel_clearance("blazer"); }
+
+#[test]
+fn leggings_clear_exposed_skin() { check_panel_clearance("leggings"); }
+
+#[test]
+fn foldover_clears_exposed_skin() { check_panel_clearance("foldover_sweater"); }
+
+#[test]
+fn both_tank_straps_join_the_front_and_back() {
+    let mut spec = HumanoidSpec::default();
+    spec.outfit = vec![GarmentSpec::new("tank")];
+    for (frame, shoulders) in [(-52., -36.), (0., 0.), (36., 34.), (-85., -90.), (56., -74.)] {
+        spec.body.frame = frame;
+        spec.body.shoulders = shoulders;
+        let form = Form::new(&spec);
+        let mut materials = Vec::new();
+        let palette = Palette::new(&spec, &form.head, &mut materials);
+        let mut body = anatomy::build(&form, &spec, &palette);
+        let cloth = build(&spec, &mut body, &form.joints, form.u, &mut materials, &Limits::default()).unwrap().pop().unwrap();
+        let mut edges = vec![std::collections::BTreeSet::new(); cloth.positions.len()];
+        for face in &cloth.polys {
+            for (i, &v) in face.vertices.iter().enumerate() {
+                let next = face.vertices[(i + 1) % face.vertices.len()] as usize;
+                edges[v as usize].insert(next);
+                edges[next].insert(v as usize);
+            }
+        }
+        // Ignore the ornamental topstitching islands. The sewn body is a
+        // single surface with four openings (neck, waist and both arms).
+        let mut seen = vec![false; edges.len()];
+        let mut stack = vec![0];
+        let (mut vertices, mut half_edges) = (0i32, 0i32);
+        while let Some(v) = stack.pop() {
+            if seen[v] { continue; }
+            seen[v] = true;
+            vertices += 1;
+            half_edges += edges[v].len() as i32;
+            stack.extend(edges[v].iter().copied());
+        }
+        let faces = cloth.polys.iter().filter(|p| seen[p.vertices[0] as usize]).count() as i32;
+        assert_eq!(vertices - half_edges / 2 + faces, -2, "frame {frame}, shoulders {shoulders}");
+    }
+}
+
 fn hand_clearance(samples: &[(&str, usize)]) {
     let mut spec = HumanoidSpec::default();
     spec.body = crate::humanoid::BodySpec {
@@ -279,7 +577,7 @@ fn hand_clearance(samples: &[(&str, usize)]) {
     let mut poses = clips::stances(&spec, &rig);
     for pose in &mut poses { clips::fingertips(pose, &skeleton); }
     let parts = [body, skirt];
-    let motion = clips::operations(&spec, &rig, &skeleton, poses, &parts).unwrap();
+    let motion = clips::operations(&spec, &rig, &skeleton, poses, &parts, None).unwrap();
     let [body, skirt] = &parts;
     let wrist = form.at("hand_r")[0] - 0.038 * form.u;
     let mut crossings = Vec::new();
@@ -328,7 +626,7 @@ fn sleeve_and_hem_controls_change_the_exposed_skin() {
     spec.outfit = vec![GarmentSpec::new("hoodie")];
     let form = Form::new(&spec);
     let mut materials = Vec::new();
-    let palette = Palette::new(&spec, &mut materials);
+    let palette = Palette::new(&spec, &form.head, &mut materials);
     let mut body = anatomy::build(&form, &spec, &palette);
     let original = body.polys.clone();
     let mut fit = |sleeve, hem| {
@@ -336,7 +634,7 @@ fn sleeve_and_hem_controls_change_the_exposed_skin() {
         spec.outfit[0].sleeve = Some(sleeve);
         spec.outfit[0].hem = Some(hem);
         let first = spec.material_base + materials.len() as u32;
-        let parts = build(&spec, &mut body, &form.joints, &mut materials, &Limits::default()).unwrap();
+        let parts = build(&spec, &mut body, &form.joints, form.u, &mut materials, &Limits::default()).unwrap();
         let part = &parts[0];
         verify(part, form.joints.len(), first, spec.material_base + materials.len() as u32);
         if hem == 1. {

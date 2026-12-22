@@ -277,6 +277,8 @@ impl Renderer {
         // may be made again (renderer/stock_ibl.rs).
         self.stock_ibl_forget_failure();
         self.static_chunks.clear();
+        self.static_opaque = Default::default();
+        self.static_alpha = Default::default();
         self.chunk_visible.clear();
         self.slab_key = None;
         self.slab_instance_count = 0;
@@ -298,7 +300,10 @@ impl Renderer {
         self.placed_caster_indices.clear();
         self.placed_prefix = None;
         self.csm_static_casters.clear();
+        self.gpu_baker.set_grid_casters(false);
         self.csm_world_primitives.clear();
+        self.frame_local_statics = Default::default();
+        self.clustered.shadows.static_rows = Default::default();
         self.csm_material_sources.clear();
         self.csm_static_blocks.clear();
         // The grass stays: the host replaces or removes it (set_grass), so a
@@ -669,7 +674,6 @@ impl Renderer {
         let cascades = sources.is_some();
         let layers = || std::iter::once((model.geometry.as_ref(), &model.texture, &model.material))
             .chain(model.extra_draws.iter().map(|(g, t, _, _, m)| (g.as_ref(), t, m)));
-        let stand_in = |m: &LayerMaterial| m.surface.as_ref().is_some_and(|s| s.definition.impostor > 0.0);
         let switch = model.stand_in.filter(|_| cascades).map(|s| s.distance);
         let resolve = |binding: &CustomMaterialInstance| {
             let caster = Self::caster_for(programs, binding)?;
@@ -683,9 +687,12 @@ impl Renderer {
             Some((caster, bounds))
         };
         let shared = inst.layer_materials.is_empty().then(|| inst.material_of("").and_then(resolve));
+        // A host can expand the whole copy for per-element transforms. Its
+        // geometry no longer fits the authored local partitions in that case.
+        let mut unexpanded = None;
         for (index, (geometry, texture, layer)) in layers().filter(|(_, _, m)| m.traced_required.is_none()).enumerate() {
             let caster = shared.unwrap_or_else(|| inst.material_of(&layer.name).and_then(resolve));
-            if !cascades && index != 0 && (caster.is_none() || stand_in(layer)) { continue; }
+            if !cascades && index != 0 && layer.cluster_bounds.is_none() && (caster.is_none() || layer.is_impostor()) { continue; }
             // A blended layer or a pane of glass casts no solid shadow (a
             // material with its own caster decides that itself).
             let coverage = super::bake_passes::caster_coverage(texture, layer);
@@ -702,18 +709,26 @@ impl Renderer {
                 }
                 None => (None, bounds),
             };
+            // The atlas uses one footprint per model to size its ground field.
+            // Only cascade queries may replace that footprint with a cluster.
+            let (min, max) = if let Some((lo, hi)) = layer.cluster_bounds.filter(|_| {
+                cascades && *unexpanded.get_or_insert_with(|| crate::lightmap::world_bounds(&inst.transform, (local_min, local_max)) == bounds)
+            }) {
+                let pad = Vec3f::all(caster.map_or(0.0, |(program, _)| program.bounds_pad));
+                crate::lightmap::world_bounds(&inst.transform, (lo - pad, hi + pad))
+            } else { (min, max) };
             let surface = layer.surface.as_ref().filter(|_| cascades);
             out.push(GpuBakeMesh {
                 geometry: geometry.geometry_id(), transform: inst.transform, min, max, material,
                 band: match switch {
                     None => CasterBand::All,
-                    Some(d) if stand_in(layer) => CasterBand::StandIn(d),
+                    Some(d) if layer.is_impostor() => CasterBand::StandIn(d),
                     Some(d) => CasterBand::Mesh(d),
                 },
                 cutout: coverage.flatten().filter(|_| cascades),
                 msdf: surface.and_then(|s| s.definition.msdf.map(|text| (text, s.definition.base_alpha, inst.color_adjust.w))),
             });
-            if !cascades && matches!(shared, Some(None)) { break; }
+            if !cascades && layer.cluster_bounds.is_none() && matches!(shared, Some(None)) { break; }
         }
     }
 
@@ -790,7 +805,7 @@ impl Renderer {
                 caster.max = Vec3f::all(f32::NEG_INFINITY);
             }
         }
-        self.placed_blocks.remove(slot, copy.has_custom());
+        self.placed_blocks.remove(slot, copy);
         self.gpu_baker.csm_casters_changed();
         self.models_gi_rev = self.models_gi_rev.wrapping_add(1);
     }
@@ -807,6 +822,8 @@ impl Renderer {
     /// boundary instead of turning static architecture into a per-frame
     /// "mover" merely to get a shadow.
     pub(super) fn rebuild_csm_static_casters(&mut self) {
+        self.frame_local_statics.key = None;
+        self.gpu_baker.csm_rows.invalidate();
         self.gpu_baker.csm_casters_changed();
         self.csm_static_casters.clear();
         self.csm_material_sources.clear();
@@ -827,6 +844,7 @@ impl Renderer {
         } else {
             static_by_model.clear();
         }
+        let mut grid_casters = false;
         for (instance, inst) in self.placed_models.live().filter(|(_, inst)| !inst.dynamic) {
             let Some(&index) = by_id.get(inst.model.as_str()) else { continue };
             let model = &self.static_models[index].1;
@@ -853,35 +871,54 @@ impl Renderer {
                 max = vec3f(max.x.max(hi.x), max.y.max(hi.y), max.z.max(hi.z));
             }
             let first = self.csm_static_casters.len();
-            Self::push_static_caster_layers(
-                &self.custom_draws, model, inst, (min, max), &mut self.csm_static_casters,
-                Some((instance, &mut self.csm_material_sources)),
-            );
+            // Register every resident level of a grid or a hand-built chain
+            // once, under the same casting policy and bounds. Each cascade
+            // selects one band, no coarser than the level on screen (which
+            // switches by the copy's origin, not its box). Stand-ins keep
+            // their own dissolve.
+            let chained = self.model_lod_chains.contains_key(&inst.model)
+                && model.levels().all(|level| level.stand_in.is_none());
+            let levels = if (chained || model.has_grid_lod() && !inst.has_custom()) && model.ordinary_shadow_bounds.is_none() {
+                model.lods.as_slice()
+            } else { &[] };
+            let mut near = 0.0;
+            for (i, level) in std::iter::once(model).chain(levels.iter().map(|(_, m)| m)).enumerate() {
+                let start = self.csm_static_casters.len();
+                Self::push_static_caster_layers(
+                    &self.custom_draws, level, inst, (min, max), &mut self.csm_static_casters,
+                    Some((instance, &mut self.csm_material_sources)),
+                );
+                if !levels.is_empty() {
+                    let far = levels.get(i).map_or(f32::INFINITY, |(d, _)| *d);
+                    for caster in &mut self.csm_static_casters[start..] {
+                        grid_casters = true;
+                        caster.band = crate::gpu_lightmap::CasterBand::Grid { near, far };
+                    }
+                    near = far;
+                }
+            }
             self.placed_static_slots[instance].casters = first..self.csm_static_casters.len();
         }
+        self.gpu_baker.set_grid_casters(grid_casters);
         self.placed_models.static_by_model = static_by_model;
         // Equal geometry adjacent, opaque first: a cascade then appends a
         // forest's copies of one layer into ONE instanced draw instead of
         // alternating trunk, crown, trunk, crown (a draw each). Within a
-        // layer the copies go in spatial order (a Z-order of 32 m cells),
-        // so the blocks of consecutive casters that the cascades cull
-        // first are small patches of ground (depth is order-free).
+        // layer each spatial block covers a small patch of ground and
+        // visible neighbours usually form one range in the depth stream.
         let mut first: std::collections::HashMap<GeometryId, usize> = std::collections::HashMap::new();
-        for (i, m) in self.csm_static_casters.iter().enumerate() { first.entry(m.geometry).or_insert(i); }
-        let cell = |m: &crate::gpu_lightmap::GpuBakeMesh| {
-            let c = (m.min + m.max) * 0.5;
-            let spread = |v: f32| {
-                let mut x = ((v / 32.0).floor() as i64 + (1 << 15)).clamp(0, (1 << 16) - 1) as u64;
-                x = (x | (x << 8)) & 0x00ff_00ff;
-                x = (x | (x << 4)) & 0x0f0f_0f0f;
-                x = (x | (x << 2)) & 0x3333_3333;
-                (x | (x << 1)) & 0x5555_5555
-            };
-            spread(c.x) | spread(c.z) << 1
-        };
+        let mut min = Vec3f::all(f32::INFINITY);
+        let mut max = Vec3f::all(f32::NEG_INFINITY);
+        let center = |m: &crate::gpu_lightmap::GpuBakeMesh| (m.min + m.max) * 0.5;
+        for (i, m) in self.csm_static_casters.iter().enumerate() {
+            first.entry(m.geometry).or_insert(i);
+            min = Vec3f::min_componentwise(min, center(m));
+            max = Vec3f::max_componentwise(max, center(m));
+        }
+        let order = ground_order(min, max);
         // Cache keys before comparing (a lookup per comparison was seconds of a city's load).
         let key = |m: &crate::gpu_lightmap::GpuBakeMesh| {
-            (m.cutout.is_some() || m.material.is_some(), first[&m.geometry], cell(m))
+            (m.cutout.is_some() || m.material.is_some(), first[&m.geometry], order(center(m)))
         };
         let mut numbered: Vec<_> = self.csm_static_casters.drain(..).enumerate().collect();
         numbered.sort_by_cached_key(|(_, mesh)| key(mesh));
@@ -1063,7 +1100,9 @@ impl Renderer {
         let scene_changed = self.placed_scene_signature.unwrap_or_default() != signature;
         self.placed_scene_signature = Some(signature);
         let restoring = self.placed_models.retired_count != 0 && (scene_changed || restore_review_slots);
-        if restoring || self.placed_paint_signature.unwrap_or_default() != paint_signature {
+        let repainted = self.placed_paint_signature.unwrap_or_default() != paint_signature;
+        if restoring || repainted {
+            self.placed_blocks.repaint();
             self.models_gi_rev = self.models_gi_rev.wrapping_add(1);
         }
         self.placed_paint_signature = Some(paint_signature);
@@ -1085,6 +1124,22 @@ impl Renderer {
         if restoring || scene_changed || self.custom_casters_rev != self.csm_custom_casters_rev {
             self.rebuild_csm_static_casters();
             return;
+        }
+        if repainted {
+            // Plate numbers travel with paint but can change the coverage
+            // of a text shadow. The geometry and the spatial index still fit.
+            let mut changed = false;
+            for (i, inst) in self.placed_models.view().live_from(kept) {
+                let Some(slot) = self.placed_static_slots.get(i) else { break };
+                for &index in &self.placed_caster_indices[slot.casters.clone()] {
+                    let Some((text, _, number)) = &mut self.csm_static_casters[index].msdf else { continue };
+                    if text.plate_cells.is_some() && *number != inst.color_adjust.w {
+                        *number = inst.color_adjust.w;
+                        changed = true;
+                    }
+                }
+            }
+            if changed { self.gpu_baker.csm_casters_changed(); }
         }
         let bindings = &self.gpu_baker.caster_bindings;
         if !bindings.tracking { return; }
@@ -1256,7 +1311,7 @@ impl Renderer {
                     // every distance until the stand-in's shader exists: a
                     // picture taken then shows the mesh where the stand-in
                     // belongs, and the stand-in pops in a frame later.
-                    && (self.impostor_shader.is_some() || !layers().any(|m| m.surface.as_ref().is_some_and(|s| s.definition.impostor > 0.0)))
+                    && (self.impostor_shader.is_some() || !layers().any(LayerMaterial::is_impostor))
             })
         })
     }
@@ -1387,6 +1442,7 @@ impl Renderer {
         }
         if changed || shadow { self.models_rev = self.models_rev.wrapping_add(1); }
         if changed { self.models_gi_rev = self.models_gi_rev.wrapping_add(1); }
+        if moved || changed { self.placed_blocks.invalidate(); }
         if moved || changed || shadow { self.rebuild_csm_static_casters(); }
     }
 
@@ -1493,6 +1549,12 @@ impl Renderer {
                 failed(name, why);
             }
         }
+    }
+
+    /// Give an installed material the array its named pictures read; it draws
+    /// its stock look until then.
+    pub fn set_custom_material_pictures(&mut self, name: &str, pictures: Texture) {
+        if let Some(material) = self.custom_draws.get_mut(name) { material.pictures = Some(pictures); }
     }
 
     /// The installed material by name (its plan, variants and warnings).
@@ -1605,7 +1667,7 @@ impl Renderer {
             if shader.is_some() {
                 material.draw.draw_vars.draw_shader_id = shader;
             }
-            material.lane_ready = shader.is_some_and(|id| super::stock_ibl::material_pipeline_ready(cx, id, pass, self.hdr_output));
+            material.lane_ready = material.pictures_ready() && shader.is_some_and(|id| super::stock_ibl::material_pipeline_ready(cx, id, pass, self.hdr_output));
         }
     }
 
@@ -1874,7 +1936,7 @@ impl Renderer {
     /// so stepping into shade does not pop.
     pub fn set_view_model_sun(&mut self, lit: bool) {
         let target = if lit { 1.0 } else { 0.0 };
-        self.view_model_sun += (target - self.view_model_sun) * 0.25;
+        self.held_light.sun += (target - self.held_light.sun) * 0.25;
     }
     pub fn set_view_models(&mut self, instances: Vec<ModelInstance>) {
         self.view_models = instances;

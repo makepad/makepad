@@ -112,7 +112,8 @@ script_mod! {
     let PtAreaHit = mod.draw.PtAreaHit
 
     mod.draw.PtTrace = mod.std.set_type_default() do #(DrawTrace::script_shader(vm)){
-        ..mod.draw.DrawQuad
+        ..mod.draw.DrawQuad,
+        ..mod.draw.RayBvhCoplanar,
         draw_call_always: true
         // The float targets hold data (alpha is the sample count): a fragment replaces the texel
         // under it on every backend. Blending, which some backends apply to float targets, would
@@ -298,6 +299,7 @@ script_mod! {
         fetch_light_tree: fn(ni: u32, row: u32) -> vec4 { return self.light_tree_tex.sample_nearest(self.tx(ni * 4u + row, self.light_tree_inv)) }
 
         // ---- coverage and maps (PackedScene twin) ----
+        has_masks: fn() -> bool { return self.vol_albedo.w > 0.5 }
         tri_uv: fn(ti: u32, u: f32, v: f32) -> vec2 {
             let a0 = self.fetch_attr(ti * 4u)
             let a1 = self.fetch_attr(ti * 4u + 1u)
@@ -385,163 +387,6 @@ script_mod! {
             m = normalize(m)
             if dot(m, ng) < 0.05 || dot(m, view) <= 0.0 { return none }
             return vec4(m, 1.0)
-        }
-
-        hit_tie_eps: fn(t: f32) -> f32 {
-            return self.scene_scale.x * 0.00001 + abs(t) * 0.000002
-        }
-
-        // ---- BVH4 traversal with Woop watertight triangle tests ----
-        // `block` (min, max): a shadow ray ends at the first front-facing certain blocker (an
-        // opaque triangle, packed with a negative coplanar code) met inside that range and inside
-        // the triangle by a margin m, returning tri -3. A later hop's origin sits up to 32 ray
-        // errors aside, which moves the hit by that over the cosine: m covers it, along the ray and
-        // across the triangle (tested times the cosine: in the plane, never). (1, -1) turns it off.
-        trace: fn(ro: vec3, rd_in: vec3, tmax: f32, any_hit: f32, tmin: f32, skip: f32, block: vec2) -> vec4 {
-            var safe_rd = rd_in
-            if abs(safe_rd.x) < 0.000000001 { safe_rd.x = if safe_rd.x < 0.0 { -0.000000001 } else { 0.000000001 } }
-            if abs(safe_rd.y) < 0.000000001 { safe_rd.y = if safe_rd.y < 0.0 { -0.000000001 } else { 0.000000001 } }
-            if abs(safe_rd.z) < 0.000000001 { safe_rd.z = if safe_rd.z < 0.0 { -0.000000001 } else { 0.000000001 } }
-            let inv = vec3(1.0, 1.0, 1.0) / safe_rd
-            let adx = abs(rd_in.x)
-            let ady = abs(rd_in.y)
-            let adz = abs(rd_in.z)
-            var mx = vec3(1.0, 0.0, 0.0)
-            var my = vec3(0.0, 1.0, 0.0)
-            var mz = vec3(0.0, 0.0, 1.0)
-            if adz >= adx && adz >= ady {
-                mx = vec3(1.0, 0.0, 0.0)
-            } else if adx >= ady {
-                mx = vec3(0.0, 1.0, 0.0)
-                my = vec3(0.0, 0.0, 1.0)
-                mz = vec3(1.0, 0.0, 0.0)
-            } else {
-                mx = vec3(0.0, 0.0, 1.0)
-                my = vec3(1.0, 0.0, 0.0)
-                mz = vec3(0.0, 1.0, 0.0)
-            }
-            let dz = dot(rd_in, mz)
-            let sx = dot(rd_in, mx) / dz
-            let sy = dot(rd_in, my) / dz
-            let sz = 1.0 / dz
-            var hit = vec4(tmax, -1.0, 0.0, 0.0)
-            var hit_orig = 16777216u
-            var hit_front = 0.0
-            var hit_priority = 0u
-            var hit_group = 0u
-            var i = 0u
-            let nn = u32(self.n_nodes)
-            let ms = u32(self.max_steps)
-            var steps = 0u
-            loop {
-                if i >= nn || steps >= ms { break }
-                steps = steps + 1u
-                let n0 = self.fetch_bvh(i * 2u)
-                let n1 = self.fetch_bvh(i * 2u + 1u)
-                let t0x = (n0.x - ro.x) * inv.x
-                let t1x = (n1.x - ro.x) * inv.x
-                let t0y = (n0.y - ro.y) * inv.y
-                let t1y = (n1.y - ro.y) * inv.y
-                let t0z = (n0.z - ro.z) * inv.z
-                let t1z = (n1.z - ro.z) * inv.z
-                let near = max(max(min(t0x, t1x), min(t0y, t1y)), max(min(t0z, t1z), tmin))
-                var hit_limit = hit.x
-                if any_hit < 0.5 && hit.y >= 0.0 && hit_group > 0u {
-                    hit_limit = min(tmax, hit.x + self.hit_tie_eps(hit.x))
-                }
-                var far = min(min(max(t0x, t1x), max(t0y, t1y)), min(max(t0z, t1z), hit_limit))
-                if far >= 0.0 { far = far * 1.00000072 }
-                if near <= far {
-                    if n0.w < 0.0 {
-                        let first = u32(n1.w)
-                        let count = min(u32(0.0 - n0.w), 8u)
-                        for k in 0..count {
-                            let ti = first + k
-                            var do_tri = 1.0
-                            if skip >= 0.0 && f32(ti) == skip { do_tri = 0.0 }
-                            if do_tri > 0.5 {
-                            let ta = self.fetch_tri(ti * 3u)
-                            let tb = self.fetch_tri(ti * 3u + 1u)
-                            let tc = self.fetch_tri(ti * 3u + 2u)
-                            let va = ta.xyz - ro
-                            let vb = tb.xyz - ro
-                            let vc = tc.xyz - ro
-                            let az = dot(va, mz)
-                            let bz = dot(vb, mz)
-                            let cz = dot(vc, mz)
-                            let ax = dot(va, mx) - sx * az
-                            let ay = dot(va, my) - sy * az
-                            let bx = dot(vb, mx) - sx * bz
-                            let by = dot(vb, my) - sy * bz
-                            let cx = dot(vc, mx) - sx * cz
-                            let cy = dot(vc, my) - sy * cz
-                            let u = cx * by - cy * bx
-                            let v = ax * cy - ay * cx
-                            let w = bx * ay - by * ax
-                            var valid = 1.0
-                            if (u < 0.0 || v < 0.0 || w < 0.0) && (u > 0.0 || v > 0.0 || w > 0.0) { valid = 0.0 }
-                            let det = u + v + w
-                            if det == 0.0 { valid = 0.0 }
-                            if valid > 0.5 {
-                                let t = (u * sz * az + v * sz * bz + w * sz * cz) / det
-                                if self.vol_albedo.w > 0.5 && t > tmin && t <= tmax && !self.covers(ti, v / det, w / det) { continue }
-                                let orig = u32(tb.w)
-                                var cand_front = 0.0
-                                if det * sz > 0.0 { cand_front = 1.0 }
-                                let code = self.fetch_attr(ti * 4u + 3u).w
-                                if code < 0.0 && cand_front > 0.5 && t > tmin && t >= block.x && t <= block.y {
-                                    let cr = self.cross3(tb.xyz - ta.xyz, tc.xyz - ta.xyz)
-                                    let c = abs(dot(cr, rd_in))
-                                    let e = 32.0 * max(self.ray_error(ro), self.ray_error(ro + rd_in * t))
-                                    let ea = e * length(cr)
-                                    if (t - block.x) * c >= ea && (block.y - t) * c >= ea && u / det * c > e * length(tb.xyz - tc.xyz) && v / det * c > e * length(tc.xyz - ta.xyz) && w / det * c > e * length(ta.xyz - tb.xyz) {
-                                        return vec4(t, -3.0, 0.0, 0.0)
-                                    }
-                                }
-                                let coplanar = if code < 0.0 { -1.0 - code } else { code }
-                                let priority = u32(modf(coplanar, 4096.0))
-                                let group = u32(floor(coplanar / 4096.0))
-                                var take = 0.0
-                                if hit.y < 0.0 {
-                                    take = 1.0
-                                } else {
-                                    let prioritized = group > 0u && group == hit_group
-                                    let tied = abs(t - hit.x) <= self.hit_tie_eps(max(t, hit.x))
-                                    if prioritized && tied {
-                                        // Facing outranks priority inside a
-                                        // coplanar tie (CPU twin agrees):
-                                        // the exposed side of a stacked
-                                        // assembly is the one facing the ray.
-                                        if cand_front != hit_front {
-                                            take = cand_front
-                                        } else if priority > hit_priority {
-                                            take = 1.0
-                                        } else if priority == hit_priority {
-                                            if t < hit.x || (t == hit.x && orig < hit_orig) { take = 1.0 }
-                                        }
-                                    } else if t < hit.x || (t == hit.x && orig < hit_orig) {
-                                        take = 1.0
-                                    }
-                                }
-                                if t > tmin && t <= tmax && take > 0.5 {
-                                    hit = vec4(t, f32(ti), v / det, w / det)
-                                    hit_orig = orig
-                                    hit_front = cand_front
-                                    hit_priority = priority
-                                    hit_group = group
-                                    if any_hit > 0.5 { return hit }
-                                }
-                            }
-                            }
-                        }
-                    }
-                    i = i + 1u
-                } else {
-                    i = if n0.w < 0.0 { i + 1u } else { u32(n1.w) }
-                }
-            }
-            if i < nn { return vec4(hit.x, -2.0, hit.z, hit.w) }
-            return hit
         }
 
         // ---- the sky (sky.rs twin) ----
@@ -4260,7 +4105,7 @@ impl Default for RenderSettings {
             // The reference path uses per-pixel scrambled primary jitter.
             // Hybrid raster primaries remain an explicit preview option.
             hybrid_primary: false,
-            max_steps: crate::bvh::MAX_STEPS,
+            max_steps: makepad_ray_bvh::coplanar::MAX_STEPS,
             shadow_skin: -1.0,
             untraced_transparent: false,
             progressive: false,
@@ -6199,7 +6044,7 @@ impl RayTracer {
             dv.set_uniform(c, id!(light_inv), &[packed_inv.4.x, packed_inv.4.y]);
             dv.set_uniform(c, id!(jitter), &[jitter.x, jitter.y]);
             dv.set_uniform(c, id!(seed), &[self.seed as f32]);
-            dv.set_uniform(c, id!(max_steps), &[s.max_steps.clamp(64, crate::bvh::MAX_STEPS) as f32]);
+            dv.set_uniform(c, id!(max_steps), &[s.max_steps.clamp(64, makepad_ray_bvh::coplanar::MAX_STEPS) as f32]);
             dv.set_uniform(c, id!(reset), &[if clear_accum { 1.0 } else { 0.0 }]);
             dv.set_uniform(c, id!(ortho), &[ortho.x, ortho.y]);
             dv.set_uniform(c, id!(use_gbuffer), &[if use_gbuffer { 1.0 } else { 0.0 }]);
@@ -6442,7 +6287,7 @@ impl RayTracer {
             dv.set_uniform(cx.cx, id!(bvh_inv), &[packed_inv.2.x, packed_inv.2.y]);
             dv.set_uniform(cx.cx, id!(mat_inv), &[packed_inv.3.x, packed_inv.3.y]);
             dv.set_uniform(cx.cx, id!(n_nodes), &[n_nodes]);
-            dv.set_uniform(cx.cx, id!(max_steps), &[s.max_steps.clamp(64, crate::bvh::MAX_STEPS) as f32]);
+            dv.set_uniform(cx.cx, id!(max_steps), &[s.max_steps.clamp(64, makepad_ray_bvh::coplanar::MAX_STEPS) as f32]);
             dv.set_uniform(cx.cx, id!(scene_scale), &[scene_scale.x, scene_scale.y]);
             dv.set_uniform(cx.cx, id!(inv_res), &[inv_res.x, inv_res.y]);
             dv.set_uniform(cx.cx, id!(jitter), &[jitter.x, jitter.y]);

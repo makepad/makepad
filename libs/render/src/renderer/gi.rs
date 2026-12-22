@@ -154,6 +154,7 @@ impl Renderer {
         self.ssr.reset();
         self.radiance.reset();
         self.gpu_baker.debug_redirty();
+        self.clustered.shadows.invalidate();
     }
 
     /// Hosts that light in linear space (HDR output) tell GI their albedo
@@ -165,7 +166,8 @@ impl Renderer {
     /// call once per frame after `make_child_pass(scene_pass)` and before
     /// `draw_scene_full`. `depth` is the scene pass's depth target
     /// (`TextureFormat::DepthD32Sampled`); it still holds the previous
-    /// frame, so the occlusion trails the image by one frame. It is bound
+    /// frame, so what occludes and moves trails the image by one frame; the
+    /// camera's own move is made up for when the scene is drawn. It is bound
     /// through `set_ssao`: the model lanes apply its visibility to their ambient
     /// term only (never sun or lamps), as dark as `params.strength` (0 turns
     /// it off) over `params.radius` metres. CORTAO returns full-resolution
@@ -192,14 +194,15 @@ impl Renderer {
         }
     }
 
-    /// The near bounce the tier allows (`TierBudget::ssgi`), over the picture the
-    /// last frame's post chain halved: only while the probe GI is off, whose field
-    /// already carries the bounce (the lanes would count it twice), and only for a
-    /// pyramid that frame rebuilt.
+    /// Probe GI and the settled lightmap already carry the near bounce.
+    pub(super) fn screen_bounce_wanted(&self) -> bool {
+        self.graphics_tier.budget().ssgi && !self.gi.shader_features().0 && !self.gpu_baker.settled_active()
+    }
+
+    /// Gather only over a pyramid that the last frame's post chain rebuilt.
     fn screen_near_light(&mut self) -> Option<crate::cortao::CortaoNearLight> {
         let sun = self.screen_ao_sun?;
-        // The settled lightmap carries the bounce too.
-        let wanted = self.graphics_tier.budget().ssgi && !self.gi.shader_features().0 && !self.gpu_baker.settled_active();
+        let wanted = self.screen_bounce_wanted();
         let radiance = self.radiance.take_recorded()?;
         wanted.then(|| crate::cortao::CortaoNearLight {
             radiance: radiance.clone(),

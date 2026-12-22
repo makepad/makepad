@@ -155,11 +155,11 @@ script_mod! {
             if k < 4.5 { return vec2(-0.322, -0.933) }
             if k < 5.5 { return vec2(-0.326, -0.406) }
             if k < 6.5 { return vec2(-0.696, 0.457) }
-            if k < 7.5 { return vec2(-0.203, 0.621) }
-            if k < 8.5 { return vec2(0.473, -0.480) }
-            if k < 9.5 { return vec2(0.185, -0.893) }
+            if k < 7.5 { return vec2(0.185, -0.893) }
+            if k < 8.5 { return vec2(0.896, 0.412) }
+            if k < 9.5 { return vec2(-0.203, 0.621) }
             if k < 10.5 { return vec2(0.507, 0.064) }
-            if k < 11.5 { return vec2(0.896, 0.412) }
+            if k < 11.5 { return vec2(0.473, -0.480) }
             return vec2(-0.792, -0.598)
         }
 
@@ -191,10 +191,10 @@ script_mod! {
         // shadow's distance from its caster, from compares alone (a depth
         // texture of every backend; no raw depth read, no extra slot). The
         // centre and four rim taps at the widest penumbra's reach find lit
-        // and umbra pixels as before. A penumbra pixel then takes six taps
+        // and umbra pixels as before. A penumbra pixel then takes up to six taps
         // inside that reach, each compared at a reference moved toward the
         // sun by a stratified distance t = d_max * s^2 (s jittered in each
-        // sixth): a blocker d metres above the receiver occludes the taps
+        // stratum): a blocker d metres above the receiver occludes the taps
         // with t < d, so the occluded share over the occluded area is
         // sqrt(d / d_max), exactly. The penumbra, d times the sun's tangent,
         // is then max_penumbra * share^2 (d_max is max_penumbra over the
@@ -226,14 +226,22 @@ script_mod! {
             let a = 6.2831853 * fract(52.9829189 * fract(dot(cell, vec2(0.06711056, 0.00583715))) + self.csm_p.z * 0.618034)
             let cs = vec2(cos(a), sin(a))
             let sn = vec2(-cs.y, cs.x)
-            var pcss = 0.0
-            if self.csm_pcss.x >= 0.5 { pcss = 1.0 }
+            let pcss = self.csm_pcss.x >= 0.5
+            let temporal = self.csm_pcss.x >= 1.5
             let widest = max(self.csm_pcss.w, self.csm_pcss.z)
-            let reach = widest / max(self.csm_pcss.y, 0.0005) * zw
-            let strata = fract(52.9829189 * fract(dot(cell, vec2(0.00583715, 0.06711056))) + self.csm_p.z * 0.754877)
+            // If both extremes clamp to the same radius, the blocker
+            // search cannot change this cascade's kernel or its bias.
+            let min_r = clamp(self.csm_pcss.z / tw, 1.25, 8.0)
+            let search = pcss && min_r < clamp(widest / tw, 1.25, 8.0)
             var r = fixed
-            if pcss > 0.5 { r = clamp(widest / tw, fixed, 16.0) }
-            var zref = q.z - tw * (0.5 + 0.5 * fixed * tan_t) * zw
+            var bias_r = fixed
+            if search {
+                r = clamp(widest / tw, fixed, 16.0)
+            } else if pcss {
+                r = min_r
+                bias_r = min_r
+            }
+            var zref = q.z - tw * (0.5 + 0.5 * bias_r * tan_t) * zw
             // The cascade's depth window and this layer's own limit hold for
             // every tap (csm_depths, taken apart once per sample).
             let own = self.csm_own_limit(ci)
@@ -251,15 +259,18 @@ script_mod! {
             }
             if s > 4.999 { return 1.0 }
             if s < 0.001 { return 0.0 }
-            if pcss > 0.5 {
-                // Taps 5..10 at the widest reach, each compared at its
-                // stratum's distance toward the sun.
+            if search {
+                let reach = widest / max(self.csm_pcss.y, 0.0005) * zw
+                let strata = fract(52.9829189 * fract(dot(cell, vec2(0.00583715, 0.06711056))) + self.csm_p.z * 0.754877)
+                var samples = 6.0
+                if temporal { samples = 4.0 }
                 var blocked = 0.0
                 for k in 0..6 {
-                    let t = (float(k) + strata) / 6.0
+                    if float(k) >= samples { break }
+                    let t = (float(k) + strata) / samples
                     blocked = blocked + 1.0 - self.csm_disk_vis(float(k) + 5.0, r, zref - t * t * reach, u, v, rect, e, cs, sn, own, da, db)
                 }
-                let share = min(blocked / (6.0 * clamp(1.0 - s * 0.2, 0.2, 1.0)), 1.0)
+                let share = min(blocked / (samples * clamp(1.0 - s * 0.2, 0.2, 1.0)), 1.0)
                 let penumbra = clamp(widest * share * share, self.csm_pcss.z, widest)
                 r = clamp(penumbra / tw, 1.25, 8.0)
                 zref = q.z - tw * (0.5 + 0.5 * r * tan_t) * zw
@@ -268,10 +279,18 @@ script_mod! {
                     s = s + self.csm_disk_vis(float(k), r, zref, u, v, rect, e, cs, sn, own, da, db)
                 }
             }
-            // The disk's eight inner taps (the fixed filter keeps its first
-            // five from the rim test: same radius, same reference).
+            // With temporal accumulation the two inner quartets alternate.
+            // Each carries half of the inner weight over a pair of frames.
+            // Without history every frame resolves the full disk.
+            var first = 5.0
+            var weight = 1.0
+            if temporal {
+                weight = 2.0
+                first = 5.0 + 4.0 * step(0.5, fract(self.csm_p.z * 0.5))
+            }
             for k in 0..8 {
-                s = s + self.csm_disk_vis(float(k) + 5.0, r, zref, u, v, rect, e, cs, sn, own, da, db)
+                if temporal && k >= 4 { break }
+                s = s + weight * self.csm_disk_vis(float(k) + first, r, zref, u, v, rect, e, cs, sn, own, da, db)
             }
             return s * 0.07692308
         }

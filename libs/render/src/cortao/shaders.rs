@@ -57,6 +57,9 @@
 //   keeps the depth and the normal.
 // - Half-resolution AO ends with a four-tap depth-aware upsample, reusing the
 //   prepass's host surface hook and bindings at full-resolution pixel centres.
+// - Not in CORTAO: the upsample can follow the camera from the depth's frame to the
+//   next (CortaoPass::follow_camera): each pixel looks for the surface that moves onto
+//   it, and the resolve marks what moves with the camera instead.
 // - Not in CORTAO: the chain carries a four-channel pack, (visibility, world
 //   bent normal as octahedral fields, contact visibility). The bent normal sums
 //   the unoccluded rays of the tap loop's mask; an optional screen-space march
@@ -233,6 +236,12 @@ script_mod! {
         var dir = vec3(0.0, 1.0, 0.0)
         if dot(bent, bent) > 0.00000001 { dir = bent }
         return vec4(linear.x, cortao_dir_encode(dir), linear.w)
+    }
+    // In a chain that follows the camera (CortaoPass::set_follow_camera) the resolve adds
+    // two to the contact visibility of a surface that stood still on the screen.
+    let cortao_pack_contact = fn(v: vec4f) -> vec4f {
+        if v.w > 1.5 { return vec4(v.xyz, v.w - 2.0) }
+        return v
     }
     let cortao_popcount = fn(bits: u32) -> u32 {
         var x = bits - ((bits >> 1u) & 1431655765u)
@@ -865,10 +874,31 @@ script_mod! {
         u_view_from_clip: uniform(mat4x4f(1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0))
         // xy = internal pixels, w = internal atlas height.
         u_upsample_size: uniform(vec4(1.0, 1.0, 1.0, 1.0))
-        // x = the colour pack (DrawCortaoFilter's u_pack).
+        // x = the colour pack (DrawCortaoFilter's u_pack), y = `follow` the camera.
         u_pack: uniform(vec4(0.0, 0.0, 0.0, 0.0))
+        // The depth's view space -> the clip space the picture is drawn with
+        // (CortaoPass::follow_camera).
+        u_clip_from_view: uniform(mat4x4f(1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0))
         frag: fragment_position()
         depth_clip: 0.0
+
+        // Where a surface of the depth stands in the picture, in pixels. Nothing there (w 0)
+        // stands far behind the pixel.
+        shown: fn(pixel: vec2f, surface: vec4f) -> vec2f {
+            var p = surface.xyz
+            if surface.w <= 0.0 {
+                let uv = (pixel + vec2(0.5, 0.5)) / self.u_size.xy
+                let h = self.u_view_from_clip * vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.5, 1.0)
+                p = h.xyz * (10000.0 / max(-h.z, 0.000001))
+            }
+            let clip = self.u_clip_from_view * vec4(p, 1.0)
+            if clip.w <= 0.0 { return vec2(-100000.0, -100000.0) }
+            return vec2(0.5 + 0.5 * clip.x / clip.w, 0.5 - 0.5 * clip.y / clip.w) * self.u_size.xy
+        }
+
+        stood_still: fn(pixel: vec2f) -> bool {
+            return self.upsample_ao_tex.sample_nearest((pixel + vec2(0.5, 0.5)) / self.u_size.xy).w > 1.5
+        }
 
         vertex: mod.draw.DrawCortaoPrepass.vertex
         surface: mod.draw.DrawCortaoPrepass.surface
@@ -876,8 +906,35 @@ script_mod! {
         fragment: fn() {
             let colored = self.u_pack.x
             self.fb0 = cortao_pack_open(colored)
-            let pixel = floor(self.frag.xy)
-            let surface = self.surface(pixel)
+            let centre = floor(self.frag.xy) + vec2(0.5, 0.5)
+            var pixel = floor(self.frag.xy)
+            var surface = self.surface(pixel)
+            var sure = 1.0
+            if self.u_pack.y > 0.5 {
+                // The camera moved since the depth, and what stands in the world moved over the
+                // screen: look for the pixel whose surface the picture shows here.
+                var miss = centre - self.shown(pixel, surface)
+                if max(abs(miss.x), abs(miss.y)) > 0.75 && !self.stood_still(pixel) {
+                    let own = surface
+                    let last = self.u_size.xy - vec2(1.0, 1.0)
+                    for i in 0..2 {
+                        if max(abs(miss.x), abs(miss.y)) <= 0.75 { break }
+                        let next = floor(pixel + vec2(0.5, 0.5) + miss)
+                        pixel = clamp(next, vec2(0.0, 0.0), last)
+                        surface = self.surface(pixel)
+                        // Past the image's edge its last surface is the best guess.
+                        miss = vec2(0.0, 0.0)
+                        if next.x == pixel.x && next.y == pixel.y { miss = centre - self.shown(pixel, surface) }
+                    }
+                    sure = 1.0 - smoothstep(2.0, 6.0, max(abs(miss.x), abs(miss.y)))
+                    // What would land here left with the camera: this pixel's own is as good.
+                    if self.stood_still(pixel) {
+                        pixel = centre - vec2(0.5, 0.5)
+                        surface = own
+                        sure = 1.0
+                    }
+                }
+            }
             if surface.w > 0.0 && surface.z < 0.0 {
                 let depth = -surface.z
                 let size = self.u_upsample_size.xy
@@ -902,7 +959,7 @@ script_mod! {
                     let packed = asuint(self.upsample_atlas_tex.sample_nearest(atlas_uv).x)
                     // Use atlas depth even with temporal AO; unpack ignores the normal bits.
                     let sample_depth = cortao_depth_unpack(packed, self.u_depth_code)
-                    let ao = self.upsample_ao_tex.sample_nearest((q + vec2(0.5, 0.5)) / size)
+                    let ao = cortao_pack_contact(self.upsample_ao_tex.sample_nearest((q + vec2(0.5, 0.5)) / size))
                     let error = abs(sample_depth - depth)
                     let bilinear = mix(vec2(1.0, 1.0) - fraction, fraction, offset)
                     var similarity = 0.0
@@ -923,7 +980,7 @@ script_mod! {
                 }
                 var result = nearest
                 if weight_sum > 0.0 { result = cortao_pack_close(sum / weight_sum, bent, colored) }
-                self.fb0 = result
+                self.fb0 = mix(cortao_pack_open(colored), result, sure)
             }
         }
     }
@@ -952,7 +1009,7 @@ script_mod! {
         u_previous_mode: uniform(vec4(0.0, 0.0, 0.0, 0.0))
         // Current view -> previous view (rigid, column-major).
         u_previous_from_view: uniform(mat4x4f(1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0))
-        // x = the colour pack (DrawCortaoFilter's u_pack).
+        // x = the colour pack (DrawCortaoFilter's u_pack), y = the upsample follows the camera.
         u_pack: uniform(vec4(0.0, 0.0, 0.0, 0.0))
         frag: fragment_position()
         fb1: fragment_output(1, vec4f)
@@ -976,7 +1033,10 @@ script_mod! {
             let current = self.ao_tex.sample_nearest(uv)
             let atlas_uv = (p + vec2(0.5, 0.5)) / vec2(size.x, self.u_size.w)
             let packed = asuint(self.atlas_tex.sample_nearest(atlas_uv).x)
-            self.fb0 = current
+            var result = current
+            // What a chain that follows the camera learns of the frame before the depth's.
+            var uncovered = 0.0
+            var stands = 0.0
             self.fb1 = vec4(0.0, 0.0, 0.0, 1.0)
             if packed != 0u {
                 let depth = cortao_depth_unpack(packed, self.u_depth_code)
@@ -1001,6 +1061,22 @@ script_mod! {
                             // The surface it saw must face as this one does: a floor's history never
                             // lands on the side of a box that arrived over it, nor the reverse.
                             let turned = (self.u_previous_from_view * vec4(normal, 0.0)).xyz
+                            if self.u_pack.y > 0.5 {
+                                // What stood in front of this surface has moved off it, and so has
+                                // what casts the contact shadow it left here, which would lie
+                                // behind it by now. A static caster keeps its own (it touches the
+                                // surface there, so no camera move uncovers any).
+                                if geometry.x > 0.0 && geometry.x < expected {
+                                    var facing = abs(turned.z)
+                                    if self.u_previous_mode.y < 0.5 { facing = abs(dot(q, turned)) / expected }
+                                    let clearance = (expected - geometry.x) * facing
+                                    uncovered = clamp(clearance / (0.004 * expected) - 1.0, 0.0, 1.0)
+                                }
+                                // Did it stand still on the screen rather than in the world?
+                                let before = self.history_geometry_tex.sample_nearest(uv).x
+                                let still = abs(before - depth)
+                                if before > 0.0 && still < 0.02 * depth && abs(geometry.x - expected) > max(2.0 * still, 0.002 * depth) { stands = 2.0 }
+                            }
                             if geometry.x > 0.0 && abs(geometry.x - expected) <= 0.05 * expected && dot(turned, cortao_oct_decode(history_bits)) > 0.8 {
                                 // The current 3x3 neighbourhood bounds what the history may say, per
                                 // channel: its mean within one deviation, inside its range. A contact
@@ -1026,19 +1102,27 @@ script_mod! {
                                 let deviation = sqrt(max(m2 * (1.0 / 9.0) - mean * mean, vec4(0.0, 0.0, 0.0, 0.0)))
                                 low = max(low, mean - deviation)
                                 high = min(high, mean + deviation)
-                                let history = self.history_tex.sample_nearest(previous_uv)
+                                let history = cortao_pack_contact(self.history_tex.sample_nearest(previous_uv))
                                 let weight = self.u_current.z
-                                let linear = mix(mine, clamp(cortao_pack_linear(history, colored), low, high), vec4(weight, weight, weight, weight))
-                                // The bent normal is a world direction: the history's still holds
-                                // for a static surface, whatever the camera did.
-                                let bent = mix(cortao_pack_dir(current, colored), cortao_pack_dir(history, colored), weight)
-                                self.fb0 = cortao_pack_close(linear, bent, colored)
+                                let old = cortao_pack_linear(history, colored)
+                                let kept = clamp(old, low, high)
+                                let linear = mix(mine, kept, vec4(weight, weight, weight, weight))
+                                // The bent normal is a world direction: the history's holds for a
+                                // static surface, whatever the camera did, as long as what occludes
+                                // it stands still. A visibility the bounds had to pull in says that
+                                // it moved, and its direction leaves with it.
+                                let moved = abs(old - kept)
+                                let hold = weight * clamp(1.25 - 10.0 * max(moved.x, moved.w), 0.0, 1.0)
+                                let bent = mix(cortao_pack_dir(current, colored), cortao_pack_dir(history, colored), hold)
+                                result = cortao_pack_close(linear, bent, colored)
                             }
                         }
                     }
                 }
+                result.w = mix(result.w, 1.0, uncovered) + stands
                 self.fb1 = vec4(depth, fields.x, fields.y, 1.0)
             }
+            self.fb0 = result
         }
     }
 }

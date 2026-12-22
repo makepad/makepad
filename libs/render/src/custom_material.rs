@@ -51,6 +51,146 @@ pub struct DrawMaterialShadow {
 
 script_mod! {
     use mod.prelude.widgets_internal.*
+
+    // A level surface's paint under a hooked program: the terms the splat
+    // lane gives a single-layer surface (shaders/splat.rs), composed before
+    // the hooks run, so `surface` receives the varied, wet colour and
+    // `metal_rough` the varied, wet roughness. The maps stay the lane's own:
+    // height rides the albedo's alpha.
+    mod.draw.SceneLayerPaint = {
+        // x: 1 while the layer carries paint; y: hex tiling.
+        layer_on: uniform(vec4(0.0, 0.0, 0.0, 0.0))
+        // relief metres, wet, puddle share, the height quantile of that share.
+        layer_surface: uniform(vec4(0.0, 0.0, 0.0, 0.0))
+        // World macro variation: brightness, hue, roughness, size in metres.
+        layer_macro: uniform(vec4(0.0, 0.0, 0.0, 0.0))
+        splat_macro_hash: mod.draw.DrawSceneSplat.splat_macro_hash
+        splat_macro_noise: mod.draw.DrawSceneSplat.splat_macro_noise
+        splat_macro: mod.draw.DrawSceneSplat.splat_macro
+        splat_hex_corner: mod.draw.DrawSceneSplat.splat_hex_corner
+        splat_hex_uv: mod.draw.DrawSceneSplat.splat_hex_uv
+        splat_hex_weights: mod.draw.DrawSceneSplat.splat_hex_weights
+
+        // The uv the layer's maps are read at. Relief is one height read and
+        // an offset limited by the view's slope: a hooked program shifts its
+        // maps together and does not march.
+        layer_uv: fn() -> vec2 {
+            let relief = self.layer_surface.x
+            if relief <= 0.0 { return self.v_uv }
+            let wp = self.v_csm.xyz
+            let dx = dFdx(wp)
+            let dy = dFdy(wp)
+            let du1 = dFdx(self.v_uv)
+            let du2 = dFdy(self.v_uv)
+            let n = normalize(self.v_csm_n)
+            let to_eye = self.toward_eye(wp)
+            let fade = 1.0 - smoothstep(12.0, 20.0, length(to_eye))
+            let view = normalize(to_eye)
+            let nv = dot(n, view)
+            let area = dot(dx, cross(dy, n))
+            if fade <= 0.0 || nv < 0.14 || abs(area) < 0.00000001 { return self.v_uv }
+            let grad_u = (cross(dy, n) * du1.x + cross(n, dx) * du2.x) / area
+            let grad_v = (cross(dy, n) * du1.y + cross(n, dx) * du2.y) / area
+            let height = self.tex.sample_grad_repeat(self.v_uv, du1, du2).w
+            let ray = (view - n * nv) * ((height - 0.5) * relief * fade / max(nv, 0.45))
+            return self.v_uv + vec2(dot(ray, grad_u), dot(ray, grad_v))
+        }
+
+        layer_hex: fn(du1: vec2, du2: vec2) -> float {
+            if self.layer_on.y < 0.5 { return 0.0 }
+            return 1.0 - smoothstep(0.0625, 0.125, max(length(du1), length(du2)))
+        }
+
+        // The albedo texel (height in w) after relief and hex tiling.
+        layer_texel: fn() -> vec4 {
+            let uv = self.layer_uv()
+            let du1 = dFdx(self.v_uv)
+            let du2 = dFdy(self.v_uv)
+            let plain = self.tex.sample_grad_repeat(uv, du1, du2)
+            let hex = self.layer_hex(du1, du2)
+            if hex <= 0.0 { return plain }
+            let st = uv * 3.4641016
+            let c0 = self.splat_hex_corner(st, 0.0)
+            let c1 = self.splat_hex_corner(st, 1.0)
+            let c2 = self.splat_hex_corner(st, 2.0)
+            let t0 = self.tex.sample_grad_repeat(self.splat_hex_uv(c0, uv), du1, du2)
+            let t1 = self.tex.sample_grad_repeat(self.splat_hex_uv(c1, uv), du1, du2)
+            let t2 = self.tex.sample_grad_repeat(self.splat_hex_uv(c2, uv), du1, du2)
+            let w = self.splat_hex_weights(vec3(c0.z, c1.z, c2.z), vec3(t0.w, t1.w, t2.w))
+            return mix(plain, t0 * w.x + t1 * w.y + t2 * w.z, hex)
+        }
+
+        // Standing water over a texel of this height, as the splat lane
+        // pools it.
+        layer_water: fn(height: float) -> float {
+            let share = self.layer_surface.z
+            if share <= 0.0 { return 0.0 }
+            if share >= 1.0 { return 1.0 }
+            let wp = self.v_csm.xyz
+            let patch = self.tn_noise(vec2(wp.x + wp.y * 0.31, wp.z + wp.y * 0.73) * 0.22)
+            let level = height + (patch - 0.5) * (0.16 * (1.0 - share))
+            let pool = 1.0 - smoothstep(self.layer_surface.w - 0.03, self.layer_surface.w + 0.03, level)
+            return pool * smoothstep(0.25 * (1.0 - share), max(0.65 * (1.0 - share), 0.0001), patch)
+        }
+
+        layer_macro_field: fn() -> vec3 {
+            if self.layer_macro.w <= 0.0 { return vec3(0.0, 0.0, 0.0) }
+            let wp = self.v_csm.xyz
+            return self.splat_macro(self.layer_macro, wp, max(length(dFdx(wp)), length(dFdy(wp))))
+        }
+
+        base_texel: fn() -> vec4 {
+            if self.layer_on.x < 0.5 { return self.stock_base_texel() }
+            return self.layer_texel()
+        }
+
+        surface_gain: fn(height: float) -> vec3 {
+            if self.layer_on.x < 0.5 { return vec3(1.0, 1.0, 1.0) }
+            let field = self.layer_macro_field()
+            let hue = field.z * self.layer_macro.y * 2.0
+            let damp = (1.0 - 0.35 * self.layer_surface.y) * (1.0 - 0.35 * self.layer_water(height))
+            return max(vec3(1.0 + hue, 1.0, 1.0 - hue) * ((1.0 + field.x * self.layer_macro.x) * damp), vec3(0.0, 0.0, 0.0))
+        }
+
+        surface_mr: fn(mr: vec2) -> vec2 {
+            if self.layer_on.x < 0.5 { return mr }
+            var water = 0.0
+            if self.layer_surface.z > 0.0 { water = self.layer_water(self.layer_texel().w) }
+            let dry = clamp(mr.y + self.layer_macro_field().y * self.layer_macro.z, 0.04, 1.0)
+            return vec2(mr.x * (1.0 - water), mix(mix(dry, 0.08, self.layer_surface.y), 0.03, water))
+        }
+
+        normal_texel: fn() -> vec4 {
+            if self.layer_on.x < 0.5 { return self.normal_map.sample_repeat(self.v_uv) }
+            let uv = self.layer_uv()
+            let du1 = dFdx(self.v_uv)
+            let du2 = dFdy(self.v_uv)
+            var t = self.normal_map.sample_grad_repeat(uv, du1, du2)
+            let hex = self.layer_hex(du1, du2)
+            if hex > 0.0 {
+                let st = uv * 3.4641016
+                let c0 = self.splat_hex_corner(st, 0.0)
+                let c1 = self.splat_hex_corner(st, 1.0)
+                let c2 = self.splat_hex_corner(st, 2.0)
+                let w = self.splat_hex_weights(vec3(c0.z, c1.z, c2.z), vec3(0.5, 0.5, 0.5))
+                let tiled = self.normal_map.sample_grad_repeat(self.splat_hex_uv(c0, uv), du1, du2) * w.x
+                    + self.normal_map.sample_grad_repeat(self.splat_hex_uv(c1, uv), du1, du2) * w.y
+                    + self.normal_map.sample_grad_repeat(self.splat_hex_uv(c2, uv), du1, du2) * w.z
+                t = mix(t, tiled, hex)
+            }
+            if self.layer_surface.z > 0.0 {
+                // Water lies flat over the grain.
+                t = mix(t, vec4(0.5, 0.5, 1.0, 1.0), self.layer_water(self.layer_texel().w))
+            }
+            return t
+        }
+
+        orm_texel: fn() -> vec4 {
+            if self.layer_on.x < 0.5 { return self.orm_map.sample_repeat(self.v_uv) }
+            return self.orm_map.sample_grad_repeat(self.layer_uv(), dFdx(self.v_uv), dFdy(self.v_uv))
+        }
+    }
+
     // Default BGRA8 and source-over for this base and generated variants; alpha_blend starts false.
     // An Over recipe enables blending/no depth writes; layer binding can select both again per draw.
     // Scene colour targets are BGRA8/RGBA16F: clear is the host background, zero, or white for contact.
@@ -64,6 +204,11 @@ script_mod! {
     mod.draw.DrawSceneCustom = mod.std.set_type_default() do #(DrawSceneCustom::script_shader(vm)) {
         ..mod.draw.DrawScenePbr,
         ..mod.draw.SceneOrganic,
+        ..mod.draw.SceneInterior,
+        mat_ibl_meta: mod.draw.mat_ibl_meta
+        mat_ibl_dir: mod.draw.mat_ibl_dir
+        mat_ibl_level: mod.draw.mat_ibl_level
+        mat_ibl_lookup: mod.draw.mat_ibl_lookup
         // The material's four keyable floats (`self.params` in the hooks),
         // the whole per-draw budget; more data rides textures. A uniform: on
         // the instance stream they took the lane one output register past
@@ -75,16 +220,17 @@ script_mod! {
         // HDR output, the map's own exposure in the legacy lane, as the
         // rig's fill carries it), z = 1 while the fill comes from the map
         // (0: the stock IBL program keeps an authored fill).
-        // x is the skin lane's switch (shaders/skinned_gpu.rs has the same
-        // uniform); a program here is IBL by construction. The default is
-        // the lookups as they are without a lane: the map's own scale, its
-        // fill. Only a program with Builtin::Ibl reads it.
+        // x selects the map on the skin lane and in mat_reflection.
+        // Builtin::Ibl programs always have their own map. The default
+        // preserves its original exposure and fill.
         ibl_ctl: uniform(vec4(1.0, 1.0, 1.0, 0.0))
         // The up to four local reflection probes this draw reads (indices
         // into the lane texture's probe records, -1 none): the renderer
         // writes it per draw (renderer/ibl.rs), `sky_env_lit_at` reads it.
         ibl_active_probes: uniform(vec4(-1.0, -1.0, -1.0, -1.0))
         surface: fn(base: vec4) -> vec4 { return base }
+        ..mod.draw.SceneLayerPaint,
+        stock_base_texel: mod.draw.DrawScenePbr.base_texel
         // Mesh hook ABI: these values belong to the interpolated surface.
         // The shared PBR composition takes its own point and normal.
         mat_time: fn() -> float { return self.draw_pass.time }
@@ -114,6 +260,32 @@ script_mod! {
             let rim = 1.0 - abs(dot(self.mat_geo_normal(), v))
             let gain = 0.1 + (0.25 + 2.6 * peak * peak) * (mix(0.75, 0.5 + 0.5 * veins * veins, resolved) + rim * rim)
             return e * mix(1.0, gain, clamp(self.params.w, 0.0, 1.0))
+        }
+    }
+
+    // The same lane with the material's own pictures (`MaterialInputs`): the
+    // emissive slot holds them as one array, a layer each, so they cost no
+    // texture unit. The layer's emissive factor still lights; its map is not
+    // read. One sampler for every read: a second would take a unit of its own.
+    // It is not anisotropic: a surface hook reads several pictures a pixel,
+    // over walls seen edge-on, where that costs most and soft grime shows least.
+    mod.draw.DrawSceneCustomPictures = #(DrawSceneCustom::script_shader(vm)) {
+        ..mod.draw.DrawSceneCustom,
+        emissive_map: texture_2d_array(float)
+        mesh_emission_at: fn(uv: vec2) -> vec3 { return self.emissive }
+        mat_picture: fn(p: vec3, dx: vec2, dy: vec2) -> vec4 {
+            return self.emissive_map.sample_grad_repeat(p, dx, dy)
+        }
+        mat_picture_colour: fn(p: vec3, dx: vec2, dy: vec2) -> vec4 {
+            let t = self.emissive_map.sample_grad_repeat(p, dx, dy)
+            return vec4(self.to_scene(t.xyz), t.w)
+        }
+        // The same at the pixel's own footprint, which hardware reads faster
+        // than one spelt out.
+        mat_picture_here: fn(p: vec3) -> vec4 { return self.emissive_map.sample_repeat(p) }
+        mat_picture_colour_here: fn(p: vec3) -> vec4 {
+            let t = self.emissive_map.sample_repeat(p)
+            return vec4(self.to_scene(t.xyz), t.w)
         }
     }
 
@@ -893,6 +1065,97 @@ impl TracedProgram {
     }
 }
 
+/// One value of [`MaterialInputs::uniforms`], one to four floats.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MaterialUniform {
+    pub name: String,
+    pub value: Vec<f32>,
+}
+
+/// What a material reads by name beside its `params`: pictures, sampled as
+/// `self.tex_<name>(uv)` (or `self.tex_<name>_at(uv, dx, dy)` where the uv
+/// jumps between pixels), and uniforms, read as `self.<name>`. A picture's
+/// name is its layer in the material's one texture array, fixed when the
+/// program is built: nothing is looked up while drawing.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MaterialInputs {
+    /// Name, and whether it holds data rather than colour, in layer order.
+    pub pictures: Vec<(String, bool)>,
+    pub uniforms: Vec<MaterialUniform>,
+    /// Texels per side of the picture array; `rooms` pictures below read it.
+    pub rooms: Option<RoomAtlas>,
+    /// `mat_reflection` reads the scene as captured from the world's
+    /// declared places (scene_captures.rs), the sky until they are drawn.
+    pub captures: bool,
+}
+
+/// Pictures of furnished rooms for `mat_rooms` (render-material's
+/// SceneInterior): the first colour layer, the first depth layer, and how
+/// many rooms they hold, two to a colour layer and six to a depth layer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RoomAtlas {
+    pub colour: usize,
+    pub depth: usize,
+    pub rooms: usize,
+}
+
+impl MaterialInputs {
+    pub fn is_empty(&self) -> bool { self.pictures.is_empty() && self.uniforms.is_empty() && !self.captures }
+
+    fn check_name(name: &str) -> Result<(), MaterialError> {
+        let ident = name.starts_with(|c: char| c.is_ascii_lowercase()) && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+        match ident && name.len() <= 48 {
+            true => Ok(()),
+            false => Err(MaterialError::new(format!("`{name}` cannot name a picture or a uniform: use lower-case letters, digits and _"))),
+        }
+    }
+
+    /// The members the names stand for, evaluated in the program's VM.
+    fn members(&self, vm: &mut ScriptVm, base: ScriptObject) -> Result<Vec<(LiveId, ScriptObject)>, MaterialError> {
+        use std::fmt::Write;
+        if self.is_empty() { return Ok(Vec::new()); }
+        let mut names: Vec<String> = Vec::new();
+        let mut code = String::from("use mod.prelude.widgets_internal.*\n{\n");
+        for (layer, (name, data)) in self.pictures.iter().enumerate() {
+            Self::check_name(name)?;
+            let read = if *data { "mat_picture" } else { "mat_picture_colour" };
+            let _ = write!(code, "tex_{name}: fn(uv: vec2) -> vec4 {{ return self.{read}_here(vec3(uv.x, uv.y, {layer}.0)) }}\n\
+                tex_{name}_at: fn(uv: vec2, dx: vec2, dy: vec2) -> vec4 {{ return self.{read}(vec3(uv.x, uv.y, {layer}.0), dx, dy) }}\n");
+            names.extend([format!("tex_{name}"), format!("tex_{name}_at")]);
+        }
+        if let Some(r) = self.rooms {
+            let _ = write!(code, "mat_room_layers: fn() -> vec3 {{ return vec3({}.0, {}.0, {}.0) }}\n", r.colour, r.depth, r.rooms);
+        }
+        for uniform in &self.uniforms {
+            Self::check_name(&uniform.name)?;
+            if !(1..=4).contains(&uniform.value.len()) || uniform.value.iter().any(|v| !v.is_finite()) {
+                return Err(MaterialError::new(format!("uniform `{}` takes one to four finite numbers", uniform.name)));
+            }
+            let list = uniform.value.iter().map(|v| format!("{v:?}")).collect::<Vec<_>>().join(", ");
+            let value = if uniform.value.len() == 1 { list } else { format!("vec{}({list})", uniform.value.len()) };
+            let _ = writeln!(code, "{}: uniform({value})", uniform.name);
+            names.push(uniform.name.clone());
+        }
+        code.push('}');
+        for (i, name) in names.iter().enumerate() {
+            let id = LiveId::from_str(name);
+            let held = vm.heap().value(base, id.into(), NoTrap);
+            if !(held.is_nil() || held.is_err()) || names[..i].contains(name) {
+                return Err(MaterialError::new(format!("`{name}` is already taken on the material lane; give the picture or uniform another name")));
+            }
+        }
+        if self.rooms.is_some() { names.push("mat_room_layers".into()); }
+        let file = format!("material-inputs://{:016x}", LiveId::from_str(&code).0);
+        let value = vm.eval_transient(ScriptMod::new("", "", &file, 0, 0, &code, &[]));
+        let members = value.as_object().ok_or_else(|| MaterialError::new("the material's pictures and uniforms did not evaluate"))?;
+        names.iter().map(|name| {
+            let id = LiveId::from_str(name);
+            vm.value(members, id).as_object().map(|o| (id, o))
+                .ok_or_else(|| MaterialError::new(format!("`{name}` did not evaluate")))
+        }).collect()
+    }
+}
+
 /// How a material was built: what builds it again on the lanes' defaults as
 /// they are after a live edit (`CustomMaterial::rebuild`). The objects it
 /// names live in the program's heap, held there by `_keep`.
@@ -900,7 +1163,7 @@ impl TracedProgram {
 enum Recipe {
     /// [`DrawSceneCustom::build_with`] (`build`, `unlit` and `from_surface`
     /// come through it).
-    Hooks { desc: MaterialDesc, hooks: HookSet, mask: HookMask, params: Vec4f, helpers: Vec<(LiveId, ScriptObject)>, _keep: Rc<[ScriptObjectRef]> },
+    Hooks { desc: MaterialDesc, hooks: HookSet, mask: HookMask, params: Vec4f, inputs: MaterialInputs, helpers: Vec<(LiveId, ScriptObject)>, _keep: Rc<[ScriptObjectRef]> },
     /// [`DrawSceneCustom::error_material`].
     Error,
 }
@@ -908,7 +1171,7 @@ enum Recipe {
 impl Recipe {
     fn build(&self, vm: &mut ScriptVm) -> Result<CustomMaterial, MaterialError> {
         match self {
-            Recipe::Hooks { desc, hooks, mask, params, helpers, .. } => DrawSceneCustom::build_with(vm, desc, hooks, *mask, *params, helpers),
+            Recipe::Hooks { desc, hooks, mask, params, inputs, helpers, .. } => DrawSceneCustom::build_inputs(vm, desc, hooks, *mask, *params, inputs, helpers),
             Recipe::Error => DrawSceneCustom::error_material(vm),
         }
     }
@@ -955,6 +1218,12 @@ pub struct CustomMaterial {
     /// A texture the host binds on `detail_map` for this program (a
     /// planar reflection, a screen): wins over the IBL.
     pub texture: Option<Texture>,
+    /// The array its [`MaterialInputs::pictures`] read. A program with
+    /// pictures draws once its host has set it.
+    pub pictures: Option<Texture>,
+    pub(crate) wants_pictures: bool,
+    /// Its reflections read the scene captures, on `detail_map`.
+    pub(crate) captures: bool,
     /// Problems that did not stop the colour program (a caster that did not
     /// compile casts the stock shadow instead).
     pub warnings: Vec<material::Diagnostic>,
@@ -992,6 +1261,9 @@ impl CustomMaterial {
             bounds_pad: 0.0,
             ibl: false,
             texture: None,
+            pictures: None,
+            wants_pictures: false,
+            captures: false,
             warnings: Vec::new(),
             failure: None,
             failure_taken: false,
@@ -1018,6 +1290,9 @@ impl CustomMaterial {
         self.failure_taken = self.failure.is_some();
         self.failure.as_deref()
     }
+
+    /// Whether every picture the program samples is on hand.
+    pub fn pictures_ready(&self) -> bool { !self.wants_pictures || self.pictures.is_some() }
 
     /// The colour program's own shader (the one built for every feature).
     pub fn stock_shader(&self) -> Option<DrawShaderId> {
@@ -1099,11 +1374,9 @@ impl CustomMaterial {
         }
     }
 
-    /// The feature set a variant is built and kept for. Arbitrary
-    /// light/lighting hooks can make ambient specular non-additive: those
-    /// programs keep their own reflection until they expose a separable term.
+    /// The feature set a variant is built and kept for.
     fn variant_key(&self, features: Features) -> Features {
-        Features { clip: true, reflections: features.reflections && !self.plan.builtins.contains(&Builtin::HookedCompose), ..features }
+        Features { clip: true, ..features }
     }
 
     /// The material built again from its recipe in the VM that owns its
@@ -1129,6 +1402,7 @@ impl CustomMaterial {
         Some(built.map(|mut m| {
             m.draw.set_params(cx, params);
             m.texture = self.texture.clone();
+            m.pictures = self.pictures.clone();
             m.host_vm = self.host_vm.clone();
             m
         }))
@@ -1170,18 +1444,53 @@ impl DrawSceneCustom {
         Self::build_with(vm, desc, hooks, mask, params, &[])
     }
 
+    /// Recessed rooms behind a glazed facade. The parameter lanes are bay
+    /// width, storey height, interior depth (metres), and variation seed.
+    /// A custom lighting hook can call `mat_interior` directly to control
+    /// the size and frequency of the windows.
+    pub fn interior(vm: &mut ScriptVm, desc: &MaterialDesc, hooks: &HookSet, params: Vec4f, inputs: &MaterialInputs) -> Result<CustomMaterial, MaterialError> {
+        use makepad_draw::makepad_platform::makepad_script::script_eval;
+        if hooks.has(material::Hook::Lighting) {
+            return Err(MaterialError::new("an interior owns the lighting hook"));
+        }
+        register(vm);
+        let lighting = script_eval!(vm, { mod.draw.mat_facade_lighting }).as_object()
+            .ok_or_else(|| MaterialError::new("missing interior lighting"))?;
+        let set = hooks.clone().with(material::Hook::Lighting, lighting);
+        Self::build_inputs(vm, desc, &set, HookMask::ALL, params, inputs, &[])
+    }
+
     /// [`Self::build`] plus the author's own helper functions (called by the
     /// hooks). A helper may add a name, never replace one the lane has:
     /// that would reach past the hook set.
     pub fn build_with(vm: &mut ScriptVm, desc: &MaterialDesc, hooks: &HookSet, mask: HookMask, params: Vec4f, helpers: &[(LiveId, ScriptObject)]) -> Result<CustomMaterial, MaterialError> {
+        Self::build_inputs(vm, desc, hooks, mask, params, &MaterialInputs::default(), helpers)
+    }
+
+    /// [`Self::build_with`] on a program that also reads `inputs` by name.
+    pub fn build_inputs(vm: &mut ScriptVm, desc: &MaterialDesc, hooks: &HookSet, mask: HookMask, params: Vec4f, inputs: &MaterialInputs, helpers: &[(LiveId, ScriptObject)]) -> Result<CustomMaterial, MaterialError> {
         if !matches!(desc.blend, Blend::Opaque | Blend::Mask { .. } | Blend::Over) {
             return Err(MaterialError::new("the model lane draws Opaque, Mask and Over materials; Add, Multiply and Screen blend on the line and point lanes"));
         }
         register(vm);
         let plan = material::plan(desc, hooks)?;
-        let base = vm.heap().type_default_for_id(Self::script_type_id_static())
-            .ok_or_else(|| MaterialError::new("custom material shader registration failed"))?;
-        let mut overrides = Vec::new();
+        let base = match inputs.pictures.is_empty() {
+            true => vm.heap().type_default_for_id(Self::script_type_id_static()),
+            false => {
+                let draw = vm.value(vm.modules(), id!(draw)).as_object();
+                draw.and_then(|draw| vm.value(draw, id!(DrawSceneCustomPictures)).as_object())
+            }
+        }.ok_or_else(|| MaterialError::new("custom material shader registration failed"))?;
+        let mut overrides = inputs.members(vm, base)?;
+        if inputs.captures {
+            let draw = vm.value(vm.modules(), id!(draw)).as_object();
+            let captures = draw.and_then(|draw| vm.value(draw, id!(SceneCaptures)).as_object())
+                .ok_or_else(|| MaterialError::new("missing scene captures"))?;
+            for entry in vm.heap().map_entries(captures) {
+                if let (Some(name), Some(value)) = (entry.key.as_id(), entry.value.as_object()) { overrides.push((name, value)); }
+            }
+        }
+        let members = overrides.len();
         for (name, f) in helpers {
             let existing = vm.object_method(base, *name);
             let taken = !(existing.is_nil() || existing.is_err())
@@ -1235,7 +1544,7 @@ impl DrawSceneCustom {
         }
         let mut warnings = Vec::new();
         let shadow = match plan.shadow {
-            ShadowVariant::Derived { vertex, mask } => match Self::build_shadow(vm, hooks, vertex, mask, &overrides[..helpers.len()]) {
+            ShadowVariant::Derived { vertex, mask } => match Self::build_shadow(vm, hooks, vertex, mask, &overrides[members..members + helpers.len()]) {
                 Ok(id) => Some(id),
                 Err(e) => {
                     warnings.extend(e.diagnostics.into_iter().map(|mut d| {
@@ -1247,16 +1556,21 @@ impl DrawSceneCustom {
             },
             _ => None,
         };
-        let ibl = plan.builtins.contains(&Builtin::Ibl);
+        // An ordinary hook can read the map for just one lobe without
+        // replacing the fill, the base reflection or any other material.
+        let ibl = plan.builtins.contains(&Builtin::Ibl)
+            || draw.draw_vars.uniform_range(vm.cx(), live_id!(ibl_ctl)).is_some();
         let program = vm.new_object_ref(obj);
         let keep = hooks.iter().map(|(_, f)| f).chain(helpers.iter().map(|(_, f)| *f)).map(|f| vm.new_object_ref(f)).collect();
-        let recipe = Recipe::Hooks { desc: *desc, hooks: hooks.clone(), mask, params, helpers: helpers.to_vec(), _keep: keep };
+        let recipe = Recipe::Hooks { desc: *desc, hooks: hooks.clone(), mask, params, inputs: inputs.clone(), helpers: helpers.to_vec(), _keep: keep };
         Ok(CustomMaterial {
             blend: desc.blend,
             surface_alpha,
             ibl,
             shadow,
             cutoff,
+            wants_pictures: !inputs.pictures.is_empty(),
+            captures: inputs.captures,
             bounds_pad: hooks.bounds_pad,
             warnings,
             ..CustomMaterial::new(vm, draw, plan, Some(program), recipe)
@@ -1842,6 +2156,79 @@ mod tests {
         finish: fn(c: vec4) -> vec4 { return vec4(c.xyz + 0.02 * self.mat_geo_normal() * fract(self.mat_pos().x + self.mat_uv().x), c.w) }
         bounds_pad: 0.05
     "#;
+
+    #[test]
+    fn interior_ray_and_blinds_compile_without_an_extra_sampler() {
+        with_vm(|vm| {
+            let m = DrawSceneCustom::interior(vm, &MaterialDesc::default(), &HookSet::new(), vec4(3.2, 4.0, 4.6, 12.0), &MaterialInputs::default())
+                .unwrap_or_else(|e| panic!("{e}"));
+            assert!(m.ibl && m.cuts_no_pixel(vm.cx()));
+            let program = m.program.as_ref().unwrap().as_object();
+            crate::shaders::check_scene_backends(vm, program, "interior");
+            let gl = crate::shaders::compile_scene_webgl2(vm, program, "interior");
+            let code = gl.view().glsl_fragment;
+            let ray = crate::shaders::lowered_fn_body(code, "mat_interior").unwrap();
+            assert!(ray.contains("dFdx(") && ray.contains("dFdy("));
+            // A lit surface covers the reflection targets and takes no part:
+            // the gloss of what it hides must not stay in them.
+            let on = Features { clip: false, reflections: true, ..Default::default() };
+            let variant = variants::variant_object(vm, program, on, true).unwrap();
+            let gl = crate::shaders::compile_scene_webgl2(vm, variant, "interior reflections");
+            let code = gl.view().glsl_fragment;
+            assert!(code.contains("layout(location = 1) out ") && code.contains("layout(location = 2) out "));
+            assert!(crate::shaders::lowered_fn_body(code, "mat_compose").unwrap().contains("ssr_gloss_none("));
+            let env = crate::shaders::lowered_fn_body(code, "mat_reflection").unwrap();
+            assert!(env.contains("mat_ibl_lookup(") && env.contains("sky_env_lit_at("));
+            let room = crate::shaders::lowered_fn_body(code, "mat_room_box").unwrap();
+            assert!(!room.contains("texture(") && !room.contains("textureLod("));
+            assert!(vm.take_errors().is_empty());
+        });
+    }
+
+    /// Named pictures ride one array on the emissive slot under one sampler:
+    /// the program keeps the lane's bindings, links on WebGL2's sixteen units
+    /// with every feature on, and reads each name's layer as a constant.
+    #[test]
+    fn named_pictures_and_rooms_compile_in_the_lanes_own_texture_slots() {
+        with_vm(|vm| {
+            let obj = spec(vm, "test://pictures.splash", "surface: fn(base: vec4) -> vec4 { return vec4(base.xyz * self.tex_grime(self.mat_uv()).xyz * self.dirt.x, 1.0) }\n\
+                metal_rough: fn(mr: vec2) -> vec2 { return vec2(mr.x, mr.y * self.tex_wear_at(self.mat_uv(), vec2(0.1, 0.0), vec2(0.0, 0.1)).x * self.gloss) }\n\
+                lighting: fn(direct: vec3, ambient: vec3) -> vec3 { return self.mat_facade(direct + ambient, vec4(1.5, 4.0, 6.0, 9.0), vec4(0.05, 0.9, 3.9, 0.004), vec4(0.8, 0.08, 0.5, 1.0)) }");
+            let hooks = HookSet::from_spec(vm, obj, HookMask::ALL).unwrap();
+            let inputs = MaterialInputs {
+                pictures: vec![("grime".into(), false), ("wear".into(), true), ("room_a".into(), false), ("room_depth".into(), true)],
+                uniforms: vec![MaterialUniform { name: "dirt".into(), value: vec![0.5, 0.25] }, MaterialUniform { name: "gloss".into(), value: vec![0.75] }],
+                rooms: Some(RoomAtlas { colour: 2, depth: 3, rooms: 2 }),
+                captures: false,
+            };
+            let build = |vm: &mut ScriptVm, inputs: &MaterialInputs| DrawSceneCustom::build_inputs(vm, &MaterialDesc::default(), &hooks, HookMask::ALL, Vec4f::default(), inputs, &[]);
+            let m = build(vm, &inputs).unwrap_or_else(|e| panic!("{e}: {:?}", vm.take_errors()));
+            assert!(!m.pictures_ready(), "it waits for its array");
+            assert_eq!(m.draw.pbr.skinned.uniform_value(vm.cx(), live_id!(gloss))[0], 0.75);
+            // Captured scenes take the free detail slot under one sampler too.
+            let captured = build(vm, &MaterialInputs { captures: true, ..inputs.clone() }).unwrap_or_else(|e| panic!("{e}: {:?}", vm.take_errors()));
+            for (m, name) in [(&m, "pictures"), (&captured, "pictures and captures")] {
+                let program = m.program.as_ref().unwrap().as_object();
+                for features in [Features::default(), Features { csm: true, cluster: true, local_shadows: true, gi: true, reflections: true, ssao: true, ..Default::default() }] {
+                    let obj = variants::variant_object(vm, program, m.variant_key(features), true).unwrap_or(program);
+                    crate::shaders::check_scene_backends(vm, obj, name);
+                    let gl = crate::shaders::compile_scene_webgl2(vm, obj, name);
+                    let wear = crate::shaders::lowered_fn_body(gl.view().glsl_fragment, "tex_wear_at").unwrap();
+                    assert!(wear.contains("1.0"), "layer 1, as a constant: {wear}");
+                }
+            }
+            assert!(captured.captures && !m.captures);
+            let plain = DrawSceneCustom::script_new_with_default(vm).pbr.skinned.draw_vars.shader_id_in(vm).unwrap();
+            let own = m.stock.unwrap();
+            let mut slots = |id: DrawShaderId| vm.cx().draw_shaders[id.index].mapping.textures.iter().map(|t| t.id).collect::<Vec<_>>();
+            assert_eq!(slots(own), slots(plain));
+            for name in ["surface", "Grime", "sun_color"] {
+                let taken = MaterialInputs { uniforms: vec![MaterialUniform { name: name.into(), value: vec![1.0] }], ..Default::default() };
+                assert!(build(vm, &taken).is_err(), "{name}");
+            }
+            assert!(vm.take_errors().is_empty());
+        });
+    }
 
     #[test]
     fn every_hook_compiles_on_every_backend_with_its_variants() {

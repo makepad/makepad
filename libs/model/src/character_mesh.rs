@@ -54,6 +54,12 @@ impl Part {
     pub fn new(name: &str) -> Self { Self { name: name.into(), positions: Vec::new(), weights: Vec::new(), colors: Vec::new(), polys: Vec::new(), crease: std::f64::consts::PI } }
     pub fn hard(mut self, degrees: f64) -> Self { self.crease = degrees.to_radians(); self }
     pub fn vertex(&mut self, p: [f64; 3], w: W) -> u32 { self.positions.push(p); self.weights.push(w); self.colors.push([1.; 4]); (self.positions.len() - 1) as u32 }
+    pub fn posed(&self, i: usize, bind: &[Vector3], world: &[Matrix4]) -> Vector3 {
+        self.weights[i].iter().fold([0.; 3], |p, w| {
+            let j = w.joint as usize;
+            add(p, mul(transform_point(world[j], sub(self.positions[i], bind[j])), w.weight))
+        })
+    }
     pub fn poly(&mut self, v: Vec<u32>, uvs: Vec<[f64; 2]>, material: u32) {
         if v.len() < 3 { return; }
         // Drop faces collapsed to a line (pole fans can produce them).
@@ -81,9 +87,6 @@ impl Part {
     pub fn is_empty(&self) -> bool { self.polys.is_empty() }
     /// Several parts as one editable object; each part keeps its own
     /// crease rule for normals.
-    pub fn export_merged(name: &str, parts: &[Part], limits: &crate::Limits) -> Result<(Operation, Vec<Operation>)> {
-        Self::export_merged_indexed(name, parts, limits, None)
-    }
     /// Optional source-to-document mapping for authored shape keys. Unused
     /// vertices (for example beneath a garment) have no document ID.
     pub fn export_merged_indexed(name: &str, parts: &[Part], limits: &crate::Limits,
@@ -104,30 +107,47 @@ impl Part {
         }
         all.export_indexed(Some(normals), limits, ids)
     }
-    /// Area-weighted corner normals, split at the crease angle, in polygon order.
-    pub fn corner_normals(&self) -> Vec<[f64; 3]> {
-        let face_n: Vec<[f64; 3]> = self.polys.iter().enumerate().map(|(i, p)| {
+    /// Weight the tangent planes by their corner angles. A wide cheek
+    /// should not pull the normals off a narrow eyelid or a crease.
+    pub fn corner_normals(&self) -> Vec<Vector3> {
+        let smooth = self.crease >= std::f64::consts::PI - 1e-6;
+        let mut sums = vec![[0.; 3]; self.positions.len()];
+        let mut neighbors = if smooth { Vec::new() } else { vec![Vec::new(); sums.len()] };
+        let mut normals = Vec::with_capacity(self.polys.len());
+        let mut corners = 0;
+        for (i, face) in self.polys.iter().enumerate() {
             if i % 256 == 0 { mesh::pace(); }
-            let q: Vec<[f64; 3]> = p.vertices.iter().map(|&i| self.positions[i as usize]).collect();
-            let mut n = [0.; 3];
-            for i in 1..q.len() - 1 { n = add(n, cross(sub(q[i], q[0]), sub(q[i + 1], q[0]))); }
-            n
-        }).collect();
-        let mut adjacent: Vec<Vec<usize>> = vec![Vec::new(); self.positions.len()];
-        for (f, p) in self.polys.iter().enumerate() {
-            if f % 512 == 0 { mesh::pace(); }
-            for &v in &p.vertices { adjacent[v as usize].push(f); }
+            let ids = &face.vertices;
+            let n = ids.len();
+            let at = |i: usize| self.positions[ids[i % n] as usize];
+            let mut area = [0.; 3];
+            for j in 1..n - 1 {
+                area = add(area, cross(sub(at(j), at(0)), sub(at(j + 1), at(0))));
+            }
+            let normal = norm(area);
+            normals.push(normal);
+            corners += n;
+            for (j, &id) in ids.iter().enumerate() {
+                let (a, b) = (sub(at(j + n - 1), at(j)), sub(at(j + 1), at(j)));
+                let angle = length(cross(a, b)).patan2(dot(a, b));
+                let contribution = mul(normal, angle);
+                if smooth { sums[id as usize] = add(sums[id as usize], contribution); }
+                else { neighbors[id as usize].push((i, contribution)); }
+            }
         }
         let cos = self.crease.pcos();
-        let smooth = self.crease >= std::f64::consts::PI - 1e-6;
-        let mut out = Vec::new();
-        for (f, p) in self.polys.iter().enumerate() {
-            if f % 128 == 0 { mesh::pace(); }
-            let own = norm(face_n[f]);
-            for &v in &p.vertices {
-                let mut n = [0.; 3];
-                for &g in &adjacent[v as usize] { if g == f || smooth || dot(norm(face_n[g]), own) >= cos { n = add(n, face_n[g]); } }
-                out.push(if length(n) < 1e-14 { own } else { norm(n) });
+        let mut out = Vec::with_capacity(corners);
+        for (i, face) in self.polys.iter().enumerate() {
+            if i % 256 == 0 { mesh::pace(); }
+            let own = normals[i];
+            for &id in &face.vertices {
+                let mut n = sums[id as usize];
+                if !smooth {
+                    for &(j, contribution) in &neighbors[id as usize] {
+                        if i == j || dot(normals[j], own) >= cos { n = add(n, contribution); }
+                    }
+                }
+                out.push(if length(n) < 1e-12 { own } else { norm(n) });
             }
         }
         out

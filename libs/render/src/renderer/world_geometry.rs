@@ -2,6 +2,98 @@
 
 use super::*;
 
+#[derive(Default)]
+struct SlabBuilder {
+    indices: std::collections::HashMap<(i32, i32), usize>,
+    bounds: Vec<SlabChunk>,
+    opaque: Vec<[Vec<f32>; 5]>,
+    alpha: Vec<[Vec<f32>; 5]>,
+    count: u64,
+}
+
+impl SlabBuilder {
+    /// Each populated cell contributes one segment per shape. The draw
+    /// keeps this publication while visibility changes independently.
+    fn publish(mut cells: Vec<[Vec<f32>; 5]>, slots: usize) -> [SlabStream; 5] {
+        use makepad_platform::retained_instances::{InstanceSegment, RetainedInstances};
+        std::array::from_fn(|shape| {
+            let mut stream = SlabStream::default();
+            let mut segments = Vec::new();
+            let mut first = 0;
+            for (i, cell) in cells.iter_mut().enumerate() {
+                let data = std::mem::take(&mut cell[shape]);
+                if data.is_empty() { continue; }
+                let end = first + (data.len() / slots) as u32;
+                stream.chunks.push((i, first..end));
+                segments.push(InstanceSegment::new(data.into()));
+                first = end;
+            }
+            if !segments.is_empty() {
+                stream.rows = Some(ResidentRows::new(RetainedInstances::from_segments(slots, segments).expect("complete primitive instances")));
+            }
+            stream
+        })
+    }
+
+    /// PERF: pack one instance in the exact slice layout `DrawCube::draw`
+    /// emits (DrawVars::as_slice covers the trailing glow/fog instance
+    /// fields), so slab content and immediate draws are indistinguishable.
+    /// Instances land in the world-grid chunk under their centre; the
+    /// chunk's content bounds grow by the rotation-invariant half-diagonal,
+    /// so any orientation of the box stays inside them.
+    fn pack(
+        &mut self,
+        draws: &mut SceneDraws,
+        bucket: PrimitiveBucket,
+        out_index: usize,
+        transform: Mat4f,
+        size: Vec3f,
+        color: Vec4f,
+        glow: f32,
+        color_adjust: Vec4f,
+    ) {
+        let center = vec3f(transform.v[12], transform.v[13], transform.v[14]);
+        let r = size.length() * 0.5;
+        let cell = chunk_cell(center.x, center.z);
+        let at = *self.indices.entry(cell).or_insert_with(|| {
+            let at = self.bounds.len();
+            self.bounds.push(SlabChunk { min: Vec3f::all(f32::MAX), max: Vec3f::all(f32::MIN) });
+            self.opaque.push(Default::default());
+            self.alpha.push(Default::default());
+            at
+        });
+        let chunk = &mut self.bounds[at];
+        chunk.min = vec3f(
+            chunk.min.x.min(center.x - r),
+            chunk.min.y.min(center.y - r),
+            chunk.min.z.min(center.z - r),
+        );
+        chunk.max = vec3f(
+            chunk.max.x.max(center.x + r),
+            chunk.max.y.max(center.y + r),
+            chunk.max.z.max(center.z + r),
+        );
+        let (draw, cells) = match bucket {
+            PrimitiveBucket::Opaque => (draws.cube.as_deref_mut(), &mut self.opaque),
+            PrimitiveBucket::Alpha => (draws.alpha.as_deref_mut().map(|d| &mut d.cube), &mut self.alpha),
+        };
+        let Some(draw) = draw else { return };
+        draw.cube.transform = transform;
+        draw.cube.cube_pos = vec3(0.0, 0.0, 0.0);
+        draw.cube.cube_size = size;
+        draw.cube.color = color;
+        draw.cube.depth_clip = 1.0;
+        draw.glow = glow;
+        draw.color_adjust_ctl = color_adjust;
+        // One publication can serve dry, submerged and volume-fog views.
+        // Only its row asks cube_density for fog_eye.w.
+        let density = std::mem::replace(&mut draw.fog_density, -1.0);
+        cells[at][out_index].extend_from_slice(draw.cube.draw_vars.as_slice());
+        draw.fog_density = density;
+        self.count += 1;
+    }
+}
+
 impl Renderer {
     /// Ground height under a caster: the terrain, or the tallest static box
     /// top it stands over. `None` when it is over a hole.
@@ -283,90 +375,11 @@ impl Renderer {
         }
     }
 
-    /// PERF: pack one instance in the exact slice layout `DrawCube::draw`
-    /// emits (DrawVars::as_slice covers the trailing glow/fog instance
-    /// fields), so slab content and immediate draws are indistinguishable.
-    /// Instances land in the world-grid chunk under their centre; the
-    /// chunk's content bounds grow by the rotation-invariant half-diagonal,
-    /// so any orientation of the box stays inside them.
-    pub(super) fn pack_cube_instance(
-        &mut self,
-        draws: &mut SceneDraws,
-        bucket: PrimitiveBucket,
-        out_index: usize,
-        transform: Mat4f,
-        size: Vec3f,
-        color: Vec4f,
-        glow: f32,
-        color_adjust: Vec4f,
-    ) {
-        let center = vec3f(transform.v[12], transform.v[13], transform.v[14]);
-        let r = size.length() * 0.5;
-        let cell = chunk_cell(center.x, center.z);
-        let at = match self.static_chunks.iter().position(|c| c.cell == cell) {
-            Some(at) => at,
-            None => {
-                self.static_chunks.push(SlabChunk {
-                    cell,
-                    min: vec3f(f32::MAX, f32::MAX, f32::MAX),
-                    max: vec3f(f32::MIN, f32::MIN, f32::MIN),
-                    slab: Default::default(),
-                    slab_alpha: Default::default(),
-                });
-                self.static_chunks.len() - 1
-            }
-        };
-        let chunk = &mut self.static_chunks[at];
-        chunk.min = vec3f(
-            chunk.min.x.min(center.x - r),
-            chunk.min.y.min(center.y - r),
-            chunk.min.z.min(center.z - r),
-        );
-        chunk.max = vec3f(
-            chunk.max.x.max(center.x + r),
-            chunk.max.y.max(center.y + r),
-            chunk.max.z.max(center.z + r),
-        );
-        // (the caller rebuilds slabs only for a host with both draws)
-        if bucket == PrimitiveBucket::Alpha {
-            let Some(draw) = draws.alpha.as_deref_mut() else { return };
-            draw.cube.cube.transform = transform;
-            draw.cube.cube.cube_pos = vec3(0.0, 0.0, 0.0);
-            draw.cube.cube.cube_size = size;
-            draw.cube.cube.color = color;
-            draw.cube.cube.depth_clip = 1.0;
-            draw.cube.glow = glow;
-            draw.cube.color_adjust_ctl = color_adjust;
-            let slice = draw.cube.cube.draw_vars.as_slice();
-            chunk.slab_alpha[out_index].extend_from_slice(slice);
-            self.slab_instance_count += 1;
-        } else {
-            let Some(draw) = draws.cube.as_deref_mut() else { return };
-            draw.cube.transform = transform;
-            draw.cube.cube_pos = vec3(0.0, 0.0, 0.0);
-            draw.cube.cube_size = size;
-            draw.cube.color = color;
-            draw.cube.depth_clip = 1.0;
-            draw.glow = glow;
-            draw.color_adjust_ctl = color_adjust;
-            let slice = draw.cube.draw_vars.as_slice();
-            match bucket {
-                PrimitiveBucket::Opaque => chunk.slab[out_index].extend_from_slice(slice),
-                PrimitiveBucket::Alpha => unreachable!(),
-            }
-            self.slab_instance_count += 1;
-        }
-    }
-
     /// PERF: rebuild the packed static instance slabs. Only runs when
     /// `world.render_rev` moved — the world bumps it on every mutation that
     /// changes what static content looks like (see mark_render_dirty).
     pub(super) fn rebuild_static_slabs(&mut self, draws: &mut SceneDraws, world: &World) {
-        // Chunks are dropped, not cleared: a vacated cell must not linger as
-        // an empty entry the per-frame loops keep testing. Rebuilds run at
-        // edit cadence, so the reallocation is not a per-frame cost.
-        self.static_chunks.clear();
-        self.slab_instance_count = 0;
+        let mut builder = SlabBuilder::default();
         // Static entities (opaque and sensor/alpha).
         for e in world
             .entities
@@ -390,7 +403,7 @@ impl Renderer {
             // no extra instance field, no shader work, no draw call.
             color = shade_color(color, self.bake.static_shade(e.id), e.glow);
             let Some(bucket) = primitive_bucket(e) else { continue };
-            self.pack_cube_instance(
+            builder.pack(
                 draws,
                 bucket,
                 e.shape.index(),
@@ -423,7 +436,7 @@ impl Renderer {
             );
             // A part inherits its owner's bake — it is bolted to it.
             let color = shade_color(p.color, self.bake.static_shade(owner.id), p.glow);
-            self.pack_cube_instance(
+            builder.pack(
                 draws,
                 PrimitiveBucket::Opaque,
                 p.shape.index(),
@@ -434,6 +447,12 @@ impl Renderer {
                 owner.color_adjust.instance(),
             );
         }
+        let opaque_slots = draws.cube.as_ref().map_or(0, |d| d.cube.draw_vars.as_slice().len());
+        let alpha_slots = draws.alpha.as_ref().map_or(0, |d| d.cube.cube.draw_vars.as_slice().len());
+        self.static_chunks = builder.bounds;
+        self.slab_instance_count = builder.count;
+        self.static_opaque = SlabBuilder::publish(builder.opaque, opaque_slots);
+        self.static_alpha = SlabBuilder::publish(builder.alpha, alpha_slots);
     }
 
     /// Refresh the receiver/occluder box sets after the world settles. The
