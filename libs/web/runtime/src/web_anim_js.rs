@@ -224,9 +224,9 @@ pub(crate) fn wrap_animation(vm: &mut Vm, h: &mut WebHost, anim_id: u64, kind: A
 
 fn anim_id_of(vm: &mut Vm, h: &WebHost, t: JsValue) -> JsResult<u64> {
     let tid = h.try_id(vm, t, HostClass::EventTargetObj)
-        .ok_or_else(|| vm.type_error("Incompatible Animation receiver"))?;
+        .ok_or_else(|| vm.type_error("Illegal invocation"))?;
     h.web_anim.target_to_anim.get(&tid).copied()
-        .ok_or_else(|| vm.type_error("Incompatible Animation receiver"))
+        .ok_or_else(|| vm.type_error("Illegal invocation"))
 }
 
 fn wrap_effect_for_anim(vm: &mut Vm, h: &mut WebHost, anim_id: u64) -> JsValue {

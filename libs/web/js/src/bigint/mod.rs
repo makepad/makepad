@@ -95,6 +95,22 @@ impl JsBigInt {
         JsBigInt { neg: neg && !mag.is_empty(), mag }
     }
 
+    /// Unsigned little-endian magnitude for structured serialization.
+    pub fn magnitude_le(&self) -> Vec<u8> {
+        let mut bytes: Vec<_> = self.mag.iter().flat_map(|limb| limb.to_le_bytes()).collect();
+        bytes.truncate((self.bit_len() as usize).div_ceil(8));
+        bytes
+    }
+
+    pub fn from_magnitude_le(neg: bool, bytes: &[u8]) -> Self {
+        let limbs = bytes.chunks(4).map(|chunk| {
+            let mut limb = [0; 4];
+            limb[..chunk.len()].copy_from_slice(chunk);
+            u32::from_le_bytes(limb)
+        }).collect();
+        Self::from_parts(neg, limbs)
+    }
+
     pub fn from_i64(v: i64) -> Self {
         let m = v.unsigned_abs();
         Self::from_parts(v < 0, vec![m as u32, (m >> 32) as u32])

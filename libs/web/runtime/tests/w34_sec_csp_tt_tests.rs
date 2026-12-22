@@ -265,6 +265,8 @@ fn a_style_sheet_that_is_allowed_keeps_what_script_adds_to_it() {
 #[test]
 fn a_selection_is_not_given_to_another_origin() {
     let mut tab = Tab::open(&[(HOME, &[], "<!doctype html><iframe src='https://evil.test/'></iframe>"), (EVIL, &[], LISTEN)]);
+    // The initial about:blank is same-origin until the mock navigation commits.
+    tab.wait_for("document.querySelector('iframe').contentDocument === null");
     tab.eval("var tried = (() => { try { return getSelection.call(frames[0]).constructor.name; } catch (e) { return e.name; } })(); 0");
     assert_eq!(tab.eval("tried"), "SecurityError");
 }

@@ -607,23 +607,18 @@ fn post_message(cx: &mut JsContext, this: JsValue, a: &[JsValue]) -> JsResult<Js
     let token = port_token(cx, this)?;
     let mut w = Encoder::default();
     let transfers = transfer_arg(cx, arg(a, 1))?;
-    if !transfers.is_nullish() {
+    if !transfers.is_empty() {
         let mut seen = HashSet::new();
-        let pins = cx.vm.new_array(Vec::new());
-        cx.root(JsValue::from_obj(pins));
-        for_each_iterable(cx, transfers, |cx, v| {
+        for v in transfers {
             let o = v.as_obj().ok_or_else(|| clone_error(cx))?;
             if seen.len() >= MAX_WIRE_NODES || !seen.insert(o) { return Err(clone_error(cx)); }
-            let index = cx.index_key(seen.len() - 1);
-            cx.vm.define_value(pins, index, v, PropFlags::DEFAULT);
             if cx.vm.is_transferable_array_buffer(o) { w.buffers.push(o); }
             else {
                 let t = port_token(cx, v).map_err(|_| clone_error(cx))?;
                 let id = state(cx).ports.get(&t).filter(|_| t != token).map(|p| p.0).ok_or_else(|| clone_error(cx))?;
                 w.ports.push((o, t, id));
             }
-            Ok(())
-        })?;
+        }
     }
     let root = w.encode(cx, arg(a, 0), 0)?;
     if w.buffers.iter().any(|o| !cx.vm.is_transferable_array_buffer(*o)) || w.ports.iter().any(|(_,t,_)| !state(cx).ports.contains_key(t)) {
@@ -655,6 +650,11 @@ impl Encoder {
         if let Some(n) = v.as_int() { return Ok(V::Int(n)); }
         if let Some(n) = v.as_number() { return Ok(V::Float(n)); }
         if let Some(s) = v.as_str_id() {
+            if cx.vm.heap.is_ill_formed(s) {
+                let units = cx.vm.str_to_utf16(s).into_owned();
+                self.charge(cx, units.len() * 2)?;
+                return Ok(V::Utf16(units));
+            }
             let len = cx.vm.str_of(s).len();
             self.charge(cx, len)?;
             return Ok(V::Str(cx.vm.str_of(s).to_owned()));
@@ -662,9 +662,9 @@ impl Encoder {
         if let Some(b) = v.as_bigint() {
             let n = cx.vm.heap.bigint(b);
             let neg = n.is_negative();
-            let hex = if neg { n.neg() } else { n.clone() }.to_string_radix(16);
-            let digits: Vec<_> = hex.chars().rev().map(|c| c.to_digit(16).unwrap() as u8).collect();
-            return Ok(V::BigInt { neg, mag_le: digits.chunks(2).map(|p| p[0] | p.get(1).copied().unwrap_or(0) << 4).collect() });
+            let mag_le = n.magnitude_le();
+            self.charge(cx, mag_le.len())?;
+            return Ok(V::BigInt { neg, mag_le });
         }
         let o = v.as_obj().ok_or_else(|| clone_error(cx))?;
         if o == cx.vm.global || cx.vm.shared_block(o).is_some() { return Err(clone_error(cx)); }
@@ -714,10 +714,7 @@ impl Encoder {
             }
             ObjectClass::BoxedPrimitive => {
                 let p = cx.vm.boxed_primitive(o).unwrap();
-                if let Some(n) = p.as_number() { N::BoxedNumber(n) }
-                else if let Some(b) = p.as_bool() { N::BoxedBool(b) }
-                else if p.is_string() { N::BoxedString(cx.vm.str_of(p.as_str_id().unwrap()).to_string()) }
-                else { return Err(clone_error(cx)); }
+                self.encode(cx, p, depth)?.boxed().ok_or_else(|| clone_error(cx))?
             }
             ObjectClass::Error if is_dom_exception(cx, o) => {
                 let name = cx.get_named(v,"name")?; let name = cx.to_string(name)?.to_string();
@@ -768,6 +765,15 @@ fn decode(cx: &mut JsContext, payload: WirePayload) -> JsResult<(JsValue, Vec<Js
                     let proto = r.string_proto;
                     let value = cx.vm.new_string(s);
                     cx.vm.alloc_boxed_primitive(Some(proto), value)
+                }
+                N::BoxedUtf16(units) => {
+                    let value = cx.vm.new_string_utf16(units);
+                    cx.vm.alloc_boxed_primitive(Some(cx.vm.realm.string_proto), value)
+                }
+                N::BoxedBigInt { neg, mag_le } => {
+                    let big = makepad_js::bigint::JsBigInt::from_magnitude_le(*neg, mag_le);
+                    let value = cx.vm.new_bigint(big)?;
+                    cx.vm.alloc_boxed_primitive(Some(cx.vm.realm.bigint_proto), value)
                 }
                 N::Map(_) => cx.vm.alloc_map(Some(r.collection_protos[0])),
                 N::Set(_) => cx.vm.alloc_set(Some(r.collection_protos[1])),
@@ -841,12 +847,11 @@ fn decode_value(cx: &mut JsContext, v: &WireValue, objects: &[JsValue]) -> JsRes
     Ok(match v {
         V::Undefined => JsValue::UNDEFINED, V::Null => JsValue::NULL, V::Bool(b) => JsValue::from_bool(*b),
         V::Int(n) => JsValue::from_i32(*n), V::Float(n) => JsValue::number(*n), V::Str(s) => cx.vm.new_string(s),
+        V::Utf16(units) => cx.vm.new_string_utf16(units),
         V::NodeRef(i) => *objects.get(*i as usize).ok_or_else(|| clone_error(cx))?,
         V::BigInt { neg,mag_le } => {
             use makepad_js::bigint::JsBigInt;
-            let hex: String = mag_le.iter().rev().map(|b| format!("{b:02x}")).collect();
-            let n = JsBigInt::parse_string(&format!("0x{hex}")).unwrap_or_else(|| JsBigInt::from_i64(0));
-            cx.vm.new_bigint(if *neg {n.neg()} else {n})?
+            cx.vm.new_bigint(JsBigInt::from_magnitude_le(*neg, mag_le))?
         }
     })
 }

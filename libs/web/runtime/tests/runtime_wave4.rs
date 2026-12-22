@@ -335,8 +335,8 @@ fn dom_events_legacy_fallback_error_reporting_and_html_conformance() {
     );
     // Window-forwarding body.onblur/onfocus + non-enumerable global WebIDL constructors
     assert_eq!(
-        t.eval("(() => { const fn = () => {}; document.body.onblur = fn; const ok1 = window.onblur === fn; const ok2 = !Object.getOwnPropertyDescriptor(window, 'ProgressEvent').enumerable; const ok3 = typeof Object.getOwnPropertyDescriptor(ProgressEvent.prototype, 'loaded').get === 'function'; return [ok1, ok2, ok3].join(','); })()"),
-        "true,true,true"
+        t.eval("(() => { const fn = () => {}; document.body.onblur = fn; const ok1 = window.onblur === fn; const ok2 = !Object.getOwnPropertyDescriptor(window, 'ProgressEvent').enumerable; const loaded = Object.getOwnPropertyDescriptor(ProgressEvent.prototype, 'loaded').get; const ok3 = typeof loaded === 'function'; let ok4; try { loaded.call(new Event('x')); } catch (e) { ok4 = e.message === 'Illegal invocation'; } return [ok1, ok2, ok3, ok4].join(','); })()"),
+        "true,true,true,true"
     );
     // Performance & AbortSignal window.event during dispatch
     assert_eq!(

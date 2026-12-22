@@ -101,16 +101,11 @@ impl DownloadItem {
     }
 }
 
-enum HistoryFile {
-    Profile(PathBuf),
-    Standalone(PathBuf),
-}
-
 #[derive(Default)]
 pub struct DownloadManager {
     items: Vec<DownloadItem>,
     downloads_dir: PathBuf,
-    history_path: Option<HistoryFile>,
+    history_path: Option<PathBuf>,
     history: Option<paged::PagedDb>,
     next_id: u64,
     active: HashMap<u64, (usize, Arc<Progress>)>,
@@ -160,11 +155,11 @@ impl DownloadManager {
     pub fn load(downloads_dir: PathBuf, history_path: Option<PathBuf>) -> Self {
         let items: Vec<_> = read_rows(history_path.as_deref(), "downloads").into_iter().filter_map(DownloadItem::decode).collect();
         let next_id = items.iter().map(|item| item.id).max().unwrap_or(0).wrapping_add(1);
-        Self { items, downloads_dir, history_path: history_path.map(HistoryFile::Standalone), next_id, ..Self::default() }
+        Self { items, downloads_dir, history_path, next_id, ..Self::default() }
     }
 
-    /// One encrypted row per finished download. Only the download writer
-    /// opens this handle. Standalone export files keep their JSON format.
+    /// One encrypted row per finished download. The profile worker opens
+    /// the index and hands it to the writer. Standalone exports stay JSON.
     fn open_history(&mut self, path: &Path) -> paged::Result<()> {
         use std::ops::Bound::Unbounded;
         let root = path.parent().ok_or(paged::StoreError::Corrupt("download history path"))?;
@@ -208,7 +203,7 @@ impl DownloadManager {
 
     /// The profile's downloads; their history is kept in `profile_dir`, the folder of the
     /// encrypted profile, and in memory only when it has none (no profile key on this system).
-    pub fn profile(cx: &Cx, profile_dir: Option<&Path>) -> Self {
+    pub fn profile(profile_dir: Option<&Path>) -> Self {
         // No implicit downloads, .part files or quarantine metadata on disk.
         if crate::persist::incognito() { return Self::default(); }
         #[cfg(makepad_os)]
@@ -216,9 +211,12 @@ impl DownloadManager {
         #[cfg(not(makepad_os))]
         let downloads_dir = ["HOME", "USERPROFILE"].into_iter().filter_map(std::env::var_os)
             .find(|home| !home.is_empty()).map(|home| PathBuf::from(home).join("Downloads")).unwrap_or_default();
-        let history_path = profile_dir.map(|p| HistoryFile::Profile(p.join("downloads.json")));
-        let mut manager = Self { downloads_dir, history_path, ..Self::default() };
-        manager.attach(cx);
+        let mut manager = Self::load(downloads_dir, None);
+        if let Some(dir) = profile_dir {
+            if let Err(e) = manager.open_history(&dir.join("downloads.json")) {
+                log!("browser: download history unavailable: {e}");
+            }
+        }
         manager
     }
 
@@ -329,7 +327,7 @@ impl DownloadManager {
                 Ok(())
             };
             if let Err(e) = update() { log!("browser: could not save download history: {e}"); }
-        } else if let Some(HistoryFile::Standalone(path)) = &self.history_path {
+        } else if let Some(path) = &self.history_path {
             write_rows(path, "downloads", self.items.iter().map(DownloadItem::encode).collect());
         }
     }
@@ -421,7 +419,6 @@ enum Job {
 }
 
 enum Update {
-    Loaded(Vec<DownloadItem>),
     Progress,
     Started(DownloadItem, Arc<Progress>),
     Finished(DownloadItem),
@@ -450,7 +447,7 @@ impl Drop for DownloadWriter {
 }
 
 impl DownloadWriter {
-    fn spawn(cx: &Cx, dir: PathBuf, history: Option<PathBuf>) -> io::Result<Self> {
+    fn spawn(cx: &Cx, mut store: DownloadManager) -> io::Result<Self> {
         let (tx, rx) = mpsc::sync_channel(WRITER_SLOTS);
         let (notify, updates) = mpsc::channel();
         let progress_pending = Arc::new(AtomicBool::new(false));
@@ -461,18 +458,11 @@ impl DownloadWriter {
         let shutdown = stopped.clone();
         let options = ThreadOptions { name: Some("download-writer".into()), ..Default::default() };
         cx.thread_spawner().spawn_worker(options, move || {
-            let mut store = DownloadManager::load(dir, None);
-            if let Some(path) = history {
-                if let Err(e) = store.open_history(&path) {
-                    log!("browser: download history unavailable: {e}");
-                }
-            }
             let mut running = HashMap::<u64, Transfer>::new();
             let send = |update| {
                 let _ = notify.send(update);
                 SignalToUI::set_ui_signal();
             };
-            send(Update::Loaded(store.items.clone()));
             while let Ok(job) = rx.recv() {
                 if shutdown.load(Ordering::Acquire) {
                     // A header may have reached the queue before the UI learned
@@ -569,13 +559,14 @@ fn private(url: &str, filename: &str) -> bool {
 }
 
 impl DownloadManager {
-    fn attach(&mut self, cx: &Cx) {
+    pub(crate) fn attach(&mut self, cx: &Cx) {
         if self.writer.is_none() {
-            let history = match &self.history_path {
-                Some(HistoryFile::Profile(path)) => Some(path.clone()),
-                _ => None,
+            // Only chrome needs the old rows. The writer deletes by ID.
+            let store = Self {
+                downloads_dir: self.downloads_dir.clone(), history: self.history.take(),
+                next_id: self.next_id, ..Default::default()
             };
-            match DownloadWriter::spawn(cx, self.downloads_dir.clone(), history) {
+            match DownloadWriter::spawn(cx, store) {
                 Ok(writer) => self.writer = Some(writer),
                 Err(err) => error!("browser: cannot start download writer: {err}"),
             }
@@ -621,7 +612,6 @@ impl DownloadManager {
 
     fn update(&mut self, update: Update) {
         match update {
-            Update::Loaded(items) => self.items = items,
             Update::Progress => {
                 if let Some(writer) = &self.writer { writer.progress_pending.swap(false, Ordering::AcqRel); }
             }

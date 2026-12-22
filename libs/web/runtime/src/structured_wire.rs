@@ -44,6 +44,7 @@ pub enum WireValue {
     Undefined, Null, Bool(bool), Int(i32), Float(f64),
     BigInt { neg: bool, mag_le: Vec<u8> },
     Str(String),
+    Utf16(Vec<u16>),
     NodeRef(u32),
 }
 
@@ -67,13 +68,27 @@ fn buffer_node(bytes: Vec<u8>, max_byte_length: Option<usize>) -> WireNode {
 /// A bitmap's wide pixels: colour space name, whether they are `float16`, and little-endian floats.
 pub type WirePixels = (String, bool, Arc<Vec<u8>>);
 
+impl WireValue {
+    pub(crate) fn boxed(self) -> Option<WireNode> {
+        Some(match self {
+            Self::Bool(b) => WireNode::BoxedBool(b),
+            Self::Int(i) => WireNode::BoxedNumber(f64::from(i)),
+            Self::Float(n) => WireNode::BoxedNumber(n),
+            Self::Str(s) => WireNode::BoxedString(s),
+            Self::Utf16(units) => WireNode::BoxedUtf16(units),
+            Self::BigInt { neg, mag_le } => WireNode::BoxedBigInt { neg, mag_le },
+            _ => return None,
+        })
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum WireNode {
     PlainObject(Vec<(String, WireValue)>),
     Array { len: u32, entries: Vec<(u32, WireValue)>, props: Vec<(String, WireValue)> },
     Date(f64),
     RegExp { pattern: String, flags: String },
-    BoxedBool(bool), BoxedNumber(f64), BoxedString(String),
+    BoxedBool(bool), BoxedNumber(f64), BoxedString(String), BoxedUtf16(Vec<u16>), BoxedBigInt { neg: bool, mag_le: Vec<u8> },
     ArrayBuffer(Vec<u8>),
     /// A resizable `ArrayBuffer`: its bytes and `maxByteLength`.
     ResizableArrayBuffer { bytes: Vec<u8>, max_byte_length: usize },
@@ -278,6 +293,11 @@ impl Writer {
         if let Some(i) = v.as_int() { return Ok(WireValue::Int(i)); }
         if let Some(n) = v.as_number() { return Ok(WireValue::Float(n)); }
         if let Some(s) = v.as_str_id() {
+            if cx.vm.heap.is_ill_formed(s) {
+                let units = cx.vm.str_to_utf16(s).into_owned();
+                self.add_bytes(cx, units.len() * 2)?;
+                return Ok(WireValue::Utf16(units));
+            }
             let s = cx.vm.str_of(s).to_string();
             self.add_bytes(cx, s.len())?;
             return Ok(WireValue::Str(s));
@@ -285,9 +305,8 @@ impl Writer {
         if let Some(b) = v.as_bigint() {
             let big = cx.vm.heap.bigint(b);
             let neg = big.is_negative();
-            let hex = if neg { big.neg() } else { big.clone() }.to_string_radix(16);
-            let digits: Vec<u8> = hex.bytes().rev().map(|c| (c as char).to_digit(16).unwrap_or(0) as u8).collect();
-            let mag_le = digits.chunks(2).map(|p| p[0] | (p.get(1).copied().unwrap_or(0) << 4)).collect();
+            let mag_le = big.magnitude_le();
+            self.add_bytes(cx, mag_le.len())?;
             return Ok(WireValue::BigInt { neg, mag_le });
         }
         let Some(obj) = v.as_obj() else { return clone_error(cx, "Cannot clone a Symbol") };
@@ -351,15 +370,13 @@ impl Writer {
                 WireNode::Array { len, entries, props }
             }
             Shape::Date(ms) => WireNode::Date(ms),
-            Shape::Boxed(p) => match () {
-                _ if p.is_bool() => WireNode::BoxedBool(p.as_bool().unwrap_or(false)),
-                _ if p.is_number() => WireNode::BoxedNumber(p.as_number().unwrap_or(f64::NAN)),
-                _ if p.is_string() => WireNode::BoxedString(cx.vm.str_of(p.as_str_id().unwrap()).to_string()),
-                _ => return clone_error(cx, "Cannot clone this boxed primitive"),
+            Shape::Boxed(p) => match self.value(cx, p, depth)?.boxed() {
+                Some(node) => node,
+                None => return clone_error(cx, "Cannot clone this boxed primitive"),
             },
             Shape::RegExp => {
-                let (source, flags) = (prop(cx, v, "source")?, prop(cx, v, "flags")?);
-                WireNode::RegExp { pattern: cx.to_string(source)?.to_string(), flags: cx.to_string(flags)?.to_string() }
+                let re = cx.vm.regexp_compiled(src).unwrap();
+                WireNode::RegExp { pattern: re.pattern.to_string(), flags: re.flags_str.to_string() }
             }
             Shape::SharedArrayBuffer(block) => {
                 let agent = with_host(cx, |vm, h| Ok(current_agent(vm, h)))?;
@@ -523,25 +540,29 @@ impl Writer {
 /// `transfer`. `forbid_port` is the port being posted from, which may not travel with its message.
 pub(crate) fn serialize_with_transfer(cx: &mut JsContext<'_>, value: JsValue, transfer: JsValue,
     forbid_port: Option<PortId>) -> JsResult<WirePayload> {
+    let items = crate::messaging_js::transfer_sequence(cx, transfer)?;
+    serialize_transfers(cx, value, &items, forbid_port)
+}
+
+pub(crate) fn serialize_transfers(cx: &mut JsContext<'_>, value: JsValue, transfer: &[JsValue],
+    forbid_port: Option<PortId>) -> JsResult<WirePayload> {
     serialize(cx, value, transfer, forbid_port, true)
 }
 
-pub(crate) fn serialize_for_worker(cx: &mut JsContext<'_>, value: JsValue, transfer: JsValue,
+pub(crate) fn serialize_for_worker(cx: &mut JsContext<'_>, value: JsValue, transfer: &[JsValue],
     allow_shared: bool) -> JsResult<WirePayload> {
     serialize(cx, value, transfer, None, allow_shared)
 }
 
-fn serialize(cx: &mut JsContext<'_>, value: JsValue, transfer: JsValue,
+fn serialize(cx: &mut JsContext<'_>, value: JsValue, transfer: &[JsValue],
     forbid_port: Option<PortId>, allow_shared: bool) -> JsResult<WirePayload> {
     cx.with_temp_roots(|cx| {
         cx.root(value);
-        cx.root(transfer);
         let mut w = Writer { allow_shared: allow_shared && with_host(cx, |_, h| Ok(isolated(h)))?, ..Writer::default() };
-        if !transfer.is_nullish() {
+        if !transfer.is_empty() {
             let mut stream_sides = HashSet::new();
             let mut stream_offset = 0;
-            crate::web_apis::for_each_iterable(cx, transfer, |cx, item| {
-                cx.root(item);
+            transfer.iter().try_for_each(|&item| {
                 let Some(src) = item.as_obj() else { return clone_error(cx, "Invalid transferable") };
                 let Entry::Vacant(slot) = w.transfers.entry(src) else {
                     return clone_error(cx, "Duplicate transferable");
@@ -757,10 +778,9 @@ fn value_of(cx: &mut JsContext, v: &WireValue, objs: &[Option<ObjId>]) -> JsResu
         WireValue::Int(i) => JsValue::from_i32(*i),
         WireValue::Float(n) => JsValue::number(*n),
         WireValue::Str(s) => { let s = cx.vm.new_string(s); cx.root(s) }
+        WireValue::Utf16(units) => { let s = cx.vm.new_string_utf16(units); cx.root(s) }
         WireValue::BigInt { neg, mag_le } => {
-            let hex: String = mag_le.iter().rev().map(|b| format!("{b:02x}")).collect();
-            let big = JsBigInt::parse_string(&format!("0x{}", if hex.is_empty() { "0" } else { &hex })).unwrap_or(JsBigInt::from_i64(0));
-            let v = cx.vm.new_bigint(if *neg { big.neg() } else { big })?;
+            let v = cx.vm.new_bigint(JsBigInt::from_magnitude_le(*neg, mag_le))?;
             cx.root(v)
         }
         WireValue::NodeRef(i) => JsValue::from_obj(objs.get(*i as usize).copied().flatten().ok_or_else(|| cx.vm.type_error("Corrupt structured clone"))?),
@@ -778,6 +798,14 @@ fn materialize(cx: &mut JsContext, node: &WireNode, owned: Option<Vec<u8>>, objs
         WireNode::BoxedString(s) => {
             let s = cx.vm.new_string(s);
             cx.vm.alloc_boxed_primitive(Some(cx.vm.realm.string_proto), s)
+        }
+        WireNode::BoxedUtf16(units) => {
+            let s = cx.vm.new_string_utf16(units);
+            cx.vm.alloc_boxed_primitive(Some(cx.vm.realm.string_proto), s)
+        }
+        WireNode::BoxedBigInt { neg, mag_le } => {
+            let n = cx.vm.new_bigint(JsBigInt::from_magnitude_le(*neg, mag_le))?;
+            cx.vm.alloc_boxed_primitive(Some(cx.vm.realm.bigint_proto), n)
         }
         WireNode::Map(_) => cx.vm.alloc_map(Some(r.collection_protos[0])),
         WireNode::Set(_) => cx.vm.alloc_set(Some(r.collection_protos[1])),
@@ -803,7 +831,7 @@ fn materialize(cx: &mut JsContext, node: &WireNode, owned: Option<Vec<u8>>, objs
                 .ok_or_else(|| cx.vm.type_error("Corrupt DataView"))?
         }
         WireNode::RegExp { pattern, flags } => {
-            let ctor = own(cx.vm, cx.vm.realm.regexp_proto, "constructor");
+            let ctor = JsValue::from_obj(r.regexp_ctor);
             let (p, f) = (cx.vm.new_string(pattern), cx.vm.new_string(flags));
             cx.root(p);
             cx.root(f);

@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 //! Element attributes, form values, geometry and the two live attribute wrappers.
 use crate::dom_adapter::is_checked;
-use crate::js_host::{accessor,arg,field,method,node_parts, with_dom_node,host_parts, with_host,HostClass,WebHost,WrapperKind};
+use crate::js_host::{accessor,arg,field,method,node_parts,host_parts, with_host,HostClass,WebHost,WrapperKind};
 use crate::tree_build::{control_value,is_range,range_params,layout_id};
 use makepad_js::error::JsResult;
 use makepad_js::vm::Vm;
@@ -65,12 +65,9 @@ pub(crate) fn install(vm: &mut Vm, h: &WebHost) {
     method(vm,el,"setPointerCapture",1,|cx,t,a| capture(cx,t,a,"set"));
     method(vm,el,"releasePointerCapture",1,|cx,t,a| capture(cx,t,a,"release"));
     method(vm,el,"hasPointerCapture",1,|cx,t,a| capture(cx,t,a,"has"));
-    accessor(vm,h.bootstrap_root_proto("Document"),"activeElement",Some(|cx,t,_| with_dom_node(cx,t,|vm,h,doc|{
-        // With no element focused, the document keys go to still is.
-        let mut f = h.input.focus.or_else(|| h.frames.frame_of_doc(h.input.key_doc?));
-        // Focus inside a child frame shows as that frame's <iframe> in this document.
-        while let Some(n) = f.filter(|&n| h.owner_document(n) != doc) { f = h.frames.frame_of_doc(h.owner_document(n)); }
-        let active = f.map(|f| h.page.dom.retarget(f,doc)).or_else(|| h.page.dom.descendants(doc)
+    accessor(vm,h.bootstrap_root_proto("Document"),"activeElement",Some(|cx,t,_| with_host(cx,|vm,h|{
+        let doc = h.document_receiver(vm, t)?;
+        let active = h.focus_in_document(doc).map(|f| h.page.dom.retarget(f,doc)).or_else(|| h.page.dom.descendants(doc)
             .find(|&n| h.page.dom.element_data(n).is_some_and(|e| e.is_html("body"))));
         Ok(active.map_or(JsValue::NULL,|n| h.wrap_node(vm,n)))
     })),None);
@@ -121,16 +118,39 @@ fn close_named_details(h: &mut WebHost, n: NodeId) {
     for other in others { ce_attr(h, other, "open", None); }
 }
 
+impl WebHost {
+    /// Focus in a descendant document appears as its containing frame.
+    pub(crate) fn focus_in_document(&self, doc: NodeId) -> Option<NodeId> {
+        let mut node = self.input.focus.or_else(|| self.frames.frame_of_doc(self.input.key_doc?))?;
+        loop {
+            let owner = self.owner_document(node);
+            if owner == doc { return Some(node); }
+            if self.frames.popups.contains_key(&node) { return None; }
+            node = self.frames.frame_of_doc(owner)?;
+        }
+    }
+}
+
+fn element_parts<'a>(cx: &'a mut JsContext, t: JsValue) -> JsResult<(&'a mut Vm, &'a mut WebHost, NodeId)> {
+    let (vm, h, n) = node_parts(cx, t)?;
+    if h.page.dom.element_data(n).is_none() { return Err(vm.type_error("Expected Element")); }
+    Ok((vm, h, n))
+}
+
+pub(crate) fn element_receiver(cx: &mut JsContext, t: JsValue) -> JsResult<NodeId> {
+    Ok(element_parts(cx, t)?.2)
+}
+
 fn read_attr<'a>(cx: &'a mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<(&'a mut Vm, Option<&'a str>)> {
+    let n = element_receiver(cx, t)?;
     crate::dom_bindings::require_args(cx, a, 1)?;
-    // Coercion can run script. Borrow a string argument only after resolving the receiver.
     if let Some(id) = a[0].as_str_id() {
-        let (vm, h, n) = node_parts(cx, t)?;
+        let (vm, h) = host_parts(cx)?;
         let value = h.get_attr_qualified(n, vm.heap.str(id));
         return Ok((vm, value));
     }
     let key = cx.to_string(a[0])?;
-    let (vm, h, n) = node_parts(cx, t)?;
+    let (vm, h) = host_parts(cx)?;
     Ok((vm, h.get_attr_qualified(n, &key)))
 }
 fn get_attr(cx: &mut JsContext,t: JsValue,a: &[JsValue]) -> JsResult<JsValue> {
@@ -141,24 +161,22 @@ fn has_attr(cx: &mut JsContext,t: JsValue,a: &[JsValue]) -> JsResult<JsValue> {
     Ok(JsValue::from_bool(read_attr(cx, t, a)?.1.is_some()))
 }
 fn set_attr(cx: &mut JsContext,t: JsValue,a: &[JsValue]) -> JsResult<JsValue> {
-    if a.len() < 2 { return Err(cx.vm.type_error("setAttribute requires 2 arguments")); }
+    let n = element_receiver(cx, t)?;
+    crate::dom_bindings::require_args(cx, a, 2)?;
     let key = cx.to_string(a[0])?.to_string();
     let value = crate::trusted_types_js::verify_script_src(cx, t, &key, a[1])?;
     let value = cx.to_string(value)?.to_string();
-    let value = with_dom_node(cx,t,|vm,h,n|{
-        h.set_attr_qualified(vm, n, &key, &value)?;
-        Ok(JsValue::UNDEFINED)
-    })?;
-    mutated(cx,value)
+    let (vm, h) = host_parts(cx)?;
+    h.set_attr_qualified(vm, n, &key, &value)?;
+    mutated(cx,JsValue::UNDEFINED)
 }
 fn remove_attr(cx: &mut JsContext,t: JsValue,a: &[JsValue]) -> JsResult<JsValue> {
+    let n = element_receiver(cx, t)?;
     crate::dom_bindings::require_args(cx, a, 1)?;
-    let key = cx.to_string(arg(a,0))?.to_string();
-    let value = with_dom_node(cx,t,|_,h,n|{
-        h.remove_attr_qualified(n, &key);
-        Ok(JsValue::UNDEFINED)
-    })?;
-    mutated(cx,value)
+    let key = cx.to_string(a[0])?.to_string();
+    let (_, h) = host_parts(cx)?;
+    h.remove_attr_qualified(n, &key);
+    mutated(cx,JsValue::UNDEFINED)
 }
 fn attr_to_camel(attr: &str) -> Option<String> {
     if attr.bytes().any(|b| b.is_ascii_uppercase()) { return None; }
@@ -452,7 +470,7 @@ fn line_break_rect(tree: &PaintableTree, dom: &makepad_web_dom::Dom, br: NodeId)
 /// The element's own document's boxes, laid out: a frame's boxes are in its frame's tree,
 /// in that frame's viewport coordinates. `svg` takes the one of an element inside an `<svg>`.
 fn layout_rects<R>(cx: &mut JsContext, t: JsValue, svg: impl FnOnce(Rect) -> R, f: impl FnOnce(&PaintableTree, &makepad_web_dom::Dom, NodeId) -> R) -> JsResult<R> {
-    let (_, h, n) = node_parts(cx, t)?;
+    let (_, h, n) = element_parts(cx, t)?;
     h.ensure_layout_for_js();
     if let Some(r) = crate::svg_geometry::client_rect(h, n) { return Ok(svg(r)); }
     Ok(f(h.holder_tree(n).unwrap_or(&h.paint_tree), &h.page.dom, n))
@@ -564,7 +582,7 @@ fn is_root_viewport_client(
 }
 
 fn property(cx: &mut JsContext,t: JsValue,k: &str) -> JsResult<JsValue> {
-    let (vm, h, n) = node_parts(cx, t)?;
+    let (vm, h, n) = element_parts(cx, t)?;
     let dom = &h.page.dom;
     Ok(match k {
         "classList" => crate::html_interfaces::wrap_token_list(vm, h, n, "class"),
@@ -676,6 +694,7 @@ fn property(cx: &mut JsContext,t: JsValue,k: &str) -> JsResult<JsValue> {
     })
 }
 fn assign(cx: &mut JsContext,t: JsValue,k: &str,v: JsValue) -> JsResult<JsValue> {
+    let n = element_receiver(cx, t)?;
     let v = crate::trusted_types_js::verify_script_src(cx, t, k, v)?;
     let truth = cx.vm.truthy(v);
     let mut number = 0.0;
@@ -693,7 +712,7 @@ fn assign(cx: &mut JsContext,t: JsValue,k: &str,v: JsValue) -> JsResult<JsValue>
         }
         _ => cx.to_string(v)?.to_string(),
     };
-    let value = with_dom_node(cx,t,|_,h,n|{
+    let value = with_host(cx,|_,h|{
         match k {
             "value"|"valueAsNumber" => crate::form_build::assign_value(h, n, value),
             "checked" => {

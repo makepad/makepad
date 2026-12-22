@@ -24,7 +24,7 @@ enum Kind {
 }
 
 /// The attributes whose value is fixed when the window is made, and those [`live_value`] reads.
-const VALUES: [(&str, Kind); 25] = [
+const VALUES: [(&str, Kind); 26] = [
     ("window", Kind::Unforgeable),
     ("document", Kind::Unforgeable),
     ("top", Kind::Unforgeable),
@@ -50,6 +50,7 @@ const VALUES: [(&str, Kind); 25] = [
     ("statusbar", Kind::Replaceable),
     ("toolbar", Kind::Replaceable),
     ("visualViewport", Kind::Replaceable),
+    ("performance", Kind::Replaceable),
 ];
 
 /// The `[Replaceable]` numbers read from the window's viewport.
@@ -76,8 +77,7 @@ impl Slots {
 /// The window of the current realm, which a Window member acts on when `this` is null or
 /// undefined: `vm.global` is it only while the realm's own script runs.
 pub(crate) fn realm_window(vm: &Vm, h: &WebHost) -> ObjId {
-    let frame = crate::frame_proxy::current_frame_realm(vm, h).map(|r| r.iframe);
-    frame.and_then(|f| crate::frame_proxy::context_window(vm, h, Some(f))).unwrap_or(vm.global)
+    crate::frame_proxy::own_window(vm, h)
 }
 
 /// The window `t` names for an attribute or operation of the Window interface: the
@@ -85,17 +85,13 @@ pub(crate) fn realm_window(vm: &Vm, h: &WebHost) -> ObjId {
 /// With `same_origin`, another origin's window is a `SecurityError`.
 pub(crate) fn receiver(cx: &mut JsContext, t: JsValue, same_origin: bool) -> JsResult<ObjId> {
     let (vm, h) = host_parts(cx)?;
-    if t.as_obj() == Some(vm.global) { return Ok(vm.global); }
+    if same_origin {
+        return crate::frame_proxy::require_same_origin_window(vm, h, t).map(|(_, window)| window);
+    }
     if t.is_nullish() { return Ok(realm_window(vm, h)); }
     let Some(ctx) = crate::frame_proxy::resolve_window_ctx(vm, h, t) else {
         return Err(vm.type_error("Illegal invocation"));
     };
-    if same_origin {
-        let caller = crate::frame_proxy::caller_context(vm, h);
-        if !crate::frame_proxy::contexts_same_origin_domain(h, caller, ctx) {
-            return Err(crate::frame_proxy::security_error_in_caller(vm, h, "Blocked a frame from accessing a cross-origin Window."));
-        }
-    }
     // A window proxy names the window its context shows now.
     match t.as_obj().filter(|o| !h.frames.proxy_to_ctx.contains_key(o)) {
         Some(window) => Ok(window),
@@ -152,6 +148,14 @@ fn live_value(vm: &mut Vm, h: &mut WebHost, window: ObjId, name: &str) -> Option
 
 fn get_value<const I: usize>(cx: &mut JsContext, t: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
     let window = receiver(cx, t, true)?;
+    // HTML Web Storage obtains a storage key at getter time, which fails for opaque origins.
+    if matches!(VALUES[I].0, "localStorage" | "sessionStorage") {
+        let (vm, h) = host_parts(cx)?;
+        let frame = h.frames.by_window.get(&window).copied();
+        if !matches!(crate::frame_proxy::context_origin(h, frame), Some(makepad_web_net::Origin::Tuple { .. })) {
+            return Err(h.dom_exception(vm, "SecurityError", "The document's origin is opaque"));
+        }
+    }
     if let Some(value) = with_host(cx, |vm, h| Ok(live_value(vm, h, window, VALUES[I].0)))? { return Ok(value); }
     let key = slot(cx, I)?;
     let value = match cx.vm.get_own(window, key) { Some((SlotValue::Data(v), _)) => v, _ => JsValue::UNDEFINED };
@@ -242,9 +246,11 @@ macro_rules! each {
 
 /// Puts the Window attributes on `window`, whose realm is the current one.
 pub(crate) fn install(vm: &mut Vm, h: &WebHost, window: ObjId) {
-    let get = each!(get_value, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24);
-    let set = each!(set_value, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24);
+    let get = each!(get_value, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25);
+    let set = each!(set_value, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25);
+    let worker = h.config.worker_scope.is_some();
     for (i, (name, kind)) in VALUES.into_iter().enumerate() {
+        if worker && name != "performance" { continue; }
         let key = vm.atoms.intern(name);
         let held = match vm.get_own(window, key) {
             Some((SlotValue::Data(v), _)) => v,
@@ -264,6 +270,7 @@ pub(crate) fn install(vm: &mut Vm, h: &WebHost, window: ObjId) {
             }));
         }
     }
+    if worker { return; }
     let get = each!(get_metric, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12);
     let set = each!(set_metric, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12);
     for (i, name) in METRICS.into_iter().enumerate() {
@@ -271,12 +278,14 @@ pub(crate) fn install(vm: &mut Vm, h: &WebHost, window: ObjId) {
     }
     define(vm, window, "length", Kind::Replaceable, get_length, Some(set_length));
     define(vm, window, "name", Kind::Text, get_name, Some(set_name));
-    // The engine's own globals are not enumerable; this one is a Window operation.
+    // Keep the engine's microtask queue and validate the WebIDL receiver first.
     let key = vm.atoms.intern("queueMicrotask");
-    if let Some((SlotValue::Data(f), _)) = vm.get_own(window, key) {
-        vm.delete_own(window, key);
-        vm.define_value(window, key, f, PropFlags::DEFAULT);
-    }
+    vm.delete_own(window, key);
+    crate::js_host::method(vm, window, "queueMicrotask", 1, |cx, t, a| {
+        receiver(cx, t, true)?;
+        let enqueue = with_host(cx, |vm, h| Ok(h.realm_intrinsics(vm).queue_microtask))?;
+        cx.call(JsValue::from_obj(enqueue), JsValue::UNDEFINED, a)
+    });
     // A window `window.open` made has a `closed` of its own.
     let closed = vm.atoms.intern("closed");
     if vm.get_own(window, closed).is_none() {

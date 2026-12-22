@@ -1037,7 +1037,8 @@ fn seek_waits_for_a_keyframe_in_the_requested_fragment() {
     assert_eq!(eval(&mut p, "[v.readyState,log].join('|')"), "1|", "a paused seek cannot play the partial fragment");
     assert!(!p.has_pending_raf() && p.next_wakeup().is_none(), "wait for the missing keyframe");
 
-    let key = fmp4_fragment(1, 1750, &[(250, 0x0200_0000, &idr)]);
+    // The picture appended without its keyframe was dropped: both come now.
+    let key = fmp4_fragment(1, 1750, &[(250, 0x0200_0000, &idr), (250, 0x0101_0000, &inter)]);
     let (_, mut events) = eval_events(&mut p, &format!("sb.appendBuffer({})", js_u8(&key)));
     events.extend(p.poll(&mut FixedTextMeasurer));
     assert_eq!(extract_video_frames(&events).last().map(|(_, f)| f.pts_ns), Some(2_000_000_000));
@@ -1077,13 +1078,35 @@ fn seek_waits_for_the_keyframe_before_the_target_in_a_contiguous_range() {
     assert_eq!(eval(&mut p, "[v.readyState,played,log].join('|')"), "1|false|seeking,timeupdate,waiting");
 
     assert!(!p.has_pending_raf() && p.next_wakeup().is_none(), "the extra tail cannot unblock this seek");
-    let key = fmp4_fragment(1, 74_750, &[(250, 0x0200_0000, &idr)]);
+    // The picture appended without its keyframe was dropped: both come now.
+    let key = fmp4_fragment(1, 74_750, &[(250, 0x0200_0000, &idr), (250, 0x0101_0000, &inter)]);
     let (_, mut events) = eval_events(&mut p, &format!("sb.appendBuffer({})", js_u8(&key)));
     events.extend(p.poll(&mut FixedTextMeasurer));
     assert_eq!(extract_video_frames(&events).into_iter().map(|(_, f)| f.pts_ns).collect::<Vec<_>>(), [75_000_000_000]);
     assert_eq!(eval(&mut p, "[v.currentTime,v.seeking,seeks].join()"), "75.125,false,1");
     assert_eq!(eval(&mut p, "[v.readyState,played,log].join('|')"),
         "4|true|seeking,timeupdate,waiting,canplay,timeupdate,seeked,playing");
+}
+
+#[test]
+fn terminal_media_error_aborts_a_pending_seek_without_reporting_success() {
+    for (reason, code) in [("network", 2), ("decode", 3)] {
+        let mut p = four_frame_video();
+        eval(&mut p, r#"
+            ms.sourceBuffers[0].mode = 'segments';
+            ms.duration = 120;
+            var log = [];
+            v.onseeked = () => log.push('seeked');
+            v.onerror = () => log.push(v.error.code, v.seeking, v.networkState);
+            v.currentTime = 75;
+        "#);
+        assert_eq!(eval(&mut p, "[v.seeking,v.readyState,v.error].join()"), "true,1,");
+        eval(&mut p, &format!("ms.endOfStream('{reason}')"));
+        p.poll(&mut FixedTextMeasurer);
+        assert_eq!(eval(&mut p, "[v.paused,v.seeking,...log].join()"), format!("true,false,{code},false,1"));
+        assert_eq!(eval(&mut p, "v.fastSeek(0); v.seeking"), "false");
+        assert_eq!(eval(&mut p, "v.pause(); v.error.code"), code.to_string(), "pause must not reload a failed source");
+    }
 }
 
 #[test]
@@ -2010,7 +2033,8 @@ fn media_capabilities_and_metadata_interfaces() {
         var out = {};
         const audio = { contentType: 'audio/webm; codecs="opus"' };
         navigator.mediaCapabilities.encodingInfo({ type: 'record', audio }).then(r => out.enc = [r.supported, r.configuration.type]);
-        navigator.mediaCapabilities.decodingInfo({ type: 'file', audio }).then(r => out.dec = r.configuration.audio === audio);
+        navigator.mediaCapabilities.decodingInfo({ type: 'file', audio }).then(r => out.dec = r.configuration.audio !== audio
+            && r.configuration.audio.contentType === audio.contentType);
         navigator.mediaCapabilities.decodingInfo({ type: 'record', audio }).catch(e => out.type = e.name);
         navigator.mediaCapabilities.decodingInfo({ type: 'file' }).catch(e => out.none = e.name);
         navigator.mediaCapabilities.decodingInfo({ type: 'file', video: { contentType: 'video/webm' } }).catch(e => out.video = e.name);
@@ -2025,6 +2049,28 @@ fn media_capabilities_and_metadata_interfaces() {
         [meta instanceof MediaMetadata, new Track() instanceof Track, meta.title,
          navigator.mediaSession instanceof MediaSession, typeof window.MediaSession].join()
     "#), "true,true,t,true,function");
+}
+
+#[test]
+fn media_session_and_fullscreen_members_check_their_receiver() {
+    let mut p = make_session(MockBackend::hw_full(), "<video></video><iframe></iframe>");
+    let illegal = "TypeError:Illegal invocation";
+    assert_eq!(eval(&mut p, r#"
+        var thrown = f => { try { f(); return 'nothing'; } catch (e) { return e.name + ':' + e.message; } };
+        var S = MediaSession.prototype, forged = Object.create(S), d = Object.getOwnPropertyDescriptor;
+        [thrown(() => d(S, 'metadata').get.call(forged)), thrown(() => d(S, 'playbackState').set.call({}, 'playing')),
+         thrown(() => S.setActionHandler.call(forged, 'play', null)), thrown(() => S.setPositionState.call({})),
+         thrown(() => S.setMicrophoneActive.call(forged, true)), thrown(() => d(Document.prototype, 'fullscreenElement').get.call({})),
+         thrown(() => { navigator.mediaSession.playbackState = 'playing'; S.setActionHandler.call(navigator.mediaSession, 'play', null) }),
+         thrown(() => S.setCameraActive.call(frames[0].navigator.mediaSession, true)), navigator.mediaSession.playbackState].join('|')
+    "#), [illegal, illegal, illegal, illegal, illegal, illegal, "nothing", "nothing", "playing"].join("|"));
+    eval(&mut p, r#"
+        var exits = [];
+        Document.prototype.exitFullscreen.call({}).catch(e => exits.push(e.name + ':' + e.message))
+            .then(() => Document.prototype.exitFullscreen.call(document.body)).catch(e => exits.push(e.name));
+    "#);
+    p.poll(&mut FixedTextMeasurer);
+    assert_eq!(eval(&mut p, "exits.join()"), format!("{illegal},TypeError"), "exitFullscreen() rejects for a receiver that is no document");
 }
 
 #[test]
@@ -2100,6 +2146,48 @@ fn media_capabilities_check_every_member_of_a_configuration() {
     p.poll(&mut FixedTextMeasurer);
     assert_eq!(eval(&mut p, "bad.join()"), "");
     assert_eq!(eval(&mut p, "good.join()"), "true:,true:,false:,false:,true:,true:,keys:false");
+}
+
+#[test]
+fn media_capabilities_answer_with_a_fresh_converted_configuration() {
+    let mut p = make_session(MockBackend::hw_full(), "<video></video>");
+    eval(&mut p, r#"
+        var out = {}, reads = [];
+        const caps = navigator.mediaCapabilities;
+        const video = { contentType: 'video/webm; codecs="vp09.00.10.08"', width: '800', height: 600.7, bitrate: 3000.9, framerate: '24', unknown: 1 };
+        const audio = new Proxy({ contentType: 'audio/webm; codecs="opus"', samplerate: 48000 },
+            { get: (o, key) => { if (typeof key === 'string') reads.push(key); return o[key]; } });
+        const cfg = { type: 'file', video, audio, extra: true };
+        caps.decodingInfo(cfg).then(r => {
+            const c = r.configuration;
+            video.width = 1;
+            out.plain = [c !== cfg, c.video !== video, c.audio !== audio, JSON.stringify(c), r.keySystemAccess].join('|');
+            out.reads = reads.join();
+        });
+        const keys = { keySystem: 'org.w3.clearkey', sessionTypes: new Set(['temporary']), video: null, other: 1 };
+        caps.decodingInfo({ type: 'file', video, keySystemConfiguration: keys })
+            .then(r => out.keys = [r.supported, r.keySystemAccess, JSON.stringify(r.configuration.keySystemConfiguration)].join('|'));
+    "#);
+    p.poll(&mut FixedTextMeasurer);
+    assert_eq!(eval(&mut p, "out.plain"), concat!(r#"true|true|true|{"audio":{"contentType":"audio/webm; codecs=\"opus\"","samplerate":48000},"#,
+        r#""video":{"bitrate":3000,"contentType":"video/webm; codecs=\"vp09.00.10.08\"","framerate":24,"height":600,"width":800},"type":"file"}|"#));
+    assert_eq!(eval(&mut p, "out.reads"), "bitrate,channels,contentType,samplerate,spatialRendering", "members convert in lexicographic order");
+    // The demuxers do not decrypt, so an encrypted configuration stays unsupported, its dictionary converted all the same.
+    assert_eq!(eval(&mut p, "out.keys"), concat!(r#"false||{"distinctiveIdentifier":"optional","initDataType":"","keySystem":"org.w3.clearkey","#,
+        r#""persistentState":"optional","sessionTypes":["temporary"],"video":{"encryptionScheme":null,"robustness":""}}"#));
+}
+
+#[test]
+fn a_worker_has_no_encrypted_media_capabilities() {
+    let (mut page, ready) = worker_page(&MockBackend::hw_full());
+    eval(&mut page, r#"
+        const code = `navigator.mediaCapabilities.decodingInfo({ type: 'file', audio: { contentType: 'audio/webm; codecs="opus"' },
+            keySystemConfiguration: { keySystem: 'org.w3.clearkey' } }).then(r => postMessage('resolved'), e => postMessage(e.name));`;
+        const worker = new Worker(URL.createObjectURL(new Blob([code], { type: 'text/javascript' })));
+        window.workerResult = 'pending';
+        worker.onmessage = e => window.workerResult = String(e.data);
+    "#);
+    assert_eq!(worker_result(&mut page, &ready), "InvalidStateError");
 }
 
 #[test]

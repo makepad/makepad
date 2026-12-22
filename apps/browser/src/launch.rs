@@ -75,14 +75,22 @@ pub fn fps_hud_enabled() -> bool {
     switch("--fps", "MAKEPAD_BROWSER_FPS")
 }
 
-/// The native engine's initial JavaScript and WebAssembly JIT setting.
-/// An explicit opt-out overrides both an inherited environment and an earlier opt-in.
-pub fn js_jit_enabled() -> bool {
+/// The native engine's JavaScript and WebAssembly JIT where neither the launch nor the person
+/// chose: off. Its optimizing tier speculates, and on MakepadOS its code would run beside the
+/// desktop's own; the interpreter is the default until the JIT has proven itself on hostile pages.
+pub const JS_JIT_DEFAULT: bool = false;
+
+/// The JIT setting this launch decides, ahead of the person's saved choice: `--no-js-jit` wins over
+/// everything, then `--js-jit`, then `MAKEPAD_BROWSER_JIT` (`0` off, anything else on, empty unset).
+pub fn js_jit_override() -> Option<bool> {
     js_jit_from(&std::env::args().skip(1).collect::<Vec<_>>(), std::env::var("MAKEPAD_BROWSER_JIT").ok().as_deref())
 }
 
-fn js_jit_from(args: &[String], env_val: Option<&str>) -> bool {
-    !args.iter().any(|arg| arg == "--no-js-jit") && switch_from(args, "--js-jit", env_val)
+fn js_jit_from(args: &[String], env_val: Option<&str>) -> Option<bool> {
+    let flag = |name: &str| args.iter().any(|arg| arg == name);
+    if flag("--no-js-jit") { return Some(false); }
+    if flag("--js-jit") { return Some(true); }
+    env_val.filter(|v| !v.is_empty()).map(|v| v != "0")
 }
 
 /// URLs given on the command line (everything that is not a flag).
@@ -150,13 +158,14 @@ mod tests {
 
     #[test]
     fn jit_launch_flags_override_the_environment() {
-        assert!(!js_jit_from(&[], None));
-        assert!(!js_jit_from(&[], Some("0")));
-        assert!(js_jit_from(&[], Some("1")));
-        assert!(js_jit_from(&["--js-jit".into()], Some("0")));
-        assert!(!js_jit_from(&["--no-js-jit".into()], Some("1")));
+        assert_eq!(js_jit_from(&[], None), None, "no flag leaves it to the saved choice");
+        assert_eq!(js_jit_from(&[], Some("")), None);
+        assert_eq!(js_jit_from(&[], Some("0")), Some(false));
+        assert_eq!(js_jit_from(&[], Some("1")), Some(true));
+        assert_eq!(js_jit_from(&["--js-jit".into()], Some("0")), Some(true));
+        assert_eq!(js_jit_from(&["--no-js-jit".into()], Some("1")), Some(false));
         let both = ["--js-jit".into(), "--no-js-jit".into()];
-        assert!(!js_jit_from(&both, None));
+        assert_eq!(js_jit_from(&both, None), Some(false));
         assert!(initial_urls_from(both.into_iter()).is_empty());
     }
 

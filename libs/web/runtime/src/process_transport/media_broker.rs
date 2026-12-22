@@ -1020,6 +1020,8 @@ struct SiteSession {
     delivered: Option<i64>,
     /// A resync happened and the stream has decoded nothing since.
     recovering: bool,
+    /// A failure of a call that answers nothing (`set_playback_state`), for the page's next poll.
+    failed: Option<MediaDecodeError>,
     closed: bool,
 }
 
@@ -1175,17 +1177,20 @@ impl MediaDecoderSession for SiteSession {
 
     fn set_playback_state(&mut self, playing: bool, volume: f32, muted: bool, rate: f64) {
         (self.playback, self.playback_due) = (Some((playing, volume, muted, rate)), true);
-        // A paused player stops polling, so the state goes now. A failure shows at the next poll.
-        let _ = self.drive(Self::control);
+        // A paused player stops polling, so the state goes now. A failure waits for the next poll.
+        if let Err(error) = self.drive(Self::control) { self.failed.get_or_insert(error); }
     }
 
     fn poll_video_frames(&mut self, out: &mut Vec<VideoFrameSurface>) -> std::result::Result<(), MediaDecodeError> {
         if self.closed { return Ok(()); }
+        if let Some(error) = self.failed.take() { return Err(error); }
         self.drive(|session| {
             session.deliver()?;
             session.poll(out)
         })
     }
+
+    fn take_error(&mut self) -> Option<MediaDecodeError> { self.failed.take() }
 
     fn audio_clock(&self) -> Option<AudioClockSnapshot> { self.clock }
     fn video_eos_reached(&self) -> bool { self.eos }
@@ -1253,7 +1258,7 @@ impl MediaDecodeBackend for SiteBackend {
             stream: Arc::new(SiteStream { id: stream.id, revision: AtomicU32::new(stream.revision) }),
             video: Track::new(self.budgets.0), audio: Track::new(self.budgets.1), seek: None, flush: None,
             base_generation: clock.map_or(0, |c| c.generation), playback: None, playback_due: false, clock, eos: false,
-            delivered: None, recovering: false, closed: false,
+            delivered: None, recovering: false, failed: None, closed: false,
         }))
     }
 }
@@ -1517,6 +1522,8 @@ pub(super) mod tests {
         pub(in crate::process_transport) taps_cleared: u32,
         ready: Vec<VideoFrameSurface>,
         close_next_push: bool,
+        /// The host opens no decoder.
+        refuse_sessions: bool,
         flushes: Vec<(u64, i64)>,
         playback: Vec<bool>,
         /// The wake each session was created with.
@@ -1530,6 +1537,7 @@ pub(super) mod tests {
         fn capabilities(&self) -> MediaCodecSupport { MediaCodecSupport { aac: true, ..Default::default() } }
         fn create_session(&self, _: VideoHandle, wake: WakeFn) -> std::result::Result<Box<dyn MediaDecoderSession>, MediaDecodeError> {
             let mut log = self.0.lock().unwrap();
+            if log.refuse_sessions { return Err(MediaDecodeError::DecodeFailed("no decoder".into())); }
             log.sessions += 1;
             log.wakes.push(wake);
             Ok(Box::new(Session(self.0.clone())))
@@ -1964,6 +1972,28 @@ pub(super) mod tests {
         rig.log.lock().unwrap().close_next_push = true;
         session.push_video(video_packets(&[160]).remove(0)).unwrap();
         assert_eq!(session.poll_video_frames(&mut more), Err(MediaDecodeError::Closed));
+    }
+
+    /// A failure of a call that answers nothing reaches the page: its next poll, or `take_error`.
+    #[test]
+    fn a_failed_playback_state_reaches_the_page() {
+        let rig = Rig::new();
+        let site = Site::new(&rig, 1);
+        let mut session = site.backend.create_session(VideoHandle(5), Arc::new(|| {})).unwrap();
+        session.configure_video(config(), 1).unwrap();
+        session.set_playback_state(true, 1.0, false, 1.0);
+        assert!(session.take_error().is_none());
+        // The host forgets the stream and opens no decoder again.
+        site.authority.cancels.lock().unwrap().remove(&(1, MEDIA_LIFETIME)).unwrap().cancel();
+        rig.log.lock().unwrap().refuse_sessions = true;
+        site.requests();
+        for take in [true, false] {
+            session.set_playback_state(false, 1.0, false, 1.0);
+            assert_eq!(site.requests(), [MEDIA_CONTROL, MEDIA_CREATE], "the stream is created anew, and refused");
+            let failed = if take { session.take_error() } else { session.poll_video_frames(&mut Vec::new()).err() };
+            assert!(matches!(&failed, Some(MediaDecodeError::DecodeFailed(e)) if e.ends_with("no decoder")), "{failed:?}");
+            assert!(session.take_error().is_none() && site.requests().is_empty(), "reported once, from the page's side");
+        }
     }
 
     #[test]

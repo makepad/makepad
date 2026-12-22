@@ -1497,6 +1497,61 @@ mod tests {
         Entry::new(key, &[], &wire, &res, || Arc::from(res.body.as_slice()), false, at, at)
     }
 
+    /// `MAKEPAD_HTTP_CACHE_BENCH=1`: a launch's reopen of an encrypted profile
+    /// whose index is full (512 responses with typical headers).
+    #[test]
+    fn full_index_reopen_timings() -> paged::Result<()> {
+        if std::env::var_os("MAKEPAD_HTTP_CACHE_BENCH").is_none() {
+            return Ok(());
+        }
+        let root = std::env::temp_dir().join(format!("makepad-http-cache-bench-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root)?;
+        let _key = paged::enable_encryption(&root, [0x42; 32])?;
+        {
+            let profile = storage::profile(&root)?;
+            let network = ProfileNetwork::attach(&Arc::new(SharedCookieJar::in_memory()), &profile, true)?;
+            let mut cache = network.cache.lock().unwrap();
+            for i in 0..DEFAULT_CACHE_MAX_ENTRIES {
+                let k = key(&format!("static/chunk-{i:04}.{:016x}.js?v={i}", (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)));
+                let etag = format!("\"{:032x}\"", i as u128 * 0x2545_f491_4f6c_dd1d);
+                let length = (4096 + i * 37).to_string();
+                let fields = [
+                    ("Cache-Control", "public, max-age=31536000, immutable"), ("Content-Type", "application/javascript; charset=utf-8"),
+                    ("ETag", &etag), ("Last-Modified", "Tue, 15 Dec 2026 08:00:00 GMT"), ("Vary", "Accept-Encoding, Origin"),
+                    ("Content-Length", &length), ("Access-Control-Allow-Origin", "*"), ("Timing-Allow-Origin", "*"),
+                    ("Server", "edge"), ("X-Content-Type-Options", "nosniff"),
+                ];
+                cache.record(&k, &[], entry(&k, &fields, 4096 + i * 37, now_secs()), None, 0);
+            }
+            drop(cache);
+            network.flush_cache()?;
+        }
+        let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3;
+        for round in 0..3 {
+            // the rows alone (pages read and decrypted), then the whole index, each from a cold profile
+            let start = std::time::Instant::now();
+            let profile = storage::profile(&root)?;
+            let db = storage::database(&profile, b"http-cache", b"responses-v1")?;
+            let view = db.snapshot()?;
+            let mut cursor = view.scan(Included(b"e"), Excluded(b"f"), Direction::Next)?;
+            let mut rows = 0;
+            while cursor.next_row(&view)?.is_some() { rows += 1; }
+            let scanned = start.elapsed();
+            drop((cursor, view, db, profile));
+            let start = std::time::Instant::now();
+            let profile = storage::profile(&root)?;
+            let opened = start.elapsed();
+            let cache = HttpCache::open(&profile)?;
+            let indexed = start.elapsed() - opened;
+            assert_eq!((rows, cache.stats().entries), (DEFAULT_CACHE_MAX_ENTRIES, DEFAULT_CACHE_MAX_ENTRIES));
+            eprintln!("HTTP cache reopen {round}: profile {:.2} ms, index of {rows} {:.2} ms (a cold profile and its rows alone {:.2} ms)",
+                ms(opened), ms(indexed), ms(scanned));
+        }
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
     #[test]
     fn failed_batch_retries_live_rows_and_a_fresh_client_can_clear_the_profile() -> paged::Result<()> {
         let fs = Arc::new(paged::FaultInjectingFs::new());

@@ -80,7 +80,11 @@ impl WebView {
     /// active tab (native engine).
     pub fn media_command(&mut self, cx: &mut Cx, command: crate::media_ui::MediaUiCommand) {
         use crate::media_ui::MediaUiCommand as C;
-        let (Some(native), Some(id)) = (&mut self.native, self.tabs.active_id()) else { return };
+        let Some(id) = self.tabs.active_id() else { return };
+        let Some(native) = &mut self.native else {
+            if command == C::ToggleMute { self.toggle_tab_mute(cx, id); }
+            return;
+        };
         let surface = &mut self.native_surface;
         match command {
             C::Prompt(choice) => native.respond_media_permission(cx, surface, id, choice),
@@ -95,7 +99,16 @@ impl WebView {
 
     /// Mutes or unmutes any tab (its speaker in the strip).
     pub fn toggle_tab_mute(&mut self, cx: &mut Cx, id: TabId) {
-        let Some(native) = &mut self.native else { return };
+        let Some(native) = &mut self.native else {
+            if self.opening == Some(super::EngineMode::Native) {
+                if let Some(tab) = self.tabs.tabs.iter_mut().find(|t| t.id == id) {
+                    tab.muted = !tab.muted;
+                    tab.speaker = tab.muted;
+                    self.notify(cx);
+                }
+            }
+            return;
+        };
         native.toggle_tab_mute(cx, &mut self.native_surface, id);
         self.after_native(cx);
         self.notify(cx);

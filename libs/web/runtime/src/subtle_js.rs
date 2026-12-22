@@ -13,7 +13,7 @@ use crypto::{
 };
 use makepad_js::error::JsResult;
 use makepad_js::vm::Vm;
-use makepad_js::{GcTracer, HostClassId, JsContext, JsException, JsValue, ObjId, PropFlags};
+use makepad_js::{GcTracer, HostClassId, JsContext, JsException, JsValue, ObjId};
 use makepad_web_crypto as crypto;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{
@@ -181,8 +181,6 @@ pub(crate) struct CryptoState {
     engine: crypto::SubtleEngine,
     key_class: Option<HostClassId>,
     subtle_class: Option<HostClassId>,
-    /// The `randomUUID` the `Crypto` operation forwards to once its receiver is checked.
-    random_uuid: Option<ObjId>,
     // Wrappers are weak here. The VM's finalizer removes their records, while
     // in-flight jobs and structured clones retain their own Arc.
     keys: HashMap<u64, Arc<StoredCryptoKey>>,
@@ -201,9 +199,6 @@ impl CryptoState {
         for &(crypto, subtle) in &self.singletons {
             tr.mark_obj(crypto);
             tr.mark_obj(subtle)
-        }
-        if let Some(f) = self.random_uuid {
-            tr.mark_obj(f)
         }
         for (cap, _) in self.caps.values() {
             cap.trace(tr)
@@ -243,26 +238,8 @@ impl CryptoState {
 }
 pub(crate) fn install(vm: &mut Vm, h: &mut WebHost) {
     let Some(obj) = h.frames.crypto_slot.and_then(|slot| h.nav_slots[slot].as_obj()) else { return };
-    let proto = crate::js_host::nonconstructible(vm, h, "Crypto", "");
-    vm.set_object_proto(obj, Some(proto));
-    for name in ["getRandomValues", "randomUUID"] {
-        let atom = vm.atoms.intern(name);
-        let v = own(vm, obj, name);
-        vm.delete_own(obj, atom);
-        vm.define_value(proto, atom, v, PropFlags::DEFAULT);
-    }
-    h.sub.crypto.random_uuid = own(vm, proto, "randomUUID").as_obj();
-    method(vm, proto, "randomUUID", 0, |cx, t, _| {
-        let original = with_host(cx, |vm, h| {
-            if !t.as_obj().is_some_and(|o| h.sub.crypto.singletons.iter().any(|s| s.0 == o)) {
-                return Err(vm.type_error("Expected Crypto"));
-            }
-            h.sub.crypto.random_uuid.ok_or_else(|| vm.type_error("Expected Crypto"))
-        })?;
-        cx.call(JsValue::from_obj(original), t, &[])
-    });
-    let secure = makepad_web_net::is_potentially_trustworthy(&h.page.url) || h.page.is_file;
-    if !secure {
+    let proto = h.proto(vm, "Crypto");
+    if !crate::platform_js::secure_context(h) {
         h.sub.crypto.singletons.push((obj, obj));
         return;
     }
@@ -326,8 +303,11 @@ pub(crate) fn install_realm(vm: &mut Vm, h: &mut WebHost, cloned: impl Fn(ObjId)
     let secure = crate::frames_nav::realm_doc(vm, h).is_some_and(|doc| h.doc_policy(doc).secure);
     let Some(class) = h.sub.crypto.subtle_class.filter(|_| secure) else {
         if h.sub.crypto.subtle_class.is_some() {
-            let (proto, subtle) = (h.proto(vm, "Crypto"), vm.atoms.intern("subtle"));
-            vm.delete_own(proto, subtle);
+            let proto = h.proto(vm, "Crypto");
+            for name in ["subtle", "randomUUID"] {
+                let key = vm.atoms.intern(name);
+                vm.delete_own(proto, key);
+            }
             for name in ["SubtleCrypto", "CryptoKey"] {
                 let name = vm.atoms.intern(name);
                 vm.delete_own(vm.global, name);

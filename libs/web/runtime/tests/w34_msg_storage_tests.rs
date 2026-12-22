@@ -112,6 +112,140 @@ fn eval(page: &mut PageSession, source: &str) -> String {
     }).expect("EvalResult")
 }
 
+fn storage_page(url: &str, config: RuntimeConfig) -> PageSession {
+    let mut page = PageSession::with_transport(Size::new(320., 240.), config, MockTransport::default());
+    page.handle_command(PageCommand::LoadHtml { base_url: url.into(), html: "<!doctype html><body>".into() }, &mut FixedTextMeasurer);
+    page
+}
+
+#[test]
+fn storage_checks_the_receiver_and_arity_before_domstring_conversion() {
+    let mut page = storage_page("https://storage.test/", RuntimeConfig::default());
+    assert_eq!(eval(&mut page, r#"
+        function check(s) {
+            let conversions = 0;
+            const arg = {toString() { conversions++; return "state" }};
+            for (const invalid of [() => s.key(), () => s.getItem(), () => s.removeItem(),
+                    () => s.setItem(), () => s.setItem(arg), () => s.setItem.call({}, arg, arg)]) {
+                try { invalid(); return "accepted" } catch (e) { if (!(e instanceof TypeError)) throw e }
+            }
+            if (conversions || s.length) return "coerced";
+            if (s.getItem("state") !== null || s.state !== undefined || "state" in s) return "absent";
+            s.setItem(undefined, undefined);
+            if (s.key(0) !== "undefined" || s.getItem("undefined") !== "undefined") return "explicit";
+            s.clear();
+            s.setItem(arg, null);
+            s[9] = false;
+            s.length = "count";
+            s.getItem = "get";
+            s.toString = "str";
+            const keys = [];
+            for (const k in s) if (Object.hasOwn(s, k)) keys.push(k);
+            if (Object.keys(s).sort().join() !== "9,state" || keys.sort().join() !== "9,state") return "keys";
+            if (s.length !== 5 || s.getItem("getItem") !== "get" || s.getItem("length") !== "count"
+                || s.getItem("toString") !== "str" || typeof s.toString !== "function") return "shadowed";
+            if (s.state !== "null" || s[9] !== "false" || !("state" in s) || conversions !== 1) return "value";
+            delete s.state;
+            return s.key(s.length) === null && s.getItem("state") === null && !("state" in s);
+        }
+        [check(localStorage), check(sessionStorage)].join()
+    "#), "true,true");
+}
+
+#[test]
+fn storage_events_follow_the_receiving_area_including_named_deletes() {
+    let mut page = storage_page("https://storage.test/", RuntimeConfig::default());
+    eval(&mut page, r#"
+        const frame = document.body.appendChild(document.createElement("iframe"));
+        const area = frame.contentWindow.localStorage;
+        const seen = [];
+        onstorage = e => seen.push([e.key, e.oldValue, e.newValue, e.url, e.storageArea === localStorage].join("|"));
+        Storage.prototype.setItem.call(area, "k", "v");
+        delete area.k;
+        delete area.k;
+    "#);
+    page.advance_time(Duration::ZERO, true, &mut FixedTextMeasurer);
+    assert_eq!(eval(&mut page, "seen.join()"), "k||v|about:blank|true,k|v||about:blank|true");
+    // A queued task belongs to the old document, even if its iframe element is reused.
+    eval(&mut page, r#"
+        seen.length = 0;
+        localStorage.first = "old";
+        frame.remove();
+        document.body.appendChild(frame);
+        frame.contentWindow.addEventListener("storage", e => seen.push(e.key));
+        localStorage.second = "current";
+    "#);
+    page.advance_time(Duration::ZERO, true, &mut FixedTextMeasurer);
+    assert_eq!(eval(&mut page, "seen.join()"), "second");
+}
+
+#[test]
+fn opaque_documents_cannot_obtain_storage() {
+    let mut page = storage_page("data:text/html,opaque", RuntimeConfig::default());
+    assert_eq!(eval(&mut page, r#"
+        ["localStorage", "sessionStorage"].map(key => {
+            try { return typeof window[key] } catch (e) { return e.name }
+        }).join()
+    "#), "SecurityError,SecurityError");
+}
+
+#[test]
+fn local_storage_json_round_trips_verbatim_on_disk() {
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::temp_dir().join(format!("storage-json-{}-{nonce}", std::process::id()));
+    let open = || storage_page("https://storage.test/", RuntimeConfig {
+        shared_storage: Some(Arc::new(makepad_web_runtime::OriginStorage::profile(&root))),
+        ..Default::default()
+    });
+    let payload = r#"JSON.stringify({s:'\0\t\n"\\☕🚀\ud800', nested:[null, true]})"#;
+    let mut page = open();
+    assert_eq!(eval(&mut page, &format!("localStorage.state = {payload}; sessionStorage.temp = 1; true")), "true");
+    drop(page);
+    let mut page = open();
+    assert_eq!(eval(&mut page, &format!(r#"
+        const raw = localStorage.getItem('state');
+        raw === {payload} && raw === localStorage.state && JSON.stringify(JSON.parse(raw)) === raw && sessionStorage.temp === undefined
+    "#)), "true");
+    drop(page);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn document_cookie_checks_its_receiver_and_applies_cookie_attributes() {
+    let url = "https://cookies.test/path/page";
+    let jar = Arc::new(makepad_web_runtime::SharedCookieJar::in_memory());
+    assert!(jar.lock().unwrap().set_cookie(&Url::parse(url).unwrap(), "hidden=secret; Path=/; HttpOnly"));
+    let mut page = storage_page(url, RuntimeConfig { shared_cookies: Some(jar.clone()), ..Default::default() });
+    assert_eq!(eval(&mut page, r#"
+        const desc = Object.getOwnPropertyDescriptor(Document.prototype, "cookie");
+        let calls = 0;
+        const invalid = [desc.get, desc.set].map(fn => {
+            try { fn.call(document.body, {toString() { calls++; return "bad=1" }}); return "accepted" }
+            catch (e) { return e.name }
+        });
+        const detached = document.implementation.createHTMLDocument();
+        detached.cookie = "no=context";
+        [invalid.join(), calls, detached.cookie, document.cookie].join("|")
+    "#), "TypeError,TypeError|0||");
+    assert_eq!(eval(&mut page, r#"
+        document.cookie = "token=a=b==; dOmAiN=cookies.test; SeCuRe; PaTh=/path";
+        document.cookie = "empty=; path=/";
+        document.cookie = "hidden=leaked; path=/";
+        document.cookie = "other=1; domain=other.test";
+        document.cookie = "invalid=\0";
+        document.cookie = "too=" + "a".repeat(4096);
+        document.cookie = "different=1; path=/other";
+        document.cookie
+    "#), "token=a=b==; empty=");
+    let mut http = storage_page("http://cookies.test/path/page", RuntimeConfig { shared_cookies: Some(jar), ..Default::default() });
+    assert_eq!(eval(&mut http, "document.cookie = 'rejected=1; Secure'; document.cookie"), "empty=");
+    assert_eq!(eval(&mut page, r#"
+        document.cookie = "token=gone; path=/path; domain=cookies.test; mAx-AgE=0";
+        document.cookie = "empty=; path=/; eXpIrEs=Thu, 01 Jan 1970 00:00:00 GMT";
+        document.cookie
+    "#), "");
+}
+
 #[test]
 fn shared_indexed_db_keys_copy_the_selected_bytes_without_script_hooks() {
     let mut page = page("");

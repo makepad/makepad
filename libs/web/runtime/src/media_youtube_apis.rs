@@ -142,24 +142,7 @@ fn install_performance(vm: &mut Vm, h: &mut WebHost) {
         check_receiver(cx, t)?;
         with_host(cx, |vm, h| Ok(JsValue::number(now_in(h, receiver_realm(vm, h, t)))))
     });
-    // `[Replaceable] readonly attribute Performance performance`. Frames define their own value.
-    let key = vm.atoms.intern("performance");
-    let get = vm.new_native_fn("get performance", 0, |cx, t, _| {
-        let (vm, h) = host_parts(cx)?;
-        let (frame, window) = crate::frame_proxy::require_same_origin_window(vm, h, t)?;
-        if frame.is_none() { return Ok(h.window_performance); }
-        Ok(own(vm, window, "performance"))
-    }, false);
-    let set = vm.new_native_fn("set performance", 1, |cx, t, a| {
-        let (vm, h) = host_parts(cx)?;
-        let (_, window) = crate::frame_proxy::require_same_origin_window(vm, h, t)?;
-        field(vm, window, "performance", arg(a, 0));
-        Ok(JsValue::UNDEFINED)
-    }, false);
-    let flags = PropFlags(PropFlags::ENUMERABLE | PropFlags::CONFIGURABLE);
-    h.window_performance = perf_val;
-    vm.define_accessor(vm.global, key, get, true, flags);
-    vm.define_accessor(vm.global, key, set, false, flags);
+    field(vm, vm.global, "performance", perf_val);
 }
 
 // ----- Fullscreen & Picture-in-Picture -----
@@ -174,7 +157,8 @@ fn install_fullscreen_and_pip(vm: &mut Vm, h: &mut WebHost) {
     define_interface(vm, h, "PictureInPictureWindow", "EventTarget", illegal);
     let doc = h.proto(vm, "Document");
     for name in ["fullscreenElement", "webkitFullscreenElement", "webkitCurrentFullScreenElement"] {
-        accessor(vm, doc, name, Some(|cx, _, _| with_host(cx, |vm, h| {
+        accessor(vm, doc, name, Some(|cx, t, _| with_host(cx, |vm, h| {
+            h.document_receiver(vm, t)?;
             Ok(h.media.fullscreen_element.map_or(JsValue::NULL, |n| h.wrap_node(vm, n)))
         })), None);
     }
@@ -185,10 +169,12 @@ fn install_fullscreen_and_pip(vm: &mut Vm, h: &mut WebHost) {
     for name in ["requestFullscreen", "webkitRequestFullscreen", "webkitRequestFullScreen"] {
         method(vm, el, name, 0, request_fullscreen);
     }
-    accessor(vm, doc, "pictureInPictureEnabled", Some(|cx, t, _| with_dom_node(cx, t, |_, h, doc| {
+    accessor(vm, doc, "pictureInPictureEnabled", Some(|cx, t, _| with_host(cx, |vm, h| {
+        let doc = h.document_receiver(vm, t)?;
         Ok(JsValue::from_bool(h.media_playback.yt.pip_enabled && h.policy_allows(doc, "picture-in-picture")))
     })), None);
-    accessor(vm, doc, "pictureInPictureElement", Some(|cx, t, _| with_dom_node(cx, t, |vm, h, doc| {
+    accessor(vm, doc, "pictureInPictureElement", Some(|cx, t, _| with_host(cx, |vm, h| {
+        let doc = h.document_receiver(vm, t)?;
         let current = h.media_playback.yt.pip.filter(|&(n, _)| h.owner_document(n) == doc);
         Ok(current.map_or(JsValue::NULL, |(n, _)| h.wrap_node(vm, n)))
     })), None);
@@ -264,9 +250,10 @@ fn request_fullscreen(cx: &mut JsContext, t: JsValue, _: &[JsValue]) -> JsResult
     })
 }
 
-fn exit_fullscreen(cx: &mut JsContext, _: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
+fn exit_fullscreen(cx: &mut JsContext, t: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
     Capability::run(cx, |cx| {
-        let (_, h) = host_parts(cx)?;
+        let (vm, h) = host_parts(cx)?;
+        h.document_receiver(vm, t)?;
         if h.media.fullscreen_element.take().is_some() {
             h.dirty.style = true;
             h.dirty.layout = true;
@@ -278,6 +265,15 @@ fn exit_fullscreen(cx: &mut JsContext, _: JsValue, _: &[JsValue]) -> JsResult<Js
 }
 
 // ----- navigator.mediaSession & MediaMetadata -----
+
+/// The host class of each window's `navigator.mediaSession`, the one receiver of its members.
+const MEDIA_SESSION: &str = "MediaSession";
+
+/// WebIDL's receiver check for the members of `MediaSession`.
+fn check_media_session(vm: &mut Vm, t: JsValue) -> JsResult<()> {
+    let session = t.as_obj().and_then(|o| vm.host_data(o)).is_some_and(|(class, _)| vm.host_classes[class.0 as usize].name == MEDIA_SESSION);
+    if session { Ok(()) } else { Err(vm.type_error("Illegal invocation")) }
+}
 
 fn media_metadata_ctor(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
     let proto = new_proto(cx, "MediaMetadata")?;
@@ -299,18 +295,24 @@ fn media_metadata_ctor(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResul
 
 fn install_media_session(vm: &mut Vm, h: &mut WebHost) {
     define_interface(vm, h, "MediaMetadata", "", media_metadata_ctor);
-    let ms = define_interface(vm, h, "MediaSession", "", illegal);
+    let ms = define_interface(vm, h, MEDIA_SESSION, "", illegal);
     accessor(vm, ms, "metadata",
-        Some(|cx, _, _| with_host(cx, |_, h| {
+        Some(|cx, t, _| with_host(cx, |vm, h| {
+            check_media_session(vm, t)?;
             Ok(h.media_playback.yt.media_session_metadata.map_or(JsValue::NULL, JsValue::from_obj))
         })),
-        Some(|cx, _, a| with_host(cx, |_, h| {
+        Some(|cx, t, a| with_host(cx, |vm, h| {
+            check_media_session(vm, t)?;
             h.media_playback.yt.media_session_metadata = arg(a, 0).as_obj();
             Ok(JsValue::UNDEFINED)
         })));
     accessor(vm, ms, "playbackState",
-        Some(|cx, _, _| with_host(cx, |vm, h| Ok(vm.new_string(&h.media_playback.yt.media_session_playback_state)))),
-        Some(|cx, _, a| {
+        Some(|cx, t, _| with_host(cx, |vm, h| {
+            check_media_session(vm, t)?;
+            Ok(vm.new_string(&h.media_playback.yt.media_session_playback_state))
+        })),
+        Some(|cx, t, a| {
+            check_media_session(cx.vm, t)?;
             let s = cx.to_string(arg(a, 0))?.to_string();
             let (_, h) = host_parts(cx)?;
             if matches!(s.as_str(), "none" | "paused" | "playing") {
@@ -318,7 +320,8 @@ fn install_media_session(vm: &mut Vm, h: &mut WebHost) {
             }
             Ok(JsValue::UNDEFINED)
         }));
-    method(vm, ms, "setActionHandler", 2, |cx, _, a| {
+    method(vm, ms, "setActionHandler", 2, |cx, t, a| {
+        check_media_session(cx.vm, t)?;
         if a.is_empty() { return Err(cx.vm.type_error("setActionHandler requires action")); }
         let action = cx.to_string(a[0])?.to_string();
         let cb = arg(a, 1);
@@ -330,7 +333,8 @@ fn install_media_session(vm: &mut Vm, h: &mut WebHost) {
         }
         Ok(JsValue::UNDEFINED)
     });
-    method(vm, ms, "setPositionState", 0, |cx, _, a| {
+    method(vm, ms, "setPositionState", 0, |cx, t, a| {
+        check_media_session(cx.vm, t)?;
         let state = arg(a, 0);
         let mut read = |key| -> JsResult<Option<f64>> {
             if state.is_nullish() { return Ok(None); }
@@ -348,10 +352,11 @@ fn install_media_session(vm: &mut Vm, h: &mut WebHost) {
         };
         with_host(cx, |_, h| { h.media_playback.yt.position = value; Ok(JsValue::UNDEFINED) })
     });
-    method(vm, ms, "setCameraActive", 1, |_, _, _| Ok(JsValue::UNDEFINED));
-    method(vm, ms, "setMicrophoneActive", 1, |_, _, _| Ok(JsValue::UNDEFINED));
+    method(vm, ms, "setCameraActive", 1, |cx, t, _| check_media_session(cx.vm, t).map(|()| JsValue::UNDEFINED));
+    method(vm, ms, "setMicrophoneActive", 1, |cx, t, _| check_media_session(cx.vm, t).map(|()| JsValue::UNDEFINED));
 
-    let session = vm.alloc_ordinary(Some(ms));
+    let class = vm.register_host_class(MEDIA_SESSION);
+    let session = vm.alloc_host_object(Some(ms), class, 0, vec![]);
     crate::navigator_js::navigator_getter(vm, h, "mediaSession", JsValue::from_obj(session));
 }
 

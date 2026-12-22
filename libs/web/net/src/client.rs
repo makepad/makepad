@@ -82,31 +82,54 @@ fn sf_boolean(value: bool) -> &'static str {
     if value { "?1" } else { "?0" }
 }
 
+/// What the request's client shows when the request is sent: the `devicePixelRatio` and
+/// `prefers-color-scheme` its document reports, which `DPR`, `Sec-CH-DPR` and
+/// `Sec-CH-Prefers-Color-Scheme` repeat (RFC 8942).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ClientDisplay {
+    /// CSS pixels to device pixels. A ratio that is not finite and positive sends no DPR.
+    pub device_pixel_ratio: f32,
+    pub prefers_dark: bool,
+}
+
+impl Default for ClientDisplay {
+    fn default() -> Self {
+        Self { device_pixel_ratio: 1., prefers_dark: false }
+    }
+}
+
+impl ClientDisplay {
+    fn dpr(self) -> Option<String> {
+        let ratio = self.device_pixel_ratio;
+        (ratio.is_finite() && ratio > 0.).then(|| ratio.to_string())
+    }
+}
+
 /// A client hint: its field, whether only `Accept-CH` enables it, and its value.
-type Hint = (&'static str, bool, fn(&ClientProfile, &UaClientHints) -> Option<String>);
+type Hint = (&'static str, bool, fn(&UaClientHints, ClientDisplay) -> Option<String>);
 /// The hints in the order Chromium lists them on a navigation.
 const HINTS: [Hint; 21] = [
     ("device-memory", true, |_, _| Some(UaClientHints::DEVICE_MEMORY.to_string())),
-    ("dpr", true, |profile, _| profile.device_pixel_ratio.clone()),
+    ("dpr", true, |_, display| display.dpr()),
     ("rtt", true, |_, _| Some(UaClientHints::RTT_MS.to_string())),
     ("downlink", true, |_, _| Some(UaClientHints::DOWNLINK_MBPS.to_string())),
     ("ect", true, |_, _| Some(UaClientHints::EFFECTIVE_TYPE.into())),
     ("sec-ch-device-memory", true, |_, _| Some(UaClientHints::DEVICE_MEMORY.to_string())),
-    ("sec-ch-dpr", true, |profile, _| profile.device_pixel_ratio.clone()),
-    ("sec-ch-ua", false, |_, ua| Some(UaClientHints::brands_header(ua.ua_brands()))),
-    ("sec-ch-ua-mobile", false, |_, ua| Some(sf_boolean(ua.ua_mobile).into())),
-    ("sec-ch-ua-full-version", true, |_, ua| Some(format!("{:?}", ua.ua_full_version))),
-    ("sec-ch-ua-arch", true, |_, ua| Some(format!("{:?}", ua.ua_arch))),
-    ("sec-ch-ua-platform", false, |_, ua| Some(format!("{:?}", ua.ua_platform))),
-    ("sec-ch-ua-platform-version", true, |_, ua| Some(format!("{:?}", ua.ua_platform_version))),
-    ("sec-ch-ua-model", true, |_, ua| Some(format!("{:?}", ua.ua_model))),
-    ("sec-ch-ua-bitness", true, |_, ua| Some(format!("{:?}", ua.ua_bitness))),
-    ("sec-ch-ua-wow64", true, |_, ua| Some(sf_boolean(ua.ua_wow64).into())),
-    ("sec-ch-ua-full-version-list", true, |_, ua| Some(UaClientHints::brands_header(ua.ua_full_version_list()))),
-    ("sec-ch-ua-form-factors", true, |_, ua| {
+    ("sec-ch-dpr", true, |_, display| display.dpr()),
+    ("sec-ch-ua", false, |ua, _| Some(UaClientHints::brands_header(ua.ua_brands()))),
+    ("sec-ch-ua-mobile", false, |ua, _| Some(sf_boolean(ua.ua_mobile).into())),
+    ("sec-ch-ua-full-version", true, |ua, _| Some(format!("{:?}", ua.ua_full_version))),
+    ("sec-ch-ua-arch", true, |ua, _| Some(format!("{:?}", ua.ua_arch))),
+    ("sec-ch-ua-platform", false, |ua, _| Some(format!("{:?}", ua.ua_platform))),
+    ("sec-ch-ua-platform-version", true, |ua, _| Some(format!("{:?}", ua.ua_platform_version))),
+    ("sec-ch-ua-model", true, |ua, _| Some(format!("{:?}", ua.ua_model))),
+    ("sec-ch-ua-bitness", true, |ua, _| Some(format!("{:?}", ua.ua_bitness))),
+    ("sec-ch-ua-wow64", true, |ua, _| Some(sf_boolean(ua.ua_wow64).into())),
+    ("sec-ch-ua-full-version-list", true, |ua, _| Some(UaClientHints::brands_header(ua.ua_full_version_list()))),
+    ("sec-ch-ua-form-factors", true, |ua, _| {
         Some(ua.ua_form_factors.iter().map(|s| format!("{s:?}")).collect::<Vec<_>>().join(", "))
     }),
-    ("sec-ch-prefers-color-scheme", true, |profile, _| profile.sec_ch_prefers_color_scheme.clone()),
+    ("sec-ch-prefers-color-scheme", true, |_, display| Some(if display.prefers_dark { "dark" } else { "light" }.into())),
     ("sec-ch-prefers-reduced-motion", true, |_, _| Some("no-preference".into())),
     ("sec-ch-prefers-reduced-transparency", true, |_, _| Some("no-preference".into())),
 ];
@@ -161,11 +184,11 @@ impl AcceptedHints {
     }
 
     /// A retry must be able to supply a critical hint missing from the first request.
-    pub(crate) fn needs_restart(self, profile: &ClientProfile, sent: &Headers, response: &Headers) -> bool {
+    pub(crate) fn needs_restart(self, profile: &ClientProfile, display: ClientDisplay, sent: &Headers, response: &Headers) -> bool {
         let Some(critical) = Self::parse(response, "critical-ch") else { return false };
         let Some(ua) = profile.ua_client_hints.as_ref() else { return false };
         HINTS.iter().enumerate().any(|(i, (name, _, value))| {
-            self.0[i] && critical.0[i] && !has(sent, name) && value(profile, ua).is_some()
+            self.0[i] && critical.0[i] && !has(sent, name) && value(ua, display).is_some()
         })
     }
 }
@@ -178,11 +201,6 @@ pub struct ClientProfile {
     /// Send `Sec-Fetch-*` on requests to potentially trustworthy URLs.
     pub send_fetch_metadata: bool,
     pub ua_client_hints: Option<UaClientHints>,
-    /// The `Sec-CH-Prefers-Color-Scheme` value (`dark` or `light`), sent by the Chromium profile
-    /// to origins that ask for it. `None` sends nothing.
-    pub sec_ch_prefers_color_scheme: Option<String>,
-    /// CSS pixels to device pixels, serialized once for DPR and Sec-CH-DPR.
-    pub device_pixel_ratio: Option<String>,
 }
 impl ClientProfile {
     pub fn safari_macos() -> Self {
@@ -192,8 +210,6 @@ impl ClientProfile {
             accept_language: SAFARI_ACCEPT_LANGUAGE.into(),
             send_fetch_metadata: true,
             ua_client_hints: None,
-            sec_ch_prefers_color_scheme: None,
-            device_pixel_ratio: None,
         }
     }
     pub fn chromium_macos(major_version: u32) -> Self {
@@ -209,20 +225,7 @@ impl ClientProfile {
                 ua_platform_version: "15.3.0", ua_model: "", ua_wow64: false, ua_mobile: false,
                 ua_form_factors: &["Desktop"],
             }),
-            sec_ch_prefers_color_scheme: None,
-            device_pixel_ratio: Some("1".into()),
         }
-    }
-    /// The user's colour scheme (`light` or `dark`) for `Sec-CH-Prefers-Color-Scheme`, so
-    /// servers that ask for it render the matching theme.
-    pub fn with_prefers_color_scheme(mut self, scheme: &str) -> Self {
-        self.sec_ch_prefers_color_scheme = Some(scheme.trim().trim_matches('"').into());
-        self
-    }
-
-    pub fn with_device_pixel_ratio(mut self, ratio: f32) -> Self {
-        self.device_pixel_ratio = (ratio.is_finite() && ratio > 0.).then(|| ratio.to_string());
-        self
     }
 }
 impl Default for ClientProfile {
@@ -454,6 +457,7 @@ pub(crate) fn mode_token(mode: RequestMode) -> &'static str {
 
 pub(crate) struct BrowserHeaders<'a> {
     pub accepted_hints: AcceptedHints,
+    pub display: ClientDisplay,
     pub destination: RequestDestination,
     pub mode: RequestMode,
     pub sec_fetch_site: &'a str,
@@ -554,7 +558,7 @@ impl ClientProfile {
         let mut hints: Headers = self.ua_client_hints.as_ref().filter(|_| secure).map_or_else(Headers::new, |ua| {
             HINTS.iter().zip(h.accepted_hints.0)
                 .filter(|((name, opt_in, _), accepted)| (!opt_in || *accepted) && !has(&author, name))
-                .filter_map(|((name, _, value), _)| value(self, ua).map(|value| (name.to_string(), value)))
+                .filter_map(|((name, _, value), _)| value(ua, h.display).map(|value| (name.to_string(), value)))
                 .collect()
         });
         let user_agent = ua.filter(|_| !has(&author, "User-Agent")).map(|value| field("User-Agent", value));
@@ -618,7 +622,7 @@ mod tests {
                 method: "GET".into(), url: Url::parse("https://example.test/").unwrap(), headers, body: Vec::new(),
             };
             profile.assemble_headers(&mut wire, super::BrowserHeaders {
-                accepted_hints: Default::default(), destination: RequestDestination::Document, mode: RequestMode::Navigate,
+                accepted_hints: Default::default(), display: Default::default(), destination: RequestDestination::Document, mode: RequestMode::Navigate,
                 sec_fetch_site: "none", user_activated: true, referer: None, origin: None, jar_cookie: Some("jar"),
                 redirected: false, storage_access: false,
             });
@@ -642,44 +646,46 @@ mod tests {
         }
     }
     #[test]
-    fn client_profile_emits_sec_ch_prefers_color_scheme_on_secure_chromium_requests() {
+    fn display_hints_follow_each_request_on_secure_chromium_requests() {
         let secure = Url::parse("https://hints.test/").unwrap();
         let plain = Url::parse("http://hints.test/").unwrap();
         let mut mock = MockTransport::default();
         for url in [&secure, &plain] {
             let mut response = RawHttpResponse::new(200, []);
             response.headers = vec![
-                ("Accept-CH".into(), "Sec-CH-Prefers-Color-Scheme".into()), ("Cache-Control".into(), "no-store".into()),
+                ("Accept-CH".into(), "Sec-CH-Prefers-Color-Scheme, DPR, Sec-CH-DPR".into()), ("Cache-Control".into(), "no-store".into()),
             ];
             mock.insert("GET", url, response);
         }
         let mut client = FetchClient::new(mock);
-        let hint = |client: &FetchClient<MockTransport>| {
+        client.profile = ClientProfile::chromium_macos(158);
+        let mut send = |url: &Url, destination, device_pixel_ratio, prefers_dark| {
+            let request = match destination {
+                RequestDestination::Document => FetchRequest::get(url.clone()),
+                _ => FetchRequest::no_cors(url.clone(), url.origin()),
+            };
+            let display = ClientDisplay { device_pixel_ratio, prefers_dark };
+            client.fetch_with_meta(request, FetchMetadata { destination, display, ..Default::default() }).unwrap();
             let last = client.transport.requests().pop().unwrap();
-            let hint = values(&last.headers, "sec-ch-prefers-color-scheme").next().map(str::to_owned);
-            hint
+            ["sec-ch-prefers-color-scheme", "dpr", "sec-ch-dpr"].map(|name| values(&last.headers, name).next().unwrap_or("-")).join(" ")
         };
-        assert_eq!(ClientProfile::chromium_macos(158).sec_ch_prefers_color_scheme, None, "default chromium sends no hint");
-        assert_eq!(ClientProfile::safari_macos().sec_ch_prefers_color_scheme, None, "default safari sends no hint");
-        client.profile = ClientProfile::chromium_macos(158).with_prefers_color_scheme("dark");
-        client.fetch(FetchRequest::get(secure.clone())).unwrap();
-        assert_eq!(hint(&client), None, "the origin has not asked yet");
-        client.fetch(FetchRequest::get(secure.clone())).unwrap();
-        assert_eq!(hint(&client).as_deref(), Some("dark"), "secure chromium navigation");
-        let names: Vec<String> = client.transport.requests().pop().unwrap().headers.into_iter().map(|(k, _)| k).collect();
+        let document = RequestDestination::Document;
+        assert_eq!(send(&secure, document, 2., true), "- - -", "the origin has not asked yet");
+        assert_eq!(send(&secure, document, 2., true), "dark 2 2", "secure chromium navigation");
+        assert_eq!(send(&secure, RequestDestination::Image, 1., false), "light 1 1", "each subresource reads its own");
+        assert_eq!(send(&secure, RequestDestination::Image, f32::NAN, true), "dark - -", "no ratio, no DPR");
+        assert_eq!(send(&plain, document, 2., true), "- - -", "insecure request");
+        let names: Vec<String> = {
+            send(&secure, document, 2., true);
+            client.transport.requests().pop().unwrap().headers.into_iter().map(|(k, _)| k).collect()
+        };
         let at = |n: &str| names.iter().position(|k| k == n).unwrap();
         assert_eq!(at("sec-ch-prefers-color-scheme"), at("sec-ch-ua-platform") + 1, "hint joins the client hints");
-        client.fetch_with_meta(FetchRequest::no_cors(secure.clone(), secure.origin()), FetchMetadata {
-            destination: RequestDestination::Image, ..Default::default()
-        }).unwrap();
-        assert_eq!(hint(&client).as_deref(), Some("dark"), "secure chromium subresource");
-        client.fetch(FetchRequest::get(plain)).unwrap();
-        assert_eq!(hint(&client), None, "insecure request");
-        client.profile = ClientProfile::chromium_macos(158).with_prefers_color_scheme("\"light\"");
-        client.fetch(FetchRequest::get(secure.clone())).unwrap();
-        assert_eq!(hint(&client).as_deref(), Some("light"), "the value is a token, not a string");
-        client.profile = ClientProfile::safari_macos().with_prefers_color_scheme("dark");
-        client.fetch(FetchRequest::get(secure)).unwrap();
-        assert_eq!(hint(&client), None, "safari sends no client hints");
+        client.profile = ClientProfile::safari_macos();
+        let display = ClientDisplay { device_pixel_ratio: 2., prefers_dark: true };
+        client.fetch_with_meta(FetchRequest::get(secure), FetchMetadata { destination: document, display, ..Default::default() }).unwrap();
+        let last = client.transport.requests().pop().unwrap();
+        let hinted = |name: &str| name.to_ascii_lowercase().starts_with("sec-ch-") || name.eq_ignore_ascii_case("dpr");
+        assert!(!last.headers.iter().any(|(k, _)| hinted(k)), "safari sends no client hints");
     }
 }

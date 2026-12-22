@@ -70,11 +70,13 @@ pub(crate) fn install(vm: &mut Vm, h: &WebHost) {
         h.raf_queue.push_back((id, cb.as_obj().unwrap(), None));
         Ok(JsValue::number(f64::from(id)))
     });
-    method(vm, vm.global, "cancelAnimationFrame", 1, |cx, _, a| {
-        let id = cx.to_integer(arg(a, 0))? as u32;
+    method(vm, vm.global, "cancelAnimationFrame", 1, |cx, t, a| {
+        let (frame, _) = with_host(cx, |vm, h| crate::frame_proxy::require_same_origin_window(vm, h, t))?;
+        crate::dom_bindings::require_args(cx, a, 1)?;
+        let id = cx.to_uint32(a[0])?;
         let (_, h) = host_parts(cx)?;
-        h.raf_queue.retain(|p| p.0 != id);
-        h.raf_running.retain(|p| p.0 != id);
+        h.raf_queue.retain(|p| p.0 != id || p.2 != frame);
+        h.raf_running.retain(|p| p.0 != id || p.2 != frame);
         Ok(JsValue::UNDEFINED)
     });
     let io=h.bootstrap_root_proto("IntersectionObserver");
@@ -119,35 +121,6 @@ pub(crate) fn install(vm: &mut Vm, h: &WebHost) {
         let (vm, h) = host_parts(cx)?;
         let id = ObserverId(h.receiver_id(vm, t, HostClass::MutationObserver)?);
         Ok(records(vm, h, id))
-    });
-    method(vm, vm.global, "getComputedStyle", 1, |cx, _, a| {
-        // The pseudo-element rides in bits 32..36 of the id.
-        let pseudo = match arg(a, 1) {
-            v if v.is_undefined() || v.is_null() => 0,
-            v => match cx.to_string(v)?.to_ascii_lowercase().as_str() {
-                "::before" | ":before" => 1,
-                "::after" | ":after" => 2,
-                "::first-line" | ":first-line" => 4,
-                "::first-letter" | ":first-letter" => 5,
-                "::marker" => 6,
-                "::placeholder" => 7,
-                "::selection" => 8,
-                "::backdrop" => 9,
-                p if p.starts_with(':') => 3,
-                _ => 0,
-            },
-        };
-        let (vm, h) = host_parts(cx)?;
-        let el = arg(a, 0);
-        let n = h.node(vm, el, HostClass::Node)?;
-        if h.page.dom.element_data(n).is_none() {
-            return Err(vm.type_error("Expected an element"));
-        }
-        let target = h.alloc(vm, HostClass::ComputedStyle, u64::from(n.0.get()) | pseudo << 32, vec![el]);
-        vm.temp_roots.push(target);
-        let proxy = vm.alloc_proxy(target.as_obj(), Some(h.realm_intrinsics(vm).computed_style_handler), false, false);
-        vm.temp_roots.pop();
-        Ok(JsValue::from_obj(proxy))
     });
     let p = h.bootstrap_root_proto("ComputedCSSStyleDeclaration");
     method(vm, p, "getPropertyValue", 1, |cx, t, a| {

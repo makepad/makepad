@@ -312,7 +312,7 @@ impl GcHeap {
     }
 
     #[inline]
-    pub(crate) fn is_ill_formed(&self, id: StrId) -> bool {
+    pub fn is_ill_formed(&self, id: StrId) -> bool {
         !self.ill_formed.is_empty() && self.ill_formed.contains_key(&id.0)
     }
 

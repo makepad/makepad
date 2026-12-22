@@ -148,7 +148,7 @@ impl NativeBackend {
         let init = RendererInitConfig {
             fetch_favicons: true,
             #[cfg(makepad_os)]
-            max_js_heap_bytes: 256 << 20,
+            max_js_heap_bytes: js_heap_limit(makepad_platform::system_info::physical_memory_bytes().unwrap_or(0)),
             web_gpu_policy: self.web3d.policy,
             web_audio_policy: self.web_audio.0,
             clipboard_read_policy: wt::ClipboardReadPolicy::PromptPerOrigin,
@@ -618,9 +618,23 @@ fn names_local_file(urls: &[String]) -> bool {
     urls.iter().any(|url| url.get(..5).is_some_and(|scheme| scheme.eq_ignore_ascii_case("file:")))
 }
 
+/// The JavaScript heap a page may fill on MakepadOS, whose small boards have no swap to fall back
+/// on: an eighth of the machine's memory, up to what every page may on a desktop. A machine that
+/// does not say how much it has is taken for a small one.
+#[cfg(any(makepad_os, test))]
+fn js_heap_limit(ram: u64) -> usize {
+    (ram / 8).clamp(256 << 20, RuntimeConfig::default().max_js_heap_bytes as u64) as usize
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_page_heap_grows_with_the_machine_up_to_the_desktop_limit() {
+        assert_eq!([0, 2 << 30, 4 << 30].map(js_heap_limit), [256 << 20, 256 << 20, 512 << 20]);
+        assert_eq!([16 << 30, 64 << 30].map(js_heap_limit), [RuntimeConfig::default().max_js_heap_bytes; 2]);
+    }
 
     #[test]
     fn tabs_show_local_files_only_when_the_user_names_one() {

@@ -128,7 +128,7 @@ host_classes! {
     DecompressionStream, TextEncoderStream, TextDecoderStream,
     TimeRanges, MediaError, VideoPlaybackQuality, MediaCapabilities, StaticNodeList => "NodeList",
     TextMetrics, TextCluster, ShapedText, GlyphRun, CanvasFilter, ElementInternals, CaretPosition,
-    StyleSheetList, MutationRecord,
+    StyleSheetList, MutationRecord, Screen, Crypto,
 }
 use HostClass::{Node, CssStyleDecl, DomTokenList, NamedNodeMap, HtmlCollection, Event};
 
@@ -342,7 +342,6 @@ pub(crate) struct WebHost {
     pub(crate) window_slots: crate::window_attributes::Slots,
     pub(crate) navigator_obj: Option<ObjId>,
     pub(crate) nav_slots: Vec<JsValue>,
-    pub(crate) screen_orientation: Option<ObjId>,
     pub config: RuntimeConfig,
     pub worker: Rc<FetchPool>,
     pub page: Page,
@@ -378,8 +377,6 @@ pub(crate) struct WebHost {
     pub focus_ring: bool,
     pub title: String,
     pub clock: PageClock,
-    /// The top window's `performance` object.
-    pub window_performance: JsValue,
     /// The VM registers the built-in host classes as one consecutive block.
     first_class: Option<u32>,
     /// `<style>` element to its live `CSSStyleSheet` wrapper.
@@ -998,7 +995,7 @@ impl WebHost {
     pub fn new(page: Page, viewport: Size, config: RuntimeConfig, worker: Rc<FetchPool>, local_storage: Arc<OriginStorage>, session_storage: Arc<OriginStorage>) -> Self {
         let media_playback = crate::html_media::MediaPlaybackHost::new(&config);
         let clock = PageClock::new(config.deterministic_clock && config.worker_scope.is_none());
-        Self { timezone: None, window_slots: Default::default(), navigator_obj: None, nav_slots: Vec::new(), screen_orientation: None,
+        Self { timezone: None, window_slots: Default::default(), navigator_obj: None, nav_slots: Vec::new(),
             webmcp: Default::default(),
             js_abort: Arc::new(AtomicBool::new(false)),
             page, config, worker, viewport, dpi: 1.0, dark_mode: false, color_preference: Default::default(), frame_view: None, spare_render: None, engine: StyleEngine::new(),
@@ -1007,7 +1004,7 @@ impl WebHost {
             styles: Styles::default(), owners: HashMap::new(), pseudo_boxes: HashMap::new(), paint_tree: PaintableTree::default(), paint_cache: Default::default(),
             dirty: Dirty { hints: true, ..Default::default() }, text_cache: Default::default(), site_measurer: None, input: Default::default(), focus_ring: true,
             stable_refs: Default::default(),
-            title: String::new(), clock, window_performance: JsValue::UNDEFINED, first_class: None, sheet_to_obj: HashMap::new(), intrinsics: None, location: None,
+            title: String::new(), clock, first_class: None, sheet_to_obj: HashMap::new(), intrinsics: None, location: None,
             raf_queue: Default::default(), raf_running: Default::default(), observers: Default::default(), mutations_queued: false,
             pending_fetches: Default::default(), host_aborts: Default::default(), host_responses: Default::default(),
             transforms: Default::default(), host_streams: Default::default(), host_stream_readers: Default::default(), writable_streams: Default::default(),
@@ -1065,6 +1062,11 @@ impl WebHost {
         let safari = self.config.wire_profile == crate::WireProfile::SafariMacOs;
         js.set_safari_compat(safari);
         if let Some(tz) = &self.timezone { js.set_timezone_iana(tz); }
+        // `Intl` defaults to the first of the user's languages it has data for: where it can, the
+        // language `navigator.language` and `Accept-Language` lead with.
+        for tag in crate::navigator_js::languages(&self.config.accept_language) {
+            if js.set_default_locale(tag) { break; }
+        }
         self.first_class = None;
         for &(class, name) in CLASSES {
             let id = js.register_host_class(name.into());
@@ -1506,7 +1508,7 @@ impl WebHost {
     }
 
     pub fn receiver_id(&self,vm: &mut Vm,value: JsValue,class: HostClass) -> JsResult<u64> {
-        self.try_id(vm,value,class).ok_or_else(||vm.type_error("Incompatible DOM receiver"))
+        self.try_id(vm,value,class).ok_or_else(||vm.type_error("Illegal invocation"))
     }
 
     pub fn node(&self, vm: &mut Vm, v: JsValue, class: HostClass) -> JsResult<NodeId> {
@@ -1671,11 +1673,10 @@ impl HostTraceHook for WebHost {
         }
         self.webmcp.trace(tr);
         self.trace_root_protos(tr);
-        for obj in [self.navigator_obj, self.screen_orientation].into_iter().flatten() { tr.mark_obj(obj); }
+        if let Some(obj) = self.navigator_obj { tr.mark_obj(obj); }
         for &v in &self.nav_slots { tr.mark_value(v); }
         self.timers.trace(tr);
         if let Some(location) = self.location { tr.mark_obj(location); }
-        tr.mark_value(self.window_performance);
         for &atom in self.window_slots.atoms() { tr.mark_atom(atom); }
         if let Some(i) = &self.intrinsics { i.trace(tr); }
         for &(_,f,_) in self.raf_queue.iter().chain(&self.raf_running) { tr.mark_obj(f); }
@@ -1720,7 +1721,7 @@ impl HostTraceHook for WebHost {
             None => if !self.sub.trace_object(class, id, tr) {
                 self.gpu3d.trace_object(class, id, tr);
             },
-            Some(DomImplementation | StaticRange | StaticNodeList | TextMetrics | TextCluster | ShapedText | GlyphRun | CaretPosition | MutationRecord) => {},
+            Some(DomImplementation | StaticRange | StaticNodeList | TextMetrics | TextCluster | ShapedText | GlyphRun | CaretPosition | MutationRecord | Screen | Crypto) => {},
             Some(Traversal) => if let Some(w) = self.traversals.get(&id) {
                 for n in w.nodes() { self.trace_component(tr, n); }
             },
@@ -1807,7 +1808,7 @@ impl HostTraceHook for WebHost {
                     }
                 }
             }
-            Some(DomImplementation | StaticRange | StaticNodeList | ElementInternals | CaretPosition | MutationRecord) => {},
+            Some(DomImplementation | StaticRange | StaticNodeList | ElementInternals | CaretPosition | MutationRecord | Screen | Crypto) => {},
             Some(Traversal) => {self.traversals.remove(&id);}
             Some(Range) => {self.ranges.remove(&id);}
             Some(OpaqueRange) => {self.value_ranges.remove(&id);}

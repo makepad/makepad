@@ -202,6 +202,27 @@ fn service_worker_register_install_activate_and_fetch_intercept() {
     assert_eq!(hits(&paths, "/app/sw.js"), 1, "the script is fetched once");
 }
 
+#[test]
+fn service_worker_members_check_their_receiver() {
+    let (mut page, _) = open_page(&format!("{ORIGIN}/app/index.html"), &[("/app/sw.js", "text/javascript", &[], APP_SW)]);
+    let log = run_log(&mut page, r#"
+        const sw = navigator.serviceWorker, C = ServiceWorkerContainer.prototype, forged = Object.create(C);
+        const settled = p => p.then(() => 'resolved', e => e.name + ':' + e.message);
+        const thrown = f => { try { f(); return 'nothing'; } catch (e) { return e.name + ':' + e.message; } };
+        const getter = (proto, name) => Object.getOwnPropertyDescriptor(proto, name).get;
+        log.push(await settled(C.register.call(forged, 'sw.js')), await settled(C.getRegistration.call({})),
+            await settled(C.getRegistrations.call(new EventTarget())), await settled(getter(C, 'ready').call(forged)));
+        log.push(thrown(() => getter(C, 'controller').call(forged)), thrown(() => C.startMessages.call({})));
+        const reg = await sw.register('sw.js');
+        log.push(thrown(() => getter(ServiceWorkerRegistration.prototype, 'updateViaCache').call(sw)), reg.updateViaCache);
+        const frame = document.body.appendChild(document.createElement('iframe')).contentWindow;
+        log.push(await settled(C.getRegistrations.call(frame.navigator.serviceWorker)), String(C.startMessages.call(sw)));
+    "#);
+    let illegal = "TypeError:Illegal invocation";
+    assert_eq!(log, [illegal, illegal, illegal, illegal, illegal, illegal, illegal, "imports", "resolved", "undefined"],
+        "promise members reject and the others throw for a receiver that is no window's container");
+}
+
 const WIDE_SW: &str = r#"
     self.addEventListener('install', () => self.skipWaiting());
     self.addEventListener('activate', e => e.waitUntil(clients.claim()));

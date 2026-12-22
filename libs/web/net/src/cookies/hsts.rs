@@ -235,7 +235,7 @@ mod tests {
         store.observe(&https, &enabled, 120).unwrap();
         assert!(restart(&fs).upgrade(&http, 122).is_none());
 
-        let fs = FaultInjectingFs::with_caps(paged::FsCaps::makepad_store(), 111);
+        let fs = FaultInjectingFs::with_caps(paged::FsCaps::windows(), 111);
         let store = HstsStore::open(&Profile::open(Arc::new(fs)).unwrap()).unwrap();
         assert!(matches!(store.observe(&https, &enabled, 100), Err(paged::StoreError::StrictUnavailable)));
         assert!(store.upgrade(&http, 101).is_none());

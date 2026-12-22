@@ -265,8 +265,8 @@ fn policy_owner(cx: &mut JsContext, t: JsValue) -> JsResult<NodeId> {
     h.node(vm, owner, HostClass::Node)
 }
 
-/// Window Management for the runtime's single logical screen. The current
-/// screen uses the same live values as `window.screen`, including after resize.
+/// Window Management for the runtime's single logical screen. Its `ScreenDetailed` is a `Screen`
+/// whose inherited members read the same live values as `window.screen`, including after resize.
 fn install_screen_details(vm: &mut Vm, h: &mut WebHost) {
     let details = define_interface(vm, h, "ScreenDetails", "EventTarget", illegal);
     let display = define_interface(vm, h, "ScreenDetailed", "Screen", illegal);
@@ -279,8 +279,7 @@ fn install_screen_details(vm: &mut Vm, h: &mut WebHost) {
     macro_rules! attributes {
         ($($name:literal),*) => { $(accessor(vm, display, $name, Some(|cx, t, _| screen_value(cx, t, $name)), None);)* };
     }
-    attributes!("width", "height", "availWidth", "availHeight", "availLeft", "availTop", "colorDepth", "pixelDepth", "isExtended",
-        "left", "top", "isPrimary", "isInternal", "devicePixelRatio", "label");
+    attributes!("availLeft", "availTop", "left", "top", "isPrimary", "isInternal", "devicePixelRatio", "label");
     method(vm, vm.global, "getScreenDetails", 0, get_screen_details);
 }
 
@@ -306,23 +305,29 @@ fn get_screen_details(cx: &mut JsContext, t: JsValue, _: &[JsValue]) -> JsResult
         let mark = vm.temp_roots.len();
         vm.temp_roots.push(document);
         let realm = h.doc_realm_id(doc);
-        let screen = JsValue::from_obj(vm.alloc_ordinary(Some(h.proto_for_realm(realm, "Screen"))));
-        vm.temp_roots.push(screen);
-        let display = vm.alloc_ordinary(Some(h.proto_for_realm(realm, "ScreenDetailed")));
-        vm.temp_roots.push(JsValue::from_obj(display));
-        vm.define_value(display, slot, screen, PropFlags::NONE);
-        let array = vm.new_array(vec![JsValue::from_obj(display)]);
+        let [orientation, screen, proto] = ["ScreenOrientation", "ScreenDetailed", "ScreenDetails"].map(|name| h.proto_for_realm(realm, name));
+        let orientation = event_target(vm, h, orientation, doc, vec![]);
+        vm.temp_roots.push(orientation);
+        let display = h.alloc_with_proto(vm, HostClass::Screen, screen, 0, vec![orientation]);
+        vm.temp_roots.push(display);
+        // The `ScreenDetailed` brand: what `Screen` has besides.
+        vm.define_value(display.as_obj().unwrap(), slot, JsValue::TRUE, PropFlags::NONE);
+        let array = vm.new_array(vec![display]);
         vm.temp_roots.push(JsValue::from_obj(array));
         vm.freeze_object(array);
-        let id = h.fresh_id();
-        h.host_event_targets.insert(id, Vec::new());
-        h.events.target_owner_frame.insert(id, doc);
-        let proto = h.proto_for_realm(realm, "ScreenDetails");
-        let details = h.alloc_with_proto(vm, HostClass::EventTargetObj, proto, id, vec![document, JsValue::from_obj(display), JsValue::from_obj(array)]);
+        let details = event_target(vm, h, proto, doc, vec![document, display, JsValue::from_obj(array)]);
         vm.define_value(owner, slot, details, PropFlags::NONE);
         vm.temp_roots.truncate(mark);
         Ok(details)
     })
+}
+
+/// A new event target of `doc` with `proto` and `internals`.
+fn event_target(vm: &mut Vm, h: &mut WebHost, proto: ObjId, doc: NodeId, internals: Vec<JsValue>) -> JsValue {
+    let id = h.fresh_id();
+    h.host_event_targets.insert(id, Vec::new());
+    h.events.target_owner_frame.insert(id, doc);
+    h.alloc_with_proto(vm, HostClass::EventTargetObj, proto, id, internals)
 }
 
 fn screens(cx: &mut JsContext, t: JsValue, current: bool) -> JsResult<JsValue> {
@@ -342,15 +347,11 @@ fn screens(cx: &mut JsContext, t: JsValue, current: bool) -> JsResult<JsValue> {
 }
 
 fn screen_value(cx: &mut JsContext, t: JsValue, name: &str) -> JsResult<JsValue> {
-    let (screen, dpi) = with_host(cx, |vm, h| {
+    let dpi = with_host(cx, |vm, h| {
+        h.receiver_id(vm, t, HostClass::Screen)?;
         let slot = h.permissions.screen_slot.expect("installed ScreenDetails");
-        let Some((SlotValue::Data(screen), _)) = t.as_obj().and_then(|o| vm.get_own(o, slot)) else {
-            return Err(vm.type_error("Illegal invocation"));
-        };
-        if !screen.as_obj().and_then(|o| vm.object_proto(o)).is_some_and(|p| h.is_proto_any_realm("Screen", p)) {
-            return Err(vm.type_error("Illegal invocation"));
-        }
-        Ok((screen, h.dpi))
+        if t.as_obj().and_then(|o| vm.get_own(o, slot)).is_none() { return Err(vm.type_error("Illegal invocation")); }
+        Ok(h.dpi)
     })?;
     match name {
         "left" | "top" => Ok(JsValue::number(0.)),
@@ -358,7 +359,7 @@ fn screen_value(cx: &mut JsContext, t: JsValue, name: &str) -> JsResult<JsValue>
         "isInternal" => Ok(JsValue::FALSE),
         "devicePixelRatio" => Ok(JsValue::number(f64::from(dpi))),
         "label" => Ok(cx.vm.new_string("")),
-        _ => prop(cx, screen, name),
+        key => crate::platform_js::metric(cx, key),
     }
 }
 

@@ -45,7 +45,7 @@ pub fn atom(kind: &[u8; 4], parts: &[Vec<u8>]) -> Vec<u8> {
 
 /// A baseline, all-IDR 64x64 image. Each of the 16 I_PCM macroblocks
 /// contains 256 luma samples and two 8x8 subsampled chroma planes.
-fn picture() -> Vec<u8> {
+pub fn picture() -> Vec<u8> {
     let mut slice = vec![0x65, 0xb8, 0x48, 0x68];
     for i in 0..16 {
         if i != 0 { slice.extend([0x0d, 0]); }

@@ -782,7 +782,10 @@ fn cache_mode(name: &str) -> CacheMode {
     }
 }
 
-fn fetch(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
+fn fetch(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
+    if let Err(error) = crate::window_attributes::receiver(cx, t, true) {
+        return Capability::from_result(cx, Err(error));
+    }
     start_fetch(cx, a, None)
 }
 
@@ -939,6 +942,7 @@ impl PageSession {
                 referrer_policy: job.referrer_policy,
                 user_activated: false,
                 embedder_policy: job.embedder_policy,
+                ..Default::default()
             };
             let fetch_job = FetchJob {
                 fetch_id: worker_id,

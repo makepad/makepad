@@ -7,8 +7,10 @@
 //! A clean exit waits for the last round ([`ProfileWriter::finish`]).
 #![forbid(unsafe_code)]
 
-use makepad_widgets::makepad_platform::thread::ThreadOptions;
-use makepad_widgets::{log, Cx};
+use makepad_widgets::makepad_platform::thread::{ThreadOptions, ThreadSpawner};
+use makepad_widgets::log;
+#[cfg(test)]
+use makepad_widgets::Cx;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -103,11 +105,11 @@ impl ProfileWriter {
     }
 
     /// The writer of the profile in `dir`, a folder only this user can enter.
-    pub(crate) fn start(cx: &Cx, dir: Option<PathBuf>) -> Self {
-        Self::start_mode(cx, dir, incognito())
+    pub(crate) fn start(spawner: &ThreadSpawner, dir: Option<PathBuf>) -> Self {
+        Self::start_mode(spawner, dir, incognito())
     }
 
-    pub(crate) fn start_mode(cx: &Cx, dir: Option<PathBuf>, ephemeral: bool) -> Self {
+    pub(crate) fn start_mode(spawner: &ThreadSpawner, dir: Option<PathBuf>, ephemeral: bool) -> Self {
         let Some(dir) = dir.filter(|_| !ephemeral) else { return Self::default() };
         let (mut writer, woken) = Self::build(Some(dir.clone()));
         #[cfg(not(target_arch = "wasm32"))]
@@ -126,15 +128,15 @@ impl ProfileWriter {
         }
         #[cfg(target_arch = "wasm32")]
         { writer.dir = None; }
-        writer.start_worker(cx, woken)
+        writer.start_worker(spawner, woken)
     }
 
-    fn start_worker(self, cx: &Cx, woken: Receiver<()>) -> Self {
+    fn start_worker(self, spawner: &ThreadSpawner, woken: Receiver<()>) -> Self {
         let writer = self;
         let (sources, closing) = (writer.sources.clone(), writer.closing.clone());
         let (last, done) = mpsc::sync_channel(1);
         let options = ThreadOptions { name: Some("profile-writer".into()), ..Default::default() };
-        let spawned = cx.thread_spawner().spawn_worker(options, move || {
+        let spawned = spawner.spawn_worker(options, move || {
             while woken.recv().is_ok() {
                 let due = Instant::now() + GATHER;
                 while !closing.load(Ordering::Acquire) {
@@ -262,7 +264,7 @@ impl TestProfile {
         let _ = std::fs::remove_dir_all(&dir);
         Self { cx: Cx::new(Box::new(|_, _| {})), dir }
     }
-    pub(crate) fn start(&self) -> ProfileWriter { ProfileWriter::start(&self.cx, Some(self.dir.clone())) }
+    pub(crate) fn start(&self) -> ProfileWriter { ProfileWriter::start(&self.cx.thread_spawner(), Some(self.dir.clone())) }
 }
 
 #[cfg(test)]
@@ -280,7 +282,7 @@ mod tests {
         let profile = TestProfile::new("persist");
         let dir = &profile.dir;
         let (writer, woken) = ProfileWriter::build(Some(dir.clone()));
-        let writer = writer.start_worker(&profile.cx, woken);
+        let writer = writer.start_worker(&profile.cx.thread_spawner(), woken);
         let file = writer.file("a.json").unwrap();
         let rounds = Arc::new(AtomicUsize::new(0));
         let counted = rounds.clone();

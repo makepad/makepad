@@ -27,6 +27,7 @@ use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
 use std::rc::Rc;
 use std::sync::{mpsc, Arc};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -34,6 +35,57 @@ use std::time::{Duration, Instant};
 const ATTEMPT_DELAY: Duration = Duration::from_millis(250);
 /// How long a closing TLS stream may wait to send its close_notify.
 const CLOSE_WAIT: Duration = Duration::from_secs(1);
+
+// The native TCP race reports only the last error. Check the family once
+// before racing mixed addresses, so an IPv4 success cannot hide EAFNOSUPPORT.
+pub(crate) struct Ipv6Support(AtomicU8);
+pub(crate) static IPV6: Ipv6Support = Ipv6Support(AtomicU8::new(0));
+
+impl Ipv6Support {
+    const AVAILABLE: u8 = 1;
+    const UNSUPPORTED: u8 = 2;
+
+    pub(crate) fn allows(&self, addr: &SocketAddr) -> bool {
+        addr.is_ipv4() || self.0.load(Ordering::Relaxed) != Self::UNSUPPORTED
+    }
+
+    pub(crate) fn observe<T>(&self, addr: &SocketAddr, result: &io::Result<T>) {
+        if addr.is_ipv4() { return; }
+        match result {
+            Ok(_) => {
+                let _ = self.0.compare_exchange(0, Self::AVAILABLE, Ordering::Relaxed, Ordering::Relaxed);
+            }
+            Err(e) if unsupported_family(e) => self.0.store(Self::UNSUPPORTED, Ordering::Relaxed),
+            Err(_) => {}
+        }
+    }
+
+    fn tcp_candidates(&self, addrs: &mut Vec<SocketAddr>, probe: impl FnOnce() -> io::Result<()>) {
+        if self.0.load(Ordering::Relaxed) == 0 && addrs.iter().any(SocketAddr::is_ipv4) {
+            if let Some(addr) = addrs.iter().find(|a| a.is_ipv6()) {
+                self.observe(addr, &probe());
+            }
+        }
+        if self.0.load(Ordering::Relaxed) == Self::UNSUPPORTED {
+            addrs.retain(SocketAddr::is_ipv4);
+        }
+    }
+
+    fn observe_race<T>(&self, addrs: &[SocketAddr], result: &io::Result<T>) {
+        // A mixed race can finish on either family, in any order.
+        if let Some(addr) = addrs.first().filter(|a| a.is_ipv6()) {
+            if addrs.iter().all(SocketAddr::is_ipv6) { self.observe(addr, result); }
+        }
+    }
+}
+
+fn unsupported_family(error: &io::Error) -> bool {
+    let code = error.raw_os_error();
+    if cfg!(any(target_os = "linux", target_os = "android")) { code == Some(97) }
+    else if cfg!(any(target_vendor = "apple", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd")) { code == Some(47) }
+    else if cfg!(target_os = "windows") { code == Some(10047) }
+    else { false }
+}
 
 /// How close an address is to the user, closest first (Private Network Access §2.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -431,10 +483,9 @@ impl Dial<'_> {
             }
             None => None,
         };
-        let mut tls = TlsStream::connect(Socket { tcp, until: Cell::new(until) }, cfg, &random).map_err(|e| timed_out(e, "TLS handshake timed out"))?;
-        if let Some(backend) = makepad_network::makepad_os_tls::aes128_gcm_backend() {
-            tls.set_aes128_gcm_backend(backend);
-        }
+        cfg.aes128_gcm = makepad_network::makepad_os_tls::aes128_gcm_backend().or(cfg.aes128_gcm);
+        cfg.aes256_gcm = makepad_web_net_aes::aes256_gcm().or(cfg.aes256_gcm);
+        let tls = TlsStream::connect(Socket { tcp, until: Cell::new(until) }, cfg, &random).map_err(|e| timed_out(e, "TLS handshake timed out"))?;
         if web_pki && (!resuming || !tls.conn().peer_cert_chain_der().is_empty()) {
             trust::validate(tls.conn().peer_cert_chain_der())?;
         }
@@ -452,11 +503,15 @@ impl Dial<'_> {
     /// (requests and HTTP/2 frames go out whole).
     fn tcp(&mut self, until: Option<Instant>) -> io::Result<TcpStream> {
         let started = Instant::now();
-        let addrs = interleave_families(admit(lookup_until(self.host, self.port, until, self.cancel)?)?);
+        let mut addrs = admit(lookup_until(self.host, self.port, until, self.cancel)?)?;
+        IPV6.tcp_candidates(&mut addrs, || std::net::UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0)).map(drop));
+        let addrs = interleave_families(addrs);
         if let Some(timing) = &mut self.timing {
             timing.dns_us = micros(started.elapsed());
         }
-        let tcp = race(&addrs, until, self.cancel)?;
+        let result = race(&addrs, until, self.cancel);
+        IPV6.observe_race(&addrs, &result);
+        let tcp = result?;
         tcp.set_nodelay(true)?;
         if let Some(timing) = &mut self.timing {
             timing.tcp_us = micros(started.elapsed()).saturating_sub(timing.dns_us);
@@ -674,6 +729,37 @@ fn race(addrs: &[SocketAddr], until: Option<Instant>, cancel: Option<&CancelToke
 mod tests {
     use super::*;
     use makepad_os_net::tls13::TlsVerifyMode;
+
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple", target_os = "windows"))]
+    #[test]
+    fn unsupported_ipv6_is_skipped_across_tcp_and_quic() {
+        let v6 = SocketAddr::from((Ipv6Addr::LOCALHOST, 443));
+        let v4 = SocketAddr::from((Ipv4Addr::LOCALHOST, 443));
+        let family_error = || Err::<(), _>(io::Error::from_raw_os_error(
+            if cfg!(target_vendor = "apple") { 47 } else if cfg!(target_os = "windows") { 10047 } else { 97 }
+        ));
+        let ipv6 = Ipv6Support(AtomicU8::new(0));
+        ipv6.observe(&v4, &family_error());
+        ipv6.observe_race(&[v4, v6], &family_error());
+        ipv6.observe_race(&[v6], &Err::<(), _>(io::ErrorKind::TimedOut.into()));
+        assert!(ipv6.allows(&v6));
+        let mut mixed = vec![v6, v4, v6];
+        ipv6.tcp_candidates(&mut mixed, family_error);
+        assert_eq!(mixed, [v4]);
+        assert!(!ipv6.allows(&v6));
+        assert!(ipv6.allows(&v4));
+        let mut again = vec![v6, v4];
+        ipv6.tcp_candidates(&mut again, || panic!("repeated IPv6 probe"));
+        assert_eq!(again, [v4]);
+
+        let ipv6 = Ipv6Support(AtomicU8::new(0));
+        let mut single = vec![v6];
+        ipv6.tcp_candidates(&mut single, || panic!("unnecessary IPv6 probe"));
+        assert_eq!(single, [v6]);
+        ipv6.observe_race(&single, &family_error());
+        ipv6.tcp_candidates(&mut single, || panic!("repeated IPv6 probe"));
+        assert!(single.is_empty());
+    }
 
     #[test]
     fn client_disables_nagle_before_speaking_http_or_tls() -> io::Result<()> {

@@ -1001,6 +1001,7 @@ impl PageSession {
             destination: crate::fetch_worker::destination(kind), referrer,
             referrer_policy: self.host.document_referrer_policy(doc), user_activated: false,
             embedder_policy: self.host.document_coep(doc),
+            ..Default::default()
         };
         let priority = match kind {
             ResourceKind::Font { .. } => FetchPriority::RenderBlocking,
@@ -1063,6 +1064,7 @@ impl PageSession {
         }
         self.host.viewport = size;
         self.host.dpi = dpi;
+        self.host.publish_display();
         crate::media_js::refresh_responsive_images(&mut self.host);
     }
 

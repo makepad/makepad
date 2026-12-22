@@ -9,7 +9,7 @@ use crate::js_string::len_u32;
 use crate::object::PropFlags;
 use crate::value::{JsValue, ObjId};
 use crate::vm::{JsContext, Vm};
-use crate::wtf16::LiteralStr;
+use crate::wtf16::{encode_source_utf16, slice_with_surrogates, LiteralStr};
 
 pub(super) fn install(vm: &mut Vm) {
     let json = vm.new_object();
@@ -34,6 +34,7 @@ struct JsonParser<'a, 'b, 'c> {
     cx: &'a mut JsContext<'c>,
     src: &'b [u8],
     text: &'b str,
+    surrogates: &'b [(usize, u16)],
     pos: usize,
     /// With a reviver: the records of the values read so far.
     sources: Option<Sources>,
@@ -53,7 +54,7 @@ enum Open<'b> {
 
 /// The value of `text`, which is one JSON value and nothing else.
 pub(crate) fn parse_whole(cx: &mut JsContext<'_>, text: &str) -> JsResult<JsValue> {
-    let mut p = JsonParser { cx, src: text.as_bytes(), text, pos: 0, sources: None, items: Vec::new() };
+    let mut p = JsonParser { cx, src: text.as_bytes(), text, surrogates: &[], pos: 0, sources: None, items: Vec::new() };
     p.whole()
 }
 
@@ -127,7 +128,7 @@ impl<'b> JsonParser<'_, 'b, '_> {
                     let start = self.pos;
                     let value = self.token()?;
                     if self.sources.is_some() {
-                        self.record(Source::Leaf(start..self.pos));
+                        self.record(Source::Leaf(start..self.pos, value));
                     }
                     value
                 }
@@ -386,6 +387,9 @@ impl<'b> JsonParser<'_, 'b, '_> {
             if b == b'"' {
                 let s = &self.text[start..self.pos];
                 self.pos += 1;
+                if or_bits >= 0x80 && !self.surrogates.is_empty() {
+                    return Ok(ParsedStr::Owned(slice_with_surrogates(self.text, self.surrogates, start, self.pos - 1)));
+                }
                 return Ok(ParsedStr::Borrowed(s, or_bits < 0x80));
             }
             if b == b'\\' || b < 0x20 {
@@ -395,7 +399,7 @@ impl<'b> JsonParser<'_, 'b, '_> {
             self.pos += 1;
         }
         let mut out = crate::wtf16::Utf16Builder::new();
-        out.push_str(&self.text[start..self.pos]);
+        out.push_source(self.text, self.surrogates, start, self.pos);
         loop {
             match self.src.get(self.pos).copied() {
                 Some(b'"') => {
@@ -432,24 +436,30 @@ impl<'b> JsonParser<'_, 'b, '_> {
             while matches!(self.src.get(self.pos), Some(&b) if b != b'"' && b != b'\\' && b >= 0x20) {
                 self.pos += 1;
             }
-            out.push_str(&self.text[seg..self.pos]);
+            out.push_source(self.text, self.surrogates, seg, self.pos);
         }
     }
 }
 
 fn parse(cx: &mut JsContext<'_>, _this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    let text = cx.to_string(arg(args, 0))?;
+    let input = cx.to_string_value(arg(args, 0))?.as_str_id().unwrap();
+    let (text, surrogates) = if let Some(units) = cx.vm.heap.ill_formed.get(&input.0) {
+        let (text, offsets) = encode_source_utf16(units);
+        (std::rc::Rc::<str>::from(text), offsets)
+    } else {
+        (cx.vm.heap.str_rc(input), Vec::new())
+    };
     // No script runs while parsing, so the values built here need no roots.
     let reviver = arg(args, 1);
     let revives = cx.vm.is_callable(reviver);
-    let mut p = JsonParser { cx, src: text.as_bytes(), text: &text, pos: 0, sources: revives.then(Sources::default), items: Vec::new() };
+    let mut p = JsonParser { cx, src: text.as_bytes(), text: &text, surrogates: &surrogates, pos: 0, sources: revives.then(Sources::default), items: Vec::new() };
     let value = p.whole()?;
     let Some(sources) = p.sources.take() else { return Ok(value) };
     let root = cx.vm.new_object();
     cx.root(JsValue::from_obj(root));
     cx.vm.define_value(root, Atom::EMPTY, value, PropFlags::DEFAULT);
     sources.root(cx);
-    Reviver { reviver, sources, text: &text, base_mark: cx.root_mark(), open: Vec::new() }.run(cx, root)
+    Reviver { reviver, sources, text: &text, surrogates: &surrogates, base_mark: cx.root_mark(), open: Vec::new() }.run(cx, root)
 }
 
 /// InternalizeJSONProperty (§25.5.1.1) on a heap stack: its depth is the
@@ -458,6 +468,7 @@ struct Reviver<'a> {
     reviver: JsValue,
     sources: Sources,
     text: &'a str,
+    surrogates: &'a [(usize, u16)],
     /// Roots below this belong to the caller and the parsed source records.
     base_mark: usize,
     open: Vec<Reviving>,
@@ -502,7 +513,7 @@ impl Reviver<'_> {
             }
             let Reviving { holder, key, value, source, mark, .. } = self.open.pop().unwrap();
             let name = cx.vm.atom_to_value(key);
-            let context = json_raw::context(cx, source.map(|s| self.sources.get(s)), self.text);
+            let context = json_raw::context(cx, source.map(|s| self.sources.get(s)), self.text, self.surrogates);
             let revived = cx.call(self.reviver, JsValue::from_obj(holder), &[name, value, context])?;
             cx.root_reset(mark);
             if self.open.is_empty() {
@@ -533,7 +544,7 @@ impl Reviver<'_> {
             }
         }
         let value = cx.get_prop(holder, key, JsValue::from_obj(holder))?;
-        let source = source.filter(|&source| self.sources.get(source).is(cx, self.text, value));
+        let source = source.filter(|&source| self.sources.get(source).is(cx, value));
         let mut children = Children::None;
         if let Some(o) = value.as_obj() {
             cx.root(value);
@@ -556,7 +567,7 @@ fn reviver_roots_a_large_array_index_before_collecting() {
     let array = rt.eval("const a = []; a[0] = a; a", "index.js").unwrap().as_obj().unwrap();
     rt.with_context(None, |cx| {
         let mut walk = Reviver {
-            reviver: JsValue::UNDEFINED, sources: Sources::default(), text: "",
+            reviver: JsValue::UNDEFINED, sources: Sources::default(), text: "", surrogates: &[],
             base_mark: cx.root_mark(), open: Vec::new(),
         };
         // Fill a real walk stack, then jump to the first non-inline index

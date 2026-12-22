@@ -16,6 +16,7 @@
 //! * [`widget`] is [`StaticHtmlView`]: the document in a `WebSurface`, scrolled, selected and
 //!   copied, its links reported to the host as actions and never followed.
 
+mod colors;
 pub mod css_sanitize;
 pub mod images;
 pub mod pipeline;
@@ -24,7 +25,7 @@ pub mod sanitize;
 pub mod widget;
 
 pub use pipeline::{PreparedHtml, StaticHtmlDocument, TextPos};
-pub use policy::{InlineResources, StaticHtmlPolicy};
+pub use policy::{ColorSchemeMode, InlineResources, StaticHtmlPolicy};
 pub use sanitize::{safe_href, SafeDoc};
 pub use widget::{StaticHtmlAction, StaticHtmlView, StaticHtmlViewRef, StaticHtmlViewWidgetRefExt};
 

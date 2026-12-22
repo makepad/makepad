@@ -175,6 +175,7 @@ impl HalGpuBackend {
 
     /// Whether the GPU makes a pipeline that blends every 32-bit float format.
     fn probe_float32_blend(&self) -> Result<bool, GpuError> {
+        if hal_dialect_to_shader_target(self.hal_dialect()).is_err() { return Ok(false); }
         let mut device = self.create_hal_device("", Web3dApi::WebGpu)?;
         let (shader, _) = device.compile_wgsl_module("struct Out { @location(0) r: f32, @location(1) rg: vec2f, @location(2) rgba: vec4f }
             @vertex fn vs() -> @builtin(position) vec4f { return vec4f(); } @fragment fn fs() -> Out { return Out(); }")?;
@@ -337,7 +338,7 @@ impl GpuBackend for HalGpuBackend {
     /// Metal runs `half` natively; the other backends' devices enable no 16-bit float shader or
     /// storage features.
     fn supports_shader_f16(&self) -> bool {
-        hal_dialect_to_shader_target(self.hal_dialect()) == ShaderTargetDialect::Msl
+        matches!(hal_dialect_to_shader_target(self.hal_dialect()), Ok(ShaderTargetDialect::Msl))
     }
 
     fn blends_float32(&self) -> bool {
@@ -393,19 +394,20 @@ pub struct HalGpuDevice {
 /// What turning GLSL into a device's shaders takes, apart from the device.
 #[derive(Clone, Copy)]
 struct WebGlCompiler {
-    target: ShaderTargetDialect,
+    dialect: u32,
     lower_volume_samples: bool,
     limits: ShaderCompileLimits,
 }
 
 impl WebGlCompiler {
     fn compile(self, req: &WebGlProgramCompileReq, vs_glsl_exts: u32, fs_glsl_exts: u32) -> Result<CompiledWebGlProgram, GpuError> {
-        let mut compiled = compile_webgl_program_with_exts(req, vs_glsl_exts, fs_glsl_exts, self.target, &self.limits)?;
+        let target = hal_dialect_to_shader_target(self.dialect)?;
+        let mut compiled = compile_webgl_program_with_exts(req, vs_glsl_exts, fs_glsl_exts, target, &self.limits)?;
         if !req.is_webgl2 && fs_glsl_exts & makepad_web_types::GLSL_EXT_EXT_DRAW_BUFFERS != 0 {
-            pipeline::apply_draw_buffer_outputs(&mut compiled, &req.fragment_source, fs_glsl_exts, self.target, &self.limits)?;
+            pipeline::apply_draw_buffer_outputs(&mut compiled, &req.fragment_source, fs_glsl_exts, target, &self.limits)?;
         }
         if self.lower_volume_samples && spirv::lower_volume_samples(&mut compiled.ir)? {
-            compiled.blob = makepad_web_gpu_shader::emit::emit_program(&compiled.ir, self.target, &compiled.interface, u32::MAX)?;
+            compiled.blob = makepad_web_gpu_shader::emit::emit_program(&compiled.ir, target, &compiled.interface, u32::MAX)?;
         }
         Ok(compiled)
     }
@@ -422,9 +424,9 @@ impl HalGpuDevice {
 
     fn webgl_compiler(&self) -> WebGlCompiler {
         let info = self.session.info();
-        let target = hal_dialect_to_shader_target(info.dialect);
-        let lower_volume_samples = target == ShaderTargetDialect::SpirV && info.sampled_volume_support().is_err();
-        WebGlCompiler { target, lower_volume_samples, limits: self.shader_limits }
+        let lower_volume_samples = matches!(hal_dialect_to_shader_target(info.dialect), Ok(ShaderTargetDialect::SpirV))
+            && info.sampled_volume_support().is_err();
+        WebGlCompiler { dialect: info.dialect, lower_volume_samples, limits: self.shader_limits }
     }
 
     fn add_webgl_program(&mut self, compiled: CompiledWebGlProgram) -> (GpuShaderId, WebGlProgramReflection) {
@@ -1041,8 +1043,9 @@ impl GpuDevice for HalGpuDevice {
         }
     }
 
+    /// The 2D canvas kit is WGSL: a GPU without a web shader compiler leaves canvases on the CPU.
     fn supports_canvas2d(&self) -> bool {
-        self.api == Web3dApi::WebGpu && !self.session.is_headless()
+        self.api == Web3dApi::WebGpu && !self.session.is_headless() && hal_dialect_to_shader_target(self.hal_dialect()).is_ok()
     }
 
     // A lost device answers as lost, as for every other op, before it answers as unable.
@@ -1063,11 +1066,11 @@ impl GpuDevice for HalGpuDevice {
     }
 
     fn supports_noperspective(&self) -> bool {
-        hal_dialect_to_shader_target(self.session.info().dialect) != ShaderTargetDialect::GlslEs300
+        matches!(hal_dialect_to_shader_target(self.session.info().dialect), Ok(t) if t != ShaderTargetDialect::GlslEs300)
     }
 
     fn first_provoking_vertex(&self) -> bool {
-        hal_dialect_to_shader_target(self.session.info().dialect) != ShaderTargetDialect::GlslEs300
+        matches!(hal_dialect_to_shader_target(self.session.info().dialect), Ok(t) if t != ShaderTargetDialect::GlslEs300)
     }
 
     fn samples_stencil(&self) -> bool {
@@ -1140,7 +1143,7 @@ impl GpuDevice for HalGpuDevice {
 
     fn compile_wgsl_module(&mut self, source: &str) -> Result<(GpuShaderId, WgslModuleReflection), GpuError> {
         self.sync_lost()?;
-        let refl = validate_wgsl_module(source, hal_dialect_to_shader_target(self.session.info().dialect), &self.shader_limits)?;
+        let refl = validate_wgsl_module(source, hal_dialect_to_shader_target(self.session.info().dialect)?, &self.shader_limits)?;
         let id = GpuShaderId(self.alloc_id());
         self.shaders.insert(id, ShaderEntry::Wgsl(WgslShader { source: source.to_string() }));
         Ok((id, refl))

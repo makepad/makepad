@@ -132,12 +132,16 @@ pub struct ComputePipelineEntry {
     pub layout: Option<ComputeBindLayout>,
 }
 
-pub fn hal_dialect_to_shader_target(hal_d: u32) -> ShaderTargetDialect {
+/// The language web shaders are compiled to for a HAL dialect. A headless session validates
+/// through SPIR-V. A dialect of the GPU's own machine code (AGX, Mali, AMD, Intel, NVIDIA)
+/// has no compiler for web shaders: nothing is sent that its driver would have to refuse.
+pub fn hal_dialect_to_shader_target(hal_d: u32) -> Result<ShaderTargetDialect, GpuError> {
     match hal_d {
-        hal_dialect::MSL => ShaderTargetDialect::Msl,
-        hal_dialect::HLSL => ShaderTargetDialect::Hlsl,
-        hal_dialect::GLSL => ShaderTargetDialect::GlslEs300,
-        _ => ShaderTargetDialect::SpirV,
+        hal_dialect::MSL => Ok(ShaderTargetDialect::Msl),
+        hal_dialect::HLSL => Ok(ShaderTargetDialect::Hlsl),
+        hal_dialect::GLSL => Ok(ShaderTargetDialect::GlslEs300),
+        hal_dialect::SPIRV | hal_dialect::NONE => Ok(ShaderTargetDialect::SpirV),
+        _ => Err(GpuError::Unsupported("this GPU has no compiler for web shaders".into())),
     }
 }
 
@@ -514,10 +518,10 @@ pub fn build_hal_render_pipeline(
                 layout: None,
             });
         }
-        (ShaderEntry::WebGl(prog), None) => webgl_program_binds(prog, target, desc.sample_mask, desc.depth_slots)?,
-        (ShaderEntry::Wgsl(vs), None) => wgsl_render_binds(&vs.source, None, desc, target, limits)?,
+        (ShaderEntry::WebGl(prog), None) => webgl_program_binds(prog, target?, desc.sample_mask, desc.depth_slots)?,
+        (ShaderEntry::Wgsl(vs), None) => wgsl_render_binds(&vs.source, None, desc, target?, limits)?,
         (ShaderEntry::Wgsl(vs), Some(ShaderEntry::Wgsl(fs))) => {
-            wgsl_render_binds(&vs.source, Some(&fs.source), desc, target, limits)?
+            wgsl_render_binds(&vs.source, Some(&fs.source), desc, target?, limits)?
         }
         (ShaderEntry::PrecompiledCompute(_), _) => {
             return Err(GpuError::Validation(
@@ -633,7 +637,7 @@ pub fn build_hal_compute_pipeline(
             })
         }
         ShaderEntry::Wgsl(module) => {
-            let target = hal_dialect_to_shader_target(target_dialect);
+            let target = hal_dialect_to_shader_target(target_dialect)?;
             let prog = wgsl_compute_program(&module.source, desc, target, limits)?;
             Ok(BuiltComputePipeline {
                 dialect: target_dialect,
@@ -650,6 +654,36 @@ pub fn build_hal_compute_pipeline(
             "cannot create compute pipeline from render shader".into(),
         )),
     }
+}
+
+#[test]
+fn machine_code_dialects_refuse_web_shaders_before_any_blob() {
+    use makepad_web_types::{GpuColorTargetState, GpuColorWrite, GpuShaderId, GpuTextureFormat};
+    let limits = ShaderCompileLimits::DEFAULT;
+    let render = ShaderEntry::Wgsl(WgslShader { source: "@vertex fn vs() -> @builtin(position) vec4f { return vec4f(); }
+        @fragment fn fs() -> @location(0) vec4f { return vec4f(1.0); }".into() });
+    let desc = GpuRenderPipelineDesc {
+        shader: GpuShaderId(1), fragment_shader: None, vertex_entry: "vs".into(), fragment_entry: Some("fs".into()),
+        vertex_constants: Vec::new(), fragment_constants: Vec::new(), vertex_buffers: Vec::new(),
+        topology: GpuPrimitiveTopology::TriangleList, strip_index_format: None, front_face: GpuFrontFace::Ccw,
+        cull_mode: GpuCullMode::None, unclipped_depth: false, depth_stencil: None,
+        color_targets: vec![Some(GpuColorTargetState { format: GpuTextureFormat::Rgba8Unorm, blend: None, write_mask: GpuColorWrite::ALL })],
+        sample_count: 1, sample_mask: u32::MAX, alpha_to_coverage: false, is_webgl: false, depth_slots: 0, label: None,
+    };
+    let compute = ShaderEntry::Wgsl(WgslShader { source: "@compute @workgroup_size(1) fn main() {}".into() });
+    let kernel = GpuComputePipelineDesc { shader: GpuShaderId(2), entry_point: "main".into(), constants: Vec::new(), label: None };
+    for dialect in [hal_dialect::AGX, hal_dialect::SASS, hal_dialect::MIDGARD, hal_dialect::AMDGPU, hal_dialect::INTEL_XE] {
+        assert!(matches!(build_hal_render_pipeline(&render, None, &desc, dialect, &limits), Err(GpuError::Unsupported(_))));
+        assert!(matches!(build_hal_compute_pipeline(&compute, &kernel, dialect, &limits), Err(GpuError::Unsupported(_))));
+    }
+    assert_eq!(build_hal_render_pipeline(&render, None, &desc, hal_dialect::SPIRV, &limits).unwrap().dialect, hal_dialect::SPIRV);
+    assert_eq!(hal_dialect_to_shader_target(hal_dialect::NONE).unwrap(), ShaderTargetDialect::SpirV, "headless validates");
+    // A kernel the host compiled for the GPU itself still goes through in its own dialect.
+    let native = ShaderEntry::PrecompiledRender(PrecompiledRenderShader {
+        dialect: hal_dialect::AGX, code: b"MKPAGX1".to_vec(), bindings: Vec::new(), vertex_layout: Vec::new(),
+        storage: Vec::new(), storage_push_size: 0, instance_stride_words: 0, texture_count: 0,
+    });
+    assert_eq!(build_hal_render_pipeline(&native, None, &desc, hal_dialect::AGX, &limits).unwrap().dialect, hal_dialect::AGX);
 }
 
 #[derive(Default)]

@@ -393,3 +393,42 @@ fn keyed_digests_depend_on_key_and_every_byte() {
     }
     assert_ne!(sip13_128([1, 2], &text[..7]), sip13_128([1, 2], &text[..8]));
 }
+
+#[test]
+fn the_build_fingerprint_is_the_same_in_every_run_and_follows_the_format() {
+    // A fresh computation stands for the next run of the same build.
+    let identity = build_identity(wire::FORMAT_VERSION);
+    assert_eq!(build_identity(wire::FORMAT_VERSION), identity);
+    assert_eq!(build_fingerprint(), build_fingerprint());
+    assert_eq!(build_fingerprint(), identity ^ code_epoch().wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    assert_ne!(build_identity(wire::FORMAT_VERSION + 1), identity);
+    // and this crate's own tree, as a run under Relax stamps it
+    let (mut first, mut again) = (String::new(), String::new());
+    let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    assert!(source_stamp(&mut first, crate_dir) && source_stamp(&mut again, crate_dir));
+    assert_eq!(first, again);
+    assert!(first.contains("|src/code_cache.rs|") || first.contains("|src\\code_cache.rs|"));
+}
+
+#[test]
+fn source_stamps_follow_edits_and_only_edits() {
+    let dir = std::env::temp_dir().join(format!("makepad-js-stamp-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("src/nested")).unwrap();
+    std::fs::write(dir.join("Cargo.toml"), b"[package]").unwrap();
+    std::fs::write(dir.join("src/lib.rs"), b"mod nested;").unwrap();
+    std::fs::write(dir.join("src/nested/mod.rs"), b"// a").unwrap();
+    let stamp = || {
+        let mut text = String::new();
+        source_stamp(&mut text, &dir).then_some(text)
+    };
+    let before = stamp().unwrap();
+    assert_eq!(stamp().unwrap(), before);
+    std::fs::write(dir.join("src/nested/mod.rs"), b"// ab").unwrap();
+    let edited = stamp().unwrap();
+    assert_ne!(edited, before);
+    std::fs::write(dir.join("src/nested/new.rs"), b"").unwrap();
+    assert_ne!(stamp().unwrap(), edited);
+    std::fs::remove_dir_all(dir.join("src")).unwrap();
+    assert_eq!(stamp(), None, "no sources: nothing names the code");
+    std::fs::remove_dir_all(&dir).unwrap();
+}

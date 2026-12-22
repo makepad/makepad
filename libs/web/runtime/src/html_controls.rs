@@ -94,8 +94,6 @@ pub(crate) fn install(vm: &mut Vm, h: &WebHost) {
         Some(|cx, t, _| get_keyword(cx, t, "referrerpolicy", REFERRER_POLICIES, "", "")),
         Some(|cx, t, a| set_script_attr(cx, t, "referrerpolicy", arg(a, 0))));
 
-    crate::frames::install_content_accessors(vm, h.bootstrap_root_proto("HTMLFrameElement"));
-
     install_validation(vm, h);
     install_controls(vm, h);
     install_tables(vm, h);

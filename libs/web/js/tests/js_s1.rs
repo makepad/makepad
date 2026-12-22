@@ -570,6 +570,31 @@ fn lone_surrogates_survive_string_conversions() {
 #[test]
 fn json_parse_stringify_roundtrip() {
     check(&[
+        (r#"var gap = '123456789😀';
+            JSON.stringify({skip: undefined, x:[0], y: undefined}, null, gap) ===
+                '{\n123456789\ud83d"x": [\n123456789\ud83d123456789\ud83d0\n123456789\ud83d]\n}' &&
+            JSON.stringify([1], null, '\udc00') === '[\n\udc001\n]'"#, "true"),
+        (r#"var high = '\ud800', low = '\udc00', text = '{"' + high + '":"' + low + '\\n' + high + '","�":"' + high + '"}';
+            var sources = [];
+            var parsed = JSON.parse({ toString() { return text; } }, (key, value, context) => {
+                if (key) sources.push(context.source);
+                return value;
+            });
+            [parsed[high] === low + '\n' + high, parsed['�'] === high,
+             sources[0] === '"' + low + '\\n' + high + '"', sources[1] === '"' + high + '"',
+             JSON.parse(JSON.stringify(parsed))[high] === parsed[high]].join()"#, "true,true,true,true,true"),
+        (r#"var low = '\udc00';
+            JSON.parse('"\\uD800' + low + '"') === '\ud800\udc00' && JSON.parse('"' + low + '"') === low"#, "true"),
+        (r#"var seen = [];
+            var data = JSON.parse('[-0,1.0]', function (k, v, c) {
+                if (k === '0') { this[1] = -0; seen.push(Object.is(v, -0), c.source); }
+                if (k === '1') seen.push(!('source' in c));
+                return v;
+            });
+            var encoded = JSON.stringify({ toJSON(k) { seen.push(k === ''); return data; } },
+                (k, v) => k === '1' ? undefined : v);
+            try { JSON.stringify([1n]); } catch (e) { seen.push(e instanceof TypeError); }
+            seen.join() + ':' + encoded"#, "true,-0,true,true,true:[0,null]"),
         ("var src = '{\"a\":[1,2,{\"b\":null}],\"c\":\"x\\\\ny\",\"d\":true,\"e\":-150.5,\"f\":{}}'; JSON.stringify(JSON.parse(src)) === src", "true"),
         ("var o = JSON.parse('{\"n\": {\"list\": [10, 20, [30]], \"s\": \"\\\\u0041\\\\u00e9\\\\n\"}}'); o.n.list[2][0] + ':' + o.n.s.length + ':' + o.n.s.charCodeAt(0) + ':' + o.n.s.charCodeAt(1) + ':' + o.n.s.charCodeAt(2)", "30:3:65:233:10"),
         ("JSON.parse('\"\\ud83d\\ude00\"').length + ':' + JSON.parse('\"\\ud83d\\ude00\"').codePointAt(0)", "2:128512"),
@@ -817,7 +842,8 @@ fn syntax_asi_and_errors() {
         ("1 +", "Unexpected end of input"),
         ("function (", "Unexpected token"),
         ("{ var a = 1;", "Unexpected end of input"),
-        ("'abc", "Unterminated string literal"),
+        ("'abc", "Invalid or unexpected token: unterminated string literal"),
+        ("'line\nbreak'", "Invalid or unexpected token: unterminated string literal"),
         ("/* open", "Unterminated comment"),
         ("var a = 1;\nvar b = ;\n", "(test.js:2)"),
         ("var r = /re/gg", "Duplicate regular expression flag"),

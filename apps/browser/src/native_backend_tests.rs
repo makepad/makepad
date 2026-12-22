@@ -6,6 +6,75 @@ use crate::WebViewAction;
 use makepad_web_runtime::{RuntimeEvent, SiteEvent};
 use std::time::Instant;
 
+#[test]
+fn profile_startup_keeps_pending_tabs_and_attaches_the_saved_http_cache() {
+    use makepad_web_net::{FetchRequest, MockTransport, NetLimits, RawHttpResponse, SharedFetchClient, Url};
+    let profile = crate::persist::TestProfile::new("startup");
+    let url = Url::parse("https://startup.example/asset").unwrap();
+    let client = |transport, jar| SharedFetchClient::with_cookies_and_profile(
+        transport, NetLimits::default(), jar, Default::default());
+    {
+        let _writer = profile.start();
+        let network = ProfileNetwork::open(&profile.dir).unwrap();
+        let mut transport = MockTransport::default();
+        let mut response = RawHttpResponse::new(200, b"saved".to_vec());
+        response.headers.push(("Cache-Control".into(), "public, max-age=3600".into()));
+        transport.insert("GET", &url, response);
+        client(transport, network.cookies.clone()).fetch(FetchRequest::get(url.clone())).unwrap();
+    }
+
+    let mut cx = Cx::new(Box::new(|_, _| {}));
+    cx.init_cx_os();
+    let mut app = cx.with_vm(|vm| crate::App::from_script_mod(vm, <crate::App as AppMain>::script_mod));
+    app.open_profile(&mut cx, crate::EngineMode::Native, Some(profile.dir.clone()));
+    let id = app.with_webview(&mut cx, |cx, view| {
+        assert_eq!(view.opening, Some(crate::EngineMode::Native));
+        assert!(view.native.is_none());
+        let first = view.new_tab(cx, "about:blank", true);
+        let id = view.new_tab(cx, "about:blank", true);
+        view.close_tab(cx, first);
+        view.navigate(cx, &url.as_str());
+        view.media_command(cx, crate::media_ui::MediaUiCommand::ToggleMute);
+        view.stop(cx);
+        id
+    }).unwrap();
+    app.refresh_chrome(&mut cx);
+    app.set_smooth_scroll(&mut cx, false);
+    for window in cx.windows.id_iter().collect::<Vec<_>>() {
+        let geom = &mut cx.windows[window].window_geom;
+        geom.inner_size = dvec2(1280., 860.);
+        geom.dpi_factor = 1.;
+    }
+    cx.redraw_all();
+    let draw = Event::Draw(std::mem::take(&mut cx.new_draw_event));
+    AppMain::handle_event(&mut app, &mut cx, &draw);
+    assert!(app.ui.text_input(&cx, ids!(omnibox)).area().is_valid(&cx));
+    app.with_webview(&mut cx, |cx, view| {
+        assert!(view.native_surface.area().is_valid(cx));
+        assert!(view.native.is_none() && view.active_info().media.unwrap().audio.muted);
+    }).unwrap();
+    // The test waits for the pool away from the UI handler, without racing a sleep.
+    let task = app.opening.take().unwrap();
+    let (done, ready) = std::sync::mpsc::sync_channel(1);
+    cx.task_pool().submit(makepad_platform::thread::Class::Background, move || {
+        let _ = done.try_send(task.join());
+    }).unwrap().detach();
+    let opened = ready.recv_timeout(Duration::from_secs(3)).unwrap().unwrap();
+    app.attach_profile(&mut cx, opened);
+    app.with_webview(&mut cx, |cx, view| {
+        assert!(!view.smooth_scroll());
+        let native = view.native.as_ref().unwrap();
+        assert_eq!(native.tabs.len(), 1);
+        assert!(native.tabs[&id].muted);
+        assert_eq!(native.tabs[&id].url(), url.as_str());
+        assert_eq!(native.tabs[&id].wire_id, 0, "Stop prevented the pending navigation");
+        let offline = client(MockTransport::default(), native.cookies.clone());
+        assert_eq!(offline.fetch(FetchRequest::get(url)).unwrap().body, b"saved");
+        assert_eq!(offline.cache_stats().hits, 1);
+        view.shutdown_all(cx);
+    }).unwrap();
+}
+
 /// Takes the sites' news until `done` holds; a site that never delivers fails the test.
 pub(super) fn wait_for(cx: &mut Cx, native: &mut NativeBackend, surface: &mut WebSurface, what: &str,
     done: impl Fn(&NativeBackend) -> bool) {
@@ -106,7 +175,7 @@ fn origin_private_files_survive_a_restart_and_stay_out_of_other_profiles() {
     app.with_webview(&mut cx, |cx, view| {
         // Says what the last visit left in the file, then writes it.
         let mut visit = |cx: &mut Cx, dir: Option<PathBuf>, expected: &str| {
-            let profile = Arc::new(ProfileWriter::start(cx, dir));
+            let profile = Arc::new(ProfileWriter::start(&cx.thread_spawner(), dir));
             view.native = Some(NativeBackend::new(view.widget_uid(), false, profile));
             let id = view.new_tab(cx, "about:blank", true);
             let native = view.native.as_mut().unwrap();

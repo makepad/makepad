@@ -9,7 +9,86 @@
 #![forbid(unsafe_code)]
 
 use makepad_web_renderer::{wt, SurfaceScrollPhase};
+use makepad_widgets::OsType;
 use wt::input::WheelCoalescing;
+
+/// Page px per point a mouse wheel reports. The platform's points suit widgets and differ by
+/// backend; pages expect Chrome's distances: 40 px for each (already accelerated) macOS line of
+/// 32 points, 120 px a notch in a Linux window (60 points), 100 px a notch on Windows (120) and
+/// on a display the app or its window manager drives (40). A web page already gets browser px.
+pub(crate) fn wheel_scale(os: &OsType) -> f32 {
+    match os {
+        OsType::Macos => 40. / 32.,
+        OsType::Windows => 100. / 120.,
+        OsType::LinuxDirect => 100. / 40.,
+        OsType::LinuxWindow(_) => if cfg!(makepad_os) { 100. / 40. } else { 120. / 60. },
+        _ => 1.,
+    }
+}
+
+/// How long a glide of `distance` px takes, in seconds: a notch settles in 200 ms, a long way
+/// (a fast spin) in as little as 100 ms, so the page keeps up with the wheel.
+fn glide_secs(distance: f64) -> f64 {
+    (0.2 - (distance.abs() - 120.) / 3600.).clamp(0.1, 0.2)
+}
+
+/// One axis of a smooth scroll: a cubic from the speed it starts at to rest at `distance`.
+/// `slope` is the starting speed in `distance / duration`. From 1.5 the speed only falls, and up
+/// to 3 the cubic never overshoots; at 2 it brakes evenly.
+#[derive(Clone, Copy, Debug, Default)]
+struct Glide {
+    distance: f64,
+    slope: f64,
+    duration: f64,
+    elapsed: f64,
+    /// The part of `distance` not handed out yet.
+    left: f64,
+}
+
+impl Glide {
+    /// Px a second, signed.
+    fn speed(&self) -> f64 {
+        if self.left == 0. { return 0.; }
+        let (m, s) = (self.slope, self.elapsed / self.duration);
+        self.distance / self.duration * (m + (6. - 4. * m) * s + (3. * m - 6.) * s * s)
+    }
+
+    /// What is left with a notch of `delta` more: a turn the other way drops the old momentum.
+    fn left_after(&self, delta: f32) -> f64 {
+        let delta = f64::from(delta);
+        if self.left * delta < 0. { delta } else { self.left + delta }
+    }
+
+    /// Heads for `distance` from here, never slower than it moves now.
+    fn retarget(&mut self, distance: f64, duration: f64) {
+        let speed = if self.left * distance > 0. { self.speed() } else { 0. };
+        // A notch that joins a glide needs less of a kick than one that starts it.
+        let (floor, duration) = if speed == 0. { (2., duration) } else { (1.5, duration.min(3. * distance / speed)) };
+        let slope = (speed * duration / distance).clamp(floor, 3.);
+        *self = Self { distance, slope, duration, elapsed: 0., left: distance };
+    }
+
+    /// Moves on by `dt` seconds; the steps of a glide sum to its distance.
+    fn step(&mut self, dt: f64) -> f32 {
+        if self.left == 0. { return 0.; }
+        self.elapsed += dt;
+        let (m, s) = (self.slope, (self.elapsed / self.duration).min(1.));
+        let left = self.distance * (1. - s * (m + s * (3. - 2. * m + s * (m - 2.))));
+        if s == 1. || left.abs() < 0.25 { return std::mem::take(&mut self.left) as f32; }
+        let step = (self.left - left) as f32;
+        self.left -= f64::from(step);
+        step
+    }
+}
+
+/// The unanimated remainder of accepted wheels, at the pointer's latest place.
+#[derive(Clone, Copy, Debug)]
+struct Coast {
+    x: f32,
+    y: f32,
+    dx: Glide,
+    dy: Glide,
+}
 
 /// The scrolling gathered since the last flush, at the pointer's latest place.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -68,10 +147,11 @@ pub(crate) struct WheelCoalescer {
     smooth_scroll: bool,
     /// Gathered physical input. Only this delta can go to a listener.
     notch: Option<PendingWheel>,
-    /// Unanimated remainder of previously accepted compositor wheels.
-    coast: Option<PendingWheel>,
+    coast: Option<Coast>,
     coast_retargeted: bool,
     last_smooth_time: Option<f64>,
+    /// The display's refresh, which a glide's first step covers.
+    frame_interval: f64,
     /// The latest pointer move not yet handed to the page.
     held_pointer: Option<(f32, f32)>,
     sent_pointer_this_frame: bool,
@@ -93,6 +173,7 @@ impl Default for WheelCoalescer {
             coast: None,
             coast_retargeted: false,
             last_smooth_time: None,
+            frame_interval: 1.0 / 60.0,
             held_pointer: None,
             sent_pointer_this_frame: false,
             buttons_down: [0; 4],
@@ -112,6 +193,10 @@ impl WheelCoalescer {
         self.smooth_scroll
     }
 
+    pub(crate) fn set_frame_interval(&mut self, secs: f64) {
+        self.frame_interval = secs;
+    }
+
     fn stop_coast(&mut self) {
         // A press or a device change before vsync still delivers the
         // physical wheel. Only the animation already in flight ends.
@@ -126,9 +211,11 @@ impl WheelCoalescer {
     }
 
     pub(crate) fn update_smooth_pointer(&mut self, x: f32, y: f32) {
-        for w in [&mut self.notch, &mut self.coast].into_iter().flatten() {
-            self.coast_retargeted |= (w.x, w.y) != (x, y);
-            (w.x, w.y) = (x, y);
+        let notch = self.notch.as_mut().map(|w| (&mut w.x, &mut w.y));
+        let coast = self.coast.as_mut().map(|c| (&mut c.x, &mut c.y));
+        for (at_x, at_y) in [notch, coast].into_iter().flatten() {
+            self.coast_retargeted |= (*at_x, *at_y) != (x, y);
+            (*at_x, *at_y) = (x, y);
         }
     }
 
@@ -296,13 +383,10 @@ impl WheelCoalescer {
     }
 
     fn remaining(&self) -> Option<PendingWheel> {
-        let Some(mut wheel) = self.notch else { return self.coast };
-        if let Some(prev) = self.coast {
-            let accumulate = |rem: f32, delta: f32| if rem * delta < 0.0 { delta } else { (rem + delta).clamp(f32::MIN, f32::MAX) };
-            wheel.dx = accumulate(prev.dx, wheel.dx);
-            wheel.dy = accumulate(prev.dy, wheel.dy);
-        }
-        Some(wheel)
+        let Some(coast) = self.coast else { return self.notch };
+        let at = self.notch.unwrap_or(PendingWheel { x: coast.x, y: coast.y, dx: 0., dy: 0. });
+        let px = |left: f64| (left as f32).clamp(f32::MIN, f32::MAX);
+        Some(PendingWheel { dx: px(coast.dx.left_after(at.dx)), dy: px(coast.dy.left_after(at.dy)), ..at })
     }
 
     /// Check once for the gathered input, before starting the coast or
@@ -311,7 +395,7 @@ impl WheelCoalescer {
     pub(crate) fn take_flush_when(&mut self, now_secs: f64, recheck: bool, may_coast: impl FnOnce(PendingWheel) -> bool) -> Option<CoalescedFlush> {
         // Keep OS wheel deltas and their pointer/gesture intact on a mixed-device frame.
         if self.has_pending_os_event() { return self.take_pending(); }
-        let Some(mut rem) = self.remaining() else { return self.take_pending() };
+        let Some(rem) = self.remaining() else { return self.take_pending() };
         let notch = self.notch.take();
         let moved = std::mem::take(&mut self.coast_retargeted);
         if (notch.is_some() || moved || recheck) && !may_coast(rem) {
@@ -320,24 +404,19 @@ impl WheelCoalescer {
             return self.flush(notch, notch, transition);
         }
         let dt = match self.last_smooth_time {
-            Some(prev) if now_secs.is_finite() => (now_secs - prev).clamp(1.0 / 240.0, 1.0 / 20.0),
-            _ => 1.0 / 60.0,
-        };
-        let alpha = -(-dt / 0.055_f64).exp_m1() as f32;
-        fn step(rem: &mut f32, alpha: f32) -> f32 {
-            let step = *rem * alpha;
-            if (*rem - step).abs() < 0.25 {
-                std::mem::take(rem)
-            } else {
-                *rem -= step;
-                step
+            Some(prev) if now_secs.is_finite() => now_secs - prev,
+            _ => self.frame_interval,
+        }.clamp(1.0 / 240.0, 1.0 / 20.0);
+        let mut coast = self.coast.unwrap_or(Coast { x: rem.x, y: rem.y, dx: Glide::default(), dy: Glide::default() });
+        (coast.x, coast.y) = (rem.x, rem.y);
+        if let Some(notch) = notch {
+            let duration = glide_secs(f64::from(rem.dx.abs().max(rem.dy.abs())));
+            for (glide, delta) in [(&mut coast.dx, notch.dx), (&mut coast.dy, notch.dy)] {
+                if delta != 0. { glide.retarget(glide.left_after(delta), duration); }
             }
         }
-        let wheel = PendingWheel {
-            x: rem.x, y: rem.y,
-            dx: step(&mut rem.dx, alpha), dy: step(&mut rem.dy, alpha),
-        };
-        self.coast = (rem.dx != 0. || rem.dy != 0.).then_some(rem);
+        let wheel = PendingWheel { x: rem.x, y: rem.y, dx: coast.dx.step(dt), dy: coast.dy.step(dt) };
+        self.coast = (coast.dx.left != 0. || coast.dy.left != 0.).then_some(coast);
         if !self.coasting() {
             self.last_smooth_time = None;
         } else if now_secs.is_finite() {
@@ -706,25 +785,111 @@ mod tests {
             let mut c = WheelCoalescer::default();
             c.push(0., 0., 0., 300., P::None, true);
             c.take_flush_at(0.);
-            (1..=hz / 10).map(|i| c.take_flush_at(i as f64 / hz as f64).unwrap().wheel.unwrap().dy).sum::<f32>()
+            (1..=hz / 20).map(|i| c.take_flush_at(i as f64 / hz as f64).unwrap().wheel.unwrap().dy).sum::<f32>()
         };
         assert!((distance(120) - distance(60)).abs() < 0.001);
     }
 
     #[test]
     fn smooth_clock_starts_immediately_and_clamps_display_intervals() {
-        fn fraction(dt: f64) -> f32 { (1. - (-dt / 0.055).exp()) as f32 }
+        // An evenly braking 100 px glide of 200 ms.
+        fn at(secs: f64) -> f64 { let s = secs / 0.2; 100. * s * (2. - s) }
         let mut c = WheelCoalescer::default();
-        for (now, dt) in [(50., 1./60.), (50.001, 1./240.), (51., 1./20.),
-                          (51.+1./120., 1./120.), (f64::NAN, 1./60.)] {
-            if !c.has_pending() { c.push(0., 0., 0., 100., P::None, true); }
-            let remaining = c.remaining().unwrap().dy;
+        c.push(0., 0., 0., 100., P::None, true);
+        let (mut secs, mut now) = (0., 50.);
+        for (wait, dt) in [(0., 1./60.), (0.001, 1./240.), (1., 1./20.), (1./120., 1./120.), (f64::NAN, 1./60.)] {
+            now += wait;
             let w = c.take_flush_at(now).unwrap().wheel.unwrap();
-            assert!((w.dy - remaining * fraction(dt)).abs() < 0.00001);
+            assert!((f64::from(w.dy) - (at(secs + dt) - at(secs))).abs() < 0.0001);
+            secs += dt;
         }
         while c.take_flush().is_some() {}
+        c.set_frame_interval(1. / 120.);
         c.push(0., 0., 0., 100., P::None, true);
-        assert!((c.take_flush_at(1000.).unwrap().wheel.unwrap().dy - 100.*fraction(1./60.)).abs() < 0.00001);
+        assert!((f64::from(c.take_flush_at(1000.).unwrap().wheel.unwrap().dy) - at(1. / 120.)).abs() < 0.0001);
+    }
+
+    /// The steps of a glide to its end at `hz`, turning `notch(frame)` ahead of each frame.
+    fn glide(hz: u32, frames: usize, notch: impl Fn(usize) -> f32) -> Vec<f32> {
+        let mut c = WheelCoalescer::default();
+        c.set_frame_interval(1. / f64::from(hz));
+        let mut steps = Vec::new();
+        for frame in 0.. {
+            if frame < frames && notch(frame) != 0. { c.push(0., 0., 0., notch(frame), P::None, true); }
+            if frame >= frames && !c.has_pending() { break; }
+            assert!(frame < 1000, "a glide settles");
+            // Each flush but the last leaves the next frame due.
+            let flush = c.take_flush_at(frame as f64 / f64::from(hz));
+            steps.push(flush.and_then(|f| f.wheel).map_or(0., |w| w.dy));
+        }
+        steps
+    }
+
+    #[test]
+    fn a_notch_starts_at_once_slows_evenly_and_lands_exactly() {
+        for (hz, frames) in [(60, 10..=15), (120, 20..=30)] {
+            for notch in [4., 40., 100., 120., -100.] {
+                let steps = glide(hz, 1, |_| notch);
+                assert_eq!(steps.iter().map(|&s| f64::from(s)).sum::<f64>() as f32, notch);
+                assert!(steps[0] / notch > 0.05 && steps[0] / notch < 0.2, "crisp, no jump: {steps:?}");
+                if notch.abs() < 40. { continue; }
+                assert!(frames.contains(&steps.len()), "{} frames at {hz} Hz", steps.len());
+                // The last step also takes the sub-pixel rest.
+                assert!(steps[..steps.len() - 1].windows(2).all(|w| w[1] / w[0] > 0. && w[1] / w[0] < 1.), "{steps:?}");
+                assert!(steps.last().unwrap().abs() < 1.);
+            }
+        }
+    }
+
+    #[test]
+    fn a_spinning_wheel_keeps_its_speed_and_every_pixel() {
+        for hz in [60, 120] {
+            for every in [1, 2, 3, 5, 8] {
+                let turned = |frame: usize| if frame % every == 0 { 100. } else { 0. };
+                let frames = every * 12;
+                let steps = glide(hz, frames, turned);
+                assert_eq!(steps.iter().map(|&s| f64::from(s)).sum::<f64>().round(), 1200.);
+                assert!(steps.iter().all(|&s| s > 0.), "no stall or reversal: {steps:?}");
+                for frame in (every..frames).step_by(every) {
+                    assert!(steps[frame] >= steps[frame - 1] * 0.9, "a notch never brakes the glide: {steps:?}");
+                }
+            }
+        }
+        // A fast wheel's fine counts, and a small notch at full speed, do not brake it either.
+        let steps = glide(120, 10, |frame| if frame == 0 { 400. } else { 1. });
+        assert_eq!(steps.iter().map(|&s| f64::from(s)).sum::<f64>().round(), 409.);
+        assert!(steps[1..10].windows(2).all(|w| w[1] > w[0] * 0.8), "{steps:?}");
+    }
+
+    #[test]
+    fn turning_back_drops_the_old_momentum_at_once() {
+        for frame in 1..10 {
+            let steps = glide(60, 10, |f| if f == 0 { 100. } else if f == frame { -100. } else { 0. });
+            assert!(steps[..frame].iter().all(|&s| s > 0.));
+            assert!(steps[frame] < -10. && steps[frame..].iter().all(|&s| s <= 0.), "{steps:?}");
+            assert_eq!(steps[frame..].iter().map(|&s| f64::from(s)).sum::<f64>().round(), -100.);
+        }
+    }
+
+    #[test]
+    fn trackpad_deltas_pass_unchanged_in_their_own_frame() {
+        let mut c = WheelCoalescer::default();
+        for (i, (dy, phase)) in [(0.3, P::Began), (17.25, P::Changed), (-3.5, P::Changed), (1., P::Ended), (240., P::Momentum), (0.1, P::Momentum)]
+            .into_iter().enumerate() {
+            c.push(0., 0., -dy, dy, phase, false);
+            let flush = c.take_flush_at(i as f64 / 120.).unwrap();
+            assert_eq!(flush.wheel, Some(PendingWheel { x: 0., y: 0., dx: -dy, dy }));
+            assert!(!c.coasting());
+        }
+    }
+
+    #[test]
+    fn a_notch_moves_a_page_as_far_as_chrome() {
+        let window = OsType::LinuxWindow(Default::default());
+        for (os, points, px) in [(OsType::Macos, 3.2, 4.), (OsType::Macos, 32., 40.), (OsType::Windows, 120., 100.),
+            (OsType::LinuxDirect, 40., 100.), (window, 60., 120.), (OsType::Unknown, 32., 32.)] {
+            assert!((points * wheel_scale(&os) - px).abs() < 0.0001, "{points} points");
+        }
     }
 
     #[test]

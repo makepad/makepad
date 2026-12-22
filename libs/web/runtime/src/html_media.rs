@@ -408,6 +408,8 @@ pub(crate) struct MediaPlayerState {
     /// Before metadata, the default playback start. Afterward, a currentTime
     /// assignment remains observable until the next media step.
     script_time: Option<f64>,
+    /// The first clock reading in a task, shared with its microtasks.
+    sampled_time: Option<(u64, f64)>,
     played: PlayedRanges,
     pub playback_rate: f64, pub default_playback_rate: f64,
     pub volume: f32, pub muted: bool, pub default_muted: bool,
@@ -445,7 +447,7 @@ impl MediaPlayerState {
             progressive_ms: None, range_load: None, worker_source: None, session: None, load_gen: 0, seek_generation: 0, needs_seek_preroll: false, pending_seek_flush: false,
             ready_state: HAVE_NOTHING, network_state: NETWORK_EMPTY, paused: true, ended: false,
             seeking: false, fired_playing: false, stalled: false, current_time_ns: 0, duration_ns: None,
-            script_time: None, played: PlayedRanges::default(),
+            script_time: None, sampled_time: None, played: PlayedRanges::default(),
             playback_rate: 1.0, default_playback_rate: 1.0, volume: 1.0, muted, default_muted: muted,
             anchor_pts_ns: 0, anchor_wall_ns: 0, last_audio_pts_ns: None, last_audio_wall_ns: 0,
             last_timeupdate_wall_ns: 0, decoded_queue: VecDeque::new(), schedule: None, current_frame: None,
@@ -457,10 +459,18 @@ impl MediaPlayerState {
             candidate: None, previous_source: None, awaiting_source: false, autoplay_blocked: false,
         }
     }
-    /// The official position stays stable during script, even while the
-    /// compositor and mixer advance independently.
+
     fn current_time(&self) -> f64 {
         self.script_time.unwrap_or(self.current_time_ns as f64 / 1e9)
+    }
+
+    fn time_for_script(&mut self, task: u64) -> f64 {
+        if self.script_time.is_some() || self.seeking || self.error.is_some() { return self.current_time(); }
+        if let Some((_, time)) = self.sampled_time.filter(|&(read, _)| read == task) { return time; }
+        // The mixer and compositor can advance between tasks without a page tick.
+        let time = self.display_time_ns() as f64 / 1e9;
+        self.sampled_time = Some((task, time));
+        time
     }
 
     /// Only the playback clock advances through the intervening media. Seeks
@@ -529,6 +539,8 @@ pub(crate) struct MediaPlaybackHost {
     pub sb_lists: HashMap<u64, (u64, bool)>, pub media_source_urls: HashMap<String, u64>,
     pub time_ranges: HashMap<u64, Vec<(f64, f64)>>, pub media_errors: HashMap<u64, (u16, String)>,
     pub playback_qualities: HashMap<u64, (f64, u32, u32, u32)>, pub players: HashMap<NodeId, MediaPlayerState>,
+    /// Advances at a microtask checkpoint, without walking all media elements.
+    pub position_task: u64,
     pub idl_handlers: HashMap<(u64, &'static str), ObjId>,
     pub pending_host_events: VecDeque<(ObjId, &'static str)>, pub pending_node_events: VecDeque<(NodeId, &'static str)>,
     pub pending_track_ops: VecDeque<TrackOp>,
@@ -553,7 +565,7 @@ impl MediaPlaybackHost {
         Self {
             codec_support, media_sources: HashMap::new(), source_buffers: HashMap::new(), removed_source_buffers: HashSet::new(), pending_attach: Vec::new(), pending_select: Vec::new(), select_queued: false, sb_lists: HashMap::new(),
             media_source_urls: HashMap::new(), time_ranges: HashMap::new(), media_errors: HashMap::new(),
-            playback_qualities: HashMap::new(), players: HashMap::new(), idl_handlers: HashMap::new(),
+            playback_qualities: HashMap::new(), players: HashMap::new(), position_task: 0, idl_handlers: HashMap::new(),
             pending_host_events: VecDeque::new(), pending_node_events: VecDeque::new(), pending_track_ops: VecDeque::new(), text_track_api: None,
             pending_sb_ops: VecDeque::new(), pending_fetches: HashMap::new(),
             pending_play_settles: Vec::new(), pending_vfcs: Vec::new(), display: DisplayBeats::default(), sblist_handler: None,
@@ -936,6 +948,11 @@ fn media_ro(cx: &mut JsContext, t: JsValue, key: &str) -> JsResult<JsValue> {
     if matches!(key, "networkState" | "readyState" | "currentSrc") { load_parsed(cx, t)?; }
     with_host(cx, |vm, h| {
         let n = media_node(vm, h, t)?;
+        if key == "currentTime" {
+            let task = h.media_playback.position_task;
+            let time = h.media_playback.players.get_mut(&n).map_or(0.0, |p| p.time_for_script(task));
+            return Ok(JsValue::number(time));
+        }
         let p = h.media_playback.players.get(&n);
         Ok(match key {
             "currentSrc" => vm.new_string(p.map_or("", |p| p.current_src.as_str())),
@@ -944,7 +961,6 @@ fn media_ro(cx: &mut JsContext, t: JsValue, key: &str) -> JsResult<JsValue> {
             "paused" => JsValue::from_bool(p.map_or(true, |p| p.paused)),
             "ended" => JsValue::from_bool(p.is_some_and(|p| p.ended)),
             "seeking" => JsValue::from_bool(p.is_some_and(|p| p.seeking)),
-            "currentTime" => JsValue::number(p.map_or(0.0, MediaPlayerState::current_time)),
             "playbackRate" => JsValue::number(p.map_or(1.0, |p| p.playback_rate)),
             "defaultPlaybackRate" => JsValue::number(p.map_or(1.0, |p| p.default_playback_rate)),
             "volume" => JsValue::number(f64::from(p.map_or(1.0, |p| p.volume))),
@@ -997,13 +1013,13 @@ fn new_audio_element(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<
 pub(crate) fn video_node(vm: &mut Vm, h: &WebHost, t: JsValue) -> JsResult<NodeId> {
     let node = h.node(vm, t, HostClass::Node)?;
     if h.page.dom.element_data(node).is_some_and(|e| e.is_html("video")) { Ok(node) }
-    else { Err(vm.type_error("Incompatible HTMLVideoElement receiver")) }
+    else { Err(vm.type_error("Illegal invocation")) }
 }
 
 pub(crate) fn media_node(vm: &mut Vm, h: &WebHost, t: JsValue) -> JsResult<NodeId> {
     let n = h.node(vm, t, HostClass::Node)?;
     if h.page.dom.element_data(n).is_some_and(|e| e.is_html("video") || e.is_html("audio")) { Ok(n) }
-    else { Err(vm.type_error("Incompatible HTMLMediaElement receiver")) }
+    else { Err(vm.type_error("Illegal invocation")) }
 }
 
 fn bool_attr_get(cx: &mut JsContext, t: JsValue, attr: &str) -> JsResult<JsValue> { with_host(cx, |vm, h| Ok(JsValue::from_bool(h.page.dom.has_attr(media_node(vm, h, t)?, attr)))) }
@@ -1070,8 +1086,15 @@ pub(crate) fn attr_changed(h: &mut WebHost, n: NodeId, key: &str) {
 
 pub(crate) fn set_media_error(h: &mut WebHost, node: NodeId, code: u16, msg: &str) {
     let p = ensure_player(h, node);
-    (p.error, p.paused, p.fired_playing, p.network_state) = (Some((code, msg.to_string())), true, false, if code == 4 { NETWORK_NO_SOURCE } else { NETWORK_EMPTY });
+    (p.error, p.paused, p.fired_playing) = (Some((code, msg.to_string())), true, false);
+    p.network_state = match code {
+        4 => NETWORK_NO_SOURCE,
+        _ if p.ready_state == HAVE_NOTHING => NETWORK_EMPTY,
+        _ => NETWORK_IDLE,
+    };
     sync_session_playback_state(p);
+    // A failed resource cannot deliver the seek preview or run another decoder step.
+    (p.seeking, p.pending_seek_flush, p.needs_seek_preroll) = (false, false, false);
     let pending: Vec<_> = p.play_promises.drain(..).collect();
     for cap in pending { h.media_playback.pending_play_settles.push((cap, Some(("NotSupportedError", "Media playback failed")))); }
     h.media_playback.pending_node_events.push_back((node, "error"));
@@ -1412,7 +1435,7 @@ fn media_pause(h: &mut WebHost, node: NodeId) {
 pub(crate) fn seek_media(h: &mut WebHost, node: NodeId, secs: f64) {
     let now_ns = clock_now_ns(h);
     let p = ensure_player(h, node);
-    if p.ready_state == HAVE_NOTHING || matches!(p.src_object, Some(SrcObjectKind::MediaStream(_))) { return; }
+    if p.error.is_some() || p.ready_state == HAVE_NOTHING || matches!(p.src_object, Some(SrcObjectKind::MediaStream(_))) { return; }
     let Some((start, end)) = player_seekable_range(h, node) else {
         ensure_player(h, node).seeking = false;
         return;
@@ -1490,6 +1513,7 @@ impl PageSession {
             destination: if video { RequestDestination::Video } else { RequestDestination::Audio },
             referrer: self.host.document_referrer_url(doc), referrer_policy: self.host.document_referrer_policy(doc),
             user_activated: false, embedder_policy: self.host.document_coep(doc),
+            ..Default::default()
         };
         if let Err(error) = self.worker.submit_checked(job, meta, redirects) {
             self.devtools.net.failed(fetch_id.0, &error);

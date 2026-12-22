@@ -43,6 +43,8 @@ struct PageSw {
     registry: Arc<RegShared>,
     client_id: String,
     container: ObjId,
+    /// The `navigator.serviceWorker` slot: in each window of the page, that window's container.
+    container_slot: usize,
     /// Registration objects, with the installing version last seen (`updatefound`).
     regs: HashMap<u64, (ObjId, Option<u64>)>,
     /// `ServiceWorker` objects, with their script URL and the state last seen (`statechange`).
@@ -114,6 +116,16 @@ fn worker_obj(vm: &mut Vm, h: &mut WebHost, v: Option<VerInfo>) -> JsValue {
     JsValue::from_obj(obj)
 }
 
+/// WebIDL's receiver check for the members of `ServiceWorkerContainer`: `t` is the
+/// `navigator.serviceWorker` of the page or one of its frames.
+fn check_container(vm: &mut Vm, h: &mut WebHost, t: JsValue) -> JsResult<()> {
+    let id = h.try_id(vm, t, HostClass::EventTargetObj);
+    let Some(slot) = page(h).map(|p| p.container_slot) else { return Err(vm.type_error("Illegal invocation")) };
+    let windows = std::iter::once(&h.nav_slots).chain(h.frames.isolated_realms.values().map(|r| &r.nav_slots));
+    let mut containers = windows.filter_map(|slots| slots.get(slot));
+    if id.is_some() && containers.any(|&c| h.try_id(vm, c, HostClass::EventTargetObj) == id) { Ok(()) } else { Err(vm.type_error("Illegal invocation")) }
+}
+
 fn reg_of(vm: &mut Vm, h: &mut WebHost, t: JsValue) -> JsResult<u64> {
     match target(vm, h, t) { Some(Target::Reg(r)) => Ok(r), _ => Err(vm.type_error("Illegal invocation")) }
 }
@@ -138,8 +150,9 @@ fn start_job(h: &mut WebHost, cap: Capability, script: Url, scope: Url) {
     p.registry.register(&p.client_id, id, script, scope, spawner);
 }
 
-fn register(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
+fn register(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
     Capability::start(cx, |cx, cap| {
+        with_host(cx, |vm, h| check_container(vm, h, t))?;
         let raw = crate::trusted_types_js::verify_trusted_sink(cx, crate::trusted_types_js::TrustedKind::ScriptUrl, arg(a, 0), "ServiceWorkerContainer register")?;
         let scope = option(cx, arg(a, 1), "scope")?;
         let scope = if scope.is_undefined() { None } else { Some(cx.to_string(scope)?.to_string()) };
@@ -168,20 +181,21 @@ fn realm_base(vm: &Vm, h: &WebHost) -> Url {
 }
 
 /// `getRegistration(url)` (`list` false) or `getRegistrations()`.
-fn get_registrations(cx: &mut JsContext, a: &[JsValue], list: bool) -> JsResult<JsValue> {
-    let cap = Capability::new(cx)?;
-    let raw = if list || arg(a, 0).is_undefined() { None } else { Some(cx.to_string(a[0])?.to_string()) };
-    let r = with_host(cx, |vm, h| {
-        let own = crate::frames_nav::realm_doc(vm, h).map_or_else(|| h.page.url.clone(), |doc| h.document_url(doc));
-        let url = match &raw { Some(raw) => same_origin_url(vm, h, raw, &realm_base(vm, h), "client")?, None => own };
-        let origin = crate::frames_nav::realm_origin(vm, h);
-        let client = is_client(vm, h);
-        let Some(p) = page(h) else { return Ok(JsValue::UNDEFINED) };
-        let ids = if client { p.registry.lookup(&origin, (!list).then_some(&url)) } else { Vec::new() };
-        let objs: Vec<JsValue> = ids.into_iter().map(|id| reg_obj(vm, h, id)).collect();
-        Ok(if list { JsValue::from_obj(vm.new_array(objs)) } else { objs.first().copied().unwrap_or(JsValue::UNDEFINED) })
-    });
-    cap.settle(cx, r)
+fn get_registrations(cx: &mut JsContext, t: JsValue, a: &[JsValue], list: bool) -> JsResult<JsValue> {
+    Capability::run(cx, |cx| {
+        with_host(cx, |vm, h| check_container(vm, h, t))?;
+        let raw = if list || arg(a, 0).is_undefined() { None } else { Some(cx.to_string(a[0])?.to_string()) };
+        with_host(cx, |vm, h| {
+            let own = crate::frames_nav::realm_doc(vm, h).map_or_else(|| h.page.url.clone(), |doc| h.document_url(doc));
+            let url = match &raw { Some(raw) => same_origin_url(vm, h, raw, &realm_base(vm, h), "client")?, None => own };
+            let origin = crate::frames_nav::realm_origin(vm, h);
+            let client = is_client(vm, h);
+            let Some(p) = page(h) else { return Ok(JsValue::UNDEFINED) };
+            let ids = if client { p.registry.lookup(&origin, (!list).then_some(&url)) } else { Vec::new() };
+            let objs: Vec<JsValue> = ids.into_iter().map(|id| reg_obj(vm, h, id)).collect();
+            Ok(if list { JsValue::from_obj(vm.new_array(objs)) } else { objs.first().copied().unwrap_or(JsValue::UNDEFINED) })
+        })
+    })
 }
 
 /// The registration that controls (or would control) this document, once it has an active worker.
@@ -193,7 +207,9 @@ fn ready_registration(vm: &mut Vm, h: &mut WebHost) -> Option<JsValue> {
     Some(reg_obj(vm, h, id))
 }
 
-fn ready(cx: &mut JsContext, _: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
+fn ready(cx: &mut JsContext, t: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
+    // A promise attribute rejects where another would throw.
+    if let Err(e) = with_host(cx, |vm, h| check_container(vm, h, t)) { return Capability::from_result(cx, Err(e)); }
     // It never settles for a frame that no worker can control.
     if !with_host(cx, |vm, h| Ok(is_client(vm, h)))? {
         let cap = Capability::new(cx)?;
@@ -233,11 +249,12 @@ pub(crate) fn install(vm: &mut Vm, h: &mut WebHost) {
     event_handlers!(vm, reg; "updatefound");
     event_handlers!(vm, worker; "statechange", "error");
     method(vm, container, "register", 1, register);
-    method(vm, container, "getRegistration", 0, |cx, _, a| get_registrations(cx, a, false));
-    method(vm, container, "getRegistrations", 0, |cx, _, a| get_registrations(cx, a, true));
-    method(vm, container, "startMessages", 0, |_, _, _| Ok(JsValue::UNDEFINED));
+    method(vm, container, "getRegistration", 0, |cx, t, a| get_registrations(cx, t, a, false));
+    method(vm, container, "getRegistrations", 0, |cx, t, a| get_registrations(cx, t, a, true));
+    method(vm, container, "startMessages", 0, |cx, t, _| with_host(cx, |vm, h| check_container(vm, h, t).map(|()| JsValue::UNDEFINED)));
     accessor(vm, container, "ready", Some(ready), None);
-    accessor(vm, container, "controller", Some(|cx, _, _| with_host(cx, |vm, h| {
+    accessor(vm, container, "controller", Some(|cx, t, _| with_host(cx, |vm, h| {
+        check_container(vm, h, t)?;
         if !is_client(vm, h) { return Ok(JsValue::NULL); }
         let v = page(h).and_then(|p| p.registry.controller_of(&p.client_id));
         Ok(worker_obj(vm, h, v))
@@ -255,7 +272,10 @@ pub(crate) fn install(vm: &mut Vm, h: &mut WebHost) {
         })), None);
     )+} }
     versions!("installing" installing, "waiting" waiting, "active" active);
-    accessor(vm, reg, "updateViaCache", Some(|cx, _, _| Ok(cx.vm.new_string("imports"))), None);
+    accessor(vm, reg, "updateViaCache", Some(|cx, t, _| with_host(cx, |vm, h| {
+        reg_of(vm, h, t)?;
+        Ok(vm.new_string("imports"))
+    })), None);
     method(vm, reg, "update", 0, |cx, t, _| {
         Capability::start(cx, |cx, cap| {
             let (vm, h) = host_parts(cx)?;
@@ -289,7 +309,7 @@ pub(crate) fn install(vm: &mut Vm, h: &mut WebHost) {
     method(vm, worker, "postMessage", 1, |cx, t, a| {
         let Some(Target::Worker(v)) = with_host(cx, |vm, h| Ok(target(vm, h, t)))? else { return Err(cx.vm.type_error("Illegal invocation")) };
         let transfer = transfer_arg(cx, arg(a, 1))?;
-        let payload = crate::structured_wire::serialize_with_transfer(cx, arg(a, 0), transfer, None)?;
+        let payload = crate::structured_wire::serialize_transfers(cx, arg(a, 0), &transfer, None)?;
         let (_, h) = host_parts(cx)?;
         if let Some(p) = page(h) { p.registry.post_to_worker(v, &p.client_id, payload); }
         Ok(JsValue::UNDEFINED)
@@ -300,10 +320,11 @@ pub(crate) fn install(vm: &mut Vm, h: &mut WebHost) {
     let client_id = registry.add_client(id, &h.page.url, h.config.wake.clone(), h.worker.worker_client().for_service_worker());
     let tid = h.fresh_id();
     let obj = crate::idb_js::alloc_target(vm, h, "ServiceWorkerContainer", tid).as_obj().unwrap();
+    let container_slot = h.nav_slots.len();
     crate::navigator_js::navigator_getter(vm, h, "serviceWorker", JsValue::from_obj(obj));
     let controller = registry.controller_of(&client_id).map(|v| v.id);
     h.sub.sw_cache.page = Some(PageSw {
-        registry, client_id, container: obj, regs: HashMap::new(), workers: HashMap::new(), targets: HashMap::new(),
+        registry, client_id, container: obj, container_slot, regs: HashMap::new(), workers: HashMap::new(), targets: HashMap::new(),
         jobs: HashMap::new(), ready: None, controller,
     });
     bind_client(h);

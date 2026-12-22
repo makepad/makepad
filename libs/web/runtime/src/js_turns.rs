@@ -179,6 +179,7 @@ impl PageSession {
         }
         // This top-level checkpoint completes even when the job queue was empty.
         self.host.sub.idb.requests.deactivate_pending();
+        self.host.media_playback.position_task = self.host.media_playback.position_task.wrapping_add(1);
         if ran { events.append(&mut self.host.events_out); }
     }
     /// Whether promise rejections wait to be reported to the page.

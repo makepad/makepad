@@ -115,6 +115,9 @@ pub struct HostAudioDecoder {
     idle: bool,
 }
 
+/// More than any AAC decoder keeps for its filterbank, spectral band replication included.
+const AAC_DELAY_NS: i64 = 300_000_000;
+
 /// A platform AAC push may yield no PCM, several earlier packets, or a partial
 /// block. Date the samples by their output position in the contiguous segment.
 struct AacPosition {
@@ -140,6 +143,11 @@ impl AacPosition {
         start
     }
 
+    /// Whether the packets so far are due more samples than a decoder's own delay explains.
+    fn behind(&self) -> bool {
+        self.next_packet_ns.is_some_and(|next| next.saturating_sub(self.time_ns()) > AAC_DELAY_NS)
+    }
+
     fn discontinuity(&self, pts_ns: i64) -> bool {
         self.next_packet_ns.is_some_and(|next| next.abs_diff(pts_ns) > 1_000_000_000 / u64::from(MIXER_SAMPLE_RATE))
     }
@@ -159,6 +167,10 @@ fn delayed_aac_batches_keep_the_first_unplayed_sample_time() {
         assert_eq!(position.take(&packet, frames), at(first));
     }
     assert_eq!(position.time_ns(), at(3846), "start of the delayed tail");
+    assert!(!position.behind(), "a packet or two late is a decoder's own delay");
+    position.next_packet_ns = Some(at(3846) + AAC_DELAY_NS + 1);
+    assert!(position.behind());
+    position.next_packet_ns = Some(at(5120));
     assert!(position.discontinuity(at(8192)));
     assert!(position.discontinuity(origin));
 }
@@ -472,6 +484,28 @@ impl HostAudioDecoder {
     /// Drain the preceding segment before admitting audio across a timestamp gap.
     pub(crate) fn discontinuity(&self, pts_ns: i64) -> bool {
         !self.idle && matches!(&self.codec, Codec::Aac { position: Some(position), .. } if position.discontinuity(pts_ns))
+    }
+
+    /// A platform decoder that works on its own threads has samples to come: ask with
+    /// [`Self::collect`] before giving it more packets.
+    pub(crate) fn behind(&self) -> bool {
+        !self.idle && matches!(&self.codec, Codec::Aac { position: Some(position), .. } if position.behind())
+    }
+
+    /// Takes the samples that became ready since the last packet, and the time of the first.
+    pub(crate) fn collect(&mut self, out: &mut Vec<f32>) -> Result<i64, MediaDecodeError> {
+        // A push without bytes only collects.
+        let nothing = EncodedAudioPacket { pts_ns: 0, duration_ns: 0, discard_padding_ns: 0, config_gen: 0, bytes: Vec::new() };
+        out.clear();
+        self.codec.decode(&nothing, &mut self.resampler, out)?;
+        let Codec::Aac { position: Some(position), .. } = &mut self.codec else { return Ok(0) };
+        let skip = self.skip_frames.min(out.len() / 2);
+        self.skip_frames -= skip;
+        out.drain(..skip * 2);
+        position.output_frames = position.output_frames.saturating_add(skip as u64);
+        let start_ns = position.time_ns();
+        position.output_frames = position.output_frames.saturating_add((out.len() / 2) as u64);
+        Ok(start_ns)
     }
 
     /// Decode one compressed packet into `out` as 48 kHz interleaved stereo, less the encoder delay

@@ -18,6 +18,9 @@ pub(crate) fn root_bytes(root: &Path) -> usize {
 pub enum NamespaceDurability {
     PosixDirSync,
     WindowsWriteThrough,
+    /// Each name change commits its own store transaction (flush, superblock, flush)
+    /// before it returns, a file sync writes the whole file in one, and a directory
+    /// rename is journaled. A directory sync then has nothing left to write.
     MakepadOsStoreJournal,
 }
 
@@ -54,11 +57,14 @@ impl FsCaps {
         }
     }
 
+    /// Changes reach the disk in program order. A file rename puts the new name
+    /// before it deletes the old one, so a power cut between them leaves an orphan
+    /// temporary, which recovery removes as it would an unrenamed one.
     pub fn makepad_store() -> Self {
         Self {
             whole_file_sync_fallback: true,
             namespace_durability: NamespaceDurability::MakepadOsStoreJournal,
-            strict_dir_ordering_verified: false,
+            strict_dir_ordering_verified: true,
             max_abs_path_bytes: 192,
             ..Self::default()
         }
@@ -69,6 +75,8 @@ impl FsCaps {
 pub trait PageFile: Send + Sync {
     /// Coalesce WAL I/O for backends that authenticate whole sectors.
     fn prefers_full_blocks(&self) -> bool { false }
+    /// File offset between consecutive logical pages, including sector padding.
+    fn block_stride(&self) -> u64 { crate::format::BLOCK }
     fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()>;
     /// False means the redundant slot did not authenticate. I/O failures
     /// propagate even when the other slot holds valid metadata.
@@ -454,7 +462,7 @@ mod tests {
         let caps = FsCaps::makepad_store();
         assert_eq!(caps.max_abs_path_bytes, 192);
         assert!(caps.whole_file_sync_fallback);
-        assert!(!caps.strict_dir_ordering_verified);
+        assert!(caps.strict_dir_ordering_verified);
         assert!(!FsCaps::windows().strict_dir_ordering_verified);
         assert!(FaultInjectingFs::with_caps(caps, 111).validate_root().is_ok());
         for too_long in [112, usize::MAX] {

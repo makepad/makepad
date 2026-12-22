@@ -92,7 +92,7 @@ fn attr(vm: &mut Vm, h: &WebHost, t: JsValue, name: &str) -> Option<JsValue> {
     match vm.get_own(t.as_obj()?, *h.sub.idb.attr_slots.get(name)?) { Some((SlotValue::Data(v), _)) => Some(v), _ => None }
 }
 fn read_attr(cx: &mut JsContext, t: JsValue, name: &str) -> JsResult<JsValue> {
-    with_host(cx, |vm, h| attr(vm, h, t, name).ok_or_else(|| vm.type_error("Incompatible IndexedDB receiver")))
+    with_host(cx, |vm, h| attr(vm, h, t, name).ok_or_else(|| vm.type_error("Illegal invocation")))
 }
 /// `indexedDB`: one factory for each global object.
 fn indexed_db(cx: &mut JsContext, t: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
@@ -447,7 +447,7 @@ fn name_of(vm: &mut Vm, h: &WebHost, handle: JsValue) -> IdbName {
 }
 fn handle_name(cx: &mut JsContext, t: JsValue, index: bool) -> JsResult<JsValue> {
     let (vm, h) = host_parts(cx)?;
-    if is_index(vm, h, t)? != index { return Err(vm.type_error("Incompatible IndexedDB receiver")); }
+    if is_index(vm, h, t)? != index { return Err(vm.type_error("Illegal invocation")); }
     Ok(attr(vm, h, t, "name").unwrap())
 }
 /// Whether the transaction is an upgrade, which it stays when it is over.

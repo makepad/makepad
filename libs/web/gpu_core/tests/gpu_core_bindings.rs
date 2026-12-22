@@ -383,7 +383,7 @@ fn compute_run(dev: &mut HalGpuDevice, with_dst: bool) -> (Result<(), GpuError>,
 /// The word counts of `WGSL_COMPUTE`'s buffers (src, dst, params) in a dispatch's `params`,
 /// each read at the byte offset the kernel compiled for `dev` reads it from.
 fn bound_words(dev: &HalGpuDevice, params: &[u8]) -> Vec<u32> {
-    let target = hal_dialect_to_shader_target(dev.hal_dialect());
+    let target = hal_dialect_to_shader_target(dev.hal_dialect()).expect("a web shader dialect");
     let stage = WgslStageSource { source: WGSL_COMPUTE, entry: Some("main"), overrides: &[] };
     let prog = compile_wgsl_compute_program(stage, target, &ShaderCompileLimits::DEFAULT).expect("compile kernel");
     let ct = match target {

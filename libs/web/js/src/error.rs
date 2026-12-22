@@ -230,7 +230,7 @@ impl ErrorKind {
 
 /// `Error.stackTraceLimit` of a new realm, and the most frames a trace lists
 /// however high a script sets it.
-pub(crate) const DEFAULT_STACK_TRACE_LIMIT: i32 = 16;
+pub(crate) const DEFAULT_STACK_TRACE_LIMIT: i32 = 10;
 const MAX_STACK_TRACE_LIMIT: usize = 1024;
 
 impl Vm {

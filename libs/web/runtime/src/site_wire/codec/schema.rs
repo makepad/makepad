@@ -267,7 +267,9 @@ variants!(Restore {
 });
 
 fields!(NavigationInitiator, origin, document_url, referrer_policy, user_activated, opener_group_id,
-    opener_tab_id, popup_proxy_id, noopener, target, popup_action, opener_strict, opener_allow_popups);
+    opener_tab_id, popup_proxy_id, noopener, target, popup_action, opener_strict, opener_allow_popups, body);
+
+fields!(crate::session::navigation::PostBody, content_type, bytes);
 
 variants!(MemoryPressureLevel { 0 => Moderate, 1 => Critical });
 
@@ -277,6 +279,8 @@ variants!(PopupAction {
     2 => Focus,
     3 => Message { target_origin, data },
     4 => Sever,
+    5 => Navigate,
+    6 => Replace,
 });
 
 impl WirePayload {
@@ -616,7 +620,7 @@ fields!(FrameMessage, child, target_origin, payload);
 variants!(crate::stream_transfer::StreamKind { 0 => Readable, 1 => Writable, 2 => Transform });
 variants!(WireValue {
     0 => Undefined, 1 => Null, 2 => Bool(value), 3 => Int(value), 4 => Float(value),
-    5 => BigInt { neg, mag_le }, 6 => Str(value), 7 => NodeRef(index),
+    5 => BigInt { neg, mag_le }, 6 => Str(value), 7 => NodeRef(index), 8 => Utf16(units),
 });
 variants!(WireNode {
     0 => PlainObject(props), 1 => Array { len, entries, props }, 2 => Date(time),
@@ -630,6 +634,7 @@ variants!(WireNode {
     21 => OffscreenCanvas { width, height, placeholder_bridge }, 22 => MediaSourceHandle(bridge),
     23 => ImageData { width, height, space, float, data }, 24 => WasmModule(module),
     25 => ResizableArrayBuffer { bytes, max_byte_length },
+    26 => BoxedUtf16(units), 27 => BoxedBigInt { neg, mag_le },
 });
 // A Blob leaves its process as bytes read from its backing; within one it is shared.
 impl Wire for crate::structured_wire::WireBlob {

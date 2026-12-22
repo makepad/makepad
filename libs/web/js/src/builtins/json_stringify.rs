@@ -95,6 +95,9 @@ struct Stringifier {
     allow: Option<Vec<Atom>>,
     gap: String,
     indent: String,
+    /// Only a literal gap can emit unescaped lone surrogates.
+    gap_surrogates: Vec<(usize, u16)>,
+    output_surrogates: Vec<(usize, u16)>,
     frames: Vec<Frame>,
     /// The objects of `frames` once they are too many to look through.
     nested: Option<FastHashSet<ObjId>>,
@@ -255,8 +258,7 @@ impl Stringifier {
         }
         self.indent.truncate(frame.outer);
         if !frame.empty && !self.gap.is_empty() {
-            self.out.push('\n');
-            self.out.push_str(&self.indent);
+            self.new_line();
         }
         self.out.push(if matches!(frame.walk, Walk::FastObject { .. } | Walk::Object { .. }) { '}' } else { ']' });
         if !self.fast {
@@ -354,6 +356,9 @@ impl Stringifier {
             self.frames[at].empty = false;
         } else {
             self.out.truncate(before);
+            while self.output_surrogates.last().is_some_and(|&(at, _)| at >= before) {
+                self.output_surrogates.pop();
+            }
         }
     }
 
@@ -438,9 +443,19 @@ impl Stringifier {
             self.out.push(',');
         }
         if !self.gap.is_empty() {
-            self.out.push('\n');
-            self.out.push_str(&self.indent);
+            self.new_line();
         }
+    }
+
+    fn new_line(&mut self) {
+        self.out.push('\n');
+        if !self.gap_surrogates.is_empty() {
+            let start = self.out.len();
+            for base in (start..start + self.indent.len()).step_by(self.gap.len()) {
+                self.output_surrogates.extend(self.gap_surrogates.iter().map(|&(at, unit)| (base + at, unit)));
+            }
+        }
+        self.out.push_str(&self.indent);
     }
 }
 
@@ -476,17 +491,24 @@ pub(super) fn stringify(cx: &mut JsContext<'_>, _this: JsValue, args: &[JsValue]
         Some(ObjectKind::BoxedPrimitive(p)) if p.is_string() => cx.to_string_value(space)?,
         _ => space,
     };
-    let gap = if let Some(n) = space.as_number() {
-        " ".repeat(n.clamp(0.0, 10.0) as usize)
+    let (gap, gap_surrogates) = if let Some(n) = space.as_number() {
+        (" ".repeat(n.clamp(0.0, 10.0) as usize), Vec::new())
     } else if let Some(s) = space.as_str_id() {
-        cx.vm.str_of(s).chars().take(10).collect()
+        // §25.5.2 truncates at ten code units, even inside a surrogate pair.
+        let units: Vec<_> = match cx.vm.heap.ill_formed.get(&s.0) {
+            Some(units) => units.iter().copied().take(10).collect(),
+            None => cx.vm.str_of(s).encode_utf16().take(10).collect(),
+        };
+        crate::wtf16::encode_source_utf16(&units)
     } else {
-        String::new()
+        (String::new(), Vec::new())
     };
     let mut s = Stringifier {
         replacer,
         has_replacer,
         gap,
+        gap_surrogates,
+        output_surrogates: Vec::new(),
         indent: String::new(),
         frames: Vec::new(),
         nested: None,
@@ -511,7 +533,11 @@ pub(super) fn stringify(cx: &mut JsContext<'_>, _this: JsValue, args: &[JsValue]
     };
     s.run(cx)?;
     cx.root_reset(root_mark);
-    if written {
+    if !s.output_surrogates.is_empty() {
+        let mut out = crate::wtf16::Utf16Builder::new();
+        out.push_source(&s.out, &s.output_surrogates, 0, s.out.len());
+        Ok(out.finish_value(cx.vm))
+    } else if written {
         Ok(cx.vm.new_string(&s.out))
     } else {
         Ok(JsValue::UNDEFINED)

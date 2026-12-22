@@ -2016,7 +2016,7 @@ impl SiteWorker {
             }
             DeliverStorageEvent { origin, key, old_value, new_value, url, .. } => {
                 if s.host.page.origin.to_string() != origin || origin == "null" { return; }
-                s.host.timers.schedule_storage_event(s.host.clock.now(), None, false,
+                s.host.timers.schedule_storage_event(crate::frames::FrameTask::root(&s.host), false,
                     crate::web_apis::StorageChange { key, old: old_value, new: new_value, url });
                 s.tick(false, m)
             }

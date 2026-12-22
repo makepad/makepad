@@ -202,7 +202,7 @@ pub struct TrackBuffer {
     pub current_config_gen: u32,
     pub configs: Arc<HashMap<u32, TrackConfig>>,
     pub group_end_ns: Option<i64>,
-    /// Decode time and duration of the frame appended last in this group.
+    /// Decode time of the frame appended last in this group, and the group's longest frame.
     last_appended: Option<(i64, i64)>,
 }
 
@@ -302,7 +302,11 @@ impl TrackBuffer {
         // Even a located key can be replaced while decoder input is full.
         // A parser reset alone must not replay a previously decoded GOP.
         let mut reseek = self.frames.is_empty() || matches!(self.need_rap, Some(RandomAccess::Preroll(_)));
-        self.last_appended = frames.last().map(|f| (f.dts_ns, f.duration_ns));
+        // A WebM block may name no duration; the distance between frames tells it.
+        for f in &frames {
+            let longest = self.last_appended.map_or(0, |(dts, longest)| longest.max(f.dts_ns.saturating_sub(dts)));
+            self.last_appended = Some((f.dts_ns, longest.max(f.duration_ns)));
+        }
         // A normal fragment is already in decode order. Build it in one
         // pass and copy a single spine of the previous persistent index.
         if self.frames.last_dts().is_none_or(|dts| dts < frames[0].dts_ns)
@@ -951,16 +955,19 @@ impl SourceBufferState {
         &mut self, vf: &mut Vec<CodedFrame>, af: &mut Vec<CodedFrame>,
         current_time_ns: i64, max_end: &mut Option<i64>,
     ) -> Result<(), MseError> {
-        // MSE discontinuity: in sequence mode a frame that steps back, or skips ahead,
-        // starts a new group where the last one ended.
-        if self.mode == AppendMode::Sequence && self.group_start_ns.is_none() {
+        // MSE discontinuity: a frame that steps back, or skips ahead, starts a new group. In
+        // sequence mode it follows the last one, in segments mode it keeps its own time.
+        if self.group_start_ns.is_none() {
             let jumps = |frames: &[CodedFrame], track: &Option<(u64, TrackBuffer)>| {
-                let (Some(first), Some((dts, duration))) = (frames.first(), track.as_ref().and_then(|(_, t)| t.last_appended)) else { return false };
+                let (Some(first), Some((dts, longest))) = (frames.first(), track.as_ref().and_then(|(_, t)| t.last_appended)) else { return false };
                 let next = first.dts_ns.saturating_add(self.timestamp_offset_ns);
-                next < dts || next.saturating_sub(dts) > duration.max(1).saturating_mul(2)
+                next < dts || (longest > 0 && next.saturating_sub(dts) > longest.saturating_mul(2))
             };
             if jumps(vf, &self.video_track) || jumps(af, &self.audio_track) {
-                self.group_start_ns = Some(self.group_end_ns);
+                match self.mode {
+                    AppendMode::Sequence => self.group_start_ns = Some(self.group_end_ns),
+                    AppendMode::Segments => self.start_new_group(),
+                }
             }
         }
         if let Some(start) = self.group_start_ns {
@@ -2331,6 +2338,43 @@ mod tests {
         let mut ms = MediaSourceState::new(1, 0, 0);
         ms.source_buffers.push(sb);
         assert_eq!(ms.highest_buffered_end_ns(), Some(3 * NS_PER_SEC));
+    }
+
+    /// A seek without `abort()`: the page appends the segment at the new position right after one
+    /// far from it.
+    #[test]
+    fn a_jump_in_segments_mode_starts_a_new_coded_frame_group() {
+        let append = |sb: &mut SourceBufferState, frames: &mut Vec<CodedFrame>, now| {
+            sb.flush_track_batches(frames, &mut Vec::new(), now, &mut None)
+        };
+        let buffer = |room| {
+            let mut sb = SourceBufferState::new(1, String::new(), ContainerKind::Webm, 0, 0);
+            sb.video_track = Some((1, TrackBuffer::new(room)));
+            sb
+        };
+        let ranges = |sb: &SourceBufferState| sb.video_track.as_ref().unwrap().1.buffered.clone();
+        let delta = |i| CodedFrame { is_keyframe: false, ..audio_frame(i) };
+
+        // The buffer is full of what the old position read ahead, which makes room for the new.
+        let mut sb = buffer(500);
+        append(&mut sb, &mut (100..150).map(audio_frame).collect(), 100 * NS_PER_SEC).unwrap();
+        append(&mut sb, &mut (0..5).map(audio_frame).collect(), 0).unwrap();
+        assert_eq!(ranges(&sb), [(0, 5 * NS_PER_SEC), (100 * NS_PER_SEC, 145 * NS_PER_SEC)]);
+
+        // Pictures after the jump whose references never came wait for a random access point.
+        for start in [20, 60] {
+            let mut sb = buffer(1000);
+            append(&mut sb, &mut (40..44).map(audio_frame).collect(), 0).unwrap();
+            append(&mut sb, &mut vec![delta(start), delta(start + 1), audio_frame(start + 2), delta(start + 3)], 0).unwrap();
+            assert!(ranges(&sb).contains(&((start + 2) * NS_PER_SEC, (start + 4) * NS_PER_SEC)), "{:?}", ranges(&sb));
+        }
+
+        // A WebM block may name no duration: pictures at an even pace are no jump.
+        let mut sb = buffer(1000);
+        for i in 0..8 {
+            append(&mut sb, &mut vec![CodedFrame { is_keyframe: i == 0, duration_ns: 0, ..audio_frame(i) }], 0).unwrap();
+        }
+        assert_eq!(sb.video_track.as_ref().unwrap().1.frames.len(), 8);
     }
 
     #[test]

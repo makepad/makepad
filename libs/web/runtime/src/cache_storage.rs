@@ -761,7 +761,7 @@ mod tests {
         fs.inject(Op::Write, "/b/", 0, Fault::NoSpace);
         assert_eq!(store.exec(put(b"over capacity"), usize::MAX).unwrap_err(), CacheError::QuotaExceeded);
         assert_eq!(bodies(&mut disk(&fs.power_cut())), [b"old", b"old"]);
-        let mut unsupported = disk(&FaultInjectingFs::with_caps(paged::FsCaps::makepad_store(), 111));
+        let mut unsupported = disk(&FaultInjectingFs::with_caps(paged::FsCaps::windows(), 111));
         assert!(matches!(unsupported.exec(CacheOp::Open("v1".into()), usize::MAX),
             Err(CacheError::Io(e)) if e.contains("StrictUnavailable")));
         assert!(unsupported.names().unwrap().is_empty());

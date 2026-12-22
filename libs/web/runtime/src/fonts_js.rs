@@ -970,7 +970,7 @@ pub(crate) fn install(vm:&mut Vm,h:&mut WebHost) {
     }
     accessor(vm,h.bootstrap_root_proto("Document"),"fonts",Some(|cx,t,_| with_host(cx,|vm,h| {
         let n = h.node(vm,t,HostClass::Node)?;
-        if !h.page.dom.node(n).is_some_and(|node| node.is_document()) { return Err(vm.type_error("Incompatible DOM receiver")); }
+        if !h.page.dom.node(n).is_some_and(|node| node.is_document()) { return Err(vm.type_error("Illegal invocation")); }
         h.reconcile_dom(); h.sync_css_faces();
         Ok(h.font_set(vm))
     })),None);

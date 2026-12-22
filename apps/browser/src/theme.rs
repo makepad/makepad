@@ -14,6 +14,10 @@ pub struct Palette {
     pub bright_foreground: String,
     pub muted: String,
     pub accent: String,
+    /// The system sheet's own title bar behind the tabs, focused and not, where
+    /// it is a dark band over light windows (Windows 2000's blue). Elsewhere
+    /// the tabs sit on Chrome's frame.
+    pub title_bar: Option<[u32; 2]>,
 }
 
 impl Palette {
@@ -24,19 +28,38 @@ impl Palette {
                 .unwrap_or_else(|| panic!("missing system theme colour: {role}"));
             format!("#{:08x}", color.to_u32())
         };
-        Self {
+        let mut palette = Self {
             darker_background: hex("color_bg_container"),
             background: hex("color_bg_app"),
             foreground: hex("color_text"),
             bright_foreground: hex("color_text_hover"),
             muted: hex("color_bevel_outset_2"),
             accent: hex("color_focus"),
+            title_bar: None,
+        };
+        let look = desktop_style::caption_look(vm);
+        if !palette.is_dark() && is_dark(Vec4f::from_u32(look.bar)) {
+            palette.title_bar = Some([look.bar, look.bar_unfocused]);
         }
+        palette
     }
 
     /// Bind the browser's Chrome Refresh 2023+ Splash palette tokens, following
     /// the active system theme's light/dark polarity.
     pub fn splash_source(&self) -> String {
+        let mut source = self.chrome_tokens();
+        if let Some([frame, inactive]) = self.title_bar {
+            // Tabs behind the active one stand on the window's face, so their
+            // titles read the same along the whole gradient.
+            source.push_str(&format!("mod.browser_theme.frame = #x{frame:08x}\n\
+                mod.browser_theme.frame_inactive = #x{inactive:08x}\n\
+                mod.browser_theme.tab_ground = #x{}\n", self.background.trim_start_matches('#')));
+        }
+        source.push_str("true\n");
+        source
+    }
+
+    fn chrome_tokens(&self) -> String {
         if self.is_dark() {
             String::from(
                 "mod.browser_theme = {\n\
@@ -44,6 +67,7 @@ impl Palette {
                 frame_inactive: #x292a2dff\n\
                 toolbar: #x35363aff\n\
                 toolbar_border: #x47494eff\n\
+                tab_ground: #x00000000\n\
                 tab_hover: #x2d2f34ff\n\
                 tab_sep: #x5f636899\n\
                 tab_text: #xe8eaedff\n\
@@ -90,7 +114,7 @@ impl Palette {
                 console_header: #x292a2dff\n\
                 console_input_bg: #x292a2dff\n\
                 console_input_border: #x494b50ff\n\
-                }\ntrue\n",
+                }\n",
             )
         } else {
             String::from(
@@ -99,6 +123,7 @@ impl Palette {
                 frame_inactive: #xe8eaedff\n\
                 toolbar: #xffffffff\n\
                 toolbar_border: #xdadce0ff\n\
+                tab_ground: #x00000000\n\
                 tab_hover: #xcfd5ddff\n\
                 tab_sep: #x5f636866\n\
                 tab_text: #x202124ff\n\
@@ -145,7 +170,7 @@ impl Palette {
                 console_header: #xf1f3f4ff\n\
                 console_input_bg: #xf1f3f4ff\n\
                 console_input_border: #xdadce0ff\n\
-                }\ntrue\n",
+                }\n",
             )
         }
     }
@@ -185,8 +210,7 @@ impl Palette {
     }
 
     pub fn is_dark(&self) -> bool {
-        let c = parse_hex(&self.background).expect("a system theme colour");
-        0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z < 0.5
+        is_dark(parse_hex(&self.background).expect("a system theme colour"))
     }
 
     /// The new-tab page: a data URL in the Chrome theme's colours, so a fresh tab
@@ -209,6 +233,10 @@ impl Palette {
         );
         format!("data:text/html;charset=utf-8,{}", percent_encode(&html))
     }
+}
+
+fn is_dark(c: Vec4f) -> bool {
+    0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z < 0.5
 }
 
 /// The welcome page's name, also its tab's before the page has said it.
@@ -442,6 +470,7 @@ mod tests {
                 bright_foreground: "#ffffffff".into(),
                 muted: "#5f6368ff".into(),
                 accent: "#8ab4f8ff".into(),
+                title_bar: None,
             };
             let light = Palette {
                 darker_background: "#dee1e6ff".into(),
@@ -450,6 +479,7 @@ mod tests {
                 bright_foreground: "#000000ff".into(),
                 muted: "#dadce0ff".into(),
                 accent: "#1a73e8ff".into(),
+                title_bar: None,
             };
             assert!(dark.is_dark() && !light.is_dark());
             assert!(is_new_tab_url(&dark.new_tab_url()));

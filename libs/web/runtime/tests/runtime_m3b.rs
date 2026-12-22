@@ -439,6 +439,7 @@ fn crypto_get_random_values_and_random_uuid() {
     assert_eq!(eval(&mut p,r#"var buf=new Uint8Array(32),got=crypto.getRandomValues(buf);[got===buf,buf.some(b=>b!==0)].join()"#),"true,true");
     assert_eq!(eval(&mut p,"try{crypto.getRandomValues({});'accepted'}catch(e){e.name}"),"TypeError");
     assert_eq!(eval(&mut p,"try{crypto.getRandomValues(new Uint8Array(65537));'accepted'}catch(e){e.name}"),"QuotaExceededError");
+    load(&mut p, "<body>");
     let id=eval(&mut p,"crypto.randomUUID()");
     assert_eq!(id.len(),36);
     for (i,b) in id.bytes().enumerate() {

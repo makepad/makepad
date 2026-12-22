@@ -4,10 +4,20 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+/// How to display a document. The optional dark palette uses sRGB bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ColorSchemeMode {
+    #[default]
+    Original,
+    /// Prefer the author's dark CSS, adapting light pages to the host's colours.
+    AutoDark { surface: [u8; 3], text: [u8; 3], accent: [u8; 3] },
+}
+
 /// How much of a document is read. Past a bound the rest is dropped and the document says it
 /// was cut ([`crate::SafeDoc::truncated`]); nothing panics or grows without limit.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StaticHtmlPolicy {
+    pub color_scheme: ColorSchemeMode,
     /// HTML source read, in bytes (cut at a character boundary).
     pub max_html_bytes: usize,
     /// Nodes kept after sanitizing, elements and text runs together.
@@ -33,6 +43,7 @@ impl StaticHtmlPolicy {
     /// 128 KiB of CSS, 64 pictures of at most 4096 px a side in 16 MiB.
     pub fn strict() -> Self {
         Self {
+            color_scheme: ColorSchemeMode::Original,
             max_html_bytes: 512 * 1024,
             max_dom_nodes: 16_000,
             max_dom_depth: 64,

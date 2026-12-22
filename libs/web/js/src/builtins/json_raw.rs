@@ -21,7 +21,7 @@ use std::ops::Range;
 /// What `JSON.parse` read a value from. Children are indices in `Sources`.
 pub(super) enum Source {
     /// A primitive: where its text is.
-    Leaf(Range<usize>),
+    Leaf(Range<usize>, JsValue),
     Array(ObjId, Vec<u32>),
     /// The entries are sorted by key, and a repeated key keeps its last one.
     Object(ObjId, Vec<(Atom, u32)>),
@@ -74,7 +74,7 @@ impl Sources {
     pub(super) fn root(&self, cx: &mut JsContext<'_>) {
         for node in &self.nodes {
             match node {
-                Source::Leaf(_) => {}
+                Source::Leaf(_, value) => { cx.root(*value); }
                 Source::Array(o, _) => {
                     cx.root(JsValue::from_obj(*o));
                 }
@@ -102,22 +102,27 @@ impl Source {
 
     /// Whether `value` is still what was parsed here: the same object, or a
     /// primitive that is `SameValue` to what the text stands for.
-    pub(super) fn is(&self, cx: &mut JsContext<'_>, text: &str, value: JsValue) -> bool {
+    pub(super) fn is(&self, cx: &JsContext<'_>, value: JsValue) -> bool {
         match self {
             Source::Array(o, _) | Source::Object(o, _) => value.as_obj() == Some(*o),
-            Source::Leaf(_) if value.is_object() => false,
-            Source::Leaf(span) => parse_whole(cx, &text[span.clone()]).is_ok_and(|parsed| cx.vm.same_value(parsed, value)),
+            Source::Leaf(_, parsed) => cx.vm.same_value(*parsed, value),
         }
     }
 }
 
 /// The third argument of a reviver call: `{ source }` for an unchanged
 /// primitive, and an empty object for anything else.
-pub(super) fn context(cx: &mut JsContext<'_>, source: Option<&Source>, text: &str) -> JsValue {
+pub(super) fn context(cx: &mut JsContext<'_>, source: Option<&Source>, text: &str, surrogates: &[(usize, u16)]) -> JsValue {
     let context = cx.vm.new_object();
-    if let Some(Source::Leaf(span)) = source {
+    if let Some(Source::Leaf(span, _)) = source {
         let key = cx.vm.atoms.intern("source");
-        let value = cx.vm.new_string(&text[span.clone()]);
+        let value = if surrogates.is_empty() {
+            cx.vm.new_string(&text[span.clone()])
+        } else {
+            let mut out = crate::wtf16::Utf16Builder::new();
+            out.push_source(text, surrogates, span.start, span.end);
+            out.finish_value(cx.vm)
+        };
         cx.vm.define_value(context, key, value, PropFlags::DEFAULT);
     }
     JsValue::from_obj(context)

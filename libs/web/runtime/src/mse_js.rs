@@ -83,7 +83,7 @@ fn install_managed_globals(vm: &mut Vm, h: &mut WebHost) {
     let source = define_interface(vm, h, "ManagedMediaSource", "MediaSource", managed_source_ctor);
     accessor(vm, source, "streaming", Some(|cx, t, _| with_host(cx, |vm, h| {
         let id = ms_id_of(vm, h, t)?;
-        let state = internal(vm, t, 0).as_obj().ok_or_else(|| vm.type_error("Incompatible ManagedMediaSource receiver"))?;
+        let state = internal(vm, t, 0).as_obj().ok_or_else(|| vm.type_error("Illegal invocation"))?;
         // Closing the source stops streaming synchronously, before sourceclose.
         if h.media_playback.media_sources[&id].state.ready_state == MediaSourceReadyState::Closed {
             return Ok(JsValue::FALSE);
@@ -322,13 +322,13 @@ fn buffer_container(mime: &str, support: &MediaCodecSupport) -> Option<Container
 fn ms_id_of(vm: &mut Vm, h: &WebHost, t: JsValue) -> JsResult<u64> {
     h.try_id(vm, t, HostClass::EventTargetObj)
         .filter(|id| h.media_playback.media_sources.contains_key(id))
-        .ok_or_else(|| vm.type_error("Incompatible MediaSource receiver"))
+        .ok_or_else(|| vm.type_error("Illegal invocation"))
 }
 
 fn sb_id_of(vm: &mut Vm, h: &WebHost, t: JsValue) -> JsResult<u64> {
     h.try_id(vm, t, HostClass::EventTargetObj)
         .filter(|id| h.media_playback.source_buffers.contains_key(id))
-        .ok_or_else(|| vm.type_error("Incompatible SourceBuffer receiver"))
+        .ok_or_else(|| vm.type_error("Illegal invocation"))
 }
 
 /// An `AudioTrack` was enabled or a `VideoTrack` selected, or the reverse:
@@ -386,9 +386,9 @@ fn install_media_source(vm: &mut Vm, h: &WebHost) {
             Ok(JsValue::number(h.media_playback.media_sources[&id].state.duration_secs()))
         })),
         Some(|cx, t, a| {
+            let id = with_host(cx, |vm, h| ms_id_of(vm, h, t))?;
             let val = cx.to_number(arg(a, 0))?;
             let (vm, h) = host_parts(cx)?;
-            let id = ms_id_of(vm, h, t)?;
             if val.is_nan() || val < 0.0 {
                 return Err(vm.type_error("MediaSource.duration must be non-negative"));
             }
@@ -416,12 +416,13 @@ fn install_media_source(vm: &mut Vm, h: &WebHost) {
     method(vm, proto, "removeSourceBuffer", 1, ms_remove_source_buffer);
     method(vm, proto, "endOfStream", 0, ms_end_of_stream);
     method(vm, proto, "setLiveSeekableRange", 2, |cx, t, a| {
+        let id = with_host(cx, |vm, h| ms_id_of(vm, h, t))?;
+        if a.len() < 2 { return Err(cx.vm.type_error("setLiveSeekableRange requires start and end")); }
         let start = cx.to_number(arg(a, 0))?;
         if !start.is_finite() { return Err(cx.vm.type_error("Range start must be finite")); }
         let end = cx.to_number(arg(a, 1))?;
         if !end.is_finite() { return Err(cx.vm.type_error("Range end must be finite")); }
         let (vm, h) = host_parts(cx)?;
-        let id = ms_id_of(vm, h, t)?;
         let ms = h.media_playback.media_sources.get_mut(&id).unwrap();
         if ms.state.ready_state != MediaSourceReadyState::Open {
             return Err(h.dom_exception(vm, "InvalidStateError", "MediaSource is not open"));
@@ -447,9 +448,9 @@ fn install_media_source(vm: &mut Vm, h: &WebHost) {
 }
 
 fn ms_add_source_buffer(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
+    let ms_id = with_host(cx, |vm, h| ms_id_of(vm, h, t))?;
     let mime = required_string(cx, a, "addSourceBuffer")?;
     let (buffer, managed) = with_host(cx, |vm, h| {
-        let ms_id = ms_id_of(vm, h, t)?;
         if mime.is_empty() {
             return Err(vm.type_error("MIME type cannot be empty"));
         }
@@ -521,9 +522,9 @@ fn remove_source_buffer(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResu
 }
 
 fn ms_end_of_stream(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
+    let ms_id = with_host(cx, |vm, h| ms_id_of(vm, h, t))?;
     let err_arg = if arg(a, 0).is_undefined() { None } else { Some(cx.to_string(a[0])?.to_string()) };
     let (vm, h) = host_parts(cx)?;
-    let ms_id = ms_id_of(vm, h, t)?;
     if let Some(ref e) = err_arg {
         if !matches!(e.as_str(), "network" | "decode") {
             return Err(vm.type_error("Invalid EndOfStreamError"));
@@ -579,16 +580,13 @@ fn install_source_buffer(vm: &mut Vm, h: &WebHost) {
             Ok(vm.new_string(if mode == AppendMode::Sequence { "sequence" } else { "segments" }))
         })),
         Some(|cx, t, a| {
+            with_host(cx, |vm, h| sb_id_or_removed(vm, h, t))?;
             let mode = cx.to_string(arg(a, 0))?;
             let (vm, h) = host_parts(cx)?;
             let mode = match &*mode {
                 "segments" => AppendMode::Segments,
                 "sequence" => AppendMode::Sequence,
-                _ => {
-                    // An IDL enumeration ignores an unknown value on any valid receiver.
-                    sb_id_or_removed(vm, h, t)?;
-                    return Ok(JsValue::UNDEFINED);
-                }
+                _ => return Ok(JsValue::UNDEFINED),
             };
             set_buffer_property(vm, h, t, BufferSetting::Mode(mode))
         }));
@@ -622,6 +620,7 @@ fn install_source_buffer(vm: &mut Vm, h: &WebHost) {
             Ok(JsValue::number(sb_state_ref(vm, h, t)?.timestamp_offset_ns as f64 / 1e9))
         })),
         Some(|cx, t, a| {
+            with_host(cx, |vm, h| sb_id_or_removed(vm, h, t))?;
             let seconds = cx.to_number(arg(a, 0))?;
             if !seconds.is_finite() { return Err(cx.vm.type_error("timestampOffset must be finite")); }
             with_host(cx, |vm, h| set_buffer_property(vm, h, t, BufferSetting::TimestampOffset(seconds)))
@@ -631,6 +630,7 @@ fn install_source_buffer(vm: &mut Vm, h: &WebHost) {
             Ok(JsValue::number(sb_state_ref(vm, h, t)?.append_window_start_ns as f64 / 1e9))
         })),
         Some(|cx, t, a| {
+            with_host(cx, |vm, h| sb_id_or_removed(vm, h, t))?;
             let seconds = cx.to_number(arg(a, 0))?;
             if !seconds.is_finite() { return Err(cx.vm.type_error("appendWindowStart must be finite")); }
             with_host(cx, |vm, h| set_buffer_property(vm, h, t, BufferSetting::WindowStart(seconds)))
@@ -641,6 +641,7 @@ fn install_source_buffer(vm: &mut Vm, h: &WebHost) {
             Ok(JsValue::number(if ns == i64::MAX { f64::INFINITY } else { ns as f64 / 1e9 }))
         })),
         Some(|cx, t, a| {
+            with_host(cx, |vm, h| sb_id_or_removed(vm, h, t))?;
             let seconds = cx.to_number(arg(a, 0))?;
             with_host(cx, |vm, h| set_buffer_property(vm, h, t, BufferSetting::WindowEnd(seconds)))
         }));
@@ -747,6 +748,7 @@ fn sb_append_buffer(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<J
 }
 
 fn sb_remove(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
+    with_host(cx, |vm, h| sb_id_or_removed(vm, h, t))?;
     if a.len() < 2 { return Err(cx.vm.type_error("remove requires start and end")); }
     let start = cx.to_number(arg(a, 0))?;
     if !start.is_finite() { return Err(cx.vm.type_error("Range start must be finite")); }
@@ -831,10 +833,10 @@ fn sb_abort(cx: &mut JsContext, t: JsValue, _: &[JsValue]) -> JsResult<JsValue> 
 }
 
 fn sb_change_type(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
+    with_host(cx, |vm, h| sb_id_or_removed(vm, h, t))?;
     let mime = required_string(cx, a, "changeType")?;
     let (vm, h) = host_parts(cx)?;
     if mime.is_empty() {
-        sb_id_or_removed(vm, h, t)?;
         return Err(vm.type_error("MIME type cannot be empty"));
     }
     let (ms_id, index) = sb_locate(vm, h, t)?;
@@ -909,7 +911,7 @@ fn install_source_buffer_list(vm: &mut Vm, h: &WebHost) {
     accessor(vm, proto, "length", Some(|cx, t, _| with_host(cx, |vm, h| {
         let list_id = h.receiver_id(vm, t, HostClass::EventTargetObj)?;
         if !h.media_playback.sb_lists.contains_key(&list_id) {
-            return Err(vm.type_error("Incompatible SourceBufferList receiver"));
+            return Err(vm.type_error("Illegal invocation"));
         }
         Ok(JsValue::number(sblist_items(h, list_id).count() as f64))
     })), None);
@@ -1436,14 +1438,17 @@ const CLEAR_KEY: &str = r#"(function (supported, newSession, queue, buffer, acce
   };
 })"#;
 
-/// The `MediaDecodingConfiguration` / `MediaEncodingConfiguration` members, checked as the
-/// IDL dictionaries require: a listed `type`, `video` or `audio`, and their required fields.
+/// A `MediaDecodingConfiguration` / `MediaEncodingConfiguration`, converted as its IDL dictionary
+/// is and checked as Media Capabilities asks: a listed `type`, `video` or `audio`, and members that
+/// fit the type.
 struct MediaConfig {
     media_type: String,
     video: Option<VideoConfig>,
     audio: Option<String>,
     /// The demuxers do not decode encrypted samples, and the audio pipeline is stereo.
     unsupported_option: bool,
+    /// The converted dictionary, a fresh object: the result's `configuration`.
+    dictionary: ObjId,
 }
 
 fn required(cx: &mut JsContext, obj: JsValue, key: &str) -> JsResult<JsValue> {
@@ -1461,109 +1466,203 @@ fn enum_member(cx: &mut JsContext, obj: JsValue, key: &str, values: &[&str]) -> 
     Ok(Some(text))
 }
 
-fn content_type(cx: &mut JsContext, obj: JsValue, video: bool, rtp: bool) -> JsResult<String> {
-    let v = required(cx, obj, "contentType")?;
-    let text = cx.to_string(v)?.to_string();
-    if !(if rtp { is_valid_rtp_content_type } else { is_valid_content_type })(&text, video) {
+/// The IDL type of a configuration member.
+#[derive(Clone, Copy)]
+enum Idl { Text, NullableText, Bool, Uint32, Uint64, Double, Enum(&'static [&'static str]) }
+
+/// What an absent member converts to: nothing, or its default value.
+#[derive(Clone, Copy)]
+enum Absent { Skip, Null, Text(&'static str) }
+
+/// The member `key` of the dictionary `dict` converted to `ty` (Web IDL §3.2), and kept in `out`, the
+/// fresh dictionary a result returns; `None` when absent without a default. The members of a
+/// dictionary convert in lexicographic order, those it inherits first.
+fn member(cx: &mut JsContext, dict: JsValue, out: ObjId, key: &str, ty: Idl, absent: Absent) -> JsResult<Option<JsValue>> {
+    let v = if dict.is_object() { prop(cx, dict, key)? } else { JsValue::UNDEFINED };
+    let value = match ty {
+        _ if v.is_undefined() => match absent {
+            Absent::Skip => None,
+            Absent::Null => Some(JsValue::NULL),
+            Absent::Text(text) => Some(cx.vm.new_string(text)),
+        },
+        Idl::NullableText if v.is_null() => Some(JsValue::NULL),
+        Idl::Text | Idl::NullableText => {
+            let text = cx.to_string(v)?;
+            Some(cx.vm.new_string(&text))
+        }
+        Idl::Bool => Some(JsValue::from_bool(cx.vm.truthy(v))),
+        Idl::Uint32 => Some(JsValue::number(f64::from(cx.to_uint32(v)?))),
+        // `unsigned long long`: the integer part, modulo 2^64.
+        Idl::Uint64 => {
+            let n = cx.to_number(v)?;
+            Some(JsValue::number(if n.is_finite() { n.trunc().rem_euclid(2f64.powi(64)) + 0. } else { 0. }))
+        }
+        Idl::Double => {
+            let n = cx.to_number(v)?;
+            if !n.is_finite() { return Err(cx.vm.type_error(&format!("The {key} must be finite"))); }
+            Some(JsValue::number(n))
+        }
+        Idl::Enum(values) => {
+            let text = cx.to_string(v)?;
+            if !values.contains(&&*text) { return Err(cx.vm.type_error(&format!("'{text}' is not a valid {key}"))); }
+            Some(cx.vm.new_string(&text))
+        }
+    };
+    if let Some(value) = value { field(cx.vm, out, key, value); }
+    Ok(value)
+}
+
+fn required_member(cx: &mut JsContext, dict: JsValue, out: ObjId, key: &str, ty: Idl) -> JsResult<JsValue> {
+    match member(cx, dict, out, key, ty, Absent::Skip)? {
+        Some(value) => Ok(value),
+        None => Err(cx.vm.type_error(&format!("Missing required member '{key}'"))),
+    }
+}
+
+/// A dictionary-typed member: its value (`null` converts as an empty dictionary) and the fresh
+/// dictionary `out` keeps for it; `None` when absent.
+fn dictionary_member(cx: &mut JsContext, dict: JsValue, out: ObjId, key: &str) -> JsResult<Option<(JsValue, ObjId)>> {
+    let v = if dict.is_object() { prop(cx, dict, key)? } else { JsValue::UNDEFINED };
+    if v.is_undefined() { return Ok(None); }
+    if !v.is_object() && !v.is_null() { return Err(cx.vm.type_error(&format!("The {key} member must be a dictionary"))); }
+    let converted = cx.vm.new_object();
+    field(cx.vm, out, key, JsValue::from_obj(converted));
+    Ok(Some((v, converted)))
+}
+
+/// The text of a converted string member.
+fn text_of(cx: &mut JsContext, v: Option<JsValue>) -> JsResult<Option<String>> {
+    v.map(|v| cx.to_string(v).map(|text| text.to_string())).transpose()
+}
+
+fn check_content_type(cx: &mut JsContext, text: &str, video: bool, rtp: bool) -> JsResult<()> {
+    if !(if rtp { is_valid_rtp_content_type } else { is_valid_content_type })(text, video) {
         return Err(cx.vm.type_error(&format!("'{text}' is not a valid {} contentType", if video { "video" } else { "audio" })));
     }
-    Ok(text)
+    Ok(())
 }
 
 #[derive(Clone, Copy, PartialEq)]
 enum CodecQuery { Decode, Encode }
 
-fn media_config(cx: &mut JsContext, cfg: JsValue, query: CodecQuery) -> JsResult<MediaConfig> {
-    if !cfg.is_object() { return Err(cx.vm.type_error("A media configuration object is required")); }
-    let ty = required(cx, cfg, "type")?;
-    let media_type = cx.to_string(ty)?.to_string();
-    let valid = match query {
-        CodecQuery::Decode => matches!(media_type.as_str(), "file" | "media-source" | "webrtc"),
-        CodecQuery::Encode => matches!(media_type.as_str(), "record" | "webrtc"),
+/// A `VideoConfiguration`: what the codec probe reads, the framerate, and whether it has dynamic
+/// range members and a `scalabilityMode`.
+fn video_configuration(cx: &mut JsContext, v: JsValue, out: ObjId) -> JsResult<(VideoConfig, f64, bool, bool)> {
+    required_member(cx, v, out, "bitrate", Idl::Uint64)?;
+    let gamut = member(cx, v, out, "colorGamut", Idl::Enum(&["srgb", "p3", "rec2020"]), Absent::Skip)?;
+    let content_type = required_member(cx, v, out, "contentType", Idl::Text)?;
+    let framerate = required_member(cx, v, out, "framerate", Idl::Double)?;
+    member(cx, v, out, "hasAlphaChannel", Idl::Bool, Absent::Skip)?;
+    let hdr_metadata = member(cx, v, out, "hdrMetadataType", Idl::Enum(&["smpteSt2086", "smpteSt2094-10", "smpteSt2094-40"]), Absent::Skip)?;
+    let height = required_member(cx, v, out, "height", Idl::Uint32)?;
+    let scalability = member(cx, v, out, "scalabilityMode", Idl::Text, Absent::Skip)?;
+    member(cx, v, out, "spatialScalability", Idl::Bool, Absent::Skip)?;
+    let transfer = member(cx, v, out, "transferFunction", Idl::Enum(&["srgb", "pq", "hlg"]), Absent::Skip)?;
+    let width = required_member(cx, v, out, "width", Idl::Uint32)?;
+    let dynamic_range = hdr_metadata.is_some() || gamut.is_some() || transfer.is_some();
+    let size = |v: JsValue| v.as_number().unwrap_or_default() as u32;
+    let config = VideoConfig {
+        content_type: text_of(cx, Some(content_type))?.unwrap_or_default(), size: (size(width), size(height)),
+        hdr_metadata: text_of(cx, hdr_metadata)?, gamut: text_of(cx, gamut)?, transfer: text_of(cx, transfer)?,
     };
-    if !valid { return Err(cx.vm.type_error(&format!("'{media_type}' is not a valid configuration type"))); }
-    let rtp = media_type == "webrtc";
-    let mut unsupported_option = false;
-    let v = prop(cx, cfg, "video")?;
-    let video = if v.is_undefined() { None } else {
-        let content_type = content_type(cx, v, true, rtp)?;
-        let w = required(cx, v, "width")?;
-        let width = cx.to_uint32(w)?;
-        let h = required(cx, v, "height")?;
-        let height = cx.to_uint32(h)?;
-        let bitrate = required(cx, v, "bitrate")?;
-        cx.to_number(bitrate)?;
-        let framerate = required(cx, v, "framerate")?;
-        let framerate = cx.to_number(framerate)?;
-        if !framerate.is_finite() || framerate <= 0.0 { return Err(cx.vm.type_error("The framerate must be positive and finite")); }
-        let hdr_metadata = enum_member(cx, v, "hdrMetadataType", &["smpteSt2086", "smpteSt2094-10", "smpteSt2094-40"])?;
-        let gamut = enum_member(cx, v, "colorGamut", &["srgb", "p3", "rec2020"])?;
-        let transfer = enum_member(cx, v, "transferFunction", &["srgb", "pq", "hlg"])?;
-        if (hdr_metadata.is_some() || gamut.is_some() || transfer.is_some()) && !matches!(media_type.as_str(), "file" | "media-source") {
-            return Err(cx.vm.type_error(&format!("Type '{media_type}' takes no dynamic range members")));
-        }
-        let scalability = prop(cx, v, "scalabilityMode")?;
-        if !scalability.is_undefined() {
-            cx.to_string(scalability)?;
-            if !rtp { return Err(cx.vm.type_error("Only type 'webrtc' takes a scalabilityMode")); }
-        }
-        Some(VideoConfig { content_type, size: (width, height), hdr_metadata, gamut, transfer })
-    };
-    let a = prop(cx, cfg, "audio")?;
-    let audio = if a.is_undefined() { None } else {
-        let content_type = content_type(cx, a, false, rtp)?;
-        let channels = prop(cx, a, "channels")?;
-        if !channels.is_undefined() { cx.to_string(channels)?; }
-        for key in ["bitrate", "samplerate"] {
-            let value = prop(cx, a, key)?;
-            if !value.is_undefined() { cx.to_number(value)?; }
-        }
-        let spatial = prop(cx, a, "spatialRendering")?;
-        unsupported_option |= cx.vm.truthy(spatial);
-        Some(content_type)
-    };
-    if video.is_none() && audio.is_none() { return Err(cx.vm.type_error("A configuration needs 'video' or 'audio'")); }
-    let keys = if query == CodecQuery::Decode { prop(cx, cfg, "keySystemConfiguration")? } else { JsValue::UNDEFINED };
-    if !keys.is_undefined() {
-        check_key_system(cx, keys, rtp, video.is_some(), audio.is_some())?;
-        unsupported_option = true;
-    }
-    Ok(MediaConfig { media_type, video, audio, unsupported_option })
+    Ok((config, framerate.as_number().unwrap_or_default(), dynamic_range, scalability.is_some()))
 }
 
-/// The members of a `MediaCapabilitiesKeySystemConfiguration`.
-fn check_key_system(cx: &mut JsContext, keys: JsValue, rtp: bool, video: bool, audio: bool) -> JsResult<()> {
-    if !keys.is_object() { return Err(cx.vm.type_error("keySystemConfiguration must be an object")); }
-    let name = required(cx, keys, "keySystem")?;
-    cx.to_string(name)?;
-    for key in ["persistentState", "distinctiveIdentifier"] {
-        enum_member(cx, keys, key, &["required", "optional", "not-allowed"])?;
-    }
-    let sessions = prop(cx, keys, "sessionTypes")?;
+/// An `AudioConfiguration`: its content type, and whether it asks for spatial rendering.
+fn audio_configuration(cx: &mut JsContext, a: JsValue, out: ObjId) -> JsResult<(String, bool)> {
+    member(cx, a, out, "bitrate", Idl::Uint64, Absent::Skip)?;
+    member(cx, a, out, "channels", Idl::Text, Absent::Skip)?;
+    let content_type = required_member(cx, a, out, "contentType", Idl::Text)?;
+    member(cx, a, out, "samplerate", Idl::Uint32, Absent::Skip)?;
+    let spatial = member(cx, a, out, "spatialRendering", Idl::Bool, Absent::Skip)?;
+    Ok((text_of(cx, Some(content_type))?.unwrap_or_default(), spatial.is_some_and(|s| cx.vm.truthy(s))))
+}
+
+/// A `MediaCapabilitiesKeySystemConfiguration`: whether it names an `audio` and a `video` track.
+fn key_system_configuration(cx: &mut JsContext, keys: JsValue, out: ObjId) -> JsResult<(bool, bool)> {
+    const REQUIREMENT: Idl = Idl::Enum(&["required", "optional", "not-allowed"]);
+    let audio = track_configuration(cx, keys, out, "audio")?;
+    member(cx, keys, out, "distinctiveIdentifier", REQUIREMENT, Absent::Text("optional"))?;
+    member(cx, keys, out, "initDataType", Idl::Text, Absent::Text(""))?;
+    required_member(cx, keys, out, "keySystem", Idl::Text)?;
+    member(cx, keys, out, "persistentState", REQUIREMENT, Absent::Text("optional"))?;
+    let sessions = if keys.is_object() { prop(cx, keys, "sessionTypes")? } else { JsValue::UNDEFINED };
     if !sessions.is_undefined() {
-        if !sessions.is_object() { return Err(cx.vm.type_error("sessionTypes must be a sequence")); }
-        let Some(items) = cx.iterable_to_list(sessions)? else { return Err(cx.vm.type_error("sessionTypes must be a sequence")); };
-        for item in items { cx.to_string(item)?; }
-    }
-    let init = prop(cx, keys, "initDataType")?;
-    if !init.is_undefined() { cx.to_string(init)?; }
-    for (key, configured) in [("video", video), ("audio", audio)] {
-        let track = prop(cx, keys, key)?;
-        if track.is_undefined() { continue; }
-        if !configured {
-            return Err(cx.vm.type_error(&format!("keySystemConfiguration names '{key}' and the configuration does not")));
+        // `sequence<DOMString>`: each item converts as the iteration reaches it.
+        let mut types = Vec::new();
+        if cx.iterable_to_list_checked(sessions, |cx, item| { types.push(cx.to_string(item)?); Ok(()) })?.is_none() {
+            return Err(cx.vm.type_error("sessionTypes must be a sequence"));
         }
-        if track.is_null() { continue; }
-        if !track.is_object() { return Err(cx.vm.type_error("Expected a key system track dictionary")); }
-        for member in ["encryptionScheme", "robustness"] {
-            let value = prop(cx, track, member)?;
-            if !value.is_nullish() { cx.to_string(value)?; }
-        }
+        let types = types.iter().map(|text| cx.vm.new_string(text)).collect();
+        let types = cx.vm.new_array(types);
+        field(cx.vm, out, "sessionTypes", JsValue::from_obj(types));
     }
-    if rtp { return Err(cx.vm.type_error("Type 'webrtc' takes no keySystemConfiguration")); }
-    let (vm, h) = host_parts(cx)?;
-    if crate::window_attributes::value(vm, h, vm.global, "isSecureContext").is_some_and(|v| vm.truthy(v)) { return Ok(()); }
-    Err(h.dom_exception(vm, "SecurityError", "Encrypted media needs a secure context"))
+    let video = track_configuration(cx, keys, out, "video")?;
+    Ok((audio, video))
+}
+
+/// The `KeySystemTrackConfiguration` member `key`: whether it is present.
+fn track_configuration(cx: &mut JsContext, keys: JsValue, out: ObjId, key: &str) -> JsResult<bool> {
+    let Some((track, converted)) = dictionary_member(cx, keys, out, key)? else { return Ok(false) };
+    member(cx, track, converted, "encryptionScheme", Idl::NullableText, Absent::Null)?;
+    member(cx, track, converted, "robustness", Idl::Text, Absent::Text(""))?;
+    Ok(true)
+}
+
+fn media_config(cx: &mut JsContext, cfg: JsValue, query: CodecQuery) -> JsResult<MediaConfig> {
+    if !cfg.is_object() { return Err(cx.vm.type_error("A media configuration object is required")); }
+    let dictionary = cx.vm.new_object();
+    cx.root(JsValue::from_obj(dictionary));
+    let audio = match dictionary_member(cx, cfg, dictionary, "audio")? {
+        Some((a, out)) => Some(audio_configuration(cx, a, out)?),
+        None => None,
+    };
+    let video = match dictionary_member(cx, cfg, dictionary, "video")? {
+        Some((v, out)) => Some(video_configuration(cx, v, out)?),
+        None => None,
+    };
+    let keys = match query {
+        CodecQuery::Decode => match dictionary_member(cx, cfg, dictionary, "keySystemConfiguration")? {
+            Some((keys, out)) => Some(key_system_configuration(cx, keys, out)?),
+            None => None,
+        },
+        CodecQuery::Encode => None,
+    };
+    let types: &'static [&'static str] = match query {
+        CodecQuery::Decode => &["file", "media-source", "webrtc"],
+        CodecQuery::Encode => &["record", "webrtc"],
+    };
+    let ty = required_member(cx, cfg, dictionary, "type", Idl::Enum(types))?;
+    let media_type = text_of(cx, Some(ty))?.unwrap_or_default();
+    let rtp = media_type == "webrtc";
+    if video.is_none() && audio.is_none() { return Err(cx.vm.type_error("A configuration needs 'video' or 'audio'")); }
+    if let Some((v, framerate, dynamic_range, scalability)) = &video {
+        check_content_type(cx, &v.content_type, true, rtp)?;
+        if *framerate <= 0. { return Err(cx.vm.type_error("The framerate must be positive")); }
+        if *dynamic_range && !matches!(media_type.as_str(), "file" | "media-source") {
+            return Err(cx.vm.type_error(&format!("Type '{media_type}' takes no dynamic range members")));
+        }
+        if *scalability && !rtp { return Err(cx.vm.type_error("Only type 'webrtc' takes a scalabilityMode")); }
+    }
+    if let Some((content_type, _)) = &audio { check_content_type(cx, content_type, false, rtp)?; }
+    let mut unsupported_option = audio.as_ref().is_some_and(|(_, spatial)| *spatial);
+    if let Some((audio_track, video_track)) = keys {
+        for (key, named, configured) in [("audio", audio_track, audio.is_some()), ("video", video_track, video.is_some())] {
+            if named && !configured {
+                return Err(cx.vm.type_error(&format!("keySystemConfiguration names '{key}' and the configuration does not")));
+            }
+        }
+        if rtp { return Err(cx.vm.type_error("Type 'webrtc' takes no keySystemConfiguration")); }
+        let (vm, h) = host_parts(cx)?;
+        if h.config.worker_scope.is_some() {
+            return Err(h.dom_exception(vm, "InvalidStateError", "A worker has no encrypted media capabilities"));
+        }
+        if !crate::window_attributes::value(vm, h, vm.global, "isSecureContext").is_some_and(|v| vm.truthy(v)) {
+            return Err(h.dom_exception(vm, "SecurityError", "Encrypted media needs a secure context"));
+        }
+        unsupported_option = true;
+    }
+    Ok(MediaConfig { media_type, video: video.map(|(v, ..)| v), audio: audio.map(|(a, _)| a), unsupported_option, dictionary })
 }
 
 fn media_capability(vm: &mut Vm, (supported, smooth, power_efficient): (bool, bool, bool), configuration: JsValue) -> ObjId {
@@ -1608,7 +1707,7 @@ fn codec_info(cx: &mut JsContext, t: JsValue, cfg: JsValue, query: CodecQuery) -
             // Pages record with no codec here and send what a peer connection carries.
             (CodecQuery::Encode, _) => (false, false, false),
         };
-        let obj = media_capability(vm, info, cfg);
+        let obj = media_capability(vm, info, JsValue::from_obj(c.dictionary));
         if query == CodecQuery::Decode { field(vm, obj, "keySystemAccess", JsValue::NULL); }
         Ok(JsValue::from_obj(obj))
     })

@@ -549,7 +549,11 @@ mod video_surface {
         assert_eq!(next - due, 21_333_334, "the display follows the requested playback rate");
         assert_eq!(present(&mut *source, next), 85_333_333);
         // No intervening page step. The new registration must wait for another accepted picture.
-        eval(&mut page, "v.requestVideoFrameCallback(record)");
+        assert_eq!(eval(&mut page, r#"
+            const before = v.currentTime;
+            v.requestVideoFrameCallback(record);
+            [Math.round(before * 1000), before === v.currentTime].join()
+        "#), "85,true");
         page.poll(&mut FixedTextMeasurer);
         assert_eq!(eval(&mut page, "shown.join()"), "1/0/64/64,3/85/64/64");
         assert_eq!(present(&mut *source, next + 200_000_000), 213_333_333);

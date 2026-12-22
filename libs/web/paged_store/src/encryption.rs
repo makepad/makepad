@@ -117,6 +117,11 @@ struct SealedFile {
     stride: u64,
 }
 
+#[cfg(test)]
+thread_local! {
+    static BLOCK_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 impl SealedFile {
     fn position(&self, block: u64) -> io::Result<u64> {
         block.checked_mul(self.stride).ok_or_else(|| io::ErrorKind::InvalidInput.into())
@@ -160,6 +165,8 @@ impl SealedFile {
     }
 
     fn read_block(&self, block: u64, len: u64) -> io::Result<Vec<u8>> {
+        #[cfg(test)]
+        BLOCK_READS.set(BLOCK_READS.get() + 1);
         self.open_block(block, len)?.ok_or_else(invalid)
     }
 
@@ -179,6 +186,7 @@ impl SealedFile {
 
 impl PageFile for SealedFile {
     fn prefers_full_blocks(&self) -> bool { true }
+    fn block_stride(&self) -> u64 { self.stride }
 
     fn read_anchor(&self, slot: u8, buf: &mut crate::Page) -> io::Result<bool> {
         if slot > 1 { return Err(io::ErrorKind::InvalidInput.into()) }
@@ -456,6 +464,72 @@ mod tests {
     }
 
     #[test]
+    fn encrypted_wal_replay_reads_each_sector_once() -> Result<()> {
+        let root = Temp::new()?;
+        let _key = enable_encryption(&root.0, KEY)?;
+        let owner = Profile::open(Arc::new(StdFs::new(&root.0)?))?;
+        let config = Config::default();
+        // A full inline tag and 16 page records split the digest across sectors.
+        let tag = vec![3; crate::format::TAG_CAP];
+        let values = [vec![17; 15 * crate::format::OVERFLOW_CAP], vec![83; 32 << 10]];
+        let lag = {
+            let db = owner.create(b"s", b"d", config, |_| Ok(()))?;
+            for (i, value) in values.iter().enumerate() {
+                let mut tx = db.write()?;
+                if i == 0 { tx.set_app_header(crate::AppMetaHeader { app_version: 1, app_tag: tag.clone() })?; }
+                tx.put(&[i as u8], value)?;
+                tx.commit(Relaxed)?;
+            }
+            db.wal_pressure().checkpoint_lag_bytes
+        };
+        BLOCK_READS.set(0);
+        let db = owner.open_db(b"s", b"d", config, None)?;
+        assert_eq!(BLOCK_READS.get(), 1 + lag / BLOCK); // Segment header plus frame sectors.
+        assert_eq!(db.wal_pressure().checkpoint_lag_bytes, lag);
+        assert_eq!(db.wal_footprint(), 2 * lag);
+        let snap = db.snapshot()?;
+        assert_eq!(snap.tx_id(), 3);
+        assert_eq!(snap.app_header().app_tag, tag);
+        for (i, value) in values.iter().enumerate() {
+            assert_eq!(snap.get(&[i as u8])?.as_ref(), Some(value));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_frame_still_authenticates_later_sectors() -> Result<()> {
+        let root = Temp::new()?;
+        let _key = enable_encryption(&root.0, KEY)?;
+        let store = Arc::new(StdFs::new(&root.0)?);
+        let owner = Profile::open(store.clone())?;
+        let config = Config::default();
+        let wal = {
+            let db = owner.create(b"s", b"d", config, |_| Ok(()))?;
+            let mut tx = db.write()?;
+            tx.put(b"k", SECRET)?;
+            tx.commit(Relaxed)?;
+            format!("{}/w.2", db.dir)
+        };
+        // A sealed but malformed flags field stops decoding before the final
+        // sector. A bad tag there must prevent any tail repair.
+        let file = store.open_page_file(&wal, false)?;
+        file.write_all_at(&[2], BLOCK + 8)?;
+        let path = root.0.join(&wal);
+        let mut bytes = fs::read(&path)?;
+        let at = 2 * file.block_stride() as usize + PREFIX;
+        bytes[at] ^= 1;
+        fs::write(&path, &bytes)?;
+        let reopen = || owner.open_db(b"s", b"d", config, None);
+        assert!(matches!(reopen(), Err(crate::StoreError::Io(_))));
+        assert_eq!(fs::read(&path)?, bytes);
+        bytes[at] ^= 1;
+        fs::write(&path, &bytes)?;
+        assert_eq!(reopen()?.snapshot()?.tx_id(), 1);
+        assert_eq!(file.len()?, BLOCK);
+        Ok(())
+    }
+
+    #[test]
     fn encrypted_bootstrap_wal_spill_blob_backup_and_checkpoint() -> Result<()> {
         let root = Temp::new()?;
         let config = Config { tx_dirty_budget: 0, ..Default::default() };
@@ -511,6 +585,7 @@ mod tests {
             drop(snap);
             db.verify()?;
             db.checkpoint()?;
+            assert_eq!(db.wal_footprint(), 0);
         }
         scan(&root.0)?;
         Ok(())

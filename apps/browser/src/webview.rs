@@ -10,16 +10,16 @@
 //! native engine ([`NativeBackend`]) runs the pages in this process and shows
 //! them through a `WebSurface`.
 
-use crate::native_backend::NativeBackend;
-use crate::persist::ProfileWriter;
+use crate::native_backend::{NativeBackend, NativeProfile, NativeTab};
 use crate::scroll_coalesce::WheelCoalescer;
 use crate::tabs::{TabId, TabModel, TabSummary};
 use makepad_browser_view::{BrowserViews, ViewOp};
 use makepad_web_renderer::{wt, WebSurface, WebSurfaceAction};
-use crate::scroll_coalesce::{CoalescedFlush, GestureTransition, PendingWheel};
+use crate::scroll_coalesce::{wheel_scale, CoalescedFlush, GestureTransition, PendingWheel};
 use makepad_web_runtime::{NavigationInitiator, PageStats};
 use makepad_widgets::image::DrawImage;
 use makepad_widgets::*;
+#[cfg(test)]
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -162,6 +162,14 @@ pub struct WebView {
     /// The native engine, once it is the one in use.
     #[rust]
     pub native: Option<NativeBackend>,
+    /// Tabs may be edited before the profile is ready. Neither engine may
+    /// navigate them until the stores for the requested mode are attached.
+    #[rust]
+    pub opening: Option<EngineMode>,
+    #[rust]
+    initial_audio: Option<makepad_platform::audio::AudioDevicesEvent>,
+    #[rust]
+    initial_video: Option<makepad_platform::video::VideoInputsEvent>,
     #[rust]
     native_frame: NextFrame,
     /// The title and address of the page the native engine is reading for printing.
@@ -244,30 +252,34 @@ impl WebView {
     // Tab operations (called by the app from chrome actions / shortcuts)
     // ------------------------------------------------------------------
 
-    /// Which engine shows the pages from now on. The native engine, once
-    /// started, takes over every tab.
-    pub(crate) fn set_engine_mode(&mut self, cx: &mut Cx, mode: EngineMode, profile: &Arc<ProfileWriter>) {
-        if mode == EngineMode::Native {
-            self.start_native(cx, profile);
+    pub(crate) fn attach_profile(&mut self, cx: &mut Cx, profile: Option<NativeProfile>, downloads: Option<makepad_web_runtime::DownloadSink>) {
+        self.opening = None;
+        self.redraw(cx);
+        let Some(profile) = profile else { return };
+        let mut native = NativeBackend::from_profile(self.uid, crate::palette().is_dark(), profile);
+        native.download_sink = downloads;
+        if cx.gpu_backend() != makepad_platform::GpuBackend::Headless {
+            native.wait_for_first_viewport();
         }
-    }
-
-    fn start_native(&mut self, cx: &mut Cx, profile: &Arc<ProfileWriter>) {
-        if self.native.is_some() {
-            return;
-        }
-        if let Some(mut views) = self.views.take() {
-            views.shutdown(cx);
-        }
-        let mut native = NativeBackend::new(self.uid, crate::palette().is_dark(), profile.clone());
         native.perf_hud_active = self.fps_hud_monitoring;
         native.init_fonts(cx);
         // Wheel scrolls come as actions, gathered into one scroll a frame.
         self.native_surface.set_emit_wheel_actions(true);
-        for tab in &mut self.tabs.tabs {
-            tab.view = None;
-            tab.init_error = None;
-            native.open(cx, &mut self.native_surface, tab.id, &tab.initial_url, None);
+        for tab in &self.tabs.tabs {
+            // Stop during startup leaves an unplaced, reloadable tab.
+            let mut pending = NativeTab::new();
+            pending.muted = tab.muted;
+            if !tab.loading { pending.intended_url.clone_from(&tab.initial_url); }
+            native.tabs.insert(tab.id, pending);
+            if tab.loading {
+                native.open(cx, &mut self.native_surface, tab.id, &tab.initial_url, None);
+            }
+        }
+        if let Some(devices) = self.initial_audio.take() {
+            native.media_event(cx, &mut self.native_surface, &Event::AudioDevices(devices));
+        }
+        if let Some(inputs) = self.initial_video.take() {
+            native.media_event(cx, &mut self.native_surface, &Event::VideoInputs(inputs));
         }
         self.native = Some(native);
         log!("browser: pages are shown by the native engine");
@@ -384,7 +396,7 @@ impl WebView {
     /// The fields used by the status bar, without copying the page URL or reading permissions.
     pub(crate) fn active_status_info(&self) -> ActiveInfo {
         let site_status = self.tabs.active().and_then(|tab| self.native.as_ref()?.site_status(tab.id));
-        let engine_label = if self.native.is_some() { "Native" } else { "CEF" };
+        let engine_label = if self.native.is_some() || self.opening == Some(EngineMode::Native) { "Native" } else { "CEF" };
         let Some(tab) = self.tabs.active() else {
             return ActiveInfo { engine_label, ..ActiveInfo::default() };
         };
@@ -411,7 +423,11 @@ impl WebView {
             can_go_back: tab.can_go_back,
             can_go_forward: tab.can_go_forward,
             web3d: self.native.as_ref().and_then(|native| native.web3d_status(tab.id)),
-            media: self.native.as_ref().and_then(|native| native.media_status(tab.id)),
+            media: if self.opening == Some(EngineMode::Native) {
+                let mut media = crate::media_perm::TabMedia::default();
+                media.audio.muted = tab.muted;
+                Some(media)
+            } else { self.native.as_ref().and_then(|native| native.media_status(tab.id)) },
             zoom: self.native.as_ref().and_then(|native| native.zoom(tab.id)),
             ..status
         }
@@ -461,9 +477,23 @@ impl WebView {
         let Some(index) = self.tabs.index_of(source) else { return };
         let opener = TabHandle(source.0);
         if initiator.popup_action != PopupAction::Open {
+            // `window.close()` of the page's own window: a script closes only a tab a page opened.
+            if initiator.popup_proxy_id.is_none() {
+                if initiator.popup_action == PopupAction::Close && self.tabs.tabs[index].opener.is_some() {
+                    self.close_tab(cx, source);
+                }
+                return;
+            }
             let Some(native) = &mut self.native else { return };
             let Some((target, proxy)) = initiator.popup_proxy_id.and_then(|p| native.group(source).route(opener, p)) else { return };
             let id = TabId(target.0);
+            if matches!(initiator.popup_action, PopupAction::Navigate | PopupAction::Replace) {
+                // A popup that its opener navigates keeps that opener; an opener gains none.
+                if proxy != 0 { initiator.popup_proxy_id = None; }
+                native.open(cx, &mut self.native_surface, id, url, Some(initiator));
+                self.after_native(cx);
+                return;
+            }
             match initiator.popup_action {
                 PopupAction::Close if proxy == 0 => self.close_tab(cx, id),
                 PopupAction::Close => {}
@@ -484,7 +514,7 @@ impl WebView {
         }
         if new_tab {
             if initiator.noopener {
-                self.new_tab_from(cx, url, self.tabs.active == index, None, Some(initiator));
+                self.new_tab_from(cx, url, self.tabs.active == index, Some(source), Some(initiator));
                 return;
             }
             initiator.opener_tab_id = Some(source.0);
@@ -536,7 +566,7 @@ impl WebView {
             None => {
                 if let Some(tab) = self.tabs.active_mut() {
                     match op {
-                        ViewOp::Reload if tab.view.is_some() => {
+                        ViewOp::Reload => {
                             tab.loading = true;
                             tab.nav_generation += 1;
                             cef_changed = true;
@@ -685,6 +715,7 @@ impl WebView {
 
     fn flush_wheel_at(&mut self, cx: &mut Cx, now_secs: f64) -> bool {
         if !self.wheel_coalescer.has_pending() { return false; }
+        self.wheel_coalescer.set_frame_interval(cx.display_frame_interval());
         let Some(native) = &mut self.native else { return false };
         let tab = self.tabs.active_id().and_then(|id| native.tabs.get(&id));
         let compositor = tab.and_then(|t| t.scene.as_ref()).filter(|v| v.shows()).map(|v| v.compositor());
@@ -847,6 +878,8 @@ impl WebView {
                 flushed
             }
             WebSurfaceAction::Wheel { x, y, dx, dy, phase, is_mouse } => {
+                let scale = if is_mouse { wheel_scale(cx.os_type()) } else { 1. };
+                let (dx, dy) = (dx * scale, dy * scale);
                 let mode = self.native.as_ref().map_or(wt::input::WheelCoalescing::Axes, NativeBackend::wheel_coalescing);
                 if self.wheel_coalescer.pending_notch().filter(|w| (w.x, w.y) != (x, y)).is_some_and(|w| self.wheel_lands_at(w, x, y)) {
                     self.wheel_coalescer.update_smooth_pointer(x, y);
@@ -875,6 +908,10 @@ impl WebView {
                 let Some(native) = &mut self.native else { return false };
                 let flush = match input {
                     wt::WebInputEvent::MouseDown { .. } => self.wheel_coalescer.cancel_all(),
+                    // The key scrolls from where the page is; the old glide must not add to it.
+                    wt::WebInputEvent::KeyDown { ref key, .. } if matches!(key.as_str(),
+                        "ArrowUp" | "ArrowDown" | "ArrowLeft" | "ArrowRight" | "PageUp" | "PageDown" | "Home" | "End" | " ")
+                        => self.wheel_coalescer.cancel_all(),
                     _ if self.wheel_coalescer.pending_notch().is_some() => self.wheel_coalescer.cancel_all(),
                     _ if self.wheel_coalescer.has_pending_os_event() => self.wheel_coalescer.take_pending(),
                     _ => None,
@@ -900,7 +937,7 @@ impl WebView {
         let active = self.tabs.active;
         let views = self.views.get_or_insert_with(|| BrowserViews::new(PROFILE));
         let Some(tab) = self.tabs.tabs.get_mut(active) else { return };
-        if tab.view.is_none() && tab.init_error.is_none() {
+        if tab.loading && tab.view.is_none() && tab.init_error.is_none() {
             match views.open(&tab.initial_url, dark, background) {
                 Some(view) => tab.view = Some(view),
                 // No browser host: no page, quietly (browser_view said why once).
@@ -995,6 +1032,15 @@ impl Widget for WebView {
         if let Event::Shutdown = event {
             return self.shutdown_all(cx);
         }
+        if self.opening == Some(EngineMode::Native) {
+            // Initial device lists can arrive only once, before the first page.
+            match event {
+                Event::AudioDevices(devices) => self.initial_audio = Some(devices.clone()),
+                Event::VideoInputs(inputs) => self.initial_video = Some(inputs.clone()),
+                _ => {}
+            }
+            return;
+        }
         if self.native.is_some() {
             return self.handle_native_event(cx, event, scope);
         }
@@ -1021,7 +1067,10 @@ impl Widget for WebView {
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
         let rect = cx.peek_walk_turtle(walk);
         let dpi = cx.current_dpi_factor();
-        if self.native.is_none() {
+        if self.opening == Some(EngineMode::Native) {
+            return self.native_surface.draw_walk(cx, scope, walk);
+        }
+        if self.native.is_none() && self.opening.is_none() {
             self.ensure_active_page(cx, rect.size, dpi);
         }
         if let Some(native) = &mut self.native {

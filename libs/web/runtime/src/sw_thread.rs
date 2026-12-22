@@ -17,7 +17,7 @@ use crate::events_js::LiveEvent;
 use crate::js_host::{arg, field, internal, method, own, prop, host_parts, with_host, HostClass, WebHost};
 use crate::messaging_js::{define_interface, dyn_id, illegal, transfer_arg};
 use crate::session::{Events, PageSession};
-use crate::structured_wire::{deserialize_message, serialize_with_transfer, WirePayload};
+use crate::structured_wire::{deserialize_message, serialize_transfers, WirePayload};
 use crate::sw_registry::{RegShared, SwFetchInterceptRequest, SwFetchInterceptResult};
 use crate::worker_thread::{on_worker_stack, WorkerRuntime, WORKER_STACK_BYTES};
 use crate::worker_wire::Mailbox;
@@ -207,7 +207,7 @@ fn install_scope(cx: &mut JsContext, shared: Weak<RegShared>, ver_id: u64, scope
         if a.is_empty() { return Err(cx.vm.type_error("postMessage requires at least 1 argument")); }
         let id = cx.to_string(id)?.to_string();
         let transfer = transfer_arg(cx, arg(a, 1))?;
-        let payload = serialize_with_transfer(cx, a[0], transfer, None)?;
+        let payload = serialize_transfers(cx, a[0], &transfer, None)?;
         shared.post_to_client(ver, &id, payload);
         Ok(JsValue::UNDEFINED)
     });
@@ -641,7 +641,7 @@ fn extendable_message_event_adopts_ports_in_transfer_order_and_releases_them() {
     let payload = js.with_context(Some(&mut session.host), |cx| {
         let mark = cx.root_mark();
         cx.root(list);
-        let result = serialize_with_transfer(cx, list, list, None);
+        let result = crate::structured_wire::serialize_with_transfer(cx, list, list, None);
         cx.root_reset(mark);
         result
     }).unwrap();

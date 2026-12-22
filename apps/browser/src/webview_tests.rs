@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
-//! The page area's tests: window.open routing, the omnibox submit and link click chrome, a new
-//! tab's omnibox focus, the narrow window's reload / stop, page zoom, Stop & Revoke, and the
-//! runtime's audio signals.
+//! The page area's tests: window.open routing, an OAuth popup's navigation, form POST and
+//! self-close, the omnibox submit and link click chrome, a new tab's omnibox focus, the narrow
+//! window's reload / stop, page zoom, Stop & Revoke, and the runtime's audio signals.
 
 use super::*;
 use makepad_widgets::event::{DigitId, TouchPoint, TouchState, TouchUpdateEvent};
@@ -125,6 +125,103 @@ fn window_open_routes_actions_to_the_originating_tab() {
         assert!(view.console().unwrap().2.iter().any(|e| e.from_page && e.text.as_ref() == "before self navigation"),
             "open_from_page delivered the move to the outgoing active document");
     }).unwrap();
+}
+
+#[test]
+fn oauth_popup_is_navigated_posted_to_and_closes_itself() {
+    use makepad_web_net::{NetError, NetLimits, NetTransport, RawHttpRequest, RawHttpResponse};
+    // Every request of the test's pages, answered in process.
+    static SEEN: std::sync::Mutex<Vec<RawHttpRequest>> = std::sync::Mutex::new(Vec::new());
+    struct Idp;
+    impl NetTransport for Idp {
+        fn round_trip(&self, req: &RawHttpRequest, _: &NetLimits) -> Result<RawHttpResponse, NetError> {
+            SEEN.lock().unwrap().push(req.clone());
+            let origin = req.url.origin().to_string();
+            let page = match (req.method.as_str(), origin.as_str(), req.url.path()) {
+                ("GET", "https://idp.test", "/start" | "/consent") | ("GET", "https://sso.test", "/finish") => "<title>IdP</title>",
+                ("POST", "https://idp.test", "/acs") => "<script>opener.postMessage('signed-in', 'https://rp.test'); window.close()</script>",
+                _ => return Ok(RawHttpResponse::new(404, "")),
+            };
+            let mut response = RawHttpResponse::new(200, page);
+            response.headers.push(("Content-Type".into(), "text/html".into()));
+            Ok(response)
+        }
+    }
+    /// Runs `source` in the tab until its page is idle, then acts on what pages asked of the browser.
+    fn run(cx: &mut Cx, app: &mut crate::App, tab: TabId, source: &str) {
+        let actions = cx.capture_actions(|cx| {
+            app.with_webview(cx, |cx, view| {
+                let native = view.native.as_mut().unwrap();
+                if !source.is_empty() { native.eval_js(cx, &mut view.native_surface, tab, source.into()); }
+                native.settle_idle(cx, &mut view.native_surface, tab, Duration::from_secs(5));
+            });
+        });
+        app.handle_actions(cx, &actions);
+    }
+    fn logged(cx: &mut Cx, app: &mut crate::App, tab: TabId, line: &str) -> bool {
+        app.with_webview(cx, |_, view| view.native.as_ref().unwrap().console(tab)
+            .is_some_and(|(_, log)| log.iter().any(|e| e.from_page && e.text.as_ref() == line))).unwrap()
+    }
+    fn newest_tab(cx: &mut Cx, app: &mut crate::App, known: &[TabId]) -> TabId {
+        app.with_webview(cx, |_, view| view.tabs.tabs.iter().map(|t| t.id).find(|id| !known.contains(id)).unwrap()).unwrap()
+    }
+
+    let (mut cx, mut app) = app_with_page_after("https://rp.test/",
+        r#"<form id=sso method=post action="https://idp.test/acs" target=oauth><input type=hidden name=SAMLResponse value="a b&c"></form>
+        <script>onmessage = e => console.log('message:' + e.data + ':' + e.origin)</script>"#,
+        |native| native.create_session = |size, config| makepad_web_runtime::PageSession::with_transport(size, config, Idp));
+    let opener = app.with_webview(&mut cx, |_, view| view.active_id().unwrap()).unwrap();
+    run(&mut cx, &mut app, opener, "var w = window.open('https://idp.test/start', 'oauth')");
+    let popup = newest_tab(&mut cx, &mut app, &[opener]);
+    run(&mut cx, &mut app, popup, "");
+
+    // Another origin sends the popup on and replaces its entry, on another site too, but cannot
+    // read where it is.
+    run(&mut cx, &mut app, opener, "w.location = 'https://idp.test/consent'");
+    run(&mut cx, &mut app, popup, "");
+    run(&mut cx, &mut app, opener, "w.location.replace('https://sso.test/finish')");
+    run(&mut cx, &mut app, popup, "console.log('popup:' + location.href + ':' + history.length + ':' + name)");
+    assert!(logged(&mut cx, &mut app, popup, "popup:https://sso.test/finish:2:oauth"));
+    run(&mut cx, &mut app, opener, "try { console.log(w.location.href) } catch (e) { console.log('read:' + e.name) }");
+    assert!(logged(&mut cx, &mut app, opener, "read:SecurityError"));
+
+    // A form POSTs into the named popup, whose page reports back and closes its own tab.
+    run(&mut cx, &mut app, opener, "document.getElementById('sso').submit()");
+    run(&mut cx, &mut app, popup, "");
+    run(&mut cx, &mut app, opener, "console.log('closed:' + w.closed)");
+    assert!(logged(&mut cx, &mut app, opener, "message:signed-in:https://idp.test"));
+    assert!(logged(&mut cx, &mut app, opener, "closed:true"));
+    let requests = std::mem::take(&mut *SEEN.lock().unwrap());
+    let header = |r: &RawHttpRequest, name: &str| r.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.clone());
+    let documents: Vec<_> = requests.iter().filter(|r| r.url.path() != "/favicon.ico")
+        .map(|r| (r.method.as_str(), r.url.to_string(), header(r, "Referer"))).collect();
+    let referer = || Some("https://rp.test/".to_string());
+    assert_eq!(documents, [("GET", "https://idp.test/start".into(), referer()), ("GET", "https://idp.test/consent".into(), referer()),
+        ("GET", "https://sso.test/finish".into(), referer()), ("POST", "https://idp.test/acs".into(), referer())]);
+    let acs = requests.iter().find(|r| r.method == "POST").unwrap();
+    assert_eq!((header(acs, "Content-Type").as_deref(), header(acs, "Origin").as_deref()),
+        (Some("application/x-www-form-urlencoded"), Some("https://rp.test")));
+    assert_eq!(acs.body, b"SAMLResponse=a+b%26c");
+
+    // A tab the user opened stays when its page calls `window.close()`.
+    let user = app.with_webview(&mut cx, |cx, view| {
+        assert_eq!(view.tab_count(), 1, "the popup closed itself");
+        assert_eq!(view.active_id(), Some(opener), "closing the popup returns to its opener");
+        let user = view.new_tab(cx, "about:blank", true);
+        view.native.as_mut().unwrap().command(cx, &mut view.native_surface, user, wt::PageCommand::LoadHtml {
+            base_url: "https://user.test/".into(), html: "<title>Typed</title>".into(),
+        });
+        user
+    }).unwrap();
+    run(&mut cx, &mut app, user, "window.close()");
+    app.with_webview(&mut cx, |_, view| assert_eq!(view.tab_count(), 2, "only a tab a page opened closes itself")).unwrap();
+
+    // A popup may send its opener elsewhere; the opener does not become a popup by it.
+    run(&mut cx, &mut app, user, "window.open('https://idp.test/start', 'second')");
+    let second = newest_tab(&mut cx, &mut app, &[opener, user]);
+    run(&mut cx, &mut app, second, "opener.location = 'https://idp.test/consent'");
+    run(&mut cx, &mut app, user, "console.log('user:' + location.href + ':' + (opener === null))");
+    assert!(logged(&mut cx, &mut app, user, "user:https://idp.test/consent:true"));
 }
 
 #[test]
@@ -727,6 +824,29 @@ fn mouse_wheel_glides_through_pointer_jitter_and_passive_listeners() {
                 .map(|e| e.text.to_string()).collect();
             assert_eq!(heard.len(), if script.is_empty() { 0 } else { 4 });
             assert!(heard.iter().all(|e| e == "heard 64"), "{heard:?}");
+            // Every frame of a glide asks for the next one by itself, until it settles.
+            let from = shown(view);
+            view.handle_native_action(cx, wheel(x));
+            for frame in 0.. {
+                assert!(cx.next_frame_is_pending(view.native_frame), "frame {frame} is armed");
+                now += 1. / 120.;
+                // The frame that was asked for went out: a glide has to ask for another.
+                view.native_frame = NextFrame(u64::MAX);
+                native_frame_at(view, cx, now);
+                if !view.wheel_coalescer.has_pending() { break; }
+            }
+            assert!((shown(view) - from - 32.).abs() < 0.01);
+            // A scroll key takes over from the glide; another key leaves it be.
+            view.handle_native_action(cx, wheel(x));
+            now += 1. / 120.;
+            native_frame_at(view, cx, now);
+            let key = |key: &str| WebSurfaceAction::Input(wt::WebInputEvent::KeyDown {
+                key: key.into(), code: key.into(), ctrl: false, alt: false, shift: false, meta: false,
+            });
+            view.handle_native_action(cx, key("Shift"));
+            assert!(view.wheel_coalescer.has_pending());
+            view.handle_native_action(cx, key("ArrowUp"));
+            assert!(!view.wheel_coalescer.has_pending());
         }).unwrap();
     }
 }

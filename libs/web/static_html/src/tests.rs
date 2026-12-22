@@ -1,6 +1,6 @@
 use crate::css_sanitize::{sanitize_declarations, sanitize_stylesheet};
 use crate::sanitize::sanitize;
-use crate::{safe_href, InlineResources, StaticHtmlDocument, StaticHtmlPolicy};
+use crate::{safe_href, ColorSchemeMode, InlineResources, StaticHtmlDocument, StaticHtmlPolicy};
 use makepad_web_layout::LineItem;
 use makepad_web_types::{Color, CursorKind, DisplayItem, FixedTextMeasurer, ImageHandle, Point, Rect, Size};
 
@@ -56,7 +56,7 @@ fn manifest_keeps_the_crate_graph_free_of_runtime_script_and_network() {
     }
     let sources = [
         include_str!("lib.rs"), include_str!("policy.rs"), include_str!("css_sanitize.rs"), include_str!("images.rs"),
-        include_str!("sanitize.rs"), include_str!("pipeline.rs"), include_str!("widget.rs"),
+        include_str!("sanitize.rs"), include_str!("pipeline.rs"), include_str!("widget.rs"), include_str!("colors.rs"),
     ];
     for source in sources {
         for forbidden in [concat!("std", "::net"), concat!("makepad_web_", "runtime"), concat!("makepad_", "network"), concat!("makepad_web_", "net")] {
@@ -336,4 +336,143 @@ fn scrolling_is_held_inside_the_document() {
     let mut list = doc.display_list.clone();
     assert_eq!(doc.scroll_to(&mut list, Point::new(0.0, 1.0e9)), Point::new(0.0, max.y));
     assert_eq!(doc.scroll_to(&mut list, Point::new(-5.0, -5.0)), Point::new(0.0, 0.0));
+}
+
+const DARK: ColorSchemeMode = ColorSchemeMode::AutoDark {
+    surface: [0x1b, 0x1f, 0x26], text: [0xe6, 0xed, 0xf3], accent: [0x58, 0xa6, 0xff],
+};
+
+fn themed(html: &str, color_scheme: ColorSchemeMode) -> StaticHtmlDocument {
+    let policy = StaticHtmlPolicy { color_scheme, ..StaticHtmlPolicy::strict() };
+    StaticHtmlDocument::render(html, "html{background:white;color:#1a1a1a}body{margin:0}", &inline_logo(),
+        &policy, Size::new(560.0, 360.0), &mut FixedTextMeasurer)
+}
+
+fn ink(doc: &StaticHtmlDocument, word: &str) -> Color {
+    let list = &doc.display_list;
+    list.items.iter().filter_map(|item| list.text_run_of(item)).find(|run| run.text.contains(word))
+        .unwrap_or_else(|| panic!("missing {word}")).color
+}
+
+#[test]
+fn dark_paper_preserves_brand_colours_nested_labels_and_inline_pixels() {
+    use crate::colors::luminance;
+    let html = r##"<body bgcolor="#ffffff"><table width="100%" bgcolor="#e7f3ff" style="border:1px solid #dadde1">
+        <tr><td style="padding:12px;color:#1c1e21"><img src="cid:logo@test"> Notification
+        <p style="color:#65676b">Details</p><a style="color:#1877f2" href="https://example.org">Preferences</a></td></tr>
+        <tr><td bgcolor="#1877f2"><a style="color:white" href="https://example.org"><b>View</b></a></td></tr>
+        </table></body>"##;
+    let original = themed(html, StaticHtmlPolicy::strict().color_scheme);
+    let dark = themed(html, DARK);
+    assert_eq!(original.display_list.background, Color::WHITE);
+    assert_eq!(ink(&original, "Notification"), Color::rgb(28, 30, 33));
+    assert_eq!(dark.display_list.background, Color::rgb(27, 31, 38));
+    let items = &dark.display_list.items;
+    let blue = Color::rgb(24, 119, 242);
+    let card = items.iter().find_map(|item| match item {
+        DisplayItem::FillRect { color, .. } if color.b.saturating_sub(color.r) > 10 && luminance(*color) < 0.06 => Some(*color),
+        _ => None,
+    }).expect("blue tint on dark card");
+    let contrast = |word| (luminance(ink(&dark, word)) + 0.05) / (luminance(card) + 0.05);
+    assert!(contrast("Notification") >= 7.0 && contrast("Details") >= 4.5);
+    assert!(contrast("Notification") > contrast("Details") && ink(&dark, "Notification") != Color::WHITE);
+    let link = ink(&dark, "Preferences");
+    assert!(link.b > link.g && link.g > link.r && contrast("Preferences") >= 4.5);
+    assert!(items.iter().any(|item| matches!(item, DisplayItem::FillRect { color, .. } if *color == blue)));
+    assert_eq!(ink(&dark, "View"), Color::WHITE);
+    assert!(items.iter().any(|item| matches!(item, DisplayItem::Border(b)
+        if b.colors.iter().all(|c| luminance(*c) > luminance(card) && luminance(*c) < 0.1))));
+    assert!(items.iter().any(|item| matches!(item, DisplayItem::DrawImage { image: ImageHandle(1), .. })));
+    assert_eq!(dark.prepared.doc().images()[0].rgba, original.prepared.doc().images()[0].rgba);
+    assert_eq!(dark.prepared.doc().images()[0].rgba[..], [200, 30, 40, 255].repeat(16));
+    assert_eq!(dark.repaint().background, dark.display_list.background);
+}
+
+#[test]
+fn author_dark_canvas_and_media_preference_take_priority() {
+    for html in [
+        "<body style='background:#121212;color:#eee'>Native</body>",
+        "<div><table style='background:#121212;color:#eee'><tr><td>Native</td></tr></table></div>",
+        "<style>@media (prefers-color-scheme: dark) {body{background:#121212;color:#eee}}</style>Native",
+    ] {
+        let doc = themed(html, DARK);
+        assert_eq!(doc.display_list.background, Color::rgb(18, 18, 18));
+        assert_eq!(ink(&doc, "Native"), Color::rgb(238, 238, 238));
+    }
+    let html = "<style>@media (prefers-color-scheme: dark){html{background:black;color:white}}</style>Default";
+    assert_eq!(ink(&themed(html, ColorSchemeMode::Original), "Default"), Color::rgb(26, 26, 26));
+    assert_eq!(ink(&themed(html, DARK), "Default"), Color::WHITE);
+    let navy = themed("<body style='background:#12182a;color:#a7c7ff'><div style='background:#fff;color:#123'>Badge</div></body>", DARK);
+    assert_eq!(navy.display_list.background, Color::rgb(18, 24, 42));
+    assert_eq!(ink(&navy, "Badge"), Color::rgb(17, 34, 51));
+}
+
+#[test]
+fn a_button_is_not_the_canvas_and_transparent_paper_has_contrast() {
+    let html = "<table><tr><td style='background:#1877f2;color:white'>Continue</td></tr></table>";
+    let policy = StaticHtmlPolicy { color_scheme: DARK, ..StaticHtmlPolicy::strict() };
+    let doc = StaticHtmlDocument::render(html, "", &InlineResources::new(), &policy, Size::new(300., 200.), &mut FixedTextMeasurer);
+    assert_eq!(doc.display_list.background, Color::rgb(27, 31, 38));
+    assert_eq!(ink(&doc, "Continue"), Color::WHITE);
+    let doc = themed("<div style='background:#f0f2f5'><span style='color:#999'>Muted</span>
+        <span style='color:#c00'>Error</span><span style='color:#080'>Success</span></div>", DARK);
+    let muted = ink(&doc, "Muted");
+    let panel = doc.tree.nodes.iter().map(|n| n.style.box_style.paint.background_color)
+        .find(|c| c.a == 255 && *c != doc.display_list.background).unwrap();
+    assert!((crate::colors::luminance(muted) + 0.05) / (crate::colors::luminance(panel) + 0.05) >= 4.5);
+    let (red, green) = (ink(&doc, "Error"), ink(&doc, "Success"));
+    assert!(red.r > red.g && green.g > green.r);
+}
+
+#[test]
+fn light_gradients_shadows_and_rules_do_not_leave_bright_strips() {
+    use crate::colors::luminance;
+    let doc = themed("<div style='color:#1b2635;background:linear-gradient(white,#f0f2f5);box-shadow:0 2px 6px #eee'>News</div>
+        <hr style='border:1px solid #ccc'><svg><path stroke='white'/></svg>", DARK);
+    let body = ink(&doc, "News");
+    assert!(body.r > 170 && body.b.abs_diff(body.r) < 48, "charcoal body turned into an accent: {body:?}");
+    let items = &doc.display_list.items;
+    assert!(items.iter().any(|item| matches!(item, DisplayItem::FillGradient(g)
+        if g.fill.stops.iter().all(|stop| luminance(stop.color) < 0.1))));
+    assert!(items.iter().any(|item| matches!(item, DisplayItem::BoxShadow(s) if luminance(s.color) < 0.1)));
+    assert!(items.iter().any(|item| matches!(item, DisplayItem::Border(b) if luminance(b.colors[0]) < 0.1)));
+    assert!(!doc.prepared.doc().to_html().contains("<svg"));
+}
+
+#[test]
+fn pending_document_reserves_space_without_drawing_a_surface() {
+    use makepad_widgets::makepad_draw::cx_draw::CxDraw;
+    use makepad_widgets::test_cx::{checkout_test_cx, on_test_cx};
+    use makepad_widgets::*;
+    on_test_cx(|| {
+        let mut cx = checkout_test_cx(|vm| {
+            makepad_widgets::script_mod(vm);
+            makepad_web_renderer::script_mod(vm);
+            crate::script_mod(vm);
+        });
+        let mut view = cx.with_vm(crate::StaticHtmlView::script_new_with_default);
+        let pass = DrawPass::new(&mut cx);
+        let size = dvec2(320., 120.);
+        pass.set_size(&mut cx, size);
+        let mut draws = DrawList2d::new(&mut cx);
+        for html in ["first", "replacement"] {
+            view.set_document(&mut cx, html, "", &InlineResources::new(), &StaticHtmlPolicy::strict());
+            {
+                let event = DrawEvent::default();
+                let mut draw = CxDraw::new(&mut cx, &event);
+                let mut cx2d = Cx2d::new(&mut draw);
+                cx2d.begin_pass(&pass, Some(1.));
+                draws.begin_always(&mut cx2d);
+                cx2d.begin_root_turtle(size, Layout::flow_down());
+                assert!(view.draw_walk(&mut cx2d, &mut Scope::empty(), Walk::fixed(320., 100.)).is_ok());
+                assert_eq!(cx2d.walk_turtle(Walk::fixed(1., 1.)).pos.y, 100.);
+                cx2d.end_pass_sized_turtle();
+                draws.end(&mut cx2d);
+                cx2d.end_pass(&pass);
+            }
+            assert!(view.document().is_none());
+            assert_eq!(view.area().draw_list_id(), Some(draws.id()), "the first frame needs a redraw target");
+            assert_eq!(cx.draw_lists[draws.id()].draw_items.len(), 0, "a pending surface emitted a draw");
+        }
+    });
 }

@@ -269,6 +269,14 @@ impl PagedDb {
     }
     pub fn uuid(&self) -> Uuid { self.uuid }
     pub fn cache_bytes(&self) -> usize { self.cache.bytes() }
+    /// On-disk span of uncheckpointed frames, excluding segment headers.
+    /// Unlike logical page counts this includes encrypted sector spacing.
+    pub fn wal_footprint(&self) -> u64 {
+        let c = self.coord.lock().unwrap();
+        c.published.wal_chain.iter().map(|seg| {
+            (seg.bytes() / BLOCK - 1) * seg.file.block_stride()
+        }).sum()
+    }
     /// In-memory only. Includes retired segments until their last reader drops.
     pub fn wal_pressure(&self) -> WalPressure {
         let c = self.coord.lock().unwrap();

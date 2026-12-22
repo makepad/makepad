@@ -514,14 +514,12 @@ fn execute<const CHECK_LIMIT: bool>(frame: &mut WasmFrame, stack: &mut FlatStack
                     }
                     Instr::I32Load(offset) => {
                         let slot = stack.words.last_mut().unwrap();
-                        let range = address(*slot, u64::from(offset), 4, mem0.len())?;
-                        *slot = u32::from_le_bytes(mem0[range].try_into().unwrap()) as u64;
+                        *slot = u32::from_le_bytes(load(mem0, *slot, u64::from(offset))?) as u64;
                     }
                     Instr::I32Store(offset) => {
                         let value = stack.pop_scalar() as u32;
                         let addr = stack.pop_scalar();
-                        let range = address(addr, u64::from(offset), 4, mem0.len())?;
-                        mem0[range].copy_from_slice(&value.to_le_bytes());
+                        save(mem0, addr, u64::from(offset), value.to_le_bytes())?;
                     }
                     Instr::I32Load8U(offset) => {
                         let top = stack.words.last_mut().unwrap();
@@ -571,8 +569,8 @@ fn execute<const CHECK_LIMIT: bool>(frame: &mut WasmFrame, stack: &mut FlatStack
                     Instr::SimdImm(op, imm) => {
                         match op.form {
                             SimdForm::Load => {
-                                let range = address(*stack.words.last().unwrap(), u64::from(imm), 16, mem0.len())?;
-                                stack.replace_address_with_vector(mem0[range].try_into().unwrap());
+                                let vector = load(mem0, *stack.words.last().unwrap(), u64::from(imm))?;
+                                stack.replace_address_with_vector(vector);
                             }
                             SimdForm::UnaryVector | SimdForm::BinaryVector => {
                                 let b = if matches!(op.form, SimdForm::BinaryVector) {
@@ -623,12 +621,33 @@ fn grow_result(old: Option<u64>, addr: ValType) -> u64 {
     old.unwrap_or(if addr == ValType::I64 { u64::MAX } else { u64::from(u32::MAX) })
 }
 
-#[inline]
+#[inline(always)]
+#[cfg_attr(relax, relax::no_panic, relax::no_alloc)]
+#[cfg_attr(relax, relax::ensures(Ok(r) => r.start <= r.end && r.end <= max && r.end - r.start == len))]
 pub(crate) fn address(base: u64, offset: u64, len: usize, max: usize) -> Result<std::ops::Range<usize>> {
-    let addr = base.checked_add(offset).and_then(|n| usize::try_from(n).ok()).ok_or(MemoryOutOfBounds)?;
-    region(addr, len, max, MemoryOutOfBounds)
+    match base.checked_add(offset) {
+        Some(addr) if addr <= max as u64 => region(addr as usize, len, max, MemoryOutOfBounds),
+        _ => Err(MemoryOutOfBounds.into()),
+    }
 }
 
+/// The `N` bytes at `base + offset`, or an out-of-bounds trap.
+/// Inlined with `address`, so the slice needs no second check.
+#[inline(always)]
+#[cfg_attr(relax, relax::no_panic, relax::no_alloc)]
+fn load<const N: usize>(bytes: &[u8], base: u64, offset: u64) -> Result<[u8; N]> {
+    let range = address(base, offset, N, bytes.len())?;
+    Ok(bytes[range].try_into().unwrap())
+}
+
+/// Write `value` at `base + offset`, all of it or an out-of-bounds trap.
+#[inline(always)]
+#[cfg_attr(relax, relax::no_panic, relax::no_alloc)]
+fn save<const N: usize>(bytes: &mut [u8], base: u64, offset: u64, value: [u8; N]) -> Result<()> {
+    let range = address(base, offset, N, bytes.len())?;
+    bytes[range].copy_from_slice(&value);
+    Ok(())
+}
 
 fn as_i32(v: Val) -> i32 { if let Val::I32(n) = v { n } else { unreachable!() } }
 

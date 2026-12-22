@@ -682,7 +682,7 @@ fn pixel_array(vm:&Vm,v:JsValue)->Option<(bool,usize)> {
 /// An `ImageData`'s internal slots, in the order its accessors name them.
 const IMAGE_SLOTS:[&str;5]=["data","width","height","colorSpace","pixelFormat"];
 fn image_attribute(cx:&mut JsContext,t:JsValue,slot:usize)->JsResult<JsValue> {
-    if image_class(&cx.vm,t).is_none() {return Err(cx.vm.type_error("Incompatible ImageData receiver"))}
+    if image_class(&cx.vm,t).is_none() {return Err(cx.vm.type_error("Illegal invocation"))}
     Ok(internal(&cx.vm,t,slot))
 }
 /// An `ImageData` argument's size, pixel array and colour space.

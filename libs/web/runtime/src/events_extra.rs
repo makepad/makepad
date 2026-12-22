@@ -88,7 +88,7 @@ pub(crate) fn init_subclass_fields(cx: &mut JsContext, obj: ObjId, class: &str, 
                 Ok(())
             });
         }
-        "MessageEvent" => &["data", "origin", "lastEventId", "source", "ports"],
+        "MessageEvent" => &["data", "lastEventId", "origin", "ports", "source"],
         "ProgressEvent" => {
             let lcr = member(cx, init, "lengthComputable")?;
             let lc = cx.vm.truthy(lcr);
@@ -143,10 +143,16 @@ pub(crate) fn init_subclass_fields(cx: &mut JsContext, obj: ObjId, class: &str, 
                 cx.vm.new_string(&s)
             }
             "data" if matches!(class, "MessageEvent" | "InputEvent") && raw.is_undefined() => JsValue::NULL,
-            "ports" if raw.is_undefined() => JsValue::from_obj(cx.vm.new_array(vec![])),
+            "ports" if raw.is_undefined() => crate::messaging_js::frozen_ports(cx.vm, &[]),
             "ports" => {
-                let Some(ports) = cx.iterable_to_list(raw)? else { return Err(cx.vm.type_error("ports must be a sequence")) };
-                JsValue::from_obj(cx.vm.new_array(ports))
+                cx.root(raw);
+                let ports = cx.iterable_to_list_checked(raw, |cx, port| {
+                    if crate::messaging_js::port_of(cx, port)?.is_none() {
+                        return Err(cx.vm.type_error("Expected a MessagePort"));
+                    }
+                    Ok(())
+                })?.ok_or_else(|| cx.vm.type_error("ports must be a sequence"))?;
+                crate::messaging_js::frozen_ports(cx.vm, &ports)
             }
             "reason" if class == "PromiseRejectionEvent" => raw,
             "formData" => with_host(cx, |vm, h| h.receiver_id(vm, raw, HostClass::FormData).map(|_| raw))?,
@@ -417,7 +423,7 @@ fn progress_field(cx: &mut JsContext, t: JsValue, idx: u8) -> JsResult<JsValue> 
     let (vm, h) = host_parts(cx)?;
     let id = h.receiver_id(vm, t, HostClass::Event)?;
     let Some((lc, loaded, total)) = h.live_events.get(&id).and_then(|e| e.progress) else {
-        return Err(vm.type_error("Incompatible ProgressEvent receiver"));
+        return Err(vm.type_error("Illegal invocation"));
     };
     Ok(match idx {
         0 => JsValue::from_bool(lc),
@@ -448,7 +454,8 @@ pub(crate) fn report_exception_at(cx: &mut JsContext, err: JsValue, filename: &s
 }
 
 /// `reportError(e)`: reports `e` as an uncaught exception at the place its stack names.
-fn report_error_call(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
+fn report_error_call(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
+    let window = crate::window_attributes::receiver(cx, t, true)?;
     crate::dom_bindings::require_args(cx, a, 1)?;
     let stack = if a[0].is_object() { crate::js_host::prop(cx, a[0], "stack")? } else { JsValue::UNDEFINED };
     // A value without a stack is placed where it is reported.
@@ -471,7 +478,7 @@ fn report_error_call(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<
         Some((file.to_string(), line, column))
     });
     let (file, line, column) = frame.unwrap_or_default();
-    report_exception_at(cx, a[0], &file, line, column)?;
+    report_exception_on(cx, Some(window), a[0], &file, line, column)?;
     Ok(JsValue::UNDEFINED)
 }
 

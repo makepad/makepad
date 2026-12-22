@@ -32,11 +32,14 @@ pub fn profile(root: &Path) -> paged::Result<Arc<paged::Profile>> {
 /// Cold open on the owning worker. Only absence can bootstrap a new store.
 pub fn database(profile: &Arc<paged::Profile>, origin: &[u8], name: &[u8]) -> paged::Result<paged::PagedDb> {
     let config = paged::Config::default();
-    match profile.open_db(origin, name, config, None) {
+    let db = match profile.open_db(origin, name, config, None) {
         Err(paged::StoreError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound =>
             profile.create(origin, name, config, |_| Ok(())),
         result => result,
-    }
+    }?;
+    // A read-only session may never reach a post-commit maintenance pass.
+    maintain(&db);
+    Ok(db)
 }
 
 #[derive(Clone, Debug)]
@@ -89,10 +92,10 @@ impl KvStore for MemoryKvStore {
     }
 }
 
-/// Checkpoint on the storage worker once replay would exceed a writer's
-/// normal page budget. Maintenance failures never undo a published commit.
+/// Charge the physical cost of replay, including encrypted sector spacing,
+/// against the writer's page budget. A failure never undoes a published commit.
 pub fn maintain(db: &paged::PagedDb) {
-    if db.wal_pressure().checkpoint_lag_bytes >= paged::Config::default().tx_dirty_budget as u64 {
+    if db.wal_footprint() >= paged::Config::default().tx_dirty_budget as u64 {
         if let Err(e) = db.try_checkpoint() { eprintln!("profile checkpoint deferred: {e}"); }
     }
 }

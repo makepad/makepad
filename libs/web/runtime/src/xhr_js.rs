@@ -548,6 +548,7 @@ fn send(cx: &mut JsContext, t: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
             referrer_policy: h.document_referrer_policy(doc),
             user_activated: false,
             embedder_policy: h.document_coep(doc),
+            ..Default::default()
         };
         let owner = FrameTask::of(h, h.frames.frame_of_doc(doc));
         let redirects = h.csp(doc).map(|csp| crate::csp::RedirectCheck::new(csp,

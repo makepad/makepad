@@ -67,7 +67,16 @@ impl WebHost {
         let changed = dark != self.dark_mode;
         self.dark_mode = dark;
         self.dirty.style |= changed;
+        self.publish_display();
         changed
+    }
+
+    /// Tells the session's fetch pool what the page shows now, which the client hints of its
+    /// requests repeat. A worker shows nothing: its loads report its page's display.
+    pub(crate) fn publish_display(&self) {
+        if self.config.worker_scope.is_none() {
+            self.worker.set_display(self.dpi, self.dark_mode, self.color_preference.user_dark);
+        }
     }
 
     /// The preference the document of `iframe`, or the page for `None`, was last styled with.

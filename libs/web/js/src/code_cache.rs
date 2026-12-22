@@ -416,31 +416,65 @@ fn code_epoch() -> u64 {
 }
 
 /// What makes an encoded script readable only by the code that wrote it: the
-/// format, the opcode table, the predefined atoms and the executable. Under
-/// Relax the executable does not name the code it runs, so files are also
-/// bound to the run and to its live patches.
+/// format, the opcode table, the predefined atoms and the executable, and the
+/// run's live patches. Under Relax the executable is the JIT host, so this
+/// crate's own sources name the code that runs.
 pub(crate) fn build_fingerprint() -> u64 {
     static FINGERPRINT: OnceLock<u64> = OnceLock::new();
-    let build = *FINGERPRINT.get_or_init(|| {
-        use std::fmt::Write;
-        let mut text = format!("{}|{}|{}|", wire::FORMAT_VERSION, env!("CARGO_PKG_VERSION"), std::mem::size_of::<crate::bytecode::FunctionBytecode>());
-        for op in crate::reg_bytecode::Opcode::all() {
-            let _ = write!(text, "{op:?}={:?};", op.shape());
-        }
-        for name in crate::atom::AtomTable::predefined_names() {
-            text.push_str(name);
-            text.push('\0');
-        }
-        let exe = std::env::current_exe().ok().and_then(|exe| Some((std::fs::metadata(&exe).ok()?, exe)));
-        if let Some((meta, exe)) = exe {
-            let modified = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
-            let _ = write!(text, "|{}|{}|{:?}", exe.display(), meta.len(), modified);
-        }
-        #[cfg(relax)]
-        let _ = write!(text, "|run {:?}", random_key());
-        sip13_128([0, 0], text.as_bytes()) as u64
-    });
+    let build = *FINGERPRINT.get_or_init(|| build_identity(wire::FORMAT_VERSION));
     build ^ code_epoch().wrapping_mul(0x9e37_79b9_7f4a_7c15)
+}
+
+/// `build_fingerprint` before live patches: the same in every run of one build.
+fn build_identity(format_version: u32) -> u64 {
+    use std::fmt::Write;
+    let mut text = format!("{format_version}|{}|{}|", env!("CARGO_PKG_VERSION"), std::mem::size_of::<crate::bytecode::FunctionBytecode>());
+    for op in crate::reg_bytecode::Opcode::all() {
+        let _ = write!(text, "{op:?}={:?};", op.shape());
+    }
+    for name in crate::atom::AtomTable::predefined_names() {
+        text.push_str(name);
+        text.push('\0');
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        file_stamp(&mut text, &exe, exe.display());
+    }
+    // Sources that cannot be listed leave nothing to tie files to but this run.
+    #[cfg(relax)]
+    if !source_stamp(&mut text, Path::new(env!("CARGO_MANIFEST_DIR"))) {
+        let _ = write!(text, "|run {:?}", random_key());
+    }
+    sip13_128([0, 0], text.as_bytes()) as u64
+}
+
+/// A file's name, length and modification time, or false.
+fn file_stamp(text: &mut String, path: &Path, name: impl std::fmt::Display) -> bool {
+    use std::fmt::Write;
+    let Ok(meta) = std::fs::metadata(path) else { return false };
+    let modified = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+    let _ = write!(text, "|{name}|{}|{:?}", meta.len(), modified);
+    true
+}
+
+/// Stamps every file under `crate_dir/src` and the manifest, in path order.
+/// An edit between runs changes the stamp; an unchanged tree keeps it.
+#[cfg(any(relax, test))]
+fn source_stamp(text: &mut String, crate_dir: &Path) -> bool {
+    let mut files = vec![crate_dir.join("Cargo.toml")];
+    let mut dirs = vec![crate_dir.join("src")];
+    while let Some(dir) = dirs.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else { return false };
+        for entry in entries {
+            let Ok(entry) = entry else { return false };
+            match entry.file_type() {
+                Ok(kind) if kind.is_dir() => dirs.push(entry.path()),
+                Ok(_) => files.push(entry.path()),
+                Err(_) => return false,
+            }
+        }
+    }
+    files.sort();
+    files.iter().all(|file| file_stamp(text, file, file.strip_prefix(crate_dir).unwrap_or(file).display()))
 }
 
 fn hash_key(bytes: [u8; 16]) -> [u64; 2] {

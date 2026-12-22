@@ -187,6 +187,7 @@ impl PageSession {
                 referrer_policy,
                 user_activated: false,
                 embedder_policy: self.host.document_coep(doc),
+                ..Default::default()
             };
             let held = rel.split_ascii_whitespace().any(|rel| matches!(rel, "icon" | "stylesheet"));
             // No request has id 0, so the answer is dropped on arrival.

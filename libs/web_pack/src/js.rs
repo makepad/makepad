@@ -264,8 +264,21 @@ globalThis.makepad_web_worker_url = URL.createObjectURL(new Blob([MAKEPAD_WEB_WO
 // before it starts; `opts.offlineResourcesOnly` (on unless false): nothing is
 // fetched, a resource left out fails at once; `opts.onPhase(name)`: startup steps
 // ("compiling", "starting", "resources"); `opts.onFirstFrame()`: the first frame
-// is up, so the page can fade its loader. The message bridge comes from a
-// blob: module, never the Function constructor, so the frame's CSP needs only
+// is up, so the page can fade its loader; `opts.safeAreaInsets` ({top, right,
+// bottom, left} in CSS px): the safe area its host measured, which an
+// opaque-origin frame cannot read (later changes: the returned app's
+// `set_external_safe_area_insets(insets)`); `opts.fold` ({posture_folded,
+// posture_api_available, viewport_segments} in CSS px): the fold its host measured,
+// in place of the frame's own (later changes: `set_external_fold(fold)`);
+// `opts.displayRotation` (degrees clockwise, a quarter turn at a time): the app's
+// picture turned on its canvas, for a host holding its display sideways, the canvas
+// keeping its size (later changes: `set_display_rotation(deg)`; a host's own point on
+// the canvas as the app's: `physical_to_logical_point(x, y)`);
+// `opts.onWebGpuFallback({reason, kept})`:
+// the browser rejected its WGSL, so the host starts it again (on a fresh canvas)
+// to draw with WebGL2 instead of the frame reloading. Resolves to the running app.
+// The message bridge comes from a blob: module, never the Function constructor,
+// so the frame's CSP needs only
 // `script-src blob: 'wasm-unsafe-eval'` and `worker-src blob:` (the audio worklet,
 // and a threaded app's workers). A threaded app (one shared memory) needs a host
 // that keeps its threads and a cross-origin isolated frame, which alone can share
@@ -298,6 +311,10 @@ export async function start_peer_app(wasmBytes, canvas, hostBridge, opts = {}) {
         offlineResourcesOnly: opts.offlineResourcesOnly !== false,
         onPhase: on_phase,
         onFirstFrame: opts.onFirstFrame,
+        safeAreaInsets: opts.safeAreaInsets || null,
+        fold: opts.fold || null,
+        displayRotation: opts.displayRotation || 0,
+        onWebGpuFallback: opts.onWebGpuFallback,
     });
 }
 "#;
@@ -689,6 +706,14 @@ mod tests {
         // A peer-shipped app's resources go in before init, and offline is its default.
         assert!(js.contains("ToWasmProvideDependency(") && js.contains("ToWasmPeerResourceMode("));
         assert!(js.contains("offlineResourcesOnly: opts.offlineResourcesOnly !== false"));
+        // The host's measure of the safe area, and its say on a WebGPU fallback, reach the app.
+        assert!(js.contains("safeAreaInsets: opts.safeAreaInsets || null") && js.contains("onWebGpuFallback: opts.onWebGpuFallback"));
+        assert!(js.contains("set_external_safe_area_insets(insets) {"));
+        // So does its measure of the fold: a posture the frame's browser cannot report, or a split.
+        assert!(js.contains("fold: opts.fold || null") && js.contains("set_external_fold(fold) {"));
+        // And how it turned the display: the app draws the picture turned on a canvas of the same size.
+        assert!(js.contains("displayRotation: opts.displayRotation || 0") && js.contains("set_display_rotation(deg) {"));
+        assert!(js.contains("physical_to_logical_point(x, y) {") && js.contains("function makepad_physical_to_logical_point("));
         // The network backend's request is refused, not dropped: the call is still there.
         assert!(js.contains("makepad_peer_no_network(entry.fetch_url"));
         // Its glue accesses only static exports a single-threaded module has.

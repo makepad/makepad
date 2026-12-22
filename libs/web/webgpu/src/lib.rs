@@ -416,7 +416,7 @@ impl WebGpuHostState {
 
     pub(crate) fn receiver_id(&self, vm: &mut Vm, value: JsValue, class: HostClass) -> JsResult<u64> {
         self.try_id(vm, value, class)
-            .ok_or_else(|| vm.type_error(&format!("Incompatible {} receiver", class.name())))
+            .ok_or_else(|| vm.type_error("Illegal invocation"))
     }
 
     pub(crate) fn host_class_of(&self, id: HostClassId) -> Option<HostClass> {

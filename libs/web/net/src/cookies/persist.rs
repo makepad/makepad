@@ -1,7 +1,7 @@
 //! Incremental cookie persistence. The host can coalesce in-memory revisions, but
 //! only a successful strict commit acknowledges them, including all removals.
 
-use super::{has_ctl, valid_pair, Cookie, CookieJar, CookieLimits, SameSite};
+use super::{has_ctl, valid_pair, Cookie, CookieJar, CookieLimits, SameSiteFlag};
 use crate::{url::canonical_domain, PublicSuffixList, Url};
 use makepad_civil_time::now_secs;
 use crate::storage::{self, paged::{self, Direction, Durability, PagedDb, StoreError}};
@@ -19,6 +19,10 @@ use std::sync::{Arc, LockResult, Mutex, MutexGuard, OnceLock};
 // {"version":1,"cookies":[{"name":"SOCS","value":"...","domain":"google.com",
 //   "host_only":false,"path":"/","expires":1812345678,"created_at":1796500000,
 //   "last_access":1796500000,"secure":true,"http_only":false,"same_site":"Lax"}]}
+//
+// A cookie without a valid `SameSite` attribute adds `"same_site_unspecified":true` to its
+// `"Lax"`: readers that know nothing of it keep the cookie as Lax, and a row without it is one
+// whose `SameSite` was explicit.
 
 // Keep writing v1 for ordinary jars. Old readers must reject a partitioned
 // jar instead of silently turning its cookies into unpartitioned cookies.
@@ -274,10 +278,17 @@ impl CookieJar {
         };
         let (expires, created_at) = (int("expires")?, int("created_at")?);
         let last_access = int("last_access").unwrap_or(created_at);
-        let same_site = match text("same_site")? {
-            "Strict" => SameSite::Strict,
-            "Lax" => SameSite::Lax,
-            "None" => SameSite::None,
+        let unspecified = match field(fields, "same_site_unspecified") {
+            None => false,
+            Some(Json::Bool(unspecified)) => *unspecified,
+            Some(_) => return None,
+        };
+        let same_site = match (text("same_site")?, unspecified) {
+            ("Lax", true) => SameSiteFlag::Unspecified,
+            (_, true) => return None,
+            ("Strict", _) => SameSiteFlag::Strict,
+            ("Lax", _) => SameSiteFlag::Lax,
+            ("None", _) => SameSiteFlag::None,
             _ => return None,
         };
         if !valid_pair(name, value, self.limits.max_cookie_bytes)
@@ -289,7 +300,7 @@ impl CookieJar {
                 && (domain.starts_with('[')
                     || domain.parse::<std::net::Ipv4Addr>().is_ok()
                     || self.suffixes.registrable(domain).is_none()))
-            || (same_site == SameSite::None && !secure)
+            || (same_site == SameSiteFlag::None && !secure)
         {
             return None;
         }
@@ -334,18 +345,22 @@ impl Cookie {
         );
         json_string(out, &self.path);
         let _ = write!(out,
-            ",\"expires\":{},\"created_at\":{},\"last_access\":{},\"secure\":{},\"http_only\":{},\"same_site\":\"{}\"}}",
+            ",\"expires\":{},\"created_at\":{},\"last_access\":{},\"secure\":{},\"http_only\":{},\"same_site\":\"{}\"",
             self.expires.unwrap_or(0),
             self.created_at,
             self.last_access,
             self.secure,
             self.http_only,
             match self.same_site {
-                SameSite::Strict => "Strict",
-                SameSite::Lax => "Lax",
-                SameSite::None => "None",
+                SameSiteFlag::Strict => "Strict",
+                SameSiteFlag::Lax | SameSiteFlag::Unspecified => "Lax",
+                SameSiteFlag::None => "None",
             }
         );
+        if self.same_site == SameSiteFlag::Unspecified {
+            out.push_str(",\"same_site_unspecified\":true");
+        }
+        out.push('}');
     }
 
     fn put(&self, tx: &mut paged::WriteTx<'_>) -> paged::Result<()> {
@@ -668,8 +683,38 @@ mod tests {
     }
 
     #[test]
+    fn unspecified_samesite_keeps_its_unsafe_window_across_a_reopen() -> paged::Result<()> {
+        use crate::cookies::SiteContext::{LaxNavigation, UnsafeNavigation};
+        let url = Url::parse("https://rp.test/callback").unwrap();
+        let fs = Arc::new(FaultInjectingFs::new());
+        let owner = Profile::open(fs.clone())?;
+        let (mut disk, mut jar) = CookieDisk::open(&owner, None, 1000)?;
+        assert!(jar.set_cookie_at(&url, "unset=1; Secure; Max-Age=3600", 1000));
+        assert!(jar.set_cookie_at(&url, "lax=1; Secure; SameSite=Lax; Max-Age=3600", 1000));
+        disk.apply(Batch::new(&jar, 0, 1000))?;
+        let mut restored = CookieDisk::open(&Profile::open(Arc::new(fs.power_cut()))?, None, 1001)?.1;
+        let send = |jar: &mut CookieJar, context, now| jar.select_mut(&url, &url.origin(), context, now, None);
+        assert_eq!(send(&mut restored, UnsafeNavigation, 1120), "unset=1", "created at 1000, not at the reopen");
+        assert_eq!(send(&mut restored, UnsafeNavigation, 1121), "");
+        assert_eq!(send(&mut restored, LaxNavigation, 1121), "unset=1; lax=1");
+        let json = restored.to_persistent_json(1001);
+        assert!(json.contains(r#""same_site":"Lax","same_site_unspecified":true"#), "{json}");
+        assert_eq!(CookieJar::from_persistent_json(&json, 1001).to_persistent_json(1001), json);
+        // A row from before the flag: its `Lax` stays explicit, and older readers ignore the flag.
+        let mut legacy = CookieJar::from_persistent_json(&json.replace(r#","same_site_unspecified":true"#, ""), 1001);
+        assert_eq!(send(&mut legacy, UnsafeNavigation, 1001), "");
+        for bad in [r#""same_site_unspecified":1"#, r#""same_site_unspecified":"yes""#] {
+            let bad = json.replace(r#""same_site_unspecified":true"#, bad);
+            assert_eq!(CookieJar::from_persistent_json(&bad, 1001).len(), 1, "{bad}");
+        }
+        let strict = json.replace(r#""same_site":"Lax","same_site_unspecified""#, r#""same_site":"Strict","same_site_unspecified""#);
+        assert_eq!(CookieJar::from_persistent_json(&strict, 1001).len(), 1);
+        Ok(())
+    }
+
+    #[test]
     fn cookie_barrier_cannot_acknowledge_unverified_storage() -> paged::Result<()> {
-        let fs = Arc::new(FaultInjectingFs::with_caps(FsCaps::makepad_store(), 111));
+        let fs = Arc::new(FaultInjectingFs::with_caps(FsCaps::windows(), 111));
         let owner = Profile::open(fs)?;
         let (mut disk, mut jar) = CookieDisk::open(&owner, None, 100)?;
         assert!(jar.set_cookie_at(&Url::parse("https://a.test/").unwrap(), "k=v; Max-Age=10", 100));

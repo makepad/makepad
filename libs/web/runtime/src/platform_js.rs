@@ -127,7 +127,7 @@ fn next_pair(cx: &mut JsContext, t: JsValue, iface: Option<HostClass>) -> JsResu
                 PairKind::Entries => JsValue::from_obj(vm.new_array(vec![key, value])),
             })
         }
-        _ => return Err(vm.type_error("Incompatible iterator receiver")),
+        _ => return Err(vm.type_error("Illegal invocation")),
     };
     if value.is_some() { h.host_iters.get_mut(&id).unwrap().index += 1; }
     let result = vm.new_object();
@@ -139,11 +139,15 @@ pub(crate) fn install(vm: &mut Vm, h: &mut WebHost) {
     if h.config.broadcast_hub.is_none() {
         h.config.broadcast_hub = Some(h.config.shared_sw_registry.shared.broadcasts());
     }
-    method(vm, vm.global, "structuredClone", 1, |cx, _, a| {
+    method(vm, vm.global, "structuredClone", 1, |cx, t, a| {
+        crate::window_attributes::receiver(cx, t, true)?;
         if a.is_empty() {
             return Err(cx.vm.type_error("Expected a value"));
         }
         let options = arg(a, 1);
+        if !options.is_nullish() && !options.is_object() {
+            return Err(cx.vm.type_error("Expected structured clone options"));
+        }
         let transfer = if options.is_nullish() { JsValue::UNDEFINED } else { prop(cx, options, "transfer")? };
         if transfer.is_undefined() { return structured_clone_value(cx, a[0]); }
         let (copy, ports) = crate::structured_wire::clone_with_ports(cx, a[0], transfer)?;
@@ -220,18 +224,20 @@ fn origin_host(h: &WebHost, doc: NodeId) -> String {
     match origin { makepad_web_net::Origin::Tuple { host, .. } => host, _ => String::new() }
 }
 
+pub(crate) fn secure_context(h: &WebHost) -> bool {
+    h.config.worker_scope.as_ref().map_or_else(
+        || is_potentially_trustworthy(&h.page.url) || h.page.is_file, |scope| scope.secure_context)
+}
+
 fn install_window_and_document(vm: &mut Vm, h: &mut WebHost) {
     let screen = interface(vm, "Screen");
     h.install_proto("Screen", screen);
     macro_rules! screen_attributes {
         ($($key:literal),*) => { $(accessor(vm, screen, $key, Some(|cx, t, _| {
             with_host(cx, |vm, h| {
-                let branded = t.as_obj().and_then(|o| vm.object_proto(o)).is_some_and(|p| h.is_proto_any_realm("Screen", p));
-                if branded { Ok(()) } else { Err(vm.type_error("Illegal invocation")) }
+                h.receiver_id(vm, t, HostClass::Screen)
             })?;
             match $key {
-                "availLeft" => Ok(JsValue::number(0.)),
-                "availTop" => Ok(JsValue::number(25.)),
                 "colorDepth" | "pixelDepth" => Ok(JsValue::number(24.)),
                 "isExtended" => Ok(JsValue::FALSE),
                 key => metric(cx, key),
@@ -240,6 +246,7 @@ fn install_window_and_document(vm: &mut Vm, h: &mut WebHost) {
     }
     screen_attributes!("width", "height", "availWidth", "availHeight", "availLeft", "availTop", "colorDepth", "pixelDepth", "isExtended");
     let orientation = interface(vm, "ScreenOrientation");
+    h.install_proto("ScreenOrientation", orientation);
     vm.set_object_proto(orientation, Some(h.bootstrap_root_proto("EventTarget")));
     let ctor = own(vm, orientation, "constructor").as_obj().unwrap();
     let base = own(vm, h.bootstrap_root_proto("EventTarget"), "constructor").as_obj();
@@ -255,13 +262,13 @@ fn install_window_and_document(vm: &mut Vm, h: &mut WebHost) {
     });
     let id = h.fresh_id();
     h.host_event_targets.insert(id, Vec::new());
-    h.screen_orientation = h.alloc_with_proto(vm, HostClass::EventTargetObj, orientation, id, vec![]).as_obj();
-    accessor(vm, screen, "orientation", Some(|cx, _, _| with_host(cx, |vm, h| {
-        let own = crate::frame_proxy::current_frame_realm(vm, h).and_then(|r| r.screen_orientation);
-        Ok(JsValue::from_obj(own.or(h.screen_orientation).unwrap()))
+    let orientation = h.alloc_with_proto(vm, HostClass::EventTargetObj, orientation, id, vec![]);
+    accessor(vm, screen, "orientation", Some(|cx, t, _| with_host(cx, |vm, h| {
+        h.receiver_id(vm, t, HostClass::Screen)?;
+        Ok(crate::js_host::internal(vm, t, 0))
     })), None);
-    let screen = vm.alloc_ordinary(Some(screen));
-    field(vm, vm.global, "screen", JsValue::from_obj(screen));
+    let screen = h.alloc_with_proto(vm, HostClass::Screen, screen, 0, vec![orientation]);
+    field(vm, vm.global, "screen", screen);
 
     let external = crate::messaging_js::define_interface(vm, h, "External", "", crate::messaging_js::illegal);
     for name in ["AddSearchProvider", "IsSearchProviderInstalled"] {
@@ -299,8 +306,7 @@ fn install_window_and_document(vm: &mut Vm, h: &mut WebHost) {
     method(vm, win, "focus", 0, window_focus);
     let origin = h.page.origin.to_string();
     strings(vm, global, &[("origin", origin.as_str())]);
-    let secure = is_potentially_trustworthy(&h.page.url) || h.page.is_file;
-    field(vm, global, "isSecureContext", JsValue::from_bool(secure));
+    field(vm, global, "isSecureContext", JsValue::from_bool(secure_context(h)));
     field(vm, global, "crossOriginIsolated", JsValue::from_bool(h.page.cross_origin_isolated()));
 
     let doc = h.bootstrap_root_proto("Document");
@@ -308,7 +314,8 @@ fn install_window_and_document(vm: &mut Vm, h: &mut WebHost) {
         let doc = h.document_receiver(vm, t)?;
         Ok(vm.new_string(if h.is_hidden(doc) { "hidden" } else { "visible" }))
     })), None);
-    accessor(vm, doc, "compatMode", Some(|cx, t, _| with_dom_node(cx, t, |vm, h, doc| {
+    accessor(vm, doc, "compatMode", Some(|cx, t, _| with_host(cx, |vm, h| {
+        let doc = h.document_receiver(vm, t)?;
         let quirks = h.page.dom.quirks_mode(doc) == makepad_web_dom::QuirksMode::Quirks;
         Ok(vm.new_string(if quirks { "BackCompat" } else { "CSS1Compat" }))
     })), None);
@@ -316,7 +323,13 @@ fn install_window_and_document(vm: &mut Vm, h: &mut WebHost) {
         let doc = h.document_receiver(vm, t)?;
         Ok(JsValue::from_bool(h.is_hidden(doc)))
     })), None);
-    method(vm, doc, "hasFocus", 0, |_, _, _| Ok(JsValue::TRUE));
+    method(vm, doc, "hasFocus", 0, |cx, t, _| with_host(cx, |vm, h| {
+        let doc = h.document_receiver(vm, t)?;
+        if !h.is_active_doc(doc) || h.is_hidden(doc) { return Ok(JsValue::FALSE); }
+        let focused = doc == h.page.doc || h.input.key_doc == Some(doc) || h.focus_in_document(doc).is_some()
+            || h.input.focus.is_some_and(|n| h.frames.frame_of_doc(doc) == Some(n));
+        Ok(JsValue::from_bool(focused))
+    }));
     accessor(vm, doc, "referrer", Some(|cx, t, _| with_host(cx, |vm, h| {
         let doc = h.document_receiver(vm, t)?;
         let value = if doc == h.page.doc { h.page.referrer.as_deref() } else {
@@ -438,46 +451,53 @@ fn window_name_frame(vm: &mut Vm, h: &WebHost, t: JsValue) -> JsResult<Option<No
 
 /// `window.postMessage(message, targetOrigin, transfer)`.
 pub(crate) fn post_message(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
+    let (vm, h) = host_parts(cx)?;
+    let external_parent = h.frames.remote_parent.is_some() && t.as_obj() == h.frames.remote_parent;
+    let target_ctx = if t.is_nullish() {
+        crate::frame_proxy::current_frame_realm(vm, h).map(|r| r.iframe)
+    } else if external_parent {
+        None
+    } else {
+        crate::frame_proxy::resolve_window_ctx(vm, h, t).ok_or_else(|| vm.type_error("Illegal invocation"))?
+    };
     if a.is_empty() { return Err(cx.vm.type_error("postMessage requires at least 1 argument")); }
     let msg = a[0];
     let second = arg(a, 1);
-    let (target_origin, transfer) = if second.is_object() {
+    let (target_origin, transfer) = if a.len() < 3 && second.is_object() {
+        // The inherited StructuredSerializeOptions dictionary is converted first.
+        let tr = prop(cx, second, "transfer")?;
+        let transfer = crate::messaging_js::transfer_sequence(cx, tr)?;
         let o = prop(cx, second, "targetOrigin")?;
         let origin = if o.is_undefined() { "/".to_owned() } else { cx.to_string(o)?.to_string() };
-        let tr = prop(cx, second, "transfer")?;
-        (origin, tr)
-    } else if a.len() >= 2 && !second.is_undefined() {
-        (cx.to_string(second)?.to_string(), arg(a, 2))
+        (origin, transfer)
+    } else if a.len() < 3 && second.is_nullish() {
+        ("/".to_owned(), Vec::new())
     } else {
-        ("/".to_owned(), arg(a, 2))
+        (cx.to_string(second)?.to_string(), crate::messaging_js::transfer_sequence(cx, arg(a, 2))?)
     };
-    if transfer.is_null() { return Err(cx.vm.type_error("The transfer list must be a sequence")); }
-    // Serialize in the sender's realm to a realm-independent `WirePayload` so the
-    // receiver's `MessageEvent.data` is materialized purely from the receiver's intrinsics.
-    let payload = crate::structured_wire::serialize_with_transfer(cx, msg, transfer, None)?;
+    // HTML post message steps parse targetOrigin before serializing or detaching anything.
+    let parsed = match target_origin.as_str() {
+        "/" | "*" => None,
+        _ => match Url::parse(&target_origin) {
+            Ok(url) => Some(url.origin()),
+            Err(_) => return with_host(cx, |vm, h| Err(h.dom_exception(vm, "SyntaxError", "Invalid targetOrigin"))),
+        }
+    };
+    let payload = crate::structured_wire::serialize_transfers(cx, msg, &transfer, None)?;
     let (vm, h) = host_parts(cx)?;
     let source_ctx = crate::frame_proxy::caller_context(vm, h);
-    let external_parent = h.frames.remote_parent.is_some() && t.as_obj() == h.frames.remote_parent;
-    let target_frame = crate::frame_proxy::resolve_window_ctx(vm, h, t).flatten();
-    let remote_child = target_frame.and_then(|id| h.frames.by_iframe.get(&id)?.remote?.1);
+    let remote_child = target_ctx.and_then(|id| h.frames.by_iframe.get(&id)?.remote?.1);
     if external_parent || remote_child.is_some() {
         let doc = crate::frame_proxy::context_doc(h, source_ctx).unwrap_or(h.page.doc);
         if !h.document_origin(doc).same_origin(&h.page.origin) { return Ok(JsValue::UNDEFINED); }
-        let origin = if target_origin == "/" {
-            h.document_origin(doc).to_string()
-        } else if target_origin == "*" { target_origin } else {
-            Url::parse(&target_origin).map_err(|_| h.dom_exception(vm, "SyntaxError", "Invalid targetOrigin"))?.origin().to_string()
+        let origin = match parsed {
+            Some(origin) => origin.to_string(),
+            None if target_origin == "/" => h.document_origin(doc).to_string(),
+            None => target_origin,
         };
         h.frames.outbound.push(crate::site_wire::FrameMessage { child: remote_child, target_origin: origin, payload });
         return Ok(JsValue::UNDEFINED);
     }
-    let target_ctx = if t.is_nullish() {
-        crate::frame_proxy::current_frame_realm(vm, h).map(|r| r.iframe)
-    } else if let Some(ctx) = crate::frame_proxy::resolve_window_ctx(vm, h, t) {
-        ctx
-    } else {
-        return Err(vm.type_error("Illegal invocation"));
-    };
     let Some(target_doc) = crate::frame_proxy::context_doc(h, target_ctx) else {
         return Ok(JsValue::UNDEFINED);
     };
@@ -485,14 +505,10 @@ pub(crate) fn post_message(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsR
     // Origins compare as origins: two opaque (sandboxed) documents never match as "null".
     let target_o = h.document_origin(target_doc);
     let source_o = h.document_origin(source_doc);
-    let allowed = if target_origin == "*" {
-        true
-    } else if target_origin == "/" {
-        target_doc == source_doc || target_o.same_origin(&source_o)
-    } else if let Ok(parsed) = Url::parse(&target_origin) {
-        parsed.origin().same_origin(&target_o)
-    } else {
-        return Err(h.dom_exception(vm, "SyntaxError", "Invalid targetOrigin"));
+    let allowed = match parsed {
+        Some(origin) => origin.same_origin(&target_o),
+        None if target_origin == "/" => target_doc == source_doc || target_o.same_origin(&source_o),
+        None => true,
     };
     if !allowed { return Ok(JsValue::UNDEFINED); }
     let target = crate::frames::FrameTask::of(h, target_ctx);
@@ -500,14 +516,24 @@ pub(crate) fn post_message(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsR
     Ok(JsValue::UNDEFINED)
 }
 
+/// The top-level window on a desktop Mac screen (CSSOM View `Window` and `Screen` geometry): the
+/// browser's toolbar above the viewport, the window at `WINDOW_LEFT` just under the menu bar, and a
+/// dock below. The screen is at least 1440×900 and grows with the window, whose outer box always
+/// lies within the screen's available area.
 pub(crate) fn metric(cx: &mut JsContext, key: &str) -> JsResult<JsValue> {
+    const TOOLBAR: f64 = 88.;
+    const MENU_BAR: f64 = 25.;
+    const DOCK: f64 = 70.;
+    const WINDOW_LEFT: f64 = 24.;
     let (_, h) = host_parts(cx)?;
-    let (vw, vh) = (f64::from(h.viewport.width), f64::from(h.viewport.height));
-    let (width, height) = (vw.max(1440.), vh.max(900.));
+    let (outer_width, outer_height) = (f64::from(h.viewport.width), f64::from(h.viewport.height) + TOOLBAR);
+    let width = (WINDOW_LEFT + outer_width).max(1440.);
+    let height = (MENU_BAR + outer_height + DOCK).max(900.);
     let scroll = h.paint_tree.viewport_scroll;
     Ok(JsValue::number(match key {
-        "width" | "availWidth" => width, "height" => height, "availHeight" => (height - 95.).max(vh),
-        "outerWidth" => vw, "outerHeight" => vh + 88., "screenX" | "screenLeft" => 24., "screenY" | "screenTop" => 25., "pageXOffset" => f64::from(scroll.x), _ => f64::from(scroll.y),
+        "width" | "availWidth" => width, "height" => height, "availLeft" => 0., "availTop" => MENU_BAR,
+        "availHeight" => height - MENU_BAR - DOCK, "outerWidth" => outer_width, "outerHeight" => outer_height,
+        "screenX" | "screenLeft" => WINDOW_LEFT, "screenY" | "screenTop" => MENU_BAR, "pageXOffset" => f64::from(scroll.x), _ => f64::from(scroll.y),
     }))
 }
 
@@ -761,6 +787,8 @@ impl Serializer {
                     r.boolean_proto
                 } else if v.as_number().is_some() {
                     r.number_proto
+                } else if v.is_bigint() {
+                    r.bigint_proto
                 } else if v.as_str_id().is_some() {
                     r.string_proto
                 } else {

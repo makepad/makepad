@@ -9,7 +9,7 @@ pub use makepad_widgets;
 use makepad_ai_services::port::AiServicePort;
 use makepad_web_runtime::RuntimeEvent;
 use makepad_print_ui::PrintSheetWidgetRefExt;
-use makepad_widgets::makepad_platform::thread::ThreadOptions;
+use makepad_widgets::makepad_platform::thread::{Class, TaskHandle, ThreadOptions};
 use makepad_widgets::event::DigitId;
 use makepad_widgets::*;
 
@@ -101,38 +101,6 @@ script_mod! {
                         // this automatically and hides it in fullscreen / WM / Win / Linux).
                         caption_window_gap := View{width: 78 height: 1}
                         tab_strip := TabStrip{width: Fill height: Fill}
-                    }
-                    windows_buttons +: {
-                        min +: {
-                            height: 42
-                            draw_bg +: {
-                                color: mod.browser_theme.tab_text
-                                color_hover: mod.browser_theme.tab_text
-                                color_down: mod.browser_theme.tab_text
-                                bg_color_hover: mod.browser_theme.btn_hover
-                                bg_color_down: mod.browser_theme.btn_down
-                            }
-                        }
-                        max +: {
-                            height: 42
-                            draw_bg +: {
-                                color: mod.browser_theme.tab_text
-                                color_hover: mod.browser_theme.tab_text
-                                color_down: mod.browser_theme.tab_text
-                                bg_color_hover: mod.browser_theme.btn_hover
-                                bg_color_down: mod.browser_theme.btn_down
-                            }
-                        }
-                        close +: {
-                            height: 42
-                            draw_bg +: {
-                                color: mod.browser_theme.tab_text
-                                color_hover: #xffffffff
-                                color_down: #xffffffff
-                                bg_color_hover: #xE81123ff
-                                bg_color_down: #xF1707Aff
-                            }
-                        }
                     }
                 }
                 body +: {
@@ -324,6 +292,8 @@ pub struct App {
     #[rust]
     profile: std::sync::Arc<persist::ProfileWriter>,
     #[rust]
+    opening: Option<TaskHandle<OpenedProfile>>,
+    #[rust]
     bookmarks: bookmarks::Bookmarks,
     #[rust]
     history: history_store::HistoryStore,
@@ -338,6 +308,25 @@ pub struct App {
     print_status: &'static str,
     #[rust]
     print_status_timer: Timer,
+}
+
+struct OpenedProfile {
+    writer: Arc<persist::ProfileWriter>,
+    bookmarks: bookmarks::Bookmarks,
+    history: history_store::HistoryStore,
+    downloads: downloads::DownloadManager,
+    native: Option<native_backend::NativeProfile>,
+}
+
+impl OpenedProfile {
+    fn open(mode: EngineMode, writer: persist::ProfileWriter) -> Self {
+        let writer = Arc::new(writer);
+        let bookmarks = bookmarks::Bookmarks::load(writer.file("bookmarks.json"));
+        let history = history_store::HistoryStore::load(writer.file("history.json"));
+        let downloads = downloads::DownloadManager::profile(writer.dir());
+        let native = (mode == EngineMode::Native).then(|| native_backend::NativeProfile::open(writer.clone()));
+        Self { writer, bookmarks, history, downloads, native }
+    }
 }
 
 /// A finished export on its way from its worker to the downloads: name, page address, PDF.
@@ -357,6 +346,62 @@ impl Default for PrintQueue {
 }
 
 impl App {
+    fn open_profile(&mut self, cx: &mut Cx, mode: EngineMode, dir: Option<std::path::PathBuf>) {
+        if let Some(dir) = dir {
+            let spawner = cx.thread_spawner();
+            match cx.task_pool().submit(Class::Visible, move || {
+                OpenedProfile::open(mode, persist::ProfileWriter::start(&spawner, Some(dir)))
+            }) {
+                Ok(task) => {
+                    self.opening = Some(task);
+                    self.with_webview(cx, |_, wv| wv.opening = Some(mode));
+                    return;
+                }
+                Err(e) => log!("browser: profile worker unavailable, using memory only: {e}"),
+            }
+        }
+        self.attach_profile(cx, OpenedProfile::open(mode, Default::default()));
+    }
+
+    fn attach_profile(&mut self, cx: &mut Cx, mut opened: OpenedProfile) {
+        self.profile = opened.writer;
+        // The temporary list contains exactly the URLs toggled an odd number of times.
+        for mark in self.bookmarks.list().iter().rev() {
+            opened.bookmarks.toggle(&mark.url, &mark.title);
+        }
+        self.bookmarks = opened.bookmarks;
+        self.history = opened.history;
+        self.downloads = opened.downloads;
+        if !persist::incognito() { self.downloads.attach(cx); }
+        self.sync_download_bar(cx);
+        let downloads = self.downloads.sink();
+        self.with_webview(cx, |cx, wv| {
+            for page in [history_store::HISTORY, history_store::DOWNLOADS] {
+                if !wv.tabs.tabs.iter().any(|tab| tab.profile_address == Some(page)) { continue; }
+                let p = palette();
+                let data = if page == history_store::HISTORY {
+                    self.history.page_url(&p.darker_background, &p.foreground)
+                } else {
+                    self.downloads.page_url(&p.darker_background, &p.foreground)
+                };
+                wv.remember_profile_page(&data, page);
+                for tab in &mut wv.tabs.tabs {
+                    if tab.profile_address == Some(page) {
+                        tab.initial_url.clone_from(&data);
+                        tab.url.clone_from(&data);
+                    }
+                }
+            }
+            wv.attach_profile(cx, opened.native, downloads);
+        });
+        self.sync_settings(cx);
+        if self.shown_tab.is_some() {
+            self.refresh_chrome(cx);
+            self.sync_active_bookmarks(cx, &self.shown_url);
+        }
+        log!("browser: profile ready at {} ms after main", uptime_ms());
+    }
+
     fn with_webview<R>(&self, cx: &mut Cx, f: impl FnOnce(&mut Cx, &mut WebView) -> R) -> Option<R> {
         let webview = self.ui.widget(cx, ids!(webview));
         let mut inner = webview.borrow_mut::<WebView>()?;
@@ -663,7 +708,7 @@ impl App {
         self.refresh_ai_context(&info);
     }
 
-    fn sync_active_bookmarks(&mut self, cx: &mut Cx, url: &str) {
+    fn sync_active_bookmarks(&self, cx: &mut Cx, url: &str) {
         self.sync_bookmarks(cx, url);
         if self.private_active || history_store::private_url(url) {
             self.ui.widget(cx, ids!(star_btn)).set_visible(cx, false);
@@ -720,24 +765,9 @@ impl MatchEvent for App {
         if !makepad_wm_api::warm_start() {
             self.open_ai_port(cx);
         }
-        self.profile = std::sync::Arc::new(persist::ProfileWriter::start(cx, native_backend::default_profile_dir()));
-        self.bookmarks = bookmarks::Bookmarks::load(self.profile.file("bookmarks.json"));
-        self.history = history_store::HistoryStore::load(self.profile.file("history.json"));
-        self.downloads = downloads::DownloadManager::profile(cx, self.profile.dir());
-        self.sync_download_bar(cx);
-        log!("browser: window up at {} ms after main", uptime_ms());
         let mode = launch::engine_mode();
-        let downloads = self.downloads.sink();
-        let profile = self.profile.clone();
-        self.with_webview(cx, |cx, wv| {
-            wv.set_engine_mode(cx, mode, &profile);
-            if let Some(native) = &mut wv.native { native.download_sink = downloads; }
-            // Only layout knows the page area after the window chrome and splitters.
-            if cx.gpu_backend() != makepad_platform::GpuBackend::Headless {
-                if let Some(native) = &mut wv.native { native.wait_for_first_viewport(); }
-            }
-        });
-        self.sync_settings(cx);
+        self.open_profile(cx, mode, native_backend::default_profile_dir());
+        log!("browser: window up at {} ms after main", uptime_ms());
         let urls = launch::initial_urls();
         if urls.is_empty() {
             // Never boot empty: the first tab opens the native engine's start
@@ -1037,6 +1067,7 @@ impl AppMain for App {
         }
         // App exit: pages, captures, peer connections and workers end before the window goes.
         if let Event::Shutdown = event {
+            if let Some(task) = self.opening.take() { task.cancel(); }
             self.downloads.shutdown();
             self.with_webview(cx, |cx, wv| wv.shutdown_all(cx));
             self.profile.finish();
@@ -1087,6 +1118,13 @@ impl AppMain for App {
             self.set_print_status(cx, "", None);
         }
         if matches!(event, Event::Signal) {
+            if let Some(result) = self.opening.as_mut().and_then(TaskHandle::try_take) {
+                self.opening = None;
+                self.attach_profile(cx, result.unwrap_or_else(|e| {
+                    log!("browser: profile open failed, using memory only: {e}");
+                    OpenedProfile::open(launch::engine_mode(), Default::default())
+                }));
+            }
             self.finish_prints(cx);
             if self.downloads.drain() {
                 self.sync_download_bar(cx);
@@ -1223,5 +1261,34 @@ mod print_sheet_tests {
         app.open_print_sheet(&mut cx, page);
         assert!(sheet.is_open());
         assert_eq!(sheet.borrow().unwrap().title(), Some("Report"));
+    }
+}
+
+#[cfg(test)]
+mod caption_tests {
+    use super::*;
+    use makepad_widgets::desktop_style::{install, DesktopStyle, StyleSheet};
+
+    /// The window buttons in the tab strip are the system sheet's: Browser's
+    /// taller bar neither stretches nor recolours them.
+    #[test]
+    fn the_system_sheet_owns_the_window_buttons() {
+        for (style, dark, size, close_gap, title_bar) in [
+            (DesktopStyle::Windows2000, false, dvec2(16.0, 14.0), 2.0, Some([0x0a246aff, 0x808080ff])),
+            (DesktopStyle::Windows, false, dvec2(46.0, 32.0), 0.0, None),
+            (DesktopStyle::Windows, true, dvec2(46.0, 32.0), 0.0, None),
+        ] {
+            let mut cx = Cx::new(Box::new(|_, _| {}));
+            cx.init_cx_os();
+            cx.with_vm(|vm| install(vm, StyleSheet::load(style.sheet(dark))));
+            let app = cx.with_vm(|vm| App::from_script_mod(vm, <App as AppMain>::script_mod));
+            let mut walk = |name| app.ui.widget(&cx, &[id!(main_window), id!(caption_bar), id!(windows_buttons), name]).walk(&mut cx);
+            for name in [id!(min), id!(max), id!(close)] {
+                let walk = walk(name);
+                assert_eq!((walk.width, walk.height), (Size::Fixed(size.x), Size::Fixed(size.y)), "{style:?} {name}");
+                assert_eq!(walk.margin.left, if name == id!(close) { close_gap } else { 0.0 }, "{style:?} {name}");
+            }
+            assert_eq!(PALETTE.with(|p| p.borrow().as_ref().unwrap().title_bar), title_bar, "{style:?}");
+        }
     }
 }

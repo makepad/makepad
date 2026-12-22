@@ -242,7 +242,7 @@ fn w5_native_to_string_and_error_stack() {
         ("var hits = 0; var f = Math.max; Object.defineProperty(f, 'name', { get() { hits++; return 'other' }, configurable: true }); [f.toString(), hits].join('|')", "function max() { [native code] }|0"),
         ("var b = Math.max.bind(null); Object.defineProperty(b, 'name', { get() { throw 1 } }); b.toString()", "function () { [native code] }"),
         ("var s = Object.getOwnPropertyDescriptor(Error.prototype, 'stack').set; var e = new Error('m'); [null, undefined, 4, 'x'].map(v => { s.call(e, v); return Object.hasOwn(e, 'stack') && e.stack === v }).join() + '|' + (() => { try { s.call(1, 2) } catch (x) { return x.name } })()", "true,true,true,true|TypeError"),
-        ("Error.captureStackTrace.length + ',' + Error.stackTraceLimit", "2,16"),
+        ("Error.captureStackTrace.length + ',' + Error.stackTraceLimit", "2,10"),
         ("function inner(o) { Error.captureStackTrace(o, middle); return o } function middle(o) { return inner(o) } function outer() { return middle({}) } var s = outer().stack; [s.includes('at outer '), s.includes('middle'), s.includes('inner')].join()", "true,false,false"),
         ("var o = {}; Error.captureStackTrace(o, function never() {}); o.stack", "Error\n"),
         ("function deep(n) { return n ? deep(n - 1) : new Error('d').stack.split('at deep ').length - 1 } var r = []; for (var n of [2, 0, -1, NaN, 'x', Infinity]) { Error.stackTraceLimit = n; r.push(deep(20)) } delete Error.stackTraceLimit; r.push(deep(3)); r.join()", "2,0,0,0,0,21,0"),

@@ -18,7 +18,11 @@ const PAGE_RECORD: u64 = 8 + BLOCK;
 const DIGEST: u64 = 32;
 
 fn fresh() -> Result<(Arc<FaultInjectingFs>, PagedDb)> {
-    let fs = Arc::new(FaultInjectingFs::new());
+    fresh_with(FsCaps::default())
+}
+
+fn fresh_with(caps: FsCaps) -> Result<(Arc<FaultInjectingFs>, PagedDb)> {
+    let fs = Arc::new(FaultInjectingFs::with_caps(caps, 1));
     let profile = Profile::open(fs.clone())?;
     let db = profile.create(ORIGIN, NAME, Config::default(), |_| Ok(()))?;
     Ok((fs, db))
@@ -38,7 +42,15 @@ fn advance(db: &PagedDb, durability: Durability) -> Result<()> {
 
 #[test]
 fn acknowledged_revocation_survives_crashes_and_later_relaxed_writes() -> Result<()> {
-    let (fs, db) = fresh()?;
+    // The MakepadOS store commits every name change before it returns.
+    for caps in [FsCaps::default(), FsCaps::makepad_store()] {
+        revocation_survives_crashes(caps)?;
+    }
+    Ok(())
+}
+
+fn revocation_survives_crashes(caps: FsCaps) -> Result<()> {
+    let (fs, db) = fresh_with(caps)?;
     let mut tx = db.write()?;
     tx.put(b"session", b"active")?;
     tx.put(b"permission", b"granted")?;
@@ -83,19 +95,17 @@ fn acknowledged_revocation_survives_crashes_and_later_relaxed_writes() -> Result
 
 #[test]
 fn revocation_requires_verified_directory_ordering() -> Result<()> {
-    for caps in [FsCaps::windows(), FsCaps::makepad_store()] {
-        let fs = Arc::new(FaultInjectingFs::with_caps(caps, 111));
-        let db = Profile::open(fs.clone())?.create(ORIGIN, NAME, Config::default(),
-            |tx| tx.put(b"session", b"active"))?;
-        let mut tx = db.write()?;
-        assert!(tx.delete(b"session")?);
-        fs.clear_events();
-        assert!(matches!(tx.commit_with(Durability::Strict), Err(StoreError::StrictUnavailable)));
-        assert!(fs.events().is_empty());
-        assert_eq!(db.snapshot()?.get(b"session")?, Some(b"active".to_vec()));
-        advance(&db, Durability::Relaxed)?;
-        assert_eq!(db.frontiers()?.published_tx_id, 2);
-    }
+    let fs = Arc::new(FaultInjectingFs::with_caps(FsCaps::windows(), 111));
+    let db = Profile::open(fs.clone())?.create(ORIGIN, NAME, Config::default(),
+        |tx| tx.put(b"session", b"active"))?;
+    let mut tx = db.write()?;
+    assert!(tx.delete(b"session")?);
+    fs.clear_events();
+    assert!(matches!(tx.commit_with(Durability::Strict), Err(StoreError::StrictUnavailable)));
+    assert!(fs.events().is_empty());
+    assert_eq!(db.snapshot()?.get(b"session")?, Some(b"active".to_vec()));
+    advance(&db, Durability::Relaxed)?;
+    assert_eq!(db.frontiers()?.published_tx_id, 2);
     Ok(())
 }
 

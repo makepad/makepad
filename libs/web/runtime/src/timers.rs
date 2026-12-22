@@ -29,7 +29,9 @@ impl PageClock {
     pub fn new(deterministic: bool) -> Self {
         Self {
             start: Instant::now(),
-            epoch_ms: Rc::new(Cell::new(if deterministic { 0. } else {
+            // Freeze wall time at 2024-01-01 UTC. The document clock still starts at
+            // zero, which Navigation Timing reserves for an unavailable milestone.
+            epoch_ms: Rc::new(Cell::new(if deterministic { 1_704_067_200_000.0 } else {
                 SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64() * 1000.0
             })),
             nav_lead_ms: 0.0,
@@ -47,7 +49,7 @@ impl PageClock {
         self.nav_lead_ms = if !self.deterministic && lead_ms.is_finite() && lead_ms > 0.0 { lead_ms } else { 0.0 };
         self.anim_sample.set(None);
     }
-    pub fn time_origin_ms(&self) -> f64 { self.epoch_ms.get() - self.nav_lead_ms }
+    pub fn time_origin_ms(&self) -> f64 { Self::coarsen(self.epoch_ms.get() - self.nav_lead_ms) }
     /// Starts this clock no earlier than `epoch_ms`, the time of the realm that made it,
     /// which a manual clock may have run ahead of the wall clock.
     pub fn start_after(&self, epoch_ms: f64) { self.epoch_ms.set(self.epoch_ms.get().max(epoch_ms)); }
@@ -80,15 +82,14 @@ impl PageClock {
     /// HR-Time §7 coarsened timestamp shared by `performance.now()` and `Event.timeStamp`.
     /// The 125 µs step (at least the 100 µs required without cross-origin isolation) is exact
     /// in binary, so differences never fall short of the step by rounding.
-    pub fn coarsened_now(&self) -> f64 {
-        (self.script_time() * 8.0).floor() / 8.0
-    }
+    fn coarsen(ms: f64) -> f64 { (ms * 8.0).floor() / 8.0 }
+    pub fn coarsened_now(&self) -> f64 { Self::coarsen(self.script_time()) }
     /// Network completion on this clock. A manually stepped clock has no
     /// mapping from a worker's wall time between steps.
     pub(crate) fn response_end(&self, finished: Instant) -> f64 {
         if self.manual.get().is_some() { return self.coarsened_now(); }
         let at = self.nav_lead_ms + finished.saturating_duration_since(self.start).as_secs_f64() * 1000.0;
-        (at * 8.0).floor() / 8.0
+        Self::coarsen(at)
     }
     /// Animation timeline clock (Web Animations §4.4.1): sampled once per frame/turn
     /// and held steady during synchronous JS execution to prevent mid-turn drift.
@@ -111,7 +112,7 @@ impl PageClock {
     pub fn sample_frame(&self) {
         self.anim_sample.set(Some(self.now()));
     }
-    pub fn date_now(&self) -> f64 { self.time_origin_ms() + self.script_time() }
+    pub fn date_now(&self) -> f64 { self.epoch_ms.get() + (self.script_time() - self.nav_lead_ms) }
     pub fn advance(&mut self, d: Duration) {
         let base = self.manual.get().unwrap_or_else(|| self.start.elapsed());
         let next = base.max(self.observed.get()).saturating_add(d);
@@ -135,7 +136,7 @@ enum PostedTask {
         source_ctx: Option<makepad_web_dom::NodeId>,
     },
     Storage {
-        target_ctx: Option<makepad_web_dom::NodeId>,
+        target: FrameTask,
         session: bool,
         change: crate::web_apis::StorageChange,
     },
@@ -243,14 +244,12 @@ impl TaskQueues {
             }
         }
     }
-    pub(crate) fn schedule_storage_event(&mut self, _now: f64, target_ctx: Option<makepad_web_dom::NodeId>,
-        session: bool, change: crate::web_apis::StorageChange) {
-        self.posted.tasks.push_back(PostedTask::Storage { target_ctx, session, change });
+    pub(crate) fn schedule_storage_event(&mut self, target: FrameTask, session: bool, change: crate::web_apis::StorageChange) {
+        self.posted.tasks.push_back(PostedTask::Storage { target, session, change });
     }
     pub(crate) fn retain_tasks(&mut self, live: impl Fn(FrameTask) -> bool) {
         self.posted.tasks.retain(|task| match task {
-            PostedTask::PostMessage { target, .. } => live(*target),
-            PostedTask::Storage { .. } => true,
+            PostedTask::PostMessage { target, .. } | PostedTask::Storage { target, .. } => live(*target),
         });
         self.deadlines.retain_tasks(live);
     }
@@ -290,9 +289,14 @@ pub(crate) fn install(vm: &mut Vm, h: &WebHost) {
     method(vm,global,"clearInterval",1,cancel);
     if h.config.wire_profile == crate::WireProfile::SafariMacOs { return; }
     method(vm,global,"requestIdleCallback",1,request_idle);
-    method(vm,global,"cancelIdleCallback",1,|cx, _, a| {
-        let id = cx.to_uint32(arg(a, 0))?;
-        with_host(cx, |_, h| { h.timers.deadlines.remove_idle(id); Ok(JsValue::UNDEFINED) })
+    method(vm,global,"cancelIdleCallback",1,|cx, t, a| {
+        let task = timer_owner(cx, t)?;
+        crate::dom_bindings::require_args(cx, a, 1)?;
+        let id = cx.to_uint32(a[0])?;
+        let (_, h) = host_parts(cx)?;
+        let q = &mut h.timers.deadlines;
+        if q.idle.get(&id).is_some_and(|cb| cb.task == task) { q.remove_idle(id); }
+        Ok(JsValue::UNDEFINED)
     });
     let proto = h.bootstrap_root_proto("IdleDeadline");
     accessor(vm, proto, "didTimeout", Some(|cx, t, _| idle_deadline(cx, t, true)), None);
@@ -300,6 +304,9 @@ pub(crate) fn install(vm: &mut Vm, h: &WebHost) {
     // queueMicrotask and Promise jobs already share the engine's FIFO queue.
 }
 fn request_idle(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
+    // A foreign window cannot schedule work in its document. FrameTask resolves
+    // such a request to the running realm's idle queue.
+    let t = JsValue::from_obj(crate::window_attributes::receiver(cx, t, false)?);
     let callback = arg(a, 0);
     if !cx.vm.is_callable(callback) { return Err(cx.vm.type_error("Expected an idle callback")); }
     let options = arg(a, 1);
@@ -333,8 +340,15 @@ fn idle_deadline(cx: &mut JsContext, receiver: JsValue, did_timeout: bool) -> Js
     Ok(if did_timeout { JsValue::from_bool(end < 0.) }
        else { JsValue::number((end - h.clock.now()).max(0.)) })
 }
+fn timer_owner(cx: &mut JsContext, t: JsValue) -> JsResult<FrameTask> {
+    let (vm, h) = host_parts(cx)?;
+    let (frame, _) = crate::frame_proxy::require_same_origin_window(vm, h, t)?;
+    Ok(FrameTask::of(h, frame))
+}
+
 fn schedule<const INTERVAL: bool>(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
-    crate::window_attributes::receiver(cx, t, true)?;
+    let task = timer_owner(cx, t)?;
+    crate::dom_bindings::require_args(cx, a, 1)?;
     let cb = arg(a,0);
     let action = if cx.vm.is_callable(cb) {
         TimerAction::Callback(cb.as_obj().unwrap(), a.get(2..).unwrap_or_default().to_vec())
@@ -346,7 +360,6 @@ fn schedule<const INTERVAL: bool>(cx: &mut JsContext, t: JsValue, a: &[JsValue])
     };
     let delay = cx.to_integer(arg(a,1))?.clamp(0.0, f64::from(i32::MAX)) as u64;
     let (vm, h) = host_parts(cx)?;
-    let task = FrameTask::of_receiver(vm, h, t);
     let q = &mut h.timers.deadlines;
     let delay = if q.nesting >= 5 { delay.max(4) } else { delay };
     let due = (h.clock.timer_base() as u64).saturating_add(delay);
@@ -361,9 +374,12 @@ fn schedule<const INTERVAL: bool>(cx: &mut JsContext, t: JsValue, a: &[JsValue])
     Ok(JsValue::number(f64::from(id)))
 }
 fn cancel(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
-    crate::window_attributes::receiver(cx, t, true)?;
-    let id = cx.to_integer(arg(a,0))? as u32;
-    with_host(cx,|_,h| { h.timers.deadlines.remove(id); Ok(JsValue::UNDEFINED) })
+    let task = timer_owner(cx, t)?;
+    let id = cx.to_uint32(arg(a,0))?;
+    let (_, h) = host_parts(cx)?;
+    let q = &mut h.timers.deadlines;
+    if q.entries.get(&id).is_some_and(|timer| timer.task == task) { q.remove(id); }
+    Ok(JsValue::UNDEFINED)
 }
 impl PageSession {
     /// One idle task per event loop turn. An expired timeout can run even
@@ -411,8 +427,9 @@ impl PageSession {
                     if !self.host.frame_task_live(target) { continue; }
                     self.deliver_post_message(target.frame, payload, &origin, source_ctx, false, events);
                 }
-                PostedTask::Storage { target_ctx, session, change } => {
-                    self.deliver_storage_event(target_ctx, session, &change, events);
+                PostedTask::Storage { target, session, change } => {
+                    if !self.host.frame_task_live(target) { continue; }
+                    self.deliver_storage_event(target.frame, session, &change, events);
                 }
             }
             self.after_turn(events);
@@ -457,8 +474,8 @@ impl PageSession {
                 // A frame's callback runs with that frame's Window as the global and `this`.
                 TimerAction::Callback(func, args) => js.with_context(Some(&mut self.host),|cx| {
                     crate::frames::with_frame(cx, frame.map(Some), |cx| {
-                        let window = JsValue::from_obj(cx.vm.global);
-                        cx.call(JsValue::from_obj(*func),window,args)
+                        let window = with_host(cx, |vm, h| Ok(crate::frames::callback_window(vm, h, frame, *func)))?;
+                        cx.call(JsValue::from_obj(*func), JsValue::from_obj(window), args)
                     })
                 }).map(|_| ()),
                 TimerAction::Code(code) => match frame {
@@ -641,7 +658,7 @@ fn posted_tasks_have_no_timer_ids_and_run_with_a_full_timer_queue() {
         const late = () => {};
         try { for (;;) setTimeout(late, 1e6) } catch (e) { if (e instanceof RangeError) rejected++ }
     "#, url, &mut page.host).unwrap();
-    page.host.timers.schedule_storage_event(0., None, false, crate::web_apis::StorageChange {
+    page.host.timers.schedule_storage_event(FrameTask::root(&page.host), false, crate::web_apis::StorageChange {
         key: Some("middle".into()), old: None, new: Some("value".into()), url: url.into(),
     });
     js.eval_with_host("postMessage('last', '*')", url, &mut page.host).unwrap();

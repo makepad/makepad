@@ -290,23 +290,30 @@ impl Popup {
     }
 }
 
+/// The window a link or form of `node`'s document goes to: its name (`target` is the element's
+/// own, else the document's `<base target>` applies) and the `window.open` features its `rel`
+/// asks for. `target=_blank` withholds the opener unless the element asks for it.
+pub(crate) fn element_window(h: &WebHost, node: NodeId, target: Option<&str>) -> (String, &'static str) {
+    let dom = &h.page.dom;
+    let doc = h.owner_document(node);
+    let target = target.or_else(|| {
+        dom.descendants(doc).find(|&n| dom.element_data(n).is_some_and(|e| e.is_html("base") && e.attr("target").is_some()))
+            .and_then(|base| dom.get_attr(base, "target"))
+    }).unwrap_or("").trim().to_owned();
+    let rel = |keyword: &str| dom.get_attr(node, "rel").is_some_and(|r| r.split_ascii_whitespace().any(|t| t.eq_ignore_ascii_case(keyword)));
+    let features = if rel("noreferrer") { "noreferrer" }
+        else if rel("noopener") || target.eq_ignore_ascii_case("_blank") && !rel("opener") { "noopener" }
+        else { "" };
+    (target, features)
+}
+
 impl PageSession {
     /// A link or a GET form of `node`'s document that goes to a window of its own, where the
-    /// embedder hosts windows: `window.open` with what the element says (`target` is its own,
-    /// else the document's `<base target>` applies). `false` otherwise.
+    /// embedder hosts windows: `window.open` with what the element says ([`element_window`]).
+    /// `false` otherwise.
     pub(crate) fn open_link_window(&mut self, node: NodeId, target: Option<&str>, url: &Url, events: &mut Events) -> bool {
         if !self.host.frames.hosted_popups || self.js.is_none() { return false; }
-        let dom = &self.host.page.dom;
-        let doc = self.host.owner_document(node);
-        let target = target.or_else(|| {
-            dom.descendants(doc).find(|&n| dom.element_data(n).is_some_and(|e| e.is_html("base") && e.attr("target").is_some()))
-                .and_then(|base| dom.get_attr(base, "target"))
-        }).unwrap_or("").trim().to_owned();
-        let rel = |keyword: &str| dom.get_attr(node, "rel").is_some_and(|r| r.split_ascii_whitespace().any(|t| t.eq_ignore_ascii_case(keyword)));
-        // `target=_blank` withholds the opener unless the element asks for it.
-        let features = if rel("noreferrer") { "noreferrer" }
-            else if rel("noopener") || target.eq_ignore_ascii_case("_blank") && !rel("opener") { "noopener" }
-            else { "" };
+        let (target, features) = element_window(&self.host, node, target);
         let href = url.to_string();
         let frame = self.node_frame(node);
         let previous = self.switch_realm(frame);
@@ -1182,6 +1189,7 @@ enum Opened {
 /// keeps its opener lives here and the opener gets its `WindowProxy`; otherwise, and with
 /// `noopener`, it is a tab of the browser's.
 pub(crate) fn window_open(cx: &mut JsContext<'_>, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
+    let source = with_host(cx, |vm, h| Ok(crate::frame_proxy::require_same_origin_window(vm, h, t)?.0))?;
     let mut string_arg = |index, default: &str| -> JsResult<String> {
         let value = crate::js_host::arg(a, index);
         if value.is_undefined() { Ok(default.to_string()) } else { Ok(cx.to_string(value)?.to_string()) }
@@ -1194,10 +1202,6 @@ pub(crate) fn window_open(cx: &mut JsContext<'_>, t: JsValue, a: &[JsValue]) -> 
         if !h.frames.terminating.is_empty() { return Ok((caller, h.frames.hosted_popups, None, Opened::Null)); }
         // `_self`, `_parent`, `_top` and a new window's opener are those of the window `open`
         // was called on; the address and referrer are those of the entry script's document.
-        let source = match crate::frame_proxy::resolve_window_ctx(vm, h, t) {
-            Some(_) => crate::frame_proxy::require_same_origin_window(vm, h, t)?.0,
-            None => caller,
-        };
         let entry = crate::frame_proxy::entry_context(vm, h);
         let entry_doc = crate::frame_proxy::context_doc(h, entry).unwrap_or(h.page.doc);
         let url = if text.is_empty() { None } else {
@@ -1331,12 +1335,18 @@ pub(crate) fn drop_popup_referrer(h: &mut WebHost, frame: NodeId, job: &mut NavF
     }
 }
 
-/// `close()` of any window: only one that `window.open` made closes.
+/// `close()` of any window: only one that `window.open` made closes. A hosted popup closes
+/// here; the page's own window asks the browser, which closes the tab if a page opened it,
+/// when the caller may navigate the top (a sandboxed frame may not).
 pub(crate) fn window_close(cx: &mut JsContext<'_>, t: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
+    let window = crate::window_attributes::receiver(cx, t, false)?;
     let (vm, h) = host_parts(cx)?;
-    let ctx = crate::frame_proxy::resolve_window_ctx(vm, h, t)
-        .unwrap_or_else(|| crate::frame_proxy::caller_context(vm, h));
-    if let Some(popup) = ctx { close_popup(h, popup); }
+    match h.frames.by_window.get(&window) {
+        Some(&popup) => close_popup(h, popup),
+        None => if crate::frame_proxy::may_navigate(h, crate::frame_proxy::caller_context(vm, h), None, None) {
+            crate::session::navigation::close_own_window(h);
+        },
+    }
     Ok(JsValue::UNDEFINED)
 }
 
@@ -1366,11 +1376,13 @@ pub(crate) fn opener_of(vm: &mut Vm, h: &mut WebHost, ctx: Option<NodeId>, calle
 /// `window.opener`: assigning `null` disowns the opener, anything else replaces the property.
 pub(crate) fn install_opener(vm: &mut Vm, window: ObjId) {
     crate::js_host::accessor(vm, window, "opener",
-        Some(|cx, t, _| with_host(cx, |vm, h| {
-            let ctx = crate::frame_proxy::resolve_window_ctx(vm, h, t).flatten();
+        Some(|cx, t, _| {
+            let window = crate::window_attributes::receiver(cx, t, false)?;
+            let (vm, h) = host_parts(cx)?;
+            let ctx = h.frames.by_window.get(&window).copied();
             let caller = crate::frame_proxy::caller_context(vm, h);
             Ok(opener_of(vm, h, ctx, caller))
-        })),
+        }),
         Some(|cx, t, a| {
             let value = crate::js_host::arg(a, 0);
             let (vm, h) = host_parts(cx)?;

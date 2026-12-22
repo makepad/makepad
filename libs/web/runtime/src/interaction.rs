@@ -905,7 +905,8 @@ impl PageSession {
                 self.host.record_frame_navigation(iframe, &job.url, doc);
                 crate::frames_nav::navigate_iframe_job(self, iframe, job, events)
             },
-            NavTarget::NewTab if post => console(events, format!("a form POST into another browsing context is not supported yet: {}", job.url)),
+            NavTarget::NewTab if !self.host.frames.hosted_popups => self.submit_to_window(form, target.as_deref(), job, events),
+            NavTarget::NewTab if post => console(events, format!("a form POST into a new hosted window is not supported yet: {}", job.url)),
             NavTarget::NewTab => if !self.open_link_window(form, target.as_deref(), &job.url, events) {
                 self.open_in_new_tab(job.url, false, events)
             },

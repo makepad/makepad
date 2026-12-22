@@ -17,6 +17,9 @@ pub const MAX_COOKIES_PER_DOMAIN: usize = 50;
 pub const MAX_COOKIES_TOTAL: usize = 3000;
 /// RFC 6265bis §5.5: no cookie outlives 400 days (Safari's cap too).
 pub const MAX_COOKIE_LIFETIME_SECS: i64 = 400 * 86_400;
+/// RFC 6265bis' Lax-allowing-unsafe enforcement: how long a cookie without a `SameSite`
+/// attribute still rides a cross-site top-level navigation by an unsafe method, as in Chromium.
+const LAX_ALLOW_UNSAFE_SECS: i64 = 120;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CookieLimits {
@@ -41,6 +44,50 @@ pub enum SameSite {
     Strict,
     Lax,
     None,
+}
+
+/// RFC 6265bis' same-site-flag: what the last `SameSite` attribute named, `Unspecified` (the
+/// RFC's "Default") when it named none of the three. Unspecified cookies are enforced as Lax.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SameSiteFlag {
+    Strict,
+    Lax,
+    None,
+    Unspecified,
+}
+
+impl SameSiteFlag {
+    fn enforced(self) -> SameSite {
+        match self {
+            Self::Strict => SameSite::Strict,
+            Self::None => SameSite::None,
+            Self::Lax | Self::Unspecified => SameSite::Lax,
+        }
+    }
+}
+
+/// RFC 6265bis §5.2: how a request stands to its client's "site for cookies", which decides the
+/// SameSite cookies it carries.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum SiteContext {
+    SameSite,
+    /// A cross-site top-level navigation by a safe method: Lax cookies ride along.
+    LaxNavigation,
+    /// A cross-site top-level navigation by an unsafe method, such as a form `POST`: only
+    /// young cookies without a `SameSite` attribute ride along (Lax-allowing-unsafe).
+    UnsafeNavigation,
+    CrossSite,
+}
+
+impl SiteContext {
+    fn sends(self, cookie: &Cookie, now: i64) -> bool {
+        match (self, cookie.same_site) {
+            (Self::SameSite, _) | (_, SameSiteFlag::None) => true,
+            (Self::LaxNavigation, SameSiteFlag::Lax | SameSiteFlag::Unspecified) => true,
+            (Self::UnsafeNavigation, SameSiteFlag::Unspecified) => now.saturating_sub(cookie.created_at) <= LAX_ALLOW_UNSAFE_SECS,
+            _ => false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -106,7 +153,7 @@ struct Cookie {
     modified: u64,
     secure: bool,
     http_only: bool,
-    same_site: SameSite,
+    same_site: SameSiteFlag,
     partition_key: Option<String>,
 }
 impl Cookie {
@@ -120,7 +167,7 @@ impl Cookie {
             expires: self.expires,
             secure: self.secure,
             http_only: self.http_only,
-            same_site: self.same_site,
+            same_site: self.same_site.enforced(),
             partition_key: self.partition_key.clone(),
             size_bytes: pair_bytes(&self.name, &self.value),
         }
@@ -469,7 +516,7 @@ impl CookieJar {
             modified: 0,
             secure: false,
             http_only: false,
-            same_site: SameSite::Lax,
+            same_site: SameSiteFlag::Unspecified,
             partition_key: None,
         };
         let (mut domain_attr, mut path_attr, mut age) = (None, None, None);
@@ -498,11 +545,13 @@ impl CookieJar {
                 "httponly" => cookie.http_only = true,
                 "samesite" => {
                     cookie.same_site = if v.eq_ignore_ascii_case("none") {
-                        SameSite::None
+                        SameSiteFlag::None
                     } else if v.eq_ignore_ascii_case("strict") {
-                        SameSite::Strict
+                        SameSiteFlag::Strict
+                    } else if v.eq_ignore_ascii_case("lax") {
+                        SameSiteFlag::Lax
                     } else {
-                        SameSite::Lax
+                        SameSiteFlag::Unspecified
                     }
                 }
                 _ => {}
@@ -513,13 +562,13 @@ impl CookieJar {
         }
         let outcome = |c: &Cookie, rejected: Option<CookieRejectReason>| CookieSetOutcome {
             name: c.name.clone(), domain: c.domain.clone(), host_only: c.host_only, path: c.path.clone(),
-            same_site: c.same_site, secure: c.secure, http_only: c.http_only, partitioned,
+            same_site: c.same_site.enforced(), secure: c.secure, http_only: c.http_only, partitioned,
             expired: c.expires.is_some_and(|t| t <= now), accepted: rejected.is_none(), rejected,
         };
         if !cookie.path.is_ascii() {
             return outcome(&cookie, Some(NonAsciiPath));
         }
-        if !same_site_or_navigation && cookie.same_site != SameSite::None {
+        if !same_site_or_navigation && cookie.same_site != SameSiteFlag::None {
             return outcome(&cookie, Some(ThirdPartySameSite));
         }
         if !http && cookie.http_only { return outcome(&cookie, Some(JsHttpOnly)); }
@@ -547,7 +596,7 @@ impl CookieJar {
         }
         let secure_origin = is_potentially_trustworthy(url);
         let rejection = if cookie.secure && !secure_origin { Some(SecureOnInsecureOrigin) }
-            else if cookie.same_site == SameSite::None && !cookie.secure { Some(SameSiteNoneWithoutSecure) }
+            else if cookie.same_site == SameSiteFlag::None && !cookie.secure { Some(SameSiteNoneWithoutSecure) }
             else if partitioned && !cookie.secure { Some(PartitionedWithoutSecure) }
             else { cookie.prefix_rejection(domain_attr.is_none() && path_attr == Some("/")) };
         if rejection.is_some() { return outcome(&cookie, rejection); }
@@ -709,8 +758,7 @@ impl CookieJar {
     /// CookieStore compares to see that only an expiry or `SameSite` changed. Names and values
     /// hold one character per octet.
     pub fn document_cookies(&self, url: &Url, top_level: &Origin) -> Vec<CookieInfo> {
-        let same_site = self.same_site(top_level, &url.origin());
-        self.selected(url, top_level, false, same_site, false, now_secs())
+        self.selected(url, top_level, false, self.document_context(url, top_level), now_secs())
             .into_iter().map(|i| self.cookies[i].info()).collect()
     }
     /// Cookies for a subresource or WebSocket, including HttpOnly cookies.
@@ -726,6 +774,10 @@ impl CookieJar {
         let Origin::Tuple { scheme, host, .. } = top_level else { return None };
         Some(format!("{}://{}", cookie_scheme(scheme)?, self.group_key(host)))
     }
+    /// A document's own requests and script: same-site when it is with its top-level site.
+    fn document_context(&self, url: &Url, top_level: &Origin) -> SiteContext {
+        if self.same_site(top_level, &url.origin()) { SiteContext::SameSite } else { SiteContext::CrossSite }
+    }
     pub(crate) fn same_site(&self, a: &Origin, b: &Origin) -> bool {
         if let (Origin::Tuple { scheme: left, .. }, Origin::Tuple { scheme: right, .. }) = (a, b) {
             if left != right && cookie_scheme(left).is_some_and(|s| Some(s) == cookie_scheme(right)) {
@@ -736,11 +788,9 @@ impl CookieJar {
     }
     /// Like `cookie_header` at a given time, recording the access for LRU eviction.
     pub fn cookie_header_at(&mut self, url: &Url, now: i64) -> String {
-        self.select_mut(url, &url.origin(), true, false, now, None)
+        self.select_mut(url, &url.origin(), SiteContext::SameSite, now, None)
     }
-    fn selected(
-        &self, url: &Url, top_level: &Origin, http: bool, same_site: bool, lax_navigation: bool, now: i64,
-    ) -> Vec<usize> {
+    fn selected(&self, url: &Url, top_level: &Origin, http: bool, context: SiteContext, now: i64) -> Vec<usize> {
         if cookie_scheme(url.scheme()).is_none() {
             return Vec::new();
         }
@@ -759,9 +809,7 @@ impl CookieJar {
                     && c.expires.is_none_or(|t| t > now)
                     && (c.partition_key.is_none()
                         || &c.partition_key == partition.get_or_init(|| self.partition_key(top_level)))
-                    && (same_site
-                        || c.same_site == SameSite::None
-                        || (lax_navigation && c.same_site == SameSite::Lax))
+                    && context.sends(c, now)
             })
             .collect();
         // RFC 6265bis §5.8.3: longer paths first, then earlier creation.
@@ -785,20 +833,18 @@ impl CookieJar {
         out
     }
     fn select(&self, url: &Url, top_level: &Origin, http: bool) -> String {
-        let same_site = self.same_site(top_level, &url.origin());
-        self.serialize(&self.selected(url, top_level, http, same_site, false, now_secs()), http)
+        self.serialize(&self.selected(url, top_level, http, self.document_context(url, top_level), now_secs()), http)
     }
     /// `select` that also records the access time of each cookie it returns.
     pub(crate) fn select_mut(
         &mut self,
         url: &Url,
         top_level: &Origin,
-        same_site: bool,
-        lax_navigation: bool,
+        context: SiteContext,
         now: i64,
         diag_names: Option<&mut String>,
     ) -> String {
-        let selected = self.selected(url, top_level, true, same_site, lax_navigation, now);
+        let selected = self.selected(url, top_level, true, context, now);
         // A nameless cookie serializes as just its value, which may itself contain '='.
         // Capture names while selection still distinguishes the two.
         if let Some(names) = diag_names {
@@ -889,6 +935,139 @@ mod tests {
         let requests = client.transport.requests();
         let sent: Vec<_> = requests.iter().map(|req| crate::http::values(&req.headers, "cookie").next()).collect();
         assert_eq!(sent, [None, Some("id=frame"), None, Some("id=frame"), None]);
+    }
+
+    /// A document of `frame` makes a same-origin `fetch()` under the top-level site `top`.
+    fn frame_fetch(client: &mut crate::FetchClient<crate::MockTransport>, url: &Url, frame: &Origin, top: Option<&Origin>) -> String {
+        crate::fetch::with_top_level_site(top.cloned(), || client.fetch(crate::FetchRequest::cors(url.clone(), frame.clone()))).unwrap();
+        let requests = client.transport.requests();
+        let cookie = crate::http::values(&requests.last().unwrap().headers, "cookie").next().unwrap_or_default().to_owned();
+        cookie
+    }
+
+    fn no_store(fields: &[&str]) -> crate::RawHttpResponse {
+        let mut reply = crate::RawHttpResponse::new(200, vec![]);
+        reply.headers.push(("Cache-Control".into(), "no-store".into()));
+        reply.headers.extend(fields.iter().map(|field| ("Set-Cookie".into(), field.to_string())));
+        reply
+    }
+
+    #[test]
+    fn a_frame_partitions_chips_by_its_top_level_site_not_its_own_origin() {
+        let issue = Url::parse("https://accounts.example/chip").unwrap();
+        let echo = Url::parse("https://accounts.example/echo").unwrap();
+        let frame = echo.origin();
+        let site_a = Url::parse("https://www.site-a.example/").unwrap().origin();
+        let site_b = Url::parse("https://site-b.example/").unwrap().origin();
+        let mut mock = crate::MockTransport::default();
+        mock.insert("GET", &issue, no_store(&["chip=1; Secure; Partitioned; SameSite=None; Path=/"]));
+        mock.insert("GET", &echo, no_store(&[]));
+        let mut client = crate::FetchClient::new(mock);
+        assert_eq!(frame_fetch(&mut client, &issue, &frame, Some(&site_a)), "");
+        let stored = client.cookies.cookies_for_host("accounts.example");
+        assert_eq!(stored[0].partition_key.as_deref(), Some("https://site-a.example"), "keyed by the top-level site");
+        assert_eq!(frame_fetch(&mut client, &echo, &frame, Some(&site_a)), "chip=1");
+        assert_eq!(frame_fetch(&mut client, &echo, &frame, Some(&site_b)), "", "another top-level site has its own partition");
+        assert_eq!(frame_fetch(&mut client, &echo, &frame, None), "", "nor is it the frame's own first-party jar");
+        assert_eq!(client.cookies.document_cookie(&echo, &site_a), "chip=1");
+        // A subresource (no-cors) of the frame reads the same partition.
+        let image = crate::FetchMetadata { destination: crate::RequestDestination::Image, ..Default::default() };
+        crate::fetch::with_top_level_site(Some(site_a.clone()), || {
+            client.fetch_with_meta(crate::FetchRequest::no_cors(echo.clone(), frame.clone()), image)
+        }).unwrap();
+        let requests = client.transport.requests();
+        assert_eq!(crate::http::values(&requests.last().unwrap().headers, "cookie").next(), Some("chip=1"));
+        assert_eq!(frame_fetch(&mut client, &issue, &frame, Some(&site_b)), "");
+        let partitions: Vec<_> = client.cookies.cookies_for_host("accounts.example").into_iter().map(|c| c.partition_key).collect();
+        assert_eq!(partitions.len(), 2);
+        assert!(partitions.contains(&Some("https://site-b.example".into())));
+    }
+
+    #[test]
+    fn a_cross_site_frame_sends_and_sets_only_samesite_none_even_to_its_own_origin() {
+        let api = Url::parse("https://accounts.example/api").unwrap();
+        let inner = Url::parse("https://accounts.example/inner").unwrap();
+        let frame = api.origin();
+        let top = Url::parse("https://site-a.example/").unwrap().origin();
+        let set = ["s2=1; SameSite=Strict; Secure", "l2=1; SameSite=Lax; Secure", "u2=1; Secure", "n2=1; SameSite=None; Secure"];
+        let mut mock = crate::MockTransport::default();
+        mock.insert("GET", &api, no_store(&set));
+        mock.insert("GET", &inner, no_store(&set));
+        let mut client = crate::FetchClient::new(mock);
+        for field in ["strict=1; SameSite=Strict; Secure", "lax=1; SameSite=Lax; Secure", "unset=1; Secure", "none=1; SameSite=None; Secure"] {
+            assert!(client.cookies.set_cookie(&api, field));
+        }
+        assert_eq!(frame_fetch(&mut client, &api, &frame, Some(&top)), "none=1");
+        // The frame's own frame: a nested navigation of the same origin, still under `top`.
+        let nested = crate::FetchRequest::iframe_navigate(inner.clone(), frame.clone());
+        let iframe = crate::FetchMetadata { destination: crate::RequestDestination::Iframe, ..Default::default() };
+        crate::fetch::with_top_level_site(Some(top.clone()), || client.fetch_with_meta(nested, iframe)).unwrap();
+        let first_party = "strict=1; lax=1; unset=1; none=1; n2=1";
+        assert_eq!(client.cookies.cookie_header(&api), first_party, "cross-site answers store SameSite=None alone");
+        assert_eq!(frame_fetch(&mut client, &api, &frame, Some(&frame)), first_party, "under a same-site top-level site");
+        let requests = client.transport.requests();
+        let header = |i: usize, name: &str| crate::http::values(&requests[i].headers, name).next().unwrap_or_default().to_owned();
+        assert_eq!(header(1, "cookie"), "none=1; n2=1");
+        // Fetch Metadata §2.4 judges a request by its initiator, never by the top-level site.
+        assert_eq!([header(0, "sec-fetch-site"), header(1, "sec-fetch-site")], ["same-origin", "same-origin"]);
+        assert_eq!([header(0, "sec-fetch-mode"), header(1, "sec-fetch-dest")], ["cors", "iframe"]);
+        assert_eq!(client.cookies.cookie_header(&api), "strict=1; lax=1; unset=1; none=1; n2=1; s2=1; l2=1; u2=1");
+    }
+
+    #[test]
+    fn unspecified_samesite_rides_a_cross_site_top_level_post_for_two_minutes() {
+        let callback = Url::parse("https://rp.example/callback").unwrap();
+        let home = Url::parse("https://rp.example/home").unwrap();
+        let idp = Url::parse("https://idp.example/authorize").unwrap();
+        let mut mock = crate::MockTransport::default();
+        let mut moved = crate::RawHttpResponse::new(303, vec![]);
+        moved.headers.push(("Location".into(), "/home".into()));
+        mock.insert("POST", &callback, moved);
+        mock.insert("GET", &home, no_store(&[]));
+        let mut client = crate::FetchClient::new(mock);
+        let now = now_secs();
+        for (field, at) in [
+            ("stale=1; Secure", now - 200), ("fresh=1; Secure", now), ("lax=1; SameSite=Lax; Secure", now),
+            ("bogus=1; SameSite=Bogus; Secure", now), ("none=1; SameSite=None; Secure", now),
+        ] {
+            assert!(client.cookies.set_cookie_at(&callback, field, at));
+        }
+        // An OIDC `form_post` answer: the IdP's page posts the user back to the relying party.
+        let post = crate::FetchRequest {
+            method: "POST".into(), body: b"code=1".to_vec(), origin: Some(idp.origin()),
+            ..crate::FetchRequest::get(callback.clone())
+        };
+        let document = crate::FetchMetadata {
+            destination: crate::RequestDestination::Document, referrer: Some(idp.clone()), ..Default::default()
+        };
+        client.fetch_with_meta(post.clone(), document).unwrap();
+        // The same form in a frame is no top-level navigation.
+        let iframe = crate::FetchMetadata { destination: crate::RequestDestination::Iframe, ..Default::default() };
+        client.fetch_with_meta(post, iframe).unwrap();
+        let sent: Vec<_> = client.transport.requests().iter()
+            .map(|req| format!("{} {}", req.method, crate::http::values(&req.headers, "cookie").next().unwrap_or_default()))
+            .collect();
+        assert_eq!(sent, [
+            "POST fresh=1; bogus=1; none=1", "GET stale=1; fresh=1; lax=1; bogus=1; none=1",
+            "POST none=1", "GET none=1",
+        ]);
+    }
+
+    #[test]
+    fn lax_allowing_unsafe_ends_after_120_seconds_and_spares_explicit_lax() {
+        let mut jar = CookieJar::default();
+        let url = Url::parse("https://rp.example/").unwrap();
+        assert!(jar.set_cookie_at(&url, "unset=1", 1000));
+        assert!(jar.set_cookie_at(&url, "lax=1; SameSite=Lax", 1000));
+        assert!(jar.set_cookie_at(&url, "invalid=1; SameSite=Lax; SameSite=Extended", 1000));
+        let mut send = |context, now| jar.select_mut(&url, &url.origin(), context, now, None);
+        assert_eq!(send(SiteContext::UnsafeNavigation, 1000), "unset=1; invalid=1");
+        assert_eq!(send(SiteContext::UnsafeNavigation, 1120), "unset=1; invalid=1");
+        assert_eq!(send(SiteContext::UnsafeNavigation, 1121), "");
+        assert_eq!(send(SiteContext::LaxNavigation, 1121), "unset=1; lax=1; invalid=1");
+        assert_eq!(send(SiteContext::CrossSite, 1000), "");
+        let info = jar.cookies_for_host("rp.example");
+        assert!(info.iter().all(|c| c.same_site == SameSite::Lax), "all three are enforced as Lax");
     }
 
     #[test]

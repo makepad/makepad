@@ -6,7 +6,7 @@ use crate::events_js::EventInit;
 use crate::fetch_worker::{FetchId, NavFetchJob, ResourceKind};
 use crate::frames_nav::{ensure_frame_static, FrameJsRealm};
 use crate::html_controls::{get_string, reflected_attrs};
-use crate::js_host::{accessor, arg, field, method, node_parts, with_dom_node, host_parts, with_host, HostAction, HostClass, WebHost, WrapperKind};
+use crate::js_host::{accessor, arg, field, method, node_parts, host_parts, with_host, HostAction, HostClass, WebHost, WrapperKind};
 use crate::scripts::ReadyState;
 use crate::session::{about_blank, Events, PageSession};
 use makepad_js::error::JsResult;
@@ -676,7 +676,7 @@ impl WebHost {
 
 pub(crate) const SKIP_INTRINSICS_LIST: &[&str] = &[
     "window", "self", "globalThis", "document", "top", "parent", "frames",
-    "frameElement", "location", "length", "origin", "isSecureContext",
+    "frameElement", "location", "length", "origin", "isSecureContext", "screen", "performance",
     "crossOriginIsolated", "name", "localStorage", "sessionStorage", "opener",
 ];
 
@@ -700,12 +700,19 @@ pub(crate) fn install(cx: &mut JsContext<'_>) -> JsResult<()> {
     field(vm, vm.global, "originAgentCluster", JsValue::FALSE);
     frames_meta::install(vm,h);
     let proto = h.bootstrap_root_proto("HTMLIFrameElement");
-    install_content_accessors(vm, proto);
-    let object = h.bootstrap_root_proto("HTMLObjectElement");
-    install_content_accessors(vm, object);
-    for proto in [proto, object, h.bootstrap_root_proto("HTMLEmbedElement")] {
-        method(vm, proto, "getSVGDocument", 0, get_svg_document);
+    macro_rules! content_accessors {
+        ($interface:literal, $tag:literal) => {{
+            let p = h.bootstrap_root_proto($interface);
+            accessor(vm, p, "contentWindow", Some(|cx, t, _| get_content_window(cx, t, $tag)), None);
+            accessor(vm, p, "contentDocument", Some(|cx, t, _| get_content_document(cx, t, $tag)), None);
+        }};
     }
+    content_accessors!("HTMLIFrameElement", "iframe");
+    content_accessors!("HTMLFrameElement", "frame");
+    content_accessors!("HTMLObjectElement", "object");
+    method(vm, proto, "getSVGDocument", 0, |cx, t, _| get_svg_document(cx, t, "iframe"));
+    method(vm, h.bootstrap_root_proto("HTMLObjectElement"), "getSVGDocument", 0, |cx, t, _| get_svg_document(cx, t, "object"));
+    method(vm, h.bootstrap_root_proto("HTMLEmbedElement"), "getSVGDocument", 0, |cx, t, _| get_svg_document(cx, t, "embed"));
     reflected_attrs!(vm, proto, get_string, set_iframe_attr;
         "srcdoc" => "srcdoc", "frameBorder" => "frameborder",
         "width" => "width", "height" => "height", "allow" => "allow",
@@ -724,7 +731,10 @@ pub(crate) fn install(cx: &mut JsContext<'_>) -> JsResult<()> {
 pub(crate) fn snapshot_intrinsics(cx: &mut JsContext<'_>) -> JsResult<()> {
     let (vm, h) = host_parts(cx)?;
     hide_interface_objects(vm);
-    if h.config.worker_scope.is_some() { return Ok(()); }
+    if h.config.worker_scope.is_some() {
+        crate::window_attributes::install(vm, h, vm.global);
+        return Ok(());
+    }
     let skip: HashSet<Atom> = SKIP_INTRINSICS_LIST.iter().map(|s| vm.atoms.intern(s)).collect();
     let mut seen = HashSet::new();
     let keys = std::mem::take(&mut h.frames.intrinsic_keys).into_iter().chain(vm.own_keys(vm.global));
@@ -767,11 +777,6 @@ fn set_iframe_attr(cx: &mut JsContext<'_>, t: JsValue, attr: &str, val: JsValue)
     if attr == "frameborder" { h.dirty.hints = true; }
     crate::elem_bindings::changed(h, n, attr);
     Ok(JsValue::UNDEFINED)
-}
-
-pub(crate) fn install_content_accessors(vm: &mut Vm, proto: ObjId) {
-    accessor(vm, proto, "contentWindow", Some(get_content_window), None);
-    accessor(vm, proto, "contentDocument", Some(get_content_document), None);
 }
 
 /// Whether `e` shows a document in a child browsing context of its own: every `<iframe>` and
@@ -819,18 +824,17 @@ pub(crate) fn frame_opened(h: &mut WebHost, iframe: NodeId) {
 /// The attribute holding the address of a frame element's document.
 fn frame_source_attr(e: &ElementData) -> &'static str { if e.is_html("object") { "data" } else { "src" } }
 
-fn get_content_window(cx: &mut JsContext<'_>, t: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
-    let iframe = with_dom_node(cx, t, |_, h, n| {
-        if !h.page.dom.element_data(n).is_some_and(is_frame_el)
-            || !h.is_in_active_doc(n)
-            || h.frames.pending_setup.contains(&n)
-            || h.frames.failed_objects.contains_key(&n)
-        {
-            return Ok(None);
-        }
-        Ok(Some(n))
-    })?;
-    let Some(n) = iframe else { return Ok(JsValue::NULL) };
+fn content_frame(cx: &mut JsContext<'_>, t: JsValue, tag: &str) -> JsResult<Option<NodeId>> {
+    let (vm, h, n) = node_parts(cx, t)?;
+    let Some(e) = h.page.dom.element_data(n).filter(|e| e.is_html(tag)) else {
+        return Err(vm.type_error("Illegal invocation"));
+    };
+    Ok((is_frame_el(e) && h.is_in_active_doc(n) && !h.frames.pending_setup.contains(&n)
+        && !h.frames.failed_objects.contains_key(&n)).then_some(n))
+}
+
+fn get_content_window(cx: &mut JsContext<'_>, t: JsValue, tag: &str) -> JsResult<JsValue> {
+    let Some(n) = content_frame(cx, t, tag)? else { return Ok(JsValue::NULL) };
     if ensure_frame_window(cx, n)?.is_none() {
         return Ok(JsValue::NULL);
     }
@@ -840,18 +844,8 @@ fn get_content_window(cx: &mut JsContext<'_>, t: JsValue, _: &[JsValue]) -> JsRe
         .map_or(JsValue::NULL, JsValue::from_obj))
 }
 
-fn get_content_document(cx: &mut JsContext<'_>, t: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
-    let iframe = with_dom_node(cx, t, |_, h, n| {
-        if !h.page.dom.element_data(n).is_some_and(is_frame_el)
-            || !h.is_in_active_doc(n)
-            || h.frames.pending_setup.contains(&n)
-            || h.frames.failed_objects.contains_key(&n)
-        {
-            return Ok(None);
-        }
-        Ok(Some(n))
-    })?;
-    let Some(n) = iframe else { return Ok(JsValue::NULL) };
+fn get_content_document(cx: &mut JsContext<'_>, t: JsValue, tag: &str) -> JsResult<JsValue> {
+    let Some(n) = content_frame(cx, t, tag)? else { return Ok(JsValue::NULL) };
     let Some(doc) = ensure_frame_window(cx, n)? else { return Ok(JsValue::NULL) };
     let (vm, h) = host_parts(cx)?;
     let caller = crate::frame_proxy::caller_context(vm, h);
@@ -860,8 +854,8 @@ fn get_content_document(cx: &mut JsContext<'_>, t: JsValue, _: &[JsValue]) -> Js
 }
 
 /// `getSVGDocument()`: the content document when it is an SVG one the caller may see.
-fn get_svg_document(cx: &mut JsContext<'_>, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
-    let document = get_content_document(cx, t, a)?;
+fn get_svg_document(cx: &mut JsContext<'_>, t: JsValue, tag: &str) -> JsResult<JsValue> {
+    let document = get_content_document(cx, t, tag)?;
     let (vm, h) = host_parts(cx)?;
     let svg = h.node(vm, document, HostClass::Node).ok()
         .and_then(|doc| h.page.dom.document_element(doc))
@@ -989,6 +983,14 @@ fn frame_aware_raf(cx: &mut JsContext<'_>, t: JsValue, a: &[JsValue]) -> JsResul
     Ok(JsValue::number(f64::from(id)))
 }
 
+/// Only the window's own realm sees its global directly. A callback from
+/// another realm receives the persistent WindowProxy, as with contentWindow.
+pub(crate) fn callback_window(vm: &mut Vm, h: &mut WebHost, frame: Option<NodeId>, callback: ObjId) -> ObjId {
+    let owner = crate::frames_nav::callback_realm(vm, h, callback)
+        .map_or_else(|| h.frames.root_global_or(vm), |(_, window)| window);
+    if owner == vm.global { vm.global } else { crate::frame_proxy::ensure_window_proxy(vm, h, frame) }
+}
+
 pub(crate) fn raf_trampoline(cx: &mut JsContext<'_>, _: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
     let (Some(window), Some(doc)) = (arg(a, 0).as_obj(), arg(a, 1).as_obj()) else { return Ok(JsValue::UNDEFINED) };
     let (cb, ts) = (arg(a, 2), arg(a, 3));
@@ -1003,13 +1005,8 @@ pub(crate) fn raf_trampoline(cx: &mut JsContext<'_>, _: JsValue, a: &[JsValue]) 
             Some(t) => with_host(cx, |vm, h| Ok(JsValue::number((t - h.sub.wiz.perf.origin_offset(vm.current_realm())).max(0.0))))?,
             None => ts,
         };
-        // Only a callback of this Window sees it directly. Other realms see
-        // the same WindowProxy as through contentWindow, even after navigation.
-        let receiver = with_host(cx, |vm, h| {
-            let own = cb.as_obj().and_then(|o| crate::frames_nav::callback_realm(vm, h, o));
-            Ok(if own.is_some_and(|(_, w)| w == window) { window }
-                else { crate::frame_proxy::ensure_window_proxy(vm, h, Some(iframe)) })
-        })?;
+        let Some(callback) = cb.as_obj() else { return Ok(JsValue::UNDEFINED) };
+        let receiver = with_host(cx, |vm, h| Ok(callback_window(vm, h, Some(iframe), callback)))?;
         cx.call(cb, JsValue::from_obj(receiver), &[ts])
     })
 }
@@ -1029,7 +1026,7 @@ fn rebind_frame_window(vm: &mut Vm, h: &mut WebHost, iframe: NodeId, doc: NodeId
             if *owner == (iframe, old) { owner.1 = doc; }
         }
     }
-    let time_origin = h.clock.coarsened_now() - 0.125;
+    let time_origin = h.clock.coarsened_now();
     h.sub.wiz.perf.restart_window(js.realm_id, time_origin);
     bind_document(vm, h, iframe, doc, window, js.parent_window);
     crate::cookie_store_js::note_document(h, js.realm_id, iframe);
@@ -1131,7 +1128,7 @@ pub(crate) fn install_frame_window(cx: &mut JsContext<'_>, iframe: NodeId, doc: 
         for key in ["window", "self", "globalThis", "frames"] {
             field(vm, window, key, win_val);
         }
-        for name in ["navigator", "screen"] {
+        for name in ["navigator", "screen", "performance"] {
             if let Some(value) = crate::window_attributes::value(vm, h, base_global, name) {
                 field(vm, window, name, value);
             }

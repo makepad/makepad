@@ -123,6 +123,7 @@ fn fetch_later(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsValu
         meta: FetchMetadata {
             destination: RequestDestination::Empty, referrer, referrer_policy, user_activated: false,
             embedder_policy: h.document_coep(doc),
+            ..Default::default()
         },
     });
     if !allowed { request.give_up(); }

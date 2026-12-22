@@ -165,10 +165,10 @@ pub(crate) fn install(vm: &mut Vm, host: &WebHost) {
     prop!(n, node_identity, "nodeType","nodeName");
     prop!(n, get, "ownerDocument","parentNode","parentElement","firstChild","lastChild",
         "nextSibling","previousSibling","childNodes","isConnected","baseURI");
-    prop!(d, get, "doctype","contentType","documentURI","documentElement","rootElement","head","currentScript","readyState","URL","defaultView",
+    prop!(d, document_get, "doctype","contentType","documentURI","documentElement","rootElement","head","currentScript","readyState","URL","defaultView",
         "children","firstElementChild","lastElementChild","childElementCount");
     accessor(vm,d,"lastModified",Some(|cx,t,_| crate::documents::last_modified_text(cx,t)),None);
-    accessor(vm,d,"body",Some(|cx,t,_| get(cx,t,"body")),Some(set_body));
+    accessor(vm,d,"body",Some(|cx,t,_| document_get(cx,t,"body")),Some(set_body));
     prop!(e, node_identity, "prefix","tagName","localName");
     prop!(e, get, "children","firstElementChild","lastElementChild","nextElementSibling","previousElementSibling","childElementCount","content");
     prop!(host.bootstrap_root_proto("CharacterData"), get, "nextElementSibling","previousElementSibling");
@@ -180,8 +180,8 @@ pub(crate) fn install(vm: &mut Vm, host: &WebHost) {
             "innerText" => accessor(vm,p,key,Some(|cx,t,_| crate::cssom_view_js::inner_text(cx,t)),Some(|cx,t,a| set(cx,t,a,"textContent"))),
             "nodeValue" => accessor(vm,p,key,Some(|cx,t,_| get(cx,t,"nodeValue")),Some(|cx,t,a| set(cx,t,a,"nodeValue"))),
             "data" => accessor(vm,p,key,Some(|cx,t,_| get(cx,t,"data")),Some(|cx,t,a| set(cx,t,a,"data"))),
-            "title" => accessor(vm,p,key,Some(|cx,t,_| get(cx,t,"title")),Some(|cx,t,a| set(cx,t,a,"title"))),
-            "cookie" => accessor(vm,p,key,Some(|cx,t,_| get(cx,t,"cookie")),Some(|cx,t,a| set(cx,t,a,"cookie"))),
+            "title" => accessor(vm,p,key,Some(|cx,t,_| document_get(cx,t,"title")),Some(|cx,t,a| set(cx,t,a,"title"))),
+            "cookie" => accessor(vm,p,key,Some(|cx,t,_| document_cookie(cx,t,None)),Some(|cx,t,a| document_cookie(cx,t,Some(arg(a,0))))),
             "innerHTML" => accessor(vm,p,key,Some(|cx,t,_| get(cx,t,"innerHTML")),Some(|cx,t,a| set(cx,t,a,"innerHTML"))),
             _ => accessor(vm,p,key,Some(|cx,t,_| get(cx,t,"outerHTML")),Some(|cx,t,a| set(cx,t,a,"outerHTML"))),
         }
@@ -226,7 +226,6 @@ pub(crate) fn install(vm: &mut Vm, host: &WebHost) {
     method(vm,d,"createElementNS",2,create_ns);
     crate::js_host::named_methods!(vm, d, node_op, "importNode": 1, "adoptNode": 1);
     let sr = host.bootstrap_root_proto("ShadowRoot");
-    method(vm,sr,"getElementById",1,|cx,t,a| query(cx, t, a, Query::Id));
     accessor(vm,sr,"innerHTML",Some(|cx,t,_| get(cx,t,"innerHTML")),Some(|cx,t,a| set(cx,t,a,"innerHTML")));
     method(vm,d,"createElement",1,|cx,t,a| create(cx,t,a,"element"));
     method(vm,d,"createTextNode",1,|cx,t,a| create(cx,t,a,"text"));
@@ -236,15 +235,22 @@ pub(crate) fn install(vm: &mut Vm, host: &WebHost) {
     method(vm,d,"close",0,crate::scripts::document_close);
     method(vm,d,"write",1,crate::scripts::document_write);
     method(vm,d,"writeln",1,crate::scripts::document_writeln);
-    for p in [d, f] { method(vm,p,"getElementById",1,|cx,t,a| query(cx, t, a, Query::Id)); }
-    for p in [d,e,f] {
-        method(vm,p,"querySelector",1,|cx,t,a| query(cx, t, a, Query::First));
-        method(vm,p,"querySelectorAll",1,|cx,t,a| in_receiver_realm(cx,t,|cx| query(cx, t, a, Query::All)));
-        method(vm,p,"moveBefore",2,crate::dom_node_ops::move_before);
+    method(vm, d, "getElementById", 1, |cx, t, a| query(cx, t, a, QueryRoot::Document, Query::Id));
+    method(vm, f, "getElementById", 1, |cx, t, a| query(cx, t, a, QueryRoot::Fragment, Query::Id));
+    macro_rules! parent_node {
+        ($proto:ident, $root:ident) => {{
+            method(vm, $proto, "querySelector", 1, |cx, t, a| query(cx, t, a, QueryRoot::$root, Query::First));
+            method(vm, $proto, "querySelectorAll", 1, |cx, t, a| query(cx, t, a, QueryRoot::$root, Query::All));
+            method(vm, $proto, "moveBefore", 2, crate::dom_node_ops::move_before);
+        }};
     }
-    method(vm,e,"matches",1,|cx,t,a| query(cx, t, a, Query::Matches));
-    method(vm,e,"webkitMatchesSelector",1,|cx,t,a| query(cx, t, a, Query::Matches));
-    method(vm,e,"closest",1,|cx,t,a| query(cx, t, a, Query::Closest));
+    parent_node!(d, Document);
+    parent_node!(e, Element);
+    parent_node!(f, Fragment);
+    for name in ["matches", "webkitMatchesSelector"] {
+        method(vm, e, name, 1, |cx, t, a| query(cx, t, a, QueryRoot::Element, Query::Matches));
+    }
+    method(vm, e, "closest", 1, |cx, t, a| query(cx, t, a, QueryRoot::Element, Query::Closest));
     for p in [e, host.bootstrap_root_proto("ShadowRoot")] {
         method(vm, p, "setHTMLUnsafe", 1, |cx, t, a| set(cx, t, a, "setHTMLUnsafe"));
     }
@@ -346,6 +352,16 @@ fn get(cx: &mut JsContext, t: JsValue, key: &str) -> JsResult<JsValue> {
         }
     }
     let (vm, h, n) = node_parts(cx, t)?;
+    node_value(vm, h, n, key)
+}
+
+fn document_get(cx: &mut JsContext, t: JsValue, key: &str) -> JsResult<JsValue> {
+    let (vm, h) = host_parts(cx)?;
+    let doc = h.document_receiver(vm, t)?;
+    node_value(vm, h, doc, key)
+}
+
+fn node_value(vm: &mut Vm, h: &mut WebHost, n: NodeId, key: &str) -> JsResult<JsValue> {
     if key=="content" && h.page.dom.template_content(n).is_some(){h.template_document(vm,h.owner_document(n))?;}
     let p = &h.page;
     let dom = &p.dom;
@@ -405,8 +421,6 @@ fn get(cx: &mut JsContext, t: JsValue, key: &str) -> JsResult<JsValue> {
                 .and_then(|ctx| crate::frame_proxy::window_ref_for(vm, h, ctx, caller))
                 .map_or(JsValue::NULL, JsValue::from_obj));
         }
-        "cookie" => return cookie_url(h, n).map(|u| vm.new_string(&u.map(|u| h.worker.document_cookie(&u, &crate::cookie_store_js::top_origin(h, n))).unwrap_or_default()))
-            .map_err(|()| h.dom_exception(vm, "SecurityError", "The document's origin is opaque")),
         "title" => return Ok(vm.new_string(&first(dom,n,"title").map(|t| crate::tree_build::collapsed(&dom.text_content(t))).unwrap_or_default())),
         _ => unreachable!(),
     };
@@ -471,13 +485,13 @@ pub(crate) fn valid_element_name(name: &str) -> bool {
 }
 
 fn create(cx: &mut JsContext, this: JsValue, args: &[JsValue], kind: &str) -> JsResult<JsValue> {
+    let doc = with_host(cx, |vm, h| h.document_receiver(vm, this))?;
     if kind != "fragment" && args.is_empty() { return Err(cx.vm.type_error("Missing node data or name")); }
     maybe_reap_dom(cx, 3)?;
     let value = if kind == "fragment" { String::new() } else { cx.to_string(arg(args,0))?.to_string() };
     let raw_utf16 = if matches!(kind, "text" | "comment") && value.contains('\u{FFFD}') {
         Some(crate::character_data::js_val_to_utf16(cx, arg(args, 0), &value)?)
     } else { None };
-    let doc = with_host(cx,|vm,h| h.document_receiver(vm,this))?;
     let (html,xhtml) = with_host(cx,|_,h| Ok((!h.documents.xml.contains(&doc),h.documents.mime(doc)=="application/xhtml+xml")))?;
     if kind == "element" {
         if !valid_element_name(&value) {
@@ -506,20 +520,30 @@ fn create(cx: &mut JsContext, this: JsValue, args: &[JsValue], kind: &str) -> Js
     Ok(h.wrap_node(vm,node))
 }
 
-/// The URL `document.cookie` of `doc` reads and writes (HTML §3.1.3): None for a cookie-averse
-/// document (no browsing context, or a URL that is not http(s)); Err for an opaque origin.
-fn cookie_url(h: &WebHost, doc: NodeId) -> Result<Option<makepad_web_net::Url>, ()> {
-    let (url, mut d) = (h.document_url(doc), doc);
-    let mut opaque = matches!(h.page.origin, makepad_web_net::Origin::Opaque(_));
-    while d != h.page.doc {
-        let Some(id) = h.frames.frame_of_doc(d).filter(|id| h.frames.by_iframe[id].doc == d) else { return Ok(None) };
-        opaque |= h.sandboxes_without(id, "allow-same-origin");
-        d = h.owner_document(id);
+/// HTML Document.cookie. Check the receiver before conversion, then use its current
+/// document URL and origin, including sandbox and navigation policy.
+fn document_cookie(cx: &mut JsContext, t: JsValue, field: Option<JsValue>) -> JsResult<JsValue> {
+    let doc = with_host(cx, |vm, h| h.document_receiver(vm, t))?;
+    let field = field.map(|value| cx.to_string(value)).transpose()?;
+    let (vm, h) = host_parts(cx)?;
+    let url = h.document_url(doc);
+    if !matches!(url.scheme(), "http" | "https") || !h.is_active_doc(doc) {
+        return Ok(if field.is_some() { JsValue::UNDEFINED } else { vm.new_string("") });
     }
-    if !matches!(url.scheme(), "http" | "https") { Ok(None) } else if opaque { Err(()) } else { Ok(Some(url)) }
+    if matches!(h.document_origin(doc), makepad_web_net::Origin::Opaque(_)) {
+        return Err(h.dom_exception(vm, "SecurityError", "The document's origin is opaque"));
+    }
+    let top = crate::cookie_store_js::top_origin(h, doc);
+    if let Some(field) = field {
+        h.worker.set_document_cookie(&url, &top, &field);
+        Ok(JsValue::UNDEFINED)
+    } else {
+        Ok(vm.new_string(&h.worker.document_cookie(&url, &top)))
+    }
 }
 
 fn set(cx: &mut JsContext, t: JsValue, args: &[JsValue], key: &str) -> JsResult<JsValue> {
+    if key == "title" { with_host(cx, |vm, h| h.document_receiver(vm, t))?; }
     let v = crate::trusted_types_js::verify_sink(cx, t, key, arg(args,0))?;
     let value = if (v.is_nullish() && matches!(key,"textContent"|"nodeValue"))
         || (v.is_null() && matches!(key,"data"|"innerHTML"|"outerHTML")) { String::new() }
@@ -542,8 +566,6 @@ fn set(cx: &mut JsContext, t: JsValue, args: &[JsValue], key: &str) -> JsResult<
         match key {
             "nodeValue" | "textContent" if h.attrs.nodes.contains_key(&n)=>h.attr_set(n,&value),
             "data" | "nodeValue" => crate::ranges::set_data(h,n,&value),
-            "cookie" => if let Some(url) = cookie_url(h, n).map_err(|()| h.dom_exception(vm, "SecurityError", "The document's origin is opaque"))? {
-                h.worker.set_document_cookie(&url, &crate::cookie_store_js::top_origin(h, n), &value); },
             "title" | "textContent" | "scriptText" => {
                 let mut target = n;
                 if key == "title" {
@@ -676,6 +698,7 @@ fn fast_simple_selector(raw: &str) -> Option<FastSimpleSelector<'_>> {
     }
 }
 
+enum QueryRoot { Document, Element, Fragment }
 enum Query { Id, Closest, Matches, All, First }
 enum QueryResult { Node(Option<NodeId>), List(Vec<NodeId>), Matches(bool) }
 
@@ -689,10 +712,21 @@ fn query_nodes(dom: &Dom, n: NodeId, op: Query, matches: impl Fn(NodeId) -> bool
     }
 }
 
-fn query(cx: &mut JsContext, t: JsValue, a: &[JsValue], op: Query) -> JsResult<JsValue> {
-    if a.is_empty() { return Err(cx.vm.type_error("Missing selector argument")); }
+fn query(cx: &mut JsContext, t: JsValue, a: &[JsValue], root: QueryRoot, op: Query) -> JsResult<JsValue> {
+    let n = match root {
+        QueryRoot::Document => with_host(cx, |vm, h| h.document_receiver(vm, t))?,
+        QueryRoot::Element => crate::elem_bindings::element_receiver(cx, t)?,
+        QueryRoot::Fragment => {
+            let (vm, h, n) = node_parts(cx, t)?;
+            if !h.page.dom.node(n).is_some_and(|node| node.is_fragment_like()) || h.attrs.nodes.contains_key(&n) {
+                return Err(vm.type_error("Expected DocumentFragment"));
+            }
+            n
+        }
+    };
+    require_args(cx, a, 1)?;
     let query = cx.to_string(a[0])?;
-    let (vm, h, n) = node_parts(cx, t)?;
+    let (vm, h) = host_parts(cx)?;
     let dom = &h.page.dom;
     if matches!(op, Query::Id) {
         let found = dom.get_element_by_id(n, &query);
@@ -718,7 +752,9 @@ fn query(cx: &mut JsContext, t: JsValue, a: &[JsValue], op: Query) -> JsResult<J
     };
     Ok(match result {
         QueryResult::Node(found) => optional(vm, h, found),
-        QueryResult::List(nodes) => crate::collections_js::wrap_node_list(vm, h, nodes),
+        QueryResult::List(nodes) => return in_receiver_realm(cx, t, |cx| {
+            with_host(cx, |vm, h| Ok(crate::collections_js::wrap_node_list(vm, h, nodes)))
+        }),
         QueryResult::Matches(yes) => JsValue::from_bool(yes),
     })
 }
@@ -963,11 +999,11 @@ fn node_op(cx: &mut JsContext, t: JsValue, a: &[JsValue], op: &str) -> JsResult<
 }
 
 fn create_ns(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
+    let doc = with_host(cx, |vm, h| h.document_receiver(vm, t))?;
     if a.len()<2 {return Err(cx.vm.type_error("Missing namespace or name"));}
     maybe_reap_dom(cx, 3)?;
     let ns = if a[0].is_nullish() {String::new()} else {cx.to_string(a[0])?.to_string()};
     let name = cx.to_string(a[1])?;
-    let doc=with_host(cx,|vm,h|h.document_receiver(vm,t))?;
     if ns==makepad_web_dom::HTML_NAMESPACE && !name.contains(':') {
         if let Some(el)=crate::custom_elements_js::create_defined(cx,doc,&name)?{return Ok(el);}
     }

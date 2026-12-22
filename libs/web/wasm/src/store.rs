@@ -337,10 +337,14 @@ fn allocate<T: Clone>(size: usize, value: T) -> Result<Vec<T>> {
     vec.resize(size, value); Ok(vec)
 }
 
-#[inline]
+#[inline(always)]
+#[cfg_attr(relax, relax::no_panic, relax::no_alloc)]
+#[cfg_attr(relax, relax::ensures(Ok(r) => r.start <= r.end && r.end <= len && r.end - r.start == count))]
 pub(crate) fn region(offset: usize, count: usize, len: usize, trap: TrapKind) -> Result<std::ops::Range<usize>> {
-    let end = offset.checked_add(count).filter(|&n| n <= len).ok_or(trap)?;
-    Ok(offset..end)
+    match offset.checked_add(count) {
+        Some(end) if end <= len => Ok(offset..end),
+        _ => Err(trap.into()),
+    }
 }
 
 impl CompiledModule {

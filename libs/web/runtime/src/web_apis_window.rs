@@ -116,13 +116,16 @@ pub(super) fn install_window(vm: &mut Vm,h: &mut WebHost) {
             Ok(JsValue::UNDEFINED)
         });
     }
-    let crypto = vm.new_object();
-    method(vm,crypto,"getRandomValues",1,random_values);
-    method(vm,crypto,"randomUUID",0,random_uuid);
+    let proto = crate::js_host::nonconstructible(vm, h, "Crypto", "");
+    method(vm, proto, "getRandomValues", 1, random_values);
+    if crate::platform_js::secure_context(h) {
+        method(vm, proto, "randomUUID", 0, random_uuid);
+    }
+    let crypto = h.alloc_with_proto(vm, HostClass::Crypto, proto, 0, vec![]);
     // `[SameObject] readonly attribute Crypto crypto`: each window has its own, as for the
     // `navigator` objects, and the getter answers for its receiver.
     let slot = h.nav_slots.len();
-    h.nav_slots.push(JsValue::from_obj(crypto));
+    h.nav_slots.push(crypto);
     h.frames.crypto_slot = Some(slot);
     accessor(vm,vm.global,"crypto",Some(crypto_getter),None);
 }
@@ -398,34 +401,14 @@ impl PageSession {
     }
 }
 
-#[cfg(unix)]
-pub(crate) fn system_random(buf: &mut [u8]) -> std::io::Result<()> {
-    use std::io::Read;
-    std::fs::File::open("/dev/urandom")?.read_exact(buf)
-}
+// The platform's OS RNG: MakepadOS has no /dev/urandom, only getrandom.
+pub(crate) use makepad_network::os_random as system_random;
 
-// Native hosts supply the platform's bulk OS RNG. Standalone runtimes on other
-// targets can still use web-net's OS-generated blob UUIDs. Skip both bytes
-// containing fixed version/variant bits when extracting entropy.
-#[cfg(not(unix))]
-pub(crate) fn system_random(buf: &mut [u8]) -> std::io::Result<()> {
-    use makepad_web_net::BlobRegistry;
-    let origin = Origin::Opaque(0);
-    for chunk in buf.chunks_mut(14) {
-        let url = BlobRegistry::default().register(&origin,"",vec![]).map_err(std::io::Error::other)?;
-        let id = url.path().rsplit('/').next().unwrap_or("").replace('-', "");
-        let bytes = u128::from_str_radix(&id,16).map_err(std::io::Error::other)?.to_be_bytes();
-        for (out,byte) in chunk.iter_mut().zip(bytes[..6].iter().chain(&bytes[7..8]).chain(&bytes[9..])) {
-            *out = *byte;
-        }
-    }
-    Ok(())
-}
-
-fn random_values(cx: &mut JsContext,_: JsValue,a: &[JsValue]) -> JsResult<JsValue> {
+fn random_values(cx: &mut JsContext,t: JsValue,a: &[JsValue]) -> JsResult<JsValue> {
     use makepad_js::object::TypedArrayKind::{BigInt64,BigUint64,Int16,Int32,Int8,Uint16,Uint32,Uint8,Uint8Clamped};
     let value = arg(a,0);
     let (vm, h) = host_parts(cx)?;
+    h.receiver_id(vm, t, HostClass::Crypto)?;
     // The integer kinds are named, so a float view of any width is refused (Web Crypto §10.1.1).
     let obj = value.as_obj();
     let (buffer, start, len) = match obj.and_then(|o| vm.typed_array_info(o)) {
@@ -444,8 +427,9 @@ fn random_values(cx: &mut JsContext,_: JsValue,a: &[JsValue]) -> JsResult<JsValu
     if bytes.and_then(h.config.random_bytes).is_err() { return Err(h.dom_exception(vm,"OperationError","OS randomness unavailable")); }
     Ok(value)
 }
-fn random_uuid(cx: &mut JsContext,_: JsValue,_: &[JsValue]) -> JsResult<JsValue> {
+fn random_uuid(cx: &mut JsContext,t: JsValue,_: &[JsValue]) -> JsResult<JsValue> {
     let (vm, h) = host_parts(cx)?;
+    h.receiver_id(vm, t, HostClass::Crypto)?;
     let mut bytes = [0;16];
     (h.config.random_bytes)(&mut bytes).map_err(|_| h.dom_exception(vm,"OperationError","OS randomness unavailable"))?;
     bytes[6] = 0x40 | (bytes[6] & 15); bytes[8] = 0x80 | (bytes[8] & 63);

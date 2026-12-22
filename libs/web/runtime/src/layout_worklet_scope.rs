@@ -25,7 +25,7 @@ pub(super) fn install(cx: &mut JsContext) -> JsResult<ObjId> {
     method(cx.vm, native, "seal", 1, seal);
     method(cx.vm, native, "register", 4, register);
     method(cx.vm, native, "clone", 1, |cx, _, a| {
-        let wire = crate::structured_wire::serialize_for_worker(cx, arg(a, 0), JsValue::UNDEFINED, false)?;
+        let wire = crate::structured_wire::serialize_for_worker(cx, arg(a, 0), &[], false)?;
         Ok(crate::structured_wire::deserialize_wire(cx, wire)?.0)
     });
     let glue = crate::cache_js::compile_function(cx, SCOPE, "layout-worklet-scope")?;

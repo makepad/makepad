@@ -310,7 +310,7 @@ fn critical_hints_restart_safe_navigations_once_per_origin_before_cache_and_redi
     let next = Url::parse("https://a.test/next").unwrap();
     let other = Url::parse("https://b.test/last").unwrap();
     let mut client = FetchClient::new(MockTransport::default());
-    client.profile = ClientProfile::chromium_macos(158).with_device_pixel_ratio(1.5);
+    client.profile = ClientProfile::chromium_macos(158);
     for (url, location, hint) in [
         (&first, Some(&next), "Sec-CH-DPR"),
         (&next, Some(&other), "Sec-CH-UA-Model"),
@@ -322,7 +322,9 @@ fn critical_hints_restart_safe_navigations_once_per_origin_before_cache_and_redi
         if let Some(target) = location { res.headers.push(("Location".into(), target.to_string())); }
         client.transport.insert("GET", url, res);
     }
-    let reply = client.fetch(FetchRequest::get(first)).unwrap();
+    let request = FetchRequest::get(first);
+    let display = ClientDisplay { device_pixel_ratio: 1.5, prefers_dark: false };
+    let reply = client.fetch_with_meta(request.clone(), FetchMetadata { display, ..FetchMetadata::default_for(&request) }).unwrap();
     assert_eq!(reply.url_list.len(), 3);
     let sent = client.transport.requests();
     assert_eq!(sent.iter().map(|r| r.url.path()).collect::<Vec<_>>(), ["/first", "/first", "/next", "/last", "/last"]);
@@ -338,14 +340,14 @@ fn critical_hints_restart_safe_navigations_once_per_origin_before_cache_and_redi
 #[test]
 fn critical_hints_require_new_available_opt_in_and_safe_top_level_context() {
     let url = Url::parse("https://a.test/").unwrap();
-    for (accepted, critical, method, destination) in [
-        ("DPR", "Sec-CH-DPR", "GET", RequestDestination::Document),
-        ("DPR", "\"DPR\"", "GET", RequestDestination::Document),
-        ("DPR, \"bad\"", "DPR", "GET", RequestDestination::Document),
-        ("Sec-CH-UA", "Sec-CH-UA", "GET", RequestDestination::Document),
-        ("Sec-CH-Prefers-Color-Scheme", "Sec-CH-Prefers-Color-Scheme", "GET", RequestDestination::Document),
-        ("DPR", "DPR", "POST", RequestDestination::Document),
-        ("DPR", "DPR", "GET", RequestDestination::Iframe),
+    for (accepted, critical, method, destination, device_pixel_ratio) in [
+        ("DPR", "Sec-CH-DPR", "GET", RequestDestination::Document, 1.),
+        ("DPR", "\"DPR\"", "GET", RequestDestination::Document, 1.),
+        ("DPR, \"bad\"", "DPR", "GET", RequestDestination::Document, 1.),
+        ("Sec-CH-UA", "Sec-CH-UA", "GET", RequestDestination::Document, 1.),
+        ("DPR", "DPR", "GET", RequestDestination::Document, f32::NAN),
+        ("DPR", "DPR", "POST", RequestDestination::Document, 1.),
+        ("DPR", "DPR", "GET", RequestDestination::Iframe, 1.),
     ] {
         let mut client = FetchClient::new(MockTransport::default());
         client.profile = ClientProfile::chromium_macos(158);
@@ -354,39 +356,45 @@ fn critical_hints_require_new_available_opt_in_and_safe_top_level_context() {
         client.transport.insert(method, &url, res);
         let mut request = FetchRequest::get(url.clone());
         request.method = method.into();
-        client.fetch_with_meta(request, FetchMetadata { destination, ..Default::default() }).unwrap();
-        assert_eq!(client.transport.requests().len(), 1, "{accepted} {critical} {method} {destination:?}");
+        let display = ClientDisplay { device_pixel_ratio, prefers_dark: false };
+        client.fetch_with_meta(request, FetchMetadata { destination, display, ..Default::default() }).unwrap();
+        assert_eq!(client.transport.requests().len(), 1, "{accepted} {critical} {method} {destination:?} {device_pixel_ratio}");
     }
 }
 
 #[test]
-fn cache_variants_use_the_selected_client_hints() {
+fn cache_variants_use_each_request_display_hints() {
     let url = Url::parse("https://a.test/picture").unwrap();
     let grant = Url::parse("https://a.test/grant").unwrap();
     let mut client = FetchClient::new(MockTransport::default());
     client.profile = ClientProfile::chromium_macos(158);
     let mut opt_in = RawHttpResponse::new(200, []);
-    opt_in.headers = pairs(&[("Accept-CH", "DPR, Sec-CH-DPR")]);
+    opt_in.headers = pairs(&[("Accept-CH", "DPR, Sec-CH-DPR, Sec-CH-Prefers-Color-Scheme")]);
     client.transport.insert("GET", &grant, opt_in);
     let store = |mock: &mut MockTransport, body: &[u8]| {
         let mut res = RawHttpResponse::new(200, body);
-        res.headers = pairs(&[("Vary", "Sec-CH-DPR"), ("Cache-Control", "max-age=300")]);
+        res.headers = pairs(&[("Vary", "Sec-CH-DPR, Sec-CH-Prefers-Color-Scheme"), ("Cache-Control", "max-age=300")]);
         mock.insert("GET", &url, res);
     };
-    let picture = || FetchRequest::no_cors(url.clone(), url.origin());
+    let picture = |client: &mut FetchClient<MockTransport>, device_pixel_ratio, prefers_dark| {
+        let meta = FetchMetadata { destination: RequestDestination::Image, display: ClientDisplay { device_pixel_ratio, prefers_dark }, ..Default::default() };
+        client.fetch_with_meta(FetchRequest::no_cors(url.clone(), url.origin()), meta).unwrap().body
+    };
     store(&mut client.transport, b"default");
-    assert_eq!(client.fetch(picture()).unwrap().body, b"default");
+    assert_eq!(picture(&mut client, 1., false), b"default");
     client.fetch(FetchRequest::get(grant)).unwrap();
-    store(&mut client.transport, b"single");
-    assert_eq!(client.fetch(picture()).unwrap().body, b"single");
-    client.profile = client.profile.with_device_pixel_ratio(2.);
-    store(&mut client.transport, b"double");
-    assert_eq!(client.fetch(picture()).unwrap().body, b"double");
-    client.profile = client.profile.with_device_pixel_ratio(1.);
-    assert_eq!(client.fetch(picture()).unwrap().body, b"single");
-    client.profile = client.profile.with_device_pixel_ratio(f32::NAN);
-    assert_eq!(client.fetch(picture()).unwrap().body, b"default");
-    assert_eq!(client.transport.requests().len(), 4);
+    store(&mut client.transport, b"single light");
+    assert_eq!(picture(&mut client, 1., false), b"single light");
+    store(&mut client.transport, b"double light");
+    assert_eq!(picture(&mut client, 2., false), b"double light");
+    store(&mut client.transport, b"double dark");
+    assert_eq!(picture(&mut client, 2., true), b"double dark");
+    assert_eq!(picture(&mut client, 1., false), b"single light");
+    assert_eq!(picture(&mut client, 2., false), b"double light");
+    assert_eq!(picture(&mut client, 2., true), b"double dark");
+    store(&mut client.transport, b"no ratio");
+    assert_eq!(picture(&mut client, f32::NAN, false), b"no ratio");
+    assert_eq!(client.transport.requests().len(), 6);
 }
 
 #[test]

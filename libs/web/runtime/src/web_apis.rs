@@ -422,7 +422,7 @@ fn part(cx: &mut JsContext, t: JsValue, key: &str, location: bool) -> JsResult<J
     let (vm, h) = host_parts(cx)?;
     let u = if location {
         let target = crate::frame_proxy::resolve_location_ctx(vm, h, t)
-            .ok_or_else(|| vm.type_error("Incompatible DOM receiver"))?;
+            .ok_or_else(|| vm.type_error("Illegal invocation"))?;
         let caller = crate::frame_proxy::caller_context(vm, h);
         if !crate::frame_proxy::contexts_same_origin_domain(h, caller, target) {
             return Err(crate::frame_proxy::security_error_in_caller(vm, h, "Blocked reading a cross-origin Location property"));
@@ -501,7 +501,7 @@ pub(crate) fn location_target(vm: &mut Vm, h: &WebHost, old: &Url, base: &Url, k
 /// `location.reload()`.
 fn reload_location(cx: &mut JsContext, t: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
     let (vm, h) = host_parts(cx)?;
-    let target = crate::frame_proxy::resolve_location_ctx(vm, h, t).ok_or_else(|| vm.type_error("Incompatible DOM receiver"))?;
+    let target = crate::frame_proxy::resolve_location_ctx(vm, h, t).ok_or_else(|| vm.type_error("Illegal invocation"))?;
     let caller = crate::frame_proxy::caller_context(vm, h);
     if !crate::frame_proxy::contexts_same_origin_domain(h, caller, target) {
         return Err(crate::frame_proxy::security_error_in_caller(vm, h, "Blocked cross-origin Location.reload()"));
@@ -608,9 +608,9 @@ fn hyperlink_set(cx: &mut JsContext, t: JsValue, v: JsValue, key: &str) -> JsRes
 }
 
 fn set_url(cx: &mut JsContext, t: JsValue, v: JsValue, key: &str) -> JsResult<JsValue> {
+    let id = with_host(cx, |vm, h| h.receiver_id(vm, t, HostClass::Url))?;
     let input = cx.to_string(v)?;
     let (vm, h) = host_parts(cx)?;
-    let id = h.receiver_id(vm, t, HostClass::Url)?;
     if let Some(url) = rebuild_url(&h.host_urls[&id], key, &input) {
         h.host_params.insert(id, UrlSearchParams(url.search_params()));
         h.host_urls.insert(id, url);
@@ -621,13 +621,13 @@ fn set_url(cx: &mut JsContext, t: JsValue, v: JsValue, key: &str) -> JsResult<Js
 }
 
 fn params_op(cx: &mut JsContext, t: JsValue, a: &[JsValue], op: &str) -> JsResult<JsValue> {
+    let id = with_host(cx, |vm, h| h.receiver_id(vm, t, HostClass::UrlSearchParams))?;
     let required = match op {"sort"|"toString"|"size"=>0,"append"|"set"=>2,_=>1};
     if a.len()<required{return Err(cx.vm.type_error("Missing URLSearchParams argument"));}
-    let filter=if matches!(op,"delete"|"has") && !arg(a,1).is_undefined(){Some(cx.to_string(a[1])?)}else{None};
-    let k = if matches!(op, "sort" | "toString" | "size") { String::new() } else { cx.to_string(arg(a, 0))?.to_string() };
+    let k = if required == 0 { String::new() } else { cx.to_string(a[0])?.to_string() };
+    let filter = if matches!(op, "delete" | "has") && !arg(a, 1).is_undefined() { Some(cx.to_string(a[1])?) } else { None };
     let val = if matches!(op, "append" | "set") { cx.to_string(arg(a, 1))?.to_string() } else { String::new() };
     let (vm, h) = host_parts(cx)?;
-    let id = h.receiver_id(vm, t, HostClass::UrlSearchParams)?;
     let p = h.host_params.get_mut(&id).unwrap();
     match op {
         "get" => return Ok(p.get(&k).map_or(JsValue::NULL, |s| vm.new_string(s))),
@@ -957,14 +957,25 @@ impl PageSession {
     }
 }
 
-/// One operation on the area of `Storage` object `t`.
-fn storage_request(cx: &mut JsContext,t: JsValue,op: StorageOp) -> JsResult<StorageValue> {
+/// The document and area of the Storage receiver, independent of the calling realm.
+#[derive(Clone, Copy)]
+struct StorageArea {
+    doc: Option<NodeId>,
+    kind: crate::DevToolsStorageKind,
+}
+
+fn storage_area(cx: &mut JsContext, t: JsValue) -> JsResult<StorageArea> {
     let (vm, h) = host_parts(cx)?;
     // The id carries the document (`raw >> 1`, `0` = top-level) and the area (`raw & 1`).
     let raw=h.receiver_id(vm,t,HostClass::Storage)?;
     let doc=(raw>>1!=0).then(|| crate::shadow_js::node_id(raw>>1));
     let kind = if raw&1 == 0 { crate::DevToolsStorageKind::Local } else { crate::DevToolsStorageKind::Session };
-    h.storage_request(doc, kind, op).map_err(|e| match e {
+    Ok(StorageArea { doc, kind })
+}
+
+fn storage_request(cx: &mut JsContext, area: StorageArea, op: StorageOp) -> JsResult<StorageValue> {
+    let (vm, h) = host_parts(cx)?;
+    h.storage_request(area.doc, area.kind, op).map_err(|e| match e {
         StorageError::Denied => h.dom_exception(vm, "SecurityError", "Storage access denied"),
         StorageError::Quota => h.dom_exception(vm, "QuotaExceededError", "Storage quota exceeded"),
     })
@@ -978,40 +989,42 @@ fn storage_value(cx: &mut JsContext,value: StorageValue) -> JsValue {
     }
 }
 fn storage_op(cx: &mut JsContext,t: JsValue,a: &[JsValue],op: &str) -> JsResult<JsValue> {
-    let key=if matches!(op,"getItem"|"setItem"|"removeItem") {cx.to_string(arg(a,0))?.to_string()} else {String::new()};
-    let index=if op=="key" {cx.to_uint32(arg(a,0))? as usize} else {0};
-    let value=if op=="setItem" {cx.to_string(arg(a,1))?.to_string()} else {String::new()};
-    let request = match op {
-        "getItem" => StorageOp::Get(key), "key" => StorageOp::Key(index), "length" => StorageOp::Length,
-        "setItem" => StorageOp::Set(key, value), "removeItem" => StorageOp::Remove(key), _ => StorageOp::Clear,
+    let area = storage_area(cx, t)?;
+    let request = match (op, a) {
+        ("length", _) => StorageOp::Length,
+        ("clear", _) => StorageOp::Clear,
+        ("key", &[index, ..]) => StorageOp::Key(cx.to_uint32(index)? as usize),
+        ("getItem", &[key, ..]) => StorageOp::Get(cx.to_string(key)?.to_string()),
+        ("removeItem", &[key, ..]) => StorageOp::Remove(cx.to_string(key)?.to_string()),
+        ("setItem", &[key, value, ..]) => StorageOp::Set(cx.to_string(key)?.to_string(), cx.to_string(value)?.to_string()),
+        _ => return Err(cx.vm.type_error("Missing required Storage argument")),
     };
-    let result=storage_mutation(cx,t,request)?;
+    let result=storage_mutation(cx,area,request)?;
     Ok(storage_value(cx,result))
 }
 
 /// Runs a storage operation, queueing a `storage` event for each other window that shares
 /// the area when it changed something (HTML §12.2.4).
-fn storage_mutation(cx: &mut JsContext,t: JsValue,op: StorageOp) -> JsResult<StorageValue> {
+fn storage_mutation(cx: &mut JsContext, area: StorageArea, op: StorageOp) -> JsResult<StorageValue> {
+    // With no other window there is nobody to tell.
+    if with_host(cx, |_, h| Ok(h.frames.by_iframe.is_empty()))? { return storage_request(cx, area, op); }
     let (key,new) = match &op {
         StorageOp::Set(key,value) => (Some(key.clone()),Some(value.clone())),
         StorageOp::Remove(key) => (Some(key.clone()),None),
         StorageOp::Clear => (None,None),
-        _ => return storage_request(cx,t,op),
+        _ => return storage_request(cx,area,op),
     };
-    // With no other window there is nobody to tell.
-    let listening = with_host(cx,|_,h| Ok(!h.frames.by_iframe.is_empty()))?;
     let old = match &key {
-        Some(key) if listening => match storage_request(cx,t,StorageOp::Get(key.clone()))? {
+        Some(key) => match storage_request(cx,area,StorageOp::Get(key.clone()))? {
             StorageValue::Text(old) => old,
             _ => None,
         },
         _ => None,
     };
-    let result = storage_request(cx,t,op)?;
-    if listening && result == StorageValue::Changed(true) {
-        with_host(cx,|vm,h| {
-            let session = h.receiver_id(vm,t,HostClass::Storage)? & 1 != 0;
-            h.queue_storage_events(vm,session,StorageChange { key,old,new,url: String::new() });
+    let result = storage_request(cx,area,op)?;
+    if result == StorageValue::Changed(true) {
+        with_host(cx,|_,h| {
+            h.queue_storage_events(area,StorageChange { key,old,new,url: String::new() });
             Ok(())
         })?;
     }
@@ -1028,9 +1041,10 @@ pub(crate) struct StorageChange {
 }
 
 impl WebHost {
-    fn queue_storage_events(&mut self,vm: &mut Vm,session: bool,mut change: StorageChange) {
-        let source = crate::frame_proxy::caller_context(vm,self);
-        let Some(source_doc) = crate::frame_proxy::context_doc(self,source) else { return };
+    fn queue_storage_events(&mut self,area: StorageArea,mut change: StorageChange) {
+        let session = area.kind == crate::DevToolsStorageKind::Session;
+        let source_doc = area.doc.unwrap_or(self.page.doc);
+        let source = self.frames.frame_of_doc(source_doc);
         change.url = self.document_url(source_doc).to_string();
         let origin = self.document_origin(source_doc);
         let top = crate::frame_proxy::top_context_of(self,source);
@@ -1042,9 +1056,8 @@ impl WebHost {
                 && crate::frame_proxy::context_doc(self,ctx).is_some_and(|doc| self.is_active_doc(doc) && self.document_origin(doc).same_origin(&origin)))
             .collect();
         targets.sort_by_key(|ctx| ctx.map(|n| n.0));
-        let now = self.clock.now();
         for target in targets {
-            self.timers.schedule_storage_event(now,target,session,change.clone());
+            self.timers.schedule_storage_event(crate::frames::FrameTask::of(self,target),session,change.clone());
         }
     }
 }
@@ -1067,7 +1080,8 @@ fn named_item(cx: &mut JsContext,target: JsValue,key: JsValue) -> JsResult<Optio
     let property=cx.to_property_key(key)?;
     if cx.mop_has(target.as_obj().unwrap(),property)? {return Ok(None)}
     let name=cx.to_string(key)?.to_string();
-    Ok(match storage_request(cx,target,StorageOp::Get(name))? {
+    let area = storage_area(cx, target)?;
+    Ok(match storage_request(cx,area,StorageOp::Get(name))? {
         StorageValue::Text(Some(value)) => Some(cx.vm.new_string(&value)),
         _ => None,
     })
@@ -1075,7 +1089,8 @@ fn named_item(cx: &mut JsContext,target: JsValue,key: JsValue) -> JsResult<Optio
 fn set_item(cx: &mut JsContext,target: JsValue,key: JsValue,value: JsValue) -> JsResult<()> {
     let name=cx.to_string(key)?.to_string();
     let value=cx.to_string(value)?.to_string();
-    storage_mutation(cx,target,StorageOp::Set(name,value)).map(|_| ())
+    let area = storage_area(cx, target)?;
+    storage_mutation(cx,area,StorageOp::Set(name,value)).map(|_| ())
 }
 
 /// The proxy traps of a `Storage` object: its items are its properties.
@@ -1107,13 +1122,16 @@ pub(crate) fn build_storage_handler(vm: &mut Vm) -> ObjId {
         cx.mop_has(a[0].as_obj().unwrap(),key).map(JsValue::from_bool)
     });
     method(vm,handler,"deleteProperty",2,|cx,_,a| {
-        if named_item(cx,a[0],a[1])?.is_some() {
-            let name = cx.to_string(a[1])?.to_string();
-            storage_request(cx,a[0],StorageOp::Remove(name))?;
-            return Ok(JsValue::TRUE);
-        }
+        let target = a[0].as_obj().unwrap();
         let key = cx.to_property_key(a[1])?;
-        cx.mop_delete(a[0].as_obj().unwrap(),key).map(JsValue::from_bool)
+        if a[1].is_symbol() || cx.mop_has(target,key)? {
+            return cx.mop_delete(target,key).map(JsValue::from_bool);
+        }
+        // Removing an absent item is already a no-op, so no need to read it first.
+        let name = cx.to_string(a[1])?.to_string();
+        let area = storage_area(cx, a[0])?;
+        storage_mutation(cx,area,StorageOp::Remove(name))?;
+        Ok(JsValue::TRUE)
     });
     method(vm,handler,"getOwnPropertyDescriptor",2,|cx,t,a| {
         let Some(value) = named_item(cx,a[0],a[1])? else {
@@ -1144,7 +1162,8 @@ pub(crate) fn build_storage_handler(vm: &mut Vm) -> ObjId {
     method(vm,handler,"ownKeys",1,|cx,_,a| {
         let target = a[0].as_obj().unwrap();
         let mut keys = Vec::new();
-        if let StorageValue::Entries(entries) = storage_request(cx,a[0],StorageOp::Entries)? {
+        let area = storage_area(cx, a[0])?;
+        if let StorageValue::Entries(entries) = storage_request(cx,area,StorageOp::Entries)? {
             for (name,_) in entries {
                 let key = cx.vm.atoms.intern(&name);
                 if !cx.mop_has(target,key)? { keys.push(cx.vm.new_string(&name)); }
@@ -1158,8 +1177,9 @@ pub(crate) fn build_storage_handler(vm: &mut Vm) -> ObjId {
 }
 
 fn base64(cx: &mut JsContext,t: JsValue,a: &[JsValue],encode: bool) -> JsResult<JsValue> {
-    crate::window_attributes::receiver(cx, t, false)?;
-    let text=cx.to_string(arg(a,0))?;
+    crate::window_attributes::receiver(cx, t, true)?;
+    crate::dom_bindings::require_args(cx, a, 1)?;
+    let text=cx.to_string(a[0])?;
     let invalid=|cx: &mut JsContext| with_host(cx,|vm,h|Err(h.dom_exception(vm,"InvalidCharacterError","Invalid base64 or Latin-1 input")));
     if encode {
         cx.vm.check_alloc(text.len())?;

@@ -105,16 +105,7 @@ fn on<R>(cx: &mut JsContext<'_>, t: JsValue, f: impl FnOnce(&mut Vm, &mut WebHos
 }
 
 /// `getSelection()` of a document, or of the window it is in: `null` for one without a window.
-fn get_selection(cx: &mut JsContext<'_>, t: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
-    let (vm, h) = host_parts(cx)?;
-    let doc = match h.try_id(vm, t, HostClass::Node) {
-        Some(_) => h.document_receiver(vm, t)?,
-        None => {
-            let (frame, _) = crate::frame_proxy::require_same_origin_window(vm, h, t)?;
-            let Some(doc) = crate::frame_proxy::context_doc(h, frame) else { return Ok(JsValue::NULL); };
-            doc
-        }
-    };
+fn get_selection(vm: &mut Vm, h: &mut WebHost, doc: NodeId) -> JsResult<JsValue> {
     if doc != h.page.doc && h.frames.frame_of_doc(doc).is_none() { return Ok(JsValue::NULL); }
     if let Some(object) = h.frames.selections.by_doc.get(&doc).and_then(|s| s.object) { return Ok(JsValue::from_obj(object)); }
     let realm = h.doc_realm_id(doc);
@@ -211,7 +202,17 @@ fn delete_from_document(cx: &mut JsContext<'_>, t: JsValue, _: &[JsValue]) -> Js
 }
 
 pub(super) fn install(vm: &mut Vm, h: &WebHost) {
-    for owner in [vm.global, h.bootstrap_root_proto("Document")] { method(vm, owner, "getSelection", 0, get_selection); }
+    method(vm, vm.global, "getSelection", 0, |cx, t, _| {
+        let (vm, h) = host_parts(cx)?;
+        let (frame, _) = crate::frame_proxy::require_same_origin_window(vm, h, t)?;
+        let Some(doc) = crate::frame_proxy::context_doc(h, frame) else { return Ok(JsValue::NULL) };
+        get_selection(vm, h, doc)
+    });
+    method(vm, h.bootstrap_root_proto("Document"), "getSelection", 0, |cx, t, _| {
+        let (vm, h) = host_parts(cx)?;
+        let doc = h.document_receiver(vm, t)?;
+        get_selection(vm, h, doc)
+    });
     let s = h.bootstrap_root_proto("Selection");
     accessor(vm, s, "anchorNode", Some(|cx, t, _| end_node(cx, t, false)), None);
     accessor(vm, s, "anchorOffset", Some(|cx, t, _| end_offset(cx, t, false)), None);

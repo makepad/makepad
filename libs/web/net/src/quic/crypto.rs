@@ -55,7 +55,7 @@ enum Cipher {
 }
 #[derive(Clone)]
 enum HeaderKey {
-    Aes(Aes128),
+    Aes(Aes128, Option<crypto::Aes128Ecb>),
     Aes256(Aes256),
     ChaCha([u8; 32]),
 }
@@ -82,7 +82,7 @@ impl PacketKeys {
     pub fn from_traffic_secret(secret: &HashBuf, suite: Suite) -> Self {
         assert_eq!(secret.as_slice().len(), suite.tls().hash_len(), "traffic secret length");
         let hp = match suite {
-            Suite::Aes128 => HeaderKey::Aes(Aes128::new(&label(suite, secret, "quic hp"))),
+            Suite::Aes128 => HeaderKey::Aes(Aes128::new(&label(suite, secret, "quic hp")), makepad_web_net_aes::aes128_ecb()),
             Suite::Aes256 => HeaderKey::Aes256(Aes256::new(&label(suite, secret, "quic hp"))),
             Suite::ChaCha20 => HeaderKey::ChaCha(label(suite, secret, "quic hp")),
         };
@@ -95,7 +95,11 @@ impl PacketKeys {
                 if let Some(backend) = makepad_network::makepad_os_tls::aes128_gcm_backend() { aead.set_backend(backend); }
                 Cipher::Aes(aead)
             }
-            Suite::Aes256 => Cipher::Aes256(Aes256Gcm::new(&label(suite, &secret, "quic key"))),
+            Suite::Aes256 => {
+                let mut aead = Aes256Gcm::new(&label(suite, &secret, "quic key"));
+                if let Some(backend) = makepad_web_net_aes::aes256_gcm() { aead.set_backend(backend); }
+                Cipher::Aes256(aead)
+            }
             Suite::ChaCha20 => Cipher::ChaCha(ChaCha20Poly1305::new(&label(suite, &secret, "quic key"))),
         };
         Self { secret, suite, cipher, hp, iv: label(suite, &secret, "quic iv") }
@@ -113,7 +117,8 @@ impl PacketKeys {
     }
     pub fn mask(&self, sample: &[u8; 16]) -> [u8; 5] {
         match &self.hp {
-            HeaderKey::Aes(k) => k.encrypt_block(sample)[..5].try_into().unwrap(),
+            HeaderKey::Aes(k, Some(ecb)) => k.encrypt_block_with(sample, *ecb)[..5].try_into().unwrap(),
+            HeaderKey::Aes(k, None) => k.encrypt_block(sample)[..5].try_into().unwrap(),
             HeaderKey::Aes256(k) => k.encrypt_block(sample)[..5].try_into().unwrap(),
             HeaderKey::ChaCha(k) => chacha_mask(k, sample),
         }

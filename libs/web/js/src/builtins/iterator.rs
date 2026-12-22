@@ -227,13 +227,27 @@ impl JsContext<'_> {
     /// with that method. The values stay rooted until the calling native
     /// returns.
     pub fn iterable_to_list(&mut self, value: JsValue) -> JsResult<Option<Vec<JsValue>>> {
+        self.iterable_to_list_checked(value, |_, _| Ok(()))
+    }
+
+    /// Validate each member before advancing the iterator, closing on a conversion error.
+    pub fn iterable_to_list_checked(&mut self, value: JsValue,
+        mut check: impl FnMut(&mut Self, JsValue) -> JsResult<()>) -> JsResult<Option<Vec<JsValue>>> {
         if !value.is_object() { return Ok(None); }
         let method = self.get_v(value, Atom::SYM_ITERATOR)?;
         if method.is_nullish() { return Ok(None); }
         let iter = IteratorRecord::from_method(self, value, method)?;
         let mut list = Vec::new();
         while let Some(item) = iter.step(self)? {
-            list.push(self.root(item));
+            self.root(item);
+            if let Err(error) = check(self, item) {
+                if let JsException::Thrown(v) = error {
+                    self.root(v);
+                    close(self, iter.object, true)?;
+                }
+                return Err(error);
+            }
+            list.push(item);
         }
         Ok(Some(list))
     }

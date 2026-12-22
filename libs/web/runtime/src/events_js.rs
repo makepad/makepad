@@ -668,9 +668,15 @@ fn is_node(cx: &mut JsContext,t: JsValue) -> JsResult<bool> {
     with_host(cx,|vm,h| Ok(h.try_id(vm,t,HostClass::Node).is_some()))
 }
 fn listener(cx: &mut JsContext,t: JsValue,a: &[JsValue],add: bool) -> JsResult<JsValue> {
-    let kind = cx.to_string(arg(a,0))?.to_string();
+    // WebIDL checks the implementer before converting the event type or reading options.
+    enum Receiver { Object(u64), Dom(EventTargetKey) }
+    let receiver = with_host(cx, |vm, h| match target_id(vm, h, t) {
+        Some(id) => Ok(Receiver::Object(id)),
+        None => target(vm, h, t, true).map(Receiver::Dom),
+    })?;
+    crate::dom_bindings::require_args(cx, a, 2)?;
+    let kind = cx.to_string(a[0])?.to_string();
     let callback = arg(a,1);
-    if a.len() < 2 { return Err(cx.vm.type_error("Missing event listener")); }
     if !callback.is_nullish() && !callback.is_object() { return Err(cx.vm.type_error("Expected an EventListener")); }
     let opt = arg(a,2);
     let passive_raw = if add && opt.is_object() { member(cx, opt, "passive")? } else { JsValue::UNDEFINED };
@@ -681,34 +687,31 @@ fn listener(cx: &mut JsContext,t: JsValue,a: &[JsValue],add: bool) -> JsResult<J
     };
     let signal = if add { parse_signal_opt(cx,opt)? } else { None };
     let Some(f) = callback.as_obj() else {
-        // A null callback does nothing, on an EventTarget.
-        with_host(cx,|vm,h| {
-            if target_id(vm,h,t).is_none() { target(vm,h,t,true)?; }
-            Ok(())
-        })?;
         return Ok(JsValue::UNDEFINED);
     };
     let (vm, h) = host_parts(cx)?;
-    if let Some(target_id) = target_id(vm,h,t) {
-        let entry = h.host_event_targets.entry(target_id).or_default().iter().find(|l|
-            !l.handler && l.kind == kind && l.callback == f && l.options.capture == opts.capture);
-        if let Some(entry) = entry {
-            let id = entry.id;
-            if !add { remove_target_listener(h,target_id,id); }
-        } else if add {
-            let id = h.fresh_id();
-            let hook = if h.try_id(vm,t,HostClass::FileReader).is_some() {
-                AbortHook::RemoveReaderListener {reader_id:target_id, listener_id:id}
-            } else { AbortHook::RemoveTargetListener {target_id,listener_id:id} };
-            if signal.is_none_or(|sig| attach_abort_hook(h,sig,hook)) {
-                h.host_event_targets.get_mut(&target_id).unwrap().push(TargetListener {
-                    id,kind,callback:f,options:opts,handler:false,
-                });
+    let target = match receiver {
+        Receiver::Dom(target) => target,
+        Receiver::Object(target_id) => {
+            let entry = h.host_event_targets.entry(target_id).or_default().iter().find(|l|
+                !l.handler && l.kind == kind && l.callback == f && l.options.capture == opts.capture);
+            if let Some(entry) = entry {
+                let id = entry.id;
+                if !add { remove_target_listener(h,target_id,id); }
+            } else if add {
+                let id = h.fresh_id();
+                let hook = if h.try_id(vm,t,HostClass::FileReader).is_some() {
+                    AbortHook::RemoveReaderListener {reader_id:target_id, listener_id:id}
+                } else { AbortHook::RemoveTargetListener {target_id,listener_id:id} };
+                if signal.is_none_or(|sig| attach_abort_hook(h,sig,hook)) {
+                    h.host_event_targets.get_mut(&target_id).unwrap().push(TargetListener {
+                        id,kind,callback:f,options:opts,handler:false,
+                    });
+                }
             }
+            return Ok(JsValue::UNDEFINED);
         }
-        return Ok(JsValue::UNDEFINED);
-    }
-    let target = target(vm,h,t,true)?;
+    };
     let owner_frame = match target {
         EventTargetKey::TopWindow => None,
         EventTargetKey::FrameWindow(f) => Some(f),

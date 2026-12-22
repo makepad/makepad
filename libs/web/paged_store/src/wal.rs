@@ -273,23 +273,59 @@ impl Fold {
     }
 }
 
-fn authenticated(file: &dyn PageFile, generation: u64, uuid: &Uuid, start: u64, raw: u64, stride: u64) -> Result<Option<[u8;32]>> {
-    let mut sha = digest(uuid, generation);
-    let mut buf = [0; PAGE_SIZE];
-    let mut pos = 0;
-    while pos < raw-32 {
-        let n = (raw-32-pos).min(BLOCK) as usize;
-        file.read_exact_at(&mut buf[..n], start+pos)?;
-        sha.update(&buf[..n]);
-        pos += n as u64;
+// Each frame starts on a sector boundary. Keep the current authenticated
+// sector across the unaligned ID, page image, digest and padding reads.
+struct FrameReader<'a> {
+    file: &'a dyn PageFile,
+    pos: u64,
+    block: Page,
+    sha: Sha256,
+}
+
+impl<'a> FrameReader<'a> {
+    fn new(file: &'a dyn PageFile, start: u64, uuid: &Uuid, generation: u64) -> Self {
+        Self { file, pos: start, block: [0; PAGE_SIZE], sha: digest(uuid, generation) }
     }
-    let mut tip = [0;32];
-    file.read_exact_at(&mut tip, start+pos)?;
-    if sha.finish() != tip { return Ok(None) }
-    let pad = (stride-raw) as usize;
-    file.read_exact_at(&mut buf[..pad], start+raw)?;
-    check(zeros(&buf[..pad]), "WAL padding")?;
-    Ok(Some(tip))
+
+    fn read(&mut self, mut out: &mut [u8]) -> Result<()> {
+        if !self.file.prefers_full_blocks() {
+            self.file.read_exact_at(out, self.pos)?;
+            self.pos += out.len() as u64;
+            return Ok(())
+        }
+        while !out.is_empty() {
+            let at = (self.pos % BLOCK) as usize;
+            if at == 0 { self.file.read_exact_at(&mut self.block, self.pos)?; }
+            let count = out.len().min(PAGE_SIZE - at);
+            out[..count].copy_from_slice(&self.block[at..at + count]);
+            out = &mut out[count..];
+            self.pos += count as u64;
+        }
+        Ok(())
+    }
+
+    fn payload(&mut self, out: &mut [u8]) -> Result<()> {
+        self.read(out)?;
+        self.sha.update(out);
+        Ok(())
+    }
+
+    fn authenticated(mut self, tip_at: u64, end: u64) -> Result<Option<[u8;32]>> {
+        // Finish hashing even if decoding stopped at a malformed field.
+        // A torn final frame must still be distinguishable from corruption.
+        let mut buf = [0; PAGE_SIZE];
+        while self.pos < tip_at {
+            let n = (tip_at - self.pos).min(BLOCK) as usize;
+            self.payload(&mut buf[..n])?;
+        }
+        let mut tip = [0;32];
+        self.read(&mut tip)?;
+        if std::mem::take(&mut self.sha).finish() != tip { return Ok(None) }
+        let pad = (end - self.pos) as usize;
+        self.read(&mut buf[..pad])?;
+        check(zeros(&buf[..pad]), "WAL padding")?;
+        Ok(Some(tip))
+    }
 }
 
 enum Links {
@@ -326,18 +362,32 @@ fn validate_graph(mut graph: HashMap<u64, Links>, meta: &Meta, fold: &Fold) -> R
 
 fn read_frame(seg: &WalSegment, m: &Meta, start: u64, left: u64, fold: &mut Fold) -> Result<Option<Frame>> {
     if left < BLOCK { return Ok(None) }
+    let mut reader = FrameReader::new(&*seg.file, start, &m.uuid, seg.generation);
     let mut header = [0;112];
-    seg.file.read_exact_at(&mut header, start)?;
-    let h = &header;
-    if &h[..8] != FRAME_MAGIC { return Ok(None) }
-    let (raw, stride) = frame_size(h)?;
+    reader.payload(&mut header)?;
+    if &header[..8] != FRAME_MAGIC { return Ok(None) }
+    let (raw, stride) = frame_size(&header)?;
     if stride > left { return Ok(None) }
-    let Some(tip) = authenticated(&*seg.file, seg.generation, &m.uuid, start, raw, stride)? else { return Ok(None) };
+    // Nothing decoded can affect recovery until the whole frame authenticates.
+    // An I/O failure, including a rejected sector tag, is never a torn tail.
+    let decoded = match decode_frame(&mut reader, m, &header, start+stride) {
+        Err(StoreError::Io(e)) => return Err(e.into()),
+        result => result,
+    };
+    let Some(tip) = reader.authenticated(start+raw-32, start+stride)? else { return Ok(None) };
+    let (mut frame, graph) = decoded?;
+    frame.meta.tip = tip;
+    fold.fold_wal_freelist(&frame.delta)?;
+    validate_graph(graph, &frame.meta, fold)?;
+    Ok(Some(frame))
+}
+
+fn decode_frame(reader: &mut FrameReader<'_>, m: &Meta, h: &[u8;112], end: u64) -> Result<(Frame, HashMap<u64, Links>)> {
     check(get32(h, 8) <= 1 && zeros(&h[12..16]) && zeros(&h[84..88]) && zeros(&h[96..])
         && m.tx_id.checked_add(1) == Some(get64(h, 16)), "WAL sequence or flags")?;
     let mut meta = Meta {
         tx_id: get64(h, 16), data_root: get64(h, 32), next_page_id: get64(h, 40),
-        live_kv_bytes: get64(h, 48), live_blob_bytes: get64(h, 56), tip, ..m.clone()
+        live_kv_bytes: get64(h, 48), live_blob_bytes: get64(h, 56), ..m.clone()
     };
     let n = get32(h, 64) as u64;
     let freed_count = get32(h, 68) as u64;
@@ -347,19 +397,15 @@ fn read_frame(seg: &WalSegment, m: &Meta, start: u64, left: u64, fold: &mut Fold
     check(inline <= TAG_CAP && popped_count <= n && popped_count <= m.next_page_id - 2
         && next >= m.next_page_id && next - m.next_page_id <= n - popped_count + freed_count
         && n + freed_count <= next - 2, "WAL counts")?;
-    let mut pos = start+112;
     let mut buf = [0; PAGE_SIZE];
-    seg.file.read_exact_at(&mut buf[..inline], pos)?;
+    reader.payload(&mut buf[..inline])?;
     meta.decode_tag(get64(h, 24), get32(h, 76), get64(h, 88), &buf[..inline])?;
-    pos += inline as u64;
     let mut ids = |count: u64| -> Result<Vec<u64>> {
         let mut out = Vec::new();
-        let batch = if seg.file.prefers_full_blocks() { BLOCK } else { 8 };
         let mut bytes = count * 8;
         while bytes > 0 {
-            let n = bytes.min(batch);
-            seg.file.read_exact_at(&mut buf[..n as usize], pos)?;
-            pos += n;
+            let n = bytes.min(BLOCK);
+            reader.payload(&mut buf[..n as usize])?;
             bytes -= n;
             for id in buf[..n as usize].chunks_exact(8) {
                 out.push(u64::from_le_bytes(id.try_into().unwrap()));
@@ -376,11 +422,11 @@ fn read_frame(seg: &WalSegment, m: &Meta, start: u64, left: u64, fold: &mut Fold
     let mut graph = HashMap::new();
     for _ in 0..n {
         let mut id = [0;8];
-        seg.file.read_exact_at(&mut id, pos)?;
-        pos += 8;
+        reader.payload(&mut id)?;
         let id = u64::from_le_bytes(id);
         check(seen.insert(id) && (id >= m.next_page_id || borrowed.remove(&id)), "WAL allocation")?;
-        seg.file.read_exact_at(&mut buf, pos)?;
+        let pos = reader.pos;
+        reader.payload(&mut buf)?;
         validate(&buf, &m.uuid, id, meta.tx_id, next)?;
         check(buf[0] != 4 && get64(&buf, 8) == meta.tx_id, "WAL page type or tx")?;
         let links = if buf[0] == 3 {
@@ -390,23 +436,21 @@ fn read_frame(seg: &WalSegment, m: &Meta, start: u64, left: u64, fold: &mut Fold
         };
         graph.insert(id, links);
         pages.push((id, pos));
-        pos += BLOCK;
     }
     check(borrowed.is_empty() && seen.range(m.next_page_id..next).count() as u64 == next-m.next_page_id,
         "WAL allocation holes")?;
     let delta = Delta { tx_id: meta.tx_id, next, freed, popped };
-    fold.fold_wal_freelist(&delta)?;
-    validate_graph(graph, &meta, fold)?;
-    Ok(Some(Frame { meta, pages, delta, end: start+stride }))
+    Ok((Frame { meta, pages, delta, end }, graph))
 }
 
 fn has_later_frame(file: &dyn PageFile, generation: u64, uuid: &Uuid, mut offset: u64, len: u64) -> Result<bool> {
     let mut header = [0;112];
     while len.saturating_sub(offset) >= BLOCK {
-        file.read_exact_at(&mut header, offset)?;
+        let mut reader = FrameReader::new(file, offset, uuid, generation);
+        reader.payload(&mut header)?;
         if &header[..8] == FRAME_MAGIC {
             let (raw, stride) = frame_size(&header)?;
-            if stride <= len-offset && authenticated(file, generation, uuid, offset, raw, stride)?.is_some() {
+            if stride <= len-offset && reader.authenticated(offset+raw-32, offset+stride)?.is_some() {
                 return Ok(true)
             }
         }

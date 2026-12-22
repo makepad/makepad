@@ -32,6 +32,7 @@ script_mod! {
         color_fade_active: mod.browser_theme.toolbar
         color_fade_hover: mod.browser_theme.tab_hover
         color_fade_frame: mod.browser_theme.frame
+        color_tab_ground: mod.browser_theme.tab_ground
 
         // Active tab: rounded top corners + smooth concave outward bottom
         // fillets seamlessly fusing into the toolbar surface below.
@@ -69,6 +70,17 @@ script_mod! {
         // Inactive hovered tab: Chrome Refresh floating rounded pill (8px corners).
         draw_tab_hover +: {
             color: uniform(mod.browser_theme.tab_hover)
+            pixel: fn() {
+                let sdf = Sdf2d.viewport_px(self.pos * self.rect_size, 0.0)
+                sdf.box(0.0, 0.0, self.rect_size.x, self.rect_size.y, 4.0)
+                sdf.fill(self.color)
+                return sdf.result
+            }
+        }
+        // What an inactive tab and the new-tab glyph stand on over a system
+        // title bar (`Palette::title_bar`); not drawn on Chrome's own frame.
+        draw_tab_ground +: {
+            color: uniform(mod.browser_theme.tab_ground)
             pixel: fn() {
                 let sdf = Sdf2d.viewport_px(self.pos * self.rect_size, 0.0)
                 sdf.box(0.0, 0.0, self.rect_size.x, self.rect_size.y, 4.0)
@@ -203,6 +215,8 @@ pub struct TabStrip {
     #[live]
     draw_tab_hover: DrawQuad,
     #[live]
+    draw_tab_ground: DrawQuad,
+    #[live]
     draw_circle_hover: DrawQuad,
     #[live]
     draw_sep: DrawQuad,
@@ -240,6 +254,8 @@ pub struct TabStrip {
     color_fade_hover: Vec4f,
     #[live]
     color_fade_frame: Vec4f,
+    #[live]
+    color_tab_ground: Vec4f,
     #[rust]
     tabs: Vec<TabSummary>,
     #[rust]
@@ -359,15 +375,15 @@ impl TabStrip {
                 },
             );
         } else {
+            // Floating rounded pill inset slightly from edges and 4px above toolbar.
+            let pill = Rect {
+                pos: dvec2(x + 2.0, content_y),
+                size: dvec2((tab_width - 4.0).max(1.0), content_h),
+            };
             if hovered {
-                // Floating rounded pill inset slightly from edges and 4px above toolbar.
-                self.draw_tab_hover.draw_abs(
-                    cx,
-                    Rect {
-                        pos: dvec2(x + 2.0, content_y),
-                        size: dvec2((tab_width - 4.0).max(1.0), content_h),
-                    },
-                );
+                self.draw_tab_hover.draw_abs(cx, pill);
+            } else if self.color_tab_ground.w > 0.0 {
+                self.draw_tab_ground.draw_abs(cx, pill);
             }
             if show_sep_after {
                 let sep_h = 16.0;
@@ -487,6 +503,8 @@ impl TabStrip {
                     self.color_fade_active
                 } else if hovered {
                     self.color_fade_hover
+                } else if self.color_tab_ground.w > 0.0 {
+                    self.color_tab_ground
                 } else {
                     self.color_fade_frame
                 };
@@ -660,6 +678,9 @@ impl Widget for TabStrip {
             ),
             size: dvec2(Self::PLUS_SIZE, Self::PLUS_SIZE),
         };
+        if self.color_tab_ground.w > 0.0 {
+            self.draw_tab_ground.draw_abs(cx, plus_rect);
+        }
         if self.hover_plus {
             self.draw_circle_hover.draw_abs(cx, plus_rect);
         }

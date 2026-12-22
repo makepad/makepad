@@ -134,6 +134,7 @@ impl LinkAsker<'_> {
             destination, referrer: self.referrer.clone(),
             referrer_policy: link.param("referrerpolicy").and_then(ReferrerPolicy::parse_token).unwrap_or(self.referrer_policy),
             user_activated: false, embedder_policy: self.embedder_policy,
+            ..Default::default()
         };
         let priority = if destination == RequestDestination::Image { FetchPriority::Normal } else { FetchPriority::RenderBlocking };
         Some((job, meta, redirects, priority))
@@ -327,6 +328,7 @@ impl PageSession {
                 destination, referrer: h.document_referrer_url(doc),
                 referrer_policy: tag.attr("referrerpolicy").and_then(ReferrerPolicy::parse_token).unwrap_or(policy.referrer),
                 user_activated: false, embedder_policy: h.document_coep(doc),
+                ..Default::default()
             };
             let blocking = matches!(destination, RequestDestination::Style | RequestDestination::Font)
                 || destination == RequestDestination::Script && !module && tag.attr("async").is_none() && tag.attr("defer").is_none();
@@ -382,7 +384,7 @@ impl PageSession {
         let redirects = self.host.csp(doc).map(|csp| crate::csp::RedirectCheck::new(csp, &check));
         let fetch_id = FetchId(self.handle());
         let meta = FetchMetadata { destination, referrer: job.referrer, referrer_policy: job.referrer_policy, user_activated: false,
-            embedder_policy: job.embedder_policy };
+            embedder_policy: job.embedder_policy, ..Default::default() };
         let request = FetchJob {
             fetch_id, nav_id: self.nav_id, kind: ResourceKind::JsFetch { fetch_id: job.id, stream_body: false, cache: job.cache },
             url: job.url, origin: Some(job.origin), allow_file: false, method: job.method, headers: job.headers, body: job.body,

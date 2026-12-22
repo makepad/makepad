@@ -6,12 +6,17 @@ use std::sync::Arc;
 
 pub(crate) struct Reader<'a>(pub &'a [u8]);
 impl<'a> Reader<'a> {
+    #[inline(always)]
+    #[cfg_attr(relax, relax::no_panic, relax::no_alloc)]
+    #[cfg_attr(relax, relax::ensures(Ok(s) => s.len() == n))]
     pub fn take(&mut self, n: usize) -> Result<&'a [u8]> {
         let (head, rest) = self.0.split_at_checked(n).ok_or(malformed!("unexpected end"))?;
         self.0 = rest;
         Ok(head)
     }
+    #[cfg_attr(relax, relax::no_panic, relax::no_alloc)]
     pub fn byte(&mut self) -> Result<u8> { Ok(self.take(1)?[0]) }
+    #[cfg_attr(relax, relax::no_panic, relax::no_alloc)]
     pub fn array<const N: usize>(&mut self) -> Result<[u8; N]> { Ok(self.take(N)?.try_into().unwrap()) }
     fn leb(&mut self, bits: u32, signed: bool) -> Result<u64> {
         let mut out = 0u64;

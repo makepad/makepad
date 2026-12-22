@@ -9,7 +9,7 @@
 //! at most the policy's node bound. Both run on a worker thread in [`crate::StaticHtmlView`].
 
 use crate::css_sanitize::sanitize_stylesheet;
-use crate::policy::{InlineResources, StaticHtmlPolicy};
+use crate::policy::{ColorSchemeMode, InlineResources, StaticHtmlPolicy};
 use crate::sanitize::{sanitize, SafeData, SafeDoc, SafeElement, SafeNode};
 use makepad_web_css::{
     marker_text, parse_stylesheet, ComputedStyle, Display, Overflow, PseudoState, SelectorElement, StyleEngine, ViewportCtx,
@@ -29,6 +29,7 @@ const ALT_TEXT_ID: u32 = 0x8000_0000;
 pub struct PreparedHtml {
     doc: SafeDoc,
     engine: StyleEngine,
+    color_scheme: ColorSchemeMode,
 }
 
 impl PreparedHtml {
@@ -45,7 +46,7 @@ impl PreparedHtml {
             }
         }
         engine.set_presentational_hints(parse_stylesheet(&presentational_hints(&doc)));
-        Self { doc, engine }
+        Self { doc, engine, color_scheme: policy.color_scheme }
     }
 
     pub fn doc(&self) -> &SafeDoc {
@@ -56,9 +57,14 @@ impl PreparedHtml {
     /// root `height: 100%` see; with `fit`, the result's viewport is then the whole document's
     /// height, for a view as tall as its content.
     pub fn layout(&self, viewport: Size, dpi: f32, fit: bool, measurer: &mut dyn TextMeasurer) -> (PaintableTree, DisplayList) {
-        let vp = ViewportCtx { width: viewport.width, height: viewport.height, dpi, dark_mode: false };
+        self.layout_with_scheme(viewport, dpi, fit, measurer, self.color_scheme)
+    }
+
+    fn layout_with_scheme(&self, viewport: Size, dpi: f32, fit: bool, measurer: &mut dyn TextMeasurer, scheme: ColorSchemeMode) -> (PaintableTree, DisplayList) {
+        let vp = ViewportCtx { width: viewport.width, height: viewport.height, dpi, dark_mode: scheme != ColorSchemeMode::Original };
         let mut builder = Builder { doc: &self.doc, engine: &self.engine, vp, counters: Vec::new() };
-        let root = builder.node(0, None).unwrap_or_else(|| LayoutInputNode::element(1, "html", ComputedStyle::default(), Vec::new()));
+        let mut root = builder.node(0, None).unwrap_or_else(|| LayoutInputNode::element(1, "html", ComputedStyle::default(), Vec::new()));
+        crate::colors::adapt(&mut root, scheme);
         let mut tree = compute_layout(&root, viewport, measurer);
         if fit {
             tree.viewport = Size::new(viewport.width, tree.content_size.height.max(1.0).ceil());
@@ -68,10 +74,10 @@ impl PreparedHtml {
     }
 
     pub(crate) fn into_document(
-        self: Arc<Self>, viewport: Size, dpi: f32, fit: bool, measurer: &mut dyn TextMeasurer,
+        self: Arc<Self>, viewport: Size, dpi: f32, fit: bool, measurer: &mut dyn TextMeasurer, color_scheme: ColorSchemeMode,
     ) -> StaticHtmlDocument {
-        let (tree, display_list) = self.layout(viewport, dpi, fit, measurer);
-        StaticHtmlDocument { prepared: self, tree, display_list }
+        let (tree, display_list) = self.layout_with_scheme(viewport, dpi, fit, measurer, color_scheme);
+        StaticHtmlDocument { prepared: self, tree, display_list, color_scheme }
     }
 
     /// The kept node behind a layout id.
@@ -96,6 +102,7 @@ impl PreparedHtml {
 /// A laid-out document: its tree for hit tests and selection, the display list drawn from it,
 /// and the prepared document it came from (pictures, links, what was blocked).
 pub struct StaticHtmlDocument {
+    pub color_scheme: ColorSchemeMode,
     pub prepared: Arc<PreparedHtml>,
     pub tree: PaintableTree,
     pub display_list: DisplayList,
@@ -116,7 +123,7 @@ impl StaticHtmlDocument {
     pub fn render(html: &str, base_css: &str, inline: &InlineResources, policy: &StaticHtmlPolicy,
         viewport: Size, measurer: &mut dyn TextMeasurer) -> Self {
         let prepared = Arc::new(PreparedHtml::new(html, base_css, inline, policy));
-        prepared.into_document(viewport, 1.0, false, measurer)
+        prepared.into_document(viewport, 1.0, false, measurer, policy.color_scheme)
     }
 
     pub fn blocked_remote_resources(&self) -> usize {
@@ -255,7 +262,7 @@ impl StaticHtmlDocument {
         let mut ranges = Vec::new();
         if let Some((a, b)) = range {
             let (start, end) = (a.min(b), a.max(b));
-            let style = Arc::new(selection_style());
+            let style = Arc::new(selection_style(self.color_scheme));
             for (key, run) in self.runs() {
                 let Some((from, to)) = span_of(key, run, start, end) else { continue };
                 let lo = if from == 0 { run.rect.x } else { self.x_at(run, from, measurer) };
@@ -301,11 +308,14 @@ fn span_of(key: (u32, u32, u32), run: &TextFragment, start: TextPos, end: TextPo
     (to > from).then_some((from, to))
 }
 
-/// The selection's paint: a light blue ground under the text, the text's own colour kept.
-fn selection_style() -> ComputedStyle {
+/// Tint the ground under selected text, keeping the text's own colour.
+fn selection_style(scheme: ColorSchemeMode) -> ComputedStyle {
     let mut style = ComputedStyle::default();
     style.box_style.inherits_color = true;
-    style.box_style.paint_mut().background_color = Color { r: 0x9e, g: 0xc8, b: 0xfb, a: 0xb0 };
+    style.box_style.paint_mut().background_color = match scheme {
+        ColorSchemeMode::Original => Color::rgba(0x9e, 0xc8, 0xfb, 0xb0),
+        ColorSchemeMode::AutoDark { accent: [r, g, b], .. } => Color::rgba(r, g, b, 0x55),
+    };
     style
 }
 

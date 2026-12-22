@@ -93,8 +93,13 @@ fn screen_details_recheck_grants_and_forget_detached_windows() {
         [info === again, info instanceof ScreenDetails, panel instanceof ScreenDetailed, panel instanceof Screen,
          Object.isFrozen(info.screens), info.screens[0] === panel, panel.width === screen.width,
          panel.availHeight === screen.availHeight, panel.devicePixelRatio === devicePixelRatio,
-         child.currentScreen === child.screens[0], child !== info].every(Boolean)
+         panel.availTop === screen.availTop, panel.orientation instanceof ScreenOrientation,
+         !ScreenDetailed.prototype.hasOwnProperty('width'), child.currentScreen === child.screens[0], child !== info].every(Boolean)
     "#), "true");
+    assert_eq!(eval(&mut page, r#"
+        const left = Object.getOwnPropertyDescriptor(ScreenDetailed.prototype, 'left').get;
+        [screen, Object.create(panel)].map(t => { try { return left.call(t) } catch (e) { return e.message } }).join()
+    "#), "Illegal invocation,Illegal invocation");
     eval(&mut page, "f.remove()");
     assert_eq!(eval(&mut page, "child.currentScreen === null && child.screens.length === 0"), "true");
     page.set_permission("window-management", Some(false)).unwrap();

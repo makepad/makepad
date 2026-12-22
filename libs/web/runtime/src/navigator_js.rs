@@ -373,14 +373,17 @@ fn csi(cx: &mut JsContext, _: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
 }
 
 /// The language tags of an `Accept-Language` value, best first.
-fn languages(accept_language: &str) -> Vec<&str> {
-    accept_language.split(',').filter_map(|t| t.split(';').next()).map(str::trim).filter(|t| !t.is_empty()).collect()
+pub(crate) fn languages(accept_language: &str) -> Vec<&str> {
+    let mut tags: Vec<_> = accept_language.split(',').filter_map(|t| t.split(';').next())
+        .map(str::trim).filter(|t| !t.is_empty() && *t != "*").collect();
+    if tags.is_empty() { tags.push("en-US"); }
+    tags
 }
 
 
 /// The frozen `navigator.languages` array, made in the current realm.
-pub(crate) fn language_array(vm: &mut Vm, accept_language: &str) -> ObjId {
-    let tags = languages(accept_language).iter().map(|l| vm.new_string(l)).collect();
+fn language_array(vm: &mut Vm, languages: &[&str]) -> ObjId {
+    let tags = languages.iter().map(|l| vm.new_string(l)).collect();
     let tags = vm.new_array(tags);
     vm.freeze_object(tags);
     tags
@@ -453,12 +456,12 @@ fn install_navigator(vm: &mut Vm, h: &mut WebHost) {
         ("userAgent", ua), ("appVersion", ua.strip_prefix("Mozilla/").unwrap_or(ua)),
         ("vendor", vendor), ("vendorSub", ""), ("platform", "MacIntel"), ("appName", "Netscape"),
         ("appCodeName", "Mozilla"), ("product", "Gecko"), ("productSub", "20030107"),
-        ("language", langs.first().copied().unwrap_or("en-US")),
+        ("language", langs[0]),
     ] {
         let value = vm.new_string(value);
         navigator_getter(vm, h, name, value);
     }
-    let tags = language_array(vm, &accept_language);
+    let tags = language_array(vm, &langs);
     navigator_getter(vm, h, "languages", JsValue::from_obj(tags));
     for (key, on) in [("cookieEnabled", true), ("onLine", true), ("webdriver", false), ("pdfViewerEnabled", true)] {
         navigator_getter(vm, h, key, JsValue::from_bool(on));
@@ -478,7 +481,10 @@ fn install_navigator(vm: &mut Vm, h: &mut WebHost) {
     crate::webauthn_js::install(vm, h);
     install_pdf_plugins(vm, h);
     install_user_activation(vm, h);
-    method(vm, proto, "javaEnabled", 0, |_, _, _| Ok(JsValue::FALSE));
+    method(vm, proto, "javaEnabled", 0, |cx, t, _| with_host(cx, |vm, h| {
+        navigator_doc(vm, h, t)?;
+        Ok(JsValue::FALSE)
+    }));
     method(vm, proto, "sendBeacon", 1, send_beacon);
     // A tab the user opened has no opener; the realm of a child frame copies this too.
     field(vm, vm.global, "opener", JsValue::NULL);

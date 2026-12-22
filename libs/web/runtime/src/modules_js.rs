@@ -694,6 +694,7 @@ impl PageSession {
                     destination: crate::fetch_worker::destination(kind), referrer: self.host.document_referrer_url(doc),
                     referrer_policy: self.host.document_referrer_policy(doc), user_activated: false,
                     embedder_policy: self.host.document_coep(doc),
+                    ..Default::default()
                 };
                 self.worker.submit_with_meta(job, meta, None, None)
             }

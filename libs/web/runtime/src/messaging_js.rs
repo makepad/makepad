@@ -12,7 +12,7 @@ use crate::events_js::LiveEvent;
 use crate::frames::FrameTask;
 use crate::js_host::{accessor, arg, field, method, prop, host_parts, with_host, HostClass, WebHost};
 use crate::session::{Events, PageSession};
-use crate::structured_wire::{deserialize_message, serialize_with_transfer, PortId, WirePayload};
+use crate::structured_wire::{deserialize_message, serialize_transfers, PortId, WirePayload};
 use crate::js_host::NO_CLASS;
 use crate::WakeFn;
 use makepad_js::error::JsResult;
@@ -278,6 +278,7 @@ pub(crate) struct MessagingState {
     hub: Option<Arc<PortHub>>,
     pub(crate) wake: Option<WakeFn>,
     pub(crate) class_token: HostClassId,
+    channel_class: HostClassId,
     ports: HashMap<u64, LocalPort>,
     by_port: HashMap<PortId, u64>,
     tokens: HashMap<u64, Owner>,
@@ -285,7 +286,7 @@ pub(crate) struct MessagingState {
 
 impl Default for MessagingState {
     fn default() -> Self {
-        Self { hub: None, wake: None, class_token: NO_CLASS, ports: HashMap::new(), by_port: HashMap::new(), tokens: HashMap::new() }
+        Self { hub: None, wake: None, class_token: NO_CLASS, channel_class: NO_CLASS, ports: HashMap::new(), by_port: HashMap::new(), tokens: HashMap::new() }
     }
 }
 
@@ -525,19 +526,17 @@ pub(crate) fn frozen_ports(vm: &mut Vm, ports: &[JsValue]) -> JsValue {
 pub(crate) fn install(vm: &mut Vm, h: &mut WebHost) {
     let m = &mut h.sub.wiz.msg;
     m.class_token = vm.register_host_class("WizHandle");
+    m.channel_class = vm.register_host_class("MessageChannel");
     m.hub = Some(h.config.port_hub.clone().unwrap_or_else(PortHub::new));
     m.wake = h.config.wake.clone();
-    define_interface(vm, h, "MessageChannel", "", message_channel);
+    let channel = define_interface(vm, h, "MessageChannel", "", message_channel);
+    accessor(vm, channel, "port1", Some(|cx, t, _| channel_port(cx, t, 0)), None);
+    accessor(vm, channel, "port2", Some(|cx, t, _| channel_port(cx, t, 1)), None);
     let port = define_interface(vm, h, "MessagePort", "EventTarget", illegal);
     method(vm, port, "postMessage", 1, port_post);
     method(vm, port, "start", 0, |cx, t, _| set_port(cx, t, true));
     method(vm, port, "close", 0, |cx, t, _| set_port(cx, t, false));
-    accessor(vm, port, "onmessage", Some(|cx, t, _| crate::events_js::idl(cx, t, "message", None)), Some(|cx, t, a| {
-        crate::events_js::idl(cx, t, "message", Some(arg(a, 0)))?;
-        if cx.vm.is_callable(arg(a, 0)) { set_port(cx, t, true)?; }
-        Ok(JsValue::UNDEFINED)
-    }));
-    crate::events_js::event_handlers!(vm, port; "messageerror");
+    crate::events_js::event_handlers!(vm, port, port_handler; "message", "messageerror");
     crate::frame_proxy::install_origin(vm, h);
     crate::broadcast_hub::install(vm, h);
     crate::perf_observer_js::install(vm, h);
@@ -548,16 +547,30 @@ fn message_channel(cx: &mut JsContext, _: JsValue, _: &[JsValue]) -> JsResult<Js
     let proto = new_proto(cx, "MessageChannel")?;
     let (vm, h) = host_parts(cx)?;
     let (a, b) = PortEndpoint::pair(None, None);
-    let obj = vm.alloc_ordinary(Some(proto));
-    vm.temp_roots.push(JsValue::from_obj(obj));
     let owner = message_owner(vm, h);
-    for (key, id) in [("port1", a), ("port2", b)] {
-        let port = new_port(vm, h, id, false, owner);
-        let key = vm.atoms.intern(key);
-        vm.define_value(obj, key, port, PropFlags(PropFlags::ENUMERABLE | PropFlags::CONFIGURABLE));
-    }
+    let first = new_port(vm, h, a, false, owner);
+    vm.temp_roots.push(first);
+    let second = new_port(vm, h, b, false, owner);
+    let obj = vm.alloc_host_object(Some(proto), h.sub.wiz.msg.channel_class, 0, vec![first, second]);
     vm.temp_roots.pop();
     Ok(JsValue::from_obj(obj))
+}
+
+fn channel_port(cx: &mut JsContext, t: JsValue, index: usize) -> JsResult<JsValue> {
+    let (vm, h) = host_parts(cx)?;
+    if dyn_id(vm, t, h.sub.wiz.msg.channel_class).is_none() {
+        return Err(vm.type_error("Illegal invocation"));
+    }
+    Ok(crate::js_host::internal(vm, t, index))
+}
+
+fn port_handler(cx: &mut JsContext, t: JsValue, kind: &str, set: Option<JsValue>) -> JsResult<JsValue> {
+    with_host(cx, |vm, h| port_tid(vm, h, t))?;
+    let result = crate::events_js::idl(cx, t, kind, set)?;
+    if kind == "message" && set.is_some_and(|handler| cx.vm.is_callable(handler)) {
+        set_port(cx, t, true)?;
+    }
+    Ok(result)
 }
 
 fn port_tid(vm: &mut Vm, h: &WebHost, t: JsValue) -> JsResult<u64> {
@@ -579,10 +592,25 @@ fn set_port(cx: &mut JsContext, t: JsValue, on: bool) -> JsResult<JsValue> {
     Ok(JsValue::UNDEFINED)
 }
 
-/// The transfer list of `postMessage(message, transfer)` or `postMessage(message, { transfer })`.
-pub(crate) fn transfer_arg(cx: &mut JsContext, second: JsValue) -> JsResult<JsValue> {
-    if !second.is_object() || !cx.get_v(second, Atom::SYM_ITERATOR)?.is_undefined() { return Ok(second); }
-    prop(cx, second, "transfer")
+fn transfer_member(cx: &mut JsContext, item: JsValue) -> JsResult<()> {
+    if item.is_object() { Ok(()) } else { Err(cx.vm.type_error("Expected a transferable object")) }
+}
+
+/// WebIDL sequence<object>. Each member stays rooted until the native call returns,
+/// even when an iterator yielded a fresh object and the message runs getters.
+pub(crate) fn transfer_sequence(cx: &mut JsContext, list: JsValue) -> JsResult<Vec<JsValue>> {
+    if list.is_undefined() { return Ok(Vec::new()); }
+    cx.root(list);
+    cx.iterable_to_list_checked(list, transfer_member)?.ok_or_else(|| cx.vm.type_error("Expected a transfer list"))
+}
+
+/// Resolve the sequence / dictionary overload without looking up @@iterator twice.
+pub(crate) fn transfer_arg(cx: &mut JsContext, second: JsValue) -> JsResult<Vec<JsValue>> {
+    if second.is_nullish() { return Ok(Vec::new()); }
+    if !second.is_object() { return Err(cx.vm.type_error("Expected a transfer list or options")); }
+    if let Some(items) = cx.iterable_to_list_checked(second, transfer_member)? { return Ok(items); }
+    let list = prop(cx, second, "transfer")?;
+    transfer_sequence(cx, list)
 }
 
 fn port_post(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
@@ -590,8 +618,9 @@ fn port_post(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue>
         let tid = port_tid(vm, h, t)?;
         Ok((tid, h.sub.wiz.msg.ports[&tid].endpoint.as_ref().map(|p| p.id)))
     })?;
+    if a.is_empty() { return Err(cx.vm.type_error("postMessage requires at least 1 argument")); }
     let transfer = transfer_arg(cx, arg(a, 1))?;
-    let payload = serialize_with_transfer(cx, arg(a, 0), transfer, id)?;
+    let payload = serialize_transfers(cx, a[0], &transfer, id)?;
     let (_, h) = host_parts(cx)?;
     // A getter in the message may have closed or transferred the sender.
     if let Some(endpoint) = h.sub.wiz.msg.ports.get(&tid).filter(|p| h.frame_task_live(p.owner)).and_then(|p| p.endpoint.as_ref()) {

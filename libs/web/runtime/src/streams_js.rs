@@ -290,7 +290,7 @@ fn byob_locked(cx: &mut JsContext, sid: u64) -> JsResult<bool> {
 fn controller_sid(cx: &mut JsContext, ctrl: JsValue, byte: bool) -> JsResult<u64> {
     let (vm, h) = host_parts(cx)?;
     let sid = h.receiver_id(vm, ctrl, HostClass::ReadableStreamController)?;
-    if h.host_streams.get(&sid).is_none_or(|s| s.byte_stream != byte) { return Err(vm.type_error("Incompatible DOM receiver")); }
+    if h.host_streams.get(&sid).is_none_or(|s| s.byte_stream != byte) { return Err(vm.type_error("Illegal invocation")); }
     Ok(sid)
 }
 
@@ -310,7 +310,7 @@ fn reader_closed(cx: &mut JsContext, t: JsValue, byob: bool) -> JsResult<JsValue
         let id = h.receiver_id(vm, t, HostClass::ReadableStreamReader)?;
         match h.host_stream_readers.get(&id) {
             Some(r) if r.byob == byob => Ok(r.closed.value()),
-            _ => Err(vm.type_error("Incompatible DOM receiver")),
+            _ => Err(vm.type_error("Illegal invocation")),
         }
     });
     or_rejected(cx, found)
@@ -925,7 +925,7 @@ fn locked_stream(cx: &mut JsContext, reader: JsValue, byob: bool) -> JsResult<u6
     let rid = h.receiver_id(vm, reader, HostClass::ReadableStreamReader)?;
     match h.host_stream_readers.get(&rid) {
         Some(r) if r.byob == byob => r.stream_id.ok_or_else(|| vm.type_error("Reader has released its lock")),
-        _ => Err(vm.type_error("Incompatible DOM receiver")),
+        _ => Err(vm.type_error("Illegal invocation")),
     }
 }
 
@@ -1925,10 +1925,10 @@ fn strategy_slot(cx: &mut JsContext, t: JsValue, kind: usize) -> JsResult<(JsVal
         Some((makepad_js::object::SlotValue::Data(v), _)) => {
             match v.as_obj().and_then(|a| vm.array_elements(a)) {
                 Some(&[k, hwm, size]) if k.as_number() == Some(kind as f64) => Ok((hwm, size)),
-                _ => Err(vm.type_error("Incompatible DOM receiver")),
+                _ => Err(vm.type_error("Illegal invocation")),
             }
         }
-        _ => Err(vm.type_error("Incompatible DOM receiver")),
+        _ => Err(vm.type_error("Illegal invocation")),
     }
 }
 

@@ -23,7 +23,7 @@ use std::rc::Rc;
 pub(crate) struct PristineObj {
     pub proto: Option<ObjId>,
     pub props: Vec<(Atom, SlotValue, PropFlags)>,
-    pub array_elems: Option<Vec<JsValue>>,
+    pub extensible: bool,
     pub host_internal: Option<Vec<JsValue>>,
 }
 
@@ -46,9 +46,6 @@ impl PristineObj {
             tr.mark_obj(p);
         }
         trace_properties(tr, &self.props);
-        if let Some(elems) = &self.array_elems {
-            for &v in elems { tr.mark_value(v); }
-        }
         if let Some(slots) = &self.host_internal {
             for &v in slots { tr.mark_value(v); }
         }
@@ -123,17 +120,7 @@ pub(crate) fn snapshot_pristine_webidl(vm: &mut Vm, h: &mut WebHost) {
                 }
             }
         }
-        let array_elems = if is_array {
-            let elems = vm.dense_elements(src).cloned();
-            if let Some(es) = &elems {
-                for &v in es {
-                    if let Some(o) = v.as_obj() { stack.push((o, depth + 1)); }
-                }
-            }
-            elems
-        } else {
-            None
-        };
+        let extensible = vm.heap.obj(src).extensible();
         let host_internal = if is_host {
             let slots = vm.host_internal(src).map(|s| s.to_vec());
             if let Some(ss) = &slots {
@@ -145,7 +132,7 @@ pub(crate) fn snapshot_pristine_webidl(vm: &mut Vm, h: &mut WebHost) {
         } else {
             None
         };
-        objs.insert(src, PristineObj { proto, props, array_elems, host_internal });
+        objs.insert(src, PristineObj { proto, props, extensible, host_internal });
     }
     h.frames.pristine_objs = objs;
     h.frames.pristine_root_props = root_props;
@@ -164,9 +151,8 @@ pub(crate) struct IsolatedRealm {
     pub intrinsic_keys: Vec<Atom>,
     pub iframe: NodeId,
     pub doc: NodeId,
-    /// This window's `navigator` values and `screen.orientation`.
+    /// This window's `navigator` values.
     pub nav_slots: Vec<JsValue>,
-    pub screen_orientation: Option<ObjId>,
     /// The page's WebGL prototypes, each with this realm's copy.
     #[cfg(feature = "webgl")]
     pub webgl_protos: Vec<(ObjId, ObjId)>,
@@ -194,9 +180,6 @@ impl IsolatedRealm {
         }
         for &v in &self.nav_slots {
             tr.mark_value(v);
-        }
-        if let Some(o) = self.screen_orientation {
-            tr.mark_obj(o);
         }
         #[cfg(feature = "webgl")]
         for &(_, copy) in &self.webgl_protos {
@@ -1551,18 +1534,10 @@ impl RealmCloner<'_> {
             let dst = vm.new_array(Vec::new());
             vm.temp_roots.push(JsValue::from_obj(dst));
             self.memo.insert(src, dst);
-            let elems = self
-                .pristine
-                .get(&src)
-                .and_then(|s| s.array_elems.clone())
-                .or_else(|| vm.dense_elements(src).cloned());
-            if let Some(elems) = elems {
-                let cloned: Vec<JsValue> = elems.into_iter().map(|v| self.clone_value(vm, v, depth + 1)).collect();
-                if let Some(dst_elems) = vm.dense_elements_mut(dst) {
-                    *dst_elems = cloned;
-                }
-                vm.sync_array_len(dst);
-            }
+            // Own descriptors include dense indices, frozen indices and length.
+            self.clone_own_props(vm, src, dst, false, depth);
+            let extensible = self.pristine.get(&src).map_or_else(|| vm.heap.obj(src).extensible(), |s| s.extensible);
+            vm.set_object_extensible(dst, extensible);
             return dst;
         }
 
@@ -1611,6 +1586,7 @@ pub(crate) fn ensure_isolated_realm(cx: &mut JsContext<'_>, origin: &Origin, ifr
             let realm0_win_props_proxy = vm.object_proto(h.bootstrap_root_proto("Window"));
             let r0_intrinsics = h.intrinsics.unwrap();
 
+            let time_origin = h.clock.coarsened_now();
             let (realm_id, base_global) = vm.create_realm_id();
             vm.switch_realm(realm_id);
             let mark = vm.temp_roots.len();
@@ -1691,18 +1667,13 @@ pub(crate) fn ensure_isolated_realm(cx: &mut JsContext<'_>, origin: &Origin, ifr
             // Every window has its own of each object; host state behind them stays shared.
             let own_slots: Vec<usize> = (0..nav_slots.len()).filter(|&i| nav_slots[i].is_object()).collect();
             for &i in &own_slots {
-                let source = h.nav_slots[i];
-                nav_slots[i] = if vm.is_array(source) {
-                    // `languages`: frozen, so made anew rather than cloned.
-                    JsValue::from_obj(crate::navigator_js::language_array(vm, &h.config.accept_language))
-                } else {
-                    cloner.clone_value(vm, source, 0)
-                };
+                nav_slots[i] = cloner.clone_value(vm, h.nav_slots[i], 0);
                 vm.temp_roots.push(nav_slots[i]);
             }
-            let orientation_proto = h.screen_orientation.and_then(|o| vm.object_proto(o))
-                .map(|p| cloner.clone_obj(vm, p, 0));
             let cloned = cloner.memo;
+            let orientation = window_event_target(vm, h, new_protos["ScreenOrientation"], doc).1;
+            let screen = h.alloc_with_proto(vm, crate::js_host::HostClass::Screen, new_protos["Screen"], 0, vec![orientation]);
+            field(vm, base_global, "screen", screen);
 
             // A cloned event target would share its source's listeners.
             for i in own_slots {
@@ -1713,13 +1684,11 @@ pub(crate) fn ensure_isolated_realm(cx: &mut JsContext<'_>, origin: &Origin, ifr
                 }
             }
 
-            // This window's own `performance`, its time origin now.
+            // The new window's clock includes realm setup.
             if let Some(&proto) = new_protos.get("Performance") {
                 let (id, performance) = window_event_target(vm, h, proto, doc);
                 field(vm, base_global, "performance", performance);
-                // Its navigation started before this window existed: one clock step at least.
-                let offset = h.clock.coarsened_now() - 0.125;
-                h.sub.wiz.perf.add_window(id, realm_id, offset);
+                h.sub.wiz.perf.add_window(id, realm_id, time_origin);
             }
 
             // Root the cloned bindings before running any script, including the rAF factory.
@@ -1734,15 +1703,10 @@ pub(crate) fn ensure_isolated_realm(cx: &mut JsContext<'_>, origin: &Origin, ifr
                 iframe,
                 doc,
                 nav_slots,
-                screen_orientation: None,
                 #[cfg(feature = "webgl")]
                 webgl_protos: Vec::new(),
             });
             for proto in [vm.realm.object_proto, vm.realm.function_proto] { crate::frames::anchor_realm(vm, h, proto, realm_id); }
-            if let Some(proto) = orientation_proto {
-                let orientation = window_event_target(vm, h, proto, doc).1;
-                h.frames.isolated_realms.get_mut(&realm_id).unwrap().screen_orientation = orientation.as_obj();
-            }
             crate::subtle_js::install_realm(vm, h, |o| cloned.get(&o).copied());
             #[cfg(feature = "wasm")]
             h.sub.wasm.install_realm(realm_id, |o| cloned.get(&o).copied());

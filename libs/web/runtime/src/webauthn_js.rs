@@ -2,7 +2,7 @@
 //! The window checks the caller and snapshots all inputs. Only owned, validated
 //! data crosses to the authenticator, on the frame-bound crypto worker queue.
 use crate::fetch_js::Capability;
-use crate::js_host::{accessor, arg, field, internal, method, prop, host_parts, with_host, WebHost};
+use crate::js_host::{accessor, arg, field, internal, method, own, prop, host_parts, with_host, WebHost};
 use crate::messaging_js::{define_interface, illegal};
 use crate::navigator_js::{navigator_doc, CREDENTIALS};
 use crate::web_apis::for_each_iterable;
@@ -144,6 +144,12 @@ pub(crate) fn install(vm: &mut Vm, h: &mut WebHost) {
     method(vm, container, "create", 0, |cx, t, args| invoke(cx, t, arg(args, 0), true));
     method(vm, container, "get", 0, |cx, t, args| invoke(cx, t, arg(args, 0), false));
     method(vm, pk, "getClientExtensionResults", 0, |cx, _, _| Ok(JsValue::from_obj(cx.vm.new_object())));
+    // Sites probe these before offering passkeys. No platform authenticator or conditional
+    // (autofill) mediation is offered, so they fall back to their other sign-in.
+    let class = own(vm, pk, "constructor").as_obj().expect("PublicKeyCredential constructor");
+    method(vm, class, "isUserVerifyingPlatformAuthenticatorAvailable", 0, |cx, _, _| Capability::from_result(cx, Ok(JsValue::FALSE)));
+    method(vm, class, "isConditionalMediationAvailable", 0, |cx, _, _| Capability::from_result(cx, Ok(JsValue::FALSE)));
+    method(vm, class, "getClientCapabilities", 0, client_capabilities);
     method(vm, att, "getAuthenticatorData", 0, |cx, t, _| response_slot(cx, t, 0));
     method(vm, att, "getPublicKey", 0, |cx, t, _| response_slot(cx, t, 1));
     method(vm, att, "getPublicKeyAlgorithm", 0, |cx, t, _| {
@@ -154,6 +160,18 @@ pub(crate) fn install(vm: &mut Vm, h: &mut WebHost) {
         response_slot(cx, t, 0)?;
         Ok(JsValue::from_obj(cx.vm.new_array(vec![])))
     });
+}
+
+/// `PublicKeyCredential.getClientCapabilities()`: every capability of WebAuthn Level 3, in key
+/// order, and none supported (no hybrid transport, signals, related origins or extensions).
+fn client_capabilities(cx: &mut JsContext, _: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
+    const CAPABILITIES: [&str; 9] = ["conditionalCreate", "conditionalGet", "hybridTransport",
+        "passkeyPlatformAuthenticator", "relatedOrigins", "signalAllAcceptedCredentials",
+        "signalCurrentUserDetails", "signalUnknownCredential", "userVerifyingPlatformAuthenticator"];
+    let record = cx.vm.new_object();
+    cx.root(JsValue::from_obj(record));
+    for key in CAPABILITIES { field(cx.vm, record, key, JsValue::FALSE); }
+    Capability::from_result(cx, Ok(JsValue::from_obj(record)))
 }
 
 fn response_slot(cx: &mut JsContext, t: JsValue, i: usize) -> JsResult<JsValue> {

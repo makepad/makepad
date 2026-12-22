@@ -793,6 +793,65 @@ mod tests {
     }
 
     #[test]
+    fn distant_seek_waits_for_both_tracks_and_can_be_superseded() {
+        use crate::mse_engine::CodedFrame;
+        const SEC: i64 = 1_000_000_000;
+        let mut page = PageSession::new(Size::new(640., 360.), RuntimeConfig::default());
+        let h = &mut page.host;
+        let node = h.page.dom.create_element(Namespace::Html, "video");
+        let mut ms = MediaSourceState::new(1, 0, 0);
+        ms.ready_state = MediaSourceReadyState::Open;
+        ms.change_duration(634.601).unwrap();
+        let append = |track: &mut TrackBuffer, start, end| {
+            let frame = CodedFrame {
+                dts_ns: start, pts_ns: start, duration_ns: end - start, discard_padding_ns: 0,
+                is_keyframe: true, config_gen: 1, bytes: vec![0],
+            };
+            track.append_frames(vec![frame], 0, 0, i64::MAX, start).unwrap();
+        };
+        let mut sb = SourceBufferState::new(1, String::new(), ContainerKind::Fmp4, 0, 0);
+        sb.init_received = true;
+        for (slot, end) in [(&mut sb.video_track, 59_981_000_001), (&mut sb.audio_track, 62_199_999_999)] {
+            let mut track = TrackBuffer::new(100);
+            append(&mut track, 0, end);
+            *slot = Some((1, track));
+        }
+        ms.source_buffers.push(sb);
+        let p = ensure_player(h, node);
+        p.progressive_ms = Some(ms);
+        (p.paused, p.fired_playing, p.ready_state) = (false, true, HAVE_ENOUGH_DATA);
+        let step = |h: &mut WebHost| step_one_player(h, node, &mut Vec::new(), false);
+        let far = 190.477009556;
+        seek_media(h, node, far);
+        step(h);
+        h.clock.advance(Duration::from_secs(9));
+        step(h);
+        let p = &h.media_playback.players[&node];
+        assert_eq!((p.current_time(), p.ready_state, p.seek_generation), (far, HAVE_METADATA, 1));
+        assert!(p.seeking && p.needs_seek_preroll && !p.pending_seek_flush);
+        assert_eq!(h.media_playback.pending_node_events, [(node, "seeking"), (node, "timeupdate"), (node, "waiting")]);
+
+        seek_media(h, node, 15.0);
+        step(h);
+        let p = &h.media_playback.players[&node];
+        assert_eq!((p.current_time(), p.seeking, p.ready_state), (15.0, false, HAVE_ENOUGH_DATA));
+        seek_media(h, node, 393.438);
+        step(h);
+        let sb = &mut ensure_player(h, node).progressive_ms.as_mut().unwrap().source_buffers[0];
+        append(&mut sb.video_track.as_mut().unwrap().1, 390 * SEC, 395 * SEC);
+        step(h);
+        assert!(h.media_playback.players[&node].seeking);
+        let sb = &mut ensure_player(h, node).progressive_ms.as_mut().unwrap().source_buffers[0];
+        append(&mut sb.audio_track.as_mut().unwrap().1, 392 * SEC, 396 * SEC);
+        step(h);
+        let p = &h.media_playback.players[&node];
+        assert_eq!((p.current_time(), p.seeking, p.ready_state, p.seek_generation), (393.438, false, HAVE_ENOUGH_DATA, 3));
+        h.clock.advance(Duration::from_millis(100));
+        step(h);
+        assert_eq!(h.media_playback.players[&node].current_time_ns, 393_538_000_000);
+    }
+
+    #[test]
     fn unbuffered_gap_freezes_playback_and_waits_once_until_refilled() {
         let mut page = PageSession::new(Size::new(640., 360.), RuntimeConfig::default());
         let h = &mut page.host;
@@ -908,6 +967,7 @@ mod tests {
         let mut display = schedule.take().expect("the lead's end for the display");
         assert!(!copy.active() && copy.take().is_none(), "an end is taken once, through any clone");
         // The page runs one 500 ms task. Only the display ticks, at 60 Hz.
+        assert_eq!(player.time_for_script(0), 0.0);
         let mut shown = Vec::new();
         for tick in 1..=30u64 {
             let now_ns = host_ns_at(start + Duration::from_nanos(tick * 1_000_000_000 / 60));
@@ -924,6 +984,8 @@ mod tests {
         assert_eq!(shown, [2, 3, 4, 5, 6, 7], "every picture of the lead, in order, none skipped");
         assert_eq!(player.display_time_ns(), 250_000_000);
         assert_eq!(player.current_time(), 0.0, "the running script still sees the official position");
+        assert_eq!(player.time_for_script(0), 0.0);
+        assert_eq!(player.time_for_script(1), 0.25, "the next task sees the displayed picture before a media step");
         assert!(display.retired() && display.next_due_ns(0, None).is_none(), "the lead is used up: the page refills it");
         assert_eq!(player.video_frame_counts(), (7, 0), "the page counts what the display showed");
     }

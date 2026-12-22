@@ -183,6 +183,19 @@ impl Utf16Builder {
         }
     }
 
+    /// Append a span from encode_source_utf16 without losing literal surrogates.
+    pub(crate) fn push_source(&mut self, src: &str, surrogates: &[(usize, u16)], start: usize, end: usize) {
+        let first = surrogates.partition_point(|&(at, _)| at < start);
+        let mut pos = start;
+        for &(at, unit) in &surrogates[first..] {
+            if at >= end { break; }
+            self.push_str(&src[pos..at]);
+            self.push_code_unit(unit);
+            pos = at + char::REPLACEMENT_CHARACTER.len_utf8();
+        }
+        self.push_str(&src[pos..end]);
+    }
+
     pub(crate) fn push_code_unit(&mut self, unit: u16) {
         if !is_surrogate(unit) {
             if let Some(c) = char::from_u32(unit as u32) {
@@ -274,21 +287,8 @@ pub(crate) fn slice_with_surrogates(src: &str, surrogates: &[(usize, u16)], star
     if surrogates.is_empty() {
         return LiteralStr::Utf8(Rc::from(&src[start..end]));
     }
-    let first = surrogates.partition_point(|&(at, _)| at < start);
-    if first >= surrogates.len() || surrogates[first].0 >= end {
-        return LiteralStr::Utf8(Rc::from(&src[start..end]));
-    }
     let mut out = Utf16Builder::new();
-    let mut pos = start;
-    for &(at, unit) in &surrogates[first..] {
-        if at >= end {
-            break;
-        }
-        out.push_str(&src[pos..at]);
-        out.push_code_unit(unit);
-        pos = at + '\u{FFFD}'.len_utf8();
-    }
-    out.push_str(&src[pos..end]);
+    out.push_source(src, surrogates, start, end);
     out.finish()
 }
 

@@ -17,6 +17,9 @@ pub struct Lexer<'a> {
     at_line_start: bool,
 }
 
+/// A string literal that reaches a line break or the end of the source: V8's message, with what was wrong.
+const UNTERMINATED_STRING: &str = "Invalid or unexpected token: unterminated string literal";
+
 fn is_line_terminator(c: char) -> bool {
     matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}')
 }
@@ -432,10 +435,10 @@ impl<'a> Lexer<'a> {
         let mut out = crate::wtf16::Utf16Builder::new();
         loop {
             let pos = self.pos;
-            let Some(c) = self.bump() else { return self.err("Unterminated string literal") };
+            let Some(c) = self.bump() else { return self.err(UNTERMINATED_STRING) };
             match c {
                 c if c == quote => break,
-                '\n' | '\r' => return self.err("Unterminated string literal"),
+                '\n' | '\r' => return self.err(UNTERMINATED_STRING),
                 '\\' => {
                     self.escape(&mut out, false, strict_error)?;
                 }
@@ -453,7 +456,7 @@ impl<'a> Lexer<'a> {
     }
 
     fn escape(&mut self, out: &mut crate::wtf16::Utf16Builder, template: bool, strict_error: &mut Option<&'static str>) -> Result<(), ParseError> {
-        let Some(e) = self.bump() else { return self.err("Unterminated string literal") };
+        let Some(e) = self.bump() else { return self.err(UNTERMINATED_STRING) };
         match e {
             'n' => out.push_char('\n'),
             't' => out.push_char('\t'),

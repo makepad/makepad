@@ -97,12 +97,12 @@ impl<T> Mailbox<T> {
     }
 }
 
-pub(crate) fn serialize(cx: &mut JsContext, value: JsValue, transfer: JsValue, allow_shared: bool) -> JsResult<WorkerPayload> {
+pub(crate) fn serialize(cx: &mut JsContext, value: JsValue, transfer: Vec<JsValue>, allow_shared: bool) -> JsResult<WorkerPayload> {
     // Getters may drop the last script reference and collect during this send.
     // Keep the worker's shared wrappers alive for exactly the serialization turn.
     let mark = cx.root_mark();
     for buffer in cx.vm.shared_buffers() { cx.root(JsValue::from_obj(buffer)); }
-    let wire = serialize_for_worker(cx, value, transfer, allow_shared);
+    let wire = serialize_for_worker(cx, value, &transfer, allow_shared);
     cx.root_reset(mark);
     Ok(WorkerPayload { wire: wire? })
 }

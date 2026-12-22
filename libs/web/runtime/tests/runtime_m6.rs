@@ -1,5 +1,5 @@
 use makepad_web_net::{MockTransport, NetError, NetLimits, NetTransport, RawHttpRequest, RawHttpResponse, Url};
-use makepad_web_runtime::{PageSession, RuntimeConfig, RuntimeEvent};
+use makepad_web_runtime::{NavigationInitiator, PageSession, PopupAction, RuntimeConfig, RuntimeEvent};
 use makepad_web_types::{FixedTextMeasurer, PageCommand, PageEvent, Size};
 use std::collections::HashMap;
 use std::sync::{mpsc, Arc, Mutex};
@@ -619,6 +619,157 @@ fn script_open_preserves_the_initiators_referrer_and_fetch_site_in_a_new_tab() {
     assert!(events.iter().any(|e| matches!(e, RuntimeEvent::OpenUrl { url, new_tab: false, .. } if url == "https://page.test/#here")));
     assert_eq!(source.collect(events).as_deref(), Some("true"));
     assert_eq!(source.eval("try {window.open('file:///example.html')} catch (e) {e.name}"), "SecurityError");
+}
+
+/// Runs `source` and returns its value with what the page asked of the browser.
+fn ask(tab: &mut Tab, source: &str) -> (String, Vec<(String, bool, NavigationInitiator)>) {
+    let events = tab.page.handle_command(PageCommand::EvalJs { id: 1, source: source.into() }, &mut FixedTextMeasurer);
+    let asked = events.iter().filter_map(|e| match e {
+        RuntimeEvent::OpenUrl { url, new_tab, initiator } => Some((url.clone(), *new_tab, initiator.clone())),
+        _ => None,
+    }).collect();
+    (tab.collect(events).expect("evaluated"), asked)
+}
+
+/// A page with a browser route for replies, as a tab of the browser is.
+fn placed_page(html: &str) -> Tab {
+    let mut tab = Site::default().tab(RuntimeConfig { frame_responses: Some(Arc::default()), ..Default::default() });
+    tab.load(BASE, html);
+    tab
+}
+
+fn header<'a>(request: &'a RawHttpRequest, name: &str) -> Option<&'a str> {
+    request.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+}
+
+#[test]
+fn popup_location_navigates_across_origins_but_never_reads_back() {
+    // HTML §7.2.3: another origin may set `location` and `location.href` and call `replace()`,
+    // and reads nothing of where the window is.
+    let mut opener = placed_page("<title>Relying party</title>");
+    let (opened, asked) = ask(&mut opener, "var w = window.open('https://idp.test/start', 'oauth'); typeof w.location");
+    assert_eq!(opened, "object");
+    let [open] = &asked[..] else { panic!("{asked:?}") };
+    assert_eq!((open.0.as_str(), open.1), ("https://idp.test/start", true));
+    let proxy = open.2.popup_proxy_id.expect("a placed page keeps a proxy");
+    let (_, moves) = ask(&mut opener, "w.location = 'https://idp.test/authorize'; w.location.href = '/back';
+        var back = [w.location.href, w.location.pathname, String(w.location)].join(); w.location.replace('https://idp.test/done')");
+    assert_eq!(opener.eval("back"), "https://page.test/back,/back,https://page.test/back", "the same origin reads its own address");
+    let asked: Vec<_> = moves.iter().map(|(url, new_tab, i)| (url.as_str(), *new_tab, i.popup_action.clone(), i.popup_proxy_id)).collect();
+    assert_eq!(asked, [
+        ("https://idp.test/authorize", false, PopupAction::Navigate, Some(proxy)),
+        ("https://page.test/back", false, PopupAction::Navigate, Some(proxy)),
+        ("https://idp.test/done", false, PopupAction::Replace, Some(proxy)),
+    ]);
+    let (read, asked) = ask(&mut opener, "['href', 'origin', 'pathname', 'search', 'hash'].map(k => { try { return w.location[k] } catch (e) { return e.name } })
+        .concat([() => w.location.toString(), () => w.location.assign('/again')].map(f => { try { return f() } catch (e) { return e.name } })).join()");
+    assert_eq!(read, ["SecurityError"; 7].join(","));
+    assert!(asked.is_empty(), "a refused read navigates nothing: {asked:?}");
+    let (_, asked) = ask(&mut opener, "w.location.href = 'javascript:alert(1)'; w.close(); w.location = 'https://idp.test/late'");
+    assert!(asked.iter().all(|(_, _, i)| i.popup_action == PopupAction::Close), "nothing runs in or reaches a closed window: {asked:?}");
+
+    // The browser hands each request to the popup's tab: a new entry, then one in its place.
+    let mut site = Site::default();
+    for url in ["https://idp.test/start", "https://idp.test/authorize", "https://idp.test/done"] {
+        site.route(url, 200, &[("Content-Type", "text/html")], b"<title>IdP</title>");
+    }
+    let mut popup = site.tab(RuntimeConfig::default());
+    for (url, _, initiator) in [open, &moves[0], &moves[2]] {
+        let events = popup.page.open_from(url, initiator.clone(), &mut FixedTextMeasurer);
+        popup.collect(events);
+        popup.idle();
+    }
+    assert_eq!(popup.eval("[location.href, history.length, name, opener !== null].join()"), "https://idp.test/done,2,oauth,true");
+    let requests = popup.mock.requests();
+    assert_eq!(requests.len(), 3);
+    for request in &requests {
+        assert_eq!((header(request, "Referer"), header(request, "Sec-Fetch-Site")), (Some(BASE), Some("cross-site")), "{}", request.url);
+    }
+    opener.clean();
+    popup.clean();
+}
+
+#[test]
+fn form_posts_into_a_named_or_new_window_carry_their_body() {
+    // An OIDC `form_post` / SAML sign-in: a hidden form POSTs into a window that script named.
+    let mut opener = placed_page(r#"
+        <form id=sso method=post action="https://idp.test/acs" target=sso_win>
+            <input type=hidden name=SAMLResponse value="a b&c"><input type=hidden name=RelayState value="/home"></form>
+        <form id=file method=post enctype=multipart/form-data action="https://idp.test/upload" target=sso_win>
+            <input type=hidden name=part value=one></form>
+        <form id=blank method=post enctype=text/plain action="https://idp.test/plain" target=_blank>
+            <input type=hidden name=k value=v></form>"#);
+    let (_, asked) = ask(&mut opener, "var w = window.open('', 'sso_win'); document.getElementById('sso').submit()");
+    let [(blank, true, named), (acs, true, posted)] = &asked[..] else { panic!("{asked:?}") };
+    assert_eq!((blank.as_str(), acs.as_str(), posted.target.as_str()), ("about:blank", "https://idp.test/acs", "sso_win"));
+    assert_eq!(posted.popup_proxy_id, named.popup_proxy_id, "the POST goes to the window that has the name");
+    assert!(!posted.noopener && posted.popup_action == PopupAction::Open);
+    let (_, file) = ask(&mut opener, "document.getElementById('file').submit()");
+    let (_, plain) = ask(&mut opener, "document.getElementById('blank').submit()");
+    let [(_, true, plain_initiator)] = &plain[..] else { panic!("{plain:?}") };
+    assert!(plain_initiator.noopener && plain_initiator.popup_proxy_id.is_none(), "target=_blank withholds the opener");
+
+    let mut site = Site::default();
+    for path in ["https://idp.test/acs", "https://idp.test/upload", "https://idp.test/plain"] {
+        let mut response = RawHttpResponse::new(200, b"<title>Signed in</title>".as_slice());
+        response.headers.push(("Content-Type".into(), "text/html".into()));
+        site.mock.insert("POST", &Url::parse(path).unwrap(), response);
+    }
+    let mut popup = site.tab(RuntimeConfig::default());
+    for (url, _, initiator) in [&asked[1], &file[0], &plain[0]] {
+        let events = popup.page.open_from(url, initiator.clone(), &mut FixedTextMeasurer);
+        popup.collect(events);
+        popup.idle();
+    }
+    let requests = popup.mock.requests();
+    let [acs, upload, text] = &requests[..] else { panic!("{requests:?}") };
+    for request in [acs, upload, text] {
+        assert_eq!((request.method.as_str(), header(request, "Origin"), header(request, "Referer")),
+            ("POST", Some("https://page.test"), Some(BASE)), "{}", request.url);
+    }
+    assert_eq!(header(acs, "Content-Type"), Some("application/x-www-form-urlencoded"));
+    assert_eq!(String::from_utf8_lossy(&acs.body), "SAMLResponse=a+b%26c&RelayState=%2Fhome");
+    let boundary = header(upload, "Content-Type").and_then(|t| t.strip_prefix("multipart/form-data; boundary=")).expect("multipart");
+    let body = String::from_utf8_lossy(&upload.body);
+    assert!(body.starts_with(&format!("--{boundary}\r\n")) && body.contains("name=\"part\"\r\n\r\none\r\n"), "{body}");
+    assert!(header(text, "Content-Type").is_some_and(|t| t.starts_with("text/plain")));
+    assert_eq!(text.body, b"k=v\r\n");
+    opener.clean();
+    popup.clean();
+}
+
+#[test]
+fn window_close_asks_the_browser_for_its_own_tab_when_the_caller_may_navigate_it() {
+    let mut tab = Site::default().page(r#"<iframe id=boxed sandbox="allow-scripts allow-same-origin" srcdoc="<p>boxed"></iframe>
+        <iframe id=plain srcdoc="<p>plain"></iframe>"#);
+    tab.idle();
+    let mut closes = |source: &str| {
+        let (_, asked) = ask(&mut tab, source);
+        asked.iter().filter(|(url, new_tab, i)| url.is_empty() && !new_tab && i.popup_action == PopupAction::Close
+            && i.popup_proxy_id.is_none()).count()
+    };
+    // The browser closes the tab only if a page opened it, which it alone knows.
+    assert_eq!(closes("window.close(); window.closed"), 1);
+    assert_eq!(closes("document.getElementById('plain').contentWindow.eval('top.close()')"), 1);
+    assert_eq!(closes("document.getElementById('boxed').contentWindow.eval('top.close()')"), 0, "a sandboxed frame may not navigate its top");
+    tab.clean();
+}
+
+#[test]
+fn passkey_capability_probes_resolve_without_a_platform_authenticator() {
+    // WebAuthn Level 3 §5.1: sign-in pages ask these before they offer a passkey.
+    let mut tab = Site::default().page("<title>Sign in</title>");
+    tab.eval("var probes; Promise.all([PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable(),
+        PublicKeyCredential.isConditionalMediationAvailable(), PublicKeyCredential.getClientCapabilities()]).then(r => probes = r)");
+    tab.until("probes !== undefined");
+    assert_eq!(tab.eval("[probes[0], probes[1], Object.entries(probes[2]).map(e => e.join(':'))].join('|')"),
+        "false|false|conditionalCreate:false,conditionalGet:false,hybridTransport:false,passkeyPlatformAuthenticator:false,\
+        relatedOrigins:false,signalAllAcceptedCredentials:false,signalCurrentUserDetails:false,signalUnknownCredential:false,\
+        userVerifyingPlatformAuthenticator:false");
+    assert_eq!(tab.eval("PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable.length"), "0");
+    tab.load("http://page.test/", "<title>Plain</title>");
+    assert_eq!(tab.eval("typeof PublicKeyCredential"), "undefined", "only a secure context has passkeys");
+    tab.clean();
 }
 
 #[test]

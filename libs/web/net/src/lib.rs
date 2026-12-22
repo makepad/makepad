@@ -48,7 +48,7 @@ pub use ws::{WsLimits, WsError, WsHandshakeRequest, WsHandshakeResponse, WsMessa
     WsStream, WsTransport, SocketWsTransport, WsConnection};
 
 pub use client::{
-    compute_referrer, is_potentially_trustworthy, ClientProfile, ReferrerPolicy, RequestDestination,
+    ClientDisplay, compute_referrer, is_potentially_trustworthy, ClientProfile, ReferrerPolicy, RequestDestination,
     UaClientHints, WireProfile, CHROMIUM_MAJOR_VERSION, CHROMIUM_USER_AGENT, SAFARI_ACCEPT_LANGUAGE, SAFARI_USER_AGENT,
 };
 pub use timing::{HttpProtocol, NetTiming, ResponseMetadata};

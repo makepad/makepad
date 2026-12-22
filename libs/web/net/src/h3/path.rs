@@ -7,6 +7,7 @@
 use super::session::Event;
 use crate::quic::{Connection, TlsClientConfig, TransportParams};
 use crate::CancelToken;
+use crate::tls_stream::IPV6;
 use std::io::{self, ErrorKind};
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -47,7 +48,9 @@ pub(super) struct Path {
 impl Path {
     /// A connection to `peer`, which the caller has admitted, and where to send its events.
     fn open(peer: SocketAddr, tls: TlsClientConfig, params: TransportParams) -> io::Result<(Self, mpsc::Sender<Event>)> {
-        let socket = UdpSocket::bind(if peer.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" })?;
+        let bound = UdpSocket::bind(if peer.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" });
+        IPV6.observe(&peer, &bound);
+        let socket = bound?;
         // Absorb a burst while the HTTP/3 worker is returning stream credit.
         // On Darwin the UDP send setting limits a single datagram, for which
         // the default is ample. Linux accounts queued datagrams there.
@@ -61,7 +64,9 @@ impl Path {
                 crate::diag::emit(format_args!("h3-socket initial={initial:?} queues={sizes:?}"));
             }
         }
-        socket.connect(peer)?;
+        let connected = socket.connect(peer);
+        IPV6.observe(&peer, &connected);
+        connected?;
         socket.set_read_timeout(Some(STAGGER))?;
         let conn = Connection::client(tls, params)?;
         let (sender, events) = mpsc::channel();
@@ -89,7 +94,7 @@ impl Path {
             let notify = notify.clone();
             token.on_cancel(move || { let _ = notify.send(None); })
         });
-        let mut candidates = candidates.into_iter();
+        let mut candidates = candidates.into_iter().filter(|(addr, ..)| IPV6.allows(addr));
         let mut paths = Vec::new();
         let stagger = STAGGER.min(until.saturating_duration_since(Instant::now()) / 2);
         let mut next = Some(Instant::now());

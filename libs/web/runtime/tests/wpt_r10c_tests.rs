@@ -91,6 +91,8 @@ fn an_animation_without_an_effect_keeps_its_id() {
         a.id = 'foo'; out.push(a.id);
         set.call(a); out.push(a.id);
         out.join()"#), ",foo,undefined");
+    assert_eq!(eval(&mut tab, "[document.body, new EventTarget()].map(t => { try { set.call(t, 'x') } catch (e) { return e.message } }).join()"),
+        "Illegal invocation,Illegal invocation");
 }
 
 #[test]

@@ -8,3 +8,6 @@ description = "Safe WebAssembly validation and interpretation for the Makepad br
 [[bin]]
 name = "wasm-spec"
 path = "src/bin/wasm_spec.rs"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(relax)'] }

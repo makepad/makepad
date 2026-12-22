@@ -188,6 +188,7 @@ pub(crate) fn headers_obj(
 }
 
 fn header_op(cx: &mut JsContext, t: JsValue, a: &[JsValue], op: &str) -> JsResult<JsValue> {
+    let id = with_host(cx, |vm, h| h.receiver_id(vm, t, HostClass::Headers))?;
     let write = matches!(op, "append" | "set");
     if a.len() < if write { 2 } else { 1 } {
         return Err(cx.vm.type_error("Missing header argument"));
@@ -197,7 +198,6 @@ fn header_op(cx: &mut JsContext, t: JsValue, a: &[JsValue], op: &str) -> JsResul
     let (name, value) = normalized(cx.vm, &key, &value)?;
     let key = name.to_ascii_lowercase();
     let (vm, h) = host_parts(cx)?;
-    let id = h.receiver_id(vm, t, HostClass::Headers)?;
     let data = h.host_headers.get_mut(&id).unwrap();
     if write || op == "delete" {
         if data.guard == HeaderGuard::Immutable {

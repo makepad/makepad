@@ -127,7 +127,8 @@ pub(crate) fn pseudo_code(name: &str) -> u64 {
 /// `window.getComputedStyle(elt, pseudoElt)`: a read-only declaration Proxy whose id holds
 /// the element and, in bits 32 and up, the `pseudo_code`.
 pub(crate) fn install_get_computed_style(vm: &mut Vm) {
-    method(vm, vm.global, "getComputedStyle", 1, |cx, _, a| {
+    method(vm, vm.global, "getComputedStyle", 1, |cx, t, a| {
+        crate::window_attributes::receiver(cx, t, true)?;
         let pseudo = match arg(a, 1) {
             v if v.is_undefined() || v.is_null() => 0,
             v => {

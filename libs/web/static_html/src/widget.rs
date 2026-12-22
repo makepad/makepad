@@ -15,7 +15,7 @@
 //! shown display list with its root offset patched, a selection change one repaint of the list.
 
 use crate::pipeline::{PreparedHtml, StaticHtmlDocument, TextPos};
-use crate::policy::{InlineResources, StaticHtmlPolicy};
+use crate::policy::{ColorSchemeMode, InlineResources, StaticHtmlPolicy};
 use makepad_web_renderer::{wt, FontCatalog, SiteTextMeasurer, WebFonts, WebSurface, WebSurfaceAction};
 use makepad_widgets::makepad_platform::thread::{Class, TaskHandle};
 use makepad_widgets::*;
@@ -48,7 +48,7 @@ pub enum StaticHtmlAction {
     HoverUrl(Option<String>),
     /// A link was clicked: its whole validated `http:`, `https:` or `mailto:` address.
     LinkClicked(String),
-    /// The document of the last `set_document` is sanitized and shown.
+    /// The requested document or colour scheme is installed and ready to draw.
     Loaded { blocked_remote_resources: usize, truncated: bool },
 }
 
@@ -79,15 +79,10 @@ enum Source {
     Prepared(Arc<PreparedHtml>),
 }
 
-struct Job {
-    source: Source,
-    viewport: wt::Size,
-    dpi: f32,
-    fit: bool,
-}
-
 struct Done {
     generation: u64,
+    dpi: f32,
+    fit: bool,
     doc: StaticHtmlDocument,
     measurer: SiteTextMeasurer,
     catalog_generation: u64,
@@ -112,9 +107,12 @@ struct State {
     measurer: Option<SiteTextMeasurer>,
     /// Counts documents: a result of an earlier one is dropped.
     generation: u64,
-    pending: Option<Job>,
+    pending: Option<Source>,
     running: Option<TaskHandle<Done>>,
     shown: Option<Shown>,
+    color_scheme: ColorSchemeMode,
+    /// Reserve the previous layout's space during replacement, without its pixels or links.
+    fit_height: f64,
     /// The size and density the view was last drawn at, and whether its height fits its
     /// document.
     width: f32,
@@ -135,6 +133,8 @@ pub struct StaticHtmlView {
     #[walk]
     walk: Walk,
     #[redraw]
+    #[rust]
+    area: Area,
     #[live]
     surface: WebSurface,
     #[rust]
@@ -147,13 +147,25 @@ impl StaticHtmlView {
     /// its `cid:` references may name, `policy` its bounds.
     pub fn set_document(&mut self, cx: &mut Cx, html: &str, base_css: &str, inline: &InlineResources, policy: &StaticHtmlPolicy) {
         self.forget(cx);
+        self.state.color_scheme = policy.color_scheme;
         let source = Source::Html { html: html.to_string(), base_css: base_css.to_string(), inline: inline.clone(), policy: policy.clone() };
-        self.queue_layout(cx, source);
+        self.state.pending = Some(source);
+        self.dispatch(cx);
+    }
+
+    /// Restyle the same sanitized document. Its current frame and images stay in use
+    /// until the new cascade and layout are ready.
+    pub fn set_color_scheme(&mut self, cx: &mut Cx, mode: ColorSchemeMode) {
+        if self.state.color_scheme != mode {
+            self.state.color_scheme = mode;
+            self.relayout(cx);
+        }
     }
 
     /// Shows nothing.
     pub fn clear(&mut self, cx: &mut Cx) {
         self.forget(cx);
+        self.state.fit_height = 0.0;
     }
 
     /// Remote or disallowed resources the shown document had taken out.
@@ -196,15 +208,6 @@ impl StaticHtmlView {
         self.redraw(cx);
     }
 
-    /// Capture the requested viewport before waiting for a running layout.
-    fn queue_layout(&mut self, cx: &mut Cx, source: Source) {
-        let s = &mut self.state;
-        let height = if s.fit { FIT_LAYOUT_HEIGHT } else { s.view_height.max(1.0) };
-        let viewport = wt::Size::new(s.width, height);
-        s.pending = Some(Job { source, viewport, dpi: s.dpi.max(1.0), fit: s.fit });
-        self.dispatch(cx);
-    }
-
     /// Takes the size the view is drawn at: a new width (or density, or fit) lays the document
     /// out again; a new height of a scrolling view only repaints it.
     fn resize(&mut self, cx: &mut Cx, width: f32, view_height: f32, dpi: f32, fit: bool) {
@@ -224,13 +227,11 @@ impl StaticHtmlView {
 
     /// Lays out the current document again at the current size.
     fn relayout(&mut self, cx: &mut Cx) {
-        let source = if let Some(job) = self.state.pending.take() {
-            job.source
-        } else {
+        if self.state.pending.is_none() && self.state.running.is_none() {
             let Some(doc) = self.document() else { return };
-            Source::Prepared(doc.prepared.clone())
-        };
-        self.queue_layout(cx, source);
+            self.state.pending = Some(Source::Prepared(doc.prepared.clone()));
+        }
+        self.dispatch(cx);
     }
 
     /// A scrolling view's new height: the shown tree takes it as its viewport.
@@ -249,21 +250,23 @@ impl StaticHtmlView {
         if self.state.running.is_some() || self.state.width < 1.0 {
             return;
         }
-        let Some(mut job) = self.state.pending.take() else { return };
-        // A layout asked for before the first draw takes the size the view has now.
-        job.viewport.width = self.state.width;
+        let Some(source) = self.state.pending.take() else { return };
+        let (fit, dpi) = (self.state.fit, self.state.dpi.max(1.0));
+        let height = if fit { FIT_LAYOUT_HEIGHT } else { self.state.view_height.max(1.0) };
+        let viewport = wt::Size::new(self.state.width, height);
+        let scheme = self.state.color_scheme;
         let generation = self.state.generation;
         let catalog = self.state.catalog.get_or_insert_with(|| shared_catalog(cx));
         let mut measurer = self.state.measurer.take().unwrap_or_else(|| SiteTextMeasurer::new(catalog.clone()));
         let catalog_generation = catalog.generation();
         let task = cx.task_pool().submit_named(Class::Interactive, "static-html-layout", move || {
             measurer.sync_generation();
-            let prepared = match job.source {
+            let prepared = match source {
                 Source::Html { html, base_css, inline, policy } => Arc::new(PreparedHtml::new(&html, &base_css, &inline, &policy)),
                 Source::Prepared(prepared) => prepared,
             };
-            let doc = prepared.into_document(job.viewport, job.dpi, job.fit, &mut measurer);
-            Done { generation, doc, measurer, catalog_generation }
+            let doc = prepared.into_document(viewport, dpi, fit, &mut measurer, scheme);
+            Done { generation, dpi, fit, doc, measurer, catalog_generation }
         });
         match task {
             Ok(task) => self.state.running = Some(task),
@@ -283,14 +286,20 @@ impl StaticHtmlView {
     }
 
     fn install(&mut self, cx: &mut Cx, done: Done) {
-        let Done { generation, mut doc, measurer, catalog_generation } = done;
+        let Done { generation, dpi, fit, mut doc, measurer, catalog_generation } = done;
         self.state.measurer = Some(measurer);
         if generation != self.state.generation {
             return;
         }
-        let fresh = self.document().is_none_or(|shown| !Arc::ptr_eq(&shown.prepared, &doc.prepared));
+        // A resize or scheme change during the task must not expose an intermediate frame.
+        if doc.color_scheme != self.state.color_scheme || (doc.tree.viewport.width - self.state.width).abs() > 0.5
+            || fit != self.state.fit || dpi != self.state.dpi.max(1.0) {
+            self.state.pending = Some(Source::Prepared(doc.prepared));
+            return;
+        }
+        let fresh = self.state.shown.is_none();
+        let changed = self.document().is_some_and(|shown| shown.color_scheme != doc.color_scheme);
         if fresh {
-            self.surface.clear_with_cx(cx);
             let store = self.surface.resources();
             for (i, image) in doc.prepared.doc().images().iter().enumerate() {
                 if let Err(err) = store.put_image_rgba(cx, wt::ImageHandle(i as u64 + 1), image.width, image.height, &image.rgba) {
@@ -298,7 +307,7 @@ impl StaticHtmlView {
                 }
             }
         }
-        let scroll = self.document().filter(|_| !fresh).map(|shown| shown.tree.viewport_scroll);
+        let scroll = self.document().map(|shown| shown.tree.viewport_scroll);
         let mut list = std::mem::take(&mut doc.display_list);
         if !self.state.fit && (doc.tree.viewport.height - self.state.view_height.max(1.0)).abs() > 0.5 {
             doc.tree.viewport.height = self.state.view_height.max(1.0);
@@ -310,9 +319,12 @@ impl StaticHtmlView {
         // A new layout moves the text: a selection of the old one no longer names it.
         self.state.selection = None;
         self.state.press = None;
+        if fit {
+            self.state.fit_height = doc.tree.viewport.height as f64;
+        }
         self.surface.set_display_list(cx, Rc::new(list));
         self.state.shown = Some(Shown { doc, catalog_generation });
-        if fresh {
+        if fresh || changed {
             cx.widget_action(self.uid, StaticHtmlAction::Loaded {
                 blocked_remote_resources: self.blocked_remote_resources(), truncated: self.truncated(),
             });
@@ -475,6 +487,9 @@ impl Widget for StaticHtmlView {
             self.check_fonts(cx);
             self.poll(cx);
         }
+        if self.state.shown.is_none() {
+            return;
+        }
         if self.state.fit && matches!(event, Event::Scroll(_)) {
             return self.fit_scroll(cx, event);
         }
@@ -497,16 +512,33 @@ impl Widget for StaticHtmlView {
         let view_height = if fit { 0.0 } else { rect.size.y.max(0.0) as f32 };
         self.resize(cx, rect.size.x.max(0.0) as f32, view_height, dpi, fit);
         let walk = if fit {
-            let height = self.document().map_or(0.0, |doc| doc.tree.viewport.height as f64);
-            Walk { height: Size::Fixed(height), ..walk }
+            Walk { height: Size::Fixed(self.state.fit_height), ..walk }
         } else {
             walk
         };
-        self.surface.draw_walk(cx, scope, walk)
+        if self.state.shown.is_none() {
+            // Keep a redraw target for the first install, without painting the bare surface.
+            cx.walk_turtle_with_area(&mut self.area, walk);
+            return DrawStep::done();
+        }
+        let step = self.surface.draw_walk(cx, scope, walk);
+        self.area = self.surface.area();
+        step
     }
 }
 
 impl StaticHtmlViewRef {
+    pub fn set_color_scheme(&self, cx: &mut Cx, mode: ColorSchemeMode) {
+        if let Some(mut inner) = self.borrow_mut() {
+            inner.set_color_scheme(cx, mode);
+        }
+    }
+
+    /// The scheme of the installed frame, or none while a new document is pending.
+    pub fn color_scheme(&self) -> Option<ColorSchemeMode> {
+        self.borrow().and_then(|inner| inner.document().map(|doc| doc.color_scheme))
+    }
+
     pub fn set_document(&self, cx: &mut Cx, html: &str, base_css: &str, inline: &InlineResources, policy: &StaticHtmlPolicy) {
         if let Some(mut inner) = self.borrow_mut() {
             inner.set_document(cx, html, base_css, inline, policy);

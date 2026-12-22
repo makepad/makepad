@@ -125,7 +125,7 @@ fn audioworklet_bidirectional_message_port_communication() {
                 this.gain = 0;
                 this.port.onmessage = event => {
                     this.gain = event.data.gain;
-                    this.port.postMessage('ack');
+                    this.port.postMessage({ ack: 'ack', values: event.data.values });
                 };
             }
             process(inputs, outputs) {
@@ -142,13 +142,16 @@ fn audioworklet_bidirectional_message_port_communication() {
         const node = new AudioWorkletNode(ctx, 'controlled', { outputChannelCount: [1] });
         const ack = new Promise(resolve => node.port.onmessage = event => resolve(event.data));
         node.connect(ctx.destination);
-        const command = { gain: 0.25 };
+        const command = { gain: 0.25, values: ['\ud800', Object('\udfff'), Object(-4294967297n), 0n] };
         node.port.postMessage(command);
         command.gain = 1;
         const pcm = (await ctx.startRendering()).getChannelData(0);
-        return [await ack, pcm.length, pcm.every(v => v === 0.25)].join();
+        const { ack: message, values } = await ack;
+        const intact = values[0] === '\ud800' && values[1].valueOf() === '\udfff'
+            && values[2].valueOf() === -4294967297n && values[3] === 0n;
+        return [message, pcm.length, pcm.every(v => v === 0.25), intact].join();
     "#);
-    assert_eq!(result, "ack,129,true", "processor uses the cloned gain and acknowledges the command");
+    assert_eq!(result, "ack,129,true,true", "processor uses the cloned gain and echoes the cloned primitives");
 }
 
 #[cfg(feature = "audio")]

@@ -6,6 +6,7 @@ description = "Pure-Rust WHATWG URL, HTTP/1.1, Fetch, cookies, CORS, and storage
 license = "MIT OR Apache-2.0"
 
 [dependencies]
+makepad-web-net-aes = { path = "aes" }
 makepad-web-paged-store = { path = "../paged_store" }
 makepad-core-util = { path = "../../core_util" }
 makepad-lock-free = { path = "../../lock_free" }

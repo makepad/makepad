@@ -485,7 +485,7 @@ fn series13_quota_reservations_release_on_abort_and_shrink_across_databases() {
 }
 
 #[test]
-fn series13_makepad_root_utf8_boundaries_and_uncertified_strict() {
+fn series13_makepad_root_utf8_boundaries_and_strict() {
     let caps = FsCaps::makepad_store();
     for prefix in ["/", "/é/界/"] {
         let root = format!("{prefix}{}", "x".repeat(111 - prefix.len()));
@@ -498,8 +498,9 @@ fn series13_makepad_root_utf8_boundaries_and_uncertified_strict() {
         let engine = engine(fs.clone());
         let conn = connect(&engine, "db");
         add(&engine, conn, 1, Durability::Relaxed).unwrap();
-        assert_eq!(add(&engine, conn, 2, Durability::Strict), Err(IdbError::StrictUnavailable));
-        assert_eq!(database(&engine, "db").frontiers().unwrap().published_tx_id, 2);
+        add(&engine, conn, 2, Durability::Strict).unwrap();
+        assert_eq!(database(&engine, "db").frontiers().unwrap().published_tx_id, 3);
+        oracle(&fs, 2, 2);
         let origin = Profile::origin_path(site().to_string().as_bytes());
         let db = format!("{origin}/d/{}", fs.list_dir(&format!("{origin}/d")).unwrap()[0]);
         let tag = base32(&[255; 10]);
@@ -517,19 +518,16 @@ fn series13_makepad_root_utf8_boundaries_and_uncertified_strict() {
             fs.open_page_file(&path, true).unwrap().sync_all().unwrap();
         }
     }
-    for caps in [FsCaps::windows(), FsCaps::makepad_store()] {
-        let fs = Arc::new(FaultInjectingFs::with_caps(caps, 111));
-        let engine = engine(fs);
-        let ticket = engine.open(&site(), "db", None).unwrap();
-        let OpenResult::Upgrade { mut tx, .. } = engine.poll_open(ticket).unwrap() else { panic!("upgrade") };
-        tx.durability = Durability::Strict;
-        let kv = engine.store(&site()).unwrap();
-        assert_eq!(tx.commit(kv.as_ref(), engine.limits.quota_bytes), Err(IdbError::StrictUnavailable));
-        assert!(engine.databases(&site()).unwrap().is_empty());
-        let conn = connect(&engine, "db");
-        add(&engine, conn, 1, Durability::Relaxed).unwrap();
-        assert_eq!(add(&engine, conn, 2, Durability::Strict), Err(IdbError::StrictUnavailable));
-    }
+    let engine = engine(Arc::new(FaultInjectingFs::with_caps(FsCaps::windows(), 111)));
+    let ticket = engine.open(&site(), "db", None).unwrap();
+    let OpenResult::Upgrade { mut tx, .. } = engine.poll_open(ticket).unwrap() else { panic!("upgrade") };
+    tx.durability = Durability::Strict;
+    let kv = engine.store(&site()).unwrap();
+    assert_eq!(tx.commit(kv.as_ref(), engine.limits.quota_bytes), Err(IdbError::StrictUnavailable));
+    assert!(engine.databases(&site()).unwrap().is_empty());
+    let conn = connect(&engine, "db");
+    add(&engine, conn, 1, Durability::Relaxed).unwrap();
+    assert_eq!(add(&engine, conn, 2, Durability::Strict), Err(IdbError::StrictUnavailable));
 }
 
 #[test]

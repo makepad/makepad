@@ -141,6 +141,8 @@ pub struct NativeBackend {
     pub(crate) web_audio: (wt::WebAudioPolicy, Arc<wt::WebAudioPermissionStore>),
     /// Whether every site runs hot WebAssembly and JavaScript natively (Settings' JIT switch).
     pub(crate) jit_enabled: bool,
+    /// The Settings card's switches as the person left them, kept with the profile.
+    pub(crate) settings: crate::settings_page::SavedSettings,
     /// Profile-wide live JIT gate shared with worker and service-worker configs.
     pub(crate) jit_gate: Arc<std::sync::atomic::AtomicBool>,
     /// `BroadcastChannel` and `MessagePort` queues shared by every tab.
@@ -202,10 +204,24 @@ impl Drop for NativeBackend {
     }
 }
 
-impl NativeBackend {
-    /// A backend whose sites' data persists in `profile`'s folder, or lives in memory when it has
-    /// none.
-    pub(crate) fn new(webview_uid: WidgetUid, dark: bool, profile: Arc<ProfileWriter>) -> Self {
+/// Open the stores as one unit. No first request can race cookie/HSTS recovery
+/// or invalidate a cache entry while an older index is being restored.
+pub(crate) struct NativeProfile {
+    profile: Arc<ProfileWriter>,
+    profile_id: Arc<makepad_web_runtime::ProfileId>,
+    cookies: Arc<SharedCookieJar>,
+    network: Option<Arc<ProfileNetwork>>,
+    storage: Arc<OriginStorage>,
+    script_cache: Arc<makepad_web_runtime::ScriptCache>,
+    idb: IdbEngine,
+    sw: (Arc<CacheStorageHub>, Arc<ServiceWorkerRegistry>),
+    rtc: (RtcFlags, Arc<MediaPermStore>),
+    timezone: Option<String>,
+    settings: crate::settings_page::SavedSettings,
+}
+
+impl NativeProfile {
+    pub(crate) fn open(profile: Arc<ProfileWriter>) -> Self {
         let profile_dir = profile.dir().map(Path::to_path_buf);
         PageSession::set_diag_enabled(crate::launch::diag_enabled());
         let timezone = PageSession::detect_host_timezone();
@@ -213,11 +229,8 @@ impl NativeBackend {
             Arc::new(profile_dir.clone().map(ServiceWorkerRegistry::profile).unwrap_or_default()));
         sw.1.set_timezone(timezone.clone());
         let rtc = (RtcFlags::from_process(), Arc::new(MediaPermStore::load(profile.file("media_permissions.json"))));
+        let settings = crate::settings_page::SavedSettings::load(profile.file("settings.json"));
         rtc.0.origins.iter().for_each(|origin| rtc.1.preset(origin));
-        let media_host = Arc::new(HostMediaBackend::new());
-        #[cfg(feature = "rtc")]
-        let media_devices = rtc.0.capture.then(|| crate::media_devices::BrowserMediaDeviceHost::new(
-            rtc.1.clone(), Some(media_host.mixer().clone()), Arc::new(SignalToUI::set_ui_signal)));
         let network = profile_dir.as_ref().and_then(|dir| ProfileNetwork::open(dir)
             .map_err(|e| log!("browser: profile network state unavailable: {e}")).ok());
         let cookies = network.as_ref().map(|n| n.cookies.clone()).unwrap_or_else(|| Arc::new(match &profile_dir {
@@ -258,6 +271,22 @@ impl NativeBackend {
                 IdbEngine::new(IdbStorageProvider::profile(dir), Default::default())
             })
         });
+        Self { profile, profile_id, cookies, network, storage, script_cache, idb, sw, rtc, timezone, settings }
+    }
+}
+
+impl NativeBackend {
+    #[cfg(test)]
+    pub(crate) fn new(webview_uid: WidgetUid, dark: bool, profile: Arc<ProfileWriter>) -> Self {
+        Self::from_profile(webview_uid, dark, NativeProfile::open(profile))
+    }
+
+    pub(crate) fn from_profile(webview_uid: WidgetUid, dark: bool, opened: NativeProfile) -> Self {
+        let NativeProfile { profile, profile_id, cookies, network, storage, script_cache, idb, sw, rtc, timezone, settings } = opened;
+        let media_host = Arc::new(HostMediaBackend::new());
+        #[cfg(feature = "rtc")]
+        let media_devices = rtc.0.capture.then(|| crate::media_devices::BrowserMediaDeviceHost::new(
+            rtc.1.clone(), Some(media_host.mixer().clone()), Arc::new(SignalToUI::set_ui_signal)));
         let mut backend = NativeBackend {
             network, script_cache,
             download_sink: None,
@@ -289,6 +318,7 @@ impl NativeBackend {
             web3d: Web3dSettings::from_process(),
             web_audio: crate::media_perm::web_audio_from_process(),
             jit_enabled: false,
+            settings,
             jit_gate: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             viewport: Some(FALLBACK_VIEWPORT),
             changed: false,
@@ -306,8 +336,10 @@ impl NativeBackend {
             preconnect: Default::default(),
             bfcache: Default::default(),
         };
-        if crate::launch::js_jit_enabled() {
-            backend.set_engine_switch(crate::settings_page::EngineSwitch::Jit, true);
+        // The launch's flag, else the person's saved switch: starting with it saves nothing.
+        let jit = crate::launch::js_jit_override().or(backend.settings.jit).unwrap_or(crate::launch::JS_JIT_DEFAULT);
+        if jit && backend.engine_switch(crate::settings_page::EngineSwitch::Jit).editable {
+            backend.set_jit_enabled(true);
         }
         backend
     }
@@ -1391,7 +1423,7 @@ fn incognito_browses_in_memory_and_discards_the_session() {
     let url = Url::parse("https://private.example/").unwrap();
     let mut persistent_writes = 0;
     for first in [true, false] {
-        let writer = Arc::new(ProfileWriter::start_mode(&cx, Some(root.dir.clone()), true));
+        let writer = Arc::new(ProfileWriter::start_mode(&cx.thread_spawner(), Some(root.dir.clone()), true));
         let backend = NativeBackend::new(WidgetUid(1), false, writer.clone());
         assert!(writer.dir().is_none() && backend.cookies.path().is_none() && backend.storage.path().is_none());
         assert!(matches!(backend.profile_id.0, StorageNamespace::Transient(_)));

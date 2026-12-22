@@ -2,6 +2,7 @@
 
 use crate::{
     client::{compute_referrer, is_potentially_trustworthy, AcceptedHints, BrowserHeaders, WireProfile},
+    cookies::SiteContext,
     cors::{check_origin, filter_response, Preflights},
     decode::{decode_body, decode_offered, needs_dictionary},
     http::{
@@ -11,11 +12,12 @@ use crate::{
     http_cache::{self, CacheKey, CacheStats, HttpCache, Lookup},
     schemes::fetch_local,
     tls_stream::{initiator, with_initiator, AddressSpace},
-    BlobRegistry, ClientProfile, CookieJar, CredentialsMode, Headers, HttpProtocol, NetError, NetLimits,
+    BlobRegistry, ClientDisplay, ClientProfile, CookieJar, CredentialsMode, Headers, HttpProtocol, NetError, NetLimits,
     NetTiming, NetTransport, NetworkContext, Origin, RawHttpRequest, RawHttpResponse, ReferrerPolicy, RequestDestination,
     RequestMode, SharedCookieJar, SocketTransport, Url,
 };
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -47,6 +49,23 @@ pub enum CacheMode {
     ForceCache,
     /// Only a stored response may answer, stale ones included.
     OnlyIfCached,
+}
+
+thread_local! {
+    static TOP_LEVEL: RefCell<Option<Origin>> = const { RefCell::new(None) };
+}
+
+/// Runs `f`, whose fetches on this thread are made by a document in the top-level browsing
+/// context of `top_level`: RFC 6265bis judges their SameSite cookies by its site, and CHIPS
+/// keys their partitioned cookies by it. `None`: each request's own document stands for it. A
+/// top-level navigation's is always the URL it loads.
+pub fn with_top_level_site<R>(top_level: Option<Origin>, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<Origin>);
+    impl Drop for Restore {
+        fn drop(&mut self) { TOP_LEVEL.set(self.0.take()); }
+    }
+    let _restore = Restore(TOP_LEVEL.replace(top_level));
+    f()
 }
 
 /// A `Location` field holds bytes, one `char` each here: those above ASCII are escaped as
@@ -125,6 +144,9 @@ pub struct FetchMetadata {
     pub user_activated: bool,
     /// The initiating document's `Cross-Origin-Embedder-Policy` (COEP).
     pub embedder_policy: crate::security_headers::CrossOriginEmbedderPolicy,
+    /// What the client shows as the request is sent, for the display client hints. A
+    /// `Vary` on those hints keeps each display's cached variant apart.
+    pub display: ClientDisplay,
 }
 impl FetchMetadata {
     /// A navigation without an initiating document is a user-typed
@@ -141,6 +163,7 @@ impl FetchMetadata {
             referrer_policy: ReferrerPolicy::default(),
             user_activated: is_nav && req.origin.is_none(),
             embedder_policy: crate::security_headers::CrossOriginEmbedderPolicy::UnsafeNone,
+            display: ClientDisplay::default(),
         }
     }
 }
@@ -381,8 +404,9 @@ pub struct SharedFetchClient<T: NetTransport = SocketTransport> {
     preflights: Mutex<Preflights>,
     /// The `Authorization` a Basic challenge last accepted, per origin and directory.
     logins: Mutex<HashMap<String, String>>,
-    /// Requests a stale response answered, waiting for [`Self::revalidate_stale`].
-    stale: Mutex<Vec<(FetchRequest, FetchMetadata)>>,
+    /// Requests a stale response answered, waiting for [`Self::revalidate_stale`], with the
+    /// top-level site they were made under.
+    stale: Mutex<Vec<(FetchRequest, FetchMetadata, Option<Origin>)>>,
     /// Shared with the clients made for a single request of the same documents.
     spaces: Arc<AddressSpaces>,
     /// The connections of every client with these cookies.
@@ -499,8 +523,8 @@ impl<T: NetTransport> SharedFetchClient<T> {
         let response = run.execute(req, meta)?;
         if let Some((request, meta)) = again.filter(|_| served_stale) {
             let mut stale = self.stale.lock().unwrap_or_else(|e| e.into_inner());
-            if !stale.iter().any(|(queued, _)| queued.url == request.url && queued.origin == request.origin) {
-                stale.push((request, meta));
+            if !stale.iter().any(|(queued, ..)| queued.url == request.url && queued.origin == request.origin) {
+                stale.push((request, meta, TOP_LEVEL.with_borrow(Clone::clone)));
             }
         }
         let redirect_count = response.url_list.len().saturating_sub(1).min(u8::MAX as usize) as u8;
@@ -516,11 +540,11 @@ impl<T: NetTransport> SharedFetchClient<T> {
     /// once the answer has been handed on; it blocks for the round trips.
     pub fn revalidate_stale(&self) {
         let queued = std::mem::take(&mut *self.stale.lock().unwrap_or_else(|e| e.into_inner()));
-        for (request, meta) in queued {
+        for (request, meta, top_level) in queued {
             let mut run = self.run(None);
             run.cache_mode = CacheMode::NoCache;
             // A failure leaves the next request to ask the server itself.
-            let _ = run.execute(request, meta);
+            let _ = with_top_level_site(top_level, || run.execute(request, meta));
         }
     }
 
@@ -764,7 +788,7 @@ impl<T: NetTransport> Fetch<'_, T> {
                 return Err(NetError::InvalidHttp("forbidden fetch header"));
             }
         }
-        let FetchMetadata { destination, mut referrer, mut referrer_policy, user_activated, embedder_policy } = meta;
+        let FetchMetadata { destination, mut referrer, mut referrer_policy, user_activated, embedder_policy, display } = meta;
         // RFC 6265bis' "top-level navigation": cross-site SameSite=Lax cookies are sent and
         // SameSite cookies stored only for it.
         let top_level_navigation = mode == RequestMode::Navigate && destination == RequestDestination::Document;
@@ -776,6 +800,11 @@ impl<T: NetTransport> Fetch<'_, T> {
             None if mode == RequestMode::Navigate => referrer.as_ref().unwrap_or(&url).origin(),
             None => return Err(NetError::Cors),
         };
+        // RFC 6265bis §5.2.1: a nested document's "site for cookies" is its top-level site, or
+        // none when the document is cross-site with it, which makes every request of it cross-site.
+        let top_level_site = TOP_LEVEL.with_borrow(Clone::clone).filter(|_| !top_level_navigation);
+        let mut cookie_chain = top_level_site.as_ref()
+            .is_none_or(|top| self.cookies.with(|jar| jar.same_site(&document, top)));
         // A page may only embed a URL with credentials when it was loaded with the same ones; a load
         // that names no page is let through. The script APIs check theirs before they get here.
         if mode != RequestMode::Navigate && destination != RequestDestination::Empty && has_credentials(&url)
@@ -802,7 +831,11 @@ impl<T: NetTransport> Fetch<'_, T> {
         let mut site_chain = true;
         loop {
             let target = wire.url.origin();
-            let top_level = if top_level_navigation { &target } else { &document };
+            let top_level = match &top_level_site {
+                Some(top) => top,
+                None if top_level_navigation => &target,
+                None => &document,
+            };
             let cross = !document.same_origin(&target);
             let http = matches!(wire.url.scheme(), "http" | "https");
             let is_direct_data = wire.url.scheme() == "data" && redirects == 0;
@@ -818,7 +851,14 @@ impl<T: NetTransport> Fetch<'_, T> {
             }
             cors_chain |= http && mode == RequestMode::Cors && cross;
             origin_chain &= !cross || is_direct_data;
-            site_chain &= self.cookies.with(|jar| jar.same_site(&document, &target));
+            // Fetch Metadata and CORP judge each hop by the requesting document; SameSite cookies
+            // by its top-level site, except on a top-level navigation, whose initiator decides.
+            let (site_hop, cookie_hop) = self.cookies.with(|jar| {
+                let site_hop = jar.same_site(&document, &target);
+                (site_hop, if top_level_navigation { site_hop } else { jar.same_site(top_level, &target) })
+            });
+            site_chain &= site_hop;
+            cookie_chain &= cookie_hop;
             // Fetch Metadata §2.1: a user-started navigation stays "none".
             let sec_fetch_site = if browser_initiated {
                 "none"
@@ -890,15 +930,22 @@ impl<T: NetTransport> Fetch<'_, T> {
                 let log_nav = diag.is_some() && mode == RequestMode::Navigate;
                 let mut jar_names = (log_nav && values(&wire.headers, "cookie").next().is_none()).then(String::new);
                 let jar_cookie = if send_credentials {
-                    // RFC 6265bis §5.8.3.2: SameSite=Lax rides along cross-site only on a safe
-                    // top-level navigation; a nested one (an iframe) sends SameSite=None only.
-                    let lax_navigation = top_level_navigation
-                        && matches!(wire.method.as_str(), "GET" | "HEAD" | "OPTIONS");
+                    // RFC 6265bis §5.8.3.2: SameSite=Lax rides along cross-site only on a top-level
+                    // navigation, by an unsafe method only when young and without a SameSite
+                    // attribute; a nested one (an iframe) sends SameSite=None only.
+                    let context = if cookie_chain {
+                        SiteContext::SameSite
+                    } else if !top_level_navigation {
+                        SiteContext::CrossSite
+                    } else if matches!(wire.method.as_str(), "GET" | "HEAD" | "OPTIONS") {
+                        SiteContext::LaxNavigation
+                    } else {
+                        SiteContext::UnsafeNavigation
+                    };
                     let cookies = self.cookies.with(|jar| jar.select_mut(
                         &wire.url,
                         top_level,
-                        site_chain,
-                        lax_navigation,
+                        context,
                         makepad_civil_time::now_secs(), jar_names.as_mut(),
                     ));
                     (!cookies.is_empty()).then_some(cookies)
@@ -914,9 +961,9 @@ impl<T: NetTransport> Fetch<'_, T> {
                     AcceptedHints::default()
                 };
                 self.profile.assemble_headers(&mut wire, BrowserHeaders {
-                    destination, mode, sec_fetch_site, user_activated, accepted_hints, redirected: redirects > 0,
+                    destination, mode, sec_fetch_site, user_activated, accepted_hints, display, redirected: redirects > 0,
                     // Chrome names the access a credentialed cross-site embed has to its cookies.
-                    storage_access: !site_chain && send_credentials && !top_level_navigation,
+                    storage_access: !cookie_chain && send_credentials && !top_level_navigation,
                     referer: referer.as_deref(), origin: origin.as_deref(), jar_cookie: jar_cookie.as_deref(),
                 });
                 if log_nav {
@@ -1112,13 +1159,13 @@ impl<T: NetTransport> Fetch<'_, T> {
                         if let Some(hints) = AcceptedHints::from_response(&res.headers, top_level_navigation) {
                             self.cookies.with(|jar| jar.hints.replace(&target, hints));
                             retry = top_level_navigation && wire.method == "GET" && !truncated && !restarted.contains(&target)
-                                && hints.needs_restart(self.profile, &wire.headers, &res.headers);
+                                && hints.needs_restart(self.profile, display, &wire.headers, &res.headers);
                         }
                     }
                     if send_credentials {
                         let mut stored = None;
                         for field in values(&res.headers, "set-cookie") {
-                            let same_site = site_chain || top_level_navigation;
+                            let same_site = cookie_chain || top_level_navigation;
                             let outcome = self.cookies.with(|jar| {
                                 let change = jar.set_from_response_for_site(&wire.url, field, same_site, top_level);
                                 if change.accepted { stored = Some(jar.persistent_revision()); }

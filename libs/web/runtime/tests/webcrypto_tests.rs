@@ -61,7 +61,7 @@ fn subtle_secure_context_gate() {
         ("http://localhost.example.com", false),
     ] {
         tab.load(url);
-        let events=tab.eval("[crypto instanceof Crypto, typeof crypto.getRandomValues, typeof crypto.subtle, typeof SubtleCrypto, typeof CryptoKey].join('|')");
+        let events=tab.eval("[crypto instanceof Crypto, typeof crypto.getRandomValues, typeof crypto.randomUUID, typeof crypto.subtle, typeof SubtleCrypto, typeof CryptoKey].join('|')");
         let result = events.iter().find_map(|e| {
             if let RuntimeEvent::Page(PageEvent::EvalResult { ok: true, value, .. }) = e {
                 Some(value.as_str())
@@ -72,9 +72,9 @@ fn subtle_secure_context_gate() {
         assert_eq!(
             result,
             Some(if secure {
-                "true|function|object|function|function"
+                "true|function|function|object|function|function"
             } else {
-                "true|function|undefined|undefined|undefined"
+                "true|function|undefined|undefined|undefined|undefined"
             }),
             "{url}"
         );

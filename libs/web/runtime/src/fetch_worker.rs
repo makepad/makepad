@@ -6,11 +6,11 @@ use crate::opfs_store::ProfileId;
 use crate::{charset, RuntimeConfig, RuntimeEvent};
 use makepad_image_decode::{decode_bounded_frame, Limits, SourceSamples};
 use makepad_svg::{parse_svg_with, SvgParseOptions};
-use makepad_web_net::fetch::CacheMode;
+use makepad_web_net::fetch::{with_top_level_site, CacheMode};
 use makepad_web_net::origin::SchemefulSite;
 use makepad_web_net::http_cache::{DEFAULT_CACHE_MAX_BYTES, DEFAULT_CACHE_MAX_ENTRIES};
 use makepad_web_net::{
-    AddressSpace, AddressSpaces, BodyWriter, CancelToken, ConnectionHint, Headers, NetworkContext, PageSocketTransport,
+    AddressSpace, AddressSpaces, BodyWriter, CancelToken, ClientDisplay, ConnectionHint, Headers, NetworkContext, PageSocketTransport,
     CredentialsMode, CrossOriginEmbedderPolicy, FetchMetadata, FetchRequest, NetError, NetLimits, NetTransport, Origin,
     RedirectMode, ReferrerPolicy, RequestDestination, RequestMode, SharedCookieJar, SharedFetchClient, Url,
 };
@@ -122,7 +122,7 @@ impl BeaconJob {
             },
             meta: FetchMetadata {
                 destination: RequestDestination::Empty, referrer: self.referrer, referrer_policy: self.referrer_policy,
-                user_activated: false, embedder_policy: CrossOriginEmbedderPolicy::UnsafeNone,
+                ..Default::default()
             },
         }
     }
@@ -159,6 +159,36 @@ struct DocumentFetchContext {
     site: Option<Arc<makepad_web_net::origin::SchemefulSite>>,
     referrer_policy: ReferrerPolicy,
     embedder_policy: CrossOriginEmbedderPolicy,
+}
+
+/// What a session shows, which the display client hints of every request of its pools repeat:
+/// its page's device pixel ratio and colour scheme, and the user's scheme for a document it
+/// navigates to, which has no preference of its own yet. Set on the UI thread, read by the workers
+/// as each request goes out.
+struct SessionDisplay(AtomicU64);
+
+impl SessionDisplay {
+    const PAGE_DARK: u64 = 1 << 32;
+    const USER_DARK: u64 = 1 << 33;
+
+    fn new() -> Self {
+        let display = Self(AtomicU64::new(0));
+        display.set(1., false, false);
+        display
+    }
+
+    fn set(&self, device_pixel_ratio: f32, page_dark: bool, user_dark: bool) {
+        let flag = |on: bool, bit: u64| if on { bit } else { 0 };
+        let bits = u64::from(device_pixel_ratio.to_bits()) | flag(page_dark, Self::PAGE_DARK) | flag(user_dark, Self::USER_DARK);
+        self.0.store(bits, Ordering::Relaxed);
+    }
+
+    /// Fills in the display of `meta`, a request this session sends now.
+    fn stamp(&self, meta: &mut FetchMetadata) {
+        let bits = self.0.load(Ordering::Relaxed);
+        let dark = if meta.destination == RequestDestination::Document { Self::USER_DARK } else { Self::PAGE_DARK };
+        meta.display = ClientDisplay { device_pixel_ratio: f32::from_bits(bits as u32), prefers_dark: bits & dark != 0 };
+    }
 }
 
 struct QueuedJob {
@@ -1382,6 +1412,10 @@ struct PoolState {
     signals: Arc<ProfileSignals>,
     done: Sender<Answer>,
     doc_ctx: Mutex<DocumentFetchContext>,
+    display: Arc<SessionDisplay>,
+    /// Whether this pool loaded a window of the page's own (a hosted popup): a top-level
+    /// browsing context besides the page's, whose requests it cannot tell from the page's.
+    hosts_windows: AtomicBool,
     /// What CSS request URL modifiers change about loads the page is about to queue.
     /// Each load's in queue order: one per load queued under that key.
     overrides: Mutex<HashMap<ResourceOverrideKey, VecDeque<ResourceFetchOverride>>>,
@@ -1393,7 +1427,8 @@ struct PoolState {
 
 impl PoolState {
     fn process(&self, queued: QueuedJob, overflow: bool) {
-        let QueuedJob { mut exchange, job, may_embed, meta, reply, basic_auth, integrity, navigation, preloaded, shared, redirects, top_site } = queued;
+        let QueuedJob { mut exchange, job, may_embed, mut meta, reply, basic_auth, integrity, navigation, preloaded, shared, redirects, top_site } = queued;
+        self.display.stamp(&mut meta);
         // Whether it loaded and, for a preload, what.
         let (mut loaded, mut kept, mut hops) = (false, None, None);
         let FetchJob { nav_id, fetch_id, kind, ref url, .. } = job;
@@ -1436,16 +1471,24 @@ impl PoolState {
             });
             let mut result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let preloaded = preloaded?;
+                let queued_for = top_site.is_some();
                 let site = if self.config.embedded_document { None } else if kind == ResourceKind::Document {
                     SchemefulSite::from_origin(&job.url.origin()).map(Arc::new)
                 } else {
                     top_site.or_else(|| self.doc_ctx.lock().unwrap().site.clone())
                 };
+                // The top-level site whose SameSite rules and CHIPS partition the request's cookies
+                // follow: the one it was queued for, else the shown page's. A document load is a
+                // top-level navigation, whose own URL is its top-level site.
+                let top_level = site.as_deref()
+                    .filter(|_| kind != ResourceKind::Document && (queued_for || !self.hosts_windows.load(Ordering::Acquire)))
+                    .and_then(|site| Url::parse(site.as_str()).ok()).map(|top| top.origin());
                 let fetch = || self.client.execute(job, meta, &self.config, basic_auth, Some(seen), integrity.as_ref(), preloaded, redirects.as_deref());
                 let fetch = || match cancel {
                     Some(token) => upload::cancellable(token, fetch),
                     None => fetch(),
                 };
+                let fetch = || with_top_level_site(top_level, fetch);
                 match site {
                     Some(site) => self.client.network().with_top_site(site, fetch),
                     None => fetch(),
@@ -1544,7 +1587,8 @@ impl PoolState {
     }
 
     /// Sends a request whose answer nothing waits for.
-    fn send_lasting(&self, LastingRequest { job, meta, redirects }: LastingRequest) {
+    fn send_lasting(&self, LastingRequest { job, mut meta, redirects }: LastingRequest) {
+        self.display.stamp(&mut meta);
         let diag_url = makepad_web_net::diag::diag_enabled().then(|| job.url.clone());
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.client.execute(job, meta, &self.config, None, None, None, None, redirects.as_deref())));
         self.signals.cookies_changed();
@@ -1732,14 +1776,14 @@ impl FetchPool {
         let cookies = config.shared_cookies.clone().unwrap_or_else(|| Arc::new(SharedCookieJar::in_memory()));
         let profile = config.client_profile();
         let client = Arc::new(SharedFetchClient::with_cookies_and_profile(upload::Transport { inner: transport, buffered }, limits, cookies, profile).with_address_spaces(Arc::new(spaces)));
-        Self::spawn_with_client(client, config)
+        Self::spawn_with_client(client, config, Arc::new(SessionDisplay::new()))
     }
 
-    fn spawn_with_client(client: Arc<dyn FetchExecutor>, config: &RuntimeConfig) -> Self {
+    fn spawn_with_client(client: Arc<dyn FetchExecutor>, config: &RuntimeConfig, display: Arc<SessionDisplay>) -> Self {
         let (done, rx) = channel();
         let state = Arc::new(PoolState {
             queue: Mutex::default(), ready: Condvar::new(), config: config.clone(), signals: ProfileSignals::of(&config.profile_id), done, client,
-            doc_ctx: Mutex::default(), overrides: Mutex::default(), body_errors: Mutex::default(), capture: NetCapture::new(),
+            doc_ctx: Mutex::default(), display, hosts_windows: AtomicBool::new(false), overrides: Mutex::default(), body_errors: Mutex::default(), capture: NetCapture::new(),
         });
         let mut pool_size = 0;
         for i in 0..config.fetch_workers.clamp(1, 8) {
@@ -1754,7 +1798,12 @@ impl FetchPool {
 
     /// What a worker thread of this document fetches through: the same client and configuration.
     pub(crate) fn worker_client(&self) -> WorkerFetchClient {
-        WorkerFetchClient { client: self.state.client.clone(), config: self.state.config.clone() }
+        WorkerFetchClient { client: self.state.client.clone(), config: self.state.config.clone(), display: self.state.display.clone() }
+    }
+
+    /// What the session shows from now on, for the display client hints of its requests.
+    pub(crate) fn set_display(&self, device_pixel_ratio: f32, page_dark: bool, user_dark: bool) {
+        self.state.display.set(device_pixel_ratio, page_dark, user_dark);
     }
 
     /// From now on the workers keep the whole text of every script they fetch.
@@ -1798,6 +1847,7 @@ impl FetchPool {
             referrer_policy: ctx.referrer_policy,
             user_activated: !initiated,
             embedder_policy: ctx.embedder_policy,
+            ..Default::default()
         }
     }
 
@@ -2099,9 +2149,11 @@ impl FetchPool {
         self.state.queue.lock().unwrap().downloads.remove(&id)
     }
 
-    /// `destination` is the frame element's: `iframe`, `object` or `embed`.
+    /// `destination` is the frame element's: `iframe`, `object` or `embed`, or `document` for a
+    /// window the page hosts (a popup).
     pub(crate) fn submit_frame_nav(&self, nav: NavFetchJob, iframe_id: u64, load_id: u64, may_embed: bool,
         destination: RequestDestination) -> Result<(), String> {
+        if destination == RequestDestination::Document { self.state.hosts_windows.store(true, Ordering::Release); }
         self.submit_document_nav(nav, ResourceKind::FrameDoc { iframe_id, load_id }, destination, may_embed, None)
     }
 
@@ -2109,7 +2161,7 @@ impl FetchPool {
         let meta = FetchMetadata {
             destination, referrer: nav.referrer,
             referrer_policy: nav.referrer_policy, user_activated: nav.user_activated,
-            embedder_policy: CrossOriginEmbedderPolicy::UnsafeNone,
+            ..Default::default()
         };
         let job = FetchJob {
             nav_id: nav.nav_id, fetch_id: nav.fetch_id, kind, url: nav.url,
@@ -2354,30 +2406,33 @@ impl FetchPool {
 pub(crate) struct WorkerFetchClient {
     client: Arc<dyn FetchExecutor>,
     config: RuntimeConfig,
+    /// The display of the session that started the worker, which its loads report.
+    display: Arc<SessionDisplay>,
 }
 
 impl WorkerFetchClient {
     /// A dedicated worker's own pool.
     pub(crate) fn spawn_pool(&self, wake: Option<crate::WakeFn>) -> FetchPool {
         let config = RuntimeConfig { wake, fetch_workers: self.config.fetch_workers.min(2), ..self.config.clone() };
-        let pool = FetchPool::spawn_with_client(self.client.clone(), &config);
+        let pool = FetchPool::spawn_with_client(self.client.clone(), &config, self.display.clone());
         pool.starts_worker.set(true);
         pool
     }
     /// A service worker's own pool: what it fetches never goes through a service worker again.
     pub(crate) fn spawn_pool_no_sw(&self, wake: Option<crate::WakeFn>) -> FetchPool {
         let config = RuntimeConfig { wake, fetch_workers: self.config.fetch_workers.min(2), skip_service_worker: true, ..self.config.clone() };
-        FetchPool::spawn_with_client(self.client.clone(), &config)
+        FetchPool::spawn_with_client(self.client.clone(), &config, self.display.clone())
     }
     /// One fetch on the caller's thread around every service worker (a worker script's load).
     pub(crate) fn fetch_bypass_sw(&self, job: FetchJob, destination: RequestDestination) -> Result<DecodedPayload, String> {
-        let meta = FetchMetadata { destination, referrer: None, referrer_policy: ReferrerPolicy::default(), user_activated: false, embedder_policy: CrossOriginEmbedderPolicy::UnsafeNone };
+        let mut meta = FetchMetadata { destination, ..Default::default() };
+        self.display.stamp(&mut meta);
         self.client.execute(job, meta, &RuntimeConfig { skip_service_worker: true, ..self.config.clone() }, None, None, None, None, None)
     }
     /// This client as the service worker registry keeps it: no registry of its own (no cycle), no wake.
     pub(crate) fn for_service_worker(&self) -> Self {
         let config = RuntimeConfig { wake: None, skip_service_worker: true, shared_sw_registry: Arc::default(), ..self.config.clone() };
-        Self { client: self.client.clone(), config }
+        Self { client: self.client.clone(), config, display: self.display.clone() }
     }
     pub(crate) fn config(&self) -> &RuntimeConfig { &self.config }
 }
@@ -2604,6 +2659,43 @@ mod tests {
         assert_eq!(page.next_wakeup(), Some(Duration::ZERO));
         assert_eq!(page.worker.take_transfers().len(), 1);
         assert_eq!(page.next_wakeup(), before);
+    }
+
+    #[test]
+    fn frame_requests_take_the_page_top_level_site_until_the_pool_hosts_a_window() {
+        let chip = Url::parse("https://accounts.example/chip").unwrap();
+        let popup = Url::parse("https://accounts.example/popup").unwrap();
+        let page = Url::parse("https://www.site-a.example/page").unwrap();
+        let mut mock = makepad_web_net::MockTransport::default();
+        let mut reply = makepad_web_net::RawHttpResponse::new(200, vec![]);
+        reply.headers.push(("Cache-Control".into(), "no-store".into()));
+        mock.insert("GET", &popup, reply.clone());
+        reply.headers.push(("Set-Cookie".into(), "chip=1; Secure; Partitioned; SameSite=None; Path=/".into()));
+        mock.insert("GET", &chip, reply);
+        let jar = Arc::new(SharedCookieJar::in_memory());
+        let config = RuntimeConfig { fetch_workers: 1, shared_cookies: Some(jar.clone()), ..Default::default() };
+        let pool = FetchPool::spawn_with_transport(mock, &config, NetLimits::default());
+        pool.set_document_context(Some(page.clone()), ReferrerPolicy::default(), CrossOriginEmbedderPolicy::UnsafeNone);
+        // An `XMLHttpRequest` of a cross-site frame of the page, to the frame's own origin.
+        let xhr = |id| FetchJob {
+            nav_id: NavId(1), fetch_id: FetchId(id), kind: ResourceKind::Xhr { id, upload_listeners: false }, url: chip.clone(),
+            origin: Some(chip.origin()), allow_file: false, method: "GET".into(), headers: vec![], body: vec![],
+            mode: RequestMode::Cors, credentials: CredentialsMode::Include, redirect: RedirectMode::Follow,
+        };
+        let (send, done) = channel();
+        let loaded = |id| {
+            pool.submit_with_reply(xhr(id), Some(send.clone()), None).unwrap();
+            assert!(done.recv_timeout(Duration::from_secs(5)).unwrap().result.is_ok());
+            let mut keys: Vec<_> = jar.lock().unwrap().cookies_for_host("accounts.example").into_iter().filter_map(|c| c.partition_key).collect();
+            keys.sort();
+            keys
+        };
+        assert_eq!(loaded(1), ["https://site-a.example"]);
+        // A popup the page hosts is a top-level browsing context of its own, and the pool cannot
+        // tell its requests from the page's frames': each goes by its own document.
+        let window = NavFetchJob { origin: Some(page.origin()), ..NavFetchJob::browser(popup) };
+        pool.submit_frame_nav(window, 9, 1, false, RequestDestination::Document).unwrap();
+        assert_eq!(loaded(2), ["https://accounts.example", "https://site-a.example"]);
     }
 
     #[test]

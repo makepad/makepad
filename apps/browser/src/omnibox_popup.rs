@@ -220,7 +220,7 @@ impl crate::App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{history_store, native_backend::NativeBackend, App, EngineMode};
+    use crate::{history_store, native_backend::NativeBackend, App};
     use makepad_web_renderer::wt::PageCommand;
 
     #[test]
@@ -231,7 +231,6 @@ mod tests {
         let actions = cx.capture_actions(|cx| {
             app.with_webview(cx, |cx, view| {
                 view.native = Some(NativeBackend::new(view.widget_uid(), false, Default::default()));
-                view.set_engine_mode(cx, EngineMode::Native, &Default::default());
                 let background = view.new_tab(cx, "about:blank", true);
                 view.new_tab(cx, "about:blank", true);
                 view.native.as_mut().unwrap().command(cx, &mut view.native_surface, background,

@@ -227,7 +227,7 @@ impl crate::App {
     }
 
     /// The star follows whether `url` is bookmarked; the ⋮ menu lists the newest bookmarks.
-    pub(crate) fn sync_bookmarks(&mut self, cx: &mut Cx, url: &str) {
+    pub(crate) fn sync_bookmarks(&self, cx: &mut Cx, url: &str) {
         let on = self.bookmarks.contains(url);
         self.ui.widget(cx, ids!(star_btn)).set_visible(cx, !self.window_narrow && !on);
         self.ui.widget(cx, ids!(star_on_btn)).set_visible(cx, !self.window_narrow && on);

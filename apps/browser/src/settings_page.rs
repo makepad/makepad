@@ -4,7 +4,8 @@
 //! change on its next check (a page already holding a context keeps it until it reloads); a site's
 //! own grant or block from the site card still wins over the switch. The JIT switch (off by
 //! default) reaches every site thread at once: on, hot WebAssembly and JavaScript run natively;
-//! off, the pages drop their compiled code.
+//! off, the pages drop their compiled code. The person's setting of it is kept with the profile
+//! (`SavedSettings`); a launch flag still decides its own run.
 //!
 //! A testing flag (`--disable-web-3d`, `--enable-web-audio`, ...) or a build without the feature
 //! locks a switch: its box is dimmed, checked when the flag forces it on. With Chromium showing the
@@ -15,10 +16,12 @@
 #![forbid(unsafe_code)]
 
 use crate::native_backend::NativeBackend;
+use crate::persist::ProfileFile;
 use crate::webview::WebView;
 use makepad_web_renderer::wt::{WebAudioPolicy, WebGpuPolicy};
 use makepad_widgets::event::{DigitId, TouchState, TouchUpdateEvent};
 use makepad_widgets::*;
+use std::sync::Arc;
 
 script_mod! {
     use mod.prelude.widgets_internal.*
@@ -209,9 +212,38 @@ impl EngineSwitch {
                     && crate::gpu_permissions::parse_flags(&|name| std::env::var(name).ok(), &args).policy != WebGpuPolicy::Disabled
             }
             Self::WebAudio => cfg!(feature = "audio") && crate::media_perm::web_audio_from_process().0 != WebAudioPolicy::Disabled,
-            Self::Jit => cfg!(feature = "jit") && makepad_web_runtime::JIT_SUPPORTED && crate::launch::js_jit_enabled(),
+            Self::Jit => cfg!(feature = "jit") && makepad_web_runtime::JIT_SUPPORTED
+                && crate::launch::js_jit_override().unwrap_or(crate::launch::JS_JIT_DEFAULT),
         };
         SwitchState { on, editable: false }
+    }
+}
+
+/// The switches the person set on the card that outlive the run: `settings.json` in the profile
+/// (nothing on disk for an incognito or memory profile). A launch flag decides one run and is
+/// never written; a damaged file counts as no choice.
+pub(crate) struct SavedSettings {
+    file: Option<Arc<ProfileFile>>,
+    /// The JIT switch; `None` until the person sets it.
+    pub(crate) jit: Option<bool>,
+}
+
+impl SavedSettings {
+    /// Reads `file` (off the UI thread: the profile opens on a worker).
+    pub(crate) fn load(file: Option<Arc<ProfileFile>>) -> Self {
+        let text = file.as_ref().and_then(|f| std::fs::read(f.path()).ok()).unwrap_or_default();
+        let jit = makepad_strict_json::parse(&text).ok().and_then(|json| json.get("jit")?.as_bool());
+        Self { file, jit }
+    }
+
+    fn set_jit(&mut self, on: bool) {
+        if self.jit == Some(on) {
+            return;
+        }
+        self.jit = Some(on);
+        if let Some(file) = &self.file {
+            file.stage(move || makepad_strict_json::obj(vec![("jit", makepad_strict_json::Value::Bool(on))]).to_json());
+        }
     }
 }
 
@@ -238,7 +270,10 @@ impl NativeBackend {
             EngineSwitch::WebGl => self.web3d.store.set_webgl_default_allow(on),
             EngineSwitch::WebGpu => self.web3d.store.set_webgpu_default_allow(on),
             EngineSwitch::WebAudio => self.web_audio.1.set_default_allow(on),
-            EngineSwitch::Jit => self.set_jit_enabled(on),
+            EngineSwitch::Jit => {
+                self.set_jit_enabled(on);
+                self.settings.set_jit(on);
+            }
         }
         // The omnibox chips and the site card read the stores.
         self.mark_changed();
@@ -443,6 +478,35 @@ pub(crate) mod tests {
         });
         app.handle_event(cx, &ev);
         match ev { Event::MouseDown(md) => md.handled.get(), _ => Area::Empty }
+    }
+
+    #[test]
+    fn the_jit_switch_is_kept_with_the_profile() {
+        let jit = cfg!(feature = "jit") && makepad_web_runtime::JIT_SUPPORTED;
+        let profile = crate::persist::TestProfile::new("jit-switch");
+        let run = |change: Option<bool>| {
+            let writer = Arc::new(profile.start());
+            let mut native = NativeBackend::new(WidgetUid(1), false, writer.clone());
+            let started = (native.jit_enabled, native.settings.jit);
+            if let Some(on) = change {
+                assert_eq!(native.set_engine_switch(EngineSwitch::Jit, on), jit, "editable where it is built");
+            }
+            drop(native);
+            writer.finish();
+            started
+        };
+        assert_eq!(run(Some(true)), (false, None), "off until the person turns it on");
+        assert_eq!(run(None), (jit, jit.then_some(true)), "the next run starts with it on");
+        assert_eq!(run(Some(false)), (jit, jit.then_some(true)));
+        assert_eq!(run(None), (false, jit.then_some(false)), "and off again");
+        if jit {
+            let saved = profile.dir.join("settings.json");
+            assert_eq!(std::fs::read_to_string(&saved).unwrap(), r#"{"jit":false}"#);
+            std::fs::write(&saved, b"{\"jit\":").unwrap();
+            assert_eq!(run(None), (false, None), "a damaged file is no choice");
+        }
+        let memory = NativeBackend::new(WidgetUid(1), false, Default::default());
+        assert_eq!(memory.settings.jit, None, "a memory profile keeps nothing");
     }
 
     #[test]

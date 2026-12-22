@@ -165,7 +165,7 @@ fn brand(vm: &mut Vm, h: &WebHost, obj: JsValue, kind: i32) {
 fn check_brand(vm: &mut Vm, h: &WebHost, obj: JsValue, kind: i32) -> JsResult<()> {
     if obj.as_obj().and_then(|o| vm.get_own(o, host(h).brand.unwrap())).is_some_and(|(s, _)|
         matches!(s,makepad_js::object::SlotValue::Data(v) if v.as_number()==Some(kind as f64))) { Ok(()) }
-    else { Err(vm.type_error("Incompatible IndexedDB receiver")) }
+    else { Err(vm.type_error("Illegal invocation")) }
 }
 fn request(vm: &mut Vm, h: &mut WebHost, open: bool, source: JsValue, tx: JsValue) -> JsValue {
     let id = h.fresh_id(); let proto = if open { "IDBOpenDBRequest" } else { "IDBRequest" };

@@ -51,6 +51,8 @@ const VIDEO_OUTPUT_WATERMARK: usize = 16;
 // the first error from the new playback alongside that stale publication.
 const ERROR_SLOTS: usize = 2;
 pub(crate) const RECYCLE_CHANNEL_CAP: usize = 16;
+/// Key frames the video decoder fails in a row before it counts as gone.
+const VIDEO_KEY_FAULTS_FATAL: u32 = 3;
 
 static NEXT_FRAME_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -952,6 +954,26 @@ impl<P> BufferedStream<P> {
     }
 }
 
+/// The video decoder after it failed a packet: the pictures that predict from it wait for the
+/// next key frame, while audio and the clock play on.
+#[derive(Clone, Copy, Debug, Default)]
+struct VideoResync {
+    awaiting_key: bool,
+    /// Key frames failed in a row.
+    failed_keys: u32,
+    /// The decoder gave a picture for the playback since it was opened, not only preroll.
+    gave_picture: bool,
+}
+
+/// Asking an audio decoder for the samples it is behind with.
+#[derive(Clone, Copy, Debug, Default)]
+struct AudioPoll {
+    at: Option<Instant>,
+    /// How many times it gave nothing, and for how long.
+    empty: u32,
+    quiet: Duration,
+}
+
 struct WorkerState {
     video_input: Option<BufferedStream<EncodedVideoPacket>>,
     audio_input: Option<BufferedStream<EncodedAudioPacket>>,
@@ -977,8 +999,10 @@ struct WorkerState {
     video_generation: u64,
     /// The generation of the last audio packet pushed.
     audio_generation: u64,
+    video_resync: VideoResync,
     pcm_scratch: Vec<f32>,
     pending_pcm: Option<PcmCursor>,
+    audio_poll: AudioPoll,
     next_audio_pts_ns: i64,
     options: WorkerOptions,
 }
@@ -1006,9 +1030,11 @@ impl WorkerState {
             pts_lookup: HashMap::new(),
             video_generation: 0,
             audio_generation: 0,
+            video_resync: VideoResync::default(),
             decoded_batch: Vec::new(),
             pcm_scratch: Vec::new(),
             pending_pcm: None,
+            audio_poll: AudioPoll::default(),
             next_audio_pts_ns: 0,
             options,
         }
@@ -1057,13 +1083,33 @@ impl WorkerState {
         let Some(dec) = &mut self.video_decoder else { return false };
         self.decoded_batch.clear();
         if let Err(e) = dec.ready_into(&mut self.decoded_batch) {
-            shared.set_error(self.video_generation, MediaDecodeError::DecodeFailed(format!("video decode: {e}")));
-            self.pts_lookup.clear();
+            self.lose_pictures(shared, &e);
             return false;
         }
         let found = !self.decoded_batch.is_empty();
         self.emit_decoded(shared, self.video_generation);
         found
+    }
+
+    /// The decoder failed a packet after its push returned, and does not tell which: the pictures
+    /// inside it are lost, and those that predict from them wait for the next key frame.
+    fn lose_pictures(&mut self, shared: &SharedSessionState, error: &VideoFileError) {
+        for (_, (pts_ns, _)) in self.pts_lookup.drain() {
+            if let Some(surface) = &mut self.surface { surface.skipped(pts_ns); }
+        }
+        // Each of these faults costs a key frame.
+        self.fail_video(shared, true, error);
+    }
+
+    /// Skips to the next key frame, or ends the playback once key frames keep failing.
+    fn fail_video(&mut self, shared: &SharedSessionState, key: bool, error: &VideoFileError) {
+        let failed_keys = self.video_resync.failed_keys + u32::from(key);
+        self.video_resync = VideoResync { awaiting_key: true, failed_keys, ..self.video_resync };
+        if failed_keys >= VIDEO_KEY_FAULTS_FATAL {
+            shared.set_error(self.video_generation, MediaDecodeError::DecodeFailed(format!("video decode: {error}")));
+            return;
+        }
+        eprintln!("video decode at {} ns: {error}; resuming at the next key frame", self.last_video_dts);
     }
 
     /// Ends the decoder's input and takes the pictures it still holds.
@@ -1072,8 +1118,12 @@ impl WorkerState {
         let Some(dec) = &mut self.video_decoder else { return true };
         self.decoded_batch.clear();
         if let Err(e) = dec.flush_into(&mut self.decoded_batch) {
-            shared.set_error(self.video_generation, MediaDecodeError::DecodeFailed(format!("video flush: {e}")));
-            return false;
+            if !self.video_resync.gave_picture {
+                self.pts_lookup.clear();
+                shared.set_error(self.video_generation, MediaDecodeError::DecodeFailed(format!("video flush: {e}")));
+                return false;
+            }
+            self.lose_pictures(shared, &e);
         }
         self.emit_decoded(shared, self.video_generation);
         // What gave no picture by now never will.
@@ -1088,6 +1138,7 @@ impl WorkerState {
     fn open_video(&mut self, codec: StreamVideoCodec) -> Result<(), MediaDecodeError> {
         // Without a new decoder, the pictures of the next stream must not reach the old one.
         self.video_decoder = None;
+        self.video_resync = VideoResync::default();
         let dec = if self.options.media.prefer_cpu_video {
             VideoStreamDecoder::new(codec)
         } else {
@@ -1105,6 +1156,7 @@ impl WorkerState {
         self.surface_end = None;
         self.pts_lookup.clear();
         self.decoded_batch.clear();
+        self.video_resync = VideoResync::default();
         if self.video_decoder.take().is_some() {
             // Disconnect late CPU leases from the now idle worker.
             (self.recycle_tx, self.recycle_rx) = mpsc::sync_channel(RECYCLE_CHANNEL_CAP);
@@ -1128,6 +1180,7 @@ impl WorkerState {
         let cur_gen = shared.current_generation.load(Ordering::Acquire);
         let seek_target = shared.seek_target_pts_ns.load(Ordering::Acquire);
         self.follow_surface(shared);
+        if !self.decoded_batch.is_empty() { self.video_resync.failed_keys = 0; }
         for frame in self.decoded_batch.drain(..) {
             let (pts_ns, duration_ns) = self
                 .pts_lookup
@@ -1147,6 +1200,7 @@ impl WorkerState {
                 }
                 continue;
             }
+            self.video_resync.gave_picture = true;
             match picture_frame(frame, pts_ns, duration_ns, self.picture_format, &self.recycle_tx) {
                 Ok(surface) => match &mut self.surface {
                     Some(queue) => {
@@ -1240,6 +1294,34 @@ impl WorkerState {
         true
     }
 
+    /// The platform's audio decoder may work on its own threads and give samples only when asked.
+    /// Once it is behind, wait for it before it swallows the rest of the buffer: nothing would
+    /// ask again after the last packet. `dry` when the mixer plays and has no sample left.
+    fn audio_input(&mut self, shared: &SharedSessionState, dry: bool) -> AudioInput {
+        let Some(dec) = self.audio_decoder.as_mut().filter(|dec| dec.behind()) else {
+            self.audio_poll = AudioPoll::default();
+            return AudioInput::Ready;
+        };
+        let limit = Duration::from_nanos(PICTURE_POLL_LIMIT_NS);
+        // Samples it lost never come. Packets go on, and only silence is worth asking for more.
+        let lost = self.audio_poll.quiet >= limit;
+        if lost && !dry { return AudioInput::Ready; }
+        let now = Instant::now();
+        if let Some(at) = self.audio_poll.at.filter(|&at| at > now) { return AudioInput::Collect(at - now, lost); }
+        match dec.collect(&mut self.pcm_scratch) {
+            Ok(start_pts_ns) if !self.pcm_scratch.is_empty() => {
+                self.audio_poll = AudioPoll::default();
+                self.queue_pcm(shared, self.audio_generation, start_pts_ns, false);
+                return AudioInput::Collected;
+            }
+            Ok(_) => {}
+            Err(e) => shared.set_error(self.audio_generation, e),
+        }
+        let pause = Duration::from_nanos((PICTURE_POLL_FIRST_NS << self.audio_poll.empty.min(5)).min(PICTURE_POLL_MAX_NS));
+        self.audio_poll = AudioPoll { at: Some(now + pause), empty: self.audio_poll.empty + 1, quiet: self.audio_poll.quiet + pause };
+        AudioInput::Collect(pause, lost)
+    }
+
     /// Keep a full queue asleep until the display returns credit. Allow an asynchronous
     /// decoder to take another packet if its current batch alone produced no picture.
     fn video_input(&mut self, cmd: Option<&WorkerCmd>, shared: &SharedSessionState, lookahead: bool) -> VideoInput {
@@ -1267,6 +1349,9 @@ impl WorkerState {
 }
 
 enum VideoInput { Ready, Collect(Duration), Full }
+
+/// `Collect` tells when to ask again, and whether packets go in meanwhile.
+enum AudioInput { Ready, Collected, Collect(Duration, bool) }
 
 /// The next command, polling the decoder (every 1 ms, backing off to 32 ms) while pushed
 /// pictures are still inside it. `None` once the session is gone.
@@ -1316,6 +1401,14 @@ fn drive_worker(
     while !shared.closed.load(Ordering::Acquire) {
         state.drain_recycled();
         let audio_ready = state.drain_pcm(shared, voice);
+        let (mut audio_wait, mut audio_open) = (None, audio_ready);
+        if audio_ready {
+            match state.audio_input(shared, voice.is_some_and(|v| v.is_playing() && v.buffered_frames() == 0)) {
+                AudioInput::Ready => {}
+                AudioInput::Collected => continue,
+                AudioInput::Collect(wait, open) => (audio_wait, audio_open) = (Some(wait), open),
+            }
+        }
         // Leave the next buffered packet revocable in its source until the
         // decoder has room, including while a reordered batch is draining.
         let mut video = state.video_input(deferred_video.front(), shared, lookahead);
@@ -1347,12 +1440,13 @@ fn drive_worker(
                     voice.refill_delay().min(Duration::from_nanos(IDLE_WAKE_NS))
                 } else { Duration::from_millis(10) })
             } else { None };
+            let delay = delay.into_iter().chain(audio_wait).min();
             let next = if state.video_input.is_some() || state.audio_input.is_some() {
                 match rx.try_recv() {
                     Ok(cmd) => Some(cmd),
                     Err(mpsc::TryRecvError::Disconnected) => break,
                     Err(mpsc::TryRecvError::Empty) => state.buffered_packet(shared,
-                        audio_ready && voice.is_some_and(AudioVoice::is_playing),
+                        audio_open && voice.is_some_and(AudioVoice::is_playing),
                         deferred_video.is_empty() && matches!(video, VideoInput::Ready)),
                 }
             } else { None };
@@ -1488,6 +1582,13 @@ fn handle_cmd(
                 }
             }
             state.drain_recycled();
+            if state.video_resync.awaiting_key && !pkt.is_keyframe {
+                // It predicts from a picture the decoder lost; what decoded before it still leaves.
+                state.last_video_dts = pkt.dts_ns;
+                state.decoded_batch.clear();
+                state.emit_decoded(shared, generation);
+                return true;
+            }
             let Some(dec) = &mut state.video_decoder else {
                 shared.set_error(generation, MediaDecodeError::DecodeFailed(
                     "video packet received before configure_video".into(),
@@ -1510,13 +1611,16 @@ fn handle_cmd(
                 None
             };
             let payload = converted.as_deref().unwrap_or(&pkt.bytes);
-            if let Err(e) = dec.push_packet_into(payload, pts_100ns, &mut state.decoded_batch) {
-                state.pts_lookup.remove(&pts_100ns);
-                if let Some(surface) = &mut state.surface {
-                    surface.skipped(pkt.pts_ns);
+            match dec.push_packet_into(payload, pts_100ns, &mut state.decoded_batch) {
+                // Only a picture shows that the key frame decodes.
+                Ok(()) => state.video_resync.awaiting_key = false,
+                Err(e) => {
+                    state.pts_lookup.remove(&pts_100ns);
+                    if let Some(surface) = &mut state.surface {
+                        surface.skipped(pkt.pts_ns);
+                    }
+                    state.fail_video(shared, pkt.is_keyframe, &e);
                 }
-                shared.set_error(generation, MediaDecodeError::DecodeFailed(format!("video decode: {e}")));
-                return true;
             }
             state.emit_decoded(shared, generation);
         }
@@ -1610,6 +1714,114 @@ mod tests {
             pts_ns, dts_ns: pts_ns, duration_ns: 41_666_667, is_keyframe: i == 0,
             config_gen: 1, bytes: vec![0; size],
         }
+    }
+
+    /// A decoder that fails the packets at the times its log lists and gives the picture of every
+    /// other packet at once. A `late` packet fails after its push returned, as an asynchronous
+    /// platform decoder does.
+    #[derive(Default)]
+    struct FaultLog {
+        failing: Vec<i64>,
+        late: Vec<i64>,
+        fault: bool,
+        pushed: Vec<i64>,
+    }
+
+    impl FaultLog {
+        fn report(&mut self) -> Result<(), VideoFileError> {
+            if std::mem::take(&mut self.fault) { Err(VideoFileError::new("late fault")) } else { Ok(()) }
+        }
+    }
+
+    struct FaultyDecoder(Arc<std::sync::Mutex<FaultLog>>);
+
+    impl PictureDecoder for FaultyDecoder {
+        fn push_packet_into(&mut self, _: &[u8], pts_100ns: i64, out: &mut Vec<DecodedFrame>) -> Result<(), VideoFileError> {
+            let mut log = self.0.lock().unwrap();
+            log.pushed.push(pts_100ns);
+            if log.failing.contains(&pts_100ns) {
+                return Err(VideoFileError::new("hardware fault"));
+            }
+            if log.late.contains(&pts_100ns) {
+                log.fault = true;
+                return Ok(());
+            }
+            out.push(DecodedFrame {
+                pts_100ns, width: 2, height: 2, nv12: vec![0; 6], gpu: None, color: unmap_video_color(VideoColorSpace::BT709),
+            });
+            Ok(())
+        }
+        fn ready_into(&mut self, _: &mut Vec<DecodedFrame>) -> Result<(), VideoFileError> { self.0.lock().unwrap().report() }
+        fn flush_into(&mut self, _: &mut Vec<DecodedFrame>) -> Result<(), VideoFileError> { self.0.lock().unwrap().report() }
+        fn recycle(&mut self, _: Vec<u8>) {}
+        fn allocated_buffers(&self) -> u64 { 0 }
+    }
+
+    /// The same fault costs the same when the decoder reports it after the push: to a poll for
+    /// finished pictures, or at the end of the stream.
+    #[test]
+    fn a_fault_reported_after_the_push_resyncs_at_the_next_key_frame() {
+        let packet = |i: i64| EncodedVideoPacket { is_keyframe: i % 6 == 0, ..video_packet(i, 16) };
+        let at = |i: i64| packet(i).pts_ns / 100;
+        let play = |late: &[i64], packets: std::ops::Range<i64>| {
+            let (mut session, rx, _) = held_video_input();
+            let generation = session.audio_clock().unwrap().generation + 1;
+            session.flush(generation, 0);
+            let log = Arc::new(std::sync::Mutex::new(FaultLog { late: late.iter().map(|&i| at(i)).collect(), ..FaultLog::default() }));
+            let mut state = WorkerState::new(HostMediaOptions::default());
+            state.video_decoder = Some(Box::new(FaultyDecoder(log.clone())));
+            for i in packets {
+                session.push_video(packet(i)).unwrap();
+                for cmd in rx.try_iter() { assert!(handle_cmd(cmd, &mut state, &session.shared, &CloseRequest::default())); }
+                if late.last() != Some(&i) || late.len() > 1 { state.collect_ready(&session.shared); }
+            }
+            let ended = state.finish_video(&session.shared);
+            let mut frames = Vec::new();
+            let error = session.poll_video_frames(&mut frames).err();
+            let shown: Vec<_> = frames.iter().map(|f| f.pts_ns * 24 / 1_000_000_000).collect();
+            assert!(state.pts_lookup.is_empty(), "nothing waits for a picture the decoder lost");
+            (shown, ended, error)
+        };
+        let index = |i: &[i64]| i.iter().map(|&i| packet(i).pts_ns * 24 / 1_000_000_000).collect::<Vec<_>>();
+        assert_eq!(play(&[2, 9], 0..14), (index(&[0, 1, 6, 7, 8, 12, 13]), true, None));
+        assert_eq!(play(&[3], 0..4), (index(&[0, 1, 2]), true, None), "the last picture is lost, the end still comes");
+        // Key frames that only fail late are as final as those refused at once.
+        let (shown, _, error) = play(&[0, 6, 12, 18], 0..19);
+        assert!(shown.is_empty() && matches!(error, Some(MediaDecodeError::DecodeFailed(_))), "{shown:?} {error:?}");
+        let (shown, _, error) = play(&[0], 0..1);
+        assert!(shown.is_empty() && error.is_some(), "a stream without a single picture reports why");
+    }
+
+    /// A packet the decoder fails costs the pictures that predict from it, not the playback: the
+    /// worker goes on at the next key frame and reports nothing. Key frames that keep failing end it.
+    #[test]
+    fn a_failed_video_packet_resyncs_at_the_next_key_frame() {
+        fn feed(session: &mut HostDecoderSession, rx: &Receiver<WorkerCmd>, state: &mut WorkerState, packets: impl Iterator<Item = EncodedVideoPacket>) {
+            for packet in packets {
+                session.push_video(packet).unwrap();
+                for cmd in rx.try_iter() {
+                    assert!(handle_cmd(cmd, state, &session.shared, &CloseRequest::default()));
+                }
+            }
+        }
+        let (mut session, rx, _) = held_video_input();
+        let generation = session.audio_clock().unwrap().generation + 1;
+        session.flush(generation, 0);
+        let packet = |i: i64| EncodedVideoPacket { is_keyframe: i % 6 == 0, ..video_packet(i, 16) };
+        let at = |i: i64| packet(i).pts_ns / 100;
+        let log = Arc::new(std::sync::Mutex::new(FaultLog { failing: [2, 12, 18, 24].map(at).to_vec(), ..FaultLog::default() }));
+        let mut state = WorkerState::new(HostMediaOptions::default());
+        state.video_decoder = Some(Box::new(FaultyDecoder(log.clone())));
+
+        feed(&mut session, &rx, &mut state, (0..12).map(packet));
+        let mut frames = Vec::new();
+        session.poll_video_frames(&mut frames).unwrap();
+        assert_eq!(frames.iter().map(|f| f.pts_ns).collect::<Vec<_>>(), [0, 1, 6, 7, 8, 9, 10, 11].map(|i| packet(i).pts_ns));
+        assert_eq!(log.lock().unwrap().pushed, [0, 1, 2, 6, 7, 8, 9, 10, 11].map(at), "what predicts from the failed packet never reaches the decoder");
+
+        feed(&mut session, &rx, &mut state, (12..=24).map(packet));
+        assert_eq!(log.lock().unwrap().pushed[9..], [12, 18, 24].map(at), "each key frame gets its try");
+        assert!(matches!(session.take_error(), Some(MediaDecodeError::DecodeFailed(e)) if e.contains("hardware fault")));
     }
 
     #[test]
