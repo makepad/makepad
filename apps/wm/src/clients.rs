@@ -118,6 +118,13 @@ impl AppDef {
         }
     }
 
+    /// The arguments of a launch as a domain, in [`AppLaunch`]'s order: the registry's, the WM's
+    /// own, then the launch's `extra`.
+    pub fn domain_args(&self, extra: &[String]) -> Vec<String> {
+        let registry = makepad_app_registry::find(&self.id).map_or(&[][..], |entry| entry.args);
+        registry.iter().map(|arg| arg.to_string()).chain(self.args.iter().chain(extra).cloned()).collect()
+    }
+
     /// True when this app can actually be started right now — the honest
     /// filter behind the menu (no row that cannot run). Out of a checkout
     /// that includes a deck app that is not built yet: opening it builds it.
@@ -172,10 +179,20 @@ pub const HUB_SERVICE_APP: &str = "aihub";
 /// only (no launcher row, no dock item); its off slot in the tray area starts it after its Quit.
 pub const DEVHUB_SERVICE_APP: &str = "devhub";
 
+/// Whether a source image mounted at `root` holds `entry`: at its checkout folder, or where the
+/// image's catalog mounts it (the scope's app comes in the commercial pack).
+#[cfg(any(makepad_os, test))]
+fn in_image(entry: &AppEntry, root: &Path) -> bool {
+    makepad_app_registry::has_sources(&entry.target(), root)
+        || makepad_os_abi::jit_prewarm::find_prewarm_app(entry.package)
+            .and_then(|spec| spec.manifest_path.strip_prefix("/src/"))
+            .is_some_and(|manifest| root.join(manifest).exists())
+}
+
 #[cfg(any(makepad_os, test))]
 fn image_clients(entries: &[AppEntry], root: &Path) -> Vec<AppEntry> {
     entries.iter()
-        .filter(|entry| entry.wm_launchable && makepad_app_registry::has_sources(&entry.target(), root))
+        .filter(|entry| entry.wm_launchable && in_image(entry, root))
         .copied()
         .collect()
 }
@@ -1612,6 +1629,22 @@ mod tests {
         assert_eq!(clients.iter().map(|app| app.id).collect::<Vec<_>>(),
             ["browser", "files", "terminal", "sheets", "image"]);
         assert!(!clients.last().unwrap().menu_visible);
+    }
+
+    /// The scope's image mounts its app from the commercial pack, a checkout has it in apps/apps:
+    /// either way it is one row, and its window views the resident scope over loopback.
+    #[test]
+    fn the_scopes_app_is_a_client_where_its_image_mounts_it() {
+        let root = std::env::temp_dir().join(format!("wm-image-dso-{}", std::process::id()));
+        let dso = *makepad_app_registry::find("dso").unwrap();
+        for dir in ["apps/commercial/dso", "apps/apps/dso"] {
+            assert!(image_clients(&[dso], &root).is_empty());
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+            std::fs::write(root.join(dir).join("Cargo.toml"), "[package]\n").unwrap();
+            assert_eq!(image_clients(&[dso], &root), [dso], "{dir}");
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+        assert_eq!(registry_app(&dso).domain_args(&["--web-port=0".into()]), ["--stream-tcp", "127.0.0.1", "--web-port=0"]);
     }
 
     #[test]

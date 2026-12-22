@@ -433,13 +433,14 @@ script_mod! {
             let checker=step(0.5,fract((pixel.x+pixel.y)*0.5))
             let fill=mix(self.color.rgb,vec3(1.0),self.selected*checker)
             let base=mix(fill,self.title_gradient_end.rgb,self.pos.x*self.title_gradient)
-            let tl=min(p.x,p.y)
-            let br=min(self.rect_size.x-p.x,self.rect_size.y-p.y)
+            // Whole-point rings: the bottom and right edges own the corners.
+            let tl=floor(min(p.x,p.y))
+            let br=floor(min(self.rect_size.x-p.x,self.rect_size.y-p.y))
             // Raised frames have a face-coloured rim. Soft buttons have
             // the white highlight on the outside and invert when pressed.
             let frame = self.frame_width > 0.0
             let outer_light = if frame {#xd4d0c8} else {#xffffff}
-            let inner_light = if frame {#xffffff} else {#xdfdfdf}
+            let inner_light = if frame {#xffffff} else {#xd4d0c8}
             let outer=if tl<br {mix(outer_light,#x404040,self.pressed)}else{mix(#x404040,#xffffff,self.pressed)}
             let inner=if tl<br {mix(inner_light,#x808080,self.pressed)}else{mix(#x808080,#xd4d0c8,self.pressed)}
             let distance=min(tl,br)
@@ -448,7 +449,7 @@ script_mod! {
             // A square frame lies on whole points: each of its rings one colour, with no
             // coverage ramp blending its outer and inner edges into the desk.
             if self.frame_width > 0.0 && self.radius == 0.0 {
-                if distance >= self.frame_width {
+                if min(min(p.x,p.y),min(self.rect_size.x-p.x,self.rect_size.y-p.y)) >= self.frame_width {
                     return vec4(0.0)
                 }
                 return vec4(color*self.color.w,self.color.w)

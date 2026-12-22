@@ -61,6 +61,7 @@ script_mod! {
         field_frame: uniform(vec4(0.0))
         field_fault: uniform(vec4(0.0))
         field_layer: uniform(vec4(0.0))
+        field_bar: uniform(vec4(0.0))
         d: varying(vec2f)
         px: varying(vec2f)
         aux: varying(vec4f)
@@ -178,6 +179,26 @@ struct FieldLook {
     exposure: f32,
     fault: f32,
     layer: [f32; 4],
+    /// the bar under the galaxy: (width, centre y, fraction, over budget); zero width hides it
+    bar: [f32; 4],
+}
+
+/// How fast the shown progress closes on the reported one (per second): an eighth of the gap
+/// each frame at 60 fps, so most of a jump shows within a quarter of a second.
+const PROGRESS_EASE: f32 = 8.0;
+
+/// The shown progress `dt` seconds on toward `target`: a lower target (a new launch) shows at
+/// once, a higher one is closed in on and reached once less than a pixel of a wide bar is left.
+fn ease_progress(shown: f32, target: f32, dt: f32) -> f32 {
+    let target = target.clamp(0.0, 1.0);
+    if target <= shown { return target; }
+    let next = shown + (target - shown) * (1.0 - (-dt.max(0.0) * PROGRESS_EASE).exp());
+    if target - next < 0.001 { target } else { next }
+}
+
+/// The top of the title under a launching tile `h` points high (the status line is 24 below it).
+fn label_top(h: f64) -> f64 {
+    (h * 0.86).min(h - 56.0).max(0.0)
 }
 
 impl LaunchField {
@@ -200,6 +221,7 @@ impl LaunchField {
             draw.draw_vars.set_uniform(cx, live_id!(field_stars), &[look.exposure, 0.0, 0.0, 0.0]);
             draw.draw_vars.set_uniform(cx, live_id!(field_fault), &[look.fault, 0.0, 0.0, 0.0]);
             draw.draw_vars.set_uniform(cx, live_id!(field_layer), &look.layer);
+            draw.draw_vars.set_uniform(cx, live_id!(field_bar), &look.bar);
             draw.rect_pos = rect.pos.into();
             draw.rect_size = rect.size.into();
             draw.begin_many_instances(cx);
@@ -219,7 +241,7 @@ impl LaunchField {
         for band in 0..4 {
             self.fixed.push(([0.0; 4], [6.0, band as f32, 0.0, 0.0]));
         }
-        for kind in [3.0, 4.0, 5.0, 7.0] {
+        for kind in [3.0, 4.0, 5.0, 7.0, 8.0] {
             self.fixed.push(([0.0; 4], [kind, 0.0, 0.0, 0.0]));
         }
         for i in 0..galaxy::DUST {
@@ -290,7 +312,11 @@ pub struct MpDomainView {
     #[rust] started: Option<f64>,
     #[rust] line: String,
     #[find] #[redraw] #[live] title: WidgetRef,
+    /// The launch's reported progress (`set_progress`), and the progress shown, which eases
+    /// toward it each frame from when it last moved (`shown_at`).
     #[rust] progress: f32,
+    #[rust] shown: f32,
+    #[rust] shown_at: Option<f64>,
     #[rust] #[area] area: Area,
     #[rust] client: Option<ClientId>,
     #[rust] domain: Option<u32>,
@@ -394,7 +420,15 @@ impl MpDomainView {
         self.blur.draw_abs(cx, rect);
     }
 
+    /// Moves the shown progress on to `now`.
+    fn step_progress(&mut self, now: f64) -> f32 {
+        let dt = self.shown_at.replace(now).map_or(0.0, |at| (now - at).max(0.0)) as f32;
+        self.shown = ease_progress(self.shown, self.progress, dt);
+        self.shown
+    }
+
     fn draw_field(&mut self, cx: &mut Cx2d, rect: Rect, dpi: f32, time: f32, elapsed: f32, working: bool) {
+        let progress = self.step_progress(Cx::time_now());
         let field = &mut self.field;
         if field.fixed.is_empty() { field.start(); }
         field.advance(time, self.linked);
@@ -403,7 +437,6 @@ impl MpDomainView {
         let scale = (radius / 220.0).clamp(0.75, 2.0);
         let age = if self.ready { elapsed } else { -1.0 };
         let backdrop = Reveal::backdrop(elapsed);
-        let progress = self.progress.clamp(0.0, 1.0);
         let exposure = galaxy::exposure(field.stars.len() as f32);
         let glitter = 1.0 - (-field.rate / 2000.0).exp();
         let look = FieldLook {
@@ -414,6 +447,10 @@ impl MpDomainView {
             exposure,
             fault: if working { 0.0 } else { 1.0 },
             layer: [1.0, Reveal::at(elapsed, false).galaxy, backdrop, progress],
+            // as wide as the loader's, just over the title, where the tile has the room for it
+            bar: if working && w >= 300.0 && h >= 220.0 {
+                [(w - 72.0).min(260.0), label_top(h as f64) as f32 - 8.0, progress, 0.0]
+            } else { [0.0; 4] },
         };
         field.draw(cx, &mut self.galaxy, &mut self.stars, rect, dpi, &look);
     }
@@ -483,8 +520,9 @@ impl MpDomainView {
             fall: [1.0, 0.0, 0.0, -1.0],
             exposure: 1.0,
             fault: 0.0,
-            // neither a backdrop nor the progress arc
+            // neither a backdrop nor the progress arc or bar
             layer: [1.0, fade, 0.0, -1.0],
+            bar: [0.0; 4],
         };
         field.draw(cx, &mut self.galaxy, &mut self.stars, badge, dpi as f32, &look);
         if let Some(at) = caption {
@@ -493,7 +531,10 @@ impl MpDomainView {
         }
     }
 
-    pub fn set_progress(&mut self, p: f32) { self.progress = p; }
+    /// The launch's progress so far, 0 to 1: the shown one eases up toward it, and a lower one
+    /// (a new launch) shows at once.
+    pub fn set_progress(&mut self, p: f32) { self.progress = p.clamp(0.0, 1.0); }
+    pub fn progress(&self) -> f32 { self.progress }
     pub fn set_client(&mut self, client: ClientId) { self.client = Some(client); }
 
     pub fn set_own_chrome(&mut self, own: bool) {
@@ -580,6 +621,8 @@ impl MpDomainView {
     pub fn child_frame(&mut self, cx: &mut Cx, surface: LentId) {
         if self.surface != Some(surface) { return; }
         self.ready = true;
+        // the launch is done: its bar fills as the app fades in
+        self.progress = 1.0;
         // a new frame: it waits no longer
         self.jit_busy = false;
         // a covered tile whose domain came back (relaunch, a new window) holds its frames again
@@ -622,6 +665,9 @@ impl MpDomainView {
         self.started = None;
         self.field = LaunchField::default();
         self.linked = 0;
+        self.progress = 0.0;
+        self.shown = 0.0;
+        self.shown_at = None;
         self.serial += 1;
         self.redraw(cx);
     }
@@ -761,7 +807,7 @@ impl Widget for MpDomainView {
         } else {
             let width = (rect.size.x - 24.0).max(1.0);
             let center = rect.pos.x + rect.size.x * 0.5;
-            let y = rect.pos.y + (rect.size.y * 0.86).min(rect.size.y - 56.0).max(0.0);
+            let y = rect.pos.y + label_top(rect.size.y);
             let label = |top| Walk::abs_rect(Rect { pos: dvec2(center - width * 0.5, top), size: dvec2(width, 24.0) });
             if rect.size.y > 90.0 {
                 self.title.draw_walk_all(cx, scope, label(y));
@@ -937,6 +983,36 @@ mod tests {
             let (size, dpi) = early.unwrap_or((target, e.dpi));
             assert_eq!(requests, [(e.child, e.window, size, dpi)]);
         }
+    }
+
+    #[test]
+    fn launch_progress_glides_up_each_frame_and_drops_at_once() {
+        let frame = 1.0 / 60.0;
+        let (mut shown, mut frames) = (0.0, 0);
+        while shown < 0.95 {
+            let next = ease_progress(shown, 0.95, frame);
+            assert!(next > shown && next <= 0.95, "{shown} -> {next}");
+            (shown, frames) = (next, frames + 1);
+        }
+        assert!((20..60).contains(&frames), "{frames} frames");
+        assert_eq!(ease_progress(0.95, 1.0, 0.0), 0.95, "no time, no motion");
+        assert_eq!(ease_progress(0.95, 0.1, frame), 0.1, "a new launch starts low at once");
+        assert_eq!(ease_progress(0.5, 2.0, 10.0), 1.0);
+
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut view = cx.with_vm(MpDomainView::script_new);
+        view.set_progress(0.5);
+        assert_eq!(view.step_progress(1.0), 0.0);
+        let half = view.step_progress(1.0 + frame as f64);
+        assert!(half > 0.0 && half < 0.5 && view.progress() == 0.5);
+        let surface = LentId { index: 2, gen: 1 };
+        view.surface = Some(surface);
+        view.child_frame(&mut cx, LentId { index: 3, gen: 1 });
+        assert_eq!(view.progress(), 0.5, "another surface's frame is not this launch's");
+        view.child_frame(&mut cx, surface);
+        assert_eq!(view.progress(), 1.0, "the first frame fills it");
+        view.clear_window(&mut cx);
+        assert_eq!((view.progress(), view.step_progress(2.0)), (0.0, 0.0));
     }
 
     #[test]

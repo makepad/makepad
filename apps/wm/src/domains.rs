@@ -3,6 +3,9 @@
 use super::*;
 use crate::tile::TileHost;
 
+/// How far a launch's bar goes before the app's first frame, which is the rest.
+const STARTED: f32 = 0.95;
+
 #[derive(Default)]
 pub(crate) struct Domains {
     pub enabled: bool,
@@ -60,8 +63,7 @@ impl App {
         extra: &[String], pane: bool) -> ClientId {
         let client = self.next_id;
         self.next_id += 1;
-        let args: Vec<String> = app.args.iter().chain(extra).cloned().collect();
-        let request = cx.hal_start_domain(&app.package, &args);
+        let request = cx.hal_start_domain(&app.package, &app.domain_args(extra));
         self.domains.pending.insert(request, client);
         self.domains.clients.insert(client, DomainClient {
             request, domain: None, window: None, status: DomainStatus::Compiling,
@@ -273,7 +275,13 @@ impl App {
                             v.linked_functions(e.phase);
                             v.set_jit_busy(cx, false, "");
                         }
-                        v.set_progress(if matches!(e.status, DomainStatus::Compiling) { (e.percent as f32 / 100.0).clamp(0.0, 1.0) } else { 1.0 });
+                        // Only the app's first frame (`child_frame`) fills the bar: its compile
+                        // takes it up to the start, where a running app that has not drawn holds.
+                        match e.status {
+                            DomainStatus::Compiling => v.set_progress((e.percent / 100.0).clamp(0.0, 1.0) * STARTED),
+                            DomainStatus::Running => v.set_progress(v.progress().max(STARTED)),
+                            DomainStatus::Crashed | DomainStatus::Exited => v.set_progress(1.0),
+                        }
                     });
                 }
             }

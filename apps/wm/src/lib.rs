@@ -33,6 +33,7 @@ mod a11y;
 mod ai_bus;
 mod voice_ctrl;
 mod apps;
+mod autostart;
 mod binds;
 mod build;
 mod client_windows;
@@ -1420,6 +1421,9 @@ pub struct App {
     next_stand_in: ClientId,
     #[rust]
     draws: u64,
+    /// The apps that open once the desktop has drawn its first frame (`autostart`); taken then.
+    #[rust]
+    autostart: Vec<String>,
     #[rust]
     bar_shown_draw: u64,
     #[rust]
@@ -8155,6 +8159,8 @@ impl MatchEvent for App {
                 self.launch_app(cx, &app);
             }
           }
+        } else if !hub_app::test_wm() && !self.test_desk {
+            self.autostart = autostart::apps(&autostart::path(), std::env::var(autostart::IMAGE_ENV).ok().as_deref());
         }
 
         self.history_restore();
@@ -8577,6 +8583,14 @@ impl AppMain for App {
         self.gpu_pacing.on_event(cx, event);
         if matches!(event, Event::Draw(_)) {
             self.draws += 1;
+            if !self.autostart.is_empty() {
+                cx.new_next_frame();
+            }
+        } else if self.draws > 0 && !self.autostart.is_empty() {
+            for app in std::mem::take(&mut self.autostart) {
+                log!("wm: {app} starts with the desktop");
+                self.launch_app(cx, &app);
+            }
         }
         if matches!(event, Event::A11yAction(_)) { self.update_bar(cx); }
         if let Event::LiveEdit = event {

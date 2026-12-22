@@ -18,6 +18,7 @@ use makepad_widgets::makepad_platform::video_file::{SurfaceFormat, SurfaceKind};
 #[cfg(makepad_os)]
 use makepad_widgets::makepad_platform::video_file::makepados_stream_encoder::SurfacePipeline;
 use makepad_widgets::makepad_platform::video_file::{GpuCompletion, StreamTile, SurfaceHandle, StreamTuning, StreamVideoCodec, VideoStreamEncoder, VideoStreamEncoderOptions};
+use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -292,8 +293,12 @@ fn latest_scanout(mut job: Job, pending: &mut std::collections::VecDeque<Job>, s
     job
 }
 
-/// The tile messages of the pictures in flight, oldest first, with the slowest tile's encode (µs).
-type Gathering = std::collections::VecDeque<(u32, Vec<Option<proto::Video>>, u64, bool)>;
+/// A tile's answer, kept until every tile of its picture is in: its Annex-B, whether it is a key
+/// frame and when it was encoded.
+type TileAnswer = (Vec<u8>, bool, u64);
+/// The tiles of the pictures in flight, oldest first: each picture's tag, its tiles' answers and
+/// the slowest tile's encode (µs).
+type Gathering = std::collections::VecDeque<(PictureTag, Vec<Option<TileAnswer>>, u64)>;
 
 /// The UI's still timer requests a single refinement. Keep that decision with
 /// the picture through completion, even when another picture is in flight.
@@ -319,6 +324,48 @@ impl PictureTag {
 /// A worker's answer: (stream, picture, encoded, key, the encode's own time (µs), Annex-B
 /// or the failure).
 type Done = (usize, PictureTag, u64, bool, u64, Result<Vec<u8>, String>);
+
+/// Sends a worker's answer to the viewers. Pictures are numbered on the wire as they go out
+/// (`wire` holds the next number), so an engine that had nothing new (an empty answer for a
+/// whole picture) leaves no gap a viewer takes for a lost picture. The submission number stays
+/// the encoder's own: the stream's timestamps and the tiles a picture gathers.
+fn send_answer(d: Done, list: &[Stream], codec: u8, tiles: bool, gathering: &mut Gathering, wire: &Cell<u32>, stats: &EncodeStats, send: &dyn Fn(u32, bool, proto::Video)) -> Result<(), String> {
+    let (i, tag, encoded_ns, key, took_us, out) = d;
+    let data = out.map_err(|e| format!("desk link stream: picture {}: {e}; the encoders are opened again", tag.frame))?;
+    if data.is_empty() && !tiles {
+        return Ok(());
+    }
+    stats.encode_us_max.fetch_max(encoded_ns.saturating_sub(tag.built_ns) / 1000, Ordering::Relaxed);
+    let next = || {
+        let frame = wire.get();
+        wire.set(frame.wrapping_add(1));
+        frame
+    };
+    let parts = if tiles { list.len() } else { 1 };
+    let video = |frame, part: usize, key, built_ns, encoded_ns, data: &[u8]| {
+        proto::encode_video(frame, key, built_ns, encoded_ns, 0, (part as u8, parts as u8, list[part].x0, list[part].y0), codec, data)
+    };
+    if !tiles {
+        let frame = next();
+        send(frame, key, video(frame, i, key, tag.built_ns, encoded_ns, &data));
+        PictureTag { frame, ..tag }.complete(stats, took_us);
+        return Ok(());
+    }
+    // Each engine encodes in order: the oldest picture completes first.
+    let Some((_, answers, slowest)) = gathering.iter_mut().find(|(t, ..)| t.frame == tag.frame) else { return Ok(()) };
+    answers[i] = Some((data, key, encoded_ns));
+    *slowest = (*slowest).max(took_us);
+    while gathering.front().is_some_and(|(_, answers, _)| answers.iter().all(Option::is_some)) {
+        let (done, answers, slowest) = gathering.pop_front().unwrap();
+        let frame = next();
+        let all_key = answers.iter().flatten().all(|answer| answer.1);
+        let videos = answers.into_iter().flatten().enumerate()
+            .map(|(part, (data, key, encoded_ns))| video(frame, part, key, done.built_ns, encoded_ns, &data));
+        send(frame, all_key, proto::Video::join(videos));
+        PictureTag { frame, ..done }.complete(stats, slowest);
+    }
+    Ok(())
+}
 
 /// `total` kbit/s for a stream of `share` of the picture.
 fn share_kbps(total: u32, share: f64) -> u32 {
@@ -422,38 +469,14 @@ fn run(rx: Receiver<LoopMsg>, done_tx: Sender<LoopMsg>, subscribers: Subscribers
     let send = |frame: u32, key: bool, picture: proto::Video| {
         send_picture(&subscribers.lock().unwrap(), frame, key, picture);
     };
+    // The next picture's number on the wire.
+    let wire = Cell::new(0u32);
     let take = |d: Done, streams: &Option<(Streams, [u32; 2], Shape, bool)>, gathering: &mut Gathering, failed: &mut bool, fail: &mut dyn FnMut(String)| {
-        let (i, tag, encoded_ns, key, took_us, out) = d;
-        let PictureTag { frame, built_ns, .. } = tag;
         let Some((Streams { list, .. }, _, shape, tiles)) = streams else { return };
         let codec = if shape.hevc { proto::pref::HEVC } else { proto::pref::H264 };
-        let parts = if *tiles { list.len() } else { 1 };
-        match out {
-            Ok(data) if data.is_empty() && parts == 1 => {}
-            Ok(data) => {
-                let msg = proto::encode_video(frame, key, built_ns, encoded_ns, 0, (i as u8, parts as u8, list[i].x0, list[i].y0), codec, &data);
-                stats.encode_us_max.fetch_max(encoded_ns.saturating_sub(built_ns) / 1000, Ordering::Relaxed);
-                if parts == 1 {
-                    send(frame, key, msg);
-                    tag.complete(&stats, took_us);
-                } else {
-                    // each engine encodes in order: the oldest picture completes first
-                    let Some((_, slot, slowest, all_key)) = gathering.iter_mut().find(|(f, _, _, _)| *f == frame) else { return };
-                    *all_key &= key;
-                    slot[i] = Some(msg);
-                    *slowest = (*slowest).max(took_us);
-                    if gathering.front().is_some_and(|(_, parts, _, _)| parts.iter().all(Option::is_some)) {
-                        let (_, parts, slowest, all_key) = gathering.pop_front().unwrap();
-                        let all = proto::Video::join(parts.into_iter().map(Option::unwrap));
-                        send(frame, all_key, all);
-                        tag.complete(&stats, slowest);
-                    }
-                }
-            }
-            Err(e) => {
-                fail(format!("desk link stream: picture {frame}: {e}; the encoders are opened again"));
-                *failed = true;
-            }
+        if let Err(e) = send_answer(d, list, codec, *tiles, gathering, &wire, &stats, &send) {
+            fail(e);
+            *failed = true;
         }
     };
     let drain_until = |limit: usize,
@@ -597,7 +620,7 @@ fn run(rx: Receiver<LoopMsg>, done_tx: Sender<LoopMsg>, subscribers: Subscribers
                         return;
                     }
                     // every engine on its tiles of this picture at once
-                    gathering.push_back((frame, vec![None; n], 0, true));
+                    gathering.push_back((tag, vec![None; n], 0));
                     let (Streams { list, workers }, ..) = streams.as_mut().unwrap();
                     for (i, s) in list.iter().enumerate() {
                         if !workers.push(i, TileWork { surface: surface.clone(), held: held.clone(), ready: ready.clone(), kbps: share_kbps(kbps, s.share), key, refine, pts_100ns: frame as i64, tag }) {
@@ -732,6 +755,36 @@ mod tests {
         assert_eq!(rx_a.try_iter().count(), 3);
         assert!(matches!(rx_b.try_recv(), Ok(Out::Video(data)) if &*data.tiles()[0] == [3]));
         assert!(rx_b.try_recv().is_err());
+    }
+
+    #[test]
+    fn an_empty_answer_leaves_no_gap_in_the_pictures_on_the_wire() {
+        let stats = EncodeStats::default();
+        let sent = std::cell::RefCell::new(Vec::new());
+        let send = |frame: u32, key: bool, picture: proto::Video| {
+            let numbers = picture.tiles().iter().map(|tile| u32::from_le_bytes(tile[5..9].try_into().unwrap())).collect::<Vec<_>>();
+            sent.borrow_mut().push((frame, key, numbers));
+        };
+        let tag = |frame| PictureTag { frame, built_ns: 1, refine: false };
+        let answer = |tile, frame, key, data: &[u8]| -> Done { (tile, tag(frame), 2, key, 3, Ok(data.to_vec())) };
+        let wire = Cell::new(1095);
+        let mut gathering = Gathering::new();
+        // The engine was still busy with the last scanout: the second submission's answer is empty.
+        let whole = [Stream { share: 1.0, x0: 0, y0: 0 }];
+        for (frame, data) in [(1095, &[1][..]), (1096, &[][..]), (1097, &[2][..])] {
+            send_answer(answer(0, frame, false, data), &whole, proto::pref::H264, false, &mut gathering, &wire, &stats, &send).unwrap();
+        }
+        assert_eq!(*sent.borrow(), [(1095, false, vec![1095]), (1096, false, vec![1096])]);
+        assert_eq!(stats.last_frame.load(Ordering::Relaxed), 1096);
+        // Tiled pictures go out whole and in order, numbered on from there.
+        let halves = [Stream { share: 0.5, x0: 0, y0: 0 }, Stream { share: 0.5, x0: 320, y0: 0 }];
+        gathering.extend([1098, 1099].map(|frame| (tag(frame), vec![None; 2], 0)));
+        for (tile, frame) in [(0, 1098), (0, 1099), (1, 1098), (1, 1099)] {
+            send_answer(answer(tile, frame, true, &[9]), &halves, proto::pref::H264, true, &mut gathering, &wire, &stats, &send).unwrap();
+        }
+        assert_eq!(sent.borrow()[2..], [(1097, true, vec![1097, 1097]), (1098, true, vec![1098, 1098])]);
+        assert!(gathering.is_empty());
+        assert_eq!(wire.get(), 1099);
     }
 
     const SIZE: [u32; 2] = [640, 480];

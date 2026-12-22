@@ -3,6 +3,11 @@
 //! The Display dropdown is about what the screens show, packed tight so
 //! the whole of it fits a short screen without scrolling:
 //!
+//! * Scale, first under the title so it stays on screen however far it is
+//!   turned up: one slider, live while dragged and saved on release,
+//!   snapping to the multiples (ticks). It is one value for every screen:
+//!   the desktop is one window with one scale, so a per-screen scale is not
+//!   something the WM can show (the row says so).
 //! * The arrangement diagram: the screens side by side, as the desktop has
 //!   them, each box its screen at one scale for all, with the chips of the
 //!   monitors it shows (the monitor's name, its connector, its mode) inside
@@ -34,10 +39,6 @@
 //!   scale slider is then the virtual desktop's.
 //! * Pace by picks the rate frames follow while several monitors show; it
 //!   applies at once.
-//! * Scale: one slider, live while dragged and saved on release, snapping
-//!   to the multiples (ticks). It is one value for every screen: the
-//!   desktop is one window with one scale, so a per-screen scale is not
-//!   something the WM can show (the row says so).
 //! * The last row opens Mouse & touchpad and the Render on GPU list.
 use super::*;
 use super::super::ui::HAlign;
@@ -873,12 +874,13 @@ impl ShellPanel {
             && self.display_snapshot.outputs.iter().filter(|o| o.active).count() > 1
     }
 
+    /// The Pace by row and its unfolded chips, then a separator.
     fn pace_height(&self) -> f64 {
         if !self.pace_shown() {
             return 0.0;
         }
         let rows = if self.pace_open { pacing_choices(&self.display_snapshot).len().div_ceil(PACE_CHIPS) } else { 0 };
-        CONTROL_H + rows as f64 * CHIP_H
+        CONTROL_H + rows as f64 * CHIP_H + SEP_H
     }
 
     fn gpu_items(&self) -> usize {
@@ -895,15 +897,14 @@ impl ShellPanel {
         if self.pointer_settings {
             return self.pointer_settings_height();
         }
-        let mut h = TITLE_H + SEP_H;
+        let mut h = TITLE_H + SEP_H + CAPTION_H + SCALE_SLIDER_H + SEP_H;
         if self.arranging() {
             let config = self.display_config();
             h += self.diagram_plan(&config, width).1 + self.details_height(&config);
         } else {
             h += SCREEN_LINE_H * if self.panels_line().is_some() { 2.0 } else { 1.0 };
         }
-        h += self.apply_height() + SEP_H + self.desktop_height() + self.pace_height();
-        h += SEP_H + CAPTION_H + SCALE_SLIDER_H + SEP_H + PICKER_ROW_H;
+        h += self.apply_height() + SEP_H + self.desktop_height() + self.pace_height() + PICKER_ROW_H;
         h += self.gpu_items() as f64 * LIST_ITEM_H;
         if self.gpu_status_shown() {
             h += GPU_STATUS_H;
@@ -972,6 +973,12 @@ impl ShellPanel {
         let (sep, next) = cut_top(rest, SEP_H);
         rest = next;
         self.d.separator(cx, sep, fg, 0.12);
+        // The scale leads: a card taller than the screen loses its bottom,
+        // so however far the scale is turned up its slider stays on screen.
+        rest = self.draw_scale(cx, rest);
+        let (sep, next) = cut_top(rest, SEP_H);
+        rest = next;
+        self.d.separator(cx, sep, fg, 0.12);
         if arranging {
             let (plan, height) = self.diagram_plan(&config, body.size.x);
             let (area, next) = cut_top(rest, height);
@@ -986,7 +993,7 @@ impl ShellPanel {
                     if mode.panels == VirtualPanels::Off { "off" } else { "mirror the desktop" }),
                 _ if snapshot.direct && self.virtual_desktop() => "Virtual display".to_string(),
                 _ if snapshot.direct => "No connected screen".to_string(),
-                _ => "The desktop owns the screens; the scale below still applies".to_string(),
+                _ => "The desktop owns the screens; the scale above still applies".to_string(),
             };
             self.unavailable(cx, row, &line);
             if let Some(panels) = self.panels_line() {
@@ -1011,20 +1018,16 @@ impl ShellPanel {
             self.virtual_size_targets.clear();
         }
         if self.pace_shown() {
-            let (area, next) = cut_top(rest, self.pace_height());
+            let (area, next) = cut_top(rest, self.pace_height() - SEP_H);
             rest = next;
             self.draw_pace(cx, area);
+            let (sep, next) = cut_top(rest, SEP_H);
+            rest = next;
+            self.d.separator(cx, sep, fg, 0.12);
         } else {
             self.pace_open = false;
             self.pace_targets.clear();
         }
-        let (sep, next) = cut_top(rest, SEP_H);
-        rest = next;
-        self.d.separator(cx, sep, fg, 0.12);
-        rest = self.draw_scale(cx, rest);
-        let (sep, next) = cut_top(rest, SEP_H);
-        rest = next;
-        self.d.separator(cx, sep, fg, 0.12);
         rest = self.draw_footer(cx, rest);
         if !self.system_notice.is_empty() {
             let notice = self.system_notice.clone();
@@ -2450,5 +2453,69 @@ mod tests {
         assert!(drop(&DragItem::Output(b.into()), DropAt::Insert(1)).is_none());
         assert!(drop(&DragItem::Screen(1), DropAt::Insert(1)).is_none() && drop(&DragItem::Screen(1), DropAt::Insert(2)).is_none());
         assert!(drop(&DragItem::Screen(0), DropAt::Off).is_none(), "a screen is not turned off whole");
+    }
+
+    /// The scale slider leads the Display menu, under the title and above
+    /// everything that grows with the screens, so a card taller than the
+    /// screen never loses it; and the card is as tall as what it draws,
+    /// one separator between each two blocks.
+    #[test]
+    fn the_scale_slider_leads_the_display_menu_and_the_card_fits_what_it_draws() {
+        use crate::display_output::tests::published;
+        use crate::shell::display_menu::gallery_fixture;
+        use makepad_widgets::makepad_draw::cx_draw::CxDraw;
+        use makepad_widgets::makepad_platform::linux_display::VirtualDisplay;
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut panel = cx.with_vm(ShellPanel::script_new);
+        let pass = DrawPass::new(&mut cx);
+        let size = dvec2(800.0, 1200.0);
+        pass.set_size(&mut cx, size);
+        let mut list = DrawList2d::new(&mut cx);
+        let event = DrawEvent::default();
+        let mut draw = CxDraw::new(&mut cx, &event);
+        let mut cx = Cx2d::new(&mut draw);
+        cx.begin_pass(&pass, Some(1.0));
+        list.begin_always(&mut cx);
+        cx.begin_root_turtle(size, Layout::flow_overlay());
+        let window = VirtualDisplay { width: 2560, height: 1440, refresh_mhz: 120_000, panels: VirtualPanels::Mirror };
+        let cases = [
+            ("four monitors", gallery_fixture().0, true),
+            ("one monitor", published("HDMI-A-1", (3840, 2160, 60.0), None), true),
+            ("the virtual display", published("HDMI-A-1", (3840, 2160, 60.0), Some(window)), false),
+            ("no screen", LinuxDisplaySnapshot { direct: true, ..Default::default() }, false),
+            ("the desktop's screens", LinuxDisplaySnapshot::default(), false),
+        ];
+        let width = 558.0;
+        // A control sits this far inside its row, top and bottom.
+        let inside = 2.0;
+        for (case, snapshot, arranging) in cases {
+            let direct = snapshot.direct;
+            panel.display_snapshot = snapshot;
+            assert_eq!(panel.arranging(), arranging, "{case}");
+            let body = rect(20.0, 40.0, width, panel.monitor_height(width));
+            let bottom = body.pos.y + body.size.y;
+            panel.hits.clear();
+            panel.draw_monitor(&mut cx, body);
+            let hit = |want: Hit| panel.hits.iter().find(|(h, _)| *h == want).map(|(_, r)| *r);
+            let slider = hit(Hit::DpiScaleSlider).expect(case);
+            assert_eq!(slider.pos.y, body.pos.y + TITLE_H + SEP_H + CAPTION_H, "{case}: the slider first under the title");
+            let under = slider.pos.y + slider.size.y + SEP_H;
+            assert!(panel.hits.iter().all(|(h, r)| *h == Hit::DpiScaleSlider || (r.pos.y >= under && r.pos.y + r.size.y <= bottom)),
+                "{case}: every other control under it, inside the card: {:?}", panel.hits);
+            assert!(panel.display_drops.iter().all(|(_, r)| r.pos.y >= under), "{case}: the diagram under it");
+            assert_eq!(!panel.display_drops.is_empty(), arranging, "{case}");
+            if direct {
+                let footer = hit(Hit::GpuPicker).expect(case);
+                assert_eq!(footer.pos.y + footer.size.y, bottom, "{case}: the footer ends the card");
+                let above = hit(Hit::PacePicker).or(hit(Hit::Desktop(true))).or(hit(Hit::Desktop(false))).expect(case);
+                assert_eq!(above.pos.y + above.size.y + inside + SEP_H, footer.pos.y, "{case}: one separator over the footer");
+            } else {
+                assert_eq!(body.size.y, TITLE_H + SEP_H + CAPTION_H + SCALE_SLIDER_H + SEP_H + SCREEN_LINE_H + SEP_H + PICKER_ROW_H,
+                    "{case}: the title, the scale, its line and the footer, one separator between each");
+            }
+        }
+        cx.end_pass_sized_turtle();
+        list.end(&mut cx);
+        cx.end_pass(&pass);
     }
 }

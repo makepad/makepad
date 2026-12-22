@@ -93,41 +93,33 @@ fn win11_caption(dark: bool, focus: f64) -> (Vec4f, Vec4f) {
     }
 }
 
-/// Caption symbols were tiny bitmaps, with a low underline and a heavy
-/// top edge on the maximize box. Modern scalable outline icons look wrong.
+/// The classic caption bitmaps as `(x, y, w, h)` in the points of the 16 by 14
+/// button, the same the Windows 2000 sheet draws (`caption_button`). Modern
+/// scalable outline icons look wrong.
+fn retro_glyph(hit: ChromeHit, restore: bool) -> &'static [(f64, f64, f64, f64)] {
+    match hit {
+        ChromeHit::Close => &[
+            (4.0,3.0,2.0,1.0),(10.0,3.0,2.0,1.0),(5.0,4.0,2.0,1.0),(9.0,4.0,2.0,1.0),
+            (6.0,5.0,4.0,1.0),(7.0,6.0,2.0,1.0),(6.0,7.0,4.0,1.0),
+            (5.0,8.0,2.0,1.0),(9.0,8.0,2.0,1.0),(4.0,9.0,2.0,1.0),(10.0,9.0,2.0,1.0),
+        ],
+        ChromeHit::Minimize => &[(4.0,9.0,6.0,2.0)],
+        ChromeHit::Maximize if restore => &[
+            (5.0,2.0,6.0,2.0),(5.0,4.0,1.0,1.0),(10.0,4.0,1.0,4.0),(9.0,7.0,1.0,1.0),
+            (3.0,5.0,6.0,2.0),(3.0,7.0,1.0,3.0),(8.0,7.0,1.0,3.0),(3.0,10.0,6.0,1.0),
+        ],
+        ChromeHit::Maximize => &[(3.0,2.0,9.0,2.0),(3.0,4.0,1.0,6.0),(11.0,4.0,1.0,6.0),(3.0,10.0,9.0,1.0)],
+        _ => &[],
+    }
+}
+
 fn draw_retro_caption(draw: &mut ShellDraw, cx: &mut Cx2d, button: Rect,
     hit: ChromeHit, pressed: bool, restore: bool, opacity: f32) {
     use crate::shell::{alpha, rgb, ui::rect};
-    let offset = if pressed {1.0} else {0.0};
-    let x = button.pos.x + ((button.size.x - 10.0) * 0.5).floor() + offset;
-    let y = button.pos.y + ((button.size.y - 10.0) * 0.5).floor() + offset;
+    let at = button.pos + if pressed {dvec2(1.0,1.0)} else {dvec2(0.0,0.0)};
     let ink = alpha(rgb(0,0,0),opacity);
-    match hit {
-        ChromeHit::Close => {
-            for i in 0..8 {
-                let i=i as f64;
-                let left = (i - 1.0).max(0.0);
-                let right = (i + 2.0).min(8.0);
-                draw.solid(cx,rect(x+1.0+left,y+1.0+i,right-left,1.0),ink);
-                draw.solid(cx,rect(x+9.0-right,y+1.0+i,right-left,1.0),ink);
-            }
-        }
-        ChromeHit::Minimize => draw.solid(cx,rect(x+1.0,y+7.0,6.0,2.0),ink),
-        ChromeHit::Maximize if restore => {
-            for (dx,dy,w,h) in [
-                (3.0,0.0,6.0,2.0),(3.0,2.0,1.0,1.0),(8.0,2.0,1.0,4.0),(6.0,5.0,2.0,1.0),
-                (0.0,3.0,6.0,2.0),(0.0,5.0,1.0,3.0),(5.0,5.0,1.0,3.0),(0.0,8.0,6.0,1.0),
-            ] {
-                draw.solid(cx,rect(x+dx,y+dy,w,h),ink);
-            }
-        }
-        ChromeHit::Maximize => {
-            draw.solid(cx,rect(x,y+1.0,10.0,2.0),ink);
-            draw.solid(cx,rect(x,y+3.0,1.0,6.0),ink);
-            draw.solid(cx,rect(x+9.0,y+3.0,1.0,6.0),ink);
-            draw.solid(cx,rect(x,y+9.0,10.0,1.0),ink);
-        }
-        _ => {}
+    for &(x,y,w,h) in retro_glyph(hit, restore) {
+        draw.solid(cx,rect(at.x+x,at.y+y,w,h),ink);
     }
 }
 /// The tab strip a grouped tile wears, just inside its border — hyprland's
@@ -3399,6 +3391,41 @@ mod tests {
         desk.host_buttons.insert(client);
         desk.draw_host_chrome(&mut cx, client, r, r.size.y, true, 1.0, 1.0);
         assert!(desk.title_hits.is_empty());
+    }
+
+    #[test]
+    fn classic_caption_glyphs_are_the_windows_2000_bitmaps() {
+        let bitmap = |hit, restore| {
+            let mut rows = vec![vec![b'.'; 16]; 14];
+            for &(x, y, w, h) in retro_glyph(hit, restore) {
+                for row in &mut rows[y as usize..(y + h) as usize] {
+                    for dot in &mut row[x as usize..(x + w) as usize] {
+                        assert_eq!(*dot, b'.', "a translucent caption must not ink a dot twice");
+                        *dot = b'#';
+                    }
+                }
+            }
+            // The 2 point bevel stays clear on every side.
+            assert!(rows.iter().enumerate().all(|(y, row)| row.iter().enumerate()
+                .all(|(x, dot)| *dot == b'.' || ((2..14).contains(&x) && (2..12).contains(&y)))));
+            rows[2..11].iter().map(|row| String::from_utf8(row[3..12].to_vec()).unwrap()).collect::<Vec<_>>()
+        };
+        assert_eq!(bitmap(ChromeHit::Close, false), [
+            ".........", ".##....##", "..##..##.", "...####..", "....##...",
+            "...####..", "..##..##.", ".##....##", ".........",
+        ]);
+        assert_eq!(bitmap(ChromeHit::Minimize, false), [
+            ".........", ".........", ".........", ".........", ".........",
+            ".........", ".........", ".######..", ".######..",
+        ]);
+        assert_eq!(bitmap(ChromeHit::Maximize, false), [
+            "#########", "#########", "#.......#", "#.......#", "#.......#",
+            "#.......#", "#.......#", "#.......#", "#########",
+        ]);
+        assert_eq!(bitmap(ChromeHit::Maximize, true), [
+            "..######.", "..######.", "..#....#.", "######.#.", "######.#.",
+            "#....###.", "#....#...", "#....#...", "######...",
+        ]);
     }
 
     #[test]

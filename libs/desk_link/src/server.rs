@@ -145,6 +145,11 @@ const SILENT: Duration = Duration::from_secs(6);
 
 /// Give the other direction a turn even when this one keeps making progress.
 const IO_TURN: Duration = Duration::from_millis(1);
+/// What a session's socket holds to send: a picture or two, so a link that falls behind shows
+/// in its feed's backlog (the rate control's signal) at once, and a pong never waits behind
+/// seconds of queued video.
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+const SEND_BUFFER: usize = 256 << 10;
 
 /// How long a session holds a viewer's input behind a clipboard text the desktop has not taken:
 /// a desktop that never answers (a bug) costs a pause, never a dead keyboard.
@@ -801,6 +806,10 @@ impl SessionCtx {
 
     fn serve(&self, tcp: TcpStream, lock: &mut LockSeen) -> Result<String, String> {
         tcp.set_nonblocking(false).map_err(|e| e.to_string())?;
+        #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+        if let Err(e) = makepad_core_util::tcp::limit_send_buffer(&tcp, SEND_BUFFER) {
+            (self.log)(&format!("desk link session {}: the send buffer stays the system's: {e}", self.session));
+        }
         // the handshake and the hello: a silent peer cannot hold the connection open
         tcp.set_read_timeout(Some(Duration::from_secs(5))).map_err(|e| e.to_string())?;
         tcp.set_write_timeout(Some(Duration::from_secs(5))).map_err(|e| e.to_string())?;
