@@ -28,6 +28,39 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 
+/// Only the immutable lower layer crosses the host boundary. PID 1
+/// supplies a private upper for generated files such as Cargo.lock.
+pub const BUILD_LOWER: &str = "/run/devhub/base";
+pub const BUILD_ROOT: &str = "/src";
+
+/// The host publishes only verified archives. The PTY child expands them
+/// into private Linux storage, with a separate copy for a mutable app home.
+pub const BUILD_ARCHIVES: &str = "archives";
+pub const BUILD_INPUTS: &str = "/tmp/devhub/inputs";
+pub const BUILD_HOMES: &str = "/tmp/devhub/homes";
+
+pub fn is_input_hash(hash: &str) -> bool {
+    hash.len() == 64 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+pub fn build_input(path: &str) -> Option<&str> {
+    let (parent, hash) = path.rsplit_once('/')?;
+    (matches!(parent, BUILD_INPUTS | BUILD_HOMES) && is_input_hash(hash)).then_some(hash)
+}
+
+/// Ordered MountWorkspace requests after a MakepadOS build guest resumes.
+pub const BUILD_MOUNTS: &[(&str, &str, bool)] = &[("workspace", BUILD_LOWER, true), ("lease", "/lease", false)];
+
+/// The guest and the host both start with these paths. No host paths for
+/// scratch, toolchains or output are valid inside a Linux build VM.
+pub const BUILD_ENV: &[(&str, &str)] = &[
+    ("RELAX_WORKSPACE", BUILD_ROOT), ("CARGO_TARGET_DIR", "/target/build"), ("CARGO_HOME", "/target/cargo-home"),
+    ("CARGO_NET_OFFLINE", "true"), ("HOME", "/tmp"), ("PATH", "/lease/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/target/cargo-home/bin"),
+    ("DEVHUB_KEEP", "/lease/keep"), ("DEVHUB_YIELD", "/lease/yield"),
+    ("DEVHUB_TOLD", "/lease/told"), ("MAKEPAD_TEST_ARTIFACTS", "/lease/artifacts"),
+    ("TMPDIR", "/lease/tmp"), ("TMP", "/lease/tmp"), ("TEMP", "/lease/tmp"),
+];
+
 /// The four bytes every frame starts with.
 pub const MAGIC: [u8; 4] = *b"MAVM";
 /// The protocol version this crate speaks.
@@ -156,6 +189,9 @@ mod msg_type {
     pub const EXEC_EOF: u16 = 30;
     pub const EXEC_SIGNAL: u16 = 31;
     pub const EXEC_EXIT: u16 = 32;
+    pub const PROBE_GPU: u16 = 33;
+    pub const GPU_ACK: u16 = 34;
+    pub const PROBE_PCI_GPU: u16 = 35;
 }
 
 /// `AccelEventKind` subtags on the wire.
@@ -274,6 +310,12 @@ pub enum Message {
     ResumeAck { generation: u64, clock_ok: bool, rng_ok: bool },
     /// Host to guest: the wall clock, to be moved forward only.
     ClockSync { epoch_ns: u64 },
+    /// Discover the virtio GPU attached to a seeded build clone before its mounts.
+    ProbeGpu,
+    /// Check the assigned PCI display controller in a seeded build guest before its mounts.
+    ProbePciGpu { vendor: u16, device: u16 },
+    /// Guest to host: whether the requested GPU has a usable DRM render node.
+    GpuAck { ok: bool, reason: String },
     /// Host to guest: mount the virtio-fs `tag` at `target`.
     MountWorkspace { tag: String, target: String, read_only: bool },
     /// Guest to host: the answer to a `MountWorkspace`.
@@ -520,6 +562,9 @@ impl Message {
             Message::ResumeSeed { .. } => msg_type::RESUME_SEED,
             Message::ResumeAck { .. } => msg_type::RESUME_ACK,
             Message::ClockSync { .. } => msg_type::CLOCK_SYNC,
+            Message::ProbeGpu => msg_type::PROBE_GPU,
+            Message::ProbePciGpu { .. } => msg_type::PROBE_PCI_GPU,
+            Message::GpuAck { .. } => msg_type::GPU_ACK,
             Message::MountWorkspace { .. } => msg_type::MOUNT_WORKSPACE,
             Message::MountAck { .. } => msg_type::MOUNT_ACK,
             Message::AccelOpen(_) => msg_type::ACCEL_OPEN,
@@ -589,7 +634,11 @@ impl Message {
                 put_u32(out, *format);
                 put_bytes(out, pixels);
             }
-            Message::TemplateReady | Message::AccelCancel => {}
+            Message::TemplateReady | Message::ProbeGpu | Message::AccelCancel => {}
+            Message::ProbePciGpu { vendor, device } => {
+                put_u16(out, *vendor);
+                put_u16(out, *device);
+            }
             Message::ResumeSeed { entropy, epoch_ns, generation } => {
                 out.extend_from_slice(entropy);
                 put_u64(out, *epoch_ns);
@@ -606,7 +655,7 @@ impl Message {
                 put_str(out, target);
                 out.push(u8::from(*read_only));
             }
-            Message::MountAck { ok, reason } => {
+            Message::MountAck { ok, reason } | Message::GpuAck { ok, reason } => {
                 out.push(u8::from(*ok));
                 put_str(out, reason);
             }
@@ -753,6 +802,9 @@ impl Message {
             msg_type::MOUNT_WORKSPACE => {
                 Message::MountWorkspace { tag: r.string()?, target: r.string()?, read_only: r.bool()? }
             }
+            msg_type::PROBE_GPU => Message::ProbeGpu,
+            msg_type::PROBE_PCI_GPU => Message::ProbePciGpu { vendor: r.u16()?, device: r.u16()? },
+            msg_type::GPU_ACK => Message::GpuAck { ok: r.bool()?, reason: r.string()? },
             msg_type::MOUNT_ACK => Message::MountAck { ok: r.bool()?, reason: r.string()? },
             msg_type::ACCEL_OPEN => {
                 let tool = r.u8()?;

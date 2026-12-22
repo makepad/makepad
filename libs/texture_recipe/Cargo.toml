@@ -1,0 +1,13 @@
+[package]
+name = "makepad-texture-recipe"
+version = "0.1.0"
+edition = "2021"
+description = "Procedural texture recipes as data: the node graph, its recorder, the CPU evaluator, and per-vertex placement ageing"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+# Deterministic transcendentals: two devices make identical bytes from one seed.
+makepad-math = { path = "../math", version = "1.0.0" }
+# The ray query the placement ageing traces a piece against itself with.
+makepad-csg-mesh = { path = "../csg/csg_mesh" }
+makepad-csg-math = { path = "../csg/csg_math" }

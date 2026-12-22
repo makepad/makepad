@@ -74,6 +74,8 @@ fn os_hostname() -> String {
 /// The env var the WM sets to the node's conf file (as for the AI Hub): its presence makes the
 /// app a node.
 pub const NODE_CONF_ENV: &str = "MAKEPAD_DEVHUB_NODE_CONF";
+/// A remote control endpoint. Independent of the inbound node listener.
+pub const MASTER_ENV: &str = "MAKEPAD_DEVHUB_MASTER";
 
 
 /// `key = value` lines, all optional:
@@ -82,6 +84,7 @@ pub const NODE_CONF_ENV: &str = "MAKEPAD_DEVHUB_NODE_CONF";
 /// name = 89               # default: the last octet of the LAN address
 /// host = 192.0.2.89       # the LAN address to listen on (default: this machine's private IPv4)
 /// port = 8797
+/// master = <bound-ip>:<port>   # resident outbound control, independent of enabled
 /// hitch_ms = 500          # shorter hitches are not reported
 /// launch = makepad run    # what `session launch <app>` runs
 /// embedded = off          # on: devhub runs inside the JIT host it observes (phones, headsets)
@@ -94,6 +97,8 @@ pub struct NodeConf {
     pub enabled: bool,
     pub name: String,
     pub host: Option<std::net::IpAddr>,
+    /// An embedded system can provision its outbound client without enabling the worker.
+    pub master: Option<String>,
     pub port: u16,
     pub hitch_ms: f64,
     pub launch: Vec<String>,
@@ -121,12 +126,20 @@ fn default_launch() -> Vec<String> {
 
 impl Default for NodeConf {
     fn default() -> Self {
-        NodeConf { enabled: true, name: String::new(), host: None, port: NODE_PORT, hitch_ms: HITCH_MS, launch: default_launch(), embedded: false, discovery: !cfg!(target_os = "macos") }
+        NodeConf { enabled: true, name: String::new(), host: None, master: None, port: NODE_PORT, hitch_ms: HITCH_MS, launch: default_launch(), embedded: false, discovery: !cfg!(target_os = "macos") }
     }
 }
 
 impl NodeConf {
     pub fn parse(text: &str) -> NodeConf {
+        let mut c = Self::provisioned(text);
+        if c.name.is_empty() { c.name = default_machine_name(); }
+        c
+    }
+
+    /// The resident only joins as a worker under an explicitly assigned name.
+    /// A client can be provisioned without a worker or a local hostname.
+    pub fn provisioned(text: &str) -> NodeConf {
         let mut c = NodeConf::default();
         for line in text.lines() {
             let line = line.split('#').next().unwrap_or("").trim();
@@ -136,6 +149,7 @@ impl NodeConf {
                 "enabled" => c.enabled = !matches!(v, "off" | "false" | "0"),
                 "name" if valid_name(v) => c.name = v.to_string(),
                 "host" => c.host = v.parse().ok(),
+                "master" => c.master = (!v.is_empty()).then(|| v.to_string()),
                 "port" => c.port = v.parse().unwrap_or(c.port),
                 "hitch_ms" => c.hitch_ms = v.parse().unwrap_or(c.hitch_ms),
                 "embedded" => c.embedded = matches!(v, "on" | "true" | "1"),
@@ -143,9 +157,6 @@ impl NodeConf {
                 "launch" if !v.is_empty() => c.launch = v.split_whitespace().map(str::to_string).collect(),
                 _ => eprintln!("devhub: conf: skipped `{line}`"),
             }
-        }
-        if c.name.is_empty() {
-            c.name = default_machine_name();
         }
         c
     }
@@ -226,6 +237,13 @@ mod tests {
         assert_eq!(c.hitch_ms, 250.0);
         assert_eq!(c.launch, vec!["/home/me/bin/makepad", "run"]);
         assert!(c.enabled);
+        assert!(c.master.is_none());
+        let client = super::NodeConf::provisioned("enabled = off\nmaster = 192.0.2.1:4000 # control\n");
+        assert!(!client.enabled);
+        assert!(client.name.is_empty());
+        assert!(super::NodeConf::provisioned("# name = worker\nmaster = 192.0.2.1:4000").name.is_empty());
+        assert_eq!(super::NodeConf::provisioned("name = worker # signed").name, "worker");
+        assert_eq!(client.master.as_deref(), Some("192.0.2.1:4000"));
         assert!(!super::NodeConf::parse("enabled = off\nname = x\n").enabled);
     }
 }

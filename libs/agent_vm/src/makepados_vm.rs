@@ -13,11 +13,15 @@
 //! the bridge, device completions and timer deadlines. A halted vCPU parks
 //! until its interrupt controller or a stop request wakes it.
 
+mod smp;
+use smp::SmpBus;
+#[cfg(any(all(test, unix), target_arch = "aarch64"))]
+use makepad_os_vmm::machine::{ArmDeviceBus, LinuxMachineArm64};
 use crate::backend::{Isolation, VmConfig, VmState};
 use crate::proxy::{EgressProxy, ProxyPolicy};
 use crate::supervisor::{HostSession, HostTransport};
 use makepad_os_arm64_softvm_host::OsEntropySource;
-use makepad_os_vmm::guest_mem::RamLayout;
+use makepad_os_vmm::guest_mem::{RamLayout, RAM_MIN};
 use makepad_os_vmm::machine::{DeviceBus, LinuxDevices, LinuxMachine, LinuxVcpu, LinuxVmConfig, VcpuStep};
 use makepad_os_vmm::virtio_blk::BlockBackend;
 use makepad_os_vmm::vsock_bridge::{
@@ -108,9 +112,13 @@ pub enum VmExitKind {
     HostError(String),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GuestArch { X86_64, Arm64 }
+
 /// Why a guest died, as the vCPU that saw it first reports it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VmCrashReport {
+    pub arch: GuestArch,
     pub vcpu: usize,
     pub exit_kind: VmExitKind,
     /// The hypervisor's own exit code (SVM EXITCODE, VMX basic reason) of a failed exit.
@@ -125,7 +133,7 @@ impl VmCrashReport {
     /// The report of `cpu`'s exit, with the registers that exit left when the hypervisor still
     /// gives them.
     fn of(cpu: &mut LinuxVcpu, exit_kind: VmExitKind, raw_exit_code: Option<u64>) -> Self {
-        let mut report = Self { vcpu: cpu.id, exit_kind, raw_exit_code, rip_or_pc: None, regs_dump: String::new() };
+        let mut report = Self { arch: GuestArch::X86_64, vcpu: cpu.id, exit_kind, raw_exit_code, rip_or_pc: None, regs_dump: String::new() };
         if let Ok(r) = cpu.regs() {
             report.rip_or_pc = Some(r.rip);
             report.regs_dump = format!(
@@ -146,6 +154,7 @@ impl std::fmt::Display for VmCrashReport {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "vCPU {}: ", self.vcpu)?;
         match &self.exit_kind {
+            VmExitKind::Shutdown if self.arch == GuestArch::Arm64 => write!(f, "guest shutdown")?,
             VmExitKind::Shutdown => write!(f, "guest shutdown (power-off or triple fault)")?,
             VmExitKind::Reset => write!(f, "guest reset")?,
             VmExitKind::Failed => write!(f, "an exit the VMM cannot handle")?,
@@ -154,9 +163,10 @@ impl std::fmt::Display for VmCrashReport {
         if let Some(code) = self.raw_exit_code {
             write!(f, ", raw exit code {code:#x}")?;
         }
+        let name = match self.arch { GuestArch::X86_64 => "rip", GuestArch::Arm64 => "pc" };
         match self.rip_or_pc {
-            Some(rip) => write!(f, ", rip {rip:#x}")?,
-            None => write!(f, ", rip unknown")?,
+            Some(pc) => write!(f, ", {name} {pc:#x}")?,
+            None => write!(f, ", {name} unknown")?,
         }
         if !self.regs_dump.is_empty() {
             write!(f, "\n{}", self.regs_dump.trim_end())?;
@@ -169,15 +179,12 @@ struct Shared {
     state: AtomicU8,
     error: Mutex<Option<String>>,
     crash: OnceLock<VmCrashReport>,
-    epoch: OnceLock<Instant>,
-    base_ns: u64,
+    clock: smp::Clock,
 }
 
 impl Shared {
     fn now(&self) -> u64 {
-        let now = Instant::now();
-        let elapsed = now.saturating_duration_since(*self.epoch.get_or_init(|| now));
-        self.base_ns.saturating_add(elapsed.as_nanos() as u64)
+        self.clock.now()
     }
 
     fn fail(&self, why: String) {
@@ -204,14 +211,32 @@ impl BuildGuest {
     #[cfg(not(target_arch = "aarch64"))]
     pub const KERNEL: &'static str = "/vm/vmlinux";
 
-    pub fn new(ram_bytes: u64, root: Box<dyn BlockBackend>, target: Box<dyn BlockBackend>,
-        source: &makepad_os_vmm::src_pack_fs::SourceMount) -> Self {
+    /// Keep a quarter of the admitted amount for the private target overlay.
+    /// Never let the loader round an undersized reservation up to its minimum.
+    pub fn ram_bytes(charge: u64) -> u64 {
+        let bytes = charge / 4 * 3;
+        if bytes < RAM_MIN { 0 } else { RamLayout::for_ram_bytes(bytes).total() }
+    }
+
+    /// Choose once using the smallest guest RAM the pool can offer. Keep two
+    /// cores for host work and allow at least one minimum guest per build CPU.
+    pub fn vcpus(host_cores: u32, backend_max: u32, ram_bytes: u64) -> u32 {
+        let memory_limit = ram_bytes / RAM_MIN;
+        let cpus = host_cores.saturating_sub(2).clamp(1, 8).min(backend_max);
+        u64::from(cpus).min(memory_limit) as u32
+    }
+
+    pub fn new(ram_bytes: u64, vcpu_count: u32, root: Box<dyn BlockBackend>, target: Box<dyn BlockBackend>,
+        source: &makepad_os_vmm::src_pack_fs::SourceMount, lease: &makepad_os_vmm::virtio_fs::LeaseMount) -> Self {
         let config = LinuxVmConfig {
-            ram_bytes, rootfs_read_only: true, enable_net: false, enable_console: true,
-            cmdline: "console=ttyS0 console=hvc0 root=/dev/vda ro rootwait panic=1".into(),
+            ram_bytes, vcpu_count, rootfs_read_only: true, enable_net: false, enable_console: true,
+            cmdline: "console=ttyS0 console=hvc0 root=/dev/vda ro rootwait panic=1 makepad.devhub=1 init=/init".into(),
             ..LinuxVmConfig::default()
         };
-        let devices = LinuxDevices { root_disk: Some(root), data_disk: Some(target), fs: Some(Box::new(source.fs())) };
+        let devices = LinuxDevices {
+            root_disk: Some(root), data_disk: Some(target),
+            fs: Some(Box::new(source.fs())), lease_fs: Some(Box::new(lease.fs())),
+        };
         Self { config, devices }
     }
 
@@ -231,12 +256,18 @@ impl BuildGuest {
 
     #[cfg(any(all(test, unix), target_arch = "aarch64"))]
     fn arm_machine(self, hv: &mut dyn HypervisorBackend, kernel: &[u8], initrd: Option<&[u8]>,
-        hz: u64, bridge: &VsockBridge) -> io::Result<makepad_os_vmm::machine::LinuxMachineArm64> {
-        use makepad_os_vmm::{boot_linux_arm64, machine::LinuxMachineArm64};
+        hz: u64, bridge: &VsockBridge) -> io::Result<LinuxMachineArm64> {
+        use makepad_os_vmm::boot_linux_arm64;
         // Reject a wrong-architecture image before allocating guest RAM.
         boot_linux_arm64::image_header(kernel).map_err(vmm_error)?;
-        LinuxMachineArm64::new_with_notify(hv, &self.config, kernel, initrd, self.devices,
-            hz, bridge.notifier()).map_err(vmm_error)
+        // The guest enumerates an empty root during boot. A GPU lease
+        // rescans the bus only after a private device has been installed.
+        let boot = if hv.shared_frames().is_some() {
+            LinuxMachineArm64::new_with_pcie
+        } else {
+            LinuxMachineArm64::new_with_notify
+        };
+        boot(hv, &self.config, kernel, initrd, self.devices, hz, bridge.notifier()).map_err(vmm_error)
     }
 
     #[cfg(not(target_arch = "aarch64"))]
@@ -245,98 +276,51 @@ impl BuildGuest {
     }
 
     #[cfg(target_arch = "aarch64")]
-    pub fn boot(self, hv: Box<dyn HypervisorBackend + Send>, kernel: &[u8], initrd: Option<&[u8]>,
-        kick: impl Fn() + Send + 'static) -> io::Result<ArmBuildVm> {
-        self.boot_arm(hv, kernel, initrd, kick, None)
+    pub fn boot(self, hv: Box<dyn HypervisorBackend + Send>, kernel: &[u8], initrd: Option<&[u8]>) -> io::Result<ArmBuildVm> {
+        self.boot_arm(hv, kernel, initrd, None)
     }
 
-    /// Only the host constructing this VM can supply a GPU. Its notifier
-    /// shares the vsock wake path, including while Linux is in WFI.
-    #[cfg(target_arch = "aarch64")]
+    /// The GPU uses the same event notifier as the vsock bridge, including
+    /// while every guest CPU is waiting for an interrupt.
+    #[cfg(any(all(test, unix), target_arch = "aarch64"))]
     pub fn boot_arm(self, mut hv: Box<dyn HypervisorBackend + Send>, kernel: &[u8], initrd: Option<&[u8]>,
-        kick: impl Fn() + Send + 'static,
         gpu: Option<Box<dyn FnOnce(&VsockBridge) -> makepad_os_vmm::virtio_gpu::VirtioGpu>>,
     ) -> io::Result<ArmBuildVm> {
         use makepad_os_vmm::boot_linux_arm64::{image_header, GpuMachine};
-        image_header(kernel).map_err(vmm_error)?;
-        let hz: u64;
-        // SAFETY: CNTFRQ_EL0 is the read-only frequency of the guest's generic timer.
-        unsafe { std::arch::asm!("mrs {}, cntfrq_el0", out(reg) hz, options(nomem, nostack, preserves_flags)); }
+        check_build_config(&self.config, &self.devices)?;
+        let hz = smp::counter_hz();
+        let ram = self.config.ram_bytes;
         let (bridge, agents) = VsockBridge::new(VsockCapabilities::AGENT, BridgeServices::default());
-        let mut vm = if let Some(make_gpu) = gpu {
+        let template = gpu.is_none();
+        let machine = if let Some(make_gpu) = gpu {
+            image_header(kernel).map_err(vmm_error)?;
             GpuMachine::new(&mut *hv, &self.config, kernel, initrd, self.devices,
-                hz, bridge.notifier(), make_gpu(&bridge)).map_err(vmm_error)?
+                hz, bridge.notifier(), make_gpu(&bridge)).map_err(vmm_error)?.machine
         } else {
-            GpuMachine { machine: self.arm_machine(&mut *hv, kernel, initrd, hz, &bridge)? }
+            self.arm_machine(&mut *hv, kernel, initrd, hz, &bridge)?
         };
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let stopping = stop.clone();
-        let notify = bridge.notifier();
-        let thread = std::thread::Builder::new().name("build-vm".into()).spawn(move || {
-            // The Linux arm64 machine owns its GIC and devices on one thread. Timer
-            // deadlines are absolute counter times, not time since the host booted.
-            let now = || {
-                let ticks: u64;
-                // SAFETY: read the virtual counter without changing processor state.
-                unsafe { std::arch::asm!("isb", "mrs {}, cntvct_el0", out(reg) ticks, options(nomem, nostack, preserves_flags)); }
-                (u128::from(ticks) * 1_000_000_000 / u128::from(hz)) as u64
-            };
-            let wake = bridge.notifier();
-            while !stopping.load(Ordering::Acquire) {
-                let busy = bridge.pump(vm.machine.vsock.device_mut());
-                let step = vm.run_vcpu_once(&mut *hv, 0, now());
-                let machine = &mut vm.machine;
-                let mut out = machine.serial.take_tx();
-                if let Some(console) = &mut machine.console { out.extend(console.device_mut().take_output()); }
-                if !out.is_empty() { eprint!("{}", String::from_utf8_lossy(&out)); }
-                match step {
-                    Ok(VcpuStep::Continue) => {}
-                    Ok(VcpuStep::Halted { wake_at_ns }) => {
-                        if !busy {
-                            wake.wait(wake_at_ns.map_or(Duration::MAX, |ns| Duration::from_nanos(ns.saturating_sub(now()))));
-                        }
-                    }
-                    other => { eprintln!("build VM stopped: {other:?}"); break; }
-                }
-            }
-            bridge.shutdown(Some(vm.machine.vsock.device_mut()));
-        })?;
-        Ok(ArmBuildVm { stop, notify, kick: Box::new(kick), thread: Some(thread), agents })
+        let mut vm = ArmBuildVm::launch(&mut *hv, machine, ram, bridge, agents, None, None)?;
+        if template { vm.template_backend = Some(hv); }
+        Ok(vm)
     }
 }
 
-#[cfg(target_arch = "aarch64")]
-pub struct ArmBuildVm {
-    stop: Arc<std::sync::atomic::AtomicBool>,
-    notify: Arc<makepad_os_vmm::vsock_bridge::Notify>,
-    kick: Box<dyn Fn() + Send>,
-    thread: Option<JoinHandle<()>>,
-    agents: Receiver<HostPipe>,
-}
-
-#[cfg(target_arch = "aarch64")]
-impl ArmBuildVm {
-    pub fn accept_agent(&self, timeout: Duration) -> io::Result<HostTransport> {
-        self.agents.recv_timeout(timeout).map(transport).map_err(io::Error::other)
-    }
-}
-
-#[cfg(target_arch = "aarch64")]
-impl Drop for ArmBuildVm {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        self.notify.notify();
-        (self.kick)();
-        if let Some(thread) = self.thread.take() { let _ = thread.join(); }
-    }
-}
+#[cfg(any(all(test, unix), target_arch = "aarch64"))]
+pub type ArmBuildVm = MakepadOsVmBackend<ArmDeviceBus>;
 
 /// An in-memory template of a guest waiting for its resume seed. The host
 /// services, disk overlays and workspace backends all belong to individual VMs.
-pub struct MakepadOsVmTemplate {
+pub struct MakepadOsVmTemplate<B: SmpBus = DeviceBus> {
     ram: Arc<dyn VmTemplate>,
-    state: MachineState,
+    state: B::State,
     generation: AtomicU64,
+}
+
+fn check_build_config(config: &LinuxVmConfig, devices: &LinuxDevices) -> io::Result<()> {
+    if config.enable_net || !config.rootfs_read_only {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "a disposable VM requires no virtio-net and a read-only root"));
+    }
+    check_disposable_devices(devices)
 }
 
 fn check_disposable_devices(devices: &LinuxDevices) -> io::Result<()> {
@@ -350,16 +334,20 @@ fn transport(pipe: HostPipe) -> HostTransport {
     HostTransport { reader: Box::new(pipe.reader()), writer: Box::new(pipe.writer()), closer: Box::new(pipe.closer()) }
 }
 
-impl MakepadOsVmTemplate {
+impl<B: SmpBus> MakepadOsVmTemplate<B> {
     /// Verify that both halves of the PAL snapshot interface are available.
     pub fn check_clone(&self) -> io::Result<()> {
-        self.ram.spawn().map(drop).map_err(vmm_error)
+        let mut vm = self.ram.spawn().map_err(vmm_error)?;
+        if vm.caps().map_err(vmm_error)?.max_vcpus < B::vcpus(&self.state) {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "clone cannot restore all vCPUs"));
+        }
+        Ok(())
     }
 }
 
-pub struct MakepadOsVmBackend {
-    machine: Arc<DeviceBus>,
-    cpus: Vec<JoinHandle<LinuxVcpu>>,
+pub struct MakepadOsVmBackend<B: SmpBus = DeviceBus> {
+    machine: Arc<B>,
+    cpus: Vec<JoinHandle<B::Cpu>>,
     devices: Option<JoinHandle<()>>,
     template_backend: Option<Box<dyn HypervisorBackend + Send>>,
     shared: Arc<Shared>,
@@ -427,10 +415,7 @@ impl MakepadOsVmBackend {
         mut hypervisor: Box<dyn HypervisorBackend + Send>, config: &LinuxVmConfig, kernel: &[u8],
         initrd: Option<&[u8]>, devices: LinuxDevices,
     ) -> io::Result<Self> {
-        check_disposable_devices(&devices)?;
-        if config.enable_net || !config.rootfs_read_only {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "a disposable VM requires no virtio-net and a read-only root"));
-        }
+        check_build_config(config, &devices)?;
         let (bridge, agents) = VsockBridge::new(VsockCapabilities::AGENT, BridgeServices::default());
         let machine = LinuxMachine::new_with_notify(&mut *hypervisor, config, kernel, initrd, devices, bridge.notifier()).map_err(vmm_error)?;
         let mut vm = Self::launch(&mut *hypervisor, machine, config.ram_bytes, bridge, agents, None, None)?;
@@ -438,9 +423,12 @@ impl MakepadOsVmBackend {
         Ok(vm)
     }
 
+}
+
+impl<B: SmpBus> MakepadOsVmBackend<B> {
     /// Consume the template VM at the pre-mount handshake. The bridge closes
     /// the host pipe without resetting the guest end of the stream.
-    pub fn freeze(mut self, timeout: Duration) -> io::Result<MakepadOsVmTemplate> {
+    pub fn freeze(mut self, timeout: Duration) -> io::Result<MakepadOsVmTemplate<B>> {
         let backend = self.template_backend.take().ok_or_else(|| io::Error::other("not a template VM"))?;
         let start = Instant::now();
         let timed_out = || io::Error::new(io::ErrorKind::TimedOut, "waiting for TemplateReady");
@@ -466,7 +454,7 @@ impl MakepadOsVmBackend {
             return Err(vmm_error(VmmError::Snapshot(SnapError::Busy)));
         }
         self.machine.vsock().dev.device().saved_agent().map_err(|err| vmm_error(VmmError::Snapshot(err)))?;
-        let state = self.machine.save_state(&mut cpus, self.shared.now()).map_err(vmm_error)?;
+        let state = self.machine.save(&mut cpus, self.shared.now()).map_err(vmm_error)?;
         drop(cpus);
         drop(self);
         let ram = backend.freeze().map_err(vmm_error)?;
@@ -477,13 +465,23 @@ impl MakepadOsVmBackend {
     /// bytes and a fresh `SrcPackFs` or workspace lease. Host sessions start
     /// gated, and only the restored agent stream can receive the seed.
     pub fn start_from_template(
-        template: &MakepadOsVmTemplate, devices: LinuxDevices, proxy: Arc<EgressProxy>, wake: Arc<dyn Fn() + Send + Sync>,
+        template: &MakepadOsVmTemplate<B>, devices: LinuxDevices, proxy: Arc<EgressProxy>, wake: Arc<dyn Fn() + Send + Sync>,
+    ) -> io::Result<(Self, HostSession)> {
+        Self::start_from_template_with(template, devices, proxy, wake, |_, _, _| Ok(()))
+    }
+
+    /// Install clone-private hardware after RAM and the saved bus have been
+    /// restored, before queuing the seed or transferring any vCPU.
+    pub fn start_from_template_with(
+        template: &MakepadOsVmTemplate<B>, devices: LinuxDevices, proxy: Arc<EgressProxy>, wake: Arc<dyn Fn() + Send + Sync>,
+        attach: impl FnOnce(&mut dyn HypervisorBackend, &mut B::Machine, &VsockBridge) -> io::Result<()>,
     ) -> io::Result<(Self, HostSession)> {
         check_disposable_devices(&devices)?;
         let mut hypervisor = template.ram.spawn().map_err(vmm_error)?;
         let (bridge, agents) = VsockBridge::new(VsockCapabilities::AGENT, BridgeServices::default());
-        let machine = LinuxMachine::restore_with_notify(&mut *hypervisor, &template.state, devices, bridge.notifier()).map_err(vmm_error)?;
-        bridge.adopt_agent(machine.vsock.device()).map_err(|err| vmm_error(VmmError::Snapshot(err)))?;
+        let (mut machine, ram) = B::restore(&mut *hypervisor, &template.state, devices, bridge.notifier()).map_err(vmm_error)?;
+        attach(&mut *hypervisor, &mut machine, &bridge)?;
+        B::adopt(&machine, &bridge).map_err(|err| vmm_error(VmmError::Snapshot(err)))?;
         let pipe = agents.try_recv().map_err(io::Error::other)?;
         let previous = loop {
             let cur = template.generation.load(Ordering::Relaxed);
@@ -496,18 +494,18 @@ impl MakepadOsVmBackend {
         };
         let session = HostSession::start_with_resume_gate(transport(pipe), proxy, wake, None)?;
         BuildGuest::seed(&session, previous + 1)?;
-        let vm = Self::launch(&mut *hypervisor, machine, template.state.layout.total(), bridge, agents, None, None)?;
+        let vm = Self::launch(&mut *hypervisor, machine, ram, bridge, agents, None, None)?;
         Ok((vm, session))
     }
 
     fn launch(
-        hypervisor: &mut dyn HypervisorBackend, machine: LinuxMachine, ram_bytes: u64, bridge: Arc<VsockBridge>,
+        hypervisor: &mut dyn HypervisorBackend, machine: B::Machine, ram_bytes: u64, bridge: Arc<VsockBridge>,
         agents: Receiver<HostPipe>, workspace: Option<Arc<WorkspaceBridge>>, clipboard: Option<Arc<ClipboardBridge>>,
     ) -> io::Result<Self> {
         let engine = engine_name(HvBackendKind::from_u32(hypervisor.caps().map_err(vmm_error)?.backend));
-        let base_ns = machine.now_ns();
-        let (machine, cpus) = machine.into_smp(hypervisor).map_err(vmm_error)?;
-        let shared = Arc::new(Shared { state: AtomicU8::new(STATE_RUNNING), error: Mutex::new(None), crash: OnceLock::new(), epoch: OnceLock::new(), base_ns });
+        let clock = B::clock(&machine);
+        let (machine, cpus) = B::split(machine, hypervisor).map_err(vmm_error)?;
+        let shared = Arc::new(Shared { state: AtomicU8::new(STATE_RUNNING), error: Mutex::new(None), crash: OnceLock::new(), clock });
         let (console_tx, console_rx) = channel();
         let resources = format!("{engine}, {} vCPU, {} MiB", cpus.len(), ram_bytes >> 20);
         // Construct the owner before spawning. If any spawn fails, Drop stops
@@ -518,8 +516,8 @@ impl MakepadOsVmBackend {
         };
         let (bus, shared, bridge) = (vm.machine.clone(), vm.shared.clone(), vm.bridge.clone());
         vm.devices = Some(std::thread::Builder::new().name("agent-vm-devices".into()).spawn(move || {
-            let _guard = StopOnExit { bus: &bus, shared: &shared };
-            device_loop(&bus, &bridge, &console_tx, &shared);
+            let _guard = StopOnExit { bus: &*bus, shared: &shared, bridge: Some(&bridge) };
+            device_loop(&*bus, &bridge, &console_tx, &shared);
             if bus.quiesced() {
                 bridge.shutdown(None);
             } else {
@@ -529,10 +527,10 @@ impl MakepadOsVmBackend {
         })?);
         for cpu in cpus {
             let (bus, shared) = (vm.machine.clone(), vm.shared.clone());
-            vm.cpus.push(std::thread::Builder::new().name(format!("agent-vm-cpu-{}", cpu.id)).spawn(move || {
-                let _guard = StopOnExit { bus: &bus, shared: &shared };
+            vm.cpus.push(std::thread::Builder::new().name(format!("agent-vm-cpu-{}", B::id(&cpu))).spawn(move || {
+                let _guard = StopOnExit { bus: &*bus, shared: &shared, bridge: None };
                 let mut cpu = cpu;
-                vcpu_loop(&mut cpu, &bus, &shared);
+                vcpu_loop::<B>(&mut cpu, &shared);
                 cpu
             })?);
         }
@@ -569,7 +567,7 @@ impl MakepadOsVmBackend {
     }
 
     /// The shared devices. Each transport has its own lock and guest memory view.
-    pub fn machine(&self) -> &Arc<DeviceBus> {
+    pub fn machine(&self) -> &Arc<B> {
         &self.machine
     }
 
@@ -601,7 +599,7 @@ impl MakepadOsVmBackend {
         }
     }
 
-    fn join_threads(&mut self) -> Vec<LinuxVcpu> {
+    fn join_threads(&mut self) -> Vec<B::Cpu> {
         if self.devices.take().is_some_and(|thread| thread.join().is_err()) {
             self.shared.fail("device thread panicked".into());
         }
@@ -630,54 +628,55 @@ impl MakepadOsVmBackend {
     }
 }
 
-impl Drop for MakepadOsVmBackend {
+impl<B: SmpBus> Drop for MakepadOsVmBackend<B> {
     fn drop(&mut self) {
         self.stop_force();
     }
 }
 
-struct StopOnExit<'a> {
-    bus: &'a DeviceBus,
+struct StopOnExit<'a, B: SmpBus> {
+    bus: &'a B,
     shared: &'a Shared,
+    bridge: Option<&'a VsockBridge>,
 }
 
-impl Drop for StopOnExit<'_> {
+impl<B: SmpBus> Drop for StopOnExit<'_, B> {
     fn drop(&mut self) {
         if std::thread::panicking() {
             self.shared.fail("VM thread panicked".into());
+            // A device thread unwinding before shutdown must still release
+            // the supervisor blocked on the agent's first connection.
+            if let Some(bridge) = self.bridge { bridge.shutdown(None); }
         }
         self.bus.stop();
     }
 }
 
-fn vcpu_loop(cpu: &mut LinuxVcpu, bus: &DeviceBus, shared: &Shared) {
+fn vcpu_loop<B: SmpBus>(cpu: &mut B::Cpu, shared: &Shared) {
+    let id = B::id(cpu);
     loop {
-        // A stop already under way (the host's, a template freeze, another vCPU's crash) is no
-        // crash of this vCPU, though `run_once` answers it with Shutdown or Reset too.
-        let guest_ran = !bus.stopped();
-        match cpu.run_once(|| shared.now()) {
+        let Some(step) = B::run(cpu, || shared.now()).transpose() else { return };
+        match step {
             Ok(VcpuStep::Continue) => {}
-            Ok(VcpuStep::Halted { .. } | VcpuStep::WaitingForSipi) => cpu.wait(),
+            Ok(VcpuStep::Halted { .. } | VcpuStep::WaitingForSipi) => B::wait(cpu),
             Ok(step @ (VcpuStep::Shutdown | VcpuStep::Reset)) => {
-                if guest_ran {
-                    let kind = if step == VcpuStep::Reset { VmExitKind::Reset } else { VmExitKind::Shutdown };
-                    shared.crashed(VmCrashReport::of(cpu, kind, None));
-                }
+                let kind = if step == VcpuStep::Reset { VmExitKind::Reset } else { VmExitKind::Shutdown };
+                shared.crashed(B::report(cpu, kind, None));
                 return;
             }
             Ok(VcpuStep::Failed { raw_exit_code }) => {
-                shared.crashed(VmCrashReport::of(cpu, VmExitKind::Failed, Some(raw_exit_code)));
-                return shared.fail(format!("vCPU {} stopped on an exit the VMM cannot handle ({raw_exit_code:#x})", cpu.id));
+                shared.crashed(B::report(cpu, VmExitKind::Failed, Some(raw_exit_code)));
+                return shared.fail(format!("vCPU {id} stopped on an exit the VMM cannot handle ({raw_exit_code:#x})"));
             }
             Err(err) => {
-                shared.crashed(VmCrashReport::of(cpu, VmExitKind::HostError(format!("{err:?}")), None));
-                return shared.fail(format!("vCPU {}: {err:?}", cpu.id));
+                shared.crashed(B::report(cpu, VmExitKind::HostError(format!("{err:?}")), None));
+                return shared.fail(format!("vCPU {id}: {err:?}"));
             }
         }
     }
 }
 
-fn device_loop(bus: &DeviceBus, bridge: &VsockBridge, console: &std::sync::mpsc::Sender<Vec<u8>>, shared: &Shared) {
+fn device_loop(bus: &impl SmpBus, bridge: &VsockBridge, console: &std::sync::mpsc::Sender<Vec<u8>>, shared: &Shared) {
     let now = || shared.now();
     let mut devices_ready = true;
     while !bus.stopped() {
@@ -720,6 +719,22 @@ mod tests {
     use std::sync::atomic::AtomicBool;
 
     #[test]
+    fn build_guest_reserves_target_memory_and_bounds_cores() {
+        let ram = BuildGuest::ram_bytes(4 << 30);
+        assert_eq!(ram, 3 << 30);
+        assert_eq!(BuildGuest::ram_bytes(256 << 20), 0);
+        assert_eq!(BuildGuest::ram_bytes((4 << 30) + 1), ram);
+        assert_eq!(BuildGuest::vcpus(16, 0, ram), 0);
+        assert_eq!(BuildGuest::vcpus(16, 8, 0), 0);
+        assert_eq!(BuildGuest::vcpus(2, 8, ram), 1);
+        let limit = 8;
+        assert_eq!(BuildGuest::vcpus(32, 32, ram), limit);
+        assert_eq!(BuildGuest::vcpus(6, 8, ram), limit.min(4));
+        assert_eq!(BuildGuest::vcpus(8, 3, ram), limit.min(3));
+        assert_eq!(BuildGuest::vcpus(8, 8, 512 << 20), limit.min(2));
+    }
+
+    #[test]
     fn build_guest_uses_native_loader_and_offline_source_devices() {
         use makepad_os_vmm::src_pack_fs::{SourceMount, SourceTree, SourceEntry};
         use makepad_os_vmm::virtio_blk::VecBlockBackend;
@@ -734,48 +749,63 @@ mod tests {
         }
         let disk = || Box::new(VecBlockBackend::new(vec![0; 4096]));
         let mount = SourceMount::default();
-        let mut guest = BuildGuest::new(4 << 30, disk(), disk(), &mount);
+        let mut guest = BuildGuest::new(4 << 30, 4, disk(), disk(), &mount, &Default::default());
         assert_eq!(BuildGuest::KERNEL, if cfg!(target_arch = "aarch64") { "/vm/Image-arm64" } else { "/vm/vmlinux" });
         assert!(guest.config.rootfs_read_only && !guest.config.enable_net);
         assert_eq!(guest.config.ram_bytes, 4 << 30);
-        assert_eq!(guest.config.device_slots(guest.devices.root_disk.is_some(), guest.devices.data_disk.is_some(), guest.devices.fs.is_some()),
-            [DeviceSlot::Vsock, DeviceSlot::Console, DeviceSlot::BlkRoot, DeviceSlot::BlkData, DeviceSlot::Fs]);
+        assert_eq!(guest.config.vcpu_count, 4);
+        for arg in ["makepad.devhub=1", "init=/init"] {
+            assert!(guest.config.cmdline.split_whitespace().any(|word| word == arg));
+        }
+        assert_eq!(guest.config.device_slots(&guest.devices),
+            [DeviceSlot::Vsock, DeviceSlot::Console, DeviceSlot::BlkRoot, DeviceSlot::BlkData, DeviceSlot::Fs, DeviceSlot::LeaseFs]);
+        assert!(!guest.devices.lease_fs.as_ref().unwrap().read_only());
         let fs = guest.devices.fs.as_mut().unwrap();
         assert!(fs.read_only());
         mount.bind("source", Arc::new(Empty), 73).unwrap();
-        assert_eq!(fs.getattr(1).unwrap().mtime_s, 73);
+        let stamp = fs.getattr(1).unwrap().times.mtime;
+        assert_eq!((stamp.secs, stamp.nanos), (73, 0));
         let proxy = BuildGuest::proxy();
         assert!(proxy.policy().allow_list().is_empty());
         assert!(!proxy.policy().allows_host("example.com"));
+    }
+
+    fn arm_image() -> [u8; 64] {
+        let mut image = [0u8; 64];
+        image[16..24].copy_from_slice(&(3u64 << 20).to_le_bytes());
+        image[56..60].copy_from_slice(b"ARM\x64");
+        image
+    }
+
+    fn arm_hv(cpus: u32) -> MockHypervisor {
+        let mut hv = MockHypervisor::new(cpus);
+        hv.caps.backend = HvBackendKind::Arm64El2 as u32;
+        hv
     }
 
     #[test]
     fn arm_build_image_loads_the_native_registers_and_both_disks() {
         use makepad_os_vmm::{boot_linux_arm64::RAM_BASE, src_pack_fs::SourceMount, virtio_blk::VecBlockBackend};
         let disk = || Box::new(VecBlockBackend::new(vec![0; 4096]));
-        let build = || BuildGuest::new(256 << 20, disk(), disk(), &SourceMount::default());
-        let mut hv = MockHypervisor::new(1);
-        hv.caps.backend = HvBackendKind::Arm64El2 as u32;
+        let build = || BuildGuest::new(256 << 20, 1, disk(), disk(), &SourceMount::default(), &Default::default());
+        let mut hv = arm_hv(1);
         let (bridge, _) = VsockBridge::new(VsockCapabilities::AGENT, BridgeServices::default());
         assert!(build().arm_machine(&mut hv, b"wrong", None, 24_000_000, &bridge).is_err());
         assert!(hv.mapped.is_empty());
-        let mut image = [0u8; 64];
-        image[16..24].copy_from_slice(&(3u64 << 20).to_le_bytes());
-        image[56..60].copy_from_slice(b"ARM\x64");
-        let vm = build().arm_machine(&mut hv, &image, Some(b"initrd"), 24_000_000, &bridge).unwrap();
+        let vm = build().arm_machine(&mut hv, &arm_image(), Some(b"initrd"), smp::counter_hz(), &bridge).unwrap();
         assert_eq!(hv.vcpus[0].regs_arm64.pc, RAM_BASE);
         assert_eq!(hv.vcpus[0].regs_arm64.x[0], RAM_BASE + (4 << 20));
         assert!(vm.blk_root.unwrap().device().read_only());
         assert!(!vm.blk_data.unwrap().device().read_only());
-        assert!(vm.fs.is_some() && vm.console.is_some() && vm.net.is_none());
+        assert!(vm.fs.is_some() && vm.lease_fs.is_some() && vm.console.is_some() && vm.net.is_none());
     }
 
     type GuestPort = makepad_os_vmm::machine::Port<makepad_os_vmm::virtio_vsock::VirtioVsockDevice>;
 
     const QSIZE: u16 = 16;
     const RINGS: u64 = 0x400_0000;
-    const RX_BUFS: u64 = 0x410_0000;
-    const TX_BUFS: u64 = 0x420_0000;
+    const RX_OFFSET: u64 = 0x10_0000;
+    const TX_OFFSET: u64 = 0x20_0000;
     const BUF: u64 = 0x1_0000;
     const RX_POSTED: u16 = 4;
 
@@ -818,8 +848,8 @@ mod tests {
 
     /// The guest's virtio-vsock driver, as Linux would drive it: rings in guest RAM, MMIO
     /// writes to the device, and one Unix socket pair per stream for the code above it.
-    struct GuestDriver {
-        machine: Arc<DeviceBus>,
+    struct GuestDriver<B: SmpBus> {
+        machine: Arc<B>,
         rx: Ring,
         tx: Ring,
         tx_next: u16,
@@ -827,10 +857,11 @@ mod tests {
         next_port: u32,
     }
 
-    impl GuestDriver {
-        fn bring_up(machine: Arc<DeviceBus>) -> Self {
+    impl<B: SmpBus> GuestDriver<B> {
+        fn bring_up(machine: Arc<B>) -> Self {
             let mut guard = machine.vsock();
             let m = &mut *guard;
+            let rings = if m.mem.contains(RINGS, 1) { RINGS } else { makepad_os_vmm::boot_linux_arm64::RAM_BASE + RINGS };
             let wr = |m: &mut GuestPort, r: u64, v: u64| {
                 m.dev.mmio_write(r, 4, v, &mut m.mem);
             };
@@ -839,7 +870,7 @@ mod tests {
             wr(m, reg::DRIVER_FEATURES, VIRTIO_F_VERSION_1 >> 32);
             wr(m, reg::STATUS, u64::from(status::ACKNOWLEDGE | status::DRIVER | status::FEATURES_OK));
             for q in 0..3u64 {
-                let base = RINGS + q * 0x4000;
+                let base = rings + q * 0x4000;
                 wr(m, reg::QUEUE_SEL, q);
                 wr(m, reg::QUEUE_NUM, u64::from(QSIZE));
                 for (r, addr) in [(reg::QUEUE_DESC_LOW, base), (reg::QUEUE_DRIVER_LOW, base + 0x1000), (reg::QUEUE_DEVICE_LOW, base + 0x2000)] {
@@ -849,18 +880,18 @@ mod tests {
                 wr(m, reg::QUEUE_READY, 1);
             }
             wr(m, reg::STATUS, u64::from(status::ACKNOWLEDGE | status::DRIVER | status::FEATURES_OK | status::DRIVER_OK));
-            let mut rx = Ring { base: RINGS, avail_idx: 0, used_seen: 0 };
+            let mut rx = Ring { base: rings, avail_idx: 0, used_seen: 0 };
             for i in 0..RX_POSTED {
-                Ring::desc(m, RINGS, i, RX_BUFS + u64::from(i) * BUF, BUF as u32, true);
+                Ring::desc(m, rings, i, rings + RX_OFFSET + u64::from(i) * BUF, BUF as u32, true);
                 rx.publish(m, i);
             }
             drop(guard);
-            Self { machine, rx, tx: Ring { base: RINGS + 0x4000, avail_idx: 0, used_seen: 0 }, tx_next: 0, conns: Vec::new(), next_port: 50000 }
+            Self { machine, rx, tx: Ring { base: rings + 0x4000, avail_idx: 0, used_seen: 0 }, tx_next: 0, conns: Vec::new(), next_port: 50000 }
         }
 
         fn send(&mut self, m: &mut GuestPort, op: u16, guest_port: u32, host_port: u32, fwd_cnt: u32, payload: &[u8]) {
             let hdr = VsockHdr { src_cid: VSOCK_GUEST_CID, dst_cid: VSOCK_CID_HOST, src_port: guest_port, dst_port: host_port, len: payload.len() as u32, kind: VSOCK_TYPE_STREAM, op, flags: 0, buf_alloc: 256 * 1024, fwd_cnt };
-            let (index, gpa) = (self.tx_next, TX_BUFS + u64::from(self.tx_next) * BUF);
+            let (index, gpa) = (self.tx_next, self.rx.base + TX_OFFSET + u64::from(self.tx_next) * BUF);
             self.tx_next = (self.tx_next + 1) % QSIZE;
             m.mem.write_bytes(gpa, &hdr.encode()).unwrap();
             m.mem.write_bytes(gpa + VSOCK_HDR_LEN as u64, payload).unwrap();
@@ -900,7 +931,7 @@ mod tests {
             }
             m.dev.poll(&mut m.mem);
             while let Some(head) = self.rx.pop_used(m) {
-                let gpa = RX_BUFS + u64::from(head) * BUF;
+                let gpa = self.rx.base + RX_OFFSET + u64::from(head) * BUF;
                 let mut raw = [0u8; VSOCK_HDR_LEN];
                 m.mem.read_bytes(gpa, &mut raw).unwrap();
                 let hdr = VsockHdr::decode(&raw);
@@ -937,7 +968,7 @@ mod tests {
         drive_guest(GuestDriver::bring_up(machine), stop)
     }
 
-    fn drive_guest(mut driver: GuestDriver, stop: Arc<AtomicBool>) -> (std::sync::mpsc::Sender<(u32, std::sync::mpsc::Sender<UnixStream>)>, JoinHandle<()>) {
+    fn drive_guest<B: SmpBus>(mut driver: GuestDriver<B>, stop: Arc<AtomicBool>) -> (std::sync::mpsc::Sender<(u32, std::sync::mpsc::Sender<UnixStream>)>, JoinHandle<()>) {
         let (open_tx, open_rx) = channel::<(u32, std::sync::mpsc::Sender<UnixStream>)>();
         let thread = std::thread::spawn(move || {
             while !stop.load(Ordering::Acquire) {
@@ -989,49 +1020,91 @@ mod tests {
 
     #[test]
     fn restored_agent_stream_requires_its_own_seed_ack() {
+        check_restored_stream("makepados-template", |guest, config| {
+            MakepadOsVmBackend::start_for_template(Box::new(MockHypervisor::new(4)), &guest.config,
+                &std::fs::read(config.images.kernel).unwrap(), None, guest.devices).unwrap()
+        });
+    }
+
+    #[test]
+    fn arm_smp_restores_the_agent_with_private_disks_and_a_fresh_seed() {
+        check_restored_stream("arm-template", |guest, _| {
+            guest.boot_arm(Box::new(arm_hv(4)), &arm_image(), None, None).unwrap()
+        });
+    }
+
+    fn check_restored_stream<B: SmpBus>(name: &str, boot: impl FnOnce(BuildGuest, VmConfig) -> MakepadOsVmBackend<B>) {
         use crate::proto::io::{read_frame, write_frame};
         use crate::proto::{FrameDecoder, Message, STREAM_CONTROL, STREAM_PROXY_BASE};
+        use makepad_os_vmm::cow_block::CowDisk;
         use makepad_os_vmm::virtio_blk::VecBlockBackend;
+        use makepad_os_vmm::virtio_fs::LeaseMount;
 
         let timeout = Duration::from_secs(3);
-        let dir = scratch("makepados-template");
+        let dir = scratch(name);
         let config = vm_config(&dir);
-        let devices = |name| {
+        let ram = config.memory_bytes;
+        let build = |name, target: Box<dyn BlockBackend>| {
             let path = dir.join(name);
             std::fs::create_dir_all(&path).unwrap();
-            let workspace = WorkspaceBridge::new(&path, false).unwrap();
-            LinuxDevices {
-                root_disk: None,
-                data_disk: Some(Box::new(VecBlockBackend::new(vec![0; 4096]))),
-                fs: Some(Box::new(workspace.fs_backend())),
-            }
+            let lease = LeaseMount::default();
+            lease.bind(&path).unwrap();
+            let root = Box::new(VecBlockBackend::new(vec![0; 4096]));
+            BuildGuest::new(ram, 4, root, target, &Default::default(), &lease)
         };
-        let cfg = LinuxVmConfig { ram_bytes: config.memory_bytes, vcpu_count: config.cpus, ..LinuxVmConfig::default() };
-        let vm = MakepadOsVmBackend::start_for_template(
-            Box::new(MockHypervisor::new(4)), &cfg, &std::fs::read(config.images.kernel).unwrap(), None, devices("template"),
-        ).unwrap();
+        let target = CowDisk::with_ram_budget(VecBlockBackend::new(vec![0; 4096]), 1 << 20).unwrap();
+        let target = Arc::new(Mutex::new(target));
+        let prepared = build("template", Box::new(target.clone()));
+        let vm = boot(prepared, config);
+        assert_eq!(vm.cpus.len(), 4);
+        assert!(vm.devices.is_some());
+        assert!(target.lock().unwrap().write_at(0, b"boot"));
         let mut original = GuestDriver::bring_up(vm.machine.clone());
         let mut guest = original.connect(PORT_AGENT);
         write_frame(&mut guest, STREAM_CONTROL, &Message::TemplateReady).unwrap();
         original.shuttle();
         let template = vm.freeze(timeout).unwrap();
+        let frozen = Arc::try_unwrap(target).ok().unwrap().into_inner().unwrap();
+        assert_eq!(B::vcpus(&template.state), 4);
+        template.check_clone().unwrap();
 
         let proxy = || Arc::new(EgressProxy::new(ProxyPolicy::deny_all()));
-        for missing in ["data", "fs"] {
-            let mut incomplete = devices(missing);
-            if missing == "data" { incomplete.data_disk = None } else { incomplete.fs = None }
+        for missing in ["data", "fs", "lease_fs"] {
+            let mut incomplete = build(missing, Box::new(frozen.fork())).devices;
+            match missing {
+                "data" => incomplete.data_disk = None,
+                "fs" => incomplete.fs = None,
+                _ => incomplete.lease_fs = None,
+            }
             assert!(MakepadOsVmBackend::start_from_template(&template, incomplete, proxy(), Arc::new(|| {})).is_err());
         }
+        let devices = build("failed-attach", Box::new(frozen.fork())).devices;
+        let failed = MakepadOsVmBackend::start_from_template_with(
+            &template, devices, proxy(), Arc::new(|| {}), |_, _, bridge| {
+                assert_eq!(bridge.stream_count(), 0);
+                Err(io::Error::other("no private device"))
+            });
+        assert_eq!(failed.err().unwrap().to_string(), "no private device");
+        assert_eq!(template.generation.load(Ordering::Acquire), 0);
         let mut previous = 0;
         for (name, rng_ok) in [("first", false), ("second", true)] {
             let (wake, event) = sync_channel(1);
+            let mut disk = Arc::new(Mutex::new(frozen.fork()));
+            let devices = build(name, Box::new(disk.clone())).devices;
             let (mut vm, session) = MakepadOsVmBackend::start_from_template(
-                &template, devices(name), proxy(), Arc::new(move || { let _ = wake.try_send(()); }),
+                &template, devices, proxy(), Arc::new(move || { let _ = wake.try_send(()); }),
             ).unwrap();
+            assert_eq!(vm.cpus.len(), 4);
+            assert!(vm.devices.is_some());
+            let mut prefix = [0; 4];
+            assert!(disk.read_at(0, &mut prefix));
+            assert_eq!(&prefix, b"boot");
+            assert!(disk.write_at(0, name.as_bytes()) && disk.flush());
             assert_eq!(vm.bridge.stream_count(), 1);
             let spawn = SpawnRequest { bin: "/bin/sh".into(), ..SpawnRequest::default() };
             assert_eq!(session.spawn_agent(1, &spawn), Err(SendError::Full));
 
+            assert_eq!(session.probe_gpu(), Err(SendError::Full));
             // Resume at the old ring indices and connection, without a new REQUEST.
             let (mut guest, app) = UnixStream::pair().unwrap();
             guest.set_read_timeout(Some(timeout)).unwrap();
@@ -1073,6 +1146,7 @@ mod tests {
             assert_eq!(reason == NOT_RESUMED, !rng_ok, "only a seeded clone reaches the deny-all policy");
             previous = generation;
             vm.stop_force();
+            assert!(vm.last_crash_report().is_none());
             stop.store(true, Ordering::Release);
             driver.join().unwrap();
         }
@@ -1299,12 +1373,10 @@ mod tests {
             let exits = &mut bsp.exits;
             exits.resize(1, Default::default());
             (exits[0].exit_reason, exits[0].gpa_or_port, exits[0].access_size, exits[0].data, exits[0].raw_exit_code) = exit;
-            let mut vm = MakepadOsVmBackend::launch(&mut hv, machine, cfg.ram_bytes, bridge, agents, None, None).unwrap();
-            let deadline = Instant::now() + Duration::from_secs(3);
-            while !vm.machine().stopped() {
-                assert!(Instant::now() < deadline, "{kind:?}: the guest's own stop never came");
-                std::thread::yield_now();
-            }
+            let mut vm = MakepadOsVmBackend::<DeviceBus>::launch(&mut hv, machine, cfg.ram_bytes, bridge, agents, None, None).unwrap();
+            let err = vm.accept_agent(Duration::from_secs(3)).err().expect("pre-agent failure must disconnect the accept");
+            assert_eq!(err.kind(), ErrorKind::BrokenPipe);
+            assert!(vm.machine().stopped(), "{kind:?}: the guest's own stop never came");
             vm.stop_force();
             let report = vm.last_crash_report().unwrap_or_else(|| panic!("{kind:?}: no report"));
             assert_eq!((report.vcpu, &report.exit_kind, report.raw_exit_code, report.rip_or_pc), (0, &kind, raw, Some(0xffff_ffff_8100_0abc)));
@@ -1317,6 +1389,33 @@ mod tests {
             }
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn arm_crash_captures_el1_fault_registers_and_the_failing_pc() {
+        let (bridge, agents) = VsockBridge::new(VsockCapabilities::AGENT, BridgeServices::default());
+        let mut hv = arm_hv(2);
+        let cfg = LinuxVmConfig { ram_bytes: 256 << 20, vcpu_count: 2, ..LinuxVmConfig::default() };
+        let machine = LinuxMachineArm64::new_with_notify(&mut hv, &cfg, &arm_image(), None, LinuxDevices::default(),
+            smp::counter_hz(), bridge.notifier()).unwrap();
+        let cpu = hv.vcpu(0).unwrap();
+        let r = &mut cpu.regs_arm64;
+        (r.pc, r.elr_el1, r.esr_el1, r.far_el1, r.sp_el1, r.x[30]) = (0x1234, 0x4560, 0x9000_0004, 0x7f00, 0x8400, 0x5678);
+        cpu.exits.resize(1, Default::default());
+        cpu.exits[0].exit_reason = 12; // InternalError
+        cpu.exits[0].raw_exit_code = 0x24;
+        let mut vm = ArmBuildVm::launch(&mut hv, machine, cfg.ram_bytes, bridge, agents, None, None).unwrap();
+        let console = vm.take_console().unwrap();
+        assert_eq!(console.recv_timeout(Duration::from_secs(2)), Err(RecvTimeoutError::Disconnected));
+        vm.stop_force();
+        let report = vm.last_crash_report().unwrap();
+        assert_eq!((report.arch, report.vcpu, &report.exit_kind), (GuestArch::Arm64, 0, &VmExitKind::Failed));
+        assert_eq!((report.rip_or_pc, report.raw_exit_code), (Some(0x1234), Some(0x24)));
+        for value in [", pc 0x1234", "esr_el1=0x0000000090000004", "far_el1=0x0000000000007f00",
+            "elr_el1=0x0000000000004560", "sp_el1=0x0000000000008400", "x30=0x0000000000005678"] {
+            assert!(report.to_string().contains(value), "{report}");
+        }
+        assert!(vm.devices.is_none() && vm.cpus.is_empty());
     }
 
     #[test]

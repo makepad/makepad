@@ -388,7 +388,16 @@ impl Connection {
     /// Wrap `f` in a transaction when running in autocommit mode.
     fn in_transaction<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         if !self.autocommit {
-            return f(self);
+            let outer = self.pager.begin_statement()?;
+            let result = f(self);
+            if outer {
+                self.pager.finish_statement(result.is_ok());
+                if result.is_err() {
+                    self.changes = 0;
+                    self.reload_schema()?;
+                }
+            }
+            return result;
         }
         self.pager.begin_write(true)?;
         match f(self) {

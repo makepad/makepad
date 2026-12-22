@@ -8,6 +8,7 @@
 //! other way it serves a supervisor on loopback:
 //!
 //!   agent-init --vsock                        (Linux: what PID 1 starts)
+//!   agent-init --devhub-vsock                 (Linux: seeded build guest)
 //!   agent-init --vport [PATH]                 (the soft VM: /dev/vport0p1)
 //!   agent-init --tcp 127.0.0.1:PORT [--proxy-port N] [--cwd DIR]
 //!   agent-init --unix /path/to/socket [--proxy-port N] [--cwd DIR]
@@ -41,10 +42,10 @@ fn serve(args: Vec<String>) -> ExitCode {
             continue;
         }
         #[cfg(target_os = "linux")]
-        if arg == "--vsock" {
+        if arg == "--vsock" || arg == "--devhub-vsock" {
             transport = Some(GuestTransport::connect_vsock_host());
-            config = GuestConfig::pid1();
-            over_vsock = true;
+            over_vsock = arg == "--vsock";
+            config = if over_vsock { GuestConfig::pid1() } else { GuestConfig::devhub() };
             continue;
         }
         let value = args.next();
@@ -121,12 +122,21 @@ fn serve_as_pid1() -> ExitCode {
         }
     };
     report(boot::early_boot_pre_mount());
-    // The link is decided from the devices the kernel found, not from
-    // whether the soft VM's port has appeared yet. There the workspace
-    // waits for the host's MountWorkspace, after the resume handshake; a
-    // vsock host gets it mounted now, as always.
+    // Never guess a legacy writable workspace when the boot policy is unreadable.
+    let policy = std::fs::read_to_string("/proc/cmdline").and_then(|cmdline| {
+        if boot_probe::devhub_guest(&cmdline) && !boot_probe::devtmpfs_mounted(&std::fs::read_to_string("/proc/mounts")?) {
+            return Err(std::io::Error::other("missing devtmpfs on /dev"));
+        }
+        Ok(())
+    });
+    if let Err(err) = policy {
+        eprintln!("agent-init: cannot establish guest boot policy: {err}");
+        eprintln!("agent-init: power off failed: {}", boot::power_off());
+        return ExitCode::FAILURE;
+    }
     let link = boot_probe::await_host_link(Path::new("/"), sys::vsock_available, boot_probe::LINK_PATIENCE);
     let worker_args: &[&str] = match link {
+        boot_probe::HostLink::DevHub => &["--devhub-vsock"],
         boot_probe::HostLink::SoftVm => {
             boot_probe::wait_for_device(Path::new(VIRTIO_PORT_PATH));
             &["--vport", VIRTIO_PORT_PATH]
@@ -164,6 +174,14 @@ fn serve_as_pid1() -> ExitCode {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(target_os = "linux")]
+    if let [mode, bin, rest @ ..] = args.as_slice() {
+        if mode == makepad_agent_vm_init::inputs::EXEC {
+            let error = makepad_agent_vm_init::inputs::exec(bin, rest);
+            eprintln!("agent-init: start {bin} with DevHub inputs: {error}");
+            return ExitCode::from(126);
+        }
+    }
     #[cfg(unix)]
     if args.first().is_some_and(|arg| arg == "--mcp-browser") {
         use makepad_agent_vm_init::remote_proxy::{run_mcp_browser, unix_connector, BROWSER_SOCKET};

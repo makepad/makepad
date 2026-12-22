@@ -329,11 +329,156 @@ fn recording_system() -> GuestSystem {
             MOUNTS.lock().unwrap().push((tag.to_string(), target.to_string(), read_only));
             Ok(())
         },
+        ..GuestSystem::host()
     }
 }
 
 fn mount(tag: &str, read_only: bool) -> Message {
     Message::MountWorkspace { tag: tag.to_string(), target: "/workspace".to_string(), read_only }
+}
+
+#[test]
+fn build_overlay_requires_guest_ram_and_a_read_only_source() {
+    use crate::boot_probe::check_build_lower;
+    let valid = "tmpfs /run tmpfs rw,relatime 0 0
+workspace /run/devhub/base virtiofs ro,relatime 0 0
+";
+    check_build_lower(valid).unwrap();
+    for invalid in [valid.replace("tmpfs rw", "tmpfs ro"), valid.replace("tmpfs", "ext4"),
+        valid.replace("virtiofs ro", "virtiofs rw"), valid.replace("workspace", "lease"),
+        valid.replace("devhub/base", "devhub/other"), format!("{valid}other /src tmpfs rw 0 0
+")] {
+        assert!(check_build_lower(&invalid).is_err(), "{invalid}");
+    }
+}
+
+#[test]
+fn devhub_requires_seed_private_disk_read_only_source_then_writable_lease() {
+    static STEP_INDEX: AtomicU64 = AtomicU64::new(0);
+    let mut config = GuestConfig::devhub();
+    assert_eq!(config.default_cwd, std::path::Path::new("/src"));
+    assert!(!config.enable_remote_bridge && config.accel_socket.is_none() && config.surface_socket.is_none());
+    config.default_cwd = std::env::current_dir().unwrap();
+    config.system = GuestSystem {
+        apply_resume_seed: |entropy, _| (true, entropy[0] != 0),
+        probe_gpu: || {
+            assert_eq!(STEP_INDEX.load(Ordering::SeqCst), 0);
+            Ok(())
+        },
+        mount_target: || match STEP_INDEX.fetch_add(1, Ordering::SeqCst) {
+            0 => Err(std::io::Error::other("cannot mount /dev/vdb on /target")),
+            1 | 4 => Ok(()),
+            n => panic!("unexpected disk mount at step {n}"),
+        },
+        mount_workspace: |tag, target, read_only| {
+            let step = STEP_INDEX.fetch_add(1, Ordering::SeqCst);
+            assert!(matches!((step, tag, target, read_only), (2 | 5, "workspace", "/run/devhub/base", true) | (7, "lease", "/lease", false)));
+            Ok(())
+        },
+        mount_build_root: || match STEP_INDEX.fetch_add(1, Ordering::SeqCst) {
+            3 => Err(std::io::Error::other("cannot mount private overlay")),
+            6 => Ok(()),
+            n => panic!("unexpected overlay mount at step {n}"),
+        },
+        ..GuestSystem::host()
+    };
+    let mut host = ScriptedHost::start(config);
+    let source = Message::MountWorkspace { tag: "workspace".into(), target: "/run/devhub/base".into(), read_only: true };
+    let lease = Message::MountWorkspace { tag: "lease".into(), target: "/lease".into(), read_only: false };
+    assert_eq!(host.next().message, Message::TemplateReady);
+    host.send(STREAM_CONTROL, source.clone());
+    assert_eq!(host.next().message, Message::MountAck { ok: false, reason: NOT_RESUMED.into() });
+    host.send(STREAM_CONTROL, Message::ProbeGpu);
+    assert_eq!(host.next().message, Message::GpuAck { ok: false, reason: NOT_RESUMED.into() });
+    for generation in [0u64, 1] {
+        host.send(STREAM_CONTROL, Message::ResumeSeed { entropy: [generation as u8; 64], epoch_ns: 1, generation });
+        assert_eq!(host.next().message, Message::ResumeAck { generation, clock_ok: true, rng_ok: generation == 1 });
+        if generation == 0 {
+            host.send(STREAM_CONTROL, source.clone());
+            assert_eq!(host.next().message, Message::MountAck { ok: false, reason: NOT_RESUMED.into() });
+        }
+    }
+    for (stream, expected) in [(STREAM_PTY, false), (STREAM_CONTROL, true), (STREAM_CONTROL, false)] {
+        host.send(stream, Message::ProbeGpu);
+        assert!(matches!(host.next().message, Message::GpuAck { ok, .. } if ok == expected));
+    }
+    for msg in [mount("workspace", false), lease.clone(),
+        Message::MountWorkspace { tag: "workspace".into(), target: "/src".into(), read_only: false },
+        Message::MountWorkspace { tag: "workspace".into(), target: "/src".into(), read_only: true },
+        Message::MountWorkspace { tag: "workspace".into(), target: "/run/devhub/base".into(), read_only: false }] {
+        host.send(STREAM_CONTROL, msg);
+        assert!(matches!(host.next().message, Message::MountAck { ok: false, .. }));
+    }
+    host.send(STREAM_PTY, source.clone());
+    assert!(matches!(host.next().message, Message::MountAck { ok: false, .. }));
+    assert_eq!(STEP_INDEX.load(Ordering::SeqCst), 0);
+    host.send(STREAM_CONTROL, source.clone());
+    assert!(matches!(host.next().message, Message::MountAck { ok: false, reason } if reason.contains("/dev/vdb")));
+    host.send(STREAM_PTY, sh("printf blocked"));
+    let (out, code, _) = host.run_to_exit(STREAM_PTY);
+    assert_eq!(code, 126);
+    assert!(out.contains(crate::NOT_MOUNTED));
+    host.send(STREAM_CONTROL, source.clone());
+    assert!(matches!(host.next().message, Message::MountAck { ok: false, reason } if reason.contains("overlay")));
+    host.send(STREAM_CONTROL, lease.clone());
+    assert!(matches!(host.next().message, Message::MountAck { ok: false, .. }));
+    host.send(STREAM_EXEC_BASE, exec_open("true", false));
+    assert_eq!(host.next().message, Message::ExecAck { ok: false, reason: crate::NOT_MOUNTED.into() });
+    host.send(STREAM_CONTROL, source);
+    assert_eq!(host.next().message, Message::MountAck { ok: true, reason: String::new() });
+    host.send(STREAM_EXEC_BASE, exec_open("true", false));
+    assert_eq!(host.next().message, Message::ExecAck { ok: false, reason: crate::NOT_MOUNTED.into() });
+    host.send(STREAM_CONTROL, lease.clone());
+    assert_eq!(host.next().message, Message::MountAck { ok: true, reason: String::new() });
+    host.send(STREAM_CONTROL, lease);
+    assert!(matches!(host.next().message, Message::MountAck { ok: false, .. }));
+    host.send(STREAM_PTY, sh("printf '%s' \"$HOME,$CARGO_HOME,$CARGO_TARGET_DIR,$TMPDIR,$HTTP_PROXY\""));
+    let (out, code, _) = host.run_to_exit(STREAM_PTY);
+    assert_eq!((code, out.as_str()), (0, "/tmp,/target/cargo-home,/target/build,/lease/tmp,"));
+    assert_eq!(STEP_INDEX.load(Ordering::SeqCst), 8);
+    host.finish();
+}
+
+#[test]
+fn devhub_pci_gpu_is_checked_once_on_control_before_the_first_mount() {
+    let mut config = GuestConfig::devhub();
+    config.system = GuestSystem {
+        apply_resume_seed: |_, _| (true, true),
+        probe_pci_gpu: |vendor, device| match (vendor, device) {
+            (0x1234, 0xabcd) => Ok(()),
+            _ => Err(std::io::Error::other("wrong GPU")),
+        },
+        probe_gpu: || panic!("a second probe must not run"),
+        mount_target: || Ok(()),
+        mount_build_root: || Ok(()),
+        mount_workspace: |_, _, _| Ok(()),
+        ..GuestSystem::host()
+    };
+    let probe = |device| Message::ProbePciGpu { vendor: 0x1234, device };
+    let source = Message::MountWorkspace { tag: "workspace".into(), target: "/run/devhub/base".into(), read_only: true };
+    for device in [Some(0xabcd), Some(0xabce), None] {
+        let mut host = ScriptedHost::start(config.clone());
+        assert_eq!(host.next().message, Message::TemplateReady);
+        host.send(STREAM_CONTROL, probe(0xabcd));
+        assert_eq!(host.next().message, Message::GpuAck { ok: false, reason: NOT_RESUMED.into() });
+        host.send(STREAM_CONTROL, Message::ResumeSeed { entropy: [1; 64], epoch_ns: 1, generation: 1 });
+        assert_eq!(host.next().message, Message::ResumeAck { generation: 1, clock_ok: true, rng_ok: true });
+        host.send(STREAM_PTY, probe(0xabcd));
+        assert!(matches!(host.next(), Frame { stream_id: STREAM_PTY, message: Message::GpuAck { ok: false, .. } }));
+        if let Some(id) = device {
+            host.send(STREAM_CONTROL, probe(id));
+            let ok = id == 0xabcd;
+            let reason = if ok { String::new() } else { "wrong GPU".into() };
+            assert_eq!(host.next(), Frame { stream_id: STREAM_CONTROL, message: Message::GpuAck { ok, reason } });
+            host.send(STREAM_CONTROL, Message::ProbeGpu);
+            assert!(matches!(host.next().message, Message::GpuAck { ok: false, .. }));
+        }
+        host.send(STREAM_CONTROL, source.clone());
+        assert!(matches!(host.next().message, Message::MountAck { ok, .. } if ok == (device != Some(0xabce))));
+        host.send(STREAM_CONTROL, probe(0xabcd));
+        assert!(matches!(host.next().message, Message::GpuAck { ok: false, .. }));
+        host.finish();
+    }
 }
 
 #[test]
@@ -887,8 +1032,45 @@ impl Write for Stuck {
 }
 
 #[test]
+fn assigned_gpu_requires_its_own_display_function_and_render_node() {
+    use crate::boot_probe::{pci_render_node, virtio_render_node};
+    use std::fs;
+    let root = std::env::temp_dir().join(format!("agent-vm-pci-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let devices = root.join("sys/bus/pci/devices");
+    let pci = devices.join("0000:00:01.0");
+    let node = root.join("dev/dri/renderD129");
+    fs::create_dir_all(node.parent().unwrap()).unwrap();
+    fs::write(&node, "").unwrap();
+    fs::create_dir_all(pci.join("drm/card0")).unwrap();
+    fs::write(pci.join("vendor"), "0x1234\n").unwrap();
+    fs::write(pci.join("device"), "0xabcd\n").unwrap();
+    fs::write(pci.join("class"), "0x030200\n").unwrap();
+    let find = || pci_render_node(&root, 0x1234, 0xabcd);
+    assert_eq!(find(), None, "a card and an unrelated render node");
+    fs::rename(pci.join("drm/card0"), pci.join("drm/renderD129")).unwrap();
+    assert_eq!(find(), Some(node.clone()));
+    assert_eq!(virtio_render_node(&root), None);
+    assert_eq!(pci_render_node(&root, 0x1235, 0xabcd), None);
+    assert_eq!(pci_render_node(&root, 0x1234, 0xabce), None);
+    for class in ["0x040300", "malformed"] {
+        fs::write(pci.join("class"), class).unwrap();
+        assert_eq!(find(), None);
+    }
+    fs::write(pci.join("class"), "0x030000").unwrap();
+    assert_eq!(find(), Some(node));
+    fs::rename(&pci, devices.join("0000:00:02.0")).unwrap();
+    assert_eq!(find(), None, "matching GPU at the wrong guest address");
+    fs::rename(devices.join("0000:00:02.0"), &pci).unwrap();
+    fs::write(pci.join("vendor"), "0x1af4").unwrap();
+    fs::write(pci.join("device"), "0x1050").unwrap();
+    assert_eq!(pci_render_node(&root, 0x1af4, 0x1050), None, "virtio is not a physical GPU");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn guest_boot_picks_its_link_checks_busy_mounts_and_never_steps_the_clock_back() {
-    use crate::boot_probe::{await_host_link, host_link, shows_workspace_mount, HostLink, AGENT_PORT_NAME, PORT_DEVICE, PORT_SYSFS};
+    use crate::boot_probe::{await_host_link, host_link, shows_workspace_mount, virtio_render_node, HostLink, AGENT_PORT_NAME, PORT_DEVICE, PORT_SYSFS};
     let root = std::env::temp_dir().join(format!("agent-vm-boot-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let device = |name: &str, id: &str| {
@@ -903,6 +1085,20 @@ fn guest_boot_picks_its_link_checks_busy_mounts_and_never_steps_the_clock_back()
     // The soft VM's console is there before its agent port appears, but a
     // console alone is no sure sign until the window has passed.
     device("virtio0", "0x0003\n");
+    device("virtio1", "0x001a\n");
+    let drm = root.join("sys/bus/virtio/devices/virtio1/drm");
+    let node = root.join("dev/dri/renderD129");
+    std::fs::create_dir_all(node.parent().unwrap()).unwrap();
+    std::fs::write(&node, "").unwrap();
+    std::fs::create_dir_all(drm.join("renderD129")).unwrap();
+    assert!(virtio_render_node(&root).is_none());
+    device("virtio1", "0x0010\n");
+    assert_eq!(virtio_render_node(&root), Some(node.clone()));
+    std::fs::rename(drm.join("renderD129"), drm.join("card0")).unwrap();
+    assert!(virtio_render_node(&root).is_none());
+    std::fs::rename(drm.join("card0"), drm.join("renderD129")).unwrap();
+    std::fs::remove_file(node).unwrap();
+    assert!(virtio_render_node(&root).is_none());
     device("virtio1", "0x001a\n");
     assert_eq!(host_link(&root, false), None, "a generic console is inconclusive");
     let asked = std::cell::Cell::new(0);
@@ -922,6 +1118,18 @@ fn guest_boot_picks_its_link_checks_busy_mounts_and_never_steps_the_clock_back()
     std::fs::remove_file(root.join(PORT_DEVICE)).unwrap();
     std::fs::write(root.join("proc/cmdline"), "console=ttyAMA0 makepad.softvm=1\n").unwrap();
     assert_eq!(host_link(&root, true), Some(HostLink::SoftVm), "the command line says so outright");
+    std::fs::write(root.join("proc/cmdline"), "makepad.devhub=10 prefix.makepad.devhub=1").unwrap();
+    assert_eq!(host_link(&root, true), Some(HostLink::Vsock));
+    std::fs::write(root.join("proc/cmdline"), "init=/init makepad.devhub=1\n").unwrap();
+    assert_eq!(host_link(&root, false), Some(HostLink::DevHub));
+    let attempts = std::cell::Cell::new(0);
+    let vsock = || { attempts.set(attempts.get() + 1); attempts.get() == 2 };
+    assert_eq!(await_host_link(&root, vsock, Duration::ZERO), HostLink::DevHub);
+    assert_eq!(attempts.get(), 2, "a build guest waits for vsock even with a console");
+    assert!(crate::boot_probe::devtmpfs_mounted("devtmpfs /dev devtmpfs rw 0 0"));
+    assert!(!crate::boot_probe::devtmpfs_mounted("devtmpfs /dev devtmpfs rw 0 0\ntmpfs /dev tmpfs rw 0 0"));
+    assert!(crate::boot_probe::target_mounted("/dev/vdb /target ext4 rw,relatime 0 0").unwrap());
+    assert!(crate::boot_probe::target_mounted("/dev/vdb /target ext2 rw 0 0\ntmpfs /target tmpfs rw 0 0").is_err());
     let _ = std::fs::remove_dir_all(&root);
 
     // A busy mount counts only as this very mount.

@@ -40,6 +40,8 @@ pub mod accel_shim;
 pub mod aios_relay;
 #[cfg(target_os = "linux")]
 pub mod boot;
+#[cfg(target_os = "linux")]
+pub mod inputs;
 pub mod boot_probe;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod exec;
@@ -61,7 +63,7 @@ mod tests;
 pub use transport::GuestTransport;
 
 use makepad_agent_vm_proto::io::read_frame;
-use makepad_agent_vm_proto::{FrameDecoder, Message, STREAM_CONTROL};
+use makepad_agent_vm_proto::{FrameDecoder, Message, BUILD_ENV, BUILD_MOUNTS, STREAM_CONTROL};
 use mux::{FrameSink, ProxyEvent, StreamTable};
 use std::io::{self, Read};
 use std::net::{Ipv4Addr, SocketAddr};
@@ -73,6 +75,7 @@ pub const PROXY_PORT: u16 = 8080;
 
 /// Why the init refuses agents and mounts before the resume handshake.
 pub const NOT_RESUMED: &str = "session not resumed";
+const NOT_MOUNTED: &str = "build mounts not ready";
 
 /// The guest-kernel operations behind the resume handshake and the mount
 /// gate. PID 1 in a Linux VM uses the real ones; an init on the host owns no
@@ -84,6 +87,14 @@ pub struct GuestSystem {
     pub apply_resume_seed: fn(&[u8; 64], u64) -> (bool, bool),
     /// Moves the wall clock forward to `epoch_ns`, never back; whether it moved.
     pub clock_sync: fn(u64) -> bool,
+    /// Rescans PCI and requires a usable render node in a restored GPU clone.
+    pub probe_gpu: fn() -> io::Result<()>,
+    /// Requires a usable render node on the assigned PCI display controller.
+    pub probe_pci_gpu: fn(u16, u16) -> io::Result<()>,
+    /// Mounts the build guest's private writable target disk.
+    pub mount_target: fn() -> io::Result<()>,
+    /// Presents the read-only workspace with a guest-private writable upper.
+    pub mount_build_root: fn() -> io::Result<()>,
     /// Mounts the virtio-fs `tag` at `target`, read-only when asked.
     pub mount_workspace: fn(&str, &str, bool) -> io::Result<()>,
 }
@@ -94,6 +105,10 @@ impl GuestSystem {
         Self {
             apply_resume_seed: |_, _| (false, false),
             clock_sync: |_| false,
+            probe_gpu: || Err(io::Error::new(io::ErrorKind::Unsupported, "no GPU probe outside the VM")),
+            probe_pci_gpu: |_, _| Err(io::Error::new(io::ErrorKind::Unsupported, "no GPU probe outside the VM")),
+            mount_target: || Err(io::Error::new(io::ErrorKind::Unsupported, "no target disk outside the VM")),
+            mount_build_root: || Err(io::Error::new(io::ErrorKind::Unsupported, "no build overlay outside the VM")),
             mount_workspace: |_, _, _| {
                 Err(io::Error::new(io::ErrorKind::Unsupported, "no mounts outside the VM"))
             },
@@ -106,6 +121,10 @@ impl GuestSystem {
         Self {
             apply_resume_seed: sys::apply_resume_seed,
             clock_sync: |epoch_ns| sys::set_realtime_forward(epoch_ns).unwrap_or(false),
+            probe_gpu: boot::probe_gpu,
+            probe_pci_gpu: boot::probe_pci_gpu,
+            mount_target: boot::mount_target,
+            mount_build_root: boot::mount_build_root,
             mount_workspace: boot::mount_workspace,
         }
     }
@@ -135,11 +154,13 @@ pub struct GuestConfig {
     pub surface_socket: Option<PathBuf>,
     /// Starts the remote_proxy Unix sockets for the host's browser and clipboard ports.
     pub enable_remote_bridge: bool,
-    /// The soft VM's clone-resume gate: announce `TemplateReady`, refuse
+    /// The clone-resume gate: announce `TemplateReady`, refuse
     /// `SpawnAgent` and `MountWorkspace` and drop `PtyIn`, `Resize` and
-    /// `Signal` until a `ResumeSeed` seeded the kernel RNG. Off for vsock
-    /// hosts, which never send a seed.
+    /// `Signal` until a `ResumeSeed` seeded the kernel RNG.
     pub resume_gate: bool,
+    /// Offline build guest. Require the seed, private disk and ordered
+    /// source and lease mounts before accepting work.
+    pub devhub: bool,
     /// The Unix socket `softvm-accel-shim` connects to; `None` for no broker.
     pub accel_socket: Option<PathBuf>,
     /// What applies seeds, clock syncs and mounts.
@@ -175,6 +196,7 @@ impl GuestConfig {
             surface_socket: Some(PathBuf::from("/run/agent-vm/surface.sock")),
             enable_remote_bridge: true,
             resume_gate: false,
+            devhub: false,
             accel_socket: Some(PathBuf::from("/run/agent-vm/accel.sock")),
             system: GuestSystem::pid1(),
         }
@@ -183,6 +205,26 @@ impl GuestConfig {
     /// PID 1 in the arm64 soft VM: [`pid1`](Self::pid1) with the resume gate.
     pub fn soft_vm() -> Self {
         Self { resume_gate: true, ..Self::pid1() }
+    }
+
+    /// A MakepadOS build guest over vsock. Only the supervisor is connected.
+    pub fn devhub() -> Self {
+        let mut config = Self {
+            devhub: true,
+            resume_gate: true,
+            default_cwd: makepad_agent_vm_proto::BUILD_ROOT.into(),
+            surface_socket: None,
+            enable_remote_bridge: false,
+            accel_socket: None,
+            ..Self::pid1()
+        };
+        config.base_env.retain(|(k, _)| !BUILD_ENV.iter().any(|(name, _)| k == name));
+        config.base_env.extend(BUILD_ENV.iter().map(|&(k, v)| (k.into(), v.into())));
+        config
+    }
+
+    fn needs_seed(&self) -> bool {
+        self.resume_gate || self.devhub
     }
 
     /// The init on the host (tests, the no-kernel preview): a free proxy
@@ -198,6 +240,7 @@ impl GuestConfig {
             surface_socket: None,
             enable_remote_bridge: false,
             resume_gate: false,
+            devhub: false,
             accel_socket: None,
             system: GuestSystem::host(),
         }
@@ -372,12 +415,12 @@ pub fn run_guest(transport: GuestTransport, config: GuestConfig) -> io::Result<(
 
     // Without the shim agents have no network at all, which is the safe way
     // for it to fail; they still run.
-    let shim = match proxy_shim::ProxyShim::start(config.proxy_bind, sink.clone(), streams.clone()) {
-        Ok(shim) => Some(shim),
-        Err(err) => {
-            eprintln!("agent-init: proxy shim on {} failed: {err}", config.proxy_bind);
-            None
-        }
+    let shim = if config.devhub {
+        None
+    } else {
+        proxy_shim::ProxyShim::start(config.proxy_bind, sink.clone(), streams.clone())
+            .map_err(|err| eprintln!("agent-init: proxy shim on {} failed: {err}", config.proxy_bind))
+            .ok()
     };
     let mut agent_env = config.base_env.clone();
     if let Some(shim) = &shim {
@@ -422,7 +465,7 @@ pub fn run_guest(transport: GuestTransport, config: GuestConfig) -> io::Result<(
     });
 
     // Everything is up and nothing has run: a template may be taken now.
-    let ready = if config.resume_gate { sink.send(STREAM_CONTROL, &Message::TemplateReady) } else { Ok(()) };
+    let ready = if config.needs_seed() { sink.send(STREAM_CONTROL, &Message::TemplateReady) } else { Ok(()) };
 
     let mut decoder = FrameDecoder::new();
     let result = if let Err(err) = ready {
@@ -471,7 +514,9 @@ fn serve_frames(
     agent_env: &[(String, String)],
     started: Instant,
 ) -> io::Result<()> {
-    let mut resumed = !config.resume_gate;
+    let mut resumed = !config.needs_seed();
+    let mut gpu_ready = None;
+    let mut pending = if config.devhub { BUILD_MOUNTS } else { &[] };
     loop {
         let frame = match read_frame(reader, decoder) {
             Ok(Some(frame)) => frame,
@@ -479,6 +524,8 @@ fn serve_frames(
             Err(err) => return Err(err),
         };
         let stream_id = frame.stream_id;
+        let ready = resumed && pending.is_empty();
+        let blocked = if resumed { NOT_MOUNTED } else { NOT_RESUMED };
         match frame.message {
             Message::ControlPing { seq } => {
                 let uptime_ms = started.elapsed().as_millis() as u64;
@@ -491,7 +538,7 @@ fn serve_frames(
             // decides the gate anew: a reseed that failed closes it again.
             Message::ResumeSeed { entropy, epoch_ns, generation } if stream_id == STREAM_CONTROL => {
                 let (clock_ok, rng_ok) = (config.system.apply_resume_seed)(&entropy, epoch_ns);
-                if config.resume_gate {
+                if config.needs_seed() {
                     resumed = rng_ok;
                 }
                 let ack = Message::ResumeAck { generation, clock_ok, rng_ok };
@@ -502,11 +549,41 @@ fn serve_frames(
             Message::ClockSync { epoch_ns } => {
                 (config.system.clock_sync)(epoch_ns);
             }
-            Message::MountWorkspace { tag, target, read_only } => {
-                let result = if resumed {
-                    (config.system.mount_workspace)(&tag, &target, read_only)
-                } else {
+            probe @ (Message::ProbeGpu | Message::ProbePciGpu { .. }) => {
+                let result = if !resumed {
                     Err(io::Error::new(io::ErrorKind::PermissionDenied, NOT_RESUMED))
+                } else if stream_id != STREAM_CONTROL || !config.devhub || gpu_ready.is_some() || pending.len() != BUILD_MOUNTS.len() {
+                    Err(io::Error::new(io::ErrorKind::PermissionDenied, "unexpected GPU probe"))
+                } else {
+                    let result = if let Message::ProbePciGpu { vendor, device } = probe {
+                        (config.system.probe_pci_gpu)(vendor, device)
+                    } else {
+                        (config.system.probe_gpu)()
+                    };
+                    gpu_ready = Some(result.is_ok());
+                    result
+                };
+                let ack = match result {
+                    Ok(()) => Message::GpuAck { ok: true, reason: String::new() },
+                    Err(err) => Message::GpuAck { ok: false, reason: err.to_string() },
+                };
+                sink.send_urgent(stream_id, &ack)?;
+            }
+            Message::MountWorkspace { tag, target, read_only } => {
+                let result = if !resumed {
+                    Err(io::Error::new(io::ErrorKind::PermissionDenied, NOT_RESUMED))
+                } else if !config.devhub {
+                    (config.system.mount_workspace)(&tag, &target, read_only)
+                } else if gpu_ready == Some(false) {
+                    Err(io::Error::new(io::ErrorKind::PermissionDenied, "GPU probe failed"))
+                } else if stream_id != STREAM_CONTROL || pending.first() != Some(&(tag.as_str(), target.as_str(), read_only)) {
+                    Err(io::Error::new(io::ErrorKind::PermissionDenied, "unexpected build mount or mount order"))
+                } else {
+                    let mount = || (config.system.mount_workspace)(&tag, &target, read_only);
+                    let result = if pending.len() == BUILD_MOUNTS.len() {
+                        (config.system.mount_target)().and_then(|()| mount()).and_then(|()| (config.system.mount_build_root)())
+                    } else { mount() };
+                    result.map(|()| pending = &pending[1..])
                 };
                 let ack = match result {
                     Ok(()) => Message::MountAck { ok: true, reason: String::new() },
@@ -516,8 +593,8 @@ fn serve_frames(
                     return Err(err);
                 }
             }
-            Message::SpawnAgent { bin, .. } if !resumed => {
-                let text = format!("agent-init: cannot start {bin:?}: {NOT_RESUMED}\r\n");
+            Message::SpawnAgent { bin, .. } if !ready => {
+                let text = format!("agent-init: cannot start {bin:?}: {blocked}\r\n");
                 sink.send_urgent(stream_id, &Message::PtyOut { data: text.into_bytes() })?;
                 sink.send_urgent(stream_id, &Message::ExitStatus { code: 126, signal: 0 })?;
             }
@@ -525,15 +602,18 @@ fn serve_frames(
                 let mut full_env = agent_env.to_vec();
                 full_env.extend(env);
                 let cwd = if cwd.is_empty() { config.default_cwd.clone() } else { PathBuf::from(cwd) };
-                agents.spawn(stream_id, SpawnSpec { bin, args, env: full_env, cwd, cols, rows }, sink)?;
+                let spec = SpawnSpec { bin, args, env: full_env, cwd, cols, rows };
+                #[cfg(target_os = "linux")]
+                let spec = if config.devhub { inputs::with_inputs(spec) } else { spec };
+                agents.spawn(stream_id, spec, sink)?;
             }
             // A reseed that failed closes the gate on running agents too.
-            Message::PtyIn { .. } | Message::Resize { .. } | Message::Signal { .. } if !resumed => {}
+            Message::PtyIn { .. } | Message::Resize { .. } | Message::Signal { .. } if !ready => {}
             Message::PtyIn { data } => agents.write(stream_id, data),
             Message::Resize { cols, rows } => agents.resize(stream_id, cols, rows),
             Message::Signal { signum } => agents.signal(stream_id, signum),
-            Message::ExecOpen { .. } if !resumed => {
-                sink.send_urgent(stream_id, &Message::ExecAck { ok: false, reason: NOT_RESUMED.to_string() })?;
+            Message::ExecOpen { .. } if !ready => {
+                sink.send_urgent(stream_id, &Message::ExecAck { ok: false, reason: blocked.to_string() })?;
             }
             Message::ExecOpen { argv, cwd, env, stdin_open, stdout_credit, stderr_credit } => {
                 let mut full_env = agent_env.to_vec();
@@ -542,7 +622,7 @@ fn serve_frames(
                 let spec = ExecSpec { argv, cwd, env: full_env, stdin_open, stdout_credit, stderr_credit };
                 execs.open(stream_id, spec, sink)?;
             }
-            Message::ExecStdin { .. } | Message::ExecStdinEof | Message::ExecSignal { .. } if !resumed => {}
+            Message::ExecStdin { .. } | Message::ExecStdinEof | Message::ExecSignal { .. } if !ready => {}
             Message::ExecStdin { data } => execs.stdin(stream_id, data),
             Message::ExecStdinEof => execs.stdin_eof(stream_id),
             Message::ExecCredit { port, bytes } => execs.credit(stream_id, port, bytes),
@@ -571,6 +651,7 @@ fn serve_frames(
             | Message::TemplateReady
             | Message::ResumeSeed { .. }
             | Message::ResumeAck { .. }
+            | Message::GpuAck { .. }
             | Message::MountAck { .. }
             | Message::AccelOpen(_)
             | Message::AccelCredit { .. }

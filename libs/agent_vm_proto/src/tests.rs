@@ -325,6 +325,23 @@ fn every_s7_message() -> Vec<Message> {
 }
 
 #[test]
+fn clone_gpu_messages_round_trip_with_their_wire_numbers() {
+    for (number, message) in [33u16, 34, 34, 35].into_iter().zip([
+        Message::ProbeGpu,
+        Message::GpuAck { ok: true, reason: String::new() },
+        Message::GpuAck { ok: false, reason: "missing render node".into() },
+        Message::ProbePciGpu { vendor: 0x1234, device: 0xabcd },
+    ]) {
+        let wire = encode_frame(STREAM_CONTROL, &message).unwrap();
+        assert_eq!(&wire[6..8], &number.to_le_bytes());
+        let mut decoder = FrameDecoder::new();
+        decoder.push(&wire);
+        assert_eq!(decoder.next_frame().unwrap(), Some(Frame { stream_id: STREAM_CONTROL, message }));
+        assert_eq!(decoder.pending(), 0);
+    }
+}
+
+#[test]
 fn s7_messages_round_trip_with_their_wire_numbers() {
     let mut seen = Vec::new();
     for message in every_s7_message() {
@@ -443,8 +460,13 @@ fn s7_malformed_payloads_are_refused() {
     let mut decoder = FrameDecoder::new();
     decoder.push(&frame);
     assert_eq!(decoder.next_frame(), Err(ProtoError::BadSubtag(9)));
-    // Type 33 is still unknown.
-    assert_eq!(decode(33, &[]), Err(ProtoError::UnknownType(33)));
+    assert_eq!(decode(33, &[]), Ok(Message::ProbeGpu));
+    assert!(decode(33, &[1]).is_err());
+    assert!(decode(34, &[2, 0, 0, 0, 0]).is_err());
+    assert_eq!(decode(35, &[0x34, 0x12, 0xcd, 0xab]), Ok(Message::ProbePciGpu { vendor: 0x1234, device: 0xabcd }));
+    assert_eq!(decode(35, &[0; 3]), Err(ProtoError::Truncated));
+    assert_eq!(decode(35, &[0; 5]), Err(ProtoError::TrailingBytes(1)));
+    assert_eq!(decode(36, &[]), Err(ProtoError::UnknownType(36)));
     // The public entry point refuses a payload above MAX_PAYLOAD itself.
     let huge = vec![0u8; MAX_PAYLOAD + 1];
     assert_eq!(decode(msg_type::PTY_IN, &huge), Err(ProtoError::Oversized(MAX_PAYLOAD as u64 + 1)));

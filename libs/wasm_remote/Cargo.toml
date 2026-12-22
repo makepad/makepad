@@ -1,0 +1,25 @@
+[package]
+name = "makepad-wasm-remote"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "A native Makepad app's own UI in a browser: its web client's bundle, built on demand, served over LAN HTTP with a WebSocket, or peer to peer over WebRTC"
+
+[features]
+# The browser's half of a proof and fixed randomness, for the tests of crates that use this one.
+test-hooks = []
+
+[dependencies]
+makepad-network = { path = "../../platform/network" }
+makepad-strict-json = { path = "../strict_json" }
+makepad-bounded-http = { path = "../bounded_http" }
+makepad-web-pack = { path = "../web_pack" }
+makepad-wasm-strip = { path = "../wasm_strip" }
+makepad-webrtc = { path = "../webrtc" }
+brotli = { path = "../brotli/brotli" }
+# Gzip as flushed deflate parts.
+makepad-fast-inflate = { path = "../fast_inflate" }
+
+[dev-dependencies]
+makepad-webrtc = { path = "../webrtc", features = ["browser"] }

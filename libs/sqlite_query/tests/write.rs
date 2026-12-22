@@ -431,3 +431,136 @@ fn deleting_batch_by_batch_stays_well_formed() {
         );
     }
 }
+
+#[test]
+fn mail_rows_and_secondary_keys_survive_splits_and_updates() {
+    use makepad_sqlite::btree::{BtreePage, IndexCursor, PageType};
+    use makepad_sqlite::{Connection, TextMode};
+
+    let scratch = Scratch::new("write-mail");
+    let path = scratch.path("messages.db");
+    let mut db = Connection::open(&path, Duration::from_secs(5)).unwrap();
+    // A real schema record in the 100-byte window between the two leaf capacities.
+    db.execute(&format!("CREATE TABLE settings(v TEXT DEFAULT '{}')", "x".repeat(3950)), &[]).unwrap();
+    let schema = BtreePage::load(db.pager(), 1).unwrap();
+    assert_eq!(schema.page_type, PageType::TableInterior);
+    assert_eq!(schema.n_cells, 0);
+    db.execute_batch("CREATE TABLE mail(id INTEGER PRIMARY KEY, subject TEXT, body BLOB);
+        CREATE INDEX by_subject ON mail(subject); BEGIN IMMEDIATE;").unwrap();
+    const ROWS: usize = 521;
+    let message = |id: usize, pass: usize| {
+        let n = id + pass * 193;
+        let size = match n % 17 {
+            0 => 65536,
+            1 => 100,
+            2 => 4050,
+            3 => 1900,
+            4 => 2200,
+            _ => 1800 + n * 79 % 2251,
+        };
+        let subject = format!("{pass}-{id:04}-{}", "s".repeat(match n % 7 {
+            0 => 4900,
+            1 | 2 => 0,
+            _ => 650 + n % 250,
+        }));
+        vec![Value::Integer(id as i64), Value::Text(subject), Value::Blob(vec![n as u8; size])]
+    };
+    for pass in 0..=1 {
+        let sql = if pass == 0 {
+            "INSERT INTO mail VALUES (?1, ?2, ?3)"
+        } else {
+            "UPDATE mail SET subject=?2, body=?3 WHERE id=?1"
+        };
+        for i in 0..ROWS {
+            let id = (i * 197) % ROWS + 1;
+            assert_eq!(db.execute(sql, &message(id, pass)).unwrap(), 1);
+        }
+    }
+    db.execute("COMMIT", &[]).unwrap();
+    drop(db);
+    check_ourselves(&path);
+    let mut db = Database::open(&path).unwrap();
+    let rows = db.query("SELECT id, subject, body FROM mail ORDER BY id", &[]).unwrap().rows;
+    assert_eq!(rows.len(), ROWS);
+    let mut cursor = IndexCursor::new(db.schema().table("mail").unwrap().indexes[0].root_page);
+    let (pager, _) = db.parts();
+    for (i, row) in rows.iter().enumerate() {
+        assert_eq!(*row, message(i + 1, 1));
+        let key = cursor.next(pager).unwrap().unwrap().values(pager, TextMode::Strict).unwrap();
+        assert_eq!(key, [row[1].clone(), row[0].clone()]);
+    }
+    assert!(cursor.next(pager).unwrap().is_none());
+    if have_sqlite3() {
+        check_with_cli(&path);
+        let ids = sqlite3(&path, "SELECT id FROM mail INDEXED BY by_subject ORDER BY subject;");
+        assert_eq!(ids.lines().map(|s| s.parse::<usize>().unwrap()).collect::<Vec<_>>(),
+            (1..=ROWS).collect::<Vec<_>>());
+        eprintln!("sqlite3 verified the schema, all {ROWS} index entries and integrity_check");
+    }
+}
+
+#[test]
+fn failed_multirow_statement_undoes_splits_only_for_that_statement() {
+    for mode in ["delete", "wal"] {
+        let mut db = makepad_sqlite::Connection::open_memory().unwrap();
+        db.execute_batch(&format!("PRAGMA journal_mode={mode};
+            CREATE TABLE m(id INTEGER PRIMARY KEY, body BLOB);
+            CREATE INDEX by_body ON m(body); BEGIN IMMEDIATE;")).unwrap();
+        db.execute("INSERT INTO m VALUES (1, ?1), (3, ?1)", &[Value::Blob(vec![1; 1900])]).unwrap();
+        let pages = db.pager().size_pages();
+        assert!(db.execute("INSERT INTO m VALUES (2, ?1), (4, ?2), (1, ?1)",
+            &[Value::Blob(vec![2; 2200]), Value::Blob(vec![3; 65536])]).is_err());
+        assert_eq!(db.pager().size_pages(), pages);
+        db.execute("COMMIT", &[]).unwrap();
+        let rows = db.query("SELECT id, length(body) FROM m ORDER BY id", &[]).unwrap().rows;
+        assert_eq!(rows, vec![vec![Value::Integer(1), Value::Integer(1900)],
+            vec![Value::Integer(3), Value::Integer(1900)]]);
+        assert_eq!(db.query("PRAGMA integrity_check", &[]).unwrap().rows[0][0].as_text(), Some("ok"));
+    }
+}
+
+#[test]
+fn three_way_split_grows_a_full_parent_and_deletes_preserve_depth() {
+    use makepad_sqlite::btree::{table_interior_cell, BtreePage, PageType};
+    let scratch = Scratch::new("write-depth");
+    let path = scratch.path("depth.db");
+    let mut db = makepad_sqlite::Connection::open(&path, Duration::from_secs(5)).unwrap();
+    db.execute_batch("CREATE TABLE t(id INTEGER PRIMARY KEY, body BLOB); BEGIN IMMEDIATE;").unwrap();
+    let root = db.schema().table("t").unwrap().root_page;
+    let pager = db.pager();
+    let mut w = BtreeWriter::new(pager);
+    let payload = encode_record(&[Value::Null, Value::Blob(vec![1; 2200])]);
+    // Fill the parent with 125 one-byte and 401 two-byte rowids:
+    // 125 * 7 + 401 * 8 = 4083 of 4084 bytes. Only the first leaf has a pair.
+    let small = encode_record(&[Value::Null, Value::Blob(vec![1; 1900])]);
+    w.insert_table(root, 1, &small).unwrap();
+    w.insert_table(root, 3, &small).unwrap();
+    for i in 4..=529 {
+        w.insert_table(root, i, &payload).unwrap();
+    }
+    assert_eq!(BtreePage::load(w.pager, root).unwrap().n_cells, 526);
+    w.insert_table(root, 2, &payload).unwrap();
+    let top = BtreePage::load(w.pager, root).unwrap();
+    let (left, high) = table_interior_cell(&top, 0).unwrap();
+    assert_eq!(BtreePage::load(w.pager, left).unwrap().page_type, PageType::TableInterior);
+    let mut cursor = makepad_sqlite::btree::TableCursor::new(root);
+    for i in 1..=529 {
+        assert_eq!(cursor.next(w.pager).unwrap().unwrap().rowid, i);
+    }
+    assert!(cursor.next(w.pager).unwrap().is_none());
+    for i in 1..high {
+        assert!(w.delete_table(root, i).unwrap());
+    }
+    db.execute("COMMIT", &[]).unwrap();
+    drop(db);
+    check_ourselves(&path);
+    if have_sqlite3() {
+        check_with_cli(&path);
+    }
+    let mut db = Database::open(&path).unwrap();
+    let (pager, _) = db.parts();
+    let top = BtreePage::load(pager, root).unwrap();
+    let first = table_interior_cell(&top, 0).unwrap().0;
+    assert_eq!(BtreePage::load(pager, first).unwrap().page_type,
+        BtreePage::load(pager, top.right_child.unwrap()).unwrap().page_type);
+}

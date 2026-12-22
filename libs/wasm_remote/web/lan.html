@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en" data-socket="__SOCKET__">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<title>Remote</title>
+<style>
+html, body { margin: 0; height: 100%; background: #16181c; color: #d8dce2; font: 15px/1.5 system-ui, sans-serif; overflow: hidden; }
+[hidden] { display: none !important; }
+canvas { position: fixed; inset: 0; width: 100%; height: 100%; outline: none; touch-action: none; }
+#load { position: fixed; inset: 0; background: #16181c; display: flex; align-items: center; justify-content: center; }
+#card { width: min(360px, 84vw); }
+h1 { margin: 0 0 18px; font-size: 20px; font-weight: 600; }
+#bar { height: 4px; margin: 12px 0 10px; border-radius: 2px; background: #2a2e35; overflow: hidden; }
+#fill { height: 100%; width: 0; border-radius: 2px; background: #4aa3ff; transition: width .25s; }
+#bar.wait #fill { opacity: .45; animation: wait 1.4s ease-in-out infinite alternate; }
+@keyframes wait { from { opacity: .15 } to { opacity: .6 } }
+#detail { min-height: 1.5em; color: #8b929c; font-size: 13px; overflow-wrap: anywhere; }
+#note { position: fixed; z-index: 2; top: 10px; left: 50%; transform: translateX(-50%); padding: 5px 14px; border-radius: 14px; background: #2a2e35; color: #d8dce2; font-size: 13px; cursor: pointer; }
+</style>
+</head>
+<body>
+<div id="load"><div id="card"><h1 id="name">Remote</h1><div id="line">Connecting…</div><div id="bar" class="wait"><div id="fill"></div></div><div id="detail"></div></div></div>
+<div id="note" hidden></div>
+<script src="open.js"></script>
+<script src="view.js"></script>
+<script src="remote.js"></script>
+</body>
+</html>

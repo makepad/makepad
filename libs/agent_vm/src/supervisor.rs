@@ -257,6 +257,8 @@ pub enum SessionEvent {
     /// The answer to the `ResumeSeed` of `generation`; with `rng_ok` it
     /// opened the gate.
     ResumeAck { generation: u64, clock_ok: bool, rng_ok: bool },
+    /// The answer to a requested GPU render node check.
+    GpuAck { ok: bool, reason: String },
     /// The answer to a [`HostSession::mount_workspace`].
     MountAck { ok: bool, reason: String },
 }
@@ -348,6 +350,7 @@ struct ResumeState {
     last_generation: Option<u64>,
     template_ready: bool,
     pending_mounts: usize,
+    pending_gpu: bool,
 }
 
 /// What to start in the guest.
@@ -597,6 +600,24 @@ impl HostSession {
         self.control(STREAM_CONTROL, &Message::ClockSync { epoch_ns })
     }
 
+    /// Ask a seeded build guest to discover the virtio GPU attached at restore.
+    pub fn probe_gpu(&self) -> Result<(), SendError> {
+        self.request_gpu_probe(&Message::ProbeGpu)
+    }
+
+    /// Verify the assigned PCI display controller before mounting a build guest.
+    pub fn probe_pci_gpu(&self, vendor: u16, device: u16) -> Result<(), SendError> {
+        self.request_gpu_probe(&Message::ProbePciGpu { vendor, device })
+    }
+
+    fn request_gpu_probe(&self, request: &Message) -> Result<(), SendError> {
+        let mut state = lock(&self.shared.resume);
+        if state.awaiting || state.pending_gpu { return Err(SendError::Full); }
+        self.control(STREAM_CONTROL, request)?;
+        state.pending_gpu = true;
+        Ok(())
+    }
+
     /// Mounts the virtio-fs `tag` at `target` in the guest; the answer is a
     /// [`SessionEvent::MountAck`]. Gated.
     pub fn mount_workspace(&self, tag: &str, target: &str, read_only: bool) -> Result<(), SendError> {
@@ -729,6 +750,12 @@ fn read_loop(mut reader: Box<dyn Read + Send>, shared: &Arc<Shared>, events: &Sy
                     state.pending_generation = None;
                     state.awaiting = !rng_ok;
                     Some(SessionEvent::ResumeAck { generation, clock_ok, rng_ok })
+                });
+                None
+            }
+            Message::GpuAck { ok, reason } if stream_id == STREAM_CONTROL => {
+                shared.on_resume(|state| {
+                    std::mem::take(&mut state.pending_gpu).then_some(SessionEvent::GpuAck { ok, reason })
                 });
                 None
             }
@@ -944,6 +971,34 @@ fn run_proxy_stream(shared: &Arc<Shared>, stream_id: u32, host: &str, port: u16)
 mod tests {
     use super::*;
     use makepad_agent_vm_proto::SURFACE_FORMAT_XRGB8888;
+
+    #[cfg(unix)]
+    #[test]
+    fn pci_and_virtio_probes_share_one_pending_control_ack() {
+        use crate::proxy::ProxyPolicy;
+        use makepad_agent_vm_proto::{io::write_frame, Frame, STREAM_PTY};
+        let (host, mut guest) = std::os::unix::net::UnixStream::pair().unwrap();
+        let timeout = std::time::Duration::from_secs(5);
+        guest.set_read_timeout(Some(timeout)).unwrap();
+        let proxy = Arc::new(EgressProxy::new(ProxyPolicy::deny_all()));
+        let session = HostSession::start_with_resume_gate(HostTransport::from_unix(host).unwrap(), proxy, Arc::new(|| {}), None).unwrap();
+        let next = || lock(&session.session_events).recv_timeout(timeout).unwrap();
+        let mut decoder = FrameDecoder::new();
+        assert_eq!(session.probe_pci_gpu(0x1234, 0xabcd), Err(SendError::Full));
+        session.send_resume_seed([1; 64], 1, 1).unwrap();
+        assert!(matches!(read_frame(&mut guest, &mut decoder).unwrap().unwrap().message, Message::ResumeSeed { .. }));
+        write_frame(&mut guest, STREAM_CONTROL, &Message::ResumeAck { generation: 1, clock_ok: true, rng_ok: true }).unwrap();
+        assert!(matches!(next(), SessionEvent::ResumeAck { rng_ok: true, .. }));
+        session.probe_pci_gpu(0x1234, 0xabcd).unwrap();
+        let message = Message::ProbePciGpu { vendor: 0x1234, device: 0xabcd };
+        assert_eq!(read_frame(&mut guest, &mut decoder).unwrap(), Some(Frame { stream_id: STREAM_CONTROL, message }));
+        assert_eq!(session.probe_gpu(), Err(SendError::Full));
+        write_frame(&mut guest, STREAM_PTY, &Message::GpuAck { ok: true, reason: String::new() }).unwrap();
+        write_frame(&mut guest, STREAM_CONTROL, &Message::GpuAck { ok: false, reason: "missing node".into() }).unwrap();
+        assert_eq!(next(), SessionEvent::GpuAck { ok: false, reason: "missing node".into() });
+        session.probe_gpu().unwrap();
+        assert_eq!(session.probe_pci_gpu(0x1234, 0xabcd), Err(SendError::Full));
+    }
 
     #[test]
     fn out_queue_sends_commands_first_and_reports_a_full_queue() {

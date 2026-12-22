@@ -319,7 +319,16 @@ struct WriteSupport {
     tx: Option<WriteTx>,
 }
 
+/// Only pages touched by the current statement need undo entries. A missing
+/// prior image means the transaction had not yet modified that page.
+struct StatementUndo {
+    before: HashMap<u32, Option<Arc<[u8]>>>,
+    pages: u32,
+    header: DbHeader,
+}
+
 struct WriteTx {
+    undo: Option<StatementUndo>,
     /// The rollback journal; `None` in WAL mode, where frames are the record.
     journal: Option<Journal>,
     /// Page images staged for this transaction. Held as `Arc` so reads inside
@@ -1095,6 +1104,7 @@ impl Pager {
             let pages = self.page_count;
             let w = self.write_support()?;
             w.tx = Some(WriteTx {
+                undo: None,
                 journal: None,
                 dirty: HashMap::new(),
                 initial_pages: pages,
@@ -1125,6 +1135,7 @@ impl Pager {
         let journal = Journal::create_with(self.stores.clone(), self.page_size, pages, nonce)?;
         let w = self.write_support()?;
         w.tx = Some(WriteTx {
+            undo: None,
             journal: Some(journal),
             dirty: HashMap::new(),
             initial_pages: pages,
@@ -1132,6 +1143,39 @@ impl Pager {
             spilled: false,
         });
         Ok(())
+    }
+
+    /// A direct b-tree operation and its recursive edits share the enclosing
+    /// SQL statement's undo set. Only the outermost caller finishes it.
+    pub(crate) fn begin_statement(&mut self) -> Result<bool> {
+        let tx = self.write.as_mut().ok_or_else(|| Error::unsupported(READ_ONLY_CONNECTION))?
+            .tx.as_mut().ok_or_else(|| Error::sql("no write transaction is open"))?;
+        if tx.undo.is_some() {
+            return Ok(false);
+        }
+        tx.undo = Some(StatementUndo {
+            before: HashMap::new(),
+            pages: tx.pages,
+            header: self.header.clone(),
+        });
+        Ok(true)
+    }
+
+    pub(crate) fn finish_statement(&mut self, success: bool) {
+        let tx = self.write.as_mut().and_then(|w| w.tx.as_mut()).expect("write transaction");
+        let undo = tx.undo.take().expect("statement");
+        if !success {
+            for (pgno, previous) in undo.before {
+                if let Some(page) = previous {
+                    tx.dirty.insert(pgno, page);
+                } else {
+                    tx.dirty.remove(&pgno);
+                }
+            }
+            tx.pages = undo.pages;
+            self.page_count = undo.pages;
+            self.header = undo.header;
+        }
     }
 
     /// Stage a modified page image. The original is copied into the journal the
@@ -1190,7 +1234,10 @@ impl Pager {
         let page: Arc<[u8]> = Arc::from(data.to_vec().into_boxed_slice());
         let w = self.write_support()?;
         let tx = w.tx.as_mut().expect("transaction");
-        tx.dirty.insert(pgno, page);
+        let previous = tx.dirty.insert(pgno, page);
+        if let Some(undo) = &mut tx.undo {
+            undo.before.entry(pgno).or_insert(previous);
+        }
         if pgno > tx.pages {
             tx.pages = pgno;
         }
@@ -1236,7 +1283,6 @@ impl Pager {
         }
         let pgno = next_page_number(self.page_count, self.page_size);
         let empty = vec![0u8; self.page_size];
-        self.page_count = pgno;
         self.write_page(pgno, &empty)?;
         Ok(pgno)
     }

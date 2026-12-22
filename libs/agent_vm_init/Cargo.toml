@@ -8,7 +8,7 @@
 # The same code runs over a loopback stream on the host, so the whole
 # init <-> supervisor loop is tested without booting a kernel.
 #
-# No external crates. The few system calls std has no API for (PTY ioctls,
+# Only workspace dependencies. The few system calls std has no API for (PTY ioctls,
 # mount, AF_VSOCK, waitpid) are declared in `src/sys.rs`, the only module that
 # may hold unsafe code.
 
@@ -33,3 +33,10 @@ path = "src/bin/softvm_accel_shim.rs"
 
 [dependencies]
 makepad-agent-vm-proto = { path = "../agent_vm_proto", version = "0.1.0" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Extract DevHub inputs without a shell or a tar utility in the rootfs.
+relax-base = { path = "../relax/base" }
+
+[dev-dependencies]
+makepad-fast-inflate = { path = "../fast_inflate" }

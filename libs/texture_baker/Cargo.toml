@@ -1,0 +1,15 @@
+[package]
+name = "makepad-texture-baker"
+version = "0.1.0"
+edition = "2021"
+description = "Bakes texture recipes on the GPU in fragment passes: maps, mip chains, and BC7, BC5 and ASTC 4x4 blocks ready to upload"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+makepad-draw = { path = "../../draw", version = "2.0.0" }
+makepad-math = { path = "../math" }
+makepad-texture-recipe = { path = "../texture_recipe" }
+
+[dev-dependencies]
+# The codecs the baked blocks are checked with, and the CPU encoder they are measured against.
+makepad-texcomp = { path = "../texcomp" }
