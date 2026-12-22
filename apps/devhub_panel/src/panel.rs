@@ -242,6 +242,7 @@ impl DevhubPanel {
                 Some(at) => format!("\u{25cf} live \u{b7} master back since {}", clock(at, offset, false)),
                 None => "\u{25cf} live".to_string(),
             },
+            Link::Lost { why, .. } if f.now_ms == 0 => format!("{why} \u{b7} retrying"),
             Link::Lost { since_ms, why } => format!("master not answering for {} ({why}): redialling, the view holds", dur(wall_ms().saturating_sub(*since_ms))),
             Link::Older => "this master has no panel service yet: it comes with its next restart".to_string(),
             Link::Demo => "\u{25cf} demo fleet (synthetic, DEVHUB_PANEL_DEMO=1)".to_string(),

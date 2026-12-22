@@ -11,11 +11,12 @@ license = "MIT OR Apache-2.0"
 publish = false
 description = "devhub control panel widgets: the fleet's occupancy timeline, pressure, queue and landing train, read from the running master"
 
-# The platforms the devhub panel is built for (devhub ci reads this; one place): the desktop.
-# apps/devhub's panel widgets (a desktop app); they read the master's control socket through makepad-
-# remote, which is native only (unix sockets, TLS).
+# Desktop includes the Linux target that MakepadOS runs with `cfg(makepad_os)`.
 [package.metadata.makepad]
 platforms = ["desktop"]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(makepad_os)"] }
 
 [lib]
 name = "makepad_app_devhub_panel"
@@ -24,6 +25,7 @@ path = "src/lib.rs"
 [dependencies]
 makepad-widgets = { path = "../../widgets", default-features = false }
 makepad-devhub = { path = "../../libs/devhub", default-features = false }
+makepad-devhub-client = { path = "../../libs/devhub/client" }
 makepad-remote = { workspace = true }
 makepad-strict-json = { workspace = true }
 makepad-civil-time = { path = "../../libs/civil_time" }

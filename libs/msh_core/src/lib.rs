@@ -32,6 +32,7 @@ pub use value::*;
 pub use store::*;
 pub use session::*;
 pub use stream::*;
+pub use visual::image;
 
 use std::{collections::BTreeMap, sync::{Arc, atomic::AtomicBool}};
 

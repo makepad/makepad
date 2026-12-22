@@ -19,6 +19,7 @@
 //!   column width changes, at once when the view moves there, not at the next round.
 //!
 //! A lost master (its restart) is redialled every 2 s, and the panel's header says so meanwhile.
+//! Each dial uses the shared control client, including fleet authentication for a remote master.
 //! The UI gets a new fleet only when something it shows changed (not the clock, not a holder's
 //! beat): an idle fleet once a caps round. The source runs while the panel shows: a closed panel
 //! drops it, and asks nothing.
@@ -28,7 +29,8 @@ use crate::model::{Bucket, Fleet, InboxCounts, InboxEntry, JobBrief, JobDetail, 
 use makepad_devhub::land::{Entry as LandEntry, St};
 use makepad_devhub::lease::panel::{Answer, Hist, Row, MAX_COLS};
 use makepad_devhub::lease::sched::NodeView;
-use makepad_remote::link::{Client, Target};
+use makepad_devhub_client::ask::{configured_master, control_named, has};
+use makepad_remote::link::Client;
 use makepad_remote::Event;
 use makepad_widgets::{SignalToUI, ThreadOptions, ThreadSpawner};
 use std::collections::{HashMap, HashSet};
@@ -132,6 +134,25 @@ impl Ask {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_setup_errors_show_before_the_first_fleet_and_retries_hold_the_view() {
+        let mut m = Merge::default();
+        let lost = Link::Lost { since_ms: 20, why: "set MAKEPAD_DEVHUB_MASTER".into() };
+        assert_eq!(m.disconnected(20, "set MAKEPAD_DEVHUB_MASTER".into(), true).link, lost);
+        assert_eq!(m.disconnected(20, "starting".into(), false).link, Link::Connecting);
+
+        let now = 100;
+        m.apply(Answer { now_ms: now, rows: vec![Row { id: "L1".into(), ..Row::default() }], ..Answer::default() });
+        let live = m.fleet(Link::Live);
+        assert_eq!(live.rows.len(), 1);
+        for remote in [false, true] {
+            let held = m.disconnected(now, "link lost".into(), remote);
+            assert_eq!(held.link, Link::Lost { since_ms: now, why: "link lost".into() });
+            assert_eq!(held.now_ms, live.now_ms);
+            assert_eq!(held.rows, live.rows);
+        }
+    }
 
     /// A line seen in the last answer gives the same lease or node as parsing it does, and only
     /// what the master still sends is kept.
@@ -334,15 +355,24 @@ impl Side {
     }
 }
 
+impl Merge {
+    /// The local master may still be starting beside the panel. A remote setup error
+    /// needs to be visible even when we have never received a fleet.
+    fn disconnected(&self, since_ms: u64, why: String, remote: bool) -> Fleet {
+        self.fleet(if self.now_ms == 0 && !remote { Link::Connecting } else { Link::Lost { since_ms, why } })
+    }
+}
+
 fn master(ask: &Ask) {
     let mut m = Merge::default();
     let mut side = Side::default();
     let mut past = PastState::default();
-    let mut lost: Option<(u64, String)> = None;
+    let mut lost = None;
     let mut reconnected_ms = None;
     while !ask.stopped() {
         let (why, was_up) = match session(&mut m, &mut side, &mut past, ask, &mut reconnected_ms, lost.is_some()) {
             Ok(()) => return,
+            Err(_) if ask.stopped() => return,
             Err(Ended::Older) => {
                 lost = None;
                 ask.publish(m.fleet(Link::Older));
@@ -352,12 +382,11 @@ fn master(ask: &Ask) {
             Err(Ended::Lost(why, was_up)) => (why, was_up),
         };
         // a link that was up and broke is a new loss; a redial that failed keeps the old one's time
-        let since = match &lost {
-            Some((s, _)) if !was_up => *s,
-            _ => wall_ms(),
-        };
-        lost = Some((since, why.clone()));
-        let mut f = m.fleet(if m.now_ms == 0 { Link::Connecting } else { Link::Lost { since_ms: since, why } });
+        if was_up {
+            lost = None;
+        }
+        let since = *lost.get_or_insert_with(wall_ms);
+        let mut f = m.disconnected(since, why, cfg!(makepad_os) || configured_master());
         side.onto(&mut f);
         past.onto(&mut f);
         f.reconnected_ms = reconnected_ms;
@@ -421,10 +450,12 @@ impl Reparse {
 
 /// One connection's life: asks until the link breaks.
 fn session(m: &mut Merge, side: &mut Side, past: &mut PastState, ask: &Ask, reconnected_ms: &mut Option<u64>, was_lost: bool) -> Result<(), Ended> {
-    let c = Client::new(Target::Unix(makepad_devhub::proto::control_socket()), "devhub-panel");
-    c.conn().map_err(|e| Ended::Lost(e.to_string(), false))?;
-    let has = |svc: &str| c.caps().iter().any(|s| s.split('/').next() == Some(svc));
-    if !has(makepad_devhub::lease::panel::SERVICE) {
+    let c = control_named("devhub-panel").map_err(|why| Ended::Lost(why, false))?;
+    // The panel may have closed during the dial and fleet handshake.
+    if ask.stopped() {
+        return Ok(());
+    }
+    if !has(&c, makepad_devhub::lease::panel::SERVICE) {
         return Err(Ended::Older);
     }
     let lost = |e: String| Ended::Lost(e, true);
@@ -432,7 +463,7 @@ fn session(m: &mut Merge, side: &mut Side, past: &mut PastState, ask: &Ask, reco
     let land = Chan::open(&c, "land").map_err(lost)?;
     let inbox = Chan::open(&c, "inbox").map_err(lost)?;
     // the orchestration and sync services and the bucket ledger come with a master's checkout
-    let open = |svc: &str| if has(svc) { Chan::open(&c, svc).map(Some).map_err(lost) } else { Ok(None) };
+    let open = |svc: &str| if has(&c, svc) { Chan::open(&c, svc).map(Some).map_err(lost) } else { Ok(None) };
     let job = open("job")?;
     let lanes = open("lanes")?;
     let bucket = open("bucket")?;

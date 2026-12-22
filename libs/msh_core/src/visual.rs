@@ -15,7 +15,9 @@ fn metadata(bytes: &[u8]) -> Result<(&'static str, u32, u32), String> {
     Ok((format, width as u32, height as u32))
 }
 
-pub(crate) fn image(path: Option<PathRef>, bytes: Arc<[u8]>) -> Result<MshValue, String> {
+/// Build an immutable preview on the session worker, including for a
+/// provider whose image has no path on the client's filesystem.
+pub fn image(path: Option<PathRef>, bytes: Arc<[u8]>) -> Result<MshValue, String> {
     let (format, width, height) = metadata(&bytes)?;
     Ok(MshValue::Artifact(Arc::new(ArtifactDesc::Image {
         path, width, height, format, bytes: Some(bytes),
