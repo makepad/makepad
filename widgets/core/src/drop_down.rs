@@ -1033,6 +1033,7 @@ impl DropDown {
                 .popup_anchor_transform
                 .map(|transform| transform.rect(area))
                 .unwrap_or(area);
+            popup_menu.min_width = anchor.size.x;
             // The list is placed from the window's origin at where the face settled (the event
             // side's rect), not shifted off the face's area: inside a popover the face is drawn at
             // the popover's unplaced origin and the popover's move does not carry a list hung off
