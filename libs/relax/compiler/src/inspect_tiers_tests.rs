@@ -61,6 +61,110 @@ fn holds_leaf(u: &Unit, id: u32, leaf: u32) -> bool {
 }
 
 #[test]
+fn private_probe_tables_follow_their_unit() {
+    isolated_test!(private_probe_tables_follow_their_unit);
+    use crate::inspect::probes;
+    crate::borrowck::lazy::disable_gandalf();
+    let make = |name, bit| {
+        let source = format!("#![no_std] pub fn host(x: &mut u32) {{ *x = *x | 23; }} pub fn tap(x: &mut u32) {{ *x = {bit}; }}");
+        crate::jit::tests::unit_of(name, &source, &["host", "tap"], true)
+    };
+    let (mut resident, slots) = make("resident", 32);
+    let (mut child, other) = make("lease", 64);
+    child.aux = true;
+    child.tier1 = None;
+    assert_eq!(slots, other);
+    let [host, tap] = slots[..] else { unreachable!() };
+    let owner = patches::Owner::Probe(1);
+    let install = |u: &mut Unit, lease, name: &str| {
+        // SAFETY: this test owns both units and mutates their slots only on the owner.
+        crate::owner::call(crate::owner::Class::Program, || unsafe {
+            for id in [host, tap] {
+                let (code, pc, relocs) = compile_fn(u, id).unwrap();
+                u.install(id, &code, &relocs, pc, 0).unwrap();
+            }
+            let (p, idx) = probes::register(u, lease, 1, name, Vec::new());
+            assert_eq!(idx, 0);
+            let edit = patches::Edit::Probe { idx, probe_slot: tap, line: None };
+            assert!(patches::add(u, host, owner, edit).unwrap());
+            p.slots.lock().unwrap().push(host);
+            p
+        })
+    };
+    let a = install(&mut resident, None, "resident");
+    assert!(!child.fns[host as usize].is_instrumented(Ordering::Acquire));
+    assert!(patches::owner_slots(&child, owner).is_empty());
+    let b = install(&mut child, Some(7), "lease");
+    // SAFETY: both host slots write through the output word owned by run.
+    // Each probe writes a distinct high bit before the host sets the low bits.
+    assert_eq!(unsafe { run(&mut *resident, host) }, 32 | 23);
+    assert_eq!(unsafe { run(&mut *child, host) }, 64 | 23);
+    assert_eq!(unsafe { run(&mut *child, host) }, 64 | 23);
+    assert_eq!((a.hits.load(Ordering::Relaxed), b.hits.load(Ordering::Relaxed)), (1, 2));
+    assert_eq!(probes::live(), vec![(1, "resident".to_string())]);
+    let version = resident.fns[host as usize].version;
+    crate::owner::call(crate::owner::Class::Program, || {
+        // No domain is registered for the retired lease. Its pending rebuild
+        // must never fall back to the resident unit with the same slot number.
+        patches::replaced(&child, host, || None);
+        // SAFETY: the owner has exclusive access to both private slot tables.
+        assert_eq!(unsafe { patches::remove_owner(&mut *child, owner) }, 1);
+    });
+    crate::owner::call(crate::owner::Class::Program, || {});
+    assert_eq!(resident.fns[host as usize].version, version);
+    assert!(patches::owner_slots(&child, owner).is_empty());
+    assert_eq!(patches::owner_slots(&resident, owner).len(), 1);
+    assert_eq!(unsafe { run(&mut *child, host) }, 23);
+    assert_eq!(unsafe { run(&mut *resident, host) }, 32 | 23);
+    assert_eq!((a.hits.load(Ordering::Relaxed), b.hits.load(Ordering::Relaxed)), (2, 2));
+    let gone = std::sync::Arc::downgrade(&b);
+    drop(b);
+    // SAFETY: no callers or owner jobs remain in either unit.
+    unsafe { retire_unit(&mut *child); clear_runtime_unit_for_test(&mut *resident); }
+    drop(child);
+    assert!(gone.upgrade().is_none());
+}
+
+/// A body restored from the pool runs without an identity: `count` names it and its callers first.
+#[test]
+#[cfg(unix)]
+fn a_count_on_a_warm_start_counts() {
+    isolated_test!(a_count_on_a_warm_start_counts);
+    use crate::inspect::instrument;
+    let src = r#"#![no_std]
+        #[inline(never)] pub fn bump(x: &mut u64) { *x += 1; }
+        pub extern "C" fn main() -> u64 { let mut x = 40; bump(&mut x); bump(&mut x); x }
+    "#;
+    crate::cache::pool_runtime::with_precompiled_desktop(src, |mut out, boot| {
+        let session = out.unit.session.clone();
+        let gate = out.unit.hydrate.clone();
+        let bridge = gate.pool_bridge().unwrap();
+        let bump = (0..bridge.slot_count() as u32).find(|&s| bridge.slot_binding(s).unwrap().name.contains("bump")).unwrap();
+        let main = out.main;
+        let up = &mut *out.unit as *mut Unit;
+        // SAFETY: the test pins the unit until the runtime pointer is cleared.
+        unsafe { set_runtime_unit(up); }
+        // SAFETY: main's signature, and its entry stays in the pinned unit.
+        let run = || unsafe {
+            crate::domain::enter((*up).syms.dom0());
+            std::mem::transmute::<usize, extern "C" fn() -> u64>((&*up).entry(main) as usize)()
+        };
+        assert_eq!(run(), 42);
+        gate.request(HydrateDemand::Host);
+        let _live = unsafe { boot.hydrate(&session, up, &gate) }.unwrap();
+        assert!(unsafe { &*up }.published_slot_key(bump).is_none(), "the restored body has no identity yet");
+        let (group, sites, _) = instrument::count_for_test("bump").unwrap();
+        assert!(unsafe { &*up }.fns[bump as usize].is_instrumented(Ordering::Acquire), "{sites:?}");
+        assert_eq!(run(), 42);
+        assert_eq!(sites.iter().map(|s| instrument::site_hits_for_test(s.0)).sum::<u64>(), 2, "{sites:?}");
+        assert_eq!(instrument::remove_for_test(group), Ok(1));
+        assert_eq!(run(), 42);
+        // SAFETY: no worker retains the runtime pointer.
+        unsafe { clear_runtime_unit_for_test(up); }
+    });
+}
+
+#[test]
 fn inlined_fn_versions_probes_and_pins() {
     isolated_test!(inlined_fn_versions_probes_and_pins);
     crate::borrowck::lazy::disable_gandalf();
@@ -180,7 +284,7 @@ fn inlined_fn_versions_probes_and_pins() {
         let k = kind_now(&u, caller2);
         assert_eq!((k.tier_name(), k.origin_name()), ("O1", "inspect"), "caller2 rebuilt without inlining, at O1 as before");
         assert!(!holds_leaf(&u, caller2, leaf));
-        assert!(patches::no_inline(leaf));
+        assert!(u.fns[leaf as usize].is_instrumented(Ordering::Acquire));
         assert!(inliners.iter().any(|r| r.contains(&format!("\"slot\":{}", caller)) && r.contains("\"rebuilt\":true") && r.contains("\"tier\":\"O3\"")), "the inliner row names the O3 code it replaced: {:?}", inliners);
         assert!(!inliners.iter().any(|r| r.contains("\"note\"") || r.contains("tier_note")), "no tier was lowered: {:?}", inliners);
         assert!(sites.iter().any(|s| s.3.contains("\"replaced\"") && s.3.contains("\"now\"")), "{:?}", sites);
@@ -220,7 +324,7 @@ fn inlined_fn_versions_probes_and_pins() {
     crate::owner::call(crate::owner::Class::Program, || {});
     crate::owner::call(crate::owner::Class::Program, || {
         if had_copy {
-            assert!(patches::active(caller3), "caller3 was rebuilt for the probe");
+            assert!(u.fns[caller3 as usize].is_instrumented(Ordering::Acquire), "caller3 was rebuilt for the probe");
             assert!(!holds_leaf(&u, caller3, leaf));
         } else {
             eprintln!("inspect-tiers: caller3's O1 code had no inlined copy (nothing to rebuild)");
@@ -237,7 +341,7 @@ fn inlined_fn_versions_probes_and_pins() {
         assert_eq!(u.fns[caller as usize].code, o3_start, "the O3 version is back");
         assert_eq!(kind_now(&u, caller).tier_name(), "O3");
         assert_eq!(kind_now(&u, leaf).tier_name(), "O1");
-        assert!(!patches::no_inline(leaf));
+        assert!(!u.fns[leaf as usize].is_instrumented(Ordering::Acquire));
     });
     assert_eq!(unsafe { run(up, caller) }, 9984);
 
@@ -253,9 +357,9 @@ fn inlined_fn_versions_probes_and_pins() {
     crate::owner::call(crate::owner::Class::Program, || {
         let k = kind_now(&u, caller);
         assert_eq!((k.tier_name(), k.origin_name()), ("O1", "inspect"), "the inliner is pinned at O1");
-        assert!(patches::pinned(caller) && patches::pinned(leaf));
+        assert!(patches::pinned(&u, caller) && patches::pinned(&u, leaf));
         assert!(rows.iter().any(|r| r.contains(&format!("\"slot\":{}", caller)) && r.contains("\"tier\":\"O3\"")), "{:?}", rows);
-        let slots = patches::owner_slots(pin);
+        let slots = patches::owner_slots(&u, pin);
         assert!(slots.iter().any(|s| s.0 == caller && s.1 == "pinned inliner" && s.2 == o3_start), "{:?}", slots);
         assert!(slots.iter().any(|s| s.0 == leaf && s.1 == "target"), "{:?}", slots);
     });
@@ -350,6 +454,7 @@ fn a_split_keeps_a_branch_whose_body_ends_in_an_empty_guarded_copy() {
     std::fs::write(&path, SPLIT_SOURCE).unwrap();
     let mut session = crate::Session::default();
     session.options.live = true;
+    session.options.opt.push("+guard".into());
     let (prog, core, krate) = crate::load_with_std(&std::sync::Arc::new(session), path.to_str().unwrap(), "split_branch", false).unwrap();
     let def = |prog: &Program, n: &str| prog.defs.iter().enumerate().find_map(|(i, d)| {
         let id = DefId(i as u32);
@@ -410,7 +515,7 @@ fn a_frame_in_a_patched_path_is_named() {
     std::fs::write(&path, SOURCE).unwrap();
     let mut session = crate::Session::default();
     session.options.live = true;
-    session.options.opt = vec!["+outline".into()];
+    session.options.opt = vec!["+guard".into(), "+outline".into()];
     std::env::remove_var("RELAX_OUTLINE_WHOLE");
     let (prog, core, krate) = crate::load_with_std(&std::sync::Arc::new(session), path.to_str().unwrap(), "patched_path", false).unwrap();
     let def = |prog: &Program, n: &str| prog.defs.iter().enumerate().find_map(|(i, d)| {
@@ -783,7 +888,7 @@ pub fn drive(addr: usize) {
     crate::borrowck::lazy::disable_gandalf();
     let mut session = crate::Session::default();
     session.options.live = true;
-    session.options.opt = vec!["+outline".into()];
+    session.options.opt = vec!["+guard".into(), "+outline".into()];
     let (prog, core, krate) = crate::load_with_std(&std::sync::Arc::new(session), path.to_str().unwrap(), "live_part", false).unwrap();
     let [leaf, host, driver] = ["leaf", "host", "drive"].map(|name|
         (0..prog.defs.len() as u32).map(DefId).find(|&d| prog.def(d).krate == krate && prog.name(d) == name).unwrap());

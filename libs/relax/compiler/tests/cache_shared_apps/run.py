@@ -10,12 +10,16 @@ exits 1 on a failure.
 
 Four scenarios run at once, each in a slot of its own (a fixed folder: the cache keys name the workspace's path). Most
 scenarios start with the same cold run (app_a, the tree as it is): a slot runs it once and copies the folder it left
-(tree, std, cache) back in place for each such scenario, as it stood after that run."""
+(tree, std, cache) back in place for each such scenario, as it stood after that run.
+
+Check (2) is asked of the per-item stores (RELAX_POOL_BACKEND=v1, the default here): the pool (v2) keeps no entry
+per item and shares none between apps or across an edit. With RELAX_POOL_BACKEND=v2 the runs are held to check (1)."""
 import os, queue, re, shutil, subprocess, sys, tempfile, threading, traceback
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.normpath(os.path.join(HERE, "..", "..", "..", "..", ".."))
 STD = os.path.normpath(os.path.join(HERE, "..", "..", "std"))
+BACKEND = os.environ.setdefault("RELAX_POOL_BACKEND", "v1")
 # fw fns that no scenario's edit or feature difference reaches (the plain ones)
 PLAIN = ["unrelated", "uses_unrelated", "area", "sum_to", "add"]
 FW = "fw/src/lib.rs"
@@ -188,9 +192,11 @@ def scenario(relax, name, slot):
             bad.append("the edit is not observable in the output (the test proves nothing)")
         n_hit = sum(1 for w in tr.values() if "hit" in w)
         n_miss = sum(1 for w in tr.values() if w & {"miss", "linkfail", "cert:stale"})
-        if n_hit == 0:
+        if BACKEND != "v1":
+            hit, compiled = [], []
+        elif n_hit == 0:
             bad.append("the second run linked nothing from the cache: it ran as the empty-cache reference does (the test proves nothing)")
-        if sc.get("min_hits", 0) > n_hit:
+        elif sc.get("min_hits", 0) > n_hit:
             bad.append(f"fewer than {sc['min_hits']} slots shared")
         for f in hit:
             if status(tr, f) != "hit":

@@ -90,6 +90,39 @@ pub(crate) struct RefList {
     pub notes: Vec<u32>,
 }
 
+/// The immutable part of a symbol needed by the reference walk. A worker
+/// can assemble the five sets without borrowing the owner's symbol table.
+#[derive(Clone, Copy)]
+pub(super) enum SymbolRef { Thunk(u32), Data(u32), Static(u32), Note(u32) }
+
+impl SymbolRef {
+    pub(super) fn of(id: u32, syms: &crate::syms::Syms) -> Option<Self> {
+        use crate::syms::SymKind;
+        Some(match syms.kind_ref(id)? {
+            SymKind::Thunk(c) => Self::Thunk(*c),
+            SymKind::Data(i) => Self::Data(*i),
+            // O3 can remove the trait object but keep its made-cell write.
+            // Linking that cell reconstructs the whole table, including its thunks.
+            SymKind::Made(v) => match syms.kind_ref(*v)? {
+                SymKind::Data(i) => Self::Data(*i),
+                _ => return None,
+            },
+            SymKind::Static(d) | SymKind::StaticAddr(d) | SymKind::ThreadLocal(d) => Self::Static(d.0),
+            SymKind::Note(_) => Self::Note(id),
+            _ => return None,
+        })
+    }
+
+    pub(super) fn record(self, refs: &mut RefList) {
+        match self {
+            Self::Thunk(c) => refs.slot(c, true),
+            Self::Data(i) => refs.data.push(i),
+            Self::Static(d) => refs.statics.push(d),
+            Self::Note(id) => refs.notes.push(id),
+        }
+    }
+}
+
 impl RefList {
     pub(crate) fn reloc(&mut self, target: relax_backend::rir::Reloc, syms: &crate::syms::Syms) {
         use relax_backend::rir::Reloc;
@@ -111,21 +144,7 @@ impl RefList {
 
     /// A relocation naming a symbol, including the vtable behind its made cell.
     pub(crate) fn sym_ref(&mut self, id: u32, syms: &crate::syms::Syms) {
-        use crate::syms::SymKind;
-        match syms.kind_ref(id) {
-            Some(SymKind::Thunk(c)) => self.slot(*c, true),
-            Some(SymKind::Data(i)) => self.data.push(*i),
-            // O3 can remove the trait object but keep its made-cell write.
-            // Linking that cell reconstructs the whole table, including its thunks.
-            Some(SymKind::Made(v)) => {
-                if let Some(SymKind::Data(i)) = syms.kind_ref(*v) {
-                    self.data.push(*i);
-                }
-            }
-            Some(SymKind::Static(d) | SymKind::StaticAddr(d) | SymKind::ThreadLocal(d)) => self.statics.push(d.0),
-            Some(SymKind::Note(_)) => self.notes.push(id),
-            _ => {}
-        }
+        if let Some(target) = SymbolRef::of(id, syms) { target.record(self); }
     }
 
     /// Append the five sorted sets and keep the scratch buffers for the next
@@ -832,7 +851,7 @@ impl CodeTables {
     /// memory holds no registered range, so each list takes the batch as one run in address order:
     /// one rotation per list, never an insertion per body. Every allocation comes before the first
     /// change, so an error changes nothing. Earlier versions' entries stay until the unit goes.
-    fn add_pool_batch(&mut self, span: (u64, u64), bodies: Vec<PoolEntry>, glue: &[(u64, u32, u32, &'static str)], installed_ms: u32) -> Result<(), &'static str> {
+    pub(super) fn add_pool_batch(&mut self, span: (u64, u64), bodies: Vec<PoolEntry<'_>>, glue: &[(u64, u32, u32, &'static str)], installed_ms: u32) -> Result<(), &'static str> {
         let (lo, hi) = span;
         let ordered = |a: (u64, u32), b: u64| a.0.checked_add(u64::from(a.1)).is_some_and(|end| end <= b);
         let k = self.index.partition_point(|x| x.0 < lo);
@@ -847,8 +866,15 @@ impl CodeTables {
             return Err("a registered code range overlaps the batch");
         }
         let m = bodies.len();
-        let parts = bodies.iter().filter(|b| b.part.is_some()).count();
-        let twins = bodies.iter().filter(|b| b.twin).count();
+        let (mut parts, mut twins, mut refs, mut inlined) = (0, 0, 0, 0);
+        for body in &bodies {
+            parts += usize::from(body.part.is_some());
+            twins += usize::from(body.twin);
+            if let Some((r, callees)) = &body.edges {
+                refs += r.ids.len();
+                inlined += callees.len();
+            }
+        }
         let seq = self.next_install;
         let next = u32::try_from(m).ok().and_then(|m| seq.checked_add(m)).ok_or("install numbers are exhausted")?;
         // identity state (panics and faults walk it): the tables are the program's
@@ -865,6 +891,8 @@ impl CodeTables {
         self.part_unwind.try_reserve(parts).map_err(full)?;
         self.twins.try_reserve(twins).map_err(full)?;
         self.glue.try_reserve(glue.len()).map_err(full)?;
+        Self::reserve_batch_pool(&mut self.refs_pool, refs);
+        Self::reserve_batch_pool(&mut self.inlined_pool, inlined);
         self.next_install = next;
         for (j, b) in bodies.into_iter().enumerate() {
             if b.twin {
@@ -882,6 +910,11 @@ impl CodeTables {
             self.unwind.push(Some(b.unwind));
             self.refs_meta.push(RefsMeta::ABSENT);
             self.inlined_spans.push(Span::ABSENT);
+            if let Some((refs, inlined)) = b.edges {
+                let k = self.index.len() - 1;
+                self.set_refs(k, b.at, refs);
+                self.set_inlined(k, b.at, inlined);
+            }
         }
         self.glue.extend_from_slice(glue);
         self.index[k..].rotate_right(m);
@@ -900,14 +933,15 @@ impl CodeTables {
 /// One body of a published pool batch for the code tables (`publish_pool_batch`): its final
 /// range, slot and kind, and owned copies of its unwind records (a joined body's part with its
 /// offset), never views of the bytes it was loaded from.
-pub(super) struct PoolEntry {
-    at: u64,
-    len: u32,
-    id: u32,
-    kind: CodeKind,
-    twin: bool,
-    unwind: UnwindInfo,
-    part: Option<(u32, UnwindInfo)>,
+pub(super) struct PoolEntry<'a> {
+    pub(super) at: u64,
+    pub(super) len: u32,
+    pub(super) id: u32,
+    pub(super) kind: CodeKind,
+    pub(super) twin: bool,
+    pub(super) unwind: UnwindInfo,
+    pub(super) part: Option<(u32, UnwindInfo)>,
+    pub(super) edges: Option<(CodeRefs, &'a [u32])>,
 }
 
 /// Lowering runs on `&Unit` (phase B2): every Unit state it changes is behind interior
@@ -979,7 +1013,7 @@ pub struct PoolBatch<'a> {
     /// The batch relies on W^X (no page writable and executable at once): refused where the host
     /// cannot give it.
     pub strict_wx: bool,
-    /// Fill workers: each writes its own disjoint range.
+    /// Validation and fill workers: each writes its own disjoint range.
     pub workers: usize,
 }
 
@@ -1023,7 +1057,7 @@ pub enum PoolPublishError {
     Layout(pool_layout::LayoutError),
     /// Executable memory refused a step. `at`: the dropped reservation's base (0: none yet).
     Mem { stage: PoolPublishStage, err: os::mem::CodeMemError, at: u64 },
-    /// A fill worker panicked.
+    /// A link worker panicked.
     Worker,
     /// The code tables refused the entries (no memory, or a registered range overlaps the batch).
     Tables(&'static str),
@@ -1038,7 +1072,7 @@ impl std::fmt::Display for PoolPublishError {
             PoolPublishError::Reloc { item, err } => write!(f, "piece {item}: relocation refused ({err:?})"),
             PoolPublishError::Layout(e) => write!(f, "placement: {e}"),
             PoolPublishError::Mem { stage, err, at } => write!(f, "{stage:?} of code memory at {at:#x}: {err}"),
-            PoolPublishError::Worker => f.write_str("a fill worker panicked"),
+            PoolPublishError::Worker => f.write_str("a link worker panicked"),
             PoolPublishError::Tables(what) => write!(f, "code tables: {what}"),
         }
     }
@@ -1095,6 +1129,145 @@ fn check_frame(info: &UnwindInfo, len: usize) -> Result<(), &'static str> {
     Ok(())
 }
 
+fn check_pool_host(batch: &PoolBatch<'_>) -> Result<(), PoolPublishError> {
+    let caps = os::mem::code_mem_caps();
+    if batch.strict_wx && !caps.strict_wx {
+        return Err(PoolPublishError::Unsupported("strict W^X"));
+    }
+    if !caps.checked_sync {
+        return Err(PoolPublishError::Unsupported("a checked instruction-cache sync"));
+    }
+    Ok(())
+}
+
+struct CheckedPoolCode {
+    texts: Vec<usize>,
+    sites: Vec<Vec<pool_layout::Site>>,
+    unwinds: Option<Vec<Option<PoolUnwind>>>,
+}
+
+impl CheckedPoolCode {
+    fn check(batch: &PoolBatch<'_>, first: usize, register: bool, cancel: &dyn relax_pool_wire::Cancel) -> Result<Self, PoolPublishError> {
+        let n = batch.code.len();
+        let (mut texts, mut sites) = (Vec::with_capacity(n), Vec::with_capacity(n));
+        let mut unwinds = register.then(|| Vec::with_capacity(n));
+        for (k, c) in batch.code.iter().enumerate() {
+            if cancel.cancelled() { return Err(PoolPublishError::Cancelled); }
+            let item = u32::try_from(first + k).map_err(|_| layout_err(pool_layout::LayoutError::Overflow))?;
+            let (text, unwind) = pool_unwind(item, c)?;
+            crate::cache::pool_reloc::validate_relocs(HOST_ARCH, &c.code[..text], c.relocs, c.binds.len() as u64)
+                .map_err(|err| PoolPublishError::Reloc { item, err })?;
+            sites.push(pool_layout::sites_of(HOST_ARCH, item, c.relocs, c.binds, batch.tls_slow, batch.resume).map_err(layout_err)?);
+            texts.push(text);
+            if let Some(unwinds) = &mut unwinds { unwinds.push(unwind); }
+        }
+        Ok(Self { texts, sites, unwinds })
+    }
+
+    fn items<'a>(&'a self, batch: &PoolBatch<'_>) -> Vec<pool_layout::Item<'a>> {
+        batch.code.iter().zip(&self.texts).zip(&self.sites)
+            .map(|((c, &text), sites)| pool_layout::Item { len: text as u64, align: c.align, group: c.group, sites }).collect()
+    }
+}
+
+/// Keep each job's input and output in batch order. The public cancellation
+/// token need not be Sync, so its owner handles the first share and the joins.
+fn pool_sections<T: Send>(batch: &PoolBatch<'_>, cancel: &dyn relax_pool_wire::Cancel,
+    run: impl Fn(usize, &[PoolCode<'_>], &dyn relax_pool_wire::Cancel) -> Result<T, PoolPublishError> + Sync,
+) -> Result<Vec<T>, PoolPublishError> {
+    if cancel.cancelled() { return Err(PoolPublishError::Cancelled); }
+    let per = batch.code.len().div_ceil(batch.workers.max(1)).max(1);
+    if per >= batch.code.len() { return Ok(vec![run(0, batch.code, cancel)?]); }
+    crate::pool::scope(|scope| {
+        let run = &run;
+        let mut parts = batch.code.chunks(per);
+        let first = parts.next().unwrap();
+        let jobs: Vec<_> = parts.enumerate().map(|(i, part)| scope.spawn(move || {
+            let _kept = crate::zone_alloc::kept();
+            run((i + 1) * per, part, &relax_pool_wire::NeverCancel)
+        })).collect();
+        let mut results = Vec::with_capacity(jobs.len() + 1);
+        results.push(run(0, first, cancel));
+        for job in jobs { results.push(job.join().unwrap_or(Err(PoolPublishError::Worker))); }
+        if cancel.cancelled() { return Err(PoolPublishError::Cancelled); }
+        results.into_iter().collect()
+    })
+}
+
+fn place_and_fill(batch: &PoolBatch<'_>, checked: &CheckedPoolCode, items: &[pool_layout::Item<'_>],
+    base: u64, end: u64, pad_to_end: bool, cancel: &dyn relax_pool_wire::Cancel,
+) -> Result<(pool_layout::LinkPlan, Vec<(u64, usize)>), PoolPublishError> {
+    let (texts, sites) = (&checked.texts, &checked.sites);
+    let arch = HOST_ARCH;
+    let overflow = layout_err(pool_layout::LayoutError::Overflow);
+    let req = pool_layout::LayoutRequest { arch, base, end, separate_groups: batch.separate_groups, items };
+    let plan = pool_layout::plan_link(&req, cancel).map_err(layout_err)?;
+    // Both staged and immediately registered batches need ordered,
+    // disjoint ranges, including glue and jump pieces.
+    let hi = base.checked_add(plan.len).ok_or(overflow)?;
+    let mut previous = base;
+    for (&at, &text) in plan.at.iter().zip(texts) {
+        let end = at.checked_add(text as u64).ok_or(overflow)?;
+        if at < base || end > hi { return Err(PoolPublishError::Tables("an entry outside its batch")); }
+        if at < previous { return Err(PoolPublishError::Tables("the batch's entries are out of address order")); }
+        previous = end;
+    }
+    let mut ranges = plan.fill_ranges(batch.workers);
+    // A callback may touch every page through the last body of the
+    // combined batch. Trap-fill the gaps between independently placed runs.
+    if pad_to_end {
+        let last = ranges.last_mut().unwrap();
+        last.len = end - last.rx;
+    }
+    let fill = |r: &pool_layout::FillRange| {
+        let mut linked = Ok(());
+        // SAFETY: the range lies in this batch's fresh reservation, which no thread runs before it is published.
+        let wrote = unsafe { os::mem::try_fill_code(r.rx, r.len as usize, |rw| linked = fill_pool_range(&plan, batch, texts, sites, r, rw)) };
+        wrote.map_err(|err| PoolPublishError::Mem { stage: PoolPublishStage::Write, err, at: base })?;
+        linked
+    };
+    let filled = if ranges.len() == 1 {
+        fill(&ranges[0])
+    } else {
+        let fill = &fill;
+        crate::pool::scope(|scope| {
+            let workers: Vec<_> = ranges[1..].iter().map(|r| scope.spawn(move || fill(r))).collect();
+            let mut result = fill(&ranges[0]);
+            for w in workers {
+                let r = w.join().unwrap_or(Err(PoolPublishError::Worker));
+                result = result.and(r);
+            }
+            result
+        })
+    };
+    filled?;
+    let spans = ranges.iter().map(|r| (r.rx, r.len as usize)).collect();
+    Ok((plan, spans))
+}
+
+fn sync_pool_code(base: u64, size: u64, sealed: bool, spans: &[(u64, usize)], cancel: &dyn relax_pool_wire::Cancel)
+    -> Result<(), PoolPublishError> {
+    let synced = if sealed {
+        if cancel.cancelled() {
+            return Err(PoolPublishError::Cancelled);
+        }
+        // SAFETY: [base, base + size) is this unpublished batch's own: its filled code, the
+        // rest never written.
+        unsafe { os::mem::seal_and_sync_code_pages(base, size as usize) }
+    } else {
+        // SAFETY: every span is filled code of this unpublished batch.
+        unsafe { os::mem::try_sync_icache_all(spans, cancel) }
+    };
+    synced.map_err(|err| match err {
+        os::mem::CodeMemError::Cancelled => PoolPublishError::Cancelled,
+        err => PoolPublishError::Mem { stage: PoolPublishStage::Sync, err, at: base },
+    })?;
+    if cancel.cancelled() {
+        return Err(PoolPublishError::Cancelled);
+    }
+    Ok(())
+}
+
 /// Publishes one pool batch (the v3 linker contract, steps 4 to 7). It checks every piece's unwind
 /// records and relocations, takes code memory from the batch's target (a fresh `try_reserve_code`
 /// or a subrange of the caller's window), places the batch at its final addresses
@@ -1115,33 +1288,26 @@ pub fn publish_pool_batch(
 pub(super) fn link_pool_batch(
     tables: Option<&std::sync::RwLock<CodeTables>>, batch: &PoolBatch<'_>, cancel: &dyn relax_pool_wire::Cancel,
 ) -> Result<PublishedPoolBatch, PoolPublishError> {
-    use pool_layout::{Item, LayoutError, LayoutRequest};
+    use pool_layout::LayoutError;
     let arch = HOST_ARCH;
-    let caps = os::mem::code_mem_caps();
-    if batch.strict_wx && !caps.strict_wx {
-        return Err(PoolPublishError::Unsupported("strict W^X"));
-    }
-    if !caps.checked_sync {
-        return Err(PoolPublishError::Unsupported("a checked instruction-cache sync"));
-    }
-    // Everything that needs no memory first.
-    let n = batch.code.len();
-    let (mut texts, mut sites) = (Vec::with_capacity(n), Vec::with_capacity(n));
-    let mut registration = tables.map(|tables| (tables, Vec::with_capacity(n)));
-    for (k, c) in batch.code.iter().enumerate() {
-        if cancel.cancelled() {
-            return Err(PoolPublishError::Cancelled);
+    check_pool_host(batch)?;
+    let register = tables.is_some();
+    let checked = if batch.workers <= 1 || batch.code.len() <= 1 {
+        CheckedPoolCode::check(batch, 0, register, cancel)?
+    } else {
+        let parts = pool_sections(batch, cancel, |first, code, stop| {
+            CheckedPoolCode::check(&PoolBatch { code, ..*batch }, first, register, stop)
+        })?;
+        let mut parts = parts.into_iter();
+        let mut all = parts.next().unwrap();
+        for part in parts {
+            all.texts.extend(part.texts);
+            all.sites.extend(part.sites);
+            if let (Some(all), Some(part)) = (&mut all.unwinds, part.unwinds) { all.extend(part); }
         }
-        let item = u32::try_from(k).map_err(|_| PoolPublishError::Layout(LayoutError::Overflow))?;
-        let (text, unwind) = pool_unwind(item, c)?;
-        crate::cache::pool_reloc::validate_relocs(arch, &c.code[..text], c.relocs, c.binds.len() as u64)
-            .map_err(|err| PoolPublishError::Reloc { item, err })?;
-        sites.push(pool_layout::sites_of(arch, item, c.relocs, c.binds, batch.tls_slow, batch.resume).map_err(layout_err)?);
-        texts.push(text);
-        if let Some((_, unwinds)) = &mut registration { unwinds.push(unwind); }
-    }
-    let items: Vec<Item<'_>> = batch.code.iter().zip(&texts).zip(&sites)
-        .map(|((c, &text), sites)| Item { len: text as u64, align: c.align, group: c.group, sites }).collect();
+        all
+    };
+    let items = checked.items(batch);
     // The bound holds an island for every branch; the plan takes what it needs of it.
     let need = pool_layout::bound(arch, &items, batch.separate_groups, cancel).map_err(layout_err)?;
     let overflow = PoolPublishError::Layout(LayoutError::Overflow);
@@ -1171,66 +1337,16 @@ pub(super) fn link_pool_batch(
     };
     let sealed = matches!(batch.target, PoolTarget::Window { seal: true, .. });
     let end = base.checked_add(size).ok_or(overflow)?;
-    let req = LayoutRequest { arch, base, end, separate_groups: batch.separate_groups, items: &items };
-    let plan = pool_layout::plan_link(&req, cancel).map_err(layout_err)?;
-    // Both staged and immediately registered batches need ordered,
-    // disjoint ranges, including glue and jump pieces.
-    let hi = base.checked_add(plan.len).ok_or(overflow)?;
-    let mut previous = base;
-    for (&at, &text) in plan.at.iter().zip(&texts) {
-        let end = at.checked_add(text as u64).ok_or(overflow)?;
-        if at < base || end > hi { return Err(PoolPublishError::Tables("an entry outside its batch")); }
-        if at < previous { return Err(PoolPublishError::Tables("the batch's entries are out of address order")); }
-        previous = end;
-    }
-    let ranges = plan.fill_ranges(batch.workers);
-    let fill = |r: &pool_layout::FillRange| {
-        let mut linked = Ok(());
-        // SAFETY: the range lies in this batch's fresh reservation, which no thread runs before it is published.
-        let wrote = unsafe { os::mem::try_fill_code(r.rx, r.len as usize, |rw| linked = fill_pool_range(&plan, batch, &texts, &sites, r, rw)) };
-        wrote.map_err(|err| PoolPublishError::Mem { stage: PoolPublishStage::Write, err, at: base })?;
-        linked
-    };
-    let filled = if ranges.len() == 1 {
-        fill(&ranges[0])
-    } else {
-        let fill = &fill;
-        crate::pool::scope(|scope| {
-            let workers: Vec<_> = ranges[1..].iter().map(|r| scope.spawn(move || fill(r))).collect();
-            let mut result = fill(&ranges[0]);
-            for w in workers {
-                let r = w.join().unwrap_or(Err(PoolPublishError::Worker));
-                result = result.and(r);
-            }
-            result
-        })
-    };
-    filled?;
-    let spans: Vec<(u64, usize)> = ranges.iter().map(|r| (r.rx, r.len as usize)).collect();
-    let synced = if sealed {
-        if cancel.cancelled() {
-            return Err(PoolPublishError::Cancelled);
-        }
-        // SAFETY: [base, base + size) is this unpublished batch's own: its filled code, the
-        // rest never written.
-        unsafe { os::mem::seal_and_sync_code_pages(base, size as usize) }
-    } else {
-        // SAFETY: every span is filled code of this unpublished batch.
-        unsafe { os::mem::try_sync_icache_all(&spans, cancel) }
-    };
-    synced.map_err(|err| match err {
-        os::mem::CodeMemError::Cancelled => PoolPublishError::Cancelled,
-        err => PoolPublishError::Mem { stage: PoolPublishStage::Sync, err, at: base },
-    })?;
-    if cancel.cancelled() {
-        return Err(PoolPublishError::Cancelled);
-    }
-    if let Some((tables, unwinds)) = registration {
+    let (plan, spans) = place_and_fill(batch, &checked, &items, base, end, false, cancel)?;
+    sync_pool_code(base, size, sealed, &spans, cancel)?;
+    if let Some((tables, unwinds)) = tables.zip(checked.unwinds) {
+        let hi = base + plan.len;
+        let texts = &checked.texts;
         let (mut bodies, mut glue) = (Vec::new(), Vec::new());
         for (k, (c, unwind)) in batch.code.iter().zip(unwinds).enumerate() {
             let (at, len) = (plan.at[k], texts[k] as u32);
             match (c.kind, unwind) {
-                (PoolCodeKind::Body { id, kind, twin }, Some((unwind, part))) => bodies.push(PoolEntry { at, len, id, kind, twin, unwind, part }),
+                (PoolCodeKind::Body { id, kind, twin }, Some((unwind, part))) => bodies.push(PoolEntry { at, len, id, kind, twin, unwind, part, edges: None }),
                 (PoolCodeKind::Glue { frame, name }, _) => glue.push((at, len, frame, name)),
                 _ => {}
             }
@@ -1240,6 +1356,80 @@ pub(super) fn link_pool_batch(
             .map_err(PoolPublishError::Tables)?;
     }
     Ok(PublishedPoolBatch { memory, base, at: plan.at, len: plan.len, islands: plan.islands.len(), passes: plan.passes, sealed })
+}
+
+/// Pack 0 reserves one window with worst-case room for each body and its
+/// islands. Cut at verified exec offsets so workers can place independent
+/// runs without another bound pass. Each plan still checks all final PCs,
+/// including branch reach and islands. Only the joined window may seal.
+pub(super) fn link_startup_batch(batch: &PoolBatch<'_>, offsets: &[u64], cancel: &(dyn relax_pool_wire::Cancel + Sync))
+    -> Result<PublishedPoolBatch, PoolPublishError> {
+    use pool_layout::{Bind, LayoutError};
+    check_pool_host(batch)?;
+    if cancel.cancelled() { return Err(PoolPublishError::Cancelled); }
+    let invalid = layout_err(LayoutError::Window);
+    let PoolTarget::Window { next, end, used, seal } = batch.target else { return Err(invalid) };
+    let base = next.load(Ordering::Relaxed);
+    let size = end.checked_sub(base).ok_or(invalid)?;
+    let page = if seal && os::mem::seal_kind() == os::mem::Seal::Pages { os::mem::page_size() } else { 1 };
+    if batch.separate_groups.is_some() || offsets.len() != batch.code.len() || offsets.first() != Some(&0)
+        || offsets.windows(2).any(|w| w[0] >= w[1]) || offsets.last().is_some_and(|&o| o >= size)
+        || size > pool_layout::addressing_window(HOST_ARCH) || (base | size) % page != 0 {
+        return Err(invalid);
+    }
+    u32::try_from(offsets.len()).map_err(|_| layout_err(LayoutError::Overflow))?;
+    if try_bump(next, size, page, end) != Some(base) { return Err(invalid); }
+    used.fetch_add(size, Ordering::Relaxed);
+    jit_obs().note_exec_range(base, end);
+    let parts = pool_sections(batch, cancel, |first, code, _| {
+        let start = base + offsets[first];
+        let stop = base + offsets.get(first + code.len()).copied().unwrap_or(size);
+        // Pack 0 binds inter-body calls through fixed slot addresses. Only
+        // self references name a batch item, now relative to this run.
+        let mut shifted = Vec::new();
+        for (i, c) in code.iter().enumerate() {
+            if !c.binds.iter().any(|b| matches!(b, Bind::Item(_))) { continue; }
+            let mut binds = c.binds.to_vec();
+            for bind in &mut binds {
+                if let Bind::Item(target) = bind {
+                    if *target as usize != first + i {
+                        return Err(layout_err(LayoutError::Item { item: (first + i) as u32, what: "nonlocal startup binding" }));
+                    }
+                    *target = i as u32;
+                }
+            }
+            shifted.push((i, binds));
+        }
+        let mut local = std::borrow::Cow::Borrowed(code);
+        for (i, binds) in &shifted { local.to_mut()[*i].binds = binds; }
+        let part = PoolBatch { code: &local, workers: 1, ..*batch };
+        let checked = CheckedPoolCode::check(&part, first, false, cancel)?;
+        let items = checked.items(&part);
+        let (plan, spans) = place_and_fill(&part, &checked, &items, start, stop, stop < end, cancel).map_err(|mut e| {
+            // The planner and patcher number items from this run's start.
+            match &mut e {
+                PoolPublishError::Reloc { item, .. } | PoolPublishError::Layout(
+                    LayoutError::Align { item, .. } | LayoutError::Item { item, .. } |
+                    LayoutError::DataOutOfRange { item, .. } | LayoutError::IslandUnreachable { item, .. }
+                ) => *item += first as u32,
+                _ => {}
+            }
+            e
+        })?;
+        Ok((plan.at, plan.islands.len(), plan.passes, spans))
+    })?;
+    let mut at = Vec::with_capacity(batch.code.len());
+    let mut spans = Vec::with_capacity(parts.len());
+    let (mut islands, mut passes) = (0, 0);
+    for (starts, count, rounds, written) in parts {
+        at.extend(starts);
+        islands += count;
+        passes = passes.max(rounds);
+        spans.extend(written);
+    }
+    sync_pool_code(base, size, seal, &spans, cancel)?;
+    let &(last, len) = spans.last().ok_or(invalid)?;
+    Ok(PublishedPoolBatch { memory: None, base, at, len: last + len as u64 - base, islands, passes, sealed: seal })
 }
 
 /// `link_pool_batch` into `sealed` (a unit's sealed band, `Unit::sealed_window`) when there is one
@@ -1703,6 +1893,35 @@ impl Unit {
             .then(|| PoolTarget::Window { next: &self.sealed_next, end: self.sealed_end, used: &self.window_use[WIN_SEALED], seal: true })
     }
 
+    /// The first band uses the negative half of the thunk's branch range.
+    /// Once the thunks exist, a large prelink can use the positive half too.
+    /// Reserve whole, as yet unused pages through the ordinary window cursor.
+    /// The normal slot-word path remains available if a seal or a branch fails.
+    pub(super) fn upper_window(&self, size: u64) -> Option<PoolTarget<'_>> {
+        if self.sealed_end == 0 || !self.slots.has_seg(0) || self.code_ended.load(Ordering::Acquire) { return None; }
+        let page = os::mem::page_size();
+        let start = self.code_next.load(Ordering::Acquire).checked_next_multiple_of(page)?;
+        let (forward, _) = pool_layout::branch_reach(relax_pool_wire::RelocField::A64Branch26);
+        let top = self.slots.thunk(0).checked_add(forward + 4)?;
+        // As for a plain prelink reservation, keep the first-code margin
+        // plus at least as much space as this new band takes.
+        let left = self.code_end.saturating_sub(self.first_room()).saturating_sub(start);
+        let end = top.min(start + left / 2) & !(page - 1);
+        if self.sealed_upper.get().is_none() && size > end.saturating_sub(start) { return None; }
+        let (next, end) = self.sealed_upper.get_or_init(|| {
+            let at = self.code_next.try_update(Ordering::AcqRel, Ordering::Relaxed, |cur| {
+                (cur.checked_next_multiple_of(page)?.checked_add(size)? <= end).then_some(end)
+            }).ok()?;
+            let base = at.next_multiple_of(page);
+            if !os::mem::reserve_sealed_band(base, (end - base) as usize) {
+                let _ = self.code_next.compare_exchange(end, at, Ordering::AcqRel, Ordering::Relaxed);
+                return None;
+            }
+            Some((AtomicU64::new(base), end))
+        }).as_ref()?;
+        Some(PoolTarget::Window { next, end: *end, used: &self.window_use[WIN_SEALED], seal: true })
+    }
+
     /// What a sealed batch takes of the band at the least: a page where pages seal
     /// (`os::mem::Seal::Pages`), else a byte.
     pub(super) fn seal_granule(&self) -> u64 {
@@ -2073,7 +2292,9 @@ impl Unit {
         let mb = |b: u64| b as f64 / 1048576.0;
         // (the sealed band's untaken rest is no one's)
         let band_left = self.sealed_end.saturating_sub(self.sealed_next.load(Ordering::Relaxed));
-        let used = self.code_next.load(Ordering::Relaxed).saturating_sub(self.exec_base) - band_left;
+        let upper_left = self.sealed_upper.get().and_then(Option::as_ref)
+            .map_or(0, |(next, end)| end.saturating_sub(next.load(Ordering::Relaxed)));
+        let used = self.code_next.load(Ordering::Relaxed).saturating_sub(self.exec_base).saturating_sub(band_left + upper_left);
         let mut counted = 0;
         let mut by = Vec::new();
         for k in 0..WIN_NAMES.len() {
@@ -3327,6 +3548,85 @@ mod tests {
             pc.wrapping_add_signed(((word(pc) as i32) << 6 >> 6) as i64 * 4)
         } else {
             (pc + 4).wrapping_add_signed(word(pc) as i32 as i64)
+        }
+    }
+
+    #[test]
+    fn startup_workers_keep_self_references_and_reachable_islands() {
+        let region = os::mem::try_reserve_code(1 << 20, 0).unwrap();
+        let base = region.base();
+        let (next, used) = (AtomicU64::new(base), AtomicU64::new(0));
+        let target = PoolTarget::Window { next: &next, end: base + 1024, used: &used, seal: false };
+        let code = pool_body(32, 64, 12);
+        let relocs = pool_relocs();
+        let far = if base > 1 << 32 { 0x1000 } else { 1 << 40 };
+        let binds = [Bind::Fixed(Local::Symbol(far)), Bind::Item(0)];
+        let other = [Bind::Fixed(Local::Symbol(far)), Bind::Item(1)];
+        let first = PoolCode { kind: body_kind(0, tier::O1, false), code: &code, relocs: &relocs, binds: &binds, align: 16, group: None };
+        let pieces = [first, PoolCode { kind: body_kind(1, tier::O1, false), binds: &other, ..first }];
+        let batch = PoolBatch { target, ..pool_batch(&pieces, 2) };
+        for offsets in [&[0, 0], &[0, 1024], &[16, 512]] {
+            assert_eq!(link_startup_batch(&batch, offsets, &NeverCancel).unwrap_err(), layout_err(pool_layout::LayoutError::Window));
+            assert_eq!(next.load(Ordering::Relaxed), base);
+        }
+        let result = link_startup_batch(&batch, &[0, 512], &NeverCancel).unwrap();
+        assert_eq!(result.at, [base, base + 512]);
+        assert_eq!(result.islands, 2);
+        for &at in &result.at {
+            let dest = call_dest(at);
+            assert!(at + 32 <= dest && dest + 16 <= at + 512);
+            // SAFETY: the published body and its own island lie in this live reservation.
+            unsafe {
+                assert_eq!(std::ptr::read_unaligned((at + 8) as *const u64), at);
+                assert_eq!(std::slice::from_raw_parts(dest as *const u8, 16), pool_layout::island_code(HOST_ARCH, far));
+            }
+        }
+        // SAFETY: the joined batch initializes the entire gap too.
+        let gap = unsafe { std::slice::from_raw_parts((base + 48) as *const u8, 512 - 48) };
+        let trap = if cfg!(target_arch = "aarch64") { 0 } else { 0xcc };
+        assert!(gap.iter().all(|&b| b == trap));
+
+        let invalid = [pieces[0], PoolCode { align: 24, ..pieces[1] }];
+        let target = PoolTarget::Window { next: &next, end: base + 2048, used: &used, seal: false };
+        let batch = PoolBatch { code: &invalid, target, ..batch };
+        let fault = os::mem::inject::fail(os::mem::inject::Op::Sync, None, os::mem::CodeMemError::SyncFailed);
+        assert_eq!(link_startup_batch(&batch, &[0, 512], &NeverCancel).unwrap_err(),
+            layout_err(pool_layout::LayoutError::Align { item: 1, align: 24 }));
+        assert_eq!(fault.hits(), 0, "a refused run leaves every range unpublished");
+    }
+
+    #[test]
+    fn parallel_pool_validation_preserves_the_failing_item() {
+        let code = pool_body(32, 64, 12);
+        let first = PoolCode { kind: body_kind(0, tier::O1, false), code: &code, relocs: &[], binds: &[], align: 16, group: None };
+        let pieces = [first, first, PoolCode { code: &code[..32], ..first }, first];
+        let err = link_pool_batch(None, &pool_batch(&pieces, 2), &NeverCancel).unwrap_err();
+        assert_eq!(err, PoolPublishError::Unwind { item: 2, what: "a body without its unwind record" });
+    }
+
+    #[test]
+    fn startup_edges_follow_their_bodies_when_inserted_before_old_code() {
+        let mut t = CodeTables::default();
+        t.add(0x400, 8, 4, None, None, CodeKind::default(), false);
+        t.note_inlined(0x400, &[40u32]);
+        let mut list = RefList::default();
+        list.slots.push(4);
+        t.note_pool_refs(0x400, &mut list);
+        let bytes = pool_body(32, 64, 12);
+        let entries = [1u32, 2].into_iter().map(|id| {
+            let mut list = RefList::default();
+            list.slots.extend([id + 1, id, id]);
+            let split = relax_backend::rir::split_unwind_info(&bytes);
+            PoolEntry {
+                at: u64::from(id) << 8, len: 32, id, kind: CodeKind::default(), twin: false,
+                unwind: split.host.unwrap(), part: split.part,
+                edges: Some((CodeRefs::new(list), if id == 1 { &[10] } else { &[20] })),
+            }
+        }).collect();
+        t.add_pool_batch((0x100, 0x300), entries, &[], 0).unwrap();
+        for (at, slots, inline) in [(0x100, &[1, 2][..], 10u32), (0x200, &[2, 3], 20), (0x400, &[4], 40)] {
+            assert_eq!(t.refs_at(at).unwrap().slots(), slots);
+            assert_eq!(t.inlined_at(at).unwrap(), &[Callee::from(inline)]);
         }
     }
 

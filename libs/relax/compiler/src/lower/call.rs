@@ -1,6 +1,7 @@
 //! Calls and the ABI: argument passing, method calls and clone shims.
 
 use super::*;
+use crate::types::shape::{ArgPointee, PtrKind, SHAPE_DIRECT_PTR, SHAPE_DIRECT_REF, SHAPE_RUST_SCALARS, SHAPE_MAY_HOLD_PTR};
 
 impl<'a> Lcx<'a> {
     pub(super) fn rt_note(&mut self, name: String) {
@@ -141,6 +142,76 @@ impl<'a> Lcx<'a> {
         tcx.type_implements_trait(&self.u.prog, crate::tcx::TypingEnv::fully_monomorphized(&self.u.prog), TraitRef::new(&tcx.tys, trivial, &[GenericArg::Type(t)])).must_apply_modulo_regions()
     }
 
+    /// Only the compiler's own derives on primitive fields. The attribute
+    /// alone can be written by a user, and an external derive can run code.
+    fn builtin_derive(&mut self, d: DefId, vals: &[(Val, TyId)], ret: TyId) -> Option<Val> {
+        let u = self.u;
+        let def = u.prog.def(d);
+        if def.kind != DefKind::AssocFn || u.prog.prelude_crate != Some(u.core_crate) { return None; }
+        let name = u.prog.name(d);
+        let t = match (name, vals) {
+            ("default", []) | ("clone", [_]) => ret,
+            ("eq", [(_, a), (_, b)]) if a == b => {
+                let TyKind::Ref(false, t, _) = self.kind(*a) else { return None };
+                t
+            }
+            _ => return None,
+        };
+        let TyKind::Adt(ad, args, _) = self.kind(t) else { return None };
+        let imp = u.prog.def(def.parent);
+        if imp.kind != DefKind::Impl || imp.file != u.prog.def(ad).file
+            || !relax_types::lint::derived(&u.prog, def.parent)
+            || !super::mono_fold::impl_covered_by_caller(u, &self.b.args, t) { return None; }
+        let file = &u.prog.files[imp.file as usize];
+        let lo = file.ast.item(imp.item).lo;
+        let item = file.ast.item(u.prog.def(ad).item);
+        if file.made_by_proc_macro(lo) || !file.expands_within(lo, item.name.lo, item.name.hi) { return None; }
+        let ItemKind::Struct(row) = &item.kind else { return None };
+        let tr = match name {
+            "clone" => u.tcx.lang_items.get(LangItem::Clone)?,
+            "eq" => u.tcx.lang_items.get(LangItem::PartialEq)?,
+            _ => {
+                if let VariantData::Struct(fields) = &file.ast.row(*row).data {
+                    if file.ast.list(*fields).iter().any(|f| f.default.get().is_some()) { return None; }
+                }
+                u.core_path(&["default", "Default"])?
+            }
+        };
+        let method = *u.prog.trait_item_def_id.get(&d.skeleton())?;
+        if u.prog.def(method).krate != u.core_crate || u.prog.def(method).parent != tr
+            || u.tcx.impl_row(&u.prog, def.parent)?.trait_def() != Some(tr) { return None; }
+        let fields = &u.tcx.adts.get(&ad)?.variants[0].fields;
+        let mut bytes = 0u32;
+        for field in fields {
+            let ty = u.tcx.tys.subst(field.ty, u.tcx.tys.list(args));
+            let mut elem = ty;
+            while let TyKind::Array(t, _) = self.kind(elem) { elem = t; }
+            match self.kind(elem) {
+                TyKind::Bool | TyKind::Char | TyKind::Int(_) => {}
+                TyKind::Float(_) if name != "eq" => {}
+                _ => return None,
+            }
+            bytes = bytes.checked_add(self.layout(ty).size)?;
+        }
+        match name {
+            "clone" => {
+                let p = self.to_leaves(vals[0].0.clone(), vals[0].1)[0];
+                Some(self.read_place(&Place::Mem(p, 0), t))
+            }
+            "eq" => {
+                if bytes != self.layout(t).size { return None; }
+                let a = self.to_leaves(vals[0].0.clone(), vals[0].1)[0];
+                let b = self.to_leaves(vals[1].0.clone(), vals[1].1)[0];
+                let len = self.iconst(bytes as i64);
+                Some(Val::L(SmallVRegs::single(self.bytes_eq(a, len, b, len))))
+            }
+            _ => match &self.layout(t).leaves {
+                Some(leaves) => Some(self.zero_leaves(leaves)),
+                None => self.mem_intrinsic("zeroed", &[t], &[], ret),
+            },
+        }
+    }
+
     pub(super) fn clone_shim_fields(&mut self, pa: &Place, t: TyId, vi: u32, n: usize, copied: &[bool]) -> Vec<(Val, TyId)> {
         // rustc_mir_transform/src/shim.rs:662-702: only initialized clones
         // participate in the unwind chain, in reverse initialization order.
@@ -198,6 +269,10 @@ impl<'a> Lcx<'a> {
         let u = self.u;
         let env = crate::tcx::TypingEnv::fully_monomorphized(&u.prog);
         let (fts, offs, repr_c): (Vec<TyId>, Vec<u32>, bool) = match self.kind(t) {
+            TyKind::Shape(id) => {
+                let a = u.tcx.tys.shape_abi(id);
+                return (a.flags & SHAPE_RUST_SCALARS != 0).then(|| if a.pair_offset == 0 { vec![0] } else { vec![0, a.pair_offset] });
+            }
             TyKind::Int(_) | TyKind::Float(_) | TyKind::Bool | TyKind::Char | TyKind::FnPtr(..) => return Some(vec![0]),
             TyKind::Ref(_, inner, _) | TyKind::Ptr(_, inner) => {
                 return Some(if self.unsized_ty(inner) { vec![0, u.ptr_bytes()] } else { vec![0] });
@@ -281,6 +356,7 @@ impl<'a> Lcx<'a> {
             Some(ArgPointee { kind: Some(kind), size, maybe_null: false })
         };
         let (fts, offs): (Vec<TyId>, Vec<u32>) = match self.kind(t) {
+            TyKind::Shape(id) => return u.tcx.tys.shape_abi(id).pointer_at(off)?.pointee,
             TyKind::Ptr(..) | TyKind::FnPtr(..) if off == 0 => return Some(ArgPointee { kind: None, size: 0, maybe_null: true }),
             // a pointer's metadata: rustc types a `dyn` tail's vtable `&'static [usize; N]` (frozen;
             // its [drop, size, align] header here), a slice's length is no pointer
@@ -357,7 +433,13 @@ impl<'a> Lcx<'a> {
     /// the leaf each is in: (leaf index, its pointee).
     /// RELAX_OPT=-pairnoalias: a sized reference's own pointer only (A/B).
     pub(super) fn abi_pointers(&mut self, t: TyId, leaves: &[Leaf]) -> Vec<(usize, ArgPointee)> {
-        if relax_backend::stats::opt_env_off("-pairnoalias") && !matches!(self.kind(t), TyKind::Ref(_, inner, _) if !self.unsized_ty(inner)) {
+        let single = relax_backend::stats::opt_env_off("-pairnoalias");
+        if let TyKind::Shape(id) = self.kind(t) {
+            let a = self.u.tcx.tys.shape_abi(id);
+            if single && (a.flags & SHAPE_DIRECT_REF == 0 || a.leaves_len != 1) { return Vec::new(); }
+            return a.ptr_attrs.iter().enumerate().filter_map(|(i, a)| a.pointee.map(|p| (i, p))).collect();
+        }
+        if single && !matches!(self.kind(t), TyKind::Ref(_, inner, _) if !self.unsized_ty(inner)) {
             return Vec::new();
         }
         let Some(offs) = self.rust_scalars(t, 0) else { return Vec::new() };
@@ -402,8 +484,17 @@ impl<'a> Lcx<'a> {
                 // what its reference and raw pointer parameters point to (a fat pointer's data
                 // pointer; never an integer, float or fn pointer). SPEC-V withholds it with the
                 // rest of `noalias` while the body has no clean verdict (jit/compile.rs).
+                let (own, raw) = match self.kind(t) {
+                    TyKind::Ref(..) => (true, false),
+                    TyKind::Ptr(..) => (false, true),
+                    TyKind::Shape(id) => {
+                        let flags = self.u.tcx.tys.shape_flags(id);
+                        (flags & SHAPE_DIRECT_REF != 0, flags & SHAPE_DIRECT_PTR != 0)
+                    }
+                    _ => (false, false),
+                };
                 if self.f.hints.contains(relax_base::hints::RelaxHints::NO_ALIAS)
-                    && matches!(self.kind(t), TyKind::Ref(..) | TyKind::Ptr(..))
+                    && (own || raw)
                     && !regs.is_empty()
                     && self.f.vregs[regs[0].0 as usize] == Cls::I
                     && !self.f.noalias.contains(&regs[0])
@@ -414,7 +505,6 @@ impl<'a> Lcx<'a> {
                 // part may be), and a frozen `&T`'s or Unpin `&mut T`'s pointee is dereferenceable
                 // for the call (rustc pointee_size: zero for the others, which the call may free) --
                 // a reference parameter's own pointer below
-                let own = matches!(self.kind(t), TyKind::Ref(..));
                 for (i, p) in &parts {
                     if !(own && *i == 0) {
                         if !p.maybe_null && p.kind.is_some() {
@@ -428,18 +518,11 @@ impl<'a> Lcx<'a> {
                 // a reference's (or fat reference's data) pointer is never null (rustc `nonnull`
                 // on reference parameters): the niche tests of iterators over a slice parameter
                 // fold
-                if let TyKind::Ref(_, inner, _) = self.kind(t) {
-                    if !regs.is_empty() && self.f.vregs[regs[0].0 as usize] == Cls::I && (regs.len() == 1 || self.unsized_ty(inner)) {
-                        self.f.nonnull.push(regs[0]);
-                    }
-                }
-                // `&T` / `&mut T` of a sized T: dereferenceable for the call (rustc
-                // dereferenceable(size_of::<T>()))
-                if let TyKind::Ref(_, inner, _) = self.kind(t) {
-                    if regs.len() == 1 && !self.unsized_ty(inner) {
-                        let sz = self.layout(inner).size;
-                        if sz > 0 {
-                            self.f.deref.push((regs[0], sz));
+                if own && !regs.is_empty() && self.f.vregs[regs[0].0 as usize] == Cls::I {
+                    self.f.nonnull.push(regs[0]);
+                    if regs.len() == 1 {
+                        if let Some((_, p)) = parts.iter().find(|(i, _)| *i == 0) {
+                            if p.size > 0 { self.f.deref.push((regs[0], p.size)); }
                         }
                     }
                 }
@@ -503,6 +586,7 @@ impl<'a> Lcx<'a> {
 
     pub(super) fn may_hold_pointer(&mut self, t: TyId, depth: u32) -> bool {
         match self.kind_ref(t).clone() {
+            TyKind::Shape(id) => self.u.tcx.tys.shape_flags(id) & SHAPE_MAY_HOLD_PTR != 0,
             TyKind::Int(_) | TyKind::Float(_) | TyKind::Bool | TyKind::Char | TyKind::Never | TyKind::Str | TyKind::FnDef(..) => false,
             TyKind::Tuple(v) => {
                 let items: Vec<TyId> = self.u.tcx.tys.list(v).to_vec();
@@ -744,6 +828,8 @@ impl<'a> Lcx<'a> {
                     _ => unreachable!(),
                 };
                 let id = match on {
+                    Some(t) if self.shape_shadow.is_some() => self.u.closure_in(t).and_then(|c| self.shadow_closure(c))
+                        .unwrap_or_else(|| self.u.instance_fn_id_for(instance, t)),
                     Some(t) => self.u.instance_fn_id_for(instance, t),
                     None => self.u.instance_fn_id(instance),
                 };
@@ -769,8 +855,10 @@ impl<'a> Lcx<'a> {
             }
             InstanceKind::Item(d) => {
                 let u = self.u;
-                if u.cache_target_only && u.session.options.check_target == crate::options::CheckTarget::Host
-                    && !args.is_empty() && u.prog.def(d).krate == u.core_crate && u.prog.prelude_crate == Some(u.core_crate) {
+                if let Some(result) = self.builtin_derive(d, &vals, ret) {
+                    return result;
+                }
+                if u.prog.def(d).krate == u.core_crate && u.prog.prelude_crate == Some(u.core_crate) {
                     if let Some(result) = self.core_wrapper(d, &args, &vals, ret) {
                         return result;
                     }
@@ -801,7 +889,7 @@ impl<'a> Lcx<'a> {
                 } else if sig.header.abi.is_c_like() {
                     let cs = crate::cabi::c_sig(self.u, &types, ret, None, sig.header.abi);
                     Callee::CFn(self.u.instance_fn_id(instance), Box::new(cs))
-                } else { Callee::Fn(self.u.instance_fn_id(instance)) };
+                } else { Callee::Fn(self.direct_fn_id(d, args)) };
                 let result = self.emit_call(callee, vals, ret);
                 if foreign && matches!(self.kind(ret), TyKind::Int(_) | TyKind::Bool | TyKind::Char) {
                     let integer = self.int_ty(ret);
@@ -816,6 +904,16 @@ impl<'a> Lcx<'a> {
                     }
                 }
                 result
+            }
+            InstanceKind::Shim(ShimKind::DropGlue(d, None))
+                if self.u.prog.def(d).krate == self.u.core_crate && self.u.prog.prelude_crate == Some(self.u.core_crate)
+                    && self.u.tcx.lang_items.get(LangItem::DropGlue) == Some(d)
+                    && matches!(args.as_slice(), [t] if super::mono_fold::covered_by_caller(self.u, &self.b.args, *t)) => self.unit(),
+            InstanceKind::Shim(ShimKind::DropGlue(d, Some(t)))
+                if self.u.prog.def(d).krate == self.u.core_crate && self.u.prog.prelude_crate == Some(self.u.core_crate)
+                    && self.u.tcx.lang_items.get(LangItem::DropGlue) == Some(d) && args.as_slice() == [t] => {
+                let id = self.direct_slice_drop(t).unwrap_or_else(|| self.u.instance_fn_id(instance));
+                self.emit_call(Callee::Fn(id), vals, ret)
             }
             InstanceKind::Shim(_) => self.emit_call(Callee::Fn(self.u.instance_fn_id(instance)), vals, ret),
         }
@@ -1061,26 +1159,41 @@ impl<'a> Lcx<'a> {
             } else {
                 // `guard.unwrap()` through Deref: the receiver is borrowed, not moved (a
                 // temporary guard is dropped at the end of the statement)
-                let (mut pl, _) = self.lower_place(recv);
-                let mut cur = rt;
-                let mut through_boxes = true;
-                for k in 0..m.derefs {
-                    through_boxes &= self.box_inner(cur).is_some();
-                    let (a2, b2) = self.deref_place(e.0, k, pl, cur);
-                    pl = a2;
-                    cur = b2;
-                }
                 // by value through Boxes only (`self: Box<Self>` found under more boxes): the
                 // value is moved out of the boxes, which are freed without it
-                if through_boxes && self.needs_drop_glue(cur) {
-                    if let Some((li, mut path)) = self.field_move_path(recv) {
-                        for _ in 0..m.derefs {
-                            path.push((BOX_STEP, 0));
-                        }
-                        self.moved_field(li, &path);
-                    }
+                let mut inner = Some(rt);
+                for _ in 0..m.derefs {
+                    inner = inner.and_then(|t| self.box_inner(t));
                 }
-                self.read_place(&pl, cur)
+                let moves = inner.is_some_and(|t| self.needs_drop_glue(t));
+                let local = if moves { self.field_move_path(recv) } else { None };
+                // the boxes are a temporary's (`make().method()`, `make().boxed.method()`): it
+                // drops without the value at the statement's end
+                let temp = if moves && local.is_none() {
+                    self.rvalue_proj(recv).or_else(|| self.rvalue_rooted(recv).then(|| (recv, Vec::new())))
+                        .map(|(root, path)| (self.lower_rvalue_proj(root, &path), path))
+                } else {
+                    None
+                };
+                let mut pl = match &temp {
+                    Some(((_, _, _, pl, _), _)) => pl.clone(),
+                    None => self.lower_place(recv).0,
+                };
+                let mut cur = rt;
+                for k in 0..m.derefs {
+                    (pl, cur) = self.deref_place(e.0, k, pl, cur);
+                }
+                let v = self.read_place(&pl, cur);
+                let boxes = (0..m.derefs).map(|_| (BOX_STEP, 0));
+                if let Some((li, mut path)) = local {
+                    path.extend(boxes);
+                    self.moved_field(li, &path);
+                } else if let Some(((a, t, f, _, _), mut path)) = temp {
+                    path.extend(boxes);
+                    self.moved_temp_part(f, &path);
+                    self.stmt_temps.push((a, t, Some(f)));
+                }
+                v
             }
         };
         let mut guards = Vec::new();
@@ -1092,6 +1205,13 @@ impl<'a> Lcx<'a> {
             } else {
                 self.body_ty(*a)
             };
+            if i + 1 == args.len() && matches!(self.kind(pt), TyKind::Closure(..)) {
+                if let Some(literal) = self.inline_closure(&instance, *a, pt, self_pt, t) {
+                    self.unguard(&guards);
+                    self.pos = self.method_name_pos(e);
+                    return self.emit_combinator(literal, vals, t);
+                }
+            }
             let v = self.lower_expr_coerced(*a, pt);
             let v = self.guard_operand(&args[i + 1..], v, pt, &mut guards);
             vals.push((v, pt));

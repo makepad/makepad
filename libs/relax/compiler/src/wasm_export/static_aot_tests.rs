@@ -47,6 +47,54 @@ fn simd128_add() {
 }
 
 #[test]
+fn wasm32_loop_operands() {
+    isolated_test!(wasm32_loop_operands);
+    let dir = Scratch::new();
+    let path = dir.0.join("loops.rs");
+    std::fs::write(&path, r#"
+        fn step(x: u32) -> u32 {
+            (x / 7).rotate_left(11) ^ (x % 97) ^ (x % 0x8000_0001)
+        }
+        #[no_mangle] pub extern "C" fn run(mut x: u32, n: u32) -> u32 {
+            let mut i = 0u32;
+            while i < n {
+                x = step(x).wrapping_add(i.wrapping_mul(123456789));
+                i += 1;
+            }
+            x
+        }
+        #[no_mangle] pub extern "C" fn smaller(x: u32, y: u32) -> u32 {
+            f32::from_bits(x).min(f32::from_bits(y)).to_bits()
+        }
+        fn recur(x: u32, y: u32, n: u32) -> u32 {
+            if n == 0 { x } else { recur(y, x.wrapping_add(y), n - 1) }
+        }
+        #[no_mangle] pub extern "C" fn carry(n: u32) -> u32 { recur(1, 2, n) }
+    "#).unwrap();
+    let opts = interpreter(StaticWasmOptions {
+        roots: RootSpec { main: None, ..Default::default() }, ..Default::default()
+    });
+    let out = compile(path.to_str().unwrap(), &[], &opts).unwrap();
+    let mut vm = wasm_rt::Instance::new(&out.bytes).unwrap();
+    for x in [0, 7, 96, 0x8000_0000, 0x8000_0001, u32::MAX] {
+        for n in [0u32, 1, 3, 37] {
+            let mut r = x;
+            for i in 0..n {
+                let t = (r / 7).rotate_left(11) ^ (r % 97) ^ (r % 0x8000_0001);
+                r = t.wrapping_add(i.wrapping_mul(123456789));
+            }
+            assert_eq!(vm.call_export("run", &[x.into(), n.into()]).unwrap(), [u64::from(r)]);
+        }
+    }
+    let nan = 0x7fc0_0007;
+    let neg = 0x8000_0000;
+    for (x, y, bits) in [(0, neg, neg), (neg, 0, 0), (nan, neg, neg), (neg, nan, neg)] {
+        assert_eq!(vm.call_export("smaller", &[x, y]).unwrap(), [bits]);
+    }
+    assert_eq!(vm.call_export("carry", &[12]).unwrap(), [377]);
+}
+
+#[test]
 fn relocations_preserve_numeric_fields_beside_pointers() {
     isolated_test!(relocations_preserve_numeric_fields_beside_pointers);
     let dir = Scratch::new();
@@ -235,6 +283,10 @@ fn cached_inline_chain_matches_cold() {
             fn scale(x: f32) -> f32 {{ x * {factor}.0 }}
             fn nested(x: f32) -> f32 {{ scale(x) + 1.0 }}
             #[no_mangle] pub extern "C" fn entry(x: f32) -> f32 {{ nested(x) + OFFSET }}
+            #[no_mangle] pub extern "C" fn accumulate(mut x: f32, mut n: u32) -> f32 {{
+                while n != 0 {{ x = nested(x); n -= 1; }}
+                x + OFFSET
+            }}
         "#)).unwrap();
         let name = "wasm_export::static_aot::tests::cached_inline_chain_matches_cold";
         let output = crate::test_child::output(Command::new(std::env::current_exe().unwrap())
@@ -246,6 +298,7 @@ fn cached_inline_chain_matches_cold() {
         fs::read(dir.0.join("out.wasm")).unwrap()
     };
     let initial = run(2, 4, false);
+    assert_eq!(initial, run(2, 4, true));
     let edited = run(3, 4, true);
     assert_ne!(initial, edited);
     fs::write(dir.0.join("module.rir"), b"truncated").unwrap();

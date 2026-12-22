@@ -167,10 +167,28 @@ fn provided_lookup_global_symbol_resolves_shim_static_drop_and_last_panic() {
 
 /// The binary's const-verified Option layouts, keyed by normalised type name.
 /// Collected once before crate registration; tagged Options must match before sharing bytes.
-static OPTION_LAYOUTS: OnceLock<HashMap<String, [u64; 6]>> = OnceLock::new();
+struct OptionLayouts {
+    table: HashMap<String, [u64; 6]>,
+    /// The same sorted suffix of every provided binding. Each crate streams
+    /// these bytes into Sip128 after its own prefix.
+    binding_bytes: Box<[u8]>,
+}
+
+static OPTION_LAYOUTS: OnceLock<OptionLayouts> = OnceLock::new();
 
 /// Installs the loader's complete Option table before any provided crate is registered.
-pub fn register_option_layouts(layouts: HashMap<String, [u64; 6]>) {
+pub fn register_option_layouts(table: HashMap<String, [u64; 6]>) {
+    let _kept = crate::zone_alloc::kept();
+    let mut rows: Vec<_> = table.iter().collect();
+    rows.sort_unstable_by_key(|(key, _)| *key);
+    let mut bytes = Vec::with_capacity(4 + rows.iter().map(|(key, _)| 8 + key.len() + 6 * 8).sum::<usize>());
+    bytes.extend_from_slice(&(rows.len() as u32).to_le_bytes());
+    for (key, words) in rows {
+        bytes.extend_from_slice(&(key.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(key.as_bytes());
+        for word in words { bytes.extend_from_slice(&word.to_le_bytes()); }
+    }
+    let layouts = OptionLayouts { table, binding_bytes: bytes.into_boxed_slice() };
     OPTION_LAYOUTS.set(layouts).unwrap_or_else(|_| panic!("Option layouts already registered"));
 }
 
@@ -264,8 +282,23 @@ fn target_metadata_uses_loader_bindings_and_target_layout() {
     };
     let option = [8, 4, 4, 4, 0, 1];
     register_target_metadata(&[spec, TargetProvidedSpec { name: "other".into(), ..Default::default() }],
-        HashMap::from([("core::option::Option<u32>".into(), option)]));
-    assert_eq!(OPTION_LAYOUTS.get().unwrap()[&norm("core::option::Option<u32>")], option);
+        HashMap::from([("core::option::Option<u32>".into(), option), ("core::option::Option<i8>".into(), [2, 1, 1, 1, 0, 1])]));
+    let options = OPTION_LAYOUTS.get().unwrap();
+    assert_eq!(options.table[&norm("core::option::Option<u32>")], option);
+    let mut keys: Vec<_> = options.table.keys().collect();
+    keys.sort_unstable();
+    for prefix in 0..8 {
+        let mut typed = crate::sip::Sip128::new();
+        typed.write(&[42; 8][..prefix]);
+        let mut cached = typed.clone();
+        typed.u32(keys.len() as u32);
+        for key in &keys {
+            typed.str(key);
+            for word in options.table[*key] { typed.u64(word); }
+        }
+        cached.write(&options.binding_bytes);
+        assert_eq!(cached.finish128(), typed.finish128());
+    }
     assert_eq!(*MATCHED.lock().unwrap(), ["test_api", "other"]);
     assert_eq!(crates_run_in_program(&["test_api"]), Ok(true));
     assert_eq!(crates_run_in_program(&["other"]), Ok(false));
@@ -440,16 +473,7 @@ fn binding_identity(
         h.str(k);
         h.str(loader[k]);
     }
-    let options = OPTION_LAYOUTS.get();
-    let mut keys: Vec<&String> = options.into_iter().flat_map(|m| m.keys()).collect();
-    keys.sort_unstable();
-    h.u32(keys.len() as u32);
-    if let Some(options) = options {
-        for k in keys {
-            h.str(k);
-            for word in options[k] { h.u64(word); }
-        }
-    }
+    if let Some(options) = OPTION_LAYOUTS.get() { h.write(&options.binding_bytes); } else { h.u32(0); }
     h.finish128() as u64
 }
 
@@ -1609,7 +1633,7 @@ fn option_layout_verdict(prog: &Program, tcx: &Tcx, t: TyId, payload: TyId) -> R
             adt.tag_for_variant(tcx, prog, none as u32).unwrap().val,
             adt.tag_for_variant(tcx, prog, some as u32).unwrap().val];
         let name = crate::typeck::type_name(prog, tcx, t);
-        let entry = OPTION_LAYOUTS.get().and_then(|m| m.get(&norm(&name)));
+        let entry = OPTION_LAYOUTS.get().and_then(|m| m.table.get(&norm(&name)));
         if option_layout_matches(l, &jit, entry) { return Ok(()); }
         let exported = entry.map_or_else(|| "no entry".to_string(), |e| format!("{:?}", e));
         let payload = crate::typeck::type_name(prog, tcx, payload);

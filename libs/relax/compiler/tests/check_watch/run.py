@@ -63,6 +63,10 @@ def batch():
         row = json.loads(line)
         if row.get('type') == 'summary': return rows, row
         rows.append(row)
+def counted(rows, summary):
+    # every row is an error or a warning the summary counts
+    return all(summary[key] == sum(row['severity'] == kind for row in rows) for key, kind in (('errors', 'error'), ('warnings', 'warning'))) \
+        and summary['errors'] + summary['warnings'] == len(rows)
 def normalized(rows, root):
     # Also normalize suggestion replacement paths and any source paths in notes/messages.
     return sorted(json.dumps(row, sort_keys=True).replace(str(root), '<app>') for row in rows)
@@ -74,7 +78,7 @@ def reference(text):
     assert r.returncode in (0, 1), (r.returncode, r.stderr, tmp)
     rows = [json.loads(line) for line in r.stdout.splitlines()]
     assert rows and rows[-1].get('type') == 'summary', (r.stdout, r.stderr, tmp)
-    assert rows[-1]['errors'] == len(rows)-1
+    assert counted(rows[:-1], rows[-1]), (rows, tmp)
     return rows[:-1]
 def compare(rows, ref, label):
     got, want = normalized(rows, tmp/'warm'), normalized(ref, tmp/'reference')
@@ -97,7 +101,7 @@ try:
         child.stdin.write(json.dumps({'method':'didChange','path':str(tmp/'warm'/relative),'text':text})+'\n')
         child.stdin.flush()
         rows, summary = batch()
-        assert summary['errors'] == len(rows)
+        assert counted(rows, summary), (summary, rows, tmp)
         (tmp / (str(n)+'-'+step['name']+'.summary.json')).write_text(json.dumps(summary))
         print(f"{step['name']}: {summary['ms']:.3f} ms, {summary['rechecked']} rechecked, RSS {summary['rss_before_trim_mb']:.1f} -> {summary['rss_mb']:.1f} MB", flush=True)
         compare(rows, reference(text), str(n)+'-'+step['name'])

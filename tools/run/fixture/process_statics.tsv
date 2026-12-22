@@ -521,8 +521,7 @@ relax_compiler::inspect::capture::WHAT	capture lock of the server
 relax_compiler::inspect::cfi::INDEX	unwinder index of the images
 relax_compiler::inspect::cfi::REFRESH	lock
 relax_inspect::report::codever::NEXT_PIN	ids are never reused
-relax_compiler::inspect::engine_req::REPLIES	by design: a program restarted in place rebuilds from engine_replies(0) (engine_req.rs:10)
-relax_compiler::inspect::engine_req::REQUESTS	by design: a program restarted in place rebuilds from engine_replies(0) (engine_req.rs:10)
+relax_compiler::inspect::engine_req::PROCESS	by design: a program restarted in place rebuilds from engine_replies(0) (engine_req.rs:10)
 relax_compiler::inspect::engine_req::SEQ	request ids never reused, pid-qualified (engine_req.rs:115)
 relax_compiler::inspect::engine_req::node_name::NODE	host name of the machine (engine_req.rs:75)
 relax_inspect::eval::NEXT	eval ids never reused (relax-inspect eval.rs)
@@ -876,6 +875,7 @@ relax_compiler::run::HARNESS_RUN	`makepad test` only, the harness restarts by ex
 relax_compiler::run::HOSTED_RUN	set only in cmd_run, which restart skips
 relax_compiler::run::HOST_THREAD	the host's main thread, set only in cmd_run, which restart skips
 relax_compiler::run::MAIN_HOST	native host, set once
+relax_compiler::run::PREPARE_COMPILE	runner hook fn set once: readies the O3 cache of a hosted run's later compiles
 relax_compiler::run::ONE	lock
 relax_compiler::run::QUIET	from args, same next run, only ever set true
 relax_compiler::run::QUIT_AFTER_PRESENT	from args (cmd_run, which restart skips), only ever set true: the process quits, read once by the process's monitor
@@ -1213,8 +1213,7 @@ relax_compiler::superopt::hard_cache::write_atomic::SEQ	atomic file writes use a
 relax_compiler::superopt::manager::M	process settings and durable cache paths on the kept heap, shared with the background worker
 relax_compiler::superopt::trace::T	environment setting RELAX_SUPEROPT_TRACE read once by the process
 relax_backend::verify_sem::FORCE	test-only counter enabling RELAX_VERIFY_SEM during a test scope; zero outside tests
-relax_backend::verify_sem::VERIFY_SEM_PROVED	diagnostic counter of symbolic pass proofs across the process
-relax_backend::verify_sem::VERIFY_SEM_UNKNOWN	diagnostic counter of symbolic pass unknowns across the process
+relax_backend::verify_sem::TALLIES	diagnostic counters of symbolic pass verdicts across the process
 relax_backend::verify_sem::trace_on::ON	environment setting RELAX_VERIFY_SEM read once by the process
 relax_backend::verify_sem::verify_sem_on::ON	environment setting RELAX_VERIFY_SEM read once by the process
 relax_compiler::os::mem::BANDS	process-wide sealed code-band table; drop_bands clears entries when code reservations are released

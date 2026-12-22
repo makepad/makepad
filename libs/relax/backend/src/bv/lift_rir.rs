@@ -151,8 +151,9 @@ pub struct Layout {
     next_var: u32,
     /// Every variable's name for reports: first variable, count, name
     names: Vec<(u32, u32, String)>,
-    /// 1-bit facts of every input: declared parameter ranges and dereferenceable bytes, the
-    /// declared ranges of the first function's loads (each implied by its path)
+    /// 1-bit facts of every input: declared parameter ranges, dereferenceable bytes and non-null
+    /// pointers, the declared ranges and non-null marks of the first function's loads and offsets
+    /// (each implied by its path)
     facts: Vec<BvId>,
 }
 
@@ -276,6 +277,12 @@ impl Layout {
                 if let Some(&(_, bytes, signed)) = before.param_ints.iter().find(|t| t.0 == p).filter(|t| (1..8).contains(&t.1)) {
                     let e = ext_ty(dag, x, IntTy { bits: 8 * bytes, signed });
                     let fact = dag.mk_eq(x, e);
+                    self.facts.push(fact);
+                }
+                // a reference nothing here reads through (a slice's pointer passed on)
+                if before.nonnull.contains(&p) || before.deref.iter().any(|d| d.0 == p) {
+                    let z = dag.mk_const(64, 0);
+                    let fact = dag.mk_ne(x, z);
                     self.facts.push(fact);
                 }
                 self.params.push(RVal::Bits(x));
@@ -1514,8 +1521,35 @@ impl<'a> Lift<'a> {
             (RVal::Bits(p), RVal::Bits(q)) if self.dag.width(p) == 64 && self.dag.width(q) == 64 => RVal::Bits(self.int_bin(op, it, p, q, path)),
             _ => return Err(self.err(format_args!("{:?} of {:?} and {:?}", op, x, y))),
         };
+        if let (RVal::Bits(base), RVal::Bits(v)) = (x, r) {
+            if self.facts && it.bits == 64 && matches!(op, IOp::Add | IOp::Sub) {
+                self.offset_fact(d, base, v, path);
+            }
+        }
         st.regs[d.0 as usize] = r;
         Ok(())
+    }
+
+    /// An offset marked non-null (`ptr.add`: in bounds of what `base` points to, its only
+    /// definition) from a base that is: what passes::fold_nonnull reads of the mark
+    fn offset_fact(&mut self, d: VReg, base: BvId, v: BvId, path: BvId) {
+        let f = self.f;
+        if !f.nonnull.contains(&d) {
+            return;
+        }
+        let mut defs = f.params.iter().filter(|&&p| p == d).count();
+        for i in f.blocks.iter().flat_map(|b| &b.insts) {
+            i.for_defs(|x| defs += (x == d) as usize);
+        }
+        if defs != 1 {
+            return;
+        }
+        let z = self.dag.mk_const(64, 0);
+        let (null, some) = (self.dag.mk_eq(base, z), self.dag.mk_ne(v, z));
+        let off_path = self.dag.mk_not(path);
+        let implied = self.dag.mk_or(null, some);
+        let implied = self.dag.mk_or(off_path, implied);
+        self.lay.facts.push(implied);
     }
 
     fn int_bin(&mut self, op: IOp, it: IntTy, a: BvId, b: BvId, path: BvId) -> BvId {

@@ -357,7 +357,7 @@ pub(crate) fn place(u: &mut Unit, d: DefId, group: &str, bound: Option<bool>) ->
 pub(crate) fn retry_deferred(u: &mut Unit, d: DefId) {
     let Some((group, Some(_))) = u.section_place(d) else { return };
     let waiting: Vec<DefId> = match u.sections.get(&group) {
-        Some(s) => s.members.iter().copied().filter(|&m| crate::jit::static_deferred(m)).collect(),
+        Some(s) => s.members.iter().copied().filter(|&m| crate::jit::static_deferred(u, m)).collect(),
         None => return,
     };
     for m in waiting {

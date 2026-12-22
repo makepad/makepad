@@ -250,10 +250,16 @@ pub(crate) unsafe fn o2_cached_batch(up: *mut Unit, ids: &[u32]) {
 /// optimised code for it from the first call instead of the O1 code their start runs until O3
 /// replaces it. On the owner thread.
 pub(super) unsafe fn o2_hot(up: *mut Unit, id: u32) {
-    if o2_takes(up, id) && !(&*up).fns[id as usize].is_o3_baseline(Ordering::Acquire) {
+    if o2_takes(up, id) && !has_o3_code(&*up, id) {
         mark_hot(up, id);
         o2_enqueue_front(up, id);
     }
+}
+
+/// Its O3 code (baseline or profiled) is installed: no O2 build goes below it.
+fn has_o3_code(u: &Unit, id: u32) -> bool {
+    let f = &u.fns[id as usize];
+    f.is_o3(Ordering::Acquire) || f.is_o3_baseline(Ordering::Acquire)
 }
 
 /// Whether slot `id` can have an O2 build as its cache entry. On the owner thread.
@@ -272,7 +278,7 @@ pub(super) unsafe fn mark_hot(up: *mut Unit, id: u32) {
 /// A hot slot whose O3 build will not come soon (parked in its counted code): its O2 build, the
 /// cache entry a later launch links. On the owner thread.
 pub(super) unsafe fn o2_for_cache(up: *mut Unit, id: u32) {
-    if o2_takes(up, id) {
+    if o2_takes(up, id) && !has_o3_code(&*up, id) {
         mark_hot(up, id);
         o2_enqueue(up, id);
     }
@@ -294,8 +300,7 @@ pub(super) unsafe fn o2_superseded_at(up: *mut Unit, id: u32, offer_wait_ns: u64
     if (id as usize) >= u.fns.len() {
         return false;
     }
-    u.fns[id as usize].is_o3(Ordering::Relaxed)
-        || u.fns[id as usize].is_o3_baseline(Ordering::Acquire)
+    has_o3_code(u, id)
         || TIER_ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).contains(&id)
         || COUNTING.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|e| e.id == id && !e.parked)
         || PROFILED_HEAT.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|e| e.id == id)
@@ -1326,9 +1331,9 @@ pub(super) unsafe fn o1v_begin(up: *mut Unit, id: u32) -> Option<O2Work> {
         let mode = if base { RirMode::Baseline } else { RirMode::Normal };
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| prepare_rir_from(up, id, true, lowered, mode)));
         if r.is_err() {
-            let open: Vec<u32> = BUILD_STACK.try_with(|s| s.borrow()[depth0.min(s.borrow().len())..].to_vec()).unwrap_or_default();
-            for x in open.into_iter().rev() {
-                end_build(up, x);
+            let open: Vec<(usize, u32)> = BUILD_STACK.try_with(|s| s.borrow()[depth0.min(s.borrow().len())..].to_vec()).unwrap_or_default();
+            for (unit, x) in open.into_iter().rev() {
+                end_build(unit as *mut Unit, x);
             }
         }
         end_build(up, id);
@@ -1514,9 +1519,9 @@ pub(super) unsafe fn o2_begin(up: *mut Unit, id: u32) -> Option<O2Work> {
     O2_BUILD.with(|c| c.set(false));
     O2_SNAPSHOT.with(|c| c.set(false));
     if r.is_err() {
-        let open: Vec<u32> = BUILD_STACK.try_with(|s| s.borrow()[depth0.min(s.borrow().len())..].to_vec()).unwrap_or_default();
-        for x in open.into_iter().rev() {
-            end_build(up, x);
+        let open: Vec<(usize, u32)> = BUILD_STACK.try_with(|s| s.borrow()[depth0.min(s.borrow().len())..].to_vec()).unwrap_or_default();
+        for (unit, x) in open.into_iter().rev() {
+            end_build(unit as *mut Unit, x);
         }
     }
     end_build(up, id);
@@ -1735,7 +1740,7 @@ pub(super) unsafe fn o2_finish(up: *mut Unit, d: O2Done, cut: bool) {
     let o3_building = u.fns[id as usize].is_compiled() && TIER_ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).contains(&id);
     // (PGO: counted code runs until its O3 build: the counts are of that code)
     let counted = u.frequency_profiles.contains_key(&id);
-    if u.fns[id as usize].is_o3(Ordering::Relaxed) || o3_building || counted || crate::inspect::instrument::active(id) {
+    if u.fns[id as usize].is_o3(Ordering::Relaxed) || o3_building || counted || u.fns[id as usize].is_instrumented(Ordering::Acquire) {
         if !o1 { o2_drop(D_KEPT, up, id); }
         return;
     }
@@ -1979,6 +1984,37 @@ mod tests {
             provisional.pending.push(leaf);
             u.fns[duplicate as usize].meta_mut().rir = Some(std::sync::Arc::new(provisional));
             assert!(o1v_enqueue(up, duplicate, false), "a provisional completion stays eligible");
+        });
+        drop(u);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn o3_code_takes_no_o2_build_or_hot_mark() {
+        isolated_test!(o3_code_takes_no_o2_build_or_hot_mark);
+        use crate::cache::{tests::open_test_cache, CacheCell};
+        crate::borrowck::lazy::disable_gandalf();
+        let (mut u, ids) = crate::jit::tests::unit_of("o3_no_o2", "#![no_std]
+            pub fn profiled(x: u32) -> u32 { x ^ 3 }
+            pub fn baseline(x: u32) -> u32 { x ^ 5 }
+            pub fn parked(x: u32) -> u32 { x ^ 7 }", &["profiled", "baseline", "parked"], false);
+        let [profiled, baseline, parked] = ids[..] else { unreachable!() };
+        queue::stop_workers(std::time::Duration::from_secs(1));
+        let root = std::env::temp_dir().join(format!("relax-o3-no-o2-{}", std::process::id()));
+        let up: *mut Unit = &mut *u;
+        owner::call(owner::Class::Program, || unsafe {
+            u.cache = Some(Box::new(CacheCell::new(open_test_cache(&u, &root))));
+            u.fns[profiled as usize].set_o3(true, Ordering::Release);
+            u.fns[baseline as usize].set_o3_baseline(true, Ordering::Release);
+            let before = queue::counts();
+            for id in [profiled, baseline] {
+                o2_hot(up, id);
+                o2_for_cache(up, id);
+                assert!(!u.fns[id as usize].is_hot_hint(Ordering::Relaxed) && !installed_o2(&u, id), "{}", u.fns[id as usize].name());
+            }
+            assert_eq!(queue::counts(), before, "no O2 build goes below O3 code");
+            o2_for_cache(up, parked);
+            assert!(u.fns[parked as usize].is_hot_hint(Ordering::Relaxed) && installed_o2(&u, parked), "a parked O1 slot keeps its O2 build");
         });
         drop(u);
         std::fs::remove_dir_all(root).unwrap();

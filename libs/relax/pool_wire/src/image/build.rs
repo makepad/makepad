@@ -1,4 +1,4 @@
-//! Writing schema-3 image pages from their logical tables.
+//! Writing schema-4 image pages from their logical tables.
 
 use super::*;
 use crate::blocks::encode_blocks;

@@ -845,6 +845,9 @@ impl Options {
         h.u8(*no_codegen as u8);
         h.str("live");
         h.u8(*live as u8);
+        // Keep existing non-live keys. Live code from before next-entry
+        // reload carries guard reads that its loader must register.
+        if *live { h.str("next-entry-v1"); }
         h.str("modules_trusted");
         h.u8(*modules_trusted as u8);
         h.str("sandbox_nocheck");

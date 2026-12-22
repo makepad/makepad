@@ -17,6 +17,7 @@ use relax_pool_wire::{Cancel, Digest32 as Id, FileId16, FrameLocator, LoweringMo
     record::{self, RecordKind, SELF_SYM}};
 use std::borrow::Cow;
 use std::collections::HashSet;
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 
 type Result<T> = std::result::Result<T, Error>;
@@ -150,6 +151,7 @@ struct Demand {
     counts: Counters,
     /// End of device demand before the first call after five presents.
     settled: OnceLock<usize>,
+    background: BackgroundPrelink,
     #[cfg(test)]
     hook: Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>,
 }
@@ -163,6 +165,7 @@ impl PoolLease for Demand {
 static UNITS: OnceLock<Mutex<HashMap<usize, Weak<Demand>>>> = OnceLock::new();
 
 pub(super) fn reset_statics() {
+    PRELINK_ALL.store(false, Ordering::Relaxed);
     if let Some(units) = UNITS.get() {
         units.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
@@ -304,6 +307,7 @@ where R::Lease: Send + Sync + 'static {
         boot: b.boot.lease.clone(), facts, cancel, abi_flags, symbols, proofs, packs, candidates, data: OnceLock::from(data), image_edges: OnceLock::new(), reach,
         names: (0..b.slot_count()).map(|_| OnceLock::new()).collect(), callable: callables(u),
         slots, patch: u.patch_gen, flights: Mutex::default(), counts: Counters::default(), settled: OnceLock::new(),
+        background: BackgroundPrelink::default(),
         tls_key: if x64::TLS_TWO_LOAD { Key::Pooled(v) } else { key }, tls_slow: u.env.tls_slow, resume: u.env.resume,
         #[cfg(test)]
         hook: Mutex::default(),
@@ -428,6 +432,7 @@ pub(super) fn enable_fast(u: &mut Unit, fast: pool_link::FastPage, request: Pool
         proofs: HashMap::new(), packs: HashMap::new(), candidates: Box::default(),
         names: Box::default(), callable: callables(u),
         slots, patch: u.patch_gen, flights: Mutex::default(), counts: Counters::default(), settled: OnceLock::new(),
+        background: BackgroundPrelink::default(),
         tls_key: pool_link::tls_key_of(u).1, tls_slow: u.env.tls_slow, resume: u.env.resume,
         #[cfg(test)]
         hook: Mutex::default(),
@@ -471,10 +476,97 @@ fn provisioned(u: &Unit, b: &Bridge, addresses: &HashMap<(bool, u64), Sym>, key:
     Some((images?.code_local(key).ok()?, symbol))
 }
 
+/// A step of startup_pack, in the order it runs.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum StartupPhase { Scan, Stream, Locals, Map, Resident, Admit, Publish }
+
+impl StartupPhase {
+    #[cfg(test)]
+    const ALL: [Self; 7] = [Self::Scan, Self::Stream, Self::Locals, Self::Map, Self::Resident, Self::Admit, Self::Publish];
+    // Each step's share of a slot's work, from a 16.8k-slot device launch
+    // on six workers (scan 61, stream 300, locals 91, map 90, resident 72
+    // and owner 125 ms, split evenly between admission and publication).
+    const SHARES: [u64; 7] = [8, 40, 12, 12, 10, 9, 9];
+    /// One slot's units across the whole pack.
+    const SLOT: u64 = 100;
+
+    fn share(self) -> u64 { Self::SHARES[self as usize] }
+
+    /// A slot's units through the end of this step.
+    fn end(self) -> u64 { Self::SHARES[..=self as usize].iter().sum() }
+}
+
+const _: () = {
+    let (shares, mut sum, mut i) = (StartupPhase::SHARES, 0, 0);
+    while i < shares.len() { sum += shares[i]; i += 1; }
+    assert!(sum == StartupPhase::SLOT);
+};
+
+/// Lock-free startup progress in weighted units. Each step advances as it
+/// works, then lands on its own boundary, so a step that skips a slot never
+/// leaves a gap and none ever moves the total back. A whole-pool prelink
+/// adds one slot's units per cold body after the pack.
+#[derive(Default)]
+struct StartupMeter {
+    done: AtomicU64,
+    total: AtomicU64,
+}
+
+impl StartupMeter {
+    fn begin(&self, total: u64) {
+        self.done.store(0, Ordering::Relaxed);
+        self.total.store(total, Ordering::Release);
+    }
+
+    /// `slots` more slots finished `phase`.
+    fn tick(&self, phase: StartupPhase, slots: u64) { self.add(slots * phase.share()); }
+
+    fn add(&self, units: u64) { self.done.fetch_add(units, Ordering::Relaxed); }
+
+    /// All `slots` of the pack finished `phase`.
+    fn reach(&self, phase: StartupPhase, slots: u64) { self.done.fetch_max(slots * phase.end(), Ordering::Relaxed); }
+
+    fn finish(&self) { self.done.fetch_max(self.total.load(Ordering::Relaxed), Ordering::Relaxed); }
+
+    /// (done, total), scaled to fit u32 for any slot count.
+    fn snapshot(&self) -> Option<(u32, u32)> {
+        let total = self.total.load(Ordering::Acquire);
+        if total == 0 { return None; }
+        let done = self.done.load(Ordering::Relaxed).min(total);
+        let scale = total.div_ceil(u64::from(u32::MAX));
+        Some(((done / scale) as u32, (total / scale) as u32))
+    }
+}
+
+/// Batch a worker's per-slot progress into one atomic add per `EVERY` slots.
+struct PhaseTicks<'a> {
+    meter: &'a StartupMeter,
+    phase: StartupPhase,
+    pending: u64,
+}
+
+impl<'a> PhaseTicks<'a> {
+    const EVERY: u64 = 256;
+
+    fn new(meter: &'a StartupMeter, phase: StartupPhase) -> Self { Self { meter, phase, pending: 0 } }
+
+    fn one(&mut self) {
+        self.pending += 1;
+        if self.pending == Self::EVERY { self.flush(); }
+    }
+
+    fn flush(&mut self) {
+        if self.pending != 0 { self.meter.tick(self.phase, std::mem::take(&mut self.pending)); }
+    }
+}
+
+impl Drop for PhaseTicks<'_> {
+    fn drop(&mut self) { self.flush(); }
+}
+
 #[derive(Default)]
 struct Counters {
-    startup_prepared: AtomicU32,
-    startup_total: AtomicU32,
+    startup: StartupMeter,
     links: AtomicU64,
     waits: AtomicU64,
     misses: AtomicU64,
@@ -524,6 +616,46 @@ pub(super) fn check_startup_operands(u: &Unit, b: &Bridge, bytes: &[u8]) {
     reject(bad, fast.page.inputs);
 }
 
+/// The tail links a whole image of bodies, few of which ever run. All they keep of their
+/// index entries and certificates is a handle: what the pass decoded goes back, and an edit
+/// that asks for the reads decodes the same certificate from the mapping.
+#[cfg(test)]
+pub(super) fn check_settled_prelink(u: &mut Unit, root: &std::path::Path) {
+    let gate = u.hydrate.clone();
+    let b = gate.pool_bridge().unwrap();
+    let d = lookup(b).unwrap();
+    let inflated = |d: &Demand| d.fast.as_ref().unwrap().page.image().unwrap().decoded_bytes();
+    let tail: Vec<_> = (0..b.slot_count() as u32).filter(|&id| b.mapped_o3(id) && b.installed(id).is_none()).collect();
+    assert!(tail.len() > 60);
+    let peak = Arc::new(AtomicU64::new(0));
+    let (seen, demand) = (peak.clone(), Arc::downgrade(&d));
+    *d.hook.lock().unwrap() = Some(Arc::new(move |phase| if phase == "sync" {
+        seen.fetch_max(inflated(&demand.upgrade().unwrap()) as u64, Ordering::Relaxed);
+    }));
+    let previous = FIRST_PRESENT.swap(true, Ordering::AcqRel);
+    // SAFETY: the isolated test pins the private Unit through this synchronous run.
+    unsafe { prepare_prelink_with_cohort(u, PrelinkOrder::Observed, Some(root)) }.unwrap().after_present.unwrap()();
+    FIRST_PRESENT.store(previous, Ordering::Release);
+    *d.hook.lock().unwrap() = None;
+    assert!(peak.load(Ordering::Relaxed) > 0, "the pass reads through the inflated blocks");
+    assert_eq!(inflated(&d), 0, "the pass is over");
+    let linked: Vec<_> = tail.iter().map(|&id| (id, b.installed(id).expect("background O3 winner"))).collect();
+    assert_eq!(linked.iter().map(|(_, hit)| hit.object.decoded_bytes()).sum::<usize>(), 0);
+    let mut decoded = 0;
+    for (id, hit) in linked {
+        let entry = hit.object.entry().unwrap();
+        let proof = &hit.object.proof;
+        assert_eq!((proof.digest(), proof.summary_digest()), (entry.cert_digest, entry.dep_summary_digest));
+        assert_eq!(hit.object.decoded_bytes(), 0, "naming a body's entry decodes nothing");
+        let again = cert::CertRecord::open(&proof.encode(), &entry.cert_digest).unwrap();
+        assert_eq!(&again, proof);
+        assert!(again.proves(&entry, &b.symbol(id).unwrap(), &*d.facts));
+        decoded += proof.decoded_bytes();
+    }
+    eprintln!("settled prelink: {} bodies, {decoded} bytes of certificates and {} of blocks went back", tail.len(), peak.load(Ordering::Relaxed));
+    assert!(decoded > tail.len() * std::mem::size_of::<cert::Cert>());
+}
+
 #[cfg(test)]
 pub(super) fn check_startup_rollback(u: &mut Unit, n: usize, root: &std::path::Path) {
     use os::mem::inject::{self, Op};
@@ -566,7 +698,8 @@ pub(super) fn check_startup_rollback(u: &mut Unit, n: usize, root: &std::path::P
     FIRST_PRESENT.store(false, Ordering::Release);
     let launch = prepare(u);
     launch.task.unwrap()();
-    assert_eq!(startup_progress(&gate), Some((n as u32, n as u32)));
+    let units = n as u32 * StartupPhase::SLOT as u32;
+    assert_eq!(startup_progress(&gate), Some((units, units)));
     launch.after_present.unwrap()();
     assert_eq!(cold_blocks(b), cold);
     assert!(tail.iter().all(|&id| b.installed(id).is_none()));
@@ -629,13 +762,14 @@ pub fn stats(gate: &HydrateGate) -> Option<Stats> {
         installs: c.installs.load(Ordering::Relaxed) })
 }
 
-/// Completed bodies in the startup stream. Publication still happens as one
-/// group after mapping. A splash tick can skip a contended sample.
+/// Weighted (done, total) through every step of the startup pack, and
+/// through a whole-pool prelink after it (`--prelink=all`). It only moves
+/// forward and reaches total as the last body publishes. A splash tick can
+/// skip a contended sample.
 pub fn startup_progress(gate: &HydrateGate) -> Option<(u32, u32)> {
     let key = lease_key(gate.pool_bridge()?);
     let d = directory().try_lock().ok()?.get(&key)?.upgrade()?;
-    let total = d.counts.startup_total.load(Ordering::Acquire);
-    (total != 0).then(|| (d.counts.startup_prepared.load(Ordering::Relaxed), total))
+    d.counts.startup.snapshot()
 }
 
 /// Device handoff between pack streams. A concurrent reader keeps its own
@@ -667,9 +801,28 @@ pub(super) fn on_ui_thread() -> bool {
     tid != 0 && current_thread_id() == tid
 }
 
-fn can_probe() -> bool {
-    !owner::is_owner() && front_reads_held() == 0 && FRONT_RW.try_read().is_ok()
-        && !PROBING.try_with(|p| p.get()).unwrap_or(true)
+fn can_probe() -> bool { probe_refusal().is_none() }
+
+/// Why this thread cannot probe now: `Busy` while another thread holds the front's write lock
+/// (a crate load, a reload, a unit's teardown), `Never` where the thread itself is in the way
+/// (the owner, a held front read, a probe further up its stack).
+fn probe_refusal() -> Option<ProbeRefusal> {
+    if owner::is_owner() || front_reads_held() != 0 || PROBING.try_with(|p| p.get()).unwrap_or(true) {
+        return Some(ProbeRefusal::Never);
+    }
+    FRONT_RW.try_read().is_err().then_some(ProbeRefusal::Busy)
+}
+
+/// Why a probe linked nothing. `Busy` passes: the process is between states a probe must not
+/// link across (a front write, a patch or reload, a moving source read), or another caller's
+/// flight for the slot ended without a body. `Never` stays: the slot has no body here, the link
+/// failed, or the run is stopping.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ProbeRefusal { Busy, Never }
+
+/// A patch or reload is open, or opened since `epoch`: a refused link may succeed after it.
+fn patching_since(epoch: u64) -> bool {
+    patch_epoch() != epoch || PATCH_OPEN.load(Ordering::Acquire) || RELOADING.load(Ordering::Acquire) != 0
 }
 
 pub(super) fn may_wait() -> bool {
@@ -695,11 +848,17 @@ impl Drop for Probe {
 struct Claim<'a> {
     demand: &'a Demand,
     key: (u32, u32),
+    ui: bool,
 }
 
 impl Drop for Claim<'_> {
     fn drop(&mut self) {
-        let flight = self.demand.flights.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.key).unwrap();
+        let background = &self.demand.background;
+        if self.ui { background.ui_demand_ns.store(wall_ns().max(1), Ordering::Release); }
+        let mut flights = self.demand.flights.lock().unwrap_or_else(|e| e.into_inner());
+        let flight = flights.remove(&self.key).unwrap();
+        if flights.is_empty() { background.demand_active.store(false, Ordering::Release); }
+        drop(flights);
         if let Some(flight) = flight {
             *flight.done.lock().unwrap_or_else(|e| e.into_inner()) = true;
             flight.wake.notify_all();
@@ -758,6 +917,15 @@ struct Linked {
     name: Option<String>,
 }
 
+impl Linked {
+    fn references(&self, refs: &mut RefList, symbols: impl Iterator<Item = code_mem::SymbolRef>) {
+        refs.clear();
+        refs.slots.extend_from_slice(&self.object.references);
+        for &taken in &self.object.links.taken { refs.slot(taken, true); }
+        for target in symbols { target.record(refs); }
+    }
+}
+
 /// Why a cold link stopped. A body that does not exist or is not this receiver's is a genuine
 /// miss; anything else leaves the candidate for the frontend's own attempt.
 #[derive(Debug)]
@@ -796,7 +964,7 @@ impl Demand {
         if let Some(h) = hook { h(phase); }
     }
 
-    /// Only callback preparation needs reverse lookup by data identity.
+    /// Callback preparation and reload need reverse lookup by data identity.
     /// Keep a cancelled attempt retryable, even across concurrent schedules.
     fn initializer(&self, id: Id) -> Result<&Data> {
         if self.data.get().is_none() {
@@ -868,7 +1036,7 @@ impl Demand {
     // Workers authenticate descriptors and resolve slab addresses. Only the
     // owner can intern receiver symbols and allocate diagnostic site numbers.
     fn image_local(&self, image: &crate::cache::pool_index::MappedImage, b: &Bridge, object: &mut Object,
-        key: Id, desc: Desc, placed: Option<&FastDataMap>) -> Result<ImageLocal> {
+        key: Id, desc: Desc, placed: Option<(usize, &FastDataMap)>) -> Result<ImageLocal> {
         let images = b.boot.storage.images.as_ref();
         Ok(match desc {
             Desc::TierRec { slot, field } => {
@@ -877,15 +1045,13 @@ impl Demand {
                 ImageLocal::Tier(id, field)
             }
             Desc::Made(id) | Desc::Data(id) | Desc::Static(id) | Desc::StaticAddr(id) | Desc::Rw(id) => {
-                let at = object.data.bind(images, object.domain, id)?;
-                // bind checked this identity, domain and slab. An ordinal
-                // already supplies the exact row of the same pinned table.
-                let (size, align) = if let Some(item) = placed {
+                let (at, size, align) = if let Some((index, item)) = placed {
                     if item.data_id != id { return Err(bad("image ordinal")); }
-                    (item.size, item.align)
+                    (object.data.bind_at(images, object.domain, index, id)?, item.size, item.align)
                 } else {
+                    let at = object.data.bind(images, object.domain, id)?;
                     let item = images.and_then(|m| m.image(object.domain, id)).ok_or(bad("image object"))?;
-                    (item.size, item.align)
+                    (at, item.size, item.align)
                 };
                 if matches!(desc, Desc::Made(_)) { object.links.makes.push(at); }
                 if matches!(desc, Desc::StaticAddr(_)) && !self.absolute.contains(&id) { return Err(bad("absolute static")); }
@@ -958,8 +1124,9 @@ impl Demand {
         -> std::result::Result<Piece<'static>, Miss> {
         let links = |reads: &[cert::CertRead]| pool_link::proof_links(b, reads).map_err(|e| Miss::Failed("dependencies", e));
         let (proof, links) = if let Some(fast) = &self.fast {
-            let (proof, reads) = fast.page.verify(id, sym, self.facts.as_ref()).map_err(|e| Miss::Failed("certificate", e.into()))?;
-            (proof, links(&reads)?)
+            let proof = fast.page.verify(id, sym, self.facts.as_ref()).map_err(|e| Miss::Failed("certificate", e.into()))?;
+            let links = links(proof.reads())?;
+            (proof, links)
         } else {
             let proof = &self.proofs[&entry.cert_digest];
             (proof.clone(), links(proof.reads())?)
@@ -1075,10 +1242,21 @@ impl Demand {
         let u = unsafe { &mut *up };
         let Some(slot) = self.available(u, b, id, epoch, object) else { return false };
         let published = Bridge::publish_at(u, id, sym, slot.version, object.clone(), answers, cause, |u, id| {
-            let mut bodies = [(id, slot, linked)];
-            let stamp = Self::register(u, &mut bodies, refs);
-            let [(_, slot, linked)] = bodies;
-            self.release(u, id, slot, linked, cause, stamp);
+            let _kept = crate::zone_alloc::kept();
+            let stamp = Unit::first_code_timestamp();
+            let ms = crate::clock::ms_since_start() as u32;
+            let mut body = linked;
+            let object = &body.object;
+            body.references(refs, object.links.symbols.iter().filter_map(|&s| code_mem::SymbolRef::of(s, &u.syms)));
+            let verdict = object.verdict();
+            // The PC table and tier locks must be disjoint and both released before dispatch.
+            let mut code = u.code.write().unwrap_or_else(|e| e.into_inner());
+            code.install_body(body.at, body.len, id, body.unwind.take(), body.part.take(),
+                body.kind, verdict.mode == LoweringMode::Plain, Some(&object.links.inlined), None, None, ms);
+            code.note_pool_refs(body.at, refs);
+            drop(code);
+            u.code_groups.lock().unwrap_or_else(|e| e.into_inner()).pool_tiers.insert(body.at, verdict);
+            self.release(u, id, slot, body, cause, stamp);
         });
         if published { Self::after_install(u, b, id); }
         published
@@ -1101,32 +1279,6 @@ impl Demand {
         Some(slot)
     }
 
-    fn register(u: &Unit, bodies: &mut [(u32, InitialVersion, Linked)], refs: &mut RefList) -> u64 {
-        let _kept = crate::zone_alloc::kept();
-        let stamp = Unit::first_code_timestamp();
-        let ms = crate::clock::ms_since_start() as u32;
-        // Keep the table locks disjoint. Release both before changing
-        // dispatch words or attaching aliases.
-        let mut code = u.code.write().unwrap_or_else(|e| e.into_inner());
-        if bodies.len() > 1 { code.reserve_prelinked(bodies.len(), 0); }
-        for (id, _, body) in bodies.iter_mut() {
-            let object = &body.object;
-            refs.clear();
-            refs.slots.extend_from_slice(&object.references);
-            for &taken in &object.links.taken { refs.slot(taken, true); }
-            for &s in &object.links.symbols { refs.sym_ref(s, &u.syms); }
-            let verdict = object.verdict();
-            code.install_body(body.at, body.len, *id, body.unwind.take(), body.part.take(),
-                body.kind, verdict.mode == LoweringMode::Plain, Some(&object.links.inlined), None, None, ms);
-            code.note_pool_refs(body.at, refs);
-        }
-        drop(code);
-        let mut groups = u.code_groups.lock().unwrap_or_else(|e| e.into_inner());
-        if bodies.len() > 1 { groups.pool_tiers.reserve(bodies.len()); }
-        for (_, _, body) in bodies { groups.pool_tiers.insert(body.at, body.object.verdict()); }
-        stamp
-    }
-
     fn release(&self, u: &mut Unit, id: u32, slot: InitialVersion, linked: Linked, cause: LinkCause, stamp: u64) {
         let Linked { at, len, object, name, .. } = linked;
         let _kept = crate::zone_alloc::kept();
@@ -1142,13 +1294,18 @@ impl Demand {
         f.set_compiled(true);
         if cause == LinkCause::Observed { f.set_ran_before(true, Ordering::Relaxed); }
         // A private domain may still be rolled back at its source fence.
-        if cause != LinkCause::Pending { pool_link::linked_tier(f, verdict.rank); }
+        if cause != LinkCause::Pending { pool_link::linked_tier(f, verdict.rank, u.aux); }
         u.note_first_code_at(id, stamp);
-        if !u.aux && cause == LinkCause::Demand {
+        if u.aux && cause == LinkCause::Demand {
+            // A pooled child's own launch order: its startup cohort for the next launch
+            // (StartupCohort::capture). The run's order and present window are the program's.
+            crate::zone_alloc::kept_with(|| u.start_order.push(id));
+        } else if cause == LinkCause::Demand {
             // Snapshot before the next install so a busy UI cannot
             // turn an idle-delayed cohort save into a whole session.
-            if self.settled.get().is_none() && crate::postframe::FRAMES.load(Ordering::Relaxed) >= 5 {
-                let _ = self.settled.set(u.start_order.len());
+            if StartupCohort::settled() {
+                self.settled.get_or_init(|| u.start_order.len());
+                if let Some(session) = self.background.session.get() { session.note(id); }
             }
             order_install(u, id);
             if !object.links.body_calls.is_empty() { crate::harness::reach::note(id, object.links.body_calls.iter().copied()); }
@@ -1256,13 +1413,26 @@ impl Demand {
     }
 
     unsafe fn probe(&self, up: *mut Unit, b: &Arc<Bridge>, requested: u32) -> Option<u64> {
-        if requested as usize >= b.slot_count() { return None; }
+        self.try_probe(up, b, requested).ok()
+    }
+
+    /// `probe`, saying why it linked nothing.
+    unsafe fn try_probe(&self, up: *mut Unit, b: &Arc<Bridge>, requested: u32) -> std::result::Result<u64, ProbeRefusal> {
+        use ProbeRefusal::{Busy, Never};
+        if requested as usize >= b.slot_count() { return Err(Never); }
         let id = b.physical(requested);
-        let sym = b.symbol(id)?;
+        let sym = b.symbol(id).ok_or(Never)?;
         let epoch = patch_epoch();
-        if self.cancel.cancelled() || !can_probe() || (*up).pool_call_stopped()
-            || (&*up).hydrate.state() == HydrateState::Failed || (&*up).hydrate.is_ready() && (&*up).hydrate.runtime_missing()
-            || !b.boot.current.try_read().is_ok_and(|s| *s == b.boot.launch.source) { return None; }
+        if self.cancel.cancelled() || (*up).pool_call_stopped()
+            || (&*up).hydrate.state() == HydrateState::Failed || (&*up).hydrate.is_ready() && (&*up).hydrate.runtime_missing() {
+            return Err(Never);
+        }
+        if let Some(refusal) = probe_refusal() { return Err(refusal); }
+        match b.boot.current.try_read() {
+            Ok(source) if *source == b.boot.launch.source => {}
+            Ok(_) => return Err(Never),
+            Err(_) => return Err(Busy),
+        }
         PROBING.with(|p| p.set(true));
         let _probe = Probe;
         let _kept = crate::zone_alloc::kept();
@@ -1272,8 +1442,8 @@ impl Demand {
         let _time = DemandTime(since);
         let ui = on_ui_thread();
         let mut flights = self.flights.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(at) = installed(&*up, b, requested) { return Some(at); }
-        let key = (id, self.slots.get(&(*up).slots, id)?.version);
+        if let Some(at) = installed(&*up, b, requested) { return Ok(at); }
+        let key = (id, self.slots.get(&(*up).slots, id).ok_or(Never)?.version);
         if let Some(waiters) = flights.get_mut(&key) {
             // The common case has no waiter and needs no wakeup state.
             let f = waiters.get_or_insert_with(Arc::default).clone();
@@ -1285,11 +1455,12 @@ impl Demand {
             self.checkpoint("join");
             let mut done = f.done.lock().unwrap_or_else(|e| e.into_inner());
             while !*done { done = f.wake.wait(done).unwrap_or_else(|e| e.into_inner()); }
-            return installed(&*up, b, requested);
+            return installed(&*up, b, requested).ok_or(Busy);
         }
         flights.insert(key, None);
+        if flights.len() == 1 { self.background.demand_active.store(true, Ordering::Release); }
         drop(flights);
-        let _claim = Claim { demand: self, key };
+        let _claim = Claim { demand: self, key, ui };
         #[cfg(test)]
         self.checkpoint("claim");
         self.counts.links.fetch_add(1, Ordering::Relaxed);
@@ -1311,7 +1482,8 @@ impl Demand {
         let published = match committed {
             Ok(published) => published,
             Err(miss) => {
-                if (&*up).session.options.verbose {
+                // A pooled child has no front to fall back to: its refusal ends its run.
+                if (&*up).session.options.verbose || (*up).aux {
                     let name = b.binding(sym).map(|row| row.name.into_owned()).unwrap_or_default();
                     match &miss {
                         Miss::Failed(phase, cause) => eprintln!("relax pool: demand slot {id} {name} refused: Failed ({phase}, {cause:?})"),
@@ -1319,15 +1491,18 @@ impl Demand {
                     }
                 }
                 if matches!(miss, Miss::NoCandidate | Miss::Stale) { obs.inc_genuine_misses(1); }
+                let refusal = if matches!(miss, Miss::Stale) && patching_since(epoch) { Busy } else { Never };
                 if !(*up).aux { obs.record_decision(id, ObsDecision::Rejected(miss.decision())); }
-                return None;
+                return Err(refusal);
             }
         };
-        if self.cancel.cancelled() || (*up).pool_call_stopped() { return None; }
+        if self.cancel.cancelled() || (*up).pool_call_stopped() { return Err(Never); }
         if !published && b.installed(id).is_none() && !(*up).aux {
             obs.record_decision(id, ObsDecision::Rejected(RejectionReason::CertificateStale));
         }
-        installed(&*up, b, requested)
+        // An unpublished body another caller did not install either: refused for a patch or
+        // reload that passes, else for good.
+        installed(&*up, b, requested).ok_or(if published || patching_since(epoch) { Busy } else { Never })
     }
 }
 
@@ -1438,11 +1613,14 @@ impl PrelinkWindow {
         if size == 0 || u.lean_now() || u.pool_stopped() { return None; }
         // The sealed band first, from a whole page where pages seal: `prelink` rounds each
         // batch's share up to them.
-        if let Some(PoolTarget::Window { next, end, used, seal }) = u.sealed_window() {
-            if let Some(base) = code_mem::try_bump(next, size, u.seal_granule(), end) {
-                used.fetch_add(size, Ordering::Relaxed);
-                return Some(Self { base, end: base + size, used: AtomicU64::new(0), seal });
-            }
+        let take = |target| {
+            let PoolTarget::Window { next, end, used, seal } = target else { return None };
+            let base = code_mem::try_bump(next, size, u.seal_granule(), end)?;
+            used.fetch_add(size, Ordering::Relaxed);
+            Some(Self { base, end: base + size, used: AtomicU64::new(0), seal })
+        };
+        if let Some(w) = u.sealed_window().and_then(take).or_else(|| u.upper_window(size).and_then(take)) {
+            return Some(w);
         }
         let PoolTarget::Window { next, end, used, .. } = u.pool_window() else { return None };
         // Leave the code window's normal first-code margin in place, even
@@ -1533,15 +1711,26 @@ struct PrelinkPlan {
     start: Vec<u32>,
     cause: LinkCause,
     cohort: Cohort,
+    /// Then every other pooled body, before entry (`--prelink=all`).
+    whole: bool,
 }
+
+static PRELINK_ALL: AtomicBool = AtomicBool::new(false);
+
+/// `--prelink=all` (RELAX_PRELINK_ALL=1): a desktop launch from a precompiled
+/// pool links every pooled body before entry, under the startup progress, so
+/// no call after the first frame links on demand. Live edits still compile.
+pub fn set_prelink_all(on: bool) { PRELINK_ALL.store(on, Ordering::Relaxed); }
+
+pub fn prelink_all() -> bool { PRELINK_ALL.load(Ordering::Relaxed) }
 
 /// The page's startup cohort in a prelink.
 enum Cohort {
     None,
     Prefix(u32),
     /// Once the prefix is installed and the first frame is visible, the
-    /// remaining O3 winners can link without becoming startup evidence.
-    AfterPresent(u32),
+    /// remaining winners can link without becoming startup evidence.
+    AfterPresent(u32, std::path::PathBuf, EarlyPrelink),
     /// A desktop run's file, read off the launch and taken in call order beside the start order.
     File(std::path::PathBuf),
     /// A device's loaded cohort, the whole prelink: frame-sorted, so each
@@ -1601,7 +1790,8 @@ pub unsafe fn prepare_prelink(up: *mut Unit, order: PrelinkOrder) -> Option<impl
 pub struct CohortPrelink<F> {
     /// The cohort alone when one is kept, else the launch order. None: nothing to link.
     pub task: Option<F>,
-    /// Device-only speculation. Run off the owner on a background worker.
+    /// Device-only speculation. Run off the owner on a background worker
+    /// or drop before waiting for the prelink. Capture is independent.
     pub after_present: Option<F>,
     /// The kept cohort's slots this prelink links. 0: none kept yet.
     pub cohort: usize,
@@ -1612,7 +1802,7 @@ pub struct CohortPrelink<F> {
 /// An embedded host's prelink with the page's startup cohort under
 /// `cohort_root` (`<root>/startup/<app>.order`). A kept cohort is the whole
 /// startup task, frame-sorted on all image workers. Without one this uses
-/// `prepare_prelink`'s order. A separate task can link the remaining O3
+/// `prepare_prelink`'s order. A separate task can link the remaining
 /// bodies after presentation without extending the Unit's start order.
 ///
 /// SAFETY: the caller keeps the Unit pinned until all run threads exit.
@@ -1623,20 +1813,22 @@ pub unsafe fn prepare_prelink_with_cohort(up: *mut Unit, order: PrelinkOrder, co
     let fast = d.fast.as_ref()?;
     // The run's own demand installs follow the launch's order in the Unit's.
     let record = cohort_root.map(|root| StartupCohort {
-        path: cohort::path(root, &b.boot.launch.seal.key), from: u.start_order.len() });
+        path: cohort::path(root, &b.boot.launch.seal.key), from: u.start_order.len(),
+        session: d.background.session.get_or_init(|| Arc::new(InteractiveDemand::new(b.slot_count()))).clone(),
+        early_ready: Arc::new(AtomicBool::new(false)) });
     let prefix = fast.page.image().and_then(|i| i.launch().ok()).map_or(0, |l| l.head.startup_slot_count);
     let kept = record.as_ref().filter(|_| prefix == 0).map(|r| cohort::load(&r.path, &fast.identity, b.slot_count() as u32)).unwrap_or_default();
     let cohort = kept.len().max(prefix as usize);
     // Capture only pinned handles here. Even the scan for eligible rows
     // must wait for presentation: it faults the cold index into memory.
-    let tail = record.as_ref().map(|_| PrelinkPlan { b: b.clone(), d: d.clone(), start: Vec::new(),
-        cause: LinkCause::Predicted, cohort: Cohort::AfterPresent(prefix) });
+    let tail = record.as_ref().map(|r| PrelinkPlan { b: b.clone(), d: d.clone(), start: Vec::new(),
+        cause: LinkCause::Predicted, cohort: Cohort::AfterPresent(prefix, r.path.clone(), EarlyPrelink(r.early_ready.clone())), whole: false });
     let plan = if prefix != 0 {
-        Some(PrelinkPlan { b, d, start: Vec::new(), cause: LinkCause::Observed, cohort: Cohort::Prefix(prefix) })
+        Some(PrelinkPlan { b, d, start: Vec::new(), cause: LinkCause::Observed, cohort: Cohort::Prefix(prefix), whole: false })
     } else if kept.is_empty() {
         launch_plan(u, b, d, order, false)
     } else {
-        Some(PrelinkPlan { b, d, start: Vec::new(), cause: LinkCause::Observed, cohort: Cohort::Sorted(kept) })
+        Some(PrelinkPlan { b, d, start: Vec::new(), cause: LinkCause::Observed, cohort: Cohort::Sorted(kept), whole: false })
     };
     // SAFETY: both tasks are covered by the caller's launch pin.
     let prepare = |plan| unsafe { prelink(up, plan, None, &NeverCancel) };
@@ -1648,7 +1840,7 @@ pub unsafe fn prepare_prelink_with_cohort(up: *mut Unit, order: PrelinkOrder, co
 fn launch_plan(u: &Unit, b: Arc<Bridge>, d: Arc<Demand>, order: PrelinkOrder, pending: bool) -> Option<PrelinkPlan> {
     if let Some(n) = d.fast.as_ref()?.page.image().and_then(|i| i.launch().ok()).map(|l| l.head.startup_slot_count).filter(|n| *n != 0) {
         let cause = if pending { LinkCause::Pending } else { LinkCause::Observed };
-        return Some(PrelinkPlan { b, d, start: Vec::new(), cause, cohort: Cohort::Prefix(n) });
+        return Some(PrelinkPlan { b, d, start: Vec::new(), cause, cohort: Cohort::Prefix(n), whole: false });
     }
     let observed = u.observed_startup();
     let (cause, start) = if pending {
@@ -1659,19 +1851,83 @@ fn launch_plan(u: &Unit, b: Arc<Bridge>, d: Arc<Demand>, order: PrelinkOrder, pe
         (LinkCause::Predicted, &u.start_order[..])
     } else { return None };
     if start.is_empty() { return None; }
-    Some(PrelinkPlan { b, d, start: start.to_vec(), cause, cohort: Cohort::None })
+    Some(PrelinkPlan { b, d, start: start.to_vec(), cause, cohort: Cohort::None, whole: false })
 }
 
-/// SAFETY: keep the Unit pinned until the task returns. A pending launch
-/// owns its private selection list until the host commits or rolls it back.
-pub(super) unsafe fn stage_prelink<'a>(up: *mut Unit, order: PrelinkOrder,
-    pending: Option<&'a mut Vec<(u32, relax_pool_wire::TierRank)>>, stop: &'a (dyn Cancel + Sync))
-    -> Option<impl FnOnce() + Send + 'a> {
+/// A pending child domain's prelink before entry: its sealed startup pack (Pack 0: the
+/// compulsory roots and the build's startup closure), then the startup cohort its last launch
+/// kept under `cohort_root`, else its observed order. Every other body links on the child's own
+/// demand (`child_demand`) or in its tail after its first frame (`ChildSettle`).
+///
+/// SAFETY: the pending launch pins its private Unit through this call and owns its private
+/// selection list until the host commits or rolls it back.
+pub(super) unsafe fn prelink_pending_child(up: *mut Unit, cohort_root: Option<&std::path::Path>,
+    pending: &mut Vec<(u32, relax_pool_wire::TierRank)>, stop: &(dyn Cancel + Sync)) {
     let u = &*up;
-    let (b, d) = fast_demand(u)?;
-    let plan = launch_plan(u, b, d, order, pending.is_some())?;
-    // SAFETY: as for this function.
-    unsafe { prelink(up, plan, pending, stop) }
+    let Some((b, d)) = fast_demand(u) else { return };
+    let Some(fast) = d.fast.as_ref() else { return };
+    let prefix = fast.page.image().and_then(|i| i.launch().ok()).map_or(0, |l| l.head.startup_slot_count);
+    let kept = cohort_root.map(|root| cohort::load_resolved(&cohort::path(root, &b.boot.launch.seal.key),
+        &fast.identity, b.slot_count() as u32, |sym| b.slot(sym))).unwrap_or_default();
+    let mut plans = Vec::with_capacity(2);
+    if prefix != 0 {
+        plans.push(PrelinkPlan { b: b.clone(), d: d.clone(), start: Vec::new(), cause: LinkCause::Pending,
+            cohort: Cohort::Prefix(prefix), whole: false });
+    }
+    if !kept.is_empty() {
+        plans.push(PrelinkPlan { b, d, start: Vec::new(), cause: LinkCause::Pending, cohort: Cohort::Sorted(kept), whole: false });
+    } else if prefix == 0 {
+        plans.extend(launch_plan(u, b, d, PrelinkOrder::Observed, true));
+    }
+    for plan in plans {
+        if stop.cancelled() { return; }
+        // SAFETY: as for this function; each task returns before the next starts.
+        if let Some(task) = unsafe { prelink(up, plan, Some(&mut *pending), stop) } { task(); }
+    }
+}
+
+/// A pooled child's work after its first frame, prepared before its entry (the program's
+/// after-present tail, for a child): keep the demand its startup linked as its next launch's
+/// cohort, then link the bodies it has not reached on spare cores, yielding to its own calls.
+pub(crate) struct ChildSettle {
+    record: Option<StartupCohort>,
+    tail: PrelinkPlan,
+}
+
+impl ChildSettle {
+    /// Before the child's entry: its own demand from here on is its startup.
+    pub(crate) fn prepare(u: &Unit, cohort_root: Option<&std::path::Path>) -> Option<Self> {
+        if !u.pooled_child() { return None; }
+        let (b, d) = fast_demand(u)?;
+        let prefix = d.fast.as_ref()?.page.image().and_then(|i| i.launch().ok()).map_or(0, |l| l.head.startup_slot_count);
+        let early = Arc::new(AtomicBool::new(false));
+        let path = cohort_root.map(|root| cohort::path(root, &b.boot.launch.seal.key));
+        let record = path.clone().map(|path| StartupCohort { path, from: u.start_order.len(), early_ready: early.clone(),
+            session: d.background.session.get_or_init(|| Arc::new(InteractiveDemand::new(b.slot_count()))).clone() });
+        let tail = PrelinkPlan { b, d, start: Vec::new(), cause: LinkCause::Predicted,
+            cohort: Cohort::AfterPresent(prefix, path.unwrap_or_default(), EarlyPrelink(early)), whole: false };
+        Some(Self { record, tail })
+    }
+
+    /// After the child's first frame and a quiet interval (domain.rs): keep its startup demand,
+    /// then link the rest in the background until done or `stop`.
+    ///
+    /// SAFETY: the caller keeps the child's Unit pinned until this returns.
+    pub(crate) unsafe fn run(self, up: *mut Unit, stop: &(dyn Cancel + Sync)) {
+        let Self { record, tail } = self;
+        if stop.cancelled() { return; }
+        if let Some(record) = &record {
+            // SAFETY: as for this function.
+            match unsafe { record.capture(up, CaptureWindow::Startup(record.from), &[], stop, || !stop.cancelled()) } {
+                Ok((0, _)) => {}
+                Ok((added, startup)) => eprintln!("relax pool: child startup cohort +{added}, startup={startup}"),
+                Err(e) => eprintln!("relax pool: child startup cohort not kept ({e})"),
+            }
+        }
+        if stop.cancelled() { return; }
+        // SAFETY: as for this function.
+        if let Some(task) = unsafe { prelink(up, tail, None, stop) } { task(); }
+    }
 }
 
 /// The desktop run's prelink: the page's startup cohort beside the
@@ -1687,7 +1943,8 @@ pub(crate) unsafe fn prepare_startup_prelink(u: &mut Unit, callbacks: &[u32]) ->
     let remaining = u.start_order.split_off(u.observed_startup_len);
     u.pool_order_len = u.start_order.len();
     if d.fast.as_ref()?.page.image().is_some_and(|i| i.launch().is_ok_and(|l| l.head.startup_slot_count != 0)) {
-        let plan = launch_plan(u, b, d, PrelinkOrder::Observed, false)?;
+        let mut plan = launch_plan(u, b, d, PrelinkOrder::Observed, false)?;
+        plan.whole = prelink_all();
         // SAFETY: the desktop run pins the Unit for the worker lifetime.
         return unsafe { prelink(u, plan, None, &NeverCancel) };
     }
@@ -1702,8 +1959,9 @@ pub(crate) unsafe fn prepare_startup_prelink(u: &mut Unit, callbacks: &[u32]) ->
         && observed.iter().all(|&id| b.installed(b.physical(id)).is_some());
     let cause = if predict { LinkCause::Predicted } else { LinkCause::Observed };
     let start = if predict { remaining } else { observed.clone() };
-    if start.is_empty() && !cohort_file.is_file() { return None; }
-    let plan = PrelinkPlan { b, d, start, cause, cohort: Cohort::File(cohort_file) };
+    let whole = prelink_all();
+    if start.is_empty() && !cohort_file.is_file() && !whole { return None; }
+    let plan = PrelinkPlan { b, d, start, cause, cohort: Cohort::File(cohort_file), whole };
     // SAFETY: as for this function.
     unsafe { prelink(u, plan, None, &NeverCancel) }
 }
@@ -1721,6 +1979,7 @@ struct StartupScratch {
     uses: Vec<pool_link::FunctionUse>,
 }
 
+#[derive(Default)]
 struct StartupFrame {
     records: Vec<(u32, FrameLocator, Option<(Arc<SplitRecord>, usize)>)>,
 }
@@ -1818,7 +2077,7 @@ impl Demand {
                         Operand::StaticAddr(_) if data.slab == FastDataReloc::RW => Desc::StaticAddr(key),
                         _ => return Err(bad("startup slab").into()),
                     };
-                    self.image_local(image, b, &mut object, key, desc, Some(data))?
+                    self.image_local(image, b, &mut object, key, desc, Some((n as usize, data)))?
                 }
                 Operand::Note(note) => ImageLocal::Note(note),
                 Operand::Site { file, path, pos, line, col, msg } => {
@@ -1845,8 +2104,9 @@ impl Demand {
 
     /// Stream one authenticated native pack. Keep final layout, branch
     /// islands, W^X and checked instruction synchronization in code_mem.
+    /// `tail`: progress units the caller links after the pack.
     fn startup_pack(&self, addr: usize, b: &Arc<Bridge>, table: &SlotTable, epoch: u64,
-        workers: usize, cause: LinkCause, cancel: &(dyn Cancel + Sync))
+        workers: usize, cause: LinkCause, tail: u64, cancel: &(dyn Cancel + Sync))
         -> std::result::Result<Vec<(u32, relax_pool_wire::TierRank)>, Miss> {
         let t0 = std::time::Instant::now();
         let fast = self.fast.as_ref().ok_or(Miss::NoCandidate)?;
@@ -1854,8 +2114,8 @@ impl Demand {
         let launch = image.launch()?;
         let n = launch.head.startup_slot_count;
         let rows = image.startup_rows(n)?;
-        self.counts.startup_prepared.store(0, Ordering::Relaxed);
-        self.counts.startup_total.store(n, Ordering::Release);
+        let meter = &self.counts.startup;
+        meter.begin(u64::from(n) * StartupPhase::SLOT + tail);
         let sealed = !image.startup.is_empty();
         if launch.head.seal != b.boot.launch.seal || !self.facts.attests_seal(&launch.head.seal)
             || self.facts.sealed_inputs() != Some(launch.head.sealed_inputs) || launch.head.sealed_inputs != fast.page.inputs {
@@ -1868,37 +2128,70 @@ impl Demand {
         let pack = fast.pack(&first)?;
         let tables = pack.directory.tables();
         if tables.record_count() != u64::from(n) { return Err(Error::CorruptFrame.into()); }
-        let mut frames: Vec<_> = (0..tables.frame_count()).map(|_| StartupFrame { records: Vec::new() }).collect();
-        let mut size = 0u64;
-        for id in 0..n {
-            if cancel.cancelled() { return Err(Error::Cancelled.into()); }
-            let row = rows.get(id as usize)?;
-            if row.slot_id != id || row.pack_idx != 0 || row.code_len == 0 {
-                return Err(Error::CorruptFrame.into());
+        // A split frame can straddle two worker ranges. Merge their
+        // record lists in slot order before lending each frame to a decoder.
+        let scan_rows = |range: std::ops::Range<u32>| -> std::result::Result<_, Miss> {
+            let _kept = crate::zone_alloc::kept();
+            let mut frames = Vec::<(u64, StartupFrame)>::new();
+            let mut add = |id, span: FrameLocator, split| {
+                if frames.last().is_none_or(|(index, _)| *index != span.frame_id) {
+                    frames.push((span.frame_id, StartupFrame::default()));
+                }
+                frames.last_mut().unwrap().1.records.push((id, span, split));
+            };
+            let mut size = 0u64;
+            let start = rows.get(range.start as usize)?.exec_off;
+            let mut ticks = PhaseTicks::new(meter, StartupPhase::Scan);
+            for id in range {
+                if cancel.cancelled() { return Err(Error::Cancelled.into()); }
+                ticks.one();
+                let row = rows.get(id as usize)?;
+                if row.slot_id != id || row.pack_idx != 0 || row.code_len == 0 {
+                    return Err(Error::CorruptFrame.into());
+                }
+                let loc = fast.page.locator(0, row.frame_id, row.raw_off, row.raw_len)?;
+                let spans = pack.directory.record_spans_at(u64::from(id), row.object_id, RecordKind::Fn, &loc)?;
+                if sealed {
+                    if row.exec_off < size { return Err(bad("startup overlap").into()); }
+                    size = row.exec_off.checked_add(u64::from(row.code_len) + u64::from(row.unwind_len))
+                        .filter(|&end| end <= launch.head.exec_len).ok_or(bad("startup bounds"))?;
+                } else {
+                    size = size.max(row.exec_off).checked_add(prelink_size(&fast.page.row(id)?)).ok_or(Error::RelayoutRequired)?;
+                }
+                let first = spans.clone().next().ok_or(Error::CorruptFrame)?;
+                if first.raw_len == row.raw_len {
+                    add(id, first, None);
+                    continue;
+                }
+                let parts = spans.clone().count();
+                let join = Arc::new(SplitRecord {
+                    parts: (0..parts).map(|_| OnceLock::new()).collect(), left: parts.into(),
+                });
+                for (i, span) in spans.enumerate() { add(id, span, Some((join.clone(), i))); }
             }
-            let loc = fast.page.locator(0, row.frame_id, row.raw_off, row.raw_len)?;
-            let spans = pack.directory.record_spans_at(u64::from(id), row.object_id, RecordKind::Fn, &loc)?;
-            if sealed {
-                if row.exec_off < size { return Err(bad("startup overlap").into()); }
-                size = row.exec_off.checked_add(u64::from(row.code_len) + u64::from(row.unwind_len))
-                    .filter(|&end| end <= launch.head.exec_len).ok_or(bad("startup bounds"))?;
-            } else {
-                size = size.max(row.exec_off).checked_add(prelink_size(&fast.page.row(id)?)).ok_or(Error::RelayoutRequired)?;
+            Ok((start, size, frames))
+        };
+        // Generic packs compute a running bound. Only sealed rows carry
+        // independent absolute offsets.
+        let per = if sealed { (n as usize).div_ceil(workers.max(1)) } else { n as usize };
+        let mut frames: Vec<_> = (0..tables.frame_count()).map(|_| StartupFrame::default()).collect();
+        let size = crate::pool::scope(|scope| -> std::result::Result<_, Miss> {
+            let scan_rows = &scan_rows;
+            let jobs: Vec<_> = (0..n).step_by(per).map(|first| {
+                scope.spawn(move || scan_rows(first..n.min(first.saturating_add(per as u32))))
+            }).collect();
+            let mut end = 0;
+            for job in jobs {
+                let (first, last, part) = job.join().map_err(|_| Error::CorruptFrame)??;
+                if first < end { return Err(bad("startup overlap").into()); }
+                end = last;
+                for (index, frame) in part {
+                    let dest = frames.get_mut(index as usize).ok_or(Error::CorruptFrame)?;
+                    if dest.records.is_empty() { *dest = frame; } else { dest.records.extend(frame.records); }
+                }
             }
-            let first = spans.clone().next().ok_or(Error::CorruptFrame)?;
-            if first.raw_len == row.raw_len {
-                frames[first.frame_id as usize].records.push((id, first, None));
-                continue;
-            }
-            let parts = spans.clone().count();
-            let join = Arc::new(SplitRecord {
-                parts: (0..parts).map(|_| OnceLock::new()).collect(), left: parts.into(),
-            });
-            for (i, span) in spans.enumerate() {
-                frames[span.frame_id as usize].records.push((id, span, Some((join.clone(), i))));
-            }
-        }
-        if sealed { size = launch.head.exec_len; }
+            Ok(if sealed { launch.head.exec_len } else { end })
+        })?;
         let window = startup_owner(cancel, || {
             // SAFETY: this is the owner, and the task pins the Unit.
             let u = unsafe { &*(addr as *const Unit) };
@@ -1913,6 +2206,7 @@ impl Demand {
             (Vec::new(), joins)
         }).collect();
         let scan = t0.elapsed();
+        meter.reach(StartupPhase::Scan, n.into());
         // A split record finishes on whichever worker receives its last
         // part. Write directly to its slot instead of copying whole decoded
         // objects through a producer-side reorder buffer.
@@ -1958,7 +2252,7 @@ impl Demand {
                 if piece.id != id || pieces[id as usize].set(piece).is_err() { return Err(Error::CorruptFrame.into()); }
                 prepared += 1;
             }
-            self.counts.startup_prepared.fetch_add(prepared, Ordering::Relaxed);
+            meter.tick(StartupPhase::Stream, prepared);
             Ok::<_, Miss>(())
         };
         crate::pool::scope(|scope| -> std::result::Result<(), Miss> {
@@ -1972,22 +2266,23 @@ impl Demand {
                 // MappedBytes pins immutable input through the scope. Fault the
                 // device mapping in file order, then lend frames to the pool.
                 // No chunk copies or waits for earlier, slower decoders.
-                if cfg!(feature = "makepados") {
-                    for page in bytes.chunks(os::mem::page_size() as usize) { std::hint::black_box(page[0]); }
-                    std::hint::black_box(bytes.last().copied());
-                }
+                if cfg!(feature = "makepados") { MappedImage::prefault_range(bytes); }
                 jobs.push(scope.spawn(move || prepare(frame, f.frame_id, bytes, buffer)));
             }
             for job in jobs { job.join().map_err(|_| Error::CorruptFrame)??; }
             Ok(())
         })?;
         let stream = t0.elapsed();
+        meter.reach(StartupPhase::Stream, n.into());
         let mut data = Vec::new();
+        let mut offsets = Vec::new();
         if sealed {
+            offsets.reserve(pieces.len());
             let mut end = 0u64;
             for (cell, row) in pieces.iter().zip(rows.iter()) {
                 let piece = cell.get().ok_or(Error::CorruptFrame)?;
                 let pos = row?.exec_off;
+                offsets.push(pos);
                 if end.checked_next_multiple_of(piece.align) != Some(pos) { return Err(bad("startup layout").into()); }
                 let extent = prelink_extent(piece.align, piece.code.len() as u64, piece.relocs.len() as u32);
                 end = pos.checked_add(extent).ok_or(Error::RelayoutRequired)?;
@@ -1998,7 +2293,6 @@ impl Demand {
                 }
             }
             if end != size { return Err(bad("startup extent").into()); }
-            image.check_startup()?;
             // Syms keeps a sorted address vector. Prepare one entry per
             // address off-owner, retaining the first binding in slot order.
             data.sort_by_key(|r| r.0);
@@ -2008,7 +2302,7 @@ impl Demand {
         }
         // A relocation can introduce an owner-local site or data symbol.
         // Register those together before the parallel linker derives PCs.
-        startup_owner(cancel, || {
+        let (symbols, ends) = startup_owner(cancel, || {
             if cancel.cancelled() { return Err(Miss::Stale); }
             if !self.facts.attests_seal(&launch.head.seal) || self.facts.sealed_inputs() != Some(fast.page.inputs) {
                 return Err(Error::AppSealMismatch.into());
@@ -2022,23 +2316,50 @@ impl Demand {
             if !data.is_empty() && u.syms.len().saturating_add(data.len()) < crate::syms::SYM_CAP {
                 u.syms.add_data_batch(std::mem::take(&mut data), |_, _| Vec::new());
             }
-            self.place_locals(u, pieces.iter_mut().filter_map(OnceLock::get_mut))
+            let mut ticks = PhaseTicks::new(meter, StartupPhase::Locals);
+            self.place_locals(u, pieces.iter_mut().filter_map(OnceLock::get_mut).inspect(|_| ticks.one()))?;
+            // Snapshot only the immutable reference targets. No worker
+            // borrows the Unit across a possible owner turn or hydration.
+            let mut symbols = Vec::new();
+            let mut ends = Vec::with_capacity(pieces.len() + 1);
+            ends.push(0);
+            for p in pieces.iter().filter_map(OnceLock::get) {
+                symbols.extend(p.object.links.symbols.iter().filter_map(|&id| code_mem::SymbolRef::of(id, &u.syms)));
+                ends.push(symbols.len());
+            }
+            Ok((symbols, ends))
         })?;
         let mut code = Vec::with_capacity(pieces.len());
         code.extend(pieces.iter().filter_map(OnceLock::get).map(Piece::code));
         let next = AtomicU64::new(window.base);
         let locals = t0.elapsed();
-        let batch = self.map(None, window.target(&next, window.end), &code, workers, cancel)?;
+        meter.reach(StartupPhase::Locals, n.into());
+        let target = window.target(&next, window.end);
+        let batch = if sealed {
+            crate::pool::scope(|scope| -> std::result::Result<_, Miss> {
+                let unique = scope.spawn(|| image.check_startup());
+                let batch = PoolBatch { code: &code, target, tls_key: Some(self.tls_key), tls_slow: Some(self.tls_slow),
+                    resume: Some(self.resume), separate_groups: None, strict_wx: true, workers };
+                let result = code_mem::link_startup_batch(&batch, &offsets, cancel);
+                unique.join().map_err(|_| Error::CorruptFrame)??;
+                let batch = result?;
+                #[cfg(test)]
+                self.checkpoint("sync");
+                Ok(batch)
+            })?
+        } else {
+            self.map(None, target, &code, workers, cancel)?
+        };
         let mapped = t0.elapsed();
+        meter.reach(StartupPhase::Map, n.into());
         drop(code);
-        // Hash each synchronized body on a worker and move its private
-        // object into the resident Arc. Nothing is visible before the join.
+        // Admission and the five sorted reference sets depend only on
+        // pinned image data and the symbol targets copied above.
         let mut linked = Vec::new();
         crate::pool::scope(|scope| -> std::result::Result<(), Miss> {
-            // Frame-sized jobs let faster cores take more of the hash work.
             let chunks = if workers > 1 { (tables.frame_count() as usize).max(workers) } else { 1 };
             let per = pieces.len().div_ceil(chunks);
-            let batch = &batch;
+            let (batch, symbols, ends) = (&batch, &symbols, &ends);
             let mut jobs = Vec::new();
             for part in pieces.chunks_mut(per) {
                 jobs.push(scope.spawn(move || -> std::result::Result<_, Miss> {
@@ -2047,9 +2368,15 @@ impl Demand {
                     for slot in part {
                         if cancel.cancelled() { return Err(Error::Cancelled.into()); }
                         let p = slot.take().ok_or(Error::CorruptFrame)?;
-                        let i = p.id as usize;
-                        out.push((p.sym, p.resident(batch, i)));
+                        let (id, sym) = (p.id, p.sym);
+                        let i = id as usize;
+                        let body = p.resident(batch, i);
+                        let ticket = b.admit(id, sym, body.object.clone(), &*self.facts).ok_or(Miss::Stale)?;
+                        let mut refs = RefList::default();
+                        body.references(&mut refs, symbols[ends[i]..ends[i + 1]].iter().copied());
+                        out.push((ticket, body, code_mem::CodeRefs::new(refs)));
                     }
+                    meter.tick(StartupPhase::Resident, out.len() as u64);
                     Ok(out)
                 }));
             }
@@ -2059,51 +2386,68 @@ impl Demand {
         drop(pieces);
         drop(buffers);
         let resident = t0.elapsed();
+        meter.reach(StartupPhase::Resident, n.into());
         let result = startup_owner(cancel, || {
             let _kept = crate::zone_alloc::kept();
             // SAFETY: the owner has exclusive access through this turn.
             let u = unsafe { &mut *(addr as *mut Unit) };
             let mut rows = Vec::with_capacity(n as usize);
             let mut bodies = Vec::with_capacity(n as usize);
-            for (id, (sym, body)) in (0..n).zip(linked.drain(..).flatten()) {
+            let mut admitted = PhaseTicks::new(meter, StartupPhase::Admit);
+            for (ticket, body, refs) in linked.drain(..).flatten() {
+                admitted.one();
+                let id = ticket.id();
                 if b.installed(id).is_some() { continue; }
                 let slot = self.available(u, b, id, epoch, &body.object).ok_or(Miss::Stale)?;
-                rows.push((id, sym, slot.version, body.object.clone()));
-                bodies.push((id, slot, body));
+                rows.push((ticket, slot.version));
+                bodies.push((slot, body, refs));
             }
+            drop(admitted);
+            meter.reach(StartupPhase::Admit, n.into());
             if cancel.cancelled() { return Err(Error::Cancelled.into()); }
-            // The producer can spend many frames away from the owner.
             // Recheck authority once at the publication boundary.
             if !self.facts.attests_seal(&b.boot.launch.seal) || self.facts.sealed_inputs() != Some(fast.page.inputs) {
                 return Err(Error::AppSealMismatch.into());
             }
-            if sealed {
-                // Publication requires resident fault-handler names. Use the
-                // pinned winner directly instead of looking it up by digest.
-                for &(id, sym, ..) in &rows {
-                    let winner = image.startup[id as usize].get().ok_or(Error::CorruptFrame)?;
-                    if winner.row.sym != sym { return Err(Error::CorruptFrame.into()); }
-                    let f = &mut u.fns[id as usize];
-                    if f.is_name_pending(Ordering::Acquire) {
-                        f.name = (!winner.name.is_empty()).then(|| winner.name.clone());
-                        f.set_name_pending(false, Ordering::Release);
-                    }
+            if !Bridge::publish_group(u, &rows, cause, cancel, |u| {
+                let stamp = Unit::first_code_timestamp();
+                let ms = crate::clock::ms_since_start() as u32;
+                // The checked window is disjoint and already in PC order.
+                // Register one contiguous run, then release both table locks
+                // before changing the first dispatch word.
+                let mut entries = Vec::with_capacity(rows.len());
+                for ((ticket, _), (_, body, refs)) in rows.iter().zip(&mut bodies) {
+                    let object = ticket.object();
+                    entries.push(code_mem::PoolEntry {
+                        at: body.at, len: body.len, id: ticket.id(), kind: body.kind,
+                        twin: object.verdict().mode == LoweringMode::Plain,
+                        unwind: body.unwind.take()?, part: body.part.take(),
+                        edges: Some((std::mem::take(refs), &object.links.inlined)),
+                    });
                 }
-            }
-            if cancel.cancelled() { return Err(Error::Cancelled.into()); }
-            if !Bridge::publish_group(u, &rows, &*self.facts, cause, cancel, |u| {
-                let stamp = Self::register(u, &mut bodies, &mut RefList::default());
+                let span = (batch.base, batch.base + batch.len);
+                let registered = u.code.write().unwrap_or_else(|e| e.into_inner()).add_pool_batch(span, entries, &[], ms);
+                if let Err(why) = registered {
+                    eprintln!("relax pool: startup code table refused the batch ({why})");
+                    return None;
+                }
+                u.code_groups.lock().unwrap_or_else(|e| e.into_inner()).pool_tiers
+                    .extend(bodies.iter().map(|(_, body, _)| (body.at, body.object.verdict())));
                 let mut bodies = bodies.into_iter();
-                move |u: &mut Unit, id| {
-                    let (_, slot, body) = bodies.next().unwrap();
+                let mut published = PhaseTicks::new(meter, StartupPhase::Publish);
+                Some(move |u: &mut Unit, id| {
+                    let (slot, body, _) = bodies.next().unwrap();
                     self.release(u, id, slot, body, cause, stamp);
-                }
+                    published.one();
+                })
             }) { return Err(Miss::Stale); }
-            Ok(rows.into_iter().map(|(id, _, _, object)| {
+            Ok(rows.into_iter().map(|(ticket, _)| {
+                let id = ticket.id();
                 Self::after_install(u, b, id);
-                (id, object.verdict().rank)
+                (id, ticket.object().verdict().rank)
             }).collect())
         });
+        if result.is_ok() { meter.reach(StartupPhase::Publish, n.into()); }
         if cfg!(feature = "makepados") || cfg!(test) || crate::preload::trace() {
             let total = t0.elapsed();
             eprintln!("[boot-prof] startup_pack-us: slots={n} frames={} workers={workers} scan={} stream={} locals={} map={} resident={} owner={} total={}",
@@ -2116,11 +2460,95 @@ impl Demand {
 
 fn foreground_waiting() -> bool { owner::main_waiting() || owner::program_waiting() }
 
-/// A cancelled scan must return the same resident pages as a complete one.
+// Leave two cores to foreground work. The pool inherits the host's
+// background class, including for the workers doing the actual reads.
+fn background_workers(grant: usize) -> usize { grant.saturating_sub(2).clamp(1, 3) }
+
+const BATCH_BG: usize = 128;
+
+/// Start the clock on the owner. Check before taking each piece so the
+/// next turn resumes the same decoded batch, including when a waiter wins.
+fn prelink_slice<'a, T: 'a>(pending: &'a mut impl Iterator<Item = T>, background: Option<&'a BackgroundPrelink>,
+    now: impl Fn() -> u64 + 'a) -> impl Iterator<Item = T> + 'a {
+    let slice_deadline = background.map(|bg| (bg, now().saturating_add(800_000)));
+    std::iter::from_fn(move || {
+        if slice_deadline.is_some_and(|(bg, end)| { let now = now(); bg.should_yield(now) || now >= end }) { return None; }
+        pending.next()
+    })
+}
+
+/// Release idle work even if launch drops the task or a scan is cancelled.
+struct EarlyPrelink(Arc<AtomicBool>);
+
+impl Drop for EarlyPrelink {
+    fn drop(&mut self) { self.0.store(true, Ordering::Release); }
+}
+
+#[derive(Default)]
+struct BackgroundPrelink {
+    // Demand faults and decodes a record before it queues an owner request.
+    // Only real callers claim flights. Mirror nonempty under the flights lock
+    // so speculative workers can yield without ever taking that lock.
+    demand_active: AtomicBool,
+    /// When the UI thread's last demand ended (0: never). Its misses come in bursts (a view's
+    /// first calls, frame after frame): between two of them a worker's batch would take the
+    /// store again, and the next miss's read queues behind it on the UI thread.
+    ui_demand_ns: AtomicU64,
+    pending: relax_session::sync::Mutex<usize>,
+    finished: relax_session::sync::Condvar,
+    session: OnceLock<Arc<InteractiveDemand>>,
+}
+
+/// Background prelink stays parked this long after the UI thread's last demand.
+const UI_DEMAND_HOLD_NS: u64 = 250_000_000;
+
+impl BackgroundPrelink {
+    fn should_yield(&self, now: u64) -> bool {
+        let ui_demand = self.ui_demand_ns.load(Ordering::Acquire);
+        self.demand_active.load(Ordering::Acquire) || foreground_waiting()
+            || ui_demand != 0 && now.saturating_sub(ui_demand) < UI_DEMAND_HOLD_NS
+    }
+
+    fn wait(&self) {
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        while *pending != 0 {
+            // A refused worker can return its task to this thread.
+            pending = crate::pool::wait(&self.finished, &self.pending, pending).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+/// Register before handing the task to the host. Dropping an unstarted
+/// task (e.g. failed worker spawn) releases the same wait as normal exit.
+struct PendingPrelink(Arc<Demand>);
+
+impl Drop for PendingPrelink {
+    fn drop(&mut self) {
+        let bg = &self.0.background;
+        let mut pending = bg.pending.lock().unwrap_or_else(|e| e.into_inner());
+        *pending -= 1;
+        if *pending == 0 { bg.finished.notify_all(); }
+    }
+}
+
+/// Call the returned wait on the boot worker before other storage I/O.
+/// A busy display alone no longer delays preparation.
+pub fn background_prelink_wait(gate: &HydrateGate, _ui_busy: fn() -> bool) -> Option<impl FnOnce() + Send + 'static> {
+    let d = lookup(gate.pool_bridge()?)?;
+    Some(move || d.background.wait())
+}
+
+/// A cancelled scan must return the same resident pages as a complete one,
+/// and what it decoded: few of the image's cold rows are read again.
 struct BackgroundReads<'a>(&'a HydrateGate);
 
 impl Drop for BackgroundReads<'_> {
-    fn drop(&mut self) { release_resident(self.0); }
+    fn drop(&mut self) {
+        if let Some(d) = self.0.pool_bridge().and_then(|b| lookup(b)) {
+            if let Some(image) = d.fast.as_ref().and_then(|f| f.page.image()) { image.release_decoded(); }
+        }
+        release_resident(self.0);
+    }
 }
 
 /// Runs with the same lifetime as the frontend worker. Only compulsory
@@ -2131,35 +2559,52 @@ impl Drop for BackgroundReads<'_> {
 unsafe fn prelink<'a>(up: *mut Unit, plan: PrelinkPlan,
     mut pending: Option<&'a mut Vec<(u32, relax_pool_wire::TierRank)>>, stop: &'a (dyn Cancel + Sync))
     -> Option<impl FnOnce() + Send + 'a> {
-    let PrelinkPlan { b, d, start, cause, cohort } = plan;
+    let PrelinkPlan { b, d, start, cause, cohort, whole } = plan;
     let u = &*up;
     let gate = u.hydrate.clone();
-    let after_present = matches!(cohort, Cohort::AfterPresent(_));
+    // A pooled child's slot numbers are its own: count its selections, never record per slot.
+    let aux = u.aux;
+    let selected = move |done: Vec<(u32, relax_pool_wire::TierRank)>| if aux {
+        jit_obs().count_selections(done.len() as u64, SelectionReason::Prelinked);
+    } else {
+        jit_obs().record_selections(done.into_iter().map(|(id, _)| id), SelectionReason::Prelinked);
+    };
+    let after_present = matches!(cohort, Cohort::AfterPresent(..));
+    let whole = whole && !after_present;
+    let scheduled = after_present.then(|| {
+        *d.background.pending.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+        PendingPrelink(d.clone())
+    });
     let predict = !after_present && cause == LinkCause::Predicted;
-    let mut cursor = u.start_order.len();
+    // After presentation the owner is still appending to the startup order.
+    let mut cursor = if predict { u.start_order.len() } else { 0 };
     let verbose = u.session.options.verbose;
     let addr = up as usize;
     // The slot table is a stable separate allocation. Workers never
     // borrow a Unit or its inline code reservation cursors.
     let table = &*u.slots as *const SlotTable as usize;
     let ended = u.code_ended.clone();
-    // One background lane reads in storage order and limits speculation
-    // to one in-flight batch. Startup can use every image worker.
-    let workers = if after_present { 1 } else { crate::cache::image_workers().max(1) };
+    let grant = crate::cache::image_workers();
+    let workers = if after_present { background_workers(grant) } else { grant.max(1) };
     let epoch = patch_epoch();
     // Each batch's share of a sealed window is whole pages where pages seal.
     let granule = u.seal_granule();
     let round = move |n: u64| n.checked_next_multiple_of(granule).unwrap_or(u64::MAX);
     Some(move || {
+        let _scheduled = scheduled;
         let _kept = crate::zone_alloc::kept();
         let since = std::time::Instant::now();
         let up = addr as *mut Unit;
         let fast = d.fast.as_ref().unwrap();
         // (slot numbers from another page mean other slots: load answers none)
         let prefix = if let Cohort::Prefix(n) = cohort { n } else { 0 };
-        let required = if let Cohort::AfterPresent(n) = cohort { n } else { 0 };
+        let mut early = None;
         let (cohort, sorted) = match cohort {
-            Cohort::AfterPresent(_) | Cohort::Prefix(_) | Cohort::None => (Vec::new(), None),
+            Cohort::AfterPresent(n, path, guard) => {
+                early = Some((n, path, guard));
+                (Vec::new(), None)
+            }
+            Cohort::Prefix(_) | Cohort::None => (Vec::new(), None),
             Cohort::File(f) => (cohort::load(&f, &fast.identity, b.slot_count() as u32), None),
             Cohort::Sorted(slots) => {
                 let FrameSorted { order, spans } = FrameSorted::new(&b, fast, slots, workers);
@@ -2182,10 +2627,11 @@ unsafe fn prelink<'a>(up: *mut Unit, plan: PrelinkPlan,
             && !d.cancel.cancelled() && !stop.cancelled()
             && epoch == patch_epoch() && !ended.load(Ordering::Acquire) && !QUIT_SEEN.load(Ordering::Acquire)
             && !owner::exit_active() && !crate::run_threads::run_ending() && !crate::run_threads::ending();
+        let background = after_present.then_some(&d.background);
         // Off-owner only. Return the worker budget while a higher priority
         // request waits. Never enqueue a probe or hold a lock while parked.
         let idle = || {
-            while after_present && foreground_waiting() {
+            while background.is_some_and(|bg| bg.should_yield(wall_ns())) {
                 if !running() { return false; }
                 #[cfg(test)]
                 d.checkpoint("yield");
@@ -2194,38 +2640,60 @@ unsafe fn prelink<'a>(up: *mut Unit, plan: PrelinkPlan,
             running()
         };
         let headroom = |needed| !after_present || o3_baseline::available_ram().is_some_and(|free| free >= needed);
-        if after_present && (!FIRST_PRESENT.load(Ordering::Acquire)
-            || !(0..required).all(|id| idle() && b.installed(id).is_some())) { return; }
-        let _reads = after_present.then(|| BackgroundReads(&gate));
-        if after_present {
+        // Slots below `pack` are the startup pack's, linked as one batch.
+        let scan = |priority: Option<Vec<u32>>, pack: u32| {
             // Read the cold metadata sequentially. Resolve proofs and pack
             // directories only as their batch comes up, off the owner.
-            let slots = b.slot_count();
-            let scan = slots.saturating_mul(relax_pool_wire::fast::FastColdRow::LEN + std::mem::size_of::<[u32; 4]>());
-            let mut rows = Vec::new();
+            let slots = priority.as_ref().map_or_else(|| b.slot_count(), Vec::len);
+            if slots == 0 { return Some((Vec::new(), 0)); }
+            type Candidate = (bool, u32, u32, u32, u32);
+            let scan = slots.saturating_mul(relax_pool_wire::fast::FastColdRow::LEN + std::mem::size_of::<Candidate>());
+            let mut rows = Vec::<Candidate>::new();
             if !idle() || !headroom(scan as u64) || rows.try_reserve_exact(slots).is_err() {
                 eprintln!("relax pool: skipping background prelink scan, keeping cold slots on demand");
-                return;
+                return None;
             }
-            for id in 0..slots as u32 {
-                if !idle() { return; }
-                if b.installed(id).is_some() { continue; }
+            for i in 0..slots {
+                if !idle() { return None; }
+                let id = priority.as_ref().map_or(i as u32, |ids| b.physical(ids[i]));
+                if id < pack || b.installed(id).is_some() { continue; }
                 let Ok(row) = fast.page.row(id) else { continue };
-                if row.code_len != 0 && row.alias_target == u32::MAX
-                    && row.verdict().is_ok_and(|v| v.rank >= relax_pool_wire::TierRank::O3Baseline) {
-                    rows.push((row.pack_idx, row.frame_id, row.raw_off, id));
-                }
+                if row.code_len == 0 || row.alias_target != u32::MAX { continue; }
+                let Ok(verdict) = row.verdict() else { continue };
+                // One metadata scan, then two storage-ordered passes. O3
+                // (baseline and PGO) links first, followed by every fallback.
+                let fallback = verdict.rank < relax_pool_wire::TierRank::O3Baseline;
+                rows.push((fallback, row.pack_idx, row.frame_id, row.raw_off, id));
             }
-            if !idle() { return; }
+            if !idle() { return None; }
             rows.sort_unstable();
-            order.start = rows.into_iter().map(|(.., id)| id).collect();
+            let fallback = rows.partition_point(|row| !row.0);
+            Some((rows.into_iter().map(|(.., id)| id).collect::<Vec<_>>(), fallback))
+        };
+        let mut reads = None;
+        if let Some((required, path, _)) = &early {
+            // (a pooled child's tail starts after its own first frame: ChildSettle)
+            if !(aux || FIRST_PRESENT.load(Ordering::Acquire)) || !(0..*required).all(|id| idle() && b.installed(id).is_some()) { return; }
+            reads = Some(BackgroundReads(&gate));
+            // Sort just the predicted calls by storage location. No symbol
+            // names or unrelated cold rows are needed to open the idle gate.
+            let slots = cohort::load_early(path, &fast.identity, b.slot_count() as u32, |sym| b.slot(sym));
+            let Some((priority, _)) = scan(Some(slots), 0) else { return };
+            order.start = priority;
         }
-        let candidates = order.start.len();
+        // Every pooled body the pack and the order leave, counted up front so
+        // the progress total never grows. Linked last, in storage order.
+        let mut tail = if whole { scan(None, prefix) } else { None };
+        let pooled = prefix as usize + tail.as_ref().map_or(0, |(ids, _)| ids.len());
+        let tail_units = tail.as_ref().map_or(0, |(ids, _)| ids.len() as u64 * StartupPhase::SLOT);
+        if whole && prefix == 0 { d.counts.startup.begin(tail_units); }
+        let mut fallback_at = None;
+        let mut candidates = order.start.len();
         let (mut installed, mut code_bytes, mut reserved) = (0, 0u64, 0u64);
         // Per physical slot: taken once; and whether the cohort named it.
         const SEEN: u8 = 1;
         const OBSERVED: u8 = 2;
-        let mut marks = if prefix == 0 { vec![0u8; b.slot_count()] } else { Vec::new() };
+        let mut marks = if prefix == 0 || tail.is_some() { vec![0u8; b.slot_count()] } else { Vec::new() };
         let trace = crate::preload::trace();
         let (mut owner_time, mut joined) = (std::time::Duration::ZERO, std::time::Duration::ZERO);
         let worker_ns = [const { AtomicU64::new(0) }; 4];
@@ -2234,7 +2702,7 @@ unsafe fn prelink<'a>(up: *mut Unit, plan: PrelinkPlan,
         // commits this one. Release stays in recipe order, in short turns.
         // A frame-sorted cohort's batch ends only where no frame goes on into
         // the next one, so each frame it reads is decoded once.
-        const BATCH: usize = 64;
+        let batch_size = if after_present { BATCH_BG } else { 64 };
         struct Stop<F>(F);
         impl<F: Fn() -> bool> Cancel for Stop<F> {
             fn cancelled(&self) -> bool { !(self.0)() }
@@ -2264,7 +2732,7 @@ unsafe fn prelink<'a>(up: *mut Unit, plan: PrelinkPlan,
             }).collect();
             if todo.is_empty() { return Ok(Vec::new()); }
             let reads: Vec<_> = todo.iter().map(|(_, _, f)| (f.object_id, f.locator, RecordKind::Fn)).collect();
-            if !running() { return Err(Error::Cancelled); }
+            if !idle() { return Err(Error::Cancelled); }
             let Ok(frames) = fast.fetch(&reads, 1, &Stop(&idle)) else { return Ok(Vec::new()) };
             mark(0);
             let mut pieces = Vec::with_capacity(todo.len());
@@ -2282,14 +2750,15 @@ unsafe fn prelink<'a>(up: *mut Unit, plan: PrelinkPlan,
                 let mut remaining = pieces.iter_mut();
                 while remaining.len() != 0 {
                     if !idle() { return Err(Error::Cancelled); }
-                    if let Some(Err(_)) = owner::call_within(owner::Class::Background, 2, || {
+                    if let Some(Err(_)) = owner::call_within(owner::Class::Background, 1, || {
+                        let turn = prelink_slice(&mut remaining, background, wall_ns);
                         if !running() { return Err(Miss::Stale); }
-                        let turn = std::iter::from_fn(|| if after_present && foreground_waiting() { None } else { remaining.next() });
                         // SAFETY: this worker holds the pinned Unit through the owner turn.
                         d.place_locals(unsafe { &mut *(addr as *mut Unit) }, turn)
                     }) {
                         return Ok(Vec::new());
                     }
+                    if after_present && remaining.len() != 0 { std::thread::yield_now(); }
                 }
             }
             // Keep the original batch ordinals for self relocations even
@@ -2304,11 +2773,10 @@ unsafe fn prelink<'a>(up: *mut Unit, plan: PrelinkPlan,
             Ok(linked)
         };
         if prefix != 0 {
-            match d.startup_pack(addr, &b, table, epoch, workers, cause, &cancel) {
+            match d.startup_pack(addr, &b, table, epoch, workers, cause, tail_units, &cancel) {
                 Ok(done) => {
                     installed = done.len();
-                    if let Some(slots) = &mut pending { slots.extend(done); }
-                    else { jit_obs().record_selections(done.into_iter().map(|(id, _)| id), SelectionReason::Prelinked); }
+                    if let Some(slots) = &mut pending { slots.extend(done); } else { selected(done); }
                 }
                 Err(e) => {
                     eprintln!("relax pool: startup pack refused: {e:?}");
@@ -2317,11 +2785,11 @@ unsafe fn prelink<'a>(up: *mut Unit, plan: PrelinkPlan,
             }
         }
         crate::pool::scope(|scope| {
-            if prefix != 0 { return; }
+            if prefix != 0 && tail.is_none() { return; }
             let mut ready = std::collections::VecDeque::new();
             let mut calls = Vec::new();
             let mut neighbours = std::collections::VecDeque::new();
-            let mut ids = Vec::with_capacity(BATCH * workers);
+            let mut ids = Vec::with_capacity(batch_size * workers);
             let mut offsets = Vec::new();
             // Where each batch of the wave starts in `ids`.
             let mut bounds = Vec::new();
@@ -2336,6 +2804,10 @@ unsafe fn prelink<'a>(up: *mut Unit, plan: PrelinkPlan,
                 // forcing every observed insertion to move that tail.
                 let mut inline = None;
                 while can_reserve && inline.is_none() && ready.len() <= workers && running() {
+                    // Bound outstanding preparation, including queued jobs.
+                    // Drain all O3 publications before scheduling fallback I/O.
+                    if after_present && (ready.len() == workers ||
+                        !ready.is_empty() && fallback_at == Some(order.taken.1)) { break; }
                     // On the first run, calls that outran speculation are
                     // the only actual execution evidence. Give their direct
                     // neighbours priority over the remaining static order.
@@ -2352,6 +2824,8 @@ unsafe fn prelink<'a>(up: *mut Unit, plan: PrelinkPlan,
                     let mut reach: Option<(u32, u64)> = None;
                     let speculate = !predict || !FIRST_PRESENT.load(Ordering::Acquire);
                     loop {
+                        // Publish the last O3 batch before reading any fallback.
+                        if !ids.is_empty() && fallback_at == Some(order.taken.1) { break; }
                         let next = held.take().or_else(|| {
                             let next = if speculate { neighbours.pop_front() } else { None };
                             next.map(|id| (id, false)).or_else(|| order.next(speculate))
@@ -2363,10 +2837,16 @@ unsafe fn prelink<'a>(up: *mut Unit, plan: PrelinkPlan,
                             marks[id as usize] = SEEN;
                             continue;
                         };
-                        let span = sorted.as_ref().and_then(|s| s.get(&id).copied());
+                        // Keep adjacent starts from one compressed frame on
+                        // one worker. Split records may span many more frames.
+                        let span = if after_present {
+                            Some((row.pack_idx, u64::from(row.frame_id), u64::from(row.frame_id)))
+                        } else { sorted.as_ref().and_then(|s| s.get(&id).copied()) };
                         let shares = matches!((reach, span), (Some((pack, last)), Some((p, first, _))) if pack == p && first <= last);
-                        if !shares && bounds.last().is_none_or(|&at| ids.len() - at >= BATCH) {
-                            if ids.len() >= BATCH * workers {
+                        if !shares && bounds.last().is_none_or(|&at| ids.len() - at >= batch_size) {
+                            let full = if after_present { bounds.len() + ready.len() == workers }
+                                else { ids.len() >= batch_size * workers };
+                            if full {
                                 held = Some((id, observed));
                                 break;
                             }
@@ -2392,7 +2872,7 @@ unsafe fn prelink<'a>(up: *mut Unit, plan: PrelinkPlan,
                     // Withdraw it regularly to observe the stop conditions.
                     let window = loop {
                         if !idle() { return; }
-                        if let Some(window) = owner::call_within(owner::Class::Background, 2, || {
+                        if let Some(window) = owner::call_within(owner::Class::Background, 1, || {
                             if !running() { return None; }
                             // SAFETY: the owner has exclusive access to this pinned Unit.
                             PrelinkWindow::reserve(&*up, size)
@@ -2418,26 +2898,50 @@ unsafe fn prelink<'a>(up: *mut Unit, plan: PrelinkPlan,
                         ready.push_back(scope.spawn(move || prepare(&batch, window.target(&AtomicU64::new(start), end))));
                     }
                 }
+                // The order is done and committed: link the rest of the pool.
+                if inline.is_none() && ready.is_empty() && can_reserve {
+                    if let Some((cold, fallback)) = tail.take() {
+                        candidates += cold.len();
+                        order.start = cold;
+                        order.taken.1 = 0;
+                        fallback_at = Some(fallback);
+                        continue;
+                    }
+                }
+                // The priority wave has committed all its owner slices. Only
+                // now may the sequential metadata scan touch the cold tail.
+                if inline.is_none() && ready.is_empty() && can_reserve && early.take().is_some() {
+                    #[cfg(test)]
+                    d.checkpoint("cold scan");
+                    let Some((cold, fallback)) = scan(None, 0) else { return };
+                    candidates += cold.len();
+                    order.start = cold;
+                    order.taken.1 = 0;
+                    fallback_at = Some(fallback);
+                    continue;
+                }
                 let wait = trace.then(std::time::Instant::now);
                 let Some(Ok(batch)) = inline.or_else(|| ready.pop_front()?.join().ok()) else { break };
                 if let Some(wait) = wait { joined += wait.elapsed(); }
                 let mut pieces = batch.into_iter();
                 let mut done = Vec::with_capacity(pieces.len());
                 while pieces.len() != 0 && idle() {
-                    let _ = owner::call_within(owner::Class::Background, 2, || {
+                    let before = done.len();
+                    let _ = owner::call_within(owner::Class::Background, 1, || {
+                        let turn = prelink_slice(&mut pieces, background, wall_ns);
                         let _kept = crate::zone_alloc::kept();
                         let start = trace.then(std::time::Instant::now);
-                        if after_present && foreground_waiting() { return; }
-                        for (id, sym, linked) in pieces.by_ref() {
+                        for (id, sym, linked) in turn {
                             if !running() { break; }
-                            let cause = if marks[id as usize] & OBSERVED != 0 { LinkCause::Observed } else { cause };
+                            // (a pending launch's bodies stay its own until it commits)
+                            let cause = if marks[id as usize] & OBSERVED != 0 && cause != LinkCause::Pending { LinkCause::Observed } else { cause };
                             let rank = linked.object.verdict().rank;
                             let len = linked.len;
                             if b.installed(id).is_none() && d.commit(up, &b, id, sym, epoch, linked, cause, &mut refs) {
                                 done.push((id, rank));
                                 code_bytes += u64::from(len);
                             }
-                            if foreground_waiting() { break; }
+                            if !after_present && foreground_waiting() { break; }
                         }
                         if predict {
                             // SAFETY: this is the owner, and only real demand
@@ -2448,13 +2952,11 @@ unsafe fn prelink<'a>(up: *mut Unit, plan: PrelinkPlan,
                         }
                         if let Some(start) = start { owner_time += start.elapsed(); }
                     });
+                    if whole { d.counts.startup.add((done.len() - before) as u64 * StartupPhase::SLOT); }
+                    if after_present && pieces.len() != 0 { std::thread::yield_now(); }
                 }
                 installed += done.len();
-                if let Some(slots) = &mut pending {
-                    slots.extend(done);
-                } else {
-                    jit_obs().record_selections(done.into_iter().map(|(id, _)| id), SelectionReason::Prelinked);
-                }
+                if let Some(slots) = &mut pending { slots.extend(done); } else { selected(done); }
             }
         });
         let elapsed = since.elapsed();
@@ -2463,6 +2965,7 @@ unsafe fn prelink<'a>(up: *mut Unit, plan: PrelinkPlan,
             eprintln!("boot-trace: pool: prelink on {workers} workers: join {:.1} owner {:.1}, worker sums fetch {fetch:.1} prepare {decode:.1} map {map:.1} seal {seal:.1} ms",
                 joined.as_secs_f64() * 1e3, owner_time.as_secs_f64() * 1e3);
         }
+        drop(reads);
         // Prelink and on-demand reads fault pages back after the launch
         // handoff. Their immutable backing remains pinned through teardown.
         // The device pager reads from storage again on a fault: it keeps the
@@ -2473,10 +2976,18 @@ unsafe fn prelink<'a>(up: *mut Unit, plan: PrelinkPlan,
                 if cfg!(feature = "makepados") { fast.release_frames(); }
                 crate::pack::release_resident();
             }
-            crate::zone_alloc::compiler_trim();
+            // A device's malloc sweeps without holding a lock across it. The pass
+            // over the whole image is the largest thing its heap ever freed.
+            if after_present && cfg!(feature = "makepados") { crate::memstat::release_unused_heap_pages(); }
+            else { crate::zone_alloc::compiler_trim(); }
         }
-        if after_present {
-            eprintln!("relax pool: background prelink installed={installed} candidates={candidates} code_bytes={code_bytes} reserved_bytes={reserved} elapsed_ms={}",
+        if whole {
+            if running() { d.counts.startup.finish(); }
+            let left = pooled.saturating_sub(installed);
+            eprintln!("relax pool: prelink=all installed {installed} of {pooled} pooled bodies before entry in {:.1} ms{}",
+                elapsed.as_secs_f64() * 1e3, if left == 0 { String::new() } else { format!(", {left} stay on demand") });
+        } else if after_present {
+            eprintln!("relax pool: background prelink installed={installed} candidates={candidates} code_bytes={code_bytes} reserved_bytes={reserved} workers={workers} elapsed_ms={}",
                 elapsed.as_millis());
         } else if verbose || cfg!(feature = "makepados") {
             let source = match cause { LinkCause::Observed => "observed", LinkCause::Pending => "domain", _ => "predicted" };
@@ -2502,6 +3013,51 @@ pub(super) unsafe fn demand_post_attach(up: *mut Unit, id: u32) -> Option<u64> {
     let at = lookup(b)?.probe(up, b, id)?;
     jit_obs().inc_direct_exec_hits(1);
     Some(at)
+}
+
+/// A pooled child domain's cold call (`Unit::pooled_child`). The child has no front to hydrate
+/// and never compiles: its image holds every body it runs, so the call links here or fails. A
+/// refusal that passes (`ProbeRefusal::Busy`) is retried; only a stop, or a body the image
+/// cannot link, fails the call. It counts as the domain's compile (`domain::compile_state`):
+/// launch progress and the domain's quiet interval see demand links.
+pub(super) unsafe fn child_demand(up: *mut Unit, id: u32) -> Option<u64> {
+    let u = &*up;
+    let b = u.hydrate.pool_bridge()?;
+    if let Some(at) = installed(u, b, id) {
+        jit_obs().inc_direct_exec_hits(1);
+        return Some(at);
+    }
+    let d = lookup(b)?;
+    let _domain = crate::domain::begin_compile();
+    let mut busy: Option<(std::time::Instant, bool)> = None;
+    loop {
+        match d.try_probe(up, b, id) {
+            Ok(at) => {
+                jit_obs().inc_direct_exec_hits(1);
+                return Some(at);
+            }
+            Err(ProbeRefusal::Never) => {
+                d.counts.misses.fetch_add(1, Ordering::Relaxed);
+                if !u.pool_call_stopped() && !d.cancel.cancelled() {
+                    let name = slot_diag_name(&u.hydrate, id).unwrap_or_default();
+                    eprintln!("relax pool: child domain slot {id} {name} has no linkable body");
+                }
+                return None;
+            }
+            Err(ProbeRefusal::Busy) => {}
+        }
+        if u.pool_call_stopped() || d.cancel.cancelled() { return None; }
+        let (since, noted) = busy.get_or_insert_with(|| {
+            d.counts.stalls.fetch_add(1, Ordering::Relaxed);
+            (std::time::Instant::now(), false)
+        });
+        if !*noted && since.elapsed() >= std::time::Duration::from_secs(1) {
+            *noted = true;
+            let name = slot_diag_name(&u.hydrate, id).unwrap_or_default();
+            eprintln!("relax pool: child domain slot {id} {name} waits for a front write, patch or reload to pass");
+        }
+        job_sleep(std::time::Duration::from_millis(1));
+    }
 }
 
 /// A miss requests priority once. Only a synchronous call counts a stall.
@@ -2540,7 +3096,7 @@ pub struct ClosedReach {
     pub resident_imports: HashSet<Id>,
 }
 
-// Callback preflight only. Slab relocations are ordered by destination.
+// Slab relocations are ordered by destination.
 // Build the inverse address index once, without decoding legacy data records
 // or assuming a pointer into an object points at its first byte.
 struct ImageReach {
@@ -2648,7 +3204,7 @@ impl Data {
         if r.data_id != self.entry.data_id || r.size != self.entry.size || u64::from(r.align) != self.entry.align {
             return Err(Error::CorruptFrame);
         }
-        self.edges.get_or_init(|| r.syms.iter().filter(|&s| s != SELF_SYM).collect());
+        self.edges.get_or_init(|| crate::zone_alloc::kept_with(|| r.syms.iter().filter(|&s| s != SELF_SYM).collect()));
         Ok(r)
     }
 
@@ -2687,6 +3243,103 @@ struct Closure {
 }
 
 enum Edge { Slot(u32), Data(Id), Tls(Id), Note(u32) }
+
+impl Demand {
+    fn initializer_edges(&self, b: &Bridge, id: Id, mut push: impl FnMut(Edge), import: impl Fn(Id) -> bool) -> Result<()> {
+        if let Some(image) = self.fast.as_ref().and_then(|f| f.page.image()) {
+            let reach = self.image_reach(image, b)?;
+            for r in reach.edges(reach.object(image, id)?) {
+                match r.target_kind {
+                    FastDataReloc::SLOT if (r.target_idx as usize) < b.slot_count() => push(Edge::Slot(r.target_idx)),
+                    FastDataReloc::RO | FastDataReloc::RW => {
+                        let i = reach.containing(r.target_kind, r.target_idx, 0)?;
+                        let target = crate::cache::pool_data::data_map_row(&image.data_map, i)?;
+                        push(Edge::Data(target.data_id));
+                    }
+                    FastDataReloc::IMPORT => {
+                        let key = image.boot.imports[r.target_idx as usize].0;
+                        let Some(Target::Foreign(def)) = self.symbols.get(&key).map(|s| s.target) else {
+                            return Err(bad("callback image import"));
+                        };
+                        if !import(def) { return Err(bad("open image import")); }
+                    }
+                    _ => return Err(bad("callback image edge")),
+                }
+            }
+            return Ok(());
+        }
+        for &key in self.initializer(id)?.edges(self)? {
+            match self.symbols.get(&key).map_or(Target::Thunk(key), |s| s.target) {
+                Target::Thunk(t) | Target::TierRec(t) => push(Edge::Slot(b.slot(t).ok_or(Error::MissingCompulsoryObject(t))?)),
+                Target::Made(i) | Target::Data(i) => push(Edge::Data(i)),
+                Target::Tls(def) => push(Edge::Tls(def)),
+                Target::Foreign(def) if import(def) => {}
+                Target::Site => {}
+                _ => return Err(bad("open initializer edge")),
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The image linker wrote these pointers from checked slab relocations. On
+/// attachment the live front needs the same symbolic method and supertable
+/// identities as a record-based launch. No method bodies are loaded here.
+pub(super) fn restore_image_vtables(u: &Unit, b: &Bridge) -> Result<()> {
+    let Some(d) = lookup(b) else { return Ok(()) };
+    let Some(image) = d.fast.as_ref().and_then(|f| f.page.image()) else { return Ok(()) };
+    if image.boot.vtables.is_empty() { return Ok(()); }
+    let reach = d.image_reach(image, b)?;
+    let images = b.boot.storage.images.as_ref().ok_or(bad("missing vtable storage"))?;
+    let table = |id| {
+        let at = images.image(0, id).ok_or(bad("missing vtable image"))?.address;
+        if !u.syms.is_vtable(at) { return Err(bad("unnamed image vtable")); }
+        Ok(at)
+    };
+    for &(id, _, _) in &image.boot.vtables {
+        let row = reach.object(image, id)?;
+        let mut ptrs = Vec::new();
+        for r in reach.edges(row) {
+            let sym = match r.target_kind {
+                FastDataReloc::SLOT if (r.target_idx as usize) < b.slot_count() => {
+                    u.syms.intern(SymKind::Thunk(r.target_idx), u.slots.callable(r.target_idx))
+                }
+                FastDataReloc::RO => {
+                    let i = reach.containing(r.target_kind, r.target_idx, 0)?;
+                    let sup = crate::cache::pool_data::data_map_row(&image.data_map, i)?;
+                    if sup.offset != r.target_idx { return Err(bad("interior supertable")); }
+                    u.syms.data_at(table(sup.data_id)?).ok_or(bad("missing supertable symbol"))?
+                }
+                _ => return Err(bad("invalid image vtable edge")),
+            };
+            ptrs.push((r.dst_off - row.offset, sym));
+        }
+        u.syms.set_data_kind(table(id)?, crate::syms::DataKind::Relocs(ptrs));
+    }
+    Ok(())
+}
+
+/// Only data edges contribute to a storage certificate. Imports and slots
+/// terminate this walk, unlike a callback which must also admit their code.
+pub(crate) fn initializer_reach(b: &Bridge, object: &Object) -> Result<HashSet<Id>> {
+    let d = lookup(b).ok_or(bad("missing initializer reader"))?;
+    if !object.data.valid(b.boot.storage.images.as_ref(), object.domain) { return Err(bad("initializer layout")); }
+    let mut todo: Vec<_> = object.data.ids().map(Edge::Data).chain(object.tls.iter().copied().map(Edge::Tls)).collect();
+    let mut reached = HashSet::new();
+    while let Some(edge) = todo.pop() {
+        if d.cancel.cancelled() { return Err(Error::Cancelled); }
+        let id = match edge {
+            Edge::Data(id) => id,
+            Edge::Tls(def) => *d.tls_init.get(&def).ok_or(bad("TLS template"))?,
+            Edge::Slot(_) => continue,
+            Edge::Note(_) => return Err(bad("unexpected initializer input")),
+        };
+        if reached.insert(id) {
+            d.initializer_edges(b, id, |edge| todo.push(edge), |_| true)?;
+        }
+    }
+    Ok(reached)
+}
 
 impl Closure {
     fn function(&mut self, b: &Bridge, sym: Id) -> Result<()> {
@@ -2768,39 +3421,7 @@ impl Closure {
                 }
                 Edge::Data(id) => {
                     if !self.data.insert(id) { continue; }
-                    if let Some(image) = d.fast.as_ref().and_then(|f| f.page.image()) {
-                        let reach = d.image_reach(image, b)?;
-                        for r in reach.edges(reach.object(image, id)?) {
-                            match r.target_kind {
-                                FastDataReloc::SLOT => self.todo.push(Edge::Slot(r.target_idx)),
-                                FastDataReloc::RO | FastDataReloc::RW => {
-                                    let i = reach.containing(r.target_kind, r.target_idx, 0)?;
-                                    let target = crate::cache::pool_data::data_map_row(&image.data_map, i)?;
-                                    self.todo.push(Edge::Data(target.data_id));
-                                }
-                                FastDataReloc::IMPORT => {
-                                    let key = image.boot.imports[r.target_idx as usize].0;
-                                    let Some(Target::Foreign(def)) = d.symbols.get(&key).map(|s| s.target) else {
-                                        return Err(bad("callback image import"));
-                                    };
-                                    if !d.reach.resident_imports.contains(&def) { return Err(bad("open image import")); }
-                                }
-                                _ => return Err(bad("callback image edge")),
-                            }
-                        }
-                        continue;
-                    }
-                    let data = d.initializer(id)?;
-                    for &key in data.edges(d)? {
-                        match d.symbols.get(&key).map_or(Target::Thunk(key), |s| s.target) {
-                            Target::Thunk(t) | Target::TierRec(t) => self.function(b, t)?,
-                            Target::Made(i) | Target::Data(i) => self.todo.push(Edge::Data(i)),
-                            Target::Tls(def) => self.todo.push(Edge::Tls(def)),
-                            Target::Foreign(def) if d.reach.resident_imports.contains(&def) => {}
-                            Target::Site => {}
-                            _ => return Err(bad("open initializer edge")),
-                        }
-                    }
+                    d.initializer_edges(b, id, |edge| self.todo.push(edge), |def| d.reach.resident_imports.contains(&def))?;
                 }
                 Edge::Tls(id) => {
                     if !self.tls.insert(id) { continue; }
@@ -3011,7 +3632,7 @@ pub(crate) unsafe fn startup_image_taken(up: *mut Unit) {
     let path = cohort::path(&crate::dirs::relax_dir(), &taken.b.boot.launch.seal.key);
     let Some(fast) = taken.d.fast.as_ref() else { return };
     let hits = fast.release_frames();
-    let Some(added) = taken.store(&path) else { return };
+    let Some(added) = taken.store(&path, &[], || true) else { return };
     if taken.verbose {
         match added {
             Ok(n) => eprintln!("relax pool: startup cohort +{n} of {} observed slots; frame cache saved {hits} decodes", taken.observed.len()),
@@ -3020,30 +3641,124 @@ pub(crate) unsafe fn startup_image_taken(up: *mut Unit) {
     }
 }
 
+// A bounded prediction budget, independent of the number of bodies that
+// may link. Only the owner appends, once per physical demand install. Keep
+// aliases, fresh compilations and speculative publications out by construction.
+// Room for the share Pack 0 takes and as many background predictions after it.
+const INTERACTIVE_SLOTS: usize = 2 * cohort::EARLY_STARTUP_SLOTS;
+
+struct InteractiveDemand {
+    ids: Box<[AtomicU32]>,
+    len: AtomicUsize,
+    waiter: OnceLock<std::thread::Thread>,
+    armed: AtomicBool,
+}
+
+impl InteractiveDemand {
+    fn new(slots: usize) -> Self {
+        Self { ids: (0..slots.min(INTERACTIVE_SLOTS)).map(|_| AtomicU32::new(0)).collect(),
+            len: AtomicUsize::new(0), waiter: OnceLock::new(), armed: AtomicBool::new(false) }
+    }
+
+    fn note(&self, id: u32) {
+        let n = self.len.load(Ordering::Relaxed);
+        let Some(slot) = self.ids.get(n) else { return };
+        slot.store(id, Ordering::Relaxed);
+        self.len.store(n + 1, Ordering::Release);
+        if self.armed.swap(false, Ordering::AcqRel) {
+            self.waiter.get().unwrap().unpark();
+        }
+    }
+
+    fn snapshot(&self) -> Vec<u32> {
+        self.ids[..self.len.load(Ordering::Acquire)].iter().map(|id| id.load(Ordering::Relaxed)).collect()
+    }
+}
+
 /// A device's startup cohort file, and where the run's own demand starts in
 /// its Unit's install order.
 pub struct StartupCohort {
     path: std::path::PathBuf,
     from: usize,
+    early_ready: Arc<AtomicBool>,
+    session: Arc<InteractiveDemand>,
 }
 
+#[derive(Clone, Copy)]
+enum CaptureWindow { Startup(usize), Interactive }
+
 impl StartupCohort {
-    /// Append this run's demand in first-call order, including the first
-    /// steady frames. Call off the owner once the initial burst settles.
-    /// Returns the slots it added and the run's startup demand.
+    /// End the device startup order after the first five presented frames.
+    pub fn settled() -> bool { crate::postframe::FRAMES.load(Ordering::Relaxed) >= 5 }
+
+    /// Set when the priority pass finishes or its task is dropped.
+    pub fn early_ready(&self) -> Arc<AtomicBool> { self.early_ready.clone() }
+
+    pub fn interactive_len(&self) -> usize { self.session.len.load(Ordering::Acquire) }
+
+    /// One device recorder can sleep until the first unsaved call. Arm
+    /// before checking the count so a racing install cannot lose its wake.
+    pub fn wait_for_interactive(&self, saved: usize) -> bool {
+        if saved >= self.session.ids.len() { return false; }
+        let _ = self.session.waiter.set(std::thread::current());
+        self.session.armed.swap(true, Ordering::AcqRel);
+        while self.interactive_len() == saved { std::thread::park(); }
+        self.session.armed.store(false, Ordering::Release);
+        true
+    }
+
+    /// Append the boot order alone. The background task may still be pending.
     ///
     /// SAFETY: `up` is the run's Unit, pinned until all run threads exit.
     pub unsafe fn record(&self, up: *mut Unit) -> std::io::Result<(usize, usize)> {
-        // SAFETY: the owner has exclusive access to this pinned Unit.
-        let taken = owner::call(owner::Class::Background, || unsafe { startup_demand(up, Some(self.from)) });
-        let Some(taken) = taken else { return Ok((0, 0)) };
-        let Some(added) = taken.store(&self.path) else { return Ok((0, taken.observed.len())) };
+        // SAFETY: the caller holds the run pin through this capture.
+        unsafe { self.capture(up, CaptureWindow::Startup(self.from), &[], &NeverCancel, || true) }
+    }
+
+    /// Keep demand since the fifth frame separate from the boot order.
+    ///
+    /// SAFETY: as for record, with the same pinned Unit.
+    pub unsafe fn record_early(&self, up: *mut Unit) -> std::io::Result<(usize, usize)> {
+        let idle = self.session.snapshot();
+        // SAFETY: the caller holds the run pin through this capture.
+        let (added, _) = unsafe { self.capture(up, CaptureWindow::Interactive, &idle, &NeverCancel, || true) }?;
+        Ok((added, idle.len()))
+    }
+
+    /// Save both windows in one atomic replacement, or only refresh the
+    /// predictions after later interaction. Return added, boot and idle counts.
+    ///
+    /// SAFETY: as for record, with the same pinned Unit.
+    pub unsafe fn record_session(&self, up: *mut Unit, boot: bool, quiet: impl Fn() -> bool)
+        -> std::io::Result<(usize, usize, usize)> {
+        let idle = self.session.snapshot();
+        let window = if boot { CaptureWindow::Startup(self.from) } else { CaptureWindow::Interactive };
+        // SAFETY: the caller holds the run pin through this capture.
+        let (added, startup) = unsafe { self.capture(up, window, &idle, &NeverCancel, quiet) }?;
+        Ok((added, startup, idle.len()))
+    }
+
+    unsafe fn capture(&self, up: *mut Unit, window: CaptureWindow, idle: &[u32], stop: &dyn Cancel, quiet: impl Fn() -> bool)
+        -> std::io::Result<(usize, usize)> {
+        let taken = loop {
+            // A child can be stopped by the very owner this turn needs.
+            if stop.cancelled() || QUIT_SEEN.load(Ordering::Acquire) || owner::exit_active()
+                || crate::run_threads::run_ending() || crate::run_threads::ending() { return Ok((0, 0)); }
+            // SAFETY: the owner has exclusive access to this pinned Unit.
+            if let Some(snapshot) = owner::call_within(owner::Class::Background, 1, ||
+                unsafe { startup_demand(up, Some(window)) }) { break snapshot; }
+            std::thread::yield_now();
+        };
+        let Some(mut taken) = taken else { return Ok((0, 0)) };
+        let b = &taken.b;
+        taken.observed.retain(|&id| b.installed(id).is_some() && b.physical(id) == id);
+        if matches!(window, CaptureWindow::Interactive) && idle.is_empty() { return Ok((0, 0)); }
+        let Some(added) = taken.store(&self.path, idle, quiet) else { return Ok((0, taken.observed.len())) };
         Ok((added?, taken.observed.len()))
     }
 }
 
-/// Device capture supplies the beginning of the run and its own quiet
-/// window. Desktop capture retains the normal startup image boundary.
+/// Desktop capture retains the normal startup image boundary.
 struct StartupDemand {
     b: Arc<Bridge>,
     d: Arc<Demand>,
@@ -3052,24 +3767,29 @@ struct StartupDemand {
 }
 
 /// SAFETY: on the owner, with `up` the run's pinned Unit.
-unsafe fn startup_demand(up: *mut Unit, from: Option<usize>) -> Option<StartupDemand> {
+unsafe fn startup_demand(up: *mut Unit, device: Option<CaptureWindow>) -> Option<StartupDemand> {
     let _kept = crate::zone_alloc::kept();
     let u = &*up;
     let b = u.hydrate.pool_bridge()?.clone();
     let d = lookup(&b)?;
     d.fast.as_ref()?;
-    let end = if from.is_some() { d.settled.get().copied().unwrap_or(u.start_order.len()) }
-        else { ORDER_PRESENT_LEN.load(Ordering::Acquire) }.min(u.start_order.len());
-    let observed = u.start_order.get(from.unwrap_or(u.observed_startup_len)..end).unwrap_or_default().to_vec();
+    let len = u.start_order.len();
+    let range = match device {
+        Some(CaptureWindow::Startup(from)) => from..*d.settled.get_or_init(|| len),
+        Some(CaptureWindow::Interactive) => 0..0,
+        None => u.observed_startup_len..ORDER_PRESENT_LEN.load(Ordering::Acquire).min(len),
+    };
+    let observed = u.start_order.get(range).unwrap_or_default().to_vec();
     Some(StartupDemand { b, d, observed, verbose: u.session.options.verbose })
 }
 
 impl StartupDemand {
-    /// Append the snapshot without disturbing concurrent device prelink.
-    fn store(&self, path: &std::path::Path) -> Option<std::io::Result<usize>> {
+    /// Append the snapshot outside the owner turn.
+    fn store(&self, path: &std::path::Path, idle: &[u32], quiet: impl Fn() -> bool) -> Option<std::io::Result<usize>> {
         let fast = self.d.fast.as_ref()?;
         if crate::run_threads::ending() || QUIT_SEEN.load(Ordering::Acquire) { return None; }
-        Some(cohort::store(path, &fast.identity, self.b.slot_count() as u32, &self.observed))
+        let slots = self.b.slot_count() as u32;
+        Some(cohort::merge(path, &fast.identity, slots, &self.observed, idle, |id| self.b.symbol(id), |sym| self.b.slot(sym), quiet))
     }
 }
 
@@ -3077,72 +3797,206 @@ impl StartupDemand {
 /// first calls. The next warm run of the same app page prelinks them beside the handoff instead of
 /// linking each on its first call. Run state beside the window geometry, never in the pool or
 /// CodeDB (G-ALLOWLIST). A missing, stale or damaged file is no cohort.
-pub(crate) mod cohort {
-    use relax_pool_wire::{recipe::AppKey, Digest32};
+pub mod cohort {
+    use relax_pool_wire::{page::PageEntry, recipe::AppKey, Digest32};
     use std::collections::HashSet;
     use std::path::{Path, PathBuf};
 
-    const MAGIC: &[u8; 8] = b"RLXCOHO1";
-    /// The magic, the page identity, its slot count and the cohort's length; then the slots and
-    /// the digest of everything before it.
+    const LEGACY: &[u8; 8] = b"RLXCOHO1";
+    const MAGIC: &[u8; 8] = b"RLXCOHO2";
     const HEAD: usize = 8 + 32 + 4 + 4;
+    // Only the earliest distinct predictions spend boot time. The rest
+    // still run in the priority pass before the background scan. Sized for
+    // a device's whole interactive closure (UI pages, hardware bring-up).
+    pub(super) const EARLY_STARTUP_SLOTS: usize = 8192;
 
-    /// The file of the app `key` under the run dir `relax`. One per app: a new page replaces it.
-    pub(crate) fn path(relax: &Path, key: &AppKey) -> PathBuf {
+    pub fn identity(entry: &PageEntry) -> Digest32 {
+        super::pack::digest(&[&entry.seal.0[..], &entry.file.0, &entry.head_sha256.0].concat())
+    }
+
+    /// One run-state file per app and target, independent of the source seal.
+    pub fn path(relax: &Path, key: &AppKey) -> PathBuf {
         let key = super::pack::digest(&[&key.app_id_digest.0[..], &key.target_triple_digest.0, &key.profile_digest.0].concat());
         let name: String = key.0[..8].iter().map(|b| format!("{b:02x}")).collect();
         relax.join("startup").join(format!("{name}.order"))
     }
 
-    pub(crate) fn encode(page: &Digest32, slots: u32, cohort: &[u32]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(HEAD + cohort.len() * 4 + 32);
+    /// Ordinals for this page followed by structural keys for the next build.
+    pub fn encode(page: &Digest32, slots: u32, cohort: &[(u32, Digest32)]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(HEAD + cohort.len() * 36 + 32);
         out.extend_from_slice(MAGIC);
         out.extend_from_slice(&page.0);
         out.extend_from_slice(&slots.to_le_bytes());
         out.extend_from_slice(&(cohort.len() as u32).to_le_bytes());
-        for s in cohort { out.extend_from_slice(&s.to_le_bytes()); }
+        for (s, _) in cohort { out.extend_from_slice(&s.to_le_bytes()); }
+        for (_, sym) in cohort { out.extend_from_slice(&sym.0); }
         let sum = super::pack::digest(&out);
         out.extend_from_slice(&sum.0);
         out
     }
 
-    /// The cohort, if `bytes` hold one whole for this page.
-    pub(crate) fn decode(bytes: &[u8], page: &Digest32, slots: u32) -> Option<Vec<u32>> {
+    struct Columns<'a> {
+        page: Digest32,
+        slots: u32,
+        ids: &'a [u8],
+        symbols: Option<&'a [u8]>,
+    }
+
+    fn columns(bytes: &[u8]) -> Option<Columns<'_>> {
         let (body, sum) = bytes.split_at_checked(bytes.len().checked_sub(32)?)?;
         let (head, rest) = body.split_at_checked(HEAD)?;
         let word = |at: usize| u32::from_le_bytes(head[at..at + 4].try_into().unwrap());
-        if &head[..8] != MAGIC || head[8..40] != page.0 || word(40) != slots || rest.len() != word(44) as usize * 4
-            || super::pack::digest(body).0[..] != *sum { return None; }
-        if word(44) > slots { return None; }
-        let cohort: Vec<u32> = rest.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
-        cohort.iter().all(|&s| s < slots).then_some(cohort)
+        let (slots, len) = (word(40), word(44) as usize);
+        let width = match &head[..8] {
+            m if m == MAGIC => 36,
+            m if m == LEGACY => 4,
+            _ => return None,
+        };
+        if len > slots as usize || rest.len() != len.checked_mul(width)? || super::pack::digest(body).0[..] != *sum { return None; }
+        let (ids, syms) = rest.split_at(len * 4);
+        if ordinals(ids).any(|s| s >= slots) { return None; }
+        Some(Columns { page: Digest32(head[8..40].try_into().unwrap()), slots, ids, symbols: (width == 36).then_some(syms) })
     }
 
+    // Two independently checked cohorts in one atomic run-state file.
+    fn runs(bytes: &[u8]) -> Option<(Columns<'_>, Option<Columns<'_>>)> {
+        let len = u32::from_le_bytes(bytes.get(44..48)?.try_into().ok()?) as usize;
+        let width = if bytes.starts_with(LEGACY) { 4 } else { 36 };
+        let (boot, rest) = bytes.split_at_checked(len.checked_mul(width)?.checked_add(HEAD + 32)?)?;
+        let boot = columns(boot)?;
+        if rest.is_empty() { return Some((boot, None)); }
+        let idle = columns(rest)?;
+        if boot.page != idle.page || boot.slots != idle.slots || idle.symbols.is_none()
+            || boot.symbols.is_none() || len + idle.ids.len() / 4 > boot.slots as usize { return None; }
+        Some((boot, Some(idle)))
+    }
+
+    fn ordinals(bytes: &[u8]) -> impl Iterator<Item = u32> + '_ {
+        bytes.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap()))
+    }
+
+    /// The boot order, then the earliest distinct calls after it. Ordinals
+    /// and structural symbols select the same Pack 0.
+    fn prioritized<T: Copy + Eq + std::hash::Hash>(mut order: Vec<T>, idle: Option<impl Iterator<Item = T>>) -> Vec<T> {
+        if let Some(idle) = idle {
+            let mut seen = HashSet::new();
+            order.retain(|&id| seen.insert(id));
+            order.extend(idle.filter(|&id| seen.insert(id)).take(EARLY_STARTUP_SLOTS));
+        }
+        order
+    }
+
+    pub(crate) fn decode(bytes: &[u8], page: &Digest32, slots: u32) -> Option<Vec<u32>> {
+        let (boot, idle) = runs(bytes)?;
+        if boot.page != *page || boot.slots != slots { return None; }
+        Some(prioritized(ordinals(boot.ids).collect(), idle.map(|c| ordinals(c.ids))))
+    }
+
+    fn symbols(c: Columns<'_>) -> Option<Vec<Digest32>> {
+        c.symbols?.chunks_exact(32).map(|s| {
+            let sym = Digest32(s.try_into().unwrap());
+            (!sym.is_zero()).then_some(sym)
+        }).collect()
+    }
+
+    /// Both columns, for a build that seals them into Pack 0 (jit-prewarm,
+    /// desktop precompile). A damaged column reads as no cohort.
+    pub fn decode_symbols(bytes: &[u8]) -> Option<Vec<Digest32>> {
+        let (boot, idle) = runs(bytes)?;
+        let idle = match idle { Some(c) => Some(symbols(c)?), None => None };
+        Some(prioritized(symbols(boot)?, idle.map(Vec::into_iter)))
+    }
+
+    pub fn load_symbols(path: &Path) -> Vec<Digest32> {
+        std::fs::read(path).ok().and_then(|b| decode_symbols(&b)).unwrap_or_default()
+    }
+
+    /// One selection for the on-device Pack 0 rewrite and the frame-sorted
+    /// prelink of images that have no startup prefix yet.
     pub(crate) fn load(path: &Path, page: &Digest32, slots: u32) -> Vec<u32> {
-        let limit = (HEAD + 32) as u64 + u64::from(slots) * 4;
+        let limit = 2 * (HEAD + 32) as u64 + u64::from(slots) * 36;
         if !std::fs::metadata(path).is_ok_and(|m| m.len() <= limit) { return Vec::new(); }
         std::fs::read(path).ok().and_then(|bytes| decode(&bytes, page, slots)).unwrap_or_default()
     }
 
-    /// Appends what `observed` adds to the page's cohort, atomically. Returns how many slots it
-    /// added: none, no write.
-    pub(crate) fn store(path: &Path, page: &Digest32, slots: u32, observed: &[u32]) -> std::io::Result<usize> {
-        let mut cohort = load(path, page, slots);
-        let before = cohort.len();
-        let mut seen: HashSet<u32> = cohort.iter().copied().collect();
-        cohort.extend(observed.iter().copied().filter(|&s| s < slots && seen.insert(s)));
-        if cohort.len() == before { return Ok(0); }
+    fn resolve(c: Columns<'_>, page: &Digest32, slots: u32, slot: impl Fn(Digest32) -> Option<u32>) -> Vec<u32> {
+        if c.page == *page && c.slots == slots { return ordinals(c.ids).collect(); }
+        symbols(c).unwrap_or_default().into_iter().filter_map(slot).filter(|&id| id < slots).collect()
+    }
+
+    /// `load` across a rebuild: a cohort another page kept resolves its structural keys in
+    /// this one (a pooled child's kept startup).
+    pub(super) fn load_resolved(path: &Path, page: &Digest32, slots: u32, slot: impl Fn(Digest32) -> Option<u32>) -> Vec<u32> {
+        let bytes = std::fs::read(path).unwrap_or_default();
+        let Some((boot, idle)) = runs(&bytes) else { return Vec::new() };
+        let boot = resolve(boot, page, slots, &slot);
+        prioritized(boot, idle.map(|c| resolve(c, page, slots, &slot).into_iter()))
+    }
+
+    pub(super) fn load_early(path: &Path, page: &Digest32, slots: u32, slot: impl Fn(Digest32) -> Option<u32>) -> Vec<u32> {
+        let bytes = std::fs::read(path).unwrap_or_default();
+        let Some((_, Some(idle))) = runs(&bytes) else { return Vec::new() };
+        let mut ids = resolve(idle, page, slots, slot);
+        ids.drain(..ids.len().saturating_sub(super::INTERACTIVE_SLOTS));
+        ids
+    }
+
+    /// A rebuild can move or drop any ordinal. Remap surviving observations
+    /// before appending new calls, including when the old prefix was prelinked.
+    #[cfg(test)]
+    pub(crate) fn store(path: &Path, page: &Digest32, slots: u32, observed: &[u32],
+        symbol: impl Fn(u32) -> Option<Digest32>, slot: impl Fn(Digest32) -> Option<u32>) -> std::io::Result<usize> {
+        merge(path, page, slots, observed, &[], symbol, slot, || true)
+    }
+
+    pub(super) fn merge(path: &Path, page: &Digest32, slots: u32, observed: &[u32], early: &[u32],
+        symbol: impl Fn(u32) -> Option<Digest32>, slot: impl Fn(Digest32) -> Option<u32>,
+        quiet: impl Fn() -> bool) -> std::io::Result<usize> {
+        let bytes = std::fs::read(path).unwrap_or_default();
+        let (mut cohort, mut idle, current) = match runs(&bytes) {
+            Some((boot, idle)) => {
+                let current = boot.page == *page && boot.slots == slots && boot.symbols.is_some();
+                if current && observed.is_empty() && early.is_empty() { return Ok(0); }
+                (resolve(boot, page, slots, &slot), idle.map(|c| resolve(c, page, slots, &slot)).unwrap_or_default(), current)
+            }
+            None => (Vec::new(), Vec::new(), false),
+        };
+        let mut seen = HashSet::new();
+        let mut append = |set: &mut Vec<u32>, new: &[u32]| {
+            set.retain(|&s| seen.insert(s));
+            let before = set.len();
+            set.extend(new.iter().copied().filter(|&s| s < slots && seen.insert(s)));
+            set.len() - before
+        };
+        // A call that moved into startup takes precedence over an old idle prediction.
+        let added = append(&mut cohort, observed) + append(&mut idle, early);
+        // A repack retains the entire sealed prefix. Evicting its early
+        // calls here would promote another batch on every full-log merge.
+        // Rotate the background portion only, keeping new misses there.
+        if idle.len() > super::INTERACTIVE_SLOTS {
+            let excess = idle.len() - super::INTERACTIVE_SLOTS;
+            idle.drain(EARLY_STARTUP_SLOTS..EARLY_STARTUP_SLOTS + excess);
+        }
+        if cohort.is_empty() && idle.is_empty() || current && added == 0 { return Ok(0); }
         let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else {
             return Err(std::io::ErrorKind::InvalidInput.into());
         };
+        let encoded = |ids: &[u32]| {
+            let rows = ids.iter().map(|&id| symbol(id).map(|sym| (id, sym)))
+                .collect::<Option<Vec<_>>>().ok_or(std::io::ErrorKind::InvalidData)?;
+            Ok::<_, std::io::Error>(encode(page, slots, &rows))
+        };
+        let mut out = encoded(&cohort)?;
+        if !idle.is_empty() { out.extend(encoded(&idle)?); }
+        if !quiet() { return Err(std::io::ErrorKind::WouldBlock.into()); }
         crate::pack::ensure_private_dir(dir).map_err(std::io::Error::other)?;
-        crate::pack::write_atomic(dir, name, &encode(page, slots, &cohort))?;
-        Ok(cohort.len() - before)
+        crate::pack::write_atomic(dir, name, &out)?;
+        Ok(added)
     }
 }
 
 #[cfg(all(test, any(target_arch = "aarch64", target_arch = "x86_64")))]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::cache::{pool_bind::{Binding, Launch, Storage}, pool_identity::{CrateLogicalId, CrateRevId},
         pool_symbols::{DefBytes, Node, SymArena}};
@@ -3286,17 +4140,19 @@ mod tests {
         let key = seal(3).key;
         let path = cohort::path(&dir.0, &key);
         let (page, other) = (d(1), d(2));
+        let store = |ids: &[u32]| cohort::store(&path, &page, 100, ids, |id| Some(d(id)), |_| None);
         // Missing: no cohort. The first store keeps the observed order, minus repeats and strays.
         assert!(cohort::load(&path, &page, 100).is_empty());
-        assert_eq!(cohort::store(&path, &page, 100, &[7, 3, 7, 140, 9]).unwrap(), 3);
+        assert_eq!(store(&[7, 3, 7, 140, 9]).unwrap(), 3);
         assert_eq!(cohort::load(&path, &page, 100), [7, 3, 9]);
         // A later run appends only what it adds, and writes nothing when that is nothing.
         let written = std::fs::metadata(&path).unwrap().modified().unwrap();
-        assert_eq!(cohort::store(&path, &page, 100, &[9, 3]).unwrap(), 0);
+        assert_eq!(store(&[9, 3]).unwrap(), 0);
         assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), written);
-        assert_eq!(cohort::store(&path, &page, 100, &[3, 11]).unwrap(), 1);
+        assert_eq!(store(&[3, 11]).unwrap(), 1);
         assert_eq!(cohort::load(&path, &page, 100), [7, 3, 9, 11]);
-        // Another page or slot count reads none, and a store for it starts afresh.
+        assert_eq!(cohort::load_symbols(&path), [d(7), d(3), d(9), d(11)]);
+        // No ordinal survives a page or slot count change.
         assert!(cohort::load(&path, &other, 100).is_empty());
         assert!(cohort::load(&path, &page, 99).is_empty());
         // Every damaged byte, and every cut, reads as no cohort.
@@ -3304,6 +4160,7 @@ mod tests {
         for at in 0..bytes.len() {
             let mut damaged = bytes.clone();
             damaged[at] ^= 0x10;
+            assert!(cohort::decode_symbols(&damaged).is_none());
             assert!(cohort::decode(&damaged, &page, 100).is_none(), "byte {at}");
             assert!(cohort::decode(&bytes[..at], &page, 100).is_none(), "cut at {at}");
         }
@@ -3312,9 +4169,118 @@ mod tests {
         assert!(rel.starts_with("startup/") && rel.ends_with(".order"), "{rel}");
         assert!(!rel.split('/').any(|p| p == "code" || p == "codedb" || p == "cache"), "{rel}");
         assert_eq!(crate::cache::pool_runtime::persisted_outside_allowlist(&dir.0, &[]), [rel.clone()]);
-        assert_eq!(cohort::store(&path, &other, 100, &[5]).unwrap(), 1);
-        assert_eq!(cohort::load(&path, &other, 100), [5]);
+        assert_eq!(cohort::store(&path, &other, 50, &[5, 1], |id| Some(d(id + 2)),
+            |sym| (sym == d(7) || sym == d(9)).then(|| u32::from(sym.0[0]) - 2)).unwrap(), 1);
+        assert_eq!(cohort::load(&path, &other, 50), [5, 7, 1]);
+        assert_eq!(cohort::load_symbols(&path), [d(7), d(9), d(3)]);
+        let mut legacy = bytes[..48 + 4 * 4].to_vec();
+        legacy[..8].copy_from_slice(b"RLXCOHO1");
+        legacy.extend_from_slice(&pack::digest(&legacy).0);
+        assert_eq!(cohort::decode(&legacy, &page, 100).unwrap(), [7, 3, 9, 11]);
+        assert!(cohort::decode_symbols(&legacy).is_none());
+        std::fs::write(&path, legacy).unwrap();
+        assert_eq!(store(&[]).unwrap(), 0);
+        assert_eq!(cohort::load_symbols(&path), [d(7), d(3), d(9), d(11)]);
         assert_eq!(crate::cache::pool_runtime::persisted_outside_allowlist(&dir.0, &[]), [rel], "one file per app, no temp left");
+    }
+
+    #[test]
+    fn early_calls_extend_device_startup_and_structural_exports() {
+        let dir = Dir(std::env::temp_dir().join(format!("relax-cohort-{:x}", crate::pack::nonce())));
+        let path = cohort::path(&dir.0, &seal(3).key);
+        let symbol = |id| Some(d(id));
+        assert_eq!(cohort::merge(&path, &d(1), 10, &[3], &[4, 3, 5, 4], symbol, |_| None, || true).unwrap(), 3);
+        assert_eq!(cohort::load(&path, &d(1), 10), [3, 4, 5]);
+        // An image build seals the interactive calls into Pack 0 too, in the same order.
+        assert_eq!(cohort::load_symbols(&path), [d(3), d(4), d(5)]);
+        assert_eq!(cohort::load_early(&path, &d(1), 10, |_| None), [4, 5]);
+        let slot = |key| if key == d(5) { Some(1) } else { None };
+        assert_eq!(cohort::load_early(&path, &d(2), 8, slot), [1]);
+        assert_eq!(cohort::store(&path, &d(1), 10, &[5], symbol, |_| None).unwrap(), 1);
+        assert_eq!(cohort::load(&path, &d(1), 10), [3, 5, 4]);
+        assert_eq!(cohort::load_symbols(&path), [d(3), d(5), d(4)]);
+        assert_eq!(cohort::load_early(&path, &d(1), 10, |_| None), [4]);
+        let mut bytes = std::fs::read(&path).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        assert!(cohort::decode_symbols(&bytes).is_none());
+        assert!(cohort::decode(&bytes, &d(1), 10).is_none());
+    }
+
+    #[test]
+    fn pack_zero_bounds_distinct_early_calls_after_startup() {
+        let n = cohort::EARLY_STARTUP_SLOTS as u32;
+        let slots = n + 10;
+        let mut bytes = cohort::encode(&d(1), slots, &[(2, d(2)), (0, d(0))]);
+        // Even independently valid columns can overlap or repeat.
+        let idle: Vec<_> = [2, 1, 1, 0].into_iter().chain(3..=n+2).map(|id| (id, d(id))).collect();
+        bytes.extend(cohort::encode(&d(1), slots, &idle));
+        let expected: Vec<_> = [2, 0, 1].into_iter().chain(3..=n+1).collect();
+        assert_eq!(cohort::decode(&bytes, &d(1), slots).unwrap(), expected);
+        // The structural export selects exactly the slots the device's repack does.
+        assert_eq!(cohort::decode_symbols(&bytes).unwrap(), expected.iter().map(|&id| d(id)).collect::<Vec<_>>());
+        assert!(cohort::decode(&bytes, &d(2), slots).is_none());
+        assert!(cohort::decode(&bytes, &d(1), slots + 1).is_none());
+    }
+
+    #[test]
+    fn interactive_cohort_bounds_predictions_and_keeps_learning() {
+        let slots = INTERACTIVE_SLOTS as u32 + 3;
+        let session = InteractiveDemand::new(slots as usize);
+        for id in 1..slots { session.note(id); }
+        let calls = session.snapshot();
+        assert_eq!(calls, (1..=INTERACTIVE_SLOTS as u32).collect::<Vec<_>>());
+        let dir = Dir(std::env::temp_dir().join(format!("relax-cohort-{:x}", crate::pack::nonce())));
+        let path = cohort::path(&dir.0, &seal(4).key);
+        let save = |ids: &[u32]| cohort::merge(&path, &d(1), slots, &[0], ids,
+            |id| Some(d(id + 1)), |_| None, || true).unwrap();
+        assert_eq!(save(&calls), INTERACTIVE_SLOTS + 1);
+        assert_eq!(save(&[slots - 2, slots - 1]), 2);
+        let n = cohort::EARLY_STARTUP_SLOTS as u32;
+        assert_eq!(cohort::load(&path, &d(1), slots), (0..=n).collect::<Vec<_>>());
+        assert_eq!(cohort::load_early(&path, &d(1), slots, |_| None), (1..=n).chain(n+3..slots).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn startup_progress_moves_through_every_phase_and_never_back() {
+        let meter = StartupMeter::default();
+        assert_eq!(meter.snapshot(), None);
+        let slots = 10;
+        meter.begin(slots * StartupPhase::SLOT + 7 * StartupPhase::SLOT);
+        let mut last = 0;
+        let mut advance = || {
+            let (done, total) = meter.snapshot().unwrap();
+            assert!(last <= done && done <= total, "{last} -> {done} of {total}");
+            last = done;
+            u64::from(done)
+        };
+        for phase in StartupPhase::ALL {
+            let from = advance();
+            // A phase that skips a slot still lands on its boundary.
+            for _ in 1..slots {
+                meter.tick(phase, 1);
+                assert!(advance() > from);
+            }
+            meter.reach(phase, slots);
+            assert_eq!(advance(), slots * phase.end());
+        }
+        assert_eq!(advance(), 1000, "the pack alone leaves a whole-pool prelink's tail");
+        meter.add(3 * StartupPhase::SLOT);
+        assert_eq!(advance(), 1300);
+        meter.finish();
+        assert_eq!(meter.snapshot(), Some((1700, 1700)));
+        // Workers add in batches; the rest lands when a batch ends.
+        meter.begin(1000 * StartupPhase::SLOT);
+        let mut ticks = PhaseTicks::new(&meter, StartupPhase::Stream);
+        for _ in 0..300 { ticks.one(); }
+        let share = StartupPhase::Stream.share() as u32;
+        assert_eq!(meter.snapshot().unwrap().0, 256 * share);
+        drop(ticks);
+        assert_eq!(meter.snapshot().unwrap().0, 300 * share);
+        // Any slot count keeps a u32 ratio.
+        meter.begin(u64::from(u32::MAX) * 4);
+        meter.add(u64::from(u32::MAX));
+        let (done, total) = meter.snapshot().unwrap();
+        assert_eq!(total / done, 4);
     }
 
     #[test]
@@ -3419,6 +4385,180 @@ mod tests {
         });
     }
 
+    #[test]
+    fn after_present_reserves_foreground_cores() {
+        assert_eq!([1, 2, 3, 4, 5, 6, 12].map(background_workers), [1, 1, 1, 2, 3, 3, 3]);
+    }
+
+    #[test]
+    fn after_present_resumes_the_decoded_batch_at_the_slice_deadline() {
+        isolated_test!(after_present_resumes_the_decoded_batch_at_the_slice_deadline);
+        let now = std::cell::Cell::new(40u64);
+        let bg = BackgroundPrelink::default();
+        let mut batch = [7, 9, 11].into_iter();
+        {
+            let mut turn = prelink_slice(&mut batch, Some(&bg), || now.get());
+            assert_eq!(turn.next(), Some(7));
+            now.set(800_039);
+            assert_eq!(turn.next(), Some(9));
+            now.set(800_040);
+            assert_eq!(turn.next(), None);
+        }
+        assert_eq!(prelink_slice(&mut batch, Some(&bg), || now.get()).collect::<Vec<_>>(), [11]);
+    }
+
+    #[test]
+    fn after_present_stays_parked_through_a_ui_demand_burst() {
+        isolated_test!(after_present_stays_parked_through_a_ui_demand_burst);
+        let bg = BackgroundPrelink::default();
+        assert!(!bg.should_yield(5), "no UI demand yet");
+        let ended = 1_000_000_000;
+        bg.ui_demand_ns.store(ended, Ordering::Release);
+        let mut batch = [7, 9].into_iter();
+        let last = ended + UI_DEMAND_HOLD_NS - 1;
+        assert_eq!(prelink_slice(&mut batch, Some(&bg), || last).next(), None);
+        assert_eq!(batch.len(), 2);
+        assert_eq!(prelink_slice(&mut batch, Some(&bg), || last + 1).collect::<Vec<_>>(), [7, 9]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn settled_order_saves_while_pending_and_idle_demand_precedes_the_cold_scan() {
+        isolated_test!(settled_order_saves_while_pending_and_idle_demand_precedes_the_cold_scan);
+        let dir = Dir(std::env::temp_dir().join(format!("relax-cohort-{:x}", crate::pack::nonce())));
+        crate::cache::pool_runtime::with_precompiled_desktop(r#"#![no_std]
+            #[inline(never)] pub fn startup() -> u64 { 40 }
+            #[cold] pub fn idle() -> u64 { 2 }
+            #[inline(never)] pub fn later() -> u64 { 8 }
+            #[inline(never)] pub fn priority() -> u64 { 9 }
+            #[inline(never)] pub fn tail() -> u64 { 7 }
+            pub extern "C" fn main() -> u64 { startup() + idle() + later() + priority() + tail() }
+        "#, |mut out, boot| {
+            out.unit.retired = true;
+            let session = out.unit.session.clone();
+            let (b, _) = fast_demand(&out.unit).unwrap();
+            let slot = |name| (0..b.slot_count() as u32).find(|&id| b.slot_binding(id).unwrap().name.ends_with(name)).unwrap();
+            let (start, idle, tail) = (slot("::startup"), slot("::idle"), slot("::tail"));
+            let later = slot("::later");
+            let priority = slot("::priority");
+            let up = &mut *out.unit as *mut Unit;
+            let frames = crate::postframe::FRAMES.swap(4, Ordering::Relaxed);
+            // SAFETY: this test pins the private launch through both captures.
+            let launch = unsafe { prepare_prelink_with_cohort(up, PrelinkOrder::Observed, Some(&dir.0)) }.unwrap();
+            let record = launch.record.unwrap();
+            assert!(!record.early_ready().load(Ordering::Acquire));
+            // SAFETY: no other thread calls either body or mutates the Unit.
+            unsafe {
+                assert!(demand(up, start).is_some());
+                crate::postframe::FRAMES.store(5, Ordering::Relaxed);
+                assert!(demand(up, idle).is_some());
+                // A non-pool install after hydration must not become an idle prediction.
+                (*up).start_order.push(tail);
+            }
+            // A regression waiting for the pending task fails without hanging the suite.
+            std::thread::scope(|scope| {
+                let (saved, wait) = std::sync::mpsc::channel();
+                let worker = scope.spawn(move || {
+                    let result = wait.recv_timeout(std::time::Duration::from_millis(500));
+                    drop(launch.after_present);
+                    result.unwrap();
+                });
+                // SAFETY: only the test holds the Unit. The worker merely drops a task.
+                assert_eq!(unsafe { record.record(up) }.unwrap(), (1, 1));
+                saved.send(()).unwrap();
+                worker.join().unwrap();
+            });
+            assert!(record.early_ready().load(Ordering::Acquire));
+            // SAFETY: same private launch.
+            assert_eq!(unsafe { record.record_early(up) }.unwrap(), (1, 1));
+            // A later interaction wakes the same saver, even after its
+            // first idle snapshot. Input during encoding defers the write.
+            crate::postframe::FRAMES.store(2400, Ordering::Relaxed);
+            // SAFETY: no other thread uses this launch.
+            unsafe {
+                assert!(demand(up, later).is_some());
+                assert!(record.wait_for_interactive(1));
+                let stopped = AtomicBool::new(true);
+                assert_eq!(record.capture(up, CaptureWindow::Startup(record.from), &[], &stopped, || panic!("stopped")).unwrap(), (0, 0));
+                assert_eq!(record.record_session(up, false, || false).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+                assert_eq!(record.record_session(up, false, || true).unwrap(), (1, 0, 2));
+                assert_eq!(record.record_session(up, true, || true).unwrap(), (0, 1, 2));
+            }
+            crate::postframe::FRAMES.store(frames, Ordering::Relaxed);
+            drop((b, launch.task, out));
+            let mut next = boot.launch(&session).unwrap();
+            next.unit.retired = true;
+            let (b, d) = fast_demand(&next.unit).unwrap();
+            // SAFETY: both tasks run synchronously before this launch is dropped.
+            let launch = unsafe { prepare_prelink_with_cohort(&mut *next.unit, PrelinkOrder::Observed, Some(&dir.0)) }.unwrap();
+            assert_eq!(launch.cohort, 3);
+            launch.task.unwrap()();
+            assert!(b.installed(start).is_some() && b.installed(idle).is_some() && b.installed(later).is_some());
+            assert!(b.installed(priority).is_none() && b.installed(tail).is_none());
+            let record = launch.record.unwrap();
+            // A prediction saved after the startup snapshot still gets
+            // priority over the full scan without becoming demand.
+            assert_eq!(cohort::merge(&record.path, &d.fast.as_ref().unwrap().identity, b.slot_count() as u32, &[], &[priority],
+                |id| b.symbol(id), |sym| b.slot(sym), || true).unwrap(), 1);
+            let ready = record.early_ready();
+            let seen = Arc::new(AtomicBool::new(false));
+            let (checked, bridge) = (seen.clone(), b.clone());
+            *d.hook.lock().unwrap() = Some(Arc::new(move |phase| {
+                if phase == "cold scan" {
+                    assert!(ready.load(Ordering::Acquire));
+                    assert!(bridge.installed(idle).is_some() && bridge.installed(later).is_some());
+                    assert!(bridge.installed(priority).is_some());
+                    assert!(bridge.installed(tail).is_none());
+                    checked.store(true, Ordering::Release);
+                }
+            }));
+            let previous = FIRST_PRESENT.swap(true, Ordering::AcqRel);
+            launch.after_present.unwrap()();
+            FIRST_PRESENT.store(previous, Ordering::Release);
+            *d.hook.lock().unwrap() = None;
+            assert!(seen.load(Ordering::Acquire) && b.installed(tail).is_some());
+            assert_eq!(record.interactive_len(), 0);
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn after_present_prelinks_o3_before_o1() {
+        isolated_test!(after_present_prelinks_o3_before_o1);
+        let dir = Dir(std::env::temp_dir().join(format!("relax-cohort-{:x}", crate::pack::nonce())));
+        crate::cache::pool_runtime::with_precompiled_desktop(r#"#![no_std]
+            #[cold] pub fn slow() -> u64 { 2 }
+            #[inline(never)] pub fn fast() -> u64 { 40 }
+            pub extern "C" fn main() -> u64 { slow() + fast() }
+        "#, |mut out, _| {
+            out.unit.retired = true;
+            let (b, d) = fast_demand(&out.unit).unwrap();
+            let slot = |name| (0..b.slot_count() as u32).find(|&id| b.slot_binding(id).unwrap().name.ends_with(name)).unwrap();
+            let (fast, slow) = (slot("::fast"), slot("::slow"));
+            assert!(b.installed(fast).is_none() && b.installed(slow).is_none());
+            // SAFETY: this test pins the private Unit through both passes.
+            let launch = unsafe { prepare_prelink_with_cohort(&mut *out.unit, PrelinkOrder::Observed, Some(&dir.0)) }.unwrap();
+            let wait = background_prelink_wait(&out.unit.hydrate, || true).unwrap();
+            let seen = Arc::new(AtomicBool::new(false));
+            let (synced, bridge) = (seen.clone(), b.clone());
+            *d.hook.lock().unwrap() = Some(Arc::new(move |phase| {
+                if phase == "sync" && bridge.installed(fast).is_some() && bridge.installed(slow).is_none() {
+                    synced.store(true, Ordering::Release);
+                }
+            }));
+            let previous = FIRST_PRESENT.swap(true, Ordering::AcqRel);
+            crate::pool::scope(|scope| {
+                scope.spawn(launch.after_present.unwrap());
+                wait();
+                assert!(seen.load(Ordering::Acquire));
+                assert_eq!(b.installed(fast).unwrap().object.verdict().rank, TierRank::O3Baseline);
+                assert_eq!(b.installed(slow).unwrap().object.verdict().rank, TierRank::O1);
+            });
+            FIRST_PRESENT.store(previous, Ordering::Release);
+            *d.hook.lock().unwrap() = None;
+        });
+    }
+
     /// A device keeps the slots its run linked on demand before the first present, in call order.
     /// Its next launch links those alone before entry, frame-sorted: each pack frame they read is
     /// decoded once, and nothing past the cohort links ahead of its calls.
@@ -3426,8 +4566,8 @@ mod tests {
     #[test]
     fn a_kept_startup_cohort_links_alone_and_decodes_each_frame_once() {
         isolated_test!(a_kept_startup_cohort_links_alone_and_decodes_each_frame_once);
-        // Keep 65 cold steps across the background batch boundary.
-        const STEPS: usize = 260;
+        // Keep at least one full background batch across a frame boundary.
+        const STEPS: usize = 4 * (BATCH_BG + 1);
         let mut src = String::from("#![no_std]\n");
         for i in 0..STEPS {
             src += &format!("#[inline(never)] pub extern \"C\" fn step_{i}(x: u64) -> u64 {{ (x >> 1) ^ {} }}\n", 2 * i + 3);
@@ -3482,12 +4622,13 @@ mod tests {
                     assert_eq!(fresh.bytes(f.object_id, f.locator).unwrap(), held.bytes(f.object_id, f.locator).unwrap());
                 }
             }
+            drop(p.after_present);
             let record = p.record.unwrap();
             // SAFETY: as above.
             assert_eq!(unsafe { record.record(up) }.unwrap(), (calls.len(), calls.len()));
             let path = cohort::path(&dir.0, &b.boot.launch.seal.key);
             assert_eq!(cohort::load(&path, &fast.identity, b.slot_count() as u32), calls);
-            drop((p.task, p.after_present, b, d));
+            drop((p.task, b, d));
             drop(first);
 
             let mut again = boot.launch(&session).unwrap();
@@ -3526,14 +4667,11 @@ mod tests {
             }
             // Its links are no demand: the run's own demand alone joins the cohort.
             assert_eq!(again.unit.start_order.len(), from);
-            // SAFETY: as above.
-            assert_eq!(unsafe { p.record.unwrap().record(up) }.unwrap(), (0, 0));
-            assert_eq!(cohort::load(&path, &fast.identity, b.slot_count() as u32), calls);
             assert!(b.ready_arena().is_none(), "a projected launch decodes no dictionary");
 
             let tail: Vec<_> = (0..b.slot_count() as u32).filter(|&id|
                 b.physical(id) == id && b.mapped_o3(id) && b.installed(id).is_none()).collect();
-            assert!(tail.len() > 64);
+            assert!(tail.len() > BATCH_BG);
             let frames = frame_count(&tail);
             fast.release_frames();
             let reads = jit_obs().snapshot().counters.frame_reads;
@@ -3547,9 +4685,25 @@ mod tests {
             FIRST_PRESENT.store(previous, Ordering::Release);
             *d.hook.lock().unwrap() = None;
             assert!(tail.iter().all(|&id| b.installed(id).is_some()));
-            assert_eq!(syncs.load(Ordering::Relaxed) as usize, tail.len().div_ceil(64));
+            let mut locations: Vec<_> = tail.iter().map(|&id| {
+                let row = fast.page.row(id).unwrap();
+                (row.pack_idx, row.frame_id)
+            }).collect();
+            locations.sort_unstable();
+            let mut batches = 1;
+            let mut first = 0;
+            for i in BATCH_BG..locations.len() {
+                if i - first >= BATCH_BG && locations[i-1] != locations[i] {
+                    batches += 1;
+                    first = i;
+                }
+            }
+            assert_eq!(syncs.load(Ordering::Relaxed), batches);
             assert_eq!(jit_obs().snapshot().counters.frame_reads - reads, frames);
             assert_eq!(again.unit.start_order.len(), from);
+            // SAFETY: as above. Neither prelink extends the demand snapshot.
+            assert_eq!(unsafe { p.record.unwrap().record(up) }.unwrap(), (0, 0));
+            assert_eq!(cohort::load(&path, &fast.identity, b.slot_count() as u32), calls);
         });
     }
 
@@ -3764,16 +4918,23 @@ mod tests {
         QUIT_SEEN.store(false, Ordering::Release);
     }
 
+    pub(crate) fn warm_caller_with_missing_leaf() -> Box<Unit> {
+        let Fixture { mut u, facts, .. } = fixture(true);
+        // SAFETY: the fixture pins the warm caller and its lazy leaf.
+        unsafe { demand(&mut *u, 0) }.unwrap();
+        facts.0.store(false, Ordering::Release);
+        assert_eq!(u.hydrate.state(), HydrateState::Deferred);
+        u
+    }
+
     /// A missing callee the app's quit stopped waiting for the restore is the quit's: its thread
     /// leaves as the run ended, never with a hydration failure that would end the run with it.
     #[test]
     fn a_lazy_call_the_quit_stopped_leaves_as_the_run_ended() {
         isolated_test!(a_lazy_call_the_quit_stopped_leaves_as_the_run_ended);
-        let Fixture { mut u, facts, .. } = fixture(true);
+        let mut u = warm_caller_with_missing_leaf();
         let up = &mut *u as *mut Unit;
-        // SAFETY: the fixture pins the warm caller and its lazy leaf through call_jit.
-        let entry = unsafe { demand(up, 0) }.unwrap();
-        facts.0.store(false, Ordering::Release);
+        let entry = u.entry(0);
         QUIT_SEEN.store(true, Ordering::Release);
         // SAFETY: the caller jumps through the reserved lazy slot.
         let error = unsafe { call_jit(up, entry, 0) }.unwrap_err();
@@ -3807,6 +4968,53 @@ mod tests {
         }
         assert_eq!(stats(&u.hydrate).unwrap(), Stats { links: LEAVES as u64, installs: LEAVES as u64, ..Default::default() });
         assert!(jit_obs().snapshot().counters.direct_installs >= u64::from(LEAVES));
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn prelink_can_seal_beyond_the_thunks_and_still_retarget() {
+        isolated_test!(prelink_can_seal_beyond_the_thunks_and_still_retarget);
+        let Fixture { mut u, .. } = fixture_with(true, 2);
+        // Model a full lower band without faulting in its pages.
+        u.sealed_next.store(u.sealed_end, Ordering::Release);
+        let page = os::mem::page_size();
+        let first = u.code_next.load(Ordering::Acquire);
+        u.shrink_code_window(u.first_room() + 10 * page);
+        assert!(PrelinkWindow::reserve(&u, u64::MAX).is_none());
+        assert_eq!(u.code_next.load(Ordering::Acquire), first);
+        let window = PrelinkWindow::reserve(&u, page).unwrap();
+        let second = PrelinkWindow::reserve(&u, page).unwrap();
+        assert!(window.base >= first && second.base >= window.end);
+        assert_eq!(window.seal, u.sealed_end != 0);
+        assert_eq!(second.seal, window.seal);
+        assert!(u.code_next.load(Ordering::Acquire) + u.first_room() + 2 * page <= u.code_end);
+        let b = u.hydrate.pool_bridge().unwrap().clone();
+        let d = lookup(&b).unwrap();
+        let sym = b.symbol(4).unwrap();
+        let piece = d.prepare(&b, &u.slots, 4, sym, 0).unwrap();
+        let batch = d.map(None, window.target(&AtomicU64::new(window.base), window.end),
+            &[piece.code()], 1, &*d.cancel).unwrap();
+        let target = batch.at[0];
+        assert_eq!(os::mem::sealed_code(target), window.seal);
+        let linked = piece.resident(&batch, 0);
+        let up = &mut *u as *mut Unit;
+        assert!(owner::call(owner::Class::Program, || {
+            d.commit(up, &b, 4, sym, patch_epoch(), linked, LinkCause::Observed, &mut RefList::default())
+        }));
+        let thunk = u.slots.thunk(4);
+        // SAFETY: the fixture owns the published, aligned thunk through both installs.
+        let head = || unsafe { std::ptr::read_volatile(thunk as *const u32) };
+        if window.seal {
+            assert_ne!(head(), x64::THUNK_HEAD_TABLE);
+            assert_eq!(head(), x64::thunk_head(thunk, target));
+        }
+        // SAFETY: this fixture's leaf takes no arguments and returns 42.
+        let call: unsafe extern "C" fn() -> u64 = unsafe { std::mem::transmute(thunk as usize) };
+        assert_eq!(unsafe { call() }, 42);
+        let slot = SlotWord::of(&u.slots, 4);
+        // SAFETY: the lazy stub was published with the slots and stays resident.
+        unsafe { slot.commit_install(slot.version(), u.slots.stub(4), &[], &NeverCancel, || {}) }.unwrap();
+        assert_eq!(head(), x64::THUNK_HEAD_TABLE);
     }
 
     #[test]
@@ -3898,8 +5106,16 @@ mod tests {
         for phase in ["claim", "decode", "sync", "epoch", "facts"] {
             let facts = facts.clone();
             let cancel = d.cancel.clone();
+            let linker = Arc::downgrade(&d);
             *d.hook.lock().unwrap() = Some(Arc::new(move |at| {
-                if at == "claim" { assert!(probe().is_none()); }
+                if at == "claim" {
+                    // The caller has yet to read its record or queue the owner.
+                    let d = linker.upgrade().unwrap();
+                    let mut batch = [7].into_iter();
+                    assert_eq!(prelink_slice(&mut batch, Some(&d.background), || 0).next(), None);
+                    assert_eq!(batch.len(), 1);
+                    assert!(probe().is_none());
+                }
                 if phase == "decode" && phase == at { panic!("injected decode panic"); }
                 if phase == at { cancel.store(true, Ordering::Release); }
                 if at == "sync" && phase == "epoch" { bump_patch_epoch(); }
@@ -3908,6 +5124,7 @@ mod tests {
             let result = std::panic::catch_unwind(probe);
             if phase == "decode" { assert!(result.is_err()); } else { assert_eq!(result.unwrap(), None); }
             assert!(d.flights.lock().unwrap().is_empty());
+            assert!(!d.background.demand_active.load(Ordering::Acquire));
             assert_eq!(slot_word(&u, 1), u.slots.stub(1));
             assert!(u.code.read().unwrap().bodies_of(1).is_empty());
             assert!(u.hydrate.pool_bridge().unwrap().installed(1).is_none());

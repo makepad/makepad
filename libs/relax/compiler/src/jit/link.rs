@@ -167,7 +167,7 @@ impl Unit {
             // requests (const_drain) and the build's next take finds it
             if WANT_CONSTS.try_with(|w| w.get()).unwrap_or(false) {
                 let epoch = self.tcx.collect_epoch.load(Ordering::SeqCst);
-                want(Wanted::Const(d, args.clone()), epoch);
+                want(self, Wanted::Const(d, args.clone()), epoch);
             }
         }
         owner::call(owner::Class::Job, || unsafe { (&mut *self.self_ptr.0).const_addr(d, args) })
@@ -303,7 +303,7 @@ impl Unit {
             // warm run's disk-cache code initializes without publishing: core::heap::alloc & co
             // failed their fronts for the whole run, and their hot callers' O3 builds left them out)
             if WANT_CONSTS.try_with(|w| w.get()).unwrap_or(false) {
-                want(Wanted::Static(d), self.tcx.collect_epoch.load(Ordering::SeqCst));
+                want(self, Wanted::Static(d), self.tcx.collect_epoch.load(Ordering::SeqCst));
             }
             lower_ahead_needs_unit();
         }
@@ -328,7 +328,9 @@ impl Unit {
 
     pub(super) fn const_addr_inner(&mut self, d: DefId, mut args: Vec<TyId>) -> Option<u64> {
         args.iter_mut().for_each(|t| *t = self.tcx.tys.erase_regions(*t));
-        let reader = BUILD_STACK.try_with(|s| s.borrow().last().copied()).ok().flatten();
+        // (the innermost build is the reader when it is one of this unit's)
+        let unit = self as *const Unit as usize;
+        let reader = BUILD_STACK.try_with(|s| s.borrow().last().copied()).ok().flatten().filter(|b| b.0 == unit).map(|b| b.1);
         if let Some(r) = reader {
             note_const_reader(self, d, r);
         }
@@ -467,7 +469,7 @@ impl Unit {
 
     /// Static `d` is initialized at `a` (not waiting for the post-boot loader to run it again).
     pub(super) fn static_ready(&self, d: DefId, a: u64) -> bool {
-        self.statics.get(&d) == Some(&a) && !DEFERRED_STATICS.lock().unwrap_or_else(|e| e.into_inner()).contains(&d.0)
+        self.statics.get(&d) == Some(&a) && !DEFERRED_STATICS.lock().unwrap_or_else(|e| e.into_inner()).contains(&(self.self_ptr.0 as usize, d.0))
     }
 
     pub(super) fn static_error(&mut self, d: DefId, msg: String) {
@@ -480,14 +482,14 @@ impl Unit {
         if let Some(&a) = self.statics.get(&d) {
             // its initializer needed a module the post-boot loader has loaded since: run it
             // again into the same storage (its symbol already names that address)
-            if DEFERRED_STATICS.lock().unwrap_or_else(|e| e.into_inner()).remove(&d.0) {
-                let pending = PendingInit::arm(d);
+            if DEFERRED_STATICS.lock().unwrap_or_else(|e| e.into_inner()).remove(&(self.self_ptr.0 as usize, d.0)) {
+                let pending = PendingInit::arm(self, d);
                 cert_note_code();
                 let r = self.run_init(d, Vec::new(), a);
                 pending.disarm();
                 if r.is_none() {
                     if self.cache_target_only { return self.reject_static(d, a); }
-                    if DEFERRED_ABORT.with(|f| f.get()) { crate::zone_alloc::kept_with(|| DEFERRED_STATICS.lock().unwrap_or_else(|e| e.into_inner()).insert(d.0)); }
+                    if DEFERRED_ABORT.with(|f| f.get()) { crate::zone_alloc::kept_with(|| DEFERRED_STATICS.lock().unwrap_or_else(|e| e.into_inner()).insert((self.self_ptr.0 as usize, d.0))); }
                     return a;
                 }
                 let sym = self.syms.intern(crate::syms::SymKind::Static(d), a);
@@ -567,7 +569,7 @@ impl Unit {
         let cached = unsafe { crate::cache::const_value(self.self_ptr.0, d, &[]) };
         let ctfe_code = self.stats.ctfe_code;
         let ran = cached.is_none().then(|| {
-            let pending = PendingInit::arm(d);
+            let pending = PendingInit::arm(self, d);
             let cert = CertGuard::begin(FnKey::Inst(d, Vec::new()));
             let r = self.run_init(d, Vec::new(), buf);
             pending.disarm();
@@ -584,7 +586,7 @@ impl Unit {
             // needs a skipped module: evaluated again (same storage) once the outer compile
             // loaded it; the build using it fails meanwhile (DEFERRED_ABORT)
             if !self.cache_target_only && DEFERRED_ABORT.with(|a| a.get()) {
-                crate::zone_alloc::kept_with(|| DEFERRED_STATICS.lock().unwrap_or_else(|e| e.into_inner()).insert(d.0));
+                crate::zone_alloc::kept_with(|| DEFERRED_STATICS.lock().unwrap_or_else(|e| e.into_inner()).insert((self.self_ptr.0 as usize, d.0)));
                 return buf;
             }
             return self.reject_static(d, buf);
@@ -1165,8 +1167,9 @@ pub(crate) fn loader_symbol(name: &[u8]) -> Option<usize> {
         b"malloc_trim" | b"malloc_zone_pressure_relief" => crate::zone_alloc::domain::symbol(name),
         // the web target's runtime and its embedder's page side (web.rs), then run-time modules
         // (modules.rs; Relax's std::relax); the C allocator through relax inspect's heap veneers
-        // (one indirect jump; tracking patches the word)
-        _ => loader_static(name).or_else(|| crate::web::symbol(name)).or_else(|| crate::inspect::heap::veneer(name)).or_else(|| crate::modules::symbol(name)),
+        // (one indirect jump; tracking patches the word); the host's hardware AES (host_syms.rs)
+        _ => loader_static(name).or_else(|| crate::web::symbol(name)).or_else(|| crate::inspect::heap::veneer(name)).or_else(|| crate::modules::symbol(name))
+            .or_else(|| crate::host_syms::symbol(name)),
     }
 }
 
@@ -1424,7 +1427,7 @@ pub(super) fn want_missing_body_consts(u: &Unit, body: &Body) -> bool {
     let mut missing = false;
     let mut note = |d: DefId, args: Vec<TyId>| {
         if u.front.consts.get(&(d, args.clone())).is_none() && seen.insert((d, args.clone())) {
-            want(Wanted::Const(d, args), epoch);
+            want(u, Wanted::Const(d, args), epoch);
             missing = true;
         }
     };
@@ -1459,10 +1462,13 @@ pub(super) fn want_missing_body_consts(u: &Unit, body: &Body) -> bool {
     missing
 }
 
-/// Notes `w` for the owner's const_drain (and for the O3 build that asked: BUILD_WANTS).
-pub(super) fn want(w: Wanted, epoch: u64) {
-    let _ = BUILD_WANTS.try_with(|b| if let Some(v) = b.borrow_mut().as_mut() { v.push(wanted_key(&w, epoch)) });
-    crate::zone_alloc::kept_with(|| CONSTS_WANTED.lock().unwrap_or_else(|e| e.into_inner()).push((w, epoch)));
+/// Notes `w`, named by `u`'s lowering, for the owner's drain of `u`'s front (const_drain_front),
+/// and for the O3 build that asked (BUILD_WANTS: the program unit's tier-up only).
+pub(super) fn want(u: &Unit, w: Wanted, epoch: u64) {
+    if !u.aux {
+        let _ = BUILD_WANTS.try_with(|b| if let Some(v) = b.borrow_mut().as_mut() { v.push(wanted_key(&w, epoch)) });
+    }
+    crate::zone_alloc::kept_with(|| u.front.consts_wanted.lock().unwrap_or_else(|e| e.into_inner()).push((w, epoch)));
     let _ = WANT_NOTES.try_with(|n| n.set(n.get().wrapping_add(1)));
 }
 
@@ -1486,7 +1492,7 @@ pub(super) fn wanted_key(w: &Wanted, epoch: u64) -> u64 {
     std::hash::BuildHasher::hash_one(&crate::fxhash::FxBuild::default(), (w, epoch))
 }
 
-/// What a background build's front found missing (CONSTS_WANTED)
+/// What a background build's front found missing (FrontShared::consts_wanted)
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(super) enum Wanted {
     Const(DefId, Vec<TyId>),
@@ -1560,25 +1566,44 @@ pub(super) fn want_in_front(u: &Unit, body: Option<&Body>, w: impl FnOnce(Option
     if held.is_none() {
         return false;
     }
-    want(w(body.and(held)), u.tcx.collect_epoch.load(Ordering::SeqCst));
+    want(u, w(body.and(held)), u.tcx.collect_epoch.load(Ordering::SeqCst));
     true
 }
 
-/// Owner, before each request: the constants CONSTS_WANTED names, evaluated into FrontShared::consts
-/// (Unit::const_addr publishes there), and its thread-local statics, placed into FrontShared::tls.
-/// One that fails is not asked for again by this drain; a build that needs it bails as before
-/// (the owner's lowering reports it). A span of makepad inspect's timeline when it has work.
+/// Owner, before each request: const_drain_front of the runtime unit's front. An auxiliary unit's
+/// front (a recorded child, the macro world) is drained by its own builds (prefront_slot).
 pub(crate) fn const_drain() {
-    let want = std::mem::take(&mut *CONSTS_WANTED.lock().unwrap_or_else(|e| e.into_inner()));
-    if want.is_empty() {
-        return;
-    }
     let up = cur_unit();
     if up.is_null() {
         return;
     }
+    // SAFETY: the owner's current unit outlives the owner's turn between requests.
+    const_drain_front(unsafe { &(*up).front });
+}
+
+/// Owner: the constants `front`'s unit noted (FrontShared::consts_wanted), evaluated into
+/// FrontShared::consts (Unit::const_addr publishes there), and its thread-local statics, placed
+/// into FrontShared::tls, in that unit and no other. One that fails is not asked for again by this
+/// drain; a build that needs it bails as before (the owner's lowering reports it). A span of
+/// makepad inspect's timeline when it has work.
+pub(crate) fn const_drain_front(front: &FrontShared) {
+    let want = std::mem::take(&mut *front.consts_wanted.lock().unwrap_or_else(|e| e.into_inner()));
+    if want.is_empty() {
+        return;
+    }
+    let up = front.unit.load(Ordering::Acquire);
+    // (a front whose unit is gone or retiring: nothing is made for it)
+    if up.is_null() || !front.alive.load(Ordering::Acquire) || unsafe { (*up).retired } {
+        return;
+    }
     let _span = crate::inspect::timeline::span("owner const drain");
+    // SAFETY: owner; an alive front's unit is pinned until its drop clears `alive` under the
+    // front write lock, and a retiring unit was refused above.
     let u = unsafe { &mut *up };
+    // (left-out O3 builds wait on the program unit's items only: an auxiliary unit's are keyed by
+    // its own ids)
+    let aux = u.aux;
+    let drained = |item: u64, ok: bool| if !aux { left_out_drained(item, ok) };
     let epoch = u.tcx.collect_epoch.load(Ordering::SeqCst);
     let mut seen: crate::fxhash::HashSet<Wanted> = Default::default();
     for (w, e) in want {
@@ -1586,7 +1611,7 @@ pub(crate) fn const_drain() {
         // an item of an earlier epoch is made by no drain)
         let item = wanted_key(&w, e);
         if e != epoch {
-            left_out_drained(item, false);
+            drained(item, false);
             continue;
         }
         if !seen.insert(w.clone()) {
@@ -1594,12 +1619,12 @@ pub(crate) fn const_drain() {
         }
         // each item's builds a caught panic left open are closed after it: the next item's
         // evaluation may build the same fn (the hf64! constants all call parse_hex_exact)
-        let _close = CloseBuildsAbove(up, BUILD_STACK.with(|s| s.borrow().len()));
+        let _close = CloseBuildsAbove(BUILD_STACK.with(|s| s.borrow().len()));
         let (d, ok) = match w {
             Wanted::Entry(key) => {
                 let id = u.fn_id(key);
                 let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| u.entry(id))).is_ok();
-                left_out_drained(item, ok);
+                drained(item, ok);
                 if ahead_trace() {
                     eprintln!("const-drain: entry of {} {}", u.fns[id as usize].name(), if ok { "taken" } else { "failed" });
                 }
@@ -1607,7 +1632,7 @@ pub(crate) fn const_drain() {
             }
             Wanted::Vtable(src, dy) => {
                 let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| u.vtable(src, dy).is_ok())).unwrap_or(false);
-                left_out_drained(item, ok);
+                drained(item, ok);
                 if ahead_trace() {
                     eprintln!("const-drain: a vtable {}", if ok { "made" } else { "failed" });
                 }
@@ -1615,21 +1640,21 @@ pub(crate) fn const_drain() {
             }
             Wanted::Body(slot, what, body) => {
                 if u.front.body_consts.get(&what.key(u, slot)).is_some() {
-                    left_out_drained(item, true);
+                    drained(item, true);
                     continue;
                 }
                 // as the slot's own lowering: its reader of the constants this evaluation reads
                 // (a patch of one rebuilds the slot), a deferred retry of this evaluation only
-                let depth = BUILD_STACK.with(|s| { let mut s = s.borrow_mut(); s.push(slot); s.len() - 1 });
+                let depth = BUILD_STACK.with(|s| { let mut s = s.borrow_mut(); s.push((up as usize, slot)); s.len() - 1 });
                 let deferred = DEFERRED_ABORT.with(|a| a.replace(false));
                 let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match what {
                     BodyConst::Promoted(e, t) => u.promoted_addr(&body.0, e, t, slot).is_ok(),
                     BodyConst::Block(bl, t) => { u.const_block(&body.0, bl, t, slot); true }
                 })).unwrap_or(false);
                 DEFERRED_ABORT.with(|a| a.set(deferred));
-                unsafe { close_builds_above(up, depth + 1) };
+                unsafe { close_builds_above(depth + 1) };
                 BUILD_STACK.with(|s| s.borrow_mut().truncate(depth));
-                left_out_drained(item, ok);
+                drained(item, ok);
                 if ahead_trace() {
                     eprintln!("const-drain: a value of the body of {} {}", u.fns[slot as usize].name(), if ok { "evaluated" } else { "failed" });
                 }
@@ -1637,28 +1662,32 @@ pub(crate) fn const_drain() {
             }
             Wanted::Const(d, args) => {
                 if u.front.consts.get(&(d, args.clone())).is_some() {
-                    left_out_drained(item, true);
+                    drained(item, true);
                     continue;
                 }
                 (d, matches!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| u.const_addr(d, args))), Ok(Some(_))))
             }
             Wanted::Tls(d) => {
                 if u.front.tls.get(&d).is_some() {
-                    left_out_drained(item, true);
+                    drained(item, true);
                     continue;
                 }
                 (d, matches!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| u.thread_local_place(d))), Ok(Some(_))))
             }
             // (Unit::static_addr publishes an initialized static into FrontShared::consts)
             Wanted::Static(d) => {
-                if u.static_is_shared(d) || u.front.consts.get(&(d, Vec::new())).is_some() {
-                    left_out_drained(item, true);
+                let Ok(shared) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| u.static_is_shared(d))) else {
+                    drained(item, false);
+                    continue;
+                };
+                if shared || u.front.consts.get(&(d, Vec::new())).is_some() {
+                    drained(item, true);
                     continue;
                 }
                 (d, std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| u.static_addr(d))).is_ok_and(|a| a != 0))
             }
         };
-        left_out_drained(item, ok);
+        drained(item, ok);
         if ahead_trace() {
             eprintln!("const-drain: {} {}", u.prog.def_path(d), if ok { "evaluated" } else { "failed" });
         }

@@ -99,6 +99,20 @@ fn phase(name: &str, t: Instant) {
     phase_ms(name, t.elapsed().as_secs_f64() * 1e3);
 }
 
+/// The boot's phase once the boot phase `name` is done (a `phase` line of the report, its counts
+/// in parentheses or not), as the run's window shows it; None: the phase stays.
+pub fn boot_phase_after(name: &str) -> Option<crate::run_state::Phase> {
+    use crate::run_state::Phase;
+    match name.split(" (").next().unwrap_or(name) {
+        "build scripts" => Some(Phase::Parse),
+        "load+parse" => Some(Phase::Resolve),
+        "resolve" => Some(Phase::Typecheck),
+        "signatures" => Some(Phase::Link),
+        "image" => Some(Phase::Codegen),
+        _ => None,
+    }
+}
+
 fn phase_ms(name: &str, ms: f64) {
     if !silent() {
         verbose!("relax: {:<28} {:>9.1} ms   (t={:.0} ms)", name, ms, crate::clock::ms_since_start());
@@ -107,16 +121,7 @@ fn phase_ms(name: &str, ms: f64) {
     report("phase", name.split(" (").next().unwrap_or(name));
     { let _k = crate::zone_alloc::kept(); PHASES.lock().unwrap().push((name.to_string(), ms)); }
     crate::tui::phase_done(name);
-    use crate::run_state::{self, Phase};
-    let next = match name.split(" (").next().unwrap_or(name) {
-        "build scripts" => Some(Phase::Parse),
-        "load+parse" => Some(Phase::Resolve),
-        "resolve" => Some(Phase::Typecheck),
-        "signatures" => Some(Phase::Link),
-        "image" => Some(Phase::Codegen),
-        _ => None,
-    };
-    if let Some(next) = next { run_state::progress(None, next, None, None, ""); }
+    if let Some(next) = boot_phase_after(name) { crate::run_state::progress(None, next, None, None, ""); }
     // makepad inspect's memory timeline: the boot phase that just ended
     crate::inspect::mem::mark(&format!("{} done", name.split(" (").next().unwrap_or(name)));
 }
@@ -368,6 +373,34 @@ pub(crate) fn hosted_run() -> bool {
     HOSTED_RUN.load(Ordering::Acquire)
 }
 
+/// How a hosted run compiles again after its first compile (a restart in place, a retry of a build
+/// that failed), as the runner prepared it ([`set_prepare_compile`]).
+pub enum Compile {
+    /// with the run's own session and words
+    AsStarted,
+    /// with this session and these words, for this compile alone: the next one is prepared again
+    With(std::sync::Arc<crate::Session>, Vec<String>),
+    /// not at all: a restart or the run's end called it off while it was prepared ([`compile_called_off`])
+    CalledOff,
+}
+
+/// What a hosted run does before each compile after its first, on its compile thread with its window
+/// showing the boot (the first compile the runner prepares before the run): an app's run readies
+/// its O3 cache, which the edit that restarted it left stale, as its start did. Set once.
+static PREPARE_COMPILE: std::sync::OnceLock<fn(&std::sync::Arc<crate::Session>, &[String]) -> Compile> = std::sync::OnceLock::new();
+
+/// The runner's preparation of a hosted run's later compiles ([`PREPARE_COMPILE`]), set once.
+pub fn set_prepare_compile(prepare: fn(&std::sync::Arc<crate::Session>, &[String]) -> Compile) {
+    let _ = PREPARE_COMPILE.set(prepare);
+}
+
+/// The compile being prepared is called off ([`PREPARE_COMPILE`]): a restart takes the run (a
+/// relaunch while it boots), or the run ends (its window closed, a quit signal). What the
+/// preparation started ends now: the restart and the quit wait for the boot.
+pub fn compile_called_off() -> bool {
+    crate::run_end::restarting() || jit::QUIT_SEEN.load(Ordering::Acquire)
+}
+
 pub fn cmd_run(sess: &std::sync::Arc<crate::Session>, args: &[String]) -> i32 {
     #[cfg(any(target_os = "linux", target_vendor = "apple"))]
     crate::run_end::leftovers::mark();
@@ -384,12 +417,23 @@ pub fn cmd_run(sess: &std::sync::Arc<crate::Session>, args: &[String]) -> i32 {
         HOST_THREAD.store(crate::inspect::threads::self_os_id(), Ordering::Release);
         let sess = sess.clone();
         let args = args.to_vec();
+        // the runner prepared the first compile before the run (`set_prepare_compile`)
+        let mut first = true;
         // (due from here: the inspect endpoint takes a relaunch before the compile thread runs)
         boot_begins();
         (host.run)(Box::new(move || {
             let _boot = Boot::on();
             start_console(&args);
-            cmd_run_inner(&sess, &args, None, Invocation::Run)
+            let later = !std::mem::replace(&mut first, false);
+            let compile = match PREPARE_COMPILE.get() {
+                Some(prepare) if later => prepare(&sess, &args),
+                _ => Compile::AsStarted,
+            };
+            match compile {
+                Compile::AsStarted => cmd_run_inner(&sess, &args, None, Invocation::Run),
+                Compile::With(sess, args) => cmd_run_inner(&sess, &args, None, Invocation::Run),
+                Compile::CalledOff => 1,
+            }
         }))
     } else {
         cmd_run_inner(sess, args, None, Invocation::Run)
@@ -501,11 +545,11 @@ fn run_ended(code: i32, json: bool, args: &[String], start: Instant) -> i32 {
 /// runs on the process's main thread with its output on the terminal, as its rustc build does.
 /// The graph resolved here is the boot's (BOOT_UNITS): the resolve does not run twice.
 fn hosted_program(sess: &std::sync::Arc<crate::Session>, args: &[String]) -> bool {
-    let (package, flags, workspace, run_dir) = match hosted_args(args) {
+    let (package, flags, workspace, run_dir, profile) = match hosted_args(sess, args) {
         HostedArgs::Decided(hosted) => return hosted,
-        HostedArgs::Resolve { package, flags, workspace, run_dir } => (package, flags, workspace, run_dir),
+        HostedArgs::Resolve { package, flags, workspace, run_dir, profile } => (package, flags, workspace, run_dir, profile),
     };
-    if let Some((_, hal)) = pool_preflight(sess, &workspace, &package, &flags) { return hal; }
+    if let Some((_, hal)) = pool_preflight(&profile, &workspace, &package, &flags) { return hal; }
     // resolved already by the runner's preflight (preflight_hosted), for the boot to take
     if let Some((p, f, w, _, hal)) = BOOT_UNITS.lock().unwrap().as_ref() {
         if *p == package && *f == flags && *w == workspace {
@@ -517,12 +561,14 @@ fn hosted_program(sess: &std::sync::Arc<crate::Session>, args: &[String]) -> boo
 
 /// What `hosted_program` reads of a run's words: a decision they make alone, or the package to
 /// resolve, with its flags, workspace and run dir.
-enum HostedArgs {
+pub(crate) enum HostedArgs {
     Decided(bool),
-    Resolve { package: String, flags: Vec<String>, workspace: String, run_dir: Option<std::path::PathBuf> },
+    Resolve { package: String, flags: Vec<String>, workspace: String, run_dir: Option<std::path::PathBuf>, profile: std::sync::Arc<crate::Session> },
 }
 
-fn hosted_args(args: &[String]) -> HostedArgs {
+pub(crate) fn hosted_args(sess: &crate::Session, args: &[String]) -> HostedArgs {
+    let mut options = sess.options.clone();
+    let mut no_live = false;
     let mut i = 0;
     let mut flags = Vec::new();
     let mut workspace = workspace_dir();
@@ -534,7 +580,15 @@ fn hosted_args(args: &[String]) -> HostedArgs {
             "--offline" | "--frozen" => { flags.push(args[i].clone()); i += 1; }
             "--workspace-dir" => { let Some(dir) = args.get(i + 1) else { return HostedArgs::Decided(false) }; workspace = dir.clone(); i += 2; }
             "--run-dir" => { run_dir = args.get(i + 1).map(std::path::PathBuf::from); i += 2; }
-            "--report-to" | "--cfg" | "--boundary" | "--known-refused" => i += 2,
+            "--report-to" | "--boundary" | "--known-refused" => i += 2,
+            "--cfg" => {
+                let Some(cfg) = args.get(i + 1) else { return HostedArgs::Decided(false) };
+                options.cfgs.push(crate::options::Options::cfg_entry(cfg));
+                i += 2;
+            }
+            "--no-live" | "--unattended" | "--silent" | "--json" => { no_live = true; i += 1; }
+            "--relaxed" => { options.relaxed = Some("all".into()); i += 1; }
+            a if a.starts_with("--relaxed=") => { options.relaxed = Some(a[10..].into()); i += 1; }
             _ => i += 1,
         }
     }
@@ -543,12 +597,20 @@ fn hosted_args(args: &[String]) -> HostedArgs {
     while let Some(w) = words.next() {
         match w.as_str() {
             "--domain" => return HostedArgs::Decided(true),
-            "--cfg" => { words.next(); }
-            _ if w.starts_with("--cfg=") => {}
+            "--cfg" => {
+                let Some(cfg) = words.next() else { return HostedArgs::Decided(false) };
+                options.cfgs.push(crate::options::Options::cfg_entry(cfg));
+            }
+            _ if w.starts_with("--cfg=") => options.cfgs.push(crate::options::Options::cfg_entry(&w[6..])),
             _ => flags.push(w.clone()),
         }
     }
-    HostedArgs::Resolve { package, flags, workspace, run_dir }
+    // A desktop probe must select the profile the driver will bind, including
+    // cfgs that are not Cargo flags. Virtual stores use a different backend.
+    options.live |= !no_live && live_sources(&workspace, false);
+    options.source_eager = eager_sources(false, sess.runtime.lazy_verify);
+    let profile = std::sync::Arc::new(crate::Session { options, runtime: sess.runtime.clone() });
+    HostedArgs::Resolve { package, flags, workspace, run_dir, profile }
 }
 
 /// Resolves the boot's unit graph (into BOOT_UNITS) and whether it links a window host. None:
@@ -577,14 +639,14 @@ fn resolve_hosted(sess: &std::sync::Arc<crate::Session>, package: String, flags:
 /// workspace. None: the runner looks the package up itself.
 pub fn preflight_hosted(sess: &std::sync::Arc<crate::Session>, args: &[String]) -> Option<String> {
     run_host(sess.runtime.boot_only, args)?;
-    let HostedArgs::Resolve { package, flags, workspace, run_dir } = hosted_args(args) else { return None };
+    let HostedArgs::Resolve { package, flags, workspace, run_dir, profile } = hosted_args(sess, args) else { return None };
     // Both the pool's build environment and the file probes name std. A loader
     // outside this checkout must make the same choice here as at publication.
     if !crate::vfs::is_virtual(&workspace) { checkout_std_env(&workspace); }
     let cwd = std::env::current_dir().ok()?.display().to_string();
     let here = workspace == cwd;
     if here {
-        if let Some((dir, _)) = pool_preflight(sess, &workspace, &package, &flags) { return Some(dir); }
+        if let Some((dir, _)) = pool_preflight(&profile, &workspace, &package, &flags) { return Some(dir); }
     }
     resolve_hosted(sess, package, flags, workspace, run_dir)?;
     if !here { return None; }
@@ -1480,6 +1542,18 @@ pub fn presents_hint() -> Option<bool> {
     }
 }
 
+/// A precompile must produce the exact profile the driver will bind. A
+/// different profile answers hosting questions but cannot satisfy this probe.
+pub(crate) fn o3_pool_preflight(sess: &std::sync::Arc<crate::Session>, workspace: &str, package: &str, flags: &[String]) -> bool {
+    let _kept = crate::zone_alloc::kept();
+    let start = Instant::now();
+    let Ok(Some(mut boot)) = desktop::Candidate::find(workspace, package, flags, sess, false, None) else { return false };
+    if !matches!(boot.is_complete_o3(), Ok(Some(_))) { return false; }
+    boot.probe_ms = start.elapsed().as_secs_f64() * 1e3;
+    *BOOT_CANDIDATE.lock().unwrap() = Some(boot);
+    true
+}
+
 /// The package's manifest folder and whether the program is hosted, from the
 /// pool. The candidate found stays for the next caller of the same launch.
 pub(crate) fn pool_preflight(sess: &std::sync::Arc<crate::Session>, workspace: &str, package: &str, flags: &[String]) -> Option<(String, bool)> {
@@ -1716,11 +1790,8 @@ fn launch_desktop(sess: &std::sync::Arc<crate::Session>, workspace: &str, packag
     // Link startup calls while the window finishes opening. Keep the
     // immutable index resident through this pass. The worker and first
     // present both return its pages after their last startup reads.
-    if let Some(task) = prelink {
-        if let Err(e) = crate::run_threads::spawn("run-pool-prelink", task) {
-            eprintln!("relax pool: startup bodies remain on demand ({e})");
-        }
-    }
+    let prelinking = prelink.and_then(|task| crate::run_threads::spawn("run-pool-prelink", task)
+        .inspect_err(|e| eprintln!("relax pool: startup bodies remain on demand ({e})")).ok());
     let started = ms();
     if hal {
         // (it opened beside the link)
@@ -1729,6 +1800,10 @@ fn launch_desktop(sess: &std::sync::Arc<crate::Session>, workspace: &str, packag
             crate::first_frame::no_window(package, &e);
             return Ok(Some(1));
         }
+    }
+    // `--prelink=all`: the whole pool links before main, while the window shows its progress.
+    if let Some(worker) = prelinking.filter(|_| jit::pool_demand::prelink_all()) {
+        if worker.join().is_err() { eprintln!("relax pool: the whole-pool prelink panicked; the rest links on demand"); }
     }
     enter_program(package, workspace, &runtime_env(&vars), None, false);
     crate::zone_alloc::compiler_hand_back_idle();
@@ -1970,11 +2045,13 @@ pub(crate) mod desktop_pool_tests {
     #[test]
     fn desktop_pool_preflight_keeps_launch_features_separate_from_runtime_flags() {
         for option in ["--ahead", "--quiet"] {
-            let args = ["--report-to", "sample.report", option, "sample", "--no-default-features", "--features", "standalone",
-                "--", "--remote"].map(str::to_owned);
-            let HostedArgs::Resolve { package, flags, .. } = hosted_args(&args) else { panic!("no package to probe") };
+            let args = ["--report-to", "sample.report", option, "--cfg", "first", "--no-live", "--offline", "sample",
+                "--no-default-features", "--features", "standalone", "--cfg", "second", "--cfg=third", "--", "--remote", "--cfg", "skip"].map(str::to_owned);
+            let HostedArgs::Resolve { package, flags, profile, .. } = hosted_args(&crate::Session::default(), &args) else { panic!("no package to probe") };
+            assert!(!profile.options.live);
+            assert_eq!(profile.options.cfgs, ["first", "second", "third"]);
             assert_eq!(package, "sample");
-            assert_eq!(flags, ["--no-default-features", "--features", "standalone"]);
+            assert_eq!(flags, ["--offline", "--no-default-features", "--features", "standalone"]);
         }
     }
 
@@ -2117,7 +2194,7 @@ fn cold_start_line(c: &crate::cache::Cache, crates: usize, restored: usize, fron
 
 /// Select once, before a checkout's first pool probe. Build scripts and their
 /// children inherit the same source tree even with a separate target dir.
-fn checkout_std_env(workspace: &str) {
+pub(crate) fn checkout_std_env(workspace: &str) {
     if std::env::var_os("RELAX_STD").is_some() { return; }
     if let Some(dir) = crate::std_candidates(Some(workspace)).into_iter().find(|c| std::path::Path::new(c).join("std/lib.rs").exists()) {
         std::env::set_var("RELAX_STD", dir);
@@ -2147,6 +2224,20 @@ pub fn canonical_std_env() {
         }
         std::env::set_var("RELAX_STD", &c);
     }
+}
+
+/// The run and the runner's early O3 lookup must choose the same profile.
+fn live_sources(workspace: &str, store_live: bool) -> bool {
+    std::env::var_os("RELAX_SCRIPT_DEPTH").is_none() && !silent() && (store_live || !crate::vfs::in_store(workspace))
+}
+
+fn eager_sources(watch: bool, lazy_verify: bool) -> bool {
+    loads_eagerly(
+        watch,
+        std::env::var("RELAX_CHECK_EAGER").ok().as_deref(),
+        lazy_verify,
+        std::env::var("RELAX_LAZY_DEFER").is_ok_and(|v| !v.trim().is_empty()),
+    )
 }
 
 /// Whether this load parses every file of its crates (`Options::source_eager`) instead of building
@@ -2487,7 +2578,10 @@ fn precompile_desktop(mut unit: DesktopCompiler, pool: &std::sync::Arc<crate::ca
     crate::memstat::release_unused_heap_pages();
     crate::memstat::print("precompile frozen", &[]);
     let retired = t.elapsed();
-    let image = pending.finish()?;
+    let mut image = pending.finish()?;
+    use jit::pool_demand::cohort;
+    let observed = cohort::load_symbols(&cohort::path(&crate::dirs::relax_dir(), &image.recipe.seal.key));
+    if !observed.is_empty() { image.set_startup_cohort(&observed)?; }
     if (image.functions.len() + image.checked.packed_count()) as u64 != total {
         return Err("desktop body count changed".to_string());
     }
@@ -2577,6 +2671,7 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
     // a build script's run (unitgraph.rs: RELAX_BUILD_SCRIPT) inherits an O3-only parent's
     // environment, and runs once: its first code at O1 ends it sooner
     jit::set_o3_only(sess.runtime.o3_only && std::env::var_os("RELAX_BUILD_SCRIPT").is_none());
+    jit::pool_demand::set_prelink_all(std::env::var_os("RELAX_PRELINK_ALL").is_some_and(|v| v == "1"));
     let mut entries: Vec<String> = Vec::new();
     // `--exports a,b`: compile (and publish the addresses of) the `#[no_mangle]` / `#[export_name]`
     // fns whose names start with one of these, then return to the caller instead of running `main`
@@ -2631,6 +2726,16 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
             "--o3-only" => {
                 jit::set_o3_only(true);
                 std::env::set_var("RELAX_O3_ONLY", "1");
+            }
+            // a warm launch links its whole precompiled pool before entry, under the boot
+            // progress: nothing links on demand after the first frame (pool_demand::prelink_all)
+            a if a.starts_with("--prelink=") => {
+                if &a[10..] != "all" {
+                    eprintln!("relax: --prelink=<set> wants all");
+                    return 2;
+                }
+                jit::pool_demand::set_prelink_all(true);
+                std::env::set_var("RELAX_PRELINK_ALL", "1");
             }
             a if a.starts_with("--ahead=") => match crate::options::AheadLevel::parse(&a[8..]) {
                 Some(l) => {
@@ -2769,6 +2874,8 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
             "--strict-report" => crate::relaxed::STRICT_REPORT.store(true, Ordering::Relaxed),
             // with --check: list every #[makepad::allow_effect] site with path, span, effects and reason
             "--audit-effects" => {}
+            // with --check: list every value contract with its proof, digest and use by O3
+            "--audit-contracts" => {}
             // `--boundary a,b`: with --check, audit what JIT-compiled code reaches inside
             // crates a, b (boundary.rs); `options`: the declaration-only Option guard.
             "--boundary" => {
@@ -2789,7 +2896,7 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
     if i >= args.len() {
         return usage();
     }
-    if precompile && (check || watch || harness || plain_test || live_tests || selftest || no_live || !entries.is_empty() || !export_names.is_empty()) {
+    if precompile && (check || watch || harness || plain_test || live_tests || selftest || !entries.is_empty() || !export_names.is_empty()) {
         return precompile_failed("expected a desktop package and its Cargo flags");
     }
     let boundary_options = boundary.as_ref().is_some_and(|b| b.len() == 1 && b[0] == "options");
@@ -2849,8 +2956,7 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
     // A store run whose embedder writes pushed sources into its edits folder (the Android host's
     // devhub store applier) asks for a live session with RELAX_STORE_LIVE=1.
     let store_live = std::env::var_os("RELAX_STORE_LIVE").is_some_and(|v| v == "1") && crate::vfs::edits_enabled();
-    if live_tests || !check && !harness && !plain_test && !no_live && std::env::var_os("RELAX_SCRIPT_DEPTH").is_none() && !silent()
-        && (store_live || !crate::vfs::in_store(&workspace_dir())) {
+    if live_tests || !check && !harness && !plain_test && !no_live && live_sources(&workspace_dir(), store_live) {
         driver_options.live = true;
     }
     LIVE_SESSION.store(driver_options.live, Ordering::Release);
@@ -2906,12 +3012,7 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
     // RELAX_CHECK_BUILD=1 (check only, internal): the check of a build, with rustc's
     // post-monomorphization errors (the UI suite's build-fail cases); `makepad check` is cargo check's
     driver_options.post_mono = check && std::env::var("RELAX_CHECK_BUILD").is_ok_and(|v| v == "1");
-    driver_options.source_eager = target_cache || loads_eagerly(
-        watch,
-        std::env::var("RELAX_CHECK_EAGER").ok().as_deref(),
-        sess.runtime.lazy_verify,
-        std::env::var("RELAX_LAZY_DEFER").is_ok_and(|v| !v.trim().is_empty()),
-    );
+    driver_options.source_eager = target_cache || eager_sources(watch, sess.runtime.lazy_verify);
     // kept: the session is process state (the program's threads hold it)
     let frozen = crate::zone_alloc::kept_with(|| std::sync::Arc::new(crate::Session { options: driver_options.clone(), runtime: sess.runtime.clone() }));
     let sess = &frozen;
@@ -4446,7 +4547,7 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
         tables.cache_target_only = precompile;
         (tables, open.map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p))))
     });
-    let unit = Unit::assemble(prog, tcx, core, provided, tables);
+    let unit = Unit::assemble(prog, tcx, core, provided, tables, false);
     let mut compiler = None;
     let u = if precompile { compiler.insert(DesktopCompiler(unit)).0.as_mut() } else { Box::leak(unit) };
     // the program's unit names itself for the diagnostics that have no unit at hand (an

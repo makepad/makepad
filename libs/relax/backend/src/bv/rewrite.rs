@@ -209,6 +209,11 @@ impl Dag {
                     stack.push((b, c.wrapping_neg() & m));
                     stack.push((a, c));
                 }
+                // -a - 1, so a machine's a + !b + 1 is a - b
+                BvNode::Not(a) => {
+                    *k = k.wrapping_sub(c) & m;
+                    stack.push((a, c.wrapping_neg() & m));
+                }
                 BvNode::Mul(a, b) => match (self.as_const(a), self.as_const(b)) {
                     (_, Some(cb)) => stack.push((a, c.wrapping_mul(cb) & m)),
                     (Some(ca), _) => stack.push((b, c.wrapping_mul(ca) & m)),
@@ -264,6 +269,11 @@ impl Dag {
             return acc.unwrap_or_else(|| self.zero(w));
         }
         let terms = merge_terms(terms, w);
+        if let (&[(t, c)], true) = (terms.as_slice(), k == m) {
+            if c == m {
+                return self.mk_not(t);
+            }
+        }
         let mut acc: Option<BvId> = None;
         for (t, c) in terms {
             let term = if c == 1 {

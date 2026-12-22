@@ -442,8 +442,8 @@ struct DomainExitGuard;
 impl Drop for DomainExitGuard {
     fn drop(&mut self) {
         if let Ok(a) = DOMAIN.try_with(|t| t.arena.get()) {
-            if let Some(a) = unsafe { a.as_ref() } {
-                a.detach_thread();
+            if !a.is_null() {
+                unsafe { leave(a) };
             }
         }
     }
@@ -1508,7 +1508,15 @@ pub struct Arena {
     /// The next region, published while the first region's growing lock is held.
     next: CachePadded<AtomicPtr<Arena>>,
     growing: CachePadded<Mutex<()>>,
+    /// First region only: the threads inside this heap (`enter_thread` .. `leave`), and
+    /// `HEAP_GONE` once its `DomainHeap` is dropped.
+    inside: CachePadded<AtomicUsize>,
+    /// First region only: the owner's reference to the heap, for the last thread inside to drop.
+    kept: AtomicPtr<super::domain::Heap>,
 }
+/// In `Arena::inside`: the heap's owner is gone. Its memory goes with the last thread inside, and
+/// with none inside it takes no thread in any more.
+const HEAP_GONE: usize = 1 << (usize::BITS - 1);
 
 #[repr(C)]
 pub struct ArenaTables {
@@ -1790,11 +1798,11 @@ impl Arena {
     /// `grow`'s allocation in this region; `enter`: the calling thread moves into it first.
     unsafe fn alloc_moved(&self, l: Layout, small: bool, class: usize, requested: usize, enter: bool) -> *mut u8 {
         if enter {
-            let t = domain_tls();
-            if let Some(cur) = t.arena.get().as_ref() {
+            // the thread stays inside the heap: its count is the first region's, whichever it is in
+            if let Some(cur) = domain_tls().arena.get().as_ref() {
                 cur.detach_thread();
             }
-            self.enter_thread();
+            self.attach_thread();
         }
         self.alloc_slow(l, small, class, requested, false)
     }
@@ -1862,8 +1870,23 @@ impl Arena {
     pub unsafe fn alloc_counted(&self, l: Layout, requested: usize) -> *mut u8 {
         self.alloc_inner(l, requested)
     }
-    /// The calling thread is now inside this domain arena (`enter_domain`).
+    /// The calling thread enters this heap (its first region), unless its memory went.
     fn enter_thread(&self) {
+        let count = |n: usize| (n != HEAP_GONE).then_some(n + 1);
+        if self.inside.try_update(Ordering::AcqRel, Ordering::Acquire, count).is_ok() {
+            self.attach_thread();
+        }
+    }
+    /// The heap's owner is gone and hands its reference `heap` over: the last thread inside drops
+    /// it as it leaves (`leave`), this call when there is none. Returns how many are inside.
+    pub(super) unsafe fn disown(&self, heap: *const super::domain::Heap) -> usize {
+        self.kept.store(heap.cast_mut(), Ordering::Relaxed);
+        let inside = self.inside.fetch_or(HEAP_GONE, Ordering::AcqRel);
+        if inside == 0 { drop(std::sync::Arc::from_raw(heap)); }
+        inside
+    }
+    /// The calling thread now allocates in this region of the heap it is inside.
+    fn attach_thread(&self) {
         // (first access arms the destructor; past the thread's destructor round it fails: the
         // JIT's leave hands the chunks back then)
         let _ = DOMAIN_EXIT_GUARD.try_with(|_| {});
@@ -4507,6 +4530,13 @@ fn idle_mark(free: usize, live: usize, bump: usize) -> usize {
 }
 impl Drop for Arena {
     fn drop(&mut self) {
+        unsafe { self.unmap() };
+    }
+}
+impl Arena {
+    /// Gives back all this region reserved, and a heap's other regions with its first. Only the
+    /// record itself is left: no thread is inside, and none enters (`enter_thread`).
+    pub(super) unsafe fn unmap(&self) {
         // a heap's first region takes the others with it
         let mut n = self.next.swap(null_mut(), Ordering::Acquire);
         while let Some(r) = unsafe { n.as_mut() } {
@@ -4691,20 +4721,33 @@ pub fn current_domain() -> *const Arena {
 /// chunks it holds in the arena it leaves go back to that arena (alive: the thread is still
 /// registered in its domain); the next arena starts with an empty cache. A thread already in a
 /// region of `a`'s heap stays in it.
+///
+/// `a` may name a heap that has gone since (a scoped entry putting back what it found): its record
+/// is never freed, and the thread is then inside none.
 pub unsafe fn enter_domain(a: *const Arena) {
     if arenas_closed() { domain_tls().arena.set(a); return; }
     let old = domain_tls().arena.get();
     if old == a {
         return;
     }
-    if let Some(old) = old.as_ref() {
-        if std::ptr::eq(old.first(), a) {
+    if let Some(r) = old.as_ref() {
+        if std::ptr::eq(r.first(), a) {
             return;
         }
-        old.detach_thread();
+        leave(old);
     }
     if let Some(a) = a.as_ref() {
         a.enter_thread();
+    }
+}
+/// The calling thread leaves the heap whose region `a` it is inside. The last one to leave a heap
+/// whose owner is gone frees its memory.
+unsafe fn leave(a: *const Arena) {
+    if arenas_closed() { return; }
+    let first: *const Arena = (*a).first();
+    (*a).detach_thread();
+    if (*first).inside.fetch_sub(1, Ordering::AcqRel) == HEAP_GONE | 1 {
+        drop(std::sync::Arc::from_raw((*first).kept.load(Ordering::Relaxed)));
     }
 }
 /// The calling program thread is about to block (a wait of std's wait registry: lock, condvar,

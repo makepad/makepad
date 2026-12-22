@@ -23,6 +23,8 @@ extern crate std;
 extern crate alloc;
 
 pub mod blocks;
+#[cfg(any(test, feature = "alloc"))]
+pub mod census;
 pub mod codec;
 pub mod fast;
 pub mod frame;
@@ -35,6 +37,8 @@ pub mod recipe;
 pub mod record;
 pub mod selector;
 pub mod types;
+#[cfg(any(test, feature = "alloc"))]
+pub mod v3;
 #[cfg(test)]
 mod tests;
 

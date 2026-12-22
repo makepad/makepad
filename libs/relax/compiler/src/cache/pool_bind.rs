@@ -114,8 +114,11 @@ pub struct Object {
     selection: Selection,
     /// Full synchronized batch in the Unit's code window, including islands.
     batch: Option<(u64, std::num::NonZeroU64)>,
-    /// Digest of the linked payload. The selected object id names the unrelocated record.
-    pub digest: Digest32,
+    /// Only the linker can mark a synchronized body ready for admission.
+    linked: bool,
+    /// Lazy reload fixtures publish synthetic bodies without a pool batch.
+    #[cfg(test)]
+    pub(crate) digest: Digest32,
     pub proof: Cert,
     pub exec_flags: u64,
     /// Full target identities are checked at relocation time. The frozen
@@ -137,16 +140,25 @@ impl Object {
             Some(_) => return Err(WireError::Invalid { field: "mapped entry mismatch" }),
             None => Selection::General(Box::new(entry)),
         };
-        Ok(Self { selection, batch: None, digest: Digest32::ZERO, proof, exec_flags, references: Vec::new(), data: ImageRefs::default(),
+        Ok(Self { selection, batch: None, linked: false, #[cfg(test)] digest: Digest32::ZERO,
+            proof, exec_flags, references: Vec::new(), data: ImageRefs::default(),
             tls: ThinVec::new(), imports: ThinVec::new(), domain: 0, links })
     }
 
     /// The caller has synchronized the batch containing this exact body and
     /// keeps the entire range immutable and pinned for the Unit's lifetime.
     pub(crate) unsafe fn linked_at(&mut self, batch: &crate::jit::PublishedPoolBatch, at: u64, len: u32) {
-        // SAFETY: the synchronized body is readable under the caller's pin.
-        self.digest = super::pool_pack::digest(unsafe { std::slice::from_raw_parts(at as *const u8, len as usize) });
+        self.linked = len != 0 && at.checked_sub(batch.base).and_then(|offset| offset.checked_add(u64::from(len)))
+            .is_some_and(|end| end <= batch.len);
         self.batch = std::num::NonZeroU64::new(batch.len).map(|size| (batch.base, size));
+        self.proof.release_reads();
+    }
+
+    /// What this body keeps in memory of its index entry and certificate, in bytes.
+    #[cfg(test)]
+    pub(crate) fn decoded_bytes(&self) -> usize {
+        let entry = match &self.selection { Selection::General(_) => std::mem::size_of::<FunctionEntry>(), Selection::Mapped(_) => 0 };
+        entry + self.proof.decoded_bytes()
     }
 
     pub(crate) fn batch_extent(&self) -> Option<(u64, u64)> {
@@ -197,7 +209,6 @@ enum BindingSlots {
         traits: Arc<[u8]>,
         forwards: HashMap<u32, u32>,
         groups: Box<[OnceLock<Box<[Slot]>>]>,
-        complete_o3: bool,
     },
 }
 
@@ -352,13 +363,28 @@ const SUSPENDED: u8 = 3;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LinkCause { Demand, Observed, Predicted, Pending }
 
+/// Proof of admission in one frozen namespace. Only the owner can check
+/// live symbols, the source fence and dispatch versions at publication.
+pub(crate) struct Admission<'a> {
+    bridge: &'a Bridge,
+    id: u32,
+    object: Arc<Object>,
+    name: Option<&'a Arc<str>>,
+}
+
+impl Admission<'_> {
+    pub(crate) fn id(&self) -> u32 { self.id }
+    pub(crate) fn object(&self) -> &Arc<Object> { &self.object }
+}
+
 pub struct Bridge {
     pub boot: Boot<PinnedDictionary, FrozenBindings>,
     session: Arc<crate::Session>,
     slots: BindingSlots,
     families: OnceLock<crate::fxhash::HashMap<Digest32, u32>>,
     aliases: HashMap<u32, Vec<u32>>,
-    /// Every physical slot has a verified O3 winner in this sealed generation.
+    /// Every physical slot has its final tier in this sealed generation: a
+    /// verified O3 winner, or a cold O1 body a precompile's walk vouches for.
     pub(crate) complete_o3: bool,
     epoch: AtomicU8,
     rebound: RwLock<crate::fxhash::HashMap<u32, u32>>,
@@ -382,7 +408,7 @@ pub(crate) struct SparseStorage {
 /// Walk the topologically ordered owner chain shared by demand and reload.
 /// The owner whose front lowers `key`, its substitutions, and whether the
 /// backend synthesizes the body from the owner's declaration (a shim).
-fn owner_instance(arena: &SymArena, mut key: SymRef) -> Option<(&DefBytes, &[Arg], bool)> {
+pub(crate) fn owner_instance(arena: &SymArena, mut key: SymRef) -> Option<(&DefBytes, &[Arg], bool)> {
     loop {
         key = match arena.node(key) {
             Node::Instance { def, args } | Node::Detached { def, args, .. } | Node::Alias { def, args, .. } => return Some((def, args, false)),
@@ -436,19 +462,56 @@ pub(crate) fn proof_keys(arena: &SymArena, key: SymRef) -> Option<BTreeSet<Diges
     Some(keys.0)
 }
 
+/// Whether `key` names an item of a crate outside `hidden`: its definition's, or one its
+/// substitutions bring. An identity that cannot be read may name one.
+pub(crate) fn names_shown(arena: &SymArena, key: SymRef, hidden: &crate::fxhash::HashSet<Digest32>) -> bool {
+    struct Hidden<'a>(&'a crate::fxhash::HashSet<Digest32>);
+    impl Hidden<'_> {
+        fn holds(&self, def: &[u8]) -> Option<()> {
+            super::pool_identity::DefPathId::namespace(def).filter(|k| self.0.contains(k)).map(|_| ())
+        }
+    }
+    impl super::image::TypeVisitor for Hidden<'_> {
+        fn definition(&mut self, d: &mut D) -> Option<()> { self.holds(d.bytes()?) }
+        // (a closure's type also carries the fn that makes it)
+        fn file(&mut self, d: &mut D) -> Option<()> { d.take(32).map(|_| ()) }
+    }
+    super::pool_dag::visit_symbol(arena, key, &mut Hidden(hidden), |hidden, r| match owner_def(arena, r) {
+        Some(def) => hidden.holds(&def.0),
+        None => Some(()),
+    }).is_none()
+}
+
+/// The paths of the items a type names. A closure's names its fn, not its file.
+struct Paths(BTreeSet<DefBytes>);
+
+impl super::image::TypeVisitor for Paths {
+    fn definition(&mut self, d: &mut D) -> Option<()> {
+        self.0.insert(DefBytes(d.bytes()?.into()));
+        Some(())
+    }
+    fn file(&mut self, d: &mut D) -> Option<()> { d.take(32).map(|_| ()) }
+}
+
+/// The logical crate of the item at `def`.
+pub(crate) fn crate_of(def: &DefBytes) -> Option<Digest32> { super::pool_identity::DefPathId::namespace(&def.0) }
+
+/// The items `key` names, as `proof_keys` finds them.
+pub(crate) fn named_paths(arena: &SymArena, key: SymRef) -> Option<BTreeSet<DefBytes>> {
+    let mut paths = Paths(BTreeSet::new());
+    super::pool_dag::visit_symbol(arena, key, &mut paths, |paths, r| {
+        if let Node::ClosureOnceShim { call_once, .. } = arena.node(r) { paths.0.insert(call_once.clone()); }
+        paths.0.extend(owner_def(arena, r).cloned());
+        Some(())
+    })?;
+    Some(paths.0)
+}
+
 /// A generic body need not see the crate supplying its substitutions. Discover
 /// their paths before constructing a front, then decode the full identity there.
 /// True last: a shim, which needs only its owner's declaration.
 pub(crate) fn owner_paths(arena: &SymArena, key: SymRef) -> Result<Option<(&DefBytes, BTreeSet<DefBytes>, bool)>, String> {
     let Some((def, args, shim)) = owner_instance(arena, key) else { return Ok(None); };
-    struct Paths(BTreeSet<DefBytes>);
-    impl super::image::TypeVisitor for Paths {
-        fn definition(&mut self, d: &mut D) -> Option<()> {
-            self.0.insert(DefBytes(d.bytes()?.into()));
-            Some(())
-        }
-        fn file(&mut self, d: &mut D) -> Option<()> { d.take(32).map(|_| ()) }
-    }
     let mut paths = Paths(BTreeSet::new());
     super::pool_dag::visit_args(&mut paths, args).ok_or("invalid pool argument type")?;
     Ok(Some((def, paths.0, shim)))
@@ -490,6 +553,9 @@ impl super::IdentityEncoder for LookupEncoder {
     }
 
     fn closure_place(&mut self, u: &Unit, owner: Option<DefId>, file: u32, expr: u32) -> Option<super::ClosurePlace> {
+        // A launch ordinal can describe the same text in a different
+        // source version. Reload pairs the new slot after checking captures.
+        if u.prog.is_edit_version(file) { return None; }
         let item = super::closure_item(u, owner?);
         let ords = super::pool_closure_ords(u, file, crate::program::item_in_version(&u.prog, item, file)?)?;
         let ordinal = ords.iter().position(|&e| e == expr)? as u32;
@@ -677,6 +743,8 @@ pub(crate) struct BindingPlan {
     bindings: FrozenBindings,
     slots: BindingSlots,
     aliases: HashMap<u32, Vec<u32>>,
+    /// Every physical slot holds its precompile's final tier (Bridge::complete_o3).
+    complete_o3: bool,
 }
 
 pub(crate) enum BindingRows {
@@ -735,16 +803,21 @@ impl BindingPlan {
                 forwards.insert(a.slot_id, a.target);
                 aliases.entry(a.target).or_default().push(a.slot_id);
             }
-            let head = image.launch().map_err(|_| "image launch")?.head;
-            let complete_o3 = count != 0 && head.mapped_o3_baseline as usize + head.mapped_o3_pgo as usize == count - forwards.len();
+            // The image attests that each body below O3 is its walk's deliberate cold decision.
+            let complete_o3 = count != 0 && image.head.optional & relax_pool_wire::image::OPT_BASELINE_O3_COMPLETE != 0;
             let groups = (0..count.div_ceil(BindingSlots::GROUP)).map(|_| OnceLock::new()).collect();
-            let slots = BindingSlots::Image { traits: boot.traits.clone(), forwards, groups, complete_o3 };
-            return Ok(Self { bindings, slots, aliases });
+            let slots = BindingSlots::Image { traits: boot.traits.clone(), forwards, groups };
+            return Ok(Self { bindings, slots, aliases, complete_o3 });
         }
-        let winner = |row: &relax_pool_wire::fast::FastColdRow, mode: LoweringMode| {
-            row.raw_len != 0 && row.alias_target == u32::MAX && page.function(row).is_ok_and(|f|
-                f.verdict.mode == mode && f.verdict.rank >= relax_pool_wire::TierRank::O3Baseline)
+        let verdict = |row: &relax_pool_wire::fast::FastColdRow, mode: LoweringMode| {
+            (row.raw_len != 0 && row.alias_target == u32::MAX).then(|| page.function(row).ok()).flatten()
+                .map(|f| f.verdict).filter(|v| v.mode == mode)
         };
+        let winner = |v: Option<TierVerdict>| v.is_some_and(|v| v.rank >= relax_pool_wire::TierRank::O3Baseline);
+        // Only a desktop stream vouches that its O1 bodies are the walk's cold
+        // decisions (desktop Candidate::is_complete_o3). They are final as well.
+        let streamed = page.tables().is_ok_and(|t| t.is_streamed_install());
+        let settled = |v: Option<TierVerdict>| winner(v) || streamed && v.is_some_and(super::pool_stream::cold_o1);
         let Dictionary::Projected(dictionary, heads) = arena else {
             // Older pages lack a dictionary ordinal. Rebuild the ordinary
             // structural index from the same authenticated rows.
@@ -755,11 +828,15 @@ impl BindingPlan {
             }
             let mut plan = Self::new(launch, arena, rows)?;
             let BindingSlots::Dense(slots) = &mut plan.slots else { return Err("non-dense legacy bindings".into()); };
+            let mut complete_o3 = !slots.is_empty();
             for slot in slots {
                 if slot.physical as usize != slot.binding { continue; }
                 let row = page.row(slot.physical).map_err(|_| "missing fast slot")?;
-                slot.mapped_o3 = winner(&row, slot.mode);
+                let v = verdict(&row, slot.mode);
+                slot.mapped_o3 = winner(v);
+                complete_o3 &= settled(v);
             }
+            plan.complete_o3 = complete_o3;
             return Ok(plan);
         };
         if !Arc::ptr_eq(dictionary, &page) || page.direct_slots.get().copied().map(|n| n as usize) != Some(bindings.len()) {
@@ -768,6 +845,7 @@ impl BindingPlan {
         let mut slots = Vec::with_capacity(bindings.len());
         let mut seen = vec![false; heads.len()];
         let mut forwards = Vec::new();
+        let mut complete_o3 = bindings.len() != 0;
         for binding in 0..bindings.len() {
             let physical = u32::try_from(binding).map_err(|_| "pool slot overflow")?;
             let row = page.row(physical).map_err(|_| "missing projected slot")?;
@@ -776,18 +854,20 @@ impl BindingPlan {
             if std::mem::replace(&mut seen[i], true) || row.sym == launch.main && !head.in_root {
                 return Err("inconsistent projected identity".into());
             }
+            let mode = head.tag.mode();
+            let v = verdict(&row, mode);
             if let Some(target) = head.alias {
                 let base = page.row(row.alias_target).map_err(|_| "missing projected alias target")?;
                 if base.flags as usize != target.index() + 1 { return Err("invalid projected alias".into()); }
                 forwards.push((binding, base.sym));
             } else if !head.tag.has_code() || row.alias_target != u32::MAX {
                 return Err("non-executable projected slot".into());
+            } else {
+                complete_o3 &= settled(v);
             }
-            let mode = head.tag.mode();
-            let mapped_o3 = winner(&row, mode);
-            slots.push(Slot { binding, mode, physical, fn_ptr_arg: head.fn_ptr_arg, mapped_o3, installed: OnceLock::new() });
+            slots.push(Slot { binding, mode, physical, fn_ptr_arg: head.fn_ptr_arg, mapped_o3: winner(v), installed: OnceLock::new() });
         }
-        Self::finish(launch, bindings, slots, forwards)
+        Ok(Self { complete_o3, ..Self::finish(launch, bindings, slots, forwards)? })
     }
 
     fn finish(launch: &Launch, bindings: FrozenBindings, mut slots: Vec<Slot>, forwards: Vec<(usize, Digest32)>) -> Result<Self, String> {
@@ -805,7 +885,7 @@ impl BindingPlan {
             slots[i].physical = phys;
             aliases.entry(phys).or_default().push(i as u32);
         }
-        Ok(Self { bindings, slots: BindingSlots::Dense(slots), aliases })
+        Ok(Self { bindings, slots: BindingSlots::Dense(slots), aliases, complete_o3: false })
     }
 }
 
@@ -856,7 +936,7 @@ impl Bridge {
         let current = boot.current.clone();
         let fence = current.try_read().map_err(|_| "source edit in progress")?;
         if *fence != launch.source { return Err("pool source changed before launch".into()); }
-        let BindingPlan { bindings, slots, aliases } = match boot.bindings {
+        let BindingPlan { bindings, slots, aliases, complete_o3 } = match boot.bindings {
             BindingRows::Raw(rows) => BindingPlan::new(launch, &boot.arena, rows)?,
             BindingRows::Checked(plan) => plan,
         };
@@ -885,10 +965,6 @@ impl Bridge {
             _ => return Err("pool binding plan changed before launch".into()),
         };
         let boot = Boot { launch, lease, current, arena: PinnedDictionary { ready }, bindings, sharing, storage };
-        let complete_o3 = match &slots {
-            BindingSlots::Image { complete_o3, .. } => *complete_o3,
-            BindingSlots::Dense(rows) => !rows.is_empty() && rows.iter().enumerate().all(|(i, s)| s.mapped_o3 || s.physical as usize != i),
-        };
         let b = Arc::new(Self { boot, session: u.session.clone(), slots, aliases, complete_o3, statics, tls, foreign,
             sparse_storage: OnceLock::new(), families: OnceLock::new(), epoch: AtomicU8::new(BOOT), rebound: RwLock::default() });
         u.start_order.try_reserve(b.slots.len()).map_err(|e| e.to_string())?;
@@ -966,23 +1042,40 @@ impl Bridge {
     }
     pub fn bound_symbol(&self, old: u32) -> Option<u32> { self.rebound.read().unwrap_or_else(|e| e.into_inner()).get(&old).copied() }
 
-    fn accepts(&self, u: &Unit, slot: &Slot, sym: Digest32, obj: &Object, env: &dyn FactEnv) -> bool {
+    fn accepts(&self, slot: &Slot, sym: Digest32, obj: &Object, env: &dyn FactEnv) -> bool {
         let links = &obj.links;
         if obj.references.iter().chain(&links.taken).chain(&links.inlined).chain(&links.kept).chain(&links.nounwind)
-            .chain(&links.nocapture).any(|&id| id as usize >= self.slots.len())
-            || links.symbols.iter().any(|&id| u.syms.kind_ref(id).is_none())
-            || links.guards.iter().any(|s| !matches!(s.off, crate::jit::PATCH_FLAG_OFF | crate::jit::COPY_VER_OFF)
-                || !matches!(u.syms.kind_ref(s.id), Some(crate::syms::SymKind::TierRec(id)) if (*id as usize) < self.slots.len()))
-            || links.makes.iter().any(|&addr| !u.syms.is_vtable(addr))
-        { return false; }
+            .chain(&links.nocapture).any(|&id| id as usize >= self.slots.len()) { return false; }
         let Some(row) = self.boot.bindings.get(slot.binding) else { return false };
-        let storage = &self.boot.storage;
         let Some(entry) = obj.entry() else { return false };
+        let linked = obj.linked;
+        #[cfg(test)]
+        let linked = linked || obj.batch.is_none() && !obj.digest.is_zero();
         row.sym == sym && entry.fn_code_key == row.family && entry.verdict.verified && !entry.object_id.is_zero()
-            && !obj.digest.is_zero() && !entry.cert_digest.is_zero()
+            && linked && !entry.cert_digest.is_zero()
             && pool_cert::admit(slot.mode, &entry.verdict).is_ok()
             && obj.proof.proves(&entry, &row.sym, env)
-            && obj.data.valid(storage.images.as_ref(), obj.domain)
+            && obj.data.valid(self.boot.storage.images.as_ref(), obj.domain)
+    }
+
+    pub(crate) fn admit(&self, id: u32, sym: Digest32, object: Arc<Object>, env: &dyn FactEnv) -> Option<Admission<'_>> {
+        let slot = self.slots.get(id as usize)?;
+        if slot.physical != id || !self.accepts(slot, sym, &object, env) { return None; }
+        let winner = match &self.boot.bindings.0 {
+            BySymbol::Mapped { page, .. } => page.image().and_then(|i| i.startup.get(id as usize)).and_then(OnceLock::get),
+            BySymbol::Selected { .. } => None,
+        };
+        if winner.is_some_and(|w| w.row.sym != sym) { return None; }
+        Some(Admission { bridge: self, id, object, name: winner.map(|w| &w.name) })
+    }
+
+    fn accepts_symbols(&self, u: &Unit, obj: &Object) -> bool {
+        let links = &obj.links;
+        let storage = &self.boot.storage;
+        links.symbols.iter().all(|&id| u.syms.kind_ref(id).is_some())
+            && links.guards.iter().all(|s| matches!(s.off, crate::jit::PATCH_FLAG_OFF | crate::jit::COPY_VER_OFF)
+                && matches!(u.syms.kind_ref(s.id), Some(crate::syms::SymKind::TierRec(id)) if (*id as usize) < self.slots.len()))
+            && links.makes.iter().all(|&addr| u.syms.is_vtable(addr))
             && obj.tls.iter().all(|t| storage.tls.get(t).is_some_and(|place|
                 matches!(u.syms.kind_ref(place.unbound), Some(crate::syms::SymKind::ThreadLocal(crate::program::NO_DEF)))
                     && u.syms.value(relax_backend::rir::Sym::new(place.unbound)) == place.value))
@@ -1005,44 +1098,62 @@ impl Bridge {
     /// frozen symbol in the same row as the family and proof.
     pub(crate) fn publish_at(u: &mut Unit, id: u32, sym: Digest32, version: u32, object: Arc<Object>,
         env: &dyn FactEnv, cause: LinkCause, release: impl FnOnce(&mut Unit, u32)) -> bool {
-        Self::publish_group(u, &[(id, sym, version, object)], env, cause, &relax_pool_wire::NeverCancel, |_| {
+        let gate = u.hydrate.clone();
+        let Some(b) = gate.pool_bridge() else { return false };
+        let Some(row) = b.admit(id, sym, object, env) else {
+            if cause == LinkCause::Demand {
+                gate.request(if id as usize >= b.slots.len() { HydrateDemand::Host } else { HydrateDemand::Slot(id) });
+            }
+            return false;
+        };
+        Self::publish_group(u, &[(row, version)], cause, &relax_pool_wire::NeverCancel, |_| {
             let mut release = Some(release);
-            move |u: &mut Unit, id| release.take().unwrap()(u, id)
+            Some(move |u: &mut Unit, id| release.take().unwrap()(u, id))
         })
     }
 
     /// One source read guard and one publication exclusion for an ordered
     /// set of physical slots. No dispatch word changes until every candidate,
     /// alias, version and resident name has passed admission.
-    pub(crate) fn publish_group<F: FnMut(&mut Unit, u32)>(u: &mut Unit, rows: &[(u32, Digest32, u32, Arc<Object>)],
-        env: &dyn FactEnv, cause: LinkCause, cancel: &dyn relax_pool_wire::Cancel, register: impl FnOnce(&mut Unit) -> F) -> bool {
+    pub(crate) fn publish_group<F: FnMut(&mut Unit, u32)>(u: &mut Unit, rows: &[(Admission<'_>, u32)],
+        cause: LinkCause, cancel: &dyn relax_pool_wire::Cancel, register: impl FnOnce(&mut Unit) -> Option<F>) -> bool {
         let gate = u.hydrate.clone();
         let Some(b) = gate.pool_bridge() else { return false };
         let refuse = |reason| {
             if cause == LinkCause::Demand { gate.request(reason); }
             false
         };
-        let mut last = None;
-        for &(id, sym, _, ref object) in rows {
-            let Some(slot) = b.slots.get(id as usize) else { return refuse(HydrateDemand::Host) };
-            if last >= Some(id) || slot.physical != id || !b.accepts(u, slot, sym, object, env) {
-                return refuse(HydrateDemand::Slot(id));
-            }
-            last = Some(id);
-        }
-        let miss = || refuse(rows.first().map_or(HydrateDemand::Host, |r| HydrateDemand::Slot(r.0)));
+        let miss = || refuse(rows.first().map_or(HydrateDemand::Host, |r| HydrateDemand::Slot(r.0.id())));
         let Ok(current) = b.boot.current.try_read() else { return miss(); };
         if *current != b.boot.launch.source {
             drop(current);
             if cause == LinkCause::Demand { gate.mark_failed("pool source changed, restart required".into()); }
             return false;
         }
-        let names = rows.iter().flat_map(|&(id, ..)| std::iter::once(id).chain(b.aliases(id).iter().copied()));
-        if u.name_pool_slots(names).is_err() { return miss(); }
+        let mut last = None;
+        for (row, _) in rows {
+            let id = row.id();
+            if last >= Some(id) || !std::ptr::eq(row.bridge, b.as_ref()) || !b.accepts_symbols(u, row.object()) {
+                return refuse(HydrateDemand::Slot(id));
+            }
+            last = Some(id);
+            // A sealed winner owns its checked name. Only unresolved names
+            // and aliases need the general page lookup.
+            let f = &mut u.fns[id as usize];
+            if f.is_name_pending(Ordering::Acquire) {
+                if let Some(name) = row.name {
+                    f.name = (!name.is_empty()).then(|| name.clone());
+                    f.set_name_pending(false, Ordering::Release);
+                } else if u.name_pool_slots([id]).is_err() { return miss(); }
+            }
+            let aliases = b.aliases(id);
+            if !aliases.is_empty() && u.name_pool_slots(aliases.iter().copied()).is_err() { return miss(); }
+        }
         gate.try_publish(|| {
             let epoch = b.epoch.load(Ordering::Acquire);
             if (epoch == CLOSED) != gate.is_ready() || epoch == CLOSED && gate.runtime_missing() || u.pool_call_stopped() { return false; }
-            for &(id, _, version, _) in rows {
+            for &(ref row, version) in rows {
+                let id = row.id();
                 let f = &u.fns[id as usize];
                 if b.installed(id).is_some() || f.is_compiled() || f.version != version || version == u32::MAX
                     || b.aliases(id).iter().any(|&a| {
@@ -1050,11 +1161,12 @@ impl Bridge {
                         f.is_compiled() || f.alias_of().is_some() || f.version != 0
                     }) { return false; }
             }
-            // From here on release is infallible. Register the whole batch
-            // under the same exclusion before changing the first word.
+            // Register the whole batch under the same exclusion. Once it
+            // succeeds, releasing every dispatch word is infallible.
             if cancel.cancelled() { return false; }
-            let mut release = register(u);
-            for &(id, _, version, ref object) in rows {
+            let Some(mut release) = register(u) else { return false };
+            for &(ref row, version) in rows {
+                let (id, object) = (row.id(), row.object());
                 if u.pool_loop_idle(object.verdict()) && object.links.symbols.iter().any(|&s| u.syms.tier_slot(s) == Some(id)) {
                     u.reset_pool_loop(id, true);
                 }
@@ -1919,7 +2031,8 @@ mod tests {
             locator: Default::default(), cert_locator: None, dep_summary_digest: proof.summary_digest(),
         };
         let mut object = Object::new(entry, proof, 3, Links::default()).unwrap();
-        object.digest = hash(id + 1);
+        assert!(!object.linked);
+        object.linked = true;
         object
     }
 
@@ -2087,24 +2200,31 @@ mod tests {
         assert_eq!(b.slot(hash(9)), None);
         let main = b.boot.launch.main;
         let mut unlinked = object(19);
-        unlinked.digest = Digest32::ZERO;
-        assert!(!b.accepts(&live, &b.slots[0], main, &unlinked, &Proof));
+        unlinked.linked = false;
+        assert!(!b.accepts(&b.slots[0], main, &unlinked, &Proof));
         let stop = std::sync::atomic::AtomicBool::new(true);
         let mut registered = false;
-        assert!(!Bridge::publish_group(&mut live, &[(0, main, 0, Arc::new(object(20)))],
-            &Proof, LinkCause::Observed, &stop, |_| { registered = true; release }));
+        let row = b.admit(0, main, Arc::new(object(20)), &Proof).unwrap();
+        assert!(!Bridge::publish_group(&mut live, &[(row, 0)], LinkCause::Observed,
+            &stop, |_| { registered = true; Some(release) }));
+        assert!(!registered && b.installed(0).is_none() && !live.fns[0].is_compiled());
+        let mut bad_symbol = object(20);
+        bad_symbol.links.symbols.push(u32::MAX);
+        let row = b.admit(0, main, Arc::new(bad_symbol), &Proof).unwrap();
+        assert!(!Bridge::publish_group(&mut live, &[(row, 0)], LinkCause::Observed,
+            &relax_pool_wire::NeverCancel, |_| { registered = true; Some(release) }));
         assert!(!registered && b.installed(0).is_none() && !live.fns[0].is_compiled());
         let mut missing = object(19);
         missing.references.push(1); // the second binding has no dispatch slot
-        assert!(!b.accepts(&live, &b.slots[0], main, &missing, &Proof));
+        assert!(!b.accepts(&b.slots[0], main, &missing, &Proof));
         missing.references.clear();
         let Selection::General(entry) = &mut missing.selection else { unreachable!() };
         entry.cert_digest = hash(8);
-        assert!(!b.accepts(&live, &b.slots[0], main, &missing, &Proof));
+        assert!(!b.accepts(&b.slots[0], main, &missing, &Proof));
         let mut dangling = object(20);
         dangling.references.push(u32::MAX);
-        assert!(!b.accepts(&live, &b.slots[0], main, &dangling, &Proof));
-        assert!(!b.accepts(&live, &b.slots[0], hash(9), &object(20), &Proof));
+        assert!(!b.accepts(&b.slots[0], main, &dangling, &Proof));
+        assert!(!b.accepts(&b.slots[0], hash(9), &object(20), &Proof));
         let missing = Arc::new(missing);
         for cause in [LinkCause::Observed, LinkCause::Predicted, LinkCause::Pending] {
             let try_link = |u: &mut Unit, obj| Bridge::publish_at(u, 0, main, 0, obj, &Proof, cause, release);
@@ -2135,15 +2255,24 @@ mod tests {
     fn fast_o3_winners_survive_owned_dictionary_binding() {
         isolated_test!(fast_o3_winners_survive_owned_dictionary_binding);
         let src = r#"#![no_std]
-            pub extern "C" fn main() -> u64 { 42 }
+            #[cold] #[inline(never)] pub fn slow() -> u64 { 20 }
+            pub extern "C" fn main() -> u64 { slow() + 22 }
         "#;
-        super::super::pool_runtime::with_precompiled_desktop(src, |out, _| {
+        super::super::pool_runtime::with_precompiled_desktop(src, |out, boot| {
             let bridge = out.unit.hydrate.pool_bridge().unwrap();
-            assert!(bridge.complete_o3);
+            let slow = (0..bridge.slot_count() as u32).find(|&s| bridge.slot_binding(s).unwrap().name.contains("slow")).unwrap();
+            assert!(bridge.mapped_o3(out.main) && !bridge.mapped_o3(slow), "the walk leaves the cold body at O1");
+            assert!(boot.is_complete_o3().unwrap().is_some());
+            assert!(bridge.complete_o3, "the stream's cold O1 body is final, as the precompile counts it");
+            let main = bridge.installed(out.main).unwrap();
+            assert!(main.object.linked);
+            let (base, len) = main.object.batch_extent().unwrap();
+            assert!((base..base + len).contains(&main.code));
             let BySymbol::Mapped { page, count } = &bridge.boot.bindings.0 else { panic!("expected fast page") };
             let arena = Dictionary::Owned(SymArena::decode_dict(page.checked_dictionary().unwrap()).unwrap());
             let plan = BindingPlan::for_page(&bridge.boot.launch, &arena, page.clone(), *count).unwrap();
             assert_eq!(plan.slots.len(), bridge.slots.len());
+            assert!(plan.complete_o3);
             for (slot, projected) in plan.slots.iter().zip(bridge.slots.iter()) {
                 assert_eq!(slot.mapped_o3, projected.mapped_o3);
             }
@@ -2239,6 +2368,31 @@ mod tests {
         assert_eq!(live.syms.value(live.tls_places[&value].sym), tls.value);
         // SAFETY: the fixture still owns the same buffer.
         assert_eq!(unsafe { (s.address as *const u64).read() }, 43);
+    }
+
+    #[test]
+    fn a_body_is_hidden_only_if_its_crate_and_every_argument_are() {
+        let mut a = SymArena::new();
+        let def = |krate| {
+            let domain = b"relax-def-path-v1";
+            let head = [&[0][..], &(domain.len() as u64).to_le_bytes(), domain, &[1], &32u64.to_le_bytes(), &hash(krate).0].concat();
+            DefBytes(head.into())
+        };
+        let ty = |krate| {
+            let mut ty = super::super::E::default();
+            ty.u8(12); // ADT without regions or type parameters.
+            ty.bytes(&def(krate).0);
+            ty.u32(0);
+            ty.u32(0);
+            Arg::Ty(TyBytes(ty.0.into()))
+        };
+        let mut body = |krate, args| a.intern(hash(krate), Node::Instance { def: def(krate), args }).unwrap();
+        let (own, both, brings) = (body(1, vec![]), body(1, vec![ty(1)]), body(1, vec![ty(1), ty(2)]));
+        let (shown, unread) = (body(2, vec![]), body(1, vec![Arg::Ty(TyBytes(vec![12].into()))]));
+        let twin = a.intern(hash(2), Node::Plain { base: shown }).unwrap();
+        let hidden = crate::fxhash::HashSet::from_iter([hash(1)]);
+        assert_eq!([own, both, brings, shown, unread, twin].map(|r| names_shown(&a, r, &hidden)), [false, false, true, true, true, true]);
+        assert!(names_shown(&a, own, &Default::default()));
     }
 
     #[test]

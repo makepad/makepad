@@ -2041,12 +2041,29 @@ fn audit_effects() -> bool {
     std::env::args_os().any(|a| a == "--audit-effects")
 }
 
+fn audit_contracts() -> bool {
+    std::env::args_os().any(|a| a == "--audit-contracts")
+}
+
+/// `--audit-contracts`: every contract of the checked crates with its proof, its digest and what
+/// keeps O3 from using it: text on stderr, or with `--json` one object a contract on stdout.
+fn contract_audit(u: &Unit, own: &[bool], facts: &[(DefId, relax_types::body_facts::BodyFacts)]) -> Vec<relax_types::contracts::ContractAudit> {
+    let proofs: HashMap<_, _> = facts.iter().filter_map(|(d, f)| Some((*d, f.contracts.as_deref()?))).collect();
+    let layouts = crate::layout::LayoutCx::new(&u.prog);
+    // (as lower's `ret_fits`: at most two integer and two float registers)
+    let in_registers = |ty| u.lay.of(&layouts, &u.tcx, ty).leaves.as_ref().is_some_and(|l| {
+        let ints = l.iter().filter(|x| x.cls == relax_backend::rir::Cls::I).count();
+        ints <= 2 && l.len() - ints <= 2
+    });
+    relax_types::contracts::audit_contracts(&u.prog, &u.tcx, own, |d| proofs.get(&d).copied(), in_registers)
+}
+
 /// Whether a check may reuse verdicts: nothing it was asked to do needs every body walked (a
 /// per-body trace, the relaxed-Rust report or write-back, the field-view export, the borrow
 /// checker's whole-program modes).
 pub(crate) fn reuse_allowed(options: &crate::options::Options) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
-    !audit_effects() && !crate::borrowck::fast_path::mode_enabled() && !crate::borrowck::fast_path::stats_enabled()
+    !audit_effects() && !audit_contracts() && !crate::borrowck::fast_path::mode_enabled() && !crate::borrowck::fast_path::stats_enabled()
         && !check_trace() && !borrowck_unchecked() && !crate::relaxed::STRICT_REPORT.load(Relaxed) && !crate::relaxed::FIX.load(Relaxed)
         && std::env::var_os("RELAX_FV_EXPORT").is_none() && std::env::var_os("RELAX_MIR_BORROWCK_ALL").is_none()
         && std::env::var_os("RELAX_MIR_BUILD_ALL").is_none()
@@ -3929,6 +3946,16 @@ pub(crate) fn check_crate_impl(u: &mut Unit, root: u32, crates: &[u32], front: V
             for line in relax_types::effects::audit(&u.prog, &own_all) { stderr_line!("{line}"); }
         }
     }
+    if audit_contracts() {
+        let rows = if contracts { contract_audit(u, &own_all, &facts) } else { Vec::new() };
+        for row in &rows {
+            if crate::diag::enabled() { println!("{}", row.to_json()); } else { stderr_line!("{}", row.text()); }
+        }
+        if !crate::diag::enabled() {
+            let proved = rows.iter().filter(|r| r.verdict == relax_types::contracts::Verdict::Proved).count();
+            stderr_line!("relax contracts: {} functions, {proved} proved, {} usable by O3", rows.len(), rows.iter().filter(|r| r.o3.is_ok()).count());
+        }
+    }
     let mut verified_diags = crate::fxhash::HashMap::default();
     let mut record = |text: String, diag: crate::diag::Diagnostic| {
         if crate::diag::enabled() { return crate::diag::record(text, diag); }
@@ -5102,6 +5129,76 @@ mod effects;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The audit's rule for a callee against what O3 does with a call of it.
+    #[test]
+    fn contract_audit_agrees_with_o3() {
+        isolated_test!(contract_audit_agrees_with_o3);
+        crate::borrowck::lazy::disable_gandalf();
+        if std::env::var_os("RELAX_STD").is_none() { std::env::set_var("RELAX_STD", concat!(env!("CARGO_MANIFEST_DIR"), "/std")); }
+        let source = r#"
+            const END: usize = 4;
+            #[relax::requires(i < s.len())] pub fn slice(s: &[u8], i: usize) -> u8 { s[i] }
+            #[relax::requires(i < 4)] pub fn literal(i: usize) -> u8 { [3, 5, 7, 9][i] }
+            #[relax::requires(i < END)] pub fn named(i: usize) -> u8 { [3, 5, 7, 9][i] }
+            #[relax::requires(i < s.len())] pub fn memory(s: &[u8], i: usize) -> [u64; 9] { [s[i] as u64; 9] }
+            #[relax::requires(i < s.len())] pub fn signed(s: &[u8], i: usize, _x: i32) -> u8 { s[i] }
+            #[relax::requires(i < s.len())] pub fn relies(s: &[u8], i: usize) -> u8 { slice(s, i) }
+            pub fn call_slice(s: &[u8], i: usize) -> u8 { if i < s.len() { slice(s, i) } else { 0 } }
+            pub fn call_literal(i: usize) -> u8 { if i < 4 { literal(i) } else { 0 } }
+            pub fn call_named(i: usize) -> u8 { if i < 4 { named(i) } else { 0 } }
+            pub fn call_memory(s: &[u8], i: usize) -> u64 { if i < s.len() { memory(s, i)[1] } else { 0 } }
+            pub fn call_signed(s: &[u8], i: usize) -> u8 { if i < s.len() { signed(s, i, 1) } else { 0 } }
+            pub fn call_relies(s: &[u8], i: usize) -> u8 { if i < s.len() { relies(s, i) } else { 0 } }
+            pub fn run() -> u64 {
+                let (s, i) = (std::hint::black_box(&[1u8, 2, 3][..]), std::hint::black_box(1));
+                (call_slice(s, i) ^ call_literal(i) ^ call_named(i) ^ call_signed(s, i) ^ call_relies(s, i)) as u64 ^ call_memory(s, i)
+            }
+        "#;
+        let path = std::env::temp_dir().join(format!("relax-contract-audit-{}.rs", std::process::id()));
+        std::fs::write(&path, source).unwrap();
+        let mut session = crate::Session::default();
+        session.runtime.settle_drop = true;
+        session.options.pgo = true;
+        let (prog, core, krate) = crate::load_with_std(&std::sync::Arc::new(session), path.to_str().unwrap(), "contract_audit", false).unwrap();
+        std::fs::remove_file(path).unwrap();
+        let mut tcx = Tcx::new();
+        tcx.collect(&prog);
+        assert!(tcx.errors.is_empty(), "{:?}", tcx.errors);
+        let mut u = Unit::new(prog, tcx, core);
+        // SAFETY: the test process has this one unit, alive to its end.
+        unsafe { crate::jit::UNIT = &mut *u; }
+        let own: Vec<bool> = (0..u.prog.crates.len()).map(|k| k == krate as usize).collect();
+        let defs: Vec<DefId> = (0..u.prog.defs.len() as u32).map(DefId).filter(|&d| u.prog.def(d).krate == krate && u.prog.def(d).kind == DefKind::Fn).collect();
+        let facts: Vec<_> = defs.iter().map(|&d| {
+            let body = u.tcx.typeck(&u.prog, d);
+            let (_, summary) = relax_types::effects::summarize_with_contracts(&u.prog, &u.tcx, &body);
+            let mut facts = relax_types::body_facts::BodyFacts::default();
+            facts.contracts = Some(std::sync::Arc::new(summary));
+            (d, facts)
+        }).collect();
+        let rows = contract_audit(&u, &own, &facts);
+        let slot = |u: &Unit, name: &str| {
+            let d = *defs.iter().find(|&&d| u.prog.name(d) == name).unwrap();
+            crate::owner::call(crate::owner::Class::Program, || u.fn_id(FnKey::Inst(d, Vec::new())))
+        };
+        let run = slot(&u, "run");
+        let at = crate::owner::call(crate::owner::Class::Program, || u.entry(run));
+        // SAFETY: the live unit owns the entry.
+        unsafe { crate::jit::call_jit(&mut *u, at, 0) }.unwrap_or_else(|p| panic!("{}", p.message));
+        let mut usable = Vec::new();
+        for row in &rows {
+            assert_eq!(row.verdict, relax_types::contracts::Verdict::Proved, "{}", row.text());
+            let name = u.prog.name(row.def).to_string();
+            let caller = slot(&u, &format!("call_{name}"));
+            // SAFETY: the test owns the idle unit.
+            let f = unsafe { crate::jit::export_o3_rir(&mut *u, caller) }.unwrap_or_else(|| panic!("no O3 of call_{name}"));
+            let used = f.used_features & relax_backend::rir::IrFeature::ContractBounds.bit() != 0;
+            assert_eq!(used, row.o3.is_ok(), "O3 used the contract: {used}\n{}", row.text());
+            if used { usable.push(name); }
+        }
+        assert_eq!((rows.len(), usable), (6, vec!["slice".to_string(), "literal".to_string()]));
+    }
 
     /// The verdict keys' skipped files are the boot's whether its skipped modules are still in
     /// `skipped_files` (a cold boot) or were loaded past `boot_files` (a run that went on, a

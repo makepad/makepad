@@ -7,7 +7,7 @@
 import argparse, os, subprocess, sys, time, shutil, signal
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-COMMERCIAL_RW = ('sandbox_sim', 'level_walk', 'model_build')
+COMMERCIAL_RW = ('sandbox_sim', 'model_build')
 NATIVE_BIN = {'calculator': 'makepad-app-calculator', 'code': 'makepad-app-code', 'amp': 'makepad-app-amp',
               'stage': 'makepad-stage', 'story': 'makepad-story', 'scope': 'scope', 'sandbox': 'makepad-sandbox',
               'box3d': 'makepad-example-box3d'}

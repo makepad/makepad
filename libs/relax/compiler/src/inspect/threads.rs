@@ -88,6 +88,8 @@ impl Raw {
 }
 
 pub use imp::{each_thread, list, regs_now, tid_of_handle};
+#[cfg(all(feature = "makepados", target_os = "linux"))]
+pub use imp::capture_makepados;
 
 /// A thread's CPU time on the performance and the efficiency cores (ns), where the OS splits it
 /// (macOS on Apple silicon); None elsewhere, or once the thread ended.
@@ -1014,6 +1016,56 @@ mod imp {
         Ok(())
     }
 
+    /// Walk a PAL thread selected by the resident host under the inspect capture lock.
+    /// The shim delivers the existing capture signal with PC, SP and FP. Its guarded
+    /// read is the named process_vm_readv export, and the image has no procfs.
+    #[cfg(all(feature = "makepados", target_os = "linux"))]
+    pub fn capture_makepados(tid: u64) -> Result<Raw, &'static str> {
+        if tid == 0 || tid > i32::MAX as u64 { return Err("unrepresentable thread id") }
+        if tid == super::self_os_id() { return Err("the calling thread") }
+        // Consult the loader only before the other thread stands still.
+        let here = capture_makepados as *const () as usize as u64;
+        #[cfg(target_arch = "aarch64")]
+        let image = crate::inspect::symbols::text_of(here);
+        #[cfg(target_arch = "x86_64")]
+        if !crate::inspect::cfi::covers(here) { crate::inspect::cfi::refresh_nowait(); }
+
+        struct Resume(&'static Slot);
+        impl Drop for Resume {
+            fn drop(&mut self) { release(self.0); }
+        }
+        let resume;
+        let slot = if let Some(slot) = held(tid) {
+            slot
+        } else {
+            resume = Resume(hold(tid, HOLD_CAPTURE)?);
+            resume.0
+        };
+        let reg = |i: usize| slot.regs[i].load(Relaxed);
+        let mut raw = Raw::new();
+        raw.handle = reg(8);
+        raw.sp = reg(1);
+        let read = crate::os::fault::read_word_checked;
+        #[cfg(target_arch = "x86_64")]
+        {
+            let mut regs = crate::inspect::cfi::Regs { rip: reg(0), rsp: raw.sp, rbp: reg(2), ..Default::default() };
+            super::x64_walk::walk_with(&mut raw, &mut regs, &read);
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            raw.pcs[0] = reg(0);
+            raw.n = 1;
+            let code = |ret: u64| {
+                let pc = ret.wrapping_sub(1);
+                image.is_some_and(|(lo, hi)| (lo..hi).contains(&pc)) || crate::jit::in_jit_code(pc)
+            };
+            super::arm64_walk::walk_checked(&mut raw, reg(2), &code, &read);
+        }
+        if slot.state.load(Acquire) != 2 { return Err("capture expired during the stack walk") }
+        if raw.n == 0 || raw.pcs[0] == 0 { return Err("no interrupted instruction") }
+        Ok(raw)
+    }
+
     /// A thread blocked in a syscall: walked from the syscall's sp and pc.
     #[cfg(target_arch = "x86_64")]
     fn walk_blocked(raw: &mut Raw, sp: u64, pc: u64) {
@@ -1311,9 +1363,13 @@ mod arm64_walk {
     }
 
     /// Appends the frames of the record chain from `fp` (the top pc is already in `raw`).
-    pub fn walk_fp(raw: &mut Raw, mut fp: u64, ranges: &[(u64, u64)], read: &dyn Fn(u64) -> Option<u64>) {
+    pub fn walk_fp(raw: &mut Raw, fp: u64, ranges: &[(u64, u64)], read: &dyn Fn(u64) -> Option<u64>) {
+        walk_checked(raw, fp, &|ra| is_code(ranges, ra), read);
+    }
+
+    pub(super) fn walk_checked(raw: &mut Raw, mut fp: u64, code: &dyn Fn(u64) -> bool, read: &dyn Fn(u64) -> Option<u64>) {
         while raw.n < MAX_FRAMES && fp != 0 && fp % 8 == 0 {
-            let (Some(next), Some(ra)) = (read(fp), read(fp + 8)) else {
+            let (Some(next), Some(ra)) = (read(fp), fp.checked_add(8).and_then(read)) else {
                 raw.stop = Some("its frame record is unreadable");
                 break;
             };
@@ -1321,7 +1377,7 @@ mod arm64_walk {
             if ra == 0 {
                 break;
             }
-            if !is_code(ranges, ra) {
+            if !code(ra) {
                 raw.stop = Some("its frame record's return address is not code");
                 break;
             }

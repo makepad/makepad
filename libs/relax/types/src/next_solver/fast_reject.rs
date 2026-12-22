@@ -24,7 +24,7 @@ pub fn simplify_type(tys: &Types, ty: TyId) -> Option<SimplifiedType> {
         TyKind::Closure(f, e, _) => SimplifiedType::Closure(*f, *e),
         TyKind::FnPtr(ts, ..) => SimplifiedType::Function(tys.list(*ts).len()),
         TyKind::Placeholder(_) => SimplifiedType::Placeholder, TyKind::Error => SimplifiedType::Error,
-        TyKind::Param(_) | TyKind::Alias(..) | TyKind::Infer(_) | TyKind::IntVar(_) |
+        TyKind::Shape(_) | TyKind::Param(_) | TyKind::Alias(..) | TyKind::Infer(_) | TyKind::IntVar(_) |
         TyKind::FloatVar(_) | TyKind::Bound(..) => return None,
         TyKind::Const(_) => panic!("const argument used as an impl self type"),
     })

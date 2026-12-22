@@ -38,7 +38,7 @@ fn compiler(base: &Path, workers: usize) -> Command {
         .env("RELAX_CACHE_DIR", base.join("run")).env("RELAX_TARGET_DIR", base.join("target"))
         .env("CARGO_NET_OFFLINE", "true").env("RELAX_JIT_OBS", "1").env_remove("RELAX_PGO")
         .env("MAKEPAD_CPU_CORES", workers.to_string()).env("RELAX_JOBS", workers.to_string())
-        .env_remove("MAKEPAD_FORCE_PRECOMPILE")
+        .env_remove("MAKEPAD_FORCE_PRECOMPILE").env_remove("RELAX_O3_ONLY").env_remove("RELAX_PRELINK_ALL").env_remove("RELAX_AHEAD_O3")
         .env_remove("MAKEPAD_JIT_CACHE_DIR").env_remove("RELAX_WORKSPACE").env_remove("RELAX_REPORT_TO")
         .env_remove("RELAX_SCRIPT_DEPTH").env_remove("RELAX_SCRIPT_CHAIN").env_remove("CARGO");
     command
@@ -420,27 +420,37 @@ edition = "2021"
 [workspace]
 "#).unwrap();
     let report = base.join("progress");
-    for (value, miss) in [(7, true), (7, false), (9, true)] {
+    // An app's run (`--ahead`) starts from its whole O3 cache, linked before
+    // main, as a Runner record's (RELAX_O3_ONLY=1) does. RELAX_O3_ONLY=0 tiers.
+    let mut source = 0;
+    for (value, o3_only) in [(7, None), (7, Some("1")), (9, None), (11, Some("0"))] {
+        let miss = value != source;
         if miss {
+            source = value;
             fs::write(app.join("src/main.rs"), format!(r#"
                 fn main() {{ std::fs::write("../result", [{value}u8]).unwrap(); }}
             "#)).unwrap();
         }
-        let out = compiler(&base, 2).env("RELAX_O3_ONLY", "1")
-            .args(["run", "--ahead", "--offline", "--report-to"]).arg(&report)
+        let aot = o3_only != Some("0");
+        let mut command = compiler(&base, 2);
+        if let Some(o3_only) = o3_only { command.env("RELAX_O3_ONLY", o3_only); }
+        let out = command.args(["run", "--ahead", "--offline", "--report-to"]).arg(&report)
             .args(["auto-o3", "--", "--no-live"]).output().unwrap();
         let log = String::from_utf8_lossy(&out.stderr);
         assert!(out.status.success(), "{log}");
         let events = fs::read_to_string(&report).unwrap();
         let done = events.lines().find(|line| line.starts_with("o3_done\t"));
-        assert_eq!(done.is_some(), miss, "{events}\n{log}");
+        assert_eq!(done.is_some(), miss && aot, "{events}\n{log}");
         if let Some(line) = done {
             assert_eq!(line.split('\t').nth(5), Some("2"), "{events}");
             assert!(events.find(line).unwrap() < events.find("main\t").unwrap(), "{events}");
         }
+        assert_eq!(log.contains("relax pool: prelink=all installed "), aot, "{log}");
         let obs = barrier_fields(&log, "exit");
-        assert_eq!(obs.get("boot_path"), Some(&"pool_v2"), "{log}");
-        assert_eq!(obs.get("fns_compiled"), Some(&"0"), "{log}");
+        if aot {
+            assert_eq!(obs.get("boot_path"), Some(&"pool_v2"), "{log}");
+            assert_eq!(obs.get("fns_compiled"), Some(&"0"), "{log}");
+        }
         assert_eq!(fs::read(base.join("result")).unwrap(), [value]);
         fs::remove_file(base.join("result")).unwrap();
         fs::remove_file(&report).unwrap();
@@ -454,8 +464,9 @@ edition = "2021"
         .arg("auto-o3").output().unwrap();
     let log = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success() && log.contains("starting with tiered compilation"), "{log}");
+    assert!(!log.contains("prelink=all"), "{log}");
     assert!(!fs::read_to_string(&report).unwrap().contains("error\t"));
-    assert_eq!(fs::read(base.join("result")).unwrap(), [9]);
+    assert_eq!(fs::read(base.join("result")).unwrap(), [11]);
 }
 
 #[test]
@@ -646,4 +657,77 @@ resolver = "2"
             }
         }
     }
+}
+
+/// A restart in place of an app's run (Reload JIT, the ring's Update ready) precompiles the edit
+/// as the run's start did, in the run's window: the pass reports to a file of its own (never the
+/// launcher's), as the boot's progress, and the run then starts warm from the fresh O3 cache. An
+/// edit that does not compile fails the pass, and the fix's pass makes the cache warm again. A
+/// pass called off (another relaunch, the window closed) ends unpublished and is waited for.
+#[test]
+fn a_relaunch_precompiles_its_edit_in_its_window_and_starts_warm() {
+    use relax_compiler::run_state::Phase;
+    let base = std::env::temp_dir().canonicalize().unwrap().join(format!("relax-relaunch-o3-{}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&base).unwrap();
+    let _scratch = Scratch(base.clone());
+    let app = base.join("app");
+    fs::create_dir_all(app.join("src")).unwrap();
+    fs::write(app.join("Cargo.toml"), "[package]\nname = \"relaunch-o3\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[workspace]\n").unwrap();
+    let edit = |value: &str| fs::write(app.join("src/main.rs"), format!(r#"
+        fn main() {{ let value: u8 = {value}; std::fs::write("../result", [value]).unwrap(); }}
+    "#)).unwrap();
+    // the launcher's report of the run's start, which no relaunch writes to
+    let launch = base.join("launch");
+    let run = |value: u8, precompiled: bool| {
+        let out = compiler(&base, 2).env("RELAX_O3_ONLY", "1").args(["run", "--ahead", "--offline", "--report-to"]).arg(&launch)
+            .arg("relaunch-o3").output().unwrap();
+        let log = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{log}");
+        let events = fs::read_to_string(&launch).unwrap();
+        assert_eq!(events.lines().any(|line| line.starts_with("o3_done\t")), precompiled, "{events}\n{log}");
+        assert!(log.contains("relax pool: prelink=all installed "), "{log}");
+        let obs = barrier_fields(&log, "exit");
+        assert_eq!((obs.get("boot_path"), obs.get("fns_compiled")), (Some(&"pool_v2"), Some(&"0")), "{log}");
+        assert_eq!(fs::read(base.join("result")).unwrap(), [value]);
+        fs::remove_file(&launch).unwrap();
+    };
+    // the relaunch's pass: the start's options and package, the report its own
+    let relaunch = |called_off: bool| {
+        let report = relax_runner::PrecompileReport::new().unwrap();
+        let path = report.path().to_path_buf();
+        let mut precompile = compiler(&base, 2);
+        precompile.env("RELAX_O3_ONLY", "1").env("RELAX_PRELINK_ALL", "1").env("RELAX_REPORT_TO", &launch)
+            .args(["precompile", "--report-to"]).arg(&path).args(["--ahead", "--offline", "relaunch-o3"]);
+        let mut steps = Vec::new();
+        let done = report.follow(precompile, |phase, done, total, item| steps.push((phase, done, total, item.to_string())), || called_off);
+        assert!(!path.exists() && !launch.exists(), "the pass's report goes with it, the launcher's is never written");
+        (done, steps)
+    };
+    edit("7");
+    run(7, true);
+
+    edit("9");
+    let (done, steps) = relaunch(false);
+    assert_eq!(done, Ok(()), "{steps:?}");
+    assert!(steps.iter().any(|(phase, ..)| *phase == Phase::Codegen), "{steps:?}");
+    // the bodies of the O3 walk and its publication (the crates of the load are counted apart)
+    let counted: Vec<(Phase, u64, u64)> = steps.iter().filter(|(phase, ..)| *phase != Phase::Parse)
+        .filter_map(|(phase, done, total, _)| Some((*phase, (*done)?, (*total)?))).collect();
+    assert!(counted.windows(2).all(|w| w[0].1 <= w[1].1 && w[0].2 <= w[1].2), "{steps:?}");
+    let (phase, built, reached) = *counted.last().unwrap();
+    assert!(phase == Phase::Link && built == reached && built > 0, "{steps:?}");
+    run(9, false);
+
+    edit("\"nine\"");
+    let (failed, _) = relaunch(false);
+    assert!(failed.unwrap_err().starts_with("O3 precompile failed"));
+
+    edit("11");
+    assert_eq!(relaunch(false).0, Ok(()));
+    run(11, false);
+
+    // called off as it starts: it ends unpublished, and the next start precompiles the edit
+    edit("13");
+    assert_eq!(relaunch(true).0, Err("the O3 precompile was called off".into()));
+    run(13, true);
 }

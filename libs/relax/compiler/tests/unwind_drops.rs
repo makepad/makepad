@@ -264,6 +264,7 @@ fn a12_drop_and_replace() {
     quiet();
     let r = catch_unwind(|| {
         let mut v = Q("old", true);
+        assert_eq!(v.0, "old");
         v = Q("new", false);
         let _ = &v;
     });
@@ -280,7 +281,8 @@ fn a12_drop_and_replace() {
 fn a13_glue_continues() {
     quiet();
     let r = catch_unwind(|| {
-        let _t = TwoQ(Q("s0", true), Q("s1", false));
+        let t = TwoQ(Q("s0", true), Q("s1", false));
+        assert_eq!((t.0.0, t.1.0), ("s0", "s1"));
     });
     println!("| struct {} {}", r.is_err(), take());
     let r = catch_unwind(|| {
@@ -303,4 +305,76 @@ fn a14_subslice_moves() {
         log("after");
     }
     println!("| {}", take());
+}
+
+#[test]
+fn a15_unwrap_or_unwind() {
+    quiet();
+    let r = catch_unwind(|| Some(Q("keep", false)).unwrap_or(Q("default", true)));
+    assert!(r.is_err());
+    let some = take();
+    let r = catch_unwind(|| Err::<Q, Q>(Q("error", true)).unwrap_or(Q("default", false)));
+    assert!(r.is_err());
+    let err = take();
+    let r = catch_unwind(|| Ok::<Q, Q>(Q("keep", false)).unwrap_or(Q("default", true)));
+    assert!(r.is_err());
+    let ok = take();
+    println!("| unwrap_or {some} {err} {ok}");
+    assert_eq!(some, "default");
+    assert_eq!(err, "error");
+    assert_eq!(ok, "default");
+    let r = catch_unwind(|| {
+        let _d = D("outer");
+        let x: Result<u64, (String, Dbg)> = Err(("reason".into(), Dbg(D("inner"))));
+        x.expect("bad result")
+    });
+    let msg = r.unwrap_err().downcast::<String>().unwrap();
+    assert_eq!(&*msg, "bad result: (\"reason\", inner)");
+    assert_eq!(take(), "inner,outer");
+}
+
+struct Dbg(D);
+impl std::fmt::Debug for Dbg {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0.0)
+    }
+}
+
+struct Panics;
+
+// SAFETY: this allocator never returns a block.
+unsafe impl std::alloc::Allocator for Panics {
+    fn allocate(&self, _: std::alloc::Layout) -> Result<std::ptr::NonNull<[u8]>, std::alloc::AllocError> {
+        panic!("grow")
+    }
+
+    unsafe fn deallocate(&self, _: std::ptr::NonNull<u8>, _: std::alloc::Layout) {
+        unreachable!()
+    }
+}
+
+#[test]
+fn a16_vec_unwind() {
+    quiet();
+    let mut v = Vec::new_in(Panics);
+    assert!(catch_unwind(AssertUnwindSafe(|| v.push(D("argument")))).is_err());
+    assert!(v.is_empty());
+    assert_eq!(take(), "argument");
+
+    let mut v = vec![Q("first", false), Q("middle", true), Q("last", false)];
+    assert!(catch_unwind(AssertUnwindSafe(|| v.clear())).is_err());
+    assert_eq!(v.len(), 0);
+    assert_eq!(take(), "first,middle,last");
+    v.push(Q("new", false));
+    drop(v.pop());
+    assert!(v.pop().is_none());
+    assert_eq!(take(), "new");
+
+    let mut units = Vec::<()>::new();
+    // SAFETY: the ZST buffer has this capacity and every unit is initialized.
+    unsafe { units.set_len(usize::MAX); }
+    assert!(catch_unwind(AssertUnwindSafe(|| units.push(()))).is_err());
+    assert_eq!(units.len(), usize::MAX);
+    units.clear();
+    assert!(units.is_empty());
 }

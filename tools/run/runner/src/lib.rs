@@ -642,6 +642,13 @@ fn run(raw_args: Vec<Vec<u8>>, installation_start: bool) {
     if args.get(1).map(String::as_str) != Some("precompile") {
         (host().run_host)();
     }
+    // An app's run is O3-only and links its whole O3 cache before main (prepare_o3). The session
+    // and the precompile it starts read that from the environment, as a Runner record sets it;
+    // its restarts and the programs it starts inherit it.
+    if args.get(1).is_some_and(|c| c == "run") && run_package(&args[2..]).is_some_and(|i| o3_app_run(&args[2..], i).is_some()) {
+        std::env::set_var("RELAX_O3_ONLY", "1");
+        std::env::set_var("RELAX_PRELINK_ALL", "1");
+    }
     let sess = std::thread::scope(|s| {
         let prov = s.spawn(provided);
         let sess = relax_compiler::session_from_env(&args);
@@ -662,21 +669,22 @@ fn run(raw_args: Vec<Vec<u8>>, installation_start: bool) {
         if let Some(index) = run_package(&args[2..]) {
             let pkg = &args[2 + index];
             if args[1] == "run" {
-                if let Err(e) = prepare_o3(&sess, &args[2..], index) {
+                // the run's later compiles in its window (a restart in place, a retry) start from
+                // the O3 cache as this one does
+                if sess.runtime.o3_only && o3_app_run(&args[2..], index).is_some() {
+                    relax_compiler::run::set_prepare_compile(prepare_compile);
+                }
+                if let Err(e) = prepare_o3(&sess, &args[2..], index, false) {
                     // The run can still compile on demand. Keep --ahead, but
-                    // don't make the first frame pay for each O3 build.
+                    // don't make the first frame pay for each O3 build. A
+                    // restart tries the O3 cache again.
                     eprintln!("relax: {e}, starting with tiered compilation");
-                    let mut runtime = sess.runtime.clone();
-                    runtime.o3_only = false;
-                    sess = std::sync::Arc::new(relax_compiler::Session { options: sess.options.clone(), runtime });
-                    let mut end = index + 2;
-                    let mut pos = 2;
-                    while pos < end {
-                        if raw_args[pos] == b"--o3-only" {
-                            raw_args.remove(pos);
-                            end -= 1;
-                        } else { pos += run_option_len(&raw_args[pos]); }
-                    }
+                    std::env::remove_var("RELAX_O3_ONLY");
+                    std::env::remove_var("RELAX_PRELINK_ALL");
+                    sess = with_o3_only(&sess, false);
+                    let mut words = raw_args.split_off(2);
+                    drop_o3_only(&mut words);
+                    raw_args.extend(words);
                     relax_compiler::os::proc::set_args(raw_args);
                 }
             }
@@ -737,48 +745,95 @@ fn take_privileged(raw: &mut Vec<Vec<u8>>) -> bool {
     false
 }
 
-/// A cold O3-only checkout uses the same parallel walk, checkpointing and
-/// progress stream as an explicit precompile. A separate loader owns that
-/// pass's compiler arena, signals and threads. The app starts only here.
-fn prepare_o3(sess: &std::sync::Arc<relax_compiler::Session>, words: &[String], index: usize) -> Result<(), String> {
+/// An app's run (`run --ahead <package>`, what a Runner app's record runs): its O3
+/// precompile's options and the extent of its Cargo flags.
+struct O3Run<'a> {
+    args: Vec<&'a String>,
+    /// the end of the package and its cargo flags (the program's arguments follow)
+    end: usize,
+}
+
+/// `words` (after `run`) as an app's run. None: a run that tests, checks, profiles or
+/// watches, a domain's, or one that keeps its tiers (RELAX_O3_ONLY=0).
+fn o3_app_run(words: &[String], index: usize) -> Option<O3Run<'_>> {
     let options = || run_options(&words[..index]);
-    if !(sess.runtime.o3_only || options().any(|o| o[0] == "--o3-only"))
-        || !(sess.runtime.ahead_o3 || options().any(|o| o[0] == "--ahead")) {
-        return Ok(());
+    let tiered = std::env::var_os("RELAX_O3_ONLY").is_some_and(|v| v != "1") && !options().any(|o| o[0] == "--o3-only");
+    if tiered || !(std::env::var_os("RELAX_AHEAD_O3").is_some_and(|v| v == "1") || options().any(|o| o[0] == "--ahead")) {
+        return None;
     }
-    let mut workspace = relax_compiler::run::workspace_dir();
-    let mut flags = Vec::new();
-    let mut args: Vec<&String> = Vec::new();
+    let mut run = O3Run { args: Vec::new(), end: words.len() };
     for option in options() {
         match option[0].as_str() {
             "--units" | "--entry" | "--exports" | "--harness" | "--plain-test" | "--check" | "--watch"
-                | "--selftest" | "--profile" | "--live" | "--self-exec" | "--allow-c" => return Ok(()),
-            "--unattended" | "--no-live" | "--quit-after-present" => continue,
-            "--workspace-dir" => workspace.clone_from(&option[1]),
-            "--offline" | "--frozen" => flags.push(option[0].clone()),
+                | "--selftest" | "--profile" | "--live" | "--self-exec" | "--allow-c" => return None,
+            "--quit-after-present" => continue,
             _ => {}
         }
-        args.extend(option);
+        run.args.extend(option);
     }
-    let end = words[index..].iter().position(|a| a == "--").map_or(words.len(), |i| index + i);
-    if index == end { return Ok(()); }
-    let mut rest = words[index + 1..end].iter();
+    run.end = words[index..].iter().position(|a| a == "--").map_or(words.len(), |i| index + i);
+    if index == run.end { return None; }
+    let mut rest = words[index + 1..run.end].iter();
     while let Some(w) = rest.next() {
         match w.as_str() {
-            "--domain" => return Ok(()),
+            "--domain" => return None,
             "--cfg" => { rest.next(); }
-            _ if w.starts_with("--cfg=") => {}
-            _ => flags.push(w.clone()),
+            _ => {}
         }
     }
-    if !relax_compiler::jit::needs_o3_precompile(sess, &workspace, &words[index], &flags)? { return Ok(()); }
+    Some(run)
+}
+
+/// An app's run starts from its whole O3 cache. A cold or stale one is precompiled first, with
+/// the same parallel walk, checkpointing and progress stream as an explicit precompile. A
+/// separate loader owns that pass's compiler arena, signals and threads. The app starts only here.
+/// `in_window`: a later compile of the run, whose window shows the boot ([`prepare_compile`]): the
+/// pass reports to the boot's progress, never to the launcher that followed the run's start.
+fn prepare_o3(sess: &std::sync::Arc<relax_compiler::Session>, words: &[String], index: usize, in_window: bool) -> Result<(), String> {
+    if !sess.runtime.o3_only { return Ok(()); }
+    let Some(run) = o3_app_run(words, index) else { return Ok(()) };
+    if !relax_compiler::jit::needs_o3_precompile(sess, words)? { return Ok(()); }
     let loader = loader_exe().ok_or("cannot locate the running loader for O3 compilation")?;
-    let status = std::process::Command::new(loader).arg("precompile")
-        .args(args)
-        .args(&words[index..end]).env_remove("MAKEPAD_FORCE_PRECOMPILE")
+    let mut precompile = std::process::Command::new(loader);
+    precompile.arg("precompile").env_remove("MAKEPAD_FORCE_PRECOMPILE");
+    if in_window {
+        let report = PrecompileReport::new().map_err(|e| format!("cannot make the O3 precompile's report: {e}"))?;
+        precompile.arg("--report-to").arg(report.path()).args(without_report(&run.args)).args(&words[index..run.end]);
+        return report.follow(precompile, |phase, done, total, item| relax_compiler::run_state::progress(None, phase, done, total, item),
+            relax_compiler::run::compile_called_off);
+    }
+    let status = precompile.args(run.args).args(&words[index..run.end])
         .status().map_err(|e| format!("cannot start O3 precompile: {e}"))?;
     if !status.success() { return Err(format!("O3 precompile failed ({status})")); }
     Ok(())
+}
+
+#[cfg(test)]
+mod o3_run_tests {
+    use super::{o3_app_run, run_package};
+
+    /// `run --ahead <package>` is an app's run: its precompile takes the run's options and cargo
+    /// flags, never the program's arguments. A run that tests, checks, watches, profiles or edits
+    /// live is none, nor is a domain's.
+    #[test]
+    fn an_ahead_run_is_an_app_run_unless_it_tests_checks_or_watches() {
+        let words = |s: &str| s.split(' ').map(String::from).collect::<Vec<_>>();
+        let run = words("--ahead --offline --report-to r app --features x -- --no-live");
+        let o3 = o3_app_run(&run, run_package(&run).unwrap()).expect("an app's run");
+        assert_eq!(o3.args, ["--ahead", "--offline", "--report-to", "r"]);
+        assert_eq!(run[4..o3.end], ["app", "--features", "x"]);
+        assert_eq!(run[o3.end..], ["--", "--no-live"]);
+        for switch in ["--no-live", "--unattended", "--silent"] {
+            let run = words(&format!("--ahead {switch} --quit-after-present app"));
+            let o3 = o3_app_run(&run, run_package(&run).unwrap()).unwrap();
+            assert_eq!(o3.args, ["--ahead", switch]);
+        }
+        for other in ["--ahead --harness app", "--ahead --watch app", "--ahead --check app", "--ahead --profile release app",
+            "--ahead --live app", "--ahead app --domain d"] {
+            let run = words(other);
+            assert!(o3_app_run(&run, run_package(&run).unwrap()).is_none(), "{other}");
+        }
+    }
 }
 
 fn run_option_len(word: &[u8]) -> usize {
@@ -802,6 +857,271 @@ fn run_options(mut words: &[String]) -> impl Iterator<Item = &[String]> {
 fn run_package(words: &[String]) -> Option<usize> {
     let index = run_options(words).map(|o| o.len()).sum::<usize>();
     (index < words.len()).then_some(index)
+}
+
+/// Removes `--o3-only` from among a run's options (the words before its package): the run is tiered.
+fn drop_o3_only<W: AsRef<[u8]>>(words: &mut Vec<W>) {
+    let mut pos = 0;
+    while pos < words.len() && words[pos].as_ref().starts_with(b"--") {
+        if words[pos].as_ref() == b"--o3-only" {
+            words.remove(pos);
+        } else {
+            pos += run_option_len(words[pos].as_ref());
+        }
+    }
+}
+
+/// A run's options without its `--report-to <path>`.
+fn without_report<'a>(options: &[&'a String]) -> Vec<&'a String> {
+    let mut kept = Vec::new();
+    let mut rest = options;
+    while let Some(word) = rest.first() {
+        let n = run_option_len(word.as_bytes()).min(rest.len());
+        if word.as_str() != "--report-to" {
+            kept.extend_from_slice(&rest[..n]);
+        }
+        rest = &rest[n..];
+    }
+    kept
+}
+
+/// `sess` as an O3-only run's (`on`) or a tiered one's.
+fn with_o3_only(sess: &std::sync::Arc<relax_compiler::Session>, on: bool) -> std::sync::Arc<relax_compiler::Session> {
+    if sess.runtime.o3_only == on {
+        return sess.clone();
+    }
+    let mut runtime = sess.runtime.clone();
+    runtime.o3_only = on;
+    std::sync::Arc::new(relax_compiler::Session { options: sess.options.clone(), runtime })
+}
+
+/// An app run's compile after its first, in its window (a restart in place: Reload JIT, the ring's
+/// Update ready; a retry of a build that failed): it starts as its first did (`prepare_o3`), from
+/// its whole O3 cache, which the edit made stale, precompiled first. An O3-only compile on demand
+/// of a stale cache would be the slowest start of all, and would leave the cache stale.
+fn prepare_compile(sess: &std::sync::Arc<relax_compiler::Session>, words: &[String]) -> relax_compiler::run::Compile {
+    // the run's command line as its start read it: what that start precompiled
+    let started: Vec<String> = relax_compiler::os::proc::args_bytes().iter().map(|a| String::from_utf8_lossy(a).into_owned()).collect();
+    let o3 = with_o3_only(sess, true);
+    let prepared = match started.get(2..).and_then(|w| Some((w, run_package(w)?))) {
+        Some((started, index)) => prepare_o3(&o3, started, index, true),
+        None => Ok(()),
+    };
+    compile_after(prepared, relax_compiler::run::compile_called_off(), sess, o3, words)
+}
+
+/// How the compile goes once its O3 cache was readied (`prepared`), or not: a precompile that failed
+/// (the edit does not compile) leaves this compile tiered, which shows the errors in the window; the
+/// run's own session stays O3-only, so the next compile readies the cache again.
+fn compile_after(prepared: Result<(), String>, called_off: bool, sess: &std::sync::Arc<relax_compiler::Session>,
+    o3: std::sync::Arc<relax_compiler::Session>, words: &[String]) -> relax_compiler::run::Compile {
+    use relax_compiler::run::Compile;
+    if called_off {
+        return Compile::CalledOff;
+    }
+    match prepared {
+        Ok(()) if sess.runtime.o3_only => Compile::AsStarted,
+        Ok(()) => Compile::With(o3, words.to_vec()),
+        Err(e) => {
+            eprintln!("relax: {e}, starting with tiered compilation");
+            let mut words = words.to_vec();
+            drop_o3_only(&mut words);
+            Compile::With(with_o3_only(sess, false), words)
+        }
+    }
+}
+
+/// How often a followed precompile's report is read: it writes its progress at most every 100 ms.
+const REPORT_LOOK: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// The report of an O3 precompile its run's window follows (`prepare_o3`): a file of its own, which
+/// the precompile appends its lines to (run.rs `--report-to`), removed with this.
+pub struct PrecompileReport {
+    path: PathBuf,
+    file: std::fs::File,
+    /// a line read only in part
+    pending: Vec<u8>,
+}
+
+impl PrecompileReport {
+    pub fn new() -> std::io::Result<Self> {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let path = std::env::temp_dir().join(format!("relax-o3-report-{}-{nanos}", std::process::id()));
+        let file = std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(&path)?;
+        Ok(Self { path, file, pending: Vec::new() })
+    }
+
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+
+    /// Runs `precompile` (its words name this report's path) to its end, in a process group of its
+    /// own and with no launcher's report in its environment: each line of the report goes to
+    /// `progress` as the boot's progress (o3_step). Once `called_off`, the precompile ends (its
+    /// group: it stops at its next checkpoint) and is waited for. The report goes with it.
+    pub fn follow(mut self, mut precompile: std::process::Command,
+        mut progress: impl FnMut(relax_compiler::run_state::Phase, Option<u64>, Option<u64>, &str), called_off: impl Fn() -> bool) -> Result<(), String> {
+        precompile.env_remove("RELAX_REPORT_TO").stdin(std::process::Stdio::null());
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut precompile, 0);
+        let mut child = Precompile(precompile.spawn().map_err(|e| format!("cannot start O3 precompile: {e}"))?);
+        loop {
+            // (the status first: every line written before the end is read below)
+            let status = child.0.try_wait().map_err(|e| format!("O3 precompile: {e}"))?;
+            self.lines(|line| if let Some(step) = o3_step(line) { progress(step.phase, step.done, step.total, &step.item) });
+            if let Some(status) = status {
+                return if status.success() { Ok(()) } else { Err(format!("O3 precompile failed ({status})")) };
+            }
+            if called_off() {
+                return Err("the O3 precompile was called off".into());
+            }
+            std::thread::sleep(REPORT_LOOK);
+        }
+    }
+
+    /// The whole lines written since the last read.
+    fn lines(&mut self, mut each: impl FnMut(&str)) {
+        use std::io::Read;
+        let _ = self.file.read_to_end(&mut self.pending);
+        while let Some(end) = self.pending.iter().position(|&b| b == b'\n') {
+            let line: Vec<u8> = self.pending.drain(..=end).collect();
+            each(&String::from_utf8_lossy(&line[..end]));
+        }
+    }
+}
+
+impl Drop for PrecompileReport {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// A followed precompile (`PrecompileReport::follow`): however the follow ends, one still running
+/// ends with it (its group) and is waited for, so none outlives its run.
+struct Precompile(std::process::Child);
+
+impl Drop for Precompile {
+    fn drop(&mut self) {
+        if matches!(self.0.try_wait(), Ok(None)) {
+            #[cfg(unix)]
+            relax_compiler::reload::host::end_group(self.0.id());
+            #[cfg(not(unix))]
+            let _ = self.0.kill();
+        }
+        let _ = self.0.wait();
+    }
+}
+
+/// A precompile's report line as the boot's progress ([`o3_step`]).
+#[derive(Debug, PartialEq)]
+struct O3Step {
+    phase: relax_compiler::run_state::Phase,
+    done: Option<u64>,
+    total: Option<u64>,
+    item: String,
+}
+
+/// What a precompile's report line (run.rs `--report-to`) says as the boot's progress. Its boot
+/// phases go as a run's own do (`boot_phase_after`); its O3 walk is the codegen, counted in O3 and
+/// fallback bodies of those reached, and its publication the link. The report never takes a count
+/// back (run.rs O3Lines), so neither does the progress. None: the line moves nothing.
+fn o3_step(line: &str) -> Option<O3Step> {
+    use relax_compiler::run_state::Phase;
+    let fields: Vec<&str> = line.split('\t').collect();
+    let count = |i: usize| fields.get(i).and_then(|f| f.parse::<u64>().ok());
+    let step = |phase, done, total, item: &str| Some(O3Step { phase, done, total, item: item.to_string() });
+    match fields[0] {
+        "phase" => match *fields.get(1)? {
+            "Compiling O3" => step(Phase::Codegen, None, None, ""),
+            "Publishing FastPage" => step(Phase::Link, None, None, "Publishing FastPage"),
+            // a pass the sources moved under: the next one starts over
+            name if name.starts_with("Sources updated") => step(Phase::Resolve, None, None, ""),
+            name => step(relax_compiler::run::boot_phase_after(name)?, None, None, ""),
+        },
+        "prep" if fields.get(1) == Some(&"load") => step(Phase::Parse, count(2), count(3), ""),
+        // built, reached, lower (fallback), ms, workers, reused
+        kind @ ("o3" | "o3_publish" | "o3_done") => {
+            let (built, reached, lower, reused) = (count(1)?, count(2)?, count(3)?, count(6)?);
+            let (phase, item) = match kind {
+                "o3" => (Phase::Codegen, format!("O3 cache ({reused} reused)")),
+                "o3_publish" => (Phase::Link, "Publishing FastPage".to_string()),
+                _ => (Phase::Link, "FastPage".to_string()),
+            };
+            step(phase, Some(built + lower), Some(reached), &item)
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod relaunch_tests {
+    use super::*;
+    use relax_compiler::run::Compile;
+    use relax_compiler::run_state::Phase;
+
+    fn words(s: &str) -> Vec<String> {
+        s.split(' ').map(String::from).collect()
+    }
+
+    /// A precompile's report reads as a boot: its phases as a run's, its O3 walk as codegen with
+    /// counts that only grow, its publication as the link, with done reaching total at the end.
+    #[test]
+    fn a_precompile_report_reads_as_the_boots_progress() {
+        let report = [
+            "phase\tunit graph\t12", "prep\tload\t3\t40\t80", "phase\tbuild scripts\t90", "phase\tload+parse\t400",
+            "phase\tresolve\t600", "phase\tsignatures\t700", "phase\timage\t900", "phase\tapp check\t1500",
+            "phase\tdesktop CodeDB inputs\t1600", "phase\tCompiling O3\t1600",
+            "o3\t500\t900\t10\t1700\t8\t480", "o3\t700\t950\t20\t1800\t8\t480", "o3_publish\t930\t950\t20\t1900\t8\t480",
+            "phase\tO3 bodies\t1900", "phase\tPublishing FastPage\t1900", "phase\tFastPage\t2100",
+            "o3_done\t930\t950\t20\t2100\t8\t480", "exit\t0\t2100", "error\tE0308 mismatched types\t2100",
+        ];
+        let steps: Vec<O3Step> = report.iter().filter_map(|l| o3_step(l)).collect();
+        let phases: Vec<Phase> = steps.iter().map(|s| s.phase).collect();
+        assert_eq!(phases, [Phase::Parse, Phase::Parse, Phase::Resolve, Phase::Typecheck, Phase::Link, Phase::Codegen,
+            Phase::Codegen, Phase::Codegen, Phase::Codegen, Phase::Link, Phase::Link, Phase::Link]);
+        assert_eq!((steps[0].done, steps[0].total), (Some(3), Some(40)));
+        let counted: Vec<(u64, u64)> = steps.iter().skip(1).filter_map(|s| Some((s.done?, s.total?))).collect();
+        assert_eq!(counted, [(510, 900), (720, 950), (950, 950), (950, 950)]);
+        assert!(counted.windows(2).all(|w| w[0].0 <= w[1].0 && w[0].1 <= w[1].1), "{counted:?}");
+        assert_eq!(steps[7].item, "O3 cache (480 reused)");
+        assert_eq!(o3_step("phase\tSources updated — incrementally recompiling changed crates...\t2000").unwrap().phase, Phase::Resolve);
+        assert_eq!(o3_step("o3\t1\t2"), None);
+    }
+
+    /// A precompile that failed leaves that compile tiered, its `--o3-only` gone; the run's session
+    /// stays O3-only, so the next compile readies the O3 cache again and starts as the run did. One
+    /// called off starts nothing.
+    #[test]
+    fn a_failed_precompile_tiers_that_compile_alone() {
+        let o3 = with_o3_only(&std::sync::Arc::new(relax_compiler::Session::default()), true);
+        let run = words("--ahead --report-to --o3-only --o3-only app --features x -- --o3-only");
+        let Compile::With(tiered, tiered_words) = compile_after(Err("O3 precompile failed".into()), false, &o3, o3.clone(), &run) else { panic!("a tiered compile") };
+        assert!(!tiered.runtime.o3_only && o3.runtime.o3_only);
+        assert_eq!(tiered_words, words("--ahead --report-to --o3-only app --features x -- --o3-only"));
+        assert!(matches!(compile_after(Ok(()), false, &o3, o3.clone(), &run), Compile::AsStarted));
+        assert!(matches!(compile_after(Ok(()), true, &o3, o3.clone(), &run), Compile::CalledOff));
+        // a run whose start was tiered (its precompile failed then): O3-only once its cache is ready
+        let started_tiered = with_o3_only(&o3, false);
+        let Compile::With(next, next_words) = compile_after(Ok(()), false, &started_tiered, o3.clone(), &run) else { panic!("an O3 compile") };
+        assert!(next.runtime.o3_only && next_words == run);
+        let mut raw: Vec<Vec<u8>> = run.iter().map(|w| w.clone().into_bytes()).collect();
+        drop_o3_only(&mut raw);
+        assert_eq!(raw.len(), run.len() - 1);
+        let options: Vec<&String> = run[..run_package(&run).unwrap()].iter().collect();
+        assert_eq!(without_report(&options), ["--ahead", "--o3-only"]);
+    }
+
+    /// The followed precompile's report is its own and goes with it: a precompile that cannot start
+    /// leaves no file behind.
+    #[test]
+    fn a_precompiles_report_goes_with_it() {
+        let report = PrecompileReport::new().unwrap();
+        let path = report.path().to_path_buf();
+        assert!(path.is_file());
+        let missing = std::process::Command::new(path.with_extension("missing-loader"));
+        assert!(report.follow(missing, |_, _, _, _| {}, || false).unwrap_err().starts_with("cannot start O3 precompile"));
+        assert!(!path.exists());
+    }
 }
 
 /// The package's `[package.metadata.relax.run-env]` (resolve::run_env), for every way it is run

@@ -102,11 +102,6 @@ fn probes_since(since: u64, now: &[(String, u64, u64)], t: u64, out: &mut Out) {
     out.line(&format!("{{\"interval_s\":{:.2}}}", secs));
 }
 
-/// Is slot `id` instrumented now? (jit.rs: O3 / O2 installs keep its probes)
-pub fn active(id: u32) -> bool {
-    super::patches::active(id)
-}
-
 fn site(i: u64) -> Option<std::sync::Arc<Site>> {
     SITES.lock().unwrap_or_else(|e| e.into_inner()).get(i as usize).cloned()
 }
@@ -153,6 +148,7 @@ fn rt_inspect_exit(i: u64) {
 
 struct Parked {
     id: u64,
+    lease: Option<crate::domain::DomainId>,
     site: u64,
     os_id: u64,
     go: AtomicBool,
@@ -163,22 +159,47 @@ struct Parked {
 
 /// The parked breakpoint hit of thread `os_id`, if any: its id.
 pub fn parked_break_of(os_id: u64) -> Option<u64> {
-    PARKED.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|p| p.os_id == os_id).map(|p| p.id)
+    let lease = crate::domain::current_lease();
+    PARKED.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|p| p.lease == lease && p.os_id == os_id).map(|p| p.id)
 }
 
 /// Parked breakpoint hit `id` (the newest with None): (id, thread os id, register block).
 pub fn parked_break(id: Option<u64>) -> Option<(u64, u64, Vec<u64>)> {
+    let lease = crate::domain::current_lease();
     let list = PARKED.lock().unwrap_or_else(|e| e.into_inner());
-    let p = match id {
-        Some(k) => list.iter().find(|p| p.id == k)?,
-        None => list.iter().max_by_key(|p| p.id)?,
-    };
+    let p = list.iter().filter(|p| p.lease == lease && id.is_none_or(|k| p.id == k)).max_by_key(|p| p.id)?;
     Some((p.id, p.os_id, p.regs.clone()))
 }
 
 static PARKED: Mutex<Vec<std::sync::Arc<Parked>>> = Mutex::new(Vec::new());
 static GO: relax_session::sync::Condvar = relax_session::sync::Condvar::new();
 static PARK_IDS: AtomicU64 = AtomicU64::new(0);
+
+fn continue_hits(hits: &[std::sync::Arc<Parked>], lease: Option<crate::domain::DomainId>, which: &str) -> usize {
+    let id = which.trim_start_matches('K').parse::<u64>().ok();
+    let mut n = 0;
+    for p in hits {
+        if p.lease == lease && (which == "all" || Some(p.id) == id) {
+            p.go.store(true, SeqCst);
+            n += 1;
+        }
+    }
+    n
+}
+
+#[test]
+fn continue_only_resumes_hits_in_the_selected_lease() {
+    let hits = [None, Some(1), Some(2)].map(|lease| std::sync::Arc::new(Parked {
+        id: u64::from(lease.unwrap_or(0)), lease, site: 0, os_id: 0, go: AtomicBool::new(false), regs: Vec::new(),
+    }));
+    assert_eq!(continue_hits(&hits, Some(1), "K2"), 0);
+    assert_eq!(continue_hits(&hits, Some(1), "all"), 1);
+    assert_eq!(hits.each_ref().map(|p| p.go.load(SeqCst)), [false, true, false]);
+    assert_eq!(continue_hits(&hits, None, "all"), 1);
+    assert_eq!(hits.each_ref().map(|p| p.go.load(SeqCst)), [true, true, false]);
+    assert_eq!(continue_hits(&hits, Some(2), "K2"), 1);
+    assert!(hits[2].go.load(SeqCst));
+}
 
 /// How the words a breakpoint receives map to the hooked fn's parameters: per parameter its name,
 /// its type as source spells it, and how many integer words it takes (0: passed in a float register,
@@ -337,11 +358,11 @@ fn park_with(i: u64, site_tag: &str, label: &str, extra: &str, regs: Vec<u64>) {
     let _k = crate::zone_alloc::kept();
     let id = PARK_IDS.fetch_add(1, SeqCst) + 1;
     let has_regs = !regs.is_empty();
-    let p = std::sync::Arc::new(Parked { id, site: i, os_id: super::threads::self_os_id(), go: AtomicBool::new(false), regs });
+    let lease = crate::domain::current_lease();
+    let p = std::sync::Arc::new(Parked { id, lease, site: i, os_id: super::threads::self_os_id(), go: AtomicBool::new(false), regs });
     let me = crate::os::thread::current();
     let thread = if me == crate::jit::MAIN_TID.load(Relaxed) { "main".to_string() } else { crate::os::thread::name(me) };
-    let mut list = PARKED.lock().unwrap_or_else(|e| e.into_inner());
-    list.push(p.clone());
+    PARKED.lock().unwrap_or_else(|e| e.into_inner()).push(p.clone());
     super::events::emit(
         "break",
         &format!("K{}", id),
@@ -360,10 +381,16 @@ fn park_with(i: u64, site_tag: &str, label: &str, extra: &str, regs: Vec<u64>) {
         ),
     );
     let t0 = std::time::Instant::now();
-    while !p.go.load(SeqCst) && t0.elapsed().as_secs() < 600 && !crate::run_threads::run_ending() {
-        list = GO.wait_timeout(list, std::time::Duration::from_millis(200)).unwrap_or_else(|e| e.into_inner()).0;
+    loop {
+        // Check the registry outside PARKED. A single lease may stop while the host runs on.
+        let stopping = crate::run_threads::run_ending() || crate::domain::current_is_ending() || lease.is_some_and(crate::domain::cancelled);
+        let mut list = PARKED.lock().unwrap_or_else(|e| e.into_inner());
+        if p.go.load(SeqCst) || stopping || t0.elapsed().as_secs() >= 600 {
+            list.retain(|x| x.id != id);
+            break;
+        }
+        drop(GO.wait_timeout(list, std::time::Duration::from_millis(200)).unwrap_or_else(|e| e.into_inner()));
     }
-    list.retain(|x| x.id != id);
 }
 
 // ------------------------------------------------------------------ finding slots
@@ -502,14 +529,16 @@ fn find_in(u: &crate::jit::Unit, query: &str, max: usize, inlined_too: bool) -> 
     let mut tail = Vec::new();
     let mut loose = Vec::new();
     for id in 0..u.fns.len() {
-        let f = &u.fns[id];
-        if !targetable(u, id as u32, inlined_too) || f.name().is_empty() {
+        let id = id as u32;
+        // (a restored slot's name stays in the pool until it is bound)
+        if !targetable(u, id, inlined_too) || !u.fns[id as usize].is_name_pending(Relaxed) && u.fns[id as usize].name().is_empty() {
             continue;
         }
-        match name_match(&f.name(), query) {
-            Match::Exact => exact.push((id as u32, None, f.name().to_string())),
-            Match::Tail if tail.len() < max => tail.push((id as u32, None, f.name().to_string())),
-            Match::Loose if loose.len() < max => loose.push((id as u32, None, f.name().to_string())),
+        let name = u.display_name(id);
+        match name_match(&name, query) {
+            Match::Exact => exact.push((id, None, name.into_owned())),
+            Match::Tail if tail.len() < max => tail.push((id, None, name.into_owned())),
+            Match::Loose if loose.len() < max => loose.push((id, None, name.into_owned())),
             _ => {}
         }
         if exact.len() >= max {
@@ -782,23 +811,23 @@ pub fn set_pending(p: Pending) {
 /// alloc) becomes restartable in the background, so the next panic through it offers restart /
 /// return.
 pub fn auto_restartable(frames: &[u64]) {
-    let up = crate::jit::current_unit();
-    if up.is_null() {
-        return;
-    }
-    let u = unsafe { &*up };
+    let Some(unit) = super::patches::UnitRef::running() else { return };
+    let Some(used) = unit.enter() else { return };
+    let u = unsafe { &*used.unit() };
     let slot = frames.iter().filter_map(|&pc| u.find_fn(pc)).find(|&id| {
         let n = u.fns[id as usize].name();
         !(n.starts_with("core::") || n.starts_with("std::") || n.starts_with("alloc::") || n.is_empty())
     });
     let Some(slot) = slot else { return };
+    drop(used);
     if SITES.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|s| s.kind == Kind::Restart && s.slot == slot && s.on.load(Relaxed)) {
         return;
     }
     { let _k = crate::zone_alloc::kept();
     let _ = crate::run_threads::spawn("run-inspect-restartable", move || {
         super::heap::exclude_this_thread();
-        let _ = add_to(Kind::Restart, Target::Slot(slot), false, false);
+        // (the program may end, and its unit go, before the owner takes this)
+        let _ = add_to(&unit, Kind::Restart, Target::Slot(slot), false, false);
     });
     }
 }
@@ -1041,32 +1070,91 @@ fn register_group(group: u32, slots: Vec<u32>, query: &str) {
 
 /// Installs probes of `kind` for `query` (on the owner, within `ms`): (group, sites).
 fn add(kind: Kind, query: &str, time: bool, low: bool) -> Result<(u32, Vec<(u64, String, u32, String)>, Vec<String>), String> {
-    add_to(kind, Target::Query(query.to_string()), time, low)
+    let unit = super::patches::UnitRef::running().ok_or("no running unit")?;
+    add_to(&unit, kind, Target::Query(query.to_string()), time, low)
 }
+
+const UNIT_ENDED: &str = "the program's unit ended";
 
 enum Target {
     Query(String),
     Slot(u32),
 }
 
-fn add_to(kind: Kind, target: Target, time: bool, low: bool) -> Result<(u32, Vec<(u64, String, u32, String)>, Vec<String>), String> {
-    let up = crate::jit::current_unit();
-    if up.is_null() {
-        return Err("no running unit".into());
+/// Names the slots an inspect build for `query` touches: its targets, their twins and the slots
+/// that hold inlined copies of them. A body restored from the pool runs without an identity, which
+/// a rebuild needs, and CodeDB selection runs only off the owner: before the request that patches.
+pub fn name_targets(query: &str, max: usize) -> Result<(), String> {
+    let unit = super::patches::UnitRef::running().ok_or("no running unit")?;
+    name_targets_in(&unit, query, max)
+}
+
+fn name_targets_in(unit: &super::patches::UnitRef, query: &str, max: usize) -> Result<(), String> {
+    use crate::jit::Unit;
+    use crate::owner::Class;
+    if crate::owner::is_owner() {
+        return Ok(());
     }
+    let used = unit.enter().ok_or(UNIT_ENDED)?;
+    let up = used.unit();
+    // SAFETY: `used` keeps the unit; its slots are read and named only in owner turns.
+    let u = unsafe { &*up };
+    let gate = u.hydrate.clone();
+    let Some(bridge) = gate.pool_bridge() else { return Ok(()) };
+    gate.wait_ready_for_compile(false, || u.pool_call_stopped())?;
+    let name = |slots: &[u32]| unsafe { Unit::materialize_pool_slots(up, Class::Program, slots, &|| Ok::<_, String>(())) };
+    let mut asked = std::collections::HashSet::new();
+    // (a named slot shows its lines and its twin, so more slots can turn up)
+    loop {
+        let (mut targets, mut inliners) = crate::owner::call_within(Class::Program, 10_000, || {
+            let u = unsafe { &mut *up };
+            let mut found: Vec<(u32, Option<u32>)> = find_targets(u, query, max).into_iter().map(|f| (f.0, f.1)).collect();
+            for k in 0..found.len() {
+                if let Some(s) = u.plain_twin_of(found[k].0).filter(|&s| !found.iter().any(|f| f.0 == s)) {
+                    found.push((s, found[k].1));
+                }
+            }
+            let inliners = super::codever::inliners(u, &found);
+            let unnamed = |id: &u32| (*id as usize) < bridge.slot_count() && u.published_slot_key(*id).is_none();
+            (found.into_iter().map(|f| f.0).filter(unnamed).collect::<Vec<u32>>(), inliners.into_iter().filter(unnamed).collect::<Vec<u32>>())
+        }).ok_or_else(|| format!("the owner did not take the request in 10 s ({})", crate::owner::serving_note()))?;
+        targets.retain(|&id| asked.insert(id));
+        inliners.retain(|&id| asked.insert(id));
+        if targets.is_empty() && inliners.is_empty() {
+            return Ok(());
+        }
+        if !targets.is_empty() {
+            name(&targets)?;
+        }
+        for id in inliners {
+            // (one that stays unnamed says so in its own answer row)
+            let _ = name(&[id]);
+        }
+    }
+}
+
+/// `add` in `unit`, which may have ended by the time the owner serves it.
+fn add_to(unit: &super::patches::UnitRef, kind: Kind, target: Target, time: bool, low: bool) -> Result<(u32, Vec<(u64, String, u32, String)>, Vec<String>), String> {
     let query = match &target {
         Target::Query(q) => q.clone(),
         Target::Slot(id) => format!("slot#{}", id),
     };
+    let max = if kind == Kind::Break { 4 } else { 32 };
+    match &target {
+        Target::Query(q) => name_targets_in(unit, q, max)?,
+        Target::Slot(id) => name_targets_in(unit, &format!("S{}", id), max)?,
+    }
     let group = NEXT_GROUP.fetch_add(1, SeqCst) as u32;
     let r = crate::owner::call_within(crate::owner::Class::Program, 10_000, move || -> Result<(u32, Vec<(u64, String, u32, String)>, Vec<String>), String> {
         // the sites, groups and patch edits are kept state (the instrumented code calls into them
         // for the rest of the run); patches::rebuild compiles in the compiler phase
         let _kept = crate::zone_alloc::kept();
+        let used = unit.enter().ok_or(UNIT_ENDED)?;
+        let up = used.unit();
         super::patches::with_low_tier(low, || {
         let u = unsafe { &mut *up };
         let found = match target {
-            Target::Query(ref q) => find_targets(u, q, if kind == Kind::Break { 4 } else { 32 }),
+            Target::Query(ref q) => find_targets(u, q, max),
             Target::Slot(id) => vec![(id, None, u.fns[id as usize].name().to_string())],
         };
         if found.is_empty() {
@@ -1087,6 +1175,7 @@ fn add_to(kind: Kind, target: Target, time: bool, low: bool) -> Result<(u32, Vec
             }
         }
         let mut out = Vec::new();
+        let mut failed = None;
         let owner = super::patches::Owner::Group(group);
         for (id, line, name) in found.iter().cloned() {
             let si = register_site(kind, id, match line { Some(l) => format!("{} (line {})", name, l), None => name.clone() }, group);
@@ -1103,8 +1192,21 @@ fn add_to(kind: Kind, target: Target, time: bool, low: bool) -> Result<(u32, Vec
             match r {
                 Ok(true) => out.push((si, name, id, row)),
                 Ok(false) => out.push((si, format!("{} (line not found in its code)", name), id, row)),
-                Err(e) => out.push((si, format!("{}: not instrumented: {}", name, e), id, row)),
+                Err(e) => {
+                    let why = format!("{}: not instrumented: {}", name, e);
+                    failed.get_or_insert_with(|| why.clone());
+                    out.push((si, why, id, row));
+                }
             }
+        }
+        // nothing was built: the request failed, and its sites count nothing
+        if let Some(why) = failed.filter(|_| super::patches::owner_slots(unsafe { &*up }, owner).is_empty()) {
+            for (si, ..) in &out {
+                if let Some(s) = site(*si) {
+                    s.on.store(false, Relaxed);
+                }
+            }
+            return Err(why);
         }
         // a restart landing is about the slot's own frames: inlined copies need not change
         let inliners = if kind == Kind::Restart {
@@ -1124,7 +1226,7 @@ fn add_to(kind: Kind, target: Target, time: bool, low: bool) -> Result<(u32, Vec
 /// per slot says which code is back.
 fn remove_rows(group: Option<u32>) -> Result<(usize, Vec<String>), String> {
     let _k = crate::zone_alloc::kept();
-    let up = crate::jit::current_unit();
+    let unit = super::patches::UnitRef::running();
     let groups: Vec<(u32, u32, Vec<u32>, String)> = {
         let mut g = GROUPS.lock().unwrap_or_else(|e| e.into_inner());
         let (take, keep): (Vec<_>, Vec<_>) = g.drain(..).partition(|x| group.map_or(true, |k| k == x.0));
@@ -1143,7 +1245,7 @@ fn remove_rows(group: Option<u32>) -> Result<(usize, Vec<String>), String> {
     {
         let list = PARKED.lock().unwrap_or_else(|e| e.into_inner());
         let sites = SITES.lock().unwrap_or_else(|e| e.into_inner());
-        for p in list.iter() {
+        for p in list.iter().filter(|p| p.lease.is_none()) {
             if sites.get(p.site as usize).map_or(false, |s| groups.iter().any(|g| g.0 == s.group)) {
                 p.go.store(true, SeqCst);
             }
@@ -1155,9 +1257,13 @@ fn remove_rows(group: Option<u32>) -> Result<(usize, Vec<String>), String> {
     let r = crate::owner::call_within(crate::owner::Class::Program, 10_000, move || {
         let _kept = crate::zone_alloc::kept();
         let mut rows = Vec::new();
+        // (a unit that ended took its instruments with it)
+        let Some(used) = unit.as_ref().and_then(|u| u.enter()) else { return rows };
+        let up = used.unit();
         for g in ids {
             let owner = super::patches::Owner::Group(g);
-            let slots = super::patches::owner_slots(owner);
+            // SAFETY: `used` keeps the unit.
+            let slots = super::patches::owner_slots(unsafe { &*up }, owner);
             unsafe { super::patches::remove_owner(up, owner) };
             let u = unsafe { &*up };
             for (slot, role, _) in slots {
@@ -1172,7 +1278,8 @@ fn remove_rows(group: Option<u32>) -> Result<(usize, Vec<String>), String> {
 /// `ab per=call`: a timed count group on slot `id` (its code rebuilt with entry/exit probes at
 /// the tier of the code it replaces): (group, site ids).
 pub fn count_slot(id: u32) -> Result<(u32, Vec<u64>), String> {
-    add_to(Kind::Count, Target::Slot(id), true, false).map(|(g, rows, _)| (g, rows.iter().map(|r| r.0).collect()))
+    let unit = super::patches::UnitRef::running().ok_or("no running unit")?;
+    add_to(&unit, Kind::Count, Target::Slot(id), true, false).map(|(g, rows, _)| (g, rows.iter().map(|r| r.0).collect()))
 }
 
 /// (hits, inclusive ns) of count sites `sites` together.
@@ -1188,6 +1295,12 @@ pub fn remove_group(group: u32) -> Result<usize, String> {
 #[cfg(test)]
 pub fn count_for_test(query: &str) -> Result<(u32, Vec<(u64, String, u32, String)>, Vec<String>), String> {
     add(Kind::Count, query, false, false)
+}
+
+/// `auto_restartable`'s request for `slot` of `unit`, as the owner serves it.
+#[cfg(test)]
+pub(crate) fn restart_for_test(unit: &super::patches::UnitRef, slot: u32) -> Result<(), String> {
+    add_to(unit, Kind::Restart, Target::Slot(slot), false, false).map(|_| ())
 }
 
 #[cfg(test)]
@@ -1278,7 +1391,7 @@ pub fn resume_program() -> usize {
 /// program thread while the program is paused (a thread not yet held by the pause sweep, at most
 /// 5 ms, may still move: the script stack read is then best effort).
 pub fn stopped(t: &super::threads::Thread) -> bool {
-    PARKED.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|p| p.os_id == t.os_id)
+    parked_break_of(t.os_id).is_some()
         || super::events::panic_parked(t.os_id)
         || (PAUSED.load(Relaxed) && program_thread(t))
 }
@@ -1802,11 +1915,13 @@ pub fn cmd(req: &Req, out: &mut Out) {
                 let time = if ns > 0 { format!(",\"total_ms\":{:.3},\"per_call_us\":{:.3}", ns as f64 / 1e6, ns as f64 / 1e3 / hits.max(1) as f64) } else { String::new() };
                 out.line(&format!("{{\"site\":\"{}{}\",\"group\":\"G{}\",\"slot\":{},\"fn\":{},\"hits\":{}{}}}", site_letter(s.kind), i, s.group, s.slot, json_str(&short(&s.label, 160)), hits, time));
             }
+            drop(sites);
+            let lease = crate::domain::current_lease();
             let parked = PARKED.lock().unwrap_or_else(|e| e.into_inner());
-            for p in parked.iter() {
+            for p in parked.iter().filter(|p| p.lease == lease) {
                 out.line(&format!("{{\"parked\":\"K{}\",\"site\":\"B{}\",\"tid\":\"{}\"}}", p.id, p.site, super::tid_label(p.os_id)));
             }
-            drop(sites);
+            drop(parked);
             let mut injected = Vec::new();
             super::probes::counters(&mut injected);
             for (k, h, ns) in injected.iter().filter(|x| !x.0.contains(" count ")) {
@@ -1845,15 +1960,8 @@ pub fn cmd(req: &Req, out: &mut Out) {
         }
         "continue" => {
             let w = req.pos.first().map(String::as_str).unwrap_or("all");
-            let id = w.trim_start_matches('K').parse::<u64>().ok();
-            let list = PARKED.lock().unwrap_or_else(|e| e.into_inner());
-            let mut n = 0;
-            for p in list.iter() {
-                if w == "all" || Some(p.id) == id {
-                    p.go.store(true, SeqCst);
-                    n += 1;
-                }
-            }
+            let lease = crate::domain::current_lease();
+            let n = continue_hits(&PARKED.lock().unwrap_or_else(|e| e.into_inner()), lease, w);
             GO.notify_all();
             out.line(&format!("{{\"continued\":{}}}", n));
         }

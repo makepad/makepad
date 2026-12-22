@@ -102,17 +102,15 @@ fn shared_bases(f: &Func, region: std::ops::Range<usize>, shared: &[u32]) -> Vec
     let words = shared.len().div_ceil(64);
     let blocks: Vec<_> = region.collect();
     let mut at = vec![NONE; f.blocks.len()];
-    let mut gen = vec![0; blocks.len() * words];
-    for (k, &b) in blocks.iter().enumerate() {
-        at[b] = k as u32;
+    for (k, &b) in blocks.iter().enumerate() { at[b] = k as u32; }
+    liveness_in(f, &blocks, &at, words, |b, gen, _| {
         for i in &f.blocks[b].insts {
             if let Inst::SlotAddr(_, s) = *i {
                 let bit = index[s as usize];
-                if bit != NONE { gen[k * words + bit as usize / 64] |= 1 << (bit % 64); }
+                if bit != NONE { gen[bit as usize / 64] |= 1 << (bit % 64); }
             }
         }
-    }
-    liveness_in(f, &blocks, &at, words, &gen, &vec![0; gen.len()])
+    })
 }
 
 #[derive(Default)]
@@ -562,34 +560,13 @@ fn verify_dispatch(out: &OutlinedPart, b: u32, exits: &[ExitLayout]) -> Result<(
     verify_dispatch(out, *r, right)
 }
 
-// At the dispatcher's entry only its two arguments may be live. Number only
-// values used before a local definition: all other vregs are absent from every
-// live-in set, including the host's old (disjoint) register namespace.
+// At the dispatcher's entry only its two arguments may be live.
 fn verify_part_inputs(p: &Func, reach: &[bool]) -> Result<(), &'static str> {
-    let mut defined = vec![NONE; p.vregs.len()];
-    let mut index = vec![NONE; p.vregs.len()];
-    let mut count = 0;
-    let mut terms = Vec::new();
-    for (bi, b) in p.blocks.iter().enumerate().filter(|(b, _)| reach[*b]) {
-        let mut note = |v: VReg, defined: &[u32]| {
-            let k = v.0 as usize;
-            if defined[k] != bi as u32 && index[k] == NONE && !p.params.contains(&v) {
-                index[k] = count;
-                count += 1;
-            }
-        };
-        for i in &b.insts {
-            for_uses(i, |v| note(v, &defined));
-            for_defs(i, |v| defined[v.0 as usize] = bi as u32);
-        }
-        term_uses(&b.term, &mut terms);
-        for &v in &terms { note(v, &defined); }
-    }
-    let words = (count as usize).div_ceil(64);
-    let blocks: Vec<_> = (0..p.blocks.len()).collect();
-    let (gen, kill) = gen_kill(p, &blocks, &|v| index[v.0 as usize], words);
-    let (live, _) = relax_backend::regalloc::solve_liveness(p, reach, words, &gen, &kill, false);
-    if live[..words].iter().any(|&w| w != 0) { return Err("missing part live-in"); }
+    let blocks: Vec<_> = (0..p.blocks.len()).filter(|&b| reach[b]).collect();
+    let mut at = vec![NONE; p.blocks.len()];
+    for (k, &b) in blocks.iter().enumerate() { at[b] = k as u32; }
+    let regs = RegLive::new(p, &blocks, &at, |v| !p.params.contains(&VReg(v as u32)));
+    if regs.row(0).iter().any(|&w| w != 0) { return Err("missing part live-in"); }
     Ok(())
 }
 
@@ -756,8 +733,8 @@ fn guard_tests(f: &Func) -> (Vec<Option<(u32, u32)>>, Vec<bool>) {
 
 /// Per vreg, whether it is a copy version's compare as `opt::inline_site` emits it, its read
 /// shared by several guards or not: `w == ver` (or `!=`, or the word itself) of a relaxed load of
-/// an `Addr` at a copy version word's offset (the root's word's: every slot's is at the same
-/// offset of its tier record). Each of the three has one definition.
+/// the root's word or a prepared callee's marked version load. A user atomic can have the
+/// same offset in an unrelated symbol. Each of the three has one definition.
 fn copy_ver_compares(f: &Func) -> Vec<bool> {
     let nv = f.vregs.len();
     let Some((word, _)) = f.copy_ver else { return vec![false; nv] };
@@ -777,7 +754,11 @@ fn copy_ver_compares(f: &Func) -> Vec<bool> {
     }
     let one = |v: VReg| def[v.0 as usize].filter(|_| n[v.0 as usize] == 1).map(|(bi, ii)| &f.blocks[bi].insts[ii]);
     let read = |w: VReg| match one(w) {
-        Some(Inst::AtomicLoad(Mem::Int(8, false), AtomOrd::Relaxed, _, a)) => matches!(one(*a), Some(Inst::Addr(_, s)) if s.off == word.off),
+        Some(Inst::AtomicLoad(Mem::Int(8, false), AtomOrd::Relaxed, _, a)) => {
+            let Some(Inst::Addr(_, s)) = one(*a) else { return false };
+            let (bi, ii) = def[w.0 as usize].unwrap();
+            *s == word || s.off == word.off && f.blocks[bi].pos.get(ii).is_some_and(|p| p & POS_GUARD != 0)
+        }
         _ => false,
     };
     (0..nv)
@@ -838,79 +819,121 @@ pub(crate) fn preds_in(succ: &[Vec<u32>], order: &[usize]) -> Vec<Vec<u32>> {
     preds
 }
 
-/// Gen and kill sets of the blocks `blocks` lists over the registers `idx` numbers (u32::MAX: not
-/// counted), `words` per block in list order.
-fn gen_kill(f: &Func, blocks: &[usize], idx: &dyn Fn(VReg) -> u32, words: usize) -> (Vec<u64>, Vec<u64>) {
-    let mut gen = vec![0u64; blocks.len() * words];
-    let mut kill = vec![0u64; blocks.len() * words];
-    let mut tu = Vec::new();
-    for (k, &b) in blocks.iter().enumerate() {
-        let w0 = k * words;
-        let used = |v: VReg, gen: &mut [u64], kill: &[u64]| {
-            let x = idx(v);
-            if x != u32::MAX && kill[w0 + x as usize / 64] >> (x % 64) & 1 == 0 {
-                gen[w0 + x as usize / 64] |= 1 << (x % 64);
-            }
-        };
-        for i in &f.blocks[b].insts {
-            for_uses(i, |v| used(v, &mut gen, &kill));
-            for_defs(i, |v| {
-                let x = idx(v);
-                if x != u32::MAX {
-                    kill[w0 + x as usize / 64] |= 1 << (x % 64);
-                }
-            });
-        }
-        term_uses(&f.blocks[b].term, &mut tu);
-        for &v in &tu {
-            used(v, &mut gen, &kill);
-        }
-    }
-    (gen, kill)
+/// Only a use before a local definition can put a register in any live-in set.
+/// Number these in register order so exit moves stay in the same order too.
+struct RegLive {
+    index: Vec<u32>,
+    globals: Vec<usize>,
+    words: usize,
+    live: Vec<u64>,
 }
 
-/// The live-in sets of the blocks `blocks` lists (`at`: a block's place in the list, u32::MAX for
-/// one outside it; edges out of the list are not followed), from their `gen_kill` sets: a backward
-/// worklist to the fixpoint. (regalloc::solve_liveness walks from the entry block, which a part of
-/// the fn after it does not hold.)
-fn liveness_in(f: &Func, blocks: &[usize], at: &[u32], words: usize, gen: &[u64], kill: &[u64]) -> Vec<u64> {
+impl RegLive {
+    fn new(f: &Func, blocks: &[usize], at: &[u32], include: impl Fn(usize) -> bool) -> Self {
+        let mut defined = vec![NONE; f.vregs.len()];
+        let mut index = vec![NONE; f.vregs.len()];
+        let mut terms = Vec::new();
+        for &b in blocks {
+            let mut note = |v: VReg, defined: &[u32]| {
+                let v = v.0 as usize;
+                if defined[v] != b as u32 && include(v) { index[v] = 0; }
+            };
+            for i in &f.blocks[b].insts {
+                for_uses(i, |v| note(v, &defined));
+                for_defs(i, |v| defined[v.0 as usize] = b as u32);
+            }
+            term_uses(&f.blocks[b].term, &mut terms);
+            for &v in &terms { note(v, &defined); }
+        }
+        let mut globals = Vec::new();
+        for (v, x) in index.iter_mut().enumerate() {
+            if *x != NONE {
+                *x = globals.len() as u32;
+                globals.push(v);
+            }
+        }
+        let words = globals.len().div_ceil(64);
+        let live = liveness_in(f, blocks, at, words, |b, gen, kill| {
+            let mut read = |v: VReg, kill: &[u64]| {
+                let x = index[v.0 as usize];
+                if x != NONE && kill[x as usize / 64] >> (x % 64) & 1 == 0 {
+                    gen[x as usize / 64] |= 1 << (x % 64);
+                }
+            };
+            for i in &f.blocks[b].insts {
+                for_uses(i, |v| read(v, kill));
+                for_defs(i, |v| {
+                    let x = index[v.0 as usize];
+                    if x != NONE { kill[x as usize / 64] |= 1 << (x % 64); }
+                });
+            }
+            term_uses(&f.blocks[b].term, &mut terms);
+            for &v in &terms { read(v, kill); }
+        });
+        Self { index, globals, words, live }
+    }
+
+    fn row(&self, k: usize) -> &[u64] {
+        &self.live[k * self.words..(k + 1) * self.words]
+    }
+
+    fn registers(&self, k: usize) -> impl Iterator<Item = usize> + '_ {
+        self.row(k).iter().enumerate().flat_map(move |(w, &bits)| {
+            let mut bits = bits;
+            std::iter::from_fn(move || {
+                if bits == 0 { return None; }
+                let x = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                Some(self.globals[w * 64 + x])
+            })
+        })
+    }
+}
+
+/// Backward liveness on an arbitrary region, including disconnected entries.
+/// The solution grows from gen, so only the live-in matrix and the nonzero
+/// kill words have to survive initialization. Edges leaving the region stop.
+fn liveness_in(f: &Func, blocks: &[usize], at: &[u32], words: usize,
+               mut init: impl FnMut(usize, &mut [u64], &mut [u64])) -> Vec<u64> {
     let n = blocks.len();
     let mut live = vec![0u64; n * words];
-    if words == 0 {
-        return live;
-    }
+    if words == 0 { return live; }
     let mut preds = vec![Vec::new(); n];
+    let mut kills = Vec::new();
+    let mut first = Vec::with_capacity(n + 1);
+    let mut scratch = vec![0u64; words];
     for (k, &b) in blocks.iter().enumerate() {
         for s in f.blocks[b].term.succs() {
-            if at[s as usize] != u32::MAX {
+            if at[s as usize] != NONE {
                 preds[at[s as usize] as usize].push(k as u32);
             }
         }
+        first.push(kills.len());
+        init(b, &mut live[k * words..(k + 1) * words], &mut scratch);
+        for (w, mask) in scratch.iter_mut().enumerate() {
+            if *mask != 0 { kills.push((w, std::mem::take(mask))); }
+        }
     }
+    first.push(kills.len());
     let mut queued = vec![true; n];
     let mut work: Vec<u32> = (0..n as u32).collect();
-    let mut out = vec![0u64; words];
     while let Some(k) = work.pop() {
         let k = k as usize;
         queued[k] = false;
-        out.fill(0);
-        for s in f.blocks[blocks[k]].term.succs() {
-            let j = at[s as usize];
-            if j != u32::MAX {
-                for (o, l) in out.iter_mut().zip(&live[j as usize * words..(j as usize + 1) * words]) {
-                    *o |= *l;
-                }
-            }
+        let mut succ = f.blocks[blocks[k]].term.succs().map(|s| at[s as usize]).filter(|&j| j != NONE);
+        let Some(j) = succ.next() else { continue };
+        let row = |j: u32| &live[j as usize * words..(j as usize + 1) * words];
+        scratch.copy_from_slice(row(j));
+        for j in succ {
+            for (dst, &x) in scratch.iter_mut().zip(row(j)) { *dst |= x; }
         }
-        let mut grew = false;
-        for w in 0..words {
-            let v = gen[k * words + w] | (out[w] & !kill[k * words + w]);
-            if v != live[k * words + w] {
-                live[k * words + w] = v;
-                grew = true;
-            }
+        for &(w, mask) in &kills[first[k]..first[k + 1]] { scratch[w] &= !mask; }
+        let mut added = 0;
+        for (dst, &x) in live[k * words..(k + 1) * words].iter_mut().zip(&scratch) {
+            added |= x & !*dst;
+            *dst |= x;
         }
-        if grew {
+        if added != 0 {
             for &p in &preds[k] {
                 if !queued[p as usize] {
                     queued[p as usize] = true;
@@ -1027,15 +1050,10 @@ fn bits_clear(w: &mut [u64], lo: usize, hi: usize) {
     }
 }
 
-/// Gen and kill sets over the slot bytes `m` numbers, of the blocks `blocks` lists (in list order,
-/// `words` each): the bytes a block reads before it writes them whole, and those it writes whole.
-fn byte_gen_kill(f: &Func, blocks: &[usize], m: &ByteMap, words: usize) -> (Vec<u64>, Vec<u64>) {
-    let n = blocks.len();
-    let mut gen = vec![0u64; n * words];
-    let mut kill = vec![0u64; n * words];
+/// Slot bytes read before a full write on some path in the region.
+fn byte_liveness(f: &Func, blocks: &[usize], pos: &[u32], m: &ByteMap, words: usize) -> Vec<u64> {
     let mut tu = Vec::new();
-    for (k, &b) in blocks.iter().enumerate() {
-        let (g, kl) = (&mut gen[k * words..(k + 1) * words], &mut kill[k * words..(k + 1) * words]);
+    liveness_in(f, blocks, pos, words, |b, g, kl| {
         let mut at = |a: Acc, lo: usize, hi: usize| match a {
             Acc::Read => {
                 for x in lo..hi {
@@ -1055,8 +1073,7 @@ fn byte_gen_kill(f: &Func, blocks: &[usize], m: &ByteMap, words: usize) -> (Vec<
         for &u in &tu {
             m.put(&mut at, Acc::Read, u, 0, 0);
         }
-    }
-    (gen, kill)
+    })
 }
 
 /// The slot bytes `m` numbers that may have been written on a way from the entry to the end of
@@ -1100,15 +1117,12 @@ fn may_written(f: &Func, order: &[usize], preds: &[Vec<u32>], m: &ByteMap, words
     }
 }
 
-/// Per block, the union of its successors' sets (`live`: `words` per block).
-fn outs(f: &Func, live: &[u64], words: usize) -> Vec<u64> {
-    let mut out = vec![0u64; f.blocks.len() * words];
-    for (b, blk) in f.blocks.iter().enumerate() {
-        for s in blk.term.succs() {
-            for w in 0..words {
-                out[b * words + w] |= live[s as usize * words + w];
-            }
-        }
+/// Only blocks considered for an exit need a live-out row.
+fn live_out(f: &Func, b: usize, live: &[u64], words: usize) -> Vec<u64> {
+    let mut out = vec![0u64; words];
+    for s in f.blocks[b].term.succs() {
+        let start = s as usize * words;
+        for (dst, &x) in out.iter_mut().zip(&live[start..start + words]) { *dst |= x; }
     }
     out
 }
@@ -1501,12 +1515,12 @@ fn remake_into(f: &mut Func, r: &Remake, cls: Cls, insts: &mut Vec<Inst>, pos: &
 struct Estimate {
     ridx: Vec<u32>,
     rwords: usize,
-    rout: Vec<u64>,
+    rin: Vec<u64>,
     tp: Taint,
     cof: Vec<u32>,
     bit0: Vec<usize>,
     bwords: usize,
-    bout: Vec<u64>,
+    bin: Vec<u64>,
     wout: Vec<u64>,
 }
 
@@ -1515,10 +1529,17 @@ impl Estimate {
         let nb = f.blocks.len();
         let all: Vec<usize> = (0..nb).collect();
         let at: Vec<u32> = (0..nb as u32).collect();
-        let ridx: Vec<u32> = remake.iter().enumerate().map(|(v, r)| if r.is_some() { u32::MAX } else { v as u32 }).collect();
-        let rwords = ridx.len().div_ceil(64);
-        let (gen, kill) = gen_kill(f, &all, &|v| ridx.get(v.0 as usize).copied().unwrap_or(u32::MAX), rwords);
-        let rout = outs(f, &liveness_in(f, &all, &at, rwords, &gen, &kill), rwords);
+        let counted = |v: usize| remake.get(v).is_some_and(Option::is_none);
+        let RegLive { index: mut ridx, globals, words: rwords, live: rin } = RegLive::new(f, &all, &at, counted);
+        // Local temporaries contribute to an exit inside a block, but never
+        // flow between blocks. Give them bits only in the cost scratch row.
+        let mut next = globals.len() as u32;
+        for (v, x) in ridx.iter_mut().enumerate() {
+            if *x == NONE && counted(v) {
+                *x = next;
+                next += 1;
+            }
+        }
         let mut in_fast = vec![false; nb];
         let mut addressed = vec![false; f.slots.len()];
         for &b in order {
@@ -1540,10 +1561,9 @@ impl Estimate {
         }
         let bwords = bit0[bit0.len() - 1].div_ceil(64);
         let m = ByteMap { f, tp: &tp, cof: &cof, bit0: &bit0 };
-        let (gen, kill) = byte_gen_kill(f, &all, &m, bwords);
-        let bout = outs(f, &liveness_in(f, &all, &at, bwords, &gen, &kill), bwords);
+        let bin = byte_liveness(f, &all, &at, &m, bwords);
         let wout = may_written(f, order, preds, &m, bwords);
-        Estimate { ridx, rwords, rout, tp, cof, bit0, bwords, bout, wout }
+        Estimate { ridx, rwords, rin, tp, cof, bit0, bwords, bin, wout }
     }
 
     /// The estimate at each point of block `b`: before each of its instructions, then before its
@@ -1571,8 +1591,9 @@ impl Estimate {
         }
         wat[n * bw..].copy_from_slice(&w);
         // what is live at each point, from the end back
-        let mut r = self.rout[b * rw..(b + 1) * rw].to_vec();
-        let mut l = self.bout[b * bw..(b + 1) * bw].to_vec();
+        let mut r = live_out(f, b, &self.rin, rw);
+        r.resize(self.ridx.len().div_ceil(64), 0);
+        let mut l = live_out(f, b, &self.bin, bw);
         let ri = |v: VReg| self.ridx.get(v.0 as usize).copied().unwrap_or(u32::MAX);
         let mut tu = Vec::new();
         term_uses(&blk.term, &mut tu);
@@ -2009,33 +2030,36 @@ struct Flow<'a> {
     elide_back: &'a [bool],
 }
 
-/// The first point, in the flow's order, that needs an exit none covers, with exits at the points
-/// `pts` (per block, the instruction an exit goes before; the block's length: before its term) and
-/// at `extra`: a copy site's test (an exit must have run since the stretch began), or a call the
-/// second inlining round may take in (`takes`). As (block, index, whether a copy site).
-fn first_need(f: &Func, fl: &Flow, takes: &dyn Fn(&Callee) -> bool, pts: &[Vec<usize>], extra: Option<(usize, usize)>, out: &mut [bool]) -> Option<(usize, usize, bool)> {
-    out.fill(false);
-    for &b in fl.order {
-        let mut ran = ran_at(b, fl.preds, fl.rank, out, fl.elide_back);
+/// First uncovered call or guard in the fast flow, and the latest wait
+/// reaching it without a check. Zero means covered, rank + 1 means a wait
+/// in that block (including a possibly unbounded back edge to its start).
+/// Back edges contribute no predecessor state, so an added exit changes only
+/// its block and the suffix in reverse postorder.
+fn first_need(f: &Func, fl: &Flow, takes: &dyn Fn(&Callee) -> bool, pts: &[Vec<usize>], start: usize,
+              out: &mut [usize]) -> Option<(usize, usize, bool, usize)> {
+    for &b in &fl.order[start..] {
+        let rank = fl.rank[b];
+        let mut wait = 0;
+        for &p in &fl.preds[b] {
+            if fl.rank[p as usize] < rank {
+                wait = wait.max(out[p as usize]);
+            } else if !fl.elide_back[b] {
+                wait = rank + 1;
+            }
+        }
         let blk = &f.blocks[b];
-        for ii in 0..=blk.insts.len() {
-            if pts[b].contains(&ii) || extra == Some((b, ii)) {
-                ran = true;
-            }
-            if ii == blk.insts.len() {
-                break;
-            }
-            if let Inst::Call(c, _, _) = &blk.insts[ii] {
-                if !ran && takes(c) {
-                    return Some((b, ii, false));
-                }
-                ran = false;
+        for (ii, inst) in blk.insts.iter().enumerate() {
+            if pts[b].contains(&ii) { wait = 0; }
+            if let Inst::Call(c, _, _) = inst {
+                if wait > 0 && takes(c) { return Some((b, ii, false, wait - 1)); }
+                wait = rank + 1;
             }
         }
-        if fl.test[b].is_some() && !ran {
-            return Some((b, blk.insts.len(), true));
+        if pts[b].contains(&blk.insts.len()) { wait = 0; }
+        if fl.test[b].is_some() && wait > 0 {
+            return Some((b, blk.insts.len(), true, wait - 1));
         }
-        out[b] = ran;
+        out[b] = wait;
     }
     None
 }
@@ -2057,7 +2081,13 @@ fn first_need(f: &Func, fl: &Flow, takes: &dyn Fn(&Callee) -> bool, pts: &[Vec<u
 /// call to cover), or a guard whose shape the tests do not know.
 pub fn split_patched_path(options: &relax_session::Options, f: &mut Func, get: &dyn Fn(u32) -> Option<(*const Func, u8)>) -> Option<SplitStats> {
     let livehoist = !relax_backend::stats::opt_off(options, "-livehoist");
-    split(f, get, None, livehoist)
+    split(f, Some(get), None, livehoist)
+}
+
+/// After the last inlining round, a call can suspend the caller, but cannot
+/// introduce new inline copies. Only guard tests need exits.
+pub fn split_final_patched_path(options: &relax_session::Options, f: &mut Func) -> Option<SplitStats> {
+    split(f, None, None, !relax_backend::stats::opt_off(options, "-livehoist"))
 }
 
 /// Make the same in-function split, retaining the information needed to extract
@@ -2065,11 +2095,11 @@ pub fn split_patched_path(options: &relax_session::Options, f: &mut Func, get: &
 pub fn split_patched_path_with_layout(options: &relax_session::Options, f: &mut Func, get: &dyn Fn(u32) -> Option<(*const Func, u8)>) -> Option<(SplitStats, Result<SplitLayout, &'static str>)> {
     let livehoist = !relax_backend::stats::opt_off(options, "-livehoist");
     let mut layout = None;
-    let stats = split(f, get, Some(&mut layout), livehoist)?;
+    let stats = split(f, Some(get), Some(&mut layout), livehoist)?;
     Some((stats, layout.expect("a completed split captured its layout")))
 }
 
-fn split(f: &mut Func, get: &dyn Fn(u32) -> Option<(*const Func, u8)>,
+fn split(f: &mut Func, get: Option<&dyn Fn(u32) -> Option<(*const Func, u8)>>,
          layout: Option<&mut Option<Result<SplitLayout, &'static str>>>, livehoist: bool) -> Option<SplitStats> {
     let (word, ver) = f.copy_ver?;
     if f.patched_path || f.blocks.is_empty() {
@@ -2077,11 +2107,11 @@ fn split(f: &mut Func, get: &dyn Fn(u32) -> Option<(*const Func, u8)>,
     }
     let (mut test, slow) = guard_tests(f);
     let nb = f.blocks.len();
-    let takes = |c: &Callee| match c {
+    let takes = |c: &Callee| get.is_some_and(|get| match c {
         Callee::Fn(id) => get(*id).is_some_and(|(p, _)| patch_reaches(unsafe { &*p })),
         Callee::Indirect(_) => true,
         _ => false,
-    };
+    });
     // the fast half's flow: a guard test goes on to its copy
     let succ: Vec<Vec<u32>> = (0..nb).map(|b| match test[b] {
         Some((t, _)) => vec![t],
@@ -2103,9 +2133,9 @@ fn split(f: &mut Func, get: &dyn Fn(u32) -> Option<(*const Func, u8)>,
     // point between, so its loop's; ties go to the nearest. The first point that needs an exit,
     // again, until none does
     let mut pts: Vec<Vec<usize>> = vec![Vec::new(); nb];
-    let mut out = vec![false; nb];
+    let mut out = vec![0; nb];
     let has_test = order.iter().any(|&b| test[b].is_some());
-    if first_need(f, &fl, &takes, &pts, None, &mut out).is_none() && !has_test {
+    if !has_test && (get.is_none() || first_need(f, &fl, &takes, &pts, 0, &mut out).is_none()) {
         return None;
     }
     let est = Estimate::new(f, &order, &preds, &remake, tp_all);
@@ -2118,13 +2148,16 @@ fn split(f: &mut Func, get: &dyn Fn(u32) -> Option<(*const Func, u8)>,
     }
     let mut costs: Vec<Option<Vec<u32>>> = vec![None; nb];
     let mut sites = 0u32;
-    while let Some(need) = first_need(f, &fl, &takes, &pts, None, &mut out) {
-        let (nbk, ni, site) = need;
+    let mut start = 0;
+    while let Some((nbk, ni, site, wait)) = first_need(f, &fl, &takes, &pts, start, &mut out) {
         // Prefer an eligible preheader even if the exit carries more values there.
         let mut best: Option<(u32, u32, u32, usize, usize)> = None;
         let (mut d, mut hi, mut dist) = (nbk, ni, 0u32);
         loop {
-            if d != nbk && first_need(f, &fl, &takes, &pts, Some((d, f.blocks[d].insts.len())), &mut out) == Some(need) {
+            // Each uncovered suffix follows strictly increasing ranks. Prepend
+            // the DFS tree path to its wait, also increasing. Every dominator
+            // at or after the wait is on that suffix, so a check there covers it.
+            if rank[d] < wait {
                 break;
             }
             let lo = f.blocks[d].insts[..hi].iter().rposition(|i| matches!(i, Inst::Call(..))).map_or(0, |k| k + 1);
@@ -2143,6 +2176,7 @@ fn split(f: &mut Func, get: &dyn Fn(u32) -> Option<(*const Func, u8)>,
         }
         let (_, _, _, b, ii) = best.expect("the point that needs the exit");
         pts[b].push(ii);
+        start = rank[b];
         if site {
             st.site_exits += 1;
             sites += 1;
@@ -2342,15 +2376,13 @@ fn split(f: &mut Func, get: &dyn Fn(u32) -> Option<(*const Func, u8)>,
     // what is live into each exit's target, in the patched path's own registers
     let np = region.len();
     let pv = inv.len();
-    let words = pv.div_ceil(64);
     let pblocks: Vec<usize> = (base..base + np).collect();
     let mut at = vec![u32::MAX; f.blocks.len()];
     for (k, &b) in pblocks.iter().enumerate() {
         at[b] = k as u32;
     }
-    let (gen, kill) = gen_kill(f, &pblocks, &|v| (v.0 as usize).checked_sub(nv0).filter(|&x| x < pv).map_or(u32::MAX, |x| x as u32), words);
-    let live_in = liveness_in(f, &pblocks, &at, words, &gen, &kill);
-    drop((gen, kill, at));
+    let live_in = RegLive::new(f, &pblocks, &at, |v| (nv0..nv0 + pv).contains(&v));
+    drop(at);
     // each exit: its block of moves into the target, and the word's read at the end of its block
     let x0 = f.blocks.len();
     let mut is_head = vec![false; x0];
@@ -2362,10 +2394,8 @@ fn split(f: &mut Func, get: &dyn Fn(u32) -> Option<(*const Func, u8)>,
         // (an exit before a call: at the call)
         let p = if hit == entry { f.blocks[hit as usize].pos.first().copied().unwrap_or(f.blocks[head].term_pos) } else { f.blocks[head].term_pos };
         let mut insts = Vec::new();
-        for x in 0..pv {
-            if live_in[ek * words + x / 64] >> (x % 64) & 1 != 0 {
-                insts.push(Inst::Mov(VReg((nv0 + x) as u32), VReg(inv[x])));
-            }
+        for v in live_in.registers(ek) {
+            insts.push(Inst::Mov(VReg(v as u32), VReg(inv[v - nv0])));
         }
         let n = insts.len();
         let xb = f.blocks.len() as u32;
@@ -2593,9 +2623,8 @@ fn clone_private_slots(f: &mut Func, fast: &[bool], pat: &[bool], exit_heads: &[
         for (k, &b) in pbl.iter().enumerate() {
             at[b] = k as u32;
         }
-        let (gen, kill) = byte_gen_kill(f, &pbl, &ByteMap { f, tp: &tp, cof: &cof, bit0: &bit0 }, words);
-        let live = liveness_in(f, &pbl, &at, words, &gen, &kill);
-        drop((gen, kill, pbl));
+        let live = byte_liveness(f, &pbl, &at, &ByteMap { f, tp: &tp, cof: &cof, bit0: &bit0 }, words);
+        drop(pbl);
         // and the bytes the fast half may have written on a way to each exit: the others hold no
         // value yet (padding, a buffer not filled), so no exit fills them
         let mut fof = vec![u32::MAX; f.slots.len()];
@@ -2872,35 +2901,20 @@ pub fn verify_patched_path(f: &Func) -> Result<(), String> {
         }
     }
     // registers live into an exit's target: each defined in the exit's block
-    let mut idx = vec![u32::MAX; nv];
-    let mut n = 0usize;
-    for v in 0..nv {
-        if seen[v] == 2 {
-            idx[v] = n as u32;
-            n += 1;
-        }
-    }
-    let words = n.div_ceil(64);
     let pblocks: Vec<usize> = (0..nb).filter(|&b| pat[b]).collect();
     let mut at = vec![u32::MAX; nb];
     for (k, &b) in pblocks.iter().enumerate() {
         at[b] = k as u32;
     }
-    let (gen, kill) = gen_kill(f, &pblocks, &|v| idx[v.0 as usize], words);
-    let live_in = liveness_in(f, &pblocks, &at, words, &gen, &kill);
+    let live_in = RegLive::new(f, &pblocks, &at, |v| seen[v] == 2);
+    let mut defd = vec![NONE; nv];
     for b in (0..nb).filter(|&b| xb[b]) {
         let Term::Jump(t) = f.blocks[b].term else { continue };
-        let mut defd = vec![false; n];
         for i in &f.blocks[b].insts {
-            for_defs(i, |v| {
-                if idx[v.0 as usize] != u32::MAX {
-                    defd[idx[v.0 as usize] as usize] = true;
-                }
-            });
+            for_defs(i, |v| defd[v.0 as usize] = b as u32);
         }
-        for x in 0..n {
-            if live_in[at[t as usize] as usize * words + x / 64] >> (x % 64) & 1 != 0 && !defd[x] {
-                let v = (0..nv).find(|&v| idx[v] == x as u32).unwrap_or(0);
+        for v in live_in.registers(at[t as usize] as usize) {
+            if defd[v] != b as u32 {
                 return Err(format!("exit block {} leaves v{} live into block {} undefined", b, v, t));
             }
         }
@@ -3039,6 +3053,31 @@ mod tests {
     const WORD: Sym = Sym { id: 11, off: 24 };
     const M8: Mem = Mem::Int(8, false);
     const M1: Mem = Mem::Int(1, false);
+
+    #[test]
+    fn region_liveness_preserves_exposed_uses_and_stops_at_its_boundary() {
+        let mut f = Func::new("region".into(), 0);
+        let v: Vec<_> = (0..70).map(|_| f.vreg(Cls::I)).collect();
+        for _ in 0..5 { f.block(); }
+        f.blocks[0].term = Term::Ret(vec![v[69]]);
+        f.blocks[1].insts = vec![
+            Inst::Mov(v[67], v[1]),
+            Inst::Mov(v[1], v[67]),
+            Inst::Mov(v[65], v[67]),
+        ];
+        f.blocks[1].term = Term::Branch(v[0], 2, 0);
+        f.blocks[2].term = Term::Branch(v[2], 1, 3);
+        f.blocks[3].term = Term::Ret(v[..66].to_vec());
+        f.blocks[4].term = Term::Branch(v[68], 4, 0);
+        let regs = RegLive::new(&f, &[3, 1, 4, 2], &[NONE, 1, 3, 0, 2], |v| v != 5);
+        let expected = |end: usize| (0..end).filter(|&v| v != 5).collect::<Vec<_>>();
+        assert_eq!(regs.words, 2);
+        assert_eq!(regs.index[67], NONE);
+        assert_eq!(regs.registers(0).collect::<Vec<_>>(), expected(66));
+        assert_eq!(regs.registers(1).collect::<Vec<_>>(), expected(65));
+        assert_eq!(regs.registers(2).collect::<Vec<_>>(), vec![68]);
+        assert_eq!(regs.registers(3).collect::<Vec<_>>(), expected(66));
+    }
 
     /// `fn(x) -> x + 1 + 3` (positions in its own body), patchable by `flag`
     fn leaf(name: &str, flag: Option<Sym>) -> Func {
@@ -3498,13 +3537,15 @@ mod tests {
     fn user_atomic_at_version_offset_keeps_inner_poll() {
         for into_empty_guard in [false, true] {
             let (mut f, iv) = new_root();
+            let p = f.vreg(Cls::I);
+            f.params.push(p);
             let [ua, uw, uh, a, w, h, fa, fw, fc, cmp] = std::array::from_fn(|_| f.vreg(Cls::I));
             let user = Sym { id: 20, off: WORD.off };
             let blocks = [
                 (vec![Inst::Iconst(iv, 0)], Term::Jump(1)),
                 (vec![Inst::Addr(ua, user), Inst::AtomicLoad(M8, AtomOrd::Relaxed, uw, ua),
                       Inst::ICmpI(Cond::Eq, false, uh, uw, 3)], Term::Branch(uh, if into_empty_guard { 3 } else { 7 }, 2)),
-                (vec![Inst::Addr(a, WORD), Inst::AtomicLoad(M8, AtomOrd::Relaxed, w, a),
+                (vec![Inst::Store(M8, p, 0, iv), Inst::Addr(a, WORD), Inst::AtomicLoad(M8, AtomOrd::Relaxed, w, a),
                       Inst::ICmpI(Cond::Eq, false, h, w, 3)], Term::Branch(h, 3, 5)),
                 (vec![Inst::IBinI(IOp::Add, I64, iv, iv, 1), Inst::ICmpI(Cond::Lt, false, cmp, iv, 64)], Term::Branch(cmp, 1, 4)),
                 (vec![], Term::Ret(vec![iv])),
@@ -3523,7 +3564,7 @@ mod tests {
             f.guard_calls.push((site, 1));
             f.copy_ver = Some((WORD, 3));
             let (test, slow) = guard_tests(&f);
-            assert_eq!(test[1].is_some(), into_empty_guard, "user branch can look like a chained test");
+            assert!(test[1].is_none(), "the user atomic must still control the store");
             let exempt = pre_split_guard_loads(&f, &test, &slow);
             assert!(exempt[w.0 as usize] && !exempt[uw.0 as usize]);
             let succ: Vec<Vec<u32>> = f.blocks.iter().enumerate().map(|(b, blk)| match test[b] {
@@ -3535,6 +3576,9 @@ mod tests {
             assert!(!headers[1]);
             split_patched_path(&Default::default(), &mut f, &|_| None).unwrap();
             assert_eq!(single_fast_exit(&f).1, 1);
+            let (_, fast, _, _) = halves(&f);
+            assert_eq!(count(&f, &fast, |i| matches!(i, Inst::Store(M8, v, ..) if *v == p)), 1);
+            assert_eq!(count(&f, &fast, |i| matches!(i, Inst::Addr(_, s) if *s == user)), 1);
             verify_patched_path(&f).unwrap();
         }
     }
@@ -4038,6 +4082,37 @@ mod tests {
         let st = split_patched_path(options, &mut f, &get).expect("a split");
         assert_eq!((st.cloned, st.filled, st.fill_bytes), (1, 1, 16), "{:?} {}", st, f.dump());
         verify_patched_path(&f).unwrap_or_else(|e| panic!("{}\n{}", e, f.dump()));
+    }
+
+    #[test]
+    fn final_split_checks_after_calls_without_speculating_on_future_copies() {
+        let options = &relax_session::Options::default();
+        let lf = leaf("leaf", Some(FLAG));
+        let six = leaf("six", Some(SIX_FLAG));
+        let get = |id| (id == 1).then_some((&lf as *const Func, ATTR_ALWAYS));
+        let (mut f, v) = new_root();
+        let target = f.vreg(Cls::I);
+        f.params.push(target);
+        root(Vec::new(), &[1, 5, 6, 7, 1], Vec::new(), v, &mut f);
+        let Inst::Call(c, ..) = &mut f.blocks[1].insts[3] else { unreachable!() };
+        *c = Callee::Indirect(target);
+        assert!(split_final_patched_path(options, &mut f).is_none());
+        assert_eq!(inline_calls(options, &mut f, 0, &get, &|_| false, &InlineLimits::tier1()).len(), 2);
+        let mut next = f.clone();
+        let more = |id| (id == 6).then_some((&six as *const Func, ATTR_ALWAYS));
+        let st = split_patched_path(options, &mut next, &more).unwrap();
+        assert_eq!((st.site_exits, st.call_exits), (2, 2));
+        let st = split_final_patched_path(options, &mut f).unwrap();
+        assert_eq!((st.site_exits, st.call_exits), (2, 0));
+        f.verify().unwrap();
+        verify_patched_path(&f).unwrap();
+        let (ex, fast, _, pat) = halves(&f);
+        assert_eq!(guard_calls_in(&f, &fast), 0);
+        assert_eq!(guard_calls_in(&f, &pat), 2);
+        let b = f.blocks.iter().enumerate().position(|(b, block)| fast[b]
+            && block.insts.iter().any(|i| matches!(i, Inst::Call(Callee::Indirect(_), ..)))).unwrap();
+        let call = f.blocks[b].insts.iter().position(|i| matches!(i, Inst::Call(Callee::Indirect(_), ..))).unwrap();
+        assert!(ex[b].is_some_and(|e| e.2 > call), "{}", f.dump());
     }
 
     #[test]

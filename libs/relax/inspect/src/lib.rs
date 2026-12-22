@@ -75,6 +75,27 @@ pub fn install() {
     relax_compiler::inspect::register_server(&SERVER);
 }
 
+/// Only commands with an isolated lease implementation are available on a
+/// shared host. In particular, never route to the process-wide app selector.
+pub fn lease_command(id: u32, req: &Req, out: &mut Out) -> bool {
+    let handler: fn(&Req, &mut Out) = match req.cmd.as_str() {
+        "engine-requests" => report::engine_req::cmd_requests,
+        "engine-reply" => report::engine_req::cmd_reply,
+        "code" => report::codever::cmd_code,
+        "probe" => report::probes::cmd,
+        "continue" => instrument::cmd,
+        "eval" => eval::cmd_eval,
+        _ => return false,
+    };
+    if let Some(schema) = makepad_remote::params::jit(&req.cmd, req.pos.first().map(String::as_str).unwrap_or("")) {
+        if let Err(e) = req.validate_params(schema) { out.err(&e); return true; }
+    }
+    if crate::domain::with_lease(id, || handler(req, out)).is_none() {
+        out.err("lease has ended");
+    }
+    true
+}
+
 /// What this crate holds of a run, as a fresh process has it (`run_end`).
 unsafe fn reset_statics() {
     report::reset_statics();

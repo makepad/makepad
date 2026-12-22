@@ -2,7 +2,502 @@
 
 use super::*;
 
+// A closure has the same residual boundary as a try block, and is also
+// the target of an explicit return. Real loop labels have symbol ids.
+const CLOSURE_RETURN: (u32, u32) = (TRY_SCOPE, 1);
+
+pub(super) struct InlineClosure {
+    expr: ExprId,
+    ret: TyId,
+    copies: Vec<(usize, TyId)>,
+    call: Combinator,
+}
+
+enum Combinator {
+    Enum { option: bool, method: EnumMethod },
+    Iterator { iter: TyId, next: Instance, option: TyId, method: IteratorMethod },
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum EnumMethod { Map, MapErr, AndThen, UnwrapOrElse }
+
+#[derive(Clone, Copy, PartialEq)]
+enum IteratorMethod { Any, All, Find, Position, Fold }
+
 impl<'a> Lcx<'a> {
+    /// Identify the selected bundled trait implementation, including its
+    /// uninstantiated receiver. A trait method alone permits downstream impls.
+    fn core_trait_receiver(&self, instance: &Instance, item: LangItem) -> Option<TyKind> {
+        let u = self.u;
+        let InstanceKind::Item(d) = instance.def else { return None };
+        let def = u.prog.def(d);
+        let method = u.tcx.lang_items.get(item)?;
+        if def.krate != u.core_crate || u.prog.prelude_crate != Some(u.core_crate)
+            || u.prog.def(method).krate != u.core_crate || u.prog.def(def.parent).kind != DefKind::Impl
+            || u.prog.trait_item_def_id.get(&d.skeleton()) != Some(&method) { return None; }
+        let row = u.tcx.impl_row(&u.prog, def.parent)?;
+        if row.trait_def() != Some(u.prog.def(method).parent) { return None; }
+        Some(self.kind(row.self_ty))
+    }
+
+    /// Only a literal in the method's last argument is local to this
+    /// invocation. Function pointers, named closures, and consuming
+    /// captures with destruction keep the normal FnOnce ABI and glue.
+    pub(super) fn inline_closure(&mut self, instance: &Instance, arg: ExprId, expected: TyId, src: TyId, ret: TyId) -> Option<InlineClosure> {
+        let u = self.u;
+        let tys = &u.tcx.tys;
+        let InstanceKind::Item(d) = instance.def else { return None };
+        let def = u.prog.def(d);
+        if def.krate != u.core_crate || u.prog.prelude_crate != Some(u.core_crate)
+            || def.kind != DefKind::AssocFn || self.const_init || self.coro.is_some() || self.defer_moves.is_some() { return None; }
+        let TyKind::Closure(file, ce, ca) = self.kind(expected) else { return None };
+        let expr = strip_paren(self.ast(), arg);
+        if file != self.b.file || ce != expr.0 || self.body_ty(expr) != expected
+            || !matches!(self.ast().expr(expr).kind(), ExprKind::Closure(_))
+            || u.tcx.is_coroutine(expected) { return None; }
+        let TyKind::FnPtr(_, output, _, _) = self.kind(ca.closure_sig_as_fn_ptr_ty) else { return None };
+        let covered = |t| super::mono_fold::covered_by_caller(u, &self.b.args, t);
+        if self.is_never(output) || !covered(src) || !covered(ret) || !covered(output) { return None; }
+        let name = u.prog.name(d);
+        let lang = |li| u.tcx.lang_items.get(li);
+        let call = match name {
+            "map" | "map_err" | "and_then" | "unwrap_or_else" => {
+                let TyKind::Adt(ad, ..) = self.kind(src) else { return None };
+                let option = lang(LangItem::Option) == Some(ad);
+                if (!option && u.core_path(&["result", "Result"]) != Some(ad))
+                    || u.prog.def(def.parent).kind != DefKind::Impl { return None; }
+                let row = u.tcx.impl_row(&u.prog, def.parent)?;
+                if row.trait_def().is_some() || !matches!(self.kind(row.self_ty), TyKind::Adt(a, ..) if a == ad) { return None; }
+                let method = match name {
+                    "map" => EnumMethod::Map,
+                    "map_err" if !option => EnumMethod::MapErr,
+                    "and_then" => EnumMethod::AndThen,
+                    "unwrap_or_else" => EnumMethod::UnwrapOrElse,
+                    _ => return None,
+                };
+                Combinator::Enum { option, method }
+            }
+            "any" | "all" | "find" | "position" | "fold" => {
+                let method = match name {
+                    "any" => IteratorMethod::Any,
+                    "all" => IteratorMethod::All,
+                    "find" => IteratorMethod::Find,
+                    "position" => IteratorMethod::Position,
+                    _ => IteratorMethod::Fold,
+                };
+                let iter = if method == IteratorMethod::Fold {
+                    if self.needs_drop_glue(src) || self.needs_drop_glue(ret) { return None; }
+                    src
+                } else {
+                    let TyKind::Ref(true, iter, _) = self.kind(src) else { return None };
+                    iter
+                };
+                let iterator = lang(LangItem::Iterator)?;
+                let TyKind::Adt(ad, ..) = self.kind(iter) else { return None };
+                if def.parent != iterator {
+                    // Iter::position overrides the trait with the same loop.
+                    if method != IteratorMethod::Position || u.core_path(&["slice", "Iter"]) != Some(ad)
+                        || u.prog.def(def.parent).kind != DefKind::Impl { return None; }
+                    let row = u.tcx.impl_row(&u.prog, def.parent)?;
+                    if row.trait_def() != Some(iterator) || !matches!(self.kind(row.self_ty), TyKind::Adt(a, ..) if a == ad) { return None; }
+                }
+                let next = self.trait_instance(iterator, "next", &[iter])?;
+                if !matches!(self.core_trait_receiver(&next, LangItem::IteratorNext)?, TyKind::Adt(a, ..) if a == ad) { return None; }
+                let option = self.iterator_option(lang(LangItem::IteratorNext)?, &[iter]);
+                let TyKind::Adt(opt, args, _) = self.kind(option) else { return None };
+                if Some(opt) != lang(LangItem::Option) || self.needs_drop_glue(tys.list(args)[0]) { return None; }
+                Combinator::Iterator { iter, next, option, method }
+            }
+            _ => return None,
+        };
+        let mut copies = Vec::new();
+        for (i, li) in self.storage_for_closure(ce).roots.clone().into_iter().enumerate() {
+            if self.capture_by_value(ce, i, li) {
+                let ty = self.monomorphize(self.b.locals[li as usize].ty);
+                if self.needs_drop_glue(ty) || !covered(ty) { return None; }
+                copies.push((li as usize, ty));
+            }
+        }
+        Some(InlineClosure { expr, ret: output, copies, call })
+    }
+
+    pub(super) fn emit_combinator(&mut self, literal: InlineClosure, args: Vec<(Val, TyId)>, ret: TyId) -> Val {
+        // Borrowed roots are the caller's own places. A move closure
+        // instead works on a private copy, shared across loop iterations.
+        let mut saved = Vec::new();
+        for &(i, ty) in &literal.copies {
+            let pl = self.local_place(i as u32);
+            let value = self.read_place(&pl, ty);
+            let pl = self.val_to_place(value);
+            let ptr = self.place_addr(&pl, ty);
+            saved.push((i, self.scratch.locals[i].replace(LocalSt::Slot(ptr))));
+        }
+        let result = match &literal.call {
+            Combinator::Enum { option, method } => self.enum_combinator(&literal, *option, *method, &args[0], ret),
+            Combinator::Iterator { iter, next, option, method } =>
+                self.iter_combinator(&literal, *method, *iter, next, *option, &args, ret),
+        };
+        for (i, local) in saved { self.scratch.locals[i] = local; }
+        result
+    }
+
+    fn enum_combinator(&mut self, literal: &InlineClosure, option: bool, method: EnumMethod, src: &(Val, TyId), ret: TyId) -> Val {
+        let place = self.val_to_place(src.0.clone());
+        let (yes, no) = if option { (LangItem::OptionSome, LangItem::OptionNone) } else { (LangItem::ResultOk, LangItem::ResultErr) };
+        let other = self.f.block();
+        let join = self.f.block();
+        let result = self.result_place(ret);
+        let vi = self.variant_index(src.1, yes);
+        self.test_tag(&place, src.1, vi, other);
+        for (variant, success) in [(yes, true), (no, false)] {
+            if !success { self.switch(other); }
+            let mut fields = Vec::new();
+            if success || !option {
+                let vi = self.variant_index(src.1, variant);
+                let (p, t) = self.project(&place, src.1, vi, 0);
+                fields.push((self.read_place(&p, t), t));
+            }
+            if success == matches!(method, EnumMethod::Map | EnumMethod::AndThen) {
+                let value = self.inline_literal(literal, fields);
+                fields = vec![(value, literal.ret)];
+            }
+            let v = if method == EnumMethod::UnwrapOrElse || (method == EnumMethod::AndThen && success) {
+                fields.pop().unwrap().0
+            } else {
+                self.build_enum(ret, self.variant_index(ret, variant), fields)
+            };
+            self.write_place(&result, ret, v);
+            self.goto(join);
+        }
+        self.switch(join);
+        self.read_place(&result, ret)
+    }
+
+    /// Branch to a value-producing scope (try block or inlined closure)
+    /// after saving the result outside the scopes being left.
+    fn exit_value_scope(&mut self, i: usize, value: Val) {
+        let (place, ty) = self.loops[i].result.clone().unwrap();
+        self.write_place(&place, ty, value);
+        let scope = &self.loops[i];
+        let (depth, temps, brk) = (scope.scope_depth, scope.temps_depth, scope.brk);
+        self.exit_scopes(depth, temps);
+        self.goto(brk);
+    }
+
+    pub(super) fn return_from_body(&mut self, v: Val, ty: TyId) {
+        if let Some(i) = self.loops.iter().rposition(|l| l.label == Some(CLOSURE_RETURN)) {
+            self.exit_value_scope(i, v);
+        } else {
+            self.ret_val_early(v, ty);
+        }
+    }
+
+    /// The literal and its parameters are already part of this checked
+    /// body. A distinct return scope catches both return and residuals;
+    /// neither can escape into the caller's try block or function.
+    fn inline_literal(&mut self, literal: &InlineClosure, values: Vec<(Val, TyId)>) -> Val {
+        let ast = self.ast();
+        let ExprKind::Closure(row) = ast.expr(literal.expr).kind() else { unreachable!() };
+        let row = ast.row(row);
+        let ret = literal.ret;
+        let result = self.result_place(ret);
+        let end = self.f.block();
+        let mark = self.stmt_temps.len();
+        let depth = self.scope_marks.len();
+        let saved = (self.ret_ty, self.pos, self.overflow_checks, self.caller_loc.take(),
+            self.closure_of.replace(literal.expr.0), self.cond_rescope.take(), self.decl_follow.take());
+        self.ret_ty = ret;
+        self.overflow_checks = if row.inherit_overflow_checks { self.inherited_checks() } else {
+            self.u.prog.file_crate.get(self.b.file as usize).and_then(|&k| self.u.prog.crates.get(k as usize))
+                .is_some_and(|c| c.cfg.holds("overflow_checks"))
+        };
+        self.loops.push(LoopCx { label: Some(CLOSURE_RETURN), brk: end, cont: end,
+            result: Some((result.clone(), ret)), scope_depth: depth, temps_depth: mark });
+        self.push_scope();
+        for (p, (v, t)) in ast.list(row.params).iter().zip(values) {
+            if !matches!(ast.pat(p.pat), Pat::Ident { by_ref: false, sub, .. } if sub.is_none()) && self.needs_drop_glue(t) {
+                self.bind_pat_owned(p.pat, v, t, depth);
+            } else {
+                self.bind_pat(p.pat, v, t);
+            }
+        }
+        self.pos = ast.expr(row.body).lo;
+        let v = self.lower_expr_coerced(row.body, ret);
+        let v = self.settle_before_temp_drop(v, ret, mark);
+        self.drop_stmt_temps_from(mark);
+        if !self.cur_unreachable() { self.write_place(&result, ret, v); }
+        self.pop_scope();
+        self.loops.pop();
+        self.goto(end);
+        self.switch(end);
+        (self.ret_ty, self.pos, self.overflow_checks, self.caller_loc,
+            self.closure_of, self.cond_rescope, self.decl_follow) = saved;
+        self.read_place(&result, ret)
+    }
+
+    fn iter_combinator(&mut self, literal: &InlineClosure, method: IteratorMethod, iter: TyId, next: &Instance,
+        option: TyId, args: &[(Val, TyId)], ret: TyId) -> Val {
+        let u = self.u;
+        let word = u.tcx.tys.usize_;
+        let folding = method == IteratorMethod::Fold;
+        let addr = if folding {
+            let pl = self.val_to_place(args[0].0.clone());
+            self.place_addr(&pl, iter)
+        } else {
+            self.to_leaves(args[0].0.clone(), args[0].1)[0]
+        };
+        let result = self.result_place(ret);
+        if folding { self.write_place(&result, ret, args[1].0.clone()); }
+        let index = (method == IteratorMethod::Position).then(|| self.iconst(0));
+        let head = self.f.block();
+        let empty = self.f.block();
+        self.goto(head);
+        self.switch(head);
+        let (item, ty) = self.next_or_exit(next, addr, iter, option, empty);
+        if folding {
+            let acc = self.read_place(&result, ret);
+            let value = self.inline_literal(literal, vec![(acc, ret), (item, ty)]);
+            self.write_place(&result, ret, value);
+            self.back_edge(head);
+            self.switch(empty);
+            return self.read_place(&result, ret);
+        }
+
+        let arg = if method == IteratorMethod::Find {
+            let pl = self.val_to_place(item.clone());
+            let p = self.place_addr(&pl, ty);
+            let r = u.tcx.tys.intern(TyKind::Ref(false, ty, crate::types::RegionId::ERASED));
+            (Val::L(SmallVRegs::single(p)), r)
+        } else { (item.clone(), ty) };
+        let test = self.inline_literal(literal, vec![arg]);
+        let cond = self.to_leaves(test, literal.ret)[0];
+        let found = self.f.block();
+        let more = self.f.block();
+        let join = self.f.block();
+        let all = method == IteratorMethod::All;
+        self.term(if all { Term::Branch(cond, more, found) } else { Term::Branch(cond, found, more) });
+        self.switch(more);
+        if let Some(i) = index {
+            let new = self.inc_count(i);
+            self.emit(Inst::Mov(i, new));
+        }
+        self.back_edge(head);
+        for (block, hit) in [(empty, false), (found, true)] {
+            self.switch(block);
+            let value = match method {
+                IteratorMethod::Any | IteratorMethod::All => Val::L(SmallVRegs::single(self.iconst((hit != all) as i64))),
+                _ if !hit => self.build_enum(ret, self.variant_index(ret, LangItem::OptionNone), vec![]),
+                _ => {
+                    let v = if let Some(i) = index { (Val::L(SmallVRegs::single(i)), word) } else { (item.clone(), ty) };
+                    self.build_enum(ret, self.variant_index(ret, LangItem::OptionSome), vec![v])
+                }
+            };
+            self.write_place(&result, ret, value);
+            self.goto(join);
+        }
+        self.switch(join);
+        self.read_place(&result, ret)
+    }
+
+    fn inc_count(&mut self, old: VReg) -> VReg {
+        let new = self.f.vreg(Cls::I);
+        self.emit(Inst::IBinI(IOp::Add, self.ptr_ty(), new, old, 1));
+        if self.inherited_checks() {
+            let wrapped = self.icmp(Cond::Lt, false, new, old);
+            self.overflow_assert(wrapped, super::arith::arithmetic_overflow_message(BinOp::Add));
+        }
+        new
+    }
+
+    fn iterator_option(&self, next: DefId, args: &[TyId]) -> TyId {
+        let u = self.u;
+        let Some(sig) = u.tcx.fn_sig(&u.prog, next) else { return u.tcx.tys.error };
+        let t = u.tcx.tys.subst(sig.ret, args);
+        u.tcx.normalize_erasing_late_bound_regions(&u.prog, crate::tcx::TypingEnv::fully_monomorphized(&u.prog), t)
+    }
+
+    fn next_or_exit(&mut self, instance: &Instance, addr: VReg, iter: TyId, option: TyId, exit: u32) -> (Val, TyId) {
+        if let TyKind::Adt(ad, args, _) = self.kind(option) {
+            if self.u.tcx.lang_items.get(LangItem::Option) == Some(ad) {
+                let item = self.u.tcx.tys.list(args)[0];
+                if let Some(v) = self.core_next(instance, &Place::Mem(addr, 0), iter, item, exit) {
+                    return (v, item);
+                }
+            }
+        }
+        let self_t = self.u.tcx.tys.intern(TyKind::Ref(true, iter, crate::types::RegionId::ERASED));
+        let r = self.emit_instance(instance.clone(), vec![(Val::L(SmallVRegs::single(addr)), self_t)], option);
+        let rpl = self.val_to_place(r);
+        let opl = Place::Mem(self.place_addr(&rpl, option), 0);
+        let some = self.variant_index(option, LangItem::OptionSome);
+        self.test_tag(&opl, option, some, exit);
+        let (fp, ft) = self.project(&opl, option, some, 0);
+        (self.read_place(&fp, ft), ft)
+    }
+
+    /// The two slice and two Vec reference impls borrow exactly the
+    /// initialized prefix. The blanket iterator impl is handled by core_wrapper.
+    fn borrowed_iter(&mut self, into: &Instance, value: &Val, ty: TyId, ret: TyId) -> Option<Val> {
+        let u = self.u;
+        let TyKind::Ref(m, src, _) = self.kind(ty) else { return None };
+        let TyKind::Ref(mutable, base, _) = self.core_trait_receiver(into, LangItem::IntoIterIntoIter)? else { return None };
+        let TyKind::Adt(result, args, _) = self.kind(ret) else { return None };
+        let [elem] = u.tcx.tys.list(args) else { return None };
+        if mutable != m
+            || u.core_path(&["slice", if m { "IterMut" } else { "Iter" }]) != Some(result)
+            || !super::mono_fold::covered_by_caller(u, &self.b.args, *elem) { return None; }
+        let (data, len) = match (self.kind(base), self.kind(src)) {
+            (TyKind::Slice(_), TyKind::Slice(t)) if t == *elem => {
+                let r = self.to_leaves(value.clone(), ty);
+                (r[0], r[1])
+            }
+            (TyKind::Adt(a, ..), TyKind::Adt(b, params, _)) if a == b && u.core_path(&["vec", "Vec"]) == Some(a)
+                && u.tcx.tys.list(params).iter().all(|t| super::mono_fold::covered_by_caller(u, &self.b.args, *t)) => {
+                let p = self.to_leaves(value.clone(), ty)[0];
+                let fields = &self.layout(src).fields;
+                let data = self.f.vreg(Cls::I);
+                let len = self.f.vreg(Cls::I);
+                self.emit(Inst::Load(self.pmem(), data, p, fields[0] as i32));
+                self.emit(Inst::Load(self.pmem(), len, p, fields[2] as i32));
+                (data, len)
+            }
+            _ => return None,
+        };
+        Some(self.slice_iter(*elem, data, len, ret))
+    }
+
+    /// A step branches directly to the empty arm and returns the item on
+    /// the fall-through path. Write back before the loop body: continue,
+    /// short circuiting and borrowed iterators all observe the same state.
+    fn core_next(&mut self, next: &Instance, state: &Place, iter: TyId, item: TyId, exit: u32) -> Option<Val> {
+        let u = self.u;
+        let tys = &u.tcx.tys;
+        let lang = |li| u.tcx.lang_items.get(li);
+        let TyKind::Adt(ad, args, _) = self.kind(iter) else { return None };
+        if !matches!(self.core_trait_receiver(next, LangItem::IteratorNext)?, TyKind::Adt(a, ..) if a == ad)
+            || !super::mono_fold::covered_by_caller(u, &self.b.args, iter) { return None; }
+        let [inner] = tys.list(args) else { return None };
+        let inner = *inner;
+        let name = u.prog.name(ad);
+        let core = |module| u.core_path(&[module, name]) == Some(ad);
+        match name {
+            "Range" | "RangeInclusive" if self.is_prim_int(inner) && item == inner => {
+                let inclusive = lang(LangItem::RangeInclusiveStruct) == Some(ad);
+                if !inclusive && lang(LangItem::Range) != Some(ad) { return None; }
+                let (p, _) = self.project(state, iter, 0, 0);
+                let (q, _) = self.project(state, iter, 0, 1);
+                let exhausted = inclusive.then(|| self.project(state, iter, 0, 2));
+                if let Some((flag, ty)) = &exhausted {
+                    let v = self.read_place(flag, *ty);
+                    let done = self.to_leaves(v, *ty)[0];
+                    let compare = self.f.block();
+                    self.term(Term::Branch(done, exit, compare));
+                    self.switch(compare);
+                }
+                let a = self.read_place(&p, inner);
+                let b = self.read_place(&q, inner);
+                let cur = self.to_leaves(a.clone(), inner);
+                let end = self.to_leaves(b, inner);
+                let wide = self.is_wide(inner);
+                let signed = if wide { self.wide_signed(inner) } else { self.int_ty(inner).signed };
+                let more = if wide {
+                    let op = if inclusive { BinOp::Le } else { BinOp::Lt };
+                    self.wide_cmp(op, signed, (cur[0], cur[1]), (end[0], end[1]))
+                } else {
+                    self.icmp(if inclusive { Cond::Le } else { Cond::Lt }, signed, cur[0], end[0])
+                };
+                let step = self.f.block();
+                self.term(Term::Branch(more, step, exit));
+                self.switch(step);
+                // RangeInclusive records overflow, including at the signed
+                // maximum. A wrapped start alone would restart iteration.
+                let (new, overflow) = if wide {
+                    let one = (self.iconst(1), self.iconst(0));
+                    let (lo, hi) = self.wide_arith(BinOp::Add, signed, (cur[0], cur[1]), one).unwrap();
+                    let wrapped = inclusive.then(|| self.wide_cmp(BinOp::Lt, signed, (lo, hi), (cur[0], cur[1])));
+                    (SmallVRegs::pair(lo, hi), wrapped)
+                } else {
+                    let n = self.f.vreg(Cls::I);
+                    self.emit(Inst::IBinI(IOp::Add, self.int_ty(inner), n, cur[0], 1));
+                    let wrapped = inclusive.then(|| self.icmp(Cond::Lt, signed, n, cur[0]));
+                    (SmallVRegs::single(n), wrapped)
+                };
+                if let (Some((flag, ty)), Some(wrapped)) = (exhausted, overflow) {
+                    self.write_place(&flag, ty, Val::L(SmallVRegs::single(wrapped)));
+                }
+                self.write_place(&p, inner, Val::L(new));
+                Some(a)
+            }
+            "Iter" | "IterMut" if core("slice") => {
+                let (p, pt) = self.project(state, iter, 0, 0);
+                let (q, qt) = self.project(state, iter, 0, 1);
+                let cur = self.read_place(&p, pt);
+                let end = self.read_place(&q, qt);
+                let a = self.to_leaves(cur.clone(), pt)[0];
+                let b = self.to_leaves(end, qt)[0];
+                let more = self.icmp(Cond::Ne, false, a, b);
+                let step = self.f.block();
+                self.term(Term::Branch(more, step, exit));
+                self.switch(step);
+                let size = self.layout(inner).size;
+                let n = self.f.vreg(Cls::I);
+                if size == 0 {
+                    self.emit(Inst::IBinI(IOp::Sub, self.ptr_ty(), n, b, 1));
+                    self.write_place(&q, qt, Val::L(SmallVRegs::single(n)));
+                } else {
+                    self.emit(Inst::IBinI(IOp::Add, self.ptr_ty(), n, a, size as i64));
+                    self.write_place(&p, pt, Val::L(SmallVRegs::single(n)));
+                }
+                Some(cur)
+            }
+            "ChunksExact" | "ChunksExactMut" if core("slice") => {
+                let (p, pt) = self.project(state, iter, 0, 0);
+                let (q, qt) = self.project(state, iter, 0, 2);
+                let slice = self.read_place(&p, pt);
+                let size = self.read_place(&q, qt);
+                let slice = self.to_leaves(slice, pt);
+                let size = self.to_leaves(size, qt)[0];
+                let more = self.icmp(Cond::Ge, false, slice[1], size);
+                let step = self.f.block();
+                self.term(Term::Branch(more, step, exit));
+                self.switch(step);
+                let ptr = self.element_ptr(slice[0], size, inner);
+                let len = self.f.vreg(Cls::I);
+                self.emit(Inst::IBin(IOp::Sub, self.ptr_ty(), len, slice[1], size));
+                self.write_place(&p, pt, Val::L(SmallVRegs::pair(ptr, len)));
+                Some(Val::L(SmallVRegs::pair(slice[0], size)))
+            }
+            "Enumerate" | "Copied" | "Cloned" if core("iter") => {
+                let enumerate = name == "Enumerate";
+                let ty = if enumerate {
+                    let TyKind::Tuple(fields) = self.kind(item) else { return None };
+                    *tys.list(fields).get(1)?
+                } else {
+                    if name == "Cloned" {
+                        let env = crate::tcx::TypingEnv::fully_monomorphized(&u.prog);
+                        let tr = TraitRef::new(tys, lang(LangItem::TrivialClone)?, &[GenericArg::Type(item)]);
+                        if !u.tcx.type_implements_trait(&u.prog, env, tr).must_apply_modulo_regions() { return None; }
+                    }
+                    tys.intern(TyKind::Ref(false, item, crate::types::RegionId::ERASED))
+                };
+                let next = self.trait_instance(lang(LangItem::Iterator)?, "next", &[inner])?;
+                let (it, _) = self.project(state, iter, 0, 0);
+                let value = self.core_next(&next, &it, inner, ty, exit)?;
+                if !enumerate {
+                    let p = self.to_leaves(value, ty)[0];
+                    return Some(self.read_place(&Place::Mem(p, 0), item));
+                }
+                let (count, word) = self.project(state, iter, 0, 1);
+                let index = self.read_place(&count, word);
+                let old = self.to_leaves(index.clone(), word)[0];
+                let new = self.inc_count(old);
+                self.write_place(&count, word, Val::L(SmallVRegs::single(new)));
+                Some(self.build_record(item, 0, vec![(index, word), (value, ty)]))
+            }
+            _ => None,
+        }
+    }
+
     /// `for p in it` over an Iterator: `loop { match it.next() { Some(p) => body, None => break } }`.
     pub(super) fn lower_for_iterator(&mut self, p: PatId, it: ExprId, b: BlockId, l: Option<(u32, u32)>) {
         let (next, nargs) = self.b.for_next.get(&it.0).cloned().unwrap();
@@ -14,58 +509,25 @@ impl<'a> Lcx<'a> {
         let head_v = self.lower_expr(it);
         let instance = crate::instance::Instance::expect_resolve(&self.u.tcx, &self.u.prog, crate::tcx::TypingEnv::fully_monomorphized(&self.u.prog), into, &iargs);
 
-        let iter_v = self.emit_instance(instance, vec![(head_v, head_t)], iter_t);
+        let iter_v = self.borrowed_iter(&instance, &head_v, head_t, iter_t)
+            .unwrap_or_else(|| self.emit_instance(instance, vec![(head_v, head_t)], iter_t));
         // the iterator lives in memory for the loop (next takes &mut self)
         let pl = self.val_to_place(iter_v);
         let iter_addr = self.place_addr(&pl, iter_t);
         let instance = crate::instance::Instance::expect_resolve(&self.u.tcx, &self.u.prog, crate::tcx::TypingEnv::fully_monomorphized(&self.u.prog), next, &nargs);
 
-        let opt_t = {
-            let sig = self.u.tcx.fn_sig(&self.u.prog, next).cloned();
-            match sig {
-                Some(sig) => {
-                    let x = self.u.tcx.tys.subst(sig.ret, &nargs);
-                    let u = self.u;
-                    u.tcx.normalize_erasing_late_bound_regions(&u.prog, crate::tcx::TypingEnv::fully_monomorphized(&u.prog), x)
-                }
-                None => self.u.tcx.tys.error,
-            }
-        };
-        let some_vi = match self.kind(opt_t) {
-            TyKind::Adt(od, _, _) => {
-                let mut vi = 0;
-                if let Some(adt) = self.u.tcx.adts.get(&od) {
-                    for (k, v) in adt.variants.iter().enumerate() {
-                        if self.u.tcx.lang_items.get(LangItem::OptionSome) == Some(v.def) {
-                            vi = k as u32;
-                        }
-                    }
-                }
-                vi
-            }
-            _ => 1,
-        };
+        let opt_t = self.iterator_option(next, &nargs);
         let head = self.f.block();
-        let body = self.f.block();
         let exit = self.f.block();
         self.goto(head);
         self.switch(head);
-        let self_t = self.u.tcx.tys.intern(TyKind::Ref(true, iter_t, crate::types::RegionId::ERASED));
-        let r = self.emit_instance(instance, vec![(Val::L(SmallVRegs::single(iter_addr)), self_t)], opt_t);
-        let rpl = self.val_to_place(r);
-        let ra = self.place_addr(&rpl, opt_t);
-        let opl = Place::Mem(ra, 0);
-        self.test_tag(&opl, opt_t, some_vi, exit);
-        self.goto(body);
-        self.switch(body);
+        let (v, ft) = self.next_or_exit(&instance, iter_addr, iter_t, opt_t, exit);
         // the iterator is a temporary of the loop: an early exit out of the loop (return, `?`,
         // a break to an outer loop) drops it too (Reference destructors.scope: the `for`
         // iterator lives for the whole loop)
         let iter_temp = self.stmt_temps.len();
         self.stmt_temps.push((iter_addr, iter_t, None));
         self.push_scope();
-        let (fp, ft) = self.project(&opl, opt_t, some_vi, 0);
-        let v = self.read_place(&fp, ft);
         if !matches!(self.ast().pat(p), Pat::Ident { by_ref: false, sub, .. } if sub.is_none()) && self.needs_drop_glue(ft) {
             // `for _ in ..` / `for (a, _) in ..`: the item lives to the end of the iteration
             let top = self.scope_marks.len() - 1;
@@ -84,49 +546,80 @@ impl<'a> Lcx<'a> {
         self.drop_at(iter_addr, iter_t);
     }
 
+    /// A bundled Try impl followed by the corresponding bundled FromResidual
+    /// only changes the success type, and (for Result) converts the error.
+    /// Check both selected impls. A user type can accept a core residual.
+    fn core_try(&self, branch: &Instance, residual: &Instance, src: TyId, dst: TyId) -> Option<(LangItem, LangItem, Option<Instance>)> {
+        let u = self.u;
+        if u.prog.prelude_crate != Some(u.core_crate) { return None; }
+        let (TyKind::Adt(ad, from, _), TyKind::Adt(out, to, _)) = (self.kind(src), self.kind(dst)) else { return None };
+        if ad != out { return None; }
+        let (from, to) = (u.tcx.tys.list(from), u.tcx.tys.list(to));
+        let lang = |li| u.tcx.lang_items.get(li);
+        let option = lang(LangItem::Option) == Some(ad);
+        if !option && u.core_path(&["result", "Result"]) != Some(ad) { return None; }
+        for (instance, li) in [(branch, LangItem::TryTraitBranch), (residual, LangItem::TryTraitFromResidual)] {
+            if !matches!(self.core_trait_receiver(instance, li)?, TyKind::Adt(id, ..) if id == ad) { return None; }
+        }
+        if !from.iter().chain(to).all(|t| super::mono_fold::covered_by_caller(u, &self.b.args, *t)) { return None; }
+        if option {
+            return Some((LangItem::OptionSome, LangItem::OptionNone, None));
+        }
+        let ([_, err], [_, target]) = (from, to) else { return None };
+        let convert = if err == target { None } else {
+            let tr = u.core_path(&["convert", "From"])?;
+            Some(self.trait_instance(tr, "from", &[*target, *err])?)
+        };
+        Some((LangItem::ResultOk, LangItem::ResultErr, convert))
+    }
+
     /// rustc_ast_lowering/src/expr.rs:1945-2033 @8d1a764.
     pub(super) fn lower_try(&mut self, e: ExprId, x: ExprId, t: TyId) -> Val {
         let xt = self.body_ty(x);
         let v = self.lower_expr(x);
         let (branch, args, flow) = self.b.try_branch[&e.0].clone();
         let args = self.mono_list(args);
-        let flow = self.monomorphize(flow);
         let env = crate::tcx::TypingEnv::fully_monomorphized(&self.u.prog);
-        let instance = crate::instance::Instance::expect_resolve(&self.u.tcx, &self.u.prog, env.clone(), branch, &args);
-        let v = self.emit_instance(instance, vec![(v, xt)], flow);
-        let place = match v {
-            Val::M(b, o) => Place::Mem(b, o),
-            Val::L(r) => {
-                let a = self.new_slot_for(flow);
-                self.store_val(a, 0, flow, Val::L(r));
-                Place::Mem(a, 0)
-            }
+        let branch = Instance::expect_resolve(&self.u.tcx, &self.u.prog, env.clone(), branch, &args);
+        let (fd, args) = self.b.try_from_residual[&e.0].clone();
+        let args = self.mono_list(args);
+        let residual = Instance::expect_resolve(&self.u.tcx, &self.u.prog, env, fd, &args);
+        let scope = self.loops.iter().rposition(|l| l.label.is_some_and(|x| x.0 == TRY_SCOPE));
+        let target = scope.map_or(self.ret_ty, |i| self.loops[i].result.as_ref().unwrap().1);
+        let direct = self.core_try(&branch, &residual, xt, target);
+        let (v, flow, success, failure) = if let Some((ok, err, _)) = &direct {
+            (v, xt, *ok, *err)
+        } else {
+            let flow = self.monomorphize(flow);
+            (self.emit_instance(branch, vec![(v, xt)], flow), flow, LangItem::ControlFlowContinue, LangItem::ControlFlowBreak)
         };
+        let place = self.val_to_place(v);
         let fail = self.f.block();
-        let vi_ok = self.variant_index(flow, LangItem::ControlFlowContinue);
+        let vi_ok = self.variant_index(flow, success);
         self.test_tag(&place, flow, vi_ok, fail);
         let ok_blk = self.cur;
         self.switch(fail);
-        let vi_err = self.variant_index(flow, LangItem::ControlFlowBreak);
-        let (ep, et) = self.project(&place, flow, vi_err, 0);
-        let ev = self.read_place(&ep, et);
-        let (fd, args) = self.b.try_from_residual[&e.0].clone();
-        let args = self.mono_list(args);
-        let instance = crate::instance::Instance::expect_resolve(&self.u.tcx, &self.u.prog, env, fd, &args);
-        // the residual leaves the innermost `try` block (break with its value), or returns
-        match self.loops.iter().rposition(|l| l.label.is_some_and(|x| x.0 == TRY_SCOPE)) {
-            Some(i) => {
-                let (pl, pt) = self.loops[i].result.clone().unwrap();
-                let r = self.emit_instance(instance, vec![(ev, et)], pt);
-                self.write_place(&pl, pt, r);
-                let (depth, td, brk) = (self.loops[i].scope_depth, self.loops[i].temps_depth, self.loops[i].brk);
-                self.exit_scopes(depth, td);
-                self.goto(brk);
+        let vi_err = self.variant_index(flow, failure);
+        let r = if matches!(failure, LangItem::OptionNone) {
+            self.build_enum(target, self.variant_index(target, failure), vec![])
+        } else {
+            let (ep, et) = self.project(&place, flow, vi_err, 0);
+            let ev = self.read_place(&ep, et);
+            if let Some((_, _, convert)) = direct {
+                let (ev, et) = if let Some(convert) = convert {
+                    let TyKind::Adt(_, args, _) = self.kind(target) else { unreachable!() };
+                    let dst = self.u.tcx.tys.list(args)[1];
+                    (self.emit_instance(convert, vec![(ev, et)], dst), dst)
+                } else { (ev, et) };
+                self.build_enum(target, self.variant_index(target, failure), vec![(ev, et)])
+            } else {
+                self.emit_instance(residual, vec![(ev, et)], target)
             }
-            None => {
-                let r = self.emit_instance(instance, vec![(ev, et)], self.ret_ty);
-                self.ret_val_early(r, self.ret_ty);
-            }
+        };
+        // The residual leaves the innermost try block or returns from the function.
+        match scope {
+            Some(i) => self.exit_value_scope(i, r),
+            None => self.ret_val_early(r, self.ret_ty),
         }
         self.switch(ok_blk);
         let (pp, _) = self.project(&place, flow, vi_ok, 0);
@@ -618,7 +1111,7 @@ impl<'a> Lcx<'a> {
         // (a `!c` condition branches on `c` with the targets swapped: lower_cond)
         let swapped = (t, e) == (eb, tb) && tb != eb;
         if (t, e) != (tb, eb) && !swapped { return None; }
-        // A desktop build only follows reaching definitions within this
+        // Ordinary lowering only follows reaching definitions within this
         // block, stopping at the first write even when it cannot fold it.
         // The check walk can additionally use single-write entry values.
         fn value(insts: &[Inst], entry: &[Inst], writes: Option<&dyn Fn(VReg) -> u32>, used: &mut Vec<VReg>, v: VReg, depth: u32) -> Option<i128> {
@@ -653,9 +1146,9 @@ impl<'a> Lcx<'a> {
         let k = if self.fold {
             let writes = |v| rir_writes(&self.f, &self.entry_inits, v);
             value(&blk.insts, &self.entry_inits, Some(&writes), &mut used, c, 0)
-        } else if self.u.cache_target_only && self.u.session.options.check_target == relax_session::options::CheckTarget::Host {
+        } else {
             value(&blk.insts, &[], None, &mut used, c, 0)
-        } else { return None };
+        };
         let known = k.map(|k| (k != 0) != swapped);
         if let Some(taken) = known {
             // lower_cond can emit several branches for `&&` / `||`. Knowing the
@@ -1133,9 +1626,6 @@ impl<'a> Lcx<'a> {
     }
 
     pub(super) fn lower_for(&mut self, p: PatId, it: ExprId, b: BlockId, label: Option<Ident>) {
-        // rustc_ast_lowering/src/expr.rs:1774-1784,1826-1838. Inline the resolved
-        // iterator calls through the ordinary optimizer, preserving iterator state
-        // (in particular RangeInclusive::exhausted) and custom IntoIterator behavior.
         let l = label.map(|x| self.lifetime_sym(x));
         self.lower_for_iterator(p, it, b, l);
     }

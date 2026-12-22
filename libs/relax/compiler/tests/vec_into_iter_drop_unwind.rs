@@ -52,6 +52,10 @@ fn drop_with_a_panic(bomb: u32, taken: usize) -> (u32, bool) {
     for _ in 0..taken {
         drop(it.next());
     }
+    drop_watched(it, buf)
+}
+
+fn drop_watched<T>(it: T, buf: usize) -> (u32, bool) {
     let freed = FREED.load(Ordering::SeqCst);
     WATCHED.store(buf, Ordering::SeqCst);
     assert!(catch_unwind(AssertUnwindSafe(|| drop(it))).is_err(), "the bomb's drop panics");
@@ -63,6 +67,19 @@ fn drop_with_a_panic(bomb: u32, taken: usize) -> (u32, bool) {
 fn the_items_left_and_the_buffer_are_dropped_when_one_drop_panics() {
     assert_eq!(drop_with_a_panic(0, 0), (5, true), "the first item's drop panics: the other four drop and the buffer is freed");
     assert_eq!(drop_with_a_panic(3, 2), (5, true), "after two next()s a later item's drop panics: the rest drop and the buffer is freed");
+
+    for bomb in [2, 4, 5, 6] {
+        let mut ring = std::collections::VecDeque::with_capacity(5);
+        for id in 0..5 { ring.push_back(Bomb { id, bomb }); }
+        let buf = ring.as_slices().0.as_ptr() as usize;
+        for id in 5..7 {
+            drop(ring.pop_front());
+            ring.push_back(Bomb { id, bomb });
+        }
+        assert_eq!(ring.as_slices().1.len(), 2);
+        DROPS.with(|d| d.set(0));
+        assert_eq!(drop_watched(ring, buf), (5, true), "drop both parts of the ring and free the allocation");
+    }
 }
 
 #[inline(never)]

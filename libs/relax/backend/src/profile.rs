@@ -147,7 +147,7 @@ pub fn has_counts(f: &Func) -> bool {
     f.blocks.iter().any(|b| b.count >= 0.0)
 }
 
-/// A static relative estimate per block: path mass over the forward CFG (even splits) times
+/// A static relative estimate per block: path mass over the forward CFG (even cases) times
 /// 8^loop depth; panic and unwind paths near zero.
 fn structural(f: &Func, reach: &[bool], rpo: &[u32]) -> Vec<f64> {
     let nb = f.blocks.len();
@@ -157,6 +157,7 @@ fn structural(f: &Func, reach: &[bool], rpo: &[u32]) -> Vec<f64> {
         rank[b as usize] = i;
     }
     let panic_path = crate::dom::cold_blocks(f, reach);
+    let weights = crate::switch::CaseWeights::new(f, rpo.iter().map(|&b| b as usize));
     let cold = |t: u32| panic_path[t as usize];
     let mut mass = vec![0.0f64; nb];
     if nb > 0 {
@@ -172,8 +173,8 @@ fn structural(f: &Func, reach: &[bool], rpo: &[u32]) -> Vec<f64> {
         if n == 0 {
             continue;
         }
-        let share = mass[b] / n as f64;
         for t in f.blocks[b].term.succs().filter(fwd) {
+            let share = mass[b] * weights.share(b, t, n);
             mass[t as usize] += if cold(t) { share * 1e-3 } else { share };
         }
     }

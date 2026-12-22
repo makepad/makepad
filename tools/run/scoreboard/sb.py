@@ -315,7 +315,7 @@ class Ctx:
 # windows: consecutive measured op windows (s since launch); cpu/op = whole-process CPU in the window / ops.
 
 def rw_prepare(c, name):
-    commercial = name in ('sandbox_sim', 'level_walk', 'model_build')
+    commercial = name in ('sandbox_sim', 'model_build')
     c.env.update({'RW_MS': str(int(c.settle * 1000)), 'RW_WALL0': str(time.time_ns()), 'RW_ROOT': c.src})
     cwd = os.path.join(c.src, 'libs/relax/compiler/rwbench')
     if c.kind == 'jit':

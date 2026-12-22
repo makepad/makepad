@@ -215,10 +215,8 @@ fn born_slots_of_a_baseline_loop_share_within_an_iteration() {
     }
 }
 
-/// A value copied from one defined later in block order takes a second round; a value that may
-/// point into more than four slots makes them escape; an address stored escapes.
 #[test]
-fn slot_sets_follow_late_definitions_and_give_up_on_big_sets() {
+fn slot_sets_follow_late_definitions_and_bail_out_if_still_changing() {
     let (mut f, x) = func(3);
     let (s, a) = slot(&mut f, 0, 8);
     let [late, early] = [(); 2].map(|_| f.vreg(Cls::I));
@@ -231,14 +229,59 @@ fn slot_sets_follow_late_definitions_and_give_up_on_big_sets() {
     assert_eq!((der[early.0 as usize].clone(), esc[s as usize]), (vec![s], false));
     push(&mut f, 1, Inst::Store(M, x, 0, early));
     assert!(slot_sets(&f).unwrap().1[s as usize], "its address is stored");
-    // five slots into one value: past the bound the analysis never settles
-    let (mut g, x) = func(1);
-    let p = g.vreg(Cls::I);
-    for _ in 0..5 {
-        let (_, a) = slot(&mut g, 0, 64);
-        push(&mut g, 0, Inst::Sel(p, x, a, p));
+
+    // Reverse block order propagates the address just one hop per round.
+    let (mut g, _) = func(18);
+    let (_, mut src) = slot(&mut g, 0, 8);
+    g.blocks[0].term = Term::Jump(17);
+    for b in (1..=17).rev() {
+        let dst = g.vreg(Cls::I);
+        push(&mut g, b, Inst::Mov(dst, src));
+        g.blocks[b].term = Term::Jump((b - 1) as u32);
+        src = dst;
     }
-    g.blocks[0].term = Term::Ret(vec![]);
+    g.blocks[1].term = Term::Ret(vec![]);
     assert!(slot_sets(&g).is_none());
-    assert!(frame::slot_colors_used(&g, 8, &[true; 5]).is_none());
+}
+
+#[test]
+fn oversized_slot_sets_escape_without_preventing_unrelated_sharing() {
+    let (mut f, x) = func(3);
+    let (_, first) = slot(&mut f, 0, 64);
+    let p = f.vreg(Cls::I);
+    push(&mut f, 0, Inst::Mov(p, first));
+    for _ in 1..5 {
+        let (_, a) = slot(&mut f, 0, 64);
+        push(&mut f, 0, Inst::Sel(p, x, a, p));
+    }
+    // The fifth member overflows the set. The sixth arrives one round later.
+    f.blocks[0].term = Term::Jump(2);
+    let (last, late) = slot(&mut f, 2, 64);
+    f.blocks[2].term = Term::Jump(1);
+    push(&mut f, 1, Inst::Sel(p, x, late, p));
+    f.blocks[1].term = Term::Ret(vec![]);
+    let (der, esc, _) = slot_sets(&f).expect("a full set settles");
+    assert_eq!(der[p.0 as usize].len(), 4);
+    assert!(esc.into_iter().all(|e| e));
+    assert!(frame::slot_colors_used(&f, 8, &[true; 6]).is_none());
+
+    let (s0, a) = slot(&mut f, 1, 64);
+    use_slot(&mut f, 1, a, x);
+    let (s1, b) = slot(&mut f, 1, 64);
+    use_slot(&mut f, 1, b, x);
+    let (at, _, _) = slot_layout(&f, 0, true, true);
+    for (i, off) in at[..6].iter().enumerate() {
+        assert!(!at[i + 1..].contains(off), "escaped slot {i} shares storage");
+    }
+    assert_eq!(at[s0 as usize], at[s1 as usize]);
+
+    // The callee can store another argument's address in the omitted member.
+    f.slots[last as usize].arg = true;
+    let (other, q) = slot(&mut f, 2, 64);
+    push(&mut f, 2, Inst::Call(Callee::Fn(7), vec![late, q], vec![]));
+    let r = f.vreg(Cls::I);
+    push(&mut f, 1, Inst::Load(M, r, p, 0));
+    let (_, esc, arg_ok) = slot_sets(&f).unwrap();
+    assert!(!arg_ok[last as usize]);
+    assert!(esc[other as usize]);
 }

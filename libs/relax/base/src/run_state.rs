@@ -88,6 +88,8 @@ pub struct State {
     pub total: Option<u64>,
     pub current: String,
     pub warm: bool,
+    /// Body checks across the run, including those done alongside compilation.
+    pub checked_bodies: u64,
     pub elapsed: f64,
     /// Raw timing inputs; the boot document computes its phase-weighted target.
     pub completed_weight: f64,

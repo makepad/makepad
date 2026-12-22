@@ -396,7 +396,10 @@ impl<'a> Lcx<'a> {
                 let erased = u.tcx.tys.erase_regions(t);
                 let (l, served) = u.layout_of_served(erased);
                 // A wide parameter or return uses the two-word ABI even in a pure copy.
-                if l.size == 16 && self.is_wide(t) { self.f.used_features |= IrFeature::Int128.bit(); }
+                if l.size == 16 && self.is_wide(t) || matches!(*u.tcx.tys.kind(t),
+                    TyKind::Shape(id) if u.tcx.tys.shape_flags(id) & crate::types::shape::SHAPE_INT128 != 0) {
+                    self.f.used_features |= IrFeature::Int128.bit();
+                }
                 if served.is_empty() { self.partial_tys.remove(&t); } else { self.partial_tys.insert(t, served); }
                 self.check_explicit_discriminants(t);
                 let too_big = u.lay.is_too_big(erased);
@@ -542,22 +545,24 @@ impl<'a> Lcx<'a> {
         matches!(self.u.tcx.tys.kind(t), TyKind::Int(Prim::I128) | TyKind::Int(Prim::U128))
     }
 
+    pub(super) fn zero_leaves(&mut self, leaves: &[Leaf]) -> Val {
+        let mut v = SmallVRegs::default();
+        for lf in leaves {
+            let d = self.f.vreg(lf.cls);
+            match lf.cls {
+                Cls::I => self.emit(Inst::Iconst(d, 0)),
+                c => self.emit(Inst::Fconst(d, 0, c == Cls::F64)),
+            }
+            v.push(d);
+        }
+        Val::L(v)
+    }
+
     /// A placeholder value of type `t` after an error (keeps lowering going without panics).
     pub(super) fn dummy_val(&mut self, t: TyId) -> Val {
         let l = self.layout(t);
         match &l.leaves {
-            Some(leaves) => {
-                let mut v = SmallVRegs::default();
-                for lf in leaves {
-                    let d = self.f.vreg(lf.cls);
-                    match lf.cls {
-                        Cls::I => self.emit(Inst::Iconst(d, 0)),
-                        c => self.emit(Inst::Fconst(d, 0, c == Cls::F64)),
-                    }
-                    v.push(d);
-                }
-                Val::L(v)
-            }
+            Some(leaves) => self.zero_leaves(leaves),
             None => {
                 let a = self.new_slot_for(t);
                 Val::M(a, 0)
@@ -714,6 +719,7 @@ impl<'a> Lcx<'a> {
         let u = self.u;
         let env = crate::tcx::TypingEnv::fully_monomorphized(&u.prog);
         let (fts, offs): (Vec<TyId>, Vec<u32>) = match self.kind(t) {
+            TyKind::Shape(id) => return u.tcx.tys.shape_abi(id).pointer_at(off).is_some_and(|p| p.nonnull),
             TyKind::Ref(..) | TyKind::FnPtr(..) => return off == 0,
             TyKind::Tuple(v) => (u.tcx.tys.list(v).to_vec(), l.fields.clone()),
             TyKind::Closure(file, ce, _) if !u.tcx.coroutines.contains(&(file, ce)) => (u.closure_storage(t).fields, l.fields.clone()),

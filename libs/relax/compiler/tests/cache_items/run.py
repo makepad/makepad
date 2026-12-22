@@ -6,11 +6,16 @@ one edit to dep/src/lib.rs, run (the edit run), run again (warm on the edit). Th
 print the edited program's result, recompile the code that depends on the edited item, and link
 from the cache the fns that do not (unchanged fns of the edited file included). Prints one
 "cache_items <scenario>: ok|FAILED ..." line per scenario and exits 1 on any failure.
+
+What is linked and what compiles again is asked of the per-item stores (RELAX_POOL_BACKEND=v1, the
+default here). The pool (v2) keeps no entry per item, and an edit drops its whole image: with
+RELAX_POOL_BACKEND=v2 the runs are held to their results, so no stale code runs.
 """
 import os, re, shutil, subprocess, sys, tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 STD = os.path.normpath(os.path.join(HERE, "..", "..", "std"))
+BACKEND = os.environ.setdefault("RELAX_POOL_BACKEND", "v1")
 # `makepad run` of a working tree is a live session; its structs keep rustc's layout (size_of::<Pad>() is 4)
 BASE = [101, 8, 6, 10, 1, 42, 8, 9, 6, 2, 4, 7, 71, 21]
 # result fields: use_leaf, use_shape, use_const, use_dyn, use_loud, unrelated, untouched_user, stable_after, use_static, local_size, use_pad, from_mac, mac_static, mac_body
@@ -93,6 +98,9 @@ def status(trace, name):
 
 def scenario(relax, name):
     old, new, changes, recompiled, kept = SCENARIOS[name]
+    per_item = BACKEND == "v1"
+    if not per_item:
+        recompiled, kept = [], []
     tmp = tempfile.mkdtemp(prefix="relax-cache-items-")
     bad = []
     try:
@@ -126,7 +134,7 @@ def scenario(relax, name):
         for f in kept:
             if status(edit, f) != "hit":
                 bad.append(f"edit run did not link unchanged {f} ({status(edit, f)})")
-        if name == "inline":
+        if name == "inline" and per_item:
             # leaf_user's code inlined leaf: the warm run linked it; after the edit of leaf its
             # certificate refuses it (which only an entry that inlined leaf has to fail)
             if status(warm, "leaf_user") != "hit":

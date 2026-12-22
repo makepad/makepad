@@ -236,15 +236,18 @@ pub(super) fn inline_structural_freqs(f: &relax_backend::rir::Func) -> Vec<f32> 
     order.reverse();
     let mut rank = vec![usize::MAX; nb];
     for (i, &b) in order.iter().enumerate() { rank[b] = i; }
-    let exits = depth.iter().any(|&d| d != 0).then(|| LoopExits::new(f, &reach, &order, &rank, &cold));
+    let weights = relax_backend::switch::CaseWeights::new(f, order.iter().copied());
+    let exits = depth.iter().any(|&d| d != 0).then(|| LoopExits::new(f, &reach, &order, &rank, &cold, &weights));
     let mut mass = vec![0.0f32; nb];
     mass[0] = 1.0;
     for &b in &order {
         let forward = |to: &u32| rank[*to as usize] > rank[b] && !cold[*to as usize];
         let n = f.blocks[b].term.succs().filter(forward).count();
         if n > 0 {
-            let share = mass[b] / n as f32;
-            for to in f.blocks[b].term.succs().filter(forward) { mass[to as usize] += share * exits.as_ref().map_or(1.0, |e| e.scale(b, to as usize, None)); }
+            for to in f.blocks[b].term.succs().filter(forward) {
+                let share = mass[b] * weights.share(b, to, n) as f32;
+                mass[to as usize] += share * exits.as_ref().map_or(1.0, |e| e.scale(b, to as usize, None));
+            }
         }
     }
     let legacy = relax_backend::stats::opt_env_off("-coldzero");
@@ -282,7 +285,8 @@ struct LoopExits {
 }
 
 impl LoopExits {
-    fn new(f: &relax_backend::rir::Func, reach: &[bool], order: &[usize], rank: &[usize], cold: &[bool]) -> Self {
+    fn new(f: &relax_backend::rir::Func, reach: &[bool], order: &[usize], rank: &[usize], cold: &[bool],
+           weights: &relax_backend::switch::CaseWeights) -> Self {
         let nb = f.blocks.len();
         let mut inner = vec![usize::MAX; nb];
         let preds = relax_backend::regalloc::preds_of(f, reach);
@@ -306,8 +310,8 @@ impl LoopExits {
                 let forward = |to: &u32| rank[*to as usize] > rank[b] && !cold[*to as usize];
                 let n = f.blocks[b].term.succs().filter(forward).count();
                 if n == 0 { continue; }
-                let share = local[b] / n as f32;
                 for to in f.blocks[b].term.succs().filter(forward) {
+                    let share = local[b] * weights.share(b, to, n) as f32;
                     let to = to as usize;
                     let s = share * exits.scale(b, to, Some(k));
                     if exits.loops[k].0[to] { local[to] += s; } else { out += s; }
@@ -332,6 +336,32 @@ impl LoopExits {
         }
         scale
     }
+}
+
+#[cfg(test)]
+#[test]
+fn structural_frequency_shares_mass_between_cases() {
+    use relax_backend::rir::{Cls, Cond, Func, Inst, Term};
+    let mut f = Func::new("cases".into(), 0);
+    let x = f.vreg(Cls::I);
+    f.params.push(x);
+    for _ in 0..7 { f.block(); }
+    for i in 0..3 {
+        let c = f.vreg(Cls::I);
+        let (cond, t, e) = if i == 1 { (Cond::Ne, 2, 5) } else { (Cond::Eq, i + 4, i + 1) };
+        let b = &mut f.blocks[i as usize];
+        b.insts.push(Inst::ICmpI(cond, false, c, x, i as i64));
+        b.term = Term::Branch(c, t, e);
+    }
+    for b in &mut f.blocks[3..] { b.term = Term::Ret(vec![]); }
+    assert_eq!(&inline_structural_freqs(&f)[3..], &[0.03125; 4]);
+    // Changing the last discriminant starts a new distribution.
+    let y = f.vreg(Cls::I);
+    f.params.push(y);
+    if let Inst::ICmpI(_, _, _, v, _) = &mut f.blocks[2].insts[0] { *v = y; }
+    let freq = inline_structural_freqs(&f);
+    assert_eq!(freq[4], freq[5]);
+    assert_eq!(freq[4], 2.0 * freq[6]);
 }
 
 #[cfg(test)]
@@ -708,6 +738,9 @@ impl Unit {
 impl Drop for Unit {
     fn drop(&mut self) {
         if self.staging { return; }
+        // inspect's requests on this unit that wait for the owner find it gone, one being served
+        // finishes first
+        crate::inspect::patches::Instruments::get(self, None).end();
         #[cfg(windows)]
         unsafe {
             os::win32::CloseHandle(self.end_event);
@@ -1197,7 +1230,7 @@ pub(crate) fn queue_pool_line() -> String { queue::pool_line() }
 /// A live session's O3 builds outline their patched path into a private part only with
 /// RELAX_OPT=+outline, and -outline keeps the in-function form (the differential's oracle).
 pub(super) fn outline_requested(options: &relax_session::Options) -> bool {
-    options.live && relax_backend::stats::opt_off(options, "+outline") && !relax_backend::stats::opt_off(options, "-outline")
+    live_inline_guards(options) && relax_backend::stats::opt_off(options, "+outline") && !relax_backend::stats::opt_off(options, "-outline")
 }
 
 #[derive(Default)]

@@ -77,24 +77,37 @@ unsafe fn byte_slice_eq(x: *const u8, y: *const u8, n: usize) -> bool {
     im::ptr_read(x.add(n - 8) as *const u64) == im::ptr_read(y.add(n - 8) as *const u64)
 }
 
+/// Whether two type arguments are one type, a constant of the instance.
+macro_rules! same_type {
+    ($a:ty, $b:ty) => {
+        im::type_id::<$a>() == im::type_id::<$b>() && im::type_id_hi::<$a>() == im::type_id_hi::<$b>()
+    };
+}
+
+#[inline]
 pub(crate) fn slice_eq<A: PartialEq<B>, B>(a: &[A], b: &[B]) -> bool {
     if a.len() != b.len() {
         return false;
     }
+    let (x, y) = (im::slice_ptr(a), im::slice_ptr(b));
+    // SAFETY: both slices hold a.len() elements. An integer, bool or char is equal exactly when
+    // its bytes are; a float is not (NaN, -0.0), and any other type may have padding or an
+    // `eq` of its own.
     unsafe {
-        let ida = (im::type_id::<A>(), im::type_id_hi::<A>());
-        let idb = (im::type_id::<B>(), im::type_id_hi::<B>());
-        if ida == idb
-            && (ida == (im::type_id::<u8>(), im::type_id_hi::<u8>())
-                || ida == (im::type_id::<i8>(), im::type_id_hi::<i8>())
-                || ida == (im::type_id::<bool>(), im::type_id_hi::<bool>()))
-        {
-            return byte_slice_eq(im::slice_ptr(a) as *const u8, im::slice_ptr(b) as *const u8, a.len());
+        if im::is_primitive_scalar::<A>() {
+            if same_type!(A, B) && !(same_type!(A, f32)) && !(same_type!(A, f64)) {
+                return byte_slice_eq(x as *const u8, y as *const u8, a.len() * crate::mem::size_of::<A>());
+            }
         }
+        elements_eq(x, y, a.len())
     }
+}
+
+/// # Safety: `x` and `y` are readable for `n` elements.
+unsafe fn elements_eq<A: PartialEq<B>, B>(x: *const A, y: *const B, n: usize) -> bool {
     let mut i = 0;
-    while i < a.len() {
-        if a[i] != b[i] {
+    while i < n {
+        if *im::ptr_add(x, i) != *im::ptr_add(y, i) {
             return false;
         }
         i += 1;

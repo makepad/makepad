@@ -12,7 +12,10 @@
 #   // corpus: aborts           the process aborts (SIGABRT) under rustc's build of the file and `makepad test` alike
 #   // corpus: env <K=V> ..     `makepad test` runs with those variables set
 #   // corpus: rustc-arch <a>   rustc's verdict is taken on <a> hosts only (core::arch::x86_64 is Relax's alone elsewhere)
-#   // corpus: relax-only <why> rustc cannot build it (a Relax-only std item): the JIT's verdict alone
+#   // corpus: relax-only <why> the JIT's verdict alone: rustc cannot build it (a Relax-only std item), or its own std
+#                               fails what the file checks
+#   // corpus: cargo <why>      no single-file program but a `[[test]]` of its package (Cargo.toml), which needs the
+#                               package's dependencies: `cargo test --test <name>` runs it here
 # The runners run with them: RUNNERS names each run.sh / run.py of the tests folders (and the few elsewhere) with
 # its arguments. OPEN names the files and runners that do not pass yet, each with its reason (`<name>@<uname -s>`:
 # on that system only). They run too, and one that passes is named so its entry can go; they fail nothing.
@@ -27,6 +30,7 @@ if [ $? -ne 0 ] || [ -n "$build" ]; then
   echo "corpus FAILED: building makepad failed or warned"; exit 1
 fi
 export J=${CARGO_TARGET_DIR:-$root/target}/host/makepad
+export root
 export T=libs/relax/compiler/tests
 export W=${CORPUS_DIR:-$root/target/corpus}
 export RV="$(rustc -V)"
@@ -49,6 +53,12 @@ export -f sources
 one() { # one <file, relative to $T>: writes $W/<name>.v, "ok" or the failure's lines
   local f=$T/$1 n out rc ed arch fails env got want key bin
   n=$(printf '%s' "${1%.rs}" | tr / _)
+  if grep -q '^// corpus: cargo ' "$f"; then
+    if out=$(CARGO_INCREMENTAL=0 cargo test --profile host -q --manifest-path "$root/Cargo.toml" -p relax-compiler --test "$n" 2>&1); then echo ok; else
+      echo "cargo:$n: cargo test --test $n fails:"; printf '%s\n' "$out" | tail -40
+    fi > "$W/$n.v"
+    return
+  fi
   ed=$(awk '!/^\/\//{exit} /^\/\/@ edition:/{print $3; exit}' "$f")
   fails=$(sed -n 's,^// corpus: fails ,,p' "$f" | head -1)
   env=$(sed -n 's,^// corpus: env ,,p' "$f" | head -1)
@@ -98,16 +108,21 @@ one() { # one <file, relative to $T>: writes $W/<name>.v, "ok" or the failure's 
 }
 export -f one
 # the runners, each in its own folder as `bash|python3 <file> <args>` (@J: the JIT, @D: a fresh folder of its own),
-# its exit status the verdict; `<file>:<tag>` names another run of a file. Paths are the tests folder's, or the
-# workspace root's (tools/). RUNNERS run in the pool with the files; ALONE's after them, one at a time (each
-# passes within a time: its program's tier-up, its exit or its signal's end).
+# its exit status the verdict; `<file>:<tag>` names another run of a file. @v2 runs it with RELAX_POOL_BACKEND=v2:
+# a runner that asks what the per-item stores linked does so on those (v1, its default), and runs again on the pool
+# for its results. Paths are the tests folder's, or the workspace root's (tools/). RUNNERS run in the pool with the
+# files; ALONE's after them, one at a time (each passes within a time: its program's tier-up, its exit or its
+# signal's end).
 RUNNERS="
 cache_warm_edit_ids/run.sh @J
+cache_warm_edit_ids/run.sh:v2 @v2 @J
 ../bench_rt/interp/unwind_cmp.py @J
 borrowck/run_live_regressions.sh @J
 cache_shared_apps/run.py @J
+cache_shared_apps/run.py:v2 @v2 @J
 relaxed/run.sh @J
 cache_items/run.py @J
+cache_items/run.py:v2 @v2 @J
 prepared_child/run.sh @J
 bin_tests/run.sh @J
 self_native/run.sh @J
@@ -180,26 +195,29 @@ test_bin_borrowck/run.sh @J
 test_compile_error/run.sh @J
 vendored/run.sh @J
 cache_prelink_reload/run.py --makepad @J
+cache_prelink_reload/run.py:v2 @v2 --makepad @J
 live_closure_app/run.py --makepad @J
 test_dep_borrowck/run.sh @J
 "
 ALONE="
 retired_stub_rearm/run.sh @J
 exit_persist/run.py @J
+exit_persist/run.py:v2 @v2 @J
 cache_warm_twin_tier/run.sh @J
+cache_warm_twin_tier/run.sh:v2 @v2 @J
 exit_compiling/run.sh @J
 signal_exit/run.sh @J
 "
 runner() { # runner <name> <args..>: writes $W/run/<name>.rc and .out
-  local name=$1 f=${1%%:*} n d p i a args=()
+  local name=$1 f=${1%%:*} n d p i a args=() pool=()
   shift
   n=$(printf '%s' "$name" | tr '/:.' '___')
   d=$W/run/$n.d
   : "${d:?}"; rm -rf "$d"; mkdir -p "$d"
-  for a in "$@"; do case $a in @J) args+=("$J") ;; @D) args+=("$d") ;; *) args+=("$a") ;; esac; done
+  for a in "$@"; do case $a in @J) args+=("$J") ;; @D) args+=("$d") ;; @v2) pool=(RELAX_POOL_BACKEND=v2) ;; *) args+=("$a") ;; esac; done
   case $f in tools/*) p=$root/$f ;; *) p=$root/$T/$f ;; esac
   case $f in *.py) i=python3 ;; *) i=bash ;; esac
-  (cd "${p%/*}" && MAKEPAD_HIDE_WINDOWS=1 MAKEPAD_MUTE=1 "$i" "$p" "${args[@]}") > "$W/run/$n.out" 2>&1 < /dev/null
+  (cd "${p%/*}" && env MAKEPAD_HIDE_WINDOWS=1 MAKEPAD_MUTE=1 "${pool[@]}" "$i" "$p" "${args[@]}") > "$W/run/$n.out" 2>&1 < /dev/null
   echo $? > "$W/run/$n.rc"
 }
 task() { # task f <file> | task r <runner> <args..>: runs it, its seconds in $W/t/

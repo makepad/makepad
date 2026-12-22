@@ -290,7 +290,7 @@ impl Part {
             for (key, proof) in keys {
                 if proof.is_some() && names.scope(&key).is_some() || bindings.confirmed(&key).is_some() { continue; }
                 if let Some(desc) = descriptors.get(&key) {
-                    if let (Source::Image(source), Some(id)) = (&page.source, stored_by(desc)) {
+                    if let (Source::Image(source), Some(id)) = (&page.source, desc.storage()) {
                         if !page.installed.contains(&key) {
                             self.data.entry(id).or_insert_with(|| Initializer::read(source, reader, id));
                         }
@@ -388,7 +388,7 @@ impl Edges {
                 }
                 self.defs.insert(d, bytes.clone());
             }
-            let Some(id) = stored_by(desc) else { continue };
+            let Some(id) = desc.storage() else { continue };
             if self.images.contains_key(&id) { continue; }
             let Source::Image(source) = source else {
                 let Source::Store(store) = source else { unreachable!() };
@@ -545,8 +545,7 @@ impl Page {
             || r.object_id != entry.object_id || r.fn_code_key != family || r.cert_digest != entry.cert_digest
             || (arch, stamp) != (r.target_arch, stamped.stamp) || !cert.matches_profile(&r)
             || !pool_runtime::host_features_current(r.target_arch, stamped.stamp)
-            || (u64::from(r.abi_flags) & !recorder.seal.feature_flags) != 0
-            || !r.reload_deps().map_err(|e| e.to_string())?.0.iter().eq(cert.reload_deps(sym)) {
+            || (u64::from(r.abi_flags) & !recorder.seal.feature_flags) != 0 {
             return Err("stale adoption record".into());
         }
         let calls = r.relocs.iter().filter(|r| matches!(r.role, RelocRole::Call | RelocRole::Body | RelocRole::Slot))

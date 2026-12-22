@@ -38,6 +38,31 @@ fn main(args: &[String]) -> i32 {
         opts.wasm.shared_max_pages = Some(65536);
         opts.wasm.import_memory = true;
     }
+    if std::env::var_os("RELAX_WASM_PROGRESS").is_some() {
+        use relax_compiler::run_state::{self, Event, Phase};
+        use std::time::{Duration, Instant};
+
+        println!("wasm-aot workspace");
+        // This command owns the process. Forward counts only, never item names or diagnostics.
+        run_state::set_observer(|event| {
+            let Event::Progress { domain: None, phase, done, total, .. } = event else { return };
+            match (phase, done, total) {
+                (Phase::Parse, Some(done), Some(total)) => {
+                    thread_local! { static LAST: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) }; }
+                    // At most 20 lines a second; the last crate is always said.
+                    if done == total || LAST.get().is_none_or(|at| at.elapsed() >= Duration::from_millis(50)) {
+                        println!("wasm-aot crates {done} {total}");
+                        LAST.set(Some(Instant::now()));
+                    }
+                }
+                (Phase::Parse, ..) => println!("wasm-aot loading"),
+                (Phase::Resolve, ..) => println!("wasm-aot resolve"),
+                (Phase::Typecheck, ..) => println!("wasm-aot check"),
+                (Phase::Link, ..) => println!("wasm-aot exports"),
+                _ => {}
+            }
+        });
+    }
     match compile_workspace_to_file(&args[1..], &opts, Path::new(output)) {
         Ok(stats) => {
             println!("Relax Wasm: {} bytes, {} functions, {} reused", stats.total, stats.fn_sizes.len(), stats.cached_functions);

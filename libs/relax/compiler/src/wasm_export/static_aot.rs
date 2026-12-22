@@ -71,6 +71,12 @@ impl Default for StaticWasmOptions {
     }
 }
 
+impl StaticWasmOptions {
+    fn optimize_loops(&self) -> bool {
+        self.opt_objective == OptObjective::SizeCompressed && self.module_inline && !self.memory64 && self.wasm.panic_abort
+    }
+}
+
 pub(super) fn configure(session: &mut crate::Session, opts: &StaticWasmOptions) -> Result<(), String> {
     if !crate::web::RUNTIME { return Err("unsupported Wasm compiler host".into()); }
     if crate::web32::on() { return Err("start a fresh compiler process after compiling wasm32".into()); }
@@ -236,6 +242,8 @@ pub(super) fn roots(prog: &Program, tcx: &crate::tcx::Tcx, root: u32, spec: &Roo
 mod packed;
 #[path = "graph.rs"]
 mod graph;
+#[path = "loop_opt/mod.rs"]
+mod loop_opt;
 #[path = "incremental.rs"]
 mod incremental;
 
@@ -278,6 +286,66 @@ fn canonicalize_statics(u: &mut Unit, cursor: &mut usize) {
     *cursor = end;
 }
 
+/// `wasm-aot <step> <done> <total>` lines for a build bar, about every 50 ms, under
+/// `RELAX_WASM_PROGRESS`. The workers of a parallel step share one: each counts its
+/// items and only a count that crosses a multiple of 64 reads the clock. A total of
+/// zero is unknown and the line carries the count alone.
+pub(super) struct Ticker {
+    step: String,
+    total: usize,
+    on: bool,
+    done: std::sync::atomic::AtomicUsize,
+    started: std::time::Instant,
+    /// Milliseconds after `started` of the last line.
+    told: std::sync::atomic::AtomicU64,
+}
+
+impl Ticker {
+    const EVERY_MS: u64 = 50;
+
+    /// Says the step began, at zero of `total`.
+    pub(super) fn new(step: impl Into<String>, total: usize) -> Self {
+        let t = Self { step: step.into(), total, on: std::env::var_os("RELAX_WASM_PROGRESS").is_some(),
+            done: Default::default(), started: std::time::Instant::now(), told: Default::default() };
+        t.tell(0);
+        t
+    }
+
+    pub(super) fn tick(&self) { self.add(1); }
+
+    pub(super) fn add(&self, n: usize) {
+        if !self.on { return; }
+        let before = self.done.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+        self.paced(before, before + n);
+    }
+
+    /// The count is at least `n`: for a step that knows its count between batches.
+    pub(super) fn reach(&self, n: usize) {
+        if !self.on { return; }
+        let before = self.done.fetch_max(n, std::sync::atomic::Ordering::Relaxed);
+        if n > before { self.paced(before, n); }
+    }
+
+    /// Says the count as it stands, however recent the last line.
+    pub(super) fn finish(&self) { self.tell(self.done.load(std::sync::atomic::Ordering::Relaxed)); }
+
+    fn paced(&self, before: usize, done: usize) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if before / 64 == done / 64 && done != self.total { return; }
+        let now = self.started.elapsed().as_millis() as u64;
+        let told = self.told.load(Relaxed);
+        if now < told + Self::EVERY_MS && done != self.total { return; }
+        // One worker of those that saw the same deadline says it.
+        if self.told.compare_exchange(told, now.max(told + 1), Relaxed, Relaxed).is_ok() { self.tell(done); }
+    }
+
+    fn tell(&self, done: usize) {
+        if !self.on { return; }
+        if self.total == 0 { println!("wasm-aot {} {done}", self.step); }
+        else { println!("wasm-aot {} {} {}", self.step, done.min(self.total), self.total); }
+    }
+}
+
 pub(super) fn link(u: &mut Unit, roots: BTreeMap<String, DefId>, opts: &StaticWasmOptions) -> Result<wasm::Output, String> {
     let started = std::time::Instant::now();
     let trace = std::env::var_os("RELAX_WASM_TIMES").is_some();
@@ -312,6 +380,7 @@ pub(super) fn link(u: &mut Unit, roots: BTreeMap<String, DefId>, opts: &StaticWa
     if let Some(cache) = &cache {
         if let Some(out) = cache.try_link(u, opts, diagnostics.as_ref(), phase) { return Ok(out); }
     }
+    phase("discover");
     let mut graph = graph::Graph::default();
     let mut data_seen = HashSet::new();
     let mut report = KernelAuditReport::default();
@@ -323,6 +392,8 @@ pub(super) fn link(u: &mut Unit, roots: BTreeMap<String, DefId>, opts: &StaticWa
     let mut lower_time = std::time::Duration::ZERO;
     let mut checkpoint = 0;
     let mut symbol_cursor = 0;
+    // The number of reachable bodies isn't known until discovery finishes.
+    let found = Ticker::new("functions", 0);
     // Runtime slot IDs are internal. Use first discovery in the optimized
     // graph for inlining and layout, independently of worker completion.
     while !work.is_empty() {
@@ -381,21 +452,17 @@ pub(super) fn link(u: &mut Unit, roots: BTreeMap<String, DefId>, opts: &StaticWa
         let options = &u.prog.session.options;
         let ro = super::ro_reader(u);
         wasm::parallel_mut(&mut batch, workers, |_, (id, f, check, node)| {
-            optimize_body(options, ro, f, opts.opt_objective);
+            optimize_static_body(options, ro, f, opts);
             *check = f.verify();
             *node = Some(graph::Node::pack(*id, f));
         });
-        let before = graph.order.len();
         for (id, f, check, node) in batch.drain(..) {
             check?;
             direct_calls(&f, &mut work);
             address_taken(u, [&f], &mut work, &mut data_seen);
             graph.insert(u, id, &f, node.unwrap());
         }
-        // The number of reachable bodies isn't known until discovery finishes.
-        if progress && graph.order.len() / 4096 != before / 4096 {
-            println!("wasm-aot functions {}", graph.order.len());
-        }
+        found.reach(graph.order.len());
         if graph.order.len() - checkpoint >= 32768 {
             if let Some(_guard) = crate::jit::front_try_write() {
                 // A closure can recover a retired parent through closure_parent_body.
@@ -405,7 +472,7 @@ pub(super) fn link(u: &mut Unit, roots: BTreeMap<String, DefId>, opts: &StaticWa
             }
         }
     }
-    if progress { println!("wasm-aot functions {}", graph.order.len()); }
+    found.finish();
     phase("closure");
     if trace {
         let bytes = graph.bytes();
@@ -431,11 +498,21 @@ pub(super) fn link(u: &mut Unit, roots: BTreeMap<String, DefId>, opts: &StaticWa
     if opts.opt_objective == OptObjective::SizeCompressed && opts.module_inline {
         let keep: Vec<_> = exports.iter().map(|r| r.1).collect();
         if let Some(c) = &mut cache { c.begin(u, &graph); }
-        graph.inline(u, &keep, workers, cache.as_mut(), phase);
-        if let Some(c) = &mut cache { c.snapshot(&graph, &exports); }
+        graph.inline(u, opts, &keep, workers, cache.as_mut(), phase);
+        if opts.optimize_loops() {
+            let ro = super::ro_reader(u);
+            let ro = cache.as_ref().map_or(ro, |c| c.reader(ro));
+            graph.optimize_loops(u, ro, workers, cache.is_some());
+            phase("loops");
+        }
+        if let Some(c) = &mut cache {
+            phase("optimized");
+            c.snapshot(&graph, &exports);
+        }
     }
     let ro = super::ro_reader(u);
     let ro = cache.as_ref().map_or(ro, |c| c.reader(ro));
+    phase("assemble");
     let (mut discovery, mut funcs) = graph.finish(workers);
     // The packed closure and per-level scratch no longer overlap ABI and emission.
     crate::memstat::release_unused_heap_pages();
@@ -445,9 +522,8 @@ pub(super) fn link(u: &mut Unit, roots: BTreeMap<String, DefId>, opts: &StaticWa
         address_taken(u, funcs.values().map(Box::as_ref), &mut keep, &mut HashSet::new());
         let keep = keep.into_iter().collect();
         if !opts.memory64 && opts.wasm.panic_abort {
-            let options = &u.prog.session.options;
             if let Some(c) = &mut cache { c.keep(&keep); }
-            super::abi_opt::promote(&mut funcs, &keep, 2, 3, |f| optimize_body(options, ro, f, opts.opt_objective));
+            promote(&u.prog.session.options, opts, &mut funcs, &keep, ro);
         }
         if opts.merge_similar {
             let mut next = u.fns.len() as u32;
@@ -461,10 +537,13 @@ pub(super) fn link(u: &mut Unit, roots: BTreeMap<String, DefId>, opts: &StaticWa
     if opts.merge_similar {
         discovery.extend(funcs.keys().copied().filter(|&id| id as usize >= u.fns.len()));
     }
+    let linked = Ticker::new("link", discovery.len());
     for &id in &discovery {
         funcs[&id].verify()?;
         module.reserve_func(id);
+        linked.tick();
     }
+    phase("data");
     for (name, id) in exports { module.export_func(id, &name); }
     let mut p = place_symbols(u, &mut module, discovery.iter().map(|id| &*funcs[id]), opts.wasm.panic_abort, opts.wasm.shared_max_pages.is_none())?;
     if let Some(path) = &opts.splash_record {
@@ -486,6 +565,7 @@ pub(super) fn link(u: &mut Unit, roots: BTreeMap<String, DefId>, opts: &StaticWa
         if let Some(c) = &mut cache { c.image(p.placed[&id], &bytes); }
         module.data_at(p.placed[&id], bytes);
     }
+    if opts.optimize_loops() { loop_opt::lower_copies(&mut funcs, &p.link)?; }
     for (id, f) in funcs { module.add_owned_func(id, *f); }
     // The module now owns the bodies inline. Release the old individual boxes.
     crate::memstat::release_unused_heap_pages();
@@ -681,6 +761,7 @@ fn lower_checked(u: &Unit, p: &mut Pending, opts: &StaticWasmOptions, diagnostic
     // Fold monomorphic branches before selecting the smaller
     // size-oriented pass sequence for the remaining graph.
     if !f.naked {
+        if opts.optimize_loops() { loop_opt::divide(&u.prog.session.options, &mut f); }
         passes::simplify(&u.prog.session.options, &mut f, None, true, true);
         passes::dce(&mut f);
     }
@@ -736,11 +817,26 @@ fn prepare(u: &Unit, id: u32, mut f: Func, opts: &StaticWasmOptions, diagnostics
     Ok(f)
 }
 
+fn promote(options: &crate::options::Options, opts: &StaticWasmOptions, funcs: &mut BTreeMap<u32, Box<Func>>,
+           keep: &HashSet<u32>, ro: passes::RoReader) {
+    super::abi_opt::promote(funcs, keep, 2, 3, |f| optimize_static_body(options, ro, f, opts));
+    if opts.optimize_loops() { loop_opt::finish(funcs); }
+}
+
 pub(super) fn optimize_body(options: &crate::options::Options, reader: passes::RoReader, f: &mut Func, objective: OptObjective) {
+    optimize_with(options, reader, f, objective, false);
+}
+
+fn optimize_static_body(options: &crate::options::Options, reader: passes::RoReader, f: &mut Func, opts: &StaticWasmOptions) {
+    optimize_with(options, reader, f, opts.opt_objective, opts.optimize_loops());
+}
+
+fn optimize_with(options: &crate::options::Options, reader: passes::RoReader, f: &mut Func, objective: OptObjective, loops: bool) {
     use relax_codegen::opt;
     if objective == OptObjective::Speed {
         opt::opt_with_objective(options, f, objective);
     } else {
+        if loops { loop_opt::divide(options, f); }
         let ro = Some(reader);
         super::resolve_fn_addresses(reader, f);
         opt::opt_with_objective_ro(options, f, objective, ro);
@@ -748,17 +844,19 @@ pub(super) fn optimize_body(options: &crate::options::Options, reader: passes::R
             opt::simplify_with_objective(options, f, ro, true, true, objective);
         }
     }
+    if loops {
+        // Expose comparisons and rotates before assigning inline prices.
+        if f.blocks.len() > 1 && opt::inst_count(f) < 120 && opt::fold_small_sets(f) {
+            passes::simplify(options, f, Some(reader), true, true);
+        }
+        if f.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i, Inst::IBin(relax_backend::rir::IOp::Or, ..))) {
+            passes::combine_rotates(f);
+        }
+    }
     passes::live_dce(f);
     passes::dce(f);
     passes::relayout(f);
     if objective != OptObjective::Speed { passes::compact_vregs(f); }
-    // A module retains the surviving instructions until link. Drop the
-    // spare capacity left by DCE and block merging between passes.
-    for block in &mut f.blocks {
-        block.insts.shrink_to_fit();
-        block.pos.shrink_to_fit();
-    }
-    f.blocks.shrink_to_fit();
 }
 
 fn count(input: &mut &[u8]) -> Result<usize, String> {

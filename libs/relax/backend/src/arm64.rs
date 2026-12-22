@@ -5,7 +5,8 @@
 //! ABI (Relax's own = AAPCS64 for host calls): int args x0-x7, float args v0-v7,
 //! int returns x0 x1, float returns v0 v1. Callee-saved x19-x28 and the low 64 bits
 //! of v8-v15. x18 is the platform register on Darwin and never touched. Frame
-//! pointers always on: every function stores its frame record (x29, x30) at x29.
+//! pointers always on: a function stores its frame record (x29, x30) at x29 before it calls
+//! (arm64/late.rs: not before the blocks that need the frame).
 //! Scratch, never allocated: x14 x15 (operands), x16 (call targets, immediates),
 //! x17 (address offsets), v29 v30 v31.
 //!
@@ -27,6 +28,8 @@ use relax_base::fxhash::HashMap as FxHashMap;
 // NEON vector instruction words (.4s / .16b forms; registers or-ed in by the emitters)
 #[path = "fast_emit_arm64.rs"]
 mod fast_emit;
+#[path = "arm64/late.rs"]
+mod late;
 
 mod v4s {
     pub const FADD: u32 = 0x4E20_D400;
@@ -107,6 +110,7 @@ pub fn reg_config() -> RegConfig {
         remat_cost: arm64_remat_cost,
         float_windows: true,
         defers: arm64_defers,
+        pair_cells: true,
     }
 }
 
@@ -143,7 +147,7 @@ fn keeps_flags(i: &Inst) -> bool {
 }
 
 /// RegConfig::defers: the pairs the block loop emits at the second instruction's position --
-/// a constant shift into the next add / sub / and / orr / eor (shifted_operand), a 64-bit multiply
+/// a constant shift into arithmetic or a field extraction (shifted_operand), a 64-bit multiply
 /// into the next add / sub or indexed access (mul_add), a byte / bit reverse into the next
 /// right shift by 32 / 48 (narrow_bswap), and `t = x & K; c = t ==/!= 0` before a branch on c (the
 /// tst). The first result is read only by the second. The emitter's own conditions (flags, bounds,
@@ -166,11 +170,14 @@ fn arm64_defers(b: &Block, k: usize, uses: &[u32]) -> bool {
     }
     let next = &b.insts[k + 1];
     match b.insts[k] {
+        Inst::IBinI(IOp::Shr, U64, t, a, 32..=63) if a != t && once(t)
+            && matches!(*next, Inst::IBin(IOp::And | IOp::Or | IOp::Xor, U32, _, x, y) if (x == t) != (y == t)) => true,
         Inst::IBinI(IOp::Rotl, it, t, _, k) if once(t) && rotated_operand(it, k).is_some() => match *next {
             Inst::IBin(IOp::And | IOp::Or | IOp::Xor, n, _, x, y) => rotated_width(it, n) && (y == t) != (x == t),
             _ => false,
         },
-        Inst::IBinI(IOp::Shl | IOp::Shr, it, t, _, sh) if (it.bits == 64 || it == U32) && (1..i64::from(it.bits)).contains(&sh) && once(t) => match *next {
+        Inst::IBinI(op @ (IOp::Shl | IOp::Shr), it, t, _, sh) if (it.bits == 64 || it == U32) && (1..i64::from(it.bits)).contains(&sh) && once(t) => match *next {
+            Inst::Conv(Conv::IntToInt(dst), _, x) => op == IOp::Shr && x == t && sh + i64::from(dst.bits) <= i64::from(it.bits),
             Inst::IBin(IOp::Add | IOp::Sub | IOp::And | IOp::Or | IOp::Xor, n, _, x, y) if rotated_width(it, n) && y == t && x != t => true,
             Inst::IBin(IOp::Add | IOp::And | IOp::Or | IOp::Xor, n, _, x, y) if rotated_width(it, n) && x == t && y != t => true,
             _ => false,
@@ -706,6 +713,11 @@ impl Asm {
     fn ldp_post(&mut self, t1: u8, t2: u8, n: u8, off: i32) {
         self.e(0xA8C0_0000 | (((off / 8) as u32) & 0x7f) << 15 | (t2 as u32) << 10 | (n as u32) << 5 | t1 as u32);
     }
+    /// ldp / stp q t1, t2, [xn], #32
+    fn pair_q_post(&mut self, load: bool, t1: u8, t2: u8, n: u8) {
+        let op = if load { 0xACC0_0000 } else { 0xAC80_0000 };
+        self.e(op | 2 << 15 | (t2 as u32) << 10 | (n as u32) << 5 | t1 as u32);
+    }
     fn stp(&mut self, fp: bool, t1: u8, t2: u8, n: u8, off: i32) {
         let op = if fp { 0x6D00_0000 } else { 0xA900_0000 };
         self.e(op | (((off / 8) as u32) & 0x7f) << 15 | (t2 as u32) << 10 | (n as u32) << 5 | t1 as u32);
@@ -873,7 +885,7 @@ fn vimm(bits: u32) -> Option<u32> {
 /// cmp_imm)?
 fn imm_fits(i: &Inst) -> bool {
     match *i {
-        Inst::ICmpI(_, _, _, _, v) => (-4095..4096).contains(&v),
+        Inst::ICmpI(_, _, _, _, v) => (-4095..4096).contains(&v) || imm_page(v),
         Inst::IBinI(op, it, _, _, v) => match op {
             IOp::Add | IOp::Sub if it == U32 => v.unsigned_abs() < 4096,
             IOp::Add | IOp::Sub => v.unsigned_abs() < (1 << 24),
@@ -888,6 +900,11 @@ fn imm_fits(i: &Inst) -> bool {
         },
         _ => true,
     }
+}
+
+/// An add / sub / compare immediate in its shifted form: +-(1..4096) << 12.
+fn imm_page(v: i64) -> bool {
+    v & 0xfff == 0 && v != 0 && v.unsigned_abs() < 1 << 24
 }
 
 /// x * v as one shifted add or subtract: v = 2^k + 1 -> (k, true) `add d, x, x, lsl k`;
@@ -1065,6 +1082,8 @@ struct Gen<'a> {
     /// isel_flags(options) & A64_FCONST: float constants by fmov #imm / literal loads
     fconst_isel: bool,
     qcopy: bool,
+    /// two save cells per instruction (RELAX_OPT=-savepair: off)
+    pair_cells: bool,
     /// the block ends `t = x & K; t ==/!= 0; branch`: emitted as tst x, #K (the And skipped)
     test_fuse: Option<(VReg, i64)>,
     /// the compare whose flags the selects right after it read (csel / fcsel on the condition, no
@@ -1161,14 +1180,20 @@ struct Gen<'a> {
     /// a register nothing else in the function touches, holding the domain base instead of the
     /// frame word (pick_dom_reg)
     dom_reg: Option<u8>,
-    /// no frame record and no frame (frameless_leaf)
+    /// no frame record and no frame anywhere (`late`: bare blocks only)
     frameless: bool,
+    /// the code being emitted runs with the frame made (always, without a `late` frame)
+    framed: bool,
+    /// the blocks that run before the frame exists (empty: it is made at the start)
+    late: late::Late,
+    /// per block, where bare blocks branch to it (`late`; block_pos: where framed ones do)
+    bare_pos: Vec<usize>,
     /// the inline TLS reads call `tls_slow` from a stub after the body (tls_cold_stubs): a
     /// `cbz` reaches it (+-1 MB), so a small function only
     cold_tls: bool,
     /// those reads: (the cbz to the stub, a second one of a two-load key, where the stub
-    /// branches back to)
-    tls_cold: Vec<(usize, Option<usize>, usize)>,
+    /// branches back to, whether the frame is made there)
+    tls_cold: Vec<(usize, Option<usize>, usize, bool)>,
     relocs: Vec<RelocAt>,
     part_calls: Vec<u32>,
     text_words: usize,
@@ -1456,10 +1481,8 @@ impl<'a> Gen<'a> {
     }
     /// Alloc::entry_saves at a preheader's terminator: registers into their save slots.
     fn entry_saves(&mut self, p: u32) {
-        for k in self.al.entry_saves.span(p) {
-            let (v, slot) = *self.al.entry_saves.item(k);
-            self.save_restore(v, slot, true);
-        }
+        let saves: Vec<(VReg, i32)> = self.al.entry_saves.span(p).map(|k| *self.al.entry_saves.item(k)).collect();
+        self.save_cells(&saves, true);
     }
     /// A window that starts at this definition (def windows, regions over redefining blocks)
     /// holds the result: computed elsewhere (a scratch), it is copied there.
@@ -1682,29 +1705,24 @@ impl<'a> Gen<'a> {
         self.cret_buf = frame - cret_fp;
         self.stage = frame - stage_fp;
 
-        // (a long function has no frameless form: only a cold stub's frame record keeps lr
+        self.tail = if self.f.naked { Vec::new() } else { crate::tail::sibling_calls(options, self.f, &reach, crate::tail::Arch::Arm64) };
+        self.thru_blocks(options, &reach);
+        // (a long function has its frame from the start: only a cold stub's frame record keeps lr
         // across `tls_slow`, and its cbz must reach)
-        self.frameless = frame == 0 && !self.long && self.frameless_leaf(options, &reach);
-        self.cold_tls = !self.long && (self.frameless || self.f.blocks.iter().map(|b| b.insts.len()).sum::<usize>() < 2000);
+        let late = self.late_frame(options, &reach);
+        let is_late = late.is_some();
+        self.late = late.unwrap_or_default();
+        self.frameless = is_late && self.late.state.iter().all(|s| s & late::FRAMED == 0);
+        self.cold_tls = !self.long && (is_late || self.f.blocks.iter().map(|b| b.insts.len()).sum::<usize>() < 2000);
 
-        // prologue (a naked fn is its asm block only; a frameless leaf has none)
+        // prologue (a naked fn is its asm block only; a late frame is made on the way into the
+        // blocks that need it)
         if !self.f.naked {
-            if !self.frameless {
-                self.a.stp_pre(FP, LR, SP, -16);
-                self.a.mov_sp(FP, SP);
-                self.stack_probe(frame);
-                self.a.add_any(SP, SP, -frame);
+            if is_late {
+                self.set_framed(false);
+            } else {
+                self.make_frame();
             }
-            self.callee_saves(true);
-            // (ip0: no argument; ldst's far offsets take ip1)
-            for (start, align, cell) in self.realign.clone() {
-                let k = align.trailing_zeros();
-                self.a.add_any(IP0, SP, start + align as i64 - 1);
-                self.a.ubfm(IP0, IP0, k, 63);
-                self.a.ubfm(IP0, IP0, 64 - k, 63 - k);
-                self.a.ldst(STRX, 8, IP0, SP, cell);
-            }
-            self.tail = crate::tail::sibling_calls(options, self.f, &reach, crate::tail::Arch::Arm64);
             if self.dom_read.first() == Some(&true) {
                 self.dom_base();
             }
@@ -1718,24 +1736,35 @@ impl<'a> Gen<'a> {
         let nb = self.f.blocks.len();
         self.block_pos.clear();
         self.block_pos.resize(nb, 0);
+        self.bare_pos.clear();
         self.next_block.clear();
         self.next_block.resize(nb, u32::MAX);
         self.counted = crate::profile::has_counts(self.f);
-        let mut prev: Option<usize> = None;
-        for bi in 0..nb {
-            if reach[bi] {
-                if let Some(p) = prev {
-                    self.next_block[p] = bi as u32;
-                }
-                prev = Some(bi);
+        let (order, enter_stubs) = if is_late {
+            self.bare_pos.resize(nb, 0);
+            self.late_order()
+        } else {
+            ((0..nb as u32).filter(|b| reach[*b as usize]).map(|b| (b, late::FRAMED)).collect(), Vec::new())
+        };
+        for (k, &(bi, form)) in order.iter().enumerate() {
+            let bi = bi as usize;
+            // the block this one falls through into: the next one, where its code starts for a
+            // branch from this one's state
+            self.next_block[bi] = match order.get(k + 1) {
+                Some(&(t, f)) if (form == late::BARE) != (f == late::FRAMED) => t,
+                _ => u32::MAX,
+            };
+            if form == late::BARE {
+                self.set_framed(false);
+                self.bare_pos[bi] = self.a.pos();
+            } else if form & late::ENTERED != 0 {
+                self.set_framed(false);
+                self.bare_pos[bi] = self.a.pos();
+                self.enter_late();
+            } else {
+                self.set_framed(true);
             }
-        }
-        self.thru_blocks(options, &reach);
-        for bi in 0..nb {
             self.block_pos[bi] = self.a.pos();
-            if !reach[bi] {
-                continue;
-            }
             // a region's register home on the way out of the region (Alloc::exit_stores)
             self.exit_stores(self.al.block_start[bi]);
             if bi != 0 && self.dom_read.get(bi) == Some(&true) {
@@ -1747,7 +1776,7 @@ impl<'a> Gen<'a> {
             self.bypass_here = self.bypass && (b.count > 0.0 || self.f.blocks[0].count <= 0.0);
             // the compare the branch reads (fused into cmp + b.cond): the instructions before it
             // (-fuse: a compare made for the branch is a bool the branch tests)
-            let (bcmp, mut ne) = match regalloc::branch_compare(b, &self.al.uses) {
+            let (mut bcmp, mut ne) = match regalloc::branch_compare(b, &self.al.uses) {
                 (Some(c), ne) if ne == n || isel_flags(options) & A64_FUSE != 0 => (Some(c), ne),
                 _ => (None, n),
             };
@@ -1980,6 +2009,20 @@ impl<'a> Gen<'a> {
                     }
                     break;
                 }
+                // Equality on a high field is unchanged by sign-extending both sides.
+                // A constant near its upper limit then fits CMN. Change the comparison
+                // only here, when the shift itself survived any preceding fusion.
+                if let (&Inst::IBinI(IOp::Shr, U64, t, x, sh), Some(Cmp::K(c @ (Cond::Eq | Cond::Ne), signed, v, k))) = (inst, bcmp) {
+                    if ii + 1 == n && t == v && t != x && self.al.uses[t.0 as usize] == 1
+                        && (1..64).contains(&sh) && k > 4095 && isel_flags(options) & A64_FUSE != 0 {
+                        let size = 1u64 << (64 - sh);
+                        if let Some(delta) = size.checked_sub(k as u64).filter(|d| (1..=4095).contains(d)) {
+                            self.ibin_imm(IOp::Shr, I64, t, x, sh);
+                            bcmp = Some(Cmp::K(c, signed, t, -(delta as i64)));
+                            continue;
+                        }
+                    }
+                }
                 self.ovf_form = self.ovf_op.is_some() && ii + 1 == ne;
                 self.inst(options, inst);
                 self.ovf_form = false;
@@ -2018,6 +2061,15 @@ impl<'a> Gen<'a> {
             self.term(&b.term, bi, bcmp);
         }
         self.bypass_here = false;
+        for b in enter_stubs {
+            self.set_framed(false);
+            self.bare_pos[b as usize] = self.a.pos();
+            self.enter_late();
+            let p = self.a.b();
+            self.fixups.push((p, b));
+        }
+        // (the landing stubs reload with the frame)
+        self.set_framed(true);
         if crate::rir::unwind_stats_on() {
             // bytes of blocks only reachable through unwind edges (cleanup pads)
             let nb = self.f.blocks.len();
@@ -2060,9 +2112,7 @@ impl<'a> Gen<'a> {
                 continue;
             }
             let stub = self.a.pos();
-            for (v, slot) in &reload {
-                self.save_restore(*v, *slot, false);
-            }
+            self.save_cells(&reload, false);
             let p = self.a.b();
             self.fixups.push((p, pad));
             unwind_tab.push(((ret * 4) as u32, (stub * 4) as u32));
@@ -2074,14 +2124,14 @@ impl<'a> Gen<'a> {
         // drained in place: the emptied buffer stays the thread's (EmitScratch)
         let mut kept = std::mem::take(&mut self.fixups);
         for (at, t) in kept.drain(..) {
-            let target = self.block_pos[t as usize];
+            let target = self.placed(t);
             self.a.patch(at, target);
         }
         if self.fixups.capacity() == 0 {
             self.fixups = kept;
         }
         for (at, start, t) in std::mem::take(&mut self.jt_fix) {
-            let rel = (self.block_pos[t as usize] as i64 - start as i64) * 4;
+            let rel = (self.placed(t) as i64 - start as i64) * 4;
             self.a.w[at] = rel as i32 as u32;
         }
         self.tls_cold_stubs();
@@ -2409,12 +2459,7 @@ impl<'a> Gen<'a> {
     fn c_call(&mut self, c: &Callee, sig: &CSig, args: &[VReg], rets: &[VReg]) {
         let plan = cabi::plan(sig, sig.conv.target());
         let saves = self.al.saves.get(&self.cur_pos).cloned().unwrap_or_default();
-        for (v, slot) in &saves {
-            // Alloc::save_skip: the slot already holds it / nobody reads the register
-            if !self.al.save_skip.contains(&(self.cur_pos, v.0)) {
-                self.save_restore(*v, *slot, true);
-            }
-        }
+        self.call_saves(&saves, true);
         let has_ret = sig.ret.is_some();
         let cargs = if has_ret { &args[1..] } else { args };
         let st = self.stage;
@@ -2528,12 +2573,7 @@ impl<'a> Gen<'a> {
             }
         }
         self.moves(&mv);
-        for (v, slot) in &saves {
-            // Alloc::restore_skip: the slot already holds it / nobody reads the register
-            if !self.al.restore_skip.contains(&(self.cur_pos, v.0)) {
-                self.save_restore(*v, *slot, false);
-            }
-        }
+        self.call_saves(&saves, false);
         if let RetPlan::Parts(parts) = &plan.ret {
             self.a.ldst(LDRX, 8, S0, SP, st);
             for (j, pt) in parts.iter().enumerate() {
@@ -2784,7 +2824,7 @@ impl<'a> Gen<'a> {
         if self.cold_tls {
             let p = self.a.cbz(IP0);
             let back = self.a.pos();
-            self.tls_cold.push((p, none, back));
+            self.tls_cold.push((p, none, back, self.framed));
             return;
         }
         let p = self.a.cbnz(IP0);
@@ -2807,21 +2847,21 @@ impl<'a> Gen<'a> {
     }
 
     /// The `tls_slow` calls of the inline TLS reads (tls_block_ip0, `cold_tls`), after the body: a
-    /// thread runs one at most once. A frameless function's stub makes a frame record around its
+    /// thread runs one at most once. A stub of code without the frame makes a frame record around its
     /// call, which keeps lr (its return address) and the caller in a stack walk.
     fn tls_cold_stubs(&mut self) {
-        for (p, none, back) in std::mem::take(&mut self.tls_cold) {
+        for (p, none, back, framed) in std::mem::take(&mut self.tls_cold) {
             let at = self.a.pos();
             self.a.patch(p, at);
             if let Some(none) = none {
                 self.a.patch(none, at);
             }
-            if self.frameless {
+            if !framed {
                 self.a.stp_pre(FP, LR, SP, -16);
                 self.a.mov_sp(FP, SP);
             }
             self.tls_slow_call();
-            if self.frameless {
+            if !framed {
                 self.a.ldp_post(FP, LR, SP, 16);
             }
             let j = self.a.b();
@@ -2886,39 +2926,6 @@ impl<'a> Gen<'a> {
         let r = (19..=28).rev().find(|r| busy & (1 << r) == 0 && !self.al.used_callee_int.contains(r))?;
         self.al.used_callee_int.push(r);
         Some(r)
-    }
-
-    /// A function that needs no frame, as x64's `frameless_leaf`: no frame bytes (no slots, spills
-    /// or call staging), no callee-saved register, no call of any kind (Call, Invoke, Resume,
-    /// TlsAddr), a domain base only in a register (its TLS read's cold stub makes its own frame
-    /// record), no stack or C-ABI parameters, and no loop. lr holds its return address throughout
-    /// and x29 stays the caller's frame record: it is never mid-call, so an unwind never walks
-    /// through it, and a frame walk finds its caller in lr only. RELAX_OPT=-frameless: always a
-    /// frame.
-    fn frameless_leaf(&self, options: &relax_session::Options, reach: &[bool]) -> bool {
-        if crate::stats::opt_off(options, "-frameless") || self.f.naked || !self.al.used_callee_int.is_empty() || !self.al.used_callee_flt.is_empty() || self.cplan.is_some() || self.f.cabi.is_some() || (!self.dom_read.is_empty() && self.dom_reg.is_none()) {
-            return false;
-        }
-        let (mut ni, mut nf) = (0, 0);
-        for p in &self.f.params {
-            match self.cls(*p) {
-                Cls::I => ni += 1,
-                Cls::F32 | Cls::F64 => nf += 1,
-                _ => return false,
-            }
-        }
-        if ni > INT_ARGS || nf > FLT_ARGS {
-            return false;
-        }
-        for (bi, b) in self.f.blocks.iter().enumerate() {
-            if !reach[bi] {
-                continue;
-            }
-            if matches!(b.term, Term::Invoke(..) | Term::Resume) || b.insts.iter().any(|i| matches!(i, Inst::Call(..) | Inst::TlsAddr(..))) {
-                return false;
-            }
-        }
-        !regalloc::has_dfs_back_edge(self.f, reach)
     }
 
     /// d = this thread's thread-local block + off.
@@ -3032,6 +3039,51 @@ impl<'a> Gen<'a> {
     // ---- 128-bit vectors (NEON, 4S lanes)
 
     /// q register t <-> [n + off] (any offset; x17 for far ones)
+    /// The saves (or restores) around the call at the current position, but those whose cell
+    /// already holds the value (Alloc::save_skip) or whose register nobody reads (restore_skip).
+    fn call_saves(&mut self, saves: &[(VReg, i32)], save: bool) {
+        let skip = if save { &self.al.save_skip } else { &self.al.restore_skip };
+        let moved: Vec<(VReg, i32)> = saves.iter().copied().filter(|(v, _)| !skip.contains(&(self.cur_pos, v.0))).collect();
+        self.save_cells(&moved, save);
+    }
+
+    /// Registers to (or from) their save cells: two of one file in adjacent 8-byte cells in one
+    /// stp / ldp, off sp or, in a frame past its reach, off fp.
+    fn save_cells(&mut self, saves: &[(VReg, i32)], save: bool) {
+        // (float?, sp offset, register, value, cell), copies sharing a register once
+        let mut words: Vec<(bool, i64, u8, VReg, i32)> = Vec::with_capacity(saves.len());
+        for &(v, slot) in saves {
+            match self.al.loc[v.0 as usize] {
+                Loc::Reg(r) => words.push((false, self.spill_sp(slot), r, v, slot)),
+                Loc::Flt(x) if self.f.vregs[v.0 as usize].spill_bytes() == 8 => words.push((true, self.spill_sp(slot), x, v, slot)),
+                _ => self.save_restore(v, slot, save),
+            }
+        }
+        words.sort_unstable_by_key(|w| (w.0, w.1, w.2, w.3.0));
+        words.dedup_by_key(|w| (w.0, w.1, w.2));
+        let reach = -512..=504;
+        let mut rest = words.as_slice();
+        while let [first, tail @ ..] = rest {
+            let &(fp, off, r, v, slot) = first;
+            rest = tail;
+            if let [(fp2, off2, r2, ..), after @ ..] = tail {
+                let base = if reach.contains(&off) { Some((SP, off)) } else { Some((FP, off - self.frame)).filter(|b| reach.contains(&b.1)) };
+                if let (Some((base, at)), true) = (base, fp == *fp2 && off + 8 == *off2 && r != *r2 && self.pair_cells) {
+                    let p = self.a.pos();
+                    if save {
+                        self.a.stp(fp, r, *r2, base, at as i32);
+                    } else {
+                        self.a.ldp(fp, r, *r2, base, at as i32);
+                    }
+                    self.a.neutral(p);
+                    rest = after;
+                    continue;
+                }
+            }
+            self.save_restore(v, slot, save);
+        }
+    }
+
     /// Saves (or restores) a caller-saved register's value around a call: 16 bytes for a vector.
     fn save_restore(&mut self, v: VReg, slot: i32, save: bool) {
         let off = self.spill_sp(slot);
@@ -3141,11 +3193,7 @@ impl<'a> Gen<'a> {
     /// among inputs and drained first among outputs.
     fn asm_block(&mut self, b: &AsmBlock, args: &[VReg], rets: &[VReg]) {
         let saves = self.al.saves.get(&self.cur_pos).cloned().unwrap_or_default();
-        for (v, slot) in &saves {
-            if !self.al.save_skip.contains(&(self.cur_pos, v.0)) {
-                self.save_restore(*v, *slot, true);
-            }
-        }
+        self.call_saves(&saves, true);
         let scratch = |r: crate::asm::PReg| if r.vec { r.n == FS0 || r.n == FS1 || r.n == FS2 } else { matches!(r.n, S0 | S1 | IP0 | IP1) };
         let mut order: Vec<usize> = (0..args.len()).collect();
         order.sort_by_key(|&k| (scratch(b.ins[k]), !b.ins[k].vec && b.ins[k].n == IP1));
@@ -3222,11 +3270,7 @@ impl<'a> Gen<'a> {
                 self.fin_i(v, x);
             }
         }
-        for (v, slot) in &saves {
-            if !self.al.restore_skip.contains(&(self.cur_pos, v.0)) {
-                self.save_restore(*v, *slot, false);
-            }
-        }
+        self.call_saves(&saves, false);
     }
 
     fn vmov(&mut self, d: u8, n: u8) {
@@ -4136,12 +4180,42 @@ impl<'a> Gen<'a> {
         if self.al.uses[t.0 as usize] != 1 || isel_flags(options) & A64_FUSE == 0 {
             return None;
         }
+        // The extracted field ends before any fill bits from the shift.
+        if let Inst::Conv(Conv::IntToInt(dst), d, x) = *next {
+            let end = k + u32::from(dst.bits);
+            if x != t || !matches!(kind, 1 | 2) || end > u32::from(it.bits) || end == k {
+                return None;
+            }
+            if emit {
+                let ra = self.use_i(a, S0);
+                let rd = self.def_i(d, S0);
+                if dst.signed {
+                    self.a.sbfm(rd, ra, k, end - 1);
+                } else {
+                    self.a.ubfm(rd, ra, k, end - 1);
+                }
+                self.fin_i(d, rd);
+            }
+            return Some(());
+        }
         let (op, n, d, x) = match next {
             Inst::IBin(op @ (IOp::Add | IOp::Sub | IOp::And | IOp::Or | IOp::Xor), it, d, x, y) if *y == t && *x != t => (*op, *it, *d, *x),
             Inst::IBin(op @ (IOp::Add | IOp::And | IOp::Or | IOp::Xor), it, d, x, y) if *x == t && *y != t => (*op, *it, *d, *y),
             _ => return None,
         };
-        if !rotated_width(it, n) || kind == 3 && !matches!(op, IOp::And | IOp::Or | IOp::Xor) {
+        if !rotated_width(it, n) {
+            // LSR by at least 32 clears the high word. The X form must still
+            // produce the zero-extended result of the original W operation.
+            if it != U64 || n != U32 || kind != 1 || k < 32 || a == t {
+                return None;
+            }
+            match op {
+                IOp::And => {}
+                IOp::Or | IOp::Xor if (1..=32).contains(&self.zero_above(x)) => {}
+                _ => return None,
+            }
+        }
+        if kind == 3 && !matches!(op, IOp::And | IOp::Or | IOp::Xor) {
             return None;
         }
         let base = match op {
@@ -4407,10 +4481,8 @@ impl<'a> Gen<'a> {
         if vec { self.used_features |= IrFeature::SimdV256.bit(); }
         if vec && rb.0 != SP && rb.1 == 0 {
             if let Some(k) = self.post_add(options, bi, ii, limit, base, rb.0) {
-                // ldp / stp q t1, t2, [xb], #32
                 self.post_skip.push(k);
-                let post = if load { 0xACC0_0000 } else { 0xAC80_0000 };
-                self.a.e(post | 2 << 15 | (t2 as u32) << 10 | (rb.0 as u32) << 5 | t1 as u32);
+                self.a.pair_q_post(load, t1, t2, rb.0);
                 return Some(());
             }
         }
@@ -4610,6 +4682,9 @@ impl<'a> Gen<'a> {
         } else if (-4095..0).contains(&v) {
             // cmn xn, #-imm
             self.a.e(0xB100_001F | ((-v) as u32) << 10 | (ra as u32) << 5);
+        } else if imm_page(v) {
+            // cmp / cmn xn, #imm, lsl 12
+            self.a.e(if v < 0 { 0xB140_001F } else { 0xF140_001F } | (v.unsigned_abs() >> 12 << 10) as u32 | (ra as u32) << 5);
         } else {
             self.a.mov_imm(S1, v);
             self.a.cmp(ra, S1);
@@ -4664,6 +4739,14 @@ impl<'a> Gen<'a> {
         self.thru.get(b as usize).copied().unwrap_or(b)
     }
 
+    /// Block b as a branch target of the code being emitted, and where such a target is placed.
+    fn from_here(&self, b: u32) -> u32 {
+        if self.framed { b } else { b | late::FROM_BARE }
+    }
+    fn placed(&self, t: u32) -> usize {
+        if t & late::FROM_BARE != 0 { self.bare_pos[(t & !late::FROM_BARE) as usize] } else { self.block_pos[t as usize] }
+    }
+
     /// A conditional branch to a block: short (imm19), or in long mode the inverted condition
     /// skipping a `b` to the block.
     fn cond_branch(&mut self, c: CondBr, target: u32) {
@@ -4676,7 +4759,7 @@ impl<'a> Gen<'a> {
                 CondBr::Tz(r, bit) => self.a.tbz(false, r, bit),
                 CondBr::Tnz(r, bit) => self.a.tbz(true, r, bit),
             };
-            self.fixups.push((p, target));
+            self.fixups.push((p, self.from_here(target)));
             return;
         }
         let skip = match c {
@@ -4686,7 +4769,7 @@ impl<'a> Gen<'a> {
             CondBr::Tz(..) | CondBr::Tnz(..) => unreachable!("tbz is not used in long mode"),
         };
         let p = self.a.b();
-        self.fixups.push((p, target));
+        self.fixups.push((p, self.from_here(target)));
         let here = self.a.pos();
         self.a.patch(skip, here);
     }
@@ -4723,7 +4806,7 @@ impl<'a> Gen<'a> {
         let target = self.thru(target);
         if self.thru(self.next_block[bi]) != target {
             let p = self.a.b();
-            self.fixups.push((p, target));
+            self.fixups.push((p, self.from_here(target)));
         }
     }
 
@@ -4762,11 +4845,29 @@ impl<'a> Gen<'a> {
         self.a.ret();
     }
 
-    /// The epilogue up to its `ret`: callee-saved registers back, the frame record popped (a
-    /// frameless function has neither).
+    /// The prologue up to the parameters: the frame record, the frame, the callee-saved registers
+    /// and the aligned storages' addresses.
+    fn make_frame(&mut self) {
+        self.a.stp_pre(FP, LR, SP, -16);
+        self.a.mov_sp(FP, SP);
+        self.stack_probe(self.frame);
+        self.a.add_any(SP, SP, -self.frame);
+        self.callee_saves(true);
+        // (ip0: no argument; ldst's far offsets take ip1)
+        for (start, align, cell) in self.realign.clone() {
+            let k = align.trailing_zeros();
+            self.a.add_any(IP0, SP, start + align as i64 - 1);
+            self.a.ubfm(IP0, IP0, k, 63);
+            self.a.ubfm(IP0, IP0, 64 - k, 63 - k);
+            self.a.ldst(STRX, 8, IP0, SP, cell);
+        }
+    }
+
+    /// The epilogue up to its `ret`: callee-saved registers back, the frame record popped (code
+    /// that runs without the frame has neither).
     fn frame_exit(&mut self) {
-        self.callee_saves(false);
-        if !self.frameless {
+        if self.framed {
+            self.callee_saves(false);
             self.a.mov_sp(SP, FP);
             self.a.ldp_post(FP, LR, SP, 16);
         }
@@ -4913,7 +5014,7 @@ impl<'a> Gen<'a> {
                 for &t in &tab.targets {
                     let at = self.a.pos();
                     self.a.e(0);
-                    self.jt_fix.push((at, start, self.thru(t)));
+                    self.jt_fix.push((at, start, self.from_here(self.thru(t))));
                 }
             }
             Term::Ret(vals) => {
@@ -5028,7 +5129,7 @@ impl<'a> Gen<'a> {
                     self.a.rrr(base, rd, ra, rb);
                     self.a.mark_flags();
                     self.ovf_flags = self.ovf_op;
-                    if it.bits < 64 && ext {
+                    if *it == I32 && ext {
                         self.a.extend(rd, rd, it.bits, it.signed);
                     }
                 } else {
@@ -5280,7 +5381,7 @@ impl<'a> Gen<'a> {
                 }
             }
             Inst::Copy(dst, src, size) if *size > 256 => {
-                // x8 = dst, x17 = src, x16 = 16-byte chunks: ldp/stp post-index loop
+                // Post-index scratch cursors only. Both inputs can still be live after the copy.
                 let rd = self.use_i(*dst, S0);
                 let rs = self.use_i(*src, S1);
                 let rs = if rs == X8 {
@@ -5291,28 +5392,31 @@ impl<'a> Gen<'a> {
                 };
                 self.a.mov(X8, rd);
                 self.a.mov(IP1, rs);
-                let size = *size as i64;
-                self.a.mov_imm(IP0, size / 16);
+                let q = self.qcopy && !options.no_simd && options.target != "aarch64-unknown-none";
+                let step = if q { 32 } else { 16 };
+                self.a.mov_imm(IP0, i64::from(*size / step));
                 let top = self.a.pos();
-                self.a.ldp_post(S0, S1, IP1, 16);
-                // stp x14, x15, [x8], #16
-                self.a.e(0xA880_0000 | (2u32 << 15) | (S1 as u32) << 10 | (X8 as u32) << 5 | S0 as u32);
+                if q {
+                    self.used_features |= IrFeature::SimdV256.bit();
+                    self.a.pair_q_post(true, FS0, FS1, IP1);
+                    self.a.pair_q_post(false, FS0, FS1, X8);
+                } else {
+                    self.a.ldp_post(S0, S1, IP1, 16);
+                    // stp x14, x15, [x8], #16
+                    self.a.e(0xA880_0000 | (2u32 << 15) | (S1 as u32) << 10 | (X8 as u32) << 5 | S0 as u32);
+                }
                 // subs x16, x16, #1 ; b.ne top
                 self.a.e(0xF100_0400 | (IP0 as u32) << 5 | IP0 as u32);
                 let p = self.a.bcond(NE);
                 self.a.patch(p, top);
-                let mut o = 0i64;
-                let rest = size % 16;
-                while o + 8 <= rest {
-                    self.a.ldst(LDRX, 8, S0, IP1, o);
-                    self.a.ldst(STRX, 8, S0, X8, o);
-                    o += 8;
+                let rest = *size % step;
+                let mut off = 0;
+                if rest >= 16 {
+                    self.vldst(true, FS0, IP1, 0);
+                    self.vldst(false, FS0, X8, 0);
+                    off = 16;
                 }
-                while o < rest {
-                    self.a.ldst(LDRB, 1, S0, IP1, o);
-                    self.a.ldst(STRB, 1, S0, X8, o);
-                    o += 1;
-                }
+                self.copy_bytes(X8, off, IP1, off, rest % 16);
             }
             Inst::Copy(dst, src, size) => {
                 let size = *size as i64;
@@ -5881,12 +5985,7 @@ impl<'a> Gen<'a> {
         }
         // save caller-saved values that live across this call
         let saves = self.al.saves.get(&self.cur_pos).cloned().unwrap_or_default();
-        for (v, slot) in &saves {
-            // Alloc::save_skip: the slot already holds it / nobody reads the register
-            if !self.al.save_skip.contains(&(self.cur_pos, v.0)) {
-                self.save_restore(*v, *slot, true);
-            }
-        }
+        self.call_saves(&saves, true);
         // indirect target first: argument moves may overwrite its register
         if let Callee::Indirect(v) = c {
             let r = self.use_i(*v, IP0);
@@ -5973,12 +6072,7 @@ impl<'a> Gen<'a> {
             }
         }
         self.moves(&mv);
-        for (v, slot) in &saves {
-            // Alloc::restore_skip: the slot already holds it / nobody reads the register
-            if !self.al.restore_skip.contains(&(self.cur_pos, v.0)) {
-                self.save_restore(*v, *slot, false);
-            }
-        }
+        self.call_saves(&saves, false);
     }
 }
 
@@ -7089,6 +7183,7 @@ fn compile_isa_tls(options: &relax_session::Options, f: &Func, env: &Env, freq: 
         fixups: sc.fixups,
         fconst_isel: isel_flags(options) & A64_FCONST != 0,
         qcopy: isel_flags(options) & A64_QCOPY != 0,
+        pair_cells: !crate::stats::opt_off(options, "-savepair"),
         fpool: sc.fpool,
         vpool: sc.vpool,
         apool: sc.apool,
@@ -7104,6 +7199,9 @@ fn compile_isa_tls(options: &relax_session::Options, f: &Func, env: &Env, freq: 
         dom_read: Vec::new(),
         dom_reg: None,
         frameless: false,
+        framed: true,
+        late: Default::default(),
+        bare_pos: Vec::new(),
         cold_tls: false,
         tls_cold: Vec::new(),
         relocs: sc.relocs,
@@ -7205,12 +7303,14 @@ thread_local! {
 pub const LAZY_ENTRY_FRAME: u32 = 144;
 
 /// The lazy-compile entry shared by all stubs: saves the argument registers, calls
-/// `compile_fn(slot) -> code address`, restores them and jumps to the code.
-/// On entry x16 holds the slot index. The address may name code another core
+/// `compile_fn(slot, unit) -> code address`, restores them and jumps to the code.
+/// On entry x16 holds the slot index; `unit`, when given, is the second argument (the unit
+/// whose stubs branch here, so a slot always names that unit's function, whichever unit the
+/// calling thread entered). The address may name code another core
 /// published (a cold pool demand it joined or found installed): the receiver
 /// waits for it and synchronises this core's instruction stream before the
 /// branch, as `ReceiverSync::Isb` does. A zero address traps.
-pub fn lazy_entry(host_compile: u64) -> Vec<u8> {
+pub fn lazy_entry(host_compile: u64, unit: Option<u64>) -> Vec<u8> {
     let mut a = Asm { w: Vec::new(), flags: None };
     a.stp_pre(FP, LR, SP, -16);
     a.mov_sp(FP, SP);
@@ -7222,6 +7322,9 @@ pub fn lazy_entry(host_compile: u64) -> Vec<u8> {
     // x8: the C ABI's indirect result address (extern "C" bodies reached through a stub)
     a.ldst(STRX, 8, X8, SP, 128);
     a.mov(0, IP0);
+    if let Some(unit) = unit {
+        a.mov_imm64_fixed(1, unit);
+    }
     a.mov_imm64_fixed(IP1, host_compile);
     a.blr(IP1);
     a.mov(IP0, 0);
@@ -8022,6 +8125,122 @@ mod cross_tests {
         body.code[..body.text_len as usize].chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect()
     }
 
+    /// Compares with a multiple of 4096 take the shifted immediate; the next constant does not.
+    #[test]
+    fn compare_with_a_shifted_immediate() {
+        for (k, word) in [(0x11_0000i64, Some(0xF140_001F | 0x110 << 10)), (0xff_f000, Some(0xF140_001F | 0xfff << 10)), (-0x1000, Some(0xB140_001F | 1 << 10)), (0x100_0000, None), (0x1001, None)] {
+            let mut f = Func::new("cmp_page".into(), 0);
+            let [x, c] = std::array::from_fn(|_| f.vreg(Cls::I));
+            f.params.push(x);
+            f.rets.push(Cls::I);
+            block(&mut f, vec![Inst::ICmpI(Cond::Lt, false, c, x, k)], Term::Ret(vec![c]));
+            let w = words(&emit(&f, &[]));
+            let found = w.iter().find(|w| *w & 0xBFC0_001F == 0xB140_001F).map(|w| w & !(31 << 5));
+            assert_eq!(found, word, "{k:#x}");
+        }
+    }
+
+    /// Registers saved around the same calls go to and from neighbouring cells in pairs, off fp
+    /// where a big frame puts the cells past sp's reach; each keeps a cell of its own.
+    #[test]
+    fn call_saves_pair_into_neighbouring_cells() {
+        for buffer in [0u32, 4096] {
+            let mut f = Func::new("save_pairs".into(), 0);
+            let p = f.vreg(Cls::I);
+            let live: Vec<VReg> = (0..16).map(|_| f.vreg(Cls::I)).collect();
+            let sum = f.vreg(Cls::I);
+            f.params.push(p);
+            f.rets.push(Cls::I);
+            let mut insts: Vec<Inst> = live.iter().enumerate().map(|(k, v)| Inst::Load(Mem::Int(8, false), *v, p, 24 * k as i32)).collect();
+            if buffer != 0 {
+                let a = f.vreg(Cls::I);
+                f.slots.push(Slot { size: buffer, align: 8, arg: false, born: false, ret: false });
+                insts.extend([Inst::SlotAddr(a, 0), Inst::Call(Callee::Fn(8), vec![a], vec![])]);
+            }
+            insts.push(Inst::Iconst(sum, 0));
+            for _ in 0..3 {
+                insts.push(Inst::Call(Callee::Fn(7), vec![], vec![]));
+                insts.extend(live.iter().map(|v| Inst::IBin(IOp::Add, U64, sum, sum, *v)));
+                insts.extend(live.iter().map(|v| Inst::IBin(IOp::Xor, U64, *v, *v, sum)));
+            }
+            block(&mut f, insts, Term::Ret(vec![sum]));
+            let (paired, single) = (emit(&f, &[]), emit(&f, &["-savepair"]));
+            // stp / ldp x at a signed offset (not the frame record's pre / post-indexed forms)
+            let pairs = |c: &Compiled| words(c).iter().filter(|w| *w & 0xFF80_0000 == 0xA900_0000).count();
+            assert_eq!(paired.frame_size, single.frame_size, "the same cells");
+            assert!(pairs(&paired) > pairs(&single) && paired.text_len < single.text_len, "{} pairs, {} without; {} bytes, {}", pairs(&paired), pairs(&single), paired.text_len, single.text_len);
+        }
+    }
+
+    /// `if n == 0 { return key + 1 } for i in 0.. { if p[i] == key { return call(i, key) + n * key + 1 } }`.
+    /// The empty case runs without a frame, the search (a loop) and the call have one; both ways
+    /// end in one block.
+    fn late_search() -> Func {
+        let mut f = Func::new("late_search".into(), 0);
+        let [n, p, call, key, i, x, r, m, out, ret] = std::array::from_fn(|_| f.vreg(Cls::I));
+        f.params.extend([n, p, call, key]);
+        f.rets.push(Cls::I);
+        block(&mut f, vec![Inst::Iconst(i, 0), Inst::Mov(out, key)], Term::BranchCmp(Cmp::K(Cond::Eq, false, n, 0), 4, 1));
+        block(&mut f, vec![Inst::LoadX(Mem::Int(8, false), x, p, i, 3, 0)], Term::BranchCmp(Cmp::R(Cond::Eq, false, x, key), 3, 2));
+        block(&mut f, vec![Inst::IBinI(IOp::Add, U64, i, i, 1)], Term::Jump(1));
+        block(&mut f, vec![
+            Inst::Call(Callee::Indirect(call), vec![i, key], vec![r]),
+            Inst::IBin(IOp::Mul, U64, m, n, key),
+            Inst::IBin(IOp::Add, U64, out, r, m),
+        ], Term::Jump(4));
+        block(&mut f, vec![Inst::IBinI(IOp::Add, U64, ret, out, 1)], Term::Ret(vec![ret]));
+        f
+    }
+
+    /// The frame is made on the way into the call; the path without one touches neither sp nor
+    /// the callee-saved registers. A function whose calls all are sibling calls has no frame.
+    #[test]
+    fn late_frame_leaves_the_early_exit_bare() {
+        const RECORD: u32 = 0xA9BF_7BFD; // stp x29, x30, [sp, #-16]!
+        const RET: u32 = 0xD65F_03C0;
+        let f = late_search();
+        let (body, framed) = (emit(&f, &[]), emit(&f, &["-lateframe"]));
+        let (w, fw) = (words(&body), words(&framed));
+        assert_eq!(fw[0], RECORD);
+        assert_eq!(body.frame_size, framed.frame_size);
+        let record = w.iter().position(|x| *x == RECORD).unwrap();
+        assert!(record > 0 && w.iter().filter(|x| **x == RECORD).count() == 1, "one late frame record");
+        // a ret per way out: only the framed one pops the record
+        assert_eq!(w.iter().filter(|x| **x == RET).count(), 2);
+        assert_eq!(w.iter().filter(|x| **x == 0xA8C1_7BFD).count(), 1);
+        #[cfg(target_arch = "aarch64")]
+        for body in [&body, &framed] {
+            extern "C" fn mix(i: u64, key: u64) -> u64 { i * 1000 + key }
+            type Search = extern "C" fn(u64, *const u64, extern "C" fn(u64, u64) -> u64, u64) -> u64;
+            let code = crate::exec::Code::new(&body.code).unwrap();
+            // SAFETY: the code has this signature (integer registers only) and stays mapped.
+            let run: Search = unsafe { std::mem::transmute(code.ptr()) };
+            let p = [5u64, 6, 7];
+            for (n, key) in [(0u64, 6u64), (3, 5), (3, 6), (3, 7)] {
+                let want = if n == 0 { key + 1 } else { mix(key - 5, key) + n * key + 1 };
+                assert_eq!(run(n, p.as_ptr(), mix, key), want, "{n} {key}");
+            }
+        }
+
+        let mut f = Func::new("late_sibling".into(), 0);
+        let [n, p] = std::array::from_fn(|_| f.vreg(Cls::I));
+        f.params.extend([n, p]);
+        block(&mut f, vec![], Term::BranchCmp(Cmp::K(Cond::Eq, false, n, 0), 1, 2));
+        block(&mut f, vec![], Term::Ret(vec![]));
+        block(&mut f, vec![Inst::Call(Callee::Fn(7), vec![p, n], vec![])], Term::Ret(vec![]));
+        assert!(!words(&emit(&f, &[])).contains(&RECORD));
+        assert!(words(&emit(&f, &["-lateframe"])).contains(&RECORD));
+
+        // a leaf that is a loop: a thread stopped in it must be found through its frame
+        let mut f = Func::new("late_spin".into(), 0);
+        let [p, x] = std::array::from_fn(|_| f.vreg(Cls::I));
+        f.params.push(p);
+        block(&mut f, vec![], Term::Jump(1));
+        block(&mut f, vec![Inst::Load(Mem::Int(8, false), x, p, 0)], Term::BranchCmp(Cmp::K(Cond::Eq, false, x, 0), 1, 2));
+        block(&mut f, vec![], Term::Ret(vec![]));
+        assert_eq!(words(&emit(&f, &[])).iter().filter(|x| **x == RECORD).count(), 1);
+    }
+
     #[test]
     fn pre_ra_folds_share_one_copy_and_preserve_code() {
         use std::borrow::Cow;
@@ -8063,6 +8282,54 @@ mod cross_tests {
         let (shared, separate) = (emit(&f, &[]), emit(&f, &["-a64cow"]));
         assert_eq!(shared.code, separate.code);
         assert_eq!(shared.pc_map, separate.pc_map);
+    }
+
+    #[test]
+    fn arm64_high_field_compare_requires_single_use() {
+        for (ty, sh, k, shared, rev, fold) in [
+            (U64, 48, 65529, false, false, true), (U64, 51, 4097, false, false, true),
+            (U64, 1, i64::MAX, false, false, true), (U64, 51, 4096, false, false, false),
+            (U64, 48, 65536, false, false, false), (U64, 48, 65534, true, false, false),
+            (I64, 48, 65534, false, false, false), (U32, 16, 65534, false, false, false),
+            (U64, 32, 0xffff_fff9, false, true, false),
+        ] {
+            for cond in [Cond::Eq, Cond::Ne] {
+                let mut f = Func::new("high_field".into(), 0);
+                let [a, x, t, yes, no] = std::array::from_fn(|_| f.vreg(Cls::I));
+                f.params.push(a);
+                f.rets.push(Cls::I);
+                let mut ops = Vec::new();
+                if rev { ops.push(Inst::IBit(BitOp::Rev, x, a)); }
+                ops.push(Inst::IBinI(IOp::Shr, ty, t, if rev { x } else { a }, sh));
+                block(&mut f, ops, Term::BranchCmp(Cmp::K(cond, false, t, k), 1, 2));
+                block(&mut f, vec![Inst::Iconst(yes, 1)], Term::Ret(vec![if shared { t } else { yes }]));
+                block(&mut f, vec![Inst::Iconst(no, 0)], Term::Ret(vec![no]));
+                let body = emit(&f, &[]);
+                assert_eq!(count_enc(&body, 0xffc0_001f, 0xb100_001f), usize::from(fold), "{ty:?} {sh} {k} {shared} {rev}");
+                if fold {
+                    assert_eq!(count_enc(&body, 0xffff_fc00, 0x9340_fc00 | (sh as u32) << 16), 1);
+                    let mut options = relax_session::Options::default();
+                    options.opt.push("+checkra".into());
+                    options.a64.push("-fuse".into());
+                    let reference = compile(&options, &f, &Env::standalone(true)).unwrap();
+                    assert_eq!(count_enc(&reference, 0xffc0_001f, 0xb100_001f), 0);
+                }
+                #[cfg(target_arch = "aarch64")]
+                {
+                    let code = crate::exec::Code::new(&body.code).unwrap();
+                    // SAFETY: this leaf takes and returns one word while its code is mapped.
+                    let run: extern "C" fn(u64) -> u64 = unsafe { std::mem::transmute(code.ptr()) };
+                    let k = k as u64;
+                    for h in [0, k - 1, k, k + 1, u64::MAX] {
+                        let x = (h << sh) | ((1u64 << sh) - 1);
+                        let x = if ty == U32 { x as u32 as u64 } else { x };
+                        let value = if ty.signed { ((x as i64) >> sh) as u64 } else { x >> sh };
+                        let take = (value == k) == (cond == Cond::Eq);
+                        assert_eq!(run(if rev { x.reverse_bits() } else { x }), if !take { 0 } else if shared { value } else { 1 });
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -8215,6 +8482,50 @@ mod cross_tests {
     }
 
     #[test]
+    fn arm64_wide_shift_into_word_logic_preserves_high_bits() {
+        for (op, src, sh, dst, mask, shared, fold) in [
+            (IOp::Xor, U64, 32, U32, 0xfff9_0000, false, true),
+            (IOp::Or, U64, 63, U32, 0x8000_1234, false, true),
+            (IOp::And, U64, 32, U32, -1, false, true),
+            (IOp::Xor, U64, 32, U32, 1i64 << 32, false, false),
+            (IOp::Xor, U64, 31, U32, 7, false, false),
+            (IOp::Xor, I64, 32, U32, 7, false, false),
+            (IOp::Xor, U64, 33, I32, 7, false, false),
+            (IOp::Xor, U64, 32, U32, 7, true, false),
+        ] {
+            for reverse in [false, true] {
+                let mut f = Func::new("word_logic".into(), 0);
+                let [a, t, m, d, z] = std::array::from_fn(|_| f.vreg(Cls::I));
+                f.params.push(a);
+                f.rets.push(Cls::I);
+                let (x, y) = if reverse { (t, m) } else { (m, t) };
+                let mut ops = vec![Inst::Iconst(m, mask), Inst::IBinI(IOp::Shr, src, t, a, sh), Inst::IBin(op, dst, d, x, y)];
+                if shared { ops.push(Inst::IBin(IOp::Xor, U64, d, d, t)); }
+                ops.push(Inst::Conv(Conv::IntToInt(U64), z, d));
+                block(&mut f, ops, Term::Ret(vec![z]));
+                for off in [false, true] {
+                    let body = emit(&f, if off { &["-zeroabove"] } else { &[] });
+                    let base = match op { IOp::And => 0x8a40_0000, IOp::Or => 0xaa40_0000, _ => 0xca40_0000 };
+                    let want = fold && (!off || op == IOp::And);
+                    assert_eq!(count_enc(&body, 0xffe0_fc00, base | (sh as u32) << 10), usize::from(want), "{op:?} {src:?} {sh} {dst:?} {mask}");
+                    #[cfg(target_arch = "aarch64")]
+                    {
+                        let code = crate::exec::Code::new(&body.code).unwrap();
+                        // SAFETY: this leaf takes and returns one word while its code is mapped.
+                        let run: extern "C" fn(u64) -> u64 = unsafe { std::mem::transmute(code.ptr()) };
+                        for a in [0u64, 0x8000_0000_1234_5678, u64::MAX] {
+                            let t = if src.signed { ((a as i64) >> sh) as u64 } else { a >> sh };
+                            let (x, y) = (t as u32, mask as u32);
+                            let d = u64::from(match op { IOp::And => x & y, IOp::Or => x | y, _ => x ^ y });
+                            assert_eq!(run(a), if shared { d ^ t } else { d });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn fast_emit_c_abi_follows_the_check_target() {
         use relax_session::options::CheckTarget;
         use crate::cabi::Target;
@@ -8335,6 +8646,69 @@ mod cross_tests {
                 assert_eq!(got[..], want[..], "{flags:?}");
             }
         }
+    }
+
+    #[test]
+    fn large_copy_pairs_preserve_bases_and_exact_tails() {
+        for (size, mode) in [
+            (256, ""), (257, ""), (271, ""), (272, ""), (287, ""), (288, ""), (352, ""), (488, ""),
+            (287, "-qcopy"), (488, "none"), (352, "scalar"), (488, "kernel"),
+        ] {
+            let mut f = Func::new("copy".into(), 0);
+            let [src, dst, x, y, sum] = std::array::from_fn(|_| f.vreg(Cls::I));
+            f.params.extend([src, dst]);
+            f.rets.push(Cls::I);
+            let byte = Mem::Int(1, false);
+            block(&mut f, vec![
+                Inst::Copy(dst, src, size),
+                Inst::Load(byte, x, src, 0), Inst::Load(byte, y, dst, 0),
+                Inst::IBin(IOp::Add, U64, sum, x, y),
+            ], Term::Ret(vec![sum]));
+            f.verify().unwrap();
+            let mut options = relax_session::Options::default();
+            options.opt.push("+checkra".into());
+            options.target = "aarch64-unknown-linux-gnu".into();
+            match mode {
+                "kernel" => options.target = "aarch64-unknown-none".into(),
+                "scalar" => options.no_simd = true,
+                "" => {}
+                flag => options.a64.push(flag.into()),
+            }
+            let body = compile(&options, &f, &Env::standalone(true)).unwrap();
+            let q = mode.is_empty();
+            assert_eq!(body.used_features & IrFeature::SimdV256.bit() != 0, q, "{size} {mode}");
+            if size > 256 {
+                // movz x16, trips; ldp/stp post-index; subs x16, x16, #1; b.ne back three words
+                let (ld, st, step) = if q { (0xACC1_7E3E, 0xAC81_7D1E, 32) } else { (0xA8C1_3E2E, 0xA881_3D0E, 16) };
+                let expected = [0xD280_0010 | (size / step) << 5, ld, st, 0xF100_0610, 0x54FF_FFA1];
+                assert!(words(&body).windows(5).any(|w| w == expected), "{size} {mode}");
+            } else {
+                assert_eq!(count_enc(&body, 0xFFFF_8000, 0xACC1_0000), 0);
+            }
+            #[cfg(target_arch = "aarch64")]
+            {
+                let code = crate::exec::Code::new(&body.code).unwrap();
+                // SAFETY: this leaf copies size bytes between disjoint arrays and sums their first bytes.
+                let run: extern "C" fn(*const u8, *mut u8) -> u64 = unsafe { std::mem::transmute(code.ptr()) };
+                let input: [u8; 1024] = std::array::from_fn(|i| (i ^ (i >> 8)) as u8);
+                let mut got = [0xa5; 1024];
+                let mut want = got;
+                want[3..3 + size as usize].copy_from_slice(&input[1..1 + size as usize]);
+                assert_eq!(run(input[1..].as_ptr(), got[3..].as_mut_ptr()), 2, "{size} {mode}");
+                assert_eq!(got[..], want[..], "{size} {mode}");
+            }
+        }
+    }
+
+    #[test]
+    fn large_copy_onto_the_same_frame_storage_emits_no_loop() {
+        let mut f = Func::new("self_copy".into(), 0);
+        let slot = f.slot(488, 8);
+        let [a, b] = std::array::from_fn(|_| f.vreg(Cls::I));
+        block(&mut f, vec![Inst::SlotAddr(a, slot), Inst::SlotAddr(b, slot), Inst::Copy(b, a, 488)], Term::Ret(vec![]));
+        let body = emit(&f, &[]);
+        assert_eq!(body.used_features & IrFeature::SimdV256.bit(), 0);
+        assert_eq!(count_enc(&body, u32::MAX, 0xF100_0610), 0);
     }
 
     /// A copy loop's cursors: the ldp / stp q at offset 0 and the cursor's add of 32 after them
@@ -8876,6 +9250,48 @@ mod tests {
                     let run: extern "C" fn(i64, i64, extern "C" fn()) -> i64 = unsafe { std::mem::transmute(code.ptr()) };
                     let x = if other_zero { 0 } else { 22 };
                     assert_eq!([run(22, 1, noop), run(22, 0, noop)], if reverse { [x, k] } else { [k, x] });
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shifted_field_respects_width_sign_and_uses() {
+        for (src, shift, width, shared, fuse) in [
+            (U32, 8, 8, false, true), (U32, 24, 8, false, true),
+            (U32, 25, 8, false, false), (U32, 8, 8, true, false),
+            (U64, 32, 16, false, true), (U64, 5, 32, false, true),
+        ] {
+            for signed in [false, true] {
+                let mut f = Func::new("shifted_field".into(), 0);
+                let [a, t, d] = std::array::from_fn(|_| f.vreg(Cls::I));
+                f.params = vec![a];
+                f.rets.push(Cls::I);
+                let dst = IntTy { bits: width, signed };
+                let mut ops = vec![Inst::IBinI(IOp::Shr, src, t, a, shift), Inst::Conv(Conv::IntToInt(dst), d, t)];
+                if shared { ops.push(Inst::IBin(IOp::Xor, U64, d, d, t)); }
+                block(&mut f, ops, Term::Ret(vec![d]));
+                for off in [false, true] {
+                    let mut opts = relax_session::Options::default();
+                    opts.opt.push("+checkra".into());
+                    if off { opts.a64.push("-fuse".into()); }
+                    let body = compile(&opts, &f, &Env::standalone(true)).unwrap();
+                    let op = if signed { 0x9340_0000 } else { 0xd340_0000 };
+                    let bitfield = op | (shift as u32) << 16 | (shift as u32 + u32::from(width) - 1) << 10;
+                    assert_eq!(words(&body).iter().any(|w| w & 0xffff_fc00 == bitfield), fuse && !off, "{src:?} {shift} {dst:?}");
+                    #[cfg(target_arch = "aarch64")]
+                    {
+                        let code = crate::exec::Code::new(&body.code).unwrap();
+                        // SAFETY: this standalone leaf takes and returns a word and the code mapping outlives each call.
+                        let run: extern "C" fn(u64) -> u64 = unsafe { std::mem::transmute(code.ptr()) };
+                        for v in [0, 0x0180_9234_8a70_8012, u64::MAX] {
+                            let arg = if src == U32 { v as u32 as u64 } else { v };
+                            let t = arg >> shift;
+                            let field = t << (64 - width);
+                            let d = if signed { ((field as i64) >> (64 - width)) as u64 } else { field >> (64 - width) };
+                            assert_eq!(run(arg), if shared { d ^ t } else { d });
+                        }
+                    }
                 }
             }
         }
@@ -9505,11 +9921,27 @@ mod dispatch_tests {
     /// `isb`: a body another core published runs as written.
     #[test]
     fn lazy_entry_synchronises_before_its_branch() {
-        let w = words(&lazy_entry(0x1234_5678));
+        let w = words(&lazy_entry(0x1234_5678, None));
         const MOV_X16_X0: u32 = 0xAA00_03F0;
         let at = find(&w, &[MOV_X16_X0, CBNZ, UDF, ISB_SY]).expect("the receiver follows the host call");
         assert_eq!(w[at - 1], 0xD63F_0220, "blr x17 to the host");
         assert_eq!(*w.last().unwrap(), BR);
+    }
+
+    /// A unit-bound lazy entry passes the slot in x0 and its unit in x1 to the host; an unbound
+    /// one leaves x1 alone.
+    #[test]
+    fn lazy_entry_passes_its_unit() {
+        const MOV_X0_X16: u32 = 0xAA10_03E0;
+        let unit = 0x0123_4567_89AB_CDEF_u64;
+        let w = words(&lazy_entry(0x1234_5678, Some(unit)));
+        let movz = |rd: u32| 0xD280_0000 | ((unit & 0xffff) as u32) << 5 | rd;
+        let movk = |k: u32, rd: u32| 0xF280_0000 | k << 21 | (((unit >> (16 * k)) & 0xffff) as u32) << 5 | rd;
+        let at = find(&w, &[MOV_X0_X16, movz(1), movk(1, 1), movk(2, 1), movk(3, 1)]).expect("x0 = slot, then x1 = unit");
+        assert_eq!(w[at + 9], 0xD63F_0220, "blr x17 to the host follows");
+        let bare = words(&lazy_entry(0x1234_5678, None));
+        assert_eq!(bare.len() + 4, w.len());
+        assert!(!bare.iter().any(|&i| i & 0xFF80_001F == 0xD280_0001), "no x1 load without a unit");
     }
 
     /// A fixup Thing 3 records losslessly (`relax_pool_wire::RelocField` x `RelocRole`): a

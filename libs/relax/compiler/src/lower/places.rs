@@ -629,6 +629,7 @@ impl<'a> Lcx<'a> {
     }
 
     pub fn finish(&mut self) {
+        self.verify_erased_calls();
         self.record_dbg();
         let inits = std::mem::take(&mut self.entry_inits);
         let flags: Vec<VReg> = if self.coro.is_none() { inits.iter().filter_map(|i| if let Inst::Iconst(f, 0) = i { Some(*f) } else { None }).collect() } else { Vec::new() };
@@ -761,6 +762,20 @@ impl<'a> Lcx<'a> {
         } else {
             (Place::Mem(r[0], 0), target)
         }
+    }
+
+    /// In-bounds pointer-width arithmetic, including wasm32 and ZSTs.
+    /// An offset inherits non-nullness only from a non-null base.
+    pub(super) fn element_ptr(&mut self, base: VReg, index: VReg, elem: TyId) -> VReg {
+        let l = self.layout(elem);
+        let stride = crate::layout::round_up(l.size, l.align);
+        if stride == 0 { return base; }
+        let offset = self.f.vreg(Cls::I);
+        self.emit(Inst::IBinI(IOp::Mul, self.ptr_ty(), offset, index, stride as i64));
+        let addr = self.f.vreg(Cls::I);
+        self.emit(Inst::IBin(IOp::Add, self.ptr_ty(), addr, base, offset));
+        self.f.nonnull.push(addr);
+        addr
     }
 
     /// `base[i]` through `Index::index` / `IndexMut::index_mut`.
@@ -983,18 +998,9 @@ impl<'a> Lcx<'a> {
                         return (Place::Regs(SmallVRegs::default()), t);
                     }
                 };
-                self.bounds_check(iv[0], len);
+                self.bounds_check(iv[0], len, None);
                 self.disjoint_index(ex.lo, ast.expr_hi(e), iv[0]);
-                let el = self.layout(elem);
-                let stride = crate::layout::round_up(el.size, el.align);
-                let s = self.iconst(stride as i64);
-                // address arithmetic at the pointer's width (wasm32: i32, as rustc's)
-                let pt = self.ptr_ty();
-                let off = self.f.vreg(Cls::I);
-                self.emit(Inst::IBin(IOp::Mul, pt, off, iv[0], s));
-                let addr = self.f.vreg(Cls::I);
-                self.emit(Inst::IBin(IOp::Add, pt, addr, base, off));
-                self.f.nonnull.push(addr);
+                let addr = self.element_ptr(base, iv[0], elem);
                 (Place::Mem(addr, 0), elem)
             }
             _ => {
@@ -1086,19 +1092,37 @@ impl<'a> Lcx<'a> {
         }
     }
 
-    pub(super) fn bounds_check(&mut self, idx: VReg, len: VReg) {
-        let c = self.f.vreg(Cls::I);
-        self.emit(Inst::ICmp(Cond::Lt, false, c, idx, len));
+    pub(super) fn bounds_check(&mut self, idx: VReg, len: VReg, panic: Option<DefId>) {
+        let c = self.icmp(Cond::Lt, false, idx, len);
+        self.check_index_or_panic(c, idx, len, panic);
+    }
+
+    pub(super) fn check_index_or_panic(&mut self, c: VReg, idx: VReg, len: VReg, panic: Option<DefId>) {
         let ok = self.f.block();
         let bad = self.f.block();
         self.term(Term::Branch(c, ok, bad));
         self.switch(bad);
-        let site = self.u.site_sym(self.b.file, self.pos, "index out of bounds");
-        let s = self.sym_val(site);
-        let rt = self.u.rs.panic_bounds;
-        self.emit(Inst::Call(Callee::Host(rt), vec![idx, len, s], Vec::new()));
-        self.term(Term::Unreachable);
+        if let Some(fail) = panic {
+            // Index and IndexMut forward the #[track_caller] location.
+            let id = self.u.fn_id(FnKey::Inst(fail, Vec::new()));
+            let args = [idx, len].map(|r| (Val::L(SmallVRegs::single(r)), self.u.tcx.tys.usize_));
+            self.emit_call(Callee::Fn(id), Vec::from(args), self.u.tcx.tys.never);
+        } else {
+            let site = self.u.site_sym(self.b.file, self.pos, "index out of bounds");
+            let s = self.sym_val(site);
+            let rt = self.u.rs.panic_bounds;
+            self.emit(Inst::Call(Callee::Host(rt), vec![idx, len, s], Vec::new()));
+            self.term(Term::Unreachable);
+        }
         self.switch(ok);
+    }
+
+    pub(super) fn range_in_bounds(&mut self, lo: VReg, hi: VReg, len: VReg) -> VReg {
+        let c1 = self.icmp(Cond::Le, false, hi, len);
+        let c2 = self.icmp(Cond::Le, false, lo, hi);
+        let c = self.f.vreg(Cls::I);
+        self.emit(Inst::IBin(IOp::And, U64, c, c1, c2));
+        c
     }
 
     pub(super) fn lower_slice_range(&mut self, e: ExprId, a: ExprId, i: ExprId, t: TyId) -> Val {
@@ -1202,13 +1226,7 @@ impl<'a> Lcx<'a> {
             }
             _ => (self.iconst(0), len),
         };
-        // lo <= hi <= len
-        let c1 = self.f.vreg(Cls::I);
-        self.emit(Inst::ICmp(Cond::Le, false, c1, hi, len));
-        let c2 = self.f.vreg(Cls::I);
-        self.emit(Inst::ICmp(Cond::Le, false, c2, lo, hi));
-        let c = self.f.vreg(Cls::I);
-        self.emit(Inst::IBin(IOp::And, U64, c, c1, c2));
+        let c = self.range_in_bounds(lo, hi, len);
         let ok = self.f.block();
         let bad = self.f.block();
         self.term(Term::Branch(c, ok, bad));

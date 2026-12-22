@@ -68,3 +68,21 @@ fn a03_drops() {
     drop(v);
     println!("| all {}", DROPS.with(|d| d.get()) - before);
 }
+
+#[test]
+fn a04_trusted_iterator_unwind() {
+    let before = DROPS.with(|d| d.get());
+    let mut dst = vec![D(7)];
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        dst.extend((0..8).map(|i| {
+            if i == 3 { panic!("iterator"); }
+            D(i)
+        }));
+    }));
+    assert!(result.is_err());
+    assert_eq!(dst.iter().map(|x| x.0).collect::<Vec<_>>(), [7, 0, 1, 2]);
+    assert_eq!(DROPS.with(|d| d.get()) - before, 0);
+    drop(dst);
+    assert_eq!(DROPS.with(|d| d.get()) - before, 4);
+    println!("| trusted unwind {}", DROPS.with(|d| d.get()) - before);
+}

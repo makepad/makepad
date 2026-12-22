@@ -85,6 +85,13 @@ pub(super) static LAYOUT_GROUP: std::sync::atomic::AtomicU32 = std::sync::atomic
 /// not landed there (a call made before the patch that does not return: a loop).
 pub(super) const LANDING: std::time::Duration = std::time::Duration::from_secs(1);
 
+/// Whether a frame still in old code asks for a restart. After an ordinary body edit it may run
+/// to its end: the watcher only names it, as a loop that never returns never runs the edit.
+/// A layout change or a guarded live update promises more.
+pub(crate) fn needs_landing_check(u: &Unit, gen: u32) -> bool {
+    gen != 0 && (gen <= LAYOUT_GROUP.load(Ordering::Relaxed) || jit::live_inline_guards(&u.session.options))
+}
+
 /// The landing check of patch group `gen`: the fn with a frame on a program thread in code made
 /// before the patch, if any. A call that started before the patch finishes in its old code; one
 /// still there a while later never picks the edit up (a loop in it, or in a caller that inlined

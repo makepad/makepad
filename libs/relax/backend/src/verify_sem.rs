@@ -3,7 +3,12 @@
 //! same thing. A pass that changes what a function computes panics with inputs that show it (the
 //! reference evaluator [`crate::rir_eval`] confirming them where it runs the function). Whatever
 //! the lift does not model, or the prover does not settle within its budget, is
-//! [`SemVerdict::Unknown`] and counted ([`VERIFY_SEM_UNKNOWN`]), never taken as a proof.
+//! [`SemVerdict::Unknown`], never taken as a proof. The budget is [`ProofBudget::deterministic`]:
+//! the same rewrite gets the same verdict on a loaded machine.
+//!
+//! The verdicts are counted per pass ([`pass_counts`]); as the process ends it prints one line per
+//! pass on stderr ([`summary`]; tools/run/fixture/diff_fast.sh sums them over its runs):
+//! `verify_sem: pass=simplify proved=9 unknown=2 counterexample=0 lift-refused=1 conflicts=1`.
 //!
 //! A function is checked whole when it is acyclic, without calls and of at most 32 blocks;
 //! otherwise, when the pass kept its blocks and their edges, block by block: each block the pass
@@ -23,17 +28,112 @@ use crate::bv::{prove_equiv, Dag, LiftErr, ProofBudget, ProofOutcome, UnknownRea
 use crate::rir::{Func, VReg};
 use crate::rir_eval::{self, EvalOutcome};
 
-/// Checks that ended without a verdict: the lift refused, or the budget ran out
-pub static VERIFY_SEM_UNKNOWN: AtomicU64 = AtomicU64::new(0);
-/// Checks that proved the pass kept what the function computes
-pub static VERIFY_SEM_PROVED: AtomicU64 = AtomicU64::new(0);
+/// The passes checked, each a row of [`TALLIES`]; a name not here counts in the last row. (A fixed
+/// table: a check runs inside a compile job, whose allocations end with it.)
+const PASSES: [&str; 9] = [
+    "simplify",
+    "fold_ranges",
+    "vectorize_reductions",
+    "merge_stores / merge_loads / merge_lane_stores",
+    "drop_undemanded_masks",
+    "form_bzhi",
+    "expand_bit_ops",
+    "pair256",
+    "other",
+];
+
+/// What stopped an Unknown: its text in [`SemVerdict::Unknown`] and its key in [`summary`]. Any
+/// other text is an operation the prover does not model, the last column of a [`Tally`].
+const REASONS: [(&str, &str); 10] = [
+    (LIFT_REFUSED, "lift-refused"),
+    (RESHAPED, "reshaped"),
+    (AIG_NODES, "aig-nodes"),
+    (CONFLICTS, "conflicts"),
+    (DEADLINE, "deadline"),
+    (UNCONFIRMED, "unconfirmed"),
+    (MODEL_CHECK, "model-check"),
+    (BLOCK_DIFFERS, "block-differs"),
+    (NOT_CONFIRMED, "evaluator-disagrees"),
+    (ENTRY_LIVE_IN, "entry-live-in"),
+];
+const UNMODELLED: &str = "unmodelled-op";
+
+struct Tally {
+    proved: AtomicU64,
+    counterexample: AtomicU64,
+    /// By [`REASONS`], then [`UNMODELLED`]
+    unknown: [AtomicU64; REASONS.len() + 1],
+}
+
+static TALLIES: [Tally; PASSES.len()] = [const { Tally { proved: AtomicU64::new(0), counterexample: AtomicU64::new(0), unknown: [const { AtomicU64::new(0) }; REASONS.len() + 1] } }; PASSES.len()];
+
+fn tally(pass: &str) -> &'static Tally {
+    &TALLIES[PASSES.iter().position(|p| *p == pass).unwrap_or(PASSES.len() - 1)]
+}
+
+/// One pass's verdicts in this process so far
+#[derive(Clone, PartialEq, Eq, Default, Debug)]
+pub struct PassCounts {
+    pub proved: u64,
+    pub counterexample: u64,
+    /// The reasons that occurred, by their key, and how often
+    pub unknown: Vec<(&'static str, u64)>,
+}
+
+impl PassCounts {
+    pub fn unknowns(&self) -> u64 {
+        self.unknown.iter().map(|u| u.1).sum()
+    }
+}
+
+pub fn pass_counts(pass: &str) -> PassCounts {
+    let t = tally(pass);
+    let n = |c: &AtomicU64| c.load(Ordering::Relaxed);
+    let keys = REASONS.iter().map(|r| r.1).chain([UNMODELLED]);
+    PassCounts { proved: n(&t.proved), counterexample: n(&t.counterexample), unknown: keys.zip(t.unknown.iter().map(n)).filter(|u| u.1 != 0).collect() }
+}
+
+/// One line per pass that was checked, then their total (printed also when nothing was: a reader
+/// can tell a run without checks from one whose counts were lost)
+pub fn summary() -> String {
+    let mut out = String::new();
+    let (mut proved, mut unknown, mut counterexample) = (0, 0, 0);
+    for pass in PASSES {
+        let c = pass_counts(pass);
+        if c == PassCounts::default() {
+            continue;
+        }
+        proved += c.proved;
+        unknown += c.unknowns();
+        counterexample += c.counterexample;
+        out += &format!("verify_sem: pass={} proved={} unknown={} counterexample={}", pass.replace(" / ", "+"), c.proved, c.unknowns(), c.counterexample);
+        for (why, n) in c.unknown {
+            out += &format!(" {}={}", why, n);
+        }
+        out.push('\n');
+    }
+    out + &format!("verify_sem: total proved={} unknown={} counterexample={}\n", proved, unknown, counterexample)
+}
+
+extern "C" fn print_summary() {
+    eprint!("{}", summary());
+}
 
 static FORCE: AtomicBool = AtomicBool::new(false);
 
-/// RELAX_VERIFY_SEM=1 or =trace (read once per process), or `force_verify_sem`
+/// RELAX_VERIFY_SEM=1 or =trace (read once per process; the counts are then printed as it ends),
+/// or `force_verify_sem`
 pub fn verify_sem_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    FORCE.load(Ordering::Relaxed) || *ON.get_or_init(|| std::env::var_os("RELAX_VERIFY_SEM").is_some_and(|v| v == "1" || v == "trace"))
+    FORCE.load(Ordering::Relaxed) || *ON.get_or_init(|| {
+        let on = std::env::var_os("RELAX_VERIFY_SEM").is_some_and(|v| v == "1" || v == "trace");
+        if on {
+            // (the exit list outlives the compile job that may be the first to ask)
+            let _k = relax_session::phase::kept();
+            makepad_core_util::process_end::at_exit(print_summary);
+        }
+        on
+    })
 }
 
 /// RELAX_VERIFY_SEM=trace: one line per check of a changed function, its verdict and what
@@ -60,21 +160,26 @@ pub enum SemVerdict {
 }
 
 const LIFT_REFUSED: &str = "the lift refused an instruction, a loop, a call, a memory shape or a bound";
+const RESHAPED: &str = "the lift refused the whole function, and the pass changed its blocks or their edges";
 const BLOCK_DIFFERS: &str = "a block differs from some entry state (maybe one no run reaches)";
 /// A counterexample of the lift that the reference evaluator, running both functions on it, does
 /// not see (the lift and the evaluator disagree: a lift bug)
 pub const NOT_CONFIRMED: &str = "the reference evaluator does not confirm the counterexample";
 const ENTRY_LIVE_IN: &str = "a register other than a parameter is live into the entry block";
 const DEADLINE: &str = "the deadline passed";
+const AIG_NODES: &str = "the bit-blast budget ran out";
+const CONFLICTS: &str = "the SAT conflict budget ran out";
+const UNCONFIRMED: &str = "a model of the uninterpreted operations that concrete evaluation does not confirm";
+const MODEL_CHECK: &str = "the SAT model failed its check";
 
 fn reason(r: UnknownReason) -> &'static str {
     match r {
-        UnknownReason::AigNodes => "the bit-blast budget ran out",
-        UnknownReason::Conflicts => "the SAT conflict budget ran out",
+        UnknownReason::AigNodes => AIG_NODES,
+        UnknownReason::Conflicts => CONFLICTS,
         UnknownReason::Deadline => DEADLINE,
         UnknownReason::Unsupported(why) => why,
-        UnknownReason::Unconfirmed => "a model of the uninterpreted operations that concrete evaluation does not confirm",
-        UnknownReason::ModelCheck => "the SAT model failed its check",
+        UnknownReason::Unconfirmed => UNCONFIRMED,
+        UnknownReason::ModelCheck => MODEL_CHECK,
     }
 }
 
@@ -104,28 +209,33 @@ pub fn explain_rir_equiv(before: &Func, after: &Func, budget: ProofBudget) -> (S
         Some((SemVerdict::Proved, _)) => (SemVerdict::Proved, String::new()),
         Some((v, detail)) if whole == LIFT_REFUSED => (v, format!("{}; by blocks: {}", why, detail)),
         Some((_, detail)) => (SemVerdict::Unknown(whole), format!("{}; by blocks: {}", why, detail)),
+        None if whole == LIFT_REFUSED => (SemVerdict::Unknown(RESHAPED), why),
         None => (SemVerdict::Unknown(whole), why),
     }
 }
 
 /// After pass `pass` turned `before` into `after`: nothing unless the checks are on and the pass
-/// changed the code. Panics when it changed what the function computes; counts the rest.
+/// changed the code. Panics when it changed what the function computes; counts every verdict.
 pub fn verify_sem_pass(pass: &str, before: &Func, after: &Func) {
     if !verify_sem_on() || unchanged(before, after) {
         return;
     }
-    let (verdict, why) = explain_rir_equiv(before, after, ProofBudget::default());
+    let (verdict, why) = explain_rir_equiv(before, after, ProofBudget::deterministic());
     if trace_on() {
         eprintln!("relax: RELAX_VERIFY_SEM: {} on {}: {:?} {}", pass, after.name, verdict, why);
     }
+    let t = tally(pass);
     match verdict {
         SemVerdict::Proved => {
-            VERIFY_SEM_PROVED.fetch_add(1, Ordering::Relaxed);
+            t.proved.fetch_add(1, Ordering::Relaxed);
         }
-        SemVerdict::Unknown(_) => {
-            VERIFY_SEM_UNKNOWN.fetch_add(1, Ordering::Relaxed);
+        SemVerdict::Unknown(why) => {
+            let k = REASONS.iter().position(|r| r.0 == why).unwrap_or(REASONS.len());
+            t.unknown[k].fetch_add(1, Ordering::Relaxed);
         }
         SemVerdict::Counterexample(cex) => {
+            t.counterexample.fetch_add(1, Ordering::Relaxed);
+            // (the count is what a gate reads: an idle O3 build that panics is only parked)
             panic!("relax: RELAX_VERIFY_SEM: pass `{}` changed what `{}` computes: {}\nbefore:\n{}after:\n{}", pass, after.name, cex, before.dump(), after.dump())
         }
     }
@@ -251,11 +361,10 @@ fn by_blocks(before: &Func, after: &Func, limits: RirLimits, budget: &ProofBudge
             Ok(x) => x,
             Err(e) => return Some((SemVerdict::Unknown(LIFT_REFUSED), lift_detail(&e))),
         };
-        let left = budget.deadline.saturating_sub(start.elapsed());
-        if left.is_zero() {
+        let Some(left) = budget.left(start) else {
             return Some((SemVerdict::Unknown(DEADLINE), format!("at block {}", b)));
-        }
-        match prove(&mut dag, &ob, &ProofBudget { deadline: left, ..*budget }) {
+        };
+        match prove(&mut dag, &ob, &left) {
             ProofOutcome::Proven => {}
             ProofOutcome::Counterexample(c) => {
                 let env = c.env();

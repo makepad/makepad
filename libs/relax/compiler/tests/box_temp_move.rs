@@ -73,13 +73,14 @@ fn a02_copy_contents() {
     println!("| copy {} {} {}", n, a, b);
 }
 
-static DROPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+// (a count per thread: the tests may run at once)
+thread_local! { static DROPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
 struct D(u32);
 
 impl Drop for D {
     fn drop(&mut self) {
-        DROPS.fetch_add(self.0 as usize, std::sync::atomic::Ordering::Relaxed);
+        DROPS.with(|n| n.set(n.get() + self.0 as usize));
     }
 }
 
@@ -89,7 +90,7 @@ struct P {
 }
 
 fn drops() -> usize {
-    DROPS.swap(0, std::sync::atomic::Ordering::Relaxed)
+    DROPS.with(|n| n.replace(0))
 }
 
 #[test]
@@ -105,4 +106,67 @@ fn a03_drop_counts() {
     println!("| pattern b moved: rest dropped {}", drops());
     drop(b);
     println!("| pattern b dropped {}", drops());
+}
+
+struct W(D);
+
+impl W {
+    fn inner(self) -> D {
+        self.0
+    }
+    fn inner_or_panic(self, fail: bool) -> D {
+        if fail {
+            panic!("inner");
+        }
+        self.0
+    }
+}
+
+struct H {
+    b: Box<W>,
+    x: D,
+}
+
+fn held() -> H {
+    H { b: Box::new(W(D(1))), x: D(10) }
+}
+
+// A by-value `self` method found through a temporary Box moves the contents out of it, as `*tmp` does.
+#[test]
+fn a04_by_value_receivers() {
+    drops();
+    let count = |d: D| {
+        let before = drops();
+        drop(d);
+        (before, drops())
+    };
+    assert_eq!(count(Box::new(W(D(1))).inner()), (0, 1));
+    assert_eq!(count((Box::new(W(D(1)))).inner()), (0, 1));
+    assert_eq!(count((*Box::new(Box::new(W(D(1))))).inner()), (0, 1));
+    assert_eq!(count(Some(Box::new(W(D(1)))).unwrap().inner()), (0, 1));
+    assert_eq!(count(Box::new(Box::new(W(D(1)))).inner()), (0, 1));
+    // the rest of a temporary drops with it, a borrowed field's box stays whole
+    let d = held().b.inner();
+    assert_eq!(count(d), (10, 1));
+    let d = (*Box::new(held())).b.inner();
+    assert_eq!(count(d), (10, 1));
+}
+
+#[test]
+fn a05_by_value_receivers_of_a_local_a_loop_and_a_panic() {
+    drops();
+    let h = held();
+    assert_eq!(h.x.0, 10);
+    drop(h.b.inner());
+    assert_eq!(drops(), 1);
+    drop(h.x);
+    assert_eq!(drops(), 10);
+    for i in 0..4 {
+        let d = if i % 2 == 0 { Some(Box::new(W(D(1))).inner()) } else { None };
+        drop(d);
+    }
+    assert_eq!(drops(), 2);
+    let r = std::panic::catch_unwind(|| Box::new(W(D(1))).inner_or_panic(true));
+    assert!(r.is_err());
+    assert_eq!(drops(), 1);
 }

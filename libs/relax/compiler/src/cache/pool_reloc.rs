@@ -21,7 +21,9 @@ pub enum RelocError {
     Placeholder(u32),
     Overlap(u32),
     Pair(u32),
-    Binding(u32),
+    /// The receiver has no value of the role and field `reloc` asks for: what it binds the
+    /// local to, and the thread-local key and slow path it offers.
+    Binding { reloc: WireReloc, local: Option<Local>, tls_key: Option<Key>, tls_slow: bool },
     Overflow(u32),
     Range(u32),
     IslandRequired { off: u32, pc: u64, target: u64 },
@@ -212,7 +214,7 @@ fn check_sites<'a>(arch: TargetArch, code: &[u8], sites: impl IntoIterator<Item 
 
 /// A receiver resolves each local once, including any callable hook. Keep
 /// domain offsets distinct from arbitrary 32-bit literals and reach notes.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Local {
     Symbol(u64),
     Domain(u32),
@@ -223,7 +225,7 @@ pub enum Local {
 
 /// The receiver chooses the key shape. A pooled key retains both halves of
 /// a two-load key or the sign-extended byte offset used on ARM64 Linux.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Key {
     Pooled(u64),
     X64Disp(i32),
@@ -240,8 +242,10 @@ pub struct Receiver<'a> {
 
 impl Receiver<'_> {
     fn resolve(&self, arch: TargetArch, r: WireReloc, code: &[u8]) -> Result<u64, RelocError> {
-        let bad = RelocError::Binding(r.off);
         let local = self.locals.get(r.local as usize);
+        let bad = || RelocError::Binding {
+            reloc: r, local: local.copied(), tls_key: self.tls_key, tls_slow: self.tls_slow.is_some(),
+        };
         let value = match (r.role, local) {
             (Sym, Some(Local::ReachNote)) if r.field == Note => 0,
             (Sym, Some(Local::TlsBase)) if r.field == Pool64 && r.addend == 0
@@ -253,7 +257,7 @@ impl Receiver<'_> {
                         x64_lea_disp32_start(code, r.off as usize).ok_or(RelocError::Opcode(r.off))?;
                     }
                     Pool64 | A64MovzMovk => {}
-                    _ => return Err(bad),
+                    _ => return Err(bad()),
                 }
                 u64::from(*v)
             }
@@ -265,11 +269,11 @@ impl Receiver<'_> {
                 (Pool64, Some(Key::Pooled(key))) => key,
                 (Imm32, Some(Key::X64Disp(d))) => d as u32 as u64,
                 (A64LdrUImm12X, Some(Key::Arm64ByteOffset(d))) => d,
-                _ => return Err(bad),
+                _ => return Err(bad()),
             },
-            (TlsSlow, _) => self.tls_slow.ok_or(bad)?,
-            (Resume, _) => self.resume.ok_or(bad)?,
-            _ => return Err(bad),
+            (TlsSlow, _) => self.tls_slow.ok_or_else(bad)?,
+            (Resume, _) => self.resume.ok_or_else(bad)?,
+            _ => return Err(bad()),
         };
         let sum = i128::from(value) + i128::from(r.addend);
         if r.field == Imm32 && matches!(local, Some(Local::Domain(_)))
@@ -690,10 +694,13 @@ mod tests {
         let base = WireReloc { off: 0, field: Pool64, role: Sym, local: 0, addend: 0 };
         for arch in [X64, Arm64] {
             let mut rx = Receiver { locals: &[Local::TlsBase], ..Receiver::default() };
-            assert_eq!(patch_reloc(arch, &mut [0; 8], BASE, &[base], &rx), Err(RelocError::Binding(0)));
+            assert_eq!(patch_reloc(arch, &mut [0; 8], BASE, &[base], &rx),
+                Err(RelocError::Binding { reloc: base, local: Some(Local::TlsBase), tls_key: None, tls_slow: false }));
             rx.tls_key = Some(Key::Pooled(12));
             rx.tls_slow = Some(BASE);
-            assert_eq!(patch_reloc(arch, &mut [0; 8], BASE, &[WireReloc { addend: 1, ..base }], &rx), Err(RelocError::Binding(0)));
+            let moved = WireReloc { addend: 1, ..base };
+            assert_eq!(patch_reloc(arch, &mut [0; 8], BASE, &[moved], &rx),
+                Err(RelocError::Binding { reloc: moved, local: Some(Local::TlsBase), tls_key: rx.tls_key, tls_slow: true }));
             let fixes = [fix(0, K::Pool64, S), fix(8, K::Pool64, Reloc::TlsKey), fix(16, K::Pool64, Reloc::TlsSlow)];
             differential(arch, &[0; 24], &fixes, &rx, |r| match r {
                 Reloc::TlsKey => 12, Reloc::TlsSlow => BASE, _ => 0,
@@ -713,7 +720,8 @@ mod tests {
         assert_eq!(patch_reloc(X64, &mut code, BASE, &rs[1..], &domain), Err(RelocError::Opcode(11)));
         let tls = capture(X64, &code, &[fix(0, K::Pool64, Reloc::TlsKey)], 0);
         let wrong_key = Receiver { tls_key: Some(Key::X64Disp(-1)), ..Receiver::default() };
-        assert_eq!(patch_reloc(X64, &mut [0; 8], BASE, &tls, &wrong_key), Err(RelocError::Binding(0)));
+        assert_eq!(patch_reloc(X64, &mut [0; 8], BASE, &tls, &wrong_key),
+            Err(RelocError::Binding { reloc: tls[0], local: None, tls_key: wrong_key.tls_key, tls_slow: false }));
     }
 
     #[test]

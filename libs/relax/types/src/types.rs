@@ -26,6 +26,8 @@ pub mod closure;
 #[path = "types/user_type.rs"]
 pub mod user_type;
 pub use closure::ClosureArgs;
+pub mod shape;
+pub use shape::ShapeId;
 #[path = "types/list.rs"]
 mod list;
 #[path = "types/index.rs"]
@@ -394,6 +396,8 @@ pub enum TyKind {
     Bound(DebruijnIndex, BoundTy),
     /// A universally quantified type in a particular universe.
     Placeholder(PlaceholderType),
+    /// A closed, sized representation substituted only at code generation.
+    Shape(ShapeId),
 }
 
 const F_INFER: u32 = 1;
@@ -718,7 +722,10 @@ impl Types {
         // (happens-before), so this load sees the chunk pointer (read-read coherence)
         assert!(i >> CHUNK_BITS < MAX_CHUNKS);
         let c = unsafe { self.chunks.get_unchecked(i >> CHUNK_BITS) }.load(std::sync::atomic::Ordering::Relaxed);
-        debug_assert!(!c.is_null() && i < self.len.load(std::sync::atomic::Ordering::Acquire) as usize);
+        // (a type of another table -- another program's -- names a chunk this one never made)
+        assert!(!c.is_null(), "relax: a type outside this type table");
+        debug_assert!(i < self.len.load(std::sync::atomic::Ordering::Acquire) as usize);
+        // SAFETY: the chunk is published (non-null, checked above) and holds CHUNK entries.
         unsafe { &*c.add(i & (CHUNK - 1)) }
     }
 

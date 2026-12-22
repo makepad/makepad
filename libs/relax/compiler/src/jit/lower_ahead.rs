@@ -239,7 +239,9 @@ impl FrontShared {
 
 pub(super) fn set_shared_front(u: &mut Unit, core_crate: u32) {
     let options = &u.prog.session.clone().options;
-    *LAST_FRONT.lock().unwrap_or_else(|e| e.into_inner()) = std::sync::Arc::downgrade(&u.front);
+    if !u.aux {
+        *LAST_FRONT.lock().unwrap_or_else(|e| e.into_inner()) = std::sync::Arc::downgrade(&u.front);
+    }
     let tier1 = u.tier1.is_some();
     let up = u as *mut Unit;
     let f = &u.front;
@@ -724,7 +726,7 @@ pub(super) fn statics_ready(u: &Unit, body: &Body) -> bool {
                 if !want_them {
                     break;
                 }
-                want(Wanted::Static(*d), epoch);
+                want(u, Wanted::Static(*d), epoch);
             }
         }
     }
@@ -829,7 +831,7 @@ pub(super) fn ahead_values_ready(u: &Unit, slot: u32, body: &std::sync::Arc<Body
                 let key = (d, tys.iter().map(|&t| u.tcx.tys.erase_regions(t)).collect());
                 if !u.front.consts.contains_key(&key) {
                     if !request { return defer(); }
-                    want(Wanted::Const(d, key.1), epoch);
+                    want(u, Wanted::Const(d, key.1), epoch);
                 }
                 continue;
             }
@@ -855,7 +857,7 @@ pub(super) fn ahead_values_ready(u: &Unit, slot: u32, body: &std::sync::Arc<Body
         };
         if !u.front.body_consts.contains_key(&what.key(u, slot)) {
             if !request { return defer(); }
-            want(Wanted::Body(slot, what, BodyArc(body.clone())), epoch);
+            want(u, Wanted::Body(slot, what, BodyArc(body.clone())), epoch);
         }
     }
     want_notes() == noted || defer()
@@ -1447,7 +1449,11 @@ pub unsafe fn typeck_ahead_slot(up: *mut Unit, id: u32) {
         // takes the RIR), also during the startup, when the helpers have not got to it yet
         if !owner::is_owner() && pipelined() {
             if startup && !cold_start_front(&f) { return; }
-            let _want = (!startup && (!cold_start_front(&f) || !w)).then(WantConsts::on);
+            // (what it notes waits for the owner's drain between requests, which drains the
+            // program unit's front: an auxiliary unit's builds note only in their own fronts'
+            // rounds, prefront_slot)
+            let aux = *std::ptr::addr_of!((*up).aux);
+            let _want = (!startup && !aux && (!cold_start_front(&f) || !w)).then(WantConsts::on);
             let why = match f.slot_keys.get(&id) {
                 Some(FnKey::Closure(..) | FnKey::Plain(_)) => {
                     PREFRONT_WHY.with(|w| w.set(AF_OTHER));
@@ -2039,6 +2045,64 @@ mod tests {
             bump_patch_epoch();
             assert!(take_lowered_ahead(&mut u, id).is_none());
         });
+    }
+
+    #[test]
+    fn an_auxiliary_unit_keeps_its_wanted_values_and_builds_to_itself() {
+        isolated_test!(an_auxiliary_unit_keeps_its_wanted_values_and_builds_to_itself);
+        crate::borrowck::lazy::disable_gandalf();
+        let (mut program, _) = unit_of("aux_program", "#![no_std]\npub fn small() -> u32 { 1 }\n", &["small"], false);
+        queue::stop_workers(std::time::Duration::from_secs(1));
+        let main = &mut *program as *mut Unit;
+        // SAFETY: this isolated test owns both units throughout.
+        unsafe { UNIT = main; }
+        // a child recorded beside the running program: more defs than the program has, so its
+        // ids mean nothing there (an evaluation in the program's tables would index past them)
+        let filler: String = (0..64).map(|i| format!("pub const F{i}: u32 = {i};\n")).collect();
+        let source = format!("#![no_std]\n{filler}const ACTIVE: u32 = 23;\npub fn reads() -> u32 {{ ACTIVE }}\n");
+        let mut session = crate::Session::default();
+        session.options.ctfe = crate::options::Ctfe::Off;
+        let (prog, tcx, defs) = crate::jit::tests::program_of("aux_child", &source, &["reads"], session);
+        let active = (0..prog.defs.len() as u32).map(DefId).find(|&d| prog.name(d) == "ACTIVE").unwrap();
+        assert!(active.0 as usize >= program.prog.defs.len());
+        let tier1 = !TIER1_ENABLED.load(Ordering::Relaxed);
+        TIER1_ENABLED.store(tier1, Ordering::Relaxed);
+        let mut child = Unit::new_aux(prog, tcx, 0);
+        assert!(child.aux && child.tier1.is_none() && child.wasm_export_id == 0);
+        assert_eq!(TIER1_ENABLED.load(Ordering::Relaxed), tier1, "an auxiliary unit set the program's tiering");
+        assert!(std::ptr::eq(LAST_FRONT.lock().unwrap().as_ptr(), std::sync::Arc::as_ptr(&program.front)));
+        let up = &mut *child as *mut Unit;
+        let reads = owner::call(owner::Class::Program, || child.fn_id(FnKey::Inst(defs[0], Vec::new())));
+        PIPELINE.store(true, Ordering::Release);
+        CODE_CACHE_EMPTY.store(true, Ordering::Release);
+        STARTUP_PHASE.store(1, Ordering::Release);
+        SPEC_UNIT.store(up, Ordering::Release);
+        {
+            let _want = WantConsts::on();
+            assert!(!prefront_slot_once(&child.front, reads));
+        }
+        assert_eq!(PREFRONT_WHY.with(|w| w.get()), AF_NEEDS_UNIT);
+        let pending = |u: &Unit| u.front.consts_wanted.lock().unwrap().len();
+        assert_eq!((pending(&child), pending(&program)), (1, 0));
+        // the owner's drain between requests is the program's: the child's value stays its own
+        owner::call(owner::Class::Program, const_drain);
+        assert_eq!(pending(&child), 1);
+        owner::call(owner::Class::Program, || const_drain_front(&child.front));
+        assert_eq!(pending(&child), 0);
+        assert!(child.front.consts.contains_key(&(active, vec![])));
+        assert!(!program.front.consts.contains_key(&(active, vec![])));
+        assert!(prefront_slot_once(&child.front, reads));
+        // a build a panic left open closes in its own unit, never the current one
+        owner::call(owner::Class::Program, || unsafe {
+            let frame = frame_enter(std::ptr::null());
+            begin_build(up, reads).unwrap();
+            frame_leave(frame);
+            assert!(!child.fns[reads as usize].is_building());
+        });
+        queue::retain(|_| false);
+        SPEC_UNIT.store(std::ptr::null_mut(), Ordering::Release);
+        // SAFETY: all work belonging to these isolated units has ended.
+        unsafe { UNIT = std::ptr::null_mut(); }
     }
 
     #[test]

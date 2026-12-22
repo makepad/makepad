@@ -17,13 +17,7 @@ pub(super) unsafe fn rollback_refused(up: *mut Unit, consts_hit: &[DefId], added
     if pre_paused {
         crate::inspect::instrument::resume_program();
     }
-    // the running code's copies are on the record again (with what the dropped builds noted:
-    // a host noted only there is built again for nothing, never left out)
-    for (id, hosts) in copies_before.drain(..) {
-        for h in hosts {
-            crate::jit::insert_inlined_into(u, id, h);
-        }
-    }
+    restore_copies(u, std::mem::take(copies_before));
     if !staged_keeps.is_empty() {
         u.kept_old.retain(|s, _| !staged_keeps.contains(s));
         let fns = &u.fns;

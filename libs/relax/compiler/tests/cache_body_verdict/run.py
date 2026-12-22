@@ -7,7 +7,8 @@ compiles that fn again (and Gandalf checks it again); a caller that did not take
 An interface edit (an attribute on its header) compiles the callers again too. What each run
 compiled or linked is the cache trace's (RELAX_CACHE_TRACE). (The app's own crates are
 type-checked whole before main, a crate at a time: a body edit checks the crate again, which is
-no per-item question.)"""
+no per-item question.) Per item is how the legacy stores work (RELAX_POOL_BACKEND=v1, set here): the
+pool (v2) drops its whole image at an edit."""
 import atexit
 import os
 from pathlib import Path
@@ -73,7 +74,7 @@ with tempfile.TemporaryDirectory(prefix='relax-body-verdict-') as tmp:
                                       ('interface', 19, '#[inline(never)]', {'value', 'dependent'}),
                                       ('warm-interface', 19, '#[inline(never)]', set())]:
         (root / 'src/main.rs').write_text(source.replace('VALUE', str(value)).replace('HEADER', header))
-        env = dict(os.environ, CARGO_INCREMENTAL='0', CARGO_NET_OFFLINE='true',
+        env = dict(os.environ, RELAX_POOL_BACKEND='v1', CARGO_INCREMENTAL='0', CARGO_NET_OFFLINE='true',
                    RELAX_STD=std, RELAX_CACHE='on', RELAX_GANDALF='1', RELAX_GANDALF_TRACE='1',
                    RELAX_STARTUP_PHASE='0', RELAX_CACHE_DIR=str(root / 'cache'),
                    RELAX_CACHE_TRACE=str(root / (tag + '.trace')))

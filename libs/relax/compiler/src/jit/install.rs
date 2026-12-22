@@ -200,6 +200,7 @@ impl Unit {
     pub(super) fn publish_pool_slots(&self, first: u32, n: usize, cancel: &dyn relax_pool_wire::Cancel) -> Result<(), String> {
         let mut entries = Vec::new();
         if self.marks_entries() {
+            self.slots.set_entry_wrappers();
             let mut spans = Vec::with_capacity(n);
             for id in first..first + n as u32 {
                 crate::harness::reach::slot(id);
@@ -529,8 +530,10 @@ impl Unit {
                 self.fns[id as usize].meta_mut().rir = None;
                 // (no summary of the body without its checks outlives it)
                 self.ip_summaries.invalidate(id);
-                unsafe { (*tier_rec(&self.slots, id).add(5)).fetch_or(RETIER_FIX, Ordering::Relaxed) };
-                tier_push(id, Q_RETIER, 0);
+                if !self.aux {
+                    unsafe { (*tier_rec(&self.slots, id).add(5)).fetch_or(RETIER_FIX, Ordering::Relaxed) };
+                    tier_push(id, Q_RETIER, 0);
+                }
             }
         }
         let before = self.fns[id as usize].code;
@@ -639,8 +642,13 @@ impl Unit {
         let origin = if profile_gen == 0 { origin::O3_BASELINE } else { origin::FRESH };
         let verdict = self.pool_candidate(id, CodeKind::new(tier::O3, origin), false, false, profile_gen)
             .ok_or("unsupported pool O3")?;
+        let f = &self.fns[id as usize];
+        let first = !self.aux && !f.is_compiled() && f.patch_gen() == 0 && !matches!(f.key(), FnKey::Ctfe(_));
         let at = self.install_pool_take(id, take, code, relocs, map, inlined, digest, verdict,
             rearm, &relax_pool_wire::NeverCancel)?;
+        // An O3 first build skips install_compiled_inner. The startup recorder
+        // uses first installs to distinguish startup calls from shutdown work.
+        if first { order_install(self, id); }
         if used_features & relax_backend::rir::IrFeature::ContractBounds.bit() != 0 { return Ok(at); }
         let installed = SlotWord::of(&self.slots, id).version();
         if self.fns[id as usize].patch_gen() != 0 || self.fns[id as usize].version != take.version + 1
@@ -781,7 +789,7 @@ impl Unit {
                 }
             } else {
                 // (probes make the body this process's alone, whatever its tier)
-                let v = if crate::inspect::instrument::active(id) { None }
+                let v = if f.is_instrumented(Ordering::Acquire) { None }
                     else if let Some((inputs, _)) = staged {
                         self.pool_candidate_with_unverified(id, kind, inputs.unverified, inputs.provisional, false, 0)
                     } else { optimized.map(|o| o.2).or_else(|| self.pool_candidate(id, kind, false, false, 0)) };
@@ -837,7 +845,7 @@ impl Unit {
             FnKey::Inst(..) | FnKey::Closure(..) => self.plain_twin_of(id),
             _ => None,
         };
-        crate::inspect::patches::replaced(id, sibling);
+        crate::inspect::patches::replaced(self, id, sibling);
         // an interpreted function (its relocatable form) or, in no-codegen mode, a jump (a
         // foreign function's veneer): the slot takes the entry itself, nothing is written
         let code = bytes.as_ref();
@@ -1635,7 +1643,6 @@ impl Unit {
             f.meta_mut().pc_map = prev.2;
             f.meta_mut().patch_gen = prev.3;
             f.meta_mut().rir = None;
-            crate::inspect::patches::replaced(id as u32, || None);
             f.set_o3_baseline(false, Ordering::Relaxed);
             // SPEC-V: the previous code is what ran before the group (its own status is rebuilt with it)
             f.set_unverified(false, Ordering::Relaxed);
@@ -1661,6 +1668,7 @@ impl Unit {
             }
             self.devirt_unverified.remove(&(id as u32));
             if pool { self.restore_pool_tier(id as u32); }
+            crate::inspect::patches::replaced(self, id as u32, || None);
             out.push(id as u32);
         }
         if pool && gen != 0 {
@@ -2954,7 +2962,10 @@ unsafe fn install_compiled_inner(up: *mut Unit, id: u32, mut code: Cow<'_, [u8]>
                 perf_map(a, code_len, &format!("{}{}", perf_name(u, id), tier));
             }
             if linked_from_cache {
-                if baseline { o3_baseline::note_linked(&u.fns[id as usize]); }
+                if baseline {
+                    let f = &u.fns[id as usize];
+                    if u.aux { f.set_o3_baseline(true, Ordering::Release); } else { o3_baseline::note_linked(f); }
+                }
                 u.arm_counter_linked(id, a);
                 if let Some(v) = u.cache.as_ref().and_then(|c| c.tier_verdict(id)) {
                     stored_tier_verdict(u, id, v, base);
@@ -3281,9 +3292,9 @@ mod tests {
         isolated_test!(link_turn_fold_matches_eager_edges_and_promotes_only_edited_rows);
         crate::borrowck::lazy::disable_gandalf();
         let run = |defer| {
-            let (mut u, ids) = crate::jit::tests::unit_of("fold_edges", "#![no_std]
+            let (mut u, ids) = crate::jit::tests::unit_of_opt("fold_edges", "#![no_std]
                 fn leaf() {} fn flag() {} fn cold() {} fn a() {} fn b() {} fn later() {}",
-                &["leaf", "flag", "cold", "a", "b", "later"], true);
+                &["leaf", "flag", "cold", "a", "b", "later"], true, &["+guard"]);
             let [leaf, flag, cold, a, b, later] = ids[..] else { unreachable!() };
             // SAFETY: this test is the only owner and finishes each turn before dropping the unit.
             owner::call(owner::Class::Program, || unsafe {

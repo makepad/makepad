@@ -42,13 +42,42 @@ use sat::{AigVerdict, SatLimits, SatStop};
 pub struct ProofBudget {
     pub max_aig_nodes: usize,
     pub max_conflicts: u64,
-    /// For the whole proof, from the call
+    /// AIG nodes [`sat::sweep`] may encode over all its small checks: most take no conflict, so
+    /// the conflicts alone do not bound its work
+    pub max_sweep_nodes: usize,
+    /// For the whole proof, from the call; [`ProofBudget::NO_DEADLINE`] never reads the clock
     pub deadline: Duration,
+}
+
+impl ProofBudget {
+    pub const NO_DEADLINE: Duration = Duration::MAX;
+
+    /// Bounded by work alone (nodes and conflicts), so a verdict does not depend on how fast or
+    /// how loaded the machine is
+    pub const fn deterministic() -> ProofBudget {
+        ProofBudget { max_aig_nodes: aig::MAX_AIG_NODES, max_conflicts: 4_000, max_sweep_nodes: 1 << 20, deadline: ProofBudget::NO_DEADLINE }
+    }
+
+    /// The budget once `start` is `start.elapsed()` ago (None: the deadline passed)
+    pub(crate) fn left(&self, start: Instant) -> Option<ProofBudget> {
+        if self.deadline == ProofBudget::NO_DEADLINE {
+            return Some(*self);
+        }
+        let deadline = self.deadline.checked_sub(start.elapsed()).filter(|d| !d.is_zero())?;
+        Some(ProofBudget { deadline, ..*self })
+    }
+
+    fn stop_at(&self) -> Option<Instant> {
+        if self.deadline == ProofBudget::NO_DEADLINE {
+            return None;
+        }
+        Instant::now().checked_add(self.deadline)
+    }
 }
 
 impl Default for ProofBudget {
     fn default() -> ProofBudget {
-        ProofBudget { max_aig_nodes: aig::MAX_AIG_NODES, max_conflicts: 20_000, deadline: Duration::from_millis(50) }
+        ProofBudget { max_aig_nodes: aig::MAX_AIG_NODES, max_conflicts: 20_000, max_sweep_nodes: usize::MAX, deadline: Duration::from_millis(50) }
     }
 }
 
@@ -128,7 +157,7 @@ pub fn check_unsat(dag: &mut Dag, formula: BvId, budget: &ProofBudget) -> ProofO
 
 /// Looks for inputs that make `f` 1
 fn refute(dag: &Dag, f: BvId, lhs: BvId, rhs: BvId, budget: &ProofBudget) -> ProofOutcome {
-    let start = Instant::now();
+    let deadline = budget.stop_at();
     if dag.as_const(f) == Some(0) {
         return ProofOutcome::Proven;
     }
@@ -179,8 +208,7 @@ fn refute(dag: &Dag, f: BvId, lhs: BvId, rhs: BvId, budget: &ProofBudget) -> Pro
 
     // merge the nodes simulation pairs up (with at most half the conflicts), then the miter
     // that is left
-    let deadline = Some(start + budget.deadline);
-    let swept = sat::sweep(&b.aig, root, &sims, budget.max_conflicts / 2, deadline);
+    let swept = sat::sweep(&b.aig, root, &sims, budget.max_conflicts / 2, budget.max_sweep_nodes, deadline);
     let limits = SatLimits { max_conflicts: budget.max_conflicts - swept.conflicts, deadline };
     let verdict = if swept.root == aig::Lit::FALSE {
         AigVerdict::Unsat
@@ -1364,6 +1392,12 @@ mod tests {
         let t = Instant::now();
         assert_eq!(prove_equiv(&mut d, &[], l, r, &quick), ProofOutcome::Unknown(UnknownReason::Deadline));
         assert!(t.elapsed() < Duration::from_secs(2), "the deadline did not stop the search");
+        // without a clock the work alone ends it, at the same place every time
+        let work = ProofBudget { max_conflicts: 200, ..ProofBudget::deterministic() };
+        for _ in 0..2 {
+            assert_eq!(prove_equiv(&mut d, &[], l, r, &work), ProofOutcome::Unknown(UnknownReason::Conflicts));
+        }
+        assert_eq!(prove_equiv(&mut d, &[], s, p, &ProofBudget::deterministic()), ProofOutcome::Proven);
     }
 
     // ---- every stage against the concrete semantics

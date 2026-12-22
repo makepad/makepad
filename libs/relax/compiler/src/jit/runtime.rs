@@ -214,6 +214,10 @@ pub(super) extern "C" fn tls_exit(p: *mut u8) {
 /// Runs the program's thread-local destructors of block `p` and frees it (thread exit, or the end
 /// of a native worker's callback: domain_callback).
 pub(super) fn tls_dtor(p: *mut u8) {
+    for (base, token) in drain_tls(p) { crate::domain::thread_finished(base, token); }
+}
+
+fn drain_tls(p: *mut u8) -> Vec<(u64, u64)> {
     // pthread clears its key before calling us. Reinstall it while Relax std destructors run.
     set_tls_block(p);
     // The thread body has already left its recovery point. Give each JIT
@@ -232,7 +236,7 @@ pub(super) fn tls_dtor(p: *mut u8) {
     } else {
         tls_block_done(p as u64);
     }
-    for (base, token) in registrations { crate::domain::thread_finished(base, token); }
+    registrations
 }
 
 /// A wasm32 program reads its thread-local block through 32-bit offsets into its window
@@ -259,25 +263,31 @@ pub(crate) fn window_tls_block() {
 
 /// A short callback from a long-lived native worker gets a scoped app TLS block. In
 /// particular, the live-edit watcher must not keep an old domain registered until it exits.
-pub(crate) fn domain_callback<R>(base: u64, token: u64, f: impl FnOnce() -> R) -> R {
+pub(crate) fn domain_callback<R>(base: u64, token: u64, unit: Option<*mut Unit>, f: impl FnOnce() -> R) -> R {
     let _kept = crate::zone_alloc::kept();
     let previous = tls_block();
-    struct Restore(u64, Vec<u64>);
+    let place = crate::domain::Place::here();
+    struct Restore(u64, Vec<u64>, *mut Unit, crate::domain::Place);
     impl Drop for Restore {
         fn drop(&mut self) {
-            tls_dtor(os::tls::get(tls_key()));
+            // Destructors still dispatch in the private unit. Restore the
+            // worker before the last registration can destroy that unit.
+            let registrations = drain_tls(os::tls::get(tls_key()));
+            CUR_UNIT.with(|c| c.set(self.2));
             set_tls_block(self.0 as *mut u8);
             os::tls::static_tls_swap(&mut self.1);
-            // back in the worker's domain, and its heap: only selected, as it was (entering
-            // would register the worker there for the rest of its life)
-            crate::domain::select(unsafe { *(self.0 as *const u64) });
+            // back in the worker's domain and heap, as it was (entering would register the
+            // worker there for the rest of its life)
+            self.3.put_back();
+            for (base, token) in registrations { crate::domain::thread_finished(base, token); }
         }
     }
     set_tls_block(std::ptr::null_mut());
     // the program's thread-locals in static TLS start fresh too (the thread's come back after)
     let mut saved = Vec::new();
     os::tls::static_tls_swap(&mut saved);
-    let _restore = Restore(previous, saved);
+    let previous_unit = CUR_UNIT.with(|c| c.replace(unit.unwrap_or_else(|| c.get())));
+    let _restore = Restore(previous, saved, previous_unit, place);
     crate::domain::relax_domain_enter(base, token);
     f()
 }
@@ -2037,12 +2047,10 @@ pub(crate) unsafe fn call_jit_nested(u: *mut Unit, entry: u64, arg: u64) -> Resu
     if sampled {
         sampler_enter((&*u).exec_base, (&*u).exec_size);
     }
-    let here = crate::domain::current();
+    let here = crate::domain::Place::here();
     let r = call_jit_inner(u, entry, arg);
     if r.is_err() {
-        if crate::domain::current() != here {
-            crate::domain::select(here);
-        }
+        here.put_back();
         let _ = CUR_UNIT.try_with(|c| c.set(u));
     }
     if sampled {
@@ -2083,6 +2091,7 @@ pub(super) unsafe fn call_jit_with_domain(u: *mut Unit, domain: u64, entry: u64,
     // or static initializer (`call_jit_initializer`) borrows the compiler's thread: it registers
     // it only for the call and retires that registration after (domain::enter_initializer), so a
     // proc-macro return or a failed call leaves no stale thread in the domain.
+    let place = crate::domain::Place::here();
     let here = crate::domain::current();
     let r = if initializer {
         let _scope = crate::domain::enter_initializer(domain, here);
@@ -2091,9 +2100,7 @@ pub(super) unsafe fn call_jit_with_domain(u: *mut Unit, domain: u64, entry: u64,
         let switch = domain != here;
         if switch { crate::domain::enter(domain); }
         let r = call_jit_inner(u, entry, arg);
-        if switch || (r.is_err() && crate::domain::current() != here) {
-            crate::domain::select(here);
-        }
+        if switch || r.is_err() { place.put_back(); }
         r
     };
     if sampled {
@@ -2270,6 +2277,10 @@ pub(crate) fn test_retiring_pool_slot(u: &mut Unit, slot: u32) {
 pub(super) unsafe fn pool_before_front(up: *mut Unit, id: u32) -> Option<u64> {
     let gate = (&*up).hydrate.clone();
     if gate.is_ready() || gate.pool_bridge().is_none() { return None; }
+    // A pooled child has no front to wait for: its call links here or fails.
+    if (&*up).pooled_child() {
+        return Some(pool_demand::child_demand(up, id).unwrap_or_else(|| (&*up).failed_hydration_target()));
+    }
     if let Some(at) = pool_demand::demand(up, id) { return Some(at); }
     let cancel = pool_demand::cancellation(&gate);
     let stopped = || (&*up).pool_stopped() || owner::exit_active() || crate::run_threads::ending()
@@ -2786,8 +2797,6 @@ mod precompile_parallel_tests {
         session.options.live = true;
         session.options.tier1 = true;
         session.options.tyck_ahead = false;
-        // A patch guard's slow call would require a real slot even if the body inlines.
-        session.options.opt.push("-guard".into());
         let session = std::sync::Arc::new(session);
         let (prog, core, krate) = if input == LazyInput::Closure {
             if std::env::var_os("RELAX_STD").is_none() {
@@ -3052,8 +3061,13 @@ mod precompile_parallel_tests {
     fn batched_link_edit_rebuilds_exactly_the_inlining_hosts() {
         let Some((phase, dir)) = run_o3_cache_phases(
             "jit::runtime::precompile_parallel_tests::batched_link_edit_rebuilds_exactly_the_inlining_hosts",
-            "RELAX_BATCH_EDIT_PHASE", "RELAX_BATCH_EDIT_DIR", &["cold", "serial", "batch", "serial_layout", "batch_layout"],
+            "RELAX_BATCH_EDIT_PHASE", "RELAX_BATCH_EDIT_DIR", &[
+                "cold", "serial", "batch", "serial_layout", "batch_layout",
+                "guard_cold", "guard_serial", "guard_batch", "guard_serial_layout", "guard_batch_layout",
+            ],
         ) else { return };
+        let guarded = phase.starts_with("guard_");
+        let phase = phase.trim_start_matches("guard_");
         crate::borrowck::lazy::disable_gandalf();
         let source = "#![no_std]
             mod caller;
@@ -3071,6 +3085,7 @@ mod precompile_parallel_tests {
         session.options.live = true;
         session.options.tier1 = true;
         session.options.tyck_ahead = false;
+        if guarded { session.options.opt.push("+guard".into()); }
         let session = std::sync::Arc::new(session);
         let mut prog = Program::new(&session);
         let krate = prog.load_crate("batch_edit", path.to_str().unwrap(), 2021, crate::cfg::CfgSet::host(&session, &[]), vec![]).unwrap();
@@ -3079,7 +3094,8 @@ mod precompile_parallel_tests {
         let mut u = Unit::new(prog, tcx, krate);
         let up = &mut *u as *mut Unit;
         unsafe { set_runtime_unit(up); }
-        let attach = unsafe { attach_disk_cache(up, dir.join("cache"), krate) }.unwrap();
+        let cache = dir.join(if guarded { "guard_cache" } else { "cache" });
+        let attach = unsafe { attach_disk_cache(up, cache, krate) }.unwrap();
         let [leaf, first, other, second] = owner::call(owner::Class::Program, || {
             ["leaf", "first", "other", "second"].map(|name| crate::cache::tests::slot(&u, krate, name))
         });
@@ -3116,7 +3132,8 @@ mod precompile_parallel_tests {
         assert_eq!(u.stats.tier1_cached, 3);
         assert!(u.has_copies(leaf));
         assert_eq!(u.copies_of(leaf).as_ref(), [first, second]);
-        assert_eq!(u.copy_hosts_of(leaf).as_ref(), [first, second]);
+        if guarded { assert_eq!(u.copy_hosts_of(leaf).as_ref(), [first, second]); }
+        else { assert!(u.copy_hosts_of(leaf).is_empty()); }
         let run = |id| {
             let mut out = 0u32;
             unsafe { call_jit(up, (*up).entry(id), &mut out as *mut u32 as u64) }.unwrap_or_else(|p| panic!("{}", p.message));
@@ -3131,11 +3148,11 @@ mod precompile_parallel_tests {
         let layout = phase.ends_with("_layout");
         assert!(!u.fns[leaf as usize].is_compiled() && u.fns[leaf as usize].meta().rir.is_none());
         let src = if layout { source.replace("value: u32", "value: u64") } else { source.replace("value: 11", "value: 17") };
-        let edit = crate::reload::Edit { file, path, src: src.into_bytes() };
+        let edit = |src: String| crate::reload::Edit { file, path: path.clone(), src: src.into_bytes() };
         // Make the replacements call the leaf, so staging removes its last copy.
         u.opt.inline = false;
         assert_eq!(!u.linked_copies.is_empty(), deferred);
-        let outcome = unsafe { crate::reload::apply(up, vec![edit]) };
+        let outcome = unsafe { crate::reload::apply(up, vec![edit(src)]) };
         assert_eq!(outcome.rung, crate::reload::Rung::Patch, "{:?}", outcome.lines);
         assert_eq!(outcome.beyond.layouts, layout);
         assert!(u.linked_copies.is_empty());
@@ -3162,6 +3179,18 @@ mod precompile_parallel_tests {
         assert!(u.fns[pending as usize].meta().rir.is_none());
         assert_eq!(changed(&u, before), [first, second]);
         assert_eq!(hosts.map(run), [11, 5, 10]);
+
+        // The restored code contains the old copies again. The next edit must replace
+        // both hosts even when they have no guards to redirect the stale copies.
+        assert!(u.has_copies(leaf));
+        assert_eq!(u.copies_of(leaf).as_ref(), [first, second]);
+        let before = hosts.map(|id| u.fns[id as usize].version);
+        let next = edit(source.replace("value: 11", "value: 23"));
+        // SAFETY: this phase still owns the unit and the previous transaction has ended.
+        let outcome = unsafe { crate::reload::apply(up, vec![next]) };
+        assert_eq!(outcome.rung, crate::reload::Rung::Patch, "{:?}", outcome.lines);
+        assert_eq!(changed(&u, before), [first, second]);
+        assert_eq!(hosts.map(run), [23, 5, 22]);
     }
 
     #[test]

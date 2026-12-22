@@ -1,3 +1,4 @@
+// corpus: cargo it tests the build script module through relax_base
 use relax_base::{json, resolve, srchash, Session};
 use std::collections::BTreeSet;
 use std::fs;

@@ -688,9 +688,9 @@ fn compare_publish_reference_behaviour() {
 }
 
 mod body_contract {
-    use crate::record::tests::{a64_record, d, ro_record};
+    use crate::record::tests::{a64_record, d, ro_record, A64_CODE, DIAG};
     use crate::record::*;
-    use crate::{Digest32, NeverCancel, WireError, WireReader};
+    use crate::{Digest32, NeverCancel, TierRank, TierVerdict, WireError, WireReader};
     use alloc::vec::Vec;
 
     fn sha(bytes: &[u8]) -> Digest32 {
@@ -699,6 +699,42 @@ mod body_contract {
 
     fn stamp() -> BodyFeatureStamp {
         BodyFeatureStamp { ir_feature_mask: 0x101, feature_epoch: d(5), core_abi: 7 }
+    }
+
+    #[test]
+    fn one_stored_record_serves_each_identity_that_authenticates_it() {
+        let record = |body: FnRecord<'static>| {
+            let mut r = StampedFnRecord { body, stamp: stamp() };
+            r.body.object_id = r.digest(&sha).unwrap();
+            r
+        };
+        let own = record(a64_record());
+        let twin = record(FnRecord { fn_code_key: d(0xf7), cert_digest: d(0xc7), ..a64_record() });
+        assert_ne!(own.body.object_id, twin.body.object_id);
+        assert_eq!(own.body_digest(&sha), twin.body_digest(&sha));
+        let mut bytes = Vec::new();
+        own.encode(&mut bytes).unwrap();
+        let read = |bytes: &'static [u8], as_: &StampedFnRecord<'_>| StampedFnRecord::decode_as(bytes, as_.body.object_id, as_.body.fn_code_key,
+            as_.body.cert_digest, |parts| sha(&parts.concat()));
+        assert_eq!(StampedFnRecord::stored_body_digest(&bytes, |parts| sha(&parts.concat())), own.body_digest(&sha));
+        assert!(StampedFnRecord::stored_body_digest(&bytes[..64], |parts| sha(&parts.concat())).is_err());
+        let bytes: &'static [u8] = bytes.leak();
+        assert_eq!(read(bytes, &own), Ok(own));
+        assert_eq!(read(bytes, &twin), Ok(twin), "the reader's own identity, never the stored one");
+        // An identity that did not elect this body is refused, as are changed bytes.
+        assert!(read(bytes, &StampedFnRecord { body: FnRecord { cert_digest: d(0xc8), ..twin.body }, ..twin }).is_err());
+        assert!(read(bytes, &StampedFnRecord { body: FnRecord { object_id: own.body.object_id, ..twin.body }, ..twin }).is_err());
+        let code = bytes.windows(A64_CODE.len()).position(|w| w == A64_CODE).unwrap();
+        for at in [RecordHeader::LEN, RecordHeader::LEN + BodyFeatureStamp::LEN + 96, code, bytes.len() - 1] {
+            let mut bad = bytes.to_vec();
+            bad[at] ^= 2;
+            assert!(read(bad.leak(), &twin).is_err(), "byte {at}");
+        }
+        // Anything but the identity keeps records apart, a tier or a diagnostic included.
+        for other in [FnRecord { verdict: TierVerdict { rank: TierRank::O1, ..a64_record().verdict }, ..a64_record() },
+            FnRecord { diag: DiagTail::new(&DIAG[..2]), ..a64_record() }, FnRecord { frame_size: 64, ..a64_record() }] {
+            assert_ne!(record(other).body_digest(&sha), own.body_digest(&sha));
+        }
     }
 
     #[test]

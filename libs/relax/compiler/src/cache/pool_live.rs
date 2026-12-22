@@ -84,6 +84,8 @@ impl LiveBatch {
 
     pub fn functions(&self) -> usize { self.code.len() }
 
+    pub(super) fn o3_functions(&self) -> usize { self.code.iter().filter(|row| row.tier == TIER_O3).count() }
+
     /// `later` after this one.
     pub fn extend(&mut self, later: LiveBatch) {
         self.code.extend(later.code);
@@ -381,6 +383,13 @@ pub type ReadFile = Box<dyn Fn(PoolFile, u64, &mut [u8]) -> Result<(), PoolError
 /// a crate the program does not have yet.
 pub type LedgerCheck = Arc<dyn Fn(&[u8]) -> Option<bool> + Send + Sync>;
 
+#[derive(Clone)]
+pub(super) struct LedgerRules {
+    pub check: LedgerCheck,
+    /// Private leases require a complete build and an explicit ledger, even when empty.
+    pub required: bool,
+}
+
 /// An app's store as one generation has it, open for a run.
 pub struct StorePage {
     page: OpenPage,
@@ -388,7 +397,7 @@ pub struct StorePage {
     read: ReadFile,
     /// the frames read so far
     frames: Mutex<HashMap<(FileId16, u64), Arc<Vec<u8>>>>,
-    ledger: LedgerCheck,
+    ledger: LedgerRules,
     /// per row, for the ledgers checked so far: [`HOLDS`] or [`MOVED`]. The workers of a start ask
     /// for every slot of its image, so this has no lock
     current: Box<[AtomicU8]>,
@@ -421,7 +430,7 @@ impl std::ops::Deref for Bytes {
 }
 
 impl StorePage {
-    fn open<R: PoolReader>(pool: &R, lease: &R::Lease, catalog: &Catalog<'_>, entry: &PageEntry, ledger: LedgerCheck,
+    fn open<R: PoolReader>(pool: &R, lease: &R::Lease, catalog: &Catalog<'_>, entry: &PageEntry, ledger: LedgerRules,
         files: &dyn Fn(&R, &R::Lease, &[PoolFile]) -> Result<ReadFile, PoolError>) -> Result<StorePage, PoolOpError> {
         let packs = catalog.page_packs(entry).map(|p| p.map(|entry| (entry.pack_id, StorePack { entry, frames: OnceLock::new() })))
             .collect::<Result<HashMap<_, _>, WireError>>()?;
@@ -483,13 +492,14 @@ impl StorePage {
 
     /// Whether what macros read for `row`'s code is what it was.
     fn ledger_holds(&self, index: &Index<'_>, row: &LiveRow) -> bool {
+        if self.ledger.required && !matches!(pool_tier_of(row.tier), Some((_, false))) { return false; }
         let holds = || -> Option<bool> {
             // (its last need, if it has one: Cache::take_live)
-            let Some(n) = index.live_refs(row).ok()?.last() else { return Some(true) };
+            let Some(n) = index.live_refs(row).ok()?.last() else { return Some(!self.ledger.required) };
             let checked = self.current.get(usize::try_from(n).ok()?)?;
             match checked.load(Ordering::Relaxed) { 0 => {} c => return Some(c == HOLDS) }
             let need = index.live(n).ok()?;
-            let holds = need.kind != LiveKind::Ledger || (self.ledger)(&self.bytes(&need)?)?;
+            let holds = if need.kind == LiveKind::Ledger { (self.ledger.check)(&self.bytes(&need)?)? } else { !self.ledger.required };
             checked.store(if holds { HOLDS } else { MOVED }, Ordering::Relaxed);
             Some(holds)
         };
@@ -606,6 +616,11 @@ impl Stores {
     /// The stores for the app `key` in the pool's current generation; None: there is none of `env`.
     /// `files` makes a reader of a page's packs that outlives the lease.
     pub fn open<R: PoolReader + Send + Sync + 'static>(pool: Arc<R>, key: AppKey, env: Digest32, ledger: LedgerCheck,
+        files: impl Fn(&R, &R::Lease, &[PoolFile]) -> Result<ReadFile, PoolError> + Send + 'static) -> Result<Option<Stores>, PoolOpError> {
+        Self::open_with(pool, key, env, LedgerRules { check: ledger, required: false }, files)
+    }
+
+    pub(super) fn open_with<R: PoolReader + Send + Sync + 'static>(pool: Arc<R>, key: AppKey, env: Digest32, ledger: LedgerRules,
         files: impl Fn(&R, &R::Lease, &[PoolFile]) -> Result<ReadFile, PoolError> + Send + 'static) -> Result<Option<Stores>, PoolOpError> {
         let found = with_catalog(&*pool, |lease, catalog| {
             let entry = catalog.pages_of(key, PageKind::Store)?.find(|p| !matches!(p, Ok(p) if p.seal != env)).transpose()?;
@@ -731,6 +746,7 @@ impl StoreWrite {
 /// A v2 cache's side of its app's store.
 #[derive(Default)]
 pub(super) struct Live {
+    pub lease: Option<pool_lease::Lease>,
     /// this run's builds go to the store
     pub on: bool,
     pub stores: Option<Arc<Stores>>,
@@ -887,11 +903,30 @@ impl Cache {
         self.live.batch += 1;
         if out.is_empty() { return (out, batch); }
         out.used = self.linked_key.values().map(|k| (*k, self.live.linked.get(k).copied())).collect();
-        let (late, moved) = (crate::sip::late_inputs(), crate::sip::late_moved());
+        let mut ambiguous = Vec::new();
+        let (late, moved) = match &self.live.lease {
+            None => (crate::sip::late_inputs(), crate::sip::late_moved()),
+            Some(pool_lease::Lease::Producer(inputs)) => {
+                let Some(late) = inputs.snapshot() else { return (LiveBatch::default(), batch) };
+                let names = pool_lease::named_crates(&self.crate_names);
+                if self.crate_by_ident.len() != self.crate_ident.len() || late.iter().any(|(name, ..)| !names.contains_key(name.as_str())) {
+                    return (LiveBatch::default(), batch);
+                }
+                for (i, name) in self.crate_names.iter().enumerate() {
+                    if names[name.as_str()].is_none() { ambiguous.push(i as u32); }
+                }
+                (late, Vec::new())
+            }
+            Some(_) => return (LiveBatch::default(), batch),
+        };
         let mut ledgers: HashMap<u32, Option<u128>> = HashMap::new();
         let mut made = Vec::new();
         out.code.retain_mut(|c| {
             let ledger = *ledgers.entry(c.krate).or_insert_with(|| {
+                self.crate_closure.get(c.krate as usize)?;
+                // Never assign a shared name's reads to one of its nodes.
+                // An independent dependency can still certify its own code.
+                if ambiguous.iter().any(|&id| self.domains().sees_all(c.krate, &[id])) { return None; }
                 if self.reads_moved(c.krate, false, &moved) { return None; }
                 let bytes = self.code_ledger(c.krate, &late);
                 let id = record_id(LiveKind::Ledger, &bytes);
@@ -931,6 +966,7 @@ impl Linker {
                 if twin && row.tier == TIER_O3 | TIER_PROVISIONAL { continue; }
                 let Some(bytes) = page.bytes(&row) else { stale = true; continue };
                 let Some((payload, pc)) = code_parts(&bytes) else { continue };
+                if page.ledger.required && payload_tier(payload) != Some(row.tier) { stale = true; continue; }
                 if self.check_inputs(u, payload, None) != Some(true) { stale = true; continue; }
                 let Some(linked) = self.link_entry(u, id, payload, None, PcSource::Pending(pc), None) else { failed = true; continue };
                 let sum = page.index().and_then(|index| StorePage::sum(&index, &row));
@@ -1213,6 +1249,26 @@ mod tests {
         let best = own.build(1, None).map(|(row, sum)| (row.tier, sum));
         assert_eq!(best, Some((TIER_O1, sum(b"held"))));
         assert!(own.build(1, Some(sum(b"stale"))).is_none() && own.build(2, None).is_none());
+    }
+
+    #[test]
+    fn lease_store_requires_complete_code_and_an_explicit_ledger() {
+        let s = Store::new(31);
+        let mut b = batch(|l| {
+            object(l, 100, b"data", &[]);
+            build(l, 1, TIER_O3, b"complete", &[100, 200]);
+            build(l, 2, TIER_O3, b"absent", &[]);
+            build(l, 3, TIER_O3, b"data only", &[100]);
+            build(l, 4, TIER_O3 | TIER_PROVISIONAL, b"stand-in", &[200]);
+            build(l, 5, TIER_BASE | TIER_PROVISIONAL, b"unverified", &[200]);
+        });
+        b.objects.push(LiveObject { key: 200, id: record_id(LiveKind::Ledger, b"same"), kind: LiveKind::Ledger,
+            bytes: Arc::new(b"same".to_vec()), needs: vec![] });
+        s.publish(1, true, &b);
+        let mut stores = s.open(1, ENV).unwrap();
+        let own = stores.own.as_mut().unwrap();
+        own.ledger.required = true;
+        assert_eq!([1, 2, 3, 4, 5].map(|key| own.has(key)), [true, false, false, false, false]);
     }
 
     /// An app finds what other apps stored since, for the same code generator and machine alone.

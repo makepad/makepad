@@ -1128,8 +1128,8 @@ impl Gate {
     }
 }
 
-/// `pid` leads a process group (`run_cargo`): the group ends.
-pub(crate) fn end_group(pid: u32) {
+/// `pid` leads a process group (`run_cargo`, the runner's O3 precompile): the group ends.
+pub fn end_group(pid: u32) {
     #[cfg(unix)]
     {
         extern "C" { fn kill(pid: i32, sig: i32) -> i32; }

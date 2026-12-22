@@ -1003,23 +1003,23 @@ pub fn slot_sets(f: &Func) -> Option<(Vec<Vec<u32>>, Vec<bool>, Vec<bool>)> {
                 for_defs(i, |d| {
                     let cur = &mut der[d.0 as usize];
                     for &s in &src {
-                        if !cur.contains(&s) {
-                            cur.push(s);
-                            changed = true;
-                            stale |= read_in[d.0 as usize] == rounds;
+                        if cur.contains(&s) {
+                            continue;
                         }
+                        if cur.len() == SLOT_SET_MAX {
+                            // Every possible slot escapes, including later additions. Keep the
+                            // mixed set stable so discarded members cannot restart the scan.
+                            for &slot in cur.iter() {
+                                esc[slot as usize] = true;
+                            }
+                            esc[s as usize] = true;
+                            continue;
+                        }
+                        cur.push(s);
+                        changed = true;
+                        stale |= read_in[d.0 as usize] == rounds;
                     }
                 });
-            }
-        }
-        // sets too big: their slots escape, the sets stop growing
-        for v in der.iter_mut() {
-            if v.len() > SLOT_SET_MAX {
-                stale = true;
-                for &s in v.iter() {
-                    esc[s as usize] = true;
-                }
-                v.truncate(SLOT_SET_MAX);
             }
         }
         // (the last round allowed still counts as unsettled when it changed a set)
@@ -1042,7 +1042,8 @@ pub fn slot_sets(f: &Func) -> Option<(Vec<Vec<u32>>, Vec<bool>, Vec<bool>)> {
     for p in &f.params {
         ndef[p.0 as usize] += 1;
     }
-    let mut arg_ok: Vec<bool> = f.slots.iter().map(|s| s.arg).collect();
+    // A discarded member could be read through the mixed pointer after the call.
+    let mut arg_ok: Vec<bool> = f.slots.iter().zip(&esc).map(|(s, &escaped)| s.arg && !escaped).collect();
     let any_arg = arg_ok.iter().any(|x| *x);
     let mut calls: Vec<&Inst> = Vec::new();
     for b in &f.blocks {

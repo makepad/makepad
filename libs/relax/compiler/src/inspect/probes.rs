@@ -11,7 +11,7 @@
 //!
 //! In the probe, `std::relax::probe::{emit, count, hist, sample, pause}` record for that probe.
 
-use super::{json_str, now_ms, short};
+use super::{json_str, now_ms, patches::Instruments, short};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{Relaxed, SeqCst}};
 use std::sync::Arc;
@@ -62,29 +62,62 @@ pub struct Probe {
 /// How many emitted values a probe keeps for `probe read`.
 pub const RECENT: usize = 256;
 
-pub static PROBES: Mutex<Vec<Arc<Probe>>> = Mutex::new(Vec::new());
 pub static NEXT: AtomicU64 = AtomicU64::new(1);
 
+/// Allocate a probe in the same table its instrumented code will index.
+/// The caller captures the lease before entering the compiler owner.
+pub fn register(u: &crate::jit::Unit, lease: Option<crate::domain::DomainId>, id: u32, hook: &str, emits: Vec<(u32, Vec<String>)>) -> (Arc<Probe>, u64) {
+    let _kept = crate::zone_alloc::kept();
+    let p = Arc::new(Probe {
+        id,
+        hook: hook.to_string(),
+        slots: Mutex::new(Vec::new()),
+        on: AtomicBool::new(true),
+        hits: AtomicU64::new(0),
+        ns: AtomicU64::new(0),
+        timed: AtomicU64::new(0),
+        failed: Mutex::new(None),
+        agg: Mutex::new(Aggregates::default()),
+        emits,
+    });
+    let state = Instruments::get(u, lease);
+    let mut ps = state.probes.lock().unwrap_or_else(|e| e.into_inner());
+    ps.push(p.clone());
+    (p, ps.len() as u64 - 1)
+}
+
+fn with_table<T>(f: impl FnOnce(&Instruments) -> T) -> Option<T> {
+    let up = crate::jit::current_unit();
+    // SAFETY: the running program, or a registered private domain thread,
+    // keeps the selected unit alive for this call.
+    let u = unsafe { up.as_ref() }?;
+    Some(f(u.instruments.get()?))
+}
+
+/// Probes still attached to slots in this unit. Drop the table lock before
+/// the caller formats reports or waits for the compiler.
+pub fn installed() -> Vec<Arc<Probe>> {
+    with_table(|s| s.probes.lock().unwrap_or_else(|e| e.into_inner()).iter()
+        .filter(|p| !p.slots.lock().unwrap_or_else(|e| e.into_inner()).is_empty()).cloned().collect()).unwrap_or_default()
+}
+
 thread_local! {
-    /// the probe running on this thread (index into PROBES) and its timed start (0: untimed)
-    static CURRENT: std::cell::Cell<(usize, u64)> = const { std::cell::Cell::new((usize::MAX, 0)) };
+    /// Unit identity, probe index in that unit, and timed start (0: untimed).
+    static CURRENT: std::cell::Cell<(usize, usize, u64)> = const { std::cell::Cell::new((0, usize::MAX, 0)) };
 }
 
 /// Is a probe running on this thread? (its panics are the probe's, handled at its landing)
 pub fn in_probe() -> bool {
-    CURRENT.try_with(|c| c.get().0 != usize::MAX).unwrap_or(false)
+    CURRENT.try_with(|c| c.get().0 != 0 && c.get().0 == crate::jit::current_unit() as usize).unwrap_or(false)
 }
 
 fn probe_at(i: u64) -> Option<Arc<Probe>> {
-    PROBES.lock().unwrap_or_else(|e| e.into_inner()).get(i as usize).cloned()
+    with_table(|s| s.probes.lock().unwrap_or_else(|e| e.into_inner()).get(i as usize).cloned())?
 }
 
 fn current() -> Option<Arc<Probe>> {
-    let (i, _) = CURRENT.try_with(|c| c.get()).ok()?;
-    if i == usize::MAX {
-        return None;
-    }
-    probe_at(i as u64)
+    if !in_probe() { return None; }
+    probe_at(CURRENT.try_with(|c| c.get().1).ok()? as u64)
 }
 
 rt_fn! {
@@ -96,15 +129,15 @@ fn rt_probe_enter(i: u64) -> u64 {
     }
     let n = p.hits.fetch_add(1, Relaxed);
     let t = if n % 64 == 0 { crate::clock::wall_ns().max(1) } else { 0 };
-    let _ = CURRENT.try_with(|c| c.set((i as usize, t)));
+    let _ = CURRENT.try_with(|c| c.set((crate::jit::current_unit() as usize, i as usize, t)));
     1
 }
 }
 
 rt_fn! {
 fn rt_probe_leave() {
-    let Ok((i, t)) = CURRENT.try_with(|c| c.replace((usize::MAX, 0))) else { return };
-    if t != 0 {
+    let Ok((unit, i, t)) = CURRENT.try_with(|c| c.replace((0, usize::MAX, 0))) else { return };
+    if t != 0 && unit == crate::jit::current_unit() as usize {
         if let Some(p) = probe_at(i as u64) {
             p.ns.fetch_add(crate::clock::wall_ns().saturating_sub(t), Relaxed);
             p.timed.fetch_add(1, Relaxed);
@@ -117,13 +150,13 @@ rt_fn! {
 /// The probe's unwind landing: the probe panicked. It is disabled, the panic ends here and the
 /// hooked fn goes on.
 fn rt_probe_failed(i: u64) {
-    let _ = CURRENT.try_with(|c| c.set((usize::MAX, 0)));
+    let _ = CURRENT.try_with(|c| c.set((0, usize::MAX, 0)));
     let msg = crate::jit::take_panic_message().unwrap_or_else(|| "panic".into());
     crate::jit::abandon_unwind();
     if let Some(p) = probe_at(i) {
         p.on.store(false, SeqCst);
         *p.failed.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg.clone());
-        super::events::emit("probe", &format!("P{}|failed", p.id), &format!("\"probe\":\"P{}\",\"failed\":{},\"note\":\"the probe is disabled; the program went on\"", p.id, json_str(&short(&msg, 300))));
+        let _ = with_table(|state| state.emit(&format!("P{}|failed", p.id), &format!("\"probe\":\"P{}\",\"failed\":{},\"note\":\"the probe is disabled; the program went on\"", p.id, json_str(&short(&msg, 300)))));
     }
 }
 }
@@ -160,7 +193,7 @@ pub extern "C" fn relax_probe_emit(at: u32, t: *const u8, n: usize) {
     if send {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let seq = SEQ.fetch_add(1, Relaxed);
-        super::events::emit("probe", &format!("P{}|{}", p.id, seq), &format!("\"probe\":\"P{}\",\"value\":{}{}", p.id, json_str(&line), named_fields(&p, at, &line)));
+        let _ = with_table(|state| state.emit(&format!("P{}|{}", p.id, seq), &format!("\"probe\":\"P{}\",\"value\":{}{}", p.id, json_str(&line), named_fields(&p, at, &line))));
     }
 }
 
@@ -209,8 +242,9 @@ pub extern "C" fn relax_probe_sample(k: *const u8, n: usize, t: *const u8, tn: u
 pub extern "C" fn relax_probe_pause() {
     let _kept = crate::zone_alloc::kept();
     let Some(p) = current() else { return };
-    let saved = CURRENT.try_with(|c| c.get()).unwrap_or((usize::MAX, 0));
-    super::instrument::park_here(u64::MAX, &format!("P{}", p.id), &format!("probe::pause in P{} at {}", p.id, p.hook), "");
+    let saved = CURRENT.try_with(|c| c.get()).unwrap_or((0, usize::MAX, 0));
+    let extra = with_table(|s| s.lease).flatten().map(|id| format!(",\"domain\":{id}")).unwrap_or_default();
+    super::instrument::park_here(u64::MAX, &format!("P{}", p.id), &format!("probe::pause in P{} at {}", p.id, p.hook), &extra);
     let _ = CURRENT.try_with(|c| c.set(saved));
 }
 
@@ -433,19 +467,18 @@ fn place_call(f: &mut relax_backend::rir::Func, u: &crate::jit::Unit, idx: u64, 
 
 /// The live probes: (id, hook).
 pub fn live() -> Vec<(u32, String)> {
-    PROBES.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|p| p.on.load(Relaxed) && !p.slots.lock().unwrap_or_else(|e| e.into_inner()).is_empty()).map(|p| (p.id, p.hook.clone())).collect()
+    installed().into_iter().filter(|p| p.on.load(Relaxed)).map(|p| (p.id, p.hook.clone())).collect()
 }
 
 /// Any live injected probe?
 pub fn any() -> bool {
-    PROBES.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|p| p.on.load(Relaxed))
+    with_table(|s| s.probes.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|p| p.on.load(Relaxed))).unwrap_or(false)
 }
 
 /// The live probes' counters: ("P<n> <hook>", hits, ns estimated from the timed hits) and their
 /// `count` keys ("P<n> count <key>", n, 0).
 pub fn counters(out: &mut Vec<(String, u64, u64)>) {
-    let ps: Vec<Arc<Probe>> = PROBES.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|p| p.on.load(Relaxed)).cloned().collect();
-    for p in ps {
+    for p in installed().into_iter().filter(|p| p.on.load(Relaxed)) {
         let (hits, ns, timed) = (p.hits.load(Relaxed), p.ns.load(Relaxed), p.timed.load(Relaxed));
         out.push((format!("P{} {}", p.id, p.hook), hits, if timed > 0 { ns * hits / timed } else { 0 }));
         let a = p.agg.lock().unwrap_or_else(|e| e.into_inner());
@@ -465,10 +498,4 @@ fn fields_of(p: &Probe, line: u32, value: &str) -> Option<Vec<(String, String)>>
         vec![v.to_string()]
     };
     (parts.len() == names.len()).then(|| names.iter().cloned().zip(parts).collect())
-}
-
-/// What this module holds of a run, as a fresh process has it (`run_end`). Nothing of the run is left that could see it.
-pub(crate) unsafe fn reset_statics() {
-    use relax_session::reset_static as reset;
-    reset(&PROBES, Mutex::new(Vec::new()));
 }

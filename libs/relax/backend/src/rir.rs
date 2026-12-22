@@ -777,6 +777,11 @@ pub struct SlotTable {
     /// the embedder's hook for the address C code gets for a slot (`callable`): 0 = none
     callable_hook: std::sync::atomic::AtomicUsize,
     callable_ctx: std::sync::atomic::AtomicUsize,
+    /// Table words name entry wrappers, the body word the replaceable target (`SlotsPtr::wrapped`):
+    /// always in the two-word layout; in the three-word pool layout (entry, publication sequence,
+    /// body) only once its publisher wrote wrappers (`set_entry_wrappers`), else the entry is the
+    /// slot's own thunk.
+    entry_wrappers: std::sync::atomic::AtomicBool,
 }
 
 pub const SLOT_SEGS: usize = 15;
@@ -792,7 +797,17 @@ impl SlotTable {
             stride: [thunk, stub, table, tier],
             callable_hook: std::sync::atomic::AtomicUsize::new(0),
             callable_ctx: std::sync::atomic::AtomicUsize::new(0),
+            entry_wrappers: std::sync::atomic::AtomicBool::new(table == 16),
         }
+    }
+
+    /// The publisher puts entry wrappers in front of the bodies (a live test session's reach marks).
+    pub fn set_entry_wrappers(&self) {
+        self.entry_wrappers.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn entry_wrappers(&self) -> bool {
+        self.entry_wrappers.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Slots in segment `seg`.
@@ -911,10 +926,11 @@ impl SlotsPtr {
     pub fn body(&self, id: u32) -> u64 {
         if self.0.is_null() { 0 } else { unsafe { (*self.0).body(id) } }
     }
-    /// The table word names an entry wrapper and a second word the body (a live test session's
-    /// reach marks): a call through the body word goes past the wrapper (`Reloc::Body`).
+    /// The table word names an entry wrapper and another word the body (a live test session's
+    /// reach marks): a call through the body word goes past the wrapper (`Reloc::Body`). Without
+    /// wrappers the slot's thunk is the cheaper way to the body.
     pub fn wrapped(&self) -> bool {
-        !self.0.is_null() && unsafe { (*self.0).table_stride() } > 8
+        !self.0.is_null() && unsafe { (*self.0).entry_wrappers() }
     }
 }
 
@@ -2026,7 +2042,7 @@ pub struct Func {
     /// computes values in halves made them (compute's eight-lane kernels): `pair256` seeds.
     /// A hint only (pair256 checks every pairing itself); `compact_vregs` renames it.
     pub halves: Vec<(VReg, VReg)>,
-    /// A live session (hot reload): the byte a patch of this fn sets (`SlotTable::patch` of its
+    /// With `+guard` in a live session, the byte a patch of this fn sets (`SlotTable::patch` of its
     /// slot). An inlined copy of the body runs only while it reads 0; once a patch sets it, the
     /// copy's site calls the slot, which holds the patched body (`guard_calls`). Side metadata of
     /// the callee for its callers' inliner: the body's own code does not read it.
@@ -2630,12 +2646,12 @@ impl Func {
 
 /// Source positions are `(file << 32) | byte`, with the inline context in bits 48..61 (0: the
 /// function's own body; k: inlined through `Func::inl[k - 1]`), bit 62 set on a guarded inline
-/// copy's slow call (`POS_GUARD`) and bit 63 on the code of a split body's patched path
+/// copy's checks and slow call (`POS_GUARD`) and bit 63 on the code of a split body's patched path
 /// (`POS_PATCHED`). File indices stay below 1 << 16.
 pub const POS_CTX_SHIFT: u32 = 48;
 /// An inline chain deeper / wider than 14 bits: the context is lost (positions still name lines).
 pub const POS_CTX_LOST: u64 = 0x3fff;
-/// The position bit of a guarded inline copy's slow call (`Func::guard_calls`, `codegen::opt`
+/// The position bit of a guarded inline copy's checks and slow call (`Func::guard_calls`, `codegen::opt`
 /// `inline_site`). The front lowers some source places more than once (a match guard of an
 /// or-pattern, once per alternative): a call there of the same callee is a plain call, which the
 /// call position alone would take for the slow call (never inlined, and its block's branch read as

@@ -1,5 +1,5 @@
 //! Block tables: one logical byte stream stored as independently decodable blocks behind an
-//! offset table, so a reader authenticates and decodes one block at a time. Schema-3 image
+//! offset table, so a reader authenticates and decodes one block at a time. Schema-4 image
 //! sections that are compressed use this form ([`crate::image`]).
 //!
 //! ```text

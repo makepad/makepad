@@ -795,6 +795,11 @@ pub(super) fn drop_glue_body(u: &mut Unit, f: &mut Func, cur: &mut u32, p: VReg,
     let options = &u.prog.session.clone().options;
     let k = u.tcx.tys.kind(t).clone();
     match k {
+        TyKind::Shape(_) => {
+            let key = super::drop_plan::canonicalize_drop_glue(u, t);
+            let id = u.fn_id(key);
+            push(f, *cur, Inst::Call(Callee::Fn(id), vec![p], Vec::new()));
+        }
         TyKind::Adt(d, args, _) => {
             let unwind = options.unwind;
             // the type's own Drop::drop(&mut self) first

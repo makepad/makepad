@@ -120,7 +120,7 @@ impl VarianceExtractor<'_> {
                 for t in [args.parent_args, args.closure_kind_ty, args.closure_sig_as_fn_ptr_ty, args.tupled_upvars_ty] { self.ty(t, xform(v, V::Inv)); }
             }
             TyKind::Const(c) => self.constant(c, v),
-            TyKind::Bool | TyKind::Char | TyKind::Str | TyKind::Int(_) | TyKind::Float(_)
+            TyKind::Shape(_) | TyKind::Bool | TyKind::Char | TyKind::Str | TyKind::Int(_) | TyKind::Float(_)
             | TyKind::Never | TyKind::Foreign(_) | TyKind::Error | TyKind::Infer(_) | TyKind::IntVar(_) | TyKind::FloatVar(_)
             | TyKind::Bound(..) | TyKind::Placeholder(_) | TyKind::Param(_) => {}
         }

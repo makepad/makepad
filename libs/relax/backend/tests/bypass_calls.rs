@@ -81,3 +81,49 @@ fn hot_sites_of_counted_code_call_through_the_body_word_only_past_entry_wrappers
     assert_eq!(calls(&plain, &caller(10.0), &single), thunks, "without entry wrappers the thunks");
     assert_eq!(calls(&off, &caller(10.0), &wrapped), thunks, "RELAX_OPT=-bypass calls the thunks");
 }
+
+/// `compile`, with the pool's immutable dispatch.
+#[cfg(target_arch = "x86_64")]
+fn compile_pool(options: &relax_session::Options, f: &Func, table: &SlotTable) -> (Vec<u8>, Vec<RelocAt>) {
+    let env = relax_backend::x64::Env { slots: SlotsPtr(table), tls_key: 0, tls_slow: 0, resume: 0, opt_regs: true, syms: 0, sym_class: 0, near: true };
+    let c = relax_backend::x64::compile_dispatch(options, f, &env, None, relax_backend::x64::Dispatch::Immutable).unwrap();
+    (c.code[..c.text_len as usize].to_vec(), c.relocs)
+}
+
+#[cfg(target_arch = "aarch64")]
+fn compile_pool(options: &relax_session::Options, f: &Func, table: &SlotTable) -> (Vec<u8>, Vec<RelocAt>) {
+    use relax_backend::arm64::{Dispatch, ReceiverSync};
+    let env = relax_backend::arm64::Env { slots: SlotsPtr(table), tls_key: 0, tls_slow: 0, resume: 0, opt_regs: true, syms: 0, sym_class: 0, near: true };
+    let c = relax_backend::arm64::compile_dispatch(options, f, &env, None, Dispatch::Immutable(ReceiverSync::Isb)).unwrap();
+    (c.code[..c.text_len as usize].to_vec(), c.relocs)
+}
+
+#[test]
+fn pool_slots_without_entry_wrappers_call_the_thunks() {
+    let o = relax_session::Options::default();
+    // three words a slot (entry, publication sequence, body): the entry is the slot's thunk
+    let pool = SlotTable::new(32, 32, 24, 48);
+    let calls = |table: &SlotTable, f: &Func| {
+        let (code, relocs) = compile_pool(&o, f, table);
+        let mut v: Vec<(u32, bool)> = relocs.iter().filter_map(|r| match r.target {
+            Reloc::Call(c) => Some((c, false)),
+            Reloc::Body(c) => Some((c, true)),
+            _ => None,
+        }).collect();
+        v.sort_unstable();
+        #[cfg(target_arch = "aarch64")]
+        let isb = code.chunks_exact(4).any(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]) == 0xD503_3FDF);
+        #[cfg(target_arch = "x86_64")]
+        let isb = { let _ = code; false };
+        (v, isb)
+    };
+    let mut full = caller(-1.0);
+    full.full = true;
+    for (f, what) in [(caller(10.0), "counted"), (full, "full")] {
+        assert_eq!(calls(&pool, &f), (vec![(1, false), (2, false), (3, false)], false), "{what} code of an unwrapped pool calls the thunks");
+    }
+    pool.set_entry_wrappers();
+    let (wrapped, isb) = calls(&pool, &caller(10.0));
+    assert_eq!(wrapped, vec![(1, true), (2, true), (3, false)], "past entry wrappers the hot sites take the body word");
+    assert_eq!(isb, cfg!(target_arch = "aarch64"), "the body word's receiver syncs on arm64");
+}

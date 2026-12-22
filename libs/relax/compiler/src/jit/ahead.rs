@@ -112,7 +112,9 @@ pub(super) const AO_USED: usize = 5;
 /// Probe before the runner resolves a cold graph. A hit leaves the verified
 /// candidate pinned for hosted preflight and launch. Only desktop checkouts
 /// that can publish a precompile should take the offline path.
-pub fn needs_o3_precompile(session: &std::sync::Arc<crate::Session>, workspace: &str, package: &str, flags: &[String]) -> Result<bool, String> {
+pub fn needs_o3_precompile(sess: &crate::Session, args: &[String]) -> Result<bool, String> {
+    let crate::run::HostedArgs::Resolve { workspace, package, flags, profile, .. } = crate::run::hosted_args(sess, args) else { return Ok(false) };
+    let (session, workspace, package, flags) = (&profile, workspace.as_str(), package.as_str(), flags.as_slice());
     let options = &session.options;
     if !cfg!(all(unix, not(target_os = "android"))) || !options.tier1 || options.allow_c || options.no_codegen || session.runtime.boot_only
         || options.check_target != crate::options::CheckTarget::Host
@@ -122,7 +124,8 @@ pub fn needs_o3_precompile(session: &std::sync::Arc<crate::Session>, workspace: 
         || crate::vfs::is_virtual(workspace) || crate::vfs::recording() || crate::why::enabled() {
         return Ok(false);
     }
-    if crate::run::pool_preflight(session, workspace, package, flags).is_some() { return Ok(false); }
+    crate::run::checkout_std_env(workspace);
+    if crate::run::o3_pool_preflight(session, workspace, package, flags) { return Ok(false); }
     // The desktop driver falls back to legacy storage for a refused
     // checkout. Only a missing directory can be created by precompile.
     if let Err(e) = crate::run::desktop_pool_root(workspace, false) {
@@ -795,7 +798,7 @@ pub(super) unsafe fn ahead_o3_step_known(up: *mut Unit, id: u32, queue: usize, c
         || demand_claimed(up as usize, id) {
         return AheadStep::Later;
     }
-    if f.patch_gen() != 0 || !u.o3_allowed(id) || crate::inspect::instrument::active(id) || with_rt(|rt| rt.out.contains_key(&id)) {
+    if f.patch_gen() != 0 || !u.o3_allowed(id) || f.is_instrumented(Ordering::Acquire) || with_rt(|rt| rt.out.contains_key(&id)) {
         return AheadStep::Skip;
     }
     let first = f.meta().spec.is_none();
@@ -2677,6 +2680,7 @@ mod tests {
             assert_eq!(u.pool_verdict(id + 2).unwrap().rank, TierRank::O3Baseline);
             assert!(u.copies_of(id + 3).contains(&(id + 2)), "first code tracks its newly lowered helper");
             assert!(!o3_baseline::try_ahead(up, id + 2, true), "never replace an incumbent");
+            assert_eq!(u.startup_installs().iter().filter(|&&slot| slot == id + 2).count(), 1);
         }
         let entry = u.slots.thunk(id);
         // SAFETY: this test owns the live unit and drains its queue synchronously.

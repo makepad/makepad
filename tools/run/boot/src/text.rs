@@ -169,6 +169,24 @@ impl Text {
         self.runs.retain(|_, run| run.used);
     }
 
+    /// One row, shortened at a character boundary if its shaped width exceeds the room.
+    #[cfg(feature = "desktop")]
+    pub fn single_line(&mut self, value: &str, size: f32, room: f32, height: f32) -> Arc<Shaped> {
+        let value = value.lines().next().unwrap_or_default();
+        let mut shape = |s: &str| self.shape(s, size, f32::INFINITY, height);
+        let run = shape(value);
+        if run.width <= room {
+            return run;
+        }
+        let ends: Vec<_> = value.char_indices().map(|(i, _)| i).collect();
+        let prefix = |end: usize| format!("{}…", value[..end].trim_end());
+        let count = ends.partition_point(|&end| shape(&prefix(end)).width <= room);
+        match ends[..count].last() {
+            Some(&end) => shape(&prefix(end)),
+            None => shape(""),
+        }
+    }
+
     pub fn shape(&mut self, text: &str, size: f32, width: f32, height: f32) -> Arc<Shaped> {
         let key = RunKey {
             text: text.to_owned(),

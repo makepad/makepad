@@ -36,7 +36,7 @@ impl<T> std::fmt::Debug for List<T> {
 /// SAFETY: implementors are exactly `WORDS` u32s (size, alignment, no padding, any value
 /// this build wrote reads back as itself). Lists are deduplicated by their words alone, so an
 /// element type whose first word is a tag keeps that tag's high nibble apart from every other
-/// element type's (GenericArg 0x4, PackedBoundVar 0x5, PackedCanonicalVarKind 0x6,
+/// element type's (ShapeAbi 0x1, GenericArg 0x4, PackedBoundVar 0x5, PackedCanonicalVarKind 0x6,
 /// PredefinedOpaque 0x7; ids are below 2^28).
 pub unsafe trait ListElem: Copy + 'static {
     const WORDS: usize;

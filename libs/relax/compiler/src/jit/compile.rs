@@ -551,7 +551,7 @@ pub(super) unsafe fn compile_slot_on_stack_inner(up: *mut Unit, id: u32) -> u64 
             Err(p) if p.is::<crate::preempt::OwnerBusy>() => {
                 // the builds the cancellation unwound out of: closed (the JIT code runs on with
                 // the stub; a caller that catches the cancellation may build them again)
-                close_builds_above(up, depth0);
+                close_builds_above(depth0);
                 BUSY_PENDING.with(|b| b.set(true));
                 let u = &mut *up;
                 let (code, relocs) = error_stub(u, "the compiler's owner thread is busy with an earlier request (the request is cancelled)");
@@ -949,7 +949,7 @@ pub(crate) unsafe fn compile_fn_with_features(up: *mut Unit, id: u32) -> Result<
 /// makepad inspect's instrumented builds: slot `id` built again from its RIR with `edit` applied
 /// (probe calls added), then installed as part of patch group `gen` -- `rollback_gen(gen)`
 /// restores the code it replaced. Nothing is recorded in the disk cache and the slot's RIR stays
-/// the plain one (O3 and O2 installs skip instrumented slots: inspect::instrument::active).
+/// the plain one (O3 and O2 installs skip slots marked by FnEntry::is_instrumented).
 pub(crate) unsafe fn install_instrumented(up: *mut Unit, id: u32, gen: u32, base: Option<relax_backend::rir::Func>, kind: CodeKind, edit: &mut dyn FnMut(&mut relax_backend::rir::Func, &Unit)) -> Result<u64, String> {
     let session = unsafe { crate::jit::unit_session(up) };
     let options = &session.options;
@@ -1305,10 +1305,10 @@ pub fn current_thread_id() -> u64 {
     me()
 }
 
-/// Slot `id` is open in this request's frame (its build is on the owner's stack above the
-/// request's start): a build of it now is recursion.
-pub(super) fn open_here(id: u32) -> bool {
-    BUILD_STACK.try_with(|s| s.borrow().contains(&id)).unwrap_or(false)
+/// Slot `id` of unit `up` is open in this request's frame (its build is on the owner's stack above
+/// the request's start): a build of it now is recursion.
+pub(super) fn open_here(up: *mut Unit, id: u32) -> bool {
+    BUILD_STACK.try_with(|s| s.borrow().contains(&(up as usize, id))).unwrap_or(false)
 }
 
 /// Starts building slot `id`. Err: this request is building it already (recursion). Open in an
@@ -1319,14 +1319,14 @@ pub(crate) unsafe fn begin_build(up: *mut Unit, id: u32) -> Result<(), String> {
     let f = &mut (&mut *up).fns[id as usize];
     if f.is_building() {
         // open in an earlier request lower on the owner's stack: this nested one is cancelled
-        if !open_here(id) {
+        if !open_here(up, id) {
             owner::busy_if_nested();
         }
         return Err("recursive build".to_string());
     }
     f.set_building(true);
     owner::pure_note(owner::PURE_BG_FRONT);
-    let _ = BUILD_STACK.try_with(|s| s.borrow_mut().push(id));
+    let _ = BUILD_STACK.try_with(|s| s.borrow_mut().push((up as usize, id)));
     Ok(())
 }
 
@@ -1622,28 +1622,28 @@ impl Yielded {
 }
 
 /// Builds open on this frame's stack above `depth` that a caught panic left open (no end_build
-/// ran): closed. Left `building`, the slot could never be built again in this frame -- each later
-/// build of it a "recursive build", a compile error.
-pub(super) unsafe fn close_builds_above(up: *mut Unit, depth: usize) {
-    for x in BUILD_STACK.with(|s| { let mut s = s.borrow_mut(); let d = depth.min(s.len()); s.split_off(d) }) {
-        (&mut *up).fns[x as usize].set_building(false);
+/// ran): closed, each in its own unit. Left `building`, the slot could never be built again in
+/// this frame -- each later build of it a "recursive build", a compile error.
+pub(super) unsafe fn close_builds_above(depth: usize) {
+    for (unit, x) in BUILD_STACK.with(|s| { let mut s = s.borrow_mut(); let d = depth.min(s.len()); s.split_off(d) }) {
+        (&mut *(unit as *mut Unit)).fns[x as usize].set_building(false);
     }
 }
 
 /// close_builds_above at its drop (a step that catches its panics, such as const_drain's).
-pub(super) struct CloseBuildsAbove(pub(super) *mut Unit, pub(super) usize);
+pub(super) struct CloseBuildsAbove(pub(super) usize);
 
 impl Drop for CloseBuildsAbove {
     fn drop(&mut self) {
-        unsafe { close_builds_above(self.0, self.1) };
+        unsafe { close_builds_above(self.0) };
     }
 }
 
 pub(crate) unsafe fn end_build(up: *mut Unit, id: u32) {
-    let at = BUILD_STACK.try_with(|s| s.borrow().iter().rposition(|x| *x == id)).ok().flatten();
+    let at = BUILD_STACK.try_with(|s| s.borrow().iter().rposition(|x| *x == (up as usize, id))).ok().flatten();
     if let Some(i) = at {
         // builds opened above it that a caught panic left open: closed with it
-        close_builds_above(up, i + 1);
+        close_builds_above(i + 1);
         BUILD_STACK.with(|s| s.borrow_mut().truncate(i));
         (&mut *up).fns[id as usize].set_building(false);
     }
@@ -1654,7 +1654,7 @@ pub(crate) unsafe fn end_build(up: *mut Unit, id: u32) {
 /// owner thread, fresh for every request it serves and restored after (also nested inside
 /// another request's wait, also when the request panics).
 pub(crate) struct Frame {
-    pub(super) build_stack: Vec<u32>,
+    pub(super) build_stack: Vec<(usize, u32)>,
     pub(super) build_child: Vec<u64>,
     pub(super) build_depth: u32,
     pub(super) deferred: bool,
@@ -1697,10 +1697,11 @@ pub(crate) fn frame_enter(rec: *const ()) -> Frame {
 /// was cancelled and nothing turned that into the request's cancellation yet (its result is not
 /// to be used).
 pub(crate) fn frame_leave(f: Frame) -> bool {
-    // builds a panic left open (backstop: their bookkeeping normally closes them)
-    for id in BUILD_STACK.with(|s| std::mem::take(&mut *s.borrow_mut())) {
-        let u = cur_unit();
-        if !u.is_null() && (id as usize) < unsafe { (&*u).fns.len() } {
+    // builds a panic left open (backstop: their bookkeeping normally closes them), each in the
+    // unit it was opened in
+    for (unit, id) in BUILD_STACK.with(|s| std::mem::take(&mut *s.borrow_mut())) {
+        let u = unit as *mut Unit;
+        if (id as usize) < unsafe { (&*u).fns.len() } {
             unsafe { (&mut *u).fns[id as usize].set_building(false) };
         }
     }
@@ -2353,9 +2354,9 @@ pub(super) unsafe fn build_rir_mode(up: *mut Unit, id: u32, mode: RirMode) -> Re
     drop(scope);
     if r.is_err() {
         // the unwound builds' bookkeeping
-        let open: Vec<u32> = BUILD_STACK.try_with(|s| s.borrow()[depth0.min(s.borrow().len())..].to_vec()).unwrap_or_default();
-        for x in open.into_iter().rev() {
-            end_build(up, x);
+        let open: Vec<(usize, u32)> = BUILD_STACK.try_with(|s| s.borrow()[depth0.min(s.borrow().len())..].to_vec()).unwrap_or_default();
+        for (unit, x) in open.into_iter().rev() {
+            end_build(unit as *mut Unit, x);
         }
         let _ = BUILD_CHILD.try_with(|c| c.borrow_mut().truncate(child0));
     }
@@ -2627,7 +2628,7 @@ struct LeafReadScope {
 impl Drop for LeafReadScope {
     fn drop(&mut self) {
         unsafe {
-            close_builds_above(self.up, self.depth + 1);
+            close_builds_above(self.depth + 1);
             (&*self.up).fns[self.id as usize].set_d3_lowered(self.old_d3, Ordering::Relaxed);
         }
         BUILD_STACK.with(|s| s.borrow_mut().truncate(self.depth));
@@ -2687,7 +2688,7 @@ unsafe fn raw_leaf_rir(up: *mut Unit, id: u32, max_calls: usize) -> Option<std::
     } else {
         // Preserve the installed RIR's D3 status when a separate source lowering
         // observes a newer verdict. Only this snapshot owns the new check bit.
-        let depth = BUILD_STACK.with(|s| { let mut s = s.borrow_mut(); s.push(id); s.len() - 1 });
+        let depth = BUILD_STACK.with(|s| { let mut s = s.borrow_mut(); s.push((up as usize, id)); s.len() - 1 });
         let reading = LeafReadScope { up, id, depth, old_d3 };
         SPEC_OUTCOMES[if cacheable { 17 } else { 18 }].fetch_add(1, Ordering::Relaxed);
         let mut f = source_rir(up, id).ok()?;
@@ -3027,13 +3028,13 @@ pub(super) unsafe fn prepare_rir_from(up: *mut Unit, id: u32, defer: bool, lower
             // on the owner's stack (this one was served inside its wait) it is left out too, and
             // what this request builds is not kept (no RIR for others to inline, no cache
             // record: it depends on that timing)
-            if want && u.fns[*c as usize].meta().rir.is_none() && u.fns[*c as usize].is_building() && !open_here(*c) {
+            if want && u.fns[*c as usize].meta().rir.is_none() && u.fns[*c as usize].is_building() && !open_here(up, *c) {
                 TAINTED.with(|t| t.set(true));
             }
             // (an ancestor of this build tree's take is open as the recursion's own are: tree_open)
             let open = u.fns[*c as usize].is_building() || tree_open(*c);
             if want && u.fns[*c as usize].meta().rir.is_none() && relax_codegen::opt::inline_trace(&u.fns[id as usize].name()) {
-                let why = if open { if open_here(*c) || !u.fns[*c as usize].is_building() { "open on this request: own recursion" } else { "open lower on the owner's stack: tainted" } } else if u.fns[*c as usize].meta().build_err.is_some() { "build error" } else { "" };
+                let why = if open { if open_here(up, *c) || !u.fns[*c as usize].is_building() { "open on this request: own recursion" } else { "open lower on the owner's stack: tainted" } } else if u.fns[*c as usize].meta().build_err.is_some() { "build error" } else { "" };
                 if !why.is_empty() {
                     eprintln!("inline-trace-o1 {}: out fn#{} {} ({})", u.fns[id as usize].name(), c, u.fns[*c as usize].name(), why);
                 }
@@ -3159,7 +3160,7 @@ pub(super) unsafe fn prepare_rir_from(up: *mut Unit, id: u32, defer: bool, lower
                     eprintln!("inline-trace-o1 {}: candidate fn#{} {} ({}{}{})", u.fns[id as usize].name(), c, f.name(), if r.baseline { "baseline" } else if r.full { "full" } else { "normal" }, if r.pending.is_empty() { "" } else { ", provisional" }, if r.plain_calls { ", unverified lowering" } else { "" });
                 }
                 inline_state(tier, if f.meta().rir.as_ref().is_some_and(|x| !std::sync::Arc::ptr_eq(x, r)) { INLINE_BESIDE_FULL } else { rir_state(f, r) });
-                snap.push((c, r.clone(), attrs));
+                snap.push((c, r.clone(), body_attrs(&u.prog, &u.tcx, &u.fns, c, r, attrs)));
             }
         }
     }
@@ -3288,11 +3289,11 @@ pub(crate) unsafe fn gate_lower(up: *mut Unit, id: u32) -> Result<std::sync::Arc
 /// value, and the retried request would read the zeroed storage as the static (a game's
 /// kit read every slice of its `static RACE_DEF` as empty). Unwinding marks it like a deferred
 /// static instead: the next static_addr runs the initializer again into the same storage.
-pub(super) struct PendingInit(pub(super) u32);
+pub(super) struct PendingInit(pub(super) (usize, u32));
 
 impl PendingInit {
-    pub(super) fn arm(d: DefId) -> PendingInit {
-        PendingInit(d.0)
+    pub(super) fn arm(u: &Unit, d: DefId) -> PendingInit {
+        PendingInit((u.self_ptr.0 as usize, d.0))
     }
     pub(super) fn disarm(self) {
         std::mem::forget(self);
@@ -3309,8 +3310,8 @@ impl Drop for PendingInit {
 /// load (its storage holds no value yet). A cached entry naming it is not linked: the slot is
 /// built instead, and that build defers (DEFERRED_ABORT). Outside any build the deferral flag
 /// is cleared here, the failed link being the whole of its effect.
-pub(crate) fn static_deferred(d: DefId) -> bool {
-    let deferred = DEFERRED_STATICS.lock().unwrap_or_else(|e| e.into_inner()).contains(&d.0);
+pub(crate) fn static_deferred(u: &Unit, d: DefId) -> bool {
+    let deferred = DEFERRED_STATICS.lock().unwrap_or_else(|e| e.into_inner()).contains(&(u.self_ptr.0 as usize, d.0));
     if deferred && BUILD_DEPTH.with(|b| b.get()) == 0 {
         DEFERRED_ABORT.with(|a| a.set(false));
     }
@@ -3389,10 +3390,11 @@ pub(super) unsafe fn build_rir_inner(up: *mut Unit, id: u32) -> Result<relax_bac
         Err(e) => {
             let missing = crate::program::take_missing();
             if missing.is_empty() || e.starts_with(DEFERRED_RETRY) { Err(e) } else {
-                // keyed by the outermost build of this thread: its compile loads them
-                let key = BUILD_STACK.try_with(|s| s.borrow().first().copied()).ok().flatten().unwrap_or(id);
+                // keyed by the outermost build of this unit on this thread: its compile loads them
+                let unit = up as usize;
+                let key = BUILD_STACK.try_with(|s| s.borrow().iter().find(|b| b.0 == unit).map(|b| b.1)).ok().flatten().unwrap_or(id);
                 let mut g = DEFERRED_MISSING.lock().unwrap_or_else(|e| e.into_inner());
-                for m in missing { let m = (key, m); if !g.contains(&m) { crate::zone_alloc::kept_with(|| g.push(m.clone())); } }
+                for m in missing { let m = (unit, key, m); if !g.contains(&m) { crate::zone_alloc::kept_with(|| g.push(m.clone())); } }
                 Err(format!("{DEFERRED_RETRY}: {e}"))
             }
         }
@@ -3410,17 +3412,21 @@ pub unsafe fn load_deferred(up: *mut Unit, id: u32) -> bool {
     owner::busy_if_nested();
     // the misses of this slot's own failed build; when it has none, the failure it reports
     // came from a build of it nested in another slot's build on a speculative or ahead worker
-    // (misses are keyed by that thread's outermost build): every pending miss is loaded then
-    // -- each was demanded by a failed build, so loading it is never wasted
+    // (misses are keyed by that thread's outermost build): every pending miss of this unit is
+    // loaded then -- each was demanded by a failed build, so loading it is never wasted. Another
+    // unit's misses name its own modules.
+    let unit = up as usize;
     let missing: Vec<(u32, String)> = {
         let mut g = DEFERRED_MISSING.lock().unwrap_or_else(|e| e.into_inner());
-        let mine: Vec<(u32, String)> = g.iter().filter(|(k, _)| *k == id).map(|(_, m)| m.clone()).collect();
-        if mine.is_empty() {
-            std::mem::take(&mut *g).into_iter().map(|(_, m)| m).collect()
-        } else {
-            g.retain(|(k, _)| *k != id);
-            mine
-        }
+        let mine = |k: u32| g.iter().any(|&(u, x, _)| u == unit && x == k);
+        let own = mine(id);
+        let mut taken = Vec::new();
+        g.retain(|(u, k, m)| {
+            let take = *u == unit && (!own || *k == id);
+            if take { taken.push(m.clone()); }
+            !take
+        });
+        taken
     };
     let u = &mut *up;
     // only the skipped files whose outline can bind the missed name
@@ -3446,7 +3452,7 @@ pub unsafe fn load_deferred(up: *mut Unit, id: u32) -> bool {
     if owner::serving_reader() {
         let mut wanted = LOAD_WANTED.lock().unwrap_or_else(|e| e.into_inner());
         for m in mods {
-            if !wanted.contains(&m) { crate::zone_alloc::kept_with(|| wanted.push(m)); }
+            if !wanted.contains(&(unit, m)) { crate::zone_alloc::kept_with(|| wanted.push((unit, m))); }
         }
         drop(wanted);
         std::panic::resume_unwind(Box::new(crate::preempt::NeedsLoad));
@@ -3462,7 +3468,12 @@ pub unsafe fn load_deferred(up: *mut Unit, id: u32) -> bool {
 pub(crate) unsafe fn load_wanted(up: *mut Unit) -> Vec<String> {
     debug_assert_eq!(front_reads_held(), 0, "load_wanted under a front read");
     owner::call(owner::Class::Program, || {
-        let mods = std::mem::take(&mut *LOAD_WANTED.lock().unwrap_or_else(|e| e.into_inner()));
+        let mods: Vec<u32> = {
+            let mut wanted = LOAD_WANTED.lock().unwrap_or_else(|e| e.into_inner());
+            let mods = wanted.iter().filter(|w| w.0 == up as usize).map(|w| w.1).collect();
+            wanted.retain(|w| w.0 != up as usize);
+            mods
+        };
         let u = &*up;
         let names = mods.iter().map(|&m| u.prog.def_path(u.prog.mods[m as usize].def)).collect();
         load_modules(up, &mods, "wanted");
@@ -3522,6 +3533,7 @@ pub(super) unsafe fn load_modules(up: *mut Unit, mods: &[u32], why: &str) {
         }
         break defs;
     };
+    if !defs.is_empty() || bindings_changed { u.advance_pool_types(); }
     u.publish_owner_verdicts();
     let resigned = u.tcx.forget_error_signatures();
     // builds that failed for want of these names (here or on a speculative worker) run again
@@ -4195,12 +4207,12 @@ pub(super) unsafe fn build_rir_lowered_as_body(up: *mut Unit, id: u32, slow_type
     u.stats.lower_ns += lower_ns;
     if owner::is_owner() && !FIRST_PRESENT.load(Ordering::Relaxed) {
         // (a body checked ahead: the request's own slot, row 4, or a slot its preparation needs)
-        let own = owner_lower_kind == 0 && BUILD_STACK.try_with(|s| s.borrow().first().copied()).ok().flatten() == Some(id);
+        let own = owner_lower_kind == 0 && BUILD_STACK.try_with(|s| s.borrow().first().copied()).ok().flatten() == Some((up as usize, id));
         if ahead_trace() {
             eprintln!("owner-lower row{} #{} {} us {}", if own { 4 } else { owner_lower_kind }, id, (cpu_ns() - t0).saturating_sub(nested_build_ns() - n0) / 1000, u.fns[id as usize].name());
         }
         if owner_lower_kind == 2 && cold_start_front(&u.front) {
-            let root = BUILD_STACK.try_with(|s| s.borrow().first().copied()).ok().flatten() == Some(id);
+            let root = BUILD_STACK.try_with(|s| s.borrow().first().copied()).ok().flatten() == Some((up as usize, id));
             SPEC_OUTCOMES[12 + usize::from(root) * 2 + usize::from(again)].fetch_add(1, Ordering::Relaxed);
         }
         let row = &OWNER_LOWERS[if own { 4 } else { owner_lower_kind }];

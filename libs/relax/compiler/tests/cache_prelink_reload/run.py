@@ -11,6 +11,8 @@ Copies pkg/ to a temporary dir with a fresh disk cache; every run is a live sess
      a. edit value() to return 2   -> the caller prints 21, stderr "patched"
      b. edit value() to return 999 -> the caller prints 9991, the program exits
      The cache trace (RELAX_CACHE_TRACE) must show value() and caller() as prelinked in run 3.
+The prelinked image is the legacy stores' (RELAX_POOL_BACKEND=v1, the default here). With
+RELAX_POOL_BACKEND=v2 the steps are the same on a start from the pool, without the prelink lines.
 Each step waits up to 20 s. Prints PASS/FAIL per step; exit 1 on any FAIL.
 """
 import os, shutil, subprocess, sys, tempfile, threading, time
@@ -24,6 +26,7 @@ helper = os.path.join(pkg, "src", "helper.rs")
 base = open(helper).read()
 # the live driver writes this file once it watches the sources (RELAX_LIVE_READY)
 ready = os.path.join(tmp, "live-ready")
+PRELINK = os.environ.setdefault("RELAX_POOL_BACKEND", "v1") == "v1"
 env = dict(os.environ, RELAX_LIVE_READY=ready, RELAX_CACHE_DIR=os.path.join(tmp, "cache"))
 for k in ("RELAX_CACHE", "RELAX_PRELINK"):
     env.pop(k, None)
@@ -44,7 +47,8 @@ def once(tag):
 p1 = once("fill")
 step("fill run prints the result", p1.returncode == 0 and "out tick 0 11" in p1.stdout)
 p2 = once("warm")
-step("warm run prelinks its start", p2.returncode == 0 and "out tick 0 11" in p2.stdout and "prelinked" in p2.stderr)
+step("warm run prelinks its start" if PRELINK else "warm run prints the result",
+     p2.returncode == 0 and "out tick 0 11" in p2.stdout and (not PRELINK or "prelinked" in p2.stderr))
 
 trace = os.path.join(tmp, "live.trace")
 if os.path.exists(ready):
@@ -79,7 +83,8 @@ def save(text):
     os.utime(helper, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
 
 # (the readiness file and the prelink report come from different threads: wait for both)
-step("live run starts prelinked", wait(lambda: last_value() == 11 and os.path.exists(ready), 120) and wait(lambda: any("prelinked" in l for l in err)))
+step("live run starts prelinked" if PRELINK else "live run starts", wait(lambda: last_value() == 11 and os.path.exists(ready), 120)
+     and (not PRELINK or wait(lambda: any("prelinked" in l for l in err))))
 save(base.replace("    1\n", "    2\n"))
 ok = wait(lambda: last_value() == 21)
 step("edit of the prelinked value(): the prelinked caller calls the new code", ok and any("patched" in l for l in err))
@@ -99,7 +104,8 @@ try:
 except FileNotFoundError:
     pass
 named = lambda n: any(s == n or s.endswith("::" + n) for s in prelinked)
-step("value() and caller() came from the startup image (%d prelinked slots traced)" % len(prelinked), named("value") and named("caller"))
+if PRELINK:
+    step("value() and caller() came from the startup image (%d prelinked slots traced)" % len(prelinked), named("value") and named("caller"))
 if fails:
     print("---- stderr"); print("\n".join(err[-40:]))
     print("---- kept", tmp)

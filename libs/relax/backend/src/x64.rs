@@ -1320,6 +1320,7 @@ pub fn reg_config(options: &relax_session::Options) -> RegConfig {
         store_imm: |k| k == k as i32 as i64, remat_cost: |_| 1, defers,
         fconst_remat: !crate::stats::opt_off(options, "-xfremat"),
         float_windows: !crate::stats::opt_off(options, "-xfwin"),
+        pair_cells: false,
     }
 }
 
@@ -9743,9 +9744,11 @@ pub fn fs_reader() -> Vec<u8> {
 }
 
 /// The lazy-compile entry shared by all stubs: saves argument registers, calls
-/// `compile_fn(slot) -> code address`, restores them and jumps to the code.
-/// On entry rax holds the slot index.
-pub fn lazy_entry(host_compile: u64) -> Vec<u8> {
+/// `compile_fn(slot, unit) -> code address`, restores them and jumps to the code.
+/// On entry rax holds the slot index; `unit`, when given, is the second argument (the unit
+/// whose stubs branch here, so a slot always names that unit's function, whichever unit the
+/// calling thread entered).
+pub fn lazy_entry(host_compile: u64, unit: Option<u64>) -> Vec<u8> {
     let mut a = Asm::default();
     a.push(RBP);
     a.mov_rr(RBP, RSP);
@@ -9768,6 +9771,9 @@ pub fn lazy_entry(host_compile: u64) -> Vec<u8> {
         a.sse_rm(0, 0x11, 6 + k, RBP, -16 * (k as i32 + 1));
     }
     a.mov_rr(RDI, RAX);
+    if let Some(unit) = unit {
+        a.mov_ri(RSI, unit as i64);
+    }
     a.mov_ri(R11, host_compile as i64);
     a.call_r(R11);
     a.mov_rr(R11, RAX);

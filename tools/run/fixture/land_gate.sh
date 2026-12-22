@@ -422,8 +422,9 @@ step_fuzz() { # SAFE3: the tier fuzzer (codegen/tests/fuzz_tiers.rs, +checkra fa
 }
 step_zone() { # THE memory leg: settle_stress.sh (MEMSAFE: settles + settle rebuilds under ZAP + JOB_CHECK); zone_swap.sh on trees before rc-memb
   if [ -x tools/run/fixture/settle_stress.sh ]; then
-    zs=$(GATE_KEEP_RUN_DIR="$run_dir" PACKAGES=makepad-app-calculator WAIT=150 tools/run/fixture/settle_stress.sh 2>&1 | tee "$log/settle-stress" | tail -1)
-    echo "settle_stress: $zs"; echo "$zs" | grep -q FAIL && step_fail settle_stress
+    zs=$(GATE_KEEP_RUN_DIR="$run_dir" PACKAGES=makepad-app-calculator WAIT=150 tools/run/fixture/settle_stress.sh 2>&1 | tee "$log/settle-stress" | grep '^settle_stress: ')
+    # (a line per run of the package, on each code backend: all of them pass)
+    echo "${zs:=settle_stress: FAIL: it printed no result}"; echo "$zs" | grep -q FAIL && step_fail settle_stress
   else
     zs=$(tools/run/fixture/zone_swap.sh 2>&1 | tee "$log/zone-swap" | tail -1)
     echo "zone_swap: $zs"; echo "$zs" | grep -q FAIL && step_fail zone_swap

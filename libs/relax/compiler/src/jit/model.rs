@@ -87,10 +87,7 @@ pub struct ShimInstance {
 
 pub const GLUE_DROP: u32 = 0;
 
-/// A canonical drop plan's index in `Unit::drop_plans` (lower/drop_plan.rs). Process-local: never
-/// written to the disk cache or the startup image (they write the plan's structure).
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
-pub struct DropPlanId(pub u32);
+pub use crate::types::shape::DropPlanId;
 
 /// Bit 31 marks a canonical drop plan's glue slot: `FnKey::Glue(GLUE_DROP_PLAN_BASE | plan, ())`
 /// (lower/drop_plan.rs). A constructor's kind (GLUE_CTOR + a variant index below 2^30) never has it.
@@ -486,7 +483,7 @@ impl Unit {
         eprintln!("relax: reverse copies read before fold at {}", std::panic::Location::caller());
         let mut out = hosts.to_vec();
         let options = &self.prog.session.options;
-        if !guards || options.live && !relax_backend::stats::opt_off(options, "-guard") && self.patchable(id) {
+        if !guards || live_inline_guards(options) && self.patchable(id) {
             out.extend(self.linked_copies.iter().filter_map(|&(c, h)| (h != id && self.resolve_callee(c).as_slot() == Some(id)).then_some(h)));
         }
         if guards { out.extend(self.linked_guards.iter().filter_map(|&(c, h)| (c == id).then_some(h))); }
@@ -502,7 +499,7 @@ impl Unit {
         let mut guards = std::mem::take(&mut self.linked_guards);
         let mut copies = self.fold_idents(copies);
         let options = &self.prog.session.options;
-        if !copies.is_empty() && options.live && !relax_backend::stats::opt_off(options, "-guard") {
+        if !copies.is_empty() && live_inline_guards(options) {
             let own = PrelinkCopyBatch::compute_own_files(self, true);
             for group in copies.chunk_by(|a, b| a.0 == b.0) {
                 if self.patchable_with_files(group[0].0, &own) { guards.extend_from_slice(group); }

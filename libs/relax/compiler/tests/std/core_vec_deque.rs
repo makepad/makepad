@@ -260,3 +260,44 @@ fn a04_zst() {
     println!("| deque zst {}", a.len());
 }
 
+#[repr(align(64))]
+struct Aligned(u32);
+
+#[repr(align(64))]
+struct AlignedZst;
+
+#[test]
+fn a05_transfer_and_failed_reserve() {
+    let mut a = VecDeque::with_capacity(5);
+    for i in 0..5 { a.push_back(Aligned(i)); }
+    drop(a.pop_front());
+    a.push_back(Aligned(5));
+    let before = a.as_slices().0.as_ptr();
+    assert!(a.try_reserve(usize::MAX).is_err());
+    assert!(a.try_reserve_exact(isize::MAX as usize).is_err());
+    assert_eq!(a.as_slices().0.as_ptr(), before);
+    a.try_reserve_exact(7).unwrap();
+    assert_eq!(a.as_slices().0.as_ptr() as usize % 64, 0);
+    a.shrink_to(6);
+    let mut v = Vec::from(a);
+    assert_eq!(v.iter().map(|x| x.0).collect::<Vec<_>>(), [1, 2, 3, 4, 5]);
+    let p = v.as_mut_ptr();
+    let mut a = VecDeque::from(v);
+    assert_eq!(a.as_mut_slices().0.as_mut_ptr(), p);
+    a.clear();
+    a.shrink_to_fit();
+    assert_eq!(a.capacity(), 0);
+
+    let mut z = Vec::<AlignedZst>::new();
+    // SAFETY: this inhabited ZST requires no storage or initialization.
+    unsafe { z.set_len(usize::MAX - 1) };
+    let mut q = VecDeque::from(z);
+    q.push_front(AlignedZst);
+    assert!(q.try_reserve(1).is_err());
+    assert!(q.try_reserve_exact(1).is_err());
+    let z = Vec::from(q);
+    assert_eq!(z.capacity(), usize::MAX);
+    assert_eq!(z.len(), usize::MAX);
+    assert_eq!(z.as_ptr() as usize % 64, 0);
+    println!("| deque transfer {} {}", a.len(), z.len());
+}

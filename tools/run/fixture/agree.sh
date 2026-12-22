@@ -291,6 +291,7 @@ esac
 for f in "$fx"/reject/*.rs $T/supertrait_assoc_bound_unmet_reject.rs $T/macro_inner_use_before_module_reject.rs $T/macro_file_before_module_reject.rs \
   $T/macro_tt_ambiguity_reject.rs $T/macro_fragment_ambiguity_reject.rs $T/macro_fragment_error_reject.rs $T/macro_two_parses_reject.rs \
   $T/macro_vis_at_end_reject.rs $T/macro_forwarded_expr_reject.rs $T/macro_optional_separator_reject.rs \
+  $T/format_capture_raw_reject.rs $T/format_capture_underscore_reject.rs \
   $T/use_super_reexport_reject.rs $T/use_super_after_crate_reject.rs \
   $T/macro_stmt_fragment_semi_reject.rs $T/macro_stmt_fragment_one_token_reject.rs $T/macro_stmt_opaque_item_reject.rs \
   $T/macro_body_syntax_error_reject.rs $T/macro_plain_token_no_match_reject.rs $T/macro_unexpected_end_reject.rs $T/macro_forwarded_twice_reject.rs \

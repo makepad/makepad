@@ -110,7 +110,7 @@ unsafe fn arm_new(up: *mut crate::jit::Unit) {
             continue;
         }
         let owner = super::patches::Owner::Watch(w.id);
-        if super::patches::owner_slots(owner).iter().any(|x| x.0 == slot) {
+        if super::patches::owner_slots(&*up, owner).iter().any(|x| x.0 == slot) {
             continue;
         }
         let mut placed = false;

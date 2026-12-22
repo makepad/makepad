@@ -18,6 +18,16 @@ pub(super) fn publish_reload(u: &mut Unit, versions: &[(u32, u32)], full: bool, 
     }
 }
 
+/// Restored code can hold copies the replacement omitted. Merge the old hosts with any
+/// recorded since staging so the next edit reaches every caller.
+pub(super) fn restore_copies(u: &mut Unit, saved: Vec<(u32, Vec<u32>)>) {
+    for (id, hosts) in saved {
+        for host in hosts {
+            jit::insert_inlined_into(u, id, host);
+        }
+    }
+}
+
 /// A refused or rolled-back edit's traits get their items back in their order (the vtables the
 /// running code makes are laid out from it), and the impls are linked to them again.
 pub(super) fn restore_traits(u: &mut Unit, saved: &[(usize, Vec<DefId>)], scope: Option<&[bool]>) {
@@ -111,6 +121,7 @@ pub unsafe fn rollback(up: *mut Unit, undo: Undo, why: &str) -> Result<Vec<Strin
             u.detach_alias(l);
         }
         let ids = u.rollback_gen(undo.group);
+        restore_copies(u, undo.copies_before);
         let group = undo.group;
         u.layout_groups.retain(|&l| l != group);
         // a closure this group kept on old code is its parent's again once the parent's code went

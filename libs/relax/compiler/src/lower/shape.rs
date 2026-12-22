@@ -2,7 +2,7 @@
 //! per definition (`param_summary`): for each type parameter, how much of the type the body can
 //! observe -- nothing (`Phantom`), its layout (`LayoutNoDrop`), its layout and its drop
 //! (`LayoutWithDrop`), or its identity (`Nominal`: trait dispatch, type names, vtables, consts,
-//! closures, formatting). An instance's `ShapeKey` replaces each argument by what the body sees
+//! escaping closures, formatting). An instance's `ShapeKey` replaces each argument by what the body sees
 //! of it (`canonical_shape`): two instances with equal keys run the same machine code. The first
 //! instance of a key compiled is its exemplar (`ShapePool`); a later one runs the exemplar's code
 //! through its own slot word (`FnEntry::alias_of`, jit/unit.rs `attach_alias`), keeping its own
@@ -20,6 +20,12 @@
 //! its own code), and a watched type's own drop glue runs the code of its drop plan
 //! (drop_plan.rs `live_glue_key`) or of a glue whose destructor has its shape (`dtor_glue_key`).
 //!
+//! A direct call names its shared code before any slot is made (`direct_fn_id`): its key holds the
+//! shapes themselves (`TyKind::Shape`), so equal calls make one slot and lower once. A reified fn,
+//! a vtable entry and a closure's parent keep their own types. An erased slot cannot give its types
+//! back, so a parameter with a trait bound stays nominal, and a live session erases only calls no
+//! edit reaches. Off in a session with a code cache (`stores_no_code`) or a pool: shape keys have no encoding there.
+//!
 //! `RELAX_NO_SPCS` turns sharing off. `RELAX_SHAPE_VERIFY=1` lowers both instances of every alias
 //! and compares their bodies (`verify_shape_rir_eq`), panicking on a difference.
 //! `RELAX_SPCS_STATS=1` prints the counters at the end of the run (`stats_line`).
@@ -28,6 +34,8 @@ use super::*;
 use crate::jit::{is_drop_plan_glue, drop_plan_id, DropPlanId, GLUE_DROP};
 use super::drop_plan::{DropCallee, DropPlan, DropStep, EnumDropKind, UserDrop};
 use crate::types::TypeFlags;
+use crate::types::shape::*;
+use crate::layout::MAX_LEAVES;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -119,8 +127,8 @@ pub struct MonoParamSummary {
     pub params: Box<[ParamUsage]>,
     /// At least one parameter is below `Nominal`.
     pub shareable: bool,
-    /// `def` is not shared at all (a provided crate's fn, another ABI, an `asm!`, a coroutine, a
-    /// closure or inline const, type errors, coverage counters, no parameters).
+    /// `def` is not shared at all (a provided crate's fn, another ABI, an `asm!`, a coroutine,
+    /// type errors, coverage counters, no parameters).
     pub whole_fn_nominal: bool,
     /// Every callee whose summary this one read is `def` itself or Relax std's: what it says
     /// changes only with `def`'s own text, which `def`'s instances' code keys hold, so an alias
@@ -133,11 +141,16 @@ pub struct MonoParamSummary {
     /// the fingerprint it had (cache.rs `KIND_ALIAS` stores them with the alias). Empty exactly
     /// when `cacheable_alias`.
     pub dep_crates: Box<[u32]>,
+    /// Callees outside Relax std whose bodies this summary read.
+    dep_defs: Box<[DefId]>,
+    /// Per parameter: a trait bound of `def` stands on it, so the body's trait queries ask for an
+    /// impl its shape cannot answer. Such an instance still shares code after its lowering.
+    bounded: Box<[bool]>,
 }
 
 impl MonoParamSummary {
     fn nominal(n: usize) -> Self {
-        MonoParamSummary { params: vec![ParamUsage::Nominal; n].into_boxed_slice(), shareable: false, whole_fn_nominal: true, cacheable_alias: true, dep_crates: Box::new([]) }
+        MonoParamSummary { params: vec![ParamUsage::Nominal; n].into_boxed_slice(), shareable: false, whole_fn_nominal: true, cacheable_alias: true, dep_crates: Box::new([]), dep_defs: Box::new([]), bounded: Box::new([]) }
     }
 }
 
@@ -202,26 +215,62 @@ fn summarise(u: &Unit, def: DefId, n: usize, stack: &mut SummaryStack) -> MonoPa
     }
     let body = u.tcx.typeck(&u.prog, def);
     if !body.errors.is_empty() || !body.deferred_misses.is_empty() || !body.awaits.is_empty()
-        || !body.inline_const_types.is_empty() || !body.struct_defaults.is_empty()
-        || !body.closure_sigs.is_empty() || !body.min_captures.is_empty() || !body.closures.is_empty()
+        || !body.struct_defaults.is_empty() || body.min_captures.values().any(|c| c.coroutine.is_some() || !c.errors.is_empty())
         || u.tcx.tys.flags(body.ret).intersects(TypeFlags::HAS_TY_OPAQUE) {
         return MonoParamSummary::nominal(n);
     }
     stack.push(def);
-    let mut sc = Scan { u, def, usage: vec![ParamUsage::Phantom; n], whole: false, cacheable: true, dep_crates: Vec::new(), stack, scanned: Default::default(), dropped: Default::default(), adt_proj: Default::default() };
+    let mut sc = Scan { u, def, usage: vec![ParamUsage::Phantom; n], whole: false, dep_defs: Vec::new(), stack, scanned: Default::default(), dropped: Default::default(), adt_proj: Default::default() };
     sc.body(&body);
-    let (whole, cacheable_alias) = (sc.whole, sc.cacheable);
+    let whole = sc.whole;
     let usage = std::mem::take(&mut sc.usage);
-    let mut dep_crates = std::mem::take(&mut sc.dep_crates);
+    let mut dep_defs = std::mem::take(&mut sc.dep_defs);
     stack.pop();
     if whole {
         return MonoParamSummary::nominal(n);
     }
+    dep_defs.sort_unstable();
+    dep_defs.dedup();
+    let mut dep_crates: Vec<_> = dep_defs.iter().map(|&d| u.prog.def(d).krate).collect();
     dep_crates.sort_unstable();
     dep_crates.dedup();
-    debug_assert_eq!(dep_crates.is_empty(), cacheable_alias);
+    let cacheable_alias = dep_crates.is_empty();
     let shareable = usage.iter().any(|&x| x < ParamUsage::Nominal);
-    MonoParamSummary { params: usage.into_boxed_slice(), shareable, whole_fn_nominal: false, cacheable_alias, dep_crates: dep_crates.into_boxed_slice() }
+    MonoParamSummary { params: usage.into_boxed_slice(), shareable, whole_fn_nominal: false, cacheable_alias, dep_crates: dep_crates.into_boxed_slice(), dep_defs: dep_defs.into_boxed_slice(), bounded: bounded_params(u, def, n) }
+}
+
+/// The parameters of `def` a trait clause names. A shape answers `Sized` and `Copy` (and the `Clone`
+/// a `Copy` bound brings); every `SliceIndex<[T]>` impl holds for any `T`.
+fn bounded_params(u: &Unit, def: DefId, n: usize) -> Box<[bool]> {
+    use crate::next_solver::{ClauseKind, PredicateKind};
+    use relax_types::consts::GenericArg;
+    let lang = |d| u.tcx.lang_items.by_def.get(&d).copied();
+    let env = u.tcx.param_env(&u.prog, def);
+    let clauses = || env.clauses.iter().filter_map(|p| match p.kind {
+        PredicateKind::Clause(ClauseKind::Trait(c)) => Some(c.trait_ref),
+        _ => None,
+    });
+    let slice_index = u.core_path(&["slice", "SliceIndex"]);
+    let mut out = vec![false; n];
+    for c in clauses() {
+        let args = u.tcx.tys.list(c.args);
+        match lang(c.def_id) {
+            Some(LangItem::Sized | LangItem::MetaSized | LangItem::Copy) => continue,
+            Some(LangItem::Clone) if clauses().any(|o| lang(o.def_id) == Some(LangItem::Copy) && o.args == c.args) => continue,
+            _ => {}
+        }
+        let args = if slice_index == Some(c.def_id) { &args[..1] } else { args };
+        let mut named = Vec::new();
+        for a in args {
+            match *a {
+                GenericArg::Type(t) => collect_params(u, t, &mut named, 0),
+                GenericArg::Const(k) => const_params(u, k, &mut named, 0),
+                GenericArg::Lifetime(_) => {}
+            }
+        }
+        for i in named { if let Some(x) = out.get_mut(i as usize) { *x = true; } }
+    }
+    out.into_boxed_slice()
 }
 
 /// Crate `krate` is a provided crate (its code and types are the host's: never shared).
@@ -252,7 +301,7 @@ fn shape_safe_walk(u: &Unit, t: TyId, depth: u32) -> bool {
     let file_ok = |file: u32| u.prog.file_crate.get(file as usize).is_some_and(|&k| !provided_crate(u, k));
     let all = |v: &[TyId]| v.iter().all(|x| shape_safe_walk(u, *x, depth + 1));
     match tys.kind(t) {
-        TyKind::Bool | TyKind::Char | TyKind::Str | TyKind::Int(_) | TyKind::Float(_) | TyKind::Never | TyKind::Const(_) => true,
+        TyKind::Shape(_) | TyKind::Bool | TyKind::Char | TyKind::Str | TyKind::Int(_) | TyKind::Float(_) | TyKind::Never | TyKind::Const(_) => true,
         TyKind::Tuple(v) => all(tys.list(*v)),
         TyKind::Array(e, _) | TyKind::Slice(e) | TyKind::Ref(_, e, _) | TyKind::Ptr(_, e) => shape_safe_walk(u, *e, depth + 1),
         TyKind::Adt(d, v, _) => def_ok(*d) && all(tys.list(*v)),
@@ -275,10 +324,8 @@ struct Scan<'a, 's> {
     usage: Vec<ParamUsage>,
     /// the body cannot be shared at all
     whole: bool,
-    /// no callee outside Relax std (but `def`) was read (`MonoParamSummary::cacheable_alias`)
-    cacheable: bool,
-    /// the crates of the callees outside Relax std that were read (`MonoParamSummary::dep_crates`)
-    dep_crates: Vec<u32>,
+    /// Transitively read callees outside Relax std.
+    dep_defs: Vec<DefId>,
     stack: &'s mut SummaryStack,
     /// types already scanned for their layout / for a drop
     scanned: crate::fxhash::HashSet<TyId>,
@@ -380,7 +427,13 @@ impl Scan<'_, '_> {
                 self.callee(d, &args);
             }
             TyKind::Const(c) => self.konst(c),
-            // closures (their environment and their parent's identity), trait objects, aliases
+            // A local closure's expressions and captures are in this same
+            // checked body. The parent args identify it, not its storage.
+            TyKind::Closure(file, _, a) if self.local_closure(file, a.parent_args) => {
+                self.layout(a.tupled_upvars_ty);
+                self.layout(a.closure_sig_as_fn_ptr_ty);
+            }
+            // foreign closures, trait objects, aliases
             _ => self.bump_all(t, ParamUsage::Nominal),
         }
     }
@@ -451,7 +504,9 @@ impl Scan<'_, '_> {
                     }
                 }
             }
-            // a closure's captures, a trait object's vtable, an alias: by identity
+            TyKind::Closure(file, _, a) if self.local_closure(file, a.parent_args) =>
+                self.drop_of(a.tupled_upvars_ty, depth + 1),
+            // a foreign closure, a trait object's vtable, an alias: by identity
             _ => self.bump_all(t, ParamUsage::Nominal),
         }
     }
@@ -500,6 +555,41 @@ impl Scan<'_, '_> {
         }
     }
 
+    fn local_closure(&self, file: u32, parent: TyId) -> bool {
+        file == self.u.prog.def(self.def).file &&
+            matches!(self.u.tcx.tys.kind(parent), TyKind::FnDef(d, ..) if *d == self.def)
+    }
+
+    /// Follow a trait call only when the generic environment already
+    /// selects an implementation. A bound on T alone cannot choose one.
+    fn parametric_impl(&self, d: DefId, args: &[TyId]) -> Option<(DefId, Vec<TyId>)> {
+        let u = self.u;
+        let item = u.prog.def(d);
+        let tr = item.parent;
+        if item.kind != DefKind::AssocFn || item.krate != u.core_crate || u.prog.prelude_crate != Some(u.core_crate)
+            || args.len() != u.tcx.generic_indices_of(&u.prog, d).types_consts.len() { return None; }
+        let lang = &u.tcx.lang_items;
+        if !matches!(lang.by_def.get(&tr), Some(LangItem::Deref | LangItem::DerefMut | LangItem::Try
+            | LangItem::Iterator | LangItem::Index | LangItem::IndexMut | LangItem::Clone | LangItem::From))
+            && lang.get(LangItem::TryTraitFromResidual) != Some(d) && lang.get(LangItem::IntoIterIntoIter) != Some(d)
+            && u.core_path(&["default", "Default"]) != Some(tr) { return None; }
+        let self_ty = *args.first()?;
+        if matches!(u.tcx.tys.kind(self_ty), TyKind::Param(_)) && !(lang.get(LangItem::From) == Some(tr) && args == [self_ty, self_ty]) {
+            return None;
+        }
+        let env = crate::tcx::TypingEnv {
+            limit: crate::tcx::RecursionLimit::for_item(&u.prog, self.def),
+            param_env: u.tcx.param_env_id(&u.prog, self.def),
+            mode: crate::tcx::TypingMode::PostAnalysis,
+        };
+        let instance = u.tcx.resolve_instance_raw(&u.prog, env, d, args).ok()?;
+        let InstanceKind::Item(target) = instance.def else { return None };
+        let parent = u.prog.def(target).parent;
+        if target == d || u.prog.def(parent).kind != DefKind::Impl || u.tcx.impl_row(&u.prog, parent)?.trait_def() != Some(tr)
+            || u.prog.trait_item_def_id.get(&target.skeleton()) != Some(&d) { return None; }
+        Some((target, instance.compact_args(&u.tcx)))
+    }
+
     /// The body names instance `d<args>`: calls it, takes it as a value, reads it.
     fn callee(&mut self, d: DefId, args: &[TyId]) {
         if !args.iter().any(|&a| has_param(self.u, a)) {
@@ -524,10 +614,14 @@ impl Scan<'_, '_> {
                 if d == self.def && args.iter().enumerate().all(|(k, &a)| matches!(u.tcx.tys.kind(a), TyKind::Param(i) if *i as usize == k)) {
                     return;
                 }
-                // a trait's item (its impl is chosen by the arguments), a foreign fn, a provided
-                // crate's fn
-                if def.kind == DefKind::ForeignFn || u.prog.def(def.parent).kind == DefKind::Trait || provided_crate(u, def.krate) {
+                if def.kind == DefKind::ForeignFn || provided_crate(u, def.krate) {
                     return nominal(self);
+                }
+                if u.prog.def(def.parent).kind == DefKind::Trait {
+                    return match self.parametric_impl(d, args) {
+                        Some((target, impl_args)) => self.callee(target, &impl_args),
+                        None => nominal(self),
+                    };
                 }
                 if self.stack.contains(&d) || self.stack.len() >= MAX_CALL_DEPTH {
                     self.stack.cuts += 1;
@@ -536,14 +630,10 @@ impl Scan<'_, '_> {
                 // (a callee outside Relax std may change between runs, and no code key of this
                 // def's instances holds its body: an alias read from it is not stored)
                 if def.krate != u.core_crate {
-                    self.cacheable = false;
-                    self.dep_crates.push(def.krate);
+                    self.dep_defs.push(d);
                 }
                 let cs = summary_at(u, d, self.stack);
-                if !cs.dep_crates.is_empty() {
-                    self.cacheable = false;
-                    self.dep_crates.extend_from_slice(&cs.dep_crates);
-                }
+                self.dep_defs.extend_from_slice(&cs.dep_defs);
                 if cs.whole_fn_nominal || cs.params.len() != args.len() {
                     return nominal(self);
                 }
@@ -588,11 +678,10 @@ impl Scan<'_, '_> {
     /// Intrinsic `name` at type arguments `args` (lower/intrinsics.rs).
     fn intrinsic(&mut self, name: &str, args: &[TyId]) {
         let level = match name {
-            "size_of" | "align_of" | "min_align_of" | "pref_align_of" | "size_of_val" | "align_of_val" | "min_align_of_val"
-            | "ptr_read" | "ptr_write" | "ptr_add" | "ptr_add_mut" | "ptr_sub" | "ptr_sub_mut" | "arith_offset" | "ptr_offset_from" | "ptr_offset_from_unsigned"
-            | "copy_nonoverlapping" | "copy" | "write_bytes" | "zeroed" | "uninit" | "forget" | "black_box" | "transmute" | "transmute_unchecked"
-            | "assume" | "likely" | "unlikely" | "volatile_load" | "volatile_store" | "read_via_copy" | "write_via_move" | "unreachable"
-            | "abort" | "ptr_guaranteed_cmp" | "is_primitive_scalar" => ParamUsage::LayoutNoDrop,
+            n if layout_intrinsic(n) => ParamUsage::LayoutNoDrop,
+            // Volatile access and primitive tests distinguish a scalar from
+            // an ABI-identical newtype. Only their users need this distinction.
+            "volatile_load" | "volatile_store" | "is_primitive_scalar" => ParamUsage::Nominal,
             // predicates on the type itself: exactly the shape's flags only for a bare parameter
             "needs_drop" | "is_freeze" | "is_copy" => {
                 for &a in args {
@@ -614,17 +703,34 @@ impl Scan<'_, '_> {
     /// Everything the typeck body names.
     fn body(&mut self, b: &Body) {
         let u = self.u;
-        // the types of every value: their layouts, and their drops
-        let mut tys: Vec<TyId> = Vec::with_capacity(b.locals.len() + 1);
-        tys.push(b.ret);
-        tys.extend(b.locals.iter().map(|l| l.ty));
-        tys.extend(b.expr_ty.iter().enumerate().filter(|(i, _)| b.expr_typed.get(*i)).map(|(_, t)| *t));
-        tys.extend(b.pat_ty.iter().enumerate().filter(|(i, _)| b.pat_typed.get(*i)).map(|(_, t)| *t));
-        for t in tys {
+        // A return type is transferred to the caller. Locals, destructured
+        // values and temporaries may also be dropped here, including on unwind.
+        self.layout(b.ret);
+        for sig in b.closure_sigs.values() { self.layout(sig.liberated); }
+        for &t in b.inline_const_types.values() { self.layout(t); }
+        let patterns = b.pat_ty.iter().enumerate().filter(|(i, _)| b.pat_typed.get(*i)).map(|(_, t)| *t);
+        for t in b.locals.iter().map(|l| l.ty).chain(patterns) {
             if self.whole {
                 return;
             }
             self.layout(t);
+            self.drop_of(t, 0);
+        }
+        for (i, &t) in b.expr_ty.iter().enumerate() {
+            if !b.expr_typed.get(i) || !has_param(u, t) { continue; }
+            self.layout(t);
+            // Reading through a borrowed pointer/slice cannot move out
+            // a droppable value. Its pointee contributes only its layout.
+            let e = b.expr_at(i);
+            let ast = &u.prog.files[b.file as usize].ast;
+            let source = match ast.expr(e).kind() {
+                ExprKind::Unary(UnOp::Deref, x) | ExprKind::Index(x, _) => Some(x),
+                _ => None,
+            };
+            if source.is_some_and(|x| {
+                let j = b.expr_ix(x);
+                b.expr_typed.get(j) && matches!(u.tcx.tys.kind(b.expr_ty[j]), TyKind::Ref(..) | TyKind::Ptr(..) | TyKind::Slice(_))
+            }) { continue; }
             self.drop_of(t, 0);
         }
         // paths: fns, constants, constructors (an expression's or a pattern's)
@@ -650,8 +756,8 @@ impl Scan<'_, '_> {
         for m in b.binops.values() {
             self.bump_list(m.args, ParamUsage::Nominal);
         }
-        for &(_, l) in b.ov_index.values().chain(b.mutable_index.values()).chain(b.for_next.values()).chain(b.try_from_residual.values()) {
-            self.bump_list(l, ParamUsage::Nominal);
+        for &(d, l) in b.ov_index.values().chain(b.mutable_index.values()).chain(b.for_next.values()).chain(b.try_from_residual.values()) {
+            self.callee(d, u.tcx.tys.list(l));
         }
         // a range index of an array or a slice: lowered natively, from the layout, for a plain
         // range (`a..b`, `a..`, `..b`, `..`); an inclusive range (`a..=b`, `..=b`) and a `str`'s
@@ -663,19 +769,32 @@ impl Scan<'_, '_> {
                 self.bump_list(l, ParamUsage::Nominal);
             }
         }
-        for &(_, l, t) in b.for_into.values().chain(b.try_branch.values()) {
-            self.bump_list(l, ParamUsage::Nominal);
-            self.bump_all(t, ParamUsage::Nominal);
+        for &(d, l, t) in b.for_into.values().chain(b.try_branch.values()) {
+            self.callee(d, u.tcx.tys.list(l));
+            self.layout(t);
+            self.drop_of(t, 0);
         }
         for c in b.call_traits.values() {
-            self.bump_all(c.self_ty, ParamUsage::Nominal);
-            self.bump_all(c.tupled_args, ParamUsage::Nominal);
+            if matches!(u.tcx.tys.kind(c.self_ty), TyKind::Closure(file, _, a) if self.local_closure(*file, a.parent_args)) {
+                self.layout(c.self_ty);
+                self.layout(c.tupled_args);
+                self.drop_of(c.tupled_args, 0);
+            } else {
+                self.bump_all(c.self_ty, ParamUsage::Nominal);
+                self.bump_all(c.tupled_args, ParamUsage::Nominal);
+            }
         }
         for (&k, a) in b.adjustments.iter() {
             for adj in a.operand.iter().chain(a.value.iter()) {
                 self.layout(adj.target);
                 match adj.kind {
-                    crate::typeck::adjustments::Adjust::Deref(Some((_, l))) => self.bump_list(l, ParamUsage::Nominal),
+                    crate::typeck::adjustments::Adjust::Deref(Some((d, l))) => {
+                        let method = if adj.mutbl { u.tcx.mutable_place_op(&u.prog, d) } else { Some(d) };
+                        match method {
+                            Some(method) => self.callee(method, u.tcx.tys.list(l)),
+                            None => self.bump_list(l, ParamUsage::Nominal),
+                        }
+                    }
                     crate::typeck::adjustments::Adjust::Coerce(Coerce::ToDyn(x, y) | Coerce::Upcast(x, y)) => {
                         self.bump_all(x, ParamUsage::Nominal);
                         self.bump_all(y, ParamUsage::Nominal);
@@ -710,7 +829,8 @@ impl Scan<'_, '_> {
 
     /// The body's expressions the tables do not show: built-in macros (formatting, `vec!`,
     /// `assert_eq!` lower trait calls of their operands' types), `asm!`, casts of a parameter,
-    /// coroutines, inline consts and closures. Every expression is looked at, typed or not (an
+    /// coroutines. Inline consts and local closures use these same tables.
+    /// Every expression is looked at, typed or not (an
     /// `asm!` in statement position has no type of its own), and a macro operand with no type
     /// is one whose lowering this scan cannot see: the body is not shared.
     fn exprs(&mut self, b: &Body) {
@@ -726,8 +846,7 @@ impl Scan<'_, '_> {
             if self.whole {
                 return;
             }
-            let id = if b.expr_lo2 == u32::MAX || (i as u32) < b.expr_n1 { b.expr_lo.wrapping_add(i as u32) } else { b.expr_lo2 + (i as u32 - b.expr_n1) };
-            let e = ExprId(id);
+            let e = b.expr_at(i);
             match ast.expr(e).kind() {
                 ExprKind::Mac(row) => {
                     let m = *ast.row(row);
@@ -756,12 +875,14 @@ impl Scan<'_, '_> {
                 }
                 ExprKind::Cast(x, _) => {
                     for t in [ty_of(x), ty_of(e)].into_iter().flatten() {
-                        if let TyKind::Param(i) = u.tcx.tys.kind(t) {
-                            self.bump(*i, ParamUsage::Nominal);
+                        match u.tcx.tys.kind(t) {
+                            TyKind::Param(i) => self.bump(*i, ParamUsage::Nominal),
+                            TyKind::FnDef(..) | TyKind::Closure(..) => self.bump_all(t, ParamUsage::Nominal),
+                            _ => {}
                         }
                     }
                 }
-                ExprKind::ConstBlock(_) | ExprKind::Async(..) | ExprKind::Await(_) | ExprKind::Yield(_) | ExprKind::Closure(_) => {
+                ExprKind::Async(..) | ExprKind::Await(_) | ExprKind::Yield(_) => {
                     self.whole = true;
                     return;
                 }
@@ -870,47 +991,6 @@ fn sized_type_property(u: &Unit, d: DefId) -> bool {
 
 // ---------------------------------------------------------------- shapes
 
-/// Exact per-leaf pointer facts (lower/call.rs `pointee_at` through `abi_pointers`, lower/emit.rs
-/// `nonnull_at`).
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
-pub struct LeafPtrAttr {
-    /// 0 none, 1 SharedFrozen, 2 SharedUnfrozen, 3 MutUnpin, 4 MutPinned, 5 BoxUnpinGlobal,
-    /// 6 BoxUnpinCustom, 7 BoxPinnedGlobal, 8 BoxPinnedCustom, 9 a pointer of no kind (raw, or
-    /// inside a ManuallyDrop).
-    pub ptr_kind: u8,
-    pub maybe_null: bool,
-    pub nonnull: bool,
-    /// the pointee's size (0: unsized or none)
-    pub deref_size: u32,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub struct ShapeLeaf {
-    pub off: u32,
-    pub mem: Mem,
-    pub cls: Cls,
-}
-
-pub const SHAPE_UNINHABITED: u16 = 1 << 0;
-pub const SHAPE_IS_FREEZE: u16 = 1 << 1;
-pub const SHAPE_IS_UNPIN: u16 = 1 << 2;
-pub const SHAPE_IS_COPY: u16 = 1 << 3;
-pub const SHAPE_NEEDS_DROP: u16 = 1 << 4;
-pub const SHAPE_DROP_MAY_UNWIND: u16 = 1 << 5;
-pub const SHAPE_MAY_HOLD_PTR: u16 = 1 << 6;
-pub const SHAPE_REPR_C: u16 = 1 << 7;
-pub const SHAPE_REPR_PACKED: u16 = 1 << 8;
-pub const SHAPE_REPR_SIMD: u16 = 1 << 9;
-pub const SHAPE_SCALAR_VOLATILE: u16 = 1 << 10;
-pub const SHAPE_PRIMITIVE_SCALAR: u16 = 1 << 11;
-pub const SHAPE_ADT_STRUCTURAL: u16 = 1 << 12;
-/// `rust_scalars` is Some (a Scalar or ScalarPair repr: which parts get pointer attributes)
-pub const SHAPE_RUST_SCALARS: u16 = 1 << 13;
-/// ... and a pair
-pub const SHAPE_RUST_PAIR: u16 = 1 << 14;
-/// `Unit::needs_drop_glue` (the drop glue's own test, beside `needs_drop`'s)
-pub const SHAPE_DROP_GLUE: u16 = 1 << 15;
-
 /// The drop a `LayoutWithDrop` parameter's argument runs.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub enum CanonDropSlot {
@@ -918,28 +998,48 @@ pub enum CanonDropSlot {
     None,
     /// a canonical drop plan
     Plan(DropPlanId),
-    /// any other drop glue: its slot
-    ExactSlot(u32),
+    /// A concrete glue key, without allocating a runtime slot.
+    Key(Box<FnKey>),
 }
 
 /// What a `LayoutNoDrop` / `LayoutWithDrop` body can observe of a sized concrete type.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct CanonicalShape {
-    pub size: u32,
-    pub align: u32,
-    /// 0xFF: passed by pointer (`Layout::leaves` None)
-    pub leaves_len: u8,
-    pub leaves: [Option<ShapeLeaf>; 4],
-    pub niche: Option<crate::layout::Niche>,
-    pub ptr_attrs: [LeafPtrAttr; 4],
-    pub flags: u16,
+    pub abi: ShapeAbi,
     pub canon_drop_slot: CanonDropSlot,
+}
+
+/// Intrinsics that read no more of their type arguments than the layouts.
+fn layout_intrinsic(name: &str) -> bool {
+    matches!(name, "size_of" | "align_of" | "min_align_of" | "pref_align_of" | "size_of_val" | "align_of_val" | "min_align_of_val"
+        | "ptr_read" | "ptr_write" | "ptr_add" | "ptr_add_mut" | "ptr_sub" | "ptr_sub_mut" | "arith_offset" | "ptr_offset_from" | "ptr_offset_from_unsigned"
+        | "copy_nonoverlapping" | "copy" | "write_bytes" | "zeroed" | "uninit" | "forget" | "black_box" | "transmute" | "transmute_unchecked"
+        | "assume" | "likely" | "unlikely" | "read_via_copy" | "write_via_move" | "unreachable"
+        | "slice_from_raw" | "slice_from_raw_mut" | "slice_ptr" | "slice_len" | "ptr_is_null" | "null_mut"
+        | "abort" | "ptr_guaranteed_cmp")
+}
+
+impl CanonicalShape {
+    fn intern(self, u: &Unit) -> Option<TyId> {
+        let drop = match self.canon_drop_slot {
+            CanonDropSlot::None => ShapeDrop::None,
+            CanonDropSlot::Plan(id) => {
+                let digest = super::drop_plan::plan_digest(u, id);
+                ShapeDrop::Plan(id, [digest as u32, (digest >> 32) as u32])
+            }
+            CanonDropSlot::Key(k) => match *k {
+                FnKey::Glue(GLUE_DROP, ty) => ShapeDrop::Glue(ty),
+                _ => return None,
+            }
+        };
+        Some(u.tcx.tys.intern_shape(&self.abi, drop))
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub enum ShapeArg {
     Phantom,
-    Shape(Box<CanonicalShape>),
+    Shape(TyId),
     Nominal(TyId),
 }
 
@@ -964,21 +1064,30 @@ fn with_type_lcx<R>(u: &Unit, f: impl FnOnce(&mut Lcx<'_>) -> R) -> Option<R> {
 }
 
 /// `ty`'s shape at `usage` (`LayoutNoDrop` or `LayoutWithDrop`), or None: the argument is then
-/// compared by identity (an open, erroneous, unsized, over-large or provided type, a coroutine,
-/// more than four leaves). A type a live session watches has its shape as it is laid out now.
+/// compared by identity (an open, erroneous, unsized, over-large or provided type, a coroutine). A type a live session watches has its shape as it is laid out now.
 pub(crate) fn canonical_shape(u: &Unit, ty: TyId, usage: ParamUsage) -> Option<CanonicalShape> {
     let ty = u.tcx.tys.erase_regions(ty);
+    if let &TyKind::Shape(id) = u.tcx.tys.kind(ty) {
+        let abi = u.tcx.tys.shape_abi(id);
+        let canon_drop_slot = match id.drop {
+            _ if usage != ParamUsage::LayoutWithDrop => CanonDropSlot::None,
+            ShapeDrop::None if abi.flags & SHAPE_NEEDS_DROP != 0 => return None,
+            ShapeDrop::None => CanonDropSlot::None,
+            ShapeDrop::Plan(plan, _) => CanonDropSlot::Plan(plan),
+            ShapeDrop::Glue(t) => CanonDropSlot::Key(Box::new(FnKey::Glue(GLUE_DROP, t))),
+        };
+        return Some(CanonicalShape { abi, canon_drop_slot });
+    }
     if !shape_safe_ty(u, ty) || unsized_ty(u, ty) || u.size_overflows(ty) || u.is_too_big(ty) {
         return None;
     }
     let l = u.layout_of(ty);
-    let mut leaves = [None; 4];
+    let mut leaves = [None; MAX_LEAVES];
     let leaves_len = match &l.leaves {
         None => 0xFF,
-        Some(v) if v.len() > 4 => return None,
         Some(v) => {
             for (i, lf) in v.iter().enumerate() {
-                leaves[i] = Some(ShapeLeaf { off: lf.off, mem: lf.mem, cls: lf.cls });
+                leaves[i] = Some(*lf);
             }
             v.len() as u8
         }
@@ -991,57 +1100,44 @@ pub(crate) fn canonical_shape(u: &Unit, ty: TyId, usage: ParamUsage) -> Option<C
     set(u.tcx.is_freeze(&u.prog, env, ty), SHAPE_IS_FREEZE);
     set(u.is_unpin(ty), SHAPE_IS_UNPIN);
     set(u.is_copy(ty), SHAPE_IS_COPY);
-    set(u.tcx.needs_drop(&u.prog, env, ty), SHAPE_NEEDS_DROP);
     let glue = u.needs_drop_glue(ty);
-    set(glue, SHAPE_DROP_GLUE);
-    set(glue && u.drop_may_unwind(ty), SHAPE_DROP_MAY_UNWIND);
+    set(glue, SHAPE_NEEDS_DROP);
+    set(u.prog.session.options.unwind && glue && u.drop_may_unwind(ty), SHAPE_DROP_MAY_UNWIND);
     let kind = tys.kind(ty).clone();
-    set(matches!(kind, TyKind::Int(_) | TyKind::Float(_) | TyKind::Bool | TyKind::Char), SHAPE_PRIMITIVE_SCALAR);
+    let direct_ref = matches!(kind, TyKind::Ref(..));
+    set(direct_ref, SHAPE_DIRECT_REF);
+    set(matches!(kind, TyKind::Ptr(..)), SHAPE_DIRECT_PTR);
     let pb = u.ptr_bytes();
-    set(match kind {
-        TyKind::Int(_) | TyKind::Bool | TyKind::Char => true,
-        TyKind::Ptr(..) | TyKind::FnPtr(..) | TyKind::Ref(..) => l.size == pb,
-        TyKind::Float(_) => l.size == 4 || l.size == 8,
-        _ => false,
-    }, SHAPE_SCALAR_VOLATILE);
     if let TyKind::Adt(d, ..) = kind {
         let adt = u.tcx.adts.get(&d)?;
-        set(adt.repr_c, SHAPE_REPR_C);
         set(adt.repr_packed != 0, SHAPE_REPR_PACKED);
         set(adt.is_simd(), SHAPE_REPR_SIMD);
-        set(u.tcx.adt_destructor(d).is_none() && !adt.is_union() && !adt.is_unsafe_cell(), SHAPE_ADT_STRUCTURAL);
     }
-    let leaf_list: Vec<Leaf> = l.leaves.clone().unwrap_or_default();
-    let (scalars, attrs, may_hold) = with_type_lcx(u, |lx| {
+    let leaf_list = l.leaves.as_deref().unwrap_or_default();
+    let (scalars, attrs, may_hold, int128) = with_type_lcx(u, |lx| {
         let scalars = lx.rust_scalars(ty, 0);
-        let mut attrs = [LeafPtrAttr::default(); 4];
-        for (i, lf) in leaf_list.iter().enumerate().take(4) {
+        let int128 = lx.f.used_features & relax_backend::rir::IrFeature::Int128.bit() != 0;
+        let mut attrs = [LeafPtrAttr::default(); MAX_LEAVES];
+        for (i, lf) in leaf_list.iter().enumerate() {
             if lf.cls != Cls::I || !matches!(lf.mem, Mem::Int(n, _) if n as u32 == pb) {
                 continue;
             }
             let mut a = LeafPtrAttr { nonnull: lx.nonnull_at(ty, lf.off, 0), ..Default::default() };
             if scalars.as_ref().is_some_and(|s| s.contains(&lf.off)) {
-                if let Some(p) = lx.pointee_at(ty, lf.off, 0) {
-                    a.ptr_kind = match p.kind {
-                        None => 9,
-                        Some(PtrKind::Shared { frozen: true }) => 1,
-                        Some(PtrKind::Shared { frozen: false }) => 2,
-                        Some(PtrKind::Mut { unpin: true }) => 3,
-                        Some(PtrKind::Mut { unpin: false }) => 4,
-                        Some(PtrKind::Box { unpin: true, global: true }) => 5,
-                        Some(PtrKind::Box { unpin: true, global: false }) => 6,
-                        Some(PtrKind::Box { unpin: false, global: true }) => 7,
-                        Some(PtrKind::Box { unpin: false, global: false }) => 8,
-                    };
-                    a.maybe_null = p.maybe_null;
-                    a.deref_size = p.size;
+                if let Some(mut p) = lx.pointee_at(ty, lf.off, 0) {
+                    // Only retain sizes used for a dereferenceability guarantee.
+                    if !direct_ref && (p.maybe_null || !matches!(p.kind, Some(PtrKind::Shared { frozen: true } | PtrKind::Mut { unpin: true }))) {
+                        p.size = 0;
+                    }
+                    a.pointee = Some(p);
                 }
             }
             attrs[i] = a;
         }
-        (scalars, attrs, lx.may_hold_pointer(ty, 0))
+        (scalars, attrs, lx.may_hold_pointer(ty, 0), int128)
     })?;
     set(may_hold, SHAPE_MAY_HOLD_PTR);
+    set(int128, SHAPE_INT128);
     set(scalars.is_some(), SHAPE_RUST_SCALARS);
     set(scalars.as_ref().is_some_and(|s| s.len() == 2), SHAPE_RUST_PAIR);
     let canon_drop_slot = if usage == ParamUsage::LayoutWithDrop && glue {
@@ -1052,12 +1148,184 @@ pub(crate) fn canonical_shape(u: &Unit, ty: TyId, usage: ParamUsage) -> Option<C
         };
         match k {
             FnKey::Glue(g, _) if is_drop_plan_glue(g) => CanonDropSlot::Plan(drop_plan_id(g)),
-            k => CanonDropSlot::ExactSlot(u.fn_id(k)),
+            k => CanonDropSlot::Key(Box::new(k)),
         }
     } else {
         CanonDropSlot::None
     };
-    Some(CanonicalShape { size: l.size, align: l.align, leaves_len, leaves, niche: l.niche, ptr_attrs: attrs, flags, canon_drop_slot })
+    let pair_offset = scalars.and_then(|s| s.get(1).copied()).unwrap_or_default();
+    let abi = ShapeAbi { size: l.size, align: l.align, leaves_len, leaves, niche: l.niche, ptr_attrs: attrs, flags, pair_offset };
+    Some(CanonicalShape { abi, canon_drop_slot })
+}
+
+/// The compact argument used by both the pre-slot lookup and the alias pool.
+/// Never cache a partial layout: CTFE may re-enter lowering while it is being
+/// computed. The layout epoch is retired alongside the summaries on reload.
+fn erased_arg(u: &Unit, a: TyId, usage: ParamUsage) -> Option<TyId> {
+    let tys = &u.tcx.tys;
+    // A slice keeps its dynamic length. Only the element is sized.
+    if let &TyKind::Slice(elem) = tys.kind(a) {
+        return Some(tys.intern(TyKind::Slice(erased_arg(u, elem, usage)?)));
+    }
+    if let &TyKind::Shape(id) = tys.kind(a) {
+        if tys.shape_flags(id) & SHAPE_PHANTOM != 0 { return None; }
+        return match (usage, id.drop) {
+            (ParamUsage::LayoutNoDrop, ShapeDrop::Plan(..) | ShapeDrop::Glue(_)) =>
+                Some(tys.intern_shape(&tys.shape_abi(id), ShapeDrop::None)),
+            (ParamUsage::LayoutWithDrop, ShapeDrop::None) if tys.shape_flags(id) & SHAPE_NEEDS_DROP != 0 => None,
+            _ => Some(a),
+        };
+    }
+    let map = u.shape_pool.args.get_or_init(|| crate::conc::MemoMap::new_kept(12));
+    if let Some(t) = map.get(&(a, usage)) { return Some(t); }
+    let before = crate::jit::partial_layout_reads();
+    let t = canonical_shape(u, a, usage)?.intern(u)?;
+    if crate::jit::partial_layout_reads() != before { return None; }
+    Some(map.insert_first((a, usage), t))
+}
+
+const STORES_NO_CODE: u8 = 1;
+const STORES_CODE: u8 = 2;
+
+/// `u`'s session keeps no code cache, whose entries cannot name a shape. The owner decides at its
+/// first direct call and a cache attached later ends it for good: `u.cache` itself is the owner's
+/// alone, and is out of the unit while the owner works on it. Undecided, a helper erases nothing.
+fn stores_no_code(u: &Unit) -> bool {
+    let state = &u.shape_pool.stores;
+    if crate::owner::is_owner() {
+        if u.cache.is_some() {
+            state.store(STORES_CODE, Ordering::Relaxed);
+        } else if state.load(Ordering::Relaxed) == 0 {
+            // (this crate's tests attach their caches by hand, before anything is lowered)
+            let off = cfg!(test) || crate::cache::mode_from_env(&u.prog.session.options).is_none();
+            state.store(if off { STORES_NO_CODE } else { STORES_CODE }, Ordering::Relaxed);
+        }
+    }
+    state.load(Ordering::Relaxed) == STORES_NO_CODE
+}
+
+impl Lcx<'_> {
+    /// Unsized slice drop receives the data address and the dynamic length.
+    /// Its loop uses precisely the element ABI, unwind flag and drop target.
+    pub(super) fn direct_slice_drop(&self, t: TyId) -> Option<u32> {
+        if !matches!(self.kind(t), TyKind::Slice(_)) || !self.erases_direct_calls()
+            || !super::mono_fold::covered_by_caller(self.u, &self.b.args, t) { return None; }
+        let erased = erased_arg(self.u, t, ParamUsage::LayoutWithDrop)?;
+        Some(self.u.fn_id(FnKey::Glue(GLUE_DROP, erased)))
+    }
+
+    fn erases_direct_calls(&self) -> bool {
+        let u = self.u;
+        enabled() && !self.ctfe_steps && !self.in_promoted && !u.aux && !u.staging
+            && !u.cache_target_only && !u.immutable_dispatch()
+            && u.provided.is_empty() && !crate::boundary::on() && stores_no_code(u)
+    }
+
+    /// Only edges known to be direct use this lookup. Reified functions and
+    /// vtables keep their nominal keys and independent entry thunks.
+    pub(super) fn direct_fn_id(&mut self, def: DefId, args: Vec<TyId>) -> u32 {
+        let u = self.u;
+        if args.is_empty() || !self.erases_direct_calls() || !matches!(u.prog.def(def).kind, DefKind::Fn | DefKind::AssocFn) {
+            return u.fn_id(FnKey::Inst(def, args));
+        }
+        // Pointer-only operations can erase even more than the ABI shape.
+        // Compare from the same canonical slot identity as a nominal lookup.
+        let key = u.direct_lookup_key(FnKey::Inst(def, args));
+        let FnKey::Inst(_, nominal) = &key else { unreachable!() };
+        let live = u.prog.session.options.live || crate::layout::LIVE_SESSION.load(Ordering::Relaxed);
+        // A live edit can override a trait default for just one receiver.
+        // Its slot is what retarget_overrides patches.
+        if live && u.prog.def(u.prog.def(def).parent).kind == DefKind::Trait { return u.direct_slot(key); }
+        let summary = param_summary(u, def);
+        if !summary.shareable || summary.params.len() != nominal.len() { return u.direct_slot(key); }
+        // An erased slot cannot give its types back. When an edit makes the body, or one it
+        // calls, name a parameter's identity, a frame from before the edit may still enter the
+        // slot, compiled or not: a live session erases only what no edit reaches.
+        let watched = |d: DefId| crate::reload::own_source_file(&u.prog, u.prog.def(d).file);
+        if live && (watched(def) || summary.dep_defs.iter().any(|&d| watched(d))) { return u.direct_slot(key); }
+        let tys = &u.tcx.tys;
+        let mut shaped = None;
+        for (i, (&a, &usage)) in nominal.iter().zip(summary.params.iter()).enumerate() {
+            if usage == ParamUsage::Nominal || summary.bounded[i] || matches!(tys.kind(a), TyKind::Const(_)) { continue; }
+            let arg = if usage == ParamUsage::Phantom {
+                (shape_safe_ty(u, a) && !unsized_ty(u, a)).then(|| tys.intern_shape(&ShapeAbi::phantom(), ShapeDrop::None))
+            } else {
+                erased_arg(u, a, usage)
+            };
+            if let Some(t) = arg.filter(|&t| t != a) {
+                shaped.get_or_insert_with(|| nominal.clone())[i] = t;
+            }
+        }
+        let Some(shaped) = shaped else { return u.direct_slot(key) };
+        let shaped = FnKey::Inst(def, shaped);
+        if verify_on() {
+            let calls = self.shape_shadow.as_mut().map_or(&mut self.shape_calls, |s| &mut s.calls);
+            calls.push((shaped.clone(), key));
+        }
+        u.fn_id(shaped)
+    }
+
+    /// RELAX_SHAPE_VERIFY=1: proves the direct calls this lowering erased. One made off the
+    /// owner may name a slot that does not exist yet: a later lowering proves it.
+    pub(super) fn verify_erased_calls(&mut self) {
+        if self.shape_shadow.is_some() || !verify_on() { return; }
+        let u = self.u;
+        let mut calls = std::mem::take(&mut *u.shape_pool.unverified.lock().unwrap_or_else(|e| e.into_inner()));
+        calls.append(&mut self.shape_calls);
+        verify_direct(u, calls);
+    }
+}
+
+/// Kept only for the verifier. Calls reached through an erased parent
+/// still have to be proved from each distinct nominal argument list.
+pub(super) struct Shadow {
+    pub(super) owner: u32,
+    calls: Vec<(FnKey, FnKey)>,
+}
+
+/// A distinct nominal caller can reach a slot that has already compiled.
+/// Check its lowering too, without ever creating a nominal executable slot.
+fn verify_direct(u: &Unit, mut pending: Vec<(FnKey, FnKey)>) {
+    type Checked = crate::conc::MemoMap<FnKey, u32>;
+    let checked = u.shape_pool.verified.get_or_init(|| Checked::new_kept(12));
+    while let Some((phys, nominal)) = pending.pop() {
+        // A watched type's shape may fold further (mono_fold.rs) than the type: only the slot is
+        // the fold's, the body compared here is the shape's own.
+        let Some(id) = u.fn_map.get(&u.direct_lookup_key(phys.clone())) else {
+            let _keep = crate::zone_alloc::kept();
+            u.shape_pool.unverified.lock().unwrap_or_else(|e| e.into_inner()).push((phys.clone(), nominal.clone()));
+            continue;
+        };
+        if checked.get(&nominal) == Some(id) { continue; }
+        let lower = |key: &FnKey, calls: &mut Vec<_>| {
+            let FnKey::Inst(def, args) = key else { unreachable!() };
+            let b = crate::typeck::codegen_body(&u.prog, &u.tcx, *def, args);
+            let mut work = vec![(None, id)];
+            let mut raw = crate::fxhash::HashMap::default();
+            while let Some((ce, slot)) = work.pop() {
+                if raw.contains_key(&slot) { continue; }
+                let mut l = Lcx::new(u, &b, u.fns[slot as usize].name().to_string(), slot);
+                l.shape_shadow = Some(Box::new(Shadow { owner: id, calls: Vec::new() }));
+                if let Some(ce) = ce { l.lower_closure_body(ce); } else { l.lower_fn_body(*def); }
+                l.finish();
+                assert!(l.errors.is_empty(), "RELAX_SHAPE_VERIFY {key:?}: {:?}", l.errors);
+                calls.append(&mut l.shape_shadow.take().unwrap().calls);
+                work.extend(l.new_closures.into_iter().map(|(ce, slot)| (Some(ce), slot)));
+                raw.insert(slot, l.f);
+            }
+            raw
+        };
+        let raw_p = lower(&phys, &mut pending);
+        let raw_l = lower(&nominal, &mut pending);
+        assert_eq!(raw_p.len(), raw_l.len(), "RELAX_SHAPE_VERIFY {nominal:?} -> {phys:?}: closure count");
+        for (slot, f) in raw_p {
+            let g = raw_l.get(&slot).expect("RELAX_SHAPE_VERIFY closure identity");
+            if let Err(why) = verify_shape_rir_eq(u, slot, &f, slot, g) {
+                panic!("RELAX_SHAPE_VERIFY {nominal:?} -> {phys:?}: {why}");
+            }
+        }
+        checked.insert(crate::zone_alloc::kept_clone(&nominal), id);
+    }
 }
 
 /// The pool key of instance `def<args>`, or None when every argument stays nominal (or `def`
@@ -1128,12 +1396,12 @@ pub(crate) fn shape_key_with_deps(u: &Unit, def: DefId, args: &[TyId]) -> Option
         let arg = match s.params[k] {
             _ if open || matches!(tys.kind(a), TyKind::Const(_)) => ShapeArg::Nominal(a),
             ParamUsage::Phantom if shape_safe_ty(u, a) && !unsized_ty(u, a) => ShapeArg::Phantom,
-            level @ (ParamUsage::LayoutNoDrop | ParamUsage::LayoutWithDrop) => match canonical_shape(u, a, level) {
-                Some(sh) => {
-                    if level == ParamUsage::LayoutWithDrop && sh.flags & SHAPE_DROP_GLUE != 0 && !super::mono_fold::is_fold_safe_ty(u, a) {
+            level @ (ParamUsage::LayoutNoDrop | ParamUsage::LayoutWithDrop) => match erased_arg(u, a, level) {
+                Some(t) => {
+                    if level == ParamUsage::LayoutWithDrop && u.needs_drop_glue(t) && !super::mono_fold::is_fold_safe_ty(u, a) {
                         ty_dep_crates(u, a, &mut deps);
                     }
-                    ShapeArg::Shape(Box::new(sh))
+                    ShapeArg::Shape(t)
                 }
                 None => ShapeArg::Nominal(a),
             },
@@ -1164,6 +1432,12 @@ pub enum PoolKey {
 /// The exemplar of each shape key (owner thread).
 #[derive(Default)]
 pub struct ShapePool {
+    /// `stores_no_code`'s answer (0: not decided)
+    stores: std::sync::atomic::AtomicU8,
+    args: std::sync::OnceLock<crate::conc::MemoMap<(TyId, ParamUsage), TyId>>,
+    verified: std::sync::OnceLock<crate::conc::MemoMap<FnKey, u32>>,
+    /// Erased calls (the key at its shapes, the call's own) lowered before their slot existed.
+    unverified: relax_session::sync::Mutex<Vec<(FnKey, FnKey)>>,
     /// key -> exemplar slot (`fns[phys].alias_of` is None)
     pub by_shape: crate::fxhash::HashMap<PoolKey, u32>,
     /// exemplar slot -> its key
@@ -1185,6 +1459,15 @@ pub struct ShapePool {
 }
 
 impl ShapePool {
+    /// Called under front_write at the same epoch boundary as param_summaries.
+    pub(crate) fn invalidate_types(&self, pure_body: bool) {
+        if !pure_body {
+            if let Some(m) = self.args.get() { m.clear(); }
+        }
+        if let Some(m) = self.verified.get() { m.clear(); }
+        self.unverified.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+
     /// The exemplar of `key`, or `id` registered as it.
     pub fn exemplar_or_register(&mut self, key: PoolKey, id: u32) -> u32 {
         if let Some(&p) = self.by_shape.get(&key) {
@@ -1225,8 +1508,11 @@ impl ShapePool {
 pub enum CalleeEquiv {
     /// the instance itself (a recursive call)
     Itself,
+    /// Direct call of the same checked closure in two equivalent parents.
+    NestedClosure(u32, u32),
     DropPlan(DropPlanId),
     Shape(ShapeKey),
+    WithDrops(ShapeKey, Vec<(usize, CalleeEquiv)>),
     /// the drop glue of an ADT whose drop is its destructor alone (no field drops), kept as its
     /// own glue slot (drop_plan.rs: no 1-of-1 plan): the destructor's shape, and whether the
     /// drop may unwind
@@ -1307,7 +1593,8 @@ pub(crate) fn plan_equiv_with_deps(u: &Unit, id: DropPlanId, depth: u32, deps: &
             match &mut st.callee {
                 DropCallee::Plan(p) => {
                     keys.push(plan_equiv_with_deps(u, *p, depth + 1, deps));
-                    *p = DropPlanId(u32::MAX);
+                    // (a watched type's own glue key compares by its plan too)
+                    st.callee = DropCallee::Key(Box::new(hole.clone()));
                 }
                 DropCallee::Key(k) => {
                     keys.push(key_equiv_with_deps(u, k, depth + 1, deps));
@@ -1346,7 +1633,7 @@ pub(crate) fn plan_equiv_with_deps(u: &Unit, id: DropPlanId, depth: u32, deps: &
 /// glue calls `<ty as Drop>::drop` and nothing else, so two such glues whose destructors share
 /// a shape and agree on unwinding run the same code (`Ref<'_, PodA>` and `Ref<'_, PodB>`).
 fn dtor_glue_equiv(u: &Unit, ty: TyId) -> Option<CalleeEquiv> {
-    dtor_glue_key(u, ty).map(|(k, unwinds)| CalleeEquiv::DtorGlue(k, unwinds))
+    dtor_glue(u, ty, true).map(|(k, unwinds, _)| CalleeEquiv::DtorGlue(k, unwinds))
 }
 
 /// The destructor's shape key, and whether the drop may unwind, of `ty`'s drop glue when that
@@ -1360,13 +1647,18 @@ pub(crate) fn dtor_glue_key(u: &Unit, ty: TyId) -> Option<(ShapeKey, bool)> {
 /// (sorted, deduplicated): the destructor's crate and what its shape read
 /// (`shape_key_with_deps`), and the crates `ty` names (its fields' drops decide the unwinding).
 pub(crate) fn dtor_glue_key_with_deps(u: &Unit, ty: TyId) -> Option<(ShapeKey, bool, Vec<u32>)> {
+    dtor_glue(u, ty, false)
+}
+
+/// `boxes`: also a `Box`'s glue (the verifier's comparison alone: a Box's glue slot shares no code).
+fn dtor_glue(u: &Unit, ty: TyId, boxes: bool) -> Option<(ShapeKey, bool, Vec<u32>)> {
     let ty = u.tcx.tys.erase_regions(ty);
     if !shape_safe_ty(u, ty) || unsized_ty(u, ty) {
         return None;
     }
     let TyKind::Adt(d, args, _) = u.tcx.tys.kind(ty).clone() else { return None };
     let adt = u.tcx.adts.get(&d)?;
-    if adt.is_enum || adt.is_box() || adt.is_manually_drop() || adt.variants.len() != 1 {
+    if adt.is_enum || (adt.is_box() && !boxes) || adt.is_manually_drop() || adt.variants.len() != 1 {
         return None;
     }
     let dtor = u.tcx.adt_destructor(d)?;
@@ -1388,6 +1680,27 @@ pub(crate) fn dtor_glue_key_with_deps(u: &Unit, ty: TyId) -> Option<(ShapeKey, b
     Some((key, u.drop_may_unwind(ty), deps))
 }
 
+/// The nested drop of an argument is a call dependency, just like a
+/// top-level drop. Keep its exact ABI and argument position. Compare each
+/// plan by the same step offsets, strides, unwind edges and callee proofs
+/// used for a direct call of the plan.
+fn verified_shape(u: &Unit, mut key: ShapeKey) -> CalleeEquiv {
+    let tys = &u.tcx.tys;
+    let mut drops = Vec::new();
+    for (i, arg) in key.args.iter_mut().enumerate() {
+        let ShapeArg::Shape(t) = arg else { continue };
+        let &TyKind::Shape(id) = tys.kind(*t) else { continue };
+        let proof = match id.drop {
+            ShapeDrop::None => continue,
+            ShapeDrop::Plan(p, _) => plan_equiv(u, p, 0),
+            ShapeDrop::Glue(a) => key_equiv(u, &FnKey::Glue(GLUE_DROP, a), 0),
+        };
+        drops.push((i, proof));
+        *t = tys.intern_shape(&tys.shape_abi(id), ShapeDrop::None);
+    }
+    if drops.is_empty() { CalleeEquiv::Shape(key) } else { CalleeEquiv::WithDrops(key, drops) }
+}
+
 pub(crate) fn callee_equiv(u: &Unit, me: u32, s: u32) -> CalleeEquiv {
     if s == me {
         return CalleeEquiv::Itself;
@@ -1397,6 +1710,7 @@ pub(crate) fn callee_equiv(u: &Unit, me: u32, s: u32) -> CalleeEquiv {
     }
     let exact = || CalleeEquiv::Key(u.fns[u.resolve_alias(s) as usize].key().clone());
     match u.fns[s as usize].key() {
+        FnKey::Closure(file, expr, parent) if *parent == me => CalleeEquiv::NestedClosure(*file, *expr),
         FnKey::Glue(g, _) if is_drop_plan_glue(*g) => plan_equiv(u, drop_plan_id(*g), 0),
         FnKey::Glue(GLUE_DROP, ty) => match super::drop_plan::live_glue_key(u, *ty) {
             // (a watched type's glue runs its plan's code, aliased or not yet)
@@ -1404,7 +1718,10 @@ pub(crate) fn callee_equiv(u: &Unit, me: u32, s: u32) -> CalleeEquiv {
             None => dtor_glue_equiv(u, *ty).unwrap_or_else(exact),
         },
         FnKey::Inst(d, args) => match shape_key_of(u, *d, args) {
-            Some(k) => CalleeEquiv::Shape(k),
+            Some(k) => verified_shape(u, k),
+            // (an intrinsic has no summary of its own: its callers' count it so)
+            None if layout_intrinsic(u.prog.name(*d)) && u.tcx.fn_item_sig(&u.prog, *d).is_some_and(|s| s.rustc_intrinsic()) =>
+                CalleeEquiv::Shape(ShapeKey { def: *d, args: args.iter().map(|&a| erased_arg(u, a, ParamUsage::LayoutNoDrop).map_or(ShapeArg::Nominal(a), ShapeArg::Shape)).collect() }),
             None => exact(),
         },
         _ => exact(),
@@ -1425,7 +1742,22 @@ pub(crate) fn verify_shape_rir_eq(u: &Unit, phys: u32, raw_p: &Func, logical: u3
     let mut ma = |s: u32| class_of(phys, s);
     let mut mb = |s: u32| class_of(logical, s);
     let mut same_data = |a: Sym, b: Sym| same_const_data(u, a, b);
-    if raw_p.same_body_mapped_syms(&mut ma, raw_l, &mut mb, &mut same_data) {
+    // Equivalence of code reached by calls says nothing about pointer identity.
+    fn addresses(f: &Func) -> impl Iterator<Item = u32> + '_ {
+        f.blocks.iter().flat_map(|b| &b.insts).filter_map(|i| match i {
+            Inst::FnAddr(_, s) => Some(*s),
+            _ => None,
+        })
+    }
+    // A shape names Int128 for every body that may ask its scalars: one that only passes the
+    // value on need not. The instructions below show any use of it.
+    let int128 = relax_backend::rir::IrFeature::Int128.bit();
+    let marked;
+    let raw_p = if (raw_p.used_features ^ raw_l.used_features) == int128 {
+        marked = Func { used_features: raw_l.used_features, ..raw_p.clone() };
+        &marked
+    } else { raw_p };
+    if addresses(raw_p).eq(addresses(raw_l)) && raw_p.same_body_mapped_syms(&mut ma, raw_l, &mut mb, &mut same_data) {
         return Ok(());
     }
     MISMATCHES.fetch_add(1, Ordering::Relaxed);
@@ -1451,12 +1783,12 @@ fn same_const_data(u: &Unit, a: Sym, b: Sym) -> bool {
 /// Where two bodies first differ, for the verifier's report.
 fn first_difference(u: &Unit, phys: u32, a: &Func, logical: u32, b: &Func) -> String {
     let callee = |me: u32, c: &Callee| match c {
-        Callee::Fn(s) | Callee::CFn(s, _) => format!("{:?}", callee_equiv(u, me, *s)),
+        Callee::Fn(s) | Callee::CFn(s, _) => format!("{} {:?}", if (*s as usize) < u.fns.len() { u.fns[*s as usize].name().to_string() } else { String::new() }, callee_equiv(u, me, *s)),
         c => format!("{c:?}"),
     };
     let show = |me: u32, i: &Inst| match i {
         Inst::Call(c, args, rets) => format!("Call({}, {args:?}, {rets:?})", callee(me, c)),
-        Inst::FnAddr(v, s) => format!("FnAddr({v:?}, {:?})", callee_equiv(u, me, *s)),
+        Inst::FnAddr(v, s) => format!("FnAddr({v:?}, {s})"),
         i => format!("{i:?}"),
     };
     if a.blocks.len() != b.blocks.len() {
@@ -1472,6 +1804,9 @@ fn first_difference(u: &Unit, phys: u32, a: &Func, logical: u32, b: &Func) -> St
                 return format!("block {bi} inst {ii}: {sp} vs {sq}");
             }
         }
+        if x.pos != y.pos || x.term_pos != y.term_pos {
+            return format!("block {bi} positions: {:?}/{} vs {:?}/{}", x.pos, x.term_pos, y.pos, y.term_pos);
+        }
         if format!("{:?}", x.term) != format!("{:?}", y.term) {
             return format!("block {bi} terminator: {:?} vs {:?}", x.term, y.term);
         }
@@ -1486,7 +1821,14 @@ fn first_difference(u: &Unit, phys: u32, a: &Func, logical: u32, b: &Func) -> St
     if a.slots.len() != b.slots.len() {
         return format!("{} frame slots vs {}", a.slots.len(), b.slots.len());
     }
-    field!(vregs, params, rets, noalias, withheld_noalias, deref, nonnull, param_ints, owned, sret, cabi, ranged, notes, dbg);
+    for (i, (x, y)) in a.slots.iter().zip(&b.slots).enumerate() {
+        let p = (x.size, x.align, x.arg, x.born, x.ret);
+        let q = (y.size, y.align, y.arg, y.born, y.ret);
+        if p != q { return format!("frame slot {i}: {p:?} vs {q:?}"); }
+    }
+    field!(used_features, file, vregs, params, rets, noalias, withheld_noalias, plain_calls, deref, nonnull, param_ints, owned, sret,
+        cabi, ranged, notes, dbg, baseline, full, naked, inl, halves, guard_size, patched_path, keep_frames, hints);
+    field!(sret_callees, nocapture, nounwind_inputs, call_summaries, pending, guard_calls, inl_slots);
     "a callee, fact or summary list (sret_callees, nocapture, nounwind_inputs, call_summaries, pending, guard_calls, inl_slots)".to_string()
 }
 
@@ -1510,6 +1852,8 @@ pub struct DropA { pub a: u64 }
 pub struct DropB { pub a: u64 }
 impl Drop for DropA { fn drop(&mut self) { DROPS.fetch_add(self.a as usize, Ordering::SeqCst); } }
 impl Drop for DropB { fn drop(&mut self) { DROPS.fetch_add(self.a as usize, Ordering::SeqCst); } }
+#[derive(Clone, Copy)] pub struct Word(pub u64);
+pub unsafe fn volatile<T>(p: *const T) -> T { std::ptr::read_volatile(p) }
 pub struct WidgetA(pub NonZeroU64);
 pub struct WidgetB(pub NonZeroU64);
 pub struct BigStruct64 { pub a: [u64; 8] }
@@ -1528,7 +1872,16 @@ pub fn traited<T: Clone>(x: &T) -> T { x.clone() }
 pub fn projected<T: Iterator>(mut x: T) -> Option<T::Item> { x.next() }
 pub fn to_dyn<T: std::fmt::Debug + 'static>(x: &T) -> &dyn std::fmt::Debug { x }
 pub fn reified<T>() -> fn() -> u64 { unused::<T> }
+pub fn cast<T>() -> usize { unused::<T> as fn() -> u64 as usize }
 pub fn with_closure<T: Copy>(x: T) -> T { let f = |y: T| y; f(x) }
+pub fn closure_layout<T>(x: &T) -> usize { let f = || std::mem::size_of_val(x); f() }
+pub fn closure_named<T>() -> &'static str { let f = || std::any::type_name::<T>(); f() }
+pub fn closure_ptr<T>() -> fn() -> usize { || std::mem::size_of::<T>() }
+pub fn inline_layout<T>() -> usize { const { std::mem::size_of::<T>() } }
+pub fn borrowed<T>(v: &[T]) -> &T { &v[0] }
+pub fn deref_vec<T>(v: &Vec<T>) -> &[T] { std::ops::Deref::deref(v) }
+pub fn clone_handle<T>(x: &std::sync::Arc<T>) -> std::sync::Arc<T> { x.clone() }
+pub fn pass<T>(x: Option<T>) -> Option<T> { Some(x?) }
 pub fn formatted<T: std::fmt::Debug>(x: &T) -> String { format!("{:?}", x) }
 pub fn const_param<const N: usize>() -> usize { N }
 pub fn inner<T>() -> &'static str { std::any::type_name::<T>() }
@@ -1558,15 +1911,54 @@ pub fn guards(out: &mut [usize; 8]) {
     out[3] = DROPS.load(Ordering::SeqCst);
     let mut va: Vec<PodA> = (0..4u64).map(|i| PodA { a: i, b: 0 }).collect();
     let mut vb: Vec<PodB> = (0..4u64).map(|i| PodB { a: i, b: 0 }).collect();
+    let ia: fn(&mut Vec<PodA>, usize, PodA) = Vec::<PodA>::insert;
+    let ib: fn(&mut Vec<PodB>, usize, PodB) = Vec::<PodB>::insert;
+    let ra: fn(&mut Vec<PodA>, usize) -> PodA = Vec::<PodA>::remove;
+    let rb: fn(&mut Vec<PodB>, usize) -> PodB = Vec::<PodB>::remove;
+    let sa: fn(&mut Vec<PodA>, usize) -> PodA = Vec::<PodA>::swap_remove;
+    let sb: fn(&mut Vec<PodB>, usize) -> PodB = Vec::<PodB>::swap_remove;
+    ia(&mut va, 1, PodA { a: 50, b: 0 });
+    ib(&mut vb, 1, PodB { a: 60, b: 0 });
+    out[4] = (ra(&mut va, 2).a + rb(&mut vb, 2).a + sa(&mut va, 0).a + sb(&mut vb, 0).a) as usize;
     va.insert(1, PodA { a: 50, b: 0 });
     vb.insert(1, PodB { a: 60, b: 0 });
-    out[4] = (va.remove(2).a + vb.remove(2).a + va.swap_remove(0).a + vb.swap_remove(0).a) as usize;
+    assert_eq!(va.remove(1).a + vb.remove(1).a, 110);
+    assert_eq!(va.swap_remove(1).a + vb.swap_remove(1).a, 110);
+    va.push(PodA { a: 0, b: 0 });
+    vb.push(PodB { a: 0, b: 0 });
     out[5] = va.len() * 100 + vb.len();
+}
+pub fn direct(out: &mut [usize; 8]) {
+    let a = PodA { a: 10, b: 12 };
+    let b = PodB { a: 70, b: 22 };
+    let wide = 1_u128 << 104;
+    assert_eq!(unsafe { std::ptr::read_unaligned(&wide) }, wide);
+    out[0] = layout_only(&a) + layout_only(&b);
+    out[1] = with_closure(a).a as usize + with_closure(b).b as usize;
+    out[2] = closure_layout(&a) + closure_layout(&b);
+    out[3] = inline_layout::<PodA>() + inline_layout::<PodB>();
+    out[4] = (unused::<PodA>() + unused::<PodB>()) as usize;
+    let fa = unused::<PodA> as fn() -> u64;
+    let fb = unused::<PodB> as fn() -> u64;
+    assert_eq!(fa as usize, cast::<PodA>());
+    assert_eq!(fb as usize, cast::<PodB>());
+    out[5] = (fa as usize != fb as usize) as usize;
+    DROPS.store(0, Ordering::SeqCst);
+    drops(DropA { a: 3 });
+    drops(DropB { a: 30 });
+    out[6] = DROPS.load(Ordering::SeqCst);
+    out[7] = named::<PodA>().len() * 1000 + named::<PodB>().len();
 }
 pub fn go(out: &mut [usize; 8]) {
     let mut va: Vec<PodA> = Vec::new();
     let mut vb: Vec<PodB> = Vec::new();
-    for i in 0..5u64 { va.push(PodA { a: i, b: 1 }); vb.push(PodB { a: i, b: 2 }); }
+    // Take both addresses so the shape pool must provide distinct callable
+    // slots even when all the direct pushes lower into their caller.
+    let push_a: fn(&mut Vec<PodA>, PodA) = Vec::<PodA>::push;
+    let push_b: fn(&mut Vec<PodB>, PodB) = Vec::<PodB>::push;
+    push_a(&mut va, PodA { a: 0, b: 1 });
+    push_b(&mut vb, PodB { a: 0, b: 2 });
+    for i in 1..5u64 { va.push(PodA { a: i, b: 1 }); vb.push(PodB { a: i, b: 2 }); }
     out[0] = va.len() * 100 + vb.len();
     out[1] = (va[4].a + vb[3].a) as usize;
     DROPS.store(0, Ordering::SeqCst);
@@ -1630,7 +2022,7 @@ pub fn go(out: &mut [usize; 8]) {
                 let n = u.tcx.generic_indices_of(&u.prog, d).types_consts.len();
                 let body = u.tcx.typeck(&u.prog, d);
                 let mut stack = SummaryStack { defs: vec![d], cuts: 0 };
-                let mut sc = Scan { u, def: d, usage: vec![ParamUsage::Phantom; n], whole: false, cacheable: true, dep_crates: Vec::new(), stack: &mut stack, scanned: Default::default(), dropped: Default::default(), adt_proj: Default::default() };
+                let mut sc = Scan { u, def: d, usage: vec![ParamUsage::Phantom; n], whole: false, dep_defs: Vec::new(), stack: &mut stack, scanned: Default::default(), dropped: Default::default(), adt_proj: Default::default() };
                 sc.body(&body);
                 if sc.whole { vec![ParamUsage::Nominal; n] } else { sc.usage.clone() }
             })
@@ -1665,7 +2057,7 @@ pub fn go(out: &mut [usize; 8]) {
             let t = self.adt(u.core_path(path).unwrap_or_else(|| panic!("no {path:?}")), &[tys.intern(TyKind::Param(0))]);
             crate::owner::call(crate::owner::Class::Program, || {
                 let mut stack = SummaryStack { defs: vec![d], cuts: 0 };
-                let mut sc = Scan { u, def: d, usage: vec![ParamUsage::Phantom], whole: false, cacheable: true, dep_crates: Vec::new(), stack: &mut stack, scanned: Default::default(), dropped: Default::default(), adt_proj: Default::default() };
+                let mut sc = Scan { u, def: d, usage: vec![ParamUsage::Phantom], whole: false, dep_defs: Vec::new(), stack: &mut stack, scanned: Default::default(), dropped: Default::default(), adt_proj: Default::default() };
                 sc.drop_of(t, 0);
                 if sc.whole { ParamUsage::Nominal } else { sc.usage[0] }
             })
@@ -1685,8 +2077,14 @@ pub fn go(out: &mut [usize; 8]) {
         assert_eq!(x.usage("unused"), vec![Phantom], "an unused parameter is phantom");
         assert_eq!(x.usage("layout_only"), vec![LayoutNoDrop], "size_of::<T> and &T read T's layout");
         assert_eq!(x.usage("drops"), vec![LayoutWithDrop], "an owned T is dropped");
+        assert_eq!(x.usage("volatile"), vec![Nominal], "volatile access reads primitive representation");
+        let parametric = ["with_closure", "closure_layout", "inline_layout", "borrowed", "deref_vec", "clone_handle", "pass"];
+        let summaries = parametric.map(|name| crate::owner::call(crate::owner::Class::Program, || (name, param_summary(&x.u, x.def(name)))));
+        assert!(summaries.iter().all(|(_, s)| s.shareable && s.params[0] < Nominal), "{summaries:?}");
+        assert_eq!(x.usage("borrowed"), vec![LayoutNoDrop], "a borrowed element is never dropped");
         for (f, why) in [("named", "type_name"), ("traited", "a trait method"), ("projected", "an associated type projection"),
-                         ("to_dyn", "a ToDyn coercion"), ("reified", "a reified fn pointer"), ("with_closure", "a closure"),
+                         ("to_dyn", "a ToDyn coercion"), ("reified", "a reified fn pointer"), ("closure_named", "a closure observing T"),
+                         ("closure_ptr", "a reified closure"), ("cast", "an explicit function address"),
                          ("formatted", "formatting")] {
             assert!(x.usage(f).iter().all(|&p| p == Nominal), "{f}: {why} makes the parameter nominal");
         }
@@ -1744,6 +2142,7 @@ pub fn go(out: &mut [usize; 8]) {
         let nd = ParamUsage::LayoutNoDrop;
         let wd = ParamUsage::LayoutWithDrop;
         let sh = |t: TyId, k: ParamUsage| x.shape(t, k).unwrap_or_else(|| panic!("no shape for {}", crate::syms::stable_ty(&x.u, t)));
+        assert_eq!(sh(x.ty("Word"), nd), sh(tys.u64_, nd), "a plain newtype has its scalar's ABI");
         assert_eq!(sh(x.ty("WidgetA"), nd), sh(x.ty("WidgetB"), nd), "two NonZeroU64 newtypes have one shape");
         let nz = x.adt(x.u.core_path(&["num", "nonzero", "NonZero"]).or_else(|| x.u.core_path(&["num", "NonZero"])).expect("NonZero"), &[tys.u64_]);
         assert_ne!(sh(tys.u64_, nd), sh(nz, nd), "u64 and NonZeroU64: the niche differs");
@@ -1760,13 +2159,58 @@ pub fn go(out: &mut [usize; 8]) {
             }
         }
         let (a, b, c) = (x.ty("StructWithDropA"), x.ty("StructWithDropB"), x.ty("StructWithDropC"));
+        let slots = x.u.fns.len();
         assert_eq!(sh(a, wd), sh(b, wd), "two structs that drop alike share their drop plan");
-        assert!(matches!(sh(a, wd).canon_drop_slot, CanonDropSlot::Plan(_) | CanonDropSlot::ExactSlot(_)), "a drop is named");
+        assert!(matches!(sh(a, wd).canon_drop_slot, CanonDropSlot::Plan(_) | CanonDropSlot::Key(_)), "a drop is named");
         assert_ne!(sh(a, wd), sh(c, wd), "another drop plan, another shape");
         assert_eq!(sh(a, nd).canon_drop_slot, CanonDropSlot::None, "below LayoutWithDrop the drop is not part of the shape");
+        assert_ne!(sh(x.ty("DropA"), wd), sh(x.ty("DropB"), wd), "distinct user drop code stays distinct");
+        assert_eq!(slots, x.u.fns.len(), "asking about a drop never creates an executable slot");
         // unsized or open types have none
         assert!(x.shape(tys.str_, nd).is_none(), "str is unsized");
         assert!(x.shape(tys.intern(TyKind::Param(0)), nd).is_none(), "a parameter is open");
+        std::mem::forget(x.u);
+    }
+
+    #[test]
+    fn erased_type_preserves_abi_and_drop_glue() {
+        isolated_test!(erased_type_preserves_abi_and_drop_glue);
+        let x = Fixture::new("erased-abi");
+        let u = &x.u;
+        let tys = &u.tcx.tys;
+        let r = |m, t| tys.intern(TyKind::Ref(m, t, crate::types::RegionId::ERASED));
+        let cell = x.adt(u.core_path(&["cell", "Cell"]).unwrap(), &[tys.u64_]);
+        let pair = tys.intern(TyKind::Tuple(tys.mk_list(&[r(true, tys.u32_), r(false, tys.u64_)])));
+        let env = crate::tcx::TypingEnv::fully_monomorphized(&u.prog);
+        crate::owner::call(crate::owner::Class::Program, || {
+            let ct = u.fns.len();
+            for ty in [tys.unit, tys.u64_, tys.prim(Prim::I128), tys.prim(Prim::F32), pair, cell, r(false, cell),
+                r(true, x.ty("PinMe")), r(false, tys.intern(TyKind::Slice(tys.u32_))), x.ty("BigStruct64"),
+                x.ty("WidgetA"), x.ty("DropA"), x.ty("StructWithDropA"), x.ty("StructWithDropC")] {
+                let wd = ParamUsage::LayoutWithDrop;
+                let sh = canonical_shape(u, ty, wd).unwrap();
+                let t = sh.clone().intern(u).unwrap();
+                assert!(matches!(tys.kind(t), TyKind::Shape(_)));
+                assert_eq!(canonical_shape(u, t, wd), Some(sh));
+                let a = u.layout_of(ty);
+                let b = u.layout_of(t);
+                assert_eq!((a.size, a.align, &a.leaves, a.niche, a.uninhabited), (b.size, b.align, &b.leaves, b.niche, b.uninhabited));
+                assert_eq!(u.is_copy(t), u.is_copy(ty));
+                assert_eq!(u.is_unpin(t), u.is_unpin(ty));
+                assert_eq!(u.tcx.is_freeze(&u.prog, env, t), u.tcx.is_freeze(&u.prog, env, ty));
+                assert_eq!(u.needs_drop_glue(t), u.needs_drop_glue(ty));
+                assert_eq!(u.drop_may_unwind(t), u.drop_may_unwind(ty));
+                let drop_key = |ty| super::super::drop_plan::canonicalize_drop_glue(u, ty);
+                assert_eq!(drop_key(t), drop_key(ty));
+                super::super::drop_plan::verify_ty(u, t).unwrap();
+                let attrs = |arg| with_type_lcx(u, |l| {
+                    let _ = l.abi_param(arg);
+                    (l.f.params.clone(), l.f.param_ints.clone(), l.f.nonnull.clone(), l.f.noalias.clone(), l.f.deref.clone(), l.f.owned.clone())
+                }).unwrap();
+                assert_eq!(attrs(t), attrs(ty), "{}", crate::syms::stable_ty(u, ty));
+            }
+            assert_eq!(u.fns.len(), ct);
+        });
         std::mem::forget(x.u);
     }
 
@@ -1788,6 +2232,55 @@ pub fn go(out: &mut [usize; 8]) {
         let mut out = [usize::MAX; 8];
         unsafe { crate::jit::call_jit(up, entry, &mut out as *mut [usize; 8] as u64) }.unwrap_or_else(|p| panic!("{}", p.message));
         out
+    }
+
+    #[test]
+    fn direct_shapes_precede_slot_creation() {
+        isolated_test!(direct_shapes_precede_slot_creation);
+        std::env::set_var("RELAX_SHAPE_VERIFY", "1");
+        let mut x = Fixture::new("direct");
+        let out = run_fn(&mut x, "direct");
+        assert_eq!(out, [32, 32, 32, 32, 14, 1, 33, "shape::PodA".len() * 1000 + "shape::PodB".len()]);
+        let keys = |name| {
+            let def = x.def(name);
+            x.u.fns.iter().filter_map(|f| match f.key() {
+                FnKey::Inst(d, args) if *d == def => Some(args[0]),
+                _ => None,
+            }).collect::<Vec<_>>()
+        };
+        for name in ["layout_only", "with_closure", "closure_layout", "inline_layout"] {
+            let ts = keys(name);
+            assert!(matches!(&ts[..], [t] if matches!(x.u.tcx.tys.kind(*t), TyKind::Shape(_))), "{name}: {ts:?}");
+        }
+        let unused = keys("unused");
+        assert_eq!(unused.len(), 3, "one direct slot and two reified thunks: {unused:?}");
+        for name in ["PodA", "PodB"] { assert!(unused.contains(&x.ty(name))); }
+        assert_eq!(keys("named").len(), 2);
+        assert_eq!(keys("cast").len(), 2);
+        assert!(stats().2 >= 8 && stats().3 == 0, "verified all direct edges: {:?}", stats());
+        std::mem::forget(x.u);
+    }
+
+    /// Work on the cache takes it out of the unit for a moment: a call lowered then, or on a helper,
+    /// still gets the key the cache can store.
+    #[test]
+    fn direct_shapes_stay_off_while_the_cache_is_out() {
+        isolated_test!(direct_shapes_stay_off_while_the_cache_is_out);
+        let own = |f: &mut (dyn FnMut() -> bool + Send)| crate::owner::call(crate::owner::Class::Program, f);
+        let x = Fixture::new("uncached");
+        assert!(!stores_no_code(&x.u), "a helper does not decide");
+        assert!(own(&mut || stores_no_code(&x.u)) && stores_no_code(&x.u));
+        std::mem::forget(x.u);
+        let mut x = Fixture::new("cached");
+        let dir = std::env::temp_dir().join(format!("relax-shape-cache-out-{}", std::process::id()));
+        let cache = crate::cache::tests::open_test_cache(&x.u, &dir);
+        x.u.cache = Some(Box::new(crate::cache::CacheCell::new(cache)));
+        assert!(!own(&mut || stores_no_code(&x.u)));
+        let out = x.u.cache.take();
+        assert!(!own(&mut || stores_no_code(&x.u)) && !stores_no_code(&x.u));
+        x.u.cache = out;
+        std::mem::forget(x.u);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1918,7 +2411,7 @@ pub fn go(out: &mut [usize; 8]) {
             assert!(x.drop_usage(path) >= ParamUsage::LayoutNoDrop, "{path:?}: a drop of it reads T's layout (its unwinding follows T)");
         }
         let nd = ParamUsage::LayoutNoDrop;
-        let flags = |t: TyId| x.shape(t, nd).unwrap().flags;
+        let flags = |t: TyId| x.shape(t, nd).unwrap().abi.flags;
         assert_eq!(flags(x.ty("PodA")) & SHAPE_DROP_MAY_UNWIND, 0, "PodA's drop cannot unwind");
         assert_ne!(flags(x.ty("DropA")) & SHAPE_DROP_MAY_UNWIND, 0, "DropA's drop may unwind");
         let remove = x.vec_method("remove");
@@ -1949,8 +2442,27 @@ pub fn go(out: &mut [usize; 8]) {
         for m in ["remove", "insert", "swap_remove"] {
             let d = x.vec_method(m);
             let slot = |t: &str| crate::owner::call(crate::owner::Class::Program, || x.u.fn_id(FnKey::Inst(d, vec![x.ty(t), x.global()])));
-            assert_eq!(x.u.resolve_alias(slot("PodA")), x.u.resolve_alias(slot("PodB")), "Vec<PodA>::{m} and Vec<PodB>::{m} run one code, verified");
+            // A track_caller function pointer is a reify shim. Its direct call
+            // and the source calls should already have used one physical slot.
+            let ids: Vec<_> = x.u.fns.iter().enumerate().filter_map(|(i, f)| {
+                matches!(f.key(), FnKey::Inst(k, _) if *k == d).then_some(i as u32)
+            }).collect();
+            assert_eq!(ids.len(), 1, "{m}: {ids:?}");
+            let phys = ids[0];
+            assert!(x.u.fns[phys as usize].is_compiled());
+            // Also demand the two independent nominal slots, as a stored link
+            // can. The same proof must still let both borrow that single body.
+            let (a, b) = (slot("PodA"), slot("PodB"));
+            for id in [a, b] {
+                assert_ne!(unsafe { crate::jit::compile_slot(&mut *x.u, id) }, 0);
+                assert_eq!(x.u.resolve_alias(id), phys);
+            }
+            assert_eq!(x.u.resolve_alias(a), x.u.resolve_alias(b), "Vec<PodA>::{m} and Vec<PodB>::{m} run one code, verified");
         }
+        let proof = |name| crate::owner::call(crate::owner::Class::Program, || {
+            verified_shape(&x.u, shape_key_of(&x.u, x.def("drops"), &[x.ty(name)]).unwrap())
+        });
+        assert_ne!(proof("DropA"), proof("DropB"), "same layout, different destructor");
         let (_, _, verified, mismatches) = stats();
         assert!(verified >= 1, "aliases were verified: {:?}", stats());
         assert_eq!(mismatches, 0, "the verifier found no difference");

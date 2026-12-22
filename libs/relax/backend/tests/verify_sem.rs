@@ -3,7 +3,6 @@
 //! narrowed byte swaps, simplify, pair256 and SLP's vector forms), wrong rewrites refuted with
 //! inputs the reference evaluator confirms, and what the lift does not model left Unknown
 //! without a panic.
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use relax_backend::bv::ProofBudget;
@@ -657,12 +656,15 @@ fn verify_sem_pass_counts_and_panics() {
     verify_sem::force_verify_sem();
     assert!(verify_sem::verify_sem_on());
     let call = calls();
-    let before = verify_sem::VERIFY_SEM_UNKNOWN.load(Ordering::Relaxed);
+    // (names the pipeline does not use share a row, which only this test counts in)
+    let n = || verify_sem::pass_counts("touch");
+    let start = n();
+    verify_sem::verify_sem_pass("touch", &call, &call);
+    assert_eq!(n(), start, "an unchanged function is no check");
     verify_sem::verify_sem_pass("touch", &call, &touched(&call));
-    assert!(verify_sem::VERIFY_SEM_UNKNOWN.load(Ordering::Relaxed) > before);
-    let proved = verify_sem::VERIFY_SEM_PROVED.load(Ordering::Relaxed);
+    assert_eq!((n().proved, n().unknown), (start.proved, vec![("lift-refused", 1)]));
     verify_sem::verify_sem_pass("magic_div", &div_by(U64, 10), &int_fn("div_by", 1, |f, p| emit_udiv(f, p[0], 10, 0)));
-    assert!(verify_sem::VERIFY_SEM_PROVED.load(Ordering::Relaxed) > proved);
+    assert_eq!((n().proved, n().unknowns()), (start.proved + 1, 1));
     let cast = int_fn("narrow", 1, |f, p| {
         let d = f.vreg(Cls::I);
         push(f, 0, Inst::Conv(Conv::IntToInt(U16), d, p[0]));
@@ -673,6 +675,51 @@ fn verify_sem_pass_counts_and_panics() {
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| verify_sem::verify_sem_pass("narrow_casts", &cast, &bad)));
     let msg = *r.expect_err("a wrong pass panics").downcast::<String>().unwrap();
     assert!(msg.contains("pass `narrow_casts`") && msg.contains("v0 = ") && msg.contains("before:\n") && msg.contains("after:\n"), "{}", msg);
+    assert_eq!(n().counterexample, 1);
+    assert!(verify_sem::summary().contains("verify_sem: pass=other proved=1 unknown=1 counterexample=1 lift-refused=1\n"), "{}", verify_sem::summary());
+}
+
+/// The null test of an in-bounds offset from a pointer that is not null (`slice.as_ptr().add(n)`
+/// kept in an Option) folds only by both marks: without either, or with a second definition of
+/// the offset, the fold is refuted
+#[test]
+fn non_null_offsets_are_assumed_as_marked() {
+    let f = |base: bool, offset: bool, twice: bool, fold: bool| {
+        let mut f = int_fn("offset", 2, |f, p| {
+            let (x, q, r) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
+            push(f, 0, Inst::Load(Mem::Int(8, false), x, p[0], 0));
+            if twice {
+                push(f, 0, Inst::Iconst(q, 1));
+            }
+            push(f, 0, Inst::IBin(IOp::Add, U64, q, x, p[1]));
+            push(f, 0, if fold { Inst::Iconst(r, 1) } else { Inst::ICmpI(Cond::Ne, false, r, q, 0) });
+            f.nonnull = [(base, x), (offset, q)].iter().filter(|m| m.0).map(|m| m.1).collect();
+            r
+        });
+        f.deref = vec![(f.params[0], 8)];
+        f
+    };
+    proved(&f(true, true, false, false), &f(true, true, false, true));
+    for (base, offset, twice) in [(true, false, false), (false, true, false), (true, true, true)] {
+        refuted(&f(base, offset, twice, false), &f(base, offset, twice, true));
+    }
+    // the pass folds exactly the one the prover accepts
+    for (base, offset, twice) in [(true, true, false), (true, false, false), (false, true, false), (true, true, true)] {
+        assert_eq!(relax_backend::passes::fold_nonnull(&mut f(base, offset, twice, false)), base && offset && !twice);
+    }
+    // a parameter: by its own mark, or as a reference to however many bytes
+    let test = int_fn("param", 1, |f, p| {
+        let r = f.vreg(Cls::I);
+        push(f, 0, Inst::ICmpI(Cond::Eq, false, r, p[0], 0));
+        r
+    });
+    let never = int_fn("param", 1, |f, _| konst(f, 0, 0));
+    refuted(&test, &never);
+    let (mut marked, mut reference) = (test.clone(), test);
+    marked.nonnull = vec![VReg(0)];
+    reference.deref = vec![(VReg(0), 0)];
+    proved(&marked, &never);
+    proved(&reference, &never);
 }
 
 struct Rng(u64);

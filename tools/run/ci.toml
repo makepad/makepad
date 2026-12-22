@@ -13,28 +13,28 @@ main = "5f4597d2fb65f354696542829214d4c6b99c39ab"
 work = "7d8695372c6cd232c174a43ee12e1ee51ba72023"
 
 [job.live_allow-c-cached.linux]
-date = "2026-12-20"
-digest = "eccb48eefe9980c102d4eaff0b6efafb4f69bfa26559142553b8120c3b3c020d"
-main = "4f1da0c406cf64472c9259bd030688a9b1cf9f9d"
-work = "2c434caaa5821bc81ec36cb82d918ce22223673b"
+date = "2026-12-22"
+digest = "c8c07a28aa6608e5c2f546ac11a4c2d158977ca3e6aabaeef6937d6272688518"
+main = "063eb1e47e58cd71ac5e2ca2c64339dd4e5a26bd"
+work = "42cef6555fd82b3becfd15b3d4ee57d271fb0dd1"
 
 [job.live_allow-c-dylib.linux]
-date = "2026-12-20"
-digest = "eccb48eefe9980c102d4eaff0b6efafb4f69bfa26559142553b8120c3b3c020d"
-main = "4f1da0c406cf64472c9259bd030688a9b1cf9f9d"
-work = "2c434caaa5821bc81ec36cb82d918ce22223673b"
+date = "2026-12-22"
+digest = "c8c07a28aa6608e5c2f546ac11a4c2d158977ca3e6aabaeef6937d6272688518"
+main = "063eb1e47e58cd71ac5e2ca2c64339dd4e5a26bd"
+work = "42cef6555fd82b3becfd15b3d4ee57d271fb0dd1"
 
 [job.live_allow-c-script-native.linux]
-date = "2026-12-20"
-digest = "eccb48eefe9980c102d4eaff0b6efafb4f69bfa26559142553b8120c3b3c020d"
-main = "4f1da0c406cf64472c9259bd030688a9b1cf9f9d"
-work = "2c434caaa5821bc81ec36cb82d918ce22223673b"
+date = "2026-12-22"
+digest = "c8c07a28aa6608e5c2f546ac11a4c2d158977ca3e6aabaeef6937d6272688518"
+main = "063eb1e47e58cd71ac5e2ca2c64339dd4e5a26bd"
+work = "42cef6555fd82b3becfd15b3d4ee57d271fb0dd1"
 
 [job.live_allow-c.linux]
-date = "2026-12-20"
-digest = "eccb48eefe9980c102d4eaff0b6efafb4f69bfa26559142553b8120c3b3c020d"
-main = "4f1da0c406cf64472c9259bd030688a9b1cf9f9d"
-work = "2c434caaa5821bc81ec36cb82d918ce22223673b"
+date = "2026-12-22"
+digest = "c8c07a28aa6608e5c2f546ac11a4c2d158977ca3e6aabaeef6937d6272688518"
+main = "063eb1e47e58cd71ac5e2ca2c64339dd4e5a26bd"
+work = "42cef6555fd82b3becfd15b3d4ee57d271fb0dd1"
 
 [job.live_boot-panic.linux]
 date = "2026-12-16"
@@ -49,10 +49,10 @@ main = "07d1fcea9112f6d9f2794dff24c601bd473ce8f5"
 work = "be6512fe9b00cd41e7b39d2f8c6ee0dcb841a03e"
 
 [job.live_check-rustc.linux]
-date = "2026-12-20"
-digest = "eccb48eefe9980c102d4eaff0b6efafb4f69bfa26559142553b8120c3b3c020d"
-main = "4f1da0c406cf64472c9259bd030688a9b1cf9f9d"
-work = "2c434caaa5821bc81ec36cb82d918ce22223673b"
+date = "2026-12-22"
+digest = "c8c07a28aa6608e5c2f546ac11a4c2d158977ca3e6aabaeef6937d6272688518"
+main = "063eb1e47e58cd71ac5e2ca2c64339dd4e5a26bd"
+work = "42cef6555fd82b3becfd15b3d4ee57d271fb0dd1"
 
 [job.live_check-server.linux]
 date = "2026-12-18"
@@ -67,16 +67,16 @@ main = "07d1fcea9112f6d9f2794dff24c601bd473ce8f5"
 work = "be6512fe9b00cd41e7b39d2f8c6ee0dcb841a03e"
 
 [job.live_gates.linux]
-date = "2026-12-20"
-digest = "eccb48eefe9980c102d4eaff0b6efafb4f69bfa26559142553b8120c3b3c020d"
-main = "4f1da0c406cf64472c9259bd030688a9b1cf9f9d"
-work = "2c434caaa5821bc81ec36cb82d918ce22223673b"
+date = "2026-12-22"
+digest = "c8c07a28aa6608e5c2f546ac11a4c2d158977ca3e6aabaeef6937d6272688518"
+main = "063eb1e47e58cd71ac5e2ca2c64339dd4e5a26bd"
+work = "42cef6555fd82b3becfd15b3d4ee57d271fb0dd1"
 
 [job.live_hold-back.linux]
-date = "2026-12-20"
-digest = "eccb48eefe9980c102d4eaff0b6efafb4f69bfa26559142553b8120c3b3c020d"
-main = "4f1da0c406cf64472c9259bd030688a9b1cf9f9d"
-work = "2c434caaa5821bc81ec36cb82d918ce22223673b"
+date = "2026-12-22"
+digest = "c8c07a28aa6608e5c2f546ac11a4c2d158977ca3e6aabaeef6937d6272688518"
+main = "063eb1e47e58cd71ac5e2ca2c64339dd4e5a26bd"
+work = "42cef6555fd82b3becfd15b3d4ee57d271fb0dd1"
 
 [job.live_hot-fail-windows.windows]
 date = "2026-12-04"
@@ -85,10 +85,10 @@ main = "4910e6978ff8335c8b71a47e747c3632d6e3b4fa"
 work = "cf504e871f3aaaeddcd3b65a5d9acb68cfd76a21"
 
 [job.live_hot-fail.linux]
-date = "2026-12-20"
-digest = "eccb48eefe9980c102d4eaff0b6efafb4f69bfa26559142553b8120c3b3c020d"
-main = "4f1da0c406cf64472c9259bd030688a9b1cf9f9d"
-work = "2c434caaa5821bc81ec36cb82d918ce22223673b"
+date = "2026-12-22"
+digest = "c8c07a28aa6608e5c2f546ac11a4c2d158977ca3e6aabaeef6937d6272688518"
+main = "063eb1e47e58cd71ac5e2ca2c64339dd4e5a26bd"
+work = "42cef6555fd82b3becfd15b3d4ee57d271fb0dd1"
 
 [job.live_kinds.linux]
 date = "2026-12-04"
@@ -97,16 +97,16 @@ main = "4910e6978ff8335c8b71a47e747c3632d6e3b4fa"
 work = "cf504e871f3aaaeddcd3b65a5d9acb68cfd76a21"
 
 [job.live_landing-hold.linux]
-date = "2026-12-20"
-digest = "eccb48eefe9980c102d4eaff0b6efafb4f69bfa26559142553b8120c3b3c020d"
-main = "4f1da0c406cf64472c9259bd030688a9b1cf9f9d"
-work = "2c434caaa5821bc81ec36cb82d918ce22223673b"
+date = "2026-12-22"
+digest = "c8c07a28aa6608e5c2f546ac11a4c2d158977ca3e6aabaeef6937d6272688518"
+main = "063eb1e47e58cd71ac5e2ca2c64339dd4e5a26bd"
+work = "42cef6555fd82b3becfd15b3d4ee57d271fb0dd1"
 
 [job.live_landing-whole.linux]
-date = "2026-12-20"
-digest = "eccb48eefe9980c102d4eaff0b6efafb4f69bfa26559142553b8120c3b3c020d"
-main = "4f1da0c406cf64472c9259bd030688a9b1cf9f9d"
-work = "2c434caaa5821bc81ec36cb82d918ce22223673b"
+date = "2026-12-22"
+digest = "c8c07a28aa6608e5c2f546ac11a4c2d158977ca3e6aabaeef6937d6272688518"
+main = "063eb1e47e58cd71ac5e2ca2c64339dd4e5a26bd"
+work = "42cef6555fd82b3becfd15b3d4ee57d271fb0dd1"
 
 [job.live_reach.linux]
 date = "2026-12-02"
@@ -121,16 +121,16 @@ main = "4f1da0c406cf64472c9259bd030688a9b1cf9f9d"
 work = "2c434caaa5821bc81ec36cb82d918ce22223673b"
 
 [job.live_relax-app.linux]
-date = "2026-12-20"
-digest = "eccb48eefe9980c102d4eaff0b6efafb4f69bfa26559142553b8120c3b3c020d"
-main = "4f1da0c406cf64472c9259bd030688a9b1cf9f9d"
-work = "2c434caaa5821bc81ec36cb82d918ce22223673b"
+date = "2026-12-22"
+digest = "c8c07a28aa6608e5c2f546ac11a4c2d158977ca3e6aabaeef6937d6272688518"
+main = "063eb1e47e58cd71ac5e2ca2c64339dd4e5a26bd"
+work = "42cef6555fd82b3becfd15b3d4ee57d271fb0dd1"
 
 [job.live_replay.linux]
-date = "2026-12-20"
-digest = "eccb48eefe9980c102d4eaff0b6efafb4f69bfa26559142553b8120c3b3c020d"
-main = "4f1da0c406cf64472c9259bd030688a9b1cf9f9d"
-work = "2c434caaa5821bc81ec36cb82d918ce22223673b"
+date = "2026-12-22"
+digest = "c8c07a28aa6608e5c2f546ac11a4c2d158977ca3e6aabaeef6937d6272688518"
+main = "063eb1e47e58cd71ac5e2ca2c64339dd4e5a26bd"
+work = "42cef6555fd82b3becfd15b3d4ee57d271fb0dd1"
 
 [job.live_restart.linux]
 date = "2026-12-16"
@@ -139,10 +139,10 @@ main = "07d1fcea9112f6d9f2794dff24c601bd473ce8f5"
 work = "be6512fe9b00cd41e7b39d2f8c6ee0dcb841a03e"
 
 [job.live_run-env.linux]
-date = "2026-12-20"
-digest = "eccb48eefe9980c102d4eaff0b6efafb4f69bfa26559142553b8120c3b3c020d"
-main = "4f1da0c406cf64472c9259bd030688a9b1cf9f9d"
-work = "2c434caaa5821bc81ec36cb82d918ce22223673b"
+date = "2026-12-22"
+digest = "c8c07a28aa6608e5c2f546ac11a4c2d158977ca3e6aabaeef6937d6272688518"
+main = "063eb1e47e58cd71ac5e2ca2c64339dd4e5a26bd"
+work = "42cef6555fd82b3becfd15b3d4ee57d271fb0dd1"
 
 [job.live_runner-windows.windows]
 date = "2026-12-04"
@@ -151,10 +151,10 @@ main = "4910e6978ff8335c8b71a47e747c3632d6e3b4fa"
 work = "cf504e871f3aaaeddcd3b65a5d9acb68cfd76a21"
 
 [job.live_shared-std.linux]
-date = "2026-12-20"
-digest = "eccb48eefe9980c102d4eaff0b6efafb4f69bfa26559142553b8120c3b3c020d"
-main = "4f1da0c406cf64472c9259bd030688a9b1cf9f9d"
-work = "2c434caaa5821bc81ec36cb82d918ce22223673b"
+date = "2026-12-22"
+digest = "c8c07a28aa6608e5c2f546ac11a4c2d158977ca3e6aabaeef6937d6272688518"
+main = "063eb1e47e58cd71ac5e2ca2c64339dd4e5a26bd"
+work = "42cef6555fd82b3becfd15b3d4ee57d271fb0dd1"
 
 [job.live_test-dep-gaps.linux]
 date = "2026-12-10"
@@ -163,28 +163,28 @@ main = "0631da3f128d929cd079fb7c49cb651877ce3367"
 work = "1c0cfe1328d2b9659995e3ac6d0aeec72b71865f"
 
 [job.live_test-dep-keys.linux]
-date = "2026-12-20"
-digest = "eccb48eefe9980c102d4eaff0b6efafb4f69bfa26559142553b8120c3b3c020d"
-main = "4f1da0c406cf64472c9259bd030688a9b1cf9f9d"
-work = "2c434caaa5821bc81ec36cb82d918ce22223673b"
+date = "2026-12-22"
+digest = "c8c07a28aa6608e5c2f546ac11a4c2d158977ca3e6aabaeef6937d6272688518"
+main = "063eb1e47e58cd71ac5e2ca2c64339dd4e5a26bd"
+work = "42cef6555fd82b3becfd15b3d4ee57d271fb0dd1"
 
 [job.live_test-results.linux]
-date = "2026-12-20"
-digest = "eccb48eefe9980c102d4eaff0b6efafb4f69bfa26559142553b8120c3b3c020d"
-main = "4f1da0c406cf64472c9259bd030688a9b1cf9f9d"
-work = "2c434caaa5821bc81ec36cb82d918ce22223673b"
+date = "2026-12-22"
+digest = "c8c07a28aa6608e5c2f546ac11a4c2d158977ca3e6aabaeef6937d6272688518"
+main = "063eb1e47e58cd71ac5e2ca2c64339dd4e5a26bd"
+work = "42cef6555fd82b3becfd15b3d4ee57d271fb0dd1"
 
 [job.live_test-warnings.linux]
-date = "2026-12-20"
-digest = "eccb48eefe9980c102d4eaff0b6efafb4f69bfa26559142553b8120c3b3c020d"
-main = "4f1da0c406cf64472c9259bd030688a9b1cf9f9d"
-work = "2c434caaa5821bc81ec36cb82d918ce22223673b"
+date = "2026-12-22"
+digest = "c8c07a28aa6608e5c2f546ac11a4c2d158977ca3e6aabaeef6937d6272688518"
+main = "063eb1e47e58cd71ac5e2ca2c64339dd4e5a26bd"
+work = "42cef6555fd82b3becfd15b3d4ee57d271fb0dd1"
 
 [job.live_test-workspace.linux]
-date = "2026-12-20"
-digest = "eccb48eefe9980c102d4eaff0b6efafb4f69bfa26559142553b8120c3b3c020d"
-main = "4f1da0c406cf64472c9259bd030688a9b1cf9f9d"
-work = "2c434caaa5821bc81ec36cb82d918ce22223673b"
+date = "2026-12-22"
+digest = "c8c07a28aa6608e5c2f546ac11a4c2d158977ca3e6aabaeef6937d6272688518"
+main = "063eb1e47e58cd71ac5e2ca2c64339dd4e5a26bd"
+work = "42cef6555fd82b3becfd15b3d4ee57d271fb0dd1"
 
 [job.live_two-module-file.linux]
 date = "2026-12-06"
@@ -211,10 +211,10 @@ main = "07d1fcea9112f6d9f2794dff24c601bd473ce8f5"
 work = "be6512fe9b00cd41e7b39d2f8c6ee0dcb841a03e"
 
 [job.live_wm-rest.linux]
-date = "2026-12-20"
-digest = "eccb48eefe9980c102d4eaff0b6efafb4f69bfa26559142553b8120c3b3c020d"
-main = "4f1da0c406cf64472c9259bd030688a9b1cf9f9d"
-work = "2c434caaa5821bc81ec36cb82d918ce22223673b"
+date = "2026-12-22"
+digest = "c8c07a28aa6608e5c2f546ac11a4c2d158977ca3e6aabaeef6937d6272688518"
+main = "063eb1e47e58cd71ac5e2ca2c64339dd4e5a26bd"
+work = "42cef6555fd82b3becfd15b3d4ee57d271fb0dd1"
 
 [job.nocodegen.macos]
 date = "2026-12-13"

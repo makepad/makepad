@@ -11,6 +11,12 @@ use std::sync::Arc;
 type Build = Result<(Func, Vec<(u32, usize)>), String>;
 type Optimize<'a> = dyn FnMut(&mut Func, &dyn Fn(u32) -> bool) -> Result<Vec<(u32, usize)>, String> + 'a;
 
+// A kept call in an active frame can reach the replacement after
+// an edit. That version may unwind, even without an inline guard.
+fn stable_body((_, body, attrs): &(u32, Arc<Func>, u8)) -> Option<&Arc<Func>> {
+    (attrs & relax_codegen::opt::ATTR_PATCHABLE == 0).then_some(body)
+}
+
 // Use a candidate's own answers, never facts inferred from its caller.
 // Unbuilt and recursive callees have no optimistic seed.
 fn proven(body: &Func) -> bool {
@@ -34,10 +40,8 @@ fn collect(mut f: Func, resolve: &dyn Fn(u32) -> bool, build: &mut Optimize<'_>)
 /// A sealed precompile has one immutable, bounded snapshot and persists the
 /// answers directly in the certificate. No incremental graph outlives this call.
 pub(crate) fn optimize_snapshot(f: Func, candidates: &[(u32, Arc<Func>, u8)], build: &mut Optimize<'_>) -> Build {
-    // A caller already on the stack can take a guard's slow call into
-    // the replacement after an edit. That version may unwind.
     let answer = |slot| candidates.iter().find(|c| c.0 == slot)
-        .is_some_and(|c| c.1.patch_flag.is_none() && proven(&c.1));
+        .and_then(stable_body).is_some_and(|body| proven(body));
     collect(f, &answer, build)
 }
 
@@ -80,7 +84,7 @@ pub(crate) struct QueryCx {
     engine: QueryEngine,
     nounwind: QueryTable<u32, bool>,
     inputs: QueryTable<u32, Vec<(u32, bool)>>,
-    bodies: Vec<(u32, Arc<Func>)>,
+    bodies: Vec<(u32, Option<Arc<Func>>)>,
 }
 
 impl QueryCx {
@@ -88,15 +92,19 @@ impl QueryCx {
         let mut engine = QueryEngine::new();
         let mut bodies = Vec::with_capacity(candidates.len());
         let mut available = crate::sip::Sip128::new();
-        for (slot, body, _) in candidates {
+        for candidate in candidates {
+            let slot = &candidate.0;
             // The inliner's snapshot lookup selects the first body for a slot.
-            if bodies.iter().any(|b: &(u32, Arc<Func>)| b.0 == *slot) { continue; }
+            if bodies.iter().any(|b: &(u32, Option<Arc<Func>>)| b.0 == *slot) { continue; }
             // Input keys are the candidate's position, not its slot: the graph allocates a
             // 256-node page per key/256, and slots are sparse (one 5 KB page per candidate
             // and kind, per compiled function). The stable identity is still the slot.
             let key = bodies.len() as u32;
-            bodies.push((*slot, body.clone()));
+            let body = stable_body(candidate);
+            bodies.push((*slot, body.cloned()));
             available.u32(*slot);
+            available.u8(u8::from(body.is_some()));
+            let Some(body) = body else { continue };
             engine.register_input(1, key, slot_fp(slot)).unwrap();
             engine.set_input(1, key, body_fp(body)).unwrap();
             engine.register_input(2, key, slot_fp(slot)).unwrap();
@@ -118,7 +126,7 @@ impl QueryCx {
         self.engine.enter_context(|| self.nounwind.get(&self.engine, slot, &mut |slot| {
             self.engine.input(0, 0)?;
             let Some(key) = self.bodies.iter().position(|b| b.0 == slot) else { return Ok(false) };
-            let body = &self.bodies[key].1;
+            let Some(body) = &self.bodies[key].1 else { return Ok(false) };
             self.engine.input(1, key as u32)?;
             self.engine.input(2, key as u32)?;
             // Rust's unwind ABI defaults to may-unwind without rustc_nounwind:
@@ -190,6 +198,9 @@ mod tests {
         let duplicate = QueryCx::new(&[(1, first.clone(), 0), (1, Arc::new(body(&[99])), 0)]);
         assert!(duplicate.get(1).unwrap());
         assert_eq!(duplicate.engine.input(1, 0).unwrap(), body_fp(&first));
+        let editable = QueryCx::new(&[(1, first.clone(), relax_codegen::opt::ATTR_PATCHABLE), (1, first, 0)]);
+        assert!(!editable.get(1).unwrap());
+        assert_ne!(editable.engine.input(0, 0).unwrap(), duplicate.engine.input(0, 0).unwrap());
     }
 
     #[test]
@@ -212,6 +223,7 @@ mod tests {
 
     #[test]
     fn optimizer_records_both_answers_and_preserves_cleanup() {
+        use relax_codegen::opt::ATTR_PATCHABLE;
         let mut f = body(&[1]);
         f.block();
         f.block();
@@ -221,8 +233,15 @@ mod tests {
         f.blocks[2].insts.push(Inst::Call(Callee::Fn(99), vec![], vec![]));
         f.blocks[2].pos.push(0);
         f.blocks[2].term = Term::Resume;
-        for known in [false, true] {
-            let candidates = if known { vec![(1, Arc::new(body(&[])), 0)] } else { vec![] };
+        let leaf = Arc::new(body(&[]));
+        let mut guarded = body(&[]);
+        guarded.patch_flag = Some(relax_backend::rir::Sym::new(1));
+        for (candidates, known) in [
+            (vec![], false),
+            (vec![(1, leaf.clone(), 0)], true),
+            (vec![(1, leaf, ATTR_PATCHABLE)], false),
+            (vec![(1, Arc::new(guarded), ATTR_PATCHABLE)], false),
+        ] {
             let q = QueryCx::new(&candidates);
             let mut optimize = |out: &mut Func, nounwind: &dyn Fn(u32) -> bool| {
                 relax_codegen::opt::demote_invokes(out, nounwind);
@@ -231,21 +250,14 @@ mod tests {
                 assert!(!nounwind(77));
                 Ok(vec![])
             };
-            let (out, _) = q.optimize(0, f.clone(), &mut optimize).unwrap();
+            let (resident, _) = q.optimize(0, f.clone(), &mut optimize).unwrap();
             let (sealed, _) = optimize_snapshot(f.clone(), &candidates, &mut optimize).unwrap();
-            assert_eq!(matches!(out.blocks[0].term, Term::Jump(1)), known);
-            assert_eq!(out.nounwind_inputs, vec![(1, known), (77, false)]);
-            assert_eq!(matches!(sealed.blocks[0].term, Term::Jump(1)), known);
-            assert_eq!(sealed.nounwind_inputs, out.nounwind_inputs);
+            for out in [resident, sealed] {
+                assert_eq!(matches!(out.blocks[0].term, Term::Jump(1)), known);
+                assert_eq!(matches!(out.blocks[0].term, Term::Invoke(1, 2)), !known);
+                assert_eq!(out.nounwind_inputs, [(1, known), (77, false)]);
+            }
         }
-        let mut live = body(&[]);
-        live.patch_flag = Some(relax_backend::rir::Sym::new(1));
-        let (sealed, _) = optimize_snapshot(f, &[(1, Arc::new(live), 0)], &mut |out, nounwind| {
-            relax_codegen::opt::demote_invokes(out, nounwind);
-            Ok(vec![])
-        }).unwrap();
-        assert!(matches!(sealed.blocks[0].term, Term::Invoke(1, 2)));
-        assert!(sealed.nounwind_inputs.contains(&(1, false)));
     }
 
     #[test]

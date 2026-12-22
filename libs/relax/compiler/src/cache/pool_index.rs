@@ -7,14 +7,14 @@
 use super::pool_pack::{digest, read_root, read_whole, AppModel, IndexModel, PoolOpError, WireSha};
 use relax_pool_wire::fast::{self, FastBindings, FastColdRow, FastDataItem, FastHeader, FastLaunch, FastRows, FastStartupFn, FastTarget, BLOCK_SIZE};
 use relax_pool_wire::{MappedBytes, SectionDirRow};
-use std::sync::{Arc, OnceLock, atomic::{AtomicUsize, Ordering}};
+use std::sync::{Arc, OnceLock, RwLock, atomic::{AtomicBool, AtomicUsize, Ordering}};
 use relax_pool_wire::index::{Index, PackEntry, Section};
 use relax_pool_wire::page::{encode_blocks, encode_catalog, encode_page, index_schema, page_head_len, read_blocks, seal_digest, BlockFile, BlockPack, BlockTable,
     Catalog, PageBlock, PageEntry, PageKind, PageTables, StoredBlock, StoredSection, PAGED_SCHEMA};
 use relax_pool_wire::recipe::{AppKey, AppSeal};
 use relax_pool_wire::{checked_mul, checked_range, frame, to_usize, Cancel, Digest32, FileHeader, FileId16, FrameLocator, GenTuple, PoolError, PoolFile, PoolFileKind,
     PoolReader, SectionEncoding, WireError};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 fn invalid(field: &'static str) -> WireError { WireError::Invalid { field } }
 
@@ -439,6 +439,44 @@ fn read_page_head<'a, R: PoolReader>(reader: &R, lease: &R::Lease, file: PoolFil
     Ok(&head[..len])
 }
 
+/// Authenticate the mapped FastLaunch section against an opened head and its catalog entry.
+pub fn checked_launch<'a>(head: &ImageHead, entry: &PageEntry, bytes: &'a [u8]) -> Result<ImageLaunch<'a>, WireError> {
+    if digest(bytes) != head.row(ImageSection::FastLaunch).sha256 { return Err(WireError::CorruptBlock); }
+    let launch = ImageLaunch::decode(bytes)?;
+    launch.check(head)?;
+    if launch.head.seal.key != entry.key || seal_id(&launch.head.seal)? != entry.seal || entry.ref_count != head.pack_count() {
+        return Err(invalid("catalog seal"));
+    }
+    Ok(launch)
+}
+
+/// Authenticate just the schema-4 head and FastLaunch. Coverage and refusal
+/// never need to open a pack, decode the boot plan or fault in a cold table.
+pub fn open_image_launch<R: PoolReader>(reader: &R, lease: &R::Lease, entry: &PageEntry, cancel: &dyn Cancel)
+    -> Result<Option<ImageElection>, PoolOpError> {
+    let file = page_file(reader, lease, entry, cancel)?;
+    let mut buffer = [0; relax_pool_wire::page::MAX_PAGE_HEAD];
+    let bytes = read_page_head(reader, lease, file, entry, cancel, &mut buffer)?;
+    if is_paged(bytes) { return Ok(None); }
+    let head = ImageHead::open(bytes, entry, &WireSha)?;
+    let row = head.row(ImageSection::FastLaunch);
+    let bytes = read_whole(row.stored_len, cancel, &mut |at, out| reader.read_at(lease, file, row.offset + at, out))?;
+    let launch = checked_launch(&head, entry, &bytes)?;
+    Ok(Some(ImageElection { entry: *entry, launch: launch.head, slots: head.total_syms(), optional: head.optional }))
+}
+
+/// Look up the actual seal of a catalog entry even when its source or ABI
+/// does not match the caller's. Each schema-2 app page has one recipe.
+pub fn open_stored_seal<R>(pin: &super::pool_live::PoolGenerationLease<R>, entry: &PageEntry, cancel: &dyn Cancel)
+    -> Result<AppSeal, PoolOpError>
+where R: PoolReader + Send + Sync + 'static, R::Lease: Send + Sync + 'static {
+    if let Some(image) = open_image_launch(pin, pin, entry, cancel)? { return Ok(image.launch.seal); }
+    let page = MappedAppPage::open(pin, entry, cancel)?;
+    let seal = relax_pool_wire::recipe::AppRecipe::decode(page.section(Section::Recipes)?)?.seal;
+    if seal.key != entry.key || seal_id(&seal)? != entry.seal { return Err(invalid("catalog seal").into()); }
+    Ok(seal)
+}
+
 /// One authenticated app directory. Raw launch tables borrow their mapping.
 /// Cold block state is created only on first demand or symbolication.
 pub struct MappedAppPage {
@@ -709,7 +747,7 @@ impl MappedAppPage {
 /// can reuse its immutable function records by exact object identity.
 pub(super) enum MergePage {
     Tables(MergeTables),
-    Image { packs: Vec<PackEntry>, locations: HashMap<Digest32, FrameLocator> },
+    Image { packs: Vec<PackEntry>, locations: HashMap<Digest32, FrameLocator>, shared: HashSet<Digest32> },
 }
 
 pub(super) struct MergeTables {
@@ -724,6 +762,7 @@ struct ImageReader<'a, R: PoolReader> {
     file: PoolFile,
     packs: Vec<PackEntry>,
     locations: HashMap<Digest32, FrameLocator>,
+    shared: HashSet<Digest32>,
 }
 
 impl<R: PoolReader> image::ImageSource for ImageReader<'_, R> {
@@ -747,6 +786,12 @@ impl<R: PoolReader> image::ImageSource for ImageReader<'_, R> {
         Ok(())
     }
 
+    fn shared(&mut self, slot: u32, p: &image::Placement, id: &Digest32) -> Result<(), PoolOpError> {
+        self.function(slot, p, id)?;
+        self.shared.insert(*id);
+        Ok(())
+    }
+
     fn data(&mut self, _: &image::FastDataMap) -> Result<(), PoolOpError> { Ok(()) }
 }
 
@@ -760,12 +805,12 @@ impl MergePage {
         if image::is_image(head) {
             let head = ImageHead::open(head, entry, &WireSha)?;
             Self::authenticate(reader, lease, file, head.rows().map(|(_, r)| r), cancel)?;
-            let mut source = ImageReader { reader, lease, file, packs: Vec::new(), locations: HashMap::new() };
+            let mut source = ImageReader { reader, lease, file, packs: Vec::new(), locations: HashMap::new(), shared: HashSet::new() };
             let seal = image::verify_image(&head, &mut source, &WireSha, cancel)?.launch.seal;
             if seal.key != entry.key || seal_id(&seal)? != entry.seal || head.pack_count() != entry.ref_count {
                 return Err(invalid("image catalog").into());
             }
-            return Ok(Self::Image { packs: source.packs, locations: source.locations });
+            return Ok(Self::Image { packs: source.packs, locations: source.locations, shared: source.shared });
         }
         let tables = PageTables::open_head(head, entry, &WireSha)?;
         tables.decoded_len()?;
@@ -868,6 +913,36 @@ pub struct IndexBytes {
     mapped: Option<Box<MappedAppPage>>,
 }
 
+/// A checked selection. Schema 4 carries the tier counts in its launch manifest.
+pub enum Election<'a> {
+    Tables(Index<'a>),
+    Image(ImageElection),
+}
+
+pub struct ImageElection {
+    entry: PageEntry,
+    pub launch: image::LaunchHead,
+    pub slots: u32,
+    pub optional: u64,
+}
+
+impl ImageElection {
+    /// Only a promotion of an incomplete image, after front attachment,
+    /// needs individual candidates. Each physical body has one winning row.
+    pub fn visit_winners<R: PoolReader>(&self, reader: &R, lease: &R::Lease, cancel: &dyn Cancel,
+        mut visit: impl FnMut(FastColdRow) -> Result<(), WireError>) -> Result<(), PoolOpError> {
+        let file = page_file(reader, lease, &self.entry, cancel)?;
+        let map = reader.map_file(lease, file)?.ok_or(invalid("image mapping"))?;
+        let image = MappedImage::open(&map, &self.entry)?;
+        for id in 0..image.head.total_syms() {
+            if id % image::META_ROWS == 0 { super::pool_io::check_cancel(cancel)?; }
+            let row = image.row(id)?;
+            if row.raw_len != 0 { visit(row)?; }
+        }
+        Ok(())
+    }
+}
+
 impl IndexBytes {
     fn find(&self, tuple: GenTuple, seal: &AppSeal) -> Result<Option<PageEntry>, PoolOpError> {
         let catalog = Catalog::decode(&self.root, tuple, &WireSha)?;
@@ -879,24 +954,38 @@ impl IndexBytes {
         Ok(None)
     }
 
-    /// A checked election for coverage and planning. A mapped image page is
-    /// read in place: only its compressed index tables are inflated.
+    /// A caller requiring the editable tables cannot use a schema-4 image.
     pub fn open_election<R>(&mut self, pin: &super::pool_live::PoolGenerationLease<R>, seal: &AppSeal, cancel: &dyn Cancel)
         -> Result<Option<Index<'_>>, PoolOpError>
+    where R: PoolReader + Send + Sync + 'static, R::Lease: Send + Sync + 'static {
+        match self.open_selected(pin, seal, cancel)? {
+            Some(Election::Tables(index)) => Ok(Some(index)),
+            Some(Election::Image(_)) => Err(invalid("image has no editable index").into()),
+            None => Ok(None),
+        }
+    }
+
+    /// Open the exact selected generation for coverage and promotion planning.
+    pub fn open_selected<R>(&mut self, pin: &super::pool_live::PoolGenerationLease<R>, seal: &AppSeal, cancel: &dyn Cancel)
+        -> Result<Option<Election<'_>>, PoolOpError>
     where R: PoolReader + Send + Sync + 'static, R::Lease: Send + Sync + 'static {
         use relax_pool_wire::PoolLease;
         let tuple = pin.selector().current;
         self.root = read_root(pin, pin, tuple, cancel)?;
         if !is_paged(&self.root) {
             let index = Index::decode_with(&self.root, tuple, &WireSha, cancel)?;
-            return Ok(index.app(seal.key).is_ok().then_some(index));
+            return Ok(index.app(seal.key).is_ok().then_some(Election::Tables(index)));
         }
         let Some(entry) = self.find(tuple, seal)? else { return Ok(None) };
+        if let Some(image) = open_image_launch(pin, pin, &entry, cancel)? {
+            if image.launch.seal != *seal { return Err(invalid("page seal").into()); }
+            return Ok(Some(Election::Image(image)));
+        }
         let page = self.mapped.insert(Box::new(MappedAppPage::open(pin, &entry, cancel)?));
         let index = page.open_cold_index(cancel)?;
         index.check(&WireSha, cancel)?;
         if index.recipe(&index.app(seal.key)?)?.seal != *seal { return Err(invalid("page seal").into()); }
-        Ok(Some(index))
+        Ok(Some(Election::Tables(index)))
     }
 }
 
@@ -1351,6 +1440,49 @@ mod tests {
             self.reads.lock().unwrap().push((offset, out.len()));
             out.copy_from_slice(&self.bytes[offset as usize..][..out.len()]);
             Ok(())
+        }
+    }
+
+    #[test]
+    fn open_stored_seal_and_open_image_launch_read_only_the_authenticated_prefix() {
+        use crate::cache::pool_live::PoolGenerationLease;
+        use image::{ImageInput, LaunchHead, Slot, OPT_BASELINE_O3_COMPLETE};
+        let tuple = GenTuple { generation: 1, index_id: FileId16([9; 16]), root_len: 512, root_sha256: d(10) };
+        let pin = |bytes| PoolGenerationLease::pin(Arc::new(Ranges {
+            selector: SelectorV2::new(tuple, None).unwrap(), bytes, reads: Arc::default(),
+        })).unwrap().unwrap();
+        let (bytes, entry, _) = fast_fixture(0);
+        let legacy = pin(bytes);
+        assert!(open_image_launch(&legacy, &legacy, &entry, &NeverCancel).unwrap().is_none());
+        assert_eq!(open_stored_seal(&legacy, &entry, &NeverCancel).unwrap(), seal(1));
+
+        let launch = LaunchHead { seal: seal(1), sealed_inputs: d(2), root_crate: d(3), ro_len: 0, rw_len: 0, exec_len: 0,
+            mapped_o1: 1, mapped_o3_baseline: 1, mapped_o3_pgo: 0, startup_slot_count: 0 };
+        let input = ImageInput { generation: 1, launch, roots: &[0, 0], ctors: &[1, 1], callbacks: &[],
+            feature_stamps: &[], packs: &[], pack_heads: &[], profile_gens: &[], startup: &[], slots: &[Slot::default(); 2],
+            descriptors: &[], desc_pool: &[], data: Default::default(), import_count: 0, plan: &[], dict: &[], proofs: &[], names: &[] };
+        assert!(input.encode_with_options(OPT_BASELINE_O3_COMPLETE | 2, &WireSha).is_err());
+        for optional in [0, OPT_BASELINE_O3_COMPLETE] {
+            let mut bytes = input.encode_with_options(optional, &WireSha).unwrap();
+            let entry = PageEntry { ref_count: 0, file_len: bytes.len() as u64, head_sha256: digest(&bytes[..image::HEAD_LEN]), ..entry };
+            let head = ImageHead::open(&bytes, &entry, &WireSha).unwrap();
+            let mut encoded = Vec::new();
+            head.encode(&mut encoded).unwrap();
+            assert_eq!(encoded, bytes[..image::HEAD_LEN]);
+            let end = head.range(ImageSection::FastLaunch).end;
+            assert!(end < 60 << 10);
+            bytes[end as usize..].fill(0xff);
+            let lease = pin(bytes.clone());
+            let info = open_image_launch(&lease, &lease, &entry, &NeverCancel).unwrap().unwrap();
+            assert_eq!((info.launch, info.optional, info.slots), (launch, optional, 2));
+            assert_eq!(open_stored_seal(&lease, &entry, &NeverCancel).unwrap(), launch.seal);
+            let reads = lease.backend().0.reads.lock().unwrap();
+            assert!(reads.iter().all(|&(at, len)| at + len as u64 <= end));
+            assert_eq!(reads.iter().map(|&(_, n)| n as u64).sum::<u64>(), 2 * end);
+            drop(reads);
+            assert!(open_stored_seal(&lease, &PageEntry { seal: d(33), ..entry }, &NeverCancel).is_err());
+            bytes[end as usize - 1] ^= 1;
+            assert!(open_stored_seal(&pin(bytes), &entry, &NeverCancel).is_err());
         }
     }
 
@@ -1834,12 +1966,47 @@ impl std::ops::Deref for ImageBlocks {
 #[cfg(not(test))]
 type ImageBlocks = VerifiedBlocks<'static>;
 
+type DecodedBlocks = Vec<OnceLock<Result<Box<[u8]>, WireError>>>;
+
+/// A compressed section and the blocks of it decoded so far.
 struct ImageStream {
     blocks: ImageBlocks,
-    decoded: Vec<OnceLock<Result<Box<[u8]>, WireError>>>,
+    decoded: RwLock<Arc<DecodedBlocks>>,
 }
 
 impl ImageStream {
+    fn new(blocks: ImageBlocks, count: usize) -> Self {
+        Self { blocks, decoded: RwLock::new(Self::empty(count)) }
+    }
+
+    fn empty(count: usize) -> Arc<DecodedBlocks> { Arc::new((0..count).map(|_| OnceLock::new()).collect()) }
+
+    /// One reader's hold on the decoded blocks, across a release.
+    fn view(&self) -> StreamView<'_> {
+        StreamView { blocks: &self.blocks, decoded: self.decoded.read().unwrap_or_else(|e| e.into_inner()).clone() }
+    }
+
+    /// Drop the decoded blocks. The next reader of one decodes it from the mapping again.
+    fn release(&self) {
+        let mut decoded = self.decoded.write().unwrap_or_else(|e| e.into_inner());
+        let empty = Self::empty(decoded.len());
+        let old = std::mem::replace(&mut *decoded, empty);
+        drop(decoded);
+        drop(old);
+    }
+
+    #[cfg(test)]
+    fn decoded_bytes(&self) -> usize {
+        self.view().decoded.iter().filter_map(|b| b.get()?.as_ref().ok()).map(|b| b.len()).sum()
+    }
+}
+
+struct StreamView<'a> {
+    blocks: &'a ImageBlocks,
+    decoded: Arc<DecodedBlocks>,
+}
+
+impl StreamView<'_> {
     fn block(&self, i: u32) -> Result<&[u8], WireError> {
         self.decoded.get(i as usize).ok_or(invalid("image block"))?.get_or_init(|| {
             let table = self.blocks.table(&WireSha)?;
@@ -1929,7 +2096,7 @@ impl RootPlan {
             let name = r.take(meta.name_len as usize)?.to_vec();
             let n = r.u32()?;
             let proof = r.take(n as usize)?.to_vec();
-            if id >= count || (meta.raw_len == 0) != proof.is_empty()
+            if id >= count || meta.placed() == proof.is_empty()
                 || plan.rows.insert(id, RootRow { slot, name, proof }).is_some() {
                 return Err(invalid("root row"));
             }
@@ -1976,12 +2143,12 @@ pub(super) fn root_declaration(slots: &[image::Slot], roots: &[u32], ctors: &[u3
     let mut proofs = certs.iter();
     for (i, &slot) in slots.iter().enumerate() {
         let m = slot.meta;
-        let canonical = if m.raw_len == 0 { &[][..] } else {
+        let canonical = if !m.placed() { &[][..] } else {
             let cert = proofs.next().filter(|c| c.owner == slot.digest.sym).ok_or(invalid("root proof order"))?;
             cert.canonical
         };
         if !ids.contains(&(i as u32)) { continue; }
-        if m.raw_len != 0 {
+        if m.placed() {
             families.insert((slot.digest.family, slot.digest.cert_digest));
             let proof = CertRecord::open(canonical, &slot.digest.cert_digest).map_err(|_| invalid("root proof"))?;
             for read in proof.reads() {
@@ -2027,7 +2194,7 @@ pub(super) fn remap_root_declaration(tag: u16, key: Digest32, bytes: &[u8], slot
     for (old, mut root) in std::mem::take(&mut plan.rows) {
         let m = &mut root.slot.meta;
         let (pack, frame, off, len, proof, size, name) = row(old)?;
-        if m.raw_len != len { return Err(invalid("root object length")); }
+        if m.record_len() != len { return Err(invalid("root object length")); }
         if m.alias_target != u32::MAX { m.alias_target = slot(m.alias_target)?; }
         if len != 0 { (m.pack_idx, m.frame_id, m.raw_off, m.proof_off, m.proof_len) = (pack, frame, off, proof, size); }
         m.name_off = name;
@@ -2100,8 +2267,6 @@ pub(crate) struct StartupWinner {
     pub stamp: usize,
 }
 
-type ProofGroup = Box<[OnceLock<super::pool_cert::Cert>]>;
-
 /// Workers authenticate and decode disjoint rows. Each starts with the
 /// preceding identity so an out-of-order pair cannot hide at a boundary.
 fn decode_data_map(map: &VerifiedBlocks<'_>, workers: usize, cancel: &(dyn Cancel + Sync))
@@ -2146,6 +2311,12 @@ fn decode_data_map(map: &VerifiedBlocks<'_>, workers: usize, cancel: &(dyn Cance
     Ok(data.into_boxed_slice())
 }
 
+struct ImagePrefetch {
+    workers: usize,
+    cancel: Arc<AtomicBool>,
+    map_ready: OnceLock<Result<(), PoolOpError>>,
+}
+
 pub(crate) struct MappedImage {
     map: Arc<dyn MappedBytes>,
     linking_roots: std::sync::atomic::AtomicBool,
@@ -2166,15 +2337,49 @@ pub(crate) struct MappedImage {
     proofs: ImageStream,
     common: [Digest32; 5],
     pub(crate) startup: Box<[OnceLock<StartupWinner>]>,
+    prefetch: OnceLock<ImagePrefetch>,
+    data_prefaulted: OnceLock<()>,
     startup_hash: OnceLock<Digest32>,
     startup_symbols: OnceLock<HashMap<Digest32, u32>>,
-    certs: Box<[OnceLock<ProofGroup>]>,
+    certs: Box<[OnceLock<super::pool_cert::ProofGroup>]>,
     #[cfg(test)]
     pub(crate) certificate_reads: std::sync::atomic::AtomicUsize,
     pub(crate) data_rows: OnceLock<Box<[image::FastDataMap]>>,
 }
 
 impl MappedImage {
+    /// Keep a single forward readahead stream before workers split a mapped section.
+    pub(crate) fn prefault_range(bytes: &[u8]) {
+        if bytes.is_empty() { return; }
+        #[cfg(feature = "makepados")]
+        {
+            for page in bytes.chunks(crate::os::mem::page_size() as usize) { std::hint::black_box(page[0]); }
+            std::hint::black_box(bytes[bytes.len() - 1]);
+        }
+        #[cfg(all(unix, not(feature = "makepados")))]
+        {
+            unsafe extern "C" { fn madvise(addr: *mut u8, len: usize, advice: i32) -> i32; }
+            const MADV_WILLNEED: i32 = 3;
+            let ptr = bytes.as_ptr();
+            let offset = ptr.addr() % crate::os::mem::page_size() as usize;
+            // SAFETY: this read-only hint covers the VM pages intersecting the pinned slice.
+            unsafe { madvise(ptr.wrapping_sub(offset).cast_mut(), bytes.len() + offset, MADV_WILLNEED); }
+        }
+    }
+
+    /// Only the slab writers need the whole first section. Import setup
+    /// and sparse placement lookups never wait on the full data map.
+    pub(crate) fn prefault_data(&self) {
+        if !self.startup.is_empty() {
+            self.data_prefaulted.get_or_init(|| self.prefault_section(ImageSection::FastDataImage));
+        }
+    }
+
+    fn prefault_section(&self, section: ImageSection) {
+        let r = self.head.range(section);
+        Self::prefault_range(&self.map.as_ref().as_ref()[r.start as usize..r.end as usize]);
+    }
+
     pub(crate) fn open(map: &Arc<dyn MappedBytes>, entry: &PageEntry) -> Result<Self, WireError> {
         Self::open_verified(map, entry, None)
     }
@@ -2195,12 +2400,8 @@ impl MappedImage {
             if digest(data) != head.row(section).sha256 { return Err(WireError::CorruptBlock); }
             Ok(data)
         };
-        let launch = eager(FastLaunch)?;
-        let l = ImageLaunch::decode(launch)?;
-        l.check(&head)?;
-        if l.head.seal.key != entry.key || seal_id(&l.head.seal)? != entry.seal || entry.ref_count != head.pack_count() {
-            return Err(invalid("catalog seal"));
-        }
+        let launch = &bytes[range(FastLaunch)];
+        let l = checked_launch(&head, entry, launch)?;
         let entries = eager(Packs)?.chunks_exact(PackEntry::LEN);
         let mut packs = Vec::with_capacity(entries.len());
         for (i, row) in entries.enumerate() {
@@ -2208,8 +2409,8 @@ impl MappedImage {
             if entry.pack_flags != 0 && (i != 0 || l.head.startup_slot_count == 0) { return Err(invalid("startup pack ordinal")); }
             packs.push(BlockPack { entry, head_sha256: l.pack_heads.get(i)? });
         }
-        // A baked cohort has its own authenticated placement table. Keep
-        // it out of the compulsory root reads until startup prelink.
+        // A baked cohort has its own authenticated placement table. Defer
+        // reading it until the data slabs and their map are in memory.
         if l.head.startup_slot_count == 0 {
             for item in FastRows::<FastStartupFn>::decode(eager(FastStartupFns)?)?.iter() {
                 let item = item?;
@@ -2261,7 +2462,7 @@ impl MappedImage {
         let stream = |s| {
             let blocks = cold(s)?;
             let n = l.hashes(s).ok_or(invalid("stream hashes"))?.len() - 1;
-            Ok::<_, WireError>(ImageStream { blocks, decoded: (0..n).map(|_| OnceLock::new()).collect() })
+            Ok::<_, WireError>(ImageStream::new(blocks, n))
         };
         let n = head.total_syms().div_ceil(image::META_ROWS);
         if l.meta_hashes.len() != n as usize + 1 { return Err(invalid("meta blocks")); }
@@ -2269,7 +2470,7 @@ impl MappedImage {
             data_map: cold(FastDataMap)?, descriptors: cold(FastDescLookup)?, desc_pool: stream(FastDescPool)?,
             digests: cold(FastColdDigests)?, lookup: cold(FastSlotLookup)?, meta: cold(FastColdMeta)?,
             rows: (0..n).map(|_| OnceLock::new()).collect(), names: stream(FastNames)?, proofs: stream(FastProofs)?,
-            startup, startup_symbols: OnceLock::new(),
+            startup, prefetch: OnceLock::new(), data_prefaulted: OnceLock::new(), startup_symbols: OnceLock::new(),
             certs: (0..n).map(|_| OnceLock::new()).collect(), data_rows: OnceLock::new(), startup_hash: OnceLock::new(),
             #[cfg(test)]
             certificate_reads: Default::default(),
@@ -2315,11 +2516,17 @@ impl MappedImage {
         })
     }
 
+    /// The slot's row. A shared record's length is in `raw_len` as its own would be: readers take
+    /// either through `PackDirectory::function_spans` and `StampedFnRecord::decode_as`.
     pub(crate) fn row(&self, slot: u32) -> Result<FastColdRow, WireError> {
-        let d = self.digest(slot)?;
+        self.checked_row(slot, self.digest(slot)?, self.meta(slot)?)
+    }
+
+    /// The slot's stored placement, which tells a shared record from its own.
+    pub(crate) fn meta(&self, slot: u32) -> Result<ColdMeta, WireError> {
         let root = self.boot.roots.rows.get(&slot);
         if self.linking_roots.load(Ordering::Acquire) {
-            if let Some(root) = root { return self.checked_row(slot, d, root.slot.meta); }
+            if let Some(root) = root { return Ok(root.slot.meta); }
         }
         let i = (slot / image::META_ROWS) as usize;
         let rows = self.rows[i].get_or_init(|| {
@@ -2331,7 +2538,7 @@ impl MappedImage {
         }).as_ref().map_err(|e| *e)?;
         let m = rows[(slot % image::META_ROWS) as usize];
         if root.is_some_and(|r| r.slot.meta != m) { return Err(invalid("root metadata mismatch")); }
-        self.checked_row(slot, d, m)
+        Ok(m)
     }
 
     pub(super) fn check_tier(&self, slot: u32, tier: Option<relax_pool_wire::TierVerdict>) -> Result<(), WireError> {
@@ -2349,12 +2556,12 @@ impl MappedImage {
         let limits = image::SlotLimits { total_syms: self.head.total_syms(), packs: self.head.pack_count(),
             names_len: u64::MAX, proofs_len: u64::MAX };
         let class = m.class(slot, &d, generation, &limits)?;
-        let tier = if class == image::SlotClass::Physical { Some(m.tier(generation)?) } else { None };
+        let tier = if matches!(class, image::SlotClass::Physical | image::SlotClass::Shared) { Some(m.tier(generation)?) } else { None };
         self.check_tier(slot, tier)?;
         let code_align = if tier.is_some() { m.code_align()? } else { 0 };
         Ok(FastColdRow { sym: d.sym, family: d.family, object_id: d.object_id, cert_digest: d.cert_digest,
             flags: m.dict_ord.checked_add(1).ok_or(invalid("dictionary ordinal"))?, pack_idx: m.pack_idx, frame_id: m.frame_id,
-            raw_off: m.raw_off, raw_len: m.raw_len, alias_target: m.alias_target, code_len: m.code_len, unwind_len: m.unwind_len,
+            raw_off: m.raw_off, raw_len: m.record_len(), alias_target: m.alias_target, code_len: m.code_len, unwind_len: m.unwind_len,
             reloc_count: m.reloc_count, code_align, verdict_packed: m.verdict_packed(), profile_gen: generation,
             name_off: m.name_off, name_len: m.name_len, proof_off: m.proof_off, proof_len: m.proof_len, ..Default::default() })
     }
@@ -2364,19 +2571,30 @@ impl MappedImage {
         if let Some(r) = root.filter(|_| self.linking_roots.load(Ordering::Acquire)) {
             return Ok(std::borrow::Cow::Borrowed(std::str::from_utf8(&r.name).map_err(|_| invalid("root name"))?));
         }
-        let bytes = self.names.span(row.name_off, row.name_len)?;
+        let names = self.names.view();
+        let bytes = names.span(row.name_off, row.name_len)?;
         if root.is_some_and(|r| r.name.as_slice() != bytes.as_ref()) { return Err(invalid("root name mismatch")); }
         let s = std::str::from_utf8(&bytes).map_err(|_| invalid("image name"))?;
         Ok(std::borrow::Cow::Owned(s.to_owned()))
     }
 
-    /// Collect data ordinals while the owner resolves imports and prepares
-    /// storage. ImageTable validates the selected rows against the actual
-    /// slab extents before forming addresses, as for a cold lookup.
-    pub(crate) fn prepare_data_map(&self, workers: usize, cancel: &(dyn Cancel + Sync)) -> Result<(), PoolOpError> {
-        let rows = decode_data_map(&self.data_map, workers, cancel)?;
-        self.data_rows.set(rows).map_err(|_| invalid("duplicate data placement"))?;
-        Ok(())
+    pub(crate) fn begin_prefetch(&self, workers: usize, cancel: Arc<AtomicBool>) {
+        self.prefetch.get_or_init(|| ImagePrefetch { workers, cancel, map_ready: OnceLock::new() });
+    }
+
+    /// Each stage can be completed by its first reader if the worker has
+    /// not reached it yet. Standalone index readers need no placement map.
+    pub(crate) fn prepare_data_map(&self) -> Result<(), PoolOpError> {
+        let Some(p) = self.prefetch.get() else { return Ok(()) };
+        *p.map_ready.get_or_init(|| {
+            let _kept = crate::zone_alloc::kept();
+            self.prefault_data();
+            if p.cancel.cancelled() { return Err(PoolError::Cancelled.into()); }
+            self.prefault_section(ImageSection::FastDataMap);
+            let rows = decode_data_map(&self.data_map, p.workers, &*p.cancel)?;
+            self.data_rows.set(rows).map_err(|_| invalid("duplicate data placement"))?;
+            Ok(())
+        })
     }
 
     fn startup_bytes(&self) -> &[u8] {
@@ -2386,13 +2604,21 @@ impl MappedImage {
 
     /// The mapping pins these exact bytes for the life of this generation.
     /// Starting the read early does not admit a row or change the fallback.
-    pub(crate) fn startup_hash(&self) -> Digest32 {
-        *self.startup_hash.get_or_init(|| digest(self.startup_bytes()))
+    pub(crate) fn startup_hash(&self) -> Result<Digest32, PoolOpError> {
+        self.prepare_data_map()?;
+        Ok(*self.startup_hash.get_or_init(|| {
+            let bytes = self.startup_bytes();
+            Self::prefault_range(bytes);
+            digest(bytes)
+        }))
     }
 
     pub(crate) fn startup_rows(&self, n: u32) -> Result<FastRows<'_, FastStartupFn>, WireError> {
         if n == 0 || n > self.head.total_syms() { return Err(invalid("startup prefix")); }
-        if self.startup_hash() != self.head.row(ImageSection::FastStartupFns).sha256 { return Err(WireError::CorruptBlock); }
+        let hash = self.startup_hash().map_err(|e| match e {
+            PoolOpError::Wire(e) => e, _ => invalid("startup data map"),
+        })?;
+        if hash != self.head.row(ImageSection::FastStartupFns).sha256 { return Err(WireError::CorruptBlock); }
         let rows = FastRows::<FastStartupFn>::decode(self.startup_bytes())?;
         if rows.len() != n as usize { return Err(invalid("startup rows")); }
         Ok(rows)
@@ -2448,13 +2674,23 @@ impl MappedImage {
         (item.row == *row).then_some(&item.name)
     }
 
-    /// Cache only certificates actually opened. Linking a sealed prefix
-    /// leaves these cells empty until a callback or hydration needs reads.
-    pub(crate) fn proof_cell(&self, id: u32) -> Result<&OnceLock<super::pool_cert::Cert>, WireError> {
-        let i = (id / image::META_ROWS) as usize;
-        let group = self.certs.get(i).ok_or(invalid("certificate slot"))?;
-        let cells = group.get_or_init(|| (0..image::META_ROWS).map(|_| OnceLock::new()).collect());
-        Ok(&cells[(id % image::META_ROWS) as usize])
+    /// Allocated only for blocks whose certificates were opened. Linking a sealed
+    /// prefix opens none until a callback or hydration needs reads.
+    pub(crate) fn proof_group(&self, id: u32) -> Result<&super::pool_cert::ProofGroup, WireError> {
+        let group = self.certs.get((id / image::META_ROWS) as usize).ok_or(invalid("certificate slot"))?;
+        Ok(group.get_or_init(|| super::pool_cert::ProofGroup::new(image::META_ROWS)))
+    }
+
+    /// Drop everything a pass over the whole image decoded and the mapping can decode again.
+    pub(crate) fn release_decoded(&self) {
+        for stream in [&self.names, &self.proofs, &self.desc_pool] { stream.release(); }
+        for group in self.certs.iter().filter_map(OnceLock::get) { group.release(); }
+    }
+
+    /// Bytes of decoded names, proofs and descriptors in memory.
+    #[cfg(test)]
+    pub(crate) fn decoded_bytes(&self) -> usize {
+        [&self.names, &self.proofs, &self.desc_pool].map(ImageStream::decoded_bytes).iter().sum()
     }
 
     pub(crate) fn startup_prefix(&self, rows: FastRows<'_, FastStartupFn>) -> Result<(), WireError> {
@@ -2476,7 +2712,8 @@ impl MappedImage {
             end = end.max(r.proof_off.checked_add(u64::from(r.proof_len)).ok_or(invalid("proof extent"))?);
         }
         let table = self.proofs.blocks.table(&WireSha)?;
-        for block in table.blocks_of(0, end)? { self.proofs.block(block)?; }
+        let proofs = self.proofs.view();
+        for block in table.blocks_of(0, end)? { proofs.block(block)?; }
         Ok(())
     }
 
@@ -2487,8 +2724,9 @@ impl MappedImage {
         let root = self.resident(&row.sym);
         if let Some(r) = root.filter(|_| self.linking_roots.load(Ordering::Acquire)) { return Ok(r.proof.clone()); }
         let env = proofs::ProofEnv { feature_stamps: launch.feature_stamps, sealed_inputs: launch.head.sealed_inputs, common: self.common };
+        let proofs = self.proofs.view();
         let word = |i: u64| -> Result<u32, WireError> {
-            let bytes = self.proofs.span(i * 4, 4)?;
+            let bytes = proofs.span(i * 4, 4)?;
             Ok(u32::from_le_bytes(bytes.as_ref().try_into().unwrap()))
         };
         let count = u64::from(word(0)?);
@@ -2501,13 +2739,30 @@ impl MappedImage {
             let lo = if i == 0 { 0 } else { word(i)? };
             let hi = word(i + 1)?;
             if hi <= lo || start + u64::from(hi) > end { return Err(invalid("shared read range")); }
-            self.proofs.span(start + u64::from(lo), hi - lo)
+            proofs.span(start + u64::from(lo), hi - lo)
         };
-        let compact = self.proofs.span(row.proof_off, row.proof_len)?;
+        let compact = proofs.span(row.proof_off, row.proof_len)?;
         let mut bytes = Vec::new();
         proofs::expand_cert_with(&compact, &row.sym, &env, &mut shared, &mut |i| Ok(self.digest(i)?.sym), &WireSha, &mut bytes)?;
         if root.is_some_and(|r| r.proof != bytes) { return Err(invalid("root proof mismatch")); }
         Ok(bytes)
+    }
+
+    pub(crate) fn has_startup_roots(&self) -> bool {
+        self.boot.roots.rows.keys().any(|&id| (id as usize) < self.startup.len())
+    }
+
+    pub(crate) fn has_root(&self, slot: u32) -> bool {
+        self.boot.roots.rows.contains_key(&slot)
+    }
+
+    pub(crate) fn root_descriptors(&self) -> impl Iterator<Item = Digest32> + '_ {
+        self.boot.roots.descriptors.keys().copied()
+    }
+
+    pub(crate) fn root_symbol(&self, slot: u32) -> Option<Digest32> {
+        self.boot.roots.rows.get(&slot).map(|r| r.slot.digest.sym)
+            .or_else(|| self.boot.roots.symbols.get(&slot).copied())
     }
 
     pub(crate) fn root_descriptor(&self, key: &Digest32) -> Option<&[u8]> {
@@ -2534,8 +2789,8 @@ impl MappedImage {
             .map(|b| b.verified_count())
     }
 
-    pub(crate) fn payload(&self, t: FastTarget) -> Result<std::borrow::Cow<'_, [u8]>, WireError> {
-        self.desc_pool.span(t.b, t.a)
+    pub(crate) fn payload(&self, t: FastTarget) -> Result<Vec<u8>, WireError> {
+        Ok(self.desc_pool.view().span(t.b, t.a)?.into_owned())
     }
 
     #[cfg(test)]

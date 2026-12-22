@@ -1,9 +1,8 @@
 //! `probe`: compiling a probe an agent wrote, its aggregates and removal (relax_compiler::inspect::probes runs in the hooked code).
 
 use relax_compiler::inspect::probes::*;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{Relaxed, SeqCst}};
+use std::sync::atomic::Ordering::{Relaxed, SeqCst};
 use std::sync::Arc;
-use relax_session::sync::Mutex;
 use crate::{json_str, now_ms, short, Out, Req};
 
 /// The probe's parameters as (name, T) when every one is a shared reference `name: &T` (the by-name
@@ -96,10 +95,10 @@ pub(crate) fn add(hook: &str, src: Vec<u8>, mutate: bool, low: bool) -> Result<(
     if up.is_null() {
         return Err("no running unit".into());
     }
+    crate::instrument::name_targets(hook, 8)?;
     let id = NEXT.fetch_add(1, SeqCst) as u32;
-    let path = crate::staged_path(&format!("probe_{}.rs", id));
-    // (on disk too: an error's line is the agent's own text)
-    let _ = std::fs::write(&path, &src);
+    let lease = crate::domain::current_lease();
+    let path = crate::staged_path(&format!("probe_{id}.rs"), &src, lease);
     let hook = hook.to_string();
     let src_text = String::from_utf8_lossy(&src).into_owned();
     crate::owner_loading(30_000, || -> Result<Result<(Arc<Probe>, Vec<String>, Vec<String>), crate::FrontBusy>, String> {
@@ -148,7 +147,7 @@ pub(crate) fn add(hook: &str, src: Vec<u8>, mutate: bool, low: bool) -> Result<(
         // the probe's record and the edits that name it are kept state (the program heap: the
         // probe code keeps calling in)
         let _kept = crate::zone_alloc::kept();
-        let (p, idx) = register_probe(id, &hook, emit_exprs(&src_text));
+        let (p, idx) = register(u, lease, id, &hook, emit_exprs(&src_text));
         crate::patches::with_low_tier(low, || {
         let mut rows = Vec::new();
         let owner = crate::patches::Owner::Probe(id);
@@ -178,7 +177,10 @@ pub(crate) fn add(hook: &str, src: Vec<u8>, mutate: bool, low: bool) -> Result<(
         }
         // inlined copies of the hooked fn / line in other slots' code: rebuilt to call it
         if !slots.is_empty() {
+            ok.retain(|(slot, _)| slots.contains(slot));
             rows.extend(unsafe { crate::codever::cover_inliners(up, owner, &ok, false) });
+        } else {
+            p.on.store(false, SeqCst);
         }
         *p.slots.lock().unwrap_or_else(|e| e.into_inner()) = slots;
         Ok(Ok((p, lines, rows)))
@@ -186,51 +188,29 @@ pub(crate) fn add(hook: &str, src: Vec<u8>, mutate: bool, low: bool) -> Result<(
     })
 }
 
-/// A new probe's record (its index): kept state whatever the caller's phase.
-pub(crate) fn register_probe(id: u32, hook: &str, emits: Vec<(u32, Vec<String>)>) -> (Arc<Probe>, u64) {
-    let _k = crate::zone_alloc::kept();
-    let p = Arc::new(Probe {
-        id,
-        hook: hook.to_string(),
-        slots: Mutex::new(Vec::new()),
-        on: AtomicBool::new(true),
-        hits: AtomicU64::new(0),
-        ns: AtomicU64::new(0),
-        timed: AtomicU64::new(0),
-        failed: Mutex::new(None),
-        agg: Mutex::new(Aggregates::default()),
-        emits,
-    });
-    let mut ps = PROBES.lock().unwrap_or_else(|e| e.into_inner());
-    ps.push(p.clone());
-    (p, ps.len() as u64 - 1)
-}
-
-/// `remove`, with a row per slot saying which code is back.
-pub(crate) fn remove_rows(id: Option<u32>) -> (usize, Vec<String>) {
-    let up = crate::jit::current_unit();
-    let take: Vec<Arc<Probe>> = PROBES.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|p| id.map_or(true, |k| k == p.id) && !p.slots.lock().unwrap_or_else(|e| e.into_inner()).is_empty()).cloned().collect();
-    for p in &take {
-        p.on.store(false, SeqCst);
-    }
-    let ids: Vec<u32> = take.iter().map(|p| p.id).collect();
-    let rows = crate::owner::call_within(crate::owner::Class::Program, 10_000, move || {
+fn remove_rows(id: Option<u32>) -> Result<(usize, Vec<String>), String> {
+    crate::owner_loading(10_000, || {
+        let up = crate::jit::current_unit();
+        if up.is_null() { return Err("no running unit".into()); }
         let mut rows = Vec::new();
-        for id in ids {
+        let mut removed = 0;
+        for p in installed().into_iter().filter(|p| id.is_none_or(|k| k == p.id)) {
+            p.on.store(false, SeqCst);
+            let id = p.id;
             let owner = crate::patches::Owner::Probe(id);
-            let slots = crate::patches::owner_slots(owner);
+            // SAFETY: this synchronous request stays inside the caller's
+            // registration for the lifetime of the selected unit.
+            let slots = unsafe { crate::patches::owner_slots(&*up, owner) };
             unsafe { crate::patches::remove_owner(up, owner) };
             let u = unsafe { &*up };
             for (slot, role, _) in slots {
                 rows.push(format!("{{\"removed\":\"P{}\",\"slot\":{},\"role\":\"{}\",\"back\":{}}}", id, slot, role, crate::codever::installed_json(u, slot)));
             }
+            p.slots.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            removed += 1;
         }
-        rows
-    }).unwrap_or_default();
-    for p in &take {
-        p.slots.lock().unwrap_or_else(|e| e.into_inner()).clear();
-    }
-    (take.len(), rows)
+        Ok(Ok((removed, rows)))
+    })
 }
 
 pub(crate) fn read_json(p: &Probe, n_recent: usize) -> Vec<String> {
@@ -279,8 +259,16 @@ pub(crate) fn cmd(req: &Req, out: &mut Out) {
         "read" | "rm" => target.starts_with("SP"),
         _ => false,
     };
+    let lease = crate::domain::current_lease();
+    let script_probes = |out: &mut Out| match lease {
+        Some(id) => {
+            let r = Req { cmd: "sprobe".to_string(), pos: req.pos.clone(), kv: req.kv.clone() };
+            relax_compiler::inspect::domain_command(id, &r, out)
+        }
+        None => crate::host_query("sprobe", req, out),
+    };
     if splash {
-        if !crate::host_query("sprobe", req, out) {
+        if !script_probes(out) {
             out.err(&format!("Splash line probes need a host with Splash VMs ({tool} run of a makepad app)", tool = crate::tool_name()));
         }
         return;
@@ -293,11 +281,17 @@ pub(crate) fn cmd(req: &Req, out: &mut Out) {
                 out.err("usage: probe add <fn|file:line> <probe.rs file | code with `fn probe(..)`> [mutate=1]");
                 return;
             };
-            // a file path, else the code itself
-            let code = match std::fs::read(src.trim()) {
-                Ok(b) => b,
-                Err(_) => src.into_bytes(),
+            // File paths supplied by a lease resolve only in its sealed view.
+            let file = if lease.is_some() {
+                crate::vfs::source().and_then(|view| {
+                    let path = std::path::Path::new(view.cwd()).join(src.trim());
+                    let rel = crate::vfs::relative_path(&path.to_string_lossy(), view.root())?;
+                    view.read(&rel).ok().map(|bytes| bytes.to_vec())
+                })
+            } else {
+                std::fs::read(src.trim()).ok()
             };
+            let code = file.unwrap_or_else(|| src.into_bytes());
             match add(hook, code, req.get("mutate") == Some("1"), req.get("tier").is_some_and(|t| t.eq_ignore_ascii_case("o1"))) {
                 Ok((p, lines, rows)) => {
                     out.measured(&format!("probe P{} at {}", p.id, p.hook), "owner: module load + instrumented builds", &[]);
@@ -312,8 +306,8 @@ pub(crate) fn cmd(req: &Req, out: &mut Out) {
         "list" => {
             out.measured("probes", "probe counters", &[]);
             // the Splash line probes (SP<n>) first
-            let _ = crate::host_query("sprobe", req, out);
-            for p in PROBES.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|p| !p.slots.lock().unwrap_or_else(|e| e.into_inner()).is_empty()) {
+            let _ = script_probes(out);
+            for p in installed() {
                 let (hits, ns, timed) = (p.hits.load(Relaxed), p.ns.load(Relaxed), p.timed.load(Relaxed));
                 let failed = p.failed.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 out.line(&format!(
@@ -333,10 +327,8 @@ pub(crate) fn cmd(req: &Req, out: &mut Out) {
                 out.err("usage: probe read P<n>");
                 return;
             };
-            let ps = PROBES.lock().unwrap_or_else(|e| e.into_inner());
-            match ps.iter().find(|p| p.id == id && !p.slots.lock().unwrap_or_else(|e| e.into_inner()).is_empty()).cloned() {
+            match installed().into_iter().find(|p| p.id == id) {
                 Some(p) => {
-                    drop(ps);
                     out.measured(&format!("probe P{} aggregates ({} hits)", p.id, p.hits.load(Relaxed)), "probe tables", &[]);
                     let n = req.get("n").and_then(|v| v.parse::<usize>().ok()).unwrap_or(12).clamp(1, RECENT);
                     for l in read_json(&p, n) {
@@ -348,8 +340,13 @@ pub(crate) fn cmd(req: &Req, out: &mut Out) {
         }
         "rm" => {
             let w = req.pos.get(1).map(String::as_str).unwrap_or("all");
-            let id = if w == "all" { None } else { w.trim_start_matches('P').parse::<u32>().ok() };
-            let (n, rows) = remove_rows(id);
+            let id = if w == "all" { None }
+                else if let Ok(id) = w.trim_start_matches('P').parse::<u32>() { Some(id) }
+                else { return out.err("usage: probe rm <P<n>|all>"); };
+            let (n, rows) = match remove_rows(id) {
+                Ok(r) => r,
+                Err(e) => return out.err(&e),
+            };
             for r in rows {
                 out.line(&r);
             }

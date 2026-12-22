@@ -7,6 +7,54 @@ mod tests {
     use super::*;
 
     #[test]
+    fn live_inline_guards_require_both_a_live_session_and_opt_in() {
+        let mut options = relax_session::Options::default();
+        options.live = true;
+        let plain = options.fingerprint();
+        assert!(!live_inline_guards(&options));
+        options.opt.push("+guard".into());
+        assert!(live_inline_guards(&options));
+        assert_ne!(options.fingerprint(), plain);
+        options.live = false;
+        assert!(!live_inline_guards(&options));
+    }
+
+    #[test]
+    fn auxiliary_loop_refills_only_its_own_word_and_leaves_the_resident_trampoline_unset() {
+        isolated_test!(auxiliary_loop_refills_only_its_own_word_and_leaves_the_resident_trampoline_unset);
+        let src = "#![no_std] pub fn body() {}";
+        let (mut resident, slots) = crate::jit::tests::unit_of("loop_resident", src, &["body"], false);
+        let (prog, tcx, defs) = crate::jit::tests::program_of("loop_aux", src, &["body"], crate::Session::default());
+        let mut child = Unit::new_aux(prog, tcx, 0);
+        let id = owner::call(owner::Class::Program, || child.fn_id(FnKey::Inst(defs[0], Vec::new())));
+        assert_eq!(id, slots[0]);
+        let up = &mut *child as *mut Unit;
+        TIER_UNIT.store(&mut *resident, Ordering::Release);
+        let sym = loop_hot_sym(&child);
+        assert_eq!(child.syms.value(sym), rt_aux_loop as *const () as usize as u64);
+        assert!(TRAMP.get().is_none());
+        // SAFETY: this test owns both allocated slot tables through retirement.
+        unsafe {
+            let own = &*tier_rec(&child.slots, id).add(8);
+            let other = &*tier_rec(&resident.slots, id).add(8);
+            own.store(0, Ordering::Relaxed);
+            other.store(37, Ordering::Relaxed);
+            let previous = CUR_UNIT.replace(up);
+            rt_aux_loop(resident.slots.tier(id) + TIER_LOOP);
+            assert_eq!(own.load(Ordering::Relaxed), 0);
+            rt_aux_loop(child.slots.tier(id) + TIER_LOOP);
+            CUR_UNIT.set(previous);
+            assert!(own.load(Ordering::Relaxed) > 0);
+            assert_eq!(other.load(Ordering::Relaxed), 37);
+            retire_unit(up);
+        }
+        drop(child);
+        let resident_sym = loop_hot_sym(&resident);
+        assert_eq!(TRAMP.get().copied(), Some(resident.syms.value(resident_sym)));
+        TIER_UNIT.store(std::ptr::null_mut(), Ordering::Release);
+    }
+
+    #[test]
     fn prelink_copy_batch_matches_sequential_sorted_dedup_invariant() {
         isolated_test!(prelink_copy_batch_matches_sequential_sorted_dedup_invariant);
         let dir = std::env::temp_dir().join(format!("relax-copy-batch-{}", std::process::id()));
@@ -133,11 +181,17 @@ pub(crate) fn loop_counter_sym(u: &Unit, id: u32) -> relax_backend::rir::Sym {
     u.syms.intern(crate::syms::SymKind::TierRec(id), addr)
 }
 
+/// Reload always rebuilds inlining hosts for their next entry. Only +guard also
+/// redirects a copy in a frame that was already running when the edit landed.
+pub(crate) fn live_inline_guards(options: &relax_session::Options) -> bool {
+    options.live && relax_backend::stats::opt_off(options, "+guard")
+}
+
 /// A live session's patchable slot (`Unit::patchable`): its patch flag, the tier record word the
 /// guards of its inlined copies read (`Func::patch_flag`). None: its copies are not guarded.
 pub(crate) fn patch_flag(u: &Unit, id: u32) -> Option<relax_backend::rir::Sym> {
     let options = &u.prog.session.options;
-    if !options.live || relax_backend::stats::opt_off(options, "-guard") || !u.patchable(id) {
+    if !live_inline_guards(options) || !u.patchable(id) {
         return None;
     }
     let s = loop_counter_sym(u, id);
@@ -151,9 +205,8 @@ pub(crate) fn mark_patched(u: &mut Unit, id: u32) {
     if !u.fns[id as usize].swap_patched(true, Ordering::Relaxed) { u.patched_slots += 1; }
 }
 
-/// A live patch replaced slot `id`'s body (installed first): its inlined copies call the slot from
-/// now on, and it is never inlined again. The copy versions of the code that reads its flag move
-/// after it is set, so their guards read the flags again.
+/// Retire the old body as an inline candidate. In +guard mode, tell active
+/// copies to call the slot by moving their versions after setting the flag.
 pub(crate) fn set_patched(u: &mut Unit, id: u32) {
     mark_patched(u, id);
     unsafe { (*tier_rec(&u.slots, id).add((TIER_PATCH / 8) as usize)).store(1, Ordering::Release) };
@@ -179,14 +232,14 @@ pub(crate) fn insert_inlined_into(u: &mut Unit, id: u32, host: u32) {
 }
 
 /// Code of slot `host` holds a copy of slot `c`'s body (its build inlined it): a live patch of `c`
-/// builds `host` again (reload: `inlined_into`). A live session's patchable `c` also notes `host`
+/// builds `host` again (reload: `inlined_into`). With +guard, a patchable `c` also notes `host`
 /// among its copy hosts, whose copy versions move when it is patched (set_patched), and one patched
 /// already moves it now: a split build's fast half holds its copies unguarded
 /// (relax_codegen::patched), reading no flag of `c` (note_guard_reads), only its exits' copy
 /// version. (Unit lock held, before the code can run.)
 pub(crate) fn note_inlined_copy(u: &mut Unit, c: u32, host: u32) {
     let options = &u.prog.session.options;
-    let guard_live = options.live && !relax_backend::stats::opt_off(options, "-guard");
+    let guard_live = live_inline_guards(options);
     let _slots = crate::zone_alloc::slots();
     note_inlined_copy_fast(u, c, host, guard_live);
 }
@@ -293,7 +346,7 @@ impl<'a> PrelinkCopyBatch<'a> {
     /// The slot table can grow during lookup. Touch only this turn's callees.
     pub(super) fn for_turn(u: &Unit) -> Self {
         let options = &u.prog.session.options;
-        let guard_live = options.live && !relax_backend::stats::opt_off(options, "-guard");
+        let guard_live = live_inline_guards(options);
         Self { guard_live, own_files: std::borrow::Cow::Borrowed(&[]), inlined: HostBatch::Turn(Vec::new()),
             copies: HostBatch::Turn(Vec::new()), flags_scratch: Vec::new(), vers_scratch: Vec::new() }
     }
@@ -371,7 +424,7 @@ impl<'a> PrelinkCopyBatch<'a> {
         }
     }
 
-    /// Whether the copies are guarded (a live session's): patchable callees note their hosts.
+    /// Whether patchable callees also track their guard readers.
     pub(super) fn guard_live(&self) -> bool { self.guard_live }
 
     /// The program's own-file flags the batch reads (`compute_own_files`).
@@ -457,17 +510,19 @@ impl<'a> PrelinkCopyBatch<'a> {
     }
 }
 
-/// A live session's copy version of slot `id` as a build of it reads it (`Func::copy_ver`): its
-/// tier record word that the guards of the copies its code inlines read first. None: they read
-/// their flags alone (not a live session, or `RELAX_OPT=-guard`: no guards at all).
+/// The version checked by guards in this host (`Func::copy_ver`). Cache targets
+/// have no tier records and use the fresh session's initial version (0).
 pub(crate) fn copy_ver(u: &Unit, id: u32) -> Option<(relax_backend::rir::Sym, u64)> {
     let options = &u.prog.session.options;
-    if !options.live || relax_backend::stats::opt_off(options, "-guard") {
+    if !live_inline_guards(options) {
         return None;
     }
-    let s = loop_counter_sym(u, id);
+    let word = loop_counter_sym(u, id).plus(COPY_VER_OFF);
+    if u.cache_target_only {
+        return Some((word, 0));
+    }
     let v = unsafe { (*tier_rec(&u.slots, id).add((TIER_COPY / 8) as usize)).load(Ordering::Acquire) };
-    Some((relax_backend::rir::Sym { id: s.id, off: s.off + COPY_VER_OFF }, v))
+    Some((word, v))
 }
 
 /// Slot `id`'s copy version moves on: code built before holds the old value, so its guards read
@@ -560,7 +615,7 @@ pub(super) fn guard_symbols(relocs: &[relax_backend::rir::RelocAt]) -> impl Iter
 
 /// note_guard_reads for code about to be placed (a live session): the symbols its relocations name.
 pub(super) fn note_code_guard_reads(u: &mut Unit, relocs: &[relax_backend::rir::RelocAt]) {
-    if u.prog.session.options.live {
+    if live_inline_guards(&u.prog.session.options) {
         note_guard_reads(u, guard_symbols(relocs));
     }
 }
@@ -600,10 +655,29 @@ pub(super) unsafe fn loop_syms(u: &Unit, id: u32) -> Option<(relax_backend::rir:
 /// JIT frame's frame pointer as the second argument and jumps to rt_loop_hot (interned on first
 /// use, also by a warm start's link: lower::intern_lazy_rt).
 pub(crate) fn loop_hot_sym(u: &Unit) -> relax_backend::rir::Sym {
+    // A cached body can carry loop counters into an auxiliary unit. Never
+    // initialize the process trampoline with code that retires with it.
+    if u.aux {
+        return u.syms.intern(crate::syms::SymKind::Rt("loop_hot"), rt_aux_loop as *const () as usize as u64);
+    }
     // no-codegen: rt_loop_hot itself with no frame pointer (an interpreted frame has no frame
     // record: its JIT callers are not charged)
     let at = *TRAMP.get_or_init(|| if u.prog.session.options.no_codegen { rt_loop_hot_no_fp as *const () as usize as u64 } else { u.emit_code(&loop_tramp(rt_loop_hot as *const () as usize as u64), "relax::loop_hot") });
     u.syms.intern(crate::syms::SymKind::Rt("loop_hot"), at)
+}
+
+rt_fn! {
+/// Auxiliary loops have no PGO window. Refill the owning slot without
+/// consulting the resident unit or enqueuing a bare slot number.
+fn rt_aux_loop(counter: u64) {
+    let _keep = os::proc::KeepLastError::new();
+    // SAFETY: the JIT call pins the current unit and its slot records.
+    unsafe {
+        let Some(u) = cur_unit().as_ref().filter(|u| u.aux) else { return };
+        let Some((id, TIER_LOOP)) = u.slots.find(3, counter) else { return };
+        if (id as usize) < u.fns.len() { u.reset_pool_loop(id, true); }
+    }
+}
 }
 
 rt_fn! {

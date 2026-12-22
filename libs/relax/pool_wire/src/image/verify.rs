@@ -1,4 +1,4 @@
-//! Checking a schema-3 image against itself and its packs while holding only a few blocks of it.
+//! Checking a schema-4 image against itself and its packs while holding only a few blocks of it.
 //!
 //! [`verify_image`] reads a page whose sections are already authenticated (each matched its
 //! directory digest) through an [`ImageSource`]: FastLaunch, Packs and FastStartupFns whole,
@@ -39,6 +39,12 @@ pub trait ImageSource {
     fn packs(&mut self, packs: &[PackEntry], heads: &[Digest32]) -> Result<(), Self::Error>;
     /// A physical slot's function record: `object_id` at `place`.
     fn function(&mut self, slot: u32, place: &Placement, object_id: &Digest32) -> Result<(), Self::Error>;
+    /// A shared slot's record at `place`, stored under another identity than `object_id`.
+    fn shared(&mut self, _slot: u32, _place: &Placement, _object_id: &Digest32) -> Result<(), Self::Error> { Ok(()) }
+    /// A sealed prefix's canonical winners in slot order. The proof table
+    /// locates the certificate behind each winner's dependency summary. `meta` is resolved.
+    fn startup_winner(&mut self, _slot: u32, _meta: &ColdMeta, _digest: &ColdDigest, _launch: &ImageLaunch<'_>,
+        _proofs: &BlockTable<'_>) -> Result<(), Self::Error> { Ok(()) }
     /// A baked object's canonical initializer identity.
     fn data(&mut self, item: &FastDataMap) -> Result<(), Self::Error>;
 }
@@ -49,7 +55,9 @@ pub struct ImageReport {
     pub launch: LaunchHead,
     pub target_arch: Option<TargetArch>,
     pub total_syms: u32,
+    /// Slots whose record is stored under their own identity.
     pub physical: u32,
+    pub shared: u32,
     pub aliases: u32,
     pub unselected: u32,
     pub descriptors: u64,
@@ -390,6 +398,165 @@ fn check_data<S: ImageSource>(src: &mut S, head: &ImageHead, launch: &ImageLaunc
     Ok(data.data_map_count.into())
 }
 
+struct StartupStream {
+    off: u64,
+    len: u64,
+    stride: usize,
+    buf: Vec<u8>,
+    pos: usize,
+    filled: usize,
+    cur: Option<FastStartupFn>,
+    consumed: usize,
+    count: usize,
+    hasher: alloc::boxed::Box<dyn crate::frame::Sha256Hasher>,
+}
+
+enum StartupCursor {
+    Memory {
+        rows: Vec<FastStartupFn>,
+        next: usize,
+    },
+    Streamed(StartupStream),
+}
+
+impl StartupCursor {
+    fn open<S: ImageSource>(
+        src: &mut S, head: &ImageHead, launch: &ImageLaunch<'_>, sha: &dyn Sha256, scratch: &mut Scratch, cancel: &dyn Cancel,
+    ) -> Result<Self, S::Error> {
+        let len = head.row(ImageSection::FastStartupFns).stored_len;
+        require(len % FastStartupFn::LEN as u64 == 0, "startup rows")?;
+        let count = crate::to_usize(len / FastStartupFn::LEN as u64, "startup rows")?;
+        let stride = (DIGEST_CHUNK / FastStartupFn::LEN) * FastStartupFn::LEN;
+        if let Some(mut hasher) = sha.hasher() {
+            let mut buf = scratch.bytes(len.min(stride as u64) as usize)?;
+            let mut off = 0u64;
+            let mut idx = 0usize;
+            let mut end = 0u64;
+            let mut prev_slot: Option<u32> = None;
+            let mut slot_sorted = true;
+            let mut exec_sorted = true;
+            let mut prefix_ok = true;
+            while off < len {
+                check_cancel(cancel)?;
+                let n = (len - off).min(stride as u64) as usize;
+                read_at(src, head, ImageSection::FastStartupFns, off, &mut buf[..n])?;
+                hasher.update(&buf[..n]);
+                for row_bytes in buf[..n].chunks_exact(FastStartupFn::LEN) {
+                    let row = FastStartupFn::decode(row_bytes)?;
+                    if row.exec_off < end {
+                        exec_sorted = false;
+                    } else {
+                        end = checked_range(
+                            row.exec_off,
+                            u64::from(row.code_len) + u64::from(row.unwind_len),
+                            launch.head.exec_len,
+                            "startup extent",
+                        )?;
+                    }
+                    if prev_slot.is_some_and(|prev| row.slot_id <= prev) {
+                        slot_sorted = false;
+                    }
+                    prev_slot = Some(row.slot_id);
+                    if launch.head.startup_slot_count != 0 && row.slot_id as usize != idx {
+                        prefix_ok = false;
+                    }
+                    idx += 1;
+                }
+                off += n as u64;
+            }
+            require(hasher.finalize() == head.row(ImageSection::FastStartupFns).sha256, "section sha256")?;
+            if slot_sorted && exec_sorted && prefix_ok {
+                let pass2_hasher = sha.hasher().ok_or(WireError::Invalid { field: "section sha256" })?;
+                return Ok(Self::Streamed(StartupStream {
+                    off: 0, len, stride, buf, pos: 0, filled: 0, cur: None, consumed: 0, count, hasher: pass2_hasher,
+                }));
+            }
+            scratch.release(buf.len());
+            drop(buf);
+        }
+        let startup_bytes = read_section(src, head, ImageSection::FastStartupFns, sha, scratch)?;
+        let mut startup: Vec<FastStartupFn> = scratch.vec(startup_bytes.len() / FastStartupFn::LEN)?;
+        for row in startup_bytes.chunks_exact(FastStartupFn::LEN) { startup.push(FastStartupFn::decode(row)?); }
+        scratch.release(startup_bytes.len());
+        drop(startup_bytes);
+        startup.sort_unstable_by_key(|r| r.exec_off);
+        let mut end = 0;
+        for row in &startup {
+            require(row.exec_off >= end, "startup overlap")?;
+            end = checked_range(row.exec_off, u64::from(row.code_len) + u64::from(row.unwind_len), launch.head.exec_len, "startup extent")?;
+        }
+        startup.sort_unstable_by_key(|r| r.slot_id);
+        if launch.head.startup_slot_count != 0 {
+            require(startup.iter().enumerate().all(|(i, r)| r.slot_id as usize == i), "startup prefix")?;
+        }
+        if startup.windows(2).any(|w| w[0].slot_id == w[1].slot_id) {
+            return Err(WireError::Invalid { field: "duplicate startup winner" }.into());
+        }
+        Ok(Self::Memory { rows: startup, next: 0 })
+    }
+
+    fn peek<S: ImageSource>(&mut self, src: &mut S, head: &ImageHead, cancel: &dyn Cancel) -> Result<Option<FastStartupFn>, S::Error> {
+        match self {
+            Self::Memory { rows, next } => Ok(rows.get(*next).copied()),
+            Self::Streamed(st) => {
+                if st.cur.is_some() {
+                    return Ok(st.cur);
+                }
+                if st.pos == st.filled {
+                    if st.off >= st.len {
+                        return Ok(None);
+                    }
+                    check_cancel(cancel)?;
+                    let n = (st.len - st.off).min(st.stride as u64) as usize;
+                    read_at(src, head, ImageSection::FastStartupFns, st.off, &mut st.buf[..n])?;
+                    st.hasher.update(&st.buf[..n]);
+                    st.off += n as u64;
+                    st.pos = 0;
+                    st.filled = n;
+                }
+                let row = FastStartupFn::decode(&st.buf[st.pos..st.pos + FastStartupFn::LEN])?;
+                st.pos += FastStartupFn::LEN;
+                st.cur = Some(row);
+                Ok(st.cur)
+            }
+        }
+    }
+
+    fn advance(&mut self) {
+        match self {
+            Self::Memory { next, .. } => *next += 1,
+            Self::Streamed(st) => {
+                st.cur = None;
+                st.consumed += 1;
+            }
+        }
+    }
+
+    fn finish(self, expected_sha: Digest32, scratch: &mut Scratch) -> Result<u64, WireError> {
+        match self {
+            Self::Memory { rows, next } => {
+                if next != rows.len() {
+                    return Err(WireError::Invalid { field: "launch slot" });
+                }
+                let count = rows.len() as u64;
+                scratch.release(core::mem::size_of_val(&rows[..]));
+                Ok(count)
+            }
+            Self::Streamed(st) => {
+                let buf_len = st.buf.len();
+                let ok = st.consumed == st.count && st.cur.is_none() && st.off == st.len && st.pos == st.filled;
+                let digest = st.hasher.finalize();
+                scratch.release(buf_len);
+                if !ok {
+                    return Err(WireError::Invalid { field: "launch slot" });
+                }
+                require(digest == expected_sha, "section sha256")?;
+                Ok(st.count as u64)
+            }
+        }
+    }
+}
+
 /// Checks the image `head` describes, reading it through `src`.
 pub fn verify_image<S: ImageSource>(head: &ImageHead, src: &mut S, sha: &dyn Sha256, cancel: &dyn Cancel) -> Result<ImageReport, S::Error> {
     use ImageSection::*;
@@ -416,34 +583,22 @@ pub fn verify_image<S: ImageSource>(head: &ImageHead, src: &mut S, sha: &dyn Sha
     let prefix = if sealed { launch.head.startup_slot_count } else { 0 };
     let Boot { imports, symbols, mut aliases, traits } = check_boot(src, head, prefix, sha, &mut scratch, cancel)?;
     let data_items = check_data(src, head, &launch, imports, sha, &mut scratch, cancel)?;
+    let mut proof_table = None;
     let mut opaque = |section, hashes| -> Result<u64, S::Error> {
         let table = read_table(src, head, section, hashes, sha, &mut scratch)?;
         check_block_digests(src, head, section, &table, hashes, sha, &mut scratch, cancel)?;
-        scratch.release(table.len());
-        Ok(BlockHead::decode(&table)?.raw_len)
+        let len = BlockHead::decode(&table)?.raw_len;
+        if sealed && section == FastProofs { proof_table = Some(table); } else { scratch.release(table.len()); }
+        Ok(len)
     };
     let proofs_len = opaque(FastProofs, launch.proof_hashes)?;
     let names_len = opaque(FastNames, launch.name_hashes)?;
     let pool_len = opaque(FastDescPool, launch.desc_pool_hashes)?;
+    let proofs = proof_table.as_deref().map(|t| BlockTable::open(t, head.row(FastProofs).stored_len)).transpose()?;
     check_chunk_digests(src, head, FastDict, launch.dict_hashes, sha, &mut scratch, cancel)?;
 
     // Startup rows, roots and constructors, by slot.
-    let startup_bytes = read_section(src, head, FastStartupFns, sha, &mut scratch)?;
-    let mut startup: Vec<FastStartupFn> = scratch.vec(startup_bytes.len() / FastStartupFn::LEN)?;
-    for row in startup_bytes.chunks_exact(FastStartupFn::LEN) { startup.push(FastStartupFn::decode(row)?); }
-    scratch.release(startup_bytes.len());
-    drop(startup_bytes);
-    startup.sort_unstable_by_key(|r| r.exec_off);
-    let mut end = 0;
-    for row in &startup {
-        require(row.exec_off >= end, "startup overlap")?;
-        end = checked_range(row.exec_off, u64::from(row.code_len) + u64::from(row.unwind_len), launch.head.exec_len, "startup extent")?;
-    }
-    startup.sort_unstable_by_key(|r| r.slot_id);
-    if launch.head.startup_slot_count != 0 {
-        require(startup.iter().enumerate().all(|(i, r)| r.slot_id as usize == i), "startup prefix")?;
-    }
-    if startup.windows(2).any(|w| w[0].slot_id == w[1].slot_id) { return Err(WireError::Invalid { field: "duplicate startup winner" }.into()); }
+    let mut startup = StartupCursor::open(src, head, &launch, sha, &mut scratch, cancel)?;
     let mut roots: Vec<u32> = scratch.vec(launch.roots.len() + launch.ctors.len())?;
     for id in launch.roots.iter().chain(launch.ctors.iter()) { roots.push(id?); }
     roots.sort_unstable();
@@ -461,9 +616,9 @@ pub fn verify_image<S: ImageSource>(head: &ImageHead, src: &mut S, sha: &dyn Sha
     let mut physical = Bits::new(total, &mut scratch)?;
     let mut next_alias = 0usize;
     let mut mapped = [0u32; 3];
-    let (mut n_physical, mut n_unselected) = (0u32, 0u32);
+    let (mut n_physical, mut n_shared, mut n_unselected) = (0u32, 0u32, 0u32);
     let mut profile = launch.profile_gens.iter().peekable();
-    let (mut next_startup, mut next_root) = (0usize, 0usize);
+    let mut next_root = 0usize;
     let mut sum = 0u128;
     for b in 0..meta.head.block_count {
         check_cancel(cancel)?;
@@ -495,23 +650,28 @@ pub fn verify_image<S: ImageSource>(head: &ImageHead, src: &mut S, sha: &dyn Sha
             let flags = traits[slot as usize];
             require(flags & !(super::FastBootPlan::MODE | super::FastBootPlan::FN_PTR | super::FastBootPlan::O3) == 0, "boot slot flags")?;
             let o3 = flags & super::FastBootPlan::O3 != 0;
-            require(!o3 || class == SlotClass::Physical, "unplaced O3 slot")?;
+            require(!o3 || m.placed(), "unplaced O3 slot")?;
             match class {
-                SlotClass::Physical => {
+                SlotClass::Physical | SlotClass::Shared => {
                     let tier = m.tier(gen)?;
                     require(o3 == (tier.rank >= crate::TierRank::O3Baseline)
                         && flags & super::FastBootPlan::MODE == tier.mode as u8, "boot slot tier")?;
-                    match tier.rank {
-                        crate::TierRank::O1 => mapped[0] += 1,
-                        crate::TierRank::O3Baseline => mapped[1] += 1,
-                        crate::TierRank::O3Pgo => mapped[2] += 1,
-                        _ => {}
-                    }
                     physical.set(slot);
-                    n_physical += 1;
-                    let place = Placement { pack_idx: m.pack_idx, frame_id: m.frame_id, raw_off: m.raw_off, raw_len: m.raw_len };
+                    let place = Placement { pack_idx: m.pack_idx, frame_id: m.frame_id, raw_off: m.raw_off, raw_len: m.record_len() };
                     require(!sealed || m.pack_idx != 0, "sealed cold placement")?;
-                    src.function(slot, &place, &digest.object_id)?;
+                    if class == SlotClass::Shared {
+                        n_shared += 1;
+                        src.shared(slot, &place, &digest.object_id)?;
+                    } else {
+                        match tier.rank {
+                            crate::TierRank::O1 => mapped[0] += 1,
+                            crate::TierRank::O3Baseline => mapped[1] += 1,
+                            crate::TierRank::O3Pgo => mapped[2] += 1,
+                            _ => {}
+                        }
+                        n_physical += 1;
+                        src.function(slot, &place, &digest.object_id)?;
+                    }
                 }
                 SlotClass::Alias(target) => {
                     let claim = aliases.get_mut(next_alias).ok_or(WireError::Invalid { field: "boot alias count" })?;
@@ -525,31 +685,36 @@ pub fn verify_image<S: ImageSource>(head: &ImageHead, src: &mut S, sha: &dyn Sha
                 if class == SlotClass::Unselected { return Err(WireError::Invalid { field: "launch root" }.into()); }
                 next_root += 1;
             }
-            if let Some(r) = startup.get(next_startup).filter(|r| r.slot_id == slot) {
+            if let Some(r) = startup.peek(src, head, cancel)?.filter(|r| r.slot_id == slot) {
                 let align = u64::from(m.code_align()?);
-                let ok = class == SlotClass::Physical && r.code_len > 0 && r.object_id == digest.object_id
+                let ok = m.placed() && r.code_len > 0 && r.object_id == digest.object_id
                     && r.verdict_packed == m.verdict_packed() && (r.code_len, r.unwind_len) == (m.code_len, m.unwind_len)
                     && (if sealed { r.pack_idx == 0 && r.raw_len >= crate::record::startup::MIN_LEN as u64 }
-                        else { (r.pack_idx, r.frame_id, r.raw_off, r.raw_len) == (m.pack_idx, m.frame_id, m.raw_off, m.raw_len) })
+                        else { (r.pack_idx, r.frame_id, r.raw_off, r.raw_len) == (m.pack_idx, m.frame_id, m.raw_off, m.record_len()) })
                     && r.exec_off % align == 0
                     && r.exec_off.checked_add(u64::from(r.code_len) + u64::from(r.unwind_len)).is_some_and(|end| end <= launch.head.exec_len);
                 if !ok { return Err(WireError::Invalid { field: "startup winner" }.into()); }
-                if sealed {
+                if let Some(proofs) = &proofs {
+                    // Each winner reads and expands its certificate, so a block of them is slow.
+                    check_cancel(cancel)?;
                     let place = Placement { pack_idx: 0, frame_id: r.frame_id, raw_off: r.raw_off, raw_len: r.raw_len };
                     src.function(slot, &place, &r.object_id)?;
+                    src.startup_winner(slot, &m.resolved(), &digest, &launch, proofs)?;
                 }
-                next_startup += 1;
+                startup.advance();
             }
             sum = sum.wrapping_add(key_term(slot, slot_key(&digest.sym, bits), sha));
         }
     }
     require(mapped == [launch.head.mapped_o1, launch.head.mapped_o3_baseline, launch.head.mapped_o3_pgo], "mapped tiers")?;
     require(next_alias == aliases.len(), "boot alias count")?;
-    if next_startup != startup.len() || next_root != roots.len() || profile.next().is_some() {
+    let startup_fns = startup.finish(head.row(FastStartupFns).sha256, &mut scratch)?;
+    if next_root != roots.len() || profile.next().is_some() {
         return Err(WireError::Invalid { field: "launch slot" }.into());
     }
     scratch.release(stored.len() + raw.len() + digests.len() + traits.len());
     drop((stored, raw, digests, traits));
+    if let Some(table) = proof_table { scratch.release(table.len()); }
 
     // Each alias forwards to a physical slot of its family. By target, so each digest chunk is
     // read once at most.
@@ -608,8 +773,8 @@ pub fn verify_image<S: ImageSource>(head: &ImageHead, src: &mut S, sha: &dyn Sha
 
     require(symbol_count == u64::from(symbols), "boot symbol count")?;
     let target_arch = launch.feature_stamps.iter().next().transpose()?.map(|s| s.0);
-    Ok(ImageReport { launch: launch.head, target_arch, total_syms: total, physical: n_physical, aliases: aliases.len() as u32, unselected: n_unselected,
-        descriptors, data_items, startup_fns: startup.len() as u64, peak_scratch: scratch.peak })
+    Ok(ImageReport { launch: launch.head, target_arch, total_syms: total, physical: n_physical, shared: n_shared, aliases: aliases.len() as u32, unselected: n_unselected,
+        descriptors, data_items, startup_fns, peak_scratch: scratch.peak })
 }
 
 /// A page in memory whose packs are not checked.

@@ -844,7 +844,7 @@ mod tests {
     /// one lease throughout the handoff and every file of the next, unselected app.
     #[test]
     fn generation_handoff_and_pending_publication_survive_sweep() {
-        use crate::cache::pool_pack::{plan_merge, stage_plan};
+        use crate::cache::pool_pack::{plan_merge, stage_plan, Share};
         use crate::cache::pool_runtime::PoolGenerationLease;
         use std::sync::Arc;
 
@@ -868,7 +868,7 @@ mod tests {
             let root = Root::Pages(Catalog::decode(&bytes, latest.current, &WireSha).unwrap());
             let inc = Incumbent { backend: &*pool, lease: &lease, selector: latest, root };
             let next = MergeBatch { functions: o1.candidates(), data: vec![], apps: vec![install(2, &[0, 1, 2], 1, &[])] };
-            let plan = plan_merge(&*pool, Some(&inc), &next, &mut prove_fixture, &small_goals(), &ids, &NeverCancel).unwrap();
+            let plan = plan_merge(&*pool, Some(&inc), &next, &mut prove_fixture, &small_goals(), &ids, Share::None, &NeverCancel).unwrap();
             stage_plan(&*pool, &mut stage, plan, &ids, &NeverCancel).unwrap()
         };
         let scan = pool.begin_collect().unwrap().scan().unwrap();
@@ -1326,7 +1326,7 @@ mod tests {
 
 /// Reorder an immutable release image from one pinned generation. Keep
 /// compact metadata and stored output, expanding only selected proofs.
-mod startup {
+pub(super) mod startup {
     use super::*;
     use super::super::{pool_index, pool_io::check_cancel, pool_pack::{self, digest, FileIds},
         pool_publish::{PoolBackend, StageWriter}};
@@ -1336,7 +1336,7 @@ mod startup {
     use relax_pool_wire::{blocks::{BlockHead, BlockTable, STREAM_BLOCK}, fast::{FastRows, FastStartupFn, FastTag},
         frame::{lz4_encode, PackDirectory}, image::{self, ColdDigest, ColdMeta, FastDataReloc, ImageHead,
             ImageLaunch, ImageSection, ImageSection::*, LaunchTables, MetaBlock, META_ROWS},
-        page::BlockPack, proofs, record::RecordKind, FrameLocator, MappedBytes, WireReader, WireWriter};
+        page::BlockPack, proofs, FrameLocator, MappedBytes, WireReader, WireWriter};
     use std::{mem::size_of, sync::Arc};
 
     /// The two permutations, the proof order and the selected rows
@@ -1520,7 +1520,7 @@ mod startup {
         fn remap(&self, old: u32) -> Result<ColdMeta, WireError> {
             let mut m = *self.columns.meta.get(old as usize).ok_or(invalid("source metadata"))?;
             if m.alias_target != u32::MAX { m.alias_target = self.slot(m.alias_target)?; }
-            if m.raw_len != 0 {
+            if m.placed() {
                 m.pack_idx = *self.pack_index.get(m.pack_idx as usize).ok_or(invalid("image pack"))?;
                 if m.pack_idx == 0 { return Err(invalid("projected source pack")); }
             }
@@ -1559,7 +1559,7 @@ mod startup {
                 let (tag, id, bytes) = item?;
                 let root = pool_index::remap_root_declaration(tag, id, bytes, |old| self.slot(old), |old| {
                     let m = self.remap(old)?;
-                    Ok((m.pack_idx, m.frame_id, m.raw_off, m.raw_len, m.proof_off, m.proof_len, m.name_off))
+                    Ok((m.pack_idx, m.frame_id, m.raw_off, m.record_len(), m.proof_off, m.proof_len, m.name_off))
                 })?;
                 let (id, bytes) = root.as_ref().map_or((id, bytes), |(key, b)| (*key, b.as_slice()));
                 out.put_u16(tag)?;
@@ -1842,7 +1842,8 @@ mod startup {
             let mut bytes = Vec::new();
             header.encode(&mut bytes)?;
             bytes.put_u64(generation)?;
-            bytes.put_zeros(16)?;
+            bytes.put_u64(0)?;
+            bytes.put_u64(self.input.head.optional)?;
             bytes.put(&rows)?;
             let head = ImageHead::parse(&bytes, end)?;
             ImageLaunch::decode(&launch)?.check(&head)?;
@@ -1882,17 +1883,52 @@ mod startup {
     }
 
     #[derive(Default)]
-    struct Winner {
-        name: String,
+    pub(in crate::cache) struct Winner {
+        pub(in crate::cache) name: String,
         stamp: u32,
         summary: Digest32,
         edges: [Vec<u32>; 5],
         callable: Vec<u32>,
     }
 
+    impl Winner {
+        pub(in crate::cache) fn prove(&mut self, bytes: &[u8], d: ColdDigest, facts: &super::super::pool_runtime::AppFactEnv,
+            stamps: &[(relax_pool_wire::record::TargetArch, relax_pool_wire::record::BodyFeatureStamp)],
+            resolve: impl Fn(&Digest32) -> Result<Option<u32>, WireError>) -> Result<(), WireError> {
+            use cert::{ReadKind, Subject};
+            let cert = cert::CertRecord::open(bytes, &d.cert_digest).map_err(|_| invalid("startup certificate"))?;
+            if !cert.validate(&d.sym, facts).is_hit() { return Err(invalid("startup replay")); }
+            self.stamp = stamps.iter().position(|&s| Some(s) == cert.features()).ok_or(invalid("startup stamp"))? as u32;
+            self.summary = cert.summary_digest();
+            for read in cert.reads() {
+                let target = match read.subject {
+                    Subject::Code(s) => resolve(&s)?.ok_or(invalid("missing dependency"))?,
+                    Subject::InlineOnly(s) => match resolve(&s)? { Some(id) => id, None => continue },
+                    _ => continue,
+                };
+                let edge = match read.kind {
+                    ReadKind::InlineCopy => 0,
+                    ReadKind::KeptCall => 1,
+                    ReadKind::Nounwind => 2,
+                    ReadKind::Nocapture => 3,
+                    ReadKind::AddressTaken => {
+                        if matches!(read.subject, Subject::Code(_)) && read.context.is_zero() && read.fact == cert::Fact::Bool(true) {
+                            self.callable.push(target);
+                        }
+                        4
+                    }
+                    _ => continue,
+                };
+                self.edges[edge].push(target);
+            }
+            self.edges[0].sort_unstable();
+            self.edges[0].dedup();
+            Ok(())
+        }
+    }
+
     impl Rewrite<'_> {
         fn proofs(&self, winners: &mut [Winner], facts: &super::super::pool_runtime::AppFactEnv) -> Result<Section, PoolError> {
-            use cert::{ReadKind, Subject};
             let launch = self.input.launch;
             let env = proofs::ProofEnv { feature_stamps: launch.feature_stamps, sealed_inputs: launch.head.sealed_inputs,
                 common: proofs::common_contexts(&WireSha) };
@@ -1909,19 +1945,33 @@ mod startup {
             let mut out = Encoder::new(FastProofs, self.input.cancel);
             let mut previous = 0u32;
             let mut shared = Vec::new();
+            let mut by_proof: Vec<_> = (0..self.new.len() as u32).filter(|&i| self.columns.meta[i as usize].placed()).collect();
+            by_proof.sort_unstable_by_key(|&i| self.columns.meta[i as usize].proof_off);
+            // Every shared read passes through; only those a winner's replay needs stay.
+            let mut reads: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
+            {
+                let mut certs = Blocks::open(self.input.section(FastProofs))?;
+                let mut bytes = Vec::new();
+                for &old in by_proof.iter().filter(|&&i| (self.new[i as usize] as usize) < winners.len()) {
+                    check_cancel(self.input.cancel)?;
+                    let m = self.columns.meta[old as usize];
+                    certs.read(m.proof_off, m.proof_len, &mut bytes)?;
+                    proofs::shared_refs(&bytes, &env, |i| { reads.entry(i).or_default(); })?;
+                }
+            }
+            out.write(&table)?;
             let remap = |id| Ok((self.slot(id)?, self.input.digests.get(id as usize)?.sym));
             for i in 1..=count as usize {
                 let end = u32::from_le_bytes(table[i * 4..][..4].try_into().unwrap());
                 if end <= previous { return Err(invalid("shared extent").into()); }
                 src.read(u64::from(start) + u64::from(previous), end - previous, &mut shared)?;
                 proofs::remap_slots(&mut shared, proofs::ProofSpan::SharedRead, &env, &remap)?;
-                table.put(&shared)?;
+                out.write(&shared)?;
+                if let Some(kept) = reads.get_mut(&(i as u32 - 1)) { kept.clone_from(&shared); }
                 previous = end;
             }
-            let (reads, mut off) = proofs::SharedReads::decode(&table)?;
-            out.write(&table)?;
-            let mut by_proof: Vec<_> = (0..self.new.len() as u32).filter(|&i| self.columns.meta[i as usize].raw_len != 0).collect();
-            by_proof.sort_unstable_by_key(|&i| self.columns.meta[i as usize].proof_off);
+            drop(table);
+            let mut off = u64::from(start) + u64::from(previous);
             let lookup = image::SlotLookup::decode(self.input.section(FastSlotLookup), self.new.len() as u32)?;
             let resolve = |key: &Digest32| lookup.lookup(key, |i| Ok(self.input.digests.get(i as usize)?.sym));
             let (mut bytes, mut expanded) = (Vec::new(), Vec::new());
@@ -1933,11 +1983,11 @@ mod startup {
                 // owners. Copy its span once, replay it for each hot owner.
                 let span = (m.proof_off, m.proof_len);
                 if last != Some(span) {
-                    if m.proof_off != off as u64 { return Err(invalid("certificate order").into()); }
+                    if m.proof_off != off { return Err(invalid("certificate order").into()); }
                     src.read(m.proof_off, m.proof_len, &mut bytes)?;
                     proofs::remap_slots(&mut bytes, proofs::ProofSpan::Certificate { shared_count: count }, &env, &remap)?;
                     out.write(&bytes)?;
-                    off = off.checked_add(bytes.len()).ok_or(invalid("proof extent"))?;
+                    off = off.checked_add(bytes.len() as u64).ok_or(invalid("proof extent"))?;
                     last = Some(span);
                 }
                 let slot = self.slot(old)?;
@@ -1945,40 +1995,14 @@ mod startup {
                 let d = self.input.digests.get(old as usize)?;
                 if resolve(&d.sym)? != Some(old) { return Err(invalid("startup owner").into()); }
                 expanded.clear();
-                proofs::expand_cert(&bytes, &d.sym, &env, &reads, &mut |id| {
+                let mut shared = |i: usize| reads.get(&(i as u32)).ok_or(invalid("shared read index"));
+                proofs::expand_cert_with(&bytes, &d.sym, &env, &mut shared, &mut |id| {
                     let i = *self.order.get(id as usize).ok_or(invalid("proof slot"))?;
                     Ok(self.input.digests.get(i as usize)?.sym)
                 }, &WireSha, &mut expanded)?;
-                let cert = cert::CertRecord::open(&expanded, &d.cert_digest).map_err(|_| invalid("startup certificate"))?;
-                if !cert.validate(&d.sym, facts).is_hit() { return Err(invalid("startup replay").into()); }
-                w.stamp = stamps.iter().position(|&s| Some(s) == cert.features()).ok_or(invalid("startup stamp"))? as u32;
-                w.summary = cert.summary_digest();
-                for read in cert.reads() {
-                    let target = match read.subject {
-                        Subject::Code(s) => resolve(&s)?.ok_or(invalid("missing dependency"))?,
-                        Subject::InlineOnly(s) => match resolve(&s)? { Some(id) => id, None => continue },
-                        _ => continue,
-                    };
-                    let target = self.slot(target)?;
-                    let edge = match read.kind {
-                        ReadKind::InlineCopy => 0,
-                        ReadKind::KeptCall => 1,
-                        ReadKind::Nounwind => 2,
-                        ReadKind::Nocapture => 3,
-                        ReadKind::AddressTaken => {
-                            if matches!(read.subject, Subject::Code(_)) && read.context.is_zero() && read.fact == cert::Fact::Bool(true) {
-                                w.callable.push(target);
-                            }
-                            4
-                        }
-                        _ => continue,
-                    };
-                    w.edges[edge].push(target);
-                }
-                w.edges[0].sort_unstable();
-                w.edges[0].dedup();
+                w.prove(&expanded, d, facts, &stamps, |key| resolve(key)?.map(|old| self.slot(old)).transpose())?;
             }
-            if off as u64 != src.table.head.raw_len { return Err(invalid("proof tail").into()); }
+            if off != src.table.head.raw_len { return Err(invalid("proof tail").into()); }
             out.finish()
         }
 
@@ -2006,50 +2030,51 @@ mod startup {
         }
     }
 
-    struct Resolver<'a> {
-        image: &'a pool_index::MappedImage,
-        launch: ImageLaunch<'a>,
-        declarations: HashMap<Digest32, (u32, bool)>,
-        files: Vec<Digest32>,
-        data: FastRows<'a, FastDataMap>,
+    /// Both the installer and the repacker project verified winners through
+    /// the same ordinal, relocation and certificate checks.
+    pub(in crate::cache) struct Resolver<'a> {
+        pub(in crate::cache) declarations: HashMap<Digest32, (u32, bool)>,
+        pub(in crate::cache) files: Vec<Digest32>,
+        pub(in crate::cache) slot: &'a dyn Fn(Digest32) -> Result<Option<u32>, WireError>,
+        pub(in crate::cache) import: &'a dyn Fn(Digest32) -> Option<u32>,
+        pub(in crate::cache) desc: &'a dyn Fn(Digest32) -> Result<Desc, WireError>,
+        pub(in crate::cache) path: &'a dyn Fn(Digest32) -> Result<String, WireError>,
+        pub(in crate::cache) data_len: usize,
+        pub(in crate::cache) data: &'a dyn Fn(usize) -> Result<FastDataMap, WireError>,
     }
 
-    impl<'a> Resolver<'a> {
-        fn new(image: &'a pool_index::MappedImage, data: &'a [u8]) -> Result<Self, WireError> {
+    impl Resolver<'_> {
+        pub(in crate::cache) fn declarations<'a>(rows: impl Iterator<Item = (u16, Digest32, &'a [u8])>)
+            -> Result<HashMap<Digest32, (u32, bool)>, WireError> {
             let mut declarations = HashMap::new();
-            for (i, (_, key, bytes)) in image.boot.declarations.iter()
-                .filter(|(tag, ..)| *tag == relax_pool_wire::index::Identity::SYMBOL).enumerate() {
+            for (i, (_, key, bytes)) in rows.filter(|(tag, ..)| *tag == relax_pool_wire::index::Identity::SYMBOL).enumerate() {
                 let desc = Desc::decode(bytes)?;
-                if super::super::pool_capture::sym_desc_id(&desc)? != *key { return Err(invalid("startup declaration")); }
+                if super::super::pool_capture::sym_desc_id(&desc)? != key { return Err(invalid("startup declaration")); }
                 let tls = match desc {
                     Desc::ThreadLocal(_) => true,
                     Desc::Rt { .. } | Desc::Provided { .. } => false,
                     _ => return Err(invalid("non-external declaration")),
                 };
-                if declarations.insert(*key, (i as u32, tls)).is_some() { return Err(invalid("duplicate startup declaration")); }
+                if declarations.insert(key, (i as u32, tls)).is_some() { return Err(invalid("duplicate startup declaration")); }
             }
-            Ok(Self { image, launch: image.launch()?, declarations, files: image.site_files().collect(), data: FastRows::decode(data)? })
+            Ok(declarations)
         }
 
-        fn target(&self, rewrite: &Rewrite<'_>, key: Digest32) -> Result<Target, WireError> {
-            use crate::jit::pool_link;
+        fn target(&self, key: Digest32) -> Result<Target, WireError> {
             if key == SELF_SYM { return Ok(Target::SelfOff); }
             if let Some(&(i, tls)) = self.declarations.get(&key) {
                 if tls { return Ok(Target::Tls(i)); }
                 return Ok(Target::Runtime(u16::try_from(i).map_err(|_| invalid("runtime ordinal"))?));
             }
-            if let Ok(i) = self.image.boot.imports.binary_search_by_key(&key, |(k, _)| *k) {
-                return Ok(Target::Import(i as u32));
-            }
-            if let Some(old) = self.image.slot(&key)? { return Ok(Target::Slot(rewrite.slot(old)?)); }
-            let desc = pool_link::image_desc(self.image, key, false).map_err(|_| invalid("startup descriptor"))?
-                .ok_or(invalid("missing startup descriptor"))?;
-            let slot = |sym| rewrite.slot(self.image.slot(&sym)?.ok_or(invalid("missing startup slot"))?);
+            if let Some(i) = (self.import)(key) { return Ok(Target::Import(i)); }
+            if let Some(id) = (self.slot)(key)? { return Ok(Target::Slot(id)); }
+            let desc = (self.desc)(key)?;
+            let slot = |sym| (self.slot)(sym)?.ok_or(invalid("missing startup slot"));
             let data = |id, slab| {
-                let (mut lo, mut hi) = (0, self.data.len());
+                let (mut lo, mut hi) = (0, self.data_len);
                 while lo < hi {
                     let i = lo + (hi - lo) / 2;
-                    let row = self.data.get(i)?;
+                    let row = (self.data)(i)?;
                     match row.data_id.cmp(&id) {
                         std::cmp::Ordering::Less => lo = i + 1,
                         std::cmp::Ordering::Greater => hi = i,
@@ -2068,7 +2093,7 @@ mod startup {
                 Desc::Made(d) => Target::Made(data(d, FastDataReloc::RO)?),
                 Desc::Note(note) => Target::Note(note),
                 Desc::Site { file, pos, line, col, msg } => {
-                    let path = pool_link::image_path(self.image, file, false).map_err(|_| invalid("startup path"))?;
+                    let path = (self.path)(file)?;
                     let file = self.files.binary_search(&file).map_err(|_| invalid("startup site file"))? as u32;
                     Target::Site { file, path, pos, line, col, msg }
                 }
@@ -2076,23 +2101,20 @@ mod startup {
             })
         }
 
-        fn encode(&self, rewrite: &Rewrite<'_>, slot: u32, w: Winner, bytes: &[u8]) -> Result<Vec<u8>, WireError> {
-            let old = rewrite.order[slot as usize];
-            let d = rewrite.input.digests.get(old as usize)?;
-            let m = rewrite.remap(old)?;
-            let record = StampedFnRecord::decode_verified_parts(bytes, d.object_id, cert::sha)?;
+        pub(in crate::cache) fn encode(&self, slot: u32, w: Winner, d: ColdDigest, m: ColdMeta,
+            mode: relax_pool_wire::LoweringMode, generation: u64, inputs: Digest32,
+            stamps: &[(relax_pool_wire::record::TargetArch, relax_pool_wire::record::BodyFeatureStamp)],
+            record: StampedFnRecord<'_>) -> Result<Vec<u8>, WireError> {
             let r = record.body;
-            let generation = self.launch.profile_gen(old)?;
             let verdict = m.tier(generation)?;
-            let mode = relax_pool_wire::LoweringMode::from_u8(self.image.boot.traits[old as usize] & image::FastBootPlan::MODE)?;
             cert::admit(mode, &verdict).map_err(|_| invalid("startup mode"))?;
-            if self.launch.feature_stamps.get(w.stamp as usize)? != (r.target_arch, record.stamp)
+            if stamps.get(w.stamp as usize) != Some(&(r.target_arch, record.stamp))
                 || r.fn_code_key != d.family || r.cert_digest != d.cert_digest || r.object_id != d.object_id
                 || r.verdict != verdict || r.entry_off != 0 || r.code.len() != m.code_len as usize
                 || u32::from(r.code_align) != m.code_align()? || r.relocs.len() != m.reloc_count as usize {
                 return Err(invalid("startup winner"));
             }
-            let targets = r.syms.iter().map(|key| self.target(rewrite, key)).collect::<Result<Vec<_>, _>>()?;
+            let targets = r.syms.iter().map(|key| self.target(key)).collect::<Result<Vec<_>, _>>()?;
             for p in r.relocs.iter().filter(|p| p.role == relax_pool_wire::RelocRole::Sym) {
                 match targets.get(p.local as usize) {
                     Some(Target::Slot(_)) => return Err(invalid("direct callable symbol")),
@@ -2103,7 +2125,7 @@ mod startup {
             }
             let row = FastColdRow { sym: d.sym, family: d.family, object_id: d.object_id, cert_digest: d.cert_digest,
                 dep_summary_digest: w.summary, flags: m.dict_ord.checked_add(1).ok_or(invalid("dictionary ordinal"))?,
-                pack_idx: m.pack_idx, frame_id: m.frame_id, raw_off: m.raw_off, raw_len: m.raw_len,
+                pack_idx: m.pack_idx, frame_id: m.frame_id, raw_off: m.raw_off, raw_len: m.record_len(),
                 alias_target: m.alias_target, code_len: m.code_len, unwind_len: m.unwind_len, reloc_count: m.reloc_count,
                 code_align: m.code_align()?, verdict_packed: m.verdict_packed(), profile_gen: generation,
                 name_off: m.name_off, name_len: m.name_len, proof_off: m.proof_off, proof_len: m.proof_len, ..Default::default() };
@@ -2111,11 +2133,11 @@ mod startup {
             let part = r.part.map_or(0, |p| p.offset as u32);
             Body { row, name: w.name, stamp: w.stamp, abi: r.abi_flags, frame: r.frame_size, text_len: r.text_len as u32, part,
                 code, targets, relocs: r.relocs.iter().collect(), edges: w.edges }
-                .encode(slot, self.launch.head.sealed_inputs, r.target_arch)
+                .encode(slot, inputs, r.target_arch)
         }
     }
 
-    struct SourcePack {
+    pub(in crate::cache) struct SourcePack {
         map: Arc<dyn MappedBytes>,
         dir: PackDirectory,
         last: Option<u64>,
@@ -2123,7 +2145,7 @@ mod startup {
     }
 
     impl SourcePack {
-        fn open(map: Arc<dyn MappedBytes>, p: BlockPack) -> Result<Self, PoolError> {
+        pub(in crate::cache) fn open(map: Arc<dyn MappedBytes>, p: BlockPack) -> Result<Self, PoolError> {
             let bytes = map.as_ref().as_ref();
             let head = bytes.get(..PackLayout::HEAD_LEN).ok_or(invalid("pack head"))?;
             if digest(head) != p.head_sha256 { return Err(WireError::CorruptBlock.into()); }
@@ -2132,19 +2154,20 @@ mod startup {
             Ok(Self { map, dir, last: None, raw: Vec::new() })
         }
 
-        fn read(&mut self, id: Digest32, loc: FrameLocator, room: usize, cancel: &dyn Cancel) -> Result<Vec<u8>, PoolError> {
+        /// The record at `loc`, `id`'s own or the one it shares: authenticate it with `decode_as`.
+        /// Reads come in pack order; functions sharing a record repeat its frames.
+        pub(in crate::cache) fn read(&mut self, id: Digest32, loc: FrameLocator, room: usize, cancel: &dyn Cancel) -> Result<Vec<u8>, PoolError> {
             let n = to_usize(loc.raw_len, "startup record length")?;
             let frame_room = room.checked_sub(n).ok_or(PoolError::NoSpace)?;
             let mut out = Vec::with_capacity(n);
             let tables = self.dir.tables();
-            for span in self.dir.record_spans(id, RecordKind::Fn, &loc)? {
+            for span in self.dir.function_spans(id, &loc)? {
                 check_cancel(cancel)?;
                 let f = tables.frame(span.frame_id).ok_or(invalid("record frame"))?;
                 let stored = self.map.as_ref().as_ref().get(f.stored_off as usize..f.stored_end()? as usize)
                     .ok_or(invalid("stored frame"))?;
                 if f.raw_len > frame_room as u64 { return Err(PoolError::NoSpace); }
                 if self.last != Some(span.frame_id) {
-                    if self.last.is_some_and(|last| span.frame_id < last) { return Err(invalid("backwards startup frame").into()); }
                     self.raw.resize(f.raw_len as usize, 0);
                     tables.decode_frame(span.frame_id, stored, &WireSha, &mut self.raw)?;
                     self.last = Some(span.frame_id);
@@ -2162,7 +2185,7 @@ mod startup {
         use crate::jit::pool_demand::cohort;
         let wanted = pool_index::seal_id(seal)?;
         let Some(page) = catalog.pages(seal.key, PageKind::Image).find(|p| p.seal == wanted).cloned() else { return Ok(None) };
-        let identity = digest(&[&wanted.0[..], &page.file.0, &page.head_sha256.0].concat());
+        let identity = cohort::identity(&page.entry(seal.key));
         let index = PoolFile { kind: PoolFileKind::Index, id: page.file };
         let map = backend.map_file(lease, index)?.ok_or(PoolError::NotFound)?;
         let bytes = map.as_ref().as_ref();
@@ -2207,7 +2230,7 @@ mod startup {
         let mut new = vec![u32::MAX; total as usize];
         for id in &mut order {
             let m = meta[*id as usize];
-            if m.raw_len == 0 { *id = m.alias_target; }
+            if !m.placed() { *id = m.alias_target; }
         }
         order.retain(|&id| id != u32::MAX && std::mem::replace(&mut new[id as usize], 0) == u32::MAX);
         if order.is_empty() || sealed && order.len() == prefix as usize { return Ok(None); }
@@ -2229,7 +2252,7 @@ mod startup {
                 pack_index.push(packs.len() as u32);
             }
         }
-        let raw = order[..count].iter().try_fold(0u64, |sum, &i| sum.checked_add(meta[i as usize].raw_len))
+        let raw = order[..count].iter().try_fold(0u64, |sum, &i| sum.checked_add(meta[i as usize].record_len()))
             .ok_or(PoolError::NoSpace)?;
         // Compressed output is kept until the PAL consumes its directory.
         // Budget the transient objects separately from the fixed cursors.
@@ -2242,7 +2265,20 @@ mod startup {
         if catalog.packs.contains_key(&id) { return Err(PoolError::Exists.into()); }
         let (startup, locations) = {
             let image = pool_index::MappedImage::open_verified(&map, &page.entry(seal.key), Some(&rewrite.columns.boot))?;
-            let resolver = Resolver::new(&image, rewrite.input.section(FastDataMap))?;
+            use crate::jit::pool_link;
+            let data = FastRows::decode(rewrite.input.section(FastDataMap))?;
+            let launch = rewrite.input.launch;
+            let stamps = launch.feature_stamps.iter().collect::<Result<Vec<_>, _>>()?;
+            let resolver = Resolver {
+                declarations: Resolver::declarations(image.boot.declarations.iter().map(|(t, k, b)| (*t, *k, &b[..])))?,
+                files: image.site_files().collect(),
+                slot: &|key| image.slot(&key)?.map(|old| rewrite.slot(old)).transpose(),
+                import: &|key| image.boot.imports.binary_search_by_key(&key, |(k, _)| *k).ok().map(|i| i as u32),
+                desc: &|key| pool_link::image_desc(&image, key, false).map_err(|_| invalid("startup descriptor"))?
+                    .ok_or(invalid("missing startup descriptor")),
+                path: &|file| pool_link::image_path(&image, file, false).map_err(|_| invalid("startup path")),
+                data_len: data.len(), data: &|i| data.get(i),
+            };
             let mut slots: Vec<_> = (0..count).collect();
             let source = |i: usize| rewrite.columns.meta[rewrite.order[i] as usize];
             slots.sort_unstable_by_key(|&i| {
@@ -2262,9 +2298,13 @@ mod startup {
                     reader = Some((m.pack_idx, SourcePack::open(map, p)?));
                 }
                 let loc = FrameLocator { pack_id: file.id, frame_id: u64::from(m.frame_id),
-                    raw_offset: u64::from(m.raw_off), raw_len: m.raw_len };
+                    raw_offset: u64::from(m.raw_off), raw_len: m.record_len() };
                 let bytes = reader.as_mut().unwrap().1.read(d.object_id, loc, room, cancel)?;
-                bodies[slot] = resolver.encode(&rewrite, slot as u32, std::mem::take(&mut winners[slot]), &bytes)?;
+                let old = rewrite.order[slot];
+                let mode = relax_pool_wire::LoweringMode::from_u8(image.boot.traits[old as usize] & image::FastBootPlan::MODE)?;
+                let record = StampedFnRecord::decode_as(&bytes, d.object_id, d.family, d.cert_digest, cert::sha)?;
+                bodies[slot] = resolver.encode(slot as u32, std::mem::take(&mut winners[slot]), d, rewrite.remap(old)?,
+                    mode, launch.profile_gen(old)?, launch.head.sealed_inputs, &stamps, record)?;
             }
             drop((reader, winners));
             pool_pack::stage_sealed_pack(backend, stage, id, count as u32, &mut |slot| {

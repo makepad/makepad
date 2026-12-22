@@ -2007,12 +2007,18 @@ fn script_units(bs: &BuildScript, raw: &[RawUnit], rewrite: Option<&noop::Rewrit
     // build-dependency. Use the same source set for cache lookup and replay.
     // A rewritten root is self-contained by construction (no modules,
     // paths or includes). Its source above is exactly what the child sees.
-    let dirs = seen.iter().map(|&i| &raw[i]).filter(|u| u.path_source || u.registry)
-        .map(|u| u.pkg.0.as_str()).chain(rewrite.is_none().then_some(pkg_dir.as_str()))
-        .filter(|d| !d.is_empty()).collect::<std::collections::BTreeSet<_>>();
+    // The script's own package adds the files the script names, not its library's: an
+    // edit of the library neither runs the script again nor moves its OUT_DIR, which is
+    // part of the crate's identity. A script that does not name them all adds the package.
+    let mut dirs = seen.iter().map(|&i| &raw[i]).filter(|u| u.path_source || u.registry)
+        .map(|u| u.pkg.0.as_str()).filter(|d| !d.is_empty()).collect::<std::collections::BTreeSet<_>>();
+    let own = (rewrite.is_none() && !pkg_dir.is_empty() && !dirs.contains(pkg_dir.as_str()))
+        .then(|| crate::srchash::root_files(std::path::Path::new(&pkg_dir), std::path::Path::new(&bs.src_path)));
+    if let Some(None) = own { dirs.insert(&pkg_dir); }
     let mut sources = Vec::new();
-    for dir in dirs {
-        for (_, path) in crate::srchash::compiled_files(std::path::Path::new(dir)) {
+    for files in dirs.into_iter().map(|dir| crate::srchash::compiled_files(std::path::Path::new(dir)).into_iter().map(|(_, path)| path).collect())
+        .chain(own.flatten()) {
+        for path in files {
             let path = crate::vfs::normalize_path(&path.to_string_lossy());
             h = fnv(crate::dirs::anchored(&path).as_bytes(), h);
             if let Ok(bytes) = crate::vfs::read(&path) {

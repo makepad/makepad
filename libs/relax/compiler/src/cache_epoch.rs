@@ -21,22 +21,22 @@ pub use relax_backend::rir::{IrFeature, IrFeatureMask};
 
 pub const STORE_FORMAT_VERSION: u32 = 3;
 pub const RUNTIME_ABI_EPOCH: u32 = 1;
-pub const CORRECTNESS_EPOCH_COMMON: u32 = 3;
+pub const CORRECTNESS_EPOCH_COMMON: u32 = 6;
 pub const CORRECTNESS_EPOCH_X86_64: u32 = 2;
 pub const CORRECTNESS_EPOCH_AARCH64: u32 = 1;
-pub const OPT_EPOCH_COMMON: u32 = 2;
+pub const OPT_EPOCH_COMMON: u32 = 5;
 pub const OPT_EPOCH_X86_64: u32 = 1;
-pub const OPT_EPOCH_AARCH64: u32 = 1;
+pub const OPT_EPOCH_AARCH64: u32 = 3;
 pub const FRONT_LAYOUT_EPOCH: u32 = 2;
 /// The global function pool's (v2) producer contract: the immutable dispatch its bodies are built
 /// for, the checked code publication its receivers run them after, and the pool wire schemas.
 /// Every v2 family key and app seal names it (codegen_id::pool_abi).
-pub const POOL_ABI_EPOCH: u32 = 8;
+pub const POOL_ABI_EPOCH: u32 = 9;
 /// The MakepadOS kernel PAL a v2 producer and receiver for MakepadOS are built against (os/abi
 /// KERNEL_PAL_VERSION; v20 added checked code publication and the pool's Store protocol, v21
 /// the digest of the resident image, v22 vm_mincore page-residency queries, v23 streamed pool file
-/// staging).
-pub const MAKEPADOS_PAL_VERSION: u32 = 23;
+/// staging, v24 the network card's link speed, v25 source-patch answers with text).
+pub const MAKEPADOS_PAL_VERSION: u32 = 25;
 
 /// Indexed by IrFeature. Keep these out of the global codegen identity. A
 /// producer and consumer compare only the bits actually used by each body.
@@ -130,3 +130,24 @@ mod codegen_id_tests;
 //             of 256-bit vbroadcastsd when splatting an f64 into Cls::V256.
 // 2026-12-19  CORRECTNESS_EPOCH_COMMON 2 -> 3: O3 full unroll (unroll_const_loops) no longer restarts at its initial
 //             value a counter that an enclosing loop carries into the next entry of the unrolled loop.
+// 2026-12-20  MAKEPADOS_PAL_VERSION 23 -> 24: net_link_mbps gives the network card's link speed, which
+//             paces TCP. POOL_ABI_EPOCH unchanged: the pool's bytes are the same.
+// 2026-12-21  CORRECTNESS_EPOCH_COMMON 3 -> 4 for destination forwarding across conditional copies
+//             and accesses through retained pointers. These copies carry no dedicated feature bit.
+// 2026-12-21  OPT_EPOCH_COMMON 2 -> 3 for switch frequencies and transitive O3 cache preparation.
+// 2026-12-21  MAKEPADOS_PAL_VERSION 24 -> 25: ota_patch_reply answers a source patch with text (the
+//             edit's diagnostics). POOL_ABI_EPOCH unchanged: the pool's bytes are the same.
+// 2026-12-21  CORRECTNESS_EPOCH_COMMON 4 -> 5 for signed overflow tests with mixed-width masks.
+//             The arithmetic and bitwise operations have no separate feature bit.
+// 2026-12-21  OPT_EPOCH_COMMON 3 -> 4 for frame coloring and word overflow selection.
+// 2026-12-21  OPT_EPOCH_AARCH64 1 -> 2 for field extraction, shifted logic and paired copies.
+// 2026-12-22  OPT_EPOCH_AARCH64 2 -> 3 for paired save cells and late frames.
+// 2026-12-21  CORRECTNESS_EPOCH_COMMON 5 -> 6: core accessors, iterator loops and visible closures lower
+//             directly in their caller, raw Vec/VecDeque and pointer operations share one slot, and drop
+//             glue names closed TyKind::Shape types structurally. The slots a key reaches and the RIR it
+//             lowers to change. POOL_ABI_EPOCH unchanged: no wire schema changed and shape keys are not
+//             stored; pool_abi takes this epoch through the codegen id.
+// 2026-12-22  POOL_ABI_EPOCH 8 -> 9: function records no longer repeat the name and reload edges their page
+//             and certificate hold, and an image page (schema 4) can name a record stored for another
+//             function that matches in everything but its identity digests.
+// 2026-12-22  OPT_EPOCH_COMMON 4 -> 5 for deep inlining in precompiled O3 bodies.

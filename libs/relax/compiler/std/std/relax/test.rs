@@ -253,6 +253,22 @@ fn run_one(d: &Desc, fault: usize, reach: usize, verbose: bool, timed: bool) -> 
 /// worker retired after it).
 type Done = (usize, Outcome, Option<crate::time::Duration>, bool);
 
+// A domain worker can exit without unwinding its Rust frames. Its thread
+// locals still run before the host releases the thread registration.
+struct LiveResult(crate::cell::Cell<Option<(usize, mpsc::Sender<Done>)>>);
+
+impl Drop for LiveResult {
+    fn drop(&mut self) {
+        if let Some((i, tx)) = self.0.take() {
+            let _ = tx.send((i, Outcome::Failed(Some(String::from("test thread exited without a result"))), None, false));
+        }
+    }
+}
+
+thread_local! {
+    static LIVE_RESULT: LiveResult = const { LiveResult(crate::cell::Cell::new(None)) };
+}
+
 /// The runtime's hook between two tests on a pooled worker (jit::relax_test_reset_tls): 0 counts
 /// the threads the next test starts; 1 destroys the test's thread-locals and starts them again
 /// from their initial values, answering bit 0: retire the worker, bit 1: a thread-local's
@@ -493,13 +509,15 @@ fn run(t: &mut Tests, opts: &Opts, descs: Arc<Vec<Desc>>, filtered_out: usize) -
                 run_one(&d[i], fault, reach, verbose, timed)
             };
             // A panic before recording must finish the run with unknown reach.
-            let (o, time) = if live {
-                match crate::panic::catch_boundary(crate::panic::AssertUnwindSafe(run)) {
+            let (tx, (o, time)) = if live {
+                LIVE_RESULT.with(|slot| slot.0.set(Some((i, thread_tx))));
+                let result = match crate::panic::catch_boundary(crate::panic::AssertUnwindSafe(run)) {
                     Ok(r) => r,
                     Err(_) => (Outcome::Failed(Some(String::from("test thread panicked outside the test body"))), None),
-                }
-            } else { run() };
-            let _ = thread_tx.send((i, o, time, false));
+                };
+                (LIVE_RESULT.with(|slot| slot.0.take().unwrap().1), result)
+            } else { (thread_tx, run()) };
+            let _ = tx.send((i, o, time, false));
         });
         if let Some(launched) = launched { spawn_ms += launched.elapsed().as_secs_f64() * 1000.0; }
         match h {

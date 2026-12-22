@@ -103,13 +103,30 @@ impl Codec for crate::consts::Const {
     }
     fn get(r: &mut Decode<'_>) -> Option<Self> { Some(Self(u32::get(r)?)) }
 }
+// Shape types only occur in codegen. A semantic walk hashes their
+// representation, but collected typeck results cannot refer to a unit's plans.
+impl Codec for ShapeId {
+    fn put(&self, w: &mut Vec<u8>) {
+        let types = SEMANTIC.with(|s| s.borrow().as_ref().expect("codegen type in typeck image").types);
+        // SAFETY: with_semantic_ids holds the borrow for the duration of this walk.
+        let words = unsafe { &*types }.shape_words(*self);
+        words.len().put(w);
+        for x in words { x.put(w); }
+        match self.drop {
+            shape::ShapeDrop::None => 0u8.put(w),
+            shape::ShapeDrop::Glue(ty) => { 1u8.put(w); ty.put(w); }
+            shape::ShapeDrop::Plan(_, [lo, hi]) => { 2u8.put(w); lo.put(w); hi.put(w); }
+        }
+    }
+    fn get(_: &mut Decode<'_>) -> Option<Self> { None }
+}
 crate::collected_enum!(TyKind;
     0 => Bool, 1 => Char, 2 => Str, 3 => Int(p), 4 => Float(p), 5 => Never,
     6 => Tuple(v), 7 => Array(t,n), 8 => Slice(t), 9 => Ref(m,t,r), 10 => Ptr(m,t),
     11 => Adt(d,v,r), 12 => FnPtr(v,t,h,n), 13 => FnDef(d,v,r), 14 => Param(n),
     15 => Infer(n), 16 => Closure(f,e,c), 17 => Alias(r,a),
     18 => Dyn(d,v,b,a,r,n,auto), 19 => Const(n), 20 => Foreign(d),
-    21 => Error, 22 => Bound(n,b), 23 => Placeholder(p), 24 => IntVar(n), 25 => FloatVar(n));
+    21 => Error, 22 => Bound(n,b), 23 => Placeholder(p), 24 => IntVar(n), 25 => FloatVar(n), 26 => Shape(id));
 impl Codec for RegionScope {
     fn put(&self, w: &mut Vec<u8>) {
         match self {

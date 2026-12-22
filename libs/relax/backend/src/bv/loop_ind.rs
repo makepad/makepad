@@ -273,11 +273,7 @@ struct Clock {
 impl Clock {
     /// The budget of the next proof: what is left of the deadline
     fn left(&self) -> Result<ProofBudget, &'static str> {
-        let used = self.start.elapsed();
-        if used >= self.budget.deadline {
-            return Err("the deadline passed");
-        }
-        Ok(ProofBudget { deadline: self.budget.deadline - used, ..self.budget })
+        self.budget.left(self.start).ok_or("the deadline passed")
     }
 }
 
@@ -944,8 +940,12 @@ fn enter(s: &Shape, f: &Func, dag: &mut Dag, lifted: &Lifted, imp: &mut Import, 
     for (k, p) in s.abi.params.iter().enumerate() {
         let reg = f.params[k];
         match (p.class, s.locs[k]) {
-            (NativeClass::Int { signed, .. }, Loc::Gpr(g)) => {
+            (NativeClass::Int { bits, signed }, Loc::Gpr(g)) => {
                 let Val::Bits(x) = st.gpr[g] else { return Err("an argument register holds a pointer") };
+                // passed extended: the bits above it are its own, on both sides
+                let low = dag.mk_extract(x, 0, bits as u16);
+                let x = if signed { dag.mk_sext(low, 64) } else { dag.mk_zext(low, 64) };
+                st.gpr[g] = Val::Bits(x);
                 imp.vars.insert(lifted.var(reg)?, x);
                 if let Some((lo, hi)) = p.range {
                     let (l, h) = (dag.mk_const(64, lo as u64 as u128), dag.mk_const(64, hi as u64 as u128));
@@ -2236,6 +2236,22 @@ mod tests {
         assert_ne!(ce.expected_hex, ce.actual_hex);
         let NativeVerifyResult::Counterexample(ce) = check(&f, &add(false, true), &abi, budget()) else { panic!("a lost callee-saved register is refuted: {}", notes()) };
         assert!(ce.actual_hex.contains("callee-saved"), "{:?}", ce);
+    }
+
+    /// A u8 parameter's register holds it zero-extended, so masking it changes nothing; the same
+    /// code is refuted when the contract says i8
+    #[test]
+    fn a_narrow_parameter_arrives_extended() {
+        let mut f = Func::new("id".to_string(), 0);
+        let a = f.vreg(Cls::I);
+        f.params = vec![a];
+        f.rets = vec![Cls::I];
+        let b0 = f.block();
+        put(&mut f, b0, Vec::new(), Term::Ret(vec![a]));
+        let low_byte = if cfg!(target_arch = "aarch64") { "and x0, x0, #0xff\nret\n" } else { "movzx eax, dil\nret\n" };
+        let abi = |signed| NativeAbi { params: vec![NativeParam { class: NativeClass::Int { bits: 8, signed }, ..int("a") }], ret: Some(NativeClass::Int { bits: 64, signed }) };
+        assert_eq!(check(&f, low_byte, &abi(false), budget()), NativeVerifyResult::ProvedFull, "{}", notes());
+        assert!(matches!(check(&f, low_byte, &abi(true), budget()), NativeVerifyResult::Counterexample(_)));
     }
 
     #[test]

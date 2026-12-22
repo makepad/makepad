@@ -22,6 +22,8 @@ name = "wasm_size_execution"
 required-features = ["cross-backends"]
 
 [dependencies]
+# the verify_sem counts printed as the process ends
+makepad-core-util = { path = "../../core_util", version = "0.1.0" }
 makepad-thread-local = { path = "../../thread_local", version = "1.0.0" }
 # RelaxHints (a `Func`'s hints)
 relax-base = { workspace = true }

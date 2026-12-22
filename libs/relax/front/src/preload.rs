@@ -301,6 +301,9 @@ struct PoolState {
 pub struct Pool {
     cfgs: Arc<CfgSlots>,
     pub demand_plan: Option<Arc<DemandPlan>>,
+    /// The outline of a load without a demand plan (every file is parsed), made when a file calls a
+    /// macro the raw scan lacks (`outline_plan`).
+    outline: std::sync::OnceLock<DemandPlan>,
     /// A collected prefix can reuse a completed plan for the entire graph.
     plan_offset: usize,
     contexts: Vec<Arc<crate::source_context::Context>>,
@@ -379,18 +382,30 @@ impl Pool {
         st.scans.insert((ci, st.scan_seq), key);
     }
 
-    /// The demand plan's outline macro definitions of crate `ci` (PendingPlan::outline_macros).
+    /// The plan whose outline has the definitions and imports macro expansions write: the load's
+    /// demand plan, or one made for the outline alone (once) when the load has none.
+    fn outline_plan(&self) -> &DemandPlan {
+        match &self.demand_plan {
+            Some(plan) => plan,
+            None => self.outline.get_or_init(|| {
+                let slots = self.cfgs.clone();
+                DemandPlan::new_streaming(&self.crates, self.contexts.clone(), 0, Arc::new(move || slots.wait()))
+            }),
+        }
+    }
+
+    /// The outline macro definitions of crate `ci` (PendingPlan::outline_macros).
     pub(crate) fn outline_macros(&self, ci: u32) -> Option<Vec<MacroRef>> {
-        self.demand_plan.as_ref()?.outline_macros(ci as usize + self.plan_offset)
+        self.outline_plan().outline_macros(ci as usize + self.plan_offset)
     }
     /// The program's image sink (Program::front_sink), before its first start_parsing.
     pub fn set_sink(&self, sink: Arc<dyn crate::parser::ImageSink>) {
         let _ = self.sink.set(sink);
     }
 
-    /// The demand plan's outline of crate `ci`: its expansion-made imports (PendingPlan::outline_expansions).
+    /// The outline of crate `ci`: its expansion-made imports (PendingPlan::outline_expansions).
     pub(crate) fn outline_expansions(&self, ci: u32) -> Option<Arc<crate::fxhash::HashMap<(String, String), Vec<crate::macros::ExpUse>>>> {
-        self.demand_plan.as_ref()?.outline_expansions(ci as usize + self.plan_offset)
+        self.outline_plan().outline_expansions(ci as usize + self.plan_offset)
     }
     /// Set queued jobs' scope; entering the crate replaces an early snapshot with the loader's.
     pub fn start_parsing(&self, ci: u32, table: Arc<MacroTable>) {
@@ -1981,7 +1996,7 @@ fn start_with_contexts_plan(sess: &std::sync::Arc<crate::Session>, crates: Vec<P
         }
         Pool::enqueue_root(&mut st, ci, c);
     }
-    let pool = Arc::new(Pool { cfgs, demand_plan, plan_offset, contexts, crates, parse: jobs >= 2, previous, sink: std::sync::OnceLock::new(), st: Mutex::new(st), cv: Condvar::new() });
+    let pool = Arc::new(Pool { cfgs, demand_plan, outline: std::sync::OnceLock::new(), plan_offset, contexts, crates, parse: jobs >= 2, previous, sink: std::sync::OnceLock::new(), st: Mutex::new(st), cv: Condvar::new() });
     if let Some(plan) = &pool.demand_plan {
         let weak = Arc::downgrade(&pool);
         plan.on_early_publish(move || {

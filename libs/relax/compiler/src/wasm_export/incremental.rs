@@ -205,12 +205,13 @@ fn remap(u: &Unit, f: &mut Func, ids: &[(u32, u128)]) -> Option<()> {
 // outer scheduler reads must stay identical, including edge order.
 fn shape(id: u32, f: &Func) -> u128 {
     let mut h = Sip128::new();
-    graph::prices(id, f).hash(&mut h);
+    let (price, depth) = graph::classify(id, f);
+    price.hash(&mut h);
     for p in &f.params { f.vregs[p.0 as usize].hash(&mut h); }
     (&f.rets, f.sret.is_some(), &f.cabi).hash(&mut h);
-    for i in f.blocks.iter().flat_map(|b| &b.insts) {
+    for (bi, i) in f.blocks.iter().enumerate().flat_map(|(bi, b)| b.insts.iter().map(move |i| (bi, i))) {
         match i {
-            Inst::Call(Callee::Fn(t), ..) => (0u8, t).hash(&mut h),
+            Inst::Call(Callee::Fn(t), ..) => (0u8, t, depth.get(bi).is_some_and(|d| *d != 0)).hash(&mut h),
             Inst::Call(Callee::CFn(t, _), ..) => (1u8, t).hash(&mut h),
             Inst::FnAddr(_, t) => (2u8, t).hash(&mut h),
             Inst::Addr(_, s) => (3u8, s).hash(&mut h),
@@ -315,10 +316,12 @@ impl Cache {
             };
             append(&self.saved)?;
             append(&self.steps)?;
+            let ticker = Ticker::new("snapshot", graph.order.len());
             for &id in &graph.order {
                 let body = &graph.nodes[id as usize].as_ref().unwrap().bytes;
                 append(&(body.len() as u64).to_le_bytes())?;
                 append(body)?;
+                ticker.tick();
             }
             writer.flush()?;
             drop(writer);
@@ -339,8 +342,8 @@ impl Cache {
 
 // Keep the exact versions offered to this caller, including negative
 // lookups. A higher-level caller can depend on multiple inline levels.
-pub(super) fn step(id: u32, before: &[u8], after: &Func, reads: &[(u32, bool)],
-    attrs: &[u8], nodes: &[Option<graph::Node>], sites: usize) -> Vec<u8> {
+pub(super) fn step(id: u32, before: &[u8], after: &Func, reads: &[(u32, Option<u8>)],
+    nodes: &[Option<graph::Node>], sites: usize) -> Vec<u8> {
     let mut out = vec![1];
     id.put(&mut out);
     write_bytes(&mut out, before);
@@ -351,9 +354,9 @@ pub(super) fn step(id: u32, before: &[u8], after: &Func, reads: &[(u32, bool)],
         if !seen.insert(c) { continue; }
         true.put(&mut out);
         c.put(&mut out);
-        available.put(&mut out);
-        if available {
-            attrs[c as usize].put(&mut out);
+        available.is_some().put(&mut out);
+        if let Some(attr) = available {
+            attr.put(&mut out);
             write_bytes(&mut out, &nodes[c as usize].as_ref().unwrap().bytes);
         }
     }
@@ -361,7 +364,7 @@ pub(super) fn step(id: u32, before: &[u8], after: &Func, reads: &[(u32, bool)],
     out
 }
 
-fn replay_steps(p: &mut &[u8], options: &crate::options::Options, changed: &mut HashMap<u32, Func>, ro: RoReader) -> Option<()> {
+fn replay_steps(p: &mut &[u8], options: &crate::options::Options, opts: &StaticWasmOptions, changed: &mut HashMap<u32, Func>, ro: RoReader) -> Option<()> {
     loop {
         match u8::get(p)? {
             0 => {
@@ -400,7 +403,7 @@ fn replay_steps(p: &mut &[u8], options: &crate::options::Options, changed: &mut 
                 let n = relax_codegen::opt::inline_calls_with_objective(options, &mut f, id, &get, &|_| true,
                     &graph::limits(), OptObjective::SizeCompressed).len();
                 if missed.get() || n != sites as usize { return None; }
-                if n != 0 { optimize_body(options, ro, &mut f, OptObjective::SizeCompressed); }
+                if n != 0 { optimize_static_body(options, ro, &mut f, opts); }
                 if shape(id, &f) != expected { return None; }
                 changed.insert(id, f);
             }
@@ -533,6 +536,7 @@ impl Cache {
     pub(super) fn try_link(&self, u: &mut Unit, opts: &StaticWasmOptions, diagnostics: Option<&CompactDiagnostics>,
         phase: impl Fn(&str)) -> Option<wasm::Output> {
         let bytes = std::fs::read(&self.path).ok()?;
+        phase("cache read");
         let (data, trailer) = bytes.split_at_checked(bytes.len().checked_sub(24)?)?;
         let mut trailer = trailer;
         let size = usize::try_from(u64::get(&mut trailer)?).ok()?;
@@ -580,7 +584,7 @@ impl Cache {
             let mut pending = Pending { id: slot, body: Some(body), lowered: None, retry: false };
             lower_checked(u, &mut pending, opts, diagnostics);
             let mut f = pending.lowered?.ok()?;
-            optimize_body(&u.prog.session.options, super::super::ro_reader(u), &mut f, opts.opt_objective);
+            optimize_static_body(&u.prog.session.options, super::super::ro_reader(u), &mut f, opts);
             remap(u, &mut f, &refs)?;
             phase("cache references");
             if shape(id, &original) != shape(id, &f) { return None; }
@@ -592,35 +596,48 @@ impl Cache {
         }
         let witness = Witness::start(answers.into_iter().collect())?;
         let ro = RoReader::new(replay, 0);
-        replay_steps(&mut p, &u.prog.session.options, &mut changed, ro)?;
+        let options = &u.prog.session.options;
+        replay_steps(&mut p, options, opts, &mut changed, ro)?;
         if self.trace { eprintln!("wasm replayed {} changed bodies including inliners", changed.len()); }
         phase("cache inline");
         let exports = Vec::<(String, u32)>::get(&mut p)?;
         let order = Vec::<u32>::get(&mut p)?;
         let mut bodies = Vec::with_capacity(order.len());
         for &id in &order { bodies.push((id, read_bytes(&mut p)?, None)); }
+        let ticker = Ticker::new("reuse", order.len());
         wasm::parallel_mut(&mut bodies, wasm::jobs(), |_, (_, data, body)| {
             *body = Func::get(data).map(Box::new);
+            ticker.tick();
         });
-        let mut funcs: BTreeMap<u32, Box<Func>> = bodies.into_iter().map(|(id, _, f)|
-            Some((id, changed.remove(&id).map(Box::new).unwrap_or(f?)))).collect::<Option<_>>()?;
+        let config = loop_opt::Config::new(u);
+        let mut funcs: BTreeMap<u32, Box<Func>> = bodies.into_iter().map(|(id, _, f)| {
+            let old = f?;
+            let Some(mut edited) = changed.remove(&id) else { return Some((id, old)) };
+            if graph::classify(id, &edited).0.optimize { config.apply(options, &mut edited, ro); }
+            // Loop folding may change the symbol or callback set after the inline replay.
+            if shape(id, &edited) != shape(id, &old) { return None; }
+            Some((id, Box::new(edited)))
+        }).collect::<Option<_>>()?;
         let keep = Vec::<u32>::get(&mut p)?.into_iter().collect();
         phase("cache bodies");
-        let options = &u.prog.session.options;
-        super::super::abi_opt::promote(&mut funcs, &keep, 2, 3, |f| optimize_body(options, ro, f, opts.opt_objective));
+        promote(options, opts, &mut funcs, &keep, ro);
         phase("cache abi");
         if u128::get(&mut p)? != layout(&order, &funcs) { return None; }
         let mut module = new_module(opts);
         if opts.custom_sections { super::super::sections::emit(u, &mut module).ok()?; }
         u.flush_query_errors(true);
         if !u.errors.is_empty() { return None; }
+        let ticker = Ticker::new("cached-link", order.len());
         for &id in &order {
             funcs[&id].verify().ok()?;
             module.reserve_func(id);
+            ticker.tick();
         }
         for (name, id) in exports { module.export_func(id, &name); }
+        phase("cache data");
         let link = restore(&mut module, &mut p)?;
         drop(bytes);
+        loop_opt::lower_copies(&mut funcs, &link).ok()?;
         for (id, f) in funcs { module.add_owned_func(id, *f); }
         phase("cache place");
         let mut out = module.finish_with_ro(&u.prog.session.options, &link, Some(ro));

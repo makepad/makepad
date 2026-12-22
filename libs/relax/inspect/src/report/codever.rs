@@ -13,14 +13,17 @@ use crate::{json_str, short, Out, Req};
 pub(crate) fn cmd_code(req: &Req, out: &mut Out) {
     use std::sync::atomic::Ordering;
     let n = req.num("n", 10) as usize;
-    let total: u64 = crate::jit::code_growth().iter().map(|c| c.load(Ordering::Relaxed)).sum();
-    let mut by = Vec::new();
-    for k in 0..crate::jit::grow_names().len() {
-        by.push(format!("{} {:.2} MB / {} installs", crate::jit::grow_names()[k], crate::jit::code_growth()[k].load(Ordering::Relaxed) as f64 / 1048576.0, crate::jit::code_installs()[k].load(Ordering::Relaxed)));
+    let lease = crate::domain::current_lease().is_some();
+    if !lease {
+        let total: u64 = crate::jit::code_growth().iter().map(|c| c.load(Ordering::Relaxed)).sum();
+        let mut by = Vec::new();
+        for k in 0..crate::jit::grow_names().len() {
+            by.push(format!("{} {:.2} MB / {} installs", crate::jit::grow_names()[k], crate::jit::code_growth()[k].load(Ordering::Relaxed) as f64 / 1048576.0, crate::jit::code_installs()[k].load(Ordering::Relaxed)));
+        }
+        out.line(&format!("code installed {:.2} MB (append-only, never freed): {}", total as f64 / 1048576.0, by.join(", ")));
     }
-    out.line(&format!("code installed {:.2} MB (append-only, never freed): {}", total as f64 / 1048576.0, by.join(", ")));
     let up = crate::jit::current_unit();
-    if !up.is_null() {
+    if !lease && !up.is_null() {
         out.line(&crate::jit::window_line(unsafe { &*up }));
         // what the lean point said: the window then, and the slots with the most versions
         if let Some(report) = crate::jit::lean_report(unsafe { &*up }) {
@@ -29,17 +32,20 @@ pub(crate) fn cmd_code(req: &Req, out: &mut Out) {
             }
         }
     }
-    out.line(&crate::invalid::stats_line());
+    if !lease { out.line(&crate::invalid::stats_line()); }
     if up.is_null() {
         return;
     }
     let r = crate::owner::call_within(crate::owner::Class::Job, 10_000, move || {
         let u = unsafe { &*up };
         let (installs, top) = crate::jit::version_stats(u, n);
-        (u.fns.len(), installs, top.iter().map(|(ver, len, name)| format!("  {} versions  {} B now  {}", ver, len, name)).collect::<Vec<_>>())
+        (u.stats.code_bytes, u.stats.tier1_code_bytes, u.fns.len(), installs, top.iter().map(|(ver, len, name)| format!("  {} versions  {} B now  {}", ver, len, name)).collect::<Vec<_>>())
     });
     match r {
-        Some((slots, installs, lines)) => {
+        Some((bytes, o3, slots, installs, lines)) => {
+            if lease {
+                out.line(&format!("code installed {bytes} B in this lease, {o3} B at O3"));
+            }
             out.line(&format!("{} slots, {} versions in all (every install and rollback counts one)", slots, installs));
             if lines.is_empty() {
                 out.line("no fn has more than one version");
@@ -50,6 +56,7 @@ pub(crate) fn cmd_code(req: &Req, out: &mut Out) {
                 }
             }
         }
+        None if lease => out.err("the compiler owner is busy"),
         None => out.line("(top fns: the owner is busy; counts above are current)"),
     }
 }
@@ -215,6 +222,10 @@ pub(crate) fn cmd_tier(req: &Req, out: &mut Out) {
         return out.err("no running unit");
     }
     let qq = q.clone();
+    let slot = qq.strip_prefix('@').filter(|s| s.parse::<u32>().is_ok()).map(|s| format!("S{}", s));
+    if let Err(e) = crate::instrument::name_targets(slot.as_deref().unwrap_or(&qq), 16) {
+        return out.err(&e);
+    }
     // on the owner: the targets, the old pins gone, the o1 pin's rebuilds; for o3 the slots to build
     let r = crate::owner::call_within(crate::owner::Class::Program, 30_000, move || -> Result<(Vec<String>, Vec<u32>), String> {
         let _kept = crate::zone_alloc::kept();
@@ -251,7 +262,8 @@ pub(crate) fn cmd_tier(req: &Req, out: &mut Out) {
         };
         for (n, what) in old {
             let owner = crate::patches::Owner::Pin(n);
-            let slots = crate::patches::owner_slots(owner);
+            // SAFETY: the owner holds the selected unit through removal.
+            let slots = unsafe { crate::patches::owner_slots(&*up, owner) };
             unsafe { crate::patches::remove_owner(up, owner) };
             let u = unsafe { &*up };
             rows.push(format!("{{\"unpinned\":\"pin{}\",\"was\":{},\"slots\":[{}]}}", n, json_str(&what), slots.iter().map(|s| installed_json(u, s.0)).collect::<Vec<_>>().join(",")));
@@ -277,7 +289,8 @@ pub(crate) fn cmd_tier(req: &Req, out: &mut Out) {
                     }
                 }
                 rows.extend(unsafe { cover_inliners(up, owner, &found, true) });
-                let mut slots = crate::patches::owner_slots(owner).into_iter().map(|s| s.0).collect::<Vec<u32>>();
+                // SAFETY: the owner is still serving this synchronous pin.
+                let mut slots = unsafe { crate::patches::owner_slots(&*up, owner) }.into_iter().map(|s| s.0).collect::<Vec<u32>>();
                 slots.extend(ids.iter().copied());
                 slots.sort_unstable();
                 slots.dedup();

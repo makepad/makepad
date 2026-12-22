@@ -12,7 +12,7 @@ use relax_session::{options::{CheckTarget, CpuFeatures}, Options};
 use std::borrow::Cow;
 use std::collections::{BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex};
-use super::o3_baseline::{calls_in, calls_slot, frame_fits, Snap, PRECOMPILE_DEPTH};
+use super::o3_baseline::{calls_in, calls_slot, frame_fits, Snap};
 use crate::owner::{self, Class};
 use super::x64 as host_isa;
 use crate::cache::{pool_pack, pool_publish, pool_record::{FrontRecord, UnlinkedEncoding, UnlinkedOutput, WaveBytes}};
@@ -251,15 +251,14 @@ impl TargetPool {
     }
 }
 
-const PRECOMPILE_INLINE_CAP: usize = 24;
-
-/// Share a bounded snapshot between the loop calls and their children.
-fn snapshot_cap(direct: usize) -> usize {
-    direct.saturating_mul(2).clamp(PRECOMPILE_INLINE_CAP, 96)
-}
-// Look one edge beyond the inline depth to distinguish a wrapper ending
-// in a leaf from one which would just trade one dispatch for another.
-const SNAPSHOT_DEPTH: usize = PRECOMPILE_DEPTH + 1;
+/// Callees a snapshot offers beyond the direct ones, and how many call levels it follows.
+const SNAPSHOT_CALLEES: usize = 256;
+const SNAPSHOT_DEPTH: usize = 16;
+/// Raw RIR a callee over its own limit may have and still be offered, when it simplifies to
+/// SIMPLIFIED instructions (SIMPLIFIED_HINTED with an explicit `#[inline]`).
+const SIMPLIFY_RAW: usize = 600;
+const SIMPLIFIED: usize = 60;
+const SIMPLIFIED_HINTED: usize = 120;
 const INLINE_SHARDS: usize = 16;
 const INLINE_NODE_BYTES: u64 = 192;
 const RESIDENT_INLINE_BYTES: u64 = 32 << 20;
@@ -280,6 +279,18 @@ fn calls(f: &Func) -> impl Iterator<Item = u32> + '_ {
     hot_blocks(f).flat_map(|(_, b)| calls_in(b))
 }
 
+/// Formatting is cold by its name alone (`is_cold_name`: `::fmt`, `fmt::`, float printing), for
+/// speculation; labels, serializers and logs run it every frame, so the precompile builds it at O3.
+/// `#[cold]`, diverging, panic and abort fns stay cold.
+fn cold_for_precompile(u: &super::Unit, id: u32) -> bool {
+    if matches!(u.fns[id as usize].key(), super::FnKey::Inst(d, _) if super::is_cold_def(&u.prog, &u.tcx, *d)) { return true; }
+    let mut name = u.fns[id as usize].name().to_string();
+    for format in ["::fmt", "fmt::", "::exact_to_string", "StackBuf::finish"] {
+        name = name.replace(format, "::");
+    }
+    super::is_cold_name(&name)
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum InlineScope { Cold, Off, Core, All }
 
@@ -290,7 +301,7 @@ impl InlineScope {
             || crate::sandbox::is_sandboxed_slot(u, id)
         { return Self::Off; }
         let opts = &u.session.options;
-        if super::is_cold_fn(u, id) {
+        if cold_for_precompile(u, id) {
             return if super::skip_cold_o3(u, id) { Self::Cold } else { Self::Off };
         }
         // Only a desktop receiver can promote these through the call stub.
@@ -324,9 +335,6 @@ struct InlineEntry {
     /// An oversized callee may still need standalone code. Such a
     /// lowering is consumed once and is never offered to the inliner.
     attrs: Option<u8>,
-    /// Offered folded (`aot_precompile_fold`): a copy's body only. The
-    /// slot's own build starts from its lowering, as on a cache miss.
-    folded: bool,
     bytes: u64,
     stamp: u64,
 }
@@ -346,11 +354,9 @@ struct InlineShard {
 }
 
 impl InlineShard {
-    fn reject(&mut self, id: u32, raw_only: bool) {
+    fn reject(&mut self, id: u32) {
         let n = id as usize / INLINE_SHARDS;
-        if let Some(bits) = self.rejected.get_mut(n / 32) {
-            *bits |= (if raw_only { 1 } else { 3 }) << (2 * (n % 32));
-        }
+        if let Some(bits) = self.rejected.get_mut(n / 64) { *bits |= 1 << (n % 64); }
     }
 }
 
@@ -360,13 +366,12 @@ struct InlineRirCache {
     shards: [Mutex<InlineShard>; INLINE_SHARDS],
     per_shard: u64,
     candidate_bytes: u64,
-    folds: [Mutex<()>; INLINE_SHARDS],
 }
 
 impl InlineRirCache {
     fn new(bytes: u64) -> Self {
         let per_shard = bytes / INLINE_SHARDS as u64;
-        // Two bits per slot (raw, folded) avoid repeatedly lowering large bodies
+        // A bit per slot avoids repeatedly lowering large bodies
         // without pushing useful entries through the LRU. Reserve 1/256 of
         // the budget. Slots outside the bitmap just repeat the check.
         let words = per_shard.min(DESKTOP_INLINE_BYTES / INLINE_SHARDS as u64) / (256 * 8);
@@ -377,21 +382,19 @@ impl InlineRirCache {
         // transient candidate still has its original eligibility limit.
         let candidate_bytes = per_shard.min(DESKTOP_INLINE_BYTES / INLINE_SHARDS as u64) - words * 8;
         let per_shard = per_shard.min(2 * PINNED_INLINE_BYTES / INLINE_SHARDS as u64);
-        Self { shards, per_shard, candidate_bytes, folds: Default::default() }
+        Self { shards, per_shard, candidate_bytes }
     }
 
     fn shard(&self, id: u32) -> std::sync::MutexGuard<'_, InlineShard> {
         self.shards[id as usize % INLINE_SHARDS].lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn get(&self, id: u32, loops: bool) -> Option<Option<InlineCallee>> {
+    fn get(&self, id: u32) -> Option<Option<InlineCallee>> {
         let mut shard = self.shard(id);
         let n = id as usize / INLINE_SHARDS;
-        let bit = 2 * (n % 32) + usize::from(loops);
-        if shard.rejected.get(n / 32).is_some_and(|bits| bits & (1 << bit) != 0) { return Some(None); }
+        if shard.rejected.get(n / 64).is_some_and(|bits| bits & (1 << (n % 64)) != 0) { return Some(None); }
         let InlineShard { entries, clock, hits, misses, .. } = &mut *shard;
         let Some(entry) = entries.get_mut(&id) else { *misses += 1; return None };
-        if entry.folded && !loops { return Some(None); }
         let Some(attrs) = entry.attrs else { return Some(None) };
         *hits += 1;
         if entry.stamp != 0 {
@@ -436,9 +439,10 @@ impl InlineRirCache {
     fn source(&self, id: u32) -> Option<Arc<Func>> {
         let mut shard = self.shard(id);
         let InlineShard { entries, lru, bytes, hits, misses, .. } = &mut *shard;
-        let Some(entry) = entries.get(&id).filter(|e| !e.folded) else { *misses += 1; return None };
+        // Inline candidates have already been simplified. The standalone
+        // build must start at the original lowering, even on a cache hit.
+        if entries.get(&id).is_none_or(|e| e.attrs.is_some()) { *misses += 1; return None; }
         *hits += 1;
-        if entry.attrs.is_some() { return Some(entry.raw.clone()); }
         let entry = entries.remove(&id).unwrap();
         *bytes -= entry.bytes;
         lru.remove(&(entry.stamp, id));
@@ -447,10 +451,18 @@ impl InlineRirCache {
     }
 
     fn insert(&self, id: u32, callee: Option<InlineCallee>) -> Option<InlineCallee> {
-        self.store(id, callee.map(|(raw, attrs)| (raw, Some(attrs))), false)
+        self.store(id, callee.map(|(raw, attrs)| (raw, Some(attrs))))
     }
 
-    fn store(&self, id: u32, mut body: Option<(Arc<Func>, Option<u8>)>, folded: bool) -> Option<InlineCallee> {
+    // Both targets price the simplified body, retaining its checked source
+    // digest. No other callee or read-only data participates in this pass.
+    fn prepare(&self, id: u32, mut f: Arc<Func>, attrs: u8, options: &Options) -> Option<InlineCallee> {
+        let cfg = relax_codegen::opt::OptCfg::from_options(options);
+        super::opt_pipeline(options, Arc::make_mut(&mut f), None, &cfg, true, false, &|_| false);
+        self.insert(id, Some((f, attrs)))
+    }
+
+    fn store(&self, id: u32, mut body: Option<(Arc<Func>, Option<u8>)>) -> Option<InlineCallee> {
         #[cfg(any(test, debug_assertions))]
         if let Some((raw, _)) = &body {
             assert_persistent(Arc::as_ptr(raw));
@@ -481,7 +493,7 @@ impl InlineRirCache {
         let room = self.per_shard - shard.rejected.len() as u64 * 8;
         let limit = self.candidate_bytes;
         if body.as_ref().is_none_or(|(_, attrs)| attrs.is_none()) || bytes > limit {
-            shard.reject(id, false);
+            shard.reject(id);
         }
         let (raw, attrs) = body.filter(|_| bytes <= limit)?;
         let callee = attrs.map(|a| (raw.clone(), a));
@@ -513,20 +525,21 @@ impl InlineRirCache {
         shard.lru.insert((stamp, id));
         shard.bytes += bytes;
         debug_assert!(shard.bytes <= self.per_shard);
-        shard.entries.insert(id, InlineEntry { raw, attrs, folded, bytes, stamp });
+        shard.entries.insert(id, InlineEntry { raw, attrs, bytes, stamp });
         callee
     }
 
-    // A straight-line miss says nothing about a loop's larger budget. Workers
-    // racing on a loop miss recheck both successful copies and rejected slots
-    // without holding the shard (or the program owner) across simplification.
-    fn fold(&self, id: u32, raw: Arc<Func>, attrs: u8, options: &Options) -> Option<InlineCallee> {
-        let _guard = self.folds[id as usize % INLINE_SHARDS].lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(hit) = self.get(id, true) { return hit; }
-        match super::aot_precompile_fold(&raw, options) {
-            Some(f) => self.store(id, Some((Arc::new(f), Some(attrs))), true),
-            None => self.store(id, Some((raw, None)), false),
+    /// Offer a body over its raw limit when its simplified size is small. One
+    /// refused may still need standalone code, which starts at its lowering.
+    fn simplify(&self, id: u32, mut raw: Arc<Func>, attrs: u8, options: &Options) -> Option<InlineCallee> {
+        use relax_codegen::opt;
+        let mut f = (*raw).clone();
+        super::opt_pipeline(options, &mut f, None, &opt::OptCfg::from_options(options), true, false, &|_| false);
+        if opt::inst_count(&f) <= if attrs & opt::ATTR_SRC_HINT != 0 { SIMPLIFIED_HINTED } else { SIMPLIFIED } {
+            return self.insert(id, Some((Arc::new(f), attrs)));
         }
+        Arc::make_mut(&mut raw).patch_flag = None;
+        self.store(id, Some((raw, None)))
     }
 
     fn candidate(&self, u: &super::Unit, id: u32, mut raw: Func, attrs: u8) -> Option<InlineCallee> {
@@ -553,52 +566,55 @@ impl InlineRirCache {
 
     /// Gather a breadth-first prefix in call order. Cache hits and misses
     /// have the same ordering, depth and distinct-slot budget.
-    fn snapshot(&self, scope: InlineScope, root: u32, raw: &Func, mut fill: impl FnMut(&mut [(u32, Option<InlineCallee>)], bool)) -> Snap {
+    fn snapshot(&self, scope: InlineScope, root: u32, raw: &Func, mut fill: impl FnMut(&mut [(u32, Option<InlineCallee>)])) -> Snap {
         if matches!(scope, InlineScope::Off | InlineScope::Cold) { return Snap::new(); }
         let mut walk = InlineSnapshot::new(root, raw);
         while walk.gather(self, root) {
-            if walk.needs_fill(scope) { fill(&mut walk.next, walk.loops); }
+            if walk.needs_fill(scope) { fill(&mut walk.next); }
             walk.accept(root);
         }
-        walk.finish()
+        walk.snap
     }
 }
 
 // One caller's breadth-first snapshot. A desktop worker can hand off the
 // missing callees between gather and accept and work on another caller.
 struct InlineSnapshot {
-    direct: Vec<u32>,
-    repeated: Vec<u32>,
-    seen: Vec<u32>,
-    snap: Vec<(u32, Arc<Func>, u8, std::ops::Range<usize>)>,
-    children: Vec<u32>,
+    seen: crate::fxhash::HashSet<u32>,
+    snap: Snap,
+    edges: Vec<u32>,
+    frontier: std::ops::Range<usize>,
+    setup: std::ops::Range<usize>,
+    child_start: usize,
     next: Vec<(u32, Option<InlineCallee>)>,
-    loops: bool,
     in_loop: bool,
     cap: usize,
     depth: usize,
-    start: usize,
 }
 
 impl InlineSnapshot {
     fn new(root: u32, raw: &Func) -> Self {
-        // A backward jump to a common return need not be a loop. Only
-        // repeated calls expand the budget beyond the first flat frontier.
         let depth = super::has_backedge(raw).then(||
             relax_backend::regalloc::loop_depths(raw, &relax_backend::regalloc::reachable(raw)));
-        let mut repeated = Vec::new();
-        let mut direct = Vec::new();
+        let mut direct = crate::fxhash::HashSet::default();
+        let mut seen = crate::fxhash::HashSet::default();
+        let mut edges = Vec::new();
+        let mut setup = Vec::new();
         for (i, b) in hot_blocks(raw) {
+            let repeated = depth.as_ref().is_some_and(|d| d[i] > 0);
             for id in calls_in(b).filter(|&id| id != root) {
-                if !direct.contains(&id) { direct.push(id); }
-                if depth.as_ref().is_some_and(|d| d[i] > 0) && !repeated.contains(&id) { repeated.push(id); }
+                if direct.insert(id) && !repeated { setup.push(id); }
+                if repeated && seen.insert(id) { edges.push(id); }
             }
-            if depth.is_none() && direct.len() >= PRECOMPILE_INLINE_CAP { break; }
         }
-        let loops = !repeated.is_empty();
-        let cap = if loops { snapshot_cap(direct.len()) } else { PRECOMPILE_INLINE_CAP };
-        Self { direct, repeated, seen: Vec::new(), snap: Vec::new(), children: Vec::new(), next: Vec::new(),
-            loops, in_loop: loops, cap, depth: 0, start: 0 }
+        let end = edges.len();
+        let loops = end != 0;
+        if loops { edges.extend(setup); } else { edges = setup; }
+        seen.clear();
+        let child_start = edges.len();
+        let frontier = 0..if loops { end } else { child_start };
+        Self { seen, snap: Vec::new(), edges, frontier, setup: end..child_start, child_start, next: Vec::new(),
+            in_loop: loops, cap: direct.len() + SNAPSHOT_CALLEES, depth: 0 }
     }
 
     fn needs_fill(&self, scope: InlineScope) -> bool {
@@ -606,80 +622,61 @@ impl InlineSnapshot {
     }
 
     fn gather(&mut self, inline: &InlineRirCache, root: u32) -> bool {
-        loop {
-            let Self { seen, next, cap, loops, snap, children, .. } = self;
-            // A rejected site does not consume one of the snapshot's slots.
-            // Limit each frontier to the remaining room, including misses.
-            let stop = (seen.len() + *cap - snap.len()).min(*cap * SNAPSHOT_DEPTH);
-            if self.depth < SNAPSHOT_DEPTH && seen.len() < stop {
-                let mut visit = |id| {
-                    if id != root && !seen.contains(&id) {
-                        seen.push(id);
-                        match inline.get(id, *loops) {
-                            Some(None) => {}
-                            hit => next.push((id, hit.flatten())),
-                        }
-                    }
-                    seen.len() == stop
-                };
-                if self.depth > 0 { snap[self.start..].iter().flat_map(|(.., edges)| children[edges.clone()].iter().copied()).any(&mut visit); }
-                else if self.in_loop { self.repeated.iter().copied().any(&mut visit); }
-                else { self.direct.iter().copied().any(&mut visit); }
-                if !next.is_empty() { return true; }
+        // Refused callees take no place, but looking at them must end too.
+        let limit = self.cap * 10;
+        while self.snap.len() < self.cap && self.seen.len() < limit {
+            // Resume this frontier before visiting children. A full batch
+            // can still leave room when some of its callees are refused.
+            for i in self.frontier.by_ref() {
+                let id = self.edges[i];
+                if id == root || !self.seen.insert(id) { continue; }
+                match inline.get(id) {
+                    Some(None) => {}
+                    hit => self.next.push((id, hit.flatten())),
+                }
+                if self.snap.len() + self.next.len() == self.cap || self.seen.len() == limit { break; }
+            }
+            if !self.next.is_empty() { return true; }
+            if self.depth + 1 < SNAPSHOT_DEPTH && self.child_start < self.edges.len() {
+                self.frontier = self.child_start..self.edges.len();
+                self.child_start = self.edges.len();
+                self.depth += 1;
+                continue;
             }
             // Complete the loop subtree first. Filling the first frontier
             // with setup calls can starve a repeated index of both children.
             if !self.in_loop { return false; }
             self.in_loop = false;
+            self.frontier = self.setup.clone();
+            self.child_start = self.edges.len();
             self.depth = 0;
         }
+        false
     }
 
     fn accept(&mut self, root: u32) {
-        self.start = self.snap.len();
         for (id, callee) in self.next.drain(..) {
             let Some((f, attrs)) = callee else { continue };
             if calls_slot(&f, root) { continue; }
-            let start = self.children.len();
-            self.children.extend(calls(&f));
-            let edges = start..self.children.len();
-            // Whatever a loop call reaches runs in the loop too.
-            let looped = self.in_loop || self.repeated.contains(&id);
-            if attrs & (relax_codegen::opt::ATTR_ALWAYS | relax_codegen::opt::ATTR_SRC_HINT) == 0
-                && !super::rir_insts_le(&f, 32) && !looped && edges.len() > 1 {
-                self.children.truncate(start);
-                continue;
-            }
-            if looped && !self.repeated.contains(&id) { self.repeated.push(id); }
-            self.snap.push((id, f, attrs, edges));
+            self.edges.extend(calls(&f));
+            self.snap.push((id, f, attrs));
         }
-        self.depth = if self.start == self.snap.len() { SNAPSHOT_DEPTH } else { self.depth + 1 };
     }
+}
 
-    fn finish(self) -> Snap {
-        let Self { snap, repeated, direct, children, .. } = self;
-        // Find leaves, then the wrappers whose children can all fit in
-        // the remaining levels. A cycle never enters the folded set.
-        let mut folded = Vec::with_capacity(snap.len());
-        for _ in 1..SNAPSHOT_DEPTH {
-            let prev = folded.len();
-            for (id, _, _, edges) in &snap {
-                if !folded[..prev].contains(id) && children[edges.clone()].iter().all(|c| folded[..prev].contains(c)) { folded.push(*id); }
-            }
-            if folded.len() == prev || folded.len() == snap.len() { break; }
-        }
-        // Avoid a copy that just trades one dispatch for another. In
-        // a loop allow one remaining edge, e.g. an occasional slow path.
-        // A closure chain, or an explicit hint in a loop, is kept as asked.
-        let mut snap: Snap = snap.into_iter().filter_map(|(id, f, a, edges)| {
-            use relax_codegen::opt::{ATTR_ALWAYS, ATTR_CHAIN, ATTR_SRC_HINT};
-            let looped = repeated.contains(&id);
-            (a & (ATTR_ALWAYS | ATTR_CHAIN) != 0 || looped && a & ATTR_SRC_HINT != 0
-                || children[edges].iter().filter(|c| !folded.contains(c)).nth(usize::from(looped)).is_none())
-                .then_some((id, f, a))
-        }).collect();
-        if !snap.is_empty() && !direct.iter().any(|c| snap.iter().any(|entry| entry.0 == *c)) { snap.clear(); }
-        snap
+#[derive(Clone, Copy)]
+struct TargetPolicy {
+    cold: bool,
+    marked: bool,
+    copy_ver: Option<(Sym, u64)>,
+}
+
+impl TargetPolicy {
+    fn new(u: &super::Unit, slot: u32, cold: bool) -> Self {
+        // Explicit inline boundaries also merit optimizing their callees.
+        let marked = !cold && matches!(u.fns[slot as usize].key(), super::FnKey::Inst(d, _) if
+            super::inline_never(&u.prog, *d) || super::inline_attrs(&u.prog, *d) & relax_codegen::opt::ATTR_HINT != 0);
+        Self { cold, marked, copy_ver: None }
     }
 }
 
@@ -728,12 +725,13 @@ impl TargetBaseline {
     /// A frame cap limits what copies can add, never the body's own locals.
     /// Its loops carry no counters: one image serves PGO and plain runs, and
     /// a counted window starts at a call (the dispatch's count stub).
-    fn build(opts: &Options, slot: u32, raw: Arc<Func>, cold: bool, snap: &[(u32, Arc<Func>, u8)],
+    fn build(opts: &Options, slot: u32, raw: Arc<Func>, policy: TargetPolicy, snap: &[(u32, Arc<Func>, u8)],
         mut emit: impl FnMut(&Func) -> Result<rir::Compiled, String>) -> Result<Self, String> {
         let name = raw.name.clone();
         // The profiler keeps the name until the outer record closes.
         crate::zone_alloc::copy_out(|| relax_codegen::fncost::name(slot, &name));
         relax_codegen::fncost::size(true, &raw);
+        let cold = policy.cold;
         let recursive = !snap.is_empty() && calls_slot(&raw, slot);
         let mut attempt = |input: Func, candidates: &[_]| {
             let opt = crate::zone_alloc::copy_out(|| relax_codegen::fncost::phase(4));
@@ -741,7 +739,7 @@ impl TargetBaseline {
                 debug_assert!(candidates.is_empty());
                 (super::o3_baseline::cold_cache_target(opts, input)?, Vec::new())
             } else {
-                super::o3_baseline::optimize_cache_target(opts, slot, &name, input, candidates)?
+                super::o3_baseline::optimize_cache_target(opts, slot, &name, input, policy.marked, candidates)?
             };
             crate::zone_alloc::copy_out(|| drop(opt));
             relax_codegen::fncost::size(false, &func);
@@ -757,7 +755,11 @@ impl TargetBaseline {
             Ok::<_, String>(Some(Self { slot, cold, compiled, digest: crate::gate::of_func(&func), facts, inlined, nounwind }))
         };
         if !snap.is_empty() {
-            if let Some(body) = attempt((*raw).clone(), snap)? { return Ok(body); }
+            let mut input = (*raw).clone();
+            if super::live_inline_guards(opts) && policy.copy_ver.is_some() && snap.iter().any(|(_, f, _)| f.patch_flag.is_some()) {
+                input.copy_ver = policy.copy_ver;
+            }
+            if let Some(body) = attempt(input, snap)? { return Ok(body); }
         }
         attempt(Arc::unwrap_or_clone(raw), &[])?.ok_or_else(|| format!("{name}: unexpected inline copy with inlining disabled"))
     }
@@ -872,11 +874,11 @@ impl DesktopOrder {
 }
 
 enum DesktopBody {
-    Lowered { raw: Arc<Func>, env: host_isa::Env, scope: InlineScope },
+    Lowered { raw: Arc<Func>, env: host_isa::Env, scope: InlineScope, policy: TargetPolicy },
     Foreign(TargetBaseline),
 }
 
-type InlineMiss = (usize, u32, (u8, usize, usize));
+type InlineMiss = (usize, u32, (u8, usize));
 
 struct DesktopBatch {
     walk: InlineSnapshot,
@@ -1117,7 +1119,11 @@ impl<'a> DesktopWalk<'a> {
 
     fn source(u: &super::Unit, slot: u32, raw: Arc<Func>) -> DesktopBody {
         let scope = InlineScope::caller(u, slot, &raw, !cfg!(feature = "makepados"));
-        DesktopBody::Lowered { raw, env: super::o3_baseline::baseline_env(u), scope }
+        let mut policy = TargetPolicy::new(u, slot, scope == InlineScope::Cold);
+        if matches!(scope, InlineScope::Core | InlineScope::All) && super::has_backedge(&raw) {
+            policy.copy_ver = super::copy_ver(u, slot);
+        }
+        DesktopBody::Lowered { raw, env: super::o3_baseline::baseline_env(u), scope, policy }
     }
 
     fn front(&self, slot: u32) -> Option<DesktopBody> {
@@ -1156,7 +1162,7 @@ impl<'a> DesktopWalk<'a> {
         // A sibling may have published between gathering the frontier
         // and reaching this callee. Do not front or take it a second time.
         missing.retain(|&(i, id, attrs)| {
-            if let Some(hit) = self.inline.get(id, batch.walk.loops) {
+            if let Some(hit) = self.inline.get(id) {
                 batch.walk.next[i].1 = hit;
                 return false;
             }
@@ -1174,9 +1180,8 @@ impl<'a> DesktopWalk<'a> {
 
     // Only the owner synthesizes glue and resolves mutable symbol identities.
     fn take_candidates(&self, u: &mut super::Unit, batch: &mut DesktopBatch, missing: Vec<InlineMiss>) {
-        let loops = batch.walk.loops;
         for (i, id, attrs) in missing {
-            if let Some(hit) = self.inline.get(id, loops) {
+            if let Some(hit) = self.inline.get(id) {
                 batch.walk.next[i].1 = hit;
                 continue;
             }
@@ -1188,20 +1193,20 @@ impl<'a> DesktopWalk<'a> {
 
     fn classify(&self, u: &super::Unit, batch: &mut DesktopBatch, (i, id, attrs): InlineMiss, raw: Func) {
         let fits = super::rir_insts_le(&raw, attrs.1);
-        let fold = !fits && super::rir_insts_le(&raw, attrs.2);
-        if fold && !batch.walk.loops { self.inline.shard(id).reject(id, true); return; }
-        let body = if fits || fold {
+        let simplify = !fits && super::rir_insts_le(&raw, SIMPLIFY_RAW);
+        let body = if fits || simplify {
             self.inline.candidate(u, id, raw, attrs.0).map(|(raw, a)| (raw, Some(a)))
         } else { Some((Arc::new(raw), None)) };
-        batch.fresh.push((i, id, body, fold));
+        batch.fresh.push((i, id, body, simplify));
     }
 
     fn publish_candidates(&self, batch: &mut DesktopBatch) {
-        // Fold, shrink, charge and evict immutable bodies outside the owner.
-        for (i, id, body, fold) in batch.fresh.drain(..) {
+        // Simplify, shrink, charge and evict immutable bodies outside the owner.
+        for (i, id, body, simplify) in batch.fresh.drain(..) {
             batch.walk.next[i].1 = match body {
-                Some((raw, Some(attrs))) if fold => self.inline.fold(id, raw, attrs, &self.session.options),
-                other => self.inline.store(id, other, false),
+                Some((raw, Some(attrs))) if simplify => self.inline.simplify(id, raw, attrs, &self.session.options),
+                Some((raw, Some(attrs))) => self.inline.prepare(id, raw, attrs, &self.session.options),
+                other => self.inline.store(id, other),
             };
         }
     }
@@ -1229,7 +1234,7 @@ impl<'a> DesktopWalk<'a> {
             }
             batch.walk.accept(slot);
         }
-        Ok(DesktopSnapshot::Ready(batch.walk.finish()))
+        Ok(DesktopSnapshot::Ready(batch.walk.snap))
     }
 
     pub(super) unsafe fn build(&self, up: *mut super::Unit, jobs: &DesktopJobs, job: DesktopJob,
@@ -1248,7 +1253,7 @@ impl<'a> DesktopWalk<'a> {
                     let ready = match request {
                         OnOwner::Lower => OnWorker::Compile(Box::new(Self::lower(&mut *up, id).map_err(|why| error(id, why))?), None),
                         OnOwner::Values(attempt) => {
-                            super::const_drain();
+                            super::const_drain_front(&(&*up).front);
                             if attempt < super::WANT_ROUNDS { OnWorker::Front(attempt) }
                             else { OnWorker::Compile(Box::new(Self::lower(&mut *up, id).map_err(|why| error(id, why))?), None) }
                         }
@@ -1316,16 +1321,24 @@ impl<'a> DesktopWalk<'a> {
                 let body = match work {
                     // This ABI tail jump is the final body of the foreign slot.
                     DesktopBody::Foreign(jump) => jump,
-                    DesktopBody::Lowered { raw, env, scope } => {
-                        let cold = scope == InlineScope::Cold;
+                    DesktopBody::Lowered { raw, env, policy, .. } => {
+                        let cold = policy.cold;
                         // Only the optimizer and emitter use scratch. Snapshots,
                         // the inline cache and the packed output outlive this job.
                         let _arena = crate::zone_alloc::job("O3Baseline", self.session.runtime.burst_arena);
                         let options = &self.session.options;
-                        TargetBaseline::build(options, slot, raw, cold, &snap, |cg| {
+                        TargetBaseline::build(options, slot, raw, policy, &snap, |cg| {
                             let freq = (!cold && cg.blocks.len() > 1 && !options.no_block_freq).then(|| super::inline_structural_freqs(cg));
+                            // A retry without copies writes over the first attempt's dump.
+                            let dump = super::dump_base(&cg.name);
+                            if dump.is_some() { super::x64::set_rir_map(true); }
                             let mut compiled = super::compile_for_slots(options, cg, &env, freq.as_deref())?;
                             compiled.pc_map.dedup_by(|a, b| a.0 < relax_backend::dbgloc::PC_VARS && a.1 == b.1);
+                            if let Some(base) = dump {
+                                let read = super::front_read("precompile dump");
+                                let u = read.unit_of(&self.front);
+                                super::o3_baseline::dump_o3(&base, "pre", cg, &compiled, &|pos| u.pos_str(rir::pos_file(pos), pos as u32));
+                            }
                             Ok(super::copied_out(compiled))
                         }).map_err(|why| crate::zone_alloc::copy_out(|| fail(why)))?
                     }
@@ -1448,7 +1461,7 @@ impl<'a> DesktopWalk<'a> {
 struct Work {
     slot: u32,
     raw: Arc<Func>,
-    cold: bool,
+    policy: TargetPolicy,
     snap: Snap,
     classes: crate::fxhash::HashMap<u32, SymClass>,
 }
@@ -1464,7 +1477,8 @@ impl Work {
                 classes.insert(id, crate::syms::class_of(u.syms.kind_ref(id).ok_or("unclassified source symbol")?));
             }
         }
-        Ok(Self { slot, raw, cold: super::skip_cold_o3(u, slot), snap, classes })
+        let policy = TargetPolicy::new(u, slot, super::skip_cold_o3(u, slot));
+        Ok(Self { slot, raw, policy, snap, classes })
     }
 }
 
@@ -1787,18 +1801,20 @@ impl MakepadOsTarget {
             None => Arc::new(self.lower_body(u, slot, None)?),
         };
         let scope = InlineScope::caller(u, slot, &raw, false);
-        let snap = inline.snapshot(scope, slot, &raw, |batch, loops| {
+        let snap = inline.snapshot(scope, slot, &raw, |batch| {
             for (id, body) in batch {
                 if !scope.allows(u, *id) { *body = None; continue; }
                 if body.is_some() { continue; }
-                if let Some((attrs, limit, fold)) = super::aot_precompile_callee_attrs(u, *id) {
+                if let Some((attrs, limit)) = super::aot_precompile_callee_attrs(u, *id) {
                     let Ok(raw) = self.lower_body(u, *id, None) else { continue };
                     if super::rir_insts_le(&raw, limit) {
-                        *body = inline.candidate(u, *id, raw, attrs);
-                    } else if super::rir_insts_le(&raw, fold) {
-                        if !loops { inline.shard(*id).reject(*id, true); continue; }
                         if let Some((raw, attrs)) = inline.candidate(u, *id, raw, attrs) {
-                            *body = inline.fold(*id, raw, attrs, &u.session.options);
+                            *body = inline.prepare(*id, raw, attrs, &u.session.options);
+                            continue;
+                        }
+                    } else if super::rir_insts_le(&raw, SIMPLIFY_RAW) {
+                        if let Some((raw, attrs)) = inline.candidate(u, *id, raw, attrs) {
+                            *body = inline.simplify(*id, raw, attrs, &u.session.options);
                             continue;
                         }
                     }
@@ -1810,8 +1826,8 @@ impl MakepadOsTarget {
     }
 
     fn optimize(self, opts: &Options, work: Work) -> Result<TargetBaseline, String> {
-        let Work { slot, raw, cold, snap, classes } = work;
-        TargetBaseline::build(opts, slot, raw, cold, &snap, |cg| {
+        let Work { slot, raw, policy, snap, classes } = work;
+        TargetBaseline::build(opts, slot, raw, policy, &snap, |cg| {
             self.emit_body(opts, cg, |s| classes.get(&s.id).copied(), true, true)
         })
     }
@@ -2074,6 +2090,29 @@ mod tests {
             for &id in &ids[1..] { assert!(!cold(id, &raw)); }
             raw.blocks[0].term = Term::Jump(0);
             assert!(!cold(ids[0], &raw));
+        });
+    }
+
+    #[test]
+    fn desktop_formatting_is_o3_and_panics_stay_cold() {
+        isolated_test!(desktop_formatting_is_o3_and_panics_stay_cold);
+        let src = "#![no_std] pub mod fmt { pub fn write_out() {} } pub struct S; impl S { pub fn fmt(&self) {} }
+            pub mod float { pub fn exact_to_string() {} } pub fn panic_now() {} #[cold] pub fn slow() {} pub fn stop() -> ! { loop {} }";
+        let (u, ids) = crate::jit::tests::unit_of("desktop_formatting", src, &["write_out", "fmt", "exact_to_string", "panic_now", "slow", "stop"], false);
+        owner::call(Class::Program, || {
+            let mut raw = Func::new("caller".into(), 1);
+            raw.block();
+            raw.blocks[0].insts = vec![Inst::Call(Callee::Fn(ids[0]), vec![], vec![])];
+            raw.blocks[0].pos = vec![0];
+            raw.blocks[0].term = Term::Ret(vec![]);
+            let scope = |slot| InlineScope::caller(&u, slot, &raw, true);
+            for &id in &ids[..3] {
+                assert!(crate::jit::is_cold_fn(&u, id), "{} is cold by its name", u.fns[id as usize].name());
+                assert!(scope(id) != InlineScope::Cold, "{} builds at O3", u.fns[id as usize].name());
+            }
+            for &id in &ids[3..] {
+                assert!(scope(id) == InlineScope::Cold, "{} stays fast-emitted", u.fns[id as usize].name());
+            }
         });
     }
 
@@ -2360,16 +2399,55 @@ mod tests {
     fn oversized_inline_front_can_only_be_taken_for_standalone_code() {
         let cache = InlineRirCache::new(1 << 20);
         let initial = cache.shard(7).bytes;
-        assert!(cache.store(7, Some((Arc::new(call()), None)), false).is_none());
+        assert!(cache.store(7, Some((Arc::new(call()), None))).is_none());
         assert!(cache.shard(7).bytes > initial);
-        assert!(matches!(cache.get(7, true), Some(None)));
+        assert!(matches!(cache.get(7), Some(None)));
         let mut raw = cache.source(7).unwrap();
         assert!(Arc::get_mut(&mut raw).is_some());
         assert_eq!(cache.shard(7).bytes, initial);
         assert!(cache.source(7).is_none());
-        assert!(matches!(cache.get(7, true), Some(None)));
-        // A racing worker with an otherwise foldable body observes the rejection.
-        assert!(cache.fold(7, raw, 0, &Options::default()).is_none());
+        assert!(matches!(cache.get(7), Some(None)));
+    }
+
+    /// A body over its raw limit is offered by what it simplifies to. One refused leaves its
+    /// original lowering for the slot's own build.
+    #[test]
+    fn simplified_size_decides_which_large_bodies_are_offered() {
+        use relax_codegen::opt::{inst_count, ATTR_HINT, ATTR_SRC_HINT};
+        use rir::{IOp, Mem, I64};
+        // `if <cond> { work }`: a constant test drops the work, a parameter's keeps it
+        let body = |constant: bool, work: usize| {
+            let mut f = Func::new("large".into(), 0);
+            let (p, c, x) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
+            f.params.push(p);
+            for _ in 0..3 { f.block(); }
+            f.blocks[0].insts = vec![if constant { Inst::Iconst(c, 0) } else { Inst::Mov(c, p) }, Inst::Mov(x, p)];
+            f.blocks[0].term = Term::Branch(c, 1, 2);
+            f.blocks[1].insts = (0..work).map(|k| Inst::IBinI(if k % 2 == 0 { IOp::Mul } else { IOp::Xor }, I64, x, x, 2 * k as i64 + 3)).collect();
+            f.blocks[1].insts.push(Inst::Store(Mem::Int(8, false), p, 0, x));
+            f.blocks[1].term = Term::Jump(2);
+            f.blocks[2].term = Term::Ret(vec![]);
+            for b in &mut f.blocks { b.pos = vec![0; b.insts.len()]; }
+            f.patch_flag = Some(Sym::new(5));
+            Arc::new(f)
+        };
+        let (options, hinted) = (Options::default(), ATTR_HINT | ATTR_SRC_HINT);
+        for (constant, work, attrs, offered) in [(true, 400, 0, true), (false, 400, hinted, false),
+            (false, 40, 0, true), (false, 90, ATTR_HINT, false), (false, 90, hinted, true)] {
+            let cache = InlineRirCache::new(1 << 20);
+            let raw = body(constant, work);
+            let got = cache.simplify(7, raw.clone(), attrs, &options);
+            assert_eq!(got.is_some(), offered, "constant {constant} work {work} attrs {attrs}");
+            assert_eq!(cache.get(7).unwrap().is_some(), offered);
+            if let Some((f, a)) = got {
+                assert!(a == attrs && f.patch_flag == raw.patch_flag && inst_count(&f) <= SIMPLIFIED_HINTED);
+                assert!(cache.source(7).is_none());
+            } else {
+                let source = cache.source(7).unwrap();
+                assert!(source.patch_flag.is_none());
+                assert_eq!(inst_count(&source), inst_count(&raw));
+            }
+        }
     }
 
     #[test]
@@ -2377,7 +2455,7 @@ mod tests {
         let desktop = InlineRirCache::new(DESKTOP_INLINE_BYTES);
         let big = Arc::new(Func::new("x".repeat(desktop.per_shard as usize), 1));
         assert!(desktop.insert(2, Some((big, 0))).is_some());
-        assert!(desktop.get(2, false).is_none());
+        assert!(desktop.get(2).is_none());
         let leaf = Arc::new(Func::new("leaf".into(), 1));
         let mut f = Func::new("wrapper".into(), 1);
         f.block();
@@ -2388,23 +2466,23 @@ mod tests {
         let id = |n: u32| n * INLINE_SHARDS as u32;
         assert!(cache.insert(id(0), Some((leaf, 0))).is_some());
         assert_eq!(cache.shard(id(0)).pinned, 0);
-        assert!(cache.get(id(0), false).unwrap().is_some());
+        assert!(cache.get(id(0)).unwrap().is_some());
         assert!(cache.insert(id(1), Some((f.clone(), 0))).is_some());
         assert!(cache.insert(id(2), Some((f.clone(), 0))).is_some());
-        assert!(cache.get(id(1), true).is_some());
+        assert!(cache.get(id(1)).is_some());
         assert!(cache.insert(id(3), Some((f.clone(), 0))).is_some());
-        assert!(cache.get(id(2), true).is_none(), "the least recently used wrapper was evicted");
-        assert!(cache.get(id(1), true).is_some());
+        assert!(cache.get(id(2)).is_none(), "the least recently used wrapper was evicted");
+        assert!(cache.get(id(1)).is_some());
         for n in 2..40 {
             assert!(cache.insert(id(n), Some((f.clone(), 0))).is_some());
             assert!(cache.shard(id(n)).bytes <= cache.per_shard);
         }
-        assert!(cache.get(id(0), true).is_some(), "tiny leaf was evicted");
+        assert!(cache.get(id(0)).is_some(), "tiny leaf was evicted");
         assert!(cache.insert(id(2), Some((f.clone(), 0))).is_some());
-        assert!(cache.get(id(2), true).flatten().is_some(), "an evicted slot can return");
+        assert!(cache.get(id(2)).flatten().is_some(), "an evicted slot can return");
         let huge = Func::new("x".repeat(cache.per_shard as usize), 1);
         assert!(cache.insert(id(40), Some((Arc::new(huge), 0))).is_none());
-        assert!(matches!(cache.get(id(40), true), Some(None)));
+        assert!(matches!(cache.get(id(40)), Some(None)));
         let mut switch = (*f).clone();
         let table = rir::SwitchTable::new(0, vec![0; cache.per_shard as usize / 4], 0);
         switch.blocks[0].term = rir::Term::Switch(rir::VReg(0), Arc::new(table));
@@ -2412,20 +2490,17 @@ mod tests {
         caller.blocks[0].term = rir::Term::Ret(vec![]);
         caller.blocks[0].insts[0] = Inst::Call(Callee::Fn(id(41)), vec![], vec![]);
         let switch = Arc::new(switch);
-        let snap = cache.snapshot(InlineScope::All, 1, &caller, |batch, _| {
+        let snap = cache.snapshot(InlineScope::All, 1, &caller, |batch| {
             for (id, body) in batch { *body = cache.insert(*id, Some((switch.clone(), 0))); }
         });
         assert!(snap.is_empty(), "oversized tables must stay out of worker snapshots");
-        assert!(matches!(cache.get(id(41), true), Some(None)), "a small block can still own a large switch");
+        assert!(matches!(cache.get(id(41)), Some(None)), "a small block can still own a large switch");
     }
 
     #[test]
     fn snapshot_budget_is_shared_by_the_whole_tree() {
-        let cap = PRECOMPILE_INLINE_CAP as u32;
-        let budget = snapshot_cap(cap as usize) as u32;
-        assert_eq!(snapshot_cap(1), PRECOMPILE_INLINE_CAP);
-        assert_eq!(budget, cap * 2);
-        assert_eq!(snapshot_cap(usize::MAX), 96);
+        let cap = 24;
+        let budget = cap + SNAPSHOT_CALLEES as u32;
         let calls = |start, count| {
             let mut f = Func::new("batch".into(), 1);
             f.block();
@@ -2435,26 +2510,24 @@ mod tests {
         };
         let cache = InlineRirCache::new(1 << 20);
         for id in 1..cap { assert!(cache.insert(id, None).is_none()); }
-        assert!(matches!(cache.get(1, true), Some(None)));
+        assert!(matches!(cache.get(1), Some(None)));
         assert!(cache.insert(u32::MAX, None).is_none());
-        assert!(cache.get(u32::MAX, true).is_none());
-        // One wrapper names as many callees as the caller's whole budget.
-        assert!(cache.insert(cap, Some((Arc::new(calls(cap + 1, budget)), relax_codegen::opt::ATTR_ALWAYS))).is_some());
+        assert!(cache.get(u32::MAX).is_none());
+        // One wrapper names more callees than the caller's whole budget.
+        assert!(cache.insert(cap, Some((Arc::new(calls(cap + 1, 2 * budget)), relax_codegen::opt::ATTR_ALWAYS))).is_some());
         let mut loop_root = calls(1, cap);
         loop_root.blocks[0].term = rir::Term::Jump(0);
-        let snap = cache.snapshot(InlineScope::All, 0, &loop_root, |batch, loops| {
-            assert!(loops);
+        let snap = cache.snapshot(InlineScope::All, 0, &loop_root, |batch| {
             assert_eq!(batch.len(), budget as usize - 1);
             for (_, entry) in batch { *entry = Some((Arc::new(Func::new("leaf".into(), 1)), 0)); }
         });
         assert_eq!(snap.iter().map(|s| s.0).collect::<Vec<_>>(), (cap..cap + budget).collect::<Vec<_>>());
 
-        let flat = cache.snapshot(InlineScope::All, 0, &calls(1, cap), |batch, loops| {
-            assert!(!loops);
-            assert_eq!(batch.len(), cap as usize - 1);
+        let flat = cache.snapshot(InlineScope::All, 0, &calls(1, cap), |batch| {
+            assert_eq!(batch.len(), budget as usize - 1);
             for (_, entry) in batch { *entry = Some((Arc::new(Func::new("leaf".into(), 1)), 0)); }
         });
-        assert_eq!(flat.len(), cap as usize);
+        assert_eq!(flat.len(), budget as usize);
 
         // A loop call is gathered ahead of the setup before it, and every
         // distinct callee of the body itself still has a place.
@@ -2463,7 +2536,7 @@ mod tests {
         root.blocks[0].term = rir::Term::Jump(1);
         root.blocks[1].insts.push(Inst::Call(Callee::Fn(2 * cap + 1), vec![], vec![]));
         root.blocks[1].term = rir::Term::Jump(1);
-        let snap = cache.snapshot(InlineScope::All, 0, &root, |batch, _| {
+        let snap = cache.snapshot(InlineScope::All, 0, &root, |batch| {
             for (_, entry) in batch { *entry = Some((Arc::new(Func::new("leaf".into(), 1)), 0)); }
         });
         assert_eq!(snap.len(), cap as usize + 1);
@@ -2471,7 +2544,7 @@ mod tests {
 
         // The loop's subtree is complete before the one-time setup.
         let wrapper = 2 * cap + 1;
-        let snap = cache.snapshot(InlineScope::All, 0, &root, |batch, _| {
+        let snap = cache.snapshot(InlineScope::All, 0, &root, |batch| {
             for (id, entry) in batch {
                 let mut f = calls(wrapper + 1, cap);
                 f.blocks[0].insts.truncate(if *id == wrapper { 2 } else { 0 });
@@ -2480,6 +2553,39 @@ mod tests {
         });
         assert_eq!(snap.len(), cap as usize + 3);
         assert_eq!(snap[..3].iter().map(|x| x.0).collect::<Vec<_>>(), [wrapper, wrapper + 1, wrapper + 2]);
+
+        // A chain is followed for a bounded number of calls.
+        let chain = cache.snapshot(InlineScope::All, 0, &calls(1000, 1), |batch| {
+            for (id, entry) in batch { *entry = Some((Arc::new(calls(*id + 1, 1)), 0)); }
+        });
+        assert_eq!(chain.len(), SNAPSHOT_DEPTH);
+    }
+
+    #[test]
+    fn snapshot_resumes_a_wide_loop_before_following_its_accessors() {
+        let body = |ids: std::ops::Range<u32>| {
+            let mut f = Func::new("calls".into(), 1);
+            f.block();
+            f.blocks[0].insts = ids.map(|id| Inst::Call(Callee::Fn(id), vec![], vec![])).collect();
+            f.blocks[0].term = Term::Ret(vec![]);
+            f
+        };
+        let mut f = body(1..129);
+        f.blocks[0].term = Term::Jump(0);
+        let cache = InlineRirCache::new(1 << 20);
+        let take = || cache.snapshot(InlineScope::All, 0, &f, |batch| {
+            for (id, entry) in batch {
+                let children = match *id {
+                    1..=128 => 129..130,
+                    129..=133 => *id + 1..*id + 2,
+                    _ => 0..0,
+                };
+                *entry = cache.insert(*id, Some((Arc::new(body(children)), 0)));
+            }
+        }).into_iter().map(|x| x.0).collect::<Vec<_>>();
+        let expected = (1..=134).collect::<Vec<_>>();
+        assert_eq!(take(), expected);
+        assert_eq!(take(), expected);
     }
 
     #[test]
@@ -2496,7 +2602,7 @@ mod tests {
         f.blocks[3].term = rir::Term::Resume;
         assert!(calls_slot(&f, 2));
         let cache = InlineRirCache::new(1 << 20);
-        let snap = cache.snapshot(InlineScope::All, 0, &f, |batch, _| {
+        let snap = cache.snapshot(InlineScope::All, 0, &f, |batch| {
             assert_eq!(batch.len(), 1);
             assert_eq!(batch[0].0, 1);
             batch[0].1 = Some((Arc::new(Func::new("leaf".into(), 1)), 0));
@@ -2505,10 +2611,10 @@ mod tests {
         assert_eq!(snap[0].0, 1);
     }
 
-    /// `SmallVec::len` -> `#[inline] triple` (four calls, past the small size) -> `spilled` ->
-    /// `inline_capacity`: the source's hint opens `triple`, and the depth-3 tree folds whole
+    /// `SmallVec::len` -> `triple` (four calls, past the small size) -> `spilled` ->
+    /// `inline_capacity`: the whole depth-3 tree is offered, hinted or not
     #[test]
-    fn snapshot_keeps_a_hinted_depth_three_accessor() {
+    fn snapshot_keeps_a_depth_three_accessor() {
         use relax_codegen::opt::{ATTR_HINT, ATTR_SRC_HINT};
         let body = |children: &[u32], work: usize| {
             let mut f = Func::new("node".into(), 1);
@@ -2519,31 +2625,15 @@ mod tests {
             f.blocks[0].term = Term::Ret(vec![]);
             Arc::new(f)
         };
-        let source = ATTR_HINT | ATTR_SRC_HINT;
-        let tree = |triple: u8| {
+        for triple in [ATTR_HINT | ATTR_SRC_HINT, ATTR_HINT, 0] {
             let cache = InlineRirCache::new(1 << 20);
-            for (id, children, work, attrs) in [(1, &[2][..], 2, source), (2, &[3, 4, 5][..], 40, triple),
+            for (id, children, work, attrs) in [(1, &[2][..], 2, ATTR_HINT), (2, &[3, 4, 5][..], 40, triple),
                 (3, &[6][..], 4, ATTR_HINT), (4, &[][..], 2, ATTR_HINT), (5, &[][..], 2, ATTR_HINT), (6, &[][..], 1, ATTR_HINT)] {
                 assert!(cache.insert(id, Some((body(children, work), attrs))).is_some());
             }
-            let mut ids: Vec<u32> = cache.snapshot(InlineScope::All, 0, &body(&[1], 0), |_, _| unreachable!()).iter().map(|s| s.0).collect();
-            ids.sort_unstable();
-            ids
-        };
-        assert_eq!(tree(source), [1, 2, 3, 4, 5, 6]);
-        // a hint only implied (Relax core at O3) opens a four-call body in a loop alone
-        assert!(tree(ATTR_HINT).is_empty());
-
-        // A folded body is offered to copies, but its slot's own build starts from its lowering.
-        let cache = InlineRirCache::new(1 << 20);
-        cache.shard(7).reject(7, true);
-        assert!(matches!(cache.get(7, false), Some(None)));
-        assert!(cache.get(7, true).is_none());
-        assert!(cache.store(7, Some((body(&[], 3), Some(source))), true).is_some());
-        assert!(matches!(cache.get(7, true), Some(Some((_, a))) if a == source));
-        assert!(cache.source(7).is_none());
-        assert!(matches!(cache.get(7, false), Some(None)));
-        assert!(matches!(cache.get(7, true), Some(Some(_))));
+            let ids: Vec<u32> = cache.snapshot(InlineScope::All, 0, &body(&[1], 0), |_| unreachable!()).iter().map(|s| s.0).collect();
+            assert_eq!(ids, [1, 2, 3, 4, 5, 6]);
+        }
     }
 
     /// One precompiled image serves PGO and plain runs: its loops count nothing, while the counted
@@ -2558,7 +2648,7 @@ mod tests {
         Arm64Llsc.configure(&mut session.options);
         let (mut u, slots) = super::super::tests::unit_of_session("loop_target", source, &["spin"], session);
         owner::call(Class::Program, || {
-            let Work { slot, raw, cold, classes, snap } = Arm64Llsc.work(&mut u, slots[0], &InlineRirCache::new(RESIDENT_INLINE_BYTES)).unwrap();
+            let Work { slot, raw, policy, classes, snap } = Arm64Llsc.work(&mut u, slots[0], &InlineRirCache::new(RESIDENT_INLINE_BYTES)).unwrap();
             let counted = |f: &Func| f.blocks.iter().flat_map(|b| &b.insts).any(|i|
                 matches!(i, Inst::Addr(_, s) if matches!(u.syms.kind_ref(s.id), Some(crate::syms::SymKind::TierRec(_)))));
             // SAFETY: this test is the sole owner of the uninstalled unit.
@@ -2566,7 +2656,7 @@ mod tests {
             assert!(lc.is_some() && counted(&super::super::with_loop_counters(Cow::Borrowed(&*raw), lc)));
             let opts = &u.prog.session.options;
             let mut emitted = 0;
-            TargetBaseline::build(opts, slot, raw, cold, &snap, |cg| {
+            TargetBaseline::build(opts, slot, raw, policy, &snap, |cg| {
                 assert!(!counted(cg), "{}", cg.dump());
                 emitted += 1;
                 Arm64Llsc.emit_body(opts, cg, |s| classes.get(&s.id).copied(), true, true)
@@ -2624,22 +2714,22 @@ mod tests {
             let body = cache.candidate(&u, slot, raw, 0).unwrap();
             let calls = calls(&body.0).collect::<Vec<_>>();
             assert!(cache.insert(slot, Some(body)).is_some());
-            assert!(cache.get(slot, true).flatten().is_some());
+            assert!(cache.get(slot).flatten().is_some());
             calls
         };
         let before = lower();
         assert_eq!(before.len(), 1);
-        let wrapper = cache.get(slot, true).unwrap().unwrap();
+        let wrapper = cache.get(slot).unwrap().unwrap();
         cache.finish_wave(false);
-        assert!(cache.get(slot, true).flatten().is_some());
+        assert!(cache.get(slot).flatten().is_some());
         cache.finish_wave(false);
         assert!(cache.shard(slot).entries.contains_key(&slot));
         cache.finish_wave(false);
-        assert!(cache.get(slot, true).is_none());
+        assert!(cache.get(slot).is_none());
         assert_eq!(calls(&wrapper.0).collect::<Vec<_>>(), before);
         assert_eq!(lower(), before);
         for n in 1..=16 { assert!(cache.insert(slot + n * INLINE_SHARDS as u32, Some(wrapper.clone())).is_some()); }
-        assert!(cache.get(slot, true).is_none());
+        assert!(cache.get(slot).is_none());
         assert_eq!(lower(), before);
         cache.finish_wave(true);
         assert_eq!(cache.shard(slot).bytes, (128 << 10) / INLINE_SHARDS as u64 / 256);
@@ -2676,7 +2766,7 @@ mod tests {
             assert!(walk.slots.is_empty(), "a proof without a machine reference requires no slot");
             walk.follow_resident(&u, &body);
             assert!(slots[..3].iter().all(|id| walk.slots.contains(id)));
-            for id in &slots[4..] {
+            for id in &slots[4..7] {
                 let work = Arm64Llsc.work(&mut u, *id, &cache).unwrap();
                 assert!(work.snap.is_empty());
                 let body = Arm64Llsc.optimize(&u.prog.session.options, work).unwrap();
@@ -2684,6 +2774,12 @@ mod tests {
                 assert!(body.inlined.is_empty());
                 assert!(body.compiled.relocs.iter().any(|r| matches!(r.target, Reloc::Call(_) | Reloc::Body(_) | Reloc::Slot(_))));
             }
+            // A forwarder is copied although its own callee stays a call.
+            let work = Arm64Llsc.work(&mut u, slots[7], &cache).unwrap();
+            let [(forward, ..)] = work.snap[..] else { panic!("{} candidates", work.snap.len()) };
+            let body = Arm64Llsc.optimize(&u.prog.session.options, work).unwrap();
+            assert_eq!(body.inlined, [forward]);
+            assert!(body.compiled.relocs.iter().any(|r| matches!(r.target, Reloc::Call(_) | Reloc::Body(_) | Reloc::Slot(_))));
         });
     }
 
@@ -2768,6 +2864,77 @@ mod tests {
     }
 
     #[test]
+    fn target_baseline_records_only_the_winning_loop_guards() {
+        isolated_test!(target_baseline_records_only_the_winning_loop_guards);
+        // Verify exit transfers at the split, before the pipeline folds and merges blocks.
+        rir::force_verify_passes();
+        use super::super::{COPY_VER_OFF, PATCH_FLAG_OFF, TIER1_CACHE_FRAME_MAX_FLAT};
+        let mut opts = options(Arm64Lse);
+        opts.live = true;
+        let word = Sym::new(12).plus(COPY_VER_OFF);
+        let flag = Sym::new(13).plus(PATCH_FLAG_OFF);
+        let mut leaf = Func::new("step".into(), 0);
+        let (x, y) = (leaf.vreg(Cls::I), leaf.vreg(Cls::I));
+        leaf.params.push(x);
+        leaf.rets.push(Cls::I);
+        leaf.block();
+        leaf.blocks[0].insts.push(Inst::IBinI(rir::IOp::Add, rir::I64, y, x, 1));
+        leaf.blocks[0].pos.push(1);
+        leaf.blocks[0].term = Term::Ret(vec![y]);
+        let attrs = relax_codegen::opt::ATTR_ALWAYS | relax_codegen::opt::ATTR_PATCHABLE;
+        let mut f = Func::new("repeat".into(), 0);
+        let (again, v) = (f.vreg(Cls::I), f.vreg(Cls::I));
+        f.params.push(again);
+        f.rets.push(Cls::I);
+        for _ in 0..3 { f.block(); }
+        f.blocks[0].insts.push(Inst::Iconst(v, 0));
+        f.blocks[0].pos.push(9);
+        f.blocks[0].term = Term::Jump(1);
+        f.blocks[1].insts = vec![Inst::Call(Callee::Fn(1), vec![v], vec![v]); 3];
+        f.blocks[1].pos = vec![10, 11, 12];
+        f.blocks[1].term = Term::Branch(again, 1, 2);
+        f.blocks[2].term = Term::Ret(vec![v]);
+        let snap = [(1, Arc::new(leaf.clone()), attrs)];
+        let policy = TargetPolicy { cold: false, marked: true, copy_ver: None };
+        let plain = TargetBaseline::build(&opts, 0, Arc::new(f.clone()), policy, &snap, |cg| {
+            assert!(!cg.patched_path && cg.guard_calls.is_empty() && cg.unguarded_flags.is_empty());
+            assert!(cg.copy_ver.is_none() && cg.patch_flag.is_none());
+            assert!(!calls_slot(cg, 1), "the loop must actually inline the calls");
+            cg.verify()?;
+            Arm64Lse.emit_body(&opts, cg, |_| Some(SymClass::Far), true, true)
+        }).unwrap();
+        assert_eq!(plain.inlined, [1]);
+        assert!(!plain.compiled.pc_map.iter().any(|&(_, p)| rir::pos_patched(p)));
+        assert!(!plain.compiled.relocs.iter().any(|r| matches!(r.target, Reloc::Sym(s) if s == flag || s == word)));
+
+        opts.opt.push("+guard".into());
+        leaf.patch_flag = Some(flag);
+        let snap = [(1, Arc::new(leaf), attrs)];
+        let policy = TargetPolicy { cold: false, marked: true, copy_ver: Some((word, 0)) };
+        for retry in [false, true] {
+            let mut attempts = 0;
+            let body = TargetBaseline::build(&opts, 0, Arc::new(f.clone()), policy, &snap, |cg| {
+                attempts += 1;
+                let split = attempts == 1;
+                assert_eq!(cg.patched_path, split, "{}", cg.dump());
+                assert_eq!(cg.inl_slots.contains(&1), split);
+                cg.verify()?;
+                assert_eq!(cg.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i, Inst::Addr(_, s) if *s == word)), split);
+                let mut c = Arm64Lse.emit_body(&opts, cg, |_| Some(SymClass::Far), true, true)?;
+                assert_eq!(c.pc_map.iter().any(|&(_, p)| rir::pos_patched(p)), split);
+                if retry && split { c.frame_size = TIER1_CACHE_FRAME_MAX_FLAT + 1; }
+                Ok(c)
+            }).unwrap();
+            assert_eq!(attempts, if retry { 2 } else { 1 });
+            assert_eq!(body.inlined.contains(&1), !retry);
+            for s in [word, flag] {
+                assert_eq!(body.compiled.relocs.iter().any(|r| r.target == Reloc::Sym(s)), !retry, "{s:?} {:?}", body.compiled.relocs);
+            }
+            assert!(body.compiled.relocs.iter().any(|r| matches!(r.target, Reloc::Call(1) | Reloc::Body(1) | Reloc::Slot(1))));
+        }
+    }
+
+    #[test]
     fn target_baseline_retries_only_the_inflated_frame_once() {
         isolated_test!(target_baseline_retries_only_the_inflated_frame_once);
         let source = r#"#![no_std]
@@ -2800,10 +2967,10 @@ mod tests {
                 (slots[1], slots[3], TIER1_CACHE_FRAME_MAX),
                 (slots[4], slots[3], TIER1_CACHE_FRAME_MAX),
             ] {
-                let Work { slot, raw, cold, classes, snap } = Arm64Llsc.work(&mut u, slot, &cache).unwrap();
+                let Work { slot, raw, policy, classes, snap } = Arm64Llsc.work(&mut u, slot, &cache).unwrap();
                 let mut frames = Vec::new();
                 let opts = &u.prog.session.options;
-                let body = TargetBaseline::build(opts, slot, raw, cold, &snap, |cg| {
+                let body = TargetBaseline::build(opts, slot, raw, policy, &snap, |cg| {
                     let c = Arm64Llsc.emit_body(opts, cg, |s| classes.get(&s.id).copied(), true, true)?;
                     frames.push((cg.inl_slots.contains(&helper), c.frame_size));
                     Ok(c)

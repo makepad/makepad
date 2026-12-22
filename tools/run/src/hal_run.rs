@@ -109,8 +109,8 @@ const BLOCK_AFTER: Duration = Duration::from_nanos(relax_compiler::postframe::BL
 /// The load screen's look comes back over the app only for a sustained wait, beyond the ring's
 /// earlier notice (a short wait never flashes it).
 const WAIT_AFTER: Duration = Duration::from_millis(500);
-/// The UI has not been blocked on the JIT for this long: the warm-up is over.
-const READY_QUIET_NS: u64 = 300_000_000;
+/// The UI has not been blocked on the JIT for this long (a dozen frames): the warm-up is over.
+const READY_QUIET_NS: u64 = 200_000_000;
 
 fn ui_wait_began() {
     if !UI_WAIT_ARMED.swap(true, Ordering::AcqRel) {
@@ -1409,11 +1409,7 @@ pub fn open(package: &str, package_dir: &str) -> Result<(), String> {
     // window, which nobody sized (a command-line app's hidden 320x200 opened the user's next run
     // at that size)
     let remember = launch.is_none() && !unseen();
-    let history = History::load(
-        relax_compiler::dirs::cache_dir()
-            .join("boot")
-            .join(format!("{key:016x}.timings")),
-    );
+    let progress = Progress::new(History::of_app(key));
     let unnamed = package_dir.is_empty();
     let manifest = if unnamed { Err(String::new()) } else { manifest(package_dir) };
     let document = if unnamed {
@@ -1438,7 +1434,6 @@ pub fn open(package: &str, package_dir: &str) -> Result<(), String> {
         crate::sources::observe(&event);
         post(Update::Compiler(event));
     });
-    relax_compiler::tui::track_for_host();
     relax_compiler::inspect::events::set_run_state_observer(panic_changed);
     let (app, icon) = if unnamed {
         (std::env::var("MAKEPAD_APP_TITLE").ok().filter(|t| !t.is_empty()).unwrap_or_else(|| package.to_owned()), None)
@@ -1516,7 +1511,7 @@ pub fn open(package: &str, package_dir: &str) -> Result<(), String> {
                 pump(
                     host,
                     initial,
-                    history,
+                    progress,
                     (remember && show).then_some(state_path),
                     package_name,
                     package_dir,
@@ -2152,7 +2147,7 @@ fn frontend_loading() -> bool {
 fn pump(
     mut host: HostWindow,
     mut data: State,
-    history: History,
+    mut progress: Progress,
     geometry_path: Option<PathBuf>,
     package_name: String,
     package_dir: PathBuf,
@@ -2198,7 +2193,12 @@ fn pump(
     let mut selected = 0usize;
     let mut input = crate::boot_input::Input::default();
     let mut return_entry: Option<(String, String)> = None;
-    let mut progress = Progress::new(history);
+    // A linked launch opens this window alongside the linker, before the cache
+    // is confirmed warm. A miss goes through the normal compiler phases.
+    if relax_compiler::run::is_warm_boot() {
+        progress.phase(Phase::Link);
+        data.phase = Phase::Link;
+    }
     let mut failed = false;
     let mut patch_notice: Option<String> = None;
     let mut action_failed = false;
@@ -2219,7 +2219,6 @@ fn pump(
     // a drag, a resize or a window animation, which kept the action worker full)
     let mut settling_geometry: Option<([f32; 4], Instant)> = None;
     let mut next_frame = Instant::now();
-    let mut next_status = Instant::now();
     let mut dirty = true;
     let mut stage = Stage::Running;
     // the ring's dot was clicked: it answers at once, before the worker has taken the request
@@ -2292,6 +2291,7 @@ fn pump(
                     data.total = None;
                     data.current.clear();
                     data.warm = false;
+                    data.checked_bodies = 0;
                     data.elapsed = 0.0;
                     data.completed_weight = 0.0;
                     data.phase_elapsed = 0.0;
@@ -2390,7 +2390,7 @@ fn pump(
                     DomainState::Compiling(name) => {
                         let phase = match name.as_str() {
                             "loading crates" | "load" => Phase::Parse,
-                            "collect" => Phase::Typecheck,
+                            "collect" | "checking tests" => Phase::Typecheck,
                             "link" => Phase::Link,
                             "main" => Phase::Codegen,
                             _ => Phase::Resolve,
@@ -2399,7 +2399,7 @@ fn pump(
                         data.phase = phase;
                         data.done = None;
                         data.total = None;
-                        data.current = name;
+                        data.current.clear();
                         data.domain = "Compiling".into();
                     }
                     DomainState::Running if !has_window || window_hidden => {
@@ -2563,6 +2563,7 @@ fn pump(
             layer_behind = behind;
             lent_to_app = lent == domain && domain != 0;
             LENT_TO_APP.store(lent_to_app, Ordering::Release);
+            host.lent(lent != 0);
             app_frame = borrower_frame && lent == domain && domain != 0;
             may_present = !borrower_frame || lent == 0;
             if let Some(geom) = remembered_rect(geom, geom_state) {
@@ -2600,9 +2601,8 @@ fn pump(
                 failed = false;
                 data.domain = "Running".into();
                 EXIT.store(0, Ordering::Release);
-                if let Some((path, contents)) = progress.finish(data.warm) {
-                    enqueue(&mut work_pending, Work::Save(path, contents));
-                }
+                let (path, contents) = progress.finish(data.warm);
+                enqueue(&mut work_pending, Work::Save(path, contents));
                 dirty = true;
             }
         }
@@ -2628,9 +2628,8 @@ fn pump(
                 EXIT.store(0, Ordering::Release);
                 dirty = true;
                 if let Some(ago) = presented {
-                    if let Some((path, contents)) = progress.finish(data.warm) {
-                        enqueue(&mut work_pending, Work::Save(path, contents));
-                    }
+                    let (path, contents) = progress.finish(data.warm);
+                    enqueue(&mut work_pending, Work::Save(path, contents));
                     let gone = if window_hidden { "hides (a WM's tile)" } else { "closes" };
                     eprintln!(
                         "relax: the app showed itself without the run's window (a tray app), {:.0} ms ago: the load screen {gone}",
@@ -2966,14 +2965,9 @@ fn pump(
             relax_compiler::reload::host::note_dot(dot);
         }
         let layered = host.layer_on();
-        if active && (dirty || Instant::now() >= next_status) {
+        // the field's bar, percentage and elapsed time move with every frame
+        if active || first_present || stage == Stage::WarmUp {
             progress.tick(&mut data);
-            if matches!(data.phase, Phase::Codegen | Phase::FirstFrame) {
-                if let Some(item) = relax_compiler::tui::current_item() {
-                    data.current = item;
-                }
-            }
-            next_status = Instant::now() + Duration::from_millis(100);
             dirty = true;
         }
         if diagnostics_dirty {

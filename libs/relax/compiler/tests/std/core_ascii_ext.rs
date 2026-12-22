@@ -93,3 +93,38 @@ fn ascii_ext_slices_and_strings() {
     assert_eq!(std::ascii::escape_default(b'\n').to_string(), "\\n");
     println!("| AsciiExt slices and strings");
 }
+
+#[test]
+fn inherent_predicates_on_bytes_and_chars() {
+    for n in 0..=255u16 {
+        let b = n as u8;
+        let c = b as char;
+        let upper = matches!(b, b'A'..=b'Z');
+        let lower = matches!(b, b'a'..=b'z');
+        let digit = matches!(b, b'0'..=b'9');
+        let graphic = matches!(b, b'!'..=b'~');
+        let alpha = upper || lower;
+        let hex = digit || matches!(b, b'a'..=b'f' | b'A'..=b'F');
+        let space = matches!(b, 9 | 10 | 12 | 13 | 32);
+        macro_rules! check {
+            ($name:ident, $want:expr) => {
+                assert_eq!(b.$name(), $want);
+                assert_eq!(c.$name(), $want);
+            };
+        }
+        check!(is_ascii, b <= 127);
+        check!(is_ascii_uppercase, upper);
+        check!(is_ascii_lowercase, lower);
+        check!(is_ascii_alphabetic, alpha);
+        check!(is_ascii_alphanumeric, alpha || digit);
+        check!(is_ascii_digit, digit);
+        check!(is_ascii_hexdigit, hex);
+        check!(is_ascii_graphic, graphic);
+        check!(is_ascii_control, b < 32 || b == 127);
+        check!(is_ascii_whitespace, space);
+        check!(is_ascii_punctuation, graphic && !alpha && !digit);
+    }
+    for c in ['中', '🦀', '\u{10ffff}'] {
+        assert!(!c.is_ascii_alphabetic() && !c.is_ascii_hexdigit() && !c.is_ascii_punctuation());
+    }
+}

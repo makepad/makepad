@@ -5126,6 +5126,13 @@ pub fn renumber_rpo(f: &mut Func) {
     crate::dom::reorder_blocks(f, &order);
 }
 
+/// Drop dead blocks while numbering in reverse postorder. Run only
+/// after discarding all analyses and indices into the old CFG.
+pub fn compact_reachable(f: &mut Func) {
+    let order = crate::frame::reachable_rpo(f).0;
+    crate::dom::reorder_blocks(f, &order);
+}
+
 /// Appends a block's single-predecessor jump target to it (straight-line code after
 /// inlining and branch folding), so compares end up next to their branches.
 #[inline(never)]

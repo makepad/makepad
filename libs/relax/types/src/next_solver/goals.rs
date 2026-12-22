@@ -52,7 +52,7 @@ impl EvalCtxt<'_, '_> {
                         }
                         found.expect("const placeholder type clause")
                     }
-                    ConstKind::Alias(IsRigid::Yes, alias) => self.const_type(&alias)?,
+                    ConstKind::Alias(IsRigid::Yes, alias) => self.type_of(alias.kind.def_id(), self.delegate.tcx.tys.list(alias.args))?,
                     _ => panic!("noncanonical const argument"),
                 };
                 self.eq(&env, Term::Ty(ct_ty), Term::Ty(ty))?;
@@ -101,8 +101,8 @@ impl EvalCtxt<'_, '_> {
     pub(super) fn const_type(&self, alias: &crate::consts::AliasConst) -> Result<TyId, NoSolution> {
         let tcx = self.delegate.tcx;
         let def = alias.kind.def_id();
-        let ty = tcx.type_of(self.solver.prog, def)?;
-        Ok(tcx.instantiate_ty(self.solver.prog, def, self.delegate.tcx.tys.list(alias.args), ty))
+        let ty = tcx.try_type_of(self.solver.prog, def).map_err(|_| NoSolution)?.ok_or(NoSolution)?;
+        Ok(tcx.instantiate_ty(self.solver.prog, def, tcx.tys.list(alias.args), ty))
     }
     pub(super) fn evaluate_const(&mut self, env: &ParamEnvId, alias: &crate::consts::AliasConst) -> Result<Option<crate::consts::Const>, NoSolutionOrRerunNonErased> {
         use crate::types::fold::TypeFolder;
@@ -144,14 +144,14 @@ impl EvalCtxt<'_, '_> {
             });
             if generic { return Ok(None); }
             if self.delegate.typing_mode.get().is_erased_not_coherence()
-                && self.const_type(&alias).is_ok_and(|ty| tcx.tys.flags(ty).intersects(crate::types::TypeFlags::HAS_ALIAS))
+                && self.type_of(def, tcx.tys.list(alias.args)).is_ok_and(|ty| tcx.tys.flags(ty).intersects(crate::types::TypeFlags::HAS_ALIAS))
             {
                 return Err(self.opaque_accesses.rerun_always());
             }
             (Arc::from(tcx.tys.list(alias.args)), crate::tcx::TypingEnv { limit: self.delegate.recursion_limit, param_env: *env, mode: self.delegate.typing_mode.get() })
         };
         match tcx.const_eval_resolve(prog, typing_env, def, &args) {
-            Ok(value) => Ok(Some(crate::consts::Const::new_value(&tcx.tys, value, self.const_type(&alias)?))),
+            Ok(value) => Ok(Some(crate::consts::Const::new_value(&tcx.tys, value, self.type_of(def, tcx.tys.list(alias.args))?))),
             Err(crate::const_eval::ErrorHandled::TooGeneric) => Ok(None),
             Err(crate::const_eval::ErrorHandled::Reported(_)) => Ok(Some(tcx.tys.intern_const(ConstKind::Error))),
         }

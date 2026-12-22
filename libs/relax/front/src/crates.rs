@@ -647,6 +647,7 @@ pub fn crate_env_named(krate: &str, key: &str) -> Option<String> {
 /// node does not set the process environment as the run was started. No name-keyed table is read.
 pub fn crate_env_in(env: Option<&CrateEnv>, krate: &str, key: &str) -> Option<String> {
     match env {
+        Some(env) if env.lease.is_some() => env.get(key).map(str::to_string),
         Some(env) => env.get(key).map(str::to_string).or_else(|| process_env_before(key)),
         None => crate_env_named(krate, key),
     }
@@ -656,6 +657,7 @@ pub fn crate_env_in(env: Option<&CrateEnv>, krate: &str, key: &str) -> Option<St
 /// environment, else under its name alone.
 pub fn note_late_input_in(env: Option<&CrateEnv>, krate: &str, kind: u8, name: &str, content: Option<&[u8]>) {
     match env {
+        Some(CrateEnv { lease: Some(inputs), .. }) => inputs.note(krate, kind, name, content),
         Some(env) => crate::sip::note_node_late_input(env.node(), krate, kind, name, content),
         None => crate::sip::note_late_input(krate, kind, name, content),
     }
@@ -703,6 +705,36 @@ impl<'a> CrateNode<'a> {
     }
 }
 
+/// One private graph's launch variables and the reads that actually affect its code.
+/// Never put these in the resident process ledger, even for an identical graph node.
+pub struct LeaseInputs {
+    vars: std::collections::BTreeMap<String, String>,
+    late: Mutex<Option<std::collections::BTreeMap<(String, u8, String), u128>>>,
+}
+
+impl LeaseInputs {
+    pub fn new(vars: Vec<(String, String)>) -> Self {
+        Self { vars: vars.into_iter().rev().collect(), late: Mutex::new(Some(Default::default())) }
+    }
+
+    fn note(&self, krate: &str, kind: u8, name: &str, content: Option<&[u8]>) {
+        use crate::sip::{LATE_ENV, LATE_CONFIG_ENV, LATE_FILE, late_base, late_hash};
+        let hash = late_hash(content);
+        let mut late = self.late.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(rows) = late.as_mut() else { return };
+        // An untracked macro call or two values during one compilation cannot certify code.
+        if !matches!(late_base(kind), LATE_FILE | LATE_ENV | LATE_CONFIG_ENV)
+            || rows.insert((krate.into(), kind, name.into()), hash).is_some_and(|was| was != hash) {
+            *late = None;
+        }
+    }
+
+    pub fn snapshot(&self) -> Option<Vec<(String, u8, String, u128)>> {
+        let late = self.late.lock().unwrap_or_else(|e| e.into_inner());
+        Some(late.as_ref()?.iter().map(|((k, kind, n), h)| (k.clone(), *kind, n.clone(), *h)).collect())
+    }
+}
+
 /// A crate-graph node's compile-time environment, immutable: what `env!`, `option_env!` and the
 /// proc macros it calls read in that crate. Its own variables (cargo's per-crate ones, build-script
 /// `rustc-env`), then cargo's `[env]` for names it does not set; a name it does not set at all
@@ -714,14 +746,19 @@ pub struct CrateEnv {
     name: Box<str>,
     /// sorted by name, one entry per name
     vars: Box<[(Box<str>, Box<str>)]>,
+    lease: Option<std::sync::Arc<LeaseInputs>>,
 }
 
 impl CrateEnv {
     /// Restore a sealed node with its original, strictly name-ordered variables.
     pub fn from_recorded(name: &str, node: u128, env: u128, vars: &[(String, String)]) -> Self {
         let vars = vars.iter().map(|(k, v)| (k.as_str().into(), v.as_str().into())).collect();
-        Self { node, env, name: name.into(), vars }
+        Self { node, env, name: name.into(), vars, lease: None }
     }
+
+    /// Attach the private view before sharing this node with the parser.
+    pub fn bind_lease(&mut self, inputs: std::sync::Arc<LeaseInputs>) { self.lease = Some(inputs); }
+    pub fn lease_inputs(&self) -> Option<&std::sync::Arc<LeaseInputs>> { self.lease.as_ref() }
 
     /// The node's identity: its name, version, origin, root, edition, kind and side, features,
     /// cfg set, environment and its (alias, dependency node) edges, never its position in a graph.
@@ -731,6 +768,7 @@ impl CrateEnv {
     /// `key`'s value; None when the node does not set it (an empty value is Some("")).
     pub fn get(&self, key: &str) -> Option<&str> {
         self.vars.binary_search_by(|(k, _)| (**k).cmp(key)).ok().map(|i| &*self.vars[i].1)
+            .or_else(|| self.lease.as_ref()?.vars.get(key).map(String::as_str))
     }
     /// Every variable the node sets, sorted by name.
     pub fn vars(&self) -> impl Iterator<Item = (&str, &str)> {
@@ -791,7 +829,7 @@ impl CrateEnv {
             h.str(alias);
             h.u128(*dep);
         }
-        CrateEnv { node: h.finish128(), env, name: n.name.into(), vars: vars.into() }
+        CrateEnv { node: h.finish128(), env, name: n.name.into(), vars: vars.into(), lease: None }
     }
 }
 

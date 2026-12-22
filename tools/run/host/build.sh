@@ -19,6 +19,14 @@
 #      HOST_TARGET_DIR  cargo target dir (default <root>/target/hostbuild-<mode>: each flavour keeps its own,
 #                     RUSTFLAGS differ between them)
 #      HOST_PGO_DIR   pgo work dir (raw profiles, merged profile; default <root>/local/hostopt/<triple>)
+#      HOST_SIGN      set to 0 to leave both binaries as the linker signed them on macOS
+#
+# On macOS, with the local identity "makepad local signing" (tools/macos/make-signing-identity.sh) or a
+# MAKEPAD_SIGN_IDENTITY, makepad and makepad-launcher are signed as nl.makepad.host and nl.makepad.launcher
+# (tools/macos/sign-app.sh: no Hardened Runtime, so the JIT maps code as before). Their designated
+# requirement is then the same for every build, so Keychain and privacy grants survive a rebuild. Without
+# such an identity, or when signing fails (a locked keychain on a headless box), the binaries stay as the
+# linker signed them: signing never fails the build.
 #
 # The flags go through --target <host triple>, so build scripts and proc macros are built plain (they are
 # neither instrumented nor profiled). Release-class build, CARGO_INCREMENTAL=0, nice.
@@ -93,6 +101,25 @@ order_text() {
     nice -n 15 cargo rustc "$@" --bin makepad -- "${flags[@]}"
 }
 
+# sign <installed copy> <built binary> <identifier>: see the header. A failed signing restores the built copy.
+sign() {
+    local copy=$1 built=$2 id=$3 script=$root/tools/macos/sign-app.sh with=${MAKEPAD_SIGN_IDENTITY:-} found log
+    case $triple in *-apple-darwin) ;; *) return 0 ;; esac
+    [ "${HOST_SIGN:-1}" != 0 ] && [ -f "$script" ] || return 0
+    if [ -z "$with" ]; then
+        with="makepad local signing"
+        found=$(security find-identity -v -p codesigning ${MAKEPAD_SIGN_KEYCHAIN:+"$MAKEPAD_SIGN_KEYCHAIN"} 2>/dev/null) || return 0
+        case $found in *"\"$with\""*) ;; *) return 0 ;; esac
+    fi
+    if log=$(bash "$script" "$copy" "$id" 2>&1 < /dev/null); then
+        [ "$with" != - ] || with="an ad-hoc signature"
+        echo "build.sh: signed $id with $with"
+    else
+        echo "build.sh: signing $id failed, it stays as the linker signed it: ${log##*$'\n'}"
+        cp "$built" "$copy"
+    fi
+}
+
 # build <flavour> <extra rustflags> <out>
 build() {
     local flavour=$1 extra=$2 out=$3
@@ -113,8 +140,10 @@ build() {
     echo "build.sh: $flavour built in $((SECONDS - t0)) s"
     local launcher=$(dirname "$out")/makepad-launcher
     cp "$td/$triple/host/makepad-launcher" "$launcher.new"
+    sign "$launcher.new" "$td/$triple/host/makepad-launcher" nl.makepad.launcher
     mv "$launcher.new" "$launcher"
     cp "$td/$triple/host/makepad" "$out.new"
+    sign "$out.new" "$td/$triple/host/makepad" nl.makepad.host
     mv "$out.new" "$out"
     if [ "$out" = "$root/target/host/makepad" ] && [ -f "$root/target/release/makepad" ] && [ "$root/target/release/makepad" -ot "$out" ]; then
         rm -f "$root/target/release/makepad" "$root/target/release/makepad.d"

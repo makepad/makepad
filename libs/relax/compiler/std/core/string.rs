@@ -1004,125 +1004,77 @@ impl<T: fmt::Display + ?Sized> ToString for T {
     }
 }
 
-/// real alloc's SpecToString classes, selected by type identity with lifetimes erased.
-/// A non-generic classifier keeps the comparisons out of each ToString instance; the inliner
-/// folds it for the constant type id of an instance.
-fn spec_class(id: u64) -> u8 {
-    macro_rules! classes {
-        ($($t:ty => $class:expr,)*) => {
-            $(
-                if id == unsafe { crate::intrinsics_mem::type_id::<$t>() } {
-                    return $class;
+/// Keep each type test in the monomorphized body. Lowering knows both
+/// halves of the type id and can discard unrelated formatting paths.
+fn exact_to_string<T: ?Sized>(v: &T) -> Option<String> {
+    macro_rules! specialize {
+        ($ty:ty, $x:ident => $value:expr) => {
+            // SAFETY: type ids have no value-level preconditions. Compare
+            // both halves before interpreting the reference, including its
+            // metadata for str. No borrowed data escapes the conversion.
+            if unsafe { crate::intrinsics_mem::type_id::<T>() == crate::intrinsics_mem::type_id::<$ty>() } {
+                if unsafe { crate::intrinsics_mem::type_id_hi::<T>() == crate::intrinsics_mem::type_id_hi::<$ty>() } {
+                    // SAFETY: the source and destination name the same type
+                    // modulo regions. The reference lives only in this arm.
+                    let $x = unsafe { crate::mem::transmute_copy::<&T, &$ty>(&v) };
+                    return Some($value);
                 }
-            )*
+            }
         };
     }
-    classes! {
-        str => 1,
-        &'static str => 2,
-        &&'static str => 3,
-        &&&'static str => 4,
-        &&&&'static str => 5,
-        &&&&&'static str => 6,
-        &&&&&&'static str => 7,
-        &&&&&&&'static str => 8,
-        &&&&&&&&'static str => 9,
-        &&&&&&&&&'static str => 10,
-        &&&&&&&&&&'static str => 11,
-        &&&&&&&&&&&'static str => 12,
-        &&&&&&&&&&&&'static str => 13,
-        String => 14,
-        crate::borrow::Cow<'static, str> => 15,
-        char => 16,
-        bool => 17,
-        u8 => 18,
-        u16 => 19,
-        u32 => 20,
-        u64 => 21,
-        usize => 22,
-        u128 => 23,
-        i8 => 24,
-        i16 => 25,
-        i32 => 26,
-        i64 => 27,
-        isize => 28,
-        i128 => 29,
-        crate::fmt::Arguments<'static> => 30,
+    macro_rules! str_refs {
+        ($s:ident, $value:expr;) => {};
+        ($s:ident, $value:expr; $ty:ty $(,$next:ty)*) => {
+            specialize!($ty, $s => String::from($value));
+            str_refs!($s, *$value; $($next),*);
+        };
     }
-    0
-}
+    str_refs!(s, s; str, &str, &&str, &&&str, &&&&str, &&&&&str, &&&&&&str,
+        &&&&&&&str, &&&&&&&&str, &&&&&&&&&str, &&&&&&&&&&str, &&&&&&&&&&&str, &&&&&&&&&&&&str);
+    specialize!(String, s => String::from(s.as_str()));
+    specialize!(crate::borrow::Cow<'_, str>, s => String::from(&**s));
+    specialize!(char, c => String::from(c.encode_utf8(&mut [0; 4])));
+    specialize!(bool, b => String::from(if *b { "true" } else { "false" }));
+    specialize!(crate::fmt::Arguments<'_>, args => crate::fmt::format(*args));
 
-/// real alloc's SpecToString: preserve each specialized type's allocation capacity.
-fn exact_to_string<T: ?Sized>(v: &T) -> Option<String> {
+    // Match the specialized integer conversions' allocation capacities.
     macro_rules! integer {
-        (unsigned $t:ty) => {{
-            let n = unsafe { *(v as *const T as *const $t) };
-            let digits = match n.checked_ilog10() {
-                Some(l) => l as usize + 1,
-                None => 1,
-            };
-            integer!(n, digits)
-        }};
-        (signed $t:ty) => {{
-            let n = unsafe { *(v as *const T as *const $t) };
-            const SIZE: usize = <$t>::MAX.ilog10() as usize + 1;
-            integer!(n, SIZE + (n < 0) as usize)
-        }};
+        (unsigned $t:ty) => {
+            specialize!($t, v => {
+                let n = *v;
+                let digits = match n.checked_ilog10() {
+                    Some(l) => l as usize + 1,
+                    None => 1,
+                };
+                integer!(n, digits)
+            })
+        };
+        (signed $t:ty) => {
+            specialize!($t, v => {
+                let n = *v;
+                const SIZE: usize = <$t>::MAX.ilog10() as usize + 1;
+                integer!(n, SIZE + (n < 0) as usize)
+            })
+        };
         ($n:ident, $capacity:expr) => {{
             let mut s = String::with_capacity($capacity);
             let _ = fmt::Write::write_fmt(&mut s, format_args!("{}", $n));
-            Some(s)
+            s
         }};
     }
-
-    match spec_class(unsafe { crate::intrinsics_mem::type_id::<T>() }) {
-        1 => {
-            let s = unsafe { crate::mem::transmute_copy::<&T, &str>(&v) };
-            Some(String::from(s))
-        }
-        class @ 2..=13 => {
-            let mut p = v as *const T as *const u8;
-            let mut remaining = class - 2;
-            while remaining > 0 {
-                p = unsafe { *(p as *const *const u8) };
-                remaining -= 1;
-            }
-            Some(String::from(unsafe { *(p as *const &str) }))
-        }
-        14 => {
-            let s = unsafe { &*(v as *const T as *const String) };
-            Some(String::from(s.as_str()))
-        }
-        15 => {
-            let s = unsafe { &*(v as *const T as *const crate::borrow::Cow<'_, str>) };
-            Some(String::from(&**s))
-        }
-        16 => {
-            let c = unsafe { *(v as *const T as *const char) };
-            Some(String::from(c.encode_utf8(&mut [0; 4])))
-        }
-        17 => {
-            let b = unsafe { *(v as *const T as *const bool) };
-            Some(String::from(if b { "true" } else { "false" }))
-        }
-        18 => integer!(unsigned u8),
-        19 => integer!(unsigned u16),
-        20 => integer!(unsigned u32),
-        21 => integer!(unsigned u64),
-        22 => integer!(unsigned usize),
-        23 => integer!(unsigned u128),
-        24 => integer!(signed i8),
-        25 => integer!(signed i16),
-        26 => integer!(signed i32),
-        27 => integer!(signed i64),
-        28 => integer!(signed isize),
-        29 => integer!(signed i128),
-        30 => {
-            let args = unsafe { *(v as *const T as *const crate::fmt::Arguments<'_>) };
-            Some(crate::fmt::format(args))
-        }
-        _ => None,
-    }
+    integer!(unsigned u8);
+    integer!(unsigned u16);
+    integer!(unsigned u32);
+    integer!(unsigned u64);
+    integer!(unsigned usize);
+    integer!(unsigned u128);
+    integer!(signed i8);
+    integer!(signed i16);
+    integer!(signed i32);
+    integer!(signed i64);
+    integer!(signed isize);
+    integer!(signed i128);
+    None
 }
 
 mod borrow_impls {

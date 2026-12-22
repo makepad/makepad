@@ -193,7 +193,7 @@ impl<B: FrontBindings> FrontCodeDbReader for FrontBridge<B> {
     }
 }
 
-/// Only declarations added, retired or replaced by live edits. Untouched
+/// Declarations collected locally, retired or replaced by live edits. Untouched
 /// candidates keep their order and visibility in the pinned impl index.
 #[derive(Default)]
 struct ImplEdits {
@@ -233,9 +233,8 @@ impl<B: FrontBindings> TypesBridge<B> {
         use relax_types::next_solver::ClausePolarity;
         let Some(projection) = &self.projection else { return };
         let mut edits = ImplEdits { retired: tcx.refused_impls.clone(), ..Default::default() };
-        // A sparse append before the first edit only changes visibility
-        // in the pinned index. Rolled-back versions still count as edits.
-        if prog.has_edit_versions() {
+        // Deferred loads can add local declarations before the first edit.
+        if prog.has_edit_versions() || projection.has_unprojected(prog) {
             for (def, row) in tcx.impls.iter() {
                 if edits.retired.contains(&def) { continue; }
                 let d = prog.def(def);
@@ -330,7 +329,13 @@ impl<B: FrontBindings> TypesCodeDbReader for TypesBridge<B> {
             return if self.projection.is_some() { Ok(None) } else { Err(types::ReadError::Unavailable) };
         }
         let row = meta.definitions.get(&id).ok_or(types::ReadError::Corrupt)?;
-        row.ty.as_ref().map(|t| self.decode(tys, krate, |d| d.ty(t))).transpose()
+        let Some(t) = &row.ty else { return Ok(None) };
+        match self.decode(tys, krate, |d| d.ty(t)) {
+            // A referenced file may still be skipped. Local lowering records
+            // the missing name so demand can load it and retry.
+            Err(types::ReadError::Unavailable) if self.projection.is_some() => Ok(None),
+            result => result.map(Some),
+        }
     }
 
     fn fn_sig(&self, tys: &Types, id: DefId) -> Result<Option<Arc<FnSigT>>, types::ReadError> {

@@ -676,7 +676,11 @@ pub(super) fn opaque_hidden(u: &Unit, o: DefId) -> Option<TyId> {
 /// Live sessions (M10): struct `d` with the ADTs whose fields hold it (ty_holds), and theirs: the
 /// types whose layout follows `d`'s, and every type a value of `d` can be held in.
 pub(super) fn holding_adts(u: &Unit, d: DefId) -> Vec<DefId> {
-    let mut s = vec![d];
+    holding_any(u, vec![d])
+}
+
+/// As `holding_adts`, of every ADT in `s`.
+pub(super) fn holding_any(u: &Unit, mut s: Vec<DefId>) -> Vec<DefId> {
     loop {
         let n = s.len();
         for (a, adt) in u.tcx.adts.iter() {
@@ -722,7 +726,8 @@ pub(super) fn fresh_layout_struct(u: &Unit, d: DefId, versions: &[(crate::progra
 /// frames at the install). None: no running value of it is left.
 pub(super) fn no_live_values(u: &Unit, d: DefId, s: &[DefId], visible: &[bool]) -> Option<String> {
     let name = def_name(&u.prog, d);
-    let held = |t: TyId| ty_holds(u, t, s, 0);
+    let h = Handlers::new(u, s);
+    let held = |t: TyId| h.reaches(t);
     let mut at: Vec<DefId> = u.statics.keys().chain(u.tls_places.keys()).copied().collect();
     at.sort_unstable_by_key(|s| s.0);
     for st in at {
@@ -749,7 +754,7 @@ pub(super) fn no_live_values(u: &Unit, d: DefId, s: &[DefId], visible: &[bool]) 
     // (in the crates that can name it: `visible`)
     let mut placed: Vec<DefId> = u.statics.keys().copied().filter(|st| visible[u.prog.def(*st).krate as usize]).collect();
     placed.sort_unstable_by_key(|s| s.0);
-    if let Some((st, from)) = placed.into_iter().find_map(|st| value_reads_layout(u, st, s).map(|f| (st, f))) {
+    if let Some((st, from)) = placed.into_iter().find_map(|st| value_reads_layout(u, st, &[], &h).map(|f| (st, f))) {
         let via = if from == st { String::new() } else { format!(" (through `{}`)", u.prog.def_path(from)) };
         return Some(format!("struct `{}` changed its layout, and the value of `{}` was computed from the old one{} -- restart the app", name, u.prog.def_path(st), via));
     }
@@ -783,38 +788,309 @@ pub(super) fn stored_vtable_holds(u: &Unit, a: u64, s: &[DefId]) -> bool {
     })
 }
 
-/// Live sessions (M10): whether the value of constant or static `c` was computed from the layout
-/// of one of the ADTs `s`: its checked body handles a value of one (body_holds: `size_of::<S>()`,
+/// Live sessions (M10): whether the value of constant or static `c` at `args` was computed from the
+/// layout of one of the ADTs `h` asks for: its checked body handles a value of one (`size_of::<S>()`,
 /// a value built and read) or uses one's fields (`offset_of!`), or a `const fn` its evaluation
 /// ran (its certificate's bodies) does or was instantiated over one. Some: the body that does.
-pub(super) fn value_reads_layout(u: &Unit, c: DefId, s: &[DefId]) -> Option<DefId> {
-    let reads = |f: DefId| body_holds(u, f, s).is_some() || u.tcx.typeck(&u.prog, f).field_uses.iter().any(|(ud, _)| s.contains(ud));
-    if reads(c) {
+pub(super) fn value_reads_layout(u: &Unit, c: DefId, args: &[TyId], h: &Handlers) -> Option<DefId> {
+    let reads = |f: DefId, args: &[TyId]| h.instance(f, args) || u.tcx.typeck(&u.prog, f).field_uses.iter().any(|(ud, _)| h.held.contains(ud));
+    if reads(c, args) {
         return Some(c);
     }
-    let cert = u.const_certs.get(&(c, Vec::new()))?;
+    let cert = u.const_certs.get(&(c, args.to_vec()))?;
     cert.keys.iter().find_map(|k| match k {
         FnKey::Inst(f, args) if *f != c && matches!(u.prog.def(*f).kind, DefKind::Fn | DefKind::AssocFn) && def_is_bound(&u.prog, *f) => {
-            (args.iter().any(|a| ty_holds(u, *a, s, 0)) || reads(*f)).then_some(*f)
+            (args.iter().any(|a| h.reaches(*a)) || reads(*f, args)).then_some(*f)
         }
         _ => None,
     })
 }
 
-/// Live sessions (M10): whether the code of `f` (its signature and its checked body: the types
-/// of its expressions and patterns, and the generic arguments of its paths and method calls) can
-/// handle a value of one of `s` (ty_holds): it is built for their layouts. Some: the first such
-/// type.
-pub(super) fn body_holds(u: &Unit, f: DefId, s: &[DefId]) -> Option<TyId> {
-    let held = |t: &TyId| ty_holds(u, *t, s, 0);
-    if let Some(t) = u.tcx.fn_sig(&u.prog, f).and_then(|g| g.params(&u.tcx.tys).iter().chain([&g.ret]).copied().find(held)) {
-        return Some(t);
+/// Live sessions: who handles values of the ADTs `held`, also where no type written down shows it.
+/// Code reads its types at its instance's arguments: `S::Item` is one of `held` in `f::<Three>`, and
+/// a `Keep<Three>` holds one in a field of that type, though neither key names it (`ty_holds`). Code
+/// lowered in place of a call has no edge to a slot whose key would. The answers are kept: made for
+/// one state of the program.
+pub(super) struct Handlers<'a> {
+    u: &'a Unit,
+    held: &'a [DefId],
+    /// per type: whether it reaches one of `held`
+    types: std::cell::RefCell<crate::fxhash::HashMap<TyId, bool>>,
+    /// per ADT: whether the type of a field, its own or one further in, holds a projection
+    projecting: std::cell::RefCell<crate::fxhash::HashMap<DefId, bool>>,
+    /// per body: None, it handles one at any arguments; else its types that the arguments decide
+    bodies: std::cell::RefCell<crate::fxhash::HashMap<DefId, Option<std::rc::Rc<[TyId]>>>>,
+    /// whether any projection yields one (any_yields)
+    yielded: std::cell::OnceCell<bool>,
+    visible: std::cell::OnceCell<Vec<bool>>,
+}
+
+impl<'a> Handlers<'a> {
+    pub(super) fn new(u: &'a Unit, held: &'a [DefId]) -> Self {
+        Handlers { u, held, types: Default::default(), projecting: Default::default(), bodies: Default::default(), yielded: Default::default(), visible: Default::default() }
     }
+
+    /// Whether a value of the concrete type `t` can hold a value of one of `held`: `ty_holds`, with
+    /// its projections and its fields' resolved.
+    pub(super) fn reaches(&self, t: TyId) -> bool {
+        // past this many types, one that grows with each field: counted as holding one
+        const MANY: usize = 1 << 14;
+        let known = |t: TyId| self.types.borrow().get(&t).copied();
+        if let Some(held) = known(t) {
+            return held;
+        }
+        let (u, tys) = (self.u, &self.u.tcx.tys);
+        let mut seen: crate::fxhash::HashSet<TyId> = Default::default();
+        let mut work = vec![self.resolved(t)];
+        let held = loop {
+            let Some(x) = work.pop() else { break false };
+            let Some(x) = x else { break true };
+            if known(x) == Some(false) || !seen.insert(x) {
+                continue;
+            }
+            if known(x) == Some(true) || seen.len() > MANY || ty_holds(u, x, self.held, 0) {
+                break true;
+            }
+            // (a part is resolved with the whole: alone it may lack its binder)
+            ty_parts(u, x, &mut |p| work.push(Some(p)));
+            if let crate::types::TyKind::Adt(d, args, _) = *tys.kind(x) {
+                if self.projects(d) {
+                    work.extend(field_types(u, d).map(|f| self.resolved(tys.subst(f, tys.list(args)))));
+                }
+            }
+        };
+        let mut types = self.types.borrow_mut();
+        if !held {
+            types.extend(seen.into_iter().map(|x| (x, false)));
+        }
+        types.insert(t, held);
+        held
+    }
+
+    /// Whether the code of `f` at `args` can handle a value of one of `held`.
+    pub(super) fn instance(&self, f: DefId, args: &[TyId]) -> bool {
+        self.open_types(f).is_none_or(|open| open.iter().any(|&t| self.reaches(self.u.tcx.tys.subst(t, args))))
+    }
+
+    /// Whether the code of `f` (None: glue) can at arguments that name the items `named` (None: it
+    /// has none), none of them held: `f` or a fn among them does at any arguments (a closure or a
+    /// future names its fn), or a projection, their own or a field's, may yield one.
+    fn any_named(&self, f: Option<DefId>, named: Option<&[DefId]>, p: &PoolCode) -> bool {
+        let kind = |d: DefId| self.u.prog.def(d).kind;
+        let yielded = |open: bool| open && *self.yielded.get_or_init(|| self.any_yields(p));
+        let any = |d: DefId| match kind(d) {
+            // (a fn of a crate that cannot name one is written with none)
+            DefKind::Fn | DefKind::AssocFn => (self.visible()[self.u.prog.def(d).krate as usize] || yielded(true))
+                && self.open_types(d).is_none_or(|open| yielded(!open.is_empty())),
+            DefKind::Variant => self.held.contains(&self.u.prog.def(d).parent),
+            DefKind::ForeignFn => true,
+            _ => yielded(self.projects(d)),
+        };
+        match (f, named) {
+            (Some(f), None) if matches!(kind(f), DefKind::Fn | DefKind::AssocFn) => self.instance(f, &[]),
+            (Some(f), _) if !matches!(kind(f), DefKind::Fn | DefKind::AssocFn) => true,
+            (f, named) => f.is_some_and(any) || named.unwrap_or_default().iter().any(|&d| any(d)),
+        }
+    }
+
+    /// The crates that can name one of `held`.
+    fn visible(&self) -> &[bool] {
+        self.visible.get_or_init(|| crates_seeing_edit(&self.u.prog, self.held.iter().map(|d| self.u.prog.def(*d).file)))
+    }
+
+    /// Whether some projection resolves to a type holding one: an impl's associated type is written
+    /// with it, or may be (one with no type to ask, a default, a source file not read).
+    fn any_yields(&self, p: &PoolCode) -> bool {
+        let prog = &self.u.prog;
+        if !p.impls_known() { return true; }
+        let visible = self.visible();
+        let written = (0..prog.defs.len() as u32).map(DefId).filter(|&d| prog.def(d).kind == DefKind::AssocTy);
+        written.chain(prog.impl_trait_in_trait_data.keys().copied()).any(|d| {
+            let def = prog.def(d);
+            if !visible[def.krate as usize] || !prog.is_current_version(def.file) { return false; }
+            if prog.def(def.parent).kind == DefKind::Trait && !prog.impl_trait_in_trait_data.contains_key(&d) {
+                let ast = &prog.files[def.file as usize].ast;
+                return ast.as_alias(&ast.item(def.item).kind).is_none_or(|a| a.ty.get().is_some());
+            }
+            self.u.tcx.type_of(prog, d).map_or(true, |t| ty_holds(self.u, t, self.held, 0))
+        })
+    }
+
+    /// The installed code without a name that may (PoolCode): `slots` cannot tell of it. What is not
+    /// asked within NAMING counts as such.
+    pub(super) fn unnamed(&self) -> Vec<u32> {
+        PoolCode::new(self.u, self.held).map_or_else(Vec::new, |p| p.unnamed_users(&|f, named| self.any_named(f, named, &p)))
+    }
+
+    fn open_types(&self, f: DefId) -> Option<std::rc::Rc<[TyId]>> {
+        let known = self.bodies.borrow().get(&f).cloned();
+        known.unwrap_or_else(|| {
+            let types = body_types(self.u, f);
+            let open = (!types.iter().any(|t| ty_holds(self.u, *t, self.held, 0)))
+                .then(|| types.into_iter().filter(|t| self.open(*t)).collect());
+            self.bodies.borrow_mut().insert(f, open.clone());
+            open
+        })
+    }
+
+    /// The slots whose code can handle a value of one of `held`: by the types of their key, by those
+    /// of their body at its arguments, or by code they hold a copy of (hosts_of_unslotted). Not
+    /// code in flight only (`removed`: in_flight_only).
+    pub(super) fn slots(&self, removed: &[DefId]) -> crate::fxhash::HashSet<u32> {
+        let u = self.u;
+        let visible = self.visible();
+        let handles = |i: u32| match u.fns[i as usize].key() {
+            FnKey::Glue(crate::jit::GLUE_UNNAMED, _) => false,
+            FnKey::Glue(_, t) => self.reaches(*t),
+            FnKey::Shim(sh) => sh.args.iter().any(|a| self.reaches(*a)),
+            FnKey::Inst(d, args) => args.iter().any(|a| self.reaches(*a)) || {
+                let (f, def) = (&u.fns[i as usize], u.prog.def(*d));
+                // (a crate that cannot name one meets it only through an impl its arguments bring)
+                matches!(def.kind, DefKind::Fn | DefKind::AssocFn)
+                    && (visible[def.krate as usize] || args.iter().any(|a| names_crate(u, *a, visible)))
+                    && (f.is_compiled() || f.meta().rir.is_some() || u.has_copies(i) || !u.closures_of_slots([i]).is_empty())
+                    && self.instance(*d, args)
+            },
+            _ => false,
+        };
+        let copied = copied_handlers(u, self.held, || PoolCode::new(u, self.held).map_or_else(Vec::new, |p| p.hosts_of_unslotted(&|f, named| self.any_named(f, named, &p))));
+        (0..u.fns.len() as u32).filter(|&i| handles(i)).chain(copied).filter(|&i| !in_flight_only(u, i, removed)).collect()
+    }
+
+    /// None: still under a binder that is not its fn's, so its projections cannot be resolved.
+    fn resolved(&self, t: TyId) -> Option<TyId> {
+        let (u, tys) = (self.u, &self.u.tcx.tys);
+        if !has_alias(u, t) {
+            return Some(t);
+        }
+        // (a signature's type is under the binder of its late-bound regions)
+        let t = tys.instantiate_bound_regions(t, |_| crate::types::RegionId::ERASED);
+        let env = crate::tcx::TypingEnv::fully_monomorphized(&u.prog);
+        (!tys.has_escaping_bound_vars(t)).then(|| u.tcx.try_normalize_erasing_regions(&u.prog, env, t).unwrap_or(t))
+    }
+
+    /// Whether what `t` holds may not show in it: a projection, or a field's.
+    fn open(&self, t: TyId) -> bool {
+        let mut open = has_alias(self.u, t) || matches!(*self.u.tcx.tys.kind(t), crate::types::TyKind::Adt(d, ..) if self.projects(d));
+        if !open {
+            ty_parts(self.u, t, &mut |p| open = open || self.open(p));
+        }
+        open
+    }
+
+    fn projects(&self, d: DefId) -> bool {
+        let known = |d: DefId| self.projecting.borrow().get(&d).copied();
+        if let Some(open) = known(d) {
+            return open;
+        }
+        let mut seen: crate::fxhash::HashSet<DefId> = Default::default();
+        seen.insert(d);
+        let mut work: Vec<TyId> = field_types(self.u, d).collect();
+        let open = loop {
+            let Some(t) = work.pop() else { break false };
+            if has_alias(self.u, t) {
+                break true;
+            }
+            if let crate::types::TyKind::Adt(a, ..) = *self.u.tcx.tys.kind(t) {
+                match known(a) {
+                    Some(true) => break true,
+                    None if seen.insert(a) => work.extend(field_types(self.u, a)),
+                    _ => {}
+                }
+            }
+            ty_parts(self.u, t, &mut |p| work.push(p));
+        };
+        let mut projecting = self.projecting.borrow_mut();
+        if !open {
+            projecting.extend(seen.into_iter().map(|a| (a, false)));
+        }
+        projecting.insert(d, open);
+        open
+    }
+}
+
+fn has_alias(u: &Unit, t: TyId) -> bool {
+    u.tcx.tys.flags(t).intersects(crate::types::TypeFlags::HAS_ALIAS)
+}
+
+/// The declared types of ADT `d`'s fields.
+fn field_types(u: &Unit, d: DefId) -> impl Iterator<Item = TyId> + '_ {
+    u.tcx.adts.get(&d).into_iter().flat_map(|adt| adt.variants.iter().flat_map(|v| v.fields.iter().map(|f| f.ty)))
+}
+
+/// The types `t` is written with, one level in, as ty_holds walks them.
+fn ty_parts(u: &Unit, t: TyId, each: &mut dyn FnMut(TyId)) {
+    use crate::types::TyKind::*;
+    let tys = &u.tcx.tys;
+    match tys.kind(t).clone() {
+        Adt(_, args, _) | FnDef(_, args, _) | Tuple(args) => tys.list(args).iter().for_each(|a| each(*a)),
+        Ref(_, x, _) | Ptr(_, x) | Slice(x) | Array(x, _) => each(x),
+        FnPtr(ps, r, _, _) => {
+            tys.list(ps).iter().for_each(|a| each(*a));
+            each(r);
+        }
+        Closure(file, expr, c) => {
+            [c.parent_args, c.closure_sig_as_fn_ptr_ty, c.tupled_upvars_ty].into_iter().for_each(&mut *each);
+            if u.tcx.is_coroutine(t) {
+                coroutine_saved(u, file, expr, c.parent_args).into_iter().flatten().for_each(each);
+            }
+        }
+        Dyn(_, args, bounds, ..) => {
+            tys.list(args).iter().for_each(|a| each(*a));
+            tys.list(bounds).iter().for_each(|b| each(b.1));
+        }
+        Alias(_, a) => tys.list(a.args).iter().for_each(|a| each(*a)),
+        _ => {}
+    }
+}
+
+/// Whether type `t` names an item of one of the `visible` crates: an impl there can say what a
+/// projection of it is.
+fn names_crate(u: &Unit, t: TyId, visible: &[bool]) -> bool {
+    use crate::types::TyKind::*;
+    let mut named = match *u.tcx.tys.kind(t) {
+        Adt(d, ..) | FnDef(d, ..) | Dyn(d, ..) | Foreign(d) => visible[u.prog.def(d).krate as usize],
+        Closure(file, ..) => visible[u.prog.file_crate[file as usize] as usize],
+        _ => false,
+    };
+    if !named {
+        ty_parts(u, t, &mut |p| named = named || names_crate(u, p, visible));
+    }
+    named
+}
+
+/// Every type the code of `f` is lowered with, at its own parameters and once each: its
+/// signature's, and its checked body's expressions, patterns, locals, adjustments, and calls,
+/// also those a `for`, a `?` or an operator stands for.
+fn body_types(u: &Unit, f: DefId) -> Vec<TyId> {
     let body = u.tcx.typeck(&u.prog, f);
-    let mut seen: crate::fxhash::HashSet<TyId> = Default::default();
-    let mut ask = |t: &TyId| seen.insert(*t) && held(t);
-    body.expr_ty.iter().chain(body.pat_ty.iter()).copied().find(&mut ask)
-        .or_else(|| body.res_args.values().chain(body.methods.values().map(|m| &m.args)).find_map(|l| u.tcx.tys.list(*l).iter().copied().find(&mut ask)))
+    let mut types: Vec<TyId> = body.expr_ty.iter().chain(body.pat_ty.iter()).chain(body.inline_const_types.values()).copied().collect();
+    types.extend(body.locals.iter().map(|l| l.ty).chain(body.awaits.iter().map(|a| a.1)).chain([body.ret]));
+    if let Some(sig) = u.tcx.fn_sig(&u.prog, f) {
+        types.extend(sig.params(&u.tcx.tys).iter().chain([&sig.ret]));
+    }
+    for a in body.adjustments.values() {
+        types.extend(a.operand.iter().chain(a.value.iter()).map(|a| a.target));
+    }
+    types.extend(body.closure_sigs.values().map(|s| s.liberated));
+    types.extend(body.call_traits.values().flat_map(|c| [c.self_ty, c.tupled_args]));
+    types.extend(body.for_into.values().chain(body.try_branch.values()).map(|x| x.2));
+    let calls = body.res_args.values().copied().chain(body.methods.values().chain(body.binops.values()).map(|m| m.args))
+        .chain([&body.ov_index, &body.mutable_index, &body.std_index, &body.for_next, &body.try_from_residual].into_iter().flat_map(|t| t.values().map(|x| x.1)))
+        .chain(body.for_into.values().chain(body.try_branch.values()).map(|x| x.1));
+    for l in calls {
+        types.extend(u.tcx.tys.list(l));
+    }
+    types.sort_unstable_by_key(|t| t.0);
+    types.dedup();
+    types
+}
+
+/// Live sessions (M10): whether the code of `f` (its signature and its checked body: body_types)
+/// can handle a value of one of `s` (ty_holds) at any arguments: it is built for their layouts.
+/// Some: the first such type. One its arguments decide: `Handlers`.
+pub(super) fn body_holds(u: &Unit, f: DefId, s: &[DefId]) -> Option<TyId> {
+    body_types(u, f).into_iter().find(|t| ty_holds(u, *t, s, 0))
 }
 
 /// The statics and thread-locals of the running program whose type holds `d` (where a value of

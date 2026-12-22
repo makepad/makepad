@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 use relax_backend::{passes::{self, mem_size, SlotScan}, regalloc::term_uses, rir::*};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Clone, Copy)]
 struct Cell {
@@ -202,7 +202,7 @@ impl Plan {
     }
 }
 
-fn rewrite_calls(f: &mut Func, plans: &BTreeMap<u32, Vec<Plan>>) -> bool {
+fn rewrite_calls(f: &mut Func, plans: &HashMap<u32, Vec<Plan>>) -> bool {
     let mut changed = false;
     for bi in 0..f.blocks.len() {
         if !f.blocks[bi].insts.iter().any(|i| matches!(i, Inst::Call(Callee::Fn(id), ..) if plans.contains_key(id))) {
@@ -252,12 +252,16 @@ fn rewrite_calls(f: &mut Func, plans: &BTreeMap<u32, Vec<Plan>>) -> bool {
 pub(super) fn promote(funcs: &mut BTreeMap<u32, Box<Func>>, keep: &HashSet<u32>, max_results: usize,
                       max_args: usize, optimize: impl Fn(&mut Func) + Sync) {
     let workers = relax_backend::wasm::jobs();
-    for _ in 0..3 {
+    for round in 1..=3 {
         let mut candidates: Vec<_> = funcs.iter().filter_map(|(&id, f)| {
-            (!keep.contains(&id) && !f.naked && f.cabi.is_none() && !f.blocks.is_empty())
+            ((f.sret.is_some() || !f.owned.is_empty()) && !keep.contains(&id) && !f.naked && f.cabi.is_none() && !f.blocks.is_empty())
                 .then_some((id, f, Vec::new()))
         }).collect();
+        // A round reads the candidates, then every caller, then rewrites every body.
+        let analyzed = candidates.len();
+        let ticker = super::static_aot::Ticker::new(format!("calls {round}"), analyzed + 2 * funcs.len());
         relax_backend::wasm::parallel_mut(&mut candidates, workers, |_, (_, f, changes)| {
+            ticker.tick();
             for (j, &p) in f.params.iter().enumerate() {
                 let output = j == 0 && f.sret == Some(p) && f.rets.is_empty();
                 let limit = if output { max_results } else if f.owned.contains(&p) { max_args } else { continue };
@@ -265,31 +269,46 @@ pub(super) fn promote(funcs: &mut BTreeMap<u32, Box<Func>>, keep: &HashSet<u32>,
                 if let Some(plan) = analyze(f, j, output, limit) { changes.push(plan); }
             }
         });
-        let mut plans: BTreeMap<_, _> = candidates.into_iter().filter_map(|(id, _, changes)|
+        let mut plans: HashMap<_, _> = candidates.into_iter().filter_map(|(id, _, changes)|
             (!changes.is_empty()).then_some((id, changes))).collect();
-        for f in funcs.values() {
+        if plans.is_empty() { break; }
+        // Each caller can veto a parameter independently. Use the original
+        // parameter index so the order of the vetoes cannot affect the ABI.
+        let mut callers: Vec<_> = funcs.values().map(|f| (f, Vec::new())).collect();
+        relax_backend::wasm::parallel_mut(&mut callers, workers, |_, (f, rejected)| {
+            ticker.tick();
             let (mut scan, mut dom) = (None, None);
             for (bi, b) in f.blocks.iter().enumerate() {
                 for (ii, i) in b.insts.iter().enumerate() {
                     let Inst::Call(c, args, results) = i else { continue };
                     let id = match c {
-                        Callee::CFn(id, _) => { plans.remove(id); continue; }
+                        Callee::CFn(id, _) => { rejected.push((*id, None)); continue; }
                         Callee::Fn(id) => id,
                         _ => continue,
                     };
-                    let Some(changes) = plans.get_mut(id) else { continue };
+                    let Some(changes) = plans.get(id) else { continue };
                     if matches!(b.term, Term::Invoke(..)) && ii + 1 == b.insts.len() || f.guard_call(bi, ii) {
-                        changes.clear();
+                        rejected.push((*id, None));
                     } else {
-                        changes.retain(|p| p.accepts(f, bi, ii, args, results, &mut scan, &mut dom));
+                        for p in changes {
+                            if !p.accepts(f, bi, ii, args, results, &mut scan, &mut dom) {
+                                rejected.push((*id, Some(p.index)));
+                            }
+                        }
                     }
                 }
+            }
+        });
+        for (_, rejected) in callers {
+            for (id, index) in rejected {
+                if let Some(changes) = plans.get_mut(&id) { changes.retain(|p| index.is_some_and(|j| j != p.index)); }
             }
         }
         plans.retain(|_, changes| !changes.is_empty());
         if plans.is_empty() { break; }
         let mut bodies: Vec<_> = funcs.iter_mut().collect();
         relax_backend::wasm::parallel_mut(&mut bodies, workers, |_, (id, f)| {
+            ticker.tick();
             let changes = plans.get(*id);
             if let Some(changes) = changes {
                 // In descending order, entry zeroes for a partial return go

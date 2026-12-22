@@ -778,7 +778,25 @@ impl TlsBindings {
     }
 }
 
+/// Only immutable layout information crosses a producer turn. The next
+/// election must prove the same initializer before assigning new offsets.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct BakedRef {
+    pub row: FastDataMap,
+    pub vtable: bool,
+}
+
+pub(super) type BakedRefs = crate::fxhash::HashMap<Id, BakedRef>;
+
 impl PoolSymDesc {
+    pub(super) fn storage(&self) -> Option<Id> {
+        match self {
+            Self::Made(id) => Some(*id),
+            Self::ThreadLocal(t) => Some(t.initializer),
+            _ => self.object(),
+        }
+    }
+
     fn object(&self) -> Option<Id> {
         match *self {
             Self::Static(i) | Self::StaticAddr(i) | Self::Rw(i) | Self::Data(i) => Some(i),
@@ -808,7 +826,8 @@ impl<'a> DataGraph<'a> {
         Ok(table)
     }
 
-    fn prepare(mut objects: Vec<CheckedData<'a>>, symbols: BTreeMap<Id, PoolSymDesc>) -> Result<(Self, BTreeSet<Id>)> {
+    fn prepare(mut objects: Vec<CheckedData<'a>>, symbols: BTreeMap<Id, PoolSymDesc>, prior: &BakedRefs)
+        -> Result<(Self, BTreeSet<Id>)> {
         use PoolSymDesc::*;
         if !objects.is_sorted_by_key(|o| o.record.data_id) { objects.sort_unstable_by_key(|o| o.record.data_id); }
         let count = objects.len();
@@ -823,6 +842,22 @@ impl<'a> DataGraph<'a> {
         for (&key, desc) in &graph.symbols {
             require(!key.is_zero(), "reserved symbol")?;
             desc.validate()?;
+            if let Some(old) = desc.storage().and_then(|id| prior.get(&id)) {
+                let row = old.row;
+                require(!graph.positions.contains_key(&row.data_id), "resubmitted baked data")?;
+                let rw = row.slab == FastDataReloc::RW;
+                match desc {
+                    ThreadLocal(t) => {
+                        require(rw && row.size == u64::from(t.size) && row.align == t.align, "baked TLS initializer")?;
+                        tls.insert(key, t)?;
+                    }
+                    Made(_) => require(old.vtable, "baked vtable")?,
+                    Rw(_) | Static(_) | StaticAddr(_) => require(rw, "baked domain storage")?,
+                    Data(_) => {}
+                    _ => return Err(invalid("baked descriptor")),
+                }
+                continue;
+            }
             if let Some(target) = desc.object() {
                 let (_, meta) = object(&target).ok_or(invalid("missing initializer"))?;
                 require(matches!((desc, meta.owner),
@@ -868,15 +903,15 @@ impl<'a> DataGraph<'a> {
 
     /// Publication has a complete descriptor table. Check every edge
     /// independently without constructing the receiver's domain closure.
-    pub(super) fn check_publication(objects: Vec<CheckedData<'a>>, symbols: BTreeMap<Id, PoolSymDesc>) -> Result<()> {
-        let (graph, templates) = Self::prepare(objects, symbols)?;
+    pub(super) fn check_publication(objects: Vec<CheckedData<'a>>, symbols: BTreeMap<Id, PoolSymDesc>, prior: &BakedRefs) -> Result<()> {
+        let (graph, templates) = Self::prepare(objects, symbols, prior)?;
         let check = |part: &[CheckedData<'_>]| {
             let mut used = Vec::new();
             for (rec, meta) in part.iter().map(CheckedData::parts) {
                 Self::check_edges(rec, meta, &templates, &mut used, |key, role, _| {
                     graph.symbols.get(&key).ok_or(invalid("missing data symbol"))?.check_role(role)
                 })?;
-                graph.check_vtable(rec, meta)?;
+                graph.check_vtable(rec, meta, prior)?;
             }
             Ok::<_, WireError>(())
         };
@@ -898,9 +933,14 @@ impl<'a> DataGraph<'a> {
     /// descriptors, including their names and relocation tables.
     pub(crate) fn from_tables(objects: Vec<CheckedData<'a>>, symbols: BTreeMap<Id, PoolSymDesc>,
         direct_slot: impl Fn(&Id) -> bool) -> Result<Self> {
+        Self::with_prior(objects, symbols, direct_slot, &BakedRefs::default())
+    }
+
+    fn with_prior(objects: Vec<CheckedData<'a>>, symbols: BTreeMap<Id, PoolSymDesc>,
+        direct_slot: impl Fn(&Id) -> bool, prior: &BakedRefs) -> Result<Self> {
         use std::collections::btree_map::Entry;
         use PoolSymDesc::*;
-        let (mut graph, templates) = Self::prepare(objects, symbols)?;
+        let (mut graph, templates) = Self::prepare(objects, symbols, prior)?;
         let count = graph.objects.len();
         let mut parents = vec![Vec::new(); count];
         let mut used = Vec::new();
@@ -916,11 +956,15 @@ impl<'a> DataGraph<'a> {
                 };
                 desc.check_role(role)?;
                 if first && !graph.private[i] {
-                    if let Some(target) = desc.object() { parents[graph.positions[&target]].push(i); }
+                    if let Some(target) = desc.object() {
+                        if let Some(old) = prior.get(&target) {
+                            graph.private[i] = old.row.slab == FastDataReloc::RW;
+                        } else { parents[graph.positions[&target]].push(i); }
+                    }
                 }
                 Ok(())
             })?;
-            graph.check_vtable(rec, meta)?;
+            graph.check_vtable(rec, meta, prior)?;
         }
         let mut work: Vec<_> = (0..count).filter(|&i| graph.private[i]).collect();
         while let Some(target) = work.pop() {
@@ -940,7 +984,7 @@ impl<'a> DataGraph<'a> {
 
     /// The word index is the slot ordinal. The same patches that produce
     /// the pointers identify drop, methods and supertables, including holes.
-    fn check_vtable(&self, rec: &DataRecord<'_>, meta: &DataMeta) -> Result<()> {
+    fn check_vtable(&self, rec: &DataRecord<'_>, meta: &DataMeta, prior: &BakedRefs) -> Result<()> {
         let Some(v) = &meta.vtable else { return Ok(()) };
         require(self.symbols.get(&v.made) == Some(&PoolSymDesc::Made(rec.data_id)), "vtable made cell")?;
         let word = |at| u64::from_le_bytes(rec.init[at..at + 8].try_into().unwrap());
@@ -958,7 +1002,7 @@ impl<'a> DataGraph<'a> {
             match self.symbols.get(&key) {
                 Some(PoolSymDesc::Thunk(_)) if p.role == RelocRole::Thunk => {}
                 Some(PoolSymDesc::Data(target)) if at > 16 && p.role == RelocRole::Sym
-                    && self.objects[self.positions[target]].record.kind == DataKind::Vtable => {}
+                    && prior.get(target).map_or_else(|| self.objects[self.positions[target]].record.kind == DataKind::Vtable, |r| r.vtable) => {}
                 _ => return Err(invalid("vtable target")),
             }
         }
@@ -1039,8 +1083,12 @@ impl ImageTable {
     }
 
     fn index(&self, domain: u32, object: Id) -> Result<usize> {
+        self.find(domain, object)?.ok_or(invalid("missing data image"))
+    }
+
+    fn find(&self, domain: u32, object: Id) -> Result<Option<usize>> {
         let read = match self {
-            Self::Owned(rows) => return image_index(rows, domain, object).ok_or(invalid("missing data image")),
+            Self::Owned(rows) => return Ok(image_index(rows, domain, object)),
             Self::Mapped { read, .. } => read,
         };
         let (mut lo, mut hi) = (0, self.len());
@@ -1053,11 +1101,11 @@ impl ImageTable {
                 std::cmp::Ordering::Equal => {
                     let (d, key, _) = self.row(mid)?;
                     require(*key == object && d.is_none_or(|n| n == domain), "data image domain")?;
-                    return Ok(mid);
+                    return Ok(Some(mid));
                 }
             }
         }
-        Err(invalid("missing data image"))
+        Ok(None)
     }
 }
 
@@ -1073,11 +1121,19 @@ impl ImageRefs {
     pub(crate) fn bind(&mut self, layout: Option<&DomainRehomer>, domain: u32, id: Id) -> Result<u64> {
         let layout = layout.ok_or(invalid("missing image layout"))?;
         let index = layout.images.index(domain, id)?;
+        self.bind_at(Some(layout), domain, index, id)
+    }
+
+    /// A sealed relocation carries the data-map ordinal. Authenticate the
+    /// selected row against this layout before retaining the edge.
+    pub(crate) fn bind_at(&mut self, layout: Option<&DomainRehomer>, domain: u32, index: usize, id: Id) -> Result<u64> {
+        let layout = layout.ok_or(invalid("missing image layout"))?;
+        let (owner, key, image) = layout.images.row(index)?;
+        require(*key == id && owner.is_none_or(|n| n == domain), "data image identity")?;
         let table = self.table.get_or_insert_with(|| layout.images.clone());
         require(Arc::ptr_eq(table, &layout.images), "mixed image layouts")?;
-        let address = table.row(index)?.2.address;
         self.indices.push(index);
-        Ok(address)
+        Ok(image.address)
     }
 
     pub(crate) fn valid(&self, layout: Option<&DomainRehomer>, domain: u32) -> bool {
@@ -1131,8 +1187,29 @@ pub(crate) struct BakedData {
 }
 
 impl BakedData {
-    pub(crate) fn from_records<'r, 'm>(records: impl IntoIterator<Item = (DataRecord<'r>, &'m [u8])>,
-        symbols: BTreeMap<Id, PoolSymDesc>, slot: impl Fn(&Id) -> Option<u32>, import: impl Fn(&Id) -> Option<u32>) -> Result<Self> {
+    fn place(&mut self, slab: u32, align: u32, size: u64, init: Option<&[u8]>) -> Result<u32> {
+        let private = slab == FastDataReloc::RW;
+        let cursor = if private { self.rw_total_len } else { self.ro.len() as u64 };
+        let start = cursor.checked_next_multiple_of(u64::from(align)).ok_or(invalid("image alignment"))?;
+        // Distinct addresses for ZSTs and space for a one-past pointer or TLS first-use flag.
+        let end = start.checked_add(size).and_then(|n| n.checked_add(1)).ok_or(invalid("image extent"))?;
+        let offset = u32::try_from(start).map_err(|_| invalid("image offset"))?;
+        if let Some(init) = init {
+            let out = if private { &mut self.rw } else { &mut self.ro };
+            let n = to_usize(end, "image extent")?;
+            out.try_reserve(n - out.len()).map_err(|_| WireError::NoRoom { at: out.len(), need: n - out.len() })?;
+            out.resize(offset as usize, 0);
+            out.extend_from_slice(init);
+            out.push(0);
+        }
+        if private { self.rw_total_len = end; }
+        self.align = self.align.max(align);
+        Ok(offset)
+    }
+
+    pub(super) fn from_records<'r, 'm>(records: impl IntoIterator<Item = (DataRecord<'r>, &'m [u8])>,
+        symbols: BTreeMap<Id, PoolSymDesc>, slot: impl Fn(&Id) -> Option<u32>, import: impl Fn(&Id) -> Option<u32>,
+        prior: Option<(&super::pool_index::MappedImage, &BakedRefs)>) -> Result<Self> {
         let mut objects = Vec::new();
         let mut digests = crate::fxhash::HashMap::default();
         for (record, payload) in records {
@@ -1143,35 +1220,23 @@ impl BakedData {
             require(digests.insert(record.data_id, digest).is_none(), "duplicate initializer")?;
             objects.push(CheckedData { record, meta });
         }
-        let graph = DataGraph::from_tables(objects, symbols, |key| slot(key).is_some())?;
+        let empty = BakedRefs::default();
+        let base = prior.map_or(&empty, |(_, refs)| refs);
+        let graph = DataGraph::with_prior(objects, symbols, |key| slot(key).is_some(), base)?;
+        let mut edges = Vec::new();
         let mut result = Self { ro: Vec::new(), rw: Vec::new(), rw_total_len: 0, align: 1, relocs: Vec::new(),
             map: vec![FastDataMap::default(); graph.objects.len()] };
-        let mut ends = [0u64; 2];
         for bss in [false, true] {
             for (i, (rec, meta)) in graph.objects.iter().map(CheckedData::parts).enumerate() {
                 if rec.kind.zero_filled() != bss { continue; }
                 let private = graph.private[i];
                 require(!private || meta.vtable.is_none(), "domain-dependent vtable")?;
-                let end = &mut ends[usize::from(private)];
-                let start = end.checked_next_multiple_of(u64::from(rec.align)).ok_or(invalid("image alignment"))?;
-                // Preserve distinct addresses for zero-sized objects and space
-                // for a one-past pointer or a thread-local first-use flag.
-                *end = start.checked_add(rec.size).and_then(|n| n.checked_add(1)).ok_or(invalid("image extent"))?;
-                let offset = u32::try_from(start).map_err(|_| invalid("image offset"))?;
-                result.align = result.align.max(rec.align);
-                result.map[i] = FastDataMap { data_id: rec.data_id, init_digest: digests[&rec.data_id], slab: u32::from(private),
+                let slab = u32::from(private);
+                let offset = result.place(slab, rec.align, rec.size, (!bss).then_some(rec.init))?;
+                result.map[i] = FastDataMap { data_id: rec.data_id, init_digest: digests[&rec.data_id], slab,
                     offset, size: rec.size, align: rec.align, provenance: meta.provenance as u32 };
-                if !bss {
-                    let out = if private { &mut result.rw } else { &mut result.ro };
-                    let n = to_usize(*end, "image extent")?;
-                    out.try_reserve(n - out.len()).map_err(|_| WireError::NoRoom { at: out.len(), need: n - out.len() })?;
-                    out.resize(offset as usize, 0);
-                    out.extend_from_slice(rec.init);
-                    out.push(0);
-                }
             }
         }
-        result.rw_total_len = ends[1];
         for (i, checked) in graph.objects.iter().enumerate() {
             let rec = &checked.record;
             let dst = result.map[i];
@@ -1182,8 +1247,13 @@ impl BakedData {
                 let desc = if key == SELF_SYM { &this }
                     else { graph.symbols.get(&key).ok_or(invalid("image descriptor"))? };
                 let (target_kind, target_idx) = if let Some(target) = desc.object() {
-                    let loc = result.map[graph.object_index(&target)?];
                     let within = u64::try_from(p.addend).map_err(|_| invalid("image pointer before object"))?;
+                    if let Some(old) = base.get(&target) {
+                        require(within <= old.row.size && (dst.slab != 0 || old.row.slab == 0), "baked pointer target")?;
+                        edges.push((rec.data_id, p.off, target, within));
+                        continue;
+                    }
+                    let loc = result.map[graph.object_index(&target)?];
                     require(within <= loc.size && (dst.slab != 0 || loc.slab == 0), "image pointer target")?;
                     let at = u64::from(loc.offset).checked_add(within).and_then(|n| u32::try_from(n).ok())
                         .ok_or(invalid("image pointer offset"))?;
@@ -1202,8 +1272,138 @@ impl BakedData {
                 result.relocs.push(FastDataReloc { dst_slab: dst.slab, dst_off, target_kind, target_idx });
             }
         }
+        if let Some((image, _)) = prior { result.inherit(image, slot, import)?; }
+        // The resolver has fixed both sets of offsets. Link new objects
+        // referring to existing storage without ever reading the live values.
+        if !edges.is_empty() {
+            let at = |id, add: u64| {
+                let i = result.map.binary_search_by_key(&id, |m| m.data_id).map_err(|_| invalid("baked pointer"))?;
+                let row = result.map[i];
+                let off = u64::from(row.offset).checked_add(add).and_then(|n| u32::try_from(n).ok()).ok_or(invalid("baked offset"))?;
+                Ok::<_, WireError>((row.slab, off))
+            };
+            for (id, off, target, within) in edges {
+                let (dst_slab, dst_off) = at(id, off.into())?;
+                let (target_kind, target_idx) = at(target, within)?;
+                result.relocs.push(FastDataReloc { dst_slab, dst_off, target_kind, target_idx });
+            }
+        }
         result.relocs.sort_unstable_by_key(|r| (r.dst_slab, r.dst_off));
         Ok(result)
+    }
+
+    /// Merge two closed initializer graphs. Only the prior graph still uses
+    /// the incumbent's code and import ordinals. Both use local slab offsets.
+    fn inherit(&mut self, prior: &super::pool_index::MappedImage,
+        slot: impl Fn(&Id) -> Option<u32>, import: impl Fn(&Id) -> Option<u32>) -> Result<()> {
+        use relax_pool_wire::fast::FastRows;
+        let map_len = prior.data_map.stored_len();
+        let head = DataSlabs::open(&prior.data, &prior.launch()?.head, map_len)?.head;
+        let bytes = prior.data.read(0, prior.data.table(&WireSha)?.head.raw_len, &WireSha)?;
+        let mut r = WireReader::new(&bytes);
+        r.take(DataHead::LEN)?;
+        let ro = r.take(to_usize(head.ro_len, "image ro")?)?;
+        let rw = r.take(to_usize(head.rw_init_len, "image rw")?)?;
+        let padding = to_usize(head.relocs_off()?, "image relocation offset")? - r.position();
+        require(r.take(padding)?.iter().all(|&b| b == 0), "image padding")?;
+        let patches = FastRows::<FastDataReloc>::decode(r.take(r.remaining())?)?;
+        let rows = FastRows::<FastDataMap>::decode(prior.data_map.range(0..map_len, &WireSha)?)?;
+
+        // Join in identity order. Keep the inverse address indexes separate:
+        // the same address can refer to unrelated objects in the two inputs.
+        let mut old = rows.iter();
+        let mut incoming = self.map.iter().copied();
+        let mut next = [old.next().transpose()?, incoming.next()];
+        let slabs = [[ro, rw], [&self.ro[..], &self.rw[..]]];
+        let mut spans = [Vec::with_capacity(rows.len()), Vec::with_capacity(self.map.len())];
+        let mut result = Self { ro: Vec::new(), rw: Vec::new(), rw_total_len: 0, align: 1, relocs: Vec::new(), map: Vec::new() };
+        let mut initializers = Vec::new();
+        let mut last = Id::ZERO;
+        while let Some(id) = next.iter().flatten().map(|m| m.data_id).min() {
+            require(last < id, "image data order")?;
+            last = id;
+            let mut selected = None;
+            let mut duplicate = false;
+            for i in 0..2 {
+                let Some(mut m) = next[i].filter(|m| m.data_id == id) else { continue };
+                if i == 0 {
+                    m.validate(&head)?;
+                    next[i] = old.next().transpose()?;
+                } else {
+                    next[i] = incoming.next();
+                }
+                let data = slabs[i][m.slab as usize];
+                let end = u64::from(m.offset).checked_add(m.size).ok_or(invalid("image data extent"))?;
+                let init = if m.slab == FastDataReloc::RW && m.offset as usize >= data.len() { None } else {
+                    Some(data.get(m.offset as usize..to_usize(end, "image data extent")?).ok_or(invalid("image data extent"))?)
+                };
+                spans[i].push((m.slab, m.offset, end, result.map.len()));
+                m.offset = 0;
+                if let Some(other) = selected {
+                    require(other == (m, init), "conflicting image initializer")?;
+                    duplicate = true;
+                }
+                selected = Some((m, init));
+            }
+            let (m, init) = selected.ok_or(invalid("image initializer"))?;
+            result.map.push(m);
+            initializers.push((init, duplicate));
+        }
+        for index in &mut spans {
+            index.sort_unstable();
+            for pair in index.windows(2) {
+                let (a, b) = (pair[0], pair[1]);
+                require(a.0 != b.0 || a.1 < b.1 && a.2 <= u64::from(b.1), "image data overlap")?;
+            }
+        }
+        for bss in [false, true] {
+            for (i, &(init, _)) in initializers.iter().enumerate() {
+                if init.is_none() != bss { continue; }
+                let m = result.map[i];
+                result.map[i].offset = result.place(m.slab, m.align, m.size, init)?;
+            }
+        }
+
+        // A target may be interior or exactly one past its object. A patch
+        // destination must instead fit the full pointer in initialized data.
+        let mut shared = [Vec::new(), Vec::new()];
+        let mut last_patch = None;
+        let imports = u32::try_from(prior.boot.imports.len()).map_err(|_| invalid("image imports"))?;
+        let inputs = patches.iter().map(|r| (0usize, r)).chain(self.relocs.iter().map(|&r| (1, Ok(r))));
+        for (i, patch) in inputs {
+            let mut p = patch?;
+            if i == 0 {
+                p.validate(&head, prior.head.total_syms(), imports)?;
+                require(last_patch.is_none_or(|end| end <= (p.dst_slab, u64::from(p.dst_off))), "image patch order")?;
+                last_patch = Some((p.dst_slab, u64::from(p.dst_off) + 8));
+            }
+            let rebase = |slab: u32, off: u32, width: u64| {
+                let n = spans[i].partition_point(|s| (s.0, s.1) <= (slab, off));
+                let &(kind, start, end, row) = spans[i][..n].last().ok_or(invalid("image pointer object"))?;
+                require(kind == slab && u64::from(off) + width <= end, "image pointer extent")?;
+                let at = result.map[row].offset.checked_add(off - start).ok_or(invalid("image pointer offset"))?;
+                Ok::<_, WireError>((row, at))
+            };
+            let (row, dst) = rebase(p.dst_slab, p.dst_off, 8)?;
+            p.dst_off = dst;
+            let data = if p.dst_slab == FastDataReloc::RO { &result.ro } else { &result.rw };
+            require(data.get(dst as usize..).is_some_and(|s| s.starts_with(&[0; 8])), "image pointer placeholder")?;
+            p.target_idx = match p.target_kind {
+                FastDataReloc::RO | FastDataReloc::RW => rebase(p.target_kind, p.target_idx, 0)?.1,
+                _ if i != 0 => p.target_idx,
+                FastDataReloc::SLOT => slot(&prior.digest(p.target_idx)?.sym).ok_or(invalid("image thunk"))?,
+                FastDataReloc::IMPORT => import(&prior.boot.imports[p.target_idx as usize].0).ok_or(invalid("image import"))?,
+                _ => return Err(invalid("image relocation target")),
+            };
+            if initializers[row].1 { shared[i].push(p); } else { result.relocs.push(p); }
+        }
+        let order = |p: &FastDataReloc| (p.dst_slab, p.dst_off);
+        for patches in &mut shared { patches.sort_unstable_by_key(order); }
+        require(shared[0] == shared[1], "conflicting image relocations")?;
+        result.relocs.append(&mut shared[0]);
+        result.relocs.sort_unstable_by_key(order);
+        *self = result;
+        Ok(())
     }
 
     pub(crate) fn image(&self) -> FastDataImage<'_> {
@@ -1384,6 +1584,15 @@ pub struct DomainRehomer {
 }
 
 impl DomainRehomer {
+    pub(super) fn baked(&self, object: Id) -> Result<Option<FastDataMap>> {
+        let ImageTable::Mapped { read, head, .. } = self.images.as_ref() else { return Ok(None) };
+        let Some(idx) = self.images.find(0, object)? else { return Ok(None) };
+        let mut row = read(idx)?;
+        row.validate(head)?;
+        row.offset = 0;
+        Ok(Some(row))
+    }
+
     pub fn image(&self, domain: u32, object: Id) -> Option<&Image> {
         let idx = self.images.index(domain, object).ok()?;
         Some(&self.images.cached(idx)?.2)
@@ -1762,7 +1971,11 @@ mod tests {
     impl Packed {
         fn new(meta: DataMeta, kind: DataKind, init: &[u64], pointers: &[Pointer]) -> Self {
             let size = if kind.zero_filled() { 8 } else { init.len() as u64 * 8 };
-            let bytes = encode_initializer(&meta, kind, 8, size, &words(init), Some(pointers)).unwrap();
+            Self::with_layout(meta, kind, 8, size, init, pointers)
+        }
+
+        fn with_layout(meta: DataMeta, kind: DataKind, align: u32, size: u64, init: &[u64], pointers: &[Pointer]) -> Self {
+            let bytes = encode_initializer(&meta, kind, align, size, &words(init), Some(pointers)).unwrap();
             let mut metadata = Vec::new();
             meta.encode(&mut metadata).unwrap();
             Self { bytes, metadata }
@@ -1825,9 +2038,172 @@ mod tests {
 
     fn word(image: &Image, at: usize) -> u64 { u64::from_le_bytes(image.bytes[at..at + 8].try_into().unwrap()) }
 
+    fn callback() -> D {
+        D::Foreign(Import { kind: ImportKind::Function, abi: key(42), def: key(43),
+            name: "callback".into(), policy: ImportPolicy::Required })
+    }
+
+    fn bake(packed: &[&Packed], symbols: BTreeMap<Id, D>, slot: u32, import: u32) -> BakedData {
+        bake_with_prior(packed, symbols, slot, import, None).unwrap()
+    }
+
+    fn bake_with_prior(packed: &[&Packed], symbols: BTreeMap<Id, D>, slot: u32, import: u32,
+        prior: Option<(&super::super::pool_index::MappedImage, &BakedRefs)>) -> Result<BakedData> {
+        let proofs: Vec<_> = packed.iter().map(|p| {
+            let mut proof = p.read().0.digest(&WireSha).unwrap().0.to_vec();
+            proof.extend_from_slice(&p.metadata);
+            proof
+        }).collect();
+        BakedData::from_records(packed.iter().zip(&proofs).map(|(p, proof)| (p.read().0, &proof[..])),
+            symbols, |id| (*id == key(40)).then_some(slot), |id| (*id == key(41)).then_some(import), prior)
+    }
+
+    fn data_page(data: FastDataImage<'_>) -> (LaunchHead, Vec<u8>) {
+        use relax_pool_wire::image::{encode_image, ColdMeta, ImageInput, Slot};
+        let launch = LaunchHead { seal: super::super::pool_pack::tests::seal(1), sealed_inputs: key(60), root_crate: key(61),
+            ro_len: data.ro.len() as u64, rw_len: data.rw_total_len, exec_len: 0,
+            mapped_o1: 0, mapped_o3_baseline: 0, mapped_o3_pgo: 0, startup_slot_count: 0 };
+        let mut slot = Slot::default();
+        slot.digest.sym = key(40);
+        slot.digest.family = key(44);
+        slot.meta.alias_target = ColdMeta::NO_ALIAS;
+        let mut descriptor = Vec::new();
+        callback().encode(&mut descriptor).unwrap();
+        let mut plan = key(41).0.to_vec();
+        plan.put_u32(descriptor.len() as u32).unwrap();
+        plan.extend(descriptor);
+        plan.put_zeros(1 + 5 * 4).unwrap(); // slot traits and five empty lists
+        let bytes = encode_image(&ImageInput { generation: 1, launch, roots: &[0, 0], ctors: &[], callbacks: &[],
+            feature_stamps: &[], packs: &[], pack_heads: &[], profile_gens: &[], startup: &[], slots: &[slot], descriptors: &[],
+            desc_pool: &[], data, import_count: 1, plan: &plan, dict: &[], proofs: &[], names: &[] }, &WireSha).unwrap();
+        (launch, bytes)
+    }
+
+    fn mapped_data(data: &BakedData) -> super::super::pool_index::MappedImage {
+        use super::super::{pool_index, pool_pack};
+        use relax_pool_wire::{image, page::{PageEntry, PageKind}, FileId16, MappedBytes};
+        struct Page(Vec<u8>);
+        impl AsRef<[u8]> for Page { fn as_ref(&self) -> &[u8] { &self.0 } }
+        impl MappedBytes for Page {}
+        let (launch, bytes) = data_page(data.image());
+        let entry = PageEntry { key: launch.seal.key, kind: PageKind::Image, seal: pool_index::seal_id(&launch.seal).unwrap(),
+            written: 1, file: FileId16([1; 16]), file_len: bytes.len() as u64, head_sha256: pool_pack::digest(&bytes[..image::HEAD_LEN]),
+            first_ref: 0, ref_count: 0 };
+        let page: Arc<dyn MappedBytes> = Arc::new(Page(bytes));
+        pool_index::MappedImage::open(&page, &entry).unwrap()
+    }
+
+    #[test]
+    fn pool_data_inherits_baked_graphs_like_a_single_capture() {
+        let literal = Packed::ro(1, &[55], &[]);
+        let new = Packed::new(meta(2, Owner::Static, 16), DataKind::Data, &[0; 2], &[
+            Pointer { addend: 4, ..pointer(0, 14) }, pointer(8, 16),
+        ]);
+        let mut empty = meta(3, Owner::Content, 0);
+        empty.initialized.clear();
+        let zst = Packed::new(empty, DataKind::Rodata, &[], &[]);
+        let shared = Packed::ro(4, &[0, 0, 27], &[Pointer { role: RelocRole::Thunk, ..pointer(0, 40) }, pointer(8, 41)]);
+        let bss = Packed::with_layout(meta(6, Owner::Static, 1 << 26), DataKind::Bss, 64, 1 << 26, &[], &[]);
+        let old = Packed::new(meta(7, Owner::Static, 32), DataKind::Data, &[0; 4], &[
+            Pointer { addend: 16, ..pointer(0, 14) }, Pointer { addend: 24, ..pointer(8, 14) },
+            pointer(16, 13), Pointer { addend: 17, ..pointer(24, 16) },
+        ]);
+        let tls = Packed::new(meta(8, Owner::ThreadLocal, 8), DataKind::Tls, &[91], &[]);
+        let common: BTreeMap<_, _> = [(key(14), D::Data(key(4))), (key(16), D::Static(key(6))), (key(41), callback())].into();
+        let mut symbols = common.clone();
+        symbols.insert(key(13), D::Data(key(3)));
+        symbols.insert(key(18), D::ThreadLocal(Tls { def: key(19), order: 0, initializer: key(8), size: 8, align: 8,
+            first_use: Some(8), form: TlsForm::Block, key: KeyShape::X64Disp, slow: key(20) }));
+        let prior = mapped_data(&bake(&[&zst, &shared, &bss, &old, &tls], symbols.clone(), 0, 0));
+        let mut delta = bake(&[&literal, &new, &shared, &bss], common, 5, 7);
+        let expected = bake(&[&literal, &new, &zst, &shared, &bss, &old, &tls], symbols, 5, 7);
+        let slot = |id: &Id| (*id == key(40)).then_some(5);
+        let import = |id: &Id| (*id == key(41)).then_some(7);
+        assert!(delta.inherit(&prior, |_| None, import).is_err());
+        assert!(delta.inherit(&prior, slot, |_| None).is_err());
+        assert!(delta.inherit(&prior, slot, |_| Some(8)).is_err());
+        delta.inherit(&prior, slot, import).unwrap();
+        assert_eq!(delta.map, expected.map);
+        assert_eq!(delta.relocs, expected.relocs);
+        assert_eq!(delta.ro, expected.ro);
+        assert_eq!(delta.rw, expected.rw);
+        assert_eq!((delta.rw_total_len, delta.align), (expected.rw_total_len, 64));
+        assert!(delta.rw_total_len > 1 << 26 && delta.rw.len() < 128);
+        assert_eq!(&delta.rw[delta.map.last().unwrap().offset as usize..], &[91, 0, 0, 0, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn pool_data_inherits_writable_closure_through_a_new_graph() {
+        let literal = Packed::ro(1, &[61], &[]);
+        let leaf = Packed::new(meta(4, Owner::Static, 16), DataKind::Data, &[22, 23], &[]);
+        let link = Packed::ro(3, &[0, 0], &[pointer(0, 11), Pointer { addend: 8, ..pointer(8, 14) }]);
+        let root = Packed::ro(2, &[0], &[pointer(0, 13)]);
+        let old = bake(&[&leaf, &literal], BTreeMap::new(), 0, 0);
+        let image = mapped_data(&old);
+        let refs = old.map.iter().map(|&row| (row.data_id, BakedRef { row, vtable: false })).collect();
+        let symbols: BTreeMap<_, _> = [(key(11), D::Data(key(1))), (key(13), D::Data(key(3))), (key(14), D::Static(key(4)))].into();
+        let expected = bake(&[&literal, &root, &link, &leaf], symbols.clone(), 0, 0);
+        let prepare = |link: &Packed| bake_with_prior(&[&root, link], symbols.clone(), 0, 0, Some((&image, &refs)));
+        let delta = prepare(&link).unwrap();
+        assert_eq!(delta.map, expected.map);
+        assert!(delta.map[1..].iter().all(|row| row.slab == FastDataReloc::RW));
+        assert_eq!(delta.relocs, expected.relocs);
+        assert_eq!(delta.ro, expected.ro);
+        assert_eq!(delta.rw, expected.rw);
+        let bad = Packed::ro(3, &[0], &[Pointer { addend: 17, ..pointer(0, 14) }]);
+        assert!(matches!(prepare(&bad), Err(WireError::Invalid { field: "baked pointer target" })));
+    }
+
+    #[test]
+    fn pool_data_inherit_rejects_conflicts_and_out_of_object_patches() {
+        let target = Packed::ro(1, &[48], &[]);
+        let holder = Packed::ro(2, &[0], &[pointer(0, 11)]);
+        let source = || bake(&[&target, &holder], [(key(11), D::Data(key(1)))].into(), 0, 0);
+        let mut delta = source();
+        let mut conflict = |old: &BakedData| {
+            assert_eq!(delta.inherit(&mapped_data(old), |_| None, |_| None), Err(invalid("conflicting image initializer")));
+        };
+        let mut old = source();
+        old.map[0].init_digest = key(99);
+        conflict(&old);
+        old = source();
+        old.map[0].provenance = Provenance::Bytes as u32;
+        conflict(&old);
+        old = source();
+        old.map[0].align = 4;
+        conflict(&old);
+        old = source();
+        old.map[0].size = 0;
+        conflict(&old);
+        old = source();
+        old.ro[0] ^= 1;
+        conflict(&old);
+        let private = bake(&[&target, &holder], [(key(11), D::Data(key(1))), (key(12), D::Rw(key(1)))].into(), 0, 0);
+        conflict(&private);
+        let expected = source();
+        assert_eq!(delta.map, expected.map);
+        assert_eq!(delta.ro, expected.ro);
+        assert_eq!(delta.relocs, expected.relocs);
+
+        let mut empty = bake(&[], BTreeMap::new(), 0, 0);
+        let mut check = |old: &BakedData| empty.inherit(&mapped_data(old), |_| None, |_| None);
+        old = source();
+        old.relocs[0].target_idx = 9; // Alignment gap after the one-past byte.
+        assert_eq!(check(&old), Err(invalid("image pointer extent")));
+        old = source();
+        old.relocs[0].dst_off = 1; // Crosses the end of the first object.
+        assert_eq!(check(&old), Err(invalid("image pointer extent")));
+        old = source();
+        old.map[1].offset = old.map[0].offset;
+        assert_eq!(check(&old), Err(invalid("image data overlap")));
+        check(&expected).unwrap();
+        assert_eq!(empty.map, expected.map);
+        assert_eq!(empty.relocs, expected.relocs);
+    }
+
     #[test]
     fn pool_data_bakes_cross_block_pointers_and_authenticates_the_map_lazily() {
-        use relax_pool_wire::image::{encode_image, ImageHead, ImageInput, ImageLaunch, ImageSection as Section};
+        use relax_pool_wire::image::{ImageHead, ImageLaunch, ImageSection as Section};
 
         let packed = [
             Packed::new(meta(3, Owner::Static, 8), DataKind::Bss, &[], &[]),
@@ -1838,25 +2214,12 @@ mod tests {
                 Pointer { addend: 16, ..pointer(0, 11) }, pointer(8, 13),
             ]),
         ];
-        let proofs: Vec<_> = packed.iter().map(|p| {
-            let mut proof = p.read().0.digest(&WireSha).unwrap().0.to_vec();
-            proof.extend_from_slice(&p.metadata);
-            proof
-        }).collect();
-        let import = D::Foreign(Import { kind: ImportKind::Function, abi: key(42), def: key(43),
-            name: "callback".into(), policy: ImportPolicy::Required });
-        let symbols = [(key(11), D::Data(key(1))), (key(13), D::Static(key(3))), (key(41), import)].into();
-        let baked = BakedData::from_records(packed.iter().zip(&proofs).map(|(p, proof)| (p.read().0, &proof[..])),
-            symbols, |id| (*id == key(40)).then_some(0), |id| (*id == key(41)).then_some(0)).unwrap();
+        let symbols = [(key(11), D::Data(key(1))), (key(13), D::Static(key(3))), (key(41), callback())].into();
+        let baked = bake(&packed.each_ref(), symbols, 0, 0);
         let data = baked.image();
         assert!(data.rw_total_len > data.rw_init.len() as u64);
         assert!(data.map.iter().map(|r| r.data_id).eq([key(1), key(2), key(3)]));
-        let launch = LaunchHead { seal: super::super::pool_pack::tests::seal(1), sealed_inputs: key(60), root_crate: key(61),
-            ro_len: data.ro.len() as u64, rw_len: data.rw_total_len, exec_len: 0,
-            mapped_o1: 0, mapped_o3_baseline: 0, mapped_o3_pgo: 0, startup_slot_count: 0 };
-        let bytes = encode_image(&ImageInput { generation: 1, launch, roots: &[], ctors: &[], callbacks: &[],
-            feature_stamps: &[], packs: &[], pack_heads: &[], profile_gens: &[], startup: &[], slots: &[], descriptors: &[],
-            desc_pool: &[], data, import_count: 0, plan: &[], dict: &[], proofs: &[], names: &[] }, &WireSha).unwrap();
+        let (launch, bytes) = data_page(data);
         let head = ImageHead::parse(&bytes, bytes.len() as u64).unwrap();
         let section = |s| {
             let range = head.range(s);
@@ -1878,8 +2241,22 @@ mod tests {
         assert_eq!(map.verified_count(), 0);
         assert_eq!(data_map_row(&map, 2).unwrap(), data.map[2]);
         let rows = data.map.to_vec();
-        let mut layout = slabs.into_layout(move |i| Ok(rows[i]), rw.as_ptr() as u64 - 64).unwrap();
+        let probes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let reads = probes.clone();
+        let mut layout = slabs.into_layout(move |i| {
+            reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(rows[i])
+        }, rw.as_ptr() as u64 - 64).unwrap();
         let mut refs = ImageRefs::default();
+        assert!(refs.bind_at(None, 0, 2, key(3)).is_err());
+        assert!(refs.bind_at(Some(&layout), 0, usize::MAX, key(3)).is_err());
+        assert!(refs.bind_at(Some(&layout), 1, 2, key(3)).is_err());
+        assert!(refs.bind_at(Some(&layout), 0, 2, key(1)).is_err());
+        assert!(refs.valid(None, 0));
+        assert_eq!(refs.bind_at(Some(&layout), 0, 2, key(3)).unwrap(), bss);
+        assert_eq!(probes.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert!(refs.ids().eq([key(3)]));
+        assert_eq!(refs.bind_at(Some(&layout), 1, 0, key(1)).unwrap(), ro.as_ptr() as u64);
         assert_eq!(refs.bind(Some(&layout), 0, key(3)).unwrap(), bss);
         assert!(refs.valid(Some(&layout), 0) && !refs.valid(Some(&layout), 1));
         assert!(layout.bind_image(key(12), &D::StaticAddr(key(3)), false).is_err());
@@ -2032,7 +2409,7 @@ mod tests {
         };
         let publish = |packed: &Packed, symbols| {
             let (r, meta) = packed.read();
-            DataGraph::check_publication(vec![CheckedData::new(r, meta)?], symbols)
+            DataGraph::check_publication(vec![CheckedData::new(r, meta)?], symbols, &BakedRefs::default())
         };
         assert_eq!(graph(&callable, BTreeMap::new(), true).unwrap()[&key(11)], D::Thunk(key(11)));
         let named = BTreeMap::from([(key(11), D::Thunk(key(7)))]);

@@ -298,15 +298,19 @@ pub struct Boot {
     badges: bool,
     /// the window system paces the window's frames (`info_flags::DISPLAY_CLOCK`)
     display_clock: bool,
-    /// the window is lent to the app (as of the last turn)
-    lent: bool,
     /// the window's display beats so far (its `FrameReady`s, asked for by `ask_beat`), and when
     /// the next one was asked for; the last turn brought a beat
     beats: u64,
     beat_asked: Option<Instant>,
     beat_fresh: bool,
-    /// the soonest the window's next frame (`present`) draws while paced
-    layer_next: Instant,
+    /// the window is lent to the app (`lent`)
+    lent: bool,
+    /// when the newest beat's frame shows (`clock_ns`), and the one the window's frame
+    /// (`present`) and the start screen over the app (`veil`) last drew on: the field's frames
+    /// go a frame period apart on the display's own clock (`beat_due`)
+    beat_ns: u64,
+    shown_ns: u64,
+    veil_shown_ns: u64,
     /// the beat the start screen over the app (`veil`) last drew on
     veil_beat: u64,
     /// a badge frame that may show with the app's frame (it rides it), until its `FrameDone`:
@@ -373,11 +377,13 @@ impl Boot {
             layers: info.flags & info_flags::WINDOW_LAYERS != 0,
             badges: info.flags & info_flags::WINDOW_BADGES != 0,
             display_clock: info.flags & info_flags::DISPLAY_CLOCK != 0,
-            lent: false,
             beats: 0,
             beat_asked: None,
             beat_fresh: false,
-            layer_next: Instant::now(),
+            lent: false,
+            beat_ns: 0,
+            shown_ns: 0,
+            veil_shown_ns: 0,
             veil_beat: 0,
             unshown: None,
             ring: ring::Ring::new(),
@@ -635,7 +641,8 @@ impl Boot {
         renderer.redraw = true;
         Hal::global().submit(&writer.buf());
         let now = Instant::now();
-        self.layer_next = now;
+        self.shown_ns = 0;
+        self.veil_shown_ns = 0;
         self.veil_next = now;
         self.ring.next_frame = now;
     }
@@ -944,9 +951,10 @@ impl Boot {
             }
         }
         let hal = Hal::global();
-        // paced by the display: the window's frame draws on a beat, the first once it is due
+        // paced by the display: the window's frame draws on a beat (`beat_due`), each beat asked
+        // for as the last one came
         let paced = self.paced();
-        if present && paced && self.presents().is_some() && Instant::now() >= self.layer_next {
+        if present && paced && self.presents().is_some() {
             self.ask_beat();
         }
         let beats = self.beats;
@@ -1149,9 +1157,11 @@ impl Boot {
                         dump.ready(req, rect, pixels.as_deref().unwrap_or(&[]));
                     }
                 }
-                HalEvent::FrameReady { window, .. } if Some(window) == self.window => {
+                HalEvent::FrameReady { window, next_ns } if Some(window) == self.window => {
                     self.beats += 1;
                     self.beat_asked = None;
+                    // (a backend without a display time for the beat: its arrival)
+                    self.beat_ns = if next_ns != 0 { next_ns } else { clock_ns() };
                 }
                 HalEvent::FrameDone { window, frame, .. } if Some(window) == self.window => {
                     if self.unshown.is_some_and(|serial| frame >= serial) {
@@ -1223,14 +1233,14 @@ impl Boot {
                 }
             }
         }
-        self.lent = self.window.is_some_and(|window| hal.with_world(|w| w.lent_to(window).is_some()));
         self.beat_fresh = self.beats != beats;
-        // (paced: on a beat this turn brought, once the frame is due)
-        let due = !paced || (self.beat_fresh && Instant::now() >= self.layer_next);
+        // (paced: on a beat this turn brought, once the frame is due; the window's first frame
+        // at once, as the run's start waits for it)
+        let due = !paced || self.frame == 0 || self.beat_due(self.shown_ns, self.frame_period_ns());
         if present && due {
             let presented = Instant::now();
-            if paced && self.presents().is_some() {
-                self.layer_next = presented + Duration::from_nanos(self.frame_period_ns());
+            if paced && self.beat_fresh {
+                self.shown_ns = self.beat_ns;
             }
             self.present();
             self.turn_parts.1 = presented.elapsed().as_nanos() as u64;
@@ -1244,12 +1254,18 @@ impl Boot {
         self.turn_drew
     }
 
-    /// Session 0's frames of the window are paced by its display: it is lent to the app and on a
-    /// display (not drawn offscreen). The ring, the start screen over the app and the window's
-    /// layer then draw on the display's beats (`FrameReady`, the ones the app draws with), not
-    /// on a clock of their own; a badge frame then shows with the app's frame of the beat.
+    /// Session 0's frames of the window are paced by its display whenever it is on one (not
+    /// drawn offscreen): the boot field before the app has the window, and the ring, the start
+    /// screen over the app and the window's layer after, draw on the display's beats
+    /// (`FrameReady`, the ones the app draws with), not on a clock of their own; a badge frame
+    /// then shows with the app's frame of the beat.
     pub fn paced(&self) -> bool {
-        self.display_clock && self.lent && !self.offscreen
+        self.display_clock && !self.offscreen
+    }
+
+    /// Paced: the beat this turn brought is due (`beat_due`) after the beat last drawn on.
+    fn beat_due(&self, shown: u64, period: u64) -> bool {
+        self.beat_fresh && beat_due(self.beat_ns, shown, period)
     }
 
     /// Paced: a badge frame (the ring's, the start screen's over the app) draws now. On a new
@@ -1278,14 +1294,10 @@ impl Boot {
         self.beat_asked = Some(Instant::now());
     }
 
-    /// Paced: how long until the window's next frame wants its beat asked for (`None`: it
-    /// wants none). Once asked, the beat wakes the run; `REASK` bounds the wait.
+    /// Paced: how long the run waits for the window's next frame (`None`: it wants none). Its
+    /// beat is asked for (`turn`) and wakes the run; `REASK` bounds the wait.
     pub fn frame_wait(&self) -> Option<Duration> {
-        if !self.paced() || self.presents().is_none() {
-            return None;
-        }
-        let wait = self.layer_next.saturating_duration_since(Instant::now());
-        Some(if wait.is_zero() { REASK } else { wait })
+        (self.paced() && self.presents().is_some()).then_some(REASK)
     }
 
     /// The last turn: how long its pump took beyond the asked timeout and its present took (ns).
@@ -1366,7 +1378,7 @@ impl Boot {
             renderer.layout.galaxy,
             self.environment.reduce_motion,
             true,
-            -1.0,
+            None,
             dpi,
         );
         let max_scroll = (renderer.layout.content_height - renderer.layout.clip[3]).max(0.0);
@@ -1595,24 +1607,23 @@ impl Boot {
         self.offscreen = offscreen;
     }
 
-    fn frame_period_ns_field(&self) -> Duration {
-        Duration::from_nanos(33_333_333)
+    /// The window is lent to the app, or given back (as of the run's last look). A beat asked for
+    /// before reaches the side that holds the window when it comes, so a lend hands it to the app
+    /// alone: the next one is asked for at once.
+    pub fn lent(&mut self, lent: bool) {
+        if std::mem::replace(&mut self.lent, lent) != lent {
+            self.beat_asked = None;
+        }
     }
 
-    /// The time between the window's frames: the field animates at 30 fps at most.
+    /// The time between the window's frames: the field animates at 60 fps.
     pub fn frame_period_ns(&self) -> u64 {
         let over_app = self.renderer.as_ref().is_some_and(|r| {
             r.layer.on && !matches!(r.layer.want(), None | Some(LayerWant::Boot))
         });
-        if over_app {
-            // the fades over the app, and the app's own frames shown through us: on every beat
-            // of the display (paced), as the app draws
-            if self.paced() { 0 } else { 16_666_667 }
-        } else if self.field_mode() {
-            33_333_333
-        } else {
-            16_666_667
-        }
+        // the fades over the app, and the app's own frames shown through us: on every beat of
+        // the display (paced), as the app draws
+        if over_app && self.paced() { 0 } else { FRAME_NS }
     }
 
     /// Whether the window layer is on (the field or the paused view over the app).
@@ -1980,18 +1991,16 @@ impl Boot {
         }
         self.veil = Some(opacity);
         let now = Instant::now();
-        // paced: a fade on every beat of the display (`badge_due`)
+        // paced: a fade on every beat of the display (`badge_due`), a still start screen at the
+        // field's 60 fps
         let paced = self.paced();
-        let beat = !paced || self.badge_due(self.veil_beat);
+        let period = if opacity >= 1.0 { FRAME_NS } else { 0 };
+        let beat = !paced || (self.badge_due(self.veil_beat) && beat_due(self.beat_ns, self.veil_shown_ns, period));
         if now >= self.veil_next && beat && self.renderer.as_ref().is_some_and(|r| r.active.is_some()) {
             self.present_field();
             self.veil_beat = self.beats;
-            // (a still start screen is the field at its own pace)
-            self.veil_next = match (opacity >= 1.0, paced) {
-                (true, _) => now + self.frame_period_ns_field(),
-                (false, true) => now,
-                (false, false) => now + VEIL_FRAME,
-            };
+            self.veil_shown_ns = self.beat_ns;
+            self.veil_next = if paced { now } else { now + Duration::from_nanos(FRAME_NS) };
         }
         let wait = self.veil_next.saturating_duration_since(Instant::now());
         if paced && (wait.is_zero() || self.unshown.is_some()) {
@@ -2193,14 +2202,14 @@ impl Boot {
             region,
             reduce_motion,
             false,
-            look.map_or(-1.0, |l| l.resolve),
+            look,
             dpi,
         );
         let hint = program.label(layout::phase_key(self.state.phase));
         let app = caption.title.as_deref().unwrap_or(&self.state.app);
         let mut status = None;
         if let Some(look) = look.filter(|l| l.progress >= 0.0) {
-            status = Some(if look.resolve >= 0.0 { "Ready".to_string() } else { format!("Warming up {app}") });
+            status = Some(if look.resolve >= 0.0 { "Ready".to_string() } else { "Warming up".to_string() });
         }
         if layered && renderer.layer.want() == Some(LayerWant::Waiting) {
             status = Some(format!("Updating {app}"));
@@ -2214,13 +2223,13 @@ impl Boot {
         if veil.is_some() && self.restart_begun {
             status = Some(format!("Restarting {app}"));
         }
-        renderer.field.hud(
+        let bar = renderer.field.hud(
             &mut renderer.text,
             &self.state,
             &hint,
             status.as_deref(),
             viewport,
-            time,
+            look.is_some_and(|l| l.progress >= 0.0),
             &caption,
             &mut renderer.layout,
         );
@@ -2249,6 +2258,8 @@ impl Boot {
                 &mut glyphs,
             );
         }
+        // (the footer's other glyphs: asked for with the first frame, so no later one waits)
+        renderer.field.warm_glyphs(&mut renderer.text, viewport, dpi, &mut requests);
         let ready = renderer.text.finish_frame(&mut writer, &requests);
         if !ready {
             Hal::global().submit(&writer.buf());
@@ -2266,6 +2277,7 @@ impl Boot {
                     (id!(reduce_motion), &[reduce_motion as u8 as f32]),
                     (id!(time), &[time]),
                     (id!(view), &frame.view),
+                    (id!(field_bar), &bar),
                     (id!(field_params), &frame.params),
                     (id!(field_fall), &frame.fall),
                     (id!(field_stars), stars),
@@ -2665,10 +2677,18 @@ fn badge_frame(writer: &mut CmdWriter, frame: &mut u64, dump: Option<&mut dump::
     }
 }
 
-/// The start screen's frames while it fades over the app (`Boot::veil`), off a display's
-/// beats.
+/// The field's frame period (ns): 60 fps, off a display's beats as on them (`beat_due`).
 #[cfg(feature = "desktop")]
-const VEIL_FRAME: Duration = Duration::from_nanos(16_666_667);
+const FRAME_NS: u64 = 16_666_667;
+
+/// A display beat whose frame shows at `beat` (ns) is due for a frame `period` after the beat
+/// drawn on last (`shown`): timed on the display's clock, so how late a turn draws never skips
+/// a beat. Over half the period counts: every beat at 60 Hz, every other one at 120 Hz, a
+/// display between the two at its own rate. A zero period: every beat.
+#[cfg(feature = "desktop")]
+fn beat_due(beat: u64, shown: u64, period: u64) -> bool {
+    beat >= shown.saturating_add(period * 11 / 20)
+}
 
 /// A display beat asked for and not come for this long is asked for again (`Boot::ask_beat`),
 /// as the app asks again.
@@ -2727,4 +2747,35 @@ fn crop(mut rect: [f32; 4], mut uv: [f32; 4], clip: [f32; 4]) -> ([f32; 4], [f32
         rect[axis + 2] = (end - start).max(0.0);
     }
     (rect, uv)
+}
+
+#[cfg(all(test, feature = "desktop"))]
+mod tests {
+    use super::*;
+
+    /// The frames drawn per second of display beats at `hz` on the field's clock, each beat's
+    /// show time a little late as delivered.
+    fn fps(hz: f64, period: u64) -> usize {
+        let mut shown = 0;
+        (1..=hz as u64).filter(|&n| {
+            let beat = (n as f64 * 1e9 / hz) as u64 + (n % 3) * 300_000;
+            let due = beat_due(beat, shown, period);
+            if due {
+                shown = beat;
+            }
+            due
+        }).count()
+    }
+
+    #[test]
+    fn the_field_draws_60_frames_a_second_on_any_display() {
+        assert_eq!(fps(60.0, FRAME_NS), 60);
+        assert_eq!(fps(120.0, FRAME_NS), 60);
+        // a display between 60 and 120 Hz at its own rate; a faster one never below 60
+        assert_eq!(fps(100.0, FRAME_NS), 100);
+        assert_eq!(fps(144.0, FRAME_NS), 72);
+        assert_eq!(fps(240.0, FRAME_NS), 80);
+        // the fades over the app on every beat, as the app draws
+        assert_eq!(fps(120.0, 0), 120);
+    }
 }

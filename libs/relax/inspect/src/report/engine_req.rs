@@ -6,9 +6,7 @@ use crate::{json_str, now_ms, Out, Req};
 /// `engine-requests [after=<seq>]`: the requests kept, oldest first; `engine-reply` answers one.
 pub(crate) fn cmd_requests(req: &Req, out: &mut Out) {
     let after = req.num("after", 0);
-    let q = REQUESTS.lock().unwrap_or_else(|e| e.into_inner());
-    let lines: Vec<String> = q.iter().filter(|r| r.seq > after).map(|r| r.json.clone()).collect();
-    drop(q);
+    let lines = requests_after(after);
     out.line(&format!("{{\"engine_requests\":{},\"node\":{},\"now_ms\":{}}}", lines.len(), json_str(&node_name()), now_ms()));
     for l in lines {
         // a request is up to ~25 KB: never cut one off at the reply limit

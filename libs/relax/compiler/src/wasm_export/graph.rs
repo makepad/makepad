@@ -1,7 +1,7 @@
 //! The closure is much larger than the emitted module. Keep call and address
 //! edges in memory and unpack instructions only for an inline or final emission.
-use super::{incremental, address_taken, packed::Wire, optimize_body, OptObjective, Unit};
-use relax_backend::{rir::{Callee, Func, Inst, Term}, wasm};
+use super::{incremental, address_taken, packed::Wire, optimize_static_body, OptObjective, StaticWasmOptions, Ticker, Unit};
+use relax_backend::{passes, regalloc, rir::{Callee, Cond, Func, IOp, Inst, Term}, wasm};
 use relax_codegen::opt;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::OnceLock;
@@ -31,23 +31,99 @@ pub(super) struct Prices {
     loop_free: bool,
     small: bool,
     forward: bool,
+    pub(super) optimize: bool,
+    has_slots: bool,
+    predicate: bool,
+    rotate: bool,
+    nested: bool,
+    loop_call: bool,
+    nested_call: bool,
+    leaf_loop: bool,
 }
 
-pub(super) fn prices(id: u32, f: &Func) -> Prices {
+#[derive(Clone, Copy, Hash, PartialEq)]
+enum CallKind { Direct, InLoop, Foreign }
+
+impl CallKind {
+    fn direct(self) -> bool { self != Self::Foreign }
+}
+
+pub(super) fn classify(id: u32, f: &Func) -> (Prices, Vec<u32>) {
     let lim = limits();
     let eligible = |attr| opt::inline_rule(f, id, f.params.len(), f.rets.len(), attr, &lim).is_some();
     let size = opt::inst_count(f);
     let regular = eligible(0);
     let always = regular || eligible(opt::ATTR_ALWAYS);
-    let loop_free = size <= lim.always_insts && (f.blocks.len() == 1 && matches!(f.blocks[0].term, Term::Ret(_))
-        || relax_backend::regalloc::loop_depths(f, &relax_backend::regalloc::reachable(f)).iter().all(|d| *d == 0));
-    Prices { regular, always, loop_free, small: size <= 120, forward: forward(f).is_some() }
+    let depth = if passes::forward_only(f) { Vec::new() } else {
+        regalloc::loop_depths(f, &regalloc::reachable(f))
+    };
+    let has_loop = depth.iter().any(|d| *d != 0);
+    let loop_free = size <= lim.always_insts && !has_loop;
+    let nested = depth.iter().any(|d| *d > 1);
+
+    // Restrict the full loop pipeline to nested loops, numeric work,
+    // or loops with enough local memory traffic per call to promote.
+    let mut mem = 0;
+    let mut calls = 0;
+    let mut numeric = false;
+    for (b, &d) in f.blocks.iter().zip(&depth) {
+        if d == 0 { continue; }
+        for inst in &b.insts {
+            match inst {
+                Inst::FBin(..) | Inst::FCmp(..) | Inst::FUnary(..) | Inst::VX(..) => numeric = true,
+                Inst::Load(..) | Inst::Store(..) | Inst::Copy(..) => mem += 1,
+                Inst::Call(..) => calls += 1,
+                _ => {}
+            }
+        }
+    }
+    let optimize = has_loop && (nested || numeric || mem >= 3 * calls);
+
+    // Price the returning path. A bounds panic or allocation failure on
+    // a diverging path shouldn't stop an accessor from being scalarized.
+    let small = size <= 120;
+    let compact = size <= 64;
+    let calls = if compact {
+        f.blocks.iter().filter(|b| !matches!(b.term, Term::Unreachable))
+            .flat_map(|b| &b.insts).filter(|i| matches!(i, Inst::Call(..))).count()
+    } else { 0 };
+    // A literal argument can reduce an entire call to its first return.
+    let fast_return = small && f.blocks.first().is_some_and(|b| matches!(b.term, Term::Branch(c, t, _)
+        if matches!(f.blocks[t as usize].term, Term::Ret(_)) && f.blocks[t as usize].insts.len() <= lim.leaf_insts
+        && matches!(b.insts.as_slice(), [Inst::ICmpI(Cond::Eq, _, flag, x, _)] if c == *flag && f.params.contains(x))));
+    let loop_call = fast_return || compact && loop_free && (calls == 0 || size <= 24 && calls == 1);
+    let nested_call = compact && loop_free && calls <= 2;
+    let leaf_loop = compact && has_loop && calls == 0;
+    let has_slots = !f.slots.is_empty();
+    let mut rotate = false;
+    let mut predicate = false;
+    if size <= 20 && calls == 0 && loop_free {
+        let mut left = false;
+        let mut right = false;
+        let mut loads = 0;
+        let mut test = false;
+        let mut pure = true;
+        for i in f.blocks.iter().flat_map(|b| &b.insts) {
+            pure &= passes::is_pure(i);
+            match i {
+                Inst::IBin(IOp::Shl, ..) => left = true,
+                Inst::IBin(IOp::Shr, ..) => right = true,
+                Inst::Load(..) => loads += 1,
+                Inst::ICmp(..) | Inst::ICmpI(..) | Inst::FCmp(..) => test = true,
+                _ => {}
+            }
+        }
+        rotate = left && right;
+        predicate = pure && test && loads >= 2;
+    }
+    (Prices { regular, always, loop_free, small, forward: forward(f).is_some(),
+        has_slots, rotate, predicate, optimize, nested, loop_call, nested_call, leaf_loop }, depth)
 }
 
 pub(super) struct Node {
     pub(super) bytes: Box<[u8]>,
     open: OnceLock<Box<Func>>,
-    calls: Vec<(u32, bool)>,
+    calls: Vec<(u32, CallKind)>,
     taken: Vec<u32>,
     price: Prices,
     has_sret_calls: bool,
@@ -57,13 +133,20 @@ impl Node {
     pub(super) fn pack(id: u32, f: &Func) -> Self {
         let mut bytes = Vec::new();
         f.put(&mut bytes);
-        let calls = f.blocks.iter().flat_map(|b| &b.insts).filter_map(|i| match i {
-            Inst::Call(Callee::Fn(c), ..) => Some((*c, true)),
-            Inst::Call(Callee::CFn(c, _), ..) => Some((*c, false)),
-            _ => None,
-        }).collect();
+        let (price, depth) = classify(id, f);
+        let mut calls = Vec::new();
+        for (bi, b) in f.blocks.iter().enumerate() {
+            let kind = if depth.get(bi).is_some_and(|d| *d != 0) { CallKind::InLoop } else { CallKind::Direct };
+            for i in &b.insts {
+                match i {
+                    Inst::Call(Callee::Fn(c), ..) => calls.push((*c, kind)),
+                    Inst::Call(Callee::CFn(c, _), ..) => calls.push((*c, CallKind::Foreign)),
+                    _ => {}
+                }
+            }
+        }
         Self { bytes: bytes.into_boxed_slice(), open: OnceLock::new(), calls, taken: Vec::new(),
-            price: prices(id, f), has_sret_calls: !f.sret_callees.is_empty() }
+            price, has_sret_calls: !f.sret_callees.is_empty() }
     }
 
     pub(super) fn body(&self) -> &Func {
@@ -73,6 +156,14 @@ impl Node {
     fn unpack(self) -> Box<Func> {
         if let Some(f) = self.open.into_inner() { f }
         else { Box::new(Func::get(&mut &*self.bytes).expect("packed Wasm RIR")) }
+    }
+
+    fn attr(&self, callee: &Node, attr: u8, in_loop: bool, optimize: bool) -> u8 {
+        let p = callee.price;
+        if optimize && (p.leaf_loop || p.rotate || self.price.has_slots && p.predicate
+            || in_loop && (p.loop_call || self.price.nested && p.nested_call)) {
+            opt::ATTR_ALWAYS
+        } else { attr }
     }
 
     fn eligible(&self, attr: u8) -> bool {
@@ -98,12 +189,33 @@ impl Graph {
         self.nodes.iter().flatten().map(|n| n.bytes.len()).sum()
     }
 
+    // Freeze the optimized loops, so an unchanged link needs no loop analysis.
+    // The remaining signatures and memory layout are still whole-module decisions.
+    pub(super) fn optimize_loops(&mut self, u: &Unit, ro: passes::RoReader, workers: usize, snapshot: bool) {
+        let config = super::loop_opt::Config::new(u);
+        let mut bodies: Vec<_> = self.nodes.iter_mut().flatten().filter(|n| n.price.optimize).collect();
+        let ticker = Ticker::new("loops", bodies.len());
+        wasm::parallel_mut(&mut bodies, workers, |_, node| {
+            let mut f = node.open.take().unwrap_or_else(|| Box::new(Func::get(&mut &*node.bytes).unwrap()));
+            config.apply(&u.prog.session.options, &mut f, ro);
+            if snapshot {
+                let mut bytes = Vec::new();
+                f.put(&mut bytes);
+                node.bytes = bytes.into_boxed_slice();
+            }
+            node.open = OnceLock::from(f);
+            ticker.tick();
+        });
+    }
+
     pub(super) fn finish(self, workers: usize) -> (Vec<u32>, BTreeMap<u32, Box<Func>>) {
         let mut nodes = self.nodes;
         let mut bodies: Vec<_> = self.order.iter().map(|&id| (id, nodes[id as usize].take(), None)).collect();
         drop(nodes);
+        let ticker = Ticker::new("assemble", bodies.len());
         wasm::parallel_mut(&mut bodies, workers, |_, (_, node, dest)| {
             *dest = Some(node.take().unwrap().unpack());
+            ticker.tick();
         });
         (self.order, bodies.into_iter().map(|(id, _, f)| (id, f.unwrap())).collect())
     }
@@ -143,8 +255,8 @@ impl Graph {
         for &id in &self.order {
             let node = self.nodes[id as usize].as_mut().unwrap();
             let mut changed = false;
-            for (to, direct) in &mut node.calls {
-                if !*direct { continue; }
+            for (to, kind) in &mut node.calls {
+                if !kind.direct() { continue; }
                 if let Some(&next) = dest.get(to) { *to = next; changed = true; }
             }
             if !changed && !node.has_sret_calls { continue; }
@@ -154,7 +266,7 @@ impl Graph {
             let mut bytes = Vec::new();
             f.put(&mut bytes);
             node.bytes = bytes.into_boxed_slice();
-            node.price = prices(id, &f);
+            node.price = classify(id, &f).0;
         }
         dest
     }
@@ -166,7 +278,7 @@ impl Graph {
         let mut depth = vec![None; self.nodes.len()];
         let mut stack = Vec::new();
         let calls = |id: u32| self.nodes[id as usize].as_ref().unwrap().calls.iter().rev()
-            .filter_map(move |&(c, direct)| (direct && c != id).then_some(c));
+            .filter_map(move |&(c, kind)| (kind.direct() && c != id).then_some(c));
         for &root in &self.order {
             if depth[root as usize].is_some() { continue; }
             depth[root as usize] = Some(0);
@@ -191,12 +303,16 @@ impl Graph {
         levels
     }
 
-    pub(super) fn inline(&mut self, u: &Unit, roots: &[u32], workers: usize, mut cache: Option<&mut incremental::Cache>, phase: impl Fn(&str)) {
+    pub(super) fn inline(&mut self, u: &Unit, opts: &StaticWasmOptions, roots: &[u32], workers: usize, mut cache: Option<&mut incremental::Cache>, phase: impl Fn(&str)) {
         let never: Vec<_> = (0..self.nodes.len()).map(|i| super::super::inline_never(u, i as u32)).collect();
         let options = &u.prog.session.options;
         let reader = super::super::ro_reader(u);
         let lim = limits();
-        for _ in 0..6 {
+        let optimize = opts.optimize_loops();
+        // One bottom-up sweep exposes most leaf sites. A second catches
+        // new loops and forwarders without growing chains at cold sites.
+        let rounds = if optimize { 2 } else { 6 };
+        for pass in 1..=rounds {
             let dest = self.collapse(|id| never[id as usize]);
             if !dest.is_empty() { self.retain_live(roots); }
             if let Some(c) = cache.as_deref_mut() { c.redirect(&dest); }
@@ -226,47 +342,59 @@ impl Graph {
             let mut sites = 0;
             let mut batch = Vec::new();
             let mut removed = Vec::new();
+            let mut visited = 0;
+            // Each level visits its original slots once, including newly removed callees.
+            // Its inlining callers count as they finish, the rest when the level ends.
+            let ticker = Ticker::new(format!("optimize {pass}"), self.order.len());
             for level in self.levels() {
+                visited += level.len();
                 for id in level {
                     let Some(node) = &self.nodes[id as usize] else { continue };
-                    if node.calls.iter().any(|&(c, direct)| direct && id != c && !never[c as usize]
-                        && self.nodes[c as usize].as_ref().is_some_and(|n| n.eligible(attrs[c as usize]))) {
+                    if node.calls.iter().any(|&(c, kind)| kind.direct() && id != c && !never[c as usize]
+                        && self.nodes[c as usize].as_ref().is_some_and(|n|
+                            n.eligible(node.attr(n, attrs[c as usize], kind == CallKind::InLoop, optimize)))) {
                         batch.push((id, None, 0, Vec::new(), Vec::new()));
                     }
                 }
                 for (id, old, _, _, _) in &mut batch { *old = self.nodes[*id as usize].take(); }
                 let nodes = &self.nodes;
                 wasm::parallel_mut(&mut batch, workers, |_, (id, slot, count, previous, step)| {
+                    let node = slot.as_mut().unwrap();
+                    let mut f = node.open.take().unwrap_or_else(|| Box::new(Func::get(&mut &*node.bytes).unwrap()));
+                    // The inliner looks up a callee once per caller. Reuse its
+                    // loop price for any other call to that same definition.
+                    let hot: HashSet<_> = node.calls.iter()
+                        .filter_map(|&(id, kind)| (kind == CallKind::InLoop).then_some(id)).collect();
                     let reads = std::cell::RefCell::new(Vec::new());
                     let lookup = |c: u32| {
                         let j = c as usize;
                         let n = nodes.get(j)?.as_ref()?;
-                        if never[j] || !n.eligible(attrs[j]) { return None; }
-                        Some((n.body() as *const Func, attrs[j]))
+                        let attr = node.attr(n, attrs[j], hot.contains(&c), optimize);
+                        if never[j] || !n.eligible(attr) { return None; }
+                        Some((n.body() as *const Func, attr))
                     };
                     let get = |c: u32| {
                         let found = lookup(c);
-                        if cache.is_some() { reads.borrow_mut().push((c, found.is_some())); }
+                        if cache.is_some() { reads.borrow_mut().push((c, found.map(|(_, attr)| attr))); }
                         found
                     };
-                    let node = slot.as_mut().unwrap();
-                    let mut f = node.open.take().unwrap_or_else(|| Box::new(Func::get(&mut &*node.bytes).unwrap()));
                     *count = opt::inline_calls_with_objective(options, &mut f, *id, &get, &|_| true, &lim, OptObjective::SizeCompressed).len();
                     let reads = reads.into_inner();
                     let track = cache.as_deref().filter(|x| x.affected[*id as usize]
-                        || reads.iter().any(|&(c, ok)| ok && x.affected[c as usize]));
+                        || reads.iter().any(|&(c, ok)| ok.is_some() && x.affected[c as usize]));
                     if *count > 0 {
                         let ro = track.map_or(reader, |x| x.reader(reader));
-                        optimize_body(options, ro, &mut f, OptObjective::SizeCompressed);
+                        optimize_static_body(options, ro, &mut f, opts);
                     }
                     if track.is_some() {
-                        *step = incremental::step(*id, &node.bytes, &f, &reads, &attrs, nodes, *count);
+                        *step = incremental::step(*id, &node.bytes, &f, &reads, nodes, *count);
                     }
                     if *count > 0 {
                         *previous = std::mem::take(&mut node.calls);
                         *node = Node::pack(*id, &f);
                     }
                     if *count > 0 || !never[*id as usize] && node.eligible(attrs[*id as usize]) { node.open = OnceLock::from(f); }
+                    ticker.tick();
                 });
                 for (id, n, count, previous, step) in batch.drain(..) {
                     if let Some(c) = cache.as_deref_mut() { c.step(id, step); }
@@ -289,6 +417,7 @@ impl Graph {
                         }
                     }
                 }
+                ticker.reach(visited);
             }
             phase(&format!("inline {sites}"));
             if sites == 0 { break; }

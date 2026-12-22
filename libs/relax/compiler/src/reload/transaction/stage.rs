@@ -233,26 +233,47 @@ pub(super) unsafe fn rebind_closures(up: *mut Unit, olds: &[u32], tables: &Table
     }
     let u = &*up;
     trace_count("closure_trees", groups.len());
-    // (an old closure's (file, expression)) -> its new slot, or why there is none
-    let mut aligned: crate::fxhash::HashMap<(u32, u32), Result<u32, &'static str>> = Default::default();
+    // An old closure's (parent, file, expression) -> its new slot, or why there is none
+    let mut aligned: crate::fxhash::HashMap<(u32, u32, u32), Result<u32, &'static str>> = Default::default();
     for &(p, f, nf) in &groups {
         let (Some(old), Some(new)) = (ClosureTree::of(u, p, f), ClosureTree::of(u, p, nf)) else { continue };
         for (i, r) in align_closures(&old, &new).into_iter().enumerate() {
             let r = r.and_then(|j| news_c.iter().copied().find(|&n| *u.fns[n as usize].key() == FnKey::Closure(nf, new.exprs[j], p)).ok_or(KEPT_UNMATCHED));
-            aligned.insert((f, old.exprs[i]), r);
+            aligned.insert((p, f, old.exprs[i]), r);
         }
     }
     let pair_of = |s: u32| -> Result<u32, &'static str> {
         if lowered_now(u, s) {
             return Ok(s);
         }
-        let FnKey::Closure(f, ce, _) = *u.fns[s as usize].key() else { return Err(KEPT_UNMATCHED) };
-        let n = aligned.get(&(f, ce)).copied().unwrap_or(Err(KEPT_UNMATCHED))?;
-        match closure_shape(u, s) {
-            None => Err(KEPT_UNMATCHED),
-            Some(shape) if Some(&shape) == closure_shape(u, n).as_ref() => Ok(n),
-            Some(_) => Err(KEPT_SHAPE),
+        let FnKey::Closure(f, ce, p) = *u.fns[s as usize].key() else { return Err(KEPT_UNMATCHED) };
+        let n = aligned.get(&(p, f, ce)).copied().unwrap_or(Err(KEPT_UNMATCHED))?;
+        let (a, old) = closure_shape(u, s).ok_or(KEPT_UNMATCHED)?;
+        let (b, new) = closure_shape(u, n).ok_or(KEPT_SHAPE)?;
+        // Local ids can change between versions. The receiver and the
+        // initialized parts of each field must agree for a stored value.
+        if a.parent_args != b.parent_args || a.closure_kind_ty != b.closure_kind_ty
+            || a.closure_sig_as_fn_ptr_ty != b.closure_sig_as_fn_ptr_ty
+            || old.by_value != new.by_value || old.shared_reborrow != new.shared_reborrow
+            || old.owned_paths != new.owned_paths || old.drop_flags != new.drop_flags
+            || old.fields.len() != new.fields.len() {
+            return Err(KEPT_SHAPE);
         }
+        let same_field = |(a, b): (TyId, TyId)| {
+            if a == b { return true; }
+            // An empty closure captured by value also has a file-versioned
+            // type. Its paired expression must carry the same call contract
+            // and no stored state on either side.
+            use crate::types::TyKind;
+            let tys = &u.tcx.tys;
+            let (&TyKind::Closure(of, oe, old), &TyKind::Closure(nf, ne, new)) = (tys.kind(a), tys.kind(b)) else { return false };
+            if old != new || !matches!(*tys.kind(old.tupled_upvars_ty), TyKind::Tuple(ts) if tys.list(ts).is_empty()) { return false; }
+            let Some(&Ok(c)) = aligned.get(&(p, of, oe)) else { return false };
+            *u.fns[c as usize].key() == FnKey::Closure(nf, ne, p)
+                && [(of, oe), (nf, ne)].iter().all(|&(file, expr)| u.body_of(p, file)
+                    .is_some_and(|body| body.min_captures.get(&expr).is_some_and(|cs| cs.captures.is_empty())))
+        };
+        old.fields.into_iter().zip(new.fields).all(same_field).then_some(n).ok_or(KEPT_SHAPE)
     };
     let mut pairs = Vec::new();
     let mut why: Vec<(u32, &'static str)> = Vec::new();
@@ -472,8 +493,13 @@ pub(super) unsafe fn rebind_suspended(up: *mut Unit, tables: &Tables, rebuild: &
 /// Builds again the code holding a copy of a version this patch rebinds.
 pub(super) unsafe fn rebuild_rebound_hosts(up: *mut Unit, rebuild: &mut Rebuild, staged: &mut Staged, found: &mut Findings) {
     let Rebuild { slots, fresh, .. } = rebuild;
-    let Staged { staged, rebind, copies_before, rebuilt_hosts, aliases_before, evicted_exemplars, .. } = staged;
+    let Staged { staged, pre, pending_ahead, rebind, copies_before, rebuilt_hosts, aliases_before, evicted_exemplars, .. } = staged;
     let errs = &mut found.errs;
+    // Compiling an old generic host can give an inline-only closure its
+    // first slot. Once paired, that slot publishes only its forwarder.
+    let forwarding: crate::fxhash::HashSet<_> = rebind.iter().map(|x| x.0).collect();
+    pre.retain(|(id, _)| !forwarding.contains(id));
+    pending_ahead.retain(|id| !forwarding.contains(id));
     let rebuilt: Vec<u32> = slots.iter().chain(fresh.iter()).copied().collect();
     let hosts = rebound_hosts(&mut *up, &rebind, &rebuilt);
     trace_count("rebound_hosts", hosts.len());
@@ -506,7 +532,7 @@ pub(super) unsafe fn rebuild_rebound_hosts(up: *mut Unit, rebuild: &mut Rebuild,
             targets.push(id);
         }
     }
-    staged.retain(|(id, _)| !targets.contains(id));
+    staged.retain(|(id, _)| !forwarding.contains(id) && !targets.contains(id));
     let (twins, host): (Vec<u32>, Vec<u32>) = targets.iter().copied().partition(|id| under_lock(&*up, *id));
     let threads = jit::patch_workers(&u.session);
     for (id, r) in jit::compile_batch_off_lock(up, &host, threads) {

@@ -36,7 +36,47 @@ impl PredecodedSlot {
     pub(crate) fn map_entry(&self) -> (u32, u64, &FnKey) { (self.id, self.hash, &self.map_key) }
 }
 
+/// How many layouts so far this thread was served: a change across a query says its answer may
+/// be partial.
+pub(crate) fn partial_layout_reads() -> u64 { partial_layouts() }
+
 pub(super) fn unnamed_key() -> FnKey { FnKey::Glue(GLUE_UNNAMED, TyId(0)) }
+
+// Off-owner snapshots have the immutable keys and a pinned front.
+impl FnKey {
+    fn source_file(&self, prog: &Program, fns: &crate::conc::AppendVec<FnEntry>) -> u32 {
+        match self {
+            // A body-local definition's file is its owner's.
+            FnKey::Inst(d, _) => prog.def(d.skeleton()).file,
+            FnKey::Closure(f, _, _) => *f,
+            FnKey::Shim(_) | FnKey::Glue(..) => 0,
+            FnKey::Sandbox(b) if *b == u32::MAX => 0,
+            FnKey::Sandbox(b) | FnKey::Plain(b) | FnKey::Ctfe(b) => fns[*b as usize].file,
+        }
+    }
+
+    fn patch_file(&self, prog: &Program, tcx: &Tcx, fns: &crate::conc::AppendVec<FnEntry>) -> Option<u32> {
+        match self {
+            FnKey::Glue(_, t) => match tcx.tys.kind(*t) {
+                TyKind::Adt(d, _, _) => Some(prog.def(*d).file),
+                _ => None,
+            },
+            FnKey::Shim(_) => None,
+            _ => Some(self.source_file(prog, fns)),
+        }
+    }
+
+    pub(super) fn patchable(&self, prog: &Program, tcx: &Tcx, fns: &crate::conc::AppendVec<FnEntry>) -> bool {
+        self.patch_file(prog, tcx, fns).is_some_and(|file| crate::reload::own_source_file(prog, file))
+    }
+
+    /// Whether a live edit can replace the slot's body `f`: its own source changes, or that of a
+    /// body it holds a copy of. A frame keeps no fact read from such a body across a call it
+    /// kept: the call reaches the replacement while the frame runs.
+    pub(super) fn replaceable(&self, f: &relax_backend::rir::Func, prog: &Program, tcx: &Tcx, fns: &crate::conc::AppendVec<FnEntry>) -> bool {
+        self.patchable(prog, tcx, fns) || f.inl_slots.iter().any(|&c| fns[c as usize].key().patchable(prog, tcx, fns))
+    }
+}
 
 fn disjoint_named_slots(slots: &[PredecodedSlot], max_id: u32) -> bool {
     let mut seen = vec![0u64; max_id as usize / 64 + 1];
@@ -152,7 +192,7 @@ pub(super) fn const_eval_to_valtree(context: usize, _env: crate::tcx::TypingEnv,
             return crate::valtrees::const_to_valtree(u, addr, ty);
         }
         if WANT_CONSTS.try_with(|w| w.get()).unwrap_or(false) {
-            want(Wanted::Const(def, compact.clone()), u.tcx.collect_epoch.load(Ordering::SeqCst));
+            want(u, Wanted::Const(def, compact.clone()), u.tcx.collect_epoch.load(Ordering::SeqCst));
         }
     }
     // a unit call: the value, and whether this evaluation (not an earlier one of the same
@@ -256,7 +296,17 @@ impl Unit {
     pub(super) fn new_with(mut prog: Program, tcx: Tcx, core_crate: u32, _once: &'static std::sync::Once) -> Box<Unit> {
         let provided = Unit::prepare_provided(&mut prog, core_crate);
         let tables = Unit::alloc_tables(&prog, core_crate, &provided);
-        Unit::assemble(prog, tcx, core_crate, provided, tables)
+        Unit::assemble(prog, tcx, core_crate, provided, tables, false)
+    }
+
+    /// An auxiliary unit of program `prog` (a recorded child, a build's private walk): `new`'s
+    /// unit, never the process's program unit. The process-wide front and tier state (LAST_FRONT,
+    /// TIER1_ENABLED) stays the program unit's, it captures nothing for a Wasm export, and it does
+    /// not tier.
+    pub fn new_aux(mut prog: Program, tcx: Tcx, core_crate: u32) -> Box<Unit> {
+        let provided = Unit::prepare_provided(&mut prog, core_crate);
+        let tables = Unit::alloc_tables(&prog, core_crate, &provided);
+        Unit::assemble(prog, tcx, core_crate, provided, tables, true)
     }
 
     pub fn new_code_only(session: &std::sync::Arc<crate::Session>, routes_allocator: bool) -> Box<Unit> {
@@ -264,7 +314,7 @@ impl Unit {
         owner::start();
         let prog = Program::new(session);
         let tables = Unit::alloc_tables(&prog, 0, &[]);
-        let mut u = Unit::assemble(prog, Tcx::new(), 0, Vec::new(), tables);
+        let mut u = Unit::assemble(prog, Tcx::new(), 0, Vec::new(), tables, false);
         u.routes_allocator = routes_allocator;
         u.front.linked_start.store(true, Ordering::Relaxed);
         u.front.alive.store(false, Ordering::Release);
@@ -288,7 +338,7 @@ impl Unit {
             fns: crate::conc::AppendVec::with_capacity(u32::MAX as usize + 1),
             fn_map: crate::conc::MemoMap::new_kept(17), syms: crate::syms::Syms::empty_staging(),
         };
-        let u = Self::assemble(prog, tcx, core_crate, provided, tables);
+        let u = Self::assemble(prog, tcx, core_crate, provided, tables, false);
         u.fns.extend_par(total_slots, 1, |_| FnEntry::new_unnamed(0, 0));
         u
     }
@@ -341,6 +391,13 @@ impl Unit {
 
     pub(crate) fn pool_stopped(&self) -> bool {
         self.pool_call_stopped() || QUIT_SEEN.load(Ordering::Acquire)
+    }
+
+    /// A child domain linked from the pool (`domain::start_pooled_in_run`): an auxiliary unit
+    /// whose every body comes from its image. It has no front, never compiles, and its slots,
+    /// order and tiers are its own, never the program unit's.
+    pub(crate) fn pooled_child(&self) -> bool {
+        self.aux && self.hydrate.pool_bridge().is_some()
     }
 
     /// The worker needs only the gate and the restored compiler objects, never a live Unit borrow.
@@ -423,6 +480,9 @@ impl Unit {
             { return Err("pool attach to wrong or already bound unit".to_string()); }
             let storage = &bridge.boot.storage;
             let plan = u.preflight_pool(storage, &stage.resolved)?;
+            if u.session.options.live {
+                pool_demand::restore_image_vtables(u, bridge).map_err(|e| format!("pool vtable bindings: {e:?}"))?;
+            }
             let current = bridge.boot.current.try_read().map_err(|_| "source edit during pool attach")?;
             gate.finish(|| {
                 if *current != bridge.boot.launch.source || u.pool_stopped() {
@@ -922,8 +982,8 @@ impl Unit {
     }
 
     /// `new`'s last step: the unit of program `prog` (bound by `prepare_provided`) and the tables
-    /// `alloc_tables` made of it.
-    pub(crate) fn assemble(prog: Program, tcx: Tcx, core_crate: u32, provided: Vec<(u32, crate::provided::ProvidedCrate)>, tables: UnitTables) -> Box<Unit> {
+    /// `alloc_tables` made of it. `aux`: an auxiliary unit (new_aux).
+    pub(crate) fn assemble(prog: Program, tcx: Tcx, core_crate: u32, provided: Vec<(u32, crate::provided::ProvidedCrate)>, tables: UnitTables, aux: bool) -> Box<Unit> {
         let query_errors = tcx.dcx.clone();
         let sess = prog.session.clone();
         let options = &sess.options;
@@ -941,6 +1001,7 @@ impl Unit {
         let unit = Unit {
             staging,
             domain_load: crate::zone_alloc::kept_with(Default::default),
+            instruments: Default::default(),
             hydrate: staging_gate.unwrap_or_else(|| crate::zone_alloc::kept_with(|| std::sync::Arc::new(HydrateGate::ready()))),
             thunk_receivers: Default::default(),
             sparse_bindings: None,
@@ -1042,6 +1103,7 @@ impl Unit {
             code_end: if staging { 0 } else { exec_base + exec_size - os::mem::CODE_TAIL },
             sealed_next: AtomicU64::new(0),
             sealed_end: 0,
+            sealed_upper: Default::default(),
             window_use: [const { AtomicU64::new(0) }; WIN_KINDS],
             first_code: AtomicU64::new(0),
             lean: AtomicBool::new(false),
@@ -1074,14 +1136,14 @@ impl Unit {
             sandbox: Default::default(),
             missing_stubs: Default::default(),
             global_asm: std::sync::OnceLock::new(),
-            tier1: if staging { None } else {
+            tier1: if staging || aux { None } else {
                 let t = Tier1Cfg::from_options(options);
                 TIER1_ENABLED.store(t.is_some(), Ordering::Relaxed);
                 t
             },
             retired: false,
             keep_compile_state: false,
-            aux: false,
+            aux,
             global_allocator_cache: std::sync::Mutex::new(None),
             nc_window: std::sync::OnceLock::new(),
             code: crate::zone_alloc::kept_with(Default::default),
@@ -1100,7 +1162,7 @@ impl Unit {
             devirt_unverified: HashMap::new(),
             hot_entry: 0,
             front: std::sync::Arc::new(FrontShared::new(&sess)),
-            wasm_export_id: if staging { 0 } else { crate::wasm_export::new_unit() },
+            wasm_export_id: if staging || aux { 0 } else { crate::wasm_export::new_unit() },
             ctfe_fn_bodies: Default::default(),
             tier_regular_active: Default::default(),
             ahead_rss_cached: AtomicU64::new(0),
@@ -1132,9 +1194,13 @@ impl Unit {
                 ENDED_LEAVE.store(g.leave, Ordering::Release);
             }
         } else {
-            let lazy = x64::lazy_entry(rt_compile as *const () as usize as u64);
+            // the unit's stubs name it: a slot compiles or links in this unit, whichever unit
+            // the calling thread entered (a host callback or a thread-local destructor of a
+            // child domain runs on a thread no call_jit_in of the child marked)
+            let this = &*u as *const Unit as u64;
+            let lazy = x64::lazy_entry(rt_compile as *const () as usize as u64, Some(this));
             u.lazy_entry = u.emit_glue(&lazy, "relax::lazy_entry", x64::LAZY_ENTRY_FRAME);
-            let hot = x64::lazy_entry(rt_hot as *const () as usize as u64);
+            let hot = x64::lazy_entry(rt_hot as *const () as usize as u64, None);
             u.hot_entry = u.emit_glue(&hot, "relax::hot_entry", x64::LAZY_ENTRY_FRAME);
             let (el, leave_off) = x64::enter_leave();
             u.enter = u.emit_glue(&el, "relax::enter_leave", x64::ENTER_FRAME);
@@ -1509,7 +1575,7 @@ impl Unit {
             }
             if WANT_CONSTS.try_with(|w| w.get()).unwrap_or(false) {
                 let epoch = self.tcx.collect_epoch.load(Ordering::SeqCst);
-                want(Wanted::Tls(d), epoch);
+                want(self, Wanted::Tls(d), epoch);
             }
         }
         owner::call(owner::Class::Job, || unsafe { (&mut *self.self_ptr.0).thread_local_place(d) })
@@ -1546,7 +1612,7 @@ impl Unit {
 
     pub(crate) fn attach_snapshot_inlines(&mut self, id:u32, inlined:&[u32], kept:&[u32]) {
         let options = &self.prog.session.options;
-        let guards = options.live && !relax_backend::stats::opt_off(options,"-guard");
+        let guards = live_inline_guards(options);
         let _slots = crate::zone_alloc::slots();
         if self.fns[id as usize].is_o3(Ordering::Relaxed) {
             unsafe { cached_tier1_with_copy(self,id,inlined,kept,true,|u,c,h| note_inlined_copy_fast(u,c,h,guards)); }
@@ -1687,6 +1753,9 @@ impl Unit {
     /// references, raw and fn pointers, tuples / arrays of Copy, ADTs with a Copy impl; a
     /// closure only without captures here -- false is the safe answer for `is_copy` users).
     pub fn is_copy(&self, t: TyId) -> bool {
+        if let TyKind::Shape(id) = self.tcx.tys.kind(t) {
+            return self.tcx.tys.shape_flags(*id) & crate::types::shape::SHAPE_IS_COPY != 0;
+        }
         let Some(td) = self.tcx.lang_items.get(LangItem::Copy) else { return false; };
         self.tcx.type_implements_trait(&self.prog, crate::tcx::TypingEnv::fully_monomorphized(&self.prog), TraitRef::new(&self.tcx.tys, td, &[GenericArg::Type(t)])).must_apply_modulo_regions()
     }
@@ -1709,6 +1778,7 @@ impl Unit {
         let t = self.tcx.try_normalize_erasing_regions(&self.prog, crate::tcx::TypingEnv::fully_monomorphized(&self.prog), t).unwrap_or(t);
         cycle.query(t, &self.unpin_cache, true, |cycle| {
             match self.tcx.tys.kind(t).clone() {
+                TyKind::Shape(id) => self.tcx.tys.shape_flags(id) & crate::types::shape::SHAPE_IS_UNPIN != 0,
                 TyKind::Int(_) | TyKind::Float(_) | TyKind::Bool | TyKind::Char | TyKind::Never | TyKind::Str => true,
                 TyKind::Ref(..) | TyKind::Ptr(..) | TyKind::FnPtr(..) | TyKind::FnDef(..) => true,
                 TyKind::Tuple(v) => self.tcx.tys.list(v).iter().all(|x| self.is_unpin_inner(*x, cycle)),
@@ -2177,6 +2247,7 @@ impl Unit {
             }
             let k = self.tcx.tys.kind(t).clone();
             match k {
+                TyKind::Shape(id) => self.tcx.tys.shape_flags(id) & crate::types::shape::SHAPE_DROP_MAY_UNWIND != 0,
                 TyKind::Adt(d, args, _) => {
                     let imp = self.tcx.adt_destructor(d).map(|dtor| self.prog.def(dtor.did).parent);
                     let user_impl = match imp {
@@ -2506,7 +2577,9 @@ impl Unit {
                 let parent = self.fn_id(FnKey::Inst(owner, args[..parent_count].to_vec()));
                 self.fn_id(FnKey::Closure(file, expr, parent))
             }
-            InstanceKind::Item(d) => self.fn_id(FnKey::Inst(d, args)),
+            // Direct Rust calls use Lcx::direct_fn_id. FnAddr, asm symbols
+            // and vtables name an address, even for a pointer-only core item.
+            InstanceKind::Item(d) => self.fn_id_with(FnKey::Inst(d, args), SlotSource::Demand, &|_| None),
             InstanceKind::Intrinsic(_) | InstanceKind::Virtual(..) => panic!("instance is lowered at its call site"),
             InstanceKind::Shim(ShimKind::DropGlue(_, _)) => self.fn_id(FnKey::Glue(GLUE_DROP, args[0])),
             InstanceKind::Shim(ShimKind::Clone(_, ty)) => self.fn_id(FnKey::Glue(GLUE_CLONE, ty)),
@@ -2556,9 +2629,14 @@ impl Unit {
         key
     }
 
-    /// The key searched by fn_id, also for detached and proof-only
-    /// instances which must not allocate a slot just to check the key.
+    /// Persisted instances are already canonical or deliberately nominal
+    /// (address-taken). Restoring them must preserve that distinction.
     pub(crate) fn fn_lookup_key(&self, key: FnKey) -> FnKey {
+        if matches!(key, FnKey::Inst(..)) { return self.slot_key_form(key); }
+        self.direct_lookup_key(key)
+    }
+
+    pub(crate) fn direct_lookup_key(&self, key: FnKey) -> FnKey {
         let key = self.slot_key_form(key);
         // A staged snapshot restores its exact recorded identity. Folding
         // again could request an executable const or a missing coroutine.
@@ -2568,7 +2646,11 @@ impl Unit {
     }
 
     pub fn fn_id(&self, key: FnKey) -> u32 {
-        self.fn_id_with(key, SlotSource::Demand, &|_| None)
+        self.direct_slot(self.direct_lookup_key(key))
+    }
+
+    pub(crate) fn direct_slot(&self, key: FnKey) -> u32 {
+        self.normalized_id(key, SlotSource::Demand, &|_| None)
     }
 
     /// The store supplies the body. A later cache miss still builds it on demand.
@@ -2579,7 +2661,10 @@ impl Unit {
     /// fn_id, where `staged` also finds keys named but not in the map yet (the startup image's
     /// staged identities): the slot a lookup after their commit would find, without committing.
     pub(crate) fn fn_id_with<S: Fn(&FnKey) -> Option<u32>>(&self, key: FnKey, source: SlotSource<'_>, staged: &S) -> u32 {
-        let key = self.fn_lookup_key(key);
+        self.normalized_id(self.fn_lookup_key(key), source, staged)
+    }
+
+    fn normalized_id<S: Fn(&FnKey) -> Option<u32>>(&self, key: FnKey, source: SlotSource<'_>, staged: &S) -> u32 {
         if self.staging {
             return self.fn_map.get(&key).or_else(|| staged(&key)).unwrap_or_else(|| self.create_named_slot(key, source));
         }
@@ -2818,36 +2903,23 @@ impl Unit {
 
     /// The source file of a slot keyed `key` (0: none).
     pub(crate) fn key_file(&self, key: &FnKey) -> u32 {
-        match key {
-            // (a body-local definition's file is its owner's: no body opens for it)
-            FnKey::Inst(d, _) => self.prog.def(d.skeleton()).file,
-            FnKey::Closure(f, _, _) => *f,
-            FnKey::Shim(_) | FnKey::Glue(..) => 0,
-            FnKey::Sandbox(b) if *b == u32::MAX => 0,
-            FnKey::Sandbox(b) => self.fns[*b as usize].file,
-            FnKey::Plain(b) | FnKey::Ctfe(b) => self.fns[*b as usize].file,
-        }
+        key.source_file(&self.prog, &self.fns)
     }
 
     /// A live session can patch slot `id`'s body: its source is a file the session watches (an
     /// own type's drop glue: the type's file).
     pub(super) fn patchable(&self, id: u32) -> bool {
-        self.patch_file(id).is_some_and(|file| crate::reload::own_source_file(&self.prog, file))
+        self.fns[id as usize].key().patchable(&self.prog, &self.tcx, &self.fns)
+    }
+
+    /// Whether a caller may keep a fact read from slot `id`'s body `f` (`FnKey::replaceable`).
+    pub(super) fn stable_body(&self, id: u32, f: &relax_backend::rir::Func) -> bool {
+        !self.session.options.live || !self.fns[id as usize].key().replaceable(f, &self.prog, &self.tcx, &self.fns)
     }
 
     pub(super) fn patchable_with_files(&self, id: u32, own_files: &[bool]) -> bool {
-        self.patch_file(id).is_some_and(|file| own_files.get(file as usize).copied().unwrap_or(false))
-    }
-
-    fn patch_file(&self, id: u32) -> Option<u32> {
-        match self.fns[id as usize].key() {
-            FnKey::Glue(_, t) => match self.tcx.tys.kind(*t) {
-                TyKind::Adt(d, _, _) => Some(self.prog.def(*d).file),
-                _ => None,
-            },
-            FnKey::Shim(_) => None,
-            k => Some(self.key_file(k)),
-        }
+        self.fns[id as usize].key().patch_file(&self.prog, &self.tcx, &self.fns)
+            .is_some_and(|file| own_files.get(file as usize).copied().unwrap_or(false))
     }
 
     /// A diagnostic can borrow a checked name directly from the pinned page.
@@ -3633,7 +3705,7 @@ impl Unit {
             if LOWERING_AHEAD.try_with(|a| a.get()).unwrap_or(false) && WANT_CONSTS.try_with(|w| w.get()).unwrap_or(false) {
                 let key = if (id as usize) < self.fns.len() { Some(self.fns[id as usize].key().clone()) } else { lower_ahead_fn_key(id) };
                 if let Some(key) = key.filter(|k| self.closed_key(k)) {
-                    want(Wanted::Entry(key), self.tcx.collect_epoch.load(Ordering::SeqCst));
+                    want(self, Wanted::Entry(key), self.tcx.collect_epoch.load(Ordering::SeqCst));
                 }
             }
             lower_ahead_needs_unit();

@@ -411,7 +411,7 @@ impl QueryCx {
         while let Some(t) = todo.pop() {
             if todo.len() > 256 { return all(self); }
             let known = match tcx.tys.kind(t) {
-                TyKind::Bool | TyKind::Char | TyKind::Str | TyKind::Int(_) | TyKind::Float(_) | TyKind::Never | TyKind::Error | TyKind::Param(_) => true,
+                TyKind::Shape(_) | TyKind::Bool | TyKind::Char | TyKind::Str | TyKind::Int(_) | TyKind::Float(_) | TyKind::Never | TyKind::Error | TyKind::Param(_) => true,
                 TyKind::Tuple(ts) => { todo.extend_from_slice(tcx.tys.list(*ts)); true }
                 TyKind::Slice(x) | TyKind::Ptr(_, x) | TyKind::Ref(_, x, _) => { todo.push(*x); true }
                 TyKind::Array(x, c) => { todo.push(*x); match tcx.tys.const_kind(*c) { ConstKind::Value(v) => { todo.push(v.ty); true } _ => false } }
@@ -807,6 +807,7 @@ impl Providers<'_> {
                 if !seen.insert(ty) { continue; }
                 if tcx.is_coroutine(ty) { return Ok(true); }
                 match tcx.tys.kind(ty) {
+                    TyKind::Shape(id) if tcx.tys.shape_flags(*id) & crate::types::shape::SHAPE_NEEDS_DROP != 0 => return Ok(true),
                     TyKind::Adt(d, args, _) => {
                         let adt = &tcx.adts[d];
                         if adt.is_manually_drop() || adt.is_phantom_data() { continue; }
@@ -848,6 +849,7 @@ impl Providers<'_> {
                 let Ok(ty) = tcx.try_normalize_erasing_regions(self.prog, key.env, ty) else { return Ok(false) };
                 if !seen.insert(ty) { continue; }
                 match tcx.tys.kind(ty) {
+                    TyKind::Shape(id) if tcx.tys.shape_flags(*id) & crate::types::shape::SHAPE_IS_FREEZE != 0 => {}
                     TyKind::Adt(d, args, _) => {
                         let adt = &tcx.adts[d];
                         if adt.is_unsafe_cell() { return Ok(false); }
@@ -1113,6 +1115,7 @@ impl Tcx {
         match *self.tys.kind(ty) {
             TyKind::Bool | TyKind::Int(_) | TyKind::Float(_) | TyKind::Never | TyKind::FnDef(..) | TyKind::FnPtr(..) | TyKind::Char
             | TyKind::Ptr(..) | TyKind::Ref(..) | TyKind::Str | TyKind::Foreign(_) => Ok(()),
+            TyKind::Shape(id) => if self.tys.shape_flags(id) & crate::types::shape::SHAPE_NEEDS_DROP != 0 { Err(()) } else { Ok(()) },
             TyKind::Dyn(..) | TyKind::Error => Err(()),
             TyKind::Slice(e) => self.needs_drop_components(e, out),
             TyKind::Array(e, len) => {

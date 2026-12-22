@@ -350,7 +350,7 @@ impl Journal {
                 out.put(&id.0)?;
                 put(out, bytes);
             }
-            let Some(id) = stored_by(desc) else { continue };
+            let Some(id) = desc.storage() else { continue };
             if !self.images.insert(id) { continue; }
             let image = names.images.get(&id)?.ok_or(invalid("missing checkpoint initializer"))?;
             let record = DataRecord::decode_hot(&image.bytes)?;

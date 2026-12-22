@@ -322,7 +322,7 @@ impl Walk<'_> {
             TyKind::Closure(_, _, crate::types::ClosureArgs { parent_args: owner, closure_kind_ty, closure_sig_as_fn_ptr_ty: sig, tupled_upvars_ty: captures }) => {
                 for t in [sig, captures, owner, closure_kind_ty] { self.ty(t, xform(v, V::Inv)); }
             }
-            TyKind::Bool | TyKind::Char | TyKind::Str | TyKind::Int(_) |
+            TyKind::Shape(_) | TyKind::Bool | TyKind::Char | TyKind::Str | TyKind::Int(_) |
             TyKind::Foreign(_) | TyKind::Float(_) | TyKind::Never | TyKind::Error |
             TyKind::Infer(_) | TyKind::IntVar(_) | TyKind::FloatVar(_) | TyKind::Bound(..) | TyKind::Placeholder(_) => {}
         }

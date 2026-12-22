@@ -1,4 +1,4 @@
-//! Compact certificates: the FastProofs stream of a schema-3 image ([`crate::image`]). Each one
+//! Compact certificates: the FastProofs stream of a schema-4 image ([`crate::image`]). Each one
 //! expands to exactly one canonical certificate, so a reader checks it against the slot's
 //! `cert_digest` as `SHA-256(CERT_DOMAIN || expanded)`.
 //!
@@ -456,68 +456,119 @@ fn parse_canonical(bytes: &[u8], owner: &Digest32, stamps: &[(TargetArch, BodyFe
     Ok(Parsed { schema, stamp, coverage, reads })
 }
 
-/// The decoded FastProofs stream of `certs` and each one's span in it. `slot_of` gives the slot
-/// of a symbol the image has; equal certificates of one owner (or without a derived guard) share
-/// a span, and reads used at least twice are shared.
+/// The decoded FastProofs stream of `certs` and each one's span in it ([`encode_sealed_proofs`]
+/// without a sealed prefix).
 pub fn encode_proofs(certs: &[ProofCert<'_>], stamps: &[(TargetArch, BodyFeatureStamp)], sealed_inputs: Digest32,
     slot_of: &dyn Fn(&Digest32) -> Option<u32>, sha: &dyn Sha256) -> Result<(Vec<u8>, Vec<(u64, u32)>), WireError> {
+    encode_sealed_proofs(certs, 0, stamps, sealed_inputs, slot_of, sha)
+}
+
+/// The bytes a shared read adds to its table (its end) and to a certificate (marker and index).
+const SHARED_END: usize = 4;
+const SHARED_REF: usize = 4;
+
+/// A read's key in the encoder's use counts. Colliding reads only lose sharing.
+fn read_hash(bytes: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64 ^ bytes.len() as u64;
+    for c in bytes.chunks(8) {
+        let mut w = [0; 8];
+        w[..c.len()].copy_from_slice(c);
+        h = (h ^ u64::from_le_bytes(w)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        h ^= h >> 32;
+    }
+    h
+}
+
+/// The decoded FastProofs stream of `certs` and each one's span in it. `slot_of` gives the slot
+/// of a symbol the image has; equal certificates of one owner (or without a derived guard) share
+/// a span, and a read is shared where that is shorter than its copies.
+///
+/// Shared reads are in the order certificates first use them, so neighbouring certificates find
+/// theirs together. The first `sealed` certificates are a startup cohort's, at slots
+/// `0..sealed`: their reads name any later slot by its symbol, so replaying them reads no cold
+/// digests, and what they share comes before every other shared read.
+pub fn encode_sealed_proofs(certs: &[ProofCert<'_>], sealed: u32, stamps: &[(TargetArch, BodyFeatureStamp)], sealed_inputs: Digest32,
+    slot_of: &dyn Fn(&Digest32) -> Option<u32>, sha: &dyn Sha256) -> Result<(Vec<u8>, Vec<(u64, u32)>), WireError> {
     let common = common_contexts(sha);
-    let mut parsed = Vec::with_capacity(certs.len());
-    let mut uses: BTreeMap<Vec<u8>, u32> = BTreeMap::new();
+    let parse = |cert: &ProofCert<'_>| parse_canonical(cert.canonical, &cert.owner, stamps, &sealed_inputs, &common, sha);
+    let near = |key: &Digest32| slot_of(key).filter(|&slot| slot < sealed);
+    // How often each read is written, by the bytes a sealed certificate or a later one gives it.
+    // Certificates are parsed one at a time: only counts, not reads, are held for the whole image.
+    let mut uses: BTreeMap<u64, u32> = BTreeMap::new();
     let mut seen = BTreeMap::new();
-    for cert in certs {
-        let p = parse_canonical(cert.canonical, &cert.owner, stamps, &sealed_inputs, &common, sha)?;
+    let mut firsts = Vec::with_capacity(certs.len());
+    let mut bytes = Vec::new();
+    for (i, cert) in certs.iter().enumerate() {
+        let p = parse(cert)?;
         let key = (cert.canonical, p.reads.iter().any(|r| r.context.is_none()).then_some(cert.owner));
-        let first = seen.insert(key, parsed.len()).is_none();
-        if first {
-            for read in p.reads.iter().filter(|r| r.context.is_some()) {
-                let mut bytes = Vec::new();
-                read.put_image(&common, slot_of, &mut bytes)?;
-                *uses.entry(bytes).or_default() += 1;
-            }
+        let first = *seen.entry(key).or_insert(i);
+        firsts.push(first);
+        if first != i { continue; }
+        for read in p.reads.iter().filter(|r| r.context.is_some()) {
+            bytes.clear();
+            read.put_image(&common, slot_of, &mut bytes)?;
+            *uses.entry(read_hash(&bytes)).or_default() += 1;
         }
-        parsed.push((p, key, first));
     }
-    let mut shared = BTreeMap::new();
-    let mut table = Vec::new();
-    let mut area = Vec::new();
-    for (bytes, n) in uses {
-        if n < 2 { continue; }
-        area.extend_from_slice(&bytes);
-        table.push(u32::try_from(area.len()).map_err(|_| WireError::Overflow { field: "shared reads" })?);
-        shared.insert(bytes, (table.len() - 1) as u32);
-    }
-    let mut stream = Vec::new();
-    stream.put_u32(table.len() as u32)?;
-    for end in &table { stream.put_u32(*end)?; }
-    stream.extend_from_slice(&area);
+    drop(seen);
+    let mut placed: BTreeMap<u64, u32> = BTreeMap::new();
+    let (mut ends, mut area, mut body) = (Vec::<u32>::new(), Vec::new(), Vec::new());
     let mut spans: Vec<(u64, u32)> = Vec::with_capacity(certs.len());
-    let mut placed = BTreeMap::new();
-    for (p, key, first) in &parsed {
-        if !first {
-            spans.push(placed[key]);
+    let mut form = Vec::new();
+    for (i, cert) in certs.iter().enumerate() {
+        if firsts[i] != i {
+            spans.push(spans[firsts[i]]);
             continue;
         }
-        let start = stream.len();
-        stream.put_u16(p.schema)?;
-        if let Some(stamp) = p.stamp { stream.put_u16(stamp)?; }
-        p.coverage.put(&mut stream)?;
-        put_varint(p.reads.len() as u32, &mut stream)?;
+        let p = parse(cert)?;
+        let start = body.len();
+        body.put_u16(p.schema)?;
+        if let Some(stamp) = p.stamp { body.put_u16(stamp)?; }
+        p.coverage.put(&mut body)?;
+        put_varint(p.reads.len() as u32, &mut body)?;
         for read in &p.reads {
-            let mut bytes = Vec::new();
+            bytes.clear();
             read.put_image(&common, slot_of, &mut bytes)?;
-            match shared.get(&bytes) {
-                Some(&i) if read.context.is_some() => {
-                    stream.put_u8(SHARED)?;
-                    put_varint(i, &mut stream)?;
-                }
-                _ => stream.extend_from_slice(&bytes),
+            form.clear();
+            if (i as u64) < u64::from(sealed) { read.put_image(&common, &near, &mut form)?; } else { form.extend_from_slice(&bytes); }
+            let hash = read_hash(&bytes);
+            let n = if read.context.is_some() { uses.get(&hash).copied().unwrap_or(0) as usize } else { 0 };
+            if n < 2 || (n - 1) * form.len() <= SHARED_END + n * SHARED_REF {
+                body.extend_from_slice(&form);
+                continue;
             }
+            let at = match placed.get(&hash) {
+                Some(&at) => at,
+                None => {
+                    let at = ends.len() as u32;
+                    area.extend_from_slice(&form);
+                    ends.push(u32::try_from(area.len()).map_err(|_| WireError::Overflow { field: "shared reads" })?);
+                    placed.insert(hash, at);
+                    at
+                }
+            };
+            // The table may hold the read in its sealed form, or another read of the same hash.
+            let lo = at.checked_sub(1).map_or(0, |prev| ends[prev as usize] as usize);
+            let held = &area[lo..ends[at as usize] as usize];
+            let same = held == form.as_slice() || {
+                bytes.clear();
+                read.put_image(&common, &near, &mut bytes)?;
+                held == bytes.as_slice()
+            };
+            if same {
+                body.put_u8(SHARED)?;
+                put_varint(at, &mut body)?;
+            } else { body.extend_from_slice(&form); }
         }
-        let span = (start as u64, u32::try_from(stream.len() - start).map_err(|_| WireError::Overflow { field: "certificate length" })?);
-        placed.insert(*key, span);
-        spans.push(span);
+        spans.push((start as u64, u32::try_from(body.len() - start).map_err(|_| WireError::Overflow { field: "certificate length" })?));
     }
+    let mut stream = Vec::with_capacity(4 + ends.len() * 4 + area.len() + body.len());
+    stream.put_u32(ends.len() as u32)?;
+    for end in &ends { stream.put_u32(*end)?; }
+    stream.extend_from_slice(&area);
+    let base = stream.len() as u64;
+    stream.extend_from_slice(&body);
+    for (off, _) in &mut spans { *off += base; }
     Ok((stream, spans))
 }
 
@@ -527,24 +578,42 @@ pub enum ProofSpan {
     Certificate { shared_count: u32 },
 }
 
+/// Where a compact certificate's reads start, and how many it has.
+fn cert_head(bytes: &[u8], env: &ProofEnv<'_>) -> Result<(usize, u32), WireError> {
+    let mut r = WireReader::new(bytes);
+    match r.u16()? {
+        CERT => {}
+        BODY | COMPACT_BODY => { env.feature_stamps.get(r.u16()? as usize)?; }
+        found => return Err(WireError::BadVersion { found: found.into() }),
+    }
+    Coverage::get(&mut r)?;
+    let n = varint(&mut r)?;
+    Ok((r.position(), n))
+}
+
+/// Gives `each` the index of every shared read a compact certificate names.
+pub fn shared_refs(bytes: &[u8], env: &ProofEnv<'_>, mut each: impl FnMut(u32)) -> Result<(), WireError> {
+    let (at, n) = cert_head(bytes, env)?;
+    let mut r = WireReader::new(bytes);
+    r.take(at)?;
+    for _ in 0..n {
+        if bytes.get(r.position()) == Some(&SHARED) {
+            r.u8()?;
+            each(varint(&mut r)?);
+        } else {
+            // The slot's symbol does not matter here, only that a digest stands for it.
+            Read::get_image(&mut r, &env.common, &mut |_| Ok(Digest32([1; 32])))?;
+        }
+    }
+    r.finish()
+}
+
 /// Change only the fixed-width slot operands. Shared indices, certificate
 /// offsets and replay guards are independent of the physical slot order.
 pub fn remap_slots(bytes: &mut [u8], span: ProofSpan, env: &ProofEnv<'_>,
     slot: &impl Fn(u32) -> Result<(u32, Digest32), WireError>) -> Result<(), WireError> {
     let shared = matches!(span, ProofSpan::SharedRead);
-    let (mut at, n) = if shared {
-        (0, 1)
-    } else {
-        let mut r = WireReader::new(bytes);
-        match r.u16()? {
-            CERT => {}
-            BODY | COMPACT_BODY => { env.feature_stamps.get(r.u16()? as usize)?; }
-            found => return Err(WireError::BadVersion { found: found.into() }),
-        }
-        Coverage::get(&mut r)?;
-        let n = varint(&mut r)?;
-        (r.position(), n)
-    };
+    let (mut at, n) = if shared { (0, 1) } else { cert_head(bytes, env)? };
     for _ in 0..n {
         let mut r = WireReader::new(&bytes[at..]);
         if bytes.get(at) == Some(&SHARED) {
@@ -698,6 +767,9 @@ mod tests {
             at += n as usize;
         }
         assert_eq!(at, stream.len());
+        let mut named = alloc::collections::BTreeSet::new();
+        for &(off, n) in &spans { shared_refs(&stream[off as usize..][..n as usize], &env, |i| { named.insert(i); }).unwrap(); }
+        assert!(named.into_iter().eq(0..reads.len() as u32), "every shared read is one a certificate names");
         assert_ne!(stream, changed);
         let expected = image.expand_all(&stream, &spans, &owners).unwrap();
         image.syms.reverse();
@@ -735,6 +807,46 @@ mod tests {
                 bad[at] ^= bit;
                 assert!(image.expand_all(&bad, &spans, &owners).map_or(true, |got| got != expected), "byte {at} bit {bit:#x}");
             }
+        }
+    }
+
+    #[test]
+    fn one_shared_table_serves_a_sealed_cohort_first_and_every_later_certificate() {
+        let mut image = Image::new();
+        image.syms = (1..=200).map(d).collect();
+        let far = image.syms[150];
+        let common = common_contexts(&sha);
+        let owners = image.syms[..100].to_vec();
+        let certs: Vec<_> = owners.iter().enumerate().map(|(i, owner)| {
+            let mut reads = vec![read(7, Subject::Digest(1, far), Digest32::ZERO, Fact::Digest(d(5)))];
+            // read by the later certificates only, in groups of ten
+            if i >= 4 { reads.push(read(9, Subject::Digest(2, image.syms[100 + i / 10]), common[1], Fact::Digest(d(6)))); }
+            // used once each: stays in its certificate
+            reads.push(read(11, Subject::Digest(3, d(201)), d(i as u8 + 1), Fact::Digest(d(7))));
+            cert(COMPACT_BODY, Coverage::Exact, reads, owner, &image.inputs, false)
+        }).collect();
+        let input: Vec<_> = certs.iter().zip(&owners).map(|(c, o)| ProofCert { canonical: c, owner: *o }).collect();
+        let slot_of = |sym: &Digest32| image.syms.iter().position(|s| s == sym).map(|p| p as u32);
+        let expected: Vec<_> = certs.iter().map(|c| cert_digest(c, &sha)).collect();
+        let open = encode_proofs(&input, &image.stamps, image.inputs, &slot_of, &sha).unwrap();
+        let sealed = encode_sealed_proofs(&input, 4, &image.stamps, image.inputs, &slot_of, &sha).unwrap();
+        for (stream, spans) in [&open, &sealed] {
+            assert_eq!(image.expand_all(stream, spans, &owners).unwrap(), expected);
+            assert_eq!(SharedReads::decode(stream).unwrap().0.len(), 11, "each repeated read once, none used once");
+        }
+        // The cohort's shared read leads the table and names the slot past it by its symbol, so
+        // replaying the cohort asks for no cold slot. Later certificates use the same copy.
+        let (stream, spans) = &sealed;
+        let stamps = image.stamp_rows();
+        let env = ProofEnv { feature_stamps: FastRows::decode(&stamps).unwrap(), sealed_inputs: image.inputs, common };
+        let (shared, _) = SharedReads::decode(stream).unwrap();
+        for (i, &(off, n)) in spans.iter().enumerate() {
+            let compact = &stream[off as usize..][..n as usize];
+            let mut refs = Vec::new();
+            shared_refs(compact, &env, |r| refs.push(r)).unwrap();
+            assert_eq!(refs[0], 0, "certificate {i}");
+            let mut slot = |s: u32| if i < 4 { Err(WireError::Invalid { field: "cold slot" }) } else { Ok(image.syms[s as usize]) };
+            expand_cert(compact, &owners[i], &env, &shared, &mut slot, &sha, &mut Vec::new()).unwrap();
         }
     }
 

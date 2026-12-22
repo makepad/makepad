@@ -307,6 +307,8 @@ fn_atomic_flags! {
     /// A mapped pool slot whose name stays in the page until the slot installs code
     /// (`Unit::name_pool_slots`). Cleared once, after the name is written.
     F_NAME_PENDING = 14, is_name_pending, set_name_pending;
+    /// Inspect holds this slot at a particular tier or has installed edits.
+    F_INSTRUMENTED = 15, is_instrumented, set_instrumented;
 }
 
 fn_plain_flags! {
@@ -787,6 +789,8 @@ pub struct Unit {
     pub(crate) staging: bool,
     /// Only domain workers take this, for one crate's environment and preparation.
     pub(crate) domain_load: std::sync::Arc<std::sync::Mutex<()>>,
+    /// Probe indices and slot numbers are local to the unit that compiled them.
+    pub(crate) instruments: std::sync::OnceLock<std::sync::Arc<crate::inspect::patches::Instruments>>,
     pub hydrate: std::sync::Arc<HydrateGate>,
     /// The receivers the unmarked pool thunks share (`x64::write_receiver_thunk`), each in the
     /// code window: one per stretch of thunks a `b` reaches, permanent for the Unit.
@@ -1033,6 +1037,8 @@ pub struct Unit {
     /// its next sealed pool batch goes, up to `sealed_end` (0: no band)
     sealed_next: AtomicU64,
     sealed_end: u64,
+    /// Space in forward branch range of the thunks when prelink fills the band below them.
+    sealed_upper: std::sync::OnceLock<Option<(AtomicU64, u64)>>,
     /// the code window's bytes by what they are for (`code_bump`, WIN_NAMES)
     window_use: [AtomicU64; WIN_KINDS],
     /// code installed into slots that had none (`install_code_refs`): with the thunks, the glue and
@@ -2304,8 +2310,9 @@ crate::memo_local! {
     /// CPU time of the builds nested in each running build of this thread (innermost last):
     /// phases count exclusive time, without the callees and CTFE compiles they wait for
     static BUILD_CHILD: std::cell::RefCell<Vec<u64>>;
-    /// slots this thread is building (begin_build .. end_build), innermost last
-    static BUILD_STACK: std::cell::RefCell<Vec<u32>>;
+    /// slots this thread is building (begin_build .. end_build), innermost last, with their unit
+    /// (its address: an auxiliary unit's slot numbers are its own)
+    static BUILD_STACK: std::cell::RefCell<Vec<(usize, u32)>>;
 }
 
 thread_local! {
@@ -2660,14 +2667,15 @@ thread_local! {
 
 /// The skipped modules (Rust file selection) failed builds looked into: the post-boot loader
 /// loads them at the next outer compile (load_deferred).
-/// (outermost build on the failing thread, (skipped module, name)): misses of failed builds.
-static DEFERRED_MISSING: relax_session::sync::Mutex<Vec<(u32, (u32, String))>> = relax_session::sync::Mutex::new(Vec::new());
+/// (unit, outermost build of that unit on the failing thread, (skipped module, name)): misses of
+/// failed builds, loaded into that unit only.
+static DEFERRED_MISSING: relax_session::sync::Mutex<Vec<(usize, u32, (u32, String))>> = relax_session::sync::Mutex::new(Vec::new());
 
 /// The message of a build that needs a skipped module: no error stub is installed for it,
 /// its callers' builds fail too, and the outer compile loads the module and builds again.
-/// Statics whose initializer failed for a module not loaded yet (by DefId): their storage
+/// Statics whose initializer failed for a module not loaded yet (by unit and DefId): their storage
 /// stays; static_addr runs the initializer again.
-static DEFERRED_STATICS: relax_session::sync::Mutex<std::collections::BTreeSet<u32>> = relax_session::sync::Mutex::new(std::collections::BTreeSet::new());
+static DEFERRED_STATICS: relax_session::sync::Mutex<std::collections::BTreeSet<(usize, u32)>> = relax_session::sync::Mutex::new(std::collections::BTreeSet::new());
 
 thread_local! {
     /// A build on this thread ran into code that needs a skipped module (a static whose
@@ -2685,9 +2693,9 @@ pub(crate) fn deferred_trace() -> bool {
     *ON.get_or_init(|| std::env::var_os("RELAX_DEFERRED_TRACE").is_some())
 }
 
-/// Skipped modules a front reader's request needed (`load_deferred`): it loads them once its
-/// read has ended (`load_wanted`).
-static LOAD_WANTED: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+/// Skipped modules a front reader's request needed (`load_deferred`), by unit: it loads them once
+/// its read has ended (`load_wanted`).
+static LOAD_WANTED: std::sync::Mutex<Vec<(usize, u32)>> = std::sync::Mutex::new(Vec::new());
 
 /// Modules the post-boot loader loaded (run.rs reports it).
 pub static DEFERRED_LOADS: AtomicU64 = AtomicU64::new(0);
@@ -3896,6 +3904,17 @@ pub struct FrontShared {
     /// inline const blocks' bytes): any thread's lowering reads it here, the tiers of one instance
     /// share one value. A source change bumps the epoch in the key, so nothing stale is read.
     body_consts: std::sync::Arc<crate::conc::MemoMap<(u64, u32, u32, bool), (u64, u32)>>,
+    /// Values a background build's lowering ahead needed and nobody had evaluated in this run (with
+    /// the collect epoch they were named under): a warm run links its code from the disk cache, so
+    /// the owner's lowerings that evaluate them in a cold run never happen, and every O3 build whose
+    /// body names one (`EPS`, `usize::MAX`, `Vec::ZERO`) bailed on its own front for the whole run
+    /// (a game's mirror::walk_hurt_changed / reconcile ran their warm-cache baseline code). Rule
+    /// I-PURE keeps CTFE on the owner: it evaluates them between requests (const_drain_front),
+    /// nobody waits for it. The same holds for a `#[thread_local]` static nobody placed in this run
+    /// (Unit::thread_local_place allocates its TLS: csg_boolean's CURRENT_CANCEL getter ran
+    /// baseline). Kept per front: each item names this unit's defs, types and bodies, and only this
+    /// unit can evaluate it.
+    consts_wanted: relax_session::sync::Mutex<Vec<(Wanted, u64)>>,
     /// Ahead checks are queued during startup and UI bursts.
     ahead_enabled: bool,
     /// bodies checked ahead after the first present: those no build took are dropped when a
@@ -3936,6 +3955,7 @@ impl FrontShared {
             // helper's lowering of main raced the exit with its layout errors, limits/issue-55878)
             tls: std::sync::Arc::new(crate::conc::MemoMap::with_bits(8)),
             body_consts: std::sync::Arc::new(crate::conc::MemoMap::with_bits(12)),
+            consts_wanted: relax_session::sync::Mutex::new(Vec::new()),
             ahead_enabled: options.tyck_ahead && !options.const_fuel,
             ahead_post: Default::default(),
         }
@@ -4068,7 +4088,8 @@ fn ahead_check_diag(u: &Unit, id: u32, reason: &str, ns: u64) {
         if reason != "hit" && reason != "ctfe" {
             BUILD_STACK.with(|s| {
                 let stack = s.borrow();
-                let parent = stack.iter().rev().copied().find(|p| *p != id);
+                let unit = u as *const Unit as usize;
+                let parent = stack.iter().rev().filter(|b| b.0 == unit).map(|b| b.1).find(|p| *p != id);
                 if let Some(parent) = parent {
                     trace.push_str(&format!("ahead-parent\t{}\t{}\t{}\n", id, reason, u.fns[parent as usize].name()));
                 }
@@ -4371,25 +4392,15 @@ pub(crate) static FLIGHT_SLEEPS: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
     /// (a build's own front) a constant its lowering ahead finds unevaluated
-    /// is noted for the owner (CONSTS_WANTED)
+    /// is noted for the owner (FrontShared::consts_wanted)
     static WANT_CONSTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 thread_local! {
-    /// wants this thread noted (CONSTS_WANTED pushes): a front that failed for one is made again
-    /// after the owner's drain (prefront_slot)
+    /// wants this thread noted (FrontShared::consts_wanted pushes): a front that failed for one is
+    /// made again after the owner's drain (prefront_slot)
     static WANT_NOTES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
-
-/// Constants a background build's lowering ahead needed and nobody had evaluated in this run (with
-/// the collect epoch they were named under): a warm run links its code from the disk cache, so the
-/// owner's lowerings that evaluate them in a cold run never happen, and every O3 build whose body
-/// names one (`EPS`, `usize::MAX`, `Vec::ZERO`) bailed on its own front for the whole run (a game's
-/// mirror::walk_hurt_changed / reconcile ran their warm-cache baseline code). Rule I-PURE keeps
-/// CTFE on the owner: it evaluates them between requests (const_drain), nobody waits for it.
-/// The same holds for a `#[thread_local]` static nobody placed in this run (Unit::thread_local_place
-/// allocates its TLS: csg_boolean's CURRENT_CANCEL getter ran baseline).
-static CONSTS_WANTED: relax_session::sync::Mutex<Vec<(Wanted, u64)>> = relax_session::sync::Mutex::new(Vec::new());
 
 /// RELAX_STATIC_TRACE=1: one line per static initialized (cached value, CTFE or code; CPU time)
 fn static_trace() -> bool {
@@ -4706,7 +4717,6 @@ pub(crate) unsafe fn reset_statics() {
     reset(&RT_PH_SUM, [const { AtomicU64::new(0) }; 8]);
     *RT_PUB_TOP.lock().unwrap_or_else(|e| e.into_inner()) = RtPubTop { wall: 0, cpu: 0, kind: 0, id: u32::MAX, round: 0, bailed: false, ph: [0; 8] };
     reset(&RT_WAITERS, AtomicU32::new(0));
-    reset(&CONSTS_WANTED, relax_session::sync::Mutex::new(Vec::new()));
     reset(&TICK_STATE, relax_session::sync::Mutex::new(([0; 8], 0)));
 }
 
@@ -4963,6 +4973,14 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn unit_of_session(tag: &str, source: &str, fns: &[&str], session: crate::Session) -> (Box<Unit>, Vec<u32>) {
+        let (prog, tcx, defs) = program_of(tag, source, fns, session);
+        let u = Unit::new(prog, tcx, 0);
+        let ids = crate::owner::call(crate::owner::Class::Program, || defs.iter().map(|&d| u.fn_id(FnKey::Inst(d, Vec::new()))).collect());
+        (u, ids)
+    }
+
+    /// The checked program of one `#![no_std]` source file, and its fns `fns` (in that order).
+    pub(crate) fn program_of(tag: &str, source: &str, fns: &[&str], session: crate::Session) -> (Program, Tcx, Vec<DefId>) {
         let path = std::env::temp_dir().join(format!("relax-{tag}-{}.rs", std::process::id()));
         std::fs::write(&path, source).unwrap();
         let session = std::sync::Arc::new(session);
@@ -4973,9 +4991,7 @@ pub(crate) mod tests {
         let mut tcx = Tcx::new();
         tcx.collect(&prog);
         assert!(tcx.errors.is_empty(), "{:?}", tcx.errors);
-        let u = Unit::new(prog, tcx, 0);
-        let ids = crate::owner::call(crate::owner::Class::Program, || defs.iter().map(|&d| u.fn_id(FnKey::Inst(d, Vec::new()))).collect());
-        (u, ids)
+        (prog, tcx, defs)
     }
 
     #[test]
@@ -5298,6 +5314,34 @@ pub(crate) mod tests {
         }
     }
 
+    /// A unit's stubs name it: a lazy call reaching another unit's function from this unit's
+    /// stack (a child domain's callback or thread-local destructor on a host thread) builds the
+    /// slot in the function's own unit, never in the unit the calling thread entered.
+    #[test]
+    fn a_lazy_stub_builds_its_own_units_slot() {
+        isolated_test!(a_lazy_stub_builds_its_own_units_slot);
+        crate::borrowck::lazy::disable_gandalf();
+        let (mut program, ids) = unit_of("stub_program", "#![no_std]\npub fn set(out: &mut u32) { *out = 5; }\n", &["set"], false);
+        let main = &mut *program as *mut Unit;
+        // SAFETY: this isolated test owns both units throughout.
+        unsafe { UNIT = main };
+        let mut session = crate::Session::default();
+        session.options.ctfe = crate::options::Ctfe::Off;
+        let (prog, tcx, defs) = program_of("stub_child", "#![no_std]\npub fn set(out: &mut u32) { *out = 7; }\n", &["set"], session);
+        let child = Unit::new_aux(prog, tcx, 0);
+        let id = owner::call(owner::Class::Program, || child.fn_id(FnKey::Inst(defs[0], Vec::new())));
+        assert_eq!(id, ids[0], "both units number the function alike");
+        let mut out = 0u32;
+        // SAFETY: as above; the child's thunk is its function's permanent address.
+        unsafe { call_jit_in(main, program.syms.dom0(), child.slots.thunk(id), &mut out as *mut u32 as u64) }
+            .unwrap_or_else(|p| panic!("{}", p.message));
+        assert_eq!(out, 7, "the program unit's slot ran in place of the child's");
+        assert!(child.fns[id as usize].is_compiled());
+        assert!(!program.fns[id as usize].is_compiled(), "the child's call built the program unit's slot");
+        // SAFETY: as above.
+        unsafe { UNIT = std::ptr::null_mut() };
+    }
+
     // The test crate is the unit's core crate. A field accessor keeps the actual
     // slot call in the input, unlike a slice operation lowered as an intrinsic.
     const BASE_INLINE_SRC: &str = "#![no_std]\npub struct Slice { n: usize }\npub fn caller(x: &Slice) -> usize { len(x) ^ 3 }\npub fn len(x: &Slice) -> usize { x.n }\n";
@@ -5358,29 +5402,15 @@ pub(crate) mod tests {
         let up = &mut *u as *mut Unit;
         unsafe { UNIT = up };
         owner::call(owner::Class::Program, || unsafe {
-            for (caller, expected) in [("ptr", &["as_ptr", "as_ptr"][..]), ("length", &["len"]), ("some", &["is_some"])] {
+            for caller in ["ptr", "length", "some"] {
                 let def = (0..u.prog.defs.len() as u32).map(DefId).find(|&d| u.prog.def(d).krate == krate && u.prog.name(d) == caller).unwrap();
                 let id = u.fn_id(FnKey::Inst(def, Vec::new()));
+                let raw = source_rir(up, id).unwrap();
+                raw.verify().unwrap();
+                assert!(!raw.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i, relax_backend::rir::Inst::Call(..))), "{caller}: {}", raw.dump());
                 build_rir_mode(up, id, RirMode::Baseline).unwrap();
                 let f = u.fns[id as usize].meta().rir.as_ref().unwrap();
-                let names: Vec<_> = f.inl_slots.iter().map(|&c| {
-                    let FnKey::Inst(d, _) = *u.fns[c as usize].key() else { panic!("unexpected inline slot {c}") };
-                    assert_eq!(u.prog.def(d).krate, core);
-                    assert!(u.fns[c as usize].meta().rir.is_none(), "raw accessor acquired tier RIR");
-                    u.prog.name(d)
-                }).collect();
-                if names != expected {
-                    let calls: Vec<_> = f.blocks.iter().flat_map(|b| &b.insts).filter_map(|i| match i {
-                        relax_backend::rir::Inst::Call(relax_backend::rir::Callee::Fn(c), _, _) => Some(*c),
-                        _ => None,
-                    }).collect();
-                    for c in calls {
-                        let raw = source_rir(up, c).unwrap();
-                        eprintln!("{}: {} source tokens, {} raw blocks, {} instructions, clean {}: {}", u.fns[c as usize].name(),
-                            src_size(&u, c), raw.blocks.len(), raw.blocks.iter().map(|b| b.insts.len()).sum::<usize>(), u.verdict_clean(c), raw.dump());
-                    }
-                    panic!("{caller}: expected {expected:?}, inlined {names:?}");
-                }
+                assert!(f.inl_slots.is_empty(), "{caller}: accessor needed inline slots {:?}", f.inl_slots);
                 assert!(!f.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i, relax_backend::rir::Inst::Call(..))), "{caller}: {}", f.dump());
             }
         });

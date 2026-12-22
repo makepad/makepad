@@ -57,6 +57,11 @@ pub fn summarize_with_contracts(prog: &Program, tcx: &Tcx, body: &crate::typeck:
     let provider = BuildProvider { prog, tcx, memo: Default::default() };
     let children = closure_children(prog, tcx, body);
     let cx = Extract { prog, tcx, env, file: body.file, children: &children, base: start(prog, body.def) };
+    // std is built without overflow checks, but for the functions that check as their caller does
+    let def = prog.def(body.def);
+    let ast = &prog.files[def.file as usize].ast;
+    let wraps = standard(prog, body.def) && ast.has_item(def.item)
+        && !crate::lang_items::has_attr(prog, def.file, ast.list(ast.item(def.item).attrs), "rustc_inherit_overflow_checks");
     // Reserve all closure indices before appending any synthetic drop glue.
     let mut nodes = vec![Node::default(); children.len() + 1];
     for (index, item) in std::iter::once(owner).chain(children.iter().copied()).enumerate() {
@@ -76,7 +81,7 @@ pub fn summarize_with_contracts(prog: &Program, tcx: &Tcx, body: &crate::typeck:
                     node.unknown(E::NONE, 0, "could not promote MIR");
                 } else {
                     let safe = crate::contracts::prove(prog, tcx, body, &mir, index as u32, &mut summary);
-                    cx.extract(&mut mir, &mut node, &mut nodes, &safe);
+                    cx.extract(&mut mir, &mut node, &mut nodes, &safe, index == 0 && wraps);
                 }
             }
             Err((asm, reason)) => {
@@ -232,7 +237,7 @@ impl Extract<'_> {
         }
     }
 
-    fn extract(&self, body: &mut Body, node: &mut Node, nodes: &mut Vec<Node>, proven: &HashSet<usize>) {
+    fn extract(&self, body: &mut Body, node: &mut Node, nodes: &mut Vec<Node>, proven: &HashSet<usize>, wraps: bool) {
         let (unbounded, safe) = super::bounded_loop::unproven(self.prog, self.tcx, body);
         if let Some(span) = unbounded { node.site(E::UNBOUNDED_LOOP, span.lo.saturating_sub(self.base), "unproven loop"); }
         let mut ranked = HashMap::default();
@@ -258,6 +263,7 @@ impl Extract<'_> {
             let Some(term) = &block.terminator else { continue };
             let rel = term.source_info.span.lo.saturating_sub(self.base);
             match &term.kind {
+                Term::Assert { msg: mir::AssertKind::OverflowNeg(_) | mir::AssertKind::Overflow(mir::BinOp::Add | mir::BinOp::Sub | mir::BinOp::Mul | mir::BinOp::Shl | mir::BinOp::Shr, ..), .. } if wraps => {}
                 Term::Assert { msg, .. } if !safe.contains(&i) && !proven.contains(&i) => {
                     let kind = match msg {
                         mir::AssertKind::BoundsCheck { .. } => "bounds check",
@@ -269,6 +275,8 @@ impl Extract<'_> {
                 }
                 // (built MIR holds no operands of a block to audit: see `audited_leaf`)
                 Term::InlineAsm(_) => node.unknown(E::NONE, rel, "inline assembly"),
+                // a std call whose only effect was the panic
+                Term::Call { .. } if proven.contains(&i) => {}
                 Term::Call { func, args, .. } | Term::TailCall { func, args, .. } => {
                     let first = node.calls.len();
                     if let Some(rank) = self.call(node, nodes, body, func, args, rel) { ranked.insert(i, rank); }
@@ -387,6 +395,25 @@ impl Extract<'_> {
         tcx.resolve_instance_raw(prog, self.env, method, &[index, slice]).ok()
     }
 
+    /// std's blanket conversions, and `?` on a `Result`, only forward to `From` or `TryFrom` for
+    /// their own types. Resolve that call while the types are known.
+    fn conversion(&self, d: DefId, args: &[TyId]) -> Option<crate::instance::Instance> {
+        let (prog, tcx) = (self.prog, self.tcx);
+        if !matches!(prog.name(d), "into" | "try_into" | "from_residual") { return None; }
+        let decl = prog.trait_item_def_id.get(&d).copied()?;
+        let (container, method, types) = match (prog.def_path(prog.def(decl).parent).as_str(), args) {
+            ("core::convert::Into", &[from, to]) => ("From", "from", [to, from]),
+            ("core::convert::TryInto", &[from, to]) => ("TryFrom", "try_from", [to, from]),
+            ("core::ops::FromResidual", &[_, from, to]) if receiver(prog, tcx, d) == Some("Result") => ("From", "from", [to, from]),
+            _ => return None,
+        };
+        let core = prog.crates[prog.def(decl).krate as usize].root_mod;
+        let module = prog.lookup_in_scope(core, prog.syms.get("convert")?, true)?;
+        let container = prog.lookup_in_container(module, prog.syms.get(container)?, true)?;
+        let method = prog.lookup_in_container(container, prog.syms.get(method)?, false)?;
+        tcx.resolve_instance_raw(prog, self.env, method, &types).ok()
+    }
+
     fn call(&self, node: &mut Node, nodes: &mut Vec<Node>, body: &Body, func: &Operand, operands: &[Operand], rel: u32) -> Option<u8> {
         let (prog, tcx) = (self.prog, self.tcx);
         let Some(TyKind::FnDef(mut d, params, _)) = self.operand_ty(body, func).map(|t| *tcx.tys.kind(t)) else {
@@ -432,7 +459,7 @@ impl Extract<'_> {
         }
         let indexed;
         if standard(prog, d) {
-            if let Some(instance) = self.slice_index(d, args) {
+            if let Some(instance) = self.slice_index(d, args).or_else(|| self.conversion(d, args)) {
                 if let crate::instance::InstanceKind::Item(item) = instance.def {
                     d = item;
                     indexed = instance.compact_args(tcx);
@@ -463,6 +490,8 @@ impl Extract<'_> {
                 if let Some(&ty) = args.first() {
                     let builtin = match receiver(prog, tcx, d) {
                         Some("Range") => matches!(tcx.tys.kind(ty), TyKind::Int(_)),
+                        // the remainder was split off, so each chunk is there whole
+                        Some("ChunksExact") => prog.name(d) == "next",
                         Some("Rev") => matches!(*tcx.tys.kind(ty), TyKind::Adt(d, args, _)
                             if tcx.lang_items.get(LangItem::Range) == Some(d)
                             && tcx.tys.list(args).first().is_some_and(|&t| matches!(tcx.tys.kind(t), TyKind::Int(_)))),

@@ -123,3 +123,19 @@ fn a04_group_boundaries_and_wrap() {
         }
     }
 }
+
+#[test]
+fn a05_default_word_writes_and_override() {
+    let mut h = Cheap { mode: 0, value: 0 };
+    let mut reference = Cheap { mode: 0, value: 0 };
+    let word = 0xfe1011abu32;
+    h.write_u32(word);
+    reference.write(&word.to_ne_bytes());
+    assert_eq!(h.value, reference.value);
+    h.write_usize(usize::MAX);
+    reference.write(&usize::MAX.to_ne_bytes());
+    assert_eq!(h.value, reference.value);
+    h.write_u64(42);
+    assert_eq!(h.value, 42);
+    println!("| word writes {} {}", reference.value, h.value);
+}

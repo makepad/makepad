@@ -330,6 +330,66 @@ fn demand_follows_local_module_identity_and_adds_members_on_later_demands() {
     assert_eq!(types.impl_candidates(&program, query).unwrap(), candidates);
 }
 
+fn collect_skipped_module(prog: &mut Program, tcx: &mut Tcx, name: &str) {
+    let module = prog.def(named(prog, "demo", name)).sub;
+    assert!(prog.skipped_files.contains_key(&module));
+    let file = prog.files.len() as u32;
+    let first = prog.load_deferred_module(module).unwrap();
+    prog.link_deferred_modules(file, first);
+    let defs: Vec<_> = (first as u32..prog.defs.len() as u32).map(DefId).collect();
+    let visible = prog.crates_seeing_files(file..prog.files.len() as u32);
+    let errors = tcx.collect_loaded(prog, &defs, &visible);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn deferred_alias_stays_local_across_an_unrelated_projection() {
+    isolated_test!(deferred_alias_stays_local_across_an_unrelated_projection);
+    let dir = Dir::new("deferred-alias");
+    dir.write("late.rs", "pub type Alias = u32; pub fn f(x: Alias) -> u32 { x }");
+    dir.write("other.rs", "pub fn unrelated() {}");
+    let (p, t) = demand_fixture(&dir, &[("demo", "#![no_std] mod late; mod other; pub fn run() {}", &[])]);
+    let store = memory();
+    write_generation(&*store, &p, &t, make_recipe(&p, &t)).unwrap();
+    let front = DemandFront::open(store, &p.session, Arc::default()).unwrap();
+    let cancel = AtomicBool::new(false);
+    let roots = |name| PoolRoots { owner: Some(named(&p, "demo", name)), ..Default::default() };
+    let (mut prog, mut tcx, runtime) = front.prepare_pool(None, roots("run"), &cancel).unwrap();
+    collect_skipped_module(&mut prog, &mut tcx, "late");
+    runtime.refresh(&prog, &tcx);
+    let selection = runtime.selection(None, roots("unrelated"), &cancel).unwrap();
+    runtime.extend(&mut prog, &mut tcx, selection, &cancel).unwrap();
+    assert_eq!(prog.files.len(), 3);
+    assert!(!prog.has_edit_versions());
+    assert_eq!(tcx.type_of(&prog, named(&prog, "demo", "Alias")).unwrap(), tcx.tys.u32_);
+    assert!(tcx.typeck(&prog, named(&prog, "demo", "f")).errors.is_empty());
+}
+
+#[test]
+fn projected_alias_records_a_miss_for_its_skipped_rhs() {
+    isolated_test!(projected_alias_records_a_miss_for_its_skipped_rhs);
+    let dir = Dir::new("alias-rhs");
+    dir.write("aliases.rs", "pub type Alias = crate::late::Token;");
+    dir.write("late.rs", "pub struct Token;");
+    let (p, t) = demand_fixture(&dir, &[("demo", "#![no_std] mod aliases; mod late; pub fn run() {}", &[])]);
+    let store = memory();
+    write_generation(&*store, &p, &t, make_recipe(&p, &t)).unwrap();
+    let front = DemandFront::open(store, &p.session, Arc::default()).unwrap();
+    let roots = PoolRoots { owner: Some(named(&p, "demo", "run")), ..Default::default() };
+    let (mut prog, mut tcx, _) = front.prepare_pool(None, roots, &AtomicBool::new(false)).unwrap();
+    let late = prog.def(named(&prog, "demo", "late")).sub;
+    collect_skipped_module(&mut prog, &mut tcx, "aliases");
+    assert!(prog.skipped_files.contains_key(&late));
+    let files: Vec<_> = prog.file_paths.iter().map(|path| p.file_paths.iter().position(|f| f == path).unwrap() as u32).collect();
+    let projection = Projection::new(front.reader().clone(), &prog, &[0], &files).unwrap();
+    let alias = projection.local(named(&p, "demo", "Alias")).unwrap();
+    assert_eq!(projection.local(named(&p, "demo", "Token")), None);
+    projection.attach(&mut prog, &mut tcx);
+    crate::program::take_missing();
+    assert_eq!(tcx.type_of(&prog, alias).unwrap(), tcx.tys.error);
+    assert!(crate::program::take_missing().contains(&(late, "Token".to_string())));
+}
+
 #[test]
 fn demand_loads_a_reexported_value_when_the_body_uses_it() {
     isolated_test!(demand_loads_a_reexported_value_when_the_body_uses_it);

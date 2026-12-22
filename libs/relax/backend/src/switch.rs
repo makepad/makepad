@@ -10,8 +10,8 @@
 //!
 //! Runs on the function just before register allocation (optimising tiers only): the optimiser's
 //! passes see the original compare chains, so none of them has to know a multi-way terminator.
-//! A chain is found as the tests reachable from a head block through blocks that hold only a
-//! compare of the same value against a constant; the value sets that reach each outcome are
+//! A chain is found as tests reachable from a head through comparisons of the same value
+//! against constants. The value sets that reach each outcome are
 //! tracked as ranges, so `a..=z`, `x == 3` and `x < 9` tests all join one switch. The chain's blocks
 //! stay for their other entries and drop out when nothing else enters them.
 
@@ -38,6 +38,51 @@ struct Test {
     k: i64,
     t: u32,
     e: u32,
+}
+
+/// An independent immediate may have been scheduled after the compare.
+fn comparison(b: &Block, speed: bool) -> Option<&Inst> {
+    match b.insts.as_slice() {
+        [.., cmp @ Inst::ICmpI(_, _, d, x, _), Inst::Iconst(v, _)] if speed && v != d && v != x => Some(cmp),
+        _ => b.insts.last(),
+    }
+}
+
+/// Before switch lowering, an equality chain is a series of two-way
+/// branches. Give one share to each case and to the default. Halving the
+/// remaining mass at every test makes late cases look unreachable.
+pub struct CaseWeights {
+    // Discriminant, mismatch successor, and remaining cases including this one.
+    tests: Vec<(VReg, u32, u32)>,
+}
+
+impl CaseWeights {
+    pub fn new(f: &Func, rpo: impl DoubleEndedIterator<Item = usize>) -> Self {
+        let mut tests = vec![(VReg(0), 0, 0); f.blocks.len()];
+        for b in rpo.rev() {
+            let block = &f.blocks[b];
+            let Term::Branch(c, t, e) = block.term else { continue };
+            let Some(&Inst::ICmpI(cond, _, d, x, _)) = comparison(block, true) else { continue };
+            if d != c || d == x || t == e { continue; }
+            let next = match cond {
+                Cond::Eq => e,
+                Cond::Ne => t,
+                _ => continue,
+            };
+            let (y, _, n) = tests[next as usize];
+            tests[b] = (x, next, if x == y { n + 1 } else { 1 });
+        }
+        Self { tests }
+    }
+
+    pub fn share(&self, from: usize, to: u32, forward: usize) -> f64 {
+        let (_, next, n) = self.tests[from];
+        if forward == 2 && n > 1 {
+            (if next == to { n } else { 1 }) as f64 / (n + 1) as f64
+        } else {
+            1.0 / forward as f64
+        }
+    }
 }
 
 /// Ranges of values in a total order (the signed domain is the signed values shifted to start at 0).
@@ -126,11 +171,19 @@ fn subtract(a: &Ranges, b: &Ranges) -> Ranges {
     cur
 }
 
+/// Values written by skipped tests, in execution order. On a given edge even
+/// the result of a comparison is a constant.
+type Writes = Vec<(VReg, i64)>;
+
 struct Chain<'a> {
+    f: &'a Func,
     tests: &'a [Option<Test>],
-    /// per block: it holds only its test (the compare, and the constant it compares with when
-    /// that does not fit an immediate: a 64-bit `LiveId` hash)
+    /// Blocks whose effects can be reproduced on the outgoing edges.
     lone: &'a [bool],
+    uses: &'a [u32],
+    live: &'a mut Option<crate::regalloc::LiveSets>,
+    first_edge: u32,
+    edges: Vec<(u32, Writes)>,
     x: VReg,
     signed: bool,
     budget: usize,
@@ -147,15 +200,29 @@ enum Walk {
 }
 
 impl Chain<'_> {
-    fn walk(&mut self, head: u32, todo: &mut Vec<(u32, Ranges, bool)>) -> Walk {
+    fn target(&mut self, b: u32, mut writes: Writes) -> u32 {
+        if writes.is_empty() { return b; }
+        let live = self.live.get_or_insert_with(|| crate::regalloc::live_in_sets(self.f, &crate::regalloc::reachable(self.f)));
+        writes.retain(|(v, _)| live.has(b as usize, v.0));
+        if writes.is_empty() { return b; }
+        let index = self.edges.iter().position(|(to, w)| *to == b && *w == writes).unwrap_or_else(|| {
+            self.edges.push((b, writes));
+            self.edges.len() - 1
+        });
+        self.first_edge + index as u32
+    }
+
+    fn walk(&mut self, head: u32, todo: &mut Vec<(u32, Ranges, bool, Writes)>) -> Walk {
         // Keep long generated matches off the compiler stack. Push the false
         // edge first to retain the original depth-first leaf order.
         todo.clear();
-        todo.push((head, vec![(0, u64::MAX)], true));
-        while let Some((b, s, first)) = todo.pop() {
+        self.edges.clear();
+        todo.push((head, vec![(0, u64::MAX)], true, Vec::new()));
+        while let Some((b, s, first, mut writes)) = todo.pop() {
             if self.budget == 0 { return Walk::Fail; }
             self.budget -= 1;
             let Some(t) = self.tests[b as usize].filter(|t| t.x == self.x && (first || self.lone[b as usize])) else {
+                let b = self.target(b, writes);
                 match self.leaves.iter_mut().find(|l| l.0 == b) {
                     Some(l) => l.1.extend(s),
                     None => self.leaves.push((b, s)),
@@ -169,8 +236,27 @@ impl Chain<'_> {
             let p = holds(t.cond, enc(t.k, self.signed));
             let yes = intersect(&s, &p);
             let no = subtract(&s, &p);
-            if !no.is_empty() { todo.push((t.e, no, false)); }
-            if !yes.is_empty() { todo.push((t.t, yes, false)); }
+            let block = &self.f.blocks[b as usize];
+            let Term::Branch(c, _, _) = block.term else { unreachable!() };
+            let reuse = !first && self.uses[c.0 as usize] > 1;
+            if !first {
+                if let [Inst::Iconst(v, k), Inst::ICmpI(..)] | [Inst::ICmpI(..), Inst::Iconst(v, k)] = block.insts.as_slice() {
+                    if *v != c && self.uses[v.0 as usize] != 0 {
+                        writes.retain(|(d, _)| d != v);
+                        writes.push((*v, *k));
+                    }
+                }
+                if reuse { writes.retain(|(d, _)| *d != c); }
+            }
+            if !no.is_empty() {
+                let mut w = writes.clone();
+                if reuse { w.push((c, 0)); }
+                todo.push((t.e, no, false, w));
+            }
+            if !yes.is_empty() {
+                if reuse { writes.push((c, 1)); }
+                todo.push((t.t, yes, false, writes));
+            }
         }
         Walk::Done
     }
@@ -549,9 +635,10 @@ fn lower(options: &relax_session::Options, f: &Func, min_table: usize, min_dense
         return None;
     }
     // cheap pre-scan: a chain needs a few blocks ending in a compare and a branch on it
+    let speed = objective == SwitchObjective::Speed && !size_first;
     let mut cands = 0usize;
     for b in &f.blocks {
-        if let (Term::Branch(c, _, _), Some(Inst::ICmpI(_, _, d, _, _) | Inst::ICmp(_, _, d, _, _))) = (&b.term, b.insts.last()) {
+        if let (Term::Branch(c, _, _), Some(Inst::ICmpI(_, _, d, _, _) | Inst::ICmp(_, _, d, _, _))) = (&b.term, comparison(b, speed)) {
             if d == c {
                 cands += 1;
             }
@@ -602,13 +689,16 @@ fn lower(options: &relax_session::Options, f: &Func, min_table: usize, min_dense
     };
     let konst = |v: VReg| -> Option<i64> { if is_const[v.0 as usize] { konst(v) } else { None } };
     let nb = f.blocks.len();
+    // Only pay for live-in sets where the selector has enough uses for a table.
+    let restore = |x: VReg| speed
+        && cands >= min_dense_loop_table && uses[x.0 as usize] as usize >= min_dense_loop_table;
     let mut tests: Vec<Option<Test>> = vec![None; nb];
     for (bi, b) in f.blocks.iter().enumerate() {
         let Term::Branch(c, t, e) = b.term else { continue };
-        if t == e || uses[c.0 as usize] != 1 {
+        if t == e {
             continue;
         }
-        tests[bi] = match b.insts.last() {
+        tests[bi] = match comparison(b, speed) {
             Some(Inst::ICmpI(cond, signed, d, x, k)) if *d == c && *x != c => Some(Test { x: *x, cond: *cond, signed: *signed, k: *k, t, e }),
             Some(Inst::ICmp(cond, signed, d, x, y)) if *d == c && *x != c && *y != c => match (konst(*x), konst(*y)) {
                 (_, Some(k)) => Some(Test { x: *x, cond: *cond, signed: *signed, k, t, e }),
@@ -616,12 +706,13 @@ fn lower(options: &relax_session::Options, f: &Func, min_table: usize, min_dense
                 _ => None,
             },
             _ => None,
-        };
+        }.filter(|test| uses[c.0 as usize] == 1 || restore(test.x));
     }
-    // a block holding only its compare (and that compare's own constant), entered from a test of
-    // the same value, continues that chain
+    // An extra immediate can be restored at the target, unless it changes
+    // the value being tested. The compare's own single-use constant dies.
     let mut lone: Vec<bool> = f.blocks.iter().enumerate().map(|(bi, b)| match (tests[bi], b.insts.as_slice()) {
         (Some(_), [_]) => true,
+        (Some(t), [Inst::Iconst(k, _), Inst::ICmpI(..)] | [Inst::ICmpI(..), Inst::Iconst(k, _)]) => restore(t.x) && *k != t.x,
         (Some(t), [Inst::Iconst(k, kv), Inst::ICmp(_, _, _, x, y)]) => *kv == t.k && uses[k.0 as usize] == 1 && (y == k && *x == t.x || x == k && *y == t.x),
         _ => false,
     }).collect();
@@ -657,6 +748,7 @@ fn lower(options: &relax_session::Options, f: &Func, min_table: usize, min_dense
         }
     }
     let mut out: Option<Func> = None;
+    let mut live = None;
     let mut depths: Option<Vec<u32>> = None;
     // per block of the result: the block of `f` whose execution frequency it shares
     let mut origin: Vec<u32> = (0..nb as u32).collect();
@@ -669,7 +761,11 @@ fn lower(options: &relax_session::Options, f: &Func, min_table: usize, min_dense
         // Size walks stop at shared successors. Each test can contribute at
         // most two edges, including the edges to the leaves.
         let budget = if wasm { 2 * nb + 1 } else { 600 };
-        let mut chain = Chain { tests: &tests, lone: &lone, x: h.x, signed: false, budget, cost, input_bytes: 0, leaves: Vec::new() };
+        let first_edge = out.as_ref().map_or(nb, |g| g.blocks.len()) as u32;
+        let mut chain = Chain {
+            f, tests: &tests, lone: &lone, uses: &uses, live: &mut live, first_edge, edges: Vec::new(),
+            x: h.x, signed: false, budget, cost, input_bytes: 0, leaves: Vec::new(),
+        };
         let mut tries = 0;
         let ok = loop {
             chain.leaves.clear();
@@ -715,7 +811,9 @@ fn lower(options: &relax_session::Options, f: &Func, min_table: usize, min_dense
         }
         cl.sort_by_key(|c| c.lo);
         let n = cl.len();
-        if n < 3 {
+        // A shared tail can need a different set of constants for every arm.
+        // Spend at most the compare and branch per cluster on restoring them.
+        if n < 3 || chain.edges.iter().map(|(_, writes)| writes.len() + 1).sum::<usize>() > 2 * n {
             continue;
         }
         // Compute depths on the original CFG only when a dense chain can use the lower threshold.
@@ -740,11 +838,21 @@ fn lower(options: &relax_session::Options, f: &Func, min_table: usize, min_dense
         }
         let g = out.get_or_insert_with(|| f.clone());
         let pos = g.blocks[head].term_pos;
-        // the head's compare is replaced by the switch
+        // The head still executes. Keep its compare if another use needs it.
         let hb = &mut g.blocks[head];
-        hb.insts.pop();
-        hb.pos.pop();
+        if matches!(hb.term, Term::Branch(c, _, _) if uses[c.0 as usize] == 1) {
+            let i = hb.insts.len() - 1 - usize::from(matches!(hb.insts.last(), Some(Inst::Iconst(..))));
+            hb.insts.remove(i);
+            if i < hb.pos.len() { hb.pos.remove(i); }
+        }
         let mut em = Emit { f: g, x: h.x, signed, pos };
+        for (to, writes) in chain.edges {
+            let edge = em.f.block();
+            origin.push(to);
+            for (d, k) in writes { em.int(edge, Inst::Iconst(d, k)); }
+            em.f.blocks[edge as usize].term_pos = pos;
+            em.f.blocks[edge as usize].term = Term::Jump(to);
+        }
         let before = em.f.blocks.len();
         em.fill(head as u32, node);
         for _ in before..em.f.blocks.len() {
@@ -787,7 +895,8 @@ pub fn switch_in_range(f: &Func) -> Vec<bool> {
             }
         }
     }
-    for (bi, b) in f.blocks.iter().enumerate() {
+    // The initial call reaches block zero without traversing any backedge.
+    for (bi, b) in f.blocks.iter().enumerate().skip(1) {
         let Term::Switch(x, tab) = &b.term else { continue };
         if !reach[bi] || tab.min != 0 || preds[bi].is_empty() {
             continue;
@@ -815,15 +924,15 @@ pub fn switch_in_range(f: &Func) -> Vec<bool> {
                     dc |= d == c;
                     dx |= d == *x;
                 });
+                if dx {
+                    break;
+                }
                 if dc {
                     if let Inst::ICmpI(cond, false, _, a, k) = *i {
                         if a == *x {
                             fact = Some((cond, k));
                         }
                     }
-                    break;
-                }
-                if dx {
                     break;
                 }
             }
@@ -886,6 +995,25 @@ mod tests {
         }
         f.verify().unwrap();
         f
+    }
+
+    #[test]
+    fn checked_backedge_does_not_constrain_the_entry_selector() {
+        let mut f = Func::new("entry_switch".into(), 0);
+        let x = f.vreg(Cls::I);
+        let c = f.vreg(Cls::I);
+        f.params.push(x);
+        let entry = f.block();
+        let check = f.block();
+        let exit = f.block();
+        f.blocks[0].term = Term::Switch(x, std::sync::Arc::new(SwitchTable::new(0, vec![check, exit], exit)));
+        let b = &mut f.blocks[check as usize];
+        b.insts.push(Inst::ICmpI(Cond::Lt, false, c, x, 2));
+        b.pos.push(0);
+        b.term = Term::Branch(c, entry, exit);
+        f.blocks[exit as usize].term = Term::Ret(Vec::new());
+        f.verify().unwrap();
+        assert!(!switch_in_range(&f)[0]);
     }
 
     #[test]
@@ -1001,6 +1129,82 @@ mod tests {
         check(vec![i64::MIN, i64::MAX, -1, 0, 1], true, 5, [0; 3]);
         check((0..8).map(|k| -64 + 9 * k).collect(), false, 1, [0; 3]);
         check((0..24).chain(1000..1024).collect(), false, 48, [48; 3]);
+    }
+
+    #[cfg(all(any(target_os = "linux", target_os = "macos"), any(target_arch = "aarch64", target_arch = "x86_64")))]
+    #[test]
+    fn switch_restores_live_writes_per_edge() {
+        #[cfg(target_arch = "aarch64")]
+        use crate::arm64 as native;
+        #[cfg(target_arch = "x86_64")]
+        use crate::x64 as native;
+
+        let mut f = cases(&(0..24).collect::<Vec<_>>(), false, 24);
+        let mut tests = vec![0];
+        for i in 0..23 {
+            let Term::Branch(_, _, e) = f.blocks[tests[i]].term else { unreachable!() };
+            tests.push(e as usize);
+        }
+        let Term::Branch(first, arm, _) = f.blocks[0].term else { unreachable!() };
+        f.blocks[arm as usize].term = Term::Ret(vec![first]);
+        let Term::Branch(c, shared, _) = f.blocks[tests[5]].term else { unreachable!() };
+        let value = f.vreg(Cls::I);
+        let out = f.params[1];
+        // Four edges to the same block need different values. Both registers
+        // have multiple definitions, and the first comparison is also read
+        // on its false path.
+        for (i, k, at) in [(5, 42, 0), (7, 51, 1)] {
+            let b = &mut f.blocks[tests[i]];
+            b.insts.insert(at, Inst::Iconst(value, k));
+            b.pos.insert(at, 0);
+        }
+        for i in 6..=8 {
+            let b = &mut f.blocks[tests[i]];
+            let Term::Branch(d, t, _) = &mut b.term else { unreachable!() };
+            *t = shared;
+            if i == 8 {
+                let Inst::ICmpI(_, _, r, _, _) = &mut b.insts[0] else { unreachable!() };
+                *r = c;
+                *d = c;
+            }
+        }
+        let b = &mut f.blocks[shared as usize];
+        b.insts = vec![Inst::Store(Mem::Int(8, false), out, 0, value)];
+        b.pos = vec![0];
+        b.term = Term::Ret(vec![c]);
+        f.verify().unwrap();
+        let mut opts = relax_session::Options::default();
+        let (g, origin) = lower_switches(&opts, &f, MIN_TABLE_CLUSTERS_ARM64).unwrap();
+        g.verify().unwrap();
+        assert_eq!(origin.len(), g.blocks.len());
+        assert!(matches!(&g.blocks[0].term, Term::Switch(_, t) if t.targets.len() == 24));
+        opts.no_jump_tables = true;
+        let body = native::compile(&opts, &g, &native::Env::standalone(true)).unwrap();
+        let code = crate::exec::Code::new(&body.code).unwrap();
+        // SAFETY: this standalone leaf receives an integer and a writable word,
+        // returns an integer, and the code mapping outlives every call.
+        let run: extern "C" fn(i64, *mut u64) -> u64 = unsafe { std::mem::transmute(code.ptr()) };
+        for x in -1..=24 {
+            let want = match x {
+                5 => (1, 42),
+                6 => (0, 42),
+                7 => (0, 51),
+                8 => (1, 51),
+                0..=23 => (x as u64 + 1, x as u64 + 1),
+                _ => (0, 0),
+            };
+            let mut observed = u64::MAX;
+            assert_eq!((run(x, &mut observed), observed), want, "key {x}");
+        }
+
+        // A write to the selector starts a new chain.
+        let b = &mut f.blocks[tests[14]];
+        b.insts.insert(0, Inst::Iconst(f.params[0], 14));
+        b.pos.insert(0, 0);
+        opts.no_jump_tables = false;
+        let (g, _) = lower_switches(&opts, &f, MIN_TABLE_CLUSTERS_ARM64).unwrap();
+        g.verify().unwrap();
+        assert!(matches!(&g.blocks[0].term, Term::Switch(_, t) if t.targets.len() == 14));
     }
 
     #[test]

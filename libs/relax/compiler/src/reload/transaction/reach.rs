@@ -16,6 +16,7 @@ pub(super) unsafe fn analyze(up: *mut Unit, edit: &mut Edited, base: &IncludeBas
     }) {
         if let Err(why) = u.bind_structural_inputs(&visible_crates) { restart.push(why); }
     }
+    if let Some(why) = unnamed_handlers(u, changes, versions) { restart.push(why); }
     let replaced_raw = replaced_raw_writers(u, changes, versions);
     let mut body_defs: Vec<DefId> = changes.iter().filter_map(|c| if let Change::Body(d) = c { Some(*d) } else { None }).collect();
     let (mut set_names, use_names) = rebinding_names(u, changes, versions);
@@ -37,6 +38,17 @@ pub(super) unsafe fn analyze(up: *mut Unit, edit: &mut Edited, base: &IncludeBas
     let mut reached = Reached { visible_crates, replaced_raw, body_defs, set_names, placed_names, use_names, layout_defs, layout_pos, layout, fresh_held, fresh_consts, edited_traits, removed, moving: Vec::new() };
     reach_to_fixpoint(u, versions, changes, static_type_defs, restart, &mut reached, base, out);
     reached
+}
+
+/// Why only a restart applies an edit that moves a layout, or removes an impl of `Drop` or of a
+/// marker trait (rebuild_drop_impls): installed code that may handle the type has no name yet.
+fn unnamed_handlers(u: &Unit, changes: &[Change], versions: &[(crate::program::FileVersion, Plan)]) -> Option<String> {
+    let drop_trait = u.tcx.lang_items.get(LangItem::Drop);
+    let drops = |d: &DefId| u.prog.def(*d).kind == DefKind::Impl && u.tcx.impl_trait(&u.prog, *d).is_some_and(|t|
+        Some(t) == drop_trait || u.prog.impls[u.prog.def(*d).sub as usize].items.is_empty());
+    let types: Vec<DefId> = changes.iter().filter_map(|c| if let Change::Layout(d) = c { Some(*d) } else { None })
+        .chain(versions.iter().flat_map(|(_, p)| &p.removed).filter(|d| drops(d)).filter_map(|&d| impl_adt(u, d))).collect();
+    unnamed_users_of(u, types)
 }
 
 /// The structs the code this edit replaces writes in place through raw pointers (M10): that
@@ -225,15 +237,16 @@ fn fresh_struct_users(u: &mut Unit, fresh_structs: &[(DefId, Vec<DefId>)], visib
     let fresh_held: Vec<DefId> = fresh_structs.iter().flat_map(|(_, s)| s.iter().copied()).collect();
     let mut fresh_consts: Vec<DefId> = Vec::new();
     if !fresh_structs.is_empty() {
+        let mut consts: Vec<(DefId, &[TyId])> = Vec::new();
         let mut seen: crate::fxhash::HashSet<DefId> = Default::default();
         for (i, f) in u.fns.iter().enumerate() {
-            let FnKey::Inst(fd, _) = f.key() else { continue };
+            let FnKey::Inst(fd, args) = f.key() else { continue };
             let fd = *fd;
-            if !(f.is_compiled() || f.meta().rir.is_some() || u.has_copies(i as u32)) || !visible_crates[u.prog.def(fd).krate as usize] || !def_is_bound(&u.prog, fd) || !seen.insert(fd) {
+            if !(f.is_compiled() || f.meta().rir.is_some() || u.has_copies(i as u32)) || !visible_crates[u.prog.def(fd).krate as usize] || !def_is_bound(&u.prog, fd) {
                 continue;
             }
             match u.prog.def(fd).kind {
-                DefKind::Fn | DefKind::AssocFn if !body_defs.contains(&fd) => {
+                DefKind::Fn | DefKind::AssocFn if seen.insert(fd) && !body_defs.contains(&fd) => {
                     if let Some(t) = body_holds(u, fd, &fresh_held) {
                         if reload_trace() {
                             eprintln!("reload: `{}` handles `{}`, which holds a struct taking its new layout: rebuilt", u.prog.def_path(fd), crate::typeck::type_name(&u.prog, &u.tcx, t));
@@ -241,17 +254,18 @@ fn fresh_struct_users(u: &mut Unit, fresh_structs: &[(DefId, Vec<DefId>)], visib
                         body_defs.push(fd);
                     }
                 }
-                DefKind::Const | DefKind::AssocConst => fresh_consts.push(fd),
+                DefKind::Const | DefKind::AssocConst => consts.push((fd, args)),
                 _ => {}
             }
         }
         // (a const whose value was computed from the layout -- `size_of::<S>()` -- is evaluated
         // again too, as one whose type holds it)
-        let held = |c: DefId| u.tcx.const_ty(&u.prog, c).map_or(true, |t| ty_holds(u, t, &fresh_held, 0)) || value_reads_layout(u, c, &fresh_held).is_some();
-        fresh_consts.retain(|&c| held(c));
-        for (c, _) in u.consts.keys() {
-            if !fresh_consts.contains(c) && visible_crates[u.prog.def(*c).krate as usize] && held(*c) {
-                fresh_consts.push(*c);
+        let h = Handlers::new(u, &fresh_held);
+        let held = |c: DefId, args: &[TyId]| u.tcx.const_ty(&u.prog, c).map_or(true, |t| h.reaches(u.tcx.tys.subst(t, args))) || value_reads_layout(u, c, args, &h).is_some();
+        consts.extend(u.consts.keys().map(|(c, args)| (*c, args.as_slice())).filter(|(c, _)| visible_crates[u.prog.def(*c).krate as usize]));
+        for (c, args) in consts {
+            if !fresh_consts.contains(&c) && held(c, args) {
+                fresh_consts.push(c);
             }
         }
     }
@@ -773,9 +787,8 @@ pub(super) fn select_slots(u: &mut Unit, body_defs: &[DefId], consts_hit: &[DefI
     // Callers that inlined a rebuilt slot (also one only ever inlined, never called),
     // and twins built from that slot's RIR. Expand both dependencies here so every
     // affected RIR/speculation is invalidated before any member of the group rebuilds.
-    // The slots whose own body changes (these and their twins) get their patch flags set at the
-    // install: a frame running a copy inlined before calls the new body at the copy's next run
-    // (jit::set_patched); the callers that only inlined them are rebuilt for their next call.
+    // Rebuild callers for their next entry. Mark the changed bodies and their twins as
+    // patched at install so guarded copies can also switch in active frames.
     flagged.extend(slots.iter().chain(fresh.iter()).copied());
     let mut inlining_callers: Vec<u32> = Vec::new();
     let mut work: Vec<u32> = flagged.clone();

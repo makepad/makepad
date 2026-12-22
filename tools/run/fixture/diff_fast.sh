@@ -37,6 +37,17 @@ sleepms=${DIFF_SLEEP_MS:-250}
 # past the pipeline (instrument, web32, backend rewrites, split_loops); a broken function is an
 # ICE naming the pass, so the program's output differs (JITSAFE 19). DIFF_VERIFY=0: off.
 verify=; [ "${DIFF_VERIFY:-1}" = 0 ] || verify=RELAX_VERIFY_PASSES=1
+# DIFF_VERIFY_SEM=1 (or RELAX_VERIFY_SEM=1 in the environment; default off, a scheduled leg): every
+# tier run also proves that the checked passes keep what each function computes (relax-backend
+# verify_sem.rs; no clock in its budget, so a loaded box gives the same verdicts). The runs' counts
+# are summed into one `verify_sem:` line per pass and the leg fails on any counterexample (an idle O3
+# build that hits one is only parked, so the program's output need not differ) and on a run that
+# printed no counts (but at o1, whose baseline code may run no checked pass at all).
+# DIFF_VERIFY_SEM=0 turns it off whatever the environment says.
+sem=${DIFF_VERIFY_SEM:-${RELAX_VERIFY_SEM:-0}}
+unset RELAX_VERIFY_SEM
+export DIFF_VERIFY_SEM=$sem
+[ "$sem" = 0 ] || verify="$verify RELAX_VERIFY_SEM=$sem"
 # (a --job run gets the parent's work dir: no dir of its own, which every job left behind empty)
 [ "${1:-}" = "--job" ] || { work=$(mktemp -d "${TMPDIR:-/tmp}/diff_fast.XXXXXX") || exit 2; }
 mkdir -p "$cache"
@@ -236,10 +247,41 @@ for k in $difftiers; do
     done
     tiers="$tiers $k $t/$tn"
 done
+# the runs' verify_sem counts, summed per pass; a counterexample with the start of its message
+sembad=
+if [ "$sem" != 0 ]; then
+    semruns=0
+    for p in $progs $pkgprogs $known; do for k in $difftiers; do
+        semruns=$((semruns + 1)); e=$work/$p.$k.err
+        [ "$k" = o1 ] || grep -aq '^verify_sem: total ' "$e" || sembad="${sembad}verify_sem: $p at tier $k printed no counts ($(how "$(cat "$work/$p.$k.rc" 2>/dev/null)"))
+"
+        # (by its message too: the run may end before it prints its counts)
+        grep -aqE '^verify_sem: total .* counterexample=[1-9]|RELAX_VERIFY_SEM: pass .* changed what' "$e" "$work/$p.$k.raw" && sembad="${sembad}verify_sem: COUNTEREXAMPLE in $p at tier $k: $(grep -a -h -m1 'changed what' "$e" "$work/$p.$k.raw" | cut -c1-600)
+"
+    done; done
+    cat "$work"/*.err | awk -v runs=$semruns '
+        /^verify_sem: (pass=[^ ]+|total) proved=/ {
+            if (!($2 in seen)) { seen[$2] = 1; order[++n] = $2 }
+            for (i = 3; i <= NF; i++) { split($i, kv, "="); if (!(($2, kv[1]) in sum)) keys[$2] = keys[$2] " " kv[1]; sum[$2, kv[1]] += kv[2] }
+        }
+        END {
+            for (i = 1; i <= n; i++) if (order[i] != "total") line(order[i])
+            line("total")
+        }
+        function line(p,   k, m, j) {
+            printf "verify_sem: %s", p; m = split(keys[p], k, " ")
+            for (j = 1; j <= m; j++) printf " %s=%d", k[j], sum[p, k[j]]
+            if (p == "total") printf " runs=%d", runs
+            print ""
+        }'
+    skipped=$(cat "$work"/*.err | grep -ac '^\[o3-baseline\] skipped')
+    [ "$skipped" = 0 ] || echo "verify_sem: $skipped O3 builds stopped by their time or memory limit (their later passes are not counted)"
+fi
 echo "diff tiers:$tiers"
 echo "diff programs: $(echo $progs | wc -w | tr -d ' ') files, $(echo $pkgprogs | wc -w | tr -d ' ') package ($(for dir in $pkgdirs; do [ -f "$dir/Cargo.toml" ] && printf '%s ' "${dir#$root/}"; done))"
 rm -r "$work"
-[ -n "$harness" ] && { printf '%s' "$bad"; echo "diff: HARNESS ERROR (makepad runs failed without output; see above)"; exit 2; }
+[ -n "$harness" ] && { printf '%s' "$bad$sembad"; echo "diff: HARNESS ERROR (makepad runs failed without output; see above)"; exit 2; }
+[ -n "$sembad" ] && { printf '%s' "$bad$sembad"; echo "diff: $ok/$n equal, verify_sem FAILED"; exit 1; }
 if [ $ok = $n ]; then echo "diff: $ok/$n equal (known failing: $kfail)"; exit 0; fi
 printf '%s' "$bad"
 echo "diff: $ok/$n equal (known failing: $kfail)"

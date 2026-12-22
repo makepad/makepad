@@ -112,17 +112,22 @@ impl<'a> Lcx<'a> {
         }
     }
 
-    /// Direct calls in the sealed desktop graph. The core revision is part
-    /// of every compile seal. Reification and vtables still use normal slots.
-    /// Expose layout predicates before branch lowering and keep these leaf
-    /// operations out of the optimizer's bounded inline snapshot.
+    /// Direct calls into the bundled core. Reification and vtables still use
+    /// normal slots. Only specialize a watched layout when the caller's own
+    /// substitutions already carry its revision.
     pub(super) fn core_wrapper(&mut self, d: DefId, args: &[TyId], vals: &[(Val, TyId)], ret: TyId) -> Option<Val> {
         let u = self.u;
         let def = u.prog.def(d);
         let name = u.prog.name(d);
+        if args.is_empty() && !matches!(name, "size" | "align" | "from_size_align_unchecked"
+            | "saturating_add" | "saturating_sub" | "saturating_mul") && !name.starts_with("is_ascii") { return None; }
+        if matches!(name, "min" | "max" | "clamp") && args == [ret] {
+            return self.primitive_ord(d, name, vals, ret);
+        }
         let covered = |ty: &TyId| super::mono_fold::covered_by_caller(u, &self.b.args, *ty);
         if def.kind == DefKind::Fn {
-            if !matches!(name, "size_of" | "align_of" | "needs_drop" | "forget" | "drop" | "replace" | "dangling" | "dangling_mut")
+            if !matches!(name, "size_of" | "align_of" | "needs_drop" | "forget" | "drop" | "replace" | "dangling" | "dangling_mut"
+                | "null" | "null_mut" | "from_ref" | "from_mut" | "read" | "write" | "slice_from_raw_parts" | "slice_from_raw_parts_mut")
                 || !args.iter().all(covered) { return None; }
             return match (name, args, vals) {
                 ("size_of" | "align_of" | "needs_drop", [_], []) | ("forget", [_], [_])
@@ -131,19 +136,38 @@ impl<'a> Lcx<'a> {
                     self.drop_val(v.clone(), *ty);
                     Some(self.unit())
                 }
-                ("replace", [ty], [(dst, dt), (src, _)]) if u.core_path(&["mem", name]) == Some(d) => {
-                    let p = self.to_leaves(dst.clone(), *dt)[0];
-                    let old = self.read_place(&Place::Mem(p, 0), *ty);
-                    self.store_val(p, 0, *ty, src.clone());
-                    Some(old)
-                }
+                ("replace", [ty], [dst, (src, _)]) if u.core_path(&["mem", name]) == Some(d) || u.core_path(&["ptr", name]) == Some(d) =>
+                    Some(self.replace_at(dst, *ty, src.clone())),
                 ("dangling" | "dangling_mut", [_], []) if u.core_path(&["ptr", name]) == Some(d) =>
                     self.mem_intrinsic("align_of", args, vals, ret),
+                ("null" | "null_mut", [_], []) if u.core_path(&["ptr", name]) == Some(d) =>
+                    self.mem_intrinsic("null_mut", args, vals, ret),
+                ("from_ref" | "from_mut", [_], [(v, _)]) if u.core_path(&["ptr", name]) == Some(d) => Some(v.clone()),
+                ("read", [_], [_]) if u.core_path(&["ptr", name]) == Some(d) => self.mem_intrinsic("ptr_read", args, vals, ret),
+                ("write", [_], [_, _]) if u.core_path(&["ptr", name]) == Some(d) => self.mem_intrinsic("ptr_write", args, vals, ret),
+                ("slice_from_raw_parts" | "slice_from_raw_parts_mut", [_], [_, _]) if u.core_path(&["ptr", name]) == Some(d) =>
+                    self.mem_intrinsic("slice_from_raw", args, vals, ret),
                 _ => None,
             };
         }
         if def.kind != DefKind::AssocFn { return None; }
         let lang = |item| u.tcx.lang_items.get(item);
+        if matches!(name, "write_u32" | "write_u64" | "write_usize") && u.prog.def(def.parent).kind == DefKind::Trait {
+            return self.hasher_word(def.parent, args, vals, ret);
+        }
+        if matches!(name, "enumerate" | "copied" | "cloned") && lang(LangItem::Iterator) == Some(def.parent) {
+            let [value] = vals else { return None };
+            let TyKind::Adt(adapter, ..) = self.kind(ret) else { return None };
+            let kind = match name { "enumerate" => "Enumerate", "copied" => "Copied", _ => "Cloned" };
+            let [iter, ..] = args else { return None };
+            if u.core_path(&["iter", kind]) != Some(adapter) || !args.iter().all(covered)
+                || !super::mono_fold::impl_covered_by_caller(u, &self.b.args, *iter) { return None; }
+            let mut fields = vec![value.clone()];
+            if name == "enumerate" {
+                fields.push((Val::L(SmallVRegs::single(self.iconst(0))), u.tcx.tys.usize_));
+            }
+            return Some(self.build_record(ret, 0, fields));
+        }
         if name == "collect" && lang(LangItem::Iterator) == Some(def.parent) {
             // The default body is B::from_iter(self). Resolve it with
             // the actual Item. Vec<T> can also have a downstream
@@ -160,8 +184,7 @@ impl<'a> Lcx<'a> {
             let env = crate::tcx::TypingEnv::fully_monomorphized(&u.prog);
             if u.tcx.try_normalize_after_erasing_regions(&u.prog, env, projection).ok()? != *elem { return None; }
             let from = u.core_path(&["iter", "FromIterator"])?;
-            let method = u.prog.traits[u.prog.def(from).sub as usize].iter().copied().find(|&it| u.prog.name(it) == "from_iter")?;
-            let instance = u.tcx.resolve_instance_raw(&u.prog, env, method, &[ret, *elem, *iter]).ok()?;
+            let instance = self.trait_instance(from, "from_iter", &[ret, *elem, *iter])?;
             let InstanceKind::Item(target) = instance.def else { return None };
             // The destination still names both substitutions in its key.
             if u.prog.def(target).krate != u.core_crate || instance.compact_args(&u.tcx) != [*elem, *iter] { return None; }
@@ -180,39 +203,746 @@ impl<'a> Lcx<'a> {
             }
             return None;
         }
-        if implementation.trait_def().is_some() { return None; }
+        let tr = implementation.trait_def();
+        if let ("to_string", TyKind::Param(0), [t], [value], Some(tr)) = (name, receiver, args, vals, tr) {
+            if u.core_path(&["string", "ToString"]) == Some(tr) && covered(t) {
+                return self.string_from_str(*t, value, ret);
+            }
+        }
+        if tr.is_none() && matches!(receiver, TyKind::Int(_) | TyKind::Char) {
+            let path = if matches!(receiver, TyKind::Char) { ["char", "inherent"] } else { ["num", "int_impls"] };
+            if u.core_path(&path) != Some(u.prog.def(def.parent).parent) { return None; }
+            if name.starts_with("is_ascii") && vals.len() == 1 {
+                return self.ascii_predicate(name, implementation.self_ty, &vals[0]);
+            }
+            if name.starts_with("saturating_") && implementation.self_ty == ret {
+                return self.saturating(name, ret, vals);
+            }
+            return None;
+        }
+        let access_trait = match (name, tr) {
+            ("deref", Some(t)) => lang(LangItem::Deref) == Some(t),
+            ("deref_mut", Some(t)) => lang(LangItem::DerefMut) == Some(t),
+            ("index", Some(t)) => lang(LangItem::Index) == Some(t),
+            ("index_mut", Some(t)) => lang(LangItem::IndexMut) == Some(t),
+            _ => false,
+        };
+        if tr.is_some() && !access_trait { return None; }
+        if matches!(receiver, TyKind::Adt(..) | TyKind::Slice(_) | TyKind::Ptr(..)) && args.iter().all(covered) {
+            if name == "len" && matches!(receiver, TyKind::Slice(_)) && lang(LangItem::SliceLen) != Some(d) {
+                return None;
+            }
+            if let Some(result) = self.core_accessor(d, receiver, name, args, vals, ret) {
+                return Some(result);
+            }
+        }
+        if tr.is_some() { return None; }
         if let Some(folded) = super::mono_fold::buffer_args(u, &self.b.args, receiver, name, args) {
             let id = u.fn_id(FnKey::Inst(d, folded));
             return Some(self.emit_call(Callee::Fn(id), vals.to_vec(), ret));
         }
-        if !matches!(name, "len" | "as_ptr" | "as_mut_ptr" | "new_unchecked" | "cast" | "cast_const"
-            | "cast_mut" | "add" | "sub" | "offset" | "dangling" | "new" | "into_inner")
-            || !args.iter().all(covered) { return None; }
-        let nonnull = matches!(receiver, TyKind::Adt(ad, ..) if lang(LangItem::NonNull) == Some(*ad));
+        None
+    }
+
+    /// Resolve a named trait item with the caller's concrete substitutions.
+    /// The selected implementation can belong to the program (e.g. From).
+    pub(super) fn trait_instance(&self, tr: DefId, name: &str, args: &[TyId]) -> Option<Instance> {
+        let u = self.u;
+        let def = u.prog.def(tr);
+        if def.krate != u.core_crate || def.kind != DefKind::Trait { return None; }
+        let method = u.prog.traits[def.sub as usize].iter().copied().find(|&it| u.prog.name(it) == name)?;
+        let env = crate::tcx::TypingEnv::fully_monomorphized(&u.prog);
+        u.tcx.resolve_instance_raw(&u.prog, env, method, args).ok()
+    }
+
+    /// The default Hasher methods pass their integer's native bytes to
+    /// write. An overriding write_u* has its own impl item and never enters here.
+    fn hasher_word(&mut self, tr: DefId, args: &[TyId], vals: &[(Val, TyId)], ret: TyId) -> Option<Val> {
+        let ([hasher], [receiver, (value, ty)]) = (args, vals) else { return None };
+        let u = self.u;
+        if u.core_path(&["hash", "Hasher"]) != Some(tr)
+            || !super::mono_fold::impl_covered_by_caller(u, &self.b.args, *hasher) { return None; }
+        let write = self.trait_instance(tr, "write", args)?;
+        let InstanceKind::Item(target) = write.def else { return None };
+        let parent = u.prog.def(target).parent;
+        if u.prog.def(parent).kind != DefKind::Impl || u.tcx.impl_row(&u.prog, parent)?.trait_def() != Some(tr) { return None; }
+        let size = self.layout(*ty).size;
+        let len = self.iconst(size as i64);
+        let place = self.val_to_place(value.clone());
+        let addr = self.place_addr(&place, *ty);
+        let bytes = u.tcx.tys.intern(TyKind::Slice(u.tcx.tys.u8_));
+        let reference = u.tcx.tys.intern(TyKind::Ref(false, bytes, crate::types::RegionId::ERASED));
+        let arg = (Val::L(SmallVRegs::pair(addr, len)), reference);
+        Some(self.emit_instance(write, vec![receiver.clone(), arg], ret))
+    }
+
+    fn string_from_str(&mut self, this: TyId, value: &(Val, TyId), ret: TyId) -> Option<Val> {
+        let u = self.u;
+        let tys = &u.tcx.tys;
+        if !matches!(self.kind(ret), TyKind::Adt(d, ..) if u.core_path(&["string", "String"]) == Some(d)) { return None; }
+        let borrowed = match self.kind(this) {
+            TyKind::Str => false,
+            TyKind::Ref(false, inner, _) if inner == tys.str_ => true,
+            _ => return None,
+        };
+        let reference = tys.intern(TyKind::Ref(false, tys.str_, crate::types::RegionId::ERASED));
+        let tr = u.core_path(&["convert", "From"])?;
+        let from = self.trait_instance(tr, "from", &[ret, reference])?;
+        let InstanceKind::Item(target) = from.def else { return None };
+        let def = u.prog.def(target);
+        if def.krate != u.core_crate || u.prog.def(def.parent).kind != DefKind::Impl
+            || u.tcx.impl_row(&u.prog, def.parent)?.trait_def() != Some(tr) { return None; }
+        let v = if borrowed {
+            let p = self.to_leaves(value.0.clone(), value.1)[0];
+            self.read_place(&Place::Mem(p, 0), reference)
+        } else { value.0.clone() };
+        Some(self.emit_instance(from, vec![(v, reference)], ret))
+    }
+
+    /// Only the primitive implementations of Ord admit a machine comparison.
+    /// The default trait body is also callable for arbitrary user types.
+    fn primitive_ord(&mut self, d: DefId, name: &str, vals: &[(Val, TyId)], ret: TyId) -> Option<Val> {
+        let u = self.u;
+        if !matches!(self.kind(ret), TyKind::Int(_) | TyKind::Bool | TyKind::Char) || self.is_wide(ret) { return None; }
+        let tr = u.core_path(&["cmp", "Ord"])?;
+        let def = u.prog.def(d);
+        match def.kind {
+            DefKind::Fn if matches!(name, "min" | "max") && u.core_path(&["cmp", name]) == Some(d) => {}
+            DefKind::AssocFn if def.parent == tr => {}
+            _ => return None,
+        }
+        let env = crate::tcx::TypingEnv::fully_monomorphized(&u.prog);
+        let reference = TraitRef::new(&u.tcx.tys, tr, &[GenericArg::Type(ret)]);
+        let relax_types::next_solver::select::ImplSource::UserDefined { impl_def_id, .. } =
+            u.tcx.codegen_select_candidate(&u.prog, env, reference).ok()? else { return None };
+        let row = u.tcx.impl_row(&u.prog, impl_def_id)?;
+        if u.prog.def(impl_def_id).krate != u.core_crate || row.trait_def() != Some(tr) || row.self_ty != ret { return None; }
+        let signed = self.int_ty(ret).signed;
+        let a = self.to_leaves(vals[0].0.clone(), ret)[0];
+        let b = self.to_leaves(vals[1].0.clone(), ret)[0];
+        let result = if name == "clamp" {
+            let upper = self.to_leaves(vals[2].0.clone(), ret)[0];
+            let ordered = self.icmp(Cond::Le, signed, b, upper);
+            let ok = self.f.block();
+            let bad = self.f.block();
+            self.term(Term::Branch(ordered, ok, bad));
+            self.switch(bad);
+            // Preserve the library's assertion, panic site and unwind behavior.
+            let id = u.fn_id(FnKey::Inst(d, vec![ret]));
+            self.emit_call(Callee::Fn(id), vals.to_vec(), ret);
+            self.term(Term::Unreachable);
+            self.switch(ok);
+            let below = self.icmp(Cond::Lt, signed, a, b);
+            let lower = self.select_word(below, b, a);
+            let above = self.icmp(Cond::Gt, signed, lower, upper);
+            self.select_word(above, upper, lower)
+        } else {
+            let lt = self.icmp(Cond::Lt, signed, a, b);
+            if name == "max" { self.select_word(lt, b, a) } else { self.select_word(lt, a, b) }
+        };
+        Some(Val::L(SmallVRegs::single(result)))
+    }
+
+    fn select_word(&mut self, cond: VReg, yes: VReg, no: VReg) -> VReg {
+        let out = self.f.vreg(Cls::I);
+        self.emit(Inst::Sel(out, cond, yes, no));
+        out
+    }
+
+    fn saturating(&mut self, name: &str, t: TyId, vals: &[(Val, TyId)]) -> Option<Val> {
+        let [(a, ta), (b, tb)] = vals else { return None };
+        if *ta != t || *tb != t || !self.is_prim_int(t) || self.is_wide(t) { return None; }
+        let it = self.int_ty(t);
+        let (op, iop) = match name {
+            "saturating_add" => (BinOp::Add, IOp::Add),
+            "saturating_sub" => (BinOp::Sub, IOp::Sub),
+            "saturating_mul" => (BinOp::Mul, IOp::Mul),
+            _ => return None,
+        };
+        let a = self.to_leaves(a.clone(), t)[0];
+        let b = self.to_leaves(b.clone(), t)[0];
+        let d = self.f.vreg(Cls::I);
+        self.emit(Inst::IBin(iop, it, d, a, b));
+        let overflow = self.bin_overflow(op, it, a, b, d);
+        let limit = if it.signed {
+            let sign = if op == BinOp::Mul { self.ibin(IOp::Xor, false, a, b) } else { a };
+            let zero = self.iconst(0);
+            let negative = self.icmp(Cond::Lt, true, sign, zero);
+            let max = i64::MAX >> (64 - it.bits);
+            let lower = self.iconst(!max);
+            let upper = self.iconst(max);
+            self.select_word(negative, lower, upper)
+        } else {
+            self.iconst(if op == BinOp::Sub { 0 } else { (u64::MAX >> (64 - it.bits)) as i64 })
+        };
+        Some(Val::L(SmallVRegs::single(self.select_word(overflow, limit, d))))
+    }
+
+    fn ascii_predicate(&mut self, name: &str, t: TyId, arg: &(Val, TyId)) -> Option<Val> {
+        if !matches!(self.kind(t), TyKind::Char | TyKind::Int(Prim::U8)) { return None; }
+        let TyKind::Ref(false, recv, _) = self.kind(arg.1) else { return None };
+        if recv != t { return None; }
+        let p = self.to_leaves(arg.0.clone(), arg.1)[0];
+        let v = self.load_val(p, 0, t);
+        let x = self.to_leaves(v, t)[0];
+        let range = |s: &mut Self, x, lo: u8, hi: u8| {
+            let diff = s.f.vreg(Cls::I);
+            s.emit(Inst::IBinI(IOp::Sub, U64, diff, x, lo as i64));
+            let out = s.f.vreg(Cls::I);
+            s.emit(Inst::ICmpI(Cond::Le, false, out, diff, (hi - lo) as i64));
+            out
+        };
+        let pred = match name {
+            "is_ascii" => range(self, x, 0, 127),
+            "is_ascii_digit" => range(self, x, b'0', b'9'),
+            "is_ascii_octdigit" => range(self, x, b'0', b'7'),
+            "is_ascii_uppercase" => range(self, x, b'A', b'Z'),
+            "is_ascii_lowercase" => range(self, x, b'a', b'z'),
+            "is_ascii_graphic" => range(self, x, b'!', b'~'),
+            "is_ascii_control" => {
+                let a = range(self, x, 0, 31);
+                let b = range(self, x, 127, 127);
+                self.ibin(IOp::Or, false, a, b)
+            }
+            "is_ascii_whitespace" => {
+                let a = range(self, x, 9, 10);
+                let b = range(self, x, 12, 13);
+                let space = range(self, x, 32, 32);
+                let ctl = self.ibin(IOp::Or, false, a, b);
+                self.ibin(IOp::Or, false, ctl, space)
+            }
+            "is_ascii_alphabetic" | "is_ascii_alphanumeric" | "is_ascii_hexdigit" | "is_ascii_punctuation" => {
+                let lc = self.f.vreg(Cls::I);
+                self.emit(Inst::IBinI(IOp::Or, U64, lc, x, 32));
+                let alpha = range(self, lc, b'a', if name == "is_ascii_hexdigit" { b'f' } else { b'z' });
+                if name == "is_ascii_alphabetic" { alpha } else {
+                    let digit = range(self, x, b'0', b'9');
+                    let either = self.ibin(IOp::Or, false, digit, alpha);
+                    if name == "is_ascii_punctuation" {
+                        let graphic = range(self, x, b'!', b'~');
+                        self.ibin(IOp::Xor, false, graphic, either)
+                    } else { either }
+                }
+            }
+            _ => return None,
+        };
+        Some(Val::L(SmallVRegs::single(pred)))
+    }
+
+    fn replace_at(&mut self, dst: &(Val, TyId), ty: TyId, src: Val) -> Val {
+        let p = self.to_leaves(dst.0.clone(), dst.1)[0];
+        let old = self.read_place(&Place::Mem(p, 0), ty);
+        self.store_val(p, 0, ty, src);
+        old
+    }
+
+    /// Read a declared field through a shared or mutable receiver. In
+    /// particular the allocator can change the placement of a Vec's fields.
+    fn borrowed_field(&mut self, arg: &(Val, TyId), field: u32) -> Val {
+        let TyKind::Ref(_, ty, _) = self.kind(arg.1) else { unreachable!("borrowed receiver") };
+        let p = self.to_leaves(arg.0.clone(), arg.1)[0];
+        let (place, ty) = self.project(&Place::Mem(p, 0), ty, 0, field);
+        self.read_place(&place, ty)
+    }
+
+    /// Construct the same pointer pair as slice::Iter{,Mut}::new. For a
+    /// ZST the end address is a wrapping byte count, never a dereference.
+    pub(super) fn slice_iter(&mut self, elem: TyId, data: VReg, len: VReg, ret: TyId) -> Val {
+        let end = if self.layout(elem).size == 0 {
+            let end = self.f.vreg(Cls::I);
+            self.emit(Inst::IBin(IOp::Add, self.ptr_ty(), end, data, len));
+            end
+        } else { self.element_ptr(data, len, elem) };
+        let word = self.u.tcx.tys.usize_;
+        self.build_record(ret, 0, vec![
+            (Val::L(SmallVRegs::single(data)), word), (Val::L(SmallVRegs::single(end)), word),
+            (self.unit(), self.u.tcx.tys.unit),
+        ])
+    }
+
+    fn exact_chunks(&mut self, elem: TyId, slice: &(Val, TyId), size: &(Val, TyId), ret: TyId) -> Option<Val> {
+        let u = self.u;
+        let panic = u.core_path(&["panicking", "panic_str"])?;
+        let param = u.tcx.fn_sig(&u.prog, panic)?.params(&u.tcx.tys)[0];
+        let parts = self.to_leaves(slice.0.clone(), slice.1);
+        let width = self.to_leaves(size.0.clone(), size.1)[0];
+        let valid = self.f.block();
+        let zero = self.f.block();
+        let z = self.iconst(0);
+        let nonzero = self.icmp(Cond::Ne, false, width, z);
+        self.term(Term::Branch(nonzero, valid, zero));
+        self.switch(zero);
+        let s = b"chunk size must be non-zero";
+        let msg = self.sym_val(u.lit_sym(s));
+        let len = self.iconst(s.len() as i64);
+        let id = u.fn_id(FnKey::Inst(panic, Vec::new()));
+        self.emit_call(Callee::Fn(id), vec![(Val::L(SmallVRegs::pair(msg, len)), param)], u.tcx.tys.never);
+        self.switch(valid);
+        let rem = self.f.vreg(Cls::I);
+        let mid = self.f.vreg(Cls::I);
+        self.emit(Inst::IBin(IOp::Rem, self.ptr_ty(), rem, parts[1], width));
+        self.emit(Inst::IBin(IOp::Sub, self.ptr_ty(), mid, parts[1], rem));
+        let tail = self.element_ptr(parts[0], mid, elem);
+        Some(self.build_record(ret, 0, vec![
+            (Val::L(SmallVRegs::pair(parts[0], mid)), slice.1),
+            (Val::L(SmallVRegs::pair(tail, rem)), slice.1), size.clone(),
+        ]))
+    }
+
+    fn core_accessor(&mut self, d: DefId, receiver: &TyKind, name: &str, args: &[TyId], vals: &[(Val, TyId)], ret: TyId) -> Option<Val> {
+        let u = self.u;
+        let lang = |item| u.tcx.lang_items.get(item);
+        let ad = match receiver { TyKind::Adt(d, ..) => Some(*d), _ => None };
+        let is = |item| ad.is_some() && lang(item) == ad;
+        let core = |module, ty| ad.is_some_and(|d| u.prog.name(d) == ty && u.core_path(&[module, ty]) == Some(d));
+        if (is(LangItem::Option) || core("result", "Result")) && !self.is_never(ret) {
+            return self.core_enum_method(is(LangItem::Option), name, vals, ret);
+        }
+        let nonnull = is(LangItem::NonNull);
+        let raw = matches!(receiver, TyKind::Ptr(..));
+        let slice = matches!(receiver, TyKind::Slice(e) if matches!(u.tcx.tys.kind(*e), TyKind::Param(0)));
+        let cell = || core("cell", "Cell");
+        let shared = || core("sync", "Arc") || core("rc", "Rc");
         match (name, args, vals) {
+            ("iter" | "iter_mut", [elem], [(v, ty)]) if slice => {
+                let parts = self.to_leaves(v.clone(), *ty);
+                Some(self.slice_iter(*elem, parts[0], parts[1], ret))
+            }
+            ("chunks_exact" | "chunks_exact_mut", [elem], [arg, size]) if slice => self.exact_chunks(*elem, arg, size, ret),
+            ("index" | "index_mut" | "get" | "get_mut" | "get_unchecked" | "get_unchecked_mut", [elem, _], _) if slice =>
+                self.core_index(*elem, false, name, vals, ret),
+            ("index" | "index_mut", [elem, _, _], _) if core("vec", "Vec") => self.core_index(*elem, true, name, vals, ret),
             ("dangling", [_], []) if nonnull => self.mem_intrinsic("align_of", args, vals, ret),
-            ("add" | "offset" | "sub", [_], [_, _]) if nonnull || matches!(receiver, TyKind::Ptr(..)) =>
+            ("add" | "offset" | "sub", [_], [_, _]) if nonnull || raw =>
                 self.mem_intrinsic(if name == "sub" { "ptr_sub" } else { "ptr_add" }, args, vals, ret),
-            ("len", [_], [(v, ty)]) if lang(LangItem::SliceLen) == Some(d) =>
-                Some(Val::L(SmallVRegs::single(self.to_leaves(v.clone(), *ty)[1]))),
-            ("as_ptr" | "as_mut_ptr", [_], [(v, ty)]) if matches!(receiver, TyKind::Slice(_)) =>
-                Some(Val::L(SmallVRegs::single(self.to_leaves(v.clone(), *ty)[0]))),
-            // NonNull is transparent. A cast to a sized pointee strips
-            // metadata while changing pointer mutability preserves it.
-            ("cast", [_, _], [(v, ty)]) if nonnull || matches!(receiver, TyKind::Ptr(..)) =>
-                Some(Val::L(SmallVRegs::single(self.to_leaves(v.clone(), *ty)[0]))),
-            ("cast_mut" | "cast_const", [_], [(v, _)]) if matches!(receiver, TyKind::Ptr(..)) => Some(v.clone()),
-            ("as_ptr" | "new_unchecked", [_], [(v, _)]) if nonnull => Some(v.clone()),
-            ("new", [_], []) if matches!(receiver, TyKind::Adt(ad, ..) if lang(LangItem::AllocLayout) == Some(*ad)) => {
+            ("byte_add" | "byte_sub" | "byte_offset" | "wrapping_byte_add" | "wrapping_byte_sub" | "wrapping_byte_offset",
+                [_], [(v, ty), (n, nt)]) if nonnull || raw => {
+                let mut ptr = self.to_leaves(v.clone(), *ty);
+                let n = self.to_leaves(n.clone(), *nt)[0];
+                let addr = self.f.vreg(Cls::I);
+                let op = if name.ends_with("byte_sub") { IOp::Sub } else { IOp::Add };
+                self.emit(Inst::IBin(op, self.ptr_ty(), addr, ptr[0], n));
+                ptr[0] = addr;
+                Some(Val::L(ptr))
+            }
+            ("len" | "is_empty", [_], [(v, ty)]) if slice || nonnull || raw => {
+                let len = self.to_leaves(v.clone(), *ty)[1];
+                Some(self.len_or_empty(name, len))
+            }
+            ("first" | "first_mut" | "last" | "last_mut", [elem], [(v, ty)]) if slice && self.null_niche(ret) => {
+                let ptr = self.to_leaves(v.clone(), *ty);
+                let idx = if name.starts_with("last") {
+                    let i = self.f.vreg(Cls::I);
+                    self.emit(Inst::IBinI(IOp::Sub, self.ptr_ty(), i, ptr[1], 1));
+                    i
+                } else { self.iconst(0) };
+                Some(self.slice_get(*elem, ptr[0], ptr[1], idx))
+            }
+            ("as_ptr" | "as_mut_ptr", [_], [_]) if slice || raw || (nonnull && name == "as_mut_ptr") => self.mem_intrinsic("slice_ptr", args, vals, ret),
+            ("cast", [_, _], [_]) | ("addr", [_], [_]) if nonnull || raw => self.mem_intrinsic("slice_ptr", args, vals, ret),
+            ("cast_mut" | "cast_const", [_], [(v, _)]) if raw => Some(v.clone()),
+            ("is_null", [_], [_]) if raw => self.mem_intrinsic("ptr_is_null", args, vals, ret),
+            ("as_ref_unchecked" | "as_mut_unchecked", [_], [(v, _)]) if raw => Some(v.clone()),
+            ("as_ref" | "as_mut", [_], [(v, _)]) if raw && self.null_niche(ret) => Some(v.clone()),
+            ("as_ptr" | "new_unchecked" | "from_ref" | "from_mut", [_], [(v, _)]) if nonnull => Some(v.clone()),
+            ("new", [_], [(v, _)]) if nonnull && self.null_niche(ret) => Some(v.clone()),
+            ("as_ref" | "as_mut", [_], [arg]) if nonnull => Some(self.borrowed_field(arg, 0)),
+            ("slice_from_raw_parts", [_], [_, _]) if nonnull => self.mem_intrinsic("slice_from_raw", args, vals, ret),
+            ("drop_in_place", [t], [_]) if (nonnull || raw) && !self.needs_drop_glue(*t) => Some(self.unit()),
+            ("read", [_], [_]) if nonnull || raw => self.mem_intrinsic("ptr_read", args, vals, ret),
+            ("write", [_], [_, _]) if nonnull || raw => self.mem_intrinsic("ptr_write", args, vals, ret),
+            ("new", [_], []) if is(LangItem::AllocLayout) => {
                 let word = u.tcx.tys.usize_;
                 let size = self.mem_intrinsic("size_of", args, vals, word)?;
                 let align = self.mem_intrinsic("align_of", args, vals, word)?;
                 Some(self.build_record(ret, 0, vec![(size, word), (align, word)]))
             }
-            ("new" | "into_inner", [_], [(v, _)]) if matches!(receiver, TyKind::Adt(ad, ..) if lang(LangItem::ManuallyDrop) == Some(*ad)) =>
-                Some(v.clone()),
+            ("from_size_align_unchecked", [], [_, _]) if is(LangItem::AllocLayout) => Some(self.build_record(ret, 0, vals.to_vec())),
+            ("size" | "align", [], [arg]) if is(LangItem::AllocLayout) => Some(self.borrowed_field(arg, (name == "align") as u32)),
+            ("new" | "into_inner", [_], [(v, _)]) if is(LangItem::ManuallyDrop) || is(LangItem::UnsafeCell) || cell() => Some(v.clone()),
+            ("deref" | "deref_mut", [_], [(v, _)]) if is(LangItem::ManuallyDrop) => Some(v.clone()),
+            ("take", [_], [_]) if is(LangItem::ManuallyDrop) => self.mem_intrinsic("ptr_read", args, vals, ret),
+            ("drop", [_], [_]) if is(LangItem::ManuallyDrop) => self.mem_intrinsic("drop_in_place", args, vals, ret),
+            // A union is always memory-backed, including for a scalar T.
+            ("new", [t], [(v, _)]) if is(LangItem::MaybeUninit) => {
+                let addr = self.new_slot_for(ret);
+                let offset = self.layout(ret).fields[1] as i32;
+                self.store_val(addr, offset, *t, v.clone());
+                Some(Val::M(addr, 0))
+            }
+            ("uninit", [_], []) if is(LangItem::MaybeUninit) => Some(Val::M(self.new_slot_for(ret), 0)),
+            ("as_ptr" | "as_mut_ptr" | "assume_init_ref" | "assume_init_mut", [_], [(v, _)]) if is(LangItem::MaybeUninit) => Some(v.clone()),
+            ("assume_init", [_], [(Val::M(base, off), ty)]) if is(LangItem::MaybeUninit) => {
+                let offset = self.layout(*ty).fields[1] as i32;
+                Some(self.load_val(*base, *off + offset, ret))
+            }
+            ("assume_init_read", [_], [_]) if is(LangItem::MaybeUninit) => self.mem_intrinsic("ptr_read", args, vals, ret),
+            ("assume_init_drop", [_], [_]) if is(LangItem::MaybeUninit) => self.mem_intrinsic("drop_in_place", args, vals, ret),
+            ("write", [_], [(v, _), _]) if is(LangItem::MaybeUninit) => {
+                self.mem_intrinsic("ptr_write", args, vals, ret)?;
+                Some(v.clone())
+            }
+            ("get" | "get_mut" | "raw_get" | "from_mut", [_], [(v, _)]) if is(LangItem::UnsafeCell) => Some(v.clone()),
+            ("get_mut" | "as_ptr" | "from_mut", [_], [(v, _)]) if cell() => Some(v.clone()),
+            ("get", [_], [_]) if cell() => self.mem_intrinsic("ptr_read", args, vals, ret),
+            ("set" | "replace", [t], [dst, (src, _)]) if cell() || is(LangItem::UnsafeCell) => {
+                let old = self.replace_at(dst, *t, src.clone());
+                if name == "replace" { return Some(old); }
+                self.drop_val(old, *t);
+                Some(self.unit())
+            }
+            ("new" | "new_unchecked" | "into_inner" | "into_inner_unchecked" | "get_ref" | "into_ref" | "get_mut" | "get_unchecked_mut",
+                [_], [(v, _)]) if is(LangItem::Pin) => Some(v.clone()),
+            ("as_ref" | "as_mut" | "deref" | "deref_mut", [p], [arg]) if is(LangItem::Pin) => {
+                // Pin projects through P's Deref impl. Only these core handles
+                // and references are known to return the stored pointer.
+                match self.kind(*p) {
+                    TyKind::Ref(..) => Some(self.borrowed_field(arg, 0)),
+                    TyKind::Adt(handle, ..) if lang(LangItem::OwnedBox) == Some(handle)
+                        || u.core_path(&["sync", "Arc"]) == Some(handle) || u.core_path(&["rc", "Rc"]) == Some(handle) => {
+                        let ptr = self.to_leaves(arg.0.clone(), arg.1)[0];
+                        let (field, ty) = self.project(&Place::Mem(ptr, 0), *p, 0, 0);
+                        Some(self.read_place(&field, ty))
+                    }
+                    _ => None,
+                }
+            }
+            ("into_raw" | "from_raw" | "into_non_null" | "from_non_null", [_], [(v, _)]) if is(LangItem::OwnedBox) => Some(v.clone()),
+            ("as_ptr" | "as_mut_ptr" | "deref" | "deref_mut", [_, _], [arg]) if is(LangItem::OwnedBox) => Some(self.borrowed_field(arg, 0)),
+            ("as_ptr" | "deref", [_], [arg]) if shared() => Some(self.borrowed_field(arg, 0)),
+            ("ptr_eq", [_], [a, b]) if shared() => {
+                let (Val::L(a), Val::L(b)) = (self.borrowed_field(a, 0), self.borrowed_field(b, 0)) else { unreachable!() };
+                Some(Val::L(SmallVRegs::single(self.icmp(Cond::Eq, false, a[0], b[0]))))
+            }
+            ("new", [_], []) | ("new_in", [_, _], [_]) if core("vec", "Vec") => {
+                let (word, unit) = (u.tcx.tys.usize_, u.tcx.tys.unit);
+                let ptr = self.mem_intrinsic("align_of", args, vals, word)?;
+                let zero = Val::L(SmallVRegs::single(self.iconst(0)));
+                let alloc = vals.first().cloned().unwrap_or_else(|| (self.unit(), unit));
+                Some(self.build_record(ret, 0, vec![(ptr, word), (zero.clone(), word), (zero, word), (self.unit(), unit), alloc]))
+            }
+            ("len" | "is_empty" | "capacity" | "as_ptr" | "as_mut_ptr" | "as_slice" | "as_mut_slice" | "deref" | "deref_mut" | "set_len"
+                | "push" | "pop" | "clear", [elem, _], [arg, rest @ ..]) if core("vec", "Vec") => {
+                let TyKind::Ref(_, vec, _) = self.kind(arg.1) else { return None };
+                let p = self.to_leaves(arg.0.clone(), arg.1)[0];
+                let fields = &self.layout(vec).fields;
+                let word = u.tcx.tys.usize_;
+                let load = |s: &mut Self, i: usize| {
+                    let r = s.f.vreg(Cls::I);
+                    s.emit(Inst::Load(s.pmem(), r, p, fields[i] as i32));
+                    r
+                };
+                let capacity = |s: &mut Self| {
+                    if s.layout(*elem).size == 0 { s.iconst(if s.pb() == 4 { u32::MAX as i64 } else { -1 }) }
+                    else { load(s, 1) }
+                };
+                let store_len = |s: &mut Self, r| s.emit(Inst::Store(s.pmem(), p, fields[2] as i32, r));
+                Some(match name {
+                    "len" | "is_empty" => {
+                        let len = load(self, 2);
+                        self.len_or_empty(name, len)
+                    }
+                    "capacity" => Val::L(SmallVRegs::single(capacity(self))),
+                    "as_ptr" | "as_mut_ptr" => Val::L(SmallVRegs::single(load(self, 0))),
+                    "set_len" => {
+                        self.store_val(p, fields[2] as i32, word, rest[0].0.clone());
+                        self.unit()
+                    }
+                    "push" => {
+                        let parent = u.prog.def(d).parent;
+                        let grow = u.prog.impls[u.prog.def(parent).sub as usize].items.iter().copied()
+                            .find(|&it| u.prog.name(it) == "grow_one" && u.prog.def(it).krate == u.core_crate)?;
+                        let len = load(self, 2);
+                        let cap = capacity(self);
+                        let full = self.icmp(Cond::Eq, false, len, cap);
+                        let slow = self.f.block();
+                        let write = self.f.block();
+                        self.term(Term::Branch(full, slow, write));
+                        self.switch(slow);
+                        let mark = self.keep_on_unwind(&rest[0].0, *elem);
+                        let args = super::mono_fold::buffer_args(u, &self.b.args, receiver, "grow_one", args).unwrap_or_else(|| args.to_vec());
+                        let id = u.fn_id(FnKey::Inst(grow, args));
+                        self.emit_call(Callee::Fn(id), vec![arg.clone()], u.tcx.tys.unit);
+                        self.truncate_scopes(mark);
+                        self.goto(write);
+                        self.switch(write);
+                        // Growth preserves the length but can move the buffer.
+                        let data = load(self, 0);
+                        let addr = self.element_ptr(data, len, *elem);
+                        self.store_val(addr, 0, *elem, rest[0].0.clone());
+                        let next = self.f.vreg(Cls::I);
+                        self.emit(Inst::IBinI(IOp::Add, self.ptr_ty(), next, len, 1));
+                        store_len(self, next);
+                        self.unit()
+                    }
+                    "pop" => {
+                        let len = load(self, 2);
+                        let empty = self.f.vreg(Cls::I);
+                        self.emit(Inst::ICmpI(Cond::Eq, false, empty, len, 0));
+                        let out = self.new_slot_for(ret);
+                        let none = self.f.block();
+                        let some = self.f.block();
+                        let join = self.f.block();
+                        self.term(Term::Branch(empty, none, some));
+                        self.switch(none);
+                        self.store_disc(out, 0, ret, self.variant_index(ret, LangItem::OptionNone));
+                        self.goto(join);
+                        self.switch(some);
+                        let last = self.f.vreg(Cls::I);
+                        self.emit(Inst::IBinI(IOp::Sub, self.ptr_ty(), last, len, 1));
+                        store_len(self, last);
+                        let data = load(self, 0);
+                        let addr = self.element_ptr(data, last, *elem);
+                        let value = self.load_val(addr, 0, *elem);
+                        let vi = self.variant_index(ret, LangItem::OptionSome);
+                        self.store_disc(out, 0, ret, vi);
+                        let (pl, t) = self.project(&Place::Mem(out, 0), ret, vi, 0);
+                        self.write_place(&pl, t, value);
+                        self.goto(join);
+                        self.switch(join);
+                        Val::M(out, 0)
+                    }
+                    "clear" => {
+                        let drops = self.needs_drop_glue(*elem);
+                        let len = drops.then(|| load(self, 2));
+                        let zero = self.iconst(0);
+                        store_len(self, zero);
+                        if let Some(len) = len {
+                            let data = load(self, 0);
+                            let slice = u.tcx.tys.intern(TyKind::Slice(*elem));
+                            self.drop_unsized(data, len, slice);
+                        }
+                        self.unit()
+                    }
+                    _ => Val::L(SmallVRegs::pair(load(self, 0), load(self, 2))),
+                })
+            }
             _ => None,
         }
+    }
+
+    /// A moved parameter belongs to the inlined callee. Give it its own
+    /// scope so it unwinds before even a pre-2024 tail expression's locals.
+    /// The normal edge consumes it and discards the scope without dropping.
+    fn keep_on_unwind(&mut self, value: &Val, ty: TyId) -> usize {
+        let mark = self.scope_marks.len();
+        if self.unwind_on() && self.needs_drop_glue(ty) {
+            let pl = self.val_to_place(value.clone());
+            let addr = self.place_addr(&pl, ty);
+            self.push_scope();
+            self.push_scope_temp(mark, (addr, ty, None));
+        }
+        mark
+    }
+
+    fn core_enum_method(&mut self, option: bool, name: &str, vals: &[(Val, TyId)], ret: TyId) -> Option<Val> {
+        let u = self.u;
+        let (arg, rest) = vals.split_first()?;
+        let (good, bad) = if option {
+            (LangItem::OptionSome, LangItem::OptionNone)
+        } else {
+            (LangItem::ResultOk, LangItem::ResultErr)
+        };
+        let (src, place) = match name {
+            "is_some" | "is_none" | "is_ok" | "is_err" | "take" | "as_ref" | "as_mut" => {
+                let TyKind::Ref(_, t, _) = self.kind(arg.1) else { return None };
+                let addr = self.to_leaves(arg.0.clone(), arg.1)[0];
+                (t, Place::Mem(addr, 0))
+            }
+            "ok" | "err" | "unwrap_or" | "unwrap" | "expect" | "unwrap_unchecked" =>
+                (arg.1, self.val_to_place(arg.0.clone())),
+            _ => return None,
+        };
+        let yes = self.variant_index(src, good);
+        let no = self.variant_index(src, bad);
+        match name {
+            "take" => {
+                let old = self.read_place(&place, src);
+                let Place::Mem(base, off) = place else { unreachable!() };
+                self.store_disc(base, off, src, no);
+                return Some(old);
+            }
+            "is_some" | "is_none" | "is_ok" | "is_err" => {
+                let idx = if matches!(name, "is_some" | "is_ok") { yes } else { no };
+                let tag = self.read_tag(&place, src)?[0];
+                // Both core enums use implicit, consecutive discriminants.
+                let discr = self.iconst(idx as i64);
+                return Some(Val::L(SmallVRegs::single(self.icmp(Cond::Eq, false, tag, discr))));
+            }
+            "unwrap" | "expect" | "unwrap_unchecked" => {
+                if name != "unwrap_unchecked" {
+                    let fail = if option {
+                        u.core_path(&["option", if name == "expect" { "expect_failed" } else { "unwrap_failed" }])?
+                    } else { u.core_path(&["result", "unwrap_failed"])? };
+                    let params = u.tcx.fn_sig(&u.prog, fail)?.params(&u.tcx.tys);
+                    let debug = if option { None } else {
+                        let TyKind::Ref(_, dy, _) = self.kind(params[1]) else { return None };
+                        Some(dy)
+                    };
+                    let failed = self.f.block();
+                    self.test_tag(&place, src, yes, failed);
+                    let ok = self.cur;
+                    self.switch(failed);
+                    let mark = self.scope_marks.len();
+                    let mut args = rest.to_vec();
+                    if let Some(dy) = debug {
+                        if name == "unwrap" {
+                            let s = b"called `Result::unwrap()` on an `Err` value";
+                            let msg = self.sym_val(u.lit_sym(s));
+                            let len = self.iconst(s.len() as i64);
+                            args.push((Val::L(SmallVRegs::pair(msg, len)), params[0]));
+                        }
+                        let (pl, err) = self.project(&place, src, no, 0);
+                        let addr = self.place_addr(&pl, err);
+                        self.keep_on_unwind(&Val::M(addr, 0), err);
+                        let vt = self.vtable_ptr(err, dy).unwrap_or_else(|m| {
+                            self.err(self.pos, m);
+                            self.iconst(1)
+                        });
+                        args.push((Val::L(SmallVRegs::pair(addr, vt)), params[1]));
+                    }
+                    let id = u.fn_id(FnKey::Inst(fail, Vec::new()));
+                    self.emit_call(Callee::Fn(id), args, u.tcx.tys.never);
+                    self.truncate_scopes(mark);
+                    self.switch(ok);
+                }
+                let (pl, t) = self.project(&place, src, yes, 0);
+                return Some(self.read_place(&pl, t));
+            }
+            _ => {}
+        }
+
+        let result = self.result_place(ret);
+        let fail = self.f.block();
+        let join = self.f.block();
+        self.test_tag(&place, src, yes, fail);
+        for (vi, present) in [(yes, true), (no, !option)] {
+            if vi == no { self.switch(fail); }
+            let payload = present.then(|| self.project(&place, src, vi, 0));
+            let out = match name {
+                "as_ref" | "as_mut" => {
+                    let mut fields = Vec::new();
+                    if let Some((pl, t)) = payload {
+                        let addr = self.place_addr(&pl, t);
+                        let ty = u.tcx.tys.intern(TyKind::Ref(name == "as_mut", t, crate::types::RegionId::ERASED));
+                        fields.push((Val::L(SmallVRegs::single(addr)), ty));
+                    }
+                    self.build_enum(ret, vi, fields)
+                }
+                "ok" | "err" => {
+                    let (pl, t) = payload.unwrap();
+                    let v = self.read_place(&pl, t);
+                    if (name == "ok") == (vi == yes) {
+                        self.build_enum(ret, self.variant_index(ret, LangItem::OptionSome), vec![(v, t)])
+                    } else {
+                        self.drop_val(v, t);
+                        self.build_enum(ret, self.variant_index(ret, LangItem::OptionNone), vec![])
+                    }
+                }
+                "unwrap_or" => {
+                    let mut keep = rest[0].0.clone();
+                    if let Some((pl, t)) = payload {
+                        let mut discard = self.read_place(&pl, t);
+                        if vi == yes { std::mem::swap(&mut discard, &mut keep); }
+                        // The selected value has moved to the return place.
+                        // Only the unused argument is in the callee's drop scope.
+                        self.drop_val(discard, t);
+                    }
+                    keep
+                }
+                _ => unreachable!(),
+            };
+            self.write_place(&result, ret, out);
+            self.goto(join);
+        }
+        self.switch(join);
+        Some(self.read_place(&result, ret))
+    }
+
+    /// Overloaded indexing reaches this point after disjoint_index recorded
+    /// the subscript. A Vec loads its buffer only after evaluating the index.
+    fn core_index(&mut self, elem: TyId, vec: bool, name: &str, vals: &[(Val, TyId)], ret: TyId) -> Option<Val> {
+        let [arg, (idx, ty)] = vals else { return None };
+        let u = self.u;
+        let word = u.tcx.tys.usize_;
+        let range = matches!(self.kind(*ty), TyKind::Adt(d, args, _)
+            if u.tcx.lang_items.get(LangItem::Range) == Some(d) && u.tcx.tys.list(args) == [word]);
+        if !range && *ty != word { return None; }
+        let optional = matches!(name, "get" | "get_mut");
+        if optional && !self.null_niche(ret) { return None; }
+        let checked = matches!(name, "index" | "index_mut");
+        let (data, len) = if vec {
+            let (Val::L(data), Val::L(len)) = (self.borrowed_field(arg, 0), self.borrowed_field(arg, 2)) else { unreachable!() };
+            (data[0], len[0])
+        } else {
+            let p = self.to_leaves(arg.0.clone(), arg.1);
+            (p[0], p[1])
+        };
+        let index = self.to_leaves(idx.clone(), *ty);
+        let lo = index[0];
+        if !range {
+            if optional { return Some(self.slice_get(elem, data, len, lo)); }
+            if checked { self.bounds_check(lo, len, Some(u.core_path(&["panicking", "panic_bounds"])?)); }
+            return Some(Val::L(SmallVRegs::single(self.element_ptr(data, lo, elem))));
+        }
+        let hi = index[1];
+        if checked {
+            for (a, b, name) in [(lo, hi, "slice_index_order_fail"), (hi, len, "slice_end_index_len_fail")] {
+                let fail = u.core_path(&["panicking", name]).expect("core slice range panic helper");
+                let check = self.icmp(Cond::Le, false, a, b);
+                self.check_index_or_panic(check, a, b, Some(fail));
+            }
+        }
+        let p = self.f.vreg(Cls::I);
+        let n = self.f.vreg(Cls::I);
+        let join = optional.then(|| {
+            let valid = self.range_in_bounds(lo, hi, len);
+            let join = self.f.block();
+            let some = self.f.block();
+            self.emit(Inst::Iconst(p, 0));
+            self.emit(Inst::Iconst(n, 0));
+            self.term(Term::Branch(valid, some, join));
+            self.switch(some);
+            join
+        });
+        let addr = self.element_ptr(data, lo, elem);
+        self.emit(Inst::Mov(p, addr));
+        self.emit(Inst::IBin(IOp::Sub, self.ptr_ty(), n, hi, lo));
+        if let Some(join) = join {
+            self.goto(join);
+            self.switch(join);
+        }
+        Some(Val::L(SmallVRegs::pair(p, n)))
+    }
+
+    fn len_or_empty(&mut self, name: &str, len: VReg) -> Val {
+        if name == "len" { return Val::L(SmallVRegs::single(len)); }
+        let d = self.f.vreg(Cls::I);
+        self.emit(Inst::ICmpI(Cond::Eq, false, d, len, 0));
+        Val::L(SmallVRegs::single(d))
+    }
+
+    /// Option can carry the pointer directly only with a null data niche.
+    fn null_niche(&mut self, t: TyId) -> bool {
+        let l = self.layout(t);
+        l.leaves.is_some() && l.tag == Some((0, self.pmem()))
+            && matches!(l.enc, crate::layout::TagEnc::Niche { untagged, start: 0, .. }
+                if untagged == self.variant_index(t, LangItem::OptionSome))
+    }
+
+    fn slice_get(&mut self, elem: TyId, data: VReg, len: VReg, idx: VReg) -> Val {
+        let p = self.f.vreg(Cls::I);
+        let yes = self.f.block();
+        let join = self.f.block();
+        self.emit(Inst::Iconst(p, 0));
+        let ok = self.icmp(Cond::Lt, false, idx, len);
+        self.term(Term::Branch(ok, yes, join));
+        self.switch(yes);
+        let addr = self.element_ptr(data, idx, elem);
+        self.emit(Inst::Mov(p, addr));
+        self.goto(join);
+        self.switch(join);
+        Val::L(SmallVRegs::single(p))
     }
 
     pub(super) fn mem_intrinsic(&mut self, name: &str, gargs: &[TyId], vals: &[(Val, TyId)], t: TyId) -> Option<Val> {
@@ -580,17 +1310,7 @@ impl<'a> Lcx<'a> {
             "ptr_add" | "ptr_add_mut" => {
                 let p = leaf(self, 0);
                 let n = leaf(self, 1);
-                let (sz, al) = elem(self);
-                let stride = crate::layout::round_up(sz, al) as i64;
-                // address arithmetic at the pointer's width (wasm32: i32, as rustc's)
-                let pt = self.ptr_ty();
-                let off = self.f.vreg(Cls::I);
-                self.emit(Inst::IBinI(IOp::Mul, pt, off, n[0], stride));
-                let d = self.f.vreg(Cls::I);
-                self.emit(Inst::IBin(IOp::Add, pt, d, p[0], off));
-                // in bounds (core's `add` / `offset`): non-null when `p` is (fold_nonnull).
-                // `arith_offset` below wraps and is never marked
-                self.f.nonnull.push(d);
+                let d = self.element_ptr(p[0], n[0], g0?);
                 Val::L(SmallVRegs::single(d))
             }
             // `p - n * stride` (core's in-bounds `sub`)

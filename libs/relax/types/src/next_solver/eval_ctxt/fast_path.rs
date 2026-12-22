@@ -239,6 +239,7 @@ pub(crate) fn goal_proven_by_fast_path_readonly(infcx: &InferCtxt<'_>, prog: &cr
 }
 fn trivially_copy(tys: &Types, t: TyId) -> bool {
     match tys.kind(t) {
+        TyKind::Shape(id) => tys.shape_flags(*id) & crate::types::shape::SHAPE_IS_COPY != 0,
         TyKind::Bool | TyKind::Char | TyKind::Never | TyKind::Int(_) | TyKind::Float(_) | TyKind::FnDef(..) | TyKind::FnPtr(..) | TyKind::Ptr(..) | TyKind::Ref(false,..) => true,
         TyKind::Array(t,_) => trivially_copy(tys,*t),
         TyKind::Tuple(ts) if tys.list(*ts).len() <= 3 => { for &t in tys.list(*ts) { if !trivially_copy(tys,t) { return false; } } true }
@@ -250,7 +251,7 @@ fn trivially_copy(tys: &Types, t: TyId) -> bool {
 pub(crate) fn trivially_wf(infcx: &InferCtxt<'_>, prog: &crate::program::Program, t: TyId) -> bool {
     let tys = &infcx.tcx.tys;
     match tys.kind(t) {
-        TyKind::Bool | TyKind::Char | TyKind::Int(_) | TyKind::Float(_) | TyKind::Str | TyKind::Never | TyKind::Param(_) | TyKind::Placeholder(_) | TyKind::Bound(..) | TyKind::IntVar(_) | TyKind::FloatVar(_) => true,
+        TyKind::Shape(_) | TyKind::Bool | TyKind::Char | TyKind::Int(_) | TyKind::Float(_) | TyKind::Str | TyKind::Never | TyKind::Param(_) | TyKind::Placeholder(_) | TyKind::Bound(..) | TyKind::IntVar(_) | TyKind::FloatVar(_) => true,
         TyKind::Slice(t) => trivially_wf(infcx,prog,*t) && has_trivial_sizedness(infcx,prog,*t,false),
         TyKind::Ptr(_,t) => trivially_wf(infcx,prog,*t),
         TyKind::FnPtr(ts,r,..) => { for &t in tys.list(*ts) { if !trivially_wf(infcx,prog,t) { return false; } } trivially_wf(infcx,prog,*r) }

@@ -1,9 +1,9 @@
-//! MKPIDX01 schema 3: an app image page (`PageKind::Image`) whose canonical fast sections are its
+//! MKPIDX01 schema 4: an app image page (`PageKind::Image`) whose canonical fast sections are its
 //! only form. Schema-2 catalogs list these pages beside schema-2 store pages; a schema-2 page
 //! reader refuses them by their schema.
 //!
 //! ```text
-//! head             FileHeader (schema 3, kind 2) | generation | required 0 | optional 0 | directory
+//! head             FileHeader (schema 4, kind 2) | generation | required 0 | optional | directory
 //! FastLaunch       raw     seal, roots, stamps, tier counts, pack heads, profile generations,
 //!                          digests of the tables and blocks of all ten lazy sections
 //! Packs            raw     PackEntry rows, one per FastLaunch pack head
@@ -54,7 +54,11 @@ pub use verify::{check_image, verify_image, ImageReport, ImageSource, Placement,
 mod tests;
 
 /// The schema of image pages.
-pub const IMAGE_SCHEMA: u16 = 3;
+pub const IMAGE_SCHEMA: u16 = 4;
+/// All functions eligible for baseline optimization have a baseline O3 or PGO body.
+/// Deliberately cold functions may still be O1.
+pub const OPT_BASELINE_O3_COMPLETE: u64 = 1 << 0;
+const KNOWN_OPTIONAL: u64 = OPT_BASELINE_O3_COMPLETE;
 const APP_PAGE: u16 = 2;
 const DIR_OFF: u64 = FileHeader::LEN as u64 + 24;
 pub const IMAGE_SECTIONS: usize = 14;
@@ -129,12 +133,13 @@ const NO_ROW: SectionDirRow = SectionDirRow { section: 0, encoding: 0, flags: 0,
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ImageHead {
     pub generation: u64,
+    pub optional: u64,
     pub file_len: u64,
     rows: [SectionDirRow; IMAGE_SECTIONS],
 }
 
 impl ImageHead {
-    /// The head of a schema-3 page of `file_len` bytes from its first [`HEAD_LEN`] bytes.
+    /// The head of a schema-4 page of `file_len` bytes from its first [`HEAD_LEN`] bytes.
     pub fn parse(head: &[u8], file_len: u64) -> Result<Self, WireError> {
         let head = head.get(..HEAD_LEN).ok_or(WireError::Truncated { at: head.len(), need: HEAD_LEN })?;
         let h = FileHeader::parse(head, MAGIC_INDEX, IMAGE_SCHEMA, 0, file_len)?;
@@ -144,7 +149,8 @@ impl ImageHead {
         let required = r.u64()?;
         require(generation > 0, "generation")?;
         if required != 0 { return Err(WireError::UnknownFeatures { bits: required }); }
-        if r.u64()? != 0 { return Err(WireError::Reserved { field: "image features" }); }
+        let optional = r.u64()?;
+        check_optional(optional)?;
         let mut rows = [NO_ROW; IMAGE_SECTIONS];
         let mut end = HEAD_LEN as u64;
         read_dir(&h, &head[DIR_OFF as usize..], 0, |i, row| {
@@ -165,7 +171,7 @@ impl ImageHead {
             Ok(())
         })?;
         require(end == file_len, "unclaimed index bytes")?;
-        let head = Self { generation, file_len, rows };
+        let head = Self { generation, optional, file_len, rows };
         require(head.row(ImageSection::FastColdDigests).count <= u64::from(u32::MAX), "symbol count")?;
         Ok(head)
     }
@@ -198,15 +204,16 @@ impl ImageHead {
                 raw_len: len, count, sha256: sha.sha256(bytes) };
             end = checked_range(offset, len, u64::MAX, "image size")?;
         }
-        Ok(Self { generation, file_len: end, rows })
+        Ok(Self { generation, optional: 0, file_len: end, rows })
     }
 
     pub fn encode(&self, w: &mut impl WireWriter) -> Result<(), WireError> {
+        check_optional(self.optional)?;
         FileHeader { magic: MAGIC_INDEX, schema: IMAGE_SCHEMA, kind: APP_PAGE, flags: 0, file_len: self.file_len, dir_off: DIR_OFF,
             dir_count: IMAGE_SECTIONS as u64 }.encode(w)?;
         w.put_u64(self.generation)?;
         w.put_u64(0)?;
-        w.put_u64(0)?;
+        w.put_u64(self.optional)?;
         for row in &self.rows { row.encode(w)?; }
         Ok(())
     }
@@ -234,7 +241,24 @@ impl ImageHead {
     pub fn startup_count(&self) -> u64 { self.row(ImageSection::FastStartupFns).count }
 }
 
-/// Whether a page head states schema 3 (an image page) rather than schema 2.
+fn check_optional(optional: u64) -> Result<(), WireError> {
+    if optional & !KNOWN_OPTIONAL != 0 { return Err(WireError::Reserved { field: "image features" }); }
+    Ok(())
+}
+
+#[cfg(any(test, feature = "alloc"))]
+impl ImageInput<'_> {
+    /// Set producer attestations before the catalog authenticates the head.
+    pub fn encode_with_options(&self, optional: u64, sha: &dyn Sha256) -> Result<alloc::vec::Vec<u8>, WireError> {
+        check_optional(optional)?;
+        let mut bytes = encode_image(self, sha)?;
+        let end = DIR_OFF as usize;
+        bytes[end - 8..end].copy_from_slice(&optional.to_le_bytes());
+        Ok(bytes)
+    }
+}
+
+/// Whether a page head states schema 4 (an image page) rather than schema 2.
 pub fn is_image(head: &[u8]) -> bool {
     crate::page::index_schema(head) == Some(IMAGE_SCHEMA)
 }
@@ -471,17 +495,26 @@ pub struct ColdMeta {
     pub code_len: u32,
     pub unwind_len: u32,
     pub reloc_count: u32,
+    /// A shared slot's record length, `raw_len` being zero: the record at its place is stored
+    /// under another function's identity (see [`SlotClass::Shared`]).
+    pub shared_len: u32,
 }
 
 /// Column widths, in stored order.
-const META_COLUMNS: [usize; 14] = [4, 4, 4, 4, 8, 4, 4, 8, 4, 8, 4, 4, 4, 4];
+const META_COLUMNS: [usize; 15] = [4, 4, 4, 4, 8, 4, 4, 8, 4, 8, 4, 4, 4, 4, 4];
 
 /// What a slot is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SlotClass {
     /// A selected winner with its code in a pack.
     Physical,
-    /// Forwards to the physical slot it names.
+    /// A selected winner whose record is another function's but for the identity digests, and
+    /// stored once, under that one's. The slot keeps its own object id, certificate and code: a
+    /// reader authenticates the bytes under the slot's identity
+    /// ([`crate::record::StampedFnRecord::decode_as`]). Baseline O3 only, a body no later
+    /// promotion replaces. The launch's tier counts leave these slots out.
+    Shared,
+    /// Forwards to the slot with code it names.
     Alias(u32),
     /// Nothing selected: compiled on demand.
     Unselected,
@@ -497,19 +530,28 @@ pub struct SlotLimits {
 }
 
 impl ColdMeta {
-    pub const LEN: usize = 68;
+    pub const LEN: usize = 72;
     pub const NO_ALIAS: u32 = u32::MAX;
 
-    fn columns(&self) -> [u64; 14] {
+    /// Whether the slot has a record, its own or a shared one.
+    pub fn placed(&self) -> bool { self.record_len() != 0 }
+
+    /// The length of the slot's record, its own or a shared one.
+    pub fn record_len(&self) -> u64 { if self.raw_len != 0 { self.raw_len } else { self.shared_len.into() } }
+
+    /// The row with a shared record's length in `raw_len`, for readers of the record itself.
+    pub fn resolved(self) -> Self { Self { raw_len: self.record_len(), shared_len: 0, ..self } }
+
+    fn columns(&self) -> [u64; META_COLUMNS.len()] {
         [self.pack_idx.into(), self.dict_ord.into(), self.frame_id.into(), self.raw_off.into(), self.raw_len, self.verdict.into(),
             self.alias_target.into(), self.name_off, self.name_len.into(), self.proof_off, self.proof_len.into(), self.code_len.into(),
-            self.unwind_len.into(), self.reloc_count.into()]
+            self.unwind_len.into(), self.reloc_count.into(), self.shared_len.into()]
     }
 
-    fn from_columns(c: [u64; 14]) -> Self {
+    fn from_columns(c: [u64; META_COLUMNS.len()]) -> Self {
         Self { pack_idx: c[0] as u32, dict_ord: c[1] as u32, frame_id: c[2] as u32, raw_off: c[3] as u32, raw_len: c[4], verdict: c[5] as u32,
             alias_target: c[6] as u32, name_off: c[7], name_len: c[8] as u32, proof_off: c[9], proof_len: c[10] as u32, code_len: c[11] as u32,
-            unwind_len: c[12] as u32, reloc_count: c[13] as u32 }
+            unwind_len: c[12] as u32, reloc_count: c[13] as u32, shared_len: c[14] as u32 }
     }
 
     /// The verdict word: `verdict`'s rank, mode and flags, and `log2(code_align)`.
@@ -537,19 +579,22 @@ impl ColdMeta {
         TierVerdict::decode(&mut WireReader::new(&bytes))
     }
 
-    /// The slot's class and its local checks. A physical slot is an eligible verdict (with its
+    /// The slot's class and its local checks. A physical or shared slot is an eligible verdict (with its
     /// profile generation, 0 when it has none) at a nonempty place in a pack, with code and a
     /// certificate; alias and unselected slots carry only their dictionary row, name and target.
     pub fn class(&self, slot: u32, digest: &ColdDigest, profile_gen: u64, limits: &SlotLimits) -> Result<SlotClass, WireError> {
         require(!digest.sym.is_zero() && !digest.family.is_zero(), "slot identity")?;
         checked_range(self.name_off, self.name_len.into(), limits.names_len, "slot name")?;
-        if self.raw_len != 0 {
-            require(self.alias_target == Self::NO_ALIAS && u64::from(self.pack_idx) < limits.packs && self.code_len > 0 && self.proof_len > 0
+        if self.placed() {
+            require((self.raw_len == 0 || self.shared_len == 0) && self.alias_target == Self::NO_ALIAS && u64::from(self.pack_idx) < limits.packs && self.code_len > 0 && self.proof_len > 0
                 && !digest.object_id.is_zero() && !digest.cert_digest.is_zero(), "physical slot")?;
             checked_range(self.proof_off, self.proof_len.into(), limits.proofs_len, "slot proof")?;
             self.code_align()?;
-            require(self.tier(profile_gen)?.eligible(), "slot verdict")?;
-            return Ok(SlotClass::Physical);
+            let tier = self.tier(profile_gen)?;
+            require(tier.eligible(), "slot verdict")?;
+            if self.raw_len != 0 { return Ok(SlotClass::Physical); }
+            require(tier.rank == crate::TierRank::O3Baseline, "shared slot verdict")?;
+            return Ok(SlotClass::Shared);
         }
         require(profile_gen == 0 && digest.object_id.is_zero() && digest.cert_digest.is_zero(), "unplaced slot")?;
         require((self.pack_idx, self.frame_id, self.raw_off, self.verdict, self.proof_off, self.proof_len, self.code_len, self.unwind_len,
@@ -601,7 +646,7 @@ impl<'a> MetaBlock<'a> {
         u64::from_le_bytes(word)
     }
 
-    fn stored(&self, i: usize) -> [u64; 14] {
+    fn stored(&self, i: usize) -> [u64; META_COLUMNS.len()] {
         core::array::from_fn(|c| self.column(c, i))
     }
 

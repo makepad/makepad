@@ -289,9 +289,18 @@ pub fn owner_loading<T>(ms: u64, mut f: impl FnMut() -> Result<Result<T, FrontBu
     let t0 = std::time::Instant::now();
     let mut writer: Option<crate::preempt::WriterWaiting> = None;
     let mut busy = 0u32;
+    let lease = match crate::domain::current_lease() {
+        Some(id) => Some((id, crate::vfs::source().ok_or("lease inspection needs its source view")?)),
+        None => None,
+    };
+    let mut load = || {
+        let Some((id, source)) = &lease else { return f() };
+        let _view = crate::vfs::bind_source(source.clone());
+        crate::domain::with_lease(*id, &mut f).unwrap_or_else(|| Err("lease ended during inspection".into()))
+    };
     loop {
         let left = ms.saturating_sub(t0.elapsed().as_millis() as u64);
-        match crate::owner::call_within(crate::owner::Class::Program, left, &mut f) {
+        match crate::owner::call_within(crate::owner::Class::Program, left, &mut load) {
             None => return Err(format!("the owner did not take the request in {} s ({})", ms / 1000, crate::owner::serving_note())),
             Some(Err(e)) => return Err(e),
             Some(Ok(Ok(t))) => return Ok(t),
@@ -804,12 +813,15 @@ pub(crate) fn display_key(u: &crate::jit::Unit, key: &crate::jit::FnKey) -> Stri
     }
 }
 
-/// The path inspect gives code it compiles for an agent (probes, eval): a file in this process's
-/// staging folder in the temp dir (its diagnostics name it).
-pub fn staged_path(name: &str) -> String {
+/// Diagnostic path for probe and eval sources. A lease supplies its bytes
+/// to the parser in memory and never stages them in the host's temp directory.
+pub fn staged_path(name: &str, source: &[u8], lease: Option<crate::domain::DomainId>) -> String {
+    if let Some(id) = lease { return format!("<lease-{id}/{name}>"); }
     let dir = std::env::temp_dir().join(format!("relax-probes-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&dir);
-    dir.join(name).to_string_lossy().into_owned()
+    let path = dir.join(name);
+    let _ = std::fs::write(&path, source);
+    path.to_string_lossy().into_owned()
 }
 
 /// A frame of Relax's std / core (by its fn path; the line table of generated std glue can point
@@ -852,6 +864,7 @@ static TIDS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 
 fn tid_index(os_id: u64) -> usize {
     let mut t = TIDS.lock().unwrap_or_else(|e| e.into_inner());
+    #[cfg(not(all(feature = "makepados", makepad_os)))]
     if t.is_empty() {
         let mut all: Vec<u64> = threads::list().iter().map(|x| x.os_id).collect();
         all.sort_unstable();
@@ -1195,11 +1208,24 @@ struct ProvidedReply<'a, 'b> {
 }
 
 pub fn cmd_provided(req: &Req, out: &mut Out) {
-    let Some((query, scope)) = provider(&req.cmd) else { return };
+    if let Some((query, scope)) = provider(&req.cmd) { answer_program(query, scope, req, out); }
+}
+
+/// A routed command must never fall back to another app's registration.
+pub fn domain_command(id: u32, req: &Req, out: &mut Out) -> bool {
+    let provider = PROVIDERS.lock().unwrap_or_else(|e| e.into_inner()).iter()
+        .find(|(cmd, _, scope)| *cmd == req.cmd && scope.domain() == id).map(|p| (p.1, p.2));
+    let Some((query, scope)) = provider else { return false };
+    answer_program(query, scope, req, out);
+    true
+}
+
+fn answer_program(query: ProgramQuery, scope: crate::domain::Callback, req: &Req, out: &mut Out) {
     let mut words = vec![req.cmd.clone()];
     words.extend(req.pos.iter().cloned());
     let line = makepad_remote::app::request_line(&words, &req.kv);
     extern "C" fn sink(p: *const u8, len: usize, ctx: *mut std::ffi::c_void) {
+        let _kept = crate::zone_alloc::kept();
         let reply = unsafe { &mut *(ctx as *mut ProvidedReply) };
         reply.pending.extend_from_slice(unsafe { std::slice::from_raw_parts(p, len) });
         while let Some(nl) = reply.pending.iter().position(|b| *b == b'\n') {
@@ -1325,9 +1351,17 @@ pub fn stop_domain(id: u32) {
 
 fn serve_program_service(endpoint: &makepad_remote::Endpoint, name: &str, version: u32, callbacks: ServiceCallbacks, scope: crate::domain::Callback) {
     let _k = crate::zone_alloc::kept();
-    endpoint.register(
-        name,
-        version,
+    endpoint.register(name, version, program_service(callbacks, scope));
+}
+
+/// Select an individual incarnation. A retained factory stops accepting calls at teardown.
+pub fn domain_service(id: u32, name: &str) -> Option<makepad_remote::endpoint::Factory> {
+    let (_, _, callbacks, scope) = SERVICES.lock().unwrap_or_else(|e| e.into_inner()).iter()
+        .find(|(service, version, _, scope)| service == name && *version == 1 && scope.domain() == id).cloned()?;
+    Some(program_service(callbacks, scope))
+}
+
+fn program_service(callbacks: ServiceCallbacks, scope: crate::domain::Callback) -> makepad_remote::endpoint::Factory {
         std::sync::Arc::new(move |_conn, opened| {
             let channel = std::sync::Arc::new(ServiceChannel { tx: opened.channel.tx(), reason: Mutex::new(None) });
             // one reference for the program (freed by its end call), one kept here
@@ -1335,6 +1369,7 @@ fn serve_program_service(endpoint: &makepad_remote::Endpoint, name: &str, versio
             let active = scope.call(|| {
                 let handle = (callbacks.open)(opened.args.as_ptr(), opened.args.len(), service_sink, for_program);
                 if handle == 0 { return None; }
+                let _kept = crate::zone_alloc::kept();
                 let active = std::sync::Arc::new(ActiveService { scope, callbacks, handle, channel: channel.clone(), closed: Mutex::new(false) });
                 ACTIVE_SERVICES.lock().unwrap_or_else(|e| e.into_inner()).push(active.clone());
                 // Stop can race an open already in flight: it either drains this entry or this
@@ -1352,7 +1387,9 @@ fn serve_program_service(endpoint: &makepad_remote::Endpoint, name: &str, versio
             let ch = opened.channel;
             let service = active.clone();
             { let _k = crate::zone_alloc::kept();
+            let view = crate::vfs::source();
             if let Err(e) = std::thread::Builder::new().name("run-inspect-service".into()).spawn(move || {
+                let _view = view.map(crate::vfs::bind_source);
                 'receive: while let Some(ev) = ch.recv() {
                     match ev {
                         makepad_remote::Event::Data(bytes) => {
@@ -1383,8 +1420,7 @@ fn serve_program_service(endpoint: &makepad_remote::Endpoint, name: &str, versio
             }
             }
             Ok(())
-        }),
-    );
+        })
 }
 
 /// The program registers the service `name` (makepad-platform: `frames`): the host serves it on
@@ -1483,8 +1519,6 @@ pub(crate) unsafe fn reset_statics() {
     flightrec::reset_statics();
     heap::reset_statics();
     instrument::reset_statics();
-    patches::reset_statics();
-    probes::reset_statics();
     pstream::reset_statics();
     remarks::reset_statics();
     tierlog::reset_statics();

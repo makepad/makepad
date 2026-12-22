@@ -8,7 +8,10 @@
 # and print the cold run's result, and each after the cold one prelink the image the run before it
 # recorded; no run may report a slot without an identity or drop the startup image (the guard of a
 # broken image).
+# The startup prelink is the legacy stores' (RELAX_POOL_BACKEND=v1, the default here); with
+# RELAX_POOL_BACKEND=v2 (the pool, which has no such image) the runs are held to everything else.
 # Prints "cache_warm_edit_ids: ok" or "cache_warm_edit_ids: FAILED ...".
+export RELAX_POOL_BACKEND=${RELAX_POOL_BACKEND:-v1}
 H=$(cd "$(dirname "$0")" && pwd)
 R=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
 C=$(mktemp -d "${TMPDIR:-/tmp}/tmp.XXXXXXXXXX")
@@ -30,7 +33,7 @@ for step in "" "" "" "line 1" "host 1" "line 2" "closure+" "host 2" "line 3" "mo
     bad="$bad run$k(${step:-warm}) exit $rc: $(grep -m1 -E "has no identity|startup image dropped|segfault|panicked|error|result" "$C/run$k.log" "$C/run$k.out" | cut -c1-200);"
   fi
   # (every run after the cold one starts from the image the run before it recorded)
-  if [ $k -gt 1 ] && ! grep -qE "prelinked [1-9][0-9]* startup slots" "$C/run$k.log"; then bad="$bad run$k(${step:-warm}) prelinked no startup slots;"; fi
+  if [ $RELAX_POOL_BACKEND = v1 ] && [ $k -gt 1 ] && ! grep -qE "prelinked [1-9][0-9]* startup slots" "$C/run$k.log"; then bad="$bad run$k(${step:-warm}) prelinked no startup slots;"; fi
   [ -n "$WF_LOG" ] && grep -E "prelinked|identities decoded|startup image of|startup manifest" "$C/run$k.log" | sed "s/^/run$k(${step:-warm}): /"
 done
 if [ -z "$bad" ]; then echo "cache_warm_edit_ids: ok"; else echo "cache_warm_edit_ids: FAILED$bad"; fi

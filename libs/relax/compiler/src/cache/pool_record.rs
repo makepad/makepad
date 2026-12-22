@@ -95,6 +95,7 @@ struct Names {
     statics: FxHashMap<(DefId, bool), Id>,
     pending: Vec<PendingImage>,
     queued: FxHashMap<Id, u32>,
+    baked: pool_data::BakedRefs,
     images: Images,
     /// Function symbols needed by measured reads or captured initializers.
     pending_bindings: FxHashSet<Id>,
@@ -886,6 +887,7 @@ impl FrozenImage {
         // Its validation and encoding need no slot or certificate rows.
         let streamed = image.checked.placed.is_some();
         let initializers = &image.data;
+        let baked = &image.checked.baked;
         let data_rows = move || {
             let mut start = counts.map(|_| std::time::Instant::now());
             if objects.len() != initializers.len() { return Err("pool initializer count".into()); }
@@ -939,7 +941,7 @@ impl FrozenImage {
                 Ok::<_, String>(table)
             })?;
             let metadata_ms = lap_ms(&mut start);
-            pool_data::DataGraph::check_publication(records, symbols).map_err(|e| e.to_string())?;
+            pool_data::DataGraph::check_publication(records, symbols, baked).map_err(|e| e.to_string())?;
             let graph_ms = lap_ms(&mut start);
             Ok::<_, String>((rows, metadata_ms, graph_ms))
         };
@@ -1827,7 +1829,7 @@ impl CaptureDict for Dictionary<'_> {
         }
     }
 
-    fn storage_symbol(&self, desc: &Desc) -> bool { stored_by(desc).is_some() }
+    fn storage_symbol(&self, desc: &Desc) -> bool { desc.storage().is_some() }
 
     fn storage_reads(&self, owner: Id, symbols: &[(Id, Desc)], reads: &mut pool_cert::CertBuilder)
         -> Result<(), pool_capture::CaptureError> {
@@ -1835,13 +1837,13 @@ impl CaptureDict for Dictionary<'_> {
         use pool_capture::CaptureError;
         self.take_images().map_err(CaptureError::Initializer)?;
         let mut names = self.names.borrow_mut();
-        let Names { images, symbols: descriptors, pending_bindings, .. } = &mut **names;
+        let Names { images, symbols: descriptors, pending_bindings, baked, .. } = &mut **names;
         let desktop = self.u.cache_target_only && self.recorder.target.is_none();
         let mut todo: Vec<_> = symbols.iter().map(|(key, desc)| (*key, std::borrow::Cow::Borrowed(desc), true)).collect();
         let mut seen = FxHashSet::default();
         while let Some((key, desc, direct)) = todo.pop() {
             let desc = desc.as_ref();
-            let Some(id) = stored_by(desc) else {
+            let Some(id) = desc.storage() else {
                 if let Desc::Thunk(slot) = desc {
                     reads.read(ReadKind::AddressTaken, Subject::Code(*slot), Id::ZERO, Fact::Bool(true));
                 }
@@ -1850,6 +1852,18 @@ impl CaptureDict for Dictionary<'_> {
                 }
                 continue;
             };
+            if let Some(old) = baked.get(&id) {
+                let row = old.row;
+                let layout = pool_cert::key_of(b"relax-layout-v1", &[&id.0, &row.size.to_le_bytes(), &row.align.to_le_bytes()]);
+                if direct && old.vtable {
+                    reads.read(ReadKind::VtableMaker, Subject::Code(owner), id, Fact::Digest(layout));
+                }
+                if seen.insert(id) {
+                    reads.read(ReadKind::Layout, Subject::Key(id), Id::ZERO, Fact::Digest(layout));
+                    reads.read(ReadKind::ConstReader, Subject::Key(id), key, Fact::Digest(row.init_digest));
+                }
+                continue;
+            }
             let image = images.get(&id).map_err(CaptureError::Wire)?.ok_or(CaptureError::NoIdentity("object image"))?;
             if image.meta.const_copy(desc) {
                 reads.read(ReadKind::ConstReader, Subject::Key(id), key, Fact::Digest(pool_pack::digest(&image.bytes)));
@@ -1903,7 +1917,18 @@ impl Dictionary<'_> {
         if let Some(&old) = names.queued.get(&id) {
             if old != sym { return Err(invalid("conflicting storage")); }
         } else {
-            names.pending.push(PendingImage { id, root, sym, tls });
+            let images = self.u.hydrate.pool_bridge().and_then(|b| b.boot.storage.images.as_ref());
+            let prior = images.map(|g| g.baked(id)).transpose()?.flatten();
+            if let Some(row) = prior {
+                let start = self.u.syms.addr(Sym::new(sym));
+                if !tls && names.placed.get(&start).is_none_or(|(placed, _)| *placed != id) {
+                    return Err(invalid("changed baked address"));
+                }
+                let vtable = matches!(self.u.syms.kind_ref(sym), Some(SymKind::Data(i)) if self.u.syms.is_vtable_obj(*i));
+                names.baked.insert(id, pool_data::BakedRef { row, vtable });
+            } else {
+                names.pending.push(PendingImage { id, root, sym, tls });
+            }
             names.queued.insert(id, sym);
         }
         Ok(())
@@ -2132,6 +2157,16 @@ impl Dictionary<'_> {
             return self.allocation(Writable::Object(sym));
         }
         if let Some(&id) = self.names.borrow().objects.get(&sym) { return Ok(id); }
+        let placed = self.names.borrow().placed.get(&start).map(|p| p.0);
+        if let Some(id) = placed {
+            if let Some(g) = self.u.hydrate.pool_bridge().and_then(|b| b.boot.storage.images.as_ref()) {
+                if g.baked(id)?.is_some() {
+                    self.queue(id, id, sym, false)?;
+                    self.names.borrow_mut().objects.insert(sym, id);
+                    return Ok(id);
+                }
+            }
+        }
         // A front can encode initialized literals. Traversing an unknown
         // pointer graph may require the owner's writable storage identities.
         if self.front && !syms.is_pure_ro_bytes(i, |_| false) {
@@ -4106,6 +4141,7 @@ impl PoolRecorder {
         };
         let mut symbols = FxHashMap::default();
         let mut used = BTreeMap::new();
+        let mut baked = pool_data::BakedRefs::default();
         let mut todo = Vec::new();
         let mut makers: FxHashMap<Id, BTreeSet<Id>> = FxHashMap::default();
         let (mut baseline, mut pgo) = (0, 0);
@@ -4164,7 +4200,12 @@ impl PoolRecorder {
         while let Some(sym) = todo.pop() {
             let desc = &symbols[&sym];
             if let Some(slot) = code_slot(desc) { include(slot_of(slot)?); }
-            let Some(id) = stored_by(desc) else { continue };
+            let Some(id) = desc.storage() else { continue };
+            if let Some(old) = source.read(|names| names.baked.get(&id).copied()) {
+                if !delta { return Err("baked reference requires its launch image".into()); }
+                baked.insert(id, old);
+                continue;
+            }
             let std::collections::btree_map::Entry::Vacant(entry) = used.entry(id) else { continue };
             let image = source.read(|names| names.images.get(&id).map(|image| image.map(|v| v.into_owned())))
                 .map_err(|e| e.to_string())?.ok_or("pool data without an image")?;
@@ -4402,6 +4443,7 @@ impl PoolRecorder {
         if source.turn(|u, _| u.prog.has_edit_versions()) { return Err("stale target launch".into()); }
         let mut image = TargetPool { abi: self.facts.abi, recipe, bindings: Vec::new(), checked: Default::default(),
             functions: bodies.values().cloned().collect(), data };
+        image.checked.baked = baked;
         image.checked.global = self.graph.as_ref().map(|g| g.global);
         if verbose {
             eprintln!("relax pool: freeze ms bodies {bodies_ms:.1}, data {data_ms:.1}, roots {roots_ms:.1}, labels {identities_ms:.1}, symbols {:.1}", lap());
@@ -4417,15 +4459,6 @@ impl PoolRecorder {
 fn code_slot(desc: &Desc) -> Option<&Id> {
     match desc {
         Desc::Thunk(slot) | Desc::TierRec { slot, .. } => Some(slot),
-        _ => None,
-    }
-}
-
-/// The object a symbol is stored in.
-fn stored_by(desc: &Desc) -> Option<Id> {
-    match desc {
-        Desc::Data(id) | Desc::Static(id) | Desc::StaticAddr(id) | Desc::Rw(id) | Desc::Made(id) => Some(*id),
-        Desc::ThreadLocal(t) => Some(t.initializer),
         _ => None,
     }
 }
@@ -4981,14 +5014,14 @@ mod pool_tests {
                     for j in if reverse { [0, 1, 3, 2] } else { [0, 1, 2, 3] } {
                         let sym = [parent, global, tls, backing][j];
                         dict.note_fn_sym(owner, crate::jit::tier::O1, j as u64, sym.id);
-                        ids[i][j] = stored_by(&dict.describe(&u, sym).unwrap().0).unwrap();
+                        ids[i][j] = dict.describe(&u, sym).unwrap().0.storage().unwrap();
                     }
                     dict.take_images().unwrap();
                 }
                 let edge = |id: Id, i: usize| {
                     let r = record::DataRecord::decode(names.images.bytes(&id).unwrap()).unwrap();
                     let key = r.syms.get(r.relocs.get(i).unwrap().local as usize).unwrap();
-                    stored_by(&names.symbols.get(&key).unwrap().unwrap()).unwrap()
+                    names.symbols.get(&key).unwrap().unwrap().storage().unwrap()
                 };
                 assert_eq!(ids[0][1..], ids[1][1..], "static and TLS identities are shared across callers");
                 assert_ne!(ids[0][2], ids[0][3]);
@@ -5200,7 +5233,7 @@ mod pool_tests {
         isolated_test!(native_capture_preserves_inline_sources_aliases_and_launch_multiplicity);
         use crate::gate::{CodeDigest, Dg};
         use crate::jit::Callee;
-        use record::{DiagKind, FnName, ReloadKind, StampedFnRecord};
+        use record::{DiagKind, ReloadKind, StampedFnRecord};
         let source = "#![no_std]\npub fn leaf(x:u64)->u64{(x^7)/x}\npub fn same(x:u64)->u64{(x^7)/x}\npub fn main(){let _x=leaf(9);}";
         crate::borrowck::lazy::disable_gandalf();
         let anchors = crate::dirs::Anchors::of(&[("ws", std::env::temp_dir().to_str().unwrap())], &crate::std_dir());
@@ -5329,10 +5362,9 @@ mod pool_tests {
         let body = captured.record().unwrap();
         let entries = body.diag_entries().unwrap().collect::<Vec<_>>();
         assert_eq!(entries.iter().map(|e| e.kind).collect::<Vec<_>>(),
-            [DiagKind::FnName, DiagKind::PcSource, DiagKind::InlineFrames, DiagKind::ReloadDeps]);
-        assert_eq!(FnName::decode(entries[0].bytes).unwrap().0, "main");
+            [DiagKind::PcSource, DiagKind::InlineFrames], "the page has the name, the certificate the edges");
         let mut rows = Vec::new();
-        for entry in &entries[1..3] { entry.visit_sources(&body, |row| rows.push(row)).unwrap(); }
+        for entry in &entries { entry.visit_sources(&body, |row| rows.push(row)).unwrap(); }
         assert_eq!(rows.len(), 2);
         assert!(rows[0].path.ends_with(".rs"));
         assert_eq!(rows[0].path, rows[1].path);
@@ -5344,9 +5376,9 @@ mod pool_tests {
         let paths: Vec<_> = pool.bindings.iter().map(|b| relax_pool_wire::index::Identity::decode(&b.identity).unwrap())
             .filter(|row| row.tag == dictionary::FILE).map(|row| (row.namespace, row.payload)).collect();
         assert_eq!(paths, [(file, crate::vfs::normalize_path(rows[0].path).as_bytes())]);
-        let deps = body.reload_deps().unwrap();
+        let deps = captured.certificate().unwrap().reload_deps(captured.sym);
         for kind in [ReloadKind::Inlined, ReloadKind::RetainedCopy, ReloadKind::Nounwind, ReloadKind::Nocapture, ReloadKind::SummaryFile, ReloadKind::IpSummary] {
-            assert!(deps.0.iter().any(|d| d.kind == kind), "{kind:?}");
+            assert!(deps.iter().any(|d| d.kind == kind), "{kind:?}");
         }
         let mut corrupt = captured.bytes.to_vec();
         *corrupt.last_mut().unwrap() ^= 1;

@@ -978,25 +978,7 @@ impl<'a> Lcx<'a> {
                 };
                 self.emit(Inst::IBin(iop, it, d, a, b));
                 if self.overflow_checks && matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul) {
-                    let overflow = if op == BinOp::Mul {
-                        if it.bits < 64 {
-                            let full = self.ibin(IOp::Mul, it.signed, a, b);
-                            self.icmp(Cond::Ne, false, full, d)
-                        } else {
-                            let high = self.ibin(IOp::MulHi, it.signed, a, b);
-                            let expected = if it.signed {
-                                let shift = self.iconst(63);
-                                self.ibin(IOp::Shr, true, d, shift)
-                            } else { self.iconst(0) };
-                            self.icmp(Cond::Ne, false, high, expected)
-                        }
-                    } else if it.signed {
-                        self.signed_overflow(op, a, b, d)
-                    } else if op == BinOp::Add {
-                        self.icmp(Cond::Lt, false, d, a)
-                    } else {
-                        self.icmp(Cond::Lt, false, a, b)
-                    };
+                    let overflow = self.bin_overflow(op, it, a, b, d);
                     self.overflow_assert(overflow, arithmetic_overflow_message(op));
                 }
                 d
@@ -1088,6 +1070,29 @@ impl<'a> Lcx<'a> {
         self.switch(bad);
         self.panic_here(message);
         self.switch(ok);
+    }
+
+    /// Overflow of a word-sized, already truncated arithmetic result.
+    pub(super) fn bin_overflow(&mut self, op: BinOp, it: IntTy, a: VReg, b: VReg, d: VReg) -> VReg {
+        if op == BinOp::Mul {
+            if it.bits < 64 {
+                let full = self.ibin(IOp::Mul, it.signed, a, b);
+                self.icmp(Cond::Ne, false, full, d)
+            } else {
+                let high = self.ibin(IOp::MulHi, it.signed, a, b);
+                let expected = if it.signed {
+                    let shift = self.iconst(63);
+                    self.ibin(IOp::Shr, true, d, shift)
+                } else { self.iconst(0) };
+                self.icmp(Cond::Ne, false, high, expected)
+            }
+        } else if it.signed {
+            self.signed_overflow(op, a, b, d)
+        } else if op == BinOp::Add {
+            self.icmp(Cond::Lt, false, d, a)
+        } else {
+            self.icmp(Cond::Lt, false, a, b)
+        }
     }
 
     pub(super) fn signed_overflow(&mut self, op: BinOp, a: VReg, b: VReg, result: VReg) -> VReg {

@@ -329,6 +329,8 @@ pub mod ctfe;
 mod ctfe_twin;
 mod valtrees;
 pub mod syms;
+// hardware AES-GCM a program finds by name (jit/link.rs loader_symbol)
+mod host_syms;
 #[cfg_attr(not(feature = "cross-backends"), path = "aot/native_only.rs")]
 pub mod wasm_export;
 #[cfg(feature = "cross-backends")]

@@ -166,18 +166,25 @@ fn iterator_arg<'a>(tcx: &Tcx, block: &'a BasicBlockData) -> Option<&'a Operand>
     args.first()
 }
 
-/// Integer Range::next advances only start. Its end survives a unique borrow
-/// chain feeding next, provided the iterator is never overwritten.
-pub(crate) fn stable_range_ends(tcx: &Tcx, body: &Body) -> HashSet<Local> {
+/// The field `next` leaves alone in an integer `Range` (its end) or a `ChunksExact` (its chunk size).
+pub(crate) fn stepped_iterator(prog: &Program, tcx: &Tcx, ty: crate::types::TyId) -> Option<u32> {
+    let TyKind::Adt(d, args, _) = *tcx.tys.kind(ty) else { return None };
+    if tcx.lang_items.get(LangItem::Range) == Some(d) {
+        return tcx.tys.list(args).first().is_some_and(|&t| matches!(tcx.tys.kind(t), TyKind::Int(_))).then_some(1);
+    }
+    (prog.name(d) == "ChunksExact" && prog.def_path(d) == "core::slice::iter::ChunksExact").then_some(2)
+}
+
+/// The iterators whose `stepped_iterator` field survives a unique borrow chain feeding `next`:
+/// they are never overwritten.
+pub(crate) fn stable_iterators(prog: &Program, tcx: &Tcx, body: &Body) -> HashSet<Local> {
     let mut stable = HashSet::default();
     let mut accesses = None;
     for (i, block) in body.basic_blocks.iter().enumerate() {
         let Some(arg) = iterator_arg(tcx, block) else { continue };
         let access = accesses.get_or_insert_with(|| Accesses::new(body));
         let Some(iter) = access.iterator_local(body, BasicBlock(i as u32), arg) else { continue };
-        let TyKind::Adt(d, args, _) = tcx.tys.kind(body.local_decls.ty(iter)) else { continue };
-        if tcx.lang_items.get(LangItem::Range) != Some(*d)
-            || !tcx.tys.list(*args).first().is_some_and(|&t| matches!(tcx.tys.kind(t), TyKind::Int(_))) { continue; }
+        if stepped_iterator(prog, tcx, body.local_decls.ty(iter)).is_none() { continue; }
         if body.local_decls.kind(iter) == LocalKind::Arg {
             if access.writes(iter).next().is_some() { continue; }
         } else {

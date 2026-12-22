@@ -79,6 +79,11 @@ relax-api = { workspace = true }
 # the global function pool's wire contract, shared with MakepadOS (cache.rs PoolBackendMode)
 relax-pool-wire = { workspace = true, features = ["alloc"] }
 
+[dev-dependencies]
+# the hardware AES engine host_syms.rs lends programs (os/jit_host/src/apple_aes.rs) tests itself
+# against the portable one
+makepad-os-net = { path = "../../../os/net" }
+
 [features]
 default = ["cross-backends"]
 cross-backends = ["relax-backend/cross-backends"]

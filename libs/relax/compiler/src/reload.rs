@@ -99,7 +99,7 @@ pub(crate) use transaction::{apply_full};
 pub(crate) use landing::{mark_unit_suspect, unit_suspect, realtime_disarmed, set_pinned, pinned, hold_landing, take_landing, release_landing, landing_held};
 pub(crate) use domain_inputs::{domain_loaded, watch_kick, DockGate};
 pub(crate) use patched::{told_resources, UNVERIFIED_PATCHES, unverified_why, PendingPatch, settle_verdicts};
-pub(crate) use restart::{running_old_code, update_failed_at_call, recover_compile_ice, restart_begins, next_run_env, carry_restore, offer_restart, RESTART_CONFIRMED, check_failed_pending, patch_verified_event, patch_refused_event};
+pub(crate) use restart::{needs_landing_check, running_old_code, update_failed_at_call, recover_compile_ice, restart_begins, next_run_env, carry_restore, offer_restart, RESTART_CONFIRMED, check_failed_pending, patch_verified_event, patch_refused_event};
 #[cfg(unix)]
 pub(crate) use restart::{hand_over, hand_back, NATIVE_RECEIPTS, restart_state_file};
 // (restart_parent.rs's Unix request, and the Unix tests)
@@ -207,8 +207,7 @@ pub struct Outcome {
     pub deferred: Vec<u32>,
 }
 
-/// An installed patch group's undo record: the file versions it made current and the const
-/// values it replaced.
+/// The program state and dependencies to restore with an installed patch group's old code.
 pub struct Undo {
     pub group: u32,
     /// (running file index before, after) per edited file
@@ -232,6 +231,8 @@ pub struct Undo {
     traits: Vec<(usize, Vec<DefId>)>,
     /// the fns the edit declared again (a type their signature names moved)
     redeclared: Vec<DefId>,
+    /// Reverse inline edges removed when rebuilding the group and rebinding its closures.
+    copies_before: Vec<(u32, Vec<u32>)>,
     /// SPCS: (alias, the exemplar whose code it ran) of the aliases the patch built their own
     /// code: a rollback makes them aliases again while that exemplar's code may still run
     pub detached_aliases: Vec<(u32, u32)>,

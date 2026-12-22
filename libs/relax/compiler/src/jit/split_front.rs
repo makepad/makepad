@@ -53,7 +53,7 @@ impl PoolIdentities {
     // A name miss can load skipped modules between sparse CodeDB appends.
     // Restore those files in their original order before numbering the next
     // batch. A changed or ambiguous module cannot reuse installed identities.
-    fn restore_modules(&self, prog: &mut Program, types: &mut Tcx, end: usize) -> Result<(), String> {
+    fn restore_modules(&self, prog: &mut Program, types: &mut Tcx, runtime: &crate::codedb::DemandRuntime, end: usize) -> Result<(), String> {
         let start = prog.files.len();
         let first = prog.defs.len();
         while prog.files.len() < end {
@@ -77,6 +77,7 @@ impl PoolIdentities {
             let defs: Vec<_> = (first as u32..prog.defs.len() as u32).map(DefId).collect();
             let errors = types.collect_loaded(prog, &defs, &visible);
             if let Some(error) = errors.into_iter().next() { return Err(error); }
+            runtime.refresh(prog, types);
             types.forget_error_signatures();
         }
         Ok(())
@@ -160,12 +161,12 @@ impl HydrateGate {
             std::mem::swap(&mut types.tys, &mut saved.types);
             std::mem::swap(&mut types.coroutines, &mut saved.coroutines);
             for (before, file, roots) in &replay.appended {
-                saved.restore_modules(&mut prog, &mut types, *before)?;
+                saved.restore_modules(&mut prog, &mut types, &runtime, *before)?;
                 let selection = runtime.select_batch(file.as_deref(), roots.iter().cloned(), cancel, &|| Ok::<_, String>(()))?;
                 runtime.extend(&mut prog, &mut types, selection, cancel)?;
                 if prog.session.options.verbose { eprintln!("relax pool: replay step {} defs {} files", prog.defs.len(), prog.files.len()); }
             }
-            saved.restore_modules(&mut prog, &mut types, saved.paths.len())?;
+            saved.restore_modules(&mut prog, &mut types, &runtime, saved.paths.len())?;
             if prog.defs.len() != saved.defs || prog.file_paths != saved.paths || prog.file_crate != saved.crates {
                 return Err(format!("CodeDB replay changed the running projection ({} of {} defs, {} of {} files)",
                     prog.defs.len(), saved.defs, prog.files.len(), saved.paths.len()));
@@ -703,9 +704,9 @@ pub(super) unsafe fn split_upgrade(up: *mut Unit, id: u32) -> Option<Prep> {
     let depth0 = BUILD_STACK.try_with(|s| s.borrow().len()).unwrap_or(0);
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| prepare_rir_from(up, id, true, lowered, RirMode::Normal)));
     if r.is_err() {
-        let open: Vec<u32> = BUILD_STACK.try_with(|s| s.borrow()[depth0.min(s.borrow().len())..].to_vec()).unwrap_or_default();
-        for x in open.into_iter().rev() {
-            end_build(up, x);
+        let open: Vec<(usize, u32)> = BUILD_STACK.try_with(|s| s.borrow()[depth0.min(s.borrow().len())..].to_vec()).unwrap_or_default();
+        for (unit, x) in open.into_iter().rev() {
+            end_build(unit as *mut Unit, x);
         }
     }
     end_build(up, id);
@@ -731,9 +732,9 @@ pub(super) unsafe fn split_normal(up: *mut Unit, id: u32) -> Option<Prep> {
     let depth0 = BUILD_STACK.try_with(|s| s.borrow().len()).unwrap_or(0);
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| prepare_rir_from(up, id, true, None, RirMode::Normal)));
     if r.is_err() {
-        let open: Vec<u32> = BUILD_STACK.try_with(|s| s.borrow()[depth0.min(s.borrow().len())..].to_vec()).unwrap_or_default();
-        for x in open.into_iter().rev() {
-            end_build(up, x);
+        let open: Vec<(usize, u32)> = BUILD_STACK.try_with(|s| s.borrow()[depth0.min(s.borrow().len())..].to_vec()).unwrap_or_default();
+        for (unit, x) in open.into_iter().rev() {
+            end_build(unit as *mut Unit, x);
         }
     }
     end_build(up, id);
@@ -785,9 +786,9 @@ pub(super) unsafe fn split_front_as(up: *mut Unit, id: u32, mode: RirMode) -> Re
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| prepare_rir_from(up, id, true, None, mode)));
     drop(scope);
     if r.is_err() {
-        let open: Vec<u32> = BUILD_STACK.try_with(|s| s.borrow()[depth0.min(s.borrow().len())..].to_vec()).unwrap_or_default();
-        for x in open.into_iter().rev() {
-            end_build(up, x);
+        let open: Vec<(usize, u32)> = BUILD_STACK.try_with(|s| s.borrow()[depth0.min(s.borrow().len())..].to_vec()).unwrap_or_default();
+        for (unit, x) in open.into_iter().rev() {
+            end_build(unit as *mut Unit, x);
         }
         let _ = BUILD_CHILD.try_with(|c| c.borrow_mut().truncate(child0 + 1));
     }
@@ -1579,7 +1580,7 @@ pub(super) const WANT_ROUNDS: usize = 4;
 /// take_lowered_ahead). False: nothing to take (not a plain instance, or lowering ahead refused
 /// it: a trait shim, a provided crate's function). What its lowering finds unevaluated (constants,
 /// statics, a body's promoted constants) goes to the owner, which evaluates it (rule I-PURE:
-/// const_drain, this thread holding nothing while it waits), and the front is made again. Every
+/// const_drain_front, this thread holding nothing while it waits), and the front is made again. Every
 /// path to a build's front comes here: no build gives up on a value only the owner can make.
 pub(super) fn prefront_slot(front: &FrontShared, id: u32) -> bool {
     if owner::is_owner() {
@@ -1594,7 +1595,7 @@ pub(super) fn prefront_slot(front: &FrontShared, id: u32) -> bool {
         if want_notes() == noted {
             return false;
         }
-        owner::call(owner::Class::Job, const_drain);
+        owner::call(owner::Class::Job, || const_drain_front(front));
     }
     false
 }

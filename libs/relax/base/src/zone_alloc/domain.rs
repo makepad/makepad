@@ -31,6 +31,14 @@ struct RegisteredAllocator {
     heap: *const Heap,
 }
 
+/// The entries of a program allocator whose code has ended: no call runs.
+const ENDED: ProgramAllocator = {
+    unsafe extern "C" fn alloc(_: usize, _: usize, _: usize, _: bool, _: *mut *mut u8) -> bool { false }
+    unsafe extern "C" fn dealloc(_: usize, _: *mut u8, _: usize, _: usize) -> bool { false }
+    unsafe extern "C" fn outside(_: usize, _: *mut u8, _: usize, _: usize) -> ! { std::process::abort() }
+    ProgramAllocator { ctx: 0, alloc, dealloc, outside }
+};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct MapRange {
     addr: usize,
@@ -252,9 +260,14 @@ pub struct DomainHeap {
     inner: Arc<Heap>,
 }
 /// Backing storage kept alive by the domain and by outstanding owner leases.
+///
+/// The first region's record is leaked, one per domain: a thread can still name the heap (its
+/// thread-local, or what a scoped entry saved) after its memory went, and must read that it did.
 pub struct Heap {
-    arena: Box<Arena>,
+    arena: &'static Arena,
     program: Option<RegisteredAllocator>,
+    /// What the regions route through once the domain is gone with threads still inside.
+    ended: RegisteredAllocator,
     pa_active: AtomicBool,
     statics: (usize, usize),
     maps_len: AtomicUsize,
@@ -669,11 +682,12 @@ impl DomainHeap {
     /// reserved exclusively for this domain and stay mapped through that drain. With None
     /// there are no additional requirements.
     pub unsafe fn new(program: Option<ProgramAllocator>, statics: (usize, usize)) -> Option<Box<Self>> {
-        let arena = Arena::create()?;
+        let arena: &'static Arena = Box::leak(Arena::create()?);
         let heap = Box::new(Self {
             inner: Arc::new_cyclic(|owner| Heap {
                 arena,
                 program: program.map(|entries| RegisteredAllocator { entries, heap: owner.as_ptr() }),
+                ended: RegisteredAllocator { entries: ENDED, heap: owner.as_ptr() },
                 pa_active: AtomicBool::new(program.is_some()),
                 statics,
                 maps_len: AtomicUsize::new(0),
@@ -811,12 +825,29 @@ impl Drop for DomainHeap {
         while Arc::strong_count(&self.inner) != 1 {
             std::thread::yield_now();
         }
+        // A thread still inside reads the arena on its next allocation or free. The heap then
+        // stays for it, unregistered, until the last one leaves. Its program allocator goes with
+        // the domain, so the regions stop calling it first.
+        let arena = self.inner.arena;
+        if self.inner.program.is_some() {
+            for r in arena.regions() {
+                if !r.program.load(Ordering::Acquire).is_null() {
+                    r.program.store(std::ptr::from_ref(&self.inner.ended).cast_mut().cast(), Ordering::Release);
+                }
+            }
+        }
+        let inside = unsafe { arena.disown(Arc::into_raw(self.inner.clone())) };
+        if inside != 0 {
+            eprintln!("relax: an ended domain's heap stays mapped: {inside} thread(s) are still inside it, the last to leave frees it");
+        }
     }
 }
 
 impl Drop for Heap {
     fn drop(&mut self) {
         if super::arenas_closed() { return; }
+        // SAFETY: the last reference is gone, and with it the last thread inside.
+        unsafe { self.arena.unmap() };
         let maps = self.maps.get_mut();
         unsafe {
             for r in maps.slice() {
@@ -2014,6 +2045,58 @@ mod tests {
         // live blocks share a few chunks and the emptied ones sit on the bounded warm list
         let committed = heap.stats().1;
         assert!(committed <= 64 << 20, "ended threads kept their chunks: {} MB committed", committed >> 20);
+    }
+
+    /// A thread of the process that a run's end does not wait for (a remote connection's reader)
+    /// is still inside the run's heap when that goes, and frees and allocates on through the next
+    /// run. The heap's memory waits for it to leave, and nothing it still names dangles.
+    #[test]
+    fn a_heap_outlives_the_thread_a_restart_leaves_inside_it() {
+        use std::sync::mpsc::channel;
+        symbol(b"relax_alloc");
+        enum Turn { Enter(usize), Restore(usize), Stay }
+        let new = || unsafe { DomainHeap::new(None, (0, 0)) }.unwrap();
+        let at = |heap: &DomainHeap| heap as *const DomainHeap as usize;
+        let (to_host, asked) = channel::<Turn>();
+        let (answer, answered) = channel::<usize>();
+        // every turn frees a native block, as the reader does with a message, and one of the heap
+        // the thread is in; the answer names that heap
+        let host = std::thread::spawn(move || for turn in asked {
+            unsafe {
+                match turn {
+                    Turn::Enter(heap) => enter(heap as *const DomainHeap),
+                    Turn::Restore(saved) => restore(saved as *const ()),
+                    Turn::Stay => {}
+                }
+                let native = Layout::from_size_align_unchecked(300, 8);
+                let n = System.alloc(native);
+                assert!(!dealloc_layout(n, native), "a native block is the system heap's");
+                System.dealloc(n, native);
+                let p = program_alloc(300, 8);
+                std::ptr::write_bytes(p, 7, 300);
+                program_dealloc(p, 300, 8);
+            }
+            answer.send(current() as usize).unwrap();
+        });
+        let turn = |turn| { to_host.send(turn).unwrap(); answered.recv().unwrap() };
+
+        let first = new();
+        let (first_memory, first_arena) = (Arc::downgrade(&first.inner), raw(&*first) as usize);
+        assert_eq!(turn(Turn::Enter(at(&first))), first_arena);
+        drop(first);
+        assert_eq!(first_memory.strong_count(), 1, "the heap stays for the thread inside it");
+        let second = new();
+        let (second_memory, second_arena) = (Arc::downgrade(&second.inner), raw(&*second) as usize);
+        for _ in 0..3 { assert_eq!(turn(Turn::Stay), first_arena); }
+        assert_eq!(turn(Turn::Enter(at(&second))), second_arena);
+        assert_eq!(first_memory.strong_count(), 0, "it goes with the last thread inside");
+        assert_eq!(turn(Turn::Restore(first_arena)), 0, "a heap that went takes no thread back in");
+        // a heap nobody is inside goes with its owner
+        drop(second);
+        assert_eq!(second_memory.strong_count(), 0);
+        assert_eq!(turn(Turn::Restore(second_arena)), 0);
+        drop(to_host);
+        host.join().unwrap();
     }
 
     #[test]

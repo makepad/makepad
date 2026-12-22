@@ -12,20 +12,40 @@ pub struct History {
     pub path: PathBuf,
     cold: [f64; 6],
     warm: [f64; 6],
+    /// the cold and the warm budgets are a measured run's, not the defaults
+    measured: [bool; 2],
 }
 
+/// How far each measured run moves a measured budget towards its own durations.
+const BLEND: f64 = 0.5;
+
 impl History {
-    pub fn load(path: PathBuf) -> Self {
+    /// The app's timings (`key`: its name's hash). A pool boot keeps its own, beside the
+    /// window's remembered geometry: it never reads the legacy cache, and its phases take
+    /// other times than a legacy boot's.
+    pub fn of_app(key: u64) -> Self {
+        let pool = PoolBackendMode::selected() == PoolBackendMode::PoolV2;
+        let path = if pool {
+            relax_compiler::dirs::relax_dir().join("windows").join(format!("{key:016x}.pool.timings"))
+        } else {
+            relax_compiler::dirs::cache_dir().join("boot").join(format!("{key:016x}.timings"))
+        };
+        Self::load(path, pool)
+    }
+
+    fn load(path: PathBuf, pool: bool) -> Self {
         let mut history = Self {
             path,
-            cold: [1.0; 6],
-            warm: [1.0; 6],
+            // Initial budgets in seconds. Most cold installs happen after main starts; a warm
+            // pool boot links, with the frontend skipped, and then draws.
+            cold: [1.0, 2.0, 1.0, 2.0, 1.0, 10.0],
+            warm: if pool { [0.05, 0.1, 0.05, 0.05, 0.8, 0.3] } else { [0.4, 0.2, 0.1, 0.3, 0.2, 1.0] },
+            measured: [false; 2],
         };
-        if PoolBackendMode::selected() == PoolBackendMode::PoolV2 { return history; }
         if let Ok(text) = std::fs::read_to_string(&history.path) {
             let mut lines = text.lines();
             if lines.next() == Some("relax-boot-timings 1") {
-                for dst in [&mut history.cold, &mut history.warm] {
+                for (dst, measured) in [&mut history.cold, &mut history.warm].into_iter().zip(&mut history.measured) {
                     if let Some(values) = lines.next().and_then(|line| {
                         let v: Vec<f64> = line
                             .split_whitespace()
@@ -38,19 +58,33 @@ impl History {
                             .then_some(v)
                     }) {
                         *dst = values;
+                        *measured = true;
                     }
                 }
             }
         }
         history
     }
-    pub fn record(&mut self, warm: bool, durations: [f64; 6]) -> String {
-        *if warm { &mut self.warm } else { &mut self.cold } = durations;
-        format!(
-            "relax-boot-timings 1\n{}\n{}\n",
-            self.cold.map(|v| v.to_string()).join(" "),
-            self.warm.map(|v| v.to_string()).join(" ")
-        )
+
+    /// A finished run's phase durations: they replace a default budget and move a measured
+    /// one halfway (a single slow or quick run does not swing the next bar).
+    fn record(&mut self, warm: bool, measured: [f64; 6]) {
+        let budget = if warm { &mut self.warm } else { &mut self.cold };
+        if std::mem::replace(&mut self.measured[warm as usize], true) {
+            for (b, m) in budget.iter_mut().zip(measured) {
+                *b += (m - *b) * BLEND;
+            }
+        } else {
+            *budget = measured;
+        }
+    }
+
+    /// An unmeasured budget saves as an empty line: the next load keeps its default unmeasured.
+    fn contents(&self) -> String {
+        let line = |budget: &[f64; 6], measured: bool| {
+            if measured { budget.map(|v| v.to_string()).join(" ") } else { String::new() }
+        };
+        format!("relax-boot-timings 1\n{}\n{}\n", line(&self.cold, self.measured[0]), line(&self.warm, self.measured[1]))
     }
 }
 
@@ -92,6 +126,11 @@ impl Progress {
             let now = Instant::now();
             self.measured[self.phase as usize] += now.duration_since(self.entered).as_secs_f64();
             self.complete[self.phase as usize] = true;
+            // A linked launch skips the frontend. The handoff to main is the first
+            // point at which all preceding work is known to be complete.
+            if phase == Phase::FirstFrame {
+                self.complete.fill(true);
+            }
             self.complete[phase as usize] = false;
             self.entered = now;
             self.phase = phase;
@@ -99,6 +138,15 @@ impl Progress {
     }
     pub fn tick(&mut self, state: &mut State) {
         state.elapsed = self.began.elapsed().as_secs_f64();
+        state.checked_bodies = relax_compiler::type_queries::BODIES_CHECKED.load(std::sync::atomic::Ordering::Relaxed);
+        if matches!(self.phase, Phase::Codegen | Phase::FirstFrame) {
+            // The terminal's current_item also takes the crate loader's lock.
+            let live = relax_compiler::postframe::live_snapshot();
+            state.current.clear();
+            if let Ok(name) = std::str::from_utf8(&live.label[..live.label_len as usize]) {
+                state.current.push_str(name);
+            }
+        }
         let weights = if state.warm {
             self.history.warm
         } else {
@@ -106,17 +154,71 @@ impl Progress {
         };
         state.total_weight = weights.iter().sum();
         state.phase_weights = weights;
-        state.phase_weight = weights[self.phase as usize];
-        state.phase_elapsed = self.entered.elapsed().as_secs_f64();
+        let i = self.phase as usize;
+        state.phase_weight = if self.complete[i] { 0.0 } else { weights[i].max(f64::EPSILON) };
+        state.phase_elapsed = self.measured[i];
+        if !self.complete[i] {
+            state.phase_elapsed += self.entered.elapsed().as_secs_f64();
+        }
         state.completed_weight = weights
             .iter()
             .zip(self.complete)
             .filter_map(|(weight, done)| done.then_some(*weight))
             .sum();
     }
-    pub fn finish(&mut self, warm: bool) -> Option<(PathBuf, String)> {
+    /// The app is on screen: this run's durations go into the history (this process's retries
+    /// read it), and the file to save it to.
+    pub fn finish(&mut self, warm: bool) -> (PathBuf, String) {
+        self.complete.fill(true);
         self.measured[self.phase as usize] += self.entered.elapsed().as_secs_f64();
-        let contents = self.history.record(warm, self.measured);
-        (PoolBackendMode::selected() == PoolBackendMode::LegacyV1).then(|| (self.history.path.clone(), contents))
+        self.history.record(warm, self.measured);
+        (self.history.path.clone(), self.history.contents())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn revisiting_a_phase_never_counts_it_twice_and_main_closes_skipped_work() {
+        let history = History { path: PathBuf::new(), cold: [2.0; 6], warm: [1.0; 6], measured: [false; 2] };
+        let mut p = Progress::new(history);
+        let mut state = State::default();
+        p.phase(Phase::Parse);
+        p.phase(Phase::Resolve);
+        p.tick(&mut state);
+        assert_eq!((state.completed_weight, state.phase_weight, state.total_weight), (2.0, 2.0, 12.0));
+        p.phase(Phase::Link);
+        p.tick(&mut state);
+        assert_eq!(state.completed_weight, 4.0);
+        p.reset();
+        state.warm = true;
+        p.phase(Phase::FirstFrame);
+        p.tick(&mut state);
+        assert_eq!((state.completed_weight, state.phase_weight, state.total_weight), (5.0, 1.0, 6.0));
+        let _ = p.finish(true);
+        p.tick(&mut state);
+        assert_eq!(state.completed_weight, state.total_weight);
+        assert_eq!(state.phase_weight, 0.0);
+    }
+
+    #[test]
+    fn a_measured_run_replaces_the_defaults_and_later_ones_blend_in() {
+        let dir = std::env::temp_dir().join(format!("relax-boot-timings-{}", std::process::id()));
+        let path = dir.join("app.pool.timings");
+        let mut history = History::load(path.clone(), true);
+        // a linked pool boot is mostly its link and first frame, not the skipped frontend
+        assert!(history.warm[Phase::Link as usize] > history.warm[Phase::Parse as usize] * 4.0);
+        assert!(history.warm[Phase::FirstFrame as usize] < history.warm.iter().sum::<f64>() * 0.5);
+        history.record(true, [0.0, 0.0, 0.0, 0.0, 0.6, 0.2]);
+        assert_eq!(history.warm, [0.0, 0.0, 0.0, 0.0, 0.6, 0.2]);
+        save(&path, &history.contents()).unwrap();
+        let mut loaded = History::load(path.clone(), true);
+        assert_eq!((loaded.warm, loaded.measured), (history.warm, [false, true]));
+        assert_eq!(loaded.cold, History::load(PathBuf::new(), true).cold);
+        loaded.record(true, [0.0, 0.0, 0.0, 0.0, 1.0, 0.4]);
+        assert!(loaded.warm.iter().zip([0.0, 0.0, 0.0, 0.0, 0.8, 0.3]).all(|(a, b)| (a - b).abs() < 1e-9));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

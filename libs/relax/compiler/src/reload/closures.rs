@@ -101,10 +101,10 @@ pub(super) fn referenced_slots(relocs: &[relax_backend::rir::RelocAt], out: &mut
 pub(super) type Code = jit::StagedCode;
 
 /// What an old closure's values need of the new closure they are paired with
-/// ([`align_closures`] says which that is): its signature, its captures' types (the
-/// environment's layout) and its owner's types. Coroutines (async blocks and bodies) have none:
+/// ([`align_closures`] says which that is): its receiver, signature, owner and
+/// the layout and ownership of its captures. Coroutines (async blocks and bodies) have none:
 /// their suspended states keep the old poll code until coroutine versioning exists.
-pub(super) fn closure_shape(u: &Unit, slot: u32) -> Option<(TyId, Vec<TyId>, TyId)> {
+pub(super) fn closure_shape(u: &Unit, slot: u32) -> Option<(crate::types::ClosureArgs, crate::layout::ClosureStorage)> {
     let (file, ce, parent) = match u.fns[slot as usize].key() {
         FnKey::Closure(f, e, p) => (*f, *e, *p),
         _ => return None,
@@ -122,9 +122,8 @@ pub(super) fn closure_shape(u: &Unit, slot: u32) -> Option<(TyId, Vec<TyId>, TyI
     }
     let ty = u.tcx.normalize_erasing_regions(&u.prog, crate::tcx::TypingEnv::fully_monomorphized(&u.prog), body.ty(crate::ast::ExprId(ce)));
     match u.tcx.tys.kind(ty).clone() {
-        crate::types::TyKind::Closure(_, _, crate::types::ClosureArgs { parent_args: owner, closure_sig_as_fn_ptr_ty: sig, .. }) => {
-            let storage = crate::layout::ClosureStorage::for_codegen(&u.prog, &u.tcx, &body, ce);
-            Some((sig, storage.fields, owner))
+        crate::types::TyKind::Closure(_, _, args) => {
+            Some((args, crate::layout::ClosureStorage::for_codegen(&u.prog, &u.tcx, body, ce)))
         },
         _ => None,
     }

@@ -16,3 +16,8 @@ name = "relax_pool_wire"
 [features]
 # Owned output (`Vec<u8>` as a `WireWriter`). Everything else needs no allocator.
 alloc = []
+
+# A size census of an `MKPJCP02` archive or a pool directory (`cargo run --release --features alloc --example pool_census`).
+[[example]]
+name = "pool_census"
+required-features = ["alloc"]

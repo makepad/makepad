@@ -764,8 +764,9 @@ pub struct Swept {
 /// computations of one value written differently (adder trees against SWAR steps, a borrow
 /// chain that never borrows) collapse bottom-up in small checks instead of one large miter.
 /// `sims[r][n]` is node `n`'s value in the 64 patterns of simulation round `r`. Every merge is
-/// proven, so the new root is the old root's function; `root` itself is left to the caller.
-pub fn sweep(aig: &Aig, root: Lit, sims: &[Vec<u64>], max_conflicts: u64, deadline: Option<Instant>) -> Swept {
+/// proven, so the new root is the old root's function; `root` itself is left to the caller. The
+/// checks stop once they took `max_conflicts` or encoded `max_nodes` nodes.
+pub fn sweep(aig: &Aig, root: Lit, sims: &[Vec<u64>], max_conflicts: u64, max_nodes: usize, deadline: Option<Instant>) -> Swept {
     let n = aig.len();
     let mut in_cone = vec![false; n];
     let mut stack = vec![root.node()];
@@ -790,7 +791,7 @@ pub fn sweep(aig: &Aig, root: Lit, sims: &[Vec<u64>], max_conflicts: u64, deadli
     // candidates refuted against it
     let mut classes: HashMap<Vec<u64>, (Lit, u32)> = HashMap::new();
     classes.insert(vec![0; sims.len()], (Lit::FALSE, 0));
-    let (mut merged, mut used) = (0, 0u64);
+    let (mut merged, mut used, mut encoded) = (0, 0u64, 0usize);
     let mut t = Tseitin::new();
     for v in 0..n {
         let AigNode::And(a, b) = aig.node(v as u32) else { continue };
@@ -806,7 +807,7 @@ pub fn sweep(aig: &Aig, root: Lit, sims: &[Vec<u64>], max_conflicts: u64, deadli
         let norm = l.negate_if(inv);
         let class = classes.entry(key).or_insert((norm, 0));
         let rep = class.0;
-        if rep == norm || class.1 >= SWEEP_CLASS_REFUTED || v == root.node() as usize || used >= max_conflicts {
+        if rep == norm || class.1 >= SWEEP_CLASS_REFUTED || v == root.node() as usize || used >= max_conflicts || encoded >= max_nodes {
             continue;
         }
         if deadline.is_some_and(|d| Instant::now() >= d) {
@@ -821,6 +822,7 @@ pub fn sweep(aig: &Aig, root: Lit, sims: &[Vec<u64>], max_conflicts: u64, deadli
         let limits = SatLimits { max_conflicts: (max_conflicts - used).min(SWEEP_CHECK_CONFLICTS), deadline };
         let r = s.solve(&limits);
         used += s.stats.conflicts;
+        encoded += t.cone.len();
         match r {
             SatOutcome::Unsat => {
                 map[v] = rep.negate_if(inv);

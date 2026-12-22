@@ -176,42 +176,6 @@ struct SlicePat {
     fixed: usize,
 }
 
-/// rustc_abi PointerKind: a reference or a Box an argument scalar points with (pointee_at)
-#[derive(Clone, Copy, PartialEq, Debug)]
-enum PtrKind {
-    Shared { frozen: bool },
-    Mut { unpin: bool },
-    Box { unpin: bool, global: bool },
-}
-
-/// rustc_abi PointeeInfo of an argument's pointer scalar: its kind (None: a raw pointer, or one
-/// inside a ManuallyDrop), the pointee's size (0 when unsized), and whether the scalar may be null
-/// (a niche's: `Option<&mut T>`)
-#[derive(Clone, Copy, Debug)]
-struct ArgPointee {
-    kind: Option<PtrKind>,
-    size: u32,
-    maybe_null: bool,
-}
-
-impl ArgPointee {
-    /// rustc_ty_utils abi.rs arg_attrs_for_rust_scalar's `no_alias` (`-Z box-noalias` on, its
-    /// default)
-    fn noalias(&self) -> bool {
-        match self.kind {
-            Some(PtrKind::Shared { frozen }) => frozen,
-            Some(PtrKind::Mut { unpin }) => unpin,
-            Some(PtrKind::Box { unpin, global }) => unpin && global,
-            None => false,
-        }
-    }
-
-    /// a `noalias` pointer the callee may write through (SPEC-V: alias_prone)
-    fn unique(&self) -> bool {
-        self.noalias() && !matches!(self.kind, Some(PtrKind::Shared { .. }))
-    }
-}
-
 #[derive(Clone)]
 enum LocalSt {
     Regs(SmallVRegs),
@@ -429,6 +393,10 @@ pub struct Lcx<'a> {
     pub u: &'a Unit,
     /// the slot being built (closures created here are its children)
     cur_fn: u32,
+    /// Re-lowering a direct edge for RELAX_SHAPE_VERIFY.
+    shape_shadow: Option<Box<shape::Shadow>>,
+    /// RELAX_SHAPE_VERIFY: the direct calls erased so far (the key at its shapes, the call's own).
+    shape_calls: Vec<(FnKey, FnKey)>,
     pub b: &'a Body,
     closure_storage: HashMap<u32, crate::layout::ClosureStorage>,
     pub f: Func,
@@ -730,6 +698,8 @@ impl<'a> Lcx<'a> {
             closure_storage,
             u,
             cur_fn,
+            shape_shadow: None,
+            shape_calls: Vec::new(),
             plain_calls,
             ctfe_steps,
             in_promoted: false,

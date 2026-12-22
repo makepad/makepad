@@ -755,8 +755,7 @@ fn interleaved_ids_route_to_one_owner_and_overlaps_refuse_publication() {
     assert_eq!(before, store.selected);
 }
 
-// This crate disables Cargo's automatic integration test discovery.
-#[path = "../../tests/codedb_format_tests.rs"]
+#[path = "format_tests.rs"]
 mod reader_tests;
 
 mod writer_tests {

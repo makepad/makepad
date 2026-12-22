@@ -242,9 +242,10 @@ fn run_page(st: &Style) -> String {
     p.section("Options:");
     p.row("--verbose", "Phase timings and info (also RELAX_VERBOSE=1)");
     p.row("--quiet", "Hide the compile-error stream");
-    p.row("--ahead", "While the program is idle, spare cores get what it can\nreach ready before it is called: its code, and an\noptimised build for the first call. A later launch\nlinks the cached code ahead too. Live edits work as\nbefore. Also RELAX_AHEAD_O3=1; RELAX_AHEAD_THREADS=n");
+    p.row("--ahead", "An app's run: a stale O3 cache is precompiled first,\nthen the run is O3-only and links all of it before\nmain. Live edits still compile. RELAX_O3_ONLY=0 keeps\nthe tiers, spare cores compiling ahead while the\nprogram is idle. Also RELAX_AHEAD_O3=1;\nRELAX_AHEAD_THREADS=n");
     p.row("--ahead=<level>", "Compile ahead of the calls: minimal (only what runs,\nfor editing), balanced (default: what the UI is\nabout to need), aot-max (a background pass over\neverything reachable, all workers) or aot-min (the\nsame pass slowly, in the OS background class); also\nRELAX_AHEAD");
     p.row("--o3-only", "Start at O3 on first calls and live edits. Statically\ncold functions can use fast emission unless marked\nfor O3. Also RELAX_O3_ONLY=1");
+    p.row("--prelink=all", "A launch from precompiled code links all of it before\nmain, under the startup progress, so nothing links\nlater. Live edits still compile. Also\nRELAX_PRELINK_ALL=1");
     p.row("--check-first", "Borrow-check each function before it first runs (the\ndefault checks in the background and never waits)");
     p.row("--units <json>", "Use a saved unit graph instead of cargo");
     p.row("--agent", "Park panics for an agent; print events on stderr");

@@ -988,6 +988,36 @@ impl<'a> StampedFnRecord<'a> {
         Self::decode_verified_parts(bytes, selected, |parts| sha.sha256(&parts.concat()))
     }
 
+    /// The digest of the record without its identity (object id, code key, certificate): records
+    /// that agree on it differ in those 96 bytes alone, diagnostics included, and one stored copy
+    /// serves them all through [`Self::decode_as`].
+    #[cfg(any(test, feature = "alloc"))]
+    pub fn body_digest(&self, sha: &impl crate::frame::Sha256) -> Result<Digest32, WireError> {
+        Self { body: FnRecord { fn_code_key: Digest32::ZERO, cert_digest: Digest32::ZERO, ..self.body }, ..*self }.object_digest(sha)
+    }
+
+    /// [`Self::body_digest`] of a stored record, without decoding or copying it.
+    pub fn stored_body_digest(bytes: &[u8], sha256: impl FnOnce(&[&[u8]]) -> Digest32) -> Result<Digest32, WireError> {
+        let at = RecordHeader::LEN + BodyFeatureStamp::LEN;
+        let rest = bytes.get(at + 3 * Digest32::LEN..).ok_or(WireError::Truncated { at: bytes.len(), need: at + 3 * Digest32::LEN })?;
+        Ok(sha256(&[Self::DOMAIN, &bytes[..at], &[0; 3 * Digest32::LEN], rest]))
+    }
+
+    /// Verify a stored record as the function a row selects: the digest covers the row's own
+    /// identity in place of the stored one, which may be another function's. The record returned
+    /// carries the row's identity.
+    pub fn decode_as(bytes: &'a [u8], object_id: Digest32, fn_code_key: Digest32, cert_digest: Digest32,
+        sha256: impl FnOnce(&[&[u8]]) -> Digest32) -> Result<Self, WireError> {
+        let rec = Self::decode_hot(bytes)?;
+        let at = RecordHeader::LEN + BodyFeatureStamp::LEN;
+        // decode_hot has already read the three digests after the stamp.
+        let parts: [&[u8]; 6] = [Self::DOMAIN, &bytes[..at], &Digest32::ZERO.0, &fn_code_key.0, &cert_digest.0, &bytes[at + 3 * Digest32::LEN..]];
+        if object_id.is_zero() || sha256(&parts) != object_id {
+            return Err(WireError::Invalid { field: "stamped object digest" });
+        }
+        Ok(Self { body: FnRecord { object_id, fn_code_key, cert_digest, ..rec.body }, ..rec })
+    }
+
     /// Verify the original canonical bytes without re-encoding a record.
     /// The caller can feed each slice to the same SHA-256 state in order.
     pub fn decode_verified_parts(bytes: &'a [u8], selected: Digest32,

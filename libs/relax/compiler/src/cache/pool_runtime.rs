@@ -234,6 +234,7 @@ impl Cache {
     /// Whether a ledger's inputs still have the content its producer read.
     /// When they do, they are this run's inputs too: its own ledgers and the live reload list them.
     fn pool_ledger_check(&self) -> LedgerCheck {
+        if self.live.lease.is_some() { return Arc::new(|_| Some(false)); }
         let now = self.late_now.clone();
         Arc::new(move |ledger| {
             let super::LateNow { crates, read } = &mut *now.lock().unwrap_or_else(|e| e.into_inner());
@@ -392,6 +393,16 @@ impl<B: LiveBackend> LivePoolSession<B> {
         })
     }
 
+    /// A trusted prewarm can populate an empty pool. It builds from its own
+    /// graph without consulting earlier Stores or the resident late ledger.
+    #[cfg(any(test, feature = "makepados"))]
+    pub(crate) fn for_lease_prewarm(cache: &mut Cache, publisher: Arc<PoolPublisher<B>>, key: AppKey, abi_flags: u32,
+        clocks: SourceClocks, source: SourceFence, overlay_gen: u64) -> Arc<Self> {
+        assert!(cache.is_lease_producer());
+        let env = store_env(cache.pool_view(), abi_flags);
+        Self::attach_with(cache, publisher, key, env, clocks, source, overlay_gen, |_, _, _, _| Ok(None))
+    }
+
     fn attach_with(cache: &mut Cache, publisher: Arc<PoolPublisher<B>>, key: AppKey, env: Digest32, clocks: SourceClocks, source: SourceFence, overlay_gen: u64,
         open: impl FnOnce(&Arc<PoolPublisher<B>>, AppKey, Digest32, &LedgerCheck) -> Result<Option<Stores>, PoolOpError>) -> Arc<Self> {
         let ledger = cache.pool_ledger_check();
@@ -483,15 +494,23 @@ impl<B: LiveBackend> LivePoolSession<B> {
 }
 
 impl<B: LiveBackend> LiveWrite<B> {
+    /// Complete O3 builds remaining after the ledger check at snapshot time.
+    pub fn o3_functions(&self) -> usize { self.live.o3_functions() }
+
     /// Not on the program's owner while the program runs: it takes the time of the disk. The bodies
     /// the run stored so far, or why this write stored nothing (a later one has it again).
     pub fn store(&mut self) -> Result<usize, String> {
+        self.store_until(&NeverCancel)
+    }
+
+    /// Honor the caller's cancellation through staging and publication.
+    pub fn store_until(&mut self, cancel: &dyn relax_pool_wire::Cancel) -> Result<usize, String> {
         let session = &self.session;
         if (session.clocks)() != (session.source.sequence, session.overlay_gen) {
             return Err(PoolOpError::SourceMoved.to_string());
         }
         let change = LiveChange::new(session.key, session.env, !session.state().started, &self.live);
-        match session.publisher.publish_live(session.request(), &change) {
+        match session.publisher.publish_live(PublishRequest { cancel, ..session.request() }, &change) {
             PublishOutcome::Committed(_) => {}
             other => return Err(format!("{other:?}")),
         }
@@ -772,6 +791,7 @@ impl crate::jit::cache_target::TargetPool {
         source_current: impl Fn() -> bool) -> Result<super::pool_publish::Publication, String> {
         let seal = self.recipe.seal;
         if request.source.seal != seal.source_seal { return Err("pool source changed".into()); }
+        if !self.checked.baked.is_empty() { return Err("baked initializers require an image delta".into()); }
         let bindings = std::mem::take(&mut self.bindings);
         let checked = std::mem::take(&mut self.checked);
         let mut batch = self.checked_records()?;
@@ -2294,18 +2314,21 @@ mod tests {
         run
     }
 
+    const SINGLE_CRATE: &[(&str, &str)] = &[("pool_desktop_run", "main.rs")];
+
     fn prepare_launch(checkout: &Checkout, mode: Mode, facts: Option<crate::codedb::GraphFacts>, profile: u64, precompile: bool)
         -> (Run, Option<desktop::DesktopWrite>) {
-        prepare_chain(checkout, mode, facts, profile, precompile, &[("pool_desktop_run", "main.rs")])
+        prepare_chain(checkout, mode, facts, profile, precompile, SINGLE_CRATE, &[])
     }
 
     /// Each crate depends on its predecessor. The last crate is the launch root.
     fn prepare_chain(checkout: &Checkout, mode: Mode, facts: Option<crate::codedb::GraphFacts>, profile: u64, precompile: bool,
-        crates: &[(&str, &str)]) -> (Run, Option<desktop::DesktopWrite>) {
+        crates: &[(&str, &str)], opt: &[&str]) -> (Run, Option<desktop::DesktopWrite>) {
         let mut session = crate::Session::default();
         if !precompile { session.options.ctfe = crate::options::Ctfe::Off; }
         session.options.tier1 = true;
         session.options.live = true;
+        session.options.opt.extend(opt.iter().map(|&s| s.to_owned()));
         session.options.tyck_ahead = false;
         // Exercise counted live capture and the default uncounted installer.
         session.options.pgo = !precompile;
@@ -2334,7 +2357,7 @@ mod tests {
         call(Class::Program, || {
             let mut tables = Unit::alloc_tables(&prog, 0, &[]);
             tables.cache_target_only = precompile;
-            let mut unit = Unit::assemble(prog, tcx, 0, vec![], tables);
+            let mut unit = Unit::assemble(prog, tcx, 0, vec![], tables, false);
             assert!(!unit.immutable_dispatch());
             let writer = facts.map(|mut facts| {
                 facts.root = root;
@@ -2349,6 +2372,27 @@ mod tests {
             let main = unit.fn_id(FnKey::Inst(entry, vec![]));
             (Run { unit, main, session }, writer)
         })
+    }
+
+    #[test]
+    fn desktop_pool_first_o3_records_startup_order_once() {
+        isolated_test!(desktop_pool_first_o3_records_startup_order_once);
+        crate::borrowck::lazy::disable_gandalf();
+        PoolBackendMode::select_for_tests(PoolBackendMode::PoolV2);
+        let checkout = Checkout::new();
+        crate::dirs::set_workspace_dir(checkout.path().into());
+        std::fs::write(checkout.0.join("Cargo.toml"), "[workspace]\n").unwrap();
+        std::fs::write(checkout.0.join("main.rs"), r#"#![no_std]
+            pub extern "C" fn main() -> u64 { 42 }
+        "#).unwrap();
+        let mut cold = launch_with(&checkout, Mode::On, Some(Default::default()), 0);
+        jit::set_o3_only(true);
+        assert!(cold.unit.immutable_dispatch());
+        assert_eq!(cold.call(cold.main), 42);
+        assert_eq!(cold.call(cold.main), 42);
+        jit::set_o3_only(false);
+        assert_eq!(cold.unit.pool_verdict(cold.main).unwrap().rank, relax_pool_wire::TierRank::O3Baseline);
+        assert_eq!(cold.unit.startup_installs().iter().filter(|&&id| id == cold.main).count(), 1);
     }
 
     #[test]
@@ -2700,6 +2744,160 @@ mod tests {
     }
 
     #[test]
+    fn desktop_pool_first_edit_reaches_a_suspended_prepared_wrapper() {
+        isolated_test!(desktop_pool_first_edit_reaches_a_suspended_prepared_wrapper);
+        edit_suspended_wrapper(&["+guard"], true);
+    }
+
+    #[test]
+    fn desktop_pool_first_edit_reaches_a_suspended_nested_copy() {
+        isolated_test!(desktop_pool_first_edit_reaches_a_suspended_nested_copy);
+        edit_suspended_wrapper(&["+guard"], false);
+    }
+
+    #[test]
+    fn desktop_pool_first_edit_reaches_a_transitive_inline_on_reentry() {
+        isolated_test!(desktop_pool_first_edit_reaches_a_transitive_inline_on_reentry);
+        edit_suspended_wrapper(&[], false);
+    }
+
+    fn assert_no_inline_guards(hit: &crate::cache::pool_bind::Installed) {
+        assert!(hit.object.links.guards.is_empty());
+        assert!(!hit.object.proof.reads().iter().any(|r| matches!(r.kind,
+            ReadKind::PatchOffset | ReadKind::GuardProducer | ReadKind::GuardedTarget)));
+    }
+
+    /// `prepared`: the loop has enough call sites (`InlineBounds::dense`) to prepare the wrapper
+    /// bottom-up. Otherwise the wrapper is copied first and the leaf into that copy.
+    fn edit_suspended_wrapper(opt: &[&str], prepared: bool) {
+        use crate::cache::pool_cert::{self, Coverage, Fact, ReadKind, Subject};
+        use crate::reload::{self, watch_events::PoolWatch};
+        type Hook = extern "C" fn(usize, u64);
+        type Entry = unsafe extern "C" fn(Hook, usize, u64) -> u64;
+        struct Pending {
+            up: *mut Unit,
+            edit: Option<reload::Edit>,
+            result: Option<reload::Outcome>,
+        }
+        extern "C" fn step(ctx: usize, i: u64) {
+            if i != 1 || ctx == 0 { return; }
+            // SAFETY: the single synchronous caller keeps the context and unit alive.
+            let p = unsafe { &mut *(ctx as *mut Pending) };
+            if let Some(edit) = p.edit.take() {
+                // SAFETY: the callback applies its only update on the runtime thread.
+                let update = || unsafe { reload::apply_update(p.up, vec![edit]) };
+                p.result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(update)).ok();
+            }
+        }
+
+        // A large loop with three live copies per iteration. Keep the extra
+        // work and call sites on separate arms.
+        let src = format!(r#"#![no_std]
+            #[inline(always)] fn leaf() -> u64 {{ 42 }}
+            #[inline(always)] fn wrapper() -> u64 {{ leaf() }}
+            #[inline(never)] pub extern "C" fn main(cb: extern "C" fn(usize, u64), ctx: usize, n: u64) -> u64 {{
+                if n == 9 {{ {} }}
+                let mut i = 0u64;
+                let mut x = 0u64;
+                while i < n {{
+                    cb(ctx, i);
+                    if n == 9 {{ {} }}
+                    x = (x << 8) | wrapper();
+                    x = (x << 8) | wrapper();
+                    x = (x << 8) | wrapper();
+                    i += 1;
+                }}
+                x
+            }}
+        "#, "cb(ctx, n);".repeat(1001), "x ^= wrapper();".repeat(if prepared { 9 } else { 0 }));
+        let guarded = opt.contains(&"+guard");
+        with_precompiled_desktop_options(&src, opt, |mut out, boot| {
+            let session = out.unit.session.clone();
+            let gate = out.unit.hydrate.clone();
+            let bridge = gate.pool_bridge().unwrap();
+            let root = out.main;
+            let old = bridge.installed(root).unwrap();
+            let entry = out.unit.entry(root);
+            let proof = &old.object.proof;
+            assert_eq!(proof.coverage(), Coverage::Exact);
+            let rows = proof.reads();
+            let slots = if guarded {
+                let slot = |suffix: &str| (0..bridge.slot_count() as u32)
+                    .find(|&s| bridge.slot_binding(s).unwrap().name.ends_with(suffix)).unwrap();
+                let (wrapper, leaf) = (slot("::wrapper"), slot("::leaf"));
+                for (s, off) in [(root, jit::COPY_VER_OFF), (wrapper, jit::PATCH_FLAG_OFF), (leaf, jit::PATCH_FLAG_OFF)] {
+                    let sym = bridge.symbol(s).unwrap();
+                    assert!(rows.iter().any(|r| r.kind == ReadKind::PatchOffset &&
+                        r.subject == Subject::Code(sym) && r.fact == pool_cert::offsets_fact(&[off])));
+                    if s != root {
+                        assert!(rows.iter().any(|r| r.kind == ReadKind::InlineCopy &&
+                            r.subject == Subject::InlineOnly(sym) && (r.context == pool_cert::inline_context(false)
+                                // a frame can wait in the nested guard's slow call
+                                || !prepared && s == wrapper && r.context == pool_cert::inline_context(true))));
+                        let slow = rows.iter().any(|r| r.kind == ReadKind::GuardedTarget && r.subject == Subject::Code(sym));
+                        assert!(slow || s != wrapper);
+                        assert!(!slow || s == wrapper || !prepared, "the prepared wrapper guards its own prefix");
+                    }
+                }
+                let zero = Fact::of(b"relax-copy-version-v1", &[&0u64.to_le_bytes()]);
+                assert!(rows.iter().any(|r| r.kind == ReadKind::GuardProducer &&
+                    r.subject == Subject::Code(bridge.symbol(root).unwrap()) && r.fact == zero));
+                vec![wrapper, leaf]
+            } else {
+                assert_no_inline_guards(old);
+                let copies: HashSet<_> = rows.iter().filter(|r| r.kind == ReadKind::InlineCopy
+                    && [pool_cert::inline_context(false), pool_cert::inline_context(true)].contains(&r.context)
+                    && matches!(r.fact, Fact::Digest(_))).filter_map(|r| r.proof_input()).collect();
+                assert_eq!(copies.len(), 2, "both wrapper and leaf must be copied into main");
+                assert!(copies.iter().all(|&s| bridge.slot(s).is_none()));
+                Vec::new()
+            };
+
+            let up = &mut *out.unit as *mut Unit;
+            // SAFETY: the entry thunk uses the fixture's C ABI. Each invocation pins
+            // the unit for the entire synchronous call, including any nested edit.
+            let run = |arg: usize| unsafe {
+                jit::set_runtime_unit(up);
+                crate::domain::enter((*up).syms.dom0());
+                let invoke = std::mem::transmute::<usize, Entry>(entry as usize);
+                let answer = invoke(step, arg, 2);
+                jit::clear_runtime_unit_for_test(up);
+                answer
+            };
+            assert_eq!(run(0), 0x2a2a2a_2a2a2a);
+            for &s in &slots { assert!(bridge.installed(s).is_none()); }
+            let c = jit::jit_obs().snapshot().counters;
+            assert_eq!((c.frontend_starts, c.fns_compiled, c.genuine_misses), (0, 0, 0));
+
+            boot.pin_sources_parallel();
+            let index = boot.files.iter().position(|f| f.source && f.path.ends_with("/main.rs")).unwrap();
+            let path = boot.files[index].path.clone();
+            std::fs::write(&path, src.replace("42", "73")).unwrap();
+            gate.request_edit(PoolWatch::source_edits(&boot.files, &[index]).unwrap());
+            // SAFETY: this test owns the runtime until all checks have finished.
+            let _live = unsafe { boot.hydrate(&session, up, &gate) }.unwrap();
+            for s in slots {
+                assert!(out.unit.copies_of(s).contains(&root));
+                assert!(out.unit.copy_hosts_of(s).contains(&root));
+            }
+            assert_eq!(jit::copy_ver(&out.unit, root).map(|v| v.1), guarded.then_some(0));
+            let file = out.unit.prog.file_paths.iter().position(|p| p == &path).unwrap() as u32;
+            let edit = reload::Edit { file, path, src: gate.edits()[0].1.to_vec() };
+            let mut p = Pending { up, edit: Some(edit), result: None };
+            let answer = run(&mut p as *mut Pending as usize);
+            let patch = p.result.expect("callback failed to apply the edit");
+            assert_eq!(patch.rung, reload::Rung::Patch, "{:?}", patch.lines);
+            if guarded { assert_ne!(jit::copy_ver(&out.unit, root).unwrap().1, 0); }
+            else { assert!(jit::copy_ver(&out.unit, root).is_none()); }
+            assert_ne!(out.unit.fns[root as usize].code, old.code);
+            assert_eq!(answer, if guarded { 0x2a2a2a_494949 } else { 0x2a2a2a_2a2a2a });
+            assert_eq!(out.unit.entry(root), entry);
+            assert_eq!(run(0), 0x494949_494949);
+            assert!(reload::restart_pending().is_empty());
+        });
+    }
+
+    #[test]
     fn desktop_pool_first_edit_rebuilds_precompiled_inline_callers() {
         isolated_test!(desktop_pool_first_edit_rebuilds_precompiled_inline_callers);
         desktop_first_edit(true, EditLeaf::Inlined { streamed: false });
@@ -2754,8 +2952,8 @@ mod tests {
         result.map(|(built, _)| built)
     }
 
-    fn precompile_for_edit(checkout: &Checkout, streamed: bool) -> (Run, jit::cache_target::TargetPool) {
-        let (mut cold, writer) = prepare_launch(checkout, Mode::On, Some(Default::default()), 0, true);
+    fn precompile_for_edit(checkout: &Checkout, streamed: bool, opt: &[&str]) -> (Run, jit::cache_target::TargetPool) {
+        let (mut cold, writer) = prepare_chain(checkout, Mode::On, Some(Default::default()), 0, true, SINGLE_CRATE, opt);
         let (recorder, mut roots, recording) = writer.unwrap().precompile(None).unwrap();
         recording.finish().unwrap();
         let pool = cold.session.as_ref().unwrap();
@@ -2785,7 +2983,7 @@ mod tests {
     fn stream_install(checkout: &Checkout, crates: &[(&str, &str)], stop_at: Option<u64>, force: bool,
         before_install: impl FnOnce(jit::cache_target::TargetPool) -> jit::cache_target::TargetPool)
         -> (Arc<crate::Session>, Result<jit::PrecompileO3Report, String>) {
-        let (mut cold, writer) = prepare_chain(checkout, Mode::On, Some(Default::default()), 0, true, crates);
+        let (mut cold, writer) = prepare_chain(checkout, Mode::On, Some(Default::default()), 0, true, crates, &[]);
         let (recorder, roots, recording) = writer.unwrap().precompile(None).unwrap();
         recording.finish().unwrap();
         let pool = cold.session.as_ref().unwrap();
@@ -3104,7 +3302,7 @@ mod tests {
         std::fs::write(checkout.0.join("app.rs"), app(1)).unwrap();
         let crates = [("base", "base.rs"), ("app", "app.rs")];
         {
-            let (mut cold, writer) = prepare_chain(&checkout, Mode::On, Some(Default::default()), 0, true, &crates);
+            let (mut cold, writer) = prepare_chain(&checkout, Mode::On, Some(Default::default()), 0, true, &crates, &[]);
             let (recorder, roots, recording) = writer.unwrap().precompile(None).unwrap();
             recording.finish().unwrap();
             let pool = cold.session.as_ref().unwrap();
@@ -3233,6 +3431,142 @@ mod tests {
         compile(36, &first);
     }
 
+    macro_rules! unsizing_lang_items {
+        () => { r#"
+            #[lang = "sized"] trait Sized: MetaSized {}
+            #[lang = "meta_sized"] trait MetaSized: PointeeSized {}
+            #[lang = "pointee_sized"] trait PointeeSized {}
+            #[lang = "unsize"] trait Unsize<T: PointeeSized>: PointeeSized {}
+            #[lang = "dispatch_from_dyn"] trait DispatchFromDyn<T>: Sized {}
+            impl<'a, T: PointeeSized + Unsize<U>, U: PointeeSized> DispatchFromDyn<&'a U> for &'a T {}
+            #[lang = "coerce_unsized"] trait CoerceUnsized<T: PointeeSized> {}
+            impl<'a, 'b: 'a, T: PointeeSized + Unsize<U>, U: PointeeSized> CoerceUnsized<&'a U> for &'b T {}"# };
+    }
+
+    macro_rules! handler_fixture {
+        ($items:literal) => { concat!("#![no_std]", unsizing_lang_items!(), r#"
+            pub trait Handler { fn answer(&self) -> u64; }"#, $items, r#"
+            #[inline(never)] pub fn read(h: &dyn Handler) -> u64 { h.answer() }
+        "#) };
+    }
+
+    #[test]
+    fn desktop_pool_stored_closure_follows_two_inlined_leaf_edits() {
+        isolated_test!(desktop_pool_stored_closure_follows_two_inlined_leaf_edits);
+        edit_stored_closure(false);
+    }
+
+    #[test]
+    fn desktop_pool_stored_closure_with_a_slot_follows_two_inlined_leaf_edits() {
+        isolated_test!(desktop_pool_stored_closure_with_a_slot_follows_two_inlined_leaf_edits);
+        edit_stored_closure(true);
+    }
+
+    fn edit_stored_closure(slotted: bool) {
+        use crate::reload::{self, watch_events::PoolWatch};
+        const SRC: &str = concat!(closure_fixture!(""), unsizing_lang_items!(), r#"
+            #[inline(always)] fn leaf() -> u64 { 42 }
+            trait Handler { fn run(&self) -> u64; }
+            struct Callback<F>(F);
+            impl<F: Fn() -> u64> Handler for Callback<F> {
+                fn run(&self) -> u64 { (self.0)() }
+            }
+            #[inline(never)] fn invoke(f: &dyn Handler) -> u64 { f.run() }
+            pub extern "C" fn main(save: extern "C" fn(usize), ctx: usize) -> u64 {
+                let initial = leaf();
+                let callback = Callback(move || (initial << 8) | leaf());
+                let stored: &dyn Handler = &callback;
+                let first = invoke(stored);
+                save(ctx);
+                let second = invoke(stored);
+                save(ctx);
+                (first << 32) | (second << 16) | invoke(stored)
+            }
+        "#);
+        struct Pending {
+            up: *mut Unit,
+            edit: Option<reload::Edit>,
+            next: Vec<u8>,
+            done: Vec<reload::Outcome>,
+        }
+        extern "C" fn save(ctx: usize) {
+            if ctx == 0 { return; }
+            // SAFETY: the synchronous call pins the context and its running unit.
+            let p = unsafe { &mut *(ctx as *mut Pending) };
+            let Some(edit) = p.edit.take() else { return };
+            let path = edit.path.clone();
+            // SAFETY: edits run serially on the program thread.
+            let apply = || unsafe { reload::apply_update(p.up, vec![edit]) };
+            if let Ok(patch) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(apply)) {
+                if p.done.is_empty() {
+                    p.edit = patch.files.first().map(|&file| reload::Edit { file, path, src: std::mem::take(&mut p.next) });
+                }
+                p.done.push(patch);
+            }
+        }
+        // A cold adapter calls the closure out of line. Otherwise the
+        // adapter's body holds both the closure and the leaf.
+        let src = if slotted { SRC.replace("fn run(&self) -> u64 {", "#[cold] fn run(&self) -> u64 {") } else { SRC.to_string() };
+        with_precompiled_desktop(&src, |mut out, boot| {
+            let gate = out.unit.hydrate.clone();
+            let bridge = gate.pool_bridge().unwrap();
+            let entry = out.unit.entry(out.main);
+            let up = &mut *out.unit as *mut Unit;
+            type Entry = unsafe extern "C" fn(extern "C" fn(usize), usize) -> u64;
+            // SAFETY: the entry has this C ABI and the unit stays pinned for both saves.
+            let run = |ctx| unsafe {
+                jit::set_runtime_unit(up);
+                crate::domain::enter((*up).syms.dom0());
+                let result = std::mem::transmute::<usize, Entry>(entry as usize)(save, ctx);
+                jit::clear_runtime_unit_for_test(up);
+                result
+            };
+            assert_eq!(run(0), 0x2a2a_2a2a_2a2a);
+            let c = jit::jit_obs().snapshot().counters;
+            assert_eq!((c.frontend_starts, c.fns_compiled, c.genuine_misses), (0, 0, 0));
+            boot.pin_sources_parallel();
+            let index = boot.files.iter().position(|f| f.source && f.path.ends_with("/main.rs")).unwrap();
+            let path = boot.files[index].path.clone();
+            std::fs::write(&path, src.replace("42", "73")).unwrap();
+            gate.request_edit(PoolWatch::source_edits(&boot.files, &[index]).unwrap());
+            let session = out.unit.session.clone();
+            // SAFETY: this test is the sole owner until attachment completes.
+            let _live = unsafe { boot.hydrate(&session, up, &gate) }.unwrap();
+            let file = out.unit.prog.file_paths.iter().position(|p| p == &path).unwrap() as u32;
+            let edit = reload::Edit { file, path, src: gate.edits()[0].1.to_vec() };
+            let mut p = Pending { up, edit: Some(edit), next: src.replace("42", "97").into_bytes(), done: Vec::new() };
+            let answer = run(&mut p as *mut Pending as usize);
+            assert_eq!(p.done.len(), 2);
+            for patch in &p.done {
+                assert_eq!(patch.rung, reload::Rung::Patch, "{:?}", patch.lines);
+                assert!(reload::held_items(patch).is_empty(), "{:?}", patch.lines);
+            }
+            assert!(reload::restart_pending().is_empty());
+            let u = &out.unit;
+            let [old, middle, new] = [file, p.done[0].files[0], p.done[1].files[0]].map(|f| {
+                let id = u.closures_of_slots([out.main]).into_iter().find(|&s|
+                    matches!(*u.fns[s as usize].key(), FnKey::Closure(v, _, _) if v == f)).unwrap();
+                assert_eq!(u.fn_map.get(u.fns[id as usize].key()), Some(id));
+                id
+            });
+            let copies = |s| bridge.installed(s).unwrap().object.proof.reads().iter()
+                .filter(|r| r.kind == ReadKind::InlineCopy).filter_map(|r| r.proof_input()).collect::<HashSet<_>>();
+            assert_eq!(bridge.installed(old).is_some(), slotted);
+            let carrier = if slotted { old } else {
+                (0..bridge.slot_count() as u32).find(|&s| bridge.slot_binding(s).unwrap().name.ends_with("::run")).unwrap()
+            };
+            let body = copies(carrier);
+            assert_eq!(body.len(), if slotted { 1 } else { 2 });
+            assert_eq!(body.intersection(&copies(out.main)).count(), 1, "the callback and its maker inlined the leaf");
+            assert!(old != middle && middle != new && old != new);
+            assert_eq!(u.forward_of(old), Some((new, true)));
+            assert_eq!(u.forward_of(middle), Some((old, false)));
+            assert_eq!(u.forward_of(new), None);
+            assert_eq!(answer, 0x2a2a_2a49_2a61, "the stored callback kept its original capture");
+            assert_eq!(run(0), 0x6161_6161_6161);
+        });
+    }
+
     #[test]
     fn desktop_precompile_shares_the_table_but_rebuilds_its_makers() {
         isolated_test!(desktop_precompile_shares_the_table_but_rebuilds_its_makers);
@@ -3243,21 +3577,10 @@ mod tests {
         let checkout = Checkout::new();
         crate::dirs::set_workspace_dir(checkout.path().into());
         std::fs::write(checkout.0.join("Cargo.toml"), "[workspace]\n").unwrap();
-        std::fs::write(checkout.0.join("shared.rs"), r#"#![no_std]
-            #[lang = "sized"] trait Sized: MetaSized {}
-            #[lang = "meta_sized"] trait MetaSized: PointeeSized {}
-            #[lang = "pointee_sized"] trait PointeeSized {}
-            #[lang = "unsize"] trait Unsize<T: PointeeSized>: PointeeSized {}
-            #[lang = "dispatch_from_dyn"] trait DispatchFromDyn<T>: Sized {}
-            impl<'a, T: PointeeSized + Unsize<U>, U: PointeeSized> DispatchFromDyn<&'a U> for &'a T {}
-            #[lang = "coerce_unsized"] trait CoerceUnsized<T: PointeeSized> {}
-            impl<'a, 'b: 'a, T: PointeeSized + Unsize<U>, U: PointeeSized> CoerceUnsized<&'a U> for &'b T {}
-            pub trait Handler { fn answer(&self) -> u64; }
+        std::fs::write(checkout.0.join("shared.rs"), handler_fixture!(r#"
             pub struct Value(pub u64);
             impl Handler for Value { fn answer(&self) -> u64 { self.0 } }
-            #[inline(never)] pub fn make(v: &Value) -> &dyn Handler { v }
-            #[inline(never)] pub fn read(h: &dyn Handler) -> u64 { h.answer() }
-        "#).unwrap();
+            #[inline(never)] pub fn make(v: &Value) -> &dyn Handler { v }"#)).unwrap();
         std::fs::write(checkout.0.join("left.rs"), r#"#![no_std]
             #[inline(never)] fn local(v: &shared::Value) -> &dyn shared::Handler { v }
             pub extern "C" fn main() -> u64 {
@@ -3297,6 +3620,103 @@ mod tests {
         assert_eq!(first, second);
         assert_eq!((both.len(), one.len()), (2, 1));
         assert!(both.contains(&one[0]));
+    }
+
+    #[test]
+    fn desktop_pool_first_edit_rebuilds_an_installed_vtable_maker() {
+        isolated_test!(desktop_pool_first_edit_rebuilds_an_installed_vtable_maker);
+        edit_precompiled_data(DataEdit::Maker);
+    }
+
+    #[test]
+    fn desktop_pool_first_edit_refuses_a_mapped_trait_object_layout_change() {
+        isolated_test!(desktop_pool_first_edit_refuses_a_mapped_trait_object_layout_change);
+        edit_precompiled_data(DataEdit::Layout);
+    }
+
+    #[test]
+    fn desktop_pool_first_edit_follows_nested_initializers() {
+        isolated_test!(desktop_pool_first_edit_follows_nested_initializers);
+        edit_precompiled_data(DataEdit::Nested);
+    }
+
+    enum DataEdit { Maker, Layout, Nested }
+
+    fn edit_precompiled_data(edit: DataEdit) {
+        use crate::reload::{self, watch_events::PoolWatch};
+        let maker_src = handler_fixture!(r#"
+            pub struct Value { pub n: u32 }
+            impl Handler for Value { fn answer(&self) -> u64 { self.n as u64 } }
+            pub extern "C" fn main() -> u64 {
+                let value = Value { n: 42 };
+                read(&value)
+            }"#);
+        let (src, before, after) = match edit {
+            DataEdit::Maker => (maker_src, "n: 42", "n: 73"),
+            DataEdit::Layout => (maker_src, "n: u32", "n: u64"),
+            DataEdit::Nested => (r#"#![no_std]
+                #[inline(never)] pub fn load(p: &'static &'static u64) -> u64 { **p }
+                pub extern "C" fn main() -> u64 { load(&&10) + 32 }
+            "#, "+ 32", "+ 63"),
+        };
+        let layout = matches!(edit, DataEdit::Layout);
+        with_precompiled_desktop(src, |out, boot| {
+            let root = out.main;
+            let mut warm = Run { unit: out.unit, main: root, session: None };
+            let gate = warm.unit.hydrate.clone();
+            let bridge = gate.pool_bridge().unwrap();
+            let entry = warm.unit.entry(root);
+            let hit = bridge.installed(root).unwrap();
+            let images = bridge.boot.storage.images.as_ref().unwrap();
+            let table = if matches!(edit, DataEdit::Nested) {
+                assert!(hit.object.proof.reads().iter().any(|r| r.kind == ReadKind::Layout && matches!(r.subject,
+                    Subject::Key(k) if images.image(hit.object.domain, k).is_some() && !hit.object.data.ids().any(|v| v == k))));
+                None
+            } else {
+                let maker = hit.object.proof.reads().iter().find(|r| r.kind == ReadKind::VtableMaker)
+                    .expect("main must construct a trait object");
+                assert_eq!(maker.subject, Subject::Code(bridge.symbol(root).unwrap()));
+                let table = images.image(hit.object.domain, maker.context).unwrap().address;
+                assert!(hit.object.links.makes.contains(&table));
+                assert!(warm.unit.syms.is_vtable(table));
+                Some(table)
+            };
+            assert_eq!(warm.call(root), 42);
+            let c = jit::jit_obs().snapshot().counters;
+            assert_eq!((c.frontend_starts, c.fns_compiled, c.genuine_misses), (0, 0, 0));
+
+            boot.pin_sources_parallel();
+            let index = boot.files.iter().position(|f| f.source && f.path.ends_with("/main.rs")).unwrap();
+            let path = boot.files[index].path.clone();
+            std::fs::write(&path, src.replace(before, after)).unwrap();
+            gate.request_edit(PoolWatch::source_edits(&boot.files, &[index]).unwrap());
+            let session = warm.unit.session.clone();
+            let up = &mut *warm.unit as *mut Unit;
+            // SAFETY: the test pins the running unit through attachment and the synchronous edit.
+            let _live = unsafe { boot.hydrate(&session, up, &gate) }.unwrap();
+            if let Some(table) = table { assert!(warm.unit.vtable_makers.lock().unwrap()[&table].contains(&root)); }
+            let file = warm.unit.prog.file_paths.iter().position(|p| p == &path).unwrap() as u32;
+            let edit = reload::Edit { file, path, src: gate.edits()[0].1.to_vec() };
+            // SAFETY: this test is the only user of the runtime until the transaction returns.
+            let patch = unsafe {
+                jit::set_runtime_unit(up);
+                let patch = reload::apply_update(up, vec![edit]);
+                jit::clear_runtime_unit_for_test(up);
+                patch
+            };
+            assert_eq!(warm.unit.entry(root), entry);
+            if layout {
+                assert_eq!(patch.rung, reload::Rung::Restart, "{:?}", patch.lines);
+                assert!(patch.lines.iter().any(|line| line.contains("trait objects")), "{:?}", patch.lines);
+                assert_eq!(warm.unit.fns[root as usize].code, hit.code);
+                assert_eq!(warm.call(root), 42);
+            } else {
+                assert_eq!(patch.rung, reload::Rung::Patch, "{:?}", patch.lines);
+                assert!(reload::restart_pending().is_empty());
+                assert_ne!(warm.unit.fns[root as usize].code, hit.code);
+                assert_eq!(warm.call(root), 73);
+            }
+        });
     }
 
     #[test]
@@ -3460,13 +3880,17 @@ mod tests {
     }
 
     pub(crate) fn with_precompiled_desktop(src: &str, check: impl FnOnce(jit::pool_link::PoolLinkOutcome, &desktop::Candidate)) {
+        with_precompiled_desktop_options(src, &[], check);
+    }
+
+    fn with_precompiled_desktop_options(src: &str, opt: &[&str], check: impl FnOnce(jit::pool_link::PoolLinkOutcome, &desktop::Candidate)) {
         crate::borrowck::lazy::disable_gandalf();
         PoolBackendMode::select_for_tests(PoolBackendMode::PoolV2);
         let checkout = Checkout::new();
         crate::dirs::set_workspace_dir(checkout.path().into());
         std::fs::write(checkout.0.join("Cargo.toml"), "[workspace]\n").unwrap();
         std::fs::write(checkout.0.join("main.rs"), src).unwrap();
-        let (cold, image) = precompile_for_edit(&checkout, true);
+        let (cold, image) = precompile_for_edit(&checkout, true, opt);
         let session = cold.unit.session.clone();
         cold.session.as_ref().unwrap().publish_desktop(image).unwrap();
         drop(cold);
@@ -3498,14 +3922,15 @@ mod tests {
         std::fs::write(checkout.0.join("main.rs"), r#"#![no_std]
             #[cold] pub fn slow() -> u64 { 20 }
             pub fn panic_in_cleanup() -> u64 { 2 }
-            pub fn fmt() -> u64 { 3 }
-            pub extern "C" fn main() -> u64 { slow() * panic_in_cleanup() + fmt() }
+            #[cold] pub fn fmt_fallback() -> u64 { 1 }
+            #[inline(never)] pub fn fmt() -> u64 { 2 }
+            pub extern "C" fn main() -> u64 { slow() * panic_in_cleanup() + fmt() + fmt_fallback() }
         "#).unwrap();
-        let (cold, image) = precompile_for_edit(&checkout, streamed);
+        let (cold, image) = precompile_for_edit(&checkout, streamed, &[]);
         if streamed {
             assert!(image.functions.is_empty());
             let placed = image.checked.placed.as_ref().unwrap();
-            assert_eq!(placed.bodies.len(), 4);
+            assert_eq!(placed.bodies.len(), 5);
             assert_eq!(placed.bodies.iter().filter(|(_, f)| f.entry.verdict.rank == TierRank::O1).count(), 3);
         } else {
             assert_eq!(image.verdicts().filter(|v| v.as_ref().is_ok_and(|v| v.rank == TierRank::O1)).count(), 3);
@@ -3516,7 +3941,7 @@ mod tests {
         let session = Arc::new(crate::Session { options, ..Default::default() });
         let find = || desktop::Candidate::find(checkout.path(), "pool_desktop_run", &[], &session, false, None).unwrap().unwrap();
         let boot = find();
-        assert_eq!(boot.is_complete_o3().unwrap(), streamed.then_some(4));
+        assert_eq!(boot.is_complete_o3().unwrap(), streamed.then_some(5));
         let page = boot.lease.desktop_pages(boot.seal.key.app_id_digest).unwrap()[0];
         let source = crate::cache::pool_source::Source::open(&boot.lease, &page, &boot.seal).unwrap().unwrap();
         let out = boot.launch(&session).unwrap();
@@ -3526,16 +3951,23 @@ mod tests {
         let gate = warm.unit.hydrate.clone();
         let bridge = gate.pool_bridge().unwrap();
         let mut promote = None;
+        let mut formatting = 0;
         for id in 0..bridge.slot_count() as u32 {
             if id == warm.main { continue; }
             let v = warm.unit.pool_verdict(id).unwrap();
-            assert_eq!(v.rank, TierRank::O1);
-            assert!(v.verified && v.counting_eligible && !v.provisional && !v.capped);
             let binding = bridge.slot_binding(id).unwrap();
+            assert!(v.verified && v.counting_eligible && !v.provisional && !v.capped, "{v:?}");
+            if binding.name.ends_with("::fmt") {
+                assert_eq!(v.rank, TierRank::O3Baseline);
+                formatting += 1;
+            } else {
+                assert_eq!(v.rank, TierRank::O1);
+            }
             let candidate = source.function(binding.sym, binding.family, None).unwrap();
-            assert_eq!(candidate.map(|(entry, _, _)| entry.verdict), streamed.then_some(v));
-            if binding.name.contains(if streamed { "::slow" } else { "::fmt" }) { promote = Some((id, binding.sym)); }
+            assert_eq!(candidate.map(|(entry, _, _)| entry.verdict), (streamed || v.rank == TierRank::O3Baseline).then_some(v));
+            if binding.name.ends_with(if streamed { "::slow" } else { "::fmt_fallback" }) { promote = Some((id, binding.sym)); }
         }
+        assert_eq!(formatting, 1);
         let (id, sym) = promote.unwrap();
         let up = &mut *warm.unit as *mut Unit;
         gate.request(jit::HydrateDemand::Host);
@@ -3574,7 +4006,7 @@ mod tests {
             pub extern "C" fn main() -> u64 { leaf() }
         "#).unwrap();
         for partial in [true, false] {
-            let (cold, mut image) = precompile_for_edit(&checkout, false);
+            let (cold, mut image) = precompile_for_edit(&checkout, false, &[]);
             assert_eq!(image.functions.len(), 3);
             assert_eq!(image.recipe.cold.len(), 1);
             if partial {
@@ -3588,6 +4020,15 @@ mod tests {
             let boot = desktop::Candidate::find(checkout.path(), "pool_desktop_run", &[], &cold.unit.session, false, None)
                 .unwrap().unwrap();
             assert_eq!(boot.is_complete_o3().unwrap(), (!partial).then_some(3));
+            let session = &cold.unit.session;
+            let mut other = session.options.clone();
+            other.live = !other.live;
+            let other = Arc::new(crate::Session { options: other, runtime: session.runtime.clone() });
+            let app = "pool_desktop_run";
+            assert!(!crate::run::o3_pool_preflight(&other, checkout.path(), app, &[]));
+            assert_eq!(crate::run::o3_pool_preflight(session, checkout.path(), app, &[]), !partial);
+            assert!(!crate::run::o3_pool_preflight(&other, checkout.path(), app, &[]));
+            drop(crate::run::boot_candidate(session, checkout.path(), app, &[]).unwrap());
             cold.end();
         }
     }
@@ -3610,12 +4051,14 @@ mod tests {
         let (defs, main) = match leaf {
             EditLeaf::Native | EditLeaf::Resume | EditLeaf::Restart => (r#"#[inline(never)] pub extern "C" fn leaf() -> u64 { 42 }"#, "leaf()"),
             EditLeaf::Rust => ("#[inline(never)] pub fn leaf() -> u64 { 42 }", "leaf()"),
-            // A call before the copy in main requires a patch guard. The
-            // demand-linked caller can inline the same leaf at entry.
-            // A stale copy in either caller gives 42 & 73.
-            EditLeaf::Inlined { .. } | EditLeaf::Slotless => ("#[inline(always)] pub fn leaf() -> u64 { 42 }
-                #[inline(never)] pub fn demand(n: u64) -> u64 { n & leaf() }",
-                if slotless { "demand(leaf())" } else { "let _ = notify(); demand(leaf())" }),
+            // Passing the fallback keeps a callable slot without executing it.
+            // In either case a stale copy in one caller gives 42 & 73.
+            EditLeaf::Inlined { .. } => ("#[inline(always)] pub fn leaf() -> u64 { 42 }
+                #[inline(never)] pub fn demand(n: u64, fallback: fn() -> u64) -> u64 {
+                    if n == 0 { fallback() } else { n & leaf() }
+                }", "let _ = notify(); demand(leaf(), leaf)"),
+            EditLeaf::Slotless => ("#[inline(always)] pub fn leaf() -> u64 { 42 }
+                #[inline(never)] pub fn demand(n: u64) -> u64 { n & leaf() }", "demand(leaf())"),
         };
         let src = format!(r#"#![no_std]
             {defs}
@@ -3624,7 +4067,7 @@ mod tests {
         "#);
         std::fs::write(&path, &src).unwrap();
         let (cold, image) = if precompile {
-            precompile_for_edit(&checkout, !matches!(leaf, EditLeaf::Inlined { streamed: false }))
+            precompile_for_edit(&checkout, !matches!(leaf, EditLeaf::Inlined { streamed: false }), &[])
         } else {
             let mut cold = launch_with(&checkout, Mode::On, Some(Default::default()), 0);
             assert_eq!(cold.call(cold.main), 42);
@@ -3696,14 +4139,12 @@ mod tests {
             for id in callers {
                 let hit = bridge.installed(id).unwrap();
                 assert_eq!(hit.object.verdict().rank, relax_pool_wire::TierRank::O3Baseline);
+                assert_no_inline_guards(hit);
                 if let Some(leaf) = leaf {
                     assert!(hit.object.links.inlined.contains(&leaf));
-                    let guarded = hit.object.links.guards.iter().any(|g| warm.unit.syms.tier_slot(g.id) == Some(leaf));
-                    assert_eq!(guarded, id == warm.main, "only main can wait before the inline site");
                     assert!(code.inlined_at(hit.code).unwrap().contains(&jit::Callee::from_slot(leaf)));
                 } else {
                     assert!(hit.object.links.inlined.is_empty());
-                    assert!(hit.object.links.guards.is_empty());
                 }
                 assert!(hit.object.proof.reads().iter().any(|r| r.kind == ReadKind::InlineCopy
                     && r.subject == Subject::InlineOnly(sym) && r.context == crate::cache::pool_cert::inline_context(false)
@@ -3796,6 +4237,7 @@ mod tests {
         if let Some((Some(leaf), callers)) = copied {
             let hosts = warm.unit.copies_of(leaf);
             for id in callers { assert!(hosts.contains(&id), "missing reverse link from {leaf} to {id}"); }
+            assert!(warm.unit.copy_hosts_of(leaf).is_empty());
         }
         let patch = apply(&mut warm);
         assert_eq!(patch.rung, reload::Rung::Patch, "{:?}", patch.lines);
@@ -4012,7 +4454,7 @@ mod tests {
             pub extern "C" fn main() -> u64 { first() ^ second() ^ unsafe { OWN } }
         "#).unwrap();
         let (cold, mut image) = if precompiled {
-            precompile_for_edit(&checkout, false)
+            precompile_for_edit(&checkout, false, &[])
         } else {
             let mut cold = launch_with(&checkout, Mode::On, Some(Default::default()), 0);
             assert_eq!(cold.call(cold.main), 42 ^ 17);
@@ -5335,14 +5777,13 @@ mod tests {
         // SAFETY: this test exclusively owns the child until the walk joins.
         let (_, reached) = unsafe { jit::try_precompile_o3_parallel(u, &roots, 1, &|| Ok(false), &|_| {}) }.unwrap();
         assert_eq!(reached.len(), 2);
-        let mut image = recording.snapshot_child(u).unwrap();
+        let image = recording.snapshot_child(u).unwrap();
         assert_eq!(image.functions.len(), 2);
-        crate::domain::prelink_child(&mut image);
-        assert!(image.recipe.cold.is_empty());
+        // Only the roots start the child: its callee stays cold, linked on its demand.
+        assert_eq!(image.recipe.cold.len(), 1);
         assert_eq!(image.recipe.entry, image.recipe.main);
-        assert_eq!(image.recipe.startup_slots().collect::<std::collections::BTreeSet<_>>(), [0, 1].into());
-        assert_eq!(image.recipe.startup.len(), 1);
-        assert_ne!(image.recipe.startup[0], image.recipe.main);
+        assert_eq!(image.recipe.startup_slots().collect::<std::collections::BTreeSet<_>>(), [0].into());
+        assert!(image.recipe.startup.is_empty());
         image.checked_records().unwrap();
         codegen_id::set_target_key_override(old);
     }
@@ -5350,19 +5791,19 @@ mod tests {
     #[test]
     fn embedded_pool_fast_launch_heals_a_late_call_and_relaunches_o3() {
         isolated_test!(embedded_pool_fast_launch_heals_a_late_call_and_relaunches_o3);
-        exercise_late_call(LateCall::Data);
+        exercise_late_call(LateCall::Data, false);
     }
 
     #[test]
     fn embedded_pool_late_call_keeps_its_alternate_direct_call() {
         isolated_test!(embedded_pool_late_call_keeps_its_alternate_direct_call);
-        exercise_late_call(LateCall::Alternate);
+        exercise_late_call(LateCall::Alternate, false);
     }
 
     #[test]
     fn embedded_pool_fast_launch_with_a_parked_profile() {
         isolated_test!(embedded_pool_fast_launch_with_a_parked_profile);
-        exercise_late_call(LateCall::Parked);
+        exercise_late_call(LateCall::Parked, false);
     }
 
     // The target image uses the Linux thread-pointer ABI.
@@ -5370,7 +5811,20 @@ mod tests {
     #[test]
     fn embedded_pool_late_call_preserves_tls_order_and_adds_a_new_template() {
         isolated_test!(embedded_pool_late_call_preserves_tls_order_and_adds_a_new_template);
-        exercise_late_call(LateCall::Tls);
+        exercise_late_call(LateCall::Tls, false);
+    }
+
+    #[test]
+    fn embedded_pool_late_call_releases_baked_pointer_graph_after_promotion() {
+        isolated_test!(embedded_pool_late_call_releases_baked_pointer_graph_after_promotion);
+        exercise_late_call(LateCall::Alternate, true);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn embedded_pool_late_call_extends_baked_tls_after_promotion() {
+        isolated_test!(embedded_pool_late_call_extends_baked_tls_after_promotion);
+        exercise_late_call(LateCall::Tls, true);
     }
 
     enum LateCall {
@@ -5381,7 +5835,7 @@ mod tests {
         Tls,
     }
 
-    fn exercise_late_call(case: LateCall) {
+    fn exercise_late_call(case: LateCall, release: bool) {
         let alternate = matches!(case, LateCall::Alternate);
         let late_name = if alternate { "delayed" } else { "later" };
         let tls = match case {
@@ -5444,7 +5898,8 @@ mod tests {
         let session = graph.unit.session.clone();
         let keys = TargetKeyOverride::for_prewarm(&session, target, 11, 12).unwrap();
         let old = codegen_id::set_target_key_override(Some(keys));
-        let seal = target.test_seal();
+        let mut seal = target.test_seal();
+        if release { seal.key.profile_digest = crate::cache::pool_publish::release_profile(); }
         let dispatch_abi = codegen_id::pool_abi().0;
         assert_ne!(seal.abi, dispatch_abi);
         let root = checkout.0.join("code");
@@ -5554,32 +6009,50 @@ mod tests {
             let pin = PoolGenerationLease::pin(publisher.clone()).unwrap().unwrap();
             assert_eq!(pin.selector().current.generation, generation);
             let entries = pin.desktop_pages(seal.key.app_id_digest).unwrap();
-            let page = MappedAppPage::open(&pin, &entries[0], &NeverCancel).unwrap();
-            assert!(page.fast_link() && page.mapped_tables().is_some());
-            let header = page.fast_launch().unwrap().header;
-            assert!(header.bindings >= header.total_syms);
-            page.fast_bindings().unwrap().check_direct_count(header.total_syms).unwrap();
-            assert_eq!(page.fast_startup_fns().unwrap().len(), header.startup_fns as usize);
-            assert_eq!(page.fast_data_plan().unwrap().len(), header.data_items as usize);
-            let mut bytes = pool_index::IndexBytes::default();
-            let index = bytes.open_election(&pin, &seal, &NeverCancel).unwrap().unwrap();
-            let app = index.app(seal.key).unwrap();
-            let main = index.binding(&app, index.recipe(&app).unwrap().main).unwrap();
-            let mut canonical = pool_index::IndexBytes::default();
-            let original = pool_index::open_app(&pin, &pin, pin.selector().current, &seal, &mut canonical, &NeverCancel).unwrap().unwrap();
-            assert_eq!(original.binding(&app, original.recipe(&app).unwrap().main).unwrap(), main);
-            let model = IndexModel::decode(&original).unwrap();
-            assert_eq!(IndexModel::decode(&index).unwrap(), model);
-            assert_eq!(IndexModel::decode(&page.open_cold_index(&NeverCancel).unwrap()).unwrap(), model);
-            let slot = page.fast_launch().unwrap().roots.get(1).unwrap();
-            let row = page.fast_cold_row(slot).unwrap();
-            assert_eq!(row.family, main.fn_code_key);
-            assert_eq!(row.object_id, main.selected.unwrap().object_id);
-            assert_eq!(row.verdict().unwrap().rank, rank);
-            assert_eq!(row.proof_off, 0, "the entry proof precedes cold winners");
-            let early = (0..header.total_syms).find(|&id| page.fast_name(id).unwrap().ends_with("early")).unwrap();
-            assert_eq!(page.fast_cold_row(early).unwrap().proof_off, u64::from(row.proof_len));
-            let later = (0..header.total_syms).find(|&id| page.fast_name(id).unwrap().ends_with(late_name));
+            let (main, early, later) = if release {
+                use relax_pool_wire::{index::{Binding, Selection}, PoolFile, PoolFileKind, PoolReader};
+                let entry = &entries[0];
+                let file = PoolFile { kind: PoolFileKind::Index, id: entry.file };
+                let bytes = pin.map_file(&pin, file).unwrap().unwrap();
+                let page = pool_index::MappedImage::open(&bytes, entry).unwrap();
+                let launch = page.launch().unwrap();
+                assert_eq!(launch.head.seal, seal);
+                let row = page.row(launch.roots.get(1).unwrap()).unwrap();
+                let verdict = row.verdict().unwrap();
+                assert_eq!(verdict.rank, rank);
+                let main = Binding { symbol: row.sym, identity_off: 0, identity_len: 0, fn_code_key: row.family, mode: verdict.mode,
+                    selected: Some(Selection { cert_digest: row.cert_digest, object_id: row.object_id }) };
+                let find = |name| (0..page.head.total_syms()).find(|&id| page.name(&page.row(id).unwrap()).unwrap().ends_with(name));
+                (main, find("early").unwrap(), find(late_name))
+            } else {
+                let page = MappedAppPage::open(&pin, &entries[0], &NeverCancel).unwrap();
+                assert!(page.fast_link() && page.mapped_tables().is_some());
+                let header = page.fast_launch().unwrap().header;
+                assert!(header.bindings >= header.total_syms);
+                page.fast_bindings().unwrap().check_direct_count(header.total_syms).unwrap();
+                assert_eq!(page.fast_startup_fns().unwrap().len(), header.startup_fns as usize);
+                assert_eq!(page.fast_data_plan().unwrap().len(), header.data_items as usize);
+                let mut bytes = pool_index::IndexBytes::default();
+                let index = bytes.open_election(&pin, &seal, &NeverCancel).unwrap().unwrap();
+                let app = index.app(seal.key).unwrap();
+                let main = index.binding(&app, index.recipe(&app).unwrap().main).unwrap();
+                let mut canonical = pool_index::IndexBytes::default();
+                let original = pool_index::open_app(&pin, &pin, pin.selector().current, &seal, &mut canonical, &NeverCancel).unwrap().unwrap();
+                assert_eq!(original.binding(&app, original.recipe(&app).unwrap().main).unwrap(), main);
+                let model = IndexModel::decode(&original).unwrap();
+                assert_eq!(IndexModel::decode(&index).unwrap(), model);
+                assert_eq!(IndexModel::decode(&page.open_cold_index(&NeverCancel).unwrap()).unwrap(), model);
+                let slot = page.fast_launch().unwrap().roots.get(1).unwrap();
+                let row = page.fast_cold_row(slot).unwrap();
+                assert_eq!(row.family, main.fn_code_key);
+                assert_eq!(row.object_id, main.selected.unwrap().object_id);
+                assert_eq!(row.verdict().unwrap().rank, rank);
+                assert_eq!(row.proof_off, 0, "the entry proof precedes cold winners");
+                let early = (0..header.total_syms).find(|&id| page.fast_name(id).unwrap().ends_with("early")).unwrap();
+                assert_eq!(page.fast_cold_row(early).unwrap().proof_off, u64::from(row.proof_len));
+                let later = (0..header.total_syms).find(|&id| page.fast_name(id).unwrap().ends_with(late_name));
+                (main, early, later)
+            };
             assert_eq!(later.is_some(), generation > 1);
             let mut req = link(source);
             req.dispatch_abi = seal.abi;
@@ -5591,8 +6064,10 @@ mod tests {
             assert_eq!(run.unit.hydrate.state(), jit::HydrateState::Deferred);
             if !tls {
                 let images = run.unit.hydrate.pool_bridge().unwrap().boot.storage.images.as_ref().unwrap();
-                assert!(images.images().filter(|(domain, _, image)| *domain == Some(0)
-                    && run.unit.syms.rw_sym_at(image.address).is_some()).count() >= 2,
+                let base = run.unit.syms.dom0();
+                assert!(images.images().filter(|(domain, _, image)| *domain == Some(0) && if release {
+                    image.address > base && image.address + image.size <= base + (1 << 32)
+                } else { run.unit.syms.rw_sym_at(image.address).is_some() }).count() >= 2,
                     "both promoted initializers must have private storage");
             }
             assert_eq!(run.unit.observed_startup_len, 2);
@@ -5676,8 +6151,13 @@ mod tests {
             if expected == 2 {
                 if tls {
                     assert!(initial.len() >= 4);
-                    assert_eq!(delta.data.len(), initial.len() + 1);
-                    for bytes in &initial { assert!(delta.data.iter().any(|(b, _)| b == bytes)); }
+                    if release {
+                        assert_eq!(delta.data.len(), 1);
+                        assert_eq!(delta.checked.baked.len(), 3);
+                    } else {
+                        assert_eq!(delta.data.len(), initial.len() + 1);
+                        for bytes in &initial { assert!(delta.data.iter().any(|(b, _)| b == bytes)); }
+                    }
                     // A second name for the same TLS template cannot become
                     // the selected generation, even with a valid symbol id.
                     use crate::cache::{pool_capture, pool_data::PoolSymDesc, pool_pack::PoolOpError};
@@ -5706,13 +6186,33 @@ mod tests {
                     let unchanged = PoolGenerationLease::pin(publisher.clone()).unwrap().unwrap();
                     assert_eq!(unchanged.selector(), cold_pin.selector());
                     delta.bindings.pop();
+                } else if release {
+                    assert!(delta.data.is_empty());
+                    assert_eq!(delta.checked.baked.len(), 2);
                 } else {
                     assert_eq!(delta.data.len(), initial.len());
                     for (bytes, _) in &delta.data { assert!(initial.contains(bytes), "recaptured initializer changed"); }
                 }
+                if release {
+                    let (&id, &original) = delta.checked.baked.iter().next().unwrap();
+                    delta.checked.baked.get_mut(&id).unwrap().row.init_digest.0[0] ^= 1;
+                    let moved = recorder.publish_delta(&delta, &publisher, request());
+                    assert!(matches!(moved, PublishOutcome::Failed { error: crate::cache::pool_pack::PoolOpError::SourceMoved,
+                        committed: None }), "{moved:?}");
+                    assert!(recorder.has_pending());
+                    let unchanged = PoolGenerationLease::pin(publisher.clone()).unwrap().unwrap();
+                    assert_eq!(unchanged.selector(), cold_pin.selector());
+                    delta.checked.baked.insert(id, original);
+                }
                 let upgraded = prior.publish_delta(prior_request(), &delta, &mut None);
-                assert!(matches!(upgraded, PublishOutcome::Committed(_)), "{upgraded:?}");
-                prior_launch(true);
+                if release {
+                    assert!(matches!(upgraded, PublishOutcome::Failed { error: crate::cache::pool_pack::PoolOpError::SourceMoved,
+                        committed: None }), "{upgraded:?}");
+                    prior_launch(false);
+                } else {
+                    assert!(matches!(upgraded, PublishOutcome::Committed(_)), "{upgraded:?}");
+                    prior_launch(true);
+                }
             }
             let mut stale = request();
             stale.source.sequence += 1;
@@ -5720,10 +6220,12 @@ mod tests {
             assert!(recorder.has_pending());
             if expected == 2 {
                 let pages = cold_pin.desktop_pages(seal.key.app_id_digest).unwrap();
-                let page = MappedAppPage::open(&cold_pin, &pages[0], &NeverCancel).unwrap();
+                let page = (!release).then(|| MappedAppPage::open(&cold_pin, &pages[0], &NeverCancel).unwrap());
                 jit::set_o3_baseline_probes(|| false, || 0);
-                assert!(matches!(page.open_cold_index(&NeverCancel),
-                    Err(crate::cache::pool_pack::PoolOpError::Pool(relax_pool_wire::PoolError::NoSpace))));
+                if let Some(page) = &page {
+                    assert!(matches!(page.open_cold_index(&NeverCancel),
+                        Err(crate::cache::pool_pack::PoolOpError::Pool(relax_pool_wire::PoolError::NoSpace))));
+                }
                 let full = recorder.publish_delta(&delta, &publisher, request());
                 assert!(matches!(full, PublishOutcome::Failed { committed: None,
                     error: crate::cache::pool_pack::PoolOpError::Pool(relax_pool_wire::PoolError::NoSpace) }), "{full:?}");
@@ -5731,11 +6233,16 @@ mod tests {
                 let unchanged = PoolGenerationLease::pin(publisher.clone()).unwrap().unwrap();
                 assert_eq!(unchanged.selector(), cold_pin.selector());
                 jit::set_o3_baseline_probes(|| false, || u64::MAX);
-                let index = page.open_cold_index(&NeverCancel).unwrap();
-                assert_eq!(index.recipe(&index.app(seal.key).unwrap()).unwrap().seal, seal);
+                if let Some(page) = page {
+                    let index = page.open_cold_index(&NeverCancel).unwrap();
+                    assert_eq!(index.recipe(&index.app(seal.key).unwrap()).unwrap().seal, seal);
+                } else {
+                    let selected = pool_index::open_image_launch(&cold_pin, &cold_pin, &pages[0], &NeverCancel).unwrap().unwrap();
+                    assert_eq!(selected.launch.seal, seal);
+                }
             }
-            let PublishOutcome::Committed(done) = recorder.publish_delta(&delta, &publisher, request())
-                else { panic!("failed to publish generation {expected}") };
+            let result = recorder.publish_delta(&delta, &publisher, request());
+            let PublishOutcome::Committed(done) = result else { panic!("failed to publish generation {expected}: {result:?}") };
             assert_eq!(done.selector.current.generation, expected);
             assert!(done.report.refused.is_empty());
             assert!(!recorder.has_pending());

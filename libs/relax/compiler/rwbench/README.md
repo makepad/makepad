@@ -29,7 +29,7 @@ in-repo inputs; no UI, GPU or window. The micro-kernels live in `../bench_rt`.
 With the commercial checkout at `apps/commercial`, `run.py` also runs the workloads of `apps/commercial/relax_tests/src/bench.rs`
 (package `relax-commercial-tests`, binary `relax-rwbench-commercial`, this crate's `src/harness.rs` included by path), after the
 OSS ones and in the same rounds and tables: `sandbox_sim` (a game sim over box3d f64: a crate stack and a capsule-mover
-scene, 300 ticks each, plus a vehicle lap), `level_walk` (nav grid build and seeded walker tours), `model_build` (a props program
+scene, 300 ticks each, plus a vehicle lap), `model_build` (a props program
 and a character preset built to GLB through the model-script registry and libs/model). `RW_COMMERCIAL=0` leaves them out;
 `NATIVE_COMMERCIAL` names a prebuilt rustc binary of it. The same package's default binary is diff_fast's commercial package program set.
 

@@ -433,7 +433,7 @@ impl SlpTree {
                 SlpNode::Leaf | SlpNode::Imm(_) => 1,
             };
         }
-        let gain = 4 * ops + replaced.loads as i64 - made + seed;
+        let gain = self.lanes as i64 * ops + replaced.loads as i64 - made + seed;
         if loads > 0 { gain > 0 } else { ops >= 3 && gain >= 2 }
     }
 
@@ -913,6 +913,7 @@ fn sum_terms(region: &[Inst], defs: &FxHashMap<VReg, usize>, uses: &[u32], p: us
 /// or none, so it holds there the value the tree's operations read.
 fn plan_quad_region(
     f: &mut Func,
+    stack_room: Option<&[u32]>,
     region: &[Inst],
     uses: &[u32],
     fast: bool,
@@ -941,6 +942,21 @@ fn plan_quad_region(
     // per operation, up to four of its values later code reads
     let mut live_out: Vec<((SlpOp, Option<i64>), LaneTuple, usize)> = Vec::new();
     for (i, inst) in region.iter().enumerate() {
+        if stack_room.is_some() {
+            let Inst::FBin(op, false, ..) = inst else { continue };
+            for n in [3, 4] {
+                if i + 1 < n { continue; }
+                let mut lanes = [NO_LANE; 4];
+                if region[i + 1 - n..=i].iter().zip(&mut lanes).all(|(inst, r)| {
+                    let Inst::FBin(o, false, d, ..) = inst else { return false };
+                    *r = *d;
+                    o == op
+                }) {
+                    seeds.push((lanes, i, None));
+                }
+            }
+            continue;
+        }
         if let Some((terms, adds)) = sum_terms(region, &defs, uses, i, fast) {
             seeds.push((terms, i, Some(adds)));
         }
@@ -971,6 +987,7 @@ fn plan_quad_region(
         for (lanes, at, sum) in seeds.into_iter().rev() {
             let roots = match (sum, &region[at]) {
                 (Some(_), &Inst::FBin(_, _, r, ..)) => vec![r],
+                _ if lanes[3] == NO_LANE => lanes[..3].to_vec(),
                 _ => lanes.to_vec(),
             };
             // the tree defines its results at `at`: nothing in the region reads them before
@@ -982,14 +999,27 @@ fn plan_quad_region(
                 continue;
             }
             let mut tree = SlpTree::new(VW::S);
+            if lanes[3] == NO_LANE { tree.lanes = 3; }
             let Some(top) = tree.collect(lanes, &view) else { continue };
+            if let Some(room) = stack_room {
+                let lanes = tree.lanes;
+                if !matches!(tree.nodes[top].1, SlpNode::Op(..)) || !tree.nodes.iter_mut().all(|(t, node)| match *node {
+                    SlpNode::Leaf => {
+                        if lanes == 3 { t[3] = t[0]; }
+                        t[1..].iter().all(|&x| x == t[0])
+                    }
+                    SlpNode::Op(SlpOp::Lane(VX::FAdd(..) | VX::FSub(..) | VX::FMul(..) | VX::FDiv(..)), _) => true,
+                    SlpNode::Load(base, off) => off >= 0 && room[base.0 as usize] >= off as u32 + 16,
+                    _ => false,
+                }) { continue; }
+            }
             if matches!(tree.nodes[top].1, SlpNode::Op(o, _) if o.mask()) {
                 continue;
             }
             let Some(replaced) = tree.replaced(&roots, extra, uses, &view) else { continue };
             // a sum's three adds become two shuffles, two adds and an extract; a quad's values
             // four extracts
-            if !tree.quad_profitable(&replaced, if sum.is_some() { -2 } else { -4 }) || replaced.at.iter().any(|&i| removed_at[i]) {
+            if !tree.quad_profitable(&replaced, if sum.is_some() { -2 } else { -(tree.lanes as i64) }) || replaced.at.iter().any(|&i| removed_at[i]) {
                 continue;
             }
             for &i in &replaced.at {
@@ -1024,16 +1054,19 @@ fn plan_quad_region(
 /// (`(t0 + t1) + (t2 + t3)`; with fast math any association) or four values of one operation that
 /// later code reads, packed with their operations; lanes loaded side by side are one vector load.
 fn pack_quad_trees(options: &relax_session::Options, f: &mut Func) -> bool {
-    let fma = crate::opt::hardware_fma(options);
+    let wasm32 = options.target.starts_with("wasm32-");
+    let fma = !wasm32 && crate::opt::hardware_fma(options);
     // the smallest tree that pays: four products and the three adds of their sum
+    let min_ops = if wasm32 { 6 } else { 7 };
     let candidates: Vec<usize> = (0..f.blocks.len())
-        .filter(|&b| f.blocks[b].insts.iter().filter(|i| slp_op(i, VW::S, &f.vregs, fma).is_some_and(|(_, d, ..)| f.vregs[d.0 as usize] == Cls::F32)).take(7).count() == 7)
+        .filter(|&b| f.blocks[b].insts.iter().filter(|i| slp_op(i, VW::S, &f.vregs, fma).is_some_and(|(_, d, ..)| f.vregs[d.0 as usize] == Cls::F32)).take(min_ops).count() == min_ops)
         .collect();
     if candidates.is_empty() {
         return false;
     }
     let share = !relax_backend::stats::opt_off(options, "-vecsplat");
-    let fast = crate::opt::simd_fast(f);
+    let fast = !wasm32 && crate::opt::simd_fast(f);
+    let room = wasm32.then(|| wasm_stack_room(f));
     let uses = use_counts(f);
     let constants = constants32(f);
     let mut changed = false;
@@ -1053,8 +1086,8 @@ fn pack_quad_trees(options: &relax_session::Options, f: &mut Func) -> bool {
             for i in region {
                 for_defs(i, |d| { cache.scalars.remove(&d); });
             }
-            if region.len() >= 7 {
-                plan_quad_region(f, region, &uses, fast, fma, start, &mut removed_at[start..end], &mut insert, &constants, &mut cache, share);
+            if region.len() >= min_ops {
+                plan_quad_region(f, room.as_deref(), region, &uses, fast, fma, start, &mut removed_at[start..end], &mut insert, &constants, &mut cache, share);
             }
             if let Some(stop) = old.get(end) {
                 if matches!(*stop, Inst::Call(..)) {
@@ -1895,6 +1928,55 @@ fn vectorize_stream_maps(options: &relax_session::Options, f: &mut Func) -> bool
     vectorize_stream_maps_with_analysis(options, f, &mut FuncAnalysis::new())
 }
 
+// Track the guaranteed bytes remaining in a frame object, including through
+// masked indexing. A missing definition, wrap or unknown bound gives no room.
+fn wasm_stack_room(f: &Func) -> Vec<u32> {
+    let mut room = vec![0u32; f.vregs.len()];
+    let mut bound = vec![u32::MAX; f.vregs.len()];
+    let mut defs = vec![0u32; f.vregs.len()];
+    for p in &f.params { defs[p.0 as usize] += 1; }
+    for i in f.blocks.iter().flat_map(|b| &b.insts) { for_defs(i, |d| defs[d.0 as usize] += 1); }
+    for inst in f.blocks.iter().flat_map(|b| &b.insts) {
+        let (d, bytes) = match *inst {
+            Inst::SlotAddr(d, s) => (d, f.slots[s as usize].size),
+            Inst::IBinI(IOp::And, U32, d, _, k) => {
+                if defs[d.0 as usize] == 1 { bound[d.0 as usize] = k as u32; }
+                continue;
+            }
+            Inst::IBinI(IOp::Shl, U32, d, v, k) if (0..32).contains(&k) => {
+                if defs[d.0 as usize] == 1 {
+                    bound[d.0 as usize] = u32::try_from(u64::from(bound[v.0 as usize]) << k).unwrap_or(u32::MAX);
+                }
+                continue;
+            }
+            Inst::IBin(IOp::Add, U32, d, x, y) => (d, room[x.0 as usize].saturating_sub(bound[y.0 as usize])),
+            Inst::Mov(d, x) => (d, room[x.0 as usize]),
+            _ => continue,
+        };
+        if defs[d.0 as usize] == 1 { room[d.0 as usize] = bytes; }
+    }
+    room
+}
+
+/// Pack adjacent results without changing floating point association. Three
+/// lanes are enough when every load has room for a full vector and the
+/// fourth result is unobserved. Ordinary live-out and alias checks still apply.
+pub fn wasm_triples(options: &relax_session::Options, f: &mut Func) -> bool {
+    if f.slots.is_empty() || options.no_vectorize || !options.target.starts_with("wasm32-") { return false; }
+    let changed = pack_quad_trees(options, f);
+    if changed { f.used_features |= IrFeature::SlpVectorize.bit(); }
+    changed
+}
+
+/// Counted wasm32 maps keep their original scalar loop for overlap, wrap,
+/// short inputs, and the final incomplete vector.
+pub fn wasm_maps(options: &relax_session::Options, f: &mut Func) -> bool {
+    if options.no_vectorize || !options.target.starts_with("wasm32-") { return false; }
+    let changed = stream_maps(options, f, None, &mut FuncAnalysis::new());
+    if changed { f.used_features |= IrFeature::SlpVectorize.bit(); }
+    changed
+}
+
 fn pack_expressions(options: &relax_session::Options, f: &mut Func) -> bool {
     let mut changed = false;
     if options.target.starts_with("aarch64-") || options.target.starts_with("x86_64-") {
@@ -2191,6 +2273,8 @@ fn plan<'a>(options: &relax_session::Options, f: &Func, fast_sums: bool, head: u
         Inst::Store(m @ (Mem::F32 | Mem::F64), ..) => Lane::of(*m),
         _ => None,
     });
+    let wasm32 = options.target.starts_with("wasm32-");
+    let addr_ty = if wasm32 { U32 } else { U64_TY };
     let mut kind: Option<Lane> = None;
     let mut row = None;
     let mut row_addr = None;
@@ -2290,12 +2374,12 @@ fn plan<'a>(options: &relax_session::Options, f: &Func, fast_sums: bool, head: u
                         sv[d.0 as usize] = x;
                     }
                 },
-                Inst::IBinI(op @ (IOp::Add | IOp::Sub), it, d, s, k) if it == U64_TY => {
+                Inst::IBinI(op @ (IOp::Add | IOp::Sub), it, d, s, k) if it == addr_ty && (!wasm32 || matches!(sv[s.0 as usize], Sv::Addr(..))) => {
                     let Sv::Addr(r, off) = sv[s.0 as usize] else { refuse!("addr-not-affine") };
                     let Some(off) = (if op == IOp::Add { off.checked_add(k) } else { off.checked_sub(k) }) else { refuse!("addr-overflow") };
                     sv[d.0 as usize] = Sv::Addr(r, off);
                 }
-                Inst::IBinI(IOp::Shl, it, d, s, k @ 1..=3) if it == U64_TY => {
+                Inst::IBinI(IOp::Shl, it, d, s, k @ 1..=3) if it == addr_ty && (!wasm32 || matches!(sv[s.0 as usize], Sv::Addr(..))) => {
                     if let Sv::Row(iv, bias, off) = sv[s.0 as usize] {
                         sv[d.0 as usize] = Sv::RowScaled(iv, bias, off, k as u8);
                         continue;
@@ -2304,7 +2388,7 @@ fn plan<'a>(options: &relax_session::Options, f: &Func, fast_sums: bool, head: u
                     if !roots.contains(&r) { refuse!("addr-not-root"); }
                     sv[d.0 as usize] = Sv::Scaled(r, off, k as u8);
                 }
-                Inst::IBin(IOp::Add, it, d, a, b2) if it == U64_TY && (matches!(sv[a.0 as usize], Sv::Scaled(..)) || matches!(sv[b2.0 as usize], Sv::Scaled(..))) => {
+                Inst::IBin(IOp::Add, it, d, a, b2) if it == addr_ty && (matches!(sv[a.0 as usize], Sv::Scaled(..)) || matches!(sv[b2.0 as usize], Sv::Scaled(..))) => {
                     let (Sv::Addr(base, 0), Sv::Scaled(iv, off, sh)) = (match (sv[a.0 as usize], sv[b2.0 as usize]) {
                         (x @ Sv::Addr(..), y @ Sv::Scaled(..)) => (x, y),
                         (y @ Sv::Scaled(..), x @ Sv::Addr(..)) => (x, y),
@@ -2700,6 +2784,15 @@ fn plan<'a>(options: &relax_session::Options, f: &Func, fast_sums: bool, head: u
         refuse!("short-broadcast-map");
     }
     if p.counts.is_empty() && p.end_guards.is_empty() && p.lt_guards.is_empty() { refuse!("guard-unbounded"); }
+    if wasm32 {
+        // Only counted, indexed maps. A single bound on the induction variable
+        // and a per-stream address check in the preheader cover the whole run.
+        if !matches!(&p.ivs[..], [iv] if matches!(p.lt_guards.as_slice(), [(r, 0, _, false)] if iv == r))
+            || !p.counts.is_empty() || !p.walkers.is_empty() || !p.end_guards.is_empty() || !p.zero_guards.is_empty()
+            || p.row.is_some() || !matches!(f.blocks[last as usize].term, Term::Jump(_))
+            || streams.iter().any(|s| s.iv != Some(p.ivs[0]) || s.disp != 0)
+        { refuse!("wasm32-address"); }
+    }
     relax_backend::remark::loop_stage(4);
     Some(p)
 }
@@ -2822,7 +2915,7 @@ fn cost(options: &relax_session::Options, p: &Plan<'_>) -> Shape {
     let pair = !p.loads.is_empty() && (use_cursors || wide || (options.target.starts_with("x86_64-") && options.cpu.avx2 && p.kind != Lane::Byte));
     // Four independent chains hide reduction latency. Keep the live-vector budget
     // for dual reductions and for maps carrying a separate float index per chunk.
-    let chunks = if !pair { 1 } else if p.sums.len() == 1 && p.wops.len() <= 12
+    let chunks = if options.target.starts_with("wasm32-") { 2 } else if !pair { 1 } else if p.sums.len() == 1 && p.wops.len() <= 12
         && !p.wops.iter().any(|w| matches!(w, WOp::Index(..))) { 4 } else { 2 };
     Shape { chunks, use_cursors, span: vec_bytes * chunks as i64, lanes, shift, vec_cls }
 }
@@ -2848,6 +2941,7 @@ fn zero_preserving(wops: &[WOp], k: usize) -> bool {
 fn emit(options: &relax_session::Options, f: &mut Func, p: Plan<'_>, epilogue: Epilogue, shape: Shape) {
     let Plan { head, members, slots, sv, loads, mut store, sums, row, wops, ordered_bounds, invariant_guards, indexed_nonnull,
         zero_guards, end_guards, lt_guards, last, sz, counts, walkers, ivs, .. } = p;
+    let wasm32 = options.target.starts_with("wasm32-");
     let resume = if let Epilogue::Exit(exit) = epilogue { exit } else { head };
     let Shape { chunks, use_cursors, span, lanes, shift, vec_cls } = shape;
     // a 256-bit loop's last vector may be a 128-bit one: entry takes that many elements (a
@@ -2974,6 +3068,10 @@ fn emit(options: &relax_session::Options, f: &mut Func, p: Plan<'_>, epilogue: E
             }
         };
         let (ord, avail, enough, left) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
+        if wasm32 {
+            let fits = f.vreg(Cls::I);
+            and_ok(f, &mut init, ok, Inst::ICmpI(Cond::Le, false, fits, n, u32::MAX as i64));
+        }
         if signed {
             // both non-negative: the signed order is the unsigned one
             let (any, hi, pos0) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
@@ -3055,14 +3153,33 @@ fn emit(options: &relax_session::Options, f: &mut Func, p: Plan<'_>, epilogue: E
             init.push(Inst::IBinI(IOp::Add, U64_TY, u, a, st.disp));
             a = u;
         }
+        if wasm32 {
+            let (start, end, room, count, fits) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
+            init.push(Inst::Conv(Conv::IntToInt(U32), start, a));
+            init.push(Inst::Iconst(end, 1 << 32));
+            init.push(Inst::IBin(IOp::Sub, U64_TY, room, end, start));
+            init.push(Inst::IBinI(IOp::Shr, U64_TY, count, room, shift));
+            and_ok(f, init, ok, Inst::ICmp(Cond::Le, false, fits, trip, count));
+            a = start;
+        }
         eff.push((st, a));
         a
     };
+    if wasm32 {
+        for st in loads.iter().map(|x| x.0).chain(store.map(|s| s.0)) {
+            eff_of(f, &mut init, st);
+        }
+    }
     // The stream increments by precisely one element on every scalar iteration.
     // Run at most the full elements before unsigned address wrap. At zero the
     // cap is zero, so the original iterator can leave without loading or storing.
     for &stream in &indexed_nonnull {
         let start = eff_of(f, &mut init, stream);
+        if wasm32 {
+            let nonnull = f.vreg(Cls::I);
+            and_ok(f, &mut init, ok, Inst::ICmpI(Cond::Ne, false, nonnull, start, 0));
+            continue;
+        }
         let remaining = f.vreg(Cls::I);
         init.push(Inst::INeg(U64_TY, remaining, start));
         init.push(Inst::IBinI(IOp::Shr, U64_TY, remaining, remaining, shift));
@@ -4198,7 +4315,7 @@ fn linear_cycle(f: &Func, head: u32, members: &[bool], preds: &[Vec<u32>]) -> Op
 
 /// An instruction that may run where the code did not ask for it: one result, no memory access,
 /// no trap (float arithmetic does not trap; integer division does).
-fn speculatable(i: &Inst) -> bool {
+pub fn speculatable(i: &Inst) -> bool {
     match i {
         Inst::Mov(..) | Inst::Iconst(..) | Inst::Fconst(..) | Inst::SlotAddr(..) | Inst::FBin(..) | Inst::FUnary(..) | Inst::FCmp(..) | Inst::ICmp(..) | Inst::ICmpI(..) | Inst::Sel(..) => true,
         Inst::IBin(op, ..) | Inst::IBinI(op, ..) => matches!(op, IOp::Add | IOp::Sub | IOp::Mul | IOp::And | IOp::Or | IOp::Xor | IOp::Shl | IOp::Shr),
@@ -5118,6 +5235,77 @@ mod slp_tests {
         f.blocks[3].term = Term::Ret(vec![]);
         finish(&mut f);
         f
+    }
+
+    #[test]
+    fn wasm_packs_three_lanes_only_with_space_for_four() {
+        let options = Options { target: "wasm32-unknown-unknown".into(), ..Options::default() };
+        for (size, mask, pack) in [(64, 3, true), (60, 3, false), (64, 7, false)] {
+            let mut f = Func::new("columns".into(), 0);
+            let [src, index, col, bytes, base, out] = std::array::from_fn(|_| f.vreg(Cls::I));
+            let [scale, bias] = std::array::from_fn(|_| f.vreg(Cls::F32));
+            f.params = vec![index, out, scale, bias];
+            let slot = f.slot(size, 4);
+            f.block();
+            let mut code = vec![
+                Inst::SlotAddr(src, slot),
+                Inst::IBinI(IOp::And, U32, col, index, mask),
+                Inst::IBinI(IOp::Shl, U32, bytes, col, 4),
+                Inst::IBin(IOp::Add, U32, base, src, bytes),
+            ];
+            let mut adds = Vec::new();
+            let mut stores = Vec::new();
+            for off in [0, 4, 8] {
+                let [x, y, z] = std::array::from_fn(|_| f.vreg(Cls::F32));
+                code.push(Inst::Load(Mem::F32, x, base, off));
+                code.push(Inst::FBin(FOp::Mul, false, y, x, scale));
+                adds.push(Inst::FBin(FOp::Add, false, z, y, bias));
+                stores.push(Inst::Store(Mem::F32, out, off, z));
+            }
+            code.extend(adds);
+            code.extend(stores);
+            f.blocks[0].insts = code;
+            f.blocks[0].term = Term::Ret(vec![]);
+            finish(&mut f);
+            assert_eq!(wasm_triples(&options, &mut f), pack);
+            assert_eq!(count(&f, |i| matches!(i, Inst::VLoad(..))), usize::from(pack));
+            assert_eq!(count(&f, |i| matches!(i, Inst::VExtract(..))), 3 * usize::from(pack));
+            assert_eq!(count(&f, |i| matches!(i, Inst::VFma(..))), 0);
+            f.verify().unwrap();
+        }
+    }
+
+    #[test]
+    fn wasm_map_guards_addresses_and_keeps_a_scalar_tail() {
+        let mut options = Options { target: "wasm32-unknown-unknown".into(), ..Options::default() };
+        let mut f = Func::new("xor".into(), 0);
+        let [dst, src, n, key, i, c, offset, p, q, x, y] = std::array::from_fn(|_| f.vreg(Cls::I));
+        f.params = vec![dst, src, n, key];
+        for _ in 0..4 { f.block(); }
+        f.blocks[0].insts = vec![Inst::Iconst(i, 0)];
+        f.blocks[0].term = Term::Jump(1);
+        f.blocks[1].insts = vec![Inst::ICmp(Cond::Lt, false, c, i, n)];
+        f.blocks[1].term = Term::Branch(c, 2, 3);
+        f.blocks[2].insts = vec![
+            Inst::IBinI(IOp::Shl, U32, offset, i, 2),
+            Inst::IBin(IOp::Add, U32, p, src, offset),
+            Inst::IBin(IOp::Add, U32, q, dst, offset),
+            Inst::Load(Mem::Int(4, false), x, p, 0),
+            Inst::IBin(IOp::Xor, U32, y, x, key),
+            Inst::Store(Mem::Int(4, false), q, 0, y),
+            Inst::IBinI(IOp::Add, U32, i, i, 1),
+        ];
+        f.blocks[2].term = Term::Jump(1);
+        f.blocks[3].term = Term::Ret(vec![]);
+        finish(&mut f);
+        options.no_vectorize = true;
+        assert!(!wasm_maps(&options, &mut f));
+        options.no_vectorize = false;
+        assert!(wasm_maps(&options, &mut f));
+        assert_eq!(count(&f, |i| matches!(i, Inst::Iconst(_, 0x1_0000_0000))), 2);
+        assert!(count(&f, |i| matches!(i, Inst::VStore(..) | Inst::VStoreX(..))) > 0);
+        assert_eq!(count(&f, |i| matches!(i, Inst::Store(..))), 1);
+        f.verify().unwrap();
     }
 
     #[test]

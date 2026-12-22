@@ -148,26 +148,33 @@ pub(crate) const fn run_utf8_validation(v: &[u8]) -> Result<(), Utf8Error> {
 }
 
 /// Decodes the code point starting at byte `i` of valid UTF-8 `b`: (code point, width).
+#[inline]
 pub(crate) fn decode_at(b: &[u8], i: usize) -> (u32, usize) {
     let x = b[i];
     if x < 128 {
         return (x as u32, 1);
     }
-    let init = (x & (0x7F >> 2)) as u32;
-    let y = b[i + 1];
-    let mut ch = (init << 6) | (y & 0x3F) as u32;
-    if x >= 0xE0 {
-        let z = b[i + 2];
-        let y_z = (((y & 0x3F) as u32) << 6) | (z & 0x3F) as u32;
-        ch = (init << 12) | y_z;
-        if x >= 0xF0 {
-            let w = b[i + 3];
-            ch = ((init & 7) << 18) | (y_z << 6) | (w & 0x3F) as u32;
-            return (ch, 4);
-        }
-        return (ch, 3);
+    decode_multibyte(b, i, x as u32)
+}
+
+/// decode_at past ASCII, `x` the first byte. The checked read of a sequence's last byte is the
+/// bounds proof of those before it.
+#[inline(never)]
+fn decode_multibyte(b: &[u8], i: usize, x: u32) -> (u32, usize) {
+    if x < 0xE0 {
+        let y = (b[i + 1] & 0x3F) as u32;
+        return ((x & 0x1F) << 6 | y, 2);
     }
-    (ch, 2)
+    if x < 0xF0 {
+        let z = (b[i + 2] & 0x3F) as u32;
+        // SAFETY: i + 2 is in bounds
+        let y = unsafe { *b.get_unchecked(i + 1) & 0x3F } as u32;
+        return ((x & 0x0F) << 12 | y << 6 | z, 3);
+    }
+    let w = (b[i + 3] & 0x3F) as u32;
+    // SAFETY: i + 3 is in bounds
+    let (y, z) = unsafe { ((*b.get_unchecked(i + 1) & 0x3F) as u32, (*b.get_unchecked(i + 2) & 0x3F) as u32) };
+    ((x & 0x07) << 18 | y << 12 | z << 6 | w, 4)
 }
 
 /// Decodes the code point ending just before byte `end` of valid UTF-8 `b`: (code point, width).

@@ -31,7 +31,8 @@ use relax_pool_wire::index::{select_candidate, FunctionEntry};
 use relax_pool_wire::recipe::AppSeal;
 use relax_pool_wire::record::{BodyFeatureStamp, ReloadDep, ReloadKind, TargetArch};
 use relax_pool_wire::{Digest32, LoweringMode, NeverCancel, TierRank, TierVerdict, WireError, WireReader, WireWriter};
-use std::sync::{Arc, OnceLock};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// Hash domains (versioned with their grammar).
 pub const FAMILY_DOMAIN: &[u8] = b"relax-fn-family-v1\0";
@@ -644,6 +645,43 @@ pub trait FactEnv {
     fn sealed_inputs(&self) -> Option<Digest32> { None }
 }
 
+/// What an authenticated image certificate leaves behind: enough to answer for its row again.
+#[derive(Clone, Copy)]
+struct ProofSeal {
+    summary: Digest32,
+}
+
+/// The certificates of one block of image slots. An election reads the summary, and the link
+/// after it the reads: `opened` hands that one decode over. Nothing keeps the reads for longer,
+/// since the mapped page can always produce them again.
+pub(crate) struct ProofGroup {
+    seals: Box<[OnceLock<ProofSeal>]>,
+    opened: Mutex<HashMap<u32, Arc<Fields>>>,
+}
+
+impl ProofGroup {
+    pub(crate) fn new(slots: u32) -> Self {
+        Self { seals: (0..slots).map(|_| OnceLock::new()).collect(), opened: Mutex::default() }
+    }
+
+    fn seal(&self, slot: u32) -> &OnceLock<ProofSeal> { &self.seals[slot as usize % self.seals.len()] }
+
+    fn opened(&self) -> std::sync::MutexGuard<'_, HashMap<u32, Arc<Fields>>> { self.opened.lock().unwrap_or_else(|e| e.into_inner()) }
+
+    fn take(&self, slot: u32) -> Option<Arc<Fields>> {
+        let mut opened = self.opened();
+        let fields = opened.remove(&slot);
+        if opened.is_empty() { *opened = HashMap::new(); }
+        fields
+    }
+
+    /// Drop what elections opened and no link took.
+    pub(crate) fn release(&self) {
+        let opened = std::mem::take(&mut *self.opened());
+        drop(opened);
+    }
+}
+
 pub(crate) enum ProjectionPage {
     Tables(super::pool_index::MappedAppPage),
     Image(super::pool_index::MappedImage),
@@ -723,29 +761,62 @@ impl ProofMap {
         Ok(relax_pool_wire::FrameLocator { pack_id, frame_id: u64::from(frame), raw_offset: u64::from(off), raw_len })
     }
 
-    fn image_proof(&self, slot: u32, row: &relax_pool_wire::fast::FastColdRow) -> Result<&Cert, WireError> {
+    /// The certificate of image slot `slot`, authenticated against its row. The caller owns the reads.
+    fn image_proof(&self, slot: u32, row: &relax_pool_wire::fast::FastColdRow) -> Result<Arc<Fields>, WireError> {
         let image = self.image().ok_or(WireError::Invalid { field: "proof image" })?;
-        let cell = image.proof_cell(slot)?;
-        if cell.get().is_none() {
-            let bytes = image.certificate(row)?;
-            let cert = CertRecord::open(&bytes, &row.cert_digest).map_err(|_| WireError::Invalid { field: "image certificate" })?;
-            let _ = cell.set(cert);
+        let group = image.proof_group(slot)?;
+        if let Some(fields) = group.take(slot) {
+            if fields.digest.get() != Some(&row.cert_digest) { return Err(WireError::CorruptBlock); }
+            return Ok(fields);
         }
-        cell.get().filter(|c| c.digest() == row.cert_digest).ok_or(WireError::CorruptBlock)
+        let bytes = image.certificate(row)?;
+        let fields = Fields::open(&bytes, &row.cert_digest).map_err(|_| WireError::Invalid { field: "image certificate" })?;
+        let summary = *fields.summary.get().ok_or(WireError::CorruptBlock)?;
+        group.seal(slot).get_or_init(|| ProofSeal { summary });
+        Ok(Arc::new(fields))
+    }
+
+    /// The dependency summary of slot `slot`'s winner. Only a startup row states its own.
+    fn summary(&self, slot: u32, row: &relax_pool_wire::fast::FastColdRow) -> Result<Digest32, WireError> {
+        let Some(image) = self.image().filter(|_| row.dep_summary_digest.is_zero()) else { return Ok(row.dep_summary_digest) };
+        let group = image.proof_group(slot)?;
+        if let Some(seal) = group.seal(slot).get() {
+            if image.digest(slot)?.cert_digest != row.cert_digest { return Err(WireError::CorruptBlock); }
+            return Ok(seal.summary);
+        }
+        let fields = self.image_proof(slot, row)?;
+        let summary = *fields.summary.get().ok_or(WireError::CorruptBlock)?;
+        group.opened().insert(slot, fields);
+        Ok(summary)
+    }
+
+    /// The reads of an image slot, checked against its startup winner when it has one.
+    fn image_fields(&self, slot: u32) -> Result<Arc<Fields>, WireError> {
+        let row = self.row(slot)?;
+        if row.dep_summary_digest.is_zero() { self.image_proof(slot, &row) } else { self.startup_proof(slot) }
     }
 
     /// Check the full cold winner and its expansion before an edit can
     /// index a startup body. The publication path only needs the sealed row.
-    pub(crate) fn startup_proof(&self, slot: u32) -> Result<&Cert, WireError> {
+    fn startup_proof(&self, slot: u32) -> Result<Arc<Fields>, WireError> {
         let image = self.image().ok_or(WireError::CorruptBlock)?;
         let w = image.startup.get(slot as usize).and_then(OnceLock::get).ok_or(WireError::CorruptBlock)?;
         let mut row = image.row(slot)?;
-        let cert = self.image_proof(slot, &row)?;
-        row.dep_summary_digest = cert.summary_digest();
-        if row != w.row || image.slot(&row.sym)? != Some(slot) || cert.features() != self.stamps.get(w.stamp).copied() {
+        let fields = self.image_proof(slot, &row)?;
+        row.dep_summary_digest = *fields.summary.get().ok_or(WireError::CorruptBlock)?;
+        if row != w.row || image.slot(&row.sym)? != Some(slot) || fields.features != self.stamps.get(w.stamp).copied() {
             return Err(WireError::CorruptBlock);
         }
-        Ok(cert)
+        Ok(fields)
+    }
+
+    /// Check every published startup winner against its cold row.
+    pub(crate) fn check_startup_proofs(&self) -> Result<(), WireError> {
+        let Some(image) = self.image() else { return Ok(()) };
+        for (slot, cell) in image.startup.iter().enumerate() {
+            if cell.get().is_some() { self.startup_proof(slot as u32)?; }
+        }
+        Ok(())
     }
 
     pub(crate) fn pin_startup(self: &Arc<Self>, slot: u32, row: relax_pool_wire::fast::FastColdRow,
@@ -768,12 +839,18 @@ impl ProofMap {
 
     /// Selection and later edits read the same winner from this sealed generation.
     pub(crate) fn function(&self, row: &relax_pool_wire::fast::FastColdRow) -> Result<FunctionEntry, WireError> {
+        let slot = match self.image().filter(|_| row.dep_summary_digest.is_zero()) {
+            Some(image) => image.slot(&row.sym)?.ok_or(WireError::CorruptBlock)?,
+            None => 0,
+        };
+        self.function_at(slot, row)
+    }
+
+    /// `function` for a row read from `slot`.
+    fn function_at(&self, slot: u32, row: &relax_pool_wire::fast::FastColdRow) -> Result<FunctionEntry, WireError> {
         let locator = self.locator(row.pack_idx, row.frame_id, row.raw_off, row.raw_len)?;
         let verdict = row.verdict()?;
-        let summary = if let Some(image) = self.image().filter(|_| row.dep_summary_digest.is_zero()) {
-            let slot = image.slot(&row.sym)?.ok_or(WireError::CorruptBlock)?;
-            self.image_proof(slot, row)?.summary_digest()
-        } else { row.dep_summary_digest };
+        let summary = self.summary(slot, row)?;
         if !verdict.eligible() || verdict.provisional || row.cert_digest.is_zero() || summary.is_zero()
             || row.object_id.is_zero() || row.family.is_zero() {
             return Err(WireError::Invalid { field: "ineligible fast winner" });
@@ -796,17 +873,21 @@ impl ProofMap {
     }
 
     /// Keep the verdict only for the precise owner and immutable inputs it
-    /// proved. Hand the verified reads to the linker for its dependency edges.
+    /// proved. The linker reads its dependency edges from the certificate,
+    /// which holds the verified reads until `Cert::release_reads`.
     pub(crate) fn verify(self: &Arc<Self>, slot: u32, owner: Digest32, env: &dyn FactEnv)
-        -> Result<(Cert, Vec<CertRead>), super::pool_pack::PoolOpError> {
+        -> Result<Cert, super::pool_pack::PoolOpError> {
+        let pinned = |stamp, fields| Cert(Certificate::Pinned { map: self.clone(), slot, stamp, decoded: OnceLock::from(fields) });
         let row = self.row(slot)?;
         if let Some(image) = self.image() {
-            let cert = if row.dep_summary_digest.is_zero() { self.image_proof(slot, &row)? } else { self.startup_proof(slot)? };
+            let cert = Cert(Certificate::Owned(self.image_fields(slot)?));
+            let stamp = cert.features().map(|s| self.stamps.iter().position(|v| *v == s));
             if row.sym != owner || image.slot(&owner)? != Some(slot) || env.sealed_inputs() != Some(self.inputs)
-                || cert.features().is_some_and(|s| !self.stamps.contains(&s)) || !cert.validate(&owner, env).is_hit() {
+                || stamp == Some(None) || !cert.validate(&owner, env).is_hit() {
                 return Err(WireError::Invalid { field: "image replay" }.into());
             }
-            return Ok((cert.clone(), cert.reads().to_vec()));
+            let Certificate::Owned(fields) = cert.0 else { unreachable!() };
+            return Ok(pinned(stamp.flatten(), fields));
         }
         let bytes = self.bytes(row.proof_off, row.proof_len)?;
         let cert = Fields::open(bytes, &row.cert_digest)
@@ -817,8 +898,7 @@ impl ProofMap {
             || !cert.validate_reads(&owner, env, Some(bytes)).is_hit() {
             return Err(WireError::Invalid { field: "pinned certificate identity" }.into());
         }
-        let pinned = Certificate::Pinned { map: self.clone(), slot, stamp, decoded: OnceLock::new() };
-        Ok((Cert(pinned), cert.reads))
+        Ok(pinned(stamp, Arc::new(cert)))
     }
 }
 
@@ -955,21 +1035,30 @@ impl Cert {
     }
 
     pub(crate) fn check_reads(&self) -> Result<(), WireError> {
-        if let Certificate::Pinned { map, slot, .. } = &self.0 {
-            if map.image().is_some() { map.startup_proof(*slot)?; }
+        if let Certificate::Pinned { map, slot, decoded, .. } = &self.0 {
+            if map.image().is_some() && decoded.get().is_none() { let _ = decoded.set(map.image_fields(*slot)?); }
         }
         Ok(())
+    }
+
+    /// A linked body needs its reads again only for an edit. A mapped
+    /// certificate decodes them from its page then, so do not hold them.
+    pub(crate) fn release_reads(&mut self) {
+        if let Certificate::Pinned { decoded, .. } = &mut self.0 { decoded.take(); }
+    }
+
+    /// The decoded certificate in memory, in bytes.
+    #[cfg(test)]
+    pub(crate) fn decoded_bytes(&self) -> usize {
+        let fields = match &self.0 { Certificate::Owned(fields) => Some(fields), Certificate::Pinned { decoded, .. } => decoded.get() };
+        fields.map_or(0, |f| std::mem::size_of::<Fields>() + f.reads.capacity() * std::mem::size_of::<CertRead>())
     }
 
     fn fields(&self) -> &Fields {
         match &self.0 {
             Certificate::Owned(fields) => fields,
             Certificate::Pinned { map, slot, decoded, .. } => decoded.get_or_init(|| {
-                if map.image().is_some() {
-                    let cert = map.startup_proof(*slot).expect("checked startup certificate");
-                    let Certificate::Owned(fields) = &cert.0 else { unreachable!() };
-                    return fields.clone();
-                }
+                if map.image().is_some() { return map.image_fields(*slot).expect("checked image certificate"); }
                 let row = map.row(*slot).expect("pinned winner");
                 let bytes = map.bytes(row.proof_off, row.proof_len).expect("pinned certificate span");
                 Arc::new(Fields::decode(bytes).expect("checked certificate bytes"))
@@ -1046,7 +1135,7 @@ impl Cert {
 
     pub(crate) fn mapped_entry(&self) -> Result<Option<FunctionEntry>, WireError> {
         let Certificate::Pinned { map, slot, .. } = &self.0 else { return Ok(None) };
-        Ok(Some(map.function(&map.row(*slot)?)?))
+        Ok(Some(map.function_at(*slot, &map.row(*slot)?)?))
     }
 
     /// Each reverse edge is tied to one exact read of this installed object's proof.
@@ -1139,7 +1228,7 @@ impl Cert {
     /// The shape of what it read, apart from the facts (an index's dependency summary).
     pub fn summary_digest(&self) -> Digest32 {
         if let Certificate::Pinned { map, slot, .. } = &self.0 {
-            return map.row(*slot).expect("pinned winner").dep_summary_digest;
+            return map.row(*slot).and_then(|row| map.summary(*slot, &row)).expect("pinned winner");
         }
         *self.fields().summary.get_or_init(|| {
             let mut hash = CertHash::new(SUMMARY_DOMAIN);
@@ -1167,9 +1256,13 @@ impl Cert {
         let matches = |digest: Digest32, summary: Digest32| entry.is_none_or(|e| e.cert_digest == digest && e.dep_summary_digest == summary);
         if let Certificate::Pinned { map, slot, .. } = &self.0 {
             let Ok(row) = map.row(*slot) else { return Verdict::Miss(Miss::StaleEpoch) };
-            if !matches(row.cert_digest, row.dep_summary_digest) { return Verdict::Miss(Miss::StaleEpoch); }
+            if entry.is_some() {
+                let Ok(summary) = map.summary(*slot, &row) else { return Verdict::Miss(Miss::StaleEpoch) };
+                if !matches(row.cert_digest, summary) { return Verdict::Miss(Miss::StaleEpoch); }
+            }
             if env.sealed_inputs() == Some(map.inputs) && row.sym == *owner { return Verdict::Hit; }
-            if map.image().is_some() { return Verdict::Miss(Miss::StaleEpoch); }
+            // A startup winner is sealed to its launch. A cold one can still answer read by read.
+            if map.image().is_some() && !row.dep_summary_digest.is_zero() { return Verdict::Miss(Miss::StaleEpoch); }
         } else if entry.is_some() && !matches(self.digest(), self.summary_digest()) {
             return Verdict::Miss(Miss::StaleEpoch);
         }
@@ -1496,7 +1589,6 @@ pub(crate) mod tests {
     use super::super::pool_symbols::{tests::{crate_a, def, every_kind}, Node};
     use super::*;
     use relax_pool_wire::FrameLocator;
-    use std::collections::HashMap;
 
     fn d(n: u8) -> Digest32 { Digest32([n; 32]) }
 

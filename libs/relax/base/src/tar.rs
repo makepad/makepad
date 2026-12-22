@@ -136,6 +136,38 @@ fn pax(mut data: &[u8], extended: &mut Extended) -> io::Result<()> {
     Ok(())
 }
 
+/// A raw tar streams into the destination. Gzip members are verified before
+/// extraction. Grow the output only as DEFLATE produces bytes. Never use
+/// an untrusted header or ISIZE as the allocation size.
+pub fn unpack_archive(file: File, destination: &Path) -> io::Result<()> {
+    use crate::inflate::{gzip_decompress, DecompressError};
+    let mut reader = io::BufReader::new(file);
+    let mut magic = [0; 2];
+    reader.read_exact(&mut magic)?;
+    if magic != [0x1f, 0x8b] { return unpack(magic.as_slice().chain(reader), destination); }
+    let mut compressed = magic.to_vec();
+    reader.read_to_end(&mut compressed)?;
+    let mut input = compressed.as_slice();
+    let mut tar = Vec::new();
+    let mut used = 0;
+    while !input.is_empty() {
+        match gzip_decompress(input, &mut tar[used..]) {
+            Ok((consumed, written)) => {
+                input = &input[consumed..];
+                used += written;
+            }
+            Err(DecompressError::InsufficientSpace) => {
+                let more = tar.len().max(4096);
+                tar.try_reserve_exact(more).map_err(|_| io::ErrorKind::OutOfMemory)?;
+                tar.resize(tar.len() + more, 0);
+            }
+            Err(e) => return Err(invalid(format!("gzip: {e}"))),
+        }
+    }
+    drop(compressed);
+    unpack(&tar[..used], destination)
+}
+
 pub fn unpack(mut reader: impl Read, destination: &Path) -> io::Result<()> {
     fs::create_dir_all(destination)?;
     let root = destination.canonicalize()?;

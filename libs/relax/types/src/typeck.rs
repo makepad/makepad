@@ -9648,6 +9648,10 @@ pub fn ty_to_diag_string(prog: &Program, tcx: &Tcx, t: TyId) -> String {
 
 fn ty_string(stable_closures: bool, elide: bool, prog: &Program, tcx: &Tcx, t: TyId) -> String {
     match tcx.tys.kind(t) {
+        TyKind::Shape(id) => {
+            let a = tcx.tys.shape_words(*id);
+            format!("shape<{}, {}>", a[1], a[2])
+        }
         TyKind::Bool => "bool".to_string(),
         TyKind::Char => "char".to_string(),
         TyKind::Str => "str".to_string(),

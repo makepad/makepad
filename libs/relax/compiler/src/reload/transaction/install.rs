@@ -6,7 +6,7 @@ use super::*;
 /// replaced, and leaves `out.undo` for a rollback.
 pub(super) unsafe fn commit_patch(up: *mut Unit, olds: &[u32], const_defs: &[DefId], consts_hit: Vec<DefId>, reached: &Reached, added_impls: &[DefId], field_counts: (usize, usize), kept: Option<usize>, rekeyed: bool, cache_ahead0: u64, transaction: u64, mut tables: Tables, fv_cx: Option<std::rc::Rc<crate::borrowck::field_views::SummaryCx>>, rebuild: &Rebuild, mut batch: Staged, pause: LayoutPause, t3: Instant, out: &mut Outcome) {
     let Rebuild { slots, fresh, flagged, inlining_callers, .. } = rebuild;
-    let Staged { staged, pre, pending_ahead, pre_n, rebind, retarget, homes, rebuilt_hosts, aliases_before, evicted_exemplars, .. } = &mut batch;
+    let Staged { staged, pre, pending_ahead, pre_n, copies_before, rebind, retarget, homes, rebuilt_hosts, aliases_before, evicted_exemplars, .. } = &mut batch;
     let LayoutPause { staged_keeps, breaking, pre_paused, .. } = &pause;
     let (field_named, field_deps) = field_counts;
     let u = &mut *up;
@@ -163,15 +163,21 @@ pub(super) unsafe fn commit_patch(up: *mut Unit, olds: &[u32], const_defs: &[Def
         return;
     }
     let Tables { news, news_pairs, added_defs, removed_defs, mut use_undo, redeclared, saved_adts, saved_variants, saved_traits, saved_consts, saved_failed, scope, full_inputs, .. } = tables;
-    // the hosts built again over the rebound versions call them now: no copy of theirs is left
-    // there (a later patch of a version does not build those hosts again)
+    // Rebuilt hosts now call the forwarders. Only rollback can bring their old copies back.
     if !rebuilt_hosts.is_empty() {
         let u = &mut *up;
         for &(o, _) in rebind.iter() {
-            u.retain_copies(o, |x| !rebuilt_hosts.contains(x));
+            let mut removed = Vec::new();
+            u.retain_copies(o, |host| {
+                if !rebuilt_hosts.contains(host) { return true; }
+                removed.push(*host);
+                false
+            });
+            if !removed.is_empty() { copies_before.push((o, removed)); }
         }
     }
-    // the new bodies are installed: the guards of their copies inlined before call them now
+    // Rebuilt hosts pick up the edit on reentry. Guarded copies in active frames can
+    // also switch to the new slot now that its body is installed.
     for &id in flagged.iter() {
         jit::set_patched(&mut *up, id);
         // (which running code that reaches: the fns whose code was built with a copy of it)
@@ -238,7 +244,7 @@ pub(super) unsafe fn commit_patch(up: *mut Unit, olds: &[u32], const_defs: &[Def
     // (the slots the patch made that run another instance's code: its precompile's, built
     // from the new text, or an exemplar's that a rollback may replace)
     let attached_aliases: Vec<u32> = (rebuild.n0..u.fns.len()).filter(|&s| u.fns[s].alias_of().is_some()).map(|s| s as u32).collect();
-    out.undo = Some(Undo { rekeyed, group: gen, versions: news.clone(), pairs: news_pairs.clone(), added: added_defs.clone(), removed: removed_defs.clone(), consts: saved_consts, consts_hit: consts_hit.clone(), adts: saved_adts, variants: saved_variants, const_failed: saved_failed, full_inputs, scope: scope.clone(), uses: std::mem::take(&mut use_undo), traits: saved_traits, redeclared, detached_aliases, attached_aliases });
+    out.undo = Some(Undo { rekeyed, group: gen, versions: news.clone(), pairs: news_pairs.clone(), added: added_defs.clone(), removed: removed_defs.clone(), consts: saved_consts, consts_hit: consts_hit.clone(), adts: saved_adts, variants: saved_variants, const_failed: saved_failed, full_inputs, scope: scope.clone(), uses: std::mem::take(&mut use_undo), traits: saved_traits, redeclared, copies_before: std::mem::take(copies_before), detached_aliases, attached_aliases });
     out.rung = Rung::Patch;
     if let Some(fv_cx) = fv_cx { fv_session_keep(transaction, fv_cx); }
     trace_count("inlining_callers", inlining_callers.len());

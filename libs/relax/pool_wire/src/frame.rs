@@ -26,14 +26,28 @@ use crate::codec::{checked_mul, checked_range, to_usize, WireError, WireReader, 
 use crate::record::{Record, RecordKind};
 use crate::types::{read_dir, Digest32, FileHeader, FileId16, FrameLocator, SectionDirRow, SectionEncoding, MAGIC_PACK};
 #[cfg(any(test, feature = "alloc"))]
-use alloc::{sync::Arc, vec::Vec};
+use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
 use core::cmp::Ordering;
 use core::fmt;
+
+/// Streaming SHA-256 accumulator for large sections verified without buffering them whole.
+#[cfg(any(test, feature = "alloc"))]
+pub trait Sha256Hasher {
+    fn update(&mut self, bytes: &[u8]);
+    fn finalize(self: alloc::boxed::Box<Self>) -> Digest32;
+}
 
 /// SHA-256 (FIPS 180-4) as the caller computes it. The wire crate stores and compares digests but
 /// brings no hasher: each consumer passes the one it has (a hardware one where the CPU has it).
 pub trait Sha256 {
     fn sha256(&self, bytes: &[u8]) -> Digest32;
+
+    /// Optional streaming hasher so large sections (such as a prelinked child's `FastStartupFns`)
+    /// can be authenticated in fixed-size chunks instead of loaded whole into scratch memory.
+    #[cfg(any(test, feature = "alloc"))]
+    fn hasher(&self) -> Option<alloc::boxed::Box<dyn Sha256Hasher>> {
+        None
+    }
 }
 
 impl<F: Fn(&[u8]) -> Digest32> Sha256 for F {
@@ -712,6 +726,27 @@ impl PackDirectory {
         self.spans(row, kind, loc)
     }
 
+    /// The function record `loc` names: `id`'s own, or the one it shares, stored under another
+    /// identity. Authenticate its bytes with [`crate::record::StampedFnRecord::decode_as`].
+    pub fn function_spans(&self, id: Digest32, loc: &FrameLocator) -> Result<FrameSpans<'_>, WireError> {
+        let t = self.tables();
+        let row = match t.find(&id) {
+            Some(row) => row,
+            None => {
+                let start = *self.starts.get(to_usize(loc.frame_id, "record frame")?).ok_or(WireError::OutOfBounds { field: "record frame" })?;
+                let at = checked_range(start, loc.raw_offset, self.raw_len, "record offset")?;
+                // Records lie in stream order.
+                let (mut lo, mut hi) = (0, t.record_count());
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    if t.record_entry(mid)?.stream_off < at { lo = mid + 1; } else { hi = mid; }
+                }
+                t.record(lo).ok_or(WireError::Invalid { field: "record locator" })?
+            }
+        };
+        self.spans(row, RecordKind::Fn, loc)
+    }
+
     /// Ordered packs supply the record ordinal. The checked directory
     /// guarantees a unique id, so no second search by digest is needed.
     pub fn record_spans_at(&self, ordinal: u64, id: Digest32, kind: RecordKind, loc: &FrameLocator) -> Result<FrameSpans<'_>, WireError> {
@@ -1061,6 +1096,207 @@ fn lz4_scan<const DICT: bool>(src: &[u8], dict: &[u8], mut emit: impl FnMut(&[u8
     Ok(anchor)
 }
 
+/// The minimum of the keys pushed at the last `width` positions of a right to left scan.
+#[cfg(any(test, feature = "alloc"))]
+#[derive(Default)]
+struct MinWindow(VecDeque<(u32, u32)>);
+
+#[cfg(any(test, feature = "alloc"))]
+impl MinWindow {
+    fn push(&mut self, at: usize, key: u32) {
+        while self.0.back().is_some_and(|&(_, k)| k > key) { self.0.pop_back(); }
+        self.0.push_back((at as u32, key));
+    }
+
+    /// The least key in `at..at + width` as (key, position). Of equals the farthest: it makes
+    /// the longest literal run.
+    fn min(&mut self, at: usize, width: usize) -> Option<(u32, u32)> {
+        while self.0.front().is_some_and(|&(p, _)| p as usize >= at + width) { self.0.pop_front(); }
+        self.0.front().map(|&(p, k)| (k, p))
+    }
+}
+
+/// The encoder of packs that are written once and read many times. Its blocks follow the same
+/// format as [`lz4_encode`]'s and are never longer; it costs many times the work, and scratch of
+/// some 14 bytes per input byte, kept from one block to the next.
+///
+/// An offset always takes two bytes, so only a match's length matters: a hash chain finds a long
+/// match at each position, and any prefix of it is a match too. A scan from the end then finds
+/// the parse of the fewest bytes, counting literal runs exactly. The greedy encoder's sequences
+/// are among the choices, which is what bounds the result by its length.
+#[cfg(any(test, feature = "alloc"))]
+#[derive(Default)]
+pub struct Lz4Optimal {
+    /// The dictionary's last bytes and the source, when there is a dictionary.
+    joined: Vec<u8>,
+    head: Vec<u32>,
+    prev: Vec<u32>,
+    /// Per source position: the match there (its longest, then its chosen length; 0 for none)...
+    len: Vec<u32>,
+    off: Vec<u16>,
+    /// ...where the literals of a sequence starting there end (until it is chosen, the length of
+    /// the greedy encoder's match there), and the bytes from there on.
+    lit_end: Vec<u32>,
+    cost: Vec<u32>,
+    short: MinWindow,
+    long: MinWindow,
+}
+
+#[cfg(any(test, feature = "alloc"))]
+impl Lz4Optimal {
+    const HASH_BITS: u32 = 15;
+    /// Candidates tried per position.
+    const DEPTH: usize = 128;
+    /// A match this long is taken as found, and shortened by one at each next position.
+    const NICE: usize = 256;
+    /// Literals, and match bytes over the shortest match, that need no extra length byte.
+    const SHORT: usize = 15;
+    /// The lengths one more length byte covers.
+    const STEP: usize = 255;
+
+    /// Encodes `src` as one LZ4 block that [`lz4_decode`] decodes against the same `dict`.
+    /// Deterministic, whatever this encoder did before. Returns the block's length.
+    pub fn encode(&mut self, src: &[u8], dict: &[u8], w: &mut impl WireWriter) -> Result<u64, WireError> {
+        let dict = &dict[dict.len().saturating_sub(LZ4_MAX_OFFSET)..];
+        if src.len() >= u32::MAX as usize / 4 {
+            return Err(WireError::Overflow { field: "lz4 input" });
+        }
+        self.find(src, dict)?;
+        self.parse(src.len());
+        let mut out = Counted { w, n: 0 };
+        let mut at = 0;
+        loop {
+            let end = self.lit_end[at] as usize;
+            if end == src.len() {
+                lz4_sequence(&mut out, &src[at..], None)?;
+                return Ok(out.n);
+            }
+            let len = self.len[end] as usize;
+            lz4_sequence(&mut out, &src[at..end], Some((self.off[end] as usize, len)))?;
+            at = end + len;
+        }
+    }
+
+    /// The longest match found at each position.
+    fn find(&mut self, src: &[u8], dict: &[u8]) -> Result<(), WireError> {
+        let Self { joined, head, prev, len, off, lit_end, .. } = self;
+        let n = src.len();
+        len.clear();
+        len.resize(n + 1, 0);
+        off.clear();
+        off.resize(n + 1, 0);
+        lit_end.clear();
+        lit_end.resize(n + 1, 0);
+        if n <= LZ4_MATCH_MARGIN { return Ok(()); }
+        let mut at = 0;
+        lz4_matches(src, dict, |literals, offset, length| {
+            at += literals.len();
+            (len[at], off[at], lit_end[at]) = (length as u32, offset as u16, length as u32);
+            at += length;
+            Ok(())
+        })?;
+        let bytes = if dict.is_empty() { src } else {
+            joined.clear();
+            joined.extend_from_slice(dict);
+            joined.extend_from_slice(src);
+            &joined[..]
+        };
+        let (start, end) = (dict.len(), bytes.len() - LZ4_LAST_LITERALS);
+        head.clear();
+        head.resize(1 << Self::HASH_BITS, u32::MAX);
+        prev.resize(LZ4_MAX_OFFSET + 1, u32::MAX);
+        let (mut best, mut offset) = (0, 0);
+        for p in 0..=bytes.len() - LZ4_MATCH_MARGIN {
+            let seq = u32::from_le_bytes(bytes[p..p + 4].try_into().unwrap());
+            let hash = (seq.wrapping_mul(2_654_435_761) >> (32 - Self::HASH_BITS)) as usize;
+            if let Some(i) = p.checked_sub(start) {
+                // The match one position back still holds here, one byte shorter.
+                best = if best > LZ4_MIN_MATCH { best - 1 } else { 0 };
+                if len[i] as usize > best { (best, offset) = (len[i] as usize, off[i] as usize); }
+                let mut from = head[hash] as usize;
+                for _ in 0..Self::DEPTH {
+                    if best >= Self::NICE || p + best >= end || from == u32::MAX as usize || p - from > LZ4_MAX_OFFSET { break; }
+                    if bytes[from + best] == bytes[p + best] {
+                        let found = common_prefix(&bytes[from..], &bytes[p..end]);
+                        if found >= LZ4_MIN_MATCH && found > best { (best, offset) = (found, p - from); }
+                    }
+                    from = prev[from & LZ4_MAX_OFFSET] as usize;
+                }
+                (len[i], off[i]) = (best as u32, offset as u16);
+            }
+            prev[p & LZ4_MAX_OFFSET] = head[hash];
+            head[hash] = p as u32;
+        }
+        Ok(())
+    }
+
+    /// Chooses the sequences, from the end: `lit_end` where a sequence starts, `len` where its
+    /// match does.
+    fn parse(&mut self, n: usize) {
+        let Self { len, lit_end, cost, short, long, .. } = self;
+        cost.clear();
+        cost.resize(n + 1, 0);
+        short.0.clear();
+        long.0.clear();
+        // For the next positions, the best end of a run whose first SHORT literals are behind
+        // it: every further STEP of them costs a byte.
+        let mut runs = [(0u32, 0u32); Self::STEP + 1];
+        let extra = |len: usize| if len < Self::SHORT { 0 } else { 1 + (len - Self::SHORT) / Self::STEP };
+        for i in (0..=n).rev() {
+            // What follows the literals: a match and the rest, or the end of the block.
+            let longest = len[i] as usize;
+            let mut rest = (i == n).then_some(0);
+            if longest != 0 {
+                let mut take = |l: usize| {
+                    let c = 2 + extra(l - LZ4_MIN_MATCH) as u32 + cost[i + l];
+                    if rest.is_none_or(|r| c < r) {
+                        rest = Some(c);
+                        len[i] = l as u32;
+                    }
+                };
+                // A shorter match pays only by leaving bytes to a better one, or by saving a
+                // length byte. So try the longest few, the end of the step below, and all short
+                // ones; and the greedy encoder's, to never do worse.
+                let near = longest.saturating_sub(Self::SHORT).max(LZ4_MIN_MATCH);
+                for l in (near..=longest).rev() { take(l); }
+                let free = LZ4_MIN_MATCH + Self::SHORT - 1;
+                if longest > free { take(free + (longest - free - 1) / Self::STEP * Self::STEP); }
+                for l in (LZ4_MIN_MATCH..near.min(free + 1)).rev() { take(l); }
+                if lit_end[i] != 0 { take(lit_end[i] as usize); }
+            }
+            if let Some(rest) = rest {
+                short.push(i, rest + i as u32);
+                long.push(i, rest + i as u32);
+            }
+            let far = i + Self::STEP;
+            let mut run = long.min(i, Self::STEP).map_or((u32::MAX, 0), |(key, end)| (key - i as u32, end));
+            if far <= n {
+                let (c, end) = runs[far % runs.len()];
+                if c + (Self::STEP + 1) as u32 <= run.0 { run = (c + (Self::STEP + 1) as u32, end); }
+            }
+            runs[i % runs.len()] = run;
+            let mut best = short.min(i, Self::SHORT).map_or((u32::MAX, 0), |(key, end)| (key - i as u32, end));
+            if i + Self::SHORT <= n {
+                let (c, end) = runs[(i + Self::SHORT) % runs.len()];
+                if c + (Self::SHORT + 1) as u32 <= best.0 { best = (c + (Self::SHORT + 1) as u32, end); }
+            }
+            (cost[i], lit_end[i]) = (best.0 + 1, best.1);
+        }
+    }
+}
+
+/// How many leading bytes of `b` are also `a`'s. `a` is at least as long.
+#[cfg(any(test, feature = "alloc"))]
+fn common_prefix(a: &[u8], b: &[u8]) -> usize {
+    let mut n = 0;
+    for (x, y) in a.chunks_exact(8).zip(b.chunks_exact(8)) {
+        let diff = u64::from_le_bytes(x.try_into().unwrap()) ^ u64::from_le_bytes(y.try_into().unwrap());
+        if diff != 0 { return n + diff.trailing_zeros() as usize / 8; }
+        n += 8;
+    }
+    n + a[n..].iter().zip(&b[n..]).take_while(|(x, y)| x == y).count()
+}
+
 /// One sequence: literals, then a match `(offset, length)` unless it is the block's last.
 fn lz4_sequence(w: &mut impl WireWriter, lits: &[u8], m: Option<(usize, usize)>) -> Result<(), WireError> {
     lz4_header(w, lits.len(), m)?;
@@ -1138,6 +1374,7 @@ pub struct PackBuilder<'d> {
     records: Vec<RecordEntry>,
     /// Where each run of frames starts in the stream, and the dictionary its frames use.
     cuts: Vec<(u64, Option<FileId16>)>,
+    optimal: bool,
 }
 
 #[cfg(any(test, feature = "alloc"))]
@@ -1149,7 +1386,13 @@ impl<'d> PackBuilder<'d> {
         if frame_raw_max == 0 || frame_raw_max > MAX_FRAME_RAW_LEN {
             return Err(WireError::Invalid { field: "frame size" });
         }
-        Ok(PackBuilder { frame_raw_max, dicts: Vec::new(), stream: Vec::new(), records: Vec::new(), cuts: alloc::vec![(0, None)] })
+        Ok(PackBuilder { frame_raw_max, dicts: Vec::new(), stream: Vec::new(), records: Vec::new(), cuts: alloc::vec![(0, None)], optimal: false })
+    }
+
+    /// Compresses the frames with [`Lz4Optimal`].
+    pub fn optimal(mut self) -> Self {
+        self.optimal = true;
+        self
     }
 
     /// Reserve a batch whose record lengths the placement pass already measured.
@@ -1257,6 +1500,7 @@ impl<'d> PackBuilder<'d> {
         out.resize(need, 0);
         let mut frame_id = 0;
         let mut cursor = PackLayout::HEAD_LEN;
+        let mut optimal = self.optimal.then(Lz4Optimal::default);
         for (start, stop, dict) in runs {
             let dict_bytes = dict.and_then(|d| self.dict(d)).map_or(&[][..], |d| d.bytes);
             let mut at = start;
@@ -1265,7 +1509,10 @@ impl<'d> PackBuilder<'d> {
                 // Emit directly into the pack. Only an incompressible block
                 // has to be replaced, before any locator names its bytes.
                 let offset = out.len();
-                lz4_append(raw, dict_bytes, &mut out)?;
+                match &mut optimal {
+                    Some(encoder) => { encoder.encode(raw, dict_bytes, &mut out)?; }
+                    None => lz4_append(raw, dict_bytes, &mut out)?,
+                }
                 let (encoding, dict_id) = if out.len() - offset < raw.len() {
                     (SectionEncoding::Lz4Block, dict)
                 } else {
@@ -1517,6 +1764,66 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn lz4_optimal_blocks_round_trip_and_never_outgrow_greedy() {
+        let mut next = rng(0x51ab_0c1e_77d3_9f05);
+        // Records of a few shapes with counters and noise between repeats, as a pack's are.
+        let mut records = |n: usize| {
+            let mut out = Vec::new();
+            while out.len() < n {
+                let (r, at) = (next(), out.len());
+                match r % 5 {
+                    0 => out.extend_from_slice(b"library/core/src/ptr/mod.rs::drop_in_place"),
+                    1 => out.extend((0..r >> 8 & 31).map(|k| (r >> (k % 8)) as u8)),
+                    2 => out.extend_from_slice(&(at as u32).to_le_bytes()),
+                    3 => out.resize(at + (r >> 8) as usize % 600, (r >> 20) as u8 & 3),
+                    _ => {
+                        let from = (r >> 8) as usize % (at + 1);
+                        out.extend_from_within(from..at.min(from + (r >> 40) as usize % 400));
+                    }
+                }
+            }
+            out.truncate(n);
+            out
+        };
+        let mut inputs = Vec::new();
+        for n in (0..=40).chain([269, 270, 271, 272, 273, 274, 525, 4096, 65_535, 65_536, 65_537]) {
+            inputs.push(records(n));
+            inputs.push(alloc::vec![0; n]);
+            inputs.push(noise(n, n as u64 + 1));
+            inputs.push((0..n).map(|i| (i % 3) as u8).collect());
+        }
+        // Literal runs and matches on both sides of every length byte.
+        for n in [14, 15, 16, 269, 270, 271, 524, 525, 526] {
+            let mut src = noise(n, 77);
+            src.extend_from_within(..n.min(20));
+            src.extend(noise(n, 78));
+            src.extend_from_within(..n);
+            src.extend_from_slice(b"tail!");
+            inputs.push(src);
+        }
+        inputs.push(records(200_000));
+        let dict = records(3_000);
+        let mut encoder = Lz4Optimal::default();
+        let (mut small, mut large) = (0, 0);
+        for src in &inputs {
+            for dict in [&[][..], &dict] {
+                let mut block = Vec::new();
+                assert_eq!(encoder.encode(src, dict, &mut block), Ok(block.len() as u64));
+                assert_eq!(block.len(), encoder.cost[0] as usize, "the parse counts the bytes it writes");
+                assert!(decode(&block, dict, src.len()).unwrap() == *src, "len {} dict {}", src.len(), dict.len());
+                let greedy = encode(src, dict);
+                assert!(block.len() <= greedy.len(), "len {} dict {}: {} > {}", src.len(), dict.len(), block.len(), greedy.len());
+                small += block.len();
+                large += greedy.len();
+                let mut fresh = Vec::new();
+                Lz4Optimal::default().encode(src, dict, &mut fresh).unwrap();
+                assert!(fresh == block, "an earlier block changed this one");
+            }
+        }
+        assert!(small < large);
+    }
+
+    #[test]
     fn lz4_corruption_never_panics() {
         let dict = b"shared dictionary bytes: core::ptr::drop_in_place alloc::vec::Vec".repeat(3);
         let src = [&dict[10..90], &noise(300, 11)[..], &[1u8; 200][..], &dict[..]].concat();
@@ -1682,6 +1989,14 @@ pub(crate) mod tests {
             assert!(dir.record_spans_at(i as u64 + 1, row.id, row.kind, &whole).is_err());
             let short = FrameLocator { raw_len: row.len - 1, ..whole };
             assert!(dir.record_spans_at(i as u64, row.id, row.kind, &short).is_err());
+            // A function of any identity can name a function record by its exact place, nothing else.
+            let other = Digest32([0xee; 32]);
+            for id in [row.id, other] {
+                let shared = dir.function_spans(id, &whole);
+                if row.kind == RecordKind::Fn { assert!(shared.unwrap().eq(parts.clone())); } else { assert!(shared.is_err()); }
+                assert!(dir.function_spans(id, &short).is_err() && dir.function_spans(id, &invalid).is_err());
+                assert!(dir.function_spans(id, &FrameLocator { raw_offset: whole.raw_offset + 1, ..whole }).is_err());
+            }
             assert_eq!(parts.map(|l| l.raw_len).sum::<u64>(), row.len);
         }
         bytes[end as usize - 1] ^= 1;

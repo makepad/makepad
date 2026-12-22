@@ -1374,6 +1374,9 @@ fn unrelated(x: u32) -> u32 { x + 1 }
         let id = u.fn_id(FnKey::Inst(def, Vec::new()));
         assert!(!inline_source_wanted(&u, id, false));
         let file = u.prog.def(def).file;
+        // As in a run, the cache is there before anything is lowered: it decides which slots a
+        // body calls (shape keys have no encoding).
+        u.cache = Some(Box::new(crate::cache::CacheCell::new(crate::cache::Cache::open(&u, crate::cache::Mode::ReadOnly).unwrap())));
         let first = unsafe { compile_fn_with_features(up, id) }.unwrap();
         u.install(id, &first.0, &first.2, first.1.clone(), 0).unwrap();
         let mut cache = crate::cache::Cache::open(&u, crate::cache::Mode::On).unwrap();
@@ -1835,12 +1838,67 @@ fn round50_inline_const_reload() {
 }
 
 #[test]
+fn live_reentry_rebuilds_an_inlined_chain_without_guards() {
+    isolated_test!(live_reentry_rebuilds_an_inlined_chain_without_guards);
+    crate::borrowck::lazy::disable_gandalf();
+    let source = "#![no_std]
+        #[inline(always)] fn leaf(x: u32) -> u32 { x ^ 42 }
+        #[inline(always)] fn middle(x: u32) -> u32 { leaf(x) ^ 1 }
+        pub fn run(out: &mut u32) { *out = middle(*out); }";
+    let mut session = crate::Session::default();
+    session.options.live = true;
+    session.options.ctfe = crate::options::Ctfe::Off;
+    let (mut u, ids) = tests::unit_of_session("live_reentry", source, &["leaf", "middle", "run"], session);
+    let [leaf, middle, host] = ids[..] else { unreachable!() };
+    let up = &mut *u as *mut Unit;
+    // SAFETY: this isolated test owns the runtime through every build, call and edit.
+    unsafe { set_runtime_unit(up); }
+    owner::call(owner::Class::Program, || {
+        for &id in &ids {
+            assert!(u.patchable(id));
+            assert!(patch_flag(&u, id).is_none() && copy_ver(&u, id).is_none());
+            // SAFETY: the owner holds the pinned unit for the entire build.
+            let (code, pc, relocs) = unsafe { compile_fn(up, id) }.unwrap();
+            assert_eq!(guard_reads(&u, guard_symbols(&relocs)), (Vec::new(), Vec::new()));
+            u.install(id, &code, &relocs, pc, 0).unwrap();
+        }
+    });
+    // SAFETY: no other build is in flight on this test's unit.
+    for id in [middle, host] { assert!(unsafe { compile_tier1(up, id) }); }
+    assert!(u.copies_of(leaf).contains(&middle));
+    assert!(u.copies_of(middle).contains(&host));
+    assert!(u.copy_hosts_of(leaf).is_empty() && u.copy_hosts_of(middle).is_empty());
+    let entry = u.entry(host);
+    let run = || {
+        let mut x = 1u32;
+        // SAFETY: the entry has the fixture's single mutable reference ABI.
+        unsafe { call_jit(up, entry, &mut x as *mut u32 as u64) }.unwrap_or_else(|p| panic!("{}", p.message));
+        x
+    };
+    assert_eq!(run(), 42);
+    let before = [middle, host].map(|id| u.fns[id as usize].code);
+    let file = u.fns[leaf as usize].file;
+    let edit = crate::reload::Edit {
+        file, path: u.prog.file_paths[file as usize].clone(), src: source.replace("42", "73").into_bytes(),
+    };
+    // SAFETY: both calls use the same live unit and the edit is synchronous.
+    let outcome = unsafe { crate::reload::apply(up, vec![edit]) };
+    assert_eq!(outcome.rung, crate::reload::Rung::Patch, "{:?}", outcome.lines);
+    for (id, old) in [middle, host].into_iter().zip(before) {
+        assert_ne!(u.fns[id as usize].code, old, "stale host {id}");
+    }
+    assert_eq!(u.entry(host), entry);
+    assert_eq!(run(), 73);
+    // SAFETY: all synchronous calls above have returned.
+    unsafe { clear_runtime_unit_for_test(up); }
+}
+
+#[test]
 fn live_o3_split_keeps_the_saved_host_current() {
     const CHILD: &str = "RELAX_TEST_OUTLINE_OPT";
     let Ok(tokens) = std::env::var(CHILD) else {
-        // the default (in-function) form every user runs, and the outlined one; which tokens choose
-        // each is outline_requested_needs_plus_outline_without_minus's
-        for opt in ["", "+outline"] {
+        // Exercise both forms of the guarded path, in the host and outlined.
+        for opt in ["+guard", "+guard,+outline"] {
             let result = crate::test_child::output(std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "jit::settle_tests::live_o3_split_keeps_the_saved_host_current", "--nocapture"])
                 .env(CHILD, opt).env("RELAX_OPT", opt).env("RELAX_CACHE", "off").env("RELAX_O3_STATS", "1")
@@ -1849,7 +1907,7 @@ fn live_o3_split_keeps_the_saved_host_current() {
             let stderr = String::from_utf8_lossy(&result.stderr);
             let stdout = String::from_utf8_lossy(&result.stdout);
             assert!(result.status.success() && stdout.contains("1 passed"), "RELAX_OPT={opt}\n{stdout}\n{stderr}");
-            if opt == "+outline" {
+            if opt == "+guard,+outline" {
                 assert!(stderr.contains("Call(Part(Some(0)),"), "O3 must pass exit zero as an immediate\n{stderr}");
             }
             for line in stderr.lines().filter(|l| l.starts_with("relax o3-stats: outline ")) { eprintln!("{line}"); }
@@ -1898,15 +1956,15 @@ fn live_o3_split_keeps_the_saved_host_current() {
         assert!(crate::invalid::group_of(&u, caller, 0, &[]).is_none(), "the fresh host uses the hot code chunk");
         assert_eq!(tables.version_of(saved).map(|(v, n, _)| (v, n)), Some((2, 2)), "one baseline and one hot install");
         let part = tables.function_base(saved, end - 1);
-        if tokens == "+outline" {
+        if tokens == "+guard,+outline" {
             assert!(part > saved && part < end, "the joined continuation has its own function base");
             assert_eq!(tables.function_base(saved, part - 1), saved);
             assert_eq!(tables.function_base(saved, part), part);
         } else {
-            assert_eq!(part, saved, "the default build keeps its patched path in the function");
+            assert_eq!(part, saved, "the in-function build keeps its patched path in the function");
             let mut split = false;
             host.meta().pc_map.each(|off, pos| { split |= off != u32::MAX && relax_backend::rir::pos_patched(pos); true });
-            assert!(split, "the default build has a patched path");
+            assert!(split, "the in-function build has a patched path");
         }
     }
     let run_saved = || {
@@ -1926,7 +1984,11 @@ fn live_o3_split_keeps_the_saved_host_current() {
 
 #[test]
 fn outline_requested_needs_plus_outline_without_minus() {
-    for (live, tokens, on) in [(true, "", false), (true, "+outline", true), (true, "+outline,-outline", false), (true, "-outline", false), (false, "+outline", false)] {
+    for (live, tokens, on) in [
+        (true, "", false), (true, "+outline", false), (true, "+guard", false),
+        (true, "+guard,+outline", true), (true, "+guard,+outline,-outline", false),
+        (true, "-outline", false), (false, "+guard,+outline", false),
+    ] {
         let mut session = crate::Session::default();
         session.options.live = live;
         session.options.opt = tokens.split(',').filter(|s| !s.is_empty()).map(str::to_owned).collect();
@@ -1943,6 +2005,7 @@ fn part_flag_misses_register_each_slot_once() {
     std::fs::write(&path, "#![no_std] fn early() {} fn late() {} fn listed() {} fn host() {}").unwrap();
     let mut session = crate::Session::default();
     session.options.live = true;
+    session.options.opt.push("+guard".into());
     let session = std::sync::Arc::new(session);
     let mut prog = Program::new(&session);
     prog.load_crate("part_flags", path.to_str().unwrap(), 2021, crate::cfg::CfgSet::host(&session, &[]), vec![]).unwrap();
@@ -2090,6 +2153,7 @@ fn a_copy_that_reads_no_flag_moves_its_hosts_version() {
     std::fs::write(dir.join("input.rs"), "pub fn leaf() {}\npub fn early() {}\npub fn calm() {}\npub fn host() {}\npub fn late_host() {}\npub fn calm_host() {}\nfn main() {}\n").unwrap();
     let mut session = crate::Session::default();
     session.options.live = true;
+    session.options.opt.push("+guard".into());
     let session = std::sync::Arc::new(session);
     let (prog, core, krate) = crate::load_with_std(&session, dir.join("input.rs").to_str().unwrap(), "copy_hosts", false).unwrap();
     let def = |name: &str| prog.defs.iter().enumerate().find_map(|(i, d)| (d.krate == krate && prog.name(DefId(i as u32)) == name).then_some(DefId(i as u32))).unwrap();

@@ -191,7 +191,7 @@ pub fn patched_row(u: &Unit, id: u32, before: &(String, Option<CodeKind>), r: &R
             ));
         }
     }
-    if let Some(n) = super::patches::tier_note(id) {
+    if let Some(n) = super::patches::tier_note(u, id) {
         s.push_str(&format!(",\"tier_note\":{}", json_str(&n)));
     }
     s
@@ -214,6 +214,15 @@ pub fn target_lines(u: &Unit, targets: &[(u32, Option<u32>)]) -> Vec<Lines> {
     v
 }
 
+/// The slots, other than `targets` and their own twins and closures, whose installed code holds an
+/// inlined copy of them.
+pub fn inliners(u: &Unit, targets: &[(u32, Option<u32>)]) -> Vec<u32> {
+    let ids: Vec<u32> = targets.iter().map(|t| t.0).collect();
+    let mut v: Vec<u32> = holders(u, &target_lines(u, targets), &[], false).into_iter().map(|x| x.0).filter(|&c| !own_slot(u, c, &ids)).collect();
+    v.dedup();
+    v
+}
+
 /// The slots whose installed code holds an inlined copy of `targets` (a fn or a line) are rebuilt
 /// for `owner`: without inlining (probes, counters, breakpoints: they then call the instrumented
 /// code) or, `pin`, at O1 (the pinned fn runs at O1 in them too). Later installs with a copy are
@@ -223,11 +232,7 @@ pub unsafe fn cover_inliners(up: *mut Unit, owner: super::patches::Owner, target
     let ids: Vec<u32> = targets.iter().map(|t| t.0).collect();
     let lines = target_lines(u, targets);
     let mut rows = Vec::new();
-    let found: Vec<u32> = {
-        let mut v: Vec<u32> = holders(u, &lines, &[], false).into_iter().map(|x| x.0).filter(|&c| !own_slot(u, c, &ids)).collect();
-        v.dedup();
-        v
-    };
+    let found = inliners(u, targets);
     const MAX: usize = 64;
     for (k, &c) in found.iter().enumerate() {
         let u = &*up;
@@ -258,7 +263,7 @@ pub unsafe fn cover_inliners(up: *mut Unit, owner: super::patches::Owner, target
             patched_row(u, c, &before, &r)
         ));
     }
-    super::patches::watch(owner, lines, ids, pin);
+    super::patches::watch(&*up, owner, lines, ids, pin);
     rows
 }
 
@@ -630,7 +635,7 @@ pub fn frame_fields(u: &Unit, c: &PcCode) -> (String, String, String, String) {
     if c.kind.origin == crate::jit::origin::CACHE || c.kind.origin == crate::jit::origin::IMAGE {
         code.push_str(&format!(",\"build\":{}", json_str(crate::jit::PROVENANCE)));
     }
-    if super::patches::active(c.slot) {
+    if u.fns[c.slot as usize].is_instrumented(std::sync::atomic::Ordering::Acquire) {
         code.push_str(&format!(",\"inspect\":\"instrumented or pinned by {tool} inspect (probes)\"", tool = crate::tool_name()));
     }
     // code made inaccessible for good (invalid.rs): a frame in it parks at its next instruction
@@ -822,7 +827,7 @@ pub fn owner_rows(owners: Vec<(super::patches::Owner, String)>) -> Option<Vec<St
         let u = unsafe { &*up };
         let mut rows = Vec::new();
         for (owner, what) in owners {
-            for (slot, role, before) in super::patches::owner_slots(owner) {
+            for (slot, role, before) in super::patches::owner_slots(u, owner) {
                 let replaced = if before == 0 {
                     "\"none (the slot had no code: lazy)\"".to_string()
                 } else {

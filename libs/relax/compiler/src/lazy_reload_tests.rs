@@ -4128,6 +4128,69 @@ pub fn unrun(p: *mut u64) {
     assert_eq!(rig.flag(2), 5, "the stored closure's call after it");
 }
 
+#[test]
+fn stored_closures_require_the_same_owned_paths_and_receiver() {
+    isolated_test!(stored_closures_require_the_same_owned_paths_and_receiver);
+    let lib = r#"static mut FIELD: Option<Box<dyn Fn() -> u64>> = None;
+static mut CALL: Option<Box<dyn Fn() -> u64>> = None;
+pub fn start(p: *mut u64) {
+    let pair = (Box::new(11u64), Box::new(22u64));
+    let field = move || *pair.0;
+    let n = 7u64;
+    let call = move || n;
+    unsafe {
+        *p = field() + call();
+        FIELD = Some(Box::new(field));
+        CALL = Some(Box::new(call));
+    }
+}
+"#;
+    let mut rig = KeptRig::new("call-contract", &[("lib.rs", lib)], &["start"]);
+    rig.call("start");
+    assert_eq!(rig.flag(0), 18);
+    let old = rig.closures("start");
+    assert_eq!(old.len(), 2);
+    let patch = rig.save("lib.rs", &[
+        ("pair.0", "pair.1"),
+        ("let n = 7u64;", "let mut n = 7u64;"),
+        ("let call = move || n;", "let mut call = move || { n += 1; n };"),
+        ("CALL = Some(Box::new(call));", ""),
+    ]);
+    assert_eq!(patch.rung, crate::reload::Rung::Patch, "{:?}", patch.lines);
+    let held = crate::reload::held_items(&patch);
+    assert_eq!(held.iter().filter(|l| l.contains("its captures or signature changed")).count(), 2, "{held:?}");
+    assert!(old.iter().all(|&s| rig.unit.kept_old.contains_key(&s) && rig.unit.forward_of(s).is_none()));
+}
+
+#[test]
+fn a_stored_closure_can_rebind_an_empty_closure_field() {
+    isolated_test!(a_stored_closure_can_rebind_an_empty_closure_field);
+    let lib = format!("{KEPT_FLAGS}{}", r#"static mut SAVED: Option<Box<dyn Fn() -> u64>> = None;
+pub fn start(_: *mut u64) {
+    let inner = || 12u64;
+    let outer = move || inner() + 1;
+    unsafe { SAVED = Some(Box::new(outer)); }
+}
+pub fn later(p: *mut u64) {
+    let a = unsafe { &*(p as *const [AtomicU64; 4]) };
+    a[2].store(unsafe { (*std::ptr::addr_of!(SAVED)).as_ref().unwrap()() }, Ordering::SeqCst);
+}
+"#);
+    let mut rig = KeptRig::new("empty-field", &[("lib.rs", &lib)], &["start", "later"]);
+    rig.call("start");
+    rig.call("later");
+    assert_eq!(rig.flag(2), 13);
+    let patch = rig.save("lib.rs", &[("12u64", "22u64"), ("inner() + 1", "inner() + 2")]);
+    assert_eq!(patch.rung, crate::reload::Rung::Patch, "{:?}", patch.lines);
+    assert!(crate::reload::held_items(&patch).is_empty(), "{:?}", patch.lines);
+    rig.call("later");
+    assert_eq!(rig.flag(2), 24);
+    let held = rig.save("lib.rs", &[("let inner = || 22u64;", "let n = 32u64; let inner = move || n;")]);
+    assert!(crate::reload::held_items(&held).iter().any(|line| line.contains("its captures or signature changed")), "{:?}", held.lines);
+    rig.call("later");
+    assert_eq!(rig.flag(2), 24);
+}
+
 /// T3c T10: two closures stored behind `pump::<C>`, whose O3 code holds each one's body inline:
 /// one never called on its own (its body exists only in its copies), one also called through a
 /// trait object (code of its own). Edit 1 changes both bodies, which rebinds both: the next calls
@@ -4247,6 +4310,271 @@ pub fn start(p: *mut u64) {
     assert_eq!(after, 10, "`last` reads `x` through the kept address while `outer`'s frame holds it");
 }
 
+/// A thread waits in `host`'s O3 code while an edit lets `slot_of` return more than 7. Without
+/// guards the frame still reaches the new `slot_of` through the call it kept, so the bounds check
+/// of its result may not have gone by the range the old body had.
+#[test]
+fn a_running_live_host_holds_no_fact_of_a_callee_an_edit_replaces() {
+    isolated_test!(a_running_live_host_holds_no_fact_of_a_callee_an_edit_replaces);
+    let lib = format!("{KEPT_FLAGS}{}", r#"#[inline(never)]
+pub fn slot_of(x: u64) -> u64 { (x >> 3) & 7 }
+#[inline(never)]
+pub fn host(a: &[AtomicU64; 4], table: &[u64; 8]) -> u64 {
+    spin(a);
+    table.get(slot_of(a[2].load(Ordering::SeqCst)) as usize).copied().unwrap_or(99)
+}
+pub fn worker() {
+    let a = flags();
+    // (a read past the eight finds the fields after them)
+    let all = [[5u64; 8], [1111; 8]];
+    let seen = host(a, std::hint::black_box(&all[0]));
+    std::hint::black_box(&all);
+    a[2].store(seen, Ordering::SeqCst);
+    a[3].store(1, Ordering::SeqCst);
+}
+pub fn start(p: *mut u64) {
+    AT.store(p as usize, Ordering::SeqCst);
+    std::thread::spawn(worker);
+}
+"#);
+    let mut rig = KeptRig::with("livefacts", &[("lib.rs", &lib)], &["start"], |o| o.live = true);
+    rig.call("start");
+    rig.wait(1);
+    let first = rig.release();
+    let host = rig.tier_up("host");
+    for k in 0..4 {
+        rig.flags[k].store(0, std::sync::atomic::Ordering::SeqCst);
+    }
+    rig.call("start");
+    rig.wait(1);
+    let o = rig.edit("lib.rs", &[("(x >> 3) & 7", "(x >> 3) & 7 | 8")]);
+    let seen = rig.release();
+    assert_eq!((first, host.len()), (5, 1), "an entry of the table before the edit, and `host` has O3 code");
+    assert_eq!(o.rung, crate::reload::Rung::Patch, "the edit applies: {:?}", o.lines);
+    assert_eq!(seen, 99, "the running frame checks what the new `slot_of` returns");
+}
+
+/// Bodies that lower std's calls over `Item` in place, none naming it: `inferred` has it only from
+/// inference, `through` only as `S::Item`, which no part of its key shows.
+const DIRECT_APP: &str = r#"
+static DROPS: AtomicU64 = AtomicU64::new(0);
+pub mod model {
+    pub struct Item { pub a: u64 }
+    pub fn make(n: u64) -> Vec<Item> { (1..n + 1).map(|a| Item { a }).collect() }
+    #[inline(never)]
+    pub fn one() -> Item { let a = 1; Item { a } }
+    pub fn value(x: &Item) -> u64 { x.a }
+}
+pub trait Source { type Item; fn items(&self) -> Vec<Self::Item>; fn value(x: &Self::Item) -> u64; }
+pub struct Three;
+impl Source for Three {
+    type Item = model::Item;
+    fn items(&self) -> Vec<model::Item> { model::make(3) }
+    fn value(x: &model::Item) -> u64 { model::value(x) }
+}
+#[inline(never)]
+pub fn inferred() -> u64 {
+    let mut v = model::make(4);
+    drop(v.pop());
+    let mut n = 0;
+    for x in v.iter() { n = n * 10 + model::value(x); }
+    n
+}
+#[inline(never)]
+pub fn through<S: Source>(s: &S, a: Option<&[AtomicU64; 4]>) -> u64 {
+    let mut v = s.items();
+    let mut last = v.pop();
+    if let Some(a) = a { spin(a); }
+    let mut n = 0;
+    for x in &v { n = n * 10 + S::value(x); }
+    n = n * 10 + last.as_ref().map_or(0, |x| S::value(x));
+    drop(last.take());
+    n
+}
+pub fn go(p: *mut u64) {
+    let a = unsafe { &*(p as *const [AtomicU64; 4]) };
+    a[2].store(inferred() * 1000 + through(&Three, None), Ordering::SeqCst);
+    a[3].store(DROPS.swap(0, Ordering::SeqCst), Ordering::SeqCst);
+}
+/// These read facts of the type and call nothing an edit of it builds again.
+#[inline(never)]
+pub fn facts<S: Source>(_: &S) -> u64 {
+    std::mem::size_of::<S::Item>() as u64 * 10 + std::mem::needs_drop::<S::Item>() as u64
+}
+/// Holds the type in a field only its projection names.
+pub struct Keep<S: Source> { pub x: [S::Item; 2] }
+#[inline(never)]
+pub fn kept<S: Source>(_: &S) -> u64 { std::mem::size_of::<Keep<S>>() as u64 }
+pub const fn width<S: Source>() -> u64 { std::mem::size_of::<S::Item>() as u64 }
+pub const WIDTH: u64 = width::<Three>();
+#[inline(never)]
+pub fn toss() { drop(model::one()); }
+#[inline(never)]
+pub fn leave() { let _x = model::one(); }
+pub struct Ones(u64);
+impl Iterator for Ones {
+    type Item = model::Item;
+    fn next(&mut self) -> Option<model::Item> {
+        if self.0 == 0 { return None; }
+        self.0 -= 1;
+        Some(model::one())
+    }
+}
+/// Std's `count` drops them: its key names `Ones` alone.
+#[inline(never)]
+pub fn counted() -> u64 { Ones(3).count() as u64 }
+pub fn lone(p: *mut u64) {
+    let a = unsafe { &*(p as *const [AtomicU64; 4]) };
+    a[2].store(facts(&Three) + kept(&Three) * 1000 + WIDTH * 1_000_000, Ordering::SeqCst);
+    let mut drops = 0;
+    for (f, unit) in [(toss as fn(), 1), (leave, 10), (|| assert_eq!(counted(), 3), 100)] {
+        f();
+        drops += DROPS.swap(0, Ordering::SeqCst) * unit;
+    }
+    a[3].store(drops, Ordering::SeqCst);
+}
+pub fn worker() {
+    let a = flags();
+    a[2].store(through(&Three, Some(a)), Ordering::SeqCst);
+    a[3].store(1, Ordering::SeqCst);
+}
+pub fn start(p: *mut u64) {
+    AT.store(p as usize, Ordering::SeqCst);
+    std::thread::spawn(worker);
+}
+"#;
+
+fn direct_rig(tag: &str) -> KeptRig {
+    let mut rig = KeptRig::with(tag, &[("lib.rs", &format!("{KEPT_FLAGS}{DIRECT_APP}"))], &["go", "lone", "start"], |o| o.live = true);
+    assert_eq!((rig.run_direct(), rig.run_lone()), ((123_123, 0), (8_016_080, 0)));
+    for name in ["inferred", "through", "facts", "kept", "toss", "leave", "counted"] {
+        assert_eq!(rig.tier_up(name).len(), 1, "{name}");
+    }
+    assert_eq!((rig.run_direct(), rig.run_lone()), ((123_123, 0), (8_016_080, 0)), "the same by O3 code");
+    rig
+}
+
+impl KeptRig {
+    /// `go`'s value and how many destructors it ran.
+    fn run_direct(&self) -> (u64, u64) {
+        self.call("go");
+        (self.flag(2), self.flag(3))
+    }
+
+    /// The type's size as `facts`, `kept` (two of them) and `WIDTH` read it, with whether it needs
+    /// dropping; and the destructors `toss`, `leave` and `counted` ran, a digit each.
+    fn run_lone(&self) -> (u64, u64) {
+        self.call("lone");
+        (self.flag(2), self.flag(3))
+    }
+}
+
+/// A field added, all of them gone (no size) and one back: every stride and offset a body holds
+/// follows, also where the type is only inferred or projected.
+#[test]
+fn a_layout_edit_rebuilds_bodies_that_only_infer_the_type() {
+    isolated_test!(a_layout_edit_rebuilds_bodies_that_only_infer_the_type);
+    let mut rig = direct_rig("directlayout");
+    let texts = [("pub struct Item { pub a: u64 }", "Item { a }", "x.a"),
+        ("pub struct Item { pub pad: [u64; 3], pub a: u64 }", "Item { pad: [a + 50; 3], a }", "x.a"),
+        ("pub struct Item {}", "{ let _ = a; Item {} }", "{ let _ = x; 7 }"),
+        ("pub struct Item { pub a: u64 }", "Item { a }", "x.a")];
+    for (w, want) in texts.windows(2).zip([(123_123, 32_064_320), (777_777, 0), (123_123, 8_016_080)]) {
+        let (was, now) = (w[0], w[1]);
+        // (`make` and `one` build it alike)
+        let o = rig.edit("lib.rs", &[(was.0, now.0), (was.1, now.1), (&format!("let a = 1; {}", was.1), &format!("let a = 1; {}", now.1)), (was.2, now.2)]);
+        assert_eq!(o.rung, crate::reload::Rung::Patch, "{}: {:?}", now.0, o.lines);
+        assert_eq!((rig.run_direct(), rig.run_lone()), ((want.0, 0), (want.1, 0)), "{}", now.0);
+    }
+}
+
+/// A thread waits in `through` with values of the old layout: the edit is refused naming it.
+#[test]
+fn a_layout_edit_finds_a_frame_that_only_projects_the_type() {
+    isolated_test!(a_layout_edit_finds_a_frame_that_only_projects_the_type);
+    let mut rig = direct_rig("directframe");
+    for f in rig.flags.iter() { f.store(0, std::sync::atomic::Ordering::SeqCst); }
+    rig.call("start");
+    rig.wait(1);
+    let o = rig.edit("lib.rs", &[("pub struct Item { pub a: u64 }", "pub struct Item { pub pad: [u64; 3], pub a: u64 }"), ("Item { a }", "Item { pad: [a; 3], a }"), ("a = 1; Item { a }", "a = 1; Item { pad: [a; 3], a }")]);
+    let refused = refused_with(&o, &["struct `Item` changed its layout", "through"]);
+    assert_eq!(rig.release(), 123, "the frame goes on with the layout it was built for");
+    assert!(refused.0, "{}", refused.1);
+}
+
+/// A static holds values of it in a field only a projection names: the edit asks for a restart.
+#[test]
+fn a_layout_edit_finds_a_static_that_only_projects_the_type() {
+    isolated_test!(a_layout_edit_finds_a_static_that_only_projects_the_type);
+    let app = DIRECT_APP.replacen("pub fn go(p: *mut u64) {\n", "pub static KEPT: std::sync::Mutex<Option<Keep<Three>>> = std::sync::Mutex::new(None);\npub fn go(p: *mut u64) {\n    KEPT.lock().unwrap().get_or_insert_with(|| Keep { x: [model::one(), model::one()] });\n", 1);
+    let mut rig = KeptRig::with("directstatic", &[("lib.rs", &format!("{KEPT_FLAGS}{app}"))], &["go"], |o| o.live = true);
+    assert_eq!(rig.run_direct(), (123_123, 0));
+    let o = rig.edit("lib.rs", &[("pub struct Item { pub a: u64 }", "pub struct Item { pub pad: [u64; 3], pub a: u64 }"), ("Item { a }", "Item { pad: [a; 3], a }"), ("a = 1; Item { a }", "a = 1; Item { pad: [a; 3], a }")]);
+    let refused = refused_with(&o, &["struct `Item` changed its layout", "KEPT"]);
+    assert!(refused.0, "{}", refused.1);
+    assert_eq!(rig.run_direct(), (123_123, 0), "the program goes on with the old layout");
+}
+
+/// A destructor added and removed: every value `go` makes runs it exactly once while it is there.
+#[test]
+fn a_drop_edit_rebuilds_bodies_that_only_infer_the_type() {
+    isolated_test!(a_drop_edit_rebuilds_bodies_that_only_infer_the_type);
+    let mut rig = direct_rig("directdrop");
+    let (no, yes) = ("pub fn value(x: &Item)", "impl Drop for Item { fn drop(&mut self) { super::DROPS.fetch_add(1, super::Ordering::SeqCst); } }\n    pub fn value(x: &Item)");
+    for (from, to, drops) in [(no, yes, 7), (yes, no, 0)] {
+        let o = rig.edit("lib.rs", &[(from, to)]);
+        assert_eq!(o.rung, crate::reload::Rung::Patch, "{drops}: {:?}", o.lines);
+        let lone = if drops > 0 { (8_016_081, 311) } else { (8_016_080, 0) };
+        assert_eq!((rig.run_direct(), rig.run_lone()), ((123_123, drops), lone));
+    }
+}
+
+/// Which impl a type selects changes: a derive replaced by hand, provided methods overridden.
+#[test]
+fn an_impl_edit_reaches_direct_calls_of_what_it_replaces() {
+    isolated_test!(an_impl_edit_reaches_direct_calls_of_what_it_replaces);
+    let lib = format!("{KEPT_FLAGS}{}", r#"use std::hash::Hasher;
+#[derive(Clone)]
+pub struct Key { pub a: u64 }
+fn key() -> Key { Key { a: 5 } }
+pub struct Sum(u64);
+impl Hasher for Sum {
+    fn write(&mut self, b: &[u8]) { self.0 += b.len() as u64; }
+    fn finish(&self) -> u64 { self.0 }
+}
+fn sum() -> Sum { Sum(0) }
+#[inline(never)]
+pub fn twice<T: Clone>(x: &T) -> T { x.clone() }
+#[inline(never)]
+pub fn hash<H: Hasher>(mut h: H) -> u64 { h.write_u32(1); h.finish() }
+#[inline(never)]
+pub fn direct() -> u64 {
+    let k = key();
+    let mut h = sum();
+    h.write_u32(1);
+    k.clone().a + h.finish() * 1000
+}
+pub fn go(p: *mut u64) {
+    let a = unsafe { &*(p as *const [AtomicU64; 4]) };
+    a[2].store(direct(), Ordering::SeqCst);
+    a[3].store(twice(&key()).a + hash(sum()) * 1000, Ordering::SeqCst);
+}
+"#);
+    let mut rig = KeptRig::with("directimpl", &[("lib.rs", &lib)], &["go"], |o| o.live = true);
+    assert_eq!(rig.run_direct(), (4_005, 4_005));
+    for name in ["direct", "twice", "hash"] {
+        assert_eq!(rig.tier_up(name).len(), 1, "{name}");
+    }
+    assert_eq!(rig.run_direct(), (4_005, 4_005));
+    let edits = [("#[derive(Clone)]\npub struct Key { pub a: u64 }", "pub struct Key { pub a: u64 }\nimpl Clone for Key { fn clone(&self) -> Key { Key { a: self.a + 1 } } }"),
+        ("fn finish(&self) -> u64 { self.0 }", "fn finish(&self) -> u64 { self.0 }\n    fn write_u32(&mut self, n: u32) { self.0 += n as u64 + 6; }")];
+    for (edit, want) in edits.iter().zip([(4_006, 4_006), (7_006, 7_006)]) {
+        let o = rig.edit("lib.rs", &[*edit]);
+        assert_eq!(o.rung, crate::reload::Rung::Patch, "{}: {:?}", edit.1, o.lines);
+        assert_eq!(rig.run_direct(), want, "{}", edit.1);
+    }
+}
+
 /// A thread loops in `hot`'s first code; O3 code replaces that code under its frame (a tier-up
 /// moves no frame), then an edit of `hot`'s body is patched. The landing check of the patch finds
 /// the thread in code from before it, naming `hot`: that loop never runs the edit. The tier-up's
@@ -4322,6 +4650,8 @@ pub fn begin(p: *mut u64) {
     let o = rig.edit("lib.rs", &[("n * 0 + 5", "n * 0 + 6")]);
     let gen = rig.unit.patch_log.iter().filter(|(s, _)| *s == slot).map(|(_, g)| *g).max();
     let old = gen.map(|g| crate::reload::running_old_code(&rig.unit, g));
+    assert!(crate::reload::needs_landing_check(&rig.unit, field.group), "layout edits still check old frames");
+    assert!(!crate::reload::needs_landing_check(&rig.unit, o.group), "an active body is allowed to finish before reentry");
     let after = rig.edit("lib.rs", &[("pub struct S { pub m: u64, pub n: u64 }", "pub struct S { pub l: u64, pub m: u64, pub n: u64 }"), ("S { m: 0, n: 7 }", "S { l: 0, m: 0, n: 7 }"), ("S { m: 0, n: 5 }", "S { l: 0, m: 0, n: 5 }")]);
     let refused = refused_with(&after, &["struct `S` changed its layout", &name, "runs code from before an earlier edit"]);
     let got = rig.release();
@@ -4984,13 +5314,15 @@ pub fn spin_raw<T>(p: *const u8, a: &[AtomicU64; 4]) -> u64 {
     std::mem::size_of::<T>() as u64
 }
 pub fn go(p: *mut u64) {
+    // (each type's push called as its own slot: a direct call is lowered in place)
     let mut a: Vec<WatchedA> = Vec::new();
-    a.push(mk_a(1, "ab"));
-    a.push(mk_a(2, "c"));
+    let fa: fn(&mut Vec<WatchedA>, WatchedA) = std::hint::black_box(Vec::<WatchedA>::push);
+    fa(&mut a, mk_a(1, "ab"));
+    fa(&mut a, mk_a(2, "c"));
     let mut b: Vec<WatchedB> = Vec::new();
-    b.push(mk_b(5));
-    b.push(mk_b(7));
-    let f: fn(&mut Vec<WatchedB>, WatchedB) = Vec::<WatchedB>::push;
+    let f: fn(&mut Vec<WatchedB>, WatchedB) = std::hint::black_box(Vec::<WatchedB>::push);
+    f(&mut b, mk_b(5));
+    f(&mut b, mk_b(7));
     FP.store(f as usize, Ordering::SeqCst);
     // (each type's drop glue called as its own slot: a Vec's drop inlines its elements')
     let mut da = std::mem::ManuallyDrop::new(mk_a(3, "x"));
@@ -5481,6 +5813,111 @@ fn live_alias_loaded_slot_word_survives_exemplar_non_layout_patch() {
     assert_eq!(rig.alias_of(l), None);
     rig.flags[0].store(target, Ordering::SeqCst);
     assert_eq!(rig.run("call_loaded").1, 32, "resume using the address captured before the patch");
+}
+
+/// A live session erases direct calls of std code only. A fn an edit can reach keeps its nominal
+/// slot, so its callers and its slot follow layout and usage edits, also across a rollback.
+#[test]
+fn live_alias_direct_shape_layout_and_summary_edits() {
+    isolated_test!(live_alias_direct_shape_layout_and_summary_edits);
+    use crate::jit::FnKey;
+    use crate::types::TyKind;
+    std::env::set_var("RELAX_SHAPE_VERIFY", "1");
+    let src = r#"
+use std::collections::VecDeque;
+pub struct WatchedA { pub x: u64 }
+pub struct WatchedB { pub x: u64 }
+#[inline(never)]
+pub fn bytes<T>() -> u64 { std::mem::size_of::<T>() as u64 }
+#[inline(never)]
+pub fn forward<T>() -> u64 { bytes::<T>() }
+pub fn go(p: *mut u64) {
+    let mut a: VecDeque<WatchedA> = VecDeque::new();
+    let mut b: VecDeque<WatchedB> = VecDeque::new();
+    unsafe {
+        for _ in 0..9 { a.push_back(std::mem::zeroed()); b.push_back(std::mem::zeroed()); }
+        a.back_mut().unwrap().x = 3;
+        b.back_mut().unwrap().x = 4;
+        *p.add(1) = forward::<WatchedA>() * 100 + a.pop_back().unwrap().x;
+        *p.add(2) = forward::<WatchedB>() * 100 + b.pop_back().unwrap().x;
+    }
+}
+pub fn late(p: *mut u64) {
+    let mut a: VecDeque<WatchedA> = VecDeque::new();
+    let mut b: VecDeque<WatchedB> = VecDeque::new();
+    unsafe {
+        a.push_front(std::mem::zeroed());
+        b.push_front(std::mem::zeroed());
+        *p.add(1) = std::mem::size_of_val(a.front().unwrap()) as u64;
+        *p.add(2) = std::mem::size_of_val(b.front().unwrap()) as u64;
+    }
+}
+"#;
+    let mut rig = watched_rig("shape-edits", src, &["go", "late"]);
+    let shapes = |rig: &KeptRig, name: &str| rig.unit.fns.iter().filter(|f| match f.key() {
+        FnKey::Inst(d, a) => rig.unit.prog.name(*d) == name && a.iter().any(|&t| matches!(rig.unit.tcx.tys.kind(t), TyKind::Shape(_))),
+        _ => false,
+    }).count();
+    assert_eq!(rig.run("go"), (803, 804));
+    assert_eq!(shapes(&rig, "push_back"), 1, "one slot for both element types");
+    for name in ["forward", "bytes"] { assert_eq!(shapes(&rig, name), 0, "an edit reaches `{name}`"); }
+    let resize = rig.edit("lib.rs", &[("WatchedB { pub x: u64 }", "WatchedB { pub y: u64, pub x: u64 }")]);
+    assert_eq!(resize.rung, crate::reload::Rung::Patch, "{:?}", resize.lines);
+    assert_eq!(rig.run("go"), (803, 1604));
+    assert_eq!(shapes(&rig, "push_back"), 2);
+    let measure = "std::mem::size_of::<T>() as u64";
+    let name = "std::any::type_name::<T>().as_bytes().last().copied().unwrap() as u64";
+    let widen = rig.edit("lib.rs", &[(measure, name)]);
+    assert_eq!(widen.rung, crate::reload::Rung::Patch, "{:?}", widen.lines);
+    assert_eq!(rig.run("go"), (6503, 6604));
+    unsafe { crate::reload::rollback(rig.up, widen.undo.unwrap(), "restore shape summaries") }.unwrap();
+    assert_eq!(rig.run("go"), (803, 1604));
+    unsafe { crate::reload::rollback(rig.up, resize.undo.unwrap(), "restore layout") }.unwrap();
+    assert_eq!(rig.run("go"), (803, 804));
+    // lowered first after the rollback: the element's shape is the restored one
+    assert_eq!(rig.run("late"), (8, 8));
+    assert_eq!(crate::lower::shape::stats().3, 0);
+}
+
+/// A frame from before an edit enters a callee nobody has called, after the edit made a fn below
+/// it name its type parameter: it runs the new text at the type it was called with.
+#[test]
+fn live_alias_cold_shape_after_summary_widens() {
+    isolated_test!(live_alias_cold_shape_after_summary_widens);
+    let src = r#"
+pub struct WatchedA { pub x: u64 }
+pub struct WatchedB { pub x: u64 }
+#[inline(never)]
+pub fn cold<T>() -> u64 { std::mem::size_of::<T>() as u64 }
+#[inline(never)]
+pub fn later<T>(p: *mut u64) { unsafe { *p = cold::<T>(); } }
+pub fn go(p: *mut u64) {
+    unsafe {
+        if *p != 0 { later::<WatchedA>(p.add(1)); later::<WatchedB>(p.add(2)); }
+    }
+}
+"#;
+    let mut rig = watched_rig("shape-cold", src, &["go"]);
+    assert_eq!(rig.run("go"), (0, 0));
+    // the addresses the old frame would call once its branch is taken
+    let old = ["WatchedA", "WatchedB"].map(|ty| {
+        let slot = rig.try_inst("later", ty).expect("each type has its own slot");
+        assert!(!rig.unit.fns[slot as usize].is_compiled());
+        crate::owner::call(crate::owner::Class::Program, || rig.unit.entry(slot))
+    });
+    let patch = rig.edit("lib.rs", &[("std::mem::size_of::<T>() as u64", "std::any::type_name::<T>().as_bytes().last().copied().unwrap() as u64")]);
+    assert_eq!(patch.rung, crate::reload::Rung::Patch, "{:?}", patch.lines);
+    let now = old.map(|entry| {
+        let mut result = 0u64;
+        // SAFETY: the pinned unit owns the slot and its output word stays live.
+        unsafe { crate::jit::call_jit(rig.up, entry, &mut result as *mut u64 as u64) }.map_err(|p| p.message).unwrap();
+        result
+    });
+    assert_eq!(now, [65, 66], "the last letter of each type's own name");
+    rig.flags[0].store(1, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(rig.run("go"), (65, 66));
+    unsafe { crate::reload::rollback(rig.up, patch.undo.unwrap(), "restore cold shape") }.unwrap();
+    assert_eq!(rig.run("go"), (8, 8));
 }
 
 #[test]
@@ -6115,7 +6552,7 @@ mod pool_reload {
     }
 
     #[derive(PartialEq, Eq)]
-    enum Save { Body, Watch, Blanket, Graph, Stale, LinkFailure, Excluded, WatchExcluded }
+    enum Save { Body, Watch, Atomic, Blanket, Graph, Stale, LinkFailure, Excluded, WatchExcluded }
 
     fn sparse_save(save: Save) {
         use crate::cache::{pool_bind as bind, pool_identity as ident, pool_symbols::DefBytes};
@@ -6138,13 +6575,17 @@ mod pool_reload {
         std::env::set_var("MAKEPAD_HOME", &dir.0);
         std::env::set_var("RELAX_LIVE_LOG", dir.0.join("live.jsonl"));
         std::env::remove_var("RELAX_DOCK_REVISION");
-        let path = dir.0.join("shapes.rs").to_str().unwrap().to_owned();
+        let shapes = if save == Save::Atomic { "src/shapes.rs" } else { "shapes.rs" };
+        let file = dir.0.join(shapes);
+        let sources = file.parent().unwrap();
+        std::fs::create_dir_all(sources).unwrap();
+        let path = file.to_str().unwrap().to_owned();
         let app = dir.0.join("app.rs").to_str().unwrap().to_owned();
         // A sibling module its cfg excludes. The live watcher's package walk
         // still records it as a source input of the root crate.
         let web = dir.0.join("web.rs").to_str().unwrap().to_owned();
         let excluded = matches!(save, Save::Excluded | Save::WatchExcluded);
-        let watched = matches!(save, Save::Watch | Save::WatchExcluded);
+        let watched = matches!(save, Save::Watch | Save::Atomic | Save::WatchExcluded);
         let src = r#"#![no_std]
             #[repr(C)] pub struct Cell { pub v: u64, pub low: u64, pub high: u64 }
             pub trait Flag {}
@@ -6169,7 +6610,7 @@ mod pool_reload {
         // G-ALLOWLIST: a live edit and its rollback persist nothing beside PoolV2 and CodeDB.
         let allowlisted = |phase: &str| {
             // `devhub/`: the hot-reload outbox a live save notifies, no JIT state
-            let outside = crate::cache::pool_runtime::persisted_outside_allowlist(&dir.0, &["app.rs", "live.jsonl", "shapes.rs", "web.rs", "devhub/"]);
+            let outside = crate::cache::pool_runtime::persisted_outside_allowlist(&dir.0, &["app.rs", "live.jsonl", shapes, "web.rs", "devhub/"]);
             assert!(outside.is_empty(), "{phase}: persisted outside PoolV2 and CodeDB: {outside:?}");
             let c = crate::jit::jit_obs().snapshot().counters;
             assert_eq!((c.legacy_reads, c.legacy_mappings, c.legacy_writes), (0, 0, 0), "{phase}");
@@ -6196,8 +6637,17 @@ mod pool_reload {
         codedb::settle_declarations(&prog, &tcx);
         let mut facts = GraphFacts { root: 1, ..GraphFacts::default() };
         if excluded { facts.inputs.insert((1, codedb::Input { kind: codedb::InputKind::Source, name: web.clone() })); }
+        if save == Save::Atomic {
+            facts.inputs.insert((0, codedb::Input { kind: codedb::InputKind::Directory, name: sources.to_str().unwrap().into() }));
+        }
         let recipe = AppRecipe::of_program(&prog, &facts).unwrap();
-        let files = crate::cache::pool_runtime::desktop::witnesses(&recipe).unwrap();
+        let mut files = crate::cache::pool_runtime::desktop::witnesses(&recipe).unwrap();
+        if save == Save::Atomic {
+            // A probe's anchored order need not match the resolved paths.
+            let i = files.iter().position(|f| f.path == sources.to_str().unwrap()).unwrap();
+            let directory = files.remove(i);
+            files.push(directory);
+        }
         assert_eq!(files.iter().any(|f| f.path == web && f.source), excluded);
         let mut pinned = PinnedSources::default();
         for f in &files {
@@ -6320,7 +6770,11 @@ mod pool_reload {
             let running = Watching;
             // SAFETY: Watching joins the run thread before the pinned unit can drop.
             unsafe { watch.start_live(files.clone(), gate.clone(), (&mut *u as *mut Unit) as usize) }.unwrap();
-            if excluded { std::fs::write(&web, web_next).unwrap(); } else { std::fs::write(&path, &next).unwrap(); }
+            if save == Save::Atomic {
+                let tmp = sources.join("save.tmp");
+                std::fs::write(&tmp, &next).unwrap();
+                std::fs::rename(tmp, &path).unwrap();
+            } else if excluded { std::fs::write(&web, web_next).unwrap(); } else { std::fs::write(&path, &next).unwrap(); }
             request.recv_timeout(timeout).expect("first save did not request hydration");
             Some((running, received))
         } else {
@@ -6490,6 +6944,13 @@ mod pool_reload {
     fn sparse_pool_watch_first_and_second_save() {
         isolated_test!(sparse_pool_watch_first_and_second_save);
         sparse_save(Save::Watch);
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    fn sparse_pool_watch_first_save_replaces_a_file_in_a_watched_directory() {
+        isolated_test!(sparse_pool_watch_first_save_replaces_a_file_in_a_watched_directory);
+        sparse_save(Save::Atomic);
     }
 
     #[test]

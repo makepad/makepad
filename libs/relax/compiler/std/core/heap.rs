@@ -191,6 +191,7 @@ impl Layout {
 
 /// Allocates `layout` (size must be non-zero) with the program's global allocator. Returns null
 /// on failure, as real alloc.
+#[inline]
 pub unsafe fn alloc(layout: Layout) -> *mut u8 {
     { crate::intrinsics_rt::rust_alloc(layout.size, layout.align()) }
 }
@@ -199,6 +200,7 @@ pub unsafe fn alloc_zeroed(layout: Layout) -> *mut u8 {
     { crate::intrinsics_rt::rust_alloc_zeroed(layout.size, layout.align()) }
 }
 
+#[inline]
 pub unsafe fn dealloc(ptr: *mut u8, layout: Layout) {
     { crate::intrinsics_rt::rust_dealloc(ptr, layout.size, layout.align()) }
 }

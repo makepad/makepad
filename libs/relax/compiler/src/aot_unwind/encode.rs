@@ -40,7 +40,8 @@ impl Function {
             } else {
                 &[0xfd, 0x7b, 0xbf, 0xa9, 0xfd, 0x03, 0x00, 0x91] // stp fp,lr,[sp,#-16]!; mov fp,sp
             };
-            let frameless = !code.starts_with(prologue);
+            // (arm64 makes a frame late, on the way into the blocks that call: arm64/late.rs)
+            let frameless = if x64 { !code.starts_with(prologue) } else { !code.chunks_exact(4).any(|w| w == &prologue[..4]) };
             if frameless && (info.sp_off != 0 || !info.saved.is_empty() || !info.pads.is_empty() || !info.staged.is_empty()) {
                 return Err(Trailer);
             }

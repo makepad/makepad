@@ -3,11 +3,12 @@
 //! or tuple whose one droppable field sits at offset 0 is that field's; `Box<T>::drop` and
 //! `Vec<T>::drop` of a `T` that needs no drop, and `Layout::new::<T>()`, are those of a built-in
 //! type with `T`'s size and alignment. `Unit::fn_id` rewrites a key here before it looks the
-//! slot up, so every caller of the same shape reaches the same code. A sealed desktop build
-//! can also share core pointer operations that cannot observe the pointee's value.
+//! slot up, so every caller of the same shape reaches the same code. Core pointer operations
+//! that cannot observe the pointee's value can also share a slot.
 //!
 //! A key is rewritten only when the answer cannot change under it: never for a type a live
-//! session can edit, a provided crate's type, an open or erroneous type, or a coroutine.
+//! session can edit, a provided crate's type, an open or erroneous type, or a coroutine. Code
+//! lowered into one body is no shared slot: an edit of the type builds that body again.
 
 use crate::jit::{FnKey, Unit, GLUE_DROP};
 use crate::lang_items::LangItem;
@@ -49,10 +50,12 @@ pub(crate) fn is_fold_safe_ty(u: &Unit, t: TyId) -> bool {
     if u.tcx.tys.flags(t).intersects(TypeFlags::HAS_TY_PARAM | TypeFlags::HAS_INFER | TypeFlags::HAS_ERROR) {
         return false;
     }
-    // (a live session is one whose options say so, or one a reload driver marked live)
-    let live = u.prog.session.options.live
-        || crate::layout::LIVE_SESSION.load(std::sync::atomic::Ordering::Relaxed);
-    fold_safe_walk(u, t, live)
+    fold_safe_walk(u, t, is_live(u))
+}
+
+/// A live session is one whose options say so, or one a reload driver marked live.
+fn is_live(u: &Unit) -> bool {
+    u.prog.session.options.live || crate::layout::LIVE_SESSION.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 fn fold_safe_walk(u: &Unit, t: TyId, live: bool) -> bool {
@@ -61,7 +64,7 @@ fn fold_safe_walk(u: &Unit, t: TyId, live: bool) -> bool {
     let watched = |d: DefId| watched_file(u.prog.def(d).file);
     let all = |v: &[TyId]| v.iter().all(|x| fold_safe_walk(u, *x, live));
     match tys.kind(t) {
-        TyKind::Bool | TyKind::Char | TyKind::Str | TyKind::Int(_) | TyKind::Float(_) | TyKind::Never | TyKind::Const(_) => true,
+        TyKind::Shape(_) | TyKind::Bool | TyKind::Char | TyKind::Str | TyKind::Int(_) | TyKind::Float(_) | TyKind::Never | TyKind::Const(_) => true,
         TyKind::Tuple(v) => all(tys.list(*v)),
         TyKind::Array(e, _) | TyKind::Slice(e) | TyKind::Ref(_, e, _) | TyKind::Ptr(_, e) => fold_safe_walk(u, *e, live),
         TyKind::Adt(d, v, _) => !u.provided_types.contains_key(d) && !watched(*d) && all(tys.list(*v)),
@@ -146,6 +149,10 @@ fn pod_of(u: &Unit, t: TyId) -> Option<TyId> {
     layout_pod(u, t)
 }
 
+/// Whose facts a fold may read: a shared slot's (`is_fold_safe_ty`), or those of the one body a
+/// direct call is lowered into (`body_safe_ty`).
+type Safe = fn(&Unit, TyId) -> bool;
+
 fn layout_pod(u: &Unit, t: TyId) -> Option<TyId> {
     if is_unsized(u, t) || u.size_overflows(t) || u.is_too_big(t) {
         return None;
@@ -157,18 +164,45 @@ fn layout_pod(u: &Unit, t: TyId) -> Option<TyId> {
     canonical_pod_ty(&u.tcx, crate::layout::round_up(l.size, l.align), l.align)
 }
 
-/// A direct call can also specialize for a watched type named by the
-/// caller's own key. Both the caller and its inline copies then depend on
-/// that type's revision. Never use this for a slot lookup or reification.
+/// Whether code lowered into one body may read `t`'s layout and its need to drop. A type a live
+/// session watches may be read: an edit of its fields or its `Drop` impl builds every body that
+/// handles it again. Never use this for a slot's key or a reified function.
+fn body_safe_ty(u: &Unit, t: TyId) -> bool {
+    is_fold_safe_ty(u, t) || super::shape::shape_safe_ty(u, t)
+}
+
+/// `body_safe_ty` for a direct call in a body whose own key names `owner`.
 pub(super) fn covered_by_caller(u: &Unit, owner: &[TyId], t: TyId) -> bool {
-    if owner.contains(&t) { super::shape::shape_safe_ty(u, t) } else { is_fold_safe_ty(u, t) }
+    if owner.contains(&t) { super::shape::shape_safe_ty(u, t) } else { body_safe_ty(u, t) }
+}
+
+/// `covered_by_caller` for code that also stands on which impl `t` selects (a derive, a trait's
+/// provided method). An edited impl reaches its callers through their calls and copies, so in a
+/// live session a type whose own impls can be edited keeps the call.
+pub(super) fn impl_covered_by_caller(u: &Unit, owner: &[TyId], t: TyId) -> bool {
+    covered_by_caller(u, owner, t) && (!is_live(u) || !has_watched_impls(u, t))
+}
+
+/// Whether a watched file may hold an impl of a core trait for `t` itself: only the file's own
+/// types can have one there, also behind a reference, a `Box` or a `Pin` (`#[fundamental]`).
+fn has_watched_impls(u: &Unit, t: TyId) -> bool {
+    let watched = |d: DefId| crate::reload::own_source_file(&u.prog, u.prog.def(d).file);
+    match *u.tcx.tys.kind(t) {
+        TyKind::Ref(_, t, _) | TyKind::Ptr(_, t) => has_watched_impls(u, t),
+        TyKind::Adt(d, args, _) => watched(d) || [LangItem::OwnedBox, LangItem::Pin].iter().any(|&l| u.tcx.lang_items.get(l) == Some(d))
+            && u.tcx.tys.list(args).first().is_some_and(|&t| has_watched_impls(u, t)),
+        TyKind::Dyn(d, ..) | TyKind::Foreign(d) => watched(d),
+        _ => false,
+    }
 }
 
 /// An opaque pointee: the operation can address it but cannot inspect its
-/// representation. Keep the ABI's shared and mutable reference attributes.
-fn opaque_pointee(u: &Unit, t: TyId) -> Option<TyId> {
-    let pod = pod_of(u, t)?;
-    if pod == t || u.needs_drop_glue(t) { return None; }
+/// representation or drop it. A pointee's destructor does not change its
+/// pointer ABI. Keep the shared and mutable reference attributes.
+fn opaque_pointee(u: &Unit, t: TyId, safe: Safe) -> Option<TyId> {
+    if !safe(u, t) { return None; }
+    let pod = layout_pod(u, t)?;
+    if pod == t { return None; }
     let layout = u.layout_of(t);
     if layout.uninhabited || layout.size != u.layout_of(pod).size || !u.is_unpin(t) {
         return None;
@@ -179,15 +213,15 @@ fn opaque_pointee(u: &Unit, t: TyId) -> Option<TyId> {
 
 /// When the value itself crosses the ABI, keep the pointer constructor,
 /// mutability and niche. In particular a reference never becomes a word.
-fn pointer_value(u: &Unit, t: TyId) -> Option<TyId> {
+fn pointer_value(u: &Unit, t: TyId, safe: Safe) -> Option<TyId> {
     let tys = &u.tcx.tys;
     let folded = match *tys.kind(t) {
-        TyKind::Ref(m, p, r) => TyKind::Ref(m, opaque_pointee(u, p)?, r),
-        TyKind::Ptr(m, p) => TyKind::Ptr(m, opaque_pointee(u, p)?),
+        TyKind::Ref(m, p, r) => TyKind::Ref(m, opaque_pointee(u, p, safe)?, r),
+        TyKind::Ptr(m, p) => TyKind::Ptr(m, opaque_pointee(u, p, safe)?),
         TyKind::Adt(d, args, r) if u.tcx.lang_items.get(LangItem::NonNull) == Some(d) => {
-            if !is_fold_safe_ty(u, t) { return None; }
+            if !safe(u, t) { return None; }
             let &[p] = tys.list(args) else { return None };
-            TyKind::Adt(d, tys.mk_list(&[opaque_pointee(u, p)?]), r)
+            TyKind::Adt(d, tys.mk_list(&[opaque_pointee(u, p, safe)?]), r)
         }
         _ => return None,
     };
@@ -195,13 +229,17 @@ fn pointer_value(u: &Unit, t: TyId) -> Option<TyId> {
     (u.layout_of(t) == u.layout_of(folded)).then_some(folded)
 }
 
-/// Desktop direct calls into Relax core. Keep the actual inherent method
+/// Direct calls into Relax core. Keep the actual inherent method
 /// (including caller tracking and reachability attributes) and allocator.
 pub(super) fn buffer_args(u: &Unit, owner: &[TyId], receiver: &TyKind, name: &str, args: &[TyId]) -> Option<Vec<TyId>> {
     if !enabled() { return None; }
     let lang = |item| u.tcx.lang_items.get(item);
     let global = |a| crate::provided::is_global_alloc(&u.tcx, a);
     let buffer = |t| if covered_by_caller(u, owner, t) { layout_pod(u, t) } else { None };
+    let opaque_pointee = |t| opaque_pointee(u, t, body_safe_ty);
+    let pointer_value = |t| pointer_value(u, t, body_safe_ty);
+    // Owning constructors and slow drops can reach element glue on unwind.
+    let owned = |t| if u.needs_drop_glue(t) { None } else { opaque_pointee(t) };
     let pod = match (receiver, name, args) {
         // These buffer operations never touch an element, even on failure.
         (TyKind::Adt(d, ..), "reserve" | "reserve_exact" | "try_reserve" | "try_reserve_exact" | "reserve_after"
@@ -209,47 +247,56 @@ pub(super) fn buffer_args(u: &Unit, owner: &[TyId], receiver: &TyKind, name: &st
             | "shrink_to" | "shrink_to_fit", [t, alloc])
             if global(*alloc) && u.core_path(&["vec", "Vec"]) == Some(*d) => buffer(*t)?,
         (TyKind::Adt(d, ..), "current_layout" | "new", [t]) if u.core_path(&["vec", "Vec"]) == Some(*d) => buffer(*t)?,
+        (TyKind::Adt(d, ..), "reserve" | "reserve_exact" | "try_reserve" | "try_reserve_exact" | "grow_for"
+            | "shrink_to" | "shrink_to_fit" | "capacity" | "len" | "is_empty" | "phys" | "slice_ranges", [t])
+            if u.core_path(&["collections", "vec_deque", "VecDeque"]) == Some(*d) => buffer(*t)?,
         (TyKind::Slice(_), "iter" | "iter_mut", [t]) => buffer(*t)?,
         (TyKind::Adt(d, ..), "new" | "len_left", [t]) if u.core_path(&["slice", "Iter"]) == Some(*d)
             || u.core_path(&["slice", "IterMut"]) == Some(*d) => buffer(*t)?,
         (TyKind::Adt(d, ..), "array" | "for_value" | "for_value_raw", [t])
-            if lang(LangItem::AllocLayout) == Some(*d) => opaque_pointee(u, *t)?,
-        (TyKind::Adt(d, ..), "with_capacity" | "layout_for" | "from_raw_parts" | "into_raw_parts" | "from_parts" | "into_parts", [t])
-            if u.core_path(&["vec", "Vec"]) == Some(*d) => opaque_pointee(u, *t)?,
+            if lang(LangItem::AllocLayout) == Some(*d) => opaque_pointee(*t)?,
+        (TyKind::Adt(d, ..), "with_capacity" | "from_raw_parts" | "into_raw_parts" | "from_parts" | "into_parts", [t])
+            if u.core_path(&["vec", "Vec"]) == Some(*d) => owned(*t)?,
+        (TyKind::Adt(d, ..), "new_in" | "with_capacity_in", [t, alloc])
+            if global(*alloc) && u.core_path(&["vec", "Vec"]) == Some(*d) => owned(*t)?,
         (TyKind::Adt(d, ..), "len" | "is_empty" | "as_ptr" | "as_mut_ptr" | "as_slice" | "as_mut_slice" | "set_len"
-            | "new_in" | "with_capacity_in" | "spare_capacity_mut", [t, alloc])
-            if global(*alloc) && u.core_path(&["vec", "Vec"]) == Some(*d) => opaque_pointee(u, *t)?,
+            | "spare_capacity_mut", [t, alloc])
+            if global(*alloc) && u.core_path(&["vec", "Vec"]) == Some(*d) => opaque_pointee(*t)?,
         (TyKind::Slice(e), "is_empty" | "first" | "first_mut" | "last" | "last_mut" | "split_at" | "split_at_mut"
             | "split_at_unchecked" | "split_at_mut_unchecked" | "chunks" | "chunks_mut" | "chunks_exact" | "chunks_exact_mut" | "windows", [t])
-            if matches!(u.tcx.tys.kind(*e), TyKind::Param(0)) => opaque_pointee(u, *t)?,
+            if matches!(u.tcx.tys.kind(*e), TyKind::Param(0)) => opaque_pointee(*t)?,
         (TyKind::Slice(e), "get" | "get_mut" | "get_unchecked" | "get_unchecked_mut", [t, index])
-            if *index == u.tcx.tys.usize_ && matches!(u.tcx.tys.kind(*e), TyKind::Param(0)) => opaque_pointee(u, *t)?,
+            if *index == u.tcx.tys.usize_ && matches!(u.tcx.tys.kind(*e), TyKind::Param(0)) => opaque_pointee(*t)?,
         (TyKind::Ptr(_, e), "is_null" | "is_aligned" | "align_offset" | "offset_from" | "offset_from_unsigned"
             | "wrapping_add" | "wrapping_sub" | "wrapping_offset" | "as_ref" | "as_mut" | "as_ref_unchecked" | "as_mut_unchecked", [t])
-            if matches!(u.tcx.tys.kind(*e), TyKind::Param(0)) => opaque_pointee(u, *t)?,
+            if matches!(u.tcx.tys.kind(*e), TyKind::Param(0)) => opaque_pointee(*t)?,
         (TyKind::Adt(d, ..), "new" | "from_ref" | "from_mut" | "as_ref" | "as_mut" | "is_aligned" | "align_offset"
-            | "offset_from" | "offset_from_unsigned", [t]) if lang(LangItem::NonNull) == Some(*d) => opaque_pointee(u, *t)?,
+            | "offset_from" | "offset_from_unsigned", [t]) if lang(LangItem::NonNull) == Some(*d) => opaque_pointee(*t)?,
         (TyKind::Adt(d, ..), "as_ptr" | "as_mut_ptr" | "assume_init_ref" | "assume_init_mut", [t])
-            if lang(LangItem::MaybeUninit) == Some(*d) => opaque_pointee(u, *t)?,
+            if lang(LangItem::MaybeUninit) == Some(*d) => opaque_pointee(*t)?,
         (TyKind::Adt(d, ..), "new_uninit" | "new_zeroed" | "from_raw" | "into_raw" | "from_non_null" | "into_non_null", [t])
-            if lang(LangItem::OwnedBox) == Some(*d) => opaque_pointee(u, *t)?,
-        (TyKind::Adt(d, ..), "as_ptr" | "as_mut_ptr" | "new_uninit_in", [t, alloc])
-            if global(*alloc) && lang(LangItem::OwnedBox) == Some(*d) => opaque_pointee(u, *t)?,
-        (TyKind::Adt(d, ..), "as_ptr" | "ptr_eq" | "strong_count" | "weak_count" | "is_unique" | "downgrade" | "new_uninit" | "drop_slow", [t])
-            if u.core_path(&["sync", "Arc"]) == Some(*d) || u.core_path(&["rc", "Rc"]) == Some(*d) => opaque_pointee(u, *t)?,
+            if lang(LangItem::OwnedBox) == Some(*d) => owned(*t)?,
+        (TyKind::Adt(d, ..), "new_uninit_in", [t, alloc])
+            if global(*alloc) && lang(LangItem::OwnedBox) == Some(*d) => owned(*t)?,
+        (TyKind::Adt(d, ..), "as_ptr" | "as_mut_ptr", [t, alloc])
+            if global(*alloc) && lang(LangItem::OwnedBox) == Some(*d) => opaque_pointee(*t)?,
+        (TyKind::Adt(d, ..), "new_uninit" | "drop_slow", [t])
+            if u.core_path(&["sync", "Arc"]) == Some(*d) || u.core_path(&["rc", "Rc"]) == Some(*d) => owned(*t)?,
+        (TyKind::Adt(d, ..), "as_ptr" | "ptr_eq" | "strong_count" | "weak_count" | "is_unique" | "downgrade", [t])
+            if u.core_path(&["sync", "Arc"]) == Some(*d) || u.core_path(&["rc", "Rc"]) == Some(*d) => opaque_pointee(*t)?,
         // Only move pointers. Result's error type (including Debug and Drop)
         // stays nominal, even when the success and error have the same layout.
         (TyKind::Adt(d, ..), "unwrap" | "expect" | "unwrap_unchecked" | "unwrap_or" | "is_some" | "is_none" | "take", [t])
-            if lang(LangItem::Option) == Some(*d) => pointer_value(u, *t)?,
+            if lang(LangItem::Option) == Some(*d) => pointer_value(*t)?,
         (TyKind::Adt(d, ..), "unwrap" | "expect" | "unwrap_unchecked" | "is_ok" | "is_err", [t, err])
             if u.core_path(&["result", "Result"]) == Some(*d) => {
-                let ptr = pointer_value(u, *t)?;
-                if !is_fold_safe_ty(u, *err) { return None; }
+                let ptr = pointer_value(*t)?;
+                if !body_safe_ty(u, *err) { return None; }
                 ptr
             }
-        (TyKind::Adt(d, ..), "take", [t]) if lang(LangItem::ManuallyDrop) == Some(*d) => pointer_value(u, *t)?,
+        (TyKind::Adt(d, ..), "take", [t]) if lang(LangItem::ManuallyDrop) == Some(*d) => pointer_value(*t)?,
         (TyKind::Adt(d, ..), "push" | "pop", [t, alloc])
-            if global(*alloc) && u.core_path(&["vec", "Vec"]) == Some(*d) => pointer_value(u, *t)?,
+            if global(*alloc) && u.core_path(&["vec", "Vec"]) == Some(*d) => pointer_value(*t)?,
         _ => return None,
     };
     if pod == args[0] { return None; }
@@ -306,26 +353,23 @@ fn core_pointer_impl(u: &Unit, def: DefId, args: &[TyId]) -> bool {
 /// caller dependency information in `buffer_args` above.
 pub(super) fn fold_inst_args(u: &Unit, def: DefId, args: &[TyId]) -> Option<Vec<TyId>> {
     let d = u.prog.def(def);
-    if d.krate != u.core_crate || args.is_empty() { return None; }
+    if d.krate != u.core_crate || u.prog.prelude_crate != Some(u.core_crate) || args.is_empty() { return None; }
     let name = u.prog.name(def);
-    if u.cache_target_only && u.session.options.check_target == crate::options::CheckTarget::Host
-        && u.prog.prelude_crate == Some(u.core_crate) {
-        let pointer_only = match (d.kind, name, args) {
-            (DefKind::Fn, "from_raw_parts" | "from_raw_parts_mut" | "from_ref" | "from_mut", [_])
-                if u.core_path(&["slice", name]) == Some(def) => true,
-            (DefKind::Fn, "slice_from_raw_parts" | "slice_from_raw_parts_mut" | "copy" | "copy_nonoverlapping" | "write_bytes"
-                | "null" | "null_mut" | "from_ref" | "from_mut", [_]) => u.core_path(&["ptr", name]) == Some(def),
-            (DefKind::Fn, "header_of" | "free_block_of" | "is_dangling", [_]) => u.core_path(&["rc", name]) == Some(def),
-            (DefKind::AssocFn, "next" | "size_hint" | "nth" | "count" | "eq" | "deref" | "deref_mut" | "clone" | "into_iter", _) =>
-                core_pointer_impl(u, def, args),
-            _ => false,
-        };
-        if pointer_only {
-            let t = opaque_pointee(u, args[0])?;
-            let mut folded = args.to_vec();
-            folded[0] = t;
-            return Some(folded);
-        }
+    let pointer_only = match (d.kind, name, args) {
+        (DefKind::Fn, "from_raw_parts" | "from_raw_parts_mut" | "from_ref" | "from_mut", [_])
+            if u.core_path(&["slice", name]) == Some(def) => true,
+        (DefKind::Fn, "slice_from_raw_parts" | "slice_from_raw_parts_mut" | "copy" | "copy_nonoverlapping" | "write_bytes"
+            | "null" | "null_mut" | "from_ref" | "from_mut", [_]) => u.core_path(&["ptr", name]) == Some(def),
+        (DefKind::Fn, "header_of" | "free_block_of" | "is_dangling", [_]) => u.core_path(&["rc", name]) == Some(def),
+        (DefKind::AssocFn, "next" | "size_hint" | "nth" | "count" | "eq" | "deref" | "deref_mut" | "clone" | "into_iter", _) =>
+            core_pointer_impl(u, def, args),
+        _ => false,
+    };
+    if pointer_only {
+        let t = opaque_pointee(u, args[0], is_fold_safe_ty)?;
+        let mut folded = args.to_vec();
+        folded[0] = t;
+        return Some(folded);
     }
     if d.kind != DefKind::AssocFn { return None; }
     match (name, args) {
@@ -357,7 +401,7 @@ pub(super) fn fold_inst_args(u: &Unit, def: DefId, args: &[TyId]) -> Option<Vec<
 pub(crate) fn canonicalize_fn_key(u: &Unit, key: FnKey) -> FnKey {
     match key {
         // a canonical drop plan when the type has one (drop_plan.rs), else the wrapper unwrap
-        FnKey::Glue(GLUE_DROP, ty) if super::drop_plan::enabled() => super::drop_plan::canonicalize_drop_glue(u, ty),
+        FnKey::Glue(GLUE_DROP, ty) if super::drop_plan::enabled() || matches!(u.tcx.tys.kind(ty), TyKind::Shape(_)) => super::drop_plan::canonicalize_drop_glue(u, ty),
         FnKey::Glue(GLUE_DROP, ty) => FnKey::Glue(GLUE_DROP, drop_glue_ty(u, ty)),
         FnKey::Inst(def, args) => match fold_inst_args(u, def, &args) {
             Some(folded) => FnKey::Inst(def, folded),
@@ -399,6 +443,7 @@ pub fn grow<T>(v: &mut Vec<T>, n: usize) { v.reserve(n); }
 pub fn grow_local(v: &mut Vec<PodA>, n: usize) { v.reserve(n); }
 pub fn buffer<T>(n: usize) -> Vec<T> { Vec::with_capacity(n) }
 pub fn view<T>(v: &Vec<T>) -> &[T] { v.as_slice() }
+pub fn view_local(v: &Vec<PodA>) -> &[PodA] { v.as_slice() }
 pub unsafe fn raw_view<'a, T>(p: *const T, n: usize) -> &'a [T] { std::slice::from_raw_parts(p, n) }
 pub fn advance<'a, T>(v: &mut std::slice::Iter<'a, T>) -> Option<&'a T> { v.next() }
 pub fn raw_eq<T>(x: *const T, y: *const T) -> bool { std::cmp::PartialEq::eq(&x, &y) }
@@ -411,9 +456,121 @@ pub fn slot<T>(v: &std::mem::MaybeUninit<T>) -> *const T { v.as_ptr() }
 pub fn nonnull<T>(v: *mut T) -> Option<std::ptr::NonNull<T>> { std::ptr::NonNull::new(v) }
 pub fn get<T>(v: &[T], i: usize) -> Option<&T> { v.get(i) }
 pub fn last<T>(v: &[T]) -> Option<&T> { v.last() }
+pub fn length<T>(v: &Vec<T>) -> (usize, usize, bool) { (v.len(), v.capacity(), v.is_empty()) }
+pub fn arc_ptr<T>(v: &std::sync::Arc<T>) -> *const T { std::sync::Arc::as_ptr(v) }
+pub fn rc_ptr<T>(v: &std::rc::Rc<T>) -> *const T { &**v }
+pub fn cell<T: Copy>(v: &std::cell::Cell<T>, x: T) -> T { v.set(x); v.get() }
+pub fn pin<T>(v: &T) -> &T { unsafe { std::pin::Pin::new_unchecked(v) }.get_ref() }
+pub fn manual<T>(v: T) -> T { unsafe { std::mem::ManuallyDrop::take(&mut std::mem::ManuallyDrop::new(v)) } }
+pub fn init<T>(v: T) -> T { unsafe { std::mem::MaybeUninit::new(v).assume_init() } }
+pub struct Cell<T>(T);
+impl<T> Cell<T> { pub fn get(&self) -> usize { 42 } }
+pub fn local_cell<T>(v: &Cell<T>) -> usize { v.get() }
 pub fn unwrap<T>(v: Option<T>) -> T { v.unwrap() }
 pub fn expect<T, E: std::fmt::Debug>(v: Result<T, E>) -> T { v.expect("value") }
-pub fn pointers(out: &mut [u64; 4]) {
+pub fn maybe<T>(x: Option<T>) -> Option<T> { Some(x?) }
+pub fn fallible<T, E>(x: Result<T, E>) -> Result<T, E> { Ok(x?) }
+pub fn checked_option<T>(x: &Option<T>) -> bool { x.is_some() && !x.is_none() }
+pub fn convert(x: Result<u64, u8>) -> Result<u64, u64> { Ok(x?) }
+pub fn append<T>(v: &mut Vec<T>, x: T) { v.push(x); }
+pub fn remove<T>(v: &mut Vec<T>) -> Option<T> { v.pop() }
+pub fn clear<T>(v: &mut Vec<T>) { v.clear() }
+pub fn element<T>(v: &mut Vec<T>, i: usize) -> &mut T { &mut v[i] }
+pub fn sub<T>(v: &[T], i: usize) -> Option<&[T]> { v.get(i..v.len()) }
+pub fn or<T>(x: Option<T>, d: T) -> T { x.unwrap_or(d) }
+pub fn take<T>(x: &mut Option<T>) -> Option<T> { x.take() }
+pub fn borrow<T>(x: &Result<T, u8>) -> Result<&T, &u8> { x.as_ref() }
+#[derive(Clone, PartialEq, Default)]
+pub struct Plain { x: u32, y: u32 }
+#[derive(PartialEq)]
+pub struct Padded { x: u32, y: u8 }
+#[derive(PartialEq)]
+pub struct Reals { x: f64 }
+pub struct Custom(u64);
+#[automatically_derived]
+impl Default for Custom { fn default() -> Self { Custom(91) } }
+pub fn zero() -> Plain { Plain::default() }
+pub fn duplicate(x: &Plain) -> Plain { x.clone() }
+pub fn equal(x: &Plain, y: &Plain) -> bool { *x == *y }
+pub fn padded(x: &Padded, y: &Padded) -> bool { *x == *y }
+pub fn floats(x: &Reals, y: &Reals) -> bool { *x == *y }
+pub fn custom() -> Custom { Custom::default() }
+pub fn small(a: u32, b: u32) -> u32 { a.min(b) }
+pub fn large(a: i16, b: i16) -> i16 { std::cmp::max(a, b) }
+pub fn saturate(a: i8, b: i8) -> i8 { a.saturating_mul(b).saturating_add(a).saturating_sub(b) }
+pub fn ascii(a: u8, c: char) -> bool { a.is_ascii_digit() && c.is_ascii_alphabetic() }
+pub fn text(s: &str) -> String { s.to_string() }
+pub fn discard(p: *mut u32) { unsafe { std::ptr::drop_in_place(p) } }
+pub struct Bytes(u64);
+impl std::hash::Hasher for Bytes {
+    fn write(&mut self, s: &[u8]) { self.0 = s.len() as u64; }
+    fn finish(&self) -> u64 { self.0 }
+    fn write_u64(&mut self, n: u64) { self.0 = n; }
+}
+pub fn hash_word(h: &mut Bytes, x: u32) { std::hash::Hasher::write_u32(h, x) }
+pub fn hash_override(h: &mut Bytes, x: u64) { std::hash::Hasher::write_u64(h, x) }
+pub fn range(start: i32, end: i32) -> i32 {
+    let mut sum = 0;
+    for n in start..end { sum += n; }
+    sum
+}
+pub fn inclusive(start: u128, end: u128) -> u128 {
+    let mut sum = 0;
+    for n in start..=end { sum ^= n; }
+    sum
+}
+pub fn values(v: &[u32]) -> u32 {
+    let mut sum = 0;
+    for n in v { sum += *n; }
+    sum
+}
+pub fn indexed(v: &[u32]) -> usize {
+    let mut sum = 0;
+    for (i, n) in v.iter().copied().enumerate() { sum += i * n as usize; }
+    sum
+}
+pub fn update(v: &mut Vec<u32>) {
+    for n in v { *n += 2; }
+}
+pub fn zero_sized(v: &Vec<()>) -> usize {
+    let mut count = 0;
+    for _ in v { count += 1; }
+    count
+}
+pub fn cloned(v: &[u32]) -> u32 {
+    let mut sum = 0;
+    for n in v.iter().cloned() { sum += n; }
+    sum
+}
+pub fn pairs(v: std::slice::ChunksExact<'_, u8>) -> usize {
+    let mut sum = 0;
+    for pair in v { sum += pair.len(); }
+    sum
+}
+pub fn mapped(x: Option<u32>, a: u32) -> u32 {
+    x.map(|n| n ^ a).and_then(|v| if v > a { Some(v) } else { None }).unwrap_or_else(|| a)
+}
+pub fn mapped_result(x: Result<u32, u8>) -> Result<u64, u32> {
+    x.map(|n| n as u64).map_err(|e| e as u32)
+}
+pub fn predicate(xs: &[u32], needle: u32) -> bool {
+    xs.iter().any(|&v| v == needle) && xs.iter().all(|&v| v != 0)
+}
+pub fn located(xs: &[u32]) -> Option<usize> {
+    xs.iter().position(|v| *v > 0)
+}
+pub fn found(xs: &[u32]) -> Option<&u32> {
+    xs.iter().find(|v| **v > 0)
+}
+pub fn reduced(xs: &[u32]) -> u32 {
+    xs.iter().fold(0, |sum, &v| sum ^ v)
+}
+pub fn use_named(x: Option<u32>, f: fn(u32) -> u32) -> Option<u32> { x.map(f) }
+pub fn pointers(out: &mut [u64; 7]) {
+    let a_layout: fn() -> Layout = Layout::new::<PodA>;
+    let b_layout: fn() -> Layout = Layout::new::<PodB>;
+    assert_ne!(a_layout as usize, b_layout as usize);
+    assert_eq!(a_layout().size() + b_layout().size(), 32);
     let mut a = buffer::<PodA>(2);
     a.push(PodA { a: 10, b: 20 });
     a.push(PodA { a: 30, b: 40 });
@@ -427,6 +584,15 @@ pub fn pointers(out: &mut [u64; 4]) {
     refs.push(&a[1]);
     out[2] = unwrap(refs.pop()).a;
     out[3] = raw_eq(first, a.as_ptr()) as u64 + raw_eq(other, b.as_ptr()) as u64;
+    let rc = std::rc::Rc::new(HasDrop { a: 10, b: 11 });
+    let arc = std::sync::Arc::new(HasDrop { a: 12, b: 13 });
+    let other = share(&arc);
+    drop(arc);
+    out[4] = DROPS.load(Ordering::SeqCst) as u64;
+    out[5] = other.b + count(&rc) as u64;
+    drop(rc);
+    drop(other);
+    out[6] = DROPS.load(Ordering::SeqCst) as u64;
 }
 pub fn go(out: &mut [usize; 4]) {
     {
@@ -498,8 +664,12 @@ pub fn go(out: &mut [usize; 4]) {
         }
 
         fn calls(&mut self, name: &str, args: Vec<TyId>) -> Vec<u32> {
+            self.body_calls(FnKey::Inst(self.def(name), args))
+        }
+
+        fn body_calls(&mut self, key: FnKey) -> Vec<u32> {
             use relax_backend::rir::{Callee, Inst};
-            let id = self.id(FnKey::Inst(self.def(name), args));
+            let id = self.id(key);
             let raw = crate::owner::call(crate::owner::Class::Program, || {
                 // SAFETY: the owner exclusively holds the uninstalled test unit.
                 unsafe { crate::jit::source_rir(&mut *self.u, id) }
@@ -547,19 +717,23 @@ pub fn go(out: &mut [usize; 4]) {
         let mut calls = |name: &str, args| x.calls(name, args);
         assert!(calls("measured", vec![a]).is_empty(), "no dead branch or layout call");
         let marker = calls("measured", vec![d]);
-        let watched = calls("watched", vec![]);
+        assert!(calls("watched", vec![]).is_empty(), "a type the caller's key does not name is read as directly");
         let grow = calls("grow", vec![a]);
         assert_eq!(grow.len(), 1);
         assert_eq!(grow, calls("grow", vec![b]));
         assert_eq!(grow, calls("grow", vec![d]), "reserve cannot observe element drop");
         assert_ne!(grow, calls("grow", vec![byte]));
-        let local = calls("grow_local", vec![]);
-        assert_ne!(calls("view", vec![a]), calls("view", vec![b]));
-        assert_ne!(calls("raw_view", vec![a]), calls("raw_view", vec![b]));
+        assert_eq!(grow, calls("grow_local", vec![]), "the direct call shares the layout's slot");
+        for name in ["view", "view_local"] {
+            assert!(calls(name, if name == "view" { vec![a] } else { vec![] }).is_empty(), "{name}");
+        }
+        assert_eq!(calls("raw_view", vec![a]).len(), 1);
+        assert_ne!(calls("raw_view", vec![a]), calls("raw_view", vec![b]), "a slot reached by its own key stays the type's");
+        // Which impl a watched type selects can be edited: those calls keep their edge.
+        for name in ["zero", "duplicate", "equal"] {
+            assert_eq!(calls(name, vec![]).len(), 1, "{name}");
+        }
         assert_eq!(marker, vec![x.id(FnKey::Inst(x.def("marker"), vec![]))]);
-        assert_eq!(watched, vec![x.id(FnKey::Inst(x.u.core_path(&["mem", "size_of"]).unwrap(), vec![a]))]);
-        assert_eq!(local.len(), 1);
-        assert!(matches!(x.u.fns[local[0] as usize].key(), FnKey::Inst(_, args) if args[0] == a));
         std::mem::forget(x.u);
     }
 
@@ -582,23 +756,156 @@ pub fn go(out: &mut [usize; 4]) {
             assert_eq!(calls.len(), 1, "{name}");
             calls[0]
         };
-        for name in ["buffer", "view", "last", "raw_view", "advance", "raw_eq", "deref", "borrow_iter",
-            "share", "count", "heap", "slot", "nonnull", "get"] {
+        for name in ["buffer", "raw_view", "advance", "raw_eq", "borrow_iter", "share", "count"] {
             assert_eq!(target(name, vec![a]), target(name, vec![b]), "{name}");
-            assert_ne!(target(name, vec![a]), target(name, vec![d]), "{name}");
+            if name == "buffer" {
+                assert_ne!(target(name, vec![a]), target(name, vec![d]), "the owner keeps its drop glue");
+            } else {
+                assert_eq!(target(name, vec![a]), target(name, vec![d]), "{name} cannot drop its pointee");
+            }
             assert_ne!(target(name, vec![a]), target(name, vec![low]), "{name}");
             assert_ne!(target(name, vec![word]), target(name, vec![pinned]));
             assert_ne!(target(name, vec![word]), target(name, vec![interior]));
             assert_ne!(target(name, vec![unit]), target(name, vec![aligned]));
         }
-        assert_eq!(target("unwrap", vec![ra]), target("unwrap", vec![rb]));
-        for other in [ma, raw, slice, word] {
-            assert_ne!(target("unwrap", vec![ra]), target("unwrap", vec![other]));
+        // The fallbacks retain the pointer constructor, and the error type
+        // stays nominal. Direct calls reach just the shared cold panic helpers.
+        let option = x.adt(x.u.tcx.lang_items.get(LangItem::Option).unwrap(), &[ra]);
+        let result = x.adt(x.u.core_path(&["result", "Result"]).unwrap(), &[ra, byte]);
+        let fold = |ty, name, args: &[TyId]| buffer_args(&x.u, &[], x.u.tcx.tys.kind(ty), name, args).unwrap_or_else(|| args.to_vec());
+        for path in [["sync", "Arc"], ["rc", "Rc"]] {
+            let rc = x.adt(x.u.core_path(&path).unwrap(), &[d]);
+            assert_eq!(fold(rc, "drop_slow", &[d]), vec![d]);
+            assert_eq!(fold(rc, "drop_slow", &[a]), fold(rc, "drop_slow", &[b]));
+            assert_eq!(fold(rc, "strong_count", &[a]), fold(rc, "strong_count", &[d]));
         }
-        assert_ne!(target("unwrap", vec![a]), target("unwrap", vec![b]));
-        assert_eq!(target("expect", vec![ra, byte]), target("expect", vec![rb, byte]));
-        assert_ne!(target("expect", vec![ra, byte]), target("expect", vec![ra, word]));
+        assert_eq!(fold(option, "unwrap", &[ra]), fold(option, "unwrap", &[rb]));
+        for other in [ma, raw, slice, word] {
+            assert_ne!(fold(option, "unwrap", &[ra]), fold(option, "unwrap", &[other]));
+        }
+        assert_ne!(fold(option, "unwrap", &[a]), fold(option, "unwrap", &[b]));
+        assert_eq!(fold(result, "expect", &[ra, byte]), fold(result, "expect", &[rb, byte]));
+        assert_ne!(fold(result, "expect", &[ra, byte]), fold(result, "expect", &[ra, word]));
+        let unwrap = x.id(FnKey::Inst(x.u.core_path(&["option", "unwrap_failed"]).unwrap(), vec![]));
+        let expect = x.id(FnKey::Inst(x.u.core_path(&["result", "unwrap_failed"]).unwrap(), vec![]));
+        for t in [a, b, ra, rb, ma, raw, slice, word] {
+            assert_eq!(x.calls("unwrap", vec![t]), vec![unwrap]);
+            for err in [byte, word] {
+                assert_eq!(x.calls("expect", vec![t, err]), vec![expect]);
+            }
+        }
+        for name in ["view", "get", "last", "deref", "heap", "slot", "nonnull"] {
+            for ty in [a, b, d, low, word, pinned, interior, unit, aligned] {
+                assert!(x.calls(name, vec![ty]).is_empty(), "{name} should not allocate a wrapper slot");
+            }
+        }
         assert!(!x.calls("pointers", vec![]).is_empty());
+        std::mem::forget(x.u);
+    }
+
+    #[test]
+    fn combinator_literals_need_neither_calls_nor_closure_slots() {
+        isolated_test!(combinator_literals_need_neither_calls_nor_closure_slots);
+        let mut x = Fixture::new("core_closures", false);
+        let mut wrappers = Vec::new();
+        for name in ["mapped", "mapped_result", "predicate", "located", "found", "reduced"] {
+            let from = x.u.fns.len();
+            let calls = x.calls(name, vec![]);
+            let slots = (from..x.u.fns.len()).filter(|&i| matches!(x.u.fns[i].key(), FnKey::Closure(..))).count();
+            if slots != 0 || !calls.is_empty() { wrappers.push((name, calls, slots)); }
+        }
+        assert!(wrappers.is_empty(), "{wrappers:?}");
+        let named = x.calls("use_named", vec![]);
+        assert!(matches!(x.u.fns[named[0] as usize].key(), FnKey::Inst(d, _) if x.u.prog.name(*d) == "map"));
+        std::mem::forget(x.u);
+    }
+
+    #[test]
+    fn counted_loops_do_not_allocate_iterator_slots() {
+        isolated_test!(counted_loops_do_not_allocate_iterator_slots);
+        let mut x = Fixture::new("core_loops", false);
+        let mut wrappers = Vec::new();
+        for name in ["range", "inclusive", "values", "indexed", "update", "zero_sized", "cloned", "pairs"] {
+            for id in x.calls(name, vec![]) {
+                match x.u.fns[id as usize].key() {
+                    FnKey::Inst(d, _) => wrappers.push((name, x.u.prog.name(*d).to_string())),
+                    _ => panic!("{name} has a shim"),
+                }
+            }
+        }
+        assert!(wrappers.is_empty(), "{wrappers:?}");
+        std::mem::forget(x.u);
+    }
+
+    #[test]
+    fn primitive_methods_and_builtin_derives_are_direct() {
+        isolated_test!(primitive_methods_and_builtin_derives_are_direct);
+        let mut x = Fixture::new("core_scalars", false);
+        let mut wrappers = Vec::new();
+        for name in ["small", "large", "saturate", "ascii", "discard", "zero", "duplicate", "equal"] {
+            let calls = x.calls(name, vec![]);
+            if !calls.is_empty() { wrappers.push((name, calls)); }
+        }
+        let exact = x.u.core_path(&["string", "exact_to_string"]).unwrap();
+        let calls = x.body_calls(FnKey::Inst(exact, vec![x.ty("Plain")]));
+        if !calls.is_empty() { wrappers.push(("exact_to_string", calls)); }
+        assert!(wrappers.is_empty(), "{wrappers:?}");
+        for (name, expected) in [("padded", "eq"), ("floats", "eq"), ("custom", "default"),
+            ("hash_word", "write"), ("hash_override", "write_u64"), ("text", "from")] {
+            let calls = x.calls(name, vec![]);
+            assert_eq!(calls.len(), 1, "{name}");
+            let FnKey::Inst(d, _) = x.u.fns[calls[0] as usize].key() else { panic!("{name}"); };
+            assert_eq!(x.u.prog.name(*d), expected, "{name}");
+        }
+        std::mem::forget(x.u);
+    }
+
+    #[test]
+    fn vec_only_calls_growth_and_bounds_failure() {
+        isolated_test!(vec_only_calls_growth_and_bounds_failure);
+        let mut x = Fixture::new("core_vec", false);
+        for t in [x.u.tcx.tys.unit, x.ty("PodA"), x.u.tcx.tys.u64_] {
+            for name in ["remove", "clear", "get", "sub"] {
+                assert!(x.calls(name, vec![t]).is_empty(), "{name}");
+            }
+            for (name, callee) in [("append", "grow_one"), ("element", "panic_bounds")] {
+                let calls = x.calls(name, vec![t]);
+                assert_eq!(calls.len(), 1, "{name}");
+                assert!(matches!(x.u.fns[calls[0] as usize].key(), FnKey::Inst(d, _) if x.u.prog.name(*d) == callee), "{name}");
+            }
+        }
+        std::mem::forget(x.u);
+    }
+
+    #[test]
+    fn core_try_only_calls_the_error_conversion() {
+        isolated_test!(core_try_only_calls_the_error_conversion);
+        let mut x = Fixture::new("core_try", false);
+        let (word, byte) = (x.u.tcx.tys.u64_, x.u.tcx.tys.u8_);
+        for t in [word, x.ty("PodA"), x.u.tcx.tys.unit] {
+            for name in ["maybe", "or", "take", "borrow", "checked_option"] {
+                assert!(x.calls(name, vec![t]).is_empty(), "{name}");
+            }
+            assert!(x.calls("fallible", vec![t, byte]).is_empty());
+        }
+        let calls = x.calls("convert", vec![]);
+        assert_eq!(calls.len(), 1);
+        assert!(matches!(x.u.fns[calls[0] as usize].key(), FnKey::Inst(d, _) if x.u.prog.name(*d) == "from"));
+        std::mem::forget(x.u);
+    }
+
+    #[test]
+    fn live_core_accessors_are_direct_and_user_methods_stay_nominal() {
+        isolated_test!(live_core_accessors_are_direct_and_user_methods_stay_nominal);
+        let mut x = Fixture::new("live-accessors", true);
+        assert!(!x.u.cache_target_only);
+        let word = x.u.tcx.tys.u64_;
+        for name in ["view", "length", "arc_ptr", "rc_ptr", "cell", "pin", "manual", "init", "nonnull", "heap", "slot"] {
+            assert!(x.calls(name, vec![word]).is_empty(), "{name}");
+        }
+        let local = x.calls("local_cell", vec![word]);
+        assert_eq!(local.len(), 1);
+        assert!(matches!(x.u.fns[local[0] as usize].key(), FnKey::Inst(d, _) if x.u.prog.def(*d).krate == x.krate));
         std::mem::forget(x.u);
     }
 
@@ -613,10 +920,18 @@ pub fn go(out: &mut [usize; 4]) {
             let f = x.u.fn_id(FnKey::Inst(go, vec![]));
             x.u.entry(f)
         });
-        let mut out = [0u64; 4];
+        let mut out = [0u64; 7];
         // SAFETY: the entry takes this array by exclusive reference for the call.
-        unsafe { crate::jit::call_jit(&mut *x.u, entry, &mut out as *mut [u64; 4] as u64) }.unwrap_or_else(|p| panic!("{}", p.message));
-        assert_eq!(out, [16, 40, 30, 2]);
+        unsafe { crate::jit::call_jit(&mut *x.u, entry, &mut out as *mut [u64; 7] as u64) }.unwrap_or_else(|p| panic!("{}", p.message));
+        assert_eq!(out, [16, 40, 30, 2, 0, 14, 2]);
+        let folded = x.layout_new(x.ty("PodA"));
+        let FnKey::Inst(d, _) = *x.u.fns[folded as usize].key() else { unreachable!() };
+        for name in ["PodA", "PodB"] {
+            let key = FnKey::Inst(d, vec![x.ty(name)]);
+            let id = x.u.fn_map.get(&key).expect("a reified address keeps its nominal slot");
+            assert_ne!(id, folded);
+            assert_eq!(id, crate::owner::call(crate::owner::Class::Program, || x.u.fn_id_for_stored_link(key)));
+        }
         std::mem::forget(x.u);
     }
 

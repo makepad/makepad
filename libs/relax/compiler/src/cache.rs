@@ -61,6 +61,7 @@ pub mod pool_cert;
 pub mod pool_pack;
 pub mod pool_index;
 pub mod pool_live;
+mod pool_lease;
 pub mod pool_gc;
 pub mod pool_publish;
 pub use collected::{CollectedCache, CollectedDest, CollectedRecord, CollectedWritten};
@@ -3421,7 +3422,8 @@ impl Cache {
     /// Whether a lookup can find code: a run on the pool links from its app's stores,
     /// except while an immutable pool capture is active (its dispatch rejects key-based cache links).
     fn links_code(&self) -> bool {
-        self.pool_capture.is_none() && (self.pool_backend == PoolBackendMode::LegacyV1 || self.has_code_entries())
+        self.pool_capture.is_none() && !matches!(self.live.lease, Some(pool_lease::Lease::Edited))
+            && (self.pool_backend == PoolBackendMode::LegacyV1 || self.has_code_entries())
     }
 
     /// The code backend this cache serves (fixed when it opened).
@@ -4775,7 +4777,7 @@ trait IdentityEncoder {
                 e.u8(20);
                 return self.enc_const(u, v, e, crates, depth + 1);
             }
-            TyKind::Param(_) | TyKind::Infer(_) | TyKind::IntVar(_) | TyKind::FloatVar(_) | TyKind::Error | TyKind::Bound(..) | TyKind::Placeholder(_) => return None,
+            TyKind::Shape(_) | TyKind::Param(_) | TyKind::Infer(_) | TyKind::IntVar(_) | TyKind::FloatVar(_) | TyKind::Error | TyKind::Bound(..) | TyKind::Placeholder(_) => return None,
         }
         Some(())
     }
@@ -5761,16 +5763,27 @@ impl Cache {
             assert_eq!(named, crates);
             assert_eq!(self.store_crate(&named), Some(dom));
         }
-        self.note_code_key(k, dom, &crates);
+        let k = self.finish_code_key(k, dom, &crates)?;
         Some((k, crates, bytes))
     }
 
-    fn note_code_key(&mut self, k: u128, dom: u32, crates: &[u32]) {
+    fn finish_code_key(&mut self, k: u128, dom: u32, crates: &[u32]) -> Option<u128> {
+        // A leaf's dependency certificate need not name its own crate.
+        // Private runs require that crate's full source closure as well.
+        let k = if self.live.lease.is_some() {
+            let mut h = Sip128::new();
+            h.str("lease-code-v1");
+            h.u128(k);
+            h.u128(*self.crate_ident.get(dom as usize)?);
+            h.u128(self.fp_now(dom as usize)?);
+            h.finish128()
+        } else { k };
         self.key_crate.insert(k, dom);
         // (only with shared stores: a run without them writes every verdict to its checkout)
         if self.shared.is_some() && crates.iter().all(|&c| self.sealed.get(c as usize) == Some(&true)) {
             self.sealed_keys.insert(k);
         }
+        Some(k)
     }
 
     fn recorded_code_key(&self, crates: &[u32], dom: u32, plain: bool, origin: Option<(u32, u32)>,
@@ -5921,7 +5934,7 @@ impl Cache {
                 h.finish128()
             }
         };
-        self.note_code_key(k, dom, &crates);
+        let k = self.finish_code_key(k, dom, &crates)?;
         Some((k, crates, e.0))
     }
 
@@ -7575,6 +7588,12 @@ impl Cache {
     fn encode_inputs(&mut self, u: &Unit, id: u32, o3: Option<(&[u32], &[(u32, bool)])>, kind: RecKind, pending: Option<&PendingRecord>, breaches: bool, e: &mut E) -> Option<Vec<u32>> {
         let (tier, left) = record_tier(u, id, o3.is_some(), kind, pending);
         let (level, provisional) = (tier.level, tier.byte() & TIER_PROVISIONAL != 0);
+        // Even a full-tier record can have kept callees that would enqueue
+        // a retier on the resident compiler after a private link.
+        if self.is_lease_producer() && (provisional || !left.is_empty()) {
+            self.why("incomplete lease entry");
+            return None;
+        }
         e.u8(tier.byte());
         let inlined;
         let inl = match pending {
@@ -9862,7 +9881,7 @@ pub mod pool_capture {
     use relax_backend::asm::TargetArch as Isa;
     use relax_backend::rir::{self, Reloc, RelocAt};
     use relax_pool_wire::record::{self as wire, DiagEntry, DiagKind, DiagTail, FnName, FnPart, FnRecord,
-        InlineSite, ReloadDeps, SourceLocation, StampedFnRecord, Table, TargetArch};
+        InlineSite, SourceLocation, StampedFnRecord, Table, TargetArch};
     use relax_pool_wire::{Digest32, LoweringMode, WireError, WireReloc};
     use std::sync::{Arc, Mutex};
 
@@ -10099,9 +10118,6 @@ pub mod pool_capture {
                 || super::pool_pack::body_feature_stamp(body.target_arch, r.stamp.ir_feature_mask)? != r.stamp {
                 return Err(WireError::Invalid { field: "executable proof" });
             }
-            if !body.reload_deps()?.0.iter().eq(cert.reload_deps(self.sym)) {
-                return Err(WireError::Invalid { field: "reload proof" });
-            }
             if !cert.matches_profile(body) {
                 return Err(WireError::Invalid { field: "profile proof" });
             }
@@ -10207,7 +10223,6 @@ pub mod pool_capture {
         named: Vec<(RelocAt, Option<Digest32>, Option<i64>)>,
         symbols: Vec<(Digest32, PoolSymDesc)>,
         deferred: Vec<(usize, PoolSymDesc)>,
-        fn_name: Option<Arc<str>>,
         sources: Sources,
     }
 
@@ -10402,7 +10417,7 @@ pub mod pool_capture {
         Ok(Prepared {
             isa, arch, sym, family, env, reads, proofs, identities, verdict, used_features: b.used_features,
             abi_flags: body_abi_flags(arch, &u.prog.session.options, b.used_features), text_len, frame_size: host.sp_off,
-            named, symbols, deferred, fn_name: dict.label(u, b.slot),
+            named, symbols, deferred,
             sources: source_maps(u, b, text_len, dict).map_err(CaptureError::Wire)?,
         })
     }
@@ -10410,7 +10425,7 @@ pub mod pool_capture {
     /// Canonicalization, proof, hashing and serialization operate on owned facts.
     pub(super) fn encode_fn(input: Prepared, bytes: &[u8]) -> Result<CapturedFn, CaptureError> {
         let Prepared { isa, arch, sym, family, env, mut reads, proofs, identities, verdict, used_features, abi_flags,
-            text_len, frame_size, mut named, mut symbols, deferred, fn_name, sources } = input;
+            text_len, frame_size, mut named, mut symbols, deferred, sources } = input;
         let family = family.key(sym)?;
         // A newly visible name or blanket impl can change a previously
         // negative lookup even without an existing callee edge.
@@ -10480,8 +10495,6 @@ pub mod pool_capture {
             text_len: text_len as u64, code, syms: Table::new(&locals), relocs: Table::new(&relocs), unwind,
             part: part.map(|(offset, unwind)| FnPart { offset: offset as u64, unwind }), diag: DiagTail::default(),
         };
-        let mut name = Vec::new();
-        FnName(fn_name.as_deref().unwrap_or("")).encode(&mut name).map_err(CaptureError::Wire)?;
         let sources = match sources {
             Sources::Resolved(maps) => maps,
             Sources::Desktop(front, sites) => {
@@ -10491,13 +10504,11 @@ pub mod pool_capture {
             }
         };
         let (source, inline) = sources.encode(&rec).map_err(CaptureError::Wire)?;
-        let mut reload = Vec::new();
-        ReloadDeps(Table::new(&cert.reload_deps(sym))).encode(&mut reload).map_err(CaptureError::Wire)?;
+        // Only what no other part of the pool holds: the slot row names the function, and the
+        // certificate's reads are its reload dependencies.
         let entries = [
-            DiagEntry { kind: DiagKind::FnName, bytes: &name },
             DiagEntry { kind: DiagKind::PcSource, bytes: &source },
             DiagEntry { kind: DiagKind::InlineFrames, bytes: &inline },
-            DiagEntry { kind: DiagKind::ReloadDeps, bytes: &reload },
         ];
         let entries: Vec<_> = entries.into_iter().filter(|e| !e.bytes.is_empty()).collect();
         rec.diag = DiagTail::new(&entries);
@@ -10931,8 +10942,9 @@ pub mod pool_capture {
                     let core_abi = crate::cache::pool_pack::body_feature_stamp(rec.target_arch, 0).unwrap().core_abi;
                     stamped.validate_for(rec.target_arch, 0, core_abi, epoch).unwrap();
                 }
-                assert_eq!(rec.diag_entries().unwrap().next().unwrap().kind, DiagKind::FnName);
-                assert_eq!(rec.reload_deps().unwrap().0.iter().collect::<Vec<_>>(), got.certificate().unwrap().reload_deps(got.sym));
+                // The page has the name and the certificate the reload edges: neither is stored twice.
+                assert!(rec.diag_entries().unwrap().all(|e| matches!(e.kind, DiagKind::PcSource | DiagKind::InlineFrames)));
+                assert!(rec.reload_deps().is_err());
                 assert_eq!((rec.fn_code_key, rec.cert_digest), (got.family, got.certificate().unwrap().digest()));
                 let rank = match c.stage {
                     BuildStage::Normal | BuildStage::VerifiedRebuild if rec.verdict.rank == TierRank::InternalBase => TierRank::InternalBase,
@@ -11413,9 +11425,10 @@ impl Cache {
     fn code_ledger(&self, c: u32, late: &[(String, u8, String, u128)]) -> Vec<u8> {
         let Some(set) = self.crate_closure.get(c as usize) else { return encode_ledger(std::iter::empty()) };
         let index: HashMap<&str, usize> = self.crate_names.iter().enumerate().map(|(i, n)| (n.as_str(), i)).collect();
-        encode_ledger(late.iter().filter(|x| {
+        let inputs = late.iter().filter(|x| {
             index.get(x.0.as_str()).is_some_and(|&i| set.get(i / 64).is_some_and(|w| w >> (i % 64) & 1 == 1))
-        }))
+        });
+        if self.live.lease.is_some() { encode_ledger_sites(inputs, Vec::new()) } else { encode_ledger(inputs) }
     }
 }
 
@@ -13989,6 +14002,11 @@ pub fn parse_boot_front(session: &std::sync::Arc<crate::Session>, pre: &[crate::
     std_count: usize, images: Option<&FrontImages>, reuse: bool, progress: impl Fn(usize, &str))
     -> Result<crate::program::Program, String> {
     let mut prog = crate::program::Program::new(session);
+    // load_std_crates reconstructs its recipe from these flags. Keep the
+    // parsed crate cfg and cache identity identical to the preloaded core.
+    let core = pre.get(..std_count).and_then(|std| std.first()).filter(|c| c.name == "core").ok_or("missing boot core")?;
+    prog.std_simd = core.cfg.holds("relax_portable_simd");
+    prog.std_overflow_checks = core.cfg.holds("relax_overflow_checks");
     for (i, env) in envs {
         let c = pre.get(*i).ok_or("boot crate environment out of range")?;
         prog.set_crate_env(c.key(), env.clone());
@@ -21151,7 +21169,7 @@ impl Linker {
                     return None;
                 }
                 let s = u.static_sym(def);
-                if u.syms.value(s) == 0 || crate::jit::static_deferred(def) {
+                if u.syms.value(s) == 0 || crate::jit::static_deferred(u, def) {
                     return None;
                 }
                 s
@@ -21549,13 +21567,17 @@ impl Linker {
         let ni = d.u32()? as usize;
         let inl_start = d.p;
         for _ in 0..ni { d.bytes()?; }
-        for _ in 0..d.u32()? { d.bytes()?; }
+        let kept = d.u32()?;
+        if kept != 0 && self.cache().live.lease.is_some() { return Some(false); }
+        for _ in 0..kept { d.bytes()?; }
         for _ in 0..d.u32()? { d.bytes()?; d.u8()?; }
         let mut cert = CertSpec::header(&mut d)?;
         if self.cache().cert_fps(&cert.crate_idents) == Some(cert.fps) {
             read_cert_tail(&mut d, ni, CertRead::Validate)?;
             return Some(true);
         }
+        // A private lease never relaxes a changed crate to individual items.
+        if self.cache().live.lease.is_some() { return Some(false); }
         // A crate changed. Check the dependencies individually.
         read_cert_tail(&mut d, ni, CertRead::Keys(&mut cert))?;
         if self.cache().cert_sealed_fps(&cert.crate_idents) != Some(cert.sealed_fps) {
@@ -23201,7 +23223,7 @@ mod prune_tests {
             });
             (Unit::alloc_tables(&prog, 0, &provided), open.join().unwrap())
         });
-        let split = Unit::assemble(prog, tcx, 0, provided, tables);
+        let split = Unit::assemble(prog, tcx, 0, provided, tables, false);
         split.seed_global_allocator(root, allocator);
         assert_eq!(split.routes_allocator, u.routes_allocator, "split boot preserves allocator routing");
         assert_eq!(split.provided_types, u.provided_types, "split boot preserves provided types");

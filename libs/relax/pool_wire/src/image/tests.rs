@@ -15,12 +15,14 @@ fn tagged(tag: &str, i: u32) -> Digest32 { sha(&[tag.as_bytes(), &i.to_le_bytes(
 
 const ALIAS: u32 = 3;
 const UNSELECTED: u32 = 5;
+const SHARED: u32 = 6;
 const INPUTS: Digest32 = Digest32([0x5e; 32]);
 
 fn class_of(i: u32) -> SlotClass {
     match i % 7 {
         ALIAS if i >= 2 => SlotClass::Alias(i - 2),
         UNSELECTED => SlotClass::Unselected,
+        SHARED => SlotClass::Shared,
         _ => SlotClass::Physical,
     }
 }
@@ -127,13 +129,15 @@ fn fixture(n: u32, data_items: u32) -> Fixture {
             ..Default::default() };
         let mut slot = Slot { digest, meta };
         match class_of(i) {
-            SlotClass::Physical => {
-                let pgo = i % 11 == 0;
-                let verdict = TierVerdict { rank: if pgo { TierRank::O3Pgo } else { TierRank::O1 }, mode: LoweringMode::Normal, verified: true,
+            class @ (SlotClass::Physical | SlotClass::Shared) => {
+                let shared = class == SlotClass::Shared;
+                let pgo = i % 11 == 0 && !shared;
+                let verdict = TierVerdict { rank: if shared { TierRank::O3Baseline } else if pgo { TierRank::O3Pgo } else { TierRank::O1 }, mode: LoweringMode::Normal, verified: true,
                     provisional: false, counting_eligible: !pgo, capped: false, profile_present: pgo, profile_gen: if pgo { u64::from(i) + 1 } else { 0 } };
                 if pgo { profile_gens.push(ProfileGen { slot_id: i, generation: u64::from(i) + 1 }); }
                 meta = ColdMeta { pack_idx: i % 2, frame_id: i / 100, raw_off: (i % 100) * 64, raw_len: 64,
                     verdict: ColdMeta::pack_verdict(&verdict, 16).unwrap(), code_len: 100 + i % 50, unwind_len: 8, reloc_count: i % 9, ..meta };
+                if shared { (meta.raw_len, meta.shared_len) = (0, 64); }
                 let cert = certificate(i, &syms[i as usize], &syms[((i + 1) % n) as usize]);
                 slot.digest.object_id = tagged("object", i);
                 slot.digest.cert_digest = cert_digest(&cert, &sha);
@@ -158,7 +162,7 @@ fn fixture(n: u32, data_items: u32) -> Fixture {
     let mut plan = d(22).0.to_vec();
     plan.put_u32(4).unwrap();
     plan.put(b"host").unwrap();
-    plan.extend((0..n).map(|id| if class_of(id) == SlotClass::Physical && id % 11 == 0 { FastBootPlan::O3 } else { 0 }));
+    plan.extend((0..n).map(|id| if class_of(id) == SlotClass::Shared || class_of(id) == SlotClass::Physical && id % 11 == 0 { FastBootPlan::O3 } else { 0 }));
     for index in [0, 0] {
         plan.put_u32(1).unwrap();
         plan.put_u32(index).unwrap();
@@ -278,6 +282,7 @@ fn an_image_round_trips_with_unselected_slots_aliases_and_several_meta_blocks() 
     let count = |c: fn(SlotClass) -> bool| (0..2100).filter(|&i| c(class_of(i))).count() as u32;
     assert_eq!((report.total_syms, report.physical, report.aliases, report.unselected),
         (2100, count(|c| c == SlotClass::Physical), count(|c| matches!(c, SlotClass::Alias(_))), count(|c| c == SlotClass::Unselected)));
+    assert_eq!(report.shared, count(|c| c == SlotClass::Shared));
     assert_eq!((report.descriptors, report.data_items, report.startup_fns), (300, 600, 20));
     assert_eq!(report.launch, f.launch);
     assert!(is_image(&file) && !is_image(&[0; 16]));
@@ -340,7 +345,47 @@ fn an_image_round_trips_with_unselected_slots_aliases_and_several_meta_blocks() 
         assert_eq!(head.row(s).offset % FAST_ALIGN, 0, "{s:?}");
     }
     // Schema-2 page readers refuse the page by its schema.
-    assert_eq!(crate::page::PageTables::open(&file, &e, &sha).err(), Some(WireError::BadVersion { found: 3 }));
+    assert_eq!(crate::page::PageTables::open(&file, &e, &sha).err(), Some(WireError::BadVersion { found: IMAGE_SCHEMA.into() }));
+}
+
+#[test]
+fn a_shared_slot_names_a_whole_record_of_a_final_body() {
+    struct Places<'a>(SliceSource<'a>, Vec<u32>, Vec<(u32, Placement, Digest32)>);
+    impl ImageSource for Places<'_> {
+        type Error = WireError;
+        fn read(&mut self, at: u64, out: &mut [u8]) -> Result<(), WireError> { self.0.read(at, out) }
+        fn packs(&mut self, _: &[PackEntry], _: &[Digest32]) -> Result<(), WireError> { Ok(()) }
+        fn function(&mut self, slot: u32, _: &Placement, _: &Digest32) -> Result<(), WireError> { self.1.push(slot); Ok(()) }
+        fn shared(&mut self, slot: u32, p: &Placement, id: &Digest32) -> Result<(), WireError> { self.2.push((slot, *p, *id)); Ok(()) }
+        fn data(&mut self, _: &FastDataMap) -> Result<(), WireError> { Ok(()) }
+    }
+    let mut f = fixture(70, 0);
+    let file = f.encode();
+    let mut places = Places(SliceSource(&file), vec![], vec![]);
+    check_image(&file, None, &mut places, &sha, &NeverCancel).unwrap();
+    assert!(places.1.iter().all(|&s| class_of(s) == SlotClass::Physical));
+    assert!(places.2.iter().map(|p| p.0).eq((0..70).filter(|&s| class_of(s) == SlotClass::Shared)));
+    let m = f.slots[SHARED as usize].meta;
+    assert_eq!(places.2[0].1, Placement { pack_idx: m.pack_idx, frame_id: m.frame_id, raw_off: m.raw_off, raw_len: 64 });
+    assert_eq!(places.2[0].2, f.slots[SHARED as usize].digest.object_id);
+    assert_eq!((m.record_len(), m.resolved().raw_len, m.resolved().shared_len, m.placed()), (64, 64, 0, true));
+
+    let at = SHARED as usize;
+    let good = f.slots[at];
+    let mut bad = |edit: &dyn Fn(&mut Slot)| {
+        f.slots[at] = good;
+        edit(&mut f.slots[at]);
+        f.check().is_err()
+    };
+    assert!(!bad(&|_| {}));
+    assert!(bad(&|s| s.meta.raw_len = 64), "a record is a slot's own or shared, never both");
+    assert!(bad(&|s| s.meta.shared_len = 0), "a certificate without a record");
+    assert!(bad(&|s| s.digest.object_id = Digest32::ZERO));
+    assert!(bad(&|s| s.meta.alias_target = 0));
+    assert!(bad(&|s| s.meta.pack_idx = 2));
+    let o1 = TierVerdict { rank: TierRank::O1, mode: LoweringMode::Normal, verified: true, provisional: false, counting_eligible: true,
+        capped: false, profile_present: false, profile_gen: 0 };
+    assert!(bad(&|s| s.meta.verdict = ColdMeta::pack_verdict(&o1, 16).unwrap()), "only a body no promotion replaces is shared");
 }
 
 #[test]
@@ -399,7 +444,8 @@ fn slot_lookup_confirms_fingerprint_collisions_by_the_full_symbol() {
 fn cold_meta_columns_keep_full_width_values() {
     let rows: Vec<ColdMeta> = (0..1024u32).map(|i| ColdMeta { pack_idx: i, dict_ord: u32::MAX - i, frame_id: i * 3, raw_off: i << 20,
         raw_len: u64::from(i) << 33, verdict: i, alias_target: ColdMeta::NO_ALIAS - i, name_off: u64::MAX - u64::from(i), name_len: 70_000 + i,
-        proof_off: u64::from(1024 - i) << 40, proof_len: 100_000 + i, code_len: i, unwind_len: i, reloc_count: 66_000 + i }).collect();
+        proof_off: u64::from(1024 - i) << 40, proof_len: 100_000 + i, code_len: i, unwind_len: i, reloc_count: 66_000 + i,
+        shared_len: u32::MAX - i }).collect();
     let mut bytes = Vec::new();
     ColdMeta::encode_block(&rows, &mut bytes).unwrap();
     assert_eq!(bytes.len(), rows.len() * ColdMeta::LEN);
@@ -487,7 +533,7 @@ fn damaged_pages_are_refused() {
     // Unknown header flags, section flags and features.
     for (at, field) in [(12, "file flags"), (DIR_OFF as usize + 4, "section flags"), (48, "required features"), (56, "optional features")] {
         let mut bad = file.clone();
-        bad[at] = 1;
+        bad[at] = if at == 56 { 2 } else { 1 };
         assert!(ImageHead::parse(&bad, bad.len() as u64).is_err(), "{field}");
     }
     // Rewriting the section digest does not bypass the block digests.

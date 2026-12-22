@@ -14,10 +14,6 @@ pub struct O3BaselineConfig {
     pub workers: usize,
     pub start_delay_ns: u64,
     pub demand_quiet_ns: u64,
-    /// A UI-busy streak this old is how a continuously presenting app (a live trace, a game,
-    /// video) always looks, not a burst: the probe stops holding the sweep. Every other gate
-    /// still applies, and a demand compile still holds it and bails a running build.
-    pub steady_busy_ns: u64,
     pub min_free_ram_bytes: u64,
     /// Zero uses half the initial headroom, bounded to 16..=128 MiB.
     pub max_fn_burst_bytes: usize,
@@ -36,7 +32,6 @@ impl Default for O3BaselineConfig {
             workers: if makepad_cpu_budget::machine_cores() >= 8 { 2 } else { 1 },
             start_delay_ns: 5_000_000_000,
             demand_quiet_ns: 1_000_000_000,
-            steady_busy_ns: 5_000_000_000,
             min_free_ram_bytes: 256 << 20,
             max_fn_burst_bytes: 0,
             max_fn_compile_ms: if PERSISTENT { 15_000 } else { 0 },
@@ -54,11 +49,10 @@ const BURST_CEILING: usize = 128 << 20;
 const RETRY_DELAY: Duration = Duration::from_millis(500);
 // MakepadOS keeps the app resident, including when a hot path keeps the PGO queue busy.
 const PERSISTENT: bool = cfg!(feature = "makepados");
+const SCAN_BATCH: u32 = if PERSISTENT { 512 } else { 2048 };
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static MIN_FREE_RAM: AtomicU64 = AtomicU64::new(256 << 20);
 static UI_BUSY: AtomicPtr<()> = AtomicPtr::new(std::ptr::null_mut());
-// When the probe's current busy streak began; 0 when it last read idle.
-static BUSY_SINCE: AtomicU64 = AtomicU64::new(0);
 static FREE_RAM: AtomicPtr<()> = AtomicPtr::new(std::ptr::null_mut());
 static O3_BASELINE_INSTALLED: AtomicU32 = AtomicU32::new(0);
 static O3_BASELINE_ELIGIBLE: AtomicU32 = AtomicU32::new(0);
@@ -80,7 +74,7 @@ struct Sweep {
     deferred: Vec<u32>,
     skipped: BTreeSet<u32>,
     retry_at: Option<u64>,
-    delay_ns: u64,
+    retrying: bool,
     slots: Vec<u32>,
     workers: usize,
     idle_holds: usize,
@@ -88,7 +82,7 @@ struct Sweep {
 }
 static SWEEP: Mutex<Sweep> = Mutex::new(Sweep {
     cfg: None, generation: 0, unit: 0, scanned_at: None, scanning: false,
-    partial: None, building: 0, deferred: Vec::new(), retry_at: None, delay_ns: 0,
+    partial: None, building: 0, deferred: Vec::new(), retry_at: None, retrying: false,
     slots: Vec::new(), workers: 0, idle_holds: 0, reclaim: Vec::new(), skipped: BTreeSet::new(),
 });
 static WAKE: Condvar = Condvar::new();
@@ -100,7 +94,6 @@ struct BaselineWorker {
     epoch: u64,
     start: std::time::Instant,
     max_ms: u64,
-    steady_ns: u64,
     burst_limit: usize,
     pressure_limited: bool,
 }
@@ -153,13 +146,15 @@ pub(crate) fn enabled() -> bool {
 pub(crate) fn note_linked(f: &FnEntry) {
     if !f.swap_o3_baseline(true, Ordering::AcqRel) && enabled() {
         let n = O3_BASELINE_INSTALLED.fetch_add(1, Ordering::Relaxed) + 1;
-        O3_BASELINE_ELIGIBLE.fetch_max(n, Ordering::Relaxed);
+        O3_BASELINE_ELIGIBLE.fetch_max(n, Ordering::Release);
     }
 }
 
+/// (installed, eligible, active). Eligible is read first: a link publishes it after its install,
+/// so links on other threads never make `installed < eligible` look like sweep work left.
 pub fn o3_baseline_counts() -> (u32, u32, u8) {
-    (O3_BASELINE_INSTALLED.load(Ordering::Relaxed), O3_BASELINE_ELIGIBLE.load(Ordering::Relaxed),
-     O3B_ACTIVE.load(Ordering::Relaxed))
+    let eligible = O3_BASELINE_ELIGIBLE.load(Ordering::Acquire);
+    (O3_BASELINE_INSTALLED.load(Ordering::Relaxed), eligible, O3B_ACTIVE.load(Ordering::Relaxed))
 }
 
 /// Physical slots the baseline compiler will refuse for the life of this unit.
@@ -202,21 +197,6 @@ fn busy() -> bool {
     !p.is_null() && unsafe { std::mem::transmute::<*mut (), fn() -> bool>(p)() }
 }
 
-/// Whether the host's UI probe holds the sweep: only while its busy streak is younger than
-/// `steady_ns`. A touch, a stall or a first submit is waited out; an app that presents
-/// continuously never reads idle, and holding it would starve the sweep for its whole life.
-fn ui_holds(now: u64, steady_ns: u64) -> bool {
-    if !busy() {
-        BUSY_SINCE.store(0, Ordering::Relaxed);
-        return false;
-    }
-    let since = match BUSY_SINCE.compare_exchange(0, now.max(1), Ordering::Relaxed, Ordering::Relaxed) {
-        Ok(_) => now,
-        Err(since) => since,
-    };
-    now.saturating_sub(since) < steady_ns
-}
-
 pub(super) fn free_ram() -> u64 {
     let p = FREE_RAM.load(Ordering::Acquire);
     if p.is_null() { u64::MAX } else { unsafe { std::mem::transmute::<*mut (), fn() -> u64>(p)() } }
@@ -229,10 +209,13 @@ fn ram_headroom(free: u64) -> Option<u64> {
 
 pub(crate) fn available_ram() -> Option<u64> { ram_headroom(free_ram()) }
 
-fn unit_stopped(up: *mut Unit) -> bool {
-    up.is_null() || TIER_UNIT.load(Ordering::Acquire) != up
-        || SPEC_STOP.load(Ordering::Acquire) || TIER_STOP.load(Ordering::Acquire)
+fn runtime_stopped() -> bool {
+    SPEC_STOP.load(Ordering::Acquire) || TIER_STOP.load(Ordering::Acquire)
         || crate::preempt::is_stopped() || crate::run_threads::ending() || owner::exit_tid() != 0
+}
+
+fn unit_stopped(up: *mut Unit) -> bool {
+    up.is_null() || TIER_UNIT.load(Ordering::Acquire) != up || runtime_stopped()
 }
 
 fn stopped(up: *mut Unit) -> bool {
@@ -253,9 +236,18 @@ pub(super) enum Work {
     Idle(usize),
     Walk,
     Selected,
+    Lease,
 }
 
 impl Work {
+    fn stopped(self, up: *mut Unit) -> bool {
+        if matches!(self, Self::Lease) {
+            !enabled() || up.is_null() || TIER_UNIT.load(Ordering::Acquire) == up || runtime_stopped()
+        } else {
+            stopped(up)
+        }
+    }
+
     // The automatic walk can leave cold callees at a lower tier. The pool
     // explicitly requests each elected body, even on an infrequent path.
     pub(super) fn wants(self, u: &Unit, id: u32) -> bool {
@@ -275,31 +267,34 @@ unsafe fn admitted(up: *mut Unit, cfg: O3BaselineConfig) -> bool {
 
 unsafe fn admitted_for(up: *mut Unit, cfg: O3BaselineConfig, work: Work) -> bool {
     let now = wall_ns();
+    // An explicit Store producer runs inside pause_idle_sweep itself.
     (!matches!(work, Work::Idle(_)) || IDLE_EPOCH.load(Ordering::Acquire) & 1 == 0)
-        && !stopped(up) && FIRST_PRESENT.load(Ordering::Acquire)
-        && now.saturating_sub(FIRST_PRESENT_NS.load(Ordering::Acquire)) >= cfg.start_delay_ns
+        && !work.stopped(up)
+        && (matches!(work, Work::Lease) || FIRST_PRESENT.load(Ordering::Acquire)
+            && now.saturating_sub(FIRST_PRESENT_NS.load(Ordering::Acquire)) >= cfg.start_delay_ns)
         && DEMAND_COMPILES.load(Ordering::SeqCst) == 0
         && now.saturating_sub(DEMAND_LAST.load(Ordering::SeqCst)) >= cfg.demand_quiet_ns
-        && crate::postframe::ui_idle_ns() >= cfg.demand_quiet_ns && !ui_holds(now, cfg.steady_busy_ns)
+        && crate::postframe::ui_idle_ns() >= cfg.demand_quiet_ns && !busy()
         && !PATCH_OPEN.load(Ordering::SeqCst) && RELOADING.load(Ordering::Acquire) == 0
         // TIER_ACTIVE includes other workers' first builds in this same walk.
         // pgo_busy still excludes active roots and inlinees at take and install.
         && (PERSISTENT || match work {
-            Work::Idle(_) => !tier_pressure(),
+            Work::Idle(_) | Work::Lease => !tier_pressure(),
             Work::Walk | Work::Selected => !profile_pressure(),
         }) && !settle_rebuild::running()
-        && !code_full(&*up, cfg) && free_ram() >= cfg.min_free_ram_bytes
+        && (if matches!(work, Work::Lease) { !(*up).lean_now() } else { !code_full(&*up, cfg) })
+        && free_ram() >= cfg.min_free_ram_bytes
 }
 
 pub(super) fn checkpoint() {
     let Some(worker) = BASELINE_WORKER.get() else { return };
     let up = worker.unit as *mut Unit;
-    let bail = if stopped(up) || DEMAND_COMPILES.load(Ordering::SeqCst) > 0
+    let bail = if worker.work.stopped(up) || DEMAND_COMPILES.load(Ordering::SeqCst) > 0
         || PATCH_OPEN.load(Ordering::SeqCst)
         || RELOADING.load(Ordering::Acquire) != 0
         || matches!(worker.work, Work::Idle(_)) && (worker.epoch & 1 != 0 || worker.epoch != IDLE_EPOCH.load(Ordering::Acquire))
         || ((!PERSISTENT || matches!(worker.work, Work::Idle(k) if k != 0)) && (queue::counts()[2] != 0 || queue::running()[2] != 0))
-        || ui_holds(wall_ns(), worker.steady_ns) || unsafe { (*up).lean_now() }
+        || busy() || unsafe { (*up).lean_now() }
     {
         O3BaselineBail::Transient
     } else {
@@ -340,17 +335,18 @@ impl CompileScope {
         };
         BASELINE_WORKER.set(Some(BaselineWorker {
             unit, work, epoch: IDLE_EPOCH.load(Ordering::Acquire), start: std::time::Instant::now(),
-            max_ms: cfg.max_fn_compile_ms, steady_ns: cfg.steady_busy_ns, burst_limit,
+            max_ms: cfg.max_fn_compile_ms, burst_limit,
             pressure_limited: cfg.max_fn_burst_bytes == 0 && burst_limit < BURST_CEILING,
         }));
-        O3B_ACTIVE.fetch_add(1, Ordering::Relaxed);
+        if !matches!(work, Work::Lease) { O3B_ACTIVE.fetch_add(1, Ordering::Relaxed); }
         Self
     }
 }
 impl Drop for CompileScope {
     fn drop(&mut self) {
-        BASELINE_WORKER.set(None);
-        O3B_ACTIVE.fetch_sub(1, Ordering::Relaxed);
+        if BASELINE_WORKER.take().is_some_and(|w| !matches!(w.work, Work::Lease)) {
+            O3B_ACTIVE.fetch_sub(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -387,7 +383,7 @@ impl Sweep {
         self.partial = None;
         self.deferred.clear();
         self.retry_at = None;
-        self.delay_ns = 0;
+        self.retrying = false;
         self.slots.clear();
     }
 
@@ -395,8 +391,9 @@ impl Sweep {
         if let Some(scan) = self.partial.take() { return scan; }
         let mut scan = Scan::new(compiled);
         scan.skipped.clone_from(&self.skipped);
-        // A parked profile should not wake the entire program.
-        if self.scanned_at == Some(compiled) {
+        self.retry_at = None;
+        self.retrying = self.scanned_at == Some(compiled);
+        if self.retrying {
             scan.retry = std::mem::take(&mut self.deferred);
         }
         scan
@@ -409,7 +406,6 @@ impl Sweep {
 
     fn complete(&mut self, id: u32, outcome: Outcome, persistent: bool) {
         match outcome {
-            Outcome::Installed => self.delay_ns = 0,
             Outcome::Interrupted if !persistent => self.slots.push(id),
             Outcome::Interrupted | Outcome::Deferred if persistent => self.deferred.push(id),
             _ => {}
@@ -417,17 +413,16 @@ impl Sweep {
         self.finish(wall_ns(), persistent);
     }
 
-    // A verdict, counter or profile can change with no new compiled body. Retry a
-    // deferred wave after its last worker leaves. Covered waves park until new code.
+    // Give a late verdict one pass over just the deferred IDs. A second deferral
+    // parks until new O1 code or a new configuration starts a fresh wave.
     fn finish(&mut self, now: u64, persistent: bool) {
         if self.building != 0 || !self.slots.is_empty() { return; }
-        self.retry_at = if persistent && !self.deferred.is_empty() {
-            self.delay_ns = self.delay_ns.saturating_mul(2).clamp(RETRY_DELAY.as_nanos() as u64, 30_000_000_000);
-            Some(now.saturating_add(self.delay_ns))
+        if persistent && !self.retrying && !self.deferred.is_empty() {
+            self.retry_at = Some(now.saturating_add(RETRY_DELAY.as_nanos() as u64));
         } else {
-            self.delay_ns = 0;
-            None
-        };
+            self.deferred = Vec::new();
+            self.retry_at = None;
+        }
     }
 }
 
@@ -455,7 +450,13 @@ pub(super) unsafe fn tick(up: *mut Unit) {
             s.workers += 1;
         }
     }
-    if s.ready(count, wall_ns()) { WAKE.notify_all(); }
+    if s.idle_holds != 0 || s.building >= cfg.workers || s.slots.is_empty() && !s.ready(count, wall_ns()) {
+        return;
+    }
+    // The existing tier tick observes UI and memory recovery once for the pool.
+    // Probes may themselves trim the heap, so run them without the sweep lock.
+    drop(s);
+    if admitted(up, cfg) { wake(); }
 }
 
 // The explicit walk has its own UI and pressure gate between slots. Keep the
@@ -468,15 +469,19 @@ pub(super) fn prewarm_config() -> Option<O3BaselineConfig> {
 
 unsafe fn run_compile(up: *mut Unit, id: u32, cfg: O3BaselineConfig, work: Work) -> Outcome {
     let _job = compile_job();
+    with_budget(up, id, cfg, work, || compile(up, id, cfg, work))
+}
+
+unsafe fn with_budget(up: *mut Unit, id: u32, cfg: O3BaselineConfig, work: Work, build: impl FnOnce() -> Outcome) -> Outcome {
     let result = {
         let _scope = CompileScope::enter(up as usize, work, cfg);
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| compile(up, id, cfg, work)))
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(build))
     };
     let bail = match result {
         Ok(outcome) => return outcome,
         Err(p) => match p.downcast::<O3BaselineBail>() {
             Ok(bail) => *bail,
-            Err(p) if matches!(work, Work::Walk | Work::Selected) => std::panic::resume_unwind(p),
+            Err(p) if !matches!(work, Work::Idle(_)) => std::panic::resume_unwind(p),
             Err(p) if panic_payload(&*p).1 => O3BaselineBail::Transient,
             Err(_) => return Outcome::Parked,
         },
@@ -490,7 +495,7 @@ unsafe fn run_compile(up: *mut Unit, id: u32, cfg: O3BaselineConfig, work: Work)
     // Both the reserve and the derived burst budget can recover. Stop this
     // attempt immediately, but let a later idle wave retry with more RAM.
     if reason == PathologicalReason::RamFloor { return Outcome::Interrupted; }
-    let first = {
+    let first = matches!(work, Work::Lease) || {
         let mut s = SWEEP.lock().unwrap_or_else(|e| e.into_inner());
         s.unit == up as usize && s.skipped.insert(id)
     };
@@ -516,6 +521,97 @@ pub(super) unsafe fn upgrade_for_prewarm(up: *mut Unit, id: u32, cfg: O3Baseline
     matches!(result, Outcome::Installed | Outcome::Recorded)
 }
 
+/// A running domain can keep every installed body. A trusted Store producer
+/// must finish its pass before it can consume this profile's source clocks.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum LeaseUpgrade {
+    Complete(usize),
+    Interrupted(usize),
+}
+
+/// One pass over a lease's existing bodies on its background worker. The
+/// caller supplies the lease's first-frame and admission policy. No unit
+/// pointer, slot number or work list is retained by the resident sweep.
+///
+/// # Safety
+/// The caller pins the auxiliary unit through this call, including unwind,
+/// and holds no owner lock. Cancellation must be a nonblocking observation.
+pub(crate) unsafe fn upgrade_lease(up: *mut Unit, cancelled: impl Fn() -> bool) -> LeaseUpgrade {
+    use LeaseUpgrade::{Complete, Interrupted};
+    let Some(cfg) = prewarm_config() else { return Complete(0) };
+    if cfg.workers == 0 || owner::is_owner() || BASELINE_WORKER.get().is_some()
+        || Work::Lease.stopped(up) || (*up).lean_now() { return Complete(0); }
+    if cancelled() || !admitted_for(up, cfg, Work::Lease) { return Interrupted(0); }
+    let _z = crate::zone_alloc::compiler_thread();
+    ensure_altstack();
+    let _priority = crate::pool::CurrentJob::new(makepad_cpu_budget::BACKGROUND, "lease O3");
+    let end = {
+        let _job = compile_job();
+        owner::publish(|| {
+            // SAFETY: the caller holds the unit pin, mutations run on this owner.
+            let u = unsafe { &*up };
+            if !u.aux || u.retired || u.tier1.is_some() || !u.session.options.tier1
+                || u.session.options.no_codegen || u.cache_target_only || u.immutable_dispatch()
+                || u.hydrate.pool_bridge().is_some() || inspect_o3_on() { return 0; }
+            u.fns.len() as u32
+        })
+    };
+    let mut next = 0u32;
+    let mut installed = 0;
+    loop {
+        if next == end { return Complete(installed); }
+        if cancelled() || owner::main_waiting() || !admitted_for(up, cfg, Work::Lease) { break; }
+        let _job = compile_job();
+        let start = next;
+        let slot = owner::publish(|| {
+            let u = &*up;
+            if u.stats.tier1_code_bytes >= cfg.max_code_bytes || u.code_lean() {
+                next = end;
+                return None;
+            }
+            let stop = next.saturating_add(SCAN_BATCH).min(end);
+            while next < stop && !owner::main_waiting() && !owner::request_waiting() && !owner::may_yield() {
+                let id = next;
+                next += 1;
+                if !eligible(u, id, cfg, Work::Lease) { continue; }
+                let f = &u.fns[id as usize];
+                let Some(ticket) = TierTake::capture(u, id) else { continue };
+                let root = f.meta().rir.as_ref()?.clone();
+                let take = Take {
+                    root, ticket, has_contracts: false, loops: None, ro: None,
+                    cfg: OptCfg { inline: false, inline_all: false, ..u.opt },
+                    copy_ver: copy_ver(u, id), env: baseline_env(u),
+                };
+                return Some((id, f.name().to_string(), take));
+            }
+            None
+        });
+        if next == start { break; }
+        let Some((id, name, take)) = slot else { continue };
+        if cancelled() { break; }
+        if relax_codegen::interp::selected(&name) || relax_codegen::native::outline_whole(&name) { continue; }
+        let result = with_budget(up, id, cfg, Work::Lease, || {
+            let body = match ensure_sufficient_stack(|| build_body(up, id, &name, &take, &Snap::new(), &HashMap::new(), None)) {
+                Ok(body) => body, Err(outcome) => return outcome,
+            };
+            checkpoint();
+            if cancelled() { return Outcome::Interrupted; }
+            owner::publish(|| {
+                if !admitted_for(up, cfg, Work::Lease) { return Outcome::Interrupted; }
+                let u = &mut *up;
+                if !u.fns[id as usize].meta().rir.as_ref().is_some_and(|r| Arc::ptr_eq(r, &take.root)) {
+                    return Outcome::Deferred;
+                }
+                install_body(u, id, cfg, Work::Lease, take.ticket, body)
+            })
+        });
+        if result == Outcome::Interrupted { break; }
+        if result == Outcome::Installed { installed += 1; }
+        crate::zone_alloc::compiler_hand_back_idle();
+    }
+    if (*up).lean_now() { Complete(installed) } else { Interrupted(installed) }
+}
+
 fn worker(unit: usize, k: usize) {
     let _worker = WorkerGuard;
     let _z = crate::zone_alloc::compiler_thread();
@@ -523,6 +619,8 @@ fn worker(unit: usize, k: usize) {
     set_worker(true);
     makepad_cpu_budget::set_thread_idle();
     let up = unit as *mut Unit;
+    let mut dirty = false;
+    let mut yielded = false;
     loop {
         let mut s = SWEEP.lock().unwrap_or_else(|e| e.into_inner());
         if unit_stopped(up) { break; }
@@ -531,9 +629,16 @@ fn worker(unit: usize, k: usize) {
             drop(WAKE.wait(s).unwrap_or_else(|e| e.into_inner()));
             continue;
         };
-        if !cfg.enabled || k >= cfg.workers || s.idle_holds != 0 || s.slots.is_empty() && !s.ready(count, wall_ns())
-            || unsafe { code_full(&*up, cfg) }
+        if yielded || !cfg.enabled || k >= cfg.workers || s.idle_holds != 0
+            || s.slots.is_empty() && !s.ready(count, wall_ns()) || unsafe { code_full(&*up, cfg) }
         {
+            if dirty {
+                drop(s);
+                unsafe { reclaim(up, None, cfg) };
+                dirty = false;
+                continue;
+            }
+            yielded = false;
             drop(WAKE.wait(s).unwrap_or_else(|e| e.into_inner()));
             continue;
         }
@@ -542,7 +647,7 @@ fn worker(unit: usize, k: usize) {
         // One idle-priority worker may coexist with unrelated tier work. The
         // per-slot and inlinee checks still exclude the profile's actual inputs.
         if !unsafe { admitted(up, cfg) } || (PERSISTENT && k != 0 && tier_pressure()) {
-            if !crate::run_threads::sleep(RETRY_DELAY) { break; }
+            yielded = true;
             continue;
         }
         s = SWEEP.lock().unwrap_or_else(|e| e.into_inner());
@@ -555,9 +660,9 @@ fn worker(unit: usize, k: usize) {
             s.building += 1;
             drop(s);
             let result = unsafe { run_compile(up, id, cfg, Work::Idle(k)) };
-            let installed = result == Outcome::Installed;
-            if (installed || PERSISTENT && result != Outcome::Interrupted) && !unit_stopped(up) {
-                unsafe { reclaim(up, installed.then_some(id), cfg) }
+            dirty = PERSISTENT;
+            if result == Outcome::Installed && !unit_stopped(up) {
+                unsafe { reclaim(up, Some(id), cfg) }
             }
             s = SWEEP.lock().unwrap_or_else(|e| e.into_inner());
             s.building -= 1;
@@ -565,7 +670,7 @@ fn worker(unit: usize, k: usize) {
                 s.complete(id, result, PERSISTENT);
             }
             drop(s);
-            if result == Outcome::Interrupted && !crate::run_threads::sleep(RETRY_DELAY) { break; }
+            yielded = result == Outcome::Interrupted;
         } else if s.ready(count, wall_ns()) {
             s.scanning = true;
             let mut scan = s.scan(count);
@@ -576,7 +681,6 @@ fn worker(unit: usize, k: usize) {
             if gen == s.generation {
                 if let Some(slots) = slots {
                     O3_BASELINE_ELIGIBLE.store(O3_BASELINE_INSTALLED.load(Ordering::Relaxed).saturating_add(slots.len() as u32), Ordering::Relaxed);
-                    if wave_due(&s, scan.compiled) { s.delay_ns = 0; }
                     s.slots = slots;
                     s.scanned_at = Some(scan.compiled);
                     s.deferred = scan.deferred;
@@ -586,9 +690,9 @@ fn worker(unit: usize, k: usize) {
                 }
             }
             s.scanning = false;
-            WAKE.notify_all();
-            drop(s);
-            if !complete && !crate::run_threads::sleep(RETRY_DELAY) { break; }
+            dirty = PERSISTENT;
+            yielded = !complete;
+            if complete && !s.slots.is_empty() { WAKE.notify_all(); }
         }
     }
 }
@@ -625,19 +729,44 @@ pub(super) fn candidate(u: &Unit, id: u32, cfg: O3BaselineConfig, work: Work) ->
         && work.wants(u, id)
 }
 
-// Named glue and shims have no count stub. A zero state on an ordinary slot
-// does not grant permission to replace it.
-fn can_upgrade(key: &FnKey, state: u64) -> bool {
-    if is_synthetic_inline_key(key) { state == 0 } else { matches!(state, T_COUNTING | T_FINAL) }
+// The private pass, named glue and shims have no count stub. Ordinary
+// resident slots still require a counting or final state.
+fn can_upgrade(key: &FnKey, state: u64, work: Work) -> bool {
+    if matches!(work, Work::Lease) || is_synthetic_inline_key(key) { state == 0 } else { matches!(state, T_COUNTING | T_FINAL) }
+}
+
+fn lease_body(u: &Unit, id: u32) -> bool {
+    let f = &u.fns[id as usize];
+    let Some(r) = f.meta().rir.as_ref() else { return false };
+    // No re-lowering, cross-unit profile lookup, speculative code or
+    // provisional facts. The same checks guard publication after a patch.
+    u.aux && !u.retired && u.tier1.is_none() && !u.immutable_dispatch() && !u.prog.has_edit_versions()
+        && !f.is_patched(Ordering::Acquire) && f.patch_gen() == 0 && f.meta().spec.is_none()
+        && !u.frequency_profiles.contains_key(&id) && !u.cache.as_ref().is_some_and(|c| c.is_standin_o3(id))
+        && !r.naked && r.pending.is_empty() && r.withheld_noalias.is_empty() && !needs_relower(u, id, r)
+        && !LINKED_PROVISIONAL.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+            .is_some_and(|m| m.contains_key(&(u as *const Unit as usize, id)))
+}
+
+// A producer's final Store record also carries O1 copies and the transitive
+// bodies behind the root's facts. Require witnesses for each of those inputs.
+unsafe fn lease_input(u: &Unit, id: u32) -> bool {
+    if !valid_callee(u, id) { return false; }
+    let f = &u.fns[id as usize];
+    lease_body(u, id) && !f.is_building() && !f.is_inflight(Ordering::Acquire)
+        && !f.is_instrumented(Ordering::Acquire) && u.verdict_clean(id) && u.o3_allowed(id)
+        && f.meta().normal_rir.as_ref().is_none_or(|r| r.pending.is_empty()
+            && r.withheld_noalias.is_empty() && !needs_relower(u, id, r))
 }
 
 unsafe fn available(u: &Unit, id: u32, work: Work) -> bool {
     let f = &u.fns[id as usize];
     let state = (*tier_rec(&u.slots, id).add(3)).load(Ordering::Acquire);
     !f.is_unverified(Ordering::Acquire) && !f.is_building() && !f.is_inflight(Ordering::Acquire)
-        && (can_upgrade(f.key(), state) && !pgo_busy(u, id) || state == T_QUEUED && parked_profile(u, id, work))
+        && (can_upgrade(f.key(), state, work) && (if matches!(work, Work::Lease) { lease_body(u, id) } else { !pgo_busy(u, id) })
+            || state == T_QUEUED && parked_profile(u, id, work))
         && u.forward_of(id).is_none() && u.o3_allowed(id) && u.verdict_clean(id)
-        && !crate::inspect::instrument::active(id)
+        && !f.is_instrumented(Ordering::Acquire)
 }
 
 unsafe fn eligible(u: &Unit, id: u32, cfg: O3BaselineConfig, work: Work) -> bool {
@@ -676,7 +805,7 @@ impl Scan {
         let end = *self.end.get_or_insert_with(|| {
             if self.retry.is_empty() { u.fns.len() as u32 } else { self.retry.len() as u32 }
         });
-        let stop = self.next.saturating_add(if PERSISTENT { 512 } else { 2048 }).min(end);
+        let stop = self.next.saturating_add(SCAN_BATCH).min(end);
         while self.next < stop && !waiting() {
             let i = self.next;
             self.next += 1;
@@ -706,15 +835,14 @@ impl Scan {
 }
 
 unsafe fn reclaim(up: *mut Unit, installed: Option<u32>, cfg: O3BaselineConfig) {
-    let pressure = PERSISTENT && (code_full(&*up, cfg) || free_ram() < cfg.min_free_ram_bytes);
+    let parking = installed.is_none();
     let ids = {
         let mut s = SWEEP.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(id) = installed { s.reclaim.push(id); }
-        let flush = pressure || PERSISTENT && s.slots.is_empty();
-        if s.reclaim.is_empty() || !flush && s.reclaim.len() < cfg.reclaim_every as usize { return; }
+        if !parking && s.reclaim.len() < cfg.reclaim_every as usize { return; }
         std::mem::take(&mut s.reclaim)
     };
-    let old = owner::publish(|| {
+    let old = (!ids.is_empty()).then(|| owner::publish(|| {
         let u = &mut *up;
         let active = TIER_ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
         ids.into_iter().filter_map(|s| {
@@ -724,10 +852,24 @@ unsafe fn reclaim(up: *mut Unit, installed: Option<u32>, cfg: O3BaselineConfig) 
                 && (*tier_rec(&u.slots, s).add(3)).load(Ordering::Acquire) != T_QUEUED)
                 .then(|| (f.meta_mut().rir.take(), f.meta_mut().normal_rir.take(), f.meta_mut().lowering.take()))
         }).collect::<Vec<_>>()
-    });
+    }));
     drop(old);
-    crate::zone_alloc::compiler_hand_back_idle();
-    crate::zone_alloc::burst_trim();
+    if parking {
+        // Detach only with exclusive access. Drop the solver off-owner.
+        drop(owner::call_within(owner::Class::Background, 0, || {
+            let u = &mut *up;
+            if !u.pending_cache_records.is_empty() || owner::main_waiting() || owner::program_waiting()
+                || crate::run::capture_running() || QUIT_SEEN.load(Ordering::Relaxed) { return None; }
+            let _front = front_try_write()?;
+            Some(u.tcx.retire_solver_cache())
+        }));
+        // Includes compiler_trim. Only scan the system heap when going idle.
+        crate::memstat::release_unused_heap_pages();
+    } else {
+        crate::zone_alloc::compiler_hand_back_idle();
+        crate::zone_alloc::burst_trim();
+        if PERSISTENT { crate::zone_alloc::compiler_trim(); }
+    }
 }
 
 pub(super) type Snap = Vec<(u32, Arc<Func>, u8)>;
@@ -866,8 +1008,6 @@ pub(super) fn optimize_alone(options: &crate::options::Options, id: u32, name: &
     Ok((func, deps))
 }
 
-pub(super) const PRECOMPILE_DEPTH: usize = 3;
-
 /// Keep the lowering digest and the normal slot dispatch. Both backends try
 /// the streaming emitter on baseline RIR and handle unsupported ops themselves.
 pub(super) fn cold_cache_target(options: &crate::options::Options, mut func: Func) -> Result<Func, String> {
@@ -879,28 +1019,94 @@ pub(super) fn cold_cache_target(options: &crate::options::Options, mut func: Fun
     Ok(func)
 }
 
-pub(super) fn optimize_cache_target(options: &crate::options::Options, id: u32, name: &str, func: Func,
-    snap: &[(u32, Arc<Func>, u8)]) -> Result<(Func, Vec<u32>), String> {
+/// RELAX_DUMP of an O3 baseline build (`dump_base`): a first build (`try_ahead`, the sweep) as
+/// `.t1`, the files tier_up writes for its builds, and a precompiled cache target's as `.pre`, so
+/// one dump dir holds both for a file-by-file compare (tools/run/tools/asmcmp). `.map` needs
+/// `set_rir_map` before the emit; `src` renders a source position.
+pub(super) fn dump_o3(base: &str, kind: &str, func: &Func, c: &relax_backend::rir::Compiled, src: &dyn Fn(u64) -> String) {
+    let _ = std::fs::write(format!("{base}.{kind}.bin"), &c.code[..c.text_len as usize]);
+    let slots = func.slots.iter().enumerate().map(|(i, x)| format!("{}:{}/{}", i, x.size, x.align)).collect::<Vec<_>>().join(" ");
+    let _ = std::fs::write(format!("{base}.{kind}.frame"), format!("frame {} slot-area {} of {}\nslots (size/align): {}\n",
+        c.frame_size, relax_backend::frame::slot_layout(func, 0, true, true).1, slot_bytes(func), slots));
+    let _ = std::fs::write(format!("{base}.{kind}.rir"), func.dump());
+    // offset<TAB>block<TAB>instruction (- = terminator)<TAB>source position, per emitted RIR instruction
+    let mut m = String::new();
+    let mut pi = 0usize;
+    for &(off, b, i) in &c.rir_map {
+        while pi + 1 < c.pc_map.len() && c.pc_map[pi + 1].0 <= off { pi += 1; }
+        let pos = c.pc_map.get(pi).map_or(0, |x| x.1);
+        let ins = if i == u32::MAX { "-".to_string() } else { i.to_string() };
+        m.push_str(&format!("{:x}\t{}\t{}\t{}\n", off, b, ins, src(pos)));
+    }
+    let _ = std::fs::write(format!("{base}.{kind}.map"), m);
+    let _ = std::fs::write(format!("{base}.{kind}.emit.rir"), &c.rir_emitted);
+}
+
+pub(super) fn optimize_cache_target(options: &crate::options::Options, id: u32, name: &str, mut func: Func,
+    marked: bool, snap: &[(u32, Arc<Func>, u8)]) -> Result<(Func, Vec<u32>), String> {
     let mut cfg = Tier1Cfg::from_options(options).ok_or("O3 disabled for target")?.opt;
     cfg.inline &= !snap.is_empty();
     cfg.inline_all &= cfg.inline;
     let index = snap_index(snap);
     let get = |c| index.get(&c).map(|&i| (Arc::as_ptr(&snap[i].1), snap[i].2));
-    // Also charge free copies to the tier's growth budget. Otherwise a large
-    // caller can pay for many times its own size in every subsequent pass.
-    let n = opt::inst_count(&func);
-    let insts = if has_backedge(&func) {
-        (3 * n).max(1000).min(n + 1600)
-    } else {
-        (2 * n).max(600).min(n + 800)
+    let repeated = cfg.inline && has_backedge(&func) && {
+        let depths = relax_backend::regalloc::loop_depths(&func, &relax_backend::regalloc::reachable(&func));
+        func.blocks.iter().enumerate().any(|(i, b)| depths[i] > 0 && calls_in(b).next().is_some())
     };
-    let bounds = opt::InlineBounds { depth: PRECOMPILE_DEPTH, insts };
+    if !repeated { func.copy_ver = None; }
+    // A live O3 build starts with O1's simplified body. Do that work on
+    // repeated calls and explicit inline boundaries before pricing sites.
+    // Leave guarded calls for the versioned round. Every early copy
+    // carries its source digest and inline context through that round.
+    let raw = opt::inst_count(&func);
+    if cfg.inline && (repeated || marked && !rir_insts_le(&func, 69)) {
+        let mut limits = o1_inline_limits(options, name);
+        limits.budget = limits.budget.min(raw + 200);
+        let early = |c| index.get(&c).and_then(|&i| {
+            let (_, f, attrs) = &snap[i];
+            f.patch_flag.is_none().then(|| (Arc::as_ptr(f), *attrs))
+        });
+        opt::inline_calls(options, &mut func, id, &early, &|_| false, &limits);
+        opt_pipeline(options, &mut func, None, &cfg, true, false, &|_| false);
+        relax_backend::passes::renumber_rpo(&mut func);
+    } else if cfg.inline {
+        opt_pipeline(options, &mut func, None, &cfg, true, false, &|_| false);
+    }
+    let bounds = precompile_bounds(&func, raw, repeated, &get);
+
     let policy = Tier1Opts { lto: false, cold_tiny: false, shared_prep: false, bounds: Some(bounds) };
     let (func, deps, _) = optimize_baseline(options, id, name, func, snap, &get, &|_, _| false, None, &cfg, policy)?;
     let mut inlined = deps.into_iter().map(|(slot, _)| slot).chain(func.inl_slots.iter().copied()).collect::<Vec<_>>();
     inlined.sort_unstable();
     inlined.dedup();
     Ok((func, inlined))
+}
+
+/// How far a precompiled body may grow, free copies included. The early round has already grown
+/// `func` from `raw` instructions. A loop's room follows the raw size, so that growth neither
+/// compounds nor makes a small loop dense.
+fn precompile_bounds(func: &Func, raw: usize, repeated: bool, get: &dyn Fn(u32) -> Option<(*const Func, u8)>) -> opt::InlineBounds {
+    let n = opt::inst_count(func);
+    let mut sites = 0;
+    let mut always = 0;
+    if repeated && n.min(raw) >= 1000 {
+        let depths = relax_backend::regalloc::loop_depths(func, &relax_backend::regalloc::reachable(func));
+        for (i, b) in func.blocks.iter().enumerate() {
+            for c in calls_in(b) {
+                if let Some((_, attrs)) = get(c) {
+                    if depths[i] > 0 { sites += 1; }
+                    if attrs & opt::ATTR_ALWAYS != 0 { always += 1; }
+                }
+            }
+        }
+    }
+    if sites >= 60 || sites >= 12 && always >= 6 {
+        return opt::InlineBounds { depth: 9, insts: n + (5 * n).min(30_000), dense: true };
+    }
+    // Straight-line glue of a few instructions rarely gains from a deep copy.
+    let growth = if !repeated && n <= opt::INLINE_FREE_INSTS { 60 }
+        else { (2 * if repeated { n.min(raw) } else { n } + 200).min(n.max(4000)) };
+    opt::InlineBounds { depth: usize::MAX, insts: n + growth, dense: false }
 }
 
 unsafe fn compile(up: *mut Unit, id: u32, cfg: O3BaselineConfig, work: Work) -> Outcome {
@@ -960,7 +1166,7 @@ unsafe fn compile(up: *mut Unit, id: u32, cfg: O3BaselineConfig, work: Work) -> 
                 if needs_relower(u, c, r) || !r.pending.is_empty() || attrs & opt::ATTR_ALWAYS == 0 && opt::inst_count(r) > opt::INLINE_HINT_INSTS { continue; }
                 if u.single_ref(c) && !u.recursive_fn(c) { singles.insert(c, parent); }
                 next.push((c, r.clone()));
-                snap.push((c, r.clone(), attrs));
+                snap.push((c, r.clone(), body_attrs(&u.prog, &u.tcx, &u.fns, c, r, attrs)));
             }
         });
         if next.is_empty() || snap.len() == O3_BASELINE_INLINE_CAP { break; }
@@ -1004,7 +1210,8 @@ unsafe fn build_body(up: *mut Unit, id: u32, name: &str, take: &Take, snap: &Sna
     missing: Option<&std::collections::HashSet<u32>>) -> Result<Body, Outcome> {
     let session = unit_session(up);
     let options = &session.options;
-    let (summaries, mut summary_deps, _) = if relax_backend::stats::opt_off(options, "-ipsummary") {
+    let private = (*up).aux;
+    let (summaries, mut summary_deps, _) = if private || relax_backend::stats::opt_off(options, "-ipsummary") {
         (Vec::new(), Vec::new(), Vec::new())
     } else {
         collect_ip_summaries(up, &ip_summary_asks(&take.root, snap))
@@ -1035,9 +1242,11 @@ unsafe fn build_body(up: *mut Unit, id: u32, name: &str, take: &Take, snap: &Sna
         }
         if !summaries.is_empty() { func.call_summaries.clone_from(&summaries); }
         checkpoint();
-        let optimized = optimize_baseline(options, id, name, func, snap, &get, &single, take.ro, &cfg_opt, Tier1Opts::jit());
+        let policy = Tier1Opts { shared_prep: !private, ..Tier1Opts::jit() };
+        let optimized = optimize_baseline(options, id, name, func, snap, &get, &single, take.ro, &cfg_opt, policy);
         checkpoint();
         let Ok((func, deps, rules)) = optimized else { return Err(Outcome::Parked) };
+        if private && (upgradable(&func) || !func.pending.is_empty()) { return Err(Outcome::Deferred); }
         let mut o3_inlined: Vec<_> = deps.into_iter().map(|(c, _)| c).collect();
         o3_inlined.sort_unstable();
         o3_inlined.dedup();
@@ -1046,9 +1255,15 @@ unsafe fn build_body(up: *mut Unit, id: u32, name: &str, take: &Take, snap: &Sna
         inlined.dedup();
         let cg = with_loop_counters(std::borrow::Cow::Borrowed(&func), take.loops);
         let freq = (!options.no_block_freq).then(|| inline_structural_freqs(&cg));
+        let dump = if private { None } else { dump_base(name) };
+        if dump.is_some() { x64::set_rir_map(true); }
         let compiled = compile_for_slots(options, &cg, &take.env, freq.as_deref());
         checkpoint();
         let Ok(compiled) = compiled else { return Err(Outcome::Parked) };
+        if let Some(base) = dump {
+            // (a debug dump: the program's files, read off the unit, as tier_up's)
+            dump_o3(&base, "t1", &cg, &compiled, &|pos| (&*up).pos_str(relax_backend::rir::pos_file(pos), pos as u32));
+        }
         let self_call = calls_slot(&func, id);
         if !frame_fits(compiled.frame_size, self_call || inlined.contains(&id), !inlined.is_empty()) {
             if retried { return Err(Outcome::Parked); }
@@ -1090,7 +1305,7 @@ unsafe fn fresh(u: &Unit, id: u32) -> bool {
         && !f.is_o3(Ordering::Acquire) && f.patch_gen() == 0 && valid_callee(u, id)
         && f.alias_of().is_none() && u.forward_of(id).is_none() && !u.ahead_o3_never(id)
         && !u.lean_now() && !u.code_lean() && u.o3_allowed(id) && u.verdict_clean(id)
-        && !crate::inspect::instrument::active(id) && !inspect_o3_on()
+        && !f.is_instrumented(Ordering::Acquire) && !inspect_o3_on()
         && u.profile_of(id).is_none() && (*tier_rec(&u.slots, id).add(3)).load(Ordering::Acquire) == 0
         && RELOADING.load(Ordering::Acquire) == 0 && !PATCH_OPEN.load(Ordering::SeqCst)
 }
@@ -1229,7 +1444,7 @@ pub(super) unsafe fn try_ahead(up: *mut Unit, id: u32, pool: bool) -> bool {
     let session = unit_session(up);
     let options = &session.options;
     if enabled() || export_o3_mode() || outline_requested(options) || reloc_sig_on()
-        || std::env::var_os("RELAX_DUMP").is_some() || std::env::var_os("RELAX_LOOP_TRACE").is_some() {
+        || std::env::var_os("RELAX_LOOP_TRACE").is_some() {
         return false;
     }
     let _regular = pool.then(|| Counted::on(&(&*up).tier_regular_active));
@@ -1287,13 +1502,16 @@ impl Drop for TierClaim<'_> {
 unsafe fn install_body(u: &mut Unit, id: u32, cfg: O3BaselineConfig, work: Work, ticket: TierTake, body: Body) -> Outcome {
     let c = &body.compiled;
     let len = relax_backend::rir::split_unwind_info(&c.code).code_len;
+    let private = matches!(work, Work::Lease);
     if ticket.pin(u, id, &u.hydrate).is_err() || RELOADING.load(Ordering::Acquire) != 0 || u.code_lean()
         || !eligible(u, id, cfg, work)
-        || !body.inlined.iter().all(|&c| c == id || valid_callee(u, c))
+        || private && !body.o3_inlined.is_empty()
+        || !body.inlined.iter().all(|&c| c == id || if private { lease_input(u, c) } else { valid_callee(u, c) })
         || !body.o3_inlined.iter().all(|&c| c == id || safe_callee(u, c)) {
         return Outcome::Deferred;
     }
-    if O3B_CODE_BYTES.load(Ordering::Relaxed).saturating_add(len as u64) > cfg.max_code_bytes
+    let used = if private { u.stats.tier1_code_bytes } else { O3B_CODE_BYTES.load(Ordering::Relaxed) };
+    if used.saturating_add(len as u64) > cfg.max_code_bytes
         || !u.link_check(&c.code[..len], &c.relocs)
         || crate::invalid::group_of(u, id, 0, &body.inlined).is_some_and(|g| crate::invalid::is_dead(u, g)) {
         return Outcome::Parked;
@@ -1310,7 +1528,7 @@ unsafe fn install_body(u: &mut Unit, id: u32, cfg: O3BaselineConfig, work: Work,
         u.defer_cache_record(record.with_summaries(u, &body.summaries));
         return Outcome::Recorded;
     }
-    if !can_upgrade(u.fns[id as usize].key(), st) { return Outcome::Deferred; }
+    if !can_upgrade(u.fns[id as usize].key(), st, work) { return Outcome::Deferred; }
     // Exclude queue_counting and settle_unfinal until the entry and tier record agree.
     let mut claim = if matches!(st, T_COUNTING | T_FINAL) {
         if (*rec.add(3)).compare_exchange(st, T_REARMING, Ordering::SeqCst, Ordering::SeqCst).is_err() { return Outcome::Deferred; }
@@ -1351,14 +1569,30 @@ unsafe fn install_body(u: &mut Unit, id: u32, cfg: O3BaselineConfig, work: Work,
     u.fns[id as usize].set_o3_baseline(true, Ordering::Release);
     // (build_body keeps only a frame that fits: frame_fits)
     if !pool && !inspect_o3_on() && c.used_features & relax_backend::rir::IrFeature::ContractBounds.bit() == 0 {
-        if let Some(record) = u.cache.as_ref().and_then(|cache| cache.defer_record_o3_baseline(
-            u, id, &c.code, &c.relocs, &c.pc_map, c.used_features, &body.inlined, &body.nounwind, body.digest)) {
+        let record = u.cache.as_ref().and_then(|cache| {
+            if private {
+                // Only a trusted producer can record. Static O3 is its final
+                // tier. No PGO window, missing body or provisional stand-in.
+                if !cache.is_lease_producer() || !body.kept.is_empty() || !lease_input(u, id) { return None; }
+                cache.defer_record_o3(u, id, &c.code, &c.relocs, &c.pc_map, c.used_features,
+                    &body.inlined, &body.nounwind, body.digest)
+                    .filter(|p| p.lease_inputs_verified(|slot| lease_input(u, slot)))
+            } else {
+                cache.defer_record_o3_baseline(u, id, &c.code, &c.relocs, &c.pc_map, c.used_features,
+                    &body.inlined, &body.nounwind, body.digest)
+            }
+        });
+        if let Some(record) = record {
             u.defer_cache_record(record);
         }
     }
-    O3B_CODE_BYTES.fetch_add(len as u64, Ordering::Relaxed);
-    O3_BASELINE_INSTALLED.fetch_add(1, Ordering::Relaxed);
-    if !pool { jit_obs().inc_tier_promotions(1); }
+    if private {
+        u.stats.tier1_code_bytes += len as u64;
+    } else {
+        O3B_CODE_BYTES.fetch_add(len as u64, Ordering::Relaxed);
+        O3_BASELINE_INSTALLED.fetch_add(1, Ordering::Relaxed);
+        if !pool { jit_obs().inc_tier_promotions(1); }
+    }
     Outcome::Installed
 }
 
@@ -1367,7 +1601,6 @@ pub(super) unsafe fn reset_statics() {
     reset(&ENABLED, AtomicBool::new(false));
     reset(&MIN_FREE_RAM, AtomicU64::new(256 << 20));
     reset(&UI_BUSY, AtomicPtr::new(std::ptr::null_mut()));
-    reset(&BUSY_SINCE, AtomicU64::new(0));
     reset(&FREE_RAM, AtomicPtr::new(std::ptr::null_mut()));
     reset(&O3_BASELINE_INSTALLED, AtomicU32::new(0));
     reset(&O3_BASELINE_ELIGIBLE, AtomicU32::new(0));
@@ -1403,13 +1636,144 @@ pub(crate) mod tests {
             f.blocks[0].insts.push(Inst::FBin(FOp::Min, true, d, x, y));
             f.blocks[0].pos.resize(if constant { 2 } else { 1 }, 0);
             f.blocks[0].term = Term::Ret(vec![d]);
-            let (bounded, _) = optimize_cache_target(&opts, 0, "minimum", f.clone(), &[]).unwrap();
+            let (bounded, _) = optimize_cache_target(&opts, 0, "minimum", f.clone(), false, &[]).unwrap();
             let (full, _) = optimize_alone(&opts, 0, "minimum", f).unwrap();
             for body in [bounded, full] {
                 assert!(body.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i,
                     Inst::FBin(op, true, ..) if *op == expected)));
             }
         }
+    }
+
+    /// `x = f(x)` for each callee, `per` calls of one after another; in a loop when `looped`.
+    fn caller(callees: &[u32], per: usize, looped: bool) -> Func {
+        use relax_backend::rir::{Callee, Cls, IOp, Inst, Term, I64};
+        let mut f = Func::new("caller".into(), 0);
+        let (x, n, p) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
+        f.params = vec![x, n, p];
+        f.rets.push(Cls::I);
+        for _ in 0..3 { f.block(); }
+        f.blocks[0].term = Term::Jump(1);
+        for &c in callees {
+            f.blocks[1].insts.extend(vec![Inst::Call(Callee::Fn(c), vec![x, p], vec![x]); per]);
+        }
+        f.blocks[1].insts.push(Inst::IBinI(IOp::Sub, I64, n, n, 1));
+        f.blocks[1].term = Term::Branch(n, if looped { 1 } else { 2 }, 2);
+        f.blocks[2].term = Term::Ret(vec![x]);
+        for b in &mut f.blocks { b.pos = vec![0; b.insts.len()]; }
+        f
+    }
+
+    /// `work` instructions no pass removes; one that writes also stores through its second parameter.
+    fn worker(work: usize, writes: bool, calls: Option<u32>) -> Arc<Func> {
+        use relax_backend::rir::{Callee, Cls, IOp, Inst, Mem, Term, I64};
+        let mut f = Func::new("worker".into(), 0);
+        let (x, p) = (f.vreg(Cls::I), f.vreg(Cls::I));
+        f.params = vec![x, p];
+        f.rets.push(Cls::I);
+        f.block();
+        let b = &mut f.blocks[0];
+        b.insts = (0..work).map(|k| Inst::IBinI(if k % 2 == 0 { IOp::Mul } else { IOp::Xor }, I64, x, x, 2 * k as i64 + 3)).collect();
+        if writes { b.insts.push(Inst::Store(Mem::Int(8, false), p, 0, x)); }
+        if let Some(c) = calls { b.insts.push(Inst::Call(Callee::Fn(c), vec![x, p], vec![x])); }
+        b.pos = vec![0; b.insts.len()];
+        b.term = Term::Ret(vec![x]);
+        Arc::new(f)
+    }
+
+    /// A loop's room and its dense policy follow its size before the early round.
+    #[test]
+    fn precompile_room_follows_the_raw_size_of_a_loop() {
+        let body = worker(1, false, None);
+        let bounds = |sites: usize, pad: usize, raw: usize, looped: bool, attrs: u8| {
+            let mut f = caller(&[1], sites, looped);
+            f.blocks[0].insts = vec![relax_backend::rir::Inst::Iconst(f.params[0], 1); pad];
+            f.blocks[0].pos = vec![0; pad];
+            let n = opt::inst_count(&f);
+            let b = precompile_bounds(&f, raw.min(n), looped, &|_| Some((Arc::as_ptr(&body), attrs)));
+            (b.depth, b.insts - n, b.dense, n)
+        };
+        let deep = usize::MAX;
+        // Sixty sites are dense in a loop that was large by itself, not in one the early round grew.
+        let (.., n) = bounds(60, 1200, deep, true, 0);
+        assert_eq!(bounds(60, 1200, deep, true, 0), (9, 5 * n, true, n));
+        assert_eq!(bounds(60, 1200, 1000, true, 0), (9, 5 * n, true, n));
+        assert_eq!(bounds(60, 1200, 999, true, 0), (deep, 2 * 999 + 200, false, n));
+        assert_eq!(bounds(60, 1200, 300, true, 0), (deep, 2 * 300 + 200, false, n));
+        assert!(bounds(12, 1200, deep, true, opt::ATTR_ALWAYS).2 && !bounds(12, 1200, deep, true, 0).2);
+        assert_eq!(bounds(60, 9000, deep, true, 0).1, 30_000);
+        // The other bodies, by their simplified size
+        let (.., n) = bounds(1, 100, deep, false, 0);
+        assert_eq!(bounds(1, 100, 10, false, 0), (deep, 2 * n + 200, false, n));
+        assert_eq!(bounds(1, 3000, 10, false, 0).1, 4000);
+        assert_eq!(bounds(1, 0, deep, false, 0).1, 60);
+        assert_eq!(bounds(1, 0, deep, true, 0).3, bounds(1, 0, deep, false, 0).3);
+        assert!(bounds(1, 0, deep, true, 0).1 > 200, "a tiny loop keeps its room");
+    }
+
+    /// The early round and the bounded one share a loop's growth instead of multiplying it.
+    #[test]
+    fn precompiled_loop_growth_does_not_compound() {
+        use relax_backend::rir::{Callee, Inst};
+        let opts = crate::options::Options { tier1: true, target: "x86_64-unknown-linux-gnu".into(), ..Default::default() };
+        let snap = vec![(1, worker(24, true, None), opt::ATTR_ALWAYS)];
+        let root = caller(&[1], 100, true);
+        let raw = opt::inst_count(&root);
+        let (f, inlined) = optimize_cache_target(&opts, 0, "caller", root, false, &snap).unwrap();
+        assert_eq!(inlined, [1]);
+        let n = opt::inst_count(&f);
+        // The early round adds up to raw + 200, the bounded one 2 * raw + 200, and some moves stay.
+        assert!(n > 2 * raw && n < 5 * raw + 400, "{raw} -> {n}");
+        assert!(f.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i, Inst::Call(Callee::Fn(1), ..))));
+    }
+
+    /// A reload is certified against the bodies copied and the unwind answers read. Nothing else of
+    /// a callee that stayed a call may reach the code, however deep the snapshot offered it.
+    #[test]
+    fn precompile_reads_only_certified_facts_of_kept_callees() {
+        let opts = crate::options::Options { tier1: true, target: "x86_64-unknown-linux-gnu".into(), ..Default::default() };
+        let small = worker(4, false, Some(3));
+        let build = |kept: Arc<Func>| {
+            let snap = vec![(1, small.clone(), 0), (2, kept.clone(), 0), (3, kept, 0)];
+            let (f, inlined) = optimize_cache_target(&opts, 0, "caller", caller(&[1, 2], 1, true), false, &snap).unwrap();
+            assert_eq!(inlined, [1], "the wrapper alone is copied");
+            for id in [2, 3] { assert!(calls_slot(&f, id)); }
+            f
+        };
+        let (pure, writes, unwinds) = (build(worker(700, false, None)), build(worker(900, true, None)), build(worker(700, false, Some(9))));
+        assert_eq!(pure.dump(), writes.dump());
+        assert_eq!(pure.nounwind_inputs, writes.nounwind_inputs);
+        assert_eq!(pure.nounwind_inputs, [(2, true), (3, true)]);
+        assert!(unwinds.nounwind_inputs.iter().any(|x| !x.1), "the unwinding answer is certified");
+    }
+
+    /// One build's dump: its code, frame, RIR, offset map (each emitted instruction's source
+    /// position: the last one at or before its offset) and emitted RIR, under its kind's suffix.
+    #[test]
+    fn dump_o3_writes_one_file_set_per_kind() {
+        use relax_backend::rir::{Cls, Compiled, IrFeature, Term};
+        let mut f = Func::new("dumped".into(), 0);
+        let x = f.vreg(Cls::I);
+        f.params.push(x);
+        f.rets.push(Cls::I);
+        f.block();
+        f.blocks[0].term = Term::Ret(vec![x]);
+        let c = Compiled { used_features: IrFeature::CoreAbi.bit(), code: vec![1, 2, 3, 4, 5, 6, 7, 8, 9], text_len: 8,
+            pc_map: vec![(0, 7), (4, 9)], frame_size: 32, alloc_sig: 0, relocs: vec![], part_calls: vec![],
+            rir_map: vec![(0, 0, 0), (6, 0, u32::MAX)], rir_emitted: "emitted".into() };
+        let dir = std::env::temp_dir().join(format!("relax-dump-o3-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let base = dir.join("relax_dump_dumped").display().to_string();
+        for kind in ["pre", "t1"] {
+            dump_o3(&base, kind, &f, &c, &|pos| format!("L{pos}"));
+            let read = |ext: &str| std::fs::read(format!("{base}.{kind}.{ext}")).unwrap();
+            assert_eq!(read("bin"), c.code[..8]);
+            assert!(String::from_utf8(read("frame")).unwrap().starts_with("frame 32 slot-area "));
+            assert_eq!(read("rir"), f.dump().into_bytes());
+            assert_eq!(read("map"), b"0\t0\t0\tL7\n6\t0\t-\tL9\n");
+            assert_eq!(read("emit.rir"), b"emitted");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The pool round trip owns this live unit and joins all workers.
@@ -1463,7 +1827,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn deferred_slots_retry_without_new_code_and_covered_waves_park() {
+    fn deferred_slots_retry_once_then_park_until_new_work() {
         let mut s = Sweep { scanned_at: Some(12), ..Sweep::default() };
         s.finish(100, true);
         assert!(!s.ready(12, u64::MAX));
@@ -1484,18 +1848,25 @@ pub(crate) mod tests {
         assert_eq!(s.scan(12).next, 1);
         s.deferred.push(3);
         s.finish(at, true);
-        assert!(s.retry_at.unwrap() - at > at - 100);
-        assert!(s.scan(13).retry.is_empty());
-        s.finish(at, false);
+        assert!(s.retry_at.is_none());
         assert!(!s.ready(12, u64::MAX));
-        s.restart();
-        assert!(s.ready(12, at));
         assert!(s.deferred.is_empty());
-        s.scanned_at = Some(12);
-        s.complete(3, Outcome::Parked, true);
-        assert!(!s.ready(12, u64::MAX));
+        assert!(s.ready(13, at));
+        assert!(s.scan(13).retry.is_empty());
+        s.scanned_at = Some(13);
         s.complete(4, Outcome::Interrupted, true);
-        assert_eq!(s.scan(12).retry, [4]);
+        let at = s.retry_at.unwrap();
+        assert_eq!(s.scan(13).retry, [4]);
+        s.complete(4, Outcome::Interrupted, true);
+        assert!(!s.ready(13, u64::MAX));
+        s.restart();
+        assert!(s.ready(13, at));
+        assert!(s.deferred.is_empty());
+        s.scanned_at = Some(13);
+        s.complete(3, Outcome::Parked, true);
+        assert!(!s.ready(13, u64::MAX));
+        s.complete(4, Outcome::Deferred, false);
+        assert!(!s.ready(13, u64::MAX));
         s.complete(5, Outcome::Interrupted, false);
         assert_eq!(s.slots, [5]);
     }
@@ -1574,6 +1945,12 @@ pub(crate) mod tests {
         assert_eq!(scan.slots(), [next]);
         assert!(!unsafe { upgrade_for_prewarm(up, large, cfg, Work::Walk) });
         assert_eq!(unsafe { run_compile(up, next, cfg, Work::Idle(0)) }, Outcome::Installed);
+        let trims = crate::memstat::TRIMS.load(Ordering::Relaxed);
+        unsafe { reclaim(up, Some(next), cfg) };
+        assert_eq!(SWEEP.lock().unwrap().reclaim, [next]);
+        unsafe { reclaim(up, None, cfg) };
+        assert!(SWEEP.lock().unwrap().reclaim.is_empty());
+        assert!(crate::memstat::TRIMS.load(Ordering::Relaxed) > trims);
         owner::call(owner::Class::Program, || {
             for i in 0..2 {
                 let f = &u.fns[ids[i] as usize];
@@ -1865,9 +2242,9 @@ pub(crate) mod tests {
         let ctor = ids[0];
         let shim = owner::call(owner::Class::Program, || {
             let FnKey::Inst(d, _) = *u.fns[ids[1] as usize].key() else { unreachable!() };
-            assert!(!can_upgrade(u.fns[ids[1] as usize].key(), 0));
+            assert!(!can_upgrade(u.fns[ids[1] as usize].key(), 0, Work::Walk));
             let empty = u.fn_id(FnKey::Glue(GLUE_UNNAMED, u.tcx.tys.unit));
-            assert!(!can_upgrade(u.fns[empty as usize].key(), 0));
+            assert!(!can_upgrade(u.fns[empty as usize].key(), 0, Work::Walk));
             assert!(!splits_off_owner(&u, ctor, false));
             u.fn_id(FnKey::Shim(ShimInstance { kind: ShimKind::Reify(d, None), args: vec![] }))
         });
@@ -1938,6 +2315,156 @@ pub(crate) mod tests {
         unsafe { call_jit(up, entry, &mut io as *mut [u64; 3] as u64) }
             .unwrap_or_else(|p| panic!("{}", p.message));
         io
+    }
+
+    fn lease_unit(names: &[&str]) -> (Box<Unit>, u32) {
+        let mut session = crate::Session::default();
+        session.options.ctfe = crate::options::Ctfe::Off;
+        session.options.live = true;
+        let src = "#![no_std]
+            pub fn body(io: *mut [u64; 3]) { unsafe { (*io)[1] = (*io)[0] * 5 + 7; } }
+            pub fn other(io: *mut [u64; 3]) { unsafe { (*io)[2] = (*io)[0] * 9 + 1; } }";
+        let (prog, tcx, defs) = crate::jit::tests::program_of("lease_baseline", src, names, session);
+        let mut u = Unit::new_aux(prog, tcx, 0);
+        u.hydrate.mark_ready();
+        let ids = owner::call(owner::Class::Program, || defs.into_iter().map(|d| u.fn_id(FnKey::Inst(d, Vec::new()))).collect::<Vec<_>>());
+        let up = &mut *u as *mut Unit;
+        for &id in &ids { assert_ne!(compile_fn(up, id), 0); }
+        owner::call(owner::Class::Program, || {
+            let mut cache = crate::cache::Cache::open_pool_for_unit(&u).unwrap();
+            cache.mode = crate::cache::Mode::ReadOnly;
+            u.set_cache(cache);
+            for &id in &ids { assert!(u.fns[id as usize].meta().rir.is_some()); }
+        });
+        (u, ids[0])
+    }
+
+    #[test]
+    fn lease_baseline_upgrades_only_its_own_dispatch_and_retires() {
+        use LeaseUpgrade::Complete;
+        isolated_test!(lease_baseline_upgrades_only_its_own_dispatch_and_retires);
+        crate::borrowck::lazy::disable_gandalf();
+        queue::stop_workers(Duration::from_secs(1));
+        let (mut resident, ids) = crate::jit::tests::unit_of("resident_baseline",
+            "#![no_std] pub fn body(io: *mut [u64; 3]) { unsafe { (*io)[1] = (*io)[0] + 1; } }", &["body"], false);
+        let main = &mut *resident as *mut Unit;
+        arm_baseline_env(main, test_cfg());
+        let main_code = compile_fn(main, ids[0]);
+        let (mut u, id) = lease_unit(&["body"]);
+        assert_eq!(id, ids[0]);
+        let up = &mut *u as *mut Unit;
+        let before = u.fns[id as usize].code;
+        let weak = Arc::downgrade(&u.domain_load);
+        let counts = o3_baseline_counts();
+        let bytes = O3B_CODE_BYTES.load(Ordering::Relaxed);
+        let pushes = TIER_PUSHES.load(Ordering::Relaxed);
+        let shared = crate::run::PREP_SHARED_BYTES.load(Ordering::Relaxed);
+        owner::call(owner::Class::Program, || {
+            u.retier(id);
+            u.retier_fix(id);
+            assert!(u.retiers.is_empty());
+        });
+        assert_eq!(call_io(up, id, [4, 0, 0])[1], 27);
+        // SAFETY: this test pins both units across all calls and retirement.
+        unsafe {
+            assert_eq!(upgrade_lease(main, || false), Complete(0));
+            let _turn = pause_idle_sweep();
+            assert_eq!(upgrade_lease(up, || false), Complete(1));
+            assert_eq!(upgrade_lease(up, || false), Complete(0));
+            assert_eq!((*tier_rec(&u.slots, id).add(3)).load(Ordering::Acquire), 0);
+            assert_eq!((*tier_rec(&u.slots, id).add(5)).load(Ordering::Acquire) & RETIER_FIX, 0);
+        }
+        assert_eq!(call_io(up, id, [8, 0, 0])[1], 47);
+        assert_ne!(u.fns[id as usize].code, before);
+        assert!(u.fns[id as usize].is_o3_baseline(Ordering::Acquire));
+        assert!(u.stats.tier1_code_bytes > 0 && u.pending_cache_records.is_empty());
+        assert_eq!(TIER_UNIT.load(Ordering::Acquire), main);
+        assert_eq!(TIER_PUSHES.load(Ordering::Relaxed), pushes);
+        assert_eq!(O3B_CODE_BYTES.load(Ordering::Relaxed), bytes);
+        assert_eq!(o3_baseline_counts(), counts);
+        assert_eq!(crate::run::PREP_SHARED_BYTES.load(Ordering::Relaxed), shared);
+        assert_eq!(resident.fns[id as usize].code, main_code);
+        assert!(!resident.fns[id as usize].is_o3_baseline(Ordering::Acquire));
+        // SAFETY: the last worker returned and the test owns the only unit pin.
+        unsafe { retire_unit(up); }
+        drop(u);
+        assert!(weak.upgrade().is_none());
+        assert_eq!(call_io(main, id, [8, 0, 0])[1], 9);
+        TIER_UNIT.store(std::ptr::null_mut(), Ordering::Release);
+    }
+
+    #[test]
+    fn lease_baseline_reports_interruption_after_a_partial_install() {
+        use LeaseUpgrade::{Complete, Interrupted};
+        isolated_test!(lease_baseline_reports_interruption_after_a_partial_install);
+        crate::borrowck::lazy::disable_gandalf();
+        queue::stop_workers(Duration::from_secs(1));
+        arm_baseline_env(std::ptr::null_mut(), test_cfg());
+        let (mut u, first) = lease_unit(&["body", "other"]);
+        let up = &mut *u as *mut Unit;
+        let built = Cell::new(false);
+        // SAFETY: this test pins the auxiliary unit through both passes.
+        unsafe {
+            assert_eq!(upgrade_lease(up, || BASELINE_WORKER.get().is_some() && built.replace(true)), Interrupted(1));
+            assert!(u.fns[first as usize].is_o3_baseline(Ordering::Acquire));
+            assert_eq!(upgrade_lease(up, || false), Complete(1));
+            assert_eq!(upgrade_lease(up, || false), Complete(0));
+            retire_unit(up);
+        }
+    }
+
+    #[test]
+    fn lease_baseline_stops_for_pressure_cancellation_stale_and_provisional_inputs() {
+        use LeaseUpgrade::{Complete, Interrupted};
+        isolated_test!(lease_baseline_stops_for_pressure_cancellation_stale_and_provisional_inputs);
+        crate::borrowck::lazy::disable_gandalf();
+        queue::stop_workers(Duration::from_secs(1));
+        let cfg = test_cfg();
+        arm_baseline_env(std::ptr::null_mut(), cfg);
+        let (mut u, id) = lease_unit(&["body"]);
+        let up = &mut *u as *mut Unit;
+        let before = u.fns[id as usize].code;
+        // SAFETY: this isolated test holds the auxiliary unit through retirement.
+        unsafe {
+            assert_eq!(upgrade_lease(up, || true), Interrupted(0));
+            set_o3_baseline_probes(|| true, || u64::MAX);
+            assert_eq!(upgrade_lease(up, || false), Interrupted(0));
+            set_o3_baseline_probes(|| false, || 0);
+            set_o3_baseline_config(O3BaselineConfig { min_free_ram_bytes: 1, ..cfg });
+            assert_eq!(upgrade_lease(up, || false), Interrupted(0));
+            set_o3_baseline_probes(|| false, || u64::MAX);
+            set_o3_baseline_config(O3BaselineConfig { max_code_bytes: 1, ..cfg });
+            assert_eq!(upgrade_lease(up, || false), Complete(0));
+            set_o3_baseline_config(cfg);
+            let observed = Cell::new(false);
+            assert_eq!(upgrade_lease(up, || {
+                if BASELINE_WORKER.get().is_none() { return false; }
+                observed.set(true);
+                true
+            }), Interrupted(0));
+            assert!(observed.replace(false) && BASELINE_WORKER.get().is_none());
+            assert_eq!(upgrade_lease(up, || {
+                if BASELINE_WORKER.get().is_some() && !observed.replace(true) { bump_patch_epoch(); }
+                false
+            }), Complete(0));
+            assert!(observed.get());
+            let original = owner::call(owner::Class::Program, || {
+                let rir = u.fns[id as usize].meta_mut().rir.as_mut().unwrap();
+                let saved = rir.clone();
+                Arc::make_mut(rir).pending.push(id);
+                saved
+            });
+            assert_eq!(upgrade_lease(up, || false), Complete(0));
+            owner::call(owner::Class::Program, || {
+                u.fns[id as usize].meta_mut().rir = Some(original);
+                note_linked_provisional(up, id, 1);
+            });
+            assert_eq!(upgrade_lease(up, || false), Complete(0));
+            assert_eq!(u.fns[id as usize].code, before);
+            assert_eq!(u.stats.tier1_code_bytes, 0);
+            assert!(u.pending_cache_records.is_empty());
+            retire_unit(up);
+        }
     }
 
     fn want_loop(n: u64, salt: u64) -> u64 {
@@ -2514,8 +3041,8 @@ pub fn f_o3(n: u64) -> u64 {
     }
 
     #[test]
-    fn o3_baseline_admits_a_continuously_presenting_app() {
-        isolated_test!(o3_baseline_admits_a_continuously_presenting_app);
+    fn o3_baseline_yields_for_the_entire_busy_interval() {
+        isolated_test!(o3_baseline_yields_for_the_entire_busy_interval);
         crate::borrowck::lazy::disable_gandalf();
         queue::stop_workers(Duration::from_secs(1));
 
@@ -2531,11 +3058,11 @@ pub fn f_o3(n: u64) -> u64 {
             false,
         );
         let up = &mut *u as *mut Unit;
-        // The clock starts with the process. Size both windows to what has already elapsed,
+        // The clock starts with the process. Size the quiet window to elapsed time,
         // so a stamp at its origin is old and a stamp taken now is fresh.
         std::thread::sleep(Duration::from_millis(100));
         let half = wall_ns() / 2;
-        let cfg = O3BaselineConfig { demand_quiet_ns: half, steady_busy_ns: half, ..test_cfg() };
+        let cfg = O3BaselineConfig { demand_quiet_ns: half, ..test_cfg() };
         arm_baseline_env(up, cfg);
         set_o3_baseline_probes(probe_busy, probe_ram);
         let checkpoint_bails = || {
@@ -2544,15 +3071,13 @@ pub fn f_o3(n: u64) -> u64 {
                 .is_err_and(|p| p.downcast_ref::<O3BaselineBail>() == Some(&O3BaselineBail::Transient))
         };
 
-        // A fresh busy streak is a burst: it holds admission and bails a running build.
-        assert!(!unsafe { admitted(up, cfg) }, "a young busy streak holds the sweep");
-        BUSY_SINCE.store(0, Ordering::Relaxed);
-        assert!(checkpoint_bails(), "a young busy streak bails a running build");
-
-        // Presenting since the clock's origin, with no demand compile in the quiet window.
-        BUSY_SINCE.store(1, Ordering::Relaxed);
-        assert!(unsafe { admitted(up, cfg) }, "continuous presentation with no demand compile admits");
-        assert!(!checkpoint_bails(), "a running build keeps going while frames present");
+        for _ in 0..3 {
+            assert!(!unsafe { admitted(up, cfg) }, "a busy UI holds the sweep");
+            assert!(checkpoint_bails(), "a busy UI bails a running build");
+        }
+        PRESENTING.store(false, Ordering::Release);
+        assert!(unsafe { admitted(up, cfg) });
+        assert!(!checkpoint_bails());
 
         // A demand compile still holds the sweep and bails a running build.
         DEMAND_COMPILES.store(1, Ordering::SeqCst);
@@ -2572,9 +3097,7 @@ pub fn f_o3(n: u64) -> u64 {
         }
         assert!(unsafe { admitted(up, cfg) });
 
-        // An idle reading ends the streak: the next busy reading is a burst again.
-        PRESENTING.store(false, Ordering::Release);
-        assert!(unsafe { admitted(up, cfg) });
+        // A new interaction immediately takes priority again.
         PRESENTING.store(true, Ordering::Release);
         assert!(!unsafe { admitted(up, cfg) }, "a new busy streak holds the sweep again");
 

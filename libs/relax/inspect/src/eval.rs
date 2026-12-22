@@ -69,9 +69,9 @@ fn domain_base(u: &Unit, domain: Option<u32>) -> (Option<u32>, u64) {
 
 /// The scope (`in=` or the parked panic's innermost program frame) and the domain (the panic's,
 /// else the app's). On the owner.
-fn place(u: &Unit, req: &Req) -> Result<Place, String> {
+fn place(u: &Unit, req: &Req, lease: Option<u32>) -> Result<Place, String> {
     let panic = req.get("panic").and_then(|p| p.trim_start_matches('P').parse::<u64>().ok());
-    let parked = super::events::parked_frames(panic);
+    let parked = super::events::parked_frames_in(panic, lease);
     if panic.is_some() && parked.is_none() {
         return Err(format!("no parked panic P{}", panic.unwrap()));
     }
@@ -83,7 +83,7 @@ fn place(u: &Unit, req: &Req) -> Result<Place, String> {
             crate::modules::scope_of(u, d)
         }
     };
-    let (domain, base) = domain_base(u, parked.as_ref().and_then(|p| p.1));
+    let (domain, base) = domain_base(u, lease.or_else(|| parked.as_ref().and_then(|p| p.1)));
     let module_path = u.prog.def_path(u.prog.mods[module as usize].def);
     Ok(Place { module, module_path, domain, base })
 }
@@ -173,13 +173,12 @@ fn writes(trees: &[TokenTree]) -> Option<&'static str> {
 /// Compiles `expr` in `module` as an eval fn (on the owner): its callable entry. A type that is
 /// not Debug compiles again with the raw view. Ok(Err(FrontBusy)): nothing loaded, ask again
 /// (super::owner_loading).
-fn compile(up: *mut Unit, module: u32, src: &str, expr: &TokenStream) -> Result<Result<(u64, bool), super::FrontBusy>, String> {
+fn compile(up: *mut Unit, module: u32, src: &str, expr: &TokenStream, lease: Option<u32>) -> Result<Result<(u64, bool), super::FrontBusy>, String> {
     let mut last = String::new();
     for (helper, raw) in [("__eval", false), ("__eval_raw", true)] {
         let id = NEXT.fetch_add(1, SeqCst);
         let name = format!("__relax_eval_{}", id);
-        let path = super::staged_path(&format!("eval_{}.rs", id));
-        let _ = std::fs::write(&path, src);
+        let path = super::staged_path(&format!("eval_{id}.rs"), src.as_bytes(), lease);
         let u = unsafe { &mut *up };
         let v = u.prog.child_parse_snapshot(module, &name, &path).parse_tokens(src.as_bytes().to_vec(), wrapper(expr.clone(), helper))?;
         match unsafe { crate::modules::load_in_module(up, module, &name, v) } {
@@ -237,10 +236,12 @@ fn eval_tokens(req: &Req, src: &str, expr: TokenStream, mutate: bool) -> Result<
         return Err("no running unit".into());
     }
     let req2 = Req { cmd: req.cmd.clone(), pos: Vec::new(), kv: req.kv.clone() };
+    let lease = crate::domain::current_lease();
     let (entry, raw, p) = super::owner_loading(30_000, || -> Result<Result<(u64, bool, Place), super::FrontBusy>, String> {
+        // SAFETY: the owner serves this request inside the caller's registration.
         let u = unsafe { &*up };
-        let p = place(u, &req2)?;
-        Ok(compile(up, p.module, src, &expr)?.map(|(entry, raw)| (entry, raw, p)))
+        let p = place(u, &req2, lease)?;
+        Ok(compile(up, p.module, src, &expr, lease)?.map(|(entry, raw)| (entry, raw, p)))
     })?;
     let (t, v) = run(up, entry, p.base)?;
     Ok((t, v, raw, p))
@@ -320,7 +321,7 @@ fn static_named(u: &Unit, req: &Req, path: &str) -> Result<DefId, String> {
     let sym = u.prog.syms.get(name).ok_or_else(|| format!("no item `{}`", name))?;
     let module = match prefix {
         Some(p) => crate::modules::module_named(u, p).ok_or_else(|| format!("no module `{}` (name it from its crate: `my_crate::a::b`)", p))?,
-        None => place(u, req)?.module,
+        None => place(u, req, None)?.module,
     };
     let d = u.prog.lookup_in_scope(module, sym, false).ok_or_else(|| format!("no `{}` in {}", name, u.prog.def_path(u.prog.mods[module as usize].def)))?;
     match u.prog.def(d).kind {

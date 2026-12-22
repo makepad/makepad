@@ -430,6 +430,22 @@ impl<'a> Lcx<'a> {
         emit_store_disc(self.u, &mut self.f, cur, pos, base, off, &l, &adt, vi);
     }
 
+    pub(super) fn vtable_ptr(&mut self, src: TyId, dy: TyId) -> Result<VReg, String> {
+        let vt = self.f.vreg(Cls::I);
+        match self.u.vtable_shared(src, dy)? {
+            Some(addr) => {
+                self.u.note_vtable_maker(addr, self.cur_fn);
+                if crate::reload::may_hold_code(&self.u.tcx.tys, src, 0) {
+                    self.note_made(addr);
+                }
+                self.emit(Inst::Addr(vt, self.u.data_sym(addr)))
+            }
+            // a front that goes on to note the body's other values; this lowering is dropped
+            None => self.emit(Inst::Iconst(vt, 1)),
+        }
+        Ok(vt)
+    }
+
     pub(super) fn lower_expr_coerced(&mut self, e: ExprId, target: TyId) -> Val {
         let v = self.lower_expr(e);
         self.apply_coercion(e, v, target)
@@ -501,22 +517,13 @@ impl<'a> Lcx<'a> {
                 // thin pointer -> (data, vtable); a smart pointer's other fields stay (a Box's
                 // allocator)
                 let st = from;
-                let vt = self.f.vreg(Cls::I);
-                match self.u.vtable_shared(src, dy) {
-                    Ok(Some(addr)) => {
-                        self.u.note_vtable_maker(addr, self.cur_fn);
-                        if crate::reload::may_hold_code(&self.u.tcx.tys, src, 0) {
-                            self.note_made(addr);
-                        }
-                        self.emit(Inst::Addr(vt, self.u.data_sym(addr)))
-                    }
-                    // a front that goes on to note the body's other values; this lowering is dropped
-                    Ok(None) => self.emit(Inst::Iconst(vt, 1)),
+                let vt = match self.vtable_ptr(src, dy) {
+                    Ok(vt) => vt,
                     Err(m) => {
                         self.err(self.pos, m);
                         return self.unit();
                     }
-                }
+                };
                 let mut add_vt = |_: &mut Self, p: &mut SmallVRegs, i: usize| {
                     if i >= p.len() {
                         return false;
@@ -636,12 +643,26 @@ impl<'a> Lcx<'a> {
         self.closure_fn_of(t)
     }
 
+    /// During a verification lowering, the body under test and its closures
+    /// belong to the same physical owner. Do not allocate a nominal parent.
+    pub(super) fn shadow_closure(&self, t: TyId) -> Option<u32> {
+        let parent = self.shape_shadow.as_ref()?.owner;
+        let TyKind::Closure(file, ce, args) = self.kind(t) else { return None };
+        let TyKind::FnDef(d, a, _) = self.kind(args.parent_args) else { return None };
+        if file != self.b.file || d != self.b.def || self.u.tcx.tys.list(a) != &self.b.args[..] { return None; }
+        Some(self.u.fn_id(FnKey::Closure(file, ce, parent)))
+    }
+
     /// The function of a closure type (lowered from its owner's body).
     pub(super) fn closure_fn_of(&mut self, t: TyId) -> u32 {
         let (file, ce, owner) = match self.kind(t) {
             TyKind::Closure(file, ce, crate::types::ClosureArgs { parent_args: owner, .. }) => (file, ce, owner),
             _ => return 0,
         };
+        if let Some(id) = self.shadow_closure(t) {
+            self.new_closures.push((ce, id));
+            return id;
+        }
         let parent = match self.kind(owner) {
             TyKind::FnDef(d, args, _) => self.u.fn_id(FnKey::Inst(d, self.u.tcx.tys.list(args).to_vec())),
             _ => self.cur_fn,
@@ -1083,7 +1104,7 @@ impl<'a> Lcx<'a> {
                 // leaving the function leaves every enclosing statement: their temporaries
                 // (an if-let / match scrutinee's `cell.borrow()`) are dropped too (Reference
                 // destructors.md: scopes are exited innermost first)
-                self.ret_val_early(v, rt);
+                self.return_from_body(v, rt);
                 self.dead();
                 self.unit()
             }

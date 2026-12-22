@@ -37,8 +37,8 @@ impl Projection {
         Self::collect(reader, prog, crates, files, None)
     }
 
-    /// Keep all existing number bindings. Definitions introduced by live edits
-    /// between two extensions have no counterpart in the launch generation.
+    /// Keep existing bindings and leave gaps for live edits and deferred
+    /// modules collected locally between two extensions.
     pub(super) fn extend(&self, prog: &Program, crates: &[u32], files: &[u32], first: usize) -> Result<Self, String> {
         if !crates.starts_with(&self.crates) || first < self.locations.len() || first > prog.defs.len() {
             return Err("CodeDB projection prefix changed".into());
@@ -135,6 +135,11 @@ impl Projection {
         }
         let crates = zone_alloc::compiler_with(|| crates.into());
         Ok(Self { reader, symbols: prog.syms.clone(), crates, local_crates, locations, locals })
+    }
+
+    pub(super) fn has_unprojected(&self, prog: &Program) -> bool {
+        // Each populated location has exactly one reverse binding.
+        prog.defs.len() > self.locations.len() || self.locals.len() < self.locations.len()
     }
 
     pub fn local(&self, generation: DefId) -> Option<DefId> {

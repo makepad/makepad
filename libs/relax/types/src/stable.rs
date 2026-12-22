@@ -256,6 +256,18 @@ fn type_into(prog: &Program, tcx: &Tcx, t: TyId, h: &mut Sip128, depth: u32) {
         for r in args.iter() { region(*r, h); }
     }
     match tcx.tys.kind(t) {
+        TyKind::Shape(id) => {
+            use crate::types::shape::ShapeDrop;
+            h.u8(27);
+            let words = tcx.tys.shape_words(*id);
+            h.u32(words.len() as u32);
+            for &word in words { h.u32(word); }
+            match id.drop {
+                ShapeDrop::None => h.u8(0),
+                ShapeDrop::Glue(ty) => { h.u8(1); type_into(prog, tcx, ty, h, depth + 1); }
+                ShapeDrop::Plan(_, [lo, hi]) => { h.u8(2); h.u32(lo); h.u32(hi); }
+            }
+        }
         TyKind::Bool => h.u8(1),
         TyKind::Char => h.u8(2),
         TyKind::Str => h.u8(3),

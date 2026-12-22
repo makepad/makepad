@@ -1779,7 +1779,9 @@ pub(crate) fn rt_catch_panic(f: u64, data: u64, caught: u64) -> u64 {
 }
 
 rt_fn! {
-pub(super) fn rt_compile(slot: u64) -> u64 {
+/// The lazy entry's host call: `up` is the unit whose stub the call reached (unit.rs binds
+/// each unit's lazy entry to it).
+pub(super) fn rt_compile(slot: u64, up: u64) -> u64 {
     // the program may read errno / GetLastError right after the call this compile interrupts
     // (a stub sits between a failing OS call and the fn that reads its error): the compiler's
     // own OS calls must not change it
@@ -1793,8 +1795,8 @@ pub(super) fn rt_compile(slot: u64) -> u64 {
     // a destructor of the program's thread-locals, first called at thread exit: this thread's
     // compiler thread-locals are gone, so the whole build runs on the owner (only the request
     // touches this thread's state, through try_with)
-    // the unit whose stub called: this thread's (another thread may be in another unit's code)
-    rt_compile_in(cur_unit() as usize, slot)
+    // the unit whose stub called (another thread, or this one, may be in another unit's code)
+    rt_compile_in(up as usize, slot)
 }
 }
 
@@ -1825,9 +1827,10 @@ pub(super) fn rt_compile_in(up: usize, slot: u64) -> u64 {
         }
     });
     // A strict callback must never enter a linker, owner request or wait,
-    // even on an unexpected lazy edge.
+    // even on an unexpected lazy edge. A pooled child arms no realtime closure (its unit is
+    // not the realtime program): its audio thread links on demand rather than failing.
     let u = unsafe { &*(up as *const Unit) };
-    if u.hydrate.pool_bridge().is_some() && (pool_demand::armed_thread()
+    if u.hydrate.pool_bridge().is_some() && !u.aux && (pool_demand::armed_thread()
         || RT_ARMED.load(Ordering::Acquire) != 0 && realtime_thread_entry()) {
         RT_LAZY.fetch_add(1, Ordering::Relaxed);
         return u.hydrate_fail_stub;

@@ -760,7 +760,7 @@ pub(super) unsafe fn publish_prelinked_fused(up: *mut Unit, batch: &mut crate::c
     });
     let t_publish = wall_ns();
     let u = &mut *up;
-    if crate::inspect::patches::has_watchers() {
+    if crate::inspect::patches::has_watchers(u) {
         for s in &batch.slots { crate::inspect::patches::code_installed(u, s.id); }
     }
     let mut need_stub = Vec::with_capacity(counted.len());
@@ -1571,7 +1571,7 @@ pub unsafe fn prelink_startup_report(up: *mut Unit) -> PrelinkReport {
         if let Some(prelink) = prelink.filter(|_| valid) {
             let options = (&*up).prog.session.clone().options.clone();
             let gandalf = crate::borrowck::lazy::gandalf_enabled(&options);
-            let guard_live = options.live && !relax_backend::stats::opt_off(&options, "-guard");
+            let guard_live = live_inline_guards(&options);
             // the program's own files, scanned once for every block (a static's initializer
             // between the blocks may open more: their flags are added before the next block)
             let mut own_files = PrelinkCopyBatch::compute_own_files(&*up, guard_live);

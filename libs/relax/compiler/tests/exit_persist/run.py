@@ -8,6 +8,8 @@
 2. busy: a thread of the program keeps calling functions that were never compiled (each call a
    lazy compile) while main exits. The process ends within a bounded time with code 0 (no wait
    for that thread, its compiles or the background compilers), and the next run is warm.
+"Warm" is what the run linked: on the legacy stores (RELAX_POOL_BACKEND=v1, the default here) by its count
+of hits, on the pool (RELAX_POOL_BACKEND=v2) by a start that had next to nothing to compile (over a hundred when cold).
 Each run owns a process group; it is stopped by group and checked empty."""
 import atexit
 import os
@@ -21,6 +23,7 @@ import time
 
 binary = str(Path(sys.argv[1]).resolve())
 std = str(Path(__file__).resolve().parents[2] / 'std')
+os.environ.setdefault('RELAX_POOL_BACKEND', 'v1')
 owned = []
 
 
@@ -115,6 +118,12 @@ with tempfile.TemporaryDirectory(prefix='relax-exit-persist-') as tmp:
             stop(p)
         t = text(tag)
         assert p.returncode == 0 and 'quick' in t, t[-3000:]
+        if os.environ['RELAX_POOL_BACKEND'] == 'v2':
+            compiled = re.search(r'compiled (\d+) fns', t)
+            cold = re.search(r'compiled (\d+) fns', text('busy-cold')) if tag == 'busy-warm' else None
+            assert 'uses the cache of v1' not in t and compiled and int(compiled.group(1)) <= 5, (tag, compiled and compiled.group(0), t[-3000:])
+            assert not cold or int(cold.group(1)) > 100, 'the cold run compiled ' + cold.group(1)
+            return 0, int(compiled.group(1)), 'relax live: watching' in t
         m = re.search(r'relax cache: (\d+) hits, (\d+) misses', t)
         assert m, t[-3000:]
         hits, misses = int(m.group(1)), int(m.group(2))

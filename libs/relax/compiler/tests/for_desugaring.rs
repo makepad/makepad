@@ -119,3 +119,97 @@ fn array_remaining_elements_drop_on_break() {
     for _n in [DropItem(&drops), DropItem(&drops), DropItem(&drops)] { break; }
     assert_eq!(drops.get(), 3);
 }
+
+#[test]
+fn adapter_state_and_zero_sized_items() {
+    let v = [3u16, 5, 7, 11, 13];
+    let mut it = v.iter().copied().enumerate();
+    assert_eq!(it.next(), Some((0, 3)));
+    assert_eq!(it.next_back(), Some((4, 13)));
+    let mut sum = 0;
+    for (i, n) in it {
+        if i == 2 { continue; }
+        sum += i * n as usize;
+    }
+    assert_eq!(sum, 38);
+
+    let mut data = vec![0u8; 7];
+    for (i, part) in data.chunks_exact_mut(2).enumerate() {
+        for v in part { *v = i as u8 + 1; }
+    }
+    let mut parts = data.chunks_exact(2);
+    assert_eq!(parts.next_back().unwrap(), &[3, 3]);
+    assert_eq!(parts.remainder(), &[0]);
+    let mut digits = 0;
+    for part in parts {
+        for n in part.iter().cloned() { digits = 10 * digits + n as u32; }
+    }
+    assert_eq!(digits, 1122);
+
+    #[repr(align(32))]
+    #[derive(Copy, Clone)]
+    struct Z;
+    let mut z = vec![Z; 7];
+    let mut count = 0;
+    for v in &mut z {
+        assert_eq!((v as *mut Z as usize) % 32, 0);
+        count += 1;
+    }
+    for p in z.chunks_exact(3) { count += p.len(); }
+    assert_eq!(count, 13);
+}
+
+#[test]
+fn chunk_width_survives_the_nonzero_check() {
+    let mut data = [1u32; 17];
+    for k in [1, 2, 3, 5, 17, 18, usize::MAX] {
+        let expected = 17 / k;
+        assert_eq!(data.chunks_exact(k).size_hint(), (expected, Some(expected)));
+        assert_eq!(data.chunks_exact_mut(k).size_hint(), (expected, Some(expected)));
+        let mut steps = 0;
+        for chunk in data.chunks_exact(k) {
+            assert_eq!(chunk.len(), k);
+            steps += 1;
+        }
+        assert_eq!(steps, expected);
+    }
+}
+
+#[test]
+fn inclusive_ranges_at_the_limit() {
+    macro_rules! last {
+        ($t:ty) => {{
+            let mut range = (<$t>::MAX - 2)..=<$t>::MAX;
+            assert_eq!(range.next(), Some(<$t>::MAX - 2));
+            let mut count = 0;
+            for x in range {
+                assert!(x >= <$t>::MAX - 1);
+                count += 1;
+            }
+            assert_eq!(count, 2);
+            let mut exhausted = <$t>::MAX..=<$t>::MAX;
+            assert_eq!(exhausted.next(), Some(<$t>::MAX));
+            for _ in exhausted { panic!("resumed an exhausted iterator"); }
+        }};
+    }
+    last!(i8);
+    last!(u8);
+    last!(i64);
+    last!(u64);
+    last!(i128);
+    last!(u128);
+}
+
+#[test]
+fn cloned_respects_custom_clone() {
+    #[derive(Copy)]
+    struct Item(i32);
+    impl Clone for Item {
+        fn clone(&self) -> Self { Self(self.0 + 1) }
+    }
+    let mut sum = 0;
+    let data = [Item(3), Item(4)];
+    for n in data.iter().cloned() { sum += n.0; }
+    for n in data.iter().copied() { sum += n.0; }
+    assert_eq!(sum, 16);
+}

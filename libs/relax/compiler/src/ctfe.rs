@@ -542,7 +542,9 @@ pub fn same_value(u: &mut Unit, t: TyId, a: u64, b: u64, depth: u32) -> bool {
                 Some(v) => v.fields.clone(),
                 None => return true,
             };
-            for fi in 0..fields.len() {
+            // (the value of a OnceLock both sides leave incomplete is uninitialized: only its state compares)
+            let incomplete = !adt.is_enum && is_incomplete_once_lock(u, d, &l, a) && is_incomplete_once_lock(u, d, &l, b);
+            for fi in 0..if incomplete { 1 } else { fields.len() } {
                 let ft = u.tcx.field_ty(&u.prog, crate::tcx::TypingEnv::fully_monomorphized(&u.prog), d, vi as u32, fi as u32, u.tcx.tys.list(args));
                 let off = if adt.is_enum { l.variant_fields.get(vi).and_then(|v| v.get(fi)).copied() } else { l.fields.get(fi).copied() };
                 let off = match off {

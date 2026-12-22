@@ -603,7 +603,8 @@ unsafe fn apply_candidate(up: *mut Unit, edits: &[Edit], pre: Vec<Option<Result<
             defs.extend(u.prog.defs.iter().enumerate().filter(|(_, d)| d.kind == DefKind::Trait && olds.contains(&d.file))
                 .map(|(i, _)| DefId(i as u32)));
         }
-        match pool_bind_affected(u, &olds, &defs, names, impls) {
+        let layout = edit.changes.iter().any(|c| matches!(c, Change::Layout(_)));
+        match pool_bind_affected(u, &olds, &defs, names, impls, layout) {
             Ok(PoolBindings::Bound(roots)) => structural = roots,
             Ok(PoolBindings::NeedSlots(slots)) => {
                 if let Some(missing) = missing {

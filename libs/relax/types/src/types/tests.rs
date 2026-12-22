@@ -247,3 +247,11 @@ fn replacement_cache_distinguishes_the_same_type_at_different_depths() {
     let expected = tys.intern(TyKind::Tuple(tys.mk_list(&[shifted, tys.intern(TyKind::FnPtr(tys.mk_list(&[replaced, replaced]), tys.unit, FnHeader::RUST, 0))])));
     assert_eq!(result, expected);
 }
+
+#[test]
+fn a_type_of_another_table_panics_instead_of_reading_an_unmade_chunk() {
+    let tys = Types::new();
+    let other = TyId((7 << CHUNK_BITS) as u32 | 0x97);
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| *tys.kind(other))).is_err());
+    assert!(*tys.kind(tys.u32_) == TyKind::Int(crate::program::Prim::U32));
+}

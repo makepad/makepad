@@ -7,13 +7,14 @@
 //!   - a congruence per variable (`x % m == r`),
 //!   - the set of variables known nonzero (a signed `x != 0` is no single interval),
 //!   - exact equations (`dst = a + b`, `dst = k * a + c`, `dst = a * b`, `dst = a / k`) for the
-//!     two lemmas a difference graph cannot see: `k * (len / k)`-style strides and
-//!     `i * cols + j < rows * cols` rectangles.
+//!     lemmas a difference graph cannot see: `k * (len / k)`-style strides, `i * cols + j < rows *
+//!     cols` rectangles, and sums whose equations cancel (`(start + n) - start == n`, `linear_upper`).
 //! Every operation is deterministic (ordered maps), every bound past `±2^120` is infinite, and
 //! a failed proof is `Unknown`: the domain never claims what it cannot show.
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct VarId(pub u32);
@@ -166,12 +167,14 @@ impl ExactOp {
         }
     }
 
-    fn mentions(self, v: VarId) -> bool {
+    fn operands(self) -> [Option<VarId>; 2] {
         match self {
-            Self::Add { dst, a, b } | Self::Sub { dst, a, b } | Self::Mul { dst, a, b } => dst == v || a == v || b == v,
-            Self::Affine { dst, a, .. } | Self::DivConst { dst, a, .. } => dst == v || a == v,
+            Self::Add { a, b, .. } | Self::Sub { a, b, .. } | Self::Mul { a, b, .. } => [Some(a), Some(b)],
+            Self::Affine { a, .. } | Self::DivConst { a, .. } => [Some(a), None],
         }
     }
+
+    fn mentions(self, v: VarId) -> bool { self.dst() == v || self.operands().contains(&Some(v)) }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -203,17 +206,26 @@ impl Lin {
     }
 }
 
+/// `sum(k * v) + k`, no coefficient zero.
+struct Linear { terms: BTreeMap<VarId, i128>, k: i128 }
+
 /// How many hops the difference graph search follows: the transitive chains contracts state
 /// (`i < len <= total <= buf.len()`) are short, and the bound keeps a query cheap.
+/// An edge between two values a constant apart is no hop (`RangeState::exact`).
 const HOPS: usize = 4;
+
+/// How many equations deep `linear_upper` spells a variable out: an equation further from every
+/// variable still in use proves nothing.
+pub const DEPTH: u32 = 4;
 
 /// One program point's facts. `Default` is the state that knows nothing (and is reachable).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RangeState {
     /// The point is unreachable: its facts contradict each other.
     bottom: bool,
-    /// What a variable's type allows, kept across kills: the widening limit.
-    types: BTreeMap<VarId, Interval>,
+    /// What a variable's type allows, kept across kills: the widening limit. Every state of a
+    /// body shares the one table.
+    types: Arc<BTreeMap<VarId, Interval>>,
     intervals: BTreeMap<VarId, Interval>,
     /// `u -> v -> c`: `u - v <= c`.
     diff: BTreeMap<VarId, BTreeMap<VarId, i128>>,
@@ -225,11 +237,16 @@ pub struct RangeState {
 impl RangeState {
     pub fn bottom() -> Self { Self { bottom: true, ..Self::default() } }
 
+    /// How many facts the state holds.
+    pub fn facts(&self) -> usize {
+        self.intervals.len() + self.diff.values().map(BTreeMap::len).sum::<usize>() + self.cong.len() + self.nonzero.len() + self.ops.len()
+    }
+
     pub fn is_bottom(&self) -> bool { self.bottom }
 
     /// Declare the type range of `v`; it holds at every point and bounds widening.
     pub fn declare(&mut self, v: VarId, ty: Interval) {
-        self.types.insert(v, ty);
+        Arc::make_mut(&mut self.types).insert(v, ty);
     }
 
     pub fn interval(&self, v: VarId) -> Interval {
@@ -254,27 +271,69 @@ impl RangeState {
         self.ops.iter().copied().filter(move |o| o.dst() == v)
     }
 
+    /// The variables one equation away from the `live` ones: the operands of a live result, and one
+    /// result of each expression over live operands (a bound on `rows * cols` also bounds the next
+    /// product of the two).
+    pub fn equated(&self, live: &BTreeSet<VarId>) -> Vec<VarId> {
+        let mut out = Vec::new();
+        let mut named = BTreeSet::new();
+        for op in &self.ops {
+            let operands = || op.operands().into_iter().flatten();
+            if live.contains(&op.dst()) {
+                named.insert(op.with_dst(VarId(0)));
+                out.extend(operands());
+            } else if operands().all(|v| live.contains(&v)) && named.insert(op.with_dst(VarId(0))) {
+                out.push(op.dst());
+            }
+        }
+        out
+    }
+
     /// Forget everything about `v` but its type; the edges through `v` are closed first, so
     /// `a - v <= c1` and `v - b <= c2` leave `a - b <= c1 + c2`.
     pub fn kill(&mut self, v: VarId) {
-        let outs: Vec<(VarId, i128)> = self.diff.get(&v).map(|e| e.iter().map(|(&b, &c)| (b, c)).collect()).unwrap_or_default();
-        if !outs.is_empty() {
-            let ins: Vec<(VarId, i128)> = self.diff.iter().filter_map(|(&a, e)| e.get(&v).map(|&c| (a, c))).collect();
-            for &(a, c1) in &ins {
-                for &(b, c2) in &outs {
-                    if a == b || a == v || b == v { continue; }
-                    let e = self.diff.entry(a).or_default().entry(b).or_insert(POS_INF);
-                    *e = (*e).min(add_up(c1, c2));
-                }
-            }
-        }
+        self.unlink(v);
         self.intervals.remove(&v);
         self.cong.remove(&v);
         self.nonzero.remove(&v);
-        self.diff.remove(&v);
-        for edges in self.diff.values_mut() { edges.remove(&v); }
-        self.diff.retain(|_, e| !e.is_empty());
         self.ops.retain(|o| !o.mentions(v));
+    }
+
+    /// Forget every variable but the `live` ones, as `kill` does.
+    pub fn retain(&mut self, live: impl Fn(VarId) -> bool) {
+        let dead: BTreeSet<VarId> = self.diff.iter().flat_map(|(&u, e)| std::iter::once(u).chain(e.keys().copied()))
+            .filter(|&v| !live(v)).collect();
+        for v in dead { self.unlink(v); }
+        self.intervals.retain(|&v, _| live(v));
+        self.cong.retain(|&v, _| live(v));
+        self.nonzero.retain(|&v| live(v));
+        self.ops.retain(|o| live(o.dst()) && o.operands().into_iter().flatten().all(&live));
+    }
+
+    /// Whether the edge `u - v <= c` holds with equality. Values a constant apart are linked, not
+    /// given each other's edges: `n` of them have `n` links, where a copy of every edge has `n * n`.
+    fn exact(&self, u: VarId, v: VarId, c: i128) -> bool {
+        self.diff.get(&v).and_then(|e| e.get(&u)) == Some(&-c)
+    }
+
+    /// Take `v` out of the difference graph, the paths through it closed.
+    fn unlink(&mut self, v: VarId) {
+        let outs = self.diff.remove(&v).unwrap_or_default();
+        let ins: Vec<(VarId, i128)> = self.diff.iter_mut().filter_map(|(&a, e)| Some((a, e.remove(&v)?))).collect();
+        let mut close = |a: VarId, b: VarId, c: i128| if a != b && c < POS_INF {
+            let e = self.diff.entry(a).or_default().entry(b).or_insert(c);
+            *e = (*e).min(c);
+        };
+        // a value a constant away takes the edges over
+        if let Some(&(twin, back)) = ins.iter().find(|(a, c)| outs.get(a) == Some(&-c)) {
+            for (&b, &c) in &outs { close(twin, b, add_up(c, back)); }
+            for &(a, c) in &ins { close(a, twin, add_up(c, -back)); }
+        } else {
+            for &(a, c1) in &ins {
+                for (&b, &c2) in &outs { close(a, b, add_up(c1, c2)); }
+            }
+        }
+        self.diff.retain(|_, e| !e.is_empty());
     }
 
     /// Narrow `v` to `iv`; an empty result makes the point unreachable.
@@ -342,7 +401,8 @@ impl RangeState {
 
     /// Compute shortest paths of at most `hops` edges from `u` into `best`, returning
     /// `min_{x in best}(best[x] + hi(x))` so any target `v` can be queried in O(log V).
-    /// Each hop visits every node at most once, avoiding exponential blowup on diamond graphs.
+    /// Each hop visits every node at most once, avoiding exponential blowup on diamond graphs, and
+    /// takes in the nodes an exact edge links to the ones it reached.
     fn upper_paths_from(&self, u: VarId, hops: usize, best: &mut BTreeMap<VarId, i128>) -> i128 {
         best.clear();
         best.insert(u, 0);
@@ -351,7 +411,10 @@ impl RangeState {
         let mut next_nodes = BTreeSet::new();
         for _ in 0..hops {
             next_nodes.clear();
-            for (w, d) in frontier.drain(..) {
+            let mut at = 0;
+            let mut linked: BTreeSet<VarId> = frontier.iter().map(|f| f.0).collect();
+            while let Some(&(w, d)) = frontier.get(at) {
+                at += 1;
                 if best.get(&w).is_some_and(|&b| b < d) { continue; }
                 let Some(edges) = self.diff.get(&w) else { continue };
                 for (&x, &c) in edges {
@@ -359,10 +422,11 @@ impl RangeState {
                     if best.get(&x).is_some_and(|&b| b <= nd) { continue; }
                     best.insert(x, nd);
                     min_hi = min_hi.min(add_up(nd, self.interval(x).hi));
-                    next_nodes.insert(x);
+                    if self.exact(w, x, c) && linked.insert(x) { frontier.push((x, nd)); } else { next_nodes.insert(x); }
                 }
             }
             if next_nodes.is_empty() { break; }
+            frontier.clear();
             frontier.extend(next_nodes.iter().map(|&x| (x, best[&x])));
         }
         min_hi
@@ -464,6 +528,105 @@ impl RangeState {
         hi
     }
 
+    /// The variables a constant away from `v` by the graph's own edges, `v` among them, in order:
+    /// `(x, c)` says `v = x + c`.
+    fn linked(&self, v: VarId) -> Vec<(VarId, i128)> {
+        let mut class = BTreeMap::from([(v, 0)]);
+        let mut todo = vec![(v, 0)];
+        while let Some((x, k)) = todo.pop() {
+            for (&y, &c) in self.diff.get(&x).into_iter().flatten() {
+                if finite(k + c) && self.exact(x, y, c) && !class.contains_key(&y) {
+                    class.insert(y, k + c);
+                    todo.push((y, k + c));
+                }
+            }
+        }
+        class.into_iter().collect()
+    }
+
+    /// Add `k * v` to `sum`, `v` spelled out through its sums, differences and constant multiples.
+    fn expand(&self, v: VarId, k: i128, depth: u32, sum: &mut Linear) -> Option<()> {
+        let class = self.linked(v);
+        if let Some(c) = class.iter().find_map(|&(x, off)| Some(self.interval(x).as_const()? + off)) {
+            sum.k = sum.k.checked_add(k.checked_mul(c)?)?;
+            return Some(());
+        }
+        let within = |v: VarId| class.binary_search_by_key(&v, |x| x.0).is_ok();
+        if depth > 0 {
+            for &(x, off) in &class {
+                for op in self.ops_of(x) {
+                    let (a, ka, rest, c) = match op {
+                        ExactOp::Add { a, b, .. } => (a, k, Some((b, k)), 0),
+                        ExactOp::Sub { a, b, .. } => (a, k, Some((b, k.checked_neg()?)), 0),
+                        ExactOp::Affine { a, k: by, c, .. } => (a, k.checked_mul(by)?, None, k.checked_mul(c)?),
+                        ExactOp::Mul { .. } | ExactOp::DivConst { .. } => continue,
+                    };
+                    if within(a) || rest.is_some_and(|(b, _)| within(b)) { continue; }
+                    sum.k = sum.k.checked_add(c)?.checked_add(k.checked_mul(off)?)?;
+                    self.expand(a, ka, depth - 1, sum)?;
+                    if let Some((b, kb)) = rest { self.expand(b, kb, depth - 1, sum)?; }
+                    return Some(());
+                }
+            }
+        }
+        // one name for the whole class, so equal terms cancel
+        let (name, off) = class[0];
+        sum.k = sum.k.checked_add(k.checked_mul(off)?)?;
+        let at = sum.terms.entry(name).or_insert(0);
+        *at = at.checked_add(k)?;
+        if *at == 0 { sum.terms.remove(&name); }
+        Some(())
+    }
+
+    /// The least upper bound the intervals give `sum`.
+    fn sum_upper(&self, sum: &Linear) -> i128 {
+        let mut out = sum.k;
+        for (&v, &k) in &sum.terms {
+            let i = self.interval(v);
+            let end = if k > 0 { i.hi } else { i.lo };
+            if !finite(end) { return POS_INF; }
+            let Some(term) = end.checked_mul(k) else { return POS_INF };
+            out = add_up(out, term);
+        }
+        out
+    }
+
+    /// The least upper bound of `a - b` in linear arithmetic: both spelled out through the exact
+    /// equations, the terms cancelled, and what is left bounded by the intervals after taking off
+    /// at most one known difference `u - v <= c`, spelled out too. So `n <= len - at` bounds
+    /// `at + n` by `len`, which no path of differences shows.
+    pub fn linear_upper(&self, a: Lin, b: Lin) -> i128 {
+        let spell = |u: Option<VarId>, v: Option<VarId>, k: i128| {
+            let mut sum = Linear { terms: BTreeMap::new(), k };
+            if let Some(u) = u { self.expand(u, 1, DEPTH, &mut sum)?; }
+            if let Some(v) = v { self.expand(v, -1, DEPTH, &mut sum)?; }
+            Some(sum)
+        };
+        let defined = |v: VarId| self.linked(v).into_iter().any(|(x, _)| self.ops_of(x).next().is_some());
+        // without an equation of its own a difference is the graph's to bound
+        if !finite(a.k) || !finite(b.k) || ![a.var, b.var].into_iter().flatten().any(defined) { return POS_INF; }
+        let Some(goal) = spell(a.var, b.var, a.k - b.k) else { return POS_INF };
+        let mut out = self.sum_upper(&goal);
+        for (&u, edges) in &self.diff {
+            let sum = defined(u);
+            for (&v, &c) in edges {
+                // a plain difference is the graph's to follow
+                if !finite(c) || !sum && !defined(v) { continue; }
+                let Some(mut left) = spell(Some(u), Some(v), 0) else { continue };
+                // goal = (u - v) + left
+                for k in left.terms.values_mut() { *k = -*k; }
+                left.k = goal.k - left.k;
+                for (&v, &k) in &goal.terms {
+                    let at = left.terms.entry(v).or_insert(0);
+                    *at = at.saturating_add(k);
+                }
+                left.terms.retain(|_, k| *k != 0);
+                out = out.min(add_up(self.sum_upper(&left), c));
+            }
+        }
+        out
+    }
+
     /// The least upper bound of `a - b`.
     pub fn upper(&self, a: Lin, b: Lin) -> i128 {
         if !finite(a.k) || !finite(b.k) { return POS_INF; }
@@ -482,6 +645,13 @@ impl RangeState {
     pub fn prove_cmp(&self, a: Lin, op: Cmp, b: Lin) -> ProveResult {
         if self.bottom { return ProveResult::Proven; }
         let (up, lo) = (self.upper(a, b), self.lower(a, b));
+        let result = self.compare(a, op, b, up, lo);
+        if result != ProveResult::Unknown { return result; }
+        self.compare(a, op, b, up.min(self.linear_upper(a, b)), lo.max(neg(self.linear_upper(b, a))))
+    }
+
+    /// `a op b`, when `lo <= a - b <= up`.
+    fn compare(&self, a: Lin, op: Cmp, b: Lin, up: i128, lo: i128) -> ProveResult {
         let result = |yes: bool, no: bool| if yes { ProveResult::Proven } else if no { ProveResult::Refuted } else { ProveResult::Unknown };
         match op {
             Cmp::Lt => result(up <= -1, lo >= 0),
@@ -513,6 +683,17 @@ impl RangeState {
         }
     }
 
+    /// What is known of `v = a - b` bounds how far `a` and `b` are apart.
+    fn bound_operands(&mut self, v: VarId) {
+        if self.bottom { return; }
+        let iv = self.interval(v);
+        let subs: Vec<_> = self.ops_of(v).filter_map(|op| match op { ExactOp::Sub { a, b, .. } => Some((a, b)), _ => None }).collect();
+        for (a, b) in subs {
+            if finite(iv.hi) { self.add_diff(a, b, iv.hi); }
+            if finite(iv.lo) { self.add_diff(b, a, -iv.lo); }
+        }
+    }
+
     /// Assume `a op b`.
     pub fn assume(&mut self, a: Lin, op: Cmp, b: Lin) {
         if self.bottom || !finite(a.k) || !finite(b.k) { return; }
@@ -527,8 +708,8 @@ impl RangeState {
                 Cmp::Eq => { self.add_diff(u, v, k); self.add_diff(v, u, -k); }
                 Cmp::Ne => {}
             },
-            (Some(u), None) => self.assume_var_const(u, op, k),
-            (None, Some(v)) => self.assume_var_const(v, op.swap(), -k),
+            (Some(u), None) => { self.assume_var_const(u, op, k); self.bound_operands(u); }
+            (None, Some(v)) => { self.assume_var_const(v, op.swap(), -k); self.bound_operands(v); }
             (None, None) => {
                 let holds = match op { Cmp::Lt => 0 < k, Cmp::Le => 0 <= k, Cmp::Gt => 0 > k, Cmp::Ge => 0 >= k, Cmp::Eq => k == 0, Cmp::Ne => k != 0 };
                 if !holds { *self = Self::bottom(); }
@@ -574,13 +755,14 @@ impl RangeState {
         self.add_diff(src, dst, 0);
     }
 
-    /// Copy `src`'s facts onto `dst = src + k` (its graph edges, its interval and congruence).
+    /// Copy `src`'s facts onto `dst = src + k` (its graph edges but the exact ones, which the
+    /// caller's link to `src` leads to, its interval and congruence).
     fn take_facts(&mut self, dst: VarId, src: VarId, k: i128) {
         let iv = self.interval(src).shift(k);
         let c = self.congruence(src).shifted(k);
         let nz = k == 0 && self.is_nonzero(src);
-        let out: Vec<(VarId, i128)> = self.diff.get(&src).map(|e| e.iter().map(|(&w, &c)| (w, c)).collect()).unwrap_or_default();
-        let into: Vec<(VarId, i128)> = self.diff.iter().filter_map(|(&w, e)| e.get(&src).map(|&c| (w, c))).collect();
+        let out: Vec<(VarId, i128)> = self.diff.get(&src).map(|e| e.iter().map(|(&w, &c)| (w, c)).filter(|&(w, c)| !self.exact(src, w, c)).collect()).unwrap_or_default();
+        let into: Vec<(VarId, i128)> = self.diff.iter().filter_map(|(&w, e)| e.get(&src).map(|&c| (w, c))).filter(|&(w, c)| !self.exact(w, src, c)).collect();
         self.meet_interval(dst, iv);
         if c != Congruence::TOP { self.cong.insert(dst, c); }
         if nz { self.nonzero.insert(dst); }
@@ -596,8 +778,10 @@ impl RangeState {
 
     // A predicate and its MIR evaluation may compute the same expression at
     // different sites. kill() removes its equation on any operand write.
+    // A constant's interval says all there is to say.
     fn record(&mut self, op: ExactOp) {
         let dst = op.dst();
+        if self.interval(dst).as_const().is_some() { return; }
         if let Some(other) = self.ops.iter().copied().find(|o| o.dst() != dst && o.with_dst(dst) == op) {
             self.add_diff(dst, other.dst(), 0);
             self.add_diff(other.dst(), dst, 0);
@@ -618,12 +802,14 @@ impl RangeState {
         self.take_facts(dst, src, k);
         self.add_diff(dst, src, k);
         self.add_diff(src, dst, -k);
+        // A step from a value that is itself `s * a + c` is one more equation about `a`: the edges
+        // above say what it is to `src`, and `n` steps leave `n` equations, not one per pair.
+        if affine.is_empty() && self.interval(src).lo >= 0 && k > 0 { self.record(ExactOp::Affine { dst, a: src, k: 1, c: k }); }
         for op in affine {
             if let ExactOp::Affine { a, k: s, c, .. } = op {
                 if finite(c + k) { self.record(ExactOp::Affine { dst, a, k: s, c: c + k }); }
             }
         }
-        if self.interval(src).lo >= 0 && k > 0 { self.record(ExactOp::Affine { dst, a: src, k: 1, c: k }); }
     }
 
     /// `v` becomes `v + k`: every fact about it shifts, equations about it no longer hold.
@@ -760,9 +946,9 @@ impl RangeState {
         if self.bottom { return o.clone(); }
         if o.bottom { return self.clone(); }
         let mut out = Self::default();
-        for (&v, &ty) in &self.types {
-            if let Some(&other) = o.types.get(&v) { out.types.insert(v, ty.join(other)); }
-        }
+        out.types = if self.types == o.types { self.types.clone() } else {
+            Arc::new(self.types.iter().filter_map(|(&v, &ty)| Some((v, ty.join(*o.types.get(&v)?)))).collect())
+        };
         let vars: BTreeSet<VarId> = self.intervals.keys().chain(o.intervals.keys()).copied().collect();
         for v in vars {
             let j = self.interval(v).join(o.interval(v));
@@ -1084,6 +1270,83 @@ mod tests {
         assert_eq!(Interval::of_int(8, false), Interval::new(0, 255));
         assert_eq!(Interval::of_int(8, true), Interval::new(-128, 127));
         assert_eq!(Interval::new(-7, 9).div_const(2).lo <= -3, true);
+    }
+
+    #[test]
+    fn range_domain_sums_cancel_across_equations() {
+        let v = |x| Lin::var(x);
+        let [start, n, end, len, back, room] = [0, 1, 2, 3, 4, 5].map(VarId);
+        // end = start + n: end - start == n, through a copy of `end` too
+        let mut s = st(&[start, n, end, len, back, room]);
+        s.assign_add(end, start, n);
+        s.assign_copy(len, end);
+        s.assign_sub(back, len, start);
+        assert_eq!(s.prove_cmp(v(back), Cmp::Eq, v(n)), ProveResult::Proven);
+        assert_eq!(s.prove_cmp(v(back), Cmp::Lt, v(n)), ProveResult::Refuted);
+        // back = len - start is one byte: `start` is below `len`
+        let mut s = st(&[start, n, end, len, back, room]);
+        s.assign_sub(back, len, start);
+        assert_eq!(s.prove_cmp(v(start), Cmp::Lt, v(len)), ProveResult::Unknown);
+        s.assume(v(back), Cmp::Eq, Lin::constant(1));
+        assert_eq!(s.prove_cmp(v(start), Cmp::Lt, v(len)), ProveResult::Proven);
+        // room = len - start, n <= room: start + n <= len, and one more does not fit
+        let mut s = st(&[start, n, end, len, back, room]);
+        s.assign_sub(room, len, start);
+        s.assume(v(n), Cmp::Le, v(room));
+        s.assign_add(end, start, n);
+        assert_eq!(s.prove_cmp(v(end), Cmp::Le, v(len)), ProveResult::Proven);
+        assert_eq!(s.prove_cmp(v(end), Cmp::Lt, v(len)), ProveResult::Unknown);
+        assert!(s.linear_upper(v(end), Lin::constant(0)) <= USIZE.hi, "the sum fits its type");
+        // a changed operand takes the equation with it
+        s.assign_add_const(start, start, 1);
+        assert_eq!(s.prove_cmp(v(end), Cmp::Le, v(len)), ProveResult::Unknown);
+        assert!(!s.is_bottom());
+    }
+
+    /// Whatever the linear rule claims holds for every small assignment that meets the facts.
+    #[test]
+    fn range_domain_linear_bounds_are_sound() {
+        let [a, b, c, sum, diff] = [0, 1, 2, 3, 4].map(VarId);
+        for slack in -2..=2 {
+            let mut s = RangeState::default();
+            for x in [a, b, c] { s.declare(x, Interval::new(0, 4)); }
+            s.assign_add(sum, a, b);
+            s.assign_sub(diff, c, a);
+            s.assume(Lin::var(b), Cmp::Le, Lin::var(diff).plus(slack));
+            for (x, y) in [(sum, c), (c, sum), (diff, b), (b, diff), (sum, diff), (diff, sum)] {
+                let bound = s.linear_upper(Lin::var(x), Lin::var(y));
+                for (va, vb, vc) in (0..125).map(|i| (i % 5, i / 5 % 5, i / 25)) {
+                    let value = |v| [va, vb, vc, va + vb, vc - va][(v as VarId).0 as usize];
+                    if value(b) <= value(diff) + slack { assert!(value(x) - value(y) <= bound, "{x:?} - {y:?} <= {bound} at {va} {vb} {vc}"); }
+                }
+            }
+        }
+    }
+
+    /// An offset moved on step by step names its start, not every value on the way.
+    #[test]
+    fn range_domain_repeated_steps_stay_linear() {
+        let vars: Vec<VarId> = (0..200).map(VarId).collect();
+        let mut s = st(&vars);
+        s.assume(Lin::var(vars[0]), Cmp::Le, Lin::constant(1 << 20));
+        for w in vars.windows(2) { s.assign_add_const(w[1], w[0], 1); }
+        assert_eq!(s.ops.len(), 199);
+        s.retain(|v| v == vars[0] || v == vars[199]);
+        assert!(s.facts() < 10, "{} facts of two variables", s.facts());
+        assert_eq!(s.prove_cmp(Lin::var(vars[199]), Cmp::Eq, Lin::var(vars[0]).plus(199)), ProveResult::Proven);
+        // so do copies, whose links survive the loss of any of them, with what bounds one of them
+        let mut e = st(&vars);
+        for w in vars[..199].windows(2) { e.assign_copy(w[1], w[0]); }
+        e.assume(Lin::var(vars[50]), Cmp::Lt, Lin::var(vars[199]));
+        assert!(e.facts() < 1000, "{} facts", e.facts());
+        assert_eq!(lt(&e, vars[150], vars[199]), ProveResult::Proven);
+        e.retain(|v| v.0 % 100 == 99);
+        assert_eq!(lt(&e, vars[99], vars[199]), ProveResult::Proven);
+        assert!(e.facts() < 10, "{} facts of two variables", e.facts());
+        let mut c = RangeState::default();
+        c.assign_const(vars[0], 8);
+        for w in vars.windows(2) { c.assign_add_const(w[1], w[0], 1); }
+        assert_eq!((c.ops.len(), c.interval(vars[199]).as_const()), (0, Some(207)));
     }
 
     #[test]

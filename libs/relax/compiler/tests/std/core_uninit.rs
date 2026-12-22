@@ -45,3 +45,43 @@ fn a02_rc_and_box() {
     let a = unsafe { Arc::<u8>::new_zeroed().assume_init() };
     println!("| arc zeroed one {}", a);
 }
+
+#[test]
+fn a03_wrappers_preserve_ownership_and_metadata() {
+    use std::{cell::Cell, mem::ManuallyDrop, ptr::NonNull};
+    struct Count<'a>(&'a Cell<u32>, u32);
+    impl Drop for Count<'_> {
+        fn drop(&mut self) { self.0.set(self.0.get() * 10 + self.1); }
+    }
+
+    let order = Cell::new(0);
+    let slot = Cell::new(Count(&order, 1));
+    slot.set(Count(&order, 2));
+    let mut x = MaybeUninit::uninit();
+    x.write(slot.into_inner());
+    // SAFETY: the two values are initialized and dropped exactly once.
+    unsafe {
+        x.assume_init_drop();
+        let mut y = ManuallyDrop::new(Count(&order, 3));
+        drop(ManuallyDrop::take(&mut y));
+    }
+    assert_eq!(order.get(), 123);
+    let mut a = [11u16, 22, 33, 44];
+    let p = NonNull::from_mut(&mut a[..]);
+    // SAFETY: round-trip within the allocation before using the slice.
+    unsafe {
+        let mut q = p.byte_add(2).byte_offset(-2);
+        assert_eq!(q.as_ref().len(), 4);
+        q.as_mut()[1] = 77;
+    }
+    assert_eq!(a, [11, 77, 33, 44]);
+    let boxed = Box::new(a) as Box<[u16]>;
+    let raw = Box::into_raw(boxed);
+    // SAFETY: ownership of the same allocation is restored once, with its length.
+    let again = unsafe { Box::from_raw(raw) };
+    assert_eq!(&*again, &a[..]);
+    let big = MaybeUninit::new([91u64; 32]);
+    // SAFETY: new initialized every element of the array.
+    assert_eq!(unsafe { big.assume_init() }[31], 91);
+    println!("| wrappers {} {:?}", order.get(), again);
+}

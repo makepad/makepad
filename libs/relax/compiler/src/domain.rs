@@ -207,16 +207,41 @@ pub(crate) fn select(base: u64) -> u64 {
     }
 }
 
+/// Where a thread is: its static block and its heap. A thread can name a block and be in no heap
+/// (a new native thread names the default block, which can be the running app's own), so a scope
+/// that switches puts back both as it found them. `select` of the block alone would leave such a
+/// thread inside the app's heap with no registration for the app's teardown to wait for.
+#[derive(Clone, Copy)]
+pub(crate) struct Place {
+    base: u64,
+    heap: *const (),
+}
+
+impl Place {
+    pub(crate) fn here() -> Self {
+        Self { base: current(), heap: crate::zone_alloc::domain::current() }
+    }
+
+    pub(crate) fn put_back(self) {
+        // SAFETY: the block is this thread's own, live, and its first word is the base. `heap` is
+        // what this thread was in: its record is never freed, and one that went takes no thread in.
+        unsafe {
+            *(crate::jit::tls_block() as *mut u64) = self.base;
+            crate::zone_alloc::domain::restore(self.heap);
+        }
+    }
+}
+
 struct ThreadRegistration {
     base: u64,
-    previous: u64,
+    previous: Place,
     token: u64,
     _thread: std::marker::PhantomData<*mut ()>,
 }
 
 impl Drop for ThreadRegistration {
     fn drop(&mut self) {
-        if current() != self.previous { select(self.previous); }
+        self.previous.put_back();
         if self.token != 0 {
             let t = unsafe { crate::domain_threads::data(crate::jit::tls_block()) };
             t.registrations.retain(|&r| r != (self.base, self.token));
@@ -227,7 +252,7 @@ impl Drop for ThreadRegistration {
 
 /// An initializer borrows the compiler thread. Its scope owns only a registration it added.
 pub(crate) fn enter_initializer(base: u64, previous: u64) -> impl Drop {
-    let scope = ThreadRegistration { base, previous, token: register_current(base), _thread: std::marker::PhantomData };
+    let scope = ThreadRegistration { base, previous: Place { base: previous, ..Place::here() }, token: register_current(base), _thread: std::marker::PhantomData };
     if base != previous { select(base); }
     scope
 }
@@ -456,18 +481,18 @@ impl Callback {
     }
 
     fn invoke<R>(self, cleanup: bool, f: impl FnOnce() -> R) -> Option<R> {
-        let token = {
+        let (token, unit) = {
             let mut ds = domains();
-            let d = ds.iter_mut().find(|d| d.info.base == self.base && d.started == self.started)?;
+            let d = ds.iter_mut().find(|d| d.info.id == self.id && d.info.base == self.base && d.started == self.started)?;
             if d.info.id == 0 { drop(ds); return crate::jit::guarded(f); }
             if d.reclaiming || !cleanup && (d.cancel || !matches!(d.info.state, DomainState::Running)) { return None; }
             let token = NEXT_THREAD.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             d.threads.push(DomainThread::new(token, "host callback".into(), crate::inspect::threads::self_os_id(), crate::os::thread::current()));
-            token
+            (token, d.owned.as_mut().map(|o| &raw mut *o.unit))
         };
         // (under a recovery point: a run's end that comes while it is in the program's code ends
         // the call, None, instead of leaving the thread in the ended code with what it holds)
-        crate::jit::domain_callback(self.base, token, || crate::jit::guarded(f))
+        crate::jit::domain_callback(self.base, token, unit, || crate::jit::guarded(f))
     }
 }
 
@@ -488,16 +513,15 @@ pub extern "C" fn relax_domain_name(name: *const u8) {
 pub extern "C" fn thread_finished(base: u64, token: u64) {
     crate::jit::host_boundary("thread_finished", move || {
         if token == 0 { return; }
-        let id = {
-            let mut ds = domains();
-            let Some(d) = ds.iter_mut().find(|d| d.info.base == base) else { return };
-            d.threads.retain(|e| e.token != token);
-            // The host can shut down the linker once stop returns. A program
-            // TLS destructor can still enter a lazy slot after main returns.
-            if token == d.main { d.thread_done = true; }
-            d.info.id
-        };
-        teardown(id);
+        let mut ds = domains();
+        let Some(d) = ds.iter_mut().find(|d| d.info.base == base) else { return };
+        let Some(i) = d.threads.iter().position(|e| e.token == token) else { return };
+        d.threads.remove(i);
+        // The host can shut down the linker once stop returns. A program
+        // TLS destructor can still enter a lazy slot after main returns.
+        if token == d.main { d.thread_done = true; }
+        let id = d.info.id;
+        teardown(ds, id);
         CHANGED.notify_all();
     })
 }
@@ -878,7 +902,18 @@ pub type Around = std::sync::Arc<dyn Fn(&mut dyn FnMut()) + Send + Sync>;
 pub enum TestTarget { Lib, Bin(String), Integration(String) }
 
 impl TestTarget {
-    fn select(&self, flags: &mut Vec<String>) -> &'static str {
+    fn select(&self, flags: &mut Vec<String>) -> Result<String, String> {
+        // The resolver takes the profile separately from the target flags.
+        // A resident can load different profiles in the same process.
+        let mut profile = None;
+        let mut args = std::mem::take(flags).into_iter();
+        while let Some(flag) = args.next() {
+            let name = if flag == "--profile" { args.next().unwrap_or_default() }
+                else if let Some(name) = flag.strip_prefix("--profile=") { name.to_string() }
+                else { flags.push(flag); continue };
+            if name.is_empty() || name.starts_with('-') { return Err("--profile needs a value".into()); }
+            if profile.replace(name).is_some() { return Err("duplicate test profile".into()); }
+        }
         match self {
             Self::Lib => {
                 if !flags.iter().any(|a| a == "--lib") { flags.push("--lib".into()); }
@@ -887,7 +922,7 @@ impl TestTarget {
             Self::Bin(name) => flags.extend(["--bins".into(), "--bin".into(), name.clone()]),
             Self::Integration(name) => flags.extend(["--test".into(), name.clone()]),
         }
-        "test"
+        Ok(profile.unwrap_or_else(|| "test".into()))
     }
 
     fn accepts(&self, root: &crate::crates::CrateUnit) -> bool {
@@ -1188,8 +1223,14 @@ impl DomainArgv {
     }
 }
 
+/// Resident apps retain their last result. A lease keeps it until the last
+/// host handle and the last compiler registration have both gone away.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum History { Resident, Lease, Released }
+
 struct Domain {
     info: DomainInfo,
+    history: History,
     started: std::time::Instant,
     /// the app's argv (argv[0] first); empty: the process's (domain 0)
     args: Vec<Vec<u8>>,
@@ -1212,8 +1253,85 @@ struct Domain {
     unit: usize,
     /// Sealed children and leased programs each own a private dispatch namespace.
     owned: Option<OwnedUnit>,
+    /// A pooled child's startup cohort and background tail (`ChildTail`).
+    tail: Option<ChildTail>,
     threads: Vec<DomainThread>,
     heap: Option<ProgramHeap>,
+}
+
+/// A pooled child's work after its first frame (`jit::pool_demand::ChildSettle`) on a thread of
+/// its own. Teardown stops it under the registry lock and joins it outside that lock, before the
+/// child's memory and unit go.
+struct ChildTail {
+    stop: std::sync::Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ChildTail {
+    /// Child `id` settles (`child_settled`), then keeps its startup cohort and links its tail.
+    fn spawn(id: DomainId, up: *mut Unit, settle: jit::pool_demand::ChildSettle) -> Option<Self> {
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let up = up as usize;
+        let thread = std::thread::Builder::new().name(format!("domain-{id}-pool-tail")).spawn(move || {
+            let _kept = crate::zone_alloc::kept();
+            let _job = crate::pool::CurrentJob::new(makepad_cpu_budget::BACKGROUND, "pool child tail");
+            if !child_settled(id, &flag) { return; }
+            // SAFETY: teardown stops and joins this thread before the child's unit goes.
+            unsafe { settle.run(up as *mut Unit, &*flag) };
+        });
+        match thread {
+            Ok(thread) => Some(Self { stop, thread: Some(thread) }),
+            Err(e) => {
+                eprintln!("relax: pooled child domain {id} links on demand only, no tail thread: {e}");
+                None
+            }
+        }
+    }
+}
+
+impl Drop for ChildTail {
+    /// Never under the registry lock: the tail waits on it.
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        CHANGED.notify_all();
+        if let Some(thread) = self.thread.take() { let _ = thread.join(); }
+    }
+}
+
+/// How long a pooled child's demand links stay quiet before it counts as settled, and the
+/// longest it waits for that after its first frame (the tail yields to demand either way).
+const CHILD_QUIET: std::time::Duration = std::time::Duration::from_millis(if cfg!(test) { 20 } else { 1000 });
+const CHILD_SETTLE_LATEST: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Waits until child `id` presented its first frame and its demand links (`compile_state`)
+/// went quiet: false when it ends or its tail is stopped first.
+fn child_settled(id: DomainId, stop: &AtomicBool) -> bool {
+    let mut ds = domains();
+    let mut quiet: Option<(u32, std::time::Instant)> = None;
+    loop {
+        if stop.load(Ordering::Acquire) || crate::run_threads::ending() { return false; }
+        let Some(d) = ds.iter().find(|d| d.info.id == id) else { return false };
+        if d.cancel || d.reclaiming || d.thread_done || !d.compiling && d.threads.is_empty()
+            || matches!(d.info.state, DomainState::Crashed(_) | DomainState::Exited(_) | DomainState::Stopped) {
+            return false;
+        }
+        let Some(frame) = d.info.first_frame_ms else {
+            ds = ds.wait();
+            continue;
+        };
+        let presented = d.started.elapsed().saturating_sub(std::time::Duration::from_secs_f64(frame / 1e3));
+        let (active, _, total) = compile_state(id);
+        let now = std::time::Instant::now();
+        match quiet {
+            Some((seen, since)) if seen == total && active == 0 => {
+                if now - since >= CHILD_QUIET { return true; }
+            }
+            _ => quiet = Some((total, now)),
+        }
+        if presented >= CHILD_SETTLE_LATEST { return true; }
+        ds = ds.wait_timeout(CHILD_QUIET / 4);
+    }
 }
 
 /// A private unit belongs to the loader until publication, then to the
@@ -1225,7 +1343,11 @@ struct OwnedUnit {
 
 #[derive(Default)]
 struct LeaseState {
+    /// A non-owner thread is waiting to reclaim this incarnation.
+    exit_waiter: bool,
+    settling: bool,
     workspace: String,
+    engine: std::sync::Arc<crate::inspect::engine_req::History>,
     registry: Option<std::sync::Arc<crate::macro_reg::Reg>>,
     lease_id: Option<String>,
     #[cfg(unix)]
@@ -1294,6 +1416,14 @@ impl std::ops::DerefMut for Registry {
     fn deref_mut(&mut self) -> &mut Vec<Domain> { &mut self.guard }
 }
 impl Registry {
+    fn prune_lease(&mut self, index: usize) {
+        let d = &self[index];
+        if d.history == History::Released && d.thread_done && !d.compiling && !d.reclaiming
+            && d.threads.is_empty() && d.info.base == 0 && d.owned.is_none() && d.heap.is_none() && d.tail.is_none() {
+            self.remove(index);
+        }
+    }
+
     fn wait(self) -> Self {
         let Registry { guard, _kept } = self;
         Registry { guard: CHANGED.wait(guard).unwrap_or_else(|e| e.into_inner()), _kept }
@@ -1340,6 +1470,7 @@ fn set_state(id: DomainId, st: DomainState) {
 fn boot_domain(package: &str, base: u64, unit: usize) -> Domain {
     bind_compiles(0, base);
     Domain {
+        history: History::Resident,
         info: DomainInfo { id: 0, package: package.to_string(), parent: None, state: DomainState::Running, base, crates: 0, reused: 0, loaded: 0, new_crates: Vec::new(), resolve_ms: 0.0, load_ms: 0.0, spawn_ms: 0.0, first_frame_ms: None, threads: 0, thread_tids: Vec::new(), thread_names: Vec::new(), started_elapsed_ms: 0, arena_in_use: 0, arena_committed: 0, arena_detail: (0, 0, 0), arena_reserved: 0, static_committed: 0 },
         started: std::time::Instant::now(),
         args: Vec::new(),
@@ -1347,7 +1478,7 @@ fn boot_domain(package: &str, base: u64, unit: usize) -> Domain {
         thread_done: false,
         main: 0,
         main_held: false,
-        compiling: false, reclaiming: false, cancel: false, reported: false, unit, owned: None, threads: Vec::new(), heap: None,
+        compiling: false, reclaiming: false, cancel: false, reported: false, unit, owned: None, tail: None, threads: Vec::new(), heap: None,
     }
 }
 
@@ -1428,7 +1559,7 @@ unsafe fn run_boot_main(
         }
     }
     let token = relax_domain_reserve(base);
-    let registration = ThreadRegistration { base, previous: current(), token, _thread: std::marker::PhantomData };
+    let registration = ThreadRegistration { base, previous: Place::here(), token, _thread: std::marker::PhantomData };
     if let Some(d) = domains().iter_mut().find(|d| d.info.id == 0) {
         d.main = token;
         if let Some(t) = d.threads.iter_mut().find(|t| t.token == token) {
@@ -1455,6 +1586,7 @@ unsafe fn run_boot_main(
         match crate::jit::call_jit_in(up, base, target, arg) {
             Ok(_) => { end(0, DomainState::Exited(0)); Ok(()) }
             Err(p) if p.kind == EXIT_KIND => Ok(()),
+            Err(p) if p.kind == jit::RUN_ENDED_KIND => { end_on_quit(0); Ok(()) }
             Err(p) => {
                 let report = crate::owner::call(crate::owner::Class::Job, || (&*up).report(&p));
                 let errs = crate::owner::call(crate::owner::Class::Program, || boot_unit_errors(&mut *up).to_vec());
@@ -1585,14 +1717,21 @@ pub enum Stop {
 /// wanted again is (report_retained), as is one a run's end leaves (end_run).
 pub fn retire(id: DomainId) -> Result<(), String> {
     if id == 0 { return Err("domain 0 is the process's own app".into()); }
-    {
-        let mut ds = domains();
-        let d = ds.iter_mut().find(|d| d.info.id == id).ok_or_else(|| format!("no domain {id}"))?;
-        d.cancel = true;
-    }
+    let mut ds = domains();
+    let d = ds.iter_mut().find(|d| d.info.id == id).ok_or_else(|| format!("no domain {id}"))?;
+    d.cancel = true;
     CHANGED.notify_all();
-    teardown(id);
+    teardown(ds, id);
     Ok(())
+}
+
+/// Release the host's final reference to a lease's result. The last worker
+/// may still be reclaiming memory or reporting the terminal state.
+pub fn release_lease(id: DomainId) {
+    let mut ds = domains();
+    let Some(i) = ds.iter().position(|d| d.info.id == id && d.history == History::Lease) else { return };
+    ds[i].history = History::Released;
+    ds.prune_lease(i);
 }
 
 /// A relaunch could not reuse domain `id` (still_owned): the threads that hold its mapping since
@@ -1872,11 +2011,17 @@ fn notify_state(id: DomainId, state: &DomainState) {
     if let Some(f) = observer { f(id, state); }
 }
 
-fn teardown(id: DomainId) {
-    let mut ds = domains();
+// Claim the same incarnation whose last registration the caller released.
+fn teardown(mut ds: Registry, id: DomainId) {
     let Some(d) = ds.iter_mut().find(|d| d.info.id == id) else { return };
     if id == 0 || d.compiling || !d.threads.is_empty() { return; }
     if d.reclaiming || d.thread_done && d.info.base == 0 { return; }
+    // A final compiler callback may own the last registration. Retiring
+    // the unit waits for compile jobs which still need the owner to run.
+    if d.info.base != 0 && crate::owner::is_owner()
+        && d.owned.as_ref().and_then(|o| o.lease.as_ref()).is_some_and(|l| l.exit_waiter) {
+        return;
+    }
     d.reclaiming = true;
     let base = std::mem::take(&mut d.info.base);
     if base != 0 {
@@ -1886,11 +2031,16 @@ fn teardown(id: DomainId) {
     }
     let heap = d.heap.take();
     let owned = d.owned.take();
+    // Stopped under the lock its settle wait holds; joined below, outside it.
+    let tail = d.tail.take();
+    if let Some(tail) = &tail { tail.stop.store(true, Ordering::Release); }
     let args = std::mem::take(&mut d.args);
     let c_argv = d.c_argv.take();
     let threads = std::mem::take(&mut d.threads);
     let crates = std::mem::take(&mut d.info.new_crates);
     drop(ds);
+    // A pooled child's tail links into its unit and storage: it ends before either goes.
+    drop(tail);
     // Unmapping and dropping tables can take time. Registry readers (including the UI) must
     // not wait behind those operations, and stop must not report completion ahead of them.
     // An address the heap owns must stay mapped until the heap is unregistered and its
@@ -1938,7 +2088,12 @@ fn teardown(id: DomainId) {
     notify_state(id, &state);
     // A replacement must not start until the outgoing run's final observer returned. The
     // observer carries this id; delivering it later could close the replacement's HAL session.
-    if let Some(d) = domains().iter_mut().find(|d| d.info.id == id) { d.reclaiming = false; }
+    let mut ds = domains();
+    if let Some(i) = ds.iter().position(|d| d.info.id == id) {
+        ds[i].reclaiming = false;
+        ds.prune_lease(i);
+    }
+    drop(ds);
     CHANGED.notify_all();
 }
 
@@ -2302,6 +2457,16 @@ pub fn start(up: *mut Unit, spec: AppSpec) -> Result<DomainId, Vec<String>> {
 
 /// Registration is synchronous, so HAL stop cannot race ahead of the loader's first instruction.
 pub fn prepare(spec: &AppSpec) -> Result<DomainId, Vec<String>> {
+    register(spec, History::Resident)
+}
+
+/// Register a DevHub run before loading, including the case where loading
+/// fails before a private unit can be attached. Pair with `release_lease`.
+pub fn prepare_lease(spec: &AppSpec) -> Result<DomainId, Vec<String>> {
+    register(spec, History::Lease)
+}
+
+fn register(spec: &AppSpec, history: History) -> Result<DomainId, Vec<String>> {
     let t0 = std::time::Instant::now();
     let id = {
         let mut d = domains();
@@ -2315,6 +2480,7 @@ pub fn prepare(spec: &AppSpec) -> Result<DomainId, Vec<String>> {
             d.remove(k);
         }
         d.push(Domain {
+            history,
             info: DomainInfo { id, package: spec.package.clone(), parent: spec.parent, state: DomainState::Compiling("package graph".into()), base: 0, crates: 0, reused: 0, loaded: 0, new_crates: Vec::new(), resolve_ms: 0.0, load_ms: 0.0, spawn_ms: 0.0, first_frame_ms: None, threads: 0, thread_tids: Vec::new(), thread_names: Vec::new(), started_elapsed_ms: 0, arena_in_use: 0, arena_committed: 0, arena_detail: (0, 0, 0), arena_reserved: 0, static_committed: 0 },
             started: t0,
             args: spec.argv.clone().unwrap_or_else(|| std::iter::once(spec.package.clone().into_bytes()).chain(spec.args.iter().map(|a| a.clone().into_bytes())).collect()),
@@ -2322,7 +2488,7 @@ pub fn prepare(spec: &AppSpec) -> Result<DomainId, Vec<String>> {
             thread_done: false,
             main: 0,
             main_held: false,
-            compiling: true, reclaiming: false, cancel: false, reported: false, threads: Vec::new(), unit: 0, owned: None, heap: None,
+            compiling: true, reclaiming: false, cancel: false, reported: false, threads: Vec::new(), unit: 0, owned: None, tail: None, heap: None,
         });
         count_loading(&d);
         id
@@ -2357,12 +2523,10 @@ pub fn loading_failed(id: DomainId, message: &str) {
 struct Loading(DomainId);
 impl Drop for Loading {
     fn drop(&mut self) {
-        {
-            let mut ds = domains();
-            if let Some(d) = ds.iter_mut().find(|d| d.info.id == self.0) { d.compiling = false; }
-            count_loading(&ds);
-        }
-        teardown(self.0);
+        let mut ds = domains();
+        if let Some(d) = ds.iter_mut().find(|d| d.info.id == self.0) { d.compiling = false; }
+        count_loading(&ds);
+        teardown(ds, self.0);
         CHANGED.notify_all();
     }
 }
@@ -2442,10 +2606,13 @@ fn load_prepared(up: *mut Unit, mut spec: AppSpec, id: DomainId, handoff: Option
     let target_dir = crate::dirs::relax_dir().display().to_string();
     let std_dir = crate::std_dir();
     let from_boot = boot_resolved.is_some();
-    let test_profile = spec.test.as_ref().map(|target| target.select(&mut spec.cargo_flags));
+    let test_profile = match spec.test.as_ref().map(|target| target.select(&mut spec.cargo_flags)).transpose() {
+        Ok(profile) => profile,
+        Err(e) => return fail(id, vec![e]),
+    };
     let resolved = match boot_resolved {
         Some(r) => r,
-        None => match crate::run::resolve_package(&sess, &workspace, &spec.package, &spec.cargo_flags, &spec.units_json, &target_dir, &std_dir, crate::run::ResolveFor::Domain(id), false, test_profile) {
+        None => match crate::run::resolve_package(&sess, &workspace, &spec.package, &spec.cargo_flags, &spec.units_json, &target_dir, &std_dir, crate::run::ResolveFor::Domain(id), false, test_profile.as_deref()) {
             Ok(r) => r,
             Err(crate::run::ResolveError::ProvidedChanged(change)) => {
                 if source_id.is_some() { return fail(id, vec![format!("provided crate mismatch: {change:?}")]); }
@@ -2468,9 +2635,17 @@ fn load_prepared(up: *mut Unit, mut spec: AppSpec, id: DomainId, handoff: Option
         LoadFor::Tests(id)
     } else { LoadFor::Domain(id) };
     let mut loader = Loader { purpose, background: spec.background_load, served: None };
-    let loaded = if let Some(source_id) = source_id {
-        match lease_front(&sess, &workspace, &g, &order, &cfgs, source_id, purpose) {
+    let loaded = if source_id.is_some() {
+        match lease_front(&sess, &workspace, &g, &order, &cfgs, purpose) {
             Ok((unit, loaded)) => {
+                #[cfg(feature = "makepados")]
+                let unit = {
+                    let mut unit = unit;
+                    if let Err(e) = attach_lease_cache(&mut unit.unit, &spec.package, crate::store::makepados_pool().clone()) {
+                        if sess.options.verbose { eprintln!("relax domain: {} cache skipped: {e}", spec.package); }
+                    }
+                    unit
+                };
                 let mut ds = domains();
                 let d = ds.iter_mut().find(|d| d.info.id == id).expect("prepared domain");
                 d.owned = Some(unit);
@@ -2492,9 +2667,9 @@ fn load_prepared(up: *mut Unit, mut spec: AppSpec, id: DomainId, handoff: Option
     // Bring dynamically loaded domain crates under the running unit's disk cache and prelink
     // any pre-warmed O3 startup image recorded for `root` before entering `main`.
     let t_graph = std::time::Instant::now();
-    let has_cache = crate::owner::load(|| unsafe {
-        (*up).cache.as_ref().map(|c| !c.covers_crate(root))
-    });
+    let has_cache = if source_id.is_some() { None } else {
+        crate::owner::load(|| unsafe { (*up).cache.as_ref().map(|c| !c.covers_crate(root)) })
+    };
     let t_covers = std::time::Instant::now();
     let (mut t_reg, mut t_reg_yield) = (t_covers, t_covers);
     if let Some(needs_reg) = has_cache {
@@ -2673,11 +2848,15 @@ struct HarnessTest {
 extern "C" fn tests_done(_: *mut HarnessTable, _: f64) -> u32 { 0 }
 
 impl HarnessTable {
-    fn verdict(&self, id: DomainId, token: u64, edit: Option<&(u64, Vec<String>)>, time: std::time::Duration, code: i32, unmatched: bool) {
+    fn verdict(table: Option<&Self>, id: DomainId, token: u64, edit: Option<&(u64, Vec<String>)>, time: std::time::Duration, code: i32, unmatched: bool) {
         use crate::inspect::json_str;
-        // SAFETY: the completed harness's rows and their name buffers are
-        // owned by Prepared, which outlives this call.
-        let rows = unsafe { std::slice::from_raw_parts(self.rows, self.len) };
+        let rows = match table {
+            // SAFETY: the completed harness's rows and their name buffers are
+            // owned by Prepared, which outlives this call.
+            Some(t) => unsafe { std::slice::from_raw_parts(t.rows, t.len) },
+            // An early exit need not have joined the other test workers.
+            None => &[],
+        };
         let mut passed = 0usize;
         let mut ignored = 0usize;
         let mut failures = Vec::new();
@@ -2694,7 +2873,11 @@ impl HarnessTable {
             }
         }
         let ran = passed + failures.len();
-        if code != 0 && failures.is_empty() { failures.push(json_str(&format!("test harness exited with status {code}"))); }
+        if table.is_none() {
+            failures.push(json_str(&format!("test harness exited with status {code} before reporting results")));
+        } else if code != 0 && failures.is_empty() {
+            failures.push(json_str(&format!("test harness exited with status {code}")));
+        }
         let failed = failures.len();
         let group = edit.map_or(0, |e| e.0);
         let restarted = edit.is_some();
@@ -2764,6 +2947,8 @@ fn launch_main(upn: usize, id: DomainId, base: u64, mut entry: MainEntry, root: 
         relax_domain_enter(base, token);
         // the domain's main thread runs the program: its signal handlers run here (os/progsig.rs)
         let _program = crate::os::program_thread();
+        let mut reported = false;
+        let mut test_start = None;
         let mut run = || {
             // A stop between spawning and entry must never run app code.
             {
@@ -2810,17 +2995,19 @@ fn launch_main(upn: usize, id: DomainId, base: u64, mut entry: MainEntry, root: 
                 }
             };
             let started = std::time::Instant::now();
+            if lease && matches!(entry, MainEntry::Tests(..)) { test_start = Some(started); }
             match unsafe { crate::jit::call_jit_in(up, base, target, arg) } {
                 Ok(_) => {
                     let code = match &entry {
                         MainEntry::App(..) | MainEntry::Pooled { .. } => 0,
                         MainEntry::Tests(tests, edit) => {
                             let (code, unmatched) = tests.result();
-                            if lease {
+                            if lease && matches!(state(id), Some(DomainState::Running)) {
                                 // SAFETY: the JIT joined the test workers and
                                 // returned. Prepared still owns every row.
                                 let table = unsafe { &*(arg as *const HarnessTable) };
-                                table.verdict(id, token, edit.as_ref(), started.elapsed(), code, unmatched);
+                                HarnessTable::verdict(Some(table), id, token, edit.as_ref(), started.elapsed(), code, unmatched);
+                                reported = true;
                             }
                             code
                         }
@@ -2829,8 +3016,7 @@ fn launch_main(upn: usize, id: DomainId, base: u64, mut entry: MainEntry, root: 
                 }
                 // `process::exit` on the domain's thread (exit_current) already ended it
                 Err(p) if p.kind == EXIT_KIND => {}
-                // the run ended under it (`end_run`): teardown says Stopped
-                Err(p) if p.kind == crate::jit::RUN_ENDED_KIND => {}
+                Err(p) if p.kind == jit::RUN_ENDED_KIND => end_on_quit(id),
                 Err(p) => end(id, DomainState::Crashed(format!("{}: {}", p.kind, p.message))),
             }
         };
@@ -2842,6 +3028,26 @@ fn launch_main(upn: usize, id: DomainId, base: u64, mut entry: MainEntry, root: 
             }
             if lease { drain_lease_tls(up, base); }
         });
+        // A held lease parks after this thread ends. Its watcher needs a
+        // terminal event even when the harness never returned its table.
+        if let MainEntry::Tests(_, edit) = &entry {
+            if lease && !reported && !cancelled(id) {
+                match state(id) {
+                    Some(DomainState::Exited(code)) => {
+                        let time = test_start.map(|t| t.elapsed()).unwrap_or_default();
+                        HarnessTable::verdict(None, id, token, edit.as_ref(), time, code, false);
+                        if code == 0 { set_state(id, DomainState::Exited(101)); }
+                    }
+                    Some(DomainState::Crashed(why)) => {
+                        let key = format!("domain-{id}-{token}");
+                        let group = edit.as_ref().map_or(0, |e| e.0);
+                        let reason = crate::inspect::json_str(&why);
+                        crate::inspect::events::emit("jiterror", &key, &format!(r#""domain":{id},"group":{group},"record":"{key}","reason":{reason}"#));
+                    }
+                    _ => {}
+                }
+            }
+        }
         _program.end_with_thread();
     });
     match spawned {
@@ -2852,6 +3058,14 @@ fn launch_main(upn: usize, id: DomainId, base: u64, mut entry: MainEntry, root: 
 
 /// The kind of the `PanicInfo` a domain thread's `process::exit` leaves with (the code is its message).
 pub(crate) const EXIT_KIND: &str = "domain exit";
+
+// Shutdown can abandon a cold call before main returns. The host still needs
+// the exit notification unless it initiated the stop and owns teardown.
+fn end_on_quit(id: DomainId) {
+    if jit::QUIT_SEEN.load(Ordering::Acquire) && !cancelled(id) {
+        end(id, DomainState::Exited(0));
+    }
+}
 
 /// The domain ends in `st` (exited or crashed); a domain that already ended keeps its first end.
 fn end(id: DomainId, st: DomainState) {
@@ -2912,23 +3126,17 @@ pub(crate) fn in_app_domain() -> bool {
 
 /// Waits for compilation, all registered threads and reclamation to finish.
 pub fn wait_thread_done(id: DomainId) {
-    let mut d = domains();
-    loop {
-        match d.iter().find(|x| x.info.id == id) {
-            Some(x) if x.compiling || x.reclaiming || !x.threads.is_empty() || x.info.base != 0 => {}
-            _ => return,
+    let mut ds = domains();
+    let Some(started) = ds.iter().find(|d| d.info.id == id).map(|d| d.started) else { return };
+    while let Some(d) = ds.iter_mut().find(|d| d.info.id == id && d.started == started) {
+        let drained = !d.compiling && !d.reclaiming && d.threads.is_empty();
+        if drained && d.info.base == 0 { return; }
+        if let Some(lease) = d.owned.as_mut().and_then(|o| o.lease.as_mut()).filter(|_| !crate::owner::is_owner()) {
+            lease.exit_waiter = true;
+            if drained { return teardown(ds, id); }
         }
-        d = d.wait();
+        ds = ds.wait();
     }
-}
-
-/// The target walk closes over functions that can escape to host callbacks
-/// and TLS destructors. These can enter on a thread outside the child's JIT
-/// stack, where a lazy stub would name a slot in the host's default Unit.
-/// Batch their installation with the roots. No new bodies are compiled.
-pub fn prelink_child(pool: &mut jit::cache_target::TargetPool) {
-    let recipe = &mut pool.recipe;
-    recipe.startup.append(&mut recipe.cold);
 }
 
 /// What a run holds for its pooled children: the generation it pinned and the
@@ -2943,11 +3151,14 @@ pub struct RunGeneration<'a, R: relax_pool_wire::PoolReader> {
 /// the run's generation, the receiver seal for this package and a
 /// source/overlay check. The child links from the newest generation under a
 /// lease of its own; the run's hold stays as it is.
+/// Before its entry the child links its startup pack and the startup cohort its last launch
+/// kept under `cohort_root` (`<root>/startup/<app>.order`); every other body links on its own
+/// demand, and after its first frame its tail links the rest in the background (`ChildTail`).
 /// An error leaves the registration intact for `start_prepared_in_run`.
 /// Run on the loader, outside owner and frontend locks.
 pub fn start_pooled_in_run<R>(
     spec: &AppSpec, id: DomainId, run: RunGeneration<'_, R>, request: &PoolLinkRequest<'_>,
-    demand: jit::PoolDemandRequest, source_current: impl Fn() -> bool,
+    demand: jit::PoolDemandRequest, cohort_root: Option<&std::path::Path>, source_current: impl Fn() -> bool,
 ) -> Result<DomainId, PoolLinkError>
 where R: relax_pool_wire::PoolReader + Send + Sync + 'static, R::Lease: Send + Sync + 'static {
     use relax_pool_wire::PoolLease;
@@ -3000,7 +3211,7 @@ where R: relax_pool_wire::PoolReader + Send + Sync + 'static, R::Lease: Send + S
         }
         Ok((parent, child))
     };
-    if expected != request.seal || expected.key == run.seal.key || !std::sync::Arc::ptr_eq(&session, request.session)
+    if expected != request.seal || !std::sync::Arc::ptr_eq(&session, request.session)
         || request.host.abi_flags != demand.abi_flags || u64::from(demand.abi_flags) != expected.feature_flags {
         return Err(AppSealMismatch);
     }
@@ -3015,21 +3226,23 @@ where R: relax_pool_wire::PoolReader + Send + Sync + 'static, R::Lease: Send + S
     // Keep the pending TLS reservation until the heap, thread and final
     // source fence are ready. Never install a child as the default Unit.
     let stop = demand.cancel.clone();
-    let (mut pending, ()) = jit::pool_link::stage_paged(lease, request, demand, || Ok(()))?;
-    pending.prelink_child(request.cancel)?;
+    // The two phases a linked child's launch shows between its package graph and its main.
+    compile_phase(id, "map").map_err(|_| Cancelled)?;
+    // The child links from its launch's image for its whole run, as the image it entered: its
+    // own source fence stays at the launch's (`pin_source` checks the shared one up to entry).
+    let launched = PoolLinkRequest { current: std::sync::Arc::new(std::sync::RwLock::new(request.source)), ..*request };
+    let (mut pending, ()) = jit::pool_link::stage_paged(lease, &launched, demand, || Ok(()))?;
+    compile_phase(id, "link").map_err(|_| Cancelled)?;
+    pending.prelink_child(cohort_root, request.cancel)?;
     if stop.load(Ordering::Acquire) { return Err(Cancelled); }
+    // Every root the child enters first (entry, main, lang item, constructors, callbacks) is
+    // installed; an older or incomplete image falls back here, before any address escapes.
+    pending.validate()?;
     let out = &mut pending.outcome;
     let u = &mut *out.unit;
     let bridge = u.hydrate.pool_bridge().ok_or(Unsupported("missing child bridge"))?;
-    // An older or incomplete recipe must fall back before a callback can
-    // escape. In particular a missing optional startup body is a miss here.
-    for slot in 0..u.fns.len() as u32 {
-        if bridge.installed(slot).is_none() {
-            eprintln!("relax pool: child has no installed body for slot {slot} {}", u.fns[slot as usize].name());
-            return Err(PoolLinkError::MissingCompulsoryObject(bridge.symbol(slot).ok_or(AppSealMismatch)?));
-        }
-    }
     let installs = bridge.bodies().count();
+    let settle = jit::pool_demand::ChildSettle::prepare(u, cohort_root);
     let base = u.syms.dom0();
     let heap = ProgramHeap::new(base, None).ok_or(Unsupported("reserving domain heap"))?;
     crate::domain_res::make_room();
@@ -3045,6 +3258,8 @@ where R: relax_pool_wire::PoolReader + Send + Sync + 'static, R::Lease: Send + S
         let d = ds.iter_mut().find(|d| d.info.id == id && d.compiling && d.info.base == 0).ok_or(Cancelled)?;
         if d.cancel || request.cancel.cancelled() || stop.load(Ordering::Acquire) || u.pool_stopped() { return Err(Cancelled); }
         d.owned = Some(OwnedUnit { unit: pending.commit().unit, lease: None });
+        // (the unit's box moved, never the unit: `up` still names it)
+        d.tail = settle.and_then(|settle| ChildTail::spawn(id, up as *mut Unit, settle));
         d.heap = Some(heap);
         d.info.base = base;
         d.info.spawn_ms = started.elapsed().as_secs_f64() * 1e3;
@@ -3392,28 +3607,40 @@ extern "C" fn lease_spawn(out: *mut u64, stack_size: usize, f: u64, arg: u64) ->
     status
 }
 
-/// Salt node identities, including the late-input ledger, without changing
-/// package metadata or the values a build script gave the program.
-fn lease_envs(g: &crate::unitgraph::Graph, cfgs: &[crate::cfg::CfgSet], config: &[(String, String)], source_id: &str)
-    -> Result<Vec<std::sync::Arc<crate::crates::CrateEnv>>, String> {
-    let versions: Vec<_> = g.crates.iter().map(|c| format!("{}\0lease\0{source_id}", c.version)).collect();
-    let mut nodes = g.crate_nodes(cfgs);
-    for (node, version) in nodes.iter_mut().zip(&versions) { node.version = version; }
-    crate::crates::crate_envs(&nodes, config)
+/// Graph identity covers Cargo metadata, cfg, aliases and dependency nodes.
+/// The PoolV2 crate fingerprint supplies the source bytes. The view id only
+/// authenticates the binding at admission. Launch variables are late inputs.
+fn lease_envs(g: &crate::unitgraph::Graph, cfgs: &[crate::cfg::CfgSet], config: &[(String, String)],
+    inputs: std::sync::Arc<crate::crates::LeaseInputs>) -> Result<Vec<std::sync::Arc<crate::crates::CrateEnv>>, String> {
+    let mut envs = crate::crates::crate_envs(&g.crate_nodes(cfgs), config)?;
+    for env in &mut envs {
+        std::sync::Arc::get_mut(env).expect("new graph node").bind_lease(inputs.clone());
+    }
+    Ok(envs)
 }
+
+#[cfg(any(test, feature = "makepados"))]
+pub mod lease_prewarm;
 
 /// Build directly from the pinned graph. Neither LOADED nor a disk image
 /// certified against the resident source fence can answer for this view.
 fn lease_front(sess: &std::sync::Arc<crate::Session>, workspace: &str, g: &crate::unitgraph::Graph, order: &[usize],
-    cfgs: &[crate::cfg::CfgSet], source_id: &str, purpose: LoadFor) -> Result<(OwnedUnit, LoadedPackage), String> {
+    cfgs: &[crate::cfg::CfgSet], purpose: LoadFor) -> Result<(OwnedUnit, LoadedPackage), String> {
     let _fresh = crate::zone_alloc::compiler_fresh();
-    let std = crate::std_pre_crates(sess, false, false);
+    let view = crate::vfs::source();
+    if view.is_some() == matches!(purpose, LoadFor::Prewarm) { return Err("wrong source for lease graph".into()); }
+    let simd = crate::std_simd_wanted(g.crates.iter().map(|c| c.src_path.as_str()));
+    let overflow = cfgs.get(g.root).ok_or("missing lease root cfg")?.holds("overflow_checks");
+    let std = crate::std_pre_crates(sess, simd, overflow);
     let std_count = std.len();
     let (pre, index) = crate::run::boot_crate_recipe(std, &g.crates, cfgs, order);
     let root = *index.get(g.root).filter(|&&k| k < pre.len()).ok_or("missing lease root")? as u32;
-    let config = lease_config(workspace)?;
-    crate::crates::set_config_env(config.clone());
-    let envs = lease_envs(g, cfgs, &config, source_id)?;
+    let (mut config, _) = crate::resolve::cargo_env(workspace)?;
+    let vars = view.as_ref().map(|v| v.vars()).unwrap_or_default();
+    let inputs = std::sync::Arc::new(crate::crates::LeaseInputs::new(vars.clone()));
+    let envs = lease_envs(g, cfgs, &config, inputs)?;
+    config.extend(vars);
+    crate::crates::set_config_env(config);
     let bindings: Vec<_> = order.iter().map(|&ci| (index[ci], envs[ci].clone())).collect();
     let prog = {
         let _single = crate::pmhost::SingleLoad::when(true);
@@ -3424,20 +3651,19 @@ fn lease_front(sess: &std::sync::Arc<crate::Session>, workspace: &str, g: &crate
     let mut tcx = crate::tcx::Tcx::new();
     tcx.force_user_types = purpose.checking();
     tcx.collect_declarations(&prog);
-    let lease = LeaseState {
-        workspace: workspace.to_string(),
-        registry: crate::macro_reg::REG.with(|r| r.borrow().clone().map(std::sync::Arc::new)),
-        lease_id: crate::vfs::domain_env("MAKEPAD_DEVHUB_LEASE"),
-        #[cfg(unix)]
-        env: lease_env::Env::new(crate::vfs::source().as_deref().ok_or("missing lease source")?)?,
-        ..Default::default()
+    let lease = match view {
+        Some(view) => Some(LeaseState {
+            workspace: workspace.to_string(),
+            registry: crate::macro_reg::REG.with(|r| r.borrow().clone().map(std::sync::Arc::new)),
+            lease_id: view.env("MAKEPAD_DEVHUB_LEASE"),
+            #[cfg(unix)]
+            env: lease_env::Env::new(view.as_ref())?,
+            ..Default::default()
+        }),
+        None => None,
     };
-    let mut owned = OwnedUnit { unit: Unit::new(prog, tcx, core), lease: Some(lease) };
+    let mut owned = OwnedUnit { unit: Unit::new_aux(prog, tcx, core), lease };
     let u = &mut owned.unit;
-    // Auxiliary units use the calling thread's dispatch. Neither the default
-    // runtime unit nor the process-wide tier queue may acquire these slots.
-    u.aux = true;
-    u.tier1 = None;
     u.hydrate.mark_ready();
     lease_imports(u);
     u.tcx.check_coherence(&u.prog);
@@ -3447,6 +3673,20 @@ fn lease_front(sess: &std::sync::Arc<crate::Session>, workspace: &str, g: &crate
     let new_crates = order.iter().map(|&ci| g.crates[ci].name.clone()).collect();
     let loaded = LoadedPackage { root_crate: root, unit: u.as_mut(), crates, load_errors, total: order.len(), reused: 0, new_crates };
     Ok((owned, loaded))
+}
+
+/// Only the loader can attach pages, before the unit is shared with any
+/// thread. A cold generation leaves ordinary demand compilation in place.
+#[cfg(any(test, feature = "makepados"))]
+fn attach_lease_cache<B: crate::cache::pool_runtime::LiveBackend>(u: &mut Unit, app: &str,
+    publisher: std::sync::Arc<crate::cache::pool_publish::PoolPublisher<B>>) -> Result<(), String>
+where B::Lease: Sync {
+    let source = crate::vfs::source().ok_or("missing lease source")?;
+    let config = crate::crates::config_env();
+    if let Some(cache) = crate::cache::Cache::open_lease(u, publisher, app, source, &config)? {
+        u.set_cache(cache);
+    }
+    Ok(())
 }
 
 /// Check a lease without handing an unpinned package or any compiler storage
@@ -3467,7 +3707,7 @@ pub fn check_lease(package: &str, cargo_flags: &[String], source_id: &str) -> Re
                 crate::run::ResolveError::ProvidedChanged(change) => format!("provided crate mismatch: {change:?}"),
                 crate::run::ResolveError::Failed(e) => e,
             })?;
-        let (_owned, loaded) = lease_front(&session, &workspace, &resolved.g, &resolved.order, &resolved.cfgs, source_id, LoadFor::Check)?;
+        let (_owned, loaded) = lease_front(&session, &workspace, &resolved.g, &resolved.order, &resolved.cfgs, LoadFor::Check)?;
         drop(graph);
         // SAFETY: _owned pins the unit and the crate indices belong to it.
         Ok(unsafe { crate::check::check_domain_crates(loaded.unit, &loaded.crates) })
@@ -3506,6 +3746,73 @@ impl LeasePin {
 
 impl Drop for LeasePin {
     fn drop(&mut self) { thread_finished(self.scope.base, self.token); }
+}
+
+/// Run one bounded pass on the job worker that will wait for this app to
+/// exit. Keep the owner available while waiting for the first quiet frame.
+/// Each compiler job ends before the registration can release the unit.
+pub fn settle_lease(id: DomainId, stop: &AtomicBool, pressure: impl FnOnce() -> bool) -> usize {
+    use jit::o3_baseline::LeaseUpgrade;
+    if crate::owner::is_owner() || stop.load(Ordering::Acquire) { return 0; }
+    let started = {
+        let mut ds = domains();
+        let Some(d) = ds.iter_mut().find(|d| d.info.id == id && id != 0 && !d.cancel && !d.reclaiming) else { return 0 };
+        let Some(lease) = d.owned.as_mut().and_then(|o| o.lease.as_mut()) else { return 0 };
+        if std::mem::replace(&mut lease.settling, true) { return 0; }
+        d.started
+    };
+    if !child_settled(id, stop) || pressure() { return 0; }
+    let Some(pin) = LeasePin::acquire(id) else { return 0 };
+    if pin.scope.started != started { return 0; }
+    let cancelled = || {
+        // The baseline worker checks RAM and UI pressure for each body.
+        // Leave the owner free to exit or reload, including under contention.
+        if stop.load(Ordering::Acquire) { return true; }
+        let Ok(ds) = DOMAINS.try_lock() else { return true };
+        !ds.iter().any(|d| d.info.id == id && d.started == started && !d.cancel
+            && matches!(d.info.state, DomainState::Running)
+            && d.owned.as_ref().and_then(|o| o.lease.as_ref()).is_some_and(|l| l.revision == 0))
+    };
+    // SAFETY: this incarnation's registration pins compiler, dispatch and code
+    // through all its owner turns. It is dropped after the pass, even on unwind.
+    match unsafe { jit::o3_baseline::upgrade_lease(pin.up, cancelled) } {
+        LeaseUpgrade::Complete(n) | LeaseUpgrade::Interrupted(n) => n,
+    }
+}
+
+/// Run a host operation against the private lease's dispatch table, statics
+/// and heap. The registration pins all three through TLS destruction.
+pub fn with_lease<R>(id: DomainId, f: impl FnOnce() -> R) -> Option<R> {
+    let scope = {
+        let ds = domains();
+        let d = ds.iter().find(|d| d.info.id == id && id != 0 && d.info.base != 0)?;
+        d.owned.as_ref()?.lease.as_ref()?;
+        Callback { id, base: d.info.base, started: d.started }
+    };
+    scope.call(f)
+}
+
+/// The calling thread's private lease, excluding ordinary app and host domains.
+/// Outside a domain it takes no lock: `inspect stacks` answers while a paused thread holds the registry.
+pub fn current_lease() -> Option<DomainId> {
+    let base = current();
+    if base == 0 { return None; }
+    domains().iter().find(|d| d.info.base == base && d.owned.as_ref().is_some_and(|o| o.lease.is_some()))
+        .map(|d| d.info.id)
+}
+
+pub(crate) fn lease_engine() -> Option<(DomainId, std::sync::Arc<crate::inspect::engine_req::History>)> {
+    let base = current();
+    let ds = domains();
+    let d = ds.iter().find(|d| d.info.base == base && base != 0)?;
+    Some((d.info.id, d.owned.as_ref()?.lease.as_ref()?.engine.clone()))
+}
+
+/// OS thread id of the registered main thread, once it has entered.
+pub fn main_tid(id: DomainId) -> Option<u64> {
+    let ds = domains();
+    let d = ds.iter().find(|d| d.info.id == id)?;
+    d.threads.iter().find(|t| t.token == d.main && t.os_id != 0).map(|t| t.os_id)
 }
 
 /// The workspace-relative paths in this lease's running sources or includes.
@@ -3570,6 +3877,11 @@ pub fn reload_lease(id: DomainId, paths: &[String]) -> Result<(), String> {
             }
         }
         if !edits.is_empty() {
+            #[cfg(any(test, feature = "makepados"))]
+            crate::owner::call(crate::owner::Class::Program, || {
+                // SAFETY: the pin keeps this private unit alive through the owner turn.
+                if let Some(cache) = unsafe { &mut (*up).cache } { cache.invalidate_lease(); }
+            });
             // SAFETY: pin owns a registration and the file indices are from
             // this unit. Use the transaction without the global watcher log.
             let out = unsafe { crate::reload::apply_with_sources(up, edits, &sources) };
@@ -4640,11 +4952,20 @@ mod tests {
             (TestTarget::Integration("api".into()), TestSel::Targets { bins: None, tests: Some(vec!["api".into()]), examples: None }),
         ] {
             let mut flags = vec!["--features".into(), "extra".into()];
-            assert_eq!(target.select(&mut flags), "test");
+            assert_eq!(target.select(&mut flags).unwrap(), "test");
+            for profile in ["--profile release-checks", "--profile=release-checks"] {
+                let mut checked = vec!["--features".into(), "extra".into()];
+                checked.extend(profile.split_whitespace().map(str::to_string));
+                assert_eq!(target.select(&mut checked).unwrap(), "release-checks");
+                assert_eq!(checked, flags);
+            }
             let options = parse_flags(&flags).unwrap();
             assert_eq!(options.test, Some(expected));
             assert_eq!(options.bin, None);
             assert_eq!(options.features, ["extra"]);
+        }
+        for args in ["--profile", "--profile=", "--profile --lib", "--profile test --profile=release-checks"] {
+            assert!(TestTarget::Lib.select(&mut args.split_whitespace().map(str::to_string).collect()).is_err());
         }
     }
 
@@ -4659,13 +4980,439 @@ mod tests {
         };
         let graph = crate::unitgraph::load_with_profile(&units, false, false, None).unwrap();
         let cfgs = [crate::program_cfg(&std::sync::Arc::new(crate::Session::default()), &[])];
-        let node = |source| lease_envs(&graph, &cfgs, &[], source).unwrap().remove(0);
-        let a = node("tree");
-        let b = node("tree+dirty");
-        assert_ne!(a.node(), b.node());
-        assert_eq!(a.node(), node("tree").node());
+        let node = |id: &str, cfgs: &[crate::cfg::CfgSet]| {
+            let inputs = crate::crates::LeaseInputs::new(vec![("LEASE_MARK".into(), id.into()),
+                ("CARGO_PKG_VERSION".into(), "override".into())]);
+            lease_envs(&graph, cfgs, &[], std::sync::Arc::new(inputs)).unwrap().remove(0)
+        };
+        let a = node("tree", &cfgs);
+        let b = node("tree+dirty", &cfgs);
+        let other = [crate::program_cfg(&std::sync::Arc::new(crate::Session::default()), &["extra".into()])];
+        assert_ne!(a.node(), node("tree", &other).node());
+        assert_eq!(a.node(), b.node());
         assert_eq!(a.digest(), b.digest());
         assert_eq!(a.get("CARGO_PKG_VERSION"), Some("0.1.0"));
+        assert_eq!(a.get("LEASE_MARK"), Some("tree"));
+        assert_eq!(b.get("LEASE_MARK"), Some("tree+dirty"));
+        assert_eq!(crate::crates::crate_env_in(Some(&a), "fixture", "PATH"), None);
+        let read = |env: &crate::crates::CrateEnv, kind, value| {
+            crate::crates::note_late_input_in(Some(env), "fixture", kind, "LEASE_MARK", value);
+            env.lease_inputs().unwrap().snapshot()
+        };
+        let row = read(&a, crate::sip::LATE_ENV, Some(b"tree")).unwrap();
+        assert_eq!(row, vec![("fixture".into(), crate::sip::LATE_ENV, "LEASE_MARK".into(), crate::sip::late_hash(Some(b"tree")))]);
+        assert_eq!(b.lease_inputs().unwrap().snapshot(), Some(vec![]));
+        assert!(read(&a, crate::sip::LATE_ENV, None).is_none());
+        assert!(read(&b, 0, None).is_none());
+    }
+
+    #[test]
+    #[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
+    fn lease_prewarms_links_o3_and_reclaims_each_private_front() {
+        isolated_test!(lease_prewarms_links_o3_and_reclaims_each_private_front);
+        lease_store_fixture(LeaseFixture::App);
+    }
+
+    #[test]
+    #[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
+    fn lease_same_named_bin_and_lib_share_independent_o3_dependency() {
+        isolated_test!(lease_same_named_bin_and_lib_share_independent_o3_dependency);
+        lease_store_fixture(LeaseFixture::Paired);
+    }
+
+    #[test]
+    #[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
+    fn lease_std_o3_reuse_requires_matching_overflow_and_simd() {
+        isolated_test!(lease_std_o3_reuse_requires_matching_overflow_and_simd);
+        lease_store_fixture(LeaseFixture::Std);
+    }
+
+    #[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
+    #[derive(PartialEq)]
+    enum LeaseFixture { App, Paired, Std }
+
+    #[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
+    fn lease_store_fixture(fixture: LeaseFixture) {
+        use crate::cache::{Mode, pool_desktop::DesktopPool, pool_publish::PoolPublisher};
+        use crate::unitgraph::{GraphUnit, Units};
+        use crate::vfs::{self, Metadata, ScopedVfs};
+        use relax_pool_wire::{Digest32, PoolLease, SourceFence};
+        use std::{io, sync::Arc};
+        const PAIR: [(&str, &str); 2] = [
+            ("lib.rs", "#![no_std] pub fn render(x: *mut u64) { fixture::main(x); }"),
+            ("shell.rs", r#"#![no_std] pub extern "C" fn main(x: *mut u64) { shell::render(x); }"#),
+        ];
+        struct Tree { root: String, id: &'static str, text: &'static str, paired: bool }
+        impl ScopedVfs for Tree {
+            fn root(&self) -> &str { &self.root }
+            fn identity(&self) -> String { self.id.into() }
+            fn vars(&self) -> Vec<(String, String)> { vec![("MAKEPAD_DEVHUB_LEASE".into(), self.id.into())] }
+            fn env(&self, key: &str) -> Option<String> { (key == "MAKEPAD_DEVHUB_LEASE").then(|| self.id.into()) }
+            fn read(&self, rel: &str) -> io::Result<Arc<[u8]>> {
+                match rel {
+                    "main.rs" => Ok(Arc::from(self.text.as_bytes())),
+                    _ if self.paired => PAIR.iter().find(|(path, _)| *path == rel)
+                        .map(|(_, text)| Arc::from(text.as_bytes())).ok_or_else(|| io::ErrorKind::NotFound.into()),
+                    _ => Err(io::ErrorKind::NotFound.into()),
+                }
+            }
+            fn metadata(&self, rel: &str) -> io::Result<Metadata> {
+                let is_dir = rel.is_empty();
+                let len = if is_dir { 0 } else { self.read(rel)?.len() as u64 };
+                Ok(Metadata { len, is_file: !is_dir, is_dir, is_symlink: false, modified: std::time::UNIX_EPOCH })
+            }
+            fn list(&self, rel: &str) -> io::Result<Vec<(String, bool)>> {
+                if !rel.is_empty() { return Err(io::ErrorKind::NotFound.into()); }
+                let mut files = vec![("main.rs".into(), false)];
+                if self.paired { files.extend(PAIR.map(|(name, _)| (name.into(), false))); }
+                Ok(files)
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("relax-lease-store-{}", std::process::id()));
+        let root = dir.join("fixture");
+        let pool = dir.join("pool");
+        let out = dir.join("build/fixture/out");
+        let paired = fixture == LeaseFixture::Paired;
+        let src = if fixture == LeaseFixture::Std {
+            r#"#![no_std] pub extern "C" fn main(x: *mut u64) { core::profile_probe(x); }"#
+        } else if paired {
+            r#"#![no_std] include!(concat!(env!("OUT_DIR"), "/meta.rs"));
+            pub extern "C" fn main(x: *mut u64) { unsafe { *x ^= MASK; } }"#
+        } else { r#"#![no_std] pub extern "C" fn main(x: *mut u64) { unsafe { *x ^= 42; } }"# };
+        let dirty = r#"#![no_std] pub extern "C" fn main(x: *mut u64) { unsafe { *x ^= 49; } }"#;
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("main.rs"), src).unwrap();
+        if fixture == LeaseFixture::Std {
+            std::fs::write(root.join("Cargo.toml"), r#"
+                [package]
+                name = "fixture"
+                version = "0.1.0"
+                edition = "2021"
+                [[bin]]
+                name = "fixture"
+                path = "main.rs"
+                [workspace]
+                [profile.release-checks]
+                inherits = "release"
+                debug-assertions = true
+                overflow-checks = true
+            "#).unwrap();
+        }
+        if paired {
+            std::fs::create_dir_all(&out).unwrap();
+            std::fs::write(out.join("meta.rs"), "pub const MASK: u64 = 42;").unwrap();
+            for (file, text) in PAIR { std::fs::write(root.join(file), text).unwrap(); }
+        }
+        // This fixture uses only primitive arithmetic. Keep the isolated
+        // loads small while exercising the same std and Cargo graph recipe.
+        let std = dir.join("sysroot");
+        for name in ["core", "std"] {
+            std::fs::create_dir_all(std.join(name)).unwrap();
+            let text = if fixture == LeaseFixture::Std && name == "core" {
+                r#"#![no_std]
+                #[inline(never)] pub extern "C" fn profile_probe(x: *mut u64) {
+                    let mask = if cfg!(relax_overflow_checks) { 55 } else if cfg!(relax_portable_simd) { 61 } else { 42 };
+                    unsafe { *x ^= mask; }
+                }"#
+            } else { "#![no_std]" };
+            std::fs::write(std.join(name).join("lib.rs"), text).unwrap();
+        }
+        std::env::set_var("RELAX_STD", &std);
+        std::env::set_var("RELAX_WORKSPACE", &root);
+        crate::borrowck::lazy::disable_gandalf();
+        let unit = |name: &str, kind: &str, file: &str, deps| GraphUnit {
+            pkg_id: format!("path+file://{}#{name}@0.1.0", root.display()), name: name.into(),
+            kind: vec![kind.into()], src_path: root.join(file).display().to_string(), edition: "2021".into(), deps, ..Default::default()
+        };
+        let mut units = vec![unit("fixture", if paired { "lib" } else { "bin" }, "main.rs", vec![])];
+        if paired {
+            units.push(unit("shell", "lib", "lib.rs", vec![(0, "fixture".into())]));
+            units.push(unit("shell", "bin", "shell.rs", vec![(1, "shell".into())]));
+        }
+        let app = if paired { "shell" } else { "fixture" };
+        let order: Vec<_> = (0..units.len()).collect();
+        let mut graph = crate::unitgraph::load_with_profile(&Units {
+            roots: vec![units.len() - 1], units, ..Default::default()
+        }, false, false, None).unwrap();
+        if paired { graph.env[0].push(("OUT_DIR".into(), out.display().to_string())); }
+        let mut parent = crate::Session::default();
+        parent.options.tier1 = true;
+        let (sess, _) = lease_session(&parent);
+        jit::set_o3_baseline_config(jit::O3BaselineConfig {
+            enabled: true, workers: 1, min_o1_code_len: 1, min_free_ram_bytes: 0, ..Default::default()
+        });
+        let front = |purpose, checked: bool| {
+            let _job = jit::compile_job();
+            let _graph = lease_graph();
+            if fixture == LeaseFixture::Std && matches!(purpose, LoadFor::Prewarm) {
+                let resolved = lease_prewarm::resolve_installed(&sess, root.to_str().unwrap(), app,
+                    root.join("Cargo.toml").to_str().unwrap(), &["--bin".into(), app.into(), "--offline".into()],
+                    checked.then_some("release-checks")).unwrap();
+                let g = &resolved.g;
+                assert!(g.crates[g.root].bin && !g.crates[g.root].harness);
+                assert_eq!(resolved.cfgs[g.root].holds("debug_assertions"), checked);
+                assert_eq!(resolved.cfgs[g.root].holds("overflow_checks"), checked);
+                return lease_front(&sess, root.to_str().unwrap(), g, &resolved.order, &resolved.cfgs, purpose).unwrap();
+            }
+            let mut cfgs = vec![crate::program_cfg(&sess, &[]); order.len()];
+            if checked { cfgs[graph.root].set.extend(["debug_assertions".to_string(), "overflow_checks".to_string()]); }
+            lease_front(&sess, root.to_str().unwrap(), &graph, &order, &cfgs, purpose).unwrap()
+        };
+        let open = |mode| Arc::new(PoolPublisher::new(DesktopPool::open(&pool, mode).unwrap()));
+        let prewarm = |checked, interrupt| {
+            let publisher = open(Mode::On);
+            let fence = SourceFence { sequence: publisher.source_sequence(), seal: Digest32([7; 32]) };
+            let (mut owner, loaded) = front(LoadFor::Prewarm, checked);
+            let code = Arc::downgrade(&owner.unit.code);
+            let inputs = Arc::downgrade(owner.unit.prog.crates[loaded.root_crate as usize].env().unwrap().lease_inputs().unwrap());
+            // The compiler can yield to foreground work even when the OS pause
+            // probe below has seen no lease, cancellation, or memory pressure.
+            if interrupt { jit::set_o3_baseline_probes(|| true, || u64::MAX); }
+            let result = lease_prewarm::prepare(&mut owner.unit, loaded.root_crate, app, publisher,
+                fence, 0, Arc::new(move || (fence.sequence, 0)), 1, &|| Ok(false));
+            if interrupt { jit::set_o3_baseline_probes(|| false, || u64::MAX); }
+            drop(owner);
+            assert!(code.upgrade().is_none() && inputs.upgrade().is_none());
+            if interrupt {
+                assert!(matches!(result, Err(lease_prewarm::PrepareError::Interrupted)));
+                return;
+            }
+            let mut write = result.unwrap();
+            assert!(write.o3_functions() > 0);
+            if paired { assert_eq!(write.o3_functions(), 1, "only the independent dependency can publish"); }
+            assert!(write.store().unwrap() > 0);
+        };
+        prewarm(false, false);
+        let reader = open(Mode::ReadOnly);
+        let generation = || *PoolGenerationLease::pin(reader.clone()).unwrap().unwrap().selector();
+        let spec = AppSpec { package: app.into(), id: Some(1), ..Default::default() };
+        let run = |lease, text, checked, expected: u64, hit| {
+            let before = generation();
+            let tree = Arc::new(Tree { root: root.display().to_string(), id: lease, text, paired });
+            let source = Arc::downgrade(&tree);
+            let binding = vfs::bind_source(tree);
+            let id = prepare(&spec).unwrap();
+            let (mut owned, loaded) = front(LoadFor::Domain(id), checked);
+            let u = &mut owned.unit;
+            attach_lease_cache(u, app, reader.clone()).unwrap();
+            assert!(u.aux && u.tier1.is_none() && u.cache.is_some());
+            let code = Arc::downgrade(&u.code);
+            let inputs = Arc::downgrade(u.prog.crates[loaded.root_crate as usize].env().unwrap().lease_inputs().unwrap());
+            let (slot, entry) = crate::owner::call(crate::owner::Class::Program, || {
+                let leaf = u.prog.crates.iter().position(|c| u.prog.syms.str(c.name) == "fixture").unwrap() as u32;
+                if paired {
+                    assert_eq!(u.prog.crates.iter().filter(|c| u.prog.syms.str(c.name) == app).count(), 2);
+                } else { assert_eq!(leaf, loaded.root_crate); }
+                let slot = if fixture == LeaseFixture::Std {
+                    assert_eq!(u.prog.std_overflow_checks, checked);
+                    assert_eq!(u.prog.std_simd, lease == "simd");
+                    crate::cache::tests::slot(u, u.prog.prelude_crate.unwrap(), "profile_probe")
+                } else { crate::cache::tests::slot(u, leaf, "main") };
+                (slot, u.entry(slot))
+            });
+            let mut value = 5u64;
+            // SAFETY: this test owns the unpublished unit and its fixture takes one writable u64.
+            unsafe { jit::call_jit(loaded.unit, entry, (&raw mut value) as u64) }.unwrap_or_else(|e| panic!("{}", e.message));
+            assert_eq!(value, 5 ^ expected);
+            let u = &owned.unit;
+            let kind = u.code.read().unwrap().kind_of(u.fns[slot as usize].code);
+            assert_eq!(u.cache.as_ref().unwrap().pool_view().linked_code_key(slot).is_some(), hit, "{lease} {kind:?}");
+            assert_eq!(u.stats.tier1_cached, u32::from(hit), "{lease} {kind:?}");
+            if hit { assert_eq!(kind, jit::CodeKind::new(jit::tier::O3, jit::origin::CACHE)); }
+            else { assert_eq!(kind.origin, jit::origin::FRESH); }
+            drop(binding);
+            let base = u.syms.dom0();
+            let token = {
+                let mut ds = domains();
+                let d = ds.iter_mut().find(|d| d.info.id == id).unwrap();
+                d.compiling = false;
+                d.info.base = base;
+                d.info.state = DomainState::Running;
+                d.owned = Some(owned);
+                let token = reserve_main(d, 0, "lease".into());
+                count_loading(&ds);
+                token
+            };
+            assert!(source.upgrade().is_some());
+            thread_finished(base, token);
+            wait_thread_done(id);
+            retire(id).unwrap();
+            assert!(still_owned(id).is_none());
+            assert!(source.upgrade().is_none() && code.upgrade().is_none() && inputs.upgrade().is_none());
+            assert_eq!(generation(), before);
+        };
+        let release = generation();
+        if fixture == LeaseFixture::Std {
+            let simd = r#"#![no_std] #![feature(portable_simd)] pub extern "C" fn main(x: *mut u64) { core::profile_probe(x); }"#;
+            run("release", src, false, 42, true);
+            run("checked", src, true, 55, false);
+            run("simd", simd, false, 61, false);
+            assert_eq!(generation(), release);
+            prewarm(true, true);
+            assert_eq!(generation(), release);
+            prewarm(true, false);
+            let both = generation();
+            assert!(both.current.generation > release.current.generation);
+            run("checked-a", src, true, 55, true);
+            run("checked-b", src, true, 55, true);
+            run("again", src, false, 42, true);
+            run("simd", simd, false, 61, false);
+            assert_eq!(generation(), both);
+        } else {
+            run("alpha", src, false, 42, true);
+            run("beta", src, false, 42, true);
+            run("beta", dirty, false, 49, false);
+            if paired {
+                std::fs::write(out.join("meta.rs"), "pub const MASK: u64 = 55;").unwrap();
+                run("changed-output", src, false, 55, false);
+            }
+            assert_eq!(generation(), release);
+        }
+        drop(reader);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn lease_history_drains_after_failed_load_and_final_observer() {
+        isolated_test!(lease_history_drains_after_failed_load_and_final_observer);
+        let mut spec = AppSpec { package: "fixture".into(), id: Some(1), ..Default::default() };
+        let app = prepare(&spec).unwrap();
+        loading_failed(app, "resident");
+        let history = domains().len();
+        let observed = std::sync::Arc::new(AtomicBool::new(false));
+        let callback = observed.clone();
+        set_observer(move |id, status| {
+            if id != 3 { return; }
+            let reporting = domains().iter().any(|d| d.info.id == id && d.reclaiming);
+            if reporting {
+                release_lease(id);
+                assert_eq!(state(id).as_ref(), Some(status));
+                callback.store(true, Ordering::Release);
+            }
+        });
+        for id in 2..6 {
+            spec.id = Some(id);
+            assert_eq!(prepare_lease(&spec).unwrap(), id);
+            if id == 2 {
+                release_lease(id);
+                assert!(still_owned(id).is_some());
+            }
+            loading_failed(id, "lease");
+            if id >= 4 {
+                assert_eq!(state(id), Some(DomainState::Crashed("lease".into())));
+                retire(id).unwrap();
+                release_lease(id);
+            }
+            assert_eq!(state(id), None);
+            assert_eq!(domains().len(), history);
+        }
+        assert!(observed.load(Ordering::Acquire));
+        release_lease(app);
+        assert_eq!(state(app), Some(DomainState::Crashed("resident".into())));
+    }
+
+    #[test]
+    fn lease_reclamation_can_leave_the_compiler_owner() {
+        isolated_test!(lease_reclamation_can_leave_the_compiler_owner);
+        use std::sync::{Arc, atomic::AtomicUsize};
+        let spec = AppSpec { package: "fixture".into(), id: Some(1), ..Default::default() };
+        let reaped = Arc::new(AtomicUsize::new(0));
+        let count = reaped.clone();
+        set_observer(move |id, _| {
+            assert_eq!(id, 1);
+            assert!(!crate::owner::is_owner());
+            count.fetch_add(1, Ordering::SeqCst);
+        });
+        use crate::inspect::{self, Req, Out};
+        use std::ffi::c_void;
+        extern "C" fn query(_: *const u8, _: usize, sink: extern "C" fn(*const u8, usize, *mut c_void), ctx: *mut c_void) {
+            let reply = format!("{} {:p}\n", relax_domain_id(), jit::cur_unit());
+            sink(reply.as_ptr(), reply.len(), ctx);
+        }
+        extern "C" fn open(_: *const u8, _: usize, _: inspect::ServiceSink, _: *mut c_void) -> usize { 0 }
+        extern "C" fn close(_: usize) {}
+        let mut previous: Option<Callback> = None;
+        let mut prior_request: Option<String> = None;
+        for (i, exit_waiter) in [true, false].into_iter().enumerate() {
+            let id = prepare_lease(&spec).unwrap();
+            let (mut unit, _) = jit::tests::unit_of("lease_exit", "#![no_std] pub fn body() {}", &["body"], false);
+            unit.aux = true;
+            unit.tier1 = None;
+            let base = unit.syms.dom0();
+            let held = Arc::downgrade(&unit.domain_load);
+            let private = &raw mut *unit;
+            let (token, scope) = {
+                let mut ds = domains();
+                let d = ds.iter_mut().find(|d| d.info.id == id).unwrap();
+                d.compiling = false;
+                d.info.base = base;
+                d.info.state = DomainState::Running;
+                d.info.first_frame_ms = Some(0.0);
+                let lease = Some(LeaseState { exit_waiter, ..Default::default() });
+                d.owned = Some(OwnedUnit { unit, lease });
+                let token = reserve_main(d, 0, "lease".into());
+                let scope = Callback { id, base, started: d.started };
+                count_loading(&ds);
+                (token, scope)
+            };
+            let mut admissions = 0;
+            assert_eq!(settle_lease(id, &AtomicBool::new(true), || panic!("stopped")), 0);
+            assert_eq!(settle_lease(id, &AtomicBool::new(false), || { admissions += 1; true }), 0);
+            assert_eq!(settle_lease(id, &AtomicBool::new(false), || panic!("already settled")), 0);
+            assert_eq!(admissions, 1);
+            if let Some(old) = previous.replace(scope) {
+                assert!(old.call(|| panic!("old callback entered a new lease")).is_none());
+            }
+            let caller = jit::cur_unit();
+            let commands = ["click", "move", "drag", "scroll", "key", "type", "resize", "quit", "close", "tweak", "log"];
+            with_lease(id, || {
+                assert_eq!(current_lease(), Some(id));
+                for name in commands {
+                    inspect::relax_register_inspect(name.as_ptr(), name.len(), query);
+                }
+                inspect::relax_register_remote_service(b"app".as_ptr(), 3, 1, open, close);
+                if let Some(request) = &prior_request {
+                    assert!(inspect::engine_req::reply(request, "working", "late").is_err());
+                }
+                prior_request = Some(inspect::engine_req::post("fixture\0command request").unwrap());
+            }).unwrap();
+            assert!(inspect::domain_service(id, "app").is_some());
+            assert!(inspect::domain_service(id + 1, "app").is_none());
+            for cmd in commands {
+                let mut bytes = Vec::new();
+                let req = Req::parse(cmd);
+                let mut out = Out::new(&mut bytes);
+                assert!(!inspect::domain_command(id + 1, &req, &mut out));
+                assert!(inspect::domain_command(id, &req, &mut out));
+                assert_eq!(String::from_utf8(bytes).unwrap(), format!("{id} {private:p}\n"));
+                assert_eq!(jit::cur_unit(), caller);
+            }
+            with_lease(id, || {
+                // A pause racing with the stop must not need a subsequent continue.
+                begin_stop(id);
+                inspect::instrument::park_here(u64::MAX, "P1", "fixture", "");
+                assert!(inspect::instrument::parked_break(None).is_none());
+            }).unwrap();
+            inspect::stop_domain(id);
+            assert!(inspect::domain_service(id, "app").is_none());
+            assert!(!inspect::program_provides("click"));
+            if exit_waiter {
+                crate::owner::call(crate::owner::Class::Program, || thread_finished(base, token));
+                assert!(held.upgrade().is_some());
+                assert_eq!(reaped.load(Ordering::SeqCst), i);
+            } else {
+                thread_finished(base, token);
+                assert!(held.upgrade().is_none(), "without a waiter release remains synchronous");
+            }
+            wait_thread_done(id);
+            retire(id).unwrap();
+            assert!(held.upgrade().is_none());
+            assert!(still_owned(id).is_none());
+            assert_eq!(reaped.load(Ordering::SeqCst), i + 1);
+            assert_eq!(state(id), Some(DomainState::Stopped));
+        }
+        release_lease(1);
+        assert_eq!(state(1), None);
     }
 
     #[test]
@@ -4720,14 +5467,15 @@ mod tests {
         }
 
         /// Publishes `seal`'s image of `src` on the run's sources, with its
-        /// FastPage sections when `paged`. Returns the generation it selected.
-        fn publish(&self, seal: relax_pool_wire::recipe::AppSeal, src: &str, paged: bool) -> u64 {
+        /// FastPage sections when `paged`; `src` may import the host functions `exports`.
+        /// Returns the generation it selected.
+        fn publish(&self, seal: relax_pool_wire::recipe::AppSeal, src: &str, paged: bool, exports: &[&str]) -> u64 {
             use crate::cache::pool_publish::PublishRequest;
             use relax_pool_wire::PoolLease;
             let name = if seal == self.child { "child" } else { "parent" };
             let mut graph = self.target.test_graph(&self.dir.join(name), src);
-            let mut image = self.target.prepare_target_pool(&mut graph, self.dir.join(name).join("rows"), seal, &Default::default(), &[]).unwrap();
-            if seal == self.child { prelink_child(&mut image); }
+            let exports = exports.iter().map(|e| e.to_string()).collect();
+            let image = self.target.prepare_target_pool(&mut graph, self.dir.join(name).join("rows"), seal, &exports, &[]).unwrap();
             let request = PublishRequest { source: self.source, overlay_gen: 0, attempts: 1, cancel: &relax_pool_wire::NeverCancel };
             if paged { return image.publish(&self.pool, request).unwrap().selector.current.generation; }
             image.publish_canonical(&self.pool, request);
@@ -4764,16 +5512,17 @@ mod tests {
 
         let fx = PoolRun::new("pool");
         let (session, parent, child, source) = (fx.session.clone(), fx.parent, fx.child, fx.source);
-        // MakepadOS encodes the Linux TLS key. Darwin can execute the same
-        // sealed call graph without the Linux thread-pointer accesses.
-        let program = if cfg!(target_os = "linux") {
+        // MakepadOS encodes the Linux TLS key, which also reaches domain statics. Darwin, and
+        // Linux under Relax (a two-load key: `x64::TLS_TWO_LOAD`), execute the same sealed call
+        // graph without the thread-pointer accesses.
+        let program = if cfg!(all(target_os = "linux", not(relax))) {
             "#![no_std] #![feature(thread_local)] pub static mut VALUE:u64=3; #[thread_local] static mut LOCAL:u64=0;
              #[inline(never)] fn twice(x:u64)->u64{x*2} pub fn main(){unsafe{LOCAL+=VALUE; VALUE=twice(LOCAL)}}"
         } else {
             PoolRun::CHILD
         };
-        fx.publish(parent, PoolRun::PARENT, paged);
-        fx.publish(child, program, paged);
+        fx.publish(parent, PoolRun::PARENT, paged, &[]);
+        fx.publish(child, program, paged, &[]);
         let lease = PoolGenerationLease::pin(fx.pool.clone()).unwrap().unwrap();
         let abi = codegen_id::pool_abi().0;
         let facts = |seal| Arc::new(AppFactEnv::new(seal, abi).unwrap());
@@ -4828,7 +5577,7 @@ mod tests {
             let d = ds.iter().find(|d| d.info.id == 7).unwrap();
             let unit = &d.owned.as_ref().unwrap().unit;
             assert_eq!(unit.hydrate.state(), jit::HydrateState::Deferred);
-            if cfg!(target_os = "linux") {
+            if cfg!(all(target_os = "linux", not(relax))) {
                 let data = &unit.hydrate.pool_bridge().unwrap().boot.storage.statics[0];
                 // SAFETY: main returned and this thread still pins its only u64 static.
                 seen.store(unsafe { (data.address as *const u64).read_unaligned() }, Ordering::Release);
@@ -4836,7 +5585,7 @@ mod tests {
         })), ..Default::default() };
         let id = prepare(&spec).unwrap();
         let try_start = |req: &PoolLinkRequest<'_>, check: &dyn Fn() -> bool| {
-            start_pooled_in_run(&spec, id, RunGeneration { lease: &lease, seal: parent }, req, demand(child_facts.clone()), check)
+            start_pooled_in_run(&spec, id, RunGeneration { lease: &lease, seal: parent }, req, demand(child_facts.clone()), None, check)
         };
         req.seal.host_provided_abi = child.abi;
         assert!(matches!(try_start(&req, &|| true), Err(PoolLinkError::AppSealMismatch)));
@@ -4848,7 +5597,7 @@ mod tests {
         let absent = facts(&req.seal);
         let host = PoolHost::for_receiver(&req.seal, abi, 0, &[]).unwrap();
         let other = PoolLinkRequest { facts: &*absent, host: &host, current: req.current.clone(), ..req };
-        let miss = start_pooled_in_run(&spec, id, RunGeneration { lease: &lease, seal: parent }, &other, demand(absent.clone()), || true);
+        let miss = start_pooled_in_run(&spec, id, RunGeneration { lease: &lease, seal: parent }, &other, demand(absent.clone()), None, || true);
         assert!(matches!(miss, Err(PoolLinkError::MissingCompulsoryObject(_))), "{miss:?}");
         req.seal = child;
         let mut tls_used = || (wm.tls_alloc(0, 1), crate::os::tls::static_tls_arena().map(|(arena, _)| arena.in_use()));
@@ -4877,7 +5626,7 @@ mod tests {
         assert_eq!(jit::jit_obs().symbol_decision(0), Some(parent_decision));
         wait_thread_done(id);
         assert_eq!(state(id), Some(DomainState::Exited(0)));
-        if cfg!(target_os = "linux") {
+        if cfg!(all(target_os = "linux", not(relax))) {
             assert_eq!(result.load(Ordering::Acquire), 6);
             assert_ne!(tls_used(), tls);
         }
@@ -4889,7 +5638,7 @@ mod tests {
         assert_eq!(jit::jit_obs().symbol_decision(0), Some(parent_decision));
         wait_thread_done(reopened);
         assert_eq!(state(reopened), Some(DomainState::Exited(0)));
-        if cfg!(target_os = "linux") {
+        if cfg!(all(target_os = "linux", not(relax))) {
             assert_eq!(result.load(Ordering::Acquire), 6, "each launch owns its static and TLS initializers");
         }
         assert_eq!(still_owned(reopened), None);
@@ -4904,7 +5653,7 @@ mod tests {
         assert!(after.linked_o3_baseline > before.linked_o3_baseline);
         if paged {
             assert_eq!(after.dict_rows_visited, before.dict_rows_visited, "mapped children never reopen the canonical dictionary");
-            assert_eq!(after.direct_installs, before.direct_installs, "no child callback waits for a lazy install");
+            assert!(after.direct_installs > before.direct_installs, "the child links its callee on its own demand");
         } else {
             assert!(after.dict_rows_visited > before.dict_rows_visited);
         }
@@ -4913,6 +5662,15 @@ mod tests {
         assert!(matches!(try_start(&req, &|| true), Err(PoolLinkError::Cancelled)));
         loading_failed(again, "cancelled");
         assert_eq!(state(again), Some(DomainState::Stopped));
+        // Another window of the run's own app links the record the run booted from.
+        let own = PoolHost::for_receiver(&parent, abi, 0, &[]).unwrap();
+        let twin = AppSpec { package: "parent".into(), id: Some(8), ..Default::default() };
+        let twin_id = prepare(&twin).unwrap();
+        let second = PoolLinkRequest { seal: parent, host: &own, facts: &*parent_facts, current: req.current.clone(), ..req };
+        assert_eq!(start_pooled_in_run(&twin, twin_id, RunGeneration { lease: &lease, seal: parent }, &second,
+            demand(parent_facts.clone()), None, || true).unwrap(), twin_id);
+        wait_thread_done(twin_id);
+        assert_eq!(state(twin_id), Some(DomainState::Exited(0)));
         unsafe { crate::run::set_running_unit(std::ptr::null_mut()); jit::clear_runtime_unit_for_test(up); }
         drop((wm, lease));
         fx.finish();
@@ -4929,10 +5687,10 @@ mod tests {
 
         let fx = PoolRun::new("cold-pool");
         // A cold boot publishes its own generation and holds it for the run.
-        let held = fx.publish(fx.parent, PoolRun::PARENT, true);
+        let held = fx.publish(fx.parent, PoolRun::PARENT, true, &[]);
         let lease = PoolGenerationLease::pin(fx.pool.clone()).unwrap().unwrap();
         // Background prewarm then publishes the child on the same sources.
-        let newer = fx.publish(fx.child, PoolRun::CHILD, true);
+        let newer = fx.publish(fx.child, PoolRun::CHILD, true, &[]);
         assert!(lease.selector().current.generation == held && newer > held);
         let abi = crate::codegen_id::pool_abi().0;
         let facts = Arc::new(AppFactEnv::new(&fx.child, abi).unwrap());
@@ -4966,7 +5724,7 @@ mod tests {
         let id = prepare(&spec).unwrap();
         let start = |seal, request: &PoolLinkRequest<'_>| {
             let demand = PoolDemandRequest { facts: facts.clone(), abi_flags: 0, reach: Default::default(), cancel: Arc::default() };
-            start_pooled_in_run(&spec, id, RunGeneration { lease: &lease, seal }, request, demand, || true)
+            start_pooled_in_run(&spec, id, RunGeneration { lease: &lease, seal }, request, demand, None, || true)
         };
         // Without a bridge the run's seal and this process's pool ABI still bind the child.
         let mut stranger = fx.parent;
@@ -4991,6 +5749,225 @@ mod tests {
         unsafe { crate::run::set_running_unit(std::ptr::null_mut()); jit::clear_runtime_unit_for_test(up); }
         drop((wm, lease));
         fx.finish();
+    }
+
+    /// A pooled child that links `twice` and `gate` on its own demand, then waits until the test
+    /// creates `<dir>/go` (`GatedRun::open`); with `<dir>/cold` there too it first calls `cold`,
+    /// which its image holds (reachable) but no launch links before entry. It reads the files with
+    /// the host's `access`: no static or thread-local of its own, so a host that keys its TLS
+    /// otherwise than MakepadOS (Darwin, Relax) runs it too.
+    #[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
+    fn gated_child(dir: &std::path::Path) -> String {
+        let path = |name: &str| {
+            let path = dir.join(name).into_os_string().into_string().unwrap();
+            assert!(!path.contains(['"', '\\']), "{path}");
+            format!("b\"{path}\\0\" as *const [u8; {}] as *const u8", path.len() + 1)
+        };
+        format!("#![no_std] extern \"C\" {{ fn access(path: *const u8, mode: i32) -> i32; }}
+            #[inline(never)] fn twice(x:u64)->u64{{x*2}} #[inline(never)] fn cold(x:u64)->u64{{x+1}}
+            #[inline(never)] fn gate(path: *const u8)->i32{{unsafe{{access(path,0)}}}}
+            pub fn main(){{let x=twice(3); while gate({go})!=0 {{}} if gate({cold})==0 && cold(x)==0 {{loop{{}}}}}}",
+            go = path("go"), cold = path("cold"))
+    }
+
+    /// A cold parent running beside `gated_child`'s pooled image, published after the run's
+    /// generation (as background prewarm does).
+    #[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
+    struct GatedRun {
+        fx: PoolRun,
+        lease: PoolGenerationLease<crate::cache::pool_publish::PoolPublisher<crate::cache::pool_desktop::DesktopPool>>,
+        wm: Box<Unit>,
+        facts: std::sync::Arc<crate::cache::pool_runtime::AppFactEnv>,
+        host: jit::pool_link::PoolHost,
+    }
+
+    #[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
+    impl GatedRun {
+        fn new(name: &str) -> Self {
+            let fx = PoolRun::new(name);
+            fx.publish(fx.parent, PoolRun::PARENT, true, &[]);
+            let lease = PoolGenerationLease::pin(fx.pool.clone()).unwrap().unwrap();
+            fx.publish(fx.child, &gated_child(&fx.dir), true, &["access"]);
+            let abi = crate::codegen_id::pool_abi().0;
+            let facts = std::sync::Arc::new(crate::cache::pool_runtime::AppFactEnv::new(&fx.child, abi).unwrap());
+            let host = jit::pool_link::PoolHost::for_receiver(&fx.child, abi, 0, &[]).unwrap();
+            let path = fx.dir.join("cold.rs");
+            std::fs::write(&path, PoolRun::PARENT).unwrap();
+            let mut prog = crate::program::Program::new(&fx.session);
+            prog.load_crate("cold", path.to_str().unwrap(), 2021, crate::cfg::CfgSet::host(&fx.session, &[]), vec![]).unwrap();
+            let mut tcx = crate::tcx::Tcx::new();
+            tcx.collect(&prog);
+            let mut wm = Unit::new(prog, tcx, 0);
+            wm.retired = true;
+            let up = &mut *wm as *mut Unit;
+            // SAFETY: this isolated process keeps the boot unit until `finish`, after every
+            // child has exited.
+            unsafe { jit::set_runtime_unit(up); crate::run::set_running_unit(up); }
+            Self { fx, lease, wm, facts, host }
+        }
+
+        fn request(&self) -> PoolLinkRequest<'_> {
+            PoolLinkRequest { session: &self.fx.session, seal: self.fx.child, source: self.fx.source,
+                current: std::sync::Arc::new(std::sync::RwLock::new(self.fx.source)), dispatch_abi: crate::codegen_id::pool_abi().0,
+                routes_allocator: false, host: &self.host, facts: &*self.facts, callbacks: &[], workers: 2, cancel: &relax_pool_wire::NeverCancel }
+        }
+
+        /// Starts prepared child `spec` from the pool, keeping its cohort under `cohort`.
+        fn start(&self, spec: &AppSpec, cohort: Option<&std::path::Path>) -> DomainId {
+            let id = prepare(spec).unwrap();
+            let demand = jit::PoolDemandRequest { facts: self.facts.clone(), abi_flags: 0, reach: Default::default(), cancel: Default::default() };
+            let run = RunGeneration { lease: &self.lease, seal: self.fx.parent };
+            assert_eq!(start_pooled_in_run(spec, id, run, &self.request(), demand, cohort, || true).unwrap(), id);
+            id
+        }
+
+        /// Lets every running child past its gate (`gated_child`), through `cold` first if `cold`.
+        fn open(&self, cold: bool) {
+            if cold { std::fs::write(self.fx.dir.join("cold"), b"").unwrap(); }
+            std::fs::write(self.fx.dir.join("go"), b"").unwrap();
+        }
+
+        /// Closes the gate for the next launch.
+        fn close(&self) {
+            for name in ["go", "cold"] {
+                if let Err(e) = std::fs::remove_file(self.fx.dir.join(name)) { assert_eq!(e.kind(), std::io::ErrorKind::NotFound); }
+            }
+        }
+
+        fn finish(self) {
+            let Self { fx, lease, mut wm, .. } = self;
+            // SAFETY: every child has exited; nothing runs in the boot unit.
+            unsafe { crate::run::set_running_unit(std::ptr::null_mut()); jit::clear_runtime_unit_for_test(&mut *wm); }
+            drop((wm, lease));
+            fx.finish();
+        }
+    }
+
+    /// `f` on running child `id`'s unit and the slot whose name ends with `name`.
+    #[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
+    fn child_slot<T>(id: DomainId, name: &str, f: impl FnOnce(&Unit, &crate::cache::pool_bind::Bridge, u32) -> T) -> T {
+        let ds = domains();
+        let unit = &ds.iter().find(|d| d.info.id == id).unwrap().owned.as_ref().unwrap().unit;
+        let b = unit.hydrate.pool_bridge().unwrap();
+        let slot = (0..b.slot_count() as u32)
+            .find(|&i| jit::pool_demand::slot_diag_name(&unit.hydrate, i).is_some_and(|n| n.ends_with(name))).unwrap();
+        f(unit, b, slot)
+    }
+
+    #[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
+    fn child_installed(id: DomainId, name: &str) -> bool {
+        child_slot(id, name, |_, b, slot| b.installed(slot).is_some())
+    }
+
+    /// Child `id` presented its first frame (as `first_present` on its own thread).
+    #[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
+    fn presented(id: DomainId) {
+        {
+            let mut ds = domains();
+            let d = ds.iter_mut().find(|d| d.info.id == id).unwrap();
+            d.info.first_frame_ms = Some(d.started.elapsed().as_secs_f64() * 1e3);
+        }
+        CHANGED.notify_all();
+    }
+
+    #[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
+    fn wait_for(what: &str, ok: impl Fn() -> bool) {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !ok() {
+            assert!(std::time::Instant::now() < end, "timed out waiting for {what}");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    /// A pooled child enters with only its startup pack linked, links the rest on its own demand
+    /// in its own unit, keeps that demand as its startup cohort once it presented and went
+    /// quiet, then links its remaining bodies in the background. Its next launch links the
+    /// cohort before entry. The run's unit, front, decisions and compiles are untouched.
+    #[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
+    #[test]
+    fn a_pooled_child_links_on_demand_keeps_its_cohort_and_links_its_tail() {
+        isolated_test!(a_pooled_child_links_on_demand_keeps_its_cohort_and_links_its_tail);
+        use std::sync::{Arc, atomic::AtomicU8};
+        let run = GatedRun::new("child-tail");
+        let cohort = run.fx.dir.join("cache");
+        let file = jit::pool_demand::cohort::path(&cohort, &run.fx.child.key);
+        // Whether `twice` was installed when main began: 1 no, 2 yes.
+        let entered = Arc::new(AtomicU8::new(0));
+        let seen = entered.clone();
+        let spec = AppSpec { package: "child".into(), id: Some(7), around: Some(Arc::new(move |run| {
+            seen.store(1 + child_installed(7, "twice") as u8, Ordering::Release);
+            run();
+        })), ..Default::default() };
+        // The run's decisions, sized as a pool launch sizes them: the child's slots reuse its numbers.
+        jit::jit_obs().reserve_symbols(8);
+        let parent_decision = jit::ObsDecision::Selected(jit::SelectionReason::DemandLinked);
+        jit::jit_obs().record_decision(0, parent_decision);
+        let before = jit::jit_obs().snapshot().counters;
+        let id = run.start(&spec, Some(&cohort));
+        wait_for("the child's demand link", || child_installed(id, "twice"));
+        assert_eq!(entered.load(Ordering::Acquire), 1, "a fresh child links twice on its first call");
+        assert!(!child_installed(id, "cold"), "nothing links a cold body before the child settles");
+        let linked = jit::jit_obs().snapshot().counters;
+        assert!(linked.direct_installs > before.direct_installs);
+        presented(id);
+        wait_for("the child's tail", || child_installed(id, "cold"));
+        assert!(file.is_file(), "the settled child keeps its startup cohort");
+        // The child spins in `gate`: its demand order (after its launch's) is complete, and only
+        // the tail linked `cold`.
+        let demanded = |name| child_slot(id, name, |u, _, slot| u.start_order[u.pool_order_len..].contains(&slot));
+        assert!(demanded("twice") && demanded("gate"), "the child's own order");
+        assert!(!demanded("cold"), "the tail is no demand");
+        run.open(false);
+        wait_thread_done(id);
+        assert_eq!(state(id), Some(DomainState::Exited(0)));
+        assert_eq!(still_owned(id), None);
+        // The next launch links the kept cohort before entry: no call waits for a link.
+        run.close();
+        entered.store(0, Ordering::Release);
+        let again = jit::jit_obs().snapshot().counters;
+        assert_eq!(run.start(&spec, Some(&cohort)), id);
+        run.open(false);
+        wait_thread_done(id);
+        assert_eq!(state(id), Some(DomainState::Exited(0)));
+        assert_eq!(entered.load(Ordering::Acquire), 2, "the kept cohort linked before entry");
+        let after = jit::jit_obs().snapshot().counters;
+        assert_eq!(after.direct_installs, again.direct_installs, "a warm relaunch demand-linked");
+        assert_eq!(jit::jit_obs().symbol_decision(0), Some(parent_decision));
+        assert_eq!((after.frontend_requests, after.frontend_starts), (before.frontend_requests, before.frontend_starts));
+        assert_eq!(after.fns_compiled, before.fns_compiled);
+        assert!(run.wm.hydrate.is_ready() && run.wm.hydrate.pool_bridge().is_none());
+        run.finish();
+    }
+
+    /// Two children of one app at once (two windows): each links on its own demand into its
+    /// own unit and code, in parallel, and both run to their ends.
+    #[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
+    #[test]
+    fn concurrent_pooled_children_link_in_their_own_units() {
+        isolated_test!(concurrent_pooled_children_link_in_their_own_units);
+        let run = GatedRun::new("child-pair");
+        let specs = [7, 8].map(|id| AppSpec { package: "child".into(), id: Some(id), ..Default::default() });
+        let before = jit::jit_obs().snapshot().counters;
+        let ids = std::thread::scope(|s| {
+            let started = specs.each_ref().map(|spec| { let run = &run; s.spawn(move || run.start(spec, None)) });
+            started.map(|t| t.join().unwrap())
+        });
+        assert_eq!(ids, [7, 8]);
+        for id in ids { wait_for("each child's demand link", || child_installed(id, "twice")); }
+        let code = ids.map(|id| child_slot(id, "twice", |_, b, slot| b.installed(slot).unwrap().code));
+        assert_ne!(code[0], code[1], "each child links into its own code");
+        // Both gates open together: each child links `cold` on its own demand.
+        run.open(true);
+        for id in ids {
+            wait_thread_done(id);
+            assert_eq!(state(id), Some(DomainState::Exited(0)));
+            assert_eq!(still_owned(id), None);
+        }
+        let after = jit::jit_obs().snapshot().counters;
+        assert!(after.direct_installs >= before.direct_installs + 4, "{} -> {}", before.direct_installs, after.direct_installs);
+        assert_eq!(after.fns_compiled, before.fns_compiled);
+        assert_eq!(after.frontend_requests, before.frontend_requests);
+        run.finish();
     }
 
     #[test]
@@ -5162,6 +6139,9 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn lease_checks_and_tests_retire_without_growing_the_resident_program() {
+        #[cfg(any(target_vendor = "apple", all(target_os = "linux", target_arch = "x86_64")))]
+        if !crate::test_child::run_alone_within(module_path!(), "lease_checks_and_tests_retire_without_growing_the_resident_program", 90) { return; }
+        #[cfg(not(any(target_vendor = "apple", all(target_os = "linux", target_arch = "x86_64"))))]
         isolated_test!(lease_checks_and_tests_retire_without_growing_the_resident_program);
         use crate::borrowck::event::{set_app_scope, user_types_wanted};
         use crate::vfs::{self, Metadata, ScopedVfs};
@@ -5183,7 +6163,9 @@ mod tests {
             }
             fn read(&self, rel: &str) -> io::Result<Arc<[u8]>> {
                 let text = match rel {
-                    "Cargo.toml" => "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\npath = \"lib.rs\"\n[workspace]\n",
+                    "Cargo.toml" => concat!("[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\npath = \"lib.rs\"\n[workspace]\n",
+                        "[profile.test]\ndebug-assertions = false\noverflow-checks = false\n",
+                        "[profile.release-checks]\ninherits = \"release\"\ndebug-assertions = true\noverflow-checks = true\n"),
                     "lib.rs" => self.1,
                     _ => return Err(io::ErrorKind::NotFound.into()),
                 };
@@ -5238,6 +6220,13 @@ mod tests {
                 *cell.borrow_mut() = part[0];
             }
             #[test] fn worker() {
+                assert!(cfg!(debug_assertions));
+                let past = std::panic::catch_unwind(|| {
+                    let mut r = std::hint::black_box(255u8)..;
+                    r.next();
+                    r.start as usize
+                });
+                assert!(past.is_err());
                 let cell = std::cell::RefCell::new(0);
                 edit(&mut [7; 4], &cell);
                 assert_eq!(*cell.borrow(), 7);
@@ -5258,9 +6247,11 @@ mod tests {
         let errors = check_lease("fixture", &[], "fixed").unwrap();
         assert!(errors.is_empty(), "{errors:?}");
         assert!(!user_types_wanted(&background, k));
-        let spec = AppSpec { package: "fixture".into(), test: Some(TestTarget::Lib), ..Default::default() };
-        let id = prepare(&spec).unwrap();
-        start_prepared_lease(spec, id, "fixed").unwrap();
+        let spec = AppSpec { package: "fixture".into(), test: Some(TestTarget::Lib),
+            cargo_flags: vec!["--profile".into(), "release-checks".into()], ..Default::default() };
+        let history = domains().len();
+        let id = prepare_lease(&spec).unwrap();
+        start_prepared_lease(spec.clone(), id, "fixed").unwrap();
         wait_thread_done(id);
         assert_eq!(state(id), Some(DomainState::Exited(101)));
         let event = crate::inspect::events::newest().unwrap();
@@ -5277,6 +6268,29 @@ mod tests {
         crate::crates::set_config_env(host_config);
         drop(guard);
         assert!(weak.upgrade().is_none());
+
+        // A source that exits even with status zero cannot report a pass.
+        let guard = vfs::bind_source(Arc::new(Tree("early", "#[test] fn early() { std::process::exit(0); }")));
+        let early = AppSpec { test_edit: Some((7, vec!["lib.rs".into()])), ..spec };
+        let first = id;
+        let id = prepare_lease(&early).unwrap();
+        assert_ne!(first, id);
+        release_lease(first);
+        assert!(state(first).is_none());
+        start_prepared_lease(early, id, "early").unwrap();
+        wait_thread_done(id);
+        assert_eq!(state(id), Some(DomainState::Exited(101)));
+        let event = crate::inspect::events::newest().unwrap();
+        for field in [format!(r#""domain":{id}"#), r#""group":7"#.into(), r#""failed":1"#.into(),
+            r#""restarted":true"#.into(), "status 0 before reporting results".into()] {
+            assert!(event.contains(&field), "{event}");
+        }
+        assert!(still_owned(id).is_none());
+        assert_eq!(resident(), before);
+        release_lease(id);
+        assert!(state(id).is_none());
+        assert_eq!(domains().len(), history);
+        drop(guard);
     }
 
     #[test]
@@ -5330,6 +6344,27 @@ mod tests {
             while !ds.iter().find(|d| d.info.id == 0).unwrap().threads.is_empty() { ds = ds.wait(); }
             assert_eq!(marker.load(Ordering::Acquire), before + 2, "detached child completed its static write");
         }
+    }
+
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    #[test]
+    fn pooled_main_quitting_on_a_lazy_miss_exits_successfully() {
+        isolated_test!(pooled_main_quitting_on_a_lazy_miss_exits_successfully);
+        let mut u = jit::pool_demand::tests::warm_caller_with_missing_leaf();
+        let spec = AppSpec { package: "fixture".into(), around: Some(std::sync::Arc::new(|run| {
+            jit::QUIT_SEEN.store(true, Ordering::Release);
+            run();
+            jit::QUIT_SEEN.store(false, Ordering::Release);
+        })), ..Default::default() };
+        let id = prepare(&spec).unwrap();
+        crate::run::set_app_domain(id);
+        let slots = jit::BootSlots { main: 0, lang: None, ctors: vec![] };
+        let handoff = crate::run::Handoff::Linked { root: 0, slots, allocator: None };
+        start_prepared(&mut *u, spec, id, Some(handoff)).unwrap();
+        wait_thread_done(id);
+        assert_eq!(jit::pool_demand::stats(&u.hydrate).unwrap().misses, 1);
+        assert!(!cancelled(id));
+        assert_eq!(state(id), Some(DomainState::Exited(0)));
     }
 
     #[test]
@@ -5401,6 +6436,36 @@ mod tests {
             assert!(!registered(b) && threads_besides(b, 0).is_empty(), "the call's registration in b ended with it");
         }).join().unwrap();
         domains().retain(|d| d.info.base != a && d.info.base != b);
+    }
+
+    /// A new native thread names the default block, which is the app's own when it runs in its
+    /// unit's (a pooled launch), and is in no heap. A callback must not leave it in the app's:
+    /// it has no registration there for the app's teardown to wait for.
+    #[test]
+    fn a_host_callback_leaves_a_thread_in_no_heap_there() {
+        isolated_test!(a_host_callback_leaves_a_thread_in_no_heap_there);
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let base = 0x7300_0000u64;
+        std::thread::spawn(move || register_boot("app", base)).join().unwrap();
+        let heap = ProgramHeap::new(base, None).unwrap();
+        {
+            let mut ds = domains();
+            let d = ds.iter_mut().find(|d| d.info.base == base).unwrap();
+            d.info.id = 7;
+            d.heap = Some(heap);
+        }
+        // the app's own thread: the call's end is not its teardown
+        relax_domain_reserve(base);
+        std::thread::spawn(move || {
+            select(base);
+            let app = callback().expect("a running domain");
+            unsafe { crate::zone_alloc::domain::enter(std::ptr::null()) };
+            assert_eq!(app.call(|| !crate::zone_alloc::domain::current().is_null()), Some(true), "the call runs in the app's heap");
+            assert_eq!(current(), base);
+            assert!(crate::zone_alloc::domain::current().is_null(), "the call left the thread in the app's heap");
+        }).join().unwrap();
+        let app = { let mut ds = domains(); let i = ds.iter().position(|d| d.info.base == base).unwrap(); ds.remove(i) };
+        drop(app);
     }
 
     #[test]
@@ -5660,6 +6725,7 @@ mod tests {
         isolated_test!(a_stop_does_not_wait_for_a_main_parked_at_a_fault);
         let (id, main_os_id): (DomainId, u64) = (77, 4242);
         domains().push(Domain {
+            history: History::Resident,
             info: DomainInfo { id, package: "held".into(), parent: None, state: DomainState::Running, base: 0x7000_0000, crates: 0, reused: 0, loaded: 0, new_crates: Vec::new(), resolve_ms: 0.0, load_ms: 0.0, spawn_ms: 0.0, first_frame_ms: None, threads: 0, thread_tids: Vec::new(), thread_names: Vec::new(), started_elapsed_ms: 0, arena_in_use: 0, arena_committed: 0, arena_detail: (0, 0, 0), arena_reserved: 0, static_committed: 0 },
             started: std::time::Instant::now(),
             args: Vec::new(),
@@ -5667,7 +6733,7 @@ mod tests {
             thread_done: false,
             main: 9,
             main_held: false,
-            compiling: false, reclaiming: false, cancel: false, reported: false, unit: 0, owned: None,
+            compiling: false, reclaiming: false, cancel: false, reported: false, unit: 0, owned: None, tail: None,
             threads: vec![DomainThread::new(9, "domain-77-held".into(), main_os_id, 0), DomainThread::new(10, "worker".into(), 4343, 0)],
             heap: None,
         });

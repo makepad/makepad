@@ -229,6 +229,17 @@ pub(crate) fn canonicalize_drop_glue(u: &Unit, ty: TyId) -> FnKey {
 }
 
 fn canonicalize_d(u: &Unit, ty: TyId, depth: u32) -> FnKey {
+    if let &TyKind::Shape(id) = u.tcx.tys.kind(ty) {
+        use crate::types::shape::ShapeDrop;
+        return match id.drop {
+            ShapeDrop::Plan(plan, _) => plan_key(u, plan),
+            ShapeDrop::Glue(t) => FnKey::Glue(GLUE_DROP, t),
+            ShapeDrop::None => {
+                assert!(!u.needs_drop_glue(ty), "drop of layout-only parameter");
+                unit_glue(u)
+            }
+        };
+    }
     if !is_fold_safe_ty(u, ty) || is_unsized(u, ty) {
         return FnKey::Glue(GLUE_DROP, ty);
     }
@@ -347,6 +358,18 @@ fn field_steps(u: &Unit, unwind: bool, off: u32, ft: TyId, flat_depth: u32, dept
         return Some(());
     }
     if flat_depth < FLATTEN_MAX_DEPTH {
+        // A shape has its type's plan, whose fields stand in place here as the type's would.
+        if let &TyKind::Shape(id) = u.tcx.tys.kind(ft) {
+            if let crate::types::shape::ShapeDrop::Plan(plan, _) = id.drop {
+                if let DropPlan::Flat { user_drop: None, steps } = &*u.drop_plans.get_arc(plan) {
+                    let moved: Option<Vec<_>> = steps.iter().map(|st| Some(DropStep { off: off.checked_add(st.off)?, ..st.clone() })).collect();
+                    if let Some(sub) = moved.filter(|sub| sub.len() <= FLATTEN_MAX_STEPS && sub.iter().all(|st| st.packed_copy.is_none() && st.count == 1)) {
+                        out.extend(sub);
+                        return Some(());
+                    }
+                }
+            }
+        }
         if let Some(inner) = flatten_fields(u, ft) {
             let mut sub = Vec::new();
             let all = inner.iter().all(|&(o, t)| off.checked_add(o).and_then(|a| field_steps(u, unwind, a, t, flat_depth + 1, depth + 1, &mut sub)).is_some());
@@ -1077,6 +1100,10 @@ fn reference_of(u: &Unit, unwind: bool, ty: TyId, off: u32, out: &mut Vec<Norm>,
     }
     let tys = &u.tcx.tys;
     match tys.kind(ty).clone() {
+        TyKind::Shape(id) => match id.drop {
+            crate::types::shape::ShapeDrop::Plan(plan, _) => expand_plan(u, &u.drop_plans.get_arc(plan), off, out, depth + 1),
+            _ => reference_field(u, unwind, ty, off, out, depth),
+        },
         TyKind::Adt(d, args, _) => {
             let adt = u.tcx.adts.get(&d)?.clone();
             if let Some((ud, _)) = user_drop_of(u, d, ty, unwind).ok()? {
@@ -1208,7 +1235,11 @@ fn verify_key(u: &Unit, ty: TyId, key: FnKey, build: fn(&Unit, TyId) -> Option<D
     let walked = reference_of(u, unwind, ty, 0, &mut want, 0);
     // a plan built again is the same plan (the same index): what a run folds to does not
     // depend on which type, thread or order built it first
-    let rebuilt = (!u.needs_drop_glue(ty) && key == unit_glue(u)) || key_of_plan(u, ty, build(u, ty)) == key;
+    let rebuilt = if matches!(u.tcx.tys.kind(ty), TyKind::Shape(_)) {
+        canonicalize_drop_glue(u, ty) == key
+    } else {
+        (!u.needs_drop_glue(ty) && key == unit_glue(u)) || key_of_plan(u, ty, build(u, ty)) == key
+    };
     if expanded.is_some() && walked.is_some() && got == want && rebuilt {
         return Ok(());
     }

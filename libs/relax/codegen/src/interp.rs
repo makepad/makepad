@@ -2967,6 +2967,78 @@ fn coalesce(f: &Func) -> (Vec<u32>, std::collections::HashSet<(u32, u32)>) {
     (alias, skip)
 }
 
+/// The cells of a frame too large for one per vreg: a value defined and last read inside one block
+/// gives its cell to later values of its class; parameters and values that cross blocks keep their
+/// own, and a vreg nothing names has none. A cell is free from the instruction after its last read,
+/// so no handler reads an operand from a cell it has written. `alias`: each vreg's representative
+/// (`coalesce`). Returns each vreg's cell and the cells used.
+fn share_cells(f: &Func, alias: &[u32]) -> (Vec<u32>, u32) {
+    const NONE: u32 = u32::MAX;
+    const CROSSES: u32 = u32::MAX - 1;
+    let n = f.vregs.len();
+    // per representative: the block it lives in, and its last position there
+    let mut home = vec![NONE; n];
+    let mut last = vec![0u32; n];
+    for p in &f.params {
+        home[alias[p.0 as usize] as usize] = CROSSES;
+    }
+    let mut tu = Vec::new();
+    for (bi, b) in f.blocks.iter().enumerate() {
+        let bi = bi as u32;
+        relax_backend::regalloc::term_uses(&b.term, &mut tu);
+        let read = |home: &mut [u32], last: &mut [u32], v: VReg, at: usize| {
+            let r = alias[v.0 as usize] as usize;
+            // read before any write in this block: its value came from another
+            if home[r] != bi { home[r] = CROSSES; }
+            last[r] = at as u32;
+        };
+        for (at, i) in b.insts.iter().enumerate() {
+            i.for_uses(|v| read(&mut home, &mut last, v, at));
+            i.for_defs(|v| {
+                let r = alias[v.0 as usize] as usize;
+                match home[r] {
+                    NONE => home[r] = bi,
+                    h if h != bi => home[r] = CROSSES,
+                    _ => {}
+                }
+                last[r] = at as u32;
+            });
+        }
+        for &v in &tu { read(&mut home, &mut last, v, b.insts.len()); }
+    }
+    let width = |r: usize| if f.vregs[r] == Cls::V128 { 2 } else { 1 };
+    let mut cell = vec![NONE; n];
+    let mut cells = 0;
+    for r in 0..n {
+        if home[r] == CROSSES {
+            cell[r] = cells;
+            cells += width(r);
+        }
+    }
+    let mut free: [Vec<u32>; 2] = Default::default();
+    for b in &f.blocks {
+        let mut held = std::collections::BinaryHeap::new();
+        for (at, i) in b.insts.iter().enumerate() {
+            while let Some(&std::cmp::Reverse((end, r))) = held.peek() {
+                if end as usize >= at { break; }
+                held.pop();
+                free[width(r) as usize - 1].push(cell[r]);
+            }
+            i.for_defs(|v| {
+                let r = alias[v.0 as usize] as usize;
+                if cell[r] != NONE { return; }
+                cell[r] = free[width(r) as usize - 1].pop().unwrap_or_else(|| {
+                    cells += width(r);
+                    cells - width(r)
+                });
+                held.push(std::cmp::Reverse((last[r], r)));
+            });
+        }
+        for std::cmp::Reverse((_, r)) in held { free[width(r) as usize - 1].push(cell[r]); }
+    }
+    (alias.iter().map(|&r| if cell[r as usize] == NONE { 0 } else { cell[r as usize] }).collect(), cells)
+}
+
 fn lower(options: &relax_session::Options, f: &Func, slots: SlotsPtr, syms: u64, sym_class: u64) -> Result<(IFunc, Persist), &'static str> {
     // a naked fn is its asm block alone: machine code only
     if f.naked {
@@ -2975,13 +3047,14 @@ fn lower(options: &relax_session::Options, f: &Func, slots: SlotsPtr, syms: u64,
     let covered = relax_backend::passes::lower_coverage(f);
     let f = covered.as_ref().unwrap_or(f);
     // the x64 vectoriser's masked accesses (AVX-512) run as per-lane code, its 512-bit and
-    // 256-bit vectors as their 128-bit quarters / halves
+    // 256-bit vectors as their 128-bit quarters / halves; a byte shuffle moves its bytes one by one
     let wide = f.vregs.iter().any(|c| matches!(c, Cls::V256 | Cls::V512));
-    let halves = (wide || relax_backend::legal::lowers_vmask(f, &|_| false)).then(|| {
+    let halves = (wide || relax_backend::legal::lowers_vmask(f, &|_| false) || relax_backend::legal::needed(f, &|_| true, false)).then(|| {
         let mut g = f.clone();
         relax_backend::legal::split_v512(&mut g);
         relax_backend::legal::lower_vmask(&mut g, &|_| false);
         relax_backend::legal::split_v256(&mut g);
+        relax_backend::legal::legalize(&mut g, &|_| true, false);
         g
     });
     let f = halves.as_ref().unwrap_or(f);
@@ -3003,8 +3076,13 @@ fn lower(options: &relax_session::Options, f: &Func, slots: SlotsPtr, syms: u64,
     for v in 0..f.vregs.len() {
         cell[v] = cell[alias[v] as usize];
     }
-    if n > 0xffff {
-        return Err("more than 65535 frame cells");
+    // an operand word holds a cell in 16 bits
+    let shared = n > 0xffff;
+    if shared {
+        (cell, n) = share_cells(f, &alias);
+        if n > 0xffff {
+            return Err("more than 65535 frame cells");
+        }
     }
     let mut bytes = (n as u64 * 8 + 15) & !15;
     let mut align = 64usize;
@@ -3120,7 +3198,8 @@ fn lower(options: &relax_session::Options, f: &Func, slots: SlotsPtr, syms: u64,
         }
     }
     let mut hoist = vec![false; f.vregs.len()];
-    if preload_on() {
+    // (a constant written once on entry needs a cell of its own)
+    if preload_on() && !shared {
         for (bi, b) in f.blocks.iter().enumerate() {
             if !in_loop[bi] {
                 continue;
@@ -3716,7 +3795,7 @@ fn lower_inst(l: &mut Lw, i: &Inst, slots: SlotsPtr, sym_class: u64, sym_val: &d
         }
         #[cfg(not(target_arch = "aarch64"))]
         Inst::VX(..) | Inst::VX3(..) => return Err("lane-typed vector op"),
-        Inst::VShuffle(..) => return Err("vector shuffle"),
+        Inst::VShuffle(..) => unreachable!("lower expands shuffles (legal::legalize)"),
     }
     Ok(())
 }
@@ -3762,38 +3841,111 @@ pub(crate) unsafe fn reset_statics() {
 }
 
 #[cfg(all(test, target_arch = "aarch64"))]
-mod dot_tests {
+mod frame_tests {
+    use super::*;
+    use crate::pass_oracle_tests::run_entry;
+    use relax_backend::rir_eval::{eval_in, Arg, Env, EvalInput, EvalOutcome};
+
+    /// A function of more vregs than an operand word can name runs as rir_eval does: its
+    /// block-local values share cells, while the parameters, the loop's counter, the sum and a
+    /// vector live across the loop keep theirs.
+    #[test]
+    fn a_function_past_65535_vregs_shares_its_local_cells() {
+        const STEPS: usize = 23_000;
+        let mut f = Func::new("interp_wide".into(), 0);
+        let [p, out, n, sum, count, more] = std::array::from_fn(|_| f.vreg(Cls::I));
+        let kept = f.vreg(Cls::V128);
+        f.params.extend([p, out, n]);
+        f.rets = vec![Cls::I];
+        let entry = vec![Inst::VLoad(kept, p, 0), Inst::Iconst(sum, 1), Inst::Mov(count, n)];
+        let mut body = Vec::new();
+        for k in 0..STEPS {
+            let [a, b, c] = std::array::from_fn(|_| f.vreg(Cls::I));
+            body.push(Inst::Iconst(a, k as i64 * 0x9e37 + 1));
+            body.push(Inst::IBin(IOp::Mul, U64, b, sum, a));
+            body.push(Inst::IBin(IOp::Xor, U64, c, b, count));
+            body.push(Inst::IBin(IOp::Add, U64, sum, c, a));
+            if k % 100 == 0 {
+                let [x, y] = std::array::from_fn(|_| f.vreg(Cls::V128));
+                body.push(Inst::VLoad(x, p, 16));
+                body.push(Inst::VX3(VX::UDot, y, kept, x, x));
+                body.push(Inst::Mov(kept, y));
+            }
+        }
+        body.push(Inst::IBinI(IOp::Sub, U64, count, count, 1));
+        body.push(Inst::ICmpI(Cond::Ne, false, more, count, 0));
+        let exit = vec![Inst::VStore(out, 0, kept)];
+        for (insts, term) in [(entry, Term::Jump(1)), (body, Term::Branch(more, 1, 2)), (exit, Term::Ret(vec![sum]))] {
+            let at = f.block() as usize;
+            f.blocks[at].pos = vec![0; insts.len()];
+            f.blocks[at].insts = insts;
+            f.blocks[at].term = term;
+        }
+        f.verify().unwrap();
+        assert!(f.vregs.len() > 0xffff);
+        let data: Vec<u8> = (0..32u8).map(|k| k.wrapping_mul(37) ^ 0x5a).collect();
+        let input = EvalInput { args: vec![Arg::Buf { buf: 0, off: 0 }, Arg::Buf { buf: 1, off: 0 }, Arg::I(3)], bufs: vec![data, vec![0; 16]], ro: vec![] };
+        let want = eval_in(&Env { funcs: &[], max_steps: 1_000_000 }, &f, &input);
+        assert!(matches!(want, EvalOutcome::Return(..)), "{want:?}");
+        let (ifunc, persist) = lower(&relax_session::Options::default(), &f, SlotsPtr::NONE, 0, 0).unwrap();
+        assert!(ifunc.frame_words < 64, "{} words", ifunc.frame_words);
+        let (code, relocs) = blob::serialize(&ifunc, &persist);
+        free_lowered(ifunc, &persist);
+        assert!(relocs.is_empty());
+        let entry = install_linked(&code, 0, 0, 0).unwrap();
+        // (without optimisation the handlers call each other: a stack frame per step)
+        let got = std::thread::scope(|s| {
+            std::thread::Builder::new().stack_size(256 << 20).spawn_scoped(s, || run_entry(entry as *const u8, &f, &input)).unwrap().join().unwrap()
+        });
+        assert_eq!(got, want);
+    }
+}
+
+#[cfg(all(test, target_arch = "aarch64"))]
+mod vector_tests {
     use super::*;
     use crate::pass_oracle_tests::run_entry;
     use relax_backend::rir_eval::{eval, Arg, EvalInput, EvalOutcome};
 
-    /// The dot product handler (h_vdot) against rir_eval: per 32-bit lane, the accumulator plus
-    /// four byte products, signed (SDot) or unsigned (UDot), wrapping.
+    /// The interpreter runs `op` as rir_eval does; it gets three loaded vectors and the result's vreg.
+    fn agrees(op: impl Fn([VReg; 4]) -> Inst, what: &str) {
+        let first: Vec<u8> = [7i32, -9, i32::MAX, i32::MIN].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let bytes: Vec<u8> = (0..32u8).map(|k| k.wrapping_mul(37) ^ 0x5a).collect();
+        let data = [&first[..], &bytes[..]].concat();
+        let mut f = Func::new("interp_vector".into(), 0);
+        let [p, out] = std::array::from_fn(|_| f.vreg(Cls::I));
+        let [c, a, b, d] = std::array::from_fn(|_| f.vreg(Cls::V128));
+        f.params.extend([p, out]);
+        let insts = vec![Inst::VLoad(c, p, 0), Inst::VLoad(a, p, 16), Inst::VLoad(b, p, 32), op([c, a, b, d]), Inst::VStore(out, 0, d)];
+        f.block();
+        f.blocks[0].pos = vec![0; insts.len()];
+        f.blocks[0].insts = insts;
+        f.blocks[0].term = Term::Ret(vec![]);
+        f.verify().unwrap();
+        let input = EvalInput { args: vec![Arg::Buf { buf: 0, off: 0 }, Arg::Buf { buf: 1, off: 0 }], bufs: vec![data, vec![0; 16]], ro: vec![] };
+        let want = eval(&f, &input);
+        assert!(matches!(want, EvalOutcome::Return(..)), "{what}: {want:?}");
+        let (ifunc, persist) = lower(&relax_session::Options::default(), &f, SlotsPtr::NONE, 0, 0).unwrap();
+        let (code, relocs) = blob::serialize(&ifunc, &persist);
+        free_lowered(ifunc, &persist);
+        assert!(relocs.is_empty());
+        let entry = install_linked(&code, 0, 0, 0).unwrap();
+        assert_eq!(run_entry(entry as *const u8, &f, &input), want, "{what}");
+    }
+
+    /// The dot product handler (h_vdot): per 32-bit lane, the accumulator plus four byte products,
+    /// signed (SDot) or unsigned (UDot), wrapping.
     #[test]
     fn sdot_udot_handler_matches_rir_eval() {
-        let acc: Vec<u8> = [7i32, -9, i32::MAX, i32::MIN].iter().flat_map(|v| v.to_le_bytes()).collect();
-        let bytes: Vec<u8> = (0..32u8).map(|k| k.wrapping_mul(37) ^ 0x5a).collect();
-        let data = [&acc[..], &bytes[..]].concat();
         for op in [VX::SDot, VX::UDot] {
-            let mut f = Func::new("interp_dot".into(), 0);
-            let [p, out] = std::array::from_fn(|_| f.vreg(Cls::I));
-            let [c, a, b, d] = std::array::from_fn(|_| f.vreg(Cls::V128));
-            f.params.extend([p, out]);
-            let insts = vec![Inst::VLoad(c, p, 0), Inst::VLoad(a, p, 16), Inst::VLoad(b, p, 32), Inst::VX3(op, d, c, a, b), Inst::VStore(out, 0, d)];
-            f.block();
-            f.blocks[0].pos = vec![0; insts.len()];
-            f.blocks[0].insts = insts;
-            f.blocks[0].term = Term::Ret(vec![]);
-            f.verify().unwrap();
-            let input = EvalInput { args: vec![Arg::Buf { buf: 0, off: 0 }, Arg::Buf { buf: 1, off: 0 }], bufs: vec![data.clone(), vec![0; 16]], ro: vec![] };
-            let want = eval(&f, &input);
-            assert!(matches!(want, EvalOutcome::Return(..)), "{op:?}: {want:?}");
-            let (ifunc, persist) = lower(&relax_session::Options::default(), &f, SlotsPtr::NONE, 0, 0).unwrap();
-            let (code, relocs) = blob::serialize(&ifunc, &persist);
-            free_lowered(ifunc, &persist);
-            assert!(relocs.is_empty());
-            let entry = install_linked(&code, 0, 0, 0).unwrap();
-            assert_eq!(run_entry(entry as *const u8, &f, &input), want, "{op:?}");
+            agrees(|[c, a, b, d]| Inst::VX3(op, d, c, a, b), &format!("{op:?}"));
         }
+    }
+
+    /// A shuffle takes bytes of both operands, and zero where the index names none.
+    #[test]
+    fn a_byte_shuffle_matches_rir_eval() {
+        let idx = [31, 0, 16, 15, 255, 7, 7, 24, 1, 30, 32, 2, 17, 8, 3, 23];
+        agrees(|[_, a, b, d]| Inst::VShuffle(d, a, b, idx), "two operands");
     }
 }

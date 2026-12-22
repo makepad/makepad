@@ -17,7 +17,7 @@
 //! arrivals are softer (`glitter`, a smoothed install rate mapped into 0..1), so a burst of
 //! thousands never flashes the disk.
 //!
-//! The HUD shows one status line, without numbers. The picture is retained instance buffers the
+//! The HUD shows the current work, progress and elapsed time. The picture is retained buffers the
 //! GPU places from the uniforms: one for the backdrop, the disk and the dust (boot.splash
 //! `ignition`), and the stars' (`ignition_stars`, a small shader of their own: all that is the
 //! same over a star is worked out per vertex). The frame appends the stars born since the last
@@ -61,8 +61,8 @@ const FIRST_CHUNK: usize = 16 * 1024;
 const CHUNKS: usize = 19;
 use makepad_boot_galaxy::DUST;
 /// the backdrop (four bands around the disk's square), the disk (core and arm glow), swap ring,
-/// corner brackets, warm-up arc
-const FIXED: usize = 8;
+/// corner brackets, warm-up arc and boot progress
+const FIXED: usize = 9;
 /// glinted stars at most this far apart are written again in one update (with the ones between)
 const GLINT_GAP: usize = 32;
 /// the sparks' buffer: the records of baked stars drawn live as well
@@ -84,6 +84,15 @@ const BAKE_SETTLE: f32 = 0.25;
 const GLINT: f32 = 0.5;
 /// functions installed per second at which the glitter is at 63% of its cap
 const GLITTER_RATE: f32 = 2000.0;
+/// a function stays current this long before the headline names it (s): slow work is named,
+/// and the line changes at most about four times a second
+const ITEM_HOLD: f32 = 0.25;
+/// the footer's counts refresh at most this often (s); its percentage whenever it changes
+const DETAIL_HOLD: f32 = 0.1;
+/// The characters the footer can show (its counts, crate and function names, and common
+/// ligatures): their glyphs are in the atlas before they are needed, so a new name or number
+/// never holds a frame for its glyph.
+const WARM_TEXT: &str = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~·… fi fl ff ffi ffl";
 
 
 
@@ -97,6 +106,7 @@ const KIND_RING: f32 = 4.0;
 const KIND_BRACKETS: f32 = 5.0;
 const KIND_BACKDROP: f32 = 6.0;
 const KIND_ARC: f32 = 7.0;
+const KIND_PROGRESS: f32 = 8.0;
 
 // the concept's ink
 const INK: [f32; 4] = [0.925, 0.902, 1.0, 1.0];
@@ -181,8 +191,18 @@ pub struct Field {
     rate: f32,
     /// this field's CPU time per frame since `take_cpu`: (sum ns, max ns, frames)
     cpu: (u64, u64, u32),
-    status: String,
-    status_at: f32,
+    gold: usize,
+    progress: f32,
+    /// the bar's target is the end: readiness (or a run with no warm-up) closes it
+    closing: bool,
+    /// the footer's percentage as last shown
+    percent: u32,
+    /// the glyphs of WARM_TEXT (shaped once)
+    warm: Vec<u32>,
+    item: String,
+    item_since: f32,
+    detail: String,
+    detail_at: f32,
     /// the bake's frontier: stars [0, baked) are in the layers
     baked: usize,
     layers: Option<Layers>,
@@ -240,7 +260,7 @@ fn chunk_of(entry: usize) -> (usize, usize) {
 
 impl Field {
     pub fn new() -> Self {
-        let mut field = Self {
+        Self {
             pipes: None,
             stride: 0,
             star_stride: 0,
@@ -250,10 +270,11 @@ impl Field {
             chunks: Vec::new(),
             log: Vec::new(),
             star_of: Default::default(),
+            // A deferred warm window can open after the first installs of this run.
             seen: 0,
             floats: Vec::new(),
             bytes: Vec::new(),
-            began_ms: 0.0,
+            began_ms: relax_base::clock::ms_since_process_start(),
             time: 0.0,
             touched: Vec::new(),
             p_smooth: 0.0,
@@ -261,8 +282,15 @@ impl Field {
             spin: 0.0,
             rate: 0.0,
             cpu: (0, 0, 0),
-            status: String::new(),
-            status_at: 0.0,
+            gold: 0,
+            progress: 0.0,
+            closing: false,
+            percent: 0,
+            warm: Vec::new(),
+            item: String::new(),
+            item_since: 0.0,
+            detail: String::new(),
+            detail_at: 0.0,
             baked: 0,
             layers: None,
             layer_gen: 0,
@@ -278,9 +306,7 @@ impl Field {
             put_in: Vec::new(),
             take_out: Vec::new(),
             pending: None,
-        };
-        field.reset();
-        field
+        }
     }
 
     /// A new run begins (a retried build): the installs count from here, the buffer starts again.
@@ -294,8 +320,11 @@ impl Field {
         self.p_smooth = 0.0;
         self.reach = REACH0;
         self.rate = 0.0;
-        self.status.clear();
-        self.status_at = 0.0;
+        self.gold = 0;
+        self.progress = 0.0;
+        self.closing = false;
+        self.item.clear();
+        self.detail.clear();
         self.log.clear();
         self.touched.clear();
         // written again by the next frame
@@ -413,7 +442,7 @@ impl Field {
         for band in 0..4 {
             self.push(pipe, [0.0; 4], [KIND_BACKDROP, band as f32, 0.0, 0.0]);
         }
-        for kind in [KIND_DISK, KIND_RING, KIND_BRACKETS, KIND_ARC] {
+        for kind in [KIND_DISK, KIND_RING, KIND_BRACKETS, KIND_ARC, KIND_PROGRESS] {
             self.push(pipe, [0.0; 4], [kind, 0.0, 0.0, 0.0]);
         }
         // the source dust: scattered over the disk, each grain with the place it warps to (its
@@ -465,6 +494,7 @@ impl Field {
             }
             match map[slot] {
                 0 => {
+                    self.gold += x.o3 as usize;
                     map[slot] = self.log.len() as u32 + 1;
                     // (`at` and an O3 star's `gold` are set below)
                     self.log.push(Born { at: 0.0, twinkle: 0.0, gold: x.o3 as u32 as f32, weight: x.weight, baked: None });
@@ -472,6 +502,7 @@ impl Field {
                 n => {
                     let b = &mut self.log[n as usize - 1];
                     if x.o3 {
+                        self.gold += (b.gold == 0.0) as usize;
                         b.gold = now;
                     } else {
                         b.twinkle = now;
@@ -506,7 +537,7 @@ impl Field {
         region: [f32; 4],
         reduce_motion: bool,
         halted: bool,
-        resolve: f32,
+        look: Option<crate::layer::Look>,
         dpi: f32,
     ) -> Frame {
         use std::sync::atomic::Ordering::Relaxed;
@@ -537,7 +568,20 @@ impl Field {
         // ---- the geometry of the picture, in `region` (the window, or the halted view's part):
         // round at any size, the radius one length in points for both axes
         let [rx, ry, w, h] = region;
-        let (radius, cy) = makepad_boot_galaxy::geometry(w, h, halted);
+        let (radius, cy) = geometry(w, h, halted);
+        let resolve = look.map_or(-1.0, |l| l.resolve);
+        if !halted {
+            // the warm-up after the first present holds at most 99%: 100% is readiness's frame,
+            // the one the live app starts in on
+            let warmup = look.filter(|l| l.progress >= 0.0);
+            let target = if resolve >= 0.0 {
+                1.0
+            } else {
+                warmup.map_or_else(|| estimate(state), |l| 0.95 + 0.04 * l.progress.clamp(0.0, 1.0))
+            };
+            self.closing = target >= 1.0;
+            self.progress = advance(self.progress, target, dt, reduce_motion);
+        }
         // the reach follows the stars born, eased over about half a second
         let stars = self.log.len() as f32;
         self.reach += (reach_of(stars) - self.reach) * (1.0 - (-dt * 4.0).exp());
@@ -839,8 +883,7 @@ impl Field {
         self.touched = touched;
     }
 
-    /// One status line, without numbers, changing at most every 0.7 s so it reads calmly; the
-    /// caption's title and its window buttons' cards.
+    /// The caption, buttons and footer. Returns the bar uniform, zero when hidden.
     #[allow(clippy::too_many_arguments)]
     pub fn hud(
         &mut self,
@@ -849,10 +892,10 @@ impl Field {
         hint: &str,
         status: Option<&str>,
         viewport: [f32; 2],
-        time: f32,
+        warmup: bool,
         caption: &crate::caption::Caption,
         layout: &mut Layout,
-    ) {
+    ) -> [f32; 4] {
         let [w, h] = viewport;
         layout.fixed_text.clear();
         layout.text.clear();
@@ -862,8 +905,6 @@ impl Field {
         layout.clip = [0.0, 0.0, w, h];
         layout.content_height = 0.0;
         layout.text_ends.clear();
-        let tiny = w < 300.0 || h < 220.0;
-        let narrow = w < 600.0;
         let fixed = &mut layout.fixed_text;
         if caption.height > 0.0 {
             let style = Line {
@@ -877,47 +918,6 @@ impl Field {
             let name = caption.title.clone().unwrap_or_else(|| state.app.clone());
             fixed.extend(crate::caption::title(text, caption, w, &[(name, style)]));
         }
-        if !tiny {
-            let wanted = match status {
-                Some(s) => s.to_string(),
-                None => match state.phase {
-                    Phase::Resolve => hint.to_string(),
-                    Phase::Parse => {
-                        let current = state.current.trim();
-                        if current.is_empty() {
-                            hint.to_string()
-                        } else {
-                            format!("{hint} {}", cut(current, 40))
-                        }
-                    }
-                    Phase::Typecheck | Phase::Codegen | Phase::Link | Phase::FirstFrame => {
-                        let app = caption.title.as_deref().unwrap_or(&state.app);
-                        format!("{hint} {app}")
-                    }
-                },
-            };
-            if wanted != self.status && (self.status.is_empty() || time - self.status_at >= 0.7) {
-                self.status = wanted;
-                self.status_at = time;
-            }
-            let size = if narrow { 11.0 } else { 12.0 };
-            let style = Line {
-                role: crate::document::Role::Status,
-                size,
-                height: size * 1.3,
-                gap: 0.0,
-                color: [INK[0], INK[1], INK[2], 0.72],
-                align: 0.5,
-            };
-            let run = text.shape(&self.status, size, f32::INFINITY, style.height);
-            let base = h - if narrow { 28.0 } else { 34.0 };
-            fixed.push(TextLine {
-                position: [w * 0.5 - run.width * 0.5, base - text.ascender(size)],
-                run,
-                style,
-                fixed: true,
-            });
-        }
         for (action, rect) in &caption.buttons {
             layout.cards.push(Card {
                 rect: *rect,
@@ -927,22 +927,352 @@ impl Field {
                 fixed: true,
             });
         }
+
+        let Some(y) = bar_y(w, h) else { return [0.0; 4] };
+        // Name slow compiles, without flashing every function the JIT touches.
+        if self.item != state.current {
+            self.item.clone_from(&state.current);
+            self.item_since = self.time;
+        }
+        let [size, detail_size] = footer_sizes(w);
+        let room = w - 56.0;
+        let mut primary = match status {
+            Some(s) => s.to_owned(),
+            None => headline(state, hint, self.time - self.item_since),
+        };
+        // The caption can acquire a document name or remote badge during startup.
+        // Keep the app name stable, and drop it before shortening the action.
+        if (status.is_none() || warmup) && !state.app.is_empty() {
+            let action = primary.len();
+            primary.push_str(" · ");
+            primary.push_str(&state.app);
+            if text.shape(&primary, size, f32::INFINITY, size * 1.3).width > room {
+                primary.truncate(action);
+            }
+        }
+        let mut line = |value: &str, size: f32, baseline: f32, alpha: f32| {
+            let style = Line {
+                role: crate::document::Role::Status,
+                size,
+                height: size * 1.3,
+                gap: 0.0,
+                color: [INK[0], INK[1], INK[2], alpha],
+                align: 0.5,
+            };
+            let run = text.single_line(value, size, room, style.height);
+            fixed.push(TextLine {
+                position: [(w - run.width) * 0.5, baseline - text.ascender(size)],
+                run,
+                style,
+                fixed: true,
+            });
+        };
+        if status.is_some() && !warmup {
+            // A restart, live update or loader rebuild has its own status.
+            line(&primary, STATUS_SIZE, y + 10.0, 0.78);
+            return [0.0; 4];
+        }
+        line(&primary, size, y - 12.0, 0.88);
+        // The bar and the percentage move every frame; a burst of installs changes the counts
+        // at a readable pace.
+        let percent = if self.closing { 100 } else { ((self.progress * 100.0) as u32).min(99) };
+        if self.detail.is_empty() || percent != self.percent || self.time - self.detail_at >= DETAIL_HOLD {
+            self.detail = telemetry(state, percent, self.log.len(), self.gold);
+            self.detail_at = self.time;
+            self.percent = percent;
+        }
+        line(&self.detail, detail_size, y + 19.0, 0.58);
+        let overdue = !warmup && precompiled(state).is_none() && state.phase_weight > 0.0 && state.phase_elapsed > state.phase_weight;
+        [(w - 72.0).min(260.0), y, self.progress, overdue as u8 as f32]
+    }
+
+    /// Asks for the glyphs the footer can show at this window size (`WARM_TEXT`) with the
+    /// frame's own, and keeps them in the atlas: a new count or name never holds a frame.
+    pub fn warm_glyphs(&mut self, text: &mut Text, viewport: [f32; 2], dpi: f32, requests: &mut Vec<(u32, f32)>) {
+        let [w, h] = viewport;
+        if bar_y(w, h).is_none() {
+            return;
+        }
+        if self.warm.is_empty() {
+            let run = text.shape(WARM_TEXT, STATUS_SIZE, f32::INFINITY, STATUS_SIZE * 1.3);
+            self.warm = run.glyphs.iter().map(|g| g.id).collect();
+            self.warm.sort_unstable();
+            self.warm.dedup();
+        }
+        let [action, numbers] = footer_sizes(w);
+        let sizes = [action, numbers, STATUS_SIZE];
+        for (i, &size) in sizes.iter().enumerate() {
+            if !sizes[..i].contains(&size) {
+                for &glyph in &self.warm {
+                    text.lookup(glyph, size, dpi, requests);
+                }
+            }
+        }
     }
 }
 
-fn cut(s: &str, n: usize) -> String {
-    if s.chars().count() <= n {
-        s.to_string()
-    } else {
-        let mut out: String = s.chars().take(n.saturating_sub(1)).collect();
-        out.push('…');
-        out
+/// A status's size (a restart, an update) in the footer.
+const STATUS_SIZE: f32 = 12.0;
+
+/// The footer's sizes at width `w`: its action line and its numbers line (points).
+fn footer_sizes(w: f32) -> [f32; 2] {
+    if w < 600.0 { [12.0, 10.0] } else { [13.0, 11.0] }
+}
+
+fn bar_y(w: f32, h: f32) -> Option<f32> {
+    (w >= 300.0 && h >= 220.0).then(|| h - (h * 0.075).clamp(34.0, 54.0))
+}
+
+fn geometry(w: f32, h: f32, halted: bool) -> (f32, f32) {
+    let (radius, cy) = makepad_boot_galaxy::geometry(w, h, halted);
+    let Some(y) = bar_y(w, h).filter(|_| !halted) else { return (radius, cy) };
+    // Preserve the usual framing unless the dust or warm-up arc would reach the title.
+    let bottom = y - 31.0;
+    let cy = cy.min((bottom - 1.2 * radius).max((bottom + 30.0) * 0.5));
+    (radius.min((bottom - cy) / 1.2), cy)
+}
+
+/// Use real fractions where available. Otherwise approach the phase boundary
+/// asymptotically, leaving the last stretch for the first present and warm-up.
+fn estimate(state: &State) -> f32 {
+    if let Some(walk) = precompiled(state) {
+        return PRECOMPILE[0] + (PRECOMPILE[1] - PRECOMPILE[0]) * walk;
     }
+    if state.total_weight <= 0.0 {
+        return 0.0;
+    }
+    if state.completed_weight >= state.total_weight && state.phase_weight == 0.0 {
+        return 1.0;
+    }
+    let fraction = match (state.done, state.total) {
+        (Some(done), Some(total)) if total > 0 => done.min(total) as f64 / total as f64,
+        _ => state.phase_elapsed / (state.phase_elapsed + 0.5 * state.phase_weight).max(f64::EPSILON),
+    };
+    let work = state.completed_weight + fraction * state.phase_weight;
+    (0.95 * work / state.total_weight).clamp(0.0, 0.95) as f32
+}
+
+/// The stretch of the bar an O3 precompile fills: its frontend comes before, the start from the
+/// fresh cache after.
+const PRECOMPILE: [f32; 2] = [0.05, 0.9];
+/// Bodies an O3 walk takes at a time (a wave of the compiler's precompile).
+const WAVE: f32 = 65_536.0;
+
+/// How far an O3 precompile has come: the phases that count bodies. The app's phase timings know
+/// nothing of it (they are a start's, in which codegen may take no time at all). The walk finds
+/// callees as it goes, so its total is what it has reached, close behind which the count of built
+/// bodies stays from the start: one more wave is expected until it publishes.
+fn precompiled(state: &State) -> Option<f32> {
+    let (Some(done), Some(total)) = (state.done, state.total) else { return None };
+    if total == 0 { return None; }
+    match state.phase {
+        Phase::Codegen => Some(done.min(total) as f32 / (total as f32 + WAVE)),
+        Phase::Link => Some(1.0),
+        _ => None,
+    }
+}
+
+fn advance(shown: f32, target: f32, dt: f32, reduce_motion: bool) -> f32 {
+    // The frontend revisits phases and the cache classification can change mid-run.
+    let target = target.clamp(shown, 1.0);
+    if reduce_motion || target - shown < 0.0001 {
+        return target;
+    }
+    // The end closes within the live app's crossfade, eased as every other step.
+    let rate = if target >= 1.0 { 24.0 } else { 6.0 };
+    shown + (target - shown) * (1.0 - (-dt * rate).exp())
+}
+
+fn headline(state: &State, hint: &str, held: f32) -> String {
+    let item = state.current.trim();
+    match state.phase {
+        Phase::Parse if !item.is_empty() => format!("{hint} {item}"),
+        Phase::Codegen | Phase::FirstFrame if !item.is_empty() && held >= ITEM_HOLD => format!("{hint} · {item}"),
+        _ => hint.to_owned(),
+    }
+}
+
+fn grouped(n: u64) -> String {
+    let mut digits = n.to_string();
+    for i in (1..=digits.len().saturating_sub(3)).rev().step_by(3) {
+        digits.insert(i, ',');
+    }
+    digits
+}
+
+fn telemetry(state: &State, percent: u32, functions: usize, gold: usize) -> String {
+    let mut line = format!("{percent}% · {:.1} s", state.elapsed);
+    if let (Some(done), Some(total)) = (state.done, state.total) {
+        if total > 0 {
+            // the crates a boot reads (or a loader rebuild's units); an O3 precompile's bodies
+            let unit = if matches!(state.phase, Phase::Codegen | Phase::Link) { "O3" } else { "crates" };
+            line.push_str(&format!(" · {}/{} {unit}", grouped(done), grouped(total)));
+            return line;
+        }
+    }
+    if functions > 0 {
+        line.push_str(&format!(" · {} functions", grouped(functions as u64)));
+        if gold > 0 {
+            line.push_str(&format!(" · {} O3", grouped(gold as u64)));
+        }
+    }
+    if gold == 0 {
+        if state.checked_bodies > 0 {
+            line.push_str(&format!(" · {} checks", grouped(state.checked_bodies)));
+        } else if state.warm {
+            line.push_str(" · Warm cache");
+        }
+    }
+    line
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn progress_uses_counts_or_time_without_retreating_or_finishing_early() {
+        let mut state = State {
+            phase: Phase::Parse, done: Some(5), total: Some(10),
+            completed_weight: 1.0, phase_weight: 2.0, total_weight: 10.0,
+            ..State::default()
+        };
+        assert_eq!(estimate(&state), 0.19);
+        state.done = Some(11);
+        assert_eq!(estimate(&state), 0.285);
+        let shown = advance(0.0, estimate(&state), 0.1, false);
+        assert!(shown > 0.0 && shown < estimate(&state));
+        assert_eq!(advance(shown, 0.0, 1.0, false), shown);
+        assert_eq!(advance(shown, 0.8, 0.1, true), 0.8);
+        state.phase = Phase::FirstFrame;
+        state.total = Some(0);
+        state.completed_weight = 8.0;
+        state.phase_elapsed = 4.0;
+        let early = estimate(&state);
+        state.phase_elapsed = 40.0;
+        assert!(estimate(&state) > early && estimate(&state) < 1.0);
+        state.completed_weight = state.total_weight;
+        state.phase_weight = 0.0;
+        assert_eq!(estimate(&state), 1.0);
+        // the end eases in as every step does, and closes within the live app's crossfade
+        let mut shown = advance(early, 1.0, 1.0 / 60.0, false);
+        assert!(shown > early && shown < 1.0);
+        for _ in 0..15 {
+            shown = advance(shown, 1.0, 1.0 / 60.0, false);
+        }
+        assert!(shown > 0.99, "{shown}");
+        assert_eq!(advance(early, 1.0, 1.0 / 60.0, true), 1.0);
+    }
+
+    /// A relaunch's O3 precompile moves the bar by the bodies it built, whatever the app's timings
+    /// say of a start (here: next to no codegen, a long first frame), and never claims the end
+    /// from a total that still grows.
+    #[test]
+    fn an_o3_precompile_moves_the_bar_by_its_bodies() {
+        let at = |phase, done, total| estimate(&State {
+            phase, done: Some(done), total: Some(total),
+            completed_weight: 2.6, phase_weight: 0.007, total_weight: 84.0,
+            ..State::default()
+        });
+        let walk = [(4_000, 4_711), (65_536, 65_542), (131_072, 137_065), (196_539, 196_539)]
+            .map(|(done, total)| at(Phase::Codegen, done, total));
+        assert!(walk[0] < 0.15, "a walk that just began reached little: {walk:?}");
+        assert!(walk[2] > 0.5 && walk[2] < 0.75, "{walk:?}");
+        assert!(walk.windows(2).all(|w| w[0] < w[1]) && walk[3] < at(Phase::Link, 196_539, 196_539), "{walk:?}");
+        assert_eq!(at(Phase::Link, 196_539, 196_539), 0.9, "the start from the cache is still ahead");
+    }
+
+    #[test]
+    fn stage_names_and_counts_describe_the_work() {
+        let mut state = State { phase: Phase::Parse, current: "widgets".into(),
+            done: Some(14), total: Some(26), elapsed: 4.3, ..State::default() };
+        assert_eq!(headline(&state, "Parsing", 0.0), "Parsing widgets");
+        assert_eq!(telemetry(&state, 20, 0, 0), "20% · 4.3 s · 14/26 crates");
+        let precompile = State { phase: Phase::Codegen, done: Some(241_271), total: Some(308_145), elapsed: 9.5, ..State::default() };
+        assert_eq!(telemetry(&precompile, 62, 0, 0), "62% · 9.5 s · 241,271/308,145 O3");
+        state.phase = Phase::FirstFrame;
+        state.done = None;
+        state.total = None;
+        state.current = "View::draw".into();
+        state.elapsed = 40.1;
+        assert_eq!(headline(&state, "Preparing first frame", 0.1), "Preparing first frame");
+        assert_eq!(headline(&state, "Preparing first frame", ITEM_HOLD), "Preparing first frame · View::draw");
+        assert_eq!(telemetry(&state, 81, 12345, 4680), "81% · 40.1 s · 12,345 functions · 4,680 O3");
+        state.checked_bodies = 1_234_567;
+        assert!(telemetry(&state, 81, 12345, 0).ends_with("1,234,567 checks"));
+    }
+
+    #[test]
+    fn the_footer_fits_below_the_dust_even_at_minimum_size() {
+        let mut field = Field::new();
+        let mut layout = Layout::default();
+        let mut text = Text::new(&mut CmdWriter::new(makepad_hal::session::HOST)).unwrap();
+        let state = State { app: "Very long title ".repeat(20), phase: Phase::FirstFrame,
+            phase_weight: 5.0, phase_elapsed: 40.0, ..State::default() };
+        for [w, h] in [[299.0, 600.0], [600.0, 219.0], [300.0, 220.0], [360.0, 720.0], [1280.0, 800.0]] {
+            let bar = field.hud(&mut text, &state, "Preparing first frame", None, [w, h], false, &Default::default(), &mut layout);
+            if w < 300.0 || h < 220.0 {
+                assert!(layout.fixed_text.is_empty());
+                assert_eq!(bar, [0.0; 4]);
+                continue;
+            }
+            assert_eq!(layout.fixed_text.len(), 2);
+            assert!(bar[0] <= w - 56.0 && bar[0] >= 220.0);
+            assert_eq!(bar[3], 1.0);
+            for line in &layout.fixed_text {
+                assert_eq!(line.run.rows, 1);
+                assert!(line.position[0] >= 28.0 && line.position[0] < w * 0.5);
+                assert!((line.position[0] * 2.0 + line.run.width - w).abs() < 0.01);
+            }
+            let (r, cy) = geometry(w, h, false);
+            let title = &layout.fixed_text[0];
+            let detail = &layout.fixed_text[1];
+            let stage = text.shape("Preparing first frame", title.style.size, f32::INFINITY, title.style.height);
+            assert_eq!(title.run.width, stage.width, "the entire long suffix drops out");
+            assert!(cy + 1.1 * r < title.position[1]);
+            assert!(title.position[1] + title.style.height < bar[1] - 2.0);
+            assert!(detail.position[1] > bar[1] + 2.0 && detail.position[1] + detail.style.height < h);
+        }
+        assert_eq!(geometry(1280.0, 800.0, false), makepad_boot_galaxy::geometry(1280.0, 800.0, false));
+    }
+
+    #[test]
+    fn the_footer_holds_99_until_readiness_shows_100() {
+        let mut field = Field::new();
+        let mut layout = Layout::default();
+        let mut text = Text::new(&mut CmdWriter::new(makepad_hal::session::HOST)).unwrap();
+        let state = State { phase: Phase::FirstFrame, elapsed: 2.0, ..State::default() };
+        field.progress = 0.999;
+        field.hud(&mut text, &state, "Preparing first frame", Some("Warming up"), [800.0, 600.0], true, &Default::default(), &mut layout);
+        assert!(field.detail.starts_with("99% "), "{}", field.detail);
+        field.closing = true;
+        field.hud(&mut text, &state, "Preparing first frame", Some("Ready"), [800.0, 600.0], true, &Default::default(), &mut layout);
+        assert!(field.detail.starts_with("100% "), "the percentage follows at once: {}", field.detail);
+    }
+
+    #[test]
+    fn every_glyph_the_footer_shows_is_asked_for_ahead() {
+        let mut writer = CmdWriter::new(makepad_hal::session::HOST);
+        let mut text = Text::new(&mut writer).unwrap();
+        let mut field = Field::new();
+        let mut requests = Vec::new();
+        text.begin_frame();
+        field.warm_glyphs(&mut text, [299.0, 600.0], 2.0, &mut requests);
+        assert!(field.warm.is_empty() && text.finish_frame(&mut writer, &requests), "no footer, nothing to keep");
+        text.begin_frame();
+        field.warm_glyphs(&mut text, [800.0, 600.0], 2.0, &mut requests);
+        assert!(!text.finish_frame(&mut writer, &requests), "the warm glyphs are kept with the frame's");
+        for line in [
+            "99% · 40.1 s · 12,345 functions · 4,680 O3 · 1,234,567 checks",
+            "Compiling functions · View::draw_walk<'a> [O3]",
+            "Parsing makepad-widgets · 14/26 crates · Warm cache",
+            "Preparing first frame · Office (remote) · Ready · Restarting",
+        ] {
+            for glyph in &text.shape(line, 13.0, f32::INFINITY, 17.0).glyphs {
+                assert!(field.warm.binary_search(&glyph.id).is_ok(), "{line}: glyph {} is asked for late", glyph.id);
+            }
+        }
+    }
 
     #[test]
     fn a_heavier_function_is_never_a_smaller_star() {
@@ -959,13 +1289,13 @@ mod tests {
     // one test: the install log is a process-wide static
     #[test]
     fn each_function_is_its_own_star() {
-        let mut field = Field::new();
         // first installs: a star each, in install order, with its code's weight; the proc-macro
         // world's slot 7 is another function than the program's
         for slot in 0..3000u32 {
             stats::fn_installed(slot, false, 16 + slot as usize);
         }
         stats::fn_installed(7, true, 100);
+        let mut field = Field::new();
         assert_eq!(field.ingest(0.0, 1.0), 3001);
         assert_eq!(field.log.len(), 3001);
         for slot in 0..3000 {
@@ -990,9 +1320,13 @@ mod tests {
         assert_eq!((field.log[42].gold, field.log[42].weight), (2.0, stats::weight_of(16 + 42)));
         assert_eq!(field.log[3001].gold, field.log[3001].at);
         assert_eq!(field.star_of[0][5000], 3002);
+        stats::o3_installed(42, false, 9999);
+        field.ingest(2.0, 2.5);
+        assert_eq!(field.gold, 2, "repeat installs of gold code are not new stars");
 
         // a new run counts from its own start
         field.reset();
+        assert_eq!(field.gold, 0);
         stats::fn_installed(1234, false, 64);
         assert_eq!(field.ingest(0.0, 0.5), 1);
         assert_eq!((field.log.len(), field.star_of[0][1234]), (1, 1));
@@ -1018,7 +1352,7 @@ mod tests {
         let mut writer = CmdWriter::new(makepad_hal::session::HOST);
         let state = State::default();
         let mut frame = |field: &mut Field, time: f32, w: f32| {
-            field.frame(&mut writer, pipe, stars, &state, time, [0.0, 0.0, w, 800.0], false, false, -1.0, 1.0)
+            field.frame(&mut writer, pipe, stars, &state, time, [0.0, 0.0, w, 800.0], false, false, None, 1.0)
         };
         field.reset();
         // 20000 stars, every 100th big (8 KB of code)

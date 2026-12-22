@@ -820,6 +820,7 @@ impl PoolWatch {
             const WHY: &str = "source or build inputs changed since this program loaded from the code cache";
             let ending = || crate::run_threads::ending() || crate::run_threads::run_ending();
             while !ending() {
+                let mut reconciled = false;
                 if std::mem::take(&mut first_check) {
                     // Include a save between the final probe and stream startup,
                     // even if the native backend has no event for it.
@@ -828,6 +829,7 @@ impl PoolWatch {
                     w.wait(reconcile.map(|at| at.saturating_duration_since(std::time::Instant::now())));
                     if reconcile.is_some_and(|at| std::time::Instant::now() >= at) {
                         reconcile = None;
+                        reconciled = true;
                         deferred = true;
                     }
                 } else if !crate::run_threads::sleep(super::LIVE_QUIET) {
@@ -905,6 +907,12 @@ impl PoolWatch {
                 match Self::request_sources(&live.gate, &live.files, &dirty) {
                     Ok(false) => continue,
                     Ok(true) => {}
+                    // A save by rename briefly changes the directory listing.
+                    // Recheck the whole burst before retiring the source fence.
+                    Err(_) if !reconciled && events.is_some() && dock.is_none() => {
+                        reconcile = Some(std::time::Instant::now() + super::LIVE_QUIET);
+                        continue;
+                    }
                     Err(why) => {
                         super::advance_pool_source(&live.gate);
                         super::offer_restart(&why);

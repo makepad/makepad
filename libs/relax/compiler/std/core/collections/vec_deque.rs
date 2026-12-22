@@ -1,6 +1,7 @@
 //! VecDeque: a growable ring buffer.
 
-use crate::vec::{Cap, Vec};
+use crate::vec::{self, Cap, Vec};
+use crate::heap::{self, Global, Layout};
 use super::resolve_range;
 use crate::cmp::Ordering;
 use crate::fmt;
@@ -12,8 +13,7 @@ use crate::ptr;
 
 #[rustc_insignificant_dtor]
 pub struct VecDeque<T> {
-    buf: crate::ptr::NonNull<T>,
-    cap: Cap,
+    buf: RawDeque,
     head: usize,
     len: usize,
     _m: PhantomData<T>,
@@ -22,35 +22,74 @@ pub struct VecDeque<T> {
 unsafe impl<T: Send> Send for VecDeque<T> {}
 unsafe impl<T: Sync> Sync for VecDeque<T> {}
 
-/// Smallest non-zero capacity, as real RawVec: 8 for 1-byte elements, 4 up to 1 KiB, else 1.
-fn min_non_zero_cap(elem_size: usize) -> usize {
-    if elem_size == 1 {
-        8
-    } else if elem_size <= 1024 {
-        4
-    } else {
-        1
+/// The allocation is independent of T. Its owner supplies the same element
+/// layout for every operation and drops the initialized elements.
+struct RawDeque {
+    ptr: ptr::NonNull<u8>,
+    cap: Cap,
+}
+
+impl RawDeque {
+    const fn new(elem: Layout) -> Self {
+        RawDeque { ptr: elem.dangling_ptr(), cap: Cap::ZERO }
+    }
+
+    fn dealloc_guard(&self, elem: Layout) -> heap::DeallocGuard<'static, Global> {
+        // SAFETY: this layout was checked on allocation, including when
+        // transferring a Vec's buffer. An empty buffer has a zero layout.
+        let layout = unsafe { Layout::from_size_align_unchecked(self.cap.get() * elem.size(), elem.align()) };
+        heap::DeallocGuard { ptr: self.ptr, layout, alloc: &Global }
+    }
+
+    #[inline(never)]
+    fn try_reserve(&mut self, head: &mut usize, len: usize, additional: usize, elem: Layout, exact: bool) -> Result<(), super::TryReserveError> {
+        let required = match len.checked_add(additional) {
+            Some(r) => r,
+            None => return Err(super::TryReserveError::capacity_overflow()),
+        };
+        if elem.size() == 0 || required <= self.cap.get() {
+            return Ok(());
+        }
+        let target = if exact { required } else { vec::amortized_cap(self.cap, required, elem.size()) };
+        self.try_realloc(head, len, target, elem)
+    }
+
+    /// Move the ring to a contiguous buffer. On failure it is untouched.
+    #[inline(never)]
+    fn try_realloc(&mut self, head: &mut usize, len: usize, target: usize, elem: Layout) -> Result<(), super::TryReserveError> {
+        let mut next = Self::new(elem);
+        if target != 0 {
+            // SAFETY: fresh empty buffer, positive target and non-ZST elements.
+            unsafe { vec::raw_grow_to(&mut next.ptr, &mut next.cap, target, elem, &Global)? };
+        }
+        if len != 0 {
+            let front = crate::cmp::min(len, self.cap.get() - *head);
+            let first = front * elem.size();
+            let src = self.ptr.as_ptr();
+            let dst = next.ptr.as_ptr();
+            // SAFETY: both checked layouts fit len elements. The ring starts
+            // at head and wraps to zero. The new allocation is disjoint.
+            unsafe {
+                ptr::copy_nonoverlapping(src.add(*head * elem.size()), dst, first);
+                ptr::copy_nonoverlapping(src, dst.add(first), (len - front) * elem.size());
+            }
+        }
+        let _old = self.dealloc_guard(elem);
+        *self = next;
+        *head = 0;
+        Ok(())
     }
 }
 
 impl<T> VecDeque<T> {
     pub const fn new() -> VecDeque<T> {
-        VecDeque { buf: ptr::NonNull::dangling(), cap: Cap::ZERO, head: 0, len: 0, _m: PhantomData }
+        VecDeque { buf: RawDeque::new(Layout::new::<T>()), head: 0, len: 0, _m: PhantomData }
     }
 
     pub fn with_capacity(capacity: usize) -> VecDeque<T> {
         let mut d = VecDeque::new();
-        if !Self::is_zst() && capacity > 0 {
-            d.alloc_exact(capacity);
-        }
+        d.reserve_exact(capacity);
         d
-    }
-
-    fn alloc_exact(&mut self, capacity: usize) {
-        let mut v: Vec<T> = Vec::with_capacity(capacity);
-        self.buf = unsafe { ptr::NonNull::new_unchecked(v.as_mut_ptr()) };
-        self.cap = unsafe { Cap::new::<T>(v.capacity()) };
-        crate::mem::forget(v);
     }
 
     fn is_zst() -> bool {
@@ -70,44 +109,8 @@ impl<T> VecDeque<T> {
 
     #[inline]
     fn slot(&self, logical: usize) -> *mut T {
-        unsafe { self.buf.as_ptr().add(self.phys(logical)) }
-    }
-
-    /// Moves the contents into a buffer of `new_cap` (>= len), head becomes 0.
-    fn realloc(&mut self, new_cap: usize) {
-        if let Err(e) = self.try_realloc(new_cap) {
-            crate::vec::handle_error(e);
-        }
-    }
-
-    /// The buffer moved to a new one of `new_cap` (>= len) slots, its parts made contiguous; Err
-    /// (and the deque unchanged) when the allocator cannot give it.
-    fn try_realloc(&mut self, new_cap: usize) -> Result<(), super::TryReserveError> {
-        let mut v: Vec<T> = Vec::new();
-        v.try_reserve_exact(new_cap)?;
-        let dst = v.as_mut_ptr();
-        let new_cap = v.capacity();
-        crate::mem::forget(v);
-        if self.len > 0 {
-            let (a, b) = self.slice_ranges();
-            unsafe {
-                ptr::copy_nonoverlapping(self.buf.as_ptr().add(a.0), dst, a.1 - a.0);
-                ptr::copy_nonoverlapping(self.buf.as_ptr().add(b.0), dst.add(a.1 - a.0), b.1 - b.0);
-            }
-        }
-        self.free_buf();
-        self.buf = unsafe { ptr::NonNull::new_unchecked(dst) };
-        self.cap = unsafe { Cap::new::<T>(new_cap) };
-        self.head = 0;
-        Ok(())
-    }
-
-    fn free_buf(&mut self) {
-        if !Self::is_zst() && self.cap.get() > 0 {
-            unsafe { drop(Vec::from_raw_parts(self.buf.as_ptr(), 0, self.cap.get())) };
-        }
-        self.cap = Cap::ZERO;
-        self.buf = ptr::NonNull::dangling();
+        // SAFETY: callers pass logical < capacity, so phys stays inside the buffer.
+        unsafe { self.buf_or_dangling().add(self.phys(logical)) }
     }
 
     /// Physical [start, end) ranges of the first and second contiguous parts.
@@ -125,69 +128,38 @@ impl<T> VecDeque<T> {
 
     #[relax(keep_reachable)]
     fn grow_for(&mut self, additional: usize) {
-        if self.try_reserve(additional).is_err() {
-            crate::panicking::panic_str("capacity overflow");
+        if let Err(e) = self.try_reserve(additional) {
+            vec::handle_error(e);
         }
     }
 
     pub fn capacity(&self) -> usize {
-        if Self::is_zst() { usize::MAX } else { self.cap.get() }
+        if Self::is_zst() { usize::MAX } else { self.buf.cap.get() }
     }
     pub fn reserve(&mut self, additional: usize) {
-        self.grow_for(additional);
+        if additional > self.capacity() - self.len {
+            self.grow_for(additional);
+        }
     }
     pub fn reserve_exact(&mut self, additional: usize) {
-        let required = match self.len.checked_add(additional) {
-            Some(r) => r,
-            None => crate::panicking::panic_str("capacity overflow"),
-        };
-        if required > self.capacity() {
-            self.realloc(required);
+        if let Err(e) = self.try_reserve_exact(additional) {
+            vec::handle_error(e);
         }
     }
     pub fn try_reserve(&mut self, additional: usize) -> Result<(), super::TryReserveError> {
-        let required = match self.len.checked_add(additional) {
-            Some(r) => r,
-            None => return Err(super::TryReserveError::capacity_overflow()),
-        };
-        if required <= self.capacity() {
-            return Ok(());
-        }
-        let doubled = self.cap.get() * 2;
-        let mut new_cap = if doubled > required { doubled } else { required };
-        let min = min_non_zero_cap(crate::mem::size_of::<T>());
-        if new_cap < min {
-            new_cap = min;
-        }
-        if crate::heap::Layout::array::<T>(new_cap).is_err() {
-            return Err(super::TryReserveError::capacity_overflow());
-        }
-        self.try_realloc(new_cap)
+        self.buf.try_reserve(&mut self.head, self.len, additional, Layout::new::<T>(), false)
     }
     pub fn try_reserve_exact(&mut self, additional: usize) -> Result<(), super::TryReserveError> {
-        let required = match self.len.checked_add(additional) {
-            Some(r) => r,
-            None => return Err(super::TryReserveError::capacity_overflow()),
-        };
-        if required <= self.capacity() {
-            return Ok(());
-        }
-        self.try_realloc(required)
+        self.buf.try_reserve(&mut self.head, self.len, additional, Layout::new::<T>(), true)
     }
     pub fn shrink_to_fit(&mut self) {
         self.shrink_to(0);
     }
     pub fn shrink_to(&mut self, min_capacity: usize) {
-        if Self::is_zst() {
-            return;
-        }
-        let target = if min_capacity > self.len { min_capacity } else { self.len };
-        if target < self.cap.get() {
-            if target == 0 {
-                self.free_buf();
-                self.head = 0;
-            } else {
-                self.realloc(target);
+        let target = crate::cmp::max(min_capacity, self.len);
+        if target < self.buf.cap.get() {
+            if let Err(e) = self.buf.try_realloc(&mut self.head, self.len, target, Layout::new::<T>()) {
+                vec::handle_error(e);
             }
         }
     }
@@ -252,18 +224,21 @@ impl<T> VecDeque<T> {
             self.grow_for(1);
         }
         self.head = if self.head == 0 { self.capacity() - 1 } else { self.head - 1 };
-        unsafe { ptr::write(self.buf.as_ptr().add(self.head), value) };
+        // SAFETY: the ring had a free slot and head now names it.
+        unsafe { ptr::write(self.buf_or_dangling().add(self.head), value) };
         self.len += 1;
     }
     pub fn push_front_mut(&mut self, value: T) -> &mut T {
         self.push_front(value);
-        unsafe { &mut *self.buf.as_ptr().add(self.head) }
+        // SAFETY: push_front just initialized the element at head.
+        unsafe { &mut *self.buf_or_dangling().add(self.head) }
     }
     pub fn pop_front(&mut self) -> Option<T> {
         if self.len == 0 {
             return None;
         }
-        let v = unsafe { ptr::read(self.buf.as_ptr().add(self.head)) };
+        // SAFETY: len > 0, so head holds an initialized element that leaves the ring here.
+        let v = unsafe { ptr::read(self.buf_or_dangling().add(self.head)) };
         self.head = self.phys(1);
         self.len -= 1;
         Some(v)
@@ -387,12 +362,19 @@ impl<T> VecDeque<T> {
         if len >= self.len {
             return;
         }
-        let old = self.len;
+        let removed = self.len - len;
         self.len = len;
-        let mut i = len;
-        while i < old {
-            unsafe { ptr::drop_in_place(self.slot(i)) };
-            i += 1;
+        if !crate::mem::needs_drop::<T>() {
+            return;
+        }
+        let start = self.phys(len);
+        let first = crate::cmp::min(removed, self.capacity() - start);
+        let p = self.buf_or_dangling();
+        // SAFETY: the two disjoint ranges are the old initialized suffix.
+        // The guard owns the wrapped tail even if the first slice unwinds.
+        unsafe {
+            let _tail = DropTail(ptr::slice_from_raw_parts_mut(p, removed - first));
+            ptr::drop_in_place(ptr::slice_from_raw_parts_mut(p.add(start), first));
         }
     }
 
@@ -431,7 +413,7 @@ impl<T> VecDeque<T> {
     }
 
     fn buf_or_dangling(&self) -> *mut T {
-        self.buf.as_ptr()
+        self.buf.ptr.as_ptr() as *mut T
     }
 
     pub fn make_contiguous(&mut self) -> &mut [T] {
@@ -444,7 +426,7 @@ impl<T> VecDeque<T> {
                 i += 1;
             }
             unsafe {
-                ptr::copy_nonoverlapping(tmp.as_ptr(), self.buf.as_ptr(), self.len);
+                ptr::copy_nonoverlapping(tmp.as_ptr(), self.buf_or_dangling(), self.len);
                 tmp.set_len(0);
             }
             self.head = 0;
@@ -647,10 +629,22 @@ fn split_range<'a, T>(a: &'a [T], b: &'a [T], start: usize, end: usize) -> (&'a 
     }
 }
 
+struct DropTail<T>(*mut [T]);
+
+impl<T> Drop for DropTail<T> {
+    fn drop(&mut self) {
+        // SAFETY: truncate removed these elements from the deque before
+        // giving the guard sole ownership of them.
+        unsafe { ptr::drop_in_place(self.0) }
+    }
+}
+
 unsafe impl<#[may_dangle] T> Drop for VecDeque<T> {
     fn drop(&mut self) {
-        self.truncate(0);
-        self.free_buf();
+        let _guard = self.buf.dealloc_guard(Layout::new::<T>());
+        if crate::mem::needs_drop::<T>() {
+            self.truncate(0);
+        }
     }
 }
 
@@ -812,46 +806,25 @@ impl<'a, T: 'a + Copy> Extend<&'a T> for VecDeque<T> {
 
 impl<T> From<Vec<T>> for VecDeque<T> {
     fn from(other: Vec<T>) -> VecDeque<T> {
-        let mut v = crate::mem::ManuallyDrop::new(other);
-        let len = v.len();
-        let cap = v.capacity();
-        let buf = v.as_mut_ptr();
-        if crate::mem::size_of::<T>() == 0 {
-            VecDeque { buf: ptr::NonNull::<T>::dangling(), cap: Cap::ZERO, head: 0, len, _m: PhantomData }
-        } else if cap == 0 {
-            VecDeque::new()
-        } else {
-            VecDeque { buf: unsafe { ptr::NonNull::new_unchecked(buf) }, cap: unsafe { Cap::new::<T>(cap) }, head: 0, len, _m: PhantomData }
-        }
+        let (ptr, len, capacity) = other.into_parts();
+        // SAFETY: Vec uses the same allocation and capacity invariant.
+        let buf = RawDeque { ptr: ptr.cast::<u8>(), cap: unsafe { Cap::new::<T>(capacity) } };
+        VecDeque { buf, head: 0, len, _m: PhantomData }
     }
 }
 
 impl<T> From<VecDeque<T>> for Vec<T> {
-    fn from(other: VecDeque<T>) -> Vec<T> {
-        let mut other = other;
-        if VecDeque::<T>::is_zst() {
-            let mut v = Vec::new();
-            while let Some(x) = other.pop_front() {
-                v.push(x);
-            }
-            return v;
-        }
-        if other.cap.get() == 0 {
-            return Vec::new();
-        }
+    fn from(mut other: VecDeque<T>) -> Vec<T> {
         other.make_contiguous();
-        // move the elements to the start of the buffer, hand the buffer to Vec
-        let len = other.len;
+        let other = crate::mem::ManuallyDrop::new(other);
+        let p = other.buf_or_dangling();
+        // SAFETY: the source is contiguous, ownership of both the elements
+        // and the Global buffer passes to Vec, including aligned ZST pointers.
         unsafe {
-            if other.head != 0 {
-                ptr::copy(other.buf.as_ptr().add(other.head), other.buf.as_ptr(), len);
+            if other.head != 0 && !VecDeque::<T>::is_zst() {
+                ptr::copy(p.add(other.head), p, other.len);
             }
-            let v = Vec::from_raw_parts(other.buf.as_ptr(), len, other.cap.get());
-            other.buf = ptr::NonNull::dangling();
-            other.cap = Cap::ZERO;
-            other.len = 0;
-            other.head = 0;
-            v
+            Vec::from_raw_parts(p, other.len, other.capacity())
         }
     }
 }

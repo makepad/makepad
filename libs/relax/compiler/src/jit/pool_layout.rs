@@ -259,7 +259,7 @@ fn reaches(field: RelocField, pc: u64, target: u64) -> bool {
 }
 
 /// How far a branch field reaches (forward, back) from its pc.
-fn branch_reach(field: RelocField) -> (u64, u64) {
+pub(super) fn branch_reach(field: RelocField) -> (u64, u64) {
     match field {
         RelocField::A64Branch26 => ((1 << 27) - 4, 1 << 27),
         _ => (i32::MAX as u64, 1 << 31),

@@ -56,6 +56,9 @@ pub mod dictionary {
 
 pub(crate) use relax_pool_wire::fast::FAST_FORMAT;
 
+/// Per-frame telemetry needs only this atomic, without a full observation snapshot.
+pub fn direct_installs() -> u64 { jit_obs().direct_installs() }
+
 /// Receiver declarations come from the host, never from addresses in the pack.
 pub struct HostImport {
     pub name: String,
@@ -322,7 +325,8 @@ fn buffer(len: u64) -> Result<Vec<u8>> {
 /// and each stored frame must match its directory checksum before decoding.
 pub(super) struct FastPage {
     pub page: Arc<cert::ProofMap>,
-    packs: HashMap<FileId16, LazyPack>,
+    packs: Arc<HashMap<FileId16, LazyPack>>,
+    prefetch: Option<std::thread::JoinHandle<Result<()>>>,
     frames: FrameCache,
     pub(super) image_makers: HashMap<u32, Vec<Id>>,
     /// The page file this run links from: its slot numbers mean the same
@@ -330,15 +334,40 @@ pub(super) struct FastPage {
     pub identity: Id,
 }
 
-/// A pack the launch's authenticated head table names, mapped but unread. A
-/// launch reads only a few of an app's packs: each is checked on its first read.
+/// A schema-4 launch pins the generation without opening the cold pack
+/// files. Older tables use map availability to select the fallback linker.
+enum PackSource {
+    Image(Arc<dyn Fn(FileId16) -> Result<Arc<dyn relax_pool_wire::MappedBytes>> + Send + Sync>),
+    Mapped(Arc<dyn relax_pool_wire::MappedBytes>),
+}
+
 struct LazyPack {
     proof: relax_pool_wire::page::BlockPack,
-    map: Arc<dyn relax_pool_wire::MappedBytes>,
+    source: PackSource,
     open: OnceLock<MappedPack>,
     /// One reader opens the pack. A racing one waits instead of mapping it again,
     /// and a failed open is retried by the next read.
     opening: std::sync::Mutex<()>,
+}
+
+impl Drop for FastPage {
+    fn drop(&mut self) {
+        let _ = self.finish_prefetch();
+    }
+}
+
+impl LazyPack {
+    fn open(&self) -> Result<&MappedPack> {
+        if let Some(pack) = self.open.get() { return Ok(pack); }
+        let _opening = self.opening.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pack) = self.open.get() { return Ok(pack); }
+        let map = match &self.source {
+            PackSource::Image(map) => map(self.proof.entry.pack_id)?,
+            PackSource::Mapped(map) => map.clone(),
+        };
+        let pack = MappedPack::open(&map, &self.proof)?;
+        Ok(self.open.get_or_init(|| pack))
+    }
 }
 
 pub(super) struct MappedPack {
@@ -478,9 +507,7 @@ impl cert::ProofMap {
     pub(crate) fn checked_dictionary(&self) -> Result<&[u8]> {
         use relax_pool_wire::fast::{BindingBlocks, BLOCK_SIZE, verify_block};
         if let Some(image) = self.image() {
-            for (slot, cell) in image.startup.iter().enumerate() {
-                if cell.get().is_some() { self.startup_proof(slot as u32)?; }
-            }
+            self.check_startup_proofs()?;
             return Ok(image.dict.range(0..image.dict.stored_len(), &pack::WireSha)?);
         }
         let parts = BindingBlocks::decode(&self.map.as_ref().as_ref()[self.index.clone()], self.count, self.tables()?.cold_hydration()?)?;
@@ -509,7 +536,7 @@ impl FastPage {
         let wanted = seal_id(seal)?;
         let Some(entry) = pin.desktop_pages(seal.key.app_id_digest)?.into_iter()
             .find(|e| e.key == seal.key && e.seal == wanted) else { return Ok(None) };
-        let identity = pack::digest(&[&wanted.0[..], &entry.file.0, &entry.head_sha256.0].concat());
+        let identity = pool_demand::cohort::identity(&entry);
         let file = PoolFile { kind: PoolFileKind::Index, id: entry.file };
         if let Some(map) = pin.map_file(pin, file)? {
             if relax_pool_wire::image::is_image(map.as_ref().as_ref()) {
@@ -525,11 +552,15 @@ impl FastPage {
                 }
                 let mut packs = HashMap::with_capacity(image.packs.len());
                 let mut ids = Vec::with_capacity(image.packs.len());
+                let lease = pin.clone();
+                let open = Arc::new(move |id| {
+                    lease.map_file(&lease, PoolFile { kind: PoolFileKind::Pack, id })?.ok_or(Error::CorruptFrame)
+                });
                 for &proof in &image.packs {
                     check(cancel)?;
                     let id = proof.entry.pack_id;
-                    let map = pin.map_file(pin, PoolFile { kind: PoolFileKind::Pack, id })?.ok_or(Error::CorruptFrame)?;
-                    if packs.insert(id, LazyPack { proof, map, open: OnceLock::new(), opening: Default::default() }).is_some() {
+                    let source = PackSource::Image(open.clone());
+                    if packs.insert(id, LazyPack { proof, source, open: OnceLock::new(), opening: Default::default() }).is_some() {
                         return Err(invalid("duplicate image pack").into());
                     }
                     ids.push(id);
@@ -540,7 +571,7 @@ impl FastPage {
                 image.linking_roots(true);
                 let page = Arc::new(cert::ProofMap { page: cert::ProjectionPage::Image(image), inputs, map, index: 0..0, proofs: 0..0,
                     cold: 0..0, dictionary: 0..0, pack_ids: ids, stamps, count, direct_slots: OnceLock::new() });
-                return Ok(Some((Self { page, packs, image_makers: HashMap::new(), frames: FrameCache::new(), identity }, root, 0)));
+                return Ok(Some((Self { page, packs: Arc::new(packs), prefetch: None, image_makers: HashMap::new(), frames: FrameCache::new(), identity }, root, 0)));
             }
         }
         let page = MappedAppPage::open(pin, &entry, cancel)?;
@@ -607,7 +638,8 @@ impl FastPage {
             let proof = page.fast_pack(i)?;
             let id = proof.entry.pack_id;
             let Some(map) = pin.map_file(pin, PoolFile { kind: PoolFileKind::Pack, id })? else { return Ok(None) };
-            if packs.insert(id, LazyPack { proof, map, open: OnceLock::new(), opening: Default::default() }).is_some() {
+            let source = PackSource::Mapped(map);
+            if packs.insert(id, LazyPack { proof, source, open: OnceLock::new(), opening: Default::default() }).is_some() {
                 return Err(invalid("duplicate fast pack").into());
             }
             ids.push(id);
@@ -629,17 +661,55 @@ impl FastPage {
         let root = launch.header.root_crate;
         let page = Arc::new(cert::ProofMap { page: cert::ProjectionPage::Tables(page), inputs, map, index: start..proofs, proofs: proofs..end,
             cold, dictionary, pack_ids: ids, stamps, count, direct_slots: Default::default() });
-        Ok(Some((Self { page, packs, image_makers: HashMap::new(), frames: FrameCache::new(), identity }, root, offset)))
+        Ok(Some((Self { page, packs: Arc::new(packs), prefetch: None, image_makers: HashMap::new(), frames: FrameCache::new(), identity }, root, offset)))
+    }
+
+    /// One reader walks each section in consumption order. It owns only the pinned
+    /// mappings, never the FastPage that joins it on an abandoned launch.
+    fn start_prefetch(&mut self, workers: usize, cancel: Arc<AtomicBool>) -> Result<()> {
+        let Some(image) = self.page.image().filter(|image| !image.startup.is_empty()) else { return Ok(()) };
+        image.begin_prefetch(workers, cancel.clone());
+        let read = move |page: &cert::ProofMap, packs: &HashMap<FileId16, LazyPack>, cancel: &AtomicBool| -> Result<()> {
+            let _kept = crate::zone_alloc::kept();
+            let image = page.image().ok_or(Error::CorruptFrame)?;
+            check(cancel)?;
+            image.prepare_data_map()?;
+            check(cancel)?;
+            image.startup_hash()?;
+            check(cancel)?;
+            // Older repacks can contain only optional bodies. Leave their
+            // directory to startup_pack, after compulsory linking.
+            if !image.has_startup_roots() { return Ok(()); }
+            let pack = packs.get(&image.packs[0].entry.pack_id).ok_or(Error::CorruptFrame)?.open()?;
+            if let Some(first) = pack.directory.tables().frame(0) {
+                let head = pack.map.as_ref().as_ref().get(first.stored_off as usize..first.stored_end()? as usize)
+                    .ok_or(Error::CorruptFrame)?;
+                crate::cache::pool_index::MappedImage::prefault_range(head);
+            }
+            Ok(())
+        };
+        // Even a single decode worker can compute while the reader is in I/O.
+        let (page, packs, stop) = (self.page.clone(), self.packs.clone(), cancel.clone());
+        match crate::run_threads::spawn("pool-prefetch", move || read(&page, &packs, &stop)) {
+            Ok(job) => self.prefetch = Some(job),
+            Err(e) => {
+                eprintln!("relax pool: reading startup sections inline ({e})");
+                read(&self.page, &self.packs, &cancel)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn finish_prefetch(&mut self) -> Result<()> {
+        if let Some(job) = self.prefetch.take() {
+            job.join().map_err(|_| Error::Publish(PoolPublishError::Worker))??;
+        }
+        Ok(())
     }
 
     /// The pack `id`, opened and checked against the launch's proof on its first read.
     pub(super) fn pack(&self, id: &FileId16) -> Result<&MappedPack> {
-        let lazy = self.packs.get(id).ok_or(Error::CorruptFrame)?;
-        if let Some(pack) = lazy.open.get() { return Ok(pack); }
-        let _opening = lazy.opening.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(pack) = lazy.open.get() { return Ok(pack); }
-        let pack = MappedPack::open(&lazy.map, &lazy.proof)?;
-        Ok(lazy.open.get_or_init(|| pack))
+        self.packs.get(id).ok_or(Error::CorruptFrame)?.open()
     }
 
     /// Opens the distinct packs of `ids` together, each on its own worker.
@@ -654,10 +724,15 @@ impl FastPage {
         Ok(())
     }
 
+    /// The frames a record reads, for a function its own record's or those of the one it shares.
+    fn spans<'p>(p: &'p MappedPack, id: Id, loc: &FrameLocator, kind: RecordKind) -> Result<relax_pool_wire::frame::FrameSpans<'p>> {
+        Ok(if kind == RecordKind::Fn { p.directory.function_spans(id, loc)? } else { p.directory.record_spans(id, kind, loc)? })
+    }
+
     /// The last frame a record reads: a frame-sorted batch ends only past it.
     pub(super) fn last_frame(&self, id: Id, loc: &FrameLocator, kind: RecordKind) -> Result<u64> {
         let p = self.pack(&loc.pack_id)?;
-        let last = p.directory.record_spans(id, kind, loc)?.last().ok_or(Error::CorruptFrame)?;
+        let last = Self::spans(p, id, loc, kind)?.last().ok_or(Error::CorruptFrame)?;
         Ok(last.frame_id)
     }
 
@@ -666,12 +741,11 @@ impl FastPage {
     pub(super) fn body<'b>(&self, bytes: &'b [u8], f: &FunctionEntry, proof: &cert::Cert, abi: u32)
         -> std::result::Result<FnRecord<'b>, Refusal> {
         let Some((arch, stamp)) = proof.features() else { return admit_body(bytes, f, abi) };
-        let s = StampedFnRecord::decode_verified_parts(bytes, f.object_id, cert::sha).map_err(|_| Refusal::Corrupt)?;
+        let s = StampedFnRecord::decode_as(bytes, f.object_id, f.fn_code_key, f.cert_digest, cert::sha).map_err(|_| Refusal::Corrupt)?;
         let r = s.body;
         if arch != ARCH || r.target_arch != ARCH || r.abi_flags & !(abi & ARCH.abi_flags()) != 0 { return Err(Refusal::Stale); }
         if stamp != s.stamp || !self.page.stamps.contains(&(arch, stamp)) { return Err(Refusal::Stale); }
-        if r.object_id != f.object_id || r.fn_code_key != f.fn_code_key || r.cert_digest != f.cert_digest
-            || r.verdict != f.verdict || r.entry_off != 0 { return Err(Refusal::Corrupt); }
+        if r.verdict != f.verdict || r.entry_off != 0 { return Err(Refusal::Corrupt); }
         Ok(r)
     }
 
@@ -688,7 +762,7 @@ impl FastPage {
 
     pub(super) fn record(&self, loc: FrameLocator, id: Id, kind: RecordKind, cancel: &dyn Cancel) -> Result<RecordBytes> {
         let p = self.pack(&loc.pack_id)?;
-        let mut spans = p.directory.record_spans(id, kind, &loc)?;
+        let mut spans = Self::spans(p, id, &loc, kind)?;
         let first = spans.next().ok_or(Error::CorruptFrame)?;
         check(cancel)?;
         let frame = self.frame(loc.pack_id, p, first.frame_id)?;
@@ -716,7 +790,7 @@ impl FastPage {
         for &(id, loc, kind) in records {
             check(cancel)?;
             let p = self.pack(&loc.pack_id)?;
-            let mut spans = p.directory.record_spans(id, kind, &loc)?;
+            let mut spans = Self::spans(p, id, &loc, kind)?;
             let first = spans.next().ok_or(Error::CorruptFrame)?;
             todo.push((loc.pack_id, first.frame_id));
             if first.raw_len != loc.raw_len {
@@ -766,6 +840,7 @@ type Read = (Id, FrameLocator, RecordKind);
 /// frame is free of further I/O. Only records crossing a frame need stitching.
 #[derive(Default)]
 pub(super) struct Fetch {
+    sealed_roots: bool,
     frames: HashMap<(FileId16, u64), Arc<Vec<u8>>>,
     joined: HashMap<Id, Vec<u8>>,
 }
@@ -1275,6 +1350,7 @@ impl Placement<'_, '_> {
         let ro = code_mem::try_bump(&u.data_next, extent.max(1), align.max(page_size), u.data_end).ok_or(Error::DataOutOfRange)?;
         let rw = code_mem::try_bump(&u.rw_next, h.rw_total_len.max(1), align, u.rw_end).ok_or(Error::DataOutOfRange)?;
         let table = &*u.slots;
+        image.prefault_data();
         let mut materialize = || -> Result<()> {
             // SAFETY: try_bump reserved two disjoint committed spans in the private
             // Unit. Their checked lengths fit isize and no references escape the join.
@@ -1697,35 +1773,116 @@ impl FunctionUse {
     }
 }
 
+impl FastDemand {
+    /// Resolve the sealed operands back to the same structural keys used
+    /// by the ordinary root linker. The root certificate remains mandatory.
+    fn sealed_root(&self, slot: u32, entry: &FunctionEntry, proof: &cert::Cert, closure: &Closure, bridge: &Bridge)
+        -> Result<(record::startup::Body, Vec<Id>)> {
+        use record::startup::{Body, Target};
+        use relax_pool_wire::image::FastDataReloc;
+        let page = &self.page.page;
+        let image = page.image().ok_or(Error::CorruptFrame)?;
+        let item = image.startup_rows(image.startup.len() as u32)?.get(slot as usize)?;
+        if item.slot_id != slot || item.pack_idx != 0 || item.object_id != entry.object_id {
+            return Err(Error::CorruptFrame);
+        }
+        let loc = page.locator(0, item.frame_id, item.raw_off, item.raw_len)?;
+        let bytes = self.page.record(loc, item.object_id, RecordKind::Fn, &*self.request.cancel)?;
+        let body = Body::decode(&bytes, slot, item.object_id, page.inputs, ARCH, image.head.total_syms())?;
+        let mut expected = image.row(slot)?;
+        expected.dep_summary_digest = entry.dep_summary_digest;
+        if body.row != expected || body.abi & !(self.request.abi_flags & ARCH.abi_flags()) != 0
+            || item.exec_off % u64::from(expected.code_align) != 0
+            || proof.features() != Some(*page.stamps.get(body.stamp as usize).ok_or(Error::CorruptFrame)?)
+            || (item.code_len, item.unwind_len, item.verdict_packed) != (expected.code_len, expected.unwind_len, expected.verdict_packed) {
+            return Err(Error::CorruptFrame);
+        }
+        let symbol = |i| image.root_symbol(i).ok_or(Error::CorruptFrame);
+        let external = |n: u32, tls: bool| {
+            let key = image.boot.declarations.iter().filter(|(tag, ..)| *tag == dictionary::SYMBOL)
+                .nth(n as usize).ok_or(Error::CorruptFrame)?.1;
+            match closure.symbols.get(&key) {
+                Some(Desc::ThreadLocal(_)) if tls => Ok(key),
+                Some(Desc::Provided { .. } | Desc::Rt { .. }) if !tls => Ok(key),
+                _ => Err(Error::CorruptFrame),
+            }
+        };
+        let data = |n: u32, slab| image.data_rows.get().and_then(|rows| rows.get(n as usize))
+            .filter(|r| r.slab == slab).map(|r| r.data_id).ok_or(Error::CorruptFrame);
+        let mut keys = Vec::with_capacity(body.targets.len());
+        for target in &body.targets {
+            let desc = match *target {
+                Target::SelfOff => { keys.push(SELF_SYM); continue; }
+                Target::Slot(i) => { keys.push(symbol(i)?); continue; }
+                Target::Callable(i) => Desc::Thunk(symbol(i)?),
+                Target::TierRec(i, field) => Desc::TierRec { slot: symbol(i)?, field: match field {
+                    1 => data::TierField::Loop, 2 => data::TierField::Patch, 3 => data::TierField::CopyVersion,
+                    _ => return Err(Error::CorruptFrame),
+                }},
+                Target::Import(n) => { keys.push(image.boot.imports.get(n as usize).ok_or(Error::CorruptFrame)?.0); continue; }
+                Target::Runtime(n) => { keys.push(external(n.into(), false)?); continue; }
+                Target::Tls(n) => { keys.push(external(n, true)?); continue; }
+                Target::DataRo(n) => Desc::Data(data(n, FastDataReloc::RO)?),
+                Target::DataRw(n) => {
+                    let id = data(n, FastDataReloc::RW)?;
+                    let key = crate::cache::pool_capture::sym_desc_id(&Desc::Static(id))?;
+                    if closure.symbols.contains_key(&key) { Desc::Static(id) } else { Desc::Rw(id) }
+                }
+                Target::StaticAddr(n) => Desc::StaticAddr(data(n, FastDataReloc::RW)?),
+                Target::Made(n) => Desc::Made(data(n, FastDataReloc::RO)?),
+                Target::Note(ref note) => Desc::Note(note.clone()),
+                Target::Site { file, pos, line, col, ref msg, .. } => Desc::Site {
+                    file: *bridge.boot.storage.site_files.get(&file).ok_or(Error::CorruptFrame)?, pos, line, col, msg: msg.clone() },
+            };
+            let key = crate::cache::pool_capture::sym_desc_id(&desc)?;
+            if closure.symbols.get(&key) != Some(&desc) { return Err(Error::CorruptFrame); }
+            keys.push(key);
+        }
+        Ok((body, keys))
+    }
+}
+
 impl Body {
-    fn prepare(sym: Id, entry: FunctionEntry, item: u32, bytes: &[u8], closure: &Closure, bridge: &Bridge, symbols: &Locals,
+    fn prepare(sym: Id, entry: FunctionEntry, item: u32, fetch: &Fetch, closure: &Closure, bridge: &Bridge, symbols: &Locals,
         slots: &SlotTable, certs: &HashMap<Id, cert::Cert>, fast: Option<&FastDemand>) -> Result<Self> {
         let slot = bridge.slot(sym).ok_or(Error::MissingCompulsoryObject(sym))?;
-        let (r, proof, links) = if let Some(fast) = fast {
-            let (proof, reads) = fast.page.page.verify(slot, sym, fast.request.facts.as_ref())?;
-            let r = fast.page.body(bytes, &entry, &proof, fast.request.abi_flags).map_err(|e| match e {
-                Refusal::Corrupt => Error::CorruptFrame,
-                Refusal::Stale => Error::MissingCompulsoryObject(sym),
-            })?;
-            (r, proof, proof_links(bridge, &reads)?)
+        let (proof, links) = if let Some(fast) = fast {
+            let proof = fast.page.page.verify(slot, sym, fast.request.facts.as_ref())?;
+            let links = proof_links(bridge, proof.reads())?;
+            (proof, links)
         } else {
             let proof = &certs[&entry.cert_digest];
-            (hot_body(bytes)?, proof.clone(), proof_links(bridge, proof.reads())?)
+            (proof.clone(), proof_links(bridge, proof.reads())?)
         };
-        let len = u32::try_from(r.code.len()).map_err(|_| Error::RelayoutRequired)?;
-        let code = body_bytes(&r)?;
+        let keys;
+        let (code, len, frame, part, align, abi, syms, relocs) = if fetch.sealed_roots {
+            let (body, ids) = fast.ok_or(Error::CorruptFrame)?.sealed_root(slot, &entry, &proof, closure, bridge)?;
+            keys = ids;
+            (body.code, body.row.code_len, body.frame, (body.part != 0).then_some(u64::from(body.part)),
+                body.row.code_align, body.abi, record::Table::new(&keys), body.relocs)
+        } else {
+            let bytes = fetch.bytes(entry.object_id, entry.locator)?;
+            let r = if let Some(fast) = fast {
+                fast.page.body(bytes, &entry, &proof, fast.request.abi_flags).map_err(|e| match e {
+                    Refusal::Corrupt => Error::CorruptFrame,
+                    Refusal::Stale => Error::MissingCompulsoryObject(sym),
+                })?
+            } else { hot_body(bytes)? };
+            (body_bytes(&r)?, u32::try_from(r.code.len()).map_err(|_| Error::RelayoutRequired)?, r.frame_size,
+                r.part.map(|p| p.offset), u32::from(r.code_align), r.abi_flags, r.syms, r.relocs.iter().collect())
+        };
         let split = rir::split_unwind_info(&code);
-        if split.code_len != r.code.len() || split.host.as_ref().map(|h| h.sp_off) != Some(r.frame_size)
-            || split.part.as_ref().map(|p| p.0 as u64) != r.part.map(|p| p.offset)
+        if split.code_len != len as usize || split.host.as_ref().map(|h| h.sp_off) != Some(frame)
+            || split.part.as_ref().map(|p| u64::from(p.0)) != part
             || code.len() % 4 != 0 {
             return Err(PoolPublishError::Unwind { item, what: "record boundaries or frame size" }.into());
         }
         let kind = CodeKind::from_pool_tier(entry.verdict, origin::IMAGE).ok_or(invalid("tier"))?;
         let images = bridge.boot.storage.images.as_ref().ok_or(invalid("data layout"))?;
-        let mut object = Object::new(entry, proof, u64::from(r.abi_flags), links)?;
-        let mut binds = Vec::with_capacity(r.syms.len());
-        let (relocs, uses) = FunctionUse::collect(&r)?;
-        for (i, key) in r.syms.iter().enumerate() {
+        let mut object = Object::new(entry, proof, u64::from(abi), links)?;
+        let mut binds = Vec::with_capacity(syms.len());
+        let uses = FunctionUse::roles(&relocs, syms.len())?;
+        for (i, key) in syms.iter().enumerate() {
             if key == SELF_SYM { binds.push(Bind::Item(item)); continue; }
             // An unqualified reference to a prepared function is a slot
             // relocation. Only named descriptors need a graph or symbol row.
@@ -1764,7 +1921,7 @@ impl Body {
             object.links.makes.sort_unstable();
             object.links.makes.dedup();
         }
-        Ok(Self { sym, slot, kind, len, code, relocs, binds, align: u64::from(r.code_align), object })
+        Ok(Self { sym, slot, kind, len, code, relocs, binds, align: u64::from(align), object })
     }
 
     fn piece(&self) -> PoolCode<'_> {
@@ -1774,11 +1931,13 @@ impl Body {
     }
 }
 
-pub(super) fn linked_tier(f: &FnEntry, rank: relax_pool_wire::TierRank) {
+/// An installed body's tier. An auxiliary unit's (a pooled child's) slots are its own: their
+/// rank never charges the program unit's O3 baseline sweep.
+pub(super) fn linked_tier(f: &FnEntry, rank: relax_pool_wire::TierRank, aux: bool) {
     use relax_pool_wire::TierRank;
     match rank {
         TierRank::O3Baseline => {
-            if o3_baseline::enabled() { o3_baseline::note_linked(f); }
+            if o3_baseline::enabled() && !aux { o3_baseline::note_linked(f); }
             else { f.set_o3_baseline(true, Ordering::Relaxed); }
             jit_obs().inc_linked_o3_baseline(1);
         }
@@ -1875,9 +2034,11 @@ impl PendingLaunch<'_> {
         Ok(())
     }
 
-    /// A callback or TLS destructor can enter outside the child's stack.
-    /// Prelink the declared startup set before handing out any address.
-    pub(crate) fn prelink_child(&mut self, cancel: &(dyn Cancel + Sync)) -> Result<()> {
+    /// A child domain's startup before entry: its sealed startup pack, then the startup cohort
+    /// its last launch kept under `cohort_root` (`pool_demand::prelink_pending_child`). Every
+    /// other body links on the child's demand: each unit's lazy entry names that unit, so a
+    /// callback or TLS destructor entering outside the child's stack still links in the child.
+    pub(crate) fn prelink_child(&mut self, cohort_root: Option<&std::path::Path>, cancel: &(dyn Cancel + Sync)) -> Result<()> {
         use relax_pool_wire::TierRank;
         let selections = &mut self.selections;
         if selections.child.is_some() { return Err(Error::Unsupported("duplicate child prelink")); }
@@ -1885,10 +2046,7 @@ impl PendingLaunch<'_> {
         u.aux = true;
         // SAFETY: the pending launch pins this private Unit until the last
         // prelink worker has joined. No child thread has been created.
-        if let Some(task) = unsafe { pool_demand::stage_prelink(u, pool_demand::PrelinkOrder::Observed,
-            Some(&mut selections.bodies), cancel) } {
-            task();
-        }
+        unsafe { pool_demand::prelink_pending_child(u, cohort_root, &mut selections.bodies, cancel) };
         check(cancel)?;
         if u.pool_stopped() { return Err(Error::Cancelled); }
         // The child's slots are private. Set ranks before taking the
@@ -1936,7 +2094,8 @@ impl PendingLaunch<'_> {
             return outcome;
         }
         obs.reserve_symbols(slots as u32);
-        for &(id, rank) in &bodies { linked_tier(&outcome.unit.fns[id as usize], rank); }
+        let aux = outcome.unit.aux;
+        for &(id, rank) in &bodies { linked_tier(&outcome.unit.fns[id as usize], rank, aux); }
         obs.record_selections(bodies.into_iter().map(|(id, _)| id), SelectionReason::Prelinked);
         obs.record_selections(aliases, SelectionReason::Alias);
         obs.record_rejections(stale, RejectionReason::StaleEpoch);
@@ -2176,21 +2335,22 @@ where R: PoolReader + Send + Sync + 'static, R::Lease: Send + Sync + 'static {
     crate::pool::scope(|scope| -> Result<_> {
         let plan = FastInputs { seal: *seal, source: req.source, dispatch_abi: req.dispatch_abi, routes_allocator: req.routes_allocator,
             abi_flags: req.host.abi_flags, callbacks: req.callbacks, workers: workers.saturating_sub(1).max(1), cancel };
+        let stop = demand.cancel.clone();
         let map = scope.spawn(move || {
             let _kept = crate::zone_alloc::kept();
             let mut lap = start;
             let fast = FastPage::open(pin, seal, inputs, workers, cancel)?;
             checkpoint(&mut lap, ObsTiming::MapImage);
             let Some((mut fast, root, offset)) = fast else { return Ok(None) };
+            fast.start_prefetch(workers, stop)?;
             let page = fast.page.clone();
-            let dict = PlanTask::start(scope, workers > 1, move || -> Result<bind::Dictionary> {
+            let dict = if page.image().is_some() {
+                PlanTask::Ready(Ok(bind::Dictionary::Projected(page, Vec::new())))
+            } else { PlanTask::start(scope, workers > 1, move || -> Result<bind::Dictionary> {
                 let _kept = crate::zone_alloc::kept();
                 check(cancel)?;
                 let mut start = std::time::Instant::now();
-                let dict = if let Some(image) = page.image() {
-                    if !image.startup.is_empty() { image.prepare_data_map(workers, cancel)?; }
-                    bind::Dictionary::Projected(page, Vec::new())
-                } else if page.row(0)?.flags == 0 {
+                let dict = if page.row(0)?.flags == 0 {
                     let arena = SymArena::decode_dict(page.checked_dictionary()?).map_err(|_| invalid("fast dictionary"))?;
                     bind::Dictionary::Owned(arena)
                 } else {
@@ -2199,7 +2359,7 @@ where R: PoolReader + Send + Sync + 'static, R::Lease: Send + Sync + 'static {
                 };
                 checkpoint(&mut start, ObsTiming::Dictionary);
                 Ok(dict)
-            });
+            }) };
             // Start the binding checks once the root slots are known, while
             // the rest of the launch verifies and places initializers.
             let page = fast.page.clone();
@@ -2228,26 +2388,9 @@ where R: PoolReader + Send + Sync + 'static, R::Lease: Send + Sync + 'static {
         let pending = if let Some((fast, bindings, graph)) = fast {
             if req.session.options.verbose { eprintln!("relax pool: mapped fast launch"); }
             let fast = FastDemand { page: fast, request: demand };
-            let mut prefix = None;
-            let pending = assemble(req, Some(fast),
+            assemble(req, Some(fast),
                 || graph.join().map_err(|_| Error::Publish(PoolPublishError::Worker))?,
-                || {
-                    let result = bindings.join()?;
-                    // The cold dispatch words must all be real stubs. While
-                    // freeze builds and syncs them, read the sealed placement
-                    // table on a worker, after both slab reads have finished.
-                    if let bind::Dictionary::Projected(page, _) = &result.0 {
-                        if workers > 1 && page.image().is_some_and(|image| !image.startup.is_empty()) {
-                            let page = page.clone();
-                            prefix = Some(scope.spawn(move || {
-                                if !cancel.cancelled() { page.image().unwrap().startup_hash(); }
-                            }));
-                        }
-                    }
-                    Ok(result)
-                })?;
-            if let Some(job) = prefix { job.join().map_err(|_| Error::Publish(PoolPublishError::Worker))?; }
-            pending
+                || bindings.join())?
         } else {
             super::startup::stage_pool_launch(pin, req, demand)?
         };
@@ -2313,8 +2456,8 @@ pub(crate) fn image_path(image: &crate::cache::pool_index::MappedImage, file: Id
         };
         if t.tag != relax_pool_wire::fast::FastTag::TlsSpec { return Err(invalid("image file tag").into()); }
         let path = image.payload(t)?;
-        if projected.is_some_and(|p| !p.is_empty() && p != path.as_ref()) { return Err(invalid("root path mismatch").into()); }
-        path
+        if projected.is_some_and(|p| !p.is_empty() && p != path.as_slice()) { return Err(invalid("root path mismatch").into()); }
+        std::borrow::Cow::Owned(path)
     };
     let name = std::str::from_utf8(&path).map_err(|_| invalid("image file"))?;
     if name.is_empty() || name.contains('\0') { return Err(invalid("image file").into()); }
@@ -2383,6 +2526,11 @@ impl FastPage {
             if sym(id)? != *key { return Err(invalid("image root identity").into()); }
             need.push(physical(id));
         }
+        // A sealed root keeps its canonical locator for edits. Bind from
+        // the authenticated root declaration while the reader approaches
+        // Pack 0, and take its executable record only after freeze.
+        let sealed = !image.startup.is_empty() && need.iter().all(|&id|
+            (id as usize) < image.startup.len() && image.has_root(id));
         let mut reads = Vec::with_capacity(need.len());
         for id in need {
             check(req.cancel)?;
@@ -2391,10 +2539,11 @@ impl FastPage {
             let row = self.page.row(id)?;
             if row.raw_len == 0 || row.alias_target != u32::MAX { return Err(Error::MissingCompulsoryObject(key)); }
             let f = self.page.function(&row)?;
-            reads.push((f.object_id, f.locator, RecordKind::Fn));
+            if !sealed { reads.push((f.object_id, f.locator, RecordKind::Fn)); }
             closure.bodies.insert(key, f);
         }
-        *fetch = self.fetch(&reads, req.workers, req.cancel)?;
+        *fetch = if sealed { Fetch { sealed_roots: true, ..Default::default() } }
+            else { self.fetch(&reads, req.workers, req.cancel)? };
         // Target images use the sealed app environment for storage. Static
         // and StaticAddr share a storage key even when both descriptors are cold.
         let scope = header.head.sealed_inputs;
@@ -2434,23 +2583,31 @@ impl FastPage {
                 }
             }
         }
-        for (&owner, f) in &closure.bodies {
-            check(req.cancel)?;
-            let bytes = fetch.bytes(f.object_id, f.locator)?;
-            let r = admit_body(bytes, f, req.abi_flags).map_err(|why| match why {
-                Refusal::Corrupt => Error::CorruptFrame,
-                Refusal::Stale => Error::MissingCompulsoryObject(owner),
-            })?;
-            for key in r.syms.iter() {
-                if key == SELF_SYM || closure.symbols.contains_key(&key) || image.slot(&key)?.is_some() { continue; }
-                let desc = image_desc(image, key, true)?.ok_or(Error::MissingCompulsoryObject(key))?;
-                if matches!(desc, Desc::Foreign(_) | Desc::Missing(_) | Desc::ThreadLocal(_) | Desc::Rt { .. } | Desc::Provided { .. }) {
-                    return Err(invalid("missing image declaration").into());
+        let mut add_desc = |key, symbols: &mut BTreeMap<Id, Desc>| -> Result<()> {
+            let desc = image_desc(image, key, true)?.ok_or(Error::MissingCompulsoryObject(key))?;
+            if matches!(desc, Desc::Foreign(_) | Desc::Missing(_) | Desc::ThreadLocal(_) | Desc::Rt { .. } | Desc::Provided { .. }) {
+                return Err(invalid("missing image declaration").into());
+            }
+            if let Desc::Site { file, .. } = &desc {
+                if !files.contains_key(file) { files.insert(*file, image_path(image, *file, true)?); }
+            }
+            symbols.insert(key, desc);
+            Ok(())
+        };
+        if sealed {
+            for key in image.root_descriptors() { add_desc(key, &mut closure.symbols)?; }
+        } else {
+            for (&owner, f) in &closure.bodies {
+                check(req.cancel)?;
+                let bytes = fetch.bytes(f.object_id, f.locator)?;
+                let r = admit_body(bytes, f, req.abi_flags).map_err(|why| match why {
+                    Refusal::Corrupt => Error::CorruptFrame,
+                    Refusal::Stale => Error::MissingCompulsoryObject(owner),
+                })?;
+                for key in r.syms.iter() {
+                    if key == SELF_SYM || closure.symbols.contains_key(&key) || image.slot(&key)?.is_some() { continue; }
+                    add_desc(key, &mut closure.symbols)?;
                 }
-                if let Desc::Site { file, .. } = &desc {
-                    if !files.contains_key(file) { files.insert(*file, image_path(image, *file, true)?); }
-                }
-                closure.symbols.insert(key, desc);
             }
         }
         if closure.symbols.len() > boot.symbol_count as usize { return Err(invalid("image symbol count").into()); }
@@ -2464,7 +2621,10 @@ impl FastPage {
             if !boot.startup.is_empty() || remaining.iter().any(|&id| id < n) { return Err(invalid("duplicate sealed prefix").into()); }
             (0..n).collect()
         };
-        let mapped = [header.head.mapped_o1, header.head.mapped_o3_baseline, header.head.mapped_o3_pgo].map(u64::from);
+        let mut mapped = [header.head.mapped_o1, header.head.mapped_o3_baseline, header.head.mapped_o3_pgo].map(u64::from);
+        // The launch leaves out the slots sharing a record, all at baseline O3.
+        let o3 = boot.traits.iter().filter(|&&t| t & relax_pool_wire::image::FastBootPlan::O3 != 0).count() as u64;
+        mapped[1] = o3.checked_sub(mapped[2]).ok_or(invalid("mapped tiers"))?;
         Ok((Prepared { fetch, records: Vec::new(), lease, launch, entry, hot, order: Vec::new(), remaining, slots,
             certs: HashMap::new(), defs, files, closure, mapped }, bindings))
     }
@@ -2855,10 +3015,12 @@ fn assemble<'r, 'a>(req: &PoolLinkRequest<'r>, fast: Option<FastDemand>,
         let cancel = req.cancel;
         let table = &*u.slots;
         let fast = fast.as_ref();
+        if fetch.sealed_roots {
+            fast.and_then(|f| f.page.page.image()).ok_or(Error::CorruptFrame)?.prepare_data_map()?;
+        }
         let bodies = parallel_map(&todo, req.workers, |item, &(sym, f)| {
             check(cancel)?;
-            let bytes = fetch.bytes(f.object_id, f.locator)?;
-            Body::prepare(sym, f, item as u32, bytes, &closure, &bridge, &symbols, table, &certs, fast)
+            Body::prepare(sym, f, item as u32, fetch, &closure, &bridge, &symbols, table, &certs, fast)
         })?;
         let pieces: Vec<_> = bodies.iter().map(Body::piece).collect();
         let batch = PoolBatch { code: &pieces, target: u.pool_window(), tls_key: Some(tls_key_of(&u).1),
@@ -2891,7 +3053,7 @@ fn assemble<'r, 'a>(req: &PoolLinkRequest<'r>, fast: Option<FastDemand>,
         Ok((LaunchSelections { bodies, aliases, stale, child: None }, (published.base, published.len), runtime))
     })?;
     let frames = fetch.frames.len();
-    if let Some(fast) = fast {
+    if let Some(mut fast) = fast {
         // Every entry has been synchronized, and the Unit is still private.
         // Leave the executable view intact and release writable aliases.
         let mut first = 0;
@@ -2903,6 +3065,7 @@ fn assemble<'r, 'a>(req: &PoolLinkRequest<'r>, fast: Option<FastDemand>,
             first += run;
         }
         os::mem::release_rw_alias(extent.0, extent.1 as usize);
+        fast.page.finish_prefetch()?;
         pool_demand::enable_fast(&mut u, fast.page, fast.request, closure.symbols, symbols, closure.made_by, req.workers, runtime, req.host.absolute_statics.clone())?;
     }
     let [mapped_o1, mapped_o3_baseline, mapped_o3_pgo] = mapped;
@@ -3832,8 +3995,255 @@ mod image_tests {
     }
 
     #[test]
-    fn pool_schema3_generic_prefix_opens_each_certificate_once() {
-        isolated_test!(pool_schema3_generic_prefix_opens_each_certificate_once);
+    fn desktop_target_pool_imports_structural_startup_symbols() {
+        isolated_test!(desktop_target_pool_imports_structural_startup_symbols);
+        use crate::jit::pool_demand::cohort;
+        use crate::cache::pool_index::MappedAppPage;
+        crate::borrowck::lazy::disable_gandalf();
+        let dir = std::env::temp_dir().join(format!("relax-desktop-cohort-{}", std::process::id()));
+        let target = if cfg!(target_arch = "x86_64") { MakepadOsTarget::X86_64 } else { MakepadOsTarget::Arm64Llsc };
+        let mut graph = target.test_graph(&dir, r#"#![no_std]
+            #[inline(never)] fn draw(x: u8) -> u8 { x ^ 42 }
+            #[inline(never)] fn callback(x: u8) -> u8 { x ^ 17 }
+            pub fn main() { let _v = draw(callback(12)); }"#);
+        let keys = TargetKeyOverride::for_prewarm(&graph.unit.session, target, 11, 12).unwrap();
+        let old = codegen_id::set_target_key_override(Some(keys));
+        let seal = target.test_seal();
+        assert_ne!(seal.key.profile_digest, pool_publish::release_profile());
+        let mut pool = target.prepare_target_pool(&mut graph, dir.join("rows"), seal, &Default::default(), &[]).unwrap();
+        drop(graph);
+        let names = pool.startup_names().unwrap();
+        let draw = names.iter().find(|(name, _)| name.ends_with("draw")).unwrap().1;
+        let callback = names.iter().find(|(name, _)| name.ends_with("callback")).unwrap().1;
+        pool.set_startup_cohort(&[callback]).unwrap();
+        let path = cohort::path(&dir, &seal.key);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let previous = Id([7; 32]);
+        std::fs::write(&path, cohort::encode(&previous, 100, &[(93, Id([8; 32])), (77, draw)])).unwrap();
+        let symbols = cohort::load_symbols(&path);
+        pool.set_startup_cohort(&[symbols[0], symbols[1], draw]).unwrap();
+        let [required, id] = pool.recipe.startup[..] else { panic!("expected the callback and one surviving startup binding") };
+        assert!(!pool.recipe.cold.contains(&id) && !pool.recipe.cold.contains(&required));
+        let publisher = crate::store::desktop_pool(&dir.join(target.tag())).unwrap();
+        let source = SourceFence { sequence: publisher.source_sequence(), seal: seal.source_seal };
+        pool.publish(&publisher, pool_publish::PublishRequest { source, overlay_gen: 0, attempts: 1, cancel: &NeverCancel }).unwrap();
+        let pin = pool_runtime::PoolGenerationLease::pin(publisher).unwrap().unwrap();
+        let entry = pin.desktop_pages(seal.key.app_id_digest).unwrap()[0];
+        let page = MappedAppPage::open(&pin, &entry, &NeverCancel).unwrap();
+        assert_eq!(page.fast_cold_row(required as u32).unwrap().sym, callback);
+        let row = page.fast_cold_row(id as u32).unwrap();
+        assert_eq!(row.sym, draw);
+        let placement = page.fast_startup_fns().unwrap().iter().map(|r| r.unwrap()).find(|r| r.slot_id == id as u32).unwrap();
+        assert_eq!((placement.pack_idx, placement.object_id), (0, row.object_id));
+        assert_eq!(page.fast_pack(0).unwrap().entry.pack_flags, 0);
+        codegen_id::set_target_key_override(old);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn sealed_prefix_includes_unobserved_roots_and_constructors() {
+        isolated_test!(sealed_prefix_includes_unobserved_roots_and_constructors);
+        crate::borrowck::lazy::disable_gandalf();
+        let dir = std::env::temp_dir().join(format!("relax-sealed-roots-{}", std::process::id()));
+        let target = if cfg!(target_arch = "x86_64") { MakepadOsTarget::X86_64 } else { MakepadOsTarget::Arm64Llsc };
+        let mut graph = target.test_graph(&dir, r#"#![no_std]
+            #[inline(never)] fn draw(x: u8) -> u8 { x ^ 42 }
+            static mut INPUT: u8 = 12;
+            #[inline(never)] fn init() { unsafe { INPUT = draw(INPUT); } }
+            pub fn main() { init(); }"#);
+        let session = graph.unit.session.clone();
+        let keys = TargetKeyOverride::for_prewarm(&graph.unit.session, target, 11, 12).unwrap();
+        let old = codegen_id::set_target_key_override(Some(keys));
+        let mut seal = target.test_seal();
+        seal.key.profile_digest = pool_publish::release_profile();
+        let mut pool = target.prepare_target_pool(&mut graph, dir.join("rows"), seal, &Default::default(), &[]).unwrap();
+        drop(graph);
+        let names = pool.startup_names().unwrap();
+        let named = |suffix| names.iter().find(|(name, _)| name.ends_with(suffix)).unwrap().1;
+        let (draw, init) = (named("draw"), named("init"));
+        pool.set_startup_cohort(&[init]).unwrap();
+        let ctor = pool.recipe.startup.pop().unwrap();
+        pool.recipe.ctors.push(ctor);
+        pool.set_startup_cohort(&[draw]).unwrap();
+        assert!(!pool.recipe.startup.contains(&pool.recipe.main) && !pool.recipe.startup.contains(&ctor));
+        let publisher = crate::store::desktop_pool(&dir.join(target.tag())).unwrap();
+        let source = SourceFence { sequence: publisher.source_sequence(), seal: seal.source_seal };
+        pool.publish(&publisher, pool_publish::PublishRequest { source, overlay_gen: 0, attempts: 1, cancel: &NeverCancel }).unwrap();
+        let pin = pool_runtime::PoolGenerationLease::pin(publisher).unwrap().unwrap();
+        let page = pin.desktop_pages(seal.key.app_id_digest).unwrap()[0];
+        let map = pin.map_file(&pin, PoolFile { kind: PoolFileKind::Index, id: page.file }).unwrap().unwrap();
+        let image = crate::cache::pool_index::MappedImage::open(&map, &page).unwrap();
+        let launch = image.launch().unwrap();
+        let rows = image.startup_rows(launch.head.startup_slot_count).unwrap();
+        assert_eq!(image.packs[0].entry.pack_flags, PackEntry::STARTUP);
+        assert_eq!(image.digest(launch.ctors.get(0).unwrap()).unwrap().sym, init);
+        for id in launch.roots.iter().chain(launch.ctors.iter()) {
+            let id = id.unwrap();
+            let row = rows.get(id as usize).unwrap();
+            assert_eq!((row.slot_id, row.pack_idx, row.object_id), (id, 0, image.digest(id).unwrap().object_id));
+        }
+        // Even a map request opens the file on the target. Leave only
+        // Pack 0 accessible in this isolated store until launch completes.
+        assert!(image.packs.len() > 1);
+        for pack in &image.packs[1..] {
+            let file = PoolFile { kind: PoolFileKind::Pack, id: pack.entry.pack_id };
+            let path = dir.join(target.tag()).join("packs").join(crate::cache::pool_io::file_name(file));
+            std::fs::rename(&path, path.with_extension("cold")).unwrap();
+        }
+        let facts = Arc::new(TargetFacts::new(&seal, codegen_id::pool_abi().0).unwrap());
+        let (mut abandoned, ..) = FastPage::open(&pin, &seal, facts.environment, 2, &NeverCancel).unwrap().unwrap();
+        let pinned = abandoned.page.clone();
+        abandoned.start_prefetch(1, Arc::new(AtomicBool::new(true))).unwrap();
+        drop(abandoned);
+        assert_eq!(Arc::strong_count(&pinned), 1, "cancelled reader still pins the mapping");
+        let host = PoolHost::for_receiver(&seal, facts.abi, target.pool_features(), &[]).unwrap();
+        let req = PoolLinkRequest { session: &session, seal, source, current: Arc::new(RwLock::new(source)),
+            dispatch_abi: facts.abi, routes_allocator: false, host: &host, facts: &*facts, callbacks: &[], workers: 3, cancel: &NeverCancel };
+        let demand = PoolDemandRequest { facts: facts.clone(), abi_flags: target.pool_features(),
+            reach: pool_demand::ClosedReach::default(), cancel: Arc::default() };
+        let directories = jit_obs().snapshot().counters.dir_reads;
+        let (mut out, ()) = launch_paged(&pin, &req, demand, || Ok(())).unwrap();
+        out.unit.retired = true;
+        assert_eq!(out.ctors.len(), 1);
+        assert_eq!(jit_obs().snapshot().counters.dir_reads - directories, 1);
+        drop(out);
+        codegen_id::set_target_key_override(old);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn functions_sharing_a_record_link_apart_and_repack() {
+        isolated_test!(functions_sharing_a_record_link_apart_and_repack);
+        use crate::cache::pool_index::MappedImage;
+        use crate::jit::pool_demand::cohort;
+        use relax_pool_wire::image::ColdMeta;
+        crate::borrowck::lazy::disable_gandalf();
+        let dir = std::env::temp_dir().join(format!("relax-shared-record-{}", std::process::id()));
+        let target = if cfg!(target_arch = "x86_64") { MakepadOsTarget::X86_64 } else { MakepadOsTarget::Arm64Llsc };
+        // One source body whose instances compile alike, each called and taken by address.
+        let text = r#"#![no_std]
+            trait N { const N: u8; }
+            struct A; struct B; struct C;
+            impl N for A { const N: u8 = 1; }
+            impl N for B { const N: u8 = 1; }
+            impl N for C { const N: u8 = 1; }
+            #[inline(never)] fn twin<T: N>(x: u8) -> u8 { x ^ T::N }
+            #[inline(never)] fn pick(f: fn(u8) -> u8, x: u8) -> u8 { f(x) }
+            pub fn main() { let v = twin::<A>(twin::<B>(twin::<C>(3))); let _ = pick(twin::<A>, v) ^ pick(twin::<B>, v) ^ pick(twin::<C>, v); }"#;
+        let mut graph = target.test_graph(&dir, text);
+        let session = graph.unit.session.clone();
+        let keys = TargetKeyOverride::for_prewarm(&session, target, 11, 12).unwrap();
+        let old = codegen_id::set_target_key_override(Some(keys));
+        let mut seal = target.test_seal();
+        seal.key.profile_digest = pool_publish::release_profile();
+        let pool = target.prepare_target_pool(&mut graph, dir.join("rows"), seal, &Default::default(), &[]).unwrap();
+        drop(graph);
+        let publisher = crate::store::desktop_pool(&dir.join(target.tag())).unwrap();
+        let source = SourceFence { sequence: publisher.source_sequence(), seal: seal.source_seal };
+        let write = pool_publish::PublishRequest { source, overlay_gen: 0, attempts: 1, cancel: &NeverCancel };
+        pool.publish(&publisher, write).unwrap();
+        // The same install again keeps the placement, shared records included.
+        let mut graph = target.test_graph(&dir, text);
+        let again = target.prepare_target_pool(&mut graph, dir.join("rows"), seal, &Default::default(), &[]).unwrap();
+        drop(graph);
+        let rows = |seal: &AppSeal| {
+            let pin = &pool_runtime::PoolGenerationLease::pin(publisher.clone()).unwrap().unwrap();
+            let page = pin.desktop_pages(seal.key.app_id_digest).unwrap()[0];
+            let map = pin.map_file(pin, PoolFile { kind: PoolFileKind::Index, id: page.file }).unwrap().unwrap();
+            let report = check_image(map.as_ref().as_ref(), Some(&page), &mut SliceSource(map.as_ref().as_ref()), &pack::WireSha, &NeverCancel).unwrap();
+            let image = MappedImage::open(&map, &page).unwrap();
+            let rows: Vec<_> = (0..image.head.total_syms()).map(|i| {
+                let m = image.meta(i).unwrap();
+                (image.row(i).unwrap(), m, image.packs.get(m.pack_idx as usize).map(|p| p.entry.pack_id))
+            }).collect();
+            assert_eq!(report.shared as usize, rows.iter().filter(|r| r.1.shared_len != 0).count());
+            assert_eq!(report.physical, image.launch().unwrap().head.mapped_o3_baseline, "tier counts leave shared slots out");
+            assert_ne!(image.head.optional & relax_pool_wire::image::OPT_BASELINE_O3_COMPLETE, 0);
+            (page, rows)
+        };
+        let (_, first) = rows(&seal);
+        let done = again.publish(&publisher, write).unwrap();
+        assert!(done.report.records_reused > 0);
+        let (page, second) = rows(&seal);
+        let place = |m: &ColdMeta, pack| (pack, m.frame_id, m.raw_off, m.record_len());
+        let shared: Vec<_> = second.iter().filter(|r| r.1.shared_len != 0).collect();
+        assert_eq!(shared.len(), 2, "three instances, one stored record");
+        for (row, m, pack) in &shared {
+            let own = second.iter().find(|r| r.1.raw_len != 0 && place(&r.1, r.2) == place(m, *pack)).unwrap();
+            assert!(own.0.object_id != row.object_id && own.0.family != row.family && own.0.cert_digest != row.cert_digest);
+            let before = first.iter().find(|r| r.0.sym == row.sym).unwrap();
+            assert_eq!((before.0.object_id, before.1.shared_len, before.1.frame_id, before.1.raw_off), (row.object_id, m.shared_len, m.frame_id, m.raw_off));
+        }
+        let shared: Vec<Id> = shared.iter().map(|r| r.0.sym).collect();
+        let twins: Vec<Id> = second.iter().filter(|r| second.iter().any(|s| s.1.shared_len != 0 && place(&s.1, s.2) == place(&r.1, r.2)))
+            .map(|r| r.0.sym).collect();
+        assert_eq!(twins.len(), 3);
+        let check = |seal: AppSeal, startup: bool| {
+            let facts = Arc::new(TargetFacts::new(&seal, codegen_id::pool_abi().0).unwrap());
+            let host = PoolHost::for_receiver(&seal, facts.abi, target.pool_features(), &[]).unwrap();
+            let req = PoolLinkRequest { session: &session, seal, source, current: Arc::new(RwLock::new(source)),
+                dispatch_abi: facts.abi, routes_allocator: false, host: &host, facts: &*facts, callbacks: &[], workers: 3, cancel: &NeverCancel };
+            let demand = PoolDemandRequest { facts: facts.clone(), abi_flags: target.pool_features(),
+                reach: pool_demand::ClosedReach::default(), cancel: Arc::default() };
+            let (mut out, ()) = launch_paged(&pool_runtime::PoolGenerationLease::pin(publisher.clone()).unwrap().unwrap(), &req, demand, || Ok(())).unwrap();
+            out.unit.retired = true;
+            assert_eq!(out.mapped_o3_baseline, out.unit.fns.len() as u64, "every slot has a final body");
+            let gate = out.unit.hydrate.clone();
+            let bridge = gate.pool_bridge().unwrap();
+            // SAFETY: the isolated test owns the quiescent unit until all workers join.
+            if startup { unsafe { prepare_prelink(&mut *out.unit, PrelinkOrder::Observed).unwrap()(); } }
+            let mut seen = HashSet::new();
+            for sym in &twins {
+                let id = bridge.slot(*sym).unwrap();
+                if startup && shared.contains(sym) { assert!(bridge.installed(id).is_some(), "linked from the startup pack"); }
+                // SAFETY: as above.
+                unsafe { pool_demand::demand(&mut *out.unit, id) }.unwrap();
+                assert!(bridge.installed(id).is_some());
+                // Its own body and its own function address.
+                assert!(seen.insert(SlotWord::of(&out.unit.slots, id).load(Ordering::Acquire)));
+                assert!(seen.insert(out.unit.slots.thunk(id)));
+            }
+            ((0..bridge.slot_count() as u32).map(|i| bridge.symbol(i).unwrap()).collect::<Vec<_>>(), shared.iter().map(|s| bridge.slot(*s).unwrap()).collect::<Vec<_>>())
+        };
+        let (symbols, slots) = check(seal, false);
+        // A repack takes a shared record as its slot's startup body.
+        assert_eq!(cohort::store(&cohort::path(&dir, &seal.key), &cohort::identity(&page), second.len() as u32, &slots,
+            |id| symbols.get(id as usize).copied(), |sym| symbols.iter().position(|s| *s == sym).map(|i| i as u32)).unwrap(), slots.len());
+        let packed = publisher.pool_repack_startup_cohort(write, &seal, &dir);
+        assert!(matches!(packed, pool_publish::PublishOutcome::Committed(Some(_))), "{packed:?}");
+        let (_, third) = rows(&seal);
+        for sym in &shared {
+            let i = third.iter().position(|r| r.0.sym == *sym).unwrap();
+            assert!(i < slots.len() && third[i].1.shared_len != 0, "in the prefix, its canonical row still shared");
+        }
+        check(seal, true);
+
+        // A second app of the store has its own identities and certificates over the records the
+        // first one stored, and still links when that one is gone.
+        let mut other = seal;
+        other.key.app_id_digest = pack::digest(b"a second app");
+        let mut graph = target.test_graph(&dir, text);
+        let pool = target.prepare_target_pool(&mut graph, dir.join("rows"), other, &Default::default(), &[]).unwrap();
+        drop(graph);
+        let main = pool.startup_names().unwrap().iter().find(|(name, _)| name.ends_with("main")).unwrap().1;
+        pool.publish(&publisher, write).unwrap();
+        let (_, theirs) = rows(&other);
+        assert_eq!(theirs.len(), third.len());
+        let own: Vec<_> = theirs.iter().filter(|r| r.1.shared_len == 0).map(|r| r.0.sym).collect();
+        assert_eq!(own, [main], "only a startup function is stored again");
+        for (row, m, pack) in theirs.iter().filter(|r| r.1.shared_len != 0) {
+            let own = third.iter().find(|r| place(&r.1, r.2) == place(m, *pack)).unwrap();
+            assert!(own.0.object_id != row.object_id && own.0.cert_digest != row.cert_digest);
+        }
+        assert!(matches!(publisher.retire_app(write, seal.key), pool_publish::PublishOutcome::Committed(_)));
+        check(other, false);
+        codegen_id::set_target_key_override(old);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_prebuilt_startup_cohort_packs_and_repacks() {
+        isolated_test!(a_prebuilt_startup_cohort_packs_and_repacks);
         crate::borrowck::lazy::disable_gandalf();
         let dir = std::env::temp_dir().join(format!("relax-generic-prefix-{}", std::process::id()));
         let target = if cfg!(target_arch = "x86_64") { MakepadOsTarget::X86_64 } else { MakepadOsTarget::Arm64Llsc };
@@ -3848,41 +4258,59 @@ mod image_tests {
         seal.key.profile_digest = pool_publish::release_profile();
         let mut pool = target.prepare_target_pool(&mut graph, dir.join("rows"), seal, &Default::default(), &[]).unwrap();
         drop(graph);
-        let symbols: Vec<_> = pool.startup_names().unwrap().into_iter().map(|(_, sym)| sym).collect();
+        let names = pool.startup_names().unwrap();
+        let later = names.iter().find(|(name, _)| name.ends_with("read")).unwrap().1;
+        let symbols: Vec<_> = names.into_iter().map(|(_, sym)| sym).filter(|&sym| sym != later).collect();
         pool.set_startup_cohort(&symbols).unwrap();
         let publisher = crate::store::desktop_pool(&dir.join(target.tag())).unwrap();
         let source = SourceFence { sequence: publisher.source_sequence(), seal: seal.source_seal };
         let write = pool_publish::PublishRequest { source, overlay_gen: 0, attempts: 1, cancel: &NeverCancel };
         pool.publish(&publisher, write).unwrap();
         let pin = pool_runtime::PoolGenerationLease::pin(publisher.clone()).unwrap().unwrap();
+        let mut index = crate::cache::pool_index::IndexBytes::default();
+        let Some(crate::cache::pool_index::Election::Image(info)) = index.open_selected(&pin, &seal, &NeverCancel).unwrap()
+            else { panic!("expected a sealed image") };
+        assert_ne!(info.optional & relax_pool_wire::image::OPT_BASELINE_O3_COMPLETE, 0);
+        let mut winners = 0;
+        info.visit_winners(&pin, &pin, &NeverCancel, |_| { winners += 1; Ok(()) }).unwrap();
+        assert_eq!(winners, info.launch.mapped_o3_baseline);
         let facts = Arc::new(TargetFacts::new(&seal, codegen_id::pool_abi().0).unwrap());
         let host = PoolHost::for_receiver(&seal, facts.abi, target.pool_features(), &[]).unwrap();
         let req = PoolLinkRequest { session: &session, seal, source, current: Arc::new(RwLock::new(source)),
             dispatch_abi: facts.abi, routes_allocator: false, host: &host, facts: &*facts, callbacks: &[], workers: 3, cancel: &NeverCancel };
         let demand = PoolDemandRequest { facts: facts.clone(), abi_flags: target.pool_features(),
             reach: pool_demand::ClosedReach::default(), cancel: Arc::default() };
+        let directories = jit_obs().snapshot().counters.dir_reads;
         let (mut out, ()) = launch_paged(&pin, &req, demand, || Ok(())).unwrap();
         out.unit.retired = true;
         let gate = out.unit.hydrate.clone();
         let bridge = gate.pool_bridge().unwrap();
         let count = pool_demand::with_image(bridge, |image| {
-            assert!(image.startup.is_empty());
-            assert_eq!(image.packs[0].entry.pack_flags, 0);
-            image.launch().unwrap().head.startup_slot_count
+            let n = image.launch().unwrap().head.startup_slot_count;
+            assert_eq!(image.startup.len(), n as usize);
+            assert_eq!(image.packs[0].entry.pack_flags, PackEntry::STARTUP);
+            assert!(image.packs.len() > 1 && image.packs[1..].iter().all(|p| p.entry.pack_flags == 0));
+            assert_ne!(image.head.optional & relax_pool_wire::image::OPT_BASELINE_O3_COMPLETE, 0);
+            for row in image.startup_rows(n).unwrap().iter() {
+                let row = row.unwrap();
+                assert_eq!(row.pack_idx, 0);
+                assert_ne!(image.row(row.slot_id).unwrap().pack_idx, 0);
+            }
+            n
         });
         assert!(count >= 2 && (0..count).any(|i| bridge.installed(i).is_none()));
+        let reads = pool_demand::with_image(bridge, |image| image.certificate_reads.load(Ordering::Relaxed));
         // SAFETY: the isolated test owns the quiescent unit until all workers join.
         unsafe { prepare_prelink(&mut *out.unit, PrelinkOrder::Observed).unwrap()(); }
+        assert_eq!(jit_obs().snapshot().counters.dir_reads - directories, 1, "roots and prelink share Pack 0");
         assert!((0..count).all(|i| bridge.installed(i).is_some()));
         pool_demand::with_image(bridge, |image| {
-            let installed = (0..bridge.slot_count()).filter(|&i| bridge.installed(i as u32).is_some()).count();
-            assert_eq!(image.certificate_reads.load(Ordering::Relaxed), installed);
+            assert_eq!(image.certificate_reads.load(Ordering::Relaxed), reads);
+            assert!(image.startup.iter().all(|cell| cell.get().is_some()));
         });
         drop(out);
         drop(pin);
-        // No subsequent misses are needed to migrate a generic prefix.
-        let upgrade = publisher.pool_repack_startup_cohort(write, &seal, &dir);
-        assert!(matches!(upgrade, pool_publish::PublishOutcome::Committed(Some(_))), "{upgrade:?}");
+        // The installer already sealed this prefix. No migration write is needed.
         let unchanged = publisher.pool_repack_startup_cohort(write, &seal, &dir);
         assert!(matches!(unchanged, pool_publish::PublishOutcome::Committed(None)), "{unchanged:?}");
         // Revoke only attestation between opening the page and prelink.
@@ -3895,7 +4323,7 @@ mod image_tests {
             fn attests_seal(&self, seal: &AppSeal) -> bool { self.1.load(Ordering::Acquire) && self.0.attests_seal(seal) }
             fn answer(&self, k: cert::ReadKind, s: &cert::Subject, ctx: &Id) -> Option<cert::Fact> { self.0.answer(k, s, ctx) }
         }
-        let pin = pool_runtime::PoolGenerationLease::pin(publisher).unwrap().unwrap();
+        let pin = pool_runtime::PoolGenerationLease::pin(publisher.clone()).unwrap().unwrap();
         let authority = Arc::new(Attestation(facts.clone(), true.into()));
         let demand = PoolDemandRequest { facts: authority.clone(), abi_flags: target.pool_features(),
             reach: pool_demand::ClosedReach::default(), cancel: Arc::default() };
@@ -3913,7 +4341,22 @@ mod image_tests {
         // SAFETY: no other thread can access the unit between retries.
         unsafe { prepare_prelink(&mut *out.unit, PrelinkOrder::Observed).unwrap()(); }
         assert!(pending.iter().all(|&i| bridge.installed(i).is_some()));
+        // A genuine new observation extends the sealed prefix in generation two.
+        use pool_demand::cohort;
+        let page = pin.desktop_pages(seal.key.app_id_digest).unwrap()[0];
+        let extra = bridge.slot(later).unwrap();
+        assert!(extra >= count);
+        assert_eq!(cohort::store(&cohort::path(&dir, &seal.key), &cohort::identity(&page), info.slots, &[extra],
+            |id| bridge.symbol(id), |sym| bridge.slot(sym)).unwrap(), 1);
         drop(out);
+        drop(pin);
+        let extended = publisher.pool_repack_startup_cohort(write, &seal, &dir);
+        assert!(matches!(extended, pool_publish::PublishOutcome::Committed(Some(_))), "{extended:?}");
+        let pin = pool_runtime::PoolGenerationLease::pin(publisher).unwrap().unwrap();
+        let Some(crate::cache::pool_index::Election::Image(next)) = index.open_selected(&pin, &seal, &NeverCancel).unwrap()
+            else { panic!("expected a repacked image") };
+        assert_eq!(next.launch.startup_slot_count, count + 1);
+        assert_eq!(next.optional, info.optional);
         codegen_id::set_target_key_override(old);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -3980,13 +4423,20 @@ mod image_tests {
             let u = boot();
             let bridge = u.hydrate.pool_bridge().unwrap();
             let page = pin().desktop_pages(seal.key.app_id_digest).unwrap().into_iter().find(|p| p.key == seal.key).unwrap();
-            let identity = pack::digest(&[&page.seal.0[..], &page.file.0, &page.head_sha256.0].concat());
+            let identity = cohort::identity(&page);
             let mut order: Vec<_> = (0..bridge.slot_count() as u32).rev().filter(|&id| !u.fns[id as usize].is_compiled()).collect();
             let cold = order.iter().rposition(|&id| bridge.mapped_o3(id)).unwrap();
             order.remove(cold);
             assert!(order.len() >= 2);
             let path = cohort::path(&dir, &seal.key);
-            cohort::store(&path, &identity, bridge.slot_count() as u32, &order).unwrap();
+            let slots = bridge.slot_count() as u32;
+            let rows: Vec<_> = order.iter().map(|&id| (id, bridge.symbol(id).unwrap())).collect();
+            let (startup, early) = rows.split_at(rows.len() / 2);
+            let mut bytes = cohort::encode(&identity, slots, startup);
+            bytes.extend(cohort::encode(&identity, slots, early));
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, bytes).unwrap();
+            assert_eq!(cohort::load(&path, &identity, slots), order);
             let proof_len = pool_demand::with_image(bridge, |image| image.head.row(ImageSection::FastProofs).stored_len);
             (order.iter().map(|&id| bridge.symbol(id).unwrap()).collect::<Vec<_>>(), page.file_len, proof_len)
         };
@@ -3997,7 +4447,7 @@ mod image_tests {
         cut_after(None);
         assert!(matches!(interrupted, PublishOutcome::Failed { error: pack::PoolOpError::Pool(PoolError::Io), .. }), "{interrupted:?}");
         assert_eq!(*pin().selector(), before);
-        drop(boot());
+        pool_demand::check_settled_prelink(&mut boot(), &dir.join("settled"));
         let start = std::time::Instant::now();
         let completed = publisher.pool_repack_startup_cohort(write, &seal, &dir);
         let elapsed = start.elapsed();
@@ -4009,7 +4459,9 @@ mod image_tests {
             let page = current.desktop_pages(seal.key.app_id_digest).unwrap().into_iter().find(|p| p.key == seal.key).unwrap();
             let map = current.map_file(&current, PoolFile { kind: PoolFileKind::Index, id: page.file }).unwrap().unwrap();
             let bytes = map.as_ref().as_ref();
-            check_image(bytes, Some(&page), &mut SliceSource(bytes), &pack::WireSha, &NeverCancel).unwrap();
+            let report = check_image(bytes, Some(&page), &mut SliceSource(bytes), &pack::WireSha, &NeverCancel).unwrap();
+            assert_eq!(report.startup_fns, expected.len() as u64);
+            assert!(report.peak_scratch < 16 << 20, "image verification scratch: {}", report.peak_scratch);
             let head = ImageHead::open(bytes, &page, &pack::WireSha).unwrap();
             let range = head.range(ImageSection::Packs);
             let zero = PackEntry::decode(&mut relax_pool_wire::WireReader::new(&bytes[range.start as usize..])).unwrap();

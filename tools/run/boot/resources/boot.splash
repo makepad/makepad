@@ -24,7 +24,7 @@ let dither = fn(px: vec2) -> float {
 // the heaviest). A dust grain: rect = (angle, radius, size, the radius it
 // warps to), info = (kind, its warp's start, the turn to its place on an arm, seed).
 // kinds: 0 star (ignition_stars), 1 dust, 3 the disk (core, arm glow, dust lanes, the source ring's
-// haze), 4 swap ring, 5 corner brackets (halted only), 6 backdrop, 7 warm-up arc. Angles are
+// haze), 4 swap ring, 5 corner brackets (halted only), 6 backdrop, 7 warm-up arc, 8 boot progress. Angles are
 // before the turn, radii in disk radii; view = (centre x, centre y, radius in points, the disk's
 // reach). One radius for both axes: the galaxy is round at any window size and dpi. The spiral
 // is field.rs's: an arm at base angle b runs along a = b - 2.3 ln(r / 0.08). Light is added
@@ -198,6 +198,22 @@ let arc_px = fn(d: vec2, view: vec4, progress: float, resolve: float, dp: float,
     let a = (line * (0.10 + 0.62 * done + 0.28 * head) + soft * soft * (0.10 * head + 0.35 * flare * done)) * (1.0 - r * r) * step(0.0, progress)
     let c = mix(#9d8cff, #ece6ff, max(head, flare)) * a
     return vec4(c.rgb + vec3(dither(px) * step(0.0001, a)), 0.0)
+}
+// A three-point capsule. Only the light at its tip breathes when a stage runs long.
+let progress_px = fn(d: vec2, bar: vec4, dp: float, time: float, motion: float) -> vec4 {
+    let width = bar.x
+    let x = d.x + width * 0.5
+    let end = width * bar.z
+    let track = length(vec2(x - clamp(x, 1.5, width - 1.5), d.y)) - 1.5
+    let fill = length(vec2(x - clamp(x, 1.5, max(1.5, end - 1.5)), d.y)) - 1.5
+    let ink = clamp(0.5 - track * dp, 0.0, 1.0) * 0.105
+    let on = smoothstep(0.0, 3.0, end)
+    let lit = clamp(0.5 - fill * dp, 0.0, 1.0) * on
+    let gold = smoothstep(0.0, max(3.0, end), x)
+    let color = mix(#a798ff.rgb, #ffd892.rgb, gold)
+    let pulse = motion * bar.w * (0.5 + 0.5 * sin(time * 2.8))
+    let glow = exp(-0.55 * max(0.0, fill)) * on * (0.08 + 0.12 * gold + 0.30 * pulse * gold * gold)
+    return vec4(#d3c9ff.rgb * ink * (1.0 - lit) + color * (lit * 0.88 + glow), ink + (1.0 - ink) * lit)
 }
 // corner brackets of the halted view's frame (half size `half`), ember
 let brackets_px = fn(d: vec2, half: vec2, dp: float, fault: float) -> vec4 {
@@ -502,10 +518,10 @@ let Quad = {
         root_cause: "root cause"
         resolve: "Resolving dependencies"
         parse: "Parsing"
-        typecheck: "Checking"
-        codegen: "JIT compiling"
+        typecheck: "Checking types"
+        codegen: "Compiling functions"
         link: "Linking"
-        first_frame: "Starting"
+        first_frame: "Preparing first frame"
         restart: "R restart"
         retry: "R retry compile"
         copy: "C copy error"
@@ -595,6 +611,8 @@ let Quad = {
         field_fall: uniform(vec4(0.0))
         // (the faint stars' exposure, 1 when the bake holds stars, 0, 0)
         field_stars: uniform(vec4(0.0))
+        // (width, centre y, eased fraction, over budget); zero width hides the bar
+        field_bar: uniform(vec4(0.0))
         // the frame the backdrop and brackets fill (points; zero: the window) and
         // (fault, corner radius, caption strip height, 0)
         field_frame: uniform(vec4(0.0))
@@ -650,7 +668,7 @@ let Quad = {
             let at = project(a, r, self.view, self.field_params.x)
             let vp = self.viewport
             let frame = if self.field_frame.z > 0.0 { self.field_frame } else { vec4(0.0, 0.0, vp.x, vp.y) }
-            let center = if k < 2.5 { at } else if k < 4.5 { self.view.xy } else if k < 6.5 { frame.xy + frame.zw * 0.5 } else { self.view.xy }
+            let center = if k < 2.5 { at } else if k < 4.5 { self.view.xy } else if k < 6.5 { frame.xy + frame.zw * 0.5 } else if k < 7.5 { self.view.xy } else { vec2(vp.x * 0.5, self.field_bar.y) }
             // a layer's backdrop it does not draw is empty, the brackets only frame a halted view
             let gone = step(0.5, self.field_layer.x) * (1.0 - step(0.001, self.field_layer.z))
             let arc = vec2(self.view.z * 1.45 + 10.0) * step(-0.5, self.field_layer.w) * step(0.5, self.field_layer.x)
@@ -659,6 +677,10 @@ let Quad = {
             let ring = step(0.0, self.field_params.w) * step(self.field_params.w, 1.0)
             let extent = if k < 1.5 { vec2(self.rect.z * scale * 2.1 + 1.0) } else if k < 3.5 { vec2(square) } else if k < 4.5 { vec2(self.view.z * 1.7 + 6.0) * ring } else if k < 5.5 { frame.zw * 0.5 * step(0.5, self.field_fault.x) } else { arc }
             var p = center + (uv * 2.0 - vec2(1.0)) * extent
+            if k > 7.5 {
+                let bar = vec2(self.field_bar.x * 0.5 + 8.0, 9.0) * step(1.0, self.field_bar.x)
+                p = center + (uv * 2.0 - vec2(1.0)) * bar
+            }
             if k > 5.5 && k < 6.5 {
                 // the backdrop: band info.y (0 above the disk's square, 1 below, 2 left, 3 right of
                 // it) of the frame; the disk draws it under its square, so each pixel is drawn
@@ -726,8 +748,10 @@ let Quad = {
                 brackets_px(self.d - below, half - below, dp, fault)
             } else if k < 6.5 {
                 backdrop_px(self.d, half, frame.xy + half + self.d - self.view.xy, self.view, fault, self.field_fault.y, dp, self.px)
-            } else {
+            } else if k < 7.5 {
                 arc_px(self.d, self.view, layer.w, self.field_fall.w, dp, self.px)
+            } else {
+                progress_px(self.d, self.field_bar, dp, self.time, 1.0 - self.reduce_motion)
             } }
         }
     }

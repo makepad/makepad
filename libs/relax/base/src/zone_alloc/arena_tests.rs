@@ -612,7 +612,7 @@ mod tests {
         for (name, offset) in [
             ("counts", offset_of!(Arena, counts)), ("init", offset_of!(Arena, init)),
             ("trim_epoch", offset_of!(Arena, trim_epoch)), ("next", offset_of!(Arena, next)),
-            ("growing", offset_of!(Arena, growing)), ("warm", offset_of!(ArenaTables, warm)),
+            ("growing", offset_of!(Arena, growing)), ("inside", offset_of!(Arena, inside)), ("warm", offset_of!(ArenaTables, warm)),
             ("warm_large", offset_of!(ArenaTables, warm_large)), ("warm_sub", offset_of!(ArenaTables, warm_sub)),
             ("pool", offset_of!(ArenaTables, pool)), ("partial", offset_of!(ArenaTables, partial)),
             ("sub_pool", offset_of!(ArenaTables, sub_pool)), ("headers", offset_of!(ArenaTables, headers)),

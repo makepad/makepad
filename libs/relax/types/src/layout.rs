@@ -825,6 +825,13 @@ impl Layouts {
         let ptr = Mem::Int(pb as u8, false);
         let nonnull = |off: u32| Some(Niche { off, bytes: pb, start: 1, end: if pb == 8 { u64::MAX as u128 } else { u32::MAX as u128 } });
         match k {
+            TyKind::Shape(id) => {
+                let a = tcx.tys.shape_abi(id);
+                let mut l = plain(a.size, a.align, (a.leaves_len != 0xff).then(|| a.leaves.into_iter().flatten().collect()));
+                l.niche = a.niche;
+                l.uninhabited = a.flags & crate::types::shape::SHAPE_UNINHABITED != 0;
+                l
+            }
             TyKind::Bool => {
                 let mut l = scalar(1, Mem::Int(1, false), Cls::I);
                 l.niche = Some(Niche { off: 0, bytes: 1, start: 0, end: 1 });

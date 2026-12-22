@@ -46,14 +46,15 @@ pub(super) fn callee_attrs(sb: &crate::sandbox::State, prog: &crate::program::Pr
     }
     // makepad inspect: an instrumented or pinned fn runs as its own code (a copy would run
     // unprobed, or at another tier than its pin)
-    if crate::inspect::patches::no_inline(c) {
+    if fns[c as usize].is_instrumented(Ordering::Acquire) {
         return Err("not inlinable: probed or pinned");
     }
     // a live patch replaced it: a copy would always take its guard's slot call (set_patched)
     if fns[c as usize].is_patched(Ordering::Relaxed) {
         return Err("not inlinable: patched");
     }
-    Ok(match fns[c as usize].key() {
+    let key = fns[c as usize].key();
+    let mut attrs = match key {
         FnKey::Inst(d, args) => {
             let core = prog.def(*d).krate == core_crate;
             if !inline_all && !core {
@@ -103,10 +104,21 @@ pub(super) fn callee_attrs(sb: &crate::sandbox::State, prog: &crate::program::Pr
         // its base would (rustc inlines the callee there: `set_material`'s 15 `set_uniform` calls).
         // The build holds it as unverified code (O3Assembled::unverified_in): a failed verdict of
         // the base builds it again. Never into verified code (which never calls twins).
-        FnKey::Plain(b) if into_unverified => return callee_attrs(sb, prog, tcx, fns, core_crate, *b, inline_all, core_hint, true),
+        FnKey::Plain(b) if into_unverified => callee_attrs(sb, prog, tcx, fns, core_crate, *b, inline_all, core_hint, true)?,
         // Sandbox and constant-evaluation twins are never inlined into anything.
         FnKey::Sandbox(_) | FnKey::Plain(_) | FnKey::Ctfe(_) => return Err("not inlinable: twin"),
-    })
+    };
+    // Kept calls can reach a replacement regardless of how copies are guarded.
+    if options.live && key.patchable(prog, tcx, fns) {
+        attrs |= relax_codegen::opt::ATTR_PATCHABLE;
+    }
+    Ok(attrs)
+}
+
+/// `attrs` of a callee offered with body `f`: one that holds a copy of an editable body is replaced
+/// with it.
+pub(super) fn body_attrs(prog: &crate::program::Program, tcx: &crate::tcx::Tcx, fns: &crate::conc::AppendVec<FnEntry>, c: u32, f: &relax_backend::rir::Func, attrs: u8) -> u8 {
+    if prog.session.options.live && fns[c as usize].key().replaceable(f, prog, tcx, fns) { attrs | relax_codegen::opt::ATTR_PATCHABLE } else { attrs }
 }
 
 /// Relax core's implicit #[inline] at O1: on while O3 is off (O1 is then the
@@ -262,11 +274,19 @@ pub fn o3_only() -> bool {
 /// reach_o3), a live edit's rebuild included. O3-only follows the precompiler's
 /// cold policy, including explicit O3 overrides. Closures follow their parent.
 pub(super) fn o3_always(u: &Unit, id: u32) -> bool {
-    relax_level(u, id) == 4 || o3_only() && match u.fns[id as usize].key() {
+    relax_level(u, id) == 4 || o3_only() && !ui_miss_after_precompile(u, id) && match u.fns[id as usize].key() {
         FnKey::Inst(..) => !skip_cold_o3(u, id),
         FnKey::Closure(_, _, parent) if *parent != id && (*parent as usize) < u.fns.len() => o3_always(u, *parent),
         _ => false,
     }
+}
+
+/// A complete precompile linked what the program reaches. A slot it missed,
+/// first called by the UI thread, starts at the regular tier there: the UI
+/// never waits for an O3 build. Its counts take it to O3 on the tier workers.
+/// A live edit's rebuild keeps its O3 build.
+fn ui_miss_after_precompile(u: &Unit, id: u32) -> bool {
+    u.fns[id as usize].patch_gen() == 0 && owner::for_main() && u.hydrate.pool_bridge().is_some_and(|b| b.complete_o3)
 }
 
 pub(super) fn relax_mark(u: &Unit, id: u32) -> u8 {
@@ -299,6 +319,70 @@ pub(super) fn relax_mark_memo(u: &Unit, id: u32, memo: &mut crate::fxhash::HashM
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_snapshots_and_tail_calls_keep_editable_callees_may_unwind() {
+        isolated_test!(live_snapshots_and_tail_calls_keep_editable_callees_may_unwind);
+        use relax_backend::rir::{Func, Term};
+        use relax_codegen::opt::ATTR_PATCHABLE;
+        crate::borrowck::lazy::disable_gandalf();
+        let src = "#![no_std]\n#[inline(always)] pub fn leaf() {}";
+        let (mut u, ids) = crate::jit::tests::unit_of("live_unwind", src, &["leaf"], true);
+        let leaf = ids[0];
+        owner::call(owner::Class::Program, || {
+            assert!(u.patchable(leaf));
+            assert!(patch_flag(&u, leaf).is_none());
+            let mut f = Func::new("leaf".into(), 0);
+            f.block();
+            f.blocks[0].term = Term::Ret(vec![]);
+            u.fns[leaf as usize].meta_mut().rir = Some(std::sync::Arc::new(f));
+            let resident = callee_attrs(&u.sandbox, &u.prog, &u.tcx, &u.fns, u.core_crate, leaf, true, true, false).unwrap();
+            let (sealed, ..) = aot_precompile_callee_attrs(&u, leaf).unwrap();
+            for attrs in [resident, sealed] { assert_ne!(attrs & ATTR_PATCHABLE, 0); }
+            let mut facts = Vec::new();
+            // SAFETY: this owner turn has exclusive access to the test unit.
+            assert!(!unsafe { known_nounwind(&mut *u, leaf, 3, &Default::default(), &mut facts) });
+            assert_eq!(facts, [(leaf, false)]);
+        });
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn ui_miss_after_a_complete_precompile_starts_at_the_regular_tier() {
+        isolated_test!(ui_miss_after_a_complete_precompile_starts_at_the_regular_tier);
+        let src = r#"#![no_std]
+            #[inline(never)] pub extern "C" fn leaf() -> u64 { 7 }
+            pub extern "C" fn main() -> u64 { leaf() }
+        "#;
+        crate::cache::pool_runtime::with_precompiled_desktop(src, |mut out, boot| {
+            let session = out.unit.session.clone();
+            let gate = out.unit.hydrate.clone();
+            let bridge = gate.pool_bridge().unwrap();
+            assert!(bridge.complete_o3);
+            let leaf = (0..bridge.slot_count() as u32).find(|&s| bridge.slot_binding(s).unwrap().name.contains("leaf")).unwrap();
+            let up = &mut *out.unit as *mut Unit;
+            // SAFETY: this test pins the unit through synchronous attach and selection.
+            unsafe { set_runtime_unit(up); }
+            gate.request(HydrateDemand::Host);
+            let _live = unsafe { boot.hydrate(&session, up, &gate) }.unwrap();
+            // SAFETY: the test pins the unit. CodeDB selection runs off the owner.
+            unsafe { Unit::materialize_pool_slots(up, owner::Class::Program, &[leaf], &|| Ok::<_, String>(())) }.unwrap();
+            set_o3_only(true);
+            let main = MAIN_TID.swap(0, Ordering::Relaxed);
+            // SAFETY: the owner reads and edits the pinned unit only inside these turns.
+            let first_o3 = || owner::call(owner::Class::Program, || unsafe { o3_always(&*up, leaf) });
+            assert!(matches!(*out.unit.fns[leaf as usize].key(), FnKey::Inst(..)));
+            assert!(first_o3(), "another thread's first build stays O3");
+            MAIN_TID.store(owner::current_thread(), Ordering::Relaxed);
+            assert!(!first_o3(), "the UI thread's miss starts at the regular tier");
+            owner::call(owner::Class::Program, || unsafe { (&mut *up).fns[leaf as usize].meta_mut().patch_gen = 1 });
+            assert!(first_o3(), "a live edit's rebuild stays O3");
+            MAIN_TID.store(main, Ordering::Relaxed);
+            set_o3_only(false);
+            // SAFETY: no worker retains the runtime pointer.
+            unsafe { clear_runtime_unit_for_test(up); }
+        });
+    }
 
     #[test]
     fn ahead_o3_cached_ip_summary_keeps_dependencies_and_checks_verdict() {
@@ -471,29 +555,6 @@ mod tests {
         }
         assert!(names.iter().any(|n| n.ends_with("::next")), "{names:?}");
         assert!(!names.iter().any(|n| n.ends_with("::size_hint") || n.ends_with("::len")), "{names:?}");
-    }
-
-    #[test]
-    fn aot_precompile_fold_offers_only_what_one_fold_shrinks() {
-        use relax_backend::rir::{Cls, Func, Inst, Mem, Term};
-        // `if <cond> { 150 stores }`: a constant test drops the stores, a parameter's keeps them
-        let body = |constant: bool| {
-            let mut f = Func::new("hinted".into(), 0);
-            let (p, c) = (f.vreg(Cls::I), f.vreg(Cls::I));
-            f.params.push(p);
-            for _ in 0..3 { f.block(); }
-            f.blocks[0].insts = vec![if constant { Inst::Iconst(c, 0) } else { Inst::Mov(c, p) }];
-            f.blocks[0].term = Term::Branch(c, 1, 2);
-            f.blocks[1].insts = (0..150).map(|k| Inst::Store(Mem::Int(8, false), p, 8 * k, p)).collect();
-            f.blocks[1].term = Term::Jump(2);
-            f.blocks[2].term = Term::Ret(vec![]);
-            for b in &mut f.blocks { b.pos = vec![0; b.insts.len()]; }
-            f
-        };
-        let options = crate::options::Options::default();
-        let folded = aot_precompile_fold(&body(true), &options).expect("the constant test folds away");
-        assert!(rir_insts_le(&folded, 8), "{}", folded.dump());
-        assert!(aot_precompile_fold(&body(false), &options).is_none());
     }
 
     #[test]
@@ -1028,22 +1089,25 @@ pub(super) fn flat_nocapture(options: &crate::options::Options, ro: Option<relax
 }
 
 /// The bodies `flat_nocapture` may read for `asks`: the callees named and what they call,
-/// FLAT_DEPTH deep, FLAT_BODIES at most (a publish: nothing is built here). Second: callees among
-/// them with no RIR.
+/// FLAT_DEPTH deep, FLAT_BODIES at most (a publish: nothing is built here), without those a live
+/// edit can replace. Second: callees among them with no RIR.
 pub(super) unsafe fn o3_flat_bodies(up: *mut Unit, asks: &[(u32, u32)]) -> (FlatBodies, Vec<u32>) {
     use relax_backend::rir::{Callee, Inst};
     let u = &*up;
+    let live = u.session.options.live;
     let (mut bodies, mut missing) = (FlatBodies::new(), Vec::new());
     let mut level: Vec<u32> = asks.iter().map(|x| x.0).collect();
     'walk: for depth in 0..=FLAT_DEPTH {
         let mut next = Vec::new();
         for c in level {
             if bodies.len() == FLAT_BODIES { break 'walk; }
-            if (c as usize) >= u.fns.len() || bodies.contains_key(&c) || matches!(*u.fns[c as usize].key(), FnKey::Sandbox(_) | FnKey::Plain(_) | FnKey::Ctfe(_)) {
+            if (c as usize) >= u.fns.len() || bodies.contains_key(&c) || matches!(*u.fns[c as usize].key(), FnKey::Sandbox(_) | FnKey::Plain(_) | FnKey::Ctfe(_))
+                || live && u.patchable(c) {
                 continue;
             }
             let e = &u.fns[c as usize];
             match &e.meta().rir {
+                Some(r) if !u.stable_body(c, r) => {}
                 Some(r) => {
                     if depth < FLAT_DEPTH {
                         next.extend(r.blocks.iter().flat_map(|b| &b.insts).filter_map(|i| match i {
@@ -1079,10 +1143,11 @@ pub(super) unsafe fn o3_flat_nocapture(up: *mut Unit, id: u32, options: &crate::
         let hosts = [u.rs.memcpy.id, u.rs.memmove.id, u.rs.memset.id, u.rs.str_eq.id];
         (o3_flat_bodies(up, open), hosts, u.ro_reader())
     };
-    // (a large callee is not asked about: nothing is collected or built for it)
+    // (a large callee is not asked about, nor one a live edit can replace: nothing is collected
+    // or built for it)
     let first = owner::publish(|| {
         let u = &*up;
-        open.retain(|&(c, _)| (c as usize) >= u.fns.len() || u.fns[c as usize].meta().rir.as_ref().is_none_or(|r| relax_codegen::opt::inst_count(r) <= FLAT_CALLEE_INSTS));
+        open.retain(|&(c, _)| (c as usize) >= u.fns.len() || !(options.live && u.patchable(c)) && u.fns[c as usize].meta().rir.as_ref().is_none_or(|r| relax_codegen::opt::inst_count(r) <= FLAT_CALLEE_INSTS));
         (!open.is_empty() && !owner::main_waiting()).then(|| snapshot(&open))
     });
     if open.is_empty() {
@@ -1224,6 +1289,7 @@ pub(super) struct IpTake {
 /// every slot within `IP_SUMMARY_DEPTH` calls of them that has none yet.
 /// SPEC-V and the sandbox: a twin (`FnKey::Plain` / `Sandbox` / `Ctfe`), a slot whose verdict is
 /// pending (`unverified`) and a body that calls twins (`plain_calls`) are never read: unknown.
+/// So is a body a live edit can replace (`Unit::stable_body`).
 unsafe fn ip_summary_take(up: *mut Unit, asks: &[u32]) -> IpTake {
     let u = &*up;
     let mut t = IpTake { nodes: Vec::new(), known: Default::default(), missing: Vec::new(), generation: u.ip_summaries.generation() };
@@ -1240,11 +1306,12 @@ unsafe fn ip_summary_take(up: *mut Unit, asks: &[u32]) -> IpTake {
                 continue;
             }
             let e = &u.fns[c as usize];
-            if matches!(*e.key(), FnKey::Plain(_) | FnKey::Sandbox(_) | FnKey::Ctfe(_)) || e.is_unverified(Ordering::Relaxed) {
+            if matches!(*e.key(), FnKey::Plain(_) | FnKey::Sandbox(_) | FnKey::Ctfe(_)) || e.is_unverified(Ordering::Relaxed)
+                || u.session.options.live && u.patchable(c) {
                 continue;
             }
             match &e.meta().rir {
-                Some(r) if !r.plain_calls => {
+                Some(r) if !r.plain_calls && u.stable_body(c, r) => {
                     let mut callees = Vec::new();
                     ip_callees(r, &mut callees);
                     callees.sort_unstable();
@@ -1461,17 +1528,19 @@ pub(super) unsafe fn collect_ip_summaries(up: *mut Unit, asks: &[u32]) -> (Vec<(
 /// second result: callees whose RIR the answers needed and that have none (the caller builds
 /// them off the owner and asks again). coalesce_slot_copies joins the slots handed only to such
 /// calls (reconcile's entries reached Arc::drop_slow, which never runs, on the cold path of an
-/// `Option<Arc>` field; LLVM knows it nocapture from FunctionAttrs).
+/// `Option<Arc>` field; LLVM knows it nocapture from FunctionAttrs). A body a live edit can
+/// replace (`Unit::stable_body`) answers nothing.
 pub(super) unsafe fn o3_nocapture_facts(up: *mut Unit, id: u32, asks: &[(u32, u32)]) -> (Vec<(relax_backend::rir::Callee, u32, bool, relax_backend::rir::Extent)>, Vec<u32>) {
     let missing = std::cell::RefCell::new(Vec::new());
     let have = |c: u32| -> Option<std::sync::Arc<relax_backend::rir::Func>> {
         let u = &*up;
-        if (c as usize) >= u.fns.len() || matches!(*u.fns[c as usize].key(), FnKey::Sandbox(_) | FnKey::Plain(_) | FnKey::Ctfe(_)) {
+        if (c as usize) >= u.fns.len() || matches!(*u.fns[c as usize].key(), FnKey::Sandbox(_) | FnKey::Plain(_) | FnKey::Ctfe(_))
+            || u.session.options.live && u.patchable(c) {
             return None;
         }
         let e = &u.fns[c as usize];
         match &e.meta().rir {
-            Some(r) => Some(r.clone()),
+            Some(r) => u.stable_body(c, r).then(|| r.clone()),
             None => {
                 if e.meta().build_err.is_none() && !e.is_building() && !missing.borrow().contains(&c) {
                     missing.borrow_mut().push(c);
@@ -1517,7 +1586,7 @@ pub(super) unsafe fn rir_for_fact(up: *mut Unit, c: u32, unknown: &std::cell::Re
     let open = e.is_building() || tree_open(c);
     if e.meta().rir.is_none() && open {
         // open in an earlier request lower on the owner's stack: this build depends on that timing
-        if e.is_building() && !open_here(c) {
+        if e.is_building() && !open_here(up, c) {
             TAINTED.with(|t| t.set(true));
         }
         return None;
@@ -1582,7 +1651,10 @@ pub(super) unsafe fn known_nounwind(up: *mut Unit, c: u32, depth: u32, unknown: 
     // asked while its own answer is open (recursion): false
     facts.push((c, false));
     let v = 'v: {
+        let u = &*up;
+        if u.session.options.live && (c as usize >= u.fns.len() || u.patchable(c)) { break 'v false; }
         let Some(r) = rir_for_fact(up, c, unknown) else { break 'v false };
+        if !(&*up).stable_body(c, &r) { break 'v false; }
         let reach = relax_backend::regalloc::reachable(&r);
         let cold = cold_blocks(&*up, &r);
         // first what needs no callee: a Resume, a call that may unwind, any call on a panic path
@@ -2287,8 +2359,8 @@ pub(super) fn partial_layout_served(u: &Unit) {
     // only coro_frame's lowering, on its own thread, has a busy coroutine: anything else that gets
     // here took another thread's
     if CORO_NEST.with(|c| c.get()) == 0 && coro_trace_on() {
-        let at = BUILD_STACK.try_with(|s| s.borrow().last().copied()).ok().flatten();
-        eprintln!("coro-trace\tlayout so far outside coro_frame\t{}", at.map_or("", |id| &*u.fns[id as usize].name()));
+        let at = BUILD_STACK.try_with(|s| s.borrow().last().copied()).ok().flatten().filter(|b| b.0 == u as *const Unit as usize);
+        eprintln!("coro-trace\tlayout so far outside coro_frame\t{}", at.map_or("", |(_, id)| &*u.fns[id as usize].name()));
     }
 }
 
@@ -2403,7 +2475,7 @@ pub(crate) struct Tier1Opts {
     pub cold_tiny: bool,
     /// Read/write process-global `PREP_SHARED` memo (true for live JIT, FALSE for auxiliary AOT units!).
     pub shared_prep: bool,
-    /// One top-down round over raw bodies, with one budget for the whole root.
+    /// Static precompile charges all copies, including free calls, to the root.
     pub bounds: Option<relax_codegen::opt::InlineBounds>,
 }
 
@@ -2451,53 +2523,31 @@ pub(crate) fn aot_kernel_callee_attrs(u: &Unit, c: u32) -> Result<u8, &'static s
     Ok(attrs)
 }
 
-/// Raw RIR an explicit `#[inline]` body may have and still be offered once
-/// folded (`aot_precompile_fold`): its raw count includes scaffolding one
-/// fold removes (`Zip::next`'s test of its constant specialisation).
-const HINT_FOLD_RAW: usize = 260;
-
 /// Reuse the whole-program hints, but do not offer cold callees even to
 /// the free-call rule. Only explicit annotations get the larger limits.
-/// (attributes, raw RIR limit, raw limit of a body offered folded)
-pub(super) fn aot_precompile_callee_attrs(u: &Unit, c: u32) -> Option<(u8, usize, usize)> {
+/// (attributes, raw RIR limit of a body offered whatever it simplifies to)
+pub(super) fn aot_precompile_callee_attrs(u: &Unit, c: u32) -> Option<(u8, usize)> {
     use relax_codegen::opt::{ATTR_ALWAYS, ATTR_COLD, ATTR_COLD_SRC, ATTR_HINT, ATTR_SRC_HINT};
     let f = &u.fns[c as usize];
     if matches!(f.key(), FnKey::Inst(d, _) if u.prog.def(*d).kind == DefKind::ForeignFn)
-        || !inline_source_wanted(u, c, true)
+        || !inline_source_wanted(u, c, true) && (u.session.options.inline_src.is_some() || src_size(u, c) > TIER1_SRC_TOKS)
         || u.session.options.noinl_callee.as_deref().is_some_and(|p| name_matches(&f.name(), p)) {
         return None;
     }
     let attrs = aot_kernel_callee_attrs(u, c).ok()?;
     if attrs & (ATTR_COLD | ATTR_COLD_SRC) != 0 { return None; }
-    // A cheap token filter saves speculative lowering of long unannotated
-    // definitions. Generated bodies and explicit hints keep their own rules.
-    // `#[inline(always)]` gets the limit an O3 root build gives it.
+    // These limits are applied before simplification. Even small accessors
+    // can still contain the full branch and cleanup scaffolding here.
     let explicit = attrs & ATTR_ALWAYS == 0 && matches!(f.key(), FnKey::Inst(d, _) if inline_attrs(&u.prog, *d) & ATTR_HINT != 0);
-    let (limit, fold, tokens) = if attrs & ATTR_ALWAYS != 0 { (600, 0, None) }
-        else if attrs & ATTR_HINT == 0 { (24, 0, Some(48)) }
-        else if explicit { (80, HINT_FOLD_RAW, None) }
-        else { (64, 0, Some(72)) };
-    if u.session.options.inline_src.is_none() && matches!(f.key(), FnKey::Inst(..))
-        && tokens.is_some_and(|max| src_size(u, c) > max) { return None; }
-    Some((if explicit { attrs | ATTR_SRC_HINT } else { attrs }, limit, fold))
+    let limit = if attrs & ATTR_ALWAYS != 0 { 600 }
+        else if attrs & ATTR_HINT == 0 { 45 }
+        else if explicit { 180 }
+        else { 100 };
+    Some((if explicit { attrs | ATTR_SRC_HINT } else { attrs }, limit))
 }
 
 pub(super) fn has_backedge(f: &relax_backend::rir::Func) -> bool {
     f.blocks.iter().enumerate().any(|(i, b)| b.term.succs().any(|to| to as usize <= i))
-}
-
-/// An explicit `#[inline]` body over its raw limit, folded once (its
-/// constant tests and the moves around its calls go, then the blocks no
-/// longer reached): offered folded when it then fits what a copy may cost.
-/// The fold is deterministic, so a cache hit and a fresh lowering offer the
-/// same body.
-pub(super) fn aot_precompile_fold(raw: &relax_backend::rir::Func, options: &crate::options::Options) -> Option<relax_backend::rir::Func> {
-    let mut f = raw.clone();
-    relax_backend::passes::simplify_fold_dce(&mut f, None, relax_codegen::opt::OptCfg::from_options(options).imm);
-    relax_codegen::loops::clear_unreachable(&mut f);
-    relax_backend::passes::renumber_rpo(&mut f);
-    let looped = has_backedge(&f);
-    rir_insts_le(&f, if looped { 140 } else { 120 }).then_some(f)
 }
 
 /// Whole-kernel interprocedural summaries solved once over the lowered kernel call graph
@@ -2686,7 +2736,8 @@ pub(super) fn tier1_optimize_body_with(options: &crate::options::Options, func: 
                     None => {}
                 }
             }
-            let Some((fp, _)) = get(cid) else { out.push(cid); return (false, false, 1) };
+            // (a kept call can reach a live edit's replacement of a patchable body)
+            let Some((fp, _)) = get(cid).filter(|x| x.1 & relax_codegen::opt::ATTR_PATCHABLE == 0) else { out.push(cid); return (false, false, 1) };
             memo.borrow_mut().insert((cid, k, depth), None);
             // SAFETY: the snapshot retains all bodies returned by get throughout this query.
             let f2 = unsafe { &*fp };
@@ -2741,7 +2792,8 @@ pub(super) fn tier1_optimize_body_with(options: &crate::options::Options, func: 
     };
     // PGO: a counted root prepares the cross-crate callees its hot sites may take (XCratePolicy)
     let caller_has_pgo = relax_backend::profile::has_counts(func);
-    let local_bodies = (t1.bounds.is_none() && shared_bodies.is_none()).then(|| {
+    let prepare = t1.bounds.is_none_or(|b| b.dense && !rir_insts_le(func, 400) && has_backedge(func));
+    let local_bodies = (prepare && shared_bodies.is_none()).then(|| {
         InlineBodies::new(options, id, snap, &get_rec, &reads, single, ro, cfg, nounwind)
             .with_caller_pgo(caller_has_pgo)
             .with_opts(t1)
@@ -2767,7 +2819,9 @@ pub(super) fn tier1_optimize_body_with(options: &crate::options::Options, func: 
     }
     compile_checkpoint();
     if let Some(bodies) = bodies {
-        bodies.expand(&mut inlined, None);
+        // A precompile records the actual copied tree in Func::inl_slots.
+        // Pricing a prepared alternative alone does not copy its providers.
+        if t1.bounds.is_none() { bodies.expand(&mut inlined, None); }
         if t1.shared_prep {
             TIER1_PREP[0].fetch_add(prep_ns.get(), Ordering::Relaxed);
             TIER1_PREP[2].fetch_add(bodies.index.borrow().values().filter(|b| b.is_some()).count() as u64, Ordering::Relaxed);
@@ -4026,6 +4080,9 @@ pub(super) fn tier1_simplify(options: &crate::options::Options, func: &mut relax
     limits.cold_tiny = t1.cold_tiny;
     limits.lto = t1.lto;
     limits.bounds = t1.bounds;
+    if t1.bounds.is_some_and(|b| b.dense) && inlined_only.is_none() {
+        limits.growth_limit = Some(4 * relax_codegen::opt::inst_count(func));
+    }
     // PGO-budgeted cross-crate lifting: root builds only (a preparation keeps every wall)
     limits.xcrate = relax_codegen::opt::XCratePolicy::for_options(options, inlined_only.is_none());
     if let (Some(cap), Some(g)) = (growth_cap, limits.growth_limit.as_mut()) {
@@ -4054,13 +4111,16 @@ pub(super) fn tier1_simplify(options: &crate::options::Options, func: &mut relax
         // the code must not depend on the order the sites were taken in
         relax_backend::passes::renumber_rpo(func);
         relax_backend::stats::pass_time(5, ti);
-        // a live session's root build: its copies run unguarded in a fast half whose exits leave
+        // a +guard root build: its copies run unguarded in a fast half whose exits leave
         // for a patched path once a patch moved the build's copy version, before the pipeline sees
         // a guard's slow call (relax_codegen::patched); RELAX_OPT=-patchedpath keeps the
         // guards (bisection)
-        // A bounded pass uses per-copy patch flags. Cloning the reachable
-        // region for another inline round would exceed its growth budget.
-        if t1.bounds.is_none() && inlined_only.is_none() && options.live && !relax_backend::stats::opt_off(options, "-patchedpath") {
+        // Only clone a bounded root when several guards can amortize
+        // the extra path in a real loop. A shared return can look like
+        // a back edge after relayout.
+        let split_root = inlined_only.is_none() && live_inline_guards(options) && !relax_backend::stats::opt_off(options, "-patchedpath");
+        if split_root && (t1.bounds.is_none() || func.copy_ver.is_some() && func.guard_calls.len() >= 3 && has_backedge(func)
+            && relax_backend::regalloc::loop_depths(func, &relax_backend::regalloc::reachable(func)).iter().any(|&d| d > 0)) {
             let split = if let Some((kind, part)) = outline {
                 relax_codegen::patched::split_patched_path_with_layout(options, func, get).map(|(st, layout)| {
                     match layout.and_then(|l| relax_codegen::patched::extract_patched_part(func, l, kind)) {
@@ -4069,6 +4129,12 @@ pub(super) fn tier1_simplify(options: &crate::options::Options, func: &mut relax
                     }
                     st
                 })
+            } else if t1.bounds.is_some() {
+                if cfg.fold {
+                    relax_backend::passes::simplify_fold_dce(func, None, cfg.imm);
+                    relax_backend::passes::compact_reachable(func);
+                }
+                relax_codegen::patched::split_final_patched_path(options, func)
             } else {
                 relax_codegen::patched::split_patched_path(options, func, get)
             };
@@ -4106,7 +4172,8 @@ pub(super) fn tier1_simplify(options: &crate::options::Options, func: &mut relax
     // became a direct call: `.map(GlyphId)`): one more inlining round for them. A bounded
     // pass takes it from the same snapshot, within what its ceiling has left (the pipeline
     // shrank the raw copies the first round charged)
-    if cfg.inline && t1.bounds.is_none_or(|b| relax_codegen::opt::inst_count(func) < b.insts) {
+    // The final split reserved no exits for hypothetical future copies.
+    if cfg.inline && t1.bounds.is_none_or(|b| !func.patched_path && relax_codegen::opt::inst_count(func) < b.insts) {
         let eligible = || {
             let revisit = t1.bounds.is_none() || has_backedge(func);
             (revisit || before.is_some()) && func.blocks.iter().flat_map(o3_baseline::calls_in).any(|c|
@@ -4456,7 +4523,7 @@ pub(super) mod contracts {
             }
             let mut changed = false;
             // A live patch may replace the body reached by a kept call.
-            if !callee.verified_postconds.is_empty() && target.patch_flag.is_none() {
+            if !callee.verified_postconds.is_empty() && *attrs & opt::ATTR_PATCHABLE == 0 {
                 let inputs = ContractInputs { call_contracts: vec![(*slot, callee.verified_postconds.clone().into())], ..Default::default() };
                 changed = fold_contract_ranges(options, f, &inputs);
             }
@@ -4538,6 +4605,9 @@ pub(super) mod contracts {
             unsafe { call_jit(&mut *u, entry, 23) }.unwrap_or_else(|p| panic!("{}", p.message));
             let mut caller = u.fns[index as usize].meta().rir.as_ref().unwrap().as_ref().clone();
             let target = u.fns[mask as usize].meta().rir.as_ref().unwrap().clone();
+            let live = prepare(&u, index, &caller, &[(mask, target.clone(), relax_codegen::opt::ATTR_PATCHABLE)]).expect("mask proof");
+            assert!(!live.apply(&u, &u.session.options, index, &mut caller));
+            assert_eq!(checks(&caller), 1, "a kept call can reach a replacement");
             let plan = prepare(&u, index, &caller, &[(mask, target, 0)]).expect("mask proof");
             assert_eq!(checks(&caller), 1, "{}", caller.dump());
             assert!(plan.apply(&u, &u.session.options, index, &mut caller), "{}", caller.dump());

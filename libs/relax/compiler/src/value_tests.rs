@@ -784,6 +784,41 @@ fn a_panic_parks_only_where_it_leaves_the_program() {
     assert_eq!(parked("at a retry boundary"), 1, "a panic at a retry boundary parks: {seen:?}");
 }
 
+/// A watched panic's fn becomes restartable in the background (inspect's auto_restartable): a
+/// request the owner may serve after the program and its unit are gone. A request on a unit that
+/// ended is refused (its memory is the heap's again), and a unit's drop waits for one in use.
+#[test]
+fn a_request_on_an_ended_unit_is_refused_and_one_in_use_is_waited_for() {
+    isolated_test!(a_request_on_an_ended_unit_is_refused_and_one_in_use_is_waited_for);
+    use crate::inspect::{instrument::restart_for_test, patches::UnitRef};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (mut u, krate) = unit("pub fn values(out: &mut [usize; 1]) { out[0] = 7; }", "ended_unit", RELEASE);
+    assert_eq!(run::<1>(&mut u, krate), [7]);
+    let slot = (0..u.fns.len() as u32).find(|&id| u.fns[id as usize].code != 0 && u.fns[id as usize].name().ends_with("values")).unwrap();
+    let unit = UnitRef::running().unwrap();
+    assert_eq!(restart_for_test(&unit, slot), Ok(()), "the unit is there");
+    let left = std::sync::Arc::new(AtomicBool::new(false));
+    let (entered, wait) = std::sync::mpsc::channel();
+    let user = std::thread::spawn({
+        let (unit, left) = (unit.clone(), left.clone());
+        move || {
+            let used = unit.enter().unwrap();
+            entered.send(()).unwrap();
+            // the drop has begun once nobody else gets in
+            while unit.enter().is_some() {
+                std::thread::yield_now();
+            }
+            left.store(true, Ordering::SeqCst);
+            drop(used);
+        }
+    });
+    wait.recv().unwrap();
+    drop(u);
+    assert!(left.load(Ordering::SeqCst), "the drop waited for the use");
+    user.join().unwrap();
+    assert!(restart_for_test(&unit, slot).is_err_and(|e| e.contains("ended")), "the ended unit is left alone");
+}
+
 /// A panic through a restartable fn (`restartable <fn>`) parks even where the program catches it
 /// (the one deciding asked), and each decision does what it says: `restart` runs the fn again
 /// from its entry, `return <v>` makes the call return v, `panic` unwinds on to the catch. Every

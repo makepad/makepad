@@ -100,7 +100,7 @@ impl Encoder<'_> {
                 var.0.put(&mut out.code)?;
                 match kind { BoundTyKind::Anon => out.code.push(0), BoundTyKind::Param(d) => { out.code.push(1); self.def(d, out)?; } }
             }
-            TyKind::Infer(_) | TyKind::IntVar(_) | TyKind::FloatVar(_) | TyKind::Closure(..) | TyKind::Placeholder(_) => return Err(UNSETTLED),
+            TyKind::Shape(_) | TyKind::Infer(_) | TyKind::IntVar(_) | TyKind::FloatVar(_) | TyKind::Closure(..) | TyKind::Placeholder(_) => return Err(UNSETTLED),
         }
         Ok(())
     }

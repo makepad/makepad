@@ -536,6 +536,46 @@ pub fn compiled_files(dir: &std::path::Path) -> Vec<(String, std::path::PathBuf)
     out
 }
 
+/// The files the crate root `file` of the package `dir` compiles: itself, the files its `include*!`
+/// and `#[path]` reach, and Cargo.toml. None: its text does not name them all (a module in the
+/// default place, a computed target), so any file of the package may be one (compiled_files).
+pub fn root_files(dir: &std::path::Path, file: &std::path::Path) -> Option<Vec<std::path::PathBuf>> {
+    let root = normalize(dir);
+    let mut named = true;
+    let found = follow_includes(&root, vec![(file.to_path_buf(), true), (root.join("Cargo.toml"), false)], |_| {}, |_| named = false,
+        |_, bytes| bytes.is_none_or(|bytes| !has_default_module(&String::from_utf8_lossy(bytes))));
+    (named && found.values().all(|&ok| ok)).then(|| found.into_keys().collect())
+}
+
+/// Whether `source` may declare a module whose file no `#[path = ..]` right before it names.
+fn has_default_module(source: &str) -> bool {
+    if !source.contains("mod") { return false; }
+    let ts = tokens(source);
+    let mut placed = false; // the attributes before this token name a path
+    let mut i = 0;
+    while i < ts.len() {
+        if let [Token::Punct(b'#'), Token::Punct(b'['), rest @ ..] = &ts[i..] {
+            if let Some((attr, used)) = balanced_group(rest, b'[') {
+                placed |= matches!(strip_std_prefix(attr), [Token::Ident(name), Token::Punct(b'='), ..] if name == "path");
+                i += 2 + used;
+                continue;
+            }
+        }
+        match &ts[i] {
+            Token::Ident(word) if word == "mod" => {
+                if !placed && !matches!(ts.get(i + 1..i + 3), Some([Token::Ident(_), Token::Punct(b'{')])) { return true; }
+                placed = false;
+            }
+            // (`pub`, `pub(crate)`, `unsafe` stand between the attributes and the module)
+            Token::Ident(word) if matches!(word.as_str(), "pub" | "crate" | "super" | "self" | "in" | "unsafe") => {}
+            Token::Punct(b'(' | b')') => {}
+            _ => placed = false,
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Library identity inputs and hashes, including transitive includes. Retain hashes, not
 /// asset contents; only the current file needs to stay in memory.
 pub fn identity_files(dir: &std::path::Path) -> Vec<(String, u64)> {
@@ -833,6 +873,27 @@ mod tests {
         assert_ne!(after_script, after_helper, "nested Rust include edit was missed");
         dir.write("shared_data.txt", "changed");
         assert_ne!(after_helper, closure_hash(&pkgs, 0), "nested data include edit was missed");
+    }
+
+    #[test]
+    fn a_crate_root_names_its_files_or_none() {
+        let dir = Temp::new();
+        dir.write("Cargo.toml", "");
+        dir.write("src/lib.rs", "");
+        dir.write("gen.rs", "pub const T: &str = include_str!(\"t.txt\"); mod inline { pub fn f() {} }");
+        dir.write("t.txt", "");
+        let files = |text: &str| {
+            dir.write("build.rs", text);
+            root_files(&dir.0, &dir.0.join("build.rs")).map(|v| v.iter().map(|p| relative(&dir.0, p)).collect::<Vec<_>>())
+        };
+        assert_eq!(files("fn main() {}").unwrap(), ["Cargo.toml", "build.rs"]);
+        assert_eq!(files("#[path = \"gen.rs\"] #[allow(unused)] pub(crate) mod gen; fn main() {}").unwrap(), ["Cargo.toml", "build.rs", "gen.rs", "t.txt"]);
+        assert_eq!(files("include!(\"gen.rs\"); fn main() {}").unwrap(), ["Cargo.toml", "build.rs", "gen.rs", "t.txt"]);
+        for text in ["mod gen;", "mod gen { mod inner; }", "#[path = \"gen.rs\"] mod gen; mod other;", "#[cfg_attr(unix, path = \"gen.rs\")] mod gen;",
+            "macro_rules! m { ($n:ident) => { mod $n; } }", "include!(concat!(env!(\"OUT_DIR\"), \"/a.rs\"));", "#[path = \"src/nested.rs\"] mod nested;"] {
+            dir.write("src/nested.rs", "mod child;");
+            assert_eq!(files(text), None, "{text}");
+        }
     }
 
     #[test]

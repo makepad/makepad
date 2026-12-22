@@ -77,10 +77,11 @@ fn call_blocks(f: &Func, callee: u32) -> (usize, usize) {
 }
 
 /// A unit over the one-crate program `source` (std loaded), and the slots of its fns `names`.
-fn std_unit(dir: &TempDir, source: &str, names: &[&str], live: bool, opt: &[&str]) -> (Box<Unit>, Vec<u32>) {
-    if live {
+/// `edited`: the test edits it live, in a live session or (`live` false) one that takes every fact.
+fn std_unit(dir: &TempDir, source: &str, names: &[&str], edited: bool, live: bool, opt: &[&str]) -> (Box<Unit>, Vec<u32>) {
+    if edited {
         CHECK_FIRST.store(false, Ordering::Relaxed);
-        crate::layout::LIVE_SESSION.store(true, Ordering::Relaxed);
+        crate::layout::LIVE_SESSION.store(live, Ordering::Relaxed);
         dir.write("Cargo.toml", "[workspace]\nmembers = [\"app\"]\n");
         dir.write("app/Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
     }
@@ -91,7 +92,7 @@ fn std_unit(dir: &TempDir, source: &str, names: &[&str], live: bool, opt: &[&str
     session.options.opt.extend(opt.iter().map(|o| o.to_string()));
     let session = std::sync::Arc::new(session);
     let (mut prog, core, app) = crate::load_with_std(&session, &lib, "ip_app", false).unwrap();
-    if live {
+    if edited {
         prog.crates[app as usize].validate = true;
         crate::borrowck::event::set_app_scope(vec![lib.clone()]);
     }
@@ -288,12 +289,14 @@ pub fn run_into(io: *mut [u64; 3]) {
 /// its call hoisted out of `caller`'s loop; the edit makes it count its calls. The edit patches
 /// (no restart), `caller` loses its code built on the old answer, and the next run counts one
 /// call per iteration; the O3 build after it reads the new body (not pure) and keeps the call in
-/// the loop.
+/// the loop. In a live session `helper` gives no summary at all: a frame running while the edit
+/// lands reaches the new body through the call it kept.
 #[test]
 fn ip_summary_hot_reload_invalidates_and_rebuilds_caller() {
-    in_child("ip_summary_hot_reload_invalidates_and_rebuilds_caller", &["live"], |_| {
-        let dir = TempDir::new("live");
-        let (mut u, ids) = std_unit(&dir, LIVE, &["helper", "caller", "run_into"], true, &[]);
+    in_child("ip_summary_hot_reload_invalidates_and_rebuilds_caller", &["edited", "live"], |case| {
+        let live = case == "live";
+        let dir = TempDir::new(case);
+        let (mut u, ids) = std_unit(&dir, LIVE, &["helper", "caller", "run_into"], true, live, &[]);
         let up = &mut *u as *mut Unit;
         let [helper, caller, entry]: [u32; 3] = ids.try_into().unwrap();
         let want = (0..ITERS).fold(0u64, |acc, i| acc.wrapping_add((77u64 ^ (77 >> 7)).wrapping_mul(31) ^ i));
@@ -305,11 +308,19 @@ fn ip_summary_hot_reload_invalidates_and_rebuilds_caller() {
         };
         assert_eq!(run("first code"), 0);
         let o3 = unsafe { export_o3_rir(up, caller) }.expect("caller's O3 RIR");
-        assert_eq!(call_blocks(&o3, helper), (1, 0), "the pure `helper(seed)` is hoisted out of the loop\n{}", o3.dump());
+        assert_eq!(call_blocks(&o3, helper), (1, live as usize), "the pure `helper(seed)` is hoisted out of the loop unless an edit can replace it\n{}", o3.dump());
         assert!(unsafe { compile_tier1(up, caller) }, "caller gets O3 code");
         assert!(u.fns[caller as usize].is_o3(Ordering::Relaxed), "caller runs O3 code");
-        assert!(u.ip_summaries.get(helper).is_some_and(|s| s.is_pure() && s.is_speculatable()), "helper: {:?}", u.ip_summaries.get(helper));
-        assert!(u.fact_deps.ip_summary_of(caller).contains(&helper), "caller's code is on helper's summary: {:?}", u.fact_deps.ip_summary_of(caller));
+        assert_eq!(u.ip_summaries.get(helper).is_some_and(|s| s.is_pure() && s.is_speculatable()), !live, "helper: {:?}", u.ip_summaries.get(helper));
+        assert_eq!(u.fact_deps.ip_summary_of(caller).contains(&helper), !live, "caller's code is on helper's summary: {:?}", u.fact_deps.ip_summary_of(caller));
+        if live {
+            // a body no edit names is replaced all the same when it holds a copy of one that is
+            let std_slot = (0..u.fns.len() as u32).find(|&s| matches!(u.fns[s as usize].key(), FnKey::Inst(..)) && !u.patchable(s)).expect("a std fn's slot");
+            let mut body = Func::new("std".into(), 0);
+            assert!(u.stable_body(std_slot, &body) && !u.stable_body(helper, &body));
+            body.inl_slots.push(helper);
+            assert!(!u.stable_body(std_slot, &body));
+        }
         assert_eq!(run("O3 code"), 0);
 
         let lib = crate::vfs::normalize_path(&dir.0.join("app/src/lib.rs").to_string_lossy());
@@ -355,12 +366,13 @@ pub fn run_into(io: *mut [u64; 3]) {
 /// (`retarget_overrides`). `caller`'s O3 code kept a direct call of that slot and, the default
 /// body being pure, hoisted it out of its loop; the override counts its calls. The edit builds
 /// `caller` again though it inlined nothing (it read the slot's summary: `fact_readers`), and
-/// the next run counts one call per iteration.
+/// the next run counts one call per iteration. A live session takes no summary of it.
 #[test]
 fn ip_summary_hot_reload_trait_override_rebuilds_caller() {
-    in_child("ip_summary_hot_reload_trait_override_rebuilds_caller", &["override"], |_| {
-        let dir = TempDir::new("override");
-        let (mut u, ids) = std_unit(&dir, OVERRIDE, &["caller", "run_into"], true, &[]);
+    in_child("ip_summary_hot_reload_trait_override_rebuilds_caller", &["override", "live-override"], |case| {
+        let live = case == "live-override";
+        let dir = TempDir::new(case);
+        let (mut u, ids) = std_unit(&dir, OVERRIDE, &["caller", "run_into"], true, live, &[]);
         let up = &mut *u as *mut Unit;
         let [caller, entry]: [u32; 2] = ids.try_into().unwrap();
         let want = (0..ITERS).fold(0u64, |acc, i| acc.wrapping_add((77u64 ^ (77 >> 7)).wrapping_mul(31) ^ i)).wrapping_add(4);
@@ -378,10 +390,10 @@ fn ip_summary_hot_reload_trait_override_rebuilds_caller() {
             _ => None,
         }).expect("caller calls the default `weight`");
         assert!(u.fns[weight as usize].name().contains("weight"), "caller's callee: {}", u.fns[weight as usize].name());
-        assert_eq!(call_blocks(&o3, weight), (1, 0), "the pure default `weight(seed)` is hoisted out of the loop\n{}", o3.dump());
+        assert_eq!(call_blocks(&o3, weight), (1, live as usize), "the pure default `weight(seed)` is hoisted out of the loop unless an edit can replace it\n{}", o3.dump());
         assert!(unsafe { compile_tier1(up, caller) }, "caller gets O3 code");
         assert!(u.fns[caller as usize].is_o3(Ordering::Relaxed), "caller runs O3 code");
-        assert!(u.fact_deps.ip_summary_of(caller).contains(&weight), "caller's code is on the default method's summary: {:?}", u.fact_deps.ip_summary_of(caller));
+        assert_eq!(u.fact_deps.ip_summary_of(caller).contains(&weight), !live, "caller's code is on the default method's summary: {:?}", u.fact_deps.ip_summary_of(caller));
         assert!(!u.copies_of(weight).contains(&caller), "and holds no copy of it");
         assert_eq!(run("O3 code"), 0);
 
@@ -407,7 +419,7 @@ const TWINS: &str = "#[inline(never)] pub fn leaf(x: u64) -> u64 { (x ^ 9).wrapp
 fn ip_summary_skips_unverified_and_sandbox_callees() {
     in_child("ip_summary_skips_unverified_and_sandbox_callees", &["twins"], |_| {
         let dir = TempDir::new("twins");
-        let (mut u, ids) = std_unit(&dir, TWINS, &["leaf", "run_into"], false, &[]);
+        let (mut u, ids) = std_unit(&dir, TWINS, &["leaf", "run_into"], false, false, &[]);
         let up = &mut *u as *mut Unit;
         let [leaf, entry]: [u32; 2] = ids.try_into().unwrap();
         let mut io = [3, 0, 0];
@@ -461,7 +473,7 @@ pub fn run_into(io: *mut [u64; 3]) {
 fn ip_summary_scc_cycle_with_store_is_not_readonly() {
     in_child("ip_summary_scc_cycle_with_store_is_not_readonly", &["cycle"], |_| {
         let dir = TempDir::new("cycle");
-        let (mut u, ids) = std_unit(&dir, CYCLE, &["a", "b", "c", "x", "y", "z", "run_into"], false, &[]);
+        let (mut u, ids) = std_unit(&dir, CYCLE, &["a", "b", "c", "x", "y", "z", "run_into"], false, false, &[]);
         let up = &mut *u as *mut Unit;
         let entry = ids[6];
         let mut io = [7, 0, 0];
@@ -492,8 +504,8 @@ fn ip_summary_scc_cycle_with_store_is_not_readonly() {
 
 #[test]
 fn ip_summary_does_not_hoist_unreachable_closure_out_of_loop() {
-    in_child("ip_summary_does_not_hoist_unreachable_closure_out_of_loop", &["unreachable"], |_| {
-        let dir = TempDir::new("unreachable");
+    in_child("ip_summary_does_not_hoist_unreachable_closure_out_of_loop", &["unreachable", "literal"], |case| {
+        let dir = TempDir::new(case);
         let source = r#"
 #[inline]
 fn decode(x: u64) -> u64 {
@@ -515,40 +527,51 @@ pub fn run_into(io: *mut [u64; 3]) {
     io[2] = acc;
 }
 "#;
-        let (mut u, ids) = std_unit(&dir, source, &["decode", "run_into"], false, &[]);
+        // A named closure exercises the interprocedural edge. A literal
+        // puts the trap directly in decode's cold arm during lowering.
+        let named = source.replace("opt.unwrap_or_else(|| unsafe { core::hint::unreachable_unchecked() })",
+            "let fallback = || -> u64 { unsafe { core::hint::unreachable_unchecked() } }; opt.unwrap_or_else(fallback)");
+        let literal = case == "literal";
+        let (mut u, ids) = std_unit(&dir, if literal { source } else { &named }, &["decode", "run_into"], false, false, &[]);
         let [decode, entry]: [u32; 2] = ids.try_into().unwrap();
         let up = &mut *u as *mut Unit;
-        let run = |n, expected, tier| {
-            let mut io = [n, 2, 0];
+        let run = |n, x, expected, tier| {
+            let mut io = [n, x, 0];
             run_io(up, entry, &mut io, tier);
             assert_eq!(io[2], expected, "{tier}, {n} iterations");
         };
-        run(10, 20, "baseline");
+        run(10, 2, 20, "baseline");
 
         // The baseline input skips the cold arm. Lower its callees without executing it.
         let (closure, trap) = crate::owner::call(crate::owner::Class::Program, || unsafe {
             build_rir_mode(up, decode, RirMode::Normal).unwrap();
-            let closure = u.fns.iter().position(|f| matches!(*f.key(), FnKey::Closure(_, _, parent) if parent == decode))
-                .expect("decode's fallback closure") as u32;
-            build_rir_mode(up, closure, RirMode::Normal).unwrap();
+            let closure = u.fns.iter().position(|f| matches!(*f.key(), FnKey::Closure(_, _, parent) if parent == decode));
+            assert_eq!(closure.is_none(), literal, "only the literal can bypass the closure slot");
+            if let Some(slot) = closure {
+                build_rir_mode(up, slot as u32, RirMode::Normal).unwrap();
+            }
             let trap = u.fns.iter().position(|f| matches!(*f.key(), FnKey::Inst(d, _) if u.prog.def(d).krate == u.core_crate && u.prog.name(d) == "unreachable_unchecked"))
                 .expect("core::hint::unreachable_unchecked") as u32;
             build_rir_mode(up, trap, RirMode::Normal).unwrap();
-            (closure, trap)
+            (closure.map(|id| id as u32), trap)
         });
-        let (sums, _, _) = unsafe { collect_ip_summaries(up, &[trap, closure]) };
-        for id in [trap, closure] {
+        let targets = [trap, closure.unwrap_or(decode)];
+        let (sums, _, _) = unsafe { collect_ip_summaries(up, &targets) };
+        for id in targets {
             let name = u.fns[id as usize].name();
             let (_, s) = sums.iter().find(|(slot, _)| *slot == id).unwrap_or_else(|| panic!("missing summary for {name}"));
             assert!(!s.is_willreturn() && !s.is_speculatable(), "{name}: {s:?}");
         }
         let o3 = unsafe { export_o3_rir(up, entry) }.expect("run_into's O3 RIR");
-        let (sites, looped) = call_blocks(&o3, closure);
-        assert!(sites > 0 && sites == looped, "every fallback call must stay in the loop\n{}", o3.dump());
+        if let Some(closure) = closure {
+            let (sites, looped) = call_blocks(&o3, closure);
+            assert!(sites > 0 && sites == looped, "every fallback call must stay in the loop\n{}", o3.dump());
+        }
         assert!(unsafe { compile_tier1(up, entry) }, "install O3 for run_into");
         assert!(u.fns[entry as usize].is_o3(Ordering::Relaxed), "run_into uses O3");
-        run(10, 20, "O3");
-        run(0, 0, "O3");
+        run(10, 2, 20, "O3");
+        run(10, (1 << 32) | 3, 420, "O3");
+        run(0, 3, 0, "O3");
         std::mem::forget(u);
     });
 }

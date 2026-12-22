@@ -769,6 +769,9 @@ pub(super) unsafe fn watch_inner(up: *mut Unit, mut inputs: Inputs,
     }
     // a body that includes a file for the first time: the watcher watches it from now on
     crate::sip::on_late_new(watch_events::kick);
+    // The probe is ordered by anchored name. Its paths can have a different
+    // order in this checkout, so index them once at the live handoff.
+    let pool = pool.map(|files| files.iter().map(|w| (w.path.as_str(), w)).collect::<crate::fxhash::HashMap<_, _>>());
     inputs.add_runner();
     *LOADED_HEADS.lock().unwrap_or_else(|e| e.into_inner()) = inputs.heads.clone();
     let std_dir = std::env::var("RELAX_STD").unwrap_or_default();
@@ -852,8 +855,9 @@ pub(super) unsafe fn watch_inner(up: *mut Unit, mut inputs: Inputs,
     // one more round at once, whatever the events say: a write resumed while the batch was read,
     // or files moved outside a dock app's sync
     let mut again = false;
-    // installed patches whose landing is checked once LANDING has passed: (when, patch group, the edit, paths)
-    let mut landing: Vec<(Instant, u32, String, Vec<String>)> = Vec::new();
+    // installed patches whose landing is checked once LANDING has passed: (when, patch group, the
+    // edit, paths, whether old code still running restarts the app: needs_landing_check)
+    let mut landing: Vec<(Instant, u32, String, Vec<String>, bool)> = Vec::new();
     let mut last_scan = Instant::now();
     // a WM dock app: only a devhub sync of landed work may change its code (`DockGate`)
     let mut first_sync = synced_dock.is_some();
@@ -1091,12 +1095,13 @@ pub(super) unsafe fn watch_inner(up: *mut Unit, mut inputs: Inputs,
         if live_trace() && t_dr.elapsed().as_millis() > 20 { eprintln!("relax live: drain_streams took {:.1} ms at t={:.0} ms", t_dr.elapsed().as_secs_f64() * 1e3, crate::clock::ms_since_start()); }
         if crate::hot_failure::recovering() { continue; }
         // The landing check: a patch whose old code is still running a while after the install
-        // has not reached that call (a loop that never returns): the edit restarts the app.
+        // has not reached that call (a loop that never returns). The edit restarts the app when
+        // it must not run on, else the log names the call.
         let now = Instant::now();
         if landing.iter().any(|l| l.0 <= now) {
-            let due: Vec<(u32, String, Vec<String>)> = landing.iter().filter(|l| l.0 <= now).map(|l| (l.1, l.2.clone(), l.3.clone())).collect();
+            let due: Vec<(u32, String, Vec<String>, bool)> = landing.iter().filter(|l| l.0 <= now).map(|l| (l.1, l.2.clone(), l.3.clone(), l.4)).collect();
             landing.retain(|l| l.0 > now);
-            for (gen, what, paths) in due {
+            for (gen, what, paths, restarts) in due {
                 let t_land = Instant::now();
                 let w0 = crate::jit::wall_ns();
                 let old = crate::owner::call(crate::owner::Class::Program, || { let held = t_land.elapsed(); (running_old_code(&*up, gen), held) });
@@ -1104,6 +1109,10 @@ pub(super) unsafe fn watch_inner(up: *mut Unit, mut inputs: Inputs,
                     // a long wait names what the owner served meanwhile
                     let behind = if old.1.as_millis() >= 20 { format!("; behind {}", crate::owner::served_during(w0, w0 + old.1.as_nanos() as u64)) } else { String::new() };
                     eprintln!("relax live: landing check of patch group {gen} at t={:.0} ms: {:.1} ms ({:.1} ms waiting for the owner{behind})", crate::clock::ms_since_start(), t_land.elapsed().as_secs_f64() * 1e3, old.1.as_secs_f64() * 1e3);
+                }
+                if let (Ok(Some(name)), false) = (&old.0, restarts) {
+                    eprintln!("relax live: {what}: `{name}` still runs the code from before the edit: a call made before the patch has not returned; its next call runs the edit (a loop that never returns needs a restart)");
+                    continue;
                 }
                 if let Ok(Some(name)) = old.0 {
                     let lines = vec![format!("`{name}` still runs the code from before the edit: a call made before the patch has not returned (a loop) -- restart the app")];
@@ -1234,7 +1243,7 @@ pub(super) unsafe fn watch_inner(up: *mut Unit, mut inputs: Inputs,
         if changed.is_empty() && !quiet_retry {
             continue;
         }
-        if let Some(pool) = pool {
+        if let Some(pool) = &pool {
             // An atomic save can touch a directory stamp without changing
             // the directory probe. Only the original witnessed content counts.
             let mut build_change = None;
@@ -1244,9 +1253,9 @@ pub(super) unsafe fn watch_inner(up: *mut Unit, mut inputs: Inputs,
                     files[k].2 = settled_stamps[k];
                     return false;
                 }
-                let Ok(i) = pool.binary_search_by(|f| f.path.cmp(path)) else { return true };
-                if pool[i].source { return true; }
-                if !pool[i].current() { build_change = Some(path.clone()); }
+                let Some(w) = pool.get(path.as_str()) else { return true };
+                if w.source { return true; }
+                if !w.current() { build_change = Some(path.clone()); }
                 files[k].2 = settled_stamps[k];
                 false
             });
@@ -1399,13 +1408,13 @@ pub(super) unsafe fn watch_inner(up: *mut Unit, mut inputs: Inputs,
             }
         }
         let _reloading = jit::Reloading::begin();
-        if let Some(pool) = pool {
+        if let Some(pool) = &pool {
             // A previous miss may have attached a completely different crate.
             // Recover this file's running revision before pairing the new text.
             // A file no crate compiles stays an unloaded source of the batch.
             let missing: Vec<_> = changed.iter().copied().filter(|&k| {
                 let f = &files[k];
-                f.1 == u32::MAX && pool.binary_search_by(|w| w.path.cmp(&f.0)).is_ok_and(|i| pool[i].source)
+                f.1 == u32::MAX && pool.get(f.0.as_str()).is_some_and(|w| w.source)
             }).collect();
             if !missing.is_empty() {
                 let ready = missing.into_iter().try_for_each(|k| {
@@ -1628,8 +1637,10 @@ pub(super) unsafe fn watch_inner(up: *mut Unit, mut inputs: Inputs,
             }
             continue;
         }
-        if o.rung == Rung::Patch {
-            let loaded = crate::owner::call(crate::owner::Class::Program, || (*up).prog.current_source_files(|p| own_source(p, &std_dir)));
+        let restarts = if o.rung == Rung::Patch {
+            let (loaded, restarts) = crate::owner::call(crate::owner::Class::Program, || {
+                ((*up).prog.current_source_files(|p| own_source(p, &std_dir)), needs_landing_check(&*up, o.group))
+            });
             for &k in &which {
                 if loaded.contains_key(&files[k].0) {
                     stalled.remove(&k);
@@ -1652,7 +1663,8 @@ pub(super) unsafe fn watch_inner(up: *mut Unit, mut inputs: Inputs,
             if loaded.keys().any(|p| !known.contains(p.as_str()) && crate::vfs::is_file(p)) {
                 startup_scan = true;
             }
-        }
+            restarts
+        } else { false };
         // the save a restart applies: the restart rung's, or a patch's that held items back for the
         // restart it offers (hold_back); the restarted run logs save -> back on screen from it
         if o.rung == Rung::Restart || (o.rung == Rung::Patch && o.lines.iter().any(|l| l.starts_with(HELD))) {
@@ -1708,7 +1720,7 @@ pub(super) unsafe fn watch_inner(up: *mut Unit, mut inputs: Inputs,
         crate::tui::flush();
         if o.rung == Rung::Patch {
             patch_landed(which.iter().map(|&k| files[k].0.clone()), changed_items(up, &o));
-            if o.group != 0 { landing.push((Instant::now() + LANDING, o.group, what.clone(), paths.clone())); }
+            if o.group != 0 { landing.push((Instant::now() + LANDING, o.group, what.clone(), paths.clone(), restarts)); }
         }
         // what is left unverified reports when the borrow checker answers; else the verdict is now
         let patched = o.rung == Rung::Patch;

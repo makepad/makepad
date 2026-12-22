@@ -47,6 +47,13 @@ impl Unit {
             || v.rank == TierRank::O3Baseline && pgo_on(&self.session.options))
     }
 
+    /// A complete precompile is the run's selection: its linked bodies below O3
+    /// are the walk's cold decisions and count only towards a measured profile.
+    /// Code built during the run (a demand miss, a live edit) counts as usual.
+    pub(super) fn linked_counts(&self, v: relax_pool_wire::TierVerdict) -> bool {
+        self.pool_counts(v) && (pgo_on(&self.session.options) || !self.hydrate.pool_bridge().is_some_and(|b| b.complete_o3))
+    }
+
     /// The same baseline serves PGO and ordinary runs. A precompiled one
     /// counts no loops; a captured live one decrements a signed word on its
     /// back edges even when the dispatch has no count stub.
@@ -81,7 +88,7 @@ impl Unit {
             for (id, code) in slots {
                 let f = &self.fns[id as usize];
                 if f.code != code || !f.is_compiled() || f.is_borrowed() || f.alias_of().is_some() || self.forward_of(id).is_some()
-                    || !groups.pool_tiers.get(&code).copied().is_some_and(|v| self.pool_counts(v))
+                    || !groups.pool_tiers.get(&code).copied().is_some_and(|v| self.linked_counts(v))
                     || SlotWord::of(&self.slots, id).load(Ordering::Acquire) != code { continue; }
                 // SAFETY: only the owner can arm an idle record.
                 if unsafe { (*tier_rec(&self.slots, id).add(3)).load(Ordering::Acquire) } == 0 {
@@ -796,7 +803,9 @@ impl Unit {
 
     #[track_caller]
     pub(super) fn retier_as(&mut self, id: u32, fix: bool) {
-        if matches!(*self.fns[id as usize].key(), FnKey::Ctfe(_)) { return; }
+        // The global queue carries bare slot numbers. A linked callee can
+        // request a retier even in an auxiliary unit with no count stubs.
+        if self.aux || matches!(*self.fns[id as usize].key(), FnKey::Ctfe(_)) { return; }
         if !fix && self.fns[id as usize].is_o3_baseline(Ordering::Acquire) { return; }
         if tier1_trace() { eprintln!("O3 retier #{} from line {} (n={}{})", id, std::panic::Location::caller().line(), self.retiers.get(&id).copied().unwrap_or(0), if fix { ", for correctness" } else { "" }); }
         if !fix && self.tier1.is_some() && unsafe { retier_waiting(tier_rec(&self.slots, id)) } {
@@ -1413,7 +1422,7 @@ pub(crate) unsafe fn counted_build(up: *mut Unit, id: u32, lukewarm: bool) -> bo
         }
         let f = &u.fns[id as usize];
         if !(twin || matches!(*f.key(), FnKey::Inst(..) | FnKey::Closure(..))) || !f.is_compiled() || f.alias_of().is_some() || f.is_o3(Ordering::Relaxed) || f.meta().build_err.is_some()
-            || f.is_building() || f.is_inflight(Ordering::Acquire) || !twin && f.is_unverified(Ordering::Relaxed) || u.profile_of(id).is_some() || crate::inspect::instrument::active(id) {
+            || f.is_building() || f.is_inflight(Ordering::Acquire) || !twin && f.is_unverified(Ordering::Relaxed) || u.profile_of(id).is_some() || u.fns[id as usize].is_instrumented(Ordering::Acquire) {
             if tier1_trace() {
                 eprintln!("O3c-refused #{} {}: key {} compiled {} o3 {} err {} building {} inflight {} unverified {} profiled {}", id, f.name(), matches!(*f.key(), FnKey::Inst(..) | FnKey::Closure(..)), f.is_compiled(), f.is_o3(Ordering::Relaxed), f.meta().build_err.is_some(), f.is_building(), f.is_inflight(Ordering::Acquire), f.is_unverified(Ordering::Relaxed), u.profile_of(id).is_some());
             }
@@ -1510,7 +1519,7 @@ pub(crate) unsafe fn counted_build(up: *mut Unit, id: u32, lukewarm: bool) -> bo
         let gate = u.hydrate.clone();
         let Ok(_source) = ticket.pin(u, id, &gate) else { return false };
         if rt.cut || f.is_o3(Ordering::Relaxed)
-            || !f.meta().rir.as_ref().is_some_and(|r| std::sync::Arc::ptr_eq(r, &rir)) || crate::inspect::instrument::active(id) {
+            || !f.meta().rir.as_ref().is_some_and(|r| std::sync::Arc::ptr_eq(r, &rir)) || u.fns[id as usize].is_instrumented(Ordering::Acquire) {
             return false;
         }
         let nb = if relax_codegen::interp::blob::is_blob(&c.code) { c.code.len() } else { relax_backend::rir::split_unwind_info(&c.code).code_len };
@@ -3284,26 +3293,8 @@ pub(super) unsafe fn compile_tier1_body(up: *mut Unit, id: u32, loop_trace: &'st
             // RELAX_DUMP_EACH=1: one set of files per O3 build, named by its code size too
             // (the instances of a generic fn share a name; the perf map's sizes tell them apart)
             let base = if *each.get_or_init(|| std::env::var("RELAX_DUMP_EACH").is_ok()) { format!("{}_{}", base, c.text_len) } else { base };
-            let _ = std::fs::write(format!("{}.t1.bin", base), &c.code[..c.text_len as usize]);
-            let _ = std::fs::write(format!("{}.t1.frame", base), format!("frame {} slot-area {} of {}\nslots (size/align): {}\n", c.frame_size, relax_backend::frame::slot_layout(&func, 0, true, true).1, slot_bytes(&func),
-                func.slots.iter().enumerate().map(|(i, x)| format!("{}:{}/{}", i, x.size, x.align)).collect::<Vec<_>>().join(" ")));
-            let _ = std::fs::write(format!("{}.t1.rir", base), func.dump());
-            // offset<TAB>block<TAB>instruction (- = terminator)<TAB>source position, per emitted RIR
-            // instruction (tools/run/tools/asmcmp); the RIR is the emitted function (after back-end splits)
-            let mut m = String::new();
-            let mut pi = 0usize;
-            for &(off, b, i) in &c.rir_map {
-                while pi + 1 < c.pc_map.len() && c.pc_map[pi + 1].0 <= off {
-                    pi += 1;
-                }
-                let pos = c.pc_map.get(pi).map_or(0, |x| x.1);
-                // (a debug dump: the program's files, read off the unit)
-                let src = unsafe { (&*up).pos_str(relax_backend::rir::pos_file(pos), pos as u32) };
-                let ins = if i == u32::MAX { "-".to_string() } else { i.to_string() };
-                m.push_str(&format!("{:x}\t{}\t{}\t{}\n", off, b, ins, src));
-            }
-            let _ = std::fs::write(format!("{}.t1.map", base), m);
-            let _ = std::fs::write(format!("{}.t1.emit.rir", base), &c.rir_emitted);
+            // (a debug dump: the program's files, read off the unit)
+            o3_baseline::dump_o3(&base, "t1", &func, &c, &|pos| unsafe { (&*up).pos_str(relax_backend::rir::pos_file(pos), pos as u32) });
         }
         // calls left to callees that had never run
         let mut cold_left: Vec<u32> = Vec::new();
@@ -3448,7 +3439,7 @@ pub(super) unsafe fn compile_tier1_body(up: *mut Unit, id: u32, loop_trace: &'st
             _ => 0,
         };
         let ok = match built {
-            Ok(Ok((code, map, relocs, used_features, (inlined, left_calls, cold_left, absent, frame_size, self_call, nounwind_used, o3_digest, _, rule_tally)))) if !rt.cut && PATCH_EPOCH.load(Ordering::SeqCst) == epoch && !PATCH_OPEN.load(Ordering::SeqCst) && u.fns[id as usize].version == version && (!crate::inspect::instrument::active(id) || inspect_o3_on()) && !inlined_rejected(u, &unverified_in, &inlined)
+            Ok(Ok((code, map, relocs, used_features, (inlined, left_calls, cold_left, absent, frame_size, self_call, nounwind_used, o3_digest, _, rule_tally)))) if !rt.cut && PATCH_EPOCH.load(Ordering::SeqCst) == epoch && !PATCH_OPEN.load(Ordering::SeqCst) && u.fns[id as usize].version == version && (!u.fns[id as usize].is_instrumented(Ordering::Acquire) || inspect_o3_on()) && !inlined_rejected(u, &unverified_in, &inlined)
                 // (a lean code window keeps a slot's code: an O3-always build is a slot's first)
                 && (o3_first() || !u.code_lean())
                 && (!matches!(*u.fns[id as usize].key(), FnKey::Plain(_)) || u.o3_allowed(id))
@@ -4093,9 +4084,9 @@ pub(super) unsafe fn o3_candidates_begin(up: *mut Unit, ids: &[(u32, RirMode)]) 
         let back = TakenBack::start();
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| prepare_rir_from(up, c, true, lowered, mode)));
         if r.is_err() {
-            let open: Vec<u32> = BUILD_STACK.try_with(|s| s.borrow()[depth0.min(s.borrow().len())..].to_vec()).unwrap_or_default();
-            for x in open.into_iter().rev() {
-                end_build(up, x);
+            let open: Vec<(usize, u32)> = BUILD_STACK.try_with(|s| s.borrow()[depth0.min(s.borrow().len())..].to_vec()).unwrap_or_default();
+            for (unit, x) in open.into_iter().rev() {
+                end_build(unit as *mut Unit, x);
             }
         }
         end_build(up, c);
@@ -4352,7 +4343,7 @@ pub(super) unsafe fn o3_assemble(up: *mut Unit, (prog, tcx): (&Program, &Tcx), i
             if root_unverified && (fns[c as usize].is_unverified(Ordering::Relaxed) || matches!(*fns[c as usize].key(), FnKey::Plain(_))) {
                 unverified_in.push(c);
             }
-            snap.push((c, r.clone(), attrs));
+            snap.push((c, r.clone(), body_attrs(prog, tcx, fns, c, r, attrs)));
         }
     }
     // Freeze both the single-reference fact and its O1 owner before unlocking.
@@ -4863,16 +4854,22 @@ pub(super) mod synthetic_inline_tests {
         let [hot, entry] = owner::call(owner::Class::Program, || defs.map(|d| u.fn_id(FnKey::Inst(d, Vec::new()))));
         assert_eq!(run_into(&mut u, entry), 376);
         let rir = unsafe { export_o3_rir(&mut *u, hot) }.expect("vec_churn O3 RIR");
-        // Neither __rg_* shims nor CountingAlloc::dealloc/alloc may be inlined into vec_churn.
-        for &c in &rir.inl_slots {
-            let name = u.fns[c as usize].name();
-            assert!(!name.contains("__rg_"), "allocator shim `{name}` must not inline at O3");
-            assert!(!name.contains("CountingAlloc"), "custom GlobalAlloc `{name}` must not inline at O3");
+        // The buffer is freed by the shared out-of-line core::vec::raw_dealloc. Its O3 RIR
+        // obeys the same rules as vec_churn's.
+        let helper = calls(&rir).find(|&c| u.fns[c as usize].name() == "core::vec::raw_dealloc");
+        let helper = helper.map(|h| unsafe { export_o3_rir(&mut *u, h) }.expect("raw_dealloc O3 RIR"));
+        let mut callees = Vec::new();
+        for f in std::iter::once(&rir).chain(&helper) {
+            // Neither __rg_* shims nor CountingAlloc::dealloc/alloc may be inlined.
+            for &c in &f.inl_slots {
+                let name = u.fns[c as usize].name();
+                assert!(!name.contains("__rg_"), "allocator shim `{name}` must not inline at O3");
+                assert!(!name.contains("CountingAlloc"), "custom GlobalAlloc `{name}` must not inline at O3");
+            }
+            callees.extend(calls(f).map(|c| u.fns[c as usize].name().to_string()));
         }
-        // Caller O3 RIR retains direct call(s) to __rg_dealloc / __rg_alloc (or __rg_checked_*).
-        let calls_rg = calls(&rir).any(|c| u.fns[c as usize].name().contains("__rg_"));
-        assert!(calls_rg, "expected direct Call to __rg_* shim in O3 RIR; callees: {:?}",
-            calls(&rir).map(|c| &*u.fns[c as usize].name()).collect::<Vec<_>>());
+        // The O3 RIR retains direct call(s) to __rg_dealloc / __rg_alloc (or __rg_checked_*).
+        assert!(callees.iter().any(|n| n.contains("__rg_")), "expected direct Call to __rg_* shim in O3 RIR; callees: {callees:?}");
     }
 
     #[test]
@@ -6200,6 +6197,45 @@ mod pool_tests {
             }
         });
         TIER_UNIT.store(std::ptr::null_mut(), Ordering::Release);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn complete_precompile_arms_no_counters_without_pgo() {
+        isolated_test!(complete_precompile_arms_no_counters_without_pgo);
+        let src = r#"#![no_std]
+            #[cold] #[inline(never)] pub fn slow() -> u64 { 20 }
+            pub extern "C" fn main() -> u64 { slow() + 22 }
+        "#;
+        crate::cache::pool_runtime::with_precompiled_desktop(src, |mut out, _| {
+            queue::stop_workers(std::time::Duration::from_secs(1));
+            let gate = out.unit.hydrate.clone();
+            let bridge = gate.pool_bridge().unwrap();
+            assert!(bridge.complete_o3 && !pgo_on(&out.unit.session.options));
+            let slow = (0..bridge.slot_count() as u32).find(|&s| bridge.slot_binding(s).unwrap().name.contains("slow")).unwrap();
+            let up = &mut *out.unit as *mut Unit;
+            let entry = out.unit.entry(out.main);
+            // SAFETY: the unit stays pinned through the call, and main's entry returns u64.
+            let value = unsafe {
+                set_runtime_unit(up);
+                crate::domain::enter((&*up).syms.dom0());
+                let value = std::mem::transmute::<usize, unsafe extern "C" fn() -> u64>(entry as usize)();
+                clear_runtime_unit_for_test(up);
+                value
+            };
+            assert_eq!(value, 42);
+            let code = bridge.installed(slow).expect("main's call linked the cold body").code;
+            let v = out.unit.pool_verdict(slow).unwrap();
+            assert_eq!(v.rank, TierRank::O1);
+            assert!(out.unit.pool_counts(v) && !out.unit.linked_counts(v), "a body built in the run would still count");
+            owner::call(owner::Class::Program, || out.unit.arm_pool_counters([(out.main, bridge.installed(out.main).unwrap().code), (slow, code)]));
+            assert_eq!(slot_word(&out.unit, slow), code);
+            // SAFETY: the linked body's tier record is pinned by the unit.
+            assert_eq!(unsafe { (*tier_rec(&out.unit.slots, slow).add(3)).load(Ordering::Acquire) }, 0);
+            assert_eq!(jit_obs().snapshot().counters.tier_stubs_emitted, 0);
+            assert!(queue::counts().iter().all(|&n| n == 0), "no O2 or O3 queue: {:?}", queue::counts());
+            assert_eq!(TIER_QUEUED.load(Ordering::Relaxed), 0);
+        });
     }
 
     #[test]

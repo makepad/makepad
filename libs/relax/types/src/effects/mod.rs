@@ -8,7 +8,7 @@ mod summary;
 mod solve;
 mod codec;
 
-pub(crate) use bounded_loop::stable_range_ends;
+pub(crate) use bounded_loop::{stable_iterators, stepped_iterator};
 pub use summary::{summarize, summarize_with_contracts};
 pub use solve::{verify, verify_structured, verify_fn, audit, audit_diagnostics, EffectHop, EffectViolation, ViolationKind};
 

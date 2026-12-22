@@ -219,3 +219,39 @@ fn a03_traits_and_iterators() {
     d.line("string traits");
 }
 
+#[test]
+fn a04_specialized_to_string() {
+    fn show<T: std::fmt::Display + ?Sized>(x: &T) {
+        let s = x.to_string();
+        println!("| {:?} {}", s, s.capacity());
+    }
+    struct Custom;
+    impl std::fmt::Display for Custom {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("custom")
+        }
+    }
+    show(&Custom);
+    show("text");
+    show(&"é");
+    show(&&&&&&&&&&&&"nested");
+    show(&"string".to_owned());
+    show(&std::borrow::Cow::Borrowed("cow"));
+    show(&'🦀');
+    show(&true);
+    show(&false);
+    show(&0u8);
+    show(&123u16);
+    show(&999u32);
+    show(&u64::MAX);
+    show(&usize::MAX);
+    show(&u128::MAX);
+    show(&7i8);
+    show(&-33i16);
+    show(&0i32);
+    show(&i64::MIN);
+    show(&isize::MIN);
+    show(&i128::MIN);
+    show(&format_args!("num {}", 17));
+}
+

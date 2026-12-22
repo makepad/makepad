@@ -280,11 +280,14 @@ pub fn parked_regs(id: Option<u64>) -> Option<(u64, Vec<u64>)> {
 /// Parked panic `id` (the newest with None): (id, its domain, its frames as lookup pcs, its
 /// thread's os id).
 pub fn parked_frames(id: Option<u64>) -> Option<(u64, Option<crate::domain::DomainId>, Vec<u64>, u64)> {
+    parked_frames_in(id, None)
+}
+
+/// A lease may only evaluate expressions in its own parked frames.
+pub fn parked_frames_in(id: Option<u64>, domain: Option<u32>) -> Option<(u64, Option<crate::domain::DomainId>, Vec<u64>, u64)> {
     let list = PARKED.lock().unwrap_or_else(|e| e.into_inner());
-    let p = match id {
-        Some(k) => list.iter().find(|p| p.id == k)?,
-        None => list.iter().max_by_key(|p| p.id)?,
-    };
+    let p = list.iter().filter(|p| domain.is_none_or(|d| p.domain == Some(d)) && id.is_none_or(|k| p.id == k))
+        .max_by_key(|p| p.id)?;
     Some((p.id, p.domain, p.frames.clone(), p.os_id))
 }
 
