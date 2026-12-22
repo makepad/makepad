@@ -170,6 +170,14 @@ impl Widget for PageFlip {
         node.role = a11y_tree::Role::Generic;
     }
 
+    /// Builds every page, so a collect run reaches the ones not shown yet (`lazy_init`).
+    fn scan(&mut self, cx: &mut Cx, _scan: &ScanEvent, _scope: &mut Scope) {
+        let ids: Vec<LiveId> = self.templates.iter().map(|(id, _)| *id).collect();
+        for id in ids {
+            self.page(cx, id);
+        }
+    }
+
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
         if !self.visible && event.requires_visibility() { return; }
         let uid = self.widget_uid();

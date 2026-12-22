@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use crate::{
-    makepad_derive_widget::*, makepad_draw::*, widget::*, widget_tree::CxWidgetExt,
+    makepad_derive_widget::*, makepad_draw::*, scan::ScanSpawned, widget::*, widget_tree::CxWidgetExt,
     WidgetMatchEvent, WindowAction,
 };
 
@@ -110,6 +110,11 @@ pub struct AdaptiveView {
     /// setting up a custom selector, so we should create a default widget.
     #[rust]
     has_custom_templates: bool,
+
+    /// A collect run's variants, one per template, drawn with the view until the run ends (see
+    /// `crate::scan`): the active one only exists once the view is drawn.
+    #[rust]
+    scan_spawned: ScanSpawned,
 
     /// The most recent size of the parent.
     #[rust]
@@ -235,6 +240,11 @@ impl Widget for AdaptiveView {
         node.role = a11y_tree::Role::Generic;
     }
 
+    /// Spawns every variant: its `scan:` list, else every template.
+    fn scan(&mut self, cx: &mut Cx, scan: &ScanEvent, scope: &mut Scope) {
+        self.scan_spawned.spawn_templates(cx, scan, scope, self.source.as_object(), self.templates.iter());
+    }
+
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
         self.widget_match_event(cx, event, scope);
         if let Some(active_widget) = self.active_widget.as_mut() {
@@ -257,6 +267,7 @@ impl Widget for AdaptiveView {
         if let Some(active_widget) = self.active_widget.as_mut() {
             active_widget.widget_ref.draw_walk(cx, scope, walk)?;
         }
+        self.scan_spawned.draw(cx, scope);
 
         DrawStep::done()
     }

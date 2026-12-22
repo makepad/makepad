@@ -291,9 +291,13 @@ pub trait Scanner {
 /// Frames drawn before the scan (the first layout and draw settle).
 #[cfg(not(target_arch = "wasm32"))]
 const WARMUP_FRAMES: usize = 2;
-/// Frames drawn after it (spawned content draws, scanners finish).
+/// Frames drawn after it (spawned content draws, scanners finish), counted once no shader compiles.
 #[cfg(not(target_arch = "wasm32"))]
 const SETTLE_FRAMES: usize = 2;
+/// The most frames the run waits for the shaders the scan applied, so a pipeline that never
+/// answers can't keep it from finishing.
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_SHADER_WAIT_FRAMES: usize = 300;
 
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -391,6 +395,8 @@ impl Cx {
         for s in &mut scanners {
             done &= s.step(self, &scan);
         }
+        // the shaders of what the scan spawned reach the GPU a few frames later, and the run waits for them
+        let compiling = !self.draw_shaders.compile_set.is_empty() || self.pipelines_pending() > 0;
         let Some(c) = self.collect.as_mut() else { return };
         scanners.append(&mut c.scanners);
         c.scanners = scanners;
@@ -402,6 +408,7 @@ impl Cx {
                 crate::log!("collect-web: scan at frame {} took {:.2} s", self.collect.as_ref().map_or(0, |c| c.frames), crate::monotonic_seconds() - t);
             }
             Phase::Scanned if done => c.phase = Phase::Settle(0),
+            Phase::Settle(_) if compiling && c.frames < WARMUP_FRAMES + MAX_SHADER_WAIT_FRAMES => c.phase = Phase::Settle(0),
             Phase::Settle(n) if n + 1 >= SETTLE_FRAMES => {
                 c.phase = Phase::Written;
                 self.collect_finish();
