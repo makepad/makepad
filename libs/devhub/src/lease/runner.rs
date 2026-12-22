@@ -26,16 +26,26 @@ impl RunLane {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum VmGpu {
+    #[default]
+    None,
+    Venus,
+    Exclusive,
+}
+
 thread_local! {
-    static LEASE_GPU: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static LEASE_GPU: std::cell::Cell<VmGpu> = const { std::cell::Cell::new(VmGpu::None) };
 }
 
 /// The master's VM GPU grant during the synchronous chain of
 /// [`Runner::lease_start`] callbacks. Runs cannot change it via argv or env.
-pub fn lease_gpu() -> bool { LEASE_GPU.get() }
+pub fn lease_vm_gpu() -> VmGpu { LEASE_GPU.get() }
 
-pub(super) fn start_grant(backend: &dyn Runner, lease: &str, gpu: bool) -> Result<(), String> {
-    struct Restore(bool);
+pub fn lease_gpu() -> bool { lease_vm_gpu() != VmGpu::None }
+
+pub(super) fn start_grant(backend: &dyn Runner, lease: &str, gpu: VmGpu) -> Result<(), String> {
+    struct Restore(VmGpu);
     impl Drop for Restore {
         fn drop(&mut self) { LEASE_GPU.set(self.0); }
     }
@@ -51,6 +61,8 @@ pub struct RunSpec {
     pub cwd: PathBuf,
     pub log: PathBuf,
     pub lane: RunLane,
+    /// A shell inherits the same parking policy as the direct command.
+    pub unattended: bool,
 }
 
 impl RunSpec {
@@ -95,6 +107,9 @@ pub enum RunPoll { Running, Exited(i32) }
 
 pub trait Runner: Send + Sync {
     fn lanes(&self) -> &[RunLane];
+    /// A granted lease may still be preparing its execution environment.
+    /// The client retries the same request without reserving a run number.
+    fn pending(&self, _lease: &str) -> Option<&'static str> { None }
     fn start(&self, spec: &RunSpec) -> Result<RunId, String>;
     fn poll(&self, run: RunId) -> RunPoll;
     fn end(&self, run: RunId, hard: bool);

@@ -1,5 +1,5 @@
-//! devhub, one app: a **node** when the WM names its conf (`MAKEPAD_DEVHUB_NODE_CONF`, the way it
-//! starts the AI Hub), the **master** otherwise.
+//! devhub, one app: the fleet panel on MakepadOS, a **node** when the desktop WM names its conf
+//! (`MAKEPAD_DEVHUB_NODE_CONF`, the way it starts the AI Hub), the **master** otherwise.
 //!
 //! - Master (the user's Mac): the master itself and its menu-bar icon, in one process; the glyph
 //!   (devhub's eye) says idle, busy or needs a look. A click on it drops the fleet panel down
@@ -23,9 +23,10 @@
 //!   console: no window); its conf is `%USERPROFILE%\.makepad\devhub\node.conf` unless the env
 //!   names one.
 //!
-//! - The panel alone (`MAKEPAD_DEVHUB_PANEL=1`): its window and nothing else, no master and no
+//! - The panel alone (MakepadOS or `MAKEPAD_DEVHUB_PANEL=1`): its window and nothing else, no master and no
 //!   tray (a frame grab, CI's smoke test; `DEVHUB_PANEL_DEMO=1` shows its demo fleet);
-//!   `MAKEPAD_DEVHUB_PANEL=card` shows it as the dropdown's card instead.
+//!   `MAKEPAD_DEVHUB_PANEL=card` shows it as the dropdown's card instead. On MakepadOS the JIT
+//!   host already runs the node and this window reads the master at `MAKEPAD_DEVHUB_MASTER`.
 //!
 //! Without the fleet identity (`~/.makepad/fleet`, tools/fleet-identity.md) both serve this
 //! machine's JITs only. `makepad devhub serve [--node <conf>]` runs the same core without a
@@ -337,10 +338,11 @@ enum Alone {
 }
 
 impl Alone {
-    fn from_env(value: Option<&std::ffi::OsStr>) -> Option<Alone> {
-        match value?.to_str()? {
-            "1" => Some(Alone::Window),
-            "card" => Some(Alone::Card),
+    fn from_env(value: Option<&std::ffi::OsStr>, makepad_os: bool) -> Option<Alone> {
+        match value.and_then(std::ffi::OsStr::to_str) {
+            Some("1") => Some(Alone::Window),
+            Some("card") => Some(Alone::Card),
+            _ if makepad_os => Some(Alone::Window),
             _ => None,
         }
     }
@@ -813,7 +815,7 @@ impl MatchEvent for App {
         // the master's menu-bar item's helper: the item, its dropdown and the panel's window,
         // nothing of the master; the panel shows again if it showed (the helper this one replaces
         // goes once it does)
-        if std::env::args().any(|a| a == menu_item::FLAG) {
+        if !cfg!(makepad_os) && std::env::args().any(|a| a == menu_item::FLAG) {
             let host = match menu_item::Host::start() {
                 Ok(host) => host,
                 Err(e) => {
@@ -829,7 +831,7 @@ impl MatchEvent for App {
             self.item_host = Some(host);
             return;
         }
-        if let Some(alone) = Alone::from_env(std::env::var_os("MAKEPAD_DEVHUB_PANEL").as_deref()) {
+        if let Some(alone) = Alone::from_env(std::env::var_os("MAKEPAD_DEVHUB_PANEL").as_deref(), cfg!(makepad_os)) {
             self.panel_only = Some(alone);
             match alone {
                 Alone::Window => self.panel.open(cx, &self.ui),
@@ -893,6 +895,9 @@ impl MatchEvent for App {
         if actions.iter().filter_map(|a| a.as_widget_action()).any(|wa| matches!(wa.cast::<DevhubPanelAction>(), DevhubPanelAction::OpenInWindow)) {
             self.open_in_window(cx);
         }
+        if self.panel_only.is_some() {
+            return;
+        }
         for action in actions {
             match action.as_widget_action().map(|wa| wa.cast::<TasksAction>()) {
                 Some(TasksAction::Quit) => return self.quit_from_view(cx),
@@ -915,11 +920,11 @@ impl MatchEvent for App {
 impl AppMain for App {
     /// the master lives in the menu bar: no Dock icon until its panel window opens
     fn menu_bar_app() -> bool {
-        true
+        !cfg!(makepad_os)
     }
 
     fn outlives_window_manager() -> bool {
-        true
+        !cfg!(makepad_os)
     }
 
     fn script_mod(vm: &mut ScriptVm) -> ScriptValue {
@@ -1057,10 +1062,17 @@ mod tests {
 
     #[test]
     fn the_panel_alone_shows_in_its_window_or_as_the_card() {
-        let from = |v: &str| Alone::from_env(Some(std::ffi::OsStr::new(v)));
+        let from = |v: &str| Alone::from_env(Some(std::ffi::OsStr::new(v)), false);
         assert_eq!(from("1"), Some(Alone::Window));
         assert_eq!(from("card"), Some(Alone::Card));
         assert_eq!(from("0"), None);
-        assert_eq!(Alone::from_env(None), None);
+        assert_eq!(Alone::from_env(None, false), None);
+    }
+
+    #[test]
+    fn makepados_launches_only_the_panel_even_without_an_override() {
+        assert_eq!(Alone::from_env(None, true), Some(Alone::Window));
+        assert_eq!(Alone::from_env(Some(std::ffi::OsStr::new("0")), true), Some(Alone::Window));
+        assert_eq!(Alone::from_env(Some(std::ffi::OsStr::new("card")), true), Some(Alone::Card));
     }
 }

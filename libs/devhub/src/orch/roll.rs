@@ -1103,7 +1103,7 @@ fn push_back_behind(ctx: &Arc<Ctx>, tips: &str, busy: &Arc<Mutex<BTreeSet<String
             continue;
         }
         if user_wm(node) || !busy.lock().unwrap().insert(node.clone()) { continue; }
-        let (ctx, held, node, at) = (ctx.clone(), busy.clone(), node.clone(), at.to_string());
+        let (ctx, held, node, deploy, at) = (ctx.clone(), busy.clone(), node.clone(), deploy.clone(), at.to_string());
         let name = node.clone();
         let busy_push = held.clone();
         let spawned = std::thread::Builder::new().name("devhub-push-back".into()).spawn(move || {
@@ -1115,6 +1115,7 @@ fn push_back_behind(ctx: &Arc<Ctx>, tips: &str, busy: &Arc<Mutex<BTreeSet<String
                 event(&ctx, Sev::Info, format!("update: {node} is back with its deployment at {at}: pushed to the tips"));
             } else {
                 let err = lines.iter().rev().find(|l| l.contains("err")).cloned().unwrap_or_default();
+                if err.contains("apply refused: ") { ctx.leases.refuse_deploy(&node, &deploy); }
                 event(&ctx, Sev::Warn, format!("update: {node} is back with its deployment at {at}: its push to the tips failed: {err}"));
             }
         });
@@ -1230,6 +1231,7 @@ fn roll_node(ctx: &Ctx, node: &str, svc: &str, dirs: &BTreeSet<String>, work: &s
                 // 5 s (a self-contained box whose tree is no fleet deployment: 90 warnings, 11-07)
                 if err.contains("apply refused: ") {
                     event(ctx, Sev::Err, format!("update: {node}'s deployment cannot move to {short}: {err}; no roll moves it until its tree changes (a box whose tree is its own: `devhub node {node} role device` keeps it out of the rolls)"));
+                    ctx.leases.refuse_deploy(node, &c.deploy);
                     return RollEnd::Refused(c.deploy.split(',').next().unwrap_or("").to_string());
                 }
                 if failed.as_deref() != Some(err.as_str()) {

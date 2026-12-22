@@ -4589,10 +4589,20 @@ fn try_run(ctx: &Arc<Ctx>, id: &str, first_call: bool, by: LaunchPath) -> bool {
     true
 }
 
+/// Live tests lease a `makepad run` host. Read their own package before
+/// constructing that command, including for a direct `live start --test`.
+pub(super) fn select_live_source(x: &mut Live, pin: &crate::lease::Pin) -> Result<(), String> {
+    let checkout = x.test && !crate::lease::sched::needs_checkout(&crate::lease::sched::parse_needs(&x.needs))
+        && crate::jit_misses::TestTrees::new(Path::new(&x.tree), pin).reason(&x.app)?.is_some();
+    let src = Src::parse(&x.src).unwrap_or(Src::Overlay);
+    x.src = src.with_checkout(&mut x.needs, checkout)?.as_str().into();
+    Ok(())
+}
+
 /// Places the live job, starts its app, runs until it ends.
 fn run_claimed(ctx: &Arc<Ctx>, claim: Claim, first_call: bool) {
     let id = claim.id();
-    let Some(x) = get(ctx, id) else { return };
+    let Some(mut x) = get(ctx, id) else { return };
     // (a job released meanwhile stays released: its lease wait gives up because of that)
     let fail = |e: String| {
         let mut failed = false;
@@ -4621,6 +4631,7 @@ fn run_claimed(ctx: &Arc<Ctx>, claim: Claim, first_call: bool) {
         // each followed one the worktree lacks at its landed tip, as the lane's runs pin it
         rev.push_str(&crate::nested::absent_sides(&tree));
         let pin = crate::lease::Pin::of_rev(&rev).ok_or("live: missing pin")?;
+        select_live_source(&mut x, &pin)?;
         let (mut changed, deleted) = crate::lease::ship::uncommitted(&tree, &pin)?;
         changed.extend(also_files(&tree, &x.also)?);
         changed.sort();
@@ -4632,7 +4643,8 @@ fn run_claimed(ctx: &Arc<Ctx>, claim: Claim, first_call: bool) {
         Ok(s) => s,
         Err(e) => return fail(e),
     };
-    set(ctx, id, |x| x.rev = rev.clone());
+    // A shadow run must inherit the checkout requirement of this pin.
+    set(ctx, id, |s| { s.rev = rev.clone(); s.src = x.src.clone(); s.needs = x.needs.clone(); });
     // Overlays are keyed by lease lane: each target needs its own source state.
     let (kind, needs) = lease_kind(&x);
     let spec = Spec { since_ms: None, lane: if x.test { format!("live-{id}") } else { x.lane.clone() }, agent: x.agent.clone(), kind, needs: needs.clone(), prio: crate::lease::sched::DEFAULT_PRIO, rev, repo_dir: x.tree.clone(), node: (!x.pin.is_empty()).then(|| x.pin.clone()) };
@@ -7304,6 +7316,9 @@ mod owner_tests {
         let x = crate::state::Live { id: "W1".into(), state: "running".into(), lane: "lane-x".into(), app: "pkg-x".into(), test: true, test_args: args.clone(), needs: "os=linux,gpu=1".into(), node: "box-a".into(), ..Default::default() };
         let call = |needs: &str, pin: &str, avoid: &str| super::answers(&x, "lane-x", "pkg-x", true, false, &args, needs, pin, avoid, "", &[]);
         assert!(call("gpu=1, os=linux", "", ""), "the same needs in another order");
+        let checkout = crate::state::Live { src: "tree".into(), needs: "os=linux,gpu=1,checkout=1".into(), ..x.clone() };
+        assert!(super::suits(&checkout, "gpu=1,os=linux", "", ""), "a package's inferred checkout survives reuse");
+        assert!(!call("gpu=1,os=linux,checkout=1", "", ""), "a checkout request cannot reuse an overlay");
         assert!(!call("os=macos", "", ""), "another OS starts its own session");
         assert!(call("", "", ""), "no placement: the lane's session, wherever it runs");
         assert!(!call("os=linux,gpu=1", "box-b", ""), "another box");
@@ -7571,15 +7586,16 @@ fn act(ctx: &Arc<Ctx>, id: &str, arg: &str, held: Option<&Call<'_>>) -> Result<S
     let t = Instant::now();
     // a grab's file: (node, lease, path under the lease's dir), and every frame the call drew, here
     let (mut png, mut paths) = (None, Vec::new());
-    let mut lines = match arg.split_whitespace().next() {
+    let words: Vec<String> = arg.split_whitespace().map(str::to_string).collect();
+    let mut lines = match words.first().map(String::as_str) {
         _ if fresh_relaunch(arg) && x.test => return Err(format!("{id}: --fresh relaunches an app session: a test session's runs restart on their own")),
         _ if fresh_relaunch(arg) => relaunch(ctx, id, false, true, true)?,
         _ if devhub_relaunch(&x, arg) => relaunch(ctx, id, resend, relaunch_anyway(arg) == Some(true), false)?,
         // a resent relaunch its JIT serves: sent only while an edit still waits for it
         _ if resend && restarts_waiting(&x)? == 0 => relaunch_applied(id, x.pid, 0).into_iter().collect(),
-        // images come from the app's frames, answered by a client on its box (the `cmd`
-        // service has nothing for them): the file stays there, in the lease's tmp
-        Some(verb @ ("grab" | "gseq" | "gq" | "rec")) if !arg.contains(" save") && !arg.contains(" status") => {
+        // A domain has no subprocesses. Its client is here on the master. A desktop
+        // client still writes into its lease's tmp folder for retrieval.
+        Some(verb) if makepad_remote::app::client_side(&words) => {
             let r = running(id).ok_or_else(|| format!("{id}: not running here"))?;
             let pid = x.pid.to_string();
             // the patches installed before the grab is asked for: its frame must show them all
@@ -7589,13 +7605,20 @@ fn act(ctx: &Arc<Ctx>, id: &str, arg: &str, held: Option<&Call<'_>>) -> Result<S
             let waiting = live.as_ref().and_then(|l| l.iter().find_map(|l| num(l, "restart_pending"))).unwrap_or(0);
             // a save not shipped yet or without its verdict: nor does it show that one
             let unpatched = !r.pending.lock().unwrap().files.is_empty() || r.inflight.load(std::sync::atomic::Ordering::SeqCst) || x.patch.as_ref().is_some_and(|p| p.outcome.is_empty());
-            let mut argv = vec!["cargo", "run", "--profile", "host", "-q", "-p", "makepad-run", "--bin", "makepad", "--", "inspect", &pid];
-            argv.extend(arg.split_whitespace());
-            let (code, text) = r.held.output(&argv)?;
-            if code != 0 {
-                return Err(format!("{id}: {arg} on {}: exit {code}: {}", x.node, crate::proto::clean(&text, 300)));
-            }
-            let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+            let domain = ctx.leases.reports(&x.node, "domain-runs");
+            let mut lines = if domain {
+                let client = makepad_remote::Client::routed(&ctl(), &format!("{}:{pid}", x.node));
+                let dir = ctx.repo.join("local/screencap").join(&x.lane);
+                capture_domain(&client, &dir, id, &words, &mut paths)?
+            } else {
+                let mut argv = vec!["cargo", "run", "--profile", "host", "-q", "-p", "makepad-run", "--bin", "makepad", "--", "inspect", &pid];
+                argv.extend(arg.split_whitespace());
+                let (code, text) = r.held.output(&argv)?;
+                if code != 0 {
+                    return Err(format!("{id}: {arg} on {}: exit {code}: {}", x.node, crate::proto::clean(&text, 300)));
+                }
+                text.lines().map(str::to_string).collect()
+            };
             // a grab after a patch is a frame drawn with it: one drawn before is no answer
             // (a stale look sent an agent after a wrong cause for hours, 11-04)
             let drawn = lines.iter().find(|l| l.contains("\"png\"")).and_then(|l| Some((num(l, "frame")?, num(l, "patch")?)));
@@ -7615,7 +7638,8 @@ fn act(ctx: &Arc<Ctx>, id: &str, arg: &str, held: Option<&Call<'_>>) -> Result<S
             if unpatched {
                 lines.insert(0, format!("STALE: a save waits to ship or for its verdict: this frame shows the code before it (`makepad devhub live look {id}` waits for it)"));
             }
-            let files = grab_files(&lines, &r.lease);
+            let files = if domain { Vec::new() } else { grab_files(&lines, &r.lease) };
+            if !paths.is_empty() { lines.push(frames_said(&paths)); }
             if let Some((rel, _)) = files.first() {
                 let drawn = drawn.map_or(String::new(), |(frame, patch)| format!(",\"frame\":{frame},\"patch\":{patch}"));
                 png = Some(format!("{{\"node\":{},\"lease\":{},\"rel\":{}{drawn}}}", json_str(&x.node), json_str(&r.lease), json_str(&format!("tmp/{rel}"))));
@@ -7638,7 +7662,7 @@ fn act(ctx: &Arc<Ctx>, id: &str, arg: &str, held: Option<&Call<'_>>) -> Result<S
         // code (`eval <expr>`, `probe add <hook> <code>`) goes as JSON, as `makepad
         // inspect` sends it: typed, its `=` and `=>` were taken for `key=value` words
         _ if arg.trim_start().starts_with('{') => inspect(&x.node, x.pid, arg)?,
-        _ => inspect(&x.node, x.pid, &makepad_remote::app::typed_line(&arg.split_whitespace().map(str::to_string).collect::<Vec<_>>()))?,
+        _ => inspect(&x.node, x.pid, &makepad_remote::app::typed_line(&words))?,
     };
     if let Some(waited) = held.and_then(|c| c.3.clone()) { lines.insert(0, waited); }
     if arg.starts_with("resume ") {
@@ -7652,11 +7676,56 @@ fn act(ctx: &Arc<Ctx>, id: &str, arg: &str, held: Option<&Call<'_>>) -> Result<S
     Ok(format!("{{\"ms\":{},\"png\":{},\"paths\":[{}],\"lines\":[{}]}}", t.elapsed().as_millis(), png.as_deref().unwrap_or("null"), paths.join(","), lines.iter().map(|l| json_str(l)).collect::<Vec<_>>().join(",")))
 }
 
+/// Only locally chosen file names cross the boundary from an app to the
+/// master's filesystem. Keep O(1) pixel buffers even for a long sequence.
+fn capture_domain(client: &makepad_remote::Client, dir: &Path, id: &str, words: &[String], paths: &mut Vec<PathBuf>) -> Result<Vec<String>, String> {
+    use std::io::Write;
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let mut lines = Vec::new();
+    let mut answer = |l: &str| { lines.push(l.to_string()); true };
+    let failed = if makepad_remote::app::split_args(words).0.first().is_some_and(|s| s == "rec") {
+        let mut argv = words.to_vec();
+        argv.retain(|a| !a.trim_start_matches("--").starts_with("out="));
+        let folder = dir.join(format!("{id}-rec-{}", wall_ms()));
+        std::fs::create_dir(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+        argv.push(format!("out={}", folder.display()));
+        makepad_remote::app::run(client, &argv, &mut answer)
+    } else {
+        let mut had = frame_count(dir, id);
+        makepad_remote::app::run_capture(client, words, &mut |record| {
+            let stamp = num(&record.json, "frame").zip(num(&record.json, "patch"));
+            loop {
+                let path = frame_paths(dir, id, had, &[stamp]).pop().unwrap();
+                had += 1;
+                let mut file = match std::fs::File::create_new(&path) {
+                    Ok(file) => file,
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(format!("{}: {e}", path.display())),
+                };
+                if let Err(e) = file.write_all(&record.bytes) {
+                    drop(file);
+                    let _ = std::fs::remove_file(&path);
+                    return Err(format!("{}: {e}", path.display()));
+                }
+                paths.push(path.clone());
+                return Ok(path);
+            }
+        }, &mut answer)
+    }.map_err(|e| format!("{id}: {e}"))?;
+    if failed { return Err(format!("{id}: {}", lines.join(" | "))); }
+    Ok(lines)
+}
+
+fn frame_count(dir: &Path, id: &str) -> usize {
+    let prefix = format!("{id}-");
+    std::fs::read_dir(dir).map(|d| d.flatten().filter(|e| e.file_name().to_string_lossy().starts_with(&prefix)).count()).unwrap_or(0)
+}
+
 /// Copies the frames a call drew ([`grab_files`]) off the lease's tmp dir into the lane's
 /// `local/screencap/<lane>/`, named as a look's frames are ([`frame_paths`]): their paths here.
 fn fetch_frames(ctx: &Ctx, x: &Live, lease: &str, files: &[(String, Option<(u64, u64)>)]) -> Result<Vec<PathBuf>, String> {
     let dir = ctx.repo.join("local/screencap").join(&x.lane);
-    let had = std::fs::read_dir(&dir).map(|d| d.flatten().filter(|e| e.file_name().to_string_lossy().starts_with(&format!("{}-", x.id))).count()).unwrap_or(0);
+    let had = frame_count(&dir, &x.id);
     let drawn: Vec<Option<(u64, u64)>> = files.iter().map(|(_, d)| *d).collect();
     let mut got = Vec::new();
     for ((rel, _), path) in files.iter().zip(frame_paths(&dir, &x.id, had, &drawn)) {
@@ -7821,7 +7890,13 @@ fn no_frame(x: &Live) -> String {
     format!("{} {}{note}{again}", x.id, x.state)
 }
 
-fn look(ctx: &Arc<Ctx>, id: &str, timeout: &str) -> Result<String, String> {
+fn look(ctx: &Arc<Ctx>, id: &str, arg: &str) -> Result<String, String> {
+    // A client without the master's filesystem can request this one
+    // freshly captured image. No caller path is ever opened.
+    let (timeout, inline) = match arg {
+        "--image" => ("", true),
+        _ => arg.strip_suffix(" --image").map_or((arg, false), |t| (t, true)),
+    };
     let mut held = call(ctx, id)?;
     let mut x = get(ctx, id).ok_or_else(|| format!("no live job {id}"))?;
     if x.test { return Err(format!("{id} runs tests: live wait {id} verdict")); }
@@ -7837,7 +7912,16 @@ fn look(ctx: &Arc<Ctx>, id: &str, timeout: &str) -> Result<String, String> {
     let Some(path) = v.get("paths").and_then(Value::as_arr).and_then(|p| p.first()).and_then(Value::as_str).map(PathBuf::from) else {
         return Err(format!("the grab brought no file here: {}", lines.as_arr().unwrap_or(&[]).iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" | ")));
     };
-    Ok(with_room(format!("{{\"live\":{},\"path\":{},\"lines\":{}}}", crate::state::live_value(&x).to_json(), json_str(&path.to_string_lossy()), lines.to_json()), room_of(&held)))
+    let mut answer = format!(r#"{{"live":{},"path":{},"lines":{}"#, crate::state::live_value(&x).to_json(), json_str(&path.to_string_lossy()), lines.to_json());
+    if inline {
+        let png = std::fs::read(path).map_err(|e| format!("{id}: read captured frame: {e}"))?;
+        if !png.starts_with(b"\x89PNG\r\n\x1a\n") { return Err(format!("{id}: the captured frame is not a PNG")); }
+        answer.push_str(",\"png\":\"");
+        answer.push_str(&makepad_network::digest::base64_encode(&png));
+        answer.push('"');
+    }
+    answer.push('}');
+    Ok(with_room(answer, room_of(&held)))
 }
 
 /// Shared by the CLI and the master; source and visibility settings belong to devhub.
@@ -7917,14 +8001,18 @@ fn answers(x: &Live, lane: &str, app: &str, test: bool, offline: bool, test_args
 /// avoids them too). One with needs takes a session asked with the same. (A session started with
 /// `--node` was replaced by the lane's next `test --live`, which named none, 11-17.)
 fn suits(x: &Live, needs: &str, pin: &str, avoid: &str) -> bool {
-    let set = |s: &str| {
-        let mut n = crate::lease::sched::parse_needs(s);
-        n.sort();
-        n
+    let same_needs = || {
+        let mut asked = crate::lease::sched::parse_needs(needs);
+        let mut held = crate::lease::sched::parse_needs(&x.needs);
+        // A caller need not repeat a checkout inferred from the package.
+        if !asked.iter().any(|(k, _)| k == "checkout") { held.retain(|(k, _)| k != "checkout"); }
+        asked.sort();
+        held.sort();
+        asked == held
     };
     let at = if x.node.is_empty() { x.pin.as_str() } else { x.node.as_str() };
     let own = crate::lease::sched::avoid_list(&x.avoid);
-    (needs.is_empty() || set(&x.needs) == set(needs))
+    (needs.is_empty() || same_needs())
         && (pin.is_empty() || at == pin)
         && crate::lease::sched::avoid_list(avoid).iter().all(|a| a != at && (!x.node.is_empty() || own.contains(a)))
 }
@@ -8006,7 +8094,7 @@ fn serve_with(ctx: &Arc<Ctx>, line: &str, say: &dyn Fn(&str), launch: &dyn Fn(&A
             }
             // a registry name (`calculator`) runs as its package (`makepad-app-calculator`)
             let app = if test { app } else { makepad_app_registry::find(&app).map_or(app, |e| e.package.to_string()) };
-            if app.is_empty() || app.starts_with('-') || !app.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+            if !crate::proto::valid_package(&app) {
                 return Err(format!("live: `{app}` is not a package name"));
             }
             if !Path::new(&tree).join(".git").exists() {

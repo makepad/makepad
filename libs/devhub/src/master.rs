@@ -1,4 +1,5 @@
-//! The master role: the user's Mac. It listens on nothing but its local control socket. It dials
+//! The master serves a local control socket and, if enabled, the same
+//! services over FleetTrust to explicitly authorized controllers. It dials
 //! the node hubs (seeds, then what they gossip), routes inspect to their JITs through the remote
 //! hub's `route` (the same router as `makepad inspect <host>:<app>`), and merges every node's
 //! records with the Mac's own JITs into one feed and the inbox.
@@ -6,6 +7,8 @@
 //! Control socket services: the hub's `route` and `hosts`, plus `watch` (all records, every
 //! machine), `ps` (this Mac), `reply` (this Mac's JITs; a node's through `route <node> reply`).
 //! Leases: `lease beat release leases nodes node-dev linspect` ([`crate::lease::master`]).
+
+mod control;
 
 use crate::inbox::Inbox;
 use crate::local::Local;
@@ -375,7 +378,7 @@ impl Master {
             }),
         );
         let hub = Hub::new(&Hosts::default());
-        if let Some(t) = trust {
+        if let Some(t) = trust.clone() {
             hub.set_fleet(Arc::new(move |addr: &str| t.dial(addr)));
         }
         hub.sync(&seeds());
@@ -634,6 +637,16 @@ impl Master {
         #[cfg(feature = "checkout")]
         let live_gate = crate::orch::live::StartupGate::arm();
         crate::node::listen_control(&ep)?;
+        // An unavailable or misconfigured network listener leaves local
+        // control and the landing train running.
+        let remote = control::Listener::configured().and_then(|listener| {
+            let Some(listener) = listener else { return Ok(()) };
+            listener.start(trust.as_deref().ok_or("DevHub control needs a fleet identity")?, &ep)
+        });
+        if let Err(why) = remote {
+            eprintln!("devhub: {why}, local control only");
+            on_record(&hub_record(name, "", 0, "control", Sev::Err, why, String::new()));
+        }
         // only now: what these do asks for leases on the control socket
         #[cfg(feature = "checkout")]
         crate::orch::go();
@@ -661,8 +674,8 @@ impl Master {
                 })
                 .collect()
         }), crate::lease::master::Pace::FLEET);
-        let (leases, pins) = (m.leases.clone(), m.leases.clone());
-        crate::sync::start_autosync(proto::control_socket(), Box::new(move |node: &str, why: Option<String>| leases.update_waits(node, "deployment", why)), Arc::new(move |node: &str| pins.update_pin(node)));
+        let (leases, pins, refusals) = (m.leases.clone(), m.leases.clone(), m.leases.clone());
+        crate::sync::start_autosync(proto::control_socket(), Box::new(move |node: &str, why: Option<String>| leases.update_waits(node, "deployment", why)), Arc::new(move |node: &str| pins.update_pin(node)), Box::new(move |node: &str, at: &str| refusals.refuse_deploy(node, at)));
         Ok(m)
     }
 

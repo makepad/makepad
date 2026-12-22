@@ -16,7 +16,7 @@
 use super::leg::{Held, Spec};
 use super::{age, Ctx};
 use crate::cli::ask;
-use crate::lease::{CostClass, Kind, Priority, Src};
+use crate::lease::{ship, CostClass, Kind, Priority, Src};
 use crate::proto::{wall_ms, Record, Sev};
 use crate::state::{Job, JobPanic};
 use makepad_remote::json_str;
@@ -552,7 +552,7 @@ pub(super) fn ship_snap(ctx: &Ctx, held: &Held, snap: &str) -> Result<String, St
     let source = r.first().and_then(|l| makepad_strict_json::parse(l.as_bytes()).ok()).and_then(|v| v.get("source").and_then(|s| s.as_str()).map(str::to_string)).unwrap_or_default();
     // it runs what was submitted, or not at all: on the pin the master granted
     if let Some(v) = &manifest {
-        let want = snap_source(v, ctx.leases.rev_of(&held.id).as_deref(), &changed, &deleted);
+        let want = snap_source(v, ctx.leases.rev_of(&held.id).as_deref(), &entries, &deleted);
         if !source.is_empty() && source != want {
             return Err(format!("{}: took source {source}, snapshot {snap} is {want}: its files differ on the box", held.node));
         }
@@ -561,18 +561,25 @@ pub(super) fn ship_snap(ctx: &Ctx, held: &Held, snap: &str) -> Result<String, St
 }
 
 /// The source id ([`crate::lease::ship::source_id`]) a box's tree has once a snapshot (its
-/// `manifest`, its `changed` and `deleted` paths) shipped on top of the pin its lease runs at:
+/// `manifest`, its `entries` and `deleted` paths) shipped on top of the pin its lease runs at:
 /// `granted`, the master's `--rev` for the lease, else the manifest's own. The master pins the
 /// followed nested repositories beside the asked pin's halves ([`beside_absent`]), so the lease's
 /// pin can name a nested repository the snapshot's rev does not, or another commit of it: every
 /// worktree run of a lane whose makepad side lacked a landing in makepad/apps was refused as
 /// "its files differ on the box" (11-22).
-fn snap_source(manifest: &Value, granted: Option<&str>, changed: &[String], deleted: &[String]) -> String {
-    let hashes: std::collections::BTreeMap<&str, &str> = manifest.get("changed").and_then(|a| a.as_arr()).unwrap_or(&[]).iter().filter_map(|x| Some((x.get("path")?.as_str()?, x.get("hash")?.as_str()?))).collect();
-    let files: Vec<(String, String)> = changed.iter().map(|p| (p.clone(), hashes.get(p.as_str()).unwrap_or(&"").to_string())).collect();
+fn snap_source(manifest: &Value, granted: Option<&str>, entries: &[ship::Entry], deleted: &[String]) -> String {
+    let records: BTreeMap<_, _> = manifest.get("changed").and_then(Value::as_arr).unwrap_or(&[]).iter()
+        .filter_map(|x| Some((x.get("path")?.as_str()?, x))).collect();
+    let files: Vec<_> = entries.iter().map(|entry| {
+        let record = records.get(entry.path.as_str());
+        let hash = record.and_then(|r| r.get("hash")?.as_str()).unwrap_or_default();
+        // Old manifests kept the mode only on the snapshot's saved file.
+        let exec = record.and_then(|r| r.get("exec")?.as_bool()).unwrap_or(entry.exec);
+        (entry.path.clone(), ship::source_hash(hash.to_string(), exec))
+    }).collect();
     let rev = granted.or_else(|| manifest.get("rev").and_then(|r| r.as_str()));
     let pin = rev.and_then(crate::lease::Pin::of_rev).map_or(String::new(), |p| p.key());
-    crate::lease::ship::source_id(&pin, &files, deleted)
+    ship::source_id(&pin, &files, deleted)
 }
 
 /// The pause before work whose box was lost under it `lost` times in a row is placed again: 2 s,
@@ -1612,31 +1619,23 @@ pub(super) fn copy_snapshot(ctx: &Ctx, tree: &std::path::Path, rev: String, chan
             std::fs::create_dir_all(p).map_err(|e| format!("{}: {e}", p.display()))?;
         }
         let m = std::fs::symlink_metadata(&src).map_err(|e| format!("{}: {e}", src.display()))?;
-        let hash = if m.file_type().is_symlink() {
+        let (hash, size, exec) = if m.file_type().is_symlink() {
             let target = std::fs::read_link(&src).map_err(|e| e.to_string())?;
             #[cfg(unix)]
             std::os::unix::fs::symlink(&target, &dst).map_err(|e| format!("{}: {e}", dst.display()))?;
-            hex(&makepad_network::digest::sha256_hash(target.to_string_lossy().as_bytes()))
+            (ship::blob_hash(target.to_string_lossy().as_bytes()), m.len(), false)
         } else {
             // the bytes and the mtime they were written at (a file saved meanwhile goes as it was read)
-            let (bytes, mtime_us, _) = crate::lease::ship::read_stable(&src).map_err(|e| format!("{}: {e}", src.display()))?;
-            std::fs::write(&dst, &bytes).map_err(|e| format!("{}: {e}", dst.display()))?;
-            let f = std::fs::OpenOptions::new().write(true).open(&dst).map_err(|e| e.to_string())?;
-            let _ = f.set_modified(std::time::UNIX_EPOCH + Duration::from_micros(mtime_us));
-            let _ = f.set_permissions(m.permissions());
-            hex(&makepad_network::digest::sha256_hash(&bytes))
+            let (bytes, _, exec) = ship::snapshot_file(&src, &dst).map_err(|e| format!("{}: {e}", src.display()))?;
+            (ship::blob_hash(&bytes), bytes.len() as u64, exec)
         };
-        man.push(format!("{{\"path\":{},\"hash\":\"{hash}\",\"size\":{}}}", json_str(rel), m.len()));
+        man.push(format!("{{\"path\":{},\"hash\":\"{hash}\",\"size\":{size},\"exec\":{exec}}}", json_str(rel)));
     }
     let pin = crate::lease::Pin::of_rev(&rev).ok_or("snapshot: no pin")?;
     let bases = crate::lease::ship::bases_json(tree, &pin, &changed.iter().chain(&deleted).cloned().collect::<Vec<_>>())?;
     let manifest = format!("{{\"bases\":{bases},\"rev\":{},\"tree\":{},\"changed\":[{}],\"deleted\":[{}]}}", json_str(&rev), json_str(&tree.to_string_lossy()), man.join(","), deleted.iter().map(|p| json_str(p)).collect::<Vec<_>>().join(","));
     std::fs::write(dir.join("manifest.json"), manifest).map_err(|e| e.to_string())?;
     Ok((rev, snap, (changed.len() + deleted.len()) as u32))
-}
-
-fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
 /// A job command that is a devhub command (`makepad devhub test <lane> ..`, past an `env` prefix,
@@ -1719,9 +1718,6 @@ fn submit(ctx: &Ctx, json: &str) -> Result<String, String> {
     let mut notes = Vec::new();
     // where each job's lane came from (`--lane`, DEVHUB_LANE or the worktree), said as it queues
     let mut lane_from = Vec::new();
-    // the commits read for a JIT test's `test-tree`, once per submission: the pinned ones, else
-    // the worktree's HEADs
-    let mut pair = None;
     for (i, r) in reqs.iter().enumerate() {
         let fields: &[(String, Value)] = match r { Value::Obj(pairs) => pairs, _ => &[] };
         if let Some(field) = fields.iter().map(|(k, _)| k.as_str()).find(|k| !JOB_FIELDS.contains(k)) {
@@ -1759,20 +1755,7 @@ fn submit(ctx: &Ctx, json: &str) -> Result<String, String> {
         }
         lane_from.push(s(r, "lane_from"));
         let prio = r.get("prio").and_then(|p| p.as_i64()).unwrap_or(crate::lease::sched::DEFAULT_PRIO as i64) as i32;
-        let mut src = Src::for_run(Kind::parse(&kind).unwrap(), &cmd, r.get("tree").and_then(|v| v.as_bool()).unwrap_or(false), false);
-        // a JIT test of a package whose tests read the checkout itself (cargo on it, its history)
-        // takes the lane's tree, as `devhub test` gives it: an overlay's tree is one only the JIT
-        // process reads (a batch's app-run test failed there, 11-08)
-        if src == Src::Overlay && crate::jit_misses::tested_package(&cmd).is_some() {
-            if pair.is_none() {
-                let rev = s(&v, "rev");
-                pair = Some(match crate::lease::Pin::of_rev(&rev) { Some(pin) => pin.pair(), None => super::ci::head_pair(&tree).map_err(|e| format!("job submit: {e}"))? });
-            }
-            if let Some(line) = crate::jit_misses::test_tree_of(&tree, pair.as_ref().unwrap(), &cmd).map_err(|e| format!("job {}: {e}", i + 1))? {
-                notes.push(format!("job {}: {line}", i + 1));
-                src = Src::Tree;
-            }
-        }
+        let src = Src::for_run(Kind::parse(&kind).unwrap(), &cmd, r.get("tree").and_then(|v| v.as_bool()).unwrap_or(false), false);
         let cwd = s(r, "cwd");
         if !cwd.is_empty() && (std::path::Path::new(&cwd).is_absolute() || cwd.contains(char::is_whitespace) || std::path::Path::new(&cwd).components().any(|c| matches!(c, std::path::Component::ParentDir))) { return Err("job cwd must be a relative directory without spaces".into()); }
         // (a file of the lane's `local/` the job does not ship: its box would find nothing)
@@ -1796,22 +1779,11 @@ fn submit(ctx: &Ctx, json: &str) -> Result<String, String> {
         if !gap.is_empty() { notes.push(format!("job {}: {gap}", i + 1)); }
         jobs.push(Job { cwd, holder, shadow, windows, priority: priority.as_str().into(), loader: s(r, "loader"), src: src.as_str().into(), cost: cost.as_str().into(), est_min, cores, ram_gb, whole, hand_in, class: s(r, "class"), kind, needs: s(r, "needs"), node_pref: s(r, "node"), series: s(r, "series"), prio, repo_dir: tree.to_string_lossy().into_owned(), lane, agent: s(r, "agent"), cmd, after: list(r, "after"), state: "queued".into(), ..Default::default() });
     }
-    for (i, j) in jobs.iter().enumerate() {
-        let mut req = crate::lease::sched::Req::new(&j.lane, Kind::parse(&j.kind).unwrap());
-        req.needs = crate::lease::sched::parse_needs(&j.needs);
-        req.node = (!j.node_pref.is_empty()).then(|| j.node_pref.clone());
-        req.master = true;
-        configure_request(&mut req, j);
-        req.check_series().map_err(|e| format!("job {}: {e}", i + 1))?;
-        req.normalize_kind();
-        if let Some(never) = ctx.leases.never_places(&req) { return Err(format!("job {}: no box could ever take it: {never}", i + 1)); }
-        if let Some(narrow) = ctx.leases.narrow_places(&req) { notes.push(format!("job {}: {narrow}", i + 1)); }
-    }
     // the base and the snapshot: one for the whole request
     let lane = jobs[0].lane.clone();
     let main_checkout = crate::lease::ship::is_main_checkout(&tree);
     let mut left_out = 0;
-    let (rev, snap, files) = match s(&v, "rev") {
+    let (rev, changed, deleted) = match s(&v, "rev") {
         r if r.is_empty() && !list(&v, "also").is_empty() => {
             let (rev, mut changed, mut deleted) = dirty_set(ctx, &tree, &lane)?;
             if main_checkout && !v.get("with_uncommitted").and_then(Value::as_bool).unwrap_or(false) { left_out = changed.len() + deleted.len(); changed.clear(); deleted.clear(); }
@@ -1823,14 +1795,14 @@ fn submit(ctx: &Ctx, json: &str) -> Result<String, String> {
                 changed.extend(entries.into_iter().map(|e| e.path).filter(|p| !crate::lease::ship::never_ships_named(p)));
             }
             changed.sort(); changed.dedup();
-            copy_snapshot(ctx, &tree, rev, changed, deleted)?
+            (rev, changed, deleted)
         }
         r if r.is_empty() && main_checkout && !v.get("with_uncommitted").and_then(|b| b.as_bool()).unwrap_or(false) => {
             let (rev, changed, deleted) = dirty_set(ctx, &tree, &lane)?;
             left_out = changed.len() + deleted.len();
-            (rev, String::new(), 0)
+            (rev, Vec::new(), Vec::new())
         }
-        r if r.is_empty() => snapshot(ctx, &tree, &lane)?,
+        r if r.is_empty() => dirty_set(ctx, &tree, &lane)?,
         // `--rev` with DEVHUB_ALSO: the commits alone, with only the named files they do not track
         r if !list(&v, "also").is_empty() => {
             let rev = crate::lease::client::pin_lane_rev(&tree, &r, &lane, Some(&|w: &str, head: Option<&str>| paired_main(ctx, w, head).map(|(main, _)| main)), Some(&|name: &str, w: &str, head: &str| paired_side(ctx, name, w, head).map(|(side, _)| side)))?;
@@ -1846,11 +1818,40 @@ fn submit(ctx: &Ctx, json: &str) -> Result<String, String> {
             named.sort(); named.dedup();
             let tracked = crate::lease::ship::tracked_at_pin(&tree, &pin, &named)?;
             if !tracked.is_empty() { return Err(crate::lease::ship::also_with_rev(&tracked, &r)); }
-            copy_snapshot(ctx, &tree, rev, named, Vec::new())?
+            (rev, named, Vec::new())
         }
-        r => (crate::lease::client::pin_lane_rev(&tree, &r, &lane, Some(&|w: &str, head: Option<&str>| paired_main(ctx, w, head).map(|(main, _)| main)), Some(&|name: &str, w: &str, head: &str| paired_side(ctx, name, w, head).map(|(side, _)| side)))?, String::new(), 0),
+        r => (crate::lease::client::pin_lane_rev(&tree, &r, &lane, Some(&|w: &str, head: Option<&str>| paired_main(ctx, w, head).map(|(main, _)| main)), Some(&|name: &str, w: &str, head: &str| paired_side(ctx, name, w, head).map(|(side, _)| side)))?, Vec::new(), Vec::new()),
     };
     whole_pair(ctx, &rev)?;
+    // Test metadata belongs to the exact pin we ship, including nested
+    // repositories. Check placement before allocating a snapshot on disk.
+    let pin = crate::lease::Pin::of_rev(&rev).ok_or("job submit: missing pin")?;
+    let mut tests = crate::jit_misses::TestTrees::new(&tree, &pin);
+    for (i, j) in jobs.iter_mut().enumerate() {
+        let reason = tests.for_command(&j.cmd).map_err(|e| format!("job {}: {e}", i + 1))?;
+        let src = Src::parse(&j.src).unwrap().with_checkout(&mut j.needs, reason.is_some()).map_err(|e| format!("job {}: {e}", i + 1))?;
+        j.src = src.as_str().into();
+        if let Some(line) = reason { notes.push(format!("job {}: {line}", i + 1)); }
+        let mut req = crate::lease::sched::Req::new(&j.lane, Kind::parse(&j.kind).unwrap());
+        req.needs = crate::lease::sched::parse_needs(&j.needs);
+        // A tree/overlay comparison would queue an overlay with no valid placement.
+        if j.shadow && crate::lease::sched::needs_checkout(&req.needs) {
+            j.shadow = false;
+            notes.push(format!("job {}: checkout=1 precludes an overlay shadow", i + 1));
+        }
+        req.node = (!j.node_pref.is_empty()).then(|| j.node_pref.clone());
+        req.master = true;
+        configure_request(&mut req, j);
+        req.check_series().map_err(|e| format!("job {}: {e}", i + 1))?;
+        req.normalize_kind();
+        if let Some(never) = ctx.leases.never_places(&req) { return Err(format!("job {}: no box could ever take it: {never}", i + 1)); }
+        if let Some(narrow) = ctx.leases.narrow_places(&req) { notes.push(format!("job {}: {narrow}", i + 1)); }
+    }
+    let (rev, snap, files) = if changed.is_empty() && deleted.is_empty() && list(&v, "also").is_empty() {
+        (rev, String::new(), 0)
+    } else {
+        copy_snapshot(ctx, &tree, rev, changed, deleted)?
+    };
     let (changed, deleted) = if snap.is_empty() { Default::default() } else { snap_paths(ctx, &snap)? };
     let list = |v: &[String]| v.iter().map(|p| json_str(p)).collect::<Vec<_>>().join(",");
     let made = ctx.store.try_update(|d| -> Result<(String, Vec<Job>), String> {
@@ -2541,6 +2542,24 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_source_uses_recorded_modes_and_legacy_snapshot_files() {
+        let hash = ship::blob_hash(b"same");
+        let snapshot = |exec: Option<bool>| {
+            let mut record = vec![("path", s("run")), ("hash", s(hash.clone()))];
+            if let Some(exec) = exec { record.push(("exec", Value::Bool(exec))); }
+            obj(vec![("changed", Value::Arr(vec![obj(record)]))])
+        };
+        let entry = |exec| [ship::Entry { path: "run".into(), size: 4, mtime_us: 0, exec, link: None }];
+        let plain = ship::source_id("", &[("run".to_string(), hash.clone())], &[]);
+        let executable = ship::source_id("", &[("run".to_string(), ship::source_hash(hash.clone(), true))], &[]);
+        assert_ne!(plain, executable);
+        assert_eq!(snap_source(&snapshot(None), None, &entry(false), &[]), plain);
+        assert_eq!(snap_source(&snapshot(None), None, &entry(true), &[]), executable);
+        assert_eq!(snap_source(&snapshot(Some(true)), None, &entry(false), &[]), executable);
+        assert_eq!(snap_source(&snapshot(Some(false)), None, &entry(true), &[]), plain);
+    }
+
+    #[test]
     fn a_submit_snapshots_the_worktree_and_batches_order_by_deps() {
         let c = Arc::new(ctx("a"));
         let tree = c.repo.clone();
@@ -2572,15 +2591,18 @@ mod tests {
         // snapshot's own rev where the master has none (11-22: every worktree run was refused)
         let v = makepad_strict_json::parse(man.as_bytes()).unwrap();
         let (changed, deleted) = snap_paths(&c, "S1").unwrap();
+        let mut entries = Vec::new();
+        for p in &changed { ship::entries(&dir.join("files"), p, &mut entries).unwrap(); }
+        assert!(v.get("changed").unwrap().as_arr().unwrap().iter().all(|f| f.get("exec") == Some(&Value::Bool(false))));
         let granted = format!("rc-t@{head},commercial=rc-t@{chead},extra=main@{}", "e".repeat(40));
         let pin = |rev: &str| crate::lease::Pin::of_rev(rev).unwrap().key();
         let hash = |p: &str| v.get("changed").and_then(|a| a.as_arr()).unwrap().iter().find(|x| x.get("path").and_then(|q| q.as_str()) == Some(p)).and_then(|x| x.get("hash")?.as_str()).unwrap().to_string();
         let files = |new: &str| changed.iter().map(|p| (p.clone(), if p == "new.rs" { new.to_string() } else { hash(p) })).collect::<Vec<_>>();
         let n = hash("new.rs");
         let on_box = crate::lease::ship::source_id(&pin(&granted), &files(&n), &deleted);
-        assert_eq!(snap_source(&v, Some(&granted), &changed, &deleted), on_box, "the granted pin's");
-        assert_eq!(snap_source(&v, None, &changed, &deleted), crate::lease::ship::source_id(&pin(&format!("rc-t@{head},commercial=rc-t@{chead}")), &files(&n), &deleted), "the snapshot's own rev's");
-        assert_ne!(snap_source(&v, Some(&granted), &changed, &deleted), crate::lease::ship::source_id(&pin(&granted), &files("x"), &deleted), "a file the box has otherwise differs");
+        assert_eq!(snap_source(&v, Some(&granted), &entries, &deleted), on_box, "the granted pin's");
+        assert_eq!(snap_source(&v, None, &entries, &deleted), crate::lease::ship::source_id(&pin(&format!("rc-t@{head},commercial=rc-t@{chead}")), &files(&n), &deleted), "the snapshot's own rev's");
+        assert_ne!(snap_source(&v, Some(&granted), &entries, &deleted), crate::lease::ship::source_id(&pin(&granted), &files("x"), &deleted), "a file the box has otherwise differs");
         assert_eq!(c.store.read(|d| d.jobs[2].after.clone()), vec!["J1".to_string(), "J2".to_string()]);
         // the commits alone with a rev; one naming only the makepad side gets the nested
         // commercial HEAD too (a commercial package was missing from the overlay without it)
@@ -2656,6 +2678,7 @@ mod tests {
     #[test]
     fn a_jit_test_whose_package_reads_the_checkout_runs_in_the_tree() {
         let c = ctx("test-tree");
+        c.store.update(|d| d.devhub_shadow = true).unwrap();
         let tree = c.repo.clone();
         for (dir, manifest) in [("libs/a", "[package]\nname = \"pkg-a\"\n[package.metadata.makepad]\ntest-tree = \"its tests run cargo on the checkout\"\n"), ("libs/b", "[package]\nname = \"pkg-b\"\n")] {
             std::fs::create_dir_all(tree.join(dir)).unwrap();
@@ -2663,7 +2686,7 @@ mod tests {
         }
         g(&tree, &["add", "."]);
         g(&tree, &["commit", "-q", "-m", "packages"]);
-        let job = |cmd: &[&str]| format!("{{\"kind\":\"test\",\"needs\":\"arch=x64\",\"lane\":\"lane1\",\"agent\":\"a\",\"cmd\":[{}],\"after\":[]}}", cmd.iter().map(|w| json_str(w)).collect::<Vec<_>>().join(","));
+        let job = |cmd: &[&str]| format!("{{\"kind\":\"test\",\"needs\":\"arch=x64\",\"lane\":\"lane1\",\"agent\":\"a\",\"cmd\":[{}],\"after\":[],\"shadow\":true}}", cmd.iter().map(|w| json_str(w)).collect::<Vec<_>>().join(","));
         let native = |cmd: &[&str]| job(cmd).replace("\"after\"", "\"native\":\"a baseline\",\"after\"");
         let r = submit_line(&c, "", false, &[
             job(&["env", "CARGO_INCREMENTAL=0", "makepad", "test", "-p", "pkg-a", "--release", "--", "one"]),
@@ -2676,8 +2699,48 @@ mod tests {
         // profile the JIT run named (a checked cargo build would be a second copy of target/)
         assert!(r.contains("job 3: --native: `env CARGO_INCREMENTAL=0 cargo test --release -p pkg-b --test t -- one` in the lane's tree"), "{r}");
         assert_eq!(c.store.read(|d| d.jobs.iter().map(|j| j.src.clone()).collect::<Vec<_>>()), ["tree", "overlay", "tree"]);
+        assert_eq!(c.store.read(|d| d.jobs.iter().map(|j| j.needs.clone()).collect::<Vec<_>>()),
+            ["arch=x64,checkout=1", "arch=x64", "arch=x64"]);
+        assert_eq!(c.store.read(|d| d.jobs.iter().map(|j| j.shadow).collect::<Vec<_>>()), [false, true, false]);
         let refused = submit_line(&c, "", false, &[native(&["makepad", "run", "app"])]).unwrap_err();
         assert!(refused.contains("job 1: --native runs a cargo command in the lane's tree: `makepad run` has no cargo form"), "{refused}");
+        let home = c.repo.parent().unwrap().to_path_buf();
+        drop(c);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn checkout_tests_follow_the_nested_pin_for_jobs_and_live() {
+        let c = ctx("nested-checkout");
+        let apps = c.repo.join("apps/apps");
+        repo(&apps, "rc-t");
+        let manifest = apps.join("Cargo.toml");
+        let package = "[package]\nname = \"nested-demo\"\n";
+        std::fs::write(&manifest, format!("{package}[package.metadata.makepad]\ntest-tree = \"reads history\"\n")).unwrap();
+        g(&apps, &["add", "Cargo.toml"]);
+        g(&apps, &["commit", "-q", "-m", "reads history"]);
+        let rev = format!("rc-t@{},commercial=rc-t@{},apps=rc-t@{}", g(&c.repo, &["rev-parse", "HEAD"]),
+            g(&c.repo.join("apps/commercial"), &["rev-parse", "HEAD"]), g(&apps, &["rev-parse", "HEAD"]));
+        std::fs::write(&manifest, package).unwrap();
+        g(&apps, &["commit", "-qam", "independent of history"]);
+        let jobs = [
+            r#"{"kind":"test","lane":"lane1","tree":true,"cmd":["makepad","test","nested-demo"]}"#.into(),
+            r#"{"kind":"test","lane":"lane1","native":"baseline","cmd":["makepad","test","nested-demo"]}"#.into(),
+            r#"{"kind":"test","lane":"lane1","native":"baseline","cmd":["cargo","test","-p","nested-demo"]}"#.into(),
+        ];
+        let reply = submit_line(&c, &rev, false, &jobs).unwrap();
+        assert!(reply.contains("reads history"), "{reply}");
+        assert_eq!(c.store.read(|d| d.jobs.iter().map(|j| (j.src.clone(), j.needs.clone())).collect::<Vec<_>>()),
+            vec![("tree".to_string(), "checkout=1".to_string()); 3]);
+        let pin = crate::lease::Pin::of_rev(&rev).unwrap();
+        let live = |pin: &crate::lease::Pin| {
+            let mut session = crate::state::Live { test: true, app: "nested-demo".into(), tree: c.repo.to_string_lossy().into_owned(),
+                src: "overlay".into(), needs: "os=linux".into(), ..Default::default() };
+            super::super::live::select_live_source(&mut session, pin).unwrap();
+            (session.src, session.needs)
+        };
+        assert_eq!(live(&pin), ("tree".into(), "os=linux,checkout=1".into()));
+        assert_eq!(live(&pin.with("apps", &g(&apps, &["rev-parse", "HEAD"]))), ("overlay".into(), "os=linux".into()));
         let home = c.repo.parent().unwrap().to_path_buf();
         drop(c);
         let _ = std::fs::remove_dir_all(&home);

@@ -22,7 +22,8 @@ makepad-strict-json = { workspace = true }
 
 [lints.rust]
 # `cfg(relax)`: tests/menu_bar_item.rs runs under the JIT (`makepad test`) only
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(relax)"] }
+# `cfg(makepad_os)`: the WM opens the panel as a client of the fleet master.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(relax)", "cfg(makepad_os)"] }
 
 [package.metadata.makepad.macos-tests]
 "test:menu_bar_item" = "the menu-bar item's helper drops its panel down, answers its menu, a replaced one too, opens the panel's window, and its successor takes the panel and the item over"

@@ -24,6 +24,7 @@ pub mod dockbuild;
 pub mod arm;
 pub mod ci;
 pub mod ci_status;
+mod checkout;
 pub mod cli;
 pub mod fuzz;
 pub mod group;
@@ -52,7 +53,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// The control services of the jobs (`cli` talks to them).
-pub const SERVICES: [&str; 16] = ["overlay-shadow", "lane", "job", "live", "show", "verify", "jitlegs", "warm", "after", "allapps", "upstream", "dockbuild", "push", "state", "ci", "master"];
+pub const SERVICES: [&str; 17] = ["checkout", "overlay-shadow", "lane", "job", "live", "show", "verify", "jitlegs", "warm", "after", "allapps", "upstream", "dockbuild", "push", "state", "ci", "master"];
 
 /// What every job has: the state, the leases, the checkout the master serves.
 pub struct Ctx {
@@ -321,6 +322,7 @@ pub fn on_record(r: &crate::proto::Record) {
 
 fn serve(ctx: &Arc<Ctx>, svc: &str, line: &str, out: &mut Vec<String>) {
     let r = match svc {
+        "checkout" => checkout::serve(ctx, line),
         "overlay-shadow" => crate::lease::shadow::serve(ctx, line),
         "lane" => lane::serve(ctx, line),
         "job" => job::serve(ctx, line),

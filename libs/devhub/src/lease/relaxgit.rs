@@ -375,7 +375,7 @@ pub fn finish(work: &Path, dir: &Path, pin: &Pin, staged: &Path, shipped: &[Stri
         for p in old.iter().filter(|p| !keep.contains(p.as_str())) { std::fs::remove_file(staged.join(p)).map_err(io)?; }
         prune_empty(staged)?;
     }
-    Ok(super::ship::source_in(&dir, &pin.key(), shipped, deleted))
+    Ok(super::ship::source_from_stage(&dir, staged, &pin.key(), shipped, deleted))
 }
 
 fn hash(bytes: &[u8]) -> String { makepad_network::digest::sha256_hash(bytes)[..8].iter().map(|b| format!("{b:02x}")).collect() }
@@ -463,7 +463,7 @@ fn status_of(pin: &Pin, dir: &Path, out: &mut Vec<String>) -> Result<(), String>
                 blob.extend_from_slice(&bytes);
                 let meta = std::fs::symlink_metadata(dir.join(p)).map_err(io)?;
                 #[cfg(unix)]
-                let executable = { use std::os::unix::fs::PermissionsExt; meta.permissions().mode() & 0o111 != 0 };
+                let executable = super::ship::is_exec(&meta);
                 #[cfg(not(unix))]
                 let executable = old.is_some_and(|(mode, _)| *mode == 0o100755);
                 let mode = if meta.file_type().is_symlink() { 0o120000 } else if executable { 0o100755 } else { 0o100644 };

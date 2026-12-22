@@ -1175,6 +1175,7 @@ impl Train {
         let result = self.store().update(|d| { d.land = vals; d.land_next = d.land_next.max(next); });
         // Retain exactly the durable live view; older completed entries are in history.jsonl.
         *list = self.store.read(|d| d.land.iter().filter_map(|v| Entry::parse(&v.to_json())).collect());
+        if result.is_ok() { self.store.notify("land", "queue"); }
         result
     }
     fn event(&self, sev: Sev, line: String, detail: &[String]) {
@@ -1228,10 +1229,26 @@ impl Train {
                 self.refused(&positional, &sides, rest[at + 1..].join(" "));
                 out.push("{\"ok\":1}".into());
             }
-            ["wait", target] => {
-                let entries = self.st.lock().unwrap();
-                let last = self.last_land.lock().unwrap();
-                match wait_entry(&entries, target, last.get(*target), (self.clock)()) {
+            ["wait", target] | ["wait", target, "change"] => {
+                // A remote shell has no local state files to watch. Subscribe
+                // before reading and pin the selected entry across the wait.
+                let pending = (w.len() == 3).then(|| {
+                    let signal = self.store.subscribe("land", &["queue"]);
+                    let seen = signal.generation();
+                    (signal, seen)
+                });
+                let answer = |target: &str| {
+                    let entries = self.st.lock().unwrap();
+                    let last = self.last_land.lock().unwrap();
+                    wait_entry(&entries, target, last.get(target), (self.clock)()).cloned()
+                };
+                match answer(target).and_then(|entry| {
+                    if let Some((signal, seen)) = pending.filter(|_| !entry.state.finished()) {
+                        signal.wait(seen, Duration::from_secs(30));
+                        return answer(&entry.id.to_string());
+                    }
+                    Ok(entry)
+                }) {
                     Ok(entry) => out.push(entry.to_json()),
                     Err(why) => err(out, &why),
                 }
@@ -3813,9 +3830,14 @@ mod tests {
         assert!(restarted[0].contains("no hand-in of rc-y is pending; the newest, #2, landed"), "a restart clears the last call");
         t2.serve("wait 2", &mut restarted);
         assert_eq!(Entry::parse(&restarted[1]), Some(st("rc-y")), "the printed ID still returns its landing after a restart");
+        t2.serve("wait 2 change", &mut restarted);
+        assert_eq!(Entry::parse(&restarted[2]), Some(st("rc-y")));
+        let signal = t2.store.subscribe("land", &["queue"]);
+        let seen = signal.generation();
         // numbers are never reused: the newest entry gone (dropped or trimmed), the next is still new
         t2.st.lock().unwrap().retain(|e| e.id != 5);
         t2.save(&mut t2.st.lock().unwrap()).unwrap();
+        assert_ne!(signal.generation(), seen);
         let t3 = train(&home, &r, exe, events.clone());
         t3.load();
         assert_eq!(t3.st.lock().unwrap().iter().map(|e| e.id).max(), Some(4));

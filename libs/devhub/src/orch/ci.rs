@@ -442,7 +442,7 @@ pub fn krate(tree: &Tree, manifest: &str) -> Option<Krate> {
             }
         }
     }
-    let test_tree = doc.get_path(&["package", "metadata", "makepad", "test-tree"]).and_then(Toml::as_str).map(str::to_string);
+    let test_tree = test_tree_reason(&doc);
     let native_tests = doc.get_path(&["package", "metadata", "makepad", "native-tests"]).and_then(Toml::as_table)
         .map(|t| t.iter().filter_map(|(target, why)| Some((target.clone(), why.as_str()?.to_string()))).collect()).unwrap_or_default();
     let audio_tests = doc.get_path(&["package", "metadata", "makepad", "audio-tests"]).and_then(Toml::as_table)
@@ -474,6 +474,19 @@ fn skipped(package: &str, dir: &str) -> bool {
 /// Every package in the tree; a duplicate name keeps the shorter directory.
 pub fn package_dirs(tree: &Tree) -> BTreeMap<String, String> {
     package_dirs_of(&manifests(tree))
+}
+
+fn test_tree_reason(doc: &makepad_toml_parser::TomlDocument) -> Option<String> {
+    doc.get_path(&["package", "metadata", "makepad", "test-tree"]).and_then(Toml::as_str).map(str::to_string)
+}
+
+/// Read placement metadata once per pin, using the same package as `krate`
+/// without walking every tracked file for each package's targets.
+pub(crate) fn test_tree_reasons(tree: &Tree) -> BTreeMap<String, String> {
+    let docs = manifests(tree);
+    package_dirs_of(&docs).into_iter().filter_map(|(name, dir)| {
+        Some((name, test_tree_reason(docs.get(dir.as_str())?)?))
+    }).collect()
 }
 
 pub(super) fn manifests(tree: &Tree) -> BTreeMap<&str, makepad_toml_parser::TomlDocument> {

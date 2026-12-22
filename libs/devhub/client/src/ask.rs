@@ -27,10 +27,52 @@ pub fn user_at(mut names: impl Iterator<Item = String>, terminal: bool) -> Resul
     Ok(())
 }
 
-pub fn control() -> Result<Client, String> {
-    let c = Client::new(Target::Unix(proto::control_socket()), "observe");
+pub use makepad_devhub_conf::MASTER_ENV;
+
+pub fn configured_master() -> bool {
+    std::env::var_os(MASTER_ENV).is_some_and(|s| !s.is_empty())
+}
+
+fn master_address(value: Option<&std::ffi::OsStr>, resident: bool) -> Result<Option<std::net::SocketAddr>, String> {
+    let Some(value) = value else {
+        return if resident { Err(format!("set {MASTER_ENV} to the DevHub master's LAN address and port")) }
+            else { Ok(None) };
+    };
+    let addr: std::net::SocketAddr = value.to_str().and_then(|v| v.trim().parse().ok())
+        .ok_or_else(|| format!("{MASTER_ENV} needs an IP address and port"))?;
+    if addr.port() == 0 || !makepad_network::fleet::lan::is_lan_peer(addr.ip()) {
+        return Err(format!("{MASTER_ENV} needs a private address and nonzero port"));
+    }
+    if resident && addr.is_ipv6() {
+        return Err(format!("{MASTER_ENV} needs an IPv4 address and port for MakepadOS"));
+    }
+    Ok(Some(addr))
+}
+
+/// Connect a reader without recording an agent heartbeat. A configured
+/// remote is authoritative, even if it is unreachable or refuses access.
+pub fn control_named(name: &str) -> Result<Client, String> {
+    let address = master_address(std::env::var_os(MASTER_ENV).as_deref(), cfg!(makepad_os))?;
+    let target = match address {
+        #[cfg(not(target_arch = "wasm32"))]
+        Some(addr) => Target::Tcp(addr.to_string(), std::sync::Arc::new(crate::fleet::Control)),
+        #[cfg(target_arch = "wasm32")]
+        Some(_) => return Err("DevHub TCP control needs a native client".into()),
+        None => Target::Unix(proto::control_socket()),
+    };
+    let c = Client::new(target, name);
     c.set_ping_limit(CONTROL_PING_LIMIT);
-    c.conn().map_err(|e| format!("no devhub master at {} (connect: {e}); `makepad devhub master start` starts one", proto::control_socket().display()))?;
+    c.conn().map_err(|e| match address {
+        Some(addr) if matches!(e, makepad_remote::link::Error::Refused(..)) =>
+            format!("DevHub master at {addr} refused control: {e}"),
+        Some(addr) => format!("no devhub master at {addr} (connect: {e})"),
+        None => format!("no devhub master at {} (connect: {e}); `makepad devhub master start` starts one", proto::control_socket().display()),
+    })?;
+    Ok(c)
+}
+
+pub fn control() -> Result<Client, String> {
+    let c = control_named("observe")?;
     agent_seen(&c);
     Ok(c)
 }
@@ -87,7 +129,7 @@ pub fn agent_seen(c: &Client) {
     if !agent_seen_due(*said, now) || !has(c, "agent-seen") { return; }
     *said = Some(now);
     drop(said);
-    let _ = ask_lines(c, None, "agent-seen", &format!("agent-seen {agent}"));
+    let _ = ask_lines(c, None, "agent-seen", &format!("agent-seen {agent}"), None);
 }
 
 fn agent_seen_due(last: Option<std::time::Instant>, now: std::time::Instant) -> bool {
@@ -119,7 +161,7 @@ pub fn said_line(l: &str) -> Option<(String, bool)> {
 /// Sends one line to a lines service and collects the answer.
 pub fn ask(c: &Client, target: Option<&str>, service: &str, line: &str) -> Result<Vec<String>, String> {
     if service != "agent-seen" { agent_seen(c); }
-    ask_lines(c, target, service, line).map_err(|e| older(target, service, box_link(target, e)))
+    ask_lines(c, target, service, line, None).map_err(|e| older(target, service, box_link(target, e)))
 }
 
 /// A routed ask's error, saying whose link it was: an ask of another box goes over the master's
@@ -144,29 +186,44 @@ pub fn older(target: Option<&str>, service: &str, e: String) -> String {
     }
 }
 
-fn ask_lines(c: &Client, target: Option<&str>, service: &str, line: &str) -> Result<Vec<String>, String> {
-    let mut got = Vec::new();
-    match target {
-        Some(t) => {
-            hub::ask(c, t, service, "", line, &mut |l| {
-                got.push(l.to_string());
-                true
-            })?;
+/// Stop waiting on this channel when the command is interrupted. Already
+/// accepted jobs survive a disconnected caller and have their own cancel verb.
+pub fn ask_cancel(c: &Client, target: Option<&str>, service: &str, line: &str, cancelled: &dyn Fn() -> bool)
+    -> Result<Vec<String>, String> {
+    if cancelled() { return Err(CANCELLED.into()); }
+    if service != "agent-seen" { agent_seen(c); }
+    ask_lines(c, target, service, line, Some(cancelled)).map_err(|e| older(target, service, box_link(target, e)))
+}
+
+const CANCELLED: &str = "stopped waiting for DevHub, accepted jobs may still be running";
+
+fn ask_lines(c: &Client, target: Option<&str>, service: &str, line: &str, cancelled: Option<&dyn Fn() -> bool>)
+    -> Result<Vec<String>, String> {
+    if let Some(t) = target {
+        let mut got = Vec::new();
+        let mut collect = |l: &str| { got.push(l.to_string()); true };
+        if let Some(stop) = cancelled {
+            hub::ask_while(c, t, service, "", line, &mut collect, &|| !stop())?.ok_or(CANCELLED)?;
+        } else {
+            hub::ask(c, t, service, "", line, &mut collect)?;
         }
-        None => {
-            let ch = c.open(service, "").map_err(|e| e.to_string())?;
-            ch.send(line.as_bytes().to_vec()).map_err(|e| format!("link lost: {e}"))?;
-            got = answer_of(|| loop {
-                if service != "agent-seen" { agent_seen(c); }
-                match ch.recv_timeout(Duration::from_secs(60)) {
-                    Ok(event) => break Some(event),
-                    Err(true) => continue,
-                    Err(false) => break None,
-                }
-            })?;
-        }
+        return Ok(got);
     }
-    Ok(got)
+    let ch = c.open(service, "").map_err(|e| e.to_string())?;
+    if cancelled.is_some_and(|stop| stop()) { return Err(CANCELLED.into()); }
+    ch.send(line.as_bytes().to_vec()).map_err(|e| format!("link lost: {e}"))?;
+    let wait = if cancelled.is_some() { Duration::from_millis(100) } else { Duration::from_secs(60) };
+    answer_of(|| loop {
+        if cancelled.is_some_and(|stop| stop()) {
+            return Some(makepad_remote::Event::Closed(makepad_remote::conn::CLOSE_NORMAL, CANCELLED.into()));
+        }
+        if service != "agent-seen" { agent_seen(c); }
+        match ch.recv_timeout(wait) {
+            Ok(event) => return Some(event),
+            Err(true) => continue,
+            Err(false) => return None,
+        }
+    })
 }
 
 /// The answer lines of one request, as its channel delivers them: what a service says while it
@@ -205,6 +262,32 @@ pub fn has(c: &Client, service: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_control_is_explicit_and_never_falls_back_to_another_master() {
+        assert_eq!(master_address(None, false), Ok(None));
+        assert!(master_address(None, true).unwrap_err().contains(MASTER_ENV));
+        for raw in ["", " ", "host", "127.0.0.1:0", "0.0.0.0:4000", "192.0.2.1:4000"] {
+            for resident in [true, false] {
+                assert!(master_address(Some(raw.as_ref()), resident).is_err(), "{raw}");
+            }
+        }
+        let v4 = "127.0.0.1:4000";
+        for resident in [true, false] {
+            assert_eq!(master_address(Some(v4.as_ref()), resident), Ok(Some(v4.parse().unwrap())));
+        }
+        let v6 = "[::1]:4000";
+        assert_eq!(master_address(Some(v6.as_ref()), false), Ok(Some(v6.parse().unwrap())));
+        assert_eq!(master_address(Some(v6.as_ref()), true).unwrap_err(),
+            format!("{MASTER_ENV} needs an IPv4 address and port for MakepadOS"));
+    }
+
+    #[test]
+    fn cancelling_before_submission_never_connects() {
+        let c = Client::new(Target::Dialer(std::sync::Arc::new(|| panic!("unexpected dial"))), "shell");
+        assert_eq!(ask_cancel(&c, None, "job", "list", &|| true).unwrap_err(), CANCELLED);
+        assert_eq!(ask_cancel(&c, Some("worker"), "ps", "ps", &|| true).unwrap_err(), CANCELLED);
+    }
 
     #[test]
     fn an_agents_calls_say_it_is_there_once_a_minute() {

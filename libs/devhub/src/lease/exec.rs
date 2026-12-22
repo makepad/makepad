@@ -37,7 +37,7 @@ use super::caps::{self, LeaseConf};
 use super::disk::{self, Guard, Live, Roots};
 #[cfg(feature = "checkout")]
 use super::runner::process;
-use super::runner::{runner, source_sink, start_grant, ProcessRunner, RunId, RunLane, RunPoll, RunSpec, Runner};
+use super::runner::{runner, source_sink, start_grant, ProcessRunner, RunId, RunLane, RunPoll, RunSpec, Runner, VmGpu};
 use super::{Kind, Src};
 use crate::local::Publish;
 use crate::os;
@@ -681,30 +681,23 @@ fn job_makepad(bin: &Path, jit: Option<&Path>, work: &Path, unattended: bool) ->
     let io = |e: std::io::Error| format!("{}: {e}", bin.display());
     let _ = std::fs::remove_dir_all(bin);
     std::fs::create_dir_all(bin).map_err(io)?;
-    let manifest = work.join("Cargo.toml");
     #[cfg(unix)]
     {
-        let quote = |p: &Path| format!("'{}'", p.to_string_lossy().replace('\'', "'\\''"));
-        let manifest = quote(&manifest);
-        cargo_makepad(bin, &manifest)?;
-        if let (Some(jit), false) = (jit, unattended) {
-            std::os::unix::fs::symlink(jit, bin.join("makepad")).map_err(io)?;
-            return remote_client(bin);
-        }
         use std::os::unix::fs::PermissionsExt as _;
-        let exec = match jit {
-            Some(jit) => format!("exec {}", quote(jit)),
-            None => format!("exec cargo run --profile host -q --manifest-path {manifest} -p makepad-run --bin makepad --"),
-        };
-        // a lease nobody attends ([`super::nobody_attends`]): a script's `makepad run` never parks
-        let unattended = if unattended { format!("if [ \"$1\" = run ]; then shift; {exec} run --unattended \"$@\"; fi\n") } else { String::new() };
-        let script = bin.join("makepad");
-        std::fs::write(&script, format!("#!/bin/sh\n{unattended}{exec} \"$@\"\n")).map_err(io)?;
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).map_err(io)?;
-        remote_client(bin)
+        for (name, text) in shell_commands(bin, jit, work, unattended) {
+            let script = bin.join(name);
+            if let ("makepad", Some(jit), false) = (name, jit, unattended) {
+                std::os::unix::fs::symlink(jit, script).map_err(io)?;
+            } else {
+                std::fs::write(&script, text).map_err(io)?;
+                std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).map_err(io)?;
+            }
+        }
+        Ok(())
     }
     #[cfg(windows)]
     {
+        let manifest = work.join("Cargo.toml");
         // Cargo looks for cargo-makepad.exe here, so a .cmd cannot provide the subcommand.
         // (a .cmd cannot drop its first word from %* safely: a script's run there is attended, and
         // a lease nobody attends ends it once it has gone quiet after its panic)
@@ -719,13 +712,23 @@ fn job_makepad(bin: &Path, jit: Option<&Path>, work: &Path, unattended: bool) ->
     }
 }
 
-#[cfg(unix)]
-fn cargo_makepad(bin: &Path, quoted_manifest: &str) -> Result<(), String> {
-    use std::os::unix::fs::PermissionsExt as _;
-    let script = bin.join("cargo-makepad");
-    let io = |e: std::io::Error| format!("{}: {e}", script.display());
-    std::fs::write(&script, format!("#!/bin/sh\nexec cargo run --profile host -q --manifest-path {quoted_manifest} -p cargo-makepad -- \"$@\"\n")).map_err(io)?;
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).map_err(io)
+/// POSIX commands for one lease. Use the paths seen by the executing
+/// shell, which can differ from the host paths on a Linux build guest.
+pub fn shell_commands(bin: &Path, jit: Option<&Path>, work: &Path, unattended: bool) -> [(&'static str, String); 3] {
+    let quote = |p: &Path| format!("'{}'", p.to_string_lossy().replace('\'', "'\\''"));
+    let manifest = quote(&work.join("Cargo.toml"));
+    let makepad = quote(&bin.join("makepad"));
+    let cargo = format!("exec cargo run --profile host -q --manifest-path {manifest}");
+    let exec = match jit {
+        Some(jit) => format!("exec {}", quote(jit)),
+        None => format!("{cargo} -p makepad-run --bin makepad --"),
+    };
+    let run = if unattended { format!("if [ \"$1\" = run ]; then shift; {exec} run --unattended \"$@\"; fi\n") } else { String::new() };
+    [
+        ("makepad", format!("#!/bin/sh\n{run}{exec} \"$@\"\n")),
+        ("cargo-makepad", format!("#!/bin/sh\n{cargo} -p cargo-makepad -- \"$@\"\n")),
+        ("makepad-remote", format!("#!/bin/sh\nexec {makepad} run makepad-remote -- \"$@\"\n")),
+    ]
 }
 
 /// The installed subcommand and Cargo bin directory when Cargo searches it ahead of the run's PATH.
@@ -737,17 +740,6 @@ fn cargo_makepad_shadow(cmd: &std::process::Command, dir: &Path) -> Option<(Path
     if env("PATH").is_some_and(|path| std::env::split_paths(path).any(|entry| entry == cargo_bin)) { return None; }
     let installed = cargo_bin.join("cargo-makepad");
     installed.is_file().then_some((installed, cargo_bin))
-}
-
-/// The run's `makepad-remote` in `bin`, on its `makepad` there ([`job_makepad`]).
-#[cfg(unix)]
-fn remote_client(bin: &Path) -> Result<(), String> {
-    use std::os::unix::fs::PermissionsExt as _;
-    let script = bin.join("makepad-remote");
-    let makepad = format!("'{}'", bin.join("makepad").to_string_lossy().replace('\'', "'\\''"));
-    let io = |e: std::io::Error| format!("{}: {e}", script.display());
-    std::fs::write(&script, format!("#!/bin/sh\nexec {makepad} run makepad-remote -- \"$@\"\n")).map_err(io)?;
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).map_err(io)
 }
 
 /// A lease's JIT builds ([`Exec::jit_step`]) are its processes, watched and ended as its runs are,
@@ -790,7 +782,7 @@ impl LoaderLook {
 
 struct Lease {
     run_lane: RunLane,
-    vm_gpu: bool,
+    vm_gpu: VmGpu,
     transfer: Option<Arc<Mutex<super::ship::EmbeddedShip>>>,
     id: String,
     /// when it started here (wall ms; 0 for one a hub took back from a ledger that did not say):
@@ -1029,7 +1021,8 @@ impl Lease {
         let warms = self.warms.as_deref().map_or(String::new(), |lane| format!(",\"warms\":{}", json_str(lane)));
         let warms = match self.run_lane {
             RunLane::Process => warms,
-            RunLane::Vm if self.vm_gpu => format!("{warms},\"run_lane\":\"vm\",\"vm_gpu\":true"),
+            RunLane::Vm if self.vm_gpu == VmGpu::Venus => format!("{warms},\"run_lane\":\"vm\",\"vm_gpu\":true"),
+            RunLane::Vm if self.vm_gpu == VmGpu::Exclusive => format!("{warms},\"run_lane\":\"vm\",\"vm_gpu\":\"exclusive\""),
             lane => format!("{warms},\"run_lane\":\"{}\"", lane.as_str()),
         };
         format!("{{{resolution}\"id\":{},\"started_ms\":{},\"lane\":{}{warms},\"kind\":\"{}\",\"src\":\"{}\",\"loader\":{},\"cost\":{{\"cores\":{},\"ram_gb\":{},\"ram_max_gb\":{},\"weighed_gb\":{},\"peak_gb\":{},\"jit_jobs\":{},\"threads\":{},\"pool_cores\":{},\"call_cores\":{}}},\"memory_end\":{},\"live\":{},\"priority\":\"{}\",\"idle\":{},\"rest\":{},\"grant_cores\":{},\"peak_ram_bytes\":{},\"store_cpu_s\":{},\"held_bytes\":{},\"first_run\":{},\"rustc\":{},\"toolchain_own\":{},\"shipped\":{},\"phases\":{},\"pin\":{},\"overlay\":[{}],\"source\":\"{source}\",\"fresh_put\":[{}],\"fresh_gone\":[{}],\"inputs\":[{}],\"groups\":[{}],\"runs\":[{}],{}", json_str(&self.id), self.started_ms, json_str(&self.lane), self.kind.as_str(), self.src.as_str(), self.loader.as_deref().map_or("null".into(), json_str), self.cost.cores, self.cost.ram_gb, self.ram_max_gb.map_or("null".into(), |g| g.to_string()), self.weighed_gb, self.peak_gb.map_or("null".into(), |g| g.to_string()), self.jit_jobs.map_or("null".into(), |j| j.to_string()), self.threads.map_or("null".into(), |j| j.to_string()), self.pool_cores.map_or("null".into(), |n| n.to_string()), self.call_cores.map_or("null".into(), |n| n.to_string()), self.memory_end.as_deref().map_or("null".into(), json_str), self.live, self.priority.as_str(), self.idle, self.rest, self.grant_cores.map_or("null".into(), |n| n.to_string()), self.peak_ram_bytes.map_or("null".into(), |n| n.to_string()), self.store_cpu_s, self.held_bytes.map_or("null".into(), |n| n.to_string()), json_str(&self.first_run), json_str(&self.rustc), self.toolchain_own, self.shipped, self.phases.json(), self.pin.as_deref().map_or("null".into(), json_str), self.overlay.iter().map(|p| json_str(p)).collect::<Vec<_>>().join(","), self.fresh_put.iter().map(|p| json_str(p)).collect::<Vec<_>>().join(","), self.fresh_gone.iter().map(|p| json_str(p)).collect::<Vec<_>>().join(","), self.inputs.iter().map(|h| json_str(h)).collect::<Vec<_>>().join(","), self.groups.iter().map(|(g, s)| format!("[{g},{s}]")).collect::<Vec<_>>().join(","), runs.join(","), &a[1..])
@@ -1059,7 +1052,13 @@ impl Lease {
         let cost = lease_cost(&v, kind);
         Some(Lease {
             run_lane,
-            vm_gpu: run_lane == RunLane::Vm && v.get("vm_gpu").and_then(|x| x.as_bool()) == Some(true),
+            vm_gpu: match v.get("vm_gpu") {
+                None => VmGpu::None,
+                Some(x) if x.as_bool() == Some(false) => VmGpu::None,
+                Some(x) if run_lane == RunLane::Vm && x.as_bool() == Some(true) => VmGpu::Venus,
+                Some(x) if run_lane == RunLane::Vm && x.as_str() == Some("exclusive") => VmGpu::Exclusive,
+                _ => return None,
+            },
             transfer: None,
             id: s(&v, "id")?,
             started_ms: n(&v, "started_ms"),
@@ -2929,7 +2928,18 @@ impl Exec {
         let mut c = caps::measure(&self.machine, &self.conf(), apply);
         self.note_temps(&mut c);
         c.tree = self.tree_key();
-        if crate::embed::has_hardware_source() { return c; }
+        if crate::embed::has_hardware_source() {
+            if c.vm_pool.is_some() {
+                // A guest has no process group. Its dirty pages already count
+                // against the reservation. Keep the last idle floor while
+                // leases run, and always report the current free RAM.
+                let idle = self.leases.try_lock().is_ok_and(|leases| leases.is_empty());
+                let mut last = self.last_resident_gb.lock().unwrap();
+                if idle || *last == 0.0 { *last = c.ram_resident_gb; }
+                c.ram_resident_gb = last.min(c.ram_resident_gb);
+            }
+            return c;
+        }
         c.ram_resident_gb = self.resident_gb();
         c.deploy = self.deploy_key();
         if let Some((pct, wait)) = self.looked_cpu() {
@@ -3504,13 +3514,23 @@ impl Exec {
         }
         if run_lane != RunLane::Process && kind == Kind::Timed { return err("lease-start: timed runs require native hardware"); }
         let Some(backend) = runner(run_lane) else { return err(format!("lease-start: no {} runner", run_lane.as_str())) };
-        let vm_gpu = run_lane == RunLane::Vm && super::sched::vm_gpu_need(kind, ["gpu", "vulkan"].into_iter().filter_map(|k| {
-            let need = v.get("needs")?.get(k)?;
-            let value = need.as_str().or_else(|| {
-                (need.as_bool() == Some(true) || super::num(need) == Some(1.0)).then_some("1")
-            })?;
-            Some((k, value))
-        }));
+        let needs = v.get("needs");
+        if let Some(mode) = needs.and_then(|n| n.get("vm-gpu")) {
+            if run_lane != RunLane::Vm || !mode.as_str().is_some_and(|s| {
+                s.eq_ignore_ascii_case("venus") || s.eq_ignore_ascii_case("exclusive")
+            }) {
+                return err("lease-start: vm-gpu requires a VM and either venus or exclusive");
+            }
+        }
+        let vm_gpu = if run_lane == RunLane::Vm {
+            super::sched::vm_gpu_need(kind, ["gpu", "vulkan", "vm-gpu"].into_iter().filter_map(|k| {
+                let need = needs?.get(k)?;
+                let value = need.as_str().or_else(|| {
+                    (need.as_bool() == Some(true) || super::num(need).is_some_and(|n| n > 0.0)).then_some("1")
+                })?;
+                Some((k, value))
+            }))
+        } else { VmGpu::None };
         let src = match s("src").as_str() { "" | "tree" => Src::Tree, "overlay" => Src::Overlay, _ => return err("lease-start: src is tree or overlay") };
         let rev = v.get("rev").filter(|r| r.get("makepad").is_some());
         let git_pin = v.get("needs").and_then(|n| n.get("git-pin"));
@@ -3694,7 +3714,7 @@ impl Exec {
         // made here, as every dir its environment names: a gate job that wrote its script into it
         // found none and exited 127 before its first step (J14641/J14642, 11-14); its end takes
         // it again when nothing was kept in it
-        let artifacts = test_artifacts(&target, &id);
+        let artifacts = if run_lane == RunLane::Vm { tmp.join("artifacts") } else { test_artifacts(&target, &id) };
         for d in [&keep, &work, &target, &artifacts] {
             if let Err(e) = std::fs::create_dir_all(d) {
                 #[cfg(feature = "checkout")]
@@ -3981,7 +4001,6 @@ impl Exec {
             None => false,
             Some(v) => match v.as_bool() { Some(b) => b, None => return err("lease-run: offline must be a bool") },
         };
-        if offline && !cfg!(target_os = "linux") { return err(format!("offline runs need Linux network namespaces; this box is {}", std::env::consts::OS)); }
         let request_id = options.as_ref().and_then(|v| v.get("request_id")).and_then(|v| v.as_str()).unwrap_or("").to_string();
         let Some(raw) = b64_decode(b64) else { return err("lease-run: argv is not base64") };
         let argv: Vec<String> = raw.split(|b| *b == 0).map(|a| String::from_utf8_lossy(a).into_owned()).collect();
@@ -3999,6 +4018,16 @@ impl Exec {
         let mut leases = self.leases.lock().unwrap();
         if self.restarting.load(Ordering::Acquire) { return err(format!("restarting: {}'s hub restarts for its self-update; try again", self.machine)); }
         let Some(l) = leases.get_mut(id) else { return err(format!("no lease {id} on {}", self.machine)) };
+        if offline {
+            match l.run_lane {
+                // A build VM has no network device and its vsock proxy denies all egress.
+                RunLane::Vm => {}
+                RunLane::Domain => return err("lease-run: an offline job needs a network-isolated VM"),
+                RunLane::Process if !cfg!(target_os = "linux") =>
+                    return err(format!("offline runs need Linux network namespaces; this box is {}", std::env::consts::OS)),
+                RunLane::Process => {}
+            }
+        }
         if let Some(r) = l.runs.iter().find(|r| !request_id.is_empty() && r.request == request_id) {
             self.save(l);
             return format!("{{\"run\":{},\"n\":{}}}", r.pid, r.n);
@@ -4027,14 +4056,22 @@ impl Exec {
             else if let Some((k, v)) = w.split_once('=') { run_env.push((k.to_string(), v.to_string())); }
         }
         if l.run_lane != RunLane::Process {
-            if offline { return err("lease-run: this runner cannot enforce offline network namespaces"); }
             if l.loader.is_some() { return err("lease-run: this runner cannot load a process JIT"); }
             if l.transfer.is_some() && l.pin.is_some() && !l.shipped { return err("ship-done must seal the lease source before a run"); }
-            let argv = match l.run_lane {
-                RunLane::Domain => super::loaders::cargo_run_args(cmd).map_or_else(|| cmd.to_vec(), |args| {
+            if let Some(reason) = runner(l.run_lane).and_then(|b| b.pending(id)) {
+                return format!("{{\"pending\":{}}}", json_str(reason));
+            }
+            let unattended = super::nobody_attends(l.kind, l.priority, l.live, &l.lane);
+            let argv = if l.run_lane == RunLane::Domain {
+                super::loaders::cargo_run_args(cmd).map_or_else(|| cmd.to_vec(), |args| {
                     std::iter::once("makepad".into()).chain(args.iter().cloned()).collect()
-                }),
-                _ => cmd.to_vec(),
+                })
+            } else {
+                // A Linux guest builds the CLI from the same pinned tree as its job.
+                let argv = super::loaders::cargo_form(cmd.to_vec());
+                if unattended {
+                    super::loaders::unattended_run(argv)
+                } else { argv }
             };
             let n = l.next_run();
             let log = l.tmp.join(format!("run-{n}.log"));
@@ -4044,7 +4081,7 @@ impl Exec {
             env.retain(|(k, _)| !matches!(k.as_str(), "DEVHUB_SOURCE_ID" | "DEVHUB_TOLD"));
             env.push(("DEVHUB_TOLD".into(), l.tmp.join(crate::lease::TOLD_FILE).to_string_lossy().into_owned()));
             env.push(("DEVHUB_SOURCE_ID".into(), l.source.clone()));
-            let spec = RunSpec { lease: id.into(), run: n, argv, env, cwd: rel.to_path_buf(), log, lane: l.run_lane };
+            let spec = RunSpec { lease: id.into(), run: n, argv, env, cwd: rel.to_path_buf(), log, lane: l.run_lane, unattended };
             return match self.start_embedded(l, spec, &request_id, detachable) {
                 Ok(pid) => format!("{{\"run\":{pid},\"n\":{n}}}"),
                 Err(e) => err(format!("lease-run {id}: {e}")),
@@ -6089,26 +6126,27 @@ impl Exec {
     }
 
     /// `input-have` / `input-put` ([`super::ship::input_put`]): a job input the lease's runs read,
-    /// kept on the box by its hash while a lease names it; the lease names the ones it took, so
-    /// none goes under it, and the last one's end removes it ([`Self::inputs_unnamed`]).
+    /// kept on the box by its hash while a lease names it. VM leases keep
+    /// their own archive under the lease root and expand it inside Linux.
     /// `input-home`: a held one copied afresh as the lease's own app home ([`super::ship::input_home`]).
     fn input(&self, word: &str, rest: &str) -> String {
         let (id, rest) = rest.split_once(' ').unwrap_or((rest, ""));
         let hash = rest.split_whitespace().next().unwrap_or("");
         if !super::ship::is_hash(hash) { return err(format!("{word}: bad hash `{hash}`")); }
         // named before the look: a reclaim never takes it between the look and the run
-        let tmp = match self.leases.lock().unwrap().get_mut(id) {
+        let (tmp, lane) = match self.leases.lock().unwrap().get_mut(id) {
             Some(l) => {
-                if !l.inputs.iter().any(|h| h == hash) {
+                if l.run_lane != RunLane::Vm && !l.inputs.iter().any(|h| h == hash) {
                     l.inputs.push(hash.to_string());
                     self.save(l);
                 }
-                l.tmp.clone()
+                (l.tmp.clone(), l.run_lane)
             }
             None => return err(format!("no lease {id} on {}", self.machine)),
         };
         let work = self.conf().work;
         let placed = match word {
+            _ if lane == RunLane::Vm => super::ship::vm_input(&tmp, word, hash, rest),
             "input-have" => super::ship::input_have(&work, hash),
             "input-home" => super::ship::input_home(&work, &tmp, hash).map(Some),
             _ => super::ship::input_put(&work, &tmp, rest),
@@ -6208,6 +6246,14 @@ impl Exec {
         if lease != "-" {
             let leases = self.leases.lock().unwrap();
             let l = leases.get(lease).filter(|l| l.lane == lane).ok_or_else(|| format!("no live lease {lease} of lane {lane} on {}", self.machine))?;
+            // The master fetches every runner's test output by this same
+            // name. A VM's private build disk is gone after the lease.
+            if l.run_lane == RunLane::Vm {
+                if let Some(sub) = under(&format!("target/makepad_test/{lease}")) {
+                    let path = if sub == "." { "artifacts".into() } else { format!("artifacts/{sub}") };
+                    return Ok((l.tmp.clone(), "tmp/", path));
+                }
+            }
             return Ok(match (under("target"), under("tmp")) {
                 (Some(r), _) => (l.target.clone(), "target/", r),
                 (_, Some(r)) => (l.tmp.clone(), "tmp/", r),
@@ -8165,24 +8211,39 @@ mod tests {
 
     #[test]
     fn domain_lease_recovers_its_runner_and_log_without_a_process() {
-        use super::super::runner::{lease_gpu, set_runner};
+        use super::super::runner::{lease_gpu, lease_vm_gpu, set_runner};
         #[derive(Default)]
         struct FakeRunner {
             ended: AtomicBool,
             adopted: AtomicBool,
             gpu_starts: AtomicU32,
+            mounting: AtomicBool,
         }
         impl Runner for FakeRunner {
             fn lanes(&self) -> &[RunLane] { &[RunLane::Domain, RunLane::Vm] }
             fn lease_start(&self, id: &str) -> Result<(), String> {
-                assert_eq!(lease_gpu(), matches!(id, "gpu" | "venus" | "busy"), "{id}");
+                assert_eq!(lease_gpu(), matches!(id, "gpu" | "venus" | "busy" | "physical"), "{id}");
+                assert_eq!(lease_vm_gpu() == VmGpu::Exclusive, id == "physical");
                 if id == "busy" { return Err("unavailable".into()); }
                 if lease_gpu() { self.gpu_starts.fetch_add(1, Ordering::SeqCst); }
                 Ok(())
             }
+            fn pending(&self, id: &str) -> Option<&'static str> {
+                (id == "cpu" && self.mounting.load(Ordering::Acquire)).then_some("mounting")
+            }
             fn start(&self, spec: &RunSpec) -> Result<RunId, String> {
-                assert_eq!(spec.argv, ["makepad", "check", "sample"]);
+                if spec.lease == "cpu" {
+                    assert_eq!(spec.lane, RunLane::Vm);
+                    assert_eq!(spec.argv, ["cargo", "run", "--profile", "host", "-q", "-p", "makepad-run",
+                        "--bin", "makepad", "--", "check", "sample"]);
+                    let artifacts = spec.log.parent().unwrap().join("artifacts");
+                    assert!(artifacts.is_dir());
+                    std::fs::write(artifacts.join("report"), b"guest").unwrap();
+                    assert!(spec.env.contains(&("MAKEPAD_TEST_ARTIFACTS".into(), artifacts.to_string_lossy().into_owned())));
+                    return Ok(RunId { id: 43, start: 17 });
+                }
                 assert_eq!(spec.lane, RunLane::Domain);
+                assert_eq!(spec.argv, ["makepad", "check", "sample"]);
                 assert!(spec.env.contains(&("DEVHUB_LEASE".into(), spec.lease.clone())));
                 if spec.lease == "L4" {
                     assert_eq!(spec.repo_rel(), "apps/apps");
@@ -8223,6 +8284,8 @@ mod tests {
         assert!(answer[0].contains("\"ok\":1"), "{answer:?}");
         let argv = makepad_network::digest::base64_encode(b"makepad\0check\0sample");
         let run = format!("L1 . {argv}");
+        let offline = r#"{"offline":true}"#;
+        assert!(x.handle("lease-run", &format!("{run} {offline}"))[0].contains("network-isolated VM"));
         assert_eq!(x.handle("lease-run", &run), [r#"{"run":42,"n":1}"#]);
         assert_eq!(x.handle("lease-log", "L1 1 0"), [r#"{"data":"Y2hlY2tlZA==","off":7,"exit":null}"#]);
         assert_eq!(activity_now(&x.leases.lock().unwrap()["L1"].runs).unwrap().io_bytes, 7);
@@ -8248,6 +8311,28 @@ mod tests {
         assert_eq!(fake.gpu_starts.load(Ordering::SeqCst), 2);
         let x = x.restart(Opts::default());
         assert_eq!(fake.gpu_starts.load(Ordering::SeqCst), 4);
+        for lane in ["domain", "vm"] {
+            let mode = if lane == "domain" { "exclusive" } else { "unrecognized" };
+            let invalid = x.start(&format!(r#"{{"id":"bad","lane":"topic","kind":"test","needs":{{"lane":"{lane}","vm-gpu":"{mode}"}}}}"#));
+            assert!(invalid.contains("vm-gpu requires"), "{invalid}");
+        }
+        let physical = x.start(r#"{"id":"physical","lane":"topic","kind":"test","needs":{"lane":"vm","vm-gpu":"exclusive"}}"#);
+        assert!(physical.contains("\"ok\":1"), "{physical}");
+        assert_eq!(lease_vm_gpu(), VmGpu::None);
+        let x = x.restart(Opts::default());
+        assert_eq!(x.leases.lock().unwrap()["physical"].vm_gpu, VmGpu::Exclusive);
+        assert_eq!(fake.gpu_starts.load(Ordering::SeqCst), 8);
+        assert!(x.handle("lease-end", "physical released")[0].contains("\"ended\""));
+        fake.mounting.store(true, Ordering::Release);
+        assert_eq!(x.handle("lease-run", &format!("cpu . {argv} {offline}")), [r#"{"pending":"mounting"}"#]);
+        fake.mounting.store(false, Ordering::Release);
+        assert_eq!(x.handle("lease-run", &format!("cpu . {argv} {offline}")), [r#"{"run":43,"n":1}"#]);
+        let files = x.get_ls("topic cpu target/makepad_test/cpu");
+        assert_eq!(files, [r#"{"p":"artifacts/report","n":5,"r":"tmp/artifacts/report"}"#]);
+        let chunk = r#"{"data":"Z3Vlc3Q=","off":5,"eof":true}"#;
+        assert_eq!(x.get_read("topic cpu 0 tmp/artifacts/report"), chunk);
+        assert_eq!(x.get_read("topic cpu 0 target/makepad_test/cpu/report"), chunk);
+        assert!(x.get_read("topic cpu 0 target/makepad_test/gpu/report").contains("missing"));
         for id in ["cpu", "gpu", "venus"] {
             assert!(x.handle("lease-end", &format!("{id} released"))[0].contains("\"ended\""));
         }
@@ -8776,6 +8861,31 @@ mod tests {
             drop(hub);
             let _ = std::fs::remove_dir_all(base);
         });
+    }
+
+    #[test]
+    fn embedded_guest_pages_are_not_also_counted_as_resident_services() {
+        let reading = |free: f64| crate::embed::Hardware {
+            os: "makepados".into(), ram_gb: 16.0, ram_avail_gb: free, ram_resident_gb: 16.0 - free,
+            vm: vec!["linux-x64".into()], vm_cores: 2, vm_ram_gb: 3.0,
+            vm_pool: Some(crate::lease::VmPool::new(2, 4.0, false, false)),
+            ..Default::default()
+        };
+        let (hub, base, _) = test_exec("embedded-resident", Opts::default());
+        crate::embed::with_hardware(reading(12.0), || {
+            assert_eq!(hub.measure("").ram_resident_gb, 4.0);
+        });
+        let answer = hub.start(r#"{"id":"L1","lane":"build","kind":"test"}"#);
+        assert!(answer.contains("\"ok\":1"), "{answer}");
+        crate::embed::with_hardware(reading(10.0), || {
+            let c = hub.measure("");
+            assert_eq!((c.ram_resident_gb, c.ram_avail_gb), (4.0, 10.0));
+            assert_eq!(c.vm_pool.unwrap().slots, 2);
+            assert!(hub.handle("lease-end", "L1 released")[0].contains("ended"));
+            assert_eq!(hub.measure("").ram_resident_gb, 6.0);
+        });
+        drop(hub);
+        let _ = std::fs::remove_dir_all(base);
     }
 
     #[cfg(target_os = "linux")]

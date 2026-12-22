@@ -211,6 +211,18 @@ impl Src {
         }
         if !tree && matches!(kind, Kind::Test | Kind::Screen | Kind::Gpu | Kind::Long | Kind::Build) && loaders::cargo_run_args(argv).is_some() { Self::Overlay } else { Self::Tree }
     }
+
+    /// Jobs and live sessions persist the placement needs alongside the source.
+    /// A plain tree can run from a guest's private copy of the pinned files.
+    #[cfg(feature = "checkout")]
+    pub(crate) fn with_checkout(self, needs: &mut String, required: bool) -> Result<Self, String> {
+        let mut pairs = sched::parse_needs(needs);
+        if required {
+            sched::add_needs(&mut pairs, "checkout=1")?;
+            *needs = pairs.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(",");
+        }
+        Ok(if sched::needs_checkout(&pairs) { Self::Tree } else { self })
+    }
 }
 
 /// Interactive work goes ahead of background requests without stopping running work.
@@ -558,6 +570,54 @@ impl HotTemp {
     }
 }
 
+/// One build guest consumes a fixed reservation including its writable
+/// disk and any GPU mappings. CPU guests share the pool. A GPU guest owns
+/// it for its lease. Current readiness can change without altering capacity.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VmPool {
+    pub slots: u32,
+    pub reserve_gb: f64,
+    pub venus: bool,
+    pub exclusive: bool,
+    pub cpu_ready: bool,
+    pub venus_ready: bool,
+    pub exclusive_ready: bool,
+}
+
+impl VmPool {
+    pub fn new(slots: u32, reserve_gb: f64, venus: bool, exclusive: bool) -> Self {
+        Self { slots, reserve_gb, venus, exclusive, cpu_ready: slots != 0,
+            venus_ready: venus, exclusive_ready: exclusive }
+    }
+
+    pub fn ready(&self, gpu: runner::VmGpu) -> bool {
+        use runner::VmGpu;
+        self.slots != 0 && match gpu {
+            VmGpu::None => self.cpu_ready,
+            VmGpu::Venus => self.venus && self.venus_ready,
+            VmGpu::Exclusive => self.exclusive && self.exclusive_ready,
+        }
+    }
+
+    fn json(self) -> String {
+        let Self { slots, reserve_gb, venus, exclusive, cpu_ready, venus_ready, exclusive_ready } = self;
+        format!(r#","vm_pool":{{"slots":{slots},"reserve_gb":{reserve_gb},"venus":{venus},"exclusive":{exclusive},"cpu_ready":{cpu_ready},"venus_ready":{venus_ready},"exclusive_ready":{exclusive_ready}}}"#)
+    }
+
+    fn parse(v: &makepad_strict_json::Value) -> Option<Self> {
+        let slots = u32::try_from(v.get("slots")?.as_u64()?).ok()?;
+        let reserve_gb = num(v.get("reserve_gb")?)?;
+        if !reserve_gb.is_finite() || reserve_gb <= 0.0 { return None; }
+        Some(Self { slots, reserve_gb,
+            venus: v.get("venus")?.as_bool()?,
+            exclusive: v.get("exclusive")?.as_bool()?,
+            cpu_ready: v.get("cpu_ready")?.as_bool()?,
+            venus_ready: v.get("venus_ready")?.as_bool()?,
+            exclusive_ready: v.get("exclusive_ready")?.as_bool()?,
+        })
+    }
+}
+
 /// A node's capabilities and health, as its hub measures them (`caps` service).
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Caps {
@@ -570,6 +630,7 @@ pub struct Caps {
     pub vm: Vec<String>,
     pub vm_cores: u32,
     pub vm_ram_gb: f64,
+    pub vm_pool: Option<VmPool>,
     /// Empty unless this node provides a Vulkan implementation.
     pub vulkan: String,
     pub cpu: String,
@@ -878,12 +939,13 @@ impl Caps {
             })
             .collect();
         let vm = self.vm.iter().map(|v| json_str(v)).collect::<Vec<_>>().join(",");
+        let vm_pool = self.vm_pool.map_or_else(String::new, VmPool::json);
         let exec_limits = self.exec_limits.map_or("null".into(), |l| l.to_json());
         let temps = self.temps.iter().map(Temp::to_json).collect::<Vec<_>>().join(",");
         let hot = self.hot.iter().map(HotTemp::to_json).collect::<Vec<_>>().join(",");
         let slots: Vec<String> = self.slots.iter().map(|(k, n)| format!("\"{}\":{n}", k.as_str())).collect();
         format!(
-            "{{\"exec_limits\":{exec_limits},\"temps\":[{temps}],\"hot\":[{hot}],\"rustc\":{},\"node\":{},\"arch\":{},\"os\":{},\"vm\":[{vm}],\"vm_cores\":{},\"vm_ram_gb\":{},\"vulkan\":{},\"cpu\":{},\"cpu_target\":{},\"cores\":{},\"cpus_shared\":{},\"cpus_timed\":{},\"cpu_pct\":{},\"cpu_wait\":{},\"load1\":{:.2},\"ram_gb\":{:.1},\"ram_avail_gb\":{:.1},\"ram_resident_gb\":{:.1},\"disk_free_gb\":{:.1},\"disk_total_gb\":{:.1},\"gpus\":[{}],\"shared_gpu\":{},\"display\":{},\"battery\":{},\"role\":\"{}\",\"spec\":{},\"slots\":{{{}}},\"disk_floor_gb\":{:.0},\"disk_warn_gb\":{:.0},\"timed\":{},\"timed_spare\":{},\"apply\":{},\"desk_link\":{},\"dev_req\":{},\"tree\":{},\"deploy\":{},\"applying\":{},\"stalls\":[{}],\"sick\":{},\"clocksource\":{},\"cef_dist\":{},\"mem_pressure\":{},\"mem_stall\":{:.1},\"trouble\":{},\"wm_wire\":{},\"wm_dark\":{},\"wm_drain\":{},\"stale\":{},\"stale_since_ms\":{},\"hub_rev\":{},\"hub_rss_mb\":{},\"hub_heap_mb\":{},\"features\":[{}]{}{},\"services\":{{{}}},\"services_stale\":[{}],\"input_idle_ms\":{},\"watched\":{},\"hand_held\":{}}}",
+            "{{\"exec_limits\":{exec_limits},\"temps\":[{temps}],\"hot\":[{hot}],\"rustc\":{},\"node\":{},\"arch\":{},\"os\":{},\"vm\":[{vm}],\"vm_cores\":{},\"vm_ram_gb\":{}{vm_pool},\"vulkan\":{},\"cpu\":{},\"cpu_target\":{},\"cores\":{},\"cpus_shared\":{},\"cpus_timed\":{},\"cpu_pct\":{},\"cpu_wait\":{},\"load1\":{:.2},\"ram_gb\":{:.1},\"ram_avail_gb\":{:.1},\"ram_resident_gb\":{:.1},\"disk_free_gb\":{:.1},\"disk_total_gb\":{:.1},\"gpus\":[{}],\"shared_gpu\":{},\"display\":{},\"battery\":{},\"role\":\"{}\",\"spec\":{},\"slots\":{{{}}},\"disk_floor_gb\":{:.0},\"disk_warn_gb\":{:.0},\"timed\":{},\"timed_spare\":{},\"apply\":{},\"desk_link\":{},\"dev_req\":{},\"tree\":{},\"deploy\":{},\"applying\":{},\"stalls\":[{}],\"sick\":{},\"clocksource\":{},\"cef_dist\":{},\"mem_pressure\":{},\"mem_stall\":{:.1},\"trouble\":{},\"wm_wire\":{},\"wm_dark\":{},\"wm_drain\":{},\"stale\":{},\"stale_since_ms\":{},\"hub_rev\":{},\"hub_rss_mb\":{},\"hub_heap_mb\":{},\"features\":[{}]{}{},\"services\":{{{}}},\"services_stale\":[{}],\"input_idle_ms\":{},\"watched\":{},\"hand_held\":{}}}",
             json_str(&self.rustc),
             json_str(&self.node),
             json_str(&self.arch),
@@ -968,6 +1030,7 @@ impl Caps {
             vm: v.get("vm").and_then(|v| v.as_arr()).unwrap_or(&[]).iter().filter_map(|v| v.as_str().map(str::to_string)).collect(),
             vm_cores: f("vm_cores") as u32,
             vm_ram_gb: f("vm_ram_gb"),
+            vm_pool: match v.get("vm_pool") { Some(pool) => Some(VmPool::parse(pool)?), None => None },
             vulkan: s("vulkan"),
             cpu: s("cpu"),
             cpu_target: s("cpu_target"),
@@ -1458,6 +1521,7 @@ mod tests {
             vm: vec!["linux-x64".into()],
             vm_cores: 4,
             vm_ram_gb: 5.25,
+            vm_pool: Some(VmPool { venus_ready: false, ..VmPool::new(3, 7.0, true, true) }),
             vulkan: "venus".into(),
             rust_targets: vec!["aarch64-apple-darwin".into(), "x86_64-pc-windows-msvc".into()],
             hub_rev: "b".repeat(40),
@@ -1487,6 +1551,11 @@ mod tests {
         assert_eq!(Caps::parse(&c.to_json()), Some(c.clone()));
         let old = Caps::parse(r#"{"node":"box-a"}"#).unwrap();
         assert!(old.vm.is_empty() && old.vulkan.is_empty());
+        assert_eq!(old.vm_pool, None);
+        assert!(Caps::parse(r#"{"vm_pool":{}}"#).is_none());
+        let pool = c.vm_pool.unwrap();
+        assert!(pool.ready(runner::VmGpu::Exclusive) && pool.ready(runner::VmGpu::None));
+        assert!(!pool.ready(runner::VmGpu::Venus));
         assert_eq!((old.vm_cores, old.vm_ram_gb), (0, 0.0));
         assert_eq!(old.outside_cores, 0.0);
         assert!(old.temps.is_empty() && old.hot.is_empty(), "an older hub reports no temperatures or alerts");

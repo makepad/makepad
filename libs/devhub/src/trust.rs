@@ -17,21 +17,17 @@ use makepad_devhub_conf::valid_name;
 use makepad_network::fleet::id::{self, Need};
 use makepad_remote::carrier::tcp::carrier;
 use makepad_remote::carrier::Carrier;
-use makepad_remote::conn::{Conn, Hooks};
+use makepad_remote::conn::Conn;
 use makepad_remote::Endpoint;
 use makepad_network::tls::{TlsIdentity, TlsServer, TlsStream};
-use makepad_network::SocketStream;
 use std::collections::HashMap;
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, UdpSocket};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// The first word of the dialler's line.
-pub const PROTOCOL: &str = "devhub/1";
-const POLL: Duration = Duration::from_millis(20);
-const HANDSHAKE: Duration = Duration::from_secs(10);
-const MAX_LINE: usize = 2048;
+pub use makepad_devhub_client::fleet::PROTOCOL;
+use makepad_devhub_client::fleet::{self, denied, read_line, HANDSHAKE, POLL};
 const MAX_FAILURES: usize = 5;
 const FAILURE_WINDOW: Duration = Duration::from_secs(60);
 const BAN: Duration = Duration::from_secs(15 * 60);
@@ -64,29 +60,6 @@ fn address_said(bound: IpAddr, source: io::Result<IpAddr>) -> Option<String> {
 pub fn network_problem<'a>(hubs: impl Iterator<Item = &'a str>) -> Option<String> {
     let bound = id::me()?.cred.from?;
     hubs.filter_map(|hub| hub.parse().ok()).find_map(|hub| address_said(bound, source_address(hub)))
-}
-
-fn read_line<S: Read>(s: &mut S) -> io::Result<String> {
-    let mut line = Vec::new();
-    let mut b = [0u8; 1];
-    loop {
-        match s.read(&mut b) {
-            Ok(0) => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the peer closed the connection")),
-            Ok(_) if b[0] == b'\n' => break,
-            Ok(_) => {
-                line.push(b[0]);
-                if line.len() > MAX_LINE {
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, "handshake line too long"));
-                }
-            }
-            Err(e) => return Err(e),
-        }
-    }
-    String::from_utf8(line).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "handshake line is not UTF-8"))
-}
-
-fn denied(msg: String) -> io::Error {
-    io::Error::new(io::ErrorKind::PermissionDenied, msg)
 }
 
 /// What a proven peer may be to this hub.
@@ -156,31 +129,7 @@ impl FleetTrust {
 
 impl Trust for FleetTrust {
     fn dial(&self, addr: &str) -> io::Result<Carrier> {
-        let (host, port) = addr.rsplit_once(':').ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("{addr}: host:port")))?;
-        let (mut s, server, auth) = id::connect(host, port)?;
-        let r = (|| {
-            // hubs serve on fleet nodes and on paired devices (a phone or headset JIT host)
-            if !matches!(server.role, id::Role::Node | id::Role::Paired) {
-                return Err(denied(format!("{addr}: {} ({}) is not a node or paired device", server.name, server.role.as_str())));
-            }
-            s.set_read_timeout(Some(HANDSHAKE))?;
-            s.set_write_timeout(Some(HANDSHAKE))?;
-            s.write_all(format!("{PROTOCOL} {} {auth}\n", self.name).as_bytes())?;
-            s.flush()?;
-            let answer = read_line(&mut s)?;
-            match answer.split_once(' ').map_or((answer.as_str(), ""), |(a, b)| (a, b)) {
-                ("ok", _) => Ok(()),
-                ("no", why) => Err(denied(format!("{addr} refused: {why}"))),
-                _ => Err(denied(format!("{addr} is not a devhub listener"))),
-            }
-        })();
-        if let Err(e) = r {
-            s.shutdown();
-            return Err(e);
-        }
-        s.set_read_timeout(Some(POLL))?;
-        s.set_write_timeout(Some(POLL))?;
-        Ok(carrier(s, Hooks::default(), |c: &mut SocketStream| c.shutdown()))
+        fleet::dial(addr, fleet::Server::Hub, &self.name)
     }
 
     fn listen(&self, bind: SocketAddr, pick: Pick, accepted: Option<Accepted>, log: Log) -> io::Result<SocketAddr> {
@@ -239,10 +188,9 @@ impl Guard {
 
     fn enter(&mut self, ip: IpAddr) -> bool {
         let total: usize = self.sessions.values().sum();
+        if total >= MAX_SESSIONS { return false; }
         let n = self.sessions.entry(ip).or_default();
-        if total >= MAX_SESSIONS || *n >= MAX_PER_PEER {
-            return false;
-        }
+        if *n >= MAX_PER_PEER { return false; }
         *n += 1;
         true
     }
@@ -250,7 +198,17 @@ impl Guard {
     fn leave(&mut self, ip: IpAddr) {
         if let Some(n) = self.sessions.get_mut(&ip) {
             *n = n.saturating_sub(1);
+            if *n == 0 { self.sessions.remove(&ip); }
         }
+    }
+}
+
+/// A failed thread start drops the closure and returns the slot too.
+struct SessionPermit(Arc<Mutex<Guard>>, IpAddr);
+
+impl Drop for SessionPermit {
+    fn drop(&mut self) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).leave(self.1);
     }
 }
 
@@ -281,33 +239,36 @@ pub fn listen(cfg: ListenConfig) -> io::Result<SocketAddr> {
                     continue;
                 }
             }
-            let (tls, verifier, guard, pick, accepted, log) = (tls.clone(), verifier.clone(), guard.clone(), pick.clone(), accepted.clone(), log.clone());
-            let _ = std::thread::Builder::new().name("devhub-hello".into()).spawn(move || {
+            let permit = SessionPermit(guard.clone(), ip);
+            let (tls, verifier, guard, pick, accepted, report) = (tls.clone(), verifier.clone(), guard.clone(), pick.clone(), accepted.clone(), log.clone());
+            if let Err(e) = std::thread::Builder::new().name("devhub-hello".into()).spawn(move || {
+                let _permit = permit;
                 let r = accept_one(&tls, &verifier, &pick, accepted.as_ref(), tcp, peer);
                 match r {
                     Ok(()) => {}
                     Err((e, bad_proof)) => {
                         if bad_proof && guard.lock().unwrap().fail(ip) {
-                            log(&format!("devhub: {ip} banned for {} s after failed credentials", BAN.as_secs()));
+                            report(&format!("devhub: {ip} banned for {} s after failed credentials", BAN.as_secs()));
                         }
                         // one line per address and minute: a refused hub that keeps dialling does not flood the log
                         let mut g = guard.lock().unwrap();
                         if g.logged.get(&ip).map_or(true, |t| t.elapsed() >= Duration::from_secs(60)) {
                             g.logged.insert(ip, Instant::now());
                             drop(g);
-                            log(&format!("devhub: peer {peer} dropped: {e}"));
+                            report(&format!("devhub: peer {peer} dropped: {e}"));
                         }
                     }
                 }
-                guard.lock().unwrap().leave(ip);
-            });
+            }) {
+                log(&format!("devhub: cannot start connection worker: {e}"));
+            }
         }
     })?;
     Ok(local)
 }
 
 /// One accepted connection; `Err((why, was a bad credential))`. Returns once the connection ended.
-fn accept_one(tls: &TlsServer, verifier: &id::Verifier, pick: &Pick, accepted: Option<&Accepted>, tcp: std::net::TcpStream, peer: SocketAddr) -> Result<(), (String, bool)> {
+pub(crate) fn accept_one(tls: &TlsServer, verifier: &id::Verifier, pick: &Pick, accepted: Option<&Accepted>, tcp: std::net::TcpStream, peer: SocketAddr) -> Result<(), (String, bool)> {
     let io = |e: io::Error| (e.to_string(), false);
     tcp.set_read_timeout(Some(HANDSHAKE)).map_err(io)?;
     tcp.set_write_timeout(Some(HANDSHAKE)).map_err(io)?;
@@ -322,7 +283,7 @@ fn accept_one(tls: &TlsServer, verifier: &id::Verifier, pick: &Pick, accepted: O
         Err((why, bad))
     };
     if proto != PROTOCOL {
-        return refuse(&mut s, format!("protocol `{proto}`; this hub speaks {PROTOCOL}"), true);
+        return refuse(&mut s, format!("expected {PROTOCOL}"), true);
     }
     if !valid_name(name) {
         return refuse(&mut s, "malformed hello".into(), true);
@@ -346,9 +307,7 @@ fn accept_one(tls: &TlsServer, verifier: &id::Verifier, pick: &Pick, accepted: O
         a(&who, &conn);
     }
     // the session slot is held while the connection lives
-    while !conn.is_closed() {
-        std::thread::sleep(Duration::from_millis(500));
-    }
+    conn.wait_closed();
     Ok(())
 }
 
@@ -371,6 +330,23 @@ mod tests {
         assert!(said.starts_with("this Mac's address is not the credential's bound address") && said.contains("192.0.2.77") && said.contains("192.0.2.22"), "{said}");
         let no_route = address_said(bound, Err(io::Error::new(io::ErrorKind::NetworkUnreachable, "Network is unreachable"))).unwrap();
         assert_eq!(no_route, "this Mac has no route to its hubs: Network is unreachable");
+    }
+
+    #[test]
+    fn a_dropped_handshake_returns_its_session_slot() {
+        let guard = Arc::new(Mutex::new(Guard::default()));
+        let peer = ip("192.0.2.9");
+        let mut active = Vec::new();
+        for _ in 0..MAX_PER_PEER {
+            assert!(guard.lock().unwrap().enter(peer));
+            active.push(SessionPermit(guard.clone(), peer));
+        }
+        assert!(!guard.lock().unwrap().enter(peer));
+        drop(active.pop());
+        assert!(guard.lock().unwrap().enter(peer));
+        drop(SessionPermit(guard.clone(), peer));
+        drop(active);
+        assert!(guard.lock().unwrap().sessions.is_empty());
     }
 
     #[test]

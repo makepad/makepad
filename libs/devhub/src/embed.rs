@@ -6,6 +6,7 @@
 //! (`makepad devhub desk <node> on|off`).
 
 use std::sync::{Arc, Mutex, OnceLock};
+pub use makepad_remote::{conn::CLOSE_REFUSED, endpoint::Factory as EmbeddedService};
 
 /// A point-in-time reading from a host that supplies its own hardware and runs its own
 /// domains. Its Rust target can be Linux even when the machine has no Linux processes.
@@ -37,6 +38,7 @@ pub struct Hardware {
     pub vm: Vec<String>,
     pub vm_cores: u32,
     pub vm_ram_gb: f64,
+    pub vm_pool: Option<crate::lease::VmPool>,
     pub vulkan: String,
 }
 
@@ -94,6 +96,9 @@ pub struct EmbeddedFrame {
     pub width: u32,
     pub height: u32,
     pub png: Vec<u8>,
+    /// Last completed frame and the patch known to have been drawn in it.
+    pub frame: u64,
+    pub patch: u64,
 }
 
 /// The host owns discovery, domain lifetime and command dispatch. Calls run on service
@@ -102,6 +107,8 @@ pub trait EmbeddedInspectHost: Send + Sync {
     fn list_apps(&self) -> Vec<EmbeddedApp>;
     fn call(&self, id: u32, service: &str, line: &str) -> Result<Vec<String>, String>;
     fn grab(&self, id: u32, window: Option<u32>, scale: f64) -> Result<EmbeddedFrame, String>;
+    /// A program service pinned to this domain's current incarnation.
+    fn service(&self, _id: u32, _name: &str) -> Option<EmbeddedService> { None }
     /// Active lease ids and their measured CPU use in cores.
     fn busy_leases(&self) -> Vec<(String, f64)> { Vec::new() }
 }

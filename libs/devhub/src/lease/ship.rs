@@ -114,9 +114,15 @@ pub struct Entry {
     pub link: Option<String>,
 }
 
-/// Which source a run took on top of its commits: the pin, each shipped path's content hash (a
-/// link's: its target) and the deleted paths. The same files at one pin say the same, whichever
-/// lease ships them and however the list is ordered.
+/// A regular file's contribution to [`source_id`]. Only executable files need
+/// a tag, so ordinary files retain their existing content IDs.
+pub fn source_hash(hash: String, executable: bool) -> String {
+    if executable { format!("x:{hash}") } else { hash }
+}
+
+/// Which source a run took on top of its commits: the pin, each shipped path's [`source_hash`]
+/// (a link's target hash for links) and the deleted paths. The same files at one pin say the
+/// same, whichever lease ships them and however the list is ordered.
 pub fn source_id(pin: &str, files: &[(String, String)], deleted: &[String]) -> String {
     let mut files: Vec<&(String, String)> = files.iter().collect();
     files.sort();
@@ -134,13 +140,22 @@ pub fn blob_hash(bytes: &[u8]) -> String {
 
 /// [`source_id`] of the files as they are under `dir` (one it cannot read says so in the id).
 pub fn source_in(dir: &Path, pin: &str, shipped: &[String], deleted: &[String]) -> String {
+    source_from_stage(dir, dir, pin, shipped, deleted)
+}
+
+/// Hash the actual published bytes. On platforms without Unix modes, the
+/// received execute bit is recorded against the staging path by `put`.
+pub(super) fn source_from_stage(dir: &Path, _staged: &Path, pin: &str, shipped: &[String], deleted: &[String]) -> String {
     let hash = |p: &String| {
         let file = dir.join(p);
-        let bytes = match std::fs::read_link(&file) {
-            Ok(target) => Ok(target.to_string_lossy().into_owned().into_bytes()),
-            Err(_) => std::fs::read(&file),
-        };
-        bytes.map_or_else(|_| "unread".to_string(), |b| blob_hash(&b))
+        if let Ok(target) = std::fs::read_link(&file) {
+            return blob_hash(target.to_string_lossy().as_bytes());
+        }
+        let Ok((bytes, _, meta)) = read_stable(&file) else { return "unread".to_string() };
+        let exec = is_exec(&meta);
+        #[cfg(not(unix))]
+        let exec = WROTE.lock().unwrap().as_ref().and_then(|w| w.get(_staged)).and_then(|m| m.get(p)).map_or(exec, |r| r.2);
+        source_hash(blob_hash(&bytes), exec)
     };
     source_id(pin, &shipped.iter().map(|p| (p.clone(), hash(p))).collect::<Vec<_>>(), deleted)
 }
@@ -162,10 +177,13 @@ fn mtime_us(m: &std::fs::Metadata) -> u64 {
     m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_micros() as u64)
 }
 
+/// Mirror the permission Git records in a regular blob's tree entry.
+pub(super) fn mode_executable(mode: u32) -> bool { mode & 0o100 != 0 }
+
 #[cfg(unix)]
-fn is_exec(m: &std::fs::Metadata) -> bool {
+pub(super) fn is_exec(m: &std::fs::Metadata) -> bool {
     use std::os::unix::fs::PermissionsExt;
-    m.permissions().mode() & 0o111 != 0
+    mode_executable(m.permissions().mode())
 }
 
 #[cfg(not(unix))]
@@ -381,8 +399,13 @@ pub fn put(work: &Path, rest: &str) -> Result<String, String> {
     f.seek(SeekFrom::Start(off)).and_then(|_| f.write_all(&data)).map_err(|e| format!("{}: {e}", part.display()))?;
     if off + data.len() as u64 == size {
         // the node's own time stays the mtime (never the source's)
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            f.set_permissions(std::fs::Permissions::from_mode(if exec { 0o755 } else { 0o644 }))
+                .map_err(|e| format!("{}: {e}", part.display()))?;
+        }
         drop(f);
-        set_exec(&part, exec);
         if std::fs::symlink_metadata(&dst).is_ok_and(|m| m.is_dir()) {
             let _ = std::fs::remove_file(&part);
             return Err(format!("ship-put {rel}: a directory is in the way"));
@@ -395,15 +418,6 @@ pub fn put(work: &Path, rest: &str) -> Result<String, String> {
     }
     Ok(format!("{{\"off\":{}}}", off + data.len() as u64))
 }
-
-#[cfg(unix)]
-fn set_exec(p: &Path, x: bool) {
-    use std::os::unix::fs::PermissionsExt;
-    let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(if x { 0o755 } else { 0o644 }));
-}
-
-#[cfg(not(unix))]
-fn set_exec(_p: &Path, _x: bool) {}
 
 /// `ship-link <path b64> <target b64>` (after the lease id): a symlink (Unix nodes; Windows
 /// skips it: creating one needs a privilege a node does not have).
@@ -467,9 +481,7 @@ pub fn input_hash(path: &Path) -> Result<String, String> {
     Ok(h.finalise().iter().map(|b| format!("{b:02x}")).collect())
 }
 
-pub(crate) fn is_hash(h: &str) -> bool {
-    h.len() == 64 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
+pub(crate) use makepad_agent_vm_proto::is_input_hash as is_hash;
 
 /// Where a box keeps input `hash`, unpacked.
 pub fn input_dir(work: &Path, hash: &str) -> PathBuf {
@@ -488,6 +500,32 @@ pub fn input_have(work: &Path, hash: &str) -> Result<Option<PathBuf>, String> {
 /// into the box's inputs whole (two leases shipping it at once: the first move wins). The
 /// input's folder once it is in place.
 pub fn input_put(work: &Path, tmp: &Path, rest: &str) -> Result<Option<PathBuf>, String> {
+    receive_input(tmp, rest, |hash, part| place_input(work, tmp, hash, part))
+}
+
+// The MakepadOS worker cannot spawn a host tar process. Publish one
+// immutable archive per hash in this lease, outside its writable subtree.
+pub(super) fn vm_input(tmp: &Path, word: &str, hash: &str, rest: &str) -> Result<Option<PathBuf>, String> {
+    use makepad_agent_vm_proto::{BUILD_ARCHIVES, BUILD_HOMES, BUILD_INPUTS};
+    if !is_hash(hash) { return Err("invalid VM input hash".into()); }
+    let dir = tmp.join(BUILD_ARCHIVES);
+    let input = dir.join(hash);
+    let guest = Path::new(if word == "input-home" { BUILD_HOMES } else { BUILD_INPUTS }).join(hash);
+    match word {
+        "input-have" => Ok(input.is_file().then_some(guest)),
+        "input-home" => input.is_file().then_some(Some(guest)).ok_or_else(|| format!("input-home: missing VM input {hash}")),
+        "input-put" => receive_input(tmp, rest, |received, part| {
+            if hash != received { return Err("changed VM input hash".into()); }
+            std::fs::create_dir_all(&dir).and_then(|_| std::fs::rename(part, &input))
+                .map_err(|e| format!("stage VM input {hash}: {e}"))?;
+            Ok(guest)
+        }),
+        _ => Err("unknown input operation".into()),
+    }
+}
+
+fn receive_input(tmp: &Path, rest: &str,
+    place: impl FnOnce(&str, &Path) -> Result<PathBuf, String>) -> Result<Option<PathBuf>, String> {
     let mut w: Vec<&str> = rest.splitn(4, ' ').collect();
     if w.len() == 3 {
         w.push("");
@@ -496,18 +534,22 @@ pub fn input_put(work: &Path, tmp: &Path, rest: &str) -> Result<Option<PathBuf>,
     if !is_hash(hash) { return Err(format!("input-put: bad hash `{hash}`")); }
     let (Ok(off), Ok(size)) = (off.parse::<u64>(), size.parse::<u64>()) else { return Err("input-put: bad numbers".into()) };
     let data = unb64(data.trim()).ok_or("input-put: data is not base64")?;
-    if off + data.len() as u64 > size {
-        return Err(format!("input-put {hash}: past its size"));
-    }
+    let end = off.checked_add(data.len() as u64).filter(|n| *n <= size)
+        .ok_or_else(|| format!("input-put {hash}: past its size"))?;
     std::fs::create_dir_all(tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
     let part = tmp.join(format!("input-{hash}.part"));
     let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(off == 0).open(&part).map_err(|e| format!("{}: {e}", part.display()))?;
     f.seek(SeekFrom::Start(off)).and_then(|_| f.write_all(&data)).map_err(|e| format!("{}: {e}", part.display()))?;
     drop(f);
-    if off + (data.len() as u64) < size {
-        return Ok(None);
-    }
-    let placed = place_input(work, tmp, hash, &part, size);
+    if end < size { return Ok(None); }
+    let placed = (|| {
+        let len = std::fs::metadata(&part).map_err(|e| format!("{}: {e}", part.display()))?.len();
+        let got = input_hash(&part)?;
+        if len != size || got != hash {
+            return Err(format!("input {hash}: its {len} bytes hash to {got}: the archive changed while it shipped"));
+        }
+        place(hash, &part)
+    })();
     let _ = std::fs::remove_file(&part);
     placed.map(Some)
 }
@@ -547,19 +589,13 @@ fn copy_tree(from: &Path, to: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn place_input(work: &Path, tmp: &Path, hash: &str, part: &Path, size: u64) -> Result<PathBuf, String> {
-    let len = std::fs::metadata(part).map_err(|e| format!("{}: {e}", part.display()))?.len();
-    let got = input_hash(part)?;
-    if len != size || got != hash {
-        return Err(format!("input {hash}: its {len} bytes hash to {got}: the archive changed while it shipped"));
-    }
+fn place_input(work: &Path, tmp: &Path, hash: &str, part: &Path) -> Result<PathBuf, String> {
     let unpack = tmp.join(format!("input-{hash}"));
     let _ = std::fs::remove_dir_all(&unpack);
     std::fs::create_dir_all(&unpack).map_err(|e| format!("{}: {e}", unpack.display()))?;
-    let out = std::process::Command::new(crate::os::tool("tar")).arg("-xf").arg(part).arg("-C").arg(&unpack).output().map_err(|e| format!("input {hash}: tar: {e}"))?;
-    if !out.status.success() {
+    if let Err(e) = unpack_archive(part, &unpack) {
         let _ = std::fs::remove_dir_all(&unpack);
-        return Err(format!("input {hash}: `tar -xf` of it failed ({}): {}", out.status, String::from_utf8_lossy(&out.stderr).trim()));
+        return Err(format!("input {hash}: {e}"));
     }
     let dir = input_dir(work, hash);
     if let Some(d) = dir.parent() {
@@ -573,6 +609,21 @@ fn place_input(work: &Path, tmp: &Path, hash: &str, part: &Path, size: u64) -> R
             Ok(dir)
         }
         Err(e) => Err(format!("{}: {e}", dir.display())),
+    }
+}
+
+#[cfg(feature = "embedded-archives")]
+fn unpack_archive(part: &Path, unpack: &Path) -> Result<(), String> {
+    std::fs::File::open(part).and_then(|f| relax_base::tar::unpack_archive(f, unpack))
+        .map_err(|e| format!("unpacking tar archive: {e}"))
+}
+
+#[cfg(not(feature = "embedded-archives"))]
+fn unpack_archive(part: &Path, unpack: &Path) -> Result<(), String> {
+    let out = std::process::Command::new(crate::os::tool("tar")).arg("-xf").arg(part).arg("-C").arg(unpack)
+        .output().map_err(|e| format!("tar: {e}"))?;
+    if out.status.success() { Ok(()) } else {
+        Err(format!("`tar -xf` of it failed ({}): {}", out.status, String::from_utf8_lossy(&out.stderr).trim()))
     }
 }
 
@@ -786,8 +837,8 @@ pub fn send(c: &Client, node: &str, id: &str, root: &Path, entries: &[Entry], pl
             links.push((e.path.clone(), t.clone()));
             continue;
         }
-        let (bytes, mtime_us, exec) = read_stable(&root.join(&e.path)).map_err(|err| format!("{}: {err}", e.path))?;
-        put_bytes(&mut put, id, &e.path, &bytes, mtime_us, exec, &mut ok)?;
+        let (bytes, mtime_us, meta) = read_stable(&root.join(&e.path)).map_err(|err| format!("{}: {err}", e.path))?;
+        put_bytes(&mut put, id, &e.path, &bytes, mtime_us, is_exec(&meta), &mut ok)?;
         out.sent += 1;
         out.bytes += bytes.len() as u64;
     }
@@ -838,7 +889,7 @@ fn need(c: &Client, node: &str, id: &str, entries: &[Entry]) -> Result<Vec<usize
 /// to the node's cargo (it compares mtimes) until the file was touched again. So the stat is taken
 /// around the read, again until both agree; a file that keeps changing goes with the mtime from
 /// before its read (older than its text: the next ship sends it again).
-pub(crate) fn read_stable(path: &Path) -> std::io::Result<(Vec<u8>, u64, bool)> {
+pub(crate) fn read_stable(path: &Path) -> std::io::Result<(Vec<u8>, u64, std::fs::Metadata)> {
     let mut tries = 0;
     loop {
         let before = std::fs::metadata(path)?;
@@ -846,11 +897,22 @@ pub(crate) fn read_stable(path: &Path) -> std::io::Result<(Vec<u8>, u64, bool)> 
         let after = std::fs::metadata(path)?;
         let (t0, t1) = (mtime_us(&before), mtime_us(&after));
         if (t0 == t1 && after.len() == bytes.len() as u64) || tries >= 4 {
-            return Ok((bytes, if t0 == t1 { t1 } else { t0 }, is_exec(&after)));
+            return Ok((bytes, if t0 == t1 { t1 } else { t0 }, after));
         }
         tries += 1;
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
+}
+
+/// Freeze a file and its manifest from one read, even if the earlier
+/// directory listing saw another size, mtime or executable bit.
+pub(crate) fn snapshot_file(src: &Path, dst: &Path) -> std::io::Result<(Vec<u8>, u64, bool)> {
+    let (bytes, mtime, meta) = read_stable(src)?;
+    let mut file = std::fs::File::create(dst)?;
+    file.write_all(&bytes)?;
+    file.set_modified(UNIX_EPOCH + std::time::Duration::from_micros(mtime))?;
+    file.set_permissions(meta.permissions())?;
+    Ok((bytes, mtime, is_exec(&meta)))
 }
 
 fn put_bytes(p: &mut Pipe, id: &str, path: &str, bytes: &[u8], mtime_us: u64, exec: bool, ok: &mut dyn FnMut(&str, &[String]) -> Result<(), String>) -> Result<(), String> {
@@ -954,6 +1016,37 @@ pub fn with_inputs(cmd: &[String], placed: &[Placed]) -> Vec<String> {
 mod read_tests {
     use super::*;
 
+    #[test]
+    fn vm_inputs_commit_only_verified_archives_in_the_requesting_lease() {
+        use makepad_agent_vm_proto::{BUILD_ARCHIVES, BUILD_INPUTS, BUILD_HOMES};
+        let root = std::env::temp_dir().join(format!("devhub-vm-input-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let data = b"private fixture";
+        std::fs::write(root.join("fixture"), data).unwrap();
+        let hash = input_hash(&root.join("fixture")).unwrap();
+        let tmp = root.join("first");
+        let send = |off: u64, size: u64, bytes: &[u8]| vm_input(&tmp, "input-put", &hash,
+            &format!("{hash} {off} {size} {}", b64(bytes)));
+        let have = |path| vm_input(path, "input-have", &hash, &hash).unwrap();
+        let home = || vm_input(&tmp, "input-home", &hash, &hash);
+        let len = data.len() as u64;
+        assert!(send(u64::MAX, u64::MAX, b"x").is_err());
+        assert!(send(0, 3, b"bad").is_err());
+        assert!(home().is_err());
+        assert_eq!(have(&tmp), None);
+        assert!(vm_input(&tmp, "input-have", "../bad", "").is_err());
+        assert_eq!(send(0, len, &data[..4]).unwrap(), None);
+        assert_eq!(have(&tmp), None);
+        let guest = Path::new(BUILD_INPUTS).join(&hash);
+        assert_eq!(send(4, len, &data[4..]).unwrap(), Some(guest.clone()));
+        assert_eq!(have(&tmp), Some(guest));
+        assert_eq!(home().unwrap(), Some(Path::new(BUILD_HOMES).join(&hash)));
+        assert_eq!(have(&root.join("second")), None);
+        assert!(send(0, 3, b"bad").is_err());
+        assert_eq!(std::fs::read(tmp.join(BUILD_ARCHIVES).join(hash)).unwrap(), data);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     /// A file saved after the manifest listed it ships with the mtime of the text that goes, not
     /// the manifest's older one (else the node's cargo keeps its old build of it).
     #[test]
@@ -1012,6 +1105,36 @@ mod read_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_id_tracks_executable_changes_without_changing_plain_files() {
+        let dir = std::env::temp_dir().join(format!("devhub-ship-mode-{}", std::process::id()));
+        let staged = dir.join("staged");
+        let paths = ["run".to_string()];
+        let hash = blob_hash(b"same");
+        let plain = source_id("pin", &[("run".into(), hash.clone())], &[]);
+        let executable = source_id("pin", &[("run".into(), source_hash(hash, true))], &[]);
+        assert_ne!(plain, executable);
+        for (exec, expected) in [(0, &plain), (1, &executable), (0, &plain)] {
+            put(&staged, &format!("0 4 1 {exec} {} {}", b64(b"run"), b64(b"same"))).unwrap();
+            assert_eq!(&source_in(&staged, "pin", &paths, &[]), expected);
+            std::fs::copy(staged.join("run"), dir.join("run")).unwrap();
+            assert_eq!(&source_from_stage(&dir, &staged, "pin", &paths, &[]), expected);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let file = dir.join("run");
+            for (mode, expected) in [(0o755, &executable), (0o655, &plain), (0o700, &executable)] {
+                std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+                let (data, _, exec) = snapshot_file(&file, &staged.join("run")).unwrap();
+                assert_eq!(data, b"same");
+                assert_eq!(exec, expected == &executable);
+                assert_eq!(&source_in(&staged, "pin", &paths, &[]), expected);
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[cfg(feature = "checkout")]
     #[test]

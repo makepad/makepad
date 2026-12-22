@@ -308,6 +308,11 @@ pub type SayWaits = Box<dyn Fn(&str, Option<String>) + Send>;
 /// ask starts ([`crate::lease::sched::Sched::update_pin`]).
 pub type PinOf = Arc<dyn Fn(&str) -> Option<(String, String)> + Send + Sync>;
 
+/// Says to the scheduler that a node refused to move from a deployment (a pin key,
+/// [`crate::lease::sched::Sched::refuse_deploy`]). A hold for a proven tip is no refusal: a timed
+/// ask's pin moves that node all the same.
+pub type SayRefused = Box<dyn Fn(&str, &str) + Send + Sync>;
+
 /// The nodes whose apply waits for a timed run, as said through [`SayWaits`].
 struct Waits {
     on: BTreeSet<String>,
@@ -416,6 +421,7 @@ enum Answer {
 /// What the rounds and the pins' moves share.
 struct Follow {
     refused: Refusals,
+    say_refused: SayRefused,
     waits: Mutex<Waits>,
     applied: Mutex<Applied>,
     /// the boxes whose deployment-build room waits in line, each on its own thread that builds the
@@ -448,9 +454,9 @@ impl Follow {
         }
     }
 
-    /// Takes in what `node` answered an order to move to `to`: one that built (`build`: the
-    /// round's) or a catch-up's, which moved the tree alone and leaves the box's prebuild to do.
-    fn answer(&self, report: &mut Report, node: &str, to: &Pin, after: &str, build: bool, result: Result<Pin, String>) -> Answer {
+    /// Takes in what `node`, at deployment `was` as the order went out, answered an order to move
+    /// to `to`: one that built (`build`: the round's) or a catch-up's, which moved the tree alone and leaves the box's prebuild to do.
+    fn answer(&self, report: &mut Report, node: &str, was: &str, to: &Pin, after: &str, build: bool, result: Result<Pin, String>) -> Answer {
         match result {
             Ok(revs) => {
                 report.say(node, format!("applied {}{after}{}", revs.key(), if build { "" } else { " (the tree alone: its prebuild waits for its room's turn, or for the timed ask there)" }));
@@ -486,6 +492,10 @@ impl Follow {
                 } else {
                     // it failed or was unreachable: it waits for no timed run
                     self.waits().done(node);
+                }
+                // (by the node now, or by an unchanged refusal it was not asked again about)
+                if e.contains("apply refused: ") || e.starts_with("{\"err\":\"deployment refused for ") {
+                    (self.say_refused)(node, was);
                 }
                 if e.starts_with("{\"err\":\"deployment refused for ") {
                     report.say(node, e);
@@ -533,12 +543,12 @@ fn pin_pass<'s>(scope: &'s std::thread::Scope<'s, '_>, follow: &'s Follow, moves
             DeployTo::Pin(at) => {
                 m.running.insert(node.clone());
                 drop(m);
-                let apply = apply.clone();
+                let (apply, was) = (apply.clone(), deploy.to_string());
                 scope.spawn(move || {
                     let to = Pin::parse(&at).ok_or_else(|| format!("`{at}` is no pin"));
                     let result = to.as_ref().map_err(String::clone).and_then(|to| apply(&node, to));
                     let mut m = moves.lock().unwrap_or_else(|e| e.into_inner());
-                    let answer = follow.answer(&mut m.report, &node, &to.unwrap_or_default(), "", false, result);
+                    let answer = follow.answer(&mut m.report, &node, &was, &to.unwrap_or_default(), "", false, result);
                     m.not_before.remove(&node);
                     match answer {
                         Answer::Applied => { m.moved.insert(node.clone(), at.clone()); }
@@ -666,9 +676,15 @@ fn room_target(newest: Pin, deploy: Option<&str>, follows: &[(String, String)], 
 fn room_turn(follow: &Follow, report: &mut Report, turn: &RoomTurn, apply: &mut dyn FnMut(&Pin) -> (i32, Vec<String>)) {
     let mut refused: Option<(Pin, i32, Vec<String>)> = None;
     let mut busy_retried = false;
+    let mut at = String::new();
     let (to, result) = loop {
         let to = match (turn.newest)() {
-            Ok(newest) => room_target(newest, (turn.deploy)().as_deref(), turn.follows, turn.has),
+            Ok(newest) => {
+                let deploy = (turn.deploy)();
+                let to = room_target(newest, deploy.as_deref(), turn.follows, turn.has);
+                at = deploy.unwrap_or_default();
+                to
+            }
             Err(e) => break (Pin::default(), Err(e)),
         };
         if let Some((was, code, lines)) = refused.take().filter(|(was, _, _)| *was == to) {
@@ -690,7 +706,7 @@ fn room_turn(follow: &Follow, report: &mut Report, turn: &RoomTurn, apply: &mut 
         let result = apply_result(code, &lines, &to, Applier::Checkout);
         break (to, result);
     };
-    follow.answer(report, turn.node, &to, " (its room's build)", true, result);
+    follow.answer(report, turn.node, &at, &to, " (its room's build)", true, result);
 }
 
 /// A box that catches up for a timed ask moves to that ask's pin now, whatever the rounds are doing: asked again
@@ -748,9 +764,9 @@ fn read_conf(home: &Path) -> Result<AutoConf, String> {
     Ok(AutoConf::parse(&text, &makepad_app_registry::repo_root().unwrap_or_default()))
 }
 
-pub fn start(control_socket: PathBuf, say_waits: SayWaits, pin_of: PinOf) {
+pub fn start(control_socket: PathBuf, say_waits: SayWaits, pin_of: PinOf, say_refused: SayRefused) {
     let home = proto::home();
-    let follow = Arc::new(Follow { refused: Refusals::default(), waits: Mutex::new(Waits { on: BTreeSet::new(), say: say_waits }), applied: Mutex::new(Applied::load(home.join("autosync.state"))), rooms: Mutex::default(), orders: Mutex::default() });
+    let follow = Arc::new(Follow { refused: Refusals::default(), say_refused, waits: Mutex::new(Waits { on: BTreeSet::new(), say: say_waits }), applied: Mutex::new(Applied::load(home.join("autosync.state"))), rooms: Mutex::default(), orders: Mutex::default() });
     {
         let (socket, follow, pin_of) = (control_socket.clone(), follow.clone(), pin_of.clone());
         if let Err(e) = std::thread::Builder::new().name("devhub-autosync-pins".into()).spawn(move || follow_pins(socket, follow, pin_of)) {
@@ -888,7 +904,7 @@ pub fn start(control_socket: PathBuf, say_waits: SayWaits, pin_of: PinOf) {
                         // a batch's exit code is every node's: one node's is its own error lines
                         let code = if batch.len() == 1 { code } else { mine.iter().any(|l| l.starts_with("{\"err\":")) as i32 };
                         let after = landed.map_or(String::new(), |ms| format!(" ({} ms after the landing)", proto::wall_ms().saturating_sub(ms)));
-                        waiting |= follow.answer(&mut report, node, &to, &after, !treed.contains(node), apply_result(code, &mine, &to, appliers[node])) == Answer::Waits;
+                        waiting |= follow.answer(&mut report, node, deploys.get(node).map_or("", String::as_str), &to, &after, !treed.contains(node), apply_result(code, &mine, &to, appliers[node])) == Answer::Waits;
                     }
                 }
                 Ok(())
@@ -981,6 +997,7 @@ mod tests {
         let s2 = said.clone();
         let follow = Follow {
             refused: Refusals::default(),
+            say_refused: Box::new(|_, _| {}),
             waits: Mutex::new(Waits { on: BTreeSet::new(), say: Box::new(move |n, why| s2.lock().unwrap().push((n.to_string(), why))) }),
             applied: Mutex::new(Applied { path: dir.join("autosync.state"), revs: BTreeMap::new(), deferred: BTreeSet::new(), dirty: false }),
             rooms: Mutex::default(),
@@ -1048,12 +1065,12 @@ mod tests {
         assert_eq!(deferred_builds(&left, &nodes, &["node-a".to_string()], &deploys, &follows, |_| false), BTreeMap::from([(pin.clone(), vec!["node-b".to_string()]), (later.clone(), vec!["node-c".to_string()])]), "node-a builds with its move");
         let mut report = Report::default();
         let deferred = || follow.applied.lock().unwrap().deferred.contains("node-a");
-        follow.answer(&mut report, "node-a", &revs(&pin), "", true, Err("link lost".into()));
+        follow.answer(&mut report, "node-a", &pin, &revs(&pin), "", true, Err("link lost".into()));
         assert!(deferred(), "the build did not run");
-        follow.answer(&mut report, "node-a", &revs(&pin), "", true, Err("{\"built\":{\"ok\":false,\"err\":\"boom\"}}".into()));
+        follow.answer(&mut report, "node-a", &pin, &revs(&pin), "", true, Err("{\"built\":{\"ok\":false,\"err\":\"boom\"}}".into()));
         assert!(!deferred(), "a build that failed is said once, not tried each round");
-        follow.answer(&mut report, "node-a", &revs(&pin), "", false, Ok(revs(&pin)));
-        follow.answer(&mut report, "node-a", &revs(&pin), "", true, Ok(revs(&pin)));
+        follow.answer(&mut report, "node-a", &pin, &revs(&pin), "", false, Ok(revs(&pin)));
+        follow.answer(&mut report, "node-a", &pin, &revs(&pin), "", true, Ok(revs(&pin)));
         assert!(!deferred(), "built");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1067,8 +1084,11 @@ mod tests {
     #[test]
     fn a_rooms_turn_builds_the_newest_order_and_never_moves_a_box_back() {
         let dir = std::env::temp_dir().join(format!("devhub-autosync-room-{}", std::process::id()));
+        let refusals = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let told = refusals.clone();
         let follow = Follow {
             refused: Refusals::default(),
+            say_refused: Box::new(move |n, at| told.lock().unwrap().push((n.to_string(), at.to_string()))),
             waits: Mutex::new(Waits { on: BTreeSet::new(), say: Box::new(|_, _| {}) }),
             applied: Mutex::new(Applied { path: dir.join("autosync.state"), revs: BTreeMap::new(), deferred: BTreeSet::from(["node-a".to_string()]), dirty: false }),
             rooms: Mutex::default(),
@@ -1119,10 +1139,12 @@ mod tests {
         }), ["7", "7"]);
         assert!(follow.applied.lock().unwrap().deferred.contains("node-a"));
         // a box on another history: its refusal stands, said once
+        assert!(refusals.lock().unwrap().is_empty(), "a box that had moved on refused nothing");
         order('9');
         assert_eq!(turn(&[p('8').key()], &mut |to| refused(to)), vec!["9"]);
         assert_eq!(at().as_deref(), Some("7"));
         assert!(report.0.get("node-a").is_some_and(|l| l.contains("is not a fast-forward")), "{:?}", report.0);
+        assert_eq!(*refusals.lock().unwrap(), [("node-a".to_string(), p('8').key())], "the scheduler hears where it stays");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1141,6 +1163,7 @@ mod tests {
             initial.save().unwrap();
             let follow = Follow {
                 refused: Refusals::default(),
+                say_refused: Box::new(|_, _| {}),
                 waits: Mutex::new(Waits { on: BTreeSet::new(), say: Box::new(|_, _| {}) }),
                 applied: Mutex::new(initial),
                 rooms: Mutex::default(),

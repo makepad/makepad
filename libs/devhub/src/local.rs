@@ -631,23 +631,59 @@ fn domain_id(host: &dyn EmbeddedInspectHost, who: &str) -> Result<u32, String> {
     Ok(app.id)
 }
 
-fn domain_frame(host: &dyn EmbeddedInspectHost, id: u32, args: &str) -> Result<Vec<u8>, String> {
+/// A finite PNG request, paced on the service thread. Never queue another
+/// readback while a slow client is still accepting the previous image.
+fn domain_frames(host: &dyn EmbeddedInspectHost, id: u32, args: &str,
+    mut wait: impl FnMut(Duration) -> bool, mut send: impl FnMut(Vec<u8>) -> Result<(), String>) -> Result<(), String> {
     let req = makepad_remote::Req::parse(&format!("frames {args}"));
-    if req.get("codec").unwrap_or("png") != "png" || !(req.num("once", 0) == 1 || req.num("n", 0) == 1) {
-        return Err("domain capture supports a single PNG".into());
+    if !req.pos.is_empty() || req.kv.iter().any(|(k, _)| !matches!(k.as_str(), "once" | "n" | "window" | "scale" | "codec" | "fps")) {
+        return Err("unsupported frame option".into());
     }
+    if req.get("codec").unwrap_or("png") != "png" { return Err("domain capture requires PNG".into()); }
+    let count = match (req.get("once"), req.get("n")) {
+        (Some("1"), None) => 1,
+        (None, Some(n)) => n.parse::<u64>().ok().filter(|n| *n > 0).ok_or("invalid frame count")?,
+        _ => return Err("use once=1 or n=<count>".into()),
+    };
     let window = req.get("window").map(str::parse).transpose().map_err(|_| "invalid window")?;
     let scale: f64 = req.get("scale").unwrap_or("1").parse().map_err(|_| "invalid scale")?;
     if !(scale > 0.0 && scale <= 1.0) { return Err("scale must be in (0, 1]".into()); }
-    let f = host.grab(id, window, scale)?;
-    let header = format!(r#"{{"seq":1,"window":{},"w":{},"h":{},"t_ns":{},"codec":"png"}}"#, f.window, f.width, f.height, proto::wall_ms().saturating_mul(1_000_000));
-    Ok(makepad_remote::frames::encode_record(&header, &f.png))
+    let fps: f64 = req.get("fps").unwrap_or("20").parse().map_err(|_| "invalid fps")?;
+    let period = Duration::try_from_secs_f64(1.0 / fps).ok().filter(|d| !d.is_zero()).ok_or("invalid fps")?;
+    let mut due = Instant::now();
+    for seq in 1..=count {
+        if seq > 1 {
+            due = due.checked_add(period).ok_or("frame interval too long")?;
+            if !wait(due.saturating_duration_since(Instant::now())) { break; }
+        }
+        let start = Instant::now();
+        let t_ns = proto::wall_ms().saturating_mul(1_000_000);
+        let f = host.grab(id, window, scale)?;
+        let header = format!(r#"{{"seq":{seq},"window":{},"w":{},"h":{},"t_ns":{t_ns},"codec":"png","frame":{},"patch":{},"capture_ms":{:.3}}}"#,
+            f.window, f.width, f.height, f.frame, f.patch, start.elapsed().as_secs_f64() * 1000.0);
+        send(makepad_remote::frames::encode_record(&header, &f.png))?;
+    }
+    Ok(())
+}
+
+fn gpu_rows(hw: &crate::embed::Hardware, out: &mut Vec<String>) {
+    if !hw.shared_gpu.is_empty() {
+        let busy = hw.gpu_busy_pct.filter(|_| hw.gpus.is_empty())
+            .map_or(String::new(), |pct| format!(r#","util_pct":{pct:.1}"#));
+        out.push(format!(r#"{{"gpu":0,"name":{}{busy}}}"#, json_str(&hw.shared_gpu)));
+    }
+    let shared = usize::from(!hw.shared_gpu.is_empty());
+    for (i, (name, gb)) in hw.gpus.iter().enumerate() {
+        let busy = hw.gpu_busy_pct.filter(|_| shared == 0 && hw.gpus.len() == 1)
+            .map_or(String::new(), |pct| format!(r#","util_pct":{pct:.1}"#));
+        out.push(format!(r#"{{"gpu":{},"name":{},"mem_total_mb":{}{busy}}}"#, i + shared, json_str(name), (gb * 1024.0) as u64));
+    }
 }
 
 /// Replace the desktop relay services before the node accepts a connection. Pin an open
 /// channel to one domain id, even if a different domain later takes the same name.
 pub(crate) fn register_embedded(ep: &makepad_remote::Endpoint, machine: &str, host: Arc<dyn EmbeddedInspectHost>) {
-    use makepad_remote::{conn::{CLOSE_NORMAL, CLOSE_REFUSED}, lines};
+    use makepad_remote::{conn::CLOSE_REFUSED, lines};
     let h = host.clone();
     ep.register("list", 1, lines::service("list", Arc::new(move |_, out| {
         let now = proto::wall_ms();
@@ -672,14 +708,17 @@ pub(crate) fn register_embedded(ep: &makepad_remote::Endpoint, machine: &str, ho
         out.push(format!(r#"{{"machine":{name},"cpu_pct":{:.1},"cores":{},"load1":{:.2},"mem_total_mb":{},"mem_avail_mb":{},"disk_free_gb":{:.1},"disk_total_gb":{:.1}}}"#,
             100.0 * hw.load1 / hw.cores.max(1) as f64, hw.cores, hw.load1, (hw.ram_gb * 1024.0) as u64,
             (hw.ram_avail_gb * 1024.0) as u64, hw.disk_free_gb, hw.disk_total_gb));
-        if let Some(pct) = hw.gpu_busy_pct {
-            out.push(format!(r#"{{"gpu":0,"name":{},"util_pct":{pct:.1}}}"#, json_str(&hw.shared_gpu)));
-        }
+        gpu_rows(&hw, out);
         for a in h.list_apps() {
             out.push(format!(r#"{{"pid":{},"name":{},"rss_mb":{}}}"#, a.id, json_str(&a.app), a.resident_bytes >> 20));
         }
     })));
-    ep.register("fwd", 1, Arc::new(move |conn, open| {
+    ep.register("fwd", 1, forward_embedded(host));
+}
+
+fn forward_embedded(host: Arc<dyn EmbeddedInspectHost>) -> makepad_remote::endpoint::Factory {
+    use makepad_remote::{conn::{CLOSE_NORMAL, CLOSE_REFUSED}, lines};
+    Arc::new(move |conn, open| {
         let mut words = open.args.splitn(3, ' ');
         let who = words.next().unwrap_or("");
         let service = words.next().unwrap_or("");
@@ -693,13 +732,19 @@ pub(crate) fn register_embedded(ep: &makepad_remote::Endpoint, machine: &str, ho
                     Err(e) => out.push(format!(r#"{{"err":{}}}"#, json_str(&e))),
                 }
             }))(conn, open),
+            "app" | "frames" if service == "app" || args.split_whitespace().any(|a| a == "cap=1") => {
+                let factory = host.service(id, service).ok_or_else(|| (CLOSE_REFUSED, format!("no {service} service in domain {id}")))?;
+                factory(conn, makepad_remote::conn::Open { service: service.into(), args, channel: open.channel })
+            }
             "frames" => {
                 let hooks = conn.hooks();
                 std::thread::Builder::new().name("devhub-grab".into()).spawn(move || {
                     (hooks.enter)();
                     let ch = open.channel;
-                    match domain_frame(&*host, id, &args) {
-                        Ok(data) => { let _ = ch.send(data); ch.close(CLOSE_NORMAL, ""); }
+                    match domain_frames(&*host, id, &args,
+                        |delay| matches!(ch.recv_timeout(delay), Err(true)),
+                        |data| ch.send(data).map_err(|e| e.to_string())) {
+                        Ok(()) => ch.close(CLOSE_NORMAL, ""),
                         Err(e) => ch.close(CLOSE_REFUSED, &e),
                     }
                     (hooks.exit)();
@@ -707,7 +752,7 @@ pub(crate) fn register_embedded(ep: &makepad_remote::Endpoint, machine: &str, ho
             }
             _ => Err((CLOSE_REFUSED, format!("unsupported domain service {service}"))),
         }
-    }));
+    })
 }
 
 struct AiHubEndpoint {
@@ -1045,6 +1090,26 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     #[test]
+    fn discrete_gpu_rows_keep_memory_and_do_not_spread_a_single_busy_value() {
+        let mut hw = crate::embed::Hardware { gpus: vec![("gpu".into(), 1.5)], gpu_busy_pct: Some(33.0), ..Default::default() };
+        let mut out = Vec::new();
+        super::gpu_rows(&hw, &mut out);
+        assert_eq!(out, [r#"{"gpu":0,"name":"gpu","mem_total_mb":1536,"util_pct":33.0}"#]);
+        out.clear();
+        hw.gpus.push(("another".into(), 1.0));
+        super::gpu_rows(&hw, &mut out);
+        assert_eq!(out.len(), 2);
+        assert!(out.iter().all(|l| !l.contains("util_pct")));
+        out.clear();
+        hw.shared_gpu = "integrated".into();
+        super::gpu_rows(&hw, &mut out);
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0], r#"{"gpu":0,"name":"integrated"}"#);
+        assert!(out[2].contains(r#""gpu":2"#));
+        assert!(out.iter().all(|l| !l.contains("util_pct")));
+    }
+
+    #[test]
     fn native_domains_are_live_targets_without_desktop_discovery() {
         use crate::embed::{EmbeddedApp, EmbeddedFrame, EmbeddedInspectHost};
         struct Host(Mutex<Vec<EmbeddedApp>>);
@@ -1052,11 +1117,26 @@ mod tests {
             fn list_apps(&self) -> Vec<EmbeddedApp> { self.0.lock().unwrap().clone() }
             fn call(&self, id: u32, service: &str, line: &str) -> Result<Vec<String>, String> {
                 if !self.list_apps().iter().any(|a| a.id == id) { return Err("gone".into()); }
-                Ok(vec![format!("{id} {service} {line}")])
+                Ok(vec![match line {
+                    "status" => r#"{"w":[{"i":2,"pass_dpi":1}]}"#.into(),
+                    "quit" => r#"{"ok":1}"#.into(),
+                    _ => format!("{id} {service} {line}"),
+                }])
+            }
+            fn service(&self, id: u32, name: &str) -> Option<crate::embed::EmbeddedService> {
+                if id != 7 || name != "app" { return None; }
+                Some(Arc::new(|_, open| {
+                    let text = format!("{} {}", open.service, open.args);
+                    std::thread::spawn(move || {
+                        open.channel.send(text.into_bytes()).unwrap();
+                        open.channel.close(makepad_remote::conn::CLOSE_NORMAL, "");
+                    });
+                    Ok(())
+                }))
             }
             fn grab(&self, id: u32, window: Option<u32>, scale: f64) -> Result<EmbeddedFrame, String> {
                 assert_eq!((id, window, scale), (7, Some(2), 0.5));
-                Ok(EmbeddedFrame { window: 2, width: 3, height: 4, png: vec![0,255] })
+                Ok(EmbeddedFrame { window: 2, width: 3, height: 4, png: vec![0,255], frame: 9, patch: 3 })
             }
         }
         let host = Arc::new(Host(Mutex::new(vec![
@@ -1082,12 +1162,69 @@ mod tests {
         assert!(resolve("domain://shell").is_err());
         assert_eq!(resolve("editor"), Ok(7));
         assert!(local.reply("test.7.1", crate::proto::STATUSES[0], "answer").unwrap().starts_with("7 cmd "));
-        let frame = super::domain_frame(&*host, 7, "once=1 window=2 scale=0.5 codec=png").unwrap();
-        let record = makepad_remote::frames::decode_record(&frame).unwrap();
+        let frames = |args: &str, connected| {
+            let mut records = Vec::new();
+            super::domain_frames(&*host, 7, args, |_| connected, |data| {
+                records.push(makepad_remote::frames::decode_record(&data)?);
+                Ok(())
+            }).map(|()| records)
+        };
+        let single = frames("once=1 window=2 scale=0.5 codec=png", true).unwrap();
+        assert_eq!(single.len(), 1);
+        let record = &single[0];
         assert_eq!(record.num("w"), Some(3.0));
         assert_eq!(record.bytes, [0,255]);
-        for args in ["once=1 scale=NaN", "n=2", "once=1 codec=raw", "once=1 window=x"] {
-            assert!(super::domain_frame(&*host, 7, args).is_err());
+        assert_eq!((record.num("frame"), record.num("patch")), (Some(9.0), Some(3.0)));
+        let sequence = "n=3 fps=50 window=2 scale=0.5";
+        let records = frames(sequence, true).unwrap();
+        assert_eq!(records.iter().map(|r| r.num("seq").unwrap()).collect::<Vec<_>>(), [1., 2., 3.]);
+        assert_eq!(frames(sequence, false).unwrap().len(), 1);
+        for args in ["once=1 scale=NaN", "n=0", "n=2 fps=NaN", "n=2 fps=0", "once=1 n=2", "once=1 codec=raw", "once=1 window=x"] {
+            assert!(frames(args, true).is_err(), "{args}");
+        }
+        #[cfg(unix)]
+        {
+            use makepad_remote::{app, carrier::Carrier, frame::FrameReader, link::{Client, Target}, Endpoint};
+            use std::os::unix::net::UnixStream;
+            // A hub strips the node prefix and opens this same factory as 'fwd'.
+            let ep = Endpoint::new("domain test");
+            ep.register("route", 1, super::forward_embedded(host.clone()));
+            let hub = Client::new(Target::Dialer(Arc::new(move || {
+                let carrier = |s: UnixStream| -> std::io::Result<Carrier> {
+                    Ok(Carrier {
+                        reader: FrameReader::new(Box::new(s.try_clone()?)), writer: Box::new(s.try_clone()?),
+                        shutdown: Box::new(move || { let _ = s.shutdown(std::net::Shutdown::Both); }),
+                    })
+                };
+                let (a, b) = UnixStream::pair()?;
+                let ep = ep.clone();
+                let io = carrier(a)?;
+                std::thread::spawn(move || ep.serve(io.reader, io.writer, io.shutdown).unwrap());
+                carrier(b)
+            })), "test");
+            let client = Client::routed(&hub, "7");
+            client.set_timeout(Some(std::time::Duration::from_secs(2)));
+            assert_eq!(client.cmd("click x=12").unwrap().next().unwrap().unwrap(), "7 cmd click x=12");
+            for (cmd, reply) in [("tools", vec!["app list"]), ("call tree.read {}", vec!["app call tree.read", "{}"])] {
+                let mut lines = Vec::new();
+                let argv = cmd.split_whitespace().map(str::to_string).collect::<Vec<_>>();
+                assert!(!app::run(&client, &argv, &mut |s| { lines.push(s.to_string()); true }).unwrap());
+                assert_eq!(lines, reply);
+            }
+            for (cmd, count) in [("grab w=2", 1), ("tweak grab w=2", 1), ("gseq n=2 every_ms=8 w=2", 2), ("gq", 1)] {
+                let mut saved = 0;
+                let mut lines = Vec::new();
+                let argv = format!("{cmd} scale=0.5").split_whitespace().map(str::to_string).collect::<Vec<_>>();
+                let failed = app::run_capture(&client, &argv, &mut |record| {
+                    assert_eq!((record.num("frame"), record.num("patch")), (Some(9.0), Some(3.0)));
+                    assert_eq!(record.bytes, [0,255]);
+                    saved += 1;
+                    Ok(format!("frame-{saved}.png").into())
+                }, &mut |s| { lines.push(s.to_string()); true }).unwrap();
+                assert!(!failed, "{cmd}: {lines:?}");
+                assert_eq!(saved, count, "{cmd}");
+                if cmd == "gq" { assert!(lines[0].contains(r#""quit":1"#)); }
+            }
         }
         host.0.lock().unwrap().push(EmbeddedApp { id: 8, app: "editor".into(), ..Default::default() });
         assert!(resolve("editor").is_err());

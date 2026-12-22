@@ -217,12 +217,13 @@ pub fn register_flow(ep: &Endpoint, machine: &str, board: std::sync::Arc<prewarm
 
 /// Starts the master's watcher when this hub has checkout support; `say_waits` tells the
 /// scheduler which nodes' applies wait for a timed run (Some) and when one waits no more (None);
-/// `pin_of` asks it which node a timed ask pinned, and where.
-pub fn start_autosync(sock: std::path::PathBuf, say_waits: Box<dyn Fn(&str, Option<String>) + Send>, pin_of: std::sync::Arc<dyn Fn(&str) -> Option<(String, String)> + Send + Sync>) {
+/// `pin_of` asks it which node a timed ask pinned, and where; `say_refused` tells it which node
+/// refused to move from which deployment.
+pub fn start_autosync(sock: std::path::PathBuf, say_waits: Box<dyn Fn(&str, Option<String>) + Send>, pin_of: std::sync::Arc<dyn Fn(&str) -> Option<(String, String)> + Send + Sync>, say_refused: Box<dyn Fn(&str, &str) + Send + Sync>) {
     #[cfg(feature = "checkout")]
-    autosync::start(sock, say_waits, pin_of);
+    autosync::start(sock, say_waits, pin_of, say_refused);
     #[cfg(not(feature = "checkout"))]
-    let _ = (sock, say_waits, pin_of);
+    let _ = (sock, say_waits, pin_of, say_refused);
 }
 
 /// The log of a running launch of this node (None: not one of its launches).

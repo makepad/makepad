@@ -66,6 +66,8 @@ pub const HELP: &str = "  lease <kind> [--node N [--series S|--pin-why R]|--need
                                           ci: its own tree and target, beside ordinary work, never timed or user boxes;
                                           --needs gui=1: a run that opens windows (a test, a timed GUI measurement),
                                           on its box's WM display, only nodes that take screen leases;
+                                          --needs checkout=1 for commands that read .git or repository history.
+                                          A MakepadOS domain or Linux VM receives the pinned files and shipped edits only.
                                           lan=1: the run uses the LAN (any MAKEPAD_LAN=1 run asks it by itself): no Mac, as macOS keeps devhub's children off the Local Network;
                                           gpu=1: a box with a GPU, gpu=<name>: one with that in its name;
                                           gpu on a Mac is a GPU timing, which drains its box: pictures and counters
@@ -629,6 +631,15 @@ struct Opts {
     fresh: bool,
 }
 
+impl Opts {
+    fn require_checkout(&mut self) -> Result<(), String> {
+        if self.req.look { return Err("--look holds no checkout".into()); }
+        super::sched::add_needs(&mut self.req.needs, "checkout=1")?;
+        self.tree = true;
+        Ok(())
+    }
+}
+
 /// Flags handled by the client instead of fields in the lease request.
 #[cfg(test)]
 const LOCAL_FLAGS: &[(&str, &str)] = &[
@@ -786,6 +797,11 @@ fn parse(kind: &str, lane: Option<&str>, args: &[&str]) -> Result<Opts, String> 
     if let Some(what) = super::argv::changes_toolchain(&cmd).filter(|_| !req.whole) {
         eprintln!("makepad devhub: `{what}` changes its box's toolchain: the lease takes the box whole");
         req.whole = true;
+    }
+    if super::sched::needs_checkout(&req.needs) {
+        if req.look { return Err("--look holds no checkout".into()); }
+        if lane.is_none() && req.rev.is_none() { return Err("lease with checkout=1 needs --rev".into()); }
+        tree = true;
     }
     if req.look && tree {
         return Err("--look holds no tree: drop --tree".into());
@@ -1698,15 +1714,15 @@ fn snap(root: &Path, rev: &str, uncommitted: bool, commits_only: bool, also: &[S
     let stage = tmp.join(format!("{SNAP_PREFIX}{}-{}", std::process::id(), SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
     let _ = std::fs::remove_dir_all(&stage);
     let mut snap = Snap { stage, entries: Vec::new(), deleted, patched: patched.len() };
-    for e in found {
+    for mut e in found {
         if e.link.is_none() {
             let to = snap.stage.join(&e.path);
             let err = |err: std::io::Error| format!("staging {}: {err}", e.path);
-            let (bytes, mtime_us, _) = super::ship::read_stable(&root.join(&e.path)).map_err(err)?;
             std::fs::create_dir_all(to.parent().unwrap_or(&snap.stage)).map_err(err)?;
-            std::fs::write(&to, &bytes).map_err(err)?;
-            std::fs::set_permissions(&to, std::fs::metadata(root.join(&e.path)).map_err(err)?.permissions()).map_err(err)?;
-            std::fs::File::options().write(true).open(&to).and_then(|f| f.set_modified(std::time::UNIX_EPOCH + Duration::from_micros(mtime_us))).map_err(err)?;
+            let (bytes, mtime_us, exec) = super::ship::snapshot_file(&root.join(&e.path), &to).map_err(err)?;
+            e.size = bytes.len() as u64;
+            e.mtime_us = mtime_us;
+            e.exec = exec;
         }
         snap.entries.push(e);
     }
@@ -1861,7 +1877,7 @@ fn stage_patched(stage: &Path, patched: &[(String, Vec<u8>, u32)]) -> Result<Vec
             std::fs::set_permissions(&to, std::fs::Permissions::from_mode(*mode)).map_err(e)?;
         }
         super::ship::entries(stage, path, &mut entries)?;
-        if let Some(e) = entries.last_mut() { e.exec = mode & 0o111 != 0; }
+        if let Some(e) = entries.last_mut() { e.exec = super::ship::mode_executable(*mode); }
     }
     Ok(entries)
 }
@@ -1953,19 +1969,22 @@ fn run_worktree_into(o: &mut Opts, uncommitted: bool, test: Option<&str>, out: &
         }
     }
     o.req.command_profile(&o.cmd);
-    // a JIT `makepad test` of a package whose tests read the checkout itself (cargo on it, its
-    // history: `test-tree`) takes the lane's tree, as `devhub test` gives it (`test`: it did): an
-    // overlay's tree is one only the JIT process reads
-    if test.is_none() && !o.tree && !o.req.look && Src::for_run(o.req.kind, &o.cmd, false, false) == Src::Overlay {
+    // `devhub test` already read the manifest. Direct commands need the same
+    // checkout requirement even if they already chose a tree.
+    #[cfg(feature = "checkout")]
+    if test.is_none() {
         let rev = o.req.rev.clone().unwrap_or_default();
         let Some(pin) = super::Pin::of_rev(&rev) else {
             eprintln!("makepad devhub {word}: rev `{rev}` is not pinned");
             return (2, false);
         };
-        match crate::jit_misses::test_tree_of(&root, &pin.pair(), &o.cmd) {
+        match crate::jit_misses::TestTrees::new(&root, &pin).for_command(&o.cmd) {
             Ok(Some(line)) => {
                 eprintln!("makepad devhub {word}: {line}");
-                o.tree = true;
+                if let Err(e) = o.require_checkout() {
+                    eprintln!("makepad devhub {word}: {e}");
+                    return (2, false);
+                }
             }
             Ok(None) => {}
             Err(e) => {
@@ -1974,7 +1993,7 @@ fn run_worktree_into(o: &mut Opts, uncommitted: bool, test: Option<&str>, out: &
             }
         }
     }
-    o.req.src = Src::for_run(o.req.kind, &o.cmd, o.tree, o.req.look);
+    o.req.src = Src::for_run(o.req.kind, &o.cmd, o.tree || super::sched::needs_checkout(&o.req.needs), o.req.look);
     // a command that names a file of the lane's `local/` it does not ship would find nothing on
     // its box: refused before it asks ([`super::ship::named_unshipped`])
     if let Some(p) = super::ship::named_unshipped(&root, &rel, &o.cmd, &also_named()) {
@@ -2464,7 +2483,7 @@ fn enter_live_tree(lane: &str) -> Result<(), String> {
 
 fn test(lane: &str, pkg: &str, rest: &[&str]) -> i32 {
     let parsed = (|| -> Result<_, String> {
-        if pkg.is_empty() || pkg.starts_with('-') || !pkg.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) {
+        if !crate::proto::valid_package(pkg) {
             return Err(format!("`{pkg}` is not a package name"));
         }
         // (before anything reads this shell's worktree)
@@ -2565,14 +2584,18 @@ fn test(lane: &str, pkg: &str, rest: &[&str]) -> i32 {
             o.req.class = pkg_class.clone();
             if live { o.req.class = format!("live:{}", o.req.class); }
         }
-        let own = if native { false } else {
-            let p = crate::jit_misses::test_package_at(&root, &pin, pkg)?;
-            // tests that read the checkout itself (its history, cargo on it) say so in their
-            // Cargo.toml, and run in the lane's tree: an overlay has neither
-            if let Some(why) = p.tree.as_ref().filter(|_| !o.tree) {
-                eprintln!("devhub test: {}", crate::jit_misses::tree_line(pkg, &why));
-                o.tree = true;
+        let p = if native {
+            crate::jit_misses::TestPackage {
+                #[cfg(feature = "checkout")]
+                tree: crate::jit_misses::TestTrees::new(&root, &pin).reason(pkg)?.map(str::to_string),
+                ..Default::default()
             }
+        } else { crate::jit_misses::test_package_at(&root, &pin, pkg)? };
+        if let Some(why) = &p.tree {
+            eprintln!("devhub test: {}", crate::jit_misses::tree_line(pkg, why));
+            o.require_checkout()?;
+        }
+        let own = if native { false } else {
             // a target its Cargo.toml runs under cargo (native-tests): a run that selects it goes
             // there whole, as the tests bucket runs it. A live run checks the target it found.
             let select = if let Some(suite) = &suite {
@@ -4836,6 +4859,19 @@ mod restart_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checkout_need_selects_a_worktree_and_survives_explicit_tree() {
+        let mut test = parse("test", Some("topic"), &["--tree", "--needs", "os=linux"]).unwrap();
+        test.require_checkout().unwrap();
+        test.require_checkout().unwrap();
+        assert_eq!(test.req.needs, super::super::sched::parse_needs("os=linux,checkout=1"));
+        let script = parse("test", Some("topic"), &["--needs", "checkout=1", "--", "sh", "tools/check.sh"]).unwrap();
+        assert!(script.tree);
+        assert!(parse("test", Some("topic"), &["--look", "--needs", "checkout=1"]).is_err());
+        assert!(parse("test", Some("topic"), &["--look"]).unwrap().require_checkout().is_err());
+        assert!(parse("test", Some("topic"), &["--needs", "checkout=0"]).unwrap().require_checkout().is_err());
+    }
 
     /// A live test ships the named lane's worktree when the shell is outside it, and refuses a
     /// main checkout for a lane that has none.

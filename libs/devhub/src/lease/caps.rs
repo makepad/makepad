@@ -438,7 +438,9 @@ fn measure_with(node: &str, conf: &LeaseConf, apply: &str, hardware: Option<crat
         if let Some(display) = &c.display { parts.push(format!("display {display}")); }
         c.spec = parts.join(" · ");
     }
-    c.slots = conf.slots(c.gpus.len() as u32 + u32::from(embedded && !c.shared_gpu.is_empty()));
+    let native = c.gpus.len() as u32 + u32::from(embedded && !c.shared_gpu.is_empty());
+    let guest = c.vm_pool.is_some_and(|p| p.slots > 0 && (p.venus || p.exclusive));
+    c.slots = conf.slots(native + u32::from(guest));
     c.disk_floor_gb = c.disk_floor_gb.max(conf.disk_floor_gb);
     c.disk_warn_gb = super::disk::warn_gb(c.disk_total_gb, c.disk_floor_gb);
     c.timed = conf.timed;

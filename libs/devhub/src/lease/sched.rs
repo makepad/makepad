@@ -47,7 +47,7 @@
 //! ([`Sched::mac_refusal`]); a bench box takes the pool's overflow between timed series.
 //! A gpu lease that needs macOS is Metal work on the box to itself: it is a timed lease.
 
-use super::runner::RunLane;
+use super::runner::{RunLane, VmGpu};
 use super::{Caps, Cost, CostClass, Kind, Pin, Priority, Role, Src};
 use crate::proto::{hub_record, Record, Sev};
 use makepad_remote::json_str;
@@ -517,7 +517,7 @@ pub fn slots(c: &Caps, kind: Kind) -> u32 {
         return c.slots(kind);
     }
     match kind {
-        Kind::Gpu => c.gpus.len().min(1) as u32,
+        Kind::Gpu => u32::from(host_gpu_slots(c) > 0 || is_makepados(c) && (venus(c) || exclusive_pci(c))),
         Kind::Inspect => u32::MAX,
         _ => 1,
     }
@@ -1074,6 +1074,8 @@ impl Req {
     fn run_lane(&self, c: &Caps) -> RunLane {
         if !is_makepados(c) || !self.set_up_on_node() { return RunLane::Process; }
         if self.needs.iter().any(|(k, v)| match k.as_str() {
+            "lane" => v == "vm",
+            "vm-gpu" => true,
             "os" => v.eq_ignore_ascii_case("linux"),
             "vm" | "vulkan" => !matches!(v.to_ascii_lowercase().as_str(), "0" | "no" | "off" | "false"),
             _ => false,
@@ -1093,13 +1095,35 @@ impl Req {
     }
 
     fn check_platform(&self, c: &Caps) -> Result<(), &'static str> {
+        let checkout = needs_checkout(&self.needs);
+        if checkout && self.src == Src::Overlay { return Err("checkout=1 requires a worktree"); }
         if !is_makepados(c) { return Ok(()); }
+        // A domain's source and a VM's private upper both start at the pinned
+        // files. Neither contains the Git worktree used by checkout tests or CI.
+        if checkout || self.kind == Kind::Ci && self.src == Src::Tree {
+            return Err("needs a Git checkout with history. MakepadOS serves a source snapshot");
+        }
         if self.kind == Kind::Timed { return Err("timed leases need a native timing host"); }
         if self.hub_build() { return Err("an embedded hub does not build itself"); }
         match self.run_lane(c) {
             RunLane::Vm if !linux_vm(c) => Err("needs a Linux VM for this command on MakepadOS"),
-            RunLane::Vm if c.vulkan.is_empty() && vm_gpu_need(self.kind, self.needs.iter().map(|(k, v)| (k.as_str(), v.as_str()))) =>
-                Err("needs GPU support in the Linux VM"),
+            // Linux work that names no arch means x86-64: an ARM64 guest would run its
+            // tests and build its binaries for another target.
+            RunLane::Vm if !matches_arch(c, "x86_64") && !self.needs.iter().any(|(k, _)| k == "arch") => {
+                Err("a Linux VM job without an arch runs on x86_64 (name this guest with --needs arch=aarch64)")
+            }
+            RunLane::Vm => {
+                if c.vm_pool.as_ref().is_some_and(|p| p.slots == 0 || c.vm_cores == 0
+                    || !c.vm_ram_gb.is_finite() || c.vm_ram_gb <= 0.0
+                    || !p.reserve_gb.is_finite() || p.reserve_gb < c.vm_ram_gb) {
+                    return Err("no usable Linux VM capacity");
+                }
+                match self.vm_gpu() {
+                    VmGpu::Venus if !venus(c) => Err("needs Venus GPU support in the Linux VM"),
+                    VmGpu::Exclusive if !exclusive_pci(c) => Err("needs an exclusive PCI GPU in the Linux VM"),
+                    _ => Ok(()),
+                }
+            }
             RunLane::Domain if !c.has("domain-runs") => Err("needs domain-runs on MakepadOS"),
             RunLane::Domain if c.has("git-blobs") && c.has("overlay-edits") => Ok(()),
             RunLane::Domain => {
@@ -1117,7 +1141,73 @@ impl Req {
     }
 
     fn meets_needs(&self, c: &Caps) -> bool {
-        self.check_platform(c).is_ok() && self.needs.iter().all(|(k, v)| meets(c, k, v))
+        self.check_platform(c).is_ok() && self.needs.iter().all(|(k, v)| self.meets_need(c, k, v))
+    }
+
+    fn vm_gpu(&self) -> VmGpu {
+        vm_gpu_need(self.kind, self.needs.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+    }
+
+    fn vm_on(&self, c: &Caps) -> Option<VmGpu> {
+        (is_makepados(c) && self.run_lane(c) == RunLane::Vm).then(|| self.vm_gpu())
+    }
+
+    // The granted runner survives a changed class or node report, including cleanup.
+    fn granted_vm(&self) -> Option<VmGpu> {
+        self.needs.iter().any(|(k, v)| k == "lane" && v == "vm").then(|| self.vm_gpu())
+    }
+
+    /// What one command may use. A fixed-size guest cannot borrow the spare
+    /// cores or memory of another guest. Old hubs omitted zero-valued limits.
+    fn width(&self, c: &Caps) -> u32 {
+        let host = c.cores_for(self.kind);
+        if c.vm_cores != 0 && self.vm_on(c).is_some() { host.min(c.vm_cores) } else { host }
+    }
+
+    fn usable_ram(&self, c: &Caps, host: f64) -> f64 {
+        if c.vm_ram_gb > 0.0 && self.vm_on(c).is_some() { host.min(c.vm_ram_gb) } else { host }
+    }
+
+    fn meets_need(&self, c: &Caps, key: &str, value: &str) -> bool {
+        if !matches!(key, "lane" | "vm-gpu" | "cores" | "ram" | "gpu" | "vulkan") { return meets(c, key, value); }
+        let Some(mode) = self.vm_on(c) else {
+            return !matches!(key, "lane" | "vm-gpu") && meets(c, key, value);
+        };
+        match key {
+            "cores" => gb(value).is_some_and(|n| n <= f64::from(self.width(c))),
+            "ram" => gb(value).is_some_and(|n| n <= self.usable_ram(c, c.ram_gb)),
+            "vm-gpu" => match mode {
+                VmGpu::Venus => value.eq_ignore_ascii_case("venus") && venus(c),
+                VmGpu::Exclusive => value.eq_ignore_ascii_case("exclusive") && exclusive_pci(c),
+                VmGpu::None => false,
+            },
+            // The guest gets one device. The host's adapter names and its
+            // Vulkan implementation say nothing about a passthrough driver.
+            "gpu" => match value.to_ascii_lowercase().as_str() {
+                "0" | "no" | "off" | "false" => mode == VmGpu::None,
+                "" | "1" | "yes" | "on" | "true" => mode != VmGpu::None,
+                _ => false,
+            },
+            "vulkan" => match value.to_ascii_lowercase().as_str() {
+                "0" | "no" | "off" | "false" => mode != VmGpu::Venus,
+                "" | "1" | "yes" | "on" | "true" | "venus" => mode == VmGpu::Venus && venus(c),
+                _ => false,
+            },
+            _ => meets(c, key, value),
+        }
+    }
+
+    fn has_need(&self, c: &Caps, key: &str) -> Option<String> {
+        if let Some(mode) = self.vm_on(c) {
+            match key {
+                "cores" => return Some(format!("{} in a VM", self.width(c))),
+                "ram" => return Some(format!("{:.2} GB in a VM", self.usable_ram(c, c.ram_gb))),
+                "gpu" => return Some(if mode == VmGpu::None { "none" } else { "one guest GPU, model unreported" }.into()),
+                "vulkan" => return Some(if mode == VmGpu::Venus && venus(c) { "venus" } else { "none verified in this guest" }.into()),
+                _ => {}
+            }
+        }
+        has(c, key)
     }
 
     /// The hub features this request's fields need: work waits only for facilities it uses.
@@ -1444,6 +1534,10 @@ pub fn parse_needs(s: &str) -> Vec<(String, String)> {
     s.split(',').filter_map(|kv| kv.split_once('=')).map(|(k, v)| (k.trim().to_string(), v.trim().to_string())).collect()
 }
 
+pub(crate) fn needs_checkout(needs: &[(String, String)]) -> bool {
+    needs.iter().any(|(key, value)| key == "checkout" && value == "1")
+}
+
 /// A repeated `--avoid` adds its boxes to those of the ones before it (each once): never the
 /// last alone. Given `--avoid <a> --avoid <b>`, a lease kept only `<b>`, ran on `<a>` and was
 /// lost when that box dropped off the network (11-21).
@@ -1583,6 +1677,16 @@ impl CostSource {
     }
 }
 
+/// What a guest reserved on the physical host at grant time. Its visible
+/// RAM excludes the target overlay and GPU backing. Keep the reservation
+/// when a later caps sample reports a smaller template.
+#[derive(Clone, Copy, Debug)]
+struct VmGrant {
+    cores: u32,
+    reserve_gb: f64,
+    forced: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct Lease {
     pub id: String,
@@ -1600,6 +1704,7 @@ pub struct Lease {
     /// Whether its RAM need was weighed as a warm run's at its grant ([`Sched::ram_warm_on`]).
     ram_warm: Option<bool>,
     pub cost: Cost,
+    vm: Option<VmGrant>,
     /// What its run gets on its box, decided at its grant ([`Self::run_cores`]).
     run: f64,
     /// Whether the class had a measured RAM need when this lease was granted.
@@ -1763,7 +1868,9 @@ impl Lease {
     /// Forget the runner selected at a failed start. A different box can take the same ask.
     fn requeue(&mut self, now: u64) -> String {
         self.finish_git_start();
-        self.req.needs.retain(|(k, _)| k != "lane");
+        if !self.vm.take().is_some_and(|vm| vm.forced) {
+            self.req.needs.retain(|(k, _)| k != "lane");
+        }
         self.start.clear();
         self.state = State::Queued;
         self.queue_sample_ms = self.phases.0.last().map_or(now, |s| s.end.max(now));
@@ -2307,6 +2414,16 @@ impl NodeView {
             let busy = c.gpu_busy.get(i).map_or(String::new(), |(u, m)| format!(" {u:.0}% {m:.0}/"));
             s.push_str(&format!(" \u{b7} {}{busy}{}{v:.0} GB", g.trim_start_matches("NVIDIA ").trim_start_matches("GeForce "), if busy.is_empty() { " " } else { "" }));
         }
+        if is_makepados(c) {
+            if !c.shared_gpu.is_empty() { s.push_str(&format!(" \u{b7} shared GPU {}", c.shared_gpu)); }
+            if let Some(pool) = c.vm_pool.filter(|_| linux_vm(c)) {
+                let ready = |gpu| if pool.ready(gpu) { "ready" } else { "not ready" };
+                s.push_str(&format!(" \u{b7} Linux VM {} CPU slot{}, {} vCPU, {:.2} GB each ({:.2} GB reserved), CPU {}",
+                    pool.slots, if pool.slots == 1 { "" } else { "s" }, c.vm_cores, c.vm_ram_gb, pool.reserve_gb, ready(VmGpu::None)));
+                if pool.venus { s.push_str(&format!(", Venus {}", ready(VmGpu::Venus))); }
+                if pool.exclusive { s.push_str(&format!(", exclusive PCI {}", ready(VmGpu::Exclusive))); }
+            }
+        }
         if let Some((p, ch)) = c.battery {
             s.push_str(&format!(" \u{b7} battery {p}%{}", if ch { " charging" } else { "" }));
         }
@@ -2813,6 +2930,7 @@ impl From<Never> for Block {
 /// Lease charges and the work outside them, for one admission check.
 struct InUse {
     cost: Cost,
+    guests: Guests,
     ids: Vec<String>,
     outside: f64,
     /// the core charges before capping background work at its grant, for the short and aged lines
@@ -3066,6 +3184,9 @@ pub struct Sched {
     /// kept a broken hub (11-03). Their askers set and clear them
     /// ([`super::master::Master::update_waits`]).
     pub update_waits: HashMap<String, BTreeMap<&'static str, String>>,
+    /// The deployment (a pin key) each box last refused to move from ([`Self::refuse_deploy`]):
+    /// while it is there, no catch-up comes ([`Self::deploy_stuck`])
+    deploy_refused: HashMap<String, String>,
     /// The deployment the updates move to (work's and commercial main's tips,
     /// a pin key), as the master's roll last read it: where a box that fell behind
     /// catches up to ([`Self::pin_updates`])
@@ -3308,12 +3429,73 @@ fn linux_vm(c: &Caps) -> bool {
     c.vm.iter().any(|guest| guest.split_once('-').is_some_and(|(os, arch)| os.eq_ignore_ascii_case("linux") && matches_arch(c, arch)))
 }
 
+fn venus(c: &Caps) -> bool {
+    c.vm_pool.as_ref().map_or_else(|| c.vulkan.eq_ignore_ascii_case("venus"), |p| p.venus)
+}
+
+fn exclusive_pci(c: &Caps) -> bool {
+    c.vm_pool.as_ref().is_some_and(|p| p.exclusive)
+}
+
+fn host_gpu_slots(c: &Caps) -> usize {
+    c.gpus.len() + usize::from(is_makepados(c) && !c.shared_gpu.is_empty())
+}
+
+/// One full reservation for each fixed-size guest. The CPU pool permits
+/// concurrent clones. Either GPU backend needs the VM pool alone and does
+/// not take a native renderer's slot.
+#[derive(Clone, Copy, Default)]
+struct Guests {
+    count: u32,
+    gpu: VmGpu,
+}
+
+impl Guests {
+    fn add(&mut self, vm: Option<VmGpu>) {
+        if let Some(mode) = vm {
+            self.count += 1;
+            if mode != VmGpu::None { self.gpu = mode; }
+        }
+    }
+
+    fn refusal(&self, c: &Caps, vm: Option<VmGpu>) -> Option<&'static str> {
+        let mode = vm?;
+        if self.count > 0 {
+            match if self.gpu == VmGpu::None { mode } else { self.gpu } {
+                VmGpu::Venus => return Some("Venus requires the VM pool alone"),
+                VmGpu::Exclusive => return Some("exclusive PCI GPU requires the VM pool alone"),
+                VmGpu::None => {}
+            }
+        }
+        let slots = c.vm_pool.as_ref().map_or(1, |p| p.slots);
+        (self.count >= slots).then_some("all Linux VM slots reserved")
+    }
+}
+
+/// Translate a candidate's guest-visible cost into shared physical costs.
+/// A GPU request in a VM reserves a guest provider, accounted in Guests.
+fn host_cost(c: &Caps, vm: Option<VmGpu>, mut cost: Cost) -> Cost {
+    if vm.is_some() {
+        // The build guest starts every vCPU even for a serial command.
+        cost.cores = cost.cores.max(f64::from(c.vm_cores));
+        cost.gpus = 0;
+        cost.ram_gb = cost.ram_gb.max(c.vm_pool.as_ref().map_or(c.vm_ram_gb, |p| p.reserve_gb));
+    }
+    cost
+}
+
 /// What a box has for a need's key, said beside a need it fails.
 fn has(c: &Caps, k: &str) -> Option<String> {
     match k {
         "arch" => Some(c.arch.clone()),
         "os" => Some(c.os.clone()),
         "vm" => Some(if c.vm.is_empty() { "none".into() } else { c.vm.join("+") }),
+        "vm-gpu" if is_makepados(c) => Some(match (venus(c), exclusive_pci(c)) {
+            (true, true) => "venus+exclusive",
+            (true, false) => "venus",
+            (false, true) => "exclusive",
+            _ => "none",
+        }.into()),
         "vulkan" => Some(if c.vulkan.is_empty() { "none".into() } else { c.vulkan.clone() }),
         "lan" => Some(if is_mac(c) { "no (macOS keeps devhub's children off the Local Network)" } else { "yes" }.into()),
         "role" => Some(c.role().as_str().to_string()),
@@ -3353,7 +3535,9 @@ fn meets(c: &Caps, k: &str, v: &str) -> bool {
     let lv = v.to_ascii_lowercase();
     match k {
         "arch" => matches_arch(c, v),
+        "checkout" => v == "1" && !is_makepados(c),
         "os" => c.os.eq_ignore_ascii_case(v) || (lv == "linux" && is_makepados(c) && linux_vm(c)),
+        "lane" => v == "vm" && is_makepados(c) && linux_vm(c),
         "vm" => match lv.as_str() {
             "0" | "no" | "off" | "false" => c.vm.is_empty(),
             "linux" | "1" | "yes" | "on" | "true" | "" => linux_vm(c),
@@ -3406,9 +3590,16 @@ fn meets(c: &Caps, k: &str, v: &str) -> bool {
 
 /// Both a device name and a positive count select a GPU. The master's
 /// top-level `gpu` field controls native timing and is separate from VM needs.
-pub(super) fn vm_gpu_need<'a>(kind: Kind, mut needs: impl Iterator<Item = (&'a str, &'a str)>) -> bool {
-    kind == Kind::Gpu || needs.any(|(k, v)| matches!(k, "gpu" | "vulkan")
-        && !matches!(v.to_ascii_lowercase().as_str(), "0" | "no" | "off" | "false"))
+pub(super) fn vm_gpu_need<'a>(kind: Kind, needs: impl Iterator<Item = (&'a str, &'a str)>) -> VmGpu {
+    let mut gpu = kind == Kind::Gpu;
+    for (key, value) in needs {
+        if key == "vm-gpu" && value.eq_ignore_ascii_case("exclusive") { return VmGpu::Exclusive; }
+        if matches!(key, "gpu" | "vulkan" | "vm-gpu")
+            && !matches!(value.to_ascii_lowercase().as_str(), "0" | "no" | "off" | "false") {
+            gpu = true;
+        }
+    }
+    if gpu { VmGpu::Venus } else { VmGpu::None }
 }
 
 /// A need that any display meets: `gui`, or `display` with no name ([`meets`]).
@@ -3543,6 +3734,7 @@ impl Sched {
             update_drain: HashSet::new(),
             hub_restarts: HashMap::new(),
             update_waits: HashMap::new(),
+            deploy_refused: HashMap::new(),
             tips: String::new(),
             landed: Vec::new(),
             live_idle: HashSet::new(),
@@ -3816,6 +4008,8 @@ impl Sched {
 
     fn jit_build_charge(&self, name: &str, l: &Lease) -> Option<f64> {
         if !l.req.set_up_on_node() { return None; }
+        // Embedded runs never execute the desktop hub's JIT build step.
+        if self.nodes.get(name).and_then(|n| n.caps.as_ref()).is_some_and(is_makepados) { return None; }
         if self.tree_builds(name, l) { return self.jit_build_cores(name, l.req.kind); }
         if l.req.src != Src::Overlay || l.req.jit_ids().is_empty() || l.node_phases.0.iter().any(|s| s.phase == "run") { return None; }
         let c = self.nodes.get(name)?.caps.as_ref()?;
@@ -4137,7 +4331,7 @@ impl Sched {
     fn call_cores_on(&self, l: &Lease, name: Option<&str>, cost: &Cost) -> f64 {
         if l.req.cores.is_some() || !self.is_live_job(l) { return cost.cores; }
         let Some((p90, _)) = self.call_p90(&l.req, !self.live_called.contains(&l.id)) else { return cost.cores };
-        let most = name.and_then(|n| self.nodes.get(n)).and_then(|n| n.caps.as_ref()).map_or(f64::INFINITY, |c| c.cores_for(l.req.kind) as f64);
+        let most = name.and_then(|n| self.nodes.get(n)).and_then(|n| n.caps.as_ref()).map_or(f64::INFINITY, |c| f64::from(l.req.width(c)));
         p90.ceil().max(1.0).min(most)
     }
 
@@ -4672,6 +4866,19 @@ impl Sched {
     /// Fresh caps from the node's hub; true when the node was down (push it its policy).
     pub fn set_caps(&mut self, name: &str, caps: Caps, now: u64) -> bool {
         self.native_wait.remove(name);
+        // A pre-pool master saved the selected runner but only the job's
+        // cost. On restart the journal precedes the first node report.
+        if is_makepados(&caps) && self.nodes.get(name).is_none_or(|n| n.caps.is_none()) {
+            for l in self.leases.iter_mut().filter(|l| l.node.as_deref() == Some(name)) {
+                if let Some(vm) = l.vm.as_mut().filter(|vm| vm.cores == 0) {
+                    vm.cores = caps.vm_cores;
+                    vm.reserve_gb = vm.reserve_gb.max(host_cost(&caps, Some(l.req.vm_gpu()), l.cost).ram_gb);
+                }
+            }
+            for (_, req, cost, _) in self.restoring.values_mut().filter(|(n, ..)| n == name) {
+                *cost = host_cost(&caps, req.granted_vm(), *cost);
+            }
+        }
         for (lease, _, what) in &caps.lease_builds {
             self.built.insert(lease.clone(), (now, what.clone()));
         }
@@ -5336,6 +5543,7 @@ impl Sched {
         Lease {
             id,
             cost: req.allocation(false),
+            vm: None,
             run: req.allocation(false).cores,
             ram_measured: false,
             jit_jobs: None,
@@ -5576,7 +5784,7 @@ impl Sched {
             // until its cleanup is confirmed it holds what it held running: an ended run grows no
             // more, so a measured class's weight no longer counts (an asked RAM stays its ask)
             let mut held = self.charged(&l);
-            if let Some(gb) = l.ram_held_gb.filter(|_| l.req.ram_gb.is_none()) { held.ram_gb = gb; }
+            if let Some(gb) = l.ram_held_gb.filter(|_| l.vm.is_none() && l.req.ram_gb.is_none()) { held.ram_gb = gb; }
             let mut cleanup_req = l.req.clone();
             cleanup_req.keep_dir = self.keep_pending.get(&l.id).cloned();
             self.restoring.insert(l.id.clone(), (n.clone(), cleanup_req, held, now));
@@ -6019,6 +6227,9 @@ impl Sched {
                 req.priority = l.priority;
                 let mut output = String::new();
                 if l.state.live() {
+                    if let Some(vm) = l.vm {
+                        output.push_str(&format!(r#","vm_cores":{},"vm_reserve_gb":{},"vm_forced":{}"#, vm.cores, vm.reserve_gb, vm.forced));
+                    }
                     if l.out_bytes > 0 { output.push_str(&format!(r#","out_bytes":{}"#, l.out_bytes)); }
                     if let Some(t) = l.out_grew_ms { output.push_str(&format!(r#","out_grew_ms":{t}"#)); }
                 }
@@ -6247,6 +6458,12 @@ impl Sched {
         let l = Lease {
             id: id.clone(),
             cost,
+            vm: req.granted_vm().map(|_| VmGrant {
+                cores: v.get("vm_cores").and_then(|v| v.as_u64()).and_then(|n| u32::try_from(n).ok()).unwrap_or(0),
+                reserve_gb: v.get("vm_reserve_gb").and_then(super::num)
+                    .filter(|n| n.is_finite() && *n > 0.0).unwrap_or(cost.ram_gb),
+                forced: v.get("vm_forced").and_then(|v| v.as_bool()).unwrap_or(false),
+            }),
             // (granted before: its run's cores went out with its start)
             run: v.get("run_cores").and_then(super::num).filter(|n| n.is_finite() && *n > 0.0)
                 .unwrap_or_else(|| if req.own_build() { req.cores.map_or(cost.cores, |a| a.ceil().max(1.0).min(cost.cores)) } else { cost.cores }),
@@ -6758,8 +6975,8 @@ impl Sched {
         for (key, v) in &l.req.needs {
             // (a box whose display is away for now meets a gui ask later: it waits there,
             // [`Self::display_away`])
-            if !meets(c, key, v) && !(wm_need(key, v) && self.display_away(name, c)) {
-                return Err(match has(c, key) { Some(h) => format!("needs {key}={v}, it has {key}={h}"), None => format!("needs {key}={v}") }.into());
+            if !l.req.meets_need(c, key, v) && !(wm_need(key, v) && self.display_away(name, c)) {
+                return Err(match l.req.has_need(c, key) { Some(h) => format!("needs {key}={v}, it has {key}={h}"), None => format!("needs {key}={v}") }.into());
             }
         }
         // a cross-target build needs that target's std on the box; installing one (`rustup target
@@ -6836,13 +7053,24 @@ impl Sched {
 
     /// Whether the box could ever hold the cost.
     fn holds(c: &Caps, l: &Lease, cost: &Cost) -> Result<(), String> {
+        let vm = l.req.vm_on(c);
+        if vm.is_some() {
+            let required = l.req.cores.filter(|_| !l.req.cores_default).unwrap_or(0.0).max(cost.cores);
+            if c.vm_cores != 0 && required > f64::from(c.vm_cores) {
+                return Err(format!("needs {required} cores, a Linux VM has {}", c.vm_cores));
+            }
+            if c.vm_ram_gb > 0.0 && cost.ram_gb > c.vm_ram_gb {
+                return Err(format!("needs {} GB RAM, a Linux VM has {:.2} GB", cost.ram_gb, c.vm_ram_gb));
+            }
+        }
+        let cost = host_cost(c, vm, *cost);
         if cost.cores > c.cores_for(l.req.kind) as f64 {
             return Err(format!("needs {:.0} cores, has {}", cost.cores, Self::cores_said(c, l.req.kind)));
         }
         if cost.ram_gb > l.req.ram_cap(c) {
             return Err(format!("needs {:.0} GB RAM, may use {:.1} of its {:.0} GB", cost.ram_gb, l.req.ram_cap(c), c.ram_gb));
         }
-        if cost.gpus as usize > c.gpus.len() {
+        if cost.gpus as usize > host_gpu_slots(c) {
             return Err("has no GPU".into());
         }
         if c.disk_total_gb > 0.0 && cost.disk_gb > c.disk_total_gb - c.disk_floor_gb {
@@ -7003,7 +7231,8 @@ impl Sched {
     /// under `--whole` ran on its box's 10 (11-24).
     pub fn start_cores(&self, l: &Lease) -> f64 {
         if l.req.own_build() { return l.run_cores(); }
-        let whole = l.req.whole.then(|| self.nodes.get(l.node.as_deref()?)?.caps.as_ref().map(|c| c.cores)).flatten().filter(|n| *n > 0);
+        let whole = l.node.as_deref().filter(|_| l.req.whole).and_then(|n| self.nodes.get(n)?.caps.as_ref())
+            .map(|c| if l.vm.is_some() { l.req.width(c) } else { c.cores }).filter(|n| *n > 0);
         match (whole, l.req.cores.filter(|_| !l.req.cores_default)) {
             (Some(cores), Some(asked)) => asked.min(f64::from(cores)),
             (Some(cores), None) => f64::from(cores),
@@ -7031,16 +7260,28 @@ impl Sched {
         let caps = self.nodes.get(l.node.as_deref()?)?.caps.as_ref()?;
         if !caps.has("pool-cores") { return None; }
         let call = self.call_p90(&l.req, false).map_or(0.0, |(p90, _)| p90.ceil());
-        Some(call.max(l.run_cores().ceil()).min(caps.cores_for(l.req.kind) as f64).max(1.0) as u32)
+        Some(call.max(l.run_cores().ceil()).min(f64::from(l.req.width(caps))).max(1.0) as u32)
     }
 
     /// What a lease's run weighs on box `name`, its JIT build apart: its grant, what it runs on
     /// ([`Self::run_on`]).
     fn run_cost_on(&self, name: &str, l: &Lease) -> Cost {
-        // A domain has no Cargo target to populate: reserve the disk cost of a warm run.
-        let warm = self.warm_on(name, l) || self.nodes[name].caps.as_ref().is_some_and(|c| l.req.run_lane(c) == RunLane::Domain);
+        let lane = self.nodes[name].caps.as_ref().map_or(RunLane::Process, |c| l.req.run_lane(c));
+        let warm = self.warm_on(name, l) || lane == RunLane::Domain;
         let mut cost = l.req.allocation(warm);
-        if !l.req.hub_build() {
+        // Embedded sources live in the bounded Git cache. A domain has no
+        // Cargo target, and a guest's private target uses its RAM reservation.
+        if lane != RunLane::Process {
+            cost.disk_gb = 0.0;
+            if lane == RunLane::Vm {
+                cost.gpus = u32::from(l.req.vm_gpu() != VmGpu::None);
+            } else if let Some((_, gpu)) = l.req.needs.iter().find(|(k, _)| k == "gpu") {
+                if !matches!(gpu.to_ascii_lowercase().as_str(), "0" | "no" | "off" | "false") {
+                    let count = gpu.parse::<u32>().ok().filter(|_| gpu.len() <= 2).unwrap_or(1);
+                    cost.gpus = cost.gpus.max(count);
+                }
+            }
+        } else if !l.req.hub_build() {
             if let Some(gb) = self.measured_disk(name, l, warm) { cost.disk_gb = gb; }
         }
         if let Some(gb) = self.unasked_ram(name, l) {
@@ -7145,8 +7386,10 @@ impl Sched {
     /// its class's 10 on an ask of 4, a live calculator took a pool box's cores while a 4-core
     /// small waited there 3 min (L1211477, 11-16).
     fn charged_cores(&self, name: &str, l: &Lease, asked: f64) -> f64 {
-        let most = self.nodes[name].caps.as_ref().map_or(f64::INFINITY, |c| c.cores_for(l.req.kind) as f64);
-        let asked = if l.req.cores_default || l.req.hub_build() && l.req.cores.is_none() { asked.min(most) } else { asked };
+        let caps = self.nodes[name].caps.as_ref();
+        let most = caps.map_or(f64::INFINITY, |c| f64::from(l.req.width(c)));
+        let limit_default = l.req.cores.is_none() && (l.req.hub_build() || caps.is_some_and(|c| l.req.vm_on(c).is_some()));
+        let asked = if l.req.cores_default || limit_default { asked.min(most) } else { asked };
         if l.req.cores.is_some_and(|a| a > most) && !l.req.cores_default || l.req.cores.is_some() && self.is_live_job(l) { return asked; }
         // a live session starts with its launch: its class's launches' peak ([`Self::call_cores`])
         let launch = if self.is_live_job(l) && l.req.cores.is_none() { self.call_p90(&l.req, true).map(|(p90, _)| p90) } else { None };
@@ -7184,7 +7427,7 @@ impl Sched {
     fn peak_need(&self, name: &str, l: &Lease) -> Option<(f64, f64)> {
         if l.state != State::Queued || l.req.own_build() || self.is_live_job(l) { return None; }
         if self.holds.get(name).is_some_and(|h| h.id != l.id && h.until > self.clock) || self.live_on_node(name, &l.id).any(|r| r.req.exclusive()) { return None; }
-        let most = self.nodes[name].caps.as_ref().map_or(f64::INFINITY, |c| c.cores_for(l.req.kind) as f64);
+        let most = self.nodes[name].caps.as_ref().map_or(f64::INFINITY, |c| f64::from(l.req.width(c)));
         let peak = self.asked_peak(l, most)?;
         let asked = l.req.allocation(self.warm_on(name, l)).cores;
         let charge = self.charged_cores(name, l, asked);
@@ -7199,7 +7442,7 @@ impl Sched {
     /// average measure, as before its charge took its peak, so that peak cannot raise itself.
     fn own_leg_width(&self, name: &str, l: &Lease) -> Option<f64> {
         if !l.req.own_leg() || self.is_live_job(l) { return None; }
-        let most = self.nodes[name].caps.as_ref().map_or(f64::INFINITY, |c| c.cores_for(l.req.kind) as f64);
+        let most = self.nodes[name].caps.as_ref().map_or(f64::INFINITY, |c| f64::from(l.req.width(c)));
         self.measured_cores(&l.req).map(|cores| cores.ceil().max(1.0).min(most))
     }
 
@@ -7217,7 +7460,7 @@ impl Sched {
     /// What `l` asked (`--cores`) on box `name`: a default ask ([`Req::cores_default`]) at most
     /// that box's cores, where a lane's over them stays its own.
     fn ask_on(&self, name: &str, l: &Lease) -> Option<f64> {
-        let most = self.nodes[name].caps.as_ref().map_or(f64::INFINITY, |c| c.cores_for(l.req.kind) as f64);
+        let most = self.nodes[name].caps.as_ref().map_or(f64::INFINITY, |c| f64::from(l.req.width(c)));
         l.req.cores.map(|a| if l.req.cores_default { a.min(most) } else { a })
     }
 
@@ -7278,7 +7521,7 @@ impl Sched {
     /// behind it (L1818679, 11-26). None for a box with no measure.
     fn ram_most_on(&self, name: &str, l: &Lease) -> Option<f64> {
         let c = self.nodes.get(name)?.caps.as_ref()?;
-        let budget = l.req.ram_budget(c);
+        let budget = l.req.usable_ram(c, l.req.ram_budget(c));
         if c.ram_gb <= 0.0 || c.ram_avail_gb <= 0.0 { return Some(budget); }
         let held: f64 = self.live_on_node(name, "").filter_map(|r| r.ram_held_gb).sum();
         Some(budget.min(c.ram_avail_gb + held + l.req.mac_swap_headroom(c)))
@@ -7303,7 +7546,7 @@ impl Sched {
         let asked = if l.req.cores_default { "app tests' default" } else { "asked" };
         let source = |ask: Option<f64>, measured: Option<f64>| match (ask, measured) {
             (Some(a), Some(m)) if self.charged_cores(name, l, a) != a => {
-                let most = self.nodes[name].caps.as_ref().map_or(f64::INFINITY, |c| c.cores_for(l.req.kind) as f64);
+                let most = self.nodes[name].caps.as_ref().map_or(f64::INFINITY, |c| f64::from(l.req.width(c)));
                 let by = match self.asked_peak(l, most).zip(self.measured_peak_cores(&l.req)) {
                     Some((charge, peak)) if charge > m.ceil() => format!("peak {peak:.1}"),
                     _ => format!("{stat} {m:.1}"),
@@ -7618,15 +7861,34 @@ impl Sched {
     }
 
     /// Whether box `name` could take timed request `r`: it names the box, or names none and could
-    /// run there. A spare pool box ([`spare_timed`]) only once the request holds it (the bench
-    /// boxes taken by timed work, as the last placement left them): an ask a bench box runs
-    /// moves no spare's deployment and keeps none of its prebuilds waiting.
+    /// run there and placement leaves it the box ([`Self::left_box`]). A spare pool box
+    /// ([`spare_timed`]) only once the request holds it (the bench boxes taken by timed work, as
+    /// the last placement left them): an ask a bench box runs moves no spare's deployment and
+    /// keeps none of its prebuilds waiting.
     fn timed_could_take(&self, name: &str, c: &Caps, r: &Lease) -> bool {
         if is_makepados(c) { return false; }
         match r.req.node.as_deref() {
             Some(n) => n == name,
-            None => self.never(name, c, r, &self.cost_on(name, r)).is_ok() && (!c.timed_spare || c.role() == Role::Bench || self.held_before.get(name).is_some_and(|h| h.id == r.id)),
+            None => self.never(name, c, r, &self.cost_on(name, r)).is_ok() && self.left_box(name, r) && (!c.timed_spare || c.role() == Role::Bench || self.held_before.get(name).is_some_and(|h| h.id == r.id)),
         }
+    }
+
+    /// Whether placement leaves box `name`, one that could run `l`, among the boxes of `l`, which
+    /// names none: its RAM and its link rule it out while a better one is there
+    /// ([`Self::keep_ram`], [`Self::keep_steady`]). A timed ask that only a larger box would run
+    /// stood in a 16 GB box's timed line: its catch-up there kept every ask pinned to that box
+    /// waiting, and the box idle.
+    fn left_box(&self, name: &str, l: &Lease) -> bool {
+        // (nothing rules out a box that passes each rule itself: no other box is asked)
+        if self.holds_ram(name, l) && self.holds_whole(name, l) && self.settling_said(name).is_none() && self.shaky(name, l).is_none() { return true; }
+        let Ok(names) = self.candidates(l) else { return false };
+        let mut fit: Vec<(&String, Cost)> = names.into_iter().filter_map(|n| {
+            let (c, cost) = (self.nodes[n].caps.as_ref()?, self.cost_on(n, l));
+            self.never(n, c, l, &cost).is_ok().then_some((n, cost))
+        }).collect();
+        self.keep_ram(l, &mut fit);
+        self.keep_steady(l, &mut fit);
+        fit.iter().any(|(n, _)| n.as_str() == name)
     }
 
     /// The timed ask first in line for box `name`: the first queued timed request it can take,
@@ -7656,7 +7918,7 @@ impl Sched {
     fn deploy_head(&self, name: &str) -> Option<&Lease> {
         let c = self.nodes.get(name)?.caps.as_ref()?;
         if c.deploy.is_empty() { return None; }
-        self.leases.iter().filter(|r| self.lacks_deployment(c, r) && self.in_timed_line(name, c, r)).min_by_key(|r| (r.asked_ms, r.seq))
+        self.leases.iter().filter(|r| self.lacks_deployment(name, c, r) && self.in_timed_line(name, c, r)).min_by_key(|r| (r.asked_ms, r.seq))
     }
 
     /// Whether `l` waits for a deployment the box (its caps `c`) does not have yet: its catch-up
@@ -7664,12 +7926,28 @@ impl Sched {
     /// back (`sync::deploy_has`), so the ask runs on what the box has. Said as lacking, a bench
     /// Mac's first timed ask, pinned 37 min before the deployment the box had, read "waits for
     /// its deployment" while its roll held the box where it was, and every timed ask asked after
-    /// it waited "behind a catch-up" that never came (11-18).
-    fn lacks_deployment(&self, c: &Caps, l: &Lease) -> bool {
-        !c.deploy.is_empty() && l.deploy_pin.as_deref().is_some_and(|pin| match (Pin::parse(pin), Pin::parse(&c.deploy)) {
+    /// it waited "behind a catch-up" that never came (11-18). Nor on a box that refuses to move
+    /// ([`Self::deploy_stuck`]): no catch-up comes there, and the ask runs on what the box has.
+    fn lacks_deployment(&self, name: &str, c: &Caps, l: &Lease) -> bool {
+        !c.deploy.is_empty() && !self.deploy_stuck(name, c) && l.deploy_pin.as_deref().is_some_and(|pin| match (Pin::parse(pin), Pin::parse(&c.deploy)) {
             (Some(pin), Some(at)) => !at.fits(&pin),
             _ => pin != c.deploy,
         } && !self.landed_after(pin, &c.deploy))
+    }
+
+    /// Box `name` refused to move from deployment `at` (its caps' pin key as the order went out),
+    /// said by the roll and the auto-sync. A refusal from a deployment the box has left already
+    /// says nothing of the one it has now. True: news.
+    pub fn refuse_deploy(&mut self, name: &str, at: &str) -> bool {
+        if at.is_empty() || self.nodes.get(name).and_then(|n| n.caps.as_ref()).is_none_or(|c| c.deploy != at) { return false; }
+        self.deploy_refused.insert(name.to_string(), at.to_string()).is_none_or(|was| was != at)
+    }
+
+    /// Whether box `name` (its caps `c`) refused to move from the deployment it has: the same
+    /// order is refused the same way until its tree changes, so nothing waits for its catch-up. It
+    /// ends by itself as the box says another deployment.
+    fn deploy_stuck(&self, name: &str, c: &Caps) -> bool {
+        self.deploy_refused.get(name).is_some_and(|at| *at == c.deploy)
     }
 
     /// Whether deployment `at` landed after `pin` (both pin keys) in [`Self::landed`]: each
@@ -7689,7 +7967,7 @@ impl Sched {
     fn deploy_wait(&self, name: &str, l: &Lease) -> Option<Block> {
         if l.req.kind != Kind::Timed { return None; }
         let c = self.nodes.get(name)?.caps.as_ref()?;
-        let first = self.first_timed(name).filter(|h| self.lacks_deployment(c, h));
+        let first = self.first_timed(name).filter(|h| self.lacks_deployment(name, c, h));
         let h = first.or_else(|| self.deploy_head(name)).filter(|h| h.id != l.id)?;
         let asked_after = (h.asked_ms, h.seq) < (l.asked_ms, l.seq);
         if !asked_after && first.is_none() { return None; }
@@ -7720,10 +7998,12 @@ impl Sched {
     /// of one deployment. Every landing moved the target of an update that went before the next
     /// timed run, and each new one restarted it: a timed ask waited 37 min at the head of its
     /// queue behind a busy landing hour (11-04). The box catches up when its queue empties (no
-    /// ask, no pin) or when it fell behind ([`Self::pin_updates`]).
+    /// ask, no pin) or when it fell behind ([`Self::pin_updates`]). One that refuses to move holds
+    /// what it has, whatever the ask's pin ([`Self::deploy_stuck`]).
     pub fn update_pin(&self, node: &str) -> Option<(String, String)> {
         let q = self.first_timed(node)?;
-        let at = q.deploy_pin.clone().or_else(|| self.nodes.get(node)?.caps.as_ref().map(|c| c.deploy.clone()).filter(|d| !d.is_empty()))?;
+        let c = self.nodes.get(node)?.caps.as_ref()?;
+        let at = q.deploy_pin.clone().filter(|_| !self.deploy_stuck(node, c)).or_else(|| Some(c.deploy.clone()).filter(|d| !d.is_empty()))?;
         Some((q.id.clone(), at))
     }
 
@@ -7748,9 +8028,10 @@ impl Sched {
     /// run's deployment moved. The pin held the box's deployment, and its hub that builds there,
     /// as long as the ask waited: a Mac's hub stayed over an hour behind while a timed ask waited
     /// 25 min for its box to drain and then ran (11-24).
+    /// A box that refuses to move ([`Self::deploy_stuck`]) pins nothing: no update comes there.
     fn pin_updates(&mut self, now: u64) {
         if self.tips.is_empty() { return; }
-        let behind = |n: &String| self.nodes.get(n).and_then(|node| node.caps.as_ref()).is_some_and(|c| !c.deploy.is_empty() && self.behind_ms(&c.deploy, now) > QUEUE_BEHIND_MS);
+        let behind = |n: &String| self.nodes.get(n).and_then(|node| node.caps.as_ref()).is_some_and(|c| !c.deploy.is_empty() && !self.deploy_stuck(n, c) && self.behind_ms(&c.deploy, now) > QUEUE_BEHIND_MS);
         let tips = Pin::parse(&self.tips);
         let fewer = |pin: &str| tips.as_ref().zip(Pin::parse(pin)).is_some_and(|(t, p)| t.nested.keys().any(|n| !p.nested.contains_key(n)));
         let firsts: HashSet<String> = self.nodes.keys().filter(|n| behind(n)).filter_map(|n| self.first_timed(n)).filter(|q| q.deploy_pin.as_deref().is_none_or(fewer)).map(|q| q.id.clone()).collect();
@@ -7760,7 +8041,7 @@ impl Sched {
         }
         let short = |key: &str| Pin::parse(key).map_or_else(|| key.chars().take(10).collect(), |p| p.short());
         let stale: Vec<(String, String)> = self.nodes.iter().filter_map(|(n, node)| {
-            let c = node.caps.as_ref().filter(|c| !c.deploy.is_empty() && self.behind_ms(&c.deploy, now) > 0)?;
+            let c = node.caps.as_ref().filter(|c| !c.deploy.is_empty() && !self.deploy_stuck(n, c) && self.behind_ms(&c.deploy, now) > 0)?;
             let q = self.first_timed(n)?;
             let was = q.deploy_pin.clone().unwrap_or_else(|| c.deploy.clone());
             let since = q.deploy_pin_ms.unwrap_or(q.asked_ms);
@@ -8991,6 +9272,11 @@ impl Sched {
         if let Some(build) = r.node.as_deref().filter(|_| r.state.live()).and_then(|node| self.jit_build_charge(node, r)) {
             c.cores = c.cores.max(r.jit_jobs.map_or(build, f64::from));
         }
+        if let Some(vm) = r.vm {
+            c.cores = c.cores.max(f64::from(vm.cores));
+            c.gpus = 0;
+            c.ram_gb = c.ram_gb.max(vm.reserve_gb);
+        }
         c
     }
 
@@ -9061,6 +9347,7 @@ impl Sched {
     /// with the app idle at 5.1 GB; their box's budget had become 17.6 GB, and the calls never got
     /// in, one waiting over 5 min (11-06).
     fn call_ram(&self, l: &Lease) -> f64 {
+        if let Some(vm) = l.vm { return vm.reserve_gb.max(l.ram_held_gb.unwrap_or(0.0)); }
         let gb = self.own_call_peak(l).map_or(l.cost.ram_gb, |gb| (gb * 1.2).max(0.5));
         match l.node.as_deref().and_then(|n| self.nodes.get(n)).and_then(|n| n.caps.as_ref()) {
             Some(c) => gb.min(l.req.ram_budget(c)),
@@ -9243,7 +9530,8 @@ impl Sched {
         let (mut calls, mut ram, mut firm) = (0.0, self.call_ram(l), 0.0);
         for r in self.live_on_node(name, &l.id) {
             let charged = self.charged(r);
-            if weighs && self.yields_to_live(r) { firm += self.yield_floor(r); }
+            if r.vm.is_some() { firm += charged.cores; }
+            else if weighs && self.yields_to_live(r) { firm += self.yield_floor(r); }
             else if self.is_live_job(r) { if !self.live_idle.contains(&r.id) { calls += charged.cores; } }
             else if holds && self.grant_confinable(name, r) { firm += charged.cores.min(self.granted_take(r)); }
             else { firm += charged.cores; }
@@ -9617,8 +9905,8 @@ impl Sched {
             return Err(Block::new("its older hub restarts for its update between runs: no new lease until it has"));
         }
         // a box catching up ([`Self::pin_updates`]) takes its update first; else a timed lease
-        // starts on what the box has, whatever waits for it
-        if let Some(w) = self.update_waits.get(name).filter(|_| l.req.kind == Kind::Timed && l.deploy_pin.is_some()) {
+        // starts on what the box has, whatever waits for it (so on a box that refuses to move)
+        if let Some(w) = self.update_waits.get(name).filter(|_| l.req.kind == Kind::Timed && l.deploy_pin.is_some() && !self.deploy_stuck(name, c)) {
             let what = w.values().cloned().collect::<Vec<_>>().join("; ");
             // the update itself waits for what runs there: that is what this ask waits on (a timed
             // ask read "catches up first" for 2 h behind a hung timed lease nothing named, 11-05)
@@ -9872,15 +10160,16 @@ impl Sched {
     /// Charges that remain on the box, including unconfirmed cleanups. An empty box takes
     /// what fits its cores whatever its own services use.
     fn in_use(&self, name: &str, l: &Lease, running: bool, removed: &[String]) -> InUse {
-        let mut used = InUse { cost: Cost { cores: 0.0, ram_gb: 0.0, disk_gb: 0.0, gpus: 0 }, ids: Vec::new(), outside: 0.0, line_cores: 0.0, line_outside: 0.0, outside_peak: 0.0, now: running && removed.is_empty() };
+        let mut used = InUse { cost: Cost { cores: 0.0, ram_gb: 0.0, disk_gb: 0.0, gpus: 0 }, guests: Guests::default(), ids: Vec::new(), outside: 0.0, line_cores: 0.0, line_outside: 0.0, outside_peak: 0.0, now: running && removed.is_empty() };
         let (ahead, test) = (self.ahead_of_background(name, l), self.live_test_ahead(name, l));
         let grants = running && self.grant_counts(name, l);
         // (an interactive ask counts work its box holds to its grant at its grant: [`Self::sync_grant_caps`])
         let hold_grants = running && self.interactive_holds_grants(name, l);
         let waits = if grants || hold_grants { self.nodes[name].caps.as_ref().unwrap().wait_leases.as_slice() } else { &[] };
         let mut yielding_work = Vec::new();
-        for (id, cost, line_cores) in self.live_on_node(name, &l.id).filter(|r| running && !removed.contains(&r.id)).map(|r| {
+        for (id, vm, cost, line_cores) in self.live_on_node(name, &l.id).filter(|r| running && !removed.contains(&r.id)).map(|r| {
             let mut cost = self.charged(r);
+            if r.vm.is_some() { return (&r.id, Some(r.req.vm_gpu()), cost, cost.cores); }
             // A live launch passes yielding background cores, a live test its box's prebuild's;
             // a running background test keeps its floor, and their other resources still count.
             if test && Self::prebuild_yields(r) { cost.cores = 0.0; }
@@ -9897,8 +10186,10 @@ impl Sched {
                     if !waits.is_empty() { yielding_work.push(r.req.hub_work().unwrap_or(&r.id)); }
                 }
             }
-            (&r.id, cost, line_cores)
-        }).chain(self.restoring.iter().filter(|(id, (n, ..))| n == name && !removed.contains(id)).map(|(id, (_, _, cost, _))| (id, *cost, cost.cores))) {
+            (&r.id, None, cost, line_cores)
+        }).chain(self.restoring.iter().filter(|(id, (n, ..))| n == name && !removed.contains(id))
+            .map(|(id, (_, req, cost, _))| (id, req.granted_vm(), *cost, cost.cores))) {
+            used.guests.add(vm);
             used.line_cores += line_cores;
             used.cost.cores += cost.cores;
             used.cost.ram_gb += cost.ram_gb;
@@ -9992,6 +10283,7 @@ impl Sched {
 
     fn room(&self, name: &str, l: &Lease, cost: &Cost, running: bool, removed: &[String], ram_rooms: bool) -> Room {
         let c = self.nodes[name].caps.as_ref().unwrap();
+        let cost = host_cost(c, l.req.vm_on(c), *cost);
         // A hub build keeps no room for a live session's next call.
         let (cores, ram_gb) = if running && !l.req.hub_build() {
             self.call_room(name, &l.id, removed, (cost.cores, c.cores_for(l.req.kind) as f64), cost.ram_gb, l.req.ram_budget(c), self.past_age_bound(name, l))
@@ -10086,6 +10378,24 @@ impl Sched {
     /// One resource predicate for starts, holds and estimates after leases end.
     fn fits(&self, name: &str, l: &Lease, u: &InUse, cost: &Cost, extra: Room) -> Result<(), Block> {
         let c = self.nodes[name].caps.as_ref().unwrap();
+        let vm = l.req.vm_on(c);
+        if let Some(reason) = u.guests.refusal(c, vm) {
+            let blockers = u.ids.iter().filter(|id| {
+                self.restoring.get(*id).is_some_and(|(_, req, ..)| req.granted_vm().is_some())
+                    || self.get(id).is_some_and(|r| r.vm.is_some())
+            }).cloned().collect();
+            return Err(Block { reason: reason.into(), blockers, disk: false, on: None });
+        }
+        // Readiness is an observation of this instant. A drain or an estimate
+        // after another lease ends must use the pool's capacity instead.
+        if let Some(mode) = vm.filter(|mode| u.now && c.vm_pool.as_ref().is_some_and(|p| !p.ready(*mode))) {
+            return Err(Block::new(match mode {
+                VmGpu::None => "Linux VM pool not ready",
+                VmGpu::Venus => "Venus VM GPU not ready",
+                VmGpu::Exclusive => "exclusive PCI GPU not ready",
+            }));
+        }
+        let cost = host_cost(c, vm, *cost);
         let blockers = || u.ids.clone();
         let mut named: Vec<String> = Vec::new();
         // live calls past their charge, named as theirs ([`Self::live_over`]); the rest of what
@@ -10157,19 +10467,22 @@ impl Sched {
         }
         // (the short and aged lines go by the box's demand at its most of late, [`Self::peak_of`])
         let peak = u.line_cores + u.line_outside.max(u.outside_peak) + room;
-        for (what, have, total, add) in [("cores", u.cost.cores + u.outside + room, c.cores_for(l.req.kind) as f64, cost.cores), ("ram", u.cost.ram_gb + ram_room, budget, cost.ram_gb), ("gpu", u.cost.gpus as f64, c.gpus.len() as f64, cost.gpus as f64)] {
+        for (what, have, total, add) in [("cores", u.cost.cores + u.outside + room, c.cores_for(l.req.kind) as f64, cost.cores), ("ram", u.cost.ram_gb + ram_room, budget, cost.ram_gb), ("gpu", u.cost.gpus as f64, host_gpu_slots(c) as f64, cost.gpus as f64)] {
             if what == "cores" && l.req.own_build() {
-                let cores_bump = extra.cores_bump && add <= l.req.own_bump_cap().min(total);
+                let cores_bump = extra.cores_bump && vm.is_none() && u.guests.count == 0 && add <= l.req.own_bump_cap().min(total);
                 if cores_bump || have + add <= total { continue; }
             } else {
-                if extra.cores_bump && what == "cores" || extra.hub_ram && what == "ram" && c.ram_gb > 0.0 { continue; }
+                if extra.hub_ram && what == "ram" && c.ram_gb > 0.0 { continue; }
                 // a look that adds nothing to a box's cores or RAM waits for neither: its wait would
                 // free nothing there ([`Req::look`])
                 if l.req.look && !l.req.own_build() && add <= 0.0 && matches!(what, "cores" | "ram") { continue; }
                 // a short run up to the box's short line, an ask past its age bound up to its aged line
-                if extra.short_bump && what == "cores" && peak + add <= SHORT_LINE * total { continue; }
-                if extra.aged_bump && what == "cores" && peak + add <= AGED_LINE * total { continue; }
-                if extra.launch_bump && what == "cores" { continue; }
+                if what == "cores" && vm.is_none() && u.guests.count == 0 {
+                    if extra.cores_bump { continue; }
+                    if extra.short_bump && peak + add <= SHORT_LINE * total { continue; }
+                    if extra.aged_bump && peak + add <= AGED_LINE * total { continue; }
+                    if extra.launch_bump { continue; }
+                }
                 if have + add <= total { continue; }
             }
             let reason = if what == "ram" {
@@ -10208,7 +10521,11 @@ impl Sched {
         // size, and the box's measure keeps one more grant from running it out of memory. Only
         // for the box as it runs: a drain's look ahead goes by charges.
         if u.now && c.ram_gb > 0.0 && cost.ram_gb > 0.0 && !extra.hub_ram {
-            let unseen: f64 = self.live_on_node(name, &l.id).filter(|r| r.ram_held_gb.is_none()).map(|r| self.charged(r).ram_gb).sum();
+            let unseen: f64 = self.live_on_node(name, &l.id).map(|r| match (r.vm, r.ram_held_gb) {
+                (_, None) => self.charged(r).ram_gb,
+                (Some(vm), Some(measured)) => (vm.reserve_gb - measured).max(0.0),
+                _ => 0.0,
+            }).sum();
             let headroom = l.req.mac_swap_headroom(c);
             let available = c.ram_avail_gb + headroom;
             if available - unseen < cost.ram_gb {
@@ -10358,35 +10675,57 @@ impl Sched {
     /// runs there (all of it when the box drains for the owner, `drains`; else what came in since
     /// its ask and what has no end it waits for), `l` and the owner's reservation all fit.
     fn fits_beside(&self, name: &str, l: &Lease, cost: &Cost, owner: &Lease, c: &Caps, drains: bool) -> bool {
-        let (beside, reserved) = self.beside_charges(name, l, owner, c, drains, true);
+        let Some((beside, reserved)) = self.beside_charges(name, l, owner, c, drains, true) else { return false };
         // (a lease there past its grant at the most it measured since, [`Self::held_charge`], now
         // as beside the room: nothing comes in on a dip of its measure)
         let room = self.with_past_grants(name, &l.id, cost);
         // (an owner past its age bound starts up to its aged line: what leaves it that room fits)
-        let line = if self.cpu_aged.contains(&owner.id) { AGED_LINE } else { 1.0 };
-        (room.cores <= cost.cores || self.resources(name, l, &room, true).is_ok()) && !l.req.conflicts_on(&owner.req, c) && beside.cores + cost.cores + reserved.cores <= line * c.cores_for(l.req.kind) as f64 && beside.ram_gb + cost.ram_gb + reserved.ram_gb <= l.req.ram_budget(c) && (beside.gpus + cost.gpus + reserved.gpus) as usize <= c.gpus.len() && cost.disk_gb + reserved.disk_gb <= c.disk_free_gb - c.disk_floor_gb
+        let vm = l.req.vm_on(c);
+        let line = if self.cpu_aged.contains(&owner.id) && vm.is_none() && owner.req.vm_on(c).is_none() { AGED_LINE } else { 1.0 };
+        let cost = host_cost(c, vm, *cost);
+        (room.cores <= cost.cores || self.resources(name, l, &room, true).is_ok()) && !l.req.conflicts_on(&owner.req, c)
+            && beside.cores + cost.cores + reserved.cores <= line * c.cores_for(l.req.kind) as f64
+            && beside.ram_gb + cost.ram_gb + reserved.ram_gb <= l.req.ram_budget(c)
+            && (beside.gpus + cost.gpus + reserved.gpus) as usize <= host_gpu_slots(c)
+            && cost.disk_gb + reserved.disk_gb <= c.disk_free_gb - c.disk_floor_gb
     }
 
     /// A quota-confined launch still leaves the holder its RAM, GPU and disk reservation.
     fn fits_beside_non_cores(&self, name: &str, l: &Lease, cost: &Cost, owner: &Lease, c: &Caps, drains: bool) -> bool {
-        let (beside, reserved) = self.beside_charges(name, l, owner, c, drains, false);
+        let Some((beside, reserved)) = self.beside_charges(name, l, owner, c, drains, false) else { return false };
+        let cost = host_cost(c, l.req.vm_on(c), *cost);
         !l.req.conflicts_on(&owner.req, c)
             && beside.ram_gb + cost.ram_gb + reserved.ram_gb <= l.req.ram_budget(c).min(owner.req.ram_budget(c))
-            && (beside.gpus + cost.gpus + reserved.gpus) as usize <= c.gpus.len()
+            && (beside.gpus + cost.gpus + reserved.gpus) as usize <= host_gpu_slots(c)
             && cost.disk_gb + reserved.disk_gb <= c.disk_free_gb - c.disk_floor_gb
     }
 
-    fn beside_charges(&self, name: &str, l: &Lease, owner: &Lease, c: &Caps, drains: bool, count_cores: bool) -> (Cost, Cost) {
-        let reserved = self.cost_on(name, owner);
+    fn beside_charges(&self, name: &str, l: &Lease, owner: &Lease, c: &Caps, drains: bool, count_cores: bool) -> Option<(Cost, Cost)> {
+        let vm = owner.req.vm_on(c);
+        let reserved = host_cost(c, vm, self.cost_on(name, owner));
         let since_ask = |r: &Lease| r.granted_ms.is_some_and(|g| g >= owner.asked_ms);
         let add = |sum: &mut Cost, x: Cost| (sum.cores, sum.ram_gb, sum.gpus) = (sum.cores + x.cores, sum.ram_gb + x.ram_gb, sum.gpus + x.gpus);
         let mut stays = Cost { cores: 0.0, ram_gb: 0.0, disk_gb: 0.0, gpus: 0 };
-        for r in self.live_on_node(name, &l.id).filter(|r| !since_ask(r) && self.expected_end(r).is_none()) { add(&mut stays, self.held_charge(r)); }
-        let stays_beside = (!count_cores || stays.cores + reserved.cores <= c.cores_for(owner.req.kind) as f64) && stays.ram_gb + reserved.ram_gb <= owner.req.ram_budget(c) && (stays.gpus + reserved.gpus) as usize <= c.gpus.len();
+        let mut staying = Guests::default();
+        for r in self.live_on_node(name, &l.id).filter(|r| !since_ask(r) && self.expected_end(r).is_none()) {
+            add(&mut stays, self.held_charge(r));
+            staying.add(r.vm.map(|_| r.req.vm_gpu()));
+        }
+        let stays_beside = staying.refusal(c, vm).is_none() && (!count_cores || stays.cores + reserved.cores <= c.cores_for(owner.req.kind) as f64)
+            && stays.ram_gb + reserved.ram_gb <= owner.req.ram_budget(c) && (stays.gpus + reserved.gpus) as usize <= host_gpu_slots(c);
         let mut beside = Cost { cores: 0.0, ram_gb: 0.0, disk_gb: 0.0, gpus: 0 };
-        for r in self.live_on_node(name, &l.id).filter(|r| drains || since_ask(r) || stays_beside && self.expected_end(r).is_none()) { add(&mut beside, self.held_charge(r)); }
-        for (_, _, charged, _) in self.restoring.values().filter(|(n, ..)| n == name) { add(&mut beside, *charged); }
-        (beside, reserved)
+        let mut guests = Guests::default();
+        for r in self.live_on_node(name, &l.id).filter(|r| drains || since_ask(r) || stays_beside && self.expected_end(r).is_none()) {
+            add(&mut beside, self.held_charge(r));
+            guests.add(r.vm.map(|_| r.req.vm_gpu()));
+        }
+        for (_, req, charged, _) in self.restoring.values().filter(|(n, ..)| n == name) {
+            add(&mut beside, *charged);
+            guests.add(req.granted_vm());
+        }
+        if guests.refusal(c, vm).is_some() { return None; }
+        guests.add(vm);
+        guests.refusal(c, l.req.vm_on(c)).is_none().then_some((beside, reserved))
     }
 
     /// The queued holder of `name` whose hold a grant of `l` there goes ahead of: any pass but one
@@ -11684,7 +12023,7 @@ impl Sched {
     /// queued 7 min at the median, and those launches held 75% of what queued behind holds
     /// (one reading, 11-09); they use their peak for 15-141 s.
     pub(super) fn yields_to_live(&self, r: &Lease) -> bool {
-        r.priority == Priority::Background && r.req.kind.shared() && r.req.kind != Kind::Gate && !owed_leg(r) && !self.is_live_job(r)
+        r.vm.is_none() && r.priority == Priority::Background && r.req.kind.shared() && r.req.kind != Kind::Gate && !owed_leg(r) && !self.is_live_job(r)
     }
 
     /// Work an ask counts at its grant ([`Self::granted_take`]) where the box weighs CPU
@@ -11720,7 +12059,7 @@ impl Sched {
     /// Not timed or GPU work (not shared), a whole box's, a hub build, nor one granted the box.
     fn grant_confinable(&self, name: &str, r: &Lease) -> bool {
         let Some(c) = self.nodes.get(name).and_then(|n| n.caps.as_ref()) else { return false };
-        Self::weighs_cpu(c) && c.has("grant-cores")
+        r.vm.is_none() && Self::weighs_cpu(c) && c.has("grant-cores")
             && r.state == State::Granted && r.req.kind.shared() && !r.req.whole
             && r.req.set_up_on_node() && !self.is_live_job(r)
             && self.granted_take(r) < c.cores_for(r.req.kind) as f64
@@ -11892,8 +12231,11 @@ impl Sched {
     fn past_ram_most_said(&self, name: &str, l: &Lease, cost: &Cost) -> String {
         let Some(c) = self.nodes.get(name).and_then(|n| n.caps.as_ref()) else { return String::new() };
         let Some(need) = self.measured_ram_on(name, l).filter(|_| l.req.ram_gb.is_none()) else { return String::new() };
-        let most = l.req.ram_cap(c);
+        let most = l.req.usable_ram(c, l.req.ram_cap(c));
         if need <= most { return String::new(); }
+        if l.req.vm_on(c).is_some() {
+            return format!("; its measured need of {need:.1} GB exceeds the Linux guest's {most:.1} GB");
+        }
         format!("; its measured need of {need:.1} GB is past the most the box gives it ({most:.1} GB): weighed at {:.1} GB, all it gives now, it runs there alone", cost.ram_gb)
     }
 
@@ -11918,7 +12260,7 @@ impl Sched {
         for name in self.candidates(l).ok()? {
             let Some(c) = self.nodes[name].caps.as_ref() else { continue };
             let need = self.measured_ram_on(name, l)?;
-            let budget = l.req.ram_budget(c);
+            let budget = l.req.usable_ram(c, l.req.ram_budget(c));
             if self.never(name, c, l, &self.cost_on(name, l)).is_err() { continue; }
             match (self.takes_new_work(name, l), need <= budget) {
                 (true, true) => return None,
@@ -11945,10 +12287,10 @@ impl Sched {
         let Some(need) = self.measured_ram_on(node, l) else { return };
         let biggest = self.nodes.iter().filter(|(o, _)| self.takes_new_work(o, l)).filter_map(|(o, n)| {
             let c = n.caps.as_ref()?;
-            self.never(o, c, l, &self.cost_on(o, l)).is_ok().then(|| (o.as_str(), l.req.ram_budget(c)))
+            self.never(o, c, l, &self.cost_on(o, l)).is_ok().then(|| (o.as_str(), l.req.usable_ram(c, l.req.ram_budget(c))))
         }).max_by(|a, b| a.1.total_cmp(&b.1).then(b.0.cmp(a.0)));
         let how = match &l.req.node { Some(n) => format!("pinned there (--node {n})"), None => "placed there by devhub".to_string() };
-        let budget = self.nodes[node].caps.as_ref().map_or(0.0, |c| l.req.ram_budget(c));
+        let budget = self.nodes[node].caps.as_ref().map_or(0.0, |c| l.req.usable_ram(c, l.req.ram_budget(c)));
         let gives = if l.cost.ram_gb + 0.05 < budget { format!("all the box measures available beside none of its leases (its budget there is {budget:.1} GB)") } else { "its budget there".to_string() };
         let then = match biggest {
             Some((b, gb)) if gb >= need => format!("{b}'s budget of {gb:.1} GB holds it"),
@@ -12422,7 +12764,32 @@ impl Sched {
                 if r.req.kind == Kind::Screen { c.req.kind = Kind::Screen; }
             }
         }
-        self.place_by(&c, holds, wanted, true)
+        let placed = self.place_by(&c, holds, wanted, true);
+        // A joined group normally shares one JIT and one box. Merging its
+        // needs can hide a second guest, or turn a native GPU request into a
+        // guest request. Check each real runner before committing the root.
+        // A group that cannot share falls back to individual admission.
+        let Place::Grant(name, _) = &placed else { return placed };
+        let Some(c) = self.nodes[name].caps.as_ref().filter(|c| group.len() > 1 && is_makepados(c)) else { return placed };
+        let mut used = self.in_use(name, g, true, &[]);
+        let mut pending = 0.0;
+        for r in group {
+            let cost = self.cost_on(name, r);
+            if let Err(why) = self.never(name, c, r, &cost) { return Place::Deny(why); }
+            if let Err(block) = self.resources(name, r, &cost, true) { return Place::Deny(block.reason); }
+            let vm = r.req.vm_on(c);
+            let charge = host_cost(c, vm, cost);
+            // Pending members consume free RAM too, even before a caps report.
+            let together = Cost { ram_gb: charge.ram_gb + pending, ..cost };
+            if let Err(block) = self.fits(name, r, &used, &together, self.room(name, r, &cost, true, &[], true)) {
+                return Place::Deny(block.reason);
+            }
+            used.guests.add(vm);
+            used.cost.cores += charge.cores;
+            used.cost.gpus += charge.gpus;
+            pending += charge.ram_gb;
+        }
+        placed
     }
 
     /// A set's member's place ([`Req::set`]), or None to place it as any lease (a set none of
@@ -12697,6 +13064,60 @@ impl Sched {
         Some(format!("placed within the cores: {} ({} {}, {:.0} cores) took {node} over {alt}, where {have:.1} in use and its {:.0} would pass the box's {total:.0} cores{warm}", l.id, l.req.lane, l.req.kind.as_str(), cost.cores, alt_cost.cores))
     }
 
+    /// A box whose budget could never hold the class's measured need is no candidate while one
+    /// that can is: cut to a 30 GB box's budget, a class that peaked at 24 GB would take that
+    /// box while a 64 GB one is busy, and run it out of memory. A first run (no measure yet)
+    /// places as before.
+    /// Either rule counts only a box that takes new work now ([`Self::takes_new_work`]): one down,
+    /// settling or shaky keeps no other out. A land queue Mac test whose class needed 14.2 GB
+    /// waited 35 min "node down" on the one Mac that held it whole, its caps still known, while
+    /// that Mac was down or settling and both 16 GB Macs were left out; it started on one 20 s
+    /// after a master restart forgot the down Mac (L1792785, 11-26).
+    /// Nor one whose budget now (less what its residents hold) would cut it, while a box
+    /// that is up holds it whole: it waits for that box, even with the other free now. Cut, it
+    /// takes the other's budget and can peak past it there, into the OOM killer; 23 grants in a
+    /// day were cut, all but one on a 16 GB Mac (11-25). With none, a box takes it cut, said
+    /// once ([`Self::say_ram_cut`]). A tests shard and a box's prebuild start on less by design
+    /// (fewer units or jobs, told the RAM they got): they take such a box as before.
+    fn keep_ram(&self, l: &Lease, fit: &mut Vec<(&String, Cost)>) {
+        if fit.iter().any(|(name, _)| self.takes_new_work(name, l) && self.holds_ram(name, l)) {
+            fit.retain(|(name, _)| self.holds_ram(name, l));
+        }
+        if !l.req.tests_shard() && !l.req.upkeep() && fit.iter().any(|(name, _)| self.takes_new_work(name, l) && self.holds_whole(name, l)) {
+            fit.retain(|(name, _)| self.holds_whole(name, l));
+        }
+    }
+
+    /// Whether box `name` could ever hold `l`'s measured RAM need ([`Req::ram_cap`]); an asked
+    /// need or a first run (no measure) rules out none.
+    fn holds_ram(&self, name: &str, l: &Lease) -> bool {
+        self.ram_within(name, l, Req::ram_cap)
+    }
+
+    /// ... and whether it holds it whole in its budget now ([`Req::ram_budget`]).
+    fn holds_whole(&self, name: &str, l: &Lease) -> bool {
+        self.ram_within(name, l, Req::ram_budget)
+    }
+
+    fn ram_within(&self, name: &str, l: &Lease, gives: fn(&Req, &Caps) -> f64) -> bool {
+        self.measured_ram_on(name, l).filter(|_| l.req.ram_gb.is_none())
+            .is_none_or(|gb| self.nodes[name].caps.as_ref().is_some_and(|c| gb <= l.req.usable_ram(c, gives(&l.req, c))))
+    }
+
+    /// Leaves in `fit` the boxes that are not settling after their drops, then, for work that
+    /// names no box, those whose link stays up as long as it runs ([`Self::shaky`]), while there
+    /// is one. Returns the boxes left out for their link, each with why.
+    fn keep_steady(&self, l: &Lease, fit: &mut Vec<(&String, Cost)>) -> Vec<(String, String)> {
+        if fit.iter().any(|(name, _)| self.settling_said(name).is_none()) {
+            fit.retain(|(name, _)| self.settling_said(name).is_none());
+        }
+        if l.req.node.is_some() { return Vec::new(); }
+        let shaky: Vec<(String, String)> = fit.iter().filter_map(|(name, _)| self.shaky(name, l).map(|why| ((*name).clone(), why))).collect();
+        if shaky.len() == fit.len() { return Vec::new(); }
+        fit.retain(|(name, _)| !shaky.iter().any(|(s, _)| s == *name));
+        shaky
+    }
+
     /// [`Self::place`]; `within`: among the boxes that start a foreground ask now, as ready and
     /// as spare, one it fits within the cores beside all that runs there first
     /// ([`Self::past_cores_beside`]).
@@ -12742,30 +13163,7 @@ impl Sched {
                 },
             }
         }
-        // A box whose budget could never hold the class's measured need is no candidate while one
-        // that can is: cut to a 30 GB box's budget, a class that peaked at 24 GB would take that
-        // box while a 64 GB one is busy, and run it out of memory. A first run (no measure yet)
-        // places as before.
-        // Either rule counts only a box that takes new work now ([`Self::takes_new_work`]): one down,
-        // settling or shaky keeps no other out. A land queue Mac test whose class needed 14.2 GB
-        // waited 35 min "node down" on the one Mac that held it whole, its caps still known, while
-        // that Mac was down or settling and both 16 GB Macs were left out; it started on one 20 s
-        // after a master restart forgot the down Mac (L1792785, 11-26).
-        let measured = |name: &str| self.measured_ram_on(name, l).filter(|_| l.req.ram_gb.is_none());
-        let holds_ram = |name: &str| measured(name).is_none_or(|gb| self.nodes[name].caps.as_ref().is_some_and(|c| gb <= l.req.ram_cap(c)));
-        if fit.iter().any(|(name, _)| self.takes_new_work(name, l) && holds_ram(name)) {
-            fit.retain(|(name, _)| holds_ram(name));
-        }
-        // ... nor one whose budget now (less what its residents hold) would cut it, while a box
-        // that is up holds it whole: it waits for that box, even with the other free now. Cut, it
-        // takes the other's budget and can peak past it there, into the OOM killer; 23 grants in a
-        // day were cut, all but one on a 16 GB Mac (11-25). With none, a box takes it cut, said
-        // once ([`Self::say_ram_cut`]). A tests shard and a box's prebuild start on less by design
-        // (fewer units or jobs, told the RAM they got): they take such a box as before.
-        let whole = |name: &str| measured(name).is_none_or(|gb| self.nodes[name].caps.as_ref().is_some_and(|c| gb <= l.req.ram_budget(c)));
-        if !l.req.tests_shard() && !l.req.upkeep() && fit.iter().any(|(name, _)| self.takes_new_work(name, l) && whole(name)) {
-            fit.retain(|(name, _)| whole(name));
-        }
+        self.keep_ram(l, &mut fit);
         if let Some(why) = self.pinned_past_ram(l, &fit) {
             return Place::Deny(why);
         }
@@ -12784,18 +13182,17 @@ impl Sched {
             let more = if fit.len() > 1 { format!(" (+{} nodes settling)", fit.len() - 1) } else { String::new() };
             return Place::wait(format!("{}{more}", settling[0].1), None, None, settling.into_iter().map(|(name, _)| name).collect(), Waits::World).with_refused_alts(refused);
         }
-        fit.retain(|(name, _)| !settling.iter().any(|(s, _)| s == *name));
         // A box whose link history says it drops off the network before the run would end is no
         // candidate while one that stays up could take it ([`Self::shaky`]), as a box that cannot
         // hold the measured RAM. A lane's pin goes there (its choice), and so does the box's hub
         // build (it keeps the box current); devhub's own background work pinned to it waits there
         // holding nothing (a box's prebuild, its Dock build): it went, and was lost every time.
-        let shaky: Vec<(String, String)> = fit.iter().filter_map(|(name, _)| self.shaky(name, l).map(|why| ((*name).clone(), why))).collect();
-        if let Some((name, why)) = shaky.first().filter(|_| l.req.node.is_some() && l.req.devhubs_own() && !l.req.hub_build() && l.priority == Priority::Background) {
-            return Place::wait(why.clone(), None, None, vec![name.clone()], Waits::World);
+        if l.req.node.is_some() && l.req.devhubs_own() && !l.req.hub_build() && l.priority == Priority::Background {
+            if let Some((name, why)) = fit.first().and_then(|(name, _)| Some((name, self.shaky(name, l)?))) {
+                return Place::wait(why, None, None, vec![(*name).clone()], Waits::World);
+            }
         }
-        let shaky: Vec<(String, String)> = if l.req.node.is_none() && shaky.len() < fit.len() { shaky } else { Vec::new() };
-        fit.retain(|(name, _)| !shaky.iter().any(|(s, _)| s == *name));
+        let shaky = self.keep_steady(l, &mut fit);
         if fit.is_empty() {
             // (a refused start names its box itself)
             let said = || never.iter().map(|(e, boxes)| if l.req.node.is_some() || e.starts_with("refused on ") { e.clone() } else { format!("{}: {e}", boxes.join(" ")) }).collect::<Vec<_>>().join("; ");
@@ -13042,7 +13439,7 @@ impl Sched {
                     let both = Cost { cores: cost.cores + held.cores, ram_gb: cost.ram_gb + held.ram_gb, gpus: cost.gpus + held.gpus, ..*cost };
                     // (two that never fit there together: none of its waits)
                     let c = self.nodes[n.as_str()].caps.as_ref()?;
-                    if l.req.conflicts_on(&owner.req, c) || both.cores > c.cores_for(l.req.kind) as f64 || both.ram_gb > l.req.ram_budget(c) || both.gpus as usize > c.gpus.len() { return None; }
+                    if is_makepados(c) || l.req.conflicts_on(&owner.req, c) || both.cores > c.cores_for(l.req.kind) as f64 || both.ram_gb > l.req.ram_budget(c) || both.gpus as usize > host_gpu_slots(c) { return None; }
                     self.remaining_ms(n, l, &both)
                 }
             };
@@ -13648,7 +14045,15 @@ impl Sched {
                         if let Some(c) = self.nodes[&node].caps.as_ref() {
                             let lane = l.req.run_lane(c);
                             if lane != RunLane::Process {
-                                l.req.needs.push(("lane".into(), lane.as_str().into()));
+                                let forced = l.req.granted_vm().is_some();
+                                if lane == RunLane::Vm {
+                                    l.vm = Some(VmGrant {
+                                        cores: c.vm_cores,
+                                        reserve_gb: host_cost(c, Some(l.req.vm_gpu()), cost).ram_gb,
+                                        forced,
+                                    });
+                                }
+                                if !forced { l.req.needs.push(("lane".into(), lane.as_str().into())); }
                                 if c.has("git-blobs") {
                                     if let Some(rev) = l.req.rev.take() { l.req.needs.push(("git-pin".into(), rev)); }
                                 }
@@ -18369,7 +18774,7 @@ mod tests {
         let lacks = |s: &Sched, p: String| {
             let mut l = s.get(&a).unwrap().clone();
             l.deploy_pin = Some(p);
-            s.lacks_deployment(&c, &l)
+            s.lacks_deployment("b1", &c, &l)
         };
         assert!(!lacks(&s, at(1)), "a landing before the box's: it has it");
         assert!(!lacks(&s, at(2)), "the box's own");
@@ -18383,6 +18788,87 @@ mod tests {
         assert_eq!(s.first_timed("b1").map(|l| l.id.clone()), Some(a.clone()));
         let why = s.deploy_wait("b1", s.get(&b).unwrap()).map(|w| w.reason).unwrap_or_default();
         assert!(why.starts_with(&format!("behind a catch-up: {a} of a (asked first)")), "{why}");
+    }
+
+    /// A timed ask placement keeps off a box (its measured RAM fits a larger one that is up; the
+    /// box settles after drops, another does not) is in none of its lines: its catch-up there kept
+    /// a 16 GB box idle for 30 min, each timed ask pinned to it "behind a catch-up".
+    #[test]
+    fn a_timed_ask_a_larger_box_runs_waits_in_no_line_of_a_smaller_one() {
+        let at = |n: u64| format!("{n}{:039},commercial={n}{:039}", 0, 0);
+        let bench = |ram: f64| { let mut c = caps(16, ram, Role::Bench); c.deploy = at(0); c };
+        let mut s = sched(&[("big", bench(128.0)), ("small", bench(16.0))]);
+        (s.tips, s.landed) = (at(1), vec![(at(0), 0), (at(1), 0)]);
+        s.record_resources("huge", "timed", Some(24.0), None);
+        let busy = s.request(req("busy", Kind::Timed, Some("big")), 0);
+        assert_eq!(grants(&s.tick(0)), vec![busy]);
+        let mut huge = req("huge", Kind::Timed, None);
+        huge.class = "huge".into();
+        let huge = s.request(huge, 1);
+        s.leases.iter_mut().find(|l| l.id == huge).unwrap().deploy_pin = Some(at(1));
+        let head = |s: &Sched, name: &str| (s.first_timed(name).map(|l| l.id.clone()), s.deploy_head(name).map(|l| l.id.clone()));
+        assert_eq!(head(&s, "small"), (None, None), "it never runs there");
+        assert_eq!(head(&s, "big"), (Some(huge.clone()), Some(huge.clone())), "it waits for the box that holds it");
+        assert_eq!((s.update_pin("small"), s.timed_drain("small")), (None, None), "it pins and drains nothing there");
+        let pinned = s.request(req("pinned", Kind::Timed, Some("small")), 2);
+        assert_eq!(grants(&s.tick(2)), vec![pinned.clone()], "{:?}", state(&s, &pinned));
+        assert_eq!(state(&s, &huge).0, "queued");
+        // no box up that holds it whole: it may run on the small one, and is in its line
+        s.nodes.get_mut("big").unwrap().up = false;
+        assert_eq!(s.first_timed("small").map(|l| l.id.clone()), Some(huge.clone()));
+
+        // nor in the line of a box that settles after its drops, while another does not
+        let mut s = sched(&[("box-a", bench(64.0)), ("box-b", bench(64.0))]);
+        let q = s.request(req("q", Kind::Timed, None), 0);
+        assert_eq!(s.first_timed("box-a").map(|l| l.id.clone()), Some(q.clone()));
+        s.links.insert("box-a".into(), Link { drops: [0, 1].into(), back_ms: Some(1), ..Default::default() });
+        assert!(s.settling_said("box-a").is_some());
+        assert_eq!((head(&s, "box-a").0, head(&s, "box-b").0), (None, Some(q.clone())));
+        s.nodes.remove("box-b");
+        assert_eq!(head(&s, "box-a").0, Some(q), "the only box it may take: it waits there");
+    }
+
+    /// A box that refused to move from its deployment gets no catch-up there: its timed asks run
+    /// on what it has, pinned before the refusal or after, and pin no update. Its deployment
+    /// changed, the refusal is over and it catches up again.
+    #[test]
+    fn a_box_that_refuses_its_deployment_runs_timed_work_on_what_it_has() {
+        const MIN: u64 = 60_000;
+        let at = |n: u64| format!("{n}{:039},commercial={n}{:039}", 0, 0);
+        let bench = |n: u64| { let mut c = caps(16, 64.0, Role::Bench); c.deploy = at(n); c };
+        let mut s = sched(&[("box-a", bench(0))]);
+        (s.tips, s.landed) = (at(3), vec![(at(1), 0), (at(2), 0), (at(3), 0)]);
+        let now = 40 * MIN;
+        s.set_caps("box-a", bench(0), now);
+        let a = s.request(req("a", Kind::Timed, Some("box-a")), now);
+        let b = s.request(req("b", Kind::Timed, Some("box-a")), now);
+        s.pin_updates(now);
+        let lacks = |s: &Sched, id: &str| s.lacks_deployment("box-a", s.nodes["box-a"].caps.as_ref().unwrap(), s.get(id).unwrap());
+        assert!(lacks(&s, &a), "over 30 min behind: it catches up first");
+        assert!(s.deploy_wait("box-a", s.get(&b).unwrap()).is_some_and(|w| w.reason.starts_with("behind a catch-up")));
+        s.update_waits.entry("box-a".into()).or_default().insert("deployment", "its deployment moves to the tips".into());
+        assert!(!s.refuse_deploy("box-a", &at(9)), "refused from a deployment it left: nothing of the one it has");
+        assert!(lacks(&s, &a));
+        assert!(s.refuse_deploy("box-a", &at(0)));
+        assert!(!s.refuse_deploy("box-a", &at(0)), "said once");
+        assert!(!lacks(&s, &a) && s.deploy_wait("box-a", s.get(&b).unwrap()).is_none(), "no catch-up comes");
+        assert_eq!(s.update_pin("box-a"), Some((a.clone(), at(0))), "it holds what it has");
+        assert_eq!(grants(&s.tick(now)), vec![a.clone()], "{:?}", state(&s, &a));
+        s.started(&a, "{}");
+        assert_eq!(s.get(&a).unwrap().deployment, at(0));
+        release_clean(&mut s, &a, now + 1);
+        s.tick(now + 1);
+        assert_eq!(node_of(&s, &b).as_deref(), Some("box-a"), "{:?}", state(&s, &b));
+        assert_eq!(s.get(&b).unwrap().deploy_pin, None, "pinned to no update");
+        s.started(&b, "{}");
+        release_clean(&mut s, &b, now + 2);
+        // its tree changed, still behind: the next ask pins its catch-up as ever
+        s.update_waits.clear();
+        s.set_caps("box-a", bench(1), now + 3);
+        let c = s.request(req("c", Kind::Timed, Some("box-a")), now + 3);
+        s.pin_updates(now + 3);
+        assert_eq!(s.update_pin("box-a"), Some((c.clone(), at(3))));
+        assert!(lacks(&s, &c), "it catches up");
     }
 
     #[test]
@@ -23203,6 +23689,331 @@ mod tests {
             let v = makepad_strict_json::parse(line.strip_prefix("lease-start ").unwrap().as_bytes()).unwrap();
             assert_eq!(v.get("lane").unwrap().as_str(), Some("topic"));
             assert_eq!(v.get("needs").unwrap().get("lane").unwrap().as_str(), Some(lane), "{class} {needs}");
+        }
+    }
+
+    /// A domain writes no Cargo target: a scope whose small store is full of its boot packs, its
+    /// lease sources in RAM (floor 0), takes domain leases; a store under the floor its node
+    /// keeps takes none.
+    #[test]
+    fn a_domain_lease_charges_no_disk_on_a_full_store() {
+        let scope = Caps {
+            os: "makepados".into(), arch: "aarch64".into(), apply: "store".into(), native_trees: 0,
+            features: ["domain-runs", "overlay-edits", "git-blobs", "nested", "ship-done"].map(String::from).to_vec(),
+            disk_free_gb: 0.4, disk_total_gb: 2.0, disk_floor_gb: 0.0, ram_avail_gb: 2.4,
+            ..caps(6, 4.0, Role::Pool)
+        };
+        let rev = format!("work@{},apps=main@{}", "b".repeat(40), "c".repeat(40));
+        for (kind, class) in [(Kind::Test, "test makepad check pkg"), (Kind::Screen, "live:makepad-dso")] {
+            let ask = Req {
+                class: class.into(), rev: Some(rev.clone()), src: Src::Overlay, needs: parse_needs("os=makepados"),
+                live: class.starts_with("live:"), ..req("topic", kind, None)
+            };
+            let mut s = sched(&[("scope", scope.clone())]);
+            let id = s.request(ask.clone(), 0);
+            assert_eq!(grants(&s.tick(0)), [id.clone()], "{class}: {:?}", state(&s, &id));
+            assert_eq!(s.cost_on("scope", s.get(&id).unwrap()).disk_gb, 0.0, "{class}");
+            let mut full = sched(&[("scope", Caps { disk_floor_gb: 1.0, ..scope.clone() })]);
+            let id = full.request(ask, 0);
+            assert!(grants(&full.tick(0)).is_empty(), "{class}: {:?}", state(&full, &id));
+            assert!(state(&full, &id).1.contains("disk floor"), "{class}: {:?}", state(&full, &id));
+        }
+    }
+
+    fn vm_host() -> Caps {
+        Caps {
+            os: "makepados".into(), apply: "store".into(), native_trees: 0,
+            features: ["domain-runs", "overlay-edits", "git-blobs", "ship-done", "detach", "tell"].map(String::from).to_vec(),
+            vm: vec!["linux-x64".into()], vm_cores: 2, vm_ram_gb: 3.0,
+            vm_pool: Some(super::super::VmPool::new(2, 5.0, true, true)),
+            vulkan: "venus".into(), disk_free_gb: 25.0, ..caps(16, 32.0, Role::Pool)
+        }
+    }
+
+    fn embedded(lane: &str, needs: &str) -> Req {
+        Req { class: "test:pkg".into(), needs: parse_needs(needs), src: Src::Overlay, ..req(lane, Kind::Test, None) }
+    }
+
+    #[test]
+    fn linux_vm_jobs_without_an_arch_never_take_an_arm64_guest() {
+        let arm = Caps { arch: "aarch64".into(), vm: vec!["linux-arm64".into()], ..vm_host() };
+        let command = |argv: &str, needs: &str| {
+            let mut r = req("topic", Kind::Test, None);
+            r.needs = parse_needs(needs);
+            r.rev = Some(format!("work@{}", "a".repeat(40)));
+            r.run_options(Src::Overlay, None, None, "", &argv.split_whitespace().map(str::to_string).collect::<Vec<_>>());
+            r
+        };
+        for (argv, needs) in [
+            ("cargo test -p pkg", ""), ("sh tools/check.sh", ""), ("cargo test -p pkg", "os=linux"), ("makepad test pkg", "os=linux"),
+            ("cargo test -p pkg", "lane=vm"), ("cargo test -p pkg", "vm=linux"), ("cargo test -p pkg", "vm-gpu=venus"),
+        ] {
+            let ask = command(argv, needs);
+            let mut s = sched(&[("arm", arm.clone())]);
+            let why = s.never_places(&ask).unwrap();
+            assert!(why.contains("arch=aarch64"), "{argv} {needs}: {why}");
+            assert!(s.never_places(&Req { node: Some("arm".into()), ..ask.clone() }).is_some(), "{argv} {needs}: a pin names no arch");
+            s.set_caps("x64", vm_host(), 0);
+            let id = s.request(ask, 0);
+            assert_eq!(grants(&s.tick(0)), [id.clone()], "{argv} {needs}: {:?}", state(&s, &id));
+            assert_eq!(s.get(&id).unwrap().node.as_deref(), Some("x64"), "{argv} {needs}");
+
+            for (arch, node) in [("aarch64", "arm"), ("arm64", "arm"), ("x86_64", "x64"), ("x64", "x64")] {
+                let needs = if needs.is_empty() { format!("arch={arch}") } else { format!("{needs},arch={arch}") };
+                let mut s = sched(&[("arm", arm.clone()), ("x64", vm_host())]);
+                let id = s.request(command(argv, &needs), 0);
+                assert_eq!(grants(&s.tick(0)), [id.clone()], "{argv} {needs}: {:?}", state(&s, &id));
+                assert_eq!(s.get(&id).unwrap().node.as_deref(), Some(node), "{argv} {needs}");
+            }
+        }
+        // a native domain has no guest: its jobs need no arch
+        assert!(sched(&[("arm", arm)]).never_places(&command("makepad test pkg", "")).is_none());
+    }
+
+    #[test]
+    fn checkout_jobs_need_history_but_ordinary_tree_jobs_can_use_a_vm() {
+        let host = vm_host();
+        let linux = caps(16, 64.0, Role::Pool);
+        let rev = format!("work@{}", "a".repeat(40));
+        let mut only_host = sched(&[("host", host.clone())]);
+        for (command, lane) in [
+            ("makepad test pkg", RunLane::Domain),
+            ("cargo test -p pkg", RunLane::Vm),
+            ("sh tools/check.sh", RunLane::Vm),
+        ] {
+            let mut r = req("topic", Kind::Test, None);
+            r.rev = Some(rev.clone());
+            r.run_options(Src::Tree, None, None, "", &command.split_whitespace().map(str::to_string).collect::<Vec<_>>());
+            assert_eq!(r.run_lane(&host), lane, "{command}");
+            assert!(only_host.never_places(&r).is_none(), "{command}");
+            r.needs = parse_needs("checkout=1");
+            let r = Req::parse(&r.to_json()).unwrap();
+            assert!(only_host.never_places(&r).unwrap().contains("Git checkout"), "{command}");
+            let mut mixed = sched(&[("host", host.clone()), ("linux", linux.clone())]);
+            let id = mixed.request(r, 0);
+            assert_eq!(grants(&mixed.tick(0)), [id.clone()], "{:?}", state(&mixed, &id));
+            assert_eq!(mixed.get(&id).unwrap().node.as_deref(), Some("linux"));
+        }
+        assert!(only_host.never_places(&req("topic", Kind::Ci, None)).is_some());
+        let mut regular = req("topic", Kind::Test, None);
+        regular.rev = Some(rev.clone());
+        regular.needs = parse_needs("os=linux");
+        regular.run_options(Src::Tree, None, None, "", &["cargo".into(), "test".into()]);
+        let id = only_host.request(regular, 0);
+        assert_eq!(grants(&only_host.tick(0)), [id.clone()], "{:?}", state(&only_host, &id));
+        let grant = &only_host.get(&id).unwrap().req;
+        assert!(grant.needs.contains(&("lane".into(), "vm".into())));
+        assert!(grant.needs.contains(&("git-pin".into(), rev)));
+    }
+
+    #[test]
+    fn node_view_reports_guest_limits_and_only_probed_providers() {
+        let mut host = vm_host();
+        host.shared_gpu = "GPU".into();
+        host.vm_pool.as_mut().unwrap().venus_ready = false;
+        host.vulkan.clear();
+        let line = sched(&[("host", host.clone())]).node_view(0)[0].caps_line();
+        for expected in ["shared GPU GPU", "Linux VM 2 CPU slots", "2 vCPU", "3.00 GB each", "5.00 GB reserved", "CPU ready", "Venus not ready", "exclusive PCI ready"] {
+            assert!(line.contains(expected), "{expected} in {line}");
+        }
+        host.vm_pool = None;
+        let legacy = sched(&[("host", host)]);
+        assert!(!legacy.node_view(0)[0].caps_line().contains("CPU slots"));
+        assert!(legacy.never_places(&embedded("test", "vm-gpu=exclusive")).is_some());
+        assert!(legacy.never_places(&embedded("test", "lane=vm,gpu=1")).is_some());
+        assert!(legacy.never_places(&embedded("test", "lane=vm,cores=3")).is_some());
+        assert!(legacy.never_places(&embedded("test", "lane=vm,cores=2")).is_none());
+    }
+
+    #[test]
+    fn guest_limits_are_per_command_and_reservations_are_physical() {
+        let host = vm_host();
+        let mut s = sched(&[("host", host.clone())]);
+        let ask = embedded("build", "lane=vm");
+        for r in [
+            Req { cores: Some(3.0), ..ask.clone() },
+            Req { ram_gb: Some(3.1), ..ask.clone() },
+            Req { ram_floor_gb: Some(4.0), ..ask.clone() },
+            embedded("build", "lane=vm,cores=3"),
+            embedded("build", "lane=vm,ram=4"),
+        ] {
+            assert!(s.never_places(&r).unwrap().to_lowercase().contains("vm"));
+        }
+        assert!(s.never_places(&embedded("build", "cores=3,ram=4")).is_none());
+        assert!(s.never_places(&embedded("build", "lane=vm,cores=2,ram=3")).is_none());
+        let id = s.request(ask, 0);
+        assert_eq!(grants(&s.tick(0)), [id.clone()], "{:?}", state(&s, &id));
+        let l = s.get(&id).unwrap();
+        assert_eq!((s.start_cores(l), l.cost.ram_gb, l.cost.disk_gb), (2.0, 3.0, 0.0));
+        assert_eq!(s.charged(l).ram_gb, 5.0);
+        assert!(s.started(&id, "{}"));
+        s.set_info(&id, r#"{"held_mb":4096}"#, 1);
+        let next = s.request(embedded("other", "lane=vm"), 1);
+        s.set_caps("host", Caps { ram_avail_gb: 5.9, ..host.clone() }, 1);
+        assert!(grants(&s.tick(1)).is_empty());
+        assert!(state(&s, &next).1.contains("less 1.0 GB"), "{:?}", state(&s, &next));
+        s.set_caps("host", Caps { ram_avail_gb: 6.0, ..host }, 2);
+        assert_eq!(grants(&s.tick(2)), [next.clone()], "{:?}", state(&s, &next));
+        assert_eq!(s.charged_on("host").ram_gb, 10.0);
+        let third = s.request(embedded("third", "lane=vm"), 3);
+        assert!(grants(&s.tick(3)).is_empty());
+        assert!(state(&s, &third).1.contains("VM slots"), "{:?}", state(&s, &third));
+        release_clean(&mut s, &next, 4);
+        assert_eq!(grants(&s.tick(4)), [third]);
+    }
+
+    #[test]
+    fn only_a_probed_guest_provider_can_satisfy_gpu_needs() {
+        let mut host = vm_host();
+        for needs in ["lane=vm,vm-gpu=venus", "lane=vm,gpu=1", "vm-gpu=exclusive,gpu=yes", "vulkan=venus"] {
+            let ask = embedded("render", needs);
+            assert_eq!(ask.run_lane(&host), RunLane::Vm, "{needs}");
+            assert!(ask.meets_needs(&host), "{needs}");
+        }
+        for needs in ["vm-gpu=exclusive,vulkan=1", "lane=vm,gpu=GPU-A", "lane=vm,gpu=2",
+            "lane=vm,vulkan=other", "lane=vm,vm-gpu=other", "vm-gpu=venus,gpu=off", "vm-gpu=venus,vm-gpu=exclusive"] {
+            assert!(!embedded("render", needs).meets_needs(&host), "{needs}");
+        }
+        for needs in ["lane=vm", "vm-gpu=venus", "vm-gpu=exclusive"] {
+            assert!(!embedded("render", needs).meets_needs(&caps(16, 32.0, Role::Pool)));
+        }
+        host.gpus.clear();
+        host.vulkan.clear();
+        host.vm_pool.as_mut().unwrap().venus = false;
+        let s = sched(&[("host", host)]);
+        let ask = |needs| Req { kind: Kind::Gpu, ..embedded("render", needs) };
+        assert!(s.never_places(&ask("vm-gpu=exclusive")).is_none());
+        assert!(s.never_places(&ask("vm-gpu=venus")).unwrap().contains("Venus"));
+        assert!(s.never_places(&ask("")).unwrap().contains("no GPU"));
+    }
+
+    #[test]
+    fn a_serial_guest_reserves_all_its_vcpus_and_backing_beside_native_work() {
+        let host = Caps { cores: 4, ram_gb: 16.0, ram_avail_gb: 16.0, ..vm_host() };
+        let mut s = sched(&[("host", host.clone())]);
+        let ask = Req { cores: Some(1.0), ram_gb: Some(1.0), ..embedded("serial", "lane=vm") };
+        let id = s.request(ask, 0);
+        assert_eq!(grants(&s.tick(0)), [id.clone()]);
+        let l = s.get(&id).unwrap();
+        assert_eq!((s.start_cores(l), l.cost.ram_gb), (1.0, 1.0));
+        assert_eq!((s.charged(l).cores, s.charged(l).ram_gb), (2.0, 5.0));
+        for (cores, ram, why) in [(3.0, 1.0, "cores"), (2.0, 9.0, "ram"), (2.0, 7.0, "")] {
+            let native = Req { cores: Some(cores), ram_gb: Some(ram), ..embedded("native", "") };
+            let other = s.proposed("next".into(), native, 1);
+            let cost = s.cost_on("host", &other);
+            assert!(s.never("host", &host, &other, &cost).is_ok());
+            let fits = s.resources("host", &other, &cost, true);
+            if why.is_empty() { assert!(fits.is_ok(), "{fits:?}"); }
+            else { assert!(fits.unwrap_err().reason.contains(why)); }
+        }
+    }
+
+    #[test]
+    fn reservations_and_joined_groups_observe_the_same_provider_exclusions() {
+        let host = vm_host();
+        let s = sched(&[("host", host.clone())]);
+        let member = |id: &str, needs: &str| s.proposed(id.into(), Req {
+            set: Some("pair/2".into()), joins: (id != "first").then(|| "first".into()),
+            cores: Some(1.0), ram_gb: Some(1.0), ..embedded("pair", needs)
+        }, 0);
+        for (owner, ask, allowed) in [
+            ("lane=vm", "lane=vm", true),
+            ("vm-gpu=exclusive", "vm-gpu=venus", false),
+            ("vm-gpu=venus", "lane=vm", false),
+            ("vm-gpu=exclusive", "gpu=1", true),
+            ("gpu=1", "gpu=1", false),
+        ] {
+            let a = member("first", owner);
+            let b = member("second", ask);
+            let cost = s.cost_on("host", &b);
+            assert_eq!(s.fits_beside("host", &b, &cost, &a, &host, true), allowed, "{owner} + {ask}");
+            assert_eq!(s.fits_beside_non_cores("host", &b, &cost, &a, &host, true), allowed, "{owner} + {ask}");
+            let group = s.place_group(&a, &[&a, &b], &[], &Holds::new(), &Wanted::new());
+            assert_eq!(matches!(group, Place::Grant(..)), allowed, "{owner} + {ask}");
+        }
+    }
+
+    #[test]
+    fn guest_readiness_is_transient_and_separate_from_native_gpu_use() {
+        for (needs, label) in [("vm-gpu=exclusive", "exclusive PCI"), ("vm-gpu=venus", "Venus"), ("vulkan=1", "Venus"), ("lane=vm", "Linux VM")] {
+            let mut host = vm_host();
+            host.gpus.clear();
+            host.shared_gpu = "GPU".into();
+            let mut busy = host.clone();
+            busy.vulkan.clear();
+            let p = busy.vm_pool.as_mut().unwrap();
+            (p.cpu_ready, p.venus_ready, p.exclusive_ready) = (false, false, false);
+            let mut s = sched(&[("host", busy)]);
+            let ask = embedded("guest", needs);
+            assert!(s.never_places(&ask).is_none());
+            let guest = s.request(ask, 0);
+            assert!(grants(&s.tick(0)).is_empty());
+            assert!(state(&s, &guest).1.contains(label) && state(&s, &guest).1.contains("not ready"), "{:?}", state(&s, &guest));
+            s.set_caps("host", host, 1);
+            assert_eq!(grants(&s.tick(1)), [guest.clone()], "{:?}", state(&s, &guest));
+            let native = s.request(embedded("native", "gpu=1"), 2);
+            assert_eq!(grants(&s.tick(2)), [native.clone()], "{:?}", state(&s, &native));
+            assert_eq!(s.charged_on("host").gpus, 1);
+            let other = s.request(embedded("another", "gpu=1"), 3);
+            let exclusive = s.request(embedded("dedicated", "vm-gpu=exclusive"), 3);
+            assert!(grants(&s.tick(3)).is_empty());
+            assert!(state(&s, &other).1.contains("budget gpu"), "{:?}", state(&s, &other));
+            assert!(state(&s, &exclusive).1.contains("VM pool alone"), "{:?}", state(&s, &exclusive));
+            release_clean(&mut s, &guest, 4);
+            assert_eq!(grants(&s.tick(4)), [exclusive.clone()], "{:?}", state(&s, &exclusive));
+            release_clean(&mut s, &native, 5);
+            assert_eq!(grants(&s.tick(5)), [other]);
+        }
+    }
+
+    #[test]
+    fn guest_holds_survive_restart_and_cleanup_until_the_node_confirms() {
+        let host = vm_host();
+        let mut s = sched(&[("host", host.clone())]);
+        let rev = format!("work@{}", "a".repeat(40));
+        let ask = Req { rev: Some(rev.clone()), ..embedded("render", "lane=vm,vm-gpu=exclusive") };
+        let id = s.request(ask.clone(), 0);
+        assert_eq!(grants(&s.tick(0)), [id.clone()]);
+        let granted = s.get(&id).unwrap();
+        let mut starting = ask.needs.clone();
+        starting.push(("git-pin".into(), rev));
+        assert_eq!(granted.req.needs, starting);
+        assert!(granted.req.rev.is_none());
+        let mut next_host = host.clone();
+        next_host.vm_pool.as_mut().unwrap().reserve_gb = 4.0;
+        let mut restarted = sched(&[("host", next_host.clone())]);
+        assert!(s.live_lines().iter().any(|line| restarted.restore(line, 1).as_ref() == Some(&id)));
+        assert_eq!(restarted.get(&id).unwrap().req.needs, starting);
+        assert_eq!(restarted.charged_on("host").ram_gb, 5.0);
+        assert_eq!(restarted.charged_on("host").gpus, 0);
+        s.unreachable(&id, "lost");
+        assert_eq!(s.get(&id).unwrap().req.needs, ask.needs);
+        assert_eq!(s.get(&id).unwrap().req.rev, ask.rev);
+        let guest = restarted.proposed("next".into(), embedded("next", "lane=vm"), 1);
+        let cost = restarted.cost_on("host", &guest);
+        assert_eq!(restarted.resources("host", &guest, &cost, true).unwrap_err().blockers, [id.clone()]);
+        assert!(restarted.resources_without("host", &guest, &cost, true, &[id.clone()], true).is_ok());
+        assert!(restarted.release(&id, "released", 2));
+        let mut cleaning = sched(&[("host", next_host)]);
+        assert!(restarted.live_lines().iter().any(|line| cleaning.restore(line, 3).as_ref() == Some(&id)));
+        assert_eq!(cleaning.charged_on("host").ram_gb, 5.0);
+        assert_eq!(cleaning.resources("host", &guest, &cost, true).unwrap_err().blockers, [id.clone()]);
+        cleaning.cleaned("host", &id, 0);
+        assert!(cleaning.resources("host", &guest, &cost, true).is_ok());
+    }
+
+    #[test]
+    fn a_pre_pool_journal_recovers_vm_charges_from_the_first_report() {
+        let ask = Req { rev: Some(format!("work@{}", "a".repeat(40))), ..embedded("render", "os=linux,gpu=1,lane=vm") };
+        for state in ["granted", "cleaning"] {
+            let mut s = sched(&[]);
+            let old = format!(r#"{{"id":"L1","state":"{state}","node":"host","req":{},"allocation":{{"cores":1,"ram_gb":1,"gpus":1}}}}"#, ask.to_json());
+            assert_eq!(s.restore(&old, 0).as_deref(), Some("L1"));
+            s.set_caps("host", vm_host(), 1);
+            let cost = s.charged_on("host");
+            assert_eq!((cost.cores, cost.ram_gb, cost.gpus), (2.0, 5.0, 0));
+            let other = s.proposed("next".into(), embedded("other", "lane=vm"), 1);
+            assert_eq!(s.resources("host", &other, &s.cost_on("host", &other), true).unwrap_err().blockers, ["L1"]);
         }
     }
 
@@ -32140,7 +32951,7 @@ mod tests {
         s.leases.iter_mut().find(|l| l.id == timed).unwrap().deploy_pin = Some(at(1));
         beat_all(&mut s, noon + 3);
         s.tick(noon + 3);
-        assert!(s.lacks_deployment(s.nodes["a"].caps.as_ref().unwrap(), s.get(&timed).unwrap()), "it waits for a's catch-up");
+        assert!(s.lacks_deployment("a", s.nodes["a"].caps.as_ref().unwrap(), s.get(&timed).unwrap()), "it waits for a's catch-up");
         assert_eq!(held(&s, &timed), ["a"], "the series holds its box: {:?} / {:?}", state(&s, &timed), s.holds);
         assert_eq!(held(&s, &first), ["b"], "the oldest unit reserves the other box: {:?}", state(&s, &first));
         assert!(s.hold_refusal("a", s.get(&first).unwrap(), &s.holds).starts_with(&format!("{timed} (grabs timed) waits for a as a series does")), "{}", s.hold_refusal("a", s.get(&first).unwrap(), &s.holds));

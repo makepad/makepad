@@ -48,11 +48,13 @@ fn submit(ctx: &Ctx, x: &Live, t: &LiveTests) -> Result<(), String> {
     let cmd: Vec<String> = ["cargo", "test", "--release", "-p", &x.app].iter().map(|s| s.to_string()).chain(x.test_args.iter().cloned()).collect();
     let sample = format!("{{\"live\":{},\"group\":{},\"ran\":{},\"passed\":{},\"failed\":{},\"skipped\":{},\"ignored\":{},\"selected\":{},\"failures\":[{}]}}",
         json_str(&x.id), t.group, t.ran, t.passed, t.failed, t.skipped, t.ignored, json_str(&t.selected), t.failures.iter().map(|f| json_str(f)).collect::<Vec<_>>().join(","));
-    let needs = ctx.leases.nodes().into_iter().find(|n| n.name == x.node).and_then(|n| n.caps.map(|c| format!("arch={},os={}", c.arch, c.os))).unwrap_or_default();
+    let mut needs = ctx.leases.nodes().into_iter().find(|n| n.name == x.node).and_then(|n| n.caps.map(|c| format!("arch={},os={}", c.arch, c.os))).unwrap_or_default();
+    let checkout = crate::lease::sched::needs_checkout(&crate::lease::sched::parse_needs(&x.needs));
+    let src = crate::lease::Src::Tree.with_checkout(&mut needs, checkout)?;
     ctx.store.update(|d| {
         d.jobs_next += 1;
         d.jobs.push(Job {
-            id: format!("J{}", d.jobs_next), lane: x.lane.clone(), src: "tree".into(), priority: "background".into(), prio: super::leg::BACKGROUND_PRIO,
+            id: format!("J{}", d.jobs_next), lane: x.lane.clone(), src: src.as_str().into(), priority: "background".into(), prio: super::leg::BACKGROUND_PRIO,
             agent: "devhub-shadow".into(), kind: "test".into(), cost: "medium".into(), class: format!("shadow-live:{}", x.app), needs,
             rev, snap, snap_files: files, repo_dir: x.tree.clone(), cmd, live_sample: sample, state: "queued".into(), submitted_ms: crate::proto::wall_ms(), ..Default::default()
         });

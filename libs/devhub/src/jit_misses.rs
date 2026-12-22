@@ -339,7 +339,8 @@ pub(crate) fn test_package_at(repo: &Path, pin: &crate::lease::Pin, pkg: &str) -
 /// The package a JIT `makepad test` command tests: the first word after `test` that is no option,
 /// as makepad test reads it (relax test_pkg.rs: `-p` / `--package` only mark it; an option before
 /// it may take a value).
-pub(crate) fn tested_package(argv: &[String]) -> Option<&str> {
+#[cfg(any(feature = "checkout", test))]
+fn tested_package(argv: &[String]) -> Option<&str> {
     let (first, rest) = crate::lease::loaders::cargo_run_args(argv)?.split_first()?;
     if first != "test" { return None; }
     let mut words = rest.iter();
@@ -390,12 +391,43 @@ pub(crate) fn native_test_argv(argv: &[String]) -> Result<Vec<String>, String> {
     Ok(cmd)
 }
 
-/// What a lane's run of the JIT `makepad test` command `argv` says as it takes the lane's tree
-/// rather than an overlay: its package's `test-tree` reason at `pair` ([`test_package`]). None:
-/// the command tests no package that says it.
-pub(crate) fn test_tree_of(repo: &Path, pair: &crate::state::Pair, argv: &[String]) -> Result<Option<String>, String> {
-    let Some(pkg) = tested_package(argv) else { return Ok(None) };
-    Ok(test_package(repo, pair, pkg)?.tree.map(|why| tree_line(pkg, &why)))
+/// A batch shares a pin. Only a named test needs its manifest index.
+#[cfg(feature = "checkout")]
+pub(crate) struct TestTrees<'a> {
+    repo: &'a Path,
+    pin: &'a crate::lease::Pin,
+    reasons: Option<BTreeMap<String, String>>,
+}
+
+#[cfg(feature = "checkout")]
+impl<'a> TestTrees<'a> {
+    pub(crate) fn new(repo: &'a Path, pin: &'a crate::lease::Pin) -> Self {
+        Self { repo, pin, reasons: None }
+    }
+
+    pub(crate) fn reason(&mut self, pkg: &str) -> Result<Option<&str>, String> {
+        if pkg.is_empty() || pkg == "*" { return Ok(None); }
+        let reasons = match &mut self.reasons {
+            Some(reasons) => reasons,
+            slot => slot.insert(crate::orch::ci::test_tree_reasons(&crate::orch::ci::Tree::at_pin(self.repo, self.pin)?)),
+        };
+        Ok(reasons.get(pkg).map(String::as_str))
+    }
+
+    /// A native rerun names the package through Cargo, including after `--native` conversion.
+    pub(crate) fn for_command(&mut self, argv: &[String]) -> Result<Option<String>, String> {
+        if let Some(pkg) = tested_package(argv) { return Ok(self.reason(pkg)?.map(|why| tree_line(pkg, why))); }
+        let cmd = crate::lease::loaders::command_of(argv);
+        if cmd.first().is_some_and(|s| s == "cargo" || s.ends_with("/cargo")) {
+            let args = cmd.split(|word| word == "--").next().unwrap_or_default();
+            for build in crate::lease::native::builds(args, &|_| None) {
+                if build.verb == "test" {
+                    if let Some(why) = self.reason(&build.pkg)? { return Ok(Some(tree_line(&build.pkg, why))); }
+                }
+            }
+        }
+        Ok(None)
+    }
 }
 
 /// A run that takes the lane's tree for its package's `test-tree` says so in these words.
@@ -1340,6 +1372,28 @@ test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
             ("cargo test -p pkg-f", None),
         ] {
             assert_eq!(super::tested_package(&w(cmd)), pkg, "{cmd}");
+        }
+    }
+
+    #[cfg(feature = "checkout")]
+    #[test]
+    fn checkout_metadata_is_lazy_and_shared_by_named_tests() {
+        let w = |c: &str| c.split_whitespace().map(str::to_string).collect::<Vec<_>>();
+        let pin = crate::lease::Pin::at("unused");
+        let mut batch = TestTrees::new(Path::new("unused"), &pin);
+        for cmd in ["", "makepad test --", "makepad check -p a", "cargo build -p a", "cargo test", "cargo test -- -p a"] {
+            assert_eq!(batch.for_command(&w(cmd)).unwrap(), None, "{cmd}");
+        }
+        assert!(batch.reasons.is_none());
+        let tree = crate::orch::ci::Tree::mem(vec![
+            ("a/Cargo.toml", "[package]\nname = \"a\"\n[package.metadata.makepad]\ntest-tree = \"reads history\"\n"),
+            ("b/Cargo.toml", "[package]\nname = \"b\"\n"),
+            ("other/b/Cargo.toml", "[package]\nname = \"b\"\n[package.metadata.makepad]\ntest-tree = \"stale\"\n"),
+        ]);
+        batch.reasons = Some(crate::orch::ci::test_tree_reasons(&tree));
+        assert_eq!(batch.for_command(&w("makepad test b")).unwrap(), None);
+        for cmd in ["makepad test a", "env X=1 cargo test -p missing -p b --package=a", "cargo +nightly t -pa"] {
+            assert_eq!(batch.for_command(&w(cmd)).unwrap(), Some(tree_line("a", "reads history")), "{cmd}");
         }
     }
 

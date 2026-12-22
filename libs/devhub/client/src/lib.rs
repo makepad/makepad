@@ -3,4 +3,6 @@
 //! devhub itself, whose every change would otherwise be its change too.
 
 pub mod ask;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod fleet;
 pub mod proto;

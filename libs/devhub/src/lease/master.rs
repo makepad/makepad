@@ -3392,6 +3392,15 @@ impl LeaseMaster {
         self.sched.lock().unwrap().update_pin(node)
     }
 
+    /// `node` refused to move from deployment `at` ([`Sched::refuse_deploy`]): its timed work
+    /// waits for no catch-up there until its deployment changes.
+    pub fn refuse_deploy(self: &Arc<Self>, node: &str, at: &str) {
+        if self.sched.lock().unwrap().refuse_deploy(node, at) {
+            eprintln!("devhub lease: {node} refused to move from its deployment {}: timed work there runs on it until it changes", crate::lease::Pin::parse(at).map_or_else(|| at.to_string(), |p| p.short()));
+            self.pump();
+        }
+    }
+
     /// An update a running timed lease made wait on `node` (`what`: its deployment, its hub's
     /// restart) and why, said by its asker; None once it moved or its asker stopped asking. The
     /// next timed lease there starts on what the box has, unless the box catches up.
@@ -3491,6 +3500,11 @@ impl LeaseMaster {
     /// Whether this master has had the node's first caps answer or miss ([`super::sched::Sched::caps_asked`]).
     pub fn caps_asked(&self, node: &str) -> bool {
         self.sched.lock().unwrap().caps_asked(node)
+    }
+
+    #[cfg(feature = "checkout")]
+    pub(crate) fn reports(&self, node: &str, feature: &str) -> bool {
+        self.sched.lock().unwrap().reports(node, feature)
     }
 
     /// Why `node` takes no screen lease now ([`Sched::screen_refusal`]), if it does not.

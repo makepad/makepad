@@ -44,6 +44,7 @@ pub(crate) fn hardware(h: Hardware) -> Caps {
         vm: h.vm,
         vm_cores: h.vm_cores,
         vm_ram_gb: h.vm_ram_gb,
+        vm_pool: h.vm_pool,
         vulkan: h.vulkan,
         features,
         ..Default::default()

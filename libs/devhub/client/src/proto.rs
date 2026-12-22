@@ -1,9 +1,16 @@
 //! What every devhub role agrees on: ports, paths, names, and the event record (one AI-first
 //! line plus the JIT's own JSON as the detail blob).
 
+pub use makepad_devhub_conf::{lane_name, valid_name};
 use makepad_remote::json_str;
 use makepad_strict_json::Value;
 use std::path::PathBuf;
+
+/// A package selected by the native test command or the resident client.
+pub fn valid_package(name: &str) -> bool {
+    !name.is_empty() && !name.starts_with('-') &&
+        name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
 
 /// The nodes' UDP beacon (node to node only; the master never listens for it).
 pub const BEACON_PORT: u16 = 41832;
