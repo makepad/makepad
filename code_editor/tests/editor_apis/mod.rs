@@ -1450,3 +1450,34 @@ fn a_replaced_text_keeps_the_cursor_with_the_text_around_it() {
     session.handle_changes();
     assert_eq!(document.as_text().to_string(), "// note \u{e8}\nlet a = 1\nlet  b = 3", "undo restores the text before it");
 }
+
+#[test]
+fn a_press_lands_on_the_text_of_an_editor_moved_after_it_was_drawn() {
+    // A parent that aligns its children draws them first and moves them when it ends.
+    let pressed = |align: f64| {
+        let (mut cx, mut editor) = editor();
+        editor.word_wrap = false;
+        let mut session = CodeSession::new(doc(&"x".repeat(200)));
+        record_frame(&mut cx, 200.0, |cx| {
+            cx.begin_turtle(Walk::fill(), Layout { align: Align { x: align, y: 0.0 }, ..Layout::default() });
+            editor.draw_walk_editor(cx, &mut session, Walk::fixed(240.0, 200.0));
+            cx.end_turtle();
+        });
+        let left = editor.area().rect(&cx).pos.x;
+        assert_eq!(left, 240.0 * align);
+        let abs = dvec2(left + 120.0, 20.0);
+        let press = Event::MouseDown(MouseDownEvent {
+            abs,
+            button: MouseButton::PRIMARY,
+            window_id: WindowId(0, 0),
+            modifiers: KeyModifiers::default(),
+            handled: std::cell::Cell::new(Area::Empty),
+            time: 0.0,
+        });
+        editor.handle_event(&mut cx, &press, &mut Scope::empty(), &mut session);
+        editor.pick(&session, abs).0 .0
+    };
+    let in_place = pressed(0.0);
+    assert!(in_place.byte_index > 0 && in_place.byte_index < 200, "{in_place:?}");
+    assert_eq!(pressed(1.0), in_place);
+}
