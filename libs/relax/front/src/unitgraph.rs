@@ -2493,7 +2493,7 @@ fn run_one(sess: &std::sync::Arc<crate::Session>, bs: &BuildScript, raw: &[RawUn
     let place = || {
         let (at, standing) = script_build_dir(&base_dir, &std::fs::read_to_string(&declared_path).unwrap_or_default(),
             &|declared| rerun_key(declared, dir, &env_key, shared.as_ref(), given.as_deref()).unwrap_or_default(), &previous);
-        let at = root.take(at.rsplit('/').next().unwrap_or_default());
+        let at = root.take(script_dir_leaf(&at));
         // (a prune may have taken it before the root named it)
         let standing = standing.and_then(|old| if std::path::Path::new(&format!("{}/output", at)).is_file() { Ok(old) } else { Err("no previous output".to_string()) });
         (at, standing)
@@ -3063,20 +3063,27 @@ fn declared_inputs(output: &str) -> String {
 /// An output made before its script's inputs were known, or one whose script names other inputs
 /// from run to run, has another name: when the named one does not stand, any output of this
 /// script that does is taken. The build prune (`prune_build`) keeps what the roots name.
+/// The directory name at the end of a build-dir path, handling both Unix `/` and Windows `\` separators.
+fn script_dir_leaf(path: &str) -> &str {
+    path.rsplit(['/', '\\']).next().unwrap_or_default()
+}
+
 fn script_build_dir(base_dir: &str, declared: &str, key_of: &dyn Fn(&str) -> String, previous: &dyn Fn(&str) -> Result<String, String>) -> (String, Result<String, String>) {
     let named = format!("{}-{:016x}", base_dir, crate::sip::hash_bytes(key_of(declared).as_bytes()) as u64);
     let why = match previous(&named) {
         Ok(old) => return (named, Ok(old)),
         Err(why) => why,
     };
-    let Some((parent, name)) = base_dir.rsplit_once('/') else { return (named, Err(why)) };
+    let Some(sep_at) = base_dir.rfind(['/', '\\']) else { return (named, Err(why)) };
+    let (parent, sep, name) = (&base_dir[..sep_at], &base_dir[sep_at..sep_at + 1], &base_dir[sep_at + 1..]);
+    let read_parent = if parent.is_empty() || parent.ends_with(':') { format!("{parent}{sep}") } else { parent.to_string() };
     let prefix = format!("{name}-");
-    let mut others: Vec<String> = std::fs::read_dir(parent)
+    let mut others: Vec<String> = std::fs::read_dir(&read_parent)
         .map(|rd| rd.flatten().filter_map(|e| e.file_name().into_string().ok()).filter(|n| n.starts_with(&prefix)).collect())
         .unwrap_or_default();
     others.sort_unstable();
     for other in others {
-        let at = format!("{parent}/{other}");
+        let at = format!("{parent}{sep}{other}");
         if at == named {
             continue;
         }
@@ -4531,6 +4538,50 @@ mod shared_script_tests {
         BuildRoot::at(build.clone(), ck.clone(), &["run"]).take("held-0123456789abcdef");
         let use_file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(held.join("relax-use")).unwrap();
         assert!(use_file.try_lock().is_err(), "a build dir made again is use-locked again");
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn script_build_dir_reuses_cold_output_and_records_leaf_with_native_separators() {
+        let base = scratch("native-sep");
+        let build = base.join("build");
+        let ck = base.join("checkout");
+        std::fs::create_dir_all(&build).unwrap();
+        std::fs::create_dir_all(&ck).unwrap();
+        let ck_str = ck.to_string_lossy().into_owned();
+        let root = BuildRoot::at(build.clone(), ck_str.clone(), &["check"]);
+        // BuildRoot::take returns native OS path separators (`\` on Windows).
+        let base_dir = root.take("s-0123456789abcdef");
+        let key_of = |declared: &str| format!("key of {declared}");
+        let stands = |at: &str| std::fs::read_to_string(format!("{at}/output")).map_err(|_| "no previous output".to_string());
+
+        // Cold run: declared inputs are empty before the first script execution.
+        let (cold_at, cold_res) = script_build_dir(&base_dir, "", &key_of, &stands);
+        assert!(cold_res.is_err());
+        let cold_leaf = script_dir_leaf(&cold_at).to_string();
+        assert!(cold_leaf.starts_with("s-0123456789abcdef-") && !cold_leaf.contains(['/', '\\']), "{cold_leaf}");
+        let cold_dir = root.take(&cold_leaf);
+        std::fs::write(format!("{cold_dir}/output"), "cargo:rerun-if-changed=build.rs\n").unwrap();
+
+        // Warm run: declared inputs are now populated, hashing to a different `<base_dir>-<hash>`.
+        // `script_build_dir` must still scan sibling dirs in `parent` and reuse the standing cold output.
+        let (warm_at, warm_res) = script_build_dir(&base_dir, "cargo:rerun-if-changed=build.rs", &key_of, &stands);
+        assert_eq!(warm_res, Ok("cargo:rerun-if-changed=build.rs\n".to_string()));
+        assert_eq!(script_dir_leaf(&warm_at), cold_leaf);
+        let warm_dir = root.take(script_dir_leaf(&warm_at));
+        assert_eq!(warm_dir, cold_dir);
+        root.finish();
+
+        // The root file must list only bare directory leaves so `prune_build` preserves them.
+        let roots: Vec<_> = std::fs::read_dir(build.join("roots")).unwrap().flatten().map(|e| e.path()).collect();
+        assert_eq!(roots.len(), 1);
+        let text = std::fs::read_to_string(&roots[0]).unwrap();
+        let leaves: Vec<&str> = text.lines().skip(1).collect();
+        assert_eq!(leaves, vec!["s-0123456789abcdef", cold_leaf.as_str()]);
+
+        // Backslash-separated paths must also parse cleanly on every platform.
+        assert_eq!(script_dir_leaf(r"D:\cache\build\s-0123456789abcdef-1111222233334444"), "s-0123456789abcdef-1111222233334444");
+        assert_eq!(script_dir_leaf("/tmp/cache/build/s-0123456789abcdef-1111222233334444"), "s-0123456789abcdef-1111222233334444");
         std::fs::remove_dir_all(&base).unwrap();
     }
 }
