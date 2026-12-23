@@ -84,7 +84,7 @@ pub enum Borrowck { Off, Moves, Full }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BorrowckAll { Default, Nongeneric, Std, All }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CheckTarget { Host, MacosArm64, LinuxX64, WindowsX64, AndroidArm64, IosArm64, Web(PtrWidth), LinuxArm64 }
+pub enum CheckTarget { Host, MacosArm64, LinuxX64, WindowsX64, WindowsX64Msvc, AndroidArm64, IosArm64, Web(PtrWidth), LinuxArm64 }
 /// The web target's pointer width, a parameter of the target (`wasm32-unknown-unknown` /
 /// `wasm64-unknown-unknown`): usize, isize and pointers are 4 or 8 bytes, every layout is rustc's
 /// for that triple, and the trace host runs the program in that mode (32: pointers are offsets into
@@ -106,11 +106,12 @@ impl PtrWidth {
 }
 impl CheckTarget {
     /// The targets Relax runs on (and checks for), by triple: `RELAX_CHECK_TARGET` and `makepad host-gen`.
-    pub const TRIPLES: [(&'static str, CheckTarget); 6] = [
+    pub const TRIPLES: [(&'static str, CheckTarget); 7] = [
         ("aarch64-apple-darwin", CheckTarget::MacosArm64),
         ("x86_64-unknown-linux-gnu", CheckTarget::LinuxX64),
         ("aarch64-unknown-linux-gnu", CheckTarget::LinuxArm64),
         ("x86_64-pc-windows-gnu", CheckTarget::WindowsX64),
+        ("x86_64-pc-windows-msvc", CheckTarget::WindowsX64Msvc),
         ("aarch64-linux-android", CheckTarget::AndroidArm64),
         ("aarch64-apple-ios", CheckTarget::IosArm64),
     ];
@@ -138,6 +139,7 @@ impl CheckTarget {
             CheckTarget::Host if cfg!(target_os = "android") => "aarch64-linux-android",
             CheckTarget::Host if cfg!(all(target_os = "macos", target_arch = "aarch64")) => "aarch64-apple-darwin",
             CheckTarget::Host if cfg!(target_os = "ios") => "aarch64-apple-ios",
+            CheckTarget::Host if cfg!(all(windows, target_env = "msvc")) => "x86_64-pc-windows-msvc",
             CheckTarget::Host if cfg!(windows) => "x86_64-pc-windows-gnu",
             CheckTarget::Host => "x86_64-unknown-linux-gnu",
             native => Self::TRIPLES.iter().find(|(_, c)| *c == native).unwrap().0,
@@ -907,6 +909,7 @@ impl Options {
             CheckTarget::Web(PtrWidth::W64) => 6,
             CheckTarget::IosArm64 => 7,
             CheckTarget::LinuxArm64 => 8,
+            CheckTarget::WindowsX64Msvc => 9,
         });
         h.str("ctfe");
         h.u8(*ctfe as u8);
@@ -1165,7 +1168,7 @@ mod tests {
 
     #[test]
     fn check_target_env_rejects_unknown_triple_and_lists_supported() {
-        for value in ["aarch64-unknown-linux-musl", "x86_64-apple-darwin", "x86_64-pc-windows-msvc", " "] {
+        for value in ["aarch64-unknown-linux-musl", "x86_64-apple-darwin", "i686-pc-windows-msvc", " "] {
             let error = Options::read(&|name| (name == "RELAX_CHECK_TARGET").then(|| value.into())).unwrap_err();
             assert!(error.contains(&format!("unknown RELAX_CHECK_TARGET `{value}`")), "{error}");
             assert_lists_supported(&error);

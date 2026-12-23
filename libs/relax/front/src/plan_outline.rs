@@ -380,7 +380,7 @@ impl Publication<'_, '_> {
                     let dir = directories.get(path).cloned().unwrap_or_else(|| crate::program::dir_of(path).into());
                     let _profile = crate::load_profile::span(profile, "rust-demand-outline-scan", path);
                     if let Some(expanded) = scan_tokens(path, &dir, module, &c.name, c.edition, &c.cfg, scan.src_len,
-                        expanded_src, surface.toks, &cx.contexts[ci], ScanSurface::Modules) { *scan = expanded; }
+                        expanded_src, surface.toks, &cx.contexts[ci], ScanSurface::Modules, false).into_option() { *scan = expanded; }
                 }
                 chain.push(path.clone());
                 for (child, dir, child_module) in &scan.children {

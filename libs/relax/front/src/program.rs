@@ -3158,6 +3158,19 @@ impl Program {
                 if let Err(e) = self.collect_items(nf, &items, module, &dir, mod_rs) {
                     self.errors.push(e);
                 }
+                // Late-expanded macros inside a body block run after `def_collector` has
+                // already walked the enclosing fn/const/static. Reparent their items to the
+                // block's owning definition so duplicate-item and visibility checks scope
+                // them to this block rather than the enclosing module.
+                if self.mods[module as usize].lexical_parent.is_some() {
+                    if let Some(&owner) = self.block_owner.get(&module) {
+                        for &it in &items {
+                            if let Some(&d) = self.item_defs.get(&(nf, it.0)) {
+                                self.defs[d.0 as usize].parent = owner;
+                            }
+                        }
+                    }
+                }
             }
             if !progress {
                 for (file, iid, _, _, _) in still {
@@ -4236,7 +4249,7 @@ impl Program {
                     if self.syms.str(name) != "_" {
                         self.define(module, false, name, d);
                     }
-                    self.collect_body_items(file, iid, module, None)?;
+                    self.collect_body_items(file, iid, module, Some(d))?;
                 }
                 Tag::TypeAlias => {
                     let d = self.add_def(mk(DefKind::TypeAlias));

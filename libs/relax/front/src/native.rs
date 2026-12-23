@@ -143,7 +143,7 @@ pub struct Built {
     pub lib: Option<NativeLib>,
 }
 
-const BUILD_DEPS: [&str; 6] = ["cc", "cmake", "pkg_config", "bindgen", "vcpkg", "nasm_rs"];
+const BUILD_DEPS: [&str; 7] = ["cc", "cmake", "pkg_config", "bindgen", "vcpkg", "nasm_rs", "embed_resource"];
 
 /// An exported accessor for a native symbol whose own visibility may be hidden.
 /// Hex keeps arbitrary assembler names out of the generated C identifiers.
@@ -200,9 +200,29 @@ impl NativeReason {
 pub fn native_reason(g: &Graph, bs: &BuildScript) -> Option<NativeReason> {
     let (dir, name, _) = &g.pkg[bs.krate];
     let c_free = C_FREE_WITH_FEATURE.iter().any(|(p, f)| p == name && bs.features.iter().any(|x| x == f));
-    for (_, ext) in &bs.build_deps {
-        if BUILD_DEPS.contains(&ext.as_str()) && !c_free {
-            return Some(NativeReason::CompilesC(ext.clone()));
+    if !c_free {
+        for (_, ext) in &bs.build_deps {
+            if BUILD_DEPS.contains(&ext.as_str()) {
+                return Some(NativeReason::CompilesC(ext.clone()));
+            }
+        }
+        // Build-dependency wrappers (such as `embed-resource` or `winres`) pull in `cc` or
+        // similar native helpers as transitive library dependencies. Walk only non-script
+        // library edges so a C-free build-dependency like `blake3` with `pure` is not flagged
+        // through its own build script.
+        let mut seen = vec![false; g.raw.len()];
+        let mut stack: Vec<usize> = bs.build_deps.iter().map(|d| d.0).collect();
+        while let Some(u) = stack.pop() {
+            let Some(unit) = g.raw.get(u) else { continue; };
+            if unit.run_script || seen[u] { continue; }
+            seen[u] = true;
+            for &(dep, ref ext) in &unit.deps {
+                if g.raw.get(dep).is_some_and(|d| d.run_script) { continue; }
+                if BUILD_DEPS.contains(&ext.as_str()) {
+                    return Some(NativeReason::CompilesC(ext.clone()));
+                }
+                stack.push(dep);
+            }
         }
     }
     if links_static_archive(&crate::vfs::read_to_string(&bs.src_path).unwrap_or_default()) {
@@ -234,7 +254,8 @@ fn links_static_archive(src: &str) -> bool {
 
 #[cfg(test)]
 mod static_archive_tests {
-    use super::links_static_archive;
+    use super::{links_static_archive, native_reason, NativeReason};
+    use crate::unitgraph::{BuildScript, Graph, RawUnit};
 
     #[test]
     fn a_script_built_archive_is_native_and_a_toolchain_runtime_is_not() {
@@ -242,6 +263,84 @@ mod static_archive_tests {
         assert!(links_static_archive(r#"println!("cargo::rustc-link-lib=static:+whole-archive=foo");"#));
         assert!(!links_static_archive(r#"println!("cargo:rustc-link-lib=static:-bundle={rt}");"#));
         assert!(!links_static_archive(r#"println!("cargo:rustc-link-lib=framework=Speech");"#));
+    }
+
+    fn raw_unit(name: &str, run_script: bool, deps: Vec<(usize, &str)>) -> RawUnit {
+        RawUnit {
+            name: name.into(),
+            src_path: String::new(),
+            edition: 2021,
+            features: vec![],
+            proc_macro: false,
+            deps: deps.into_iter().map(|(i, e)| (i, e.into())).collect(),
+            run_script,
+            pkg: (String::new(), name.into(), "0.1.0".into()),
+            path_source: true,
+            registry: false,
+            git: false,
+            host_checks: None,
+        }
+    }
+
+    fn test_graph(pkg_name: &str, raw: Vec<RawUnit>) -> Graph {
+        Graph {
+            crates: vec![],
+            root: 0,
+            build_scripts: vec![],
+            build_units: None,
+            script_inputs: Default::default(),
+            pkg: vec![(String::new(), pkg_name.into(), "0.1.0".into())],
+            cfgs: vec![],
+            env: vec![],
+            link_libs: vec![],
+            link_search: vec![],
+            workspace_root: String::new(),
+            native: None,
+            raw,
+            bins: vec![],
+        }
+    }
+
+    fn test_script(features: Vec<&str>, build_deps: Vec<(usize, &str)>) -> BuildScript {
+        BuildScript {
+            krate: 0,
+            also: vec![],
+            src_path: String::new(),
+            edition: 2021,
+            features: features.into_iter().map(Into::into).collect(),
+            build_deps: build_deps.into_iter().map(|(i, e)| (i, e.into())).collect(),
+            links_deps: vec![],
+            kept: false,
+            wants_units: false,
+            profile: crate::resolve::ScriptProfile::RUN,
+            host: false,
+        }
+    }
+
+    #[test]
+    fn native_reason_detects_embed_resource_and_transitive_library_build_deps_only() {
+        // Direct `embed_resource` build-dependency is flagged as native.
+        let g = test_graph("app", vec![raw_unit("embed_resource", false, vec![])]);
+        let bs = test_script(vec![], vec![(0, "embed_resource")]);
+        assert_eq!(native_reason(&g, &bs), Some(NativeReason::CompilesC("embed_resource".into())));
+
+        // Transitive library dependency (`wrapper -> embed_resource` or `wrapper -> cc`) is flagged.
+        let g = test_graph("app", vec![
+            raw_unit("wrapper", false, vec![(1, "cc")]),
+            raw_unit("cc", false, vec![]),
+        ]);
+        let bs = test_script(vec![], vec![(0, "wrapper")]);
+        assert_eq!(native_reason(&g, &bs), Some(NativeReason::CompilesC("cc".into())));
+
+        // A C-free build-dependency whose own `run_script` edge uses `cc` (e.g. `blake3` with `pure`)
+        // must not flag its dependent via `run_script` edges.
+        let g = test_graph("app", vec![
+            raw_unit("blake3", false, vec![(1, "build_script_build")]),
+            raw_unit("blake3", true, vec![(2, "cc")]),
+            raw_unit("cc", false, vec![]),
+        ]);
+        let bs = test_script(vec![], vec![(0, "blake3")]);
+        assert_eq!(native_reason(&g, &bs), None);
     }
 }
 
@@ -380,7 +479,7 @@ fn plan(g: &Graph, seeds: &[usize], req: &Request) -> Plan {
     // ---- the key: what the native scripts' outputs depend on. Not the package the run is for,
     // and of the resolved graph only the native closure (the packages whose scripts or libs
     // cargo builds for real): two packages whose closure resolves alike share the build.
-    let selection = selection_key(&script_pkgs, &lib_pkgs, c_toolchain());
+    let selection = selection_key(&script_pkgs, &lib_pkgs, &c_toolchain_for(req.triple));
     // (v17: the program's C compiler linker and its file)
     let mut h = fnv(b"native-link-v17", 0xcbf29ce484222325);
     // the worktree: payloads still hold its absolute paths (Target B removes this per payload)
@@ -411,8 +510,10 @@ fn plan(g: &Graph, seeds: &[usize], req: &Request) -> Plan {
         h = fnv(&v, h);
         h = fnv(b"\0", h);
     }
-    let cc_version = Command::new(cc()).arg("--version").output().map(|o| o.stdout).unwrap_or_default();
-    h = fnv(cc_version.split(|&b| b == b'\n').next().unwrap_or(&[]), h);
+    if !req.triple.ends_with("-msvc") {
+        let cc_version = Command::new(cc()).arg("--version").output().map(|o| o.stdout).unwrap_or_default();
+        h = fnv(cc_version.split(|&b| b == b'\n').next().unwrap_or(&[]), h);
+    }
     // the program's linker (the native library links with it): its file as it is now, so an
     // update of the toolchain under the same name is another build. Its stamp, not its
     // `--version`: a check without --allow-c reads this key too (Mode::Cached), and must not run
@@ -748,7 +849,7 @@ fn outputs_with(pkg: &[(String, String, String)], scripts_of: &[(usize, Vec<Stri
     // built (a bundled sqlite in its OUT_DIR) wins over one of the same name in a path another
     // script added (on Linux, the system's non-PIC libsqlite3.a in the path fontconfig's script
     // adds); and the script's package (its `pkg` index: the archives' order)
-    let mut static_homes: Vec<(String, Vec<String>, usize)> = Vec::new();
+    let mut static_homes: Vec<(String, bool, Vec<String>, usize)> = Vec::new();
     let mut archives: Vec<String> = Vec::new();
     let mut search: Vec<String> = Vec::new();
     let mut fw_search: Vec<String> = Vec::new();
@@ -804,18 +905,28 @@ fn outputs_with(pkg: &[(String, String, String)], scripts_of: &[(usize, Vec<Stri
             }
         }
         for l in strs("linked_libs") {
-            let (kind, name) = match l.split_once('=') {
-                Some((k, n)) => (k.to_string(), n.split(':').next().unwrap_or(n).to_string()),
-                None => (String::new(), l.clone()),
+            let (raw_kind, raw_name) = match l.split_once('=') {
+                Some((k, n)) => (k, n),
+                None => ("", l.as_str()),
             };
-            match kind.as_str() {
-                "static" => {
-                    static_homes.push((name.clone(), own_search.clone(), scripts_of[s].0));
+            let (kind, mods) = match raw_kind.split_once(':') {
+                Some((k, m)) => (k, m),
+                None => (raw_kind, ""),
+            };
+            let verbatim = mods.split(',').any(|m| m == "+verbatim");
+            let no_bundle = mods.split(',').any(|m| m == "-bundle");
+            let name = raw_name.split(':').next().unwrap_or(raw_name).to_string();
+            match kind {
+                "static" if !no_bundle => {
+                    static_homes.push((name.clone(), verbatim, own_search.clone(), scripts_of[s].0));
                     statics.push(name);
                 }
                 "framework" => {
                     frameworks.push(name.clone());
                     out.system.push((name, true));
+                }
+                "raw-dylib" => {
+                    out.system.push((name, false));
                 }
                 _ => {
                     dylibs.push(name.clone());
@@ -831,19 +942,28 @@ fn outputs_with(pkg: &[(String, String, String)], scripts_of: &[(usize, Vec<Stri
     // the archives go in the packages' order (name, version, folder), each script's own libraries
     // in the order it named them: the same for every build.
     static_homes.sort_by(|a, b| {
-        let (p, q) = (&pkg[a.2], &pkg[b.2]);
+        let (p, q) = (&pkg[a.3], &pkg[b.3]);
         (&p.1, &p.2, &p.0).cmp(&(&q.1, &q.2, &q.0))
     });
     // the out dirs of the scripts hold archives too (cc's output is `native=<out_dir>`)
-    for (name, own_search, _) in &static_homes {
-        let file = format!("lib{}.a", name);
-        match own_search.iter().chain(search.iter()).map(|d| format!("{}/{}", d, file)).find(|p| std::path::Path::new(p).is_file()) {
+    for (name, verbatim, own_search, _) in &static_homes {
+        let candidates: Vec<String> = if *verbatim {
+            vec![name.clone()]
+        } else if cfg!(windows) {
+            vec![format!("{name}.lib"), format!("lib{name}.a"), format!("lib{name}.lib")]
+        } else {
+            vec![format!("lib{name}.a")]
+        };
+        let found = own_search.iter().chain(search.iter()).find_map(|d| {
+            candidates.iter().map(|file| format!("{d}/{file}")).find(|p| std::path::Path::new(p).is_file())
+        });
+        match found {
             Some(p) => {
                 if !archives.contains(&p) {
                     archives.push(p);
                 }
             }
-            None => return Err(format!("--allow-c: a native build script links static library `{}`, but {} is in none of its search paths ({})", name, file, search.join(", "))),
+            None => return Err(format!("--allow-c: a native build script links static library `{}` ({}), but it is in none of its search paths ({})", name, candidates.join(" / "), search.join(", "))),
         }
     }
     Ok(Outputs { scripts, runs, env: env_seen, statics, archives, search, fw_search, dylibs, frameworks, link_args, linker })
@@ -983,7 +1103,7 @@ fn run_cargo_with(pkg: &[(String, String, String)], scripts_of: &[(usize, Vec<St
     let _lock = LockRun::start(workspace);
     // Cargo does not track the wrapper's selection environment. An empty stub
     // from another selection must never count as a fresh real library.
-    let selection = selection_key(script_pkgs, lib_pkgs, c_toolchain());
+    let selection = selection_key(script_pkgs, lib_pkgs, &c_toolchain_for(triple));
     let target = match tier { Tier::Fast => format!("{}/native/cargo-target/{selection:016x}", relax_dir), Tier::Optimized => format!("{}/native/cargo-target-opt/{selection:016x}", relax_dir) };
     let target = std::path::absolute(&target).map_err(|e| format!("native target directory: {e}"))?;
     // Cargo can put intermediate files outside target_directory. Resolve its
@@ -1269,6 +1389,513 @@ fn c_toolchain() -> &'static [u8] {
     })
 }
 
+fn c_toolchain_for(triple: &str) -> Vec<u8> {
+    if triple.ends_with("-msvc") {
+        let (vc_dir, lib_dirs) = find_msvc_tools(triple);
+        let mut stamp = Vec::new();
+        if let Some(dir) = &vc_dir {
+            stamp.extend_from_slice(dir.to_string_lossy().as_bytes());
+            stamp.push(0);
+            let arch = msvc_arch(triple);
+            let cl = dir.join("bin").join(format!("Host{arch}")).join(arch).join("cl.exe");
+            stamp.extend_from_slice(&linker_stamp(&cl.to_string_lossy()));
+            stamp.push(0);
+        }
+        for dir in &lib_dirs {
+            stamp.extend_from_slice(dir.to_string_lossy().as_bytes());
+            stamp.push(0);
+        }
+        stamp
+    } else {
+        c_toolchain().to_vec()
+    }
+}
+
+fn msvc_arch(triple: &str) -> &'static str {
+    if triple.starts_with("aarch64") { "arm64" } else { "x64" }
+}
+
+fn parse_dotted_version(s: &str) -> Option<Vec<u32>> {
+    let parts: Vec<u32> = s.split('.').map(str::parse::<u32>).collect::<Result<_, _>>().ok()?;
+    (!parts.is_empty()).then_some(parts)
+}
+
+/// Discovers the newest installed MSVC `VC\Tools\MSVC\<ver>` directory and the system library
+/// search directories (`%LIB%`, MSVC `lib\<arch>`, Windows SDK `um\<arch>` and `ucrt\<arch>`).
+/// Performs only filesystem metadata lookups (no subprocesses), so it is safe in `Mode::Cached`.
+fn find_msvc_tools(triple: &str) -> (Option<std::path::PathBuf>, Vec<std::path::PathBuf>) {
+    let arch = msvc_arch(triple);
+    let mut vc_dir: Option<std::path::PathBuf> = std::env::var_os("VCToolsInstallDir")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.join("lib").join(arch).is_dir());
+
+    if vc_dir.is_none() {
+        let mut candidates: Vec<(Vec<u32>, std::path::PathBuf)> = Vec::new();
+        for env_key in ["ProgramFiles", "ProgramFiles(x86)"] {
+            let Some(root) = std::env::var_os(env_key).filter(|v| !v.is_empty()) else { continue };
+            let vs_root = std::path::PathBuf::from(root).join("Microsoft Visual Studio");
+            for year in std::fs::read_dir(&vs_root).into_iter().flatten().flatten() {
+                if !year.file_type().is_ok_and(|t| t.is_dir()) { continue; }
+                for edition in std::fs::read_dir(year.path()).into_iter().flatten().flatten() {
+                    if !edition.file_type().is_ok_and(|t| t.is_dir()) { continue; }
+                    let msvc_root = edition.path().join("VC").join("Tools").join("MSVC");
+                    for ver in std::fs::read_dir(&msvc_root).into_iter().flatten().flatten() {
+                        let Some(ver_str) = ver.file_name().into_string().ok() else { continue };
+                        let Some(parsed) = parse_dotted_version(&ver_str) else { continue };
+                        let path = ver.path();
+                        if path.join("lib").join(arch).is_dir() {
+                            candidates.push((parsed, path));
+                        }
+                    }
+                }
+            }
+        }
+        vc_dir = candidates.into_iter().max_by(|(a, _), (b, _)| a.cmp(b)).map(|(_, p)| p);
+    }
+
+    let mut dirs = Vec::new();
+    let mut push_unique = |p: std::path::PathBuf| {
+        if !p.as_os_str().is_empty() && !dirs.iter().any(|d: &std::path::PathBuf| d == &p) {
+            dirs.push(p);
+        }
+    };
+    if let Some(lib) = std::env::var_os("LIB") {
+        for p in std::env::split_paths(&lib) {
+            push_unique(p);
+        }
+    }
+    if let Some(vc) = &vc_dir {
+        let vc_lib = vc.join("lib").join(arch);
+        if vc_lib.is_dir() {
+            push_unique(vc_lib);
+        }
+    }
+    let mut sdk_added = false;
+    if let (Some(sdk_dir), Some(sdk_ver)) = (
+        std::env::var_os("WindowsSdkDir").filter(|v| !v.is_empty()),
+        std::env::var_os("WindowsSDKVersion").filter(|v| !v.is_empty()),
+    ) {
+        let ver_clean = sdk_ver.to_string_lossy().trim_matches(['\\', '/']).to_string();
+        let base = std::path::PathBuf::from(sdk_dir).join("Lib").join(ver_clean);
+        if base.join("um").join(arch).is_dir() {
+            push_unique(base.join("um").join(arch));
+            if base.join("ucrt").join(arch).is_dir() {
+                push_unique(base.join("ucrt").join(arch));
+            }
+            sdk_added = true;
+        }
+    }
+    if !sdk_added {
+        if let Some(root) = std::env::var_os("ProgramFiles(x86)").filter(|v| !v.is_empty()) {
+            let kits = std::path::PathBuf::from(root).join(r"Windows Kits\10\Lib");
+            let newest = std::fs::read_dir(&kits).into_iter().flatten().flatten().filter_map(|e| {
+                let ver = parse_dotted_version(&e.file_name().into_string().ok()?)?;
+                let path = e.path();
+                path.join("um").join(arch).is_dir().then_some((ver, path))
+            }).max_by(|(a, _), (b, _)| a.cmp(b));
+            if let Some((_, path)) = newest {
+                push_unique(path.join("um").join(arch));
+                if path.join("ucrt").join(arch).is_dir() {
+                    push_unique(path.join("ucrt").join(arch));
+                }
+            }
+        }
+    }
+    (vc_dir, dirs)
+}
+
+/// Locates an MSVC-compatible linker (`link.exe` from Visual Studio, `lld-link.exe` on PATH, or
+/// rustc's bundled `lld-link.exe` / `rust-lld.exe -flavor link`). Never falls back to a bare
+/// `link` on PATH because MSYS2/Git Bash ships GNU coreutils `link.exe`.
+fn find_msvc_linker(triple: &str, vc_dir: Option<&std::path::Path>) -> Option<(std::path::PathBuf, Vec<&'static str>)> {
+    let arch = msvc_arch(triple);
+    let host_arch = if cfg!(target_arch = "aarch64") { "arm64" } else { "x64" };
+    if let Some(vc) = vc_dir {
+        let link_exe = vc.join("bin").join(format!("Host{host_arch}")).join(arch).join("link.exe");
+        if link_exe.is_file() {
+            return Some((link_exe, Vec::new()));
+        }
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            let candidate = dir.join("lld-link.exe");
+            if candidate.is_file() {
+                return Some((candidate, Vec::new()));
+            }
+        }
+    }
+    let sysroot_out = Command::new("rustc").args(["--print", "sysroot"]).output().ok()?;
+    if sysroot_out.status.success() {
+        let sysroot = String::from_utf8_lossy(&sysroot_out.stdout).trim().to_string();
+        let bin_dir = std::path::PathBuf::from(sysroot).join("lib").join("rustlib").join(triple).join("bin");
+        let lld_link = bin_dir.join("gcc-ld").join("lld-link.exe");
+        if lld_link.is_file() {
+            return Some((lld_link, Vec::new()));
+        }
+        let rust_lld = bin_dir.join("rust-lld.exe");
+        if rust_lld.is_file() {
+            return Some((rust_lld, vec!["-flavor", "link"]));
+        }
+    }
+    None
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CoffSymbol {
+    is_tls: bool,
+    is_data: bool,
+}
+
+struct CoffArchiveSummary {
+    symbols: std::collections::BTreeMap<String, CoffSymbol>,
+    members: Vec<crate::native_stub::ArchiveMember>,
+    has_crt_defaultlib: bool,
+}
+
+fn coff_u16(bytes: &[u8], off: usize) -> Option<u16> {
+    Some(u16::from_le_bytes(bytes.get(off..off + 2)?.try_into().ok()?))
+}
+
+fn coff_u32(bytes: &[u8], off: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(bytes.get(off..off + 4)?.try_into().ok()?))
+}
+
+fn coff_c_str(bytes: &[u8]) -> Option<&str> {
+    let end = bytes.iter().position(|&b| b == 0)?;
+    (end > 0).then(|| std::str::from_utf8(&bytes[..end]).ok()).flatten()
+}
+
+fn coff_sym_name<'a>(member: &'a [u8], entry: &'a [u8], str_off: usize) -> Option<&'a str> {
+    if coff_u32(entry, 0)? == 0 {
+        let off = usize::try_from(coff_u32(entry, 4)?).ok()?;
+        let start = str_off.checked_add(off)?;
+        coff_c_str(member.get(start..)?)
+    } else {
+        let raw = &entry[..8];
+        let end = raw.iter().position(|&b| b == 0).unwrap_or(8);
+        (end > 0).then(|| std::str::from_utf8(&raw[..end]).ok()).flatten()
+    }
+}
+
+fn is_exportable_coff_symbol(name: &str) -> bool {
+    if name.is_empty() || !name.bytes().all(|b| b.is_ascii_graphic() && b != b'"') {
+        return false;
+    }
+    if name.starts_with("__imp_")
+        || name.starts_with("??_C@")
+        || name.starts_with("__real@")
+        || name.starts_with("__xmm@")
+        || name.starts_with("__ymm@")
+        || name.starts_with("__zmm@")
+        || name.starts_with("__mask@")
+        || name.starts_with("__local_stdio_")
+        || name.starts_with(['$', '.', '@'])
+        || matches!(name, "DllMain" | "_DllMainCRTStartup" | "__ImageBase" | "_fltused")
+    {
+        return false;
+    }
+    true
+}
+
+fn read_coff_object_symbols(member: &[u8], symbols: &mut std::collections::BTreeMap<String, CoffSymbol>, has_crt_defaultlib: &mut bool) -> Option<crate::native_stub::ArchiveMember> {
+    const IMAGE_FILE_MACHINE_I386: u16 = 0x014c;
+    const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664;
+    const IMAGE_FILE_MACHINE_ARM64: u16 = 0xaa64;
+    const IMAGE_SYM_CLASS_EXTERNAL: u8 = 2;
+    const IMAGE_SYM_CLASS_WEAK_EXTERNAL: u8 = 105;
+    const IMAGE_SCN_CNT_CODE: u32 = 0x0000_0020;
+    const IMAGE_SCN_LNK_INFO: u32 = 0x0000_0200;
+    const IMAGE_SCN_LNK_REMOVE: u32 = 0x0000_0800;
+    const IMAGE_SCN_MEM_DISCARDABLE: u32 = 0x0200_0000;
+    const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
+    const BIGOBJ_CLASS_ID: [u8; 16] = [0xc7, 0xa1, 0xba, 0xd1, 0xee, 0xba, 0xa9, 0x4b, 0xaf, 0x20, 0xfa, 0xf6, 0x6a, 0xa4, 0xdc, 0xb8];
+
+    if member.len() < 20 {
+        return None;
+    }
+    let (bigobj, machine, nsec, sym_off, nsym, sec_table_off, sym_entry_size) =
+        if coff_u16(member, 0) == Some(0) && coff_u16(member, 2) == Some(0xffff) {
+            // Short import member (`Version == 0`) or BigObj (`Version >= 2` + ClassID).
+            if member.len() < 56 || coff_u16(member, 4)? < 2 || member.get(12..28)? != BIGOBJ_CLASS_ID {
+                return None;
+            }
+            (
+                true,
+                coff_u16(member, 6)?,
+                usize::try_from(coff_u32(member, 44)?).ok()?,
+                usize::try_from(coff_u32(member, 48)?).ok()?,
+                usize::try_from(coff_u32(member, 52)?).ok()?,
+                56usize,
+                20usize,
+            )
+        } else {
+            let opt_sz = coff_u16(member, 16)? as usize;
+            if opt_sz != 0 {
+                return None;
+            }
+            (
+                false,
+                coff_u16(member, 0)?,
+                coff_u16(member, 2)? as usize,
+                usize::try_from(coff_u32(member, 8)?).ok()?,
+                usize::try_from(coff_u32(member, 12)?).ok()?,
+                20usize,
+                18usize,
+            )
+        };
+    if !matches!(machine, IMAGE_FILE_MACHINE_AMD64 | IMAGE_FILE_MACHINE_ARM64 | IMAGE_FILE_MACHINE_I386) {
+        return None;
+    }
+    if sym_off == 0 || nsym == 0 {
+        return Some(crate::native_stub::ArchiveMember::default());
+    }
+    let str_off = sym_off.checked_add(nsym.checked_mul(sym_entry_size)?)?;
+    if str_off > member.len() {
+        return None;
+    }
+
+    struct SectionFlags {
+        skip: bool,
+        is_code: bool,
+        is_tls: bool,
+    }
+    let mut sections = Vec::with_capacity(nsec);
+    for i in 0..nsec {
+        let sh_off = sec_table_off.checked_add(i.checked_mul(40)?)?;
+        let sh = member.get(sh_off..sh_off + 40)?;
+        let raw_name = &sh[..8];
+        let end = raw_name.iter().position(|&b| b == 0).unwrap_or(8);
+        let inline_name = std::str::from_utf8(&raw_name[..end]).unwrap_or("");
+        let sec_name = if let Some(off_str) = inline_name.strip_prefix('/') {
+            off_str.parse::<usize>().ok()
+                .and_then(|o| str_off.checked_add(o))
+                .and_then(|s| coff_c_str(member.get(s..)?))
+                .unwrap_or(inline_name)
+        } else {
+            inline_name
+        };
+        let chars = coff_u32(sh, 36)?;
+        if sec_name == ".drectve" {
+            if let (Some(raw_sz), Some(raw_ptr)) = (usize::try_from(coff_u32(sh, 16)?).ok(), usize::try_from(coff_u32(sh, 20)?).ok()) {
+                if let Some(drectve) = member.get(raw_ptr..raw_ptr.checked_add(raw_sz)?) {
+                    let upper = String::from_utf8_lossy(drectve).to_ascii_uppercase();
+                    if upper.contains("DEFAULTLIB") && (upper.contains("MSVCRT") || upper.contains("LIBCMT")) {
+                        *has_crt_defaultlib = true;
+                    }
+                }
+            }
+        }
+        sections.push(SectionFlags {
+            skip: (chars & (IMAGE_SCN_LNK_INFO | IMAGE_SCN_LNK_REMOVE | IMAGE_SCN_MEM_DISCARDABLE)) != 0,
+            is_code: (chars & (IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE)) != 0,
+            is_tls: sec_name == ".tls" || sec_name.starts_with(".tls$"),
+        });
+    }
+
+    let mut out = crate::native_stub::ArchiveMember::default();
+    let mut idx = 0usize;
+    while idx < nsym {
+        let entry_off = sym_off.checked_add(idx.checked_mul(sym_entry_size)?)?;
+        let entry = member.get(entry_off..entry_off + sym_entry_size)?;
+        let value = coff_u32(entry, 8)?;
+        let (sec_num, sym_type, cls, aux) = if bigobj {
+            (
+                i32::from_le_bytes(entry[12..16].try_into().ok()?),
+                coff_u16(entry, 16)?,
+                entry[18],
+                entry[19] as usize,
+            )
+        } else {
+            (
+                coff_u16(entry, 12)? as i16 as i32,
+                coff_u16(entry, 14)?,
+                entry[16],
+                entry[17] as usize,
+            )
+        };
+        idx = idx.checked_add(1)?.checked_add(aux)?;
+        let Some(name) = coff_sym_name(member, entry, str_off) else { continue };
+        match cls {
+            IMAGE_SYM_CLASS_WEAK_EXTERNAL => {
+                out.refs.push(name.to_string());
+            }
+            IMAGE_SYM_CLASS_EXTERNAL => {
+                if sec_num == 0 {
+                    if value == 0 {
+                        out.refs.push(name.to_string());
+                    } else if is_exportable_coff_symbol(name) {
+                        symbols.entry(name.to_string()).or_insert(CoffSymbol { is_tls: false, is_data: true });
+                        out.defs.push(name.to_string());
+                    }
+                } else if sec_num > 0 {
+                    let Some(sec) = sections.get((sec_num - 1) as usize) else { continue };
+                    if sec.skip || !is_exportable_coff_symbol(name) {
+                        continue;
+                    }
+                    let is_fn = (sym_type >> 4) == 2 || sec.is_code;
+                    symbols.entry(name.to_string()).or_insert(CoffSymbol { is_tls: sec.is_tls, is_data: !is_fn });
+                    out.defs.push(name.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(out)
+}
+
+/// Pure-Rust COFF `!<arch>\n` archive reader for Windows (both MSVC `.lib` and GNU `.a`),
+/// avoiding any dependency on `nm.exe`.
+fn coff_archive_symbols(archives: &[String]) -> Result<CoffArchiveSummary, String> {
+    let mut symbols = std::collections::BTreeMap::new();
+    let mut members = Vec::new();
+    let mut has_crt_defaultlib = false;
+    for archive in archives {
+        let bytes = std::fs::read(archive).map_err(|e| format!("--allow-c: cannot read archive {archive}: {e}"))?;
+        let mut remaining = match bytes.strip_prefix(b"!<arch>\n") {
+            Some(r) => r,
+            None => continue,
+        };
+        while !remaining.is_empty() {
+            let Some((header, rest)) = remaining.split_at_checked(60) else {
+                return Err(format!("--allow-c: truncated archive member header in {archive}"));
+            };
+            if &header[58..60] != b"`\n" {
+                return Err(format!("--allow-c: invalid archive member header terminator in {archive}"));
+            }
+            let name = std::str::from_utf8(&header[..16]).unwrap_or("").trim_end_matches(' ');
+            let size_str = std::str::from_utf8(&header[48..58]).unwrap_or("").trim();
+            let size: usize = size_str.parse().map_err(|_| format!("--allow-c: invalid member size `{size_str}` in {archive}"))?;
+            let Some((member, tail)) = rest.split_at_checked(size) else {
+                return Err(format!("--allow-c: truncated archive member in {archive}"));
+            };
+            if !matches!(name, "/" | "//" | "/<ECSYMBOLS>/") {
+                if let Some(parsed) = read_coff_object_symbols(member, &mut symbols, &mut has_crt_defaultlib) {
+                    members.push(parsed);
+                }
+            }
+            remaining = tail.get(member.len() % 2..).unwrap_or(&[]);
+        }
+    }
+    Ok(CoffArchiveSummary { symbols, members, has_crt_defaultlib })
+}
+
+fn msvc_def_contents(symbols: &std::collections::BTreeMap<String, CoffSymbol>) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    for (name, info) in symbols {
+        if info.is_tls {
+            continue;
+        }
+        if out.is_empty() {
+            out.push_str("EXPORTS\n");
+        }
+        if info.is_data {
+            let _ = writeln!(out, "    {name} DATA");
+        } else {
+            let _ = writeln!(out, "    {name}");
+        }
+    }
+    out
+}
+
+/// Filters program `-C link-arg` flags for an MSVC `/DLL` link, dropping executable-only flags
+/// such as `/SUBSYSTEM:` or `/ENTRY:` that would reject a DLL entry point.
+fn msvc_dll_link_args(args: &[String]) -> Vec<String> {
+    args.iter().filter(|arg| {
+        let stripped = arg.strip_prefix('/').or_else(|| arg.strip_prefix('-')).unwrap_or(arg);
+        let upper = stripped.to_ascii_uppercase();
+        !(upper.starts_with("SUBSYSTEM:")
+            || upper.starts_with("ENTRY:")
+            || upper.starts_with("OUT:")
+            || upper.starts_with("IMPLIB:")
+            || upper == "DLL")
+    }).cloned().collect()
+}
+
+fn link_msvc_dll(lib_path: &str, tmp: &str, out: &Outputs, triple: &str) -> Result<(), String> {
+    let (vc_dir, msvc_lib_dirs) = find_msvc_tools(triple);
+    let (linker_exe, prefix_args) = find_msvc_linker(triple, vc_dir.as_deref()).ok_or_else(|| {
+        format!("--allow-c: cannot find an MSVC linker (`link.exe` or `lld-link.exe`) for {triple}")
+    })?;
+    let summary = coff_archive_symbols(&out.archives)?;
+    let def_contents = msvc_def_contents(&summary.symbols);
+    let def_path = format!("{tmp}.def");
+    let implib_path = format!("{tmp}.lib");
+    let exp_path = format!("{tmp}.exp");
+    let pdb_path = format!("{tmp}.pdb");
+    let ilk_path = format!("{tmp}.ilk");
+    if !def_contents.is_empty() {
+        std::fs::write(&def_path, &def_contents).map_err(|e| format!("{def_path}: {e}"))?;
+    }
+
+    let mut cmd = Command::new(&linker_exe);
+    cmd.args(prefix_args);
+    cmd.arg("/NOLOGO");
+    cmd.arg("/DLL");
+    cmd.arg(format!("/OUT:{tmp}"));
+    cmd.arg(format!("/IMPLIB:{implib_path}"));
+    cmd.arg(if triple.starts_with("aarch64") { "/MACHINE:ARM64" } else { "/MACHINE:X64" });
+    if !def_contents.is_empty() {
+        cmd.arg(format!("/DEF:{def_path}"));
+    }
+    if def_contents.is_empty() || !summary.has_crt_defaultlib {
+        cmd.arg("/NOENTRY");
+    }
+    for d in &out.search {
+        cmd.arg(format!("/LIBPATH:{d}"));
+    }
+    for d in &msvc_lib_dirs {
+        cmd.arg(format!("/LIBPATH:{}", d.display()));
+    }
+    for a in &out.archives {
+        cmd.arg(a);
+    }
+    let mut linked = std::collections::HashSet::new();
+    for l in &out.dylibs {
+        let lower = l.to_ascii_lowercase();
+        if linked.insert(lower.clone()) {
+            if lower.ends_with(".lib") {
+                cmd.arg(l);
+            } else {
+                cmd.arg(format!("{l}.lib"));
+            }
+        }
+    }
+    cmd.args(msvc_dll_link_args(&out.link_args));
+
+    let res = cmd.output().map_err(|e| format!("--allow-c: cannot run MSVC linker `{}`: {e}", linker_exe.display()));
+    let _ = std::fs::remove_file(&def_path);
+    let _ = std::fs::remove_file(&implib_path);
+    let _ = std::fs::remove_file(&exp_path);
+    let _ = std::fs::remove_file(&pdb_path);
+    let _ = std::fs::remove_file(&ilk_path);
+    let output = match res {
+        Ok(o) => o,
+        Err(e) => {
+            let _ = std::fs::remove_file(tmp);
+            return Err(e);
+        }
+    };
+    if !output.status.success() {
+        let _ = std::fs::remove_file(tmp);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let combined = format!("{stdout}{stderr}");
+        let callbacks = if combined.contains("LNK2019") || combined.contains("LNK2001") || combined.contains("undefined symbol") {
+            "\n(on Windows, C code that calls back into the program's Rust is not supported yet)"
+        } else {
+            ""
+        };
+        return Err(format!(
+            "--allow-c: linking the native library failed ({} archive(s): {}):\n{combined}{callbacks}",
+            out.archives.len(),
+            out.archives.join(" ")
+        ));
+    }
+    std::fs::rename(tmp, lib_path).map_err(|e| format!("{lib_path}: {e}"))
+}
+
 /// The configured target linker, from the environment before cargo config files. Relative paths
 /// with a slash resolve against the config file's base folder; bare names stay on PATH.
 fn configured_linker(workspace: &str, triple: &str) -> Option<String> {
@@ -1491,6 +2118,9 @@ fn link(lib_path: &str, out: &Outputs, triple: &str, resolvable: Resolvable) -> 
         let _ = std::fs::create_dir_all(d);
     }
     let tmp = format!("{}.tmp{}", lib_path, std::process::id());
+    if cfg!(windows) && triple.ends_with("-msvc") && out.linker.is_none() {
+        return link_msvc_dll(lib_path, &tmp, out, triple);
+    }
     let symbols_path = format!("{}.symbols", tmp);
     // the accessors' object: the callback relink below reuses the link's arguments
     let addresses_path = format!("{}.addresses.o", tmp);
@@ -1546,31 +2176,39 @@ fn link(lib_path: &str, out: &Outputs, triple: &str, resolvable: Resolvable) -> 
         // it is thread-local (the address accessors below leave those out).
         let mut symbols = std::collections::BTreeMap::new();
         let mut each = Vec::new();
-        for archive in archives {
-            let out = Command::new("nm").args(["-g", "--format=sysv", archive])
-                .output().map_err(|e| format!("--allow-c: cannot read archive symbols: {e}"))?;
-            if !out.status.success() {
-                return Err(format!("--allow-c: nm failed for {archive}: {}", String::from_utf8_lossy(&out.stderr)));
+        if cfg!(windows) {
+            let summary = coff_archive_symbols(archives)?;
+            for (name, info) in summary.symbols {
+                symbols.insert(name, info.is_tls);
             }
-            // per member "Symbols from <archive>[<member>]:", then rows name | value | class |
-            // type | size | line | section (the column header has no `|`); class U, w and v are
-            // references (weak ones included: a member that is taken binds them if it can)
-            for line in String::from_utf8_lossy(&out.stdout).lines() {
-                if line.starts_with("Symbols from ") {
-                    each.push(crate::native_stub::ArchiveMember::default());
-                    continue;
+            each = summary.members;
+        } else {
+            for archive in archives {
+                let out = Command::new("nm").args(["-g", "--format=sysv", archive])
+                    .output().map_err(|e| format!("--allow-c: cannot read archive symbols: {e}"))?;
+                if !out.status.success() {
+                    return Err(format!("--allow-c: nm failed for {archive}: {}", String::from_utf8_lossy(&out.stderr)));
                 }
-                let columns: Vec<&str> = line.split('|').map(str::trim).collect();
-                if columns.len() >= 4 && columns[2].len() == 1 && !columns[0].is_empty() {
-                    let member = match each.last_mut() {
-                        Some(m) => m,
-                        None => { each.push(Default::default()); each.last_mut().unwrap() }
-                    };
-                    if matches!(columns[2], "U" | "w" | "v") {
-                        member.refs.push(columns[0].to_string());
-                    } else {
-                        symbols.insert(columns[0].to_string(), columns[3] == "TLS");
-                        member.defs.push(columns[0].to_string());
+                // per member "Symbols from <archive>[<member>]:", then rows name | value | class |
+                // type | size | line | section (the column header has no `|`); class U, w and v are
+                // references (weak ones included: a member that is taken binds them if it can)
+                for line in String::from_utf8_lossy(&out.stdout).lines() {
+                    if line.starts_with("Symbols from ") {
+                        each.push(crate::native_stub::ArchiveMember::default());
+                        continue;
+                    }
+                    let columns: Vec<&str> = line.split('|').map(str::trim).collect();
+                    if columns.len() >= 4 && columns[2].len() == 1 && !columns[0].is_empty() {
+                        let member = match each.last_mut() {
+                            Some(m) => m,
+                            None => { each.push(Default::default()); each.last_mut().unwrap() }
+                        };
+                        if matches!(columns[2], "U" | "w" | "v") {
+                            member.refs.push(columns[0].to_string());
+                        } else {
+                            symbols.insert(columns[0].to_string(), columns[3] == "TLS");
+                            member.defs.push(columns[0].to_string());
+                        }
                     }
                 }
             }
@@ -1767,6 +2405,21 @@ pub fn is_target_rustc_probe(args: &[String]) -> bool {
     is_target_out_dir(&out, std::path::Path::new(&target), &triple)
 }
 
+/// Cargo moves long rustc commands to an @file on Windows. Inspect its UTF-8 lines as
+/// arguments, without splitting paths on spaces or expanding @ arguments nested in the file.
+fn cargo_rustc_args(args: &[std::ffi::OsString]) -> Result<Vec<std::ffi::OsString>, String> {
+    let mut expanded = Vec::with_capacity(args.len());
+    for arg in args {
+        if let Some(path) = arg.to_str().and_then(|s| s.strip_prefix('@')) {
+            let file = std::fs::read_to_string(path).map_err(|e| format!("cannot read cargo rustc argument file {path}: {e}"))?;
+            expanded.extend(file.lines().map(std::ffi::OsString::from));
+        } else {
+            expanded.push(arg.clone());
+        }
+    }
+    Ok(expanded)
+}
+
 /// This executable as cargo's `RUSTC_WRAPPER` (`RELAX_NATIVE_SCRIPTS` set) or as a stubbed
 /// build script. Returns the exit code when it acted, None when this is an ordinary start.
 pub fn wrapper() -> Option<i32> {
@@ -1774,14 +2427,13 @@ pub fn wrapper() -> Option<i32> {
     // cargo's arguments carry paths, which need not be Unicode: rustc gets them as they are, and
     // a stub reads its flags from a lossy copy (its files go where the paths say, as given)
     let os_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
-    let args: Vec<String> = os_args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
     // a build script stub (cargo runs what the wrapper left as the script): nothing to do
     let stem = std::path::Path::new(&os_args[0]).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     if std::env::var_os("OUT_DIR").is_some() && (stem.starts_with("build_script_") || stem.starts_with("build-script-")) {
         return Some(0);
     }
     // cargo runs `<wrapper> <rustc> <args>`
-    if args.len() < 2 || std::env::var_os("RUSTC_WRAPPER").is_none() && std::env::var_os("CARGO_PKG_NAME").is_none() {
+    if os_args.len() < 2 || std::env::var_os("RUSTC_WRAPPER").is_none() && std::env::var_os("CARGO_PKG_NAME").is_none() {
         return None;
     }
     let native_rustc = std::env::var_os("RELAX_NATIVE_RUSTC");
@@ -1789,13 +2441,19 @@ pub fn wrapper() -> Option<i32> {
     let rustc = native_rustc.unwrap_or_else(|| os_args[1].clone());
     let rustc_name = rustc.to_string_lossy().into_owned();
     let from = if direct { 1 } else { 2 };
-    let (rest, os_rest) = (&args[from..], &os_args[from..]);
+    let original = &os_args[from..];
     if direct {
-        return Some(match Command::new(&rustc).args(os_rest).status() {
+        return Some(match Command::new(&rustc).args(original).status() {
             Ok(s) => s.code().unwrap_or(1),
             Err(e) => { eprintln!("relax run: native compiler probe: {}: {}", rustc_name, e); 1 }
         });
     }
+    let os_rest = match cargo_rustc_args(original) {
+        Ok(args) => args,
+        Err(e) => { eprintln!("relax run: native wrapper: {e}"); return Some(1); }
+    };
+    let args: Vec<String> = os_rest.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+    let rest = args.as_slice();
     let value = |flag: &str| -> Option<String> {
         let mut i = 0;
         while i < rest.len() {
@@ -1827,7 +2485,7 @@ pub fn wrapper() -> Option<i32> {
         }
     };
     if real {
-        return Some(match Command::new(&rustc).args(os_rest).status() {
+        return Some(match Command::new(&rustc).args(original).status() {
             Ok(s) => s.code().unwrap_or(1),
             Err(e) => {
                 eprintln!("relax run: native wrapper: cannot run {}: {}", rustc_name, e);
@@ -1867,7 +2525,10 @@ pub fn wrapper() -> Option<i32> {
     }
     let emit = value("--emit").unwrap_or_default();
     let json = value("--json").unwrap_or_default().contains("artifacts");
-    let dylib_ext = if cfg!(target_os = "macos") { "dylib" } else { "so" };
+    let dylib_pre = if cfg!(windows) { "" } else { "lib" };
+    let dylib_ext = if cfg!(target_os = "macos") { "dylib" } else if cfg!(windows) { "dll" } else { "so" };
+    let target_msvc = value("--target").is_some_and(|t| t.ends_with("-msvc"))
+        || (!target_unit && cfg!(all(windows, target_env = "msvc")));
     // a binary as rustc names it, which cargo runs (a stub build script) or hard-links: `.exe` on
     // Windows. Before, the stub had no `.exe`, so cargo found no build-script-build.exe to run
     // ("never executed", os error 2) for the first stubbed script it ran (relax issue 164)
@@ -1882,8 +2543,8 @@ pub fn wrapper() -> Option<i32> {
                     let f = match t.as_str() {
                         "bin" => bin.clone(),
                         "rlib" | "lib" => format!("lib{}{}.rlib", name, extra),
-                        "staticlib" => format!("lib{}{}.a", name, extra),
-                        _ => format!("lib{}{}.{}", name, extra, dylib_ext),
+                        "staticlib" => if target_msvc { format!("{}{}.lib", name, extra) } else { format!("lib{}{}.a", name, extra) },
+                        _ => format!("{}{}{}.{}", dylib_pre, name, extra, dylib_ext),
                     };
                     made.push((out_dir.join(f), "link"));
                 }
@@ -2264,6 +2925,18 @@ fn a_shared_path_packages_files_are_hashed_in_its_checkout() {
 
 #[cfg(test)]
 #[test]
+fn cargo_argfile_preserves_stub_selection_and_output_arguments() {
+    use std::ffi::OsString;
+    let file = std::env::temp_dir().join(format!("relax-native-args-{}.txt", std::process::id()));
+    std::fs::write(&file, "--crate-name\r\napplication\r\n--out-dir\r\na path with spaces\r\n@inside\r\n").unwrap();
+    let args = [OsString::from("--test"), format!("@{}", file.display()).into()];
+    let parsed = cargo_rustc_args(&args).unwrap();
+    std::fs::remove_file(file).unwrap();
+    assert_eq!(parsed, ["--test", "--crate-name", "application", "--out-dir", "a path with spaces", "@inside"]);
+}
+
+#[cfg(test)]
+#[test]
 fn the_native_library_links_with_the_programs_c_compiler_linker() {
     let linker = |args: &[&str]| linker_of(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>());
     assert_eq!(linker(&["--target", "x86_64-unknown-linux-gnu", "--crate-type", "bin", "-C", "linker=/opt/x/bin/clang", "-C", "link-arg=-fuse-ld=/opt/m/bin/mold"]).as_deref(),
@@ -2326,6 +2999,146 @@ fn the_native_library_links_with_the_programs_c_compiler_linker() {
     std::fs::write(&tool, "abc").unwrap();
     assert!(!before.is_empty() && linker_stamp(tool.to_str().unwrap()) != before, "a changed linker file changes its stamp");
     assert!(linker_stamp(dir.join("missing").to_str().unwrap()).is_empty(), "a linker with no file has an empty stamp");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(test)]
+#[test]
+fn msvc_archive_lookup_modifiers_and_coff_symbol_export_table() {
+    let dir = std::env::temp_dir().join(format!("relax-native-msvc-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Build a minimal COFF AMD64 object with:
+    // - .text (code) defining `mi_malloc` (fn) and `DllMain` (filtered)
+    // - .data (data) defining `my_global_table` (long name in string table) and `??_C@03ABC@` (filtered)
+    // - .tls$ (TLS) defining `my_tls_slot` (marked TLS, omitted from .def)
+    // - .drectve (LNK_INFO) with `/DEFAULTLIB:MSVCRT` (marks has_crt_defaultlib, filtered)
+    // - undefined ref `GetCurrentProcessId` and COMMON tentative data `common_buf`
+    let mut obj = Vec::new();
+    let drectve_data = b" /DEFAULTLIB:MSVCRT ";
+    let nsec: u16 = 4;
+    let sec_table_end = 20 + (nsec as usize) * 40;
+    let drectve_off = sec_table_end;
+    let sym_off = drectve_off + drectve_data.len();
+
+    let mut strtab = Vec::new();
+    strtab.extend_from_slice(&0u32.to_le_bytes()); // patched after pushing strings
+    let mut add_str = |s: &str| -> u32 {
+        let off = strtab.len() as u32;
+        strtab.extend_from_slice(s.as_bytes());
+        strtab.push(0);
+        off
+    };
+    let mut sym_entries: Vec<[u8; 18]> = Vec::new();
+    let mut add_sym = |name: &str, value: u32, sec: i16, ty: u16, cls: u8| {
+        let mut e = [0u8; 18];
+        if name.len() <= 8 {
+            e[..name.len()].copy_from_slice(name.as_bytes());
+        } else {
+            let off = add_str(name);
+            e[4..8].copy_from_slice(&off.to_le_bytes());
+        }
+        e[8..12].copy_from_slice(&value.to_le_bytes());
+        e[12..14].copy_from_slice(&sec.to_le_bytes());
+        e[14..16].copy_from_slice(&ty.to_le_bytes());
+        e[16] = cls;
+        sym_entries.push(e);
+    };
+    add_sym("mi_malloc", 0, 1, 0x20, 2);
+    add_sym("DllMain", 16, 1, 0x20, 2);
+    add_sym("my_global_table", 0, 2, 0, 2);
+    add_sym("??_C@03ABC@", 8, 2, 0, 2);
+    add_sym("my_tls_slot", 0, 3, 0, 2);
+    add_sym("GetCurrentProcessId", 0, 0, 0, 2);
+    add_sym("common_buf", 64, 0, 0, 2);
+    let strtab_len = strtab.len() as u32;
+    strtab[0..4].copy_from_slice(&strtab_len.to_le_bytes());
+
+    // COFF header (20 bytes)
+    obj.extend_from_slice(&0x8664u16.to_le_bytes());
+    obj.extend_from_slice(&nsec.to_le_bytes());
+    obj.extend_from_slice(&0u32.to_le_bytes());
+    obj.extend_from_slice(&(sym_off as u32).to_le_bytes());
+    obj.extend_from_slice(&(sym_entries.len() as u32).to_le_bytes());
+    obj.extend_from_slice(&0u16.to_le_bytes());
+    obj.extend_from_slice(&0u16.to_le_bytes());
+
+    let mut add_sec = |name: &[u8; 8], raw_sz: u32, raw_ptr: u32, chars: u32| {
+        let mut sh = [0u8; 40];
+        sh[..8].copy_from_slice(name);
+        sh[16..20].copy_from_slice(&raw_sz.to_le_bytes());
+        sh[20..24].copy_from_slice(&raw_ptr.to_le_bytes());
+        sh[36..40].copy_from_slice(&chars.to_le_bytes());
+        obj.extend_from_slice(&sh);
+    };
+    add_sec(b".text\0\0\0", 0, 0, 0x6000_0020);
+    add_sec(b".data\0\0\0", 0, 0, 0xC000_0040);
+    add_sec(b".tls$\0\0\0", 0, 0, 0xC000_0040);
+    add_sec(b".drectve", drectve_data.len() as u32, drectve_off as u32, 0x0010_0A00);
+    obj.extend_from_slice(drectve_data);
+    for e in &sym_entries {
+        obj.extend_from_slice(e);
+    }
+    obj.extend_from_slice(&strtab);
+
+    // Wrap into an ar archive alongside a `/` linker member and a short import member.
+    let mut ar = b"!<arch>\n".to_vec();
+    let mut push_member = |name: &str, data: &[u8]| {
+        let mut hdr = [b' '; 60];
+        hdr[..name.len()].copy_from_slice(name.as_bytes());
+        let sz = data.len().to_string();
+        hdr[48..48 + sz.len()].copy_from_slice(sz.as_bytes());
+        hdr[58] = b'`';
+        hdr[59] = b'\n';
+        ar.extend_from_slice(&hdr);
+        ar.extend_from_slice(data);
+        if data.len() % 2 == 1 {
+            ar.push(b'\n');
+        }
+    };
+    push_member("/", &[0, 0, 0, 0]);
+    push_member("imp.dll", b"\0\0\xff\xff\0\0\x64\x86\0\0\0\0\0\0\0\0\0\0\0\0");
+    push_member("mimalloc.obj", &obj);
+
+    let archive = dir.join("mimalloc.lib");
+    std::fs::write(&archive, &ar).unwrap();
+    let summary = coff_archive_symbols(&[archive.to_string_lossy().into_owned()]).unwrap();
+    assert!(summary.has_crt_defaultlib);
+    assert_eq!(summary.symbols.get("mi_malloc"), Some(&CoffSymbol { is_tls: false, is_data: false }));
+    assert_eq!(summary.symbols.get("my_global_table"), Some(&CoffSymbol { is_tls: false, is_data: true }));
+    assert_eq!(summary.symbols.get("common_buf"), Some(&CoffSymbol { is_tls: false, is_data: true }));
+    assert_eq!(summary.symbols.get("my_tls_slot"), Some(&CoffSymbol { is_tls: true, is_data: true }));
+    assert!(!summary.symbols.contains_key("DllMain"));
+    assert!(!summary.symbols.contains_key("??_C@03ABC@"));
+    assert_eq!(summary.members.len(), 1);
+    assert_eq!(summary.members[0].refs, vec!["GetCurrentProcessId"]);
+    assert_eq!(
+        msvc_def_contents(&summary.symbols),
+        "EXPORTS\n    common_buf DATA\n    mi_malloc\n    my_global_table DATA\n"
+    );
+
+    // Check linked_libs modifiers (`static:+whole-archive,+verbatim=app.lib`, `raw-dylib=...`).
+    let res_lib = dir.join("app.lib");
+    std::fs::write(&res_lib, b"!<arch>\n").unwrap();
+    let pkg = vec![(String::new(), "demo-sys".to_string(), "1.0.0".to_string())];
+    let scripts = vec![(0usize, Vec::new())];
+    let msg = format!(
+        r#"{{"reason":"build-script-executed","package_id":"registry+https://github.com/rust-lang/crates.io-index#demo-sys@1.0.0","linked_libs":["static:+whole-archive,+verbatim=app.lib","raw-dylib=kernel32","dylib=advapi32"],"linked_paths":["native={}"],"cfgs":[],"env":[],"out_dir":""}}"#,
+        dir.display().to_string().replace('\\', "\\\\")
+    );
+    let out = outputs_with(&pkg, &scripts, &[0], &msg).unwrap();
+    assert_eq!(out.archives, vec![format!("{}/app.lib", dir.display())]);
+    assert_eq!(out.dylibs, vec!["advapi32"]);
+
+    // Executable-only MSVC link args are dropped for `/DLL` while `/DEBUG:NONE` is kept.
+    let kept = msvc_dll_link_args(&[
+        "/DEBUG:NONE".into(),
+        "/SUBSYSTEM:WINDOWS".into(),
+        "-entry:mainCRTStartup".into(),
+        "extra.res".into(),
+    ]);
+    assert_eq!(kept, vec!["/DEBUG:NONE", "extra.res"]);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

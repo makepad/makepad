@@ -111,9 +111,9 @@ fn a02_an_entry_is_its_static() {
 #[cfg_attr(windows, link_section = ".zzwords$m")]
 static W1: u32 = 11;
 #[used]
-#[cfg_attr(target_vendor = "apple", link_section = "__DATA,__zz_words")]
-#[cfg_attr(all(not(target_vendor = "apple"), not(windows)), link_section = "zz_words")]
-#[cfg_attr(windows, link_section = ".zzwords$m")]
+#[cfg_attr(target_vendor = "apple", unsafe(link_section = concat!("__DATA,", "__zz_words")))]
+#[cfg_attr(all(not(target_vendor = "apple"), not(windows)), unsafe(link_section = concat!("zz_", "words")))]
+#[cfg_attr(windows, unsafe(link_section = concat!(".zzwords", "$m")))]
 static W2: u32 = 22;
 #[used]
 #[cfg_attr(target_vendor = "apple", link_section = "__DATA,__zz_words")]
@@ -124,24 +124,24 @@ static W3: u32 = 33;
 #[cfg(target_vendor = "apple")]
 mod word_bounds {
     extern "C" {
-        #[link_name = "\x01section$start$__DATA$__zz_words"]
+        #[unsafe(link_name = concat!("\x01section$start$", "__DATA$__zz_words"))]
         pub static START: u32;
-        #[link_name = "\x01section$end$__DATA$__zz_words"]
+        #[unsafe(link_name = "\x01section$end$__DATA$__zz_words")]
         pub static STOP: u32;
     }
 }
 #[cfg(all(not(target_vendor = "apple"), not(windows)))]
 mod word_bounds {
     extern "C" {
-        #[link_name = "__start_zz_words"]
+        #[unsafe(link_name = concat!("__start_", "zz_words"))]
         pub static START: u32;
-        #[link_name = "__stop_zz_words"]
+        #[unsafe(link_name = "__stop_zz_words")]
         pub static STOP: u32;
     }
     // a second declaration of the same bound is the same address
     pub mod again {
         extern "C" {
-            #[link_name = "__start_zz_words"]
+            #[unsafe(link_name = "__start_zz_words")]
             pub static START: u32;
         }
     }
@@ -152,18 +152,18 @@ mod word_bounds {
     #[link_section = ".zzwords$a"]
     pub static START: [u32; 0] = [];
     #[used]
-    #[link_section = ".zzwords$z"]
+    #[unsafe(link_section = ".zzwords$z")]
     pub static STOP: [u32; 0] = [];
 }
 
 #[test]
 fn a03_a_section_of_words() {
     let (a, b) = (std::ptr::addr_of!(word_bounds::START), std::ptr::addr_of!(word_bounds::STOP));
-    let n = (b as usize - a as usize) / 4;
-    let mut w: Vec<u32> = unsafe { std::slice::from_raw_parts(a, n) }.to_vec();
+    assert_eq!((b as usize).checked_sub(a as usize), Some(3 * std::mem::size_of::<u32>()));
+    let mut w: Vec<u32> = unsafe { std::slice::from_raw_parts(std::hint::black_box(a.cast::<u32>()), 3) }.to_vec();
     w.sort();
     let mine = [&W1, &W2, &W3].iter().all(|s| (a as usize..b as usize).contains(&(*s as *const u32 as usize)));
-    println!("| a03: {} words {:?}, each static inside: {}", n, w, mine);
+    println!("| a03: {} words {:?}, each static inside: {}", w.len(), w, mine);
     #[cfg(all(not(target_vendor = "apple"), not(windows)))]
     println!("| a03: one bound, two declarations: {}", std::ptr::addr_of!(word_bounds::again::START) == std::ptr::addr_of!(word_bounds::START));
     #[cfg(not(all(not(target_vendor = "apple"), not(windows))))]

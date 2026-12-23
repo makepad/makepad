@@ -27,6 +27,7 @@ impl CfgSet {
         match target {
             C::Host => Self::machine_base(sess, features),
             C::WindowsX64 => Self::windows_x64(sess, features),
+            C::WindowsX64Msvc => Self::windows_x64_msvc(sess, features),
             C::MacosArm64 => Self::macos_arm64(sess, features),
             C::LinuxX64 => Self::linux_x64(sess, features),
             C::LinuxArm64 => Self::linux_arm64(sess, features),
@@ -57,6 +58,8 @@ impl CfgSet {
             CfgSet::macos_arm64(sess, features)
         } else if cfg!(target_os = "ios") {
             CfgSet::ios_arm64(sess, features)
+        } else if cfg!(all(windows, target_env = "msvc")) {
+            CfgSet::windows_x64_msvc(sess, features)
         } else if cfg!(windows) {
             CfgSet::windows_x64(sess, features)
         } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
@@ -246,6 +249,39 @@ impl CfgSet {
         }
         CfgSet { session: sess.clone(), set }
     }
+    /// x86_64-pc-windows-msvc (`rustc --print cfg --target x86_64-pc-windows-msvc`), release,
+    /// panic=abort, not test.
+    pub fn windows_x64_msvc(sess: &std::sync::Arc<crate::Session>, features: &[String]) -> CfgSet {
+        let mut set = Vec::new();
+        for s in [
+            "windows",
+            "target_os=windows",
+            "target_family=windows",
+            "target_arch=x86_64",
+            "target_pointer_width=64",
+            "target_endian=little",
+            "target_env=msvc",
+            "target_abi=",
+            "target_vendor=pc",
+            "target_has_atomic=8",
+            "target_has_atomic=16",
+            "target_has_atomic=32",
+            "target_has_atomic=64",
+            "target_has_atomic=ptr",
+            "panic=abort",
+            "target_feature=cmpxchg16b",
+            "target_feature=fxsr",
+            "target_feature=sse",
+            "target_feature=sse2",
+            "target_feature=sse3",
+        ] {
+            set.push(s.to_string());
+        }
+        for f in features {
+            set.push(format!("feature={}", f));
+        }
+        CfgSet { session: sess.clone(), set }
+    }
     /// A web target as the trace host runs it: `rustc --print cfg --target wasm32-unknown-unknown`
     /// (1.98; wasm64-unknown-unknown for `PtrWidth::W64`). The explicit threaded profile adds
     /// `atomics` (cargo makepad wasm's default). std/core/alloc
@@ -280,7 +316,11 @@ impl CfgSet {
         } else if self.has("target_arch=wasm64") {
             crate::options::CheckTarget::web_triple(crate::options::PtrWidth::W64)
         } else if self.has("target_os=windows") {
-            "x86_64-pc-windows-gnu"
+            if self.has("target_env=msvc") {
+                "x86_64-pc-windows-msvc"
+            } else {
+                "x86_64-pc-windows-gnu"
+            }
         } else if self.has("target_os=android") {
             "aarch64-linux-android"
         } else if self.has("target_os=macos") {
@@ -671,6 +711,40 @@ mod tests {
             assert!(cfg.has(expected), "missing cfg {expected} in {:?}", cfg.set);
         }
         // Relax std does not provide AtomicU128/AtomicI128; match macos_arm64/ios_arm64/android_arm64.
+        assert!(!cfg.has("target_has_atomic=128"));
+    }
+
+    #[test]
+    fn windows_x64_msvc_cfg_matches_target_model() {
+        let sess = std::sync::Arc::new(crate::Session::default());
+        let cfg = CfgSet::windows_x64_msvc(&sess, &["demo".to_string()]);
+        assert_eq!(cfg.triple(), "x86_64-pc-windows-msvc");
+        for expected in [
+            "windows",
+            "target_os=windows",
+            "target_family=windows",
+            "target_arch=x86_64",
+            "target_pointer_width=64",
+            "target_endian=little",
+            "target_env=msvc",
+            "target_abi=",
+            "target_vendor=pc",
+            "target_feature=cmpxchg16b",
+            "target_feature=fxsr",
+            "target_feature=sse",
+            "target_feature=sse2",
+            "target_feature=sse3",
+            "target_has_atomic=8",
+            "target_has_atomic=16",
+            "target_has_atomic=32",
+            "target_has_atomic=64",
+            "target_has_atomic=ptr",
+            "panic=abort",
+            "feature=demo",
+        ] {
+            assert!(cfg.has(expected), "missing cfg {expected} in {:?}", cfg.set);
+        }
+        assert!(!cfg.has("target_env=gnu"));
         assert!(!cfg.has("target_has_atomic=128"));
     }
 }
