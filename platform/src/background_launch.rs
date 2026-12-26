@@ -1,7 +1,7 @@
 //! Background launches. An app that allows them ([`AppMain::background_launch`]) and that the
 //! OS started for background work alone (a notification's action button on macOS, COM
-//! activation on Windows) gets `Event::Startup`, and with it its UI, only once
-//! [`Cx::request_ui`] asks; [`Cx::quit_background_launch`] ends such a launch without UI.
+//! activation on Windows, D-Bus activation on Linux) gets `Event::Startup`, and with it its UI,
+//! only once [`Cx::request_ui`] asks; [`Cx::quit_background_launch`] ends such a launch without UI.
 //! Every other launch starts as before.
 //!
 //! [`AppMain::background_launch`]: crate::AppMain::background_launch

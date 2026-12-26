@@ -2098,10 +2098,9 @@ mod main_loop {
 /// The Linux shell owns the display connection and all native window objects.
 #[cfg(all(target_os = "linux", not(makepad_os)))]
 mod main_loop {
-    pub use super::backend::linux::{expect_main_loop as expect, run_main_loop as run, stop_main_loop as stop};
+    pub use super::backend::linux::{expect_main_loop as expect, launch, run_main_loop as run, stop_main_loop as stop};
     pub use super::backend::linux::host_dark;
     pub fn screens() -> Vec<super::ScreenInfo> { super::backend::linux::screens() }
-    pub fn launch() -> u32 { super::launch::NORMAL }
 }
 
 /// The Win32 shell runs the message loop on the main thread and owns every HWND.
