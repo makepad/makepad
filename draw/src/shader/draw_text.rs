@@ -1916,6 +1916,8 @@ impl DrawText {
     }
 
     pub(crate) fn update_draw_vars(&mut self, cx: &mut Cx2d) {
+        // Binding the shader fills in the script's uniforms, so it comes before our own.
+        self.draw_vars.ensure_shader_ready(cx);
         self.draw_vars.append_group_id = cx.draw_call_group_content().0;
         let fonts = cx.fonts.borrow();
         let rasterizer = fonts.rasterizer().borrow();

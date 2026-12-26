@@ -391,6 +391,8 @@ impl DrawSvg {
             }
         };
 
+        // Binding the shader fills in the script's uniforms, so it comes before our own.
+        self.draw_super.draw_vars.ensure_shader_ready(cx);
         let (bmin_x, bmin_y, bmax_x, bmax_y) = self.content_bounds;
         let bw = bmax_x - bmin_x;
         let bh = bmax_y - bmin_y;
