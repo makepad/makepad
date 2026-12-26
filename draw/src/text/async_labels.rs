@@ -385,10 +385,9 @@ impl LabelCache {
             // The OS first under a `System` font set, the bundled lazy
             // faces first otherwise (as `DrawText::layout`).
             let system_first = cx.font_set().prefers_system_fonts();
-            let index_wait = system_first && !fonts.borrow_mut().system_fallback.index_ready();
             let joined = system_first && fonts.borrow_mut().request_system_fallback(key.family, text);
             // A run with every glyph (a bundled face drew one) needs no lazy face.
-            if missing && !joined && !index_wait {
+            if missing && !joined {
                 let mut lazy = false;
                 for family in [LazyFontFamily::Cjk, LazyFontFamily::Emoji] {
                     lazy |= fonts

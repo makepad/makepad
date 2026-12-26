@@ -12,15 +12,16 @@
 //! without the face until the answer lands. Under a `System` font set a
 //! bundled CJK or emoji face waits for that answer and takes only what the OS
 //! has no face for. Where the OS lists its fonts in an index (Linux, Windows,
-//! Android), that index is built on the pool too ([`SystemFallback::start_prewarm`]).
+//! Android), that index is built on the pool too, once a character has no face
+//! without it ([`SystemFallback::start_prewarm`]).
 //!
 //! Under a `System` font set a cluster of emoji presentation (`❌`, a keycap) is
 //! asked for whole, once per weight, before it is shaped, for a colour face: its
 //! selector or keycap mark picks the OS's emoji face, even where a text face has
 //! a plain glyph for it. Where the OS has no colour face for it, one that draws
 //! it plain joins too, behind the bundled colour face. What the OS had no face
-//! for before its index held every installed face (Windows and Android answer
-//! from their own tables meanwhile) is asked for again once it does.
+//! for before its index held every installed face (fontconfig, or Windows' and
+//! Android's own tables, answer meanwhile) is asked for again once it does.
 
 use {
     super::{
@@ -139,9 +140,6 @@ pub(crate) struct SystemFallback {
     /// The OS comes before the bundled CJK and emoji faces (a `System`
     /// font set): a miss here is not the end of the chain.
     pub(crate) bundled_after: bool,
-    /// A glyph of this `Cx`'s text waited for the installed-font index
-    /// ([`Self::index_ready`] said no): the index's arrival redraws.
-    index_waited: bool,
     prewarm: Prewarm,
     /// What landed changed a text drawn before, whichever draw took it in: the
     /// signal hook redraws ([`Self::land`]).
@@ -150,11 +148,11 @@ pub(crate) struct SystemFallback {
 
 impl SystemFallback {
     /// Under a `System` font set the installed-font index is built from now on, so the
-    /// first miss finds it ready; other sets build it on the first glyph that waits for it.
+    /// first miss finds it ready; other sets build it for the first character left without a face.
     pub(crate) fn new(pool: TaskPool, bundled_after: bool) -> Self {
         let mut fallback = Self {
             lookups: FxHashMap::default(), emoji_lookups: Default::default(), weights: Default::default(), pool, bundled_after,
-            index_waited: false, prewarm: Prewarm::NotStarted, pending_redraw: false,
+            prewarm: Prewarm::NotStarted, pending_redraw: false,
         };
         if bundled_after {
             fallback.start_prewarm();
@@ -172,24 +170,10 @@ impl SystemFallback {
         }
     }
 
-    /// Whether the installed-font index is built, or never will be here; a no is
-    /// a glyph that waits for it, starts its build if nothing did, and the
-    /// index's arrival redraws for it (`index_waited`).
-    pub(crate) fn index_ready(&mut self) -> bool {
-        if system_fonts::index_ready() {
-            return true;
-        }
-        self.start_prewarm();
-        // No pool builds it (no workers): the lookups it serves are refused alike, nothing waits.
-        let waits = matches!(self.prewarm, Prewarm::Running(_));
-        self.index_waited |= waits;
-        !waits
-    }
-
     /// The lookups not taken in yet, on the task pool or waiting for it, and the
     /// index build while a glyph waits for it: loads in flight.
     pub(crate) fn in_flight(&self) -> usize {
-        let index = self.index_waited && matches!(self.prewarm, Prewarm::Running(_));
+        let index = matches!(self.prewarm, Prewarm::Running(_)) && self.weights.iter().any(|weight| !weight.after_index.is_empty());
         self.weights.iter().map(|weight| usize::from(weight.running.is_some()) + usize::from(!weight.queued.is_empty())).sum::<usize>()
             + usize::from(index)
     }
@@ -227,13 +211,12 @@ impl SystemFallback {
 
     /// Takes the finished lookups in: their faces join the families, and what was missed
     /// meanwhile goes to the pool. A text drawn before draws differently when a face
-    /// joined, under a `System` font set when the bundled faces are next for a character,
-    /// and when the index a glyph waited for is built (`pending_redraw`).
+    /// joined, and under a `System` font set when the bundled faces are next for a
+    /// character (`pending_redraw`).
     fn take_in(&mut self, layouter: &mut Layouter) {
         let mut news = false;
         if matches!(&self.prewarm, Prewarm::Running(task) if task.is_finished()) {
             self.prewarm = Prewarm::Done;
-            news |= self.index_waited;
         }
         for bold in [false, true] {
             let weight = &mut self.weights[usize::from(bold)];
@@ -262,9 +245,9 @@ impl SystemFallback {
     /// draws differently.
     fn take_answer(&mut self, layouter: &mut Layouter, bold: bool, answer: Answer, misses: Misses) -> bool {
         let mut news = false;
-        // Answered without the complete index, the OS may still have a face: asked again once
-        // the index is built, unless it cannot be.
-        let retry = !answer.index_complete && {
+        // Answered without the complete index, the OS may still have a face for what is left:
+        // asked again once the index is built, unless it cannot be.
+        let retry = !answer.index_complete && !answer.uncovered.is_empty() && {
             self.start_prewarm();
             matches!(self.prewarm, Prewarm::Running(_)) || system_fonts::full_index_ready()
         };
@@ -294,11 +277,7 @@ impl SystemFallback {
         for found in answer.found {
             news |= join(layouter, found, bold);
         }
-        if !after_index.is_empty() {
-            // A glyph waits for the index: its arrival redraws and asks again.
-            self.index_waited = true;
-            self.weights[usize::from(bold)].after_index.extend(after_index);
-        }
+        self.weights[usize::from(bold)].after_index.extend(after_index);
         news
     }
 
@@ -366,7 +345,7 @@ impl SystemFallback {
         };
         // Under a `System` font set a bundled face covers only what the OS has no face for.
         let ahead = &family.fonts()[..family.fonts().len() - family.bundled_fonts().len()];
-        let (mut missed, mut emoji_clusters, mut index_pending, mut saw_pending, mut exhausted) = (String::new(), Vec::new(), false, false, None);
+        let (mut missed, mut emoji_clusters, mut saw_pending, mut exhausted) = (String::new(), Vec::new(), false, None);
         for cluster in text.graphemes(true) {
             let is_emoji = self.bundled_after && needs_emoji_presentation(cluster);
             if emoji_only && !is_emoji {
@@ -386,12 +365,6 @@ impl SystemFallback {
                     continue;
                 }
                 if ahead.iter().any(|font| font_draws(font, presentation, unit)) {
-                    continue;
-                }
-                // The installed-font index is still being built in the background (Linux,
-                // Windows, Android): asked again on the redraw it brings, never waited for here.
-                if !self.index_ready() {
-                    index_pending = true;
                     continue;
                 }
                 self.record(bold, presentation, unit, Lookup::Pending);
@@ -416,7 +389,7 @@ impl SystemFallback {
         // Derive pending from post-submit weight state so a cluster refused by submit (even
         // if seen twice in the same text) is not left marked pending with no task running.
         let weight = &self.weights[usize::from(bold)];
-        let pending = index_pending || ((asked || saw_pending) && (weight.running.is_some() || !weight.after_index.is_empty()));
+        let pending = (asked || saw_pending) && (weight.running.is_some() || !weight.after_index.is_empty());
         let emoji_lookups = &self.emoji_lookups[usize::from(bold)];
         let refused = emoji_clusters.into_iter().find(|&cluster| emoji_lookups.get(cluster) == Some(&Lookup::Exhausted));
         // Both are slices of `text`: the one first in it.
@@ -791,8 +764,7 @@ mod tests {
     }
 
     /// A pool that refuses the lookup (no workers) exhausts the emoji at once, and no answer will
-    /// redraw for it: the layout that asked hands it to the bundled emoji face there and then,
-    /// also where the installed-font index waits for a build no pool runs (Linux).
+    /// redraw for it: the layout that asked hands it to the bundled emoji face there and then.
     #[test]
     fn a_refused_lookup_hands_the_emoji_to_the_bundled_face_at_once() {
         let (smile, cross) = ("\u{1F600}", "\u{274C}");

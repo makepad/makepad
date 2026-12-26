@@ -279,7 +279,7 @@ fn scan_directory(path: PathBuf, modified: Option<SystemTime>) -> Option<Directo
     Some(Directory { path, modified, children, faces })
 }
 
-fn is_font_path(path: &Path) -> bool {
+pub(super) fn is_font_path(path: &Path) -> bool {
     path.extension().and_then(|extension| extension.to_str()).is_some_and(|extension| {
         ["ttf", "otf", "ttc", "otc"].iter().any(|supported| extension.eq_ignore_ascii_case(supported))
     })
@@ -302,16 +302,18 @@ pub(super) fn find(name: &str, weight: u16, italic: bool) -> Option<SystemFont> 
     })
 }
 
+pub(super) fn covering(text: &str, bold: bool, limit: usize) -> Vec<SystemFont> {
+    with_faces(|faces| rank_covering(faces, text, bold, limit))
+}
+
 // Whether the first matches repeat a face depends on the text, so the next run can meet one.
 #[relax(keep_reachable)]
-pub(super) fn covering(text: &str, bold: bool, limit: usize) -> Vec<SystemFont> {
+pub(super) fn rank_covering(faces: &[FaceInfo], text: &str, bold: bool, limit: usize) -> Vec<SystemFont> {
     if text.is_empty() || limit == 0 {
         return Vec::new();
     }
-    let mut chars: Vec<u32> = text.chars().map(u32::from).collect();
-    chars.sort_unstable();
-    chars.dedup();
-    let emoji = chars.iter().any(|ch| matches!(*ch, 0x1f000..=0x1faff | 0x2600..=0x27bf));
+    let chars = collect_drawn_chars(text);
+    let emoji = text.contains('\u{fe0f}') || chars.iter().any(|ch| matches!(*ch, 0x1f000..=0x1faff | 0x2600..=0x27bf));
     let weight = if bold { 700 } else { 400 };
     // A face made for the script ("Noto Sans Arabic") before a pan-script
     // one that happens to cover the same characters.
@@ -320,38 +322,45 @@ pub(super) fn covering(text: &str, bold: bool, limit: usize) -> Vec<SystemFont> 
         .map(super::fallback_script)
         .find(|script| !matches!(script, super::Script::Common | super::Script::Inherited))
         .map(|script| script.full_name().to_lowercase().replace('_', " "));
-    with_faces(|faces| {
-        let mut ranked = Vec::new();
-        for face in faces {
-            // (Droid Sans Fallback is a real CJK face: only the tofu font is out.)
-            if !face.drawable || face.families.iter().any(|name| name.contains("lastresort")) {
-                continue;
-            }
-            let ranges = face.coverage();
-            let covered = chars.iter().filter(|&&ch| covers(ranges, ch)).count();
-            if covered == 0 {
-                continue;
-            }
-            let has = |part: &str| face.families.iter().any(|name| name.contains(part));
-            let linux_family = cfg!(all(unix, not(target_vendor = "apple"), not(target_os = "android")))
-                && (has("noto") || has("dejavu") || has("droid"));
-            let family_kind = if has("sans") { 0 } else if has("serif") { 2 } else { 1 };
-            let distance = if face.has_wght_axis { 0 } else { face.weight.abs_diff(weight) };
-            let for_script = script.as_deref().is_some_and(|script| has(script));
-            ranked.push((
-                (std::cmp::Reverse(covered), emoji && !has("emoji"), !for_script, face.italic,
-                    distance, family_kind, !linux_family),
-                face,
-            ));
+    let mut ranked = Vec::new();
+    for face in faces {
+        // (Droid Sans Fallback is a real CJK face: only the tofu font is out.)
+        if !face.drawable || face.families.iter().any(|name| name.contains("lastresort")) {
+            continue;
         }
-        // Stable sorting retains user-folder priority for otherwise equal faces.
-        ranked.sort_by_key(|(score, _)| *score);
-        let mut seen = HashSet::new();
-        ranked.into_iter().filter_map(|(_, face)| {
-            let font = face.system_font();
-            if seen.insert(font.clone()) { Some(font) } else { None }
-        }).take(limit).collect()
-    })
+        let ranges = face.coverage();
+        let covered = chars.iter().filter(|&&ch| covers(ranges, ch)).count();
+        if covered == 0 {
+            continue;
+        }
+        let has = |part: &str| face.families.iter().any(|name| name.contains(part));
+        let linux_family = cfg!(all(unix, not(target_vendor = "apple"), not(target_os = "android")))
+            && (has("noto") || has("dejavu") || has("droid"));
+        let family_kind = if has("sans") { 0 } else if has("serif") { 2 } else { 1 };
+        let distance = if face.has_wght_axis { 0 } else { face.weight.abs_diff(weight) };
+        let for_script = script.as_deref().is_some_and(|script| has(script));
+        ranked.push((
+            (std::cmp::Reverse(covered), emoji && !has("emoji"), !for_script, face.italic,
+                distance, family_kind, !linux_family),
+            face,
+        ));
+    }
+    // Stable sorting retains user-folder priority for otherwise equal faces.
+    ranked.sort_by_key(|(score, _)| *score);
+    let mut seen = HashSet::new();
+    ranked.into_iter().filter_map(|(_, face)| {
+        let font = face.system_font();
+        if seen.insert(font.clone()) { Some(font) } else { None }
+    }).take(limit).collect()
+}
+
+/// The characters of `text` that draw something, once each. Variation selectors and joiners
+/// don't, and a colour font may not list them.
+pub(super) fn collect_drawn_chars(text: &str) -> Vec<u32> {
+    let mut chars: Vec<u32> = text.chars().filter(|ch| !matches!(ch, '\u{200d}' | '\u{fe0e}'..='\u{fe0f}')).map(u32::from).collect();
+    chars.sort_unstable();
+    chars.dedup();
+    chars
 }
 
 fn covers(ranges: &[(u32, u32)], ch: u32) -> bool {
@@ -416,7 +425,7 @@ impl<'a> Be<'a> {
     }
 }
 
-fn scan_file(path: &Path) -> Option<Vec<FaceInfo>> {
+pub(super) fn scan_file(path: &Path) -> Option<Vec<FaceInfo>> {
     let mut file = FontFile::open(path)?;
     let header = file.read_at(0, 12)?;
     let header = Be(&header);

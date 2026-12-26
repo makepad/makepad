@@ -1747,12 +1747,6 @@ impl DrawText {
         // set also CJK and emoji, before the bundled faces). Laid out again
         // at once, the text shows the real glyph on this very frame.
         let system_first = cx.font_set().prefers_system_fonts();
-        // Under a `System` set the OS is asked first: while its font index is
-        // still being built (Linux, started with the fonts, some ms) the
-        // glyph waits for it instead of opening a bundled face it may not need.
-        if system_first && !fonts.borrow_mut().system_fallback.index_ready() {
-            return laidout;
-        }
         for system in [system_first, !system_first] {
             let started = Cx::time_now();
             let found = if system {
