@@ -83,6 +83,10 @@ impl AudioTapAccess {
 
     /// Start capturing system audio via ScreenCaptureKit
     pub fn start_capture(&mut self, callback: TapFn) {
+        if load_screen_capture_kit().is_null() {
+            println!("ScreenCaptureKit: it needs macOS 12.3");
+            return;
+        }
         // the capture's run, allocated here; a replaced one is dropped here, not on the queue
         drop(self.run.replace(Some(TapRun::new(callback))));
 

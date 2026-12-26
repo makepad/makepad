@@ -20,6 +20,7 @@ const UNSUPPORTED_CONFIGURATION: i32 = crate::ar_state::NO_WORLD_TRACKING;
 const SENSOR_UNAVAILABLE: i32 = 101;
 
 pub(crate) fn caps() -> u32 {
+    load_arkit();
     let Some(config) = Class::get("ARWorldTrackingConfiguration") else { return 0 };
     unsafe {
         let supported: BOOL = msg_send![config, isSupported];
