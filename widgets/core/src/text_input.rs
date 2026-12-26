@@ -4045,7 +4045,7 @@ impl Widget for TextInput {
                     return;
                 }
 
-                if event.replace_last {
+                if event.composition.is_some() {
                     // IME composition preview
                     if self.has_composition() {
                         let start = self.composition_start.min(self.text.len());
@@ -4075,7 +4075,8 @@ impl Widget for TextInput {
                     }
                     self.ime_update_frame = cx.redraw_id();
                 } else {
-                    // Final commit or regular text input
+                    // Final commit or regular text input. A commit can have `replace_last` set too, but it
+                    // ends the composition, so what's typed next goes after it.
                     if self.has_composition() {
                         let start = self.composition_start.min(self.text.len());
                         let end = self.composition_end.min(self.text.len());
