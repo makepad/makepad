@@ -3,7 +3,7 @@
 //! ops sessions send, the events the pumping thread collects, the main-loop state) is
 //! `super::shell`, shared with the AppKit shell, and the GPU work is the shared Metal core.
 //!
-//! The app has one `UIWindow` filling the screen. Its root view is the first normal window a
+//! The app has one `UIWindow`, in the scene iOS connects. Its root view is the first normal window a
 //! session creates; another normal window is a full-screen view above it, a popup a view at its
 //! place over its parent. Each of these views is backed by its own `CAMetalLayer`, which the
 //! Metal backend renders into ([`Shared::layer`]). A `CADisplayLink` per window announces vsyncs,
@@ -29,7 +29,7 @@ mod text;
 mod test_rotate;
 mod window;
 
-pub use app::{host_dark, run_main_loop, set_will_finish_launching, stop_main_loop};
+pub use app::{host_dark, launch, run_main_loop, set_will_finish_launching, stop_main_loop};
 use super::shell::{lock, log_enabled, Op, Shared};
 
 /// What `super::shell` needs of UIKit.

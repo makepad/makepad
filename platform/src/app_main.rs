@@ -623,8 +623,9 @@ pub trait AppMain {
     }
 
     /// Whether the OS may launch the app for background work alone (a notification's action
-    /// button on macOS, COM activation on Windows): such a launch holds `Event::Startup`, and
-    /// with it the app's UI, until [`Cx::request_ui`]; [`Cx::quit_background_launch`] ends it.
+    /// button on macOS, COM activation on Windows, a silent push on iOS): such a launch holds
+    /// `Event::Startup`, and with it the app's UI, until [`Cx::request_ui`] or, on iOS, until the
+    /// app comes to the foreground; [`Cx::quit_background_launch`] ends it.
     /// The default: every launch starts the UI.
     fn background_launch() -> bool
     where

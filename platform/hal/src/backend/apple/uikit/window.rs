@@ -377,8 +377,7 @@ impl Win {
 }
 
 /// The objects of an NSSet.
-#[cfg(target_os = "ios")]
-fn ns_set_objects(set: ObjcId) -> Vec<ObjcId> {
+pub(super) fn ns_set_objects(set: ObjcId) -> Vec<ObjcId> {
     let mut out = Vec::new();
     unsafe {
         let enumerator: ObjcId = msg_send![set, objectEnumerator];

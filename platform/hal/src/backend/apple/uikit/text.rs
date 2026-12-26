@@ -29,7 +29,6 @@ struct Text {
     class: Cell<*const Class>,
     root: Cell<ObjcId>,
     view: Cell<ObjcId>,
-    keyboard_appearance: Cell<u32>,
     observer: Cell<ObjcId>,
     /// the window whose field has the keyboard
     owner: Cell<Option<&'static Win>>,
@@ -57,7 +56,6 @@ fn text() -> &'static Text {
                 class: Cell::new(std::ptr::null()),
                 root: Cell::new(nil),
                 view: Cell::new(nil),
-                keyboard_appearance: Cell::new(native_appearance::SYSTEM),
                 observer: Cell::new(nil),
                 owner: Cell::new(None),
                 config: Cell::new(None),
@@ -166,7 +164,6 @@ unsafe fn apply_keyboard_appearance(view: ObjcId, value: u32) {
 
 /// The keyboard follows the app's appearance, including in a text view made again later.
 pub(super) fn set_keyboard_appearance(value: u32) {
-    text().keyboard_appearance.set(value);
     let view = text().view.get();
     if view == nil {
         return;
@@ -203,7 +200,7 @@ unsafe fn create_view(root: ObjcId) -> ObjcId {
     let () = msg_send![view, setClipsToBounds: YES];
     // no red misspelling underline: the app renders the text
     let () = msg_send![view, setSpellCheckingType: 1i64];
-    apply_keyboard_appearance(view, text().keyboard_appearance.get());
+    apply_keyboard_appearance(view, app().appearance.get());
     let () = msg_send![view, setDelegate: view];
     let responds: BOOL = msg_send![view, respondsToSelector: sel!(setFocusEffect:)];
     if responds == YES {
