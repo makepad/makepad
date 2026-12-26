@@ -18,6 +18,7 @@ use {
         file_dialogs::FileDialogState,
         geometry::{CxGeometryPool, GeometryId},
         gpu_info::GpuInfo,
+        ime::ImeDialog,
         perf_monitor::PerfMonitor,
         performance_stats::PerformanceStats,
         script::script::CxScriptData,
@@ -182,6 +183,8 @@ pub struct Cx {
     /// (like `KeyboardView`), by its widget uid, or 0 outside of all of them.
     pub ime_scope: u64,
     pub(crate) ime_area_scope: u64,
+    /// The dialog that the focused text input was last drawn in, or `None` if it's not in one.
+    pub ime_dialog: Option<ImeDialog>,
     pub keyboard_shift: f64,
     pub(crate) drag_drop: CxDragDrop,
     pub(crate) file_dialogs: FileDialogState,
@@ -1157,6 +1160,7 @@ impl Cx {
             ime_area: Default::default(),
             ime_scope: 0,
             ime_area_scope: 0,
+            ime_dialog: None,
             keyboard_shift: 0.0,
             platform_ops: Default::default(),
             trays: Vec::new(),

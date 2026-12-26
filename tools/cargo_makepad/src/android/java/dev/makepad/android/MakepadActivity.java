@@ -118,6 +118,9 @@ class MakepadImeInsets {
     // mix of target and stale insets mid-animation, so they defer to it.
     static boolean imeAnimationInProgress = false;
 
+    // The keyboard's bottom inset once it's all the way up, or 0 if no IME animation is running.
+    static int fullImeBottomPx = 0;
+
     // Set by MakepadLegacyImeProbe, which only runs below API 30.
     static Rect legacyImeProbeFrame = null;
 
@@ -255,8 +258,9 @@ class MakepadImeInsets {
             return;
         }
         int bottomOverlap = bottomOverlapPx(view, insets);
+        int fullBottomOverlap = clampToRootHeight(view, fullImeBottomPx - surfaceBottomGapPx(view));
         boolean visible = isVisible(view, bottomOverlap);
-        MakepadNative.surfaceOnResizeTextIME(bottomOverlap, visible);
+        MakepadNative.surfaceOnResizeTextIME(bottomOverlap, fullBottomOverlap, visible);
     }
 }
 
@@ -1117,6 +1121,17 @@ class ResizingLayout
                     }
 
                     @Override
+                    public android.view.WindowInsetsAnimation.Bounds onStart(
+                        android.view.WindowInsetsAnimation animation,
+                        android.view.WindowInsetsAnimation.Bounds bounds
+                    ) {
+                        if ((animation.getTypeMask() & WindowInsets.Type.ime()) != 0) {
+                            MakepadImeInsets.fullImeBottomPx = bounds.getUpperBound().bottom;
+                        }
+                        return bounds;
+                    }
+
+                    @Override
                     public android.view.WindowInsets onProgress(
                         android.view.WindowInsets insets,
                         java.util.List<android.view.WindowInsetsAnimation> runningAnimations
@@ -1129,6 +1144,7 @@ class ResizingLayout
                     public void onEnd(android.view.WindowInsetsAnimation animation) {
                         if ((animation.getTypeMask() & WindowInsets.Type.ime()) != 0) {
                             MakepadImeInsets.imeAnimationInProgress = false;
+                            MakepadImeInsets.fullImeBottomPx = 0;
                         }
                         // The framework usually delivers a final-state inset
                         // through onProgress just before onEnd, but on some
@@ -1753,6 +1769,7 @@ public class MakepadActivity
         applySystemBarAppearance();
         // An IME animation from a previous activity never ends in this one.
         MakepadImeInsets.imeAnimationInProgress = false;
+        MakepadImeInsets.fullImeBottomPx = 0;
 
         if (!halBackend.isEmpty()) MakepadNative.onAppHalBackend(halBackend);
 

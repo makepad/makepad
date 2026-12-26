@@ -857,7 +857,7 @@ fn define_observer() -> *const Class {
             let Some(win) = owner_view() else { return };
             let (open, height) = keyboard_cover(note, win.view);
             let id = win.id.get();
-            win.push(|q| q.ime_resize(id, height, open));
+            win.push(|q| q.ime_resize(id, height, 0.0, open));
         });
     }
     // A new keyboard language: the view reloads its input views so iOS asks again for the

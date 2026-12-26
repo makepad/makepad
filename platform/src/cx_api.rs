@@ -2123,6 +2123,8 @@ impl Cx {
             self.keyboard.is_text_ime_hide_deferred = false;
             self.ime_area = area;
             self.ime_area_scope = self.ime_scope;
+            // A dialog around it sets this again once it has drawn its content.
+            self.ime_dialog = None;
             // An in-app soft keyboard reads this mirror; a read-only field or one that asks for
             // no keyboard (`InputMode::None`) shows the caret only, as on the OS keyboards.
             let visible = !config.is_read_only
