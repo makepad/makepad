@@ -10,7 +10,7 @@ use crate::text_input::{mark_band_rect, DrawTextMark, DrawTextMatch, TextMark, T
 use crate::{
     animator::*, html::{FollowingRoomFinder, LabelRuns, PendingFollowingRoom, PendingTextAfterRun}, makepad_derive_widget::*,
     makepad_draw::shader::draw_text::TextOverflow, makepad_draw::turtle::{RowAlign, RowAlignRole}, makepad_draw::*,
-    widget::*, widget_tree::CxWidgetExt,
+    theme_tokens::{reads_on, READABLE}, widget::*, widget_tree::CxWidgetExt,
 };
 use std::{cell::Cell, rc::Rc};
 use unicode_segmentation::UnicodeSegmentation;
@@ -1214,6 +1214,13 @@ pub struct TextFlow {
     /// like a link.
     #[rust]
     pub mark_font_colors: SmallVec<[Vec4f; 2]>,
+    /// The length of `font_colors` after each [`Self::push_fixed_font_color`].
+    #[rust]
+    fixed_font_color_lens: SmallVec<[usize; 4]>,
+    /// The background colors that the document picked for the text we draw now, like a span's.
+    /// Text gets another color there if its own is hard to read on it and isn't fixed.
+    #[rust]
+    pub text_backgrounds: SmallVec<[Vec4f; 2]>,
     #[rust]
     pub highlight_colors: SmallVec<[Option<Vec4f>; 8]>,
     #[rust]
@@ -2222,6 +2229,8 @@ impl TextFlow {
         self.y_shift_scales.clear();
         self.font_colors.clear();
         self.mark_font_colors.clear();
+        self.fixed_font_color_lens.clear();
+        self.text_backgrounds.clear();
         self.area_stack.clear();
         self.mark_as_line_start();
         self.clear_line_break_after();
@@ -3813,11 +3822,25 @@ impl TextFlow {
             // Marked text has its own color in a mark (see `mark_font_colors`), or else `mark_text_color`
             // when it has none of its own.
             let is_marked = self.mark.value() > 0;
-            let font_color = match (self.mark_font_colors.last(), self.font_colors.last()) {
+            let own_color = match (self.mark_font_colors.last(), self.font_colors.last()) {
                 (Some(color), _) if is_marked => *color,
                 (_, Some(color)) => *color,
                 (_, None) if is_marked => self.mark_text_color.unwrap_or(self.font_color),
                 (_, None) => self.font_color,
+            };
+            let is_fixed = self.fixed_font_color_lens.last() == Some(&self.font_colors.len());
+            let font_color = match self.text_backgrounds.last() {
+                // We don't know what's behind a translucent background.
+                Some(background) if !is_marked && !is_fixed && background.w == 1.0 => {
+                    // The text colors for marks suit most light backgrounds, and white or black is readable on any.
+                    let (white, black) = (vec4(1.0, 1.0, 1.0, 1.0), vec4(0.0, 0.0, 0.0, 1.0));
+                    [Some(own_color), self.mark_font_colors.last().copied(), self.mark_text_color, Some(white), Some(black)]
+                        .into_iter()
+                        .flatten()
+                        .find(|color| reads_on(background.to_u32(), color.to_u32()) >= READABLE)
+                        .unwrap_or(own_color)
+                }
+                _ => own_color,
             };
             self.draw_text.text_style.font_size = *font_size as _;
             self.draw_text.color = font_color;
@@ -4313,6 +4336,19 @@ impl TextFlow {
             }
             _ => width_in_lpxs,
         }
+    }
+
+    /// Pushes a color onto `font_colors` that the document picked itself, like a span's.
+    /// Text keeps it on any of the `text_backgrounds`, even if it's hard to read there.
+    pub fn push_fixed_font_color(&mut self, color: Vec4f) {
+        self.font_colors.push(color);
+        self.fixed_font_color_lens.push(self.font_colors.len());
+    }
+
+    /// Undoes [`Self::push_fixed_font_color`].
+    pub fn pop_fixed_font_color(&mut self) {
+        self.fixed_font_color_lens.pop();
+        self.font_colors.pop();
     }
 
     /// Returns the box that the runs we draw now go in: inline code's, or a mark's.
