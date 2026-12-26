@@ -96,7 +96,7 @@ pub fn generate_auto_version_code() -> u32 {
 
 /// Convert unix epoch seconds (UTC) to `(year, month, day, hour)` using the
 /// civil-from-days algorithm by Howard Hinnant (public domain).
-fn unix_to_utc_ymdh(secs: u64) -> (u32, u32, u32, u32) {
+pub fn unix_to_utc_ymdh(secs: u64) -> (u32, u32, u32, u32) {
     let days_since_epoch = (secs / 86_400) as i64;
     let secs_of_day = secs % 86_400;
     let hour = (secs_of_day / 3_600) as u32;
@@ -331,6 +331,28 @@ pub fn get_crate_dep_dirs(
         }
     }
     dependencies
+}
+
+/// Runs `command` and returns what it printed to stdout.
+pub fn run_command(command: &mut Command) -> Result<String, String> {
+    let output = command.output()
+        .map_err(|e| format!("Cannot run {}: {e}", command.get_program().to_string_lossy()))?;
+    if !output.status.success() {
+        return Err(format!("{} failed ({}): {}{}",
+            command.get_program().to_string_lossy(), output.status,
+            String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr)));
+    }
+    String::from_utf8(output.stdout).map_err(|e| format!("Tool output is not UTF-8: {e}"))
+}
+
+/// Whether `name` can go as is into a manifest attribute or a tool's arguments: ASCII letters,
+/// digits, `.`, `_` and `-`, and not starting with `-`.
+pub fn is_plain_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('-')
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
 }
 
 /// Result of reading Cargo.toml metadata that's relevant to Android packaging.

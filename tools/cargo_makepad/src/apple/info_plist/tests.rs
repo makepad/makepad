@@ -56,7 +56,7 @@ impl Drop for Package {
 }
 
 fn load(path: &Path, os: AppleOs) -> Result<Option<super::InfoPlist>, String> {
-    super::load(path, "plist-test", os)
+    super::load(&super::read_settings(path, "plist-test", os)?)
 }
 
 fn generated(os: AppleOs) -> String {
