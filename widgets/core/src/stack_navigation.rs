@@ -6,7 +6,7 @@ use crate::{
     animator::*, button::*, label::*, makepad_derive_widget::*, makepad_draw::*, view::*,
     widget::*, widget_match_event::WidgetMatchEvent, widget_tree::CxWidgetExt,
     event::{BackGestureEdge, BackGestureState, DigitDevice, FingerCancelEvent, ScrollEvent, ScrollPhase, TouchPoint, TouchState, TouchUpdateEvent},
-    scroll_motion::{critically_damped_spring, estimate_release_velocity, push_sample, FrameClock, ScrollSample},
+    scroll_motion::{critically_damped_spring, estimate_release_velocity, push_sample, FrameClock, ScrollSample, SWIPE_DIRECTION_RATIO, SWIPE_SLOP},
 };
 use std::{cell::Cell, collections::HashMap};
 
@@ -32,13 +32,6 @@ enum SlideStart {
     Show,
     Hide,
 }
-
-/// How far (in the OS's points, so UI zoom doesn't shrink it) a finger or trackpad scroll must move before
-/// we decide whether it's a swipe. That's iOS's pan threshold, and at least both platforms' long-press tolerance.
-const SWIPE_SLOP: f64 = 10.0;
-
-/// A swipe must move at least this many times more sideways than vertically.
-const SWIPE_DIRECTION_RATIO: f64 = 2.0;
 
 /// We project where a released view would coast to over this long (in seconds)
 /// and finish the transition if that's past halfway, like iOS and react-navigation do.

@@ -14,7 +14,7 @@ use {
             rubber_band_bounce, soften_bounce_velocity, stretch_displayed, stretch_raw, Fling,
             FrameClock, MomentumStream, ScrollSample, CATCH_PRESS_WINDOW, FLING_BOOST_MAX_DWELL,
             FLING_DECEL_RATE_PER_MS, FLING_MIN_TOTAL_DELTA, PER_FRAME_TO_PER_SECOND,
-            rubber_band_touch_range,
+            rubber_band_touch_range, is_drag_along_axis,
         },
         widget::*,
         widget_async::CxSplashVmExt,
@@ -5046,22 +5046,22 @@ impl PortalList {
             // another scroller already owns is not this list's —
             // it stands down.
             // Ownership needs intent: travel along this list's axis
-            // past the threshold and at least as far as across it —
+            // past the threshold and not mostly across it,
             // whether or not the press committed at once on bare
             // content. Until then the drag only tracks the finger.
             let travel = e.abs - e.abs_start;
             let across_axis = if vi == Vec2Index::X { Vec2Index::Y } else { Vec2Index::X };
             let (along, across) = (travel.index(vi).abs(), travel.index(across_axis).abs());
             // A mouse drag takes the pointer on its first move over bare content, and over an
-            // interactive row once it goes past the threshold, mostly along us like a touch.
+            // interactive row once it goes past the threshold, not mostly across us, like a touch.
             let intent = direction.is_some()
                 && match &self.scroll_state {
                     ScrollState::Drag { committed, .. } if !e.device.is_touch() => {
-                        *committed || (along >= self.drag_scroll_threshold && (along >= across || is_shared))
+                        *committed || (along >= self.drag_scroll_threshold && (is_drag_along_axis(cx, e.window_id, along, across) || is_shared))
                     }
                     ScrollState::Drag { .. } => {
                         along >= touch_drag_slop(self.drag_scroll_threshold, true)
-                            && (along >= across || is_shared)
+                            && (is_drag_along_axis(cx, e.window_id, along, across) || is_shared)
                     }
                     _ => false,
                 };

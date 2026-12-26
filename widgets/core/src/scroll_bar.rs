@@ -9,7 +9,7 @@ use crate::scroll_motion::{
     soften_bounce_velocity, stretch_displayed, stretch_raw, Fling, FrameClock, ScrollSample,
     CATCH_PRESS_WINDOW, COAST_STREAM_TIMEOUT, FLING_BOOST_MAX_DWELL, FLING_DECEL_RATE_PER_MS,
     FLING_MIN_TOTAL_DELTA, MOMENTUM_CUT_TOUCH_WINDOW, PER_FRAME_TO_PER_SECOND,
-    RUBBER_BAND_STRETCH_STIFFNESS, rubber_band_touch_range,
+    RUBBER_BAND_STRETCH_STIFFNESS, rubber_band_touch_range, is_drag_along_axis,
 };
 
 /// How long a [`ScrollBar::smooth_scroll_to`] takes, however far it goes.
@@ -1215,7 +1215,7 @@ impl ScrollBar {
                     };
                     // The drag scrolls only once it owns the finger: it
                     // claims when the finger travels along this axis past the
-                    // tap slop and at least as far as across it (a sideways
+                    // tap slop and not mostly across it (a sideways
                     // carousel inside a vertical list leaves the list's drag
                     // alone). Until then it only tracks the finger. A finger
                     // another scroller already owns is not this view's — it
@@ -1254,7 +1254,7 @@ impl ScrollBar {
                         // stays a click.
                         let slop = touch_drag_slop(TAP_COUNT_DISTANCE, e.device.is_touch());
                         if (e.device.is_touch() || is_held_by_widget)
-                            && (along < slop || (along < across && !is_shared && !is_held_by_widget))
+                            && (along < slop || !(is_drag_along_axis(cx, e.window_id, along, across) || is_shared || is_held_by_widget))
                         {
                             push_sample(samples, new_abs, e.time);
                             return;
