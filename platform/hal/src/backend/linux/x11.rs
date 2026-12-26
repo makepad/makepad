@@ -660,7 +660,8 @@ impl App {
         }
     }
     /// Activates window `native` as an application asks (EWMH `_NET_ACTIVE_WINDOW`; the window
-    /// manager also brings an iconified window back, and ignores a window the app hid). A
+    /// manager ignores a window the app hid). An iconified one is mapped too, since a window
+    /// manager may refuse to bring it back for a request older than the person's last input. A
     /// startup id another process handed the app (startup-notification, a launcher's
     /// `DESKTOP_STARTUP_ID`) goes on the window as `_NET_STARTUP_ID` first, its `_TIME` stamps
     /// the request, and its `remove` message ends the launch feedback.
@@ -670,6 +671,14 @@ impl App {
             self.property(native, "_NET_STARTUP_ID", "UTF8_STRING", 8, id.as_bytes());
         }
         let current = self.focus.map_or(0, |w| w as c_long);
+        const ICONIC: c_ulong = 3;
+        let wm_state = self.atom("WM_STATE");
+        if selection::property(self.display, native, wm_state, false).is_some_and(|p| p.words.first() == Some(&ICONIC)) {
+            // SAFETY: `self.display` is this App's open connection
+            unsafe {
+                x::XMapWindow(self.display, native);
+            }
+        }
         self.message(native, "_NET_ACTIVE_WINDOW", [1, time as c_long, current, 0, 0]);
         if let Some(id) = startup_id {
             self.startup_complete(id);
@@ -989,36 +998,33 @@ impl App {
             self.publish(id);
         }
     }
+    /// Takes over the state the window manager gave the window; `publish` tells the app.
     fn read_state(&mut self, native: x::Window) {
         let state_atom = self.atom("_NET_WM_STATE");
-        let Some(property) = selection::property(self.display, native, state_atom, false) else {
-            return;
+        let states = match selection::property(self.display, native, state_atom, false) {
+            Some(property) => property.words,
+            // the window manager removes a hidden window's states, so we keep what we had
+            None if self.windows.get(&native).is_some_and(|w| !w.mapped) => return,
+            None => Vec::new(),
         };
-        let state = if property
-            .words
-            .contains(&self.atom("_NET_WM_STATE_FULLSCREEN"))
-        {
+        let state = if states.contains(&self.atom("_NET_WM_STATE_FULLSCREEN")) {
             window_state::FULLSCREEN
-        } else if property
-            .words
-            .contains(&self.atom("_NET_WM_STATE_MAXIMIZED_VERT"))
-            && property
-                .words
-                .contains(&self.atom("_NET_WM_STATE_MAXIMIZED_HORZ"))
+        } else if states.contains(&self.atom("_NET_WM_STATE_MAXIMIZED_VERT"))
+            && states.contains(&self.atom("_NET_WM_STATE_MAXIMIZED_HORZ"))
         {
             window_state::MAXIMIZE
-        } else if property.words.contains(&self.atom("_NET_WM_STATE_HIDDEN")) {
+        } else if states.contains(&self.atom("_NET_WM_STATE_HIDDEN")) {
             window_state::MINIMIZE
         } else {
             window_state::RESTORE
         };
-        let topmost = property.words.contains(&self.atom("_NET_WM_STATE_ABOVE"));
+        let topmost = states.contains(&self.atom("_NET_WM_STATE_ABOVE"));
         if let Some(w) = self.windows.get_mut(&native) {
-            w.state = state;
             w.topmost = topmost;
+            if std::mem::replace(&mut w.state, state) != state {
+                self.decorations(native);
+            }
         }
-        self.decorations(native);
-        self.publish(native);
     }
     fn paste(&mut self, native: x::Window, primary: bool) {
         if let Some(w) = self.windows.get(&native) {
@@ -1438,21 +1444,27 @@ impl App {
                         &mut py,
                         &mut child,
                     );
-                    w.geom = [
-                        px as f64 / w.dpi as f64,
-                        py as f64 / w.dpi as f64,
-                        e.width as f64 / w.dpi as f64,
-                        e.height as f64 / w.dpi as f64,
-                    ];
+                    let (width, height) = (e.width as f64 / w.dpi as f64, e.height as f64 / w.dpi as f64);
+                    let resized = (width, height) != (w.geom[2], w.geom[3]);
+                    w.geom = [px as f64 / w.dpi as f64, py as f64 / w.dpi as f64, width, height];
+                    if resized {
+                        // a maximized window's size can come before its state
+                        self.read_state(native);
+                    }
                     self.publish(native);
                 }
                 19 | 18 => {
-                    self.windows.get_mut(&native).unwrap().mapped = kind == 19;
+                    let mapped = kind == 19;
+                    self.windows.get_mut(&native).unwrap().mapped = mapped;
+                    if mapped {
+                        self.read_state(native);
+                    }
                     self.publish(native);
                 }
                 28 => {
                     if ev.xproperty.atom == self.atom("_NET_WM_STATE") {
                         self.read_state(native);
+                        self.publish(native);
                     }
                 }
                 x::Expose => {
