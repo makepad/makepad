@@ -7,14 +7,13 @@
 //! never reused, and an id Java hands back after its entry is gone (a late or repeated call)
 //! finds nothing and does nothing. No table lock is held while app code or Java runs.
 
-use crate::cx::Cx;
 use makepad_android_state::{JobHandle, KeepAliveHandle, RawIntent, RawJob};
 use makepad_jni_sys::{self as jni_sys, jlong, registration as reg, JNIEnv};
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, Once, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 /// `MakepadBackground.SOURCE_*`: what delivered an intent.
 const SOURCE_RECEIVER: jni_sys::jint = 0;
@@ -43,14 +42,12 @@ fn next_id() -> jlong {
 }
 
 /// The process started (`MakepadNative.onProcessStart`, from whichever component Android started
-/// first): logging, the application Context for makepad-android-state, then the app's
+/// first): the application Context for makepad-android-state, then the app's
 /// `AppMain::init_process`.
 /// # Safety
 /// `env` is the calling thread's JNI environment and `app_context` a live local or global
 /// reference to the application `Context` (or null).
 pub(crate) unsafe fn process_start(env: *mut JNIEnv, app_context: jni_sys::jobject) {
-    static LOG: Once = Once::new();
-    LOG.call_once(Cx::init_log);
     // SAFETY: `env` and `app_context` as this fn's contract says; the global reference is never
     // deleted, as the setter asks
     if !app_context.is_null() && makepad_android_state::get_application_context().is_null() {

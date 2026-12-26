@@ -651,6 +651,9 @@ pub fn run_init_process() {
         return;
     };
     INIT_PROCESS_RAN.call_once(|| {
+        Cx::init_log();
+        #[cfg(not(target_arch = "wasm32"))]
+        makepad_hal::raise_open_file_limit();
         if std::panic::catch_unwind(init_process).is_err() {
             crate::error!("AppMain::init_process panicked; the app goes on");
         }
@@ -1056,7 +1059,6 @@ macro_rules! app_main {
         #[export_name = "wasm_create_app"]
         #[cfg(target_arch = "wasm32")]
         pub extern "C" fn create_wasm_app() -> u32 {
-            Cx::init_log();
             $crate::set_init_process(<$app as AppMain>::init_process);
             $crate::run_init_process();
             let mut cx = Box::new($crate::new_cx_with_font_set(
