@@ -4,7 +4,7 @@ use crate::event::{ScrollDirection, ScrollEvent, ScrollPhase, TouchState, TAP_CO
 use crate::makepad_derive_widget::*;
 use crate::makepad_draw::*;
 use crate::scroll_motion::{
-    drag_origin, estimate_release_velocity, press_settles_finger_scroll, push_sample, rubber_band_bounce,
+    drag_origin, estimate_release_velocity, press_settles_finger_scroll, push_lift, push_sample, rubber_band_bounce,
     can_scroll_toward, touch_drag_slop, touch_fling_limits,
     soften_bounce_velocity, stretch_displayed, stretch_raw, Fling, FrameClock, ScrollSample,
     CATCH_PRESS_WINDOW, COAST_STREAM_TIMEOUT, FLING_BOOST_MAX_DWELL, FLING_DECEL_RATE_PER_MS,
@@ -1340,6 +1340,7 @@ impl ScrollBar {
                     // releases at rest too.
                     let at_rest = fe.cancelled || !self.drag_claimed;
                     self.drag_claimed = false;
+                    push_lift(samples, fe.time);
                     let (release_velocity, total_delta) = if at_rest {
                         (0.0, 0.0)
                     } else {

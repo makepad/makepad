@@ -529,6 +529,14 @@ pub fn push_sample(samples: &mut Vec<ScrollSample>, abs: f64, time: f64) {
     }
 }
 
+/// Append the lift that ends a drag at `time`. It tells how long the finger rested, which some touch
+/// screens don't report, but it's no move: its own position can be a bit off, and older samples stay.
+pub fn push_lift(samples: &mut Vec<ScrollSample>, time: f64) {
+    if let Some(&last) = samples.last() {
+        samples.push(ScrollSample { time, ..last });
+    }
+}
+
 /// Estimate the release velocity (pixels/second) and total travel (pixels) across the
 /// retained samples, like a native `VelocityTracker`: oldest→newest over their time span.
 ///
@@ -540,21 +548,21 @@ pub fn estimate_release_velocity(samples: &[ScrollSample]) -> (f64, f64) {
     for w in samples.windows(2) {
         total_delta += w[1].abs - w[0].abs;
     }
-    if native_android_touch() {
-        if let Some(velocity) = lsq2_release_velocity(samples) {
-            return (velocity, total_delta);
-        }
-    }
     // A lift reported at the last move's position within the span (the up event
-    // carries no new motion) is not a deceleration: measure the moves, as LSQ2 does.
+    // carries no new motion) is not a deceleration: measure the moves, as Android does.
     let samples = match samples {
         [.., prev, last] if last.abs == prev.abs && last.time - prev.time <= FLING_VELOCITY_SPAN => {
             &samples[..samples.len() - 1]
         }
         _ => samples,
     };
+    if native_android_touch() {
+        if let Some(velocity) = lsq2_release_velocity(samples) {
+            return (velocity, total_delta);
+        }
+    }
     // Velocity comes from the last FLING_VELOCITY_SPAN of the gesture (falling
-    // back to the oldest sample when the gesture is shorter), so it reflects the
+    // back to the last sample before it after a pause), so it reflects the
     // speed at lift-off rather than the whole-gesture average.
     let release_velocity = if let Some(last) = samples.last() {
         let start = samples
@@ -563,8 +571,8 @@ pub fn estimate_release_velocity(samples: &[ScrollSample]) -> (f64, f64) {
             .unwrap_or(last);
         let (start, dt) = if last.time - start.time > FLING_MIN_SAMPLE_SPAN {
             (start, last.time - start.time)
-        } else if let Some(first) = samples.first() {
-            (first, last.time - first.time)
+        } else if let Some(before) = samples.iter().rfind(|s| last.time - s.time > FLING_MIN_SAMPLE_SPAN) {
+            (before, last.time - before.time)
         } else {
             (last, 0.0)
         };
@@ -596,14 +604,10 @@ pub fn lsq2_release_velocity(samples: &[ScrollSample]) -> Option<f64> {
     if samples.len() >= 2 && newest.time - samples[samples.len() - 2].time > LSQ2_STOPPED_GAP {
         return Some(0.0);
     }
-    // The lift reported at the last move's position (the up event carries no new
-    // motion) is not a deceleration: fit the moves only, as Android does.
-    let samples = match samples {
-        [.., prev, last] if last.abs == prev.abs => &samples[..samples.len() - 1],
-        _ => samples,
-    };
-    let newest = samples.last()?;
+    // Like Android, only count what came after the last such gap.
     let recent: Vec<&ScrollSample> = samples
+        .chunk_by(|a, b| b.time - a.time <= LSQ2_STOPPED_GAP)
+        .next_back()?
         .iter()
         .rev()
         .take_while(|s| newest.time - s.time <= LSQ2_HORIZON)
@@ -872,7 +876,7 @@ mod tests {
         pts.pop();
         pts.push((0.14, 80.0));
         let (v, _) = estimate_release_velocity(&samples(&pts));
-        assert!(v < 750.0, "{v}");
+        assert_eq!(v, 0.0);
     }
 
     /// Runs a fling at 60 Hz until it stops: (total travel, frames).
