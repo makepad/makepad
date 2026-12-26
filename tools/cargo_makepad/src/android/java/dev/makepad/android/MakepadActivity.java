@@ -511,6 +511,9 @@ class MakepadSurface
         setOnTouchListener(this);
         setOnKeyListener(this);
         setOnLongClickListener(this);
+        // Android would buzz for every long press, even one that the app ignores,
+        // so the app plays its own feedback for the long presses that do something.
+        setHapticFeedbackEnabled(false);
 
         Selection.setSelection(mEditable, 0, 0);
     }
@@ -640,8 +643,8 @@ class MakepadSurface
             MakepadNative.surfaceOnLongClick(latestDownTouchX, latestDownTouchY, latestDownTouchPointerId, timeMillis);
         }
 
-        // Returning true here indicates that we have handled the long click event,
-        // which triggers the haptic feedback (vibration motor) to buzz.
+        // Returning true here indicates that we have handled the long click event.
+        // That doesn't buzz, since this view's haptic feedback is off (see the constructor).
         return true;
     }
 
