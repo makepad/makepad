@@ -666,7 +666,8 @@ impl Builder {
     /// a heading closes a heading that is the current node; `<li>` closes
     /// an open item up to its list; `<dd>`/`<dt>` likewise; a cell closes an
     /// open cell up to its row; a row closes an open row and its cells; a
-    /// table section closes an open section, row and cells; a second `<a>`
+    /// table section or a caption closes an open section, row and cells; all
+    /// of these table parts close an open caption; a second `<a>`
     /// closes the first. This is what makes `<li>a<li>b` two items and
     /// `<a href=1>x<a href=2>y</a>` two links, for every consumer alike.
     fn implicitly_close_for(&mut self, lc: LiveId) {
@@ -701,11 +702,15 @@ impl Builder {
             live_id!(thead), live_id!(tbody), live_id!(tfoot), live_id!(tr), live_id!(td), live_id!(th),
         ];
         const TABLE_CONTEXT: &[LiveId] = &[live_id!(table)];
+        const CAPTION: &[LiveId] = &[live_id!(caption)];
         const ANCHOR: &[LiveId] = &[live_id!(a)];
         const BUTTON: &[LiveId] = &[live_id!(button)];
 
         if CLOSES_P.contains(&lc) {
             self.close_in_scope(P, BUTTON_SCOPE, false);
+        }
+        if lc == live_id!(caption) || SECTION_ROW_AND_CELLS.contains(&lc) {
+            self.close_in_scope(CAPTION, TABLE_CONTEXT, false);
         }
         if HEADINGS.contains(&lc) {
             self.close_in_scope(HEADINGS, &[], true);
@@ -717,7 +722,7 @@ impl Builder {
             self.close_in_scope(CELLS, ROW_CONTEXT, false);
         } else if lc == live_id!(tr) {
             self.close_in_scope(ROW_AND_CELLS, TABLE_BODY_CONTEXT, false);
-        } else if SECTIONS.contains(&lc) {
+        } else if lc == live_id!(caption) || SECTIONS.contains(&lc) {
             self.close_in_scope(SECTION_ROW_AND_CELLS, TABLE_CONTEXT, false);
         } else if lc == live_id!(a) {
             self.close_in_scope(ANCHOR, DEFAULT_SCOPE, false);

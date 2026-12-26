@@ -1267,10 +1267,10 @@ pub struct TextFlow {
     table_row_layout: Layout,
     #[live]
     table_cell_layout: Layout,
-    /// The column count of the table we're directly in. It's 0 in a table's cells, where white space is content.
+    /// The column count of the table we're directly in. It's 0 in its cells and caption, where white space is content.
     #[rust]
     pub table_num_columns: usize,
-    /// The column counts of the tables whose cells we're in, outermost first.
+    /// The column counts of the tables whose cells or captions we're in, outermost first.
     #[rust]
     outer_table_num_columns: Vec<usize>,
     /// Horizontal alignment of the currently active table cell, which its
@@ -3083,6 +3083,14 @@ impl TextFlow {
         }
     }
 
+    /// Starts a new line for a block without margins, like a `<div>`, which goes right below like a wrapped line.
+    pub fn new_line_for_plain_block(&mut self, cx: &mut Cx2d) {
+        if !self.first_thing_on_a_line {
+            let wrap_spacing = cx.turtle().wrap_spacing();
+            self.new_line_collapsed_with_spacing(cx, wrap_spacing);
+        }
+    }
+
     pub fn sep(&mut self, cx: &mut Cx2d) {
         if self.content_truncated {
             return;
@@ -3152,6 +3160,32 @@ impl TextFlow {
         self.in_table_header = false;
         self.end_block_box(cx, self.table_walk);
         self.last_line_free_space = None;
+        if self.tracks_text() {
+            self.selection_tracker.push_newline();
+        }
+    }
+
+    /// Begins a table's caption, which goes above its rows, and lines up with the text in its first column.
+    pub fn begin_table_caption(&mut self, cx: &mut Cx2d) {
+        if self.skip_block_if_cut() {
+            return;
+        }
+        cx.begin_turtle(Walk::fill_fit(), self.table_cell_layout);
+        self.mark_as_line_start();
+        self.outer_table_num_columns.push(std::mem::take(&mut self.table_num_columns));
+        self.is_at_block_start = true;
+    }
+
+    pub fn end_table_caption(&mut self, cx: &mut Cx2d) {
+        self.finish_line(cx);
+        if self.skip_end_of_skipped_block() {
+            return;
+        }
+        cx.end_turtle();
+        self.table_num_columns = self.outer_table_num_columns.pop().unwrap_or(0);
+        // Drop any trailing block margin inside the caption; the caption itself counts as content.
+        self.pending_block_margin = 0.0;
+        self.is_at_block_start = false;
         if self.tracks_text() {
             self.selection_tracker.push_newline();
         }
