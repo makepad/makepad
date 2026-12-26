@@ -322,6 +322,8 @@ pub struct Device {
     waiters: Arc<Mutex<Vec<(u64, crate::completion::CompletionReply)>>>,
     pub mailbox: Mailbox,
     pub compiles: Arc<Compiles>,
+    /// The folder of precompiled shader libraries in the app's bundle, if it ships one.
+    pub precompiled: Option<String>,
     alloc_tx: Option<SyncSender<AllocJob>>,
     alloc_thread: Option<std::thread::JoinHandle<()>>,
     submit_tx: Option<SyncSender<Submission>>,
@@ -449,6 +451,7 @@ impl Device {
             // One per two cores: with one per core, a big app's cold first frame came 0.6 s later on an M1 Pro,
             // since the compiles it waits for share the cores with the rest. The last one is done as early either way.
             compiles: Compiles::new(alloc_tx.clone(), std::thread::available_parallelism().map_or(2, |n| n.get().div_ceil(2))),
+            precompiled: crate::bundle_resource_dir().map(|dir| format!("{dir}/makepad_metal_shaders")).filter(|dir| std::path::Path::new(dir).is_dir()),
             alloc_tx: Some(alloc_tx),
             alloc_thread: Some(alloc_thread),
             submit_tx: Some(submit_tx),

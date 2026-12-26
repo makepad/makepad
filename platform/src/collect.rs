@@ -24,6 +24,9 @@
 //! run after every frame until they report done. Then the manifest is
 //! written and the app quits.
 //!
+//! On a Mac, `MAKEPAD_METAL_SHADERS_OUT=<dir>` also gets the run's MSL, to compile with fast math
+//! into the app bundle's `makepad_metal_shaders`, one library per file.
+//!
 //! Nothing here runs unless the run mode asks for it: an app sees
 //! `Event::Scan` only in a collect run.
 
@@ -452,6 +455,20 @@ impl Cx {
                 manifest.widgets.len()
             ),
             Err(e) => crate::error!("collect-web: writing {}: {e}", dir.display()),
+        }
+        #[cfg(target_vendor = "apple")]
+        if let Some(dir) = std::env::var_os("MAKEPAD_METAL_SHADERS_OUT").map(std::path::PathBuf::from) {
+            let written = std::fs::create_dir_all(&dir).and_then(|()| {
+                for shader in self.draw_shaders.shaders.iter().filter(|s| !s.mapping.precise_math) {
+                    let crate::draw_shader::CxDrawShaderCode::Combined { code } = &shader.mapping.code else { continue };
+                    let (name, marked) = makepad_hal::mark_msl(code);
+                    std::fs::write(dir.join(format!("{name}.metal")), marked)?;
+                }
+                Ok(())
+            });
+            if let Err(e) = written {
+                crate::error!("collect-web: writing the MSL to {}: {e}", dir.display());
+            }
         }
         self.quit();
     }

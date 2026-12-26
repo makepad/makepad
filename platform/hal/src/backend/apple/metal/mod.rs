@@ -35,7 +35,7 @@ use crate::table::SessionTable;
 use crate::types::*;
 use device::{Device, Done, Mailbox};
 use timing::Failure;
-pub use pipeline::compile_msl;
+pub use pipeline::{compile_msl, mark_msl};
 use makepad_apple_sys::*;
 use resources::*;
 use crate::FastMap;
