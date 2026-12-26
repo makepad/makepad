@@ -8,7 +8,7 @@ use crate::makepad_draw::text::{
 };
 use crate::text_input::{mark_band_rect, DrawTextMark, DrawTextMatch, TextMark, TextMarkKind, TextMarkSet};
 use crate::{
-    animator::*, html::{FollowingRoomFinder, PendingFollowingRoom, PendingTextAfterRun}, makepad_derive_widget::*,
+    animator::*, html::{FollowingRoomFinder, LabelRuns, PendingFollowingRoom, PendingTextAfterRun}, makepad_derive_widget::*,
     makepad_draw::shader::draw_text::TextOverflow, makepad_draw::turtle::{RowAlign, RowAlignRole}, makepad_draw::*,
     widget::*, widget_tree::CxWidgetExt,
 };
@@ -45,9 +45,12 @@ script_mod! {
         selection_color: #FF5C3966
         table_header_bg_color: #FFFFFF22
         table_border_color: #666
+        mark_color: #xFFD94D
+        joined_sides: vec2(0.0, 0.0)
 
         space_1: uniform(4.0)
         space_2: uniform(8.0)
+        mark_radius: uniform(2.0)
 
         pixel: fn() {
             let sdf = Sdf2d.viewport(self.pos * self.rect_size)
@@ -70,8 +73,17 @@ script_mod! {
                     return sdf.result
                 }
                 FlowBlockType.InlineCode => {
-                    sdf.box(1. 1. self.rect_size.x-2. self.rect_size.y-2. 2.)
+                    // Where another part of the box joins this one, the box goes on past our edge, so that side
+                    // is straight and meets the other part without a gap.
+                    let left = 1. - 8. * self.joined_sides.x
+                    let right = self.rect_size.x - 1. + 8. * self.joined_sides.y
+                    sdf.box(left, 1., right - left, self.rect_size.y - 2., 2.)
                     sdf.fill(self.code_color)
+                    return sdf.result
+                }
+                FlowBlockType.Mark => {
+                    sdf.box(0. 0. self.rect_size.x self.rect_size.y self.mark_radius)
+                    sdf.fill(self.mark_color)
                     return sdf.result
                 }
                 FlowBlockType.Underline => {
@@ -262,6 +274,8 @@ script_mod! {
 
         inline_code_padding: theme.mspace_1
         inline_code_margin: theme.mspace_1
+        mark_padding: Inset{left: 2. right: 2.}
+        mark_text_color: #x222
 
         sep_walk: Walk{
             width: Fill height: 4.
@@ -306,6 +320,7 @@ pub enum FlowBlockType {
     Strikethrough = 6,
     Selection = 7,
     TableCell = 8,
+    Mark = 9,
 }
 
 #[derive(Script, ScriptHook)]
@@ -329,6 +344,12 @@ pub struct DrawFlowBlock {
     pub table_header_bg_color: Vec4f,
     #[live]
     pub table_border_color: Vec4f,
+    #[live]
+    pub mark_color: Vec4f,
+    /// The sides of an inline code box where another part of the box joins it: x for the left, y for the right,
+    /// 1.0 where one does.
+    #[live]
+    pub joined_sides: Vec2f,
     #[live]
     pub block_type: FlowBlockType,
 }
@@ -367,6 +388,55 @@ impl RunDecoration {
             }
             block.line_color = old;
         }
+    }
+}
+
+/// The box that inline code or a mark draws around each of its runs.
+#[derive(Clone, Copy)]
+struct InlineBox {
+    is_mark: bool,
+    padding: Inset,
+    margin: Inset,
+    /// Whether the box of the run before ours joins it, as one box.
+    is_start_joined: bool,
+    /// Whether the box of the run after ours joins it.
+    is_end_joined: bool,
+    /// Our padding where another box joins ours: the mark's, for a part of a code box that a mark colors.
+    join_padding: Inset,
+}
+
+impl InlineBox {
+    /// The padding before our text on its first row.
+    fn get_start_padding(&self) -> f64 {
+        if self.is_start_joined { self.join_padding.left } else { self.padding.left }
+    }
+
+    /// The padding after our text on its last row.
+    fn get_end_padding(&self) -> f64 {
+        if self.is_end_joined { self.join_padding.right } else { self.padding.right }
+    }
+
+    fn get_end_margin(&self) -> f64 {
+        if self.is_end_joined { 0.0 } else { self.margin.right }
+    }
+}
+
+/// The end of the last row of a box that we left open for the next part of the box to join.
+struct OpenBoxEnd {
+    area: Area,
+    joined_sides: Vec2f,
+    /// How much the box grows when it gets its own end: its padding there, less the one it has where it's joined.
+    end_growth: f64,
+}
+
+impl OpenBoxEnd {
+    /// Gives the box its own end, since nothing joins it on its row.
+    fn close(self, cx: &mut Cx, draw_block: &mut DrawFlowBlock) {
+        let rect = self.area.rect(cx);
+        self.area.set_rect(cx, &Rect { size: rect.size + dvec2(self.end_growth, 0.0), ..rect });
+        let area = std::mem::replace(&mut draw_block.draw_vars.area, self.area);
+        draw_block.draw_vars.set_instance_on_area(cx, id!(joined_sides), &[self.joined_sides.x, 0.0]);
+        draw_block.draw_vars.area = area;
     }
 }
 
@@ -603,6 +673,17 @@ fn rows_as_drawn(text: Rc<LaidoutText>, row_tops: &[f64], font_scale: f32) -> Rc
     }
     text.size_in_lpxs.height += moved.last().copied().unwrap_or(0.0);
     Rc::new(text)
+}
+
+/// Returns how wide the white space that `row` ends with is, with the part of it that hangs.
+fn get_trailing_white_space_width_in_lpxs(row: &LaidoutRow) -> f32 {
+    let white_space_start = row.text.trim_end_matches(is_hangable_white_space).len();
+    row.glyphs
+        .iter()
+        .rev()
+        .take_while(|glyph| glyph.cluster >= white_space_start && glyph.cluster < row.text.len())
+        .map(|glyph| glyph.advance_in_lpxs())
+        .sum()
 }
 
 /// Notes a run's first row as an aligned area, which the cell's alignment
@@ -1129,6 +1210,10 @@ pub struct TextFlow {
     pub y_shift_scales: SmallVec<[f32; 4]>,
     #[rust]
     pub font_colors: SmallVec<[Vec4f; 8]>,
+    /// Font colors that marked text takes over `font_colors`, from an element whose own color a mark can hide,
+    /// like a link.
+    #[rust]
+    pub mark_font_colors: SmallVec<[Vec4f; 2]>,
     #[rust]
     pub highlight_colors: SmallVec<[Option<Vec4f>; 8]>,
     #[rust]
@@ -1150,6 +1235,10 @@ pub struct TextFlow {
     pub strikethrough: StackCounter,
     #[rust]
     pub inline_code: StackCounter,
+    /// How many `<mark>`s we're in. Marked text goes in a box like inline code's, with a mark's look.
+    /// Marked code stays in its code box, which the mark colors.
+    #[rust]
+    pub mark: StackCounter,
     #[rust]
     pub code_block: StackCounter,
 
@@ -1187,7 +1276,7 @@ pub struct TextFlow {
     /// Whether the last run kept room on its row for the next run's first unit.
     #[rust]
     is_start_reserved: bool,
-    /// Whether that room includes the margin and padding of the code box the unit starts.
+    /// Whether that room includes the margin and padding of the code box or mark the unit starts.
     #[rust]
     is_start_reserved_for_inline_code: bool,
     #[rust]
@@ -1309,6 +1398,25 @@ pub struct TextFlow {
     pub inline_code_padding: Inset,
     #[live]
     pub inline_code_margin: Inset,
+    /// The room between marked text and the edges of its mark, like `inline_code_padding` for code.
+    #[live]
+    pub mark_padding: Inset,
+    /// The room around a mark, like `inline_code_margin` for code.
+    #[live]
+    pub mark_margin: Inset,
+    /// The color of marked text that has no color of its own, like a link's has. `None` leaves it `font_color`.
+    #[live]
+    pub mark_text_color: Option<Vec4f>,
+    /// The runs that the widget Html is drawing draws its element's text in, when that text has marks in it.
+    #[rust]
+    label_runs: Option<LabelRuns>,
+    /// Whether the next run we draw shares its code box with the one after it, while [`Self::draw_label`] draws
+    /// an element's text.
+    #[rust]
+    is_box_shared_with_next_run: bool,
+    /// The end of the box of the last run we drew, while it waits for the next part of the box to join it.
+    #[rust]
+    open_box_end: Option<OpenBoxEnd>,
     /// Font-size scale for fixed/code runs relative to the surrounding text.
     #[live(0.85)]
     pub fixed_font_size_scale: f64,
@@ -1596,15 +1704,7 @@ impl TextFlow {
     /// Returns how wide the white space is that the last run ends with, when it ended at `pos`.
     fn get_white_space_width_before(&self, pos: DVec2) -> f64 {
         self.last_run_end.as_ref().filter(|(end, _)| *end == pos).map_or(0.0, |(_, run)| {
-            let last_row = run.rows.last().unwrap();
-            let white_space_start = last_row.text.trim_end_matches(is_hangable_white_space).len();
-            let white_space_width_in_lpxs: f32 = last_row
-                .glyphs
-                .iter()
-                .filter(|glyph| glyph.cluster >= white_space_start)
-                .map(|glyph| glyph.advance_in_lpxs())
-                .sum();
-            (white_space_width_in_lpxs * self.draw_text.font_scale) as f64
+            (get_trailing_white_space_width_in_lpxs(run.rows.last().unwrap()) * self.draw_text.font_scale) as f64
         })
     }
 
@@ -2116,10 +2216,12 @@ impl TextFlow {
         self.underline.clear();
         self.strikethrough.clear();
         self.inline_code.clear();
+        self.mark.clear();
         self.code_block.clear();
         self.font_sizes.clear();
         self.y_shift_scales.clear();
         self.font_colors.clear();
+        self.mark_font_colors.clear();
         self.area_stack.clear();
         self.mark_as_line_start();
         self.clear_line_break_after();
@@ -2153,7 +2255,7 @@ impl TextFlow {
     /// Sets what follows the runs drawn from now on in their line, until [`Self::clear_line_break_after`].
     ///
     /// That lets those runs break like the rest of their paragraph.
-    /// Pass `is_trailing_glue_in_inline_code` when the glue's width includes the code box it starts in.
+    /// Pass `is_trailing_glue_in_inline_code` when the glue's width includes the code box or mark it starts in.
     pub fn set_line_break_after(
         &mut self,
         line_break_after: FollowingContext,
@@ -2198,6 +2300,56 @@ impl TextFlow {
         self.pending_text_after_run = None;
         self.pending_following_room = None;
         self.set_line_break_after(FollowingContext::END_OF_TEXT, 0.0, false);
+    }
+
+    /// Sets the runs that the widget Html draws next draws its element's text in, if marks split that text.
+    pub(crate) fn set_label_runs(&mut self, label_runs: Option<LabelRuns>) {
+        self.label_runs = label_runs;
+    }
+
+    /// Draws `label`, the text of the element whose widget Html is drawing, with the `<mark>`s in it.
+    /// In inline code, it all stays in one box. Any other text draws like [`Self::draw_text`] draws it.
+    pub fn draw_label(&mut self, cx: &mut Cx2d, label: &str) {
+        let Some(label_runs) = self.label_runs.take() else {
+            self.draw_text(cx, label);
+            return;
+        };
+        if !label_runs.is_label(label) {
+            self.label_runs = Some(label_runs);
+            self.draw_text(cx, label);
+            return;
+        }
+        // The last run goes on with what follows the widget, which Html may have left for its first run to find.
+        let line_break_after =
+            (self.line_break_after, self.trailing_glue_width_in_lpxs, self.is_trailing_glue_in_inline_code);
+        let mut pending_text_after_widget = self.pending_text_after_run.take();
+        let pending_following_room = self.pending_following_room;
+        let run_count = label_runs.runs().len();
+        for (index, run) in label_runs.runs().iter().enumerate() {
+            let text = &label[run.range.clone()];
+            if run.is_marked {
+                self.mark.push();
+            }
+            if index + 1 < run_count {
+                // The other runs go on with the rest of the label, which Html finds like it does for its own runs.
+                if !self.content_truncated {
+                    label_runs.set_line_break_after_run(cx, self, index);
+                }
+            } else {
+                self.set_line_break_after(line_break_after.0, line_break_after.1, line_break_after.2);
+                self.pending_text_after_run = pending_text_after_widget.take();
+                self.pending_following_room = pending_following_room;
+            }
+            self.is_box_shared_with_next_run = index + 1 < run_count;
+            self.draw_text(cx, text);
+            if run.is_marked {
+                self.mark.pop();
+            }
+        }
+        // A part of the box that a run left open, when the next one drew nothing, gets its own end.
+        if let Some(open_box_end) = self.open_box_end.take() {
+            open_box_end.close(cx, &mut self.draw_block);
+        }
     }
 
     pub fn push_size_rel_scale(&mut self, scale: f64) {
@@ -3559,7 +3711,7 @@ impl TextFlow {
     /// when it drew nothing. A host that maps the flow's text back to where
     /// the run came from records this, not the text it passed.
     pub fn draw_text_range(&mut self, cx: &mut Cx2d, text: &str) -> Option<std::ops::Range<usize>> {
-        if self.align != TextFlowAlign::Justify || self.inline_code.value() > 0 || text.is_empty() {
+        if self.align != TextFlowAlign::Justify || self.get_inline_box().is_some() || text.is_empty() {
             return self.draw_run(cx, text);
         }
         // Justification needs independently movable words. Keep the space
@@ -3658,7 +3810,15 @@ impl TextFlow {
             let top_drop = text_style.top_drop;
             self.draw_text.text_style = text_style;
             let font_size = self.font_sizes.last().unwrap_or(&self.font_size);
-            let font_color = *self.font_colors.last().unwrap_or(&self.font_color);
+            // Marked text has its own color in a mark (see `mark_font_colors`), or else `mark_text_color`
+            // when it has none of its own.
+            let is_marked = self.mark.value() > 0;
+            let font_color = match (self.mark_font_colors.last(), self.font_colors.last()) {
+                (Some(color), _) if is_marked => *color,
+                (_, Some(color)) => *color,
+                (_, None) if is_marked => self.mark_text_color.unwrap_or(self.font_color),
+                (_, None) => self.font_color,
+            };
             self.draw_text.text_style.font_size = *font_size as _;
             self.draw_text.color = font_color;
             self.draw_text.temp_y_shift = top_drop + y_shift_scale + baseline_shift;
@@ -3714,12 +3874,13 @@ impl TextFlow {
                 underline: self.underline.value() > 0,
                 strike: self.strikethrough.value() > 0,
             };
+            let inline_box = self.get_inline_box();
             let dt = &mut self.draw_text;
             dt.line_break_before = self.line_break_before;
             dt.line_break_after = self.line_break_after;
             // Room kept for text outside a code box has none for the box's margin and padding.
             dt.is_start_reserved = self.is_start_reserved
-                && (self.inline_code.value() == 0 || self.is_start_reserved_for_inline_code);
+                && (inline_box.is_none() || self.is_start_reserved_for_inline_code);
 
             let areas_tracker = &mut self.areas_tracker;
             // The selection gets the draw's own layout, so this is where that layout starts.
@@ -3739,9 +3900,9 @@ impl TextFlow {
                     anchor_run(cx, &mut anchor, rect);
                 }
             };
-            let laidout_text = if self.inline_code.value() > 0 {
+            let laidout_text = if let Some(mut inline_box) = inline_box {
                 let db = &mut self.draw_block;
-                db.block_type = FlowBlockType::InlineCode;
+                db.block_type = if inline_box.is_mark { FlowBlockType::Mark } else { FlowBlockType::InlineCode };
                 let row_y = cx.turtle().pos().y;
                 let wrap_enabled =
                     matches!(cx.turtle().layout().flow, Flow::Right { wrap: true, .. });
@@ -3753,8 +3914,8 @@ impl TextFlow {
                 // The box's left margin is invisible, so at the end of a row it hangs
                 // like white space instead of wrapping, and only the box itself moves on.
                 cx.turtle_mut().set_flow_wrap(false);
-                if !self.first_thing_on_a_line {
-                    let rect = TextFlow::walk_margin(cx, self.inline_code_margin.left);
+                if !self.first_thing_on_a_line && !inline_box.is_start_joined {
+                    let rect = TextFlow::walk_margin(cx, inline_box.margin.left);
                     areas_tracker.track_rect(cx, rect);
                 }
 
@@ -3765,8 +3926,8 @@ impl TextFlow {
                 // wraps text right at the line's rightmost pixel, so the
                 // box's padding on the wrap-side spills past the parent's
                 // draw bounds and the inner rounded corners get clipped.
-                let pad_l = self.inline_code_padding.left;
-                let pad_r = self.inline_code_padding.right;
+                let pad_l = inline_box.padding.left;
+                let pad_r = inline_box.padding.right;
                 let old_padding_left = cx.turtle().padding().left;
                 let old_padding_right = cx.turtle().padding().right;
                 cx.turtle_mut().set_padding_left(old_padding_left + pad_l);
@@ -3790,13 +3951,16 @@ impl TextFlow {
                     None
                 };
                 let mut needs_wrap = false;
+                // Whether the run joins a box, but has only white space before its first break. That white space
+                // hangs at the end of the row like in any text, and our part of the box starts on the next row.
+                let mut is_first_row_white_space = false;
                 if wrap_enabled && !self.first_thing_on_a_line && may_force_wrap {
                     if let Some(max_width) = max_width {
                         // The eventual layout will start at cursor + pad_l
                         // (because we walk pad_l below). Predict against
                         // that effective indent.
                         let first_row_indent =
-                            (turtle_pos.x - turtle_rect.pos.x) as f32 + pad_l as f32;
+                            (turtle_pos.x - turtle_rect.pos.x) as f32 + inline_box.get_start_padding() as f32;
                         // Must match the value the draw pass hands to the
                         // layouter so the probe shares its layout-cache entry
                         // and predicts the same row structure.
@@ -3824,6 +3988,9 @@ impl TextFlow {
                         let is_blank = |row: &LaidoutRow| row.text.chars().all(is_hangable_white_space);
                         let row0_empty = measured.rows.first().is_some_and(is_blank);
                         let has_more_rows = measured.rows.len() > 1;
+                        is_first_row_white_space = inline_box.is_start_joined
+                            && has_more_rows
+                            && measured.rows.first().is_some_and(|row| is_blank(row) && (row.newline || !row.text.is_empty()));
                         // Also measure on a fresh line (indent=0) to see if wrapping first gives
                         // row 0 some text, or, with a break opportunity before it, fits it on one row.
                         let fresh = if has_more_rows
@@ -3869,7 +4036,9 @@ impl TextFlow {
                         //       parent-heavy contexts (PortalList recycling,
                         //       many concurrent draws) so wrapped row glyphs
                         //       can fail to paint at all.
-                        needs_wrap = (row0_empty && has_text_on_fresh_line) || fits_on_fresh_line;
+                        // A part of a box stays with the part it joins, unless nothing of it fits by that part.
+                        needs_wrap = (row0_empty && has_text_on_fresh_line && !is_first_row_white_space)
+                            || (fits_on_fresh_line && !inline_box.is_start_joined);
                     }
                 }
 
@@ -3885,13 +4054,19 @@ impl TextFlow {
                     // get the configured `wrap_spacing` gap.
                     let ws = cx.turtle().wrap_spacing();
                     cx.turtle_new_line_with_spacing(ws);
+                    // A part of a box that starts a line has its own start there.
+                    inline_box.is_start_joined = false;
+                }
+                // A part of a box stays on the row of the part it joins.
+                if inline_box.is_start_joined {
+                    cx.turtle_mut().set_flow_wrap(false);
                 }
 
                 // Walk the box's left padding so the actual text glyphs
                 // start `pad_l` past the cursor — this leaves room inside
                 // the box for the visible left padding (text never sits
                 // flush with the box's rounded left edge).
-                let pad_l_rect = TextFlow::walk_margin(cx, pad_l);
+                let pad_l_rect = TextFlow::walk_margin(cx, inline_box.get_start_padding());
                 areas_tracker.track_rect(cx, pad_l_rect);
                 cx.turtle_mut().set_padding_left(old_padding_left + pad_l);
                 cx.turtle_mut().set_flow_wrap(wrap_enabled);
@@ -3909,24 +4084,75 @@ impl TextFlow {
                 }
                 layout_origin = dvec2(cx.turtle().inner_rect().pos.x, cx.turtle().pos().y);
 
-                let code_pad_h = (self.inline_code_padding.top
-                    + self.inline_code_padding.bottom
-                    + self.inline_code_margin.top
-                    + self.inline_code_margin.bottom) as f64;
+                let code_pad_h = (inline_box.padding.top
+                    + inline_box.padding.bottom
+                    + inline_box.margin.top
+                    + inline_box.margin.bottom) as f64;
                 if let Some((_, row_end)) = &mut held_run_bounds {
                     *row_end = Self::get_row_end(cx);
                 }
-                let laidout_text = self.pending_following_room.and_then(|pending| self.lay_out_run(cx, text, pending));
-                let (dt, db, areas_tracker) = (&mut self.draw_text, &mut self.draw_block, &mut self.areas_tracker);
-                let result = dt.draw_laidout_resumable_with_background(cx, text, laidout_text, |cx, mut rect, _| {
-                    let text_rect = rect;
-                    rect.pos -= self.inline_code_padding.left_top();
-                    rect.size += self.inline_code_padding.size();
+                let mut laidout_text = self.pending_following_room.and_then(|pending| self.lay_out_run(cx, text, pending));
+                // We lay the run out first to know which row is its last, which the next part of the box joins.
+                if inline_box.is_end_joined && laidout_text.is_none() {
+                    laidout_text = Some(self.draw_text.layout_resumable(cx, text));
+                }
+                let last_row_index = laidout_text.as_ref().map(|laidout_text| laidout_text.rows.len().saturating_sub(1));
+                let last_row = laidout_text.as_ref().and_then(|laidout_text| laidout_text.rows.last());
+                // The white space our last row ends with would hang if the row ended its line, so the box's own
+                // end leaves it out.
+                let last_row_white_space_width = last_row.map_or(0.0, |row| {
+                    let width_in_lpxs = get_trailing_white_space_width_in_lpxs(row) - row.hanging_width_in_lpxs;
+                    (width_in_lpxs.max(0.0) * self.draw_text.font_scale) as f64
+                });
+                let (dt, db, areas_tracker, open_box_end) =
+                    (&mut self.draw_text, &mut self.draw_block, &mut self.areas_tracker, &mut self.open_box_end);
+                // A mark colors its part of a code box.
+                let code_color = db.code_color;
+                if self.mark.value() > 0 {
+                    db.code_color = db.mark_color;
+                }
+                let mut row_index = 0;
+                let result = dt.draw_laidout_resumable_with_background(cx, text, laidout_text, |cx, text_rect, _| {
+                    // Each row has the box's padding on both sides, except where another part of the box joins it.
+                    let is_first_row = row_index == 0;
+                    let is_last_row = Some(row_index) == last_row_index;
+                    row_index += 1;
+                    let joins_start = is_first_row && inline_box.is_start_joined;
+                    let joins_end = is_last_row && inline_box.is_end_joined;
+                    let padding_left = if is_first_row { inline_box.get_start_padding() } else { inline_box.padding.left };
+                    let padding_right = if is_last_row { inline_box.get_end_padding() } else { inline_box.padding.right };
+                    let rect = Rect {
+                        pos: text_rect.pos - dvec2(padding_left, inline_box.padding.top),
+                        size: text_rect.size
+                            + dvec2(padding_left + padding_right, inline_box.padding.top + inline_box.padding.bottom),
+                    };
                     start_row(cx, rect);
+                    // The part before ours gets its own end once a row of ours doesn't join it.
+                    if let Some(open_box_end) = open_box_end.take_if(|_| !joins_start) {
+                        open_box_end.close(cx, db);
+                    }
+                    // A blank line has no box.
+                    if text_rect.size.x <= 0.0 || (is_first_row && is_first_row_white_space) {
+                        return;
+                    }
+                    db.joined_sides = vec2(joins_start as u8 as f32, joins_end as u8 as f32);
                     db.draw_abs(cx, rect);
-                    decoration.draw(cx, db, text_rect);
+                    *open_box_end = joins_end.then(|| OpenBoxEnd {
+                        area: db.draw_vars.area,
+                        joined_sides: db.joined_sides,
+                        end_growth: inline_box.padding.right - inline_box.get_end_padding() - last_row_white_space_width,
+                    });
+                    db.joined_sides = Vec2f::default();
+                    // A line spans the whole mark, so it meets the line of the text on either side without a gap.
+                    let line_rect = if inline_box.is_mark {
+                        Rect { pos: dvec2(rect.pos.x, text_rect.pos.y), size: dvec2(rect.size.x, text_rect.size.y) }
+                    } else {
+                        text_rect
+                    };
+                    decoration.draw(cx, db, line_rect);
                     areas_tracker.track_rect(cx, rect);
                 });
+                db.code_color = code_color;
 
                 // Restore the turtle's padding before walking the right
                 // side; we want the trailing pad/margin walks to advance
@@ -3940,7 +4166,7 @@ impl TextFlow {
 
                 // Walk the box's right padding so the cursor advances past
                 // the visible right edge of the box.
-                let pad_r_rect = TextFlow::walk_margin(cx, pad_r);
+                let pad_r_rect = TextFlow::walk_margin(cx, inline_box.get_end_padding());
                 areas_tracker.track_rect(cx, pad_r_rect);
 
                 // The inline_code padding/margin extends the visual rect
@@ -3948,7 +4174,7 @@ impl TextFlow {
                 // turtle. Grow used_height so the next row starts below the
                 // padded area instead of overlapping it.
                 cx.turtle_mut().allocate_height(code_pad_h);
-                let rect = TextFlow::walk_margin(cx, self.inline_code_margin.right);
+                let rect = TextFlow::walk_margin(cx, inline_box.get_end_margin());
                 areas_tracker.track_rect(cx, rect);
                 cx.turtle_mut().set_flow_wrap(wrap_enabled);
                 result
@@ -3993,23 +4219,26 @@ impl TextFlow {
                         continue;
                     }
                     let row = &laidout_text.rows[i];
-                    let space_start = row.text.trim_end_matches(is_hangable_white_space).len();
-                    let gap = row.glyphs.iter().rev()
-                        .take_while(|glyph| glyph.cluster >= space_start && glyph.cluster < row.text.len())
-                        .map(|glyph| glyph.advance_in_lpxs())
-                        .sum::<f32>();
+                    let gap = get_trailing_white_space_width_in_lpxs(row);
                     let end = row_starts.get(i + 1).map_or_else(|| cx.align_list_len(), |next| next.0);
                     self.pending_row.align = self.align;
                     self.pending_row.right = Self::get_row_end(cx);
                     self.pending_row.y = cx.turtle().pos().y;
-                    self.pending_row.spans.push(RowSpan {
+                    let mut span = RowSpan {
                         entries: start..end,
                         segment,
                         row: i,
                         end_x: rect.pos.x + rect.size.x,
                         gap: (gap * self.draw_text.font_scale) as f64,
                         trailing: ((gap - row.hanging_width_in_lpxs).max(0.0) * self.draw_text.font_scale) as f64,
-                    });
+                    };
+                    // The next part of the box goes right after this one, or on the next row, and then this one
+                    // gets its own end.
+                    if let Some(open_box_end) = self.open_box_end.as_ref().filter(|_| i + 1 == row_starts.len()) {
+                        span.end_x += open_box_end.end_growth;
+                        (span.gap, span.trailing) = (0.0, 0.0);
+                    }
+                    self.pending_row.spans.push(span);
                 }
             }
             self.line_break_before = laidout_text.line_break_before_next_run;
@@ -4035,7 +4264,7 @@ impl TextFlow {
                     self.content_truncated = true;
                 }
                 // What follows a run in a code box comes after the box's padding, not after the run's white space.
-                self.last_run_end = (self.inline_code.value() == 0).then(|| (cx.turtle().pos(), laidout_text.clone()));
+                self.last_run_end = inline_box.is_none().then(|| (cx.turtle().pos(), laidout_text.clone()));
             }
 
             // Remember the row this run ended on, so the next run can tell
@@ -4076,12 +4305,42 @@ impl TextFlow {
         Some(laidout_text)
     }
 
-    /// Adds the right margin of the code box we're in to `width_in_lpxs`, the room a run needs after it.
+    /// Adds the right margin of the code box or mark we're in to `width_in_lpxs`, the room a run needs after it.
     fn add_code_margin_end(&self, width_in_lpxs: f32) -> f32 {
-        if self.inline_code.value() > 0 && width_in_lpxs > 0.0 {
-            width_in_lpxs + (self.inline_code_margin.right / self.draw_text.font_scale.max(0.0001) as f64) as f32
+        match self.get_inline_box() {
+            Some(inline_box) if width_in_lpxs > 0.0 => {
+                width_in_lpxs + (inline_box.get_end_margin() / self.draw_text.font_scale.max(0.0001) as f64) as f32
+            }
+            _ => width_in_lpxs,
+        }
+    }
+
+    /// Returns the box that the runs we draw now go in: inline code's, or a mark's.
+    ///
+    /// Marked code stays in its code box, which the mark colors.
+    fn get_inline_box(&self) -> Option<InlineBox> {
+        let is_marked = self.mark.value() > 0;
+        if self.inline_code.value() > 0 {
+            Some(InlineBox {
+                is_mark: false,
+                padding: self.inline_code_padding,
+                margin: self.inline_code_margin,
+                is_start_joined: self.open_box_end.is_some(),
+                is_end_joined: self.is_box_shared_with_next_run,
+                // A mark keeps its padding where it joins the rest of the box.
+                join_padding: if is_marked { self.mark_padding } else { Inset::default() },
+            })
+        } else if is_marked {
+            Some(InlineBox {
+                is_mark: true,
+                padding: self.mark_padding,
+                margin: self.mark_margin,
+                is_start_joined: false,
+                is_end_joined: false,
+                join_padding: Inset::default(),
+            })
         } else {
-            width_in_lpxs
+            None
         }
     }
 
@@ -4673,7 +4932,7 @@ mod tests {
                         img := View{width: 24 height: 10}
                         pill := View{width: 40 height: 10}
                         wide := View{width: 400 height: 10}
-                        mark := mod.widgets.HighlightSpan{}
+                        highlight := mod.widgets.HighlightSpan{}
                         spoiler := mod.widgets.HighlightSpan{reason: " [Spoiler]  "}
                         probe := mod.widgets.GroundProbe{}
                     }
@@ -5123,7 +5382,7 @@ mod tests {
             "aaaa bbbb <b>cccc</b> dddd",
             "aaaa bbbb <code>cccc</code> dddd",
             "aaaa bbbb <a href='x'>cccc</a> dddd",
-            "aaaa bbbb <mark>cccc</mark> dddd",
+            "aaaa bbbb <highlight>cccc</highlight> dddd",
             "aaaa <img> bbbb <img> cccc",
         ] {
             for max_lines in [1, 2] {
@@ -5327,7 +5586,7 @@ mod tests {
         for body in [
             "aaaa bbbb <pill></pill> cccc",
             "aaaa bbbb <a href='x'>cccc dddd</a> eeee",
-            "aaaa bbbb <mark>cccc dddd</mark> eeee",
+            "aaaa bbbb <highlight>cccc dddd</highlight> eeee",
             "aaaa <spoiler>42</spoiler> bbbb",
         ] {
             for max_lines in [1, 2] {
@@ -5460,10 +5719,10 @@ mod tests {
     fn highlighted_text_keeps_its_box_inside() {
         let mut drawer = HtmlDrawer::new();
         let pad_r = drawer.html.text_flow.inline_code_padding.right;
-        // Html can't know that a `mark` draws a box, so the text before it keeps room for its text only.
+        // Html can't know that a `highlight` draws a box, so the text before it keeps room for its text only.
         for (body, highlighted) in [
-            ("foo<mark>barbazquux</mark> qux and more words here", ["barbazquux"].as_slice()),
-            ("word<mark>joined</mark> word another<mark>(paren)</mark>.", ["joined", "(paren)"].as_slice()),
+            ("foo<highlight>barbazquux</highlight> qux and more words here", ["barbazquux"].as_slice()),
+            ("word<highlight>joined</highlight> word another<highlight>(paren)</highlight>.", ["joined", "(paren)"].as_slice()),
         ] {
             for width in (100..300).map(f64::from) {
                 drawer.check_rows_end_before(body, width, width - pad_r, |text| highlighted.contains(&text));
