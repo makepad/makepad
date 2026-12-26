@@ -56,7 +56,7 @@ pub(super) struct Keyboard {
     state: *mut c_void,
     compose: *mut c_void,
     // Held keys with the KeyCode they went down with.
-    down: Vec<(u32, KeyCode)>,
+    pub down: Vec<(u32, KeyCode)>,
     pub mods: u32,
     pub repeat: Option<(u32, Instant)>,
     pub rate: i32,

@@ -655,6 +655,13 @@ extern "C" {
         group: c_int,
         level: c_int,
     ) -> KeySym;
+    pub fn XkbLookupKeySym(
+        display: *mut Display,
+        key: c_uchar,
+        state: c_uint,
+        unused_state: *mut c_uint,
+        sym: *mut KeySym,
+    ) -> c_int;
     pub fn XOpenDisplay(arg1: *const c_char) -> *mut Display;
     pub fn XConnectionNumber(arg1: *mut Display) -> c_int;
     pub fn XOpenIM(
