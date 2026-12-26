@@ -1096,7 +1096,7 @@ pub struct CxWindow {
     pub double_click_fullscreen: bool,
     /// The host window manager shows this window fullscreen (`ime::HostedFullscreen`).
     pub(crate) hosted_fullscreen: bool,
-    /// Last valid restored position and inner size, in the window system's points.
+    /// Last valid restored position, in the same units as `ScreenInfo`, and inner size in points.
     pub(crate) windowed_frame: Option<(Vec2d, Vec2d)>,
 }
 

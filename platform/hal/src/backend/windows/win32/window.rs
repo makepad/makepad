@@ -344,6 +344,22 @@ fn fit_window_pixels(s: &Shared, x: i32, y: i32, w: i32, h: i32) -> (i32, i32, i
     (fitted.x.round() as i32, fitted.y.round() as i32, fitted.w.round() as i32, fitted.h.round() as i32)
 }
 
+/// Where `geom` puts a window's top left corner. That's in the screen's own pixels, since displays of different
+/// scales share those, except for a popup: its place is in points, from its parent's client area.
+fn screen_position(geom: [f32; 4], dpi: f64, popup_parent: Option<HWND>) -> (i32, i32) {
+    let Some(parent) = popup_parent else { return (geom[0].round() as i32, geom[1].round() as i32) };
+    let mut pt = POINT { x: (geom[0] as f64 * dpi).round() as i32, y: (geom[1] as f64 * dpi).round() as i32 };
+    unsafe {
+        let _ = ClientToScreen(parent, &mut pt);
+    }
+    (pt.x, pt.y)
+}
+
+/// The pixels of the client size `geom` asks for, on a display with this scale.
+fn client_pixels(geom: [f32; 4], dpi: f64) -> (i32, i32) {
+    ((geom[2].max(1.0) as f64 * dpi).round() as i32, (geom[3].max(1.0) as f64 * dpi).round() as i32)
+}
+
 unsafe extern "system" fn dispatch_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if msg == WM_TIMER && wparam.0 == clipboard::RETRY_TIMER {
         clipboard::retry(hwnd);
@@ -445,23 +461,12 @@ fn create(s: &'static Shared, sid: u32, id: Id, kind: u32, parent: Id, geom: [f3
     let title = wide("Makepad");
     let class = wide(CLASS);
     let placed = !geom[0].is_nan() && !geom[1].is_nan();
-    let (mut w, mut h) = ((geom[2].max(1.0) as f64 * dpi).round() as i32, (geom[3].max(1.0) as f64 * dpi).round() as i32);
-    let (mut x, mut y) = (CW_USEDEFAULT, CW_USEDEFAULT);
-    if placed {
-        x = (geom[0] as f64 * dpi).round() as i32;
-        y = (geom[1] as f64 * dpi).round() as i32;
-        if should_fit_to_screens(kind) {
-            (x, y, w, h) = fit_window_pixels(s, x, y, w, h);
-        } else if let (Some(p), true) = (parent_hwnd, kind & 0xff == window_kind::POPUP) {
-            // popup positions are relative to the parent's client area
-            let mut pt = POINT { x, y };
-            unsafe {
-                let _ = ClientToScreen(p, &mut pt);
-            }
-            x = pt.x;
-            y = pt.y;
-        }
-    }
+    let (w, h) = client_pixels(geom, dpi);
+    let (x, y) = if placed {
+        screen_position(geom, dpi, parent_hwnd.filter(|_| kind & 0xff == window_kind::POPUP))
+    } else {
+        (CW_USEDEFAULT, CW_USEDEFAULT)
+    };
     let win = Rc::new(Win {
         hwnd: Cell::new(HWND(std::ptr::null_mut())),
         own: key,
@@ -519,8 +524,12 @@ fn create(s: &'static Shared, sid: u32, id: Id, kind: u32, parent: Id, geom: [f3
             let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corner as *const _ as *const _, std::mem::size_of_val(&corner) as u32);
             // a client-sized frame (WM_NCCALCSIZE below) now that the state pointer is set
             let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
-            if placed {
-                // the requested size is the client size
+            // the requested size is the client size, at the scale of the display it opened on
+            let (w, h) = client_pixels(geom, dpi_of(hwnd));
+            if placed && should_fit_to_screens(kind) {
+                let (x, y, w, h) = fit_window_pixels(s, x, y, w, h);
+                let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+            } else {
                 let _ = SetWindowPos(hwnd, None, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
             }
         }
@@ -547,7 +556,7 @@ fn create(s: &'static Shared, sid: u32, id: Id, kind: u32, parent: Id, geom: [f3
     }
 }
 
-/// Publishes the window's geometry (points) and client pixels.
+/// Publishes the window's geometry (its size in points, its place as `screen_position` takes it) and client pixels.
 fn publish_geom(w: &Win) {
     let hwnd = w.hwnd.get();
     let dpi = dpi_of(hwnd);
@@ -573,7 +582,7 @@ fn publish_geom(w: &Win) {
             window_state::RESTORE
         }
     };
-    let (mut x, mut y) = (outer.left as f64 / dpi, outer.top as f64 / dpi);
+    let (mut x, mut y) = (outer.left as f64, outer.top as f64);
     if let (true, Some(parent)) = (w.popup(), w.parent.and_then(find)) {
         let mut pt = POINT { x: outer.left, y: outer.top };
         unsafe {
@@ -627,22 +636,15 @@ fn command(s: &'static Shared, sid: u32, cmd: OsCmd) {
             if let Some(w) = target(id) {
                 let hwnd = w.hwnd.get();
                 let dpi = w.dpi.get();
-                let (mut cw, mut ch) = ((geom[2] as f64 * dpi).round() as i32, (geom[3] as f64 * dpi).round() as i32);
+                let (mut cw, mut ch) = client_pixels(geom, dpi);
                 let fit = should_fit_to_screens(w.kind) && !w.fullscreen.get() && !w.maximized() && unsafe { !IsIconic(hwnd).as_bool() };
                 let mut move_window = !geom[0].is_nan() && !geom[1].is_nan();
                 let (mut x, mut y) = (0, 0);
                 if move_window {
-                    x = (geom[0] as f64 * dpi).round() as i32;
-                    y = (geom[1] as f64 * dpi).round() as i32;
+                    let parent = w.parent.filter(|_| w.popup()).and_then(find);
+                    (x, y) = screen_position(geom, dpi, parent.map(|p| p.hwnd.get()));
                     if fit {
                         (x, y, cw, ch) = fit_window_pixels(s, x, y, cw, ch);
-                    } else if let (true, Some(p)) = (w.popup(), w.parent.and_then(find)) {
-                        let mut pt = POINT { x, y };
-                        unsafe {
-                            let _ = ClientToScreen(p.hwnd.get(), &mut pt);
-                        }
-                        x = pt.x;
-                        y = pt.y;
                     }
                 } else if fit {
                     let mut current = RECT::default();

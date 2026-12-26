@@ -1939,7 +1939,8 @@ pub fn set_menu_bar_app(on: bool) {
 }
 
 /// A display: its extent and what is left of it after the menu bar and Dock, as x, y, w, h in the
-/// window system's global points (macOS: bottom-left origin, the space window frames are in).
+/// window system's global units: pixels on Windows and X11, points elsewhere (macOS: bottom-left
+/// origin, the space window frames are in).
 #[relax_api(plain)]
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
