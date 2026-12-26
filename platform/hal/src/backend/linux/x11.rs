@@ -1066,6 +1066,10 @@ impl App {
             }
             return;
         }
+        // Alt starts shortcuts too, so it types nothing (AltGr is another modifier)
+        if modifiers & raw::MOD_ALT != 0 {
+            return;
+        }
         let mut bytes = Vec::<u8>::new();
         if let Some(ic) = w.ic {
             bytes.resize(64, 0);

@@ -1639,6 +1639,8 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
                 return LRESULT(0);
             }
         }
+        // Windows opens the window's system menu for Alt+Space
+        WM_SYSCHAR if wparam.0 == b' ' as usize => {}
         WM_CHAR | WM_SYSCHAR => {
             let unit = wparam.0 as u16;
             // UTF-16 assembly: a high surrogate waits for its low half
@@ -1653,9 +1655,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
                 String::from_utf16(&[unit]).ok()
             };
             if let Some(text) = text.filter(|t| t.chars().next().is_some_and(|c| c >= ' ' && c != '\u{7f}')) {
-                // chords with Control/Alt type nothing (the app reads them as keys)
+                // chords with Control/Alt type nothing (the app reads them as keys), but AltGr is both at once
                 let mods = modifiers();
-                if mods & input::MOD_CONTROL == 0 || mods & input::MOD_ALT != 0 {
+                if (mods & input::MOD_CONTROL != 0) == (mods & input::MOD_ALT != 0) {
                     w.push(|q, id| q.text(id, input::text::TYPED, text.as_bytes(), 0));
                 }
             }
