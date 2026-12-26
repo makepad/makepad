@@ -1989,15 +1989,14 @@ impl RichTextEditor {
         if text.is_empty() {
             return;
         }
-        let flat = tf.text_len();
-        tf.draw_text(cx, text);
-        let flat_len = tf.text_len().saturating_sub(flat);
+        // The line breaks that end a code block's piece go before the next piece in the flow's text.
+        let drawn = tf.draw_text_range(cx, text).unwrap_or(text.len()..text.len());
         map.push(Piece {
             block,
             byte,
-            len: text.len(),
-            flat,
-            flat_len,
+            len: drawn.end,
+            flat: tf.text_len() - drawn.len(),
+            flat_len: drawn.len(),
         });
     }
 
@@ -2008,6 +2007,7 @@ impl RichTextEditor {
         caret_rect: &mut Option<Rect>,
         style: &DrawStyle,
     ) {
+        tf.start_pending_code_lines(cx);
         let size = *tf.font_sizes.last().unwrap_or(&tf.font_size) as f64;
         let height = size * style.caret_height;
         let rect = draw_caret.draw_walk(cx, Walk::fixed(style.caret_width, height));

@@ -295,6 +295,17 @@ fn find_line_break_after_run(
     inputs: TextAfterRunInputs<'static>,
     text_after_run_cache: &mut TextAfterRunCache,
 ) -> LineBreakAfterRun {
+    // A code block keeps the line breaks a run ends with, so what follows it starts a new line,
+    // and nothing has to stay with it.
+    if inputs.stacks.is_in_code_block && text.ends_with(['\n', '\r']) {
+        let line_break_after_run = LineBreakAfterRun {
+            line_break_after: FollowingContext::END_OF_TEXT,
+            trailing_glue_width_in_lpxs: 0.0,
+            is_trailing_glue_in_inline_code: false,
+        };
+        text_after_run_cache.insert(node_index, CachedTextAfterRun::new(inputs, Some(line_break_after_run)));
+        return line_break_after_run;
+    }
     let mut line_break_before = inputs.line_break_before_run;
     line_break_before.append(trim_trailing_line_breaks(text));
     let text_after = FollowingText::new(
@@ -685,6 +696,10 @@ fn find_following_room(
     inputs: &TextAfterRunInputs<'_>,
     collapsed_details_end: Option<usize>,
 ) -> f32 {
+    // A code block keeps the line breaks that runs end with, which cut the line once more of the block follows.
+    // `tf` holds the run's own until then.
+    let mut is_after_code_line_break = tf.has_pending_code_line_breaks();
+    let mut is_cut_by_code_line_break = false;
     let has_template = |template| tf.has_template(template);
     let mut following_text =
         FollowingText::new(doc, node_index, inputs.stacks.reborrow(), inputs.is_in_table, has_template);
@@ -697,13 +712,18 @@ fn find_following_room(
     let mut unit_room_in_lpxs = None;
     let mut is_after_inline_code = false;
     let mut piece_index = 0;
-    loop {
+    'line: loop {
         while let Some(piece) = following_text.get_piece(piece_index) {
             piece_index += 1;
             // Html draws a run without the line breaks it ends with.
             let is_run_end = following_text.get_piece(piece_index).is_none_or(|next| next.is_run_start);
-            let text = piece.get_text(doc);
-            let text = if is_run_end { trim_trailing_line_breaks(text) } else { text };
+            let untrimmed_text = piece.get_text(doc);
+            let text = if is_run_end { trim_trailing_line_breaks(untrimmed_text) } else { untrimmed_text };
+            if is_after_code_line_break && !text.is_empty() {
+                is_cut_by_code_line_break = true;
+                break 'line;
+            }
+            is_after_code_line_break |= inputs.stacks.is_in_code_block && text.len() < untrimmed_text.len();
             if text.is_empty() {
                 continue;
             }
@@ -799,8 +819,14 @@ fn find_following_room(
             stacks.bold = stacks.bold.saturating_sub(1);
             following_text = FollowingText::new(doc, line_end_index, stacks, inputs.is_in_table, has_template);
             line_break_before = PrecedingContext::PARAGRAPH_START;
+            is_after_code_line_break = false;
             piece_index = 0;
             continue;
+        }
+        // A widget after a code block's line breaks starts the next line.
+        if is_after_code_line_break {
+            is_cut_by_code_line_break = true;
+            break;
         }
         // We can't measure a widget, so it needs room for the ellipsis where it starts, in case it doesn't fit.
         let grapheme_room_in_lpxs = grapheme_room_in_lpxs.unwrap_or_else(|| {
@@ -810,8 +836,8 @@ fn find_following_room(
     }
     // The line ends here, so what follows it gets cut unless it fits.
     let line_end_index = following_text.node.index;
-    let is_followed_by_more_lines =
-        !following_text.node.done() && has_lines_after(doc, line_end_index, collapsed_details_end, has_template);
+    let is_followed_by_more_lines = is_cut_by_code_line_break
+        || (!following_text.node.done() && has_lines_after(doc, line_end_index, collapsed_details_end, has_template));
     let rest_width_in_lpxs = if is_followed_by_more_lines { f32::INFINITY } else { visible_width_in_lpxs };
     let next_room_in_lpxs = grapheme_room_in_lpxs.map_or(f32::INFINITY, |grapheme_room| {
         grapheme_room.max(unit_room_in_lpxs.unwrap_or(visible_width_in_lpxs))
