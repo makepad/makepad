@@ -6,7 +6,7 @@ mod sys;
 mod touch;
 mod xim;
 
-use super::{input, io, lock, log_enabled, Key, Op, OsCmd, Protocol, Shared, Shell};
+use super::{frame_period, input, io, lock, log_enabled, pick_frame_start, Key, Op, OsCmd, Protocol, Shared, Shell};
 use crate::types::{
     native_appearance,
     input as raw, open_flags, pointer_lock, window_kind, window_state, window_style,
@@ -14,7 +14,7 @@ use crate::types::{
 use std::collections::HashMap;
 use std::ffi::{c_int, c_long, c_ulong, c_void, CStr};
 use std::ptr;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use sys as x;
 
 relax_api::option_layouts! {
@@ -81,11 +81,6 @@ pub(super) struct App {
     randr: Option<randr::Randr>,
     /// the CRTCs as of the last RandR event, for each window's refresh rate
     crtcs: Vec<randr::Crtc>,
-}
-
-/// The time between two frames of a display that refreshes `refresh` times a second.
-fn frame_period(refresh: f32) -> Duration {
-    Duration::try_from_secs_f64(1.0 / refresh as f64).unwrap_or(Duration::from_nanos(16_666_667))
 }
 
 impl App {
@@ -1673,7 +1668,7 @@ impl Shell for App {
                             w.frame = Some(
                                 w.last_frame
                                     .checked_add(frame_period(w.refresh))
-                                    .map_or_else(Instant::now, |due| due.max(Instant::now())),
+                                    .unwrap_or_else(Instant::now),
                             );
                         }
                     } else {
@@ -1821,9 +1816,9 @@ impl Shell for App {
         self.selection.tick(self.shared);
         let now = Instant::now();
         for w in self.windows.values_mut().filter(|w| !w.closed && w.mapped) {
-            if w.frame.is_some_and(|due| due <= now) {
+            if let Some(due) = w.frame.filter(|due| *due <= now) {
                 w.frame = None;
-                w.last_frame = now;
+                w.last_frame = pick_frame_start(due, w.refresh);
                 self.shared.push(w.recipient, |q, id| {
                     q.frame_ready(id, crate::clock_ns().saturating_add(frame_period(w.refresh).as_nanos() as u64))
                 });

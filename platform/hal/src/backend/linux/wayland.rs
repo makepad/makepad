@@ -6,13 +6,13 @@ mod selection;
 mod shadow;
 use constraints::{LockedPointer, PointerConstraints, RelativeManager, RelativePointer};
 
-use super::{input as common, io, lock, log_enabled, Key, Op, OsCmd, Protocol, Shared, Shell};
+use super::{frame_period, input as common, io, lock, log_enabled, pick_frame_start, Key, Op, OsCmd, Protocol, Shared, Shell};
 use crate::types::{input as raw, open_flags, pointer_lock, window_kind, window_state};
 use std::collections::{HashMap, HashSet};
 use std::os::fd::{AsFd, AsRawFd};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use wayland_client::{
     delegate_noop, protocol::*, Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum,
 };
@@ -548,14 +548,14 @@ impl State {
             q.geom(id, w.geom[0], w.geom[1], w.geom[2], w.geom[3], dpi, w.state);
         });
     }
-    fn frame_ready(&mut self, key: Key, next_ns: u64, reason: &str) {
+    fn frame_ready(&mut self, key: Key, due: Instant, next_ns: u64, reason: &str) {
         self.frame_timers.remove(&key);
         let Some(w) = self.windows.get_mut(&key).filter(|w| w.configured && !w.closed)
         else {
             return;
         };
         w.want_frame = false;
-        w.last_frame = Instant::now();
+        w.last_frame = pick_frame_start(due, w.refresh);
         if log_enabled() {
             eprintln!("[hal-wayland] FrameReady key={key:?} recipient={:?} reason={reason} next_ns={next_ns}; queued to session", w.recipient);
         }
@@ -583,9 +583,7 @@ impl State {
             }
             return;
         }
-        let due = *self.frame_timers.entry(key).or_insert_with(|| {
-            (w.last_frame + Duration::from_secs_f64(1.0 / w.refresh as f64)).max(Instant::now())
-        });
+        let due = *self.frame_timers.entry(key).or_insert_with(|| w.last_frame + frame_period(w.refresh));
         if log_enabled() {
             eprintln!("[hal-wayland] FrameRequest key={key:?}: FrameReady in {:?}", due.saturating_duration_since(Instant::now()));
         }
@@ -597,15 +595,15 @@ impl State {
         let now = Instant::now();
         let due: Vec<_> = self.frame_timers
             .iter()
-            .filter_map(|(key, when)| (*when <= now).then_some(*key))
+            .filter_map(|(key, when)| (*when <= now).then_some((*key, *when)))
             .collect();
-        for key in due {
+        for (key, when) in due {
             if self.windows.get(&key).is_some_and(Window::frame_held) {
                 self.frame_timers.remove(&key);
                 continue;
             }
-            let next_ns = self.windows.get(&key).map_or(0, |w| crate::clock_ns() + (1e9 / w.refresh as f64) as u64);
-            self.frame_ready(key, next_ns, "refresh timer");
+            let next_ns = self.windows.get(&key).map_or(0, |w| crate::clock_ns() + frame_period(w.refresh).as_nanos() as u64);
+            self.frame_ready(key, when, next_ns, "refresh timer");
         }
     }
     fn close(&mut self, key: Key, notify: bool, reason: &str) {
@@ -1389,8 +1387,9 @@ impl Dispatch<wl_callback::WlCallback, (Key, u64)> for State {
             };
             // A newer present's callback is still outstanding when this one is stale.
             let shown = w.callbacks.waiting.compare_exchange(present, 0, Ordering::AcqRel, Ordering::Acquire).is_ok();
-            if shown && w.want_frame {
-                s.frame(key);
+            if shown && w.want_frame && !w.frame_held() {
+                let next_ns = crate::clock_ns() + frame_period(w.refresh).as_nanos() as u64;
+                s.frame_ready(key, Instant::now(), next_ns, "frame callback");
             }
         }
     }
@@ -1531,7 +1530,7 @@ impl Dispatch<xdg_surface::XdgSurface, Key> for State {
             let want = w.want_frame;
             s.publish(*key);
             if first {
-                s.frame_ready(*key, 0, "first configure; no frame callback required");
+                s.frame_ready(*key, Instant::now(), 0, "first configure; no frame callback required");
             } else if want {
                 s.frame(*key);
             }
