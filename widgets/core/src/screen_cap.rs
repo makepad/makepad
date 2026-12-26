@@ -1,7 +1,8 @@
 //! ScreenCap — CTRL+F10 records the window to an mp4, picture and sound.
 //!
-//! The hotkey works in every app, shipped or not; an app that wants its own
-//! recording key as well calls [`ScreenCap::toggle`].
+//! The keys work while an app is being developed
+//! (`makepad_platform::devtools::developing`), and are the app's own otherwise.
+//! An app that wants its own recording key calls [`ScreenCap::toggle`].
 //!
 //! One widget, hardcoded into [`crate::window::Window`] the way the tweaker
 //! and the nav control are, so every Makepad app can record itself without
@@ -70,6 +71,7 @@ use crate::makepad_draw::audio::AudioBuffer;
 use crate::{makepad_derive_widget::*, makepad_draw::*, widget::*};
 
 use makepad_platform::audio_output_tap::{add_audio_output_tap, remove_audio_output_tap};
+use makepad_platform::devtools;
 use makepad_platform::screen_capture::{
     add_screen_capture, remove_screen_capture, FrameCapture, ScreenCaptureOptions,
 };
@@ -713,7 +715,7 @@ impl Widget for ScreenCap {
     }
 
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, _scope: &mut Scope) {
-        if let Event::KeyDown(ke) = event {
+        if let (Event::KeyDown(ke), true) = (event, devtools::developing()) {
             // Shift+F10 toggles the in-window live annotation overlay (draw on
             // the UI and iterate live with AI or file an annotated issue). Seen
             // first so a hotkey set up without Ctrl never takes it for recording.
@@ -722,8 +724,6 @@ impl Widget for ScreenCap {
             // Alt+F10 starts/stops an instant issue video report directly.
             } else if is_report_key(ke.key_code, &ke.modifiers, ke.is_repeat) {
                 self.toggle_report(cx);
-            // Every Makepad app can record itself: the hotkey needs no dev
-            // overlays.
             } else if ke.key_code == self.hotkey
                 && ke.modifiers.control == self.hotkey_ctrl
                 && !ke.is_repeat

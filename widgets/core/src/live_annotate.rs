@@ -2,7 +2,8 @@
 //! AI status & steering popover anchored under the top-right JIT orb.
 //!
 //! Works in every Makepad app without any per-app wiring, embedded in
-//! [`crate::window::Window`] alongside [`crate::screen_cap::ScreenCap`].
+//! [`crate::window::Window`] alongside [`crate::screen_cap::ScreenCap`], but only
+//! while the app is being developed (`makepad_platform::devtools::developing`).
 //!
 //! - Zero idle overhead: when closed and the AI popover is closed, no draw calls
 //!   are emitted, no pointer/key events are intercepted, and no UI timers or
