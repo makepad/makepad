@@ -25,8 +25,7 @@ import android.os.SystemClock;
  * </pre>
  *
  * Not exported, it receives what the app itself sends (its notifications' and alarms'
- * `PendingIntent`s). Export it only for broadcasts other apps send; any app can then reach every
- * action it declares, and the handlers must treat each intent as untrusted input.
+ * `PendingIntent`s). What other apps send goes to {@link MakepadExportedReceiver}.
  */
 public class MakepadReceiver extends BroadcastReceiver {
     @Override

@@ -1,4 +1,5 @@
 mod compile;
+mod manifest_merge;
 mod sdk;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -358,6 +359,37 @@ Custom AndroidManifest:\n\
   Play Store). Tokens replaced: {package_id}, {label}, {class_name},\n\
   {min_sdk_version}, {target_sdk_version}, {version_code}, {version_name},\n\
   {debuggable}.\n\
+\n\
+Manifest entries from crates:\n\
+  The app and any crate it links can declare what they need in their Cargo.toml,\n\
+  and cargo-makepad adds what the manifest (built-in or custom) doesn't have yet:\n\
+    [package.metadata.android-manifest]\n\
+    uses-permissions = [\"android.permission.POST_NOTIFICATIONS\"]\n\
+    toolkit-components = [\"exported-intent-receiver\", \"keep-alive-service\", \"bind-service\"]\n\
+    exported-receiver-actions = [\"org.example.MESSAGE\"]\n\
+    bind-service-actions = [\"org.example.BIND\"]\n\
+    query-intent-actions = [\"org.example.REGISTER\"]\n\
+    query-packages = [\"org.example.app\"]\n\
+    deep-links = [\"myapp:\", \"https://example.org/share\"]\n\
+    app-links = [\"https://example.org/app\"]\n\
+\n\
+  toolkit-components are makepad's own. They pass intents and jobs to the Rust\n\
+  handlers registered in makepad-android-state:\n\
+    intent-receiver           broadcasts from the app itself, like a notification's button\n\
+    intent-activity           intents that must start an activity, like a notification's tap\n\
+    job-service               the app's scheduled jobs\n\
+    keep-alive-service        keeps the app running for the work a broadcast starts\n\
+    exported-intent-receiver  the exported-receiver-actions, from any app\n\
+    cloud-messaging-receiver  Firebase Cloud Messaging, only from Google Play services\n\
+    bind-service              apps bind it with a bind-service-action to raise this app to\n\
+                              their priority. No permission guards it, so any app can do\n\
+                              that, or crash this one through startForegroundService().\n\
+\n\
+  query-intent-actions and query-packages make apps with those actions or names\n\
+  visible to this one (<queries>).\n\
+  deep-links open in the app's launcher activity, as Event::AppOpen. Each is a scheme,\n\
+  or a scheme and host (`*.` for subdomains) with an optional path prefix. app-links\n\
+  are the web ones that Android verifies with the host's assetlinks.json.\n\
 \n\
 build-aab signing options (defaults: bundled debug.keystore — Play Store will reject):\n\
   --keystore=<path>                       JKS/PKCS12 keystore file (alias auto-discovered\n\
