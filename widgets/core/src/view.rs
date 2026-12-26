@@ -166,8 +166,8 @@ pub struct View {
     /// This view was shown at its last event (see `held_events`).
     #[rust]
     was_shown: bool,
-    /// The pointer was over this view at the last mouse move, so the move that leaves still
-    /// reaches its children (their hover-outs). See `mouse_move_passes_by`.
+    /// The last mouse move was over this view or gave a child the hover, so the move that leaves
+    /// still reaches its children (their hover-outs). See `mouse_move_passes_by`.
     #[rust]
     pointer_was_inside: bool,
     /// A mouse press began over this view and a button is still down: the drag keeps its moves.
@@ -527,7 +527,7 @@ impl View {
     fn mouse_move_passes_by(&mut self, cx: &mut Cx, event: &Event) -> bool {
         match event {
             Event::MouseDown(e) => {
-                self.mouse_down_inside |= self.area.is_valid(cx) && self.area.clipped_rect(cx).contains(e.abs);
+                self.mouse_down_inside |= self.is_pointer_over(cx, e.abs);
                 false
             }
             Event::WindowLostFocus(_) => {
@@ -541,7 +541,7 @@ impl View {
                 if !self.area.is_valid(cx) {
                     return false;
                 }
-                let inside = self.area.clipped_rect(cx).contains(e.abs);
+                let inside = self.is_pointer_over(cx, e.abs);
                 let was_inside = self.pointer_was_inside;
                 if !cx.is_mouse_pointer_locked() {
                     self.pointer_was_inside = inside;
@@ -552,6 +552,12 @@ impl View {
             }
             _ => false,
         }
+    }
+
+    /// Whether the pointer is over this view or its scroll bars, which `bars_outside_view`
+    /// draws beside it.
+    fn is_pointer_over(&self, cx: &Cx, abs: Vec2d) -> bool {
+        self.pointer_areas().iter().any(|area| area.is_valid(cx) && area.clipped_rect(cx).contains(abs))
     }
 
     fn selection_separator(&self) -> &'static str {
@@ -1244,6 +1250,7 @@ impl Widget for View {
         if self.mouse_move_passes_by(cx, event) {
             return;
         }
+        let claimed_before = event.pointer_claimed_area();
 
         let uid = self.widget_uid();
         if self.animator_handle_event(cx, event).must_redraw() {
@@ -1444,6 +1451,13 @@ impl Widget for View {
                 }
                 _ => (),
             }
+        }
+
+        // A press or a move that a child took, even just outside this view in the child's hit margin,
+        // gave it the hover, so it needs the next move too.
+        if event.pointer_claimed_area() != claimed_before {
+            self.pointer_was_inside = true;
+            self.mouse_down_inside |= matches!(event, Event::MouseDown(_));
         }
 
         // Hidden, it gets the next frame if it asked for one just now.
