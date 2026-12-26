@@ -21,6 +21,8 @@ struct Generator {
     nullable: BTreeSet<String>,
     /// functions resolved at run time (an export newer than the oldest supported system)
     dynamic: BTreeSet<String>,
+    /// libraries that some editions of Windows lack: their functions are looked up on first use
+    delayed: BTreeSet<String>,
     module: Option<String>,
     existing: BTreeSet<String>,
 }
@@ -100,6 +102,7 @@ impl Generator {
             thread_safe_callbacks: BTreeSet::new(),
             nullable: BTreeSet::new(),
             dynamic: BTreeSet::new(),
+            delayed: BTreeSet::new(),
             module: None,
             existing: BTreeSet::new(),
         };
@@ -649,17 +652,21 @@ impl Generator {
             fail(&(String::from("missing import library: ") + n));
         }
         let dll = module.strip_suffix(".dll").unwrap_or(&module);
-        out.push_str("mod import_");
-        out.push_str(n);
-        out.push_str(" { #[link(name = ");
-        out.push_str(&rust_string(dll));
-        out.push_str(", kind = \"raw-dylib\")] extern \"system\" { #[link_name = ");
-        out.push_str(&rust_string(&entry));
-        out.push_str("] pub fn call(");
-        self.params_abi(f, &m, out, false);
-        out.push_str(") -> ");
-        out.push_str(&self.return_abi(&m.ret));
-        out.push_str("; } }\n");
+        let entry = rust_string(&entry);
+        let ret = self.return_abi(&m.ret);
+        let mut params = String::new();
+        self.params_abi(f, &m, &mut params, false);
+        if self.delayed.contains(dll) {
+            if ret != "crate::core::HRESULT" {
+                fail(&(String::from("only an HRESULT can tell that a delayed library is missing: ") + n));
+            }
+            let library = rust_string(&module);
+            let args = m.params.iter().map(|p| ident(&p.name)).collect::<Vec<_>>().join(",");
+            out.push_str(&format!("mod import_{n} {{ static EXPORT: crate::core::DelayedExport = crate::core::DelayedExport::new({library}, c{entry}); pub unsafe extern \"system\" fn call({params}) -> {ret} {{ match EXPORT.get() {{ Ok(call__) => ::core::mem::transmute::<_, unsafe extern \"system\" fn({params}) -> {ret}>(call__)({args}), Err(hr__) => hr__ }} }} }}\n"));
+        } else {
+            let library = rust_string(dll);
+            out.push_str(&format!("mod import_{n} {{ #[link(name = {library}, kind = \"raw-dylib\")] extern \"system\" {{ #[link_name = {entry}] pub fn call({params}) -> {ret}; }} }}\n"));
+        }
         out.push_str("pub use import_");
         out.push_str(n);
         out.push_str("::call as ");
@@ -1272,6 +1279,8 @@ fn run_with(args: Vec<String>, additive: bool) {
         } else if let Some(name) = line.strip_prefix("dynamic ") {
             g.dynamic.insert(name.to_string());
             g.require(name);
+        } else if let Some(library) = line.strip_prefix("delayed ") {
+            g.delayed.insert(library.to_string());
         } else if let Some(name) = line.strip_prefix("nullable ") {
             g.nullable.insert(name.to_string());
         } else if line.starts_with("winrt ") {

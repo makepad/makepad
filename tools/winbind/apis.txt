@@ -4,6 +4,10 @@ module process
 module session
 module composition
 module system_web_view
+# Windows N editions come without Media Foundation, and an import of it would keep every app from starting.
+delayed MF
+delayed MFPlat
+delayed MFReadWrite
 Windows.Win32.Devices.FunctionDiscovery.PKEY_Device_FriendlyName
 Windows.Win32.Devices.HumanInterfaceDevice.DI8DEVCLASS_GAMECTRL
 Windows.Win32.Devices.HumanInterfaceDevice.DI8DEVTYPE_DRIVING

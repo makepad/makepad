@@ -574,3 +574,40 @@ pub unsafe fn activate(class: &str) -> Result<crate::Win32::System::WinRT::IInsp
         name.as_raw(),
     ))
 }
+
+/// A function of a library that some editions of Windows lack, looked up on its first call.
+pub struct DelayedExport {
+    library: &'static str,
+    export: &'static ::core::ffi::CStr,
+    entry: std::sync::OnceLock<Result<unsafe extern "system" fn() -> isize, HRESULT>>,
+}
+impl DelayedExport {
+    pub const fn new(library: &'static str, export: &'static ::core::ffi::CStr) -> Self {
+        Self {
+            library,
+            export,
+            entry: std::sync::OnceLock::new(),
+        }
+    }
+    pub fn get(&self) -> Result<unsafe extern "system" fn() -> isize, HRESULT> {
+        let entry = *self.entry.get_or_init(|| {
+            let library: Vec<u16> = self.library.encode_utf16().chain(Some(0)).collect();
+            // SAFETY: both names end with a NUL, and the library stays loaded
+            unsafe {
+                let module = crate::Win32::System::LibraryLoader::LoadLibraryExW(
+                    PCWSTR(library.as_ptr()),
+                    None,
+                    // LOAD_LIBRARY_SEARCH_SYSTEM32
+                    crate::Win32::System::LibraryLoader::LOAD_LIBRARY_FLAGS(0x800),
+                )?;
+                crate::Win32::System::LibraryLoader::GetProcAddress(
+                    module,
+                    PCSTR(self.export.as_ptr().cast()),
+                )
+                .ok_or_else(HRESULT::from_thread)
+            }
+        });
+        // a last error of 0 would read as success
+        entry.map_err(|hr| if hr.is_ok() { HRESULT::empty() } else { hr })
+    }
+}
