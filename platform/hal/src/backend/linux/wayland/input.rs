@@ -652,7 +652,15 @@ fn resize_edge(w: &Window, pos: [f64; 2]) -> Option<xdg_toplevel::ResizeEdge> {
     if !w.csd || w.state != window_state::RESTORE {
         return None;
     }
+    // The shadow around the window resizes it already, so the widgets at the edges keep their clicks.
+    if w.shadow.as_ref().is_some_and(|s| s.is_visible()) {
+        return None;
+    }
     let [x, y] = pos;
+    let buttons = w.caption_buttons();
+    if x >= buttons[0] && x < buttons[0] + buttons[2] && y >= buttons[1] && y < buttons[1] + buttons[3] {
+        return None;
+    }
     let [width, height] = [w.geom[2], w.geom[3]];
     let left = x < 5.0 && w.edges & 1 == 0;
     let right = x >= width - 5.0 && w.edges & 4 == 0;

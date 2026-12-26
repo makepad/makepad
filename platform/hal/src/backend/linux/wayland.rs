@@ -92,6 +92,14 @@ impl Window {
     fn frame_held(&self) -> bool {
         self.suspended || self.callbacks.waiting.load(Ordering::Acquire) != 0
     }
+    /// The rectangle of the caption buttons the app draws, all zero without them. CSD buttons
+    /// remain app-drawn in fullscreen too, so Cx can keep them at the top right when the UI zooms.
+    fn caption_buttons(&self) -> [f64; 4] {
+        if !self.csd || !self.buttons || (self.chromeless_max && self.state == window_state::MAXIMIZE) {
+            return [0.0; 4];
+        }
+        [(self.geom[2] - 138.0).max(0.0), 0.0, 138.0, 29.0]
+    }
 }
 /// A window's `wl_surface.frame` pacing, shared with the render thread through its present hook.
 struct FrameCallbacks {
@@ -526,25 +534,12 @@ impl State {
             ],
             w.configured,
         );
-        // CSD buttons remain app-drawn in fullscreen too; their hit rectangle must survive
-        // a configure so Cx can keep it at the top right when the UI zooms.
-        let buttons = w.csd && w.buttons && !(w.chromeless_max && w.state == window_state::MAXIMIZE);
+        let [x, y, width, height] = w.caption_buttons();
         self.shared.push(w.recipient, |q, id| {
             if display_changed {
                 q.display(id, dpi, refresh);
             }
-            q.chrome(
-                id,
-                if buttons {
-                    (w.geom[2] - 138.0).max(0.0)
-                } else {
-                    0.0
-                },
-                0.0,
-                if buttons { 138.0 } else { 0.0 },
-                if buttons { 29.0 } else { 0.0 },
-                false,
-            );
+            q.chrome(id, x, y, width, height, false);
             q.geom(id, w.geom[0], w.geom[1], w.geom[2], w.geom[3], dpi, w.state);
         });
     }
