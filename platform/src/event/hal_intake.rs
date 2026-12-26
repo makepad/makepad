@@ -1408,7 +1408,7 @@ impl Cx {
     }
 
     /// The window's geometry as the HAL reports it: the same bookkeeping macOS did when Cocoa
-    /// told it (dpi override, layout size, redraw on a size or dpi change).
+    /// told it (dpi override, layout size, redraw on a size, dpi or window button change).
     pub(crate) fn hal_window_geom(&mut self, window_id: WindowId, position: Vec2d, inner_size: Vec2d, dpi: f64, state: u32) {
         if !self.windows.is_valid(window_id) {
             return;
@@ -1444,7 +1444,8 @@ impl Cx {
         let mut new_geom = window.native_window_geom_to_layout(new_geom);
         new_geom.safe_area_insets = window.native_safe_area_insets_to_layout(safe);
         window.window_geom = new_geom.clone();
-        if first || old_geom.dpi_factor != new_geom.dpi_factor || old_geom.inner_size != new_geom.inner_size {
+        if first || old_geom.dpi_factor != new_geom.dpi_factor || old_geom.inner_size != new_geom.inner_size
+            || old_geom.window_chrome_buttons != new_geom.window_chrome_buttons {
             if let Some(main_pass_id) = self.windows[window_id].main_pass_id {
                 self.redraw_pass_and_child_passes(main_pass_id);
             }
