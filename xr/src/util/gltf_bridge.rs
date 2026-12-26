@@ -536,7 +536,7 @@ fn request_material_textures(
                 textures[texture_index] = load_image_from_cache(cx, &key);
             }
             Ok(AsyncLoadResult::Loading(_, _)) => {}
-            Err(ImageError::UnsupportedFormat) => {
+            Err(ImageError::UnsupportedFormat | ImageError::DecodeFailed(_)) => {
                 // Keep texture empty and continue with factor-only shading.
             }
             Err(err) => {

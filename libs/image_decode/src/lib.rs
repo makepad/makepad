@@ -16,6 +16,7 @@ use makepad_zune_qoi::QoiDecoder;
 use std::error::Error;
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 pub use makepad_gif::DecodingError as GifDecodeErrors;
 pub use makepad_webp::DecodingError as WebpDecodeErrors;
@@ -85,8 +86,8 @@ impl Limits {
         self.max_decoded_bytes / IMAGE_RGBA_BYTES_PER_PIXEL
     }
 
-    /// `width * height`, or `DimensionsTooLarge` when a side is 0 or past `max_dimension`, or the
-    /// RGBA bytes past `max_decoded_bytes`.
+    /// `width * height`, or `EmptyData` when a side is 0, or `DimensionsTooLarge` when one is past
+    /// `max_dimension` or the RGBA bytes are past `max_decoded_bytes`.
     pub fn checked_pixel_count(&self, width: usize, height: usize) -> Result<usize, ImageError> {
         if width > self.max_dimension || height > self.max_dimension {
             return Err(ImageError::DimensionsTooLarge { width, height });
@@ -117,6 +118,8 @@ pub enum ImageError {
     UnsupportedFormat,
     Http(String),
     Worker(String),
+    /// It couldn't be decoded before, for the given reason, so we didn't try again.
+    DecodeFailed(Arc<ImageError>),
 }
 
 impl Error for ImageError {}
@@ -185,10 +188,10 @@ fn huffman_index(counts: &[usize], mut bit: impl FnMut() -> Option<usize>) -> Op
     None
 }
 
-/// The decoders' own ceiling. A caller's tighter [`Limits`] refuses a picture right after its
-/// headers, before any pixel buffer, as `DimensionsTooLarge` in every format.
+/// The decoders' own size limits are off, since they'd only answer with a text. Our [`Limits`] refuse
+/// a picture right after its headers, before any pixel buffer, as `DimensionsTooLarge` in every format.
 fn decoder_options() -> DecoderOptions {
-    DecoderOptions::default().set_max_width(MAX_IMAGE_DIMENSION).set_max_height(MAX_IMAGE_DIMENSION)
+    DecoderOptions::default().set_max_width(usize::MAX).set_max_height(usize::MAX)
 }
 
 fn png_decoder_options() -> DecoderOptions {
@@ -202,7 +205,10 @@ pub fn checked_rgba_byte_len(pixel_count: usize, max_decoded_bytes: usize) -> Op
 /// Validates `width`/`height` against the supplied decoded-byte policy and
 /// returns `width * height`, rejecting invalid dimensions before allocation.
 pub fn checked_pixel_count_with_limit(width: usize, height: usize, max_decoded_bytes: usize) -> Result<usize, ImageError> {
-    if width == 0 || height == 0 || width > MAX_IMAGE_DIMENSION || height > MAX_IMAGE_DIMENSION {
+    if width == 0 || height == 0 {
+        return Err(ImageError::EmptyData);
+    }
+    if width > MAX_IMAGE_DIMENSION || height > MAX_IMAGE_DIMENSION {
         return Err(ImageError::DimensionsTooLarge { width, height });
     }
     let pixels = width.checked_mul(height).ok_or(ImageError::DimensionsTooLarge { width, height })?;

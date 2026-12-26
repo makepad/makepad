@@ -721,7 +721,10 @@ impl Widget for Image {
                             continue;
                         }
                         // see if we can load from cache
-                        self.load_image_from_cache(cx, image_path, 0);
+                        if !self.load_image_from_cache(cx, image_path, 0) {
+                            self.cancel_async_load(cx);
+                            continue;
+                        }
                         self.async_image_size = None;
                         self.async_image_path = None;
                         // Record which async load produced the texture, so a later
@@ -990,6 +993,12 @@ impl Image {
         self.texture.is_some() || self.draw_svg.is_some()
     }
 
+    /// True while we wait for the image we were told to load, even if its download failed.
+    /// Once it's false and we have no content either, that image couldn't be read or decoded.
+    pub fn is_loading(&self) -> bool {
+        self.async_image_path.is_some() || (self.src.is_some() && !self.src_loaded)
+    }
+
     /// Loads an SVG into this `Image` by parsing the UTF-8 SVG `data` and drawing
     /// it with makepad's native vector engine instead of a raster texture.
     ///
@@ -1083,6 +1092,10 @@ impl Image {
         if let Some((image_path, texture)) = missed_decode {
             self.set_texture(Some(texture), 0);
             self.finish_async_load(cx, &image_path);
+        }
+        // The same goes for one that failed.
+        if self.async_image_path.as_deref().is_some_and(|image_path| get_decode_failure(cx, image_path).is_some()) {
+            self.cancel_async_load(cx);
         }
         // A decode of the image that's loading (just with fewer pixels) is drawn like any other,
         // so an animation keeps playing while it waits for a bigger decode.
@@ -1390,8 +1403,9 @@ impl Image {
             Ok(AsyncLoadResult::Loaded) => {
                 self.finish_async_load(cx, image_path);
             }
-            Err(_) => {
+            Err(error) => {
                 self.cancel_async_load(cx);
+                return Err(error);
             }
         }
         Ok(())
@@ -1449,6 +1463,8 @@ impl Image {
         Ok(())
     }
 
+    /// Decodes `data` on a worker, with `image_path` as its key in the image cache.
+    /// It only returns the errors we know of right away, see [`Image::is_loading()`] for later ones.
     pub fn load_image_from_data_async<D>(
         &mut self,
         cx: &mut Cx,
@@ -1469,11 +1485,15 @@ impl Image {
             if self.load_image_from_cache(cx, image_path, 0) {
                 self.finish_async_load(cx, image_path);
             } else {
-                match image_size_by_data((*data).as_ref(), image_path) {
+                let size = match get_decode_failure(cx, image_path) {
+                    Some(error) => Err(error),
+                    None => image_size_by_data((*data).as_ref(), image_path),
+                };
+                match size {
                     Ok(size) => self.begin_async_load(cx, image_path, size),
-                    Err(_) => {
+                    Err(error) => {
                         self.cancel_async_load(cx);
-                        return Ok(());
+                        return Err(error);
                     }
                 }
             }
@@ -1494,8 +1514,9 @@ impl Image {
             Ok(AsyncLoadResult::Loaded) => {
                 self.finish_async_load(cx, image_path);
             }
-            Err(_) => {
+            Err(error) => {
                 self.cancel_async_load(cx);
+                return Err(error);
             }
         }
         Ok(())
@@ -1517,8 +1538,9 @@ impl Image {
             Ok(AsyncLoadResult::Loaded) => {
                 self.finish_async_load(cx, Path::new(url));
             }
-            Err(_) => {
+            Err(error) => {
                 self.cancel_async_load(cx);
+                return Err(error);
             }
         }
         Ok(())
@@ -1569,6 +1591,7 @@ impl Image {
     /// and any displayed content, which may belong to a previous occupant of a
     /// recycled widget. Blank is strictly safer than someone else's image.
     fn cancel_async_load(&mut self, cx: &mut Cx) {
+        let has_changed = self.async_image_path.is_some() || self.has_content();
         self.async_image_size = None;
         self.async_image_path = None;
         self.texture = None;
@@ -1576,7 +1599,10 @@ impl Image {
         self.draw_svg = None;
         self.svg_source = None;
         self.animator_play(cx, ids!(async_load.off));
-        self.redraw(cx);
+        // A widget may ask for it again on every draw, so a redraw would just loop.
+        if has_changed {
+            self.redraw(cx);
+        }
     }
 }
 
@@ -1951,6 +1977,11 @@ impl ImageRef {
         } else {
             false
         }
+    }
+
+    /// See [`Image::is_loading()`].
+    pub fn is_loading(&self) -> bool {
+        self.borrow().is_some_and(|inner| inner.is_loading())
     }
 
     /// See [`Image::has_content()`].
