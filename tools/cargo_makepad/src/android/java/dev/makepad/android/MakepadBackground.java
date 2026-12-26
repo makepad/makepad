@@ -30,16 +30,20 @@ final class MakepadBackground {
     static final int SOURCE_ACTIVITY = 1;
 
     private static final String TAG = "Makepad";
-    /** The time Android gives a receiver to finish a broadcast it holds, counted from the
-     *  process start when the broadcast started the process. */
+    /** The time Android gives a receiver to finish a foreground broadcast it holds, counted from
+     *  the process start when the broadcast started the process. */
     private static final long BROADCAST_LIMIT_MS = 10_000;
     /** How long a broadcast is held while no keep-alive service covers its work. */
     private static final long HOLD_LIMIT_MS = 8_000;
+    /** The same for a background broadcast, like a UnifiedPush or normal-priority FCM message's:
+     *  Android gives those 30 s, and reports the app as not responding after 60 s. */
+    private static final long BACKGROUND_HOLD_LIMIT_MS = 25_000;
 
     /** A broadcast's work the app keeps the process alive for. */
     private static final class Work {
         final long id;
         BroadcastReceiver.PendingResult pending;
+        boolean startRequested;
         MakepadKeepAliveService coveredBy;
         boolean expired;
 
@@ -110,10 +114,13 @@ final class MakepadBackground {
         WORKS.put(id, work);
         long processStart = Process.getStartUptimeMillis();
         long clockStart = receivedAt - processStart < BROADCAST_LIMIT_MS ? processStart : receivedAt;
-        MAIN.postAtTime(() -> holdEnded(work), work, clockStart + HOLD_LIMIT_MS);
+        boolean foreground = (intent.getFlags() & Intent.FLAG_RECEIVER_FOREGROUND) != 0;
+        long holdLimit = foreground ? HOLD_LIMIT_MS : BACKGROUND_HOLD_LIMIT_MS;
+        MAIN.postAtTime(() -> holdEnded(work), work, clockStart + holdLimit);
         Context appContext = context.getApplicationContext();
         try {
-            if (appContext.startService(new Intent(appContext, MakepadKeepAliveService.class)) == null) {
+            work.startRequested = appContext.startService(new Intent(appContext, MakepadKeepAliveService.class)) != null;
+            if (!work.startRequested) {
                 Log.w(TAG, "MakepadKeepAliveService is not in the manifest: the work has the broadcast's time only");
             }
         } catch (IllegalStateException | SecurityException e) {
@@ -127,11 +134,12 @@ final class MakepadBackground {
         if (intent != null) dispatchIntent(intent, SOURCE_ACTIVITY);
     }
 
-    /** The broadcast cannot be held longer: a work no service covers is told to wrap up. */
+    /** The broadcast cannot be held longer: a work no service covers is told to wrap up. A start
+     *  Android accepted already keeps the process, so that work goes on until its service runs. */
     private static void holdEnded(Work work) {
         if (WORKS.get(work.id) != work) return;
         finishPending(work);
-        if (work.coveredBy == null) expire(work);
+        if (work.coveredBy == null && !work.startRequested) expire(work);
     }
 
     static void onServiceStarted(MakepadKeepAliveService service, int startId) {
