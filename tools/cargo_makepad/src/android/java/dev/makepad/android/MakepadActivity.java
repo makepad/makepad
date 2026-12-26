@@ -2089,6 +2089,9 @@ public class MakepadActivity
     // URI (a file: URI as its path) or ACTION_SEND text (a shared link).
     private void deliverAppOpenIntent(Intent intent, boolean atLaunch) {
         if (intent == null) return;
+        // A launch from Recents replays the intent that first started the activity.
+        if ((intent.getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return;
+        MakepadBackground.onMainActivityIntent(this, intent);
         String action = intent.getAction();
         String item = null;
         boolean isPath = false;

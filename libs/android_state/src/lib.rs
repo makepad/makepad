@@ -159,8 +159,8 @@ pub trait KeepAliveHandle: Send + Sync + 'static {
 /// Handles the intents of one action.
 pub type IntentHandler = Arc<dyn Fn(RawIntent) + Send + Sync>;
 
-/// Registers `handler` for intents whose action is `action`. Returns `false`, keeping the
-/// first handler, when the action already has one.
+/// Registers `handler` for intents with this `action`, also those that the main activity's intent
+/// filters take. Returns `false`, keeping the first handler, when the action already has one.
 pub fn register_intent_handler(action: &str, handler: impl Fn(RawIntent) + Send + Sync + 'static) -> bool {
     register(&INTENT_HANDLERS, action.to_string(), Arc::new(handler))
 }

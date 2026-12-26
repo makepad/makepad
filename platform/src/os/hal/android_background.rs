@@ -1,7 +1,8 @@
 //! The app's Rust run by Android components other than its Activity: `MakepadReceiver`
 //! (broadcasts), `MakepadIntentActivity` (an intent that must start an activity) and
 //! `MakepadJobService` (scheduled jobs), through `MakepadBackground` on the Java side. Each
-//! intent or job goes to the handler the app registered in makepad-android-state.
+//! intent or job goes to the handler the app registered in makepad-android-state. The Activity
+//! hands its own intents over the same way.
 //!
 //! Java holds ids, never pointers: the work and job tables here map an id to its state. Ids are
 //! never reused, and an id Java hands back after its entry is gone (a late or repeated call)
@@ -19,6 +20,7 @@ use std::sync::{Arc, Mutex, MutexGuard, Once, OnceLock, PoisonError};
 /// `MakepadBackground.SOURCE_*`: what delivered an intent.
 const SOURCE_RECEIVER: jni_sys::jint = 0;
 const SOURCE_ACTIVITY: jni_sys::jint = 1;
+const SOURCE_MAIN_ACTIVITY: jni_sys::jint = 2;
 
 /// The `MakepadBackground` class (a global reference) and the static methods Rust calls on it.
 struct BackgroundClass {
@@ -308,12 +310,15 @@ unsafe extern "system" fn on_intent(env: *mut JNIEnv, _: jni_sys::jclass, intent
     guarded("an intent", 0, || unsafe {
         let keeps_alive = match source {
             SOURCE_RECEIVER => true,
-            SOURCE_ACTIVITY => false,
+            SOURCE_ACTIVITY | SOURCE_MAIN_ACTIVITY => false,
             _ => return 0,
         };
         let Some(action) = intent_action(env, intent) else { return 0 };
         let Some(handler) = makepad_android_state::get_intent_handler(&action) else {
-            crate::warning!("Android: no handler for intent action {action:?} (makepad_android_state::register_intent_handler)");
+            // the app can take the main activity's intents as `Event::AppOpen` instead
+            if source != SOURCE_MAIN_ACTIVITY {
+                crate::warning!("Android: no handler for intent action {action:?} (makepad_android_state::register_intent_handler)");
+            }
             return 0;
         };
         let work = keeps_alive.then(|| Arc::new(Work { id: next_id(), released: AtomicBool::new(false), expiring: Mutex::default() }));
