@@ -182,7 +182,7 @@ impl Cx {
 
     /// Redraws what waits for an answer: everything when a lookup had no list, else each list
     /// not recorded again since it drew the glyph.
-    fn redraw_lists_awaiting_answers(&mut self) {
+    pub(super) fn redraw_lists_awaiting_answers(&mut self) {
         let lists = std::mem::take(&mut self.hal.glyph_wait.lists_awaiting_answers);
         if std::mem::take(&mut self.hal.glyph_wait.redraw_all_on_answer) {
             self.redraw_all();

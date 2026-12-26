@@ -1397,8 +1397,11 @@ impl Cx {
                 }
             }
             // Rebuild even on timeout, so every glyph that arrived within the budget is used.
-            self.frame_drawn_again();
-            self.redraw_all();
+            // The lists that drew no glyph still on its way keep what they recorded.
+            self.redraw_lists_awaiting_answers();
+            if self.need_redrawing() {
+                self.frame_drawn_again();
+            }
         }
         self.hal.beat_phases[2] = [walk_start, makepad_hal::clock_ns()];
         let build_start = draw_start.map(|start| {

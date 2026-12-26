@@ -1429,6 +1429,7 @@ impl DrawText {
             cx.turtle_mut().move_to(dvec2(end_x, end_y));
             self.extend_area = saved_extend_area;
             self.flush_slug_textures_if_allowed(cx);
+            note_glyph_uses(cx);
         } else {
             // ── SINGLE-WALK path (single-row text, reuse mode, or Linux/Win) ──
             // A wrapped run's rows share one batch, so the whole run drops to center its first
