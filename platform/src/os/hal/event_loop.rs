@@ -149,6 +149,13 @@ fn log_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("MAKEPAD_HAL_LOG").is_some())
 }
 
+/// Touch batches that move the same contacts merge until this long after the last one the app
+/// got: about a frame at 60 Hz.
+const TOUCH_MERGE_NS: u64 = 16_000_000;
+/// Moves this much older than the newest one always merge: a fling's speed doesn't use them, and
+/// an app that fell behind couldn't catch up.
+const TOUCH_HISTORY_NS: u64 = 100_000_000;
+
 /// Whether touch batch `cur` tells the app nothing the `next` event does not: `next` is a touch
 /// batch of the same window with the same contacts in the same order, none starting or stopping
 /// in either, and every contact moving in `cur` moves again in `next` (a `STABLE` contact
@@ -867,13 +874,24 @@ impl Cx {
         // Pointer moves are coalesced per batch: a move directly followed by another move of
         // the same window and modifiers is dropped and its delta carried into the next, so a
         // fast pointer costs the app one move per pump, not one per hardware sample. Touch
-        // batches likewise give way to a next batch that moves the same contacts again.
+        // batches likewise give way to a next batch that moves the same contacts again, but
+        // only within a frame's time: a slow frame can leave a whole swipe waiting here, and
+        // the app gets its speed from these moves.
+        let newest_touch_ns = store.reader(n, buf.arena_len)
+            .filter(|(_, event)| matches!(event, makepad_hal::HalEvent::Touch { .. }))
+            .last()
+            .map_or(0, |(time_ns, _)| time_ns);
         let mut events = store.reader(n, buf.arena_len).peekable();
         let mut carry = (0.0, 0.0);
         while let Some((time_ns, mut event)) = events.next() {
             use makepad_hal::HalEvent;
-            if events.peek().is_some_and(|(_, next)| touch_superseded(&event, next)) {
-                continue;
+            if let HalEvent::Touch { .. } = event {
+                let is_too_soon = time_ns.saturating_sub(self.hal.last_touch_ns) < TOUCH_MERGE_NS;
+                let is_old = newest_touch_ns.saturating_sub(time_ns) > TOUCH_HISTORY_NS;
+                if (is_too_soon || is_old) && events.peek().is_some_and(|(_, next)| touch_superseded(&event, next)) {
+                    continue;
+                }
+                self.hal.last_touch_ns = time_ns;
             }
             if let HalEvent::MouseMove { window, dx, dy, mods, .. } = event {
                 if let Some((_, HalEvent::MouseMove { window: next_window, mods: next_mods, .. })) = events.peek() {
