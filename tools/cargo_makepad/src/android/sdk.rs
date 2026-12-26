@@ -23,8 +23,8 @@ pub struct AndroidSDKUrls {
     pub sdk_version: usize,
     /// API level declared as `android:targetSdkVersion` in the manifest. Independent
     /// from `sdk_version`: it sets runtime behavior compatibility, not what the binary
-    /// links against. Play Store requires this to be ≥34 (≥35 for Aug 2025 updates),
-    /// while `sdk_version` can stay lower for broader device coverage.
+    /// links against. Play Store requires this to be ≥36 for new apps and updates (since
+    /// Aug 31, 2026), while `sdk_version` can stay lower for broader device coverage.
     pub target_sdk_version: usize,
     pub sdk_extension: &'static str,
     pub platform: &'static str,
@@ -58,10 +58,10 @@ pub const ANDROID_SDK_URLS_33: AndroidSDKUrls = AndroidSDKUrls {
     // (Choreographer postFrameCallback64 / postVsyncCallback) is dispatched via
     // dlsym + version-checked function pointers in `android_jni.rs`.
     sdk_version: 26,
-    // Manifest declares `targetSdkVersion=35` (Android 15), the current Play
+    // Manifest declares `targetSdkVersion=36` (Android 16), the current Play
     // Store floor for new submissions. Independent of `sdk_version`: target
     // controls runtime-behavior compat, not what the binary links against.
-    target_sdk_version: 35,
+    target_sdk_version: 36,
     // Build-tools and platform stay at API 33 — that's our *compile* SDK, used
     // for `android.jar` (Java compile classpath) and aapt2. Java code can call
     // API 33 classes at compile time; runtime version checks keep older devices

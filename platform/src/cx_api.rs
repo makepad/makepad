@@ -2054,7 +2054,8 @@ impl Cx {
     /// Locks the screen to portrait or landscape, or with
     /// [`ScreenOrientation::Auto`] releases the lock. Honored on Android and
     /// iOS (on iOS 16+ the screen turns at once, before that at the next
-    /// device rotation); nothing elsewhere. A lock the app's manifest or
+    /// device rotation); nothing elsewhere. Android 16+ ignores it on tablets
+    /// and unfolded foldables, except in games. A lock the app's manifest or
     /// Info.plist does not allow is the app's own error. The latest request
     /// of a frame wins.
     pub fn set_screen_orientation(&mut self, orientation: ScreenOrientation) {
