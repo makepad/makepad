@@ -6,8 +6,8 @@ use crate::makepad_draw::*;
 use crate::scroll_motion::{
     drag_origin, estimate_release_velocity, press_settles_finger_scroll, push_sample, rubber_band_bounce,
     can_scroll_toward, touch_drag_slop, touch_fling_limits,
-    soften_bounce_velocity, stretch_displayed, stretch_raw, Fling, FrameClock, ScrollSample,
-    CATCH_PRESS_WINDOW, COAST_STREAM_TIMEOUT, FLING_BOOST_MAX_DWELL, FLING_DECEL_RATE_PER_MS,
+    soften_bounce_velocity, stretch_displayed, stretch_raw, CaughtFling, Fling, FrameClock, ScrollSample,
+    CATCH_PRESS_WINDOW, COAST_STREAM_TIMEOUT, FLING_DECEL_RATE_PER_MS,
     FLING_MIN_TOTAL_DELTA, MOMENTUM_CUT_TOUCH_WINDOW, PER_FRAME_TO_PER_SECOND,
     RUBBER_BAND_STRETCH_STIFFNESS, rubber_band_touch_range,
 };
@@ -436,11 +436,9 @@ pub struct ScrollBar {
     /// same tap is consumed as the stop rather than delivered as a click.
     #[rust]
     touch_caught_motion_at: Option<f64>,
-    /// The `(velocity, time)` of a fling the user just caught with a press. A quick
-    /// same-direction re-flick adds this speed back (fling boost), so repeated
-    /// flicks build up speed; consumed by the press's release either way.
+    /// The fling that the current press caught, until its finger rests or lifts.
     #[rust]
-    caught_fling: Option<(f64, f64)>,
+    caught_fling: Option<CaughtFling>,
     /// This press's drag scroll owns the finger (`Cx::claim_finger_gesture`):
     /// until it does, the drag only tracks the finger, it does not scroll.
     #[rust]
@@ -1005,7 +1003,7 @@ impl ScrollBar {
             // Remember the caught speed briefly: a quick same-direction re-flick
             // adds it back (fling boost), so repeated flicks build up speed the
             // way Chrome and native scrollers allow.
-            self.caught_fling = Some((fling.velocity, time));
+            self.caught_fling = Some(fling.caught_at(time));
         }
         if self.is_flinging() || self.coasting || matches!(self.scroll_state, ScrollState::ScrollingTo { .. }) {
             self.scroll_state = ScrollState::Stopped;
@@ -1221,6 +1219,10 @@ impl ScrollBar {
                     // another scroller already owns is not this view's — it
                     // stands down, settling from rest.
                     let mut from = samples.last().unwrap().abs;
+                    push_sample(samples, new_abs, e.time);
+                    if self.caught_fling.is_some_and(|caught| caught.is_stopped(samples)) {
+                        self.caught_fling = None;
+                    }
                     let travel = e.abs - e.abs_start;
                     // It's a scroll once it goes the tap distance our way, the rule that locks a drag's direction too.
                     *has_traveled |= ScrollDirection::from_travel(travel)
@@ -1237,10 +1239,7 @@ impl ScrollBar {
                             cx.lock_scroll_drag(e.digit_id, travel)
                         };
                         match direction {
-                            None => {
-                                push_sample(samples, new_abs, e.time);
-                                return;
-                            }
+                            None => return,
                             Some(direction) if !direction.allows(axis) => return self.stand_down(cx),
                             Some(_) => {}
                         }
@@ -1256,7 +1255,6 @@ impl ScrollBar {
                         if (e.device.is_touch() || is_held_by_widget)
                             && (along < slop || (along < across && !is_shared && !is_held_by_widget))
                         {
-                            push_sample(samples, new_abs, e.time);
                             return;
                         }
                         if !cx.claim_finger_gesture(e.digit_id, scroll_area) {
@@ -1269,7 +1267,6 @@ impl ScrollBar {
                     if *has_traveled && !self.hide_keyboard_on_scroll {
                         cx.fingers.mark_press_as_keeping_key_focus(e.digit_id);
                     }
-                    push_sample(samples, new_abs, e.time);
 
                     let mut delta = new_abs - from;
                     let extent = self.view_visible;
@@ -1366,20 +1363,10 @@ impl ScrollBar {
                     } else if total_delta.abs() > FLING_MIN_TOTAL_DELTA
                         && release_velocity.abs() > min_velocity
                     {
-                        // Fling boost: a quick same-direction re-flick adds the
-                        // speed of the fling this press caught.
-                        let release_velocity = match caught_fling {
-                            Some((caught_velocity, caught_at))
-                                if caught_velocity * release_velocity > 0.0
-                                    && fe.time - caught_at < FLING_BOOST_MAX_DWELL =>
-                            {
-                                (release_velocity + caught_velocity)
-                                    .clamp(-max_velocity, max_velocity)
-                            }
-                            _ => release_velocity,
-                        };
                         self.scroll_state = ScrollState::Flick {
-                            fling: Fling::new(release_velocity, self.fling_decel),
+                            fling: Fling::new_boosted(
+                                release_velocity, caught_fling, fe.time, max_velocity, self.fling_decel,
+                            ),
                             next_frame: cx.new_next_frame(),
                         };
                     } else {
