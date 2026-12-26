@@ -3,7 +3,7 @@
 //! owns the glyph atlas). Shaping needs the font tables app-side, rasterising needs the outlines
 //! HAL-side; both read them through [`font::Font`].
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub mod coretext;
 pub mod font;
 pub mod font_atlas;

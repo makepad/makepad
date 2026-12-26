@@ -1,4 +1,4 @@
-//! CoreText outline fallback (macOS only).
+//! CoreText outline fallback (Apple platforms only).
 //!
 //! Apple has started shipping system fonts whose only outline table is the
 //! proprietary `hvgl` ("hierarchical variable glyphs") format — e.g.

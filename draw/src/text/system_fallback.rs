@@ -24,7 +24,7 @@
 
 use {
     super::{
-        font::{draws_emoji_in_colour, has_color_bitmaps, Font, FontId},
+        font::{draws_emoji_in_colour, has_color_bitmap, has_color_bitmaps, Font, FontId},
         font_face::{FontFace, ParsedFontFace},
         font_family::{FontDiagnostics, FontFamily, FontFamilyId},
         layouter::{LaidoutText, Layouter},
@@ -534,20 +534,29 @@ fn lookup_units(presentation: Presentation, text: &str) -> impl Iterator<Item = 
 /// or an emoji cluster in colour, shaped whole as the shaper draws it.
 fn draws(face: &ParsedFontFace, presentation: Presentation, unit: &str) -> bool {
     match presentation {
-        Presentation::Text => draws_characters(face.face(), unit),
+        Presentation::Text => draws_characters(face, unit),
         Presentation::Emoji => has_color_bitmaps(face.face()) && draws_emoji_in_colour(face, unit),
     }
 }
 
-/// Whether `face` has a glyph for each character of `unit` that needs one.
-fn draws_characters(face: &ttf_parser::Face<'_>, unit: &str) -> bool {
-    unit.chars().filter(|&ch| !needs_no_glyph(ch)).all(|ch| face.glyph_index(ch).is_some())
+/// Whether `face` draws each character of `unit` that needs a glyph. A face of colour bitmaps has to have
+/// one we can read: iOS's emoji font has them in a format of its own, and its outlines are empty.
+fn draws_characters(face: &ParsedFontFace, unit: &str) -> bool {
+    let is_bitmap_face = has_color_bitmaps(face.face());
+    unit.chars().filter(|&ch| !needs_no_glyph(ch)).all(|ch| {
+        face.face().glyph_index(ch).is_some_and(|id| {
+            !is_bitmap_face
+                || has_color_bitmap(face.face(), id)
+                // macOS only has images for whole flags, none for a flag's letters.
+                || matches!(ch, '\u{1F1E6}'..='\u{1F1FF}') && draws_emoji_in_colour(face, "🇺🇸")
+        })
+    })
 }
 
 /// [`draws`] for a face of the families, which shapes each emoji cluster once ([`Font::draws_emoji`]).
 fn font_draws(font: &Font, presentation: Presentation, unit: &str) -> bool {
     match presentation {
-        Presentation::Text => font.with_ttf_parser_face(|face| draws_characters(face, unit)),
+        Presentation::Text => draws_characters(font.face().parsed(), unit),
         Presentation::Emoji => font.draws_emoji(unit),
     }
 }
@@ -607,9 +616,15 @@ fn resolve(groups: Vec<(Script, Presentation, String)>, bold: bool, known: &[Fon
         asked.extend(rest.iter().map(|unit| (unit.to_string(), presentation)));
         // A candidate that draws none of the rest draws none of what is left of it later.
         let (mut tried, mut plain): (Vec<FontId>, Option<Found>) = (Vec::new(), None);
+        let mut first_alone = false;
         while !rest.is_empty() {
             let before = rest.len();
-            let query = if presentation == Presentation::Emoji { Cow::Borrowed(text.as_str()) } else { Cow::Owned(rest.concat()) };
+            let query = match presentation {
+                Presentation::Emoji => Cow::Borrowed(text.as_str()),
+                // iOS names its emoji font for a plain `✔`, so we ask for a text font with U+FE0E.
+                Presentation::Text if first_alone => Cow::Owned(format!("{}\u{FE0E}", rest[0])),
+                Presentation::Text => Cow::Owned(rest.concat()),
+            };
             for font in candidates(&query, bold) {
                 let id = system_font_id(&font, bold);
                 if known.contains(&id) || tried.contains(&id) || found.iter().any(|f| f.id == id) {
@@ -635,9 +650,18 @@ fn resolve(groups: Vec<(Script, Presentation, String)>, bold: bool, known: &[Fon
                     break;
                 }
             }
-            if rest.len() == before {
+            if rest.len() < before {
+                first_alone = false;
+                continue;
+            }
+            // CoreText's one face is for the first characters. If it's no use, the others may still have one.
+            if presentation == Presentation::Emoji || !cfg!(target_vendor = "apple") {
                 break;
             }
+            if first_alone {
+                rest.remove(0);
+            }
+            first_alone = !first_alone;
         }
         // No colour face draws the emoji: the face that draws it plain does, unless a bundled one can.
         found.extend(plain.filter(|_| !rest.is_empty()));
