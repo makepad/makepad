@@ -457,12 +457,15 @@ impl Fonts {
         self.layouter.is_font_family_known(id)
     }
 
+    /// True as well once an OS font has joined the families: ours go ahead of it, and only
+    /// an open font can.
     pub(crate) fn lazy_font_is_requested(
         &self,
         id: FontFamilyId,
         family: LazyFontFamily,
     ) -> bool {
         self.lazy_font_requests.contains(id, family)
+            || (!self.system_fallback.bundled_after && !self.layouter.loader.system_fallbacks().is_empty())
     }
 
     pub(crate) fn take_lazy_font_request(
@@ -472,7 +475,8 @@ impl Fonts {
         text: &str,
     ) -> bool {
         let text = self.system_fallback.bundled_may_take(&mut self.layouter, id, text);
-        let is_new_request = self.lazy_font_requests.take_for_glyph_miss(id, family, &text);
+        let is_new_request = !self.lazy_font_is_requested(id, family)
+            && self.lazy_font_requests.take_for_glyph_miss(id, family, &text);
         if is_new_request {
             // The family expects this font from now on, so its fonts aren't all loaded anymore.
             self.layouter.font_family_generation += 1;
