@@ -12,7 +12,7 @@ use crate::{
     makepad_draw::shader::draw_text::TextOverflow, makepad_draw::turtle::{RowAlign, RowAlignRole}, makepad_draw::*,
     widget::*, widget_tree::CxWidgetExt,
 };
-use std::{cell::Cell, rc::Rc};
+use std::{cell::{Cell, OnceCell}, rc::Rc};
 use unicode_segmentation::UnicodeSegmentation;
 
 const LPXS_PER_PT: f32 = 96.0 / 72.0;
@@ -1091,13 +1091,17 @@ pub struct TextFlow {
     #[live]
     pub text_style_fixed: TextStyle,
     #[live]
-    pub text_style_serif: TextStyle,
+    pub text_style_serif: ScriptObjectRef,
     #[live]
-    pub text_style_serif_bold: TextStyle,
+    pub text_style_serif_bold: ScriptObjectRef,
     #[live]
-    pub text_style_serif_italic: TextStyle,
+    pub text_style_serif_italic: ScriptObjectRef,
     #[live]
-    pub text_style_serif_bold_italic: TextStyle,
+    pub text_style_serif_bold_italic: ScriptObjectRef,
+    /// The four serif styles, each made when text is first drawn in it, since most flows never do
+    /// and finding their fonts on the system takes time.
+    #[rust]
+    serif_styles: [OnceCell<TextStyle>; 4],
     #[live]
     pub draw_block: DrawFlowBlock,
 
@@ -1816,6 +1820,8 @@ impl ScriptHook for TextFlow {
         scope: &mut Scope,
         value: ScriptValue,
     ) {
+        self.serif_styles = Default::default();
+        self.style_metrics_em = Default::default();
         // Only collect during template applies (not eval) to avoid storing temporary objects
         if !apply.is_eval() {
             if let Some(obj) = value.as_object() {
@@ -2205,34 +2211,37 @@ impl TextFlow {
             .push(self.font_sizes.last().unwrap_or(&self.font_size) * (scale as f32));
     }
 
-    fn get_text_style(&self, slot: TextStyleSlot) -> &TextStyle {
-        match slot {
-            TextStyleSlot::Normal => &self.text_style_normal,
-            TextStyleSlot::Bold => &self.text_style_bold,
-            TextStyleSlot::Italic => &self.text_style_italic,
-            TextStyleSlot::BoldItalic => &self.text_style_bold_italic,
-            TextStyleSlot::Fixed => &self.text_style_fixed,
-            TextStyleSlot::Serif => &self.text_style_serif,
-            TextStyleSlot::SerifBold => &self.text_style_serif_bold,
-            TextStyleSlot::SerifItalic => &self.text_style_serif_italic,
-            TextStyleSlot::SerifBoldItalic => &self.text_style_serif_bold_italic,
-        }
+    fn get_text_style(&self, cx: &mut Cx, slot: TextStyleSlot) -> &TextStyle {
+        let (serif_style, source) = match slot {
+            TextStyleSlot::Normal => return &self.text_style_normal,
+            TextStyleSlot::Bold => return &self.text_style_bold,
+            TextStyleSlot::Italic => return &self.text_style_italic,
+            TextStyleSlot::BoldItalic => return &self.text_style_bold_italic,
+            TextStyleSlot::Fixed => return &self.text_style_fixed,
+            TextStyleSlot::Serif => (&self.serif_styles[0], &self.text_style_serif),
+            TextStyleSlot::SerifBold => (&self.serif_styles[1], &self.text_style_serif_bold),
+            TextStyleSlot::SerifItalic => (&self.serif_styles[2], &self.text_style_serif_italic),
+            TextStyleSlot::SerifBoldItalic => (&self.serif_styles[3], &self.text_style_serif_bold_italic),
+        };
+        serif_style.get_or_init(|| cx.with_vm(|vm| TextStyle::script_from_value(vm, source.as_object().into())))
     }
 
     /// Returns the text style that runs in `slot` are drawn with, and our DrawText.
     ///
     /// We borrow both at once so a probe can swap the style into the DrawText instead of cloning it.
-    fn get_text_style_and_draw_text(&mut self, slot: TextStyleSlot) -> (&mut TextStyle, &mut DrawText) {
+    fn get_text_style_and_draw_text(&mut self, cx: &mut Cx, slot: TextStyleSlot) -> (&mut TextStyle, &mut DrawText) {
+        // This makes the style if it's a serif one that hasn't been used yet.
+        self.get_text_style(cx, slot);
         let text_style = match slot {
             TextStyleSlot::Normal => &mut self.text_style_normal,
             TextStyleSlot::Bold => &mut self.text_style_bold,
             TextStyleSlot::Italic => &mut self.text_style_italic,
             TextStyleSlot::BoldItalic => &mut self.text_style_bold_italic,
             TextStyleSlot::Fixed => &mut self.text_style_fixed,
-            TextStyleSlot::Serif => &mut self.text_style_serif,
-            TextStyleSlot::SerifBold => &mut self.text_style_serif_bold,
-            TextStyleSlot::SerifItalic => &mut self.text_style_serif_italic,
-            TextStyleSlot::SerifBoldItalic => &mut self.text_style_serif_bold_italic,
+            TextStyleSlot::Serif => self.serif_styles[0].get_mut().unwrap(),
+            TextStyleSlot::SerifBold => self.serif_styles[1].get_mut().unwrap(),
+            TextStyleSlot::SerifItalic => self.serif_styles[2].get_mut().unwrap(),
+            TextStyleSlot::SerifBoldItalic => self.serif_styles[3].get_mut().unwrap(),
         };
         (text_style, &mut self.draw_text)
     }
@@ -2254,7 +2263,11 @@ impl TextFlow {
             asc_lpxs / (PROBE_PT * LPXS_PER_PT),
             desc_lpxs / (PROBE_PT * LPXS_PER_PT),
         );
-        self.style_metrics_em[slot as usize] = Some(em);
+        let font_family_id = self.get_text_style(cx, slot).font_family_id();
+        // A font that's still on its way would change these, so we measure again until it's here.
+        if !cx.fonts.borrow().is_font_family_loading(font_family_id) {
+            self.style_metrics_em[slot as usize] = Some(em);
+        }
         em
     }
 
@@ -2323,14 +2336,14 @@ impl TextFlow {
 
     /// Shapes `text` the way a run in `style` draws it, and returns it with the run's font size in lpxs.
     pub(crate) fn shape_text(&self, cx: &mut Cx2d, text: &str, style: RunStyle) -> (Rc<ShapedText>, f32) {
-        let shaped_text = self.get_text_style(style.get_text_style_slot(self.serif.value() > 0)).get_or_shape(cx, text);
+        let shaped_text = self.get_text_style(cx, style.get_text_style_slot(self.serif.value() > 0)).get_or_shape(cx, text);
         (shaped_text, style.font_size * LPXS_PER_PT)
     }
 
     /// Measures the ellipsis that a run in `style` ends with when it gets cut.
     pub(crate) fn measure_ellipsis_in_lpxs(&self, cx: &mut Cx2d, style: RunStyle) -> f32 {
         let slot = style.get_text_style_slot(self.serif.value() > 0);
-        let text_style = self.get_text_style(slot);
+        let text_style = self.get_text_style(cx, slot);
         let font_family_id = text_style.font_family_id();
         // We read this before measuring, since measuring can load a fallback font and change it.
         let font_family_generation = cx.fonts.borrow().font_family_generation();
@@ -2362,7 +2375,7 @@ impl TextFlow {
         font_size: f32,
         text: &str,
     ) -> Rc<LaidoutText> {
-        let (text_style, draw_text) = self.get_text_style_and_draw_text(slot);
+        let (text_style, draw_text) = self.get_text_style_and_draw_text(cx, slot);
         std::mem::swap(&mut draw_text.text_style, text_style);
         let orig_font_size = std::mem::replace(&mut draw_text.text_style.font_size, font_size);
         let probe = draw_text.layout(cx, 0.0, 0.0, None, false, Align::default(), text);
@@ -2373,7 +2386,7 @@ impl TextFlow {
 
     /// Measures the hyphen a run in `style` draws where a row wraps after a soft hyphen.
     pub(crate) fn measure_hyphen_in_lpxs(&mut self, cx: &mut Cx2d, style: RunStyle) -> f32 {
-        let hyphen = self.get_text_style(style.get_text_style_slot(self.serif.value() > 0)).get_hyphen(cx);
+        let hyphen = self.get_text_style(cx, style.get_text_style_slot(self.serif.value() > 0)).get_hyphen(cx);
         self.measure_text_in_lpxs(cx, hyphen, style)
     }
 
@@ -3622,7 +3635,7 @@ impl TextFlow {
             // Select the appropriate text style based on bold/italic/fixed state
             let style = self.get_run_style();
             let style_slot = style.get_text_style_slot(self.serif.value() > 0);
-            let text_style = self.get_text_style(style_slot).clone();
+            let text_style = self.get_text_style(cx, style_slot).clone();
 
             let run_size = style.font_size;
             let y_shift_scale = self.y_shift_scales.last().copied().unwrap_or(0.0);
@@ -4493,7 +4506,7 @@ mod tests {
                 flow.strikethrough.push();
                 flow.highlight_colors.push(Some(color));
                 flow.draw_text(frame, "sample");
-                assert_eq!(flow.draw_text.text_style.font_family_id(), flow.text_style_serif_bold_italic.font_family_id());
+                assert_eq!(flow.draw_text.text_style.font_family_id(), flow.get_text_style(frame, TextStyleSlot::SerifBoldItalic).font_family_id());
                 assert_ne!(flow.draw_text.text_style.font_family_id(), flow.text_style_normal.font_family_id());
                 flow.highlight_colors.push(None);
                 flow.strikethrough.pop();
