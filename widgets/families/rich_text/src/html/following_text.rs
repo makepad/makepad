@@ -1215,7 +1215,7 @@ impl<'a, F: Fn(LiveId) -> bool> FollowingText<'a, F> {
             self.node.index += 1;
             match &nodes[index] {
                 &HtmlNode::Text { start, end, all_ws } => {
-                    // Html doesn't draw white space in tables.
+                    // Html doesn't draw the white space between a table's cells.
                     if start != end && !(self.is_in_table && all_ws) {
                         self.pieces.push(TextPiece {
                             start_byte: start,
