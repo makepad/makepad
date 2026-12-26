@@ -236,6 +236,9 @@ pub struct Device {
     pub pools: Arc<crate::ledger::Pools>,
 }
 
+/// [`open_flags::SYSTEM_GPU`]. For every device of the process, as they share textures.
+pub static SYSTEM_GPU: AtomicBool = AtomicBool::new(false);
+
 fn process_pools() -> Arc<crate::ledger::Pools> {
     static POOLS: std::sync::OnceLock<Arc<crate::ledger::Pools>> = std::sync::OnceLock::new();
     POOLS.get_or_init(Default::default).clone()
@@ -253,8 +256,10 @@ impl Device {
             // the GPU with the most memory of its own (with a discrete GPU next to an iGPU the
             // discrete one renders, the iGPU only scans out; DWM moves the frames across);
             // adapter 0 (the primary output's) when none says more. The software adapter last.
+            let system_gpu = SYSTEM_GPU.load(Ordering::Acquire);
             let mut adapters: Vec<_> = (0..).map_while(|i| factory.EnumAdapters(i).ok()).map(|a| {
-                let gpu_memory = a.GetDesc().ok().filter(|d| d.VendorId != 0x1414).map(|d| d.DedicatedVideoMemory);
+                // (`system_gpu`: all GPUs count the same, so they stay in the system's order)
+                let gpu_memory = a.GetDesc().ok().filter(|d| d.VendorId != 0x1414).map(|d| if system_gpu { 0 } else { d.DedicatedVideoMemory });
                 (gpu_memory, a)
             }).collect();
             adapters.sort_by_key(|(gpu_memory, _)| std::cmp::Reverse(*gpu_memory));

@@ -253,7 +253,9 @@ impl Vulkan {
         let mut extensions = source.instance_extensions();
         if !extensions.is_empty() && !extensions.contains(&makepad_vulkan::vk::KHR_SURFACE_NAME) { extensions.push(makepad_vulkan::vk::KHR_SURFACE_NAME); }
         let instance_extensions = extensions.clone();
-        let dev = Device::shared(&extensions, &sharing.device_extensions(), &mut *source)?;
+        // an app that another makepad process shows has no native windows and stays on that one's GPU
+        let system_gpu = flags & open_flags::SYSTEM_GPU != 0 && !extensions.is_empty();
+        let dev = Device::shared(&extensions, &sharing.device_extensions(), &mut *source, system_gpu)?;
         source.device_ready(dev.clone())?;
         #[cfg(target_os = "linux")]
         let foreign_support = share::foreign_support(&dev);

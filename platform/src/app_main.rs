@@ -221,6 +221,29 @@ pub(crate) fn remote_endpoint() -> RemoteEndpoint {
     REMOTE_ENDPOINT.get().copied().unwrap_or_default()
 }
 
+/// Which GPU draws the app on a computer with more than one ([`AppMain::gpu_preference`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GpuPreference {
+    /// The discrete GPU. An integrated one only shows the frames.
+    #[default]
+    HighPerformance,
+    /// The GPU the system lists first: the one picked in Windows' settings, else usually the
+    /// display's. Not for an app that shows web pages or other apps: those use the discrete one.
+    SystemDefault,
+}
+
+static GPU_PREFERENCE: std::sync::OnceLock<GpuPreference> = std::sync::OnceLock::new();
+
+/// `app_main!` records [`AppMain::gpu_preference`] here before anything opens.
+pub fn set_gpu_preference(preference: GpuPreference) {
+    let _ = GPU_PREFERENCE.set(preference);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn gpu_preference() -> GpuPreference {
+    GPU_PREFERENCE.get().copied().unwrap_or_default()
+}
+
 /// This process is a window manager: it never becomes a client of another one.
 pub fn is_window_manager() -> bool {
     WINDOW_MANAGER.load(std::sync::atomic::Ordering::Acquire)
@@ -511,6 +534,15 @@ pub trait AppMain {
         Self: Sized,
     {
         RemoteEndpoint::AsAsked
+    }
+
+    /// Which GPU draws the app on Windows and Linux. An app that draws little can save battery with
+    /// [`GpuPreference::SystemDefault`]. No effect under `makepad run`, whose host opens the GPU.
+    fn gpu_preference() -> GpuPreference
+    where
+        Self: Sized,
+    {
+        GpuPreference::HighPerformance
     }
 
     fn script_mod(_vm: &mut ScriptVm) -> ScriptValue
@@ -1017,6 +1049,7 @@ macro_rules! app_main {
             $crate::set_outlives_window_manager(<$app as AppMain>::outlives_window_manager());
             $crate::set_menu_bar_app(<$app as AppMain>::menu_bar_app());
             $crate::set_background_launch(<$app as AppMain>::background_launch());
+            $crate::set_gpu_preference(<$app as AppMain>::gpu_preference());
             $crate::name_for_window_manager(env!("CARGO_PKG_NAME"));
             $crate::startup_trace("pre_start (objc classes)");
 

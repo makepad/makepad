@@ -1324,7 +1324,7 @@ impl StreamEncoder {
     /// Makes the process's Vulkan device offscreen when no backend made one (a tool that encodes
     /// pictures without a window: the encoder bench). False when it cannot.
     pub fn offscreen_device() -> bool {
-        Device::existing().is_some() || Device::shared(&[], &[], &mut super::surface::Offscreen).is_ok()
+        Device::existing().is_some() || Device::shared(&[], &[], &mut super::surface::Offscreen, false).is_ok()
     }
 
     /// The encode engines (queues) of the process's GPU; 0 without hardware encode.
