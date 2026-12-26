@@ -223,6 +223,7 @@ impl Gl {
 pub const TRUE: GLboolean = 1;
 pub const NONE: GLenum = 0;
 pub const NO_ERROR: GLenum = 0;
+pub const OUT_OF_MEMORY: GLenum = 0x0505;
 pub const MAX_TEXTURE_IMAGE_UNITS: GLenum = 0x8872;
 pub const MAX_VERTEX_TEXTURE_IMAGE_UNITS: GLenum = 0x8B4C;
 pub const MAX_COMBINED_TEXTURE_IMAGE_UNITS: GLenum = 0x8B4D;

@@ -518,7 +518,9 @@ impl FontService {
         let id = world.alloc_lent();
         let host = world.session_mut(HOST)?;
         host.strings.entry(label).or_insert_with(|| if label == LABEL_RASTER { "font glyph atlas".into() } else { "font slug curves".into() });
-        let obj = TextureObj { format: fmt, w: w as u32, h: h as u32, depth: 1, mips: 1, usage: usage::SAMPLED, bytes: exec::texture_bytes(fmt, w as u32, h as u32, 1, 1), imported: false, uploaded: 0, lent: None };
+        // the raster atlas is too big to keep copies of
+        let usage = if label == LABEL_SLUG { usage::SAMPLED | usage::APPEND_ONLY } else { usage::SAMPLED };
+        let obj = TextureObj { format: fmt, w: w as u32, h: h as u32, depth: 1, mips: 1, usage, bytes: exec::texture_bytes(fmt, w as u32, h as u32, 1, 1), imported: false, uploaded: 0, lent: None };
         exec::insert_texture(gpu, host, id, obj, Attr { label, ..Default::default() }, now);
         if host.textures.get(HOST, id).is_ok() {
             return Some(id);

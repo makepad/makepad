@@ -978,7 +978,7 @@ impl Renderer {
                 let (tex, format) = d.textures.get(b.slot).and_then(Option::as_ref)
                     .and_then(|t| self.textures.get(t.key as usize)).and_then(Option::as_ref)
                     .filter(|g| g.target == b.target && (shape != 3 || format::is_depth(g.desc.format)))
-                    .map_or((self.fallback[shape as usize], if shape >= 3 { format::DEPTH32F } else { format::RGBA8 }), |g| (g.name, g.desc.format));
+                    .map_or((self.fallback[shape as usize], if shape >= 3 { format::DEPTH32F } else { format::RGBA8 }), |g| (g.sample(), g.desc.format));
                 (gl.glActiveTexture)(sys::TEXTURE0 + b.unit);
                 (gl.glBindTexture)(b.target, tex);
                 self.binds += u64::from(tex != 0);
@@ -989,7 +989,7 @@ impl Renderer {
             if let Some([id, mask]) = d.pick {
                 for b in &program.pick_bindings {
                     let tex = d.twins[b.twin_index].as_ref().and_then(|t| self.textures.get(t.key as usize))
-                        .and_then(Option::as_ref).map_or(self.fallback[0], |g| g.name);
+                        .and_then(Option::as_ref).map_or(self.fallback[0], |g| g.sample());
                     (gl.glActiveTexture)(sys::TEXTURE0 + b.unit);
                     (gl.glBindTexture)(sys::TEXTURE_2D, tex);
                     self.binds += u64::from(tex != 0);
