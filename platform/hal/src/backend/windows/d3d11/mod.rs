@@ -135,7 +135,8 @@ pub struct D3d11 {
 
 impl D3d11 {
     pub fn new(flags: u32, wake: Arc<dyn Fn() + Send + Sync>, notify: Arc<dyn Fn() + Send + Sync>) -> Result<Self, String> {
-        let dev = Device::new()?;
+        device::SYSTEM_GPU.store(flags & open_flags::SYSTEM_GPU != 0, Ordering::Release);
+        let dev = Device::new(None)?;
         let shell = if flags & open_flags::OFFSCREEN_WINDOWS == 0 {
             let shell = win32::Shared::global();
             shell.start(flags, notify)?;
@@ -520,7 +521,7 @@ impl Backend for D3d11 {
 
 impl exec::DeviceReset for D3d11 {
     fn replace_device(&mut self, world: &mut World) -> Result<(), String> {
-        let dev = Device::new()?;
+        let dev = Device::new(Some(&self.dev))?;
         let cb_arena = Arena::new(&dev, 256 * 1024)?;
         let tail_cb = Arena::new(&dev, 64 * 1024)?;
         let complete = Completion::new(dev.clone(), self.mailbox.clone())?;

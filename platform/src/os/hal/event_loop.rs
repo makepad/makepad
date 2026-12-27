@@ -516,6 +516,10 @@ impl Cx {
         if crate::background_launch::background_launch_allowed() {
             windows |= open_flags::BACKGROUND_LAUNCH;
         }
+        // a hosted app draws into its host's images, so it stays on its host's GPU
+        if !hosted && crate::app_main::gpu_preference() == crate::app_main::GpuPreference::SystemDefault {
+            windows |= open_flags::SYSTEM_GPU;
+        }
         let req = OpenReq::from_env(app_key(), windows, dpi_hint);
         let mut info = hal_open(&req);
         // a service (it outlives the window manager) never depends on a desktop session: with

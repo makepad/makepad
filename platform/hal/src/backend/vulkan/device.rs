@@ -216,7 +216,7 @@ impl Device {
     /// and every Hal). The first backend chooses the instance/device extensions; a later one that
     /// needs an extension the device was not created with is an error, never a second device
     /// (concurrent instance creation crashed inside the loader).
-    pub(crate) fn shared(instance_extensions: &[&CStr], optional: &[&CStr], source: &mut dyn super::surface::VkSurfaceSource) -> Result<Arc<Self>, String> {
+    pub(crate) fn shared(instance_extensions: &[&CStr], optional: &[&CStr], source: &mut dyn super::surface::VkSurfaceSource, system_gpu: bool) -> Result<Arc<Self>, String> {
         let mut shared = lock(&SHARED);
         if let Some((instance_names, device)) = shared.as_ref() {
             if let Some(missing) = instance_extensions.iter().map(|n| n.to_string_lossy().into_owned()).find(|n| !instance_names.contains(n)) {
@@ -224,7 +224,7 @@ impl Device {
             }
             return Ok(device.clone());
         }
-        let device = Device::new(instance_extensions, optional, source)?;
+        let device = Device::new(instance_extensions, optional, source, system_gpu)?;
         *shared = Some((instance_extensions.iter().map(|n| n.to_string_lossy().into_owned()).collect(), device.clone()));
         Ok(device)
     }
@@ -236,7 +236,7 @@ impl Device {
         lock(&SHARED).take();
     }
 
-    fn new(instance_extensions: &[&CStr], optional: &[&CStr], source: &mut dyn super::surface::VkSurfaceSource) -> Result<Arc<Self>, String> {
+    fn new(instance_extensions: &[&CStr], optional: &[&CStr], source: &mut dyn super::surface::VkSurfaceSource, system_gpu: bool) -> Result<Arc<Self>, String> {
         if log_enabled() { eprintln!("[hal-vulkan] opening loader; required instance extensions={instance_extensions:?}"); }
         let entry = loader().map_err(|e| format!("Vulkan loader: {e}"))?;
         let available = unsafe { entry.enumerate_instance_extension_properties(None) }
@@ -268,6 +268,7 @@ impl Device {
                     .map_err(|e| format!("vkEnumeratePhysicalDevices: {e:?}"))?;
                 devices.sort_by_key(|p| match unsafe { instance.get_physical_device_properties(*p) }.device_type {
                     vk::PhysicalDeviceType::DISCRETE_GPU => 0,
+                    vk::PhysicalDeviceType::INTEGRATED_GPU if system_gpu => 0,
                     vk::PhysicalDeviceType::INTEGRATED_GPU => 1,
                     _ => 2,
                 });

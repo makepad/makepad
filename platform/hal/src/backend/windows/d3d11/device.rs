@@ -220,6 +220,8 @@ pub struct Device {
     pub factory: IDXGIFactory2,
     pub adapter3: Option<IDXGIAdapter3>,
     pub adapter_name: String,
+    /// how many better adapters gave no device, `usize::MAX` on Windows' software adapter
+    pub rank: usize,
     pub states: States,
     /// bit per HAL format the device can sample
     pub formats: u64,
@@ -234,13 +236,18 @@ pub struct Device {
     pub pools: Arc<crate::ledger::Pools>,
 }
 
+/// [`open_flags::SYSTEM_GPU`]. For every device of the process, as they share textures.
+pub static SYSTEM_GPU: AtomicBool = AtomicBool::new(false);
+
 fn process_pools() -> Arc<crate::ledger::Pools> {
     static POOLS: std::sync::OnceLock<Arc<crate::ledger::Pools>> = std::sync::OnceLock::new();
     POOLS.get_or_init(Default::default).clone()
 }
 
 impl Device {
-    pub fn new() -> Result<Arc<Device>, String> {
+    /// On the best adapter that gives a device, but never on a lesser one than `lost`, the device
+    /// it replaces, was on: while a GPU's driver restarts, that may be the only one there.
+    pub fn new(lost: Option<&Device>) -> Result<Arc<Device>, String> {
         // SAFETY: COM calls on objects this function creates, each checked before its next use
         unsafe {
             let factory = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0), &IDXGIFactory2::IID)
@@ -248,18 +255,35 @@ impl Device {
                 .map_err(|e| hr("CreateDXGIFactory2", e))?;
             // the GPU with the most memory of its own (with a discrete GPU next to an iGPU the
             // discrete one renders, the iGPU only scans out; DWM moves the frames across);
-            // adapter 0 (the primary output's) when none says more. The software adapter never.
-            let mut adapter = factory.EnumAdapters(0).map_err(|e| hr("IDXGIFactory2::EnumAdapters(0)", e))?;
-            let mut best = adapter.GetDesc().map(|d| if d.VendorId == 0x1414 { 0 } else { d.DedicatedVideoMemory }).unwrap_or(0);
-            let mut i = 1;
-            while let Ok(a) = factory.EnumAdapters(i) {
-                let memory = a.GetDesc().map(|d| if d.VendorId == 0x1414 { 0 } else { d.DedicatedVideoMemory }).unwrap_or(0);
-                if memory > best {
-                    best = memory;
-                    adapter = a;
+            // adapter 0 (the primary output's) when none says more. The software adapter last.
+            let system_gpu = SYSTEM_GPU.load(Ordering::Acquire);
+            let mut adapters: Vec<_> = (0..).map_while(|i| factory.EnumAdapters(i).ok()).map(|a| {
+                // (`system_gpu`: all GPUs count the same, so they stay in the system's order)
+                let gpu_memory = a.GetDesc().ok().filter(|d| d.VendorId != 0x1414).map(|d| if system_gpu { 0 } else { d.DedicatedVideoMemory });
+                (gpu_memory, a)
+            }).collect();
+            adapters.sort_by_key(|(gpu_memory, _)| std::cmp::Reverse(*gpu_memory));
+            for (i, (gpu_memory, adapter)) in adapters.iter().enumerate() {
+                let rank = if gpu_memory.is_some() { i } else { usize::MAX };
+                if lost.is_some_and(|lost| rank > lost.rank) {
+                    break;
                 }
-                i += 1;
+                // without video support where the driver refuses it (Windows' own software driver
+                // on many virtual machines, or a GPU's from before Windows 8)
+                for video_support in [true, false] {
+                    match Device::create(&factory, adapter, rank, video_support) {
+                        Ok(dev) => return Ok(dev),
+                        Err(e) => eprintln!("[hal-d3d11] {e}"),
+                    }
+                }
             }
+            Err("no adapter gives a device".into())
+        }
+    }
+
+    fn create(factory: &IDXGIFactory2, adapter: &IDXGIAdapter, rank: usize, video_support: bool) -> Result<Arc<Device>, String> {
+        // SAFETY: COM calls on live objects, each checked before its next use
+        unsafe {
             let adapter_name = adapter
                 .GetDesc()
                 .map(|d| {
@@ -270,17 +294,17 @@ impl Device {
             let mut device: Option<ID3D11Device> = None;
             let mut ctx: Option<ID3D11DeviceContext> = None;
             D3D11CreateDevice(
-                Some(&adapter),
+                Some(adapter),
                 D3D_DRIVER_TYPE_UNKNOWN,
                 None,
-                D3D11_CREATE_DEVICE_FLAG(D3D11_CREATE_DEVICE_BGRA_SUPPORT.0 | D3D11_CREATE_DEVICE_VIDEO_SUPPORT.0),
+                D3D11_CREATE_DEVICE_FLAG(D3D11_CREATE_DEVICE_BGRA_SUPPORT.0 | if video_support { D3D11_CREATE_DEVICE_VIDEO_SUPPORT.0 } else { 0 }),
                 Some(&[D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0]),
                 D3D11_SDK_VERSION,
                 Some(&mut device),
                 None,
                 Some(&mut ctx),
             )
-            .map_err(|e| hr("D3D11CreateDevice (feature level 11)", e))?;
+            .map_err(|e| hr(&format!("D3D11CreateDevice on \"{adapter_name}\" (feature level 11, video support {video_support})"), e))?;
             let device = device.ok_or("D3D11CreateDevice returned no device")?;
             let ctx = ctx.ok_or("D3D11CreateDevice returned no context")?;
             let ctx1 = ID3D11DeviceContext1::query(ctx.as_raw()).map_err(|e| hr("ID3D11DeviceContext1 (D3D11.1 runtime)", e))?;
@@ -362,9 +386,10 @@ impl Device {
                 device,
                 ctx,
                 ctx1,
-                factory,
+                factory: factory.clone(),
                 adapter3,
                 adapter_name,
+                rank,
                 states,
                 formats,
                 renderable,
