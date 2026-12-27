@@ -39,6 +39,8 @@ struct Text {
     position: Cell<Option<[f64; 2]>>,
     /// the number of the last `ImeState` pushed (see `shell::Op::Cmd`)
     forwarded: Cell<u64>,
+    /// the number of the last `ImeAnimate` that said iOS closed the keyboard
+    closed: Cell<u64>,
     /// The text and UTF-16 selection makepad last pushed, which the next show uses to fill
     /// a recreated view. A hide wipes the view, so it drops this too.
     pushed_text: Cell<Option<(String, [u64; 2])>>,
@@ -63,6 +65,7 @@ fn text() -> &'static Text {
                 config: Cell::new(None),
                 position: Cell::new(None),
                 forwarded: Cell::new(0),
+                closed: Cell::new(0),
                 pushed_text: Cell::new(None),
                 physical_keyboard: Cell::new(false),
             })
@@ -219,7 +222,7 @@ unsafe fn create_view(root: ObjcId) -> ObjcId {
 
 /// The keyboard comes up for a field of `win`: its traits, its place (the caret line, `area`
 /// x, y, w, h in window points), the focus.
-pub(super) fn show(win: &'static Win, area: [f32; 4], config: u32) {
+pub(super) fn show(win: &'static Win, area: [f32; 4], config: u32, taken: u64) {
     let t = text();
     t.owner.set(Some(win));
     let replaced_view = configure(config);
@@ -229,7 +232,8 @@ pub(super) fn show(win: &'static Win, area: [f32; 4], config: u32) {
     let view = t.view.get();
     unsafe {
         let focused: BOOL = msg_send![view, isFirstResponder];
-        if focused != YES {
+        // An app that hasn't heard yet that iOS closed the keyboard doesn't mean to open it again.
+        if focused != YES && taken >= t.closed.get() {
             let () = msg_send![view, becomeFirstResponder];
         }
         if let Some(old) = replaced_view {
@@ -253,6 +257,8 @@ pub(super) fn hide() {
         (*view).set_ivar::<BOOL>("programmatic_update", NO);
         let () = msg_send![view, resignFirstResponder];
     }
+    // The app knows about this one, so its next show counts.
+    text().closed.set(0);
 }
 
 /// The session is gone: its field gives up the keyboard.
@@ -849,7 +855,10 @@ fn define_observer() -> *const Class {
             let (open, height) = keyboard_cover(note, win.view);
             let (duration, curve) = keyboard_animation(note);
             let id = win.id.get();
-            win.push(|q| q.ime_animate(id, height, open, duration, curve));
+            let number = win.push(|q| q.ime_animate(id, height, open, duration, curve));
+            if !open {
+                text().closed.set(number);
+            }
         });
     }
     extern "C" fn did_change_frame(_: &Object, _: Sel, note: ObjcId) {

@@ -2267,6 +2267,9 @@ impl Cx {
         // it re-opens the keyboard the user just closed. Drop the stale shows.
         self.platform_ops
             .retain(|op| !matches!(op, CxOsOp::ShowTextIME(..)));
+        // iOS closed its keyboard already. Our hide would also empty its text view,
+        // and a tap on the same field doesn't fill it again.
+        #[cfg(not(target_os = "ios"))]
         self.platform_ops.push_back(CxOsOp::HideTextIME);
     }
 
