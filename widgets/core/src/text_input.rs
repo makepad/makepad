@@ -1344,6 +1344,7 @@ impl TextInput {
     pub fn set_selection(&mut self, cx: &mut Cx, selection: Selection) {
         self.place_selection(selection);
         self.draw_bg.redraw(cx);
+        self.push_ime_context(cx);
     }
 
     /// All of setting a selection but the redraw. True when a draw would show
@@ -2362,6 +2363,7 @@ impl TextInput {
         self.marks.clear_on_edit();
         self.check_text_is_empty(cx, Animate::Yes);
         self.draw_bg.redraw(cx);
+        self.push_ime_context(cx);
         self.emit_change(cx, uid);
         cx.hide_clipboard_actions();
         Ok(())
@@ -2462,6 +2464,15 @@ impl TextInput {
             | TextInputContentType::Password
             | TextInputContentType::NewPassword
             | TextInputContentType::FullStreetAddress => InputMode::Text,
+        }
+    }
+
+    /// Sends our text and caret to the platform right away if we're focused. The next draw does that
+    /// too, but what's typed before it would go into our old text, e.g., a message that was just sent.
+    fn push_ime_context(&mut self, cx: &mut Cx) {
+        let area = self.draw_bg.area();
+        if !area.is_empty() && cx.has_key_focus(area) && !self.is_read_only {
+            self.update_ime_context(cx);
         }
     }
 
@@ -3156,6 +3167,7 @@ impl Widget for TextInput {
             self.draw_bg.redraw(cx);
         }
         self.check_text_is_empty(cx, Animate::Yes);
+        self.push_ime_context(cx);
     }
 
     fn draw_walk(&mut self, cx: &mut Cx2d, _scope: &mut Scope, walk: Walk) -> DrawStep {
@@ -4212,6 +4224,11 @@ impl Widget for TextInput {
                 cx.widget_action(uid, TextInputAction::KeyDownUnhandled(event));
             }
             _ => {}
+        }
+
+        // These may have changed our text or moved our caret.
+        if let Event::KeyDown(_) | Event::TextInput(_) | Event::TextCut(_) = event {
+            self.push_ime_context(cx);
         }
     }
 }

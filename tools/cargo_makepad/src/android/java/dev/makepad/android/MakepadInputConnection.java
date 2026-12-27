@@ -109,12 +109,27 @@ public class MakepadInputConnection extends BaseInputConnection {
     }
 
     private void notifyStateChanged() {
-        if (mBatchEditNestCount > 0) {
-            mPendingStateNotification = true;
-            return;
+        mPendingStateNotification = true;
+        if (mBatchEditNestCount == 0) {
+            notifyPendingStateChange();
         }
-        notifyImeOfSelectionUpdate();
-        notifyRustOfTextState();
+    }
+
+    // A key or an action calls this too, so it can't overtake the changes of an unfinished batch
+    // edit, e.g., when a keyboard app corrects the last word and submits the text in one batch.
+    private void notifyPendingStateChange() {
+        if (mPendingStateNotification) {
+            mPendingStateNotification = false;
+            notifyImeOfSelectionUpdate();
+            notifyRustOfTextState();
+        }
+    }
+
+    // Reports a key that the keyboard app typed as a character instead of sending its key event.
+    private void sendTypedKey(int keyCode, int metaState, boolean isRepeat) {
+        notifyPendingStateChange();
+        MakepadNative.surfaceOnKeyDown(keyCode, metaState, isRepeat);
+        MakepadNative.surfaceOnKeyUp(keyCode, metaState);
     }
 
     private boolean isTextKey(KeyEvent event) {
@@ -131,7 +146,8 @@ public class MakepadInputConnection extends BaseInputConnection {
             || keyCode == KeyEvent.KEYCODE_MOVE_HOME
             || keyCode == KeyEvent.KEYCODE_MOVE_END
             || keyCode == KeyEvent.KEYCODE_PAGE_UP
-            || keyCode == KeyEvent.KEYCODE_PAGE_DOWN;
+            || keyCode == KeyEvent.KEYCODE_PAGE_DOWN
+            || keyCode == KeyEvent.KEYCODE_TAB;
     }
 
     // Clear sent buffer (e.g., after applying genuine Rust update)
@@ -208,9 +224,8 @@ public class MakepadInputConnection extends BaseInputConnection {
             mBatchEditNestCount--;
         }
         // Notify Rust when batch edit completes
-        if (mBatchEditNestCount == 0 && mPendingStateNotification) {
-            mPendingStateNotification = false;
-            notifyStateChanged();
+        if (mBatchEditNestCount == 0) {
+            notifyPendingStateChange();
         }
         return mBatchEditNestCount > 0;
     }
@@ -342,6 +357,7 @@ public class MakepadInputConnection extends BaseInputConnection {
         // if Rust echoes it back via updateImeTextState(). See architecture comment
         // at class definition for full explanation.
         recordSentToRust(fullText);
+        mSurface.mIsRustComposing = compStart >= 0;
 
         MakepadNative.onImeTextStateChanged(fullText, selStart, selEnd, compStart, compEnd);
     }
@@ -422,6 +438,16 @@ public class MakepadInputConnection extends BaseInputConnection {
 
     @Override
     public boolean commitText(CharSequence text, int newCursorPosition) {
+        if (TextUtils.equals(text, "\t")) {
+            sendTypedKey(KeyEvent.KEYCODE_TAB, 0, false);
+            return true;
+        }
+        KeyEvent enter = TextUtils.equals(text, "\n") ? mSurface.takeSubmittingEnter() : null;
+        if (enter != null) {
+            sendTypedKey(enter.getKeyCode(), enter.getMetaState(), enter.getRepeatCount() > 0);
+            return true;
+        }
+
         // Filter input based on input mode (e.g., prevent emojis in numeric fields)
         CharSequence filtered = filterInput(text);
         if (filtered == null) {
@@ -472,13 +498,14 @@ public class MakepadInputConnection extends BaseInputConnection {
 
     @Override
     public boolean finishComposingText() {
-        Editable editable = mSurface.getEditable();
-        boolean hadComposition = BaseInputConnection.getComposingSpanStart(editable) >= 0;
+        boolean wasComposing = mSurface.isComposing();
 
         // Let BaseInputConnection clear the composing spans
         boolean result = super.finishComposingText();
 
-        if (hadComposition) {
+        // If Rust isn't composing, there's nothing to tell it. Our text may still lack what the last
+        // physical keys typed, and sending it would undo that.
+        if (wasComposing) {
             notifyStateChanged();
         } else {
             notifyImeOfSelectionUpdate();
@@ -758,7 +785,14 @@ public class MakepadInputConnection extends BaseInputConnection {
         // delete the full code point, not just one code unit which would corrupt the string.
         int action = event.getAction();
         int keyCode = event.getKeyCode();
-        if (isNavigationKey(keyCode)) {
+        boolean isEnter = MakepadSurface.isEnterKey(keyCode);
+        if (isEnter && action == KeyEvent.ACTION_DOWN && mSurface.addsLine(event)) {
+            // Some IMEs send sendKeyEvent(ENTER) instead of commitText("\n").
+            // commitText ensures proper notification to Rust via ImeTextState
+            return commitText("\n", 1);
+        }
+        if (isNavigationKey(keyCode) || isEnter) {
+            notifyPendingStateChange();
             int metaState = event.getMetaState();
             if (action == KeyEvent.ACTION_DOWN) {
                 MakepadNative.surfaceOnKeyDown(keyCode, metaState, event.getRepeatCount() > 0);
@@ -770,7 +804,6 @@ public class MakepadInputConnection extends BaseInputConnection {
 
         boolean handledTextKey = keyCode == KeyEvent.KEYCODE_DEL
             || keyCode == KeyEvent.KEYCODE_FORWARD_DEL
-            || keyCode == KeyEvent.KEYCODE_ENTER
             || isTextKey(event);
 
         if (action == KeyEvent.ACTION_UP && handledTextKey) {
@@ -803,19 +836,6 @@ public class MakepadInputConnection extends BaseInputConnection {
                 }
                 // No selection - delete one code point after cursor
                 return deleteSurroundingTextInCodePoints(0, 1);
-            }
-
-            if (keyCode == KeyEvent.KEYCODE_ENTER) {
-                // Handle Enter key from IME
-                // Some IMEs send sendKeyEvent(ENTER) instead of commitText("\n")
-                if (mSurface.isMultiline()) {
-                    // For multiline: insert newline via commitText
-                    // This ensures proper notification to Rust via ImeTextState
-                    return commitText("\n", 1);
-                }
-                // For single-line: block the Enter key event
-                // The action button (Done/Go/etc) is handled via performEditorAction
-                return true;
             }
 
             if (isTextKey(event)) {
@@ -851,6 +871,8 @@ public class MakepadInputConnection extends BaseInputConnection {
             // single-line fields so accepting the action never inserts text.
             actionCode = EditorInfo.IME_ACTION_DONE;
         }
+
+        notifyPendingStateChange();
 
         // Notify Rust about the editor action
         // For single-line inputs, this should trigger TextInputAction::Returned
