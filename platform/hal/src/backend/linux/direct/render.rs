@@ -1544,7 +1544,7 @@ pub(super) fn run(state:Arc<State>,device:Arc<Device>) {
                 rescan = true; false
             }
         };
-        let mut deadline = if busy { now + Duration::from_micros(500) } else if rescan && context.active { now + Duration::from_millis(1) } else { next_scan };
+        let mut deadline = if busy || (rescan && context.active) { Instant::now() + Duration::from_millis(1) } else { next_scan };
         // the virtual head's pending tick (it is not `busy`: no polling between ticks)
         if let Some(due) = context.virtual_head.as_ref().filter(|_| context.active).and_then(|h| h.pending.map(|_| h.due)) {
             deadline = deadline.min(Instant::now() + Duration::from_nanos(due.saturating_sub(crate::clock_ns())));

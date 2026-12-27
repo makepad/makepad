@@ -31,10 +31,23 @@ use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
 
 type Key = (u32, Id);
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The time between two frames of a display that refreshes `refresh` times a second.
+fn frame_period(refresh: f32) -> Duration {
+    Duration::try_from_secs_f64(1.0 / refresh as f64).unwrap_or(Duration::from_nanos(16_666_667))
+}
+
+/// Picks the time the next frame counts from: when this one was `due`, so that late starts
+/// don't add up, or now once it's a whole period late.
+fn pick_frame_start(due: Instant, refresh: f32) -> Instant {
+    let now = Instant::now();
+    if now.saturating_duration_since(due) < frame_period(refresh) { due } else { now }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
