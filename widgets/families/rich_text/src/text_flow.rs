@@ -1267,8 +1267,12 @@ pub struct TextFlow {
     table_row_layout: Layout,
     #[live]
     table_cell_layout: Layout,
+    /// The column count of the table we're directly in. It's 0 in a table's cells, where white space is content.
     #[rust]
     pub table_num_columns: usize,
+    /// The column counts of the tables whose cells we're in, outermost first.
+    #[rust]
+    outer_table_num_columns: Vec<usize>,
     /// Horizontal alignment of the currently active table cell, which its
     /// turtle applies to each of its rows. Set by `begin_table_cell`, cleared
     /// by `end_table_cell`. Outside a cell it is always 0.0 (left).
@@ -2124,6 +2128,7 @@ impl TextFlow {
         self.mark_as_line_start();
         self.clear_line_break_after();
         self.table_num_columns = 0;
+        self.outer_table_num_columns.clear();
         self.in_table_header = false;
         self.table_row_cell_rects.clear();
         self.table_is_first_row = false;
@@ -3318,6 +3323,7 @@ impl TextFlow {
             self.last_row_y = f64::NAN;
         }
         self.mark_as_line_start();
+        self.outer_table_num_columns.push(std::mem::take(&mut self.table_num_columns));
         self.cell_text_align_x = align_x;
         self.is_at_block_start = true;
     }
@@ -3342,6 +3348,7 @@ impl TextFlow {
         if let Some(Some(row)) = self.open_table_rows.last_mut() {
             row.max_lines_drawn = row.max_lines_drawn.max(self.lines_drawn);
         }
+        self.table_num_columns = self.outer_table_num_columns.pop().unwrap_or(0);
         self.cell_text_align_x = 0.0;
         // Drop any trailing block margin inside the cell; the cell itself counts as content.
         self.pending_block_margin = 0.0;
