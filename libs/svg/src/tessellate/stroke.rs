@@ -386,7 +386,7 @@ impl Tessellator {
             let pt = (p1.x + p1.dmx * inner_w, p1.y + p1.dmy * inner_w);
             (pt, pt)
         };
-        let mut push_pair = |inner: (f32, f32), outer: (f32, f32)| {
+        let mut push_pair = |inner: (f32, f32), inner_u: f32, outer: (f32, f32)| {
             if left_inner {
                 verts.push(VVertex::new(inner.0, inner.1, inner_u, 1.0));
                 verts.push(VVertex::new(outer.0, outer.1, outer_u, 1.0));
@@ -397,12 +397,12 @@ impl Tessellator {
         };
         if (p1.flags & PT_BEVEL) == 0 {
             let outer = (p1.x + p1.dmx * outer_w, p1.y + p1.dmy * outer_w);
-            push_pair(inner0, outer);
-            push_pair(inner1, outer);
+            push_pair(inner0, inner_u, outer);
+            push_pair(inner1, inner_u, outer);
         } else {
             let outer0 = (p1.x + dlx0 * outer_w, p1.y + dly0 * outer_w);
             let outer1 = (p1.x + dlx1 * outer_w, p1.y + dly1 * outer_w);
-            push_pair(inner0, outer0);
+            push_pair(inner0, inner_u, outer0);
             if matches!(line_join, LineJoin::Round) {
                 let radius = outer_w.abs();
                 let a0 = (dly0 * outer_w).atan2(dlx0 * outer_w);
@@ -412,15 +412,15 @@ impl Tessellator {
                 } else if sweep < -std::f32::consts::PI {
                     sweep += std::f32::consts::TAU;
                 }
-                let step = 2.0 * (radius / (radius + 0.25)).clamp(-1.0, 1.0).acos();
+                let step = 2.0 * (radius / (radius + self.tess_tol)).clamp(-1.0, 1.0).acos();
                 let segments = if step > 1e-4 { ((sweep.abs() / step).ceil() as usize).clamp(1, 64) } else { 1 };
-                let inner_mid = if inner0 == inner1 { inner0 } else { (p1.x, p1.y) };
+                let (inner_mid, mid_u) = if inner0 == inner1 { (inner0, inner_u) } else { ((p1.x, p1.y), 0.5) };
                 for k in 1..segments {
                     let angle = a0 + sweep * k as f32 / segments as f32;
-                    push_pair(inner_mid, (p1.x + angle.cos() * radius, p1.y + angle.sin() * radius));
+                    push_pair(inner_mid, mid_u, (p1.x + angle.cos() * radius, p1.y + angle.sin() * radius));
                 }
             }
-            push_pair(inner1, outer1);
+            push_pair(inner1, inner_u, outer1);
         }
         let end = verts.len() as u32;
         let mut pair = if vi >= base + 2 { vi - 2 } else { vi };
