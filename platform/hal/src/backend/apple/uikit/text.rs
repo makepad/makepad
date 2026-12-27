@@ -12,6 +12,7 @@ use super::app::app;
 use super::classes::shielded;
 use super::keys;
 use super::window::Win;
+use super::Shared;
 use crate::clipboard::ClipboardData;
 use crate::types::input::ime_config as cfg;
 use crate::types::*;
@@ -60,6 +61,9 @@ struct Text {
     typed_enters: RefCell<Vec<TypedEnter>>,
     /// the newest of them, also once iOS typed it
     latest_enter: Cell<Option<TypedEnter>>,
+    /// while the app has yet to handle a key, a tap or a paste: what was typed since, oldest
+    /// first, with an empty text for each Backspace, and the hardware Enter behind a line break
+    waiting: RefCell<Option<Vec<(String, Option<TypedEnter>)>>>,
     physical_keyboard: Cell<bool>,
 }
 
@@ -84,6 +88,7 @@ fn text() -> &'static Text {
                 pushed_text: Cell::new(None),
                 typed_enters: RefCell::new(Vec::new()),
                 latest_enter: Cell::new(None),
+                waiting: RefCell::new(None),
                 physical_keyboard: Cell::new(false),
             })
         })
@@ -276,6 +281,9 @@ pub(super) fn hide() {
         return;
     }
     text().pushed_text.set(None);
+    if let Some(waiting) = text().waiting.borrow_mut().as_mut() {
+        waiting.clear();
+    }
     unsafe {
         (*view).set_ivar::<BOOL>("programmatic_update", YES);
         let () = msg_send![view, setText: str_to_nsstring("")];
@@ -555,6 +563,39 @@ fn take_typed_enter() -> Option<TypedEnter> {
     Some(repeat)
 }
 
+/// What's typed from now on waits until the app has handled everything (`type_waiting`).
+pub(super) fn wait_for_app() {
+    text().waiting.borrow_mut().get_or_insert_default();
+}
+
+/// Types what waited, since the app's new text and caret are in the view now.
+pub(super) fn type_waiting() {
+    // another key or tap came in the meantime
+    if Shared::global().holding() {
+        return;
+    }
+    let view = text().view.get();
+    for (typed, enter) in text().waiting.take().unwrap_or_default() {
+        if let Some(enter) = enter {
+            text().typed_enters.borrow_mut().insert(0, TypedEnter { at: Instant::now(), ..enter });
+        }
+        // SAFETY: main thread, and `create_view` made the text view, which is its own delegate
+        unsafe {
+            let typed_text = str_to_nsstring(&typed);
+            let selection: NSRange = msg_send![view, selectedRange];
+            let is_accepted: BOOL = msg_send![view, textView: view shouldChangeTextInRange: selection replacementText: typed_text];
+            if is_accepted != YES {
+                continue;
+            }
+            if typed.is_empty() {
+                let () = msg_send![view, deleteBackward];
+            } else {
+                let () = msg_send![view, insertText: typed_text];
+            }
+        }
+    }
+}
+
 /// Command V and the edit menu's Paste: the pasteboard's text, as pasted text.
 pub(super) fn paste(win: &Win) {
     let content = unsafe {
@@ -564,7 +605,7 @@ pub(super) fn paste(win: &Win) {
     };
     if !content.is_empty() {
         let id = win.id.get();
-        win.push(|q| q.text(id, input::text::PASTE, content.as_bytes(), 0));
+        win.push_input(|q| q.text(id, input::text::PASTE, content.as_bytes(), 0));
     }
 }
 
@@ -741,7 +782,7 @@ fn define_text_view() -> *const Class {
     }
     // Return and Enter come here as a line break, after everything typed before them. The view takes it
     // (it syncs in order), unless it is the app's submit. Tab moves the focus (the app's), never a tab.
-    extern "C" fn should_change(this: &Object, _: Sel, _: ObjcId, _: NSRange, replacement: ObjcId) -> BOOL {
+    extern "C" fn should_change(this: &Object, _: Sel, _: ObjcId, range: NSRange, replacement: ObjcId) -> BOOL {
         unsafe {
             // while the app is writing, iOS only asks to autocorrect a word that isn't finished yet,
             // e.g. when the caret moves
@@ -750,6 +791,16 @@ fn define_text_view() -> *const Class {
             }
             if replacement != nil {
                 let s = nsstring_to_string(replacement);
+                if let Some(waiting) = text().waiting.borrow_mut().as_mut() {
+                    let selection: NSRange = msg_send![this, selectedRange];
+                    let is_at_caret = range.location + range.length == selection.location + selection.length;
+                    // an autocorrection replaces a word that isn't selected, and it's for the old text
+                    if is_at_caret && (s.is_empty() || range.length == selection.length) {
+                        let enter = if s == "\n" { take_typed_enter() } else { None };
+                        waiting.push((s, enter));
+                    }
+                    return NO;
+                }
                 if s == "\n" {
                     let enter = take_typed_enter();
                     // the soft keyboard's Return only submits a single-line field

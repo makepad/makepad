@@ -167,6 +167,18 @@ impl Win {
         Shared::global().push(self.sid.get(), f)
     }
 
+    /// Pushes a key, a tap or a paste, and what's typed next waits until the app has handled it.
+    /// Text that's being composed doesn't wait, since the keyboard would lose it.
+    #[cfg(target_os = "ios")]
+    pub(super) fn push_input(&self, f: impl FnOnce(&mut crate::buffers::EventQueue)) {
+        if !self.retired.get() && super::text::focused() && !super::text::is_composing() {
+            super::text::wait_for_app();
+            Shared::global().push_held(self.sid.get(), None, f);
+        } else {
+            self.push(f);
+        }
+    }
+
     pub fn dpi(&self) -> f64 {
         unsafe { msg_send![self.view, contentScaleFactor] }
     }
@@ -308,7 +320,12 @@ impl Win {
         }
         let count = touches.len() as u32;
         let id = self.id.get();
-        self.push(|q| q.touch(id, count, &bytes));
+        let touch = |q: &mut crate::buffers::EventQueue| q.touch(id, count, &bytes);
+        if phase == input::touch::MOVE {
+            self.push(touch);
+        } else {
+            self.push_input(touch);
+        }
         touches.retain_mut(|(_, point)| {
             if point.phase == input::touch::STOP {
                 return false;

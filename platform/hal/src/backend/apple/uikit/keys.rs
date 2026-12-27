@@ -164,7 +164,7 @@ pub fn key(win: &Win, code: KeyCode, mods: u32, down: bool) {
             KeyCode::KeyC | KeyCode::KeyX => {
                 if down {
                     let id = win.id.get();
-                    win.push(|q| q.key_down(id, code.to_index(), false, mods));
+                    win.push_input(|q| q.key_down(id, code.to_index(), false, mods));
                 }
                 return;
             }
@@ -179,7 +179,7 @@ pub fn key(win: &Win, code: KeyCode, mods: u32, down: bool) {
     }
     let id = win.id.get();
     if down {
-        win.push(|q| q.key_down(id, code.to_index(), false, mods));
+        win.push_input(|q| q.key_down(id, code.to_index(), false, mods));
     } else {
         win.push(|q| q.key_up(id, code.to_index(), mods));
     }
