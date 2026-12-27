@@ -741,6 +741,11 @@ pub fn build(
     let build_crate = get_build_crate_from_args(args)?;
     let cwd = std::env::current_dir().unwrap();
     let info_plist = crate::apple::info_plist::load(&cwd, build_crate, apple_target.os())?;
+    let info_plist_requests = if matches!(apple_target.os(), AppleOs::Ios) {
+        crate::apple::info_plist::collect_requests(build_crate, apple_target.toolchain(), args)?
+    } else {
+        Vec::new()
+    };
     let binary_name =
         get_package_binary_name(build_crate).unwrap_or_else(|| build_crate.to_string());
 
@@ -767,6 +772,11 @@ pub fn build(
         Some(overrides) => overrides.merge(&generated_plist)?,
         None => generated_plist,
     };
+    let plist_contents = crate::apple::info_plist::merge_requests(
+        &plist_contents,
+        &info_plist_requests,
+        &plist.identifier,
+    )?;
 
     let target_dir = cargo_target_dir(&cwd);
     let target_dir_str = target_dir.to_string_lossy().to_string();
