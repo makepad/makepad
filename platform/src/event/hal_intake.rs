@@ -1415,6 +1415,21 @@ impl Cx {
         }
         let hal_window = self.hal.windows.entry(window_id.0).or_default();
         let first = !hal_window.confirmed;
+        // Windows moves a minimized window far off screen and shrinks it. So we keep the geometry it had,
+        // and don't paint it until it's back.
+        if cfg!(target_os = "windows") && !first {
+            if state == window_state::MINIMIZE {
+                if !self.windows[window_id].paint_paused {
+                    hal_window.minimized = true;
+                    self.set_window_paused(window_id, true);
+                }
+                return;
+            }
+            if std::mem::take(&mut hal_window.minimized) {
+                self.set_window_paused(window_id, false);
+            }
+        }
+        let hal_window = self.hal.windows.entry(window_id.0).or_default();
         hal_window.confirmed = true;
         let old_geom = self.windows[window_id].window_geom.clone();
         let mut new_geom = old_geom.clone();
