@@ -1091,7 +1091,10 @@ impl Batch {
         count(&shown);
         match ended(shown) {
             Some((outcome, shown)) => self.deliver(outcome, shown, complete, mailbox),
-            None if tries <= 1 => self.deliver(Outcome::Ran, false, complete, mailbox),
+            None if tries <= 1 => {
+                present.chain.out_of_tries.store(present.frame, Ordering::Release);
+                self.deliver(Outcome::Ran, false, complete, mailbox);
+            }
             None => {
                 let chain = present.chain.clone();
                 let frame = present.frame;
@@ -1137,7 +1140,10 @@ impl Batch {
         count(&shown);
         match ended(shown) {
             Some((outcome, shown)) => self.deliver(outcome, shown, complete, mailbox),
-            None if tries <= 1 => self.deliver(Outcome::Ran, false, complete, mailbox),
+            None if tries <= 1 => {
+                present.chain.out_of_tries.store(present.frame, Ordering::Release);
+                self.deliver(Outcome::Ran, false, complete, mailbox);
+            }
             None => {
                 let later = present.presenter.later();
                 lock(&later).push((std::time::Instant::now() + SHOW_RETRY, Box::new(move |closing: bool| {
