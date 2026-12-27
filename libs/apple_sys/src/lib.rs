@@ -135,6 +135,7 @@ extern "C" {
 #[cfg(any(target_os = "ios", target_os = "tvos"))]
 #[link(name = "UIKit", kind = "framework")]
 extern "C" {
+    pub static UIWindowSceneSessionRoleApplication: ObjcId;
     pub fn UIApplicationMain(
         argc: i32,
         argv: *mut *mut i8,

@@ -672,6 +672,8 @@ impl Device {
     /// compiles and releases. Afterwards `commit` keeps buffers back, `compile` drops its job and
     /// `retire` releases on the caller. The end of the process (`Metal::before_exit`) and `Drop`.
     pub fn stop_workers(&mut self) {
+        #[cfg(any(target_os = "ios", target_os = "tvos"))]
+        super::super::uikit::commits::set_submitter_stopping(true);
         if let Some(tx) = self.submit_tx.take() {
             for submission in self.submit_retry.drain(..) {
                 if tx.send(submission).is_err() { break; }
@@ -681,6 +683,8 @@ impl Device {
         if let Some(t) = self.submit_thread.take() {
             if t.join().is_err() { eprintln!("[hal-metal] the submit thread panicked"); }
         }
+        #[cfg(any(target_os = "ios", target_os = "tvos"))]
+        super::super::uikit::commits::set_submitter_stopping(false);
         if let Some(t) = self.alloc_thread.take() {
             if t.join().is_err() { eprintln!("[hal-metal] the allocator thread panicked"); }
         }
@@ -769,11 +773,15 @@ fn spawn_submitter(in_flight: InFlightQueue, mailbox: Mailbox) -> (SyncSender<Su
         .spawn(move || {
             let _ = &mailbox;
             while let Ok(mut submission) = rx.recv() {
+                #[cfg(any(target_os = "ios", target_os = "tvos"))]
+                let committing = super::super::uikit::commits::wait_to_commit(&submission.buffer);
                 let pool: ObjcId = unsafe { msg_send![class!(NSAutoreleasePool), new] };
                 submission.entry.committed_at = Some(Instant::now());
                 let buffer = submission.buffer.as_id();
                 lock_in_flight(&in_flight).push_back(submission.entry);
                 let _: () = unsafe { msg_send![buffer, commit] };
+                #[cfg(any(target_os = "ios", target_os = "tvos"))]
+                drop(committing);
                 if !submission.native_frames.is_empty() {
                     let _: () = unsafe { msg_send![buffer, waitUntilScheduled] };
                     let scheduled = super::super::media::layers::trace_enabled().then(Instant::now);

@@ -15,8 +15,8 @@ use std::path::{Path, PathBuf};
 ///   items: an app that hid its window on close shows it again here.
 /// - [`AppOpenSource::System`]: the OS routed an open request to the running
 ///   app: macOS `application:openURLs:` (Finder, `open`, URL schemes), iOS
-///   `application:openURL:options:`, Android `ACTION_VIEW` / `ACTION_SEND`
-///   intents.
+///   `scene:openURLContexts:` (or `scene:willConnectToSession:options:` when
+///   it launched the app), Android `ACTION_VIEW` / `ACTION_SEND` intents.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AppOpenEvent {
     pub items: Vec<AppOpenItem>,

@@ -165,11 +165,6 @@ impl<T> SessionTable<T> {
         self.session_mut(sid)?.remove(index)
     }
 
-    #[cfg(target_vendor = "apple")]
-    pub(crate) fn contains(&self, sid: u32, index: u32) -> bool {
-        self.get(sid, index).is_some()
-    }
-
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.sessions.iter().map(|(_, map)| map.len()).sum()
