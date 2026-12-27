@@ -627,16 +627,18 @@ impl Backend for Metal {
     fn next_due(&self, world: &World, sid: u32) -> Option<u64> {
         // timers, and the next look at transient targets while some hold storage
         let timer = exec::next_timer(world, sid).into_iter().chain(self.media.next_due(sid, world.now())).min();
+        // a target that the GPU still uses can't go yet, and the pump wakes when its frame is done
+        let completed = self.dev.completed.load(std::sync::atomic::Ordering::Acquire);
         let trim = world.session(sid).and_then(|s| {
             s.textures
                 .iter_of(sid)
-                .filter(|(id, e)| e.val.usage & usage::TRANSIENT != 0 && self.tex.contains(sid, id.index))
+                .filter(|(id, e)| e.val.usage & usage::TRANSIENT != 0 && self.tex.get(sid, id.index).is_some_and(|t| t.gen == id.gen && t.last_bound <= completed))
                 .filter_map(|(id, _)| {
                     s.ledger.get(Kind::Texture, id.index)
                         .map(|l| l.last_used_ns.max(l.created_ns) + TRANSIENT_IDLE_NS)
                 })
                 .min()
-        });
+        }).map(|due| due.max(self.housekept_ns + HOUSEKEEPING_NS));
         let restore = (sid == HOST && !self.restores.is_empty()).then(|| world.now() + 16_666_667);
         // the arena's next spare chunk going idle, which `housekeeping` gives back even if nothing else wakes the pump
         let arena = self.dev.arena_trim_due(self.housekept_ns).map(|due| due.max(self.housekept_ns + HOUSEKEEPING_NS));

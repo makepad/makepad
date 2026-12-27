@@ -251,6 +251,7 @@ pub(super) fn did_finish_launching() {
         if seconds_left != f64::MAX {
             a.place.set(Some(lifecycle::BACKGROUND));
             LAUNCH.store(launch::BACKGROUND, Ordering::Release);
+            super::commits::hold();
         }
         Shared::global().publish_ready(scale as f32);
         if super::log_enabled() {
@@ -423,6 +424,7 @@ pub(super) fn lifecycle(kind: u32) {
         lifecycle::PAUSE => a.active.set(false),
         lifecycle::FOREGROUND => {
             a.place.set(Some(kind));
+            super::commits::release();
             // the UI that a session held back in a background launch starts now
             if LAUNCH.swap(launch::NORMAL, Ordering::AcqRel) == launch::BACKGROUND {
                 crate::Hal::global().wake();
@@ -437,7 +439,10 @@ pub(super) fn lifecycle(kind: u32) {
     }
     a.broadcast(kind);
     match kind {
-        lifecycle::BACKGROUND => begin_background_task(),
+        lifecycle::BACKGROUND => {
+            begin_background_task();
+            super::commits::hold();
+        }
         // the session threads handle it; the main thread never waits on a hop to itself
         lifecycle::DESTROYED => Shared::global().wait_handled(TERMINATE_WAIT),
         _ => {}

@@ -17,6 +17,7 @@
 pub(crate) mod a11y;
 mod app;
 mod classes;
+pub(super) mod commits;
 #[cfg(target_os = "ios")]
 mod dialog;
 #[cfg(target_os = "ios")]
