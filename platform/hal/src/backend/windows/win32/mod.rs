@@ -520,7 +520,10 @@ impl Shared {
                     if !w.demand {
                         continue;
                     }
-                    if w.compositor && w.waitable.is_none() && (clock.is_some() || ticker.is_some()) {
+                    // a held credit: the last frame wasn't presented (a minimized window's never is), so the
+                    // swapchain can't pace this window
+                    let follows_the_clock = if w.waitable.is_some() { w.credit } else { w.compositor };
+                    if follows_the_clock && (clock.is_some() || ticker.is_some()) {
                         clocked.push(*key);
                         continue;
                     }
