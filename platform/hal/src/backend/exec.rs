@@ -2468,14 +2468,15 @@ fn os_cmd(gpu: &mut dyn Gpu, sid: u32, cmd: OsCmd) -> bool {
 
 /// The activation token an app passed with `ActivateWindow`, as the window system may see it: it
 /// came from another process (a launcher's environment, a second instance), so only printable
-/// UTF-8 without spaces passes, and no longer than a Wayland request carries (a real token is
-/// tens of bytes). Anything else activates without a token, as with none.
+/// UTF-8 passes (spaces too: GNOME's launch ids hold the app's name), and no longer than a
+/// Wayland request carries (a real token is tens of bytes). Anything else activates without a
+/// token, as with none.
 pub(crate) fn activation_token(bytes: &[u8]) -> Option<String> {
     const MAX_TOKEN: usize = 1024;
     if bytes.is_empty() {
         return None;
     }
-    let token = std::str::from_utf8(bytes).ok().filter(|t| t.len() <= MAX_TOKEN && t.chars().all(|c| !c.is_control() && !c.is_whitespace()));
+    let token = std::str::from_utf8(bytes).ok().filter(|t| t.len() <= MAX_TOKEN && t.chars().all(|c| !c.is_control()));
     if token.is_none() {
         eprintln!("[hal] ActivateWindow: the activation token is not one a window system issues ({} bytes); activating without it", bytes.len());
     }
