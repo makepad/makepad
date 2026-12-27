@@ -461,9 +461,13 @@ impl Context {
             #[cfg(target_os = "android")]
             self.surfaces.store(self.windows.len(), std::sync::atomic::Ordering::SeqCst);
             self.bind(surface)?;
-            // the shell paces frames (FrameReady); a swap never waits for the compositor. On
-            // Android a swap waits for a free buffer, like Vulkan's FIFO swapchain there.
-            unsafe { (self.share.egl.interval)(self.share.display, if cfg!(target_os = "android") { 1 } else { 0 }) };
+            // the shell paces frames (FrameReady); on Wayland a swap never waits for the compositor. On X11
+            // and Android it waits for the display's refresh, like Vulkan's FIFO swapchain there, so it can't tear.
+            #[cfg(target_os = "linux")]
+            let interval = if self.wayland.is_some() { 0 } else { 1 };
+            #[cfg(target_os = "android")]
+            let interval = 1;
+            unsafe { (self.share.egl.interval)(self.share.display, interval) };
         } else {
             let w = self.windows.get_mut(&key).unwrap();
             if w.size != native.size {
