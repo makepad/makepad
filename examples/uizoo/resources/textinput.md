@@ -3,6 +3,7 @@ The standard text input form element.
 
 ### Attributes
 - blink_speed (float)
+- blink_timeout (float) - seconds after the last input until the caret stops blinking, or 0 for never
 - empty_text (String)
 - is_password (bool)
 - is_read_only (bool)

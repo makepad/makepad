@@ -881,9 +881,6 @@ pub struct DrawTextMatch {
     pub wash: f32,
 }
 
-/// Caret phases (half a blink each) a focused field shows after its last input.
-const CARET_BLINKS: u32 = 20;
-
 #[derive(Script, Widget, Animator)]
 pub struct TextInput {
     #[uid]
@@ -1003,6 +1000,10 @@ pub struct TextInput {
     text: String,
     #[live(0.5)]
     blink_speed: f64,
+    /// Seconds after the last input until the caret stops blinking and stays lit.
+    /// With 0, it blinks for as long as the field has the focus.
+    #[live(10.0)]
+    blink_timeout: f64,
 
     #[rust]
     password_text: String,
@@ -1295,13 +1296,19 @@ impl TextInput {
     }
 
     pub fn set_is_read_only(&mut self, cx: &mut Cx, is_read_only: bool) {
+        let has_changed = self.is_read_only != is_read_only;
         self.is_read_only = is_read_only;
         // Flipped to read-only while focused: drop the keyboard now, since the draw
         // path no longer re-shows it (gated on !is_read_only). Guard against Area::Empty
         // (a never-drawn/reapplied field) so we don't false-match an Empty key focus.
         let area = self.draw_bg.area();
-        if is_read_only && !area.is_empty() && cx.has_key_focus(area) {
+        let is_focused = !area.is_empty() && cx.has_key_focus(area);
+        if is_read_only && is_focused {
             cx.hide_text_ime();
+        }
+        if has_changed && is_focused {
+            // The caret only blinks while we take text.
+            self.reset_blink_timer(cx);
         }
         cx.set_key_focus_takes_text(area, !is_read_only);
         self.laidout_text = None;
@@ -1392,10 +1399,8 @@ impl TextInput {
     pub fn reset_blink_timer(&mut self, cx: &mut Cx) {
         self.animator_cut(cx, ids!(blink.off));
         self.blinks = 0;
-        if !self.is_read_only {
-            cx.stop_timer(self.blink_timer);
-            self.blink_timer = cx.start_timeout(self.blink_speed)
-        }
+        cx.stop_timer(self.blink_timer);
+        self.blink_timer = if self.is_read_only { Timer::empty() } else { cx.start_timeout(self.blink_speed) };
     }
 
     fn cursor_to_position(&self, cursor: Cursor) -> Result<CursorPosition, ()> {
@@ -3254,7 +3259,10 @@ impl Widget for TextInput {
         if self.blink_timer.is_event(event).is_some() {
             self.blinks += 1;
             let visible = self.animator_in_state(cx, ids!(blink.off));
-            if visible && self.blinks >= CARET_BLINKS {
+            let left_alone = self.blink_timeout > 0.0 && self.blinks as f64 * self.blink_speed >= self.blink_timeout;
+            // A field that isn't shown isn't told when the focus goes elsewhere.
+            let is_focused = cx.has_key_focus(self.draw_bg.area());
+            if !is_focused || (visible && left_alone) {
                 // Left alone, the caret stays lit and a focused field draws
                 // nothing; input or a new focus starts it blinking again.
                 self.blink_timer = Timer::empty();
