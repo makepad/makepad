@@ -121,6 +121,8 @@ pub(crate) struct HalWindow {
     pub(crate) paced: bool,
     /// A `FrameReady` for this window arrived and no frame of it was built since.
     pub(crate) credit: bool,
+    /// Its painting is paused because it's minimized (Windows only).
+    pub(crate) minimized: bool,
 }
 
 pub struct HalClient {

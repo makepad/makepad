@@ -3,7 +3,8 @@
 //! through the HAL: window and OS commands become [`Op`]s posted to the main thread's dispatch
 //! window, input and window events become `RawEvent`s the pumping thread collects
 //! ([`Shared::drain_events`]). The main thread never takes the HAL's state lock and never waits
-//! for a session; a WndProc never waits for Cx (hit tests answer from the last published state).
+//! for a session; a WndProc never waits for Cx (hit tests answer from the last published state),
+//! except in a user's resize: `WM_SIZING` waits a bounded time for the app's frame at the new size.
 //!
 //! Frame pacing: each paced window's DXGI frame-latency waitable is a credit semaphore refilled
 //! when a present retires. The pacer thread waits for the credits of the windows that asked for
@@ -44,7 +45,7 @@ use crate::buffers::EventQueue;
 use crate::types::*;
 use crate::Id;
 use makepad_windows_sys::Win32::Foundation::*;
-use makepad_windows_sys::Win32::System::Threading::{CreateEventW, SetEvent, WaitForMultipleObjects};
+use makepad_windows_sys::Win32::System::Threading::{CreateEventW, SetEvent, WaitForMultipleObjects, WaitForSingleObject};
 use makepad_windows_sys::Win32::UI::WindowsAndMessaging::*;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -171,6 +172,12 @@ pub struct Native {
     pub alive: AtomicBool,
     /// transparent or with a system backdrop: its pixels' alpha shows what is behind
     pub see_through: AtomicBool,
+    /// its last frame's clear color, shown wherever its picture doesn't reach yet
+    pub clear: Mutex<Option<[f32; 4]>>,
+    /// the client size a user's resize waits for the app to draw (`WM_SIZING`)
+    pub awaited: Mutex<Option<[u32; 2]>>,
+    /// a frame of the `awaited` size is done
+    pub drawn: Condvar,
 }
 
 impl Native {
@@ -401,8 +408,10 @@ impl Shared {
     pub fn set_waitable(&self, key: Key, waitable: Option<Arc<Waitable>>) {
         let mut wins = lock(&self.pacer.wins);
         let w = wins.entry(key).or_default();
+        // the chain's first frame comes right after this, and it needs a credit too
+        // SAFETY: `waitable` keeps the handle open
+        w.credit = waitable.as_ref().is_some_and(|h| unsafe { WaitForSingleObject(h.0, 0) } == WAIT_OBJECT_0);
         w.waitable = waitable;
-        w.credit = false;
         w.sync = None;
         drop(wins);
         unsafe {
@@ -477,7 +486,8 @@ impl Shared {
 
     fn register(&self, key: Key, hwnd: HWND, popup: bool) -> Arc<Native> {
         let token = self.next_token.fetch_add(1, Ordering::Relaxed);
-        let native = Arc::new(Native { hwnd: hwnd.0 as usize, pixels: AtomicU64::new(0), token, popup, alive: AtomicBool::new(true), see_through: AtomicBool::new(false) });
+        let native = Arc::new(Native { hwnd: hwnd.0 as usize, pixels: AtomicU64::new(0), token, popup, alive: AtomicBool::new(true), see_through: AtomicBool::new(false),
+            clear: Mutex::new(None), awaited: Mutex::new(None), drawn: Condvar::new() });
         lock(&self.natives).insert(key, native.clone());
         native
     }
@@ -520,7 +530,10 @@ impl Shared {
                     if !w.demand {
                         continue;
                     }
-                    if w.compositor && w.waitable.is_none() && (clock.is_some() || ticker.is_some()) {
+                    // a held credit: the last frame wasn't presented (a minimized window's never is), so the
+                    // swapchain can't pace this window
+                    let follows_the_clock = if w.waitable.is_some() { w.credit } else { w.compositor };
+                    if follows_the_clock && (clock.is_some() || ticker.is_some()) {
                         clocked.push(*key);
                         continue;
                     }
@@ -747,7 +760,6 @@ impl Ticker {
 
     fn run(&self) {
         use makepad_windows_sys::Win32::Graphics::Dwm::DwmFlush;
-        use makepad_windows_sys::Win32::System::Threading::WaitForSingleObject;
         let mut nominal: Option<String> = None;
         let mut fast = 0u32;
         loop {

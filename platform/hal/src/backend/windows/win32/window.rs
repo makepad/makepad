@@ -5,7 +5,7 @@
 //! click or a caption drag, as on X11).
 
 use super::super::super::exec::OsCmd;
-use super::{a11y, appearance, clipboard, dialog, drag, identity, ime, keys, lock, log_enabled, menu, rawinput, tray, Key, Native, Op, Shared, WM_HAL_OPS};
+use super::{a11y, appearance, clipboard, dialog, drag, identity, ime, keys, lock, log_enabled, menu, rawinput, tray, Key, Native, Op, Shared, NOMINAL_FRAME, WM_HAL_OPS};
 use crate::backend::screen::{fit_window_rect_to_screens, Rect, Screen};
 use crate::types::*;
 use crate::Id;
@@ -98,6 +98,8 @@ pub(super) struct Win {
     alt_tap: Cell<bool>,
     /// keys whose press reached the app (their release goes too), a bit per virtual key
     forwarded: Cell<[u64; 4]>,
+    /// the geometry the app got before the window has it, in a user's resize (`WM_SIZING`)
+    sent_ahead: Cell<Option<(Key, [f64; 5], u32)>>,
 }
 
 impl Win {
@@ -490,6 +492,7 @@ fn create(s: &'static Shared, sid: u32, id: Id, kind: u32, parent: Id, geom: [f3
         fullscreen: Cell::new(false),
         alt_tap: Cell::new(false),
         forwarded: Cell::new([0; 4]),
+        sent_ahead: Cell::new(None),
     });
     // WM_NCCREATE takes this reference into GWLP_USERDATA (and the map takes its own)
     let raw = Rc::into_raw(win.clone());
@@ -573,6 +576,13 @@ fn publish_geom(w: &Win) {
             window_state::RESTORE
         }
     };
+    send_geom(w, outer, [cw, ch], state, false);
+}
+
+/// Tells the app that its window covers `outer`, with `cw` x `ch` client pixels. `is_ahead`: the
+/// window only gets there after this, and then the app isn't told again.
+fn send_geom(w: &Win, outer: RECT, [cw, ch]: [u32; 2], state: u32, is_ahead: bool) {
+    let dpi = w.dpi.get();
     let (mut x, mut y) = (outer.left as f64 / dpi, outer.top as f64 / dpi);
     if let (true, Some(parent)) = (w.popup(), w.parent.and_then(find)) {
         let mut pt = POINT { x: outer.left, y: outer.top };
@@ -583,6 +593,11 @@ fn publish_geom(w: &Win) {
         y = pt.y as f64 / dpi;
     }
     let (wp, hp) = (cw as f64 / dpi, ch as f64 / dpi);
+    let geom = (w.recipient.get(), [x, y, wp, hp, dpi], state);
+    if w.sent_ahead.get() == Some(geom) {
+        return;
+    }
+    w.sent_ahead.set(is_ahead.then_some(geom));
     w.push(|q, id| q.geom(id, x, y, wp, hp, dpi as f32, state));
 }
 
@@ -928,7 +943,11 @@ fn set_visuals(w: &Win, visuals: u32, _intensity: f32) {
     let inset = if transparent || backdrop != 0 { -1 } else { 0 };
     if let Some(native) = w.native.borrow().as_ref() {
         // the window's composition swapchain carries alpha from its next frame on
-        native.see_through.store(inset != 0, Ordering::Release);
+        if native.see_through.swap(inset != 0, Ordering::AcqRel) != (inset != 0) {
+            // what's under its picture has to change too (`WM_ERASEBKGND`)
+            // SAFETY: plain Win32 call on this live window's handle
+            unsafe { InvalidateRect(Some(hwnd), None, true) };
+        }
     }
     if log_enabled() {
         eprintln!("[hal-win32] window {:?}: visuals transparent={transparent} backdrop={backdrop}", w.own);
@@ -1388,7 +1407,21 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
             };
             return LRESULT(hit as isize);
         }
-        WM_ERASEBKGND => return LRESULT(1),
+        WM_ERASEBKGND => {
+            // shows wherever the app's picture doesn't reach yet, so it has that picture's clear color
+            let native = w.native.borrow();
+            if let Some((n, clear)) = native.as_ref().and_then(|n| Some((n, (*lock(&n.clear))?))) {
+                // GDI writes no alpha, so only black lets the backdrop of a see-through window through
+                let clear = if n.see_through.load(Ordering::Acquire) { [0.0; 4] } else { clear };
+                let [r, g, b, _] = clear.map(|c| (c.clamp(0.0, 1.0) * 255.0).round() as u32);
+                let mut client = RECT::default();
+                let _ = GetClientRect(hwnd, &mut client);
+                let brush = CreateSolidBrush(COLORREF(r | g << 8 | b << 16));
+                FillRect(HDC(wparam.0 as _), &client, brush);
+                makepad_windows_sys::desktop_capture::DeleteObject(brush.0);
+            }
+            return LRESULT(1);
+        }
         WM_GETMINMAXINFO => {
             if !w.popup() {
                 min_max_info(&w, &mut *(lparam.0 as *mut MINMAXINFO));
@@ -1409,6 +1442,25 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
                 }
                 return LRESULT(1);
             }
+        }
+        // A step of the user's resize: the app draws at the new size before the window takes it, so
+        // no empty strip shows along the edge.
+        WM_SIZING => {
+            let r = &*(lparam.0 as *const RECT);
+            let size = [(r.right - r.left).max(0) as u32, (r.bottom - r.top).max(0) as u32];
+            // with this off, only an outline moves and the window takes its new size at the end
+            let mut is_full_drag = makepad_windows_sys::core::BOOL(0);
+            let _ = SystemParametersInfoW(SPI_GETDRAGFULLWINDOWS, 0, Some(&mut is_full_drag as *mut _ as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
+            let native = w.native.borrow().clone();
+            if let Some(n) = native.filter(|n| is_full_drag.as_bool() && n.size() != size) {
+                *lock(&n.awaited) = Some(size);
+                send_geom(&w, *r, size, window_state::RESTORE, true);
+                // At most a refresh until the display takes a frame, and one to draw it. So an app that's
+                // slow, hung or doesn't draw at all can't hold up the resize.
+                let waited = n.drawn.wait_timeout_while(lock(&n.awaited), 2 * NOMINAL_FRAME, |awaited| awaited.is_some());
+                *waited.unwrap_or_else(|e| e.into_inner()).0 = None;
+            }
+            return LRESULT(1);
         }
         WM_SIZE => {
             // a minimized window's web views stop rendering until it is shown again
@@ -1459,6 +1511,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
         WM_EXITSIZEMOVE => {
             w.push(|q, id| q.resize_loop(id, false));
             publish_geom(&w);
+            w.sent_ahead.set(None);
         }
         WM_SETFOCUS => {
             ime::focus(&w);
