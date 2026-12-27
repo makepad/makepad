@@ -77,7 +77,7 @@ fn define_pulse_class() -> *const Class {
         shielded("appearance", std::panic::AssertUnwindSafe(app::read_appearance));
     }
     extern "C" fn screens_changed(_this: &Object, _: Sel, _note: ObjcId) {
-        shielded("screens", std::panic::AssertUnwindSafe(app::publish_screens));
+        shielded("screens", std::panic::AssertUnwindSafe(app::screens_changed));
     }
     let mut decl = ClassDecl::new("HalPulse", class!(NSObject)).unwrap();
     unsafe {

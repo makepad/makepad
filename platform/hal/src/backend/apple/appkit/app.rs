@@ -88,7 +88,7 @@ pub fn host_dark() -> Option<bool> {
 }
 
 /// Publishes the attached displays for `makepad_hal::hal_screens`.
-pub(super) fn publish_screens() {
+fn publish_screens() {
     let list: Vec<crate::ScreenInfo> = window::screens()
         .into_iter()
         .map(|s| crate::ScreenInfo {
@@ -1689,15 +1689,7 @@ fn request_frame(win: &'static Win) {
             if responds {
                 link = msg_send![win.view, displayLinkWithTarget: app().pulse.get() selector: sel!(receivedDisplayLink:)];
                 if link != nil {
-                    // an unconstrained link lets the system pick the rate and it throttles a
-                    // "static" window to 30 Hz: pin the range to the panel's maximum
-                    let responds: bool = msg_send![link, respondsToSelector: sel!(setPreferredFrameRateRange:)];
-                    if responds {
-                        let screen: ObjcId = msg_send![win.window, screen];
-                        let maximum: isize = if screen != nil { msg_send![screen, maximumFramesPerSecond] } else { 60 };
-                        let fps = maximum.max(1) as f32;
-                        let () = msg_send![link, setPreferredFrameRateRange: CAFrameRateRange { minimum: fps, maximum: fps, preferred: fps }];
-                    }
+                    set_link_rate(win, link);
                     // our own reference, released after `invalidate`: the view's is gone once
                     // AppKit closes the window
                     let () = msg_send![link, retain];
@@ -1858,12 +1850,38 @@ pub fn display_links_changed() {
     }
 }
 
-/// The window is on another display: its CoreVideo link follows it there.
+/// An unconstrained link lets the system pick the rate and it throttles a "static" window to
+/// 30 Hz: this pins the range to the maximum of the display the window is on.
+unsafe fn set_link_rate(win: &Win, link: ObjcId) {
+    let responds: bool = msg_send![link, respondsToSelector: sel!(setPreferredFrameRateRange:)];
+    if responds {
+        let screen: ObjcId = msg_send![win.window, screen];
+        let maximum: isize = if screen != nil { msg_send![screen, maximumFramesPerSecond] } else { 60 };
+        let fps = maximum.max(1) as f32;
+        let () = msg_send![link, setPreferredFrameRateRange: CAFrameRateRange { minimum: fps, maximum: fps, preferred: fps }];
+    }
+}
+
+/// A display came, went or changed its rate.
+pub fn screens_changed() {
+    publish_screens();
+    for win in app().windows.borrow().iter() {
+        window_changed_screen(win);
+    }
+}
+
+/// The window is on another display, or its own one changed: its link goes by that one's rate now.
 pub fn window_changed_screen(win: &Win) {
-    let cv_link = win.cv_link.get();
-    if !cv_link.is_null() {
-        // SAFETY: the window's live link and window, from its delegate on the main thread
-        unsafe { CVDisplayLinkSetCurrentCGDisplay(cv_link, window_display(win)) };
+    // SAFETY: the window's live links and window, on the main thread
+    unsafe {
+        let link = win.link.get();
+        if link != nil {
+            set_link_rate(win, link);
+        }
+        let cv_link = win.cv_link.get();
+        if !cv_link.is_null() {
+            CVDisplayLinkSetCurrentCGDisplay(cv_link, window_display(win));
+        }
     }
 }
 
