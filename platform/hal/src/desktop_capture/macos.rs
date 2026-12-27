@@ -58,6 +58,7 @@ fn content(done: impl FnOnce(Result<RcObjcId, String>) + Send + 'static) {
         if !CGPreflightScreenCaptureAccess() {
             return done(Err(error_text(PERMISSION).into()));
         }
+        load_screen_capture_kit();
         let Some(class) = Class::get("SCShareableContent") else {
             return done(Err(error_text(UNAVAILABLE).into()));
         };
@@ -868,7 +869,7 @@ unsafe fn video(sink: &Callback, sample: CMSampleBufferRef) {
     if info.is_null() {
         return;
     }
-    let status = CFDictionaryGetValue(info, SCStreamFrameInfoStatus.cast()) as ObjcId;
+    let status = CFDictionaryGetValue(info, sc_stream_frame_info_status().cast()) as ObjcId;
     if status == nil {
         return;
     }
@@ -1011,6 +1012,7 @@ mod tests {
         );
         assert!(layout(geom, Some([1398., 0., 40., 80.]), opts).is_err());
         // The real configuration can be inspected without enumerating or recording a screen.
+        load_screen_capture_kit();
         unsafe {
             let config = configuration(geom, crop, opts).unwrap();
             let obj = config.as_id();

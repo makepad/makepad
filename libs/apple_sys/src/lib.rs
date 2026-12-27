@@ -86,9 +86,21 @@ extern "C" {
     pub fn object_setClass(obj: ObjcId, cls: ObjcId) -> ObjcId;
 }
 
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+extern "C" {
+    fn dlopen(path: *const std::ffi::c_char, mode: i32) -> *mut c_void;
+    #[cfg(target_os = "macos")]
+    fn dlsym(handle: *mut c_void, symbol: *const std::ffi::c_char) -> *mut c_void;
+}
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+const RTLD_LAZY: i32 = 1;
+
+/// Loads ARKit, for its first use. An app that links it starts slower and takes more memory, even if it never uses AR.
 #[cfg(target_os = "ios")]
-#[link(name = "ARKit", kind = "framework")]
-extern "C" {}
+pub fn load_arkit() {
+    // SAFETY: a constant path, and loading it only registers its classes.
+    unsafe { dlopen(c"/System/Library/Frameworks/ARKit.framework/ARKit".as_ptr(), RTLD_LAZY) };
+}
 
 // ARKit returns homogeneous aggregates of SIMD columns in vector registers on arm64.
 #[cfg(all(target_os = "ios", target_arch = "aarch64"))]
@@ -2033,15 +2045,22 @@ extern "C" {
 
 }
 
-// ScreenCaptureKit framework (macOS 12.3+) for audio loopback capture
+/// Loads ScreenCaptureKit, for its first use: an app that links it can't start before macOS 12.3. Null if it isn't there.
 #[cfg(target_os = "macos")]
-#[link(name = "ScreenCaptureKit", kind = "framework")]
-extern "C" {
-    pub static SCShareableContent: ObjcId;
-    pub static SCContentFilter: ObjcId;
-    pub static SCStreamConfiguration: ObjcId;
-    pub static SCStream: ObjcId;
-    pub static SCStreamFrameInfoStatus: ObjcId;
+pub fn load_screen_capture_kit() -> *mut c_void {
+    // SAFETY: a constant path, and loading it only registers its classes.
+    unsafe { dlopen(c"/System/Library/Frameworks/ScreenCaptureKit.framework/ScreenCaptureKit".as_ptr(), RTLD_LAZY) }
+}
+
+/// ScreenCaptureKit's key for a frame's status, or nil if it isn't there.
+#[cfg(target_os = "macos")]
+pub fn sc_stream_frame_info_status() -> ObjcId {
+    static KEY: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    // SAFETY: null, or the address of a constant in a framework that stays loaded.
+    *KEY.get_or_init(|| unsafe {
+        let key = dlsym(load_screen_capture_kit(), c"SCStreamFrameInfoStatus".as_ptr()) as *const usize;
+        key.as_ref().copied().unwrap_or(0)
+    }) as ObjcId
 }
 
 #[link(name = "GameController", kind = "framework")]
