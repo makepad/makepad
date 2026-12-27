@@ -326,6 +326,11 @@ pub struct Tab {
     #[live(10.0)]
     min_drag_dist: f64,
 
+    /// Whether the Tab key stops here, so the arrow keys can switch tabs. Nothing shows
+    /// which tab has the key focus, so an app may want to leave its tabs out.
+    #[live(true)]
+    nav_stop: bool,
+
     #[walk]
     pub walk: Walk,
     #[layout]
@@ -408,7 +413,9 @@ impl Tab {
                 .draw_walk(cx, Walk::fit(), Align::default(), name);
         }
         self.draw_bg.end(cx);
-        cx.add_nav_stop(self.draw_bg.area(), NavRole::TextInput, Inset::default());
+        if self.nav_stop {
+            cx.add_nav_stop(self.draw_bg.area(), NavRole::TextInput, Inset::default());
+        }
     }
 
     /// A compact tab shows its icon alone.
