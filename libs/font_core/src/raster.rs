@@ -599,18 +599,15 @@ impl MultiPlaneAllocator {
         if size.width == 0 || size.height == 0 {
             return None;
         }
-        let mut candidates = self.planes[0].free_rects().to_vec();
+        // An overlap is never larger than either rectangle, so we leave out the ones that are too small
+        // before we compare them all. Small text leaves hundreds of those behind in each plane.
+        let fits = |rect: &Rect<usize>| rect.size.width >= size.width && rect.size.height >= size.height;
+        let mut candidates: Vec<_> = self.planes[0].free_rects().iter().copied().filter(fits).collect();
         for plane in 1..4 {
+            let free_rects: Vec<_> = self.planes[plane].free_rects().iter().copied().filter(fits).collect();
             let mut next = Vec::new();
             for a in candidates.iter().copied() {
-                for b in self.planes[plane].free_rects().iter().copied() {
-                    let Some(common) = rect_intersection(a, b) else {
-                        continue;
-                    };
-                    if common.size.width >= size.width && common.size.height >= size.height {
-                        next.push(common);
-                    }
-                }
+                next.extend(free_rects.iter().filter_map(|b| rect_intersection(a, *b)).filter(fits));
             }
             prune_contained_rects(&mut next);
             if next.is_empty() {
