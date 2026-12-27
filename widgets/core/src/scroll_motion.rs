@@ -13,6 +13,7 @@
 //! applied as it arrives, and the OS owns the deceleration and stops the stream when
 //! the pad is touched.
 
+use crate::makepad_draw::{Cx, WindowId};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     OnceLock,
@@ -41,6 +42,21 @@ pub fn set_native_android_touch(on: bool) {
 pub const ANDROID_TOUCH_SLOP: f64 = 8.0;
 pub const ANDROID_MIN_FLING_VELOCITY: f64 = 50.0;
 pub const ANDROID_MAX_FLING_VELOCITY: f64 = 8_000.0;
+
+/// How far (in the OS's points, so UI zoom doesn't shrink it) a finger or trackpad scroll must move before
+/// we decide whether it's a swipe. That's iOS's pan threshold, and at least both platforms' long-press tolerance.
+pub const SWIPE_SLOP: f64 = 10.0;
+
+/// A swipe must move at least this many times more sideways than vertically.
+pub const SWIPE_DIRECTION_RATIO: f64 = 2.0;
+
+/// Whether a drag that went this far along and across a scroller's axis is that scroller's. We only
+/// know that of a diagonal one after `SWIPE_SLOP`, since it can still become a swipe across.
+pub fn is_drag_along_axis(cx: &Cx, window_id: WindowId, along: f64, across: f64) -> bool {
+    along >= across
+        || (across < SWIPE_DIRECTION_RATIO * along
+            && along.hypot(across) >= cx.windows[window_id].native_points_to_layout(SWIPE_SLOP))
+}
 
 /// The travel a touch drag needs before a scroller takes it: Android's touch slop
 /// there, the widget's own threshold elsewhere (and always for a mouse).
