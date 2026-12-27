@@ -2614,7 +2614,8 @@ impl Event {
                             // A cursor never outlives the widget that set it: the area
                             // that now owns the pointer starts from the arrow and sets
                             // its own (the widget handles this hit after we return).
-                            if cx.mouse_cursor() != crate::cursor::MouseCursor::Default {
+                            // If two widgets share the area, the first may have done so by now.
+                            if handled_area.is_empty() && cx.mouse_cursor() != crate::cursor::MouseCursor::Default {
                                 cx.set_cursor(crate::cursor::MouseCursor::Default);
                             }
                             return Hit::FingerHoverIn(fhe);
