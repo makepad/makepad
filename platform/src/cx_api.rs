@@ -2206,6 +2206,10 @@ impl Cx {
     pub fn cancel_text_ime_hide(&mut self) {
         self.keyboard.is_text_ime_hide_deferred = false;
         self.keyboard.is_text_ime_hide_cancelled = true;
+        // Without a press, the hide is already on its way. iOS's text view would lose what's typed
+        // from then until we show the keyboard again.
+        #[cfg(target_os = "ios")]
+        self.platform_ops.retain(|queued| !matches!(queued, CxOsOp::HideTextIME));
     }
 
     /// Sends out a hide of the soft keyboard that's been waiting, unless a widget is still being pressed.
