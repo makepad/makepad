@@ -27,6 +27,7 @@ pub struct PlistValues {
     pub name: String,
     pub executable: String,
     pub version: String,
+    pub build_tools_keys: String,
 }
 
 pub struct ParsedProfiles {
@@ -305,26 +306,7 @@ impl PlistValues {
                 <string>AppIcon</string>
                 <key>UILaunchStoryboardName</key>
                 <string></string>
-                <key>CFBundleSupportedPlatforms</key>
-                <array>
-                    <string>iPhoneOS</string>
-                </array>
-                <key>DTCompiler</key>
-                <string>com.apple.compilers.llvm.clang.1_0</string>
-                <key>DTPlatformBuild</key>
-                <string>22A3362</string>
-                <key>DTPlatformName</key>
-                <string>iphoneos</string>
-                <key>DTPlatformVersion</key>
-                <string>26.0</string>
-                <key>DTSDKBuild</key>
-                <string>22A3362</string>
-                <key>DTSDKName</key>
-                <string>iphoneos26.0</string>
-                <key>DTXcode</key>
-                <string>1600</string>
-                <key>DTXcodeBuild</key>
-                <string>16A242d</string>
+                {build_tools_keys}
                 <key>LSEnvironment</key>
                 <dict>
                     <key>RUST_BACKTRACE</key>
@@ -379,6 +361,7 @@ impl PlistValues {
             name = self.name,
             executable = self.executable,
             version = self.version,
+            build_tools_keys = self.build_tools_keys,
         )
     }
     fn to_tvos_plist_file(&self) -> String {
@@ -388,8 +371,6 @@ impl PlistValues {
             <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
             <plist version="1.0">
             <dict>
-            <key>BuildMachineOSBuild</key>
-            <string>23B2082</string>
             <key>CFBundleDevelopmentRegion</key>
             <string>en</string>
             <key>CFBundleExecutable</key>
@@ -406,28 +387,9 @@ impl PlistValues {
             <string>APPL</string>
             <key>CFBundleShortVersionString</key>
             <string>{version}</string>
-            <key>CFBundleSupportedPlatforms</key>
-            <array>
-            <string>AppleTVOS</string>
-            </array>
             <key>CFBundleVersion</key>
             <string>{version}</string>
-            <key>DTCompiler</key>
-            <string>com.apple.compilers.llvm.clang.1_0</string>
-            <key>DTPlatformBuild</key>
-            <string>21J351</string>
-            <key>DTPlatformName</key>
-            <string>appletvos</string>
-            <key>DTPlatformVersion</key>
-            <string>15.0</string>
-            <key>DTSDKBuild</key>
-            <string>21J351</string>
-            <key>DTSDKName</key>
-            <string>appletvos17.0</string>
-            <key>DTXcode</key>
-            <string>1501</string>
-            <key>DTXcodeBuild</key>
-            <string>15A507</string>
+            {build_tools_keys}
             <key>LSRequiresIPhoneOS</key>
             <true/>
             <key>MinimumOSVersion</key>
@@ -454,6 +416,7 @@ impl PlistValues {
             name = self.name,
             executable = self.executable,
             version = self.version,
+            build_tools_keys = self.build_tools_keys,
         )
     }
 }
@@ -761,6 +724,7 @@ pub fn build(
         name: display_name,
         executable: binary_name.clone(),
         version: "1.0.0".to_string(),
+        build_tools_keys: crate::apple::sdk::get_build_tools_keys(apple_target)?,
     };
     let generated_plist = plist.to_plist_file(apple_target.os());
     let plist_contents = match info_plist {
@@ -1479,6 +1443,7 @@ pub fn build_host(stable: bool, org: &str, product: &str, package: &str, flags: 
         name: display_name,
         executable: "makepad".to_string(),
         version: "1.0.0".to_string(),
+        build_tools_keys: crate::apple::sdk::get_build_tools_keys(apple_target)?,
     };
     let app_dir = target_dir.join(format!("makepad-apple-app/{}/release/{package}-host.app", apple_target.toolchain()));
     if app_dir.exists() {

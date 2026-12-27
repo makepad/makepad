@@ -66,6 +66,7 @@ fn generated(os: AppleOs) -> String {
         name: "Plist Test".into(),
         executable: "plist-test".into(),
         version: "1.2.3".into(),
+        build_tools_keys: String::new(),
     }.to_plist_file(os)
 }
 
