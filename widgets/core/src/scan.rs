@@ -93,17 +93,19 @@ pub struct ScanSpawned {
 impl ScanSpawned {
     /// Spawns the variants of a widget: its `scan:` list when it has one
     /// (names resolved by `template`), else every template it holds.
-    pub fn spawn(
+    pub fn spawn<'a>(
         &mut self,
         cx: &mut Cx,
         scan: &ScanEvent,
         scope: &mut Scope,
         source: ScriptObject,
-        templates: &[(LiveId, ScriptObject)],
+        templates: impl IntoIterator<Item = (&'a LiveId, &'a ScriptObjectRef)>,
     ) {
+        let mut templates: Vec<(LiveId, ScriptObject)> = templates.into_iter().map(|(id, t)| (*id, t.as_object())).collect();
+        templates.sort_by_key(|(id, _)| id.0);
         let list = cx.with_vm(|vm| scan_list(vm, source));
         let wanted: Vec<(LiveId, ScriptObject)> = match list {
-            None => templates.to_vec(),
+            None => templates,
             Some(list) => list
                 .into_iter()
                 .filter_map(|entry| match entry {

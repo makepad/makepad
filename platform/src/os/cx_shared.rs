@@ -1808,11 +1808,6 @@ impl Cx {
             }
         }
 
-        #[cfg(not(target_arch = "wasm32"))]
-        if self.collect.is_some() {
-            self.collect_after_draw();
-        }
-
         if Cx::has_studio_web_socket() {
         }
 
@@ -2264,6 +2259,9 @@ impl Cx {
         self.in_draw_event = false;
         self.drawing_xr_frame = false;
         if let Err(payload) = drawn {
+            // a collect run counts this draw too, or it never ends when every draw panics
+            #[cfg(not(target_arch = "wasm32"))]
+            self.collect_after_draw();
             std::panic::resume_unwind(payload);
         }
         self.carry_in_draw_redraws();
@@ -2286,6 +2284,9 @@ impl Cx {
             self.draw_lists.referenced_geometries_into(&mut self.referenced_geometries);
             self.geometries.release_unreferenced(&self.referenced_geometries);
         }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        self.collect_after_draw();
 
         if Cx::has_studio_web_socket() {
         }
