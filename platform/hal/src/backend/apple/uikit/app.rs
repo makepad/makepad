@@ -509,7 +509,7 @@ fn command(sid: u32, cmd: OsCmd, taken: u64) {
         #[cfg(target_os = "ios")]
         OsCmd::ImeShow { id, area, config } => {
             if let Some(win) = window_of(id) {
-                super::text::show(win, area, config);
+                super::text::show(win, area, config, taken);
             }
         }
         #[cfg(target_os = "ios")]
