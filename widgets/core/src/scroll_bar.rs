@@ -352,6 +352,10 @@ pub struct ScrollBar {
     /// default; a box whose buttons a mouse drag shouldn't scroll turns it off.
     #[live(true)]
     mouse_drags_from_widgets: bool,
+    /// The move that takes a drag scrolls by all the travel since the press (on Android less the
+    /// touch slop), as in a PortalList. Off, it scrolls by that move alone, without a jump.
+    #[live(true)]
+    drag_catches_up: bool,
     /// Whether a scroll that starts at this bar's limit stays here instead of going on to a
     /// scrollable around it, like CSS `overscroll-behavior: contain`.
     #[live(false)]
@@ -445,8 +449,7 @@ pub struct ScrollBar {
     /// until it does, the drag only tracks the finger, it does not scroll.
     #[rust]
     drag_claimed: bool,
-    /// Where along the axis this press landed: the claim scrolls by all
-    /// the travel since, so no finger travel is lost to the slop.
+    /// Where along the axis this press landed (see `drag_catches_up`).
     #[rust]
     drag_origin: f64,
     /// When the OS momentum stream ended while still live (i.e. was cut by a touch
@@ -1264,7 +1267,9 @@ impl ScrollBar {
                             return;
                         }
                         self.drag_claimed = true;
-                        from = drag_origin(self.drag_origin, new_abs, slop, e.device.is_touch());
+                        if self.drag_catches_up {
+                            from = drag_origin(self.drag_origin, new_abs, slop, e.device.is_touch());
+                        }
                     }
                     if *has_traveled && !self.hide_keyboard_on_scroll {
                         cx.fingers.mark_press_as_keeping_key_focus(e.digit_id);
