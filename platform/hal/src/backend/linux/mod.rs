@@ -321,11 +321,12 @@ impl Shared {
                     closed.push((recipient, e.window));
                 }
                 match e.decode(p) {
-                    Some(crate::HalEvent::Geom { window, x, y, .. }) => {
+                    Some(crate::HalEvent::Geom { window, x, y, dpi, .. }) => {
                         let known = matches!(lock(&self.run).ready, Some(Ok(Protocol::X11 | Protocol::Direct)));
                         if !matches!(lock(&self.run).ready, Some(Ok(Protocol::Wm))) {
+                        // in points, like the places of what's in the window
                         atspi::geometry(crate::a11y::window_key(recipient, window.index),
-                            (known && x.is_finite() && y.is_finite()).then_some((x as f32, y as f32)));
+                            (known && x.is_finite() && y.is_finite()).then_some((x as f32 / dpi, y as f32 / dpi)));
                         }
                     }
                     Some(crate::HalEvent::Focus { window, focused }) =>

@@ -185,7 +185,12 @@ impl App {
         };
         // it moved to another display, or its display changed its mode
         let refresh_changed = refresh.is_some_and(|refresh| std::mem::replace(&mut w.refresh, refresh) != refresh);
-        let [px, py, width, height] = w.geom;
+        let [mut px, mut py, width, height] = w.geom;
+        if !w.popup {
+            // apps get and give a window's place in the screen's pixels
+            px = (px * w.dpi as f64).round();
+            py = (py * w.dpi as f64).round();
+        }
         self.shared.geometry(
             w.owner,
             [
@@ -229,7 +234,7 @@ impl App {
         // rectangles, and rescue saved placements outside that area (xlib_window::fit_create_geom).
         let screens = lock(&self.shared.screens);
         if let Some(s) = screens.first() {
-            let a = s.work_area;
+            let a = s.work_area.map(|v| v / self.dpi as f64);
             if a[2] > 0.0
                 && a[3] > 0.0
                 && !(geom[0] >= a[0]
@@ -270,6 +275,10 @@ impl App {
             }
             geom[2] = geom[2].max(1.0);
             geom[3] = geom[3].max(1.0);
+            if !popup {
+                geom[0] /= self.dpi as f64;
+                geom[1] /= self.dpi as f64;
+            }
             if placed && !popup && kind & window_style::EXACT_SIZE == 0 {
                 geom = self.fit(geom);
             }
@@ -360,6 +369,15 @@ impl App {
                 "_NET_WM_WINDOW_TYPE_NORMAL"
             });
             self.property32(native, "_NET_WM_WINDOW_TYPE", "ATOM", &[normal]);
+            // Window managers pick a place themselves unless these hints ask for ours. With static
+            // gravity a place is the window's own corner, as `publish` tells it, not its title bar's.
+            const USER_AND_PROGRAM_POSITION: c_ulong = 1 | 1 << 2;
+            const WIN_GRAVITY: c_ulong = 1 << 9;
+            const STATIC_GRAVITY: c_ulong = 10;
+            let mut size_hints = [0; 18];
+            size_hints[0] = WIN_GRAVITY | if placed { USER_AND_PROGRAM_POSITION } else { 0 };
+            size_hints[17] = STATIC_GRAVITY;
+            self.property32(native, "WM_NORMAL_HINTS", "WM_SIZE_HINTS", &size_hints);
             if let Some(parent) = parent_key.and_then(|k| self.find(k)) {
                 self.property32(native, "WM_TRANSIENT_FOR", "WINDOW", &[parent]);
             }
@@ -941,26 +959,14 @@ impl App {
         unsafe {
             x::XGetWindowAttributes(self.display, self.root, &mut attr);
         }
-        let bounds = [
-            0.0,
-            0.0,
-            attr.width as f64 / dpi as f64,
-            attr.height as f64 / dpi as f64,
-        ];
+        let bounds = [0.0, 0.0, attr.width as f64, attr.height as f64];
         let desktop = self.atom("_NET_CURRENT_DESKTOP");
         let desktop = selection::property(self.display, self.root, desktop, false)
             .map_or(0, |p| p.words.first().copied().unwrap_or(0)) as usize;
         let work = self.atom("_NET_WORKAREA");
         let work = selection::property(self.display, self.root, work, false)
             .and_then(|p| {
-                p.words.get(desktop * 4..desktop * 4 + 4).map(|w| {
-                    [
-                        w[0] as f64 / dpi as f64,
-                        w[1] as f64 / dpi as f64,
-                        w[2] as f64 / dpi as f64,
-                        w[3] as f64 / dpi as f64,
-                    ]
-                })
+                p.words.get(desktop * 4..desktop * 4 + 4).map(|w| [w[0] as f64, w[1] as f64, w[2] as f64, w[3] as f64])
             })
             .unwrap_or(bounds);
         *lock(&self.shared.screens) = vec![crate::ScreenInfo {
@@ -1562,6 +1568,8 @@ impl Shell for App {
                         for (i, value) in geom.iter_mut().enumerate() {
                             if !value.is_finite() || (i >= 2 && *value <= 0.0) {
                                 *value = old[i];
+                            } else if i < 2 && !self.windows[&n].popup {
+                                *value /= dpi as f64;
                             }
                         }
                         if !self.windows[&n].popup
@@ -1888,7 +1896,7 @@ fn modifiers(state: u32) -> u32 {
 }
 // X11 wire coordinates are INT16 and extents CARD16; wrapping them changes placement.
 fn coord(value: f64) -> c_int {
-    value.clamp(-32768.0, 32767.0) as c_int
+    value.round().clamp(-32768.0, 32767.0) as c_int
 }
 fn extent(value: f64) -> u32 {
     value.round().clamp(1.0, 65535.0) as u32
