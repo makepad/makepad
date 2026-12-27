@@ -141,6 +141,11 @@ pub(super) fn has_color_bitmaps(face: &ttf_parser::Face<'_>) -> bool {
     face.tables().cbdt.is_some() || face.tables().sbix.is_some()
 }
 
+/// Whether glyph `id` has a colour bitmap in a format we can read.
+pub(super) fn has_color_bitmap(face: &ttf_parser::Face<'_>, id: ttf_parser::GlyphId) -> bool {
+    face.glyph_raster_image(id, u16::MAX).and_then(GlyphRasterImage::from_raster_glyph_image).is_some()
+}
+
 /// Whether the glyphs the emoji cluster `cluster` was shaped into draw it in colour: none is
 /// .notdef and one has a colour bitmap (a flag or keycap may only have one after substitution).
 /// A skin-tone modifier or a flag's regional indicators draw whole only substituted into one
@@ -149,7 +154,7 @@ pub(super) fn is_colour_emoji(face: &ttf_parser::Face<'_>, cluster: &str, mut gl
     if glyph_ids.clone().any(|id| id == 0) {
         return false;
     }
-    let is_colour = |&id: &u16| face.glyph_raster_image(ttf_parser::GlyphId(id), u16::MAX).and_then(GlyphRasterImage::from_raster_glyph_image).is_some();
+    let is_colour = |&id: &u16| has_color_bitmap(face, ttf_parser::GlyphId(id));
     let regional_indicators = cluster.chars().filter(|ch| matches!(ch, '\u{1F1E6}'..='\u{1F1FF}')).count();
     if regional_indicators > 1 || cluster.chars().any(|ch| matches!(ch, '\u{1F3FB}'..='\u{1F3FF}' | '\u{200D}')) {
         // Counted by colour: a selector left over after a sequence (`🏌🏽‍♂️`) stays a blank glyph.
