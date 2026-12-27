@@ -538,6 +538,11 @@ pub struct DrawText {
     #[live]
     pub text_overflow: TextOverflow,
 
+    /// Whether to lay text out like any other, but without drawing any of its glyphs.
+    /// A transparent `color` wouldn't hide emoji, which have their own colors.
+    #[rust]
+    pub is_hidden: bool,
+
     /// When true, successive draws extend the area instead of replacing it.
     /// Useful when drawing multiple text chunks that should be treated as one area.
     #[live]
@@ -2000,6 +2005,9 @@ impl DrawText {
         row: &LaidoutRow,
         out_instances: &mut RecordingBuffer,
     ) {
+        if self.is_hidden {
+            return;
+        }
         if cx.glyph_capture.is_some() {
             self.draw_captured_row(cx, origin_in_lpxs, row, out_instances);
             return;

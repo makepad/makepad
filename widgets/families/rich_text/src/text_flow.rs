@@ -3580,6 +3580,25 @@ impl TextFlow {
         start.map(|start| start..end)
     }
 
+    /// Draws a box in `color` where [`Self::draw_text`] would draw `text`, but not the text itself,
+    /// like for a hidden spoiler.
+    pub fn draw_hidden_text(&mut self, cx: &mut Cx2d, text: &str, color: Vec4f) {
+        let code_color = std::mem::replace(&mut self.draw_block.code_color, color);
+        // Lines and highlights would draw on top of the box, so they stay hidden, too.
+        let strikethrough = std::mem::take(&mut self.strikethrough);
+        let underline = std::mem::take(&mut self.underline);
+        self.highlight_colors.push(None);
+        self.inline_code.push();
+        self.draw_text.is_hidden = true;
+        self.draw_text(cx, text);
+        self.draw_text.is_hidden = false;
+        self.inline_code.pop();
+        self.highlight_colors.pop();
+        self.underline = underline;
+        self.strikethrough = strikethrough;
+        self.draw_block.code_color = code_color;
+    }
+
     fn draw_run(&mut self, cx: &mut Cx2d, text: &str) -> Option<std::ops::Range<usize>> {
         let whole = text;
         let mut drawn = None;
