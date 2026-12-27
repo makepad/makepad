@@ -6,7 +6,6 @@
 use crate::aead_ext::{ChaCha20Poly1305, XChaCha20Poly1305};
 use crate::crypto::{constant_time_eq, x25519, x25519_public};
 use crate::hash_ext::{blake2s_256, blake2s_256_parts, blake2s_mac16, kdf1, kdf2, kdf3};
-use core::sync::atomic::{compiler_fence, AtomicU8, Ordering};
 use std::collections::VecDeque;
 
 pub const WG_DEFAULT_PORT: u16 = 51820;
@@ -35,12 +34,10 @@ const RESP_LEN: usize = 92;
 const COOKIE_LEN: usize = 64;
 const TRANSPORT_HDR_LEN: usize = 16;
 
-/// Safe zeroization under `#![forbid(unsafe_code)]`.
+/// Safe zeroization under `#![forbid(unsafe_code)]`: `black_box` keeps the compiler from dropping it.
 fn wipe_bytes(buf: &mut [u8]) {
-    for b in buf.iter_mut() {
-        AtomicU8::from_mut(b).store(0, Ordering::Release);
-    }
-    compiler_fence(Ordering::SeqCst);
+    buf.fill(0);
+    std::hint::black_box(buf);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
