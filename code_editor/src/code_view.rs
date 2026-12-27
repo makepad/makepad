@@ -103,6 +103,14 @@ pub struct CodeView {
     #[live]
     text: ArcStringMut,
 
+    /// Whether Cmd/Ctrl+F opens find, and a scrolling view shows the magnifier for it.
+    /// If not, the host gets that key instead.
+    #[live(true)]
+    with_find: bool,
+    /// Whether Cmd/Ctrl+G opens go-to-line in a scrolling view. If not, the host gets that key instead.
+    #[live(true)]
+    with_goto: bool,
+
     /// The find bar drawn over the code while find is open.
     #[live]
     find_bar: WidgetRef,
@@ -147,6 +155,8 @@ struct Find {
 #[derive(Default)]
 struct GotoBar {
     open: bool,
+    /// Whether the key opens it (a Fit-height snippet has no line to scroll to).
+    can_open: bool,
     focus_pending: bool,
 }
 
@@ -635,7 +645,9 @@ impl CodeView {
 
     /// The bar (or the magnifier) over the top-right corner of the code.
     fn draw_find(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) {
-        self.find.show_open = !walk.height.is_fit();
+        let scrolls = !walk.height.is_fit();
+        self.find.show_open = scrolls && self.with_find;
+        self.goto.can_open = scrolls && self.with_goto;
         if !self.find.open && !self.find.show_open && !self.goto.open {
             return;
         }
@@ -740,12 +752,12 @@ impl Widget for CodeView {
                     key_code: KeyCode::KeyF,
                     modifiers,
                     ..
-                }) if modifiers.is_primary() && !modifiers.shift && !modifiers.alt => open_find = true,
+                }) if self.with_find && modifiers.is_primary() && !modifiers.shift && !modifiers.alt => open_find = true,
                 CodeEditorAction::UnhandledKeyDown(KeyEvent {
                     key_code: KeyCode::KeyG,
                     modifiers,
                     ..
-                }) if (modifiers.is_primary() || modifiers.control) && !modifiers.shift && !modifiers.alt => open_goto = true,
+                }) if self.goto.can_open && (modifiers.is_primary() || modifiers.control) && !modifiers.shift && !modifiers.alt => open_goto = true,
                 CodeEditorAction::UnhandledKeyDown(ke) => cx.widget_action(uid, CodeViewAction::UnhandledKey(ke)),
                 _ => {}
             }
@@ -756,7 +768,7 @@ impl Widget for CodeView {
         if open_find {
             self.open_find(cx);
         }
-        if open_goto && self.find.show_open {
+        if open_goto {
             self.open_goto(cx);
         }
     }
