@@ -3,6 +3,8 @@
 //! activation on Windows) gets `Event::Startup`, and with it its UI, only once
 //! [`Cx::request_ui`] asks; [`Cx::quit_background_launch`] ends such a launch without UI.
 //! Every other launch starts as before.
+//! iOS: such a launch is one for a silent push, and its UI also starts once the app comes to the
+//! foreground.
 //!
 //! [`AppMain::background_launch`]: crate::AppMain::background_launch
 

@@ -10,7 +10,7 @@ use crate::types::*;
 use makepad_apple_sys::*;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::os::raw::c_void;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 use std::time::Duration;
 
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -37,8 +37,8 @@ unsafe impl Encode for CAFrameRateRange {
 /// The system appearance as the main thread last read it: 0 unknown, 1 light, 2 dark.
 static APPEARANCE: AtomicU8 = AtomicU8::new(0);
 
-/// `UIApplicationStateBackground`.
-const UI_APPLICATION_STATE_BACKGROUND: i64 = 2;
+/// How iOS launched this process (`launch::*`), decided before any session opens.
+static LAUNCH: AtomicU32 = AtomicU32::new(launch::NORMAL);
 
 /// What runs in `application:willFinishLaunchingWithOptions:` ([`set_will_finish_launching`]).
 static WILL_FINISH_LAUNCHING: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
@@ -49,6 +49,11 @@ static WILL_FINISH_LAUNCHING: std::sync::OnceLock<fn()> = std::sync::OnceLock::n
 /// setting stays.
 pub fn set_will_finish_launching(f: fn()) {
     let _ = WILL_FINISH_LAUNCHING.set(f);
+}
+
+/// [`crate::hal_launch`]
+pub fn launch() -> u32 {
+    LAUNCH.load(Ordering::Acquire)
 }
 
 pub(super) fn will_finish_launching() {
@@ -88,15 +93,23 @@ pub struct App {
     /// every window ever made, in order; closed ones stay allocated (their views keep a pointer
     /// to them) and are flagged retired
     windows: RefCell<Vec<&'static Win>>,
-    /// the one UIWindow, its root view controller and the root view (made at launch, before any
-    /// session; the first normal window of a session takes the root view)
-    pub window: Cell<ObjcId>,
+    /// the scene iOS connected and the one UIWindow in it, nil while there is none
+    scene: Cell<ObjcId>,
+    window: Cell<ObjcId>,
+    /// the window's root view controller and the root view (made at launch, before any session;
+    /// the first normal window of a session takes the root view)
     pub controller: Cell<ObjcId>,
     pub root: Cell<ObjcId>,
+    /// the `native_appearance::*` the app asked for
+    pub appearance: Cell<u32>,
     /// the target of display links and gesture recognizers
     pub pulse: Cell<ObjcId>,
+    /// `lifecycle::FOREGROUND` or `BACKGROUND`, `None` while a launch is on its way to the foreground
+    place: Cell<Option<u32>>,
     /// the app is active (between `didBecomeActive` and `willResignActive`): the GPU may be used
     active: Cell<bool>,
+    /// what iOS asked the app to open (`drag_item` kind, then the path or URL) before a session had a window
+    pub app_opens: RefCell<Vec<(u32, String)>>,
     /// the UIKit background task that keeps the process running while sessions handle the
     /// background event, 0 when none
     background_task: Cell<usize>,
@@ -114,11 +127,15 @@ pub fn app() -> &'static App {
         MainOnly(App {
             classes: OnceCell::new(),
             windows: RefCell::new(Vec::new()),
+            scene: Cell::new(nil),
             window: Cell::new(nil),
             controller: Cell::new(nil),
             root: Cell::new(nil),
+            appearance: Cell::new(native_appearance::SYSTEM),
             pulse: Cell::new(nil),
+            place: Cell::new(None),
             active: Cell::new(false),
+            app_opens: RefCell::new(Vec::new()),
             background_task: Cell::new(0),
         })
     })
@@ -196,8 +213,8 @@ fn drain_ops() {
     }
 }
 
-/// `application:didFinishLaunchingWithOptions:`: the window, its root view controller and the
-/// root view exist from here on; sessions waiting in `hal_open` get the screen's scale.
+/// `application:didFinishLaunchingWithOptions:`: the root view controller and the root view
+/// exist from here on; sessions waiting in `hal_open` get the screen's scale.
 pub(super) fn did_finish_launching() {
     unsafe {
         let a = app();
@@ -207,8 +224,6 @@ pub(super) fn did_finish_launching() {
         let bounds: NSRect = msg_send![screen, bounds];
         let scale: f64 = msg_send![screen, scale];
 
-        let window: ObjcId = msg_send![class!(UIWindow), alloc];
-        let window: ObjcId = msg_send![window, initWithFrame: bounds];
         let controller: ObjcId = msg_send![classes.view_controller, alloc];
         let controller: ObjcId = msg_send![controller, init];
         let root: ObjcId = msg_send![classes.view, alloc];
@@ -218,10 +233,6 @@ pub(super) fn did_finish_launching() {
         a.pulse.set(msg_send![classes.pulse, new]);
         super::window::add_gestures(root);
 
-        // the view controller owns its view in the window: safe-area insets then follow rotation
-        let () = msg_send![window, setRootViewController: controller];
-        let () = msg_send![window, makeKeyAndVisible];
-        a.window.set(window);
         a.controller.set(controller);
         a.root.set(root);
         super::a11y::init();
@@ -233,10 +244,57 @@ pub(super) fn did_finish_launching() {
         }
         read_appearance();
         publish_screens();
+        // `applicationState` is "background" until a scene comes to the foreground, but only an app
+        // that iOS launched to stay in the background gets its time limited
+        let ui_app: ObjcId = msg_send![class!(UIApplication), sharedApplication];
+        let seconds_left: f64 = msg_send![ui_app, backgroundTimeRemaining];
+        if seconds_left != f64::MAX {
+            a.place.set(Some(lifecycle::BACKGROUND));
+            LAUNCH.store(launch::BACKGROUND, Ordering::Release);
+            super::commits::hold();
+        }
         Shared::global().publish_ready(scale as f32);
         if super::log_enabled() {
             eprintln!("[uikit] launched: {}x{} points at scale {}", bounds.size.width, bounds.size.height, scale);
         }
+    }
+}
+
+/// Shows the root view in a new window in `scene`.
+pub(super) fn connect_scene(scene: ObjcId) {
+    let a = app();
+    // there is one root view, so any other scene stays empty
+    if a.scene.get() != nil {
+        return;
+    }
+    a.scene.set(scene);
+    // SAFETY: main thread; `scene` is the UIWindowScene UIKit is connecting
+    unsafe {
+        let window: ObjcId = msg_send![class!(UIWindow), alloc];
+        let window: ObjcId = msg_send![window, initWithWindowScene: scene];
+        let () = msg_send![window, setOverrideUserInterfaceStyle: a.appearance.get() as i64];
+        // the view controller owns its view in the window: safe-area insets then follow rotation
+        let () = msg_send![window, setRootViewController: a.controller.get()];
+        let () = msg_send![window, makeKeyAndVisible];
+        a.window.set(window);
+    }
+    // a layer is not sure to keep its picture from an earlier scene
+    a.broadcast(lifecycle::SURFACE_AVAILABLE);
+}
+
+/// iOS drops a background scene to save memory while the app keeps running: its window goes, the
+/// views stay for the next scene.
+pub(super) fn disconnect_scene(scene: ObjcId) {
+    let a = app();
+    if scene != a.scene.get() {
+        return;
+    }
+    a.scene.set(nil);
+    let window = a.window.replace(nil);
+    // SAFETY: main thread; `connect_scene` made the window, which is released once
+    unsafe {
+        let () = msg_send![window, setRootViewController: nil];
+        let () = msg_send![window, release];
     }
 }
 
@@ -334,16 +392,20 @@ impl App {
         }
     }
 
-    /// The window a URL or file the OS handed the app goes to: the newest session's.
-    pub fn send_app_open(&self, items: &[(u32, String)]) {
+    /// The URLs and files iOS handed the app go to the newest session, once one has a window.
+    pub fn send_app_opens(&self) {
         let Some(sid) = self.top_window().map(|w| w.sid.get()) else { return };
+        let items = self.app_opens.take();
+        if items.is_empty() {
+            return;
+        }
         let list: Vec<(u32, &str)> = items.iter().map(|(k, s)| (*k, s.as_str())).collect();
         let payload = crate::buffers::pack_drag_items(&list);
         Shared::global().push(sid, |q| q.app_open(items.len() as u32, &payload));
     }
 }
 
-/// `applicationWillEnterForeground:` and the others: `lifecycle::*`. The GPU may only be used
+/// `sceneWillEnterForeground:` and the others: `lifecycle::*`. The GPU may only be used
 /// while the app is active: windows that asked for a frame meanwhile get it on activation.
 /// Resigning active (Control Center, the app switcher, a call, a system alert) is no focus
 /// change: the windows keep the focus (`Win::focus`), so the key focus and the soft keyboard
@@ -360,16 +422,37 @@ pub(super) fn lifecycle(kind: u32) {
             }
         }
         lifecycle::PAUSE => a.active.set(false),
-        // nothing draws in the background, so the Metal backend gives back what it can right away
-        lifecycle::BACKGROUND => Shared::global().backgrounded.store(true, Ordering::Release),
+        lifecycle::FOREGROUND => {
+            a.place.set(Some(kind));
+            super::commits::release();
+            // the UI that a session held back in a background launch starts now
+            if LAUNCH.swap(launch::NORMAL, Ordering::AcqRel) == launch::BACKGROUND {
+                crate::Hal::global().wake();
+            }
+        }
+        lifecycle::BACKGROUND => {
+            a.place.set(Some(kind));
+            // nothing draws in the background, so the Metal backend gives back what it can right away
+            Shared::global().backgrounded.store(true, Ordering::Release);
+        }
         _ => {}
     }
     a.broadcast(kind);
     match kind {
-        lifecycle::BACKGROUND => begin_background_task(),
+        lifecycle::BACKGROUND => {
+            begin_background_task();
+            super::commits::hold();
+        }
         // the session threads handle it; the main thread never waits on a hop to itself
         lifecycle::DESTROYED => Shared::global().wait_handled(TERMINATE_WAIT),
         _ => {}
+    }
+}
+
+/// A scene's life cycle is the app's when our window is in it.
+pub(super) fn scene_lifecycle(scene: ObjcId, kind: u32) {
+    if scene == app().scene.get() {
+        lifecycle(kind);
     }
 }
 
@@ -423,7 +506,7 @@ fn apply(op: Op) {
                 win.lend(session, alias);
             }
         }
-        // a UIKit window is on screen from launch
+        // UIKit shows the window once its scene connects
         Op::Reveal => {}
         Op::CloseSession(sid) => {
             for win in app().live_windows().into_iter().filter(|w| w.sid.get() == sid) {
@@ -450,23 +533,19 @@ fn command(sid: u32, cmd: OsCmd, taken: u64) {
             let win = Win::create(sid, id, kind, parent, geom);
             win.send_geom();
             win.focus();
-            // a cold launch has no `willEnterForeground`, and UIKit may have announced the
-            // activation before the session had a window to hear it: the session's first window
-            // tells where the app is (in the background when the system launched it for work)
+            // UIKit may have said where the app is, and what to open, before the session had a
+            // window to hear it: the session's first window tells it
             if !win.popup && !a.live_windows().iter().any(|w| w.sid.get() == sid && !std::ptr::eq(*w, win)) {
-                let active = a.active();
-                // SAFETY: `command` runs on the main thread; `applicationState` returns an NSInteger
-                let state: i64 = unsafe {
-                    let ui_app: ObjcId = msg_send![class!(UIApplication), sharedApplication];
-                    msg_send![ui_app, applicationState]
-                };
-                let place = if state == UI_APPLICATION_STATE_BACKGROUND { lifecycle::BACKGROUND } else { lifecycle::FOREGROUND };
-                Shared::global().push(sid, |q| {
-                    q.lifecycle(place);
-                    if active {
-                        q.lifecycle(lifecycle::RESUME);
-                    }
-                });
+                if let Some(place) = a.place.get() {
+                    let active = a.active();
+                    Shared::global().push(sid, |q| {
+                        q.lifecycle(place);
+                        if active {
+                            q.lifecycle(lifecycle::RESUME);
+                        }
+                    });
+                }
+                a.send_app_opens();
             }
             #[cfg(target_os = "ios")]
             super::text::announce_keyboard(win);
@@ -603,6 +682,7 @@ fn command(sid: u32, cmd: OsCmd, taken: u64) {
 /// deferred edge gestures) live in its ivars; UIKit is told to ask again.
 /// `value`, a `native_appearance::*`, is also UIUserInterfaceStyle's numbering (unspecified, light, dark).
 fn native_appearance(value: u32) {
+    app().appearance.set(value);
     let window = app().window.get();
     if window != nil {
         let () = unsafe { msg_send![window, setOverrideUserInterfaceStyle: value as i64] };
@@ -679,8 +759,7 @@ unsafe fn set_orientation(vc: ObjcId, orientation: u32) {
     if mask == 0 {
         return;
     }
-    let window = app().window.get();
-    let scene: ObjcId = if window == nil { nil } else { msg_send![window, windowScene] };
+    let scene = app().scene.get();
     let prefs_class = makepad_objc_sys::runtime::objc_getClass(b"UIWindowSceneGeometryPreferencesIOS\0".as_ptr() as *const _);
     if scene == nil || prefs_class.is_null() {
         return;

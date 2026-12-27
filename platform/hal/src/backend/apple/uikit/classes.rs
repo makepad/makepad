@@ -1,11 +1,11 @@
-//! The Objective-C classes of the shell: the application delegate, the root view controller,
-//! the window view (a `UIView` backed by a `CAMetalLayer`: touches, hardware keys, the edit
+//! The Objective-C classes of the shell: the application delegate, the scene delegate, the root view
+//! controller, the window view (a `UIView` backed by a `CAMetalLayer`: touches, hardware keys, the edit
 //! menu's actions) and the target of the display links and gesture recognizers. Moved from
 //! os/apple/ios/ios_delegates.rs and os/apple/tvos/tvos_delegates.rs; a callback no longer calls
 //! into Cx, it writes an event for the session.
 
 use super::app::{self, app};
-use super::window::Win;
+use super::window::{ns_set_objects, Win};
 use crate::types::*;
 use makepad_apple_sys::*;
 use std::os::raw::c_void;
@@ -13,6 +13,7 @@ use std::os::raw::c_void;
 /// The class pointers, made once on the main thread.
 pub struct Classes {
     pub app_delegate: *const Class,
+    pub scene_delegate: *const Class,
     pub view_controller: *const Class,
     pub view: *const Class,
     pub pulse: *const Class,
@@ -22,6 +23,7 @@ impl Classes {
     pub fn new() -> Classes {
         Classes {
             app_delegate: define_app_delegate(),
+            scene_delegate: define_scene_delegate(),
             view_controller: define_view_controller(),
             view: define_view(),
             pulse: define_pulse(),
@@ -57,29 +59,19 @@ fn define_app_delegate() -> *const Class {
         shielded("launch", app::did_finish_launching);
         YES
     }
-    // A URL scheme, a universal link or a file handed to the app; UIKit calls this after the
-    // launch for a cold launch too.
-    extern "C" fn open_url(_: &Object, _: Sel, _: ObjcId, url: ObjcId, _: ObjcId) -> BOOL {
-        let item = unsafe { url_item(url) };
-        match item {
-            Some(item) => {
-                shielded("open-url", || app().send_app_open(&[item]));
-                YES
+    // UIKit asks this for a scene it has not saved yet, also for an app whose Info.plist names no
+    // scene delegate. The other roles (an external display) mirror the app when left alone.
+    extern "C" fn scene_configuration(_: &Object, _: Sel, _: ObjcId, session: ObjcId, _: ObjcId) -> ObjcId {
+        // SAFETY: main thread; UIKit hands over the session of the scene it is connecting
+        unsafe {
+            let configuration: ObjcId = msg_send![session, configuration];
+            let role: ObjcId = msg_send![session, role];
+            let is_app_window: BOOL = msg_send![role, isEqualToString: UIWindowSceneSessionRoleApplication];
+            if is_app_window != NO {
+                let () = msg_send![configuration, setDelegateClass: app().classes().scene_delegate];
             }
-            None => NO,
+            configuration
         }
-    }
-    extern "C" fn will_enter_foreground(_: &Object, _: Sel, _: ObjcId) {
-        shielded("foreground", || app::lifecycle(lifecycle::FOREGROUND));
-    }
-    extern "C" fn did_enter_background(_: &Object, _: Sel, _: ObjcId) {
-        shielded("background", || app::lifecycle(lifecycle::BACKGROUND));
-    }
-    extern "C" fn will_resign_active(_: &Object, _: Sel, _: ObjcId) {
-        shielded("resign-active", || app::lifecycle(lifecycle::PAUSE));
-    }
-    extern "C" fn did_become_active(_: &Object, _: Sel, _: ObjcId) {
-        shielded("become-active", || app::lifecycle(lifecycle::RESUME));
     }
     extern "C" fn will_terminate(_: &Object, _: Sel, _: ObjcId) {
         shielded("terminate", || app::lifecycle(lifecycle::DESTROYED));
@@ -89,14 +81,68 @@ fn define_app_delegate() -> *const Class {
         // SAFETY: the fn's signature is the selector's: two object arguments, a BOOL result
         decl.add_method(sel!(application:willFinishLaunchingWithOptions:), will_finish_launching as extern "C" fn(&Object, Sel, ObjcId, ObjcId) -> BOOL);
         decl.add_method(sel!(application:didFinishLaunchingWithOptions:), did_finish_launching as extern "C" fn(&Object, Sel, ObjcId, ObjcId) -> BOOL);
-        decl.add_method(sel!(application:openURL:options:), open_url as extern "C" fn(&Object, Sel, ObjcId, ObjcId, ObjcId) -> BOOL);
-        decl.add_method(sel!(applicationWillEnterForeground:), will_enter_foreground as extern "C" fn(&Object, Sel, ObjcId));
-        decl.add_method(sel!(applicationDidEnterBackground:), did_enter_background as extern "C" fn(&Object, Sel, ObjcId));
-        decl.add_method(sel!(applicationWillResignActive:), will_resign_active as extern "C" fn(&Object, Sel, ObjcId));
-        decl.add_method(sel!(applicationDidBecomeActive:), did_become_active as extern "C" fn(&Object, Sel, ObjcId));
+        decl.add_method(sel!(application:configurationForConnectingSceneSession:options:), scene_configuration as extern "C" fn(&Object, Sel, ObjcId, ObjcId, ObjcId) -> ObjcId);
         decl.add_method(sel!(applicationWillTerminate:), will_terminate as extern "C" fn(&Object, Sel, ObjcId));
     }
     decl.register()
+}
+
+// ------------------------------------------------------------------ the scene
+
+/// The delegate of the scene with our window. The Info.plist `cargo makepad` writes names this
+/// class, and iOS keeps the name with each scene it saves, so the name has to stay.
+fn define_scene_delegate() -> *const Class {
+    extern "C" fn will_connect(_: &Object, _: Sel, scene: ObjcId, _: ObjcId, options: ObjcId) {
+        shielded("scene-connect", || {
+            app::connect_scene(scene);
+            // SAFETY: UIKit hands over the scene's connection options
+            unsafe { open_urls(msg_send![options, URLContexts]) };
+        });
+    }
+    extern "C" fn did_disconnect(_: &Object, _: Sel, scene: ObjcId) {
+        shielded("scene-disconnect", || app::disconnect_scene(scene));
+    }
+    extern "C" fn open_url_contexts(_: &Object, _: Sel, _: ObjcId, contexts: ObjcId) {
+        // SAFETY: UIKit hands over a set of `UIOpenURLContext`s
+        shielded("open-url", || unsafe { open_urls(contexts) });
+    }
+    extern "C" fn will_enter_foreground(_: &Object, _: Sel, scene: ObjcId) {
+        shielded("foreground", || app::scene_lifecycle(scene, lifecycle::FOREGROUND));
+    }
+    extern "C" fn did_enter_background(_: &Object, _: Sel, scene: ObjcId) {
+        shielded("background", || app::scene_lifecycle(scene, lifecycle::BACKGROUND));
+    }
+    extern "C" fn will_resign_active(_: &Object, _: Sel, scene: ObjcId) {
+        shielded("resign-active", || app::scene_lifecycle(scene, lifecycle::PAUSE));
+    }
+    extern "C" fn did_become_active(_: &Object, _: Sel, scene: ObjcId) {
+        shielded("become-active", || app::scene_lifecycle(scene, lifecycle::RESUME));
+    }
+    let mut decl = ClassDecl::new("MakepadSceneDelegate", class!(NSObject)).unwrap();
+    if let Some(protocol) = Protocol::get("UIWindowSceneDelegate") {
+        decl.add_protocol(protocol);
+    }
+    // SAFETY: each fn's signature is its selector's
+    unsafe {
+        decl.add_method(sel!(scene:willConnectToSession:options:), will_connect as extern "C" fn(&Object, Sel, ObjcId, ObjcId, ObjcId));
+        decl.add_method(sel!(sceneDidDisconnect:), did_disconnect as extern "C" fn(&Object, Sel, ObjcId));
+        decl.add_method(sel!(scene:openURLContexts:), open_url_contexts as extern "C" fn(&Object, Sel, ObjcId, ObjcId));
+        decl.add_method(sel!(sceneWillEnterForeground:), will_enter_foreground as extern "C" fn(&Object, Sel, ObjcId));
+        decl.add_method(sel!(sceneDidEnterBackground:), did_enter_background as extern "C" fn(&Object, Sel, ObjcId));
+        decl.add_method(sel!(sceneWillResignActive:), will_resign_active as extern "C" fn(&Object, Sel, ObjcId));
+        decl.add_method(sel!(sceneDidBecomeActive:), did_become_active as extern "C" fn(&Object, Sel, ObjcId));
+    }
+    decl.register()
+}
+
+/// The URLs and files of a set of `UIOpenURLContext`s, nil when there are none, go to the app.
+unsafe fn open_urls(contexts: ObjcId) {
+    if contexts == nil {
+        return;
+    }
+    let items = ns_set_objects(contexts).into_iter().filter_map(|context| url_item(msg_send![context, URL]));
+    app().app_opens.borrow_mut().extend(items);
+    app().send_app_opens();
 }
 
 /// A file URL is a file item (its path), anything else a string item (the URL).

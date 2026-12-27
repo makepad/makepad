@@ -1987,8 +1987,8 @@ pub fn host_dark() -> Option<bool> {
 
 /// How the OS launched this process (`launch::*`), for a session opened with
 /// `open_flags::BACKGROUND_LAUNCH`: `PENDING` until the window system says, then `NORMAL` or
-/// `BACKGROUND`. A person reopening the app (macOS: its Dock icon) turns a background launch
-/// into a normal one, and wakes the sessions. Readable from any thread.
+/// `BACKGROUND`. A person reopening the app (macOS: its Dock icon, iOS: its Home Screen icon) turns
+/// a background launch into a normal one, and wakes the sessions. Readable from any thread.
 #[relax_api]
 pub fn hal_launch() -> u32 {
     main_loop::launch()
@@ -2090,9 +2090,7 @@ mod main_loop {
     #[cfg(target_os = "macos")]
     pub use super::backend::apple::appkit::{host_dark, launch, run_main_loop as run, stop_main_loop as stop};
     #[cfg(any(target_os = "ios", target_os = "tvos"))]
-    pub use super::backend::apple::uikit::{host_dark, run_main_loop as run, stop_main_loop as stop};
-    #[cfg(any(target_os = "ios", target_os = "tvos"))]
-    pub fn launch() -> u32 { super::launch::NORMAL }
+    pub use super::backend::apple::uikit::{host_dark, launch, run_main_loop as run, stop_main_loop as stop};
 }
 
 /// The Linux shell owns the display connection and all native window objects.
