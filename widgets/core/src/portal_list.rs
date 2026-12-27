@@ -920,8 +920,8 @@ pub struct PortalList {
     #[rust] told_reached_start: bool,
     /// Whether we already told the app the end of the list is on screen.
     #[rust] told_reached_end: bool,
-    /// Whether the last mouse move was inside the list, so the move that leaves
-    /// is still forwarded to items (their hover-out) before fan-out stops.
+    /// Whether the last mouse move was inside the list or gave an item the hover, so the move that
+    /// leaves is still forwarded to items (their hover-out) before fan-out stops.
     #[rust] pointer_was_inside: bool,
     /// A mouse press began over the list and a button is still down: a drag that leaves the
     /// list keeps its moves (see `forward_event_to_items`).
@@ -4102,8 +4102,14 @@ impl PortalList {
             match event {
                 // Suppress in-progress interactions so children don't react to
                 // a gesture that the list is handling as part of a "scroll" action.
-                Event::MouseDown(_) | Event::MouseMove(_) => {
+                Event::MouseDown(_) => {
                     pass_through_to_children = false;
+                }
+                // Without a button, a move only changes what's hovered, which goes on during a scroll.
+                // Not inside a gliding list though: items get every step of it too, which can end a hover.
+                Event::MouseMove(e) => {
+                    pass_through_to_children = cx.fingers.first_mouse_button.is_none()
+                        && !(coasting_now && self.area.clipped_rect(cx).contains(e.abs));
                 }
                 // Don't suppress touch events if a touch-stop occurred (finger was released).
                 // Without this, a child widget in this list that captured `FingerDown`
@@ -4291,6 +4297,7 @@ impl PortalList {
         }
         cx.begin_scroll_container(container_axes);
         if pass_through_to_children {
+            let claimed_before = event.pointer_claimed_area();
             // Iterate in visual order (by item_id) for deterministic event handling.
             // Walk the live ids themselves rather than everything between the smallest and
             // largest one, which can be far apart with a long skipped range between them.
@@ -4324,6 +4331,12 @@ impl PortalList {
                 }
             }
             self.event_item_ids = item_ids;
+            // A press or a move that an item took, even just outside the list in the item's hit margin,
+            // gave it the hover, so it needs the next move too.
+            if event.pointer_claimed_area() != claimed_before {
+                self.pointer_was_inside = true;
+                self.mouse_down_inside |= matches!(event, Event::MouseDown(_));
+            }
         }
         cx.end_scroll_container(container_axes);
     }
