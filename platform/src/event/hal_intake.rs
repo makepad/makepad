@@ -443,7 +443,7 @@ impl Cx {
                 self.call_event_handler(&event);
                 let Event::BackPressed { handled } = event else { unreachable!() };
                 if !handled.get() {
-                    self.hal.frames.w.back_unhandled();
+                    self.hal.frames.w.back_unhandled(self.exit_hint.as_bytes());
                 }
             }
             HalEvent::LongPress { window, x, y, pointer } => {

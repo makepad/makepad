@@ -1769,7 +1769,7 @@ impl Shell for App {
                 | OsCmd::HostMessage { .. }
                 | OsCmd::ShareText { .. }
                 | OsCmd::MobileUi { .. }
-                | OsCmd::BackUnhandled
+                | OsCmd::BackUnhandled { .. }
                 | OsCmd::SelectionHandles { .. } => {}
                 OsCmd::DirectDisplay { req, command } => self.shared.push((sid, crate::Id::NONE), |q, _| {
                     q.direct_display_result(req, command.tag() as u32, false, b"X11 does not own direct displays");

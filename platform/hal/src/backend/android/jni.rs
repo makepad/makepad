@@ -419,11 +419,14 @@ unsafe extern "system" fn back_gesture(_: *mut JNIEnv, _: jclass, state: jint, x
     let dpi = Shared::global().dpi() as f64;
     Shared::global().emit(time as u64 * 1_000_000, |q, id| q.back_gesture(id, state as u32, x as f64 / dpi, y as f64 / dpi, progress as f64, edge as u32));
 }
-/// The app did not take a back press: the activity does the system default.
-pub(super) fn back_unhandled() -> bool {
+/// The app did not take a back press: the activity does the system default, with a `hint` only
+/// on a second press.
+pub(super) fn back_unhandled(hint: &str) -> bool {
     with_activity(|env, activity| unsafe {
-        let ok = void(env, activity, c"onBackUnhandled", c"()V", &[]);
+        let hint = java_string(env, hint);
+        let ok = !hint.is_null() && void(env, activity, c"onBackUnhandled", c"(Ljava/lang/String;)V", &[jvalue { l: hint }]);
         if ((**env).ExceptionCheck.unwrap())(env) != 0 { ((**env).ExceptionDescribe.unwrap())(env); ((**env).ExceptionClear.unwrap())(env); }
+        ((**env).DeleteLocalRef.unwrap())(env, hint);
         ok
     }).unwrap_or(false)
 }

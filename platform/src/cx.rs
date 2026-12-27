@@ -317,6 +317,9 @@ pub struct Cx {
     pub(crate) pending_synthetic_events: VecDeque<Event>,
     pub(crate) clear_hover_queued: bool,
     pub(crate) app_activity: crate::app_activity::AppActivity,
+    /// See [`Cx::exit_on_second_back`].
+    #[allow(dead_code)]
+    pub(crate) exit_hint: String,
     /// `Event::Startup` reached the app: actions posted from other threads reach it from now on.
     pub(crate) started: bool,
 
@@ -1243,6 +1246,7 @@ impl Cx {
             pending_synthetic_events: Default::default(),
             clear_hover_queued: false,
             app_activity: Default::default(),
+            exit_hint: String::new(),
             started: false,
 
             widget_query_invalidation_event: None,

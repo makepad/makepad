@@ -805,7 +805,7 @@ fn command(s: &'static Shared, sid: u32, cmd: OsCmd) {
             }
         }
         // the taskbar shows every app window; the primary selection is X11's
-        OsCmd::ShowInDock { .. } | OsCmd::SelectionSet { .. } | OsCmd::MobileUi { .. } | OsCmd::BackUnhandled | OsCmd::SelectionHandles { .. } | OsCmd::CursorImage { .. } | OsCmd::CursorMove { .. } => {}
+        OsCmd::ShowInDock { .. } | OsCmd::SelectionSet { .. } | OsCmd::MobileUi { .. } | OsCmd::BackUnhandled { .. } | OsCmd::SelectionHandles { .. } | OsCmd::CursorImage { .. } | OsCmd::CursorMove { .. } => {}
         // The app scales its own caption buttons; only AppKit positions native ones.
         OsCmd::WindowDpiOverride { .. } => {}
         other => {

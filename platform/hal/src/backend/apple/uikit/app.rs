@@ -577,7 +577,7 @@ fn command(sid: u32, cmd: OsCmd, taken: u64) {
         | OsCmd::ShowInDock { .. }
         | OsCmd::ActivateApp
         | OsCmd::ActivateWindow { .. }
-        | OsCmd::BackUnhandled
+        | OsCmd::BackUnhandled { .. }
         | OsCmd::AppIcon { .. }
         | OsCmd::MenuSet { .. }
         | OsCmd::TraySet { .. }

@@ -2016,6 +2016,16 @@ impl Cx {
         self.display_context.system_bar_appearance = appearance;
     }
 
+    /// With a `hint` like "Press back again to exit", a Back press that nothing in the app handles only shows
+    /// that, and the app exits with a second press while it's shown. An empty one turns this off again.
+    /// Android only, where the hint is a toast.
+    pub fn exit_on_second_back(&mut self, hint: &str) {
+        if !self.script_data.std.has_grant(HostGrants::DESKTOP_SHELL) {
+            return;
+        }
+        self.exit_hint = hint.to_owned();
+    }
+
     /// Makes the UI that the OS draws for the app light or dark, regardless of the OS's own setting.
     ///
     /// Honored on iOS and macOS, by Android's copy/paste toolbar and splash screen,

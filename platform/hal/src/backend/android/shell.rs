@@ -211,7 +211,7 @@ impl Shell for AndroidShell {
             // they sit at the asking window's points, so only the Activity's own window places them (a hide always goes)
             OsCmd::SelectionHandles { id, op: action, start, end } if action == selection_handles::HIDE || lock(&Shared::global().state).recipient == Some((sid, id)) => jni::selection_handles(action, start, end),
             OsCmd::ClipboardActions { id, show, area, selection } if !show || lock(&Shared::global().state).recipient == Some((sid, id)) => jni::clipboard_actions(show, area, selection),
-            OsCmd::BackUnhandled => jni::back_unhandled(),
+            OsCmd::BackUnhandled { hint } => jni::back_unhandled(&hint),
             OsCmd::NativeAppearance { value } => jni::set_native_appearance(value),
             OsCmd::MobileUi { op: mobile_ui::STATUS_BAR_DARK_ICONS, value } => jni::set_system_bar_appearance(value != 0),
             OsCmd::MobileUi { op: mobile_ui::ORIENTATION, value } => jni::set_screen_orientation(value),
