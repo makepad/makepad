@@ -1,7 +1,7 @@
 //! The rasterising workers of the font service: a few long-lived threads that take glyph jobs
 //! from a queue and return pixels (or curves) through a mailbox. They never touch the HAL's
 //! state; the service applies what they return. A worker keeps the fonts it was given as its
-//! own `Font` objects (they are not `Send`), built from the host's mapping on first use.
+//! own `Font` objects (they are not `Send`), built from the host's bytes on first use.
 
 use makepad_font_core::{
     font::{Font, FontId, GlyphId},
@@ -14,7 +14,7 @@ use makepad_font_core::{
     raster::{plan_color, plan_outline_msdf, plan_outline_raster, render_msdf, OutlineRasterizationMode, Settings},
     sdfer::Sdfer,
     slug::{slug_curves, SlugCurves},
-    MappedBytes, HostBuf,
+    HostBuf,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -22,18 +22,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 use std::time::Instant;
 
-/// A font the host opened: its bytes (mapped once per process, shared by every session and every
-/// worker) and how to read them.
+/// A font the host opened: its bytes (mapped or held once per process, shared by every session and
+/// every worker) and how to read them.
 pub struct HostFont {
     pub id: u32,
-    pub source: HostSource,
+    pub data: HostBuf,
     pub index: u32,
     pub vars: Vec<(u32, f32)>,
-}
-
-pub enum HostSource {
-    Mapped(Arc<MappedBytes>),
-    Inline(Arc<Vec<u8>>),
 }
 
 /// What a request is, for the whole HAL: the same request from two sessions is one job.
@@ -297,16 +292,12 @@ struct WorkerState {
     fonts: HashMap<u32, Option<Font>>,
 }
 
-/// The worker's own `Font` for a host font, built from the shared mapping on first use.
+/// The worker's own `Font` for a host font, built from the shared bytes on first use.
 fn font_for<'a>(fonts: &'a mut HashMap<u32, Option<Font>>, host: &HostFont) -> Option<&'a Font> {
     fonts
         .entry(host.id)
         .or_insert_with(|| {
-            let data = match &host.source {
-                HostSource::Mapped(m) => HostBuf::from_mapped(m.clone()),
-                HostSource::Inline(v) => HostBuf::from_vec(v.as_slice().to_vec()),
-            };
-            let mut face = FontFace::from_data_and_index(data, host.index)?;
+            let mut face = FontFace::from_data_and_index(host.data.clone(), host.index)?;
             if !host.vars.is_empty() {
                 face.set_variations(&host.vars);
             }

@@ -9,7 +9,7 @@
 //! raster atlas first grows to a taller texture, and goes back to its base size once it's idle.
 
 use super::atlas::{RasterAtlas, SlotRec, SlugStore};
-use super::pool::{Claim, Done, HostFont, HostSource, Job, JobKind, Known, Payload, Pool, RasterKey, ReqKey, Work};
+use super::pool::{Claim, Done, HostFont, Job, JobKind, Known, Payload, Pool, RasterKey, ReqKey, Work};
 use super::wire::{self, atlas, font_status, glyph, kind, FontSource, GlyphEntry};
 use super::{FrameProgress, RetireFence};
 use crate::backend::exec::{self, Gpu};
@@ -21,7 +21,7 @@ use makepad_font_core::{
     geom::{Point, Size},
     raster::{coverage_phase_rect, default_text_atlas_size, Settings, COVERAGE_PHASES, UNRESOLVED_RASTER_RECT},
     slug::{SlugCurves, ROW_TEXELS},
-    MappedBytes,
+    HostBuf, MappedBytes,
 };
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
@@ -334,13 +334,13 @@ impl FontService {
             self.stats.shared_opens += 1;
         } else {
             // map the file (once, for every session and worker), or take the bytes
-            let source = match source {
+            let data = match source {
                 FontSource::Path(_) => match crate::read_virtual(&path) {
                     // a file the run serves from a virtual folder: no file on disk to map
                     Some(Ok(b)) => {
                         entry.len = b.len() as u64;
                         entry.hash = table_hash(&b, index);
-                        HostSource::Inline(Arc::new(b))
+                        HostBuf::from_vec(b)
                     }
                     Some(Err(_)) => {
                         answer(world, font_status::MISSING, 0, 0, &path);
@@ -350,7 +350,7 @@ impl FontService {
                         Ok(m) => {
                             entry.len = m.len() as u64;
                             entry.hash = table_hash(m.as_slice(), index);
-                            HostSource::Mapped(m)
+                            HostBuf::from_mapped(m)
                         }
                         Err(err) => {
                             if err.kind() != std::io::ErrorKind::NotFound {
@@ -364,19 +364,15 @@ impl FontService {
                 FontSource::Bytes(b) => {
                     entry.len = b.len() as u64;
                     entry.hash = table_hash(b, index);
-                    HostSource::Inline(Arc::new(b.to_vec()))
+                    HostBuf::from_vec(b.to_vec())
                 }
             };
-            let readable = match &source {
-                HostSource::Mapped(m) => makepad_font_core::ttf_parser::RawFace::parse(m.as_slice(), index).is_ok(),
-                HostSource::Inline(v) => makepad_font_core::ttf_parser::RawFace::parse(v.as_slice(), index).is_ok(),
-            };
-            if !readable {
+            if makepad_font_core::ttf_parser::RawFace::parse(data.as_slice(), index).is_err() {
                 answer(world, font_status::BAD, entry.len, 0, &path);
                 return;
             }
             self.stats.maps += 1;
-            entry.host = Some(Arc::new(HostFont { id, source, index, vars }));
+            entry.host = Some(Arc::new(HostFont { id, data, index, vars }));
         }
         let (len, hash) = (entry.len, entry.hash);
         *entry.refs.entry(sid).or_default() += 1;
