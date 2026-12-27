@@ -2704,12 +2704,23 @@ impl FontFamily {
         fonts
     }
 
-    /// Request emoji presentation before shaping, including when a text face already covers
-    /// the base. The flag says this text awaits the OS's answer (a `System` set) or the emoji resource.
+    /// Loads the fonts that `text` asks for before shaping: the emoji face for emoji presentation, even
+    /// when a text face already covers the base, and the CJK face for the plain symbols that both have.
+    /// The flag says this text awaits the OS's answer (a `System` set) or the emoji resource.
     pub(crate) fn ensure_fonts_for_text(&self, cx: &mut Cx, text: &str) -> (Rc<RefCell<Fonts>>, bool) {
         let fonts = self.ensure_fonts_loaded(cx);
         let id = self.to_font_family_id();
         let requested = fonts.borrow().lazy_font_is_requested(id, LazyFontFamily::Emoji);
+        // A plain symbol that both lazy faces have, like ⚠, comes from the CJK one. It doesn't
+        // count as missing once the emoji face is open, so it has to ask for the CJK face here.
+        let is_in_both = |ch: char| ch >= '\u{203C}' && LazyFontFamily::Cjk.contains(ch) && LazyFontFamily::Emoji.contains(ch);
+        if text.chars().any(is_in_both) && !fonts.borrow().lazy_font_is_requested(id, LazyFontFamily::Cjk)
+            && text.graphemes(true).any(|cluster| cluster.chars().any(is_in_both) && !needs_emoji_presentation(cluster))
+            && (requested || text.graphemes(true).any(needs_emoji_presentation))
+            && fonts.borrow_mut().take_lazy_font_request(id, LazyFontFamily::Cjk, text)
+        {
+            self.ensure_fonts_loaded(cx);
+        }
         // Every emoji-presentation range and U+FE0F sit at U+231A or above, the keycap mark U+20E3
         // aside: other text (Latin with accents, say) skips the grapheme scan, which runs on each
         // layout until the emoji face has been asked for; under a `System` set on each, the OS asked first.
