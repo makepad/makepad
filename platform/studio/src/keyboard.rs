@@ -66,8 +66,9 @@ pub struct TextInputEvent {
     pub composition: Option<Range<usize>>,
     /// Full text state synchronization (Android only)
     pub full_state_sync: Option<FullTextState>,
-    /// Range to replace in existing text (iOS autocorrect/paste)
-    pub replace_range: Option<(CharOffset, CharOffset)>,
+    /// Range to replace in existing text (iOS autocorrect/paste, macOS accent menu/dictation), in chars from
+    /// the start of its composition or selection. If `composition` is also set, `input` is composed there.
+    pub replace_range: Option<(isize, isize)>,
 }
 
 impl Default for TextInputEvent {

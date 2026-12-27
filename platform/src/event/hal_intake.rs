@@ -160,6 +160,15 @@ impl Cx {
         }
     }
 
+    /// The focused field syncs its text again once it has this, so a sync that's still queued is outdated.
+    /// But a field that isn't shown yet needs its first one, or we'd go on with the last field's text.
+    fn hal_deliver_text_input(&mut self, event: TextInputEvent) {
+        if self.is_ime_text_synced() {
+            self.platform_ops.retain(|queued| !matches!(queued, crate::cx_api::CxOsOp::SyncImeState { .. }));
+        }
+        self.call_event_handler(&Event::TextInput(event));
+    }
+
     /// Feeds one HAL event to Cx. Returns false when the app is done (the last window closed).
     pub(crate) fn hal_intake(&mut self, time_ns: u64, event: HalEvent<'_>) -> bool {
         let time = self.hal.secs(time_ns);
@@ -495,7 +504,7 @@ impl Cx {
                 }
                 let input = String::from_utf8_lossy(text).into_owned();
                 let was_paste = kind == input::text::PASTE || kind == input::text::PRIMARY_PASTE;
-                self.call_event_handler(&Event::TextInput(TextInputEvent { input, replace_last: false, was_paste, ..Default::default() }));
+                self.hal_deliver_text_input(TextInputEvent { input, replace_last: false, was_paste, ..Default::default() });
             }
             HalEvent::PayloadSize { bytes } => {
                 self.hal.event_arena.ask(bytes as usize);
@@ -632,10 +641,14 @@ impl Cx {
             }
             HalEvent::Ime { window: _, kind, start, end, text } => {
                 let input = String::from_utf8_lossy(text).into_owned();
+                let (start, end, replace_range) = match kind {
+                    input::ime::COMMIT_RANGE | input::ime::START_RANGE => (0, 0, Some((start as i32 as isize, end as i32 as isize))),
+                    _ => (start, end, None),
+                };
                 // a composition preview replaces the previous preview; a commit replaces it when
                 // it ends a composition or names a replaced range
                 let (input, replace_last, composition) = match kind {
-                    input::ime::START | input::ime::UPDATE => {
+                    input::ime::START | input::ime::UPDATE | input::ime::START_RANGE => {
                         self.hal.composing = true;
                         let s = (start as usize).min(input.len());
                         let e = (end as usize).clamp(s, input.len());
@@ -650,13 +663,14 @@ impl Cx {
                         (input, end != start, None)
                     }
                 };
-                self.call_event_handler(&Event::TextInput(TextInputEvent {
+                self.hal_deliver_text_input(TextInputEvent {
                     input,
                     replace_last,
                     was_paste: false,
                     composition,
+                    replace_range,
                     ..Default::default()
-                }));
+                });
             }
 
             // ---- windows

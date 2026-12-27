@@ -1083,12 +1083,17 @@ pub mod input {
         pub const STABLE: u32 = 3;
     }
 
-    /// `Ime::kind`: `start` / `end` of the event are the replaced range of the committed text.
+    /// `Ime::kind`: a `COMMIT` replaces the composition if the event's `start` and `end` differ.
     pub mod ime {
         pub const START: u32 = 0;
         pub const UPDATE: u32 = 1;
         pub const COMMIT: u32 = 2;
         pub const CANCEL: u32 = 3;
+        /// As `COMMIT`, but the text goes in place of the chars `start..end`. These are `i32`s that count from the
+        /// start of the field's composition or selection, since that may have moved by the time this arrives.
+        pub const COMMIT_RANGE: u32 = 4;
+        /// As `START`, but the composition goes in place of those chars.
+        pub const START_RANGE: u32 = 5;
     }
 
     /// `BackGesture::state`: the step of the system back gesture.
@@ -1113,13 +1118,15 @@ pub mod input {
         pub const LINEAR: u32 = 3;
     }
 
-    /// `ImeShow::config`: the text field's flags (bits 0..3) and its soft keyboard (the fields
+    /// `ImeShow::config`: the text field's flags (bits 0..4) and its soft keyboard (the fields
     /// below, each the index of the Cx enum's variant in declaration order).
     pub mod ime_config {
         pub const MULTILINE: u32 = 1;
         pub const SECURE: u32 = 1 << 1;
         pub const SUBMIT_ON_ENTER: u32 = 1 << 2;
         pub const READ_ONLY: u32 = 1 << 3;
+        /// The last `ImeSync` came from this field (only set on macOS).
+        pub const SYNCED: u32 = 1 << 4;
         /// `InputMode` (4 bits)
         pub const INPUT_MODE_SHIFT: u32 = 8;
         /// `AutoCapitalize` (2 bits)

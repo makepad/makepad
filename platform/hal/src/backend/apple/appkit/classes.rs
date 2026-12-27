@@ -6,6 +6,7 @@
 //! what the app said last or by the shell itself.
 
 use super::app::{self, app};
+use super::ime::{from_ns_range, to_ns_range};
 use super::keys;
 use super::window::Win;
 use crate::types::*;
@@ -621,20 +622,22 @@ fn define_view_class() -> *const Class {
 
     extern "C" fn marked_range(this: &Object, _sel: Sel) -> NSRange {
         let length = marked_length(this);
-        if length > 0 {
+        if let Some(composition) = win_of(this).with_ime_text(|t| t.composition.clone()).flatten() {
+            to_ns_range(composition)
+        } else if length > 0 {
             NSRange { location: 0, length: length - 1 }
         } else {
             NSRange { location: i64::MAX as u64, length: 0 }
         }
     }
-    extern "C" fn selected_range(_this: &Object, _sel: Sel) -> NSRange {
-        NSRange { location: 0, length: 1 }
+    extern "C" fn selected_range(this: &Object, _sel: Sel) -> NSRange {
+        to_ns_range(win_of(this).with_ime_text(|t| t.selection.clone()).unwrap_or(0..1))
     }
     extern "C" fn has_marked_text(this: &Object, _sel: Sel) -> BOOL {
         (marked_length(this) > 0) as BOOL
     }
 
-    extern "C" fn set_marked_text(this: &mut Object, _sel: Sel, string: ObjcId, _selected_range: NSRange, _replacement_range: NSRange) {
+    extern "C" fn set_marked_text(this: &mut Object, _sel: Sel, string: ObjcId, selected_range: NSRange, replacement_range: NSRange) {
         shielded("setMarkedText", std::panic::AssertUnwindSafe(|| unsafe {
             let first = marked_length(this) == 0;
             app().ime_composition_changed(this as *const Object as usize);
@@ -651,7 +654,8 @@ fn define_view_class() -> *const Class {
             // echo the composition into the focused text field as an inline preview
             let characters: ObjcId = if has_attr { msg_send![string, string] } else { string };
             let composition = nsstring_to_string(characters);
-            win_of(this).composition(&composition, first);
+            let selection = from_ns_range(selected_range).unwrap_or_default();
+            win_of(this).composition(&composition, from_ns_range(replacement_range), selection, first);
         }));
     }
 
@@ -671,11 +675,24 @@ fn define_view_class() -> *const Class {
     extern "C" fn valid_attributes_for_marked_text(_this: &Object, _sel: Sel) -> ObjcId {
         app().marked_text_attributes()
     }
-    extern "C" fn attributed_substring_for_proposed_range(_this: &Object, _sel: Sel, _range: NSRange, _actual_range: *mut c_void) -> ObjcId {
-        nil
+    extern "C" fn attributed_substring_for_proposed_range(this: &Object, _sel: Sel, range: NSRange, actual_range: *mut c_void) -> ObjcId {
+        let part = from_ns_range(range).and_then(|range| win_of(this).with_ime_text(|t| t.part(range)));
+        let Some((range, part)) = part.filter(|(range, _)| !range.is_empty()) else {
+            return nil;
+        };
+        // SAFETY: AppKit passes null or a valid `NSRange` pointer for the actual range.
+        unsafe {
+            if let Some(actual_range) = (actual_range as *mut NSRange).as_mut() {
+                *actual_range = to_ns_range(range);
+            }
+            let string: ObjcId = msg_send![class!(NSAttributedString), alloc];
+            let string: ObjcId = msg_send![string, initWithString: str_to_nsstring(&part)];
+            msg_send![string, autorelease]
+        }
     }
     extern "C" fn character_index_for_point(_this: &Object, _sel: Sel, _point: NSPoint) -> u64 {
-        0
+        // NSNotFound, since we don't know where the characters are
+        i64::MAX as u64
     }
 
     extern "C" fn first_rect_for_character_range(this: &Object, _sel: Sel, _range: NSRange, _actual_range: *mut c_void) -> NSRect {
@@ -708,7 +725,7 @@ fn define_view_class() -> *const Class {
             // finish native composition before the app can move focus or start another one
             let composing = marked_length(this) > 0;
             clear_marked_text(this);
-            win_of(this).text_commit(&string, replacement_range.length != 0 || composing);
+            win_of(this).text_commit(&string, from_ns_range(replacement_range), composing);
             let input_context: ObjcId = msg_send![this, inputContext];
             let () = msg_send![input_context, invalidateCharacterCoordinates];
             let () = msg_send![this, setNeedsDisplay: YES];
