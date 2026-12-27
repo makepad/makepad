@@ -2500,6 +2500,13 @@ impl TextInput {
         }
     }
 
+    /// Makes the next draw send our text to the platform even if it hasn't changed.
+    fn force_ime_sync(&mut self, cx: &mut Cx) {
+        self.last_sent_ime_sel_start = usize::MAX;
+        self.last_sent_ime_sel_end = usize::MAX;
+        self.draw_bg.redraw(cx);
+    }
+
     fn draw_composition_underline(&mut self, cx: &mut Cx2d, text_rect: Rect) {
         if !self.has_composition() {
             return;
@@ -3984,8 +3991,7 @@ impl Widget for TextInput {
                     } else if rejected {
                         // The view still holds the rejected chars; force update_ime_context
                         // to re-push the cleaned text back to it (sentinel selection).
-                        self.last_sent_ime_sel_start = usize::MAX;
-                        self.last_sent_ime_sel_end = usize::MAX;
+                        self.force_ime_sync(cx);
                     } else {
                         self.last_sent_ime_text = self.text.clone();
                         self.last_sent_ime_sel_start = sel_start_byte;
@@ -4003,21 +4009,31 @@ impl Widget for TextInput {
                     return;
                 }
 
-                // Handle iOS range replacement (autocorrect/paste)
-                if let Some((start, end)) = event.replace_range {
-                    let filtered_text = self.filter_input(&event.input, false);
+                // The platform may think that we took this text as it is. So we send ours again even if it
+                // ends up as it was, e.g., because our filter or the app undid this.
+                self.force_ime_sync(cx);
+
+                let replace_range = event.replace_range.map(|(start, end)| {
+                    // A key may have deleted some of what's still being composed.
+                    let caret = if self.has_composition() { floor_char_boundary(&self.text, self.composition_start) } else { self.selection.start().index };
+                    let caret = self.text[..caret].chars().count();
+                    self.char_range_to_byte_range(caret.saturating_add_signed(start), caret.saturating_add_signed(end))
+                });
+                if let (Some((start, end)), Some(_)) = (replace_range, &event.composition) {
+                    // An IME can also compose text that's already there, which works as if it were selected.
+                    let cursor = |index: usize| Cursor { index, prefer_next_row: false };
+                    self.place_selection(Selection { anchor: cursor(start), cursor: cursor(end) });
+                }
+                // Handle iOS and macOS range replacement (autocorrect/paste/accent menu/dictation)
+                else if let Some((byte_start, byte_end)) = replace_range {
+                    self.composition_start = 0;
+                    self.composition_end = 0;
+                    let filtered_text = self.filter_input_replacing(&event.input, Some(byte_start..byte_end));
                     if filtered_text.is_empty() && !event.input.is_empty() {
                         self.update_ime_context(cx);
                         return;
                     }
 
-                    let byte_start = start.to_byte_index(&self.text);
-                    let byte_end = end.to_byte_index(&self.text);
-                    let (byte_start, byte_end) =
-                        (byte_start.min(byte_end), byte_start.max(byte_end));
-
-                    self.composition_start = 0;
-                    self.composition_end = 0;
                     self.create_or_extend_edit_group(EditKind::Other);
                     self.apply_edit_preserving_selection(
                         cx,
@@ -4029,7 +4045,6 @@ impl Widget for TextInput {
                     );
                     self.ime_update_frame = cx.redraw_id();
 
-                    self.animator_play(cx, ids!(empty.off));
                     self.draw_bg.redraw(cx);
                     self.emit_change(cx, uid);
                     cx.hide_clipboard_actions();
@@ -4054,6 +4069,13 @@ impl Widget for TextInput {
                         self.emit_change(cx, uid);
                     }
                     self.composition_end = self.composition_start;
+                    // The platform goes on composing what we rejected, since that may still turn into text that we
+                    // take. A sync would end that, so our text counts as sent until something else changes.
+                    if !event.input.is_empty() && event.composition.is_some() {
+                        self.last_sent_ime_text = self.text.clone();
+                        self.last_sent_ime_sel_start = self.selection.start().index;
+                        self.last_sent_ime_sel_end = self.selection.end().index;
+                    }
                     return;
                 }
 

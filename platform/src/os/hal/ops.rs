@@ -618,6 +618,10 @@ impl Cx {
                     #[cfg(target_os = "android")]
                     { self.hal.pending_ime_hide = false; }
                     let config = ime_config(&config);
+                    // AppKit asks for the text of the field that's shown, so it has to know if that's what we synced last.
+                    // A view that shows the IME for another app's field never becomes our `ime_area`.
+                    #[cfg(target_os = "macos")]
+                    let config = if area == self.ime_area && self.is_ime_text_synced() { config | makepad_hal::input::ime_config::SYNCED } else { config };
                     // The backend forgets its last show the moment the keyboard closes, so a repeat
                     // drawn before we've heard about that close would bring the keyboard back.
                     #[cfg(target_os = "android")]
@@ -646,6 +650,11 @@ impl Cx {
                 }
                 CxOsOp::SyncImeState { text, selection, composition } => {
                     let w = self.hal_target_window();
+                    // Another field may still be shown. Then AppKit could read this one's text until the next draw, even a password.
+                    #[cfg(target_os = "macos")]
+                    if !self.is_ime_text_synced() {
+                        self.hal.frames.w.ime_hide(w);
+                    }
                     let (cs, ce) = composition.map_or((0, 0), |c| (c.start.0 as u32, c.end.0 as u32));
                     self.hal.frames.w.ime_sync(w, selection.start.0 as u32, selection.end.0 as u32, cs, ce, text.as_bytes());
                 }

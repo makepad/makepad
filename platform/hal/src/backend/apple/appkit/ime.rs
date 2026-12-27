@@ -1,4 +1,75 @@
+use makepad_apple_sys::NSRange;
 use std::collections::HashMap;
+use std::ops::Range;
+
+/// A copy of the shown text field's text, since AppKit asks for it (e.g., for dictation) and can't
+/// wait for the app. All ranges count UTF-16 units from the start of the text, like AppKit's.
+pub(super) struct ImeText {
+    text: Vec<u16>,
+    pub(super) selection: Range<usize>,
+    /// The part that's still being composed, which AppKit calls the marked text.
+    pub(super) composition: Option<Range<usize>>,
+}
+
+impl ImeText {
+    /// The ranges are those of `ImeSync`, in chars.
+    pub(super) fn new(text: &str, selection: [u32; 2], composition: [u32; 2]) -> Self {
+        let to_utf16 = |chars: u32| text.chars().take(chars as usize).map(char::len_utf16).sum::<usize>();
+        ImeText {
+            text: text.encode_utf16().collect(),
+            selection: to_utf16(selection[0])..to_utf16(selection[1]),
+            composition: (composition[0] != composition[1]).then(|| to_utf16(composition[0])..to_utf16(composition[1])),
+        }
+    }
+
+    /// The part of `range` that's within the text, and what it says.
+    pub(super) fn part(&self, range: Range<usize>) -> (Range<usize>, String) {
+        let range = self.clamp(range);
+        (range.clone(), String::from_utf16_lossy(&self.text[range]))
+    }
+
+    fn clamp(&self, range: Range<usize>) -> Range<usize> {
+        let end = range.end.min(self.text.len());
+        range.start.min(end)..end
+    }
+
+    /// Replaces `range`, or else the composition or the selection, with `text`, which is still being
+    /// composed if it has a `selection`. Returns the `start` and `end` for `COMMIT_RANGE` if it needs them.
+    pub(super) fn replace(&mut self, range: Option<Range<usize>>, text: &str, selection: Option<Range<usize>>) -> Option<[u32; 2]> {
+        // The field replaces this by itself, and then its caret goes after `text`, unlike with other ranges.
+        let default = self.composition.clone().or((!text.is_empty()).then(|| self.selection.clone()));
+        let range = range.filter(|range| Some(range) != default.as_ref());
+        let has_range = range.is_some();
+        let Range { start, end } = self.clamp(range.or(default)?);
+        let count_chars = |end: usize| char::decode_utf16(self.text[..end].iter().copied()).count() as u32;
+        let caret = self.composition.as_ref().unwrap_or(&self.selection).start;
+        let chars = has_range.then(|| [start, end].map(|index| count_chars(index).wrapping_sub(count_chars(caret))));
+        self.text.splice(start..end, text.encode_utf16());
+        let new_len = text.encode_utf16().count();
+        let index_after_edit = |index: usize| match index {
+            _ if index <= start => index,
+            _ if index >= end => index - end + start + new_len,
+            _ => start + new_len,
+        };
+        self.selection = match &selection {
+            Some(selection) => start + selection.start.min(new_len)..start + selection.end.min(new_len),
+            None if has_range => index_after_edit(self.selection.start)..index_after_edit(self.selection.end),
+            None => start + new_len..start + new_len,
+        };
+        self.composition = selection.map(|_| start..start + new_len);
+        chars
+    }
+}
+
+/// `None` if AppKit means no specific range.
+pub(super) fn from_ns_range(range: NSRange) -> Option<Range<usize>> {
+    let (start, length) = (range.location as usize, range.length as usize);
+    (start < isize::MAX as usize).then(|| start..start.saturating_add(length))
+}
+
+pub(super) fn to_ns_range(range: Range<usize>) -> NSRange {
+    NSRange { location: range.start as u64, length: range.len() as u64 }
+}
 
 #[derive(Default)]
 struct ImeKeyEvent {

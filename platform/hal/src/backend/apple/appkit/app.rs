@@ -1364,11 +1364,11 @@ fn apply(op: Op) {
             }
             super::tray::session_closed(sid);
         }
-        Op::Cmd(sid, cmd) => command(sid, cmd),
+        Op::Cmd(sid, cmd, taken) => command(sid, cmd, taken),
     }
 }
 
-fn command(sid: u32, cmd: OsCmd) {
+fn command(sid: u32, cmd: OsCmd, taken: u64) {
     let a = app();
     let window_of = |id: Id| a.find(sid, id);
     match cmd {
@@ -1507,18 +1507,24 @@ fn command(sid: u32, cmd: OsCmd) {
                 win.activate();
             }
         }
-        OsCmd::ImeShow { id, area, .. } => {
+        OsCmd::ImeShow { id, area, config } => {
+            use input::ime_config::{SECURE, SYNCED};
             if let Some(win) = window_of(id) {
-                win.set_ime(true, area.map(|v| v as f64));
+                win.set_ime(true, config & (SYNCED | SECURE) == SYNCED, area.map(|v| v as f64));
             }
         }
         OsCmd::ImeHide { id } => {
             if let Some(win) = window_of(id) {
-                win.set_ime(false, [0.0; 4]);
+                win.set_ime(false, false, [0.0; 4]);
+            }
+        }
+        OsCmd::ImeSync { id, selection, composition, text } => {
+            if let Some(win) = window_of(id) {
+                win.sync_ime(&text, selection, composition, taken);
             }
         }
         OsCmd::AppIcon { w, h, rgba } => set_application_icon(w, h, &rgba),
-        OsCmd::ImeSync { .. } | OsCmd::SelectionSet { .. } | OsCmd::ShareText { .. } | OsCmd::ClipboardActions { .. } | OsCmd::ChromelessWhenMax { .. } | OsCmd::MobileUi { .. } | OsCmd::BackUnhandled | OsCmd::SelectionHandles { .. } => {}
+        OsCmd::SelectionSet { .. } | OsCmd::ShareText { .. } | OsCmd::ClipboardActions { .. } | OsCmd::ChromelessWhenMax { .. } | OsCmd::MobileUi { .. } | OsCmd::BackUnhandled | OsCmd::SelectionHandles { .. } => {}
         OsCmd::ClipRead { req, .. } => {
             let content = super::clipboard::read().pack();
             Shared::global().push(sid, |q| {
