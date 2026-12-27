@@ -868,7 +868,9 @@ impl Widget for MpDomainView {
                 Hit::KeyUp(e) => cx.hal_forward(domain, window, &RawEvent::key_up(Id::NONE, e.key_code.to_index(), modifiers(&e.modifiers) | origin_flags), &[]),
                 Hit::TextInput(e) => {
                     let data = Range { off: 0, len: e.input.len() as u32 };
-                    let raw = if e.replace_last {
+                    let raw = if let Some(range) = &e.composition {
+                        RawEvent::ime(Id::NONE, input::ime::UPDATE, range.start as u32, range.end as u32, data)
+                    } else if e.replace_last {
                         RawEvent::ime(Id::NONE, input::ime::COMMIT, 0, 1, data)
                     } else {
                         RawEvent::text(Id::NONE, if e.was_paste { input::text::PASTE } else { input::text::TYPED }, data, origin_flags)

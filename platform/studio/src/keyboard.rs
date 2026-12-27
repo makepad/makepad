@@ -83,13 +83,14 @@ impl Default for TextInputEvent {
     }
 }
 
-// Manual serialization: only serialize the 3 wire-compatible fields.
-// The IME-specific fields are only used in-process, not over the stdin protocol.
+// Manual serialization: only serialize the 4 wire-compatible fields.
+// The other IME-specific fields are only used in-process, not over the stdin protocol.
 #[derive(SerBin, DeBin, SerJson, DeJson)]
 struct TextInputEventWire {
     input: String,
     replace_last: bool,
     was_paste: bool,
+    composition: Option<(usize, usize)>,
 }
 
 impl SerBin for TextInputEvent {
@@ -98,6 +99,7 @@ impl SerBin for TextInputEvent {
             input: self.input.clone(),
             replace_last: self.replace_last,
             was_paste: self.was_paste,
+            composition: self.composition.as_ref().map(|range| (range.start, range.end)),
         };
         wire.ser_bin(s);
     }
@@ -110,6 +112,7 @@ impl DeBin for TextInputEvent {
             input: wire.input,
             replace_last: wire.replace_last,
             was_paste: wire.was_paste,
+            composition: wire.composition.map(|(start, end)| start..end),
             ..Default::default()
         })
     }
@@ -121,6 +124,7 @@ impl SerJson for TextInputEvent {
             input: self.input.clone(),
             replace_last: self.replace_last,
             was_paste: self.was_paste,
+            composition: self.composition.as_ref().map(|range| (range.start, range.end)),
         };
         wire.ser_json(d, s);
     }
@@ -133,6 +137,7 @@ impl DeJson for TextInputEvent {
             input: wire.input,
             replace_last: wire.replace_last,
             was_paste: wire.was_paste,
+            composition: wire.composition.map(|(start, end)| start..end),
             ..Default::default()
         })
     }
