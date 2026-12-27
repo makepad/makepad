@@ -175,12 +175,33 @@ fn show_help() {
     println!(
         "       --device=<DEVICE_NAME>                    The device name to use for signing/provisioning"
     );
+    println!(
+        "                                                 (for run-sim: the simulator, by default the booted one)"
+    );
+    println!(
+        "       --extension-profile=<SUFFIX>:<PROFILE>    The profile to use for the app extension with this bundle_id_suffix"
+    );
+    println!(
+        "                                                 (by default the best installed one)"
+    );
     println!();
     println!("    [package.metadata.makepad.ios] (or .tvos) in Cargo.toml:");
     println!("       info_plist = \"packaging/ios/Info.plist\"");
     println!("       Optional XML/binary plist dictionary, relative to the package directory.");
     println!("       Its top-level keys replace generated defaults before icons and signing.");
     println!("       CFBundleIdentifier and CFBundleExecutable must match the generated values.");
+    println!("       entitlements = \"packaging/ios/App.entitlements\"");
+    println!("       Optional XML/binary plist dictionary of what else to sign the app with. The profile");
+    println!("       has to grant all of it, and its aps-environment replaces the one in the file.");
+    println!();
+    println!("    [[package.metadata.makepad.ios.extensions]] for each app extension:");
+    println!("       bin = \"my_extension\"                      A [[bin]] of the package, after the app's own");
+    println!("       name = \"MyExtension\"                      Bundled as PlugIns/<name>.appex");
+    println!("       bundle_id_suffix = \"extension\"            Added to the app's bundle ID after a dot");
+    println!("       extension_point = \"com.apple.usernotifications.service\"");
+    println!("       principal_class = \"MyExtension\"           The Objective-C class that iOS creates");
+    println!("       Its info_plist and entitlements are optional, and work like the app's, but the keys");
+    println!("       of an NSExtension dictionary in the info_plist are added to the generated ones.");
     println!();
     println!("Android commands:");
     println!();
@@ -342,5 +363,10 @@ fn main() -> Result<(), Cow<'static, str>> {
             Err(format!("unsupported command: '{unsupported}'").into())
         }
     };
-    result.map_err(Into::into)
+    if let Err(error) = result {
+        // Not returned, since that would print it with its line breaks escaped.
+        eprintln!("Error: {error}");
+        std::process::exit(1);
+    }
+    Ok(())
 }

@@ -1,7 +1,9 @@
 mod compile;
+mod entitlements;
+mod extensions;
 mod info_plist;
+mod plist;
 mod sdk;
-use crate::utils::{get_build_crate_from_args, get_package_binary_name};
 use compile::*;
 
 #[allow(dead_code)]
@@ -87,6 +89,7 @@ pub fn handle_apple(args: &[String]) -> Result<(), String> {
     let mut device_identifier = None;
     let mut app = None;
     let mut org = None;
+    let mut extension_profiles = Vec::new();
     // Default to the stable toolchain. iOS targets build fine on stable; tvOS
     // targets transparently fall back to nightly (see AppleTarget::rust_channel)
     // because they need `-Z build-std`. Pass `--nightly` to force nightly.
@@ -117,6 +120,11 @@ pub fn handle_apple(args: &[String]) -> Result<(), String> {
             app = Some(opt.to_string());
         } else if let Some(opt) = v.strip_prefix("--org=") {
             org = Some(opt.to_string());
+        } else if let Some(opt) = v.strip_prefix("--extension-profile=") {
+            let Some((suffix, profile)) = opt.split_once(':') else {
+                return Err(format!("{v} must be --extension-profile=<BUNDLE_ID_SUFFIX>:<PROFILE_NAME>"));
+            };
+            extension_profiles.push((suffix.to_string(), profile.to_string()));
         } else if v == "--stable" {
             stable = true;
         } else if v == "--nightly" {
@@ -136,23 +144,12 @@ pub fn handle_apple(args: &[String]) -> Result<(), String> {
             sdk::rustup_toolchain_install(&toolchains, stable)
         }
         "build" => {
-            let build_crate = get_build_crate_from_args(&args[1..])?;
-            let default_app =
-                get_package_binary_name(build_crate).unwrap_or_else(|| build_crate.to_string());
-            let apple_target = AppleTarget::sim_target(apple_os);
-            let result = compile::build(
+            compile::build_for_simulator(
                 stable,
                 &org.unwrap_or("orgname".to_string()),
-                &app.unwrap_or(default_app),
+                app,
                 &args[1..],
-                apple_target,
-            )?;
-            compile::copy_resources(
-                &result.app_dir,
-                build_crate,
-                &result.build_dir,
-                apple_target,
-                &result.font_manifest,
+                AppleTarget::sim_target(apple_os),
             )?;
             Ok(())
         }
@@ -166,6 +163,7 @@ pub fn handle_apple(args: &[String]) -> Result<(), String> {
                     device_identifier,
                     app,
                     org,
+                    extension_profiles,
                 },
                 &args[1..],
                 AppleTarget::device_target(apple_os),
@@ -208,6 +206,7 @@ pub fn handle_apple(args: &[String]) -> Result<(), String> {
                     device_identifier,
                     app,
                     org,
+                    extension_profiles,
                 },
                 &args[1..],
                 AppleTarget::sim_target(apple_os),
