@@ -116,7 +116,6 @@ extern "C" {
     pub static UIKeyboardWillChangeFrameNotification: ObjcId;
     pub static UIKeyboardAnimationDurationUserInfoKey: ObjcId;
     pub static UIKeyboardAnimationCurveUserInfoKey: ObjcId;
-    pub static UITextInputCurrentInputModeDidChangeNotification: ObjcId;
     pub static UIKeyInputUpArrow: ObjcId;
     pub static UIKeyInputDownArrow: ObjcId;
     pub static UIKeyInputLeftArrow: ObjcId;

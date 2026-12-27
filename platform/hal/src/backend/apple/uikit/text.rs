@@ -82,7 +82,6 @@ pub(super) fn init(root: ObjcId) {
         let center: ObjcId = msg_send![class!(NSNotificationCenter), defaultCenter];
         let () = msg_send![center, addObserver: observer selector: sel!(keyboardWillChangeFrame:) name: UIKeyboardWillChangeFrameNotification object: nil];
         let () = msg_send![center, addObserver: observer selector: sel!(keyboardDidChangeFrame:) name: UIKeyboardDidChangeFrameNotification object: nil];
-        let () = msg_send![center, addObserver: observer selector: sel!(inputModeDidChange:) name: UITextInputCurrentInputModeDidChangeNotification object: nil];
         let () = msg_send![center, addObserver: observer selector: sel!(physicalKeyboardChanged:) name: str_to_nsstring("GCKeyboardDidConnectNotification") object: nil];
         let () = msg_send![center, addObserver: observer selector: sel!(physicalKeyboardChanged:) name: str_to_nsstring("GCKeyboardDidDisconnectNotification") object: nil];
     }
@@ -838,7 +837,7 @@ unsafe fn keyboard_animation(note: ObjcId) -> (f64, u32) {
 }
 
 /// `HalKeyboardObserver`: the keyboard's frame (one source of truth: the change-frame
-/// notifications, which also come for show / hide), input-mode and hardware-keyboard changes.
+/// notifications, which also come for show / hide) and hardware-keyboard changes.
 fn define_observer() -> *const Class {
     fn owner_view() -> Option<&'static Win> {
         text().owner.get().filter(|w| !w.retired.get()).or_else(|| app().top_window())
@@ -860,16 +859,6 @@ fn define_observer() -> *const Class {
             win.push(|q| q.ime_resize(id, height, open));
         });
     }
-    // A new keyboard language: the view reloads its input views so iOS asks again for the
-    // traits that depend on it (autocorrection for CJK).
-    extern "C" fn input_mode_changed(_: &Object, _: Sel, _: ObjcId) {
-        let view = text().view.get();
-        if view != nil {
-            unsafe {
-                let () = msg_send![view, reloadInputViews];
-            }
-        }
-    }
     extern "C" fn physical_keyboard_changed(_: &Object, _: Sel, _: ObjcId) {
         shielded("hardware-keyboard", || {
             let t = text();
@@ -887,7 +876,6 @@ fn define_observer() -> *const Class {
     unsafe {
         decl.add_method(sel!(keyboardWillChangeFrame:), will_change_frame as extern "C" fn(&Object, Sel, ObjcId));
         decl.add_method(sel!(keyboardDidChangeFrame:), did_change_frame as extern "C" fn(&Object, Sel, ObjcId));
-        decl.add_method(sel!(inputModeDidChange:), input_mode_changed as extern "C" fn(&Object, Sel, ObjcId));
         decl.add_method(sel!(physicalKeyboardChanged:), physical_keyboard_changed as extern "C" fn(&Object, Sel, ObjcId));
     }
     decl.register()
