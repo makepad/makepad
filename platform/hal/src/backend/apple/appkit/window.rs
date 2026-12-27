@@ -4,12 +4,14 @@
 //! Everything here runs on the main thread.
 
 use super::app::{self, app};
+use super::ime::ImeText;
 use crate::backend::screen::{self, Rect, Screen};
 use super::Shared;
 use crate::buffers::pack_drag_items;
 use crate::types::*;
 use makepad_apple_sys::*;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::ops::Range;
 use std::os::raw::c_void;
 use std::sync::atomic::AtomicBool;
 
@@ -48,6 +50,12 @@ pub struct Win {
     pub ime_rect: Cell<[f64; 4]>,
     /// key events go to the input context only while a text field has the focus
     pub ime_active: Cell<bool>,
+    /// the text a field synced last, which AppKit can read if it's from the field that has the
+    /// focus and it's not a password
+    ime_text: RefCell<Option<ImeText>>,
+    is_ime_text_readable: Cell<bool>,
+    /// the number of the newest text event (see `shell::Op::Cmd`)
+    text_event: Cell<u64>,
     pub fullscreen: Cell<bool>,
     /// AppKit owns the titlebar layout until the fullscreen exit animation completes.
     pub exiting_fullscreen: Cell<bool>,
@@ -146,6 +154,9 @@ impl Win {
                 layer,
                 ime_rect: Cell::new([0.0; 4]),
                 ime_active: Cell::new(false),
+                ime_text: RefCell::new(None),
+                is_ime_text_readable: Cell::new(false),
+                text_event: Cell::new(0),
                 fullscreen: Cell::new(false),
                 exiting_fullscreen: Cell::new(false),
                 last_mouse: Cell::new([0.0; 2]),
@@ -501,16 +512,19 @@ impl Win {
         super::a11y::drop_window(old_key);
         self.want_frame.set(false);
         self.ime_active.set(false);
+        self.is_ime_text_readable.set(false);
         self.dpi_override.set(None);
         self.buttons_center_y.set(None);
         self.last_geom.set(None);
         self.send_geom();
     }
 
-    fn push(&self, f: impl FnOnce(&mut crate::buffers::EventQueue)) {
-        if !self.retired.get() {
-            Shared::global().push(self.sid.get(), f);
+    /// Returns the event's number, or zero once the window is retired.
+    fn push(&self, f: impl FnOnce(&mut crate::buffers::EventQueue)) -> u64 {
+        if self.retired.get() {
+            return 0;
         }
+        Shared::global().push(self.sid.get(), f)
     }
 
     pub fn dpi(&self) -> f64 {
@@ -1042,23 +1056,60 @@ impl Win {
 
     // ---- text
 
-    /// Typed text; `replace_last` replaces the previous composition preview / range.
-    pub fn text_commit(&self, text: &str, replace: bool) {
-        if replace {
-            self.push(|q| q.ime(self.id.get(), input::ime::COMMIT, 0, 1, text.as_bytes()));
-        } else {
-            self.push(|q| q.text(self.id.get(), input::text::TYPED, text.as_bytes(), 0));
-        }
+    /// `None` if the focused field didn't sync its text, or if it's a password.
+    pub fn with_ime_text<R>(&self, f: impl FnOnce(&mut ImeText) -> R) -> Option<R> {
+        self.ime_text.borrow_mut().as_mut().filter(|_| self.is_ime_text_readable.get()).map(f)
     }
 
-    /// The composition preview changed (`start`: the first change of a composition).
-    pub fn composition(&self, text: &str, start: bool) {
-        let kind = if start { input::ime::START } else { input::ime::UPDATE };
-        self.push(|q| q.ime(self.id.get(), kind, 0, 0, text.as_bytes()));
+    fn push_text(&self, f: impl FnOnce(&mut crate::buffers::EventQueue)) {
+        self.text_event.set(self.push(f));
+    }
+
+    /// Typed text. It replaces `range` of the field's text, or else the composition (`is_composing`)
+    /// or the selection.
+    pub fn text_commit(&self, text: &str, range: Option<Range<usize>>, is_composing: bool) {
+        let replaced = self.with_ime_text(|t| t.replace(range.clone(), text, None));
+        // AppKit's range means nothing to a field that didn't sync its text
+        let should_replace = is_composing || (replaced.is_none() && range.is_some_and(|r| !r.is_empty()));
+        self.push_text(|q| match replaced.flatten() {
+            Some([start, end]) => q.ime(self.id.get(), input::ime::COMMIT_RANGE, start, end, text.as_bytes()),
+            None if should_replace => q.ime(self.id.get(), input::ime::COMMIT, 0, 1, text.as_bytes()),
+            None => q.text(self.id.get(), input::text::TYPED, text.as_bytes(), 0),
+        });
+    }
+
+    /// The composition preview changed (`start`: the first change of a composition). `selection` is
+    /// the part of it that's selected, and `range` is the text it replaces, as in `text_commit`.
+    pub fn composition(&self, text: &str, range: Option<Range<usize>>, selection: Range<usize>, start: bool) {
+        let replaced = self.with_ime_text(|t| t.replace(range, text, (!text.is_empty()).then_some(selection)));
+        let (kind, [start, end]) = match replaced.flatten() {
+            Some(chars) if text.is_empty() => (input::ime::COMMIT_RANGE, chars),
+            Some(chars) => (input::ime::START_RANGE, chars),
+            None => (if start { input::ime::START } else { input::ime::UPDATE }, [0, 0]),
+        };
+        self.push_text(|q| q.ime(self.id.get(), kind, start, end, text.as_bytes()));
     }
 
     pub fn composition_cancelled(&self) {
-        self.push(|q| q.ime(self.id.get(), input::ime::CANCEL, 0, 0, b""));
+        self.with_ime_text(|t| t.replace(None, "", None));
+        self.push_text(|q| q.ime(self.id.get(), input::ime::CANCEL, 0, 0, b""));
+    }
+
+    /// A field's text, selection and composition (`ImeSync`), unless there's newer text on its way
+    /// to the app, which syncs again once it has that.
+    pub fn sync_ime(&self, text: &str, selection: [u32; 2], composition: [u32; 2], taken: u64) {
+        if taken < self.text_event.get() {
+            // what AppKit can't read yet may be the last field's text
+            if !self.is_ime_text_readable.get() {
+                *self.ime_text.borrow_mut() = None;
+            }
+            return;
+        }
+        *self.ime_text.borrow_mut() = Some(ImeText::new(text, selection, composition));
+        // the app ended the composition, e.g., by moving the caret
+        if composition[0] == composition[1] {
+            self.clear_marked_text();
+        }
     }
 
     pub fn paste(&self, text: &str) {
@@ -1073,8 +1124,9 @@ impl Win {
         }
     }
 
-    pub fn set_ime(&self, active: bool, rect: [f64; 4]) {
+    pub fn set_ime(&self, active: bool, is_text_readable: bool, rect: [f64; 4]) {
         self.ime_active.set(active);
+        self.is_ime_text_readable.set(is_text_readable);
         if self.ime_rect.get() != rect {
             self.ime_rect.set(rect);
             // the caret line moved: the IME re-asks where to put its candidate window
@@ -1086,12 +1138,17 @@ impl Win {
             }
         }
         if !active {
-            unsafe {
-                let has_marked_text: BOOL = msg_send![self.view, hasMarkedText];
-                if has_marked_text != NO {
-                    // the widget keeps its preview as text on blur: only AppKit's state is cleared
-                    super::classes::clear_marked_text(&*self.view);
-                }
+            self.clear_marked_text();
+        }
+    }
+
+    /// Ends AppKit's composition. The widget keeps its preview as text: only AppKit's state is cleared.
+    fn clear_marked_text(&self) {
+        // SAFETY: on the main thread; `self.view` is this live window's view
+        unsafe {
+            let has_marked_text: BOOL = msg_send![self.view, hasMarkedText];
+            if has_marked_text != NO {
+                super::classes::clear_marked_text(&*self.view);
             }
         }
     }
