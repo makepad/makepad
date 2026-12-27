@@ -152,12 +152,9 @@ pub struct Modal {
     /// the back navigational gesture (e.g., on Android).
     #[live(true)]
     can_dismiss: bool,
-    /// Whether the user gave `restore_focus` its focus, so it gets it back the same way.
-    #[rust]
-    is_restore_focus_from_user: bool,
     /// Where the keyboard was when the modal opened.
     #[rust]
-    restore_focus: Area,
+    restore_focus: SavedKeyFocus,
     /// How long the backdrop takes to fade in on `open` and out on `close`, in milliseconds; 0
     /// (the default) shows and hides it at once. The backdrop's draw reads the fade as the
     /// `fade` instance of its `draw_bg` (a scrim's alpha) or `layer_opacity` (a glass backdrop).
@@ -228,54 +225,6 @@ fn same_slot(a: Area, b: Area) -> bool {
         (Area::Rect(a), Area::Rect(b)) => a.draw_list_id == b.draw_list_id && a.rect_id == b.rect_id,
         (Area::Empty, Area::Empty) => true,
         _ => false,
-    }
-}
-
-/// The handle `area` has now, after any redraws of its list since it was
-/// taken, or `Area::Empty` when that slot is no longer drawn.
-///
-/// Every draw hands out a fresh handle, and the platform moves only the
-/// handles it holds itself (the key focus, captures, locks) onto it. One a
-/// widget keeps goes stale at the next redraw of its list, and the keyboard
-/// given to it reaches nothing: a drawer closed over a page that had been
-/// drawn again left no widget with the focus, so the button that opened it
-/// no longer answered Return. The slot is followed the way the platform
-/// follows a lock's owner.
-pub(crate) fn area_after_redraws(cx: &Cx, area: Area) -> Area {
-    match area {
-        Area::Empty => Area::Empty,
-        Area::Instance(inst) => {
-            let Some(list) = cx.draw_lists.checked_index(inst.draw_list_id) else {
-                return Area::Empty;
-            };
-            if cx.draw_lists.is_id_freed(inst.draw_list_id) {
-                return Area::Empty;
-            }
-            if list.redraw_id == inst.redraw_id {
-                return area;
-            }
-            if inst.draw_item_id >= list.draw_items.len() {
-                return Area::Empty;
-            }
-            let item = &list.draw_items[inst.draw_item_id];
-            let Some(call) = item.kind.draw_call() else {
-                return Area::Empty;
-            };
-            let end = inst.instance_offset + inst.instance_count.max(1) * call.total_instance_slots;
-            if item.instances.as_ref().map_or(true, |buffer| buffer.len() < end) {
-                return Area::Empty;
-            }
-            Area::Instance(InstanceArea { redraw_id: list.redraw_id, ..inst })
-        }
-        Area::Rect(ra) => {
-            let Some(list) = cx.draw_lists.checked_index(ra.draw_list_id) else {
-                return Area::Empty;
-            };
-            if cx.draw_lists.is_id_freed(ra.draw_list_id) || ra.rect_id >= list.rect_area_count {
-                return Area::Empty;
-            }
-            Area::Rect(RectArea { redraw_id: list.redraw_id, ..ra })
-        }
     }
 }
 
@@ -522,8 +471,7 @@ impl Modal {
     pub fn open(&mut self, cx: &mut Cx) {
         if !self.is_open {
             // Before this modal moves the keyboard into its content.
-            self.restore_focus = cx.key_focus();
-            self.is_restore_focus_from_user = cx.has_key_focus_from_user(self.restore_focus);
+            self.restore_focus = cx.save_key_focus();
         }
         self.is_open = true;
         self.closing = false;
@@ -677,11 +625,11 @@ impl Modal {
         if std::mem::take(&mut self.locked) {
             cx.sweep_unlock(self.draw_bg.area());
         }
-        // Back where it was when the modal opened, at the handle that place
-        // has now. Not the platform's previous focus: that is the content
-        // itself as soon as anything inside it took the keyboard.
-        let back = area_after_redraws(cx, std::mem::take(&mut self.restore_focus));
-        cx.restore_key_focus(back, self.is_restore_focus_from_user);
+        // Back where it was when the modal opened. Not the platform's
+        // previous focus: that is the content itself as soon as anything
+        // inside it took the keyboard.
+        let (back, is_from_user) = std::mem::take(&mut self.restore_focus).get(cx);
+        cx.restore_key_focus(back, is_from_user);
         // Release only this modal's block. A modal closed under another one
         // (the platform nests these) must leave the other's block in place;
         // the plain `unblock_scrolling` pops whichever block is innermost.
@@ -1134,23 +1082,54 @@ mod tests {
         });
     }
 
-    /// A handle kept across redraws is followed to the slot's handle now,
-    /// and to nothing once the list no longer draws that slot.
+    /// The keyboard goes back to the widget that had it when the modal opened, also when what's drawn
+    /// before that widget came or went in the meantime, and to nothing if the widget itself went.
     #[test]
-    fn a_kept_handle_is_followed_to_the_handle_its_slot_has_now() {
+    fn closing_gives_the_keyboard_back_to_its_widget_on_a_changed_page() {
         crate::on_test_cx(|| {
         let mut cx = cx();
-        let root = page(&mut cx);
+        let root = cx.with_vm(|vm| {
+            let value = crate::script_eval!(vm, {
+                use mod.prelude.widgets.*
+                use mod.widgets.*
+                View{
+                    width: Fill
+                    height: Fill
+                    flow: Overlay
+                    View{
+                        width: Fill
+                        height: Fill
+                        flow: Down
+                        notice := Button{width: Fill height: 60. text: "notice"}
+                        field := Button{width: Fill height: 60. text: "field"}
+                    }
+                    modal := Modal{
+                        content := View{width: 300. height: 200. inner := Button{width: Fill height: Fill text: "inner"}}
+                    }
+                }
+            });
+            WidgetRef::script_from_value(vm, value)
+        });
         let mut target = Target::new(&mut cx);
         target.draw(&mut cx, &root);
-        let under = root.widget(&cx, ids!(under));
-        let kept = under.area();
-        assert_eq!(area_after_redraws(&cx, kept), kept, "a fresh handle is its own");
-        root.redraw(&mut cx);
-        target.draw(&mut cx, &root);
-        assert_ne!(under.area(), kept);
-        assert_eq!(area_after_redraws(&cx, kept), under.area());
-        assert_eq!(area_after_redraws(&cx, Area::Empty), Area::Empty);
+        let modal = root.widget(&cx, ids!(modal));
+        let notice = root.widget(&cx, ids!(notice));
+        let field = root.widget(&cx, ids!(field));
+        for (notice_shown, field_shown) in [(false, true), (true, true), (true, false)] {
+            cx.set_key_focus_from_user(field.area());
+            settle_focus(&mut cx);
+            modal.as_modal().open(&mut cx);
+            target.draw(&mut cx, &root);
+            settle_focus(&mut cx);
+            notice.set_visible(&mut cx, notice_shown);
+            field.set_visible(&mut cx, field_shown);
+            root.redraw(&mut cx);
+            target.draw(&mut cx, &root);
+            modal.as_modal().close(&mut cx);
+            settle_focus(&mut cx);
+            assert_eq!(cx.has_key_focus_from_user(field.area()), field_shown, "notice: {notice_shown}");
+            assert_eq!(cx.key_focus().is_empty(), !field_shown);
+        }
         });
     }
 

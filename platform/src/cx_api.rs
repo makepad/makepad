@@ -16,7 +16,7 @@ use {
         draw_list::DrawListId,
         draw_pass::{CxDrawPassParent, CxDrawPassRect, DrawPassId, PassReader},
         dvec2,
-        event::keyboard::{CharOffset, ClipboardWrite},
+        event::keyboard::{CharOffset, ClipboardWrite, SavedKeyFocus},
         event::xr::XrAnchor,
         event::{
             video_playback::CameraPreviewMode, DigitId, DragItem, Event, NextFrame, NextFrameEvent, QuitReason,
@@ -3378,6 +3378,11 @@ impl Cx {
                 connected: false,
             }));
         }
+    }
+
+    /// Saves which widget has the key focus, so that a popup can give it back with [`Self::restore_key_focus`].
+    pub fn save_key_focus(&mut self) -> SavedKeyFocus {
+        self.keyboard.save_key_focus()
     }
 
     /// Gives `focus_area` the key focus back, as the user's if `is_from_user`,

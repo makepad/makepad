@@ -376,6 +376,7 @@ pub use {
             QuitReason,
             QuitRequestedEvent,
             SafeAreaInsets,
+            SavedKeyFocus,
             SelectionHandleDragEvent,
             SelectionHandleKind,
             SelectionHandlePhase,
