@@ -35,7 +35,7 @@ use crate::table::SessionTable;
 use crate::types::*;
 use device::{Device, Done, Mailbox};
 use timing::Failure;
-pub use pipeline::compile_msl;
+pub use pipeline::{compile_msl, mark_msl};
 use makepad_apple_sys::*;
 use resources::*;
 use crate::FastMap;
@@ -1025,6 +1025,12 @@ impl Gpu for Metal {
         let prof_source = crate::gpu_prof::keep_sources().then(|| state.source.clone());
         self.pipe.insert(s.id, id.index, pipeline::Pipe { gen: id.gen, state, desc: blob.desc, storage: crate::compute::records(blob.raw, blob.desc.storage_buffers).unwrap_or_default(), bindings: blob.bindings.as_slice().into(), announced: ready, stats, source: prof_source });
         if ready { PipeStatus::Ready } else { PipeStatus::Pending }
+    }
+
+    fn pipeline_wanted(&mut self, sid: u32, id: Id) {
+        if let Some(pipe) = self.pipe.get(sid, id.index).filter(|p| p.gen == id.gen) {
+            self.dev.compiles.hurry(Arc::as_ptr(&pipe.state) as usize);
+        }
     }
 
     /// Only a live graphics pipeline has Metal render states to wait for. Other ids can

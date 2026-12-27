@@ -40,6 +40,8 @@ pub use backend::apple::media::native_click;
 /// Compiles MSL on the Metal device, as the HAL builds pipelines (shader tests).
 #[cfg(target_vendor = "apple")]
 pub use backend::apple::metal::compile_msl;
+#[cfg(target_vendor = "apple")]
+pub use backend::apple::metal::mark_msl;
 /// The HAL's own integration tests: a lost device, and a texture's byte size.
 pub use backend::exec::{device_lost, texture_bytes};
 /// One-shot first-window-frame notification for the headless HAL backend.
