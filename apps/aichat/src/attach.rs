@@ -515,14 +515,10 @@ fn check_input_bytes(bytes: u64) -> Result<(), PictureError> {
 }
 
 fn decode_error(error: makepad_image_decode::ImageError) -> PictureError {
-    use makepad_image_decode::{BmpDecoderErrors, GifDecodeErrors, ImageError::*, JpgDecodeErrors, PngDecodeErrors, WebpDecodeErrors, MAX_IMAGE_DIMENSION};
-    let side = "over 16384 pixels a side";
+    use makepad_image_decode::{GifDecodeErrors, ImageError::*, WebpDecodeErrors, MAX_IMAGE_DIMENSION};
     let reason = match &error {
-        DimensionsTooLarge { width: 0, .. } | DimensionsTooLarge { height: 0, .. } | EmptyData => "empty picture",
-        DimensionsTooLarge { width, height } if *width > MAX_IMAGE_DIMENSION || *height > MAX_IMAGE_DIMENSION => side,
-        BmpDecode(BmpDecoderErrors::TooLargeDimensions(..)) => side,
-        PngDecode(PngDecodeErrors::Generic(s)) if s.contains("larger than maximum configured") => side,
-        JpgDecode(JpgDecodeErrors::Format(s)) if s.contains("greater than width limit") || s.contains("greater than height limit") => side,
+        EmptyData => "empty picture",
+        DimensionsTooLarge { width, height } if *width > MAX_IMAGE_DIMENSION || *height > MAX_IMAGE_DIMENSION => "over 16384 pixels a side",
         DimensionsTooLarge { .. } | DataTooLarge { .. } | GifDecode(GifDecodeErrors::MemoryLimit)
         | WebpDecode(WebpDecodeErrors::MemoryLimitExceeded | WebpDecodeErrors::ImageTooLarge) => "too large to read",
         _ => "damaged or unreadable picture",

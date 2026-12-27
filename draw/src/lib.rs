@@ -35,7 +35,7 @@ pub use crate::{
         PicturedText,
     },
     image_cache::{
-        decode_image_from_data, evict_image_from_cache, handle_image_cache_network_responses,
+        decode_image_from_data, evict_image_from_cache, get_decode_failure, handle_image_cache_network_responses,
         has_enough_pixels, image_size_by_data, is_animated_image, is_decoding_image,
         looks_like_svg, load_image_file_by_path_async, load_image_file_in_background, load_image_file_in_background_within, load_image_from_cache,
         load_image_from_data_async, load_image_from_data_async_at_size,
