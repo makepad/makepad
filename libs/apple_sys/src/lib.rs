@@ -121,6 +121,7 @@ extern "C" {
     pub static UIKeyInputDownArrow: ObjcId;
     pub static UIKeyInputLeftArrow: ObjcId;
     pub static UIKeyInputRightArrow: ObjcId;
+    pub static UIKeyInputEscape: ObjcId;
     pub static UITextContentTypePassword: ObjcId;
     pub static UITextContentTypeNone: ObjcId;
     pub static UITextContentTypeUsername: ObjcId;
