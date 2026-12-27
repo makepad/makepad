@@ -100,6 +100,8 @@ struct Native {
     available: AtomicBool,
     presented: AtomicBool,
     transparent: AtomicBool,
+    /// the X server lost some of the window's picture since the last frame
+    exposed: AtomicBool,
     present_hook: Option<Arc<dyn super::PresentHook>>,
 }
 
@@ -349,6 +351,7 @@ impl Shared {
             available: AtomicBool::new(false),
             presented: AtomicBool::new(false),
             transparent: AtomicBool::new(false),
+            exposed: AtomicBool::new(false),
             present_hook,
         });
         let old = lock(&self.surfaces).insert(key, native);
@@ -397,7 +400,8 @@ impl super::gl::surface::EglSurfaceSource for EglSurfaceSource {
         let native = lock(&self.0.surfaces).get(&(sid, id)).filter(|n| n.available.load(Ordering::Acquire)).cloned();
         let Some(n) = native else { return SurfaceState::Lost };
         let size = n.pixels.load(Ordering::Acquire);
-        SurfaceState::Native(NativeSurface { generation: n.token, window: n.window, size: [(size >> 32) as u32, size as u32], present_hook: n.present_hook.clone(), _keep: n })
+        let exposed = n.exposed.swap(false, Ordering::AcqRel);
+        SurfaceState::Native(NativeSurface { generation: n.token, window: n.window, size: [(size >> 32) as u32, size as u32], exposed, present_hook: n.present_hook.clone(), _keep: n })
     }
 }
 impl VkSurfaceSource for SurfaceSource {

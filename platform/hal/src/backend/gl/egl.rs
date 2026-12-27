@@ -490,7 +490,7 @@ impl Context {
         let w = self.windows.get_mut(&key).unwrap();
         // a stretched blit leaves us unsure what any buffer of the surface holds, a missed frame what they lack
         let missed = std::mem::take(&mut w.missed);
-        let damage = damage.filter(|_| size == out && !missed);
+        let damage = damage.filter(|_| size == out && !missed && !w.native.exposed);
         let present_hook = w.native.present_hook.as_deref();
         let history = &mut w.history;
         if damage.is_none() { history.clear(); }
