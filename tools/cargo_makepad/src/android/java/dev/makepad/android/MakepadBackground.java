@@ -3,8 +3,10 @@ package dev.makepad.android;
 import android.app.job.JobParameters;
 import android.app.job.JobService;
 import android.content.BroadcastReceiver;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.ResolveInfo;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.Process;
@@ -18,7 +20,7 @@ import java.util.HashMap;
  * ({@link MakepadReceiver}), intents that must start an activity ({@link MakepadIntentActivity})
  * and scheduled jobs ({@link MakepadJobService}). Each intent or job goes to the handler the app
  * registered with `makepad_android_state::register_intent_handler` or `register_job_handler`
- * (from `AppMain::init_process`).
+ * (from `AppMain::init_process`). The Activity hands its own intents over here too.
  *
  * A component Android starts before any Activity loads the app's library here, so a process that
  * only ever shows an Activity loads it as before. Everything here runs on the main thread; Rust's
@@ -28,6 +30,7 @@ import java.util.HashMap;
 final class MakepadBackground {
     static final int SOURCE_RECEIVER = 0;
     static final int SOURCE_ACTIVITY = 1;
+    static final int SOURCE_MAIN_ACTIVITY = 2;
 
     private static final String TAG = "Makepad";
     /** The time Android gives a receiver to finish a broadcast it holds, counted from the
@@ -119,6 +122,21 @@ final class MakepadBackground {
         } catch (IllegalStateException | SecurityException e) {
             // the app may not start services from the background now: the broadcast's time is all
             Log.w(TAG, "cannot start MakepadKeepAliveService", e);
+        }
+    }
+
+    /** An intent of the app's main activity that isn't just a launch. One of its intent filters must
+     *  take it, since any app could fake the intents that only our unexported components get. */
+    @SuppressWarnings("deprecation")
+    static void onMainActivityIntent(Context context, Intent intent) {
+        String action = intent.getAction();
+        if (action == null || Intent.ACTION_MAIN.equals(action)) return;
+        Intent query = intent.cloneFilter().setComponent(null).setPackage(context.getPackageName());
+        for (ResolveInfo taker : context.getPackageManager().queryIntentActivities(query, 0)) {
+            if (new ComponentName(context, taker.activityInfo.name).equals(intent.getComponent())) {
+                dispatchIntent(intent, SOURCE_MAIN_ACTIVITY);
+                return;
+            }
         }
     }
 
