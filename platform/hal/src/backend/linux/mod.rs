@@ -519,6 +519,15 @@ pub fn expect_main_loop() {
 pub fn screens() -> Vec<crate::ScreenInfo> {
     lock(&Shared::global().screens).clone()
 }
+/// The session bus started this process (`--background-launch`, which an app's D-Bus service file
+/// passes): a launch for background work alone.
+pub fn launch() -> u32 {
+    static LAUNCH: OnceLock<u32> = OnceLock::new();
+    *LAUNCH.get_or_init(|| {
+        let background = std::env::args_os().skip(1).any(|arg| arg == "--background-launch");
+        if background { launch::BACKGROUND } else { launch::NORMAL }
+    })
+}
 pub fn surface_source(shared: &'static Shared) -> Box<dyn VkSurfaceSource> {
     match lock(&shared.run).ready.as_ref() {
         Some(Ok(Protocol::Direct)) => Box::new(direct::Source::new()),
@@ -700,6 +709,9 @@ pub fn run_main_loop() {
         Err(e) => {
             shell::snapshot().refused = Some(e.clone());
             eprintln!("[hal-linux] shell startup failed: {e}");
+            if launch() == launch::BACKGROUND {
+                eprintln!("[hal-linux] an app started by D-Bus gets WAYLAND_DISPLAY and DISPLAY from the bus (see dbus-update-activation-environment)");
+            }
             return;
         }
     };

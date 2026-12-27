@@ -88,6 +88,10 @@ pub unsafe fn android_on_load(vm: *mut std::ffi::c_void, app: fn(), init_process
     loaded
 }
 
+/// The app never ran, since no HAL session opened: the process ends with status 1.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) static FAILED_TO_START: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// `app` is the whole of the app's main: it creates its `Cx` itself.
 /// Under `makepad run` the host has done the same around the program's `main` (it gave the
 /// process's main thread to the HAL and called `main` on a thread of its own), so the app just
@@ -130,6 +134,12 @@ pub fn run_app(app: fn()) {
             })
             .expect("the app thread");
         makepad_hal::run_main_loop();
+        // A lost display ends the loop too, and only a session with a window hears of that.
+        // (A service goes on without a display.)
+        #[cfg(target_os = "linux")]
+        if !outlives_window_manager() {
+            Cx::quit_background_launch();
+        }
         #[cfg(target_os = "linux")]
         if std::env::var_os("MAKEPAD_HAL_LOG").is_some() {
             eprintln!("[hal-linux] main loop returned; joining app thread");
@@ -143,7 +153,8 @@ pub fn run_app(app: fn()) {
         // through the C library's exit (process_end::end): every atexit handler (the process's
         // own exit work once among them, a profile or sanitizer runtime's), the C streams' flushes
         makepad_hal::hal_before_exit();
-        makepad_core_util::process_end::end(if panicked { 101 } else { 0 });
+        let failed_to_start = FAILED_TO_START.load(std::sync::atomic::Ordering::Acquire);
+        makepad_core_util::process_end::end(if panicked { 101 } else { failed_to_start as i32 });
     }
     let _ = hosted;
     app();
@@ -626,6 +637,7 @@ pub trait AppMain {
     /// button on macOS, COM activation on Windows): such a launch holds `Event::Startup`, and
     /// with it the app's UI, until [`Cx::request_ui`]; [`Cx::quit_background_launch`] ends it.
     /// The default: every launch starts the UI.
+    /// Linux: such a launch is a D-Bus activation whose service file passes `--background-launch`.
     fn background_launch() -> bool
     where
         Self: Sized,

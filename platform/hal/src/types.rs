@@ -269,8 +269,9 @@ pub mod open_flags {
     /// runner or held AppKit termination, and cannot create/adopt windows or cancel app quit.
     pub const AUXILIARY: u32 = 32;
     /// The app may run without UI when the OS launched it for background work alone (a
-    /// notification's action button on macOS, COM activation on Windows): [`crate::hal_launch`]
-    /// tells such a launch, and macOS keeps the Dock icon away until the app's first window.
+    /// notification's action button on macOS, COM activation on Windows, D-Bus activation on
+    /// Linux): [`crate::hal_launch`] tells such a launch, and macOS keeps the Dock icon away until
+    /// the app's first window.
     pub const BACKGROUND_LAUNCH: u32 = 64;
 }
 

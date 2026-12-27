@@ -526,6 +526,7 @@ impl Cx {
         }
         if info.session == 0 {
             crate::error!("hal: the HAL refused to open a session");
+            crate::app_main::FAILED_TO_START.store(true, std::sync::atomic::Ordering::Release);
             self.hal.hosted.take();
             return;
         }
