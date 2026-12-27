@@ -439,7 +439,20 @@ impl OpenReq {
     /// Native apps and their host choose the same device and window mode.
     pub fn from_env(app_key: u64, window_flags: u32, dpi_hint: f32) -> Self {
         let hidden = std::env::var_os("MAKEPAD_HIDE_WINDOWS").is_some();
-        let (backend, flags) = Self::select_backend(std::env::var("MAKEPAD_HAL_BACKEND").as_deref(), window_flags, hidden);
+        let name = std::env::var("MAKEPAD_HAL_BACKEND").or_else(|unset| match std::env::var("MAKEPAD_GPU") {
+            // makepad's older name for it, which released apps told Linux users to set
+            Ok(old) if cfg!(all(target_os = "linux", not(makepad_os))) => {
+                let backend = match old.trim().to_ascii_lowercase().as_str() {
+                    "gl" | "opengl" | "gles" | "opengles" => "gl",
+                    "vulkan" | "vk" => "vulkan",
+                    _ => "auto",
+                };
+                eprintln!("[hal] MAKEPAD_GPU is now called MAKEPAD_HAL_BACKEND; using MAKEPAD_HAL_BACKEND={backend}");
+                Ok(backend.into())
+            }
+            _ => Err(unset),
+        });
+        let (backend, flags) = Self::select_backend(name.as_deref(), window_flags, hidden);
         Self { backend, flags, app_key, dpi_hint, parent: 0 }
     }
 
@@ -464,6 +477,10 @@ impl OpenReq {
             Ok("vulkan") if cfg!(all(target_os = "linux", not(makepad_os))) && !hidden => (backend_id::VULKAN, window_flags),
             Ok("vulkan") if cfg!(target_os = "android") => (backend_id::VULKAN, window_flags),
             Ok("vulkan") => (backend_id::VULKAN, window_flags | open_flags::OFFSCREEN_WINDOWS),
+            Ok(other) if !matches!(other, "" | "auto") => {
+                eprintln!("[hal] MAKEPAD_HAL_BACKEND={other:?} isn't known on this platform (Linux and Android take auto, gl or vulkan); using the default");
+                Self::select_backend(Ok("auto"), window_flags, hidden)
+            }
             _ if cfg!(target_vendor = "apple") && hidden => (backend_id::METAL, open_flags::OFFSCREEN_WINDOWS),
             _ if cfg!(target_vendor = "apple") => (backend_id::METAL, window_flags),
             _ if cfg!(all(target_os = "linux", not(makepad_os))) => (backend_id::AUTO, if hidden { window_flags | open_flags::OFFSCREEN_WINDOWS } else { window_flags }),
