@@ -33,7 +33,7 @@ unsafe impl Sync for Slot {}
 
 fn process_device() -> Result<Arc<Device>, String> {
     static DEV: OnceLock<Result<Arc<Device>, String>> = OnceLock::new();
-    DEV.get_or_init(Device::new).clone()
+    DEV.get_or_init(|| Device::new(None)).clone()
 }
 
 fn slots() -> &'static Mutex<HashMap<u64, Arc<Slot>>> {
