@@ -950,6 +950,9 @@ pub mod usage {
     /// Row-major linear texels, never tiled or compressed (a texture another device or the CPU
     /// maps as rows). Without it the backend picks the GPU's native layout.
     pub const LINEAR: u16 = 1024;
+    /// Only uploads write it, each one adding texels while frames may sample the earlier ones.
+    /// GLES on Android then keeps three copies, so its drivers don't copy all of it per upload.
+    pub const APPEND_ONLY: u16 = 2048;
 }
 
 /// What each entry of [`Draw::uniforms`] holds.
