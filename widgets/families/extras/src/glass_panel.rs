@@ -3079,10 +3079,7 @@ pub struct GlassFloatingSurface {
     /// so they can go back there. Empty means "nothing worth going back
     /// to", which is also what a caret already inside the surface counts as.
     #[rust]
-    focus_before: Area,
-    /// Whether the user gave `focus_before` its focus, so it gets it back the same way.
-    #[rust]
-    is_focus_before_from_user: bool,
+    focus_before: SavedKeyFocus,
     /// The corner mark's hover mix.
     #[rust]
     hot: f32,
@@ -3177,8 +3174,7 @@ impl GlassFloatingSurface {
     /// already inside it does not overwrite the answer.
     fn take_key_focus(&mut self, cx: &mut Cx, area: Area) {
         if !self.focus_is_inside(cx) {
-            self.focus_before = cx.key_focus();
-            self.is_focus_before_from_user = cx.has_key_focus_from_user(self.focus_before);
+            self.focus_before = cx.save_key_focus();
         }
         self.holds_key_focus = true;
         cx.set_key_focus_from_user(area);
@@ -3229,14 +3225,12 @@ impl GlassFloatingSurface {
     /// dropped. Nothing is a better answer than a widget that is not drawn.
     fn drop_key_focus(&mut self, cx: &mut Cx) {
         let took_it = self.holds_key_focus;
-        let back = self.focus_before;
-        let is_back_from_user = std::mem::take(&mut self.is_focus_before_from_user);
+        let (back, is_from_user) = std::mem::take(&mut self.focus_before).get(cx);
         self.holds_key_focus = false;
-        self.focus_before = Area::Empty;
         if !self.focus_is_inside(cx) {
             return;
         }
-        cx.restore_key_focus(if took_it { back } else { Area::Empty }, took_it && is_back_from_user);
+        cx.restore_key_focus(if took_it { back } else { Area::Empty }, took_it && is_from_user);
     }
 
     /// Come up, or arrive somewhere new, with the lens looking at where it

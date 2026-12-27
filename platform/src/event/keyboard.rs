@@ -1,7 +1,7 @@
 use {
     crate::{area::Area, event::{finger::KeyModifiers, VirtualKeyboardEvent}, window::WindowId},
-    std::cell::RefCell,
-    std::rc::Rc,
+    std::cell::{Cell, RefCell},
+    std::rc::{Rc, Weak},
 };
 
 pub use crate::clipboard_read::ClipboardWrite;
@@ -33,6 +33,20 @@ impl EditModifier for KeyModifiers {
     }
 }
 
+/// A key focus to give back later, e.g., once a dialog closes. The platform moves it along whenever
+/// its widget is drawn again, which it can't do for an `Area` that a widget keeps itself.
+#[derive(Debug, Default)]
+pub struct SavedKeyFocus(Rc<Cell<(Area, bool)>>);
+
+impl SavedKeyFocus {
+    /// The area that had the key focus, or an empty one if it's no longer drawn,
+    /// and whether the user gave it that focus.
+    pub fn get(&self, cx: &crate::Cx) -> (Area, bool) {
+        let (area, is_from_user) = self.0.get();
+        if area.is_valid(cx) { (area, is_from_user) } else { (Area::Empty, false) }
+    }
+}
+
 #[derive(Default)]
 pub struct CxKeyboard {
     pub(crate) prev_key_focus: Area,
@@ -51,6 +65,8 @@ pub struct CxKeyboard {
     /// when it gets it back. Kept here, not in the window widget, so a redraw while it is away moves
     /// it like the live focus (update_area): a stale copy would never match the widget's area again.
     pub(crate) parked_key_focus: Vec<(WindowId, Area, bool)>,
+    /// What `save_key_focus` handed out, moved the same way for as long as somebody keeps it.
+    pub(crate) saved_key_focus: Vec<Weak<Cell<(Area, bool)>>>,
     #[allow(dead_code)]
     pub(crate) keys_down: Vec<KeyEvent>,
     pub(crate) text_ime_dismissed: bool,
@@ -186,6 +202,13 @@ impl CxKeyboard {
         self.is_next_key_focus_from_user = is_from_user;
     }
 
+    pub fn save_key_focus(&mut self) -> SavedKeyFocus {
+        let saved = Rc::new(Cell::new((self.key_focus, self.is_key_focus_from_user)));
+        self.saved_key_focus.retain(|saved| saved.strong_count() > 0);
+        self.saved_key_focus.push(Rc::downgrade(&saved));
+        SavedKeyFocus(saved)
+    }
+
     pub fn key_focus(&self) -> Area {
         self.key_focus
     }
@@ -256,6 +279,12 @@ impl CxKeyboard {
         for (_, parked, _) in self.parked_key_focus.iter_mut() {
             if *parked == old_area {
                 *parked = new_area;
+            }
+        }
+        for saved in self.saved_key_focus.iter().filter_map(Weak::upgrade) {
+            let (area, is_from_user) = saved.get();
+            if area == old_area {
+                saved.set((new_area, is_from_user));
             }
         }
         if self.key_focus == old_area {
