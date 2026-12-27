@@ -519,7 +519,8 @@ impl Html {
             }
             i += 1;
         }
-        count
+        // A table with no cells can still have a caption.
+        count.max(1)
     }
 
     fn handle_open_tag(
@@ -551,6 +552,7 @@ impl Html {
                 let fs = *tf.font_sizes.last().unwrap_or(&tf.font_size) as f64;
                 tf.new_line_collapsed_with_spacing(cx, fs * tf.paragraph_margin.top);
             }
+            some_id!(div) => tf.new_line_for_plain_block(cx),
             some_id!(pre) => {
                 tf.new_line_collapsed(cx);
                 tf.fixed.push();
@@ -637,6 +639,8 @@ impl Html {
                     .or_insert_with(|| Self::count_table_columns(node));
                 tf.begin_table(cx, col_count);
             }
+            // Outside of a table, it's not a caption.
+            some_id!(caption) if tf.table_num_columns > 0 => tf.begin_table_caption(cx),
             some_id!(thead) => {
                 tf.in_table_header = true;
             }
@@ -713,12 +717,12 @@ impl Html {
             live_id!(h1), live_id!(h2), live_id!(h3),
             live_id!(h4), live_id!(h5), live_id!(h6),
             live_id!(b), live_id!(strong), live_id!(i), live_id!(em),
-            live_id!(p), live_id!(blockquote), live_id!(code), live_id!(pre),
+            live_id!(p), live_id!(div), live_id!(blockquote), live_id!(code), live_id!(pre),
             live_id!(sub), live_id!(sup),
             live_id!(ul), live_id!(ol), live_id!(li),
             live_id!(u), live_id!(del), live_id!(s), live_id!(strike),
             live_id!(table), live_id!(thead), live_id!(tbody),
-            live_id!(tr), live_id!(th), live_id!(td),
+            live_id!(tr), live_id!(th), live_id!(td), live_id!(caption),
         ];
         TRACKED.contains(&lc)
     }
@@ -772,6 +776,7 @@ impl Html {
                 let fs = *tf.font_sizes.last().unwrap_or(&tf.font_size) as f64;
                 tf.new_line_collapsed_with_spacing(cx, fs * tf.paragraph_margin.bottom);
             }
+            some_id!(div) => tf.new_line_for_plain_block(cx),
             some_id!(blockquote) => {
                 tf.end_quote(cx);
             }
@@ -784,6 +789,7 @@ impl Html {
             }
             some_id!(li) => tf.end_list_item(cx),
             some_id!(table) => tf.end_table(cx),
+            some_id!(caption) => tf.end_table_caption(cx),
             some_id!(thead) => {
                 tf.in_table_header = false;
             }

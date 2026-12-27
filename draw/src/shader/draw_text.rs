@@ -1291,6 +1291,8 @@ impl DrawText {
             dvec2(p.x as f64, p.y as f64)
         };
         let used_size_in_lpxs = text.size_in_lpxs * self.font_scale;
+        // What's before the run on its first row has walks of its own, so the run's walk leaves it out.
+        let first_row_indent = turtle_pos.x - turtle_rect.pos.x;
         let shift_y = text
             .rows
             .first()
@@ -1407,7 +1409,8 @@ impl DrawText {
                     Rect {
                         pos: dvec2(row_origin.x as f64, row_top_y),
                         size: dvec2(
-                            (row.width_without_hanging_in_lpxs() * self.font_scale) as f64,
+                            (row.width_without_hanging_in_lpxs() * self.font_scale) as f64
+                                - if row_idx == 0 { first_row_indent } else { 0.0 },
                             row_h,
                         ),
                     },
@@ -1505,7 +1508,7 @@ impl DrawText {
                     Rect {
                         pos: new_turtle_pos,
                         size: dvec2(
-                            used_size_in_lpxs.width as f64,
+                            used_size_in_lpxs.width as f64 - first_row_indent,
                             used_size_in_lpxs.height as f64,
                         ),
                     },
@@ -1560,7 +1563,8 @@ impl DrawText {
                     Rect {
                         pos: dvec2(origin_in_lpxs.x as f64, row_top_in_lpxs),
                         size: dvec2(
-                            (first_row.width_without_hanging_in_lpxs() * self.font_scale) as f64,
+                            (first_row.width_without_hanging_in_lpxs() * self.font_scale) as f64
+                                - first_row_indent,
                             run_drop + row_height(first_row),
                         ),
                     },

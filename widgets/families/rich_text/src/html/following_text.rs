@@ -23,9 +23,9 @@ fn is_block_tag(lc: LiveId) -> bool {
     matches!(
         lc,
         live_id!(h1) | live_id!(h2) | live_id!(h3) | live_id!(h4) | live_id!(h5) | live_id!(h6)
-            | live_id!(p) | live_id!(pre) | live_id!(blockquote) | live_id!(br) | live_id!(hr) | live_id!(sep)
-            | live_id!(ul) | live_id!(ol) | live_id!(li)
-            | live_id!(table) | live_id!(thead) | live_id!(tbody) | live_id!(tr) | live_id!(th) | live_id!(td)
+            | live_id!(p) | live_id!(div) | live_id!(pre) | live_id!(blockquote) | live_id!(br) | live_id!(hr)
+            | live_id!(sep) | live_id!(ul) | live_id!(ol) | live_id!(li)
+            | live_id!(table) | live_id!(caption) | live_id!(thead) | live_id!(tbody) | live_id!(tr) | live_id!(th) | live_id!(td)
             | live_id!(details) | live_id!(summary)
     )
 }
@@ -1215,7 +1215,7 @@ impl<'a, F: Fn(LiveId) -> bool> FollowingText<'a, F> {
             self.node.index += 1;
             match &nodes[index] {
                 &HtmlNode::Text { start, end, all_ws } => {
-                    // Html doesn't draw white space in tables.
+                    // Html doesn't draw the white space between a table's cells.
                     if start != end && !(self.is_in_table && all_ws) {
                         self.pieces.push(TextPiece {
                             start_byte: start,
@@ -1441,7 +1441,7 @@ mod tests {
 
     #[test]
     fn elements_without_a_template_draw_no_text() {
-        let doc = parse_html("foo<div>hidden</div>bar", &mut None, InternLiveId::No);
+        let doc = parse_html("foo<video>hidden</video>bar", &mut None, InternLiveId::No);
         let text_after = find_text_after(&doc, "foo", get_plain_stacks());
         assert_eq!(text_after.line_break_after, build_following_context("bar"));
         assert_eq!(get_pieces(&doc, &text_after.glue), [build_piece("bar", PLAIN)]);
