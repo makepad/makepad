@@ -24,6 +24,10 @@ use {
     std::sync::atomic::{AtomicBool, Ordering},
 };
 
+/// `kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder` by its value, not its symbol:
+/// an app that links that can't start before iOS 17.4.
+pub(crate) const REQUIRE_HARDWARE_ENCODER: &str = "RequireHardwareAcceleratedVideoEncoder";
+
 /// The transform report is a per-process fact; a tape writer opens one encoder
 /// per shard, so print it once.
 static TRANSFORM_REPORTED: AtomicBool = AtomicBool::new(false);
@@ -64,7 +68,7 @@ unsafe fn probe_hardware_encoder(
 ) -> (bool, Option<String>) {
     let yes_number: ObjcId = msg_send![class!(NSNumber), numberWithBool: YES];
     let spec = ns_dictionary(
-        &[kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder as ObjcId],
+        &[str_to_nsstring(REQUIRE_HARDWARE_ENCODER)],
         &[yes_number],
     );
     let mut encoder_id: CFStringRef = std::ptr::null();

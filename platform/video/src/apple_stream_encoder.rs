@@ -6,6 +6,7 @@
 //! before draining the output callback's queue.
 
 use crate::annex_b;
+use crate::apple_encoder::REQUIRE_HARDWARE_ENCODER;
 use crate::apple_texture_intake::TextureIntake;
 use crate::stream_encoder::{EncodeTimings, EncodedPacket, EncoderCaps, StreamEncoderOs, StreamTile, StreamTuning, StreamVideoCodec, VideoStreamEncoderOptions};
 use crate::surface::{GpuCompletion, SurfaceFormat, SurfaceHandle, SurfaceKind};
@@ -15,6 +16,17 @@ use std::os::raw::c_void;
 use std::sync::Mutex;
 
 const HNS_TIMESCALE: CMTimeScale = 10_000_000;
+
+// These keys are here by their values, not their symbols, so an app can start on a system without them.
+/// macOS 12+: a CFNumber: the highest frame QP; the encoder drops pictures rather than exceed it.
+const MAX_ALLOWED_FRAME_QP: &str = "MaxAllowedFrameQP";
+/// macOS 12+: a CFBoolean indicating support for per-frame base QP requests.
+const SUPPORTS_BASE_FRAME_QP: &str = "SupportsBaseFrameQP";
+/// macOS 12+: a CFNumber requesting the base QP for this picture.
+const BASE_FRAME_QP: &str = "BaseFrameQP";
+/// macOS 11.3+: the encoder's low-latency mode (no frame reordering, a short rate-control
+/// window), set at session creation.
+const ENABLE_LOW_LATENCY_RATE_CONTROL: &str = "EnableLowLatencyRateControl";
 
 #[link(name = "VideoToolbox", kind = "framework")]
 extern "C" {
@@ -134,9 +146,9 @@ unsafe fn set_bool_property(session: VTCompressionSessionRef, key: CFStringRef, 
 
 unsafe fn supports_base_frame_qp(session: VTCompressionSessionRef) -> bool {
     let mut value = std::ptr::null();
-    let status = VTSessionCopyProperty(
-        session, kVTCompressionPropertyKey_SupportsBaseFrameQP.cast(), std::ptr::null(), &mut value,
-    );
+    let status = makepad_objc_sys::rc::autoreleasepool(|| VTSessionCopyProperty(
+        session, str_to_nsstring(SUPPORTS_BASE_FRAME_QP) as *const c_void, std::ptr::null(), &mut value,
+    ));
     let supported = status == 0 && value == kCFBooleanTrue;
     if !value.is_null() {
         CFRelease(value);
@@ -228,12 +240,12 @@ impl AppleStreamEncoder {
             // The low-latency rate controller restricts profile selection. Full chroma uses
             // the hardware encoder's automatic profile, with real-time and no reordering below.
             let key = if options.full_chroma {
-                kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder
+                str_to_nsstring(REQUIRE_HARDWARE_ENCODER)
             } else if low_latency_controller {
-                kVTVideoEncoderSpecification_EnableLowLatencyRateControl
-            } else { std::ptr::null() };
+                str_to_nsstring(ENABLE_LOW_LATENCY_RATE_CONTROL)
+            } else { nil };
             let spec: ObjcId = if key.is_null() { nil } else {
-                msg_send![class!(NSDictionary), dictionaryWithObject: kCFBooleanTrue as ObjcId forKey: key as ObjcId]
+                msg_send![class!(NSDictionary), dictionaryWithObject: kCFBooleanTrue as ObjcId forKey: key]
             };
             // Let VideoToolbox select the HEVC range extensions profile from the source format.
             let attrs: ObjcId = if options.full_chroma {
@@ -409,7 +421,7 @@ impl AppleStreamEncoder {
             let frame_props: CFDictionaryRef = if let Some(qp) = self.frame_qp {
                 makepad_objc_sys::rc::autoreleasepool(|| {
                     let number: ObjcId = msg_send![class!(NSNumber), numberWithInt: qp];
-                    let keys = [kVTEncodeFrameOptionKey_BaseFrameQP as ObjcId, kVTEncodeFrameOptionKey_ForceKeyFrame as ObjcId];
+                    let keys = [str_to_nsstring(BASE_FRAME_QP), kVTEncodeFrameOptionKey_ForceKeyFrame as ObjcId];
                     let values = [number, kCFBooleanTrue as ObjcId];
                     let count = if self.force_keyframe { 2usize } else { 1 };
                     let dict: ObjcId = msg_send![class!(NSDictionary), alloc];
@@ -562,7 +574,9 @@ impl StreamEncoderOs for AppleStreamEncoder {
     fn set_max_qp(&mut self, qp: u32) {
         // 0: the encoder's own range, which tops out at 51 for both codecs
         let qp = if qp == 0 { 51 } else { qp.min(51) };
-        let status = unsafe { set_i32_property(self.session, kVTCompressionPropertyKey_MaxAllowedFrameQP, qp as i32) };
+        let status = makepad_objc_sys::rc::autoreleasepool(|| unsafe {
+            set_i32_property(self.session, str_to_nsstring(MAX_ALLOWED_FRAME_QP) as CFStringRef, qp as i32)
+        });
         self.max_qp = Some((qp, status));
         // Under a max QP the low-latency controller drops pictures to meet its rate. A per-frame
         // QP turns rate control off, and its drops with it; the caller's pacing sets the rate.
