@@ -178,6 +178,8 @@ pub(super) struct Swapchain {
     retired: AtomicBool,
     /// The newest frame queued for presentation here (set when the frame is encoded).
     pub latest: AtomicU64,
+    /// The last frame that found no free image in any of its `SHOW_TRIES`.
+    pub out_of_tries: AtomicU64,
     /// Android: the newest frame handed to the present worker (`Batch::hand_to_presenter`). A
     /// frame there that is not this one was superseded and is not shown; `latest` cannot say
     /// so, since the next frame is encoded before the present worker reaches this one.
@@ -377,7 +379,7 @@ impl Swapchain {
     }
 }
 
-pub(super) struct Windows { pub source: Box<dyn VkSurfaceSource>, chains: HashMap<(u32, Id), Arc<Swapchain>> }
+pub(super) struct Windows { pub source: Box<dyn VkSurfaceSource>, pub chains: HashMap<(u32, Id), Arc<Swapchain>> }
 impl Windows {
     pub fn new(source: Box<dyn VkSurfaceSource>) -> Self { Self { source, chains: HashMap::new() } }
 
@@ -521,7 +523,7 @@ impl Windows {
         let mut out = Swapchain { dev, surface, raw, images: Vec::new(), ready: Vec::new(), size: [extent.width, extent.height],
             host: Mutex::new(()), key, logged_acquire: AtomicBool::new(false), logged_present: AtomicBool::new(false), generation, requested, transparent, dirty: AtomicBool::new(false), lost: AtomicBool::new(false),
             compositor_rotates: pre_transform != caps.current_transform,
-            retired: AtomicBool::new(false), latest: AtomicU64::new(0), #[cfg(target_os = "android")] queued: AtomicU64::new(0),
+            retired: AtomicBool::new(false), latest: AtomicU64::new(0), out_of_tries: AtomicU64::new(0), #[cfg(target_os = "android")] queued: AtomicU64::new(0),
             pending: Mutex::new(None), blits: Mutex::new(Vec::new()) };
         out.images = unsafe { out.dev.raw.get_swapchain_images(raw) }.map_err(|e| format!("vkGetSwapchainImagesKHR: {e:?}"))?;
         if out.images.is_empty() { return Err("vkGetSwapchainImagesKHR returned no images".into()); }

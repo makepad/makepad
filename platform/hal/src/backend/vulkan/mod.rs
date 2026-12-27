@@ -465,6 +465,10 @@ impl Vulkan {
                         #[cfg(target_os = "android")] super::android::jni::surface_presented();
                         #[cfg(target_os = "linux")]
                         if let Some(shell) = self.shell { shell.presented(self.window_key(sid, target)); }
+                    } else if ran && self.windows.chains.get(&self.window_key(sid, target)).is_some_and(|c| c.latest.load(Ordering::Acquire) == frame
+                        && (c.dirty.load(Ordering::Acquire) || c.out_of_tries.load(Ordering::Acquire) == frame)) {
+                        // its swapchain went out of date or had no free image for it, and no newer frame is on its way
+                        world.to_session(sid, |q| q.redraw(target, false));
                     }
                     world.frame_done(sid, target, kind, frame, gpu_ns, done.time, gpu_span);
                 }

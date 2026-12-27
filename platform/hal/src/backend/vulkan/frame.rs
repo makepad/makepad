@@ -759,6 +759,8 @@ impl Vulkan {
                             // Android the present worker, Batch::hand_to_presenter); a frame
                             // that gets no image there is not reported as presented.
                             presented = offscreen || chain.is_some();
+                            // its swapchain has to be made again but is still in use: the app draws again
+                            if !presented && self.windows.chains.contains_key(&key) { s.events.redraw(target, false); }
                             if let Some(chain) = chain {
                                 // the window target is drawn into again next frame: a frame tap
                                 // gets a scanout copy of it (made only while one is subscribed)
