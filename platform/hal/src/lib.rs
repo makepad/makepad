@@ -627,19 +627,20 @@ pub struct BackendCtx {
 pub type BackendFactory = Box<dyn Fn(&BackendCtx) -> Result<Box<dyn Backend>, String> + Send + Sync>;
 
 /// Lifts this process's soft open-file limit toward the system's per-process cap (Linux, Android,
-/// macOS): every process that makes a HAL (`Hal::new`), the WM and its hosted apps alike.
+/// Apple): in every app before its `init_process`, and in every process that makes a HAL
+/// (`Hal::new`), the WM and its hosted apps alike.
 /// - Linux/Android: NVIDIA's Linux driver holds one fd per memory allocation and the usual soft
 ///   limit is 1024.
-/// - macOS: LaunchServices starts GUI app bundles with a soft limit of 256 while `limit.max` is
-///   `RLIM_INFINITY` (which `setrlimit` rejects with `EINVAL` unless clamped to
+/// - Apple: LaunchServices starts GUI app bundles, and iOS its apps, with a soft limit of 256 while
+///   `limit.max` is `RLIM_INFINITY` (which `setrlimit` rejects with `EINVAL` unless clamped to
 ///   `kern.maxfilesperproc`); an app holding Relax cache packs, Metal caches, fonts and sockets
 ///   exhausts 256 immediately with `EMFILE`.
 /// Hosted children inherit the raised limit from their host.
-#[cfg(any(all(target_os = "linux", not(makepad_os)), target_os = "android", target_os = "macos"))]
+#[cfg(any(all(target_os = "linux", not(makepad_os)), target_os = "android", target_vendor = "apple"))]
 pub fn raise_open_file_limit() {
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     type Rlim = u64;
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(target_vendor = "apple"))]
     type Rlim = std::ffi::c_ulong;
     #[repr(C)]
     struct Rlimit { current: Rlim, max: Rlim }
@@ -647,16 +648,16 @@ pub fn raise_open_file_limit() {
         fn getrlimit(resource: std::ffi::c_int, limit: *mut Rlimit) -> std::ffi::c_int;
         fn setrlimit(resource: std::ffi::c_int, limit: *const Rlimit) -> std::ffi::c_int;
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     const RLIMIT_NOFILE: std::ffi::c_int = 8;
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(target_vendor = "apple"))]
     const RLIMIT_NOFILE: std::ffi::c_int = 7;
 
     let mut limit = Rlimit { current: 0, max: 0 };
     // SAFETY: `limit` is a valid writable `rlimit` struct for `getrlimit(RLIMIT_NOFILE, ...)`.
     if unsafe { getrlimit(RLIMIT_NOFILE, &mut limit) } != 0 { return; }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     let target = {
         extern "C" {
             fn sysctlbyname(
@@ -685,14 +686,14 @@ pub fn raise_open_file_limit() {
         };
         limit.max.min(cap)
     };
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(target_vendor = "apple"))]
     let target = limit.max;
 
     if limit.current >= target { return; }
     let raised = Rlimit { current: target, max: limit.max };
     // SAFETY: `raised` is a valid `rlimit` struct with `current <= max`.
     if unsafe { setrlimit(RLIMIT_NOFILE, &raised) } != 0 {
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         {
             let fallback = limit.max.min(10240);
             if fallback > limit.current && fallback < target {
@@ -704,7 +705,7 @@ pub fn raise_open_file_limit() {
         eprintln!("[hal] open-file limit stays at {} (raising it to {} failed: {})", limit.current, target, std::io::Error::last_os_error());
     }
 }
-#[cfg(not(any(all(target_os = "linux", not(makepad_os)), target_os = "android", target_os = "macos")))]
+#[cfg(not(any(all(target_os = "linux", not(makepad_os)), target_os = "android", target_vendor = "apple")))]
 pub fn raise_open_file_limit() {}
 
 /// The process's open file descriptors and its soft limit, for an out-of-memory report: at the
