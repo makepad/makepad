@@ -1003,7 +1003,7 @@ pub struct CxDrawPass {
     /// The repaint (`Cx::repaint_id`) that last painted it, whole or not (0 before the first):
     /// in that repaint its targets hold its picture for the passes painted after it.
     pub(crate) painted_repaint: u64,
-    /// Kept attached although its attaching list was recorded again without
+    /// Kept attached even if its attaching list is recorded again without
     /// it: a drawing recorded it, the frame was drawn again before it painted
     /// whole, and the later drawing did not record it again (`Cx::frame_drawn_again`).
     /// Cleared once it has painted whole.

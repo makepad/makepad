@@ -167,7 +167,8 @@ impl Cx {
     /// the pass. The reference is the pass's root window's own main list —
     /// not the global cycle — so a window that did not redraw this cycle
     /// keeps its time-animated child passes alive (multi-window), while a
-    /// child left behind by a window that DID redraw is stale. Window passes
+    /// child left behind by a window that DID redraw is stale, unless the
+    /// list that attached it is still on screen (a cached view). Window passes
     /// are live while their window is open; parentless passes compare against the current cycle.
     /// Explicit `repaint_pass` users are untouched: this gates only the time
     /// repaint, and dirty propagation to parents is unchanged.
@@ -196,7 +197,15 @@ impl Cx {
             }
             _ => self.redraw_id,
         };
-        self.draw_lists[list_id].redraw_id >= reference
+        if self.draw_lists[list_id].redraw_id >= reference {
+            return true;
+        }
+        let (CxDrawPassParent::DrawPass(parent), Some((attached_by, _))) = (&pass.parent, pass.attached_by) else {
+            return false;
+        };
+        self.draw_lists.checked_index(attached_by).and_then(|list| list.draw_pass_id)
+            .is_some_and(|id| self.attached_draw_lists(id).contains(&attached_by))
+            && self.pass_live_for_time_repaint(*parent)
     }
 
     /// `frame_time` is the flip, tick or moment this repaint is for, in the clock the backend runs `time_fps`
@@ -515,8 +524,8 @@ impl Cx {
 
     /// After a drawing (`call_draw_event`): a pass an earlier drawing of this
     /// frame recorded and attached (taken by [`Cx::frame_drawn_again`]), or
-    /// one kept before and not yet painted whole, which this drawing neither
-    /// recorded nor attached again, stays attached (`kept_recording`) and
+    /// one kept before and not yet painted whole, which this drawing did not
+    /// record again, stays attached (`kept_recording`) and
     /// paints what was recorded. The native backends painted every drawing;
     /// a pass recorded only on some frames (a tile written into a ring when
     /// one is due, a cache drawn now and then) was dropped unpainted when the
@@ -546,7 +555,7 @@ impl Cx {
                 continue;
             }
             let Some(list) = self.passes[id].main_draw_list_id else { continue };
-            if self.draw_lists.is_id_freed(list) || self.draw_lists[list].redraw_id != candidate.redraw || !self.pass_attachment_is_stale(id) {
+            if self.draw_lists.is_id_freed(list) || self.draw_lists[list].redraw_id != candidate.redraw {
                 continue;
             }
             let targets = targets_of(&self.passes[id]);
