@@ -28,6 +28,8 @@ pub struct NativeSurface {
     /// X11 Window id, `wl_surface*` or `ANativeWindow*`
     pub window: usize,
     pub size: [u32; 2],
+    /// X11: the server lost some of the window's picture, so the next frame is copied in full
+    pub exposed: bool,
     /// Keeps the native window alive through EGL surface destruction.
     pub _keep: Arc<dyn std::any::Any + Send + Sync>,
     pub present_hook: Option<Arc<dyn crate::backend::PresentHook>>,

@@ -1456,8 +1456,15 @@ impl App {
                     }
                 }
                 x::Expose => {
+                    // Without a compositor, nothing keeps the picture of a covered or minimized window.
                     let w = &self.windows[&native];
-                    self.shared.push(w.recipient, |q, id| q.frame_ready(id, 0));
+                    if let Some(n) = lock(&self.shared.surfaces).get(&w.owner) {
+                        n.exposed.store(true, std::sync::atomic::Ordering::Release);
+                    }
+                    self.shared.push(w.recipient, |q, id| {
+                        q.frame_ready(id, 0);
+                        q.redraw(id, false);
+                    });
                 }
                 x::ClientMessage => {
                     let e = ev.xclient;
