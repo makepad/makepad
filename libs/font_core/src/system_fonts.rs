@@ -11,7 +11,7 @@
 //!   UI font), the font file found through its URL, the face of a collection by
 //!   PostScript name.
 //! - Linux / BSD: an installed-font scan, with optional fontconfig (opened at
-//!   runtime) only when the scan finds no face covering the text.
+//!   runtime) until that scan is done and when it finds no face covering the text.
 //! - Windows: the fonts Windows' own fallback uses per script, in the system
 //!   font folder, followed by scanned installed fonts.
 //! - Android: the system font folder's Noto faces for the script, followed
@@ -146,21 +146,9 @@ pub fn prewarm() {
     font_scan::prewarm();
 }
 
-/// Whether a lookup now answers without scanning the font folders: false
-/// until [`prewarm`] has run once, so the UI thread can come back later
-/// instead of waiting for the scan.
-pub fn index_ready() -> bool {
-    // Windows and Android answer from their own per-script table first and
-    // add scanned faces only once the index is there.
-    #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
-    return font_scan::prewarmed();
-    #[cfg(not(all(unix, not(target_vendor = "apple"), not(target_os = "android"))))]
-    return true;
-}
-
 /// Whether [`fallback_candidates`] answers from every installed face: false until [`prewarm`]
-/// has run where the platform [`needs_prewarm`], also on Windows and Android, whose own tables
-/// answer before that ([`index_ready`]) without the faces the scan adds.
+/// has run where the platform [`needs_prewarm`]. Fontconfig, or Windows' and Android's own
+/// tables, answer before that without the faces the scan adds.
 pub fn full_index_ready() -> bool {
     #[cfg(all(not(target_vendor = "apple"), not(target_arch = "wasm32")))]
     return font_scan::prewarmed();
@@ -725,18 +713,17 @@ mod imp {
 
 #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
 mod imp {
-    //! Installed fonts first, then optional fontconfig opened at runtime.
+    //! Installed fonts once they're scanned, optional fontconfig opened at runtime otherwise.
     use super::SystemFont;
     use std::{
         ffi::{c_char, c_int, c_void, CStr},
+        path::Path,
         sync::{Mutex, OnceLock},
     };
 
     const RTLD_NOW: c_int = 2;
-    const FC_MATCH_PATTERN: c_int = 0;
+    const FC_SET_SYSTEM: c_int = 0;
     const FC_RESULT_MATCH: c_int = 0;
-    const FC_WEIGHT_REGULAR: c_int = 80;
-    const FC_WEIGHT_BOLD: c_int = 200;
 
     extern "C" {
         fn dlopen(filename: *const c_char, flag: c_int) -> *mut c_void;
@@ -752,22 +739,10 @@ mod imp {
 
     struct Fc {
         config: *mut c_void,
-        pattern_create: unsafe extern "C" fn() -> *mut c_void,
-        pattern_destroy: unsafe extern "C" fn(*mut c_void),
-        pattern_add_string: unsafe extern "C" fn(*mut c_void, *const c_char, *const u8) -> c_int,
-        pattern_add_integer: unsafe extern "C" fn(*mut c_void, *const c_char, c_int) -> c_int,
-        pattern_add_charset: unsafe extern "C" fn(*mut c_void, *const c_char, *mut c_void) -> c_int,
+        config_get_fonts: unsafe extern "C" fn(*mut c_void, c_int) -> *mut FcFontSet,
         pattern_get_string: unsafe extern "C" fn(*mut c_void, *const c_char, c_int, *mut *const u8) -> c_int,
-        pattern_get_integer: unsafe extern "C" fn(*mut c_void, *const c_char, c_int, *mut c_int) -> c_int,
         pattern_get_charset: unsafe extern "C" fn(*mut c_void, *const c_char, c_int, *mut *mut c_void) -> c_int,
-        charset_create: unsafe extern "C" fn() -> *mut c_void,
-        charset_destroy: unsafe extern "C" fn(*mut c_void),
-        charset_add_char: unsafe extern "C" fn(*mut c_void, u32) -> c_int,
         charset_has_char: unsafe extern "C" fn(*mut c_void, u32) -> c_int,
-        config_substitute: unsafe extern "C" fn(*mut c_void, *mut c_void, c_int) -> c_int,
-        default_substitute: unsafe extern "C" fn(*mut c_void),
-        font_sort: unsafe extern "C" fn(*mut c_void, *mut c_void, c_int, *mut *mut c_void, *mut c_int) -> *mut FcFontSet,
-        font_set_destroy: unsafe extern "C" fn(*mut FcFontSet),
     }
 
     // The config and the function pointers are used under `FC`'s lock only.
@@ -799,22 +774,10 @@ mod imp {
         }
         Some(Fc {
             config,
-            pattern_create: sym!("FcPatternCreate"),
-            pattern_destroy: sym!("FcPatternDestroy"),
-            pattern_add_string: sym!("FcPatternAddString"),
-            pattern_add_integer: sym!("FcPatternAddInteger"),
-            pattern_add_charset: sym!("FcPatternAddCharSet"),
+            config_get_fonts: sym!("FcConfigGetFonts"),
             pattern_get_string: sym!("FcPatternGetString"),
-            pattern_get_integer: sym!("FcPatternGetInteger"),
             pattern_get_charset: sym!("FcPatternGetCharSet"),
-            charset_create: sym!("FcCharSetCreate"),
-            charset_destroy: sym!("FcCharSetDestroy"),
-            charset_add_char: sym!("FcCharSetAddChar"),
             charset_has_char: sym!("FcCharSetHasChar"),
-            config_substitute: sym!("FcConfigSubstitute"),
-            default_substitute: sym!("FcDefaultSubstitute"),
-            font_sort: sym!("FcFontSort"),
-            font_set_destroy: sym!("FcFontSetDestroy"),
         })
     }
 
@@ -848,7 +811,8 @@ mod imp {
     }
 
     pub(super) fn fallback_candidates(text: &str, bold: bool) -> Vec<SystemFont> {
-        let scanned = super::font_scan::covering(text, bold, 4);
+        // Scanned faces once the background index is there (never a scan here).
+        let scanned = if super::font_scan::prewarmed() { super::font_scan::covering(text, bold, 4) } else { Vec::new() };
         if !scanned.is_empty() {
             return scanned;
         }
@@ -858,72 +822,45 @@ mod imp {
         let Ok(fc) = fc.lock() else {
             return Vec::new();
         };
-        let mut chars: Vec<u32> = text.chars().map(|c| c as u32).collect();
-        chars.sort_unstable();
-        chars.dedup();
-        let mut out = Vec::new();
+        let chars = super::font_scan::collect_drawn_chars(text);
+        // The files of the faces covering the most of the text.
+        let mut files = Vec::new();
+        let mut best = 0usize;
+        // SAFETY: nothing changes or frees the config, so its fonts stay valid.
         unsafe {
-            let pattern = (fc.pattern_create)();
-            let charset = (fc.charset_create)();
-            if pattern.is_null() || charset.is_null() {
-                return out;
-            }
-            for &c in &chars {
-                (fc.charset_add_char)(charset, c);
-            }
-            (fc.pattern_add_charset)(pattern, c"charset".as_ptr(), charset);
-            (fc.pattern_add_string)(pattern, c"family".as_ptr(), b"sans-serif\0".as_ptr());
-            (fc.pattern_add_integer)(
-                pattern,
-                c"weight".as_ptr(),
-                if bold { FC_WEIGHT_BOLD } else { FC_WEIGHT_REGULAR },
-            );
-            (fc.config_substitute)(fc.config, pattern, FC_MATCH_PATTERN);
-            (fc.default_substitute)(pattern);
-            let mut result: c_int = 0;
-            let set = (fc.font_sort)(fc.config, pattern, 1, std::ptr::null_mut(), &mut result);
-            if !set.is_null() {
-                // The sorted set, best match first: keep the faces covering the
-                // most of the text, in that order.
-                let mut best = 0usize;
-                let fonts = std::slice::from_raw_parts((*set).fonts, (*set).nfont.max(0) as usize);
-                for &font in fonts {
-                    let mut font_charset: *mut c_void = std::ptr::null_mut();
-                    if (fc.pattern_get_charset)(font, c"charset".as_ptr(), 0, &mut font_charset) != FC_RESULT_MATCH {
-                        continue;
-                    }
-                    let covered = chars.iter().filter(|&&c| (fc.charset_has_char)(font_charset, c) != 0).count();
-                    if covered == 0 || covered < best {
-                        continue;
-                    }
-                    let mut file: *const u8 = std::ptr::null();
-                    if (fc.pattern_get_string)(font, c"file".as_ptr(), 0, &mut file) != FC_RESULT_MATCH || file.is_null() {
-                        continue;
-                    }
-                    let Ok(path) = CStr::from_ptr(file as *const c_char).to_str() else {
-                        continue;
-                    };
-                    let lower = path.to_ascii_lowercase();
-                    if ![".ttf", ".otf", ".ttc", ".otc"].iter().any(|ext| lower.ends_with(ext)) {
-                        continue;
-                    }
-                    let mut index: c_int = 0;
-                    (fc.pattern_get_integer)(font, c"index".as_ptr(), 0, &mut index);
-                    if covered > best {
-                        best = covered;
-                        out.clear();
-                    }
-                    out.push(SystemFont { path: path.into(), index: (index.max(0) as u32) & 0xffff });
-                    if out.len() >= 4 {
-                        break;
-                    }
+            let set = (fc.config_get_fonts)(fc.config, FC_SET_SYSTEM);
+            let count = if set.is_null() { 0 } else { (*set).nfont.max(0) as usize };
+            for font in (0..count).map(|index| *(*set).fonts.add(index)) {
+                let mut charset: *mut c_void = std::ptr::null_mut();
+                if (fc.pattern_get_charset)(font, c"charset".as_ptr(), 0, &mut charset) != FC_RESULT_MATCH {
+                    continue;
                 }
-                (fc.font_set_destroy)(set);
+                let covered = chars.iter().filter(|&&c| (fc.charset_has_char)(charset, c) != 0).count();
+                if covered == 0 || covered < best {
+                    continue;
+                }
+                let mut file: *const u8 = std::ptr::null();
+                if (fc.pattern_get_string)(font, c"file".as_ptr(), 0, &mut file) != FC_RESULT_MATCH || file.is_null() {
+                    continue;
+                }
+                let Ok(path) = CStr::from_ptr(file as *const c_char).to_str().map(Path::new) else {
+                    continue;
+                };
+                if !super::font_scan::is_font_path(path) {
+                    continue;
+                }
+                if covered > best {
+                    best = covered;
+                    files.clear();
+                }
+                files.push(path);
             }
-            (fc.pattern_destroy)(pattern);
-            (fc.charset_destroy)(charset);
         }
-        out
+        drop(fc);
+        files.sort_unstable();
+        files.dedup();
+        let faces: Vec<_> = files.iter().filter_map(|file| super::font_scan::scan_file(file)).flatten().collect();
+        super::font_scan::rank_covering(&faces, text, bold, 4)
     }
 }
 
