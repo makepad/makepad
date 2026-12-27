@@ -1,5 +1,6 @@
 use super::*;
 use crate::buffers::Wire;
+use makepad_key_code::KeyCode;
 use std::os::unix::fs::FileExt;
 use std::time::Instant;
 
@@ -777,19 +778,12 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
                 s.input.keyboard.reset();
                 if let Some(w) = s.input.focus.and_then(|k| s.windows.get(&k)) {
                     s.shared.push(w.recipient, |q, id| q.focus(id, true));
+                    // These were pressed for another window, so only the modifiers matter to us.
                     for k in keys.chunks_exact(4) {
-                        let symbol = s
-                            .input
-                            .keyboard
-                            .sym(u32::from_ne_bytes(k.try_into().unwrap()) + 8);
-                        s.shared.push(w.recipient, |q, id| {
-                            q.key_down(
-                                id,
-                                common::keycode(symbol).to_index(),
-                                false,
-                                s.input.keyboard.mods,
-                            )
-                        });
+                        let code = s.input.keyboard.code(u32::from_ne_bytes(k.try_into().unwrap()) + 8);
+                        if matches!(code, KeyCode::Shift | KeyCode::Control | KeyCode::Alt | KeyCode::Logo) {
+                            s.shared.push(w.recipient, |q, id| q.key_down(id, code.to_index(), false, s.input.keyboard.mods));
+                        }
                     }
                 }
                 s.apply_selection();
