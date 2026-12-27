@@ -472,6 +472,7 @@ class MakepadSurface
     private int mReturnKeyType = RETURN_KEY_DEFAULT;
     private boolean mIsMultiline = true;
     private boolean mIsSecure = false;
+    private boolean mSubmitOnEnter = false;
 
     // Package-private getters for MakepadInputConnection to access shared state
     Editable getEditable() {
@@ -484,6 +485,68 @@ class MakepadSurface
 
     boolean isMultiline() {
         return mIsMultiline;
+    }
+
+    // Whether the last text state that went to or came from Rust had a composition.
+    boolean mIsRustComposing = false;
+
+    // Whether the keyboard app is composing text. A word that it only marked doesn't count, as
+    // Gboard does with the one at the cursor, since we don't tell Rust about those.
+    boolean isComposing() {
+        return mIsRustComposing && BaseInputConnection.getComposingSpanStart(mEditable) >= 0;
+    }
+
+    static boolean isEnterKey(int keyCode) {
+        return keyCode == KeyEvent.KEYCODE_ENTER || keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER;
+    }
+
+    // Whether this Enter key adds a line instead of submitting the text. In a multiline field,
+    // an on-screen one always does, but a physical one works like on a computer.
+    boolean addsLine(KeyEvent enter) {
+        if (!mIsMultiline) {
+            return false;
+        }
+        InputDevice device = enter.getDevice();
+        boolean isPhysical = device != null && !device.isVirtual();
+        boolean shouldSubmit = enter.isCtrlPressed() || (mSubmitOnEnter && enter.hasNoModifiers());
+        return !(isPhysical && shouldSubmit);
+    }
+
+    // Whether we took the physical Escape key that's down before the keyboard app could get it.
+    private boolean mHasTakenEscape = false;
+    // The last physical Enter key that went down, if it's meant to submit the text.
+    private KeyEvent mSubmittingEnter = null;
+
+    // A physical key comes here before the keyboard app gets it, which may not pass it on to onKey.
+    @Override
+    public boolean onKeyPreIme(int keyCode, KeyEvent event) {
+        boolean isDown = event.getAction() == KeyEvent.ACTION_DOWN;
+        // Gboard keeps Escape to hide its on-screen keyboard, so we take that key first. While the
+        // keyboard app is composing text, we don't, since it dismisses the suggestions then.
+        if (keyCode == KeyEvent.KEYCODE_ESCAPE) {
+            if (isDown && event.getRepeatCount() == 0) {
+                mHasTakenEscape = !isComposing();
+            }
+            if (mHasTakenEscape) {
+                return onKey(this, keyCode, event);
+            }
+        }
+        // Gboard may type a line break for Enter, so we remember here what the key is for. We can't
+        // submit the text yet, since letters that were typed before it may still be on their way.
+        if (isDown && isEnterKey(keyCode)) {
+            mSubmittingEnter = addsLine(event) ? null : event;
+        }
+        return super.onKeyPreIme(keyCode, event);
+    }
+
+    // If the keyboard app is typing a line break for a physical Enter key that's meant to submit
+    // the text, returns that key.
+    KeyEvent takeSubmittingEnter() {
+        KeyEvent enter = mSubmittingEnter;
+        mSubmittingEnter = null;
+        // The keyboard app used an older one for something else, e.g., to pick a suggestion.
+        boolean isRecent = enter != null && SystemClock.uptimeMillis() - enter.getEventTime() < 1000;
+        return isRecent ? enter : null;
     }
 
     // The X,Y coordinates and pointer ID of the most recent ACTION_DOWN touch.
@@ -694,9 +757,12 @@ class MakepadSurface
             boolean editsText = !KeyEvent.isModifierKey(keyCode) && !event.isSystem()
                 && keyCode != KeyEvent.KEYCODE_CAPS_LOCK && keyCode != KeyEvent.KEYCODE_NUM_LOCK
                 && keyCode != KeyEvent.KEYCODE_SCROLL_LOCK;
-            if (editsText && mInputConnection != null
-                    && BaseInputConnection.getComposingSpanStart(mEditable) >= 0) {
+            if (editsText && mInputConnection != null && isComposing()) {
                 mInputConnection.finishComposingText();
+            }
+            if (isEnterKey(keyCode)) {
+                // The keyboard app passed it on, so a line break it types now is an on-screen Enter.
+                mSubmittingEnter = null;
             }
             int metaState = event.getMetaState();
             boolean isRepeat = event.getRepeatCount() > 0;
@@ -895,7 +961,7 @@ class MakepadSurface
     // (configureKeyboard restarts the input only when the mode was not none already).
     void releaseInputMode() {
         configureKeyboard(INPUT_MODE_NONE, mAutocapitalize, mAutocorrect, mReturnKeyType,
-                          mIsMultiline, mIsSecure);
+                          mIsMultiline, mIsSecure, mSubmitOnEnter);
     }
 
     void takeImeStateFrom(MakepadSurface previous) {
@@ -909,11 +975,13 @@ class MakepadSurface
         mReturnKeyType = previous.mReturnKeyType;
         mIsMultiline = previous.mIsMultiline;
         mIsSecure = previous.mIsSecure;
+        mSubmitOnEnter = previous.mSubmitOnEnter;
     }
 
     // Configure keyboard settings - called from Rust before showing keyboard
     public void configureKeyboard(int inputMode, int autocapitalize, int autocorrect,
-                                  int returnKeyType, boolean isMultiline, boolean isSecure) {
+                                  int returnKeyType, boolean isMultiline, boolean isSecure,
+                                  boolean submitOnEnter) {
         boolean changed = (mInputMode != inputMode || mAutocapitalize != autocapitalize ||
                           mAutocorrect != autocorrect || mReturnKeyType != returnKeyType ||
                           mIsMultiline != isMultiline || mIsSecure != isSecure);
@@ -924,6 +992,7 @@ class MakepadSurface
         mReturnKeyType = returnKeyType;
         mIsMultiline = isMultiline;
         mIsSecure = isSecure;
+        mSubmitOnEnter = submitOnEnter;
 
         // A changed config restarts the input, so the IME asks for a connection again: this also
         // gives a text field its first connection after INPUT_MODE_NONE had none, and takes the
@@ -961,6 +1030,7 @@ class MakepadSurface
         selStart = Math.max(0, Math.min(selStart, textLen));
         selEnd = Math.max(selStart, Math.min(selEnd, textLen));
         boolean hasComposition = composingStart >= 0 && composingEnd >= composingStart;
+        mIsRustComposing = hasComposition;
         if (hasComposition) {
             composingStart = Math.max(0, Math.min(composingStart, textLen));
             composingEnd = Math.max(composingStart, Math.min(composingEnd, textLen));
@@ -2998,13 +3068,14 @@ public class MakepadActivity
     // Configure keyboard settings before showing - called from Rust
     public void configureKeyboard(final int keyboardType, final int autocapitalize,
                                    final int autocorrect, final int returnKeyType,
-                                   final boolean isMultiline, final boolean isSecure) {
+                                   final boolean isMultiline, final boolean isSecure,
+                                   final boolean submitOnEnter) {
         runOnUiThread(new Runnable() {
             @Override
             public void run() {
                 if (view != null) {
                     view.configureKeyboard(keyboardType, autocapitalize, autocorrect,
-                                          returnKeyType, isMultiline, isSecure);
+                                          returnKeyType, isMultiline, isSecure, submitOnEnter);
                 }
             }
         });
