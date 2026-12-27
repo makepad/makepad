@@ -658,6 +658,7 @@ impl Cx {
                         self.hal.composing = false;
                         (String::new(), true, None)
                     }
+                    input::ime::DELETE_AROUND => (input, false, None),
                     _ => {
                         self.hal.composing = false;
                         (input, end != start, None)
@@ -669,6 +670,7 @@ impl Cx {
                     was_paste: false,
                     composition,
                     replace_range,
+                    delete_around: (kind == input::ime::DELETE_AROUND).then_some((start as usize, end as usize)),
                     ..Default::default()
                 });
             }

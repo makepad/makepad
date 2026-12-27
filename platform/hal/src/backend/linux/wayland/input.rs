@@ -30,8 +30,9 @@ struct Ime {
     enabled: bool,
     config: u32,
     area: [f32; 4],
-    selection: [u32; 2],
+    /// The focused field's text, and the byte offsets of its selection.
     text: String,
+    selection: [usize; 2],
     preedit: Option<String>,
     commit: Option<String>,
     delete: Option<(u32, u32)>,
@@ -555,17 +556,16 @@ impl State {
                     zwp_text_input_v3::ContentPurpose::Normal
                 },
             );
+            // An input method doesn't need to know a password, and what a field that doesn't sync its
+            // text would pass on is the last field's.
+            if secure || self.input.ime.config & raw::ime_config::SYNCED == 0 {
+                text.commit();
+                return;
+            }
             // text-input-v3's wire limit is 4000 bytes. Keep the complete selection and
             // as much neighbouring text as fits, without splitting a UTF-8 character.
             let surrounding = &self.input.ime.text;
-            let mut cursor = (self.input.ime.selection[1] as usize).min(surrounding.len());
-            let mut anchor = (self.input.ime.selection[0] as usize).min(surrounding.len());
-            while !surrounding.is_char_boundary(cursor) {
-                cursor -= 1;
-            }
-            while !surrounding.is_char_boundary(anchor) {
-                anchor -= 1;
-            }
+            let [anchor, cursor] = self.input.ime.selection;
             let low = cursor.min(anchor);
             let high = cursor.max(anchor);
             if high - low <= 4000 {
@@ -614,12 +614,13 @@ impl State {
         self.input.ime.commit = None;
         self.input.ime.delete = None;
     }
-    pub(super) fn ime_sync(&mut self, key: Key, selection: [u32; 2], text: String) {
-        if self.input.ime.key == Some(key) {
-            self.input.ime.selection = selection;
-            self.input.ime.text = text;
-            self.configure_ime();
-        }
+    /// The next `ime_show` passes this on, which each draw of a focused text field sends. Before that,
+    /// we may still have the last field's settings, and they decide if this is a password.
+    pub(super) fn ime_sync(&mut self, selection: [u32; 2], text: String) {
+        // The app counts chars, but the protocol counts bytes.
+        let to_bytes = |chars: u32| text.char_indices().nth(chars as usize).map_or(text.len(), |(byte, _)| byte);
+        self.input.ime.selection = selection.map(to_bytes);
+        self.input.ime.text = text;
     }
     fn touch_frame(&mut self) {
         let mut windows: HashMap<Key, Vec<crate::TouchPoint>> = HashMap::new();
@@ -1092,48 +1093,26 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for State {
                 let Some(w) = s.windows.get(&key) else {
                     return;
                 };
+                let send = |kind, start, end, text: &str| {
+                    s.shared.push(w.recipient, |q, id| q.ime(id, kind, start, end, text.as_bytes()))
+                };
                 let ime = &mut s.input.ime;
-                if let Some((before, after)) = ime.delete.take() {
-                    let cursor = ime.selection[1];
-                    s.shared.push(w.recipient, |q, id| {
-                        q.ime(
-                            id,
-                            raw::ime::COMMIT,
-                            cursor.saturating_sub(before),
-                            cursor.saturating_add(after),
-                            &[],
-                        )
-                    });
-                }
-                if let Some(text) = ime.commit.take() {
-                    if !text.is_empty() {
-                        s.shared.push(w.recipient, |q, id| {
-                            q.ime(
-                                id,
-                                raw::ime::COMMIT,
-                                0,
-                                if ime.last.is_empty() { 0 } else { 1 },
-                                text.as_bytes(),
-                            )
-                        });
+                if let Some((before, after)) = ime.delete.take().filter(|&lengths| lengths != (0, 0)) {
+                    // This doesn't count the preview, so that has to be gone.
+                    if !ime.last.is_empty() {
                         ime.last.clear();
+                        send(raw::ime::CANCEL, 0, 0, "");
                     }
+                    send(raw::ime::DELETE_AROUND, before, after, "");
+                }
+                if let Some(text) = ime.commit.take().filter(|text| !text.is_empty()) {
+                    send(raw::ime::COMMIT, 0, !ime.last.is_empty() as u32, &text);
+                    ime.last.clear();
                 }
                 let preedit = ime.preedit.take().unwrap_or_default();
                 if preedit != ime.last {
-                    s.shared.push(w.recipient, |q, id| {
-                        q.ime(
-                            id,
-                            if preedit.is_empty() {
-                                raw::ime::CANCEL
-                            } else {
-                                raw::ime::UPDATE
-                            },
-                            0,
-                            0,
-                            preedit.as_bytes(),
-                        )
-                    });
+                    let kind = if preedit.is_empty() { raw::ime::CANCEL } else { raw::ime::UPDATE };
+                    send(kind, 0, 0, &preedit);
                     ime.last = preedit;
                 }
             }

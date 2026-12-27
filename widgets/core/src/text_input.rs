@@ -4013,6 +4013,16 @@ impl Widget for TextInput {
                 // ends up as it was, e.g., because our filter or the app undid this.
                 self.force_ime_sync(cx);
 
+                if let Some((before, after)) = event.delete_around {
+                    let (start, end) = (self.selection.start().index, self.selection.end().index);
+                    let delete_start = floor_char_boundary(&self.text, start.saturating_sub(before));
+                    let delete_end = floor_char_boundary(&self.text, end.saturating_add(after));
+                    for range in [end..delete_end, delete_start..start] {
+                        let _ = self.replace_range(cx, range, "", UndoGroup::Extend);
+                    }
+                    return;
+                }
+
                 let replace_range = event.replace_range.map(|(start, end)| {
                     // A key may have deleted some of what's still being composed.
                     let caret = if self.has_composition() { floor_char_boundary(&self.text, self.composition_start) } else { self.selection.start().index };

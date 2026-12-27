@@ -869,16 +869,7 @@ impl State {
                     self.ime_hide(k);
                 }
             }
-            OsCmd::ImeSync {
-                id,
-                selection,
-                composition: _,
-                text,
-            } => {
-                if let Some(k) = self.resolve((sid, id)) {
-                    self.ime_sync(k, selection, text);
-                }
-            }
+            OsCmd::ImeSync { selection, text, .. } => self.ime_sync(selection, text),
             OsCmd::ClipSet { data } => self.set_clipboard(data, false),
             OsCmd::SelectionSet { text } => self.set_clipboard(
                 crate::clipboard::ClipboardData { text, ..Default::default() },

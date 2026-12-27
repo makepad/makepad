@@ -69,6 +69,8 @@ pub struct TextInputEvent {
     /// Range to replace in existing text (iOS autocorrect/paste, macOS accent menu/dictation), in chars from
     /// the start of its composition or selection. If `composition` is also set, `input` is composed there.
     pub replace_range: Option<(isize, isize)>,
+    /// How many bytes to delete before and after the selection (Wayland input methods)
+    pub delete_around: Option<(usize, usize)>,
 }
 
 impl Default for TextInputEvent {
@@ -80,6 +82,7 @@ impl Default for TextInputEvent {
             composition: None,
             full_state_sync: None,
             replace_range: None,
+            delete_around: None,
         }
     }
 }

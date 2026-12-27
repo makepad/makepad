@@ -618,9 +618,9 @@ impl Cx {
                     #[cfg(target_os = "android")]
                     { self.hal.pending_ime_hide = false; }
                     let config = ime_config(&config);
-                    // AppKit asks for the text of the field that's shown, so it has to know if that's what we synced last.
-                    // A view that shows the IME for another app's field never becomes our `ime_area`.
-                    #[cfg(target_os = "macos")]
+                    // AppKit and Wayland's input methods use the text of the field that's shown, so they have to know if
+                    // that's what we synced last. A view that shows the IME for another app's field never becomes our `ime_area`.
+                    #[cfg(any(target_os = "macos", target_os = "linux"))]
                     let config = if area == self.ime_area && self.is_ime_text_synced() { config | makepad_hal::input::ime_config::SYNCED } else { config };
                     // The backend forgets its last show the moment the keyboard closes, so a repeat
                     // drawn before we've heard about that close would bring the keyboard back.

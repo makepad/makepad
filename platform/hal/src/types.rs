@@ -1094,6 +1094,8 @@ pub mod input {
         pub const COMMIT_RANGE: u32 = 4;
         /// As `START`, but the composition goes in place of those chars.
         pub const START_RANGE: u32 = 5;
+        /// Deletes `start` bytes before the field's selection and `end` bytes after it.
+        pub const DELETE_AROUND: u32 = 6;
     }
 
     /// `BackGesture::state`: the step of the system back gesture.
@@ -1125,7 +1127,7 @@ pub mod input {
         pub const SECURE: u32 = 1 << 1;
         pub const SUBMIT_ON_ENTER: u32 = 1 << 2;
         pub const READ_ONLY: u32 = 1 << 3;
-        /// The last `ImeSync` came from this field (only set on macOS).
+        /// The last `ImeSync` came from this field (only set on macOS and Linux).
         pub const SYNCED: u32 = 1 << 4;
         /// `InputMode` (4 bits)
         pub const INPUT_MODE_SHIFT: u32 = 8;
