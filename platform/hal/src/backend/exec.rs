@@ -120,7 +120,7 @@ pub enum OsCmd {
     FrameRequest { id: Id },
     MobileUi { op: u32, value: u32 },
     NativeAppearance { value: u32 },
-    BackUnhandled,
+    BackUnhandled { hint: String },
     SelectionHandles { id: Id, op: u32, start: [f32; 2], end: [f32; 2] },
     #[cfg(target_os = "linux")]
     DirectDisplay { req: u64, command: crate::direct::DisplayCommand },
@@ -1803,8 +1803,9 @@ fn exec(gpu: &mut dyn Gpu, world: &mut World, sid: u32, c: HalCmd, view: &CmdVie
         HalCmd::NativeAppearance { value } => {
             os_cmd(gpu, sid, OsCmd::NativeAppearance { value });
         }
-        HalCmd::BackUnhandled {} => {
-            os_cmd(gpu, sid, OsCmd::BackUnhandled);
+        HalCmd::BackUnhandled { hint } => {
+            let hint = String::from_utf8_lossy(hint).into_owned();
+            os_cmd(gpu, sid, OsCmd::BackUnhandled { hint });
         }
         HalCmd::ShowInDock { on } => {
             os_cmd(gpu, sid, OsCmd::ShowInDock { on });

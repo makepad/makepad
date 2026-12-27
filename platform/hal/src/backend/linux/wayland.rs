@@ -996,7 +996,7 @@ impl State {
             | OsCmd::HostMessage { .. }
             | OsCmd::ShareText { .. }
             | OsCmd::MobileUi { .. }
-            | OsCmd::BackUnhandled
+            | OsCmd::BackUnhandled { .. }
             | OsCmd::SelectionHandles { .. }
             // the compositor draws the cursor (`Cursor`): no cursor plane of our own
             | OsCmd::CursorImage { .. }

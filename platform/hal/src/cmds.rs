@@ -448,7 +448,8 @@ hal_commands! {
     DirectDisplayPacing = 145, direct_display_pacing { req: u64, args: rng };
     /// The app did not take a `BackPressed`: the host does what the system does by default
     /// (Android: finish the activity, or move its task to the back). Other backends ignore it.
-    BackUnhandled = 148, back_unhandled {};
+    /// A `hint` (UTF-8, may be empty) is shown first, and only a second press goes on from there.
+    BackUnhandled = 148, back_unhandled { hint: rng };
     /// The app drew from `count` atlas slots (`font::pack_slots`) since its last touch: when the
     /// atlas is full the HAL takes back the least recently DRAWN slots first (a slot's own use
     /// time is otherwise only its delivery).

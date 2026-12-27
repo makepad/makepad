@@ -2,6 +2,7 @@ package dev.makepad.android;
 
 import android.app.Activity;
 import android.app.ActivityManager;
+import android.app.NotificationManager;
 import android.app.UiModeManager;
 import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothDevice;
@@ -91,6 +92,7 @@ import android.widget.PopupWindow;
 import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.TextView;
+import android.widget.Toast;
 import android.window.OnBackInvokedCallback;
 import android.window.OnBackInvokedDispatcher;
 
@@ -1448,6 +1450,8 @@ public class MakepadActivity
     private OnBackInvokedCallback mBackCallback;
     // Set by the callback's first call, since the system ignores it unless the manifest opts in.
     static boolean mBackGoesThroughCallback;
+    // The toast that asks for a second Back press to exit, while it's shown.
+    private Toast mExitHint;
 
     static {
         System.loadLibrary("makepad");
@@ -2046,11 +2050,44 @@ public class MakepadActivity
 
     // The Makepad UI did not handle a back press: a task's root activity moves the
     // task to the background, any other activity finishes as by default.
+    // With an exit hint, that takes a second press while the hint is shown.
     @SuppressWarnings("deprecation")
-    public void onBackUnhandled() {
+    public void onBackUnhandled(final String exitHint) {
         runOnUiThread(new Runnable() {
                 @Override
                 public void run() {
+                    // The UI doesn't know that the copy/paste toolbar is still open.
+                    if (mActionMode != null) {
+                        mActionMode.finish();
+                        return;
+                    }
+                    // Before Android 10, an app with its notifications turned off can't show a toast.
+                    boolean canShowHint = !exitHint.isEmpty() && (Build.VERSION.SDK_INT >= 29
+                        || getSystemService(NotificationManager.class).areNotificationsEnabled());
+                    if (canShowHint && mExitHint == null) {
+                        final Toast hint = Toast.makeText(MakepadActivity.this, exitHint, Toast.LENGTH_SHORT);
+                        final Runnable onHidden = () -> {
+                            if (mExitHint == hint) mExitHint = null;
+                        };
+                        if (Build.VERSION.SDK_INT >= 30) {
+                            hint.addCallback(new Toast.Callback() {
+                                @Override
+                                public void onToastHidden() {
+                                    onHidden.run();
+                                }
+                            });
+                        } else {
+                            // Older versions don't tell us, but a short toast stays for two seconds.
+                            mHandler.postDelayed(onHidden, 2000);
+                        }
+                        hint.show();
+                        mExitHint = hint;
+                        return;
+                    }
+                    if (mExitHint != null) {
+                        mExitHint.cancel();
+                        mExitHint = null;
+                    }
                     // The default finishes a root activity before Android 12, and on 12+ when
                     // the launcher did not start its task (a notification did): that would end
                     // the app instead of leaving it to be resumed.
