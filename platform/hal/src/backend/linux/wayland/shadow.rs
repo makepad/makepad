@@ -468,7 +468,7 @@ impl WaylandCsdShadow {
         Some(buffers)
     }
 
-    fn is_visible(&self) -> bool {
+    pub(super) fn is_visible(&self) -> bool {
         self.state.is_some_and(|state| state.2)
     }
 
