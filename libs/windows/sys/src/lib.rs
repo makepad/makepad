@@ -10490,6 +10490,11 @@ pub use import_EnumDisplayMonitors::call as EnumDisplayMonitors_raw;
 #[inline]
 pub unsafe fn EnumDisplayMonitors(hdc: Option<crate::Win32::Graphics::Gdi::HDC>,lprcClip: Option<*const crate::Win32::Foundation::RECT>,lpfnEnum: crate::Win32::Graphics::Gdi::MONITORENUMPROC,dwData: crate::Win32::Foundation::LPARAM) -> crate::core::BOOL {
 import_EnumDisplayMonitors::call(hdc.unwrap_or(unsafe { ::core::mem::zeroed() }),lprcClip.unwrap_or(::core::ptr::null()),lpfnEnum,dwData)}
+mod import_FillRect { #[link(name = "USER32", kind = "raw-dylib")] extern "system" { #[link_name = "FillRect"] pub fn call(hDC: crate::Win32::Graphics::Gdi::HDC,lprc: *const crate::Win32::Foundation::RECT,hbr: crate::Win32::Graphics::Gdi::HBRUSH) -> i32; } }
+pub use import_FillRect::call as FillRect_raw;
+#[inline]
+pub unsafe fn FillRect(hDC: crate::Win32::Graphics::Gdi::HDC,lprc: *const crate::Win32::Foundation::RECT,hbr: crate::Win32::Graphics::Gdi::HBRUSH) -> i32 {
+import_FillRect::call(hDC,lprc,hbr)}
 #[repr(transparent)]
 #[derive(Clone, Copy)]
 pub struct GET_DEVICE_CAPS_INDEX(pub u32);
@@ -10557,6 +10562,11 @@ impl ::core::default::Default for HMONITOR { fn default() -> Self {Self::default
 impl ::core::cmp::PartialEq for HMONITOR { fn eq(&self, other: &Self) -> bool { self.0 == other.0 } }
 impl ::core::cmp::Eq for HMONITOR {}
 impl ::core::fmt::Debug for HMONITOR { fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result { ::core::fmt::Debug::fmt(&self.0, f) } }
+mod import_InvalidateRect { #[link(name = "USER32", kind = "raw-dylib")] extern "system" { #[link_name = "InvalidateRect"] pub fn call(hWnd: crate::Win32::Foundation::HWND,lpRect: *const crate::Win32::Foundation::RECT,bErase: crate::core::BOOL) -> crate::core::BOOL; } }
+pub use import_InvalidateRect::call as InvalidateRect_raw;
+#[inline]
+pub unsafe fn InvalidateRect(hWnd: Option<crate::Win32::Foundation::HWND>,lpRect: Option<*const crate::Win32::Foundation::RECT>,bErase: bool) -> crate::core::BOOL {
+import_InvalidateRect::call(hWnd.unwrap_or(unsafe { ::core::mem::zeroed() }),lpRect.unwrap_or(::core::ptr::null()),crate::core::BOOL(bErase as i32))}
 pub const LOGPIXELSX: crate::Win32::Graphics::Gdi::GET_DEVICE_CAPS_INDEX = crate::Win32::Graphics::Gdi::GET_DEVICE_CAPS_INDEX(88u64 as _);
 pub type MONITORENUMPROC = Option<unsafe extern "system" fn(crate::Win32::Graphics::Gdi::HMONITOR,crate::Win32::Graphics::Gdi::HDC,*mut crate::Win32::Foundation::RECT,crate::Win32::Foundation::LPARAM) -> crate::core::BOOL>;
 #[repr(C)]
@@ -28267,6 +28277,7 @@ pub const SM_CYSMICON: crate::Win32::UI::WindowsAndMessaging::SYSTEM_METRICS_IND
 pub const SM_CYVIRTUALSCREEN: crate::Win32::UI::WindowsAndMessaging::SYSTEM_METRICS_INDEX = crate::Win32::UI::WindowsAndMessaging::SYSTEM_METRICS_INDEX(79i64 as _);
 pub const SM_XVIRTUALSCREEN: crate::Win32::UI::WindowsAndMessaging::SYSTEM_METRICS_INDEX = crate::Win32::UI::WindowsAndMessaging::SYSTEM_METRICS_INDEX(76i64 as _);
 pub const SM_YVIRTUALSCREEN: crate::Win32::UI::WindowsAndMessaging::SYSTEM_METRICS_INDEX = crate::Win32::UI::WindowsAndMessaging::SYSTEM_METRICS_INDEX(77i64 as _);
+pub const SPI_GETDRAGFULLWINDOWS: crate::Win32::UI::WindowsAndMessaging::SYSTEM_PARAMETERS_INFO_ACTION = crate::Win32::UI::WindowsAndMessaging::SYSTEM_PARAMETERS_INFO_ACTION(38u64 as _);
 pub const SWP_FRAMECHANGED: crate::Win32::UI::WindowsAndMessaging::SET_WINDOW_POS_FLAGS = crate::Win32::UI::WindowsAndMessaging::SET_WINDOW_POS_FLAGS(32u64 as _);
 pub const SWP_NOACTIVATE: crate::Win32::UI::WindowsAndMessaging::SET_WINDOW_POS_FLAGS = crate::Win32::UI::WindowsAndMessaging::SET_WINDOW_POS_FLAGS(16u64 as _);
 pub const SWP_NOMOVE: crate::Win32::UI::WindowsAndMessaging::SET_WINDOW_POS_FLAGS = crate::Win32::UI::WindowsAndMessaging::SET_WINDOW_POS_FLAGS(2u64 as _);
@@ -28292,6 +28303,30 @@ impl ::core::ops::BitOr for SYSTEM_METRICS_INDEX { type Output = Self; fn bitor(
 impl ::core::ops::BitAnd for SYSTEM_METRICS_INDEX { type Output = Self; fn bitand(self, rhs: Self) -> Self { Self(self.0 & rhs.0) } }
 impl ::core::ops::BitXor for SYSTEM_METRICS_INDEX { type Output = Self; fn bitxor(self, rhs: Self) -> Self { Self(self.0 ^ rhs.0) } }
 impl ::core::ops::Not for SYSTEM_METRICS_INDEX { type Output = Self; fn not(self) -> Self { Self(!self.0) } }
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+pub struct SYSTEM_PARAMETERS_INFO_ACTION(pub u32);
+impl SYSTEM_PARAMETERS_INFO_ACTION { pub fn default() -> Self { unsafe { ::core::mem::zeroed() } } pub fn is_invalid(self) -> bool { self.0 as isize == 0 || self.0 as isize == -1 } }
+impl ::core::default::Default for SYSTEM_PARAMETERS_INFO_ACTION { fn default() -> Self {Self::default()} }
+impl ::core::cmp::PartialEq for SYSTEM_PARAMETERS_INFO_ACTION { fn eq(&self, other: &Self) -> bool { self.0 == other.0 } }
+impl ::core::cmp::Eq for SYSTEM_PARAMETERS_INFO_ACTION {}
+impl ::core::fmt::Debug for SYSTEM_PARAMETERS_INFO_ACTION { fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result { ::core::fmt::Debug::fmt(&self.0, f) } }
+impl ::core::ops::BitOr for SYSTEM_PARAMETERS_INFO_ACTION { type Output = Self; fn bitor(self, rhs: Self) -> Self { Self(self.0 | rhs.0) } }
+impl ::core::ops::BitAnd for SYSTEM_PARAMETERS_INFO_ACTION { type Output = Self; fn bitand(self, rhs: Self) -> Self { Self(self.0 & rhs.0) } }
+impl ::core::ops::BitXor for SYSTEM_PARAMETERS_INFO_ACTION { type Output = Self; fn bitxor(self, rhs: Self) -> Self { Self(self.0 ^ rhs.0) } }
+impl ::core::ops::Not for SYSTEM_PARAMETERS_INFO_ACTION { type Output = Self; fn not(self) -> Self { Self(!self.0) } }
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+pub struct SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(pub u32);
+impl SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS { pub fn default() -> Self { unsafe { ::core::mem::zeroed() } } pub fn is_invalid(self) -> bool { self.0 as isize == 0 || self.0 as isize == -1 } }
+impl ::core::default::Default for SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS { fn default() -> Self {Self::default()} }
+impl ::core::cmp::PartialEq for SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS { fn eq(&self, other: &Self) -> bool { self.0 == other.0 } }
+impl ::core::cmp::Eq for SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS {}
+impl ::core::fmt::Debug for SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS { fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result { ::core::fmt::Debug::fmt(&self.0, f) } }
+impl ::core::ops::BitOr for SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS { type Output = Self; fn bitor(self, rhs: Self) -> Self { Self(self.0 | rhs.0) } }
+impl ::core::ops::BitAnd for SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS { type Output = Self; fn bitand(self, rhs: Self) -> Self { Self(self.0 & rhs.0) } }
+impl ::core::ops::BitXor for SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS { type Output = Self; fn bitxor(self, rhs: Self) -> Self { Self(self.0 ^ rhs.0) } }
+impl ::core::ops::Not for SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS { type Output = Self; fn not(self) -> Self { Self(!self.0) } }
 mod import_SendMessageW { #[link(name = "USER32", kind = "raw-dylib")] extern "system" { #[link_name = "SendMessageW"] pub fn call(hWnd: crate::Win32::Foundation::HWND,Msg: u32,wParam: crate::Win32::Foundation::WPARAM,lParam: crate::Win32::Foundation::LPARAM) -> crate::Win32::Foundation::LRESULT; } }
 pub use import_SendMessageW::call as SendMessageW_raw;
 #[inline]
@@ -28367,6 +28402,13 @@ pub use import_ShowWindow::call as ShowWindow_raw;
 #[inline]
 pub unsafe fn ShowWindow(hWnd: crate::Win32::Foundation::HWND,nCmdShow: crate::Win32::UI::WindowsAndMessaging::SHOW_WINDOW_CMD) -> crate::core::BOOL {
 import_ShowWindow::call(hWnd,nCmdShow)}
+mod import_SystemParametersInfoW { #[link(name = "USER32", kind = "raw-dylib")] extern "system" { #[link_name = "SystemParametersInfoW"] pub fn call(uiAction: crate::Win32::UI::WindowsAndMessaging::SYSTEM_PARAMETERS_INFO_ACTION,uiParam: u32,pvParam: *mut ::core::ffi::c_void,fWinIni: crate::Win32::UI::WindowsAndMessaging::SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS) -> crate::core::BOOL; } }
+pub use import_SystemParametersInfoW::call as SystemParametersInfoW_raw;
+#[inline]
+pub unsafe fn SystemParametersInfoW(uiAction: crate::Win32::UI::WindowsAndMessaging::SYSTEM_PARAMETERS_INFO_ACTION,uiParam: u32,pvParam: Option<*mut ::core::ffi::c_void>,fWinIni: crate::Win32::UI::WindowsAndMessaging::SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS) -> Result<(), crate::core::HRESULT> {
+let hr__ = import_SystemParametersInfoW::call(uiAction,uiParam,pvParam.unwrap_or(::core::ptr::null_mut()),fWinIni); hr__.ok()?;
+Ok(())
+}
 pub type TIMERPROC = Option<unsafe extern "system" fn(crate::Win32::Foundation::HWND,u32,usize,u32) -> ()>;
 #[repr(C)]
 #[derive(Clone, Copy)]

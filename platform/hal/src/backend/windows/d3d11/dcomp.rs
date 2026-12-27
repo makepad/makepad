@@ -17,8 +17,8 @@ use crate::native_layer::layer_flags;
 use crate::{Id, Layer};
 use makepad_windows_sys::composition::Win32::Graphics::Direct2D::Common::*;
 use makepad_windows_sys::composition::Win32::Graphics::DirectComposition::*;
-use makepad_windows_sys::Win32::Foundation::{HWND, POINT};
-use makepad_windows_sys::Win32::Graphics::Direct3D11::{ID3D11Texture2D, D3D11_BOX};
+use makepad_windows_sys::Win32::Foundation::{HWND, POINT, RECT};
+use makepad_windows_sys::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use makepad_windows_sys::Win32::Graphics::Dxgi::Common::{DXGI_ALPHA_MODE, DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM};
 use makepad_windows_sys::Win32::Graphics::Dxgi::IDXGISwapChain1;
 use std::collections::HashMap;
@@ -246,15 +246,28 @@ pub(crate) struct Segment {
     pub rect: [f32; 4],
 }
 
+/// Copies `image` to `at` in `target`, and clears what it doesn't cover of `size` to `clear`.
+pub(super) unsafe fn copy_image(dev: &Device, image: &Texture, target: &ID3D11Texture2D, at: POINT, size: [u32; 2], clear: [f32; 4]) {
+    if [image.desc.w, image.desc.h] != size {
+        let mut view = None;
+        let _ = dev.device.CreateRenderTargetView(target.as_ID3D11Resource(), None, Some(&mut view));
+        if let Some(view) = view {
+            // not the whole texture: other composition surfaces can share it
+            let area = RECT { left: at.x, top: at.y, right: at.x + size[0] as i32, bottom: at.y + size[1] as i32 };
+            dev.ctx1.ClearView(view.as_ID3D11View(), &clear, Some(&[area]));
+        }
+    }
+    dev.ctx.CopySubresourceRegion(target.as_ID3D11Resource(), 0, at.x as u32, at.y as u32, 0, image.res.as_ID3D11Resource(), 0, None);
+}
+
 /// Copies `image` into a composition surface; the update shows with the device's next commit.
-unsafe fn draw(dev: &Device, surface: &IDCompositionSurface, image: &Texture, size: [u32; 2]) -> Result<(), String> {
+unsafe fn draw(dev: &Device, surface: &IDCompositionSurface, image: &Texture, size: [u32; 2], clear: [f32; 4]) -> Result<(), String> {
     let mut raw = std::ptr::null_mut();
     let mut offset = POINT::default();
     surface.BeginDraw(None, &ID3D11Texture2D::IID, &mut raw, &mut offset).map_err(|e| hr("BeginDraw", e))?;
     let target = ID3D11Texture2D::from_raw(raw).map_err(|e| hr("BeginDraw", e));
     if let Ok(target) = &target {
-        let bx = D3D11_BOX { left: 0, top: 0, front: 0, right: size[0].min(image.desc.w), bottom: size[1].min(image.desc.h), back: 1 };
-        dev.ctx.CopySubresourceRegion(target.as_ID3D11Resource(), 0, offset.x as u32, offset.y as u32, 0, image.res.as_ID3D11Resource(), 0, Some(&bx));
+        copy_image(dev, image, target, offset, size, clear);
     }
     let made = target.map(drop);
     let ended = surface.EndDraw().map_err(|e| hr("EndDraw", e));
@@ -278,23 +291,23 @@ impl Tree {
     }
 
     /// A new surface with `image` in it; nothing shows it yet.
-    fn surface(&mut self, dev: &Device, image: &Texture, size: [u32; 2], alpha: DXGI_ALPHA_MODE) -> Result<IDCompositionSurface, String> {
+    fn surface(&mut self, dev: &Device, image: &Texture, size: [u32; 2], clear: [f32; 4], alpha: DXGI_ALPHA_MODE) -> Result<IDCompositionSurface, String> {
         if self.factory.is_none() {
             self.factory = Some(unsafe { device()?.CreateSurfaceFactory(dev.device.as_IUnknown()) }.map_err(|e| hr("CreateSurfaceFactory", e))?);
         }
         let surface = unsafe { self.factory.as_ref().unwrap().CreateSurface(size[0].max(1), size[1].max(1), DXGI_FORMAT_B8G8R8A8_UNORM, alpha) }
             .map_err(|e| hr("CreateSurface", e))?;
-        unsafe { draw(dev, &surface, image, size)? };
+        unsafe { draw(dev, &surface, image, size, clear)? };
         Ok(surface)
     }
 
     /// seg0 shows `image` through a surface (the window has, or has had, native layers). A
     /// failure leaves seg0 showing what it showed.
-    pub fn seg0_surface(&mut self, dev: &Device, image: &Texture, size: [u32; 2], alpha: DXGI_ALPHA_MODE) -> Result<(), String> {
+    pub fn seg0_surface(&mut self, dev: &Device, image: &Texture, size: [u32; 2], clear: [f32; 4], alpha: DXGI_ALPHA_MODE) -> Result<(), String> {
         match &self.surface0 {
-            Some((surface, s)) if *s == size => unsafe { draw(dev, surface, image, size) },
+            Some((surface, s)) if *s == size => unsafe { draw(dev, surface, image, size, clear) },
             _ => {
-                let surface = self.surface(dev, image, size, alpha)?;
+                let surface = self.surface(dev, image, size, clear, alpha)?;
                 unsafe { self.seg0.SetContent(Some(surface.as_IUnknown())) }.map_err(|e| hr("SetContent", e))?;
                 self.surface0 = Some((surface, size));
                 Ok(())
@@ -315,9 +328,9 @@ impl Tree {
         let size = [image.desc.w, image.desc.h];
         if let Some(u) = self.uppers.get_mut(&gap).filter(|u| u.size == size) {
             u.hidden = None;
-            return unsafe { draw(dev, &u.surface, image, size) };
+            return unsafe { draw(dev, &u.surface, image, size, [0.0; 4]) };
         }
-        let surface = self.surface(dev, image, size, DXGI_ALPHA_MODE_PREMULTIPLIED)?;
+        let surface = self.surface(dev, image, size, [0.0; 4], DXGI_ALPHA_MODE_PREMULTIPLIED)?;
         match self.uppers.get_mut(&gap) {
             Some(u) => {
                 unsafe { u.visual.SetContent(Some(surface.as_IUnknown())) }.map_err(|e| hr("SetContent", e))?;

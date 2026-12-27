@@ -6,6 +6,7 @@
 //! windows to a separate constant buffer.
 
 use super::complete::Ticket;
+use super::device::lock;
 use super::pipeline::Program;
 use super::resources::{shape, Texture};
 use super::{D3d11, Tex};
@@ -593,6 +594,10 @@ impl D3d11 {
                     s.stats.passes += 1;
                     if image.is_some() {
                         window_image = image;
+                        // a badge layer's pass doesn't clear, it draws over the app's picture
+                        if let Some(native) = self.shell.filter(|_| pass.load[0] == pass_load::CLEAR).and_then(|s| s.native(key)) {
+                            *lock(&native.clear) = Some(pass.clear[0]);
+                        }
                     }
                 }
                 Err(e) => {
@@ -630,6 +635,7 @@ impl D3d11 {
                         None => None,
                     };
                     presented = self.present(key, &image, layers);
+                    batch.tickets.extend(self.chains.resized.take().filter(|_| presented));
                     if self.chains.take_retry() {
                         // the window didn't get all of this frame, short of a device loss: the app draws
                         // again on its next frame (the window keeps its last picture meanwhile)

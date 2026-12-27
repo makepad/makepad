@@ -6,6 +6,7 @@
 //! per-frame event query poll (os/windows/d3d11.rs `is_gpu_done`, `d3d_poll_readback_leases`).
 
 use super::device::{lock, Device};
+use crate::backend::windows::win32::Native;
 use crate::font::FrameProgress;
 use crate::types::*;
 use makepad_windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
@@ -173,6 +174,8 @@ pub enum Ticket {
     Read { token: Token, req: u32, rect: [u32; 4], staged: Staged },
     Copy { token: Token, req: u32, rect: [u32; 4] },
     Host { reply: std::sync::mpsc::SyncSender<Option<crate::backend::Pixels>>, staged: Staged },
+    /// a frame of the size that a user's resize of the window waits for
+    Resized { native: Arc<Native>, size: [u32; 2] },
 }
 
 /// What one submission produced: its tickets and the objects its commands use, held until the
@@ -392,6 +395,10 @@ fn complete(dev: &Device, mut batch: Batch, lost: bool, mailbox: &Mailbox, timer
                     }
                     None => out.push((token, Event::Readback { req, rect, status: readback::FAILED, lease: None })),
                 }
+            }
+            Ticket::Resized { native, size } => {
+                lock(&native.awaited).take_if(|awaited| *awaited == size);
+                native.drawn.notify_one();
             }
         }
     }

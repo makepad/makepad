@@ -6,11 +6,13 @@
 //! its frames go through composition surfaces instead (seg0 and the upper segments), committed
 //! once per frame with the layers' geometry, and the pacer follows the compositor's clock.
 
+use super::complete::Ticket;
 use super::dcomp::{self, Item, Segment, Tree};
-use super::device::{hr, Device};
+use super::device::{hr, lock, Device};
 use super::resources::Texture;
 use crate::Layer;
 use crate::backend::windows::win32::{Key, Native, Shared, Waitable};
+use makepad_windows_sys::Win32::Foundation::POINT;
 use makepad_windows_sys::Win32::Graphics::Direct3D11::*;
 use makepad_windows_sys::Win32::Graphics::Dxgi::Common::*;
 use makepad_windows_sys::Win32::Graphics::Dxgi::*;
@@ -60,6 +62,8 @@ pub struct Chains {
     /// a window frame did not fully reach its surfaces for a reason other than a lost device:
     /// its app draws again (`take_retry`)
     retry: bool,
+    /// a user's resize waits for the frame just presented: this goes into its batch
+    pub resized: Option<Ticket>,
 }
 
 impl Chains {
@@ -119,6 +123,12 @@ impl Chains {
         if size[0] == 0 || size[1] == 0 {
             return false;
         }
+        // In a user's resize, the picture comes before the window grows to it. It's kept whole, and
+        // DWM cuts it off.
+        let picture = [image.desc.w, image.desc.h];
+        let size = [size[0].max(picture[0]), size[1].max(picture[1])];
+        let clear = lock(&native.clear).unwrap_or_default();
+        self.resized = (*lock(&native.awaited) == Some(picture)).then(|| Ticket::Resized { native: native.clone(), size: picture });
         let see_through = native.see_through.load(Ordering::Acquire);
         if self.map.get(&key).is_some_and(|c| c.native.token != native.token || (c.alpha == DXGI_ALPHA_MODE_PREMULTIPLIED) != see_through) {
             self.remove(shell, key);
@@ -148,7 +158,7 @@ impl Chains {
                 shell.set_waitable(key, None);
                 shell.set_compositor_paced(key, true);
             }
-            if let Err(e) = chain.tree.seg0_surface(dev, image, size, chain.alpha) {
+            if let Err(e) = chain.tree.seg0_surface(dev, image, size, clear, chain.alpha) {
                 eprintln!("[hal-d3d11] window {key:?} composition surface: {e}");
                 // seg0 keeps its last picture; unless the device is lost, the app draws again
                 self.retry |= !dev.check_lost();
@@ -188,14 +198,12 @@ impl Chains {
                 return false;
             }
         };
-        // the overlap of the rendered image and the client (they differ while a resize lands)
-        let (w, h) = (image.desc.w.min(size[0]), image.desc.h.min(size[1]));
-        let bx = D3D11_BOX { left: 0, top: 0, front: 0, right: w, bottom: h, back: 1 };
-        unsafe {
-            dev.ctx.CopySubresourceRegion(back.as_ID3D11Resource(), 0, 0, 0, 0, image.res.as_ID3D11Resource(), 0, Some(&bx));
-        }
+        // SAFETY: both are live textures of this device
+        unsafe { dcomp::copy_image(dev, image, &back, POINT::default(), size, clear) };
         drop(back);
-        let r = unsafe { chain.swap.Present(1, DXGI_PRESENT_DO_NOT_WAIT) };
+        // 0: a frame that a user's resize waits for replaces the ones still waiting for their refresh
+        let interval = if self.resized.is_some() { 0 } else { 1 };
+        let r = unsafe { chain.swap.Present(interval, DXGI_PRESENT_DO_NOT_WAIT) };
         if r == DXGI_ERROR_WAS_STILL_DRAWING {
             // the compositor holds every buffer: the frame stays in the retained image, and the app
             // draws again (on the compositor's clock, since the credit stays held)

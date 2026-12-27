@@ -3,7 +3,8 @@
 //! through the HAL: window and OS commands become [`Op`]s posted to the main thread's dispatch
 //! window, input and window events become `RawEvent`s the pumping thread collects
 //! ([`Shared::drain_events`]). The main thread never takes the HAL's state lock and never waits
-//! for a session; a WndProc never waits for Cx (hit tests answer from the last published state).
+//! for a session; a WndProc never waits for Cx (hit tests answer from the last published state),
+//! except in a user's resize: `WM_SIZING` waits a bounded time for the app's frame at the new size.
 //!
 //! Frame pacing: each paced window's DXGI frame-latency waitable is a credit semaphore refilled
 //! when a present retires. The pacer thread waits for the credits of the windows that asked for
@@ -171,6 +172,12 @@ pub struct Native {
     pub alive: AtomicBool,
     /// transparent or with a system backdrop: its pixels' alpha shows what is behind
     pub see_through: AtomicBool,
+    /// its last frame's clear color, shown wherever its picture doesn't reach yet
+    pub clear: Mutex<Option<[f32; 4]>>,
+    /// the client size a user's resize waits for the app to draw (`WM_SIZING`)
+    pub awaited: Mutex<Option<[u32; 2]>>,
+    /// a frame of the `awaited` size is done
+    pub drawn: Condvar,
 }
 
 impl Native {
@@ -479,7 +486,8 @@ impl Shared {
 
     fn register(&self, key: Key, hwnd: HWND, popup: bool) -> Arc<Native> {
         let token = self.next_token.fetch_add(1, Ordering::Relaxed);
-        let native = Arc::new(Native { hwnd: hwnd.0 as usize, pixels: AtomicU64::new(0), token, popup, alive: AtomicBool::new(true), see_through: AtomicBool::new(false) });
+        let native = Arc::new(Native { hwnd: hwnd.0 as usize, pixels: AtomicU64::new(0), token, popup, alive: AtomicBool::new(true), see_through: AtomicBool::new(false),
+            clear: Mutex::new(None), awaited: Mutex::new(None), drawn: Condvar::new() });
         lock(&self.natives).insert(key, native.clone());
         native
     }

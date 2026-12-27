@@ -265,11 +265,13 @@ Windows.Win32.Graphics.Dxgi.IDXGISwapChain1
 Windows.Win32.Graphics.Dxgi.IDXGISwapChain2
 Windows.Win32.Graphics.Gdi.CreateSolidBrush
 Windows.Win32.Graphics.Gdi.EnumDisplayMonitors
+Windows.Win32.Graphics.Gdi.FillRect
 Windows.Win32.Graphics.Gdi.GetDC
 Windows.Win32.Graphics.Gdi.GetDeviceCaps
 Windows.Win32.Graphics.Gdi.GetMonitorInfoW
 Windows.Win32.Graphics.Gdi.HDC
 Windows.Win32.Graphics.Gdi.HMONITOR
+Windows.Win32.Graphics.Gdi.InvalidateRect
 Windows.Win32.Graphics.Gdi.LOGPIXELSX
 Windows.Win32.Graphics.Gdi.MONITORINFO
 Windows.Win32.Graphics.Gdi.MONITOR_DEFAULTTONEAREST
@@ -743,6 +745,7 @@ Windows.Win32.UI.WindowsAndMessaging.SM_CXSMICON
 Windows.Win32.UI.WindowsAndMessaging.SM_CYDOUBLECLK
 Windows.Win32.UI.WindowsAndMessaging.SM_CYICON
 Windows.Win32.UI.WindowsAndMessaging.SM_CYSMICON
+Windows.Win32.UI.WindowsAndMessaging.SPI_GETDRAGFULLWINDOWS
 Windows.Win32.UI.WindowsAndMessaging.SWP_FRAMECHANGED
 Windows.Win32.UI.WindowsAndMessaging.SWP_NOACTIVATE
 Windows.Win32.UI.WindowsAndMessaging.SWP_NOMOVE
@@ -764,6 +767,7 @@ Windows.Win32.UI.WindowsAndMessaging.SetWindowPos
 Windows.Win32.UI.WindowsAndMessaging.SetWindowTextW
 Windows.Win32.UI.WindowsAndMessaging.ShowCursor
 Windows.Win32.UI.WindowsAndMessaging.ShowWindow
+Windows.Win32.UI.WindowsAndMessaging.SystemParametersInfoW
 Windows.Win32.UI.WindowsAndMessaging.TranslateMessage
 Windows.Win32.UI.WindowsAndMessaging.WA_ACTIVE
 Windows.Win32.UI.WindowsAndMessaging.WINDOWPLACEMENT
