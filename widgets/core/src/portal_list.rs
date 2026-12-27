@@ -9,7 +9,7 @@ use {
         next_frame_gate::NextFrameGate,
         scroll_bar::{ScrollAxis, ScrollBar, ScrollBarAction},
         scroll_motion::{
-            drag_origin, estimate_release_velocity, press_settles_finger_scroll, push_sample,
+            drag_origin, estimate_release_velocity, press_settles_finger_scroll, push_lift, push_sample,
             touch_drag_slop, touch_fling_limits,
             rubber_band_bounce, soften_bounce_velocity, stretch_displayed, stretch_raw, Fling,
             FrameClock, MomentumStream, ScrollSample, CATCH_PRESS_WINDOW, FLING_BOOST_MAX_DWELL,
@@ -5157,7 +5157,6 @@ impl PortalList {
 
     fn handle_finger_up(&mut self, cx: &mut Cx, fe: &FingerUpEvent) {
         let uid = self.widget_uid();
-        let vi = self.vec_index;
         if let Some((digit, item_id, taps)) = self.item_press.take() {
             if digit == fe.digit_id && fe.is_over && fe.was_tap() && !self.drag_claimed
                 && !(self.selectable && !fe.is_touch() && fe.modifiers.shift)
@@ -5233,7 +5232,7 @@ impl PortalList {
                 // rested (or was cancelled) before it let go ages the
                 // earlier samples out and releases at rest, as a
                 // native velocity tracker does with the up event.
-                push_sample(samples, fe.abs.index(vi), fe.time);
+                push_lift(samples, fe.time);
                 // Taken away: no fling, any overscroll settles from rest.
                 let (release_velocity, total_delta) = if fe.cancelled || is_tap {
                     (0.0, 0.0)
