@@ -12,17 +12,32 @@ use super::app::app;
 use super::classes::shielded;
 use super::keys;
 use super::window::Win;
+use super::Shared;
 use crate::clipboard::ClipboardData;
 use crate::types::input::ime_config as cfg;
 use crate::types::*;
 use makepad_apple_sys::*;
 use makepad_key_code::KeyCode;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::time::{Duration, Instant};
 
 /// The caret anchor the candidate window and the accent popup hang from.
 const CARET_HEIGHT: f64 = 20.0;
 /// The height of the sliver the text view occupies at the caret line.
 const TARGET_HEIGHT: f64 = 32.0;
+/// iOS types a hardware Enter right after its press, or later if the main thread is busy, and then
+/// again and again while it is held. A line break that comes later is the soft keyboard's Return.
+const ENTER_TYPED_WITHIN: Duration = Duration::from_secs(3);
+
+/// The press of a hardware Enter that iOS types into the view.
+#[derive(Clone, Copy)]
+struct TypedEnter {
+    code: KeyCode,
+    mods: u32,
+    at: Instant,
+    was_composing: bool,
+    is_repeat: bool,
+}
 
 /// The text field's state, main thread only.
 struct Text {
@@ -42,6 +57,13 @@ struct Text {
     /// The text and UTF-16 selection makepad last pushed, which the next show uses to fill
     /// a recreated view. A hide wipes the view, so it drops this too.
     pushed_text: Cell<Option<(String, [u64; 2])>>,
+    /// the presses of a hardware Enter that iOS has yet to type, oldest first
+    typed_enters: RefCell<Vec<TypedEnter>>,
+    /// the newest of them, also once iOS typed it
+    latest_enter: Cell<Option<TypedEnter>>,
+    /// while the app has yet to handle a key, a tap or a paste: what was typed since, oldest
+    /// first, with an empty text for each Backspace, and the hardware Enter behind a line break
+    waiting: RefCell<Option<Vec<(String, Option<TypedEnter>)>>>,
     physical_keyboard: Cell<bool>,
 }
 
@@ -64,6 +86,9 @@ fn text() -> &'static Text {
                 position: Cell::new(None),
                 forwarded: Cell::new(0),
                 pushed_text: Cell::new(None),
+                typed_enters: RefCell::new(Vec::new()),
+                latest_enter: Cell::new(None),
+                waiting: RefCell::new(None),
                 physical_keyboard: Cell::new(false),
             })
         })
@@ -189,7 +214,6 @@ unsafe fn create_view(root: ObjcId) -> ObjcId {
     (*view).set_ivar::<f64>("ime_line_height", 0.0);
     (*view).set_ivar::<bool>("is_multiline", false);
     (*view).set_ivar::<bool>("submit_on_enter", false);
-    (*view).set_ivar::<bool>("is_read_only", false);
     (*view).set_ivar::<BOOL>("programmatic_update", NO);
     let clear: ObjcId = msg_send![class!(UIColor), clearColor];
     let () = msg_send![view, setBackgroundColor: clear];
@@ -201,6 +225,16 @@ unsafe fn create_view(root: ObjcId) -> ObjcId {
     let () = msg_send![view, setOpaque: NO];
     let () = msg_send![view, setScrollEnabled: NO];
     let () = msg_send![view, setClipsToBounds: YES];
+    // no inline predictions (iOS 17+) or math results (iOS 18+): the app can't show them, and they
+    // would count as text that is still being composed
+    let responds: BOOL = msg_send![view, respondsToSelector: sel!(setInlinePredictionType:)];
+    if responds == YES {
+        let () = msg_send![view, setInlinePredictionType: 1i64];
+    }
+    let responds: BOOL = msg_send![view, respondsToSelector: sel!(setMathExpressionCompletionType:)];
+    if responds == YES {
+        let () = msg_send![view, setMathExpressionCompletionType: 1i64];
+    }
     // no red misspelling underline: the app renders the text
     let () = msg_send![view, setSpellCheckingType: 1i64];
     apply_keyboard_appearance(view, text().keyboard_appearance.get());
@@ -247,6 +281,9 @@ pub(super) fn hide() {
         return;
     }
     text().pushed_text.set(None);
+    if let Some(waiting) = text().waiting.borrow_mut().as_mut() {
+        waiting.clear();
+    }
     unsafe {
         (*view).set_ivar::<BOOL>("programmatic_update", YES);
         let () = msg_send![view, setText: str_to_nsstring("")];
@@ -349,7 +386,6 @@ fn configure(config: u32) -> Option<ObjcId> {
         let () = msg_send![view, setTextContentType: content];
         (*view).set_ivar::<bool>("is_multiline", config & cfg::MULTILINE != 0);
         (*view).set_ivar::<bool>("submit_on_enter", config & cfg::SUBMIT_ON_ENTER != 0);
-        (*view).set_ivar::<bool>("is_read_only", config & cfg::READ_ONLY != 0);
         let () = msg_send![view, reloadInputViews];
     }
     replaced_view
@@ -445,11 +481,11 @@ unsafe fn forward_state(view: ObjcId) {
     t.forwarded.set(number);
 }
 
-/// A key the field's text path stands for (Return in a single-line field): down and up.
-fn field_key(code: KeyCode) {
+/// A key the field's text path stands for (an Enter that submits it): down and up.
+fn field_key(code: KeyCode, mods: u32) {
     if let Some(win) = text().owner.get() {
-        keys::key(win, code, 0, true);
-        keys::key(win, code, 0, false);
+        keys::key(win, code, mods, true);
+        keys::key(win, code, mods, false);
     }
 }
 
@@ -459,6 +495,17 @@ fn field_key(code: KeyCode) {
 pub(super) fn focused() -> bool {
     let view = text().view.get();
     view != nil && unsafe { msg_send![view, isFirstResponder] }
+}
+
+/// The keyboard is composing text in the text view, e.g. Chinese or Japanese.
+pub(super) fn is_composing() -> bool {
+    let view = text().view.get();
+    if view == nil {
+        return false;
+    }
+    // SAFETY: main thread, and `create_view` made the text view
+    let marked: ObjcId = unsafe { msg_send![view, markedTextRange] };
+    marked != nil
 }
 
 fn accessibility_view(key: u64, node: makepad_a11y::NodeId) -> ObjcId {
@@ -487,21 +534,64 @@ pub(super) fn accessibility_activate(key: u64, node: makepad_a11y::NodeId) {
     // A different field first goes through the queued FOCUS action, then ImeShow/show.
 }
 
-/// (multiline, submit on enter, read only) of the focused field, for a hardware Enter.
-pub(super) fn enter_config() -> Option<(bool, bool, bool)> {
-    let view = text().view.get();
-    if view == nil {
-        return None;
+/// A hardware Enter goes down that iOS types into the view, which tells `should_change` its key
+/// and modifiers.
+pub(super) fn add_typed_enter(code: KeyCode, mods: u32) {
+    let enter = TypedEnter { code, mods, at: Instant::now(), was_composing: is_composing(), is_repeat: false };
+    let mut enters = text().typed_enters.borrow_mut();
+    // iOS never types an Enter that only confirmed composed text, so don't wait for those once
+    // nothing is being composed
+    if !enter.was_composing {
+        enters.retain(|enter| !enter.was_composing);
     }
-    unsafe { Some((*(*view).get_ivar::<bool>("is_multiline"), *(*view).get_ivar::<bool>("submit_on_enter"), *(*view).get_ivar::<bool>("is_read_only"))) }
+    enters.push(enter);
+    text().latest_enter.set(Some(enter));
 }
 
-/// A hardware Enter as a newline: into the view, so it syncs in order like typed text.
-pub(super) fn insert_newline() {
+/// The hardware Enter behind the line break iOS is typing, none for the soft keyboard's Return.
+fn take_typed_enter() -> Option<TypedEnter> {
+    let t = text();
+    let is_recent = |enter: &TypedEnter| enter.at.elapsed() < ENTER_TYPED_WITHIN;
+    let mut enters = t.typed_enters.borrow_mut();
+    enters.retain(is_recent);
+    if !enters.is_empty() {
+        return Some(enters.remove(0));
+    }
+    let enter = t.latest_enter.get().filter(is_recent)?;
+    let repeat = TypedEnter { at: Instant::now(), is_repeat: true, ..enter };
+    t.latest_enter.set(Some(repeat));
+    Some(repeat)
+}
+
+/// What's typed from now on waits until the app has handled everything (`type_waiting`).
+pub(super) fn wait_for_app() {
+    text().waiting.borrow_mut().get_or_insert_default();
+}
+
+/// Types what waited, since the app's new text and caret are in the view now.
+pub(super) fn type_waiting() {
+    // another key or tap came in the meantime
+    if Shared::global().holding() {
+        return;
+    }
     let view = text().view.get();
-    if view != nil {
+    for (typed, enter) in text().waiting.take().unwrap_or_default() {
+        if let Some(enter) = enter {
+            text().typed_enters.borrow_mut().insert(0, TypedEnter { at: Instant::now(), ..enter });
+        }
+        // SAFETY: main thread, and `create_view` made the text view, which is its own delegate
         unsafe {
-            let () = msg_send![view, insertText: str_to_nsstring("\n")];
+            let typed_text = str_to_nsstring(&typed);
+            let selection: NSRange = msg_send![view, selectedRange];
+            let is_accepted: BOOL = msg_send![view, textView: view shouldChangeTextInRange: selection replacementText: typed_text];
+            if is_accepted != YES {
+                continue;
+            }
+            if typed.is_empty() {
+                let () = msg_send![view, deleteBackward];
+            } else {
+                let () = msg_send![view, insertText: typed_text];
+            }
         }
     }
 }
@@ -515,7 +605,7 @@ pub(super) fn paste(win: &Win) {
     };
     if !content.is_empty() {
         let id = win.id.get();
-        win.push(|q| q.text(id, input::text::PASTE, content.as_bytes(), 0));
+        win.push_input(|q| q.text(id, input::text::PASTE, content.as_bytes(), 0));
     }
 }
 
@@ -588,51 +678,11 @@ fn physical_keyboard_connected() -> bool {
 
 // ------------------------------------------------------------------ navigation key commands
 
-/// The iOS 13.4+ `UIKeyInput` names of Home / End / PageUp / PageDown, looked up at run time
-/// (each nil where the system lacks it).
-struct DocKeys {
-    home: ObjcId,
-    end: ObjcId,
-    page_up: ObjcId,
-    page_down: ObjcId,
-}
-// immortal NSString constants
-unsafe impl Send for DocKeys {}
-unsafe impl Sync for DocKeys {}
-
-unsafe fn uikit_string(name: &[u8]) -> ObjcId {
-    extern "C" {
-        fn dlsym(handle: *mut std::ffi::c_void, symbol: *const i8) -> *mut std::ffi::c_void;
-    }
-    // RTLD_DEFAULT (-2) searches every loaded image
-    let symbol = dlsym(-2isize as *mut std::ffi::c_void, name.as_ptr() as *const i8);
-    if symbol.is_null() {
-        nil
-    } else {
-        *(symbol as *const ObjcId)
-    }
-}
-
-fn doc_keys() -> &'static DocKeys {
-    static KEYS: std::sync::OnceLock<DocKeys> = std::sync::OnceLock::new();
-    KEYS.get_or_init(|| unsafe {
-        DocKeys { home: uikit_string(b"UIKeyInputHome\0"), end: uikit_string(b"UIKeyInputEnd\0"), page_up: uikit_string(b"UIKeyInputPageUp\0"), page_down: uikit_string(b"UIKeyInputPageDown\0") }
-    })
-}
-
-/// Home / End / PageUp / PageDown have key commands (iOS 13.4+).
-pub(super) fn doc_nav_key_commands() -> bool {
-    doc_keys().home != nil
-}
-
 const MOD_SHIFT: u64 = 1 << 17;
 const MOD_ALT: u64 = 1 << 19;
 const MOD_CMD: u64 = 1 << 20;
 
 unsafe fn add_key_command(array: ObjcId, input: ObjcId, flags: u64) {
-    if input == nil {
-        return;
-    }
     let command: ObjcId = msg_send![class!(UIKeyCommand), keyCommandWithInput: input modifierFlags: flags action: sel!(navigationKey:)];
     // iOS 15+: the command wins over the text view's own navigation and auto-repeats
     let responds: BOOL = msg_send![command, respondsToSelector: sel!(setWantsPriorityOverSystemBehavior:)];
@@ -651,18 +701,9 @@ unsafe fn navigation_key_commands() -> ObjcId {
             add_key_command(array, input, flags);
         }
     }
-    // Home / End also take the Command text-boundary move; Page keys bare or with Shift
-    let doc = doc_keys();
-    for input in [doc.home, doc.end] {
-        for flags in [0, MOD_SHIFT, MOD_CMD, MOD_SHIFT | MOD_CMD] {
-            add_key_command(array, input, flags);
-        }
-    }
-    for input in [doc.page_up, doc.page_down] {
-        for flags in [0, MOD_SHIFT] {
-            add_key_command(array, input, flags);
-        }
-    }
+    // no priority for Escape, since the keyboard dismisses an autocorrection with it
+    let escape: ObjcId = msg_send![class!(UIKeyCommand), keyCommandWithInput: UIKeyInputEscape modifierFlags: 0u64 action: sel!(navigationKey:)];
+    let () = msg_send![array, addObject: escape];
     array
 }
 
@@ -671,21 +712,22 @@ unsafe fn navigation_key(command: ObjcId) {
     if input == nil {
         return;
     }
-    let doc = doc_keys();
     let pairs = [
         (UIKeyInputLeftArrow, KeyCode::ArrowLeft),
         (UIKeyInputRightArrow, KeyCode::ArrowRight),
         (UIKeyInputUpArrow, KeyCode::ArrowUp),
         (UIKeyInputDownArrow, KeyCode::ArrowDown),
-        (doc.home, KeyCode::Home),
-        (doc.end, KeyCode::End),
-        (doc.page_up, KeyCode::PageUp),
-        (doc.page_down, KeyCode::PageDown),
+        (UIKeyInputEscape, KeyCode::Escape),
     ];
-    let Some(code) = pairs.iter().find(|(name, _)| *name != nil && msg_send![input, isEqualToString: *name]).map(|(_, code)| *code) else { return };
+    let Some(code) = pairs.iter().find(|(name, _)| msg_send![input, isEqualToString: *name]).map(|(_, code)| *code) else { return };
     let flags: u64 = msg_send![command, modifierFlags];
     let mods = keys::modifier_bits(flags);
     let Some(win) = text().owner.get().or_else(|| app().top_window()) else { return };
+    if code == KeyCode::Escape {
+        // its release comes with the view's presses
+        keys::hardware_key_down(win, code, mods);
+        return;
+    }
     // down and up together: the key does not stay down for the app
     keys::key(win, code, mods, true);
     keys::key(win, code, mods, false);
@@ -738,17 +780,40 @@ fn define_text_view() -> *const Class {
     extern "C" fn did_change_selection(this: &Object, _: Sel, _: ObjcId) {
         shielded("text", || unsafe { forward_state(this as *const Object as ObjcId) });
     }
-    // Return in a single-line field is the app's submit, not a newline; a multiline field takes
-    // the newline in the view (it syncs in order). Tab moves the focus (the app's), never a tab.
-    extern "C" fn should_change(this: &Object, _: Sel, _: ObjcId, _: NSRange, replacement: ObjcId) -> BOOL {
+    // Return and Enter come here as a line break, after everything typed before them. The view takes it
+    // (it syncs in order), unless it is the app's submit. Tab moves the focus (the app's), never a tab.
+    extern "C" fn should_change(this: &Object, _: Sel, _: ObjcId, range: NSRange, replacement: ObjcId) -> BOOL {
         unsafe {
+            // while the app is writing, iOS only asks to autocorrect a word that isn't finished yet,
+            // e.g. when the caret moves
+            if *this.get_ivar::<BOOL>("programmatic_update") == YES {
+                return NO;
+            }
             if replacement != nil {
                 let s = nsstring_to_string(replacement);
+                if let Some(waiting) = text().waiting.borrow_mut().as_mut() {
+                    let selection: NSRange = msg_send![this, selectedRange];
+                    let is_at_caret = range.location + range.length == selection.location + selection.length;
+                    // an autocorrection replaces a word that isn't selected, and it's for the old text
+                    if is_at_caret && (s.is_empty() || range.length == selection.length) {
+                        let enter = if s == "\n" { take_typed_enter() } else { None };
+                        waiting.push((s, enter));
+                    }
+                    return NO;
+                }
                 if s == "\n" {
-                    if *this.get_ivar::<bool>("is_multiline") {
+                    let enter = take_typed_enter();
+                    // the soft keyboard's Return only submits a single-line field
+                    let is_submit = !*this.get_ivar::<bool>("is_multiline")
+                        || (*this.get_ivar::<bool>("submit_on_enter") && enter.is_some_and(|enter| enter.mods == 0));
+                    if !is_submit {
                         return YES;
                     }
-                    shielded("return", || field_key(KeyCode::ReturnKey));
+                    // a held Enter submits once
+                    if !enter.is_some_and(|enter| enter.is_repeat) {
+                        let (code, mods) = enter.map_or((KeyCode::ReturnKey, 0), |enter| (enter.code, enter.mods));
+                        shielded("return", || field_key(code, mods));
+                    }
                     return NO;
                 }
                 if s == "\t" {
@@ -758,7 +823,11 @@ fn define_text_view() -> *const Class {
             YES
         }
     }
+    // while composing, these keys are for the text, e.g. to choose a candidate
     extern "C" fn key_commands(_: &Object, _: Sel) -> ObjcId {
+        if is_composing() {
+            return nil;
+        }
         unsafe { navigation_key_commands() }
     }
     extern "C" fn navigation_key_command(_: &Object, _: Sel, command: ObjcId) {
@@ -771,7 +840,6 @@ fn define_text_view() -> *const Class {
     decl.add_ivar::<f64>("ime_line_height");
     decl.add_ivar::<bool>("is_multiline");
     decl.add_ivar::<bool>("submit_on_enter");
-    decl.add_ivar::<bool>("is_read_only");
     // the app is writing into the view: its callbacks do not echo back
     decl.add_ivar::<BOOL>("programmatic_update");
     unsafe {

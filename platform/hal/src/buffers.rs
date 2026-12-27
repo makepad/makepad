@@ -1638,6 +1638,12 @@ impl EventQueue {
             && matches!(e.decode(&[]), Some(HalEvent::Lifecycle { kind: k }) if k == kind))
     }
 
+    /// A key, a touch, typed text or a paste is queued here, not yet delivered.
+    pub fn input_queued(&self) -> bool {
+        use crate::events::event_tag;
+        self.events.iter().any(|e| matches!(e.tag, event_tag::KeyDown | event_tag::Touch | event_tag::Text))
+    }
+
     /// Moves queued events into the caller's buffer while they fit (events and arena); returns
     /// how many were delivered. An event whose payload alone exceeds the caller's arena is
     /// announced first, alone in its pump (`PayloadSize`), and held for the next pump, which

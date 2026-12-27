@@ -1,7 +1,8 @@
 //! Hardware keyboards (iOS): `UIPress` / `UIKey` -> the shared key-code table and the modifier
-//! bits of `input`. The view takes the presses the text field does not: Return / Enter, Tab,
-//! the navigation keys and Command shortcuts; plain typing reaches the app through the text
-//! field (`super::text`). Moved from os/apple/ios/ios_delegates.rs (`hid_usage_to_key_code`,
+//! bits of `input`. The view takes the presses a focused text field does not: Tab, Home / End,
+//! PageUp / PageDown and Command shortcuts; typing, Return / Enter, Escape and the arrow keys
+//! reach the app through the text field (`super::text`). Without a focused field it takes every
+//! key. Moved from os/apple/ios/ios_delegates.rs (`hid_usage_to_key_code`,
 //! `dispatch_hardware_key_presses`).
 
 use super::app::app;
@@ -11,6 +12,13 @@ use super::window::Win;
 use crate::types::input::*;
 use makepad_apple_sys::*;
 use makepad_key_code::KeyCode;
+use std::cell::RefCell;
+use std::collections::BTreeSet;
+
+thread_local! {
+    /// The indices of the hardware keys that are down and whose press the app got.
+    static KEYS_DOWN: RefCell<BTreeSet<u32>> = const { RefCell::new(BTreeSet::new()) };
+}
 
 /// `mods` bits of a `UIKeyModifierFlags` word (the same bits as `NSEventModifierFlags`).
 pub fn modifier_bits(flags: u64) -> u32 {
@@ -130,39 +138,22 @@ pub fn hid_usage_to_key_code(usage: u64) -> KeyCode {
     }
 }
 
-fn is_navigation_key(key: KeyCode) -> bool {
-    matches!(
-        key,
-        KeyCode::ArrowLeft | KeyCode::ArrowRight | KeyCode::ArrowUp | KeyCode::ArrowDown | KeyCode::Home | KeyCode::End | KeyCode::PageUp | KeyCode::PageDown
-    )
-}
-
-/// Navigation keys the text field's auto-repeating key commands own while it has the focus
-/// (Home / End / PageUp / PageDown only where their iOS 13.4+ commands exist).
-fn is_key_command_key(key: KeyCode) -> bool {
-    match key {
-        KeyCode::ArrowLeft | KeyCode::ArrowRight | KeyCode::ArrowUp | KeyCode::ArrowDown => true,
-        KeyCode::Home | KeyCode::End | KeyCode::PageUp | KeyCode::PageDown => text::doc_nav_key_commands(),
-        _ => false,
-    }
-}
-
-/// The key of a press the view takes, with its modifiers.
-unsafe fn view_key(press: ObjcId) -> Option<(KeyCode, u32)> {
+/// The key of a press, with its modifiers.
+unsafe fn press_key(press: ObjcId) -> Option<(KeyCode, u32)> {
     let key: ObjcId = msg_send![press, key];
     if key == nil {
         return None;
     }
     let flags: u64 = msg_send![key, modifierFlags];
-    let mods = modifier_bits(flags);
-    let usage: u64 = msg_send![key, keyCode];
-    let code = hid_usage_to_key_code(usage);
-    let enter = code == KeyCode::ReturnKey || code == KeyCode::NumpadEnter;
-    if code.is_unknown() || (!enter && code != KeyCode::Tab && mods & MOD_LOGO == 0 && !is_navigation_key(code)) {
-        None
+    // iOS also reports Command+Period as Escape, since many iPad keyboards don't have that key
+    let characters: ObjcId = msg_send![key, charactersIgnoringModifiers];
+    let code = if characters != nil && msg_send![characters, isEqualToString: UIKeyInputEscape] {
+        KeyCode::Escape
     } else {
-        Some((code, mods))
-    }
+        let usage: u64 = msg_send![key, keyCode];
+        hid_usage_to_key_code(usage)
+    };
+    (!code.is_unknown()).then(|| (code, modifier_bits(flags)))
 }
 
 /// A key the shell took for the app, in `win`. Command C / X ask the app for the selection (the
@@ -173,7 +164,7 @@ pub fn key(win: &Win, code: KeyCode, mods: u32, down: bool) {
             KeyCode::KeyC | KeyCode::KeyX => {
                 if down {
                     let id = win.id.get();
-                    win.push(|q| q.key_down(id, code.to_index(), false, mods));
+                    win.push_input(|q| q.key_down(id, code.to_index(), false, mods));
                 }
                 return;
             }
@@ -188,9 +179,17 @@ pub fn key(win: &Win, code: KeyCode, mods: u32, down: bool) {
     }
     let id = win.id.get();
     if down {
-        win.push(|q| q.key_down(id, code.to_index(), false, mods));
+        win.push_input(|q| q.key_down(id, code.to_index(), false, mods));
     } else {
         win.push(|q| q.key_up(id, code.to_index(), mods));
+    }
+}
+
+/// A hardware key goes down for the app, in `win`, so its release is the app's too. It goes down
+/// once, even if iOS repeats it.
+pub fn hardware_key_down(win: &Win, code: KeyCode, mods: u32) {
+    if KEYS_DOWN.with_borrow_mut(|keys| keys.insert(code.to_index())) {
+        key(win, code, mods, true);
     }
 }
 
@@ -204,33 +203,44 @@ unsafe fn take_presses(win: &Win, presses: ObjcId, down: bool) -> bool {
         if press == nil {
             break;
         }
-        match view_key(press) {
-            Some(key) => keys.push(key),
-            None => return false,
+        let Some((code, mods)) = press_key(press) else { return false };
+        // a release goes where its press went, since the focus can change in between
+        let was_ours = KEYS_DOWN.with_borrow_mut(|keys| keys.remove(&code.to_index()));
+        let is_ours = if !down {
+            was_ours
+        } else if !text::focused() {
+            true
+        } else {
+            // A focused text field needs most keys for its text, and all of them while composing,
+            // e.g. to confirm the text or to choose a candidate.
+            !text::is_composing()
+                && match code {
+                    // key commands of the text field, since those repeat while the key is held
+                    KeyCode::ArrowLeft | KeyCode::ArrowRight | KeyCode::ArrowUp | KeyCode::ArrowDown => false,
+                    // iOS never runs a text field's key commands for Home, End and the Page keys
+                    KeyCode::Home | KeyCode::End | KeyCode::PageUp | KeyCode::PageDown | KeyCode::Tab => true,
+                    // iOS types an Enter into the field itself, but not with Control or Command
+                    KeyCode::ReturnKey | KeyCode::NumpadEnter => mods & (MOD_CONTROL | MOD_LOGO) != 0,
+                    _ => mods & MOD_LOGO != 0,
+                }
+        };
+        if !is_ours {
+            if down && matches!(code, KeyCode::ReturnKey | KeyCode::NumpadEnter) {
+                text::add_typed_enter(code, mods);
+            }
+            return false;
         }
+        keys.push((code, mods));
     }
     if keys.is_empty() {
         return false;
     }
-    let field_focused = text::focused();
     for (code, mods) in keys {
-        if field_focused && is_key_command_key(code) {
-            continue;
+        if down {
+            hardware_key_down(win, code, mods);
+        } else {
+            key(win, code, mods, false);
         }
-        if code == KeyCode::ReturnKey || code == KeyCode::NumpadEnter {
-            // a hardware Enter never reaches the text field's own path: in a multiline field
-            // that takes it as a newline it goes into the field, so it syncs in order
-            if let Some((multiline, submit_on_enter, read_only)) = text::enter_config() {
-                let primary = mods & MOD_LOGO != 0;
-                if multiline && !primary && !(submit_on_enter && mods == 0) {
-                    if down && !read_only {
-                        text::insert_newline();
-                    }
-                    continue;
-                }
-            }
-        }
-        key(win, code, mods, down);
     }
     true
 }

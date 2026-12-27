@@ -49,9 +49,13 @@ pub(super) mod native {
         super::app::wake_event_loop()
     }
 
-    /// Every held lifecycle event was handled: the background task may end.
-    pub fn lifecycle_handled() {
-        super::app::run_on_main(|| super::app::end_background_task(false))
+    /// Every held event was handled: the background task may end, and what waited is typed.
+    pub fn held_events_handled() {
+        super::app::run_on_main(|| {
+            super::app::end_background_task(false);
+            #[cfg(target_os = "ios")]
+            super::text::type_waiting();
+        })
     }
 
     pub fn window_view(sid: u32, id: Id) -> Option<ObjcId> {

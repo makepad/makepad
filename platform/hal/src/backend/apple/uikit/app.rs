@@ -327,7 +327,7 @@ impl App {
         let held = matches!(kind, lifecycle::BACKGROUND | lifecycle::DESTROYED);
         for sid in sids {
             if held {
-                Shared::global().push_held(sid, kind);
+                Shared::global().push_held(sid, Some(kind), |q| q.lifecycle(kind));
             } else {
                 Shared::global().push(sid, |q| q.lifecycle(kind));
             }
@@ -429,6 +429,8 @@ fn apply(op: Op) {
             for win in app().live_windows().into_iter().filter(|w| w.sid.get() == sid) {
                 win.close_silently();
             }
+            // nobody handles the keys and taps that its windows got until now
+            Shared::global().release(|&(s, ..)| s == sid);
             #[cfg(target_os = "ios")]
             {
                 super::text::session_closed(sid);

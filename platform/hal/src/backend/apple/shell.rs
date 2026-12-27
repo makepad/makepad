@@ -219,10 +219,10 @@ pub struct Shared {
     /// per session: the number of the newest event its pump has taken, under the inbox lock
     #[cfg(any(target_os = "ios", target_os = "tvos"))]
     pub(super) taken: Mutex<HashMap<u32, u64>>,
-    /// lifecycle events the OS will not wait for (background, destroyed) that a session has not
-    /// handled yet: (session, number of the event, lifecycle kind)
+    /// events a session has not handled yet that the OS will not wait for (background, destroyed)
+    /// or that typing waits for (no kind): (session, number of the event, lifecycle kind)
     #[cfg(any(target_os = "ios", target_os = "tvos"))]
-    held: Mutex<Vec<(u32, u64, u32)>>,
+    held: Mutex<Vec<(u32, u64, Option<u32>)>>,
     /// notified when `held` empties
     #[cfg(any(target_os = "ios", target_os = "tvos"))]
     held_cv: Condvar,
@@ -429,14 +429,20 @@ impl Shared {
         }
         let taken = lock(&self.taken).get(&sid).copied().unwrap_or(0);
         let session = world.session(sid);
-        let queued = |kind| session.is_some_and(|s| s.events.lifecycle_queued(kind) || crate::session::lock_queue(&s.published).lifecycle_queued(kind));
+        let queued = |kind: Option<u32>| {
+            let in_queue = |q: &EventQueue| match kind {
+                Some(kind) => q.lifecycle_queued(kind),
+                None => q.input_queued(),
+            };
+            session.is_some_and(|s| in_queue(&s.events) || in_queue(&crate::session::lock_queue(&s.published)))
+        };
         self.release(|&(s, number, kind)| s == sid && number <= taken && !queued(kind));
     }
 
     /// Drops the held events `handled` accepts; when that empties the list, wakes the waiter and
-    /// lets the main thread end its background task.
+    /// lets the main thread end its background task and type what waited.
     #[cfg(any(target_os = "ios", target_os = "tvos"))]
-    fn release(&self, handled: impl Fn(&(u32, u64, u32)) -> bool) {
+    pub(super) fn release(&self, handled: impl Fn(&(u32, u64, Option<u32>)) -> bool) {
         let mut held = lock(&self.held);
         let before = held.len();
         held.retain(|h| !handled(h));
@@ -444,15 +450,14 @@ impl Shared {
         drop(held);
         if done {
             self.held_cv.notify_all();
-            native::lifecycle_handled();
+            native::held_events_handled();
         }
     }
 
-    /// Gives up on every held event (the OS took the background time back).
+    /// Gives up on every held lifecycle event (the OS took the background time back).
     #[cfg(any(target_os = "ios", target_os = "tvos"))]
     pub(super) fn abandon_held(&self) {
-        lock(&self.held).clear();
-        self.held_cv.notify_all();
+        self.release(|(.., kind)| kind.is_some());
     }
 
     // ---- the main thread's side
@@ -489,12 +494,12 @@ impl Shared {
         number
     }
 
-    /// Pushes a lifecycle event the OS will not wait for, and holds it until its session has
-    /// handled it.
+    /// Pushes a lifecycle event the OS will not wait for (of `kind`) or an event that typing waits
+    /// for, and holds it until its session has handled it.
     #[cfg(any(target_os = "ios", target_os = "tvos"))]
-    pub(super) fn push_held(&self, sid: u32, kind: u32) {
+    pub(super) fn push_held(&self, sid: u32, kind: Option<u32>, f: impl FnOnce(&mut EventQueue)) {
         self.push(sid, |q| {
-            q.lifecycle(kind);
+            f(q);
             // `pushed` only changes under the inbox lock this closure runs in: the number
             // `push` gives this event is the next one
             lock(&self.held).push((sid, self.pushed.load(Ordering::Acquire) + 1, kind));
