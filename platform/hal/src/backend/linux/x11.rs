@@ -1043,8 +1043,22 @@ impl App {
                 0,
             )
         } as u32;
-        let code = input::keycode(sym);
+        let (mut unused_state, mut typed_sym) = (0, 0);
+        // SAFETY: `self.display` is this App's open connection, and both out pointers are locals.
+        unsafe { x::XkbLookupKeySym(self.display, ev.keycode as u8, ev.state, &mut unused_state, &mut typed_sym) };
+        // On the keypad, level zero is Home, the arrows and so on, and Num Lock turns those into digits.
+        let is_keypad_navigation = (0xff95..=0xff9f).contains(&sym);
+        let mut code = input::keycode(if is_keypad_navigation { typed_sym as u32 } else { sym });
         if ev.keycode != 0 {
+            // A key's repeats and release keep the code it went down with, even if Shift or Num Lock changes meanwhile.
+            let held_keys = &mut self.keyboard.down;
+            let held = held_keys.iter().position(|&(k, _)| k == ev.keycode).map(|at| held_keys.swap_remove(at).1);
+            if !down || repeat {
+                code = held.unwrap_or(code);
+            }
+            if down {
+                held_keys.push((ev.keycode, code));
+            }
             self.shared.push(key, |q, id| {
                 if down {
                     q.key_down(id, code.to_index(), repeat, modifiers)
@@ -1094,15 +1108,7 @@ impl App {
             String::from_utf8_lossy(&bytes).into_owned()
         } else if ev.keycode != 0 {
             // XIM can return only a keysym for an unfiltered physical key.
-            let shifted = unsafe {
-                x::XkbKeycodeToKeysym(
-                    self.display,
-                    ev.keycode as u8,
-                    ((ev.state >> 13) & 3) as c_int,
-                    (ev.state & 1) as c_int,
-                )
-            } as u32;
-            self.keyboard.text(shifted)
+            self.keyboard.text(typed_sym as u32)
         } else {
             return;
         };
