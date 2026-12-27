@@ -167,7 +167,8 @@ impl Cx {
     /// the pass. The reference is the pass's root window's own main list —
     /// not the global cycle — so a window that did not redraw this cycle
     /// keeps its time-animated child passes alive (multi-window), while a
-    /// child left behind by a window that DID redraw is stale. Window passes
+    /// child left behind by a window that DID redraw is stale, unless the
+    /// list that attached it is still on screen (a cached view). Window passes
     /// are live while their window is open; parentless passes compare against the current cycle.
     /// Explicit `repaint_pass` users are untouched: this gates only the time
     /// repaint, and dirty propagation to parents is unchanged.
@@ -196,7 +197,15 @@ impl Cx {
             }
             _ => self.redraw_id,
         };
-        self.draw_lists[list_id].redraw_id >= reference
+        if self.draw_lists[list_id].redraw_id >= reference {
+            return true;
+        }
+        let (CxDrawPassParent::DrawPass(parent), Some((attached_by, _))) = (&pass.parent, pass.attached_by) else {
+            return false;
+        };
+        self.draw_lists.checked_index(attached_by).and_then(|list| list.draw_pass_id)
+            .is_some_and(|id| self.attached_draw_lists(id).contains(&attached_by))
+            && self.pass_live_for_time_repaint(*parent)
     }
 
     /// `frame_time` is the flip, tick or moment this repaint is for, in the clock the backend runs `time_fps`
