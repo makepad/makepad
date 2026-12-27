@@ -78,6 +78,8 @@ pub struct Tessellator {
     pub(crate) path_fill_rule: Option<crate::path::FillRule>,
     /// Maximum flattened vertices permitted (0 = `DEFAULT_MAX_PATH_VERTICES`).
     max_path_vertices: usize,
+    /// Tolerance of the last `flatten()`, which the arcs of round joins use too.
+    tess_tol: f32,
 }
 
 impl Tessellator {
@@ -154,6 +156,7 @@ impl Tessellator {
         self.path_fill_rule = path.fill_rule;
         let dist_tol = 0.01f32;
         let tess_tol = if tess_tol.is_finite() && tess_tol > 1e-6 { tess_tol } else { 0.25 };
+        self.tess_tol = tess_tol;
         let cap = self.max_path_vertices();
 
         for cmd in &path.cmds {
