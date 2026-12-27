@@ -15068,21 +15068,21 @@ impl ::core::ops::BitOr for MFBYTESTREAM_SEEK_ORIGIN { type Output = Self; fn bi
 impl ::core::ops::BitAnd for MFBYTESTREAM_SEEK_ORIGIN { type Output = Self; fn bitand(self, rhs: Self) -> Self { Self(self.0 & rhs.0) } }
 impl ::core::ops::BitXor for MFBYTESTREAM_SEEK_ORIGIN { type Output = Self; fn bitxor(self, rhs: Self) -> Self { Self(self.0 ^ rhs.0) } }
 impl ::core::ops::Not for MFBYTESTREAM_SEEK_ORIGIN { type Output = Self; fn not(self) -> Self { Self(!self.0) } }
-mod import_MFCreateAttributes { #[link(name = "MFPlat", kind = "raw-dylib")] extern "system" { #[link_name = "MFCreateAttributes"] pub fn call(ppMFAttributes: *mut *mut ::core::ffi::c_void,cInitialSize: u32) -> crate::core::HRESULT; } }
+mod import_MFCreateAttributes { static EXPORT: crate::core::DelayedExport = crate::core::DelayedExport::new("MFPlat.dll", c"MFCreateAttributes"); pub unsafe extern "system" fn call(ppMFAttributes: *mut *mut ::core::ffi::c_void,cInitialSize: u32) -> crate::core::HRESULT { match EXPORT.get() { Ok(call__) => ::core::mem::transmute::<_, unsafe extern "system" fn(ppMFAttributes: *mut *mut ::core::ffi::c_void,cInitialSize: u32) -> crate::core::HRESULT>(call__)(ppMFAttributes,cInitialSize), Err(hr__) => hr__ } } }
 pub use import_MFCreateAttributes::call as MFCreateAttributes_raw;
 #[inline]
 pub unsafe fn MFCreateAttributes(ppMFAttributes: *mut Option<crate::Win32::Media::MediaFoundation::IMFAttributes>,cInitialSize: u32) -> Result<(), crate::core::HRESULT> {
 let hr__ = import_MFCreateAttributes::call(ppMFAttributes as _,cInitialSize); hr__.ok()?;
 Ok(())
 }
-mod import_MFCreateDXGIDeviceManager { #[link(name = "MFPlat", kind = "raw-dylib")] extern "system" { #[link_name = "MFCreateDXGIDeviceManager"] pub fn call(resetToken: *mut u32,ppDeviceManager: *mut *mut ::core::ffi::c_void) -> crate::core::HRESULT; } }
+mod import_MFCreateDXGIDeviceManager { static EXPORT: crate::core::DelayedExport = crate::core::DelayedExport::new("MFPlat.dll", c"MFCreateDXGIDeviceManager"); pub unsafe extern "system" fn call(resetToken: *mut u32,ppDeviceManager: *mut *mut ::core::ffi::c_void) -> crate::core::HRESULT { match EXPORT.get() { Ok(call__) => ::core::mem::transmute::<_, unsafe extern "system" fn(resetToken: *mut u32,ppDeviceManager: *mut *mut ::core::ffi::c_void) -> crate::core::HRESULT>(call__)(resetToken,ppDeviceManager), Err(hr__) => hr__ } } }
 pub use import_MFCreateDXGIDeviceManager::call as MFCreateDXGIDeviceManager_raw;
 #[inline]
 pub unsafe fn MFCreateDXGIDeviceManager(resetToken: *mut u32,ppDeviceManager: *mut Option<crate::Win32::Media::MediaFoundation::IMFDXGIDeviceManager>) -> Result<(), crate::core::HRESULT> {
 let hr__ = import_MFCreateDXGIDeviceManager::call(resetToken,ppDeviceManager as _); hr__.ok()?;
 Ok(())
 }
-mod import_MFCreateDXGISurfaceBuffer { #[link(name = "MFPlat", kind = "raw-dylib")] extern "system" { #[link_name = "MFCreateDXGISurfaceBuffer"] pub fn call(riid: *const crate::core::GUID,punkSurface: *mut ::core::ffi::c_void,uSubresourceIndex: u32,fBottomUpWhenLinear: crate::core::BOOL,ppBuffer: *mut *mut ::core::ffi::c_void) -> crate::core::HRESULT; } }
+mod import_MFCreateDXGISurfaceBuffer { static EXPORT: crate::core::DelayedExport = crate::core::DelayedExport::new("MFPlat.dll", c"MFCreateDXGISurfaceBuffer"); pub unsafe extern "system" fn call(riid: *const crate::core::GUID,punkSurface: *mut ::core::ffi::c_void,uSubresourceIndex: u32,fBottomUpWhenLinear: crate::core::BOOL,ppBuffer: *mut *mut ::core::ffi::c_void) -> crate::core::HRESULT { match EXPORT.get() { Ok(call__) => ::core::mem::transmute::<_, unsafe extern "system" fn(riid: *const crate::core::GUID,punkSurface: *mut ::core::ffi::c_void,uSubresourceIndex: u32,fBottomUpWhenLinear: crate::core::BOOL,ppBuffer: *mut *mut ::core::ffi::c_void) -> crate::core::HRESULT>(call__)(riid,punkSurface,uSubresourceIndex,fBottomUpWhenLinear,ppBuffer), Err(hr__) => hr__ } } }
 pub use import_MFCreateDXGISurfaceBuffer::call as MFCreateDXGISurfaceBuffer_raw;
 #[inline]
 pub unsafe fn MFCreateDXGISurfaceBuffer(riid: *const crate::core::GUID,punkSurface: &crate::Win32::System::Com::IUnknown,uSubresourceIndex: u32,fBottomUpWhenLinear: bool) -> Result<crate::Win32::Media::MediaFoundation::IMFMediaBuffer, crate::core::HRESULT> {
@@ -15090,7 +15090,7 @@ let mut result__ = ::core::mem::zeroed();
 let hr__ = import_MFCreateDXGISurfaceBuffer::call(riid,punkSurface.as_raw(),uSubresourceIndex,crate::core::BOOL(fBottomUpWhenLinear as i32),&mut result__); hr__.ok()?;
 crate::Win32::Media::MediaFoundation::IMFMediaBuffer::from_raw(result__)
 }
-mod import_MFCreateMFByteStreamOnStream { #[link(name = "MFPlat", kind = "raw-dylib")] extern "system" { #[link_name = "MFCreateMFByteStreamOnStream"] pub fn call(pStream: *mut ::core::ffi::c_void,ppByteStream: *mut *mut ::core::ffi::c_void) -> crate::core::HRESULT; } }
+mod import_MFCreateMFByteStreamOnStream { static EXPORT: crate::core::DelayedExport = crate::core::DelayedExport::new("MFPlat.dll", c"MFCreateMFByteStreamOnStream"); pub unsafe extern "system" fn call(pStream: *mut ::core::ffi::c_void,ppByteStream: *mut *mut ::core::ffi::c_void) -> crate::core::HRESULT { match EXPORT.get() { Ok(call__) => ::core::mem::transmute::<_, unsafe extern "system" fn(pStream: *mut ::core::ffi::c_void,ppByteStream: *mut *mut ::core::ffi::c_void) -> crate::core::HRESULT>(call__)(pStream,ppByteStream), Err(hr__) => hr__ } } }
 pub use import_MFCreateMFByteStreamOnStream::call as MFCreateMFByteStreamOnStream_raw;
 #[inline]
 pub unsafe fn MFCreateMFByteStreamOnStream(pStream: &crate::Win32::System::Com::IStream) -> Result<crate::Win32::Media::MediaFoundation::IMFByteStream, crate::core::HRESULT> {
@@ -15098,7 +15098,7 @@ let mut result__ = ::core::mem::zeroed();
 let hr__ = import_MFCreateMFByteStreamOnStream::call(pStream.as_raw(),&mut result__); hr__.ok()?;
 crate::Win32::Media::MediaFoundation::IMFByteStream::from_raw(result__)
 }
-mod import_MFCreateMediaType { #[link(name = "MFPlat", kind = "raw-dylib")] extern "system" { #[link_name = "MFCreateMediaType"] pub fn call(ppMFType: *mut *mut ::core::ffi::c_void) -> crate::core::HRESULT; } }
+mod import_MFCreateMediaType { static EXPORT: crate::core::DelayedExport = crate::core::DelayedExport::new("MFPlat.dll", c"MFCreateMediaType"); pub unsafe extern "system" fn call(ppMFType: *mut *mut ::core::ffi::c_void) -> crate::core::HRESULT { match EXPORT.get() { Ok(call__) => ::core::mem::transmute::<_, unsafe extern "system" fn(ppMFType: *mut *mut ::core::ffi::c_void) -> crate::core::HRESULT>(call__)(ppMFType), Err(hr__) => hr__ } } }
 pub use import_MFCreateMediaType::call as MFCreateMediaType_raw;
 #[inline]
 pub unsafe fn MFCreateMediaType() -> Result<crate::Win32::Media::MediaFoundation::IMFMediaType, crate::core::HRESULT> {
@@ -15106,7 +15106,7 @@ let mut result__ = ::core::mem::zeroed();
 let hr__ = import_MFCreateMediaType::call(&mut result__); hr__.ok()?;
 crate::Win32::Media::MediaFoundation::IMFMediaType::from_raw(result__)
 }
-mod import_MFCreateMemoryBuffer { #[link(name = "MFPlat", kind = "raw-dylib")] extern "system" { #[link_name = "MFCreateMemoryBuffer"] pub fn call(cbMaxLength: u32,ppBuffer: *mut *mut ::core::ffi::c_void) -> crate::core::HRESULT; } }
+mod import_MFCreateMemoryBuffer { static EXPORT: crate::core::DelayedExport = crate::core::DelayedExport::new("MFPlat.dll", c"MFCreateMemoryBuffer"); pub unsafe extern "system" fn call(cbMaxLength: u32,ppBuffer: *mut *mut ::core::ffi::c_void) -> crate::core::HRESULT { match EXPORT.get() { Ok(call__) => ::core::mem::transmute::<_, unsafe extern "system" fn(cbMaxLength: u32,ppBuffer: *mut *mut ::core::ffi::c_void) -> crate::core::HRESULT>(call__)(cbMaxLength,ppBuffer), Err(hr__) => hr__ } } }
 pub use import_MFCreateMemoryBuffer::call as MFCreateMemoryBuffer_raw;
 #[inline]
 pub unsafe fn MFCreateMemoryBuffer(cbMaxLength: u32) -> Result<crate::Win32::Media::MediaFoundation::IMFMediaBuffer, crate::core::HRESULT> {
@@ -15114,7 +15114,7 @@ let mut result__ = ::core::mem::zeroed();
 let hr__ = import_MFCreateMemoryBuffer::call(cbMaxLength,&mut result__); hr__.ok()?;
 crate::Win32::Media::MediaFoundation::IMFMediaBuffer::from_raw(result__)
 }
-mod import_MFCreateSample { #[link(name = "MFPlat", kind = "raw-dylib")] extern "system" { #[link_name = "MFCreateSample"] pub fn call(ppIMFSample: *mut *mut ::core::ffi::c_void) -> crate::core::HRESULT; } }
+mod import_MFCreateSample { static EXPORT: crate::core::DelayedExport = crate::core::DelayedExport::new("MFPlat.dll", c"MFCreateSample"); pub unsafe extern "system" fn call(ppIMFSample: *mut *mut ::core::ffi::c_void) -> crate::core::HRESULT { match EXPORT.get() { Ok(call__) => ::core::mem::transmute::<_, unsafe extern "system" fn(ppIMFSample: *mut *mut ::core::ffi::c_void) -> crate::core::HRESULT>(call__)(ppIMFSample), Err(hr__) => hr__ } } }
 pub use import_MFCreateSample::call as MFCreateSample_raw;
 #[inline]
 pub unsafe fn MFCreateSample() -> Result<crate::Win32::Media::MediaFoundation::IMFSample, crate::core::HRESULT> {
@@ -15122,7 +15122,7 @@ let mut result__ = ::core::mem::zeroed();
 let hr__ = import_MFCreateSample::call(&mut result__); hr__.ok()?;
 crate::Win32::Media::MediaFoundation::IMFSample::from_raw(result__)
 }
-mod import_MFCreateSinkWriterFromURL { #[link(name = "MFReadWrite", kind = "raw-dylib")] extern "system" { #[link_name = "MFCreateSinkWriterFromURL"] pub fn call(pwszOutputURL: crate::core::PCWSTR,pByteStream: *mut ::core::ffi::c_void,pAttributes: *mut ::core::ffi::c_void,ppSinkWriter: *mut *mut ::core::ffi::c_void) -> crate::core::HRESULT; } }
+mod import_MFCreateSinkWriterFromURL { static EXPORT: crate::core::DelayedExport = crate::core::DelayedExport::new("MFReadWrite.dll", c"MFCreateSinkWriterFromURL"); pub unsafe extern "system" fn call(pwszOutputURL: crate::core::PCWSTR,pByteStream: *mut ::core::ffi::c_void,pAttributes: *mut ::core::ffi::c_void,ppSinkWriter: *mut *mut ::core::ffi::c_void) -> crate::core::HRESULT { match EXPORT.get() { Ok(call__) => ::core::mem::transmute::<_, unsafe extern "system" fn(pwszOutputURL: crate::core::PCWSTR,pByteStream: *mut ::core::ffi::c_void,pAttributes: *mut ::core::ffi::c_void,ppSinkWriter: *mut *mut ::core::ffi::c_void) -> crate::core::HRESULT>(call__)(pwszOutputURL,pByteStream,pAttributes,ppSinkWriter), Err(hr__) => hr__ } } }
 pub use import_MFCreateSinkWriterFromURL::call as MFCreateSinkWriterFromURL_raw;
 #[inline]
 pub unsafe fn MFCreateSinkWriterFromURL(pwszOutputURL: Option<crate::core::PCWSTR>,pByteStream: Option<&crate::Win32::Media::MediaFoundation::IMFByteStream>,pAttributes: Option<&crate::Win32::Media::MediaFoundation::IMFAttributes>) -> Result<crate::Win32::Media::MediaFoundation::IMFSinkWriter, crate::core::HRESULT> {
@@ -15130,7 +15130,7 @@ let mut result__ = ::core::mem::zeroed();
 let hr__ = import_MFCreateSinkWriterFromURL::call(pwszOutputURL.unwrap_or(unsafe { ::core::mem::zeroed() }),match pByteStream { Some(v) => v.as_raw(), None => ::core::ptr::null_mut() },match pAttributes { Some(v) => v.as_raw(), None => ::core::ptr::null_mut() },&mut result__); hr__.ok()?;
 crate::Win32::Media::MediaFoundation::IMFSinkWriter::from_raw(result__)
 }
-mod import_MFCreateSourceReaderFromByteStream { #[link(name = "MFReadWrite", kind = "raw-dylib")] extern "system" { #[link_name = "MFCreateSourceReaderFromByteStream"] pub fn call(pByteStream: *mut ::core::ffi::c_void,pAttributes: *mut ::core::ffi::c_void,ppSourceReader: *mut *mut ::core::ffi::c_void) -> crate::core::HRESULT; } }
+mod import_MFCreateSourceReaderFromByteStream { static EXPORT: crate::core::DelayedExport = crate::core::DelayedExport::new("MFReadWrite.dll", c"MFCreateSourceReaderFromByteStream"); pub unsafe extern "system" fn call(pByteStream: *mut ::core::ffi::c_void,pAttributes: *mut ::core::ffi::c_void,ppSourceReader: *mut *mut ::core::ffi::c_void) -> crate::core::HRESULT { match EXPORT.get() { Ok(call__) => ::core::mem::transmute::<_, unsafe extern "system" fn(pByteStream: *mut ::core::ffi::c_void,pAttributes: *mut ::core::ffi::c_void,ppSourceReader: *mut *mut ::core::ffi::c_void) -> crate::core::HRESULT>(call__)(pByteStream,pAttributes,ppSourceReader), Err(hr__) => hr__ } } }
 pub use import_MFCreateSourceReaderFromByteStream::call as MFCreateSourceReaderFromByteStream_raw;
 #[inline]
 pub unsafe fn MFCreateSourceReaderFromByteStream(pByteStream: &crate::Win32::Media::MediaFoundation::IMFByteStream,pAttributes: Option<&crate::Win32::Media::MediaFoundation::IMFAttributes>) -> Result<crate::Win32::Media::MediaFoundation::IMFSourceReader, crate::core::HRESULT> {
@@ -15138,7 +15138,7 @@ let mut result__ = ::core::mem::zeroed();
 let hr__ = import_MFCreateSourceReaderFromByteStream::call(pByteStream.as_raw(),match pAttributes { Some(v) => v.as_raw(), None => ::core::ptr::null_mut() },&mut result__); hr__.ok()?;
 crate::Win32::Media::MediaFoundation::IMFSourceReader::from_raw(result__)
 }
-mod import_MFCreateSourceReaderFromMediaSource { #[link(name = "MFReadWrite", kind = "raw-dylib")] extern "system" { #[link_name = "MFCreateSourceReaderFromMediaSource"] pub fn call(pMediaSource: *mut ::core::ffi::c_void,pAttributes: *mut ::core::ffi::c_void,ppSourceReader: *mut *mut ::core::ffi::c_void) -> crate::core::HRESULT; } }
+mod import_MFCreateSourceReaderFromMediaSource { static EXPORT: crate::core::DelayedExport = crate::core::DelayedExport::new("MFReadWrite.dll", c"MFCreateSourceReaderFromMediaSource"); pub unsafe extern "system" fn call(pMediaSource: *mut ::core::ffi::c_void,pAttributes: *mut ::core::ffi::c_void,ppSourceReader: *mut *mut ::core::ffi::c_void) -> crate::core::HRESULT { match EXPORT.get() { Ok(call__) => ::core::mem::transmute::<_, unsafe extern "system" fn(pMediaSource: *mut ::core::ffi::c_void,pAttributes: *mut ::core::ffi::c_void,ppSourceReader: *mut *mut ::core::ffi::c_void) -> crate::core::HRESULT>(call__)(pMediaSource,pAttributes,ppSourceReader), Err(hr__) => hr__ } } }
 pub use import_MFCreateSourceReaderFromMediaSource::call as MFCreateSourceReaderFromMediaSource_raw;
 #[inline]
 pub unsafe fn MFCreateSourceReaderFromMediaSource(pMediaSource: &crate::Win32::Media::MediaFoundation::IMFMediaSource,pAttributes: Option<&crate::Win32::Media::MediaFoundation::IMFAttributes>) -> Result<crate::Win32::Media::MediaFoundation::IMFSourceReader, crate::core::HRESULT> {
@@ -15146,7 +15146,7 @@ let mut result__ = ::core::mem::zeroed();
 let hr__ = import_MFCreateSourceReaderFromMediaSource::call(pMediaSource.as_raw(),match pAttributes { Some(v) => v.as_raw(), None => ::core::ptr::null_mut() },&mut result__); hr__.ok()?;
 crate::Win32::Media::MediaFoundation::IMFSourceReader::from_raw(result__)
 }
-mod import_MFCreateSourceReaderFromURL { #[link(name = "MFReadWrite", kind = "raw-dylib")] extern "system" { #[link_name = "MFCreateSourceReaderFromURL"] pub fn call(pwszURL: crate::core::PCWSTR,pAttributes: *mut ::core::ffi::c_void,ppSourceReader: *mut *mut ::core::ffi::c_void) -> crate::core::HRESULT; } }
+mod import_MFCreateSourceReaderFromURL { static EXPORT: crate::core::DelayedExport = crate::core::DelayedExport::new("MFReadWrite.dll", c"MFCreateSourceReaderFromURL"); pub unsafe extern "system" fn call(pwszURL: crate::core::PCWSTR,pAttributes: *mut ::core::ffi::c_void,ppSourceReader: *mut *mut ::core::ffi::c_void) -> crate::core::HRESULT { match EXPORT.get() { Ok(call__) => ::core::mem::transmute::<_, unsafe extern "system" fn(pwszURL: crate::core::PCWSTR,pAttributes: *mut ::core::ffi::c_void,ppSourceReader: *mut *mut ::core::ffi::c_void) -> crate::core::HRESULT>(call__)(pwszURL,pAttributes,ppSourceReader), Err(hr__) => hr__ } } }
 pub use import_MFCreateSourceReaderFromURL::call as MFCreateSourceReaderFromURL_raw;
 #[inline]
 pub unsafe fn MFCreateSourceReaderFromURL(pwszURL: crate::core::PCWSTR,pAttributes: Option<&crate::Win32::Media::MediaFoundation::IMFAttributes>) -> Result<crate::Win32::Media::MediaFoundation::IMFSourceReader, crate::core::HRESULT> {
@@ -15154,7 +15154,7 @@ let mut result__ = ::core::mem::zeroed();
 let hr__ = import_MFCreateSourceReaderFromURL::call(pwszURL,match pAttributes { Some(v) => v.as_raw(), None => ::core::ptr::null_mut() },&mut result__); hr__.ok()?;
 crate::Win32::Media::MediaFoundation::IMFSourceReader::from_raw(result__)
 }
-mod import_MFEnumDeviceSources { #[link(name = "MF", kind = "raw-dylib")] extern "system" { #[link_name = "MFEnumDeviceSources"] pub fn call(pAttributes: *mut ::core::ffi::c_void,pppSourceActivate: *mut *mut *mut ::core::ffi::c_void,pcSourceActivate: *mut u32) -> crate::core::HRESULT; } }
+mod import_MFEnumDeviceSources { static EXPORT: crate::core::DelayedExport = crate::core::DelayedExport::new("MF.dll", c"MFEnumDeviceSources"); pub unsafe extern "system" fn call(pAttributes: *mut ::core::ffi::c_void,pppSourceActivate: *mut *mut *mut ::core::ffi::c_void,pcSourceActivate: *mut u32) -> crate::core::HRESULT { match EXPORT.get() { Ok(call__) => ::core::mem::transmute::<_, unsafe extern "system" fn(pAttributes: *mut ::core::ffi::c_void,pppSourceActivate: *mut *mut *mut ::core::ffi::c_void,pcSourceActivate: *mut u32) -> crate::core::HRESULT>(call__)(pAttributes,pppSourceActivate,pcSourceActivate), Err(hr__) => hr__ } } }
 pub use import_MFEnumDeviceSources::call as MFEnumDeviceSources_raw;
 #[inline]
 pub unsafe fn MFEnumDeviceSources(pAttributes: &crate::Win32::Media::MediaFoundation::IMFAttributes,pppSourceActivate: *mut *mut *mut ::core::ffi::c_void,pcSourceActivate: *mut u32) -> Result<(), crate::core::HRESULT> {
@@ -15178,21 +15178,21 @@ impl ::core::ops::Not for MFNominalRange { type Output = Self; fn not(self) -> S
 pub const MFNominalRange_0_255: crate::Win32::Media::MediaFoundation::MFNominalRange = crate::Win32::Media::MediaFoundation::MFNominalRange(1i64 as _);
 pub const MFNominalRange_16_235: crate::Win32::Media::MediaFoundation::MFNominalRange = crate::Win32::Media::MediaFoundation::MFNominalRange(2i64 as _);
 pub const MFSTARTUP_FULL: u32 = 0;
-mod import_MFShutdown { #[link(name = "MFPlat", kind = "raw-dylib")] extern "system" { #[link_name = "MFShutdown"] pub fn call() -> crate::core::HRESULT; } }
+mod import_MFShutdown { static EXPORT: crate::core::DelayedExport = crate::core::DelayedExport::new("MFPlat.dll", c"MFShutdown"); pub unsafe extern "system" fn call() -> crate::core::HRESULT { match EXPORT.get() { Ok(call__) => ::core::mem::transmute::<_, unsafe extern "system" fn() -> crate::core::HRESULT>(call__)(), Err(hr__) => hr__ } } }
 pub use import_MFShutdown::call as MFShutdown_raw;
 #[inline]
 pub unsafe fn MFShutdown() -> Result<(), crate::core::HRESULT> {
 let hr__ = import_MFShutdown::call(); hr__.ok()?;
 Ok(())
 }
-mod import_MFStartup { #[link(name = "MFPlat", kind = "raw-dylib")] extern "system" { #[link_name = "MFStartup"] pub fn call(Version: u32,dwFlags: u32) -> crate::core::HRESULT; } }
+mod import_MFStartup { static EXPORT: crate::core::DelayedExport = crate::core::DelayedExport::new("MFPlat.dll", c"MFStartup"); pub unsafe extern "system" fn call(Version: u32,dwFlags: u32) -> crate::core::HRESULT { match EXPORT.get() { Ok(call__) => ::core::mem::transmute::<_, unsafe extern "system" fn(Version: u32,dwFlags: u32) -> crate::core::HRESULT>(call__)(Version,dwFlags), Err(hr__) => hr__ } } }
 pub use import_MFStartup::call as MFStartup_raw;
 #[inline]
 pub unsafe fn MFStartup(Version: u32,dwFlags: u32) -> Result<(), crate::core::HRESULT> {
 let hr__ = import_MFStartup::call(Version,dwFlags); hr__.ok()?;
 Ok(())
 }
-mod import_MFTEnumEx { #[link(name = "MFPlat", kind = "raw-dylib")] extern "system" { #[link_name = "MFTEnumEx"] pub fn call(guidCategory: crate::core::GUID,Flags: u32,pInputType: *const crate::Win32::Media::MediaFoundation::MFT_REGISTER_TYPE_INFO,pOutputType: *const crate::Win32::Media::MediaFoundation::MFT_REGISTER_TYPE_INFO,pppMFTActivate: *mut *mut *mut ::core::ffi::c_void,pnumMFTActivate: *mut u32) -> crate::core::HRESULT; } }
+mod import_MFTEnumEx { static EXPORT: crate::core::DelayedExport = crate::core::DelayedExport::new("MFPlat.dll", c"MFTEnumEx"); pub unsafe extern "system" fn call(guidCategory: crate::core::GUID,Flags: u32,pInputType: *const crate::Win32::Media::MediaFoundation::MFT_REGISTER_TYPE_INFO,pOutputType: *const crate::Win32::Media::MediaFoundation::MFT_REGISTER_TYPE_INFO,pppMFTActivate: *mut *mut *mut ::core::ffi::c_void,pnumMFTActivate: *mut u32) -> crate::core::HRESULT { match EXPORT.get() { Ok(call__) => ::core::mem::transmute::<_, unsafe extern "system" fn(guidCategory: crate::core::GUID,Flags: u32,pInputType: *const crate::Win32::Media::MediaFoundation::MFT_REGISTER_TYPE_INFO,pOutputType: *const crate::Win32::Media::MediaFoundation::MFT_REGISTER_TYPE_INFO,pppMFTActivate: *mut *mut *mut ::core::ffi::c_void,pnumMFTActivate: *mut u32) -> crate::core::HRESULT>(call__)(guidCategory,Flags,pInputType,pOutputType,pppMFTActivate,pnumMFTActivate), Err(hr__) => hr__ } } }
 pub use import_MFTEnumEx::call as MFTEnumEx_raw;
 #[inline]
 pub unsafe fn MFTEnumEx(guidCategory: crate::core::GUID,Flags: crate::Win32::Media::MediaFoundation::MFT_ENUM_FLAG,pInputType: Option<*const crate::Win32::Media::MediaFoundation::MFT_REGISTER_TYPE_INFO>,pOutputType: Option<*const crate::Win32::Media::MediaFoundation::MFT_REGISTER_TYPE_INFO>,pppMFTActivate: *mut *mut *mut ::core::ffi::c_void,pnumMFTActivate: *mut u32) -> Result<(), crate::core::HRESULT> {
