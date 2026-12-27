@@ -214,6 +214,10 @@ impl ScriptHook for DrawVars {
                 self.fill_dyn_uniforms(cx, heap, io_self, shallow);
                 if let Some(pending) = overrides { pending.replay(self, cx); }
             }
+        } else if apply.is_default() {
+            if let (Some(obj), Some(pending)) = (value.as_object(), self.shader_default.as_mut().and_then(|s| s.pending.as_mut())) {
+                pending.default_states.push(vm.new_object_ref(obj));
+            }
         }
         // Update areas for animated properties only
         if apply.is_animate() || apply.is_eval() {
@@ -303,6 +307,8 @@ pub struct DrawShaderSource {
 
 #[derive(Clone, Default)]
 struct PendingShader {
+    /// What `Apply::Default` handed out since the last full apply, in order.
+    default_states: Vec<ScriptObjectRef>,
     uniforms: Vec<(LiveId, Vec<f32>)>,
     instances: Vec<(LiveId, Vec<f32>)>,
 }
@@ -370,8 +376,10 @@ impl DrawVars {
         if self.draw_shader_id.is_some() {
             let (mut host, heap) = vm.host_heap();
             let cx = host.cx_mut();
-            self.fill_dyn_instances(cx, heap, obj, false);
-            self.fill_dyn_uniforms(cx, heap, obj, false);
+            for obj in std::iter::once(obj).chain(pending.default_states.iter().map(|state| state.as_object())) {
+                self.fill_dyn_instances(cx, heap, obj, false);
+                self.fill_dyn_uniforms(cx, heap, obj, false);
+            }
             pending.replay(self, cx);
         }
         if !keep_default { self.shader_default = None; }
@@ -506,7 +514,7 @@ impl DrawVars {
         }
         src.default_ty = default_ty;
         if defer {
-            src.pending.get_or_insert_with(PendingShader::default);
+            src.pending.get_or_insert_with(PendingShader::default).default_states.clear();
         }
     }
 
@@ -916,11 +924,12 @@ impl DrawVars {
             }
         } else if let Some(src) = self.shader_default.as_ref() {
             let Some(pending) = &src.pending else { return };
-            let obj = src.object.as_object();
             cx.with_vm_of_heap(src.object.heap_key(), &mut |vm| {
-                let v = Self::extract_shader_io_value(vm.heap(), obj, uniform, SHADER_IO_DYN_UNIFORM, false);
-                if !v.is_nil() && !v.is_err() {
-                    Self::write_value_to_f32_slots(vm.heap(), v, value, 0, value.len(), DrawShaderAttrFormat::Float);
+                for obj in std::iter::once(&src.object).chain(&pending.default_states) {
+                    let v = Self::extract_shader_io_value(vm.heap(), obj.as_object(), uniform, SHADER_IO_DYN_UNIFORM, false);
+                    if !v.is_nil() && !v.is_err() {
+                        Self::write_value_to_f32_slots(vm.heap(), v, value, 0, value.len(), DrawShaderAttrFormat::Float);
+                    }
                 }
             });
             if let Some((_, data)) = pending.uniforms.iter().find(|(id, _)| *id == uniform) {
@@ -995,6 +1004,8 @@ impl DrawVars {
                     }
                 }
             }
+        } else {
+            self.set_uniform(cx, id, value);
         }
     }
 
@@ -1080,8 +1091,8 @@ impl DrawVars {
     /// them) can move its camera between redraws with this: the standing
     /// buffers re-present under fresh uniforms — nothing is rebuilt.
     pub fn set_uniform_on_draw_list(&mut self, cx: &mut Cx, list: Area, id: LiveId, value: &[f32]) {
-        let Some(draw_shader_id) = self.draw_shader_id else { return };
         let Some(draw_list_id) = list.draw_list_id() else { return };
+        let Some(draw_shader_id) = self.draw_shader_id else { return self.set_uniform(cx, id, value) };
         let sh = &cx.draw_shaders[draw_shader_id.index];
         self.fit_dyn_uniforms(sh.mapping.dyn_uniforms.total_slots);
         let Some(input) = sh.mapping.dyn_uniforms.find(id) else { return };
