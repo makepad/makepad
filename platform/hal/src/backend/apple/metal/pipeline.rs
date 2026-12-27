@@ -3,7 +3,7 @@
 //! `MetalMrtPipeline`, `describe_mrt_attachments`); the shader compiler (Cx side) made the MSL,
 //! nothing is composed here.
 
-use super::device::{Device, Done, Mailbox};
+use super::device::{CompileSlot, Device, Done, Mailbox};
 use super::resources::{mtl_format, MtlFmt};
 use crate::types::*;
 use makepad_apple_sys::*;
@@ -668,7 +668,7 @@ pub(super) fn create(
     let device = RcObjcId::from_unowned(NonNull::new(dev.device).expect("device"));
     let job = state.clone();
     let precise = desc.flags & pipeline_flags::PRECISE != 0;
-    dev.compile(Box::new(move || compile(device, job, precise)));
+    dev.compiles.push(Arc::as_ptr(&state) as usize, Box::new(move |slot| compile(device, job, precise, slot)));
     state
 }
 
@@ -762,7 +762,9 @@ pub fn compile_msl(source: &str) -> Result<(), String> {
 /// The line a precise-math MSL source starts with (`shader_ir_metal`).
 const PRECISE_PRAGMA: &str = "#pragma clang fp contract(off)";
 
-fn compile(device: RcObjcId, ready: Arc<PipeState>, precise: bool) {
+/// Compiles the library and the base state; `slot` goes back to the device's queue once both
+/// are done, or the compile failed.
+fn compile(device: RcObjcId, ready: Arc<PipeState>, precise: bool, slot: Arc<CompileSlot>) {
     if ready.blend_add && ready.can_blend {
         if let Some(error) = add_blend_error(&ready.declared, ready.written) {
             ready.failure(error);
@@ -777,6 +779,7 @@ fn compile(device: RcObjcId, ready: Arc<PipeState>, precise: bool) {
         if library == nil {
             let description = library_errors(describe_error(error, "Metal returned no library"));
             ready.failure(format!("{description}\n{callback_source}"));
+            slot.release();
             return;
         }
         let pool: ObjcId = unsafe { msg_send![class!(NSAutoreleasePool), new] };
@@ -795,6 +798,7 @@ fn compile(device: RcObjcId, ready: Arc<PipeState>, precise: bool) {
                 ready.render_state.as_ref(),
             );
             let ready = ready.clone();
+            let slot = slot.clone();
             let completion = objc_block!(move |pipeline: ObjcId, error: ObjcId| {
                 ready.settle(match NonNull::new(pipeline) {
                     Some(p) => Ok(RcObjcId::from_unowned(p)),
@@ -802,12 +806,14 @@ fn compile(device: RcObjcId, ready: Arc<PipeState>, precise: bool) {
                         format!("blend_op: @Add requires Metal color attachment blending for {:?}: {}", ready.declared, describe_error(error, "Metal returned no pipeline"))
                     } else { describe_error(error, "Metal returned no pipeline") }),
                 });
+                slot.release();
             });
             unsafe {
                 let _: () = msg_send![callback_device.as_id(), newRenderPipelineStateWithDescriptor: descriptor.as_id() completionHandler: &completion];
             }
         } else {
             ready.failure("Metal library is missing vertex_main or fragment_main".into());
+            slot.release();
         }
         unsafe {
             let _: () = msg_send![pool, release];
