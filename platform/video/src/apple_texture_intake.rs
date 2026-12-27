@@ -23,7 +23,6 @@ extern "C" {
 extern "C" {
     fn VTPixelTransferSessionCreate(allocator: *const c_void, session_out: *mut *mut c_void) -> i32;
     fn VTPixelTransferSessionTransferImage(session: *mut c_void, source: CVPixelBufferRef, destination: CVPixelBufferRef) -> i32;
-    fn VTPixelTransferSessionInvalidate(session: *mut c_void);
 }
 
 const MTL_PIXEL_FORMAT_BGRA8_UNORM: u64 = 80;
@@ -393,7 +392,7 @@ impl Drop for TextureIntake {
             if !self.staging.is_null() {
                 let () = msg_send![self.staging, release];
             }
-            VTPixelTransferSessionInvalidate(self.transfer);
+            // This ends the session too. An app that links `VTPixelTransferSessionInvalidate` can't start before iOS 16.
             CFRelease(self.transfer as *const c_void);
             let () = msg_send![self.queue, release];
             let () = msg_send![self.device, release];

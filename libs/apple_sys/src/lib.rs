@@ -810,12 +810,6 @@ extern "C" {
     pub static kVTCompressionPropertyKey_MaximizePowerEfficiency: CFStringRef;
     /// A CFArray of byte count, seconds pairs: hard limits on the stream's rate over those windows.
     pub static kVTCompressionPropertyKey_DataRateLimits: CFStringRef;
-    /// macOS 12+: a CFNumber: the highest frame QP; the encoder drops pictures rather than exceed it.
-    pub static kVTCompressionPropertyKey_MaxAllowedFrameQP: CFStringRef;
-    /// A CFBoolean indicating support for per-frame base QP requests.
-    pub static kVTCompressionPropertyKey_SupportsBaseFrameQP: CFStringRef;
-    /// A CFNumber requesting the base QP for this picture.
-    pub static kVTEncodeFrameOptionKey_BaseFrameQP: CFStringRef;
     /// The dictionary of codec atoms hung off a format description, keyed by
     /// atom name (`hvcC` for HEVC).
     pub static kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms: CFStringRef;
@@ -890,10 +884,6 @@ extern "C" {
     // Video file codec seam: hardware-encoder probe (the public API —
     // VTIsHardwareEncodeSupported above is NOT an exported symbol on macOS,
     // see apple_media.rs's dlsym workaround).
-    pub static kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: CFStringRef;
-    /// macOS 11.3+: the encoder's low-latency mode (no frame reordering, a short rate-control
-    /// window), set at session creation.
-    pub static kVTVideoEncoderSpecification_EnableLowLatencyRateControl: CFStringRef;
     pub fn VTCopySupportedPropertyDictionaryForEncoder(
         width: i32,
         height: i32,
