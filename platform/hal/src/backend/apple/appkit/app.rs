@@ -1676,10 +1676,11 @@ unsafe fn nsimage_with_bitmap(w: u32, h: u32, size: NSSize, fill: impl FnOnce(&m
 
 // ------------------------------------------------------------------ frame pacing
 
-/// The app has work for the window: a frame is announced at the next vsync. The display link is
-/// unpaused for it and runs on while frames are asked for; it pauses after `LINK_IDLE` vsyncs
-/// with nothing asked, so an idle app costs nothing.
+/// The app has work for the window: its first frame is announced right away, any other at the
+/// next vsync. The display link is unpaused for it and runs on while frames are asked for; it
+/// pauses after `LINK_IDLE` vsyncs with nothing asked, so an idle app costs nothing.
 fn request_frame(win: &'static Win) {
+    let mut new_link = false;
     unsafe {
         win.want_frame.set(true);
         let mut link = win.link.get();
@@ -1704,6 +1705,7 @@ fn request_frame(win: &'static Win) {
                     let runloop: ObjcId = msg_send![class!(NSRunLoop), mainRunLoop];
                     let () = msg_send![link, addToRunLoop: runloop forMode: NSRunLoopCommonModes];
                     win.link.set(link);
+                    new_link = true;
                 }
             }
         }
@@ -1718,6 +1720,7 @@ fn request_frame(win: &'static Win) {
             if cv_link.is_null() && CVDisplayLinkCreateWithCGDisplay(window_display(win), &mut cv_link) == 0 {
                 CVDisplayLinkSetOutputCallback(cv_link, cv_link_output, &win.cv_tick as *const AtomicBool as *mut c_void);
                 win.cv_link.set(cv_link);
+                new_link = true;
             }
             if !cv_link.is_null() && CVDisplayLinkIsRunning(cv_link) == 0 {
                 CVDisplayLinkStart(cv_link);
@@ -1739,6 +1742,10 @@ fn request_frame(win: &'static Win) {
             let () = msg_send![runloop, addTimer: timer forMode: NSRunLoopCommonModes];
             win.fallback.set(timer);
         }
+    }
+    // A new link takes about 35 ms to tick, and a first frame has none before it to keep in step with.
+    if new_link {
+        deliver_frame(win, crate::clock_ns());
     }
 }
 
