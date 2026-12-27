@@ -34,6 +34,8 @@ pub(crate) struct GlyphWait {
     /// A glyph on its way was looked up outside any list: the next answer redraws everything.
     redraw_all_on_answer: bool,
     pub(crate) presented: HashSet<makepad_hal::Id>,
+    /// The glyphs missing when a window's first frame was first drawn, until that frame goes.
+    pub(crate) first_missing: Option<HashSet<(u32, u32, u32, u32)>>,
     pub(crate) timed_out: bool,
     /// Glyphs the current draw shows blank (reported, answered or not).
     pub(crate) drawn_blank: usize,

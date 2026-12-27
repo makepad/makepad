@@ -1306,6 +1306,7 @@ impl Cx {
             // a partial first frame or a timeout fallback.
             let first_frame = self.windows.id_iter().any(|id| self.hal.window_ready(id)
                 && !self.hal.glyph_wait.presented.contains(&hal_window_id(id)));
+            let mut waits_here = false;
             if self.hal.externally_driven || first_frame {
                 let pending_glyphs = self.hal.glyph_wait.pending.len();
                 // Later glyph waits already hold the gate; only the first frame needs both counts.
@@ -1315,7 +1316,18 @@ impl Cx {
                     self.hal.frames = fb;
                     pending
                 } else { 0 };
-                if pending_glyphs != 0 || pending_pipelines != 0 {
+                let in_place = first_frame && !self.hal.externally_driven;
+                let mut glyphs_hold = pending_glyphs != 0;
+                if in_place {
+                    // A window's own first frame waits for every glyph its first drawing misses. Text drawn since
+                    // then waits only as long as in a later frame: while it keeps changing, some glyph is always missing.
+                    let glyphs = &mut self.hal.glyph_wait;
+                    let first_missing = glyphs.first_missing.get_or_insert_with(|| glyphs.pending.clone());
+                    let now = std::time::Instant::now();
+                    waits_here = glyphs_hold && now < *deadline.get_or_insert(now + GLYPH_WAIT);
+                    glyphs_hold = waits_here || !first_missing.is_disjoint(&glyphs.pending);
+                }
+                if glyphs_hold || pending_pipelines != 0 {
                     // On a launch whose pipeline cache started cold, the Activity's cover explains this wait.
                     // No frame has sent it the app's background color yet, so we send that first, for the screen to match.
                     #[cfg(target_os = "android")]
@@ -1342,8 +1354,8 @@ impl Cx {
                     // Only pipelines are missing: the drawing is whole, so it waits here for them
                     // (one budget per beat) and is not drawn again on every beat until they
                     // answer. An embedder pumps its session's events itself: it keeps the beat's
-                    // return. Glyphs still pending are consumed by a new drawing, as before.
-                    if first_frame && !self.hal.externally_driven && pending_glyphs == 0 {
+                    // return.
+                    if in_place && !glyphs_hold {
                         let end = *pipeline_hold.get_or_insert_with(|| std::time::Instant::now() + FIRST_FRAME_PIPELINE_WAIT);
                         let hold = {
                             let _phase = crate::thread::ui_phase(crate::thread::UiPhase::PipelineUpload);
@@ -1367,11 +1379,13 @@ impl Cx {
                                 FIRST_FRAME_PIPELINE_WAIT.as_millis());
                         }
                     }
-                    self.frame_drawn_again();
-                    self.redraw_all();
-                    return true;
-                }
-                if first_frame {
+                    if !waits_here {
+                        self.frame_drawn_again();
+                        self.redraw_all();
+                        return true;
+                    }
+                } else if first_frame {
+                    self.hal.glyph_wait.first_missing = None;
                     crate::cx::first_frame_hold::passed();
                 }
             }
@@ -1382,7 +1396,7 @@ impl Cx {
                 break;
             }
             let end = *deadline.get_or_insert_with(|| std::time::Instant::now() + GLYPH_WAIT);
-            if std::time::Instant::now() >= end {
+            if !waits_here && std::time::Instant::now() >= end {
                 if !std::mem::replace(&mut self.hal.glyph_wait.timed_out, true) {
                     crate::warning!("hal: presenting after 250 ms with {} glyph requests still pending", self.hal.glyph_wait.pending.len());
                 }
