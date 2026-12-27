@@ -102,7 +102,6 @@ impl<T: AsRef<[u8]>> Reader<T> {
     fn gif(data: T, limits: &Limits) -> Result<Self, ImageError> {
         let mut options = DecodeOptions::new();
         options.set_color_output(ColorOutput::RGBA);
-        options.check_frame_consistency(true);
         let bytes = std::num::NonZeroU64::new(limits.max_decoded_bytes as u64).ok_or(ImageError::EmptyData)?;
         options.set_memory_limit(makepad_gif::MemoryLimit::Bytes(bytes));
         let decoder = options.read_info(Cursor::new(data)).map_err(ImageError::GifDecode)?;
@@ -138,6 +137,11 @@ impl<T: AsRef<[u8]>> Reader<T> {
     fn atlas(mut self, limits: &Limits) -> Result<Decoded, ImageError> {
         let (width, height) = (self.width, self.height);
         let max_frames = limits.max_frames_of(width * height);
+        if let Source::Webp(decoder) = &self.source {
+            if decoder.num_frames() as usize > max_frames {
+                return Err(ImageError::DimensionsTooLarge { width, height });
+            }
+        }
         let mut frames = Vec::new();
         let mut delays = Vec::new();
         while let Some((rgba, seconds)) = self.advance()? {
