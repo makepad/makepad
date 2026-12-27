@@ -50,7 +50,7 @@ public class MakepadNative {
     public native static void surfaceOnKeyDown(int keycode, int meta_state, boolean is_repeat);
     public native static void surfaceOnKeyUp(int keycode, int meta_state);
     public native static void surfaceOnCharacter(int character);
-    public native static void surfaceOnResizeTextIME(int keyboard_height, boolean is_open);
+    public native static void surfaceOnResizeTextIME(int keyboard_height, int full_keyboard_height, boolean is_open);
     public native static void surfaceOnPhysicalKeyboardChanged(boolean connected);
     public native static void surfaceOnSafeAreaInsets(float top, float right, float bottom, float left);
 

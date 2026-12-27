@@ -431,7 +431,7 @@ unsafe extern "system" fn character(_: *mut JNIEnv, _: jclass, code: jint) { boo
     // Enter, Tab, Backspace and Escape reach the app as key events; their control characters are no text
     if let Some(c) = char::from_u32(code as u32).filter(|c| !c.is_control()) { let mut bytes = [0; 4]; let text = c.encode_utf8(&mut bytes); Shared::global().emit(clock_ns(), |q, id| q.text(id, input::text::TYPED, text.as_bytes(), 0)); }
 }
-unsafe extern "system" fn resize_ime(_: *mut JNIEnv, _: jclass, height: jint, open: jboolean) {
+unsafe extern "system" fn resize_ime(_: *mut JNIEnv, _: jclass, height: jint, full_height: jint, open: jboolean) {
     // Every layout pass (onGlobalLayout) reports the IME state again, a boost's own window update
     // too. An unchanged open report is no news, and only an open keyboard's slide boosts. A closed
     // report always goes on: it clears LAST_IME here and the app's record of its last show
@@ -443,7 +443,8 @@ unsafe extern "system" fn resize_ime(_: *mut JNIEnv, _: jclass, height: jint, op
         boost_frame_rate();
     }
     let height = height.max(0) as f64 / Shared::global().dpi() as f64;
-    Shared::global().emit(clock_ns(), |q, id| q.ime_resize(id, height, open != 0));
+    let full_height = full_height as f64 / Shared::global().dpi() as f64;
+    Shared::global().emit(clock_ns(), |q, id| q.ime_resize(id, height, full_height, open != 0));
 }
 unsafe extern "system" fn physical_keyboard(_: *mut JNIEnv, _: jclass, connected: jboolean) {
     lock(&Shared::global().state).physical_keyboard = Some(connected != 0);
@@ -855,7 +856,7 @@ pub fn native_methods() -> Vec<(&'static str, &'static str, *mut c_void)> {
         ("surfaceOnKeyDown", "(IIZ)V", key_down as *mut c_void),
         ("surfaceOnKeyUp", "(II)V", key_up as *mut c_void),
         ("surfaceOnCharacter", "(I)V", character as *mut c_void),
-        ("surfaceOnResizeTextIME", "(IZ)V", resize_ime as *mut c_void),
+        ("surfaceOnResizeTextIME", "(IIZ)V", resize_ime as *mut c_void),
         ("surfaceOnPhysicalKeyboardChanged", "(Z)V", physical_keyboard as *mut c_void),
         ("surfaceOnSafeAreaInsets", "(FFFF)V", insets as *mut c_void),
         ("onImeTextStateChanged", "(Ljava/lang/String;IIII)V", ime_state as *mut c_void),

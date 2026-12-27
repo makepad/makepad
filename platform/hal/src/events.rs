@@ -151,7 +151,9 @@ hal_events! {
     /// Complete editor state; offsets are UTF-16 code units, u32::MAX means no composition.
     ImeState = 16, ime_state { window: obj, sel_start: u32, sel_end: u32, comp_start: u32, comp_end: u32, text: rng };
     ImeAction = 17, ime_action { window: obj, action: u32 };
-    ImeResize = 18, ime_resize { window: obj, height: f64, open: bool };
+    /// The soft keyboard covers `height` window points of the window's bottom now. While it slides, `full_height`
+    /// is what it covers once it's all the way up, or 0 if `height` only comes at the end of a slide.
+    ImeResize = 18, ime_resize { window: obj, height: f64, full_height: f64, open: bool };
     PhysicalKeyboard = 19, physical_keyboard { window: obj, connected: bool };
     SelectionHandle = 33, selection_handle { window: obj, handle: u32, phase: u32, x: f64, y: f64 };
 

@@ -155,7 +155,7 @@ impl Shell for AndroidShell {
         shared.emit(clock_ns(), |q, id| {
             q.focus(id, focused);
             if let Some(connected) = keyboard { q.physical_keyboard(id, connected); }
-            if let Some((height, open)) = ime { q.ime_resize(id, height as f64 / dpi as f64, open); }
+            if let Some((height, open)) = ime { q.ime_resize(id, height as f64 / dpi as f64, 0.0, open); }
             q.lifecycle(if active { lifecycle::RESUME } else { lifecycle::PAUSE });
         });
         shared.send_app_opens();

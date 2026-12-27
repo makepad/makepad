@@ -555,7 +555,7 @@ impl Cx {
                 let action = ImeAction::from_android_action_code(action as i32);
                 self.call_event_handler(&Event::ImeAction(ImeActionEvent { action }));
             }
-            HalEvent::ImeResize { window, height, open } => {
+            HalEvent::ImeResize { window, height, full_height, open } => {
                 // Every closed report lets the next show go out, even one the checks below ignore.
                 #[cfg(target_os = "android")]
                 if !open { self.hal.ime_shown = None; }
@@ -564,6 +564,7 @@ impl Cx {
                     return true;
                 }
                 let height = self.windows[window_id].native_points_to_layout(height);
+                self.keyboard.full_virtual_keyboard_height = self.windows[window_id].native_points_to_layout(full_height);
                 if open {
                     if self.hal.ime_visible && (height - self.hal.ime_height).abs() < 0.5 {
                         return true;

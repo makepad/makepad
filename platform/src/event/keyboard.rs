@@ -61,6 +61,8 @@ pub struct CxKeyboard {
     pub(crate) has_physical_keyboard: bool,
     /// The soft keyboard's height from the latest `VirtualKeyboard` event, or 0 once it's hiding.
     pub(crate) virtual_keyboard_height: f64,
+    /// How high the soft keyboard is once it's all the way up, which Android tells us while it slides, or 0.
+    pub(crate) full_virtual_keyboard_height: f64,
     /// Whether a text widget asks for the soft keyboard now: set by `show_text_ime_with_config`
     /// (an editable field), cleared when a hide goes out or the user dismisses it.
     pub(crate) ime_visible: bool,
@@ -90,6 +92,12 @@ impl CxKeyboard {
 
     pub fn virtual_keyboard_height(&self) -> f64 {
         self.virtual_keyboard_height
+    }
+
+    /// The soft keyboard's height once it's all the way up. It's more than `virtual_keyboard_height()`
+    /// while the soft keyboard slides on Android, which reports each step of that.
+    pub fn full_virtual_keyboard_height(&self) -> f64 {
+        self.full_virtual_keyboard_height.max(self.virtual_keyboard_height)
     }
 
     /// Whether a text widget asks for the soft keyboard now.

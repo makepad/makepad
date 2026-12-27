@@ -19,6 +19,7 @@ const KEYBOARD_RECONCILE_EASE: Ease = Ease::OutCubic;
 
 /// Moves its content out from under the soft keyboard, by panning it up or by shrinking it.
 /// KeyboardViews can nest, and only the innermost one around the focused text input moves anything.
+/// If that text input is in a `Modal`, the outermost one moves that modal instead of its own content.
 #[derive(Script, ScriptHook, Widget)]
 pub struct KeyboardView {
     #[source]
@@ -49,6 +50,7 @@ pub struct KeyboardView {
     /// Minimum gap (in Makepad layout points) preserved between the focused IME field's
     /// bottom edge and the top of the on-screen keyboard. Acts as breathing room
     /// so the cursor isn't pressed flush against the keyboard.
+    /// It's also the gap below a dialog, and above its focused IME field, if there's enough room for both.
     #[live]
     keyboard_min_shift: f64,
     /// Reflow content into the space above the keyboard instead of panning
@@ -68,7 +70,10 @@ pub struct KeyboardView {
     /// Current vertical scroll offset applied to the inner content (Makepad layout points).
     #[rust]
     keyboard_shift: f64,
-    /// The scroll our content was last drawn with, which is what the focused text input's rect includes.
+    /// Whether `keyboard_shift` is for the dialog around the focused text input, while our content stays put.
+    #[rust]
+    is_shift_for_dialog: bool,
+    /// The shift our content, or that dialog, was last drawn with, which the focused text input's rect includes.
     /// It's 0 when we shrink instead of panning.
     #[rust]
     drawn_shift: f64,
@@ -131,7 +136,8 @@ impl KeyboardView {
         if keyboard_height <= 0.0 || !self.owns_ime(cx) {
             return 0.0;
         }
-        let window_inner_size = cx.windows[CxWindowPool::id_zero()].window_geom.inner_size;
+        let window_geom = &cx.windows[CxWindowPool::id_zero()].window_geom;
+        let window_inner_size = window_geom.inner_size;
         if self.keyboard_resize {
             // We only shrink by how far the keyboard reaches up past our bottom edge,
             // so whatever is below us (like a safe area inset) just goes behind it.
@@ -162,8 +168,43 @@ impl KeyboardView {
         let keyboard_height = keyboard_height.min(window_inner_size.y).max(0.0);
         let keyboard_top = window_inner_size.y - keyboard_height;
         let ime_natural_bottom = ime_rect.pos.y + ime_rect.size.y + self.drawn_shift;
-        let needed = ime_natural_bottom + self.keyboard_min_shift - keyboard_top;
+        let mut needed = ime_natural_bottom + self.keyboard_min_shift - keyboard_top;
+        // The dialog around the IME field stays above the keyboard too, along with the buttons at its bottom,
+        // unless that would push the IME field off the top of the screen.
+        if let Some(dialog) = cx.ime_dialog.filter(|_| self.is_shift_for_dialog) {
+            // Shrinking the dialog doesn't bring the IME field any closer to the top.
+            let mut max_shift = ime_rect.pos.y + self.drawn_shift.max(dialog.shrinkable_height)
+                - window_geom.safe_area_insets.top - self.keyboard_min_shift;
+            let full_keyboard_top = window_inner_size.y - cx.keyboard.full_virtual_keyboard_height();
+            let mut needed_bottom = dialog.needed_bottom + self.keyboard_min_shift;
+            // A dialog that can shrink may get too short for its content,
+            // so there it's enough if the dialog itself fits.
+            if dialog.shrinkable_height > 0.0 {
+                needed_bottom = needed_bottom.min(dialog.bottom);
+            }
+            // The 0.01 is for rounding errors, so that an exact fit doesn't move it back and forth.
+            if needed_bottom - full_keyboard_top > max_shift + 0.01 {
+                max_shift = 0.0;
+            }
+            let dialog_shift = dialog.bottom + self.keyboard_min_shift - keyboard_top;
+            needed = needed.max(dialog_shift.min(max_shift.max(dialog.shrinkable_height)));
+        }
         needed.max(0.0).min(keyboard_height)
+    }
+
+    /// Like `compute_target_shift()`, but first notes whether that shift is for a dialog or for our own content.
+    fn update_target_shift(&mut self, cx: &mut Cx, keyboard_height: f64) -> f64 {
+        let is_for_dialog = cx.ime_dialog.is_some() && self.outer_ime_scope == 0 && !self.keyboard_resize;
+        if is_for_dialog != self.is_shift_for_dialog {
+            self.is_shift_for_dialog = is_for_dialog;
+            // Our content hasn't moved along with the dialog, so it starts from 0.
+            if !is_for_dialog {
+                self.set_keyboard_shift(cx, 0.0);
+                self.drawn_shift = 0.0;
+            }
+            self.redraw(cx);
+        }
+        self.compute_target_shift(keyboard_height, cx)
     }
 
     /// Whether the focused text input is inside us, but not inside another KeyboardView inside us.
@@ -182,7 +223,7 @@ impl KeyboardView {
             cx.redraw_area_in_draw(self.area);
         }
         self.keyboard_shift = shift;
-        // Overlays like modals aren't inside any of us, so they pan along with the outermost one.
+        // Overlays like modals aren't inside any of us, so the outermost one tells them how far to pan.
         if !self.keyboard_resize && self.outer_ime_scope == 0 {
             cx.keyboard_shift = self.keyboard_shift;
         }
@@ -237,7 +278,7 @@ impl KeyboardView {
         cx.begin_turtle(
             walk,
             self.outer_layout
-                .with_scroll(dvec2(0., self.drawn_shift)),
+                .with_scroll(dvec2(0., if self.is_shift_for_dialog { 0.0 } else { self.drawn_shift })),
         );
     }
 
@@ -310,7 +351,7 @@ impl Widget for KeyboardView {
                     // WillShow with the new height instead of needing a separate
                     // event variant.
                     self.keyboard_height = *height;
-                    let target = self.compute_target_shift(*height, cx);
+                    let target = self.update_target_shift(cx, *height);
                     self.animate_to_shift(cx, *time, target, *duration, *ease);
                 }
                 VirtualKeyboardEvent::WillHide {
@@ -349,7 +390,7 @@ impl Widget for KeyboardView {
                     // area is not valid yet, fall back to the post-draw
                     // reconcile below. Shrinking doesn't need that rect.
                     if self.keyboard_resize || cx.get_ime_area_rect().size.y > 0.0 {
-                        let target = self.compute_target_shift(*height, cx);
+                        let target = self.update_target_shift(cx, *height);
                         self.set_keyboard_shift(cx, target);
                     } else if !cx.text_input_has_focus() {
                         // A field that lost the key focus and isn't drawn has no rect, so we only keep
@@ -469,7 +510,7 @@ impl Widget for KeyboardView {
                     .abs()
                     > KEYBOARD_SHIFT_EPSILON;
                 self.last_reconciled_keyboard_height = self.keyboard_height;
-                let new_target = self.compute_target_shift(self.keyboard_height, cx);
+                let new_target = self.update_target_shift(cx, self.keyboard_height);
                 if (new_target - self.keyboard_shift).abs() > KEYBOARD_SHIFT_EPSILON {
                     let time = cx.time();
                     // While the keyboard height is still arriving frame-by-frame

@@ -416,7 +416,7 @@ pub use {
         gpu_info::{gpu_working_set_bytes, max_gpu_buffer_bytes, set_gpu_working_set_bytes, set_max_gpu_buffer_bytes},
         hardware_budgets::{hardware_budgets_current, HardwareBudgets, HardwareCaps, PlatformClass},
         ime::{
-            AutoCapitalize, AutoCorrect, InputMode, ReturnKeyType, SoftKeyboardConfig,
+            AutoCapitalize, AutoCorrect, ImeDialog, InputMode, ReturnKeyType, SoftKeyboardConfig,
             TextInputConfig,
         },
         macos_menu::MacosMenu,
