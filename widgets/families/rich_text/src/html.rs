@@ -17,7 +17,7 @@ use crate::{
     makepad_draw::turtle::{Baseline, RowAlign},
     makepad_draw::*,
     makepad_html::*,
-    text_flow::TextFlow,
+    text_flow::{trim_trailing_line_breaks, TextFlow},
     widget::*,
     HostGrants, WidgetMatchEvent,
 };
@@ -829,6 +829,10 @@ impl Html {
         if let Some(text) = node.text() {
             if tf.table_num_columns > 0 && node.text_is_all_ws() {
                 return false;
+            }
+            // A run after a code block's line breaks starts a new line, which line breaking needs to know.
+            if !trim_trailing_line_breaks(text).is_empty() {
+                tf.start_pending_code_lines(cx);
             }
             // The parser puts an empty text before every tag, and nothing has to stay with it.
             if !text.is_empty() && !tf.is_content_truncated() {

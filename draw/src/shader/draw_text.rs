@@ -1293,8 +1293,8 @@ impl DrawText {
         let used_size_in_lpxs = text.size_in_lpxs * self.font_scale;
         let shift_y = text
             .rows
-            .first()
-            .and_then(|r| r.glyphs.first())
+            .iter()
+            .find_map(|r| r.glyphs.first())
             .map(|g| g.font_size_in_lpxs * self.temp_y_shift)
             .unwrap_or(0.0);
         // A run reports its line's baseline, not its own glyphs', so scaled and shifted

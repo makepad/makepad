@@ -588,7 +588,8 @@ fn draw_formula(
     } else if display {
         tf.begin_code(cx);
         tf.fixed.push();
-        tf.draw_text(cx, text);
+        // A code block keeps its white space, but the formula often starts on the line after its `$$`.
+        tf.draw_text(cx, text.trim_start());
         tf.fixed.pop();
         tf.end_code(cx);
     } else {
@@ -1281,8 +1282,8 @@ impl Markdown {
 /// Draws a code block's text runs in the colours `highlight` gives them,
 /// recording what was drawn. The block is highlighted as one text (its runs
 /// in order), so a lexer sees every line of it. A run never ends in a line
-/// break (the flow trims those): a colour change right after one moves
-/// before it.
+/// break (the flow draws those with the next run): a colour change right
+/// after one moves before it.
 fn draw_highlighted_code(
     cx: &mut Cx2d,
     tf: &mut TextFlow,
