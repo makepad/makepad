@@ -2687,6 +2687,10 @@ fn run_bundletool_build_bundle(
     let cwd = std::env::current_dir().unwrap();
     let modules_arg = format!("--modules={}", base_zip.display());
     let output_arg = format!("--output={}", aab_path.display());
+    // The APKs made from a bundle must store fonts uncompressed too, for the app to map them.
+    let config = base_zip.with_file_name("BundleConfig.json");
+    write_text(&config, r#"{"compression":{"uncompressedGlob":["assets/**.[tToO][tT][fFcC]"]}}"#)?;
+    let config_arg = format!("--config={}", config.display());
     shell_env_cap(
         &[("JAVA_HOME", java_home.to_str().unwrap())],
         &cwd,
@@ -2696,6 +2700,7 @@ fn run_bundletool_build_bundle(
             bundletool.to_str().unwrap(),
             "build-bundle",
             &modules_arg,
+            &config_arg,
             &output_arg,
         ],
     )?;
