@@ -631,8 +631,8 @@ impl D3d11 {
                     };
                     presented = self.present(key, &image, layers);
                     if self.chains.take_retry() {
-                        // a surface update failed short of a device loss: the app draws again
-                        // on its next frame (the window keeps its last picture meanwhile)
+                        // the window didn't get all of this frame, short of a device loss: the app draws
+                        // again on its next frame (the window keeps its last picture meanwhile)
                         s.events.redraw(target, false);
                     }
                 }

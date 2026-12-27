@@ -44,7 +44,7 @@ use crate::buffers::EventQueue;
 use crate::types::*;
 use crate::Id;
 use makepad_windows_sys::Win32::Foundation::*;
-use makepad_windows_sys::Win32::System::Threading::{CreateEventW, SetEvent, WaitForMultipleObjects};
+use makepad_windows_sys::Win32::System::Threading::{CreateEventW, SetEvent, WaitForMultipleObjects, WaitForSingleObject};
 use makepad_windows_sys::Win32::UI::WindowsAndMessaging::*;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -401,8 +401,10 @@ impl Shared {
     pub fn set_waitable(&self, key: Key, waitable: Option<Arc<Waitable>>) {
         let mut wins = lock(&self.pacer.wins);
         let w = wins.entry(key).or_default();
+        // the chain's first frame comes right after this, and it needs a credit too
+        // SAFETY: `waitable` keeps the handle open
+        w.credit = waitable.as_ref().is_some_and(|h| unsafe { WaitForSingleObject(h.0, 0) } == WAIT_OBJECT_0);
         w.waitable = waitable;
-        w.credit = false;
         w.sync = None;
         drop(wins);
         unsafe {
@@ -750,7 +752,6 @@ impl Ticker {
 
     fn run(&self) {
         use makepad_windows_sys::Win32::Graphics::Dwm::DwmFlush;
-        use makepad_windows_sys::Win32::System::Threading::WaitForSingleObject;
         let mut nominal: Option<String> = None;
         let mut fast = 0u32;
         loop {

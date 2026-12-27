@@ -40,6 +40,8 @@ struct Chain {
     composed: bool,
     /// upper segments whose last update failed (logged once per failure streak)
     failed_uppers: Vec<usize>,
+    /// DXGI's last answer to a frame was an error (logged once per failure streak)
+    failed: bool,
 }
 
 /// A frame of a window with native layers: the placed NATIVE records (with their occluders),
@@ -98,7 +100,7 @@ impl Chains {
             None
         };
         shell.set_waitable(key, latency);
-        Ok(Chain { swap, native, size, waitable, buffers: desc.BufferCount, logged_present: false, logged_composed: false, alpha, tree, composed: false, failed_uppers: Vec::new() })
+        Ok(Chain { swap, native, size, waitable, buffers: desc.BufferCount, logged_present: false, logged_composed: false, alpha, tree, composed: false, failed_uppers: Vec::new(), failed: false })
     }
 
     /// The bytes and count of the back buffers of window `key`'s swapchain, if it has one.
@@ -172,7 +174,8 @@ impl Chains {
             let flags = if chain.waitable { DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT } else { DXGI_SWAP_CHAIN_FLAG(0) };
             // no reference to a back buffer is held between frames
             if let Err(e) = unsafe { chain.swap.ResizeBuffers(chain.buffers, size[0], size[1], DXGI_FORMAT_B8G8R8A8_UNORM, flags) } {
-                eprintln!("[hal-d3d11] ResizeBuffers {size:?}: {e}");
+                if !std::mem::replace(&mut chain.failed, true) { eprintln!("[hal-d3d11] ResizeBuffers {size:?}: {e}"); }
+                self.retry |= !dev.check_lost();
                 return false;
             }
             chain.size = size;
@@ -180,7 +183,8 @@ impl Chains {
         let back: ID3D11Texture2D = match unsafe { chain.swap.GetBuffer(0, &ID3D11Texture2D::IID) }.and_then(|raw| unsafe { ID3D11Texture2D::from_raw(raw) }) {
             Ok(t) => t,
             Err(e) => {
-                eprintln!("[hal-d3d11] GetBuffer: {e}");
+                if !std::mem::replace(&mut chain.failed, true) { eprintln!("[hal-d3d11] GetBuffer: {e}"); }
+                self.retry |= !dev.check_lost();
                 return false;
             }
         };
@@ -193,14 +197,17 @@ impl Chains {
         drop(back);
         let r = unsafe { chain.swap.Present(1, DXGI_PRESENT_DO_NOT_WAIT) };
         if r == DXGI_ERROR_WAS_STILL_DRAWING {
-            // the compositor holds every buffer: the frame stays in the retained image
+            // the compositor holds every buffer: the frame stays in the retained image, and the app
+            // draws again (on the compositor's clock, since the credit stays held)
+            self.retry = true;
             return false;
         }
         if r.is_err() {
-            eprintln!("[hal-d3d11] Present: {r}");
-            dev.check_lost();
+            if !std::mem::replace(&mut chain.failed, true) { eprintln!("[hal-d3d11] Present: {r}"); }
+            self.retry |= !dev.check_lost();
             return false;
         }
+        chain.failed = false;
         if !chain.logged_present {
             chain.logged_present = true;
             if crate::backend::windows::win32::log_enabled() {
