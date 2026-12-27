@@ -106,7 +106,7 @@ pub struct App {
     pub pulse: Cell<ObjcId>,
     /// `lifecycle::FOREGROUND` or `BACKGROUND`, `None` while a launch is on its way to the foreground
     place: Cell<Option<u32>>,
-    /// the app is active (between `didBecomeActive` and `willResignActive`): the GPU may be used
+    /// the app is active (between `didBecomeActive` and `willResignActive`)
     active: Cell<bool>,
     /// what iOS asked the app to open (`drag_item` kind, then the path or URL) before a session had a window
     pub app_opens: RefCell<Vec<(u32, String)>>,
@@ -376,6 +376,10 @@ impl App {
         self.active.get()
     }
 
+    fn is_in_foreground(&self) -> bool {
+        self.place.get() == Some(lifecycle::FOREGROUND)
+    }
+
     /// Every session with a live window hears of the app's lifecycle.
     fn broadcast(&self, kind: u32) {
         let mut sids: Vec<u32> = self.live_windows().iter().map(|w| w.sid.get()).collect();
@@ -406,25 +410,23 @@ impl App {
 }
 
 /// `sceneWillEnterForeground:` and the others: `lifecycle::*`. The GPU may only be used
-/// while the app is active: windows that asked for a frame meanwhile get it on activation.
+/// in the foreground: windows that asked for a frame meanwhile get it once the app is back.
 /// Resigning active (Control Center, the app switcher, a call, a system alert) is no focus
 /// change: the windows keep the focus (`Win::focus`), so the key focus and the soft keyboard
 /// are where they were when the app comes back.
 pub(super) fn lifecycle(kind: u32) {
     let a = app();
     match kind {
-        lifecycle::RESUME => {
-            a.active.set(true);
+        lifecycle::RESUME => a.active.set(true),
+        lifecycle::PAUSE => a.active.set(false),
+        lifecycle::FOREGROUND => {
+            a.place.set(Some(kind));
+            super::commits::release();
             for win in a.live_windows() {
                 if win.want_frame.get() {
                     request_frame(win);
                 }
             }
-        }
-        lifecycle::PAUSE => a.active.set(false),
-        lifecycle::FOREGROUND => {
-            a.place.set(Some(kind));
-            super::commits::release();
             // the UI that a session held back in a background launch starts now
             if LAUNCH.swap(launch::NORMAL, Ordering::AcqRel) == launch::BACKGROUND {
                 crate::Hal::global().wake();
@@ -776,11 +778,10 @@ unsafe fn set_orientation(vc: ObjcId, orientation: u32) {
 
 /// The app has work for the window: a frame is announced at the next vsync. The display link is
 /// unpaused for it and paused again once the frame was announced, so an idle app costs nothing.
-/// While the app is not active (in the background the GPU is off limits) the request waits for
-/// the activation.
+/// In the background, where the GPU is off limits, the request waits until the app is back.
 pub fn request_frame(win: &'static Win) {
     win.want_frame.set(true);
-    if !app().active() {
+    if !app().is_in_foreground() {
         return;
     }
     unsafe {
@@ -814,7 +815,8 @@ pub fn display_link_fired(link: ObjcId) {
     unsafe {
         let () = msg_send![link, setPaused: YES];
     }
-    if !win.want_frame.replace(false) || win.retired.get() {
+    // a last one can still come right after the app left: its request waits too
+    if !app().is_in_foreground() || !win.want_frame.replace(false) || win.retired.get() {
         return;
     }
     let (target, media): (f64, f64) = unsafe { (msg_send![link, targetTimestamp], CACurrentMediaTime()) };
