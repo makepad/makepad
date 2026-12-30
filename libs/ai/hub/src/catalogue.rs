@@ -10,7 +10,7 @@
 //! person's explicit confirm, and a gated model needs `HF_TOKEN`.
 
 use crate::backend::{model_availability, CancelToken};
-use crate::download::{part_path, verification_path, Downloader};
+use crate::download::{part_path, segments_path, verification_path, Downloader};
 use crate::gpu::GpuInfo;
 use crate::prefetch::PrefetchNode;
 use crate::registry::{FileSpec, LicenseRestriction, ModelSpec, Registry};
@@ -116,10 +116,11 @@ fn unique_files(spec: &ModelSpec) -> Vec<&FileSpec> {
 }
 
 /// The paths a file may occupy in the cache: the download, its receipt, its partial
-/// download, and its converted form with its receipt.
+/// download with its segment state, and its converted form with its receipt.
 fn file_paths(file: &FileSpec, cache_dir: &Path) -> Vec<PathBuf> {
     let dest = file.dest_path(cache_dir);
-    let mut out = vec![verification_path(&dest), part_path(&dest), dest];
+    let part = part_path(&dest);
+    let mut out = vec![verification_path(&dest), segments_path(&part), part, dest];
     if let Some(converted) = file.converted_path(cache_dir) {
         out.push(verification_path(&converted));
         out.push(converted);
@@ -508,12 +509,14 @@ mod tests {
         put(&cache, "t/a.gguf", 1000);
         put(&cache, "t/b.gguf", 300);
         put(&cache, "t/shared.bin", 500);
-        put(&cache, "t/b.gguf.part", 40);
+        put(&cache, "t/b.gguf.part", 30);
+        put(&cache, "t/b.gguf.part.segments", 10);
         assert!(delete_model(&r, &cache, "chat-b", true).unwrap_err().contains("unload"), "loaded or working: refused");
         assert!(cache.join("t/b.gguf").is_file(), "a refused delete touches nothing");
         // chat-a is on disk and shares t/shared.bin: it stays.
         assert_eq!(delete_model(&r, &cache, "chat-b", false), Ok(340));
         assert!(!cache.join("t/b.gguf").exists() && !cache.join("t/b.gguf.part").exists());
+        assert!(!cache.join("t/b.gguf.part.segments").exists());
         assert!(cache.join("t/shared.bin").is_file() && cache.join("t/a.gguf").is_file());
         // The last user of the shared file takes it along, and the emptied folder goes.
         assert_eq!(delete_model(&r, &cache, "chat-a", false), Ok(1500));
