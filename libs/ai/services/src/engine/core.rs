@@ -2627,7 +2627,7 @@ mod tests {
 
         let _ = port.test_drain(); // the console line's call above is still out
         let stopped = core.send("stopped by a swap", 1.8).unwrap();
-        model.lock().unwrap().out.push(ModelEvent::ToolCall { call_id: "swap-call".into(), name: "files.list_dir".into(), args: "{}".into() });
+        model.lock().unwrap().out.push(ModelEvent::ToolCall { call_id: "swap-call".into(), name: "files.list_dir".into(), args: r#"{"path":"~"}"#.into() });
         core.pump(1.81);
         let dispatched = port.test_drain();
         assert!(matches!(dispatched.as_slice(), [PortEvent::Call(c)] if c.call_id == "swap-call"), "the running line has a tool call in flight: {dispatched:?}");
@@ -2698,8 +2698,8 @@ mod tests {
     #[test]
     fn post_action_overflow_across_tool_rounds_marks_in_flight_tool_failed_not_unsent() {
         let (mut core, _model, mut port, _e) = setup(vec![
-            vec![call("files.list_dir", "{}"), ModelEvent::TurnDone { tool_calls: 1 }],
-            vec![ModelEvent::ToolCall { call_id: "m2".into(), name: "files.list_dir".into(), args: "{}".into() }, ModelEvent::Error("context overflow".into())],
+            vec![call("files.list_dir", r#"{"path":"~"}"#), ModelEvent::TurnDone { tool_calls: 1 }],
+            vec![ModelEvent::ToolCall { call_id: "m2".into(), name: "files.list_dir".into(), args: r#"{"path":"~"}"#.into() }, ModelEvent::Error("context overflow".into())],
         ]);
         let id = core.send_exact("multi-round");
         core.pump(0.1);
@@ -2962,7 +2962,7 @@ mod tests {
         assert!(matches!(&port.test_drain()[0], PortEvent::Call(c) if c.tool == "export" && c.args.contains("tar")));
         assert!(model.lock().unwrap().tool_results.is_empty(), "the result is shown, not sent back");
         // A Read tool proposed runs at once, with no card; an unknown one is refused at once.
-        let read = core.propose("files", "list_dir", "", 2.0);
+        let read = core.propose("files", "list_dir", r#"{"path":"~"}"#, 2.0);
         assert!(core.state().tool(&read).unwrap().card.is_none());
         assert!(matches!(&port.test_drain()[0], PortEvent::Call(c) if c.tool == "list_dir"));
         let act = core.propose("files", "open", r#"{"path":"~"}"#, 2.0);
@@ -3158,7 +3158,7 @@ mod tests {
     #[test]
     fn progressing_calls_have_no_total_cap_and_silent_calls_can_finish() {
         let (mut core, model, mut port, _e) = setup(vec![
-            vec![call("files.list_dir", "{}"), ModelEvent::TurnDone { tool_calls: 1 }],
+            vec![call("files.list_dir", r#"{"path":"~"}"#), ModelEvent::TurnDone { tool_calls: 1 }],
         ]);
         core.send("list", 0.0);
         core.pump(0.1);
