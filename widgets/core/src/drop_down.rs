@@ -1033,6 +1033,8 @@ impl DropDown {
                 .popup_anchor_transform
                 .map(|transform| transform.rect(area))
                 .unwrap_or(area);
+            // The list is at least as wide as the control it opens from.
+            popup_menu.min_width = anchor.size.x;
             // The list is placed from the window's origin at where the face settled (the event
             // side's rect), not shifted off the face's area: inside a popover the face is drawn at
             // the popover's unplaced origin and the popover's move does not carry a list hung off
@@ -2527,6 +2529,56 @@ mod popup_scroll_tests {
             assert!(extent(&mut cx, &pick).pos.y > 0.0, "the drag on the bar did not scroll the list");
             assert!(is_open(&pick), "the drag shut the list");
             assert!(cx.sweep_lock_area().is_some(), "the list let go of the pointer");
+        });
+    }
+
+    /// A dropdown wider than its menu's declared width (PopupMenuFlat is
+    /// 150 points) opens a list at least as wide as itself, not a narrow
+    /// list over the left of the control.
+    #[test]
+    fn the_list_is_at_least_as_wide_as_its_dropdown() {
+        crate::on_test_cx(|| {
+            let mut cx = crate::checkout_test_cx();
+            let root = cx.with_vm(|vm| {
+                let value = crate::script_eval!(vm, {
+                    use mod.prelude.widgets.*
+                    use mod.widgets.*
+                    View{
+                        width: Fill
+                        height: Fill
+                        flow: Down
+                        padding: 40.
+                        wide := DropDown{width: 420.}
+                        narrow := DropDown{width: 100.}
+                    }
+                });
+                WidgetRef::script_from_value(vm, value)
+            });
+            for id in [ids!(wide), ids!(narrow)] {
+                root.drop_down(&mut cx, id).set_labels(&mut cx, vec!["Default output".to_string(), "Speakers".to_string()]);
+            }
+            let mut target = Target::new(&mut cx);
+            target.draw(&mut cx, &root);
+            for (id, declared) in [(ids!(wide), 420.0), (ids!(narrow), 100.0)] {
+                let pick = root.widget(&mut cx, id);
+                open(&mut cx, &root, &pick, &mut target);
+                let face = pick.borrow::<DropDown>().unwrap().draw_bg.area();
+                let face = face.rect(&mut cx);
+                let list = menu_rect(&mut cx, &pick);
+                assert!((face.size.x - declared).abs() < 0.01, "the dropdown is {} wide", face.size.x);
+                assert!(list.size.x >= face.size.x - 0.01, "a {}-point dropdown opened a {}-point list", face.size.x, list.size.x);
+                if declared > 150.0 {
+                    assert!(
+                        list.pos.x <= face.pos.x + 0.01 && list.pos.x + list.size.x >= face.pos.x + face.size.x - 0.01,
+                        "the list {list:?} does not cover the dropdown {face:?}"
+                    );
+                }
+                if declared < 150.0 {
+                    assert!((list.size.x - 150.0).abs() < 0.01, "a narrow dropdown keeps the menu's own 150 points: {}", list.size.x);
+                }
+                pick.borrow_mut::<DropDown>().unwrap().set_closed(&mut cx);
+                target.draw(&mut cx, &root);
+            }
         });
     }
 }
