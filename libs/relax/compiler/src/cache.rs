@@ -14182,14 +14182,19 @@ impl FrontImages {
         read_front_graph(&self.dir, identity).map(std::sync::Arc::new)
     }
     pub fn open(options: &crate::options::Options) -> Option<Self> {
-        if PoolBackendMode::selected() == PoolBackendMode::PoolV2 { return None; }
+        Self::try_open(options).ok().flatten()
+    }
+
+    /// Report a refused cache separately from one disabled by the caller.
+    pub(crate) fn try_open(options: &crate::options::Options) -> Result<Option<Self>, String> {
+        if PoolBackendMode::selected() == PoolBackendMode::PoolV2 { return Ok(None); }
         // A build script's run (its own small world: std plus the script's crates) keeps no
         // front images: they are read only when a script runs again, which a cached build
         // result makes rare, while they cost a second copy of the std world on disk.
         if mode_from_env(options).is_none() || std::env::var_os("RELAX_BUILD_SCRIPT").is_some() {
-            return None;
+            return Ok(None);
         }
-        Self::open_in(&crate::dirs::relax_dir(), ColdFront::enabled(options))
+        Self::try_open_in(&crate::dirs::relax_dir(), ColdFront::enabled(options), None).map(Some)
     }
 
     /// Open the front stores beside an embedder's code stores (`Cache::open_in`).
@@ -14198,12 +14203,16 @@ impl FrontImages {
     }
 
     pub fn open_in_with_tree(root: &std::path::Path, record: bool, tree: Option<crate::unit_cache::TreeCertificate<'_>>) -> Option<Self> {
-        pack::ensure_private_dir(root).ok()?;
+        Self::try_open_in(root, record, tree).ok()
+    }
+
+    fn try_open_in(root: &std::path::Path, record: bool, tree: Option<crate::unit_cache::TreeCertificate<'_>>) -> Result<Self, String> {
+        pack::ensure_private_dir(root)?;
         let dir = root.join("cache");
-        pack::ensure_private_dir(&dir).ok()?;
+        pack::ensure_private_dir(&dir)?;
         let sink = record.then(|| FrontSink::for_dir(&dir));
         let tree = tree.map(|(key, roots)| FrontTree { key, roots: roots.iter().map(PathBuf::from).collect() });
-        Some(Self { dir, sink, tree, ..Default::default() })
+        Ok(Self { dir, sink, tree, ..Default::default() })
     }
 
     fn certified_roots(&self, graph: &StoredFrontGraph) -> &[PathBuf] {

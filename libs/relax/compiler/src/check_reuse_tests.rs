@@ -1301,6 +1301,31 @@ impl Drop for AppAndDep {
 }
 
 #[test]
+fn a_refused_cache_is_reported_without_verbose() {
+    if let Some(dir) = std::env::var_os(APP_CHILD) {
+        std::env::set_current_dir(dir).unwrap();
+        std::env::set_var("RELAX_STD", concat!(env!("CARGO_MANIFEST_DIR"), "/std"));
+        let sess = std::sync::Arc::new(crate::Session::default());
+        assert_eq!(crate::run::cmd_run(&sess, &["--check".into(), "app_pkg".into()]), 0);
+        return;
+    }
+    let ws = AppAndDep::new("refused-cache", "pub fn app() {}", "pub fn dep() {}");
+    // A file in place of the private directory exercises the same refusal on every host.
+    ws.write("occupied", "keep");
+    let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+    let out = crate::test_child::output(cmd
+        .args(["--exact", "check_reuse_tests::a_refused_cache_is_reported_without_verbose", "--nocapture"])
+        .env(APP_CHILD, ws.0.join("ws")).env("RELAX_CACHE_DIR", ws.0.join("occupied"))
+        .env_remove("RELAX_CACHE").env_remove("RELAX_VERBOSE").env_remove("RELAX_WORKSPACE")
+        .env_remove("RELAX_THREAD_MAX").env_remove("RELAX_BUILD_SCRIPT"));
+    let log = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"), "{log}");
+    assert_eq!(log.matches("relax cache: off").count(), 1, "{log}");
+    assert!(log.contains("occupied") && log.contains("RELAX_CACHE_DIR"), "{log}");
+    assert_eq!(std::fs::read_to_string(ws.0.join("occupied")).unwrap(), "keep");
+}
+
+#[test]
 fn restricted_single_reexport_does_not_leak_across_crates_via_glob() {
     let dep = "mod inner { pub(crate) fn f() -> u32 { 1 } }
         pub mod m { pub(crate) use super::inner::f; }

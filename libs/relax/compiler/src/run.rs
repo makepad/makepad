@@ -3384,7 +3384,22 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
         }
         // A name-only late-input ledger cannot establish which of two environments
         // supplied a value. Load sources without reading or writing those images.
-        let front_images = if ambiguous { None } else { crate::cache::FrontImages::open(options) };
+        let front_images = if ambiguous { None } else {
+            match crate::cache::FrontImages::try_open(options) {
+                Ok(images) => images,
+                Err(e) => {
+                    // Runs report the refusal when opening the code cache. A check
+                    // may never get that far, or have any front records to write.
+                    if check && pass == 0 { cache_unavailable(&e); }
+                    None
+                }
+            }
+        };
+        if check && pass == 0 && front_images.is_some() {
+            if let Some(mode) = crate::cache::mode_from_env(options) {
+                verbose!("relax cache: {:?}, front images", mode);
+            }
+        }
         // `makepad check` of an app (not a watch or warm session, a selftest or a workspace check):
         // the crates it checks load again, every crate before them comes from the collected image
         // as a run's does -- their resolution and expansion record what the check's lints read
@@ -4648,7 +4663,7 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
                 u.set_cache(c);
             }
             Err(e) if precompile => return precompile_failed(&e),
-            Err(e) => verbose!("relax cache: off ({})", e),
+            Err(e) => cache_unavailable(&e),
         }
     }
     phase("image", t);
@@ -8149,6 +8164,12 @@ fn check_boot_cache(u: &mut Unit, options: &crate::options::Options, collected: 
     c.preserve_collected_boot(&u.prog, &u.tcx);
     verbose!("relax check: boot snapshot of {} types for the collected image", u.tcx.tys.len());
     Some(c)
+}
+
+fn cache_unavailable(reason: &str) {
+    if !silent() {
+        eprintln!("relax cache: off ({reason}). Set RELAX_CACHE_DIR to a new path so Relax can create a private directory.");
+    }
 }
 
 fn record_check_front(u: &mut Unit, options: &crate::options::Options, boot: Option<crate::cache::Cache>, collected_cache: Option<&crate::cache::CollectedCache>) {
