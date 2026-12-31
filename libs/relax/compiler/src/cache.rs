@@ -9569,7 +9569,7 @@ impl Spill {
         pack::ensure_private_dir(&self.dir)?;
         let mut n = 0;
         for (path, stale, mut entries) in self.files {
-            let code: Vec<u128> = entries.iter().filter(|e| e.kind == KIND_CODE || e.kind == KIND_DATA).map(|e| e.key).collect();
+            let code: Vec<u128> = entries.iter().filter(|e| matches!(e.kind, KIND_CODE | KIND_DATA | KIND_CONST)).map(|e| e.key).collect();
             // a code store's spill carries its closure ledger (spill_take); a front store gets its own
             if entries.first().is_some_and(|e| e.kind == KIND_LEDGER) {
                 n += entries.iter().filter(|e| e.kind != KIND_CODE_KEYS).count() - 1;
@@ -9590,7 +9590,7 @@ impl Spill {
         // checkout store's (the run's later batches try again: the spill does not stop them)
         for SharedSpill { path, entries, merge, fallback, fallback_ledger } in self.shared {
             n += entries.iter().filter(|e| e.kind != KIND_CODE_KEYS).count();
-            let code: Vec<u128> = entries.iter().filter(|e| e.kind == KIND_CODE || e.kind == KIND_DATA).map(|e| e.key).collect();
+            let code: Vec<u128> = entries.iter().filter(|e| matches!(e.kind, KIND_CODE | KIND_DATA | KIND_CONST)).map(|e| e.key).collect();
             let (t, n_entries) = (std::time::Instant::now(), entries.len());
             let back = crate::store::append_ledgered(&path, entries, LEDGER_KEY, &mut |disk| merge.merge(disk).map(|payload| NewEntry { key: LEDGER_KEY, kind: KIND_LEDGER, payload }))
                 .map_err(|e| format!("{}: {}", path.display(), e))?;
@@ -9612,11 +9612,9 @@ impl Spill {
     }
 }
 
-/// Code and data entries this run's spills wrote, by store file (cache dir, store, keys): the
-/// owning cache indexes them (`Cache::index_written`) so the startup image is built from every code
-/// entry the store has, not only the ones still pending. A cold run's first mid-run write spills
-/// its code before the manifest window closes: its image covered 23-392 of ~45k slots, and the
-/// first warm run rewrote the whole image (~435 ms on the owner) and started unprelinked.
+/// Code, data and constant entries this run spilled, by store file (cache dir, store, keys).
+/// The owning cache indexes them (`Cache::index_written`) so the startup image sees the same
+/// entries it would have seen had they stayed pending.
 static WRITTEN: relax_session::sync::Mutex<Vec<(PathBuf, PathBuf, Vec<u128>)>> = relax_session::sync::Mutex::new(Vec::new());
 
 /// The stores of WRITTEN's entries, opened and searched off the owner thread (`open_written`):
@@ -23466,6 +23464,22 @@ pub(crate) mod tests {
         assert_eq!(unsafe { *(at as *const u64) }, 7);
         let cache = warm.cache.as_ref().unwrap();
         assert!(cache.const_live.contains(&key) && !cache.const_stale.contains(&key));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_spilled_constant_still_supplies_the_startup_image() {
+        isolated_test!(a_spilled_constant_still_supplies_the_startup_image);
+        let dir = snapshot_dir("spilled-static", "#![no_std] pub static VALUE: u64 = 7;");
+        let (u, mut c, def, key) = scalar_snapshot(&dir, &7u64.to_ne_bytes());
+        assert_eq!(c.test_static_value_obj(&u, def), Some(0));
+        c.spill_take().unwrap().write().unwrap();
+        assert!(c.index_written(true));
+        assert!(c.const_live.contains(&key));
+        assert_eq!(c.test_static_value_obj(&u, def), Some(0));
+        c.const_live.remove(&key);
+        assert_eq!(c.test_static_value_obj(&u, def), None, "an uncertified value stays out");
+        drop(c);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
