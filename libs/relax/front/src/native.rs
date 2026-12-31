@@ -1953,8 +1953,11 @@ fn write_root(req: &Request, plan: &Plan) -> Result<(), String> {
     let native = std::path::Path::new(req.relax_dir).join("native");
     let roots = native.join("roots");
     let workspace = crate::vfs::on_disk(req.workspace);
+    // A folder mount and its checkout must name the same slot, even when
+    // current_dir uses backslashes and an upper-case drive letter.
+    let slot_root = crate::vfs::normalize_path(&workspace);
     let mut slot = fnv(b"native-root-v1", 0xcbf29ce484222325);
-    for part in [&*workspace, req.package, req.triple].into_iter().chain(plan.flags.iter().map(String::as_str)) {
+    for part in [slot_root.as_str(), req.package, req.triple].into_iter().chain(plan.flags.iter().map(String::as_str)) {
         slot = fnv(part.as_bytes(), slot);
         slot = fnv(b"\0", slot);
     }
@@ -2891,7 +2894,8 @@ fn the_native_prune_keeps_what_the_roots_name() {
     write_root(&req, &plan).unwrap();
     let texts: Vec<String> = std::fs::read_dir(native.join("roots")).unwrap().flatten().map(|e| std::fs::read_to_string(e.path()).unwrap()).collect();
     assert_eq!(texts.len(), 2, "the checkout's slot, replaced: {texts:?}");
-    assert!(texts.contains(&format!("{}\ndddddddddddddddd\n5555555555555555\n", workspace.display())), "{texts:?}");
+    let disk = crate::vfs::normalize_path(workspace.to_str().unwrap());
+    assert!(texts.contains(&format!("{disk}\ndddddddddddddddd\n5555555555555555\n")), "{texts:?}");
     let built = [unit("dddddddddddddddd"), unit("cargo-target/5555555555555555")];
     assert_eq!(prune(&native, later, true), 1, "the build the replaced root named");
     for p in &built { assert!(p.join("blob").is_file(), "the shared run's root names {}", p.display()); }
