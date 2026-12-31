@@ -2498,14 +2498,11 @@ fn run_one(sess: &std::sync::Arc<crate::Session>, bs: &BuildScript, raw: &[RawUn
         let standing = standing.and_then(|old| if std::path::Path::new(&format!("{}/output", at)).is_file() { Ok(old) } else { Err("no previous output".to_string()) });
         (at, standing)
     };
-    let (mut build_dir, standing) = place();
-    let mut why = match standing {
-        Ok(old) => {
-            if sess.runtime.profile { eprintln!("relax build-script: {} cached", pname); }
-            return Some((Ok(old), format!("{}/out", build_dir), origin));
-        }
-        Err(why) => why,
-    };
+    let (mut build_dir, mut standing) = place();
+    if let Ok(old) = standing {
+        if sess.runtime.profile { eprintln!("relax build-script: {} cached", pname); }
+        return Some((Ok(old), format!("{}/out", build_dir), origin));
+    }
     if probe { return None; }
     // One run at a time makes a reusable output. The claim covers all placements of this
     // script: a holder's new declarations may move a waiter to a different build dir.
@@ -2513,9 +2510,7 @@ fn run_one(sess: &std::sync::Arc<crate::Session>, bs: &BuildScript, raw: &[RawUn
     // could wait on a slot whose script's nested run waits for this claim (a package that is
     // both a dependency here and a build-dependency of another script).
     let claim_path = format!("{}/relax-claim", base_dir);
-    let mut waited = false;
     let acquired = acquire_claim(&claim_path, CLAIM_WAIT_BUDGET, || {
-        waited = true;
         // (a silent run's stderr is its program's: the line goes to the session log alone.) Every
         // wait is kept beside the claim (relax-claim-waits, the last 20), a check's too, which
         // keeps no session log. A wait on a sibling of the same `check -p`, whose serial run never
@@ -2529,24 +2524,22 @@ fn run_one(sess: &std::sync::Arc<crate::Session>, bs: &BuildScript, raw: &[RawUn
         } else {
             crate::progress::log(&line);
         }
+    }, || {
+        // A sibling can publish before our first try_lock, for example while
+        // we wait for a script slot. Its declarations can change the placement.
+        if let Some(content) = &shared { content.borrow_mut().clear(); }
+        (build_dir, standing) = place();
     });
+    let why = match standing {
+        Ok(old) => {
+            if sess.runtime.profile { eprintln!("relax build-script: {} made by another run", pname); }
+            return Some((Ok(old), format!("{}/out", build_dir), origin));
+        }
+        Err(why) => why,
+    };
     let publish = matches!(acquired, ClaimAcquire::Claimed(..));
     match &acquired {
         ClaimAcquire::Claimed(_slot, claim) => {
-            if waited {
-                if let Some(content) = &shared {
-                    content.borrow_mut().clear();
-                }
-                let (at, standing) = place();
-                build_dir = at;
-                match standing {
-                    Ok(old) => {
-                        if sess.runtime.profile { eprintln!("relax build-script: {} made by another run", pname); }
-                        return Some((Ok(old), format!("{}/out", build_dir), origin));
-                    }
-                    Err(now) => why = now,
-                }
-            }
             if let Some(f) = claim { name_claim(f); }
         }
         ClaimAcquire::Fallback(_slot, elapsed) => {
@@ -3357,7 +3350,8 @@ enum ClaimAcquire {
 }
 
 /// Takes a slot before trying the claim, and releases the slot between attempts.
-fn acquire_claim(claim_path: &str, budget: std::time::Duration, on_first_wait: impl FnOnce()) -> ClaimAcquire {
+/// Recheck the output under the claim, even on an uncontended acquisition.
+fn acquire_claim(claim_path: &str, budget: std::time::Duration, on_first_wait: impl FnOnce(), recheck: impl FnOnce()) -> ClaimAcquire {
     let start = std::time::Instant::now();
     let mut delay = CLAIM_POLL_MIN;
     let mut on_first_wait = Some(on_first_wait);
@@ -3367,6 +3361,7 @@ fn acquire_claim(claim_path: &str, budget: std::time::Duration, on_first_wait: i
     loop {
         let slot = script_slot();
         if claim.try_lock().is_ok() {
+            recheck();
             return ClaimAcquire::Claimed(slot, Some(claim));
         }
         drop(slot);
@@ -3870,6 +3865,26 @@ mod shared_script_tests {
     }
 
     #[test]
+    fn acquire_claim_sees_a_publication_before_the_first_attempt() {
+        let _serial = SLOT_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = scratch("claim-before-lock");
+        let (path, holder) = held_claim(&dir);
+        let output = dir.join("output");
+        assert!(!output.is_file());
+        std::fs::write(&output, "built").unwrap();
+        drop(holder);
+        let mut found = None;
+        let acquired = acquire_claim(&path, std::time::Duration::ZERO, || panic!("claim is free"), || {
+            let other = std::fs::File::options().read(true).write(true).open(&path).unwrap();
+            assert!(matches!(other.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
+            found = std::fs::read_to_string(&output).ok();
+        });
+        assert_eq!(found.as_deref(), Some("built"));
+        drop(acquired);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn acquire_claim_reuses_fast_holder_and_releases_script_slot_while_waiting() {
         let _serial = SLOT_TEST.lock().unwrap_or_else(|e| e.into_inner());
         let dir = scratch("claim-reuse");
@@ -3878,11 +3893,13 @@ mod shared_script_tests {
         let (release, released) = std::sync::mpsc::channel::<()>();
         let worker = std::thread::spawn(move || {
             let mut calls = 0;
+            let mut checked = false;
             let acquired = acquire_claim(&path, std::time::Duration::MAX, || {
                 calls += 1;
                 let _ = entered.send(());
                 let _ = released.recv();
-            });
+            }, || checked = true);
+            assert!(checked);
             (acquired, calls)
         });
         let _ = waiting.recv();
@@ -3903,7 +3920,7 @@ mod shared_script_tests {
         let _serial = SLOT_TEST.lock().unwrap_or_else(|e| e.into_inner());
         let dir = scratch("claim-fallback");
         let (path, holder) = held_claim(&dir);
-        let acquired = acquire_claim(&path, std::time::Duration::ZERO, move || drop(holder));
+        let acquired = acquire_claim(&path, std::time::Duration::ZERO, move || drop(holder), || panic!("no claim"));
         let fallback = matches!(acquired, ClaimAcquire::Fallback(_, _));
         let running = *SCRIPT_RUNNING.lock().unwrap();
         drop(acquired);
