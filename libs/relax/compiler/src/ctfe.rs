@@ -772,6 +772,10 @@ mod tests {
             pub enum Press { Pitch(f64), Layer(u8) }
             #[repr(C)] pub struct Ctors { pub press: fn(f64) -> Press, pub some: fn(u8) -> Option<u8> }
             pub const CTORS: Ctors = Ctors { press: Press::Pitch, some: Some };
+            pub struct Resource(pub u32);
+            impl Drop for Resource { fn drop(&mut self) { self.0 = 0; } }
+            pub const CLEANUP: unsafe fn(*mut Resource) = core::ptr::drop_in_place::<Resource>;
+            pub const TRIVIAL: unsafe fn(*mut u32) = core::ptr::drop_in_place::<u32>;
             pub fn identity(x: u32) -> u32 { x }
             pub struct Callbacks { pub callback: &'static dyn Fn(u32) -> u32 }
             pub const CALLBACKS: Callbacks = Callbacks { callback: &identity };
@@ -834,7 +838,15 @@ mod tests {
             assert_eq!(value("STEPS"), Some((0..10u32).map(|i| match i % 4 { 0 => 3, r => r + 1 }).sum::<u32>() as u128), "{:?}", last_failure());
             assert_eq!(value("RATES"), Some(16_000 | 22_050 << 32 | 48_000 << 64), "{:?}", last_failure());
             assert_eq!(value("ENDS"), Some(u32::from_le_bytes([39, 28, 13, 3]) as u128), "{:?}", last_failure());
+            let cleanup = value("CLEANUP").unwrap_or_else(|| panic!("{:?}", last_failure()));
+            let trivial = value("TRIVIAL").unwrap_or_else(|| panic!("{:?}", last_failure()));
             let ctors = value("CTORS").unwrap_or_else(|| panic!("{:?}", last_failure()));
+            let resource = crate::cache::tests::snapshot_def(u, loaded.root, "Resource");
+            let resource_ty = u.tcx.tys.intern(TyKind::Adt(resource, crate::types::List::EMPTY, crate::types::RegionArgsId::EMPTY));
+            for (address, ty) in [(cleanup, resource_ty), (trivial, u.tcx.tys.u32_)] {
+                let id = u.fn_id(crate::jit::FnKey::Glue(crate::jit::GLUE_DROP, ty));
+                assert_eq!(address as u64, u.entry(id));
+            }
             // A reified tuple constructor is its constructor shim's entry, as lowering reifies it.
             let pitch = crate::cache::tests::snapshot_def(u, loaded.root, "Pitch");
             let id = u.fn_id(crate::jit::FnKey::Inst(pitch, Vec::new()));
@@ -2591,6 +2603,10 @@ impl<'a> Ctx<'a> {
         // Unit::entry is a permanent callable address, including before the body is compiled.
         let TyKind::FnDef(d, args, _) = self.kind(t) else { return None };
         let instance = self.u.tcx.resolve_instance_raw(&self.u.prog, crate::tcx::TypingEnv::fully_monomorphized(&self.u.prog), d, self.u.tcx.tys.list(args)).ok()?;
+        // Both trivial and nontrivial drop glue use the same entry as lowered calls.
+        if let crate::instance::InstanceKind::Shim(crate::instance::ShimKind::DropGlue(..)) = instance.def {
+            return Some(Val::word(self.u.entry(self.u.instance_fn_id(instance))));
+        }
         let crate::instance::InstanceKind::Item(d) = instance.def else { return None; };
         let args = instance.compact_args(&self.u.tcx);
         // Foreign symbols and track_caller shims have different entry conventions.

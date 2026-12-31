@@ -42,6 +42,24 @@ fn empty_enum_bodies_and_explicit_drop_glue() {
 }
 
 #[test]
+fn const_drop_glue_drops_live_fields_once() {
+    use std::mem::ManuallyDrop;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static DROPS: AtomicUsize = AtomicUsize::new(0);
+    struct Field;
+    impl Drop for Field {
+        fn drop(&mut self) { DROPS.fetch_add(1, Ordering::Relaxed); }
+    }
+    type Value = (Field, Option<DevU32>, Field);
+    static CLEANUP: unsafe fn(*mut Value) = std::ptr::drop_in_place::<Value>;
+    let mut value = ManuallyDrop::new((Field, None, Field));
+    // SAFETY: the tuple is initialized and uniquely borrowed. ManuallyDrop
+    // leaves CLEANUP as the only caller of its destructor.
+    unsafe { CLEANUP(&mut *value); }
+    assert_eq!(DROPS.load(Ordering::Relaxed), 2);
+}
+
+#[test]
 fn arc_of_empty_enum_drop_glue() {
     let rows = Rows::Host(vec![1, 2, 3]);
     assert_eq!(count(&rows), 3);
