@@ -11386,7 +11386,13 @@ fn sealed_crates(prog: &crate::program::Program, ncr: usize, anchors: &crate::di
     let mut own: Vec<bool> = (0..ncr).map(|c| {
         let krate = &prog.crates[c];
         let root = prog.mods.get(krate.root_mod as usize).and_then(|m| prog.file_paths.get(m.file as usize));
-        root.is_some_and(|p| anchors.sealed_source(p)) && crate::crates::crate_env_registered(prog.syms.str(krate.name), "OUT_DIR").is_none()
+        // A proc-macro world can open before the target's name table is
+        // populated. Its nodes have their own build outputs on every boot.
+        let output = match krate.env() {
+            Some(env) => env.get("OUT_DIR").is_some(),
+            None => crate::crates::crate_env_registered(prog.syms.str(krate.name), "OUT_DIR").is_some(),
+        };
+        root.is_some_and(|p| anchors.sealed_source(p)) && !output
     }).collect();
     for (path, &c) in prog.file_paths.iter().zip(&prog.file_crate) {
         if own.get(c as usize) == Some(&true) && !anchors.sealed_source(path) {
@@ -18279,6 +18285,29 @@ mod data_tests {
         assert_eq!(run(&mut ub, &b_ids, b_k, &b, Policy::Sandboxed, one), ([true; 3], [0, 0, 0, 2]), "the process environment is not an input of a confined macro");
         drop((ua, ub, uc));
         std::fs::remove_dir_all(top).unwrap();
+    }
+
+    #[test]
+    fn sealed_crates_use_the_host_node_environment() {
+        isolated_test!(sealed_crates_use_the_host_node_environment);
+        let session = std::sync::Arc::new(crate::Session::default());
+        let mut prog = crate::program::Program::new(&session);
+        let cargo = std::env::temp_dir().join("relax-sealed-cargo");
+        let anchors = crate::dirs::Anchors::of(&[("cargo", cargo.to_str().unwrap())], "");
+        let cfg = crate::cfg::CfgSet::host(&session, &[]);
+        for (i, name) in ["generated", "plain"].into_iter().enumerate() {
+            let root = cargo.join(format!("registry/src/index/{name}-1.0.0/src/lib.rs"));
+            let root = root.to_str().unwrap();
+            prog.sources = std::sync::Arc::new(prog.sources.overlay(root, std::sync::Arc::from(&b"#![no_std]"[..])));
+            let vars = if i == 0 { vec![("OUT_DIR".into(), "host".into())] } else { vec![] };
+            let env = crate::crates::CrateEnv::from_recorded(name, i as u128 + 1, 0, &vars);
+            prog.set_crate_env(crate::preload::crate_key(name, root, &cfg), std::sync::Arc::new(env));
+            prog.load_crate(name, root, 2021, cfg.clone(), vec![]).unwrap();
+        }
+        let closure = dep_closures(&prog, 2);
+        assert_eq!(sealed_crates(&prog, 2, &anchors, &closure), [false, true]);
+        crate::crates::set_crate_env("plain", vec![("OUT_DIR".into(), "target".into())]);
+        assert_eq!(sealed_crates(&prog, 2, &anchors, &closure), [false, true]);
     }
 
     /// Two checkouts `a` and `b` of one program over one cargo home, each with its own run dir,
