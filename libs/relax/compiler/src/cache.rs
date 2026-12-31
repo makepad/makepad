@@ -8437,6 +8437,25 @@ impl Cache {
         true
     }
 
+    /// The code stores a run of `root` opens even when other targets are omitted.
+    /// An instance of a function and a type from unrelated dependencies can be
+    /// stored in the first test that sees both (store_crate). A sibling test
+    /// can link that instance, but cannot promise it to its own next startup.
+    fn manifest_stores(&self, root: u32) -> Option<Vec<bool>> {
+        if self.pool_backend == PoolBackendMode::PoolV2 { return None; }
+        let domains = self.domains();
+        let sees = |c| domains.sees_all(root, &[c as u32]);
+        if (0..self.code_path.len()).all(sees) { return None; }
+        let mut paths = FxHashSet::default();
+        for (c, path) in self.code_path.iter().enumerate() {
+            if sees(c) {
+                paths.insert(path);
+                paths.extend(self.shared_path.get(c).and_then(Option::as_ref));
+            }
+        }
+        Some(self.stores.iter().map(|s| paths.contains(&s.path)).collect())
+    }
+
     /// A manifest or tail can use the same verified base entry as the image builder.
     /// Index pending code only when a twin actually needs its entry checked.
     fn manifest_twin_base(&mut self, u: &Unit, twin: u32, pending: &mut Option<FxHashMap<u128, usize>>,
@@ -8773,6 +8792,7 @@ impl Cache {
         let placed = img.as_ref().map(|(_, _, bits)| bits.as_slice());
         let twinlink = !relax_backend::stats::opt_off(&u.prog.session.options, "-twinlink");
         let not_called = if twinlink { crate::jit::prelinked_not_called(u) } else { Default::default() };
+        let stores = self.manifest_stores(root);
         let mut pending = None;
         let mut pruned_hashes = Vec::new();
         let mut new_list = Vec::with_capacity(list.len());
@@ -8794,6 +8814,14 @@ impl Cache {
                 }
             }
             if written.insert(identity_hash(&entry.0)) {
+                if let Some(stores) = &stores {
+                    let k = entry.1;
+                    let on_disk = self.code_index_at(k).is_some_and(|(s, _)| stores[s as usize]);
+                    let queued = self.pending_keys.contains(&k) && self.key_crate.get(&k).is_some_and(|&c| self.domains().sees_all(root, &[c]));
+                    // Keep the identity for lazy linking. The image still checks
+                    // each placed slot against its actual entry.
+                    if !on_disk && !queued { entry.1 = 0; }
+                }
                 new_list.push(entry);
                 if startup { new_before_present = new_list.len(); }
             }
@@ -17464,6 +17492,72 @@ mod data_tests {
         }) };
         assert_eq!(placed, order.len());
         (u.cache.take().unwrap(), order)
+    }
+
+    #[test]
+    fn startup_manifest_does_not_require_a_sibling_test_store() {
+        isolated_test!(startup_manifest_does_not_require_a_sibling_test_store);
+        let _unit = CACHE_UNIT.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("relax-sibling-code-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = dir.join("cache");
+        std::fs::write(dir.join("parser.rs"), "#![no_std]\npub fn parse<T>() {} pub fn common() {}").unwrap();
+        std::fs::write(dir.join("model.rs"), "#![no_std]\npub struct Value {}").unwrap();
+        for test in ["first", "second"] {
+            std::fs::write(dir.join(format!("{test}.rs")), "#![no_std]\npub fn root() { parser::parse::<model::Value>(); }").unwrap();
+        }
+        // Only the tests see both the generic function and its argument. The
+        // first test gets their instance's store, the second gets a cache hit.
+        let deps = &["parser", "model"][..];
+        let (u, all) = super::tests::unit_over(&dir, &[("parser", &[]), ("model", &[]), ("first", deps), ("second", deps)]);
+        let parse = super::tests::snapshot_def(&u, all["parser"], "parse");
+        let value = super::tests::snapshot_def(&u, all["model"], "Value");
+        let ty = u.tcx.tys.intern(TyKind::Adt(value, crate::types::List::EMPTY, crate::types::RegionArgsId::EMPTY));
+        let generic = u.fn_id(FnKey::Inst(parse, vec![ty]));
+        let common = image_test_slot(&u, "common");
+        let order = [common, generic];
+        image_test_record(&dir, &u, all["first"], &order);
+        let mut warm = open_test_cache(&u, &store);
+        let key = warm.slot_key(&u, generic).unwrap();
+        let ordinary = warm.slot_key(&u, common).unwrap();
+        // The writer can also know the entry only as a queued write.
+        let pending = dir.join("pending");
+        image_test_record(&pending, &u, all["second"], &order);
+        let mut cold = open_test_cache(&u, &pending.join("cache"));
+        cold.load_manifest(all["second"]);
+        assert_eq!(cold.manifest_old_keys, [ordinary, 0]);
+        drop(cold);
+        let (p, _) = warm.index_at(key).unwrap();
+        assert_eq!(warm.stores[p as usize].path, warm.code_path[all["first"] as usize]);
+        let mut first = open_test_cache(&u, &store);
+        first.load_manifest(all["first"]);
+        assert_eq!(first.manifest_old_keys, [ordinary, key]);
+        drop(first);
+        assert!(warm.record_manifest(&u, all["second"], &order, order.len(), &|| false));
+        warm.flush().unwrap();
+        drop(warm);
+
+        let (mut subset, one) = super::tests::unit_over(&dir, &[("parser", &[]), ("model", &[]), ("second", deps)]);
+        let mut cache = open_test_cache(&subset, &store);
+        cache.load_manifest(one["second"]);
+        assert!(!cache.has_code_key(key));
+        assert!(cache.has_code_key(ordinary));
+        assert!(cache.startup_manifest_valid(), "narrowing a test selection should preserve the startup slots");
+        assert_eq!(cache.manifest_old_keys, [ordinary, 0]);
+        // An entry the manifest did promise still has to exist.
+        let parser = cache.code_path[one["parser"] as usize].clone();
+        drop(cache);
+        let (prelink, slots) = image_test_prelink(&dir, &mut subset, one["second"]);
+        assert_eq!(slots, [image_test_slot(&subset, "common")]);
+        drop(prelink);
+        std::fs::remove_file(crate::store::current(&parser)).unwrap();
+        let mut cache = open_test_cache(&subset, &store);
+        cache.load_manifest(one["second"]);
+        assert!(cache.has_startup_manifest());
+        assert_eq!(cache.manifest_missing, 1);
+        assert!(!cache.startup_manifest_valid());
+        drop(cache);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
