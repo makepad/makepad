@@ -97,7 +97,7 @@ fn reuse_child() {
     let pre = std::mem::take(&mut prog.errors);
     // the store's mode as a check reads it: RELAX_CACHE=verify, a Verify check
     let mode = if std::env::var("RELAX_CACHE").as_deref() == Ok("verify") { crate::cache::Mode::Verify } else { crate::cache::Mode::On };
-    let mut reuse = std::env::var_os("RELAX_CHECK_REUSE_STORE").map(|s| crate::check_reuse::Reuse::open_in(&prog, root, &crates, std::path::Path::new(&s), mode));
+    let mut reuse = std::env::var_os("RELAX_CHECK_REUSE_STORE").and_then(|s| crate::check_reuse::Reuse::open_in(&prog, root, &crates, std::path::Path::new(&s), mode));
     if let Some(r) = reuse.as_ref().filter(|r| r.full()) {
         eprintln!("reuse child exit {}", crate::check_reuse::print_reused_texts(&r.reused_texts(&prog), r.crates()));
         return;
@@ -2419,6 +2419,7 @@ impl Incr2b {
 
     fn reuse(&self, prog: &crate::program::Program, crates: &[u32; 3], mode: crate::cache::Mode) -> crate::check_reuse::Reuse {
         crate::check_reuse::Reuse::open_in(prog, crates[2], crates, &self.0.join("store"), mode)
+            .expect("eligible imaged chain")
     }
 }
 
@@ -2429,6 +2430,20 @@ impl Incr2bRun {
         let counts = |s: &str| { let (a, b) = s.split_once('/').unwrap(); (a.parse().unwrap(), b.parse().unwrap()) };
         (counts(facts), counts(ifaces.strip_suffix(" interfaces").unwrap()))
     }
+}
+
+#[test]
+fn untracked_macro_in_the_checked_crate_skips_verdict_keys() {
+    isolated_test!(untracked_macro_in_the_checked_crate_skips_verdict_keys);
+    use crate::cache::Mode;
+    let ws = Incr2b::new("incr2c-untracked", "pub fn f() {}", "pub fn g() {}", "pub fn h() {}");
+    let (prog, crates) = ws.imaged_chain();
+    let open = |mode| crate::check_reuse::Reuse::open_in(&prog, crates[2], &crates, &ws.0.join("store"), mode);
+    assert!(open(Mode::On).is_some());
+    crate::crates::note_late_input_in(None, "app_pkg", 0, crate::pmhost::UNTRACKED_CALL, Some(crate::pmhost::UNTRACKED_MARK));
+    assert!(open(Mode::On).is_none());
+    assert!(open(Mode::ReadOnly).is_none());
+    assert!(open(Mode::Verify).is_some());
 }
 
 #[test]

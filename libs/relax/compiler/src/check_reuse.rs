@@ -1065,10 +1065,10 @@ impl<'a> Unstow<'a> {
 
 impl Reuse {
     /// The reuse of a one-shot check of `checked` rooted at `root`, in the cache's folder, in the
-    /// store's mode (RELAX_CACHE). None: the cache is off.
+    /// store's mode (RELAX_CACHE). None if off, or no verdict can be read or stored.
     pub(crate) fn open(prog: &Program, root: u32, checked: &[u32]) -> Option<Reuse> {
         let mode = crate::cache::mode_from_env(&prog.session.options)?;
-        let mut r = Self::open_in(prog, root, checked, &crate::dirs::relax_dir().join("cache"), mode);
+        let mut r = Self::open_in(prog, root, checked, &crate::dirs::relax_dir().join("cache"), mode)?;
         if r.write { r.after_std = Some(CheckWrite::default()); }
         Some(r)
     }
@@ -1076,7 +1076,7 @@ impl Reuse {
     /// `open` with the store in `dir`. On: the check stores what it finds. ReadOnly: it stores
     /// nothing. Verify: every crate is checked, nothing stored, and the stored body verdicts are
     /// compared with the bodies' checks.
-    pub(crate) fn open_in(prog: &Program, root: u32, checked: &[u32], dir: &Path, mode: crate::cache::Mode) -> Reuse {
+    pub(crate) fn open_in(prog: &Program, root: u32, checked: &[u32], dir: &Path, mode: crate::cache::Mode) -> Option<Reuse> {
         let (write, verify) = (mode == crate::cache::Mode::On, mode == crate::cache::Mode::Verify);
         let t0 = std::time::Instant::now();
         let n = prog.crates.len();
@@ -1085,7 +1085,6 @@ impl Reuse {
         checked.dedup();
         let crates = CrateFiles::index(prog);
         let idents: Vec<u128> = crates.iter().map(|c| c.ident).collect();
-        let heads: Vec<u128> = (0..n as u32).map(|c| head_hash(prog, c, &idents)).collect();
         let mut is_checked = vec![false; n];
         for &c in &checked { is_checked[c as usize] = true; }
         let closures: Vec<Vec<u32>> = checked.iter().map(|&c| crate::check::dependency_closure(prog, c)).collect();
@@ -1095,12 +1094,6 @@ impl Reuse {
         for &d in closures.iter().flatten() {
             if !prog.crates[d as usize].proc_macro && (is_checked[d as usize] || interface_stands_for(prog, d)) { iface_of[d as usize] = true; }
         }
-        let skipped = skipped_files(prog, None);
-        let text_files = crate_files(prog, &skipped);
-        let mut anchors = crate::dirs::Anchors::current(&crate::std_dir());
-        let texts: Vec<u128> = (0..n).map(|c| crate_hash(&anchors, "check-text", heads[c], text_files[c].iter().map(|(p, h)| (p.as_str(), *h)))).collect();
-        let env = env_key(prog);
-        let set = set_key(recipe_ident(prog, root), checked.iter().map(|&c| recipe_ident(prog, c)).collect());
         let sources = LateSources::new(prog.crates.iter().enumerate().map(|(i, c)| {
             // ColdFront marks fresh parses restored when their writes are queued.
             // Only a load from an image has no newly encoded front.
@@ -1123,9 +1116,19 @@ impl Reuse {
         if !tracked && std::env::var_os("RELAX_CHECK_TIMES").is_some() {
             eprintln!("check-reuse: untracked reads, attributed {}, caller verdicts eligible {readable}", observed.is_some());
         }
+        // Untracked reads can rule out both replay and publication. The check
+        // still runs in full, without hashing bodies and interfaces for the store.
+        if !readable && !verify { return None; }
+        let heads: Vec<u128> = (0..n as u32).map(|c| head_hash(prog, c, &idents)).collect();
+        let skipped = skipped_files(prog, None);
+        let text_files = crate_files(prog, &skipped);
+        let mut anchors = crate::dirs::Anchors::current(&crate::std_dir());
+        let texts: Vec<u128> = (0..n).map(|c| crate_hash(&anchors, "check-text", heads[c], text_files[c].iter().map(|(p, h)| (p.as_str(), *h)))).collect();
+        let env = env_key(prog);
+        let set = set_key(recipe_ident(prog, root), checked.iter().map(|&c| recipe_ident(prog, c)).collect());
         let write = write && tracked;
         let path = store_path(dir, set);
-        let store = if verify || !readable { None } else { open_check_store(&path, write) };
+        let store = if verify { None } else { open_check_store(&path, write) };
         // The active set includes a local fact record per crate, a cached interface per
         // table and a std-clean record. Copy hit payloads only for an upcoming compaction.
         let tables = iface_of.iter().filter(|&&of| of).count();
@@ -1344,7 +1347,7 @@ impl Reuse {
                 r.write = false;
                 r.files = text_files.into_iter().flatten().collect();
                 r.t_keys = t0.elapsed();
-                return r;
+                return Some(r);
             }
             r.run_hit = matches!(store.get_checked(r.run_key), Some((KIND_RUN, _)));
         }
@@ -1352,7 +1355,7 @@ impl Reuse {
         r.store = if !tracked { None } else if verify { open_check_store(&r.path, false) } else { store };
         r.files = text_files.into_iter().flatten().collect();
         r.t_keys = t0.elapsed();
-        r
+        Some(r)
     }
 
     /// The hits whose verdicts were checked against interfaces that changed since.
