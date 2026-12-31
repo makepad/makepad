@@ -151,6 +151,23 @@ enum Scrutinee {
     Borrowed(Val, TyId),
 }
 
+/// Pattern matching reads a snapshot. A shared reference binding must point at
+/// the original object, never the snapshot or a by-value temporary.
+#[derive(Clone, Copy)]
+struct PatPlace<'a> {
+    val: &'a [u8],
+    ty: TyId,
+    addr: Option<u64>,
+}
+
+impl<'a> PatPlace<'a> {
+    fn field(self, off: usize, size: usize, ty: TyId) -> Option<Self> {
+        let val = self.val.get(off..off.checked_add(size)?)?;
+        let addr = self.addr.and_then(|p| p.checked_add(off as u64));
+        Some(Self { val, ty, addr })
+    }
+}
+
 struct BorrowArg {
     index: usize,
     local: usize,
@@ -643,6 +660,47 @@ mod tests {
             impl Pair { const fn field(&self) -> u16 { self.right } }
             pub const FIELD: u16 = Pair { left: 3, right: 7 }.field();
             pub const DELTA: i8 = 127i8.wrapping_add(1).wrapping_sub(1);
+            pub enum Outer { Nested(Inner), Empty }
+            pub enum Inner { A, B }
+            impl Outer {
+                const fn tag(&self) -> u8 {
+                    match self {
+                        Self::Nested(inner) => match inner { Inner::A => 1, Inner::B => 2 },
+                        Self::Empty => 0,
+                    }
+                }
+            }
+            pub const TAG: u8 = Outer::Nested(Inner::B).tag();
+            const fn project(pair: &Pair) -> (&Pair, &u16) {
+                match pair { Pair { right, .. } => (pair, right) }
+            }
+            pub const PROJECT: (&Pair, &u16) = project(&Pair { left: 3, right: 7 });
+            pub struct Owned(&'static Pair);
+            const fn from_owned(v: Owned) -> &'static u16 {
+                match v { Owned(Pair { right, .. }) => right }
+            }
+            pub const INNER_REF: u16 = *from_owned(Owned(&Pair { left: 2, right: 9 }));
+            const fn from_array(v: &[u16; 2]) -> &u16 {
+                match v { [_, last] => last }
+            }
+            pub const ARRAY_REF: u16 = *from_array(&[3, 11]);
+            impl Pair {
+                const fn project_ptr(&self) -> *const u16 {
+                    match self { Pair { right, .. } => right as *const u16 }
+                }
+            }
+            pub const LOCAL_RAW: *const u16 = {
+                let p = Pair { left: 3, right: 7 };
+                p.project_ptr()
+            };
+            pub const LOCAL_REF: u16 = {
+                let pair = Pair { left: 3, right: 7 };
+                match pair { Pair { ref right, .. } => *right }
+            };
+            pub const MUT_REF: u16 = {
+                let mut pair = Pair { left: 3, right: 7 };
+                match &mut pair { Pair { right, .. } => *right }
+            };
             pub const SLOPE: f64 = core::f64::consts::SQRT_2 - 1.0;
             pub const ROUNDED: f32 = ((1u64 << 63) + (1u64 << 39) + 1) as f32;
             pub const IEEE: bool = (16777216.0f32 + 1.0) - 16777216.0 == 0.0
@@ -800,6 +858,14 @@ mod tests {
             assert_eq!(value("KEY"), Some(hash), "{:?}", last_failure());
             assert_eq!(value("EMPTY_VALUE"), Some(0xFFFF_0800_0000_0000), "{:?}", last_failure());
             assert_eq!(value("FIELD"), Some(7), "{:?}", last_failure());
+            assert_eq!(value("TAG"), Some(2), "{:?}", last_failure());
+            let pair = value("PROJECT").unwrap_or_else(|| panic!("{:?}", last_failure()));
+            assert_eq!((pair >> 64) as u64, pair as u64 + 2, "the original field's address");
+            assert_eq!(value("INNER_REF"), Some(9), "{:?}", last_failure());
+            assert_eq!(value("ARRAY_REF"), Some(11), "{:?}", last_failure());
+            assert_eq!(value("LOCAL_RAW"), None, "a projection of a local receiver cannot escape");
+            assert_eq!(value("LOCAL_REF"), None, "a local snapshot has no stable address");
+            assert_eq!(value("MUT_REF"), None, "a mutable binding still needs the native evaluator");
             assert_eq!(value("DELTA"), Some(127));
             assert_eq!(value("SLOPE"), Some((std::f64::consts::SQRT_2 - 1.0).to_bits() as u128), "{:?}", last_failure());
             assert_eq!(value("ROUNDED"), Some(0x5f00_0001), "{:?}", last_failure());
@@ -1607,6 +1673,7 @@ impl<'a> Ctx<'a> {
             ExprKind::MethodCall(recv, row) => {
                 let args = self.u.prog.files[file].ast.row(row).args;
                 let m = b.methods.get(&e.0)?;
+                let mut snapshot = None;
                 let (mut rv, rt) = match (m.derefs, m.autoref) {
                     (0, 0) => (self.eval(b, env, recv)?, b.ty(recv)),
                     (0, 1) => {
@@ -1638,6 +1705,7 @@ impl<'a> Ctx<'a> {
                                 } else {
                                     self.u.data(&v, l.align.max(8) as u64, crate::syms::DataKind::Typed(rt))
                                 };
+                                if l.size != 0 { snapshot = Some(a..=a.checked_add(l.size as u64)?); }
                                 Val::word(a)
                             }
                             None => return None,
@@ -1669,7 +1737,15 @@ impl<'a> Ctx<'a> {
                     let a = self.u.prog.files[file].ast.list(args)[k];
                     vals.push(self.eval(b, env, a)?);
                 }
-                self.call_const_fn(def, gargs, false, vals, t, env, &[])
+                let result = self.call_const_fn(def, gargs, false, vals, t, env, &[])?;
+                if let Some(range) = snapshot {
+                    // A reference used during the call may point into the copy
+                    // of a local receiver. No such pointer can leave the call.
+                    for off in crate::syms::value_pointer_offsets(self.u, t, &result)? {
+                        if range.contains(&rd_u64(&result, off as usize)?) { return None; }
+                    }
+                }
+                Some(result)
             }
             ExprKind::Call(f, args) => {
                 if b.legacy_args.contains_key(&e.0) || b.call_derefs(e.0).is_some() {
@@ -2028,16 +2104,30 @@ impl<'a> Ctx<'a> {
         Some(Scrutinee::Value(value, ty))
     }
 
-    fn pat_deref(&mut self, val: &[u8], ty: TyId) -> Option<(Val, TyId)> {
+    fn pat_deref(&mut self, val: &[u8], ty: TyId) -> Option<(Val, TyId, Option<u64>)> {
         let TyKind::Ref(mutable, inner, _) = self.kind(ty) else { return None };
         let p = rd_u64(val, 0)?;
         if p == 0 { return None; }
         if matches!(self.kind(inner), TyKind::Slice(_)) {
-            return (!mutable && val.len() == 16).then(|| (Val::of(val), inner));
+            return (!mutable && val.len() == 16).then(|| (Val::of(val), inner, None));
         }
-        let n = self.size(inner) as usize;
-        // SAFETY: a sized reference in a constant points into stable initialized storage.
-        Some((Val::of(unsafe { std::slice::from_raw_parts(p as *const u8, n) }), inner))
+        if val.len() != 8 || self.u.lay.is_unsized(&crate::layout::LayoutCx::new(&self.u.prog), &mut self.u.tcx, inner) { return None; }
+        let layout = self.layout(inner);
+        let n = layout.size as usize;
+        if n == 0 { return Some((Val::UNIT, inner, None)); }
+        // A static can be read by value. Give reference bindings an address
+        // only in immutable unit data, never a symbolic address on the target.
+        let (base, len, stable) = match self.u.syms.object_of(p) {
+            Some((base, len, align, writable)) => (base, len, !writable && align >= layout.align as u64),
+            None => {
+                let (base, _, len) = self.u.syms.static_span_containing(p)?;
+                (base, len, false)
+            }
+        };
+        if p.checked_sub(base)?.checked_add(n as u64)? > len { return None; }
+        let addr = (!mutable && stable && p % (layout.align.max(1) as u64) == 0).then_some(p);
+        // SAFETY: this range belongs to a data object of the live unit.
+        Some((Val::of(unsafe { std::slice::from_raw_parts(p as *const u8, n) }), inner, addr))
     }
 
     fn match_pat(&mut self, b: &Body, env: &mut Env, pat: crate::ast::PatId, scrut: &Scrutinee) -> Option<bool> {
@@ -2048,7 +2138,8 @@ impl<'a> Ctx<'a> {
                 // A reference binding would need a place that survives the
                 // match. Fail closed if this arm would expose such a binding.
                 let mut binds = Vec::new();
-                let matched = self.match_pat_body(b, env, pat, bytes, *inner, &mut binds)?;
+                let place = PatPlace { val: bytes, ty: *inner, addr: None };
+                let matched = self.match_pat_body(b, env, pat, place, &mut binds)?;
                 return binds.is_empty().then_some(matched);
             }
         };
@@ -2064,7 +2155,7 @@ impl<'a> Ctx<'a> {
             }
         }
         let mut binds = Vec::new();
-        let matched = self.match_pat_inner(b, env, pat, val, ty, &mut binds)?;
+        let matched = self.match_pat_inner(b, env, pat, PatPlace { val, ty, addr: None }, &mut binds)?;
         if matched {
             for (li, v) in binds {
                 if env.locals.len() <= li { env.locals.resize(li + 1, None); }
@@ -2079,18 +2170,17 @@ impl<'a> Ctx<'a> {
         b: &Body,
         env: &mut Env,
         pat: crate::ast::PatId,
-        val: &[u8],
-        ty: TyId,
+        place: PatPlace<'_>,
         binds: &mut Vec<(usize, Val)>,
     ) -> Option<bool> {
         // Apply match-ergonomics auto-derefs recorded on this pattern.
         let derefs = b.pat_derefs.get(&pat.0).copied().unwrap_or(0);
-        if derefs == 0 { return self.match_pat_body(b, env, pat, val, ty, binds); }
-        let (mut value, mut inner) = self.pat_deref(val, ty)?;
+        if derefs == 0 { return self.match_pat_body(b, env, pat, place, binds); }
+        let (mut value, mut ty, mut addr) = self.pat_deref(place.val, place.ty)?;
         for _ in 1..derefs {
-            (value, inner) = self.pat_deref(&value, inner)?;
+            (value, ty, addr) = self.pat_deref(&value, ty)?;
         }
-        self.match_pat_body(b, env, pat, &value, inner, binds)
+        self.match_pat_body(b, env, pat, PatPlace { val: &value, ty, addr }, binds)
     }
 
     fn match_pat_body(
@@ -2098,20 +2188,20 @@ impl<'a> Ctx<'a> {
         b: &Body,
         env: &mut Env,
         pat: crate::ast::PatId,
-        val: &[u8],
-        ty: TyId,
+        place: PatPlace<'_>,
         binds: &mut Vec<(usize, Val)>,
     ) -> Option<bool> {
         use crate::ast::Pat;
+        let PatPlace { val, ty, addr } = place;
         let file = b.file as usize;
         let p = *self.u.prog.files[file].ast.pat(pat);
         match p {
             Pat::Wild | Pat::Rest => Some(true),
-            Pat::Paren(inner) => self.match_pat_inner(b, env, inner, val, ty, binds),
+            Pat::Paren(inner) => self.match_pat_inner(b, env, inner, place, binds),
             Pat::Or(list) => {
                 for sub in self.u.prog.files[file].ast.list(list).to_vec() {
                     let mut sub_binds = Vec::new();
-                    if self.match_pat_inner(b, env, sub, val, ty, &mut sub_binds)? {
+                    if self.match_pat_inner(b, env, sub, place, &mut sub_binds)? {
                         binds.extend(sub_binds);
                         return Some(true);
                     }
@@ -2120,9 +2210,18 @@ impl<'a> Ctx<'a> {
             }
             Pat::Ident { by_ref, sub, .. } => {
                 if let Some(&li) = b.pat_local.get(&pat.0) {
-                    if by_ref || b.pat_bind_ref.contains_key(&pat.0) { return None; }
+                    if by_ref || b.pat_bind_ref.contains_key(&pat.0) {
+                        let addr = addr?;
+                        let TyKind::Ref(false, target, _) = self.kind(b.locals.get(li as usize)?.ty) else { return None };
+                        if sub.is_some() || target != ty || val.is_empty()
+                            || !self.u.tcx.is_freeze(&self.u.prog, crate::tcx::TypingEnv::fully_monomorphized(&self.u.prog), ty) { return None; }
+                        let l = self.layout(ty);
+                        if l.size as usize != val.len() || addr % (l.align.max(1) as u64) != 0 { return None; }
+                        binds.push((li as usize, Val::word(addr)));
+                        return Some(true);
+                    }
                     if let Some(sp) = sub.get() {
-                        if !self.match_pat_inner(b, env, sp, val, ty, binds)? {
+                        if !self.match_pat_inner(b, env, sp, place, binds)? {
                             return Some(false);
                         }
                     }
@@ -2156,8 +2255,8 @@ impl<'a> Ctx<'a> {
                 Some(true)
             }
             Pat::Ref(_, inner) => {
-                let (out, inner_ty) = self.pat_deref(val, ty)?;
-                self.match_pat_inner(b, env, inner, &out, inner_ty, binds)
+                let (out, ty, addr) = self.pat_deref(val, ty)?;
+                self.match_pat_inner(b, env, inner, PatPlace { val: &out, ty, addr }, binds)
             }
             Pat::Slice(ps) => {
                 if let TyKind::Array(elem, n) = self.kind(ty) {
@@ -2180,8 +2279,8 @@ impl<'a> Ctx<'a> {
                             Some(r) if i > r => (n - (pats.len() - i), 1, elem),
                             _ => (i, 1, elem),
                         };
-                        let part = val.get(index * stride..(index + count) * stride)?;
-                        if !self.match_pat_inner(b, env, sp, part, part_ty, binds)? { return Some(false); }
+                        let part = place.field(index * stride, count * stride, part_ty)?;
+                        if !self.match_pat_inner(b, env, sp, part, binds)? { return Some(false); }
                     }
                     return Some(true);
                 }
@@ -2226,7 +2325,8 @@ impl<'a> Ctx<'a> {
                     // SAFETY: the length check places every fixed element inside the
                     // immutable data object for the lifetime of this evaluation.
                     let part = unsafe { std::slice::from_raw_parts(at as *const u8, stride) };
-                    if !self.match_pat_inner(b, env, sp, part, elem, binds)? { return Some(false); }
+                    let part = PatPlace { val: part, ty: elem, addr: Some(at) };
+                    if !self.match_pat_inner(b, env, sp, part, binds)? { return Some(false); }
                 }
                 Some(true)
             }
@@ -2246,7 +2346,7 @@ impl<'a> Ctx<'a> {
                     let off = *l.fields.get(i)? as usize;
                     let ft = ts[i];
                     let fsz = self.size(ft) as usize;
-                    if !self.match_pat_inner(b, env, sp, val.get(off..off + fsz)?, ft, binds)? { return Some(false); }
+                    if !self.match_pat_inner(b, env, sp, place.field(off, fsz, ft)?, binds)? { return Some(false); }
                 }
                 let start = ts.len() - after.len();
                 for (j, &sp) in after.iter().enumerate() {
@@ -2254,7 +2354,7 @@ impl<'a> Ctx<'a> {
                     let off = *l.fields.get(i)? as usize;
                     let ft = ts[i];
                     let fsz = self.size(ft) as usize;
-                    if !self.match_pat_inner(b, env, sp, val.get(off..off + fsz)?, ft, binds)? { return Some(false); }
+                    if !self.match_pat_inner(b, env, sp, place.field(off, fsz, ft)?, binds)? { return Some(false); }
                 }
                 Some(true)
             }
@@ -2263,6 +2363,7 @@ impl<'a> Ctx<'a> {
                 let TyKind::Adt(adt_def, args, _) = self.kind(ty) else { return None };
                 let adt = self.u.tcx.adts.get(&adt_def)?.clone();
                 if adt.is_union { return None; }
+                let place = if adt.repr_packed != 0 { PatPlace { addr: None, ..place } } else { place };
                 let vi = match b.pat_res.get(&pat.0).copied() {
                     Some(Res::Def(d)) if self.u.prog.def(d).kind == DefKind::Variant => self.u.prog.def(d).sub,
                     _ => 0,
@@ -2288,7 +2389,7 @@ impl<'a> Ctx<'a> {
                     let off = field_off(i)?;
                     let ft = self.u.tcx.field_ty(&self.u.prog, tenv, adt_def, vi, i as u32, self.u.tcx.tys.list(args));
                     let fsz = self.size(ft) as usize;
-                    if !self.match_pat_inner(b, env, sp, val.get(off..off + fsz)?, ft, binds)? { return Some(false); }
+                    if !self.match_pat_inner(b, env, sp, place.field(off, fsz, ft)?, binds)? { return Some(false); }
                 }
                 let start = nf - after.len();
                 for (j, &sp) in after.iter().enumerate() {
@@ -2296,7 +2397,7 @@ impl<'a> Ctx<'a> {
                     let off = field_off(i)?;
                     let ft = self.u.tcx.field_ty(&self.u.prog, tenv, adt_def, vi, i as u32, self.u.tcx.tys.list(args));
                     let fsz = self.size(ft) as usize;
-                    if !self.match_pat_inner(b, env, sp, val.get(off..off + fsz)?, ft, binds)? { return Some(false); }
+                    if !self.match_pat_inner(b, env, sp, place.field(off, fsz, ft)?, binds)? { return Some(false); }
                 }
                 Some(true)
             }
@@ -2305,6 +2406,7 @@ impl<'a> Ctx<'a> {
                 let TyKind::Adt(adt_def, args, _) = self.kind(ty) else { return None };
                 let adt = self.u.tcx.adts.get(&adt_def)?.clone();
                 if adt.is_union { return None; }
+                let place = if adt.repr_packed != 0 { PatPlace { addr: None, ..place } } else { place };
                 let vi = match b.pat_res.get(&pat.0).copied() {
                     Some(Res::Def(d)) if self.u.prog.def(d).kind == DefKind::Variant => self.u.prog.def(d).sub,
                     _ => 0,
@@ -2325,7 +2427,7 @@ impl<'a> Ctx<'a> {
                     let off = if adt.is_enum { *l.variant_fields.get(vi as usize)?.get(fi)? as usize } else { *l.fields.get(fi)? as usize };
                     let ft = self.u.tcx.field_ty(&self.u.prog, tenv, adt_def, vi, fi as u32, self.u.tcx.tys.list(args));
                     let fsz = self.size(ft) as usize;
-                    if !self.match_pat_inner(b, env, fp.pat, val.get(off..off + fsz)?, ft, binds)? { return Some(false); }
+                    if !self.match_pat_inner(b, env, fp.pat, place.field(off, fsz, ft)?, binds)? { return Some(false); }
                 }
                 Some(true)
             }
