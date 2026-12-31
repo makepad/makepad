@@ -540,15 +540,26 @@ impl TokenStream {
 
 pub mod token_stream {
     use super::TokenTree;
-    /// Iterator over a stream's trees (moves them out; kept reversed so `next` is a pop).
+    /// A parser can fork its cursor for lookahead without copying the tail.
+    /// Only a tree taken while another cursor exists needs to be cloned.
     #[derive(Clone)]
     pub struct IntoIter {
-        pub(crate) rev: std::vec::Vec<TokenTree>,
+        pub(crate) trees: std::sync::Arc<std::vec::IntoIter<TokenTree>>,
+        pub(crate) offset: usize,
     }
     impl Iterator for IntoIter {
         type Item = TokenTree;
         fn next(&mut self) -> Option<TokenTree> {
-            self.rev.pop()
+            if let Some(trees) = std::sync::Arc::get_mut(&mut self.trees) {
+                return trees.nth(std::mem::replace(&mut self.offset, 0));
+            }
+            let tree = self.trees.as_slice().get(self.offset)?.clone();
+            self.offset += 1;
+            Some(tree)
+        }
+        fn size_hint(&self) -> (usize, Option<usize>) {
+            let remaining = self.trees.as_slice().len() - self.offset;
+            (remaining, Some(remaining))
         }
     }
 }
@@ -558,12 +569,8 @@ impl IntoIterator for TokenStream {
     type IntoIter = token_stream::IntoIter;
     fn into_iter(mut self) -> token_stream::IntoIter {
         // mem::replace, not a field move: Relax drops a partially moved struct whole (boot B4)
-        let mut v = std::mem::replace(&mut self.trees, Vec::new());
-        let mut rev = Vec::with_capacity(v.len());
-        while let Some(t) = v.pop() {
-            rev.push(t);
-        }
-        token_stream::IntoIter { rev }
+        let trees = std::mem::replace(&mut self.trees, Vec::new());
+        token_stream::IntoIter { trees: std::sync::Arc::new(trees.into_iter()), offset: 0 }
     }
 }
 
