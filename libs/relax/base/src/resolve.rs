@@ -479,20 +479,21 @@ struct DiskStamp {
 }
 
 impl DiskStamp {
+    // Without a change time and file identity no stat can witness a read.
+    #[cfg(not(unix))]
+    fn of(_path: &str) -> Option<DiskStamp> {
+        None
+    }
+
+    #[cfg(unix)]
     fn of(path: &str) -> Option<DiskStamp> {
+        use std::os::unix::fs::MetadataExt;
         let m = std::fs::metadata(path).ok()?;
         if !m.is_file() {
             return None;
         }
-        #[cfg(unix)]
-        let (changed, file) = {
-            use std::os::unix::fs::MetadataExt;
-            ((m.ctime(), m.ctime_nsec()), (m.dev(), m.ino()))
-        };
-        // no change time or inode to tell a rewritten or replaced file apart: a zero change time
-        // is never settled, so no stamp witnesses a file here
-        #[cfg(not(unix))]
-        let (changed, file) = ((0, 0), (0, 0));
+        let changed = (m.ctime(), m.ctime_nsec());
+        let file = (m.dev(), m.ino());
         Some(DiskStamp { len: m.len(), modified: since_epoch(m.modified().ok()?), changed, file })
     }
 
@@ -4350,7 +4351,11 @@ extra = []
         let ws = "[workspace]\nresolver = \"2\"\nmembers = [\"app\", \"lib\"]\n[workspace.dependencies]\nlib = { path = \"lib\", features = [\"one\"] }\n";
         let make = |name: &str, files: &[(String, String)]| tree(name, &files.iter().map(|(p, t)| (p.as_str(), t.as_str())).collect::<Vec<_>>());
         let root = make("kept", &files(ws, &lock("1.0.0"), lib));
-        let graph = |root: &str| unit_graph(sess, root, "app", &[]).unwrap_or_else(|e| panic!("{root}: {e}")).to_json().replace(&normalize(root), "<root>");
+        let graph = |root: &str| {
+            let mut graph = unit_graph(sess, root, "app", &[]).unwrap_or_else(|e| panic!("{root}: {e}"));
+            for u in &mut graph.units { u.src_path = normalize(&u.src_path); }
+            graph.to_json().replace(&normalize(root), "<root>")
+        };
         let under = format!("{}/", normalize(&root));
         let kept = || KNOWN.read().unwrap().iter().filter(|(p, _)| p.starts_with(&under)).map(|(p, k)| (p.clone(), k.clone())).collect::<Vec<_>>();
         let same = |a: &[(String, std::sync::Arc<Known>)], b: &[(String, std::sync::Arc<Known>)]| {
@@ -4388,6 +4393,20 @@ extra = []
         let last = graph(&root);
         assert!(last.contains(r#""features":["two"]"#) && last.contains("dep-2.0.0/src/lib.rs") && last.contains("/lib#0.2.0\""), "{last}");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn a_file_without_a_change_stamp_is_read_again() {
+        let root = tree("no-stamp", &[("Cargo.toml", "[package]\nname = \"a\"\n")]);
+        let path = format!("{}/Cargo.toml", normalize(&root));
+        let time = std::fs::metadata(&path).unwrap().modified().unwrap();
+        assert!(DiskStamp::of(&path).is_none());
+        assert!(known(&path).unwrap().witness.is_none());
+        std::fs::write(&path, "[package]\nname = \"b\"\n").unwrap();
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(time).unwrap();
+        assert_eq!(&*known(&path).unwrap().text, "[package]\nname = \"b\"\n");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// A kept file whose stamp is settled and fine-grained is used unread while the stamp holds; a
