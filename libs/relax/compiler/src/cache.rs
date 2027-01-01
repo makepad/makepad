@@ -22558,6 +22558,7 @@ unsafe fn cached_const(up: *mut Unit, def: DefId, args: &[TyId], preplaced: bool
     // Includes nested CTFE reads and preplaced statics. Neither may import host pointer values.
     if (*up).cache_target_only { return None; }
     let c = (&*up).cache.as_ref()?.get();
+    if (&*c).mode == Mode::Verify { return None; }
     let (key, _, _) = (&mut *c).const_key(&*up, def, args)?;
     let (owned, ptr, len) = {
         let (kind, payload) = (&*c).get(key)?;

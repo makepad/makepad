@@ -3402,11 +3402,11 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
                 verbose!("relax cache: {:?}, front images", mode);
             }
         }
-        // `makepad check` of an app (not a watch or warm session, a selftest or a workspace check):
-        // the crates it checks load again, every crate before them comes from the collected image
-        // as a run's does -- their resolution and expansion record what the check's lints read
-        // (import and macro uses). The others parse every crate.
-        let check_restore = check && !watch && !root_only && !selftest && !workspace_check;
+        // `makepad check` of an app or `--root-only` target (not a watch, selftest, or workspace
+        // check): the checked crates load again, every crate before them comes from the collected
+        // image as a run's does -- their resolution and expansion record what the check's lints
+        // read (import and macro uses). The others parse every crate.
+        let check_restore = check && !watch && !selftest && !workspace_check;
         // Each test process needs fresh import and macro uses for its subject. Keep all targets
         // last so the processes share one load order and collected prefix. A warm one-shot run
         // can take the other targets from their crate images after that (prepare_test_suffix).
@@ -3416,11 +3416,15 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
         if check_restore || test_lints {
             let mut roots = std::collections::HashSet::from([crate::vfs::normalize_path(&g.crates[subject_ci].src_path)]);
             // (a check of a package with several bins checks each of them: app_roots below)
-            roots.extend(g.bins.iter().map(|&ci| crate::vfs::normalize_path(&g.crates[ci].src_path)));
+            if !root_only {
+                roots.extend(g.bins.iter().map(|&ci| crate::vfs::normalize_path(&g.crates[ci].src_path)));
+            }
             if check_restore {
-                roots.extend(resolved_app_roots.iter().cloned());
-                let own_dir = &g.pkg[g.root].0;
-                roots.extend((0..g.crates.len()).filter(|&c| g.pkg[c].0 == *own_dir).map(|c| crate::vfs::normalize_path(&g.crates[c].src_path)));
+                if !root_only {
+                    roots.extend(resolved_app_roots.iter().cloned());
+                    let own_dir = &g.pkg[g.root].0;
+                    roots.extend((0..g.crates.len()).filter(|&c| g.pkg[c].0 == *own_dir).map(|c| crate::vfs::normalize_path(&g.crates[c].src_path)));
+                }
                 // These crates' lints need fresh import and macro uses too.
                 roots.extend(also_graph.iter().map(|&c| crate::vfs::normalize_path(&g.crates[c].src_path)));
             }
@@ -4335,6 +4339,21 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
         let t = Instant::now();
         let mut boot_cache = if selftest { None } else { check_boot_cache(&mut u, options, collected_definitions.as_ref()) };
         if check_times { phase("boot cache snapshot", t); }
+        // A one-shot check that already opened a boot cache, or cannot reuse crate verdicts
+        // (and will therefore evaluate constants and run the std check), lends the cache to the
+        // unit up front so constant initializers reuse and record KIND_CONST entries instead of
+        // re-evaluating every constant on each warm check, and std check reuses the open cache.
+        let lent_for_check = !selftest && u.cache.is_none()
+            && (boot_cache.is_some() || reuse.is_none())
+            && match boot_cache.take().map(Ok).or_else(|| {
+                crate::cache::mode_from_env(options)
+                    .filter(|&m| m != crate::cache::Mode::Verify)
+                    .map(|m| crate::cache::Cache::open_collected(&*u, m, collected_definitions.as_ref()))
+            }) {
+                Some(Ok(c)) => { u.set_cache(c); true }
+                Some(Err(e)) => { verbose!("relax check: cache not attached for check: {e}"); false }
+                None => false,
+            };
         let t = Instant::now();
         let (code, check_foreign) = match reuse.as_mut() {
             Some(r) => {
@@ -4344,6 +4363,12 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
             }
             None => crate::check::check_crate(&mut u, root, &checked, pre, selftest),
         };
+        if lent_for_check {
+            if let Some(c) = u.cache.as_ref() {
+                // SAFETY: check_crate threads have joined; this thread owns the unit.
+                unsafe { (*c.get()).flush_deferred_consts(&u); }
+            }
+        }
         for (name, n) in check_foreign {
             match foreign.iter_mut().find(|(old, _)| *old == name) {
                 Some(x) => x.1 += n,
@@ -4367,10 +4392,8 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
                 verbose!("relax check: std for the target: {} crates, 0 body owners checked, 0 errors (cached std check)", std_crates.len());
             } else {
                 // std's clean verdicts are looked up and stored in the unit's cache, as a run's app
-                // check keeps its own (check.rs prepare_check). A check's unit has none: it is lent the
-                // cache this check writes its front images with (opened here when it records no
-                // collected image), whose verdicts are written right after (record_check_front may
-                // write nothing); else every check that repeats no passing one checks all of std again.
+                // check keeps its own (check.rs prepare_check). A check's unit has none unless it
+                // was lent above: open it here when needed, and flush right after.
                 let lent = u.cache.is_none() && match boot_cache.take().map(Ok).or_else(|| crate::cache::mode_from_env(options).map(|m| crate::cache::Cache::open_collected(&*u, m, collected_definitions.as_ref()))) {
                     Some(Ok(c)) => { u.set_cache(c); true }
                     Some(Err(e)) => { verbose!("relax check: std's verdicts not looked up: {e}"); false }
@@ -4390,6 +4413,13 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
                     if let (Some(r), Some(key)) = (reuse.as_mut(), key) { r.record_std_clean(key, &u.prog, &std_crates); }
                 }
                 verbose!("relax check: std for the target: {} crates, {} body owners checked, {} errors", std_crates.len(), crate::check::RUN_CHECK[1].load(Ordering::Relaxed), errors.len());
+            }
+            if lent_for_check {
+                if let Some(c) = u.cache.take() {
+                    let mut c = (*c).into_inner();
+                    if let Err(e) = c.flush() { verbose!("relax check: check cache not written: {e}"); }
+                    boot_cache = Some(c);
+                }
             }
             phase("std check", t);
             if let Some(r) = &mut reuse { r.flush_after_std(options.verbose); }
