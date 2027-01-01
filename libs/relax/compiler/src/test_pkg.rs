@@ -355,7 +355,7 @@ pub fn cmd_test_package_with_session(run_sess: &std::sync::Arc<crate::Session>, 
     if runs_tests && !live {
         for (name, _, _) in every_bin {
             match start_bin_check(&exe, &profile, &pre, &package, name, &flags) {
-                Ok(child) => bin_checks.0.push(BinCheck { name: name.clone(), child: Some(child), t0: std::time::Instant::now() }),
+                Ok(check) => bin_checks.0.push(check),
                 Err(e) => {
                     eprintln!("relax test: starting the check of bin `{name}`: {e}");
                     return 101;
@@ -440,7 +440,7 @@ pub fn cmd_test_package_with_session(run_sess: &std::sync::Arc<crate::Session>, 
         code = 101;
     }
     if let Some(sig) = stop::signalled() { return 128 + sig; }
-    if unmatched && !matched {
+    if code == 0 && unmatched && !matched {
         eprintln!("error: no test matched {}", prog.join(" "));
         return makepad_remote::hot::NO_TESTS_EXIT;
     }
@@ -658,16 +658,30 @@ fn select_tests(package: &str, asked: TestSelection<'_>, targets: &crate::resolv
 /// join (finish_bin_checks) ends them with the command.
 struct BinChecks(Vec<BinCheck>);
 
+type CheckReader = std::thread::JoinHandle<std::io::Result<Vec<u8>>>;
+
 struct BinCheck {
     name: String,
-    child: Option<std::process::Child>,
+    child: Option<(std::process::Child, [CheckReader; 2])>,
     t0: std::time::Instant,
+}
+
+/// Drain both pipes during the test run. A check blocked writing diagnostics
+/// can be holding a build script claim the test needs.
+fn check_pipe() -> std::io::Result<(std::io::PipeWriter, CheckReader)> {
+    let (mut read, write) = std::io::pipe()?;
+    let reader = std::thread::Builder::new().name("run-check-output".into()).spawn(move || {
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut read, &mut bytes)?;
+        Ok(bytes)
+    })?;
+    Ok((write, reader))
 }
 
 impl Drop for BinChecks {
     fn drop(&mut self) {
         for c in &mut self.0 {
-            let Some(mut child) = c.child.take() else { continue };
+            let Some((mut child, _readers)) = c.child.take() else { continue };
             // the check leads a process group of its own (start_bin_check)
             #[cfg(unix)]
             crate::reload::host::end_group(child.id());
@@ -681,7 +695,7 @@ impl Drop for BinChecks {
 /// `makepad check --root-only <package> --bin <bin>` with the runs' profile, loader options and
 /// feature flags: the bin crate's bodies type- and borrow-checked as rustc builds the bin, the
 /// crates under it read for their items only. Its output is kept for finish_bin_checks.
-fn start_bin_check(exe: &std::path::Path, profile: &str, pre: &[String], package: &str, bin: &str, flags: &[String]) -> std::io::Result<std::process::Child> {
+fn start_bin_check(exe: &std::path::Path, profile: &str, pre: &[String], package: &str, bin: &str, flags: &[String]) -> std::io::Result<BinCheck> {
     let mut a: Vec<String> = ["check", "--no-serve", "--root-only", "--profile", profile].iter().map(|w| w.to_string()).collect();
     // the runs' loader options, but a report and the run's own words (finish_bin_checks says
     // what the check found)
@@ -704,11 +718,14 @@ fn start_bin_check(exe: &std::path::Path, profile: &str, pre: &[String], package
             a.push(w.clone());
         }
     }
+    let (stderr, err) = check_pipe()?;
+    let (stdout, out) = check_pipe()?;
     let mut cmd = std::process::Command::new(exe);
-    cmd.args(&a).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    cmd.args(&a).stdin(std::process::Stdio::null()).stdout(stdout).stderr(stderr);
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
-    cmd.spawn()
+    let child = cmd.spawn()?;
+    Ok(BinCheck { name: bin.to_string(), child: Some((child, [err, out])), t0: std::time::Instant::now() })
 }
 
 /// Waits for the bins' checks and prints what they found, rustc's way: their diagnostics, and a
@@ -716,15 +733,29 @@ fn start_bin_check(exe: &std::path::Path, profile: &str, pre: &[String], package
 fn finish_bin_checks(checks: &mut BinChecks, package: &str, verbose: bool) -> bool {
     let mut failed = false;
     for c in &mut checks.0 {
-        let Some(child) = c.child.take() else { continue };
+        let Some((mut child, readers)) = c.child.take() else { continue };
         let t_join = std::time::Instant::now();
         // a signal now ends the check (its group), as it ends a run
         stop::started(child.id());
-        let out = child.wait_with_output();
+        let mut text = String::new();
+        for reader in readers {
+            match reader.join().unwrap_or_else(|_| Err(std::io::Error::other("check output reader panicked"))) {
+                Ok(bytes) => text.push_str(&String::from_utf8_lossy(&bytes)),
+                Err(e) => {
+                    eprintln!("relax test: reading the check of bin `{}`: {e}", c.name);
+                    failed = true;
+                }
+            }
+        }
+        let status = child.wait();
         stop::ended();
-        let (status, text) = match out {
-            Ok(o) => (o.status.code(), format!("{}{}", String::from_utf8_lossy(&o.stderr), String::from_utf8_lossy(&o.stdout))),
-            Err(e) => (None, format!("relax test: waiting for the check of bin `{}`: {e}\n", c.name)),
+        let status = match status {
+            Ok(s) => s.code(),
+            Err(e) => {
+                eprintln!("relax test: waiting for the check of bin `{}`: {e}", c.name);
+                failed = true;
+                continue;
+            }
         };
         if stop::signalled().is_some() { return true; }
         // the check's own lines (counts, timings) are Relax's, not the bin's
@@ -940,6 +971,17 @@ fn is_rust_block(info: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn bin_diagnostics_drain_before_the_tests_join() {
+        use std::io::Write;
+        let (mut writer, reader) = super::check_pipe().unwrap();
+        let diagnostic = b"error: trait bound not satisfied\n".repeat(32768);
+        writer.write_all(&diagnostic).unwrap();
+        drop(writer);
+        assert_eq!(reader.join().unwrap().unwrap(), diagnostic);
+    }
+
     #[test]
     fn affected_runs_only_selected_tests() {
         use super::{porcelain_paths, Affected, Selected};
