@@ -494,6 +494,18 @@ impl FrontImages {
         }
     }
 
+    /// True when all the crates kept out of the collected image for test lints are current.
+    /// Only after checking the shared prefix can a one-shot test restrict fresh parses to
+    /// its subject. The other targets then use the usual validated crate and file images.
+    pub(crate) fn prepare_test_suffix(&self, pre: &[crate::preload::PreCrate], restored: usize, subject: Option<usize>) -> bool {
+        if !self.reload_current() || restored != self.reload_prefix(pre) { return false; }
+        if let Some(i) = subject {
+            let c = &pre[i];
+            self.reload_crates(vec![(c.name.clone(), c.root.clone())]);
+        }
+        true
+    }
+
     /// The load order for `pre` (std first, every crate after its dependencies), as positions
     /// in `pre`: the order the last collected image of these crates was recorded in, with the
     /// crates whose records no longer hold, the crates of their names and every crate depending
@@ -1758,7 +1770,7 @@ mod tests {
         let cfg = crate::cfg::CfgSet::host(sess, &[]);
         let mut pre = Vec::new();
         // The front keeps the standard-library prefix below any reloadable crate.
-        for name in ["pad0", "pad1", "pad2", "dep", "subject"] {
+        for name in ["pad0", "pad1", "pad2", "dep", "subject", "sibling"] {
             let krate = dir.join(name);
             std::fs::create_dir(&krate).unwrap();
             let root = krate.join("lib.rs");
@@ -1770,7 +1782,7 @@ mod tests {
             source.push_str("pub fn value() -> u32 { 1 }");
             std::fs::write(&root, source).unwrap();
             pre.push(crate::preload::PreCrate {
-                is_bin: false, harness: name == "subject", name: name.into(), root: root.to_string_lossy().into_owned(), edition: 2021,
+                is_bin: false, harness: matches!(name, "subject" | "sibling"), name: name.into(), root: root.to_string_lossy().into_owned(), edition: 2021,
                 cfg: cfg.clone(), deps: vec![], proc_macro: false, image_deps: vec![], image_dep_names: vec![],
             });
         }
@@ -1793,10 +1805,31 @@ mod tests {
         unsafe { crate::jit::load_skipped_of(&mut *u, &[3]); }
         assert!(u.prog.file_crate[n..].contains(&3), "dependency file loaded after subject");
         c.record_collected(&u.prog, &u.tcx).expect("record the cold test's boot");
-        images.reload_crates(vec![(pre[4].name.clone(), pre[4].root.clone())]);
-        let (restored, _, _) = images.restore_collected(sess, &pre).expect("restore the unchanged prefix");
-        assert_eq!(restored.crates.len(), 4);
-        assert!(images.reload_current(), "the warm run can skip exit recording");
+        let restore = || {
+            images.reload_crates(pre[4..].iter().map(|c| (c.name.clone(), c.root.clone())).collect());
+            let (restored, _, _) = images.restore_collected(sess, &pre).expect("restore the shared prefix");
+            assert_eq!(restored.crates.len(), 4);
+            restored
+        };
+        let restored = restore();
+        assert!(images.prepare_test_suffix(&pre, restored.crates.len(), None), "the warm run can skip exit recording");
+        assert!(pre[4..].iter().all(|c| images.crate_image(c, &[]).is_none()), "a live group reloads every target");
+        for (subject, sibling) in [(4, 5), (5, 4)] {
+            let restored = restore();
+            assert!(images.prepare_test_suffix(&pre, restored.crates.len(), Some(subject)));
+            assert!(images.crate_image(&pre[subject], &[]).is_none());
+            assert!(images.previous_files(&pre[subject], Some(&[]), &[]).is_none());
+            assert!(images.crate_image(&pre[sibling], &[]).is_some_and(|image| !image.fp_only));
+        }
+        std::fs::write(&pre[5].root, "mod missing_sibling_file;").unwrap();
+        let mut restored = restore();
+        assert!(!images.prepare_test_suffix(&pre, restored.crates.len(), Some(4)));
+        let plan = restored.demand_plan.take();
+        restored.preload_images_bounded(pre[4..].to_vec(), Some(&images), false, plan);
+        let load = |p: &mut Program, c: &crate::preload::PreCrate| p.load_crate(&c.name, &c.root, c.edition, cfg.clone(), vec![]);
+        load(&mut restored, &pre[4]).unwrap();
+        let error = load(&mut restored, &pre[5]).unwrap_err();
+        assert!(error.contains("missing_sibling_file"), "{error}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

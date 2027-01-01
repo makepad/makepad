@@ -1125,13 +1125,15 @@ pub(crate) fn resolve_package(
     // The graph is enough to choose the host. Its window opens now, beside the rest of the
     // resolve (the watch inputs, the substitutions, the hash and the build scripts); the process
     // main thread is already serving the HAL. The resolve ends when the window is open.
-    let hal = g.pkg.iter().any(|(dir, _, _)| unitgraph::window_host(dir));
-    // an app start's window opened before its graph was known (`cmd_run_app`): a program that
-    // links no HAL draws nothing in it, so it closes and the run goes on
-    if boot && !hal && APP_START.load(Ordering::Acquire) {
-        batch_program();
+    if boot && hosted_run() {
+        if g.pkg.iter().any(|(dir, _, _)| unitgraph::window_host(dir)) {
+            open_window(package, &g.pkg[g.root].0);
+        } else if APP_START.load(Ordering::Acquire) {
+            // cmd_run_app opened the window before the graph was known. A
+            // program that links no HAL draws nothing in it.
+            batch_program();
+        }
     }
-    if boot && hal { open_window(package, &g.pkg[g.root].0); }
     // provided crates bind only to their own source (before substitution rewrites deps); the
     // sysroot proc_macro (with_sysroot_proc_macro) is part of Relax's std, not of their identity
     let pm_root = crate::vfs::normalize_path(&format!("{}/proc_macro/lib.rs", std_dir));
@@ -3405,17 +3407,14 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
         // as a run's does -- their resolution and expansion record what the check's lints read
         // (import and macro uses). The others parse every crate.
         let check_restore = check && !watch && !root_only && !selftest && !workspace_check;
-        // `makepad test`: the crate under test loads again too, for the same uses. In a graph of
-        // several test targets that is each of them, not only the graph's root: every process's
-        // subject is one of them, and the one image they share keeps them last. A target restored
-        // from the image has its imports resolved already, so the uses that resolution made (a fn's
-        // `use Matrix as M`, through the file's `use ..::Matrix`) were recorded nowhere, and its
-        // lint read those imports as unused
+        // Each test process needs fresh import and macro uses for its subject. Keep all targets
+        // last so the processes share one load order and collected prefix. A warm one-shot run
+        // can take the other targets from their crate images after that (prepare_test_suffix).
         // A check over a warm verdict store keeps the unchanged checked crates too (the retry loop):
         // it loads again only the ones an earlier pass kept without a verdict to reuse.
         let mut conditional = false;
         if check_restore || test_lints {
-            let mut roots: Vec<String> = vec![crate::vfs::normalize_path(&g.crates[subject_ci].src_path)];
+            let mut roots = std::collections::HashSet::from([crate::vfs::normalize_path(&g.crates[subject_ci].src_path)]);
             // (a check of a package with several bins checks each of them: app_roots below)
             roots.extend(g.bins.iter().map(|&ci| crate::vfs::normalize_path(&g.crates[ci].src_path)));
             if check_restore {
@@ -3486,6 +3485,9 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
             let own_dir = &g.pkg[g.root].0;
             app_roots.extend((0..g.crates.len()).filter(|&c| g.pkg[c].0 == *own_dir).map(|c| crate::vfs::normalize_path(&g.crates[c].src_path)));
         }
+        // A resolved app root may also be one of the explicitly selected targets.
+        app_roots.sort_unstable();
+        app_roots.dedup();
         if crate::borrowck::lazy::gandalf_enabled(options) {
             verbose!("relax: gandalf app scope ({} crates): {}", app_roots.len(), app_roots.join(" "));
         }
@@ -3592,7 +3594,10 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
         // loaded again is what the image holds. The exit encoded and summed the image again (0.5 s of
         // a 7.2 s warm scenario test of a large app) and rewrote it whole (1.3 GB) when the run's interner had grown.
         let image_current = collected_restored || test_lints && restored_crates != 0
-            && front_images.as_ref().is_some_and(|images| images.reload_current() && restored_crates == images.reload_prefix(&pre));
+            && front_images.as_ref().is_some_and(|images| {
+                let only = (!live_tests && subject.is_some() && g.bins.len() > 1).then_some(pre_index[subject_ci]);
+                images.prepare_test_suffix(&pre, restored_crates, only)
+            });
         COLLECTED_CURRENT.store(image_current, Ordering::Relaxed);
         COLLECTED_RESTORED.store(collected_restored, Ordering::Relaxed);
         if test_lints && crate::preload::trace() {
@@ -3600,7 +3605,6 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
         }
         let collected_suffix = restored.as_ref().filter(|_| !collected_restored)
             .map(|(p, _, _)| (p.defs.len(), p.imports.len()));
-        let mut cold_front = crate::cache::ColdFront::default();
         let mut parsed_crates: Vec<u32> = Vec::new();
         let mut crate_of = vec![u32::MAX; g.crates.len()];
         let mut load_errors = 0;
@@ -3613,6 +3617,7 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
             collected_tcx = Some(restored_tcx);
             collected_definitions = definitions;
         }
+        let mut cold_front = crate::cache::ColdFront::after_restore(collected_definitions.as_ref());
         if collected_restored {
             core = prog.prelude_crate.expect("collected graph prelude");
         } else {
@@ -4943,7 +4948,7 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
         let test_subjects = if harness || plain_test { test_subjects.clone() } else { Vec::new() };
         crate::typeck_bg::start(up, crate::typeck_bg::Scope { root, main: main_def, test_subjects, registry });
     }
-    let platform = u.prog.crates.iter().any(|c| unitgraph::presents(&unitgraph::manifest_dir_of(c.root_path())));
+    let platform = !test_startup && u.prog.crates.iter().any(|c| unitgraph::presents(&unitgraph::manifest_dir_of(c.root_path())));
     jit::live_needs_present(!live_tests && !test_startup && platform);
     jit::live_tests_session(live_tests);
     // a test harness never presents, nor does a program without the platform: no startup to wait out

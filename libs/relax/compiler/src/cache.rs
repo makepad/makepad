@@ -1614,6 +1614,45 @@ struct Replacement {
     upgraded: bool,
 }
 
+/// A data object normally goes to one store. A shared object can have
+/// different keys or fail to encode in some stores. Keep those
+/// entries together so finishing an initializer invalidates just its object.
+#[derive(Clone)]
+enum DataKeys {
+    One(u32, Option<u128>),
+    Many(FxHashMap<u32, Option<u128>>),
+}
+
+impl DataKeys {
+    fn get(&self, store: u32) -> Option<Option<u128>> {
+        match self {
+            Self::One(s, key) => (*s == store).then_some(*key),
+            Self::Many(m) => m.get(&store).copied(),
+        }
+    }
+
+    fn insert(&mut self, store: u32, key: Option<u128>) {
+        match self {
+            Self::One(s, k) if store == *s => *k = key,
+            Self::One(s, k) => {
+                let mut m = FxHashMap::default();
+                m.insert(*s, *k);
+                m.insert(store, key);
+                *self = Self::Many(m);
+            }
+            Self::Many(m) => { m.insert(store, key); }
+        }
+    }
+
+    fn move_stores(&mut self, moved: impl Fn(u32) -> u32) {
+        let remap = |s: u32| moved(s & !MEMO_SCANNED) | s & MEMO_SCANNED;
+        match self {
+            Self::One(s, _) => *s = remap(*s),
+            Self::Many(m) => *m = std::mem::take(m).into_iter().map(|(s, k)| (remap(s), k)).collect(),
+        }
+    }
+}
+
 /// Per-run cache state. A slot can be linked and still have a miss
 /// recorded for a different lookup, so these are independent bits.
 #[derive(Default)]
@@ -1885,10 +1924,9 @@ pub struct Cache {
     data_addr: FxHashMap<u128, u64>,
     /// data object key -> its per-domain copy this run (link_symbol tag 10)
     const_copy: FxHashMap<u128, u64>,
-    /// (data object index, the crate whose store the entry naming it goes to) -> its entry key
-    /// (None: cannot be stored). Per crate: the data entry goes where that crate's readers find it
-    /// (`data_reaches`), and its pointer words' objects with it
-    data_key: FxHashMap<(u32, u32), Option<u128>>,
+    /// Data object index -> its entry key per store (None: cannot be stored). The entry
+    /// goes where the crate's readers find it (`data_reaches`), and its pointer words' objects with it.
+    data_key: FxHashMap<u32, DataKeys>,
     /// data entry key -> the crates whose stores this run recorded it to
     data_crates: FxHashMap<u128, Vec<u32>>,
     /// why a data object cannot be stored (memo of data_entry's reason)
@@ -5584,7 +5622,10 @@ impl Cache {
             map("file_hash", &self.file_hash, |_| 0),
             (format!("cache file_idents ({})", self.file_idents.len()), (self.file_idents.iter().flatten().map(|f| f.path.capacity()).sum::<usize>() + self.file_idents.capacity() * std::mem::size_of::<Option<FileIdent>>()) as u64),
             map("data_addr", &self.data_addr, |_| 0),
-            map("data_key", &self.data_key, |_| 0),
+            map("data_key", &self.data_key, |k| match k {
+                DataKeys::One(..) => 0,
+                DataKeys::Many(m) => m.capacity() * (std::mem::size_of::<(u32, Option<u128>)>() + 1),
+            }),
             (format!("cache slot link flags ({})", self.slot_links.flags.len()), self.slot_links.flags.capacity() as u64),
             map("linked_key", &self.linked_key, |_| 0),
             map("linked_crates", &self.linked_crates, |v| v.capacity() * 4),
@@ -6604,6 +6645,16 @@ impl Cache {
         Some(())
     }
 
+    fn memo_data_key(&mut self, idx: u32, store: u32, key: Option<u128>) {
+        self.data_key.entry(idx).and_modify(|m| m.insert(store, key)).or_insert(DataKeys::One(store, key));
+    }
+
+    fn forget_data_key(&mut self, idx: u32) {
+        self.data_key.remove(&idx);
+        self.live.objects.remove(&idx);
+        self.data_why.remove(&idx);
+    }
+
     /// The content key of data object `idx` (bytes, alignment, pointer words), recording its
     /// entry; None when it cannot be stored (mutable, opaque, unattributed pointers).
     fn data_entry(&mut self, u: &Unit, idx: u32) -> Option<u128> {
@@ -6620,8 +6671,8 @@ impl Cache {
         // the store it goes to: the entry's (a shared one's own key and store); the memo tells a
         // scanned object (a sealed entry's) from one encoded unscanned
         let store = if self.cur_shared { self.shared_id(self.cur_crate) } else { self.cur_crate };
-        let memo = (idx, store | if self.cur_sealed { MEMO_SCANNED } else { 0 });
-        if let Some(&k) = self.data_key.get(&memo).filter(|_| !live) {
+        let memo = store | if self.cur_sealed { MEMO_SCANNED } else { 0 };
+        if let Some(k) = self.data_key.get(&idx).filter(|_| !live).and_then(|m| m.get(memo)) {
             if k.is_none() {
                 let w = self.data_why.get(&idx).copied().unwrap_or("data object: cycle");
                 self.why(w);
@@ -6629,7 +6680,7 @@ impl Cache {
             return k;
         }
         // a cycle through this object (only statics can be cyclic; they are not data objects)
-        if live { self.live.objects.insert(idx, None); } else { self.data_key.insert(memo, None); }
+        if live { self.live.objects.insert(idx, None); } else { self.memo_data_key(idx, memo, None); }
         // (what the object names is its own to need)
         let outer = std::mem::take(&mut self.live.needs);
         let r = (|| {
@@ -6723,7 +6774,7 @@ impl Cache {
             self.live.needs.extend(r);
             self.live.objects.insert(idx, r);
         } else {
-            self.data_key.insert(memo, r);
+            self.memo_data_key(idx, memo, r);
         }
         r
     }
@@ -8044,7 +8095,7 @@ impl Cache {
             let moved = |s: u32| if s as usize >= n0 { s - n0 as u32 + n1 as u32 } else { s };
             for (s, _) in &mut self.pending { *s = moved(*s); }
             for stores in self.data_crates.values_mut() { for s in stores.iter_mut() { *s = moved(*s); } }
-            self.data_key = std::mem::take(&mut self.data_key).into_iter().map(|((obj, s), k)| ((obj, moved(s & !MEMO_SCANNED) | s & MEMO_SCANNED), k)).collect();
+            for keys in self.data_key.values_mut() { keys.move_stores(moved); }
         }
         for c in n0..n1 { self.crate_by_ident.insert(ext.crate_ident[c], c as u32); }
         self.fps = ext.fps;
@@ -15406,6 +15457,18 @@ pub struct ColdFront {
     hold: bool,
 }
 impl ColdFront {
+    /// A partial restore already checked the retained prefix's sources and
+    /// ledgers. Reading its source pages here would undo the lazy restore.
+    pub(crate) fn after_restore(proof: Option<&CollectedCache>) -> Self {
+        let mut front = Self::default();
+        if let Some(c) = proof {
+            if let Some((n, _)) = c.kept {
+                front.fps.extend(c.fps[..n].iter().copied().map(Some));
+            }
+        }
+        front
+    }
+
     pub fn enabled(options: &crate::options::Options) -> bool {
         matches!(mode_from_env(options), Some(Mode::On | Mode::Verify))
     }
@@ -16401,7 +16464,7 @@ mod cold_tests {
         isolated_test!(collected_prefix_keeps_crates_below_the_first_changed_one);
         let sess = &std::sync::Arc::new(crate::Session::default());
         let dir = std::env::temp_dir().join(format!("relax-collected-prefix-{}-{}", std::process::id(), crate::clock::wall_ns()));
-        std::fs::create_dir_all(&dir).unwrap();
+        pack::ensure_private_dir(&dir).unwrap();
         let cfg = crate::cfg::CfgSet::host(sess, &[]);
         // three padding crates stand where std's are (a change among those is never a prefix)
         let names = ["pad0", "pad1", "pad2", "low", "mid", "top", "late"];
@@ -16486,12 +16549,19 @@ mod cold_tests {
         std::fs::write(&pre[5].root, "pub fn top() -> u32 { mid::mid() + 2 }").unwrap();
         let (kept, _, proof) = images.restore_collected(sess, &pre).expect("prefix restore");
         assert_eq!(kept.crates.len(), 5, "crates below the edited one");
-        assert!(proof.is_some_and(|p| p.kept.is_some_and(|(k, _)| k == 5)), "a partial restore keeps only the kept crates' definition tables");
+        assert!(proof.as_ref().is_some_and(|p| p.kept.is_some_and(|(k, _)| k == 5)), "a partial restore keeps only the kept crates' definition tables");
+        let mut front = ColdFront::after_restore(proof.as_ref());
+        assert_eq!(front.fps.len(), kept.crates.len());
+        assert!(front.fps.iter().all(Option::is_some));
+        assert_eq!(front.fps, crate::stable::crate_fingerprints(&kept).into_iter().map(Some).collect::<Vec<_>>());
         // a check that restored that prefix writes its graph, not the image (run.rs
         // CHECK_RECORDS_COLLECTED): the image certifies each crate by its fingerprint, so the next
         // edit of `top` keeps the crates below it again, and an edit of a kept crate keeps only
         // the crates below that one
-        graph(&images);
+        let mut edited = load(Some(&images));
+        let expected = crate::stable::crate_fingerprints(&edited);
+        front.finish_in(&mut edited, store.clone());
+        assert_eq!(front.fps, expected.into_iter().map(Some).collect::<Vec<_>>(), "retained and newly computed fingerprints agree with a full load");
         std::fs::write(&pre[5].root, "pub fn top() -> u32 { mid::mid() + 3 }").unwrap();
         assert_eq!(images.restore_collected(sess, &pre).expect("prefix restore after the graph moved on").0.crates.len(), 5);
         graph(&images);
@@ -18574,7 +18644,7 @@ mod data_tests {
         // renamed: this process holds its build and pass locks in a's store folders until it
         // exits (store.rs HELD, PASSES), and Windows renames no folder holding an open file.)
         fn copy(from: &std::path::Path, to: &std::path::Path) {
-            std::fs::create_dir_all(to).unwrap();
+            pack::ensure_private_dir(to).unwrap();
             for e in std::fs::read_dir(from).unwrap() {
                 let (e, to) = { let e = e.unwrap(); let to = to.join(e.file_name()); (e, to) };
                 if e.file_type().unwrap().is_dir() { copy(&e.path(), &to) } else { std::fs::copy(e.path(), to).unwrap(); }
@@ -22377,9 +22447,7 @@ impl Cache {
     pub(crate) fn defer_const_record(&mut self, u: &Unit, def: DefId, addr: u64, cert: crate::jit::ConstCert) {
         if self.mode == Mode::ReadOnly { return; }
         if let Some(SymKind::Data(idx)) = u.syms.kind(u.data_sym(addr).id) {
-            self.data_key.retain(|&(i, _), _| i != idx);
-            self.live.objects.remove(&idx);
-            self.data_why.remove(&idx);
+            self.forget_data_key(idx);
         }
         self.deferred_consts.push(DeferredConstRecord { def, addr, cert });
     }
@@ -22411,9 +22479,7 @@ impl Cache {
         }
         let SymKind::Data(idx) = u.syms.kind(u.data_sym(addr).id)? else { return None; };
         // A recursive compile can inspect this object before its initializer finishes.
-        self.data_key.retain(|&(i, _), _| i != idx);
-        self.live.objects.remove(&idx);
-        self.data_why.remove(&idx);
+        self.forget_data_key(idx);
         // the value was evaluated from bodies of crates the key's store crate may not see: the
         // store of one that sees them all (store_crate); the value's data goes there too
         let (mut payload, mut named) = self.const_cert_bytes(u, &own, cert)?;
@@ -23530,6 +23596,39 @@ pub(crate) mod tests {
         let cert = crate::jit::ConstCert::default();
         c.record_const(&u, def, &[], data, &cert).unwrap();
         (u, c, def, key)
+    }
+
+    #[test]
+    fn an_initializer_invalidates_its_own_object_in_every_store() {
+        isolated_test!(an_initializer_invalidates_its_own_object_in_every_store);
+        let dir = snapshot_dir("memo", "#![no_std] pub static VALUE: u64 = 7;");
+        let (u, crates) = unit_over(&dir, &[("app", &[])]);
+        let def = snapshot_def(&u, crates["app"], "VALUE");
+        let mut c = open_test_cache(&u, &dir.join("cache"));
+        let data = u.data(&7u64.to_ne_bytes(), 8, DataKind::Bytes);
+        let Some(SymKind::Data(idx)) = u.syms.kind(u.data_sym(data).id) else { panic!() };
+        let second = u.data(&8u64.to_ne_bytes(), 8, DataKind::Bytes);
+        let Some(SymKind::Data(other)) = u.syms.kind(u.data_sym(second).id) else { panic!() };
+        c.memo_data_key(other, MEMO_SCANNED | 3, Some(1));
+        c.memo_data_key(idx, 0, None);
+        c.memo_data_key(idx, 3, Some(2));
+        c.memo_data_key(idx, MEMO_SCANNED | 3, None);
+        c.live.objects.insert(idx, None);
+        c.data_why.insert(idx, "under construction");
+        for keys in c.data_key.values_mut() { keys.move_stores(|s| if s >= 3 { s + 1 } else { s }); }
+        assert_eq!(c.data_key[&idx].get(0), Some(None));
+        assert_eq!(c.data_key[&idx].get(3), None);
+        assert_eq!(c.data_key[&idx].get(4), Some(Some(2)));
+        assert_eq!(c.data_key[&idx].get(MEMO_SCANNED | 4), Some(None));
+        c.defer_const_record(&u, def, data, crate::jit::ConstCert::default());
+        assert!(!c.data_key.contains_key(&idx));
+        assert!(!c.live.objects.contains_key(&idx) && !c.data_why.contains_key(&idx));
+        assert_eq!(c.data_key[&other].get(MEMO_SCANNED | 4), Some(Some(1)));
+        c.memo_data_key(idx, crates["app"], None);
+        c.flush_deferred_consts(&u);
+        assert_eq!(c.test_static_value_obj(&u, def), Some(0));
+        drop(c);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
