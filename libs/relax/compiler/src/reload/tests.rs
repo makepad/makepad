@@ -1118,6 +1118,18 @@ mod round52_scope_tests {
         assert_eq!(tcx.impl_trait(&prog, lib_impl), Some(name), "the lib's impl names the recollected trait");
         assert_eq!(tcx.trait_impls_of(&prog, name).len(), 2, "the recollected A's impl and the lib's");
         for im in prog.impls.iter() { assert_eq!(tcx.impls.row(prog.def(im.def).sub as usize), tcx.impl_row(&prog, im.def)); }
+
+        // Editing the lib after the compaction moves its impls to the new
+        // file, leaving the base impl that occupies a former lib slot alone.
+        let file = prog.mods[prog.crates[lib as usize].root_mod as usize].file;
+        let version = prog.parse_version(file, &lib_path, lib_src.replace("{ 5 }", "{ 6 }").into_bytes()).unwrap();
+        let plan = classify(&prog, file, &version.pf, &lib_path, &Default::default()).unwrap();
+        let edited = prog.commit_body_version(version, &plan.pairs).unwrap();
+        for im in prog.impls.iter() {
+            let d = prog.def(im.def);
+            assert_eq!((im.file, im.item.0), (d.file, d.item.0));
+            if d.krate == lib { assert_eq!(im.file, edited); }
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
