@@ -593,6 +593,7 @@ impl<'a> HostGraph<'a> {
             if !keys.insert(key.clone()) {
                 return Err(format!("ambiguous proc-macro preload key for crate `{}`", u.name));
             }
+            crate::sip::note_auxiliary_node(self.envs[i].node());
             prog.set_crate_env(key, self.envs[i].clone());
         }
         Ok(())

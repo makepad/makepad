@@ -906,7 +906,10 @@ impl LateSources {
         };
         for (node, kind, name, hash) in records {
             let key = node_key(node);
-            let env = self.nodes.get(&key)?;
+            let Some(env) = self.nodes.get(&key) else {
+                if crate::sip::is_auxiliary_node(node) { continue; }
+                return None;
+            };
             mirrors.insert((env.name(), kind, name.clone(), hash));
             reads.push((key, kind, name, hash));
         }
@@ -2421,5 +2424,37 @@ mod node_tests {
         assert!(sources.now(&node_key(make(Some("x")).node()), LATE_ENV, VAR).is_none());
         crate::sip::note_node_late_input(a.node(), NAME, 0, "untracked", None);
         assert!(sources.snapshot(&late_inputs()).is_none());
+    }
+
+    #[test]
+    fn auxiliary_node_late_reads_stay_out_of_attribution() {
+        isolated_test!(auxiliary_node_late_reads_stay_out_of_attribution);
+        use crate::sip::{is_auxiliary_node, note_auxiliary_node, note_node_late_input, LATE_FILE};
+        const NAME: &str = "check_reuse_aux_node";
+        let make = |name: &str| Arc::new(CrateEnv::new(&crate::crates::CrateNode {
+            name, root: "src/lib.rs", version: "1", edition: 2021, registry: false, host: false,
+            proc_macro: false, bin: false, harness: false, cfg: &[], features: &[], env: &[], deps: &[],
+        }, &[], &[]).unwrap());
+        let main = make(NAME);
+        let other = make("check_reuse_aux_other");
+        let aux = 0x0a05_0001_u128 << 64;
+        let unknown = 0x0a05_0002_u128 << 64;
+        assert_ne!(main.node(), aux);
+        assert_ne!(main.node(), unknown);
+        note_auxiliary_node(aux);
+        assert!(is_auxiliary_node(aux));
+        assert!(!is_auxiliary_node(unknown));
+        let file = "/shared/include.txt";
+        note_node_late_input(main.node(), NAME, LATE_FILE, file, Some(b"main"));
+        note_node_late_input(aux, NAME, LATE_FILE, file, Some(b"aux"));
+        assert_eq!(late_inputs_of_node(aux), [(LATE_FILE, file.to_string(), late_hash(Some(b"aux")))]);
+        let reads = late_inputs();
+        assert_eq!(reads.iter().filter(|(c, k, n, _)| c == NAME && *k == LATE_FILE && n == file).count(), 1);
+        assert!(reads.iter().all(|(c, k, n, h)| !(c == NAME && *k == LATE_FILE && n == file && *h == late_hash(Some(b"aux")))));
+        let sources = LateSources::new([(NAME, Some(&main), false), ("check_reuse_aux_other", Some(&other), false)].into_iter());
+        let attributed = sources.attributed(&reads).expect("an auxiliary node never aborts attribution");
+        assert_eq!(attributed, [(node_key(main.node()), LATE_FILE, file.to_string(), late_hash(Some(b"main")))]);
+        note_node_late_input(unknown, NAME, LATE_FILE, "/unknown/include.txt", Some(b"unknown"));
+        assert!(sources.attributed(&late_inputs()).is_none());
     }
 }
