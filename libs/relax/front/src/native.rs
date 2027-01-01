@@ -318,6 +318,59 @@ mod static_archive_tests {
     }
 
     #[test]
+    fn only_the_native_libraries_relax_uses_are_linked() {
+        use crate::crates::CrateUnit;
+        let mut g = test_graph("tool-sys", vec![
+            raw_unit("tool-sys", false, vec![]),
+            raw_unit("helper", false, vec![(0, "sys")]),
+        ]);
+        for (krate, name) in ["tool-sys", "app", "other"].into_iter().enumerate() {
+            g.crates.push(CrateUnit {
+                name: name.into(), src_path: String::new(), edition: 2021, features: vec![], deps: vec![],
+                host: None, proc_macro: false, bin: false, harness: false, build_script: true,
+                version: "0.1.0".into(), registry: true, host_only: krate == 0,
+            });
+            if krate != 0 { g.pkg.push((String::new(), name.into(), "0.1.0".into())); }
+        }
+        // Only cargo's native script uses helper -> tool-sys.
+        g.build_scripts.push(test_script(vec![], vec![]));
+        g.build_scripts.push(BuildScript { krate: 1, ..test_script(vec![], vec![(1, "helper")]) });
+        let messages = r#"{"package_id":"tool-sys 0.1.0","linked_libs":["dylib=tool"],"linked_paths":["native=tools"],"cfgs":["tool_cfg"],"env":[["NAME","value"]],"out_dir":"generated"}
+{"package_id":"app 0.1.0","linked_libs":["dylib=runtime"],"linked_paths":["native=app"]}"#;
+        let outputs = |g: &Graph| super::outputs_with(&g.pkg, &super::script_table(g, &[0, 1]), messages).unwrap();
+        let static_link = messages.replace("dylib=tool", "static=tool");
+        let isolated = super::outputs_with(&g.pkg, &super::script_table(&g, &[0, 1]), &static_link).unwrap();
+        assert!(isolated.statics.is_empty(), "no lookup of cargo's host-only static archive");
+        let only_cargo = outputs(&g);
+        assert_eq!(only_cargo.dylibs, ["runtime"]);
+        assert_eq!(only_cargo.search, ["app"]);
+        let host = &only_cargo.scripts[0];
+        assert_eq!(host.cfgs, ["tool_cfg"]);
+        assert_eq!(host.env, vec![("NAME".to_string(), "value".to_string())]);
+        assert_eq!(host.out_dir, "generated");
+        assert!(host.system.is_empty());
+
+        // A second build script uses the same helper, this time in the JIT.
+        g.build_scripts.push(BuildScript { krate: 2, ..test_script(vec![], vec![(1, "helper")]) });
+        assert_eq!(outputs(&g).dylibs, ["tool", "runtime"]);
+        g.pkg[2].1 = "wayland-sys".into();
+        assert_eq!(outputs(&g).dylibs, ["runtime"], "a script answered by Relax does not use its build dependencies");
+        g.build_scripts.truncate(2);
+        g.raw[1].proc_macro = true;
+        assert_eq!(outputs(&g).dylibs, ["tool", "runtime"]);
+        g.raw[1].proc_macro = false;
+        g.crates[0].host_only = false;
+        assert_eq!(outputs(&g).dylibs, ["tool", "runtime"]);
+
+        // A package name and version cannot pick a link role across sources.
+        g.crates[0].host_only = true;
+        g.pkg[2] = ("other".into(), "tool-sys".into(), "0.1.0".into());
+        g.build_scripts.push(BuildScript { krate: 2, ..test_script(vec![], vec![]) });
+        let table = super::script_table(&g, &[0, 1, 2]);
+        assert!(super::outputs_with(&g.pkg, &table, messages).err().unwrap().contains("ambiguous"));
+    }
+
+    #[test]
     fn native_reason_detects_embed_resource_and_transitive_library_build_deps_only() {
         // Direct `embed_resource` build-dependency is flagged as native.
         let g = test_graph("app", vec![raw_unit("embed_resource", false, vec![])]);
@@ -432,6 +485,7 @@ fn id_name_version(id: &str) -> (String, String) {
 
 /// Where the native build of `seeds` under `req` lives, and the cargo selection it is keyed on.
 struct Plan {
+    scripts: Vec<NativeScript>,
     script_pkgs: Vec<String>,
     lib_pkgs: Vec<String>,
     /// cargo flags without `--release` (cargo check runs the release profile)
@@ -480,14 +534,22 @@ fn plan(g: &Graph, seeds: &[usize], req: &Request) -> Plan {
     // and of the resolved graph only the native closure (the packages whose scripts or libs
     // cargo builds for real): two packages whose closure resolves alike share the build.
     let selection = selection_key(&script_pkgs, &lib_pkgs, &c_toolchain_for(req.triple));
-    // (v17: the program's C compiler linker and its file)
-    let mut h = fnv(b"native-link-v17", 0xcbf29ce484222325);
+    // v18: link only archives used by a Relax program, including its build scripts.
+    let mut h = fnv(b"native-link-v18", 0xcbf29ce484222325);
     // the worktree: payloads still hold its absolute paths (Target B removes this per payload)
     h = fnv(&crate::dirs::anchors_key().to_le_bytes(), h);
     h = fnv(req.triple.as_bytes(), h);
     h = fnv(&selection.to_le_bytes(), h);
-    for f in &flags {
+    // Hash the selection cargo checks. A named bin also chooses the program's
+    // link arguments (program_link), even beside a test selector.
+    let flag_refs: Vec<_> = flags.iter().collect();
+    for f in cargo_selection(&flag_refs) {
         h = fnv(f.as_bytes(), h);
+        h = fnv(b"\0", h);
+    }
+    if let Some(name) = named_bin(&flag_refs) {
+        h = fnv(b"\0bin\0", h);
+        h = fnv(name.as_bytes(), h);
         h = fnv(b"\0", h);
     }
     h = fnv(&resolved_packages_key(g.raw.iter().filter(|u| script_pkgs.binary_search(&u.pkg.1).is_ok())).to_le_bytes(), h);
@@ -521,19 +583,19 @@ fn plan(g: &Graph, seeds: &[usize], req: &Request) -> Plan {
     if let Some(linker) = configured_linker(req.workspace, req.triple) {
         h = fnv(&linker_stamp(&linker), h);
     }
-    let mut native_packages: Vec<_> = seeds.iter().map(|&s| {
-        let bs = &g.build_scripts[s];
-        let mut features = bs.features.clone();
+    let scripts = script_table(g, seeds);
+    let mut native_packages: Vec<_> = scripts.iter().map(|s| {
+        let mut features = s.features.clone();
         features.sort_unstable();
         features.dedup();
-        (pk(bs), features, g.crates[bs.krate].registry)
+        (g.pkg[s.krate].clone(), features, g.crates[s.krate].registry, s.role)
     }).collect();
     native_packages.sort_unstable();
     native_packages.dedup();
     let mut names: Vec<String> = Vec::new();
-    for ((dir, name, ver), features, registry) in native_packages {
-        names.push(format!("{} {}", name, ver));
-        h = fnv(format!("{} {} {:?}", name, ver, features).as_bytes(), h);
+    for ((dir, name, ver), features, registry, role) in native_packages {
+        if role != NativeRole::Cargo { names.push(format!("{} {}", name, ver)); }
+        h = fnv(format!("{} {} {:?} {}", name, ver, features, role.name()).as_bytes(), h);
         // a registry or git package's source is its id (the resolved packages above); a path
         // package's is its files
         if !registry {
@@ -542,7 +604,7 @@ fn plan(g: &Graph, seeds: &[usize], req: &Request) -> Plan {
     }
     // and the closure's other path packages, by their files: a workspace crate the native scripts
     // build-depend on is compiled into them (a registry or git package is its id, above)
-    let native_dirs: Vec<&str> = seeds.iter().map(|&s| g.pkg[g.build_scripts[s].krate].0.as_str()).collect();
+    let native_dirs: Vec<&str> = scripts.iter().map(|s| g.pkg[s.krate].0.as_str()).collect();
     for dir in closure_path_dirs(&g.raw, &script_pkgs, &native_dirs) {
         hash_package_dir(&dir, &mut h);
     }
@@ -553,7 +615,7 @@ fn plan(g: &Graph, seeds: &[usize], req: &Request) -> Plan {
     let ext = if cfg!(target_os = "macos") { "dylib" } else if cfg!(windows) { "dll" } else { "so" };
     let lib_path = format!("{}/libnative.{}", dir, ext);
     let fast_mark = format!("{}/fast", dir);
-    Plan { script_pkgs, lib_pkgs, flags, names, key: h, selection, dir, messages_path, lib_path, fast_mark }
+    Plan { scripts, script_pkgs, lib_pkgs, flags, names, key: h, selection, dir, messages_path, lib_path, fast_mark }
 }
 
 /// Builds the native packages `seeds` (indices into `g.build_scripts`) with cargo, or finds the
@@ -564,11 +626,11 @@ pub fn build(g: &Graph, seeds: &[usize], req: &Request) -> Result<Built, String>
     // named before anything is read or built under it: a prune from now on keeps it
     write_root(req, &plan)?;
     let flags: Vec<&String> = plan.flags.iter().collect();
-    let out = match std::fs::read_to_string(&plan.messages_path).ok().and_then(|m| cached(&g.pkg, &script_table(g), seeds, &m, &plan.lib_path)) {
+    let out = match std::fs::read_to_string(&plan.messages_path).ok().and_then(|m| cached(&g.pkg, &plan.scripts, &m, &plan.lib_path)) {
         Some(out) => out,
         None => {
-            let m = run_cargo(g, req, &exe, &flags, &plan.script_pkgs, &plan.lib_pkgs, seeds, Tier::Fast)?;
-            let out = outputs(g, seeds, &m)?;
+            let m = run_cargo(g, req, &exe, &flags, &plan.script_pkgs, &plan.lib_pkgs, &plan.scripts, Tier::Fast)?;
+            let out = outputs_with(&g.pkg, &plan.scripts, &m)?;
             std::fs::create_dir_all(&plan.dir).map_err(|e| format!("{}: {}", plan.dir, e))?;
             // an earlier build's library and receipt under this key stay until this build's library
             // has linked (link writes it beside, then renames it over the old one): an executable
@@ -586,7 +648,7 @@ pub fn build(g: &Graph, seeds: &[usize], req: &Request) -> Result<Built, String>
         return Ok(Built { scripts: out.scripts, lib: None });
     }
     if std::path::Path::new(&plan.fast_mark).is_file() {
-        optimize_later(g, req, exe, &flags, plan.script_pkgs, plan.lib_pkgs, seeds, &out, plan.lib_path.clone(), plan.fast_mark);
+        optimize_later(g, req, exe, &flags, plan.script_pkgs, plan.lib_pkgs, plan.scripts, &out, plan.lib_path.clone(), plan.fast_mark);
     }
     Ok(Built { scripts: out.scripts, lib: Some(NativeLib { path: plan.lib_path, statics: out.statics, crates: plan.names, partial: false }) })
 }
@@ -605,7 +667,7 @@ pub fn cached_scripts(g: &Graph, seeds: &[usize], req: &Request) -> Option<Vec<S
 pub fn cached_outputs(g: &Graph, seeds: &[usize], req: &Request) -> Option<(Vec<ScriptOut>, Option<NativeLib>)> {
     let plan = plan(g, seeds, req);
     let messages = std::fs::read_to_string(&plan.messages_path).ok()?;
-    let out = cached(&g.pkg, &script_table(g), seeds, &messages, &plan.lib_path)?;
+    let out = cached(&g.pkg, &plan.scripts, &messages, &plan.lib_path)?;
     for &s in seeds {
         let (_, n, v) = &g.pkg[g.build_scripts[s].krate];
         if !out.scripts.iter().any(|o| g.pkg[o.krate].1 == *n && g.pkg[o.krate].2 == *v) {
@@ -628,11 +690,41 @@ pub struct Receipt {
 /// compute the run's key).
 pub struct ReceiptScript {
     pub path: String,
+    role: String,
     pub host: bool,
     pub out_dir: String,
     pub cfgs: Vec<String>,
     pub env: Vec<(String, String)>,
     pub system: Vec<(String, bool)>,
+}
+
+impl Receipt {
+    /// A script's own child uses the host build of each dependency. A
+    /// binary needs its target outputs and any distinct host feature set.
+    /// The same path may have been only a build dependency of the test,
+    /// with different compiler probes and no archives in the shared library.
+    pub(crate) fn inherited_scripts(&self, g: &Graph, seeds: &[usize], binary: bool) -> Option<Vec<ScriptOut>> {
+        let mut out = Vec::new();
+        let required = binary.then(|| script_table(g, seeds));
+        for (i, &s) in seeds.iter().enumerate() {
+            let bs = &g.build_scripts[s];
+            let of = |r: &ReceiptScript, host| ScriptOut {
+                krate: bs.krate, host, cfgs: r.cfgs.clone(), env: r.env.clone(), out_dir: r.out_dir.clone(), system: r.system.clone(),
+            };
+            let mine = self.scripts.iter().filter(|r| r.path == bs.src_path);
+            if let Some(scripts) = &required {
+                let role = scripts[i].role;
+                let mut compatible = mine.filter(|r| r.role == role.name() || (role == NativeRole::Target && r.role == NativeRole::Both.name()));
+                out.push(of(compatible.clone().find(|r| !r.host)?, false));
+                if g.build_scripts.iter().any(|b| b.krate == bs.krate && b.host) {
+                    out.push(of(compatible.find(|r| r.host)?, true));
+                }
+            } else {
+                out.push(of(mine.max_by_key(|r| r.host)?, false));
+            }
+        }
+        Some(out)
+    }
 }
 
 /// Writes the native scripts' outputs (those of `seeds`) and the library for the run's own
@@ -642,14 +734,13 @@ pub struct ReceiptScript {
 pub fn write_receipt(g: &Graph, seeds: &[usize], scripts: &[ScriptOut], lib: Option<&NativeLib>, dir: &str) -> Result<String, String> {
     let list = |items: &mut dyn Iterator<Item = String>| format!("[{}]", items.collect::<Vec<_>>().join(","));
     let mut entries = Vec::new();
-    for &s in seeds {
+    for (&s, script) in seeds.iter().zip(script_table(g, seeds)) {
         let bs = &g.build_scripts[s];
-        let (_, name, version) = &g.pkg[bs.krate];
-        for o in scripts.iter().filter(|o| o.krate == bs.krate || (g.pkg[o.krate].1 == *name && g.pkg[o.krate].2 == *version)) {
+        for o in scripts.iter().filter(|o| g.pkg[o.krate] == g.pkg[bs.krate]) {
             entries.push(format!(
-                "{{\"path\":{},\"host\":{},\"out_dir\":{},\"cfgs\":{},\"env\":{},\"system\":{}}}",
+                "{{\"path\":{},\"role\":\"{}\",\"host\":{},\"out_dir\":{},\"cfgs\":{},\"env\":{},\"system\":{}}}",
                 json_string(&bs.src_path),
-                o.host,
+                script.role.name(), o.host,
                 json_string(&o.out_dir),
                 list(&mut o.cfgs.iter().map(|c| json_string(c))),
                 list(&mut o.env.iter().map(|(k, v)| format!("[{},{}]", json_string(k), json_string(v)))),
@@ -719,6 +810,7 @@ pub fn read_receipt(path: &str) -> Option<Receipt> {
         };
         scripts.push(ReceiptScript {
             path: s.get("path")?.str().to_string(),
+            role: s.get("role").map(|v| v.str().to_string()).unwrap_or_default(),
             host: matches!(s.get("host"), Some(crate::json::Json::Bool(true))),
             out_dir,
             cfgs: strs(s.get("cfgs")),
@@ -780,13 +872,62 @@ struct Outputs {
     linker: Option<String>,
 }
 
-/// (crate, features) of each build script of the graph: what the native steps read of it
-fn script_table(g: &Graph) -> Vec<(usize, Vec<String>)> {
-    g.build_scripts.iter().map(|b| (b.krate, b.features.clone())).collect()
+/// Host and target probes can differ even with identical features. A
+/// host-only dependency of a cargo-built script is already linked into it.
+/// A library used by a Relax script or proc macro must be available to the JIT.
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+enum NativeRole { Cargo, Host, Target, Both }
+
+impl NativeRole {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Cargo => "cargo",
+            Self::Host => "host",
+            Self::Target => "target",
+            Self::Both => "both",
+        }
+    }
 }
 
-fn outputs(g: &Graph, seeds: &[usize], messages: &str) -> Result<Outputs, String> {
-    outputs_with(&g.pkg, &script_table(g), seeds, messages)
+struct NativeScript {
+    krate: usize,
+    features: Vec<String>,
+    role: NativeRole,
+}
+
+fn script_table(g: &Graph, seeds: &[usize]) -> Vec<NativeScript> {
+    let mut stack = Vec::new();
+    if seeds.iter().any(|&s| g.crates[g.build_scripts[s].krate].host_only) {
+        let mut native = vec![false; g.crates.len()];
+        for &s in seeds { native[g.build_scripts[s].krate] = true; }
+        stack.extend(g.raw.iter().enumerate().filter_map(|(i, u)| u.proc_macro.then_some(i)));
+        for bs in &g.build_scripts {
+            if !native[bs.krate] && !bs.build_deps.is_empty() && crate::unitgraph::runs_script(g, bs) {
+                stack.extend(bs.build_deps.iter().map(|d| d.0));
+            }
+        }
+    }
+    // Follow library edges only. Each script has its own choice of compiler.
+    let mut seen = vec![false; g.raw.len()];
+    let mut needed = std::collections::HashSet::new();
+    while let Some(i) = stack.pop() {
+        let Some(unit) = g.raw.get(i) else { continue };
+        if unit.run_script || std::mem::replace(&mut seen[i], true) { continue; }
+        needed.insert(&unit.pkg);
+        stack.extend(unit.deps.iter().map(|d| d.0));
+    }
+    seeds.iter().map(|&s| {
+        let bs = &g.build_scripts[s];
+        let c = &g.crates[bs.krate];
+        let role = if c.host_only {
+            if needed.contains(&g.pkg[bs.krate]) { NativeRole::Host } else { NativeRole::Cargo }
+        } else if c.host.is_some() {
+            NativeRole::Both
+        } else {
+            NativeRole::Target
+        };
+        NativeScript { krate: bs.krate, features: bs.features.clone(), role }
+    }).collect()
 }
 
 /// The cargo run cached under this key (`messages`, written once that run succeeded) while what
@@ -795,8 +936,8 @@ fn outputs(g: &Graph, seeds: &[usize], messages: &str) -> Result<Outputs, String
 /// `linked_libs` for every script, so a cfg/env-only script, which leaves no library, is reused
 /// on its OUT_DIR alone. The OUT_DIRs are cargo's, in the selection's target that other keys'
 /// builds share: a script that ran again since (under another key) left other files there.
-fn cached(pkg: &[(String, String, String)], scripts_of: &[(usize, Vec<String>)], seeds: &[usize], messages: &str, lib_path: &str) -> Option<Outputs> {
-    let out = outputs_with(pkg, scripts_of, seeds, messages).ok()?;
+fn cached(pkg: &[(String, String, String)], scripts_of: &[NativeScript], messages: &str, lib_path: &str) -> Option<Outputs> {
+    let out = outputs_with(pkg, scripts_of, messages).ok()?;
     let links = !(out.archives.is_empty() && out.dylibs.is_empty() && out.frameworks.is_empty());
     let there = out.scripts.iter().all(|s| std::path::Path::new(&s.out_dir).is_dir()) && (!links || std::path::Path::new(lib_path).is_file());
     let same_runs = out.runs.iter().all(|(dir, seen)| !seen.is_empty() && *seen == run_stamp(dir));
@@ -840,7 +981,7 @@ fn run_stamp(out_dir: &str) -> String {
     }).unwrap_or_default()
 }
 
-fn outputs_with(pkg: &[(String, String, String)], scripts_of: &[(usize, Vec<String>)], seeds: &[usize], messages: &str) -> Result<Outputs, String> {
+fn outputs_with(pkg: &[(String, String, String)], scripts_of: &[NativeScript], messages: &str) -> Result<Outputs, String> {
 
     // ---- what cargo's scripts produced
     let mut scripts = Vec::new();
@@ -867,12 +1008,16 @@ fn outputs_with(pkg: &[(String, String, String)], scripts_of: &[(usize, Vec<Stri
             continue;
         }
         let (n, v) = id_name_version(j.get("package_id").map(|p| p.str()).unwrap_or(""));
-        let Some(&s) = seeds.iter().find(|&&s| {
-            let p = &pkg[scripts_of[s].0];
+        let mut matches = scripts_of.iter().filter(|s| {
+            let p = &pkg[s.krate];
             p.1 == n && p.2 == v
-        }) else { continue };
+        });
+        let Some(s) = matches.next() else { continue };
+        if matches.any(|other| pkg[other.krate] != pkg[s.krate] && other.role != s.role) {
+            return Err(format!("native build: ambiguous host and target outputs for {n} {v} from different sources"));
+        }
         let strs = |k: &str| -> Vec<String> { j.get(k).map(|a| a.arr().iter().map(|x| x.str().to_string()).collect()).unwrap_or_default() };
-        let mut out = ScriptOut { krate: scripts_of[s].0, host: matches!(j.get("relax_host"), Some(crate::json::Json::Bool(true))), cfgs: strs("cfgs"), env: Vec::new(), out_dir: j.get("out_dir").map(|o| o.str().to_string()).unwrap_or_default(), system: Vec::new() };
+        let mut out = ScriptOut { krate: s.krate, host: matches!(j.get("relax_host"), Some(crate::json::Json::Bool(true))), cfgs: strs("cfgs"), env: Vec::new(), out_dir: j.get("out_dir").map(|o| o.str().to_string()).unwrap_or_default(), system: Vec::new() };
         runs.push((out.out_dir.clone(), j.get("relax_run").map(|r| r.str().to_string()).unwrap_or_default()));
         for kv in j.get("relax_env").map(|e| e.arr()).unwrap_or(&[]) {
             if let [k, v] = kv.arr() {
@@ -886,7 +1031,7 @@ fn outputs_with(pkg: &[(String, String, String)], scripts_of: &[(usize, Vec<Stri
                 }
             }
         }
-        if out.host {
+        if out.host || s.role == NativeRole::Cargo {
             scripts.push(out);
             continue;
         }
@@ -918,7 +1063,7 @@ fn outputs_with(pkg: &[(String, String, String)], scripts_of: &[(usize, Vec<Stri
             let name = raw_name.split(':').next().unwrap_or(raw_name).to_string();
             match kind {
                 "static" if !no_bundle => {
-                    static_homes.push((name.clone(), verbatim, own_search.clone(), scripts_of[s].0));
+                    static_homes.push((name.clone(), verbatim, own_search.clone(), s.krate));
                     statics.push(name);
                 }
                 "framework" => {
@@ -984,14 +1129,12 @@ static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::n
 /// did, its archives linked over `lib_path` (the running process keeps the library it loaded).
 /// Once per process; a process that ends first leaves it to the next start (cargo resumes).
 #[allow(clippy::too_many_arguments)]
-fn optimize_later(g: &Graph, req: &Request, exe: std::path::PathBuf, flags: &[&String], script_pkgs: Vec<String>, lib_pkgs: Vec<String>, seeds: &[usize], fast: &Outputs, lib_path: String, fast_mark: String) {
+fn optimize_later(g: &Graph, req: &Request, exe: std::path::PathBuf, flags: &[&String], script_pkgs: Vec<String>, lib_pkgs: Vec<String>, scripts: Vec<NativeScript>, fast: &Outputs, lib_path: String, fast_mark: String) {
     if STARTED.swap(true, std::sync::atomic::Ordering::AcqRel) {
         return;
     }
     // what the thread needs, owned: the graph's script and package tables and the request
     let pkg: Vec<(String, String, String)> = g.pkg.clone();
-    let scripts = script_table(g);
-    let seeds = seeds.to_vec();
     let flags: Vec<String> = flags.iter().map(|f| f.to_string()).collect();
     let (workspace, package, relax_dir, triple, resolvable) = (req.workspace.to_string(), req.package.to_string(), req.relax_dir.to_string(), req.triple.to_string(), req.resolvable);
     let said = |o: &Outputs| -> Vec<(usize, bool, Vec<String>, Vec<(String, String)>)> {
@@ -1003,14 +1146,14 @@ fn optimize_later(g: &Graph, req: &Request, exe: std::path::PathBuf, flags: &[&S
     let _ = relax_base::run_threads::spawn("run-native-opt", move || {
         let _z = crate::zone_alloc::compiler_thread();
         let flag_refs: Vec<&String> = flags.iter().collect();
-        let m = match run_cargo_with(&pkg, &scripts, &workspace, &package, &relax_dir, &triple, &exe, &flag_refs, &script_pkgs, &lib_pkgs, &seeds, Tier::Optimized) {
+        let m = match run_cargo_with(&pkg, &scripts, &workspace, &package, &relax_dir, &triple, &exe, &flag_refs, &script_pkgs, &lib_pkgs, Tier::Optimized) {
             Ok(m) => m,
             Err(e) => {
                 eprintln!("relax: --allow-c: the optimized native build failed (the opt-level 0 library stays): {}", e.lines().next().unwrap_or(""));
                 return;
             }
         };
-        let o = match outputs_with(&pkg, &scripts, &seeds, &m) {
+        let o = match outputs_with(&pkg, &scripts, &m) {
             Ok(o) => o,
             Err(e) => { eprintln!("relax: --allow-c: the optimized native build: {}", e); return; }
         };
@@ -1029,11 +1172,11 @@ fn optimize_later(g: &Graph, req: &Request, exe: std::path::PathBuf, flags: &[&S
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_cargo(g: &Graph, req: &Request, exe: &std::path::Path, flags: &[&String], script_pkgs: &[String], lib_pkgs: &[String], seeds: &[usize], tier: Tier) -> Result<String, String> {
+fn run_cargo(g: &Graph, req: &Request, exe: &std::path::Path, flags: &[&String], script_pkgs: &[String], lib_pkgs: &[String], scripts: &[NativeScript], tier: Tier) -> Result<String, String> {
     if tier == Tier::Fast && !req.quiet {
         eprintln!("relax run: --allow-c: building native dependencies with cargo (opt-level 0 now, optimized in the background; cached afterwards): {}", script_pkgs.iter().take(8).cloned().collect::<Vec<_>>().join(", "));
     }
-    run_cargo_with(&g.pkg, &script_table(g), req.workspace, req.package, req.relax_dir, req.triple, exe, flags, script_pkgs, lib_pkgs, seeds, tier)
+    run_cargo_with(&g.pkg, scripts, req.workspace, req.package, req.relax_dir, req.triple, exe, flags, script_pkgs, lib_pkgs, tier)
 }
 
 /// The workspace lockfiles this process's own native builds keep: cargo brings the lock up to date,
@@ -1097,8 +1240,8 @@ impl Drop for LockRun {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_cargo_with(pkg: &[(String, String, String)], scripts_of: &[(usize, Vec<String>)], workspace: &str, package: &str, relax_dir: &str, triple: &str, exe: &std::path::Path,
-    flags: &[&String], script_pkgs: &[String], lib_pkgs: &[String], seeds: &[usize], tier: Tier) -> Result<String, String> {
+fn run_cargo_with(pkg: &[(String, String, String)], scripts_of: &[NativeScript], workspace: &str, package: &str, relax_dir: &str, triple: &str, exe: &std::path::Path,
+    flags: &[&String], script_pkgs: &[String], lib_pkgs: &[String], tier: Tier) -> Result<String, String> {
     // (cargo metadata and cargo check below may each write the lock)
     let _lock = LockRun::start(workspace);
     // Cargo does not track the wrapper's selection environment. An empty stub
@@ -1201,8 +1344,8 @@ fn run_cargo_with(pkg: &[(String, String, String)], scripts_of: &[(usize, Vec<St
         let Ok(j) = crate::json::parse(line.as_bytes()) else { continue };
         let reason = j.get("reason").map(|r| r.str()).unwrap_or("");
         let (n, v) = id_name_version(j.get("package_id").map(|p| p.str()).unwrap_or(""));
-        let seeded = seeds.iter().any(|&s| {
-            let p = &pkg[scripts_of[s].0];
+        let seeded = scripts_of.iter().any(|s| {
+            let p = &pkg[s.krate];
             p.1 == n && p.2 == v
         });
         if !seeded {
@@ -1239,13 +1382,13 @@ fn run_cargo_with(pkg: &[(String, String, String)], scripts_of: &[(usize, Vec<St
             _ => {}
         }
     }
-    for &s in seeds {
-        let p = &pkg[scripts_of[s].0];
+    for s in scripts_of {
+        let p = &pkg[s.krate];
         let built: Vec<&Vec<String>> = cargo_sets.iter().filter(|c| c.0 == p.1 && c.1 == p.2).map(|c| &c.2).collect();
         if built.is_empty() {
             continue;
         }
-        let mut ours = scripts_of[s].1.clone();
+        let mut ours = s.features.clone();
         ours.sort_unstable();
         if !built.iter().any(|c| **c == ours) {
             return Err(format!("--allow-c: cargo and Relax resolve `{} {}` with different features (cargo {:?}, relax {:?})", p.1, p.2, built, ours));
@@ -1262,14 +1405,17 @@ fn run_cargo_with(pkg: &[(String, String, String)], scripts_of: &[(usize, Vec<St
 fn program_link(dir: &std::path::Path, package: &str, flags: &[&String]) -> (Vec<String>, Option<String>) {
     let units: Vec<(String, String)> = std::fs::read_dir(dir).into_iter().flatten().flatten()
         .filter_map(|e| Some((e.file_name().to_str()?.to_string(), std::fs::read_to_string(e.path()).ok()?))).collect();
-    let named = flags.iter().position(|f| f.as_str() == "--bin").and_then(|i| flags.get(i + 1)).map(|b| b.as_str())
-        .or_else(|| flags.iter().find_map(|f| f.strip_prefix("--bin=")))
-        .unwrap_or(package).replace('-', "_");
+    let named = named_bin(flags).unwrap_or(package).replace('-', "_");
     let alike = units.first().filter(|(_, t)| units.iter().all(|(_, u)| u == t));
     let text = units.iter().find(|(n, _)| *n == named).or(alike).map_or("", |(_, t)| t.as_str());
     let mut lines = text.lines();
     let linker = lines.next().filter(|l| !l.is_empty()).map(str::to_string);
     (lines.filter(|l| !l.is_empty()).map(str::to_string).collect(), linker)
+}
+
+fn named_bin<'a>(flags: &[&'a String]) -> Option<&'a str> {
+    flags.iter().position(|f| f.as_str() == "--bin").and_then(|i| flags.get(i + 1)).map(|b| b.as_str())
+        .or_else(|| flags.iter().find_map(|f| f.strip_prefix("--bin=")))
 }
 
 /// The program's linker when rustc drives it as a C compiler. The last linker and linker flavour
@@ -2590,6 +2736,11 @@ pub fn wrapper() -> Option<i32> {
 }
 
 #[cfg(test)]
+fn linked_script(krate: usize) -> NativeScript {
+    NativeScript { krate, features: Vec::new(), role: NativeRole::Target }
+}
+
+#[cfg(test)]
 #[test]
 fn a_static_library_comes_from_the_script_that_built_it() {
     // two scripts: the first only adds a search path that happens to hold a library of the
@@ -2604,13 +2755,13 @@ fn a_static_library_comes_from_the_script_that_built_it() {
         (String::new(), "fontish-sys".to_string(), "1.0.0".to_string()),
         (String::new(), "sqlite-sys".to_string(), "1.0.0".to_string()),
     ];
-    let scripts = vec![(0usize, Vec::new()), (1usize, Vec::new())];
+    let scripts = [linked_script(0), linked_script(1)];
     let line = |name: &str, paths: &str, libs: &str| format!(
         r#"{{"reason":"build-script-executed","package_id":"registry+https://github.com/rust-lang/crates.io-index#{name}@1.0.0","linked_libs":[{libs}],"linked_paths":[{paths}],"cfgs":[],"env":[],"out_dir":""}}"#);
     let messages = format!("{}\n{}\n",
-        line("fontish-sys", &format!(r#""native={}""#, system.display()), r#""fontish""#),
-        line("sqlite-sys", &format!(r#""native={}""#, bundled.display()), r#""static=sqlite3""#));
-    let out = outputs_with(&pkg, &scripts, &[0, 1], &messages).unwrap_or_else(|e| panic!("{e}"));
+        line("fontish-sys", &json_string(&format!("native={}", system.display())), r#""fontish""#),
+        line("sqlite-sys", &json_string(&format!("native={}", bundled.display())), r#""static=sqlite3""#));
+    let out = outputs_with(&pkg, &scripts, &messages).unwrap_or_else(|e| panic!("{e}"));
     let _ = std::fs::remove_dir_all(&root);
     assert_eq!(out.archives, vec![format!("{}/libsqlite3.a", bundled.display())]);
 }
@@ -2632,12 +2783,12 @@ fn same_named_archives_stay_their_scripts_own_and_keep_one_order() {
         (String::new(), "grammar-b-sys".to_string(), "1.0.0".to_string()),
         (String::new(), "grammar-a-sys".to_string(), "1.0.0".to_string()),
     ];
-    let scripts = vec![(0usize, Vec::new()), (1usize, Vec::new())];
+    let scripts = [linked_script(0), linked_script(1)];
     let line = |name: &str, dir: &std::path::Path, libs: &str| format!(
-        r#"{{"reason":"build-script-executed","package_id":"registry+https://github.com/rust-lang/crates.io-index#{name}@1.0.0","linked_libs":[{libs}],"linked_paths":["native={}"],"cfgs":[],"env":[],"out_dir":""}}"#, dir.display());
+        r#"{{"reason":"build-script-executed","package_id":"registry+https://github.com/rust-lang/crates.io-index#{name}@1.0.0","linked_libs":[{libs}],"linked_paths":[{}],"cfgs":[],"env":[],"out_dir":""}}"#, json_string(&format!("native={}", dir.display())));
     let (la, lb) = (line("grammar-a-sys", &a, r#""static=parser","static=scanner""#), line("grammar-b-sys", &b, r#""static=parser""#));
-    let a_first = outputs_with(&pkg, &scripts, &[0, 1], &format!("{la}\n{lb}\n")).unwrap_or_else(|e| panic!("{e}"));
-    let b_first = outputs_with(&pkg, &scripts, &[0, 1], &format!("{lb}\n{la}\n")).unwrap_or_else(|e| panic!("{e}"));
+    let a_first = outputs_with(&pkg, &scripts, &format!("{la}\n{lb}\n")).unwrap_or_else(|e| panic!("{e}"));
+    let b_first = outputs_with(&pkg, &scripts, &format!("{lb}\n{la}\n")).unwrap_or_else(|e| panic!("{e}"));
     let _ = std::fs::remove_dir_all(&root);
     let want = vec![format!("{}/libparser.a", a.display()), format!("{}/libscanner.a", a.display()), format!("{}/libparser.a", b.display())];
     let sorted = |v: &[String]| { let mut v = v.to_vec(); v.sort(); v };
@@ -2768,9 +2919,46 @@ fn native_key_follows_the_resolved_closure_and_its_path_sources() {
     let flags: Vec<String> = Vec::new();
     let relax_dir = dir.join("relax");
     let req = Request { workspace: ws.to_str().unwrap(), package: "app", cargo_flags: &flags, relax_dir: relax_dir.to_str().unwrap(), triple: "x86_64-unknown-linux-gnu", resolvable: |names, _, _, _| vec![false; names.len()], quiet: false };
+    let g = graph("app", &["std"], &[]);
+    let selected = |args: &[&str]| {
+        let flags: Vec<_> = args.iter().map(|s| s.to_string()).collect();
+        plan(&g, &[0], &Request { cargo_flags: &flags, ..req }).key
+    };
+    let tests = selected(&["--test", "a", "--test", "b"]);
+    for args in [&["--lib"][..], &["--tests"], &["--test", "b"], &["--test=a"]] {
+        assert_eq!(tests, selected(args), "the same native cargo check --tests: {args:?}");
+    }
+    assert_ne!(tests, selected(&[]), "a run need not build dev-dependencies");
+    assert_ne!(tests, selected(&["--test", "a", "--features", "extra"]));
+    assert_ne!(tests, selected(&["--tests", "--bin", "other"]));
+    assert_ne!(selected(&["--tests", "--bin=a"]), selected(&["--tests", "--bin=b"]));
+    assert_eq!(selected(&["--bin", "tool", "--test", "a"]), selected(&["--bin=tool", "--test", "b"]));
+
     let key = |g: &Graph| plan(g, &[0], &req).key;
     let k = key(&graph("app", &["std"], &["a"]));
     assert_eq!(k, key(&graph("second", &["std"], &["a"])), "another package with the same native closure must share the build");
+    let mut host_only = graph("app", &["std"], &["a"]);
+    host_only.crates[0].host_only = true;
+    assert_ne!(k, key(&host_only), "a library used only by cargo has no target link inputs");
+    assert!(plan(&host_only, &[0], &req).names.is_empty(), "an unlinked package has no native callbacks");
+    let scripts = [ScriptOut { krate: 0, host: false, cfgs: Vec::new(), env: Vec::new(), out_dir: String::new(), system: Vec::new() }];
+    let receipt = read_receipt(&write_receipt(&host_only, &[0], &scripts, None, dir.to_str().unwrap()).unwrap()).unwrap();
+    assert!(receipt.inherited_scripts(&host_only, &[0], true).is_some());
+    assert!(receipt.inherited_scripts(&g, &[0], true).is_none(), "the same script as a target dependency needs a new link");
+    host_only.raw[0].proc_macro = true;
+    assert_ne!(k, key(&host_only), "a host library used by the JIT still has the host's script probes");
+    assert!(receipt.inherited_scripts(&host_only, &[0], true).is_none(), "the JIT needs the dependency's library too");
+    let mut both = graph("app", &["std"], &[]);
+    both.crates[0].host = Some(crate::crates::HostUnit { features: vec![], deps: vec![], build_outputs: None });
+    let mut host = both.build_scripts[0].clone();
+    host.host = true;
+    both.build_scripts.push(host);
+    let read = |scripts: &[ScriptOut]| read_receipt(&write_receipt(&both, &[0], scripts, None, dir.to_str().unwrap()).unwrap()).unwrap();
+    assert!(read(&scripts).inherited_scripts(&both, &[0], true).is_none(), "the host script's outputs are missing");
+    let complete = read(&[scripts[0].clone(), ScriptOut { host: true, cfgs: vec!["host".into()], ..scripts[0].clone() }]);
+    assert_eq!(complete.inherited_scripts(&g, &[0], true).unwrap().len(), 1);
+    assert_eq!(complete.inherited_scripts(&both, &[0], true).unwrap()[1].cfgs, ["host"]);
+    assert_eq!(complete.inherited_scripts(&g, &[0], false).unwrap()[0].cfgs, ["host"]);
     assert_eq!(k, key(&graph("app", &["std"], &["a", "b"])), "a resolution that moves outside the native closure (a runner update's resolver) must keep the build");
     assert_ne!(k, key(&graph("app", &["std", "static"], &["a"])), "the closure's resolved features must be in the key");
     std::fs::write(ws.join("h/src/lib.rs"), "pub const LEVEL: u8 = 2;\n").unwrap();
@@ -2783,7 +2971,7 @@ fn native_key_follows_the_resolved_closure_and_its_path_sources() {
 fn a_cached_cargo_run_stands_while_what_it_names_is_there() {
     let dir = std::env::temp_dir().join(format!("relax-native-cached-{}", std::process::id()));
     let pkg = [(String::new(), "cfg_only".to_string(), "1.0.0".to_string())];
-    let scripts = [(0, Vec::new())];
+    let scripts = [linked_script(0)];
     // cargo's record of the script's run (its stdout) beside its OUT_DIR, and in the run folder of
     // cargo's newer build-dir layout: read only beside it, no warm run matched (11-14)
     for (layout, home, stdout) in [("beside", "cfg_only-0123", "output"), ("run folder", "cfg_only/0123", "run/stdout")] {
@@ -2801,7 +2989,7 @@ fn a_cached_cargo_run_stands_while_what_it_names_is_there() {
         assert_eq!(declared_env(out_dir.to_str().unwrap()), vec![("RELAX_CACHED_RUN_UNSET".to_string(), None)], "{layout}: the variables it declared");
         let msg_run = |libs: &str, run: &str| format!(r#"{{"relax_host":false,"relax_run":"{run}","reason":"build-script-executed","package_id":"registry+https://example.test/index#cfg_only@1.0.0","linked_libs":{libs},"linked_paths":["native={quoted}"],"cfgs":["has_feature"],"env":[["GENERATED","yes"]],"out_dir":"{quoted}"}}"#);
         let msg = |libs: &str| msg_run(libs, &run);
-        let hit = |m: &str| cached(&pkg, &scripts, &[0], m, lib).is_some();
+        let hit = |m: &str| cached(&pkg, &scripts, m, lib).is_some();
         // a script that links nothing leaves no library to find: cargo is not run again
         assert!(hit(&msg("[]")), "{layout}: a cfg/env-only script's run is reused without a library");
         // one that links something needs the linked library
@@ -2851,7 +3039,7 @@ fn the_native_prune_keeps_what_the_roots_name() {
     let relax_dir = dir.to_str().unwrap();
     let flags = vec!["--tests".to_string()];
     let req = Request { workspace: workspace.to_str().unwrap(), package: "app", cargo_flags: &flags, relax_dir, triple: "x86_64-unknown-linux-gnu", resolvable: |names, _, _, _| vec![false; names.len()], quiet: false };
-    let plan = Plan { script_pkgs: Vec::new(), lib_pkgs: Vec::new(), flags: flags.clone(), names: Vec::new(), key: 0xabababababababab, selection: 0x1111111111111111,
+    let plan = Plan { scripts: Vec::new(), script_pkgs: Vec::new(), lib_pkgs: Vec::new(), flags: flags.clone(), names: Vec::new(), key: 0xabababababababab, selection: 0x1111111111111111,
         dir: String::new(), messages_path: String::new(), lib_path: String::new(), fast_mark: String::new() };
     write_root(&req, &plan).unwrap();
     assert_eq!(std::fs::read_dir(native.join("roots")).unwrap().count(), 2, "one root file per slot, no temporary left");
@@ -2978,20 +3166,21 @@ fn the_native_library_links_with_the_programs_c_compiler_linker() {
     assert_eq!(program_link(&dir, "other", &[]), (vec!["-Wl,-rpath,/y".to_string()], None),
         "an empty first line keeps cc and the following argument");
 
-    let out = outputs_with(&[], &[], &[], "{\"relax_link_args\":[\"-fuse-ld=/m/bin/mold\"],\"relax_linker\":\"/bin/clang\"}\n").expect("the kept linker and its arguments must parse");
+    let out = outputs_with(&[], &[], "{\"relax_link_args\":[\"-fuse-ld=/m/bin/mold\"],\"relax_linker\":\"/bin/clang\"}\n").expect("the kept linker and its arguments must parse");
     assert_eq!(out.link_args, ["-fuse-ld=/m/bin/mold"], "the kept run keeps the program's link argument");
     assert_eq!(out.linker.as_deref(), Some("/bin/clang"), "the kept run keeps the program's linker");
-    let old = outputs_with(&[], &[], &[], "{\"relax_link_args\":[\"-Wl,-rpath,/x\"]}\n").expect("an older kept run must parse");
+    let old = outputs_with(&[], &[], "{\"relax_link_args\":[\"-Wl,-rpath,/x\"]}\n").expect("an older kept run must parse");
     assert_eq!(old.link_args, ["-Wl,-rpath,/x"], "an older kept run keeps its link arguments");
     assert_eq!(old.linker, None, "an older kept run keeps cc when no linker was recorded");
-    let empty = outputs_with(&[], &[], &[], "{\"relax_link_args\":[],\"relax_linker\":\"\"}\n").expect("an empty kept linker must parse");
+    let empty = outputs_with(&[], &[], "{\"relax_link_args\":[],\"relax_linker\":\"\"}\n").expect("an empty kept linker must parse");
     assert_eq!(empty.linker, None, "an empty kept linker keeps cc");
 
     let workspace = dir.join("workspace");
     std::fs::create_dir_all(workspace.join(".cargo")).unwrap();
     let config = workspace.join(".cargo/config.toml");
     std::fs::write(&config, "[target.x86_64-unknown-linux-gnu]\nlinker = \"tools/cc-wrap\"\n").unwrap();
-    assert_eq!(configured_linker(workspace.to_str().unwrap(), "x86_64-unknown-linux-gnu"), Some(workspace.join("tools/cc-wrap").to_string_lossy().into_owned()),
+    let configured = configured_linker(workspace.to_str().unwrap(), "x86_64-unknown-linux-gnu").unwrap();
+    assert_eq!(crate::vfs::normalize_path(&configured), crate::vfs::normalize_path(workspace.join("tools/cc-wrap").to_str().unwrap()),
         "a relative linker path resolves against the folder holding the cargo config folder");
     std::fs::write(&config, "[target.x86_64-unknown-linux-gnu]\nlinker = \"clang\"\n").unwrap();
     assert_eq!(configured_linker(workspace.to_str().unwrap(), "x86_64-unknown-linux-gnu").as_deref(), Some("clang"),
@@ -3126,12 +3315,12 @@ fn msvc_archive_lookup_modifiers_and_coff_symbol_export_table() {
     let res_lib = dir.join("app.lib");
     std::fs::write(&res_lib, b"!<arch>\n").unwrap();
     let pkg = vec![(String::new(), "demo-sys".to_string(), "1.0.0".to_string())];
-    let scripts = vec![(0usize, Vec::new())];
+    let scripts = [linked_script(0)];
     let msg = format!(
         r#"{{"reason":"build-script-executed","package_id":"registry+https://github.com/rust-lang/crates.io-index#demo-sys@1.0.0","linked_libs":["static:+whole-archive,+verbatim=app.lib","raw-dylib=kernel32","dylib=advapi32"],"linked_paths":["native={}"],"cfgs":[],"env":[],"out_dir":""}}"#,
         dir.display().to_string().replace('\\', "\\\\")
     );
-    let out = outputs_with(&pkg, &scripts, &[0], &msg).unwrap();
+    let out = outputs_with(&pkg, &scripts, &msg).unwrap();
     assert_eq!(out.archives, vec![format!("{}/app.lib", dir.display())]);
     assert_eq!(out.dylibs, vec!["advapi32"]);
 

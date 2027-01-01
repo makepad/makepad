@@ -859,7 +859,7 @@ pub fn start_build_scripts_streaming(sess: &Arc<crate::Session>, g: &mut Graph, 
         Some(Inherit::Binary(r)) if !seeds.is_empty() && builds => Some((r, true)),
         _ => None,
     }.and_then(|(r, binary)| {
-        let mut taken = crate::native::read_receipt(r).and_then(|rc| Some((inherited_scripts(g, &seeds, &rc.scripts, binary)?, rc.lib)));
+        let mut taken = crate::native::read_receipt(r).and_then(|rc| Some((rc.inherited_scripts(g, &seeds, binary)?, rc.lib)));
         if binary && taken.is_none() {
             eprintln!("relax run: the native build {r} does not cover this build's native packages; this run builds its own");
         }
@@ -1321,26 +1321,10 @@ fn reaches_native<'g>(g: &'g Graph, bs: &BuildScript, native_krates: &[usize]) -
     None
 }
 
-/// The native outputs a child run's receipt names, onto this graph's native scripts by their
-/// paths (`native::write_receipt`). None unless every one is covered: a partial receipt is none.
-/// A package the parent built with a separate host feature set has two entries: a build script's
-/// child run takes the host one (its copy is a build-dependency's), a binary its test started
-/// (`binary`) the target one, and the host one for its own host units.
-fn inherited_scripts(g: &Graph, seeds: &[usize], records: &[crate::native::ReceiptScript], binary: bool) -> Option<Vec<crate::native::ScriptOut>> {
-    let mut out = Vec::new();
-    for &s in seeds {
-        let bs = &g.build_scripts[s];
-        let of = |r: &crate::native::ReceiptScript, host: bool| crate::native::ScriptOut { krate: bs.krate, host, cfgs: r.cfgs.clone(), env: r.env.clone(), out_dir: r.out_dir.clone(), system: r.system.clone() };
-        let mine = records.iter().filter(|r| r.path == bs.src_path);
-        if binary {
-            // the test's target build, and its host build where its build had one
-            out.push(of(mine.clone().find(|r| !r.host)?, false));
-            out.extend(mine.filter(|r| r.host).map(|r| of(r, true)));
-        } else {
-            out.push(of(mine.max_by_key(|r| r.host)?, false));
-        }
-    }
-    Some(out)
+/// Whether the build script's own Rust code can run under Relax.
+pub(crate) fn runs_script(g: &Graph, bs: &BuildScript) -> bool {
+    matches!(script_role(&g.pkg[bs.krate].1, bs), ScriptRole::ToRemove | ScriptRole::Artefact | ScriptRole::SolidcoreFixes)
+        && !noop::script(bs, &g.raw)
 }
 
 /// A native build's script outputs into the graph (cfgs, link libraries, env, OUT_DIR): what
