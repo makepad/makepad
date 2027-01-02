@@ -412,11 +412,56 @@ fn fnv(data: &[u8], mut h: u64) -> u64 {
 
 /// A path package's files, by the package's directory as the graph names it: a shared
 /// workspace's (vfs.rs SHARE) is a folder mount's virtual path, on no disk, read in its checkout.
+/// Collects the deterministic directory tree first, then hashes file contents in parallel for
+/// large packages so repeated warm and edit runs avoid serial single-threaded disk reads.
 fn hash_package_dir(dir: &str, h: &mut u64) {
-    hash_dir(std::path::Path::new(&*crate::vfs::on_disk(dir)), h);
+    let on_disk = crate::vfs::on_disk(dir);
+    let root = std::path::Path::new(&*on_disk);
+    let mut nodes: Vec<(String, Option<std::path::PathBuf>)> = Vec::new();
+    collect_dir_nodes(root, &mut nodes);
+    let file_indices: Vec<usize> = nodes.iter().enumerate().filter_map(|(i, (_, p))| p.as_ref().map(|_| i)).collect();
+    let hash_file = |p: &std::path::Path| -> u64 {
+        match std::fs::read(p) {
+            Ok(d) => fnv(&d, 0xcbf29ce484222325),
+            Err(_) => 0,
+        }
+    };
+    let mut file_hashes = vec![0u64; nodes.len()];
+    let workers = if file_indices.len() >= 64 {
+        std::thread::available_parallelism().map_or(1, |n| n.get()).min(8)
+    } else {
+        1
+    };
+    if workers <= 1 {
+        for &i in &file_indices {
+            file_hashes[i] = hash_file(nodes[i].1.as_ref().unwrap());
+        }
+    } else {
+        let per = file_indices.len().div_ceil(workers);
+        let nodes_ref = &nodes;
+        let parts: Vec<Vec<(usize, u64)>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = file_indices.chunks(per).map(|chunk| scope.spawn(move || {
+                chunk.iter().map(|&i| (i, hash_file(nodes_ref[i].1.as_ref().unwrap()))).collect::<Vec<_>>()
+            })).collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for part in parts {
+            for (i, fh) in part {
+                file_hashes[i] = fh;
+            }
+        }
+    }
+    for (i, (name, path)) in nodes.iter().enumerate() {
+        *h = fnv(name.as_bytes(), *h);
+        if path.is_some() {
+            *h = fnv(&file_hashes[i].to_le_bytes(), *h);
+        } else {
+            *h = fnv(b"\xff", *h);
+        }
+    }
 }
 
-fn hash_dir(dir: &std::path::Path, h: &mut u64) {
+fn collect_dir_nodes(dir: &std::path::Path, out: &mut Vec<(String, Option<std::path::PathBuf>)>) {
     let mut entries: Vec<_> = match std::fs::read_dir(dir) {
         Ok(rd) => rd.flatten().collect(),
         Err(_) => return,
@@ -429,13 +474,13 @@ fn hash_dir(dir: &std::path::Path, h: &mut u64) {
             continue;
         }
         let p = e.path();
-        *h = fnv(n.as_bytes(), *h);
         match e.file_type() {
-            Ok(t) if t.is_dir() => hash_dir(&p, h),
+            Ok(t) if t.is_dir() => {
+                out.push((n.into_owned(), None));
+                collect_dir_nodes(&p, out);
+            }
             Ok(_) => {
-                if let Ok(d) = std::fs::read(&p) {
-                    *h = fnv(&d, *h);
-                }
+                out.push((n.into_owned(), Some(p)));
             }
             Err(_) => {}
         }
@@ -534,8 +579,8 @@ fn plan(g: &Graph, seeds: &[usize], req: &Request) -> Plan {
     // and of the resolved graph only the native closure (the packages whose scripts or libs
     // cargo builds for real): two packages whose closure resolves alike share the build.
     let selection = selection_key(&script_pkgs, &lib_pkgs, &c_toolchain_for(req.triple));
-    // v18: link only archives used by a Relax program, including its build scripts.
-    let mut h = fnv(b"native-link-v18", 0xcbf29ce484222325);
+    // v19: parallel per-file directory hashing + content-addressed native library reuse.
+    let mut h = fnv(b"native-link-v19", 0xcbf29ce484222325);
     // the worktree: payloads still hold its absolute paths (Target B removes this per payload)
     h = fnv(&crate::dirs::anchors_key().to_le_bytes(), h);
     h = fnv(req.triple.as_bytes(), h);
@@ -618,32 +663,104 @@ fn plan(g: &Graph, seeds: &[usize], req: &Request) -> Plan {
     Plan { scripts, script_pkgs, lib_pkgs, flags, names, key: h, selection, dir, messages_path, lib_path, fast_mark }
 }
 
+/// Content hash of the inputs to `link_msvc_dll()` so edits that re-run a build script without
+/// changing any compiled archive, toolchain, or link argument can reuse the already-linked DLL.
+fn link_content_key(out: &Outputs, triple: &str) -> Option<u64> {
+    let mut h = fnv(b"native-dll-v1", 0xcbf29ce484222325);
+    h = fnv(triple.as_bytes(), h);
+    h = fnv(&c_toolchain_for(triple), h);
+    h = fnv(out.linker.as_deref().unwrap_or("").as_bytes(), h);
+    for list in [&out.dylibs, &out.frameworks, &out.link_args, &out.search, &out.fw_search] {
+        h = fnv(b"\xff", h);
+        for item in list {
+            h = fnv(item.as_bytes(), h);
+            h = fnv(b"\0", h);
+        }
+    }
+    h = fnv(b"\xfe", h);
+    for archive in &out.archives {
+        let bytes = std::fs::read(archive).ok()?;
+        h = fnv(&(bytes.len() as u64).to_le_bytes(), h);
+        h = fnv(&bytes, h);
+    }
+    Some(h)
+}
+
+fn link_cached(relax_dir: &str, lib_path: &str, out: &Outputs, triple: &str, resolvable: Resolvable) -> Result<bool, String> {
+    let msvc_dll = cfg!(windows) && triple.ends_with("-msvc") && out.linker.is_none();
+    let cached_path = msvc_dll.then(|| link_content_key(out, triple))
+        .flatten()
+        .map(|k| format!("{relax_dir}/native/linked/{k:016x}.dll"));
+    if let Some(cached) = &cached_path {
+        if std::path::Path::new(cached).is_file() {
+            if let Some(d) = std::path::Path::new(lib_path).parent() {
+                let _ = std::fs::create_dir_all(d);
+            }
+            let tmp = format!("{lib_path}.tmp{}", std::process::id());
+            let _ = std::fs::remove_file(&tmp);
+            let linked = std::fs::hard_link(cached, &tmp).is_ok() || std::fs::copy(cached, &tmp).is_ok();
+            if linked && std::fs::rename(&tmp, lib_path).is_ok() {
+                return Ok(true);
+            }
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+    link(lib_path, out, triple, resolvable)?;
+    if let Some(cached) = &cached_path {
+        let dir = format!("{relax_dir}/native/linked");
+        if std::fs::create_dir_all(&dir).is_ok() {
+            let tmp = format!("{cached}.tmp{}", std::process::id());
+            let _ = std::fs::remove_file(&tmp);
+            if std::fs::hard_link(lib_path, &tmp).is_ok() || std::fs::copy(lib_path, &tmp).is_ok() {
+                if std::fs::rename(&tmp, cached).is_err() {
+                    let _ = std::fs::remove_file(&tmp);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Builds the native packages `seeds` (indices into `g.build_scripts`) with cargo, or finds the
 /// cached build, and links them. The error names what failed.
 pub fn build(g: &Graph, seeds: &[usize], req: &Request) -> Result<Built, String> {
+    let t0 = std::time::Instant::now();
     let exe = crate::dirs::loader_exe().map_err(|e| format!("this executable: {e}"))?;
     let plan = plan(g, seeds, req);
+    let t_plan = t0.elapsed();
     // named before anything is read or built under it: a prune from now on keeps it
     write_root(req, &plan)?;
     let flags: Vec<&String> = plan.flags.iter().collect();
+    let mut t_cargo = std::time::Duration::ZERO;
+    let mut t_link = std::time::Duration::ZERO;
+    let mut cached_link = false;
+    let mut hit_messages = false;
     let out = match std::fs::read_to_string(&plan.messages_path).ok().and_then(|m| cached(&g.pkg, &plan.scripts, &m, &plan.lib_path)) {
-        Some(out) => out,
+        Some(out) => { hit_messages = true; out }
         None => {
+            let tc0 = std::time::Instant::now();
             let m = run_cargo(g, req, &exe, &flags, &plan.script_pkgs, &plan.lib_pkgs, &plan.scripts, Tier::Fast)?;
+            t_cargo = tc0.elapsed();
             let out = outputs_with(&g.pkg, &plan.scripts, &m)?;
             std::fs::create_dir_all(&plan.dir).map_err(|e| format!("{}: {}", plan.dir, e))?;
             // an earlier build's library and receipt under this key stay until this build's library
             // has linked (link writes it beside, then renames it over the old one): an executable
             // prepared with them still runs when this link fails, and no receipt is ever newer than
             // the library beside it (relax issue 160: the library went before a link that failed)
+            let tl0 = std::time::Instant::now();
             if !(out.archives.is_empty() && out.dylibs.is_empty() && out.frameworks.is_empty()) {
-                link(&plan.lib_path, &out, req.triple, req.resolvable)?;
+                cached_link = link_cached(req.relax_dir, &plan.lib_path, &out, req.triple, req.resolvable)?;
             }
+            t_link = tl0.elapsed();
             std::fs::write(&plan.fast_mark, b"").map_err(|e| format!("{}: {}", plan.fast_mark, e))?;
             write_beside(&plan.messages_path, m.as_bytes())?;
             out
         }
     };
+    if crate::preload::trace() {
+        eprintln!("boot-trace: native build: plan {:.1} ms, hit {}, cargo {:.1} ms, link {:.1} ms (cached_link={})",
+            t_plan.as_secs_f64() * 1e3, hit_messages, t_cargo.as_secs_f64() * 1e3, t_link.as_secs_f64() * 1e3, cached_link);
+    }
     if out.archives.is_empty() && out.dylibs.is_empty() && out.frameworks.is_empty() {
         return Ok(Built { scripts: out.scripts, lib: None });
     }
@@ -1159,6 +1276,7 @@ fn optimize_later(g: &Graph, req: &Request, exe: std::path::PathBuf, flags: &[&S
         };
         if said(&o) != want {
             eprintln!("relax: --allow-c: the optimized native build's scripts said other cfgs or env than the first build's: its library is not taken");
+            let _ = std::fs::remove_file(&fast_mark);
             return;
         }
         let tmp = format!("{}.opt{}", lib_path, std::process::id());
@@ -1249,23 +1367,30 @@ fn run_cargo_with(pkg: &[(String, String, String)], scripts_of: &[NativeScript],
     let selection = selection_key(script_pkgs, lib_pkgs, &c_toolchain_for(triple));
     let target = match tier { Tier::Fast => format!("{}/native/cargo-target/{selection:016x}", relax_dir), Tier::Optimized => format!("{}/native/cargo-target-opt/{selection:016x}", relax_dir) };
     let target = std::path::absolute(&target).map_err(|e| format!("native target directory: {e}"))?;
-    // Cargo can put intermediate files outside target_directory. Resolve its
-    // configured build root, then isolate wrapper selections there as well.
-    // Otherwise OUT_DIR no longer identifies target probes, and Cargo can
-    // reuse stubs or nightly cfgs from a different native selection.
-    let metadata = Command::new("cargo")
-        .args(["metadata", "--format-version", "1", "--no-deps"])
-        .current_dir(&*crate::vfs::on_disk(workspace))
-        .env("CARGO_TARGET_DIR", &target)
-        .output().map_err(|e| format!("native build directory: {e}"))?;
-    if !metadata.status.success() {
-        return Err(format!("native build directory: {}", String::from_utf8_lossy(&metadata.stderr)));
-    }
-    let metadata = crate::json::parse(&metadata.stdout)?;
-    let build = metadata.get("build_directory").map(|v| std::path::PathBuf::from(v.str()))
-        .filter(|p| p != &target)
-        .map(|p| p.join("relax-native").join(match tier { Tier::Fast => "fast", Tier::Optimized => "optimized" }).join(format!("{selection:016x}")))
-        .unwrap_or_else(|| target.clone());
+    // Cargo can put intermediate files outside target_directory when CARGO_BUILD_BUILD_DIR or
+    // `[build] build-dir` is configured. Only invoke `cargo metadata` to resolve that root when
+    // such configuration may be present; otherwise the build directory equals `target`.
+    let may_have_build_dir = std::env::var_os("CARGO_BUILD_BUILD_DIR").is_some_and(|v| !v.is_empty())
+        || crate::resolve::cargo_config_files(workspace).iter().any(|(_, file)| {
+            crate::vfs::read_to_string(file).is_ok_and(|t| t.contains("build-dir") || t.contains("build_dir"))
+        });
+    let build = if may_have_build_dir {
+        let metadata = Command::new("cargo")
+            .args(["metadata", "--format-version", "1", "--no-deps"])
+            .current_dir(&*crate::vfs::on_disk(workspace))
+            .env("CARGO_TARGET_DIR", &target)
+            .output().map_err(|e| format!("native build directory: {e}"))?;
+        if !metadata.status.success() {
+            return Err(format!("native build directory: {}", String::from_utf8_lossy(&metadata.stderr)));
+        }
+        let metadata = crate::json::parse(&metadata.stdout)?;
+        metadata.get("build_directory").map(|v| std::path::PathBuf::from(v.str()))
+            .filter(|p| p != &target)
+            .map(|p| p.join("relax-native").join(match tier { Tier::Fast => "fast", Tier::Optimized => "optimized" }).join(format!("{selection:016x}")))
+            .unwrap_or_else(|| target.clone())
+    } else {
+        target.clone()
+    };
     // the program's link arguments: the wrapper writes them here, a file per binary or test
     // harness. A folder of its own per cargo run: the program's stubs depend on its name
     // (wrapper), so cargo runs them again, and they say the link arguments, even when nothing else
