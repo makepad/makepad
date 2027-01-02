@@ -680,7 +680,8 @@ impl D3d11 {
         }
         // the views side by side (`Pass::view_rects`): each draw runs once per view in this pass
         let align = self.info.effective_uniform_align();
-        let mut pviews = exec::pass_views(pass, view.arena, stream, align).map_err(|e| format!("pass not drawn: {e}"))?;
+        let mut pviews = std::mem::take(&mut self.pass_views);
+        exec::pass_views_into(pass, view.arena, stream, align, &mut pviews).map_err(|e| format!("pass not drawn: {e}"))?;
         let viewed = pass.view_rects.len != 0;
         let mut size = [(v[0] + v[2]).ceil() as u32, (v[1] + v[3]).ceil() as u32];
         // an upper segment renders the window's draws into its own image at its rect
@@ -1014,6 +1015,7 @@ impl D3d11 {
         if hosted {
             self.win.insert(s.id, target.index, Tex { gen: target.gen, tex: window.as_ref().unwrap().clone() });
         }
+        self.pass_views = pviews;
         Ok(window)
     }
 

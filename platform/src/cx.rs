@@ -192,6 +192,8 @@ pub struct Cx {
     pub(crate) pending_camera_playbacks: Vec<PendingCameraPlayback>,
 
     pub(crate) new_next_frames: HashSet<NextFrame>,
+    /// The last dispatch's set, emptied: the next one collects into it (`Cx::call_next_frame_event`).
+    pub(crate) spare_next_frames: HashSet<NextFrame>,
     /// Frames asked for one widget alone (`Cx::new_next_frame_for`), with its uid (0: the app alone).
     pub(crate) new_next_frames_targeted: Vec<(u64, NextFrame)>,
     /// The frame for some widgets alone being dispatched (`Cx::next_frame_targets`).
@@ -233,6 +235,8 @@ pub struct Cx {
     pub(crate) dependencies: HashMap<String, CxDependency>,
 
     pub(crate) triggers: HashMap<Area, Vec<Trigger>>,
+    /// The last dispatch's map, emptied: the next one collects into it (`Cx::handle_triggers`).
+    pub(crate) spare_triggers: HashMap<Area, Vec<Trigger>>,
     /*
     pub (crate) live_file_change_receiver: crate::makepad_network::mpsc::Receiver<Vec<LiveFileChange>>,
     pub (crate) live_file_change_sender: crate::makepad_network::mpsc::Sender<Vec<LiveFileChange >>,
@@ -1163,6 +1167,7 @@ impl Cx {
             pending_camera_playbacks: Vec::new(),
             studio_http: "".to_string(),
             new_next_frames: Default::default(),
+            spare_next_frames: Default::default(),
             new_next_frames_targeted: Vec::new(),
             next_frame_route: Default::default(),
             mouse_pointer_locked: false,
@@ -1196,6 +1201,7 @@ impl Cx {
             dependencies: Default::default(),
 
             triggers: Default::default(),
+            spare_triggers: Default::default(),
 
             action_receiver,
 

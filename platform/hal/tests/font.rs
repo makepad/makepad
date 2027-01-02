@@ -141,8 +141,9 @@ fn a_font_is_mapped_once_for_every_session() {
     a.open_font(9, "/no/such/font.ttf");
     a.send(|w| w.open_font(10, 0, &[], FontSource::Bytes(b"not a font at all")));
     assert!(a.wait(5, |s| s.opened.len() == 3));
-    assert_eq!(a.seen.opened[1].1, wire::font_status::MISSING);
-    assert_eq!(a.seen.opened[2].1, wire::font_status::BAD);
+    // (each when its file was read, in any order)
+    let status = |font| a.seen.opened.iter().find(|o| o.0 == font).map(|o| o.1);
+    assert_eq!((status(9), status(10)), (Some(wire::font_status::MISSING), Some(wire::font_status::BAD)));
 }
 
 #[test]
@@ -391,6 +392,35 @@ fn coverage_starts_small_and_keeps_its_pixels_when_a_tall_glyph_arrives() {
     assert_eq!(coverage_cells(&hal, small), before);
 }
 
+/// Text starts in a quarter of the atlas. Until that has its base size, a full one grows and
+/// keeps the glyphs no session holds any more: asked for again, they're still there.
+#[test]
+fn an_atlas_below_its_base_size_grows_before_it_takes_glyphs_back() {
+    let hal = Hal::new();
+    hal.with_world(|w| {
+        w.font_service().set_atlas_size(Size::new(256, 256));
+        // it can't grow past its base size, which keeps the last step out of this
+        w.max_texture = 256;
+    });
+    let mut c = Client::new(&hal, 1);
+    c.open_font(1, PLEX);
+    let glyphs: Vec<u32> = (1..400).collect();
+    let mut height = 0;
+    for batch in glyphs.chunks(8) {
+        c.request(1, kind::COVERAGE, batch, 32.0);
+        assert!(c.wait(20, |s| batch.iter().all(|g| s.ready.contains_key(&(*g, 32.0f32.to_bits(), kind::COVERAGE)))));
+        // nobody holds them from here on
+        let slots = c.slots(batch, 32.0, kind::COVERAGE);
+        c.send(|w| w.release_glyphs(&slots));
+        height = c.seen.atlases.last().unwrap().3;
+        if height == 256 { break; }
+        assert_eq!(hal.font_stats().evictions, 0, "nothing taken back at {height} rows");
+    }
+    assert_eq!(height, 256, "it grew to its base size");
+    let stats = hal.font_stats();
+    assert_eq!((stats.growths, stats.evictions, stats.no_room), (2, 0, 0));
+}
+
 /// What a glyph looks like in an atlas big enough that nothing was ever taken back.
 fn reference_plane(glyph: u32, dpxs: f32) -> (Vec<u8>, [u32; 4]) {
     let hal = Hal::new();
@@ -466,7 +496,7 @@ fn request_all(c: &mut Client, font: u32, glyphs: &[u32], dpxs: f32) {
 /// Each glyph's pixels in an atlas tall enough that it never had to grow.
 fn reference_pixels(glyphs: &[u32], dpxs: f32) -> HashMap<u32, Vec<u8>> {
     let hal = Hal::new();
-    hal.with_world(|w| w.font_service().set_atlas_size(Size::new(2048, 8192)));
+    hal.with_world(|w| w.font_service().set_atlas_size(Size::new(2048, 16384)));
     let mut c = Client::new(&hal, 99);
     c.open_font(1, EMOJI);
     request_all(&mut c, 1, glyphs, dpxs);
@@ -499,11 +529,11 @@ fn atlas_texture(hal: &Hal, c: &Client) -> (Id, u32, u32, u64) {
 }
 
 /// A dense emoji grid overflows the atlas: it moves to a texture twice as tall instead of taking
-/// slots back, then twice as tall again, and every glyph keeps its slot and its pixels (a draw
+/// slots back, and so on up to its cap, and every glyph keeps its slot and its pixels (a draw
 /// recorded before a growth keeps its texels, and the shader divides them by the new size).
 #[test]
 fn a_full_atlas_grows_and_keeps_every_glyph_where_it_was() {
-    let emoji = emoji_ids(700);
+    let emoji = emoji_ids(1000);
     let reference = reference_pixels(&emoji, EMOJI_DPXS);
     let hal = Hal::new();
     let mut a = Client::new(&hal, 1);
@@ -516,21 +546,22 @@ fn a_full_atlas_grows_and_keeps_every_glyph_where_it_was() {
         delivered_at.extend(batch.iter().map(|g| (*g, height)));
     }
     let stats = hal.font_stats();
-    assert_eq!(stats.growths, 2, "twice as tall each time");
+    assert_eq!(stats.growths, 3, "twice as tall each time");
     assert_eq!((stats.evictions, a.seen.evicted.len(), stats.no_room), (0, 0, 0), "no slot was taken back");
-    assert_eq!(stats.raster_bytes, 2048 * 8192 * 4);
+    assert_eq!(stats.raster_bytes, 2048 * 16384 * 4);
     let heights: Vec<u32> = a.seen.atlases.iter().map(|x| x.3).collect();
-    assert_eq!(heights, vec![2048, 4096, 8192], "64 MiB on a GPU of unknown size");
+    assert_eq!(heights, vec![2048, 4096, 8192, 16384], "128 MiB on a GPU of unknown size");
     let (first, last) = (a.seen.atlases[0], *a.seen.atlases.last().unwrap());
     assert_eq!((last.1, last.4), (first.1, first.4), "the same id and generation: every entry stays valid");
     let (_, w, h, uploaded) = atlas_texture(&hal, &a);
-    assert_eq!((w, h), (2048, 8192));
-    assert!(uploaded >= (2048 + 4096) * 2048 * 4, "what each old texture held went to the new one");
+    assert_eq!((w, h), (2048, 16384));
+    // each texture counts its own uploads: all rows of the one before it, then the glyphs since
+    assert!(uploaded > 8192 * 2048 * 4, "what the old texture held went to the new one, and more glyphs after it");
     // the entries delivered before each growth still show their own pixels
-    for height in [2048, 4096] {
+    for height in [2048, 4096, 8192] {
         assert!(delivered_at.values().any(|h| *h == height), "glyphs delivered while it was {height} tall");
     }
-    assert!(a.seen.ready.values().any(|e| e.rect[1] + e.rect[3] > 4096), "some went into the last rows");
+    assert!(a.seen.ready.values().any(|e| e.rect[1] + e.rect[3] > 8192), "some went into the last rows");
     assert_own_pixels(&hal, &a, &reference);
 }
 

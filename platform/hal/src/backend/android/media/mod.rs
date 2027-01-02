@@ -588,7 +588,7 @@ impl AndroidMedia {
         let request = match *c {
             HalCmd::AudioEntry { dir, index, entry, ctx } => {
                 if dir > 1 { s.bad(); return true; }
-                state.entries.slot(dir as usize, index as usize).replace(audio::Entry::from_cmd(entry, ctx));
+                s.entry_changes.push(state.entries.slot(dir as usize, index as usize).begin_replace(audio::Entry::from_cmd(entry, ctx)));
                 ControlRequest::Audio { direction: None, devices: Vec::new(), entries: state.entries.clone() }
             }
             HalCmd::AudioUse { dir, options: _, devices } => {
@@ -685,7 +685,10 @@ impl AndroidMedia {
         let sm = self.sessions.get(&sid)?;
         (sm.camera.as_ref().is_some_and(|w| !w.pending.is_empty()) || sm.video.as_ref().is_some_and(|w| !w.pending.is_empty()) || sm.services.as_ref().is_some_and(|w| !w.pending.is_empty()) || sm.control.iter().flatten().any(|w| !w.pending.is_empty())).then_some(now + 1_000_000)
     }
-    pub fn session_closed(&mut self, sid: u32) { self.sessions.remove(&sid); }
+    /// The session is closing; returns the retirement of its audio entries.
+    pub fn session_closed(&mut self, sid: u32) -> Vec<crate::media::EntryChange> {
+        self.sessions.remove(&sid).map_or_else(Vec::new, |mut sm| sm.entries.retire())
+    }
 }
 
 /// The old Android native player's MIME capability table.

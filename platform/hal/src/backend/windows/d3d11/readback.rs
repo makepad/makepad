@@ -8,7 +8,7 @@ use super::complete::{Batch, Staged, Ticket};
 use super::device::{dxgi, hr};
 use super::resources::Texture;
 use super::D3d11;
-use crate::backend::Pixels;
+use crate::backend::WindowRead;
 use crate::session::{Session, World};
 use crate::types::*;
 use makepad_windows_sys::Win32::Graphics::Direct3D11::*;
@@ -109,9 +109,8 @@ impl D3d11 {
         }
     }
 
-    /// The host's synchronous read of a window's newest frame (automation). Never called on the
-    /// window system's thread.
-    pub(super) fn host_window_pixels(&mut self, world: &mut World, sid: u32, window: Option<Id>) -> Option<Pixels> {
+    /// The host's read of a window's newest frame (automation), answered by the completion thread.
+    pub(super) fn begin_host_read(&mut self, world: &mut World, sid: u32, window: Option<Id>) -> Option<WindowRead> {
         let s = world.session_mut(sid)?;
         let id = window.or_else(|| s.windows.keys_of(sid).into_iter().next())?;
         let t = self.window_image(s, id)?;
@@ -123,6 +122,6 @@ impl D3d11 {
         let mut batch = Batch::default();
         batch.tickets.push(Ticket::Host { reply, staged });
         self.complete.submit(batch);
-        rx.recv().ok().flatten()
+        Some(WindowRead::Pending(rx))
     }
 }

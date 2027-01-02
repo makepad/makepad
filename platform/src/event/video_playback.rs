@@ -154,6 +154,15 @@ pub struct VideoPlaybackCompletedEvent {
     pub video_id: LiveId,
 }
 
+/// The platform stopped a player the app had playing, or refused to start it: a browser that
+/// wants a gesture first, a media key, an unplugged headset. The player stays prepared, and
+/// `resume_video_playback` plays it. A player started again from outside the app reports its
+/// position ([`VideoTextureUpdatedEvent`]). Only the web sends this.
+#[derive(Clone, Debug)]
+pub struct VideoPlaybackPausedEvent {
+    pub video_id: LiveId,
+}
+
 #[derive(Clone, Debug)]
 pub struct VideoPlaybackResourcesReleasedEvent {
     pub video_id: LiveId,

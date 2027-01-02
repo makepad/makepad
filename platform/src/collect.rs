@@ -499,3 +499,42 @@ fn manifest_of(s: &ScanState, shaders: Vec<u8>, shader_count: usize, frames: usi
     m.summary.insert("kernels".into(), (m.kernel_blobs.len() + usize::from(!m.kernels_wasm.is_empty())).to_string());
     m
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use crate::event::Event;
+    use std::cell::Cell;
+
+    /// A collect run counts draws, not events: input and timers between two frames neither start
+    /// the scan before the first layout nor end the run before what the scan spawned has drawn.
+    /// A draw that panics counts too, or an app whose every draw does would never end.
+    #[test]
+    fn a_collect_run_steps_once_a_draw() {
+        let (scans, panics) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(false)));
+        let (seen, panicking) = (scans.clone(), panics.clone());
+        let mut cx = Cx::new(Box::new(move |_, event| match event {
+            Event::Scan(_) => seen.set(seen.get() + 1),
+            Event::Draw(_) if panicking.get() => panic!("this test's draw panics"),
+            _ => {}
+        }));
+        cx.collect = Some(Box::new(Collector::new()));
+        let state = |cx: &Cx| cx.collect.as_ref().map(|c| (c.frames, c.phase)).unwrap();
+        for _ in 0..8 {
+            cx.call_event_handler(&Event::Signal);
+        }
+        assert_eq!((state(&cx), scans.get()), ((0, Phase::Warmup), 0), "no draw yet");
+        for _ in 0..WARMUP_FRAMES {
+            cx.call_draw_event(0.0);
+        }
+        assert_eq!((state(&cx), scans.get()), ((WARMUP_FRAMES, Phase::Scanned), 1));
+        for _ in 0..8 {
+            cx.call_event_handler(&Event::Signal);
+        }
+        assert_eq!(state(&cx), (WARMUP_FRAMES, Phase::Scanned), "events alone don't settle it");
+        panics.set(true);
+        let drawn = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cx.call_draw_event(0.0)));
+        assert!(drawn.is_err(), "the panic goes on to the platform");
+        assert_eq!((state(&cx), scans.get()), ((WARMUP_FRAMES + 1, Phase::Settle(0)), 1));
+    }
+}

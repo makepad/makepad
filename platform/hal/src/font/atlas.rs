@@ -6,6 +6,7 @@
 
 use super::pool::{Known, RasterKey};
 use super::RetireFence;
+use crate::FastMap;
 use makepad_font_core::{
     font_atlas::GlyphImageKind,
     geom::{Point, Rect, Size},
@@ -14,7 +15,6 @@ use makepad_font_core::{
     slug::SlugCurves,
 };
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
 use crate::types::Id;
@@ -41,10 +41,11 @@ pub struct RasterAtlas {
     pub generation: u32,
     image: Image<Bgra>,
     alloc: MultiPlaneAllocator,
-    slots: HashMap<u32, SlotRec>,
+    /// Not a dense table: an id is never reused, so the live ones drift ever further from 0.
+    slots: FastMap<u32, SlotRec>,
     /// Evicted rectangles remain allocated until every pre-eviction frame has completed.
     retired: Vec<(AtlasSlot, bool, Arc<RetireFence>)>,
-    by_key: HashMap<RasterKey, u32>,
+    by_key: FastMap<RasterKey, u32>,
     known: Arc<RwLock<Known>>,
 }
 
@@ -56,9 +57,9 @@ impl RasterAtlas {
             generation: 1,
             image: Image::new_zeroed(size),
             alloc: MultiPlaneAllocator::new(size),
-            slots: HashMap::new(),
+            slots: FastMap::default(),
             retired: Vec::new(),
-            by_key: HashMap::new(),
+            by_key: FastMap::default(),
             known,
         };
         atlas.rebuild();
@@ -181,12 +182,15 @@ impl RasterAtlas {
         }
         order.sort();
         let mut freed = 0;
+        let mut reusable = false;
         let mut taken = Vec::new();
         for (_, _, id) in order {
             let rec = self.slots.remove(&id).expect("listed slot");
             freed += rec.key.image.size.width * rec.key.image.size.height * if rec.shared { 4 } else { 1 };
             self.by_key.remove(&rec.key);
-            if !fence.complete() {
+            if fence.complete() {
+                reusable = true;
+            } else {
                 self.retired.push((rec.slot, rec.shared, fence.clone()));
             }
             taken.push((id, rec));
@@ -200,7 +204,10 @@ impl RasterAtlas {
                 known.raster.remove(&rec.key);
             }
         }
-        self.rebuild();
+        // what waits for its fence stays allocated: `reclaim` rebuilds for it
+        if reusable {
+            self.rebuild();
+        }
         taken
     }
 
@@ -306,8 +313,8 @@ pub struct SlugStore {
     /// free runs of curves (start, length), sorted by start, never adjacent
     free: Vec<(u32, u32)>,
     retired: Vec<(u32, u32, Arc<RetireFence>)>,
-    glyphs: HashMap<(u32, u16), SlugRec>,
-    by_slot: HashMap<u32, (u32, u16)>,
+    glyphs: FastMap<(u32, u16), SlugRec>,
+    by_slot: FastMap<u32, (u32, u16)>,
     known: Arc<RwLock<Known>>,
 }
 
@@ -317,7 +324,7 @@ const CURVE_FLOATS: usize = 8;
 impl SlugStore {
     pub fn new(tex: Id, width: usize, rows: usize, known: Arc<RwLock<Known>>) -> SlugStore {
         let curves = (width * rows / CURVE_TEXELS) as u32;
-        SlugStore { tex, width, rows, generation: 1, data: vec![0.0; width * rows * 4], free: vec![(0, curves)], retired: Vec::new(), glyphs: HashMap::new(), by_slot: HashMap::new(), known }
+        SlugStore { tex, width, rows, generation: 1, data: vec![0.0; width * rows * 4], free: vec![(0, curves)], retired: Vec::new(), glyphs: FastMap::default(), by_slot: FastMap::default(), known }
     }
 
     pub fn bytes(&self) -> u64 {

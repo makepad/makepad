@@ -336,6 +336,10 @@ impl AudioEntry {
 /// slots are these.
 pub type EntrySlot = makepad_lock_free::Slot<AudioEntry>;
 
+/// An entry change begun under the HAL's state and finished without it: the callback it retires
+/// may itself be calling the HAL.
+pub type EntryChange = makepad_lock_free::Replacing<AudioEntry>;
+
 /// One audio device as `AudioDevices` lists it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AudioDeviceInfo {
@@ -751,7 +755,8 @@ pub mod game_op {
     pub const PULSE: u32 = 2;
     /// the force target of a device whose force feedback the platform drives
     /// (`game_output::FORCE`): `a` the constant force -1..1, `b` the centring spring 0..1, `c` the
-    /// damper 0..1 (f32 bits). A target holds for 100 ms: the app sends it at least that often to
+    /// damper 0..1, `d` the constant force on the y axis of a flight stick -1..1, else 0 (f32
+    /// bits). On a stick `a` pushes right and `d` toward the user. A target holds for 100 ms: the app sends it at least that often to
     /// keep a force, a device whose app stopped sending goes slack.
     pub const FORCE: u32 = 3;
 }
@@ -864,6 +869,23 @@ pub mod game {
         pub throttle: f32,
         pub hat: u8,
         pub buttons: u32,
+        /// buttons 33..=128, for a stick that has them
+        pub more_buttons: [u32; 3],
+        /// the axes beside those above, -1..1: Z, Rx, Ry, Slider, Dial
+        pub aux: [f32; 5],
+        /// `force_status::*`
+        pub force_status: u8,
+    }
+
+    /// What a force feedback stick reports about its motors ([`JoystickState::force_status`]).
+    pub mod force_status {
+        pub const ACTUATORS_ENABLED: u8 = 1 << 0;
+        /// the safety switch lets the motors run
+        pub const SAFETY_SWITCH: u8 = 1 << 1;
+        pub const ACTUATOR_POWER: u8 = 1 << 2;
+        pub const OVERRIDE_SWITCH: u8 = 1 << 3;
+        pub const PAUSED: u8 = 1 << 4;
+        pub const EFFECT_PLAYING: u8 = 1 << 5;
     }
 
     #[derive(Clone, Debug, PartialEq)]
@@ -957,6 +979,11 @@ pub mod game {
                 w.u8(2);
                 put_f32s(&mut w, &[v.x, v.y, v.twist, v.throttle]);
                 w.u8(v.hat).u32(v.buttons);
+                for b in v.more_buttons {
+                    w.u32(b);
+                }
+                put_f32s(&mut w, &v.aux);
+                w.u8(v.force_status);
             }
         }
         w.finish()
@@ -1002,7 +1029,17 @@ pub mod game {
             2 => {
                 let v = [f(), f(), f(), f()];
                 let hat = r.u8();
-                GameState::Joystick(JoystickState { x: v[0], y: v[1], twist: v[2], throttle: v[3], hat, buttons: r.u32() })
+                GameState::Joystick(JoystickState {
+                    x: v[0],
+                    y: v[1],
+                    twist: v[2],
+                    throttle: v[3],
+                    hat,
+                    buttons: r.u32(),
+                    more_buttons: std::array::from_fn(|_| r.u32()),
+                    aux: std::array::from_fn(|_| f32::from_bits(r.u32())),
+                    force_status: r.u8(),
+                })
             }
             _ => return None,
         };

@@ -234,6 +234,30 @@ pub(super) struct FrameDrawable {
     h: u32,
 }
 
+/// The drawable the batch's window frame will render into, taken before the batch with the HAL's
+/// state free: the display may keep every drawable for a while (`Metal::plan_drawable`).
+pub(super) struct DrawableAhead {
+    layer: RcObjcId,
+    w: u32,
+    h: u32,
+    /// None: the layer had none within its timeout, and the frame skips the pass.
+    drawable: Option<RcObjcId>,
+    /// The wait, on the HAL clock.
+    wait: [u64; 2],
+}
+
+/// The layer's next drawable, once the layer has this size. May wait for the display.
+fn next_drawable(layer: ObjcId, w: u32, h: u32) -> Option<RcObjcId> {
+    unsafe {
+        let size: CGSize = msg_send![layer, drawableSize];
+        if size.width as u32 != w || size.height as u32 != h {
+            let () = msg_send![layer, setDrawableSize: CGSize { width: w as f64, height: h as f64 }];
+        }
+        let drawable: ObjcId = msg_send![layer, nextDrawable];
+        NonNull::new(drawable).map(RcObjcId::from_unowned)
+    }
+}
+
 /// Opaque rectangular composition uses GPU copies, not a second shader path.
 /// `base` never contains the panel, so repeated host frames cannot accumulate it.
 pub(super) struct Overlay {
@@ -1093,7 +1117,9 @@ impl Metal {
         let (owner, physical) = self.window_key(sid, window);
         let layer = shell.layer(owner, physical)?;
         let layer_id = layer.as_id();
-        let drawable: ObjcId = unsafe {
+        let ahead = crate::lock(&self.drawable_ahead).take()
+            .filter(|a| !self.native_sync && !self.copied_out && a.layer.as_id() == layer_id && (a.w, a.h) == (w, h));
+        let drawable = unsafe {
             if self.native_sync { let () = msg_send![layer_id, setPresentsWithTransaction: YES]; }
             // A frame read back is copied out of its drawable, and a framebuffer-only drawable
             // keeps the display's own storage order, which a blit reads as it is (an iPad's
@@ -1105,23 +1131,22 @@ impl Metal {
                     let () = msg_send![layer_id, setFramebufferOnly: NO];
                 }
             }
-            let size: CGSize = msg_send![layer_id, drawableSize];
-            if size.width as u32 != w || size.height as u32 != h {
-                let () = msg_send![layer_id, setDrawableSize: CGSize { width: w as f64, height: h as f64 }];
-            }
-            let wait = gpu_prof::recording().then(crate::clock_ns);
-            let drawable: ObjcId = msg_send![layer_id, nextDrawable];
-            if let Some(key) = wait.and_then(|w| gpu_prof::current(sid).map(|k| (k, w))) {
-                let (key, w) = key;
-                let now = crate::clock_ns();
+            let (drawable, [begin, end]) = match ahead {
+                Some(ahead) => (ahead.drawable, ahead.wait),
+                None => {
+                    let begin = crate::clock_ns();
+                    (next_drawable(layer_id, w, h), [begin, crate::clock_ns()])
+                }
+            };
+            if let Some(key) = gpu_prof::recording().then(|| gpu_prof::current(sid)).flatten() {
                 gpu_prof::with_frame(key, |b| {
                     // a drawable comes back once the display let go of it: waiting here is
                     // waiting for the GPU and the display
-                    b.cpu("gpu-wait", w, now);
-                    b.present(now);
+                    b.cpu("gpu-wait", begin, end);
+                    b.present(crate::clock_ns());
                 });
-                if drawable != nil {
-                    let () = msg_send![drawable, addPresentedHandler: &objc_block!(move |d: ObjcId| {
+                if let Some(drawable) = &drawable {
+                    let () = msg_send![drawable.as_id(), addPresentedHandler: &objc_block!(move |d: ObjcId| {
                         let t: f64 = unsafe { msg_send![d, presentedTime] };
                         if t > 0.0 {
                             gpu_prof::shown(key, host_ns(t));
@@ -1131,11 +1156,10 @@ impl Metal {
             }
             drawable
         };
-        let Some(drawable) = NonNull::new(drawable) else {
+        let Some(drawable) = drawable else {
             s.stats.skipped_draws += 1;
             return None;
         };
-        let drawable = RcObjcId::from_unowned(drawable);
         let texture: ObjcId = unsafe { msg_send![drawable.as_id(), texture] };
         let (cb, _) = self.ensure_batch();
         if !self.native_sync {
@@ -1334,14 +1358,48 @@ impl Metal {
                 }
             }
         }
-        if needed.is_empty() { return None; }
+        let drawable = self.plan_drawable(s, sid, view);
+        if needed.is_empty() && drawable.is_none() { return None; }
         let device = RcObjcId::from_unowned(NonNull::new(self.dev.device).expect("device"));
         Some(Box::new(move || {
             let _pool = super::Pool::new();
             for (state, formats, depth, blend, samples) in needed {
                 state.ensure_variant(device.as_id(), &formats, depth, blend, samples);
             }
+            if let Some(take) = drawable { take(); }
         }))
+    }
+
+    /// Takes the drawable of the batch's window frame ahead of the batch, for a window that
+    /// presents by itself. Not behind compute of the same batch: that is committed before the wait.
+    fn plan_drawable(&self, s: &Session, sid: u32, view: &CmdView) -> Option<impl FnOnce() + Send> {
+        let shell = self.shell?;
+        let mut frames = view.cmds.iter().filter_map(|cmd| match cmd.decode(view.arena) {
+            Some(HalCmd::Frame { target, kind, packet }) => Some((target, kind, view.frames.get(packet as usize)?)),
+            _ => None,
+        });
+        let (window, packet) = loop {
+            let (target, kind, packet) = frames.next()?;
+            if view.passes[slice(packet.passes, view.passes.len())?].iter().any(|p| p.kind == crate::types::pass_kind::COMPUTE) { return None; }
+            if kind == target::WINDOW { break (target, packet); }
+        };
+        let (owner, physical) = self.window_key(sid, window);
+        if self.overlays.contains_key(&physical) || self.badged.contains_key(&physical.index) || packet.layers.len != 0
+            || self.native_windows.contains(sid, window) || self.native_windows.composes((owner, physical))
+            || !s.windows.get(sid, window).is_ok_and(|w| w.val.embedded.is_none() && !w.val.is_hosted()) {
+            return None;
+        }
+        let pass = view.passes[slice(packet.passes, view.passes.len())?].iter()
+            .find(|p| pass_colors(view.arena, p).iter().all(|c| c.id.is_none()))?;
+        let [w, h] = [2, 3].map(|i| (pass.viewport[i].max(0.0).round() as u32).max(1));
+        let layer = shell.layer(owner, physical)?;
+        let slot = self.drawable_ahead.clone();
+        Some(move || {
+            crate::may_wait();
+            let begin = crate::clock_ns();
+            let drawable = next_drawable(layer.as_id(), w, h);
+            *crate::lock(&slot) = Some(DrawableAhead { layer, w, h, drawable, wait: [begin, crate::clock_ns()] });
+        })
     }
 
     #[allow(clippy::too_many_arguments)]

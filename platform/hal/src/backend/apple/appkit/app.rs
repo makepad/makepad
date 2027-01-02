@@ -1363,6 +1363,7 @@ fn apply(op: Op) {
                 app().menu_sid.set(0);
             }
             super::tray::session_closed(sid);
+            Shared::global().forget_quiet_close(sid);
         }
         Op::Cmd(sid, cmd) => command(sid, cmd),
     }
@@ -1383,7 +1384,7 @@ fn command(sid: u32, cmd: OsCmd) {
             if let Some(win) = window_of(id) {
                 // (session 0 is the host: `makepad run` closes the window it lent the app when its
                 // run ends, and says why)
-                if !win.popup && !win.dropdown && !win.notice {
+                if !win.popup && !win.dropdown && !win.notice && (!win.quiet_close.get() || super::log_enabled()) {
                     eprintln!("makepad-hal: window {} closes: session {sid}{} closed it", id.index, if sid == 0 { " (the host)" } else { "" });
                 }
                 win.close_sent.set(true);

@@ -31,6 +31,10 @@ const UNMEASURED_GPU_BYTES: u64 = 2 * GIB;
 const UNMEASURED_DESKTOP_RAM_BYTES: u64 = 8 * GIB;
 const UNMEASURED_SMALL_RAM_BYTES: u64 = 2 * GIB;
 
+/// The most memory a desktop build is still a constrained machine with: a single-board computer
+/// or a thin client, without room for the desktop budgets' floors.
+const CONSTRAINED_RAM_BYTES: u64 = 4 * GIB;
+
 /// The kind of machine a build runs on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlatformClass {
@@ -154,6 +158,9 @@ pub struct HardwareBudgets {
     /// 8 GB desktop, more with more RAM; two to four on a phone.
     pub retained_snapshot_bytes: usize,
     pub retained_snapshot_count: usize,
+    /// Caches in host RAM of what can be read or computed again, all together (bytes): 128 MiB on
+    /// a desktop, a sixty-fourth of RAM within 32-64 MiB on a phone or a constrained machine.
+    pub rebuildable_cache_bytes: usize,
 
     /// Worker concurrency for decoding, encoding and I/O.
     pub decode_concurrency: usize,
@@ -167,10 +174,15 @@ fn to_usize(bytes: u64) -> usize {
 
 impl HardwareBudgets {
     pub fn from_caps(caps: &HardwareCaps) -> Self {
-        let small = caps.platform != PlatformClass::Desktop;
+        let desktop = caps.platform == PlatformClass::Desktop;
+        let ram = caps.physical_memory_bytes;
+        // A desktop build on a small machine gets a phone's budgets, whatever its OS. Only a GPU
+        // with memory of its own keeps to that memory instead of a share of RAM.
+        let constrained = desktop && ram != 0 && ram <= CONSTRAINED_RAM_BYTES;
+        let small = !desktop || constrained;
+        let own_memory = constrained && caps.gpu_device_kind == GpuDeviceKind::Discrete;
         let software = matches!(caps.gpu_device_kind, GpuDeviceKind::Software | GpuDeviceKind::Virtual);
         let unified = caps.high_bandwidth_unified_gpu && !software;
-        let ram = caps.physical_memory_bytes;
         let working_set = caps.gpu_working_set_bytes;
         // The share of RAM a GPU sharing it may fill: half on a desktop, a quarter where the
         // OS reclaims a foreground app long before RAM is full.
@@ -179,7 +191,7 @@ impl HardwareBudgets {
         let gpu_memory = match (working_set, ram) {
             (0, 0) => UNMEASURED_GPU_BYTES,
             (0, _) => ram_share.min(UNMEASURED_GPU_BYTES),
-            (working_set, ram) if small && ram != 0 => working_set.min(ram_share),
+            (working_set, ram) if small && ram != 0 && !own_memory => working_set.min(ram_share),
             (working_set, _) => working_set,
         };
 
@@ -200,10 +212,13 @@ impl HardwareBudgets {
             ram => ram,
         };
         let (media, snapshot_bytes, snapshot_count) = if small {
-            ((host_ram / 64).clamp(32 * MIB, 64 * MIB), (host_ram / 64).clamp(32 * MIB, 64 * MIB), (host_ram / GIB).clamp(2, 4))
+            let snapshots = if constrained { host_ram / 128 } else { host_ram / 64 };
+            ((host_ram / 64).clamp(32 * MIB, 64 * MIB), snapshots.clamp(32 * MIB, 64 * MIB), (host_ram / GIB).clamp(2, 4))
         } else {
             ((host_ram / 32).clamp(256 * MIB, 512 * MIB), (host_ram / 256).clamp(64 * MIB, 512 * MIB), (host_ram / (4 * GIB)).clamp(6, 8))
         };
+
+        let rebuildable_cache = if small { (host_ram / 64).clamp(32 * MIB, 64 * MIB) } else { 128 * MIB };
 
         // Workers leave half the cores, up to four, to the UI thread and the rest of the app.
         let cores = caps.cpu_cores.max(1);
@@ -233,6 +248,7 @@ impl HardwareBudgets {
             media_buffer_bytes: to_usize(media),
             retained_snapshot_bytes: to_usize(snapshot_bytes),
             retained_snapshot_count: to_usize(snapshot_count),
+            rebuildable_cache_bytes: to_usize(rebuildable_cache),
             decode_concurrency: decode,
             encode_concurrency: (decode / 2).max(1),
             io_concurrency: cores.clamp(2, 8),
@@ -244,6 +260,42 @@ impl HardwareBudgets {
 /// published it.
 pub fn hardware_budgets_current() -> HardwareBudgets {
     HardwareBudgets::from_caps(&HardwareCaps::probe_current(None))
+}
+
+/// How short of memory the machine is, all its processes together.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum MemoryPressure {
+    /// Give back what is only kept for speed and was not used lately.
+    Moderate,
+    /// Give back everything that can be made again.
+    Critical,
+}
+
+impl MemoryPressure {
+    /// An eighth of the memory left, at most 512 MiB, is moderate; half of that critical.
+    #[cfg(any(target_os = "linux", target_os = "android", test))]
+    fn of(total: u64, available: u64) -> Option<Self> {
+        let moderate = (total / 8).min(512 * MIB);
+        if available <= moderate / 2 { Some(Self::Critical) } else { (available <= moderate).then_some(Self::Moderate) }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android", test))]
+    fn of_meminfo(text: &str) -> Option<Self> {
+        let bytes = |name: &str| {
+            let line = text.lines().find_map(|line| line.strip_prefix(name)?.strip_prefix(':'))?;
+            line.trim().strip_suffix("kB")?.trim_end().parse::<u64>().ok()?.checked_mul(1024)
+        };
+        Self::of(bytes("MemTotal")?, bytes("MemAvailable")?)
+    }
+}
+
+/// How short of memory the machine is now; `None` with enough, or where the OS does not say.
+/// It asks the OS, so ask before something large is made, not every frame.
+pub fn memory_pressure() -> Option<MemoryPressure> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    { MemoryPressure::of_meminfo(&std::fs::read_to_string("/proc/meminfo").ok()?) }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    { None }
 }
 
 impl crate::cx::Cx {
@@ -279,7 +331,7 @@ mod tests {
         workers: [usize; 3],
     }
 
-    fn profiles() -> [Profile; 9] {
+    fn profiles() -> [Profile; 11] {
         use GpuDeviceKind::*;
         use PlatformClass::*;
         // A 16 GiB Mac's working set is two thirds of its RAM; a 64 GiB one's three quarters.
@@ -294,6 +346,8 @@ mod tests {
             p("Software rasterizer 8 GB", caps(Desktop, 8 * GIB, 0, Software, false, 4), [4, 64, 32, 32, 128, 64, 256, 64, 6], [2, 1, 4]),
             p("Virtual GPU 8 GB / 8 GB", caps(Desktop, 8 * GIB, 8 * GIB, Virtual, false, 4), [8, 64, 32, 32, 128, 64, 256, 64, 6], [2, 1, 4]),
             p("Mobile 4 GB", caps(Mobile, 4 * GIB, 0, Integrated, false, 4), [8, 32, 16, 32, 128, 128, 64, 64, 4], [2, 1, 4]),
+            p("Linux board 4 GB, shared memory", caps(Desktop, 3900 * MIB, 3900 * MIB, Integrated, false, 6), [8, 32, 16, 32, 121, 128, 60, 32, 3], [3, 1, 6]),
+            p("Desktop 4 GB / 8 GB", caps(Desktop, 4 * GIB, 8 * GIB, Discrete, false, 4), [16, 128, 64, 32, 256, 128, 64, 32, 4], [2, 1, 4]),
             p("Web, nothing measured", caps(Web, 0, 0, Unknown, false, 4), [8, 64, 32, 32, 256, 128, 32, 32, 2], [2, 1, 4]),
             p("Unknown desktop", caps(Desktop, 0, 0, Unknown, false, 8), [8, 64, 32, 32, 256, 256, 256, 64, 6], [4, 2, 8]),
         ]
@@ -313,7 +367,7 @@ mod tests {
             assert!(b.texture_cache_bytes >= b.texture_upload_bytes_per_frame, "{name}");
         }
         // Unmeasured, the GPU budgets are the fixed ones they replace.
-        let unknown = HardwareBudgets::from_caps(&profiles()[8].caps);
+        let unknown = HardwareBudgets::from_caps(&profiles()[10].caps);
         assert_eq!(GpuBudget::from_hardware(&unknown), GpuBudget::default());
         let mac = HardwareBudgets::from_caps(&profiles()[0].caps);
         assert_eq!((mac.gpu_device_bytes, mac.gpu_document_bytes, mac.gpu_submission_bytes), (48 * GIB, 12 * GIB, 24 * GIB));
@@ -323,12 +377,12 @@ mod tests {
     fn budgets_grow_with_memory_and_cores_and_never_reach_zero() {
         use GpuDeviceKind::*;
         // 0 means unknown, not none: growth is checked between measured sizes.
-        let sizes = [1, 512 * MIB, 2 * GIB, 3 * GIB, 8 * GIB, 24 * GIB, 128 * GIB, 1 << 50, u64::MAX];
+        let sizes = [1, 512 * MIB, 2 * GIB, 3 * GIB, 4 * GIB, 4 * GIB + 1, 8 * GIB, 24 * GIB, 128 * GIB, 1 << 50, u64::MAX];
         let fields = |b: HardwareBudgets| [
             b.gpu_device_bytes, b.gpu_document_bytes, b.gpu_submission_bytes, b.gpu_submission_draws,
             b.texture_upload_bytes_per_frame as u64, b.texture_cache_bytes as u64, b.compressed_image_cache_bytes as u64,
             b.decoded_staging_bytes as u64, b.offscreen_surface_bytes as u64, b.offscreen_pass_budget as u64,
-            b.media_buffer_bytes as u64, b.retained_snapshot_bytes as u64, b.retained_snapshot_count as u64,
+            b.media_buffer_bytes as u64, b.retained_snapshot_bytes as u64, b.retained_snapshot_count as u64, b.rebuildable_cache_bytes as u64,
             b.decode_concurrency as u64, b.encode_concurrency as u64, b.io_concurrency as u64,
         ];
         let grows = |a: HardwareBudgets, b: HardwareBudgets| fields(a).iter().zip(fields(b)).all(|(a, b)| *a <= b);
@@ -355,6 +409,20 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_small_machine_keeps_smaller_caches_and_says_when_memory_runs_out() {
+        let cache = |ram| HardwareBudgets::from_caps(&caps(PlatformClass::Desktop, ram, 0, GpuDeviceKind::Integrated, false, 6)).rebuildable_cache_bytes as u64 / MIB;
+        assert_eq!([0, GIB, 4 * GIB, 8 * GIB, 64 * GIB].map(cache), [128, 32, 64, 128, 128]);
+        let meminfo = |total: u64, available: u64| MemoryPressure::of_meminfo(&format!(
+            "MemTotal:       {total:8} kB\nMemFree:        {:8} kB\nMemAvailable:   {available:8} kB\n", available / 2));
+        let (gib, mib) = (1 << 20, 1 << 10);
+        assert_eq!(meminfo(4 * gib, 2 * gib), None);
+        assert_eq!(meminfo(4 * gib, 400 * mib), Some(MemoryPressure::Moderate));
+        assert_eq!(meminfo(4 * gib, 200 * mib), Some(MemoryPressure::Critical));
+        assert_eq!(meminfo(64 * gib, gib), None, "a gigabyte is enough on a large machine too");
+        assert_eq!(MemoryPressure::of_meminfo("MemTotal: 1 kB\n"), None, "an old kernel does not say");
     }
 
     #[test]

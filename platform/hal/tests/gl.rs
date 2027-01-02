@@ -13,6 +13,10 @@ use makepad_hal::spirv::SpirvSampler;
 use makepad_hal::*;
 use std::time::{Duration, Instant};
 
+/// Counts this thread's allocations: a submit encodes its frames on the thread that calls it.
+#[path = "../../src/test_alloc.rs"]
+mod test_alloc;
+
 const TEX: Id = Id::new(1, 1);
 const PICK_TEX: Id = Id::new(2, 1);
 const IMAGE: Id = Id::new(3, 1);
@@ -1330,5 +1334,40 @@ fn instance_word_texture_spans_two_layers() {
     let stats = hal.with_world(|world| world.session(sid).unwrap().stats);
     assert_eq!(stats.bad_args, 0);
     assert_eq!(stats.skipped_draws, 0, "both records were drawn in both frames");
+    assert!(hal.close(sid));
+}
+
+/// A frame drawn again allocates for the frame, not for its passes and draws: their lists live in
+/// storage the GLES frames hand on.
+#[test]
+fn passes_and_draws_allocate_nothing() {
+    let (hal, info) = open();
+    let sid = info.session;
+    resources(&hal, sid);
+    let targets: Vec<Id> = (0..32).map(|i| Id::new(100 + i, 1)).collect();
+    let mut w = CmdWriter::new(sid);
+    for &t in &targets { w.texture_create(t, usage::RENDER_TARGET | usage::SAMPLED, format::RGBA8, 16, 16, [1, 1], Attr::default()); }
+    hal.submit(&w.buf());
+    let mut number = 0;
+    // the fewest of several frames: a table that grows or a frame still on its way costs one of them
+    let mut allocated = |passes: usize, draws: usize| (0..12).map(|_| {
+        number += 1;
+        let mut w = CmdWriter::new(sid);
+        w.frame_begin(number, FrameMeta::default());
+        for &t in &targets[..passes] {
+            w.pass(pass(t, 16, 16, [0.0, 0.0, 0.0, 1.0]));
+            for _ in 0..draws { w.draw(draw()); }
+        }
+        w.frame_end(targets[0], target::TEXTURE);
+        let buf = w.buf();
+        let n = test_alloc::measured(|| { hal.submit(&buf); });
+        frame_done(&hal, sid, number);
+        n
+    }).min().unwrap();
+    let (one, passes, draws) = (allocated(1, 1), allocated(32, 1), allocated(1, 256));
+    println!("allocations of a GLES frame: one pass and draw {one}, 32 passes {passes}, 256 draws {draws}");
+    assert!(passes < one + 16, "31 more passes allocated {} times", passes - one);
+    assert!(draws < one + 16, "255 more draws allocated {} times", draws - one);
+    assert_eq!(hal.with_world(|w| w.session(sid).unwrap().stats.skipped_draws), 0);
     assert!(hal.close(sid));
 }

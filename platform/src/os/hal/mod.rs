@@ -10,7 +10,7 @@ mod display;
 mod domain_test;
 pub(crate) use domain::lent_id;
 pub(crate) use hosted::HostedDone;
-mod encode_surface;
+pub(crate) mod encode_surface;
 mod event_loop;
 pub(crate) use event_loop::BEAT;
 mod fonts;

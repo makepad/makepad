@@ -263,6 +263,24 @@ fn bad_arguments_are_counted() {
 }
 
 #[test]
+fn a_readback_whose_end_overflows_never_reaches_the_backend() {
+    let hal = Hal::new();
+    let s = open(&hal, 0);
+    let mut w = CmdWriter::new(s);
+    w.texture_create(Id::new(0, 1), usage::SAMPLED, format::RGBA8, 4, 4, [1, 1], Attr::default());
+    w.texture_readback(Id::new(0, 1), 1, [u32::MAX, 0, 2, 4]);
+    w.texture_readback(Id::new(0, 1), 2, [0, 2, 4, u32::MAX]);
+    w.texture_readback(Id::new(0, 1), 3, [0, 0, 4, 4]); // headless answers it itself
+    hal.submit(&w.buf());
+    let mut store = EventStore::new(s, 16, 1024);
+    let mut got = Vec::new();
+    store.pump_events(&hal, 0, |_, ev, _| {
+        if let crate::events::HalEvent::Readback { req, status, .. } = ev { got.push((req, status)); }
+    });
+    assert_eq!(got, [(1, readback::FAILED), (2, readback::FAILED), (3, readback::NO_RASTER)]);
+}
+
+#[test]
 fn the_four_ops_work_through_the_global_hal() {
     let info = hal_open(&OpenReq { backend: backend_id::HEADLESS, app_key: 0xfeed, flags: 0, dpi_hint: 0.0, parent: 0 });
     assert_ne!(info.session, 0);
@@ -367,8 +385,8 @@ fn registered_backend_is_opened_by_id() {
         m.fetch_add(1, Ordering::Relaxed);
         f.store(ctx.flags, Ordering::Relaxed);
         // the signals are the HAL's own: calling them from the factory must not deadlock an open
-        (ctx.notify)();
-        (ctx.sessions)(0, false);
+        ctx.notify.ring();
+        ctx.sessions.ring(0, false);
         Ok(Box::new(Outside { opened: o.clone(), submits: s.clone() }) as Box<dyn Backend>)
     }));
     let first = hal.open(&req);

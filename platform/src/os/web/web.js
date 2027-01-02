@@ -1864,6 +1864,7 @@ export class WasmWebBrowser extends WasmBridge {
     //   ledger_stats()                   live GPU bytes (makepad_gpu_ledger_stats), or null
     //   forget_lost_gpu_state()          a restored device starts without the lost one's queries
     //   compile_webgpu_shader(args)      FromWasmCompileWebGpuShader (WebGPU drivers)
+    //   use_webgpu_shader(args)          FromWasmUseWebGpuShader (WebGPU drivers)
     //   on_page_visible()                optional: the page is in front again (recover_after_hidden)
     // A WebGPU driver registers `WasmWebBrowser.webgpu_driver_factory = (browser, choice) =>
     // driver | null` (async allowed); null, or a throw, falls back to WebGL2. A driver that took
@@ -1980,6 +1981,10 @@ export class WasmWebBrowser extends WasmBridge {
 
     FromWasmCompileWebGpuShader(args) {
         this.gpu.compile_webgpu_shader(args);
+    }
+
+    FromWasmUseWebGpuShader(args) {
+        this.gpu.use_webgpu_shader(args);
     }
 
     // The page's resources in hand (`resources`, `offlineResourcesOnly`), ahead of
@@ -2153,7 +2158,6 @@ export class WasmWebBrowser extends WasmBridge {
         if (this.loader_removed) {
             return;
         }
-        this.schedule_loader_fallback();
         if (!this.in_animation_frame) {
             if (this.loader_seen_animation_frame) {
                 this.loader_quiet_animation_frames = 0;
@@ -2161,7 +2165,13 @@ export class WasmWebBrowser extends WasmBridge {
             }
             return;
         }
-        this.loader_seen_animation_frame = true;
+        if (!this.loader_seen_animation_frame) {
+            this.loader_seen_animation_frame = true;
+            // The app's start may have used up the time: its frames get all of it.
+            clearTimeout(this.loader_fallback_timer);
+            this.loader_fallback_timer = null;
+            this.schedule_loader_fallback();
+        }
         if (pump_duration_ms <= 16) {
             this.loader_quiet_animation_frames += 1;
         }

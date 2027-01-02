@@ -165,7 +165,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 #[cfg(any(target_os = "ios", target_os = "tvos"))]
 use std::sync::atomic::AtomicU64;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 /// `MAKEPAD_HAL_LOG=1`: the shell says what it does (windows made, the first frame on screen).
@@ -231,7 +231,7 @@ pub struct Shared {
     pub(super) scheduled: AtomicBool,
     /// the CAMetalLayer of each window, by (session, window index) and generation
     pub(super) layers: Mutex<HashMap<(u32, u32), (u32, RcObjcId)>>,
-    pub(super) wake: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    pub(super) wake: Mutex<Option<crate::doorbell::Doorbell>>,
     pub(super) run: Mutex<Run>,
     pub(super) run_cv: Condvar,
     /// the MTLDevice windows' layers draw with
@@ -240,6 +240,10 @@ pub struct Shared {
     pub(super) dpi: AtomicU32,
     /// `open_flags` of the backend using the shell
     pub(super) flags: AtomicU32,
+    /// the sessions opened with `open_flags::QUIET_CLOSE` (each its own: a host may have
+    /// started the shell before the app opened its session)
+    #[cfg(target_os = "macos")]
+    quiet_close: Mutex<Vec<u32>>,
     /// set once the first presented frame revealed the launcher-hidden windows
     pub(super) revealed: AtomicBool,
     /// the host announced it runs the main loop
@@ -271,6 +275,8 @@ impl Shared {
             device: AtomicUsize::new(0),
             dpi: AtomicU32::new(0),
             flags: AtomicU32::new(0),
+            #[cfg(target_os = "macos")]
+            quiet_close: Mutex::new(Vec::new()),
             revealed: AtomicBool::new(false),
             host: AtomicBool::new(false),
             logged_present: AtomicBool::new(false),
@@ -290,10 +296,11 @@ impl Shared {
     /// A backend wants windows: the main loop starts. `wake` is called whenever the shell has
     /// events for the pumping thread. Waits (bounded) for the main thread to be up, so the
     /// first answer carries the screen's scale; false when the host never ran the main loop.
-    pub fn start(&self, device: ObjcId, flags: u32, wake: Arc<dyn Fn() + Send + Sync>) -> bool {
+    pub fn start(&self, device: ObjcId, flags: u32, wake: crate::doorbell::Doorbell) -> bool {
         if !self.host.load(Ordering::Acquire) {
             return false;
         }
+        crate::may_wait();
         self.device.store(device as usize, Ordering::Release);
         self.flags.store(flags, Ordering::Release);
         *lock(&self.wake) = Some(wake);
@@ -335,6 +342,24 @@ impl Shared {
         }
         #[cfg(target_os = "macos")]
         self.post(Op::Cmd(sid, cmd));
+    }
+
+    /// Session `sid` opened with `open_flags::QUIET_CLOSE`: its windows' close requests are not
+    /// said in the log.
+    #[cfg(target_os = "macos")]
+    pub fn set_quiet_close(&self, sid: u32) {
+        lock(&self.quiet_close).push(sid);
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn quiet_close(&self, sid: u32) -> bool {
+        lock(&self.quiet_close).contains(&sid)
+    }
+
+    /// Session `sid`'s last command ran on the main thread (its windows' closes come before it).
+    #[cfg(target_os = "macos")]
+    pub(super) fn forget_quiet_close(&self, sid: u32) {
+        lock(&self.quiet_close).retain(|s| *s != sid);
     }
 
     /// The session's windows close (silently) and its events are dropped.
@@ -429,7 +454,7 @@ impl Shared {
         }
         let taken = lock(&self.taken).get(&sid).copied().unwrap_or(0);
         let session = world.session(sid);
-        let queued = |kind| session.is_some_and(|s| s.events.lifecycle_queued(kind) || crate::session::lock_queue(&s.published).lifecycle_queued(kind));
+        let queued = |kind| session.is_some_and(|s| s.events.lifecycle_queued(kind) || s.published.queue().lifecycle_queued(kind));
         self.release(|&(s, number, kind)| s == sid && number <= taken && !queued(kind));
     }
 
@@ -484,7 +509,7 @@ impl Shared {
         };
         let wake = lock(&self.wake).clone();
         if let Some(wake) = wake {
-            wake();
+            wake.ring();
         }
         number
     }
@@ -510,6 +535,7 @@ impl Shared {
     /// Waits until every held event is handled, at most `timeout`.
     #[cfg(any(target_os = "ios", target_os = "tvos"))]
     pub(super) fn wait_handled(&self, timeout: Duration) {
+        crate::may_wait();
         let held = lock(&self.held);
         drop(self.held_cv.wait_timeout_while(held, timeout, |held| !held.is_empty()).unwrap_or_else(|e| e.into_inner()));
     }

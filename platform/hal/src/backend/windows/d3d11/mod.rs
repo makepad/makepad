@@ -18,7 +18,7 @@ pub(crate) mod resources;
 pub mod share_copy;
 
 use super::super::exec::{self, Gpu, PipeStatus};
-use super::super::{Backend, Pixels};
+use super::super::{Backend, WindowRead};
 use super::win32;
 use crate::buffers::{CmdView, PipelineBlob};
 use crate::hlsl::HlslPipeline;
@@ -84,6 +84,8 @@ pub struct D3d11 {
     badged: HashMap<u32, Option<Tex>>,
     /// the composed image the badge frame being encoded draws into
     compose: Option<Arc<Texture>>,
+    /// The views of the pass last encoded, for the next one to fill.
+    pass_views: Vec<exec::PassView>,
     aliases: HashMap<(u32, Id), Id>,
     /// Pick targets whose latest replay skipped a draw.
     pick_pending: std::collections::HashSet<(u32, Id)>,
@@ -134,7 +136,7 @@ pub struct D3d11 {
 }
 
 impl D3d11 {
-    pub fn new(flags: u32, wake: Arc<dyn Fn() + Send + Sync>, notify: Arc<dyn Fn() + Send + Sync>) -> Result<Self, String> {
+    pub fn new(flags: u32, wake: crate::doorbell::Doorbell, notify: crate::doorbell::Doorbell) -> Result<Self, String> {
         let dev = Device::new()?;
         let shell = if flags & open_flags::OFFSCREEN_WINDOWS == 0 {
             let shell = win32::Shared::global();
@@ -206,6 +208,7 @@ impl D3d11 {
             win: SessionTable::default(),
             badged: HashMap::new(),
             compose: None,
+            pass_views: Vec::new(),
             aliases: HashMap::new(),
             pick_pending: Default::default(),
             acquired: Vec::new(),
@@ -247,7 +250,7 @@ impl D3d11 {
             }
             let _ = job.program.set(program);
             job.epoch.fetch_add(1, Ordering::Release);
-            wake();
+            wake.ring();
         });
     }
 
@@ -401,8 +404,8 @@ impl D3d11 {
 impl Backend for D3d11 {
     /// Complete once submitted: a shared texture's keyed mutex, released at the end of the pass
     /// that drew it, orders the reader's GPU use after it.
-    fn frame_completion(&mut self, _session: u32, _notify: std::sync::Arc<dyn Fn() + Send + Sync>) -> Result<crate::completion::Completion, String> {
-        Ok(crate::completion::Completion::done())
+    fn frame_completion(&mut self, _session: u32, reply: crate::completion::CompletionReply) {
+        reply.send(Ok(None));
     }
     fn info(&self) -> HalInfo {
         self.info
@@ -488,7 +491,7 @@ impl Backend for D3d11 {
         if let Some(shell) = self.shell {
             self.chains.close_session(shell, sid);
         }
-        self.media.session_closed(sid);
+        world.entry_changes.extend(self.media.session_closed(sid));
         self.tex.take_session(sid);
         self.buf.take_session(sid);
         self.pipe.take_session(sid);
@@ -510,8 +513,12 @@ impl Backend for D3d11 {
             shell.session_closed(sid);
         }
     }
-    fn window_pixels(&mut self, world: &mut World, sid: u32, window: Option<Id>) -> Option<Pixels> {
-        self.host_window_pixels(world, sid, window)
+    fn deliver(&mut self, world: &mut World) {
+        self.recover(world);
+        self.drain(world);
+    }
+    fn begin_window_read(&mut self, world: &mut World, sid: u32, window: Option<Id>) -> Option<WindowRead> {
+        self.begin_host_read(world, sid, window)
     }
     fn simulate_device_loss(&mut self) {
         self.simulate = true;

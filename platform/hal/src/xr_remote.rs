@@ -32,7 +32,7 @@ pub fn hal_xr_remote_enabled() -> bool {
 pub fn hal_xr_remote_enable() {
     if !ENABLED.swap(true, std::sync::atomic::Ordering::AcqRel) {
         if let Some(wake) = lock(&remote().state).wake.clone() {
-            wake();
+            wake.ring();
         }
     }
 }
@@ -76,7 +76,7 @@ use crate::types::{window_kind, xr_display_kind};
 use std::collections::HashMap;
 use crate::types::window_state;
 use crate::Id;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// A window of a session.
@@ -117,7 +117,7 @@ struct State {
     waiting: Option<(u64, u64, Vec<u8>)>,
     /// The XR window's events, by session, until the backend's next step delivers them.
     inbox: HashMap<u32, EventQueue>,
-    wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    wake: Option<crate::doorbell::Doorbell>,
     /// Poses that came, and those that replaced one still waiting (a frame not drawn).
     poses: u64,
     replaced: u64,
@@ -140,12 +140,12 @@ fn push(s: &mut State, key: Key, f: impl FnOnce(&mut EventQueue, Id)) {
     q.set_time(crate::clock_ns());
     f(q, key.1);
     if let Some(wake) = s.wake.clone() {
-        wake();
+        wake.ring();
     }
 }
 
 /// What wakes the HAL for the XR window's events (the backend's notify).
-pub(crate) fn set_wake(wake: Arc<dyn Fn() + Send + Sync>) {
+pub(crate) fn set_wake(wake: crate::doorbell::Doorbell) {
     lock(&remote().state).wake = Some(wake);
 }
 

@@ -24,7 +24,7 @@ pub type HwAccelFactory = fn() -> Box<dyn HwVideoAccel>;
 static HW_ACCEL_FACTORY: RwLock<Option<HwAccelFactory>> = RwLock::new(None);
 
 /// Register the platform's hardware video accelerator factory (NVIDIA NVDEC/NVENC or RK3399 RKVDEC).
-/// Called once during MakepadOS driver bring-up by `jit_host`.
+/// Called once during MakepadOS driver bring-up by `relax_host`.
 pub fn register_makepados_hw_accel(factory: HwAccelFactory) {
     if let Ok(mut guard) = HW_ACCEL_FACTORY.write() {
         *guard = Some(factory);
@@ -452,6 +452,12 @@ impl MakepadOsStreamDecoder {
         VideoFileError::new(format!("MakepadOS hardware decode of {codec:?}: {e:?}"))
     }
 
+    /// The host's H.264 session puts its pictures in order within the push: at an IDR those still
+    /// waiting come out, or are dropped (`no_output_of_prior_pics_flag`).
+    pub fn settles_earlier(&self, packet: &[u8]) -> bool {
+        self.host_hw.is_some() && self.codec == StreamVideoCodec::H264 && key_picture(self.codec, packet) == Some(true)
+    }
+
     pub fn ready_into(&mut self, _out: &mut Vec<DecodedFrame>) -> Result<(), VideoFileError> {
         Ok(())
     }
@@ -523,6 +529,7 @@ impl MakepadOsStreamDecoder {
 mod tests {
     use super::*;
     use makepad_os_video_codec::bitstream::BitWriter;
+    use makepad_os_video_codec::h264::slice::SliceType;
 
     /// A 64x64 Baseline SPS and PPS (`with_sets`) and an IDR I-slice header naming PPS 0.
     fn h264_idr(with_sets: bool) -> Vec<u8> {
@@ -586,6 +593,29 @@ mod tests {
         };
         assert_eq!((sps.pic_width_in_mbs, sps.pic_height_in_map_units, slice.idr_pic_id, slice.slice_qp), (4, 4, Some(0), 26));
         assert!(dec.push_packet_into(&idr, 0, &mut Vec::new()).unwrap_err().to_string().contains("nothing decodes"));
+
+        // A non-reference B slice: its direct mode, list sizes and per-list reordering.
+        let mut b = BitWriter::new();
+        for ue in [0, 6, 0] { b.write_ue(ue); } // first_mb, B slice, pps_id
+        b.write_bits(3, 4); // frame_num
+        for bit in [0, 1] { b.write_bit(bit); } // temporal direct, num_ref_idx override
+        for ue in [1, 0] { b.write_ue(ue); } // two L0 references, one L1
+        b.write_bit(0); // L0 in its initial order
+        b.write_bit(1); // L1 reordered
+        for ue in [0, 1, 3] { b.write_ue(ue); } // abs_diff_pic_num_minus1 = 1, end
+        b.write_se(2); // slice_qp_delta
+        b.write_ue(1); // deblocking off
+        b.write_rbsp_trailing_bits();
+        let mut packet = Vec::new();
+        b.finish_annex_b_nal(0, 1, &mut packet);
+        assert_eq!(key_picture(StreamVideoCodec::H264, &packet), Some(false));
+        let Some(HwDecodeParams::H264 { slice, .. }) = dec.build_hw_params(&packet).unwrap() else {
+            panic!("an H.264 job")
+        };
+        assert_eq!(slice.slice_type, SliceType::B);
+        assert_eq!((slice.frame_num, slice.idr_pic_id, slice.slice_qp), (3, None, 28));
+        assert_eq!((slice.direct_spatial_mv_pred, slice.num_ref_idx_l0, slice.num_ref_idx_l1), (false, 2, 1));
+        assert_eq!((slice.ref_mod_l0.len(), slice.ref_mod_l1.len()), (0, 1));
     }
 
     #[cfg(not(makepad_os))]
@@ -841,5 +871,16 @@ mod tests {
         log.lock().unwrap().faults.push_back(HostHwDecError::Io(-19));
         assert!(dec.push_packet_into(&delta, 21, &mut out).is_err());
         assert_eq!((dec.hardware(), log.lock().unwrap().closed), (Some(false), 2));
+
+        // The host drops a B picture, then its recovery fails: the next key picture closes the session.
+        let mut dec = MakepadOsStreamDecoder::new(StreamVideoCodec::H264, false).unwrap();
+        dec.push_packet_into(&idr, 30, &mut out).unwrap();
+        log.lock().unwrap().faults.extend([HostHwDecError::Io(-5), HostHwDecError::Io(-19)]);
+        let b = [0, 0, 0, 1, 0x01, 0x9e];
+        assert!(dec.push_packet_into(&b, 31, &mut out).unwrap_err().to_string().contains("next key picture"));
+        dec.push_packet_into(&b, 32, &mut out).unwrap();
+        assert_eq!(dec.hardware(), Some(true));
+        assert!(dec.push_packet_into(&idr, 33, &mut out).unwrap_err().to_string().contains("Io(-19)"));
+        assert_eq!((dec.hardware(), log.lock().unwrap().closed), (Some(false), 3));
     }
 }

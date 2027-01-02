@@ -280,9 +280,8 @@ impl Media {
                     if dir == audio_dir::INPUT { access.input_cb[index].clone() } else { access.output_cb[index].clone() }
                 };
                 let entry = audio::Entry::from_cmd(entry, ctx);
-                // waits for a block of the old entry that is running: when this returns the old
-                // entry is not called any more
-                slot.replace(entry);
+                // a block of the old entry may run on until the change is finished
+                s.entry_changes.push(slot.begin_replace(entry));
                 true
             }
             HalCmd::Midi { op, port, data, ports } => {
@@ -656,8 +655,10 @@ impl Media {
         sm.players.values().any(|p| p.needs_poll()).then_some(now + POLL_NS)
     }
 
-    /// The session is closing: everything it started stops.
-    pub fn session_closed(&mut self, sid: u32) {
+    /// The session is closing: everything it started stops. Returns the retirement of its audio
+    /// entries.
+    pub fn session_closed(&mut self, sid: u32) -> Vec<crate::media::EntryChange> {
+        let mut retired = Vec::new();
         if let Some(mut sm) = self.sessions.remove(&sid) {
             #[cfg(all(target_os = "ios", target_arch = "aarch64"))]
             drop(sm.ar.take());
@@ -667,14 +668,12 @@ impl Media {
             // the session's native views leave its windows
             let sid_closing = sid;
             super::shell::on_main(move || layers::close_session(sid_closing));
-            // the entries go first: a block of the realtime thread that is running finishes, no
-            // later one calls into the session (which is gone)
+            // no later block of the realtime thread calls into the session (which is gone)
             if let Some(audio) = sm.audio.take() {
                 let access = lock(&audio);
-                for slot in access.input_cb.iter().chain(access.output_cb.iter()) {
-                    slot.replace(None);
-                }
+                retired.extend(access.input_cb.iter().chain(access.output_cb.iter()).map(|slot| slot.begin_replace(None)));
             }
         }
+        retired
     }
 }

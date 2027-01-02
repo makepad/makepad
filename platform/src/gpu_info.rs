@@ -74,6 +74,10 @@ pub struct GpuInfo {
     /// Backend prefers SDF atlas text over per-pixel Slug Bezier evaluation
     /// (`makepad_hal::info_flags::PREFER_SDF_TEXT`).
     pub prefer_sdf_text: bool,
+    /// Whether multi-pass backdrop blur pyramids should run on this GPU.
+    /// False on mobile GPUs like Mali-T860 where glass surfaces use their flat
+    /// translucent fallback instead of building a Gaussian mip chain.
+    pub backdrop_blur: bool,
 }
 
 impl Default for GpuInfo {
@@ -97,6 +101,7 @@ impl Default for GpuInfo {
             discrete: None,
             device_kind: GpuDeviceKind::Unknown,
             prefer_sdf_text: false,
+            backdrop_blur: true,
         }
     }
 }

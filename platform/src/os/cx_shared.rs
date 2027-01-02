@@ -8,7 +8,7 @@ use {
             DrawEvent, Event, KeyFocusEvent, NextFrameEvent, TextClipboardEvent,
             TimerEvent, TriggerEvent,
         },
-        makepad_live_id::{live_id, LiveId},
+        makepad_live_id::{id, LiveId},
         makepad_math::Vec2Index,
         makepad_network::NetworkResponse,
     },
@@ -17,7 +17,7 @@ use {
         RunViewKeyFocusRect, ScreenshotResponse, StudioToApp,
     },
     std::cell::Cell,
-    std::collections::{HashMap, HashSet},
+    std::collections::HashMap,
     std::rc::Rc,
 };
 
@@ -134,19 +134,10 @@ impl Cx {
     ///
     /// Shared by the per-window paced backends — the macOS display link and the
     /// Windows DXGI frame-latency beat — to decide which passes belong to the
-    /// window whose flip is currently being serviced. The 64-step cap is a
-    /// cycle guard: a malformed parent chain must not hang the paint loop.
+    /// window whose flip is currently being serviced.
     #[allow(dead_code)]
     pub(crate) fn pass_root_window(&self, pass_id: DrawPassId) -> Option<crate::window::WindowId> {
-        let mut id = pass_id;
-        for _ in 0..64 {
-            match self.passes[id].parent.clone() {
-                CxDrawPassParent::Window(window_id) => return Some(window_id),
-                CxDrawPassParent::DrawPass(parent) => id = parent,
-                _ => return None,
-            }
-        }
-        None
+        self.get_pass_window_id(pass_id)
     }
 
     /// Whether this pass's `repaint_next` (a shader read `draw_pass.time`, or
@@ -1030,7 +1021,7 @@ impl Cx {
             time,
             handled: Cell::new(Area::Empty),
         }));
-        self.fingers.cycle_hover_area(live_id!(mouse).into());
+        self.fingers.cycle_hover_area(id!(mouse).into());
         self.fingers.switch_captures();
     }
 
@@ -1147,7 +1138,7 @@ impl Cx {
         window_id: crate::window::WindowId,
         pos: crate::makepad_math::DVec2,
     ) {
-        let digit_id = live_id!(mouse).into();
+        let digit_id = id!(mouse).into();
         let button = crate::event::MouseButton::from_bits_retain(e.button_raw_bits);
         self.fingers.cancel_digit(digit_id);
         self.call_event_handler(&Event::FingerCancel(crate::event::FingerCancelEvent {
@@ -1159,7 +1150,7 @@ impl Cx {
             modifiers: e.modifiers.into_key_modifiers(),
         }));
         self.fingers.mouse_up(button);
-        self.fingers.cycle_hover_area(live_id!(mouse).into());
+        self.fingers.cycle_hover_area(id!(mouse).into());
     }
 
     /// The copy or cut chord the host sends: the focused widget's answer goes to the host's
@@ -1240,7 +1231,7 @@ impl Cx {
                     time: e.time,
                     handled: Cell::new(Area::Empty),
                 }));
-                self.fingers.cycle_hover_area(live_id!(mouse).into());
+                self.fingers.cycle_hover_area(id!(mouse).into());
                 self.fingers.switch_captures();
             }
             StudioToApp::MouseCancel(e) => {
@@ -1263,7 +1254,7 @@ impl Cx {
                 let button = event.button;
                 self.call_event_handler(&Event::MouseUp(event));
                 self.fingers.mouse_up(button);
-                self.fingers.cycle_hover_area(live_id!(mouse).into());
+                self.fingers.cycle_hover_area(id!(mouse).into());
                 self.update_pointer_capture_pacing();
                 self.send_studio_key_focus_rect_response();
             }
@@ -1808,11 +1799,6 @@ impl Cx {
             }
         }
 
-        #[cfg(not(target_arch = "wasm32"))]
-        if self.collect.is_some() {
-            self.collect_after_draw();
-        }
-
         if Cx::has_studio_web_socket() {
         }
 
@@ -1838,7 +1824,7 @@ impl Cx {
     #[cfg(not(target_arch = "wasm32"))]
     #[cfg_attr(target_os = "android", allow(dead_code))] // only the remote bridge settles events, and Android has none
     pub(crate) fn settle_deferred_events(&mut self) {
-        self.handle_action_receiver();
+        self.pump_action_receiver_if_started();
         self.handle_triggers();
         self.handle_actions();
         self.inner_key_focus_change();
@@ -1861,9 +1847,18 @@ impl Cx {
         let mut counter = 0;
         while self.triggers.len() != 0 {
             counter += 1;
-            let mut triggers = HashMap::new();
-            std::mem::swap(&mut self.triggers, &mut triggers);
-            self.inner_call_event_handler(&Event::Trigger(TriggerEvent { triggers: triggers }));
+            let spare = std::mem::take(&mut self.spare_triggers);
+            let triggers = std::mem::replace(&mut self.triggers, spare);
+            let event = Event::Trigger(TriggerEvent { triggers });
+            self.inner_call_event_handler(&event);
+            if let Event::Trigger(TriggerEvent { mut triggers }) = event {
+                let used = triggers.len();
+                triggers.clear();
+                if triggers.capacity() > 64 && used < triggers.capacity() / 8 {
+                    triggers.shrink_to(used);
+                }
+                self.spare_triggers = triggers;
+            }
             self.inner_key_focus_change();
             if counter > 100 {
                 crate::error!("Trigger feedback loop detected");
@@ -2264,6 +2259,9 @@ impl Cx {
         self.in_draw_event = false;
         self.drawing_xr_frame = false;
         if let Err(payload) = drawn {
+            // an app that panics in every draw still reaches the end of its collect run
+            #[cfg(not(target_arch = "wasm32"))]
+            self.collect_after_draw();
             std::panic::resume_unwind(payload);
         }
         self.carry_in_draw_redraws();
@@ -2287,6 +2285,9 @@ impl Cx {
             self.geometries.release_unreferenced(&self.referenced_geometries);
         }
 
+        #[cfg(not(target_arch = "wasm32"))]
+        self.collect_after_draw();
+
         if Cx::has_studio_web_socket() {
         }
     }
@@ -2303,8 +2304,8 @@ impl Cx {
             return;
         }
         let time = crate::remote::app_clock::now().unwrap_or(time);
-        let mut set = HashSet::default();
-        std::mem::swap(&mut set, &mut self.new_next_frames);
+        let spare = std::mem::take(&mut self.spare_next_frames);
+        let mut set = std::mem::replace(&mut self.new_next_frames, spare);
         // Frames for some widgets alone go down their branches only while no frame for every
         // widget is pending; with one, they all go out with it. The buffer is the last
         // dispatch's, so a steady stream of them allocates nothing.
@@ -2348,6 +2349,15 @@ impl Cx {
                 self.next_frame_route.recycle(targeted);
                 self.call_event_handler(&event);
             }
+        }
+        if let Event::NextFrame(NextFrameEvent { mut set, .. }) = event {
+            // `NextFrame::is_event` clones the set at its capacity: one burst must not stay in it.
+            let used = set.len();
+            set.clear();
+            if set.capacity() > 64 && used < set.capacity() / 8 {
+                set.shrink_to(used);
+            }
+            self.spare_next_frames = set;
         }
     }
 }
@@ -2551,7 +2561,7 @@ pub(crate) struct RedrawKeep {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{draw_list::{DrawList, DrawListId}, draw_pass::DrawPass};
+    use crate::{draw_list::{DrawList, DrawListId}, draw_pass::DrawPass, event::{NextFrame, Trigger}};
     use std::{cell::Cell, rc::Rc};
 
     #[test]
@@ -2600,6 +2610,45 @@ mod tests {
         let event = Event::NextFrame(NextFrameEvent { set: [c].into_iter().collect(), time: 0.0, frame: 1 });
         cx.call_event_handler(&event);
         assert_eq!(seen.borrow().last(), Some(&(None, vec![c.0])), "a frame event not sent by the route goes everywhere");
+    }
+
+    /// Each dispatch sends what was asked for since the last one alone, collected in the buffer
+    /// of the dispatch before.
+    #[test]
+    fn next_frames_and_triggers_reuse_their_buffers() {
+        let seen: Rc<std::cell::RefCell<Vec<u64>>> = Default::default();
+        let log = seen.clone();
+        let mut cx = Cx::new(Box::new(move |cx, event| match event {
+            Event::NextFrame(ne) => {
+                log.borrow_mut().extend(ne.set.iter().map(|frame| frame.0));
+                cx.new_next_frame();
+            }
+            Event::Trigger(te) => log.borrow_mut().extend(te.triggers.values().flatten().map(|trigger| trigger.id.0)),
+            _ => {}
+        }));
+        let mut asked = cx.new_next_frame();
+        for _ in 0..4 {
+            cx.call_next_frame_event(0.0);
+            assert_eq!(std::mem::take(&mut *seen.borrow_mut()), [asked.0]);
+            asked = NextFrame(asked.0 + 1);
+            assert!(cx.next_frame_is_pending(asked), "asked for during the dispatch");
+            assert!(cx.spare_next_frames.is_empty() && cx.spare_next_frames.capacity() > 0);
+        }
+        for _ in 0..5000 {
+            cx.new_next_frame();
+        }
+        for _ in 0..3 {
+            cx.call_next_frame_event(0.0);
+        }
+        assert!(cx.new_next_frames.capacity() <= 64 && cx.spare_next_frames.capacity() <= 64, "a burst's buffer is let go");
+
+        seen.borrow_mut().clear();
+        for id in 1..4 {
+            cx.send_trigger(Area::Empty, Trigger { id: LiveId(id), from: Area::Empty });
+            cx.handle_triggers();
+            assert_eq!(std::mem::take(&mut *seen.borrow_mut()), [id]);
+            assert!(cx.triggers.is_empty() && cx.spare_triggers.is_empty() && cx.spare_triggers.capacity() > 0);
+        }
     }
 
     #[test]
@@ -2851,6 +2900,20 @@ mod tests {
         let feedback = sampled_picture(&cx.passes, &cx.textures, tb.texture_id(), a, 6);
         assert!(!feedback.to_paint, "a feedback read is owed nothing");
         assert_eq!(feedback.unfinished, unrelated.unfinished, "and sees the same picture of `b`");
+    }
+
+    /// A window owns every pass of a post chain, however long; a cycle has no owner.
+    #[test]
+    fn a_long_chain_of_passes_belongs_to_its_window() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let window = crate::window::WindowHandle::new(&mut cx);
+        let passes: Vec<_> = (0..100).map(|_| DrawPass::new(&mut cx)).collect();
+        let ids: Vec<_> = passes.iter().map(|p| p.draw_pass_id()).collect();
+        for pair in ids.windows(2) { cx.passes[pair[0]].parent = CxDrawPassParent::DrawPass(pair[1]); }
+        cx.passes[ids[99]].parent = CxDrawPassParent::Window(window.window_id());
+        assert_eq!(cx.get_pass_window_id(ids[0]), Some(window.window_id()));
+        cx.passes[ids[99]].parent = CxDrawPassParent::DrawPass(ids[0]);
+        assert_eq!(cx.get_pass_window_id(ids[0]), None);
     }
 
     /// A target two passes of one recording write: `a` writes `t`, `b` reads it into `u`, `c`
@@ -3912,7 +3975,7 @@ mod tests {
         }));
         let window = crate::window::WindowId(0, 0);
         cx.fingers.mouse_down(crate::event::MouseButton::PRIMARY, window);
-        cx.fingers.capture_digit(live_id!(mouse).into(), Area::Empty, Area::Empty, 0.0, crate::makepad_math::dvec2(5.0, 5.0));
+        cx.fingers.capture_digit(id!(mouse).into(), Area::Empty, Area::Empty, 0.0, crate::makepad_math::dvec2(5.0, 5.0));
         assert!(cx.fingers.any_areas_captured());
         // The studio arm is exactly this plus the app-only capture pacing.
         cx.dispatch_hosted_mouse_cancel(

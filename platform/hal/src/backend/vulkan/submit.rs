@@ -66,14 +66,14 @@ pub(super) enum Event {
 pub(super) struct Done { pub token: Token, pub time: u64, pub event: Event }
 
 #[derive(Clone)]
-pub(super) struct Mailbox { events: Arc<Mutex<Vec<Done>>>, pub notify: crate::backend::SessionNotify }
+pub(super) struct Mailbox { events: Arc<Mutex<Vec<Done>>>, pub notify: crate::doorbell::SessionBells }
 impl Mailbox {
-    pub fn new(notify: crate::backend::SessionNotify) -> Self { Self { events: Arc::new(Mutex::new(Vec::new())), notify } }
+    pub fn new(notify: crate::doorbell::SessionBells) -> Self { Self { events: Arc::new(Mutex::new(Vec::new())), notify } }
     /// A completion for its session: that session's pump looks (and drains every completion).
     pub fn push(&self, token: Token, event: Event) {
         let sid = token.sid;
         let window = match &event { Event::Frame { kind, .. } => crate::backend::window_frame(*kind), Event::Presented { .. } => true, _ => false };
-        lock(&self.events).push(Done { token, event, time: crate::clock_ns() }); (self.notify)(sid, window);
+        lock(&self.events).push(Done { token, event, time: crate::clock_ns() }); self.notify.ring(sid, window);
     }
     /// Counters nobody waits for: delivered with the session's next completion or submit, without
     /// waking it (a wake per batch would cost every frame one).
@@ -525,7 +525,7 @@ pub(super) struct Batch {
     #[cfg(target_os = "linux")]
     pub external_signals: Vec<(Arc<super::share::sync::Semaphore>, u64)>,
     #[cfg(target_os = "linux")]
-    pub release_fence: Option<(Arc<super::share::sync::Semaphore>, crate::completion::CompletionReply)>,
+    pub release_fence: Option<ReleaseFence>,
     /// Hosted images (a host's shared swapchain image with this writer's timeline) this batch
     /// rendered a frame into. Only these publish a frame on their timeline (`finish`): a batch
     /// that merely reads a hosted image (a snapshot or grab of the window) must neither wait
@@ -534,6 +534,25 @@ pub(super) struct Batch {
     /// the GPU until the driver declared the device lost (`may_read`).
     #[cfg(target_os = "linux")]
     pub hosted_frames: Vec<Arc<Image>>,
+}
+
+/// A frame completion the batch answers with a sync_file: the semaphore stays with the batch
+/// through its fence, the reply until it is answered.
+#[cfg(target_os = "linux")]
+pub struct ReleaseFence {
+    pub semaphore: Arc<super::share::sync::Semaphore>,
+    pub session: u32,
+    pub reply: Option<crate::completion::CompletionReply>,
+}
+
+#[cfg(target_os = "linux")]
+impl ReleaseFence {
+    /// Answers once; the session's pump looks (a native layer's release waits for it there).
+    fn answer(&mut self, answer: crate::completion::Answer, mailbox: &Mailbox) {
+        let Some(reply) = self.reply.take() else { return };
+        reply.send(answer);
+        mailbox.notify.ring(self.session, false);
+    }
 }
 
 impl Batch {
@@ -588,7 +607,7 @@ impl Batch {
             if !sids.contains(&sid) { sids.push(sid); }
         }
         if let Some((_, _, token, ..)) = &self.scanout { if !sids.contains(&token.sid) { sids.push(token.sid); } }
-        for sid in sids { (mailbox.notify)(sid, false); }
+        for sid in sids { mailbox.notify.ring(sid, false); }
     }
 
     /// A batch on a reset slot. `queries`: timestamps it writes (0: none; 2: its own start and
@@ -988,7 +1007,7 @@ impl Batch {
             {
                 for (sem, value) in &self.external_waits { waits.push(sem.raw); stages.push(vk::PipelineStageFlags::ALL_COMMANDS); wait_values.push(*value); }
                 for (sem, value) in &self.external_signals { signals.push(sem.raw); signal_values.push(*value); }
-                if let Some((sem, _)) = &self.release_fence { signals.push(sem.raw); signal_values.push(0); }
+                if let Some(release) = &self.release_fence { signals.push(release.semaphore.raw); signal_values.push(0); }
             }
             let info = vk::SubmitInfo::default().command_buffers(&cb).wait_semaphores(&waits)
                 .wait_dst_stage_mask(&stages).signal_semaphores(&signals);
@@ -1020,12 +1039,12 @@ impl Batch {
             }
             #[cfg(target_os = "linux")]
             if outcome == Outcome::Ran {
-                if let Some((sem, reply)) = &self.release_fence {
+                if let Some(release) = &mut self.release_fence {
                     // Export only after queue submission. Retain the semaphore in the batch
                     // through its fence. If export fails, complete with a signaled release
                     // only after the GPU has actually finished.
-                    match sem.export(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD) {
-                        Ok(fd) => reply.send(Ok(fd)),
+                    match release.semaphore.export(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD) {
+                        Ok(fd) => release.answer(Ok(fd), &mailbox),
                         Err(error) => eprintln!("[hal-vulkan] release FD export failed; waiting on completion worker: {error}"),
                     }
                 }
@@ -1192,8 +1211,8 @@ impl Batch {
     fn complete(mut self, failed: bool, mailbox: Mailbox) {
         crate::profile::since(crate::profile::Metric::SubmitToRendered, self.finished_ns);
         #[cfg(target_os = "linux")]
-        if let Some((_, reply)) = &self.release_fence {
-            reply.send(if failed { Err("Vulkan release submission failed".into()) } else { Ok(None) });
+        if let Some(release) = &mut self.release_fence {
+            release.answer(if failed { Err("Vulkan release submission failed".into()) } else { Ok(None) }, &mailbox);
         }
         if let Some(prof) = self.prof.take() { prof.finish(&self.dev, self.query.0, failed); }
         let mut times = [0u64; 2];
@@ -1213,6 +1232,7 @@ impl Batch {
         // whoever observes an event (a test, a process about to exit) then cannot race the driver
         // calls of this worker, whose ICD exit handlers run concurrently with exit().
         let mut out: Vec<(Token, Event)> = Vec::new();
+        let mut hosts = Vec::new();
         let mut push = |token: Token, event: Event| out.push((token, event));
         for (token, name, query) in self.dispatch_times.drain(..) {
             let mut span = [0u64; 2];
@@ -1258,7 +1278,7 @@ impl Batch {
                         if image.desc.format == format::BGRA8 { for p in rgba.chunks_exact_mut(4) { p.swap(0, 2); } }
                         crate::backend::Pixels { w: image.desc.w, h: image.desc.h, rgba }
                     }) };
-                    let _ = reply.try_send(pixels);
+                    hosts.push((reply, pixels));
                 }
                 Ticket::Read { token, req, rect, format: fmt, staging, stencil } => {
                     // a depth-stencil readback holds the depth plane (4 bytes a texel) here and
@@ -1307,10 +1327,12 @@ impl Batch {
                 (released, sleeping && arenas.trim_due().is_some())
             };
             drop(released);
-            if wake { (mailbox.notify)(self.arena_owner.as_ref().map_or(crate::session::HOST, |(t, _)| t.sid), false); }
+            if wake { mailbox.notify.ring(self.arena_owner.as_ref().map_or(crate::session::HOST, |(t, _)| t.sid), false); }
         }
         drop(self);
         for (token, event) in out { mailbox.push(token, event); }
+        // after the frames before the read: its host finds them finished
+        for (reply, pixels) in hosts { let _ = reply.try_send(pixels); }
         if let Some((sid, window, image)) = tap { crate::frame_tap::offer(sid, window, &image); }
         if let Some(scanout) = scanout {
             if failed {
@@ -1330,7 +1352,7 @@ fn hand_over(scanout: (Arc<dyn super::surface::FramePresenter>, Arc<Image>, Toke
         if let Some(key) = prof_key { crate::gpu_prof::shown(key, time); }
         let sid = token.sid;
         lock(&mailbox.events).push(Done { token, time, event: Event::Presented { target, frame } });
-        (mailbox.notify)(sid, true);
+        mailbox.notify.ring(sid, true);
     }));
 }
 
@@ -1350,4 +1372,73 @@ impl Drop for Batch {
         if reset.is_err() { crate::profile::count("vk batch slot destroyed (reset failed)"); return; }
         lock(&self.spares.slots).push_back((slot, None));
     } }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use crate::completion::CompletionReply;
+    use crate::*;
+    use std::time::Duration;
+
+    /// A steady clear uses one slot. At each burst the frame-completion batch waits at its answer
+    /// until the clear is submitted, so both batches hold a slot even if the GPU has already
+    /// finished the first one. Between the bursts the clears go on for longer than a reset slot
+    /// may idle (5.5 s of the HAL clock, moved by the test): an app that keeps submitting goes
+    /// round all its slots, so the second burst finds the first one's slot.
+    #[test]
+    fn recurring_bursts_reuse_their_batch_slot() {
+        const TEX: Id = Id::new(1, 1);
+        let hal = Hal::new();
+        let info = hal.open(&OpenReq { backend: backend_id::VULKAN, flags: open_flags::OFFSCREEN_WINDOWS, ..Default::default() });
+        if info.session == 0 { return eprintln!("SKIP: no Vulkan device"); }
+        let sid = info.session;
+        let mut w = CmdWriter::new(sid);
+        w.texture_create(TEX, usage::RENDER_TARGET, format::RGBA8, 1, 1, [1, 1], Attr::default());
+        hal.submit(&w.buf());
+        let mut frame = 0;
+        let mut submit_clear = || {
+            frame += 1;
+            w.clear();
+            w.frame_begin(frame, FrameMeta::default());
+            w.pass(Pass { color: [TEX, Id::NONE, Id::NONE, Id::NONE], load: [pass_load::CLEAR; 5],
+                viewport: [0.0, 0.0, 1.0, 1.0], dpi: 1.0, ..Default::default() });
+            w.frame_end(TEX, target::TEXTURE);
+            hal.submit(&w.buf());
+            frame
+        };
+        let mut store = EventStore::new(sid, 64, 1 << 16);
+        let mut frame_done = |frame| {
+            let start = std::time::Instant::now();
+            loop {
+                assert!(start.elapsed() < Duration::from_secs(30), "frame {frame} never finished");
+                let mut out = store.buf();
+                let n = hal.pump(10_000_000, &mut out);
+                let used = out.arena_len;
+                if store.reader(n, used).any(|(_, e)| matches!(e, HalEvent::FrameDone { frame: done, .. } if done == frame)) { return }
+            }
+        };
+        let slots_made = || hal.with_world(|world| world.session(sid).unwrap().stats.batch_slots_made);
+        // HAL time stops following the real clock; the steady stretch below moves it
+        hal.clock_advance(0);
+        frame_done(submit_clear());
+        assert_eq!(slots_made(), 1, "the steady frame should make one batch slot");
+        for burst in 1..=2 {
+            if burst > 1 {
+                for _ in 0..11 {
+                    hal.clock_advance(500_000_000);
+                    frame_done(submit_clear());
+                }
+            }
+            let (completion, reply) = CompletionReply::unrung();
+            let held = completion.hold();
+            hal.state().backend.as_mut().unwrap().1.frame_completion(sid, reply);
+            let frame = submit_clear();
+            drop(held);
+            assert!(matches!(completion.wait(Duration::from_secs(2)), Some(Ok(_))), "the burst's completion batch failed");
+            frame_done(frame);
+            assert_eq!(slots_made(), 2, "burst {burst}: one extra batch slot, made once");
+        }
+        hal.clock_real();
+        assert!(hal.close(sid));
+    }
 }

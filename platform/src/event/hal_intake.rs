@@ -30,7 +30,6 @@ pub(crate) mod makepados_input;
 #[derive(Clone, Copy)]
 pub(crate) enum RepaintAll {
     SurfaceBack,
-    ChildWindow,
     FrameDropped,
     PipelineReady,
     PipelineFailed,
@@ -40,9 +39,8 @@ pub(crate) enum RepaintAll {
 }
 
 impl RepaintAll {
-    const ALL: [(RepaintAll, &'static str); 8] = [
+    const ALL: [(RepaintAll, &'static str); 7] = [
         (RepaintAll::SurfaceBack, "surface back"),
-        (RepaintAll::ChildWindow, "child window"),
         (RepaintAll::FrameDropped, "hosted frame dropped"),
         (RepaintAll::PipelineReady, "pipeline ready"),
         (RepaintAll::PipelineFailed, "pipeline failed"),
@@ -54,8 +52,8 @@ impl RepaintAll {
 
 /// The causes of every pass painting again, counted over a second. Each costs a frame of the
 /// whole app's GPU work, and a pass painted again every frame never shows a paint complete
-/// (`DrawPass::painted_whole_since`): ten or more in a second is logged with its causes, at
-/// most every ten seconds.
+/// (`DrawPass::painted_whole_since`): ten or more in a second is traced with its causes (topic
+/// `hal`), at most every ten seconds.
 #[derive(Default)]
 pub(crate) struct RepaintAllLog {
     since: f64,
@@ -276,7 +274,7 @@ impl Cx {
                     }));
                     self.drag_drop.cycle_drag();
                 }
-                self.fingers.cycle_hover_area(live_id!(mouse).into());
+                self.fingers.cycle_hover_area(id!(mouse).into());
                 self.fingers.switch_captures();
             }
             HalEvent::MouseCancel { window, x, y, button, mods } => {
@@ -306,7 +304,7 @@ impl Cx {
                 let modifiers = key_modifiers(mods);
                 self.call_event_handler(&Event::MouseUp(MouseUpEvent { abs, button, window_id, modifiers, time }));
                 self.fingers.mouse_up(button);
-                self.fingers.cycle_hover_area(live_id!(mouse).into());
+                self.fingers.cycle_hover_area(id!(mouse).into());
                 self.update_pointer_capture_pacing();
                 if button == MouseButton::PRIMARY {
                     if let Some(items) = self.hal.internal_drag_items.take() {
@@ -337,7 +335,7 @@ impl Cx {
                     time,
                     handled: Cell::new(Default::default()),
                 }));
-                self.fingers.cycle_hover_area(live_id!(mouse).into());
+                self.fingers.cycle_hover_area(id!(mouse).into());
                 self.fingers.switch_captures();
             }
             HalEvent::Scroll { window, x, y, dx, dy, mods, precise, phase } => {
@@ -769,7 +767,9 @@ impl Cx {
                         crate::remote::note_user_closed_last_window();
                     }
                     // why it closed is the backend's line before this one (makepad-hal: ...)
-                    crate::log!("hal: the last window closed ({title:?})");
+                    if Self::log_says_ends() {
+                        crate::log!("hal: the last window closed ({title:?})");
+                    }
                     self.call_event_handler(&Event::Shutdown);
                     return false;
                 }
@@ -857,7 +857,7 @@ impl Cx {
                         time,
                     }));
                     self.fingers.mouse_up(MouseButton::PRIMARY);
-                    self.fingers.cycle_hover_area(live_id!(mouse).into());
+                    self.fingers.cycle_hover_area(id!(mouse).into());
                 }
                 self.call_event_handler(&Event::DragEnd);
                 self.drag_drop.cycle_drag();
@@ -924,7 +924,9 @@ impl Cx {
                 _ => {
                     self.request_quit(QuitReason::App);
                     if !self.hal_handle_platform_ops() {
-                        crate::log!("hal: the app quit: the window system asked it to (lifecycle {kind})");
+                        if Self::log_says_ends() {
+                            crate::log!("hal: the app quit: the window system asked it to (lifecycle {kind})");
+                        }
                         self.call_event_handler(&Event::Shutdown);
                         return false;
                     }
@@ -962,7 +964,7 @@ impl Cx {
                     dpi: dpi as f64,
                     title: String::from_utf8_lossy(title).into_owned(),
                 }));
-                self.hal_repaint_all(RepaintAll::ChildWindow);
+                self.hal_repaint_lent(Some(texture));
             }
             HalEvent::ChildChrome { window, child, own } => {
                 self.call_event_handler(&Event::ChildWindowAction(ChildWindowActionEvent {
@@ -1000,7 +1002,7 @@ impl Cx {
             }
             HalEvent::ChildWindowClosed { window, child } => {
                 self.call_event_handler(&Event::ChildWindowClosed(ChildWindowClosedEvent { child, window: crate::os::hal::lent_id(window) }));
-                self.hal_repaint_all(RepaintAll::ChildWindow);
+                self.hal_repaint_lent(None);
             }
             HalEvent::DomainState { domain, state, phase, pct, req, text } => {
                 let strs = read_strs(text, 2);
@@ -1381,6 +1383,28 @@ impl Cx {
         self.hal_recompile_shaders();
     }
 
+    /// Paints the passes that show `surface` of a child again, or with `None` any child's: its
+    /// window came, changed or went. What shows those passes follows, as after any repaint.
+    fn hal_repaint_lent(&mut self, surface: Option<Id>) {
+        let surface = surface.map(|id| (id.index as u64) << 32 | id.gen as u64);
+        for id in self.passes.id_iter().collect::<Vec<_>>() {
+            if self.passes[id].main_draw_list_id.is_some_and(|list| self.list_shows_lent(list, surface)) {
+                self.passes[id].paint_dirty = true;
+            }
+        }
+    }
+
+    fn list_shows_lent(&self, list: crate::draw_list::DrawListId, surface: Option<u64>) -> bool {
+        let list = &self.draw_lists[list];
+        (0..list.draw_items.len()).any(|i| {
+            let kind = &list.draw_items[i].kind;
+            kind.sub_list().is_some_and(|sub| self.list_shows_lent(sub, surface))
+                || kind.draw_call().is_some_and(|call| call.texture_slots.iter().flatten().any(|texture| {
+                    self.hal.frames.lent_surface(texture.texture_id()).is_some_and(|lent| surface.is_none_or(|s| s == lent))
+                }))
+        })
+    }
+
     pub(crate) fn hal_repaint_all(&mut self, why: RepaintAll) {
         for id in self.passes.id_iter().collect::<Vec<_>>() {
             if self.passes[id].main_draw_list_id.is_some() {
@@ -1388,7 +1412,7 @@ impl Cx {
             }
         }
         if let Some(line) = self.hal.repaint_all.count(why, Self::time_now()) {
-            crate::log!("{line}");
+            crate::trace!("hal", "{line}");
         }
     }
 
@@ -1533,7 +1557,7 @@ impl Cx {
         // runner woke us, and the app hears a Signal to read them (makepad_hal::sources)
         let sources = makepad_hal::sources::sources_generation();
         let sources_moved = std::mem::replace(&mut self.hal.sources_seen, sources) != sources;
-        let ui_signal = SignalToUI::check_and_clear_ui_signal() | sources_moved;
+        let ui_signal = SignalToUI::check_and_clear_ui_signal() | sources_moved | crate::os::hal::encode_surface::completions_open();
         let hook_signal = SignalToUI::check_and_clear_hook_signal();
         let mut did = false;
         if internal_signal || ui_signal {
@@ -1560,7 +1584,7 @@ impl Cx {
             did = true;
         }
         if SignalToUI::check_and_clear_action_signal() {
-            self.handle_action_receiver();
+            self.pump_action_receiver_if_started();
             did = true;
         }
         // A network answer wakes the loop (the runtime's wake fn) with no frame to draw: read
@@ -1731,6 +1755,50 @@ mod tests {
         for t in [100.5, 100.9, 101.6, 102.7, 103.8] {
             assert!(quiet.count(RepaintAll::PipelineReady, t).is_none(), "one a second is not churn");
         }
+    }
+
+    /// A child's window that came or changed paints again only what shows its surface; one that
+    /// went, only what shows any child.
+    #[test]
+    fn a_child_window_repaints_only_the_passes_that_show_it() {
+        use crate::{draw_list::{CxDrawCall, CxDrawKind, DrawCallUniforms, DrawList}, draw_pass::DrawPass, draw_shader::{CxDrawShaderOptions, DrawShaderId}, texture::Texture};
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let surfaces = [Id::new(7, 1), Id::new(8, 1)];
+        let mut passes = Vec::new();
+        for surface in surfaces.into_iter().map(Some).chain([None]) {
+            let (pass, list) = (DrawPass::new(&mut cx), DrawList::new(&mut cx));
+            cx.passes[pass.draw_pass_id()].main_draw_list_id = Some(list.id());
+            let mut call = CxDrawCall {
+                draw_shader_id: DrawShaderId { index: 0 },
+                options: CxDrawShaderOptions::default(),
+                append_group_id: 0,
+                total_instance_slots: 0,
+                draw_call_uniforms: DrawCallUniforms::default(),
+                geometry_id: None,
+                dyn_uniforms: Vec::new(),
+                #[cfg(not(target_arch = "wasm32"))]
+                storage_buffers: Vec::new(),
+                texture_slots: Default::default(),
+                uniform_buffer_slots: Default::default(),
+                instance_dirty: false,
+                uniforms_dirty: false,
+                uniforms_gen: 0,
+                turtle_depth: 0.0,
+                pick_id: 0,
+            };
+            call.texture_slots[0] = surface.map(|s| Texture::from_hal_lent(&mut cx, LentId { index: s.index, gen: s.gen }));
+            let redraw = cx.redraw_id;
+            cx.draw_lists[list.id()].draw_items.push_item(redraw, CxDrawKind::DrawCall(call));
+            passes.push((pass, list));
+        }
+        let mut dirty_after = |event: HalEvent| {
+            for (pass, _) in &passes { cx.passes[pass.draw_pass_id()].paint_dirty = false; }
+            cx.hal_intake(0, event);
+            passes.iter().map(|(pass, _)| cx.passes[pass.draw_pass_id()].paint_dirty).collect::<Vec<_>>()
+        };
+        let window = Id::new(1, 1);
+        assert_eq!(dirty_after(HalEvent::ChildWindow { window, child: 3, texture: surfaces[1], w: 64, h: 32, dpi: 1.0, title: b"" }), [false, true, false]);
+        assert_eq!(dirty_after(HalEvent::ChildWindowClosed { window, child: 3 }), [true, true, false]);
     }
 
     #[test]

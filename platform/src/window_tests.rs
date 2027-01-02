@@ -555,6 +555,34 @@
         assert_eq!(cx.pending_window_geom_changes.len(), 2);
     }
 
+    /// A scale dragged there and back between 1x and 3x changes how much fits the window, never its
+    /// pixels: what covers it keeps its render target, and a pointer that rests stays where it is.
+    #[test]
+    fn a_dragged_scale_never_changes_the_windows_pixels() {
+        let mut cx = test_cx();
+        let window = WindowHandle::new(&mut cx);
+        let id = window.window_id();
+        for (px, native) in [((3840, 2160), 1.0), ((3840, 2400), 2.0), ((2560, 1600), 1.875)] {
+            let size = dvec2(px.0 as f64 / native, px.1 as f64 / native);
+            cx.windows[id].dpi_override = None;
+            cx.windows[id].os_dpi_factor = Some(native);
+            cx.windows[id].window_geom = WindowGeom { dpi_factor: native, inner_size: size, outer_size: size, ..Default::default() };
+            let hand = dvec2(px.0 as f64 * 0.73, px.1 as f64 * 0.31);
+            for step in 0..=1200i32 {
+                let scale = f64::from(300 - (step % 400 - 200).abs()) / 100.0;
+                cx.set_window_dpi_override(id, Some(scale));
+                let geom = &cx.windows[id].window_geom;
+                assert_eq!(geom.dpi_factor, scale);
+                let covering = Rect { pos: Vec2d::default(), size: geom.inner_size };
+                assert_eq!(Cx::pass_pixel_size(covering.size, scale), px, "at {scale}");
+                assert_eq!(Cx::pass_pixel_size(Cx::pass_device_rect(covering, scale).size, scale), px, "at {scale}");
+                assert_eq!(makepad_hal::window_pixels([geom.inner_size.x, geom.inner_size.y], scale), [px.0 as u32, px.1 as u32]);
+                let at = cx.windows[id].remap_dpi_override(hand / native) * scale;
+                assert!((at - hand).length() < 1e-6, "the pointer moved to {at:?} at {scale}");
+            }
+        }
+    }
+
     #[test]
     fn show_notice_creates_then_places_fifo() {
         let mut cx = test_cx();

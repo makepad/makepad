@@ -1147,6 +1147,7 @@ impl Encoder {
             d.queue_submit(queue, &[info], slot.fence).map_err(|e| format!("vkQueueSubmit (video): {e:?}"))?;
         }
         loop {
+            crate::may_wait();
             match d.wait_for_fences(&[slot.fence], true, 1_000_000_000) {
                 Ok(()) => break,
                 Err(vk::Result::TIMEOUT) => {

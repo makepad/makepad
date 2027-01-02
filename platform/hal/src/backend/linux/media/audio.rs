@@ -79,6 +79,10 @@ impl Entries {
         slots.resize_with(slots.len().max(index + 1), || Arc::new(Slot::default()));
         slots[index].clone()
     }
+    /// Takes every entry out: none is called once its change is finished.
+    pub fn retire(&mut self) -> Vec<crate::media::EntryChange> {
+        std::mem::take(&mut self.0).into_iter().flatten().map(|slot| slot.begin_replace(None)).collect()
+    }
     pub fn clear(&self) {
         for slot in self.0.iter().flatten() {
             slot.replace(None);

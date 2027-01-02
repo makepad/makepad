@@ -65,6 +65,62 @@ function patch_split_table(primary_exports, secondary_exports) {
     }
 }
 
+// Two functions a module imports from `e`, exported again: a JavaScript function gets into a
+// function table only as a wasm export. link: (i32, i32) -> i32, unlink: (i32) -> ().
+const KERNEL_LINKER_WASM = new Uint8Array([
+    0, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
+    1, 11, 2, 0x60, 2, 0x7f, 0x7f, 1, 0x7f, 0x60, 1, 0x7f, 0,
+    2, 13, 2, 1, 0x65, 1, 0x6c, 0, 0, 1, 0x65, 1, 0x75, 0, 1,
+    7, 9, 2, 1, 0x6c, 0, 0, 1, 0x75, 0, 1
+]);
+
+// Kernels this worker runs as generated wasm (makepad_script_compute::kernel): it compiles and
+// links them itself, synchronously, into its own function table, for a table is an instance's
+// and not shared as the memory is. The program gets `js_link_kernel` and `js_unlink_kernel` as
+// slots of that table, through an export only a program with kernels has. Without the exported
+// table (a build without --link-table) it gets none and interprets its kernels.
+function install_kernel_linker(exports, memory) {
+    const { wasm_set_kernel_linker, __indirect_function_table: table } = exports;
+    if (typeof wasm_set_kernel_linker !== "function" || !(table instanceof WebAssembly.Table)) {
+        return;
+    }
+    const free = [];
+    function add(f) {
+        const slot = free.length > 0 ? free.pop() : table.grow(1);
+        table.set(slot, f);
+        return slot;
+    }
+    // The table slot of the module's first export; 0 when it cannot be linked.
+    function js_link_kernel(ptr, len) {
+        try {
+            // A module is compiled from unshared bytes only.
+            const bytes = new Uint8Array(memory.buffer, ptr >>> 0, len >>> 0).slice();
+            const instance = new WebAssembly.Instance(new WebAssembly.Module(bytes), { env: { memory } });
+            return add(Object.values(instance.exports)[0]);
+        } catch (error) {
+            // An engine without an instruction the module uses refuses to compile it, and the
+            // program asks to learn just that (relaxed SIMD); anything else is a fault.
+            if (!(error instanceof WebAssembly.CompileError)) {
+                console.error("worker thread: a kernel was not linked:", error);
+            }
+            return 0;
+        }
+    }
+    function js_unlink_kernel(slot) {
+        slot >>>= 0;
+        table.set(slot, null);
+        free.push(slot);
+    }
+    try {
+        const linker = new WebAssembly.Instance(new WebAssembly.Module(KERNEL_LINKER_WASM), {
+            e: { l: js_link_kernel, u: js_unlink_kernel }
+        }).exports;
+        wasm_set_kernel_linker(add(linker.l), add(linker.u));
+    } catch (error) {
+        console.error("worker thread: kernels are interpreted (link with --growable-table):", error);
+    }
+}
+
 onmessage = async function (e) {
     let thread_info = e.data;
     makepad_worker_index = thread_info.request_id;
@@ -495,6 +551,7 @@ onmessage = async function (e) {
             wasm.exports.__stack_pointer.value = thread_info.stack_ptr;
             wasm.exports.__wasm_init_tls(thread_info.tls_ptr);
         }
+        install_kernel_linker(wasm.exports, env.memory);
         postMessage({ kind: 'started', request_id: thread_info.request_id });
         entry_started = true;
         wasm.exports.wasm_thread_entrypoint(thread_info.request_id, thread_info.context_ptr);

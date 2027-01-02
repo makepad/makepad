@@ -443,6 +443,7 @@ fn scanout(req: &Req) -> Result<String, String> {
     }
     hal.wake();
     let timeout = Duration::from_millis(req.num("timeout", 3000));
+    crate::may_wait();
     let s = rx.recv_timeout(timeout).map_err(|_| format!("no present within {} ms", timeout.as_millis()))??;
     let png = match req.get("png") {
         Some(p) => p.to_string(),

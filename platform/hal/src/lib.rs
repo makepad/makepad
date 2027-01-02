@@ -45,13 +45,15 @@ pub use backend::exec::{device_lost, texture_bytes};
 /// One-shot first-window-frame notification for the headless HAL backend.
 pub use backend::headless::{clear_headless_first_frame_callback, on_headless_first_frame_callback};
 pub use backend::WindowRead;
+pub use backend::ahead::PipelinesAhead;
 /// What a backend made outside this crate implements and uses ([`Hal::register_backend`]): the
 /// backend's trait, the executor that walks a session's commands into [`exec::Gpu`] calls, and
 /// the signal that makes one session's pump look. Named only where the backend is outside the
 /// crate (MakepadOS): everywhere else the executor stays the crate's own, as the JIT's
 /// provided-crate check requires of code that reaches the session table and the font service.
 #[cfg(makepad_os)]
-pub use backend::{exec, Backend, Pixels, SessionNotify};
+pub use backend::{exec, Backend, Pixels};
+pub use doorbell::{Doorbell, SessionBells};
 #[cfg(all(target_os = "linux", not(makepad_os)))]
 pub mod dmabuf;
 /// Shared textures outside any session on Windows (frame rings): a producer's copy or upload
@@ -67,6 +69,7 @@ pub mod automation;
 pub mod buffers;
 pub mod call_scope;
 pub mod completion;
+pub mod doorbell;
 pub mod confine;
 pub mod desktop_capture;
 pub mod clock;
@@ -102,6 +105,8 @@ mod cmd_tests;
 pub mod compute;
 pub mod codec;
 pub mod events;
+#[cfg(any(windows, target_os = "macos", all(target_os = "linux", not(makepad_os))))]
+pub(crate) mod fnv;
 pub mod font;
 pub mod ledger;
 pub mod lease;
@@ -132,6 +137,7 @@ pub mod game_host;
 pub mod native_layer;
 pub mod profile;
 pub mod threadcpu;
+pub mod board;
 pub mod session;
 pub mod sources;
 pub(crate) mod table;
@@ -335,10 +341,12 @@ use backend::Backend;
 use backend::headless::Headless;
 use relax_api::relax_api;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::panic::Location;
+use std::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::Duration;
 
+pub use board::{session_state, LiveCounts, SessionView, WindowView};
 pub use session::{AppCaption, CAPTION_BADGE_ROOM, CloseAs, DomainLaunch, ExecRecord};
 
 /// The loader's reader of the files its run serves from virtual folders (an overlay lease's
@@ -396,6 +404,48 @@ struct State {
     backend_inits: u32,
     /// `before_exit` ran: the process is ending, no backend is made again
     exited: bool,
+    /// the adapters as the board shows them, and when they are read again (None: at the release)
+    inventory: Arc<[HalInfo]>,
+    inventory_due: Option<std::time::Instant>,
+}
+
+/// How long the board shows the adapters it has before a release reads them again: a device can
+/// become ready, or its memory change, without a call that says so.
+const INVENTORY_AGE: Duration = Duration::from_secs(1);
+
+/// How long [`Hal::window_pixels`] waits for a renderer that does not answer: past any frame, and
+/// a capture of a GPU that hangs still ends.
+const WINDOW_READ_LIMIT: Duration = Duration::from_secs(10);
+
+impl State {
+    /// Puts what changed on the board, as the state is let go at `now`.
+    fn publish(&mut self, board: &board::Board, now: std::time::Instant) {
+        self.world.publish_views(board);
+        if self.inventory_due.is_some_and(|due| now < due) { return; }
+        let infos = self.backend.as_ref().map_or_else(Vec::new, |(_, b)| b.adapter_infos());
+        if self.inventory[..] != infos[..] {
+            let infos: Arc<[HalInfo]> = infos.into();
+            if !board.set_inventory(&infos) { return; }
+            self.inventory = infos;
+        }
+        self.inventory_due = Some(now + INVENTORY_AGE);
+    }
+}
+
+/// What a thread that must not wait for the HAL tells it ([`Hal::post`]).
+pub enum HostMsg {
+    /// a domain's progress, or its result, which closes its session
+    Report { domain: u32, state: u32, phase: u32, pct: f32, msg: String },
+    /// an event for a session, as if the window system had delivered it
+    Input { session: u32, event: RawEvent },
+    /// input a host driver has for one of the session's windows, with the event's bytes (a text's):
+    /// nothing when the window is gone
+    WindowInput { session: u32, event: RawEvent, payload: Vec<u8> },
+    /// the session is over ([`Hal::close`])
+    Close(u32),
+    /// the audio host's list of devices changed: every session hears the new one
+    #[cfg(any(makepad_os, test))]
+    AudioDevices,
 }
 
 /// Who has something to pick up: one blocking queue per session, plus the all-sessions wake.
@@ -422,7 +472,7 @@ struct Signal {
     released: HashMap<u32, u64>,
     /// each session's published events, which its pump takes while the state is held by another
     /// call ([`session::Session::published`])
-    published: HashMap<u32, Arc<Mutex<EventQueue>>>,
+    published: HashMap<u32, Arc<board::Published>>,
 }
 
 /// One session's pump loop, counted: every turn steps the backend under the state lock, so an
@@ -506,6 +556,7 @@ impl Signal {
 
 /// The wake signal and what waits on it; backends hold a handle to wake the pump from their
 /// own threads.
+#[derive(Default)]
 struct Sig {
     signal: Mutex<Signal>,
     /// the host's `await_*` waits (on `epoch`); pumps wait on their session's own condvar
@@ -543,9 +594,22 @@ impl Sig {
         self.cv.notify_all();
     }
 
+    /// Wakes one session's pump (a `Wake` event for it alone).
+    fn wake_session(&self, session: u32) {
+        let mut s = lock(&self.signal);
+        s.epoch += 1;
+        *s.wake_one.entry(session).or_default() += 1;
+        *s.per.entry(session).or_default() += 1;
+        if let Some(cv) = s.cvs.get(&session) {
+            cv.notify_all();
+        }
+        drop(s);
+        self.cv.notify_all();
+    }
+
     /// The state was released with these sessions' events published: the pumps that found it
     /// held look again.
-    fn released(&self, published: Vec<(u32, Arc<Mutex<EventQueue>>)>) {
+    fn released(&self, published: Vec<(u32, Arc<board::Published>)>) {
         let mut s = lock(&self.signal);
         for (id, queue) in published {
             s.published.insert(id, queue);
@@ -566,9 +630,156 @@ impl Sig {
 /// The HAL's state, held. Its release publishes the sessions' queued events and lets the pumps
 /// that found it held look again ([`Hal::try_state`]): a pump never waits for another session's
 /// call, and finds what was queued for it before that call.
+///
+/// What other threads posted ([`Hal::post`]) is applied when the state is taken, so its holder
+/// sees all that was told before, and again when it is let go.
 pub(crate) struct StateGuard<'a> {
     guard: Option<MutexGuard<'a, State>>,
-    sig: &'a Sig,
+    hal: &'a Hal,
+    after: After,
+    since: std::time::Instant,
+    site: &'static Location<'static>,
+}
+
+/// What is left to do for an operation on the world once the state is free.
+#[derive(Default)]
+struct After {
+    /// there was an operation: whoever awaits a change of the world looks again
+    due: bool,
+    /// the sessions that got events
+    notify: Vec<u32>,
+    /// (session, made again by a relaunch)
+    closed: Vec<(u32, bool)>,
+    calls: Vec<session::HostCall>,
+}
+
+impl After {
+    /// Adds what is left to do for a later operation.
+    fn append(&mut self, later: After) {
+        self.due |= later.due;
+        self.notify.extend(later.notify);
+        self.closed.extend(later.closed);
+        self.calls.extend(later.calls);
+    }
+}
+
+/// The longest hold of the state since it was last asked for ([`Hal::take_longest_hold`]).
+#[derive(Default)]
+struct LongestHold {
+    ns: AtomicU64,
+    /// a leaf lock, only tried by who lets the state go
+    hold: Mutex<Option<StateHold>>,
+}
+
+/// One hold of the HAL's state: how long, and the call that took it.
+#[derive(Clone, Copy, Debug)]
+pub struct StateHold {
+    pub ns: u64,
+    pub site: &'static Location<'static>,
+}
+
+impl LongestHold {
+    fn note(&self, held: Duration, site: &'static Location<'static>) {
+        let ns = held.as_nanos() as u64;
+        if ns <= self.ns.load(Ordering::Relaxed) { return; }
+        if let Ok(mut hold) = self.hold.try_lock() {
+            self.ns.store(ns, Ordering::Relaxed);
+            *hold = Some(StateHold { ns, site });
+        }
+    }
+
+    fn take(&self) -> Option<StateHold> {
+        let mut hold = lock(&self.hold);
+        self.ns.store(0, Ordering::Relaxed);
+        hold.take()
+    }
+}
+
+thread_local! {
+    /// How many [`StateGuard`]s this thread holds: it may wait for nothing while it holds one
+    /// ([`may_wait`]).
+    static HELD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Says that this thread may wait here: for a channel, a thread's end, a fence, some time. Every
+/// wait of a backend or of the HAL calls it first; a debug build stops one that would keep
+/// everyone else from the HAL.
+#[relax_api::relax_api(loader = "the HAL's own waits: JIT code waits in `makepad_hal::hal_pump`")]
+#[track_caller]
+pub fn may_wait() {
+    debug_assert!(HELD.get() == 0 || std::thread::panicking(), "a wait with the HAL's state held");
+}
+
+impl<'a> StateGuard<'a> {
+    #[track_caller]
+    fn new(guard: MutexGuard<'a, State>, hal: &'a Hal) -> Self {
+        HELD.set(HELD.get() + 1);
+        let mut guard = StateGuard { guard: Some(guard), hal, after: After::default(), since: std::time::Instant::now(), site: Location::caller() };
+        (hal.around.taken)(&mut guard);
+        guard
+    }
+
+    /// Applies what was posted so far, in order.
+    fn apply_posts(&mut self) {
+        let Some(st) = self.guard.as_deref_mut() else { return };
+        if self.hal.inbox.is_empty() { return; }
+        for msg in self.hal.inbox.take_all() {
+            match msg {
+                HostMsg::Report { domain, state, phase, pct, msg } => {
+                    if !st.world.report_domain(domain, state, phase, pct, &msg) { continue; }
+                    match state {
+                        domain_state::CRASHED => st.world.schedule_close(domain, CloseAs::Crash(msg)),
+                        domain_state::EXITED => st.world.schedule_close(domain, CloseAs::Exit(msg)),
+                        _ => {}
+                    }
+                }
+                HostMsg::Input { session, event } => {
+                    // (a badge's press is the host session's, as the OS's would be)
+                    let badge = st.world.injected_on_badge(session, &event);
+                    self.after.notify.push(if badge { session::HOST } else { session });
+                    if let Some(s) = st.world.session_mut(session).filter(|_| !badge) {
+                        s.events.push(event);
+                    }
+                }
+                HostMsg::WindowInput { session, event, payload } => {
+                    let open = st.world.session(session).is_some_and(|s| !s.closing && s.windows.get(session, event.window).is_ok());
+                    if open {
+                        st.world.window_event(session, event, &payload);
+                        self.after.notify.push(session);
+                    }
+                }
+                HostMsg::Close(session) => st.world.schedule_close(session, CloseAs::Exit("closed".into())),
+                #[cfg(any(makepad_os, test))]
+                HostMsg::AudioDevices => if let Some(host) = audio_host::registered() { audio_host::tell_devices(host, &mut st.world); },
+            }
+        }
+        self.settle();
+    }
+
+    /// Ends an operation on the world: queued closes run; who is to be woken and what the host is
+    /// asked for wait until the state is free.
+    fn settle(&mut self) {
+        let Some(st) = self.guard.as_deref_mut() else { return };
+        self.after.due = true;
+        self.after.closed.extend(self.hal.settle(st));
+        self.after.notify.extend(st.world.take_notified());
+        self.after.calls.extend(st.world.take_host_calls());
+    }
+
+    /// Lets the state go: publishes, and wakes the pumps that found it held.
+    fn release(&mut self) {
+        // (a call that panicked left the world as it is: the next holder applies the rest)
+        if !std::thread::panicking() { self.apply_posts(); }
+        let Some(mut guard) = self.guard.take() else { return };
+        let published = guard.world.publish_all();
+        let now = std::time::Instant::now();
+        guard.publish(&self.hal.board, now);
+        // (before the unlock: the next holder's own note is not in the way)
+        self.hal.longest_hold.note(now.saturating_duration_since(self.since), self.site);
+        drop(guard);
+        HELD.set(HELD.get() - 1);
+        self.hal.sig.released(published);
+    }
 }
 
 impl std::ops::Deref for StateGuard<'_> {
@@ -586,11 +797,23 @@ impl std::ops::DerefMut for StateGuard<'_> {
 
 impl Drop for StateGuard<'_> {
     fn drop(&mut self) {
-        let Some(mut guard) = self.guard.take() else { return };
-        let published = guard.world.publish_all();
-        drop(guard);
-        self.sig.released(published);
+        // (none: `drain_if_free` released it)
+        if self.guard.is_some() { (self.hal.around.released)(self); }
     }
+}
+
+/// The work at both ends of a hold of the state, behind pointers that [`Hal::new`] sets. JIT code
+/// can compile the HAL's generic readers ([`Hal::read_world`]), and with them the guard: it must
+/// not reach the loader's own code through it.
+struct AroundHold {
+    taken: fn(&mut StateGuard<'_>),
+    released: fn(&mut StateGuard<'_>),
+}
+
+fn state_released(guard: &mut StateGuard<'_>) {
+    guard.release();
+    if std::thread::panicking() { return; }
+    guard.hal.drain_if_free(std::mem::take(&mut guard.after));
 }
 
 /// One HAL instance: the session tables, the backends and the wake signal. The four ops use the
@@ -607,39 +830,89 @@ pub struct Hal {
     runners: Mutex<std::collections::HashMap<u32, automation::Running>>,
     domain_host: Mutex<Option<Arc<dyn DomainHost>>>,
     /// backends made outside this crate, by the id an open names ([`Hal::register_backend`])
-    registered: Mutex<Vec<(u32, BackendFactory)>>,
+    registered: Mutex<Vec<(u32, Arc<BackendFactory>)>>,
+    /// the thread that makes the backend for the first open; another open waits until it is made
+    making: Mutex<Option<usize>>,
+    made: Condvar,
+    /// the frame completions the ops handed out
+    completions: Mutex<completion::Pending>,
+    /// the audio entries of closed sessions, each until no block runs it ([`Hal::wait_retired`]).
+    /// A leaf lock: nothing waits while it is held.
+    retiring: Mutex<Vec<(u32, media::EntryChange)>>,
+    /// what other threads told the HAL, applied by who holds the state
+    inbox: makepad_lock_free::Inbox<HostMsg>,
+    /// what readers see without the state
+    board: board::Board,
+    longest_hold: LongestHold,
+    around: AroundHold,
 }
 
 /// What a registered backend is made with ([`Hal::register_backend`]): the open's flags and
 /// the HAL's three signals.
+#[derive(Clone)]
 pub struct BackendCtx {
     /// `OpenReq::flags` of the open that makes the backend
     pub flags: u32,
     /// Wakes every session's pump, each with a `Wake` event.
-    pub wake: Arc<dyn Fn() + Send + Sync>,
+    pub wake: Doorbell,
     /// Makes every session's pump look, with no event of its own.
-    pub notify: Arc<dyn Fn() + Send + Sync>,
-    /// Makes one session's pump look: a GPU completion's call for the session that owns it.
-    pub sessions: backend::SessionNotify,
+    pub notify: Doorbell,
+    /// Makes one session's pump look: a GPU completion's ring for the session that owns it.
+    pub sessions: SessionBells,
 }
 
 /// Makes a registered backend, or says why it cannot ([`Hal::register_backend`]).
 pub type BackendFactory = Box<dyn Fn(&BackendCtx) -> Result<Box<dyn Backend>, String> + Send + Sync>;
 
+/// Names the running thread among the live ones. `std::thread::current` panics in the exit handlers
+/// [`Hal::before_exit`] runs from; this thread-local has no destructor and lasts.
+fn this_thread() -> usize { HELD.with(|held| std::ptr::from_ref(held) as usize) }
+
+/// The right to make the backend ([`Hal::making`]).
+enum Making<'a> {
+    /// Another open on this same thread is already making a backend and this request cannot bypass.
+    Refused,
+    /// No making slot is held (none needed yet, or a headless open inside a factory).
+    Idle,
+    /// This thread owns backend creation and clears `Hal::making` on drop.
+    Held(&'a Hal),
+}
+
+impl Drop for Making<'_> {
+    fn drop(&mut self) {
+        if let Self::Held(hal) = *self {
+            *lock(&hal.making) = None;
+            hal.made.notify_all();
+        }
+    }
+}
+
+/// A backend the open that made it could not use: its threads end before it goes.
+struct Unused(Option<Box<dyn Backend>>);
+
+impl Drop for Unused {
+    fn drop(&mut self) {
+        let Some(mut b) = self.0.take() else { return };
+        may_wait();
+        b.before_exit();
+    }
+}
+
 /// Lifts this process's soft open-file limit toward the system's per-process cap (Linux, Android,
-/// macOS): every process that makes a HAL (`Hal::new`), the WM and its hosted apps alike.
+/// Apple): every process that makes a HAL (`Hal::new`), the WM and its hosted apps alike, and an
+/// app before its `init_process`.
 /// - Linux/Android: NVIDIA's Linux driver holds one fd per memory allocation and the usual soft
 ///   limit is 1024.
-/// - macOS: LaunchServices starts GUI app bundles with a soft limit of 256 while `limit.max` is
+/// - Apple: macOS and iOS start GUI apps with a soft limit of 256 while `limit.max` is
 ///   `RLIM_INFINITY` (which `setrlimit` rejects with `EINVAL` unless clamped to
 ///   `kern.maxfilesperproc`); an app holding Relax cache packs, Metal caches, fonts and sockets
 ///   exhausts 256 immediately with `EMFILE`.
 /// Hosted children inherit the raised limit from their host.
-#[cfg(any(all(target_os = "linux", not(makepad_os)), target_os = "android", target_os = "macos"))]
+#[cfg(any(all(target_os = "linux", not(makepad_os)), target_os = "android", target_vendor = "apple"))]
 pub fn raise_open_file_limit() {
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     type Rlim = u64;
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(target_vendor = "apple"))]
     type Rlim = std::ffi::c_ulong;
     #[repr(C)]
     struct Rlimit { current: Rlim, max: Rlim }
@@ -647,16 +920,16 @@ pub fn raise_open_file_limit() {
         fn getrlimit(resource: std::ffi::c_int, limit: *mut Rlimit) -> std::ffi::c_int;
         fn setrlimit(resource: std::ffi::c_int, limit: *const Rlimit) -> std::ffi::c_int;
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     const RLIMIT_NOFILE: std::ffi::c_int = 8;
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(target_vendor = "apple"))]
     const RLIMIT_NOFILE: std::ffi::c_int = 7;
 
     let mut limit = Rlimit { current: 0, max: 0 };
     // SAFETY: `limit` is a valid writable `rlimit` struct for `getrlimit(RLIMIT_NOFILE, ...)`.
     if unsafe { getrlimit(RLIMIT_NOFILE, &mut limit) } != 0 { return; }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     let target = {
         extern "C" {
             fn sysctlbyname(
@@ -685,14 +958,14 @@ pub fn raise_open_file_limit() {
         };
         limit.max.min(cap)
     };
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(target_vendor = "apple"))]
     let target = limit.max;
 
     if limit.current >= target { return; }
     let raised = Rlimit { current: target, max: limit.max };
     // SAFETY: `raised` is a valid `rlimit` struct with `current <= max`.
     if unsafe { setrlimit(RLIMIT_NOFILE, &raised) } != 0 {
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         {
             let fallback = limit.max.min(10240);
             if fallback > limit.current && fallback < target {
@@ -704,7 +977,7 @@ pub fn raise_open_file_limit() {
         eprintln!("[hal] open-file limit stays at {} (raising it to {} failed: {})", limit.current, target, std::io::Error::last_os_error());
     }
 }
-#[cfg(not(any(all(target_os = "linux", not(makepad_os)), target_os = "android", target_os = "macos")))]
+#[cfg(not(any(all(target_os = "linux", not(makepad_os)), target_os = "android", target_vendor = "apple")))]
 pub fn raise_open_file_limit() {}
 
 /// The process's open file descriptors and its soft limit, for an out-of-memory report: at the
@@ -783,7 +1056,7 @@ mod session_info_tests {
 mod state_contention_tests {
     use super::*;
     use crate::buffers::CmdView;
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
     use std::sync::mpsc;
 
     #[test]
@@ -815,7 +1088,134 @@ mod state_contention_tests {
             assert!(late.send(None).is_err());
             assert!(reply.send(Some(backend::Pixels { w: 1, h: 1, rgba: vec![1, 2, 3, 255] })).is_ok());
             assert_eq!(capture.join().unwrap().unwrap().rgba, [1, 2, 3, 255]);
+            let capture = scope.spawn(|| hal.window_pixels(sid, None));
+            let reply = rx.recv_timeout(timeout).unwrap();
+            let free = hal.read_world(timeout, |world| world.session(sid).is_some());
+            assert!(reply.send(Some(backend::Pixels { w: 1, h: 1, rgba: vec![4, 5, 6, 255] })).is_ok());
+            assert_eq!(capture.join().unwrap().unwrap().rgba, [4, 5, 6, 255]);
+            assert_eq!(free, Some(true), "a capture without a deadline kept the HAL");
         });
+    }
+
+    /// The GPU ends the frame before a host's read; another session then holds the HAL while the
+    /// host pumps. Its frame is in that pump all the same.
+    #[test]
+    fn a_window_read_leaves_its_frames_completion_to_a_pump_that_finds_the_hal_held() {
+        #[derive(Default)]
+        struct Gpu { ran: Arc<Mutex<Vec<(u32, u64)>>> }
+        impl Backend for Gpu {
+            fn info(&self) -> HalInfo { HalInfo { backend: backend_id::NVCHANNEL, ..Default::default() } }
+            fn submit(&mut self, _: &mut World, _: u32, _: &CmdView) {}
+            fn step(&mut self, world: &mut World, _: u32) { self.deliver(world); }
+            fn deliver(&mut self, world: &mut World) {
+                for (sid, frame) in lock(&self.ran).drain(..) {
+                    world.frame_done(sid, Id::new(1, 1), target::WINDOW, frame, 0, 0, [0.0; 2]);
+                }
+            }
+            fn next_due(&self, _: &World, _: u32) -> Option<u64> { None }
+            fn begin_window_read(&mut self, _: &mut World, sid: u32, _: Option<Id>) -> Option<WindowRead> {
+                let (reply, rx) = mpsc::sync_channel(1);
+                let ran = self.ran.clone();
+                std::thread::spawn(move || {
+                    lock(&ran).push((sid, 7));
+                    let _ = reply.send(Some(backend::Pixels { w: 1, h: 1, rgba: vec![0; 4] }));
+                });
+                Some(WindowRead::Pending(rx))
+            }
+        }
+
+        let hal = Hal::new();
+        hal.register_backend(backend_id::NVCHANNEL, Box::new(|_| Ok(Box::<Gpu>::default())));
+        let sid = hal.open(&OpenReq { backend: backend_id::NVCHANNEL, ..Default::default() }).session;
+        let mut store = EventStore::new(sid, 64, 1 << 16);
+        let mut out = store.buf();
+        hal.pump(0, &mut out);
+        assert!(hal.window_pixels(sid, None).is_some());
+        let held = hal.state();
+        let n = hal.pump(0, &mut out);
+        drop(held);
+        assert!(store.reader(n, out.arena_len).any(|(_, e)| matches!(e, HalEvent::FrameDone { frame: 7, .. })), "{n} events, without the frame's");
+    }
+
+    /// A renderer that keeps every completion it is asked for, for the test to answer.
+    struct Completions(Arc<Mutex<Vec<completion::CompletionReply>>>);
+
+    impl Backend for Completions {
+        fn frame_completion(&mut self, _: u32, reply: completion::CompletionReply) { lock(&self.0).push(reply); }
+        fn info(&self) -> HalInfo { HalInfo { backend: backend_id::NVCHANNEL, ..Default::default() } }
+        fn submit(&mut self, _: &mut World, _: u32, _: &CmdView) {}
+        fn step(&mut self, _: &mut World, _: u32) {}
+        fn next_due(&self, _: &World, _: u32) -> Option<u64> { None }
+    }
+
+    fn completions() -> (Arc<Hal>, u32, Arc<Mutex<Vec<completion::CompletionReply>>>) {
+        let hal = Hal::new();
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let replies = asked.clone();
+        hal.register_backend(backend_id::NVCHANNEL, Box::new(move |_| Ok(Box::new(Completions(replies.clone())))));
+        let sid = hal.open(&OpenReq { backend: backend_id::NVCHANNEL, ..Default::default() }).session;
+        (hal, sid, asked)
+    }
+
+    #[test]
+    fn a_reply_dropped_unanswered_ends_the_wait() {
+        let (hal, sid, asked) = completions();
+        let completion = hal.frame_completion(sid).unwrap();
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| completion.wait(Duration::from_secs(10)));
+            assert!(completion.poll().is_none());
+            lock(&asked).clear();
+            assert!(matches!(waiter.join().unwrap(), Some(Err(e)) if e.contains("unanswered")));
+        });
+        // a reply that answers keeps its answer when it goes, for every look
+        let completion = hal.frame_completion(sid).unwrap();
+        lock(&asked).pop().unwrap().send(Ok(None));
+        for _ in 0..2 { assert!(matches!(completion.poll(), Some(Ok(None)))); }
+        // an answer inside the call is there at once, a refusal fails the call
+        let refused = Hal::new();
+        let sid = refused.open(&OpenReq { backend: backend_id::HEADLESS, ..Default::default() }).session;
+        assert!(refused.frame_completion(sid).is_err());
+        assert!(refused.frame_completion(sid + 1).is_err());
+    }
+
+    #[test]
+    fn closing_a_session_answers_its_completions() {
+        let (hal, sid, _asked) = completions();
+        let other = hal.open(&OpenReq { backend: backend_id::NVCHANNEL, ..Default::default() }).session;
+        let [ends, stays] = [sid, other].map(|s| {
+            let id = hal.open_completion(s).unwrap();
+            hal.completion(id).unwrap()
+        });
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| ends.wait(Duration::from_secs(10)));
+            assert!(hal.close(sid));
+            assert!(matches!(waiter.join().unwrap(), Some(Err(e)) if e.contains("closed")));
+        });
+        assert!(stays.poll().is_none());
+        assert_eq!(lock(&hal.completions).open.len(), 1, "the closed session's entry is gone");
+        hal.before_exit();
+        assert!(matches!(stays.poll(), Some(Err(_))));
+    }
+
+    /// The reader's thread hears the answer though the session never pumps, and with the HAL held
+    /// by another call; the session's next pump gets its `Wake`.
+    #[test]
+    fn a_waiter_is_woken_without_the_sessions_pump() {
+        let (hal, sid, asked) = completions();
+        let completion = hal.frame_completion(sid).unwrap();
+        let mut store = EventStore::new(sid, 64, 1 << 16);
+        let mut out = store.buf();
+        hal.pump(0, &mut out);
+        let reply = lock(&asked).pop().unwrap();
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| completion.wait(Duration::from_secs(10)));
+            let held = hal.state();
+            reply.send(Ok(None));
+            assert!(matches!(waiter.join().unwrap(), Some(Ok(None))));
+            drop(held);
+        });
+        let n = hal.pump(0, &mut out);
+        assert!(store.reader(n, out.arena_len).any(|(_, e)| matches!(e, HalEvent::Wake {})));
     }
 
     /// A backend whose submit of a child session works under the state lock until the test lets
@@ -892,6 +1292,434 @@ mod state_contention_tests {
         letgo.join().unwrap();
         submitter.join().unwrap();
         assert!(!busy.load(Ordering::SeqCst));
+    }
+
+    /// A batch that holds the state until the test lets it go, on a session beside `telemetry`'s.
+    fn while_a_batch_runs(hal: &Hal, sid: u32, started: &mpsc::Receiver<()>, release: &mpsc::Sender<()>, then: impl FnOnce()) {
+        std::thread::scope(|scope| {
+            scope.spawn(|| hal.submit(&CmdWriter::new(sid).buf()));
+            started.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert!(hal.state.try_lock().is_err());
+            then();
+            release.send(()).unwrap();
+        });
+    }
+
+    fn busy() -> (Arc<Hal>, u32, u32, mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let hal = Hal::new();
+        let (started_tx, started) = mpsc::channel();
+        let (release, release_rx) = mpsc::channel();
+        let made = Mutex::new(Some((started_tx, release_rx)));
+        hal.register_backend(backend_id::NVCHANNEL, Box::new(move |_| {
+            let (started, release) = lock(&made).take().ok_or("made twice")?;
+            Ok(Box::new(Busy { started, release: Mutex::new(release), busy: Default::default() }))
+        }));
+        let parent = hal.open(&OpenReq { backend: backend_id::NVCHANNEL, ..Default::default() }).session;
+        let child = hal.open_domain(&OpenReq { backend: backend_id::NVCHANNEL, parent, ..Default::default() }, Caps::default()).session;
+        assert!(parent != 0 && child != 0);
+        (hal, parent, child, started, release)
+    }
+
+    #[test]
+    fn telemetry_answers_while_a_batch_holds_the_state() {
+        let (hal, parent, child, started, release) = busy();
+        let window = Id::new(1, 1);
+        hal.with_world(|w| {
+            w.session_mut(child).unwrap().windows.insert(child, window, child, Default::default()).unwrap();
+            w.session_mut(child).unwrap().frame = 7;
+            w.frame_done(child, window, target::WINDOW, 6, 0, 0, [0.0; 2]);
+            w.to_session(parent, |q| q.lifecycle(lifecycle::QUIT_REQUESTED));
+        });
+        while_a_batch_runs(&hal, child, &started, &release, || {
+            assert_eq!(hal.backend_info().map(|i| i.backend), Some(backend_id::NVCHANNEL));
+            assert_eq!(hal.adapter_infos().len(), 1);
+            let view = hal.session_view(child).unwrap();
+            assert_eq!((view.parent, view.domain, view.live.state()), (parent, true, session_state::OPEN));
+            assert_eq!((view.live.frame(), view.live.last_done(), view.presented_frame()), (7, 6, 6));
+            assert_eq!(view.windows.iter().map(|w| w.id).collect::<Vec<_>>(), [window]);
+            assert!(hal.quit_on_its_way(parent) && !hal.quit_on_its_way(child));
+        });
+        // its pump takes the quit; a session ended under its app keeps one until its pump
+        let mut store = EventStore::new(parent, 64, 1 << 16);
+        let mut out = store.buf();
+        hal.pump(0, &mut out);
+        assert!(!hal.quit_on_its_way(parent));
+        assert!(hal.close(child));
+        assert!(hal.quit_on_its_way(child));
+        assert_eq!(hal.session_view(child).map(|v| (v.live.state(), v.windows.len())), Some((session_state::ENDED, 0)));
+        let mut store = EventStore::new(child, 64, 1 << 16);
+        let mut out = store.buf();
+        assert_eq!(hal.pump(0, &mut out), 1);
+        assert!(!hal.quit_on_its_way(child) && hal.session_view(child).is_none());
+    }
+
+    /// A renderer with one audio slot per session, and an audio callback the test holds up.
+    #[derive(Clone, Default)]
+    struct Sound {
+        slots: Arc<Mutex<FastMap<u32, Arc<media::EntrySlot>>>>,
+        changed: Arc<AtomicUsize>,
+    }
+
+    impl Backend for Sound {
+        fn info(&self) -> HalInfo { HalInfo { backend: backend_id::NVCHANNEL, ..Default::default() } }
+        fn submit(&mut self, world: &mut World, sid: u32, view: &CmdView) {
+            for cmd in view.cmds {
+                let (entry, ctx) = match cmd.decode(view.arena) {
+                    Some(HalCmd::AudioEntry { entry, ctx, .. }) => (entry, ctx),
+                    Some(stop @ HalCmd::DomainStop { .. }) => { backend::exec::domain_control(world, sid, stop); continue }
+                    _ => continue,
+                };
+                let slot = lock(&self.slots).entry(sid).or_default().clone();
+                let s = world.session_mut(sid).unwrap();
+                s.entry_changes.push(slot.begin_replace(media::AudioEntry::registered(entry, ctx)));
+                self.changed.fetch_add(1, Ordering::Release);
+            }
+        }
+        fn step(&mut self, _: &mut World, _: u32) {}
+        fn next_due(&self, _: &World, _: u32) -> Option<u64> { None }
+        fn session_closed(&mut self, world: &mut World, sid: u32) {
+            if let Some(slot) = lock(&self.slots).remove(&sid) { world.entry_changes.push(slot.begin_replace(None)); }
+            self.changed.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    /// What the callback is registered with: it enters, waits for `go` and calls the HAL.
+    struct Callback {
+        hal: Arc<Hal>,
+        entered: mpsc::Sender<()>,
+        go: mpsc::Receiver<()>,
+        ended: Arc<AtomicBool>,
+    }
+
+    extern "C" fn calls_the_hal(ctx: *mut std::ffi::c_void, _: *mut media::AudioBlock) {
+        // SAFETY: `sounding` registers a `Callback` that outlives its audio thread
+        let c = unsafe { &*(ctx as *const Callback) };
+        c.entered.send(()).unwrap();
+        c.go.recv_timeout(Duration::from_secs(10)).unwrap();
+        c.hal.now();
+        c.ended.store(true, Ordering::Release);
+    }
+
+    /// Runs `body` while a block of `sid` is inside its callback. `body` gets what lets the
+    /// callback go on, once the entry changes it causes have begun, and whether it ended.
+    fn sounding(hal: &Arc<Hal>, sound: &Sound, sid: u32, body: impl FnOnce(&dyn Fn(), &AtomicBool)) {
+        let (entered, inside) = mpsc::channel();
+        let (go, wait) = mpsc::channel();
+        let ended = Arc::new(AtomicBool::new(false));
+        let callback = Callback { hal: hal.clone(), entered, go: wait, ended: ended.clone() };
+        let mut w = CmdWriter::new(sid);
+        w.audio_entry(media::audio_dir::OUTPUT, 0, calls_the_hal as *const () as u64, &callback as *const Callback as u64);
+        hal.submit(&w.buf());
+        let slot = lock(&sound.slots)[&sid].clone();
+        let begun = sound.changed.load(Ordering::Acquire);
+        std::thread::scope(|scope| {
+            scope.spawn(move || slot.with(|entry| {
+                entry.invoke(&mut media::AudioBlock {
+                    device: 1, sample_rate: 48_000.0, sample_time: 0.0, host_time: 0, rate_scalar: 1.0,
+                    has_time: 0, frames: 0, channels: 0, planes: std::ptr::null_mut(),
+                });
+            }));
+            inside.recv_timeout(Duration::from_secs(10)).unwrap();
+            body(&|| {
+                let limit = std::time::Instant::now() + Duration::from_secs(10);
+                while sound.changed.load(Ordering::Acquire) == begun {
+                    assert!(std::time::Instant::now() < limit, "the entry never changed");
+                    std::thread::yield_now();
+                }
+                go.send(()).unwrap();
+            }, &ended);
+        });
+        assert!(ended.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn an_audio_callback_that_calls_the_hal_never_stops_it() {
+        let (hal, sound) = (Hal::new(), Sound::default());
+        let backend = sound.clone();
+        hal.register_backend(backend_id::NVCHANNEL, Box::new(move |_| Ok(Box::new(backend.clone()))));
+        let sid = hal.open(&OpenReq { backend: backend_id::NVCHANNEL, ..Default::default() }).session;
+        sounding(&hal, &sound, sid, |go, ended| std::thread::scope(|scope| {
+            let hal = &hal;
+            scope.spawn(move || {
+                let mut w = CmdWriter::new(sid);
+                w.audio_entry(media::audio_dir::OUTPUT, 0, 0, 0);
+                hal.submit(&w.buf());
+                assert!(ended.load(Ordering::Acquire), "the app frees what its callback uses");
+            });
+            go();
+        }));
+        // and a session that closes, with the callback inside
+        sounding(&hal, &sound, sid, |go, ended| std::thread::scope(|scope| {
+            let hal = &hal;
+            scope.spawn(move || {
+                assert!(hal.close(sid));
+                assert!(ended.load(Ordering::Acquire));
+            });
+            go();
+        }));
+    }
+
+    #[test]
+    fn an_ended_domains_audio_is_retired_before_its_memory_goes() {
+        struct Host(mpsc::Sender<(u32, u32)>);
+        impl DomainHost for Host {
+            fn start(&self, _: DomainLaunch) -> Result<(), String> { Ok(()) }
+            fn stop(&self, domain: u32, mode: u32) { let _ = self.0.send((domain, mode)); }
+            fn relaunch(&self, _: DomainLaunch) -> Result<(), String> { Ok(()) }
+        }
+        let (hal, sound) = (Hal::new(), Sound::default());
+        let backend = sound.clone();
+        hal.register_backend(backend_id::NVCHANNEL, Box::new(move |_| Ok(Box::new(backend.clone()))));
+        let (stops, stopped) = mpsc::channel();
+        hal.set_domain_host(Arc::new(Host(stops)));
+        let req = OpenReq { backend: backend_id::NVCHANNEL, ..Default::default() };
+        let wm = hal.open_domain(&req, Caps { privileged: true }).session;
+        let child = hal.with_world(|w| w.start_domain(wm, 1, "app".into(), String::new()));
+        assert_eq!(hal.open_domain(&OpenReq { app_key: child.app_key, parent: wm, ..req }, Caps::default()).session, child.domain);
+        let child = child.domain;
+        sounding(&hal, &sound, child, |go, ended| {
+            let mut w = CmdWriter::new(wm);
+            w.domain_stop(child, domain_stop::KILL);
+            hal.submit(&w.buf());
+            assert!(!ended.load(Ordering::Acquire), "the window manager waits for no app's callback");
+            assert_eq!(stopped.recv_timeout(Duration::from_millis(50)), Err(mpsc::RecvTimeoutError::Timeout));
+            go();
+            assert_eq!(stopped.recv_timeout(Duration::from_secs(10)), Ok((child, domain_stop::KILL)));
+            assert!(ended.load(Ordering::Acquire));
+        });
+    }
+
+    #[test]
+    fn a_factory_may_open_a_session() {
+        let hal = Hal::new();
+        let req = OpenReq { backend: backend_id::NVCHANNEL, ..Default::default() };
+        let (own, (making, made), (go, wait)) = (Arc::downgrade(&hal), mpsc::channel(), mpsc::channel());
+        let wait = Mutex::new(wait);
+        hal.register_backend(backend_id::NVCHANNEL, Box::new(move |_| {
+            let hal = own.upgrade().unwrap();
+            assert_eq!(hal.open(&req).session, 0, "its own backend is the one it makes");
+            let sid = hal.open(&OpenReq { backend: backend_id::HEADLESS, app_key: 7, ..Default::default() }).session;
+            making.send(sid).unwrap();
+            lock(&wait).recv_timeout(Duration::from_secs(10)).unwrap();
+            Ok(Box::new(Sound::default()))
+        }));
+        std::thread::scope(|scope| {
+            let opened = scope.spawn(|| hal.open(&req).session);
+            let sid = made.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert_ne!(sid, 0);
+            // the HAL is anyone's while the factory runs
+            assert!(hal.state_now().is_some());
+            hal.submit(&CmdWriter::new(sid).buf());
+            go.send(()).unwrap();
+            assert_eq!(opened.join().unwrap(), 0, "the HAL keeps the one backend it has");
+        });
+        assert_eq!((hal.backend_inits(), hal.backend_info().map(|i| i.backend)), (1, Some(backend_id::HEADLESS)));
+    }
+
+    #[test]
+    fn a_font_open_never_reads_a_file_under_the_state() {
+        use font::FontSource;
+        const FONT: &str = "/a-virtual-folder/slow.ttf";
+        static FILE: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>> = Mutex::new(None);
+        set_virtual_reader(|path| (path == FONT).then(|| {
+            assert_eq!(HELD.get(), 0);
+            let (reads, go) = lock(&FILE).take().expect("one read for every open");
+            reads.send(()).unwrap();
+            go.recv_timeout(Duration::from_secs(10)).unwrap();
+            std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../widgets/resources/IBMPlexSans-Text.ttf"))
+        }));
+        let ((reads, reading), (go, wait)) = (mpsc::channel(), mpsc::channel());
+        *lock(&FILE) = Some((reads, wait));
+        let hal = Hal::new();
+        let open = |app_key| hal.open(&OpenReq { backend: backend_id::HEADLESS, app_key, ..Default::default() }).session;
+        let (a, b) = (open(1), open(2));
+        let ask = |sid| {
+            let mut w = CmdWriter::new(sid);
+            w.open_font(7, 0, &[], FontSource::Path(FONT));
+            w.request_glyphs(7, font::request_kind::SLUG, &[(40, 0.0)]);
+            hal.submit(&w.buf());
+        };
+        let answers = |sid| {
+            let (mut store, mut got) = (EventStore::new(sid, 64, 1 << 16), Vec::new());
+            let end = std::time::Instant::now() + Duration::from_secs(10);
+            while got.len() < 2 && std::time::Instant::now() < end {
+                let mut out = store.buf();
+                let n = hal.pump(20_000_000, &mut out);
+                got.extend(store.reader(n, out.arena_len).filter_map(|(_, e)| match e {
+                    HalEvent::FontOpened { font, status, .. } => Some((font, status)),
+                    HalEvent::GlyphsReady { font, count, .. } => Some((font, count)),
+                    _ => None,
+                }));
+            }
+            got
+        };
+        ask(a);
+        reading.recv_timeout(Duration::from_secs(10)).unwrap();
+        // the file is slow, and nobody waits for it
+        assert!(hal.state_now().is_some());
+        hal.submit(&CmdWriter::new(b).buf());
+        go.send(()).unwrap();
+        let opened = [(7, font::font_status::OPENED), (7, 1)];
+        assert_eq!(answers(a), opened, "the glyphs asked for with the open follow it");
+        ask(b);
+        assert_eq!(answers(b), opened, "the second open finds the font held");
+        let stats = hal.font_stats();
+        assert_eq!((stats.opens, stats.maps, stats.shared_opens), (2, 1, 1));
+    }
+
+    /// A reader has the lists when they change: the next release shows the change.
+    #[test]
+    fn a_reader_in_the_way_delays_the_board_by_one_release() {
+        let hal = Hal::new();
+        let read = hal.board.hold_sessions();
+        let sid = hal.open(&OpenReq { backend: backend_id::HEADLESS, ..Default::default() }).session;
+        drop(read);
+        assert!(hal.session_view(sid).is_none());
+        hal.now();
+        assert!(hal.session_view(sid).is_some());
+    }
+
+    #[test]
+    fn a_post_during_a_batch_is_applied_by_its_release() {
+        let (hal, parent, child, started, release) = busy();
+        while_a_batch_runs(&hal, child, &started, &release, || {
+            hal.inject(parent, RawEvent::mouse_move(Id::new(1, 1), 3.0, 4.0, 0.0, 0.0, 0));
+            hal.post(HostMsg::Close(child));
+            assert!(!hal.inbox.is_empty() && hal.session_view(child).is_some_and(|v| v.live.state() == session_state::OPEN));
+        });
+        assert!(hal.inbox.is_empty());
+        let ended = hal.session_view(child).map(|v| v.live.state());
+        assert_eq!(ended, Some(session_state::ENDED), "closed with no other call of the HAL");
+        let mut store = EventStore::new(parent, 64, 1 << 16);
+        let mut out = store.buf();
+        let n = hal.pump(0, &mut out);
+        assert!(store.reader(n, out.arena_len).any(|(_, e)| matches!(e, HalEvent::MouseMove { x: 3.0, y: 4.0, .. })));
+        // with the state free a post is applied when it returns
+        hal.post(HostMsg::Close(parent));
+        assert_eq!(hal.session_view(parent).map(|v| v.live.state()), Some(session_state::ENDED));
+    }
+
+    #[test]
+    fn a_domains_result_follows_its_progress() {
+        let (hal, parent, child, started, release) = busy();
+        let domain = hal.with_world(|w| w.start_domain(parent, 1, "app".into(), String::new())).domain;
+        let mut store = EventStore::new(parent, 64, 1 << 16);
+        let mut out = store.buf();
+        hal.pump(0, &mut out);
+        while_a_batch_runs(&hal, child, &started, &release, || {
+            for phase in 1..=3 { hal.report_domain(domain, domain_state::COMPILING, phase, 0.0, "load"); }
+            hal.report_domain(domain, domain_state::CRASHED, 0, 0.0, "no such app");
+            hal.report_domain(domain, domain_state::COMPILING, 9, 0.0, "late");
+        });
+        hal.report_domain(domain, domain_state::RUNNING, 9, 0.0, "later");
+        let n = hal.pump(0, &mut out);
+        let told: Vec<_> = store.reader(n, out.arena_len).filter_map(|(_, e)| match e {
+            HalEvent::DomainState { domain: d, state, phase, .. } if d == domain => Some((state, phase)),
+            _ => None,
+        }).collect();
+        assert_eq!(told.last(), Some(&(domain_state::CRASHED, 0)), "{told:?}");
+        assert!(told.iter().all(|&(_, phase)| phase <= 3), "{told:?}");
+        hal.with_world(|w| assert!(w.session(domain).is_none()));
+    }
+
+    #[test]
+    fn a_wait_for_the_state_counts_for_its_session_and_the_hold_names_its_call() {
+        const HOLD: Duration = Duration::from_millis(20);
+        let (hal, parent, child, ..) = busy();
+        let waited = |sid| hal.session_view(sid).unwrap().live.wait_ns();
+        hal.take_longest_hold();
+        assert_eq!((waited(parent), waited(child)), (0, 0));
+        let start = std::time::Instant::now();
+        // (on a busy machine the caller may come only after the release: hold it again)
+        for _ in 0..20 {
+            let (held, line) = (hal.state(), line!());
+            let calling = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                let (hal, calling) = (&hal, &calling);
+                scope.spawn(move || { calling.wait(); hal.submit(&CmdWriter::new(parent).buf()); });
+                calling.wait();
+                std::thread::sleep(HOLD);
+                drop(held);
+            });
+            let hold = hal.take_longest_hold().unwrap();
+            assert!(hold.ns >= HOLD.as_nanos() as u64);
+            assert_eq!((hold.site.file(), hold.site.line()), (file!(), line));
+            if waited(parent) > 0 { break; }
+        }
+        assert!(waited(parent) > 0 && waited(parent) <= start.elapsed().as_nanos() as u64);
+        assert_eq!(waited(child), 0);
+    }
+
+    /// Every interleaving of [`Hal::post`] and the holder's release, one shared step at a time.
+    mod model {
+        use std::collections::HashSet;
+
+        #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+        enum Step { Push, Look, TryLock, Apply, Unlock, Done }
+
+        #[derive(Clone, PartialEq, Eq, Hash, Debug)]
+        struct World { boxed: u8, applied: u8, held_by: Option<usize>, at: [Step; 3] }
+
+        /// The holder starts with the state held, the two posters with a message each.
+        fn start() -> World {
+            World { boxed: 0, applied: 0, held_by: Some(0), at: [Step::Apply, Step::Push, Step::Push] }
+        }
+
+        fn step(w: &World, who: usize, look_again: bool) -> World {
+            let mut w = w.clone();
+            w.at[who] = match w.at[who] {
+                Step::Push => { w.boxed += 1; Step::Look }
+                Step::Look => if w.boxed == 0 { Step::Done } else { Step::TryLock },
+                Step::TryLock => if w.held_by.is_some() { Step::Done } else { w.held_by = Some(who); Step::Apply },
+                Step::Apply => { w.applied += w.boxed; w.boxed = 0; Step::Unlock }
+                Step::Unlock => { assert_eq!(w.held_by.take(), Some(who)); if look_again { Step::Look } else { Step::Done } }
+                Step::Done => unreachable!(),
+            };
+            w
+        }
+
+        /// The end states with a message left behind.
+        fn lost(look_again: bool) -> usize {
+            let (mut seen, mut open, mut lost, mut ends) = (HashSet::new(), vec![start()], 0, 0);
+            while let Some(w) = open.pop() {
+                if !seen.insert(w.clone()) { continue; }
+                let running: Vec<_> = (0..3).filter(|&who| w.at[who] != Step::Done).collect();
+                if running.is_empty() {
+                    ends += 1;
+                    assert!(w.held_by.is_none());
+                    lost += usize::from(w.applied != 2 || w.boxed != 0);
+                }
+                open.extend(running.into_iter().map(|who| step(&w, who, look_again)));
+            }
+            assert!(ends > 0);
+            lost
+        }
+
+        #[test]
+        fn no_interleaving_of_posts_and_a_release_leaves_a_message_behind() {
+            assert_eq!(lost(true), 0);
+            assert_ne!(lost(false), 0, "the model finds what the look after the release is for");
+        }
+    }
+
+    /// The real thing: posters against holders, with nobody left to take the state afterwards.
+    #[test]
+    fn posts_under_contention_are_all_applied_once_and_in_order() {
+        const POSTERS: u32 = 4;
+        const EACH: u32 = 2_000;
+        let hal = Hal::new();
+        let parent = hal.open(&OpenReq { backend: backend_id::HEADLESS, ..Default::default() }).session;
+        let domains: Vec<u32> = (0..POSTERS).map(|n| hal.with_world(|w| w.start_domain(parent, n, String::new(), String::new())).domain).collect();
+        std::thread::scope(|scope| {
+            for &domain in &domains {
+                let hal = &hal;
+                scope.spawn(move || for phase in 1..=EACH { hal.report_domain(domain, domain_state::COMPILING, phase, 0.0, ""); });
+            }
+            scope.spawn(|| for _ in 0..EACH { hal.now(); });
+        });
+        assert!(hal.inbox.is_empty());
+        let world = &hal.state().world;
+        for &domain in &domains { assert_eq!(world.domain(domain).unwrap().phase, EACH); }
     }
 
     #[test]
@@ -977,12 +1805,20 @@ impl Hal {
         raise_open_file_limit();
         Arc::new_cyclic(|me| Hal {
             me: me.clone(),
-            state: Mutex::new(State { world: World::new(), backend: None, backend_inits: 0, exited: false }),
-            sig: Arc::new(Sig { signal: Mutex::new(Signal::default()), cv: Condvar::new() }),
+            state: Mutex::new(State { world: World::new(), backend: None, backend_inits: 0, exited: false, inventory: Arc::new([]), inventory_due: None }),
+            sig: Default::default(),
             next_req: AtomicU32::new(1),
             runners: Mutex::new(Default::default()),
             domain_host: Mutex::new(None),
             registered: Mutex::new(Vec::new()),
+            making: Default::default(),
+            made: Default::default(),
+            completions: Default::default(),
+            retiring: Default::default(),
+            inbox: Default::default(),
+            board: Default::default(),
+            longest_hold: Default::default(),
+            around: AroundHold { taken: |guard| guard.apply_posts(), released: state_released },
         })
     }
 
@@ -992,19 +1828,65 @@ impl Hal {
     }
 
     /// The state, held until the guard drops.
+    #[track_caller]
     pub(crate) fn state(&self) -> StateGuard<'_> {
-        StateGuard { guard: Some(lock(&self.state)), sig: &self.sig }
+        StateGuard::new(lock(&self.state), self)
+    }
+
+    /// [`Hal::state`] for a call of `session`'s: the time it waits counts as the session's
+    /// ([`LiveCounts::wait_ns`]).
+    #[track_caller]
+    fn state_for(&self, session: u32) -> StateGuard<'_> {
+        if let Some(guard) = self.state_now() { return guard; }
+        let t0 = std::time::Instant::now();
+        let guard = self.state();
+        if let Some(s) = guard.world.session(session) { s.published.live.waited(t0.elapsed()); }
+        guard
+    }
+
+    /// The state, if nobody holds it.
+    #[track_caller]
+    fn state_now(&self) -> Option<StateGuard<'_>> {
+        match self.state.try_lock() {
+            Ok(g) => Some(StateGuard::new(g, self)),
+            Err(std::sync::TryLockError::Poisoned(e)) => Some(StateGuard::new(e.into_inner(), self)),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
+    }
+
+    /// Tells the HAL something and never waits for it: applied now when the state is free, else by
+    /// who holds it, before it is free for anyone else. One thread's messages are applied in their
+    /// order, and a thread that takes the state finds all it posted applied.
+    pub fn post(&self, msg: HostMsg) {
+        // (the message, and what applying the others makes, outlive a poster that is a program)
+        let _host = relax_api::host_op();
+        self.inbox.push(msg);
+        self.drain_if_free(After::default());
+    }
+
+    /// Applies what was posted, unless the state is held: then its release does. The poster puts
+    /// its message in the box and then looks at the lock; the holder lets go of the lock and then
+    /// looks in the box (here). In the one order of those four steps at least one finds the
+    /// other's, so no message stays behind.
+    ///
+    /// `after` is what the operation before left to do: it goes first, an app's start before the
+    /// stop that was posted meanwhile.
+    fn drain_if_free(&self, mut after: After) {
+        loop {
+            fence(Ordering::SeqCst);
+            if self.inbox.is_empty() { break; }
+            let Some(mut guard) = self.state_now() else { break };
+            guard.release();
+            after.append(std::mem::take(&mut guard.after));
+        }
+        self.deliver(after);
     }
 
     /// The state for `sid`'s pump, or None while another call holds it: the pump is then
     /// registered to look again when that call releases it.
+    #[track_caller]
     fn try_state(&self, sid: u32) -> Option<StateGuard<'_>> {
-        let held = |g| Some(StateGuard { guard: Some(g), sig: &self.sig });
-        match self.state.try_lock() {
-            Ok(g) => return held(g),
-            Err(std::sync::TryLockError::Poisoned(e)) => return held(e.into_inner()),
-            Err(std::sync::TryLockError::WouldBlock) => {}
-        }
+        if let Some(guard) = self.state_now() { return Some(guard); }
         {
             let mut sig = lock(&self.sig.signal);
             if !sig.contended.contains(&sid) {
@@ -1012,13 +1894,11 @@ impl Hal {
             }
         }
         // the holder may have released before this pump was registered
-        let g = match self.state.try_lock() {
-            Ok(g) => g,
-            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => return None,
-        };
-        lock(&self.sig.signal).contended.retain(|&id| id != sid);
-        held(g)
+        let guard = self.state_now()?;
+        // the host's registration is every host thread's ([`Hal::state_timeout`]): another may
+        // still wait on it
+        if sid != session::HOST { lock(&self.sig.signal).contended.retain(|&id| id != sid); }
+        Some(guard)
     }
 
     // ---- the four ops
@@ -1058,106 +1938,35 @@ impl Hal {
         let req = &req_val;
         let caps = if auxiliary { Caps::default() } else { caps };
         let refused = HalInfo { backend: backend_id::NONE, ..Default::default() };
+        // (what is made and not used ends after the state is free, and before the next open looks)
+        let mut making = Making::Idle;
+        let mut made = Unused(None);
         let mut guard = self.state();
-        let st = &mut *guard;
-        let sig = self.sig.clone();
-        #[allow(unused_variables)]
-        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || sig.notify_all(true));
-        // the window system's events are the news themselves: the pumps wake without a `Wake`
-        let sig = self.sig.clone();
-        #[allow(unused_variables)]
-        let notify: Arc<dyn Fn() + Send + Sync> = Arc::new(move || sig.notify_all(false));
-        // a GPU result is news for the session it belongs to, and a window frame also for the
-        // sessions that hear of that session's window frames
-        let sig = self.sig.clone();
-        let listeners = st.world.listeners.clone();
-        #[allow(unused_variables)]
-        let sessions: backend::SessionNotify = Arc::new(move |sid, window| {
-            if !window {
-                return sig.notify(&[sid]);
-            }
-            let l = lock(&listeners);
-            let mut ids = [sid; 3];
-            let mut n = 1;
-            for id in l.get(&sid).into_iter().flatten().take(2) {
-                ids[n] = *id;
-                n += 1;
-            }
-            sig.notify(&ids[..n]);
-        });
-        let make = |id: u32| -> Option<Box<dyn Backend>> {
-            match id {
-                #[cfg(makepad_os)]
-                backend_id::AUTO => {
-                    let registered = lock(&self.registered);
-                    let ctx = BackendCtx { flags: req.flags, wake: wake.clone(), notify: notify.clone(), sessions: sessions.clone() };
-                    for (reg_id, factory) in registered.iter() {
-                        match factory(&ctx) {
-                            Ok(b) => return Some(b),
-                            Err(e) => eprintln!("[hal] backend {reg_id}: {e}"),
-                        }
-                    }
-                    drop(registered);
-                    #[cfg(not(target_arch = "wasm32"))]
-                    { *backend::shell::snapshot() = backend::shell::Snapshot::new("headless", "no registered backend available".into()); }
-                    Some(Box::new(Headless::default()))
-                }
-                #[cfg(all(target_os = "linux", not(makepad_os)))]
-                backend_id::AUTO => match backend::linux::open(req.flags, wake.clone(), sessions.clone(), notify.clone()) {
-                    Ok(b) => Some(b),
-                    Err(e) => { eprintln!("[hal] {e}"); None }
-                },
-                #[cfg(all(target_os = "linux", not(makepad_os)))]
-                backend_id::GL => match backend::gl::GlBackend::new(req.flags, wake.clone(), notify.clone()) {
-                    Ok(gl) => Some(Box::new(gl)),
-                    Err(e) => {
-                        eprintln!("[hal-gl] {e}");
-                        if req.flags & open_flags::OFFSCREEN_WINDOWS == 0 { backend::linux::stop_main_loop(); }
-                        None
-                    }
-                },
-                backend_id::HEADLESS => {
-                    #[cfg(not(target_arch = "wasm32"))]
-                    { *backend::shell::snapshot() = backend::shell::Snapshot::new("headless", "headless backend requested".into()); }
-                    Some(Box::new(Headless::default()))
-                },
-                #[cfg(target_vendor = "apple")]
-                backend_id::METAL => backend::apple::Metal::new(req.flags, sessions.clone(), notify.clone()).map(|m| Box::new(m) as Box<dyn Backend>),
-                #[cfg(windows)]
-                backend_id::D3D11 => match backend::windows::D3d11::new(req.flags, wake.clone(), notify.clone()) {
-                    Ok(d) => Some(Box::new(d)),
-                    Err(e) => { eprintln!("[hal-d3d11] {e}"); None }
-                },
-                #[cfg(all(target_os = "linux", not(makepad_os)))]
-                backend_id::VULKAN => match backend::vulkan::Vulkan::new(req.flags, sessions.clone(), notify.clone()) {
-                    Ok(v) => Some(Box::new(v)),
-                    Err(e) => { eprintln!("[hal-vulkan] {e}"); None }
-                },
-                #[cfg(target_os = "android")]
-                // the Activity's events and frame callbacks make the pumps look (no `Wake` for every
-                // app); a GPU result its own session's
-                backend_id::AUTO | backend_id::VULKAN | backend_id::GL => match backend::android::open(id, req.flags, sessions.clone(), wake.clone(), notify.clone()) {
-                    Ok(b) => Some(b),
-                    Err(e) => { eprintln!("[hal-android] {e}"); None }
-                },
-                // a backend made outside this crate, by the id it was registered under
-                _ => {
-                    let registered = lock(&self.registered);
-                    let (_, factory) = registered.iter().find(|(known, _)| *known == id)?;
-                    let ctx = BackendCtx { flags: req.flags, wake: wake.clone(), notify: notify.clone(), sessions: sessions.clone() };
-                    match factory(&ctx) {
-                        Ok(b) => Some(b),
-                        Err(e) => { eprintln!("[hal] backend {id}: {e}"); None }
-                    }
-                }
-            }
+        // The window system's events are the news themselves: the pumps wake without a `Wake`.
+        // A GPU result is news for the session it belongs to, and a window frame also for the
+        // sessions that hear of that session's window frames.
+        let ctx = BackendCtx {
+            flags: req.flags,
+            wake: Doorbell::all(&self.sig, true),
+            notify: Doorbell::all(&self.sig, false),
+            sessions: SessionBells::new(&self.sig, &guard.world.listeners),
         };
+        if guard.backend.is_none() && !guard.exited {
+            drop(guard);
+            making = self.making(req.backend);
+            if matches!(making, Making::Refused) { return refused; }
+            // another open may have made it meanwhile
+            let wanted = { let st = self.state(); st.backend.is_none() && !st.exited };
+            if wanted { made.0 = self.make_backend(req.backend, &ctx); }
+            guard = self.state();
+        }
+        let st = &mut *guard;
         match &st.backend {
             // AUTO takes the backend the first open selected
             Some((id, _)) if *id != req.backend && req.backend != backend_id::AUTO => return refused,
             Some(_) => {}
             None if st.exited => return refused,
-            None => match make(req.backend) {
+            None => match made.0.take() {
                 Some(b) => {
                     // Linux names its shell in `connect`; offscreen (hidden) windows have no shell.
                     #[cfg(not(target_arch = "wasm32"))]
@@ -1174,16 +1983,18 @@ impl Hal {
                     st.world.surfaces = b.embedded_surfaces();
                     st.backend = Some((b.info().backend, b));
                     st.backend_inits += 1;
+                    st.inventory_due = None;
                     if GLOBAL.get().is_some_and(|hal| std::ptr::eq(&**hal, self)) { before_exit_at_exit(); }
                     // a remote headset slot's XR window events wake the pumps like the backend's
-                    xr_remote::set_wake(notify.clone());
+                    xr_remote::set_wake(ctx.notify.clone());
                 }
                 None => return refused,
             },
         }
+        drop(making);
         // the font service's workers wake the pumps when they have glyphs to deliver
         if st.world.font_notify.is_none() {
-            st.world.font_notify = Some(notify.clone());
+            st.world.font_notify = Some(ctx.notify.clone());
         }
         let mut info = backend_info_of(&*st.backend.as_ref().expect("backend").1);
         st.world.max_texture = info.max_texture;
@@ -1197,6 +2008,7 @@ impl Hal {
         // A child's pixel density belongs to its compositor, not its own DPI hint.
         info.dpi = if req.parent != 0 { parent_dpi.expect("parent checked") }
             else if req.dpi_hint > 0.0 { req.dpi_hint } else { parent_dpi.unwrap_or(info.dpi) };
+        let mut replaced = None;
         let id = if host_session {
             session::HOST
         } else if let Some(domain) = st.world.domain_waiting(req.app_key, req.parent) {
@@ -1207,8 +2019,9 @@ impl Hal {
         } else {
             // a relaunch of the same app: the old session goes first
             if let Some(old) = st.world.session_with_key(req.app_key) {
+                replaced = Some(old);
                 st.world.schedule_close(old, CloseAs::Quit);
-                for (closed, _) in Self::settle(st) {
+                for (closed, _) in self.settle(st) {
                     lock(&self.sig.signal).forget(closed);
                 }
             }
@@ -1217,6 +2030,10 @@ impl Hal {
         if let Some(s) = st.world.session_mut(id) {
             s.privileged = caps.privileged;
             s.auxiliary = auxiliary;
+        }
+        #[cfg(target_os = "macos")]
+        if info.backend == backend_id::METAL && req.flags & (open_flags::QUIET_CLOSE | open_flags::OFFSCREEN_WINDOWS) == open_flags::QUIET_CLOSE {
+            backend::apple::shell::Shared::global().set_quiet_close(id);
         }
         let backend = &mut st.backend.as_mut().expect("backend").1;
         backend.session_opened(&mut st.world, id);
@@ -1251,21 +2068,110 @@ impl Hal {
             }
         }
         self.finish(guard, &[id]);
+        // (the new app may not run while the old one's audio callback still does)
+        if let Some(old) = replaced { self.wait_retired(old); }
         info
+    }
+
+    fn factories(&self) -> Vec<(u32, Arc<BackendFactory>)> { lock(&self.registered).clone() }
+
+    /// Makes the backend an open names, with the state free. None says why not.
+    fn make_backend(&self, id: u32, ctx: &BackendCtx) -> Option<Box<dyn Backend>> {
+        may_wait();
+        match id {
+            #[cfg(makepad_os)]
+            backend_id::AUTO => {
+                for (reg_id, factory) in self.factories() {
+                    match factory(ctx) {
+                        Ok(b) => return Some(b),
+                        Err(e) => eprintln!("[hal] backend {reg_id}: {e}"),
+                    }
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                { *backend::shell::snapshot() = backend::shell::Snapshot::new("headless", "no registered backend available".into()); }
+                Some(Box::new(Headless::default()))
+            }
+            #[cfg(all(target_os = "linux", not(makepad_os)))]
+            backend_id::AUTO => match backend::linux::open(ctx.flags, ctx.wake.clone(), ctx.sessions.clone(), ctx.notify.clone()) {
+                Ok(b) => Some(b),
+                Err(e) => { eprintln!("[hal] {e}"); None }
+            },
+            #[cfg(all(target_os = "linux", not(makepad_os)))]
+            backend_id::GL => match backend::gl::GlBackend::new(ctx.flags, ctx.wake.clone(), ctx.notify.clone()) {
+                Ok(gl) => Some(Box::new(gl)),
+                Err(e) => {
+                    eprintln!("[hal-gl] {e}");
+                    if ctx.flags & open_flags::OFFSCREEN_WINDOWS == 0 { backend::linux::stop_main_loop(); }
+                    None
+                }
+            },
+            backend_id::HEADLESS => {
+                #[cfg(not(target_arch = "wasm32"))]
+                { *backend::shell::snapshot() = backend::shell::Snapshot::new("headless", "headless backend requested".into()); }
+                Some(Box::new(Headless::default()))
+            },
+            #[cfg(target_vendor = "apple")]
+            backend_id::METAL => backend::apple::Metal::new(ctx.flags, ctx.sessions.clone(), ctx.notify.clone()).map(|m| Box::new(m) as Box<dyn Backend>),
+            #[cfg(windows)]
+            backend_id::D3D11 => match backend::windows::D3d11::new(ctx.flags, ctx.wake.clone(), ctx.notify.clone()) {
+                Ok(d) => Some(Box::new(d)),
+                Err(e) => { eprintln!("[hal-d3d11] {e}"); None }
+            },
+            #[cfg(all(target_os = "linux", not(makepad_os)))]
+            backend_id::VULKAN => match backend::vulkan::Vulkan::new(ctx.flags, ctx.sessions.clone(), ctx.notify.clone()) {
+                Ok(v) => Some(Box::new(v)),
+                Err(e) => { eprintln!("[hal-vulkan] {e}"); None }
+            },
+            #[cfg(target_os = "android")]
+            // the Activity's events and frame callbacks make the pumps look (no `Wake` for every
+            // app); a GPU result its own session's
+            backend_id::AUTO | backend_id::VULKAN | backend_id::GL => match backend::android::open(id, ctx.flags, ctx.sessions.clone(), ctx.wake.clone(), ctx.notify.clone()) {
+                Ok(b) => Some(b),
+                Err(e) => { eprintln!("[hal-android] {e}"); None }
+            },
+            // a backend made outside this crate, by the id it was registered under
+            _ => {
+                let (_, factory) = self.factories().into_iter().find(|(known, _)| *known == id)?;
+                match factory(ctx) {
+                    Ok(b) => Some(b),
+                    Err(e) => { eprintln!("[hal] backend {id}: {e}"); None }
+                }
+            }
+        }
+    }
+
+    /// The right to make the backend, once nobody else does. A factory that opens a session gets
+    /// the headless backend only: any other is the one its thread is making.
+    fn making(&self, id: u32) -> Making<'_> {
+        let mut by = self.wait_made();
+        if by.is_some() { return if id == backend_id::HEADLESS { Making::Idle } else { Making::Refused }; }
+        *by = Some(this_thread());
+        Making::Held(self)
+    }
+
+    /// Waits until no other thread makes a backend.
+    fn wait_made(&self) -> MutexGuard<'_, Option<usize>> {
+        may_wait();
+        let me = this_thread();
+        let mut by = lock(&self.making);
+        while by.is_some_and(|by| by != me) { by = self.made.wait(by).unwrap_or_else(|e| e.into_inner()); }
+        by
     }
 
     /// Runs the queued closes, the backend first so it can free its side; returns (session,
     /// made again by a relaunch).
-    fn settle(st: &mut State) -> Vec<(u32, bool)> {
+    fn settle(&self, st: &mut State) -> Vec<(u32, bool)> {
         let mut closed = Vec::new();
         while let Some((id, how)) = st.world.pop_close() {
-            #[cfg(any(makepad_os, test))]
-            if let Some(host) = audio_host::registered() {
-                host.session_closed(id);
-            }
             if let Some((_, b)) = st.backend.as_mut() {
                 b.session_closed(&mut st.world, id);
             }
+            #[cfg(any(makepad_os, test))]
+            if let Some(host) = audio_host::registered() {
+                st.world.entry_changes.extend(host.session_closed(id));
+            }
+            lock(&self.retiring).extend(st.world.entry_changes.drain(..).map(|entry| (id, entry)));
+            self.end_completions(id);
             let relaunched = matches!(how, CloseAs::Relaunch);
             st.world.finish_close(id, how);
             closed.push((id, relaunched));
@@ -1273,17 +2179,35 @@ impl Hal {
         closed
     }
 
-    /// Ends an operation on the world: queued closes run, the sessions that got events are
-    /// woken, the host is asked for what the commands requested, finished automation runs report.
-    /// Nothing is held while the host is called.
+    /// Whether no block runs an audio entry of the closed `session` any more; the entries nothing
+    /// uses are let go. Never waits.
+    pub fn retired(&self, session: u32) -> bool {
+        let mut retiring = lock(&self.retiring);
+        retiring.retain_mut(|(_, entry)| !entry.try_finish());
+        !retiring.iter().any(|(id, _)| *id == session)
+    }
+
+    /// Waits until the audio entries of a closed session are done: what they use may then be
+    /// freed, down to their code. The one who frees it waits, never who holds the state: the block
+    /// that still runs may be calling the HAL. A block that never returns ends with its app's code,
+    /// so who ends the app does that first, or closes with [`Hal::begin_close`] and waits elsewhere.
+    pub fn wait_retired(&self, session: u32) {
+        may_wait();
+        while !self.retired(session) { std::thread::sleep(Duration::from_millis(1)); }
+    }
+
+    /// Ends an operation on the world and lets the state go ([`Hal::deliver`] does the rest).
     fn finish(&self, mut guard: StateGuard<'_>, notify: &[u32]) {
-        let st = &mut *guard;
-        let closed = Self::settle(st);
-        let mut targets = st.world.take_notified();
-        targets.extend_from_slice(notify);
-        let calls = st.world.take_host_calls();
-        drop(guard);
-        self.sig.notify(&targets);
+        guard.settle();
+        guard.after.notify.extend_from_slice(notify);
+    }
+
+    /// After an operation on the world, with the state free: the sessions that got events are
+    /// woken, the host is asked for what the commands requested, finished automation runs report.
+    fn deliver(&self, after: After) {
+        let After { due, notify, closed, calls } = after;
+        if !due { return; }
+        self.sig.notify(&notify);
         for (id, relaunched) in closed {
             #[cfg(any(target_os = "macos", all(target_os = "linux", not(makepad_os)), target_os = "windows"))]
             desktop_capture::session_closed(id);
@@ -1292,6 +2216,7 @@ impl Hal {
             }
             self.finish_runner(id);
         }
+        if calls.is_empty() { return; }
         // Stopping or relaunching an app waits for its threads and frees its heap: never on the caller's
         // thread (a window manager's render thread would stall for the whole teardown). Starts already
         // run on the host's loader threads.
@@ -1314,6 +2239,12 @@ impl Hal {
 
     fn run_host_calls(&self, calls: Vec<session::HostCall>) {
         for mut call in calls {
+            // the host frees the ended app's memory
+            match &call {
+                session::HostCall::Stop { domain, .. } => self.wait_retired(*domain),
+                session::HostCall::Relaunch(launch) => self.wait_retired(launch.domain),
+                session::HostCall::Start(_) => {}
+            }
             let host = lock(&self.domain_host).clone();
             if let session::HostCall::Relaunch(l) = &mut call {
                 if host.as_ref().is_some_and(|h| !h.can_reuse_domain(l.domain)) {
@@ -1361,30 +2292,21 @@ impl Hal {
     /// Registers a backend made outside this crate under `id`: an open that names `id` makes it
     /// with `make` (once: the Hal keeps one backend), and its `info().backend` answers `id`. A
     /// platform's own backend ids are never looked up here; registering an id again replaces
-    /// its factory for the opens that follow. The factory runs under the Hal's state lock: it
-    /// must not call [`Hal::open`] or `register_backend`.
+    /// its factory for the opens that follow. The factory runs with the Hal free: only other
+    /// opens wait for it. It may open a session itself, on the headless backend: that is then the
+    /// Hal's one backend, and what the factory made is dropped.
     pub fn register_backend(&self, id: u32, make: BackendFactory) {
         let mut registered = lock(&self.registered);
         registered.retain(|(known, _)| *known != id);
-        registered.push((id, make));
+        registered.push((id, Arc::new(make)));
     }
 
     /// The host reports a domain's progress (`domain_state::COMPILING` with a phase and percent),
     /// its crash or its exit; the parent hears `DomainState`. A crash or exit frees the session
-    /// (its windows leave the parent, children go with it). False for an unknown domain.
-    pub fn report_domain(&self, domain: u32, state: u32, phase: u32, pct: f32, msg: &str) -> bool {
-        let mut guard = self.state();
-        let st = &mut *guard;
-        if !st.world.report_domain(domain, state, phase, pct, msg) {
-            return false;
-        }
-        match state {
-            domain_state::CRASHED => st.world.schedule_close(domain, CloseAs::Crash(msg.to_string())),
-            domain_state::EXITED => st.world.schedule_close(domain, CloseAs::Exit(msg.to_string())),
-            _ => {}
-        }
-        self.finish(guard, &[]);
-        true
+    /// (its windows leave the parent, children go with it). A [`Hal::post`]: it never waits.
+    pub fn report_domain(&self, domain: u32, state: u32, phase: u32, pct: f32, msg: &str) {
+        let _host = relax_api::host_op();
+        self.post(HostMsg::Report { domain, state, phase, pct, msg: msg.to_string() });
     }
 
     /// How many backend instances this Hal has created (1 once opened, however many relaunches).
@@ -1395,12 +2317,30 @@ impl Hal {
     /// The backend this Hal runs (`backend_id`) and its shader dialect, once one is open.
     #[relax_api::relax_api(loader = "the loader's HAL: JIT code reads its backend from the answer of `makepad_hal::hal_open`")]
     pub fn backend_info(&self) -> Option<HalInfo> {
-        self.state().backend.as_ref().map(|(_, b)| backend_info_of(&**b))
+        let mut info = *self.board.inventory().first()?;
+        info.flags |= xr_remote::info_flags();
+        Some(info)
     }
 
-    /// Ready GPU adapters. Querying inventory never powers up a device.
-    pub fn adapter_infos(&self) -> Vec<HalInfo> {
-        self.state().backend.as_ref().map_or_else(Vec::new, |(_, b)| b.adapter_infos())
+    /// Ready GPU adapters, the backend's own first, as of the last second the HAL was used.
+    /// Querying inventory never powers up a device, and never waits for the HAL.
+    pub fn adapter_infos(&self) -> Arc<[HalInfo]> {
+        self.board.inventory()
+    }
+
+    /// The sessions, in ascending id order: a reader never waits for the HAL.
+    pub fn session_views(&self) -> Arc<[SessionView]> {
+        self.board.sessions()
+    }
+
+    /// One of [`Hal::session_views`].
+    pub fn session_view(&self, session: u32) -> Option<SessionView> {
+        self.board.session(session)
+    }
+
+    /// The longest the state was held since the last call, and by whom.
+    pub fn take_longest_hold(&self) -> Option<StateHold> {
+        self.longest_hold.take()
     }
 
     /// Executes a batch. The slices in `buf` are read during this call only.
@@ -1408,7 +2348,7 @@ impl Hal {
         let sid = buf.session;
         // SAFETY: the slices are borrowed for this call (hal_submit contract)
         let Some(view) = (unsafe { buf.view() }) else {
-            if let Some(s) = self.state().world.session_mut(sid) {
+            if let Some(s) = self.state_for(sid).world.session_mut(sid) {
                 s.stats.bad_bufs += 1;
             }
             return;
@@ -1416,14 +2356,14 @@ impl Hal {
         // the batch's long driver work (pipeline variants its frames use first) runs on this
         // session's thread before the batch, without the lock: only this session waits for it
         let ahead = {
-            let mut guard = self.state();
+            let mut guard = self.state_for(sid);
             let st = &mut *guard;
             st.backend.as_mut().and_then(|(_, b)| b.work_ahead(&st.world, sid, &view))
         };
         if let Some(work) = ahead {
             work();
         }
-        let mut guard = self.state();
+        let mut guard = self.state_for(sid);
         let st = &mut *guard;
         match st.world.session_mut(sid) {
             None => return,
@@ -1438,11 +2378,18 @@ impl Hal {
         b.submit(&mut st.world, sid, &view);
         // its windows may have changed: who hears of its window frames
         st.world.update_listeners(sid);
+        let (quit, entries) = st.world.session_mut(sid).map_or((false, Vec::new()), |s| (s.quit, std::mem::take(&mut s.entry_changes)));
         // `Quit` ends the session: the same free path as `close`
-        if st.world.session(sid).is_some_and(|s| s.quit) {
+        if quit {
             st.world.schedule_close(sid, CloseAs::Quit);
         }
         self.finish(guard, &[sid]);
+        // when this returns the caller may free what the audio entries it replaced use
+        if !entries.is_empty() {
+            may_wait();
+            for entry in entries { entry.finish(); }
+        }
+        if quit { self.wait_retired(sid); }
     }
 
     /// An automation run of the closed session ends here: its summary (what the HAL holds after
@@ -1472,6 +2419,8 @@ impl Hal {
             sig.counts.entry(sid).or_default().calls += 1;
             sig.cv(sid)
         };
+        // since when it finds the state held; a wait that ends with events held them up
+        let mut held_since: Option<std::time::Instant> = None;
         loop {
             let seen = lock(&self.sig.signal).ticks(sid);
             let Some(mut guard) = self.try_state(sid) else {
@@ -1484,7 +2433,7 @@ impl Hal {
                 };
                 if let Some(published) = published {
                     let woken = lock(&self.sig.signal).take_wake(sid);
-                    let mut q = session::lock_queue(&published);
+                    let mut q = published.queue();
                     if woken {
                         q.wake();
                     }
@@ -1493,14 +2442,17 @@ impl Hal {
                         return q.drain_into(out);
                     }
                 }
-                let wait = deadline.saturating_duration_since(std::time::Instant::now());
+                let now = std::time::Instant::now();
+                let wait = deadline.saturating_duration_since(now);
                 if wait.is_zero() {
                     out.arena_len = 0;
                     return 0;
                 }
+                held_since.get_or_insert(now);
                 self.wait_news(sid, &cv, seen, wait);
                 continue;
             };
+            let held = held_since.take().map(|since| since.elapsed());
             let wait = {
                 let st = &mut *guard;
                 if let Some((_, b)) = st.backend.as_mut() {
@@ -1560,9 +2512,10 @@ impl Hal {
                     s.events.set_time(now);
                     s.events.wake();
                 }
-                let mut q = session::lock_queue(&s.published);
+                let mut q = s.published.queue();
                 q.merge(&mut s.events);
                 if !q.is_empty() {
+                    if let Some(held) = held { s.published.live.waited(held); }
                     lock(&self.sig.signal).counts.entry(sid).or_default().delivered += 1;
                     return q.drain_into(out);
                 }
@@ -1589,6 +2542,7 @@ impl Hal {
     /// wake, an all-sessions look or the release of the state it found held end the wait early;
     /// a spurious condvar return waits on.
     fn wait_news(&self, sid: u32, cv: &Condvar, seen: Ticks, wait: Duration) {
+        crate::may_wait();
         let until = std::time::Instant::now() + wait;
         let mut sig = lock(&self.sig.signal);
         loop {
@@ -1656,42 +2610,53 @@ impl Hal {
         let backend = {
             let mut guard = self.state();
             guard.exited = true;
+            guard.inventory_due = None;
             guard.backend.take()
         };
+        // (an open that was making one finds that the process ends, and stops its threads)
+        drop(self.wait_made());
         // outside the state lock: a worker's last jobs may still deliver to the sessions
         if let Some((_, mut b)) = backend {
             b.before_exit();
+            self.end_all_completions();
             // the process ends: its GPU objects go with it (destroying them now would only be
             // more driver calls on the way out)
             std::mem::forget(b);
         }
     }
 
-    /// A quit request waits for `session`'s next pump (World::quit_on_its_way).
+    /// A quit request waits for `session`'s next pump: queued (a DomainStop, the system's quit,
+    /// automation), or the session ended under its app, which that pump tells it.
     pub fn quit_on_its_way(&self, session: u32) -> bool {
-        self.state().world.quit_on_its_way(session)
+        self.board.session(session).is_some_and(|s| s.live.quit())
     }
 
     /// Wakes one session's pump (a `Wake` event for it alone).
     pub fn wake_session(&self, session: u32) {
-        let mut s = lock(&self.sig.signal);
-        s.epoch += 1;
-        *s.wake_one.entry(session).or_default() += 1;
-        *s.per.entry(session).or_default() += 1;
-        if let Some(cv) = s.cvs.get(&session) {
-            cv.notify_all();
-        }
-        drop(s);
-        self.sig.cv.notify_all();
+        self.sig.wake_session(session)
     }
 
     /// The pixels of a window of the session as the GPU holds them now (the newest finished
     /// frame), for the host side: automation snapshots. `None` without a raster or a frame.
+    /// The HAL is free while this waits for the GPU: other sessions submit and pump on. The frames
+    /// it waited for are in the session's queue when it returns: its next pump delivers their
+    /// `FrameDone`, whoever holds the HAL then. `None` too when the renderer does not answer in
+    /// [`WINDOW_READ_LIMIT`].
     pub fn window_pixels(&self, session: u32, window: Option<Id>) -> Option<backend::Pixels> {
+        let read = {
+            let mut guard = self.state();
+            let st = &mut *guard;
+            let (_, b) = st.backend.as_mut()?;
+            b.begin_window_read(&mut st.world, session, window)?
+        };
+        let pixels = read.wait(WINDOW_READ_LIMIT);
         let mut guard = self.state();
         let st = &mut *guard;
-        let (_, b) = st.backend.as_mut()?;
-        b.window_pixels(&mut st.world, session, window)
+        if let Some((_, b)) = st.backend.as_mut() { b.deliver(&mut st.world); }
+        let notified = st.world.take_notified();
+        drop(guard);
+        self.sig.notify(&notified);
+        pixels
     }
 
     /// Capture on a host thread. Release the HAL before waiting for a GPU
@@ -1708,10 +2673,12 @@ impl Hal {
     }
 
     /// Read host metadata without waiting indefinitely behind a guest submit.
+    #[track_caller]
     pub fn read_world<R>(&self, timeout: Duration, f: impl FnOnce(&World) -> R) -> Option<R> {
         Some(f(&self.state_timeout(timeout)?.world))
     }
 
+    #[track_caller]
     fn state_timeout(&self, timeout: Duration) -> Option<StateGuard<'_>> {
         let start = std::time::Instant::now();
         loop {
@@ -1735,19 +2702,7 @@ impl Hal {
 
     /// Puts an event into the session's queue, as if the OS had delivered it.
     pub fn inject(&self, session: u32, e: RawEvent) {
-        {
-            let mut st = self.state();
-            // (a badge's press is the host session's, as the OS's would be)
-            if st.world.injected_on_badge(session, &e) {
-                drop(st);
-                self.sig.notify(&[session::HOST]);
-                return;
-            }
-            if let Some(s) = st.world.session_mut(session) {
-                s.events.push(e);
-            }
-        }
-        self.sig.notify(&[session]);
+        self.post(HostMsg::Input { session, event: e });
     }
 
     /// Sets a manual clock: HAL time stops following the real one until [`Hal::clock_real`].
@@ -1788,8 +2743,21 @@ impl Hal {
         let deadline = std::time::Instant::now() + timeout;
         loop {
             let seen = lock(&self.sig.signal).epoch;
-            if done(&self.state().world) {
-                return true;
+            {
+                let mut guard = self.state();
+                let st = &mut *guard;
+                if let Some((_, b)) = st.backend.as_mut() {
+                    b.deliver(&mut st.world);
+                }
+                let notified = st.world.take_notified();
+                let done = done(&st.world);
+                drop(guard);
+                if !notified.is_empty() {
+                    self.sig.notify(&notified);
+                }
+                if done {
+                    return true;
+                }
             }
             let left = deadline.saturating_duration_since(std::time::Instant::now());
             if left.is_zero() {
@@ -1815,13 +2783,6 @@ impl Hal {
 
     /// Asks the app: a `Query` event carrying `request`, answered by a `QueryReply` command.
     /// Returns the reply bytes, or `None` when the app did not answer within `timeout`.
-    /// A request for the session that wants no reply (`query` without the wait): it reaches the
-    /// session in order with the queries and events after it.
-    pub fn post(&self, session: u32, request: &[u8]) {
-        let req = self.next_req.fetch_add(1, Ordering::Relaxed);
-        self.with_events(session, |q| q.query(req, request));
-    }
-
     pub fn query(&self, session: u32, request: &[u8], timeout: Duration) -> Option<Vec<u8>> {
         let req = self.next_req.fetch_add(1, Ordering::Relaxed);
         self.with_events(session, |q| q.query(req, request));
@@ -1835,6 +2796,15 @@ impl Hal {
     /// Closes a session (frees what it owns, returns lent objects to the host, closes its
     /// children first).
     pub fn close(&self, session: u32) -> bool {
+        let closed = self.begin_close(session);
+        // (its caller may free what the session's audio entries use)
+        if closed { self.wait_retired(session); }
+        closed
+    }
+
+    /// [`Hal::close`] without its wait: no audio entry of the session is called from here on, and
+    /// what they use stays until the session is [`Hal::retired`].
+    pub fn begin_close(&self, session: u32) -> bool {
         let mut guard = self.state();
         let st = &mut *guard;
         if session == session::HOST || st.world.session(session).is_none_or(|s| s.closing) {
@@ -1847,6 +2817,7 @@ impl Hal {
 
     /// Runs `f` on the world (tests, the runner's queries), with every session's pending events
     /// in its queue ([`World::unpublish_all`]).
+    #[track_caller]
     pub fn with_world<R>(&self, f: impl FnOnce(&mut World) -> R) -> R {
         let mut st = self.state();
         st.world.unpublish_all();

@@ -36,6 +36,7 @@ use makepad_hal::{
 };
 use relax_attr::relax;
 use std::cell::RefCell;
+use crate::component_map::FastHashMap;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -45,6 +46,46 @@ impl From<UniformRange> for makepad_hal::Range {
 
 impl Default for UniformStream {
     fn default() -> Self { Self::new(256, 65_536) }
+}
+
+/// What the HAL holds for the objects of a pool, by pool slot: the pools hand out dense slots.
+struct SlotTable<T>(Vec<Option<T>>);
+
+impl<T> Default for SlotTable<T> {
+    fn default() -> Self { Self(Vec::new()) }
+}
+
+impl<T> SlotTable<T> {
+    #[inline]
+    fn get(&self, slot: usize) -> Option<&T> {
+        self.0.get(slot)?.as_ref()
+    }
+
+    #[inline]
+    fn get_mut(&mut self, slot: usize) -> Option<&mut T> {
+        self.0.get_mut(slot)?.as_mut()
+    }
+
+    #[inline]
+    fn insert(&mut self, slot: usize, rec: T) {
+        if slot >= self.0.len() {
+            self.0.resize_with(slot + 1, || None);
+        }
+        self.0[slot] = Some(rec);
+    }
+
+    #[inline]
+    fn remove(&mut self, slot: usize) -> Option<T> {
+        self.0.get_mut(slot)?.take()
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (usize, &T)> + '_ {
+        self.0.iter().enumerate().filter_map(|(slot, rec)| Some((slot, rec.as_ref()?)))
+    }
+
+    fn values_mut(&mut self) -> impl Iterator<Item = &mut T> + '_ {
+        self.0.iter_mut().flatten()
+    }
 }
 
 struct TexRec {
@@ -202,19 +243,19 @@ pub(crate) struct FrameBuilder {
     answered: bool,
     /// Window targets in the current batch, recorded during the existing pass walk.
     pub(crate) window_frames: Vec<Id>,
-    window_submitted: HashMap<Id, u64>,
-    window_completed: HashMap<Id, u64>,
+    window_submitted: FastHashMap<Id, u64>,
+    window_completed: FastHashMap<Id, u64>,
     /// Window frames (target, serial) handed to the HAL to present and not done yet, each with the
     /// live patches (`Cx::live_patches`) it was built with.
-    window_presenting: HashMap<(Id, u64), u64>,
+    window_presenting: FastHashMap<(Id, u64), u64>,
     /// Packet serial -> (window/repaint group, pass name, closes the presented frame).
-    pub(crate) timings: HashMap<u64, (u64, Rc<str>, bool)>,
+    pub(crate) timings: FastHashMap<u64, (u64, Rc<str>, bool)>,
     timing_names: HashSet<Rc<str>>,
     /// Packets painting a pass with GPU timing on, answered by their `FrameDone`.
     pub(crate) gpu_times: crate::draw_pass::PendingGpuTimes,
     pub(crate) info: HalInfo,
     strings: HashMap<String, StrId>,
-    live_names: HashMap<u64, StrId>,
+    live_names: FastHashMap<u64, StrId>,
     next_str: StrId,
     bufs: BufIds,
     regions: InstanceRegions,
@@ -225,14 +266,14 @@ pub(crate) struct FrameBuilder {
     inst_runs: Vec<Vec<(u64, Slice)>>,
     /// The slabs with rows in `inst_runs`, in the order first written.
     inst_run_slabs: Vec<u32>,
-    tex: HashMap<usize, TexRec>,
+    tex: SlotTable<TexRec>,
     /// pool slot -> (generation, surface): textures that show a surface the HAL lent (a child's window)
-    lent: HashMap<usize, (u64, Id)>,
+    lent: SlotTable<(u64, Id)>,
     /// the last HAL generation each texture slot used: a destroyed id's generation is stale for
     /// good, so every create of a slot (a new texture, a resize) takes the next one
-    tex_gen: HashMap<usize, u32>,
-    geo: HashMap<usize, GeoRec>,
-    ubuf: HashMap<usize, UbufRec>,
+    tex_gen: Vec<u32>,
+    geo: SlotTable<GeoRec>,
+    ubuf: SlotTable<UbufRec>,
     pipes: Vec<PipeRec>,
     pipes_pending: usize,
     pipe_by_hash: HashMap<u64, Vec<usize>>,
@@ -248,10 +289,12 @@ pub(crate) struct FrameBuilder {
     ranges: Vec<[u32; 2]>,
     /// the sampled texture ids of the draw being encoded (reused)
     tex_ids: Vec<Id>,
+    /// the storage buffer ids of the draw being encoded (reused)
+    storage_ids: Vec<Id>,
     /// the owner (string id) of the draw list being walked
     owner: StrId,
     /// recorded draw owners (widget uid or label key) already interned as strings
-    owner_names: HashMap<u64, StrId>,
+    owner_names: FastHashMap<u64, StrId>,
     /// the pass being built: its origin (logical px) and dpi, mapping instance rects to target
     /// pixels (`Draw::bounds`)
     pub(crate) pass_px: (f32, f32, f32),
@@ -557,7 +600,10 @@ impl FrameBuilder {
     }
 
     fn next_tex_id(&mut self, slot: usize) -> Id {
-        let gen = self.tex_gen.entry(slot).or_insert(0);
+        if slot >= self.tex_gen.len() {
+            self.tex_gen.resize(slot + 1, 0);
+        }
+        let gen = &mut self.tex_gen[slot];
         *gen += 1;
         Id::new(slot as u32, *gen)
     }
@@ -569,7 +615,7 @@ impl FrameBuilder {
 
     /// The pool texture a HAL texture id stands for, while it is the slot's current one.
     pub(crate) fn texture_pool_id(&self, id: Id) -> Option<TextureId> {
-        let rec = self.tex.get(&(id.index as usize)).filter(|r| r.id == id)?;
+        let rec = self.tex.get(id.index as usize).filter(|r| r.id == id)?;
         Some(TextureId::from_pool_slot(id.index as usize, rec.gen))
     }
 
@@ -577,7 +623,7 @@ impl FrameBuilder {
     /// frame, a camera frame): named once per pool texture, created by the media command that
     /// names it.
     pub(crate) fn external_texture(&mut self, slot: usize, gen: u64) -> Id {
-        if let Some(rec) = self.tex.get(&slot).filter(|r| r.gen == gen) {
+        if let Some(rec) = self.tex.get(slot).filter(|r| r.gen == gen) {
             return rec.id;
         }
         self.texture_destroy(slot);
@@ -588,7 +634,7 @@ impl FrameBuilder {
 
     /// The HAL id of a pool texture, while the HAL holds one for that generation.
     pub(crate) fn texture_hal_id(&self, slot: usize, gen: u64) -> Option<Id> {
-        self.tex.get(&slot).filter(|r| r.gen == gen).map(|r| r.id)
+        self.tex.get(slot).filter(|r| r.gen == gen).map(|r| r.id)
     }
 
     /// Resident publication bytes attributed to the draw list that first used the prefix.
@@ -613,14 +659,14 @@ impl FrameBuilder {
     }
 
     pub(crate) fn texture_shared(&mut self, id: Id, handle: u64) {
-        if let Some(rec) = self.tex.get_mut(&(id.index as usize)).filter(|r| r.id == id) {
+        if let Some(rec) = self.tex.get_mut(id.index as usize).filter(|r| r.id == id) {
             rec.shared = Some(handle);
         }
     }
 
     /// Frees the HAL texture of a pool slot, when it has one.
     pub(crate) fn texture_destroy(&mut self, slot: usize) {
-        if let Some(rec) = self.tex.remove(&slot) {
+        if let Some(rec) = self.tex.remove(slot) {
             self.w.texture_destroy(rec.id);
         }
     }
@@ -707,7 +753,7 @@ impl FrameBuilder {
 
     /// Frees the HAL buffers of a geometry slot.
     fn geometry_destroy(&mut self, slot: usize) {
-        if let Some(rec) = self.geo.remove(&slot) {
+        if let Some(rec) = self.geo.remove(slot) {
             for id in [rec.vb, rec.ib].into_iter().filter(|i| !i.is_none()) {
                 self.buffer_destroy(id);
             }
@@ -764,11 +810,11 @@ impl FrameBuilder {
             pending += usize::from(!pipe.ready && !pipe.failed);
         }
         self.pipes_pending = pending;
-        let slots: Vec<usize> = self.tex.iter().filter(|(slot, r)| reupload(**slot, r.gen)).map(|(slot, _)| *slot).collect();
+        let slots: Vec<usize> = self.tex.iter().filter(|(slot, r)| reupload(*slot, r.gen)).map(|(slot, _)| slot).collect();
         for slot in slots {
             self.texture_destroy(slot);
         }
-        let geo: Vec<usize> = self.geo.keys().copied().collect();
+        let geo: Vec<usize> = self.geo.iter().map(|(slot, _)| slot).collect();
         for slot in geo {
             self.geometry_destroy(slot);
         }
@@ -970,7 +1016,7 @@ impl FrameBuilder {
 
     /// The HAL surface a texture shows when the HAL lent it, as one number.
     pub(crate) fn lent_surface(&self, id: TextureId) -> Option<u64> {
-        let (_, surface) = self.lent.get(&id.0).filter(|(gen, _)| *gen == id.generation())?;
+        let (_, surface) = self.lent.get(id.0).filter(|(gen, _)| *gen == id.generation())?;
         Some((surface.index as u64) << 32 | surface.gen as u64)
     }
 
@@ -1072,6 +1118,7 @@ fn pipeline_color_format(f: DrawShaderColorFormat) -> u32 {
         DrawShaderColorFormat::Rgba16F => format::RGBA16F,
         DrawShaderColorFormat::Rgba32F => format::RGBA32F,
         DrawShaderColorFormat::Rf16 => format::R16F,
+        DrawShaderColorFormat::Rgf16 => format::RG16F,
         DrawShaderColorFormat::Ru8 => format::R8,
     }
 }
@@ -1210,7 +1257,7 @@ impl Cx {
     /// Export result for this texture generation (macOS: an IOSurface ID).
     pub fn shared_texture_handle(&self, texture: &Texture) -> Option<u64> {
         let id = texture.texture_id();
-        self.hal.frames.tex.get(&id.0).filter(|r| r.gen == id.generation()).and_then(|r| r.shared)
+        self.hal.frames.tex.get(id.0).filter(|r| r.gen == id.generation()).and_then(|r| r.shared)
     }
 
     // ------------------------------------------------------------------ textures
@@ -1219,9 +1266,9 @@ impl Cx {
     /// one command per edit. Large boxes split on plane or row boundaries.
     fn fb_volume_texture(&mut self, fb: &mut FrameBuilder, id: TextureId) -> Id {
         let slot = id.0;
-        let known = fb.tex.get(&slot).is_some_and(|rec| rec.gen == id.generation());
+        let known = fb.texture_hal_id(slot, id.generation());
         let texture = &mut self.textures[id];
-        if known && texture.updated().is_empty() { return fb.tex[&slot].id; }
+        if let Some(hal_id) = known.filter(|_| texture.updated().is_empty()) { return hal_id; }
         let reallocated = texture.alloc_vec();
         let TextureFormat::VecVolume(volume) = &mut texture.format else { unreachable!() };
         let desc = volume.desc;
@@ -1234,12 +1281,14 @@ impl Cx {
             fb.gap("this device cannot sample the requested 3D texture");
             return Id::NONE;
         }
-        if reallocated || !known {
-            fb.texture_create(slot, id.generation(), usage::SAMPLED | usage::VOLUME, fmt,
-                width as usize, height as usize, depth as usize, 1, &texture.origin);
-            volume.mark_full();
-        }
-        let hal_id = fb.tex[&slot].id;
+        let hal_id = match known {
+            Some(hal_id) if !reallocated => hal_id,
+            _ => {
+                volume.mark_full();
+                fb.texture_create(slot, id.generation(), usage::SAMPLED | usage::VOLUME, fmt,
+                    width as usize, height as usize, depth as usize, 1, &texture.origin)
+            }
+        };
         let Some(bytes) = volume.data.as_deref() else { return hal_id };
         let bpp = desc.format.bytes();
         let mut uploaded = 0;
@@ -1296,11 +1345,11 @@ impl Cx {
         if let TextureFormat::VecVolume(_) = self.textures[id].format { return self.fb_volume_texture(fb, id); }
         let slot = id.0;
         let gen = id.generation();
-        let known = fb.tex.get(&slot).is_some_and(|r| r.gen == gen);
+        let known = fb.texture_hal_id(slot, gen);
         // a size change always arrives with new data: nothing pending on a texture the HAL holds
         // is the whole fast path
-        if known && self.textures[id].updated().is_empty() {
-            return fb.tex[&slot].id;
+        if let Some(hal_id) = known.filter(|_| self.textures[id].updated().is_empty()) {
+            return hal_id;
         }
         let reallocated = self.textures[id].alloc_vec();
         let Some(alloc) = self.textures[id].alloc.clone() else { return Id::NONE };
@@ -1330,14 +1379,12 @@ impl Cx {
             }
             _ => (1, 1),
         };
-        let mut fresh = false;
-        if reallocated || !known {
-            let origin = self.textures[id].origin.clone();
+        let held = known.filter(|_| !reallocated);
+        let fresh = held.is_none();
+        let hal_id = held.unwrap_or_else(|| {
             let array = if matches!(alloc.category, TextureCategory::VecArray(_)) { usage::ARRAY } else { 0 };
-            fb.texture_create(slot, gen, usage::SAMPLED | array, fmt, alloc.width, alloc.height, layers, mips, &origin);
-            fresh = true;
-        }
-        let hal_id = fb.tex[&slot].id;
+            fb.texture_create(slot, gen, usage::SAMPLED | array, fmt, alloc.width, alloc.height, layers, mips, &self.textures[id].origin)
+        });
         // data still taken (`take_vec_*` without a `put_back`): the update stays pending
         if vec_image(&self.textures[id].format).is_none() {
             return hal_id;
@@ -1488,19 +1535,17 @@ impl Cx {
         if tex.transient {
             flags |= usage::TRANSIENT;
         }
-        let known = fb.tex.get(&slot).is_some_and(|r| r.gen == gen && r.layers == layers);
-        if changed || !known {
-            let origin = tex.origin.clone();
-            fb.texture_create(slot, gen, flags, fmt, alloc.width, alloc.height, layers, mips, &origin);
+        match fb.tex.get(slot) {
+            Some(rec) if !changed && rec.gen == gen && rec.layers == layers => rec.id,
+            _ => fb.texture_create(slot, gen, flags, fmt, alloc.width, alloc.height, layers, mips, &tex.origin),
         }
-        fb.tex[&slot].id
     }
 
     /// The HAL texture a draw samples: a vec texture is brought up to date; a render target is
     /// there once its pass created it; what the HAL cannot hold samples as the fallback (`NONE`).
     pub(crate) fn fb_sampled(&mut self, fb: &mut FrameBuilder, id: TextureId) -> Id {
         // a surface lent by a child domain: the HAL's id as it is (it skips the draw once the child's window is gone)
-        if let Some((gen, surface)) = fb.lent.get(&id.0) {
+        if let Some((gen, surface)) = fb.lent.get(id.0) {
             if *gen == id.generation() {
                 return *surface;
             }
@@ -1513,17 +1558,11 @@ impl Cx {
             return self.fb_vec_texture(fb, id);
         }
         if format.is_render() || format.is_depth() {
-            return match fb.tex.get(&id.0) {
-                Some(rec) if rec.gen == id.generation() => rec.id,
-                _ => Id::NONE,
-            };
+            return fb.texture_hal_id(id.0, id.generation()).unwrap_or(Id::NONE);
         }
         if format.is_video() || format.is_shared() {
             // the media module fills it: not named yet = no frame yet
-            return match fb.tex.get(&id.0) {
-                Some(rec) if rec.gen == id.generation() => rec.id,
-                _ => Id::NONE,
-            };
+            return fb.texture_hal_id(id.0, id.generation()).unwrap_or(Id::NONE);
         }
         Id::NONE
     }
@@ -1534,13 +1573,22 @@ impl Cx {
     fn fb_geometry(&mut self, fb: &mut FrameBuilder, gid: GeometryId) -> Option<(Id, Id, bool)> {
         let slot = gid.slot_index();
         let gen = gid.generation();
-        if fb.geo.get(&slot).is_some_and(|r| r.gen != gen) {
+        let g = &mut self.geometries[gid];
+        if !g.dirty_vertices && g.dirty_vertex_ranges.is_empty() && !g.dirty_indices && g.dirty_index_ranges.is_empty() {
+            // resident and unchanged: what most draws find
+            if let Some(r) = fb.geo.get(slot).filter(|r| {
+                r.gen == gen && !r.vb.is_none() && !r.ib.is_none()
+                    && (g.vertices.is_empty() || g.vertices.byte_len() as u64 == r.vb_bytes)
+            }) {
+                g.dirty = false;
+                return Some((r.vb, r.ib, g.index_width == 4));
+            }
+        }
+        if fb.geo.get(slot).is_some_and(|r| r.gen != gen) {
             fb.geometry_destroy(slot);
         }
-        let attr = fb.attr(&self.geometries[gid].origin, 0);
-        let rec = fb.geo.entry(slot).or_insert(GeoRec { gen, vb: Id::NONE, ib: Id::NONE, vb_bytes: 0, ib_bytes: 0 });
-        let (mut vb, mut ib, mut vb_bytes, mut ib_bytes) = (rec.vb, rec.ib, rec.vb_bytes, rec.ib_bytes);
-        let g = &mut self.geometries[gid];
+        let GeoRec { mut vb, mut ib, mut vb_bytes, mut ib_bytes, .. } =
+            fb.geo.remove(slot).unwrap_or(GeoRec { gen, vb: Id::NONE, ib: Id::NONE, vb_bytes: 0, ib_bytes: 0 });
         if g.dirty_vertices || vb.is_none() || (!g.vertices.is_empty() && g.vertices.byte_len() as u64 != vb_bytes) {
             g.dirty_vertex_ranges.clear();
             let bytes = g.vertices.as_bytes();
@@ -1552,6 +1600,7 @@ impl Cx {
                     if !vb.is_none() {
                         fb.buffer_destroy(vb);
                     }
+                    let attr = fb.attr(&g.origin, 0);
                     vb = fb.buffer_create(makepad_hal::buffer_kind::VERTEX, bytes.len() as u64, attr);
                     vb_bytes = bytes.len() as u64;
                 }
@@ -1573,6 +1622,7 @@ impl Cx {
             }
         }
         if g.dirty_indices || ib.is_none() {
+            g.dirty_index_ranges.clear();
             let bytes = g.indices.as_bytes();
             if bytes.is_empty() {
                 g.dirty_indices = false;
@@ -1582,6 +1632,7 @@ impl Cx {
                     if !ib.is_none() {
                         fb.buffer_destroy(ib);
                     }
+                    let attr = fb.attr(&g.origin, 0);
                     ib = fb.buffer_create(makepad_hal::buffer_kind::INDEX, bytes.len() as u64, attr);
                     ib_bytes = bytes.len() as u64;
                 }
@@ -1590,11 +1641,17 @@ impl Cx {
                 fb.stats.bytes_uploaded += bytes.len() as u64;
                 g.dirty_indices = false;
             }
+        } else {
+            for range in g.dirty_index_ranges.drain(..) {
+                let Some(bytes) = g.indices.as_bytes().get(range.clone()) else { continue };
+                // SAFETY: Geometry staging remains live and immutable through submit.
+                unsafe { fb.w.buffer_update_borrowed(ib, range.start as u64, bytes) };
+                fb.stats.bytes_uploaded += bytes.len() as u64;
+            }
         }
         g.dirty = g.dirty_vertices || !g.dirty_vertex_ranges.is_empty() || g.dirty_indices;
         let u32_indices = g.index_width == 4;
-        let rec = fb.geo.get_mut(&slot).expect("inserted above");
-        (rec.vb, rec.ib, rec.vb_bytes, rec.ib_bytes) = (vb, ib, vb_bytes, ib_bytes);
+        fb.geo.insert(slot, GeoRec { gen, vb, ib, vb_bytes, ib_bytes });
         (!vb.is_none() && !ib.is_none() && !g.dirty).then_some((vb, ib, u32_indices))
     }
 
@@ -1607,17 +1664,15 @@ impl Cx {
         if len == 0 {
             return Id::NONE;
         }
-        let stale = fb.ubuf.get(&slot).is_some_and(|r| r.bytes != len || r.slot_gen != slot_gen);
-        if stale {
-            let rec = fb.ubuf.remove(&slot).expect("checked");
-            fb.buffer_destroy(rec.id);
-        }
-        if !fb.ubuf.contains_key(&slot) {
+        if fb.ubuf.get(slot).is_none_or(|r| r.bytes != len || r.slot_gen != slot_gen) {
+            if let Some(rec) = fb.ubuf.remove(slot) {
+                fb.buffer_destroy(rec.id);
+            }
             let attr = fb.attr(&ub.origin, 0);
             let bid = fb.buffer_create(makepad_hal::buffer_kind::UNIFORM, len, attr);
             fb.ubuf.insert(slot, UbufRec { slot_gen, gen: 0, id: bid, bytes: len, uploaded: 0 });
         }
-        let rec = fb.ubuf.get_mut(&slot).expect("inserted");
+        let rec = fb.ubuf.get_mut(slot).expect("inserted");
         if rec.gen != gen || rec.uploaded == 0 {
             // SAFETY: Cx does not change it before the submit (module header)
             unsafe { fb.w.buffer_update_borrowed(rec.id, 0, &ub.data) };
@@ -2708,8 +2763,9 @@ impl Cx {
         if index32 {
             flags |= Draw::INDEX_U32;
         }
-        let storage: Vec<_> = sh.mapping.storage_buffers.iter().map(|binding| call.storage_buffers.iter().find(|b| b.0 == binding.name).map_or(Id::NONE, |b| b.1.hal_id())).collect();
-        let storage_buffers = fb.w.put_ids(&storage);
+        fb.storage_ids.clear();
+        fb.storage_ids.extend(sh.mapping.storage_buffers.iter().map(|binding| call.storage_buffers.iter().find(|b| b.0 == binding.name).map_or(Id::NONE, |b| b.1.hal_id())));
+        let storage_buffers = fb.w.put_ids(&fb.storage_ids);
         let list_uniforms = *list_uniforms.get_or_insert_with(|| {
             fb.uniforms.put_f32s(list.draw_list_uniforms.as_slice()).into()
         });
@@ -2869,7 +2925,7 @@ impl Cx {
             fb.post_submit_retired_geometries.push(slot);
         }
         while let Some(slot) = self.uniform_buffers.0.take_free_retirement() {
-            if let Some(rec) = fb.ubuf.remove(&slot) {
+            if let Some(rec) = fb.ubuf.remove(slot) {
                 fb.buffer_destroy(rec.id);
             }
             fb.post_submit_retired_ubufs.push(slot);

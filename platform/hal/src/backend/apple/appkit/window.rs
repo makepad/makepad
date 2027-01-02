@@ -64,6 +64,9 @@ pub struct Win {
     /// without either is AppKit's own, said in the log (close_why.rs)
     pub close_asked: Cell<bool>,
     pub close_sent: Cell<bool>,
+    /// The session it was made for or last lent to asked for `QUIET_CLOSE`. Kept when that
+    /// session hands it back: the host's close ends the same run.
+    pub quiet_close: Cell<bool>,
     effect_view: Cell<ObjcId>,
     /// the display link of the window and whether the app asked for a frame
     pub link: Cell<ObjcId>,
@@ -156,6 +159,7 @@ impl Win {
                 retired: Cell::new(false),
                 close_asked: Cell::new(false),
                 close_sent: Cell::new(false),
+                quiet_close: Cell::new(Shared::global().quiet_close(sid)),
                 effect_view: Cell::new(nil),
                 link: Cell::new(nil),
                 cv_link: Cell::new(std::ptr::null_mut()),
@@ -497,6 +501,9 @@ impl Win {
     pub fn lend(&self, sid: u32, id: Id) {
         let old_key = crate::a11y::window_key(self.sid.get(), self.id.get().index);
         self.sid.set(sid);
+        if sid != crate::session::HOST {
+            self.quiet_close.set(Shared::global().quiet_close(sid));
+        }
         self.id.set(id);
         super::a11y::drop_window(old_key);
         self.want_frame.set(false);
@@ -613,9 +620,12 @@ impl Win {
     }
 
     /// A close request (`by`: AppKit's `windowShouldClose:`, or the app's own request from its
-    /// drawn caption), said in the log with what AppKit handles then.
+    /// drawn caption), said in the log with what AppKit handles then
+    /// (unless the window is `quiet_close`).
     fn ask_close(&self, by: &str) -> bool {
-        eprintln!("makepad-hal: window {} asked to close ({by}): {}", self.id.get().index, super::close_why::cause());
+        if !self.quiet_close.get() || super::log_enabled() {
+            eprintln!("makepad-hal: window {} asked to close ({by}): {}", self.id.get().index, super::close_why::cause());
+        }
         self.close_asked.set(true);
         app::note_exit_requested();
         self.push(|q| q.close_requested(self.id.get()));

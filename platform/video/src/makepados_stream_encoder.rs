@@ -48,6 +48,25 @@ impl SurfaceTicket {
     }
 }
 
+/// How long an encode waits for the frame's GPU work.
+#[cfg(any(makepad_os, test))]
+const COMPLETION_WAIT: Duration = Duration::from_secs(2);
+
+/// Whether the frame's GPU work is done within `limit`. A GPU still busy then is late, not
+/// broken: the picture is left out and the stream goes on. Only failed work is an error.
+#[cfg(any(makepad_os, test))]
+pub(crate) fn completed(ready: &GpuCompletion, limit: Duration) -> Result<bool, VideoFileError> {
+    let answer = match ready.wait(limit) {
+        Ok(()) => Some(Ok(())),
+        Err(_) => ready.poll(),
+    };
+    match answer {
+        Some(Ok(())) => Ok(true),
+        Some(Err(e)) => Err(VideoFileError::new(format!("MakepadOS frame completion: {e}"))),
+        None => Ok(false),
+    }
+}
+
 #[cfg(any(makepad_os, test))]
 type Submitted<T> = (T, Result<Option<SurfaceTicket>, VideoFileError>);
 
@@ -117,11 +136,6 @@ impl MakepadOsStreamEncoder {
             && surface.format == SurfaceFormat::Bgra8 && surface.size == [self.width, self.height]
     }
 
-    fn check_completion(&self, ready: &GpuCompletion, gpu_fenced: bool) -> Result<(), VideoFileError> {
-        let result = if gpu_fenced { ready.poll().unwrap_or(Ok(())) } else { ready.wait(Duration::from_secs(2)) };
-        result.map_err(|e| VideoFileError::new(format!("MakepadOS frame completion: {e}")))
-    }
-
     /// A busy encoder keeps the keyframe request for the next successful submit.
     fn submit_surface(
         &mut self, surface: &SurfaceHandle, ready: &GpuCompletion, pts_100ns: i64, force_key: bool, kbps: u32,
@@ -129,7 +143,8 @@ impl MakepadOsStreamEncoder {
         let Some(caps) = self.host_surface_enc.as_ref().filter(|_| self.is_pipelined_surface(surface)) else {
             return Err(VideoFileError::new("MakepadOS surface has no GPU-fenced encoder"));
         };
-        self.check_completion(ready, true)?;
+        // The host fences the read itself: only failed work matters here.
+        completed(ready, Duration::ZERO)?;
         self.force_idr_hw |= force_key;
         if kbps != 0 { self.bitrate_kbps = kbps; }
         let Some(host) = crate::makepados_hwenc::submit_scanout(
@@ -224,7 +239,9 @@ impl StreamEncoderOs for MakepadOsStreamEncoder {
         {
             if let Some(caps) = self.host_surface_enc.as_ref().filter(|_| surface.kind == SurfaceKind::DirectScanout) {
                 let gpu_fenced = self.is_pipelined_surface(surface);
-                self.check_completion(ready, gpu_fenced)?;
+                // A picture left out keeps a keyframe request for the next one.
+                let limit = if gpu_fenced { Duration::ZERO } else { COMPLETION_WAIT };
+                if !completed(ready, limit)? && !gpu_fenced { return Ok(Vec::new()); }
                 let fmt = match surface.format {
                     SurfaceFormat::Bgra8 => crate::makepados_hwenc::FORMAT_BGRA8888,
                     SurfaceFormat::Nv12 => crate::makepados_hwenc::FORMAT_NV12,

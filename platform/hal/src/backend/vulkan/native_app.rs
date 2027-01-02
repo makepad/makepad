@@ -224,12 +224,11 @@ impl NativeApps {
     fn poll_releases(&mut self, gpu: &mut Vulkan) {
         self.releases.retain_mut(|release| {
             if release.completion.is_none() {
-                match gpu.frame_completion(release.id.session, Arc::new(|| {})) {
-                    Ok(completion) => release.completion = Some(completion),
-                    Err(error) => { eprintln!("[hal-wm] native release deferred: {error}"); return true; }
-                }
+                let (completion, reply) = crate::completion::CompletionReply::unrung();
+                gpu.frame_completion(release.id.session, reply);
+                release.completion = Some(completion);
             }
-            match release.completion.as_mut().and_then(|c| c.poll()) {
+            match release.completion.as_ref().and_then(|c| c.poll()) {
                 Some(Ok(fence)) => {
                     if transport::trace_enabled() { eprintln!("native-app release id={:?} buffer={} fence={}", release.id, release.buffer, fence.is_some()); }
                     transport::request(NativeAppRequest::Release { id: release.id, buffer: release.buffer, fence: fence.is_some() }, fence);

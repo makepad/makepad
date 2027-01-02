@@ -49,7 +49,7 @@ impl D3d11 {
             if super::win32::log_enabled() || t0.elapsed() > std::time::Duration::from_secs(2) {
                 eprintln!("[hal-d3d11] compiled `{name}` in {:.0} ms", t0.elapsed().as_secs_f64() * 1e3);
             }
-            let _ = state.set(result); wake();
+            let _ = state.set(result); wake.ring();
         });
         PipeStatus::Pending
     }

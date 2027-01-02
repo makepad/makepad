@@ -11,15 +11,44 @@ use crate::buffers::{id_at, pass_colors, read_ids, read_pairs, read_rects, CmdVi
 use crate::ledger::{Kind, Pool};
 use crate::session::{LentRef, Session, TextureObj, HOST};
 use crate::types::*;
+use smallvec::SmallVec;
 use std::sync::Arc;
+
+/// (offset, length) in the frame's uniform bytes of a pass's block, per view
+type PassBlocks = SmallVec<[(u32, u32); 2]>;
+/// Rects of a partial repaint
+pub(super) type Damage = SmallVec<[[i32; 4]; 4]>;
+
+/// A frame's vectors, emptied: the render thread hands back those of a frame it ran, and a next
+/// frame fills them.
+#[derive(Default)]
+pub(super) struct FrameVecs {
+    uniforms: Vec<u8>,
+    passes: Vec<PassJob>,
+    /// one per pass, the first pass's last
+    draws: Vec<Vec<DrawJob>>,
+}
+
+/// The emptied frames kept for the next: as many as are usually between the two threads.
+pub(super) const FRAME_VECS_KEPT: usize = 3;
+
+impl FrameVecs {
+    /// Empties a frame's vectors, dropping what its passes and draws held.
+    fn empty(&mut self) {
+        self.uniforms.clear();
+        for mut pass in self.passes.drain(..).rev() {
+            pass.draws.clear();
+            self.draws.push(pass.draws);
+        }
+    }
+}
 
 pub(super) struct FrameJob {
     pub token: Token,
     pub target: Id,
     pub kind: u32,
     pub frame: u64,
-    pub uniforms: Vec<u8>,
-    pub passes: Vec<PassJob>,
+    pub vecs: FrameVecs,
     /// the window whose surface shows the image, when it has one
     pub present: Option<((u32, Id), Arc<TexObj>)>,
     /// a window image was rendered (offscreen and embedded windows are done when rendered)
@@ -27,7 +56,7 @@ pub(super) struct FrameJob {
     /// answered when done (`FrameDone`); a badge layer's replay over a new frame is not
     pub answer: bool,
     /// what changed in the window's image since its last frame, or `None` for all of it
-    pub damage: Option<Vec<[i32; 4]>>,
+    pub damage: Option<Damage>,
 }
 
 pub(super) struct PassJob {
@@ -47,11 +76,11 @@ pub(super) struct PassJob {
     pub clear_stencil: u32,
     pub viewport: [i32; 4],
     /// the views side by side (`Pass::view_rects`), each the viewport of its draws; empty: one view
-    pub views: Vec<[i32; 4]>,
-    pub mips: Vec<Arc<TexObj>>,
+    pub views: SmallVec<[[i32; 4]; 2]>,
+    pub mips: SmallVec<[Arc<TexObj>; 1]>,
     pub draws: Vec<DrawJob>,
     /// a partial repaint: only these rects are cleared, and the draws are cut to them
-    pub damage: Option<Vec<[i32; 4]>>,
+    pub damage: Option<Damage>,
 }
 
 pub(super) struct DrawJob {
@@ -62,15 +91,15 @@ pub(super) struct DrawJob {
     pub index_u32: bool,
     pub index: [u32; 2],
     /// (binding, offset, length) in the frame's uniform bytes
-    pub blocks: Vec<(u32, u32, u32)>,
-    pub buffers: Vec<(u32, Arc<BufObj>)>,
-    pub textures: Vec<Option<Arc<TexObj>>>,
-    pub twins: Vec<Option<Arc<TexObj>>>,
+    pub blocks: SmallVec<[(u32, u32, u32); 4]>,
+    pub buffers: SmallVec<[(u32, Arc<BufObj>); 2]>,
+    pub textures: SmallVec<[Option<Arc<TexObj>>; 4]>,
+    pub twins: SmallVec<[Option<Arc<TexObj>>; 2]>,
     pub pick: Option<[u32; 2]>,
     /// Instance buffer and first row.
     pub instances: Option<(Arc<BufObj>, u32)>,
     pub stride: u32,
-    pub ranges: Vec<[u32; 2]>,
+    pub ranges: SmallVec<[[u32; 2]; 2]>,
     /// Some(bits) = blended with the pipeline_blend operation
     pub blend: Option<u32>,
     pub depth_write: bool,
@@ -80,9 +109,9 @@ pub(super) struct DrawJob {
     pub ext: Option<DrawExt>,
     /// (view, scissor) per draw call: the draw's scissor, in a partial repaint cut to each damaged
     /// rect it touches, or once per view of the pass clipped to that view's rect
-    pub scissors: Vec<(usize, [i32; 4])>,
+    pub scissors: SmallVec<[(usize, [i32; 4]); 2]>,
     /// the pass block's binding and, per view, its (offset, length) in the frame's uniform bytes
-    pub pass_block: Option<(u32, Vec<(u32, u32)>)>,
+    pub pass_block: Option<(u32, PassBlocks)>,
     pub draw_buffers: u32,
 }
 
@@ -267,18 +296,20 @@ impl GlBackend {
         let mut window_damage = None;
         let Some(stream) = exec::packet_uniforms(view, packet) else { s.bad(); return None };
         let align = self.info.effective_uniform_align() as usize;
-        let mut uniforms = stream.to_vec();
-        let Some(padded) = uniforms.len().checked_next_multiple_of(align) else { s.bad(); return None };
-        if padded > uniforms.len() { uniforms.resize(padded, 0); }
+        let Some(padded) = stream.len().checked_next_multiple_of(align) else { s.bad(); return None };
+        let mut vecs = self.frame_vecs.pop().unwrap_or_default();
+        vecs.uniforms.reserve(padded);
+        vecs.uniforms.extend_from_slice(stream);
+        vecs.uniforms.resize(padded, 0);
         let check = UniformCheck { stream, align, max_ubo: self.caps.max_ubo };
-        let mut passes = Vec::new();
         for pass in &view.passes[pr] {
             if pass.kind == pass_kind::COMPUTE { crate::compute::unsupported(); continue; }
             let draws = &view.draws[slice(pass.draws, view.draws.len()).unwrap()];
             let before = s.stats.skipped_draws;
             let missing = pick && draws.iter().any(|d| read_ids(view.arena, d.pick_tex).any(|t| self.pick_pending.contains(&(sid, t))));
             let mut failed = false;
-            match self.encode_pass(s, target, is_window, pick, pass, draws, view, &check, now, &mut deps) {
+            let prepared = vecs.draws.pop().unwrap_or_default();
+            match self.encode_pass(s, target, is_window, pick, pass, draws, view, &check, now, &mut deps, prepared) {
                 Ok((job, image)) => {
                     s.stats.passes += 1;
                     if image.is_some() {
@@ -286,7 +317,7 @@ impl GlBackend {
                         window_damage = if window_image.is_none() { job.damage.as_ref().map(|rects| rects.iter().copied().filter(|r| r[2] > 0 && r[3] > 0).collect()) } else { None };
                         window_image = image;
                     }
-                    passes.push(job);
+                    vecs.passes.push(job);
                 }
                 Err(e) => {
                     failed = true;
@@ -317,24 +348,25 @@ impl GlBackend {
             }
         }
         self.compose = None;
-        let job = FrameJob { token: Self::token(s), target, kind, frame: packet.frame, uniforms,
-            passes, present, window, answer: !replay, damage: window_damage };
+        let job = FrameJob { token: Self::token(s), target, kind, frame: packet.frame, vecs,
+            present, window, answer: !replay, damage: window_damage };
         self.queue.push(move |r| r.run_frame(job));
         Some(exec::SubmittedFrame { deps, window })
     }
 
     #[allow(clippy::too_many_arguments)]
     fn encode_pass(&mut self, s: &mut Session, target: Id, is_window: bool, pick: bool, pass: &Pass, draws: &[Draw], view: &CmdView,
-        check: &UniformCheck, now: u64, deps: &mut Vec<LentRef>) -> Result<(PassJob, Option<Arc<TexObj>>), String> {
+        check: &UniformCheck, now: u64, deps: &mut Vec<LentRef>, mut prepared: Vec<DrawJob>) -> Result<(PassJob, Option<Arc<TexObj>>), String> {
         let v = pass.viewport;
         if v.iter().any(|v| !v.is_finite() || *v < 0.0) || v[2] <= 0.0 || v[3] <= 0.0 {
             return Err("invalid pass viewport".into());
         }
         // the views side by side (`Pass::view_rects`): each draw runs once per view in this pass
-        let pviews = exec::pass_views(pass, view.arena, check.stream, check.align as u32).map_err(|e| format!("pass not drawn: {e}"))?;
+        let mut pviews = std::mem::take(&mut self.pass_views);
+        exec::pass_views_into(pass, view.arena, check.stream, check.align as u32, &mut pviews).map_err(|e| format!("pass not drawn: {e}"))?;
         let viewed = pass.view_rects.len != 0;
         let mut size = [(v[0] + v[2]).ceil() as u32, (v[1] + v[3]).ceil() as u32];
-        let mut colors: Vec<(usize, Arc<TexObj>)> = Vec::new();
+        let mut colors: SmallVec<[(usize, Arc<TexObj>); MAX_COLOR_ATTACHMENTS]> = SmallVec::new();
         let mut window = None;
         // whether the window renders into the image we keep for it from frame to frame
         let mut retained = false;
@@ -379,10 +411,10 @@ impl GlBackend {
             }
             s.ledger.touch(Kind::Texture, pass.depth.index, pass.depth.gen, s.frame, now);
         }
-        // each attachment at its level's size
-        let sizes: Vec<[u32; 2]> = colors.iter().map(|(i, c)| c.desc.mip_size(u32::from(slots[*i].mip)))
-            .chain(depth.iter().map(|d| d.desc.mip_size(u32::from(pass.depth_mip)))).collect();
-        let target_size = [sizes.iter().map(|a| a[0]).min().unwrap(), sizes.iter().map(|a| a[1]).min().unwrap()];
+        // the smallest of the attachments, each at its level's size
+        let target_size = colors.iter().map(|(i, c)| c.desc.mip_size(u32::from(slots[*i].mip)))
+            .chain(depth.iter().map(|d| d.desc.mip_size(u32::from(pass.depth_mip))))
+            .reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1])]).unwrap();
         if size[0] > target_size[0] || size[1] > target_size[1] {
             let id = slots.iter().map(|c| c.id).find(|id| !id.is_none()).unwrap_or(pass.depth);
             exec::clamped_pass(s, if id.is_none() { target } else { id }, size, target_size, pass.dpi);
@@ -393,7 +425,7 @@ impl GlBackend {
             && pass.damage_since != 0 && pass.damage.len <= 32
             && self.damage_base.get(&base).is_some_and(|(image, frame)| *frame == pass.damage_since && image.as_ptr() == Arc::as_ptr(&colors[0].1));
         // the damaged rects inside the target, an empty one kept in its place since the draws' masks count them
-        let damage: Option<Vec<[i32; 4]>> = partial.then(|| read_rects(view.arena, pass.damage).map(|[x, y, w, h]| {
+        let damage: Option<Damage> = partial.then(|| read_rects(view.arena, pass.damage).map(|[x, y, w, h]| {
             let x0 = x.max(0.0).min(target_size[0] as f32) as i32;
             let y0 = y.max(0.0).min(target_size[1] as f32) as i32;
             let x1 = (x + w).max(x0 as f32).min(target_size[0] as f32) as i32;
@@ -402,9 +434,8 @@ impl GlBackend {
         }).collect());
         let mask = damage.as_ref().map(|rects| rects.iter().enumerate().filter(|(_, r)| r[2] > 0 && r[3] > 0).fold(0u32, |m, (i, _)| m | 1 << i));
         let skipped_before = s.stats.skipped_draws;
-        let mut prepared = Vec::new();
         // the pass block per view, laid out once per declared size
-        let mut pass_sizes: Vec<(u32, Vec<(u32, u32)>)> = Vec::new();
+        let mut pass_sizes: SmallVec<[(u32, PassBlocks); 2]> = SmallVec::new();
         for (draw_idx, d) in draws.iter().enumerate() {
             let ext = crate::buffers::draw_ext_for(view.arena, pass.draw_exts, draw_idx as u32);
             let Some(cull) = Draw::cull_mode(d.flags) else {
@@ -437,7 +468,7 @@ impl GlBackend {
         if retained {
             if s.stats.skipped_draws == skipped_before { self.damage_base.insert(base, (Arc::downgrade(&colors[0].1), s.frame)); } else { self.damage_base.remove(&base); }
         }
-        let mips = if pick { Vec::new() } else { colors.iter().filter(|(i, c)| slots[*i].mip == 0 && c.desc.auto_mips()).map(|(_, c)| c.clone()).collect() };
+        let mips = if pick { SmallVec::new() } else { colors.iter().filter(|(i, c)| slots[*i].mip == 0 && c.desc.auto_mips()).map(|(_, c)| c.clone()).collect() };
         let mut attachments = [(0, 0, 0); MAX_COLOR_ATTACHMENTS + 1];
         let mut attachment_objs = [const { None }; MAX_COLOR_ATTACHMENTS + 1];
         let (mut uint_colors, mut sint_colors) = (0, 0);
@@ -453,16 +484,17 @@ impl GlBackend {
         if hosted {
             self.win.insert(s.id, target.index, Tex { gen: target.gen, obj: window.as_ref().unwrap().clone() });
         }
+        let views = if viewed { pviews.iter().map(|pv| { let r = pv.rect; [r[0] as i32, r[1] as i32, r[2].round() as i32, r[3].round() as i32] }).collect() } else { SmallVec::new() };
+        self.pass_views = pviews;
         Ok((PassJob { attachments, _attachment_objs: attachment_objs, uint_colors, sint_colors, depth_stencil,
             color_load: slots.map(|c| c.load), depth_load: pass.load[4], stencil_load: pass.effective_stencil_load(), clear: slots.map(|c| c.clear),
             clear_depth: pass.clear_depth, clear_stencil: pass.clear_stencil,
             viewport: [v[0] as i32, v[1] as i32, v[2].round() as i32, v[3].round() as i32],
-            views: if viewed { pviews.iter().map(|pv| { let r = pv.rect; [r[0] as i32, r[1] as i32, r[2].round() as i32, r[3].round() as i32] }).collect() } else { Vec::new() },
-            mips, draws: prepared, damage }, window))
+            views, mips, draws: prepared, damage }, window))
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn prepare(&mut self, s: &mut Session, pass: &Pass, pviews: &[exec::PassView], pass_sizes: &mut Vec<(u32, Vec<(u32, u32)>)>, d: &Draw, ext: Option<DrawExt>, cull: CullMode, arena: &[u8], pick: bool, colors: &[(usize, Arc<TexObj>)], depth: &Option<Arc<TexObj>>,
+    fn prepare(&mut self, s: &mut Session, pass: &Pass, pviews: &[exec::PassView], pass_sizes: &mut SmallVec<[(u32, PassBlocks); 2]>, d: &Draw, ext: Option<DrawExt>, cull: CullMode, arena: &[u8], pick: bool, colors: &[(usize, Arc<TexObj>)], depth: &Option<Arc<TexObj>>,
         target_size: [u32; 2], damage: Option<(&[[i32; 4]], u32)>, check: &UniformCheck, now: u64, deps: &mut Vec<LentRef>) -> Result<Option<DrawJob>, String> {
         for id in read_ids(arena, d.tex).chain(read_ids(arena, d.pick_tex)) {
             match exec::lent_state(s, s.id, id) {
@@ -510,7 +542,7 @@ impl GlBackend {
         };
 
         // Each declared block must fit in its own padded stride.
-        let mut blocks = Vec::new();
+        let mut blocks = SmallVec::new();
         // the pass's: a block per view, laid out once for the pass at the size the program declares
         let mut pass_block = None;
         if let Some(Some(size)) = linked.block_sizes.get(pipeline_binding::PASS) {
@@ -529,7 +561,7 @@ impl GlBackend {
             blocks.push((binding as u32, at, len));
         }
         // the custom blocks follow the five above, in `Draw::ubufs` order
-        let mut buffers = Vec::new();
+        let mut buffers = SmallVec::new();
         for (slot, size) in linked.block_sizes.iter().skip(5).enumerate() {
             if size.is_none() { continue; }
             let id = if slot < 4 { d.ubufs[slot] } else { ext.map_or(Id::NONE, |e| id_at(arena, e.ubufs_extra, slot - 4)) };
@@ -537,7 +569,7 @@ impl GlBackend {
         }
 
         // instance ranges
-        let ranges: Vec<[u32; 2]> = if d.inst_ranges.len == 0 { vec![[0, d.inst.count]] } else { read_pairs(arena, d.inst_ranges).collect() };
+        let ranges: SmallVec<[[u32; 2]; 2]> = if d.inst_ranges.len == 0 { SmallVec::from_iter([[0, d.inst.count]]) } else { read_pairs(arena, d.inst_ranges).collect() };
         if d.inst_ranges.len != 0 && ranges.len() != d.inst_ranges.len as usize { return Err("malformed instance ranges".into()); }
         for [start, count] in &ranges {
             if start.checked_add(*count).is_none_or(|end| end > d.inst.count) { return Err("instance range exceeds the draw's instances".into()); }
@@ -545,7 +577,7 @@ impl GlBackend {
 
         // textures, by the shapes the pipeline declares; never an attachment of this pass
         let attached = |t: &Arc<TexObj>| colors.iter().any(|(_, c)| Arc::ptr_eq(c, t)) || depth.as_ref().is_some_and(|dt| Arc::ptr_eq(dt, t));
-        let mut textures = Vec::new();
+        let mut textures = SmallVec::new();
         for id in read_ids(arena, d.tex).take(program.texture_slots) {
             if id.is_none() { textures.push(None); continue; }
             let tex = match self.resolve(s, id) {
@@ -559,7 +591,7 @@ impl GlBackend {
             s.ledger.touch(Kind::Texture, id.index, id.gen, s.frame, now);
             textures.push(Some(tex));
         }
-        let mut twins = Vec::new();
+        let mut twins = SmallVec::new();
         let mut pick_words = None;
         if pick {
             let mut mask = 0u32;
@@ -611,7 +643,7 @@ impl GlBackend {
         // a partial repaint draws once into each damaged rect the draw touches; an empty scissor
         // draws nothing, which leaves the picture whole. A pass's views draw once per view, the
         // draw's scissor relative to the view's rect and clipped to it.
-        let scissors: Vec<(usize, [i32; 4])> = match damage {
+        let scissors: SmallVec<[(usize, [i32; 4]); 2]> = match damage {
             _ if pass.view_rects.len != 0 => pviews.iter().enumerate().filter_map(|(vi, pv)| {
                 let r = pv.rect;
                 let (x, y, w, h) = if d.scissor.iter().any(|n| n.is_nan()) { (r[0], r[1], r[2], r[3]) } else {
@@ -629,8 +661,8 @@ impl GlBackend {
                 let (x1, y1) = ((scissor[0] + scissor[2]).min(r[0] + r[2]), (scissor[1] + scissor[3]).min(r[1] + r[3]));
                 (x1 > x0 && y1 > y0).then_some((0, [x0, y0, x1 - x0, y1 - y0]))
             }).collect(),
-            None if scissor[2] > 0 && scissor[3] > 0 => vec![(0, scissor)],
-            None => Vec::new(),
+            None if scissor[2] > 0 && scissor[3] > 0 => SmallVec::from_iter([(0, scissor)]),
+            None => SmallVec::new(),
         };
 
         s.ledger.touch(Kind::Pipeline, d.pipeline.index, d.pipeline.gen, s.frame, now);
@@ -674,7 +706,7 @@ fn draw_buffer_list(mask: u32) -> ([GLenum; MAX_COLOR_ATTACHMENTS], i32) {
 }
 
 impl Renderer {
-    pub fn run_frame(&mut self, job: FrameJob) {
+    pub fn run_frame(&mut self, mut job: FrameJob) {
         let started = crate::clock_ns();
         self.binds = 0;
         // (a badge layer's replay is never answered, so nothing would read its time)
@@ -683,14 +715,14 @@ impl Renderer {
         unsafe {
             // fresh storage each frame: the driver keeps the previous frame's bytes for its draws
             (gl.glBindBuffer)(sys::UNIFORM_BUFFER, self.uniform_arena);
-            (gl.glBufferData)(sys::UNIFORM_BUFFER, job.uniforms.len() as isize, job.uniforms.as_ptr() as _, sys::STREAM_DRAW);
+            (gl.glBufferData)(sys::UNIFORM_BUFFER, job.vecs.uniforms.len() as isize, job.vecs.uniforms.as_ptr() as _, sys::STREAM_DRAW);
             (gl.glBindBuffer)(sys::UNIFORM_BUFFER, 0);
         }
-        let size = job.uniforms.len() as u64;
+        let size = job.vecs.uniforms.len() as u64;
         if self.arena_charge.as_ref().is_none_or(|(was, _)| *was != size) {
             self.arena_charge = Some((size, self.pools.charge(Pool::UploadArena, size)));
         }
-        for pass in &job.passes {
+        for pass in &job.vecs.passes {
             if let Err(e) = self.run_pass(pass) { eprintln!("[hal-gl] pass: {e}"); }
         }
         // the frame's own work, without the blit to the window and the swap
@@ -707,6 +739,9 @@ impl Renderer {
                 Err(e) => { eprintln!("[hal-gl] present: {e}"); window = false; }
             }
         }
+        // (more frames than are kept were on their way: these vectors go)
+        job.vecs.empty();
+        let _ = self.frame_vecs.push(job.vecs);
         let upload_ns = self.take_upload_ns(job.token.sid);
         if job.answer {
             self.after_gpu(Then::Frame { token: job.token, target: job.target, kind: job.kind, frame: job.frame, window, timing, binds: self.binds, cpu_ns, upload_ns });
@@ -978,7 +1013,7 @@ impl Renderer {
                 let (tex, format) = d.textures.get(b.slot).and_then(Option::as_ref)
                     .and_then(|t| self.textures.get(t.key as usize)).and_then(Option::as_ref)
                     .filter(|g| g.target == b.target && (shape != 3 || format::is_depth(g.desc.format)))
-                    .map_or((self.fallback[shape as usize], if shape >= 3 { format::DEPTH32F } else { format::RGBA8 }), |g| (g.name, g.desc.format));
+                    .map_or((self.fallback[shape as usize], if shape >= 3 { format::DEPTH32F } else { format::RGBA8 }), |g| (g.sample(), g.desc.format));
                 (gl.glActiveTexture)(sys::TEXTURE0 + b.unit);
                 (gl.glBindTexture)(b.target, tex);
                 self.binds += u64::from(tex != 0);
@@ -989,7 +1024,7 @@ impl Renderer {
             if let Some([id, mask]) = d.pick {
                 for b in &program.pick_bindings {
                     let tex = d.twins[b.twin_index].as_ref().and_then(|t| self.textures.get(t.key as usize))
-                        .and_then(Option::as_ref).map_or(self.fallback[0], |g| g.name);
+                        .and_then(Option::as_ref).map_or(self.fallback[0], |g| g.sample());
                     (gl.glActiveTexture)(sys::TEXTURE0 + b.unit);
                     (gl.glBindTexture)(sys::TEXTURE_2D, tex);
                     self.binds += u64::from(tex != 0);
@@ -1068,5 +1103,25 @@ impl Renderer {
             }
             (gl.glBindBuffer)(sys::ARRAY_BUFFER, 0);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A frame's vectors come back empty with their storage, each pass's draws in its place.
+    #[test]
+    fn a_frames_vectors_come_back_empty_with_their_storage() {
+        let pass = |draws: usize| PassJob { attachments: [(0, 0, 0); MAX_COLOR_ATTACHMENTS + 1], _attachment_objs: [const { None }; MAX_COLOR_ATTACHMENTS + 1],
+            uint_colors: 0, sint_colors: 0, depth_stencil: false, color_load: [0; MAX_COLOR_ATTACHMENTS], depth_load: 0, stencil_load: 0,
+            clear: [[0.0; 4]; MAX_COLOR_ATTACHMENTS], clear_depth: 0.0, clear_stencil: 0, viewport: [0; 4], views: SmallVec::new(),
+            mips: SmallVec::new(), draws: Vec::with_capacity(draws), damage: None };
+        let mut vecs = FrameVecs { uniforms: vec![1; 256], passes: vec![pass(5), pass(9)], draws: Vec::new() };
+        let storage = (vecs.uniforms.as_ptr(), vecs.passes.as_ptr());
+        vecs.empty();
+        assert_eq!((vecs.uniforms.as_ptr(), vecs.passes.as_ptr()), storage);
+        assert!(vecs.uniforms.is_empty() && vecs.passes.is_empty());
+        assert_eq!([vecs.draws.pop().unwrap().capacity(), vecs.draws.pop().unwrap().capacity()], [5, 9]);
     }
 }

@@ -1,4 +1,4 @@
-//! AAC-LC access units to interleaved float PCM on the decoder worker.
+//! AAC-LC and HE-AAC access units to interleaved float PCM on the decoder worker.
 
 use crate::audio_stream_decoder::{admit_format, AAC_RATES};
 use crate::{CloseRequest, VideoFileError};
@@ -27,18 +27,131 @@ pub(crate) type InputProc = unsafe extern "C" fn(
     Converter, *mut u32, *mut BufferList, *mut *mut PacketDescription, *mut c_void,
 ) -> OSStatus;
 
+type PropertyProc = unsafe extern "C" fn(*mut c_void, *mut c_void, u32, *mut u32);
+type PacketsProc = unsafe extern "C" fn(*mut c_void, u32, u32, *const c_void, *mut PacketDescription);
+
 #[link(name = "AudioToolbox", kind = "framework")]
 extern "C" {
+    fn AudioFormatGetProperty(property: u32, specifier_size: u32, specifier: *const c_void, size: *mut u32, data: *mut c_void) -> OSStatus;
     pub(crate) fn AudioConverterNew(input: *const CAudioStreamBasicDescription, output: *const CAudioStreamBasicDescription, converter: *mut Converter) -> OSStatus;
     pub(crate) fn AudioConverterSetProperty(converter: Converter, property: u32, size: u32, data: *const c_void) -> OSStatus;
     pub(crate) fn AudioConverterFillComplexBuffer(converter: Converter, input: InputProc, context: *mut c_void,
         packets: *mut u32, output: *mut BufferList, descriptions: *mut PacketDescription) -> OSStatus;
     fn AudioConverterReset(converter: Converter) -> OSStatus;
     pub(crate) fn AudioConverterDispose(converter: Converter) -> OSStatus;
+    fn AudioFileStreamOpen(context: *mut c_void, on_property: PropertyProc, on_packets: PacketsProc, kind: u32, stream: *mut *mut c_void) -> OSStatus;
+    fn AudioFileStreamParseBytes(stream: *mut c_void, size: u32, data: *const c_void, flags: u32) -> OSStatus;
+    fn AudioFileStreamGetProperty(stream: *mut c_void, property: u32, size: *mut u32, data: *mut c_void) -> OSStatus;
+    fn AudioFileStreamClose(stream: *mut c_void) -> OSStatus;
 }
 
 pub(crate) const NEED_INPUT: OSStatus = i32::from_be_bytes(*b"more");
 const DECOMPRESSION_COOKIE: u32 = u32::from_be_bytes(*b"dmgc");
+const FORMAT_LIST: u32 = u32::from_be_bytes(*b"flst");
+const ADTS_FILE: u32 = u32::from_be_bytes(*b"adts");
+
+/// `CAudioStreamBasicDescription` with its format ID as the plain number the system fills in.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct StreamFormat {
+    rate: f64,
+    id: u32,
+    flags: u32,
+    bytes_per_packet: u32,
+    frames_per_packet: u32,
+    bytes_per_frame: u32,
+    channels: u32,
+    bits: u32,
+    reserved: u32,
+}
+
+#[repr(C)]
+struct FormatInfo {
+    format: StreamFormat,
+    cookie: *const c_void,
+    cookie_size: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct FormatListItem {
+    format: StreamFormat,
+    layout: u32,
+}
+
+/// How the system decodes the HE-AAC stream of `cookie`: it lists the fullest decoding first, then
+/// the ones of older decoders. `None` when that is not HE-AAC.
+fn he_format(cookie: &[u8]) -> Option<CAudioStreamBasicDescription> {
+    let info = FormatInfo {
+        format: StreamFormat { id: AudioFormatId::MPEG4AAC as u32, ..StreamFormat::default() },
+        cookie: cookie.as_ptr().cast(), cookie_size: cookie.len() as u32,
+    };
+    let mut items = [FormatListItem::default(); 8];
+    let mut size = size_of_val(&items) as u32;
+    // SAFETY: The specifier and its cookie live through the call, which writes at most size bytes.
+    let status = unsafe {
+        AudioFormatGetProperty(FORMAT_LIST, size_of::<FormatInfo>() as u32, ptr::from_ref(&info).cast(),
+            &mut size, items.as_mut_ptr().cast())
+    };
+    if status != 0 || (size as usize) < size_of::<FormatListItem>() { return None; }
+    let f = items[0].format;
+    let id = if f.id == AudioFormatId::MPEG4AAC_HE as u32 { AudioFormatId::MPEG4AAC_HE }
+        else if f.id == AudioFormatId::MPEG4AAC_HE_V2 as u32 { AudioFormatId::MPEG4AAC_HE_V2 }
+        else { return None };
+    Some(CAudioStreamBasicDescription {
+        mSampleRate: f.rate, mFormatID: id, mFormatFlags: f.flags, mBytesPerPacket: f.bytes_per_packet,
+        mFramesPerPacket: f.frames_per_packet, mBytesPerFrame: f.bytes_per_frame, mChannelsPerFrame: f.channels,
+        mBitsPerChannel: f.bits, mReserved: 0,
+    })
+}
+
+/// Whether an AudioSpecificConfig tells of spectral band replication: in its object type, or in the
+/// extension that follows an AAC-LC config.
+fn signals_sbr(config: &[u8]) -> bool {
+    match config[0] >> 3 {
+        5 | 29 => true,
+        2 => {
+            let explicit_rate = config[0] & 7 == 7 && config[1] & 0x80 != 0;
+            // Sync word 0x2b7, object type 5, and the flag that says it is there.
+            matches!(config.get(if explicit_rate { 5 } else { 2 }..), Some(&[0x56, 0xe5, flag, ..]) if flag & 0x80 != 0)
+        }
+        _ => false,
+    }
+}
+
+/// The access unit `frame` of an AAC-LC core with an ADTS header. `None` when it is too long for one.
+fn adts_frame(frame: &[u8], rate_index: u8, layout: u8) -> Option<Vec<u8>> {
+    let len = frame.len() + 7;
+    if len >= 1 << 13 { return None; }
+    let mut out = vec![0xff, 0xf1, 0x40 | rate_index << 2 | layout >> 2, layout << 6 | (len >> 11) as u8, (len >> 3) as u8, (len << 5) as u8 | 0x1f, 0xfc];
+    out.extend_from_slice(frame);
+    Some(out)
+}
+
+unsafe extern "C" fn skip_property(_: *mut c_void, _: *mut c_void, _: u32, _: *mut u32) {}
+unsafe extern "C" fn skip_packets(_: *mut c_void, _: u32, _: u32, _: *const c_void, _: *mut PacketDescription) {}
+
+/// Whether `frame` carries spectral band replication that its config does not tell of. The
+/// converter plays the core of such a stream alone; the system's ADTS parser looks inside.
+fn replicated(frame: &[u8], rate_index: u8, layout: u8) -> bool {
+    // The parser answers once it has seen a second header and more than a hundred bytes.
+    let Some(bytes) = adts_frame(frame, rate_index, layout).map(|one| one.repeat(2 + 512 / one.len())) else { return false };
+    let mut stream = ptr::null_mut();
+    // SAFETY: The callbacks use no context, and the out slot is writable.
+    if unsafe { AudioFileStreamOpen(ptr::null_mut(), skip_property, skip_packets, ADTS_FILE, &mut stream) } != 0 { return false; }
+    let mut items = [FormatListItem::default(); 8];
+    let mut size = size_of_val(&items) as u32;
+    // SAFETY: This is the only owner of the open stream. Parsing reads the bytes during the call,
+    // and the property writes at most size bytes.
+    let status = unsafe {
+        let parsed = AudioFileStreamParseBytes(stream, bytes.len() as u32, bytes.as_ptr().cast(), 0);
+        let listed = AudioFileStreamGetProperty(stream, FORMAT_LIST, &mut size, items.as_mut_ptr().cast());
+        AudioFileStreamClose(stream);
+        if parsed != 0 { parsed } else { listed }
+    };
+    status == 0 && items[..size as usize / size_of::<FormatListItem>()].iter()
+        .any(|item| item.format.id == AudioFormatId::MPEG4AAC_HE as u32 || item.format.id == AudioFormatId::MPEG4AAC_HE_V2 as u32)
+}
 
 fn channel_count(layout: u8) -> Option<u8> {
     match layout {
@@ -128,7 +241,13 @@ pub struct AudioStreamDecoder {
     packet: Packet,
     rate: u32,
     channels: u8,
+    /// Rate and channels that ADTS headers state: those before any replication.
+    core: (u32, u8),
+    /// Output frames asked for at a time: at least those of one packet.
+    frames: u32,
     adts: bool,
+    /// The config of a stream whose first packet may yet show spectral band replication.
+    unsettled: Option<[u8; 2]>,
     started: bool,
     ended: bool,
     close: CloseRequest,
@@ -171,6 +290,19 @@ impl AudioStreamDecoder {
         let [first, second, ..] = *config else {
             return Err(VideoFileError::new("truncated AAC AudioSpecificConfig"));
         };
+        if signals_sbr(config) {
+            let cookie = magic_cookie(config)?;
+            let unsupported = || VideoFileError::new("invalid or unsupported HE-AAC AudioSpecificConfig");
+            let input = he_format(&cookie).ok_or_else(unsupported)?;
+            let format = (input.mSampleRate as u32, u8::try_from(input.mChannelsPerFrame).map_err(|_| unsupported())?);
+            admit_format(None, format)?;
+            // Containers declare the stream with or without the doubled rate and the parametric stereo.
+            let mono_core = matches!(input.mFormatID, AudioFormatId::MPEG4AAC_HE_V2) && channels == 1;
+            if !(sample_rate == format.0 || sample_rate * 2 == format.0) || !(channels == format.1 || mono_core) {
+                return Err(VideoFileError::new("HE-AAC AudioSpecificConfig contradicts its container"));
+            }
+            return Self::open(input, &cookie, false, close);
+        }
         let index = ((first & 7) << 1) | (second >> 7);
         let (rate, flags) = if index == 15 {
             let [_, b, c, d, e, ..] = *config else {
@@ -190,7 +322,34 @@ impl AudioStreamDecoder {
             mBytesPerPacket: 0, mFramesPerPacket: if flags & 4 == 0 { 1024 } else { 960 },
             mBytesPerFrame: 0, mChannelsPerFrame: u32::from(channels), mBitsPerChannel: 0, mReserved: 0,
         };
-        let bytes = u32::from(channels) * 4;
+        let mut decoder = Self::open(input, &cookie, adts, close)?;
+        // Replication that a config is silent about ends at 48 kHz: the core has one of the rates
+        // from 24 kHz down to 8. An extension after the config would tell of it either way.
+        if (6..=11).contains(&index) && layout != 0 && flags & 7 == 0 && !config[2..].starts_with(&[0x56, 0xe5]) {
+            decoder.unsettled = Some([first, second]);
+        }
+        Ok(decoder)
+    }
+
+    /// Opens the decoder anew at the full rate if `frame`, the first of its stream, has replication
+    /// that the config left out.
+    fn settle(&mut self, frame: &[u8]) {
+        let Some([first, second]) = self.unsettled.take() else { return };
+        let (index, layout) = ((first & 7) << 1 | second >> 7, (second >> 3) & 15);
+        if !replicated(frame, index, layout) { return; }
+        // Three places up the table is twice the rate. A mono core may have parametric stereo in
+        // any later packet, so it is announced too: sync word 0x548 and its flag.
+        let mut config = vec![first, second, 0x56, 0xe5, 0x80 | (index - 3) << 3];
+        if layout == 1 { config[4] |= 5; config.extend([0x48, 0x80]); }
+        let (adts, core) = (self.adts, self.core);
+        // Where the system has no full decoding, the core plays on.
+        let Ok(full) = Self::new_aac(&config, core.0, core.1, self.close.clone()) else { return };
+        *self = full;
+        (self.adts, self.core) = (adts, core);
+    }
+
+    fn open(input: CAudioStreamBasicDescription, cookie: &[u8], adts: bool, close: CloseRequest) -> Result<Self, VideoFileError> {
+        let bytes = input.mChannelsPerFrame * 4;
         let output = CAudioStreamBasicDescription {
             mSampleRate: input.mSampleRate, mFormatID: AudioFormatId::LinearPCM,
             mFormatFlags: LinearPcmFlags::IS_FLOAT as u32 | LinearPcmFlags::IS_PACKED as u32,
@@ -203,9 +362,10 @@ impl AudioStreamDecoder {
         if status != 0 || converter.is_null() {
             return Err(VideoFileError::with_code("AudioConverterNew(AAC)", status));
         }
+        let format = (input.mSampleRate as u32, input.mChannelsPerFrame as u8);
         let decoder = Self {
-            converter, packet: Packet::default(), rate: sample_rate, channels,
-            adts, started: false, ended: false, close,
+            converter, packet: Packet::default(), rate: format.0, channels: format.1, core: format,
+            frames: input.mFramesPerPacket.max(1024), adts, unsettled: None, started: false, ended: false, close,
         };
         // SAFETY: SetProperty copies the supplied config during the call.
         let status = unsafe { AudioConverterSetProperty(converter, DECOMPRESSION_COOKIE, cookie.len() as u32, cookie.as_ptr().cast()) };
@@ -251,8 +411,8 @@ impl AudioStreamDecoder {
             let layout = ((header[2] & 1) << 2) | (header[3] >> 6);
             if header[0] != 0xff || header[1] & 0xf6 != 0xf0 || header[2] >> 6 != 1
                 || header[6] & 3 != 0 || len != frame.len() || len <= start
-                || AAC_RATES.get(index as usize) != Some(&self.rate)
-                || channel_count(layout) != Some(self.channels)
+                || AAC_RATES.get(index as usize) != Some(&self.core.0)
+                || channel_count(layout) != Some(self.core.1)
             {
                 return Err(VideoFileError::new("invalid or incompatible ADTS frame"));
             }
@@ -264,6 +424,7 @@ impl AudioStreamDecoder {
         // AudioToolbox may conceal truncated input by emitting a silent frame.
         if frame.len() < 3 { return Err(VideoFileError::new("truncated AAC packet")); }
         if frame.len() > u32::MAX as usize { return Err(VideoFileError::new("AAC packet too large")); }
+        self.settle(frame);
         self.fill(Some(frame), out)
     }
 
@@ -280,7 +441,7 @@ impl AudioStreamDecoder {
         let channels = u32::from(self.channels);
         let mut input = Input { packet: &mut self.packet, next: frame, channels, eof: frame.is_none() };
         loop {
-            let mut count = 1024;
+            let mut count = self.frames;
             let start = out.len();
             let samples = (count * channels) as usize;
             out.resize(start + samples, 0.0);
@@ -301,7 +462,7 @@ impl AudioStreamDecoder {
                 out.truncate(start);
                 return Err(VideoFileError::with_code("AudioConverterFillComplexBuffer(AAC)", status));
             }
-            if count > 1024 || output.buffer.mDataByteSize != count * channels * 4 {
+            if count > self.frames || output.buffer.mDataByteSize != count * channels * 4 {
                 out.truncate(start);
                 return Err(VideoFileError::new("invalid AAC output size"));
             }
@@ -325,11 +486,11 @@ impl AudioStreamDecoder {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     // One access unit from the middle of the 440/660 Hz stereo tone in
     // stream_codec::aac_from_our_own_encoder_decodes, recorded at 48 kHz.
-    const TONE: &[u8] = &[
+    pub(crate) const TONE: &[u8] = &[
         33, 11, 136, 0, 67, 255, 255, 255, 240, 182, 102, 49, 24, 56, 126, 115, 246, 60, 222, 190,
         246, 248, 212, 133, 202, 104, 16, 56, 5, 55, 100, 94, 9, 234, 112, 10, 95, 60, 86, 227,
         147, 0, 70, 101, 90, 97, 58, 146, 145, 145, 150, 219, 172, 186, 203, 172, 184, 7, 158, 253,
@@ -371,6 +532,134 @@ mod tests {
             adts.reset().unwrap();
         }
     }
+
+    unsafe extern "C" fn supply_pcm(
+        _: Converter, count: *mut u32, buffers: *mut BufferList, _: *mut *mut PacketDescription, context: *mut c_void,
+    ) -> OSStatus {
+        // SAFETY: The context is the stereo PCM left to encode, which outlives the Fill call.
+        unsafe {
+            let pcm = &mut *context.cast::<&[f32]>();
+            let (now, rest) = pcm.split_at((*count as usize * 2).min(pcm.len()));
+            *pcm = rest;
+            *count = now.len() as u32 / 2;
+            (*buffers).buffer = _AudioBuffer { mNumberChannels: 2, mDataByteSize: now.len() as u32 * 4, mData: now.as_ptr().cast_mut().cast() };
+        }
+        0
+    }
+
+    /// Packets of `id` with `rate` and `channels` from the system's encoder: a tone with some of
+    /// it above what the core coder keeps.
+    pub(crate) fn encode(id: AudioFormatId, rate: u32, channels: u32) -> Vec<Vec<u8>> {
+        let pcm: Vec<f32> = (0..48_000).flat_map(|i| {
+            let phase = i as f32 * std::f32::consts::TAU / rate as f32;
+            [0.3 * (phase * 440.).sin() + 0.1 * (phase * 15_000.).sin(); 2]
+        }).collect();
+        let input = CAudioStreamBasicDescription {
+            mSampleRate: f64::from(rate), mFormatID: AudioFormatId::LinearPCM,
+            mFormatFlags: LinearPcmFlags::IS_FLOAT as u32 | LinearPcmFlags::IS_PACKED as u32,
+            mBytesPerPacket: 8, mFramesPerPacket: 1, mBytesPerFrame: 8, mChannelsPerFrame: 2, mBitsPerChannel: 32, mReserved: 0,
+        };
+        let output = CAudioStreamBasicDescription {
+            mSampleRate: f64::from(rate), mFormatID: id, mFormatFlags: 0, mBytesPerPacket: 0, mFramesPerPacket: 0,
+            mBytesPerFrame: 0, mChannelsPerFrame: channels, mBitsPerChannel: 0, mReserved: 0,
+        };
+        let mut encoder = ptr::null_mut();
+        // SAFETY: Both descriptions are initialized and the out slot is writable.
+        assert_eq!(unsafe { AudioConverterNew(&input, &output, &mut encoder) }, 0);
+        let (mut left, mut packets) = (&pcm[..], Vec::new());
+        while packets.len() < 20 {
+            let (mut bytes, mut count, mut description) = (vec![0u8; 8192], 1, PacketDescription::default());
+            let mut list = BufferList { count: 1, buffer: _AudioBuffer { mNumberChannels: 2, mDataByteSize: 8192, mData: bytes.as_mut_ptr().cast() } };
+            // SAFETY: Fill borrows the PCM synchronously, and there is room for one packet and its description.
+            let status = unsafe {
+                AudioConverterFillComplexBuffer(encoder, supply_pcm, ptr::from_mut(&mut left).cast(), &mut count, &mut list, &mut description)
+            };
+            assert_eq!((status, count), (0, 1));
+            bytes.truncate(description.bytes as usize);
+            packets.push(bytes);
+        }
+        // SAFETY: This is the only owner.
+        unsafe { AudioConverterDispose(encoder); }
+        packets
+    }
+
+    /// How loud the 440 Hz of [`encode`] is in the first channel.
+    fn tone_level(pcm: &[f32], rate: u32, channels: usize) -> f32 {
+        let frames = pcm[12_000 * channels..].chunks_exact(channels).take(rate as usize / 10);
+        let count = frames.len() as f32;
+        let (re, im) = frames.enumerate().fold((0., 0.), |(re, im), (i, frame)| {
+            let phase = i as f32 * std::f32::consts::TAU * 440. / rate as f32;
+            (re + frame[0] * phase.cos(), im + frame[0] * phase.sin())
+        });
+        f32::hypot(re, im) * 2. / count
+    }
+
+    /// A stream whose config names its AAC-LC core alone, raw and in ADTS, from its first packet
+    /// and from one in the middle.
+    #[test]
+    fn replication_that_only_the_packets_tell_of_is_decoded() {
+        use AudioFormatId::{MPEG4AAC as LC, MPEG4AAC_HE as V1, MPEG4AAC_HE_V2 as V2};
+        for (id, encoded, core, full) in [
+            (V1, (48_000, 2), (24_000, 2), (48_000, 2)), (V1, (44_100, 2), (22_050, 2), (44_100, 2)), (V1, (32_000, 2), (16_000, 2), (32_000, 2)),
+            (V2, (48_000, 2), (24_000, 1), (48_000, 2)), (V2, (44_100, 2), (22_050, 1), (44_100, 2)),
+            // Parametric stereo may start in any packet of a mono core.
+            (V1, (48_000, 1), (24_000, 1), (48_000, 2)),
+            (LC, (24_000, 2), (24_000, 2), (24_000, 2)), (LC, (24_000, 1), (24_000, 1), (24_000, 1)), (LC, (22_050, 2), (22_050, 2), (22_050, 2)),
+            (LC, (16_000, 1), (16_000, 1), (16_000, 1)), (LC, (48_000, 2), (48_000, 2), (48_000, 2)),
+        ] {
+            let case = format!("{id:?} {encoded:?}");
+            let packets = encode(id, encoded.0, encoded.1);
+            let index = AAC_RATES.iter().position(|&rate| rate == core.0).unwrap() as u8;
+            let config = [0x10 | index >> 1, index << 7 | core.1 << 3];
+            let frames = 1024 * (full.0 / core.0) as usize;
+            for packets in [&packets[..], &packets[3..]] {
+                for adts in [false, true] {
+                    let mut decoder = AudioStreamDecoder::new_aac(if adts { &[] } else { &config }, core.0, core.1, CloseRequest::default()).unwrap();
+                    let mut pcm = Vec::new();
+                    for _ in 0..2 {
+                        pcm.clear();
+                        for packet in packets {
+                            let framed = adts_frame(packet, index, core.1).unwrap();
+                            decoder.push_packet_into(if adts { &framed } else { packet }, 0, &mut pcm).unwrap();
+                        }
+                        decoder.flush_into(&mut pcm).unwrap();
+                        assert_eq!(decoder.output_format(), Some(full), "{case}");
+                        assert_eq!(pcm.len(), packets.len() * frames * usize::from(full.1), "{case}");
+                        let gain = tone_level(&pcm, full.0, full.1.into());
+                        assert!((0.2..0.4).contains(&gain), "{case}: {gain}");
+                        decoder.reset().unwrap();
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn he_aac_of_both_versions_decodes_at_its_full_rate() {
+        let v1: &[&[u8]] = &[&[0x2b, 0x11, 0x88, 0], &[0x13, 0x10, 0x56, 0xe5, 0x98]];
+        let v2: &[&[u8]] = &[&[0xeb, 0x09, 0x88, 0], &[0x13, 0x08, 0x56, 0xe5, 0x9d, 0x48, 0x80]];
+        for (id, configs, core_channels) in [(AudioFormatId::MPEG4AAC_HE, v1, 2), (AudioFormatId::MPEG4AAC_HE_V2, v2, 1)] {
+            let packets = encode(id, 48_000, 2);
+            for config in configs {
+                for (rate, channels) in [(48_000, 2), (24_000, core_channels)] {
+                    let mut decoder = AudioStreamDecoder::new_aac(config, rate, channels, CloseRequest::default()).unwrap();
+                    let mut pcm = Vec::new();
+                    for packet in &packets { decoder.push_packet_into(packet, 0, &mut pcm).unwrap(); }
+                    decoder.flush_into(&mut pcm).unwrap();
+                    assert_eq!(decoder.output_format(), Some((48_000, 2)));
+                    assert_eq!(pcm.len(), packets.len() * 2048 * 2, "{config:x?}");
+                    let gain = tone_level(&pcm, 48_000, 2);
+                    assert!((0.2..0.4).contains(&gain), "{config:x?}: {gain}");
+                }
+                for (rate, channels) in [(44_100, 2), (48_000, 6)] {
+                    assert!(AudioStreamDecoder::new_aac(config, rate, channels, CloseRequest::default()).is_err());
+                }
+            }
+        }
+        // The extension may say that there is no replication.
+        assert!(!signals_sbr(&[0x11, 0x90, 0x56, 0xe5, 0]) && !signals_sbr(&[0x11, 0x90]));
+    }
+
 
     #[test]
     fn a_corrupt_stream_cannot_send_extreme_samples_to_the_mixer() {

@@ -850,7 +850,7 @@ fn child_frames_notify_the_parent_and_coalesce_per_window() {
     present(plain, 1, target::WINDOW);
     present(child, 4, target::TEXTURE);
     assert!(pump(&mut store).is_empty(), "neither an ordinary window nor a texture target notifies the parent");
-    let presented = || hal.with_world(|w| w.session(child).unwrap().windows.get(child, WIN).unwrap().val.presented_frame);
+    let presented = || hal.with_world(|w| w.session(child).unwrap().windows.get(child, WIN).unwrap().val.presented_frame.load(std::sync::atomic::Ordering::Relaxed));
     assert_eq!(presented(), 3, "the texture pass must not advance the window's frame");
     present(child, 5, target::WINDOW);
     assert_eq!(presented(), 5);

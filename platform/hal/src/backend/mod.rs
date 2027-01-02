@@ -1,5 +1,6 @@
 //! Backends: what a session's commands execute against. A backend is chosen at `hal_open`.
 
+pub mod ahead;
 pub mod exec;
 #[cfg(any(target_os = "macos", windows))]
 pub(crate) mod screen;
@@ -43,12 +44,6 @@ pub trait Shell: Send {
     fn lent(&mut self, session: u32, alias: crate::types::Id, host: crate::types::Id, attach: bool);
     fn auto_adopt(&self) -> bool { false }
 }
-
-/// Makes one session's pump look: what a GPU completion calls for the session that owns it
-/// (the pump that steps drains every completion; others' pumps sleep on).
-/// The flag: a window frame or presentation, news also for the sessions that hear of the owner's
-/// window frames (its parent, the host: `World::listeners`).
-pub type SessionNotify = std::sync::Arc<dyn Fn(u32, bool) + Send + Sync>;
 
 /// Brackets a window's present so a display server can pace on it: `before` runs right ahead of
 /// the swap or queue present, `after` with whether the present went through.
@@ -102,11 +97,16 @@ pub enum WindowRead {
     Pending(std::sync::mpsc::Receiver<Option<Pixels>>),
 }
 
+#[relax_api::relax_api(marked)]
 impl WindowRead {
+    #[relax_api::relax_api(loader = "the host's capture of a window: JIT code has no use for it")]
     pub fn wait(self, timeout: std::time::Duration) -> Option<Pixels> {
         match self {
             Self::Ready(pixels) => Some(pixels),
-            Self::Pending(rx) => rx.recv_timeout(timeout).ok().flatten(),
+            Self::Pending(rx) => {
+                crate::may_wait();
+                rx.recv_timeout(timeout).ok().flatten()
+            }
         }
     }
 }
@@ -117,9 +117,10 @@ pub trait Backend: Send {
     #[cfg(all(target_os = "linux", not(makepad_os)))]
     fn dmabuf(&mut self) -> Option<&mut dyn crate::dmabuf::Api> { None }
     /// The completion of everything `session` submitted so far, for a reader outside this
-    /// backend (an encoder, another process): [`crate::completion`]. `notify` when it answers.
-    fn frame_completion(&mut self, _session: u32, _notify: std::sync::Arc<dyn Fn() + Send + Sync>) -> Result<crate::completion::Completion, String> {
-        Err("this renderer has no frame completion".into())
+    /// backend (an encoder, another process): [`crate::completion`]. `reply` may be answered here
+    /// or later, from any thread; an error answered here refuses the request.
+    fn frame_completion(&mut self, _session: u32, reply: crate::completion::CompletionReply) {
+        reply.send(Err("this renderer has no frame completion".into()));
     }
     /// The capabilities `hal_open` answers with (session id filled in by the caller).
     fn info(&self) -> HalInfo;
@@ -141,18 +142,19 @@ pub trait Backend: Send {
     /// One non-blocking step of the backend's loop: due timers, OS events, vsync, into the
     /// session's event queue. Blocking waits are the caller's (`Hal::pump`).
     fn step(&mut self, world: &mut World, session: u32);
+    /// The part of a step any host thread may run: what the GPU and the backend's workers
+    /// finished goes to the sessions' queues. A backend that reports as it runs has none.
+    fn deliver(&mut self, _world: &mut World) {}
     /// The nearest time (HAL clock ns) the backend has something due, if any (timers).
     fn next_due(&self, world: &World, session: u32) -> Option<u64>;
-    /// The pixels of a window of the session (its newest finished frame), for the host side
-    /// (automation snapshots). `None` when the backend has no raster or the window has no frame.
-    /// Waits for the GPU: never called from the app's thread, only by the host.
-    fn window_pixels(&mut self, _world: &mut World, _session: u32, _window: Option<Id>) -> Option<Pixels> {
+    /// Begins a read of a window of the session (its newest finished frame) for the host side
+    /// (automation snapshots), while the HAL pins both. `None` when the backend has no raster or
+    /// the window has no frame.
+    /// Asynchronous backends enqueue the copy here, with everything it queues behind, and leave
+    /// the wait to the host: nobody else may have to submit or pump for it to finish. The answer
+    /// comes after the completions of the frames before it, for [`Backend::deliver`] to find.
+    fn begin_window_read(&mut self, _world: &mut World, _session: u32, _window: Option<Id>) -> Option<WindowRead> {
         None
-    }
-    /// Begin a host read while the session and window are pinned by the HAL.
-    /// Asynchronous backends enqueue the copy here and leave the wait to the host.
-    fn begin_window_read(&mut self, world: &mut World, session: u32, window: Option<Id>) -> Option<WindowRead> {
-        self.window_pixels(world, session, window).map(WindowRead::Ready)
     }
     /// The device side of the host's own objects (the font service's atlas textures, which belong
     /// to session 0): the hooks the executor uses for a session's commands, for the HAL itself.

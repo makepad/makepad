@@ -44,11 +44,11 @@ impl Done {
 #[derive(Clone)]
 pub struct Mailbox {
     queue: Arc<Mutex<Vec<Done>>>,
-    notify: crate::backend::SessionNotify,
+    notify: crate::doorbell::SessionBells,
 }
 
 impl Mailbox {
-    pub fn new(notify: crate::backend::SessionNotify) -> Mailbox {
+    pub fn new(notify: crate::doorbell::SessionBells) -> Mailbox {
         Mailbox { queue: Arc::new(Mutex::new(Vec::new())), notify }
     }
 
@@ -57,13 +57,13 @@ impl Mailbox {
         let sid = d.sid();
         let window = matches!(d, Done::Frame { kind, .. } if crate::backend::window_frame(kind));
         self.queue.lock().unwrap_or_else(|e| e.into_inner()).push(d);
-        (self.notify)(sid, window);
+        self.notify.ring(sid, window);
     }
 
     /// Rouses the session's pump without a completion (a device the system removed).
     #[cfg(target_os = "macos")]
     pub fn wake(&self, sid: u32) {
-        (self.notify)(sid, false);
+        self.notify.ring(sid, false);
     }
 
     pub(crate) fn take(&self) -> Vec<Done> {
@@ -100,6 +100,13 @@ pub struct Submission {
 /// own backpressure; past it `commandBuffer` waits inside the driver). Metal's default of 64
 /// holds barely two frames of per-pass buffers for a compositor with a 30-pass frame.
 const QUEUE_MAX_COMMAND_BUFFERS: u64 = 256;
+
+/// The pipelines with Metal's compiler at once; the others wait in `compiles`, where a frame's
+/// go first. One per core keeps the compiler as busy as handing it everything does; four
+/// took almost three times as long for 48 pipelines on a Mac of 16 cores.
+fn compiles_at_once() -> usize {
+    std::thread::available_parallelism().map_or(4, |n| n.get().max(4))
+}
 
 /// The arena's chunk size: the uniforms and upload staging of a batch.
 const CHUNK_BYTES: usize = 4 * 1024 * 1024;
@@ -200,6 +207,8 @@ pub struct Device {
     /// frame completions waiting for a command buffer number (`when_completed`)
     waiters: Arc<Mutex<Vec<(u64, crate::completion::CompletionReply)>>>,
     pub mailbox: Mailbox,
+    /// the pipelines waiting for Metal's compiler
+    pub compiles: Arc<super::compiles::Compiles>,
     alloc_tx: Option<SyncSender<AllocJob>>,
     alloc_thread: Option<std::thread::JoinHandle<()>>,
     submit_tx: Option<SyncSender<Submission>>,
@@ -324,6 +333,7 @@ impl Device {
             seq: 0,
             peak_in_flight: 0,
             mailbox,
+            compiles: super::compiles::Compiles::new(alloc_tx.clone(), compiles_at_once()),
             alloc_tx: Some(alloc_tx),
             alloc_thread: Some(alloc_thread),
             submit_tx: Some(submit_tx),
@@ -668,15 +678,17 @@ impl Device {
 
 impl Device {
     /// The threads that call Metal stop and are joined: the submitter commits every buffer
-    /// encoded so far (also those the saturated queue held back), the allocator runs its
-    /// compiles and releases. Afterwards `commit` keeps buffers back, `compile` drops its job and
-    /// `retire` releases on the caller. The end of the process (`Metal::before_exit`) and `Drop`.
+    /// encoded so far (also those the saturated queue held back), the allocator runs the
+    /// jobs it was handed, and the pipelines still queued for Metal are dropped. Afterwards
+    /// `commit` keeps buffers back, `compile` drops its job and `retire` releases on the caller.
+    /// The end of the process (`Metal::before_exit`), a replaced device, and `Drop`.
     pub fn stop_workers(&mut self) {
         if let Some(tx) = self.submit_tx.take() {
             for submission in self.submit_retry.drain(..) {
                 if tx.send(submission).is_err() { break; }
             }
         }
+        self.compiles.stop();
         self.alloc_tx = None;
         if let Some(t) = self.submit_thread.take() {
             if t.join().is_err() { eprintln!("[hal-metal] the submit thread panicked"); }
@@ -763,7 +775,9 @@ impl Drop for Device {
 /// The submit thread: `commit` never runs on the backend thread. Owned by the device (joined on
 /// drop when its sender goes).
 fn spawn_submitter(in_flight: InFlightQueue, mailbox: Mailbox) -> (SyncSender<Submission>, std::thread::JoinHandle<()>) {
-    let (tx, rx): (SyncSender<Submission>, Receiver<Submission>) = sync_channel(16);
+    // room for every command buffer the queue can have: committed work never waits here for a
+    // later flush, which nobody may make (a host waiting for its window read)
+    let (tx, rx): (SyncSender<Submission>, Receiver<Submission>) = sync_channel(QUEUE_MAX_COMMAND_BUFFERS as usize);
     let thread = std::thread::Builder::new()
         .name("makepad-metal-submit".into())
         .spawn(move || {
@@ -824,7 +838,7 @@ mod tests {
         use std::time::Duration;
 
         let _pool = AutoreleasePool::new();
-        let mut metal = Metal::new(open_flags::OFFSCREEN_WINDOWS, Arc::new(|_, _| {}), Arc::new(|| {})).expect("Metal device");
+        let mut metal = Metal::new(open_flags::OFFSCREEN_WINDOWS, crate::SessionBells::heard().0, crate::Doorbell::all(&Default::default(), false)).expect("Metal device");
         let mut world = World::new();
         let sid = world.open(0);
         let session = world.session_mut(sid).unwrap();
@@ -858,7 +872,7 @@ mod tests {
     /// monospace labels, whose rectangles all have one size).
     #[test]
     fn transient_buffers_of_one_address_are_not_deduplicated() {
-        let mut dev = Device::new(Mailbox::new(Arc::new(|_, _| {}))).expect("Metal device");
+        let mut dev = Device::new(Mailbox::new(crate::doorbell::SessionBells::heard().0)).expect("Metal device");
         // An enqueued command buffer must be committed before it is released: Metal's validation
         // layer stops the process on one destroyed uncommitted.
         let (buffer, seq) = dev.new_command_buffer(Default::default());

@@ -223,3 +223,46 @@ test("an app without peer resources sends no mode and provides nothing", () => {
   assert.deepEqual(b.batch, []);
   assert.equal(b.offline_resources_only, false);
 });
+
+// The page fades its loader on the app's own frames, not on a clock that ran out while the app
+// was starting: a host opens its live feed then, and would show a client still at work.
+test("the first frame is told once the app's frames are quiet, however long its start took", () => {
+  const timers = new Map(), frames = [];
+  let next = 1, first = 0;
+  const { setTimeout: old_timeout, requestAnimationFrame: old_frame } = web_window;
+  web_window.setTimeout = (run) => { timers.set(next, run); return next++; };
+  web_window.requestAnimationFrame = (run) => frames.push(run);
+  try {
+    const b = browser({ onFirstFrame: () => first++ });
+    b.loader_seen_animation_frame = false;
+    b.loader_quiet_animation_frames = 0;
+    b.in_animation_frame = false;
+    b.update_startup_loader(2000);
+    assert.equal(timers.size, 0, "no clock runs while the app starts");
+    b.schedule_loader_fallback();
+    const started = b.loader_fallback_timer;
+    b.in_animation_frame = true;
+    b.update_startup_loader(900);
+    assert.notEqual(b.loader_fallback_timer, started, "the first frame starts the clock again");
+    b.update_startup_loader(5);
+    assert.equal(frames.length, 0);
+    b.update_startup_loader(5);
+    assert.equal(frames.length, 1);
+    assert.equal(first, 0);
+    frames[0]();
+    assert.equal(first, 1);
+    assert.equal(b.loader_fallback_timer, null);
+
+    // An app whose frames are never quiet still loses its loader.
+    const busy = browser({ onFirstFrame: () => first++ });
+    busy.loader_seen_animation_frame = false;
+    busy.loader_quiet_animation_frames = 0;
+    busy.in_animation_frame = true;
+    for (let n = 0; n < 3; n++) busy.update_startup_loader(40);
+    timers.get(busy.loader_fallback_timer)();
+    assert.equal(first, 2);
+  } finally {
+    web_window.setTimeout = old_timeout;
+    web_window.requestAnimationFrame = old_frame;
+  }
+});

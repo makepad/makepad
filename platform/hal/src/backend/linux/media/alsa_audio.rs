@@ -26,19 +26,14 @@ struct Stream {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
-impl Drop for Stream {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
-    }
-}
 pub struct AlsaAudioAccess {
     device_descs: Vec<AlsaAudioDesc>,
     failed_inputs: Arc<Mutex<HashSet<u64>>>,
     failed_outputs: Arc<Mutex<HashSet<u64>>>,
     streams: [Vec<Stream>; 2],
+    /// The threads of streams that ended, until the next one of their direction joins them: a
+    /// callback that still runs may be calling the HAL, so who switches devices does not wait.
+    ended: [Vec<JoinHandle<()>>; 2],
     last: [Vec<u64>; 2],
     change: Signal,
 }
@@ -59,6 +54,7 @@ impl AlsaAudioAccess {
             failed_inputs: Default::default(),
             failed_outputs: Default::default(),
             streams: Default::default(),
+            ended: Default::default(),
             last: Default::default(),
             change,
         }
@@ -236,12 +232,20 @@ impl AlsaAudioAccess {
             }
             self.last[dir] = devices.to_vec();
         }
-        self.streams[dir].retain(|s| {
-            devices.get(s.slot) == Some(&s.id)
+        let ended = &mut self.ended[dir];
+        self.streams[dir].retain_mut(|s| {
+            let runs = devices.get(s.slot) == Some(&s.id)
                 && s.thread
                     .as_ref()
-                    .is_some_and(|thread| !thread.is_finished())
+                    .is_some_and(|thread| !thread.is_finished());
+            if !runs {
+                s.stop.store(true, Ordering::Release);
+                ended.extend(s.thread.take());
+            }
+            runs
         });
+        // the streams opened now: the first joins the ended ones, which let go of their devices
+        let ended = Arc::new(Mutex::new(std::mem::take(ended)));
         for (index, &id) in devices.iter().enumerate() {
             if self.streams[dir]
                 .iter()
@@ -263,8 +267,12 @@ impl AlsaAudioAccess {
             let stopped = stop.clone();
             let failed = failed.clone();
             let change = self.change.clone();
+            let ended = ended.clone();
             // named: the device's real-time thread as tools see it (RELAX_RT_THREADS)
             let thread = std::thread::Builder::new().name("hal-alsa-audio".into()).spawn(move || {
+                for thread in crate::lock(&ended).drain(..) {
+                    let _ = thread.join();
+                }
                 let result = (|| {
                     let mut pcm = Pcm::new(
                         &name,
@@ -339,6 +347,21 @@ impl AlsaAudioAccess {
                 stop,
                 thread,
             });
+        }
+        // (no stream was opened: they wait for the next)
+        if let Some(ended) = Arc::into_inner(ended) {
+            self.ended[dir] = ended.into_inner().unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+impl Drop for AlsaAudioAccess {
+    fn drop(&mut self) {
+        for s in self.streams.iter_mut().flatten() {
+            s.stop.store(true, Ordering::Release);
+            self.ended[0].extend(s.thread.take());
+        }
+        for thread in self.ended.iter_mut().flat_map(|e| e.drain(..)) {
+            let _ = thread.join();
         }
     }
 }

@@ -1,6 +1,6 @@
 //! Host C-ABI bridge for zero-copy MakepadOS hardware H.264/HEVC surface encoding (`mkp_hwenc_*`).
 //!
-//! Linked only under `cfg(makepad_os)`, where `os/jit_host/src/hwenc_bridge.rs`
+//! Linked only under `cfg(makepad_os)`, where `os/relax_host/src/hwenc_bridge.rs`
 //! registers the encoder's resident host symbols.
 
 use crate::StreamVideoCodec;
@@ -295,7 +295,8 @@ mod tests {
 
     struct Pending;
     impl crate::CompletionSource for Pending {
-        fn poll(&mut self) -> Option<Result<Option<crate::SyncFile>, String>> { None }
+        fn poll(&self) -> Option<crate::SourceAnswer> { None }
+        fn wait(&self, _: std::time::Duration) -> Option<crate::SourceAnswer> { None }
     }
 
     #[test]
@@ -309,7 +310,7 @@ mod tests {
         assert!(!encoder.is_pipelined_surface(&surface));
         surface.id = 0;
         assert!(!encoder.is_pipelined_surface(&surface.with(surface.size, SurfaceFormat::Nv12)));
-        let ready = GpuCompletion::from_source(Box::new(Pending));
+        let ready = GpuCompletion::from_source(std::sync::Arc::new(Pending));
         assert!(encoder.submit_surface(&surface, &ready, 10, false, 35000, 1));
         assert!(encoder.submit_surface(&surface, &ready, 20, false, 24000, 2));
         assert_eq!(LAST_RATE.get(), 24000);
@@ -352,15 +353,20 @@ mod tests {
     fn synchronous_scanout_still_reports_fence_errors_and_uses_the_host_fence_when_pending() {
         struct Failed;
         impl crate::CompletionSource for Failed {
-            fn poll(&mut self) -> Option<Result<Option<crate::SyncFile>, String>> { Some(Err("device lost".into())) }
+            fn poll(&self) -> Option<crate::SourceAnswer> { Some(Err("device lost".into())) }
+            fn wait(&self, _: std::time::Duration) -> Option<crate::SourceAnswer> { self.poll() }
         }
         let (options, surface) = scanout();
         let tile = StreamTile { x0: 0, y0: 0, engine: 0, source_height: options.height };
         let mut encoder = MakepadOsStreamEncoder::open(&options, tile, StreamTuning::default()).unwrap();
-        let failed = GpuCompletion::from_source(Box::new(Failed));
+        let failed = GpuCompletion::from_source(std::sync::Arc::new(Failed));
         let err = encoder.encode_surface(&surface, tile, &failed, 0).unwrap_err();
         assert!(err.context.contains("device lost"));
-        let pending = GpuCompletion::from_source(Box::new(Pending));
+        let pending = GpuCompletion::from_source(std::sync::Arc::new(Pending));
+        let soon = std::time::Duration::from_millis(1);
+        assert!(crate::makepados_stream_encoder::completed(&failed, soon).is_err());
+        assert!(!crate::makepados_stream_encoder::completed(&pending, soon).unwrap(), "late work is no error");
+        assert!(crate::makepados_stream_encoder::completed(&GpuCompletion::done(), soon).unwrap());
         let packets = encoder.encode_surface(&surface, tile, &pending, 1).unwrap();
         assert!(packets[0].is_key);
         assert_eq!(packets[0].pts_100ns, 1);

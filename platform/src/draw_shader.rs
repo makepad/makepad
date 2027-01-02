@@ -91,10 +91,10 @@ impl CxDrawShaderOptions {
         while let Some(node_index) = node_iter {
             let node = &doc.nodes[node_index];
             match node.id {
-                live_id!(draw_call_group) => if let LiveValue::Id(id) = node.value {
+                id!(draw_call_group) => if let LiveValue::Id(id) = node.value {
                     ret.draw_call_group = id;
                 }
-                live_id!(debug_id) => if let LiveValue::Id(id) = node.value {
+                id!(debug_id) => if let LiveValue::Id(id) = node.value {
                     ret.debug_id = Some(id);
                 }
                 _ => ()
@@ -525,6 +525,8 @@ pub struct CxDrawShader {
     pub debug_id: LiveId,
     pub pipeline_id: Option<usize>,
     pub mapping: CxDrawShaderMapping,
+    /// The draw state of the object it was made for, as its pipelines are built ahead of a draw.
+    pub options: CxDrawShaderOptions,
 }
 
 #[derive(Clone, Debug)]
@@ -1006,6 +1008,10 @@ pub enum DrawShaderColorFormat {
     /// a filterable data copy. Writes raw unless `blend_op: @Add`. Declared as
     /// `color_format: @Rf16`.
     Rf16,
+    /// Two-channel 16-bit float (pairs with `TextureFormat::RenderRGf16`):
+    /// a filterable vector field such as screen motion. Writes raw unless
+    /// `blend_op: @Add`. Declared as `color_format: @Rgf16`.
+    Rgf16,
     /// Single-channel 8-bit unorm (pairs with `TextureFormat::RenderRu8`):
     /// small per-texel data such as slot ids written as `id / 255`.
     /// Writes raw unless `blend_op: @Add`. Declared as `color_format: @Ru8`.
@@ -1423,6 +1429,7 @@ impl CxDrawShaderMapping {
             Some(id) if id == id!(Rgba16F) => DrawShaderColorFormat::Rgba16F,
             Some(id) if id == id!(Rgba32F) => DrawShaderColorFormat::Rgba32F,
             Some(id) if id == id!(Rf16) => DrawShaderColorFormat::Rf16,
+            Some(id) if id == id!(Rgf16) => DrawShaderColorFormat::Rgf16,
             Some(id) if id == id!(Ru8) => DrawShaderColorFormat::Ru8,
             Some(id) if id == id!(Bgra8NoBlend) => DrawShaderColorFormat::Bgra8NoBlend,
             _ => DrawShaderColorFormat::Bgra8Unorm,
@@ -1474,20 +1481,20 @@ impl CxDrawShaderMapping {
             .filter(|io| matches!(io.kind().kind(), ShaderIoKindTag::RustInstance))
         {
             // Track special field offsets
-            if io.name() == live_id!(rect_pos) {
+            if io.name() == id!(rect_pos) {
                 rect_pos = Some(instances.total_slots);
             }
-            if io.name() == live_id!(rect_size) {
+            if io.name() == id!(rect_size) {
                 rect_size = Some(instances.total_slots);
             }
-            if io.name() == live_id!(draw_clip) {
+            if io.name() == id!(draw_clip) {
                 draw_clip = Some(instances.total_slots);
             }
             // The depth slot, under either of the two names the shaders in
             // this repo give it: quads, vectors and SVGs call it
             // `draw_depth`, the glyph shaders `glyph_depth`. No shader has
             // both, so one slot names the depth of any instance.
-            if io.name() == live_id!(draw_depth) || io.name() == live_id!(glyph_depth) {
+            if io.name() == id!(draw_depth) || io.name() == id!(glyph_depth) {
                 draw_depth = Some(instances.total_slots);
             }
 
@@ -1953,13 +1960,13 @@ impl CxDrawShaderMapping {
                     geometries.push(field.ident.0, ty, None);
                 }
                 DrawShaderFieldKind::Instance {var_def_ptr, live_field_kind, ..} => {
-                    if field.ident.0 == live_id!(rect_pos) {
+                    if field.ident.0 == id!(rect_pos) {
                         rect_pos = Some(instances.total_slots);
                     }
-                    if field.ident.0 == live_id!(rect_size) {
+                    if field.ident.0 == id!(rect_size) {
                         rect_size = Some(instances.total_slots);
                     }
-                    if field.ident.0 == live_id!(draw_clip) {
+                    if field.ident.0 == id!(draw_clip) {
                         draw_clip = Some(instances.total_slots);
                     }
                     if var_def_ptr.is_some() {
@@ -1975,16 +1982,16 @@ impl CxDrawShaderMapping {
                 }
                 DrawShaderFieldKind::Uniform {block_ident, ..} => {
                     match block_ident.0 {
-                        live_id!(draw_call) => {
+                        id!(draw_call) => {
                             draw_call_uniforms.push(field.ident.0, ty, None);
                         }
-                        live_id!(draw_list) => {
+                        id!(draw_list) => {
                             draw_list_uniforms.push(field.ident.0, ty, None);
                         }
-                        live_id!(pass) => {
+                        id!(pass) => {
                             pass_uniforms.push(field.ident.0, ty, None);
                         }
-                        live_id!(user) => {
+                        id!(user) => {
                             draw_call_uniforms.push(field.ident.0, ty, None);
                         }
                         _ => ()

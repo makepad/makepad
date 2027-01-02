@@ -1,3 +1,5 @@
+#![cfg_attr(relax, relax(hot))]
+
 use crate::{
     area::Area,
     cx::Cx,
@@ -214,6 +216,13 @@ impl ScriptHook for DrawVars {
                 self.fill_dyn_uniforms(cx, heap, io_self, shallow);
                 if let Some(pending) = overrides { pending.replay(self, cx); }
             }
+        } else if apply.is_default() {
+            // An animator's state, applied over the object: it fills in when the shader compiles.
+            if let (Some(obj), Some(src)) = (value.as_object(), self.shader_default.as_mut()) {
+                if src.object.heap_key() == vm.heap_key() {
+                    if let Some(pending) = &mut src.pending { pending.default_states.push(vm.new_object_ref(obj)); }
+                }
+            }
         }
         // Update areas for animated properties only
         if apply.is_animate() || apply.is_eval() {
@@ -303,6 +312,8 @@ pub struct DrawShaderSource {
 
 #[derive(Clone, Default)]
 struct PendingShader {
+    /// The objects applied over the draw's own since it was (`Apply::Default`), in order.
+    default_states: Vec<ScriptObjectRef>,
     uniforms: Vec<(LiveId, Vec<f32>)>,
     instances: Vec<(LiveId, Vec<f32>)>,
 }
@@ -370,8 +381,10 @@ impl DrawVars {
         if self.draw_shader_id.is_some() {
             let (mut host, heap) = vm.host_heap();
             let cx = host.cx_mut();
-            self.fill_dyn_instances(cx, heap, obj, false);
-            self.fill_dyn_uniforms(cx, heap, obj, false);
+            for obj in std::iter::once(obj).chain(pending.default_states.iter().map(|state| state.as_object())) {
+                self.fill_dyn_instances(cx, heap, obj, false);
+                self.fill_dyn_uniforms(cx, heap, obj, false);
+            }
             pending.replay(self, cx);
         }
         if !keep_default { self.shader_default = None; }
@@ -506,7 +519,8 @@ impl DrawVars {
         }
         src.default_ty = default_ty;
         if defer {
-            src.pending.get_or_insert_with(PendingShader::default);
+            // (the apply that got here applies its own states after)
+            src.pending.get_or_insert_with(PendingShader::default).default_states.clear();
         }
     }
 
@@ -741,13 +755,13 @@ impl DrawVars {
                 let instances = &mut draw_item.instances.as_mut().unwrap()[inst.instance_offset..];
 
                 for input in &sh.mapping.instances.inputs {
-                    if input.id == live_id!(rect_pos) {
+                    if input.id == id!(rect_pos) {
                         for j in 0..repeat {
                             instances[input.offset + 0 + j * stride] = rect.pos.x as f32;
                             instances[input.offset + 1 + j * stride] = rect.pos.y as f32;
                         }
                     }
-                    if input.id == live_id!(rect_size) {
+                    if input.id == id!(rect_size) {
                         for j in 0..repeat {
                             instances[input.offset + 0 + j * stride] = rect.size.x as f32;
                             instances[input.offset + 1 + j * stride] = rect.size.y as f32;
@@ -898,6 +912,27 @@ impl DrawVars {
         found
     }
 
+    /// [`Self::set_dyn_instance`], saying whether a lane changed: `false` when every lane already
+    /// held `value`, or the shader has no such instance.
+    ///
+    /// A shader that has not compiled has no lanes to compare: there a value counts as changed
+    /// unless the same one is already waiting for it.
+    pub fn set_dyn_instance_changed(&mut self, cx: &Cx, instance: LiveId, value: &[f32]) -> bool {
+        let held = if let Some(id) = self.draw_shader_id {
+            let instances = &cx.draw_shaders[id.index].mapping.dyn_instances;
+            let start = self.dyn_instances.len() - instances.total_slots;
+            instances.inputs.iter().filter(|input| input.id == instance).all(|input| {
+                let len = value.len().min(input.slots);
+                self.dyn_instances[start + input.offset..][..len] == value[..len]
+            })
+        } else {
+            self.shader_default.as_ref().and_then(|s| s.pending.as_ref()).is_none_or(|pending| {
+                pending.instances.iter().any(|(id, held)| *id == instance && held.starts_with(value))
+            })
+        };
+        !held && self.set_dyn_instance(cx, instance, value)
+    }
+
     /// Grow the dyn-uniform block to `floats` lanes (a shader bound, or
     /// swapped in by its id, has that many).
     pub fn fit_dyn_uniforms(&mut self, floats: usize) {
@@ -916,11 +951,12 @@ impl DrawVars {
             }
         } else if let Some(src) = self.shader_default.as_ref() {
             let Some(pending) = &src.pending else { return };
-            let obj = src.object.as_object();
             cx.with_vm_of_heap(src.object.heap_key(), &mut |vm| {
-                let v = Self::extract_shader_io_value(vm.heap(), obj, uniform, SHADER_IO_DYN_UNIFORM, false);
-                if !v.is_nil() && !v.is_err() {
-                    Self::write_value_to_f32_slots(vm.heap(), v, value, 0, value.len(), DrawShaderAttrFormat::Float);
+                for obj in std::iter::once(&src.object).chain(&pending.default_states) {
+                    let v = Self::extract_shader_io_value(vm.heap(), obj.as_object(), uniform, SHADER_IO_DYN_UNIFORM, false);
+                    if !v.is_nil() && !v.is_err() {
+                        Self::write_value_to_f32_slots(vm.heap(), v, value, 0, value.len(), DrawShaderAttrFormat::Float);
+                    }
                 }
             });
             if let Some((_, data)) = pending.uniforms.iter().find(|(id, _)| *id == uniform) {
@@ -995,6 +1031,8 @@ impl DrawVars {
                     }
                 }
             }
+        } else {
+            self.set_uniform(cx, id, value);
         }
     }
 
@@ -1080,7 +1118,7 @@ impl DrawVars {
     /// them) can move its camera between redraws with this: the standing
     /// buffers re-present under fresh uniforms — nothing is rebuilt.
     pub fn set_uniform_on_draw_list(&mut self, cx: &mut Cx, list: Area, id: LiveId, value: &[f32]) {
-        let Some(draw_shader_id) = self.draw_shader_id else { return };
+        let Some(draw_shader_id) = self.draw_shader_id else { return self.set_uniform(cx, id, value) };
         let Some(draw_list_id) = list.draw_list_id() else { return };
         let sh = &cx.draw_shaders[draw_shader_id.index];
         self.fit_dyn_uniforms(sh.mapping.dyn_uniforms.total_slots);
@@ -1397,7 +1435,7 @@ impl DrawVars {
         // left the widget in the state before.
         if let Some(obj) = value.as_object() {
             if heap.has_apply_transform(value) {
-                let carried = heap.value(obj, live_id!(value).into(), NoTrap);
+                let carried = heap.value(obj, id!(value).into(), NoTrap);
                 if !carried.is_nil() && !carried.is_err() && carried.as_object() != Some(obj) {
                     Self::write_value_to_f32_slots(heap, carried, output, offset, slots, attr_format);
                     return;
@@ -1408,7 +1446,7 @@ impl DrawVars {
         // Try repr(u32) enum variant objects used by script APIs.
         // These carry the numeric payload in `_repr_u32_enum_value`.
         if let Some(obj) = value.as_object() {
-            let enum_value = heap.value(obj, live_id!(_repr_u32_enum_value).into(), NoTrap);
+            let enum_value = heap.value(obj, id!(_repr_u32_enum_value).into(), NoTrap);
             if let Some(v) = enum_value.as_f64() {
                 let v = match attr_format.f32_write_kind() {
                     DrawShaderF32WriteKind::Float => v as f32,
@@ -1848,6 +1886,7 @@ impl DrawVars {
             debug_id,
             pipeline_id: None,
             mapping,
+            options: self.options.clone(),
         });
 
         let shader_id = DrawShaderId { index };
@@ -2057,6 +2096,49 @@ use mod.shader
         assert_eq!(gain, [0.9]);
     }
 
+    /// An animator's state applied before the first draw is there once the shader compiles, in
+    /// order with the setters, and a re-apply of the object drops it.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_state_applied_to_a_pending_shader_survives_its_compile() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let gain_of = |cx: &mut Cx, vars: &DrawVars| {
+            let mut gain = [0.0];
+            vars.get_uniform(cx, id!(gain), &mut gain);
+            gain[0]
+        };
+        let mut vars = lazy_vars(&mut cx, LAZY);
+        cx.with_vm(|vm| {
+            let state = vm.eval(ScriptMod::new("", "", "state", 0, 0, "{gain: 0.75 tint: #f00}", &[]));
+            vars.script_apply(vm, &Apply::Default(0), &mut Scope::empty(), state);
+        });
+        assert!(vars.draw_shader_id.is_none(), "a state compiles nothing");
+        assert_eq!(gain_of(&mut cx, &vars), 0.75);
+        let mut set = vars.clone();
+        set.set_uniform_on_area(&mut cx, id!(gain), &[0.25]);
+        let mut set_on_list = vars.clone();
+        set_on_list.set_uniform_on_draw_list(&mut cx, Area::Empty, id!(gain), &[0.125]);
+        let mut reapplied = vars.clone();
+        cx.with_vm(|vm| {
+            let obj = reapplied.shader_default.as_ref().unwrap().object.as_object();
+            reapplied.script_apply(vm, &Apply::ScriptReapply, &mut Scope::empty(), obj.into());
+            vm.gc();
+        });
+        for (mut vars, gain, tint) in [
+            (vars, 0.75, [1.0, 0.0, 0.0, 1.0]),
+            (set, 0.25, [1.0, 0.0, 0.0, 1.0]),
+            (set_on_list, 0.125, [1.0, 0.0, 0.0, 1.0]),
+            (reapplied, 0.5, [1.0, 0.5, 0.25, 1.0]),
+        ] {
+            vars.ensure_shader_ready(&mut cx);
+            assert!(vars.draw_shader_id.is_some());
+            assert_eq!(gain_of(&mut cx, &vars), gain);
+            let mut drawn = [0.0; 4];
+            vars.get_instance(&mut cx, id!(tint), &mut drawn);
+            assert_eq!(drawn, tint);
+        }
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn lazy_shader_reload_switches_and_compile_errors_are_reported() {
@@ -2151,6 +2233,7 @@ use mod.shader
             debug_id: id,
             pipeline_id: None,
             mapping,
+            options: Default::default(),
         });
         DrawShaderId { index }
     }
@@ -2162,8 +2245,8 @@ use mod.shader
     #[test]
     fn area_writes_skip_a_draw_call_of_another_shader() {
         let mut cx = Cx::new(Box::new(|_, _| {}));
-        let old = shader_with_uniform(&mut cx, live_id!(old_u), 4);
-        let new = shader_with_uniform(&mut cx, live_id!(new_u), 8);
+        let old = shader_with_uniform(&mut cx, id!(old_u), 4);
+        let new = shader_with_uniform(&mut cx, id!(new_u), 8);
         let list = DrawList::new(&mut cx);
         let redraw_id = cx.draw_lists[list.id()].redraw_id;
         let item = cx.draw_lists[list.id()].draw_items.push_item(
@@ -2214,7 +2297,7 @@ use mod.shader
             dyn_instances_pad: Default::default(),
             dyn_instances: [0.0; DRAW_CALL_DYN_INSTANCES],
         };
-        vars.set_uniform_on_area(&mut cx, live_id!(new_u), &[1.0, 2.0, 3.0, 4.0]);
+        vars.set_uniform_on_area(&mut cx, id!(new_u), &[1.0, 2.0, 3.0, 4.0]);
         assert_eq!(&vars.dyn_uniforms[4..8], &[1.0, 2.0, 3.0, 4.0]);
         let call = cx.draw_lists[list.id()].draw_items[0].draw_call().unwrap();
         assert_eq!(call.dyn_uniforms, vec![0.0; 4], "the old call is left for the next draw");
@@ -2240,8 +2323,8 @@ use mod.shader
             let desc = crate::makepad_script::shader_reflection::DrawShaderDesc::default();
             let mut m = cx.with_vm(|vm| CxDrawShaderMapping::from_desc(ScriptObjectRef::default(), CxDrawShaderCode::Combined { code: String::new() }, vm, &desc));
             if dyn_slots > 0 {
-                m.dyn_instances.push_placed(input(live_id!(color), 0, dyn_slots));
-                m.instances.push_placed(input(live_id!(color), 0, dyn_slots));
+                m.dyn_instances.push_placed(input(id!(color), 0, dyn_slots));
+                m.instances.push_placed(input(id!(color), 0, dyn_slots));
             }
             m.dyn_instances.total_slots = dyn_slots;
             let mut at = dyn_slots;
@@ -2253,11 +2336,11 @@ use mod.shader
             m.textures = textures.iter().map(|&id| DrawShaderTextureInput { id, tex_type: crate::makepad_script::shader::TextureType::Texture2d }).collect();
             m
         };
-        let base = mapping(4, &[(live_id!(rect_pos), 2), (live_id!(rect_size), 2)], &[live_id!(aux_tex)]);
-        let same = mapping(4, &[(live_id!(rect_pos), 2), (live_id!(rect_size), 2)], &[live_id!(aux_tex)]);
-        let more_dyn = mapping(8, &[(live_id!(rect_pos), 2), (live_id!(rect_size), 2)], &[live_id!(aux_tex)]);
-        let texture_first = mapping(4, &[(live_id!(rect_pos), 2), (live_id!(rect_size), 2)], &[live_id!(env_tex), live_id!(aux_tex)]);
-        let field_moved = mapping(4, &[(live_id!(rect_size), 2), (live_id!(rect_pos), 2)], &[live_id!(aux_tex)]);
+        let base = mapping(4, &[(id!(rect_pos), 2), (id!(rect_size), 2)], &[id!(aux_tex)]);
+        let same = mapping(4, &[(id!(rect_pos), 2), (id!(rect_size), 2)], &[id!(aux_tex)]);
+        let more_dyn = mapping(8, &[(id!(rect_pos), 2), (id!(rect_size), 2)], &[id!(aux_tex)]);
+        let texture_first = mapping(4, &[(id!(rect_pos), 2), (id!(rect_size), 2)], &[id!(env_tex), id!(aux_tex)]);
+        let field_moved = mapping(4, &[(id!(rect_size), 2), (id!(rect_pos), 2)], &[id!(aux_tex)]);
         assert_eq!(DrawVars::bound_by_position_changed(&base, &same), None);
         assert_eq!(DrawVars::bound_by_position_changed(&base, &more_dyn), None);
         assert_eq!(DrawVars::bound_by_position_changed(&base, &texture_first), Some("textures"));

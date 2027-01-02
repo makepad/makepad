@@ -403,7 +403,7 @@ impl Media {
                     return true;
                 }
                 let slot = sm.entries.slot(dir as usize, index as usize);
-                slot.replace(audio::Entry::from_cmd(entry, ctx));
+                s.entry_changes.push(slot.begin_replace(audio::Entry::from_cmd(entry, ctx)));
                 Request::Audio {
                     direction: None,
                     options: 0,
@@ -675,9 +675,11 @@ impl Media {
             .any(|s| !s.pending.is_empty())
             .then_some(now + 1_000_000)
     }
-    pub fn session_closed(&mut self, sid: u32) {
-        self.sessions.remove(&sid);
+    /// The session is closing; returns the retirement of its audio entries.
+    pub fn session_closed(&mut self, sid: u32) -> Vec<crate::media::EntryChange> {
+        let retired = self.sessions.remove(&sid).map_or_else(Vec::new, |mut sm| sm.entries.retire());
         capture_surface::close_session(sid);
+        retired
     }
 }
 

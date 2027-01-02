@@ -182,6 +182,7 @@ impl LazyFontFamily {
                     || matches!(
                         code,
                         0x203C..=0x2049
+                            | 0x24C2
                             | 0x25AA..=0x25FC
                             | 0x2600..=0x2603
                             | 0x2605..=0x260F
@@ -222,6 +223,7 @@ impl LazyFontFamily {
                     | 0x23CF
                     | 0x23E9..=0x23F3
                     | 0x23F8..=0x23FA
+                    | 0x24C2
                     | 0x25AA..=0x25AB
                     | 0x25B6
                     | 0x25C0

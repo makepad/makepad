@@ -992,12 +992,26 @@ pub struct ToWasmVideoTextureUpdated {
     pub video_id_hi: u32,
     pub current_position_lo: u32,
     pub current_position_hi: u32,
+    pub audio_only: bool,
 }
 
 #[derive(ToWasm)]
 pub struct ToWasmVideoPlaybackCompleted {
     pub video_id_lo: u32,
     pub video_id_hi: u32,
+}
+
+#[derive(ToWasm)]
+pub struct ToWasmVideoPlaybackPaused {
+    pub video_id_lo: u32,
+    pub video_id_hi: u32,
+}
+
+#[derive(ToWasm)]
+pub struct ToWasmVideoDecodingError {
+    pub video_id_lo: u32,
+    pub video_id_hi: u32,
+    pub error: String,
 }
 
 #[derive(ToWasm)]

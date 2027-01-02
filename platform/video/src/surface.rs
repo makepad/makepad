@@ -2,8 +2,8 @@
 //! ([`SurfaceHandle`]: the platform's handle, its size and pixel layout) and the completion of the
 //! GPU work that drew it ([`GpuCompletion`]). Cx makes both (`Cx::encode_surface`,
 //! `Cx::frame_completion`); capture sources make their own handles.
-use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 /// The pixels a surface holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,17 +66,6 @@ impl std::fmt::Debug for SurfaceHandle {
     }
 }
 
-/// Every completion's answer wakes the waiters (`completion_notified`); each one re-polls its own.
-static ANSWERS: Mutex<u64> = Mutex::new(0);
-static ANSWERED: Condvar = Condvar::new();
-
-/// A frame completion answered (the HAL's notify for `hal_frame_completion`, any thread): the
-/// waiting readers look at theirs.
-pub fn completion_notified() {
-    *ANSWERS.lock().unwrap_or_else(|e| e.into_inner()) += 1;
-    ANSWERED.notify_all();
-}
-
 /// A sync_file the reader's GPU waits on (Linux).
 #[cfg(all(target_os = "linux", not(makepad_os)))]
 pub type SyncFile = std::os::fd::OwnedFd;
@@ -86,18 +75,40 @@ pub struct SyncFile {
     _never: (),
 }
 
+/// What a [`CompletionSource`] answers: complete, with a sync_file the reader's GPU waits on or
+/// none; or failed.
+pub type SourceAnswer = Result<Option<SyncFile>, String>;
+
 /// Where a completion's answer comes from (Cx: the HAL's frame completion): `None` while
-/// pending; complete, with a sync_file the reader's GPU waits on or none; or failed.
-pub trait CompletionSource: Send {
-    fn poll(&mut self) -> Option<Result<Option<SyncFile>, String>>;
+/// pending. An answered source goes on answering: several readers may look at once.
+pub trait CompletionSource: Send + Sync {
+    fn poll(&self) -> Option<SourceAnswer>;
+    /// Waits at most `timeout` for the answer; woken by it, never by a timer.
+    fn wait(&self, timeout: Duration) -> Option<SourceAnswer>;
 }
 
 struct Inner {
     /// None once answered (or complete from the start).
-    source: Option<Box<dyn CompletionSource>>,
+    source: Option<Arc<dyn CompletionSource>>,
     answer: Option<Result<(), String>>,
     #[cfg(all(target_os = "linux", not(makepad_os)))]
     sync_file: Option<std::os::fd::OwnedFd>,
+}
+
+impl Inner {
+    fn settle(&mut self, answer: SourceAnswer) {
+        self.source = None;
+        self.answer = Some(match answer {
+            #[cfg(all(target_os = "linux", not(makepad_os)))]
+            Ok(sync) => {
+                self.sync_file = sync;
+                Ok(())
+            }
+            #[cfg(any(not(target_os = "linux"), makepad_os))]
+            Ok(_) => Ok(()),
+            Err(e) => Err(e),
+        });
+    }
 }
 
 /// When a frame's pictures may be read (`Cx::frame_completion`; one per frame, cloned for every
@@ -117,8 +128,8 @@ impl GpuCompletion {
         })))
     }
 
-    /// Answered by `source`, which calls [`completion_notified`] when it has its answer.
-    pub fn from_source(source: Box<dyn CompletionSource>) -> GpuCompletion {
+    /// Answered by `source`.
+    pub fn from_source(source: Arc<dyn CompletionSource>) -> GpuCompletion {
         GpuCompletion(Arc::new(Mutex::new(Inner {
             source: Some(source),
             answer: None,
@@ -129,47 +140,75 @@ impl GpuCompletion {
 
     /// The answer, once there is one.
     pub fn poll(&self) -> Option<Result<(), String>> {
-        let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut s = self.inner();
         if s.answer.is_none() {
-            let answer = s.source.as_mut()?.poll()?;
-            s.source = None;
-            match answer {
-                Ok(sync) => {
-                    #[cfg(all(target_os = "linux", not(makepad_os)))]
-                    {
-                        s.sync_file = sync;
-                    }
-                    #[cfg(any(not(target_os = "linux"), makepad_os))]
-                    let _ = sync;
-                    s.answer = Some(Ok(()));
-                }
-                Err(e) => s.answer = Some(Err(e)),
-            }
+            let answer = s.source.as_ref()?.poll()?;
+            s.settle(answer);
         }
         s.answer.clone()
     }
 
     /// Waits (at most `timeout`) for the answer; woken by it, never by a timer.
     pub fn wait(&self, timeout: Duration) -> Result<(), String> {
-        let until = Instant::now() + timeout;
-        loop {
-            let seen = *ANSWERS.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(answer) = self.poll() {
-                return answer;
-            }
-            let left = until.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return Err("the frame's GPU work never completed".into());
-            }
-            let guard = ANSWERS.lock().unwrap_or_else(|e| e.into_inner());
-            let _ = ANSWERED.wait_timeout_while(guard, left, |n| *n == seen);
+        // the source is waited for outside the lock: other readers poll meanwhile
+        let source = self.inner().source.clone();
+        let answer = source.and_then(|source| source.wait(timeout));
+        let mut s = self.inner();
+        if let Some(answer) = answer.filter(|_| s.answer.is_none()) {
+            s.settle(answer);
         }
+        s.answer.clone().unwrap_or_else(|| Err("the frame's GPU work never completed".into()))
+    }
+
+    fn inner(&self) -> std::sync::MutexGuard<'_, Inner> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// A sync_file of its own for the reader's GPU to wait on (Linux), once answered; `None`
     /// when the work is complete already.
     #[cfg(all(target_os = "linux", not(makepad_os)))]
     pub fn sync_file(&self) -> Option<std::os::fd::OwnedFd> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).sync_file.as_ref().and_then(|fd| fd.try_clone().ok())
+        self.inner().sync_file.as_ref().and_then(|fd| fd.try_clone().ok())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Condvar;
+
+    /// Answers once told to, and says when somebody waits.
+    #[derive(Default)]
+    struct Told(Mutex<(bool, u32)>, Condvar);
+
+    impl CompletionSource for Told {
+        fn poll(&self) -> Option<SourceAnswer> {
+            self.0.lock().unwrap().0.then_some(Ok(None))
+        }
+        fn wait(&self, timeout: Duration) -> Option<SourceAnswer> {
+            let mut told = self.0.lock().unwrap();
+            told.1 += 1;
+            self.1.notify_all();
+            self.1.wait_timeout_while(told, timeout, |t| !t.0).unwrap().0.0.then_some(Ok(None))
+        }
+    }
+
+    #[test]
+    fn a_waiting_reader_leaves_the_others_free_to_poll() {
+        let source = Arc::new(Told::default());
+        let ready = GpuCompletion::from_source(source.clone());
+        assert!(ready.wait(Duration::ZERO).is_err(), "a timeout is no answer");
+        std::thread::scope(|scope| {
+            let waiters = [(); 2].map(|_| scope.spawn(|| ready.wait(Duration::from_secs(10))));
+            let both = source.1.wait_timeout_while(source.0.lock().unwrap(), Duration::from_secs(10), |t| t.1 < 3).unwrap().0;
+            assert_eq!(both.1, 3);
+            drop(both);
+            assert!(ready.poll().is_none());
+            source.0.lock().unwrap().0 = true;
+            source.1.notify_all();
+            for waiter in waiters { waiter.join().unwrap().unwrap(); }
+        });
+        assert!(matches!(ready.poll(), Some(Ok(()))));
+        assert_eq!(Arc::strong_count(&source), 1, "an answered completion lets its source go");
     }
 }

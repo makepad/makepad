@@ -9,7 +9,7 @@ use {
             DragEvent, DragItem, DragResponse, DropEvent, Event, KeyModifiers, MouseDownEvent,
             MouseMoveEvent, MouseUpEvent, NetworkResponse, ScrollEvent, TextClipboardEvent,
             TimerEvent, ToWasmMsgEvent, TouchUpdateEvent,
-            VideoDecodingErrorEvent, VideoPlaybackCompletedEvent, VideoPlaybackPreparedEvent,
+            VideoDecodingErrorEvent, VideoPlaybackCompletedEvent, VideoPlaybackPausedEvent, VideoPlaybackPreparedEvent,
             VideoPlaybackResourcesReleasedEvent, VideoSource, VideoTextureUpdatedEvent, WebHostBytesEvent,
             WindowGeom,
         },
@@ -324,7 +324,7 @@ impl Cx {
             let block_id = LiveId(to_wasm.read_u64());
             let skip = to_wasm.read_block_skip();
             match block_id {
-                live_id!(ToWasmInit) => {
+                id!(ToWasmInit) => {
                     let tw = ToWasmInit::read_to_wasm(&mut to_wasm);
                     self.a11y.set_text_geometry_enabled(false);
                     self.set_web_a11y_enabled(tw.a11y_enabled);
@@ -416,11 +416,11 @@ impl Cx {
                     self.redraw_all();
                 }
 
-                live_id!(ToWasmA11yState) => {
+                id!(ToWasmA11yState) => {
                     let tw = ToWasmA11yState::read_to_wasm(&mut to_wasm);
                     self.set_web_a11y_enabled(tw.enabled);
                 }
-                live_id!(ToWasmA11yAction) => {
+                id!(ToWasmA11yAction) => {
                     let tw = ToWasmA11yAction::read_to_wasm(&mut to_wasm);
                     match makepad_a11y::wire::decode_action(tw.bytes.as_slice()) {
                         Ok(request) => {
@@ -441,7 +441,7 @@ impl Cx {
                         Err(error) => crate::error!("web accessibility action: {error}"),
                     }
                 }
-                live_id!(ToWasmResizeWindow) => {
+                id!(ToWasmResizeWindow) => {
                     let tw = ToWasmResizeWindow::read_to_wasm(&mut to_wasm);
                     let new_geom: WindowGeom = tw.window_info.into();
                     crate::video::set_display_rotation(new_geom.display_rotation.quarter_turns());
@@ -455,7 +455,7 @@ impl Cx {
                     }
                 }
 
-                live_id!(ToWasmAnimationFrame) => {
+                id!(ToWasmAnimationFrame) => {
                     let tw = ToWasmAnimationFrame::read_to_wasm(&mut to_wasm);
                     is_animation_frame = Some(tw.time);
                     // A page without threads: this frame may run one deferred job.
@@ -469,7 +469,7 @@ impl Cx {
                     }
                 }
 
-                live_id!(ToWasmTouchUpdate) => {
+                id!(ToWasmTouchUpdate) => {
                     let mut e: TouchUpdateEvent = ToWasmTouchUpdate::read_to_wasm(&mut to_wasm).into();
                     let window_id = e.window_id;
                     for touch in e.touches.iter_mut() {
@@ -492,7 +492,7 @@ impl Cx {
                     self.end_touch_update(&e.touches);
                 }
 
-                live_id!(ToWasmMouseDown) => {
+                id!(ToWasmMouseDown) => {
                     let mut e: MouseDownEvent = ToWasmMouseDown::read_to_wasm(&mut to_wasm).into();
                     self.dpi_override_scale(&mut e.abs, e.window_id);
                     self.fingers.process_tap_count(e.abs, e.time);
@@ -500,58 +500,58 @@ impl Cx {
                     self.call_event_handler(&Event::MouseDown(e))
                 }
 
-                live_id!(ToWasmMouseMove) => {
+                id!(ToWasmMouseMove) => {
                     let mut e: MouseMoveEvent = ToWasmMouseMove::read_to_wasm(&mut to_wasm).into();
                     self.dpi_override_scale(&mut e.abs, e.window_id);
                     self.call_event_handler(&Event::MouseMove(e.into()));
-                    self.fingers.cycle_hover_area(live_id!(mouse).into());
+                    self.fingers.cycle_hover_area(id!(mouse).into());
                     self.fingers.switch_captures();
                 }
 
-                live_id!(ToWasmMouseUp) => {
+                id!(ToWasmMouseUp) => {
                     let mut e: MouseUpEvent = ToWasmMouseUp::read_to_wasm(&mut to_wasm).into();
                     self.dpi_override_scale(&mut e.abs, e.window_id);
                     let button = e.button;
                     self.call_event_handler(&Event::MouseUp(e.into()));
                     self.fingers.mouse_up(button);
-                    self.fingers.cycle_hover_area(live_id!(mouse).into());
+                    self.fingers.cycle_hover_area(id!(mouse).into());
                 }
 
-                live_id!(ToWasmScroll) => {
+                id!(ToWasmScroll) => {
                     let mut e: ScrollEvent = ToWasmScroll::read_to_wasm(&mut to_wasm).into();
                     self.dpi_override_scale(&mut e.abs, e.window_id);
                     self.call_event_handler(&Event::Scroll(e.into()));
                 }
 
-                live_id!(ToWasmKeyDown) => {
+                id!(ToWasmKeyDown) => {
                     let tw = ToWasmKeyDown::read_to_wasm(&mut to_wasm);
                     self.keyboard.process_key_down(tw.key.clone().into());
                     self.call_event_handler(&Event::KeyDown(tw.key.into()));
                 }
 
-                live_id!(ToWasmKeyUp) => {
+                id!(ToWasmKeyUp) => {
                     let tw = ToWasmKeyUp::read_to_wasm(&mut to_wasm);
                     self.keyboard.process_key_up(tw.key.clone().into());
                     self.call_event_handler(&Event::KeyUp(tw.key.into()));
                 }
 
-                live_id!(ToWasmPhysicalKeyboard) => {
+                id!(ToWasmPhysicalKeyboard) => {
                     let tw = ToWasmPhysicalKeyboard::read_to_wasm(&mut to_wasm);
                     self.update_physical_keyboard_state(tw.connected);
                 }
 
-                live_id!(ToWasmTextInput) => {
+                id!(ToWasmTextInput) => {
                     let tw = ToWasmTextInput::read_to_wasm(&mut to_wasm);
                     self.call_event_handler(&Event::TextInput(tw.into()));
                 }
 
-                live_id!(ToWasmGpuInventory) => {
+                id!(ToWasmGpuInventory) => {
                     let tw = ToWasmGpuInventory::read_to_wasm(&mut to_wasm);
                     let json = gpu_inventory_json(&self.gpu_inventory(), self.os.regions.store.stats());
                     self.os.from_wasm(FromWasmGpuInventory { request_id: tw.request_id, json });
                 }
 
-                live_id!(ToWasmTextCopy) => {
+                id!(ToWasmTextCopy) => {
                     let e = TextClipboardEvent::default();
                     self.call_event_handler(&Event::TextCopy(e.clone()));
                     if let Some(write) = e.written() {
@@ -563,7 +563,7 @@ impl Cx {
                     }
                 }
 
-                live_id!(ToWasmTextCut) => {
+                id!(ToWasmTextCut) => {
                     let e = TextClipboardEvent::default();
                     self.call_event_handler(&Event::TextCut(e.clone()));
                     if let Some(write) = e.written() {
@@ -575,7 +575,7 @@ impl Cx {
                     }
                 }
 
-                live_id!(ToWasmPasteFlavours) => {
+                id!(ToWasmPasteFlavours) => {
                     let tw = ToWasmPasteFlavours::read_to_wasm(&mut to_wasm);
                     let some = |s: String| Some(s).filter(|s| !s.is_empty());
                     self.clipboard.web_paste = Some(crate::clipboard_read::ClipboardContent {
@@ -591,7 +591,7 @@ impl Cx {
                     }
                 }
 
-                live_id!(ToWasmGpuFrameTimes) => {
+                id!(ToWasmGpuFrameTimes) => {
                     let tw = ToWasmGpuFrameTimes::read_to_wasm(&mut to_wasm);
                     self.os.window_gpu_time.completed(&tw.times);
                     for (start, ms) in tw.starts.iter().zip(&tw.times) {
@@ -602,12 +602,12 @@ impl Cx {
                     }
                 }
 
-                live_id!(ToWasmModuleLinked) => {
+                id!(ToWasmModuleLinked) => {
                     let tw = ToWasmModuleLinked::read_to_wasm(&mut to_wasm);
                     super::wasm_link::linked(tw.request_id, tw.slots, tw.error);
                 }
 
-                live_id!(ToWasmStorageResult) => {
+                id!(ToWasmStorageResult) => {
                     let tw = ToWasmStorageResult::read_to_wasm(&mut to_wasm);
                     let request_id = StorageRequestId(
                         tw.request_id_lo as u64 | ((tw.request_id_hi as u64) << 32),
@@ -656,19 +656,20 @@ impl Cx {
                         storage_responses.push(response);
                     }
                 }
-                live_id!(ToWasmGpuCompletion) => {
+                id!(ToWasmGpuCompletion) => {
                     let tw=ToWasmGpuCompletion::read_to_wasm(&mut to_wasm);
                     let serial=tw.serial_lo as u64|((tw.serial_hi as u64)<<32);
                     if self.os.completion_pending==serial {
                         self.os.completion_pending=0;
-                        if tw.success {self.textures.1.serials.complete(serial);}
-                        self.call_event_handler(&Event::Signal);
+                        // No event, as on native: it would visit every widget after every frame.
+                        // Who waits for a frame asks `frame_completion_serial`.
                         if tw.success {
+                            self.textures.1.serials.complete(serial);
                             self.poll_texture_lifetimes();
                         }
                     }
                 }
-                live_id!(ToWasmRenderTextureCapture) => {
+                id!(ToWasmRenderTextureCapture) => {
                     let tw = ToWasmRenderTextureCapture::read_to_wasm(&mut to_wasm);
                     if tw.ticket_lo != 0 || tw.ticket_hi != 0 {
                         self.web_texture_readback_chunk(tw);
@@ -700,7 +701,7 @@ impl Cx {
                     }
                 }
 
-                live_id!(ToWasmSignal) => {
+                id!(ToWasmSignal) => {
                     let tw = ToWasmSignal::read_to_wasm(&mut to_wasm);
                     if tw.flags & (1 | 4) != 0 {
                         self.handle_media_signals();
@@ -716,11 +717,11 @@ impl Cx {
                         self.dispatch_network_runtime_events();
                     }
                     if tw.flags & 2 != 0 {
-                        self.handle_action_receiver();
+                        self.pump_action_receiver_if_started();
                     }
                 }
 
-                live_id!(ToWasmAppLifecycle) => {
+                id!(ToWasmAppLifecycle) => {
                     let tw = ToWasmAppLifecycle::read_to_wasm(&mut to_wasm);
                     match tw.state {
                         0 => {
@@ -746,7 +747,7 @@ impl Cx {
                     }
                 }
 
-                live_id!(ToWasmTimerFired) => {
+                id!(ToWasmTimerFired) => {
                     let tw = ToWasmTimerFired::read_to_wasm(&mut to_wasm);
                     let e = TimerEvent {
                         timer_id: tw.timer_id as u64,
@@ -756,19 +757,19 @@ impl Cx {
                     self.call_event_handler(&Event::Timer(e));
                 }
 
-                live_id!(ToWasmWindowGotFocus) => {
+                id!(ToWasmWindowGotFocus) => {
                     self.call_window_zero_focus_event(true);
                 }
 
-                live_id!(ToWasmWindowLostFocus) => {
+                id!(ToWasmWindowLostFocus) => {
                     self.call_window_zero_focus_event(false);
                 }
 
-                live_id!(ToWasmRedrawAll) => {
+                id!(ToWasmRedrawAll) => {
                     self.redraw_all();
                 }
 
-                live_id!(ToWasmGpuReset) => {
+                id!(ToWasmGpuReset) => {
                     // Nothing of the old context survived: every resource is
                     // rebuilt from its CPU-side description on the next
                     // paint, and the readbacks the loss failed may run again.
@@ -778,12 +779,12 @@ impl Cx {
                     self.redraw_all();
                 }
 
-                live_id!(ToWasmInstanceUploadFailed) => {
+                id!(ToWasmInstanceUploadFailed) => {
                     let failed = ToWasmInstanceUploadFailed::read_to_wasm(&mut to_wasm);
                     self.webgl_instance_upload_failed(failed);
                 }
 
-                live_id!(ToWasmWebGLShadersDone) => {
+                id!(ToWasmWebGLShadersDone) => {
                     let tw = ToWasmWebGLShadersDone::read_to_wasm(&mut to_wasm);
                     self.os.webgl_shaders_pending =
                         self.os.webgl_shaders_pending.saturating_sub(tw.count);
@@ -794,7 +795,7 @@ impl Cx {
                     }
                 }
 
-                live_id!(ToWasmWebGLShadersLinked) => {
+                id!(ToWasmWebGLShadersLinked) => {
                     let tw = ToWasmWebGLShadersLinked::read_to_wasm(&mut to_wasm);
                     self.os.webgl_shaders_waiting += tw.count;
                     if tw.count > 0 {
@@ -802,7 +803,7 @@ impl Cx {
                     }
                 }
 
-                live_id!(ToWasmPaintDirty) => {
+                id!(ToWasmPaintDirty) => {
                     if let Some(window_id) = self.windows.current_id_zero() {
                         if let Some(main_pass_id) = self.windows[window_id].main_pass_id {
                             self.passes[main_pass_id].paint_dirty = true;
@@ -810,21 +811,21 @@ impl Cx {
                     }
                 }
 
-                live_id!(ToWasmLiveFileChange) => {
+                id!(ToWasmLiveFileChange) => {
                     let tw = ToWasmLiveFileChange::read_to_wasm(&mut to_wasm);
                     self.script_data
                         .live_reload
                         .queue_file_change(tw.file_name, tw.content);
                 }
 
-                live_id!(ToWasmLocationChange) => {
+                id!(ToWasmLocationChange) => {
                     let tw = ToWasmLocationChange::read_to_wasm(&mut to_wasm);
                     if self.update_web_location_state(tw.pathname, tw.search, tw.hash) {
                         self.call_event_handler(&Event::Signal);
                     }
                 }
 
-                live_id!(ToWasmFileDrag) => {
+                id!(ToWasmFileDrag) => {
                     let tw = ToWasmFileDrag::read_to_wasm(&mut to_wasm);
                     let mut abs = if tw.left {
                         crate::dvec2(-100000.0, -100000.0)
@@ -859,7 +860,7 @@ impl Cx {
                     }
                 }
 
-                live_id!(ToWasmFileDrop) => {
+                id!(ToWasmFileDrop) => {
                     let tw = ToWasmFileDrop::read_to_wasm(&mut to_wasm);
                     match Self::web_virtual_files(tw.files, self.file_dialogs.limits()) {
                         Ok(files) => {
@@ -884,14 +885,14 @@ impl Cx {
                     self.drag_drop.cycle_drag();
                 }
 
-                live_id!(ToWasmFileDropError) => {
+                id!(ToWasmFileDropError) => {
                     let tw = ToWasmFileDropError::read_to_wasm(&mut to_wasm);
                     crate::error!("web file drop rejected: {}", tw.error);
                     self.call_event_handler(&Event::DragEnd);
                     self.drag_drop.cycle_drag();
                 }
 
-                live_id!(ToWasmFileDialogResult) => {
+                id!(ToWasmFileDialogResult) => {
                     let tw = ToWasmFileDialogResult::read_to_wasm(&mut to_wasm);
                     let id = LiveId::from_lo_hi(tw.id_lo, tw.id_hi);
                     let pending = self.file_dialogs.finish(id);
@@ -923,7 +924,7 @@ impl Cx {
                     self.handle_actions();
                 }
 
-                live_id!(ToWasmHTTPResponse) => {
+                id!(ToWasmHTTPResponse) => {
                     let tw = ToWasmHTTPResponse::read_to_wasm(&mut to_wasm);
                     network_responses.push(NetworkResponse::HttpResponse {
                         request_id: LiveId::from_lo_hi(tw.request_id_lo, tw.request_id_hi),
@@ -936,7 +937,7 @@ impl Cx {
                     });
                 }
 
-                live_id!(ToWasmHttpRequestError) => {
+                id!(ToWasmHttpRequestError) => {
                     let tw = ToWasmHttpRequestError::read_to_wasm(&mut to_wasm);
                     network_responses.push(NetworkResponse::HttpError {
                         request_id: LiveId::from_lo_hi(tw.request_id_lo, tw.request_id_hi),
@@ -947,7 +948,7 @@ impl Cx {
                     });
                 }
 
-                live_id!(ToWasmHttpResponseProgress) => {
+                id!(ToWasmHttpResponseProgress) => {
                     let tw = ToWasmHttpResponseProgress::read_to_wasm(&mut to_wasm);
                     network_responses.push(NetworkResponse::HttpProgress {
                         request_id: LiveId::from_lo_hi(tw.request_id_lo, tw.request_id_hi),
@@ -958,7 +959,7 @@ impl Cx {
                     });
                 }
 
-                live_id!(ToWasmHttpUploadProgress) => {
+                id!(ToWasmHttpUploadProgress) => {
                     let tw = ToWasmHttpUploadProgress::read_to_wasm(&mut to_wasm);
                     network_responses.push(NetworkResponse::HttpProgress {
                         request_id: LiveId::from_lo_hi(tw.request_id_lo, tw.request_id_hi),
@@ -968,7 +969,7 @@ impl Cx {
                         },
                     });
                 }
-                live_id!(ToWasmPermissionResult) => {
+                id!(ToWasmPermissionResult) => {
                     let tw = ToWasmPermissionResult::read_to_wasm(&mut to_wasm);
                     let permission = match tw.permission.as_str() {
                         "microphone" => Permission::AudioInput,
@@ -992,7 +993,7 @@ impl Cx {
                         status,
                     }));
                 }
-                live_id!(ToWasmLocationUpdate) => {
+                id!(ToWasmLocationUpdate) => {
                     let tw = ToWasmLocationUpdate::read_to_wasm(&mut to_wasm);
                     self.call_event_handler(&Event::LocationUpdate(
                         crate::event::LocationUpdateEvent {
@@ -1006,7 +1007,7 @@ impl Cx {
                         },
                     ));
                 }
-                live_id!(ToWasmLocationError) => {
+                id!(ToWasmLocationError) => {
                     let tw = ToWasmLocationError::read_to_wasm(&mut to_wasm);
                     let error = if tw.code == 1 {
                         crate::event::LocationErrorEvent::PermissionDenied
@@ -1016,7 +1017,7 @@ impl Cx {
                     self.call_event_handler(&Event::LocationError(error));
                 }
                 /*
-                live_id!(ToWasmWebSocketClose) => {
+                id!(ToWasmWebSocketClose) => {
                     let tw = ToWasmWebSocketClose::read_to_wasm(&mut to_wasm);
                     network_responses.push(NetworkResponseEvent{
                         request_id: LiveId::from_lo_hi(tw.request_id_lo, tw.request_id_hi),
@@ -1024,7 +1025,7 @@ impl Cx {
                     });
                 }
 
-                live_id!(ToWasmWebSocketOpen) => {
+                id!(ToWasmWebSocketOpen) => {
                     let tw = ToWasmWebSocketOpen::read_to_wasm(&mut to_wasm);
                     network_responses.push(NetworkResponseEvent{
                         request_id: LiveId::from_lo_hi(tw.request_id_lo, tw.request_id_hi),
@@ -1032,28 +1033,28 @@ impl Cx {
                     });
                 }
 
-                live_id!(ToWasmWebSocketError) => {
+                id!(ToWasmWebSocketError) => {
                     let tw = ToWasmWebSocketError::read_to_wasm(&mut to_wasm);
                     network_responses.push(NetworkResponseEvent{
                         request_id: LiveId::from_lo_hi(tw.request_id_lo, tw.request_id_hi),
                         response: NetworkResponse::WebSocketError(tw.error)
                     });
                 }
-                live_id!(ToWasmWebSocketString) => {
+                id!(ToWasmWebSocketString) => {
                     let tw = ToWasmWebSocketString::read_to_wasm(&mut to_wasm);
                     network_responses.push(NetworkResponseEvent{
                         request_id: LiveId::from_lo_hi(tw.request_id_lo, tw.request_id_hi),
                         response: NetworkResponse::WebSocketString(tw.data)
                     });
                 }
-                live_id!(ToWasmWebSocketBinary) => {
+                id!(ToWasmWebSocketBinary) => {
                     let tw = ToWasmWebSocketBinary::read_to_wasm(&mut to_wasm);
                     network_responses.push(NetworkResponseEvent{
                         request_id: LiveId::from_lo_hi(tw.request_id_lo, tw.request_id_hi),
                         response: NetworkResponse::WebSocketBinary(tw.data.into_vec_u8())
                     });
                 }*/
-                live_id!(ToWasmVideoPlaybackPrepared) => {
+                id!(ToWasmVideoPlaybackPrepared) => {
                     let tw = ToWasmVideoPlaybackPrepared::read_to_wasm(&mut to_wasm);
                     let video_id = LiveId::from_lo_hi(tw.video_id_lo, tw.video_id_hi);
                     let duration = (tw.duration_lo as u128) | ((tw.duration_hi as u128) << 32);
@@ -1074,7 +1075,7 @@ impl Cx {
                     ));
                 }
 
-                live_id!(ToWasmVideoTextureUpdated) => {
+                id!(ToWasmVideoTextureUpdated) => {
                     let tw = ToWasmVideoTextureUpdated::read_to_wasm(&mut to_wasm);
                     let video_id = LiveId::from_lo_hi(tw.video_id_lo, tw.video_id_hi);
                     let current_position_ms =
@@ -1095,10 +1096,13 @@ impl Cx {
                         rgba_gl_2d: false,
                         },
                     ));
-                    self.redraw_all();
+                    // A source without a picture changed no texture.
+                    if !tw.audio_only {
+                        self.redraw_all();
+                    }
                 }
 
-                live_id!(ToWasmVideoPlaybackCompleted) => {
+                id!(ToWasmVideoPlaybackCompleted) => {
                     let tw = ToWasmVideoPlaybackCompleted::read_to_wasm(&mut to_wasm);
                     let video_id = LiveId::from_lo_hi(tw.video_id_lo, tw.video_id_hi);
                     self.call_event_handler(&Event::VideoPlaybackCompleted(
@@ -1106,7 +1110,23 @@ impl Cx {
                     ));
                 }
 
-                live_id!(ToWasmVideoPlaybackResourcesReleased) => {
+                id!(ToWasmVideoPlaybackPaused) => {
+                    let tw = ToWasmVideoPlaybackPaused::read_to_wasm(&mut to_wasm);
+                    let video_id = LiveId::from_lo_hi(tw.video_id_lo, tw.video_id_hi);
+                    self.call_event_handler(&Event::VideoPlaybackPaused(
+                        VideoPlaybackPausedEvent { video_id },
+                    ));
+                }
+
+                id!(ToWasmVideoDecodingError) => {
+                    let tw = ToWasmVideoDecodingError::read_to_wasm(&mut to_wasm);
+                    let video_id = LiveId::from_lo_hi(tw.video_id_lo, tw.video_id_hi);
+                    self.call_event_handler(&Event::VideoDecodingError(
+                        VideoDecodingErrorEvent { video_id, error: tw.error },
+                    ));
+                }
+
+                id!(ToWasmVideoPlaybackResourcesReleased) => {
                     let tw = ToWasmVideoPlaybackResourcesReleased::read_to_wasm(&mut to_wasm);
                     let video_id = LiveId::from_lo_hi(tw.video_id_lo, tw.video_id_hi);
                     self.call_event_handler(&Event::VideoPlaybackResourcesReleased(
@@ -1114,30 +1134,30 @@ impl Cx {
                     ));
                 }
 
-                live_id!(ToWasmHostBytes) => {
+                id!(ToWasmHostBytes) => {
                     let tw = ToWasmHostBytes::read_to_wasm(&mut to_wasm);
                     self.call_event_handler(&Event::WebHostBytes(WebHostBytesEvent {
                         channel: tw.channel,
                         bytes: tw.bytes.into_vec_u8(),
                     }));
                 }
-                live_id!(ToWasmPointerLockChanged) => {
+                id!(ToWasmPointerLockChanged) => {
                     let tw = ToWasmPointerLockChanged::read_to_wasm(&mut to_wasm);
                     self.call_event_handler(&Event::MousePointerLockChanged(tw.locked));
                 }
-                live_id!(ToWasmPeerResourceMode) => {
+                id!(ToWasmPeerResourceMode) => {
                     let tw = ToWasmPeerResourceMode::read_to_wasm(&mut to_wasm);
                     self.os.offline_resources_only = tw.offline_only;
                 }
-                live_id!(ToWasmProvideDependency) => {
+                id!(ToWasmProvideDependency) => {
                     let tw = ToWasmProvideDependency::read_to_wasm(&mut to_wasm);
                     self.provide_peer_dependency(&tw.path, std::rc::Rc::new(tw.bytes.into_vec_u8()));
                 }
-                live_id!(ToWasmAudioDeviceList) => {
+                id!(ToWasmAudioDeviceList) => {
                     let tw = ToWasmAudioDeviceList::read_to_wasm(&mut to_wasm);
                     self.os.web_audio().lock().unwrap_or_else(|e| e.into_inner()).to_wasm_audio_device_list(tw);
                 }
-                live_id!(ToWasmMidiPortList) => {
+                id!(ToWasmMidiPortList) => {
                     let tw = ToWasmMidiPortList::read_to_wasm(&mut to_wasm);
                     self.os
                         .web_midi()
@@ -1145,7 +1165,7 @@ impl Cx {
                         .unwrap()
                         .to_wasm_midi_port_list(tw);
                 }
-                live_id!(ToWasmMidiInputData) => {
+                id!(ToWasmMidiInputData) => {
                     let tw = ToWasmMidiInputData::read_to_wasm(&mut to_wasm);
                     self.os
                         .web_midi()
@@ -1292,6 +1312,7 @@ impl Cx {
                 }
             }
         }
+        self.webgpu_prewarm_shaders();
         std::mem::swap(self.os.from_wasm.as_mut().unwrap(), &mut self.os.frame_cmds);
         if !self.os.uniforms.is_empty() {
             let data = WasmPtrU8::new(self.os.uniforms.as_bytes());
@@ -1934,6 +1955,8 @@ impl CxOsApi for Cx {
             ToWasmVideoPlaybackPrepared::to_js_code(),
             ToWasmVideoTextureUpdated::to_js_code(),
             ToWasmVideoPlaybackCompleted::to_js_code(),
+            ToWasmVideoPlaybackPaused::to_js_code(),
+            ToWasmVideoDecodingError::to_js_code(),
             ToWasmVideoPlaybackResourcesReleased::to_js_code(),
         ]);
 
@@ -1985,16 +2008,20 @@ impl CxOsApi for Cx {
             FromWasmSpreadFirstDraws::to_js_code(),
             FromWasmCompileWebGLShader::to_js_code(),
             FromWasmCompileWebGpuShader::to_js_code(),
+            FromWasmUseWebGpuShader::to_js_code(),
             FromWasmAllocArrayBuffer::to_js_code(),
+            FromWasmUpdateArrayBuffer::to_js_code(),
             FromWasmCreateInstanceSlab::to_js_code(),
             FromWasmWriteInstanceRegion::to_js_code(),
             FromWasmFlushInstanceUploads::to_js_code(),
             FromWasmAllocIndexBuffer::to_js_code(),
+            FromWasmUpdateIndexBuffer::to_js_code(),
             FromWasmAllocVao::to_js_code(),
             FromWasmFreeWebGLResources::to_js_code(),
             FromWasmPollGpuCompletion::to_js_code(),
             FromWasmAllocTextureImage2D_BGRAu8_32::to_js_code(),
             FromWasmUpdateTextureRect_BGRAu8_32::to_js_code(),
+            FromWasmUpdateTextureRect_f32::to_js_code(),
             FromWasmAllocTextureImage2D_Ru8::to_js_code(),
             FromWasmAllocTextureImage2D_Rf32::to_js_code(),
             FromWasmAllocTextureImage2D_RGBAf32::to_js_code(),

@@ -48,7 +48,7 @@ pub use surface::{Offscreen, VkSurfaceSource};
 use super::exec::{self, Gpu, PipeStatus};
 #[cfg(target_os = "android")]
 use super::Shell;
-use super::{Backend, Pixels};
+use super::{Backend, WindowRead};
 use crate::buffers::{CmdView, PipelineBlob};
 use crate::cmds::PipelineLayout;
 use crate::ledger::{Kind, LedgerEntry};
@@ -123,6 +123,8 @@ pub struct Vulkan {
     draw_images: Vec<sets::ImageBinding>,
     /// What the pass's earlier draws resolved (`frame::DrawMemo`).
     draw_memo: frame::DrawMemo,
+    /// Scratch of `encode_pass`, taken over from pass to pass.
+    scratch: frame::FrameScratch,
     /// The draws' descriptor sets, kept across frames (`sets::KeptSets`).
     kept: sets::KeptSets,
     passes: FastMap<PassKey, Arc<RenderPass>>,
@@ -225,7 +227,7 @@ fn publish_ui_reserve(heap_size: Option<u64>) -> u64 {
 impl Vulkan {
     /// `sessions` makes a completion's session look; `notify` (the shell's events) every pump.
     #[cfg(target_os = "linux")]
-    pub fn new(flags: u32, sessions: super::SessionNotify, notify: Arc<dyn Fn() + Send + Sync>) -> Result<Self, String> {
+    pub fn new(flags: u32, sessions: crate::doorbell::SessionBells, notify: crate::doorbell::Doorbell) -> Result<Self, String> {
         if flags & open_flags::OFFSCREEN_WINDOWS == 0 {
             let shell = super::linux::Shared::global();
             shell.start(flags, notify)?;
@@ -236,7 +238,7 @@ impl Vulkan {
 
     /// On a started Linux shell (X11, Wayland or the DRM/KMS direct shell).
     #[cfg(target_os = "linux")]
-    pub fn on_shell(flags: u32, sessions: super::SessionNotify, shell: &'static super::linux::Shared) -> Result<Self, String> {
+    pub fn on_shell(flags: u32, sessions: crate::doorbell::SessionBells, shell: &'static super::linux::Shared) -> Result<Self, String> {
         let mut backend = Self::with_sources(flags, sessions, super::linux::surface_source(shell), Box::new(NativeImages::default()))?;
         backend.info.flags |= info_flags::DISPLAY_CLOCK | info_flags::WINDOW_BADGES | info_flags::WINDOW_LAYERS;
         if shell.client_chrome() { backend.info.flags |= info_flags::CLIENT_CHROME; }
@@ -248,7 +250,7 @@ impl Vulkan {
     }
 
     /// Shell construction seam. Native surface loss only retires Windows' swapchain objects.
-    pub fn with_sources(flags: u32, sessions: super::SessionNotify, mut source: Box<dyn VkSurfaceSource>, sharing: Box<dyn VkExternalImages>) -> Result<Self, String> {
+    pub fn with_sources(flags: u32, sessions: crate::doorbell::SessionBells, mut source: Box<dyn VkSurfaceSource>, sharing: Box<dyn VkExternalImages>) -> Result<Self, String> {
         if flags & open_flags::OFFSCREEN_WINDOWS != 0 { source = Box::new(Offscreen); }
         let mut extensions = source.instance_extensions();
         if !extensions.is_empty() && !extensions.contains(&makepad_vulkan::vk::KHR_SURFACE_NAME) { extensions.push(makepad_vulkan::vk::KHR_SURFACE_NAME); }
@@ -301,7 +303,7 @@ impl Vulkan {
         crate::gpu_limits::set_max_gpu_buffer_bytes(info.max_buffer);
         crate::gpu_limits::set_gpu_working_set_bytes(info.working_set);
         publish_ui_reserve(dev.memory_budget(true).map(|b| b.size));
-        Ok(Self { #[cfg(target_os = "linux")] native_apps: Default::default(), #[cfg(any(target_os = "linux", target_os = "android"))] media: Default::default(), #[cfg(target_os = "linux")] capture_pool: FastMap::default(), #[cfg(any(target_os = "linux", target_os = "android"))] shell: None, leases: Default::default(), dev, info, tex: SessionTable::default(), buf: SessionTable::default(), zero_owed: Vec::new(), pipe: SessionTable::default(), compute: SessionTable::default(), programs: FastMap::default(), draw_bins: Vec::new(), draw_images: Vec::new(), draw_memo: Default::default(), kept: Default::default(),
+        Ok(Self { #[cfg(target_os = "linux")] native_apps: Default::default(), #[cfg(any(target_os = "linux", target_os = "android"))] media: Default::default(), #[cfg(target_os = "linux")] capture_pool: FastMap::default(), #[cfg(any(target_os = "linux", target_os = "android"))] shell: None, leases: Default::default(), dev, info, tex: SessionTable::default(), buf: SessionTable::default(), zero_owed: Vec::new(), pipe: SessionTable::default(), compute: SessionTable::default(), programs: FastMap::default(), draw_bins: Vec::new(), draw_images: Vec::new(), draw_memo: Default::default(), scratch: Default::default(), kept: Default::default(),
             #[cfg(target_os = "android")] native_layers: Default::default(),
             #[cfg(target_os = "android")] xr_layers: Default::default(),
             passes: FastMap::default(), fbs: FastMap::default(), dead_fbs: Vec::new(), sweep_at: 0, msaa: FastMap::default(), win: SessionTable::default(), damage_base: FastMap::default(), damage_checks: Vec::new(), hosted_sizes: FastMap::default(), scanout_images: FastMap::default(), #[cfg(target_os = "linux")] stamp: None, #[cfg(target_os = "linux")] window_px: [0, 0], badged: FastMap::default(), direct: direct::DirectFrames::new(), compose: None, aliases: FastMap::default(), frame_affinity: FastMap::default(), pick_pending: HashSet::new(),
@@ -548,7 +550,7 @@ impl Vulkan {
     /// unused, the multisampled images of gone targets, idle lease blocks, and
     /// programs no pipeline holds.
     fn sweep(&mut self, now: u64) {
-        let gone: Vec<frame::FbKey> = self.fbs.iter().filter(|(_, fb)| fb.idle(now) || fb.stale()).map(|(key, _)| key.clone()).collect();
+        let gone: Vec<frame::FbKey> = self.fbs.iter().filter(|(_, fb)| fb.idle(now) || fb.stale()).map(|(key, _)| *key).collect();
         for key in gone {
             if let Some(fb) = self.fbs.remove(&key) { self.dead_fbs.push(fb.raw); }
         }
@@ -657,14 +659,17 @@ impl Backend for Vulkan {
     /// A sync_file semaphore signalled by the batch that takes the session's submitted work:
     /// answered once the batch is on the queue (the reader's GPU waits on it).
     #[cfg(target_os = "linux")]
-    fn frame_completion(&mut self, session: u32, notify: Arc<dyn Fn() + Send + Sync>) -> Result<crate::completion::Completion, String> {
-        let semaphore = share::sync::Semaphore::sync_file(self.dev.clone())?;
+    fn frame_completion(&mut self, session: u32, reply: crate::completion::CompletionReply) {
+        let semaphore = match share::sync::Semaphore::sync_file(self.dev.clone()) {
+            Ok(semaphore) => semaphore,
+            Err(e) => return reply.send(Err(e)),
+        };
         self.flush();
-        let look = self.mailbox.notify.clone();
-        let (completion, reply) = crate::completion::CompletionReply::new(Arc::new(move || { notify(); look(session, false); }));
-        self.ensure_batch()?.release_fence = Some((semaphore, reply));
+        match self.ensure_batch() {
+            Ok(batch) => batch.release_fence = Some(submit::ReleaseFence { semaphore, session, reply: Some(reply) }),
+            Err(e) => return reply.send(Err(e)),
+        }
         self.flush();
-        Ok(completion)
     }
     fn info(&self) -> HalInfo { self.info }
     fn submit(&mut self, world: &mut World, sid: u32, view: &CmdView) {
@@ -743,11 +748,7 @@ impl Backend for Vulkan {
         #[cfg(target_os = "android")]
         if super::android::jni::take_backgrounded() { self.spares.release_all(); }
         self.flush();
-        // Report a detected loss before retiring its completion records. Failed
-        // batches also return FrameDone; draining them first erases the kernel
-        // attribution that every session needs in its DeviceLost event.
-        self.recover(world);
-        self.drain(world);
+        self.deliver(world);
         #[cfg(target_os = "linux")] self.native_drain(world);
         #[cfg(target_os = "linux")]
         if let Some(shell) = self.shell {
@@ -830,7 +831,7 @@ impl Backend for Vulkan {
         #[cfg(target_os = "linux")]
         { let mut native = std::mem::take(&mut self.native_apps); native.close(self, world, sid); self.native_apps = native; }
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        self.media.session_closed(sid);
+        world.entry_changes.extend(self.media.session_closed(sid));
         #[cfg(target_os = "linux")]
         self.capture_pool.retain(|key, _| key.0 != sid);
         self.windows.close_session(sid, self.queue.as_ref().unwrap());
@@ -857,7 +858,14 @@ impl Backend for Vulkan {
         #[cfg(target_os = "linux")]
         if let Some(shell) = self.shell { shell.session_closed(sid); }
     }
-    fn window_pixels(&mut self, world: &mut World, sid: u32, window: Option<Id>) -> Option<Pixels> { self.host_window_pixels(world, sid, window) }
+    fn deliver(&mut self, world: &mut World) {
+        // Report a detected loss before retiring its completion records. Failed
+        // batches also return FrameDone; draining them first erases the kernel
+        // attribution that every session needs in its DeviceLost event.
+        self.recover(world);
+        self.drain(world);
+    }
+    fn begin_window_read(&mut self, world: &mut World, sid: u32, window: Option<Id>) -> Option<WindowRead> { self.begin_host_read(world, sid, window) }
     fn simulate_device_loss(&mut self) { self.simulate = true; }
     /// The process ends next: exit() runs the driver's exit handlers (NVIDIA's EGL teardown
     /// unloads its core), and a worker still in a driver call faulted inside it (a SIGSEGV in
@@ -909,7 +917,7 @@ impl Vulkan {
                         tries += 1;
                         dev.refused("pipeline compile");
                         // the host's pump raises the pressure (`watch_memory`)
-                        notify(HOST, false);
+                        notify.ring(HOST, false);
                         std::thread::sleep(std::time::Duration::from_millis(16));
                     }
                     made => break made,
@@ -917,7 +925,7 @@ impl Vulkan {
             };
             if let Ok(program) = &program { job.predict(program); }
             let _ = job.program.set(program); job.epoch.fetch_add(1, Ordering::Release);
-            for sid in job.answered() { notify(sid, false); }
+            for sid in job.answered() { notify.ring(sid, false); }
         });
     }
 

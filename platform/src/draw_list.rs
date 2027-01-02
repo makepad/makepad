@@ -1,3 +1,5 @@
+#![cfg_attr(relax, relax(hot))]
+
 #[cfg(target_arch = "wasm32")]
 use crate::os::web::{CxOsDrawCall, CxOsDrawList};
 use crate::recording_buffer::{CpuReservation, RecordingBudget, RecordingBuffer};
@@ -743,6 +745,9 @@ impl Cx {
                     metrics.vertex_buffer_bytes = metrics
                         .vertex_buffer_bytes
                         .saturating_add((geometry.index_count * geometry.index_width) as u64);
+                } else {
+                    let changed: usize = geometry.dirty_index_ranges.iter().map(|range| range.len()).sum();
+                    metrics.vertex_buffer_bytes = metrics.vertex_buffer_bytes.saturating_add(changed as u64);
                 }
             }
 

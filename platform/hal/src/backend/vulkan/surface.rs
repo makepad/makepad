@@ -196,6 +196,7 @@ impl Drop for Swapchain {
     fn drop(&mut self) {
         unsafe {
             for b in lock(&self.blits).drain(..) {
+                crate::may_wait();
                 let _ = self.dev.raw.wait_for_fences(&[b.fence], true, u64::MAX);
                 self.dev.raw.destroy_fence(b.fence, None);
                 self.dev.raw.destroy_command_pool(b.pool, None);

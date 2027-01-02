@@ -60,6 +60,7 @@ function makeMockGl() {
     UNSIGNED_BYTE: 21,
     FLOAT: 22,
     UNPACK_ALIGNMENT: 23,
+    UNPACK_ROW_LENGTH: 124,
     FRAMEBUFFER: 24,
     COLOR_ATTACHMENT0: 25,
     DEPTH_STENCIL_ATTACHMENT: 26,
@@ -356,6 +357,7 @@ test("bad dimensions and slices reject before typed scratch or any GL call", () 
     (s) => s.FromWasmUpdateTextureRect_BGRAu8_32(rect_args(1, 0, 1, 0, 0, 1, 1, 4, 1)),
     (s) => s.FromWasmUpdateTextureRect_BGRAu8_32(rect_args(1, 2, 2, 0, 0, 1, 1, 4, 3)),
     (s) => s.FromWasmUpdateTextureRect_BGRAu8_32(rect_args(1, 1, 1, 0, 0, 1, 1, 4096, 1)),
+    (s) => s.FromWasmUpdateTextureRect_f32({ ...rect_args(1, 2, 2, 0, 0, 1, 1, 4, 3), channels: 1 }),
   ];
   for (const run of cases) {
     const s = subject();
@@ -485,6 +487,7 @@ test("same-size updates use sub-images without new allocation or device queries"
     ["FromWasmAllocTextureCube_BGRAu8_32", upload_args(4, 1, 1, 4, 6), 6],
     // The first rect has no texture to go into, so the whole image allocates one.
     ["FromWasmUpdateTextureRect_BGRAu8_32", rect_args(5, 1, 1, 0, 0, 1, 1, 4, 1), 1],
+    ["FromWasmUpdateTextureRect_f32", { ...rect_args(7, 1, 1, 0, 0, 1, 1, 4, 4), channels: 4 }, 1],
   ];
   for (const [method, args, upload_count] of variants) {
     const s = subject();
@@ -529,6 +532,29 @@ test("BGRA rect updates swizzle only the rect into the texture's storage", () =>
   s.webgl_context_lost = true;
   s.FromWasmUpdateTextureRect_BGRAu8_32(rect_args(8, 3, 2, 1, 0, 2, 2, 4, 6));
   assert.equal(s.gl.calls.sub_images.length, 1);
+});
+
+test("float rect updates read the rect where it lies in the image", () => {
+  for (const [channels, allocate, format] of [
+    [1, "FromWasmAllocTextureImage2D_Rf32", "RED"],
+    [4, "FromWasmAllocTextureImage2D_RGBAf32", "RGBA"],
+  ]) {
+    const s = subject();
+    const rect = { ...rect_args(8, 3, 2, 1, 1, 2, 1, 4, 6 * channels), channels };
+    s[allocate](upload_args(8, 3, 2, 4, 6 * channels));
+    s.FromWasmUpdateTextureRect_f32(rect);
+    assert.deepEqual([s.gl.calls.images.length, s.gl.calls.sub_images.length], [1, 1]);
+    const update = s.gl.calls.sub_images[0];
+    assert.deepEqual(update.slice(0, 8), [s.gl.TEXTURE_2D, 0, 1, 1, 2, 1, s.gl[format], s.gl.FLOAT]);
+    assert.deepEqual([update[8].length, update[9]], [6 * channels, 4 * channels]);
+    assert.deepEqual(s.gl.calls.pixel_store, [[s.gl.UNPACK_ROW_LENGTH, 3], [s.gl.UNPACK_ROW_LENGTH, 0]]);
+
+    // Another size, or a rect outside the image: all of it goes up.
+    s.FromWasmUpdateTextureRect_f32({ ...rect, image_height: 1, y: 0, data: { ptr: 4, len: 3 * channels } });
+    s.FromWasmUpdateTextureRect_f32({ ...rect, image_height: 1, data: { ptr: 4, len: 3 * channels } });
+    assert.deepEqual([s.gl.calls.images.length, s.gl.calls.sub_images.length], [2, 2]);
+    assert.equal(s.gl.calls.sub_images[1][5], 1);
+  }
 });
 
 test("BGRA rect updates send the whole image when the texture can't take just the rect", () => {

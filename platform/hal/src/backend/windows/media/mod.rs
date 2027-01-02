@@ -266,9 +266,8 @@ impl Media {
                 let access = sm.audio();
                 let slot = if dir == audio_dir::INPUT { &access.input_cb[index] } else { &access.output_cb[index] };
                 let entry = audio::Entry::from_cmd(entry, ctx);
-                // waits for a block of the old entry that is running: when this returns the old
-                // entry is not called any more
-                slot.replace(entry);
+                // a block of the old entry may run on until the change is finished
+                s.entry_changes.push(slot.begin_replace(entry));
                 true
             }
             HalCmd::Midi { op, port, data, ports } => {
@@ -527,17 +526,17 @@ impl Media {
         }
     }
 
-    /// The session is closing: everything it started stops.
-    pub fn session_closed(&mut self, sid: u32) {
+    /// The session is closing: everything it started stops. Returns the retirement of its audio
+    /// entries.
+    pub fn session_closed(&mut self, sid: u32) -> Vec<crate::media::EntryChange> {
+        let mut retired = Vec::new();
         if let Some(mut sm) = self.sessions.remove(&sid) {
             sm.players.clear();
-            // the entries go first: a block of a stream thread that is running finishes, no later
-            // one calls into the session (which is gone)
+            // no later block of a stream thread calls into the session (which is gone)
             if let Some(audio) = &sm.audio {
-                for slot in audio.input_cb.iter().chain(audio.output_cb.iter()) {
-                    slot.replace(None);
-                }
+                retired.extend(audio.input_cb.iter().chain(audio.output_cb.iter()).map(|slot| slot.begin_replace(None)));
             }
         }
+        retired
     }
 }

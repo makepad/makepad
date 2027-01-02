@@ -43,16 +43,16 @@ pub struct Done {
 #[derive(Clone)]
 pub struct Mailbox {
     events: Arc<Mutex<Vec<Done>>>,
-    pub wake: Arc<dyn Fn() + Send + Sync>,
+    pub wake: crate::doorbell::Doorbell,
 }
 
 impl Mailbox {
-    pub fn new(wake: Arc<dyn Fn() + Send + Sync>) -> Self {
+    pub fn new(wake: crate::doorbell::Doorbell) -> Self {
         Self { events: Arc::new(Mutex::new(Vec::new())), wake }
     }
     pub fn push(&self, token: Token, event: Event) {
         lock(&self.events).push(Done { token, event, time: crate::clock_ns() });
-        (self.wake)();
+        self.wake.ring();
     }
     pub fn take(&self) -> Vec<Done> {
         std::mem::take(&mut *lock(&self.events))
@@ -337,6 +337,7 @@ fn to_rgba(format: u32, pixels: &mut [u8]) {
 
 fn complete(dev: &Device, mut batch: Batch, lost: bool, mailbox: &Mailbox, timers: &Timers) {
     let mut out: Vec<(Token, Event)> = Vec::new();
+    let mut hosts = Vec::new();
     for ticket in batch.tickets.drain(..) {
         match ticket {
             Ticket::BufferLeases { token, req, staging, ranges } => {
@@ -380,7 +381,7 @@ fn complete(dev: &Device, mut batch: Batch, lost: bool, mailbox: &Mailbox, timer
                         crate::backend::Pixels { w: staged.w, h: staged.h, rgba }
                     })
                 };
-                let _ = reply.try_send(pixels);
+                hosts.push((reply, pixels));
             }
             Ticket::Read { token, req, rect, staged } => {
                 let pixels = if lost { None } else { read_staged(dev, &staged) };
@@ -402,5 +403,9 @@ fn complete(dev: &Device, mut batch: Batch, lost: bool, mailbox: &Mailbox, timer
     }
     for (token, event) in out {
         mailbox.push(token, event);
+    }
+    // after the frames before the read: its host finds them finished
+    for (reply, pixels) in hosts {
+        let _ = reply.try_send(pixels);
     }
 }

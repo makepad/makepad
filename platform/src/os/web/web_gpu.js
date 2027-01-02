@@ -76,7 +76,26 @@ const MAKEPAD_WEBGPU_WANTED_LIMITS = [
 // (MAKEPAD_WEBGPU_UNIFORM_BINDING bytes from its offset) stays inside the buffer.
 const MAKEPAD_WEBGPU_UNIFORM_TAIL = 65536;
 const MAKEPAD_WEBGPU_BIND_GROUPS_PER_SHADER = 256;
+// The most memory kept between uploads for copies out of shared Wasm memory.
+const MAKEPAD_WEBGPU_MAX_STAGING = 16 << 20;
 const MAKEPAD_WEBGPU_RESTORE_ATTEMPTS = 3;
+// How long the builder worker may leave its pipelines unanswered before the page builds them.
+const MAKEPAD_WEBGPU_BUILDER_TIMEOUT_MS = 10000;
+// A browser may hold a page's draws while it builds a pipeline of the same page, asynchronous or
+// not (WebKit: 0.2 to 0.6 s each on a first visit). A worker has its own connection to the GPU
+// process: what it builds first, the page then gets from the system's shader cache in
+// milliseconds. Its own pipeline and any error of it are let go: the page's build reports them.
+const MAKEPAD_WEBGPU_BUILDER = `let ready;
+const start = async ({ options, desc }) => (await navigator.gpu.requestAdapter(options)).requestDevice(desc);
+onmessage = async ({ data: { id, gpu, code, groups, desc } }) => {
+  try {
+    const device = await (ready ??= start(gpu));
+    const module = device.createShaderModule({ code });
+    const layout = device.createPipelineLayout({ bindGroupLayouts: groups.map((entries) => device.createBindGroupLayout({ entries })) });
+    await device.createRenderPipelineAsync({ ...desc, layout, vertex: { ...desc.vertex, module }, fragment: { ...desc.fragment, module } });
+  } catch (_error) {}
+  postMessage(id);
+};`;
 // What ledger_stats() counts per animation frame.
 const MAKEPAD_WEBGPU_FRAME_STATS = ["submits", "draws", "create_bind_group", "create_pipeline"];
 // Timestamps one frame may write: a pass's start and end, so 32 passes (more go untimed).
@@ -85,10 +104,10 @@ const MAKEPAD_WEBGPU_FRAME_TIMESTAMPS = 64;
 // busy goes untimed rather than wait.
 const MAKEPAD_WEBGPU_TIMER_READBACKS = 4;
 // The colour-target codes (web_color_format_code, WColorTarget::format).
-const MAKEPAD_WEBGPU_TARGET_FORMATS = ["bgra8unorm", "r32float", "rgba32float", "rgba16float", "r16float", "r8unorm"];
+const MAKEPAD_WEBGPU_TARGET_FORMATS = ["bgra8unorm", "r32float", "rgba32float", "rgba16float", "r16float", "r8unorm", "rg16float"];
 // Bytes a texel of a colour format takes (a render target's ledger size and readback rows).
 const MAKEPAD_WEBGPU_TEXEL_BYTES = {
-  bgra8unorm: 4, rgba8unorm: 4, r32float: 4, rgba32float: 16, rgba16float: 8, r16float: 2, r8unorm: 1,
+  bgra8unorm: 4, rgba8unorm: 4, r32float: 4, rgba32float: 16, rgba16float: 8, r16float: 2, r8unorm: 1, rg16float: 4,
 };
 // FromWasmAllocTextureCompressed* format codes (from_wasm.rs web_compressed_format_code): the
 // WebGPU format and the feature that samples it. Each 4x4 block is 16 bytes.
@@ -308,11 +327,10 @@ export class WebGpuDriver {
 
   static async acquire_device(gpu, canvas, choice) {
     const has_attribute = (name) => typeof canvas.hasAttribute === "function" && canvas.hasAttribute(name);
+    const options = { powerPreference: has_attribute("lowpower") ? "low-power" : "high-performance" };
     let adapter = null;
     try {
-      adapter = await gpu.requestAdapter({
-        powerPreference: has_attribute("lowpower") ? "low-power" : "high-performance",
-      });
+      adapter = await gpu.requestAdapter(options);
     } catch (error) {
       makepad_page_console.warn("makepad: the WebGPU adapter request failed:", makepad_webgpu_message(error));
       return null;
@@ -325,18 +343,15 @@ export class WebGpuDriver {
       : limits.maxStorageBuffersPerShaderStage;
     if (!(vertex_storage >= 1)) return null;
     const features = MAKEPAD_WEBGPU_OPTIONAL_FEATURES.filter((name) => adapter.features.has(name));
+    const desc = { label: "makepad", requiredFeatures: features, requiredLimits: makepad_webgpu_required_limits(limits) };
     let device = null;
     try {
-      device = await adapter.requestDevice({
-        label: "makepad",
-        requiredFeatures: features,
-        requiredLimits: makepad_webgpu_required_limits(limits),
-      });
+      device = await adapter.requestDevice(desc);
     } catch (error) {
       makepad_page_console.warn("makepad: the WebGPU device request failed:", makepad_webgpu_message(error));
       return null;
     }
-    return device ? { adapter, device } : null;
+    return device ? { adapter, device, options, desc } : null;
   }
 
   // The canvas drawn with `device`; a canvas that ever had a WebGPU context has no WebGL one,
@@ -367,10 +382,16 @@ export class WebGpuDriver {
     this.canvas_format = gpu.getPreferredCanvasFormat();
     this.context_lost = false;
     this.device = null;
+    this.builder = null; // the worker that builds ahead (build_pipeline), while there is work
+    this.builder_refused = false;
     this.device_generation = 0;
     this.loss_requested = false;
     this.restoring = false;
     this.spread_first_draws = false;
+    this.last_poll = 0; // of the frames in flight (watchdog_hold)
+    this.busy_ms = 0; // the page's own time in its message batches, and that at the last poll
+    this.busy_at_poll = 0;
+    this.pump_began = 0;
     this.pump_depth = 0;
     this.reports = new Set();
     this.error_messages = new Set();
@@ -378,6 +399,7 @@ export class WebGpuDriver {
     this.scissor_scratch = [0, 0, 0, 0];
     this.next_uid = 1;
     this.copy_wasm_writes = false;
+    this.write_staging = null;
     this.memory_u8 = null;
     this.tail_scratch = new Uint8Array(4);
     this.instance_scratch = null;
@@ -410,6 +432,8 @@ export class WebGpuDriver {
       draws: 0,
       create_bind_group: 0,
       create_pipeline: 0,
+      // Pipelines made ahead of any draw (prewarm).
+      prewarm_pipelines: 0,
       uncaptured_errors: 0,
       device_losses: 0,
       restores: 0,
@@ -426,8 +450,9 @@ export class WebGpuDriver {
   }
 
   // A device (the first, or one after a loss) and everything made from it.
-  attach_device({ adapter, device }) {
+  attach_device({ adapter, device, options, desc }) {
     const generation = ++this.device_generation;
+    this.builder_gpu = { options, desc };
     this.adapter = adapter;
     this.device = device;
     this.queue = device.queue;
@@ -514,6 +539,13 @@ export class WebGpuDriver {
 
   reset_tables() {
     this.shaders = [];
+    // Shaders no draw has asked for yet (by id, FromWasmCompileWebGpuShader's prewarm), ready
+    // ones that may lack a standard variant, the compiles draws wait for, and the background run.
+    this.prewarm_shaders = new Map();
+    this.prewarm_variants = [];
+    this.awaited_shaders = 0;
+    this.prewarm_run = null;
+    this.close_builder();
     this.array_buffers = [];
     this.index_buffers = [];
     this.instance_slabs = new Map();
@@ -537,13 +569,15 @@ export class WebGpuDriver {
   create_shared_objects() {
     const device = this.device;
     const uniform = { type: "uniform", hasDynamicOffset: true, minBindingSize: 0 };
+    this.uniform_entries = [0, 1, 2, 3, 4].map((binding) => ({ binding, visibility: MAKEPAD_WEBGPU_DRAW_STAGES, buffer: uniform }));
+    this.instance_entries = [{ binding: 0, visibility: MAKEPAD_WEBGPU_DRAW_STAGES, buffer: { type: "read-only-storage" } }];
     this.uniform_layout = device.createBindGroupLayout({
       label: "makepad uniforms",
-      entries: [0, 1, 2, 3, 4].map((binding) => ({ binding, visibility: MAKEPAD_WEBGPU_DRAW_STAGES, buffer: uniform })),
+      entries: this.uniform_entries,
     });
     this.instance_layout = device.createBindGroupLayout({
       label: "makepad instances",
-      entries: [{ binding: 0, visibility: MAKEPAD_WEBGPU_DRAW_STAGES, buffer: { type: "read-only-storage" } }],
+      entries: this.instance_entries,
     });
     this.empty_layout = device.createBindGroupLayout({ label: "makepad no resources", entries: [] });
     this.empty_bind_group = this.create_bind_group({ label: "makepad no resources", layout: this.empty_layout, entries: [] });
@@ -580,6 +614,7 @@ export class WebGpuDriver {
   }
 
   on_pump_begin() {
+    if (this.pump_depth === 0) this.pump_began = performance.now();
     this.pump_depth += 1;
   }
 
@@ -587,6 +622,7 @@ export class WebGpuDriver {
   on_pump_end() {
     if (this.pump_depth > 0) this.pump_depth -= 1;
     if (this.pump_depth > 0) return;
+    this.busy_ms += performance.now() - this.pump_began;
     if (this.context_lost) {
       this.on_context_lost();
       return;
@@ -605,7 +641,10 @@ export class WebGpuDriver {
     this.pending_completions.length = 0;
   }
 
-  // Frames in flight, as WebGl2Driver counts them, by the queue's own completion.
+  // Frames in flight, as WebGl2Driver counts them, by the queue's own completion. Its answer waits
+  // for this thread, so a frame's latency is what was seen: still unanswered now, it ran at least
+  // until the poll before, less what the page computed meanwhile: batch after batch of a second
+  // each can keep the answer waiting. A page that computes never reads as a slow GPU.
   watchdog_hold() {
     const page = this.page;
     if (this.context_lost) return false;
@@ -617,6 +656,11 @@ export class WebGpuDriver {
         makepad_page_console.error(`makepad: a GPU frame ran ${Math.round(frame.latency)} ms, over the ${MAKEPAD_GPU_HUNG_FRAME_MS} ms that keeps clear of the operating systems' GPU reset`);
       }
     }
+    for (const frame of watchdog.in_flight) {
+      if (this.last_poll > frame.submitted) frame.latency = this.last_poll - frame.submitted - (this.busy_at_poll - frame.busy);
+    }
+    this.last_poll = performance.now();
+    this.busy_at_poll = this.busy_ms;
     if (watchdog.in_flight.length >= MAKEPAD_GPU_MAX_FRAMES_IN_FLIGHT) {
       watchdog.held_frames += 1;
       return true;
@@ -639,14 +683,11 @@ export class WebGpuDriver {
       this.frame_start[key] = stats[key];
     }
     if (this.last_frame.draws > 0) this.drew_frame = true;
-    const frame = { submitted: now, done: false, latency: 0 };
+    this.prewarm();
+    const frame = { submitted: now, busy: this.busy_ms, done: false, latency: 0 };
     page.gpu_watchdog.in_flight.push(frame);
-    this.queue.onSubmittedWorkDone().then(() => {
-      frame.latency = performance.now() - frame.submitted;
-      frame.done = true;
-    }, () => {
-      frame.done = true;
-    });
+    const done = () => { frame.done = true; };
+    this.queue.onSubmittedWorkDone().then(done, done);
   }
 
   ledger_stats() {
@@ -1263,7 +1304,8 @@ export class WebGpuDriver {
   }
 
   // Runs `write(data, offset)` with Wasm memory itself, or (a browser that takes no shared
-  // memory in queue writes) with a copy of the `byte_length` bytes at `ptr`.
+  // memory in queue writes) with a copy of the `byte_length` bytes at `ptr`. A queue write has
+  // taken its bytes when it returns, so all but the rare huge ones share one copy's memory.
   queue_write(write, ptr, byte_length) {
     if (!this.copy_wasm_writes) {
       try {
@@ -1274,7 +1316,16 @@ export class WebGpuDriver {
         this.copy_wasm_writes = true;
       }
     }
-    write(this.wasm_u8().slice(ptr, ptr + byte_length), 0);
+    const bytes = this.wasm_u8().subarray(ptr, ptr + byte_length);
+    let staging = this.write_staging;
+    if (!staging || staging.length < byte_length) {
+      let size = 65536;
+      while (size < byte_length) size *= 2;
+      staging = new Uint8Array(size);
+      if (size <= MAKEPAD_WEBGPU_MAX_STAGING) this.write_staging = staging;
+    }
+    staging.set(bytes);
+    write(staging, 0);
   }
 
   write_buffer(buffer, offset, ptr, len) {
@@ -1378,6 +1429,21 @@ export class WebGpuDriver {
     this.upload_numeric(this.array_buffers, args.buffer_id, "vertices", MAKEPAD_WEBGPU_BUFFER_VERTEX, slice.ptr, bytes, slice.len);
   }
 
+  // Only the changed bytes go up while the buffer holds these vertices, otherwise all of them do.
+  FromWasmUpdateArrayBuffer(args) {
+    if (this.context_lost || !args) return;
+    const entry = this.array_buffers[args.buffer_id];
+    const compact = args.byte_data.len !== 0;
+    const slice = compact ? args.byte_data : args.data;
+    const bytes = this.wasm_range(slice, compact ? 1 : 4, compact);
+    const { start, end } = args;
+    if (!entry || !entry.valid || entry.byte_length !== bytes || !(start < end && end <= bytes) || start % 4 || end % 4) {
+      this.FromWasmAllocArrayBuffer(args);
+      return;
+    }
+    this.write_buffer(entry.buffer, start, slice.ptr + start, end - start);
+  }
+
   FromWasmAllocIndexBuffer(args) {
     if (this.context_lost) return;
     if (!args || !makepad_webgpu_id(args.buffer_id)) {
@@ -1398,6 +1464,18 @@ export class WebGpuDriver {
     const entry = this.upload_numeric(this.index_buffers, args.buffer_id, "indices", MAKEPAD_WEBGPU_BUFFER_INDEX, slice.ptr, bytes, bytes / width);
     entry.index_width = width;
     entry.format = width === 2 ? "uint16" : "uint32";
+  }
+
+  // The same for u32 indices.
+  FromWasmUpdateIndexBuffer({ buffer_id, start, end, data }) {
+    if (this.context_lost) return;
+    const entry = this.index_buffers[buffer_id];
+    const bytes = this.wasm_range(data, 4, false);
+    if (!entry || !entry.valid || entry.index_width !== 4 || entry.byte_length !== bytes || !(start < end && end <= bytes) || start % 4 || end % 4) {
+      this.FromWasmAllocIndexBuffer({ buffer_id, data, byte_data: { ptr: 0, len: 0 }, index_width: 4 });
+      return;
+    }
+    this.write_buffer(entry.buffer, start, data.ptr + start, end - start);
   }
 
   report_instance_upload_failed(identity, scope, reason, region) {
@@ -1754,19 +1832,33 @@ export class WebGpuDriver {
   // Only the changed rect goes up while the texture holds this image at this size, otherwise
   // the whole image does.
   FromWasmUpdateTextureRect_BGRAu8_32(args) {
+    this.update_texture_rect(args, "bgra8", 1, (image) => this.FromWasmAllocTextureImage2D_BGRAu8_32(image));
+  }
+
+  FromWasmUpdateTextureRect_f32(args) {
+    if (args && args.channels === 4) {
+      this.update_texture_rect(args, "rgba32f", 4, (image) => this.FromWasmAllocTextureImage2D_RGBAf32(image));
+    } else {
+      this.update_texture_rect(args, "r32f", 1, (image) => this.FromWasmAllocTextureImage2D_Rf32(image));
+    }
+  }
+
+  // Texels of `words` 32-bit words each; `upload_whole` takes the image.
+  update_texture_rect(args, kind, words, upload_whole) {
     if (this.context_lost || !args) return;
     const image = { texture_id: args.texture_id, width: args.image_width, height: args.image_height, data: args.data };
     const record = this.textures[args.texture_id];
     const fits = makepad_webgpu_id(args.x) && makepad_webgpu_id(args.y) && args.width > 0 && args.height > 0 &&
       args.x + args.width <= args.image_width && args.y + args.height <= args.image_height;
-    if (!record || record.kind !== "bgra8" || record.width !== args.image_width || record.height !== args.image_height || !fits) {
-      this.FromWasmAllocTextureImage2D_BGRAu8_32(image);
+    if (!record || record.kind !== kind || record.width !== args.image_width || record.height !== args.image_height || !fits) {
+      upload_whole(image);
       return;
     }
-    if (!this.texture_source(image, 4, args.image_width * args.image_height)) return;
-    const row = args.image_width * 4;
+    if (!this.texture_source(image, 4, args.image_width * args.image_height * words)) return;
+    const texel = words * 4;
+    const row = args.image_width * texel;
     this.write_texture(record, args.x, args.y, 0, args.width, args.height, 1,
-      args.data.ptr + args.y * row + args.x * 4, row, (args.height - 1) * row + args.width * 4);
+      args.data.ptr + args.y * row + args.x * texel, row, (args.height - 1) * row + args.width * texel);
   }
 
   FromWasmAllocTextureImage2D_Ru8(args) {
@@ -2223,6 +2315,141 @@ export class WebGpuDriver {
 
   compile_webgpu_shader(args) {
     if (this.context_lost || !args || !makepad_webgpu_id(args.shader_id)) return;
+    if (args.prewarm) this.prewarm_shaders.set(args.shader_id, args);
+    else this.build_shader(args, true);
+  }
+
+  // A draw needs a shader sent with `prewarm`: Rust counts it from here on.
+  use_webgpu_shader(args) {
+    if (this.context_lost || !args) return;
+    const waiting = this.prewarm_shaders.get(args.shader_id);
+    if (waiting) {
+      this.prewarm_shaders.delete(args.shader_id);
+      this.build_shader(waiting, true);
+      return;
+    }
+    const shader = this.shaders[args.shader_id];
+    if (!shader || shader.ready || shader.failed) {
+      this.shader_done();
+    } else if (!shader.awaited) {
+      shader.awaited = true;
+      this.awaited_shaders += 1;
+    }
+  }
+
+  // Builds what no draw waits for, one shader at a time, from the first frame on and while no
+  // draw waits for a compile.
+  async prewarm() {
+    if (this.prewarm_run || !this.drew_frame) return;
+    const run = this.prewarm_run = {};
+    while (this.prewarm_run === run && !this.context_lost && !this.awaited_shaders) {
+      // A shader's other variants come before the next shader: a first draw in the middle of the
+      // run finds all of them, or none and waits for just what it needs.
+      const shader = this.prewarm_variants.shift();
+      if (shader) {
+        await this.warm_variants(shader);
+        shader.code = null;
+        continue;
+      }
+      const [args] = this.prewarm_shaders.values();
+      if (!args) break;
+      this.prewarm_shaders.delete(args.shader_id);
+      await this.build_shader(args, false);
+    }
+    if (this.prewarm_run !== run) return;
+    this.prewarm_run = null;
+    if (!this.awaited_shaders) this.close_builder();
+  }
+
+  // A pipeline no draw waits for is built by the worker first, and so is one that a draw waits
+  // for while the worker runs.
+  build_pipeline(shader, desc, awaited) {
+    const make = () => this.device.createRenderPipelineAsync(desc);
+    if (!this.builder && !awaited) this.open_builder();
+    const builder = this.builder;
+    if (!builder) return make();
+    return new Promise((resolve) => {
+      const id = builder.next_id++;
+      builder.jobs.set(id, resolve);
+      if (builder.jobs.size === 1) this.watch_builder(builder);
+      const { label, vertex: { buffers }, fragment: { targets }, primitive, depthStencil } = desc;
+      builder.worker.postMessage({
+        id, gpu: this.builder_gpu, code: shader.code, groups: shader.layout_groups,
+        desc: { label, vertex: { buffers }, fragment: { targets }, primitive, depthStencil },
+      });
+    }).then(make);
+  }
+
+  open_builder() {
+    if (this.builder_refused || typeof window.Worker !== "function") return;
+    const url = URL.createObjectURL(new Blob([MAKEPAD_WEBGPU_BUILDER], { type: "text/javascript" }));
+    try {
+      const worker = new window.Worker(url, { name: "makepad-webgpu-builder" });
+      const builder = this.builder = { worker, url, jobs: new Map(), next_id: 0, timer: 0 };
+      worker.onmessage = ({ data: id }) => {
+        const resolve = builder.jobs.get(id);
+        builder.jobs.delete(id);
+        this.watch_builder(builder);
+        if (resolve) resolve();
+      };
+      worker.onerror = () => this.refuse_builder(builder);
+    } catch (_error) {
+      URL.revokeObjectURL(url);
+      this.builder_refused = true;
+    }
+  }
+
+  watch_builder(builder) {
+    clearTimeout(builder.timer);
+    if (builder.jobs.size) builder.timer = setTimeout(() => this.refuse_builder(builder), MAKEPAD_WEBGPU_BUILDER_TIMEOUT_MS);
+  }
+
+  // No worker here, or one that does not answer: the page builds by itself from now on.
+  refuse_builder(builder) {
+    if (this.builder !== builder) return;
+    this.builder_refused = true;
+    this.close_builder();
+  }
+
+  close_builder() {
+    const builder = this.builder;
+    if (!builder) return;
+    this.builder = null;
+    clearTimeout(builder.timer);
+    builder.worker.terminate();
+    URL.revokeObjectURL(builder.url);
+    for (const resolve of builder.jobs.values()) resolve();
+  }
+
+  // The targets a shader's draws go to: the canvas, and texture passes with and without depth.
+  // One that writes several targets has no standard pass.
+  standard_targets(shader) {
+    const format = MAKEPAD_WEBGPU_TARGET_FORMATS[shader.color_format] || this.canvas_format;
+    const targets = shader.color_format === 0 && format !== this.canvas_format ? [[this.canvas_format, "depth32float"]] : [];
+    targets.push([format, "depth32float"], [format, null]);
+    return (shader.outputs === 1 ? targets : targets.slice(0, 1)).map(([color, depth_format]) => (
+      { color_formats: [color], depth_format, format_id: this.format_id([color], depth_format) }));
+  }
+
+  // The standard variants a ready shader lacks. A draw that needs one before it is there makes
+  // it itself (pipeline_variant).
+  warm_variants(shader) {
+    const made = [];
+    for (const state of this.standard_targets(shader)) {
+      const key = state.format_id * 1024 + shader.draw_state;
+      if (shader.pipelines.has(key)) continue;
+      const desc = this.pipeline_descriptor(shader, state.color_formats, state.depth_format, shader.draw_state);
+      if (typeof desc === "string") continue;
+      this.stats.prewarm_pipelines += 1;
+      made.push(this.build_pipeline(shader, desc, false).then((pipeline) => {
+        if (!shader.pipelines.has(key)) shader.pipelines.set(key, pipeline);
+      }, () => {}));
+    }
+    return Promise.all(made);
+  }
+
+  // Settles once the shader is ready or failed. `awaited`: a draw waits for it, and Rust hears.
+  build_shader(args, awaited) {
     const device = this.device;
     const generation = this.device_generation;
     const shader = {
@@ -2241,12 +2468,17 @@ export class WebGpuDriver {
       last_bind_group: null,
       custom: [],
       static_bind_group: null,
+      draw_state: args.draw_state >>> 0,
+      awaited,
       warm: null,
       ready: false,
       failed: false,
     };
     this.shaders[shader.id] = shader;
+    if (awaited) this.awaited_shaders += 1;
     let done = false;
+    let settle;
+    const settled = new Promise((resolve) => { settle = resolve; });
     const current = () => generation === this.device_generation && this.shaders[shader.id] === shader;
     const finish = (failure) => {
       if (done) {
@@ -2254,56 +2486,59 @@ export class WebGpuDriver {
         return;
       }
       done = true;
+      settle();
       if (!current()) return;
       if (failure) this.fail_shader(shader, failure);
       else shader.ready = true;
+      if (!failure) this.prewarm_variants.push(shader);
+      if (!shader.awaited) return;
+      this.awaited_shaders -= 1;
       this.shader_done();
+      this.prewarm();
     };
     const failure = this.prepare_shader(shader, args);
     if (failure) {
       finish(failure);
-      return;
+      return settled;
     }
     this.push_error_scope();
     try {
-      shader.module = device.createShaderModule({ label: shader.name, code: String(args.wgsl || "") });
+      shader.code = String(args.wgsl || "");
+      shader.module = device.createShaderModule({ label: shader.name, code: shader.code });
       shader.resource_layout = shader.layout_entries.length
         ? device.createBindGroupLayout({ label: shader.name, entries: shader.layout_entries })
         : this.empty_layout;
       const layouts = [this.uniform_layout, this.instance_layout];
       while (layouts.length < shader.resource_group) layouts.push(this.empty_layout);
       layouts[shader.resource_group] = shader.resource_layout;
+      shader.layout_groups = [this.uniform_entries, this.instance_entries];
+      while (shader.layout_groups.length < shader.resource_group) shader.layout_groups.push([]);
+      shader.layout_groups[shader.resource_group] = shader.layout_entries;
       shader.pipeline_layout = device.createPipelineLayout({ label: shader.name, bindGroupLayouts: layouts });
       if (!shader.layout_entries.length) shader.static_bind_group = this.empty_bind_group;
     } catch (error) {
       this.pop_error_scope();
       finish(makepad_webgpu_message(error));
-      return;
+      return settled;
     }
     this.pop_error_scope().then((error) => {
       if (error) finish(error.message);
     });
-    // Rust sends the compile just before the draws of a pass. While the
+    // Rust sends the compile (or the first use) just before the draws of a pass. While the
     // shader is pending, warm each distinct layout and draw state it meets
     // (e.g. HDR and MRT, with and without culling) before requesting repaint.
     let pending = 0;
     shader.warm = (state, bits) => {
       if (!current() || done) return;
       try {
-        if (!state) {
-          const format = shader.color_format === 0 ? this.canvas_format : MAKEPAD_WEBGPU_TARGET_FORMATS[shader.color_format] || this.canvas_format;
-          state = { color_formats: [format], depth_format: "depth32float", format_id: this.format_id([format], "depth32float") };
-          bits = 1 | (shader.color_format === 0 || shader.blend_op === 2 ? 4 : 0) |
-            (shader.blend_op === 1 ? 8 : 0) | (shader.blend_op === 2 ? 16 : 0);
-        }
         const key = state.format_id * 1024 + bits;
         if (shader.pipelines.has(key)) return;
         const desc = this.pipeline_descriptor(shader, state.color_formats, state.depth_format, bits);
         if (typeof desc === "string") return finish(desc);
         shader.pipelines.set(key, null);
         pending += 1;
-        this.stats.create_pipeline += 1;
-        device.createRenderPipelineAsync(desc).then((pipeline) => {
+        this.stats[shader.awaited ? "create_pipeline" : "prewarm_pipelines"] += 1;
+        this.build_pipeline(shader, desc, shader.awaited).then((pipeline) => {
           if (current()) shader.pipelines.set(key, pipeline);
           if (--pending === 0) {
             shader.warm = null;
@@ -2317,11 +2552,13 @@ export class WebGpuDriver {
         finish(makepad_webgpu_message(error));
       }
     };
+    const standard = () => shader.warm?.(this.standard_targets(shader)[0], shader.draw_state);
     // A culled draw still owes Rust a reply.
-    if (this.pass_state) queueMicrotask(() => {
-      if (!shader.pipelines.size) shader.warm?.();
+    if (awaited && this.pass_state) queueMicrotask(() => {
+      if (!shader.pipelines.size) standard();
     });
-    else shader.warm();
+    else standard();
+    return settled;
   }
 
   // The module's compile errors (getCompilationInfo), the first 8.

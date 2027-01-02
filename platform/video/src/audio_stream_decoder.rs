@@ -19,6 +19,19 @@ impl CloseRequest {
 
 pub use backend::AudioStreamDecoder;
 
+impl AudioStreamDecoder {
+    /// The most channels an AAC stream can have. The systems' decoders take 7.1, ours stereo.
+    pub const MAX_AAC_CHANNELS: u8 =
+        if cfg!(any(all(target_os = "linux", not(makepad_os)), target_os = "windows", target_os = "macos")) { 8 } else { 2 };
+
+    /// Whether the stream that an AudioSpecificConfig describes is one this decodes. The systems'
+    /// decoders tell when they open.
+    #[cfg(any(all(target_os = "linux", not(makepad_os)), target_os = "windows", target_os = "macos"))]
+    pub fn supports_aac_config(_config: &[u8]) -> bool {
+        true
+    }
+}
+
 #[cfg(any(all(target_os = "linux", not(makepad_os)), target_os = "windows", target_os = "macos", test))]
 use crate::VideoFileError;
 
@@ -463,32 +476,4 @@ use crate::windows_audio_stream_decoder as backend;
 use crate::apple_audio_stream_decoder as backend;
 
 #[cfg(not(any(all(target_os = "linux", not(makepad_os)), target_os = "windows", target_os = "macos")))]
-mod backend {
-    use super::CloseRequest;
-    use crate::VideoFileError;
-
-    /// Raw AAC stream decoding is unavailable on this platform.
-    pub struct AudioStreamDecoder {
-        _private: (),
-    }
-
-    const UNAVAILABLE: &str = "AAC stream decoder unavailable on this platform";
-
-    impl AudioStreamDecoder {
-        pub fn decodes_aac() -> bool { false }
-
-        pub fn new_aac(_config: &[u8], _sample_rate: u32, _channels: u8, _close: CloseRequest) -> Result<Self, VideoFileError> {
-            Err(VideoFileError::new(UNAVAILABLE))
-        }
-
-        pub fn output_format(&self) -> Option<(u32, u8)> { None }
-
-        pub fn push_packet_into(&mut self, _frame: &[u8], _pts_100ns: i64, _out: &mut Vec<f32>) -> Result<(), VideoFileError> {
-            Err(VideoFileError::new(UNAVAILABLE))
-        }
-
-        pub fn flush_into(&mut self, _out: &mut Vec<f32>) -> Result<(), VideoFileError> {
-            Err(VideoFileError::new(UNAVAILABLE))
-        }
-    }
-}
+use crate::soft_audio_stream_decoder as backend;

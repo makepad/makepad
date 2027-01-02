@@ -125,6 +125,7 @@ const gpu_window = {
   cancelAnimationFrame() {},
 };
 const gpu_navigator = {};
+const gpu_clock = { now: 0 };
 const web_gpu_source = read_text(new URL("./web_gpu.js", import.meta.url))
   .replace(/^import \{[\s\S]*?\} from "\.\/web\.js";\n/, "")
   .replace(/^export /gm, "");
@@ -160,7 +161,7 @@ const webgpu = new Function(
   ...web_gpu_imports.map(name => web[name]),
   gpu_window,
   gpu_navigator,
-  { now: () => 0 },
+  { now: () => gpu_clock.now },
 );
 const webgpu_factory = web.WasmWebBrowser.webgpu_driver_factory;
 
@@ -695,6 +696,8 @@ function quad_shader(overrides = {}) {
     color_format: 0,
     blend_op: 0,
     outputs: 1,
+    draw_state: 0b101,
+    prewarm: false,
     geometry_slots: 2,
     instance_slots: 4,
     geom_attribs: [{ name: "packed_geometry_0", offset: 0, size: 2, stride: 8, gl_type: 0, normalized: 0, integer: 1 }],
@@ -778,6 +781,34 @@ const last_pass = (device) => {
   return encoder.passes[encoder.passes.length - 1];
 };
 const pass_ops = (pass, name) => pass.ops.filter(op => op[0] === name).map(op => op.slice(1));
+
+test("a busy page is no hung GPU frame, a frame the GPU holds for over a second is", async () => {
+  const { gpu, page, device } = await start_webgpu();
+  let answer;
+  device.queue.onSubmittedWorkDone = () => new Promise(resolve => { answer = resolve; });
+  // Each poll is an animation frame. The queue's answer comes after the one at `polls`' end.
+  // With `computing`, the page's own batches fill the time between them.
+  const run = async (polls, computing = false) => {
+    gpu_clock.now = 0;
+    gpu.watchdog_hold();
+    gpu.watchdog_submit();
+    for (const now of polls) {
+      if (computing) gpu.on_pump_begin();
+      gpu_clock.now = now;
+      if (computing) gpu.on_pump_end();
+      gpu.watchdog_hold();
+    }
+    answer();
+    await settle();
+    gpu.watchdog_hold();
+    return page.gpu_watchdog.hung_frames;
+  };
+  assert.equal(await run([16, 1500]), 0, "the page computed from 16 to 1500 ms");
+  assert.equal(await run([1600, 3200, 3216], true), 0, "the page computed twice before it could hear the answer");
+  const frames = Array.from({ length: 90 }, (_, i) => 16 * (i + 1));
+  assert.equal(await run(frames), 1, "the page polled on time and the GPU was not done");
+  gpu_clock.now = 0;
+});
 
 test("the WebGPU driver registers its factory and starts only where WebGPU can draw", async () => {
   assert.equal(typeof webgpu_factory, "function");
@@ -927,6 +958,118 @@ test("a WebGPU frame is one encoder and one submit, the uploads ahead of it", as
   assert.equal(device.submits, 4);
 });
 
+test("WebGPU builds undrawn shaders in the background, and no draw makes a standard pipeline", async () => {
+  const { gpu, page, device } = await start_webgpu();
+  const answers = () => page.sent.filter(([name]) => name === "ToWasmWebGLShadersDone").length;
+  await upload_quad(gpu, page);
+  assert.equal(answers(), 1);
+  const hidden = (shader_id, overrides = {}) => quad_shader({ shader_id, name: `hidden ${shader_id}`, prewarm: true, ...overrides });
+  for (const args of [hidden(1), hidden(2, { draw_state: 0b1000001 }), hidden(3), hidden(4, { color_format: 3, draw_state: 1 })]) gpu.compile_webgpu_shader(args);
+  await settle_all();
+  assert.equal(device.async_pipelines.length, 1, "nothing is built before the first frame");
+  // A draw that comes first takes its shader out of the queue; Rust hears of that one alone.
+  gpu.use_webgpu_shader({ shader_id: 3 });
+  await settle_all();
+  assert.deepEqual([answers(), gpu.shaders[3].ready, gpu.shaders[1]], [2, true, undefined]);
+
+  canvas_frame(gpu, [quad_draw()]);
+  await settle_all();
+  assert.deepEqual([1, 2, 4].map(id => gpu.shaders[id].ready), [true, true, true]);
+  assert.equal(answers(), 2, "nobody waits for a background build");
+  const variants = (id) => device.async_pipelines.filter(p => p.desc.vertex.module === gpu.shaders[id].module)
+    .map(({ desc }) => [desc.fragment.targets[0].format, desc.depthStencil?.format, desc.primitive.cullMode]);
+  for (const id of [0, 1, 3]) assert.deepEqual(variants(id), [["bgra8unorm", "depth32float", "none"], ["bgra8unorm", undefined, "none"]]);
+  assert.deepEqual(variants(2).map(v => v[2]), ["front", "front"], "in the state its draws have");
+  assert.deepEqual(variants(4).map(v => v.slice(0, 2)), [["rgba16float", "depth32float"], ["rgba16float", undefined]]);
+
+  const order = device.async_pipelines.map(p => gpu.shaders.findIndex(shader => shader?.module === p.desc.vertex.module));
+  assert.deepEqual(order, [0, 3, 0, 3, 1, 1, 2, 2, 4, 4], "each is whole before the next is begun");
+
+  // The page that shows them waits for no compile and makes no pipeline, with depth or without.
+  gpu.use_webgpu_shader({ shader_id: 1 });
+  await Promise.resolve();
+  assert.equal(answers(), 3, "a built shader is answered at once");
+  gpu.on_pump_begin();
+  gpu.FromWasmAllocVao({
+    vao_id: 1, shader_id: 1, geom_ib_id: 0, geom_vb_id: 0, slab_slot: 0, backing_generation: 1,
+    region: { index: 0, gen: 1 }, byte_off: 64, byte_len: 64, instance_byte_offset: 64,
+  });
+  gpu.FromWasmUploadUniformStream({ data: { ptr: 8192, len: 1024 } });
+  texture_pass(gpu, [0], [quad_draw({ shader_id: 1, vao_id: 1 })]);
+  gpu.on_pump_end();
+  assert.equal(pass_ops(last_pass(device), "drawIndexed").length, 1);
+  canvas_frame(gpu, [quad_draw({ shader_id: 1, vao_id: 1 })]);
+  assert.equal(device.pipelines.length, 0);
+  assert.equal(gpu.ledger_stats().webgpu.prewarm_pipelines, 8);
+
+  // One asked for while it is being built answers once, when it is ready.
+  gpu.compile_webgpu_shader(hidden(5));
+  canvas_frame(gpu, [quad_draw()]);
+  assert.equal(gpu.shaders[5].ready, false);
+  gpu.use_webgpu_shader({ shader_id: 5 });
+  gpu.use_webgpu_shader({ shader_id: 5 });
+  assert.equal(answers(), 3);
+  await settle_all();
+  assert.deepEqual([answers(), gpu.awaited_shaders, gpu.prewarm_run], [4, 0, null]);
+
+  // A lost device takes the queue with it: Rust sends the shaders again.
+  gpu.compile_webgpu_shader(hidden(6));
+  gpu.simulate_device_loss();
+  await settle_all();
+  assert.deepEqual([gpu.prewarm_shaders.size, gpu.prewarm_variants.length, gpu.shaders.length], [0, 0, 0]);
+});
+
+test("a worker builds the pipelines no draw waits for ahead of the page", async () => {
+  const workers = [];
+  gpu_window.Worker = class {
+    constructor(url) { Object.assign(this, { url, jobs: [], terminated: false }); workers.push(this); }
+    postMessage(job) { this.jobs.push(structuredClone(job)); }
+    terminate() { this.terminated = true; }
+    answer() { this.onmessage({ data: this.jobs.shift().id }); }
+  };
+  try {
+    const { gpu, page, device } = await start_webgpu();
+    await upload_quad(gpu, page);
+    assert.equal(workers.length, 0, "what the first frame needs is built by the page");
+    gpu.compile_webgpu_shader(quad_shader({ shader_id: 1, name: "hidden", wgsl: "// hidden", prewarm: true }));
+    gpu.compile_webgpu_shader(quad_shader({ shader_id: 2, name: "shown", wgsl: "// shown", prewarm: true }));
+    canvas_frame(gpu, [quad_draw()]);
+    await settle_all();
+    const [worker] = workers;
+    const built = device.async_pipelines.length;
+    const [job] = worker.jobs;
+    assert.deepEqual([job.desc.label, job.desc.depthStencil], ["quad", undefined], "the shader on the screen gets its other variant first");
+    assert.deepEqual(job.groups, [gpu.uniform_entries, gpu.instance_entries, gpu.shaders[0].layout_entries]);
+    worker.answer();
+    await settle_all();
+    assert.equal(device.async_pipelines.length, built + 1, "the page builds it once the worker has");
+    assert.deepEqual([worker.jobs[0].code, gpu.shaders[1].ready], ["// hidden", false]);
+
+    // A page opens meanwhile: its shader is not built beside the frames either.
+    gpu.use_webgpu_shader({ shader_id: 2 });
+    assert.equal(worker.jobs[1].code, "// shown");
+    worker.answer();
+    worker.answer();
+    await settle_all();
+    assert.deepEqual([gpu.shaders[1].ready, gpu.shaders[2].ready], [true, true]);
+    while (worker.jobs.length) { worker.answer(); await settle_all(); }
+    assert.deepEqual([worker.terminated, gpu.builder, workers.length], [true, null, 1], "it goes when the work is done");
+
+    // One that cannot run leaves the work to the page.
+    gpu.compile_webgpu_shader(quad_shader({ shader_id: 3, name: "later", prewarm: true }));
+    canvas_frame(gpu, [quad_draw()]);
+    workers[1].onerror();
+    await settle_all();
+    assert.deepEqual([gpu.shaders[3].ready, workers[1].terminated, workers.length], [true, true, 2]);
+    gpu.compile_webgpu_shader(quad_shader({ shader_id: 4, name: "last", prewarm: true }));
+    canvas_frame(gpu, [quad_draw()]);
+    await settle_all();
+    assert.deepEqual([gpu.shaders[4].ready, workers.length], [true, 2]);
+  } finally {
+    delete gpu_window.Worker;
+  }
+});
+
 test("WebGPU draws map blend, depth, cull and scissor like the WebGL2 driver", async () => {
   const { gpu, page, device } = await start_webgpu();
   await upload_quad(gpu, page);
@@ -987,10 +1130,65 @@ test("WebGPU textures go up as they are, update in place and build their mips on
   assert.deepEqual([layer0.origin.z, layer0.layout.offset, layer1.origin.z, layer1.layout.offset], [0, 4096, 1, 4096 + 21 * 4]);
   assert.equal(device.textures.length, textures + 3);
 
+  const floats = { image_width: 3, image_height: 2, x: 1, y: 1, width: 2, height: 1, channels: 4, data: { ptr: 4096, len: 24 } };
+  gpu.on_pump_begin();
+  gpu.FromWasmUpdateTextureRect_f32({ texture_id: 7, ...floats });
+  gpu.FromWasmUpdateTextureRect_f32({ texture_id: 7, ...floats });
+  gpu.on_pump_end();
+  const [whole, part] = device.writes.filter(w => w.texture).slice(-2);
+  assert.deepEqual([whole.size, part.size].map(s => [s.width, s.height]), [[3, 2], [2, 1]]);
+  assert.deepEqual([part.origin, part.layout.offset - whole.layout.offset, part.texture === whole.texture], [{ x: 1, y: 1, z: 0 }, 64, true]);
+
+  const vertices = { buffer_id: 9, start: 4, end: 12, data: { ptr: 4096, len: 8 }, byte_data: { ptr: 0, len: 0 } };
+  const written = device.writes.length;
+  gpu.on_pump_begin();
+  gpu.FromWasmUpdateArrayBuffer(vertices);
+  gpu.FromWasmUpdateArrayBuffer(vertices);
+  gpu.on_pump_end();
+  assert.deepEqual(device.writes.slice(written).map(w => [w.offset, w.bytes.length]), [[0, 32], [4, 8]]);
+
+  const indices = { buffer_id: 9, start: 8, end: 16, data: { ptr: 4096, len: 6 } };
+  gpu.on_pump_begin();
+  gpu.FromWasmUpdateIndexBuffer(indices);
+  gpu.FromWasmUpdateIndexBuffer(indices);
+  gpu.on_pump_end();
+  assert.deepEqual(device.writes.slice(-2).map(w => [w.offset, w.bytes.length]), [[0, 24], [8, 8]]);
+
   canvas_frame(gpu, [quad_draw()]);
   const passes = device.encoders[device.encoders.length - 1].passes;
   assert.equal(passes.length, 3, "two mip levels drawn ahead of the canvas pass");
   assert.deepEqual(passes.slice(0, 2).map(p => pass_ops(p, "draw")), [[[3]], [[3]]]);
+});
+
+test("a browser that takes no shared memory in queue writes gets every upload from one reused copy", async () => {
+  const { gpu, page, device } = await start_webgpu();
+  page.memory.buffer = new ArrayBuffer(1 << 20);
+  const seen = [];
+  for (const name of ["writeBuffer", "writeTexture"]) {
+    const write = device.queue[name];
+    device.queue[name] = (...args) => {
+      const data = args.find(ArrayBuffer.isView);
+      if (data.buffer === page.memory.buffer) throw new TypeError("shared memory");
+      seen.push(data);
+      return write(...args);
+    };
+  }
+  const bytes = new Uint8Array(page.memory.buffer);
+  const upload = (value, len) => {
+    bytes.fill(value, 4096, 4096 + len * 4);
+    gpu.on_pump_begin();
+    gpu.FromWasmAllocArrayBuffer({ buffer_id: 9, data: { ptr: 4096, len }, byte_data: { ptr: 0, len: 0 } });
+    gpu.FromWasmAllocTextureImage2D_BGRAu8_32({ texture_id: 3, width: 2, height: 2, generate_mipmaps: false, data: { ptr: 4096, len: 4 } });
+    gpu.on_pump_end();
+  };
+  for (let frame = 1; frame <= 50; frame++) upload(frame, 8);
+  const uploads = device.writes.filter(w => w.bytes?.length === 32);
+  assert.deepEqual(uploads.map(w => w.bytes[31]), Array.from({ length: 50 }, (_, i) => i + 1), "each write took its own bytes");
+  assert.ok(seen.length >= 100 && new Set(seen.map(data => data.buffer)).size === 1, "one copy's memory for all of them");
+  upload(7, 50000);
+  upload(8, 8);
+  assert.equal(new Set(seen.map(data => data.buffer)).size, 2, "it grows once and stays");
+  assert.ok(device.writes.find(w => w.bytes?.length === 200000).bytes.every(byte => byte === 7));
 });
 
 test("WebGPU float images bind to nearest-sampled textures on any device, to filtered ones with float32-filterable", async () => {

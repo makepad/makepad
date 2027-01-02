@@ -2141,8 +2141,18 @@ impl PoolState {
         }
     }
 }
+/// Where a worker is before it takes jobs ([`WorkerSlot::stage`]).
+const WORKER_LIVE: u8 = 0;
+/// No thread yet: the pool starts one once queued work finds no idle worker.
+#[cfg(not(target_arch = "wasm32"))]
+const WORKER_UNSTARTED: u8 = 1;
+/// Its thread has yet to look at the queues, and will.
+#[cfg(not(target_arch = "wasm32"))]
+const WORKER_STARTING: u8 = 2;
+
 struct WorkerSlot {
     thread: OnceLock<std::thread::Thread>,
+    stage: AtomicU8,
     idle: AtomicBool,
     /// The worker's native park token, and the class it waits for a permit of with it (its budget
     /// index + 1; 0: none, [`PoolInner::admit`]): work of a higher class, or the pool closing,
@@ -2208,7 +2218,7 @@ impl PoolInner {
         }
         result
     }
-    fn enqueue(&self, job: PoolJob) -> Result<(), SubmitError> {
+    fn enqueue(self: &Arc<Self>, job: PoolJob) -> Result<(), SubmitError> {
         let mut state = self.state.lock().unwrap();
         if state.closed != POOL_OPEN {
             return Err(SubmitError::Closed);
@@ -2287,21 +2297,57 @@ impl PoolInner {
         }
         (room && state.needs_worker(makepad_cpu_budget::BACKGROUND as usize)).then_some(0..self.all_class)
     }
-    fn wake_one(&self, candidates: Option<Range<usize>>) {
+    fn wake_one(self: &Arc<Self>, candidates: Option<Range<usize>>) {
         let Some(candidates) = candidates else { return };
-        for index in candidates {
+        for index in candidates.clone() {
             let worker = &self.workers[index];
             if worker.idle.swap(false, Ordering::SeqCst) {
                 if let Some(t) = worker.thread.get() {
                     t.unpark();
                 }
-                if index < self.all_class {
-                    return;
+                if index >= self.all_class {
+                    self.wake_admitting(false);
                 }
-                break;
+                return;
             }
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.grow(candidates);
         self.wake_admitting(false);
+    }
+    /// Work for one of `candidates` found none of them idle. One whose thread is on its way looks
+    /// at the queues when it arrives, and passes on what it leaves; else the first without a
+    /// thread gets one. Costs one thread start per worker in a pool's life.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn grow(self: &Arc<Self>, candidates: Range<usize>) {
+        // (after the job was queued: a worker leaves this stage before it takes the queues' lock)
+        if self.workers[candidates.clone()].iter().any(|w| w.stage.load(Ordering::SeqCst) == WORKER_STARTING) {
+            return;
+        }
+        for index in candidates {
+            if self.claim_unstarted(index, WORKER_STARTING) && self.start_worker(index).is_ok() {
+                return;
+            }
+        }
+    }
+    /// Whether worker `index` had no thread, and is the caller's to start or to count out.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn claim_unstarted(&self, index: usize, next: u8) -> bool {
+        self.workers[index].stage.compare_exchange(WORKER_UNSTARTED, next, Ordering::SeqCst, Ordering::SeqCst).is_ok()
+    }
+    /// A refused worker is counted out: its thread's closure holds its [`PoolWorkerExit`].
+    #[cfg(not(target_arch = "wasm32"))]
+    fn start_worker(self: &Arc<Self>, index: usize) -> Result<(), SpawnError> {
+        let inner = self.clone();
+        let exit = PoolWorkerExit(inner.clone(), index);
+        std::thread::Builder::new()
+            .name(format!("makepad-pool-{index}"))
+            .spawn(move || {
+                let _exit = exit;
+                pool_worker(inner, index);
+            })
+            .map(|_| ())
+            .map_err(map_spawn_io_error)
     }
     /// Workers waiting for a permit look at the queues again ([`PoolInner::admit`]): `all`, or
     /// those whose class is below work that queues with no worker waiting for its class.
@@ -2351,7 +2397,7 @@ impl PoolInner {
     /// request over (it keeps its place in the budget's queue): a worker never waits in a lower
     /// class's admission while higher-class work queues with no worker free for it. None: the
     /// queues it takes from emptied meanwhile (the pool closed, or other workers took their jobs).
-    fn admit(&self, index: usize, class: &mut usize, label: &mut &'static str) -> Option<u32> {
+    fn admit(self: &Arc<Self>, index: usize, class: &mut usize, label: &mut &'static str) -> Option<u32> {
         let worker = &self.workers[index];
         let mut admission = self.budget.admission();
         // (before the queues are read: whoever queues higher work after that read wakes it)
@@ -2410,12 +2456,14 @@ impl PoolInner {
         }
         false
     }
-    fn close(&self, mode: ShutdownMode) {
+    fn close(self: &Arc<Self>, mode: ShutdownMode) {
         let mut state = self.state.lock().unwrap();
         state.closed = state.closed.max(match mode {
             ShutdownMode::Drain => POOL_DRAINING,
             ShutdownMode::CancelPending => POOL_CANCELLED,
         });
+        #[cfg(not(target_arch = "wasm32"))]
+        let drains = state.closed == POOL_DRAINING && state.queues.iter().any(|q| !q.is_empty());
         let (discarded, running) = if state.closed == POOL_CANCELLED {
             (std::mem::take(&mut state.queues), state.running.iter().flatten().map(|job| job.token.clone()).collect::<Vec<_>>())
         } else {
@@ -2430,6 +2478,17 @@ impl PoolInner {
                 self.budget.queued(class as u8, makepad_cpu_budget::APP, -1);
                 self.queued[class].fetch_sub(1, Ordering::Relaxed);
                 drop(job);
+            }
+        }
+        // A worker without a thread is done, unless jobs still to run may each park on another.
+        #[cfg(not(target_arch = "wasm32"))]
+        for index in 0..self.workers.len() {
+            if drains {
+                if self.claim_unstarted(index, WORKER_STARTING) {
+                    let _ = self.start_worker(index);
+                }
+            } else if self.claim_unstarted(index, WORKER_LIVE) {
+                self.worker_exited(index);
             }
         }
         self.unpark_all();
@@ -2588,6 +2647,7 @@ fn pool_worker(inner: Arc<PoolInner>, index: usize) {
     let _ = inner.workers[index].wake.set(makepad_cpu_budget::Wake::current());
     WORKER_POOL.with(|p| *p.borrow_mut() = Some((inner.clone(), index)));
     inner.started.fetch_add(1, Ordering::AcqRel);
+    inner.workers[index].stage.store(WORKER_LIVE, Ordering::SeqCst);
     let takes = inner.workers[index].takes;
     loop {
         let next = inner.with_worker_state(|state| {
@@ -2678,7 +2738,7 @@ impl PoolInner {
     /// unwinding (a trapped Web Worker). Workers leave an open pool only the last two ways.
     /// With no worker that takes every class left, nothing would take its Background work:
     /// the pool closes and cancels its queued jobs, so callers run their work themselves.
-    fn worker_exited(&self, index: usize) {
+    fn worker_exited(self: &Arc<Self>, index: usize) {
         if self.workers[index].gone.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -2765,6 +2825,12 @@ fn interactive_reserve(budget: &BudgetHandle) -> usize {
 fn visible_reserve(budget: &BudgetHandle) -> usize {
     (budget.limit() - budget.background_limit()).max(1) as usize
 }
+/// How many of the app pool's `general` workers start with it. The rest of the pool, its spares
+/// and reserves, get their threads as work asks for them. A small machine's cores are what the
+/// app's own start-up wants, so there it begins with four.
+fn first_workers(cores: usize, general: usize) -> usize {
+    if cores <= 6 { general.min(4) } else { general }
+}
 fn app_pool() -> &'static Mutex<Weak<PoolInner>> {
     static POOL: OnceLock<Mutex<Weak<PoolInner>>> = OnceLock::new();
     POOL.get_or_init(|| Mutex::new(Weak::new()))
@@ -2831,7 +2897,8 @@ impl TaskPool {
             let general = spawner.available_parallelism().get().saturating_sub(1).clamp(1, 6);
             (general, general.min(2), 1, 1)
         };
-        let pool = PoolInner::create_with(spawner, general, spares, visible, interactive, budget)?;
+        let first = first_workers(budget.cores() as usize, general);
+        let pool = PoolInner::create_growing(spawner, general, spares, visible, interactive, budget, first)?;
         *global = Arc::downgrade(&pool.inner);
         #[cfg(not(target_arch = "wasm32"))]
         if crate::makepad_error_log::trace_enabled("pool.timeline") {
@@ -2852,26 +2919,33 @@ impl PoolInner {
         spawner: ThreadSpawner, general: usize, spares: usize, visible_reserve: usize,
         interactive_reserve: usize, budget: BudgetHandle,
     ) -> Result<TaskPool, SpawnError> {
+        Self::create_growing(spawner, general, spares, visible_reserve, interactive_reserve, budget, usize::MAX)
+    }
+    /// [`PoolInner::create_with`], with threads for the first `first` workers only; the others
+    /// get theirs once work queues that no idle worker can take ([`PoolInner::grow`]). On the web
+    /// all start at once: a Web Worker is far from ready when the work that needs it is.
+    fn create_growing(
+        spawner: ThreadSpawner, general: usize, spares: usize, visible_reserve: usize,
+        interactive_reserve: usize, budget: BudgetHandle, first: usize,
+    ) -> Result<TaskPool, SpawnError> {
         let pool = Self::unspawned(spawner.ui_thread, general, spares, visible_reserve, interactive_reserve, budget);
         let inner = &pool.inner;
         let worker_len = inner.workers.len();
         makepad_core_util::blocking::install(blocking_wait);
         spawner.register_pool(inner)?;
-        for index in 0..worker_len {
-            let worker_inner = inner.clone();
-            let exit = PoolWorkerExit(inner.clone(), index);
-            let run = move || {
-                let _exit = exit;
-                pool_worker(worker_inner, index);
-            };
+        #[cfg(not(target_arch = "wasm32"))]
+        for (index, worker) in inner.workers.iter().enumerate() {
+            worker.stage.store(if index < first { WORKER_STARTING } else { WORKER_UNSTARTED }, Ordering::SeqCst);
+        }
+        #[cfg(target_arch = "wasm32")]
+        let first = first.max(worker_len);
+        for index in 0..worker_len.min(first) {
             #[cfg(not(target_arch = "wasm32"))]
-            let spawned = std::thread::Builder::new()
-                .name(format!("makepad-pool-{index}"))
-                .spawn(run)
-                .map(|_| ())
-                .map_err(map_spawn_io_error);
+            let spawned = inner.start_worker(index);
             #[cfg(target_arch = "wasm32")]
             let spawned = {
+                let worker_inner = inner.clone();
+                let exit = PoolWorkerExit(inner.clone(), index);
                 let lost = inner.clone();
                 spawner
                     .spawn_worker_or_lost(
@@ -2879,7 +2953,10 @@ impl PoolInner {
                             name: Some(format!("makepad-pool-{index}").into()),
                             ..Default::default()
                         },
-                        run,
+                        move || {
+                            let _exit = exit;
+                            pool_worker(worker_inner, index);
+                        },
                         move || lost.worker_exited(index),
                     )
                     .map(TaskHandle::detach)
@@ -2920,6 +2997,7 @@ impl PoolInner {
             workers: (0..worker_len)
                 .map(|index| WorkerSlot {
                     thread: OnceLock::new(),
+                    stage: AtomicU8::new(WORKER_LIVE),
                     idle: AtomicBool::new(false),
                     wake: OnceLock::new(),
                     admitting: AtomicU8::new(0),
@@ -4513,3 +4591,82 @@ pub unsafe extern "C" fn wasm_thread_dealloc_tls_and_stack(ptr: u32, words: u32)
 #[cfg(test)]
 #[path = "thread_tests.rs"]
 mod tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod growing_pool_tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    /// Two general workers, a spare and a reserve of each kind; the first general one starts.
+    fn growing() -> TaskPool {
+        PoolInner::create_growing(ThreadSpawner::for_current_thread(6), 2, 1, 1, 1, BudgetHandle::of_cores(8), 1).unwrap()
+    }
+
+    fn threads(pool: &TaskPool) -> usize {
+        pool.inner.workers.iter().filter(|w| w.stage.load(Ordering::SeqCst) != WORKER_UNSTARTED).count()
+    }
+
+    fn wait_idle(pool: &TaskPool, index: usize) {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !pool.inner.workers[index].idle.load(Ordering::SeqCst) {
+            assert!(std::time::Instant::now() < until, "worker {index} must go idle");
+            std::thread::yield_now();
+        }
+    }
+
+    fn join<T>(mut handle: TaskHandle<T>) -> T {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            if let Some(result) = handle.try_take() { return result.unwrap(); }
+            assert!(std::time::Instant::now() < until, "the job must finish");
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn a_pool_starts_threads_only_for_work_no_idle_worker_takes() {
+        let pool = growing();
+        assert_eq!((threads(&pool), pool.worker_count()), (1, 2), "work is split by the full width");
+        for n in 0..5 {
+            wait_idle(&pool, 0);
+            assert_eq!(join(pool.submit(Class::Visible, move || n).unwrap()), n);
+        }
+        wait_idle(&pool, 0);
+        assert_eq!(threads(&pool), 1, "one job at a time needs one thread");
+        // Each job waits for the last one to start: all five workers have to run at once.
+        let (started, starts) = mpsc::channel();
+        let gates: Vec<_> = [Class::Background, Class::Background, Class::Visible, Class::Interactive, Class::Interactive].into_iter().map(|class| {
+            let (open, gate) = mpsc::channel::<()>();
+            let started = started.clone();
+            let job = pool.submit(class, move || without_permit(|| {
+                started.send(()).unwrap();
+                let _ = gate.recv();
+            })).unwrap();
+            starts.recv_timeout(std::time::Duration::from_secs(20)).expect("a parked worker's place goes to a new thread");
+            (open, job)
+        }).collect();
+        assert_eq!(threads(&pool), 5);
+        for (open, job) in gates {
+            drop(open);
+            join(job);
+        }
+        join(pool.shutdown_pool(ShutdownMode::Drain));
+        assert_eq!(pool.inner.exited.load(Ordering::Acquire), 5);
+    }
+
+    #[test]
+    fn closing_counts_out_the_workers_that_never_started() {
+        for mode in [ShutdownMode::Drain, ShutdownMode::CancelPending] {
+            let pool = growing();
+            wait_idle(&pool, 0);
+            join(pool.shutdown_pool(mode));
+            assert_eq!((pool.inner.exited.load(Ordering::Acquire), pool.inner.started.load(Ordering::Acquire)), (5, 1));
+            assert!(matches!(pool.submit(Class::Visible, || ()), Err(SubmitError::Closed)));
+        }
+    }
+
+    #[test]
+    fn a_small_machine_starts_with_four_workers_at_most() {
+        assert_eq!([(1, 1), (4, 3), (6, 5), (8, 7)].map(|(cores, general)| first_workers(cores, general)), [1, 3, 4, 7]);
+    }
+}

@@ -1552,7 +1552,7 @@ mod platform {
 // The OS stack forbids unsafe code. Keep the CPU and symbol boundaries here
 // and pass safe, connection-local callbacks to the record layer.
 #[cfg(all(any(makepad_os, feature = "pure-rust-tls", feature = "makepados"), not(relax), any(target_arch = "aarch64", target_arch = "x86_64")))]
-#[path = "../../../os/jit_host/src/apple_aes.rs"]
+#[path = "../../../os/relax_host/src/apple_aes.rs"]
 mod native_gcm;
 
 /// Optional whole-record AES-128-GCM for pure-Rust TLS and QUIC. The
@@ -1579,7 +1579,7 @@ pub fn aes128_ecb_backend() -> Option<makepad_os_net::crypto::Aes128Ecb> {
 }
 
 // Code the JIT compiles has no AES instructions: the resident or the JIT host
-// lends its own (os/jit_host/src/hw_aes.rs, relax-compiler host_syms.rs).
+// lends its own (os/relax_host/src/hw_aes.rs, relax-compiler host_syms.rs).
 #[cfg(any(makepad_os, feature = "pure-rust-tls", feature = "makepados"))]
 fn aes_gcm_backend<const K: usize>() -> Option<makepad_os_net::crypto::AesGcmBackend<K>> {
     #[cfg(any(all(makepad_os, target_os = "linux"), all(relax, unix)))]
@@ -1592,7 +1592,7 @@ fn aes_gcm_backend<const K: usize>() -> Option<makepad_os_net::crypto::AesGcmBac
 }
 
 #[cfg(all(test, feature = "pure-rust-tls", not(makepad_os), not(relax), any(target_arch = "aarch64", target_arch = "x86_64")))]
-#[path = "../../../os/jit_host/src/hw_aes.rs"]
+#[path = "../../../os/relax_host/src/hw_aes.rs"]
 mod hw_aes;
 
 #[cfg(any(all(target_os = "linux", makepad_os), all(relax, unix, any(feature = "pure-rust-tls", feature = "makepados")),
@@ -1683,7 +1683,29 @@ mod record_crypto {
     #[cfg(all(test, not(makepad_os)))]
     mod tests {
         use super::backend;
+        use makepad_os_net::aead_ext::Aes256Gcm;
         use makepad_os_net::crypto::Aes128Gcm;
+
+        #[test]
+        fn aes256_gcm_matches_the_portable_cipher() {
+            let slow = Aes256Gcm::new(&core::array::from_fn(|i| (i * 11) as u8));
+            let mut fast = slow.clone();
+            fast.set_backend(backend().expect("hardware AES-GCM from the CPU or the JIT host"));
+            let nonce = core::array::from_fn(|i| (i * 19) as u8);
+            let aad = [23, 3, 3, 64, 17];
+            for len in [0, 1, 16, 17, 127, 128, 129, 4097, 16385] {
+                let plain: Vec<u8> = (0..len).map(|i| (i * 37) as u8).collect();
+                let (mut expected, mut sealed) = (Vec::new(), vec![0xa7; 3]);
+                slow.seal(&nonce, &aad, &plain, &mut expected);
+                fast.seal(&nonce, &aad, &plain, &mut sealed);
+                assert_eq!(sealed[3..], expected, "seal {len}");
+                let mut opened = Vec::new();
+                assert!(fast.open(&nonce, &aad, &sealed[3..], &mut opened));
+                assert_eq!(opened, plain);
+                *sealed.last_mut().unwrap() ^= 1;
+                assert!(!fast.open(&nonce, &aad, &sealed[3..], &mut opened));
+            }
+        }
 
         fn accelerated(key: &[u8; 16]) -> Aes128Gcm {
             let mut gcm = Aes128Gcm::new(key);
@@ -1871,6 +1893,16 @@ pub(crate) mod platform {
         pub(crate) conn: TlsConn,
     }
 
+    /// A strict server's 256-bit suites, the fastest on this host first. Without AES
+    /// instructions ChaCha20 costs far less than the constant-time portable AES.
+    pub(crate) fn strict_suites(hardware_aes: bool) -> &'static [TlsCipherSuite] {
+        if hardware_aes {
+            &[TlsCipherSuite::Aes256GcmSha384, TlsCipherSuite::ChaCha20Poly1305Sha256]
+        } else {
+            &[TlsCipherSuite::ChaCha20Poly1305Sha256, TlsCipherSuite::Aes256GcmSha384]
+        }
+    }
+
     impl NativeEngine {
         fn random() -> io::Result<[[u8; 32]; 3]> {
             let mut bytes = [[0; 32]; 3];
@@ -1900,7 +1932,7 @@ pub(crate) mod platform {
 
         pub(crate) fn strict_server(id: &TlsIdentity) -> io::Result<Self> {
             let mut engine = Self::server(TlsServerConfig { key_x963: id.key, cert_der: id.cert_der.clone() })?;
-            engine.conn.prefer_server_suite(TlsCipherSuite::Aes256GcmSha384);
+            engine.conn.prefer_server_suites(strict_suites(super::aes256_gcm_backend().is_some()));
             Ok(engine)
         }
 
@@ -1908,6 +1940,9 @@ pub(crate) mod platform {
             if !self.conn.handshake_done() { return Ok(false); }
             if let Some(backend) = super::aes128_gcm_backend() {
                 self.conn.set_aes128_gcm_backend(backend);
+            }
+            if let Some(backend) = super::aes256_gcm_backend() {
+                self.conn.set_aes256_gcm_backend(backend);
             }
             #[cfg(all(makepad_os, target_arch = "aarch64"))]
             self.conn.set_aes128_ctr(resident_ctr);

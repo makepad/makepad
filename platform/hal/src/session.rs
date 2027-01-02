@@ -13,6 +13,7 @@
 //! [`LENT_BASE`] index). Closing, killing or relaunching a session frees exactly its entries, drops
 //! the aliases (a parent packet naming one is skipped and counted) and tells the parent.
 
+use crate::board::{session_state, LiveCounts, Published, SessionView, WindowView};
 use crate::buffers::{pack_strs, unpack_forward, DomainInfo, EventQueue};
 use crate::codec::ArenaSink;
 use crate::ledger::{Kind, Ledger, LedgerEntry};
@@ -20,6 +21,8 @@ use crate::table::DENSE_MAX;
 use crate::types::*;
 use crate::FastMap;
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 /// Session 0: the host.
 pub const HOST: u32 = 0;
@@ -398,8 +401,16 @@ impl Embedded {
 
     /// Frame `frame` of the child completed: every slot's frames up to it are done, and the slot
     /// of the newest of them becomes the front. Returns (the new front, the old one).
+    ///
+    /// While nothing at the ring's size shows yet, a slot that newer frames draw into again
+    /// becomes the front too: with one slot, a child that always has a frame queued would
+    /// otherwise leave the parent at the old size for as long as it draws.
     fn complete(&mut self, frame: u64) -> Option<(Id, Id)> {
-        let newest = self.ring.iter().filter(|(t, f)| !t.is_none() && *f != 0 && *f <= frame).max_by_key(|(_, f)| *f).map(|(t, _)| *t)?;
+        let done = self.ring.iter().filter(|(t, f)| !t.is_none() && *f != 0 && *f <= frame).max_by_key(|(_, f)| *f).map(|(t, _)| *t);
+        let newest = done.or_else(|| {
+            let shows = !self.front.is_none() && self.ring.iter().any(|(t, _)| *t == self.front);
+            (!shows && self.first_frame.is_some_and(|first| first <= frame)).then_some(self.tex)
+        })?;
         for slot in self.ring.iter_mut().filter(|(_, f)| *f != 0 && *f <= frame) {
             slot.1 = 0;
         }
@@ -497,7 +508,7 @@ pub struct WindowObj {
     pub dpi: Option<f32>,
     /// The newest completed window frame. A dropped or offscreen pass
     /// advances the session serial without replacing the displayed image.
-    pub presented_frame: u64,
+    pub presented_frame: Arc<AtomicU64>,
     /// The refresh its window system last said (`Display`), 0 while none did: embedded windows
     /// of child sessions shown in it are paced at it (`World::embedded_frame_ns`).
     pub refresh_hz: f32,
@@ -695,6 +706,12 @@ pub struct Stats {
     pub gpu_frames: u64,
     pub gpu_ns_total: u64,
     pub gpu_ns_max: u64,
+    /// input events a frame answered, the sum / longest time from such an event to the start of
+    /// the frame's build (ns), and the newest one's time
+    pub input_frames: u64,
+    pub input_ns_total: u64,
+    pub input_ns_max: u64,
+    pub last_input_ns: u64,
     pub passes: u64,
     pub draws: u64,
     /// instance rows the draws drew: each draw's count, or the rows its ranges select
@@ -764,6 +781,52 @@ pub struct Stats {
     pub pipelines_taken: u64,
 }
 
+impl Stats {
+    /// Counts a frame packet that answers the input event of `input_ns` and began its build at
+    /// `build_ns`, both on the HAL's clock: its latency, or None when the packet names no event
+    /// or one already counted (a beat's packets share it).
+    pub fn note_input_frame(&mut self, input_ns: u64, build_ns: u64) -> Option<u64> {
+        if input_ns <= self.last_input_ns {
+            return None;
+        }
+        self.last_input_ns = input_ns;
+        let ns = build_ns.checked_sub(input_ns)?;
+        self.input_frames += 1;
+        self.input_ns_total += ns;
+        self.input_ns_max = self.input_ns_max.max(ns);
+        Some(ns)
+    }
+}
+
+/// The newest durations of a window, for its percentiles. Fixed storage: its owner alone writes.
+#[derive(Clone, Copy)]
+pub struct RecentTimes {
+    us: [u32; Self::CAP],
+    seen: usize,
+}
+
+impl Default for RecentTimes {
+    fn default() -> Self { Self { us: [0; Self::CAP], seen: 0 } }
+}
+
+impl RecentTimes {
+    /// Two seconds of frames at 120 Hz.
+    const CAP: usize = 256;
+
+    pub fn push(&mut self, ns: u64) {
+        self.us[self.seen % Self::CAP] = (ns / 1000).min(u64::from(u32::MAX)) as u32;
+        self.seen += 1;
+    }
+
+    /// Nearest rank, in nanoseconds. None when nothing was measured.
+    pub fn percentile_ns(&self, p: usize) -> Option<u64> {
+        let mut us = self.us;
+        let us = &mut us[..self.seen.min(Self::CAP)];
+        us.sort_unstable();
+        Some(u64::from(*us.get((us.len() * p).div_ceil(100).checked_sub(1)?)?) * 1000)
+    }
+}
+
 /// The tick embedded windows are paced at while no window system said its parent's refresh
 /// (60 Hz): they have no display link of their own, their pixels reach the screen through the
 /// parent's frames (`World::embedded_frame_ns`).
@@ -782,10 +845,6 @@ pub struct InFlightDispatch {
 }
 
 /// A session's published events ([`Session::published`]), held.
-pub(crate) fn lock_queue(q: &std::sync::Mutex<EventQueue>) -> std::sync::MutexGuard<'_, EventQueue> {
-    q.lock().unwrap_or_else(|e| e.into_inner())
-}
-
 pub struct Session {
     pub id: u32,
     pub app_key: u64,
@@ -804,7 +863,7 @@ pub struct Session {
     pub events: EventQueue,
     /// events the HAL published for the session's pump to take while another session's call
     /// holds the HAL ([`World::publish_all`]); the pump delivers them before [`Session::events`]
-    pub(crate) published: std::sync::Arc<std::sync::Mutex<EventQueue>>,
+    pub(crate) published: std::sync::Arc<Published>,
     pub stats: Stats,
     /// start of the last draw walk counted for this session
     pub(crate) last_walk_start_ns: u64,
@@ -834,6 +893,8 @@ pub struct Session {
     /// texture ids whose backend create was refused (logged once each until a later create succeeds)
     pub refused_textures: Vec<Id>,
     pub clipboard: String,
+    /// the audio entry changes its running batch began ([`crate::Hal::submit`] finishes them)
+    pub(crate) entry_changes: Vec<crate::media::EntryChange>,
     /// (req, bytes) of `QueryReply` commands, taken by automation
     pub replies: Vec<(u32, Vec<u8>)>,
     /// (ns, text) of `TraceMark` commands
@@ -903,6 +964,7 @@ impl Session {
             clamped_pass_targets: Vec::new(),
             refused_textures: Vec::new(),
             clipboard: String::new(),
+            entry_changes: Vec::new(),
             replies: Vec::new(),
             marks: Vec::new(),
             budgets: Vec::new(),
@@ -943,15 +1005,18 @@ pub struct World {
     pub(crate) game_host: Option<Box<crate::game_host::GameHost>>,
     next_host_window: u32,
     pub clock: Clock,
-    /// the domains (sessions started by `DomainStart`), kept after they exit
+    /// the domains (sessions started by `DomainStart`); after its end one stays for its parent to
+    /// launch again (`forget_ended_domains`)
     domains: BTreeMap<u32, DomainRec>,
     /// sessions the HAL ended (killed, crashed, parent closed, relaunched app key reused) whose
     /// app has not been told yet: its next pump delivers one quit request
-    ended: Vec<u32>,
+    ended: Vec<(u32, Arc<LiveCounts>)>,
+    /// the sessions as the board shows them
+    viewed: Arc<[SessionView]>,
     next_lent: u32,
     /// the font service (made at its first command), and the call its workers wake the pumps with
     pub fonts: Option<Box<crate::font::FontService>>,
-    pub font_notify: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+    pub font_notify: Option<crate::doorbell::Doorbell>,
     /// the largest texture dimension the device takes (`HalInfo::max_texture`), 0 before a backend opens
     pub max_texture: u32,
     next_key: u64,
@@ -960,11 +1025,13 @@ pub struct World {
     /// who hears of a session's window frames besides itself (its parent for an embedded window,
     /// the host for a window lent by the host): a completion thread wakes them with the owner,
     /// so the news is drained at once and not at the owner's next pump
-    pub listeners: std::sync::Arc<std::sync::Mutex<FastMap<u32, Vec<u32>>>>,
+    pub listeners: crate::doorbell::Listeners,
     /// sessions to close, children before their parent
     close_queue: Vec<(u32, CloseAs)>,
     /// calls to the registered `DomainHost`, made after the command batch (no lock held)
     host_calls: Vec<HostCall>,
+    /// the audio entry changes a closing session's backend began ([`crate::Hal::settle`])
+    pub(crate) entry_changes: Vec<crate::media::EntryChange>,
     /// record every executed frame in [`World::exec_log`] (tests assert the order from it)
     pub trace_exec: bool,
     pub exec_log: Vec<ExecRecord>,
@@ -987,6 +1054,10 @@ pub enum CloseAs {
     /// frees it and makes it again under the same id for the host to fill
     Relaunch,
 }
+
+/// How many ended domains a parent can still launch again. A desktop that runs for months starts
+/// more apps than anyone goes back to.
+const ENDED_DOMAINS: usize = 64;
 
 /// A domain: what `DomainStart` asked for and where it stands.
 #[derive(Clone, Debug)]
@@ -1053,6 +1124,7 @@ impl World {
             clock: Clock::default(),
             domains: BTreeMap::new(),
             ended: Vec::new(),
+            viewed: Arc::new([]),
             next_lent: 0,
             fonts: None,
             font_notify: None,
@@ -1062,6 +1134,7 @@ impl World {
             listeners: Default::default(),
             close_queue: Vec::new(),
             host_calls: Vec::new(),
+            entry_changes: Vec::new(),
             trace_exec: false,
             exec_log: Vec::new(),
             device_generation: 1,
@@ -1258,7 +1331,10 @@ impl World {
             self.to_session(parent, |q| q.domain_state(id, rec.state, rec.phase, rec.pct, rec.req, &pack_strs(&[&rec.app, &rec.msg])));
         }
         if !matches!(how, CloseAs::Relaunch | CloseAs::Quit) {
-            self.ended.push(id);
+            let live = s.published.live.clone();
+            live.set_state(session_state::ENDED);
+            live.set_quit(true);
+            self.ended.push((id, live));
         }
         if matches!(how, CloseAs::Relaunch) {
             let mut ns = Session::new(id, key);
@@ -1266,8 +1342,24 @@ impl World {
             ns.dpi = self.domain_dpi(parent).unwrap_or(dpi);
             ns.attached = false;
             self.sessions.insert(id, ns);
+        } else {
+            self.forget_ended_domains(id, parent);
         }
         true
+    }
+
+    /// Session `id`, which `parent` opened, has ended: nobody launches its own ended domains again,
+    /// and of its parent's the newest [`ENDED_DOMAINS`] stay.
+    fn forget_ended_domains(&mut self, id: u32, parent: u32) {
+        let sessions = &self.sessions;
+        // (what its own domains never heard of their end goes too: they ended with it)
+        let domains = &self.domains;
+        self.ended.retain(|(e, _)| domains.get(e).is_none_or(|r| r.parent != id));
+        self.domains.retain(|domain, r| r.parent != id || sessions.contains_key(domain));
+        let ended: Vec<u32> = self.domains.iter().filter(|(domain, r)| r.parent == parent && !sessions.contains_key(domain)).map(|(&domain, _)| domain).collect();
+        let forgotten = &ended[..ended.len().saturating_sub(ENDED_DOMAINS)];
+        for domain in forgotten { self.domains.remove(domain); }
+        self.ended.retain(|(e, _)| !forgotten.contains(e));
     }
 
     /// Recomputes who hears of `sid`'s window frames (after its windows changed): the parent
@@ -1308,7 +1400,7 @@ impl World {
             s.windows.get_mut(sid, target).ok().and_then(|w| {
                 let lent = w.val.embedded.as_mut().map(|em| (s.parent, em.alias, em.complete(frame)));
                 if !matches!(lent, Some((_, _, None))) {
-                    w.val.presented_frame = w.val.presented_frame.max(frame);
+                    w.val.presented_frame.fetch_max(frame, Ordering::Relaxed);
                 }
                 lent
             })
@@ -1419,20 +1511,11 @@ impl World {
         v
     }
 
-    /// A quit request waits for session `id`'s next pump: queued (a DomainStop, the system's quit,
-    /// automation), or the session ended under its app, which that pump tells it.
-    pub fn quit_on_its_way(&self, id: u32) -> bool {
-        match self.sessions.get(&id) {
-            Some(s) => s.events.quit_queued() || lock_queue(&s.published).quit_queued(),
-            None => self.ended.contains(&id),
-        }
-    }
-
     /// Puts every session's published events back in front of its queue: [`Session::events`]
     /// holds all its pending events again, in order (the state's release publishes them anew).
     pub(crate) fn unpublish_all(&mut self) {
         for s in self.sessions.values_mut() {
-            let mut published = lock_queue(&s.published);
+            let mut published = s.published.queue();
             if !published.is_empty() {
                 published.merge(&mut s.events);
                 std::mem::swap(&mut *published, &mut s.events);
@@ -1442,20 +1525,67 @@ impl World {
 
     /// Moves every session's queued events to its [`Session::published`] queue, where its pump
     /// takes them without the HAL's state lock: (session, queue) of each that got some.
-    pub(crate) fn publish_all(&mut self) -> Vec<(u32, std::sync::Arc<std::sync::Mutex<EventQueue>>)> {
+    /// The numbers its views share follow.
+    pub(crate) fn publish_all(&mut self) -> Vec<(u32, Arc<Published>)> {
         let mut published = Vec::new();
-        for (id, s) in self.sessions.iter_mut().filter(|(_, s)| !s.events.is_empty()) {
-            lock_queue(&s.published).merge(&mut s.events);
+        for (id, s) in self.sessions.iter_mut() {
+            let live = &s.published.live;
+            live.set_frames(s.frame, s.last_frame_done);
+            live.set_state(if s.closing { session_state::CLOSING } else if s.attached { session_state::OPEN } else { session_state::WAITING });
+            if s.events.is_empty() { continue; }
+            s.published.queue().merge(&mut s.events);
             published.push((*id, s.published.clone()));
         }
         published
     }
 
+    /// The sessions as readers without the state see them ([`crate::board`]).
+    pub fn views(&self) -> Vec<SessionView> {
+        let mut views: Vec<SessionView> = self.sessions.values().map(|s| SessionView {
+            id: s.id, parent: s.parent, privileged: s.privileged, domain: self.domains.contains_key(&s.id), dpi: s.dpi,
+            windows: s.windows.keys_of(s.id).into_iter().filter_map(|id| {
+                let w = &s.windows.get(s.id, id).ok()?.val;
+                Some(WindowView { id, dpi: w.dpi, presented: w.presented_frame.clone() })
+            }).collect(),
+            live: s.published.live.clone(),
+        }).collect();
+        views.extend(self.ended.iter().map(|(id, live)| SessionView {
+            id: *id, parent: 0, privileged: false, domain: self.domains.contains_key(id), dpi: 1.0,
+            windows: Arc::new([]), live: live.clone(),
+        }));
+        views.sort_unstable_by_key(|v| v.id);
+        views
+    }
+
+    /// Whether `view` still is what [`World::views`] would answer for its session.
+    fn is_current(&self, view: &SessionView) -> bool {
+        let Some(s) = self.sessions.get(&view.id) else {
+            // (a view from before its end still has what it had open)
+            return (view.parent, view.privileged, view.dpi, view.windows.len()) == (0, false, 1.0, 0)
+                && self.ended.iter().any(|(id, live)| *id == view.id && Arc::ptr_eq(live, &view.live));
+        };
+        Arc::ptr_eq(&s.published.live, &view.live)
+            && (s.parent, s.privileged, s.dpi) == (view.parent, view.privileged, view.dpi)
+            && self.domains.contains_key(&s.id) == view.domain
+            && s.windows.len() == view.windows.len()
+            && view.windows.iter().all(|w| s.windows.get(s.id, w.id).is_ok_and(|e| e.val.dpi == w.dpi && Arc::ptr_eq(&e.val.presented_frame, &w.presented)))
+    }
+
+    /// Puts the sessions on the board when the ones it shows changed. (A reader in the way: the
+    /// next release finds them changed still.)
+    pub(crate) fn publish_views(&mut self, board: &crate::board::Board) {
+        if self.viewed.len() == self.sessions.len() + self.ended.len() && self.viewed.iter().all(|v| self.is_current(v)) {
+            return;
+        }
+        let views: Arc<[SessionView]> = self.views().into();
+        if board.set_sessions(&views) { self.viewed = views; }
+    }
+
     /// Whether the session was ended by the HAL and its app has not been told (once).
     pub fn take_ended(&mut self, id: u32) -> bool {
-        match self.ended.iter().position(|e| *e == id) {
+        match self.ended.iter().position(|(e, _)| *e == id) {
             Some(i) => {
-                self.ended.swap_remove(i);
+                self.ended.swap_remove(i).1.set_quit(false);
                 true
             }
             None => false,
@@ -1548,8 +1678,12 @@ impl World {
     }
 
     /// Progress or end of a domain as the host sees it (compile phase, a crash message).
+    /// Progress that comes after the end of the run it tells of is dropped: nothing follows a
+    /// result.
     pub fn report_domain(&mut self, id: u32, state: u32, phase: u32, pct: f32, msg: &str) -> bool {
         let Some(rec) = self.domains.get_mut(&id) else { return false };
+        let result = matches!(state, domain_state::CRASHED | domain_state::EXITED);
+        if !result && self.sessions.get(&id).is_none_or(|s| s.closing) { return false; }
         rec.state = state;
         rec.phase = phase;
         rec.pct = pct;
@@ -1577,7 +1711,7 @@ impl World {
             self.sessions.insert(id, ns);
             // The ended session's quit belongs to the run that is gone; the
             // new run under this id must never hear it.
-            self.ended.retain(|e| *e != id);
+            self.ended.retain(|(e, _)| *e != id);
             self.report_domain(id, domain_state::COMPILING, 0, 0.0, "relaunch");
         }
         self.launch_of(id)
@@ -1975,7 +2109,7 @@ impl World {
         e.val.beat_asked = 0;
         e.val.borrower_beat = None;
         e.val.shown_beat = None;
-        let alias = WindowObj { alias_of: Some(pick), overlay: None, ..e.val.clone() };
+        let alias = WindowObj { alias_of: Some(pick), overlay: None, presented_frame: Arc::new(AtomicU64::new(e.val.presented_frame.load(Ordering::Relaxed))), ..e.val.clone() };
         let lent = (e.val.geom, e.val.host_geom);
         let s = self.sessions.get_mut(&session)?;
         s.dpi = dpi;
@@ -2218,6 +2352,28 @@ impl World {
     }
 }
 
+#[test]
+fn an_input_event_is_timed_once_by_the_first_frame_that_answers_it() {
+    let mut stats = Stats::default();
+    let frames = [(0, 50), (100, 400), (100, 400), (90, 500), (1_000, 900), (2_000, 2_100)];
+    assert_eq!(frames.map(|(input, build)| stats.note_input_frame(input, build)), [None, Some(300), None, None, None, Some(100)]);
+    assert_eq!((stats.input_frames, stats.input_ns_total, stats.input_ns_max), (2, 400, 300));
+}
+
+#[test]
+fn recent_times_rank_the_newest_window() {
+    let mut t = RecentTimes::default();
+    assert_eq!(t.percentile_ns(95), None);
+    t.push(7_000);
+    assert_eq!((t.percentile_ns(50), t.percentile_ns(99)), (Some(7_000), Some(7_000)));
+    for us in 1..=1_000u64 { t.push(us * 1_000); }
+    // 745..=1000 are left.
+    assert_eq!(t.percentile_ns(95), Some((744 + 244) * 1_000));
+    assert_eq!(t.percentile_ns(100), Some(1_000_000));
+    t.push(u64::MAX);
+    assert_eq!(t.percentile_ns(100), Some(u64::from(u32::MAX) * 1_000));
+}
+
 #[cfg(test)]
 mod texture_kind_tests {
     use super::*;
@@ -2310,6 +2466,28 @@ mod embedded_ring_tests {
     }
 
     #[test]
+    fn a_child_that_always_has_a_frame_queued_still_shows_its_new_size() {
+        let mut world = World::new();
+        let (parent, child) = child_window(&mut world);
+        let alias = alias(&world, child);
+        let first = draw(&mut world, child, 1);
+        draw(&mut world, child, 2);
+        done(&mut world, child, 1);
+        assert_eq!(shown(&world, parent, alias), (first, 200, 100));
+        assert!(world.resize_embedded(child, WIN, [300.0, 150.0], 1.0, 0));
+        let next = draw(&mut world, child, 3);
+        done(&mut world, child, 2);
+        assert_eq!(shown(&world, parent, alias), (first, 200, 100), "the old size's last frame shows nothing new");
+        draw(&mut world, child, 4);
+        done(&mut world, child, 3);
+        assert_eq!(shown(&world, parent, alias), (next, 300, 150), "frame 4 is still in flight");
+        assert_eq!(world.take_retired_surfaces(), [(child, first)]);
+        draw(&mut world, child, 5);
+        done(&mut world, child, 4);
+        assert_eq!(shown(&world, parent, alias), (next, 300, 150));
+    }
+
+    #[test]
     fn a_three_slot_ring_never_draws_into_the_shown_surface() {
         let mut world = World::new();
         world.surfaces = SurfaceSpec { slots: 3, ..Default::default() };
@@ -2372,5 +2550,28 @@ mod embedded_ring_tests {
         assert_eq!(world.embedded_beat_after(child, 1_000_000_000 + 10), 1_000_000_000 + period);
         assert_eq!(world.embedded_beat_after(child, 1_000_000_000 - 10), 1_000_000_000);
         assert_eq!(world.embedded_beat_after(child, 1_000_000_000 + 3 * period), 1_000_000_000 + 4 * period, "a beat itself is past");
+    }
+
+    /// A parent's ended domains can be launched again, the newest of them; with the parent they
+    /// all go. One that runs is never forgotten.
+    #[test]
+    fn ended_domains_are_forgotten() {
+        let mut world = World::new();
+        let w = &mut world;
+        let desktop = w.open_session(1, HOST, true, 1.0);
+        let runs = w.start_domain(desktop, 0, "runs".into(), String::new()).domain;
+        let ended: Vec<u32> = (0..ENDED_DOMAINS as u32 + 2).map(|n| {
+            let id = w.start_domain(desktop, n, "app".into(), String::new()).domain;
+            assert!(w.finish_close(id, CloseAs::Crash("crashed".into())));
+            id
+        }).collect();
+        assert!(w.domain(ended[0]).is_none() && w.domain(ended[1]).is_none());
+        assert_eq!(w.domains_of(desktop).len(), ENDED_DOMAINS + 1);
+        assert!(w.relaunch_domain(ended[1]).is_none());
+        assert_eq!(w.relaunch_domain(ended[2]).unwrap().app, "app");
+        assert_eq!(w.domain(runs).unwrap().state, domain_state::COMPILING);
+        for id in [runs, ended[2], desktop] { assert!(w.finish_close(id, CloseAs::Quit)); }
+        assert!(w.domains_of(desktop).is_empty());
+        assert!(w.ended.is_empty(), "nor what the sessions' views show of them");
     }
 }

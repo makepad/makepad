@@ -5,6 +5,7 @@
 //! or parsed here: the texture shapes and sampler states come with the payload.
 
 use super::device::{hr, Device};
+use crate::fnv::{self, fnv1a};
 use crate::hlsl::HlslPipeline;
 use crate::types::*;
 use makepad_windows_sys::core::{PCSTR, PCWSTR, PWSTR};
@@ -180,17 +181,6 @@ fn cache_dir() -> Option<&'static std::path::Path> {
     .as_deref()
 }
 
-const FNV_OFFSET: u64 = 0xcbf29ce484222325;
-
-/// FNV-1a over `bytes`, continuing from `hash`.
-fn fnv(mut hash: u64, bytes: &[u8]) -> u64 {
-    for byte in bytes {
-        hash ^= *byte as u64;
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    hash
-}
-
 /// The compiler the process loaded: a hash of the D3DCOMPILER_47.dll file's bytes (a Windows
 /// update replaces it, and the bytecode it makes with it). `None` (it cannot be read): no cache.
 fn compiler_identity() -> Option<u64> {
@@ -204,19 +194,19 @@ fn compiler_identity() -> Option<u64> {
             return None;
         }
         let bytes = std::fs::read(String::from_utf16(&path[..len]).ok()?).ok()?;
-        Some(fnv(FNV_OFFSET, &bytes))
+        Some(fnv1a(fnv::OFFSET, &bytes))
     })
 }
 
 /// The cache key of one stage: everything its bytecode depends on (the compiler, the target, the
 /// entry point, the flag word, the source).
 fn stage_key(compiler: u64, target: &str, entry: &str, flags: u32, hlsl: &str) -> u64 {
-    let mut hash = fnv(FNV_OFFSET, &compiler.to_le_bytes());
+    let mut hash = fnv1a(fnv::OFFSET, &compiler.to_le_bytes());
     for part in [target.as_bytes(), entry.as_bytes(), &flags.to_le_bytes()] {
-        hash = fnv(hash, &(part.len() as u32).to_le_bytes());
-        hash = fnv(hash, part);
+        hash = fnv1a(hash, &(part.len() as u32).to_le_bytes());
+        hash = fnv1a(hash, part);
     }
-    fnv(hash, hlsl.as_bytes())
+    fnv1a(hash, hlsl.as_bytes())
 }
 
 /// Where one stage's bytecode is cached.
@@ -309,7 +299,7 @@ const E_OUTOFMEMORY: makepad_windows_sys::core::HRESULT = makepad_windows_sys::c
 /// `MAKEPAD_HLSL_DUMP=<dir>`: every pipeline's source, by a hash of it (compile diagnosis).
 fn dump(hlsl: &str) {
     if let Some(dir) = std::env::var_os("MAKEPAD_HLSL_DUMP") {
-        let _ = std::fs::write(std::path::Path::new(&dir).join(format!("{:016x}.hlsl", fnv(FNV_OFFSET, hlsl.as_bytes()))), hlsl);
+        let _ = std::fs::write(std::path::Path::new(&dir).join(format!("{:016x}.hlsl", fnv1a(fnv::OFFSET, hlsl.as_bytes()))), hlsl);
     }
 }
 

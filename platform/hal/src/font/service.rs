@@ -9,7 +9,7 @@
 //! raster atlas first grows to a taller texture, and goes back to its base size once it's idle.
 
 use super::atlas::{RasterAtlas, SlotRec, SlugStore};
-use super::pool::{Claim, Done, HostFont, HostSource, Job, JobKind, Known, Payload, Pool, RasterKey, ReqKey, Work};
+use super::pool::{Claim, Done, HostFont, HostKey, Job, JobKind, Known, Open, OpenSource, Opened, OpenedFont, Payload, Pool, RasterKey, ReqKey, Results, Work};
 use super::wire::{self, atlas, font_status, glyph, kind, FontSource, GlyphEntry};
 use super::{FrameProgress, RetireFence};
 use crate::backend::exec::{self, Gpu};
@@ -17,14 +17,16 @@ use crate::cmds::HalCmd;
 use crate::ledger::Kind;
 use crate::session::{LentRef, TextureObj, World, HOST};
 use crate::types::*;
+use crate::FastMap;
+use fxhash::FxHashSet;
 use makepad_font_core::{
     geom::{Point, Size},
     raster::{coverage_phase_rect, default_text_atlas_size, Settings, COVERAGE_PHASES, UNRESOLVED_RASTER_RECT},
     slug::{SlugCurves, ROW_TEXELS},
-    MappedBytes,
+    HostBuf,
 };
-use std::collections::{HashMap, HashSet};
-use std::hash::{Hash, Hasher};
+use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
 /// Width and height of the slug curve texture, in texels (two per curve: 131072 curves).
@@ -32,9 +34,10 @@ const SLUG_WIDTH: usize = ROW_TEXELS;
 const SLUG_ROWS: usize = 128;
 /// How much of an atlas at its base size an eviction frees (a grown one frees no more at once).
 const EVICT_FRACTION: f32 = 0.25;
-/// The most a grown raster atlas's texture takes up, as much as a 2048x8192 BGRA texture (the
-/// host keeps a copy of the same size). Under 4 GiB of GPU memory it's 1/64 of that memory.
-const MAX_RASTER_BYTES: u64 = 64 * 1024 * 1024;
+/// The most a grown raster atlas's texture takes up, as much as a 2048x16384 BGRA texture (the
+/// host keeps a copy of the same size): a whole emoji picker at a high DPI fits without evictions.
+/// Under 4 GiB of GPU memory it's 1/32 of that memory, but never less than the base size.
+const MAX_RASTER_BYTES: u64 = 128 * 1024 * 1024;
 /// How long a grown raster atlas waits for new glyphs before it goes back to its base size.
 const RASTER_IDLE_NS: u64 = 300_000_000_000;
 /// Entries per `GlyphsReady` event.
@@ -94,44 +97,59 @@ pub struct SessionFontStats {
     pub delivered: u64,
 }
 
-#[derive(Clone, PartialEq, Eq, Hash)]
-struct HostKey {
-    source: String,
-    index: u32,
-    vars: Vec<(u32, u32)>,
-}
-
 struct FontEntry {
+    key: HostKey,
     host: Option<Arc<HostFont>>,
     /// the sessions that have it open, and how many times
-    refs: HashMap<u32, u32>,
+    refs: FastMap<u32, u32>,
     len: u64,
     hash: u64,
+}
+
+impl FontEntry {
+    /// Nobody has it open: the mapping goes (the glyphs it rendered stay in the atlas).
+    fn let_go_unused(&mut self, known: &RwLock<Known>) {
+        if self.refs.is_empty() && self.host.take().is_some() {
+            known_fonts(known, |fonts| { fonts.remove(&self.key); });
+        }
+    }
+}
+
+/// An open a worker reads the file for, and the glyph requests (kind, count, records) that came
+/// after it.
+#[derive(Default)]
+struct Opening {
+    ticket: u64,
+    requests: Vec<(u32, u32, Vec<u8>)>,
 }
 
 pub struct FontService {
     settings: Settings,
     known: Arc<RwLock<Known>>,
     pool: Option<Pool>,
-    notify: Option<Arc<dyn Fn() + Send + Sync>>,
-    fonts: HashMap<u32, FontEntry>,
+    notify: Option<crate::doorbell::Doorbell>,
+    fonts: FastMap<u32, FontEntry>,
+    /// Keyed by font path/bytes + variable-font f32 bits; keep SipHash to avoid FxHash collapse on stepped weights.
     by_key: HashMap<HostKey, u32>,
     next_font: u32,
+    /// what sessions open, by (session, the app's font id)
+    opening: FastMap<(u32, u32), Opening>,
+    next_open: u64,
     /// (session, the app's font id) -> the host's font id
-    session_fonts: HashMap<(u32, u32), u32>,
+    session_fonts: FastMap<(u32, u32), u32>,
     raster: Option<RasterAtlas>,
     slug: Option<SlugStore>,
     /// requests being rendered, and who is waiting: (session, the app's font id)
-    inflight: HashMap<ReqKey, Vec<(u32, u32)>>,
-    msdf_pending: HashSet<RasterKey>,
+    inflight: FastMap<ReqKey, Vec<(u32, u32)>>,
+    msdf_pending: FxHashSet<RasterKey>,
     /// requests waiting for the worker that holds the claim on their image
-    parked: HashMap<Claim, Vec<ReqKey>>,
+    parked: FastMap<Claim, Vec<ReqKey>>,
     /// Finished rasters keep their pixels and claims while evicted storage drains on the GPU.
     deferred: Vec<Done>,
     /// A closed session may still have GPU frames sampling the host's atlas.
     closed_frames: Vec<Arc<FrameProgress>>,
     /// the lent ids sessions sample the atlases by
-    aliases: HashMap<(u32, u32), Id>,
+    aliases: FastMap<(u32, u32), Id>,
     next_slot: u32,
     /// The use rank a slot gets (its `last_use`; eviction takes the lowest first): a delivery
     /// ranks `tick`, a `GlyphTouch` (the session drew from it since its last touch) `tick + 1`,
@@ -139,9 +157,9 @@ pub struct FontService {
     /// delivered in the same period and not drawn since, and the oldest unused go first.
     tick: u64,
     stats: FontStats,
-    session_stats: HashMap<u32, SessionFontStats>,
+    session_stats: FastMap<u32, SessionFontStats>,
     /// entries to deliver at the end of the pass: (session, font) -> entries
-    out: HashMap<(u32, u32), Vec<GlyphEntry>>,
+    out: FastMap<(u32, u32), Vec<GlyphEntry>>,
     /// When a grown raster atlas goes back to its base size, unless a new glyph comes first.
     raster_idle_at: Option<u64>,
     /// The app went to the background, so a grown raster atlas goes back to its base size.
@@ -155,7 +173,7 @@ pub struct FontService {
 
 #[relax_api::relax_api(loader = "the HAL's font service, run by its executor: JIT code reaches it through the HAL's font commands")]
 impl FontService {
-    pub fn new(notify: Option<Arc<dyn Fn() + Send + Sync>>) -> FontService {
+    pub fn new(notify: Option<crate::doorbell::Doorbell>) -> FontService {
         let mut settings = Settings::default();
         settings.atlas_size = default_text_atlas_size();
         FontService {
@@ -163,23 +181,25 @@ impl FontService {
             known: Arc::new(RwLock::new(Known::default())),
             pool: None,
             notify,
-            fonts: HashMap::new(),
+            fonts: FastMap::default(),
             by_key: HashMap::new(),
             next_font: 1,
-            session_fonts: HashMap::new(),
+            opening: FastMap::default(),
+            next_open: 1,
+            session_fonts: FastMap::default(),
             raster: None,
             slug: None,
-            inflight: HashMap::new(),
-            msdf_pending: HashSet::new(),
-            parked: HashMap::new(),
+            inflight: FastMap::default(),
+            msdf_pending: FxHashSet::default(),
+            parked: FastMap::default(),
             deferred: Vec::new(),
             closed_frames: Vec::new(),
-            aliases: HashMap::new(),
+            aliases: FastMap::default(),
             next_slot: 1,
             tick: 0,
             stats: FontStats::default(),
-            session_stats: HashMap::new(),
-            out: HashMap::new(),
+            session_stats: FastMap::default(),
+            out: FastMap::default(),
             raster_idle_at: None,
             backgrounded: false,
             in_background: false,
@@ -281,7 +301,7 @@ impl FontService {
         }
     }
 
-    fn pool(&mut self) -> &Pool {
+    fn pool(&mut self) -> &mut Pool {
         let (settings, known, notify) = (self.settings, self.known.clone(), self.notify.clone());
         self.pool.get_or_insert_with(|| Pool::new(settings, known, notify))
     }
@@ -301,97 +321,67 @@ impl FontService {
 
     fn font_open(&mut self, world: &mut World, sid: u32, local: u32, index: u32, kind: u32, nvars: u32, desc: &[u8]) {
         self.stats.opens += 1;
-        let answer = |world: &mut World, status: u32, len: u64, hash: u64, path: &str| {
-            world.to_session(sid, |q| q.font_opened(local, status, len, hash, path.as_bytes()));
-        };
         let Some((vars, source)) = wire::parse_font_open(kind, nvars, desc) else {
             self.stats.bad += 1;
-            answer(world, font_status::BAD, 0, 0, "");
+            world.to_session(sid, |q| q.font_opened(local, font_status::BAD, 0, 0, b""));
             return;
         };
-        let var_bits: Vec<(u32, u32)> = vars.iter().map(|(t, v)| (*t, v.to_bits())).collect();
-        // what the file is: a mapping we may already hold, or bytes
-        let (key_source, path) = match source {
-            FontSource::Path(p) => {
-                let canon = std::fs::canonicalize(p).map(|c| c.to_string_lossy().into_owned()).unwrap_or_else(|_| p.to_string());
-                (canon.clone(), canon)
-            }
-            FontSource::Bytes(b) => (format!("bytes:{}:{:016x}", b.len(), table_hash(b, index)), String::new()),
+        let source = match source {
+            FontSource::Path(p) => OpenSource::Path(p.to_string()),
+            FontSource::Bytes(b) => OpenSource::Bytes(HostBuf::from_vec(b.to_vec())),
         };
-        let key = HostKey { source: key_source, index, vars: var_bits };
-        let id = match self.by_key.get(&key).copied() {
-            Some(id) => id,
-            None => {
-                let id = self.next_font;
-                self.next_font += 1;
-                self.by_key.insert(key.clone(), id);
-                self.fonts.insert(id, FontEntry { host: None, refs: HashMap::new(), len: 0, hash: 0 });
-                id
+        let ticket = self.next_open;
+        self.next_open += 1;
+        // opening an id again replaces the open before: what waited for that one waits for this
+        self.opening.entry((sid, local)).or_default().ticket = ticket;
+        self.pool().open(Open { ticket, source, index, vars });
+    }
+
+    /// A worker read what a session opens (or found it held): the session has the font from now
+    /// on, and the glyphs it asked for meanwhile are rendered.
+    fn opened(&mut self, gpu: &mut dyn Gpu, world: &mut World, o: Opened) {
+        // (none: opened again since, or the session ended)
+        let Some((sid, local)) = self.opening.iter().find(|(_, w)| w.ticket == o.open.ticket).map(|(k, _)| *k) else { return };
+        let held = self.by_key.get(&o.key).copied().filter(|id| self.fonts.get(id).is_some_and(|e| e.host.is_some()));
+        let (status, len, hash) = match (held, o.font) {
+            (Some(id), OpenedFont::Held | OpenedFont::Read { .. }) => {
+                self.stats.shared_opens += 1;
+                self.bind_font(sid, local, id)
             }
-        };
-        let entry = self.fonts.get_mut(&id).expect("font entry");
-        if entry.host.is_some() {
-            self.stats.shared_opens += 1;
-        } else {
-            // map the file (once, for every session and worker), or take the bytes
-            let source = match source {
-                FontSource::Path(_) => match crate::read_virtual(&path) {
-                    // a file the run serves from a virtual folder: no file on disk to map
-                    Some(Ok(b)) => {
-                        entry.len = b.len() as u64;
-                        entry.hash = table_hash(&b, index);
-                        HostSource::Inline(Arc::new(b))
-                    }
-                    Some(Err(_)) => {
-                        answer(world, font_status::MISSING, 0, 0, &path);
-                        return;
-                    }
-                    None => match open_font_file(&path) {
-                        Ok(m) => {
-                            entry.len = m.len() as u64;
-                            entry.hash = table_hash(m.as_slice(), index);
-                            HostSource::Mapped(m)
-                        }
-                        Err(err) => {
-                            if err.kind() != std::io::ErrorKind::NotFound {
-                                eprintln!("[hal-font] failed to open {path}: {err}");
-                            }
-                            answer(world, font_status::MISSING, 0, 0, &path);
-                            return;
-                        }
-                    },
-                },
-                FontSource::Bytes(b) => {
-                    entry.len = b.len() as u64;
-                    entry.hash = table_hash(b, index);
-                    HostSource::Inline(Arc::new(b.to_vec()))
-                }
-            };
-            let readable = match &source {
-                HostSource::Mapped(m) => makepad_font_core::ttf_parser::RawFace::parse(m.as_slice(), index).is_ok(),
-                HostSource::Inline(v) => makepad_font_core::ttf_parser::RawFace::parse(v.as_slice(), index).is_ok(),
-            };
-            if !readable {
-                answer(world, font_status::BAD, entry.len, 0, &path);
+            // let go since the worker looked
+            (None, OpenedFont::Held) => {
+                self.pool().open(o.open);
                 return;
             }
-            self.stats.maps += 1;
-            entry.host = Some(Arc::new(HostFont { id, source, index, vars }));
-        }
-        let (len, hash) = (entry.len, entry.hash);
-        *entry.refs.entry(sid).or_default() += 1;
-        // opening the same app id again replaces what it named (the old open is let go)
-        if let Some(old) = self.session_fonts.insert((sid, local), id) {
-            if old != id {
-                self.release_font(sid, old);
-            } else if let Some(e) = self.fonts.get_mut(&id) {
-                // the same font under the same id: one reference only
-                if let Some(n) = e.refs.get_mut(&sid) {
-                    *n = n.saturating_sub(1).max(1);
-                }
+            (None, OpenedFont::Read { data, len, hash }) => {
+                let id = self.by_key.get(&o.key).copied().unwrap_or(self.next_font);
+                if id == self.next_font { self.next_font += 1; }
+                self.stats.maps += 1;
+                let host = Some(Arc::new(HostFont { id, data, index: o.open.index, vars: o.open.vars }));
+                known_fonts(&self.known, |fonts| { fonts.insert(o.key.clone()); });
+                self.by_key.insert(o.key.clone(), id);
+                self.fonts.insert(id, FontEntry { key: o.key, host, refs: FastMap::default(), len, hash });
+                self.bind_font(sid, local, id)
             }
+            (_, OpenedFont::Missing) => (font_status::MISSING, 0, 0),
+            (_, OpenedFont::Bad { len }) => (font_status::BAD, len, 0),
+        };
+        world.to_session(sid, |q| q.font_opened(local, status, len, hash, o.path.as_bytes()));
+        let waited = self.opening.remove(&(sid, local)).unwrap_or_default();
+        for (kind, count, glyphs) in waited.requests {
+            self.glyph_request(gpu, world, sid, local, kind, count, &glyphs);
         }
-        answer(world, font_status::OPENED, len, hash, &path);
+    }
+
+    /// The session's `local` names the font `id` from now on. Returns the answer to its open.
+    fn bind_font(&mut self, sid: u32, local: u32, id: u32) -> (u32, u64, u64) {
+        let entry = self.fonts.get_mut(&id).expect("font entry");
+        let answer = (font_status::OPENED, entry.len, entry.hash);
+        *entry.refs.entry(sid).or_default() += 1;
+        // opening the same app id again replaces what it named (the old open is let go; of the
+        // same font, one reference stays)
+        if let Some(old) = self.session_fonts.insert((sid, local), id) { self.release_font(sid, old); }
+        answer
     }
 
     fn release_font(&mut self, sid: u32, id: u32) {
@@ -402,14 +392,15 @@ impl FontService {
                 e.refs.remove(&sid);
             }
         }
-        if e.refs.is_empty() {
-            // nobody has it open: the mapping goes (the glyphs it rendered stay in the atlas)
-            e.host = None;
-        }
+        e.let_go_unused(&self.known);
     }
 
     #[allow(clippy::too_many_arguments)]
     fn glyph_request(&mut self, gpu: &mut dyn Gpu, world: &mut World, sid: u32, local: u32, req_kind: u32, count: u32, glyphs: &[u8]) {
+        if let Some(opening) = self.opening.get_mut(&(sid, local)) {
+            opening.requests.push((req_kind, count, glyphs.to_vec()));
+            return;
+        }
         let Some(gfont) = self.session_fonts.get(&(sid, local)).copied() else {
             if let Some(s) = world.session_mut(sid) {
                 s.stale();
@@ -488,13 +479,12 @@ impl FontService {
             self.closed_frames.push(frames);
         }
         let mine: Vec<((u32, u32), u32)> = self.session_fonts.iter().filter(|((s, _), _)| *s == sid).map(|(k, v)| (*k, *v)).collect();
+        self.opening.retain(|(s, _), _| *s != sid);
         for (key, gfont) in mine {
             self.session_fonts.remove(&key);
             if let Some(e) = self.fonts.get_mut(&gfont) {
                 e.refs.remove(&sid);
-                if e.refs.is_empty() {
-                    e.host = None;
-                }
+                e.let_go_unused(&self.known);
             }
         }
         for waiting in self.inflight.values_mut() {
@@ -518,7 +508,10 @@ impl FontService {
         let id = world.alloc_lent();
         let host = world.session_mut(HOST)?;
         host.strings.entry(label).or_insert_with(|| if label == LABEL_RASTER { "font glyph atlas".into() } else { "font slug curves".into() });
-        let obj = TextureObj { format: fmt, w: w as u32, h: h as u32, depth: 1, mips: 1, usage: usage::SAMPLED, bytes: exec::texture_bytes(fmt, w as u32, h as u32, 1, 1), imported: false, uploaded: 0, lent: None };
+        // the curves come in while text is on screen, a few rows a frame; the raster atlas is up to
+        // 128 MiB, too much to keep copies of
+        let usage = if label == LABEL_SLUG { usage::SAMPLED | usage::APPEND_ONLY } else { usage::SAMPLED };
+        let obj = TextureObj { format: fmt, w: w as u32, h: h as u32, depth: 1, mips: 1, usage, bytes: exec::texture_bytes(fmt, w as u32, h as u32, 1, 1), imported: false, uploaded: 0, lent: None };
         exec::insert_texture(gpu, host, id, obj, Attr { label, ..Default::default() }, now);
         if host.textures.get(HOST, id).is_ok() {
             return Some(id);
@@ -623,9 +616,9 @@ impl FontService {
         let raster_reclaimed = self.raster.as_mut().is_some_and(|a| a.reclaim());
         let slug_reclaimed = self.slug.as_mut().is_some_and(|a| a.reclaim());
         self.closed_frames.retain(|frames| frames.pending());
-        let done = match self.pool.as_ref() {
+        let Results { done, opened } = match self.pool.as_ref() {
             Some(p) if p.has_done() => p.take_done(),
-            _ => Vec::new(),
+            _ => Results::default(),
         };
         if raster_reclaimed || slug_reclaimed {
             for d in std::mem::take(&mut self.deferred) {
@@ -634,6 +627,9 @@ impl FontService {
         }
         for d in done {
             self.apply(gpu, world, d, true);
+        }
+        for o in opened {
+            self.opened(gpu, world, o);
         }
         self.flush(world);
     }
@@ -934,13 +930,8 @@ impl FontService {
             self.stats.evictions += 1;
             self.stats.evicted_slots += taken.len() as u64;
             let generation = self.slug.as_ref().expect("slug atlas").generation;
-            let mut per_session: HashMap<u32, Vec<(u32, u32)>> = HashMap::new();
-            for rec in taken {
-                for sid in rec.sessions {
-                    per_session.entry(sid).or_default().push((rec.slot, generation));
-                }
-            }
-            self.send_evicted(world, atlas::SLUG, generation, per_session);
+            let told = taken.iter().flat_map(|rec| rec.sessions.iter().map(|sid| (*sid, rec.slot))).collect();
+            self.send_evicted(world, atlas::SLUG, generation, told);
         };
         let s = self.slug.as_ref().expect("slug atlas");
         let rec = s.by_slot(slot).expect("placed slot");
@@ -950,11 +941,17 @@ impl FontService {
         Ok(Some(slot))
     }
 
-    /// Makes room in a full raster atlas: slots no session holds go first, then it grows (if
-    /// `grow`), then held slots nobody drew since the last touch. False when only glyphs on
-    /// screen are left: taking one back would just bring it back in place of another.
+    /// Makes room in a full raster atlas. One below its base size grows first (if `grow`), so its
+    /// glyphs aren't rendered again to save memory every atlas may use. Then slots no session holds
+    /// go, then it grows past its base size, then held slots nobody drew since the last touch go.
+    /// False when only glyphs on screen are left: taking one back would just bring it back in place
+    /// of another.
     fn make_raster_room(&mut self, gpu: &mut dyn Gpu, world: &mut World, grow: bool) -> bool {
-        self.evict_raster(world, 0) || (grow && self.grow_raster(gpu, world)) || self.evict_raster(world, self.tick)
+        let below_base = self.raster.as_ref().is_some_and(|a| a.size.height < self.settings.atlas_size.height);
+        (grow && below_base && self.grow_raster(gpu, world))
+            || self.evict_raster(world, 0)
+            || (grow && !below_base && self.grow_raster(gpu, world))
+            || self.evict_raster(world, self.tick)
     }
 
     /// Takes back up to a quarter of the raster atlas's base size: slots no session holds, and
@@ -976,13 +973,8 @@ impl FontService {
 
     fn send_raster_evicted(&mut self, world: &mut World, taken: Vec<(u32, SlotRec)>) {
         let generation = self.raster.as_ref().map_or(0, |a| a.generation);
-        let mut per_session: HashMap<u32, Vec<(u32, u32)>> = HashMap::new();
-        for (id, rec) in taken {
-            for sid in rec.sessions {
-                per_session.entry(sid).or_default().push((id, generation));
-            }
-        }
-        self.send_evicted(world, atlas::RASTER, generation, per_session);
+        let told = taken.iter().flat_map(|(id, rec)| rec.sessions.iter().map(|sid| (*sid, *id))).collect();
+        self.send_evicted(world, atlas::RASTER, generation, told);
     }
 
     /// Moves a full raster atlas to a texture twice as tall, as far as its cap. False when it's that
@@ -994,8 +986,8 @@ impl FontService {
         }
         let Some(a) = self.raster.as_ref() else { return false };
         let working_set = crate::gpu_limits::gpu_working_set_bytes();
-        let cap = if working_set == 0 { MAX_RASTER_BYTES } else { MAX_RASTER_BYTES.min(working_set / 64) };
-        let tallest = (cap as usize / (a.size.width * 4)).min(world.max_texture as usize);
+        let cap = if working_set == 0 { MAX_RASTER_BYTES } else { MAX_RASTER_BYTES.min(working_set / 32) };
+        let tallest = (cap as usize / (a.size.width * 4)).max(self.settings.atlas_size.height).min(world.max_texture as usize);
         let (keep, height) = (a.size.height, (a.size.height * 2).min(tallest));
         if height <= keep {
             return false;
@@ -1048,16 +1040,19 @@ impl FontService {
         self.raster_idle_at = self.raster_grown().then_some(now + RASTER_IDLE_NS);
     }
 
-    fn send_evicted(&mut self, world: &mut World, kind: u32, generation: u32, per_session: HashMap<u32, Vec<(u32, u32)>>) {
+    /// Tells each session which of its slots were taken back: `told` pairs a session with a slot.
+    fn send_evicted(&mut self, world: &mut World, kind: u32, generation: u32, mut told: Vec<(u32, u32)>) {
         // Complete requests before withdrawing their slots. Dropping an unsent Ready would
         // leave its client waiting forever: it has no slot yet to associate with Evicted.
         self.flush(world);
-        let mut sessions: Vec<u32> = per_session.keys().copied().collect();
-        sessions.sort_unstable();
-        for sid in sessions {
-            let slots = &per_session[&sid];
-            let bytes = wire::pack_slots(slots);
-            world.to_session(sid, |q| q.atlas_evicted(kind, generation, slots.len() as u32, &bytes));
+        // stable, so each session's slots stay in the order they were taken
+        told.sort_by_key(|(sid, _)| *sid);
+        let mut slots = Vec::new();
+        for session in told.chunk_by(|a, b| a.0 == b.0) {
+            slots.clear();
+            slots.extend(session.iter().map(|(_, slot)| (*slot, generation)));
+            let bytes = wire::pack_slots(&slots);
+            world.to_session(session[0].0, |q| q.atlas_evicted(kind, generation, slots.len() as u32, &bytes));
         }
     }
 
@@ -1134,10 +1129,9 @@ impl FontService {
         if self.out.is_empty() {
             return;
         }
-        let mut keys: Vec<(u32, u32)> = self.out.keys().copied().collect();
-        keys.sort_unstable();
-        for key in keys {
-            let entries = self.out.remove(&key).unwrap_or_default();
+        let mut out: Vec<((u32, u32), Vec<GlyphEntry>)> = self.out.drain().collect();
+        out.sort_unstable_by_key(|(key, _)| *key);
+        for (key, entries) in out {
             for chunk in entries.chunks(ENTRIES_PER_EVENT) {
                 let bytes = wire::pack_entries(chunk);
                 world.to_session(key.0, |q| q.glyphs_ready(key.1, chunk.len() as u32, &bytes));
@@ -1170,33 +1164,14 @@ enum Place {
     Deferred(ImageData),
 }
 
+fn known_fonts(known: &RwLock<Known>, change: impl FnOnce(&mut HashSet<HostKey>)) {
+    change(&mut known.write().unwrap_or_else(|e| e.into_inner()).fonts);
+}
+
 fn known_release(known: &RwLock<Known>, claim: &Claim) {
     known.write().unwrap_or_else(|e| e.into_inner()).release(claim);
 }
 
 fn known_is_claimed(known: &RwLock<Known>, claim: &Claim) -> bool {
     known.read().unwrap_or_else(|e| e.into_inner()).is_claimed(claim)
-}
-
-/// Identifies a font's content without reading all of it: the face's table directory (tags,
-/// checksums, lengths), which an sfnt keeps in step with every table's bytes.
-fn table_hash(data: &[u8], index: u32) -> u64 {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    data.len().hash(&mut h);
-    if let Ok(face) = makepad_font_core::ttf_parser::RawFace::parse(data, index) {
-        for r in face.table_records {
-            (r.tag.to_bytes(), r.check_sum, r.length).hash(&mut h);
-        }
-    }
-    h.finish()
-}
-
-/// Maps a font file: a path, or on Android an `apk:<asset>` name for a stored APK asset (the app
-/// maps the same asset for its own layout; neither holds a heap copy).
-fn open_font_file(path: &str) -> std::io::Result<Arc<MappedBytes>> {
-    #[cfg(target_os = "android")]
-    if let Some(asset) = path.strip_prefix(crate::APK_ASSET_PREFIX) {
-        return crate::backend::android::assets::map(asset);
-    }
-    MappedBytes::open(path).map(Arc::new)
 }

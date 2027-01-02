@@ -260,7 +260,7 @@
             move |cx, event| match event {
                 // the focused input covers the window's left half
                 Event::MouseDown(e) if e.abs.x < 100.0 => {
-                    cx.fingers.capture_digit(live_id!(mouse).into(), input_area.get(), Area::Empty, e.time, e.abs)
+                    cx.fingers.capture_digit(id!(mouse).into(), input_area.get(), Area::Empty, e.time, e.abs)
                 }
                 Event::TextInput(e) => pasted.borrow_mut().push((e.input.clone(), e.was_paste)),
                 _ => {}
