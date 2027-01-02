@@ -117,51 +117,51 @@ pub struct FrameUniforms {
 
 pub fn set_uniforms(dv: &mut DrawVars, cx: &Cx, u: &FrameUniforms, p: &FrameParams) {
     let (ax, ay) = u.aspect;
-    dv.set_uniform(cx, live_id!(u_time), &[u.time, u.fps, u.frame, u.progress]);
-    dv.set_uniform(cx, live_id!(u_audio), &u.audio);
-    dv.set_uniform(cx, live_id!(u_audio_att), &u.audio_att);
-    dv.set_uniform(cx, live_id!(u_beat), &u.beat);
-    dv.set_uniform(cx, live_id!(u_tempo), &u.tempo);
-    dv.set_uniform(cx, live_id!(u_aspect), &[ax, ay, 1.0 / ax.max(1e-6), 1.0 / ay.max(1e-6)]);
+    dv.set_uniform(cx, id!(u_time), &[u.time, u.fps, u.frame, u.progress]);
+    dv.set_uniform(cx, id!(u_audio), &u.audio);
+    dv.set_uniform(cx, id!(u_audio_att), &u.audio_att);
+    dv.set_uniform(cx, id!(u_beat), &u.beat);
+    dv.set_uniform(cx, id!(u_tempo), &u.tempo);
+    dv.set_uniform(cx, id!(u_aspect), &[ax, ay, 1.0 / ax.max(1e-6), 1.0 / ay.max(1e-6)]);
     const Q: [LiveId; 8] = [
-        live_id!(u_q0),
-        live_id!(u_q1),
-        live_id!(u_q2),
-        live_id!(u_q3),
-        live_id!(u_q4),
-        live_id!(u_q5),
-        live_id!(u_q6),
-        live_id!(u_q7),
+        id!(u_q0),
+        id!(u_q1),
+        id!(u_q2),
+        id!(u_q3),
+        id!(u_q4),
+        id!(u_q5),
+        id!(u_q6),
+        id!(u_q7),
     ];
     for (i, id) in Q.iter().enumerate() {
         dv.set_uniform(cx, *id, &p.q[i * 4..i * 4 + 4]);
     }
-    dv.set_uniform(cx, live_id!(u_rand_frame), &p.rand_frame);
-    dv.set_uniform(cx, live_id!(u_rand_preset), &p.rand_preset);
-    dv.set_uniform(cx, live_id!(u_roam_cos), &p.roam_cos);
-    dv.set_uniform(cx, live_id!(u_roam_sin), &p.roam_sin);
-    dv.set_uniform(cx, live_id!(u_slow_roam_cos), &p.slow_roam_cos);
-    dv.set_uniform(cx, live_id!(u_slow_roam_sin), &p.slow_roam_sin);
-    dv.set_uniform(cx, live_id!(u_blur_min), &[p.blur_min[0], p.blur_min[1], p.blur_min[2], 0.0]);
-    dv.set_uniform(cx, live_id!(u_blur_max), &[p.blur_max[0], p.blur_max[1], p.blur_max[2], 1.0]);
+    dv.set_uniform(cx, id!(u_rand_frame), &p.rand_frame);
+    dv.set_uniform(cx, id!(u_rand_preset), &p.rand_preset);
+    dv.set_uniform(cx, id!(u_roam_cos), &p.roam_cos);
+    dv.set_uniform(cx, id!(u_roam_sin), &p.roam_sin);
+    dv.set_uniform(cx, id!(u_slow_roam_cos), &p.slow_roam_cos);
+    dv.set_uniform(cx, id!(u_slow_roam_sin), &p.slow_roam_sin);
+    dv.set_uniform(cx, id!(u_blur_min), &[p.blur_min[0], p.blur_min[1], p.blur_min[2], 0.0]);
+    dv.set_uniform(cx, id!(u_blur_max), &[p.blur_max[0], p.blur_max[1], p.blur_max[2], 1.0]);
     let m = p.motion;
-    dv.set_uniform(cx, live_id!(u_pf0), &[m.zoom, m.zoomexp, m.rot, m.warp]);
-    dv.set_uniform(cx, live_id!(u_pf1), &[m.cx, m.cy, m.dx, m.dy]);
-    dv.set_uniform(cx, live_id!(u_pf2), &[m.sx, m.sy, p.decay, if p.wrap { 1.0 } else { 0.0 }]);
-    dv.set_uniform(cx, live_id!(u_warp_t), &[p.warp_time, p.warp_scale_inv, 0.0, 0.0]);
-    dv.set_uniform(cx, live_id!(u_warp_f), &p.warp_f);
+    dv.set_uniform(cx, id!(u_pf0), &[m.zoom, m.zoomexp, m.rot, m.warp]);
+    dv.set_uniform(cx, id!(u_pf1), &[m.cx, m.cy, m.dx, m.dy]);
+    dv.set_uniform(cx, id!(u_pf2), &[m.sx, m.sy, p.decay, if p.wrap { 1.0 } else { 0.0 }]);
+    dv.set_uniform(cx, id!(u_warp_t), &[p.warp_time, p.warp_scale_inv, 0.0, 0.0]);
+    dv.set_uniform(cx, id!(u_warp_f), &p.warp_f);
     let (gx, gy) = u.mesh;
-    dv.set_uniform(cx, live_id!(u_mesh), &[gx as f32, gy as f32, (gx + 1) as f32, (gy + 1) as f32]);
-    dv.set_uniform(cx, live_id!(u_pixels), &[u.pixels.0 as f32, u.pixels.1 as f32, 0.0, 0.0]);
+    dv.set_uniform(cx, id!(u_mesh), &[gx as f32, gy as f32, (gx + 1) as f32, (gy + 1) as f32]);
+    dv.set_uniform(cx, id!(u_pixels), &[u.pixels.0 as f32, u.pixels.1 as f32, 0.0, 0.0]);
 }
 
 /// The composite's own uniforms: MilkDrop 1 filters and the hue corners.
 pub fn set_comp_uniforms(dv: &mut DrawVars, cx: &Cx, p: &FrameParams) {
     let b = |v: bool| if v { 1.0 } else { 0.0 };
-    dv.set_uniform(cx, live_id!(u_comp0), &[p.echo_zoom, p.echo_alpha, p.echo_orient, p.gamma]);
-    dv.set_uniform(cx, live_id!(u_comp1), &[b(p.brighten), b(p.darken), b(p.solarize), b(p.invert)]);
-    dv.set_uniform(cx, live_id!(u_comp2), &[b(p.darken_center), 0.0, 0.0, 0.0]);
-    const HUE: [LiveId; 4] = [live_id!(u_hue0), live_id!(u_hue1), live_id!(u_hue2), live_id!(u_hue3)];
+    dv.set_uniform(cx, id!(u_comp0), &[p.echo_zoom, p.echo_alpha, p.echo_orient, p.gamma]);
+    dv.set_uniform(cx, id!(u_comp1), &[b(p.brighten), b(p.darken), b(p.solarize), b(p.invert)]);
+    dv.set_uniform(cx, id!(u_comp2), &[b(p.darken_center), 0.0, 0.0, 0.0]);
+    const HUE: [LiveId; 4] = [id!(u_hue0), id!(u_hue1), id!(u_hue2), id!(u_hue3)];
     for (i, id) in HUE.iter().enumerate() {
         let h = p.hue[i];
         dv.set_uniform(cx, *id, &[h[0], h[1], h[2], 0.0]);

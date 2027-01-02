@@ -39,6 +39,10 @@ script_mod! {
         bloom_texture: texture_2d(float)
         exposure_texture: texture_2d(float)
         shutter_depth: texture_2d(float)
+        // The local tone base (bloom.rs DrawToneBase).
+        tone_texture: texture_2d(float)
+        // Local tone mapping (`ColorGrade::local_tone`): x = strength, 0 is off.
+        tone_ctl: uniform(vec4(0.0, 0.0, 0.0, 0.0))
         // A pressure wave bending the HDR picture (`Renderer::bind_composite`):
         // xy its centre in uv, z its ring radius and w the picture shift across
         // it, both in view heights; w 0 is none. A uniform: the draw's instance
@@ -89,7 +93,26 @@ script_mod! {
                     c = mix(c, blur.xyz, mix_amount)
                 }
             }
+            if self.tone_ctl.x > 0.0 { return self.agx_graded(c * (e * self.tone_gain(uv, e, c))) }
             return self.agx_graded(c * e)
+        }
+        // Local tone mapping: a pixel whose surroundings lie below the scene's
+        // mean luminance is opened up, one above it held back, by half the
+        // difference and never more than a stop. The base keeps the picture's
+        // own edges, so a shaded street lifts right up to the lit tower beside
+        // it. The bright side takes a third of it: a lit front stays bright.
+        tone_gain: fn(uv: vec2, e: float, c: vec3) -> float {
+            let l = log2(clamp(dot(c, vec3(0.2126, 0.7152, 0.0722)), 0.00001, 60000.0))
+            let fit = self.tone_texture.sample(uv)
+            var mean = 0.18 / max(e, 0.000001)
+            if self.post.w > 0.5 {
+                let adapted = self.exposure_texture.sample_nearest(vec2(0.5, 0.5)).x
+                if adapted > 0.0 && adapted < 60000.0 { mean = adapted }
+            }
+            let x = (log2(max(mean, 0.00001)) - fit.x * l - fit.y) * 0.5
+            var ev = x / (1.0 + abs(x))
+            if ev < 0.0 { ev = ev * 0.35 }
+            return exp2(ev * self.tone_ctl.x)
         }
         // FXAA combines display-space taps, including coverage on SDR edges.
         mapped: fn(uv: vec2, e: float) -> vec4 {

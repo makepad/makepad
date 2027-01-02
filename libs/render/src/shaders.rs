@@ -44,6 +44,7 @@ pub(crate) const SCRIPT_MOD_STEPS: &[crate::ScriptModStep] = &[
     ("shaders: pbr", pbr::script_mod),
     // Both traced and skinned shaders use render-material's named IBL lookups.
     ("shaders: material builtins", material_builtins),
+    ("shaders: rooms behind glass", portals),
     ("shaders: traced", traced::script_mod),
     ("shaders: traced volume", traced_volume::script_mod),
     ("shaders: city", city::script_mod),
@@ -65,6 +66,11 @@ pub(crate) const SCRIPT_MOD_STEPS: &[crate::ScriptModStep] = &[
 fn material_builtins(vm: &mut ScriptVm) -> ScriptValue {
     makepad_render_material::builtin::register(vm);
     NIL
+}
+
+fn portals(vm: &mut ScriptVm) -> ScriptValue {
+    makepad_ray_bvh::register(vm);
+    crate::portals::shader::script_mod(vm)
 }
 
 /// Register every scene shader block (`SCRIPT_MOD_STEPS`).
@@ -338,8 +344,8 @@ impl DrawSceneSkinned {
     /// each, or the wind and grass-field values that share them.
     pub fn set_morph_lanes(&mut self, cx: &Cx, lanes: &[[f32; 4]]) {
         let ids = [
-            live_id!(morph_weights0), live_id!(morph_weights1), live_id!(morph_weights2), live_id!(morph_weights3),
-            live_id!(morph_weights4), live_id!(morph_weights5), live_id!(morph_weights6), live_id!(morph_weights7),
+            id!(morph_weights0), id!(morph_weights1), id!(morph_weights2), id!(morph_weights3),
+            id!(morph_weights4), id!(morph_weights5), id!(morph_weights6), id!(morph_weights7),
         ];
         for (id, lane) in ids.into_iter().zip(lanes) {
             self.draw_vars.set_uniform(cx, id, lane);
@@ -1721,8 +1727,8 @@ pub(crate) mod shader_registration_tests {
                 let id = vars.shader_id_in(vm).expect("registered");
                 let cx = vm.cx();
                 let textures = &cx.draw_shaders[id.index].mapping.textures;
-                let tex = textures.iter().position(|t| t.id == live_id!(tex)).expect("alpha texture");
-                let morph = textures.iter().position(|t| t.id == live_id!(morph_map)).expect("morph lane");
+                let tex = textures.iter().position(|t| t.id == id!(tex)).expect("alpha texture");
+                let morph = textures.iter().position(|t| t.id == id!(morph_map)).expect("morph lane");
                 assert_ne!(tex, morph, "{name}");
                 assert_eq!(crate::gpu_lightmap::cutout_slot(cx, &vars), Some(tex), "{name}: the alpha binds where the shader reads it");
             }
@@ -1817,7 +1823,7 @@ pub(crate) mod shader_registration_tests {
                         Environment => &hook.environment(vm.cx(), frame).unwrap().draw_vars,
                     };
                     let id = vars.draw_shader_id.expect("derived sky shader");
-                    let (offset, slots) = vars.uniform_range(vm.cx(), live_id!(params)).expect("the hook reads params");
+                    let (offset, slots) = vars.uniform_range(vm.cx(), id!(params)).expect("the hook reads params");
                     assert_eq!(&vars.dyn_uniforms[offset..offset + slots], &[expected.x, expected.y, expected.z, expected.w]);
                     if let Some(previous) = ids[index] {
                         assert_eq!(id, previous, "{kind:?}: live params keep the shader");
@@ -1826,10 +1832,10 @@ pub(crate) mod shader_registration_tests {
                     ids[index] = Some(id);
                     let mapping = &vm.cx().draw_shaders[id.index].mapping;
                     match kind {
-                        Analytic => assert_eq!(mapping.textures[0].id, live_id!(star_tex)),
+                        Analytic => assert_eq!(mapping.textures[0].id, id!(star_tex)),
                         Environment => {
-                            assert_eq!(mapping.textures[0].id, live_id!(detail_map));
-                            assert_eq!(mapping.textures[1].id, live_id!(env_tex));
+                            assert_eq!(mapping.textures[0].id, id!(detail_map));
+                            assert_eq!(mapping.textures[1].id, id!(env_tex));
                         }
                         Gradient => {}
                     }
@@ -1911,7 +1917,7 @@ pub(crate) mod shader_registration_tests {
             let id = water.draw_vars.shader_id_in(vm).expect("registered water shader");
             let textures = &vm.cx().draw_shaders[id.index].mapping.textures;
             assert_eq!(textures.len(), 14, "sky, environment, cascades, ripples, seabed, foam; Sierra field, packets, ripple bands, foam atlas, opaque colour and depth; the planar mirror's colour and depth");
-            assert_eq!((textures[12].id, textures[13].id), (live_id!(mirror_color), live_id!(mirror_depth)), "the mirror after every older slot");
+            assert_eq!((textures[12].id, textures[13].id), (id!(mirror_color), id!(mirror_depth)), "the mirror after every older slot");
         });
     }
 
@@ -2075,13 +2081,13 @@ pub(crate) mod shader_registration_tests {
             // morph_map is sampled by vertex deformation only. All remaining
             // bindings conservatively count against WebGL2's 16-fragment-unit
             // floor, even when a material disables a branch at runtime.
-            assert!(textures.iter().filter(|t|t.id!=live_id!(morph_map)).count()<=16,"PBR exceeds WebGL2 fragment texture budget");
-            assert!(!textures.iter().any(|t|t.id==live_id!(gi_positions)||t.id==live_id!(gi_movers)),"GI preparation textures leaked into the scene shader");
-            assert!(textures.iter().any(|texture|texture.id==live_id!(gi_field)));
-            assert_eq!(textures[8].id, live_id!(cluster_data));
-            assert_eq!(textures[9].id, live_id!(local_shadow_map));
-            assert!(textures.iter().any(|texture|texture.id==live_id!(orm_map)));
-            assert!(textures.iter().any(|texture|texture.id==live_id!(morph_map)));
+            assert!(textures.iter().filter(|t|t.id!=id!(morph_map)).count()<=16,"PBR exceeds WebGL2 fragment texture budget");
+            assert!(!textures.iter().any(|t|t.id==id!(gi_positions)||t.id==id!(gi_movers)),"GI preparation textures leaked into the scene shader");
+            assert!(textures.iter().any(|texture|texture.id==id!(gi_field)));
+            assert_eq!(textures[8].id, id!(cluster_data));
+            assert_eq!(textures[9].id, id!(local_shadow_map));
+            assert!(textures.iter().any(|texture|texture.id==id!(orm_map)));
+            assert!(textures.iter().any(|texture|texture.id==id!(morph_map)));
             // The grass lane instantiates (its field rides the instance
             // stream: the PBR uniform block has no room) and keeps the
             // rasters on the PBR lane's slots 0 and 1.
@@ -2089,8 +2095,8 @@ pub(crate) mod shader_registration_tests {
             let id = grass.pbr.skinned.draw_vars.shader_id_in(vm).expect("registered grass shader");
             let cx = vm.cx();
             let mapping = &cx.draw_shaders[id.index].mapping;
-            assert_eq!(mapping.textures[0].id, live_id!(tex));
-            assert_eq!(mapping.textures[1].id, live_id!(ao_map));
+            assert_eq!(mapping.textures[0].id, id!(tex));
+            assert_eq!(mapping.textures[1].id, id!(ao_map));
             // The splat lane retypes PBR slots in place (tex and normal_map
             // become arrays): the same slots, so the lane's generic slot-0
             // binding and the name lookups keep working, and no slot more.
@@ -2100,7 +2106,7 @@ pub(crate) mod shader_registration_tests {
             let splat_textures = &cx.draw_shaders[id.index].mapping.textures;
             let pbr_textures = &cx.draw_shaders[pbr.skinned.draw_vars.draw_shader_id.unwrap().index].mapping.textures;
             assert_eq!(splat_textures.iter().map(|t| t.id).collect::<Vec<_>>(), pbr_textures.iter().map(|t| t.id).collect::<Vec<_>>());
-            assert_eq!(splat_textures[0].id, live_id!(tex));
+            assert_eq!(splat_textures[0].id, id!(tex));
             // Vertex attributes: only the geometry is fetched as vertex
             // attributes (vec4 chunks); the backends read instance records
             // from the instance buffer by instance index (GL ES and WebGL 2
@@ -2129,7 +2135,7 @@ pub(crate) mod shader_registration_tests {
                 let names: Vec<String> = m.textures.iter().map(|t| format!("{:?}", t.id)).collect();
                 let slots = makepad_draw::makepad_platform::DRAW_CALL_TEXTURE_SLOTS;
                 assert!(m.textures.len() <= slots, "{name}: {} textures, a draw call binds {slots}: {names:?}", m.textures.len());
-                let fragment = m.textures.iter().filter(|t| t.id != live_id!(morph_map)).count();
+                let fragment = m.textures.iter().filter(|t| t.id != id!(morph_map)).count();
                 assert!(fragment <= 16, "{name}: {fragment} fragment textures (WebGL2 guarantees 16): {names:?}");
             }
         });
@@ -2173,7 +2179,7 @@ mod skin_ibl_tests {
         let floats = mapping.dyn_uniforms.total_slots;
         assert!(floats <= DRAW_CALL_MAX_UNIFORM_FLOATS, "{name}: {floats} uniform floats");
         assert!(mapping.textures.len() <= DRAW_CALL_TEXTURE_SLOTS, "{name}: {} textures", mapping.textures.len());
-        assert!(mapping.textures.iter().filter(|t| t.id != live_id!(morph_map)).count() <= 16, "{name}: fragment textures");
+        assert!(mapping.textures.iter().filter(|t| t.id != id!(morph_map)).count() <= 16, "{name}: fragment textures");
     }
 
     macro_rules! check_program {
@@ -2220,8 +2226,8 @@ mod skin_ibl_tests {
             let ids = |index: usize| cx.draw_shaders[index].mapping.textures.iter().map(|t| t.id).collect::<Vec<_>>();
             let (apply, merged) = (ids(apply.index), ids(merged.index));
             assert_eq!(apply.len(), SSR_APPLY_TEXTURES);
-            assert_eq!(apply[SSR_APPLY_TEXTURES - 2..], [live_id!(mirror_color), live_id!(mirror_depth)]);
-            assert_eq!(merged[SSR_APPLY_TEXTURES..], [live_id!(fog_tex), live_id!(fog_depth)]);
+            assert_eq!(apply[SSR_APPLY_TEXTURES - 2..], [id!(mirror_color), id!(mirror_depth)]);
+            assert_eq!(merged[SSR_APPLY_TEXTURES..], [id!(fog_tex), id!(fog_depth)]);
             check_program!(vm, DrawSceneTexture, draw_super.draw_vars);
             check_program!(vm, DrawScenePbr, skinned.draw_vars);
             check_program!(vm, DrawSceneSkinned, draw_vars);
@@ -2245,10 +2251,10 @@ mod skin_ibl_tests {
             for (name, id) in lanes {
                 let textures = &vm.cx().draw_shaders[id.expect("registered").index].mapping.textures;
                 let at = |id: LiveId| textures.iter().position(|t| t.id == id);
-                assert!(at(live_id!(occlusion_map)).is_none(), "{name}: no occlusion slot");
-                let cookie = at(live_id!(cookie_atlas)).unwrap_or_else(|| panic!("{name}: the cookie atlas"));
+                assert!(at(id!(occlusion_map)).is_none(), "{name}: no occlusion slot");
+                let cookie = at(id!(cookie_atlas)).unwrap_or_else(|| panic!("{name}: the cookie atlas"));
                 if name != "DrawSceneTerrain" {
-                    assert_eq!(Some(cookie + 1), at(live_id!(emissive_map)), "{name}: the atlas sits where the occlusion map did");
+                    assert_eq!(Some(cookie + 1), at(id!(emissive_map)), "{name}: the atlas sits where the occlusion map did");
                 }
             }
             let programs = [
@@ -2307,18 +2313,18 @@ mod skin_ibl_tests {
             let mapping = &cx.draw_shaders[id.index].mapping;
             let textures = &mapping.textures;
             assert!(textures.len() <= skin.draw_vars.texture_slots.len(), "skin exceeds the combined texture bindings");
-            assert!(textures.iter().filter(|t| t.id != live_id!(morph_map)).count() <= 16, "skin exceeds the WebGL2 fragment texture budget");
+            assert!(textures.iter().filter(|t| t.id != id!(morph_map)).count() <= 16, "skin exceeds the WebGL2 fragment texture budget");
             // The numbered bindings draw_skinned_inner writes keep their slots.
-            assert_eq!(textures[0].id, live_id!(tex));
-            assert_eq!(textures[1].id, live_id!(joint_tex));
-            assert_eq!(textures[2].id, live_id!(ao_map));
-            assert_eq!(textures[3].id, live_id!(light_map));
-            assert_eq!(textures[4].id, live_id!(top_map));
-            assert_eq!(textures[5].id, live_id!(csm_map));
-            let detail = textures.iter().position(|t| t.id == live_id!(detail_map)).expect("the IBL atlas slot");
+            assert_eq!(textures[0].id, id!(tex));
+            assert_eq!(textures[1].id, id!(joint_tex));
+            assert_eq!(textures[2].id, id!(ao_map));
+            assert_eq!(textures[3].id, id!(light_map));
+            assert_eq!(textures[4].id, id!(top_map));
+            assert_eq!(textures[5].id, id!(csm_map));
+            let detail = textures.iter().position(|t| t.id == id!(detail_map)).expect("the IBL atlas slot");
             assert!(detail > 5, "the atlas binds by name, past the numbered slots");
-            assert_eq!(textures.last().map(|t| t.id), Some(live_id!(morph_map)), "morph_map stays the last texture");
-            let flag = mapping.dyn_uniforms.inputs.iter().find(|i| i.id == live_id!(ibl_ctl)).expect("the ibl_ctl uniform");
+            assert_eq!(textures.last().map(|t| t.id), Some(id!(morph_map)), "morph_map stays the last texture");
+            let flag = mapping.dyn_uniforms.inputs.iter().find(|i| i.id == id!(ibl_ctl)).expect("the ibl_ctl uniform");
             assert!(skin.draw_vars.dyn_uniforms[flag.offset..flag.offset + flag.slots].iter().all(|v| *v == 0.0), "IBL is off until the renderer binds an environment");
             // The flag's four floats lie inside the draw's uniform block,
             // which is as big as the shader's uniforms (DrawVars::dyn_uniforms
@@ -2508,14 +2514,14 @@ macro_rules! depth_morph_binding {
         /// so a caster posed unlike the one before it opens its own draw item.
         pub(crate) fn set_morph(&mut self,cx:&mut Cx,morph:Option<&crate::asset_morph::DepthMorph>) {
             let control=morph.map_or(Vec4f::default(),|m|m.control);
-            self.draw_vars.set_uniform(cx,live_id!(morph_ctl),&[control.x,control.y,control.z,control.w]);
+            self.draw_vars.set_uniform(cx,id!(morph_ctl),&[control.x,control.y,control.z,control.w]);
             if let Some(morph)=morph {
-                let ids=[live_id!(morph_weights0),live_id!(morph_weights1),live_id!(morph_weights2),live_id!(morph_weights3),
-                    live_id!(morph_weights4),live_id!(morph_weights5),live_id!(morph_weights6),live_id!(morph_weights7)];
+                let ids=[id!(morph_weights0),id!(morph_weights1),id!(morph_weights2),id!(morph_weights3),
+                    id!(morph_weights4),id!(morph_weights5),id!(morph_weights6),id!(morph_weights7)];
                 for (id,w) in ids.into_iter().zip(&morph.weights) {
                     self.draw_vars.set_uniform(cx,id,&[w.x,w.y,w.z,w.w]);
                 }
-                if let Some(slot)=self.draw_vars.texture_slot(cx,live_id!(morph_map)) {
+                if let Some(slot)=self.draw_vars.texture_slot(cx,id!(morph_map)) {
                     self.draw_vars.set_texture(slot,&morph.texture);
                 }
             }

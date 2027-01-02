@@ -339,10 +339,10 @@ fn a_slot_command_wins_over_a_model_command() {
     let data = item.instances.as_ref().unwrap();
     assert_eq!(data.len(), call.total_instance_slots, "the batch contains exactly one door");
     let layout = &cx.draw_shaders[call.draw_shader_id.index].mapping;
-    let transform = layout.instances.find(live_id!(transform)).unwrap().offset;
+    let transform = layout.instances.find(id!(transform)).unwrap().offset;
     let submitted_pose = &data[transform..transform + 16];
     assert_eq!(submitted_pose, expected_pose.v.as_slice());
-    let offset = layout.dyn_uniforms.find(live_id!(params)).unwrap().offset;
+    let offset = layout.dyn_uniforms.find(id!(params)).unwrap().offset;
     assert_eq!(&call.dyn_uniforms[offset..offset + 4], &[params.x, params.y, params.z, params.w]);
 
     let world = World::default();

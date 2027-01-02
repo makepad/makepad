@@ -651,11 +651,11 @@ impl VolumeFogCamera {
     pub(crate) fn bind(&self, cx: &Cx, dv: &mut DrawVars) {
         // A sampled depth is clip z/w: one 0..w clip-z convention on every backend (platform/script/tests/clip_z.rs), GL included.
         let depth_map = [1.0f32, 0.0];
-        dv.set_uniform(cx, live_id!(u_world_from_clip), &self.general.world_from_clip);
-        dv.set_uniform(cx, live_id!(u_eye), &self.eye);
-        dv.set_uniform(cx, live_id!(u_axis), &self.axis);
-        dv.set_uniform(cx, live_id!(u_ref), &self.reference);
-        dv.set_uniform(cx, live_id!(u_depth_map), &depth_map);
+        dv.set_uniform(cx, id!(u_world_from_clip), &self.general.world_from_clip);
+        dv.set_uniform(cx, id!(u_eye), &self.eye);
+        dv.set_uniform(cx, id!(u_axis), &self.axis);
+        dv.set_uniform(cx, id!(u_ref), &self.reference);
+        dv.set_uniform(cx, id!(u_depth_map), &depth_map);
     }
 }
 
@@ -674,7 +674,7 @@ impl VolumeFogUniforms {
     fn bind(&self, cx: &Cx, dv: &mut DrawVars) {
         self.camera.bind(cx, dv);
         let f = self.fog;
-        dv.set_uniform(cx, live_id!(u_medium), &[f.density, f.height, f.falloff, f.max_distance]);
+        dv.set_uniform(cx, id!(u_medium), &[f.density, f.height, f.falloff, f.max_distance]);
     }
 }
 impl VolumeFogHistory {
@@ -940,36 +940,36 @@ impl VolumeFogPass {
         let dv = &mut r.draw_march.draw_super.draw_vars;
         dv.set_texture(0, frame.depth);
         let v3 = |v: Vec3f| [v.x, v.y, v.z];
-        dv.set_uniform(cx.cx, live_id!(light_dir), &v3(frame.sun.dir));
-        dv.set_uniform(cx.cx, live_id!(sun_color), &v3(frame.sun.color));
-        dv.set_uniform(cx.cx, live_id!(sun_sky), &v3(frame.sun.sky));
-        dv.set_uniform(cx.cx, live_id!(u_albedo), &uniforms.fog.color);
+        dv.set_uniform(cx.cx, id!(light_dir), &v3(frame.sun.dir));
+        dv.set_uniform(cx.cx, id!(sun_color), &v3(frame.sun.color));
+        dv.set_uniform(cx.cx, id!(sun_sky), &v3(frame.sun.sky));
+        dv.set_uniform(cx.cx, id!(u_albedo), &uniforms.fog.color);
         // The cluster scan carries the flagged lamps when each is a table lamp
         // the table lists wherever it reaches; their slots then scatter none.
         let carried = frame.table_lamps && self.light_count > 0 && self.lights[..self.light_count].iter().all(|l| l.table.is_some());
         let slots = if carried { 0.0 } else { self.light_count as f32 };
-        dv.set_uniform(cx.cx, live_id!(u_scatter), &[uniforms.fog.anisotropy, uniforms.fog.shafts, (uniforms.frame % 4096) as f32, slots]);
+        dv.set_uniform(cx.cx, id!(u_scatter), &[uniforms.fog.anisotropy, uniforms.fog.shafts, (uniforms.frame % 4096) as f32, slots]);
         let look = FOG_LOOK;
-        dv.set_uniform(cx.cx, live_id!(u_phase), &[look.back_lobe, look.back_g, look.multiple_gain, look.multiple_length]);
-        dv.set_uniform(cx.cx, live_id!(u_shape), &[look.march_curve, look.sky, if frame.wisps { look.wisps } else { 0.0 }, 0.0]);
+        dv.set_uniform(cx.cx, id!(u_phase), &[look.back_lobe, look.back_g, look.multiple_gain, look.multiple_length]);
+        dv.set_uniform(cx.cx, id!(u_shape), &[look.march_curve, look.sky, if frame.wisps { look.wisps } else { 0.0 }, 0.0]);
         let (cells, drift) = wisp_lattice(frame.wind_scroll);
-        dv.set_uniform(cx.cx, live_id!(u_wisp_cells), &cells);
-        dv.set_uniform(cx.cx, live_id!(u_wisp_drift), &drift);
+        dv.set_uniform(cx.cx, id!(u_wisp_cells), &cells);
+        dv.set_uniform(cx.cx, id!(u_wisp_drift), &drift);
         let (scan, others) = (frame.clustered_lamps || carried, if frame.clustered_lamps { look.cluster_lights } else { 0.0 });
-        dv.set_uniform(cx.cx, live_id!(u_cluster_fog), &[if scan { 1.0 } else { 0.0 }, others, look.cluster_min_strength, look.lamp_core]);
-        dv.set_uniform(cx.cx, live_id!(u_cluster_slots), &[if carried { 1.0 } else { 0.0 }]);
+        dv.set_uniform(cx.cx, id!(u_cluster_fog), &[if scan { 1.0 } else { 0.0 }, others, look.cluster_min_strength, look.lamp_core]);
+        dv.set_uniform(cx.cx, id!(u_cluster_slots), &[if carried { 1.0 } else { 0.0 }]);
         let steps = frame.steps.clamp(1.0, 24.0);
-        dv.set_uniform(cx.cx, live_id!(march_steps), &[steps]);
-        dv.set_uniform(cx.cx, live_id!(march_floor), &[look.march_floor(steps)]);
+        dv.set_uniform(cx.cx, id!(march_steps), &[steps]);
+        dv.set_uniform(cx.cx, id!(march_floor), &[look.march_floor(steps)]);
         for (i, (pos, color, dir)) in [
-            (live_id!(u_local_pos0), live_id!(u_local_color0), live_id!(u_local_dir0)),
-            (live_id!(u_local_pos1), live_id!(u_local_color1), live_id!(u_local_dir1)),
-            (live_id!(u_local_pos2), live_id!(u_local_color2), live_id!(u_local_dir2)),
-            (live_id!(u_local_pos3), live_id!(u_local_color3), live_id!(u_local_dir3)),
-            (live_id!(u_local_pos4), live_id!(u_local_color4), live_id!(u_local_dir4)),
-            (live_id!(u_local_pos5), live_id!(u_local_color5), live_id!(u_local_dir5)),
-            (live_id!(u_local_pos6), live_id!(u_local_color6), live_id!(u_local_dir6)),
-            (live_id!(u_local_pos7), live_id!(u_local_color7), live_id!(u_local_dir7)),
+            (id!(u_local_pos0), id!(u_local_color0), id!(u_local_dir0)),
+            (id!(u_local_pos1), id!(u_local_color1), id!(u_local_dir1)),
+            (id!(u_local_pos2), id!(u_local_color2), id!(u_local_dir2)),
+            (id!(u_local_pos3), id!(u_local_color3), id!(u_local_dir3)),
+            (id!(u_local_pos4), id!(u_local_color4), id!(u_local_dir4)),
+            (id!(u_local_pos5), id!(u_local_color5), id!(u_local_dir5)),
+            (id!(u_local_pos6), id!(u_local_color6), id!(u_local_dir6)),
+            (id!(u_local_pos7), id!(u_local_color7), id!(u_local_dir7)),
         ].into_iter().enumerate() {
             let texels = &self.lights[i].texels;
             dv.set_uniform(cx.cx, pos, &texels[..4]);
@@ -981,22 +981,22 @@ impl VolumeFogPass {
             if let Some(record) = light.shadow { *id = record as f32; }
             if let Some(index) = light.table { *entry = index as f32; }
         }
-        dv.set_uniform(cx.cx, live_id!(u_shadow_ids0), &ids[..4]);
-        dv.set_uniform(cx.cx, live_id!(u_shadow_ids1), &ids[4..]);
-        dv.set_uniform(cx.cx, live_id!(u_light_ids0), &entries[..4]);
-        dv.set_uniform(cx.cx, live_id!(u_light_ids1), &entries[4..]);
+        dv.set_uniform(cx.cx, id!(u_shadow_ids0), &ids[..4]);
+        dv.set_uniform(cx.cx, id!(u_shadow_ids1), &ids[4..]);
+        dv.set_uniform(cx.cx, id!(u_light_ids0), &entries[..4]);
+        dv.set_uniform(cx.cx, id!(u_light_ids1), &entries[4..]);
         r.march.record(cx, march, &[&r.raw], &mut r.draw_march.draw_super, self.shadow_atlas);
         let dv = &mut r.draw_resolve.draw_super.draw_vars;
         dv.set_texture(0, &r.raw);
         dv.set_texture(1, &r.fog[previous]);
         dv.set_texture(2, &r.depth[previous]);
         dv.set_texture(3, frame.depth);
-        dv.set_uniform(cx.cx, live_id!(u_previous_clip), &uniforms.previous.general.clip_from_world);
-        dv.set_uniform(cx.cx, live_id!(u_previous_eye), &uniforms.previous.eye);
-        dv.set_uniform(cx.cx, live_id!(u_previous_axis), &uniforms.previous.axis);
-        dv.set_uniform(cx.cx, live_id!(u_previous_ref), &uniforms.previous.reference);
-        dv.set_uniform(cx.cx, live_id!(u_history), &[if uniforms.history { self.shadow_history } else { 0.0 }]);
-        dv.set_uniform(cx.cx, live_id!(u_resolve), &[look.history, look.history_disoccluded, look.history_sigma]);
+        dv.set_uniform(cx.cx, id!(u_previous_clip), &uniforms.previous.general.clip_from_world);
+        dv.set_uniform(cx.cx, id!(u_previous_eye), &uniforms.previous.eye);
+        dv.set_uniform(cx.cx, id!(u_previous_axis), &uniforms.previous.axis);
+        dv.set_uniform(cx.cx, id!(u_previous_ref), &uniforms.previous.reference);
+        dv.set_uniform(cx.cx, id!(u_history), &[if uniforms.history { self.shadow_history } else { 0.0 }]);
+        dv.set_uniform(cx.cx, id!(u_resolve), &[look.history, look.history_disoccluded, look.history_sigma]);
         r.resolve.record(cx, march, &[&r.fog[self.flip], &r.depth[self.flip]], &mut r.draw_resolve.draw_super, None);
         Some(FogApply { first: r.march.pass.draw_pass_id(), pixels, depth: frame.depth.clone(), uniforms })
     }

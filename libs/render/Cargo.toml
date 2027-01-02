@@ -15,12 +15,17 @@ makepad-core-util = { path = "../core_util" }
 makepad-stack = { path = "../stack", version = "1.0.0" }
 # The MrBox stage's clip box (the shared XR navigation's).
 makepad-xr-nav = { path = "../xr_nav" }
+# Rays into the furnished rooms behind glass.
+makepad-ray-bvh = { path = "../ray_bvh" }
 # Charts for the AO atlas, which the lightmap reuses.
 makepad-uv-unwrap = { path = "../uv_unwrap" }
 makepad-scene = { path = "../scene" }
 # Materials: the Splash hook set, derived variants, diagnostics, IBL.
 makepad-render-material = { path = "../render_material" }
 makepad-render-graph = { path = "../render_graph" }
+# Procedural materials: the recipes pictures carry, and their GPU baker.
+makepad-texture-recipe = { path = "../texture_recipe" }
+makepad-texture-baker = { path = "../texture_baker" }
 makepad-soft-body = { path = "../soft_body" }
 # Generated skin material-atlas preparation uses the shared GLB reader.
 makepad-gltf = { path = "../gltf" }

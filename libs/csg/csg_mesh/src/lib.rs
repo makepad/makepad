@@ -1,3 +1,5 @@
+#![cfg_attr(relax, relax(hot))]
+
 pub mod bvh;
 pub mod mesh;
 pub mod obj;

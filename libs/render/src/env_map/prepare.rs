@@ -185,7 +185,7 @@ pub fn prepare_ibl_until(
         let mut full = full.into_owned();
         full.set_alpha_luminance_of_spread(&lit, run);
         let tint = full.key_tint_spread(&lit, run);
-        log!("ibl: key tint k=({:.4}, {:.4}, {:.4}) eps={:.3e} fit={:.3}", tint.k[0], tint.k[1], tint.k[2], tint.eps, tint.fit);
+        trace!("render", "ibl: key tint k=({:.4}, {:.4}, {:.4}) eps={:.3e} fit={:.3}", tint.k[0], tint.k[1], tint.k[2], tint.eps, tint.fit);
         if stop() {
             return None;
         }
@@ -280,7 +280,7 @@ pub fn horizon_band(env: &EnvMap) -> Vec3f {
 /// than its size claims, or too small) becomes a 2 x 1 black map, and
 /// NaN, infinite or negative channels become 0. Borrowed when nothing is
 /// wrong, so the common case copies nothing.
-fn sane(env: &EnvMap) -> Cow<'_, EnvMap> {
+pub(crate) fn sane(env: &EnvMap) -> Cow<'_, EnvMap> {
     sane_spread(env, &|n, f| (0..n).for_each(f))
 }
 

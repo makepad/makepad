@@ -69,6 +69,11 @@ pub struct Evaluator {
     /// The chord of an exact body's mesh (mm), times `draft`: what the meshes made from it
     /// (and their checks) see. A view shows it at its own ([`Self::brep_mesh`]).
     pub brep_chord: f64,
+    /// The most bytes its meshes may take together while they are built and kept, for a graph that
+    /// nobody has read: past it a node fails instead of growing. No limit unless a host sets one.
+    pub most_bytes: usize,
+    /// The bytes of the meshes in `cache`, where there is a limit.
+    held: usize,
     /// What building a kept mesh noted ([`Self::note`]), by its key in `cache`: dropped with it.
     notes: HashMap<(Key, u64), StepNote>,
 }
@@ -79,8 +84,33 @@ pub const PRINT_CHORD: f64 = 0.05;
 
 impl Default for Evaluator {
     fn default() -> Self {
-        Evaluator { tolerance: Tolerance::default(), draft: 1.0, finest_cell: 0.25, cache: HashMap::new(), kept: HashSet::new(), round: 0, built: 0, brep: None, brep_chord: PRINT_CHORD, notes: HashMap::new() }
+        Evaluator { tolerance: Tolerance::default(), draft: 1.0, finest_cell: 0.25, cache: HashMap::new(), kept: HashSet::new(), round: 0, built: 0, brep: None, brep_chord: PRINT_CHORD, most_bytes: usize::MAX, held: 0, notes: HashMap::new() }
     }
+}
+
+/// The bytes a mesh holds.
+fn mesh_bytes(m: &TriMesh) -> usize {
+    std::mem::size_of_val(&*m.vertices) + std::mem::size_of_val(&*m.triangles) + std::mem::size_of_val(&*m.tags) + std::mem::size_of_val(&*m.corner_normals)
+}
+
+/// About what an op allocates at once by the counts it is given, before any of it is there to be
+/// measured. 0 for an op whose size follows from its inputs or the tolerance.
+fn asked_bytes(op: &Op) -> f64 {
+    // A triangle's corners, and half a vertex: a closed mesh has half as many of those.
+    const TRIANGLE: f64 = 24.0;
+    let triangles = match op {
+        Op::Sphere { segments, rings, .. } => 2.0 * f64::from(*segments) * f64::from(*rings),
+        Op::Cylinder { segments, .. } => 4.0 * f64::from(*segments),
+        Op::Torus { segments, sides, .. } => 2.0 * f64::from(*segments) * f64::from(*sides),
+        Op::Cage { faces, levels: Some(levels), .. } => 8.0 * faces.len() as f64 * 4f64.powf(f64::from(*levels)),
+        // A surface as large as half the box around it.
+        Op::Field { shape, cell: Some(cell) } => {
+            let [x, y, z] = std::array::from_fn(|i| (shape.max[i] - shape.min[i]) / cell);
+            2.0 * (x * y + y * z + z * x)
+        }
+        _ => 0.0,
+    };
+    triangles * TRIANGLE
 }
 
 /// The frame of a sketch plane: (u, v, w).
@@ -340,7 +370,28 @@ impl Evaluator {
         self.cache.retain(|(key, _), (_, used)| *used >= keep || kept.contains(key));
         let cache = &self.cache;
         self.notes.retain(|at, _| cache.contains_key(at));
+        self.recount();
         self.built = 0;
+    }
+
+    fn over_budget(&self) -> String {
+        format!("the model takes more than {} MB while it is built: use fewer segments, coarser cells or fewer parts", self.most_bytes >> 20)
+    }
+
+    /// Counts a mesh that is about to be kept.
+    fn charge(&mut self, m: &TriMesh) -> Result<(), String> {
+        if self.most_bytes == usize::MAX {
+            return Ok(());
+        }
+        self.held = self.held.saturating_add(mesh_bytes(m));
+        if self.held > self.most_bytes { Err(self.over_budget()) } else { Ok(()) }
+    }
+
+    /// Counts the kept meshes anew, after some went or came from elsewhere.
+    fn recount(&mut self) {
+        if self.most_bytes != usize::MAX {
+            self.held = self.cache.values().map(|(m, _)| mesh_bytes(m)).sum();
+        }
     }
 
     /// The mesh of `id` (model frame).
@@ -365,10 +416,14 @@ impl Evaluator {
         if let Some(big) = inputs.iter().find(|m| m.triangles.len() > MAX_TRIANGLES) {
             return Err(Failure { node: id, op: node.op.name(), lost: None, message: format!("an input has {} triangles (at most {MAX_TRIANGLES}): use a coarser cell or fewer segments", big.triangles.len()) });
         }
+        if self.most_bytes != usize::MAX && !(self.held as f64 + asked_bytes(&node.op) <= self.most_bytes as f64) {
+            return Err(Failure { node: id, op: node.op.name(), lost: None, message: self.over_budget() });
+        }
         let m = self.build(g, (node.key, draft), &node.op, &inputs, cancelled).map_err(|message| Failure { node: id, op: node.op.name(), lost: None, message })?;
         if m.triangles.len() > MAX_TRIANGLES {
             return Err(Failure { node: id, op: node.op.name(), lost: None, message: format!("the result has {} triangles (at most {MAX_TRIANGLES}): use a coarser cell or fewer segments", m.triangles.len()) });
         }
+        self.charge(&m).map_err(|message| Failure { node: id, op: node.op.name(), lost: None, message })?;
         let m = Arc::new(m);
         self.built += 1;
         self.cache.insert((node.key, draft), (m.clone(), self.round));
@@ -428,9 +483,9 @@ impl Evaluator {
         if total < 2 {
             return;
         }
-        let (tolerance, draft, finest_cell, round, brep_chord) = (self.tolerance, self.draft, self.finest_cell, self.round, self.brep_chord);
+        let (tolerance, draft, finest_cell, round, brep_chord, most_bytes, held) = (self.tolerance, self.draft, self.finest_cell, self.round, self.brep_chord, self.most_bytes, self.held);
         let build = move |g: &Graph, group: Group, cancelled: &dyn Fn() -> bool| {
-            let mut e = Evaluator { tolerance, draft, finest_cell, cache: group.reads, kept: HashSet::new(), round, built: 0, brep: None, brep_chord, notes: HashMap::new() };
+            let mut e = Evaluator { tolerance, draft, finest_cell, cache: group.reads, kept: HashSet::new(), round, built: 0, brep: None, brep_chord, most_bytes, held, notes: HashMap::new() };
             for id in group.ids {
                 if e.mesh(g, id, Some(cancelled)).is_err() {
                     break;
@@ -488,6 +543,7 @@ impl Evaluator {
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
         }
+        self.recount();
     }
 
     /// An exact body's mesh at `chord` (mm), whatever `brep_chord` is: what a view shows it at.
@@ -529,6 +585,7 @@ impl Evaluator {
                 }
             }
         }
+        self.charge(&m).map_err(|message| Failure { node: id, op: node.op.name(), lost: None, message })?;
         self.built += 1;
         self.cache.insert((node.key, chord.to_bits()), (m.clone(), self.round));
         Ok(m)

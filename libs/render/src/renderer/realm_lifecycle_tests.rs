@@ -510,9 +510,10 @@ fn entering_a_realm_clears_world_identity_but_preserves_device_policy() {
     renderer.lm_kick_key = Some((1, renderer.models_rev, 32));
     renderer.shadow_points.push(vec3f(1.0, 2.0, 3.0));
     renderer.shadow_gate.built = Some((1, renderer.models_rev, 1, 32));
+    renderer.set_fx_quality(0.8);
+    let fx = *renderer.fx_budget();
     let models_rev = renderer.models_rev;
     let bake_generation = renderer.bake.generation();
-    let quality = renderer.quality();
 
     renderer.enter_realm();
 
@@ -561,7 +562,7 @@ fn entering_a_realm_clears_world_identity_but_preserves_device_policy() {
     assert_eq!(renderer.csm_config(), csm_config);
     assert_eq!(renderer.bake_settings().ao_rays, 3);
     assert_eq!(renderer.bake_settings().max_probes, 19);
-    assert_eq!(renderer.quality(), quality);
+    assert_eq!(renderer.fx_budget(), &fx, "device quality stays across worlds");
     assert_eq!(renderer.stage().mode, StageMode::MrDiorama);
     assert_eq!(renderer.stage().origin, vec3f(1.0, 2.0, 3.0));
     assert_eq!(renderer.stage().yaw, 0.4);
@@ -815,7 +816,7 @@ fn retire_placed_copy_keeps_other_slots_intact() {
             let call = item.draw_call().expect("a sky submission must be a draw call");
             assert_eq!(call.geometry_id, Some(sky_geometry), "sky pass must submit the uploaded face geometry");
             let transform = frame.draw_shaders[call.draw_shader_id.index].mapping.instances
-                .find(live_id!(transform)).expect("sky draw must carry its model transform").offset;
+                .find(id!(transform)).expect("sky draw must carry its model transform").offset;
             for instance in item.instances.as_ref().unwrap().chunks_exact(call.total_instance_slots) {
                 submissions.push((slot(instance[transform + 14]), instance.iter().copied().map(f32::to_bits).collect::<Vec<_>>()));
             }
@@ -962,11 +963,11 @@ fn retire_placed_copy_keeps_other_slots_intact() {
     renderer.retire_placed_copy(DYNAMIC);
     renderer.retire_placed_copy(usize::MAX);
     let tail = copies.len();
-    renderer.placed_models.append_items(vec![copies[TREE].clone()]);
+    renderer.placed_models.append_items(&mut vec![copies[TREE].clone()]);
     renderer.retire_placed_copy(tail);
     assert_eq!(renderer.placed_models().len(), tail, "transient tail is outside the authoritative list");
     assert!(renderer.placed_models.get(tail).is_some(), "a transient item must remain live");
-    renderer.placed_models.truncate_items(tail);
+    renderer.placed_models.take_items(tail, &mut Vec::new());
     assert_eq!(renderer.models_gi_rev, gi_rev + 3, "repeat, dynamic, missing and transient retirements are no-ops");
     assert_eq!(renderer.lamp_cache_rev, cache, "invalid retirements must preserve cached lamps");
     verify(&renderer, &[TREE, EMITTER, SKY]);

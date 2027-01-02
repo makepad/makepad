@@ -78,7 +78,7 @@ fn pbr_screen_cache_is_enabled_only_for_terrain_on_fast() {
                 .find(|call| call.geometry_id == Some(geometry))
                 .unwrap_or_else(|| panic!("{receivers:?} must submit the {name} geometry"));
             let layout = &draw.draw_shaders[call.draw_shader_id.index].mapping;
-            let ctl = layout.dyn_uniforms.find(live_id!(gi_screen_ctl))
+            let ctl = layout.dyn_uniforms.find(id!(gi_screen_ctl))
                 .expect("the PBR draw must expose gi_screen_ctl");
             call.dyn_uniforms[ctl.offset]
         };

@@ -366,13 +366,13 @@ impl SceneCaptures {
     pub(crate) fn bind(&self, cx: &Cx, dv: &mut DrawVars) {
         let held = self.atlas.as_ref().filter(|_| self.whole);
         let on = if held.is_some() { self.points.len() as f32 } else { 0.0 };
-        dv.set_uniform(cx, live_id!(capture_ctl), &[on, 0.0, 0.0, 0.0]);
+        dv.set_uniform(cx, id!(capture_ctl), &[on, 0.0, 0.0, 0.0]);
         let Some(atlas) = held else { return };
-        crate::fast_gi::bind_texture(cx, dv, live_id!(detail_map), atlas);
+        crate::fast_gi::bind_texture(cx, dv, id!(detail_map), atlas);
         let names = [
-            [live_id!(capture_pos0), live_id!(capture_min0), live_id!(capture_max0)], [live_id!(capture_pos1), live_id!(capture_min1), live_id!(capture_max1)],
-            [live_id!(capture_pos2), live_id!(capture_min2), live_id!(capture_max2)], [live_id!(capture_pos3), live_id!(capture_min3), live_id!(capture_max3)],
-            [live_id!(capture_pos4), live_id!(capture_min4), live_id!(capture_max4)], [live_id!(capture_pos5), live_id!(capture_min5), live_id!(capture_max5)],
+            [id!(capture_pos0), id!(capture_min0), id!(capture_max0)], [id!(capture_pos1), id!(capture_min1), id!(capture_max1)],
+            [id!(capture_pos2), id!(capture_min2), id!(capture_max2)], [id!(capture_pos3), id!(capture_min3), id!(capture_max3)],
+            [id!(capture_pos4), id!(capture_min4), id!(capture_max4)], [id!(capture_pos5), id!(capture_min5), id!(capture_max5)],
         ];
         for (i, names) in names.into_iter().enumerate() {
             let p = self.points.get(i).copied().unwrap_or_default();

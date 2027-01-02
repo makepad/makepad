@@ -16,6 +16,55 @@ pub struct SkyConfig {
     pub sun_strength: f32,
     /// User compensation on top of mean-luminance auto exposure.
     pub exposure_ev: f32,
+    /// A drifting cloud layer over whichever sky is drawn; `None` draws none.
+    pub clouds: Option<CloudLayer>,
+}
+
+/// One layer of clouds, in world metres and linear light.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CloudLayer {
+    /// Share of the sky covered (0..1).
+    pub coverage: f32,
+    /// Extinction per metre inside a cloud.
+    pub density: f32,
+    /// The layer's base above the world's origin, and its depth.
+    pub altitude: f32,
+    pub thickness: f32,
+    /// Metres across the largest billows.
+    pub scale: f32,
+    /// Drift in metres a second along x and z.
+    pub wind: [f32; 2],
+    /// Tint of the light the clouds scatter.
+    pub color: [f32; 3],
+    /// How much of the sun a cloud takes from the ground under it (0..1).
+    pub shadow: f32,
+}
+
+impl Default for CloudLayer {
+    fn default() -> Self {
+        Self { coverage: 0.45, density: 0.012, altitude: 900.0, thickness: 320.0, scale: 1400.0, wind: [6.0, 2.0], color: [1.0; 3], shadow: 0.5 }
+    }
+}
+
+impl CloudLayer {
+    /// Sanitize host input as well as script input before writing uniforms.
+    pub fn sanitized(self) -> Self {
+        let d = Self::default();
+        let finite = |v: f32, fallback: f32| if v.is_finite() { v } else { fallback };
+        Self {
+            coverage: finite(self.coverage, d.coverage).clamp(0.0, 1.0),
+            density: finite(self.density, d.density).clamp(0.0, 1.0),
+            altitude: finite(self.altitude, d.altitude).clamp(50.0, 20_000.0),
+            thickness: finite(self.thickness, d.thickness).clamp(10.0, 5_000.0),
+            scale: finite(self.scale, d.scale).clamp(20.0, 50_000.0),
+            wind: self.wind.map(|v| finite(v, 0.0).clamp(-200.0, 200.0)),
+            color: self.color.map(|v| finite(v, 1.0).clamp(0.0, 4.0)),
+            shadow: finite(self.shadow, d.shadow).clamp(0.0, 1.0),
+        }
+    }
+
+    /// Whether the layer draws anything.
+    pub fn visible(&self) -> bool { self.coverage > 0.0 && self.density > 0.0 }
 }
 
 impl Default for SkyConfig {
@@ -35,6 +84,7 @@ impl Default for SkyConfig {
             sky_strength: 1.0,
             sun_strength: 4.0,
             exposure_ev: 0.0,
+            clouds: None,
         }
     }
 }
@@ -413,6 +463,9 @@ pub struct ColorGrade {
     /// How far auto-exposure may move from the metered exposure, in EV.
     pub auto_min_ev: f32,
     pub auto_max_ev: f32,
+    /// Local tone mapping, 0 (off, stock) to 1: places darker than the scene's
+    /// mean open up and brighter ones hold back, by up to a stop at 1.
+    pub local_tone: f32,
     /// Screen-space ambient occlusion strength multiplier (1 = stock): how
     /// dark corners, wall feet and the undersides of things read.
     pub ao: f32,
@@ -462,6 +515,7 @@ impl Default for ColorGrade {
             // x0.75 .. x1.6 of the metered exposure.
             auto_min_ev: -0.415,
             auto_max_ev: 0.678,
+            local_tone: 0.0,
             ao: 1.0,
             tilt: 0.0,
             tilt_center: 0.6,

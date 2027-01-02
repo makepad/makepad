@@ -14,6 +14,7 @@
 //! 5. select, frustum-cull, occlusion-test, and record the shadow casters.
 
 use super::*;
+use super::occlusion::OCCLUDERS;
 use crate::stream::*;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -161,7 +162,7 @@ fn prepared_from_stream(mut mesh: StreamMesh, merge: bool) -> Result<(PreparedSt
         // Only the length is read (the triangle count); the indices live in
         // the layers.
         mesh_indices: std::sync::Arc::new(vec![0; triangles * 3]),
-        authored_collisions: Default::default(), collider_parts: Default::default(), occluder_parts: Default::default(),
+        authored_collisions: Default::default(), collider_parts: Default::default(), occluder_parts: Default::default(), occluders: Default::default(),
         anim_parts: Vec::new(), driven_parts: Vec::new(), sky: None, liquids: Default::default(), min: mesh.min, max: mesh.max, prelit: false,
     }, casts, scene, merged_bytes))
 }
@@ -216,7 +217,6 @@ pub(super) struct StreamState {
     resident_bytes: usize,
     wanted: Vec<(f32, StreamPiece)>,
     selection: Selection,
-    raster: OcclusionRaster,
     /// This frame's occluder candidates (score, box): rebuilt per frame into the same buffer.
     occluder_candidates: Vec<(f32, Vec3f, Vec3f)>,
     /// This frame's pieces to draw: (piece, dither code, distance).
@@ -243,11 +243,29 @@ impl Residency for Res<'_> {
 }
 
 impl StreamState {
-    /// This frame's occlusion raster (the streamed city's big boxes); it
-    /// hides nothing when occlusion is off or nothing was rasterized.
-    pub(super) fn occluders(&self) -> &OcclusionRaster {
-        &self.raster
+    /// The biggest solid boxes on screen (extent over distance), up to a
+    /// budget: fewer occluders only ever means less culling. Handed back
+    /// through [`Self::keep_boxes`], so the buffer serves every frame.
+    pub(super) fn solid_boxes(&mut self, eye: Vec3f) -> Vec<(f32, Vec3f, Vec3f)> {
+        let mut candidates = std::mem::take(&mut self.occluder_candidates);
+        candidates.clear();
+        if !self.settings.occlusion { return candidates; }
+        for (i, (lo, hi)) in self.chunk_bounds.iter().enumerate() {
+            if aabb_distance(*lo, *hi, eye) > self.settings.occluder_range { continue; }
+            for (blo, bhi) in &self.occluders[i] {
+                let size = (bhi.x - blo.x).max(bhi.z - blo.z).min(bhi.y - blo.y);
+                let score = size / aabb_distance(*blo, *bhi, eye).max(1.0);
+                if score >= 0.08 { candidates.push((score, *blo, *bhi)); }
+            }
+        }
+        if candidates.len() > OCCLUDERS {
+            candidates.select_nth_unstable_by(OCCLUDERS, |a, b| b.0.total_cmp(&a.0));
+            candidates.truncate(OCCLUDERS);
+        }
+        candidates
     }
+
+    pub(super) fn keep_boxes(&mut self, boxes: Vec<(f32, Vec3f, Vec3f)>) { self.occluder_candidates = boxes; }
 
     fn slot(&mut self, piece: StreamPiece) -> &mut Slot {
         match piece {
@@ -321,7 +339,7 @@ impl Renderer {
             cell: (0..cells.len()).map(|_| Slot::Absent).collect(), prop_models: (0..kinds).map(|_| Slot::Absent).collect(),
             chunk_bounds, cells, props, occluders,
             inflight: 0, ready: Vec::new(), resident_bytes: 0, wanted: Vec::new(), selection: Selection::default(),
-            raster: OcclusionRaster::default(), occluder_candidates: Vec::new(), draw_list: Vec::new(), prop_list: Vec::new(), movers: Vec::new(),
+            occluder_candidates: Vec::new(), draw_list: Vec::new(), prop_list: Vec::new(), movers: Vec::new(),
             last_eye: None, velocity: Vec3f::default(), time: 0.0, extra_foci: Vec::new(), night: 0.0, headlight_radius: 0.0, stats: StreamStats::default(),
         };
         // Drain results of a previous source (generation mismatch drops them).
@@ -351,7 +369,7 @@ impl Renderer {
                 near: (0..n).map(|_| Slot::Absent).collect(), proxy: (0..n).map(|_| Slot::Absent).collect(),
                 cell: (0..src.cells.len()).map(|_| Slot::Absent).collect(), prop_models: (0..src.prop_models.len()).map(|_| Slot::Absent).collect(),
                 inflight: 0, ready: Vec::new(), resident_bytes: 0, wanted: Vec::new(), selection: Selection::default(),
-                raster: OcclusionRaster::default(), occluder_candidates: Vec::new(), draw_list: Vec::new(), prop_list: Vec::new(), movers: Vec::new(),
+                occluder_candidates: Vec::new(), draw_list: Vec::new(), prop_list: Vec::new(), movers: Vec::new(),
                 last_eye: None, velocity: Vec3f::default(), time: 0.0, extra_foci: Vec::new(), night: 0.0, headlight_radius: 0.0, stats: StreamStats::default(),
             }));
         }
@@ -383,9 +401,8 @@ impl Renderer {
     pub fn stream_stats(&self) -> Option<StreamStats> { self.stream.as_ref().map(|s| s.stats) }
 
     /// Steps 1–5 of the file header, before the shadow passes (they need
-    /// this frame's casters). `clip` is world → clip for the occlusion
-    /// raster; `None` (XR) skips occlusion.
-    pub(super) fn stream_prepare(&mut self, cx: &mut Cx, eye: Vec3f, clip: Option<&Mat4f>, frustum: Option<&Frustum>) {
+    /// this frame's casters), after `prepare_occlusion` drew the raster.
+    pub(super) fn stream_prepare(&mut self, cx: &mut Cx, eye: Vec3f, frustum: Option<&Frustum>) {
         let Some(mut st) = self.stream.take() else { return };
         let t0 = Cx::monotonic_now();
         let s = st.settings;
@@ -475,39 +492,10 @@ impl Renderer {
         // 5. selection, culling, occlusion.
         let mut selection = std::mem::take(&mut st.selection);
         select(&s, eye, &st.chunk_bounds, &st.cells, &Res(&st), &mut selection);
-        let t_occ = Cx::monotonic_now();
-        // Borrowed for the frame and put back below (`take` would allocate a fresh raster each time).
-        let mut raster = std::mem::replace(&mut st.raster, OcclusionRaster::empty());
-        let occlusion = s.occlusion && clip.is_some();
-        if let (true, Some(clip)) = (occlusion, clip) {
-            raster.begin(clip, eye);
-            // The biggest boxes on screen first (extent over distance), up
-            // to a budget — fewer occluders only ever means less culling.
-            let mut candidates = std::mem::take(&mut st.occluder_candidates);
-            candidates.clear();
-            for (i, (lo, hi)) in st.chunk_bounds.iter().enumerate() {
-                if aabb_distance(*lo, *hi, eye) > s.occluder_range { continue; }
-                for (blo, bhi) in &st.occluders[i] {
-                    let size = (bhi.x - blo.x).max(bhi.z - blo.z).min(bhi.y - blo.y);
-                    let score = size / aabb_distance(*blo, *bhi, eye).max(1.0);
-                    if score >= 0.08 { candidates.push((score, *blo, *bhi)); }
-                }
-            }
-            const OCCLUDERS: usize = 320;
-            if candidates.len() > OCCLUDERS {
-                candidates.select_nth_unstable_by(OCCLUDERS, |a, b| b.0.total_cmp(&a.0));
-                candidates.truncate(OCCLUDERS);
-            }
-            for (_, lo, hi) in &candidates { raster.add_box(*lo, *hi); }
-            st.occluder_candidates = candidates;
-            raster.finish();
-            stats.occluders = raster.occluders;
-        } else {
-            // No raster this frame: last frame's (another camera) must not
-            // hide anything the placed models test against it.
-            raster.occluders = 0;
-        }
-        stats.occlusion_us = ((Cx::monotonic_now() - t_occ) * 1e6) as u64;
+        // Rasterized by `prepare_occlusion` just before.
+        let occlusion = s.occlusion;
+        let raster = &self.placed_blocks.occlusion.raster;
+        stats.occluders = raster.occluders;
         st.draw_list.clear();
         let mut casters = std::mem::take(&mut self.stream_casters);
         casters.clear();
@@ -579,7 +567,6 @@ impl Renderer {
             self.gpu_baker.csm_casters_changed();
         }
         st.selection = selection;
-        st.raster = raster;
         stats.resident_near = st.near.iter().filter(|s| s.resident()).count();
         stats.resident_proxy = st.proxy.iter().filter(|s| s.resident()).count();
         stats.resident_cells = st.cell.iter().filter(|s| s.resident()).count();
@@ -699,7 +686,7 @@ impl Renderer {
         let shader = if stock.is_some() { self.lane_shaders(cx.cx, super::variants::ModelLane::City, stock).0 } else { None };
         let ready = shader.is_some_and(|id| cx.draw_shader_ready_here(id));
         let mut draw = match city.as_deref_mut().filter(|_| ready && city_shader_on()) {
-            Some(c) => { c.pbr.skinned.draw_vars.set_uniform(cx.cx, live_id!(city), &[night, stream_time, 0.0, 0.0]); ModelDraw::City(c) }
+            Some(c) => { c.pbr.skinned.draw_vars.set_uniform(cx.cx, id!(city), &[night, stream_time, 0.0, 0.0]); ModelDraw::City(c) }
             None => ModelDraw::Diffuse(diffuse),
         };
         self.draw_stream_with(cx, &mut draw, eye, fog, sun);
@@ -741,12 +728,12 @@ impl Renderer {
         let glow = 1.0 + st.night.max(0.001);
         {
             let b = draw.base();
-            b.draw_vars.set_uniform(cx.cx, live_id!(ao_enabled), &[0.0]);
+            b.draw_vars.set_uniform(cx.cx, id!(ao_enabled), &[0.0]);
             b.lm_rect = Vec4f::default();
             b.dl_apply = 0.0;
             b.ground_y = 0.0;
             b.depth_bias = 0.0;
-            b.draw_vars.set_uniform(cx.cx, live_id!(morph_ctl), &[0.0, 0.0, 0.0, 0.0]);
+            b.draw_vars.set_uniform(cx.cx, id!(morph_ctl), &[0.0, 0.0, 0.0, 0.0]);
             b.prelit = 0.0;
             b.tint = vec4(1.0, 1.0, 1.0, 1.0);
         }
@@ -763,10 +750,10 @@ impl Renderer {
                 draw.base().draw_vars.geometry_id = Some(g.geometry_id());
                 draw.base().draw_vars.set_texture(0, t);
                 draw.base().draw_vars.set_texture(5, d);
-                draw.base().draw_vars.set_uniform(cx.cx, live_id!(detail_st), &[s[0], s[1]]);
+                draw.base().draw_vars.set_uniform(cx.cx, id!(detail_st), &[s[0], s[1]]);
                 draw.set_material(cx.cx, mat);
                 let cut = dither > 0.5 || mat.cutout;
-                draw.submit_as(cx, 0.0, &mut fur_budget, opaque.filter(|_| !cut));
+                draw.submit(cx, 0.0, &mut fur_budget, opaque.filter(|_| !cut));
             }
         };
         for &(piece, dither, _) in &st.draw_list {

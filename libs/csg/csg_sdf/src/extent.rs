@@ -841,7 +841,7 @@ impl Prover<'_> {
                 }
             }
         }
-        if let Some(bound) = spent {
+        if let Some(bound) = spent.filter(|_| makepad_script::makepad_error_log::trace_enabled("csg")) {
             let witness = best.map_or_else(|| "none".to_string(), |b| format!("{:.9}", b.0));
             let gap = best.map_or_else(|| "none".to_string(), |b| format!("{:.9}", bound - b.0));
             makepad_script::makepad_error_log::log!("field side proof exhausted: direction=[{:.9}, {:.9}, {:.9}] bound={bound:.9} witness={witness} gap={gap} evaluations={evals}", dn[0], dn[1], dn[2]);

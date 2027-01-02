@@ -207,19 +207,19 @@ impl Renderer {
     /// the lookups are off (`ibl_ctl.x` = 0) and the draw keeps its own
     /// hemisphere. Valid after this frame's `draw_scene_full`.
     pub fn bind_ibl(&self, cx: &mut Cx, vars: &mut DrawVars) {
-        let slot = vars.texture_slot(cx, live_id!(detail_map));
+        let slot = vars.texture_slot(cx, id!(detail_map));
         let Some(slot) = slot else { return };
         match self.ibl_texture().filter(|_| self.environment_ready() && self.pbr_materials_enabled) {
             Some(texture) => {
                 vars.set_texture(slot, texture);
                 let ctl = self.ibl_lane_ctl(true);
-                vars.set_uniform(cx, live_id!(ibl_ctl), &ctl);
+                vars.set_uniform(cx, id!(ibl_ctl), &ctl);
                 self.bind_ibl_probes(cx, vars);
             }
             None => {
                 vars.empty_texture(slot);
-                vars.set_uniform(cx, live_id!(ibl_ctl), &[0.0, 0.0, 0.0, 0.0]);
-                vars.set_uniform(cx, live_id!(ibl_active_probes), &[-1.0; 4]);
+                vars.set_uniform(cx, id!(ibl_ctl), &[0.0, 0.0, 0.0, 0.0]);
+                vars.set_uniform(cx, id!(ibl_active_probes), &[-1.0; 4]);
             }
         }
     }
@@ -228,7 +228,7 @@ impl Renderer {
     /// (`bind_model_lane`).
     pub(super) fn bind_ibl_lane(&self, cx: &Cx, name: &str, vars: &mut DrawVars) {
         let ctl = self.ibl_lane_ctl(name == STOCK_IBL_MATERIAL);
-        vars.set_uniform(cx, live_id!(ibl_ctl), &ctl);
+        vars.set_uniform(cx, id!(ibl_ctl), &ctl);
         self.bind_ibl_probes(cx, vars);
     }
 
@@ -431,10 +431,10 @@ pub(super) mod tests {
         assert_eq!(m.bounds_pad, 0.0);
         let id = m.stock_shader().expect("compiled");
         let textures = &cx.draw_shaders[id.index].mapping.textures;
-        assert_eq!(textures[0].id, live_id!(tex));
-        assert_eq!(textures[5].id, live_id!(detail_map), "the PBR lane's free detail slot");
-        assert!(textures.iter().any(|t| t.id == live_id!(orm_map)), "a stock model's ORM binds as on the PBR lane");
-        assert!(textures.iter().any(|t| t.id == live_id!(morph_map)), "its morph targets too");
+        assert_eq!(textures[0].id, id!(tex));
+        assert_eq!(textures[5].id, id!(detail_map), "the PBR lane's free detail slot");
+        assert!(textures.iter().any(|t| t.id == id!(orm_map)), "a stock model's ORM binds as on the PBR lane");
+        assert!(textures.iter().any(|t| t.id == id!(morph_map)), "its morph targets too");
     }
 
     /// Under a bound environment: before a scene draw has installed the
@@ -887,7 +887,7 @@ pub(super) mod tests {
 
     /// `ibl_ctl` as it stands on a draw.
     fn ctl_on(cx: &Cx, vars: &DrawVars) -> [f32; 4] {
-        let (at, slots) = vars.uniform_range(cx, live_id!(ibl_ctl)).expect("the ibl_ctl uniform");
+        let (at, slots) = vars.uniform_range(cx, id!(ibl_ctl)).expect("the ibl_ctl uniform");
         assert_eq!(slots, 4);
         [vars.dyn_uniforms[at], vars.dyn_uniforms[at + 1], vars.dyn_uniforms[at + 2], vars.dyn_uniforms[at + 3]]
     }

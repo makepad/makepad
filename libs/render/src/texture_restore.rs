@@ -122,9 +122,12 @@ fn remake(stored: &[u64], level: usize, hash: u64) -> Remade {
 use tests::remake;
 
 #[cfg(not(target_arch = "wasm32"))]
-fn device_generation(cx: &Cx) -> u64 {
+pub(crate) fn device_generation(cx: &Cx) -> u64 {
     cx.gpu_device_generation()
 }
+/// A browser page keeps its one device.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn device_generation(_cx: &makepad_draw::Cx) -> u64 { 0 }
 
 #[cfg(not(target_arch = "wasm32"))]
 fn mib(bytes: usize) -> f64 { bytes as f64 / 1048576.0 }

@@ -354,7 +354,7 @@ impl ShadowMask {
         if let Some(slot) = cutout_slot(cx, vars) {
             vars.set_texture(slot, &self.texture);
         }
-        vars.set_uniform(cx, live_id!(mask_ctl), &self.ctl());
+        vars.set_uniform(cx, id!(mask_ctl), &self.ctl());
     }
 }
 
@@ -469,7 +469,7 @@ fn traced_cascade_coarse_only(texel_world: f32, pitch: Option<f32>) -> f32 {
 
 #[inline]
 fn traced_batch_pitch(cx: &Cx, draw: &DrawTracedSun) -> Option<f32> {
-    let (offset, slots) = draw.draw_vars.uniform_range(cx, live_id!(trace_cells_per_unit))?;
+    let (offset, slots) = draw.draw_vars.uniform_range(cx, id!(trace_cells_per_unit))?;
     if slots == 0 {
         return None;
     }
@@ -1382,7 +1382,7 @@ pub(crate) fn ema_ms(avg: f32, sample: f64) -> f32 {
 /// sun stretches into long straight-edged bands.
 pub(crate) fn cutout_slot(cx: &Cx, dv: &DrawVars) -> Option<usize> {
     let id = dv.draw_shader_id?;
-    cx.draw_shaders[id.index].mapping.textures.iter().position(|t| t.id == live_id!(tex))
+    cx.draw_shaders[id.index].mapping.textures.iter().position(|t| t.id == id!(tex))
 }
 
 #[derive(Clone, Copy)]
@@ -1798,7 +1798,7 @@ fn encode_settled(
                         d.gnd_c = gnd_c;
                         d.draw_vars.ensure_compiled(cx.cx);
                         (field.bind)(&*cx.cx, &mut d.draw_vars);
-                        crate::fast_gi::bind_texture(&*cx.cx, &mut d.draw_vars, live_id!(height_tex), &g.heights_tex);
+                        crate::fast_gi::bind_texture(&*cx.cx, &mut d.draw_vars, id!(height_tex), &g.heights_tex);
                         if d.draw_vars.can_instance() {
                             cx.add_instance(&mut d.draw_vars);
                         }
@@ -2218,7 +2218,8 @@ impl GpuLightmapBaker {
             self.csm_spent.extend(self.csm_tex.take());
             self.csm_spent.extend(self.csm_depth.take());
         }
-        log!(
+        trace!(
+            "render",
             "gpu csm: tile {}px, far {:.0} (requested {}px/{:.0})",
             new.tile_resolution,
             new.far_range,
@@ -2357,7 +2358,7 @@ impl GpuLightmapBaker {
         self.mode = mode;
         self.csm_last = None;
         self.forget_csm();
-        log!("gpu lightmap: mode -> {:?}", mode);
+        trace!("render", "gpu lightmap: mode -> {:?}", mode);
     }
 
     pub(crate) fn realtime_sun_active(&self) -> bool {
@@ -4109,7 +4110,7 @@ impl GpuLightmapBaker {
         let elem_ctl = self.element_lookup.as_ref().map_or(Vec4f::default(), |(_, c)| vec4(c[0], c[1], c[2], c[3]));
         if let Some((map, _)) = &self.element_lookup {
             for vars in [&mut draws.sun_depth.draw_vars, &mut draws.sun_depth_inside.depth.draw_vars, &mut draws.sun_depth_cutout.depth.draw_vars, &mut draws.sun_depth_impostor.cutout.depth.draw_vars] {
-                let slot = vars.texture_slot(cx.cx, live_id!(elem_map));
+                let slot = vars.texture_slot(cx.cx, id!(elem_map));
                 if let Some(slot) = slot {
                     vars.set_texture(slot, map);
                 }
@@ -4347,15 +4348,15 @@ impl GpuLightmapBaker {
                 if let (Some(mask), Some(slot)) = (&m.cutout, slot) { d.depth.draw_vars.set_texture(slot, &mask.texture); }
                 let vars = &mut d.depth.draw_vars;
                 // A stand-in cuts by its own coverage atlas.
-                vars.set_uniform(cx.cx, live_id!(mask_ctl), &m.cutout.as_ref().map_or([0.5, 1.0, 1.0, 0.0], ShadowMask::ctl));
+                vars.set_uniform(cx.cx, id!(mask_ctl), &m.cutout.as_ref().map_or([0.5, 1.0, 1.0, 0.0], ShadowMask::ctl));
                 if let Some((text, ink_alpha, number)) = m.msdf {
-                    vars.set_uniform(cx.cx, live_id!(msdf_fill), &text.fill);
-                    vars.set_uniform(cx.cx, live_id!(msdf_border), &text.border);
-                    vars.set_uniform(cx.cx, live_id!(msdf_ctl), &[text.border_width, text.range, 0.0, 0.0]);
-                    vars.set_uniform(cx.cx, live_id!(msdf_plate_cells), &text.plate_cells.unwrap_or([0.0;4]));
-                    vars.set_uniform(cx.cx, live_id!(msdf_ink_alpha), &[ink_alpha]);
-                    vars.set_uniform(cx.cx, live_id!(msdf_number), &[number]);
-                } else { vars.set_uniform(cx.cx, live_id!(msdf_ctl), &[0.0;4]); }
+                    vars.set_uniform(cx.cx, id!(msdf_fill), &text.fill);
+                    vars.set_uniform(cx.cx, id!(msdf_border), &text.border);
+                    vars.set_uniform(cx.cx, id!(msdf_ctl), &[text.border_width, text.range, 0.0, 0.0]);
+                    vars.set_uniform(cx.cx, id!(msdf_plate_cells), &text.plate_cells.unwrap_or([0.0;4]));
+                    vars.set_uniform(cx.cx, id!(msdf_ink_alpha), &[ink_alpha]);
+                    vars.set_uniform(cx.cx, id!(msdf_number), &[number]);
+                } else { vars.set_uniform(cx.cx, id!(msdf_ctl), &[0.0;4]); }
                 if d.depth.draw_vars.can_instance() {
                     cx.add_instance(&mut d.depth.draw_vars);
                 }
@@ -4382,7 +4383,7 @@ impl GpuLightmapBaker {
                     d.shadow_fade = Vec4f::default();
                     d.transform = mv.transform;
                     d.draw_vars.geometry_id = Some(mv.geometry);
-                    d.draw_vars.set_uniform(cx.cx, live_id!(msdf_ctl), &[0.0; 4]);
+                    d.draw_vars.set_uniform(cx.cx, id!(msdf_ctl), &[0.0; 4]);
                     mask.bind(cx.cx, &mut d.draw_vars);
                     if d.draw_vars.can_instance() {
                         cx.add_instance(&mut d.draw_vars);
@@ -4452,7 +4453,7 @@ impl GpuLightmapBaker {
                     debug_assert_eq!(gen.x, 0.0, "traced rays require the unflipped cascade");
                     let pitch = traced_batch_pitch(cx.cx, draw);
                     let coarse_only = traced_cascade_coarse_only(casc.texel_world, pitch);
-                    draw.draw_vars.set_uniform(cx.cx, live_id!(trace_coarse_only), &[coarse_only]);
+                    draw.draw_vars.set_uniform(cx.cx, id!(trace_coarse_only), &[coarse_only]);
                     draw.sun_rx = casc.rx;
                     draw.sun_ry = casc.ry;
                     draw.sun_rz = casc.rz;
@@ -5345,9 +5346,9 @@ mod tests {
         let palette = Texture::new_with_format(&mut cx, TextureFormat::Unknown);
         let mut recipe = TracedSurfaceRecipe::volume(0.10, 32);
         recipe.textures = [
-            (live_id!(trace_volume), vol),
-            (live_id!(trace_coarse), coarse),
-            (live_id!(trace_palette), palette),
+            (id!(trace_volume), vol),
+            (id!(trace_coarse), coarse),
+            (id!(trace_palette), palette),
         ].into();
         let mut program = TracedProgram::new(
             recipe,
@@ -5364,7 +5365,7 @@ mod tests {
             assert!((pitch - 0.10).abs() < 1e-6, "expected 0.10 m pitch, got {pitch}");
             let (off, slots) = draw
                 .draw_vars
-                .uniform_range(&cx, live_id!(trace_coarse_only))
+                .uniform_range(&cx, id!(trace_coarse_only))
                 .expect("trace_coarse_only uniform");
             assert_eq!(slots, 1);
             let shader_id = draw.draw_vars.draw_shader_id.expect("sun shader id");

@@ -3,6 +3,7 @@
 
 use super::ibl::EnvScope;
 use super::*;
+use super::realm::ModelList;
 use super::draw_models::LayerPhase;
 
 /// HDR lane: the analytic dome's radiance relative to the lit world. The
@@ -247,6 +248,18 @@ impl Renderer {
         }
     }
 
+    /// March this frame's slice of the world's clouds, lit by the last frame's rig.
+    fn record_clouds(&mut self, cx: &mut Cx3d, world: &World, scene: &SceneState3D) {
+        let layer = world.sky.as_ref().and_then(|s| s.clouds).filter(|l| l.visible() && self.stage.shows_sky() && cx.cx.gpu_info().float16_blend_targets);
+        let (Some(layer), Some(sun)) = (layer, self.screen_ao_sun) else {
+            if layer.is_none() && self.ibl.clouds.now().is_some() { self.ibl.clouds.release(cx.cx); }
+            return;
+        };
+        let light = crate::cloud_dome::CloudLight { toward: sun.dir, sun: sun.color, sky: sun.sky, ground: sun.ground };
+        let sky = crate::cloud_dome::CloudSky::new(layer, light, scene.camera_pos, scene.time);
+        self.ibl.clouds.record(cx.cx, sky, self.fx.budget.tier.cloud_texels);
+    }
+
     /// Encode the whole 3D scene for one view. `draw_list` is the host's
     /// scene draw list (begun/ended here, exactly as before the move).
     pub fn draw_scene(
@@ -377,6 +390,7 @@ impl Renderer {
         self.follow_reload(cx.cx);
         self.apply_pending_sampler_clamp(cx.cx);
         self.restore_textures(cx.cx);
+        if matches!(scope, EnvScope::Scene) { self.set_environment_clouds(cx.cx, world.sky.as_ref().and_then(|s| s.clouds)); }
         self.resolve_ibl_for(cx.cx, &world.environment, scope);
         if matches!(scope, EnvScope::Scene) {
             self.update_reflection_probes(cx.cx, &world.rooms, world.rooms_rev, scene_state.camera_pos);
@@ -388,6 +402,8 @@ impl Renderer {
         // own draw (an aux draw's camera never moves it).
         if matches!(scope, EnvScope::Scene) {
             self.record_trample(cx);
+            self.record_clouds(cx, world, &scene_state);
+            self.update_proxy_city(cx.cx, world);
         }
         // An aux draw (a contact or id map) takes no screen AO: the AO is made from the scene's
         // depth after these maps draw, so a map that bound it would read a texture written after
@@ -457,10 +473,11 @@ impl Renderer {
         // The placed list's static blocks for this frame (draw_models.rs):
         // the cascades' mover collection and the model lanes' cull read them.
         self.apply_model_lod_chains();
-        self.placed_blocks.set_padded(self.custom_draws.iter().filter(|(_, d)| d.bounds_pad > 0.0).map(|(name, _)| name.as_str()));
+        self.placed_blocks.set_padded(self.custom_draws.iter().filter(|(_, d)| d.draws_apart()).map(|(name, _)| name.as_str()));
         self.placed_blocks.refresh(&self.static_models, &self.placed_models, self.placed_scene_signature);
         let camera_pos = scene_state.camera_pos;
-        // Target pixels, including this pass's DPI or offscreen render scale.
+        // Target pixels, including this pass's DPI or offscreen render scale, or
+        // the output's where the temporal resolve rebuilds a smaller scene.
         // XR records one model list for both eyes; like eye_pos below, use
         // the left eye, with the runtime's actual projection and target size.
         let pass_id = cx.current_pass_id();
@@ -492,8 +509,9 @@ impl Renderer {
                     size.1 as f32
                 })
             }).unwrap_or(0.0);
+            let view_height_px = view_height_px * self.taa.upscale_of(cx.drawing_id(), pass_id);
             crate::lod_view::lod_projection_scale(&scene_state.projection, view_height_px)
-        } * self.lod_bias;
+        } * self.lod_bias / self.fx.budget.detail_distance_scale;
         // The stage the scene draw list carries (identity on an MR box stage, whose stage
         // rides in the XR eye views instead: shaders then see world coordinates).
         let stage_matrix = self.draw_stage_matrix();
@@ -624,6 +642,10 @@ impl Renderer {
         self.apply_lighting(&world.lighting);
         self.prepare_ssr_camera(cx.current_pass_id(), camera_pos);
         self.clustered.lin_ctl = self.lin_ctl();
+        // A view rebuilt at a higher resolution reads the mips that
+        // resolution would.
+        let upscale = self.taa.upscale_of(cx.drawing_id(), pass_id);
+        self.clustered.lod_ctl = [-upscale.log2(), 1.0 / upscale];
         self.clustered.key_spec = self.key_spec(world, sun.dir);
         self.clustered.key_tint = self.ibl_key_tint();
         if build_lights { self.omit_lamp_shadows_when_off(); }
@@ -647,6 +669,10 @@ impl Renderer {
             if !self.world_atlas_required() {
                 self.append_unbaked_world_casters(cx.cx, world, &mut lm_movers);
             }
+        }
+        if cascades {
+            let items = skinned.as_ref().map(|b| b.items.as_slice());
+            self.collect_object_motion(cx.cx, pass_id, world, items, eye_pos, lod_scale, frustum);
         }
         // The camera slice the Realtime cascades fit to: the far-plane
         // corners of the host's stable projection or this view, unprojected
@@ -688,14 +714,16 @@ impl Renderer {
         // The GPU light bake + cascades: encode this frame's passes (they
         // render BEFORE this scene pass, so a delivered atlas / fresh
         // cascade set is never sampled stale — no readback, no upload).
+        // The camera the pass draws with, a temporal resolve's offset included.
+        let clip = (self.stage.mode == StageMode::Flat && self.clip_box_from_world().is_none()).then(|| Mat4f::mul(
+            &cull_projection,
+            &Mat4f::mul(&scene_state.view, &stage_matrix),
+        ));
+        self.prepare_occlusion(cx.cx, clip.as_ref(), camera_pos, &mut stats);
         // The streamed world: uploads, residency, selection, occlusion and
         // its shadow casters — before the cascades that draw them.
         if self.stream.is_some() {
-            let clip = (self.stage.mode == StageMode::Flat).then(|| Mat4f::mul(
-                &scene_state.projection,
-                &Mat4f::mul(&scene_state.view, &stage_matrix),
-            ));
-            self.stream_prepare(cx.cx, camera_pos, clip.as_ref(), frustum);
+            self.stream_prepare(cx.cx, camera_pos, frustum);
         }
         if local_shadows && build_lights {
             self.sync_local_static_casters(cx.cx, world);
@@ -877,8 +905,9 @@ impl Renderer {
         // A world's linear or exp2 fog is fogged with distance as it says.
         // The post pass belongs to the host even when opaque draws are
         // currently recording into the refraction child.
-        let volume_fog_on = self.volume_fog_active_for(pass_id);
-        let fog_density = if volume_fog_on { 0.0 } else { fog_density };
+        // A medium the effects quality thins hands its share back to this haze.
+        let haze_share = if self.volume_fog_active_for(pass_id) { 1.0 - self.volume_fog.share } else { 1.0 };
+        let fog_density = fog_density * haze_share;
         let fog_on = self.hdr_output && fog_density > 0.0;
         self.clustered.fog_ctl = match (fog_on, &world.environment.fog) {
             (false, _) => [0.0; 4],
@@ -904,14 +933,14 @@ impl Renderer {
                 if self.hdr_output {
                     self.clustered.fog_ctl = [0.0, 0.0, 2.0, 1.0];
                 }
-                (c, 0.6 / v.look.clarity.max(0.5))
+                (c, 0.6 / v.look.clarity.max(0.5) * haze_share)
             }
             None => (fog_color, fog_density),
         };
         // One fog model in this frame, including material families that
         // otherwise pick the underwater analytic override above.
-        let fog_density = if volume_fog_on { 0.0 } else { fog_density };
-        if volume_fog_on { self.clustered.fog_ctl = [0.0; 4]; }
+        let fog_density = if haze_share <= 0.0 { 0.0 } else { fog_density };
+        if haze_share <= 0.0 { self.clustered.fog_ctl = [0.0; 4]; }
         self.clustered.uw = if shows_environment && underwater.is_none() && !(refract && split.is_some()) {
             super::water::water_column(world.water.as_deref(), camera_pos, &sun)
         } else {
@@ -954,20 +983,20 @@ impl Renderer {
                 Self::write_csm_uniforms(cx.cx, dv, &csm, &lm_tex, 2, self.shadow_debug);
                 dv.set_uniform(
                     cx.cx,
-                    live_id!(lm_rect),
+                    id!(lm_rect),
                     &[lm_rect.x, lm_rect.y, lm_rect.z, lm_rect.w],
                 );
                 dv.set_uniform(
                     cx.cx,
-                    live_id!(lm_world),
+                    id!(lm_world),
                     &[lm_world.x, lm_world.y, lm_world.z, lm_world.w],
                 );
                 dv.set_uniform(
                     cx.cx,
-                    live_id!(lm_top_decode),
+                    id!(lm_top_decode),
                     &[top_base, top_range, 0.0, 0.0],
                 );
-                dv.set_uniform(cx.cx, live_id!(lm_settled), &self.gpu_baker.settled_uniform());
+                dv.set_uniform(cx.cx, id!(lm_settled), &self.gpu_baker.settled_uniform());
             }
         }
         // This frame's dynamic light list (lamps + firework flashes + host
@@ -978,7 +1007,7 @@ impl Renderer {
         // static surface. Written before any of their draw items open.
         if self.clustered_enabled {
             self.clustered_frames += 1;
-            if self.clustered_frames == 1 || (self.clustered_frames % 120 == 0 && std::env::var_os("MAKEPAD_CLUSTER_STATS").is_some()) {
+            if (self.clustered_frames == 1 && makepad_error_log::trace_enabled("render")) || (self.clustered_frames % 120 == 0 && std::env::var_os("MAKEPAD_CLUSTER_STATS").is_some()) {
                 log!("clustered forward: {} lights, {} refs, {} occupied clusters, max {} lights/cluster, {} us build/upload, {} bytes; {} grid; world atlas {}",
                     stats.clustered.lights, stats.clustered.references, stats.clustered.occupied_clusters,
                     stats.clustered.max_lights_in_cluster, stats.clustered.build_us, stats.clustered.upload_bytes,
@@ -1047,17 +1076,17 @@ impl Renderer {
             let Some(dv) = dv else { continue };
             let strength = match (&self.ssao, opaque) {
                 (Some((tex, strength)), true) => {
-                    bind_texture_named(cx.cx, dv, live_id!(ssao_map), tex);
+                    bind_texture_named(cx.cx, dv, id!(ssao_map), tex);
                     *strength
                 }
                 // Not sampled at strength 0, and not bound either: a draw keeps no AO texture
                 // from an earlier frame (or the scene's draw, for an aux one) as an input.
                 _ => {
-                    unbind_texture_named(cx.cx, dv, live_id!(ssao_map));
+                    unbind_texture_named(cx.cx, dv, id!(ssao_map));
                     0.0
                 }
             };
-            dv.set_uniform(cx.cx, live_id!(ssao_ctl), &self.ssao_ctl(strength));
+            dv.set_uniform(cx.cx, id!(ssao_ctl), &self.ssao_ctl(strength));
         }
 
         // 2. The smooth terrain mesh, in CHUNK_SIZE tiles so the hills
@@ -1078,14 +1107,14 @@ impl Renderer {
             let (lm_rect, lm_world) = self.lm_ground.unwrap_or_default();
             draw_terrain.lm_rect = lm_rect;
             draw_terrain.lm_world = lm_world;
-            draw_terrain.draw_vars.set_uniform(cx.cx, live_id!(lm_settled), &self.gpu_baker.settled_uniform());
+            draw_terrain.draw_vars.set_uniform(cx.cx, id!(lm_settled), &self.gpu_baker.settled_uniform());
             let lm_tex = self.lightmap_texture(cx.cx);
             draw_terrain.draw_vars.set_texture(0, &lm_tex);
             let csm = self.gpu_baker.csm_binding();
             Self::write_csm_uniforms(cx.cx, &mut draw_terrain.draw_vars, &csm, &lm_tex, 1, self.shadow_debug);
             for tile in &self.terrain_tiles {
                 if let Some(frustum) = frustum {
-                    if !frustum.intersects_aabb(tile.min, tile.max) {
+                    if !frustum.intersects_aabb(tile.min, tile.max) || self.placed_blocks.occlusion.raster.occluded(tile.min, tile.max) {
                         stats.terrain_tiles_culled += 1;
                         continue;
                     }
@@ -1115,14 +1144,14 @@ impl Renderer {
             let (lm_rect, lm_world) = self.lm_ground.unwrap_or_default();
             draw_terrain.lm_rect = lm_rect;
             draw_terrain.lm_world = lm_world;
-            draw_terrain.draw_vars.set_uniform(cx.cx, live_id!(lm_settled), &self.gpu_baker.settled_uniform());
+            draw_terrain.draw_vars.set_uniform(cx.cx, id!(lm_settled), &self.gpu_baker.settled_uniform());
             let lm_tex = self.lightmap_texture(cx.cx);
             draw_terrain.draw_vars.set_texture(0, &lm_tex);
             let csm = self.gpu_baker.csm_binding();
             Self::write_csm_uniforms(cx.cx, &mut draw_terrain.draw_vars, &csm, &lm_tex, 1, self.shadow_debug);
             for tile in &self.voxel_tiles {
                 if let Some(frustum) = frustum {
-                    if !frustum.intersects_aabb(tile.min, tile.max) {
+                    if !frustum.intersects_aabb(tile.min, tile.max) || self.placed_blocks.occlusion.raster.occluded(tile.min, tile.max) {
                         stats.terrain_tiles_culled += 1;
                         continue;
                     }
@@ -1177,7 +1206,7 @@ impl Renderer {
         self.chunk_visible.clear();
         for chunk in &self.static_chunks {
             let visible = match frustum {
-                Some(frustum) => frustum.intersects_aabb(chunk.min, chunk.max),
+                Some(frustum) => frustum.intersects_aabb(chunk.min, chunk.max) && !self.placed_blocks.occlusion.raster.occluded(chunk.min, chunk.max),
                 None => true,
             };
             self.chunk_visible.push(visible);
@@ -1188,17 +1217,14 @@ impl Renderer {
             }
         }
 
-        // Adaptive quality, resolved once per frame so every consumer below
-        // sees the same level even if the governor moves mid-frame.
-        let quality = self.thermometer.quality();
         // The dynamic shadow-mesh layer (entity hull drapes + pre-sidecar
         // blobs), OnChange only: in Realtime every caster is in the tiles.
         // Dropping projected_shadows demotes hulls to blobs — grounded but
-        // cheaper — under thermal pressure.
+        // cheaper — at a low effects quality.
         let shadow_mesh_enabled =
-            draws.shadow.is_some() && quality.projected_shadows && tiers.sdf_quads;
+            draws.shadow.is_some() && self.fx.budget.projected_shadows && tiers.sdf_quads;
         let shadow_budget =
-            ((self.shadow_budget as f32 * quality.shadow_caster_scale).round() as usize).max(1);
+            ((self.shadow_budget as f32 * self.fx.budget.shadow_caster_scale).round() as usize).max(1);
         self.shadow_mesh.clear();
         // World-settle work, debounced: an edit burst pays ONE receiver-box
         // refresh + lightmap kick at rest. GENUINE world edits only — this
@@ -1847,12 +1873,14 @@ impl Renderer {
             }
             let instances = std::mem::take(&mut self.placed_models);
             // The view's focal length in pixels: the grass's density (and its
-            // far carpet on the terrain) follows the image.
-            let focal_px = 0.5 * scene_state.projection.v[5].abs()
+            // far carpet on the terrain) follows the image the view ends in.
+            let focal_px = 0.5 * scene_state.projection.v[5].abs() * self.taa.upscale_of(cx.drawing_id(), pass_id)
                 * (scene_state.viewport_rect.size.y * cx.current_dpi_factor()).max(1.0) as f32;
             self.prepare_foliage_lane(cx.cx);
             self.prepare_splat_lane(cx.cx);
             self.prepare_custom_lanes(cx.cx);
+            self.collect_portals(pass_id, instances.view(), camera_pos, eye_pos, lod_scale, focal_px, frustum,
+                &sun, (fog_color, fog_density), stage_matrix != Mat4f::identity());
             self.prepare_impostor_lane(cx.cx);
             self.draw_models_inner(
                 cx,
@@ -1981,16 +2009,16 @@ impl Renderer {
                     // The sun-dependent terms are the dome's uniforms (shaders.rs).
                     let vars = &mut sa.cube.draw_vars;
                     let lanes = |v: Vec4f| [v.x, v.y, v.z, v.w];
-                    vars.set_uniform(cx.cx, live_id!(pz_y), &lanes(f.pz_y));
-                    vars.set_uniform(cx.cx, live_id!(pz_x), &lanes(f.pz_x));
-                    vars.set_uniform(cx.cx, live_id!(pz_yc), &lanes(f.pz_yc));
-                    vars.set_uniform(cx.cx, live_id!(pz_e), &lanes(f.pz_e));
-                    vars.set_uniform(cx.cx, live_id!(pz_f0), &lanes(f.pz_f0));
-                    vars.set_uniform(cx.cx, live_id!(zenith), &lanes(f.zenith));
-                    vars.set_uniform(cx.cx, live_id!(sun_e), &lanes(f.sun));
+                    vars.set_uniform(cx.cx, id!(pz_y), &lanes(f.pz_y));
+                    vars.set_uniform(cx.cx, id!(pz_x), &lanes(f.pz_x));
+                    vars.set_uniform(cx.cx, id!(pz_yc), &lanes(f.pz_yc));
+                    vars.set_uniform(cx.cx, id!(pz_e), &lanes(f.pz_e));
+                    vars.set_uniform(cx.cx, id!(pz_f0), &lanes(f.pz_f0));
+                    vars.set_uniform(cx.cx, id!(zenith), &lanes(f.zenith));
+                    vars.set_uniform(cx.cx, id!(sun_e), &lanes(f.sun));
                     // w > 0: the HDR lane's linear radiance dome at this gain.
                     let sun_true = vec4(f.sun_true.x, f.sun_true.y, f.sun_true.z, if hdr { HDR_SKY_GAIN } else { 0.0 });
-                    vars.set_uniform(cx.cx, live_id!(sun_true), &lanes(sun_true));
+                    vars.set_uniform(cx.cx, id!(sun_true), &lanes(sun_true));
                     // The star dome: panorama texture (or the 1x1 black
                     // stand-in) plus the celestial rotation, derived from
                     // the SAME hour that placed the sun — no host has to
@@ -2005,9 +2033,9 @@ impl Renderer {
                             vec4(0.0, 0.0, 1.0, 0.0),
                         ],
                     };
-                    vars.set_uniform(cx.cx, live_id!(star_r0), &[rows[0].x, rows[0].y, rows[0].z, gain]);
-                    vars.set_uniform(cx.cx, live_id!(star_r1), &lanes(rows[1]));
-                    vars.set_uniform(cx.cx, live_id!(star_r2), &lanes(rows[2]));
+                    vars.set_uniform(cx.cx, id!(star_r0), &[rows[0].x, rows[0].y, rows[0].z, gain]);
+                    vars.set_uniform(cx.cx, id!(star_r1), &lanes(rows[1]));
+                    vars.set_uniform(cx.cx, id!(star_r2), &lanes(rows[2]));
                     // The dome takes the world's height fog toward the
                     // horizon (HDR lane), so sky and haze meet without a seam.
                     let sky_fog = if fog_on {
@@ -2022,8 +2050,8 @@ impl Renderer {
                         / (scene_state.projection.v[5].abs()
                             * (scene_state.viewport_rect.size.y * cx.current_dpi_factor()).max(1.0) as f32)
                             .max(1.0e-3);
-                    sa.cube.draw_vars.set_uniform(cx.cx, live_id!(sky_fog), &[sky_fog, pixel_angle, 0.0, if fog_on { 1.0 } else { 0.0 }]);
-                    sa.cube.draw_vars.set_uniform(cx.cx, live_id!(sky_fog_color), &[fog_color.x, fog_color.y, fog_color.z]);
+                    sa.cube.draw_vars.set_uniform(cx.cx, id!(sky_fog), &[sky_fog, pixel_angle, 0.0, if fog_on { 1.0 } else { 0.0 }]);
+                    sa.cube.draw_vars.set_uniform(cx.cx, id!(sky_fog_color), &[fog_color.x, fog_color.y, fog_color.z]);
                     sa.cube.draw(cx);
                 }
                 DomeDraw::Gradient(draw) => {
@@ -2050,6 +2078,9 @@ impl Renderer {
         }
         if env_dome {
             stats.sky_drawn = true;
+        }
+        if stats.sky_drawn && !self.ibl.without_clouds && !matches!(scope, EnvScope::Aux) {
+            self.ibl.clouds.draw_over(cx, &scene_state.projection, self.hdr_output);
         }
         cx.exit_draw_label(owner);
 
@@ -2300,8 +2331,8 @@ impl Renderer {
         self.draw_late_layers(cx, draws, world, frustum, eye_pos, shows_environment, &mut stats, (sun, (fog_color, fog_density), cam_axes));
         cx.exit_draw_label(owner);
         // Particles and VFX decals, after every other transparent. Particles
-        // are pure decoration and the first thing thermal pressure thins
-        // (quality.particle_scale): each burst keeps a prefix, so an effect
+        // are pure decoration and an effect the quality thins
+        // (FxBudget::particle_scale): each burst keeps a prefix, so an effect
         // gets sparser instead of going missing.
         let vfx_light = crate::vfx::VfxLight {
             dir: sun.dir,
@@ -2312,7 +2343,7 @@ impl Renderer {
             lin: self.lin_ctl(),
         };
         let owner = cx.enter_draw_name("vfx");
-        self.draw_vfx_layer(cx, &SceneState3D { camera_pos: eye_pos, ..scene_state }, stage_matrix, frustum, vfx_light, quality.particle_scale, &mut stats);
+        self.draw_vfx_layer(cx, &SceneState3D { camera_pos: eye_pos, ..scene_state }, stage_matrix, frustum, vfx_light, self.fx.budget.particle_scale, &mut stats);
         cx.exit_draw_label(owner);
 
         // 7. View-local held meshes, after the complete world. The dedicated

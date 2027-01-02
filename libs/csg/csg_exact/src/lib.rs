@@ -5,6 +5,8 @@
 // rounding error in the corefinement CSG algorithm, and dyadic numbers without an exponent
 // range for predicates whose degree takes expansions below the f64 range.
 
+#![cfg_attr(relax, relax(hot))]
+
 pub mod dyadic;
 pub mod exact_vec3;
 pub mod expansion;

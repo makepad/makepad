@@ -239,8 +239,8 @@ impl RoomUniforms {
     }
 
     pub fn bind(&self, cx: &Cx, dv: &mut DrawVars) {
-        let mins = [live_id!(gi_room_min0), live_id!(gi_room_min1), live_id!(gi_room_min2), live_id!(gi_room_min3)];
-        let maxs = [live_id!(gi_room_max0), live_id!(gi_room_max1), live_id!(gi_room_max2), live_id!(gi_room_max3)];
+        let mins = [id!(gi_room_min0), id!(gi_room_min1), id!(gi_room_min2), id!(gi_room_min3)];
+        let maxs = [id!(gi_room_max0), id!(gi_room_max1), id!(gi_room_max2), id!(gi_room_max3)];
         for i in 0..SETTLED_ROOMS {
             dv.set_uniform(cx, mins[i], &self.min[i]);
             dv.set_uniform(cx, maxs[i], &self.max[i]);
@@ -492,7 +492,7 @@ impl SettledGi {
             if !dv.can_instance() {
                 return false;
             }
-            dv.set_uniform(cx, live_id!(gi_on), &[3.0]);
+            dv.set_uniform(cx, id!(gi_on), &[3.0]);
             Self::bind_field(cx, dv, &texture, &grid, linear);
             RoomUniforms::default().bind(cx, dv);
             true
@@ -614,7 +614,7 @@ impl SettledGi {
     /// Bind the published field on a receiver; false when there is none.
     pub(crate) fn bind(&self, cx: &Cx, dv: &mut DrawVars, strength: f32) -> bool {
         let Some(p) = self.published.as_ref().filter(|_| self.request.is_some()) else { return false };
-        dv.set_uniform(cx, live_id!(gi_on), &[2.0 + strength.clamp(0.0, 1.0)]);
+        dv.set_uniform(cx, id!(gi_on), &[2.0 + strength.clamp(0.0, 1.0)]);
         Self::bind_field(cx, dv, &p.texture, &p.grid, p.linear);
         self.rooms.bind(cx, dv);
         true
@@ -622,10 +622,10 @@ impl SettledGi {
 
     pub(crate) fn bind_field(cx: &Cx, dv: &mut DrawVars, texture: &Texture, grid: &SettledGrid, linear: bool) {
         let [g, o, a] = grid.uniforms(linear);
-        dv.set_uniform(cx, live_id!(gi_settled_grid), &g);
-        dv.set_uniform(cx, live_id!(gi_settled_origin), &o);
-        dv.set_uniform(cx, live_id!(gi_settled_atlas), &a);
-        bind_texture(cx, dv, live_id!(gi_field), texture);
+        dv.set_uniform(cx, id!(gi_settled_grid), &g);
+        dv.set_uniform(cx, id!(gi_settled_origin), &o);
+        dv.set_uniform(cx, id!(gi_settled_atlas), &a);
+        bind_texture(cx, dv, id!(gi_field), texture);
     }
 
     /// Queue the readback of a GPU-baked field for export.

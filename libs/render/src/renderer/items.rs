@@ -127,11 +127,33 @@ struct Builtin {
     ibl: bool,
 }
 
+impl Builtin {
+    fn name(self) -> &'static str {
+        match (self.unlit, self.blend == 2, self.ibl) {
+            (false, false, false) => "__item",
+            (false, false, true) => "__item_ibl",
+            (false, true, false) => "__item_over",
+            (false, true, true) => "__item_over_ibl",
+            (true, false, false) => "__item_unlit",
+            (true, false, true) => "__item_unlit_ibl",
+            (true, true, false) => "__item_unlit_over",
+            (true, true, true) => "__item_unlit_over_ibl",
+        }
+    }
+}
+
+/// The custom program an item draws through.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum ItemProgram {
+    Builtin(Builtin),
+    Splash(makepad_scene::MaterialProgramId),
+}
+
 #[derive(Default)]
 pub(super) struct ItemState {
     geometries: HashMap<GeometryId, Arc<GeometryData>>,
     /// (geometry, material key) -> the uploaded model's id.
-    models: HashMap<(GeometryId, u64), String>,
+    models: HashMap<(GeometryId, u64), Arc<str>>,
     /// Built-in custom materials that failed to build (not retried).
     failed: Vec<Builtin>,
     /// How many item instances this frame appended to `placed_models`.
@@ -140,7 +162,13 @@ pub(super) struct ItemState {
     /// material's emission on the PBR lane), in `placed_models`' order.
     pub(super) glow: Vec<Vec3f>,
     /// The custom materials this frame's items draw through.
-    used_custom: Vec<String>,
+    used_custom: Vec<Arc<str>>,
+    /// The names custom materials are installed under, each made once.
+    program_names: HashMap<ItemProgram, Arc<str>>,
+    /// Last frame's item instances, whose strings the next frame's take over.
+    spare: Vec<ModelInstance>,
+    /// Scratch of `push_item_instances`.
+    pushed: Vec<ModelInstance>,
     pub(super) recorded_pass: Option<DrawPassId>,
     /// This frame drew an item through another lane than its own because
     /// its own lane's pipeline was not ready.
@@ -155,6 +183,15 @@ pub(super) struct ItemState {
     /// ORM maps with a separate occlusion map packed into red, mipped, by
     /// (metallic-roughness map, occlusion map).
     packed_orm: HashMap<(Option<TextureRef>, TextureRef), Arc<PreparedTexture>>,
+}
+
+impl ItemState {
+    fn program_name(&mut self, program: ItemProgram) -> Arc<str> {
+        self.program_names.entry(program).or_insert_with(|| match program {
+            ItemProgram::Builtin(b) => b.name().into(),
+            ItemProgram::Splash(id) => splash_material_name(id).into(),
+        }).clone()
+    }
 }
 
 /// What of a material the uploaded model carries (the base colour is the
@@ -203,6 +240,33 @@ fn material_key(m: &MaterialFrame) -> u64 {
     h.finish()
 }
 
+/// One copy of an item: `spare`, an item instance of an earlier frame, rewritten.
+fn item_instance(spare: Option<ModelInstance>, model: &str, custom: Option<(&str, Vec4f)>, transform: Mat4f, tint: Vec4f) -> ModelInstance {
+    let mut inst = spare.unwrap_or_else(|| ModelInstance {
+        model: String::new(),
+        custom_material: None,
+        layer_materials: Vec::new(),
+        transform,
+        tint,
+        color_adjust: vec4(0.0, 1.0, 1.0, 0.0),
+        dynamic: true,
+        depth_order: 0.0,
+        part_poses: Vec::new(),
+        lamps: Default::default(),
+    });
+    inst.model.clear();
+    inst.model.push_str(model);
+    inst.custom_material = custom.map(|(custom, params)| {
+        let mut name = inst.custom_material.take().map_or_else(String::new, |c| c.name);
+        name.clear();
+        name.push_str(custom);
+        CustomMaterialInstance { name, params }
+    });
+    inst.transform = transform;
+    inst.tint = tint;
+    inst
+}
+
 fn base_color(m: &MaterialFrame) -> Vec4f {
     match &m.kind {
         MaterialKind::Pbr(p) => p.base_color,
@@ -217,7 +281,7 @@ impl Renderer {
     pub fn register_geometry(&mut self, id: GeometryId, data: GeometryData) -> Result<(), String> {
         data.validate()?;
         self.items.geometries.insert(id, Arc::new(data));
-        let stale: Vec<String> = self.items.models.iter().filter(|((g, _), _)| *g == id).map(|(_, m)| m.clone()).collect();
+        let stale: Vec<Arc<str>> = self.items.models.iter().filter(|((g, _), _)| *g == id).map(|(_, m)| m.clone()).collect();
         self.items.models.retain(|(g, _), _| *g != id);
         for model in stale {
             self.unload_model(&model);
@@ -227,7 +291,7 @@ impl Renderer {
 
     pub fn unregister_geometry(&mut self, id: GeometryId) {
         self.items.geometries.remove(&id);
-        let stale: Vec<String> = self.items.models.iter().filter(|((g, _), _)| *g == id).map(|(_, m)| m.clone()).collect();
+        let stale: Vec<Arc<str>> = self.items.models.iter().filter(|((g, _), _)| *g == id).map(|(_, m)| m.clone()).collect();
         self.items.models.retain(|(g, _), _| *g != id);
         for model in stale {
             self.unload_model(&model);
@@ -344,7 +408,7 @@ impl Renderer {
     }
 
     fn used_item_shaders(&self) -> impl Iterator<Item = DrawShaderId> + '_ {
-        self.items.used_custom.iter().filter_map(move |name| self.custom_draws.get(name)?.draw.draw_vars.draw_shader_id)
+        self.items.used_custom.iter().filter_map(move |name| self.custom_draws.get(&**name)?.draw.draw_vars.draw_shader_id)
     }
 
     /// Whether the last draw needs recording again. A host composing several passes
@@ -375,7 +439,7 @@ impl Renderer {
             waits.push(if self.environment_needs_draw() { "the environment (waits for a draw)" } else { "the environment (preparing)" }.to_string());
         }
         for name in &self.items.used_custom {
-            if self.custom_draws.get(name).and_then(|m| m.draw.draw_vars.draw_shader_id).is_some_and(|id| !self.recorded_shader_ready(cx, id)) {
+            if self.custom_draws.get(&**name).and_then(|m| m.draw.draw_vars.draw_shader_id).is_some_and(|id| !self.recorded_shader_ready(cx, id)) {
                 waits.push(format!("material {name}'s pipeline"));
             }
         }
@@ -406,7 +470,7 @@ impl Renderer {
     }
 
     /// The uploaded model for a geometry under a material, built on first use.
-    fn item_model(&mut self, cx: &mut Cx, geometry: GeometryId, material: &MaterialFrame, cast: bool) -> Option<String> {
+    fn item_model(&mut self, cx: &mut Cx, geometry: GeometryId, material: &MaterialFrame, cast: bool) -> Option<Arc<str>> {
         let key = (geometry, material_key(material) ^ cast as u64);
         if let Some(model) = self.items.models.get(&key) {
             return Some(model.clone());
@@ -470,7 +534,7 @@ impl Renderer {
             sky: None, liquids: Vec::new(), liquid_ranges: Vec::new(),
             pbr,
         };
-        let id = format!("item/{}/{:016x}", geometry.0, key.1);
+        let id: Arc<str> = format!("item/{}/{:016x}", geometry.0, key.1).into();
         // The prepared path keeps the layer's surface (opacity, emission,
         // clear coat, sides), which the parsed-model path drops.
         let mut prepared = match PreparedStaticPreview::prepare(model) {
@@ -520,9 +584,9 @@ impl Renderer {
     }
 
     /// The custom material an item draws through, installed on first use.
-    fn item_custom(&mut self, cx: &mut Cx, material: &MaterialFrame, ibl: bool) -> Option<String> {
+    fn item_custom(&mut self, cx: &mut Cx, material: &MaterialFrame, ibl: bool) -> Option<Arc<str>> {
         if let MaterialKind::Splash(s) = &material.kind {
-            return Some(splash_material_name(s.program));
+            return Some(self.items.program_name(ItemProgram::Splash(s.program)));
         }
         let unlit = matches!(material.kind, MaterialKind::Unlit(_)) || material.lighting == LightingModel::Unlit;
         let blend = match material.blend {
@@ -533,7 +597,7 @@ impl Renderer {
         if !b.unlit && b.blend == 0 && !b.ibl {
             return None;
         }
-        let name = format!("__item{}{}{}", if b.unlit { "_unlit" } else { "" }, if b.blend == 2 { "_over" } else { "" }, if b.ibl { "_ibl" } else { "" });
+        let name = self.items.program_name(ItemProgram::Builtin(b));
         if self.custom_material_shader(&name).is_some() {
             return Some(name);
         }
@@ -552,7 +616,7 @@ impl Renderer {
         let built = cx.try_with_vm(|vm| DrawSceneCustom::build(vm, &desc, &HookSet::new(), HookMask::ALL, Vec4f::default()));
         match built {
             Some(Ok(m)) => {
-                self.install_custom_material(name.clone(), m);
+                self.install_custom_material(name.to_string(), m);
                 Some(name)
             }
             Some(Err(e)) => {
@@ -577,17 +641,21 @@ impl Renderer {
             return;
         }
         let ibl = self.ibl_texture().is_some();
-        let mut out = Vec::new();
+        let mut out = std::mem::take(&mut self.items.pushed);
         for item in &world.items {
             if item.validate().is_err() {
                 self.items.skipped += 1;
                 continue;
             }
-            let (geometry, material, instances): (GeometryRef, _, Vec<(Mat4f, Vec4f, f32)>) = match &item.kind {
-                ItemKind::Mesh { geometry, material, transform } => (*geometry, *material, vec![(*transform, vec4(1.0, 1.0, 1.0, 1.0), 0.0)]),
+            let one;
+            let (geometry, material, records) = match &item.kind {
+                ItemKind::Mesh { geometry, material, transform } => {
+                    one = [TransformTint { transform: *transform, tint: vec4(1.0, 1.0, 1.0, 1.0), glow: 0.0 }];
+                    (*geometry, *material, &one[..])
+                }
                 ItemKind::Instances { geometry, material, source: InstanceSource::Packed { data, layout }, count } if *layout == LAYOUT_TRANSFORM_TINT => {
-                    let list = TransformTint::records(data).iter().take(*count as usize).map(|r| (r.transform, r.tint, r.glow)).collect();
-                    (*geometry, *material, list)
+                    let records = TransformTint::records(data);
+                    (*geometry, *material, &records[..records.len().min(*count as usize)])
                 }
                 _ => {
                     self.items.skipped += 1;
@@ -620,33 +688,24 @@ impl Renderer {
             };
             let color = base_color(material);
             let unlit = matches!(material.kind, MaterialKind::Unlit(_));
-            for (transform, tint, glow) in instances {
+            for &TransformTint { transform, tint, glow } in records {
                 let lit = vec3f(color.x * tint.x, color.y * tint.y, color.z * tint.z);
                 // An unlit copy is its colour: its glow brightens the colour
                 // itself; a lit one's is emission on top of its shading.
                 let (shade, emit) = if unlit { (lit * (1.0 + glow), vec3f(0.0, 0.0, 0.0)) } else { (lit, lit * glow) };
                 self.items.glow.push(emit);
-                out.push(ModelInstance {
-                    model: model.clone(),
-                    custom_material: custom.clone().map(|name| CustomMaterialInstance { name, params }),
-                    layer_materials: Vec::new(),
-                    transform,
-                    tint: vec4(shade.x, shade.y, shade.z, color.w * tint.w),
-                    color_adjust: vec4(0.0, 1.0, 1.0, 0.0),
-                    dynamic: true,
-                    depth_order: 0.0,
-                    part_poses: Vec::new(),
-                    lamps: Default::default(),
-                });
+                let tint = vec4(shade.x, shade.y, shade.z, color.w * tint.w);
+                out.push(item_instance(self.items.spare.pop(), &model, custom.as_deref().map(|name| (name, params)), transform, tint));
             }
         }
         self.items.appended = out.len();
-        self.placed_models.append_items(out);
+        self.placed_models.append_items(&mut out);
+        self.items.pushed = out;
     }
 
     pub(super) fn pop_item_instances(&mut self) {
         let keep = self.placed_models.len().saturating_sub(self.items.appended);
-        self.placed_models.truncate_items(keep);
+        self.placed_models.take_items(keep, &mut self.items.spare);
         self.items.appended = 0;
         self.items.glow.clear();
     }
@@ -687,5 +746,78 @@ mod tests {
         let mut double = pbr(0.2, 0.5);
         double.side = Side::Double;
         assert_ne!(material_key(&pbr(0.2, 0.5)), material_key(&double));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_program_name_is_made_once() {
+        use crate::shaders::shader_registration_tests::allocations;
+        let mut items = ItemState::default();
+        let builtins = (0..8).map(|i| Builtin { unlit: i & 4 != 0, blend: (i & 2) as u8, ibl: i & 1 != 0 });
+        let programs = builtins.clone().map(ItemProgram::Builtin).chain([ItemProgram::Splash(makepad_scene::MaterialProgramId(7))]);
+        for b in builtins {
+            let parts = [("_unlit", b.unlit), ("_over", b.blend == 2), ("_ibl", b.ibl)];
+            let name = parts.iter().filter(|(_, on)| *on).fold("__item".to_string(), |name, (part, _)| name + part);
+            let before = allocations::count();
+            let made = b.name();
+            assert_eq!(allocations::count(), before, "{name}: the name itself is static");
+            assert_eq!(made, name);
+            assert_eq!(*items.program_name(ItemProgram::Builtin(b)), *name);
+        }
+        assert_eq!(&*items.program_name(ItemProgram::Splash(makepad_scene::MaterialProgramId(7))), "program:7");
+        let before = allocations::count();
+        for program in programs {
+            items.program_name(program);
+        }
+        assert_eq!(allocations::count(), before);
+    }
+
+    /// A frame's items take over the strings of the frame before: a world drawn again allocates
+    /// nothing, whatever its copies, and draws the same instances.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_world_drawn_again_allocates_nothing() {
+        use crate::shaders::shader_registration_tests::allocations;
+        use makepad_scene::{GeometryRef, Item, MaterialId, MaterialProgramId, SplashMaterial};
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.with_vm(|vm| {
+            makepad_draw::script_mod(vm);
+            crate::script_mod(vm);
+        });
+        let pass = DrawPass::new(&mut cx);
+        let mut renderer = Renderer::default();
+        let mut world = World::new();
+        let splash = SplashMaterial { base: BaseKind::Pbr, program: MaterialProgramId(7), uniforms: [vec4(1.0, 2.0, 3.0, 4.0); 4], textures: Vec::new() };
+        for (id, kind) in [(1, MaterialKind::Pbr(Default::default())), (2, MaterialKind::Splash(splash))] {
+            let material = MaterialFrame { id: MaterialId(id), kind, ..Default::default() };
+            // the uploaded model, without a GPU to upload it to
+            renderer.items.models.insert((GeometryId(1), material_key(&material) ^ 1), format!("item/a_name_past_the_inline_size/{id}").into());
+            world.set_material(material);
+            let copies: Vec<_> = (0..200).map(|i| TransformTint { transform: Mat4f::identity(), tint: vec4(1.0, 0.5, 0.25, 1.0), glow: i as f32 }).collect();
+            let geometry = GeometryRef::Resident(GeometryId(1));
+            for i in 0..100 {
+                let kind = if i == 0 {
+                    let source = InstanceSource::Packed { data: TransformTint::floats(&copies).to_vec().into(), layout: LAYOUT_TRANSFORM_TINT };
+                    ItemKind::Instances { geometry, material: MaterialId(id), source, count: copies.len() as u32 }
+                } else {
+                    ItemKind::Mesh { geometry, material: MaterialId(id), transform: Mat4f::identity() }
+                };
+                world.items.push(Item::new(kind));
+            }
+        }
+        let mut frame = |renderer: &mut Renderer| {
+            let before = allocations::count();
+            renderer.push_item_instances(&mut cx, &world, pass.draw_pass_id());
+            let pushed = renderer.items.appended;
+            let first = renderer.placed_models.get(0).map(|m| (m.model.len(), m.custom_material.is_some(), m.tint));
+            let last = renderer.placed_models.last().map(|m| (m.model.len(), m.custom_material.as_ref().map(|c| (c.name == "program:7", c.params)), m.tint));
+            renderer.pop_item_instances();
+            (allocations::count() - before, (pushed, renderer.items.skipped, first, last))
+        };
+        let (cold, drawn) = frame(&mut renderer);
+        assert!(cold > 0, "premise: the first frame makes the strings");
+        assert_eq!((drawn.0, drawn.1), (598, 0));
+        assert_eq!(drawn.3.unwrap().1, Some((true, vec4(1.0, 2.0, 3.0, 4.0))));
+        assert_eq!(frame(&mut renderer), (0, drawn), "the same world again");
     }
 }

@@ -143,7 +143,7 @@ impl Mesh {
 
     /// Authored (sRGB-encoded) vertex albedo; the shader decodes it when the
     /// host lights in linear space.
-    fn vertex_color(&self, v: &[f32], image: Option<(usize, usize, &[u32])>) -> Vec3f {
+    pub(crate) fn vertex_color(&self, v: &[f32], image: Option<(usize, usize, &[u32])>) -> Vec3f {
         match self.color_lane {
             5 => {
                 let bits = v[5].to_bits();
@@ -699,8 +699,9 @@ impl VoxelWorld {
                 let ihi = inst.hi + vec3f(pad, pad, pad);
                 if ihi.x < wlo.x || ilo.x > whi.x || ihi.y < wlo.y || ilo.y > whi.y || ihi.z < wlo.z || ilo.z > whi.z { continue; }
                 // Skip instances that touch no flagged brick at all.
-                let lo_b = [ilo.x, ilo.y, ilo.z].iter().enumerate().map(|(a, p)| (((p / v).floor() as i32 - win[a]).div_euclid(BRICK as i32)).clamp(0, b[a] as i32 - 1)).collect::<Vec<_>>();
-                let hi_b = [ihi.x, ihi.y, ihi.z].iter().enumerate().map(|(a, p)| (((p / v).floor() as i32 - win[a]).div_euclid(BRICK as i32)).clamp(0, b[a] as i32 - 1)).collect::<Vec<_>>();
+                let brick_of = |p: Vec3f| { let p = [p.x, p.y, p.z]; [0, 1, 2].map(|a| ((p[a] / v).floor() as i32 - win[a]).div_euclid(BRICK as i32).clamp(0, b[a] as i32 - 1)) };
+                let lo_b = brick_of(ilo);
+                let hi_b = brick_of(ihi);
                 let mut touches = false;
                 'scan: for z in lo_b[2]..=hi_b[2] { for y in lo_b[1]..=hi_b[1] { for x in lo_b[0]..=hi_b[0] {
                     if flags[x as usize + b[0] * (y as usize + b[1] * z as usize)] { touches = true; break 'scan; }
@@ -914,5 +915,27 @@ mod field_dirty_tests {
         assert_eq!(world.solid(0, [-1, 8, 8]), Some(false), "adjacent skin brick must not keep stale ghost voxels");
         // Intact wall outside the hole stays solid on both sides of the boundary.
         assert_eq!(world.solid(0, [-1, 1, 1]), Some(true));
+    }
+
+    /// An instance is placed among the level's bricks without allocating, marked or not.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn instances_allocate_nothing_of_their_own() {
+        use crate::shaders::shader_registration_tests::allocations;
+        let layout = VoxelLayout::new(GiConfig { spacing: 1.0, grid: [8, 8, 8], cascades: 1, ..GiConfig::default() });
+        let win = layout.window_for(0, Vec3f::default());
+        let mut flags = vec![false; layout.dims.iter().map(|d| d / BRICK).product()];
+        flags[0] = true;
+        let mesh = Arc::new(Mesh::new(vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0], vec![0, 1, 2], 3, -1, None).unwrap());
+        let allocated = |count: usize| {
+            let one = Instance::new(mesh.clone(), Mat4f::identity(), vec3f(1.0, 1.0, 1.0), Vec3f::default(), 1.0).unwrap();
+            let mut world = VoxelWorld::new(layout);
+            world.scene = Some(Arc::new(Snapshot { instances: vec![one; count], triangles: count, region: None }));
+            world.voxelize(0, win, &flags);
+            let before = allocations::count();
+            world.voxelize(0, win, &flags);
+            allocations::count() - before
+        };
+        assert_eq!(allocated(256), allocated(1));
     }
 }

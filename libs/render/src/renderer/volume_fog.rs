@@ -8,9 +8,11 @@ pub(super) struct PendingFog {
     depth: Texture,
     size: DVec2,
 }
-#[derive(Default)]
 pub(super) struct VolumeFogState {
     pub params: makepad_scene::VolumeFog,
+    /// The effects quality's share of the medium ([`FxBudget::fog_strength`]); the world's plain
+    /// haze takes the rest.
+    pub share: f32,
     pub pass: VolumeFogPass,
     pending: Option<PendingFog>,
     sun: Option<SunLight>,
@@ -19,7 +21,16 @@ pub(super) struct VolumeFogState {
     /// This device renders no float targets: asked-for fog never applies.
     pub unsupported: bool,
 }
+impl Default for VolumeFogState {
+    fn default() -> Self {
+        Self { params: Default::default(), share: 1.0, pass: Default::default(), pending: None, sun: None, origin: Default::default(), warned_legacy: false, unsupported: false }
+    }
+}
 impl VolumeFogState {
+    /// The host's medium at the share in force.
+    pub fn shown(&self) -> makepad_scene::VolumeFog {
+        makepad_scene::VolumeFog { density: self.params.density * self.share, ..self.params }
+    }
     pub fn reset(&mut self) {
         self.pending = None;
         self.sun = None;
@@ -45,11 +56,11 @@ impl Renderer {
         self.volume_fog.sun = None;
         self.volume_fog.pass.begin_frame();
         self.volume_fog.unsupported = !cx.gpu_info().float_color_targets;
-        if self.volume_fog.params.active() && !self.hdr_output && !self.volume_fog.warned_legacy {
+        if self.volume_fog.shown().active() && !self.hdr_output && !self.volume_fog.warned_legacy {
             log!("volume fog requires HDR output; fog passes disabled");
             self.volume_fog.warned_legacy = true;
         }
-        if !self.volume_fog.params.active() || !self.hdr_output || !cx.gpu_info().float_color_targets || !size.x.is_finite() || !size.y.is_finite() || size.x < 2.0 || size.y < 2.0 {
+        if !self.volume_fog.shown().active() || !self.hdr_output || !cx.gpu_info().float_color_targets || !size.x.is_finite() || !size.y.is_finite() || size.x < 2.0 || size.y < 2.0 {
             self.volume_fog.pass.disable(cx.cx);
             return;
         }
@@ -66,7 +77,7 @@ impl Renderer {
     }
 
     pub(super) fn volume_fog_active_for(&self, scene: DrawPassId) -> bool {
-        self.hdr_output && self.volume_fog.params.active() && self.volume_fog.pending.as_ref().is_some_and(|p| p.scene == scene)
+        self.hdr_output && self.volume_fog.shown().active() && self.volume_fog.pending.as_ref().is_some_and(|p| p.scene == scene)
     }
 
     pub(super) fn prepare_volume_fog_lighting(&mut self, scene: DrawPassId, sun: SunLight, eye: Vec3f) {
@@ -104,10 +115,10 @@ impl Renderer {
         }
         self.volume_fog.pass.shadow_atlas = self.clustered.shadows_active(self.clustered_enabled)
             .then(|| self.clustered.shadows.pass_id()).flatten();
-        let tier = self.graphics_tier.budget();
+        let tier = self.fx.budget.tier;
         let table = self.clustered.active(self.clustered_enabled) && !self.clustered.final_lights().is_empty();
         self.volume_fog.pass.record(cx, VolumeFogFrame {
-            fog: self.volume_fog.params, steps: self.fog_steps, march_pixels: tier.fog_march_pixels,
+            fog: self.volume_fog.shown(), steps: self.fog_steps, march_pixels: tier.fog_march_pixels,
             clustered_lamps: tier.volumetric_clustered && table,
             table_lamps: table && self.clustered.lists_every_lamp_to(self.volume_fog.params.max_distance),
             wisps: tier.volumetric_wisps, wind_scroll: self.wind_clock.scroll(),

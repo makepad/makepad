@@ -657,14 +657,14 @@ script_mod! {
         // an occlusion map, whose red then holds nothing).
         material_occlusion_at: fn(uv: vec2) -> float {
             if self.occlusion_strength * self.surface_on > 0.0 {
-                return mix(1.0, self.orm_map.sample_repeat(uv).x, self.occlusion_strength * self.surface_on)
+                return mix(1.0, self.orm_map.sample_bias_repeat(uv, self.lod_ctl.x).x, self.occlusion_strength * self.surface_on)
             }
             return 1.0
         }
 
         mesh_emission_at: fn(uv: vec2) -> vec3 {
             if max(self.emissive.x, max(self.emissive.y, self.emissive.z)) > 0.0 {
-                return self.to_scene(self.emissive_map.sample_repeat(uv).xyz) * self.emissive
+                return self.to_scene(self.emissive_map.sample_bias_repeat(uv, self.lod_ctl.x).xyz) * self.emissive
             }
             return vec3(0.0, 0.0, 0.0)
         }
@@ -672,8 +672,8 @@ script_mod! {
         // The layer's normal and ORM texels, and what its paint adds to the
         // map's (metal, roughness) before the material's hook sees them. A
         // program that composes a layered surface replaces these.
-        normal_texel: fn() -> vec4 { return self.normal_map.sample_repeat(self.v_uv) }
-        orm_texel: fn() -> vec4 { return self.orm_map.sample_repeat(self.v_uv) }
+        normal_texel: fn() -> vec4 { return self.normal_map.sample_bias_repeat(self.v_uv, self.lod_ctl.x) }
+        orm_texel: fn() -> vec4 { return self.orm_map.sample_bias_repeat(self.v_uv, self.lod_ctl.x) }
         surface_mr: fn(mr: vec2) -> vec2 { return mr }
         // ... and on the albedo, a linear gain over a texel of this height.
         surface_gain: fn(height: float) -> vec3 { return vec3(1.0, 1.0, 1.0) }
@@ -694,15 +694,15 @@ script_mod! {
                 var bw = gn * gn
                 bw = bw * bw
                 bw = bw / max(bw.x + bw.y + bw.z, 0.0001)
-                let ty = self.tex.sample_repeat(vec2(wp.x, wp.z))
+                let ty = self.tex.sample_bias_repeat(vec2(wp.x, wp.z), self.lod_ctl.x)
                 if self.triplanar < 0.0 {
                     // An up-facing part (negative scale, terrain_mesh
                     // FLAT_Y): the side projections weigh ~1% at most.
                     // A per-draw branch, so implicit mip selection holds.
                     tex = ty
                 } else {
-                    let tx = self.tex.sample_repeat(vec2(wp.z, 0.0 - wp.y))
-                    let tz = self.tex.sample_repeat(vec2(wp.x, 0.0 - wp.y))
+                    let tx = self.tex.sample_bias_repeat(vec2(wp.z, 0.0 - wp.y), self.lod_ctl.x)
+                    let tz = self.tex.sample_bias_repeat(vec2(wp.x, 0.0 - wp.y), self.lod_ctl.x)
                     tex = tx * bw.x + ty * bw.y + tz * bw.z
                 }
                 // Anti-tiling: a texture that repeats every few metres reads
@@ -712,7 +712,7 @@ script_mod! {
                 let dist = length(self.toward_eye(self.v_csm.xyz))
                 let far = smoothstep(25.0, 140.0, dist)
                 if far > 0.001 {
-                    let t2 = self.tex.sample_repeat(vec2(wp.x * 0.173 + 0.31, wp.z * 0.173 - 0.47))
+                    let t2 = self.tex.sample_bias_repeat(vec2(wp.x * 0.173 + 0.31, wp.z * 0.173 - 0.47), self.lod_ctl.x)
                     tex = vec4(mix(tex.xyz, t2.xyz, 0.5 * far * bw.y), tex.w)
                 }
             } else {
@@ -831,8 +831,15 @@ script_mod! {
             // streaks, damp and worn edges; dry is the identity.
             let wx = self.weather_at(self.v_csm.xyz, geo_n)
             let porosity = self.weather_porosity(mr.y, mr.x)
-            let worn = vec2(self.weather_metal(mr.x, wx), max(self.weather_rough(mr.y, wx, porosity), rough_floor))
-            return self.shade_mr(self.weather_albedo(albedo, wx, porosity), surf_w, worn, self.weather_normal(n, geo_n, wx, porosity), least)
+            var paint = albedo
+            var rough = mr.y
+            if self.is_aged() {
+                let age = self.aged_at(self.v_csm.xyz, geo_n)
+                paint = self.aged_albedo(albedo, age, porosity)
+                rough = self.aged_rough(mr.y, age)
+            }
+            let worn = vec2(self.weather_metal(mr.x, wx), max(self.weather_rough(rough, wx, porosity), rough_floor))
+            return self.shade_mr(self.weather_albedo(paint, wx, porosity), surf_w, worn, self.weather_normal(n, geo_n, wx, porosity), least)
         }
 
         // Both mesh and splat keep their vertex-interpolated lighting inputs.
@@ -920,6 +927,8 @@ script_mod! {
         lamp_color_a: uniform(vec4(0.0, 0.0, 0.0, 0.0))
         lamp_color_b: uniform(vec4(0.0, 0.0, 0.0, 0.0))
         lamp_color_c: uniform(vec4(0.0, 0.0, 0.0, 0.0))
+        // Texture detail (clustered.rs).
+        lod_ctl: uniform(vec2(0.0, 1.0))
         // The emissive parts' gain this frame.
         glow: uniform(1.0)
         // Where the bright side of the sunlit surroundings sits for the
@@ -1015,7 +1024,7 @@ script_mod! {
         pixel: fn() {
             // Repeat, like the world shaders: a material `tile` pattern
             // (wood grain, knurling, camo) runs its UVs past 1.
-            let tex = self.tex.sample_repeat(self.v_uv)
+            let tex = self.tex.sample_bias_repeat(self.v_uv, self.lod_ctl.x)
             // Masked decals (stencilled markings, vents, serrations) cut out.
             if self.alpha_mode > 0.5 && tex.w < self.alpha_cutoff { discard() }
             let albedo = self.lin3(tex.xyz) * self.lin3(self.v_vc.xyz)
@@ -1031,12 +1040,12 @@ script_mod! {
                     let o = sign(det)
                     let t = normalize(dp1 * du2.y - dp2 * du1.y) * o
                     let b = normalize(dp2 * du1.x - dp1 * du2.x) * o
-                    let xy = self.normal_map.sample_repeat(self.v_uv).xy * 2.0 - vec2(1.0, 1.0)
+                    let xy = self.normal_map.sample_bias_repeat(self.v_uv, self.lod_ctl.x).xy * 2.0 - vec2(1.0, 1.0)
                     let m = vec3(xy.x, xy.y, sqrt(max(1.0 - dot(xy, xy), 0.0)))
                     n = normalize(t * (m.x * self.normal_scale) + b * (m.y * self.normal_scale) + n * m.z)
                 }
             }
-            let orm = self.orm_map.sample_repeat(self.v_uv)
+            let orm = self.orm_map.sample_bias_repeat(self.v_uv, self.lod_ctl.x)
             let rough = clamp(self.roughness * mix(1.0, orm.y, self.orm_on), 0.04, 1.0)
             let metal = clamp(self.metallic * mix(1.0, orm.z, self.orm_on), 0.0, 1.0)
             let l = normalize(self.light_dir)
@@ -1069,7 +1078,7 @@ script_mod! {
             let smooth3 = 1.0 - rough
             let fr = max(vec3(smooth3, smooth3, smooth3), f0)
             let f_env = f0 + (fr - f0) * self.pow5(1.0 - ndv)
-            let emission = self.lin3(self.emissive_map.sample_repeat(self.v_uv).xyz) * self.emissive * self.glow
+            let emission = self.lin3(self.emissive_map.sample_bias_repeat(self.v_uv, self.lod_ctl.x).xyz) * self.emissive * self.glow
             let pa = vec4(ndv, k, geo_v, a2)
             let dalb = albedo * ((1.0 - metal) * mix(1.0, ao, 0.35) * 0.318309886)
             let lamps = self.lamp(self.lamp_pos_a, self.lamp_color_a.xyz, n, v, f0, dalb, pa)

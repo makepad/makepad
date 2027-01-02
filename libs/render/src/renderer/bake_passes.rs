@@ -986,15 +986,15 @@ impl Renderer {
         slot: usize,
         debug: bool,
     ) {
-        dv.set_uniform(cx, live_id!(csm_debug), &[if debug { 1.0 } else { 0.0 }]);
+        dv.set_uniform(cx, id!(csm_debug), &[if debug { 1.0 } else { 0.0 }]);
         let Some((frame, depth, inv_res)) = binding.as_ref() else {
             dv.set_texture(slot, fallback);
-            dv.set_uniform(cx, live_id!(csm_p), &[0.0, 0.001, 0.0, 0.0]);
+            dv.set_uniform(cx, id!(csm_p), &[0.0, 0.001, 0.0, 0.0]);
             return;
         };
         dv.set_texture(slot, depth);
         if !frame.on {
-            dv.set_uniform(cx, live_id!(csm_p), &[0.0, 0.001, 0.0, 0.0]);
+            dv.set_uniform(cx, id!(csm_p), &[0.0, 0.001, 0.0, 0.0]);
             return;
         }
         let c = &frame.cascades;
@@ -1006,33 +1006,33 @@ impl Renderer {
             db[i] = go;
         }
         let mode = if frame.settled { 2.0 } else { 1.0 };
-        dv.set_uniform(cx, live_id!(csm_p), &[mode, *inv_res, frame.seed, crate::shadow_csm::CSM_CELL_PERIOD as f32]);
-        dv.set_uniform(cx, live_id!(csm_da), &da);
-        dv.set_uniform(cx, live_id!(csm_db), &db);
+        dv.set_uniform(cx, id!(csm_p), &[mode, *inv_res, frame.seed, crate::shadow_csm::CSM_CELL_PERIOD as f32]);
+        dv.set_uniform(cx, id!(csm_da), &da);
+        dv.set_uniform(cx, id!(csm_db), &db);
         dv.set_uniform(
             cx,
-            live_id!(csm_zw),
+            id!(csm_zw),
             &[c[0].z_per_world, c[1].z_per_world, c[2].z_per_world, c[3].z_per_world],
         );
         dv.set_uniform(
             cx,
-            live_id!(csm_texel),
+            id!(csm_texel),
             &[c[0].texel_world, c[1].texel_world, c[2].texel_world, c[3].texel_world],
         );
-        dv.set_uniform(cx, live_id!(csm_gx), &[c[0].grid[0], c[1].grid[0], c[2].grid[0], c[3].grid[0]]);
-        dv.set_uniform(cx, live_id!(csm_gy), &[c[0].grid[1], c[1].grid[1], c[2].grid[1], c[3].grid[1]]);
-        for (i, id) in [live_id!(csm_rect0), live_id!(csm_rect1), live_id!(csm_rect2), live_id!(csm_rect3)].into_iter().enumerate() {
+        dv.set_uniform(cx, id!(csm_gx), &[c[0].grid[0], c[1].grid[0], c[2].grid[0], c[3].grid[0]]);
+        dv.set_uniform(cx, id!(csm_gy), &[c[0].grid[1], c[1].grid[1], c[2].grid[1], c[3].grid[1]]);
+        for (i, id) in [id!(csm_rect0), id!(csm_rect1), id!(csm_rect2), id!(csm_rect3)].into_iter().enumerate() {
             dv.set_uniform(cx, id, &crate::shadow_csm::csm_tile_rect(frame.layout, i));
         }
-        dv.set_uniform(cx, live_id!(csm_pcss), &frame.pcss);
+        dv.set_uniform(cx, id!(csm_pcss), &frame.pcss);
         let play_area = matches!(frame.layout, crate::shadow_csm::CsmLayout::PlayArea(_));
-        dv.set_uniform(cx, live_id!(csm_mover_ctl), &[play_area as u8 as f32, frame.movers as u8 as f32, 0.0, 0.0]);
+        dv.set_uniform(cx, id!(csm_mover_ctl), &[play_area as u8 as f32, frame.movers as u8 as f32, 0.0, 0.0]);
         let rows = |v: Vec4f| [v.x, v.y, v.z, v.w];
         for (i, (rx, ry, rz)) in [
-            (live_id!(csm_rx0), live_id!(csm_ry0), live_id!(csm_rz0)),
-            (live_id!(csm_rx1), live_id!(csm_ry1), live_id!(csm_rz1)),
-            (live_id!(csm_rx2), live_id!(csm_ry2), live_id!(csm_rz2)),
-            (live_id!(csm_rx3), live_id!(csm_ry3), live_id!(csm_rz3)),
+            (id!(csm_rx0), id!(csm_ry0), id!(csm_rz0)),
+            (id!(csm_rx1), id!(csm_ry1), id!(csm_rz1)),
+            (id!(csm_rx2), id!(csm_ry2), id!(csm_rz2)),
+            (id!(csm_rx3), id!(csm_ry3), id!(csm_rz3)),
         ]
         .into_iter()
         .enumerate()

@@ -17,6 +17,21 @@ impl Renderer {
         self.taa.settings()
     }
 
+    /// The pixels the view fills on screen, when the host draws its scene
+    /// smaller (a render scale below 1): the temporal resolve then rebuilds
+    /// the picture at this size, and bloom, tone mapping and the composite run
+    /// at it. Set before [`Renderer::set_pass_camera`]; None, or no larger
+    /// than the scene, resolves at the scene's own size.
+    pub fn set_output_pixels(&mut self, pixels: Option<(usize, usize)>) {
+        self.taa.set_output_pixels(pixels);
+    }
+
+    /// Output pixels per scene pixel along one axis: 1 unless this frame is
+    /// rebuilt at a higher resolution than it is drawn at.
+    pub fn taa_upscale(&self) -> f32 {
+        self.taa.upscale()
+    }
+
     /// Whether frames are folding into a temporal history (the scene
     /// camera jitters).
     pub fn taa_active(&self) -> bool {
@@ -49,7 +64,7 @@ impl Renderer {
         let wanted = match self.taa.settings().mode {
             TaaMode::Off => false,
             TaaMode::On => true,
-            TaaMode::Auto => self.fxaa && self.graphics_tier.budget().temporal_aa,
+            TaaMode::Auto => self.fxaa && self.fx.budget.tier.temporal_aa,
         };
         wanted && self.hdr_output && cx.gpu_info().float_color_targets && self.stage.mode == StageMode::Flat
             && self.csm_fit_projection.is_none() && !cx.xr_display()
@@ -76,7 +91,7 @@ impl Renderer {
     pub(super) fn bind_lens(&self, cx: &Cx, draw: &mut makepad_render_graph::DrawSceneTexture) {
         let meter = self.grade.meter.sanitized();
         let lens = self.grade.lens.sanitized();
-        draw.draw_vars.set_uniform(cx, live_id!(meter_ctl), &[meter.dark_compensation, meter.bright_compensation, 0.0, 0.0]);
+        draw.draw_vars.set_uniform(cx, id!(meter_ctl), &[meter.dark_compensation, meter.bright_compensation, 0.0, 0.0]);
         let grain = if self.hdr_output && self.output_dither { lens.grain } else { 0.0 };
         // The grain moves every frame: with the scene clock when there is
         // one (a replay grains alike), else with the drawing.
@@ -85,6 +100,6 @@ impl Renderer {
             Some(t) if t.is_finite() => (t * 60.0).floor().rem_euclid(64.0),
             _ => (cx.drawing_id() % 64) as f32,
         };
-        draw.draw_vars.set_uniform(cx, live_id!(lens_ctl), &[grain, frame, lens.shutter_gain, 0.0]);
+        draw.draw_vars.set_uniform(cx, id!(lens_ctl), &[grain, frame, lens.shutter_gain, 0.0]);
     }
 }

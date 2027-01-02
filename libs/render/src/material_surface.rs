@@ -1,6 +1,7 @@
 //! Portable material pixels prepared on workers, including explicit mip data.
 use makepad_draw::{ImageBuffer, makepad_platform::{CompressedTextureFormat,Cx,HostBuf,Texture,TextureFormat,TextureUpdated,TextureWrap}};
 use makepad_draw::makepad_platform::thread::{self, TaskPool};
+use crate::renderer::recipes;
 pub use makepad_draw::makepad_platform::CompressedTextureFormat as GpuCompressedFormat;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1020,6 +1021,8 @@ impl StoredMap {
 }
 
 struct PngMap {
+    /// The recipe it is a preview of, which bakes at its own size after the upload.
+    recipe: Option<makepad_texture_recipe::RecipeMap>,
     size: ImageSize,
     memo: (u64, usize, u8),
     store_key: Option<(&'static dyn PreparedTextureStore, u64)>,
@@ -1027,8 +1030,10 @@ struct PngMap {
 
 impl PngMap {
     fn new(bytes: &[u8], size: ImageSize, hash: u64, semantic: PixelSemantic, store_size: Option<ImageSize>, bc5: bool) -> Self {
+        let recipe = recipes::carried(bytes);
         let mut store_key = None;
-        if let Some(target) = store_size.filter(|_| size.0 * size.1 >= COMPRESS_MIN_TEXELS && STORING.with(|s| s.get()) && compressed_texture_target().is_some()) {
+        // A preview is not worth a stored form: the bake replaces it.
+        if let Some(target) = store_size.filter(|_| recipe.is_none() && size.0 * size.1 >= COMPRESS_MIN_TEXELS && STORING.with(|s| s.get()) && compressed_texture_target().is_some()) {
             if let Some(store) = prepared_texture_store() {
                 let mut key = stored_form_key(bytes, semantic, bc5);
                 if target != size {
@@ -1039,7 +1044,7 @@ impl PngMap {
                 store_key = Some((store, key));
             }
         }
-        Self { size, memo: (hash, bytes.len(), semantic as u8), store_key }
+        Self { recipe, size, memo: (hash, bytes.len(), semantic as u8), store_key }
     }
 
     fn lookup(&self, target: ImageSize) -> Option<StoredMap> {
@@ -1049,7 +1054,7 @@ impl PngMap {
 
     fn decoded(&self, bytes: &[u8], semantic: PixelSemantic, level: usize) -> Result<std::sync::Arc<PreparedTexture>, String> {
         prepared_at((self.memo, level), || texture_work(TextureWork::DecodeMip, || {
-            Ok(PreparedTexture::prepare(crate::renderer::decode_model_image(bytes, 4096, level)?, semantic))
+            Ok(recipes::named(PreparedTexture::prepare(crate::renderer::decode_model_image(bytes, 4096, level)?, semantic), self.recipe.as_ref()))
         }))
     }
 }
@@ -1345,7 +1350,7 @@ impl PreparedTexture {
     /// the GPU (another model, another terrain chunk) is shared, not copied.
     pub fn upload_cached(self,cx:&mut Cx,cache:&mut std::collections::HashMap<u64,Texture>)->Texture {
         if let Some(texture)=cache.get(&self.hash){return texture.clone();}
-        let hash=self.hash;let texture=self.upload(cx);cache.insert(hash,texture.clone());texture
+        let hash=self.hash;let texture=self.upload(cx);recipes::want(cx,&texture,hash);cache.insert(hash,texture.clone());texture
     }
     pub fn upload(self,cx:&mut Cx)->Texture {
         use std::sync::atomic::Ordering::Relaxed;
@@ -1569,8 +1574,10 @@ impl SplatKindPlan {
             if crate::texture_pack::is_ktx2(b) { return Err("terrain paint layers are PNG images".into()); }
             ImageSize::read(b, 4096)
         }).transpose()).collect::<Result<Vec<_>, _>>()?;
+        // The first picture's size, a recipe's small preview only among its own kind.
         // A missing or small source keeps this whole array in RGBA.
-        let size = sizes.iter().flatten().copied().next().unwrap_or(ImageSize(1, 1));
+        let full = sources.iter().zip(&sizes).filter(|(b, _)| b.is_some_and(|b| makepad_texture_recipe::RecipeMap::read_from(b).is_none())).find_map(|(_, size)| *size);
+        let size = full.or_else(|| sizes.iter().flatten().copied().next()).unwrap_or(ImageSize(1, 1));
         let store = sizes.iter().all(|s| s.is_some_and(|s| s.0 * s.1 >= COMPRESS_MIN_TEXELS));
         let maps: Vec<_> = sources.iter().zip(sizes).enumerate().map(|(i, (source, dims))| source.zip(dims).map(|(b, dims)| {
             let hash = texture_work(TextureWork::Hash, || image_content_hash(b));
@@ -1611,7 +1618,7 @@ impl SplatKindPlan {
                         let mut out = ImageBuffer::default();
                         out.width = w; out.height = h;
                         out.data = (0..w * h).map(|k| image.data[(k / w) * image.height / h * image.width + (k % w) * image.width / w]).collect();
-                        std::sync::Arc::new(PreparedTexture::prepare(out, semantic(i)))
+                        std::sync::Arc::new(recipes::named(PreparedTexture::prepare(out, semantic(i)), map.recipe.as_ref()))
                     };
                     if let Some((_, key)) = map.store_key.filter(|_| level == 0 && stored.is_none()) {
                         owe(key, &texture, false);
@@ -1626,6 +1633,7 @@ impl SplatKindPlan {
             *remaining = remaining.saturating_sub(texture.bytes());
             layers.push(texture);
         }
+        recipes::name(splat_array_key(&layers), self.maps.iter().map(|map| map.as_ref()?.png.recipe.clone()));
         Ok(layers)
     }
 }
@@ -1648,6 +1656,7 @@ fn upload_array(cx: &mut Cx, prepared: &PreparedTexture, layers: &[std::sync::Ar
         None => Texture::new_with_format(cx, TextureFormat::VecArrayMipBGRAu8_32 { width, height, layers, data: Some(upload.data.clone()), max_level, wrap: TextureWrap::Repeat, updated: TextureUpdated::Full }),
     };
     crate::texture_restore::note(cx, &texture, upload.compressed.is_some(), &stored, k, prepared.hash);
+    recipes::want(cx, &texture, prepared.hash);
     texture
 }
 

@@ -240,27 +240,26 @@ impl SdfRoundedCone {
 
 impl Sdf3 for SdfRoundedCone {
     fn distance(&self, p: Vec3d) -> f64 {
-        let ba = self.b - self.a;
-        let l2 = ba.dot(ba);
-        let rr = self.r1 - self.r2;
-        let a2 = l2 - rr * rr;
-        let il2 = 1.0 / l2;
-
-        let pa = p - self.a;
-        let y = pa.dot(ba);
-        let z = y - l2;
-        let x2 = (pa * l2 - ba * y).length_sq();
-        let y2 = y * y * l2;
-        let z2 = z * z * l2;
-
-        let k = rr.signum() * rr * rr * x2;
-        if k.signum() * (z2 * a2 - k) < 0.0 {
-            return (x2 + z2).sqrt() * il2.sqrt() - self.r2;
+        let (ba, pa) = (self.b - self.a, p - self.a);
+        let h = ba.length();
+        // In the plane of the axis and the point: along the axis from a, and away from it.
+        let y = if h > 0.0 { pa.dot(ba) / h } else { 0.0 };
+        let x = (pa.length_sq() - y * y).max(0.0).sqrt();
+        // One end's ball holds the other's: there is no side between them.
+        if (self.r1 - self.r2).abs() >= h {
+            return if self.r1 >= self.r2 { x.hypot(y) - self.r1 } else { x.hypot(y - h) - self.r2 };
         }
-        if k.signum() * (y2 * a2 - k) < 0.0 {
-            return (x2 + y2).sqrt() * il2.sqrt() - self.r1;
+        // The side leans by the angle whose sine is `lean`.
+        let lean = (self.r1 - self.r2) / h;
+        let up = (1.0 - lean * lean).sqrt();
+        let along = y * up - x * lean;
+        if along < 0.0 {
+            x.hypot(y) - self.r1
+        } else if along > h * up {
+            x.hypot(y - h) - self.r2
+        } else {
+            x * up + y * lean - self.r1
         }
-        ((x2 * a2 * il2).sqrt() + y * rr) * il2.sqrt() - self.r1
     }
 }
 
@@ -499,5 +498,38 @@ impl<S: Sdf3, F: Fn(Vec3d, Vec3d, f64) -> f64> Sdf3 for SdfWarp<S, F> {
     fn distance(&self, p: Vec3d) -> f64 {
         let d = self.inner.distance(p);
         (self.warp_fn)(self.warp_center, p, d)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A rounded cone is what a ball covers that shrinks on its way from one end to the other.
+    #[test]
+    fn a_rounded_cone_is_a_ball_that_slides_and_shrinks() {
+        let (a, b) = (Vec3d::new(1.0, -2.0, 0.5), Vec3d::new(4.0, 1.0, 2.0));
+        for (r1, r2) in [(2.0, 0.5), (0.5, 2.0), (1.0, 1.0), (7.0, 0.5)] {
+            let cone = SdfRoundedCone::new(a, b, r1, r2);
+            for i in 0..125 {
+                let p = Vec3d::new(f64::from(i % 5) * 2.0 - 3.0, f64::from(i / 5 % 5) * 2.0 - 5.0, f64::from(i / 25) * 2.0 - 4.0);
+                let balls = (0..=2000).map(|t| f64::from(t) / 2000.0).map(|t| (p - a - (b - a) * t).length() - r1 - (r2 - r1) * t);
+                let nearest = balls.fold(f64::MAX, f64::min);
+                assert!((cone.distance(p) - nearest).abs() < 1e-5, "{r1} to {r2} at {p:?}: {} for {nearest}", cone.distance(p));
+            }
+        }
+        // On the axis, beyond either end and inside: one ball in the other, touching it from inside, at
+        // one place with it, and neither.
+        for (h, r1, r2) in [(1.0, 5.0, 1.0), (1.0, 1.0, 5.0), (4.0, 5.0, 1.0), (4.0, 1.0, 5.0), (0.0, 5.0, 1.0), (0.0, 1.0, 5.0), (0.0, 2.0, 2.0), (6.0, 5.0, 1.0), (6.0, 1.0, 5.0)] {
+            for axis in [Vec3d::new(1.0, 0.0, 0.0), Vec3d::new(0.0, 1.0, 0.0), Vec3d::new(0.0, 0.0, 1.0)] {
+                let cone = SdfRoundedCone::new(a, a + axis * h, r1, r2);
+                for at in [-10.0, 12.0] {
+                    let nearest = (f64::abs(at) - r1).min(f64::abs(at - h) - r2);
+                    let got = cone.distance(a + axis * at);
+                    assert!((got - nearest).abs() < 1e-12, "{r1} to {r2} over {h} at {at}: {got} for {nearest}");
+                }
+                assert!(cone.distance(a) <= -r1 && cone.distance(a + axis * h) <= -r2);
+            }
+        }
     }
 }

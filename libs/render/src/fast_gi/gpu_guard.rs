@@ -120,7 +120,7 @@ fn render_frame(session: &mut Session, scene: &RefCell<Option<Scene>>, next: &Ce
         }
         if cx.frame_submission_serial() > previous {
             // Scope's host-only offscreen read, on the same GPU queue. On
-            // Vulkan host_window_pixels flushes its copy and waits for the
+            // Vulkan the read flushes its copy and waits for the
             // completion worker, after all earlier frame/readback tickets.
             // This is a synchronization point, not a new logical GI frame.
             eprintln!("GI guard: {frame:?} submitted; reading window, paint {} of {attempts}", attempt + 1);
@@ -144,8 +144,11 @@ fn render_frame(session: &mut Session, scene: &RefCell<Option<Scene>>, next: &Ce
             // Wait for a compiler event, not a succession of 1 ms polls that
             // can spend the entire paint budget before a worker is scheduled.
             // No elapsed-time deadline decides whether this test succeeds.
-            if cx.pipelines_pending() > 0 {
-                eprintln!("GI guard: {frame:?} awaiting {} pipelines", cx.pipelines_pending());
+            // Any thread's signal wakes every session: only an answered pipeline
+            // is worth a paint attempt.
+            let pending = cx.pipelines_pending();
+            if pending > 0 { eprintln!("GI guard: {frame:?} awaiting {pending} pipelines"); }
+            while pending > 0 && cx.pipelines_pending() >= pending {
                 assert!(cx.hal_session_turn(u64::MAX, false), "HAL ended awaiting {frame:?} pipelines");
             }
             // Retain this recording and its batch. Running gi.run again here
@@ -470,7 +473,7 @@ fn check_sleep_frame(cx: &mut Cx, scene: &RefCell<Option<Scene>>, next: &Cell<Op
     assert!(gi.shader_features().0 && gpu.field.texture_id() == field, "{label} receivers lost their field");
     let mut receiver = gpu.gather.quad.draw_vars.clone();
     let shader = receiver.draw_shader_id.expect("gather uses the receiver's field sampler");
-    let slot = cx.draw_shaders[shader.index].mapping.textures.iter().position(|t| t.id == live_id!(gi_field))
+    let slot = cx.draw_shaders[shader.index].mapping.textures.iter().position(|t| t.id == id!(gi_field))
         .expect("the receiver must have a field texture slot");
     receiver.empty_texture(slot);
     gi.bind(cx, &mut receiver);

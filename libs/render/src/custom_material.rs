@@ -9,9 +9,10 @@
 //! host passes the hooks it allows. A vertex hook is shared with the
 //! shadow caster, including the organic deformation helpers.
 use makepad_draw::*;
-use makepad_draw::makepad_platform::makepad_script::makepad_shader::ReturnComponent;
+use makepad_draw::makepad_platform::makepad_script::{makepad_shader::ReturnComponent, script_eval};
 use makepad_render_material::{self as material, builtin, Builtin, HookMask, HookSet, MaterialDesc, MaterialError, ShadowVariant, VariantPlan};
 use makepad_scene::{BaseKind, Blend};
+use crate::portals::{Glazing, RoomTexture, LEAST_PANE};
 use crate::renderer::variants::{self, Features};
 use crate::gpu_lightmap::TracedSunBatch;
 use crate::shaders::{DrawLmSunDepthCutout, DrawScenePbr, DrawTracedSun};
@@ -28,12 +29,12 @@ pub struct DrawSceneCustom {
 impl DrawSceneCustom {
     /// Set the material's four keyable floats (`self.params` in the hooks).
     pub fn set_params(&mut self, cx: &Cx, params: Vec4f) {
-        self.pbr.skinned.draw_vars.set_uniform(cx, live_id!(params), &[params.x, params.y, params.z, params.w]);
+        self.pbr.skinned.draw_vars.set_uniform(cx, id!(params), &[params.x, params.y, params.z, params.w]);
     }
 
     /// The material's four keyable floats as last set.
     pub fn params(&self, cx: &Cx) -> Vec4f {
-        let p = self.pbr.skinned.uniform_value(cx, live_id!(params));
+        let p = self.pbr.skinned.uniform_value(cx, id!(params));
         vec4(p[0], p[1], p[2], p[3])
     }
 }
@@ -91,7 +92,7 @@ script_mod! {
             if fade <= 0.0 || nv < 0.14 || abs(area) < 0.00000001 { return self.v_uv }
             let grad_u = (cross(dy, n) * du1.x + cross(n, dx) * du2.x) / area
             let grad_v = (cross(dy, n) * du1.y + cross(n, dx) * du2.y) / area
-            let height = self.tex.sample_grad_repeat(self.v_uv, du1, du2).w
+            let height = self.tex.sample_grad_repeat(self.v_uv, du1 * self.lod_ctl.y, du2 * self.lod_ctl.y).w
             let ray = (view - n * nv) * ((height - 0.5) * relief * fade / max(nv, 0.45))
             return self.v_uv + vec2(dot(ray, grad_u), dot(ray, grad_v))
         }
@@ -106,16 +107,16 @@ script_mod! {
             let uv = self.layer_uv()
             let du1 = dFdx(self.v_uv)
             let du2 = dFdy(self.v_uv)
-            let plain = self.tex.sample_grad_repeat(uv, du1, du2)
+            let plain = self.tex.sample_grad_repeat(uv, du1 * self.lod_ctl.y, du2 * self.lod_ctl.y)
             let hex = self.layer_hex(du1, du2)
             if hex <= 0.0 { return plain }
             let st = uv * 3.4641016
             let c0 = self.splat_hex_corner(st, 0.0)
             let c1 = self.splat_hex_corner(st, 1.0)
             let c2 = self.splat_hex_corner(st, 2.0)
-            let t0 = self.tex.sample_grad_repeat(self.splat_hex_uv(c0, uv), du1, du2)
-            let t1 = self.tex.sample_grad_repeat(self.splat_hex_uv(c1, uv), du1, du2)
-            let t2 = self.tex.sample_grad_repeat(self.splat_hex_uv(c2, uv), du1, du2)
+            let t0 = self.tex.sample_grad_repeat(self.splat_hex_uv(c0, uv), du1 * self.lod_ctl.y, du2 * self.lod_ctl.y)
+            let t1 = self.tex.sample_grad_repeat(self.splat_hex_uv(c1, uv), du1 * self.lod_ctl.y, du2 * self.lod_ctl.y)
+            let t2 = self.tex.sample_grad_repeat(self.splat_hex_uv(c2, uv), du1 * self.lod_ctl.y, du2 * self.lod_ctl.y)
             let w = self.splat_hex_weights(vec3(c0.z, c1.z, c2.z), vec3(t0.w, t1.w, t2.w))
             return mix(plain, t0 * w.x + t1 * w.y + t2 * w.z, hex)
         }
@@ -161,11 +162,11 @@ script_mod! {
         }
 
         normal_texel: fn() -> vec4 {
-            if self.layer_on.x < 0.5 { return self.normal_map.sample_repeat(self.v_uv) }
+            if self.layer_on.x < 0.5 { return self.normal_map.sample_bias_repeat(self.v_uv, self.lod_ctl.x) }
             let uv = self.layer_uv()
             let du1 = dFdx(self.v_uv)
             let du2 = dFdy(self.v_uv)
-            var t = self.normal_map.sample_grad_repeat(uv, du1, du2)
+            var t = self.normal_map.sample_grad_repeat(uv, du1 * self.lod_ctl.y, du2 * self.lod_ctl.y)
             let hex = self.layer_hex(du1, du2)
             if hex > 0.0 {
                 let st = uv * 3.4641016
@@ -173,9 +174,9 @@ script_mod! {
                 let c1 = self.splat_hex_corner(st, 1.0)
                 let c2 = self.splat_hex_corner(st, 2.0)
                 let w = self.splat_hex_weights(vec3(c0.z, c1.z, c2.z), vec3(0.5, 0.5, 0.5))
-                let tiled = self.normal_map.sample_grad_repeat(self.splat_hex_uv(c0, uv), du1, du2) * w.x
-                    + self.normal_map.sample_grad_repeat(self.splat_hex_uv(c1, uv), du1, du2) * w.y
-                    + self.normal_map.sample_grad_repeat(self.splat_hex_uv(c2, uv), du1, du2) * w.z
+                let tiled = self.normal_map.sample_grad_repeat(self.splat_hex_uv(c0, uv), du1 * self.lod_ctl.y, du2 * self.lod_ctl.y) * w.x
+                    + self.normal_map.sample_grad_repeat(self.splat_hex_uv(c1, uv), du1 * self.lod_ctl.y, du2 * self.lod_ctl.y) * w.y
+                    + self.normal_map.sample_grad_repeat(self.splat_hex_uv(c2, uv), du1 * self.lod_ctl.y, du2 * self.lod_ctl.y) * w.z
                 t = mix(t, tiled, hex)
             }
             if self.layer_surface.z > 0.0 {
@@ -186,8 +187,8 @@ script_mod! {
         }
 
         orm_texel: fn() -> vec4 {
-            if self.layer_on.x < 0.5 { return self.orm_map.sample_repeat(self.v_uv) }
-            return self.orm_map.sample_grad_repeat(self.layer_uv(), dFdx(self.v_uv), dFdy(self.v_uv))
+            if self.layer_on.x < 0.5 { return self.orm_map.sample_bias_repeat(self.v_uv, self.lod_ctl.x) }
+            return self.orm_map.sample_grad_repeat(self.layer_uv(), dFdx(self.v_uv) * self.lod_ctl.y, dFdy(self.v_uv) * self.lod_ctl.y)
         }
     }
 
@@ -205,6 +206,7 @@ script_mod! {
         ..mod.draw.DrawScenePbr,
         ..mod.draw.SceneOrganic,
         ..mod.draw.SceneInterior,
+        ..mod.draw.SceneGlazed,
         mat_ibl_meta: mod.draw.mat_ibl_meta
         mat_ibl_dir: mod.draw.mat_ibl_dir
         mat_ibl_level: mod.draw.mat_ibl_level
@@ -274,17 +276,17 @@ script_mod! {
         emissive_map: texture_2d_array(float)
         mesh_emission_at: fn(uv: vec2) -> vec3 { return self.emissive }
         mat_picture: fn(p: vec3, dx: vec2, dy: vec2) -> vec4 {
-            return self.emissive_map.sample_grad_repeat(p, dx, dy)
+            return self.emissive_map.sample_grad_repeat(p, dx * self.lod_ctl.y, dy * self.lod_ctl.y)
         }
         mat_picture_colour: fn(p: vec3, dx: vec2, dy: vec2) -> vec4 {
-            let t = self.emissive_map.sample_grad_repeat(p, dx, dy)
+            let t = self.emissive_map.sample_grad_repeat(p, dx * self.lod_ctl.y, dy * self.lod_ctl.y)
             return vec4(self.to_scene(t.xyz), t.w)
         }
         // The same at the pixel's own footprint, which hardware reads faster
         // than one spelt out.
-        mat_picture_here: fn(p: vec3) -> vec4 { return self.emissive_map.sample_repeat(p) }
+        mat_picture_here: fn(p: vec3) -> vec4 { return self.emissive_map.sample_bias_repeat(p, self.lod_ctl.x) }
         mat_picture_colour_here: fn(p: vec3) -> vec4 {
-            let t = self.emissive_map.sample_repeat(p)
+            let t = self.emissive_map.sample_bias_repeat(p, self.lod_ctl.x)
             return vec4(self.to_scene(t.xyz), t.w)
         }
     }
@@ -381,7 +383,7 @@ pub fn register(vm: &mut ScriptVm) -> ScriptValue {
 /// registration again (the scene shaders too where it registered them), so
 /// the materials it builds after an edit build on the edited shaders.
 fn keep_for_reload(vm: &mut ScriptVm, scene: bool) {
-    vm.keep_for_reload(live_id!(render_materials), move |vm| {
+    vm.keep_for_reload(id!(render_materials), move |vm| {
         register_with(vm, scene);
     });
 }
@@ -540,7 +542,7 @@ impl TracedSurfaceRecipe {
 
     pub(crate) fn wants_volume(&self) -> bool {
         self.is_volume()
-            || self.textures.iter().any(|(name, _)| *name == live_id!(trace_volume) || *name == live_id!(trace_coarse))
+            || self.textures.iter().any(|(name, _)| *name == id!(trace_volume) || *name == id!(trace_coarse))
     }
 
     fn build_in_vm<T>(&self, cx: &mut Cx, mut build: impl FnMut(&mut ScriptVm) -> T) -> Option<T> {
@@ -571,8 +573,8 @@ impl TracedSurfaceRecipe {
 
     pub fn set_hook(&mut self, vm: &mut ScriptVm, name: LiveId, function: ScriptObject) -> Result<(), String> {
         let allowed = [
-            live_id!(traced_point), live_id!(traced_scale), live_id!(traced_min), live_id!(traced_max),
-            live_id!(traced_hit), live_id!(traced_base), live_id!(traced_mr), live_id!(traced_emission),
+            id!(traced_point), id!(traced_scale), id!(traced_min), id!(traced_max),
+            id!(traced_hit), id!(traced_base), id!(traced_mr), id!(traced_emission),
         ];
         if !allowed.contains(&name) || !vm.is_fn(function) {
             return Err(format!("invalid traced surface hook {name}"));
@@ -609,8 +611,8 @@ impl TracedSurfaceRecipe {
     fn scene_draw(&self, vm: &mut ScriptVm, features: Features, inside: bool) -> Result<Box<DrawScenePbr>, TracedDrawError> {
         if self.is_volume() {
             for (name, missing, wrong_type) in [
-                (live_id!(trace_volume), "missing traced texture binding trace_volume", "trace_volume must be a sampled 3D texture"),
-                (live_id!(trace_coarse), "missing traced texture binding trace_coarse", "trace_coarse must be a sampled 3D texture"),
+                (id!(trace_volume), "missing traced texture binding trace_volume", "trace_volume must be a sampled 3D texture"),
+                (id!(trace_coarse), "missing traced texture binding trace_coarse", "trace_coarse must be a sampled 3D texture"),
             ] {
                 let (_, tex) = self.textures.iter().find(|(id, _)| *id == name)
                     .ok_or(TracedDrawError::VolumeBinding(missing))?;
@@ -618,7 +620,7 @@ impl TracedSurfaceRecipe {
                     return Err(TracedDrawError::VolumeBinding(wrong_type));
                 }
             }
-            if !self.textures.iter().any(|(id, _)| *id == live_id!(trace_palette)) {
+            if !self.textures.iter().any(|(id, _)| *id == id!(trace_palette)) {
                 return Err("missing traced texture binding trace_palette".to_owned().into());
             }
         }
@@ -631,14 +633,14 @@ impl TracedSurfaceRecipe {
             .unwrap_or_else(|| "traced scene shader did not compile".to_owned()))?;
         Self::bind_textures(vm.cx(), vars, id, &self.textures)?;
         self.set_tile_uniforms(vm.cx(), vars);
-        vars.set_uniform(vm.cx(), live_id!(voxel_ao_strength), &[self.voxel_ao_strength]);
+        vars.set_uniform(vm.cx(), id!(voxel_ao_strength), &[self.voxel_ao_strength]);
         Ok(draw)
     }
 
     fn set_tile_uniforms(&self, cx: &Cx, vars: &mut DrawVars) {
         if let Some(scale) = self.tile_cells_per_unit {
-            vars.set_uniform(cx, live_id!(trace_cells_per_unit), &[scale]);
-            vars.set_uniform(cx, live_id!(trace_tile_steps), &[(3 * self.volume_tile_cells) as f32]);
+            vars.set_uniform(cx, id!(trace_cells_per_unit), &[scale]);
+            vars.set_uniform(cx, id!(trace_tile_steps), &[(3 * self.volume_tile_cells) as f32]);
         }
     }
 
@@ -650,8 +652,8 @@ impl TracedSurfaceRecipe {
             if matches.next().is_some() { return Err(duplicate); }
             Ok(index)
         };
-        let volume = find(live_id!(trace_volume), "missing traced texture binding trace_volume", DUPLICATE_TRACE_VOLUME)?;
-        let coarse = find(live_id!(trace_coarse), "missing traced texture binding trace_coarse", DUPLICATE_TRACE_COARSE)?;
+        let volume = find(id!(trace_volume), "missing traced texture binding trace_volume", DUPLICATE_TRACE_VOLUME)?;
+        let coarse = find(id!(trace_coarse), "missing traced texture binding trace_coarse", DUPLICATE_TRACE_COARSE)?;
         Ok([volume, coarse])
     }
 
@@ -680,10 +682,10 @@ impl TracedSurfaceRecipe {
                 .ok_or_else(|| format!("surface pass has no texture slot for {name}"))?;
             if textures[..i].iter().any(|(other, _)| other == name) {
                 // Outside can find the duplicate before Sun checks its binding.
-                if *name == live_id!(trace_volume) {
+                if *name == id!(trace_volume) {
                     return Err(TracedDrawError::VolumeBinding(DUPLICATE_TRACE_VOLUME));
                 }
-                if *name == live_id!(trace_coarse) {
+                if *name == id!(trace_coarse) {
                     return Err(TracedDrawError::VolumeBinding(DUPLICATE_TRACE_COARSE));
                 }
                 return Err(format!("duplicate traced texture binding {name}").into());
@@ -898,7 +900,7 @@ impl TracedProgram {
             match has_volume_format(tex.get_format(cx)) {
                 Ok(true) => {}
                 Ok(false) => pending = true,
-                Err(()) => return Err(TracedDrawError::VolumeBinding(if *name == live_id!(trace_coarse) {
+                Err(()) => return Err(TracedDrawError::VolumeBinding(if *name == id!(trace_coarse) {
                     "trace_coarse must be a sampled 3D texture"
                 } else {
                     "trace_volume must be a sampled 3D texture"
@@ -962,7 +964,7 @@ impl TracedProgram {
                 },
             };
             let vars = &mut draw.skinned.draw_vars;
-            vars.set_uniform(cx, live_id!(trace_inv_viewport), &scene.viewport_pixels.map(|n| 1.0 / n.max(1) as f32));
+            vars.set_uniform(cx, id!(trace_inv_viewport), &scene.viewport_pixels.map(|n| 1.0 / n.max(1) as f32));
             self.passes.set_shader(pass, vars.draw_shader_id.unwrap());
         }
         if self.passes.sun_failure.is_none() {
@@ -1032,7 +1034,7 @@ impl TracedProgram {
         }
         recipe.voxel_ao_strength = clamped;
         for draw in self.outside.values_mut().chain(self.inside.values_mut()) {
-            draw.skinned.draw_vars.set_uniform(cx, live_id!(voxel_ao_strength), &[clamped]);
+            draw.skinned.draw_vars.set_uniform(cx, id!(voxel_ao_strength), &[clamped]);
         }
         self.serial = next_traced_serial();
         true
@@ -1082,25 +1084,17 @@ pub struct MaterialInputs {
     /// Name, and whether it holds data rather than colour, in layer order.
     pub pictures: Vec<(String, bool)>,
     pub uniforms: Vec<MaterialUniform>,
-    /// Texels per side of the picture array; `rooms` pictures below read it.
-    pub rooms: Option<RoomAtlas>,
+    /// Glass with furnished rooms behind it; its `layers` name two of the
+    /// pictures. It lights the surface (`mat_glazed`) where the author's
+    /// `lighting` hook does not.
+    pub glazing: Option<Glazing>,
     /// `mat_reflection` reads the scene as captured from the world's
     /// declared places (scene_captures.rs), the sky until they are drawn.
     pub captures: bool,
 }
 
-/// Pictures of furnished rooms for `mat_rooms` (render-material's
-/// SceneInterior): the first colour layer, the first depth layer, and how
-/// many rooms they hold, two to a colour layer and six to a depth layer.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct RoomAtlas {
-    pub colour: usize,
-    pub depth: usize,
-    pub rooms: usize,
-}
-
 impl MaterialInputs {
-    pub fn is_empty(&self) -> bool { self.pictures.is_empty() && self.uniforms.is_empty() && !self.captures }
+    pub fn is_empty(&self) -> bool { self.pictures.is_empty() && self.uniforms.is_empty() && self.glazing.is_none() && !self.captures }
 
     fn check_name(name: &str) -> Result<(), MaterialError> {
         let ident = name.starts_with(|c: char| c.is_ascii_lowercase()) && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
@@ -1123,8 +1117,12 @@ impl MaterialInputs {
                 tex_{name}_at: fn(uv: vec2, dx: vec2, dy: vec2) -> vec4 {{ return self.{read}(vec3(uv.x, uv.y, {layer}.0), dx, dy) }}\n");
             names.extend([format!("tex_{name}"), format!("tex_{name}_at")]);
         }
-        if let Some(r) = self.rooms {
-            let _ = write!(code, "mat_room_layers: fn() -> vec3 {{ return vec3({}.0, {}.0, {}.0) }}\n", r.colour, r.depth, r.rooms);
+        if let Some(g) = &self.glazing {
+            if !g.finite() { return Err(MaterialError::new("glazing takes finite numbers, and rooms wider and higher than 0")); }
+            let _ = write!(code, "glaze_pane: fn() -> vec4 {{ return vec4(max(self.params.x, {LEAST_PANE:?}), self.params.y, self.params.z, self.params.w) }}\n\
+                glaze_room: fn() -> vec4 {{ return {} }}\nglaze_glass: fn() -> vec4 {{ return {} }}\nglaze_wear: fn() -> vec4 {{ return {} }}\n\
+                glaze_layers: fn() -> vec3 {{ return vec3({}.0, {}.0, {}.0) }}\n",
+                vec4_literal(g.room()), vec4_literal(g.glass()), vec4_literal(g.wear()), g.layers[0], g.layers[1], usize::from(g.kits > 0));
         }
         for uniform in &self.uniforms {
             Self::check_name(&uniform.name)?;
@@ -1144,7 +1142,9 @@ impl MaterialInputs {
                 return Err(MaterialError::new(format!("`{name}` is already taken on the material lane; give the picture or uniform another name")));
             }
         }
-        if self.rooms.is_some() { names.push("mat_room_layers".into()); }
+        if self.glazing.is_some() {
+            names.extend(["glaze_pane", "glaze_room", "glaze_glass", "glaze_wear", "glaze_layers"].map(String::from));
+        }
         let file = format!("material-inputs://{:016x}", LiveId::from_str(&code).0);
         let value = vm.eval_transient(ScriptMod::new("", "", &file, 0, 0, &code, &[]));
         let members = value.as_object().ok_or_else(|| MaterialError::new("the material's pictures and uniforms did not evaluate"))?;
@@ -1155,6 +1155,8 @@ impl MaterialInputs {
         }).collect()
     }
 }
+
+fn vec4_literal(v: [f32; 4]) -> String { format!("vec4({:?}, {:?}, {:?}, {:?})", v[0], v[1], v[2], v[3]) }
 
 /// How a material was built: what builds it again on the lanes' defaults as
 /// they are after a live edit (`CustomMaterial::rebuild`). The objects it
@@ -1222,6 +1224,10 @@ pub struct CustomMaterial {
     /// pictures draws once its host has set it.
     pub pictures: Option<Texture>,
     pub(crate) wants_pictures: bool,
+    /// Its glass, and the atlas its near rooms are traced in, once the host
+    /// has set it.
+    pub(crate) glazing: Option<Glazing>,
+    pub(crate) rooms: Option<RoomTexture>,
     /// Its reflections read the scene captures, on `detail_map`.
     pub(crate) captures: bool,
     /// Problems that did not stop the colour program (a caster that did not
@@ -1263,6 +1269,8 @@ impl CustomMaterial {
             texture: None,
             pictures: None,
             wants_pictures: false,
+            glazing: None,
+            rooms: None,
             captures: false,
             warnings: Vec::new(),
             failure: None,
@@ -1291,6 +1299,10 @@ impl CustomMaterial {
         self.failure.as_deref()
     }
 
+    /// Whether copies cannot share a draw or the model's own bounds: it
+    /// moves points, or its rooms start at each copy's place.
+    pub(crate) fn draws_apart(&self) -> bool { self.bounds_pad > 0.0 || self.glazing.is_some() }
+
     /// Whether every picture the program samples is on hand.
     pub fn pictures_ready(&self) -> bool { !self.wants_pictures || self.pictures.is_some() }
 
@@ -1309,7 +1321,7 @@ impl CustomMaterial {
     /// The blend the colour draw is set to (0 opaque, 1 mask, 2 over): a
     /// uniform of the lane, read back from the draw.
     pub fn alpha_mode(&self, cx: &Cx) -> f32 {
-        self.draw.pbr.skinned.uniform_value(cx, live_id!(alpha_mode))[0]
+        self.draw.pbr.skinned.uniform_value(cx, id!(alpha_mode))[0]
     }
 
     /// Whether no draw of this material cuts a pixel (no hook can discard,
@@ -1403,6 +1415,7 @@ impl CustomMaterial {
             m.draw.set_params(cx, params);
             m.texture = self.texture.clone();
             m.pictures = self.pictures.clone();
+            m.rooms = self.rooms.clone();
             m.host_vm = self.host_vm.clone();
             m
         }))
@@ -1449,8 +1462,7 @@ impl DrawSceneCustom {
     /// A custom lighting hook can call `mat_interior` directly to control
     /// the size and frequency of the windows.
     pub fn interior(vm: &mut ScriptVm, desc: &MaterialDesc, hooks: &HookSet, params: Vec4f, inputs: &MaterialInputs) -> Result<CustomMaterial, MaterialError> {
-        use makepad_draw::makepad_platform::makepad_script::script_eval;
-        if hooks.has(material::Hook::Lighting) {
+        if hooks.has(material::Hook::Lighting) || inputs.glazing.is_some() {
             return Err(MaterialError::new("an interior owns the lighting hook"));
         }
         register(vm);
@@ -1473,6 +1485,20 @@ impl DrawSceneCustom {
             return Err(MaterialError::new("the model lane draws Opaque, Mask and Over materials; Add, Multiply and Screen blend on the line and point lanes"));
         }
         register(vm);
+        let mut glazed = None;
+        if inputs.glazing.is_some() {
+            // The portal pass draws the same mesh again, where the scene's depth holds it.
+            if hooks.has(material::Hook::Vertex) || desc.blend != Blend::Opaque {
+                return Err(MaterialError::new("glazing takes an opaque material without a vertex hook"));
+            }
+            if !hooks.has(material::Hook::Lighting) {
+                let lighting = script_eval!(vm, { mod.draw.mat_glazed_lighting }).as_object()
+                    .ok_or_else(|| MaterialError::new("missing glazed lighting"))?;
+                glazed = Some(hooks.clone().with(material::Hook::Lighting, lighting));
+            }
+        }
+        let author = hooks;
+        let hooks = glazed.as_ref().unwrap_or(author);
         let plan = material::plan(desc, hooks)?;
         let base = match inputs.pictures.is_empty() {
             true => vm.heap().type_default_for_id(Self::script_type_id_static()),
@@ -1512,12 +1538,12 @@ impl DrawSceneCustom {
         };
         let surface_alpha = if hooks.has(material::Hook::Surface) {
             let alpha = draw.draw_vars.draw_shader_id.and_then(|shader| {
-                let facts = vm.cx().draw_shader_return_facts(shader, live_id!(surface))?;
+                let facts = vm.cx().draw_shader_return_facts(shader, id!(surface))?;
                 (facts.len == 4).then_some(facts.components[3])
             });
             match alpha {
                 Some(ReturnComponent::Const(1.0)) => SurfaceAlpha::One,
-                Some(ReturnComponent::Param { name, component: 3 }) if name == live_id!(base) => {
+                Some(ReturnComponent::Param { name, component: 3 }) if name == id!(base) => {
                     SurfaceAlpha::Base
                 }
                 _ => SurfaceAlpha::Unproven,
@@ -1532,11 +1558,11 @@ impl DrawSceneCustom {
         };
         match desc.blend {
             Blend::Mask { cutoff } => {
-                draw.pbr.skinned.draw_vars.set_uniform(vm.cx(), live_id!(alpha_mode), &[1.0]);
-                draw.pbr.skinned.draw_vars.set_uniform(vm.cx(), live_id!(alpha_cutoff), &[cutoff]);
+                draw.pbr.skinned.draw_vars.set_uniform(vm.cx(), id!(alpha_mode), &[1.0]);
+                draw.pbr.skinned.draw_vars.set_uniform(vm.cx(), id!(alpha_cutoff), &[cutoff]);
             }
             Blend::Over => {
-                draw.pbr.skinned.draw_vars.set_uniform(vm.cx(), live_id!(alpha_mode), &[2.0]);
+                draw.pbr.skinned.draw_vars.set_uniform(vm.cx(), id!(alpha_mode), &[2.0]);
                 draw.draw_vars.options.alpha_blend = true;
                 draw.draw_vars.options.depth_write = false;
             }
@@ -1559,10 +1585,10 @@ impl DrawSceneCustom {
         // An ordinary hook can read the map for just one lobe without
         // replacing the fill, the base reflection or any other material.
         let ibl = plan.builtins.contains(&Builtin::Ibl)
-            || draw.draw_vars.uniform_range(vm.cx(), live_id!(ibl_ctl)).is_some();
+            || draw.draw_vars.uniform_range(vm.cx(), id!(ibl_ctl)).is_some();
         let program = vm.new_object_ref(obj);
         let keep = hooks.iter().map(|(_, f)| f).chain(helpers.iter().map(|(_, f)| *f)).map(|f| vm.new_object_ref(f)).collect();
-        let recipe = Recipe::Hooks { desc: *desc, hooks: hooks.clone(), mask, params, inputs: inputs.clone(), helpers: helpers.to_vec(), _keep: keep };
+        let recipe = Recipe::Hooks { desc: *desc, hooks: author.clone(), mask, params, inputs: inputs.clone(), helpers: helpers.to_vec(), _keep: keep };
         Ok(CustomMaterial {
             blend: desc.blend,
             surface_alpha,
@@ -1570,6 +1596,7 @@ impl DrawSceneCustom {
             shadow,
             cutoff,
             wants_pictures: !inputs.pictures.is_empty(),
+            glazing: inputs.glazing,
             captures: inputs.captures,
             bounds_pad: hooks.bounds_pad,
             warnings,
@@ -1637,13 +1664,13 @@ impl DrawSceneCustom {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use makepad_draw::makepad_platform::makepad_script::script_eval;
     use makepad_render_material::{frontend_errors_for, Hook, ShaderBackend};
     use makepad_scene::LightingModel;
 
-    fn with_vm(f: impl FnOnce(&mut ScriptVm)) {
+    pub(crate) fn with_vm(f: impl FnOnce(&mut ScriptVm)) {
         let mut cx = Cx::new(Box::new(|_, _| {}));
         cx.with_vm(|vm| {
             vm.capture_errors();
@@ -1761,7 +1788,7 @@ mod tests {
         let features = Features::default();
         let scene = TracedScene::new(&cx, pass.draw_pass_id(), features, false, None);
         let mut volume = TracedSurfaceRecipe::volume(0.1, 4);
-        volume.textures = [live_id!(trace_volume), live_id!(trace_coarse), live_id!(trace_palette)]
+        volume.textures = [id!(trace_volume), id!(trace_coarse), id!(trace_palette)]
             .map(|name| (name, Texture::new_with_format(&mut cx, TextureFormat::Unknown))).into();
         for (name, recipe) in [("volume", volume), ("analytic", TracedSurfaceRecipe::default())] {
             for support in [Ok(()), Err(TRACED_WEBGL_FAILURE)] {
@@ -1791,7 +1818,7 @@ mod tests {
             let mut recipe = TracedSurfaceRecipe::volume(0.1, 64);
             // Distinct handles before the recording Cx's device handshake. The two
             // passes resolve names in different layouts, independently of recipe order.
-            recipe.textures = [live_id!(trace_coarse), live_id!(trace_palette), live_id!(trace_volume)]
+            recipe.textures = [id!(trace_coarse), id!(trace_palette), id!(trace_volume)]
                 .map(|id| (id, Texture::new_with_format(vm.cx_mut(), TextureFormat::Unknown))).into();
             let features = Features { clip: true, reflections: true, gi: true, gi_screen: true, gi_debug: true,
                 csm: true, csm_debug: true, cluster: true, local_shadows: true, ..Default::default() };
@@ -1830,8 +1857,8 @@ mod tests {
                     update.contains("l_cached = l_block;"), "reuse the byte until any block coordinate changes");
             };
             let check_uniforms = |vm: &mut ScriptVm, vars: &DrawVars, steps| {
-                for (name, expected) in [(live_id!(trace_cells_per_unit), 10.0), (live_id!(trace_tile_steps), steps),
-                    (live_id!(trace_coarse_only), 0.0)] {
+                for (name, expected) in [(id!(trace_cells_per_unit), 10.0), (id!(trace_tile_steps), steps),
+                    (id!(trace_coarse_only), 0.0)] {
                     let mut value = [f32::NAN];
                     vars.get_uniform(vm.cx_mut(), name, &mut value);
                     assert_eq!(value, [expected], "volume uniform {name}");
@@ -1891,7 +1918,7 @@ mod tests {
                 let vars = &draw.skinned.draw_vars;
                 check_uniforms(vm, vars, 192.0);
                 let mut strength = [f32::NAN];
-                vars.get_uniform(vm.cx_mut(), live_id!(voxel_ao_strength), &mut strength);
+                vars.get_uniform(vm.cx_mut(), id!(voxel_ao_strength), &mut strength);
                 assert_eq!(strength, [1.0], "{name}: volume AO is enabled by default");
                 crate::shaders::check_vertex_input_budget(vm.cx(), vars, name);
                 let slots = &vm.cx().draw_shaders[vars.draw_shader_id.unwrap().index].mapping.textures;
@@ -1927,7 +1954,7 @@ mod tests {
             crate::shaders::check_vertex_input_budget(vm.cx(), &draw.draw_vars, "volume Sun");
             let slots = &vm.cx().draw_shaders[draw.draw_vars.draw_shader_id.unwrap().index].mapping.textures;
             assert_eq!(slots.len(), 2, "Sun uses only the material and coarse volumes");
-            for (name, texture) in recipe.textures.iter().filter(|(name, _)| *name != live_id!(trace_palette)) {
+            for (name, texture) in recipe.textures.iter().filter(|(name, _)| *name != id!(trace_palette)) {
                 let slot = slots.iter().position(|s| s.id == *name).expect("Sun volume slot");
                 assert_eq!(draw.draw_vars.texture_slots[slot].as_ref().unwrap().texture_id(), texture.texture_id(), "Sun {name}");
             }
@@ -1939,7 +1966,7 @@ mod tests {
             let small_sun = small.build_sun_draw(vm, small.sun_bindings().unwrap()).expect("32-cell Sun");
             check_uniforms(vm, &small_scene.skinned.draw_vars, 96.0);
             let mut strength = [f32::NAN];
-            small_scene.skinned.draw_vars.get_uniform(vm.cx_mut(), live_id!(voxel_ao_strength), &mut strength);
+            small_scene.skinned.draw_vars.get_uniform(vm.cx_mut(), id!(voxel_ao_strength), &mut strength);
             assert_eq!(strength, [0.0], "the scene can disable voxel AO");
             check_uniforms(vm, &small_sun.draw_vars, 96.0);
 
@@ -1981,8 +2008,8 @@ mod tests {
             // Keep the other page pending. Sun checks material first, so the
             // first case must find the invalid coarse page past a pending material.
             for (name, expected) in [
-                (live_id!(trace_coarse), "trace_coarse must be a sampled 3D texture"),
-                (live_id!(trace_volume), "trace_volume must be a sampled 3D texture"),
+                (id!(trace_coarse), "trace_coarse must be a sampled 3D texture"),
+                (id!(trace_volume), "trace_volume must be a sampled 3D texture"),
             ] {
                 let (_, page) = recipe.textures.iter().find(|(id, _)| *id == name).unwrap();
                 *page.get_format(vm.cx_mut()) = TextureFormat::VecBGRAu8_32 {
@@ -2193,18 +2220,18 @@ mod tests {
         with_vm(|vm| {
             let obj = spec(vm, "test://pictures.splash", "surface: fn(base: vec4) -> vec4 { return vec4(base.xyz * self.tex_grime(self.mat_uv()).xyz * self.dirt.x, 1.0) }\n\
                 metal_rough: fn(mr: vec2) -> vec2 { return vec2(mr.x, mr.y * self.tex_wear_at(self.mat_uv(), vec2(0.1, 0.0), vec2(0.0, 0.1)).x * self.gloss) }\n\
-                lighting: fn(direct: vec3, ambient: vec3) -> vec3 { return self.mat_facade(direct + ambient, vec4(1.5, 4.0, 6.0, 9.0), vec4(0.05, 0.9, 3.9, 0.004), vec4(0.8, 0.08, 0.5, 1.0)) }");
+                lighting: fn(direct: vec3, ambient: vec3) -> vec3 { return self.mat_glazed(direct + ambient) }");
             let hooks = HookSet::from_spec(vm, obj, HookMask::ALL).unwrap();
             let inputs = MaterialInputs {
                 pictures: vec![("grime".into(), false), ("wear".into(), true), ("room_a".into(), false), ("room_depth".into(), true)],
                 uniforms: vec![MaterialUniform { name: "dirt".into(), value: vec![0.5, 0.25] }, MaterialUniform { name: "gloss".into(), value: vec![0.75] }],
-                rooms: Some(RoomAtlas { colour: 2, depth: 3, rooms: 2 }),
+                glazing: Some(Glazing { kits: 2, layers: [2, 3], ..Default::default() }),
                 captures: false,
             };
             let build = |vm: &mut ScriptVm, inputs: &MaterialInputs| DrawSceneCustom::build_inputs(vm, &MaterialDesc::default(), &hooks, HookMask::ALL, Vec4f::default(), inputs, &[]);
             let m = build(vm, &inputs).unwrap_or_else(|e| panic!("{e}: {:?}", vm.take_errors()));
             assert!(!m.pictures_ready(), "it waits for its array");
-            assert_eq!(m.draw.pbr.skinned.uniform_value(vm.cx(), live_id!(gloss))[0], 0.75);
+            assert_eq!(m.draw.pbr.skinned.uniform_value(vm.cx(), id!(gloss))[0], 0.75);
             // Captured scenes take the free detail slot under one sampler too.
             let captured = build(vm, &MaterialInputs { captures: true, ..inputs.clone() }).unwrap_or_else(|e| panic!("{e}: {:?}", vm.take_errors()));
             for (m, name) in [(&m, "pictures"), (&captured, "pictures and captures")] {
@@ -2218,6 +2245,17 @@ mod tests {
                 }
             }
             assert!(captured.captures && !m.captures);
+            // Glazing alone lights by itself, and only an opaque, unbent surface takes it.
+            let glass = MaterialInputs { glazing: Some(Glazing::default()), ..Default::default() };
+            let glazed = |vm: &mut ScriptVm, desc: &MaterialDesc, hooks: &HookSet, inputs: &MaterialInputs| DrawSceneCustom::build_inputs(vm, desc, hooks, HookMask::ALL, Vec4f::default(), inputs, &[]);
+            let own = glazed(vm, &MaterialDesc::default(), &HookSet::new(), &glass).unwrap_or_else(|e| panic!("{e}"));
+            assert!(own.draws_apart() && own.pictures_ready());
+            let bent = spec(vm, "test://bent.splash", "vertex: fn(p: vec3, n: vec3, uv: vec2) -> vec3 { return p + n }\nbounds_pad: 1.0");
+            let bent = HookSet::from_spec(vm, bent, HookMask::ALL).unwrap();
+            assert!(glazed(vm, &MaterialDesc::default(), &bent, &glass).is_err());
+            assert!(glazed(vm, &MaterialDesc { blend: Blend::Over, ..Default::default() }, &HookSet::new(), &glass).is_err());
+            let odd = MaterialInputs { glazing: Some(Glazing { side: 0.0, ..Default::default() }), ..Default::default() };
+            assert!(glazed(vm, &MaterialDesc::default(), &HookSet::new(), &odd).is_err());
             let plain = DrawSceneCustom::script_new_with_default(vm).pbr.skinned.draw_vars.shader_id_in(vm).unwrap();
             let own = m.stock.unwrap();
             let mut slots = |id: DrawShaderId| vm.cx().draw_shaders[id.index].mapping.textures.iter().map(|t| t.id).collect::<Vec<_>>();
@@ -2304,7 +2342,7 @@ mod tests {
         with_vm(|vm| {
             let m = DrawSceneCustom::build(vm, &MaterialDesc { ibl: true, ..Default::default() }, &HookSet::new(), HookMask::ALL, Vec4f::default()).unwrap_or_else(|e| panic!("{e}"));
             assert_eq!(m.plan.builtins, vec![Builtin::Ibl]);
-            assert_eq!(m.draw.pbr.skinned.uniform_value(vm.cx(), live_id!(ibl_ctl)), [1.0, 1.0, 1.0, 0.0], "never written: the map's own scale, the fill from the map");
+            assert_eq!(m.draw.pbr.skinned.uniform_value(vm.cx(), id!(ibl_ctl)), [1.0, 1.0, 1.0, 0.0], "never written: the map's own scale, the fill from the map");
             let program = m.program.as_ref().unwrap().as_object();
             for glsl in [true, false] {
                 let source = lowered(vm, program, glsl);

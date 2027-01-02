@@ -3,6 +3,8 @@
 // Production-quality boolean operations that preserve original triangles
 // away from intersections and produce high-quality mesh output.
 
+#![cfg_attr(relax, relax(hot))]
+
 pub mod aabb_tree;
 pub mod boolean;
 pub mod cdt;

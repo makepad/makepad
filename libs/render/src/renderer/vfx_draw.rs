@@ -68,7 +68,7 @@ impl Renderer {
     /// Whether particles and smoke clouds draw in the separate soft pass
     /// ([`Self::run_vfx`]) rather than in the scene pass.
     pub(super) fn vfx_in_pass(&self) -> bool {
-        self.vfx.pass_enabled && self.stage.mode == StageMode::Flat
+        self.vfx.pass_enabled && self.fx.budget.soft_vfx && self.stage.mode == StageMode::Flat
     }
 
     /// The frame's lights that reach this frame's effects: its particles
@@ -164,9 +164,9 @@ impl Renderer {
         // Ambient plus the sun on an up-facing surface: what a mark's
         // albedo is lit by.
         let lit = light.sky + light.sun * (light.dir.y.max(0.0) * 0.8);
-        d.draw_vars.set_uniform(cx.cx, live_id!(decal_light), &[lit.x, lit.y, lit.z]);
-        d.draw_vars.set_uniform(cx.cx, live_id!(decal_sun), &[light.dir.x, light.dir.y, light.dir.z]);
-        d.draw_vars.set_uniform(cx.cx, live_id!(lin_ctl), &light.lin);
+        d.draw_vars.set_uniform(cx.cx, id!(decal_light), &[lit.x, lit.y, lit.z]);
+        d.draw_vars.set_uniform(cx.cx, id!(decal_sun), &[light.dir.x, light.dir.y, light.dir.z]);
+        d.draw_vars.set_uniform(cx.cx, id!(lin_ctl), &light.lin);
         for m in &self.vfx.decals {
             if let Some(f) = frustum {
                 if !f.intersects_sphere(m.pos, m.half_len.max(m.half_width)) {
@@ -233,16 +233,16 @@ impl Renderer {
         smoke.depth_clip = 1.0;
         let dv = &mut smoke.draw_vars;
         dv.set_texture(0, depth.map(|d| d.0).unwrap_or(&placeholder));
-        dv.set_uniform(cx.cx, live_id!(vfx_depth), &depth.map(|d| d.1).unwrap_or([0.0; 4]));
-        dv.set_uniform(cx.cx, live_id!(lin_ctl), &light.lin);
-        dv.set_uniform(cx.cx, live_id!(eye), &[eye.x, eye.y, eye.z, 0.0]);
-        dv.set_uniform(cx.cx, live_id!(light_dir), &[light.dir.x, light.dir.y, light.dir.z]);
-        dv.set_uniform(cx.cx, live_id!(sun_color), &[light.sun.x, light.sun.y, light.sun.z]);
-        dv.set_uniform(cx.cx, live_id!(sun_sky), &[light.sky.x, light.sky.y, light.sky.z]);
-        dv.set_uniform(cx.cx, live_id!(fog_color), &[light.fog.x, light.fog.y, light.fog.z]);
-        dv.set_uniform(cx.cx, live_id!(fog_density), &[light.fog_density]);
-        dv.set_uniform(cx.cx, live_id!(cam_right), &[right.x, right.y, right.z, 0.0]);
-        dv.set_uniform(cx.cx, live_id!(cam_up), &[up.x, up.y, up.z, 0.0]);
+        dv.set_uniform(cx.cx, id!(vfx_depth), &depth.map(|d| d.1).unwrap_or([0.0; 4]));
+        dv.set_uniform(cx.cx, id!(lin_ctl), &light.lin);
+        dv.set_uniform(cx.cx, id!(eye), &[eye.x, eye.y, eye.z, 0.0]);
+        dv.set_uniform(cx.cx, id!(light_dir), &[light.dir.x, light.dir.y, light.dir.z]);
+        dv.set_uniform(cx.cx, id!(sun_color), &[light.sun.x, light.sun.y, light.sun.z]);
+        dv.set_uniform(cx.cx, id!(sun_sky), &[light.sky.x, light.sky.y, light.sky.z]);
+        dv.set_uniform(cx.cx, id!(fog_color), &[light.fog.x, light.fog.y, light.fog.z]);
+        dv.set_uniform(cx.cx, id!(fog_density), &[light.fog_density]);
+        dv.set_uniform(cx.cx, id!(cam_right), &[right.x, right.y, right.z, 0.0]);
+        dv.set_uniform(cx.cx, id!(cam_up), &[up.x, up.y, up.z, 0.0]);
         locals.bind(cx.cx, dv);
         // Far to near: each cloud blends over the ones behind it.
         let mut order = std::mem::take(&mut self.vfx.smoke_order);
@@ -326,16 +326,16 @@ impl Renderer {
         let dv = &mut draw.draw_vars;
         dv.set_texture(0, &atlas);
         dv.set_texture(1, depth.map(|d| d.0).unwrap_or(&atlas));
-        dv.set_uniform(cx.cx, live_id!(vfx_ctl), &vfx_ctl(atlas_on));
-        dv.set_uniform(cx.cx, live_id!(vfx_eye), &[cam.x, cam.y, cam.z, 0.0]);
+        dv.set_uniform(cx.cx, id!(vfx_ctl), &vfx_ctl(atlas_on));
+        dv.set_uniform(cx.cx, id!(vfx_eye), &[cam.x, cam.y, cam.z, 0.0]);
         frame.locals.bind(cx.cx, dv);
-        dv.set_uniform(cx.cx, live_id!(vfx_depth), &depth.map(|d| d.1).unwrap_or([0.0; 4]));
-        dv.set_uniform(cx.cx, live_id!(lin_ctl), &l.lin);
-        dv.set_uniform(cx.cx, live_id!(light_dir), &[l.dir.x, l.dir.y, l.dir.z]);
-        dv.set_uniform(cx.cx, live_id!(sun_color), &[l.sun.x, l.sun.y, l.sun.z]);
-        dv.set_uniform(cx.cx, live_id!(sun_sky), &[l.sky.x, l.sky.y, l.sky.z]);
-        dv.set_uniform(cx.cx, live_id!(fog_color), &[l.fog.x, l.fog.y, l.fog.z]);
-        dv.set_uniform(cx.cx, live_id!(fog_density), &[l.fog_density]);
+        dv.set_uniform(cx.cx, id!(vfx_depth), &depth.map(|d| d.1).unwrap_or([0.0; 4]));
+        dv.set_uniform(cx.cx, id!(lin_ctl), &l.lin);
+        dv.set_uniform(cx.cx, id!(light_dir), &[l.dir.x, l.dir.y, l.dir.z]);
+        dv.set_uniform(cx.cx, id!(sun_color), &[l.sun.x, l.sun.y, l.sun.z]);
+        dv.set_uniform(cx.cx, id!(sun_sky), &[l.sky.x, l.sky.y, l.sky.z]);
+        dv.set_uniform(cx.cx, id!(fog_color), &[l.fog.x, l.fog.y, l.fog.z]);
+        dv.set_uniform(cx.cx, id!(fog_density), &[l.fog_density]);
         draw.depth_clip = 1.0;
         for (batch, order, geometry) in [(&chunks, &chunk_order, self.vfx.sheet_geometry(cx.cx, sheet)), (&explicit, &explicit_order, self.vfx.sheet_geometry(cx.cx, 1))] {
             if batch.is_empty() {

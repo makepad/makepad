@@ -154,6 +154,11 @@ fn crossing_t(a: f64, b: f64) -> f64 {
     (a / (a - b)).clamp(1e-3, 1.0 - 1e-3)
 }
 
+/// Points a field is asked for at a time. A tree's nodes each keep a few values per point while
+/// they answer: for this many the allocator has the memory at hand, for a whole large chunk it is
+/// mapped and faulted in again at every node.
+const BATCH: usize = 1 << 14;
+
 /// The distances at `points`, in parallel chunks.
 pub(crate) fn sample(field: &Arc<dyn Sdf3 + Send + Sync>, points: Vec<Vec3d>) -> Vec<f64> {
     if points.is_empty() {
@@ -168,7 +173,9 @@ pub(crate) fn sample(field: &Arc<dyn Sdf3 + Send + Sync>, points: Vec<Vec3d>) ->
             move || {
                 let part = &points[c * size..((c + 1) * size).min(points.len())];
                 let mut out = vec![0.0; part.len()];
-                field.distance_many(part, &mut out);
+                for (ps, out) in part.chunks(BATCH).zip(out.chunks_mut(BATCH)) {
+                    field.distance_many(ps, out);
+                }
                 out
             }
         })

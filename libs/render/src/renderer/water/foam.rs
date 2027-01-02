@@ -101,9 +101,9 @@ impl FoamField {
         let old = if carry[2] > 0.0 { &g.history[g.front] } else { blank };
         bind_bed(cx, dv, bed, blank);
         bind_waves(cx, dv, volume, eye.x, eye.z);
-        crate::fast_gi::bind_texture(cx, dv, live_id!(previous), old);
-        dv.set_uniform(cx, live_id!(patch), &[patch.corner[0], patch.corner[1], WIDTH, time]);
-        dv.set_uniform(cx, live_id!(carry), &carry);
+        crate::fast_gi::bind_texture(cx, dv, id!(previous), old);
+        dv.set_uniform(cx, id!(patch), &[patch.corner[0], patch.corner[1], WIDTH, time]);
+        dv.set_uniform(cx, id!(carry), &carry);
 
         let mut cx = Cx2d::new(cx);
         let size = dvec2(SIDE as f64, SIDE as f64);

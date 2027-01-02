@@ -34,7 +34,8 @@ use std::sync::Arc;
 /// lane: shaders/splat.rs `splat_band_coords`). A band never takes the lane
 /// from an atlas or morphs: such a model keeps its AO and draws without the
 /// band ([`PrimSpan::band`]). A primitive's `_MATERIAL_BYTES` (VEC4 UNSIGNED_BYTE):
-/// four exact bytes per vertex that its material reads with `unpack4u8`. An AO atlas,
+/// four exact bytes per vertex that its material reads with `unpack4u8`; a part
+/// of an aged material gets its placement there ([`gltf_ageing`]). An AO atlas,
 /// morph indices or a road band take precedence over these bytes.
 pub const MODEL_VERTEX_FLOATS: usize = 7;
 /// The AO lane's float in a packed vertex ([`MODEL_VERTEX_FLOATS`]).
@@ -207,6 +208,10 @@ pub struct PbrMaterial {
     /// The weather's grip on it (`weather_mat`, shaders/weathering.rs):
     /// porosity and wear 0..1, negative where it sets none.
     pub weathering: [f32; 4],
+    /// The weather it has stood in (`ageing`, shaders/weathering.rs): streaks,
+    /// grime and damp 0..1, and metres of splash-back. Only a part whose AO
+    /// lane carries its placement has any.
+    pub ageing: [f32; 4],
 }
 
 impl Default for PbrMaterial {
@@ -215,7 +220,7 @@ impl Default for PbrMaterial {
             metallic: 1.0, roughness: 1.0, orm_png: None, surface: None, mag_nearest: false,
             transmission: 0.0, ior: 1.5, thickness: 0.0, attenuation_color: vec3f(1.0, 1.0, 1.0), attenuation_distance: f32::INFINITY,
             subsurface: 0.0, subsurface_color: vec3f(1.0, 1.0, 1.0), clearcoat_roughness: 0.03,
-            weathering: [-1.0, -1.0, 0.0, 0.0],
+            weathering: [-1.0, -1.0, 0.0, 0.0], ageing: [0.0; 4],
         }
     }
 }
@@ -1511,6 +1516,7 @@ impl StaticModel {
                         stand_in,
                         material: prim.get("material").and_then(Val::usize),
                         band: matches!(lane, PrimitiveLane::Band(_)),
+                        placed: matches!(lane, PrimitiveLane::MaterialBytes { .. }),
                         image: prim_image,
                         detail_image,
                         detail_scale,
@@ -1525,6 +1531,11 @@ impl StaticModel {
                     });
                 }
             }
+        }
+        if !lanes.atlas && !has_morphs && !materials_have_lightmap(&json) {
+            place_aged_parts(&json, bin_chunk, &mut prim_spans, &mut liquid_spans, RawMesh {
+                pos: &mut raw_pos, nrm: &mut raw_nrm, tint: &mut raw_tint, alpha: &mut raw_alpha, uv: &mut raw_uv, lane: &mut raw_lane, indices: &mut indices,
+            })?;
         }
         let materials = json.get("materials").map(Val::arr).unwrap_or_default();
         let material_names: Vec<Arc<str>> = materials.iter().map(|material| {
@@ -1801,6 +1812,78 @@ impl StaticModel {
     }
 }
 
+/// The unpacked stream of a mesh still being read.
+struct RawMesh<'a> {
+    pos: &'a mut Vec<Vec3f>, nrm: &'a mut Vec<Vec3f>, tint: &'a mut Vec<[f32; 3]>, alpha: &'a mut Vec<f32>,
+    uv: &'a mut Vec<[f32; 2]>, lane: &'a mut Vec<f32>, indices: &'a mut Vec<u32>,
+}
+
+/// Measures where the parts of an aged material stand, against the whole mesh,
+/// and gives them the vertices that takes. A part whose AO lane is taken, or
+/// that brought its own bytes, keeps them.
+fn place_aged_parts(json: &Val, bin: &[u8], spans: &mut [PrimSpan], liquids: &mut [(usize, usize, usize)], mesh: RawMesh) -> Result<(), String> {
+    use crate::renderer::ageing::{place, Corner, LEVEL_WALL, MODEL_SHARE};
+    let share = mesh.indices.len() / 3 / MODEL_SHARE;
+    // A level names its ageing; a model's comes with its recipes.
+    let ages: Vec<([f32; 4], usize)> = spans.iter().map(|span| {
+        let free = !span.band && !span.placed && !span.stand_in && !liquids.iter().any(|(_, i0, _)| *i0 == span.i0);
+        span.material.filter(|_| free).map_or(([0.0; 4], 0), |material| match gltf_named_ageing(json, material) {
+            Some(ageing) => (ageing, LEVEL_WALL),
+            None => (gltf_recipe_ageing(json, bin, material), share),
+        })
+    }).collect();
+    if ages.iter().all(|(age, _)| *age == [0.0; 4]) { return Ok(()); }
+    let liquid_of: Vec<Option<usize>> = spans.iter().map(|span| liquids.iter().position(|(_, i0, i1)| (*i0, *i1) == (span.i0, span.i1))).collect();
+    let started = makepad_draw::Cx::monotonic_now();
+    let before = mesh.pos.len();
+    let positions: Vec<[f32; 3]> = mesh.pos.iter().map(|p| [p.x, p.y, p.z]).collect();
+    // A far picture of the mesh shelters nothing.
+    let solid: Vec<u32> = spans.iter().filter(|span| !span.stand_in).flat_map(|span| mesh.indices[span.i0..span.i1 - (span.i1 - span.i0) % 3].iter().copied()).collect();
+    let placement = makepad_texture_recipe::placement::Placement::new(&positions, &solid, Default::default())?;
+    let (pos, nrm, tint, alpha, uv, lane) = (std::mem::take(mesh.pos), std::mem::take(mesh.nrm), std::mem::take(mesh.tint), std::mem::take(mesh.alpha), std::mem::take(mesh.uv), std::mem::take(mesh.lane));
+    let indices = std::mem::take(mesh.indices);
+    for ((span, (age, least)), liquid) in spans.iter_mut().zip(ages).zip(liquid_of) {
+        let mut corners: Vec<Corner> = (span.v0..span.v1).map(|i| Corner { pos: pos[i], nrm: nrm[i], tint: tint[i], alpha: alpha[i], uv: uv[i] }).collect();
+        let mut local: Vec<u32> = indices[span.i0..span.i1].iter().map(|i| i - span.v0 as u32).collect();
+        let (v0, i0) = (mesh.pos.len(), mesh.indices.len());
+        if age == [0.0; 4] {
+            mesh.lane.extend_from_slice(&lane[span.v0..span.v1]);
+        } else {
+            mesh.lane.extend(place(&placement, age, least, &mut corners, &mut local).into_iter().map(|b| f32::from_bits(u32::from_le_bytes(b))));
+            span.placed = true;
+        }
+        for c in &corners {
+            mesh.pos.push(c.pos); mesh.nrm.push(c.nrm); mesh.tint.push(c.tint); mesh.alpha.push(c.alpha); mesh.uv.push(c.uv);
+        }
+        mesh.indices.extend(local.iter().map(|i| i + v0 as u32));
+        if let Some(liquid) = liquid { (liquids[liquid].1, liquids[liquid].2) = (i0, mesh.indices.len()); }
+        (span.v0, span.v1, span.i0, span.i1) = (v0, mesh.pos.len(), i0, mesh.indices.len());
+    }
+    let ms = (makepad_draw::Cx::monotonic_now() - started).max(0.0) * 1000.0;
+    if ms > 50.0 { makepad_draw::log!("model: placement ageing measured in {ms:.0} ms, {before} vertices became {}", mesh.pos.len()); }
+    Ok(())
+}
+
+/// What a level's material keeps of the weather: `makepadShading.ageing`.
+fn gltf_named_ageing(json: &Val, material: usize) -> Option<[f32; 4]> {
+    let ageing = json.get("materials")?.idx(material)?.get("extras")?.get("makepadShading")?.get("ageing")?;
+    Some(crate::shaders::weathering::ageing_uniform(std::array::from_fn(|i| ageing.idx(i).and_then(Val::f64).unwrap_or(0.0) as f32)))
+}
+
+/// What the recipe a material's base colour is a picture of says of it.
+fn gltf_recipe_ageing(json: &Val, bin: &[u8], material: usize) -> [f32; 4] {
+    let map = json.get("materials").and_then(|m| m.idx(material)?.get("pbrMetallicRoughness")?.get("baseColorTexture")?.get("index")?.usize())
+        .and_then(|i| json.get("textures")?.idx(i)?.get("source")?.usize())
+        .and_then(|i| gltf_embedded_png(json, bin, i))
+        .and_then(|png| crate::renderer::recipes::carried(&png));
+    crate::shaders::weathering::ageing_uniform(map.map_or([0.0; 4], |map| map.program.ageing))
+}
+
+/// What a material's parts keep of the weather.
+fn gltf_ageing(json: &Val, bin: &[u8], material: usize) -> [f32; 4] {
+    gltf_named_ageing(json, material).unwrap_or_else(|| gltf_recipe_ageing(json, bin, material))
+}
+
 #[derive(Clone)]
 struct PrimSpan {
     /// A far stand-in's quad (`makepadShading.impostor`): drawn, not part of the body.
@@ -1810,6 +1893,8 @@ struct PrimSpan {
     /// road part on a model whose lane is free): its paint keeps its band.
     /// Otherwise a band its material declares is left off.
     band: bool,
+    /// They carry the four bytes an aged material reads as its placement.
+    placed: bool,
     image: usize,
     detail_image: Option<usize>,
     detail_scale: [f32; 2],
@@ -2058,7 +2143,7 @@ impl PrimSpan {
     /// Resolve this span's material, pulling the ORM bytes out of the BIN
     /// chunk once (see [`PbrMaterial`]).
     fn pbr(&self, json: &Val, bin: &[u8]) -> PbrMaterial {
-        gltf_pbr_material(json, bin, self.material, (self.metallic, self.roughness, self.orm_image), self.band)
+        gltf_pbr_material(json, bin, self.material, (self.metallic, self.roughness, self.orm_image), self.band, self.placed)
     }
 
     /// Is this span shiny WITHOUT decoding the ORM bytes? Same rule as
@@ -2108,7 +2193,7 @@ fn gltf_factors(json: &Val, material: &Val) -> (f32, f32, Option<usize>) {
 
 /// A material's [`PbrMaterial`] from its index and its metallic-roughness
 /// half ([`gltf_factors`]).
-fn gltf_pbr_material(json: &Val, bin: &[u8], material: Option<usize>, (metallic, roughness, orm_image): (f32, f32, Option<usize>), band: bool) -> PbrMaterial {
+fn gltf_pbr_material(json: &Val, bin: &[u8], material: Option<usize>, (metallic, roughness, orm_image): (f32, f32, Option<usize>), band: bool, placed: bool) -> PbrMaterial {
     let mut surface = material.and_then(|i| gltf_material_surface(json, bin, i));
     if let (Some(surface), false) = (surface.as_mut(), band) { surface.drop_band(); }
     let orm_png = gltf_material_orm(json, bin, material, orm_image, surface.as_mut());
@@ -2122,11 +2207,13 @@ fn gltf_pbr_material(json: &Val, bin: &[u8], material: Option<usize>, (metallic,
     };
     if let Some(index) = material { gltf_material_optics(json, index, &mut pbr); }
     // Weathering (shaders/weathering.rs): extras `makepadShading.porosity`
-    // and `.wear`, each 0..1; unset works it out from the material.
+    // and `.wear`, each 0..1; unset works it out from the material. `.ageing`
+    // is four numbers, on a part that carries its placement.
     if let Some(m) = material.and_then(|i| json.get("materials").and_then(|ms| ms.idx(i))) {
         let shading = m.get("extras").and_then(|e| e.get("makepadShading"));
         let term = |key: &str| shading.and_then(|s| s.get(key)).and_then(|v| v.f64()).map(|v| v as f32);
         pbr.weathering = crate::shaders::weathering::weather_material(term("porosity"), term("wear"));
+        if placed { pbr.ageing = material.map_or([0.0; 4], |material| gltf_ageing(json, bin, material)); }
     }
     pbr
 }
@@ -2142,7 +2229,7 @@ fn model_level_pbr(spans: &[PrimSpan], json: &Val, bin: &[u8]) -> PbrMaterial {
     let Some(material) = json.get("materials").and_then(|m| m.idx(0)) else {
         return PbrMaterial::default();
     };
-    gltf_pbr_material(json, bin, Some(0), gltf_factors(json, material), true)
+    gltf_pbr_material(json, bin, Some(0), gltf_factors(json, material), true, false)
 }
 
 // ------------------------------------------------------- animated nodes
@@ -2784,6 +2871,7 @@ fn pack_node_stream(
                 stand_in: false,
                 material: prim.get("material").and_then(Val::usize),
                 band: matches!(lane, PrimitiveLane::Band(_)),
+                placed: matches!(lane, PrimitiveLane::MaterialBytes { .. }),
                 image: gltf_prim_image_index(json, prim),
                 detail_image,
                 detail_scale,
@@ -3826,7 +3914,7 @@ pub(crate) mod tests {
              "extras":{"makepadShading":{"clearcoat_roughness":0.3}}},
             {}]}"#;
         let parsed = JsonParser::parse(json.as_bytes()).unwrap();
-        let material = |index| gltf_pbr_material(&parsed, &[], Some(index), (1.0, 1.0, None), true);
+        let material = |index| gltf_pbr_material(&parsed, &[], Some(index), (1.0, 1.0, None), true, false);
         let glass = material(0);
         assert_eq!((glass.transmission, glass.ior, glass.thickness, glass.attenuation_distance), (0.75, 1.33, 0.5, 2.0));
         assert_eq!(glass.attenuation_color, vec3f(0.5, 0.25, 1.0));

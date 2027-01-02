@@ -414,7 +414,7 @@ script_mod! {
             if self.msdf_ctl.y > 0.0 {
                 tex = self.msdf_texel(self.v_uv, self.v_color.xyz, self.color_adjust_ctl.w, step(0.000001, self.msdf_plate_cells.y))
                 tint_color = vec3(1.0, 1.0, 1.0)
-            } else { tex = self.tex.sample_repeat(self.v_uv) }
+            } else { tex = self.tex.sample_bias_repeat(self.v_uv, self.lod_ctl.x) }
             let alpha=tex.w*self.v_color.w*self.material_alpha
             var text_coverage = 1.0
             if self.msdf_ctl.y > 0.0 && self.alpha_mode>0.5 && self.alpha_mode<1.5 && self.draw_pass.msaa_samples > 1.5 {
@@ -470,11 +470,11 @@ script_mod! {
                     let tangent=normalize(dp1*du2.y-dp2*du1.y)*orientation
                     let bitangent=normalize(dp2*du1.x-dp1*du2.x)*orientation
                     // Tangent-space X and Y; Z is rebuilt (BC5 normal maps store only XY).
-                    let xy=self.normal_map.sample_repeat(self.v_uv).xy*2.0-vec2(1.0,1.0)
+                    let xy=self.normal_map.sample_bias_repeat(self.v_uv, self.lod_ctl.x).xy*2.0-vec2(1.0,1.0)
                     let mapped=vec3(xy.x,xy.y,sqrt(max(1.0-dot(xy,xy),0.0)))
                     n=normalize(tangent*(mapped.x*self.normal_scale)+bitangent*(mapped.y*self.normal_scale)+n*mapped.z)
                 }
-                let orm=self.orm_map.sample_repeat(self.v_uv)
+                let orm=self.orm_map.sample_bias_repeat(self.v_uv, self.lod_ctl.x)
                 // The weather it wears (shaders/weathering.rs); dry is the identity.
                 let wx=self.weather_at(self.v_csm.xyz,geo_n)
                 let dry_rough=clamp(self.roughness*orm.y,0.045,1.0)
@@ -540,7 +540,7 @@ script_mod! {
                 let ambient=base*(1.0-metal)*gi_fill*kd_env*self.screen_ao_diffuse(ao_pack,ao,base)+environment*fresnel*ms*(spec_occ*spec_vis)
                 // glTF occlusion: the ORM's red (0 strength without an occlusion map).
                 let occlusion=mix(1.0,orm.x,self.occlusion_strength)
-                let emission=srgb_to_linear(self.emissive_map.sample_repeat(self.v_uv).xyz)*self.emissive
+                let emission=srgb_to_linear(self.emissive_map.sample_bias_repeat(self.v_uv, self.lod_ctl.x).xyz)*self.emissive
                 let punctual=self.cluster_pbr(self.v_csm.xyz,n,self.eye,base,rough,metal)
                 var result=self.fur_shade(direct+ambient*occlusion+punctual*ao_direct,n,self.eye-self.v_csm.xyz)+emission
                 if self.fur_layer.y>0.5{result=self.toy_coat(result,n,view,light,self.sun_color*(ndl*sun_vis*ao_direct*mix(1.0,3.14159265,self.lin_ctl.x)),ao*sao,spec_occ,sun_vis)}

@@ -326,7 +326,7 @@ impl Renderer {
     /// stays on it, unread (the switch is off) and alive, until the next
     /// environment's atlas replaces it.
     pub(super) fn bind_skin_ibl(&self, cx: &mut Cx, vars: &mut DrawVars) {
-        let slot = vars.texture_slot(cx, live_id!(detail_map)).filter(|slot| *slot < vars.texture_slots.len());
+        let slot = vars.texture_slot(cx, id!(detail_map)).filter(|slot| *slot < vars.texture_slots.len());
         let bound = if let (Some(texture), Some(slot)) = (self.ibl_texture(), slot) {
             vars.set_texture(slot, texture);
             true
@@ -334,7 +334,7 @@ impl Renderer {
             false
         };
         let ctl = if bound { self.ibl_lane_ctl(true) } else { [0.0; 4] };
-        vars.set_uniform(cx, live_id!(ibl_ctl), &ctl);
+        vars.set_uniform(cx, id!(ibl_ctl), &ctl);
         self.bind_ibl_probes(cx, vars);
     }
 
@@ -371,7 +371,7 @@ impl Renderer {
         // The eye, the sun and the fog are uniforms, written once per call:
         // the vertex stage ran out of D3D11 input registers with them on the
         // instance stream, and every character of a call shares them.
-        batch.skinned.draw_vars.set_uniform(cx.cx, live_id!(eye), &[eye.x, eye.y, eye.z]);
+        batch.skinned.draw_vars.set_uniform(cx.cx, id!(eye), &[eye.x, eye.y, eye.z]);
         self.clustered.bind(cx.cx, &mut batch.skinned.draw_vars, self.clustered_enabled);
         self.gi.bind(cx.cx, &mut batch.skinned.draw_vars);
         self.bind_output_dither(cx.cx, &mut batch.skinned.draw_vars);
@@ -380,20 +380,20 @@ impl Renderer {
         // (draw_models.rs): strength 0 and unbound when the view has none.
         match &self.ssao {
             Some((texture, strength)) => {
-                super::frame::bind_texture_named(cx.cx, &mut batch.skinned.draw_vars, live_id!(ssao_map), texture);
+                super::frame::bind_texture_named(cx.cx, &mut batch.skinned.draw_vars, id!(ssao_map), texture);
                 let ctl = self.ssao_ctl(*strength);
-                batch.skinned.draw_vars.set_uniform(cx.cx, live_id!(ssao_ctl), &ctl);
+                batch.skinned.draw_vars.set_uniform(cx.cx, id!(ssao_ctl), &ctl);
             }
             None => {
-                super::frame::unbind_texture_named(cx.cx, &mut batch.skinned.draw_vars, live_id!(ssao_map));
-                batch.skinned.draw_vars.set_uniform(cx.cx, live_id!(ssao_ctl), &[0.0, 0.0, 0.0, 0.0]);
+                super::frame::unbind_texture_named(cx.cx, &mut batch.skinned.draw_vars, id!(ssao_map));
+                batch.skinned.draw_vars.set_uniform(cx.cx, id!(ssao_ctl), &[0.0, 0.0, 0.0, 0.0]);
             }
         }
         sun.write_uniforms(cx.cx, &mut batch.skinned.draw_vars);
-        batch.skinned.draw_vars.set_uniform(cx.cx, live_id!(light_dir), &[sun.dir.x, sun.dir.y, sun.dir.z]);
-        batch.skinned.draw_vars.set_uniform(cx.cx, live_id!(depth_clip), &[1.0]);
-        batch.skinned.draw_vars.set_uniform(cx.cx, live_id!(fog_color), &[fog.0.x, fog.0.y, fog.0.z]);
-        batch.skinned.draw_vars.set_uniform(cx.cx, live_id!(fog_density), &[fog.1]);
+        batch.skinned.draw_vars.set_uniform(cx.cx, id!(light_dir), &[sun.dir.x, sun.dir.y, sun.dir.z]);
+        batch.skinned.draw_vars.set_uniform(cx.cx, id!(depth_clip), &[1.0]);
+        batch.skinned.draw_vars.set_uniform(cx.cx, id!(fog_color), &[fog.0.x, fog.0.y, fog.0.z]);
+        batch.skinned.draw_vars.set_uniform(cx.cx, id!(fog_density), &[fog.1]);
         // Dynamic lights are PER-CHARACTER: each looks up its own
         // precomputed grid cell (O(1), hysteresis-stable — light_grid.rs)
         // inside the draw loop below, so a villager standing under a lamp
@@ -422,19 +422,19 @@ impl Renderer {
             }
             batch.skinned.draw_vars.set_uniform(
                 cx.cx,
-                live_id!(lm_top_decode),
+                id!(lm_top_decode),
                 &[top_base, top_range, 0.0, 0.0],
             );
-            batch.skinned.draw_vars.set_uniform(cx.cx, live_id!(lm_settled), &self.gpu_baker.settled_uniform());
+            batch.skinned.draw_vars.set_uniform(cx.cx, id!(lm_settled), &self.gpu_baker.settled_uniform());
             let (g_rect, g_world) = self.lm_ground.unwrap_or_default();
             batch.skinned.draw_vars.set_uniform(
                 cx.cx,
-                live_id!(lm_rect),
+                id!(lm_rect),
                 &[g_rect.x, g_rect.y, g_rect.z, g_rect.w],
             );
             batch.skinned.draw_vars.set_uniform(
                 cx.cx,
-                live_id!(lm_world),
+                id!(lm_world),
                 &[g_world.x, g_world.y, g_world.z, g_world.w],
             );
         }
@@ -558,11 +558,11 @@ impl Renderer {
                         submit_skin_part(cx, batch.skinned, triangles, shells, part.surface.definition.alpha_mode != 0, shaders, stats);
                     }
                 } else {
-                    batch.skinned.draw_vars.set_uniform(cx.cx,live_id!(msdf_ctl),&[0.0;4]);
+                    batch.skinned.draw_vars.set_uniform(cx.cx,id!(msdf_ctl),&[0.0;4]);
                     batch.skinned.fur = Default::default(); batch.skinned.fur_layer.x = 0.0;
-                    batch.skinned.draw_vars.set_uniform(cx.cx,live_id!(surface_on),&[0.0]);batch.skinned.fur_layer.y=0.0;batch.skinned.draw_vars.options.alpha_blend=false;batch.skinned.draw_vars.options.depth_write=true;
+                    batch.skinned.draw_vars.set_uniform(cx.cx,id!(surface_on),&[0.0]);batch.skinned.fur_layer.y=0.0;batch.skinned.draw_vars.options.alpha_blend=false;batch.skinned.draw_vars.options.depth_write=true;
                     batch.skinned.draw_vars.options.cull_mode = CullMode::Back;
-                    batch.skinned.draw_vars.set_uniform(cx.cx,live_id!(crown),&[0.0]);
+                    batch.skinned.draw_vars.set_uniform(cx.cx,id!(crown),&[0.0]);
                 if batch.skinned.draw_vars.can_instance() {
                     // No material, no fur: nothing cuts a pixel.
                     batch.skinned.draw_vars.draw_shader_id = opaque.or(full);
@@ -604,7 +604,7 @@ impl Renderer {
         // The weights were packed beside the palette (`morph_base`).
         if let Some(morph)=morph.filter(|_|skinned.morph_base>=0.0){
             skinned.morph_ctl=vec4(morph.source.width as f32,morph.source.height as f32,morph.source.vertices as f32,morph.source.targets as f32);
-            if let Some(shader)=skinned.draw_vars.draw_shader_id{if let Some(slot)=cx.draw_shaders[shader.index].mapping.textures.iter().position(|t|t.id==live_id!(morph_map)){skinned.draw_vars.set_texture(slot,&morph.texture);}}
+            if let Some(shader)=skinned.draw_vars.draw_shader_id{if let Some(slot)=cx.draw_shaders[shader.index].mapping.textures.iter().position(|t|t.id==id!(morph_map)){skinned.draw_vars.set_texture(slot,&morph.texture);}}
         }
     }
 
@@ -669,34 +669,34 @@ fn bind_skin_part(cx: &Cx, skinned: &mut DrawSceneSkinnedGpu, part: &UploadedSki
     let vars=&mut skinned.draw_vars;
     if let Some(text) = definition.msdf {
         let size=part.base.allocated_size(cx).unwrap_or((0,0));
-        vars.set_uniform(cx,live_id!(msdf_fill),&text.fill);
-        vars.set_uniform(cx,live_id!(msdf_border),&text.border);
-        vars.set_uniform(cx,live_id!(msdf_ctl),&[text.border_width,text.range,size.0 as f32,size.1 as f32]);
-        vars.set_uniform(cx,live_id!(msdf_plate_cells),&text.plate_cells.unwrap_or([0.0;4]));
-        vars.set_uniform(cx,live_id!(msdf_ink_alpha),&[definition.base_alpha]);
-    } else { vars.set_uniform(cx,live_id!(msdf_ctl),&[0.0;4]); }
+        vars.set_uniform(cx,id!(msdf_fill),&text.fill);
+        vars.set_uniform(cx,id!(msdf_border),&text.border);
+        vars.set_uniform(cx,id!(msdf_ctl),&[text.border_width,text.range,size.0 as f32,size.1 as f32]);
+        vars.set_uniform(cx,id!(msdf_plate_cells),&text.plate_cells.unwrap_or([0.0;4]));
+        vars.set_uniform(cx,id!(msdf_ink_alpha),&[definition.base_alpha]);
+    } else { vars.set_uniform(cx,id!(msdf_ctl),&[0.0;4]); }
     skinned.fur = crate::material_surface::fur_params(definition.fur);
     let vars=&mut skinned.draw_vars;
-    vars.set_uniform(cx,live_id!(surface_on),&[1.0]);vars.set_uniform(cx,live_id!(metallic),&[part.metallic]);vars.set_uniform(cx,live_id!(roughness),&[part.roughness]);
-    vars.set_uniform(cx,live_id!(crown),&[if definition.crown{1.0}else{0.0}]);
+    vars.set_uniform(cx,id!(surface_on),&[1.0]);vars.set_uniform(cx,id!(metallic),&[part.metallic]);vars.set_uniform(cx,id!(roughness),&[part.roughness]);
+    vars.set_uniform(cx,id!(crown),&[if definition.crown{1.0}else{0.0}]);
     // Toy gloss (clear coat and rim) in the spare lane.
     skinned.fur_layer.y=definition.packed_shading();
     let vars=&mut skinned.draw_vars;
-    vars.set_uniform(cx,live_id!(material_alpha),&[if definition.msdf.is_some(){1.0}else{definition.base_alpha}]);vars.set_uniform(cx,live_id!(alpha_mode),&[definition.alpha_mode as f32]);vars.set_uniform(cx,live_id!(alpha_cutoff),&[definition.alpha_cutoff]);
-    vars.set_uniform(cx,live_id!(normal_scale),&[definition.normal_scale]);vars.set_uniform(cx,live_id!(occlusion_strength),&[definition.occlusion_strength]);
-    vars.set_uniform(cx,live_id!(emissive),&[definition.emissive[0],definition.emissive[1],definition.emissive[2]]);vars.set_uniform(cx,live_id!(double_sided),&[if definition.double_sided{1.0}else{0.0}]);
+    vars.set_uniform(cx,id!(material_alpha),&[if definition.msdf.is_some(){1.0}else{definition.base_alpha}]);vars.set_uniform(cx,id!(alpha_mode),&[definition.alpha_mode as f32]);vars.set_uniform(cx,id!(alpha_cutoff),&[definition.alpha_cutoff]);
+    vars.set_uniform(cx,id!(normal_scale),&[definition.normal_scale]);vars.set_uniform(cx,id!(occlusion_strength),&[definition.occlusion_strength]);
+    vars.set_uniform(cx,id!(emissive),&[definition.emissive[0],definition.emissive[1],definition.emissive[2]]);vars.set_uniform(cx,id!(double_sided),&[if definition.double_sided{1.0}else{0.0}]);
     vars.options.alpha_blend=definition.alpha_mode==2;vars.options.depth_write=definition.alpha_mode!=2;
     vars.options.cull_mode = if definition.double_sided { CullMode::None } else { CullMode::Back };
     vars.geometry_id=Some(part.geometry.geometry_id());
     vars.set_texture(0,&part.base);
     if let Some(shader)=vars.draw_shader_id {
-        for(name,texture)in [(live_id!(orm_map),&part.orm),(live_id!(normal_map),&part.surface.normal),(live_id!(emissive_map),&part.surface.emissive)] {
+        for(name,texture)in [(id!(orm_map),&part.orm),(id!(normal_map),&part.surface.normal),(id!(emissive_map),&part.surface.emissive)] {
             if let Some(slot)=cx.draw_shaders[shader.index].mapping.textures.iter().position(|t|t.id==name){vars.set_texture(slot,texture);}
         }
         // Occlusion rides the ORM's red: this slot keeps the
         // frame's cookie atlas (`clustered.bind` above), the
         // ORM standing in while none is bound yet.
-        if let Some(slot)=cx.draw_shaders[shader.index].mapping.textures.iter().position(|t|t.id==live_id!(cookie_atlas)).filter(|slot|vars.texture_slots[*slot].is_none()){vars.set_texture(slot,&part.orm);}
+        if let Some(slot)=cx.draw_shaders[shader.index].mapping.textures.iter().position(|t|t.id==id!(cookie_atlas)).filter(|slot|vars.texture_slots[*slot].is_none()){vars.set_texture(slot,&part.orm);}
     }
 }
 
@@ -947,9 +947,9 @@ mod tests {
         });
         skin.draw_vars.ensure_compiled(&mut cx);
         let shader = skin.draw_vars.draw_shader_id.expect("registered skin shader");
-        let slot = cx.draw_shaders[shader.index].mapping.textures.iter().position(|t| t.id == live_id!(detail_map)).expect("the IBL atlas slot");
+        let slot = cx.draw_shaders[shader.index].mapping.textures.iter().position(|t| t.id == id!(detail_map)).expect("the IBL atlas slot");
         let flag = |cx: &Cx, skin: &DrawSceneSkinnedGpu| {
-            let (offset, slots) = skin.draw_vars.uniform_range(cx, live_id!(ibl_ctl)).expect("the ibl_ctl uniform");
+            let (offset, slots) = skin.draw_vars.uniform_range(cx, id!(ibl_ctl)).expect("the ibl_ctl uniform");
             skin.draw_vars.dyn_uniforms[offset..offset + slots].to_vec()
         };
 

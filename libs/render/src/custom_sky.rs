@@ -227,8 +227,8 @@ impl<T> SkyVariant<T> {
             *failed = vars.draw_shader_id.filter(|&id| cx.draw_shader_failure(id).is_some());
         }
         if failed.is_some() { return &mut self.hatch; }
-        vars.set_uniform(cx, live_id!(params), &[params.x, params.y, params.z, params.w]);
-        vars.set_uniform(cx, live_id!(sky_frame), &[frame.x, frame.y, frame.z, frame.w]);
+        vars.set_uniform(cx, id!(params), &[params.x, params.y, params.z, params.w]);
+        vars.set_uniform(cx, id!(sky_frame), &[frame.x, frame.y, frame.z, frame.w]);
         &mut self.draw
     }
 }

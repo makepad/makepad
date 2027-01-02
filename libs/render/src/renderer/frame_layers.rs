@@ -278,7 +278,7 @@ impl Renderer {
             let geometry_id = self.ensure_flare_geometry(cx.cx);
             sc.draw_vars.geometry_id = Some(geometry_id);
             let lin = self.lin_ctl();
-            sc.draw_vars.set_uniform(cx.cx, live_id!(lin_ctl), &lin);
+            sc.draw_vars.set_uniform(cx.cx, id!(lin_ctl), &lin);
             // The sprite lane below BORROWS this draw — one shader serves both
             // the video screen and every billboard — so it overwrites the pose
             // and texture the host owns. Remember them here and hand them back

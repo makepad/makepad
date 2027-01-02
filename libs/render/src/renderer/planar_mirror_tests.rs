@@ -70,8 +70,8 @@ fn submerged_and_dry_views_share_slab_rows_but_bind_their_own_fog() {
                 let Some(rows) = &children[i].retained_instances else { continue };
                 let call = children[i].draw_call().unwrap();
                 let layout = &draw.draw_shaders[call.draw_shader_id.index].mapping;
-                let instance = layout.instances.find(live_id!(fog_density)).unwrap().offset;
-                let eye = layout.dyn_uniforms.find(live_id!(fog_eye)).unwrap().offset;
+                let instance = layout.instances.find(id!(fog_density)).unwrap().offset;
+                let eye = layout.dyn_uniforms.find(id!(fog_eye)).unwrap().offset;
                 assert_eq!(rows.data()[instance], -1.0);
                 assert_eq!(call.dyn_uniforms[eye + 3], expected);
                 ids.push(rows.id());

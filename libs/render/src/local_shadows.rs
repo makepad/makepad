@@ -552,13 +552,13 @@ impl LocalShadows {
     }
 
     pub fn bind(&self, cx: &Cx, vars: &mut DrawVars, fallback: &Texture, shadow_texel: usize) {
-        vars.set_uniform(cx,live_id!(local_shadow_soft),&[if self.soft_filter{1.0}else{0.0}]);
-        vars.set_uniform(cx,live_id!(local_shadow_source_radius),&[self.source_radius]);
+        vars.set_uniform(cx,id!(local_shadow_soft),&[if self.soft_filter{1.0}else{0.0}]);
+        vars.set_uniform(cx,id!(local_shadow_source_radius),&[self.source_radius]);
         let requested = self.records.iter().any(|r| r.count != 0);
         let (width, height) = self.size();
         vars.set_uniform(
             cx,
-            live_id!(local_shadow_tex),
+            id!(local_shadow_tex),
             &[
                 shadow_texel as f32,
                 0.0,
@@ -568,7 +568,7 @@ impl LocalShadows {
         );
         vars.set_uniform(
             cx,
-            live_id!(local_shadow_on),
+            id!(local_shadow_on),
             &[if requested { 1.0 } else { 0.0 }],
         );
         if let Some(id) = vars.draw_shader_id {
@@ -576,7 +576,7 @@ impl LocalShadows {
                 .mapping
                 .textures
                 .iter()
-                .position(|t| t.id == live_id!(local_shadow_map))
+                .position(|t| t.id == id!(local_shadow_map))
             {
                 let map = if hardware_shadow_maps() { &self.depth } else { &self.texture };
                 vars.set_texture(slot, map.as_ref().unwrap_or(fallback));
@@ -731,7 +731,7 @@ impl LocalShadows {
         }
         self.next_owners.sort_unstable();
         std::mem::swap(&mut self.owners, &mut self.next_owners);
-        if (self.stats.omitted_lights > 0 || self.stats.downsized_lights > 0) && first_report(live_id!(local_shadow_light_budget).0) {
+        if (self.stats.omitted_lights > 0 || self.stats.downsized_lights > 0) && first_report(id!(local_shadow_light_budget).0) {
             log!("local shadow atlas budget: {} lights use smaller tiles, {} lights draw unshadowed; the strongest contributions for this view retain shadows", self.stats.downsized_lights, self.stats.omitted_lights);
         }
     }

@@ -43,8 +43,9 @@ impl PlacedModels {
     // The temporary item tail belongs to this draw, outside the host's submitted list.
     fn all_including_retired(&self) -> &[ModelInstance] { &self.copies[..self.retired.len()] }
 
-    pub(super) fn append_items(&mut self, items: Vec<ModelInstance>) { self.copies.extend(items); }
-    pub(super) fn truncate_items(&mut self, keep: usize) { self.copies.truncate(keep); }
+    pub(super) fn append_items(&mut self, items: &mut Vec<ModelInstance>) { self.copies.append(items); }
+    /// Moves the copies past `keep` to `spare`, the first of them last (the next to be popped).
+    pub(super) fn take_items(&mut self, keep: usize, spare: &mut Vec<ModelInstance>) { spare.extend(self.copies.drain(keep..).rev()); }
 
     fn take_all_including_retired(&mut self) -> Vec<ModelInstance> { std::mem::take(&mut self.copies) }
 
@@ -270,6 +271,7 @@ impl Renderer {
     pub fn enter_realm(&mut self) {
         self.volume_fog.reset();
         self.ssr.reset();
+        self.glass.portals.reset();
         self.shutter_camera = None;
         self.custom_draws.clear();
         self.traced_programs.clear();
@@ -431,57 +433,29 @@ impl Renderer {
         self.shadow_budget = casters;
     }
 
-    /// Feed the governor one frame's cost, in milliseconds. Returns true on
-    /// the frames where the quality level actually moved, so a host can log
-    /// or surface it without polling.
+    /// Feed this renderer's own governor one frame's cost, in milliseconds, and render with the
+    /// effects quality it settles on ([`Self::fx_budget`]). Returns true on the frames where its
+    /// target moved, so a host can log it without polling.
     ///
-    /// This is OPT-IN: a host that never calls it never gets cut, which is
-    /// the right default for a tool that removes scenery. Pass the platform's
-    /// real frame time — an XR runtime hands you one, and it is the number
-    /// that matters because the Quest is fill-bound, not CPU-bound.
-    ///
-    /// One trap worth naming: do not pass a vsync-locked frame-to-frame
-    /// interval. That signal is quantised to the refresh rate, so it reads
-    /// ~16.6ms whether the frame took 3ms or 16ms of real work, and a
-    /// governor targeting 80% of budget would cut forever without ever
-    /// seeing an improvement. If a real measurement is unavailable, leave
-    /// this uncalled rather than feeding it a quantised one.
+    /// Opt-in: a host that never calls it never gets cut. Pass the platform's real frame time, never
+    /// the interval between vsync-locked frames, which reads a whole beat however light the frame
+    /// was. A host without one runs its own [`Thermometer`] on its frames' lateness and hands the
+    /// result to [`Self::set_fx_quality`].
     pub fn report_frame_ms(&mut self, ms: f32) -> bool {
-        self.thermometer.frame(ms)
+        let moved = self.fx.governor.frame(Cx::monotonic_now(), false, Some(ms as f64 / 1000.0));
+        self.set_fx_quality(self.fx.governor.fx_quality());
+        moved
     }
 
-    /// Tell the governor what this device's display budget is. Call on
-    /// startup and whenever the refresh changes — a Quest at 72Hz and the
-    /// same Quest at 120Hz want budgets nearly twice apart.
+    /// Tell the governor this device's refresh, at startup and whenever it changes: a headset at
+    /// 72 Hz and the same one at 120 Hz want budgets nearly twice apart.
     pub fn set_refresh_hz(&mut self, hz: f32) {
-        self.thermometer.set_refresh_hz(hz);
+        self.fx.governor.set_refresh_hz(hz);
     }
 
-    /// The current cuts. The renderer applies `particle_scale`,
-    /// `shadow_caster_scale` and `projected_shadows` itself; the remaining
-    /// dials (`decor_distance_scale`, `foliage_scale`, `draw_distance_scale`)
-    /// describe scenery only the world builder can identify, so a host that
-    /// places decoration should read them when deciding what to emit.
-    pub fn quality(&self) -> Quality {
-        self.thermometer.quality()
-    }
-
-    /// 0 = everything on. Higher = leaner. Pair with [`Self::quality_reason`]
-    /// when showing this to a player, so a suddenly emptier world reads as a
-    /// deliberate trade rather than a bug.
-    pub fn quality_level(&self) -> usize {
-        self.thermometer.level()
-    }
-
-    /// One line describing what the current level gave up.
-    pub fn quality_reason(&self) -> &'static str {
-        self.thermometer.reason()
-    }
-
-    /// Measured p90 frame time, once enough frames have been seen. `None`
-    /// while the window is still filling.
-    pub fn frame_p90_ms(&self) -> Option<f32> {
-        self.thermometer.p90_ms()
+    /// The governor's target effects quality, where [`Self::fx_budget`]'s glides to.
+    pub fn fx_target(&self) -> f32 {
+        self.fx.governor.fx_target()
     }
 
     /// This frame's volumetric smoke clouds (drawn once, in the late
@@ -1233,6 +1207,7 @@ impl Renderer {
         review.set_hdr_output(self.hdr_output);
         review.set_camera_relative(self.camera_relative());
         review.set_graphics_tier(self.graphics_tier);
+        review.set_fx_quality(self.fx.budget.quality);
         let csm = self.csm_config();
         review.set_csm_config(csm.tile_resolution, csm.far_range);
         review.set_cluster_config(self.clustered.config());
@@ -1555,6 +1530,12 @@ impl Renderer {
     /// its stock look until then.
     pub fn set_custom_material_pictures(&mut self, name: &str, pictures: Texture) {
         if let Some(material) = self.custom_draws.get_mut(name) { material.pictures = Some(pictures); }
+    }
+
+    /// Give an installed glazed material the rooms its near panes are traced into
+    /// ([`Self::run_portals`]); it shows their pictures until then.
+    pub fn set_custom_material_rooms(&mut self, name: &str, rooms: crate::portals::RoomTexture) {
+        if let Some(material) = self.custom_draws.get_mut(name) { material.rooms = Some(rooms); }
     }
 
     /// The installed material by name (its plan, variants and warnings).

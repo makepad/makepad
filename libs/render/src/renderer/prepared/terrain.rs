@@ -40,7 +40,7 @@ pub(super) fn levels(root: &PreparedStaticPreview, mut remaining: usize) -> Vec<
         };
         levels.push((distance, PreparedStaticPreview {
             main, extra: Vec::new(), positions, mesh_indices, min: root.min, max: root.max, prelit: root.prelit,
-            collider_parts: root.collider_parts.clone(), occluder_parts: root.occluder_parts.clone(),
+            collider_parts: root.collider_parts.clone(), occluder_parts: root.occluder_parts.clone(), occluders: Default::default(),
             lods: Vec::new(), morph: None, ao: None, lm_source: None, bake_stream: None, sdf: None,
             emitters: Default::default(), authored_collisions: Default::default(), anim_parts: Vec::new(),
             driven_parts: Vec::new(), sky: None, liquids: Default::default(),

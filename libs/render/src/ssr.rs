@@ -1,6 +1,8 @@
 //! Screen-space reflections: half-resolution trace/resolve, full-resolution
 //! environment replacement. Applied HDR colour and half-resolution history
 //! ping-pong together: the trace never reads the target this frame writes.
+//! What moves by itself takes its history along its own motion, and never the
+//! world's (`SsrFrame::movers`).
 //! After lazy creation, recording is fixed-size stack work and handle clones;
 //! no scene traversal, readback or per-frame payload allocation.
 //!
@@ -18,6 +20,8 @@ use makepad_draw::*;
 pub use makepad_scene::SsrSettings;
 use crate::volume_fog::VolumeFogCamera as SsrCamera;
 use crate::radiance_pyramid::RADIANCE_LEVELS;
+use crate::cortao::CortaoMovers;
+use crate::taa::{OBJECT_MOTION_MAX, OBJECT_MOTION_NONE, OBJECT_MOTION_RESTS};
 
 /// The surface target's alpha on a held model's pixels (the first-person view model). It is
 /// under the receiver flag's 0.5, so no pass takes the pixel as a receiver. The trace also
@@ -31,6 +35,25 @@ pub const SSR_METAL_TINT: f64 = 0.85;
 pub const SSR_CONE_SPREAD: f32 = 1.6;
 /// The resolve's denoising cross under cone tracing, relative to its plain size.
 pub const SSR_CONE_BLUR: f32 = 0.5;
+
+/// The roughness over which traced boxes give way to the environment.
+pub const FAR_ROUGHNESS: [f64; 2] = [0.2, 0.25];
+/// The same for the live clouds. The environment's prefiltered levels carry the clouds
+/// from the level the second roughness stands for on ([`CLOUDED_LEVEL`]).
+pub const CLOUD_ROUGHNESS: [f64; 2] = [0.2, 0.4];
+/// The first environment level with the clouds in it (level = roughness * 5).
+pub const CLOUDED_LEVEL: usize = 2;
+/// A receiver's Fresnel weight at which it is worth a ray.
+pub const FAR_FRESNEL: f64 = 0.04;
+/// Trace pixels a side of the patches of mirror that are traced in turns, half of them a
+/// frame: whole patches, since a GPU runs neighbouring pixels together.
+pub const FAR_PATCH: f64 = 8.0;
+/// The history a mirror traced in turns keeps: 0.9 a frame, over two.
+pub const FAR_HISTORY: f64 = 0.81;
+/// The share of its history a mover's reflection drops per screen width it moves in a frame.
+pub const MOVER_FORGETS: f64 = 20.0;
+/// How far (m) a ray goes through the static world's boxes.
+pub const CITY_REACH: f32 = 600.0;
 
 script_mod! {
     use mod.pod.*
@@ -84,6 +107,33 @@ script_mod! {
         }
     }
 
+    // The history of what moves by itself, over mod.draw.CortaoMovers. The history's
+    // depth marks a mover's texel with a w of 2.
+    mod.draw.SsrMovers = {
+        ssr_moves: fn(motion: vec2) -> bool { return motion.x < #(OBJECT_MOTION_MAX) }
+        // Is the history texel marked `mark` that of the surface with this motion?
+        ssr_same: fn(motion: vec2, mark: float) -> bool {
+            if self.u_movers.x < 0.5 { return true }
+            // What has just come to rest was a mover.
+            if !self.ssr_moves(motion) && motion.x < #((OBJECT_MOTION_RESTS + OBJECT_MOTION_NONE) * 0.5) { return true }
+            return self.ssr_moves(motion) == (mark > 1.5)
+        }
+        // Where the last frame showed the point `p`, now at `uv`, and in z its depth then,
+        // below 0 behind that camera.
+        ssr_past: fn(uv: vec2, p: vec3, motion: vec2) -> vec3 {
+            if self.ssr_moves(motion) { return vec3(uv.x + motion.x, uv.y + motion.y, self.ssr_distance(p)) }
+            let old = self.u_previous_clip * vec4(p, 1.0)
+            if old.w <= 0.000001 { return vec3(0.0, 0.0, -1.0) }
+            let at = self.ssr_uv(old)
+            return vec3(at.x, at.y, self.fog_scene_depth(p, self.u_previous_eye, self.u_previous_axis, self.u_previous_ref))
+        }
+        // Whether `previous`, the history's depth at `past`, holds that point's reflection.
+        ssr_is_past: fn(past: vec3, motion: vec2, previous: vec4) -> bool {
+            return past.z >= 0.0 && self.ssr_inside(past.xy) && self.ssr_same(motion, previous.w)
+                && previous.y < 0.5 && previous.z > 0.5 && abs(previous.x - past.z) <= max(past.z, 0.001) * 0.1
+        }
+    }
+
     mod.draw.DrawSsrTrace = mod.std.set_type_default() do #(DrawSsrTrace::script_shader(vm)){
         ..mod.draw.DrawQuad,
         ..mod.draw.SsrCamera,
@@ -98,7 +148,9 @@ script_mod! {
         radiance0: texture_2d(float)
         radiance1: texture_2d(float)
         radiance2: texture_2d(float)
-        radiance3: texture_2d(float)
+        radiance3: texture_2d(float),
+        ..mod.draw.CortaoMovers,
+        ..mod.draw.SsrMovers
         frag: fragment_position()
         // Perspective-correct world point on a uniformly stepped screen ray.
         ssr_point: fn(a: vec4, b: vec4, t: float) -> vec3 {
@@ -224,13 +276,18 @@ script_mod! {
                     if hit_surface.w > 0.5 { hit_n = self.ssr_normal(hit_surface.xy) }
                     else { hit_n = self.ssr_hit_normal(hit_uv, hit) }
                     if dot(hit_n, ray) >= 0.0 { return none }
+                    let motion = self.mover_at(hit_uv)
                     let old = self.u_previous_clip * vec4(hit, 1.0)
-                    if old.w <= 0.000001 { return none }
-                    let old_uv = self.ssr_uv(old)
+                    var old_uv = hit_uv + motion
+                    var expected = self.ssr_distance(hit)
+                    if !self.ssr_moves(motion) {
+                        if old.w <= 0.000001 { return none }
+                        old_uv = self.ssr_uv(old)
+                        expected = self.fog_scene_depth(hit, self.u_previous_eye, self.u_previous_axis, self.u_previous_ref)
+                    }
                     if !self.ssr_inside(old_uv) { return none }
-                    let expected = self.fog_scene_depth(hit, self.u_previous_eye, self.u_previous_axis, self.u_previous_ref)
                     let previous = self.previous_depth.sample_nearest(old_uv)
-                    if previous.y > 0.5 || abs(previous.x - expected) > max(expected, 0.001) * 0.1 { return none }
+                    if previous.y > 0.5 || !self.ssr_same(motion, previous.w) || abs(previous.x - expected) > max(expected, 0.001) * 0.1 { return none }
                     let edge_uv = min(min(hit_uv, vec2(1.0, 1.0) - hit_uv), min(old_uv, vec2(1.0, 1.0) - old_uv))
                     let edge = clamp(min(edge_uv.x, edge_uv.y) / 0.08, 0.0, 1.0)
                     let travel = length(hit - p)
@@ -256,12 +313,21 @@ script_mod! {
         history_tex: texture_2d(float)
         history_depth: texture_2d(float)
         depth_tex: texture_2d(float)
-        surface_tex: texture_2d(float)
+        surface_tex: texture_2d(float),
+        ..mod.draw.CortaoMovers,
+        ..mod.draw.SsrMovers
         ssr_eligible: fn(surface: vec4, background: float) -> bool {
             return surface.w > 0.5 && surface.z > self.u_ssr_gloss && background < 0.5
         }
+        // A traced texel's own share; below 0 it rested (`DrawSsrFarTrace`).
+        ssr_tap: fn(uv: vec2) -> vec4 {
+            let tap = self.trace_tex.sample_nearest(uv)
+            if tap.w > 1.5 { return vec4(tap.xyz, tap.w - 2.0) }
+            return tap
+        }
         ssr_blurred_trace: fn(gloss: float, depth: float) -> vec4 {
-            let center = self.trace_tex.sample_nearest(self.pos)
+            let center = self.ssr_tap(self.pos)
+            if center.w < 0.0 { return center }
             // The cone already widened a rough receiver's trace: a smaller
             // cross only denoises it.
             let radius = mix(4.0, 0.0, self.ssr_rough_fade(gloss)) * self.u_cone.z
@@ -285,7 +351,8 @@ script_mod! {
                 if !self.ssr_eligible(surface, self.background(raw)) { continue }
                 let d = self.ssr_distance(self.unproject(uv, raw))
                 if abs(d - depth) / max(depth, 0.001) > 0.1 { continue }
-                let tap = self.trace_tex.sample_nearest(uv)
+                let tap = self.ssr_tap(uv)
+                if tap.w < 0.0 { continue }
                 sum = sum + vec4(tap.xyz * tap.w, tap.w) * 0.125
                 weight = weight + 0.125
             }
@@ -302,26 +369,34 @@ script_mod! {
             let depth = self.ssr_distance(p)
             // Background and reflectivity are separate: an unlit lamp can
             // be a ray HIT even though it is not a reflection receiver.
-            var tag = 0.0
-            if eligible { tag = 1.0 }
-            self.fb1 = vec4(depth, background, tag, 1.0)
+            // The third is 1 where this texel holds a reflection, the fourth 2 on a mover.
+            let motion = self.mover_at(self.pos)
+            let moves = self.ssr_moves(motion)
+            var mark = 1.0
+            if moves { mark = 2.0 }
+            self.fb1 = vec4(depth, background, 0.0, mark)
             if !eligible { self.fb0 = vec4(0.0, 0.0, 0.0, 0.0); return }
             var value = self.ssr_blurred_trace(surface.z, depth)
-            let old = self.u_previous_clip * vec4(p, 1.0)
-            if self.u_ssr.w > 0.5 && old.w > 0.000001 {
-                let uv = self.ssr_uv(old)
-                if self.ssr_inside(uv) {
-                    let previous = self.history_depth.sample_nearest(uv)
-                    let expected = self.fog_scene_depth(p, self.u_previous_eye, self.u_previous_axis, self.u_previous_ref)
-                    if previous.y < 0.5 && previous.z > 0.5 && abs(previous.x - expected) <= max(expected, 0.001) * 0.1 {
-                        let history = self.history_tex.sample_nearest(uv)
-                        let confidence = mix(value.w, history.w, 0.9)
-                        let radiance = mix(value.xyz * value.w, history.xyz * history.w, 0.9)
-                        value = vec4(radiance / max(confidence, 0.000001), confidence)
-                    }
+            let rested = value.w < 0.0
+            var keep = 0.9
+            if self.trace_tex.sample_nearest(self.pos).w > 1.5 { keep = #(crate::ssr::FAR_HISTORY) }
+            if rested { value = vec4(0.0, 0.0, 0.0, 0.0); keep = 1.0 }
+            var known = !rested
+            if self.u_ssr.w > 0.5 {
+                // The mirror turns as it crosses the view, and what it showed is stale.
+                if moves && !rested { keep = keep * (1.0 - clamp(length(motion) * #(crate::ssr::MOVER_FORGETS), 0.0, 0.8)) }
+                let past = self.ssr_past(self.pos, p, motion)
+                if self.ssr_is_past(past, motion, self.history_depth.sample_nearest(past.xy)) {
+                    let history = self.history_tex.sample_nearest(past.xy)
+                    let confidence = mix(value.w, history.w, keep)
+                    let radiance = mix(value.xyz * value.w, history.xyz * history.w, keep)
+                    value = vec4(radiance / max(confidence, 0.000001), confidence)
+                    known = true
                 }
             }
             self.fb0 = value
+            // What rested without a past has nothing yet to show or to pass on.
+            if known { self.fb1 = vec4(depth, background, 1.0, mark) }
         }
     }
 
@@ -436,11 +511,90 @@ script_mod! {
             self.fb0 = self.fog_apply(scene, raw)
         }
     }
+
+    // What a reflection sees (premultiplied light, cover): the screen's hit before the
+    // static world, that before the clouds.
+    mod.draw.SsrFarMerge = {
+        far_merge: fn(near: vec4, city: vec4, clouds: vec4) -> vec4 {
+            let solid = near + city * (1.0 - near.w)
+            return solid + clouds * (1.0 - solid.w)
+        }
+    }
+
+    // The trace with what lies off the screen behind it: the screen's hit, then the
+    // static world's boxes (proxy_city.rs), then the clouds over the receiver's own
+    // environment, each filling what the ones before it leave.
+    mod.draw.DrawSsrFarTrace = mod.std.set_type_default() do #(DrawSsrFarTrace::script_shader(vm)){
+        ..mod.draw.DrawSsrTrace,
+        envspec_tex: texture_2d(float),
+        ..mod.draw.ProxyCity,
+        ..mod.draw.CloudDome,
+        ..mod.draw.SsrFarMerge,
+        ssr_near: mod.draw.DrawSsrTrace.pixel
+        // Whether this receiver is worth a ray past the screen.
+        ssr_sees_far: fn() -> bool {
+            let surface = self.surface_tex.sample_nearest(self.pos)
+            if surface.w <= 0.5 || 1.0 - surface.z >= #(crate::ssr::CLOUD_ROUGHNESS[1]) { return false }
+            if self.background(self.depth_tex.sample_nearest(self.pos).x) > 0.5 { return false }
+            return abs(self.envspec_tex.sample_nearest(self.pos).w) > #(crate::ssr::FAR_FRESNEL)
+        }
+        ssr_far: fn(near: vec4) -> vec4 {
+            if near.w >= 0.99 { return near }
+            let surface = self.surface_tex.sample_nearest(self.pos)
+            let rough = 1.0 - surface.z
+            // Rougher receivers keep the environment, which holds a blurred sky.
+            let sharp = 1.0 - smoothstep(#(crate::ssr::FAR_ROUGHNESS[0]), #(crate::ssr::FAR_ROUGHNESS[1]), rough)
+            let clouded = clamp((#(crate::ssr::CLOUD_ROUGHNESS[1]) - rough) / #(crate::ssr::CLOUD_ROUGHNESS[1] - crate::ssr::CLOUD_ROUGHNESS[0]), 0.0, 1.0)
+            let p = self.unproject(self.pos, self.depth_tex.sample_nearest(self.pos).x)
+            let n = self.ssr_normal(surface.xy)
+            let incident = self.ray_dir(self.pos)
+            if dot(n, incident) >= 0.0 { return near }
+            var ray = normalize(incident - n * (2.0 * dot(n, incident)))
+            var city = vec4(0.0, 0.0, 0.0, 0.0)
+            var clouds = vec4(0.0, 0.0, 0.0, 0.0)
+            if self.city_ctl.x > 0.5 && sharp > 0.0 {
+                // The lobe's spread, one ray a frame: the resolve gathers them.
+                let turn = fract(52.9829189 * fract(dot(self.frag.xy + vec2(self.u_ssr.z * 5.588238, self.u_ssr.z * 5.588238), vec2(0.06711056, 0.00583715))))
+                let out = fract(turn * 7.0 + self.u_ssr.z * 0.6180339)
+                let wide = rough * rough * #(crate::ssr::SSR_CONE_SPREAD as f64) * sqrt(out) * 0.7
+                var side = vec3(1.0, 0.0, 0.0)
+                if abs(ray.x) > 0.8 { side = vec3(0.0, 0.0, 1.0) }
+                let x = normalize(cross(ray, side))
+                let bent = normalize(ray + x * (wide * cos(turn * 6.2831853)) + cross(ray, x) * (wide * sin(turn * 6.2831853)))
+                if dot(bent, n) > 0.0 { ray = bent }
+                city = self.city_seen(p + n * 0.05, ray) * sharp
+            }
+            if clouded > 0.0 && ray.y > 0.0 && city.w < 0.99 { clouds = self.cloud_seen(ray) * clouded }
+            let sum = self.far_merge(vec4(near.xyz * near.w, near.w), city, clouds)
+            return vec4(sum.xyz / max(sum.w, 0.000001), sum.w)
+        }
+        // Whether the resolve finds a past to show while this receiver rests. What was
+        // hidden or off the screen has none.
+        ssr_has_past: fn() -> bool {
+            if self.u_ssr.w <= 0.5 { return false }
+            let p = self.unproject(self.pos, self.depth_tex.sample_nearest(self.pos).x)
+            let motion = self.mover_at(self.pos)
+            let past = self.ssr_past(self.pos, p, motion)
+            return self.ssr_is_past(past, motion, self.previous_depth.sample_nearest(past.xy))
+        }
+        // A receiver that sees far has 2 added to its share, and -1 there in a frame it rests.
+        pixel: fn() -> vec4 {
+            if !self.ssr_sees_far() { return self.ssr_near() }
+            let patch = floor(self.frag.xy / #(crate::ssr::FAR_PATCH))
+            if fract((patch.x + patch.y + self.u_ssr.z) * 0.5) > 0.25 && self.ssr_has_past() { return vec4(0.0, 0.0, 0.0, -1.0) }
+            let seen = self.ssr_far(self.ssr_near())
+            return vec4(seen.xyz, clamp(seen.w, 0.0, 1.0) + 2.0)
+        }
+        fragment: fn() { self.fb0 = self.pixel() }
+    }
 }
 
 #[derive(Script, ScriptHook)]
 #[repr(C)]
 pub struct DrawSsrTrace { #[deref] pub draw_super: DrawQuad }
+#[derive(Script, ScriptHook)]
+#[repr(C)]
+pub struct DrawSsrFarTrace { #[deref] pub draw_super: DrawQuad }
 #[derive(Script, ScriptHook)]
 #[repr(C)]
 pub struct DrawSsrResolve { #[deref] pub draw_super: DrawQuad }
@@ -469,8 +623,8 @@ pub struct SsrUniforms {
 impl SsrUniforms {
     pub fn active(&self) -> bool { self.settings.active() && self.mixed_output_passes }
     fn bind_settings(&self, cx: &Cx, dv: &mut DrawVars, gloss_floor: f32) {
-        dv.set_uniform(cx, live_id!(u_ssr), &[self.settings.strength, self.settings.max_distance, (self.frame % 4096) as f32, if self.history { 1.0 } else { 0.0 }]);
-        dv.set_uniform(cx, live_id!(u_ssr_gloss), &[gloss_floor]);
+        dv.set_uniform(cx, id!(u_ssr), &[self.settings.strength, self.settings.max_distance, (self.frame % 4096) as f32, if self.history { 1.0 } else { 0.0 }]);
+        dv.set_uniform(cx, id!(u_ssr_gloss), &[gloss_floor]);
     }
 }
 impl SsrHistory {
@@ -488,7 +642,9 @@ impl SsrHistory {
 struct Stage { pass: DrawPass, list: DrawList }
 impl Stage {
     fn new(cx: &mut Cx, name: &str, time: Option<f32>) -> Self {
-        Self { pass: crate::renderer::new_scene_pass(cx, name, time), list: DrawList::new(cx) }
+        let pass = crate::renderer::new_scene_pass(cx, name, time);
+        pass.set_gpu_timing_enabled(cx, std::env::var_os("TMP_POST_TIMING").is_some());
+        Self { pass, list: DrawList::new(cx) }
     }
     fn record(&mut self, cx: &mut Cx2d, size: DVec2, targets: &[&Texture], draw: &mut DrawQuad) {
         self.pass.set_size(cx, size);
@@ -510,7 +666,7 @@ impl Stage {
 struct Resources {
     trace: Stage, resolve: Stage, apply: Stage,
     raw: Texture, reflection: [Texture; 2], depth: [Texture; 2], applied: [Texture; 2],
-    draw_trace: Box<DrawSsrTrace>, draw_resolve: Box<DrawSsrResolve>, draw_apply: Box<DrawSsrApply>,
+    draw_trace: Box<DrawSsrTrace>, draw_far: Option<Box<DrawSsrFarTrace>>, draw_resolve: Box<DrawSsrResolve>, draw_apply: Box<DrawSsrApply>,
 }
 #[derive(Default)]
 pub struct SsrPass {
@@ -538,7 +694,7 @@ impl SsrPass {
         self.resources = Some(Resources {
             trace: Stage::new(cx, "reflection trace", self.scene_time), resolve: Stage::new(cx, "reflection resolve", self.scene_time), apply: Stage::new(cx, "reflection apply", self.scene_time),
             raw: target(cx), reflection: [target(cx), target(cx)], depth: [target(cx), target(cx)], applied: [target(cx), target(cx)],
-            draw_trace: trace, draw_resolve: resolve, draw_apply: apply,
+            draw_trace: trace, draw_far: None, draw_resolve: resolve, draw_apply: apply,
         });
         true
     }
@@ -582,18 +738,41 @@ impl SsrPass {
         self.flip ^= 1;
         let r = self.resources.as_mut().unwrap();
         r.trace.pass.set_pass_parent(cx.cx, r.resolve.pass.draw_pass_id());
-        for dv in [&mut r.draw_trace.draw_super.draw_vars, &mut r.draw_resolve.draw_super.draw_vars] {
+        // Until its program is ready the near trace goes on alone.
+        if frame.far.is_some() && r.draw_far.is_none() {
+            r.draw_far = cx.cx.try_with_vm(|vm| Box::new(DrawSsrFarTrace::script_new_with_default(vm)));
+        }
+        let far = frame.far.as_ref().zip(r.draw_far.as_mut()).and_then(|(far, draw)| {
+            draw.draw_super.draw_vars.ensure_compiled(cx.cx);
+            draw.draw_super.draw_vars.draw_shader_id.is_some_and(|id| cx.cx.draw_shader_ready_in(id, r.trace.pass.draw_pass_id())).then_some((far, draw))
+        });
+        let draw_trace = match far {
+            Some((far, draw)) => {
+                let dv = &mut draw.draw_super.draw_vars;
+                dv.set_texture(FAR_TEXTURES, frame.envspec);
+                match far.city {
+                    Some((city, light)) => city.bind(cx.cx, dv, FAR_TEXTURES + 1, CITY_REACH, far.pixel, &light),
+                    None => { dv.empty_texture(FAR_TEXTURES + 1); dv.set_uniform(cx.cx, id!(city_ctl), &[0.0; 4]); }
+                }
+                far.clouds.bind(cx.cx, dv);
+                &mut draw.draw_super
+            }
+            None => &mut r.draw_trace.draw_super,
+        };
+        for dv in [&mut draw_trace.draw_vars, &mut r.draw_resolve.draw_super.draw_vars] {
             uniforms.camera.bind(cx.cx, dv);
-            dv.set_uniform(cx.cx, live_id!(u_clip), &uniforms.camera.general.clip_from_world);
-            dv.set_uniform(cx.cx, live_id!(u_previous_clip), &uniforms.previous.general.clip_from_world);
-            dv.set_uniform(cx.cx, live_id!(u_previous_eye), &uniforms.previous.eye);
-            dv.set_uniform(cx.cx, live_id!(u_previous_axis), &uniforms.previous.axis);
-            dv.set_uniform(cx.cx, live_id!(u_previous_ref), &uniforms.previous.reference);
+            dv.set_uniform(cx.cx, id!(u_clip), &uniforms.camera.general.clip_from_world);
+            dv.set_uniform(cx.cx, id!(u_previous_clip), &uniforms.previous.general.clip_from_world);
+            dv.set_uniform(cx.cx, id!(u_previous_eye), &uniforms.previous.eye);
+            dv.set_uniform(cx.cx, id!(u_previous_axis), &uniforms.previous.axis);
+            dv.set_uniform(cx.cx, id!(u_previous_ref), &uniforms.previous.reference);
             uniforms.bind_settings(cx.cx, dv, frame.gloss_floor);
             let cone = if frame.radiance.is_some() { [1.0, SSR_CONE_SPREAD, SSR_CONE_BLUR, 0.0] } else { [0.0, SSR_CONE_SPREAD, 1.0, 0.0] };
-            dv.set_uniform(cx.cx, live_id!(u_cone), &cone);
+            dv.set_uniform(cx.cx, id!(u_cone), &cone);
+            let known = match frame.movers { CortaoMovers::Unknown => 0.0, CortaoMovers::None => 1.0, CortaoMovers::Drawn(_) => 2.0 };
+            dv.set_uniform(cx.cx, id!(u_movers), &[known, 0.0, 0.0, 0.0]);
         }
-        let dv = &mut r.draw_trace.draw_super.draw_vars;
+        let dv = &mut draw_trace.draw_vars;
         dv.set_texture(0, frame.depth);
         dv.set_texture(1, frame.surface);
         dv.set_texture(2, &r.applied[previous]);
@@ -604,13 +783,17 @@ impl SsrPass {
                 None => dv.empty_texture(4 + k),
             }
         }
-        r.trace.record(cx, half, &[&r.raw], &mut r.draw_trace.draw_super);
+        // Unread unless movers are drawn, but a slot is always bound.
+        let motion = if let CortaoMovers::Drawn(motion) = &frame.movers { motion } else { &r.depth[previous] };
+        dv.set_texture(TRACE_MOVERS, motion);
+        r.trace.record(cx, half, &[&r.raw], draw_trace);
         let dv = &mut r.draw_resolve.draw_super.draw_vars;
         dv.set_texture(0, &r.raw);
         dv.set_texture(1, &r.reflection[previous]);
         dv.set_texture(2, &r.depth[previous]);
         dv.set_texture(3, frame.depth);
         dv.set_texture(4, frame.surface);
+        dv.set_texture(5, motion);
         r.resolve.record(cx, half, &[&r.reflection[self.flip], &r.depth[self.flip]], &mut r.draw_resolve.draw_super);
         Some(SsrApply {
             first: r.trace.pass.draw_pass_id(), pixels, uniforms, gloss_floor: frame.gloss_floor,
@@ -667,6 +850,16 @@ impl SsrApply {
         }
     }
 }
+/// What a reflection sees off the screen.
+pub struct SsrFar<'a> {
+    pub city: Option<(&'a crate::proxy_city::CityTexture, crate::proxy_city::CityLight)>,
+    pub clouds: &'a crate::cloud_dome::CloudDome,
+    /// A trace pixel's width per metre of ray.
+    pub pixel: f32,
+}
+/// The textures of the trace; the far trace's own follow.
+const TRACE_MOVERS: usize = 4 + RADIANCE_LEVELS;
+const FAR_TEXTURES: usize = TRACE_MOVERS + 1;
 pub struct SsrFrame<'a> {
     pub settings: SsrSettings, pub gloss_floor: f32, pub camera: SsrCamera,
     pub depth: &'a Texture, pub scene: &'a Texture, pub surface: &'a Texture, pub envspec: &'a Texture,
@@ -674,6 +867,10 @@ pub struct SsrFrame<'a> {
     /// A radiance pyramid of the frame the trace reads (the previous one):
     /// the trace widens its gather with the receiver's roughness.
     pub radiance: Option<&'a [Texture; RADIANCE_LEVELS]>,
+    /// `None`: a miss keeps the receiver's environment.
+    pub far: Option<SsrFar<'a>>,
+    /// What moved by itself since the frame the trace reads.
+    pub movers: CortaoMovers,
 }
 
 #[cfg(test)]
@@ -748,6 +945,12 @@ mod tests {
         for (name, source) in [("trace", trace), ("resolve", resolve), ("apply", apply)] {
             assert!(source.contains("self.u_ssr_gloss"), "{name} must read the tier's reflection gloss floor");
         }
+        // A patch may only rest where the resolve has something to show for it.
+        let (_, far) = include_str!("ssr.rs").split_once("mod.draw.DrawSsrFarTrace =").unwrap();
+        let (far, _) = far.split_once("\n}").unwrap();
+        let rest = far.lines().find(|line| line.contains("vec4(0.0, 0.0, 0.0, -1.0)")).expect("the far trace rests");
+        assert!(rest.contains("&& self.ssr_has_past()"), "a mover's patches rested without a past: {rest}");
+        assert_eq!([far, resolve].map(|pass| pass.matches("self.ssr_is_past(past, motion, ").count()), [1, 1], "both passes judge the past alike");
         assert!(trace.contains("hit_surface.w - #(crate::ssr::SSR_HELD_SURFACE)"),
             "the trace must refuse a hit on a held model by its surface marker");
     }

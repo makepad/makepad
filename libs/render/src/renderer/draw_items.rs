@@ -223,7 +223,7 @@ pub(super) struct SdfMeta {
 /// cookie atlas slot, which the paint lane never reads as cookies (it keeps
 /// the no-cookie hooks); shaders/splat.rs reads it only through the weight
 /// lookup and `splat_band_texel`.
-const SPLAT_MAP_SLOT: LiveId = live_id!(cookie_atlas);
+const SPLAT_MAP_SLOT: LiveId = id!(cookie_atlas);
 
 pub(super) const SDF_SOFT_BASE: f32 = 0.05;
 pub(super) const SDF_SOFT_HARDEN: f32 = 0.10;
@@ -415,11 +415,12 @@ pub(super) struct MaterialOptics {
     pub(super) sheet: [f32; 4],
     /// The weather's grip: porosity, wear (`weather_mat`, shaders/weathering.rs).
     pub(super) weathering: [f32; 4],
+    pub(super) ageing: [f32; 4],
 }
 
 impl Default for MaterialOptics {
     fn default() -> Self {
-        Self { optics: [0.0, 1.5, 0.0, 0.03], retention: [1.0, 1.0, 1.0, 0.0], sheet: [1.0, 1.0, 1.0, 0.0], weathering: [-1.0, -1.0, 0.0, 0.0] }
+        Self { optics: [0.0, 1.5, 0.0, 0.03], retention: [1.0, 1.0, 1.0, 0.0], sheet: [1.0, 1.0, 1.0, 0.0], weathering: [-1.0, -1.0, 0.0, 0.0], ageing: [0.0; 4] }
     }
 }
 
@@ -437,6 +438,7 @@ impl MaterialOptics {
             retention: [a.x, a.y, a.z, if d.is_finite() && d > 0.0 { 1.0 / d } else { 0.0 }],
             sheet: [s.x, s.y, s.z, pbr.subsurface],
             weathering: pbr.weathering,
+            ageing: pbr.ageing,
         }
     }
 }
@@ -538,8 +540,8 @@ impl ModelDraw<'_> {
     /// draws as an item of its own.
     pub(super) fn add_emission(&mut self, cx: &Cx, e: Vec3f) {
         if let Some(d) = self.pbr() {
-            let was = d.skinned.uniform_value(cx, live_id!(emissive));
-            d.skinned.draw_vars.set_uniform(cx, live_id!(emissive), &[was[0] + e.x, was[1] + e.y, was[2] + e.z]);
+            let was = d.skinned.uniform_value(cx, id!(emissive));
+            d.skinned.draw_vars.set_uniform(cx, id!(emissive), &[was[0] + e.x, was[1] + e.y, was[2] + e.z]);
         }
     }
 
@@ -552,7 +554,7 @@ impl ModelDraw<'_> {
         if let Some(d) = self.pbr() {
             let gain = crate::material_surface::lamp_gain(role, lamps, lamp_level);
             let e = surface.definition.emissive;
-            d.skinned.draw_vars.set_uniform(cx, live_id!(emissive), &[e[0] * gain, e[1] * gain, e[2] * gain]);
+            d.skinned.draw_vars.set_uniform(cx, id!(emissive), &[e[0] * gain, e[1] * gain, e[2] * gain]);
         }
     }
 
@@ -570,8 +572,8 @@ impl ModelDraw<'_> {
         self.base().fur_layer.x = 0.0;
         // Wind rides the morph lanes (morph_ctl.w = -1, draw_models sets it
         // after this call for foliage layers); every other draw sways nothing.
-        if self.base().uniform_value(cx, live_id!(morph_ctl))[3] < 0.0 {
-            self.base().draw_vars.set_uniform(cx, live_id!(morph_ctl), &[0.0, 0.0, 0.0, 0.0]);
+        if self.base().uniform_value(cx, id!(morph_ctl))[3] < 0.0 {
+            self.base().draw_vars.set_uniform(cx, id!(morph_ctl), &[0.0, 0.0, 0.0, 0.0]);
         }
         self.base().tex_mag = vec2f(if m.mag_nearest { 1.0 } else { 0.0 }, 0.0);
         let msdf = m.surface.as_ref().and_then(|s| s.definition.msdf);
@@ -583,11 +585,11 @@ impl ModelDraw<'_> {
             base.tex_mag.x = if text.plate_cells.is_some() { 4.0 } else { 3.0 };
             (text.fill, text.border, [text.border_width, text.range, size.0 as f32, size.1 as f32], text.plate_cells.unwrap_or([0.0; 4]), m.surface.as_ref().unwrap().definition.base_alpha)
         } else { ([0.0; 4], [0.0; 4], [0.0; 4], [0.0; 4], 1.0) };
-        base.draw_vars.set_uniform(cx, live_id!(msdf_fill), &fill);
-        base.draw_vars.set_uniform(cx, live_id!(msdf_border), &border);
-        base.draw_vars.set_uniform(cx, live_id!(msdf_ctl), &ctl);
-        base.draw_vars.set_uniform(cx, live_id!(msdf_plate_cells), &cells);
-        base.draw_vars.set_uniform(cx, live_id!(msdf_ink_alpha), &[ink_alpha]);
+        base.draw_vars.set_uniform(cx, id!(msdf_fill), &fill);
+        base.draw_vars.set_uniform(cx, id!(msdf_border), &border);
+        base.draw_vars.set_uniform(cx, id!(msdf_ctl), &ctl);
+        base.draw_vars.set_uniform(cx, id!(msdf_plate_cells), &cells);
+        base.draw_vars.set_uniform(cx, id!(msdf_ink_alpha), &[ink_alpha]);
         let program_blend = match self {
             ModelDraw::Custom(_, material) => material.blend,
             _ => Blend::Opaque,
@@ -632,35 +634,36 @@ impl ModelDraw<'_> {
                     _ => {}
                 }
             }
-            vars.set_uniform(cx, live_id!(optics), &m.optics.optics);
-            vars.set_uniform(cx, live_id!(retention), &m.optics.retention);
-            vars.set_uniform(cx, live_id!(sheet), &m.optics.sheet);
-            vars.set_uniform(cx, live_id!(weather_mat), &m.optics.weathering);
-            vars.set_uniform(cx, live_id!(metallic), &[m.metallic]);
-            vars.set_uniform(cx, live_id!(roughness), &[m.roughness]);
-            vars.set_uniform(cx, live_id!(orm_on), &[if m.orm_on { 1.0 } else { 0.0 }]);
-            vars.set_uniform(cx, live_id!(surface_on), &[surface_on]);
-            vars.set_uniform(cx, live_id!(material_alpha), &[material_alpha]);
-            vars.set_uniform(cx, live_id!(alpha_mode), &[alpha_mode]);
-            vars.set_uniform(cx, live_id!(alpha_cutoff), &[alpha_cutoff]);
-            vars.set_uniform(cx, live_id!(tex_alpha), &[tex_alpha]);
-            vars.set_uniform(cx, live_id!(normal_scale), &[normal_scale]);
-            vars.set_uniform(cx, live_id!(occlusion_strength), &[occlusion_strength]);
-            vars.set_uniform(cx, live_id!(emissive), &[emissive.x, emissive.y, emissive.z]);
-            vars.set_uniform(cx, live_id!(double_sided), &[double_sided]);
-            vars.set_uniform(cx, live_id!(triplanar), &[triplanar]);
+            vars.set_uniform(cx, id!(optics), &m.optics.optics);
+            vars.set_uniform(cx, id!(retention), &m.optics.retention);
+            vars.set_uniform(cx, id!(sheet), &m.optics.sheet);
+            vars.set_uniform(cx, id!(weather_mat), &m.optics.weathering);
+            vars.set_uniform(cx, id!(ageing), &m.optics.ageing);
+            vars.set_uniform(cx, id!(metallic), &[m.metallic]);
+            vars.set_uniform(cx, id!(roughness), &[m.roughness]);
+            vars.set_uniform(cx, id!(orm_on), &[if m.orm_on { 1.0 } else { 0.0 }]);
+            vars.set_uniform(cx, id!(surface_on), &[surface_on]);
+            vars.set_uniform(cx, id!(material_alpha), &[material_alpha]);
+            vars.set_uniform(cx, id!(alpha_mode), &[alpha_mode]);
+            vars.set_uniform(cx, id!(alpha_cutoff), &[alpha_cutoff]);
+            vars.set_uniform(cx, id!(tex_alpha), &[tex_alpha]);
+            vars.set_uniform(cx, id!(normal_scale), &[normal_scale]);
+            vars.set_uniform(cx, id!(occlusion_strength), &[occlusion_strength]);
+            vars.set_uniform(cx, id!(emissive), &[emissive.x, emissive.y, emissive.z]);
+            vars.set_uniform(cx, id!(double_sided), &[double_sided]);
+            vars.set_uniform(cx, id!(triplanar), &[triplanar]);
             // A crown layer keeps its normals and reads its vertex colour as
             // occlusion (shaders/foliage.rs); the other lanes have no `crown`.
-            vars.set_uniform(cx, live_id!(crown), &[crown]);
+            vars.set_uniform(cx, id!(crown), &[crown]);
             if let Some(id)=d.skinned.draw_vars.draw_shader_id {
-                for (name,texture) in [(live_id!(normal_map),m.surface.as_ref().map(|s|&s.normal)),(live_id!(emissive_map),m.surface.as_ref().map(|s|&s.emissive))] {
+                for (name,texture) in [(id!(normal_map),m.surface.as_ref().map(|s|&s.normal)),(id!(emissive_map),m.surface.as_ref().map(|s|&s.emissive))] {
                     if let Some(slot)=cx.draw_shaders[id.index].mapping.textures.iter().position(|t|t.id==name).filter(|slot|*slot<d.skinned.draw_vars.texture_slots.len()){d.skinned.draw_vars.set_texture(slot,texture.unwrap_or(&m.orm));}
                 }
                 // The occlusion rides the ORM's red, so this slot holds the
                 // frame's cookie atlas (clustered.rs binds it with the lane),
                 // or a stand-in's depth atlas (shaders/impostor.rs); the ORM
                 // only stands in while no atlas is bound yet.
-                if let Some(slot)=cx.draw_shaders[id.index].mapping.textures.iter().position(|t|t.id==live_id!(cookie_atlas)).filter(|slot|*slot<d.skinned.draw_vars.texture_slots.len()){
+                if let Some(slot)=cx.draw_shaders[id.index].mapping.textures.iter().position(|t|t.id==id!(cookie_atlas)).filter(|slot|*slot<d.skinned.draw_vars.texture_slots.len()){
                     match m.surface.as_ref().filter(|s|s.definition.impostor>0.0) {
                         Some(s)=>d.skinned.draw_vars.set_texture(slot,&s.occlusion),
                         None=>if d.skinned.draw_vars.texture_slots[slot].is_none(){d.skinned.draw_vars.set_texture(slot,&m.orm);}
@@ -673,29 +676,29 @@ impl ModelDraw<'_> {
             if let Some(id) = d.skinned.draw_vars.draw_shader_id {
                 // A shader past the draw-call slot budget degrades (the map
                 // stays unbound) instead of panicking the whole scene draw.
-                if let Some(slot) = cx.draw_shaders[id.index].mapping.textures.iter().position(|t| t.id == live_id!(orm_map)).filter(|slot| *slot < d.skinned.draw_vars.texture_slots.len()) {
+                if let Some(slot) = cx.draw_shaders[id.index].mapping.textures.iter().position(|t| t.id == id!(orm_map)).filter(|slot| *slot < d.skinned.draw_vars.texture_slots.len()) {
                     d.skinned.draw_vars.set_texture(slot, &m.orm);
                 }
             }
         }
         // One recipe per layer: only the shell FRACTION differs between the
         // instances a layer emits, and that stays on the instance stream.
-        self.base().draw_vars.set_uniform(cx, live_id!(fur), &[fur.x, fur.y, fur.z, fur.w]);
+        self.base().draw_vars.set_uniform(cx, id!(fur), &[fur.x, fur.y, fur.z, fur.w]);
         // A hooked program's own pictures and the layer's paint terms, which it
         // composes over the layer's plain maps (custom_material.rs SceneLayerPaint).
         if let ModelDraw::Custom(_, d) = &mut *self {
             let vars = &mut d.draw.pbr.skinned.draw_vars;
             if let (Some(id), Some(pictures)) = (vars.draw_shader_id, &d.pictures) {
-                if let Some(slot) = cx.draw_shaders[id.index].mapping.textures.iter().position(|t| t.id == live_id!(emissive_map)).filter(|slot| *slot < vars.texture_slots.len()) {
+                if let Some(slot) = cx.draw_shaders[id.index].mapping.textures.iter().position(|t| t.id == id!(emissive_map)).filter(|slot| *slot < vars.texture_slots.len()) {
                     vars.set_texture(slot, pictures);
                 }
             }
             let paint = m.surface.as_ref().and_then(|s| s.splat.as_ref());
             let hex = paint.map_or(0.0, |p| p.stochastic[0][0]);
-            vars.set_uniform(cx, live_id!(layer_on), &[if paint.is_some() { 1.0 } else { 0.0 }, hex, 0.0, 0.0]);
+            vars.set_uniform(cx, id!(layer_on), &[if paint.is_some() { 1.0 } else { 0.0 }, hex, 0.0, 0.0]);
             if let Some(p) = paint {
-                vars.set_uniform(cx, live_id!(layer_surface), &p.surface[0]);
-                vars.set_uniform(cx, live_id!(layer_macro), &p.macro_variation[0]);
+                vars.set_uniform(cx, id!(layer_surface), &p.surface[0]);
+                vars.set_uniform(cx, id!(layer_macro), &p.macro_variation[0]);
             }
         }
         // A terrain tile's paint: the layer arrays, the weight map (on the
@@ -703,28 +706,28 @@ impl ModelDraw<'_> {
         // terms. Slot 0 (the albedo array) is bound per draw by the lane.
         if let (ModelDraw::Splat(d), Some(p)) = (&mut *self, m.surface.as_ref().and_then(|s| s.splat.as_ref())) {
             let vars = &mut d.pbr.skinned.draw_vars;
-            vars.set_uniform(cx, live_id!(occlusion_strength), &[0.0]);
-            vars.set_uniform(cx, live_id!(splat_map), &p.map);
-            vars.set_uniform(cx, live_id!(splat_size), &p.size);
-            for (i, id) in [live_id!(splat_l0), live_id!(splat_l1), live_id!(splat_l2), live_id!(splat_l3), live_id!(splat_l4), live_id!(splat_l5), live_id!(splat_l6), live_id!(splat_l7)].into_iter().enumerate() {
+            vars.set_uniform(cx, id!(occlusion_strength), &[0.0]);
+            vars.set_uniform(cx, id!(splat_map), &p.map);
+            vars.set_uniform(cx, id!(splat_size), &p.size);
+            for (i, id) in [id!(splat_l0), id!(splat_l1), id!(splat_l2), id!(splat_l3), id!(splat_l4), id!(splat_l5), id!(splat_l6), id!(splat_l7)].into_iter().enumerate() {
                 vars.set_uniform(cx, id, &p.params[i]);
             }
             // One uniform branch skips relief work for the entire draw.
-            vars.set_uniform(cx, live_id!(splat_relief_on), &[if p.surface.iter().any(|p| p[0] > 0.0) { 1.0 } else { 0.0 }]);
-            for (i, id) in [live_id!(splat_s0), live_id!(splat_s1), live_id!(splat_s2), live_id!(splat_s3), live_id!(splat_s4), live_id!(splat_s5), live_id!(splat_s6), live_id!(splat_s7)].into_iter().enumerate() {
+            vars.set_uniform(cx, id!(splat_relief_on), &[if p.surface.iter().any(|p| p[0] > 0.0) { 1.0 } else { 0.0 }]);
+            for (i, id) in [id!(splat_s0), id!(splat_s1), id!(splat_s2), id!(splat_s3), id!(splat_s4), id!(splat_s5), id!(splat_s6), id!(splat_s7)].into_iter().enumerate() {
                 vars.set_uniform(cx, id, &p.surface[i]);
             }
-            for (i, id) in [live_id!(splat_m0), live_id!(splat_m1), live_id!(splat_m2), live_id!(splat_m3), live_id!(splat_m4), live_id!(splat_m5), live_id!(splat_m6), live_id!(splat_m7)].into_iter().enumerate() {
+            for (i, id) in [id!(splat_m0), id!(splat_m1), id!(splat_m2), id!(splat_m3), id!(splat_m4), id!(splat_m5), id!(splat_m6), id!(splat_m7)].into_iter().enumerate() {
                 vars.set_uniform(cx, id, &p.macro_variation[i]);
             }
-            vars.set_uniform(cx, live_id!(splat_hex_a), &p.stochastic[0]);
-            vars.set_uniform(cx, live_id!(splat_hex_b), &p.stochastic[1]);
+            vars.set_uniform(cx, id!(splat_hex_a), &p.stochastic[0]);
+            vars.set_uniform(cx, id!(splat_hex_b), &p.stochastic[1]);
             // A worn road part's band (zero: none, the masks are skipped).
-            vars.set_uniform(cx, live_id!(splat_band), &p.band[0]);
-            vars.set_uniform(cx, live_id!(splat_band_map), &p.band[1]);
-            vars.set_uniform(cx, live_id!(splat_wear), &p.band[2]);
+            vars.set_uniform(cx, id!(splat_band), &p.band[0]);
+            vars.set_uniform(cx, id!(splat_band_map), &p.band[1]);
+            vars.set_uniform(cx, id!(splat_wear), &p.band[2]);
             if let Some(id) = vars.draw_shader_id {
-                for (name, texture) in [(live_id!(normal_map), &p.normal), (SPLAT_MAP_SLOT, &p.weights)] {
+                for (name, texture) in [(id!(normal_map), &p.normal), (SPLAT_MAP_SLOT, &p.weights)] {
                     if let Some(slot) = cx.draw_shaders[id.index].mapping.textures.iter().position(|t| t.id == name).filter(|slot| *slot < vars.texture_slots.len()) {
                         vars.set_texture(slot, texture);
                     }
@@ -733,18 +736,14 @@ impl ModelDraw<'_> {
         }
     }
 
-    pub(super) fn submit(&mut self, cx: &mut Cx3d, distance: f32, fur_budget: &mut usize) -> usize {
-        self.submit_as(cx, distance, fur_budget, None)
-    }
-
-    /// `submit`, with the base layer drawn through `opaque` (the lane's
-    /// no-discard variant, opaque.rs) when the caller knows it cuts no pixel.
+    /// The base layer is drawn through `opaque` (the lane's no-discard
+    /// variant, variants.rs) when the caller knows it cuts no pixel.
     /// Fur shells always keep the stock shader: they discard by design.
-    pub(super) fn submit_as(&mut self, cx: &mut Cx3d, distance: f32, fur_budget: &mut usize, opaque: Option<DrawShaderId>) -> usize {
+    pub(super) fn submit(&mut self, cx: &mut Cx3d, distance: f32, fur_budget: &mut usize, opaque: Option<DrawShaderId>) -> usize {
         let draw = self.base();
         if !draw.draw_vars.can_instance() { return 0; }
         let triangles = draw.draw_vars.geometry_id.map_or(0, |id| cx.cx.geometries[id].indices.len() / 3);
-        let fur_length = draw.uniform_value(cx.cx, live_id!(fur))[0];
+        let fur_length = draw.uniform_value(cx.cx, id!(fur))[0];
         let shells = crate::material_surface::fur_shell_count(fur_length, &draw.transform, distance, triangles, fur_budget);
         let stock = draw.draw_vars.draw_shader_id;
         for layer in 0..=shells {

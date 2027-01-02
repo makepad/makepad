@@ -176,6 +176,28 @@ pub enum ImageEncoding {
     Linear,
     Normal,
 }
+/// The end of a PNG's signature and header, where its other chunks start.
+const PNG_HEADER: usize = 33;
+
+/// The private chunks (their second letter is small) between a PNG's header
+/// and its pixels, whole.
+pub(crate) fn private_chunks(png: &[u8]) -> Vec<u8> {
+    let (mut out, mut at) = (Vec::new(), PNG_HEADER);
+    while let Some(head) = png.get(at..at + 8) {
+        let end = at + 12 + u32::from_be_bytes(head[..4].try_into().unwrap()) as usize;
+        let Some(chunk) = png.get(at..end).filter(|_| &head[4..] != b"IDAT") else { break };
+        if head[5].is_ascii_lowercase() { out.extend_from_slice(chunk); }
+        at = end;
+    }
+    out
+}
+
+/// `png` with `chunks` after its header.
+pub(crate) fn with_chunks(png: &[u8], chunks: &[u8]) -> Vec<u8> {
+    let (head, rest) = png.split_at(PNG_HEADER);
+    [head, chunks, rest].concat()
+}
+
 impl RgbaImage {
     pub fn new(width: u32, height: u32, color: [u8; 4], limits: &Limits) -> Result<Self> {
         let len = rgba_dimensions(width, height, limits)?;

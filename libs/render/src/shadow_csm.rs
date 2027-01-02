@@ -1746,12 +1746,12 @@ mod tests {
             let mut draw = crate::shaders::DrawScenePbr::script_new_with_default(vm);
             let id = draw.skinned.draw_vars.shader_id_in(vm).expect("DrawScenePbr registered");
             let mapping = &vm.cx().draw_shaders[id.index].mapping;
-            for name in [live_id!(csm_pcss), live_id!(csm_rect0), live_id!(csm_rect3), live_id!(csm_mover_ctl)] {
+            for name in [id!(csm_pcss), id!(csm_rect0), id!(csm_rect3), id!(csm_mover_ctl)] {
                 assert!(mapping.dyn_uniforms.inputs.iter().any(|u| u.id == name), "{name:?} is not a uniform");
             }
             assert!(mapping.dyn_uniforms.total_slots <= DRAW_CALL_MAX_UNIFORM_FLOATS, "{} uniform floats", mapping.dyn_uniforms.total_slots);
             assert!(mapping.textures.len() <= DRAW_CALL_TEXTURE_SLOTS);
-            assert!(mapping.textures.iter().filter(|t| t.id != live_id!(morph_map)).count() <= 16, "WebGL2 guarantees 16 fragment textures");
+            assert!(mapping.textures.iter().filter(|t| t.id != id!(morph_map)).count() <= 16, "WebGL2 guarantees 16 fragment textures");
             let errors = vm.take_errors();
             assert!(errors.is_empty(), "script errors: {errors:#?}");
         });

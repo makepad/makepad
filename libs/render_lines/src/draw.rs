@@ -436,10 +436,10 @@ fn screen_ortho(viewport: (f32, f32), px_scale: f32) -> Mat4f {
 }
 
 fn set_camera(dv: &mut DrawVars, cx: &Cx, m: &Mat4f, view: &LineView) {
-    for (k, id) in [live_id!(u_c0), live_id!(u_c1), live_id!(u_c2), live_id!(u_c3)].into_iter().enumerate() {
+    for (k, id) in [id!(u_c0), id!(u_c1), id!(u_c2), id!(u_c3)].into_iter().enumerate() {
         dv.set_uniform(cx, id, &m.v[4 * k..4 * k + 4]);
     }
-    dv.set_uniform(cx, live_id!(u_vp), &[view.viewport.0, view.viewport.1, view.px_scale, m.v[5]]);
+    dv.set_uniform(cx, id!(u_vp), &[view.viewport.0, view.viewport.1, view.px_scale, m.v[5]]);
 }
 
 fn flag(b: bool) -> f32 {
@@ -493,13 +493,13 @@ impl LineRenderer {
         let dv = if s.blend == Blend::Max { &mut self.seg_max.draw_vars } else { &mut self.seg.draw_vars };
         set_camera(dv, cx.cx, &view.matrix(s.space), view);
         let world = s.width_unit == WidthUnit::World && s.space == Space::World;
-        dv.set_uniform(cx.cx, live_id!(u_mode), &[flag(world), flag(s.blend == Blend::Add), flag(s.round_caps), s.min_px]);
-        dv.set_uniform(cx.cx, live_id!(u_dash), &[s.dash.max(0.0), s.gap.max(0.0), s.dash_offset, s.intensity]);
+        dv.set_uniform(cx.cx, id!(u_mode), &[flag(world), flag(s.blend == Blend::Add), flag(s.round_caps), s.min_px]);
+        dv.set_uniform(cx.cx, id!(u_dash), &[s.dash.max(0.0), s.gap.max(0.0), s.dash_offset, s.intensity]);
         let end = if s.trim_end < 0.0 { 1.0e30 } else { s.trim_end };
-        dv.set_uniform(cx.cx, live_id!(u_trim), &[s.trim_start, end, s.tail.max(0.0), flag(s.edge == LineEdge::Inner)]);
+        dv.set_uniform(cx.cx, id!(u_trim), &[s.trim_start, end, s.tail.max(0.0), flag(s.edge == LineEdge::Inner)]);
         let fade_on = s.space == Space::World && s.fade.1 > s.fade.0;
-        dv.set_uniform(cx.cx, live_id!(u_fade), &[s.fade.0, s.fade.1, flag(fade_on), 0.0]);
-        dv.set_uniform(cx.cx, live_id!(u_birth), &[s.time, s.birth_fade.max(0.0), s.life.max(0.0), 0.0]);
+        dv.set_uniform(cx.cx, id!(u_fade), &[s.fade.0, s.fade.1, flag(fade_on), 0.0]);
+        dv.set_uniform(cx.cx, id!(u_birth), &[s.time, s.birth_fade.max(0.0), s.life.max(0.0), 0.0]);
         dv.options.depth_write = false;
         if let Some(mut mi) = cx.begin_many_instances(dv) {
             mi.instances.extend_from_slice(&batch.data);
@@ -517,10 +517,10 @@ impl LineRenderer {
         let dv = if s.blend == Blend::Max { &mut self.pts_max.draw_vars } else { &mut self.pts.draw_vars };
         set_camera(dv, cx.cx, &view.matrix(s.space), view);
         let world = s.size_unit == WidthUnit::World && s.space == Space::World;
-        dv.set_uniform(cx.cx, live_id!(u_mode), &[flag(world), flag(s.blend == Blend::Add), s.shape.code(), s.min_px]);
+        dv.set_uniform(cx.cx, id!(u_mode), &[flag(world), flag(s.blend == Blend::Add), s.shape.code(), s.min_px]);
         let fade_on = s.space == Space::World && s.fade.1 > s.fade.0;
-        dv.set_uniform(cx.cx, live_id!(u_fade), &[s.fade.0, s.fade.1, flag(fade_on), s.intensity]);
-        dv.set_uniform(cx.cx, live_id!(u_birth), &[s.time, s.birth_fade.max(0.0), s.life.max(0.0), 0.0]);
+        dv.set_uniform(cx.cx, id!(u_fade), &[s.fade.0, s.fade.1, flag(fade_on), s.intensity]);
+        dv.set_uniform(cx.cx, id!(u_birth), &[s.time, s.birth_fade.max(0.0), s.life.max(0.0), 0.0]);
         dv.options.depth_write = false;
         if let Some(mut mi) = cx.begin_many_instances(dv) {
             mi.instances.extend_from_slice(&batch.data);

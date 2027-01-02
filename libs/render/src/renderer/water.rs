@@ -24,25 +24,25 @@ type Bed = (Texture, [f32; 4], [f32; 2]);
 fn bind_bed(cx: &Cx, dv: &mut DrawVars, bed: Option<&Bed>, blank: &Texture) {
     match bed {
         Some((tex, rect, decode)) => {
-            crate::fast_gi::bind_texture(cx, dv, live_id!(bed_tex), tex);
-            dv.set_uniform(cx, live_id!(bed_rect), rect);
-            dv.set_uniform(cx, live_id!(bed_decode), &[decode[0], decode[1], 1.0, 0.0]);
+            crate::fast_gi::bind_texture(cx, dv, id!(bed_tex), tex);
+            dv.set_uniform(cx, id!(bed_rect), rect);
+            dv.set_uniform(cx, id!(bed_decode), &[decode[0], decode[1], 1.0, 0.0]);
         }
         None => {
-            crate::fast_gi::bind_texture(cx, dv, live_id!(bed_tex), blank);
-            dv.set_uniform(cx, live_id!(bed_decode), &[0.0, 1.0, 0.0, 0.0]);
+            crate::fast_gi::bind_texture(cx, dv, id!(bed_tex), blank);
+            dv.set_uniform(cx, id!(bed_decode), &[0.0, 1.0, 0.0, 0.0]);
         }
     }
 }
 
 fn bind_waves(cx: &Cx, dv: &mut DrawVars, volume: &WaterSurface, cx_: f32, cz_: f32) {
     const WAVE_A: [LiveId; 8] = [
-        live_id!(wave_a0), live_id!(wave_a1), live_id!(wave_a2), live_id!(wave_a3),
-        live_id!(wave_a4), live_id!(wave_a5), live_id!(wave_a6), live_id!(wave_a7),
+        id!(wave_a0), id!(wave_a1), id!(wave_a2), id!(wave_a3),
+        id!(wave_a4), id!(wave_a5), id!(wave_a6), id!(wave_a7),
     ];
     const WAVE_B: [LiveId; 8] = [
-        live_id!(wave_b0), live_id!(wave_b1), live_id!(wave_b2), live_id!(wave_b3),
-        live_id!(wave_b4), live_id!(wave_b5), live_id!(wave_b6), live_id!(wave_b7),
+        id!(wave_b0), id!(wave_b1), id!(wave_b2), id!(wave_b3),
+        id!(wave_b4), id!(wave_b5), id!(wave_b6), id!(wave_b7),
     ];
     let (a, b) = pack_wave_uniforms(volume);
     for i in 0..MAX_WAVES {
@@ -50,7 +50,7 @@ fn bind_waves(cx: &Cx, dv: &mut DrawVars, volume: &WaterSurface, cx_: f32, cz_: 
         dv.set_uniform(cx, WAVE_B[i], &b[i]);
     }
     let amp = volume.amp_sum().max(0.01);
-    dv.set_uniform(cx, live_id!(water_center), &[cx_, volume.level(), cz_, 1.0 / amp]);
+    dv.set_uniform(cx, id!(water_center), &[cx_, volume.level(), cz_, 1.0 / amp]);
 }
 
 /// Segments around each ring of the surface mesh.
@@ -506,17 +506,17 @@ impl Renderer {
         water_draw.draw_vars.ensure_compiled(cx.cx);
         let dv = &mut water_draw.draw_vars;
         let lin = self.lin_ctl();
-        dv.set_uniform(cx.cx, live_id!(lin_ctl), &lin);
-        dv.set_uniform(cx.cx, live_id!(water_eye), &[camera_pos.x, camera_pos.y, camera_pos.z, if opaque.is_some() { 1.0 } else { 0.0 }]);
-        dv.set_uniform(cx.cx, live_id!(fog_ctl), &self.clustered.fog_ctl);
-        dv.set_uniform(cx.cx, live_id!(fog_eye), &self.clustered.fog_eye);
-        dv.set_uniform(cx.cx, live_id!(fog_sun), &self.clustered.fog_sun);
-        dv.set_uniform(cx.cx, live_id!(fog_glow), &self.clustered.fog_glow);
-        dv.set_uniform(cx.cx, live_id!(key_spec), &self.clustered.key_spec);
-        dv.set_uniform(cx.cx, live_id!(key_tint), &self.clustered.key_tint);
+        dv.set_uniform(cx.cx, id!(lin_ctl), &lin);
+        dv.set_uniform(cx.cx, id!(water_eye), &[camera_pos.x, camera_pos.y, camera_pos.z, if opaque.is_some() { 1.0 } else { 0.0 }]);
+        dv.set_uniform(cx.cx, id!(fog_ctl), &self.clustered.fog_ctl);
+        dv.set_uniform(cx.cx, id!(fog_eye), &self.clustered.fog_eye);
+        dv.set_uniform(cx.cx, id!(fog_sun), &self.clustered.fog_sun);
+        dv.set_uniform(cx.cx, id!(fog_glow), &self.clustered.fog_glow);
+        dv.set_uniform(cx.cx, id!(key_spec), &self.clustered.key_spec);
+        dv.set_uniform(cx.cx, id!(key_tint), &self.clustered.key_tint);
         let projection = cx.cx.passes[cx.current_pass_id()].pass_uniforms.camera_projection;
-        dv.set_uniform(cx.cx, live_id!(water_projection), &[projection.v[10], projection.v[14]]);
-        dv.set_uniform(cx.cx, live_id!(water_unproject), &projection.invert().v);
+        dv.set_uniform(cx.cx, id!(water_projection), &[projection.v[10], projection.v[14]]);
+        dv.set_uniform(cx.cx, id!(water_unproject), &projection.invert().v);
         let gpu = &self.water;
         let blank = gpu.blank.clone().unwrap();
         let ibl = self.ibl_texture();
@@ -525,15 +525,15 @@ impl Renderer {
             ctl[1] *= intensity.max(0.0);
             ctl[3] = blur.clamp(0.0, 1.0);
         }
-        dv.set_uniform(cx.cx, live_id!(ibl_ctl), &ctl);
-        crate::fast_gi::bind_texture(cx.cx, dv, live_id!(detail_map), ibl.unwrap_or(&blank));
+        dv.set_uniform(cx.cx, id!(ibl_ctl), &ctl);
+        crate::fast_gi::bind_texture(cx.cx, dv, id!(detail_map), ibl.unwrap_or(&blank));
         if let Some(slot) = dv.draw_shader_id.and_then(|id| cx.cx.draw_shaders[id.index].mapping.textures.iter()
-            .position(|t| t.id == live_id!(csm_map))) {
+            .position(|t| t.id == id!(csm_map))) {
             Self::write_csm_uniforms(cx.cx, dv, &self.gpu_baker.csm_binding(), &blank, slot, self.shadow_debug);
         }
-        crate::fast_gi::bind_texture(cx.cx, dv, live_id!(sky_tex), gpu.sky.as_ref().unwrap_or(&blank));
-        crate::fast_gi::bind_texture(cx.cx, dv, live_id!(sierra_opaque), opaque.map_or(&blank, |view| &view.colour));
-        crate::fast_gi::bind_texture(cx.cx, dv, live_id!(sierra_depth), opaque.map_or(&blank, |view| &view.depth));
+        crate::fast_gi::bind_texture(cx.cx, dv, id!(sky_tex), gpu.sky.as_ref().unwrap_or(&blank));
+        crate::fast_gi::bind_texture(cx.cx, dv, id!(sierra_opaque), opaque.map_or(&blank, |view| &view.colour));
+        crate::fast_gi::bind_texture(cx.cx, dv, id!(sierra_depth), opaque.map_or(&blank, |view| &view.depth));
         bind_bed(cx.cx, dv, gpu.bed.as_ref(), &blank);
         let Some(rings) = gpu.mesh.as_ref() else { return };
         for (index, volume) in water.volumes.iter().enumerate().filter(|(_, v)| v.draw_sheet) {
@@ -576,8 +576,8 @@ impl Renderer {
             } else {
                 (&blank, [0.0; 4])
             };
-            crate::fast_gi::bind_texture(cx.cx, dv, live_id!(foam_tex), foam);
-            dv.set_uniform(cx.cx, live_id!(foam_rect), &rect_foam);
+            crate::fast_gi::bind_texture(cx.cx, dv, id!(foam_tex), foam);
+            dv.set_uniform(cx.cx, id!(foam_rect), &rect_foam);
             // Is this the water the lit scene absorbs through (uw_*)?
             let uw = self.clustered.uw;
             let primary = uw[0][1] > 0.5 && uw[0][0] == volume.level()
@@ -587,26 +587,26 @@ impl Renderer {
                 None => rings,
             };
             let mesh_mode = if volume.mesh.is_some() { 1.0 } else { 0.0 };
-            dv.set_uniform(cx.cx, live_id!(water_params), &[if under { 1.0 } else { 0.0 }, t, if primary { 1.0 } else { 0.0 }, mesh_mode]);
-            dv.set_uniform(cx.cx, live_id!(water_rect), &rect);
+            dv.set_uniform(cx.cx, id!(water_params), &[if under { 1.0 } else { 0.0 }, t, if primary { 1.0 } else { 0.0 }, mesh_mode]);
+            dv.set_uniform(cx.cx, id!(water_rect), &rect);
             let look = &volume.look;
-            dv.set_uniform(cx.cx, live_id!(sea_glow), &[look.glow[0], look.glow[1], look.glow[2], 0.0]);
-            dv.set_uniform(cx.cx, live_id!(sea_shallow), &[look.shallow[0], look.shallow[1], look.shallow[2], look.clarity]);
+            dv.set_uniform(cx.cx, id!(sea_glow), &[look.glow[0], look.glow[1], look.glow[2], 0.0]);
+            dv.set_uniform(cx.cx, id!(sea_shallow), &[look.shallow[0], look.shallow[1], look.shallow[2], look.clarity]);
             let bed_caustics = if gpu.caustic_volume == Some(index) { 0.0 } else { look.caustics };
-            dv.set_uniform(cx.cx, live_id!(sea_deep), &[look.deep[0], look.deep[1], look.deep[2], bed_caustics]);
+            dv.set_uniform(cx.cx, id!(sea_deep), &[look.deep[0], look.deep[1], look.deep[2], bed_caustics]);
             let key = ripple_key(look);
             let (ripple, tile) = gpu.ripples.iter().find(|r| r.0 == key).map(|r| (&r.1, r.2)).unwrap_or((&blank, 8.0));
-            crate::fast_gi::bind_texture(cx.cx, dv, live_id!(detail_tex), ripple);
-            dv.set_uniform(cx.cx, live_id!(sea_foam), &[look.foam, look.shore_foam, look.detail, tile]);
+            crate::fast_gi::bind_texture(cx.cx, dv, id!(detail_tex), ripple);
+            dv.set_uniform(cx.cx, id!(sea_foam), &[look.foam, look.shore_foam, look.detail, tile]);
             let drift = 0.25 + look.wind * 0.06;
-            dv.set_uniform(cx.cx, live_id!(sea_wind), &[look.wind_dir[0], look.wind_dir[1], drift, 0.0]);
+            dv.set_uniform(cx.cx, id!(sea_wind), &[look.wind_dir[0], look.wind_dir[1], drift, 0.0]);
             gpu.sierra.bind(cx.cx, dv, index, volume, &blank);
             // The planar mirror of the view's scene draw, on the water it mirrors.
             match self.planar_mirror.water().filter(|(at, _)| main_scene && *at == index) {
                 Some((_, mirror)) => mirror.bind(cx.cx, dv, true),
                 None => {
-                    crate::fast_gi::bind_texture(cx.cx, dv, live_id!(mirror_color), &blank);
-                    crate::fast_gi::bind_texture(cx.cx, dv, live_id!(mirror_depth), &blank);
+                    crate::fast_gi::bind_texture(cx.cx, dv, id!(mirror_color), &blank);
+                    crate::fast_gi::bind_texture(cx.cx, dv, id!(mirror_depth), &blank);
                     crate::planar_mirror::unbind(cx.cx, dv);
                 }
             }

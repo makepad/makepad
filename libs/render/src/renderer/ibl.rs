@@ -35,7 +35,7 @@ use super::*;
 use crate::env_map::prepare::{prepare_ibl_until, KeyRemoval, PrepareSizes, PreparedIbl, ATLAS_WIDTH, DOME_MAX_WIDTH, LIGHTING_MAX_WIDTH};
 use makepad_draw::makepad_platform::thread::{checkpoint, CancellationToken, Class, SubmitError, TaskHandle};
 use crate::reflection_probes::FillKey;
-use makepad_render_material::ibl::{prefilter_octahedral_probe, EnvMap, EnvPreset, IblTexture, OctProbe};
+use makepad_render_material::ibl::{equirect_uv_to_dir, prefilter_octahedral_probe, EnvMap, EnvPreset, IblTexture, OctProbe};
 use makepad_scene::{Background, EnvSun, Environment, IblSource, KeyReflection, RoomBox, TextureRef};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -202,6 +202,54 @@ struct PrepareKey {
     key_reflection: KeyReflection,
     sun: Option<EnvSun>,
     daylight_sun: Option<Vec3f>,
+    clouds: Option<PreparedClouds>,
+}
+
+/// The cloud layer a preparation is made under. The sharp levels leave it to
+/// the live reflections while there are some.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct PreparedClouds {
+    layer: makepad_scene::CloudLayer,
+    live: bool,
+}
+
+/// Texels across the clouds a preparation composites: a rough level and the
+/// irradiance show no more.
+const CLOUD_MAP_WIDTH: usize = 256;
+
+/// The clouds over a map, in its frame and at its scale: lit by the key the
+/// world declares and the map's own sky (light, cover).
+fn clouds_over(layer: makepad_scene::CloudLayer, sun: Option<&EnvSun>, sh: &[[f32; 3]; 9], stop: &(dyn Fn() -> bool + Sync)) -> Option<EnvMap> {
+    let fill = |n: [f32; 3]| {
+        let e = makepad_render_material::ibl::sh9_irradiance(sh, n).map(|v| v.max(0.0) / std::f32::consts::PI);
+        vec3f(e[0], e[1], e[2])
+    };
+    // As the rig's directional light has it (sun.rs `ibl_sun`).
+    let key = sun.map_or(Vec3f::default(), |s| s.radiance * (2.0 * (1.0 - s.cos_radius) * s.facing));
+    let light = crate::cloud_dome::CloudLight { toward: sun.map_or(Vec3f::default(), |s| s.dir), sun: key, sky: fill([0.0, 1.0, 0.0]), ground: fill([0.0, -1.0, 0.0]) };
+    let sky = crate::cloud_dome::CloudSky::new(layer, light, Vec3f::default(), 0.0);
+    let (width, height) = (CLOUD_MAP_WIDTH, CLOUD_MAP_WIDTH / 2);
+    let mut data = vec![[0.0; 4]; width * height];
+    for (y, row) in data.chunks_exact_mut(width).enumerate().take(height / 2) {
+        if stop() { return None; }
+        for (x, texel) in row.iter_mut().enumerate() {
+            let d = equirect_uv_to_dir([(x as f32 + 0.5) / width as f32, (y as f32 + 0.5) / height as f32]);
+            *texel = sky.seen(vec3f(d[0], d[1], d[2]));
+        }
+    }
+    Some(EnvMap { width, height, data })
+}
+
+/// `map` at most `width` wide, behind `clouds`.
+fn behind_clouds(map: &EnvMap, clouds: &EnvMap, width: usize, run: &dyn Fn(usize, &(dyn Fn(usize) + Sync))) -> EnvMap {
+    let sane = crate::env_map::prepare::sane(map);
+    let mut out = sane.resized_spread(sane.width.min(width), run);
+    let (w, h) = (out.width, out.height);
+    for (i, texel) in out.data.iter_mut().enumerate() {
+        let c = clouds.sample_uv([((i % w) as f32 + 0.5) / w as f32, ((i / w) as f32 + 0.5) / h as f32]);
+        for k in 0..3 { texel[k] = texel[k] * (1.0 - c[3]) + c[k]; }
+    }
+    out
 }
 
 /// What the Heavy job hands back.
@@ -346,6 +394,13 @@ pub(super) struct IblState {
     /// A key whose job failed (a worker panic) is not retried every frame.
     failed_for: Option<PrepareKey>,
     background: Option<Box<DrawEnvBackground>>,
+    /// The cloud layer over whichever sky is drawn (cloud_dome.rs), and
+    /// whether the draw at hand leaves it out: a reflection capture does,
+    /// the reflections add the clouds as they stand.
+    pub(super) clouds: crate::cloud_dome::CloudDome,
+    pub(super) without_clouds: bool,
+    /// The layer the next preparation is made under.
+    prepare_under: Option<PreparedClouds>,
     /// This renderer draws another renderer's environment
     /// (`Renderer::mirror_environment_from`): it resolves nothing, so it
     /// never prepares, binds or drops one of its own.
@@ -391,6 +446,9 @@ impl IblState {
             generation: _,
             failed_for: _,
             background: _,
+            clouds: _,
+            without_clouds: _,
+            prepare_under: _,
             mirror: _,
         } = live;
         self.maps = maps.clone();
@@ -490,7 +548,27 @@ fn build_ibl(
         (None, _) => KeyRemoval::Nothing,
     };
     let keep_key = key.sun.as_ref().filter(|_| key.key_reflection == KeyReflection::Map);
-    let prepared = prepare_ibl_until(&map, removal, keep_key, intensity, rotation_deg, sizes, stop, run)?;
+    let mut prepared = prepare_ibl_until(&map, removal, keep_key, intensity, rotation_deg, sizes, stop, run)?;
+    if let Some(PreparedClouds { layer, live }) = key.clouds {
+        let clouds = clouds_over(layer, key.sun.as_ref(), &prepared.sh, stop)?;
+        let behind = |map: &EnvMap| behind_clouds(map, &clouds, sizes.lighting, run);
+        let (over, under) = (behind(&map), keyless.as_deref().map(behind));
+        let removal = match (key.sun.as_ref(), &under) {
+            (Some(_), Some(keyless)) => KeyRemoval::Exact(keyless),
+            (Some(sun), None) => KeyRemoval::Fill(sun),
+            (None, _) => KeyRemoval::Nothing,
+        };
+        // The dome stays clear: the clouds are drawn over it.
+        let clear = std::mem::replace(&mut prepared, prepare_ibl_until(&over, removal, keep_key, intensity, rotation_deg, PrepareSizes { dome: 2, ..sizes }, stop, run)?);
+        (prepared.dome, prepared.dome_width, prepared.dome_height) = (clear.dome, clear.dome_width, clear.dome_height);
+        if live {
+            // Row 0 is the meta row.
+            let level = (clear.texture.height - 1) / clear.levels as usize;
+            let rows = 1..1 + level * crate::ssr::CLOUDED_LEVEL;
+            let at = rows.start * clear.texture.width * 4..rows.end * clear.texture.width * 4;
+            prepared.texture.data[at.clone()].copy_from_slice(&clear.texture.data[at]);
+        }
+    }
     Some(IblJobResult { generation, key, intensity, rotation_deg, prepared })
 }
 
@@ -811,6 +889,14 @@ impl Renderer {
         }
     }
 
+    /// The clouds the environment is prepared under: not their drift, which
+    /// the rough levels do not show.
+    pub(super) fn set_environment_clouds(&mut self, cx: &Cx, layer: Option<makepad_scene::CloudLayer>) {
+        let live = self.ssr_available(cx) && self.ssr.shown().active();
+        self.ibl.prepare_under = layer.map(|l| l.sanitized()).filter(|l| l.visible())
+            .map(|l| PreparedClouds { layer: makepad_scene::CloudLayer { wind: [0.0; 2], shadow: 0.0, ..l }, live });
+    }
+
     /// Prepare (in the background, on change) or drop the environment's
     /// textures. Called once per frame before the items pick materials.
     pub(super) fn resolve_ibl(&mut self, cx: &mut Cx, env: &Environment) {
@@ -820,7 +906,7 @@ impl Renderer {
         };
         let sun = env.sun.filter(|s| s.validate().is_ok());
         let daylight_sun = env.daylight_sun.filter(|d| d.is_finite() && d.length() >= 1.0e-3);
-        let wanted = PrepareKey { source: ibl.source, key_reflection: ibl.key_reflection, sun, daylight_sun };
+        let wanted = PrepareKey { source: ibl.source, key_reflection: ibl.key_reflection, sun, daylight_sun, clouds: self.ibl.prepare_under };
         // Set before the submit: a source that cannot be built drops it again.
         self.ibl.wanted = Some(wanted);
         // Another environment named is a change of map: the job in flight is
@@ -1144,7 +1230,7 @@ impl Renderer {
     /// `ibl_active_probes` for a draw that takes the lane's local reflection
     /// lookup: the probes this frame's eye reads, none off.
     pub(super) fn bind_ibl_probes(&self, cx: &Cx, vars: &mut DrawVars) {
-        vars.set_uniform(cx, live_id!(ibl_active_probes), &self.reflection_probes.active());
+        vars.set_uniform(cx, id!(ibl_active_probes), &self.reflection_probes.active());
     }
 
     /// Draw the environment as the background when the world asks for it
@@ -1869,7 +1955,7 @@ mod tests {
             if let Some((key, generation)) = renderer.ibl.bound {
                 if last != Some(generation) {
                     let source = env.ibl.unwrap().source;
-                    landed.push(Landing { generation, key, mean: renderer.ibl_mean_luminance().unwrap(), declared: PrepareKey { key_reflection: KeyReflection::Light, source, sun: env.sun, daylight_sun: env.daylight_sun } });
+                    landed.push(Landing { generation, key, mean: renderer.ibl_mean_luminance().unwrap(), declared: PrepareKey { key_reflection: KeyReflection::Light, source, sun: env.sun, daylight_sun: env.daylight_sun, clouds: None } });
                     last = Some(generation);
                 }
             }
@@ -1920,7 +2006,7 @@ mod tests {
 
         // The key holds: the last declared one lands.
         settle(&mut renderer, &mut cx, &env);
-        assert_eq!(renderer.ibl.bound.map(|b| b.0), Some(PrepareKey { key_reflection: KeyReflection::Light, source: IblSource::Hdri(TextureRef(5)), sun: env.sun, daylight_sun: env.daylight_sun }));
+        assert_eq!(renderer.ibl.bound.map(|b| b.0), Some(PrepareKey { key_reflection: KeyReflection::Light, source: IblSource::Hdri(TextureRef(5)), sun: env.sun, daylight_sun: env.daylight_sun, clouds: None }));
         assert!(!renderer.environment_pending());
     }
 
@@ -2130,7 +2216,7 @@ mod tests {
     /// told to stop it builds nothing.
     #[test]
     fn a_build_asks_to_stop_after_its_map() {
-        let key = PrepareKey { key_reflection: KeyReflection::Light, source: IblSource::Procedural(0), sun: None, daylight_sun: None };
+        let key = PrepareKey { key_reflection: KeyReflection::Light, source: IblSource::Procedural(0), sun: None, daylight_sun: None, clouds: None };
         let asked = std::sync::atomic::AtomicUsize::new(0);
         use std::sync::atomic::Ordering;
         let at_once = || {
@@ -2148,6 +2234,27 @@ mod tests {
         assert!(asked.load(Ordering::Relaxed) > 1, "and again inside the preparation");
     }
 
+    /// The clouds are in the levels the live reflections do not add them to, in the fill and
+    /// the meter, and never in the dome, which they are drawn over.
+    #[test]
+    fn a_preparation_under_clouds_keeps_the_levels_live_clouds_cover_clear() {
+        let build = |clouds: Option<PreparedClouds>| {
+            let key = PrepareKey { key_reflection: KeyReflection::Light, source: IblSource::Procedural(3), sun: None, daylight_sun: None, clouds };
+            build_ibl(1, key, None, 1.0, 0.0, SYNC_SIZES, &|| false, &|n, f| (0..n).for_each(f)).expect("built").prepared
+        };
+        let layer = makepad_scene::CloudLayer { coverage: 0.8, color: [3.0, 0.5, 0.5], ..Default::default() };
+        let (clear, live, all) = (build(None), build(Some(PreparedClouds { layer, live: true })), build(Some(PreparedClouds { layer, live: false })));
+        let row = clear.texture.width * 4;
+        let level = (clear.texture.height - 1) / clear.levels as usize;
+        let same = |p: &PreparedIbl, k: usize| p.texture.data[(1 + k * level) * row..(1 + (k + 1) * level) * row] == clear.texture.data[(1 + k * level) * row..(1 + (k + 1) * level) * row];
+        for k in 0..clear.levels as usize {
+            assert_eq!((same(&live, k), same(&all, k)), (k < crate::ssr::CLOUDED_LEVEL, false), "level {k}");
+        }
+        assert!(live.dome == clear.dome && live.dome_width == clear.dome_width && live.sh != clear.sh);
+        let red = |p: &PreparedIbl| p.sh[0][0] / p.sh[0][2];
+        assert!(red(&live) > red(&clear), "red clouds redden the fill");
+    }
+
     /// N1: the sky's own sun the world reports for the daylight switches
     /// binds with the preparation; an unbound renderer reports none.
     #[test]
@@ -2155,7 +2262,7 @@ mod tests {
         let mut cx = Cx::new(Box::new(|_, _| {}));
         let mut renderer = Renderer::default();
         assert_eq!(renderer.ibl_daylight_sun(), None, "nothing bound");
-        let look = PrepareKey { key_reflection: KeyReflection::Light, source: IblSource::Procedural(0), sun: None, daylight_sun: None };
+        let look = PrepareKey { key_reflection: KeyReflection::Light, source: IblSource::Procedural(0), sun: None, daylight_sun: None, clouds: None };
         renderer.adopt_ibl(&mut cx, build_ibl(1, look, None, 1.0, 0.0, SYNC_SIZES, &|| false, &|n, f| (0..n).for_each(f)).unwrap());
         assert_eq!(renderer.ibl_daylight_sun(), None, "a look reports no sun");
         let reported = vec3f(0.0, -1.0, 0.0);
@@ -2201,7 +2308,7 @@ mod tests {
         let build = |key: PrepareKey, map: Option<RegisteredMap>| build_ibl(1, key, map, 1.0, 0.0, SYNC_SIZES, &|| false, &|n, f| (0..n).for_each(f)).expect("built").prepared;
 
         // A registered generated map: the keyless copy while a key is declared.
-        let hdri = PrepareKey { key_reflection: KeyReflection::Light, source: IblSource::Hdri(TextureRef(5)), sun: Some(sun), daylight_sun: None };
+        let hdri = PrepareKey { key_reflection: KeyReflection::Light, source: IblSource::Hdri(TextureRef(5)), sun: Some(sun), daylight_sun: None, clouds: None };
         let generated = RegisteredMap { map: Arc::new(map.clone()), keyless: Some(Arc::new(keyless.clone())), bakes: 1 };
         let lit = build(hdri, Some(generated.clone()));
         assert_eq!((lit.sh, lit.mean_luminance), (sh9(&keyless), crate::env_map::mean_luminance(&keyless)));
