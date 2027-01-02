@@ -172,7 +172,9 @@ pub struct PngDecoder<T> {
     pub(crate) seen_trns:               bool,
     pub(crate) seen_iend:               bool,
     pub(crate) current_frame:           usize,
-    pub(crate) called_from_decode_into: bool
+    pub(crate) called_from_decode_into: bool,
+    /// What the metadata chunks not read yet may still inflate to
+    pub(crate) metadata_left:           usize
 }
 
 impl<T: ZByteReaderTrait> PngDecoder<T> {
@@ -217,7 +219,8 @@ impl<T: ZByteReaderTrait> PngDecoder<T> {
             seen_iend:               false,
             trns_bytes:              [0; 4],
             current_frame:           0,
-            called_from_decode_into: true
+            called_from_decode_into: true,
+            metadata_left:           crate::headers::METADATA_INFLATE_LIMIT
         }
     }
 

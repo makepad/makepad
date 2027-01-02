@@ -157,6 +157,8 @@ pub struct JpegDecoder<T> {
     pub(crate) coeff:    usize, // Solves some weird bug :)
     /// Extended XMP segments
     pub(crate) extended_xmp_segments: Vec<ExtendedXmpSegment>,
+    /// Data bytes in `extended_xmp_segments`
+    extended_xmp_len: usize,
 }
 
 impl<T> JpegDecoder<T>
@@ -203,6 +205,7 @@ where
             is_mjpeg:          false,
             coeff:             1,
             extended_xmp_segments: vec![],
+            extended_xmp_len: 0,
         }
     }
     /// Decode a buffer already in memory
@@ -338,51 +341,38 @@ where
     pub fn set_options(&mut self, options: DecoderOptions) {
         self.options = options;
     }
-    fn reassemble_extended_xmp(&mut self) {
-        if self.extended_xmp_segments.is_empty() {
-            return;
-        }
-
-        // Sort by offset
-        self.extended_xmp_segments.sort_by(|a, b| a.offset.cmp(&b.offset));
-
-        let guid = &self.extended_xmp_segments[0].guid;
-        let total_size = self.extended_xmp_segments[0].total_size;
-
-        // Check for consistency
-        for segment in &self.extended_xmp_segments {
-            if &segment.guid != guid || segment.total_size != total_size {
+    /// Takes one Extended XMP segment. The set is put together once, when its segments hold the
+    /// size they declare, so a file of many segments costs no more than its length. A segment of
+    /// another set, and a set with a gap or an overlap, discards what was collected.
+    pub(crate) fn add_extended_xmp(&mut self, segment: ExtendedXmpSegment) {
+        if let Some(first) = self.extended_xmp_segments.first() {
+            if first.guid != segment.guid || first.total_size != segment.total_size {
                 error!("Inconsistent Extended XMP segments");
                 self.extended_xmp_segments.clear();
+                self.extended_xmp_len = 0;
                 return;
             }
         }
-
-        let mut rolling_offset = 0;
-        let mut complete = true;
-
-        for segment in &self.extended_xmp_segments {
-            if segment.offset != rolling_offset {
-                // Gap or overlap
-                complete = false;
-                break;
-            }
-            rolling_offset += segment.data.len() as u32;
+        let total_size = segment.total_size as usize;
+        self.extended_xmp_len += segment.data.len();
+        self.extended_xmp_segments.push(segment);
+        if self.extended_xmp_len < total_size {
+            return;
         }
 
-        if complete && rolling_offset == total_size {
-            let mut result = Vec::with_capacity(total_size as usize);
-            for segment in &self.extended_xmp_segments {
-                result.extend_from_slice(&segment.data);
+        self.extended_xmp_len = 0;
+        let mut segments = core::mem::take(&mut self.extended_xmp_segments);
+        segments.sort_by_key(|segment| segment.offset);
+        let mut result = Vec::with_capacity(total_size);
+        for segment in &segments {
+            if segment.offset as usize != result.len() || segment.data.len() > total_size - result.len() {
+                error!("Extended XMP segments leave a gap or overlap");
+                return;
             }
-            self.info.extended_xmp = Some(result);
-            self.info.extended_xmp_guid = Some(guid.clone());
-            self.extended_xmp_segments.clear();
-        } else if rolling_offset > total_size {
-            error!("Extended XMP overflow");
-            self.extended_xmp_segments.clear();
+            result.extend_from_slice(&segment.data);
         }
-        // Else: Incomplete, wait for more.
+        self.info.extended_xmp = Some(result);
+        self.info.extended_xmp_guid = segments.pop().map(|segment| segment.guid);
     }
     /// Decode Decoder headers
     ///
@@ -481,10 +471,6 @@ where
                     bytes_before_marker = 0;
 
                     self.parse_marker_inner(n)?;
-
-                    if !self.extended_xmp_segments.is_empty() {
-                        self.reassemble_extended_xmp();
-                    }
 
                     // break after reading the start of scan.
                     // what follows is the image data

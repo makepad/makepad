@@ -2,6 +2,7 @@
 A complete [harfbuzz](https://github.com/harfbuzz/harfbuzz) shaping algorithm port to Rust.
 */
 
+#![cfg_attr(relax, relax(hot))]
 #![no_std]
 #![warn(missing_docs)]
 

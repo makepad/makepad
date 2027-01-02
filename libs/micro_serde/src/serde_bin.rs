@@ -1,3 +1,4 @@
+use makepad_compact_str::CompactStr;
 use makepad_live_id::LiveId;
 use std::{collections::HashMap, hash::Hash, str};
 
@@ -180,30 +181,49 @@ impl DeBin for bool {
     }
 }
 
+fn ser_bin_str(text: &str, s: &mut Vec<u8>) {
+    text.len().ser_bin(s);
+    s.extend_from_slice(text.as_bytes());
+}
+
+fn de_bin_str<'a>(o: &mut usize, d: &'a [u8]) -> Result<&'a str, DeBinErr> {
+    let len: u64 = DeBin::de_bin(o, d)?;
+    // Untrusted input: `len` is attacker-controlled, so the end offset is
+    // computed with checked arithmetic (it wraps in release otherwise) and
+    // invalid UTF-8 returns an error instead of panicking.
+    let end = usize::try_from(len)
+        .ok()
+        .and_then(|len| o.checked_add(len))
+        .filter(|end| *end <= d.len())
+        .ok_or_else(|| DeBinErr::new("String", *o, 1, d.len()))?;
+    let r = std::str::from_utf8(&d[*o..end])
+        .map_err(|_| DeBinErr::new("String is not valid utf8", *o, end - *o, d.len()))?;
+    *o = end;
+    Ok(r)
+}
+
 impl SerBin for String {
     fn ser_bin(&self, s: &mut Vec<u8>) {
-        let len = self.len();
-        len.ser_bin(s);
-        s.extend_from_slice(self.as_bytes());
+        ser_bin_str(self, s)
+    }
+}
+
+/// The bytes of a `String`, both ways.
+impl SerBin for CompactStr {
+    fn ser_bin(&self, s: &mut Vec<u8>) {
+        ser_bin_str(self, s)
+    }
+}
+
+impl DeBin for CompactStr {
+    fn de_bin(o: &mut usize, d: &[u8]) -> Result<CompactStr, DeBinErr> {
+        Ok(de_bin_str(o, d)?.into())
     }
 }
 
 impl DeBin for String {
     fn de_bin(o: &mut usize, d: &[u8]) -> Result<String, DeBinErr> {
-        let len: u64 = DeBin::de_bin(o, d)?;
-        // Untrusted input: `len` is attacker-controlled, so the end offset is
-        // computed with checked arithmetic (it wraps in release otherwise) and
-        // invalid UTF-8 returns an error instead of panicking.
-        let end = usize::try_from(len)
-            .ok()
-            .and_then(|len| o.checked_add(len))
-            .filter(|end| *end <= d.len())
-            .ok_or_else(|| DeBinErr::new("String", *o, 1, d.len()))?;
-        let r = std::str::from_utf8(&d[*o..end])
-            .map_err(|_| DeBinErr::new("String is not valid utf8", *o, end - *o, d.len()))?
-            .to_string();
-        *o = end;
-        Ok(r)
+        Ok(de_bin_str(o, d)?.to_string())
     }
 }
 

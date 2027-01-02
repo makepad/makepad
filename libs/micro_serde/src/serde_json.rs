@@ -1,5 +1,7 @@
+use makepad_compact_str::CompactStr;
 use makepad_live_id::LiveId;
 use std::collections::HashMap;
+use std::fmt::Write;
 use std::hash::Hash;
 use std::str::Chars;
 
@@ -533,10 +535,16 @@ impl DeJsonState {
     }
 
     pub fn as_string(&mut self) -> Result<String, DeJsonErr> {
-        if let DeJsonTok::Str = &mut self.tok {
-            let mut val = String::new();
-            std::mem::swap(&mut val, &mut self.strbuf);
-            return Ok(val);
+        if let DeJsonTok::Str = self.tok {
+            return Ok(crate::take_text(&mut self.strbuf));
+        }
+        Err(self.err_token("string"))
+    }
+
+    /// [`Self::as_string`] for text that is kept: short text does not allocate.
+    pub fn as_compact_str(&mut self) -> Result<CompactStr, DeJsonErr> {
+        if let DeJsonTok::Str = self.tok {
+            return Ok(self.strbuf.as_str().into());
         }
         Err(self.err_token("string"))
     }
@@ -773,6 +781,12 @@ impl DeJsonState {
                         } else {
                             self.strbuf.push(self.cur);
                         }
+                        // the plain text up to the next char this loop looks at, or `next` counts
+                        let rest = i.as_str();
+                        let run = rest.bytes().position(|b| matches!(b, b'"' | b'\\' | b'\0' | b'\n')).unwrap_or(rest.len());
+                        self.strbuf.push_str(&rest[..run]);
+                        self.col += rest[..run].chars().count();
+                        *i = rest[run..].chars();
                         self.next(i);
                     }
                 }
@@ -789,7 +803,7 @@ macro_rules! impl_ser_de_json_unsigned {
     ( $ ty: ident, $ max: expr) => {
         impl SerJson for $ty {
             fn ser_json(&self, _d: usize, s: &mut SerJsonState) {
-                s.out.push_str(&self.to_string());
+                let _ = write!(s.out, "{self}");
             }
         }
 
@@ -807,7 +821,7 @@ macro_rules! impl_ser_de_json_signed {
     ( $ ty: ident, $ min: expr, $ max: expr) => {
         impl SerJson for $ty {
             fn ser_json(&self, _d: usize, s: &mut SerJsonState) {
-                s.out.push_str(&self.to_string());
+                let _ = write!(s.out, "{self}");
             }
         }
 
@@ -827,7 +841,7 @@ macro_rules! impl_ser_de_json_float {
             fn ser_json(&self, _d: usize, s: &mut SerJsonState) {
                 // JSON has no NaN/inf; they become null, as serde_json does.
                 if self.is_finite() {
-                    s.out.push_str(&self.to_string());
+                    let _ = write!(s.out, "{self}");
                 } else {
                     s.out.push_str("null");
                 }
@@ -964,6 +978,20 @@ where
 impl DeJson for String {
     fn de_json(s: &mut DeJsonState, i: &mut Chars) -> Result<String, DeJsonErr> {
         let val = s.as_string()?;
+        s.next_tok(i)?;
+        Ok(val)
+    }
+}
+
+impl SerJson for CompactStr {
+    fn ser_json(&self, d: usize, s: &mut SerJsonState) {
+        self.as_str().ser_json(d, s);
+    }
+}
+
+impl DeJson for CompactStr {
+    fn de_json(s: &mut DeJsonState, i: &mut Chars) -> Result<CompactStr, DeJsonErr> {
+        let val = s.as_compact_str()?;
         s.next_tok(i)?;
         Ok(val)
     }
@@ -1253,7 +1281,7 @@ impl SerJson for JsonValue {
     fn ser_json(&self, d: usize, s: &mut SerJsonState) {
         match self {
             JsonValue::String(v) => v.ser_json(d, s),
-            JsonValue::Char(v) => v.to_string().ser_json(d, s),
+            JsonValue::Char(v) => v.encode_utf8(&mut [0; 4]).ser_json(d, s),
             JsonValue::U64(v) => v.ser_json(d, s),
             JsonValue::U128(v) => v.ser_json(d, s),
             JsonValue::I64(v) => v.ser_json(d, s),
@@ -1600,6 +1628,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_alloc::measured;
     use makepad_micro_serde_derive::{DeJson, SerJson};
     use std::collections::HashMap;
 
@@ -1690,6 +1719,86 @@ mod tests {
         assert_eq!("hi".serialize_json(), "\"hi\"");
         let map: HashMap<String, &str> = [("k".to_string(), "v")].into_iter().collect();
         assert_eq!(map.serialize_json(), "{\"k\":\"v\"}");
+    }
+
+    #[test]
+    fn numbers_write_their_display_text_without_allocating() {
+        fn check<T: SerJson + crate::SerRon + std::fmt::Display>(values: &[T]) {
+            let mut s = SerJsonState::new();
+            let mut ron = crate::SerRonState { out: String::with_capacity(4096) };
+            s.out.reserve(4096);
+            for value in values {
+                s.out.clear();
+                ron.out.clear();
+                assert_eq!(measured(|| {
+                    value.ser_json(0, &mut s);
+                    value.ser_ron(0, &mut ron);
+                }), 0, "{value}");
+                assert_eq!((&s.out, &ron.out), (&value.to_string(), &value.to_string()));
+            }
+        }
+        macro_rules! ints { ($($t:ident)*) => { $(check(&[$t::MIN, 0, 1, 42, $t::MAX]);)* } }
+        ints!(u8 u16 u32 u64 usize i8 i16 i32 i64);
+        check(&[0.0, -0.0, 0.1, 1.0, 1e-7, 1e21, f64::MIN, f64::MAX, f64::MIN_POSITIVE]);
+        check(&[0.0, -0.0, 0.1, 1.0, 1e-7, 1e21, f32::MIN, f32::MAX, f32::MIN_POSITIVE]);
+        for value in [i128::MIN, i128::MAX] {
+            assert_eq!(value.serialize_json(), value.to_string());
+        }
+        assert_eq!(u128::MAX.serialize_json(), u128::MAX.to_string());
+        assert_eq!(JsonValue::Char('é').serialize_json(), "\"é\"");
+    }
+
+    #[test]
+    fn a_decoded_string_allocates_once_and_a_short_compact_one_never() {
+        let text = |len: usize| format!("\"{}\"", "é".repeat(len));
+        let decode = |json: &str| {
+            let (mut s, mut i) = (DeJsonState::default(), json.chars());
+            s.next(&mut i);
+            s.next_tok(&mut i).unwrap();
+            (s.tok == DeJsonTok::Str, s.strbuf.clone())
+        };
+        // Long text, short text and text around the size that takes the buffer, decoded in one parse.
+        let json = format!("[{},{},{},{}]", text(3000), text(5), text(100), text(2048));
+        let back: Vec<String> = DeJson::deserialize_json(&json).unwrap();
+        assert_eq!(back.iter().map(|s| s.len()).collect::<Vec<_>>(), [6000, 10, 200, 4096]);
+        assert_eq!(decode(&text(3)), (true, "ééé".to_string()));
+
+        let rows = |rows: usize| format!("[{}]", vec!["\"a longer text\"", "\"x\""].repeat(rows).join(","));
+        let (some, more) = (rows(64), rows(128));
+        let count = |json: &str| measured(|| { std::hint::black_box(<Vec<String>>::deserialize_json(json).unwrap()); });
+        // 128 strings more, and one doubling of the list.
+        assert_eq!(count(&more) - count(&some), 129);
+        let count = |json: &str| measured(|| { std::hint::black_box(<Vec<CompactStr>>::deserialize_json(json).unwrap()); });
+        assert_eq!(count(&more) - count(&some), 1);
+    }
+
+    #[test]
+    fn plain_runs_keep_line_and_column() {
+        // The error is at the same place whether the text before it was plain, escaped or broken over lines.
+        for (json, line, col) in [("[\"éab\" x", 0, 8), ("[\"\\u0041b\" x", 0, 12), ("[\"a\nbc\" x", 1, 5), ("[\"abc", 0, 5)] {
+            let err = <Vec<String>>::deserialize_json(json).unwrap_err();
+            assert_eq!((err.line, err.col), (line, col), "{json}");
+        }
+        assert!(String::deserialize_json("\"a\0b\"").is_err(), "a raw NUL ends the input");
+    }
+
+    #[test]
+    fn a_compact_string_is_a_string_on_every_wire() {
+        use crate::{DeBin, DeRon, SerBin, SerRon};
+        for text in ["", "a \"quoted\"\n é", "exactly 23 bytes long!!", "exactly 24 bytes long!!!"] {
+            let (plain, compact) = (text.to_string(), CompactStr::from(text));
+            let json = plain.serialize_json();
+            assert_eq!(compact.serialize_json(), json);
+            assert_eq!(CompactStr::deserialize_json(&json).unwrap(), compact);
+            let ron = plain.serialize_ron();
+            assert_eq!(compact.serialize_ron(), ron);
+            assert_eq!(CompactStr::deserialize_ron(&ron).unwrap(), compact);
+            let bin = plain.serialize_bin();
+            assert_eq!(compact.serialize_bin(), bin);
+            assert_eq!(CompactStr::deserialize_bin(&bin).unwrap(), compact);
+        }
+        assert!(CompactStr::deserialize_json("1").is_err());
+        assert!(CompactStr::deserialize_bin(&[9, 0, 0, 0, 0, 0, 0, 0, b'x']).is_err());
     }
 
     #[derive(SerJson, DeJson, PartialEq, Debug)]

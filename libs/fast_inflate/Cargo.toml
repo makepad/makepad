@@ -7,6 +7,10 @@ description = "Fast DEFLATE/zlib decompression ported from libdeflate"
 
 # files outside this crate its sources include (its tests' PNGs; makepad-source-slice ships them so makepad run's
 # source identity of this crate is the same in a slice or source archive)
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(relax)'] }
+
 [package.metadata.commercial]
 include = ["../../examples/splash/resources/app_icon.png", "../../examples/uizoo/resources/logo_makepad.png", "../../examples/xr/resources/android/res/mipmap-mdpi/ic_launcher.png"]
 

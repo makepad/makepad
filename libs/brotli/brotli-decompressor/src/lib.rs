@@ -1,3 +1,4 @@
+#![cfg_attr(relax, relax(hot))]
 #![no_std]
 #![allow(non_snake_case)]
 #![allow(unused_parens)]

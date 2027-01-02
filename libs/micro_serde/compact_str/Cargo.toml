@@ -1,0 +1,11 @@
+[package]
+name = "makepad-compact-str"
+version = "1.0.0"
+authors = ["Makepad <info@makepad.nl>"]
+edition = "2021"
+description = "A 24-byte immutable-content string: up to 24 bytes inline, longer text shared or static"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/makepad/makepad/"
+
+# Zero dependencies, on purpose: the kernel, the platform and the web engine can all hold one.
+[dependencies]

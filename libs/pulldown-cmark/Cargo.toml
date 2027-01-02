@@ -60,4 +60,4 @@ simd = []
 [lints.rust.unexpected_cfgs]
 level = "warn"
 priority = 0
-check-cfg = ["cfg(rustbuild)"]
+check-cfg = ["cfg(rustbuild)", "cfg(relax)"]

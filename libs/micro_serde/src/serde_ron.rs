@@ -1,5 +1,7 @@
+use makepad_compact_str::CompactStr;
 use makepad_live_id::LiveId;
 use std::collections::HashMap;
+use std::fmt::Write;
 use std::hash::Hash;
 use std::str::Chars;
 
@@ -343,10 +345,8 @@ impl DeRonState {
     }
 
     pub fn as_string(&mut self) -> Result<String, DeRonErr> {
-        if let DeRonTok::Str = &mut self.tok {
-            let mut val = String::new();
-            std::mem::swap(&mut val, &mut self.strbuf);
-            return Ok(val);
+        if let DeRonTok::Str = self.tok {
+            return Ok(crate::take_text(&mut self.strbuf));
         }
         Err(self.err_token("string"))
     }
@@ -549,7 +549,7 @@ macro_rules! impl_ser_de_ron_unsigned {
     ( $ ty: ident, $ max: expr) => {
         impl SerRon for $ty {
             fn ser_ron(&self, _d: usize, s: &mut SerRonState) {
-                s.out.push_str(&self.to_string());
+                let _ = write!(s.out, "{self}");
             }
         }
 
@@ -568,7 +568,7 @@ macro_rules! impl_ser_de_ron_signed {
     ( $ ty: ident, $ min: expr, $ max: expr) => {
         impl SerRon for $ty {
             fn ser_ron(&self, _d: usize, s: &mut SerRonState) {
-                s.out.push_str(&self.to_string());
+                let _ = write!(s.out, "{self}");
             }
         }
 
@@ -587,7 +587,7 @@ macro_rules! impl_ser_de_ron_float {
     ( $ ty: ident) => {
         impl SerRon for $ty {
             fn ser_ron(&self, _d: usize, s: &mut SerRonState) {
-                s.out.push_str(&self.to_string());
+                let _ = write!(s.out, "{self}");
             }
         }
 
@@ -661,6 +661,29 @@ impl DeRon for bool {
 }
 
 impl SerRon for String {
+    fn ser_ron(&self, d: usize, s: &mut SerRonState) {
+        self.as_str().ser_ron(d, s);
+    }
+}
+
+impl SerRon for CompactStr {
+    fn ser_ron(&self, d: usize, s: &mut SerRonState) {
+        self.as_str().ser_ron(d, s);
+    }
+}
+
+impl DeRon for CompactStr {
+    fn de_ron(s: &mut DeRonState, i: &mut Chars) -> Result<CompactStr, DeRonErr> {
+        if !matches!(s.tok, DeRonTok::Str) {
+            return Err(s.err_token("string"));
+        }
+        let val = s.strbuf.as_str().into();
+        s.next_tok(i)?;
+        Ok(val)
+    }
+}
+
+impl SerRon for str {
     fn ser_ron(&self, _d: usize, s: &mut SerRonState) {
         s.out.push('"');
         for c in self.chars() {
@@ -963,7 +986,7 @@ impl SerRon for LiveId {
             if let Some(v) = v {
                 s.out.push_str(v);
             } else {
-                s.out.push_str(&self.0.to_string());
+                let _ = write!(s.out, "{}", self.0);
             }
         });
     }

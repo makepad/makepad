@@ -19,7 +19,7 @@ portable-simd = []
 default = ["sse", "std"]
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(makepad_os)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(makepad_os)', 'cfg(relax)'] }
 
 [dependencies]
 makepad-zune-core = { path = "../zune-core", version = "0.5.1" }

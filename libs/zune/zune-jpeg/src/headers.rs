@@ -590,7 +590,7 @@ pub(crate) fn parse_app1<T: ZByteReaderTrait>(
             .peek_at(EXTENDED_XMP_HEADER_SIZE, length - EXTENDED_XMP_HEADER_SIZE)?
             .to_vec();
 
-        decoder.extended_xmp_segments.push(ExtendedXmpSegment { offset, total_size, guid, data });
+        decoder.add_extended_xmp(ExtendedXmpSegment { offset, total_size, guid, data });
     } else {
         warn!("Unknown format for APP1 tag, skipping");
     }
