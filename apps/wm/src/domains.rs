@@ -242,7 +242,8 @@ impl App {
                     let running = e.status == DomainStatus::Running;
                     let jit_busy = e.message.strip_prefix("jit-busy").filter(|_| running);
                     let drawn = self.state_mut().clients.get(&client).is_some_and(|s| s.ready && !s.starting);
-                    if jit_busy.is_some() || running && drawn && e.message.is_empty() {
+                    // One with no frame yet has nothing to badge: its card says what it waits for.
+                    if running && drawn && (jit_busy.is_some() || e.message.is_empty()) {
                         let detail = jit_busy.unwrap_or_default().trim_start_matches([':', ' ']).to_string();
                         self.with_domain_view(cx, client, |cx, v| {
                             v.linked_functions(e.phase);
@@ -251,12 +252,7 @@ impl App {
                         continue;
                     }
                     let name = self.state_mut().clients.get(&client).map(|s| s.title.clone()).filter(|t| !t.is_empty()).unwrap_or_else(|| "app".into());
-                    let text = match e.status {
-                        DomainStatus::Compiling => format!("{name}\n{}", e.message),
-                        DomainStatus::Running => format!("{name}\n{}", if e.message.is_empty() { "starting app" } else { e.message.as_str() }),
-                        DomainStatus::Crashed => format!("crashed: {}", e.message),
-                        DomainStatus::Exited => format!("exited {}", e.message),
-                    };
+                    let text = crate::domain_view::launch_line(&name, e.status, &e.message);
                     if let Some(slot) = self.state_mut().clients.get_mut(&client) {
                         slot.status = text.clone();
                         if ended { slot.starting = false; }
@@ -284,6 +280,8 @@ impl App {
                         }
                     });
                 }
+                // A captured window's card draws in a pass of its own, below the cached scene.
+                self.redraw_scene_content(cx);
             }
             Event::ChildWindow(e) => {
                 let first_window = !self.domains.windows.contains_key(&(e.child, e.window));

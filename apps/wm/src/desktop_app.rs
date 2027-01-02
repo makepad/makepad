@@ -4,12 +4,13 @@ use crate::desk::ChromeHit;
 use crate::desktop::{DesktopShelf, DesktopStyle, DockGrab, ShelfHit};
 use crate::dock_layout::{DockDrop, DockSettings};
 use std::sync::Arc;
+use makepad_widgets::makepad_platform::event::{ScrollEvent, TouchState};
 use crate::*;
 use makepad_wm_api::os_settings::{MenuBarModule, OsSettings, OsSettingsCommand, ThemeMode};
 
 pub(super) fn desktop_gaps_out(style: DesktopStyle) -> f64 {
     match style {
-        DesktopStyle::Windows | DesktopStyle::Windows2000 => 0.0,
+        DesktopStyle::Macos | DesktopStyle::Windows | DesktopStyle::Windows2000 => 0.0,
         _ => desk::GAPS_OUT,
     }
 }
@@ -172,6 +173,7 @@ impl App {
         };
         let mut bg = self.ui.widget(cx, ids!(bg_fill));
         script_apply_eval!(cx,bg,{draw_bg +: {color_top: #(top) color_bottom: #(bottom)}});
+        self.redraw_wallpaper(cx);
         self.update_bar(cx);
         self.configure_phone_mode(cx,previous,style);
         self.redraw_all(cx);
@@ -464,13 +466,15 @@ impl App {
         self.dock_request = Some(cx.storage(host::STORAGE).get(cx, dock_layout::DOCK_KEY));
         let state = self.state_mut();
         let launchers = shell::launcher::apps(&state.launchable);
-        let dock = Arc::make_mut(&mut state.style.dock);
-        for id in &mut dock.dock_pinned {
-            if id == "browser" && launchers.iter().any(|a| a.id == "apps.wl.chromium") {
+        let apps = launchers.iter().filter_map(|a| a.id.strip_prefix("apps."))
+            .filter(|id| !id.starts_with("wl.") && ![clients::HUB_SERVICE_APP, clients::DEVHUB_SERVICE_APP].contains(id));
+        let mut dock = DockSettings::for_apps(apps);
+        if launchers.iter().any(|a| a.id == "apps.wl.chromium") {
+            for id in dock.dock_pinned.iter_mut().filter(|id| *id == "browser") {
                 *id = "wl.chromium".into();
             }
         }
-        dock.dock_pinned.retain(|id| launchers.iter().any(|a| a.id.strip_prefix("apps.") == Some(id.as_str())));
+        state.style.dock = Arc::new(dock);
     }
 
     pub(super) fn dock_response(&mut self, cx: &mut Cx, responses: &[StorageResponse]) {
@@ -631,90 +635,71 @@ impl App {
             };
         }
     }
-    /// The WM supplies commands it can dispatch to the focused window or
-    /// the desktop. Hosted apps need not publish a native menu.
-    pub(super) fn open_menu_bar_menu(&mut self, cx: &mut Cx, seg: usize, module: BarModule) {
-        use shell::bar::AppMenu;
+    /// The desktop's own menu, on a right click of the corner overlay's Control Center.
+    pub(super) fn open_desktop_menu(&mut self, cx: &mut Cx, seg: usize) {
         use shell::menu::{MenuKind, MenuRow};
-        let Some(anchor) = self.bar_module_rect(cx, seg, module) else { return };
-        let widget = self.ui.widget(cx, ids!(shell_menu));
-        if widget.borrow::<ShellMenu>().is_some_and(|m| m.is_open() && m.anchor == Some(anchor)) {
-            return self.close_shell_menu(cx);
-        }
-        let client = self.bar_focused_client(seg);
-        let mut rows = Vec::new();
-        let mut add = |title: &str, target: &str, needs_window: bool| rows.push(MenuRow {
+        let Some(anchor) = self.bar_module_rect(cx, seg, BarModule::ControlCenter) else { return };
+        self.close_shell_panel(cx);
+        let autohide = self.state_mut().dock_autohide.enabled;
+        let rows = [
+            ("Applications…", "menubar.apps"),
+            ("System Settings…", "system.settings"),
+            ("Theme…", "menubar.theme"),
+            ("Toggle Dark Mode", "desktop.appearance"),
+            ("Change Background", "style.background"),
+            (if autohide { "Keep Dock Visible" } else { "Auto-Hide Dock" }, "desktop.autohide-dock"),
+            ("Keyboard Shortcuts", "menubar.keys"),
+            ("Power…", "menubar.power"),
+        ].map(|(title, target)| MenuRow {
             label: title.into(), detail: String::new(), icon: None, target: target.into(),
-            kind: MenuKind::Action, disabled: needs_window && client.is_none(), has_children: false, divider: false,
+            kind: MenuKind::Action, disabled: false, has_children: false, divider: false,
         });
-        match module {
-            BarModule::Menu | BarModule::AppMenu(AppMenu::Application) => {
-                add("Applications…", "menubar.apps", false);
-                add("System Settings…", "system.settings", false);
-                add("Theme…", "menubar.theme", false);
-                if let Some(id) = client {
-                    add("Hide Window", &format!("window-menu.hide:{id}"), true);
-                    add("Close Window", &format!("window-menu.close:{id}"), true);
-                }
-            }
-            BarModule::AppMenu(AppMenu::File) => {
-                add("Open Files", "apps.files", false);
-                if let Some(id) = client {
-                    if let Some(slot) = self.state_mut().clients.get(&id) {
-                        add("New Window", &format!("window-menu.new:{}", slot.app), true);
-                    }
-                    add("Close Window", &format!("window-menu.close:{id}"), true);
-                }
-            }
-            BarModule::AppMenu(AppMenu::Edit) => {
-                add("Undo", "menubar.undo", true);
-                add("Redo", "menubar.redo", true);
-                add("Select All", "menubar.select-all", true);
-            }
-            BarModule::AppMenu(AppMenu::View) => {
-                add("Toggle Dark Mode", "desktop.appearance", false);
-                add("Change Background", "style.background", false);
-                let autohide = self.state_mut().dock_autohide.enabled;
-                add(if autohide { "Keep Dock Visible" } else { "Auto-Hide Dock" }, "desktop.autohide-dock", false);
-                add("Enter Full Screen", "desktop.window-fullscreen", true);
-            }
-            BarModule::AppMenu(AppMenu::Window) => {
-                add("Maximize", "desktop.window-maximise", true);
-                add("Restore", "desktop.window-restore", true);
-                for (id, slot) in crate::desktop::dock_windows(self.state_mut()) {
-                    add(slot.display_title(), &format!("window-menu.show:{id}"), false);
-                }
-            }
-            BarModule::AppMenu(AppMenu::Help) => add("Keyboard Shortcuts", "menubar.keys", false),
-            _ => return,
-        }
         self.bar_press_segment = seg;
         self.open_shell_menu(cx, "menubar", MenuSkin::Menu);
         self.menu_screen = self.bar_screen(seg);
+        let widget = self.ui.widget(cx, ids!(shell_menu));
         let Some(mut menu) = widget.borrow_mut::<ShellMenu>() else { return };
         menu.anchor = Some(anchor);
-        menu.model.rows = rows;
+        menu.model.rows = rows.into();
+    }
+
+    /// Whether `event` is the macOS corner overlay's, which lies over the windows. Asked once
+    /// for every event, before anything handles it.
+    pub(super) fn corner_owns(&mut self, cx: &mut Cx, event: &Event) -> bool {
+        let held = cx.fingers.first_mouse_button.map(|(button, _)| button);
+        let mut corner = std::mem::take(&mut self.corner);
+        let owns = corner.owns(event, held, |p| {
+            self.state.as_ref().is_some_and(|s| s.style.target == DesktopStyle::Macos) && self.shell_bar_visible(cx)
+                && self.ui.widget(cx, ids!(shell_bar)).borrow::<shell::bar::ShellBar>().is_some_and(|b| b.covers(p))
+        });
+        self.corner = corner;
+        owns
+    }
+
+    /// An event that is the corner overlay's (`corner_owns`): a window under it sees none of it.
+    /// False while a window is dragged across the overlay.
+    pub(super) fn corner_pointer(&mut self, cx: &mut Cx, event: &Event) -> bool {
+        if self.drag.is_some() || self.div_drag.is_some() { return false; }
+        let bar = self.ui.widget(cx, ids!(shell_bar));
+        if let Event::MouseMove(e) = event {
+            let on_item = bar.borrow::<shell::bar::ShellBar>().is_some_and(|b| b.module_at(e.abs).is_some());
+            cx.set_cursor(if on_item { MouseCursor::Hand } else { MouseCursor::Default });
+            // the window's caption buttons under it no longer have the pointer
+            if let Some(mut desk) = self.desk(cx).borrow_mut::<WmDesk>() { desk.chrome_pointer(cx, None); }
+        }
+        bar.handle_event(cx, event, &mut Scope::empty());
+        true
     }
 
     pub(super) fn menu_bar_command(&mut self, cx: &mut Cx, command: &str) {
         self.close_shell_menu(cx);
-        let key_code = match command {
-            "apps" => return self.toggle_launcher(cx),
-            "theme" => return self.open_style_menu(cx),
-            "keys" => return self.do_action(cx, WmAction::Keybindings),
-            "undo" | "redo" => KeyCode::KeyZ,
-            "select-all" => KeyCode::KeyA,
-            _ => return,
-        };
-        let logo = cfg!(target_vendor = "apple");
-        let key = KeyEvent {
-            key_code, modifiers: KeyModifiers { logo, control: !logo, shift: command == "redo", alt: false },
-            ..Default::default()
-        };
-        let desk = self.desk(cx);
-        let mut scope = Scope::with_data(self.state_mut());
-        desk.handle_event(cx, &Event::KeyDown(key), &mut scope);
-        desk.handle_event(cx, &Event::KeyUp(key), &mut scope);
+        match command {
+            "apps" => self.toggle_launcher(cx),
+            "theme" => self.open_style_menu(cx),
+            "keys" => self.do_action(cx, WmAction::Keybindings),
+            "power" => self.do_action(cx, WmAction::SystemMenu),
+            _ => {}
+        }
     }
 
     pub(super) fn open_style_menu(&mut self, cx: &mut Cx) {
@@ -731,9 +716,7 @@ impl App {
         let anchor = if style.mobile() {
             self.ui.widget(cx, ids!(phone_controls)).borrow::<crate::mobile_surface::PhoneSurface>()
                 .and_then(|bar| bar.hit_rect(&crate::mobile::PhoneHit::Style))
-        } else if style == DesktopStyle::Macos {
-            self.bar_module_rect(cx, self.bar_press_segment, BarModule::Menu)
-        } else if style == DesktopStyle::Windows {
+        } else if matches!(style, DesktopStyle::Macos | DesktopStyle::Windows) {
             self.bar_module_rect(cx, self.bar_press_segment, BarModule::ControlCenter)
         } else {
             self.bar_module_rect(cx, self.bar_press_segment, BarModule::Style)
@@ -889,14 +872,29 @@ impl App {
                 }
             }
             ShelfHit::ShowDesktop => {
-                let layout = self.state_mut().layout_mut();
-                let clients = layout.clients_on(layout.active);
-                let hide = clients.iter().any(|c| !layout.desktop.minimized(*c));
-                for c in clients {
-                    if let Some(w) = layout.desktop.get_mut(c) {
-                        w.minimized = hide;
+                let top = {
+                    let layout = self.state_mut().layout_mut();
+                    let clients = layout.clients_on(layout.active);
+                    let hide = clients.iter().any(|c| !layout.desktop.minimized(*c));
+                    for c in &clients {
+                        if let Some(w) = layout.desktop.get_mut(*c) {
+                            w.minimized = hide;
+                        }
                     }
+                    let next = if hide {
+                        None
+                    } else {
+                        layout.desktop.windows.iter().rev()
+                            .find(|w| !w.minimized && layout.workspace_of(w.client) == Some(layout.active))
+                            .map(|w| w.client)
+                    };
+                    layout.workspaces[layout.active].focus = next;
+                    next
+                };
+                if let Some(next) = top {
+                    self.focus_client(cx, next);
                 }
+                self.update_bar(cx);
                 self.redraw_all(cx);
             }
         }
@@ -1070,7 +1068,7 @@ impl App {
         if inside {
             cx.set_cursor(match hit {
                 Some(ShelfHit::Splitter) => MouseCursor::NsResize,
-                Some(ShelfHit::App(_) | ShelfHit::Module(_)) => MouseCursor::Hand,
+                Some(ShelfHit::App(_) | ShelfHit::Module(_) | ShelfHit::ShowDesktop) => MouseCursor::Hand,
                 _ => MouseCursor::Default,
             });
             if let (Event::MouseDown(e), Some(hit)) = (event, hit) {
@@ -1144,14 +1142,153 @@ impl App {
     }
 }
 
+/// Whose the pointer is, the corner overlay's or the desk's under it. A press that began on the
+/// desk stays the desk's until it lifts; a touch gesture belongs to where its first finger landed.
+#[derive(Default)]
+pub(super) struct CornerGrab {
+    /// The mouse was pressed off the overlay and is still down.
+    desk_press: bool,
+    /// The fingers down, and whether the first of them landed on the overlay.
+    touches: Vec<u64>,
+    touch_on_corner: bool,
+}
+impl CornerGrab {
+    /// Whether `event` is the overlay's, which `covers` a point; `held` is the mouse button the
+    /// platform has down, a release's own button included.
+    fn owns(&mut self, event: &Event, held: Option<MouseButton>, mut covers: impl FnMut(Vec2d) -> bool) -> bool {
+        match event {
+            Event::WindowLostFocus(_) => {
+                self.desk_press = false;
+                self.touches.clear();
+                false
+            }
+            Event::MouseLeave(_) => {
+                self.desk_press &= held.is_some();
+                false
+            }
+            Event::MouseDown(e) => {
+                // the first button down starts a new press
+                if held.is_none_or(|button| button == e.button) { self.desk_press = false; }
+                let covered = covers(e.abs);
+                let owns = covered && !self.desk_press;
+                self.desk_press |= !covered;
+                owns
+            }
+            Event::MouseUp(e) => {
+                let owns = !self.desk_press && covers(e.abs);
+                if held.is_none_or(|button| button == e.button) { self.desk_press = false; }
+                owns
+            }
+            Event::MouseMove(MouseMoveEvent { abs, .. }) | Event::Scroll(ScrollEvent { abs, .. }) | Event::Pinch(PinchEvent { abs, .. }) => {
+                self.desk_press &= held.is_some();
+                !self.desk_press && covers(*abs)
+            }
+            Event::TouchUpdate(e) => {
+                for t in e.touches.iter().filter(|t| t.state == TouchState::Start) {
+                    if self.touches.is_empty() { self.touch_on_corner = covers(t.abs); }
+                    if !self.touches.contains(&t.uid) { self.touches.push(t.uid); }
+                }
+                let owns = self.touch_on_corner && !self.touches.is_empty();
+                self.touches.retain(|uid| !e.touches.iter().any(|t| t.uid == *uid && matches!(t.state, TouchState::Stop | TouchState::Cancel)));
+                owns
+            }
+            Event::LongPress(e) => self.touch_on_corner && self.touches.contains(&e.uid),
+            _ => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod corner_grab_tests {
+    use super::*;
+    use makepad_widgets::makepad_platform::event::{MouseLeaveEvent, ScrollPhase, TouchPoint, TouchUpdateEvent};
+
+    const CORNER: Vec2d = Vec2d { x: 1900.0, y: 5.0 };
+    const DOCK: Vec2d = Vec2d { x: 960.0, y: 1050.0 };
+    const LEFT: Option<MouseButton> = Some(MouseButton::PRIMARY);
+
+    fn window() -> WindowId { CxWindowPool::id_zero() }
+    fn down(abs: Vec2d, button: MouseButton) -> Event {
+        Event::MouseDown(MouseDownEvent { abs, button, window_id: window(), modifiers: Default::default(), handled: Default::default(), time: 0.0 })
+    }
+    fn up(abs: Vec2d, button: MouseButton) -> Event {
+        Event::MouseUp(MouseUpEvent { abs, button, window_id: window(), modifiers: Default::default(), time: 0.0 })
+    }
+    fn hover(abs: Vec2d) -> Event {
+        Event::MouseMove(MouseMoveEvent { abs, lock_delta: Vec2d::default(), window_id: window(), modifiers: Default::default(), handled: Default::default(), time: 0.0 })
+    }
+    fn scroll(abs: Vec2d) -> Event {
+        Event::Scroll(ScrollEvent { window_id: window(), scroll: dvec2(0.0, 5.0), abs, modifiers: Default::default(), handled_x: Default::default(), handled_y: Default::default(), is_mouse: true, time: 0.0, phase: ScrollPhase::None })
+    }
+    fn pinch(abs: Vec2d) -> Event {
+        Event::Pinch(PinchEvent { window_id: window(), abs, scale: 1.1, phase: PinchPhase::Update, modifiers: Default::default(), time: 0.0 })
+    }
+    fn touch(touches: &[(u64, TouchState, Vec2d)]) -> Event {
+        Event::TouchUpdate(TouchUpdateEvent { time: 0.0, window_id: window(), modifiers: Default::default(), touches: touches.iter().map(|&(uid, state, abs)| TouchPoint {
+            state, abs, time: 0.0, uid, rotation_angle: 0.0, force: 0.0, radius: Vec2d::default(), handled: Default::default(), sweep_lock: Default::default(),
+        }).collect() })
+    }
+    fn owns(grab: &mut CornerGrab, event: Event, held: Option<MouseButton>) -> bool {
+        grab.owns(&event, held, |p| p == CORNER)
+    }
+
+    /// A click on the dock, whose release the dock takes, leaves the overlay its hover and wheel;
+    /// so does a press whose release never came.
+    #[test]
+    fn a_press_beside_the_overlay_ends_with_its_release_or_the_focus() {
+        let mut grab = CornerGrab::default();
+        assert!(!owns(&mut grab, down(DOCK, MouseButton::PRIMARY), LEFT));
+        for event in [hover(CORNER), scroll(CORNER), pinch(CORNER)] {
+            assert!(!owns(&mut grab, event, LEFT), "still pressed: the desk's");
+        }
+        // another button's click leaves the press as it is
+        assert!(!owns(&mut grab, down(CORNER, MouseButton::SECONDARY), LEFT));
+        assert!(!owns(&mut grab, up(CORNER, MouseButton::SECONDARY), LEFT));
+        assert!(!owns(&mut grab, up(DOCK, MouseButton::PRIMARY), LEFT));
+        assert!(!grab.desk_press);
+        for event in [hover(CORNER), scroll(CORNER), pinch(CORNER)] {
+            assert!(owns(&mut grab, event, None));
+        }
+        assert!(!owns(&mut grab, hover(DOCK), None));
+
+        let leave = || Event::MouseLeave(MouseLeaveEvent { abs: DOCK, window_id: window(), modifiers: Default::default(), time: 0.0, handled: Default::default() });
+        for (lost, held, cleared) in [(Event::WindowLostFocus(window()), LEFT, true), (leave(), None, true), (leave(), LEFT, false), (hover(DOCK), None, true)] {
+            owns(&mut grab, down(DOCK, MouseButton::PRIMARY), LEFT);
+            owns(&mut grab, lost, held);
+            assert_eq!(!grab.desk_press, cleared);
+        }
+        // a press on the overlay is its own even after a release that never came
+        assert!(owns(&mut grab, down(CORNER, MouseButton::PRIMARY), LEFT));
+        assert!(owns(&mut grab, up(CORNER, MouseButton::PRIMARY), LEFT));
+    }
+
+    #[test]
+    fn a_touch_belongs_to_where_its_first_finger_landed() {
+        use TouchState::*;
+        let mut grab = CornerGrab::default();
+        assert!(owns(&mut grab, touch(&[(1, Start, CORNER)]), None));
+        // it slides off, a second finger lands on the window: still the overlay's, to the last lift
+        assert!(owns(&mut grab, touch(&[(1, Move, DOCK)]), None));
+        assert!(owns(&mut grab, touch(&[(1, Stable, DOCK), (2, Start, DOCK)]), None));
+        assert!(owns(&mut grab, touch(&[(1, Stop, DOCK)]), None));
+        assert!(owns(&mut grab, touch(&[(2, Cancel, DOCK)]), None));
+        assert!(grab.touches.is_empty());
+        // and the other way round
+        assert!(!owns(&mut grab, touch(&[(3, Start, DOCK)]), None));
+        assert!(!owns(&mut grab, touch(&[(3, Move, CORNER)]), None));
+        assert!(!owns(&mut grab, touch(&[(3, Stop, CORNER)]), None));
+        assert!(owns(&mut grab, touch(&[(4, Start, CORNER)]), None));
+    }
+}
+
 #[cfg(test)]
 mod appearance_tests {
     use super::*;
 
     #[test]
-    fn maximized_windows_reach_the_top_without_a_bar() {
+    fn maximized_windows_reach_the_screens_edges() {
         let screen = LRect::new(0.0, 0.0, 1280.0, 720.0);
-        for style in [DesktopStyle::Windows, DesktopStyle::Windows2000] {
+        for style in [DesktopStyle::Macos, DesktopStyle::Windows, DesktopStyle::Windows2000] {
             let area = screens::screen_area(screen, style.shelf_height(), desktop_gaps_out(style));
             let mut windows = desktop_layout::DesktopWindows::default();
             windows.ensure(1, area);
@@ -1160,7 +1297,6 @@ mod appearance_tests {
             assert_eq!(shown, LRect::new(0.0, 0.0, screen.w, screen.h - style.shelf_height()));
         }
         assert_eq!(desktop_gaps_out(DesktopStyle::Omarchy), desk::GAPS_OUT);
-        assert_eq!(desktop_gaps_out(DesktopStyle::Macos), desk::GAPS_OUT);
     }
 
     #[test]

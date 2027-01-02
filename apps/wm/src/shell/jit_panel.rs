@@ -195,7 +195,7 @@ impl ShellPanel {
         let (head, rest) = cut_top(body, HEAD);
         self.d.icon_centered(cx, Ico::Cpu, rect(head.pos.x, head.pos.y, 22.0, head.size.y), 18.0, fg);
         let title = rect(head.pos.x + 30.0, head.pos.y, (head.size.x - 30.0).max(0.0), head.size.y);
-        self.d.label(cx, title, true, tok.font.body, fg, HAlign::Left, "Relax JIT");
+        self.d.label(cx, title, true, tok.font.body, fg, HAlign::Left, "Relax Compiler");
         let fill = match activity {
             Activity::Compiling | Activity::Optimizing => alpha(accent, 0.24),
             Activity::Stopped => alpha(orange(), 0.24),
@@ -351,7 +351,7 @@ mod tests {
         let launch = [JitLaunch::compiling("Terminal", 30.0, "load")];
         let activity = |json: Option<&str>, launches: &[JitLaunch]| Activity::of(json.map(status).as_ref(), launches).label();
         assert_eq!(activity(Some(WALK), &[]), "O3 optimizing");
-        assert_eq!(activity(Some(r#"{"state":"idle"}"#), &launch), "Compiling", "an app starting is the JIT at work");
+        assert_eq!(activity(Some(r#"{"state":"idle"}"#), &launch), "Compiling", "an app starting is Relax at work");
         assert_eq!(activity(None, &launch), "Compiling");
         assert_eq!(activity(Some(r#"{"state":"running","pause_reason":"memory_pressure"}"#), &[]), "Paused");
         assert_eq!(activity(Some(r#"{"state":"failed","last_error":"no store"}"#), &[]), "Stopped");

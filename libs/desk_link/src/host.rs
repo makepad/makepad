@@ -826,9 +826,8 @@ fn run(desktop: &mut dyn Desktop, settings_now: &dyn Fn() -> HostSettings, statu
             let now = desktop.cursor(screen);
             if cursor != Some(now) {
                 cursor = Some(now);
-                let msg = ServerMsg::Cursor { x: now.0, y: now.1, shape: now.3, visible: now.2 }.encode();
                 for v in &viewers {
-                    let _ = v.out.send(Out::Msg(msg.clone()));
+                    v.feed.set_cursor(now.0, now.1, now.3, now.2);
                 }
             }
         }

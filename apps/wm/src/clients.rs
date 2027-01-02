@@ -130,6 +130,10 @@ impl AppDef {
     /// that includes a deck app that is not built yet: opening it builds it.
     pub fn is_available(&self) -> bool {
         match repo_root() {
+            // An image may mount an app elsewhere than its checkout folder.
+            #[cfg(makepad_os)]
+            Some(root) => makepad_app_registry::find(&self.id).is_some_and(|entry| in_image(entry, &root)),
+            #[cfg(not(makepad_os))]
             Some(root) => makepad_app_registry::has_sources(&self.target(), &root),
             None => resolve_bin(&self.bin).is_some(),
         }
@@ -180,13 +184,15 @@ pub const HUB_SERVICE_APP: &str = "aihub";
 pub const DEVHUB_SERVICE_APP: &str = "devhub";
 
 /// Whether a source image mounted at `root` holds `entry`: at its checkout folder, or where the
-/// image's catalog mounts it (the scope's app comes in the commercial pack).
+/// image's catalog mounts it (the scope's app comes in the commercial pack). Its manifest alone
+/// does not say so: an image packs the workspace's manifests whole, for cargo's resolution.
 #[cfg(any(makepad_os, test))]
 fn in_image(entry: &AppEntry, root: &Path) -> bool {
-    makepad_app_registry::has_sources(&entry.target(), root)
+    let has_code = |manifest: &str| root.join(manifest).with_file_name("src").is_dir();
+    has_code(&makepad_app_registry::package_manifest(&entry.target()))
         || makepad_os_abi::jit_prewarm::find_prewarm_app(entry.package)
             .and_then(|spec| spec.manifest_path.strip_prefix("/src/"))
-            .is_some_and(|manifest| root.join(manifest).exists())
+            .is_some_and(has_code)
 }
 
 #[cfg(any(makepad_os, test))]
@@ -1250,7 +1256,7 @@ pub fn spawn_client(
     // there still starts, under the JIT from the checkout, and the WM says so rather than
     // silently (a warm instance once it is adopted).
     let jit_note = (runner == Runner::Jit).then(makepad_app_registry::installed_folder).flatten().map(|folder| {
-        format!("{} has no compiled build in {}: it runs under the JIT from the checkout", app.label, folder.display())
+        format!("{} has no compiled build in {}: it runs under Relax from the checkout", app.label, folder.display())
     });
     let mut extra: Vec<String> = app.args.iter().chain(extra_args).cloned().collect();
     // Under the JIT the terminal's start folder belongs after the tool's `--`.
@@ -1607,10 +1613,14 @@ mod tests {
     #[test]
     fn image_clients_keep_sourced_apps_and_hidden_viewers_in_registry_order() {
         let root = std::env::temp_dir().join(format!("wm-image-clients-{}", std::process::id()));
-        let install = |dir: &str| {
+        let manifest = |dir: &str| {
             let path = root.join(dir);
             std::fs::create_dir_all(&path).unwrap();
             std::fs::write(path.join("Cargo.toml"), "[package]\n").unwrap();
+        };
+        let install = |dir: &str| {
+            manifest(dir);
+            std::fs::create_dir_all(root.join(dir).join("src")).unwrap();
         };
         let entry = |id| *makepad_app_registry::find(id).unwrap();
         let entries = [
@@ -1641,10 +1651,72 @@ mod tests {
             assert!(image_clients(&[dso], &root).is_empty());
             std::fs::create_dir_all(root.join(dir)).unwrap();
             std::fs::write(root.join(dir).join("Cargo.toml"), "[package]\n").unwrap();
+            assert!(image_clients(&[dso], &root).is_empty(), "{dir}: a manifest alone starts nothing");
+            std::fs::create_dir_all(root.join(dir).join("src")).unwrap();
             assert_eq!(image_clients(&[dso], &root), [dso], "{dir}");
             std::fs::remove_dir_all(&root).unwrap();
         }
         assert_eq!(registry_app(&dso).domain_args(&["--web-port=0".into()]), ["--stream-tcp", "127.0.0.1", "--web-port=0"]);
+    }
+
+    /// The scope's packages: every workspace manifest is in the image, the sources of only some
+    /// apps are. The launcher and the dock offer those, and no app that could not start.
+    #[test]
+    fn a_scopes_image_offers_the_apps_whose_sources_it_packs() {
+        let root = std::env::temp_dir().join(format!("wm-image-scope-{}", std::process::id()));
+        for entry in makepad_app_registry::apps().iter().filter(|entry| entry.manifest.is_none() && !entry.dir.starts_with("apps/apps")) {
+            std::fs::create_dir_all(root.join(entry.dir)).unwrap();
+            std::fs::write(root.join(entry.dir).join("Cargo.toml"), "[package]\n").unwrap();
+        }
+        let offered = || image_clients(makepad_app_registry::apps(), &root).iter().filter(|app| app.menu_visible).map(|app| app.id).collect::<Vec<_>>();
+        let dock = |ids: Vec<&'static str>| crate::dock_layout::DockSettings::for_apps(ids.into_iter()).dock_pinned;
+        assert!(offered().is_empty());
+        // `dso-wm`, then `dso-wm-browser`.
+        for dir in ["apps/settings", "apps/commercial/dso"] {
+            std::fs::create_dir_all(root.join(dir).join("src")).unwrap();
+        }
+        let without_browser = offered();
+        std::fs::create_dir_all(root.join("apps/browser/src")).unwrap();
+        let with_browser = offered();
+        std::fs::remove_dir_all(&root).unwrap();
+        for id in ["settings", "dso"] {
+            assert!(without_browser.contains(&id) && with_browser.contains(&id), "{id}");
+        }
+        assert_eq!((without_browser.len(), with_browser.len()), (2, 3));
+        assert_eq!(dock(without_browser.clone()), without_browser);
+        assert_eq!(dock(with_browser)[0], "browser");
+    }
+
+    /// A MakepadOS image's launcher offers the registry apps whose sources its packs hold
+    /// (`jit-wm-apps` and the nested `apps-msh`). Each is in the prewarm catalog, under the same
+    /// id, package and folder, so it opens from the pool; the catalog names no other child.
+    #[test]
+    fn every_app_a_wm_image_offers_is_in_the_prewarm_catalog() {
+        use makepad_os_abi::jit_prewarm::{find_prewarm_app, SHIPPED_PREWARM_APPS};
+        let manifest = include_str!("../../../os/sparse-manifest.toml");
+        let profile = |name: &str| {
+            let (_, rest) = manifest.split_once(&format!("\n[profiles.{name}]\n")).expect(name);
+            rest.split("\n[profiles.").next().unwrap()
+        };
+        let (base, nested) = (["jit-wm", "jit-wm-apps"].map(profile), profile("apps-msh"));
+        let packed = |dir: &str| match dir.strip_prefix("apps/apps/") {
+            Some(dir) => nested.contains(&format!("\n    \"{dir}/**\",")),
+            None => base.iter().any(|p| p.contains(&format!("\n    \"{dir}/**\","))),
+        };
+        let mut offered = Vec::new();
+        for app in makepad_app_registry::apps().iter().filter(|app| app.wm_launchable && packed(app.dir)) {
+            let spec = find_prewarm_app(app.id).unwrap_or_else(|| panic!("{} has no prewarm entry", app.id));
+            assert_eq!((spec.app_id, spec.package_name), (app.id, app.package));
+            assert_eq!(spec.manifest_path, format!("/src/{}/Cargo.toml", app.dir));
+            offered.push(app.id);
+        }
+        // The scope's app comes in its own pack.
+        for spec in SHIPPED_PREWARM_APPS.iter().filter(|spec| !spec.is_primary_wm && spec.app_id != "makepad-dso") {
+            assert!(offered.contains(&spec.app_id), "{} is prewarmed but not packed or not launchable", spec.app_id);
+        }
+        for id in ["terminal", "msh", "files", "mail", "browser", "settings", "codedb", "devhub", "aihub"] {
+            assert!(offered.contains(&id), "{id}");
+        }
     }
 
     #[test]

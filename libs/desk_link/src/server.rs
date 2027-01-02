@@ -145,6 +145,22 @@ const SILENT: Duration = Duration::from_secs(6);
 
 /// Give the other direction a turn even when this one keeps making progress.
 const IO_TURN: Duration = Duration::from_millis(1);
+/// How long a session at rest waits on its socket. Anything the viewer sends ends the wait at
+/// once; only what the desktop starts by itself can sit this long before it is written.
+const REST_TURN: Duration = Duration::from_millis(10);
+/// A session is at rest once neither side sent anything but pings for this long.
+const REST_AFTER: Duration = Duration::from_millis(100);
+
+/// How long the next read of a session waits: `IO_TURN` while anything flows, `REST_TURN` at rest.
+struct Pace {
+    busy: Instant,
+}
+
+impl Pace {
+    fn turn(&self, now: Instant) -> Duration {
+        if now.saturating_duration_since(self.busy) < REST_AFTER { IO_TURN } else { REST_TURN }
+    }
+}
 /// What a session's socket holds to send: a picture or two, so a link that falls behind shows
 /// in its feed's backlog (the rate control's signal) at once, and a pong never waits behind
 /// seconds of queued video.
@@ -309,6 +325,9 @@ pub struct SendStats {
 
 /// More pictures than this queued for a watching viewer and not written: it is behind.
 pub const BACKLOG: usize = 2;
+/// A picture still being written after this long: the link takes no more for now, and the
+/// pictures queued behind it would only be older when they arrive.
+const SLOW_WRITE: Duration = Duration::from_millis(50);
 /// A viewer that fell behind starts again at a key frame no sooner than this after its last one
 /// (a slow link costs the others a key frame at most this often).
 const RESYNC_EVERY: Duration = Duration::from_secs(2);
@@ -322,10 +341,18 @@ const RESYNC_EVERY: Duration = Duration::from_secs(2);
 pub struct Feed {
     /// Pictures queued and not written yet.
     pub backlog: AtomicUsize,
+    /// Its session is still writing a picture after `SLOW_WRITE`.
+    slow: AtomicBool,
     /// It asked for no pictures (`Pause`).
     pub paused: AtomicBool,
+    /// The newest cursor its session has not written yet ([`CURSOR_SET`] and the packed fields),
+    /// 0 for none: a move replaces one still waiting, so moves neither queue nor allocate.
+    cursor: AtomicU64,
     state: Mutex<FeedState>,
 }
+
+/// Marks a waiting cursor in `Feed::cursor`: x in bits 0..16, y 16..32, shape 32..40, visible 40.
+const CURSOR_SET: u64 = 1 << 63;
 
 #[derive(Default)]
 struct FeedState {
@@ -340,6 +367,21 @@ struct FeedState {
 impl Feed {
     pub fn new(paused: bool) -> Feed {
         Feed { paused: AtomicBool::new(paused), ..Default::default() }
+    }
+
+    /// The cursor this viewer is to show ([`ServerMsg::Cursor`]); its session writes the newest.
+    pub fn set_cursor(&self, x: u16, y: u16, shape: u8, visible: bool) {
+        let packed = u64::from(x) | u64::from(y) << 16 | u64::from(shape) << 32 | u64::from(visible) << 40;
+        self.cursor.store(packed | CURSOR_SET, Ordering::Release);
+    }
+
+    /// The waiting cursor as its wire message, once.
+    pub fn take_cursor(&self) -> Option<[u8; proto::CURSOR_MESSAGE]> {
+        if self.cursor.load(Ordering::Relaxed) == 0 {
+            return None;
+        }
+        let c = self.cursor.swap(0, Ordering::AcqRel);
+        (c != 0).then(|| proto::cursor_message(c as u16, (c >> 16) as u16, (c >> 32) as u8, c >> 40 & 1 != 0))
     }
 
     /// Joining a running stream can race a predicted picture already in
@@ -357,6 +399,12 @@ impl Feed {
 
     pub fn behind(&self) -> bool {
         self.backlog.load(Ordering::Acquire) > BACKLOG
+    }
+
+    /// Behind, or its link is busy with one large picture: the next is better captured later
+    /// than queued now.
+    pub fn late(&self) -> bool {
+        self.behind() || self.slow.load(Ordering::Acquire)
     }
 
     /// Let go of the stream (skipping pictures until it starts again at a key frame).
@@ -387,23 +435,23 @@ impl Feed {
 }
 
 /// Whether the capture holds its next picture: a watching viewer that follows the stream is
-/// behind and nobody else keeps up. A viewer behind while another watching one keeps up is let
+/// late and nobody else keeps up. A viewer behind while another watching one keeps up is let
 /// go of the stream instead (`Feed::admit` skips its pictures), and the capture goes on.
 pub fn hold<'a>(feeds: impl IntoIterator<Item = &'a Feed> + Clone) -> bool {
-    let keeps_up = feeds.clone().into_iter().any(|f| f.watching() && !f.behind() && !f.skipping());
+    let keeps_up = feeds.clone().into_iter().any(|f| f.watching() && !f.late() && !f.skipping());
     let mut hold = false;
     for f in feeds {
-        if !f.watching() || !f.behind() {
+        if !f.watching() || !f.late() {
             continue;
         }
         let mut s = f.state.lock().unwrap();
         if s.skipping {
             continue;
         }
-        if keeps_up {
-            s.skipping = true;
-        } else {
+        if !keeps_up {
             hold = true;
+        } else if f.behind() {
+            s.skipping = true;
         }
     }
     hold
@@ -701,6 +749,7 @@ struct PendingWrite {
 
 enum Payload {
     Message(Vec<u8>),
+    Cursor([u8; proto::CURSOR_MESSAGE]),
     Video {
         picture: proto::Video,
         started: Instant,
@@ -712,6 +761,10 @@ enum Payload {
 impl PendingWrite {
     fn new(bytes: Vec<u8>) -> Self {
         Self { progress: Default::default(), payload: Payload::Message(bytes) }
+    }
+
+    fn cursor(message: [u8; proto::CURSOR_MESSAGE]) -> Self {
+        Self { progress: Default::default(), payload: Payload::Cursor(message) }
     }
 
     fn video(mut picture: proto::Video, sent_ns: u64) -> Self {
@@ -735,6 +788,7 @@ impl PendingWrite {
     fn resume(&mut self, w: &mut dyn std::io::Write, yield_due: impl Fn() -> bool) -> std::io::Result<bool> {
         match &mut self.payload {
             Payload::Message(bytes) => self.progress.resume(w, bytes, yield_due),
+            Payload::Cursor(bytes) => self.progress.resume(w, bytes, yield_due),
             Payload::Video { picture, tile, prefix, .. } => {
                 while let Some(bytes) = picture.tiles().get(*tile) {
                     if let Some(head) = prefix {
@@ -765,7 +819,8 @@ impl PendingWrite {
     }
 }
 
-fn read_message(stream: &mut TlsStream, inbox: &mut Inbox, buf: &mut [u8], writing: bool) -> std::io::Result<Option<(u8, Vec<u8>)>> {
+/// `heard` is when the viewer's last bytes came: part of a message is a sign of life too.
+fn read_message(stream: &mut TlsStream, inbox: &mut Inbox, buf: &mut [u8], writing: bool, heard: &mut Instant) -> std::io::Result<Option<(u8, Vec<u8>)>> {
     if let Some(m) = inbox.next()? {
         return Ok(Some(m));
     }
@@ -775,6 +830,7 @@ fn read_message(stream: &mut TlsStream, inbox: &mut Inbox, buf: &mut [u8], writi
     match read {
         Ok(0) => Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "the viewer closed the connection")),
         Ok(n) => {
+            *heard = Instant::now();
             inbox.feed(&buf[..n]);
             inbox.next()
         }
@@ -817,8 +873,9 @@ impl SessionCtx {
         let mut inbox = Inbox::default();
         let mut buf = vec![0u8; 256 << 10];
         let started = std::time::Instant::now();
+        let mut last_heard = started;
         let (ty, payload) = loop {
-            if let Some(m) = read_message(&mut stream, &mut inbox, &mut buf, false).map_err(|e| e.to_string())? {
+            if let Some(m) = read_message(&mut stream, &mut inbox, &mut buf, false, &mut last_heard).map_err(|e| e.to_string())? {
                 break m;
             }
             if started.elapsed() > Duration::from_secs(5) {
@@ -891,12 +948,16 @@ impl SessionCtx {
         // block until the viewer sends (its 1 s ping), and nothing queued was ever written.
         stream.set_read_timeout(Some(IO_TURN)).map_err(|e| e.to_string())?;
         stream.set_write_timeout(Some(Duration::from_millis(5))).map_err(|e| e.to_string())?;
-        let mut last_heard = Instant::now();
+        let mut read_timeout = IO_TURN;
+        let mut pace = Pace { busy: Instant::now() };
+        last_heard = pace.busy;
         let mut parts = proto::ClipboardParts::default();
         let mut hold = ClipboardHold::default();
         let mut pending: Option<PendingWrite> = None;
         let mut clipboard_out = Vec::<ServerMsg>::new().into_iter();
         let mut pong: Option<ServerMsg> = None;
+        // A viewer's first message is its Welcome: no cursor goes before it.
+        let mut welcomed = false;
         let mut inject = |msg| {
             let Some(inj) = injector.as_mut() else { return };
             match msg {
@@ -929,6 +990,9 @@ impl SessionCtx {
                     let done = packet.resume(&mut stream, || writing.elapsed() >= IO_TURN)
                         .map_err(|e| format!("write: {e}"))?;
                     if !done {
+                        if let Payload::Video { started, .. } = &packet.payload {
+                            feed.slow.store(started.elapsed() > SLOW_WRITE, Ordering::Release);
+                        }
                         break;
                     }
                     match &packet.payload {
@@ -936,6 +1000,7 @@ impl SessionCtx {
                             self.sent.pictures.fetch_add(1, Ordering::Relaxed);
                             self.sent.bytes.fetch_add(picture.len() as u64, Ordering::Relaxed);
                             self.sent.write_us_max.fetch_max(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+                            feed.slow.store(false, Ordering::Release);
                             // Keep the picture in the backlog through a stalled flush.
                             if feed.backlog.fetch_sub(1, Ordering::AcqRel) == 1 {
                                 (self.wake)();
@@ -944,7 +1009,7 @@ impl SessionCtx {
                         Payload::Message(bytes) if trace() => {
                             (self.log)(&format!("desk link session {}: message type {} ({} bytes) written", self.session, bytes.first().copied().unwrap_or(0), bytes.len()));
                         }
-                        Payload::Message(_) => {}
+                        Payload::Message(_) | Payload::Cursor(_) => {}
                     }
                     pending = None;
                     if writing.elapsed() >= IO_TURN {
@@ -955,8 +1020,21 @@ impl SessionCtx {
                     pending = Some(PendingWrite::new(message.encode()));
                     continue;
                 }
-                match out_rx.try_recv() {
-                    Ok(Out::Msg(bytes)) => pending = Some(PendingWrite::new(bytes)),
+                // Ahead of the queue: a slow link's pictures never hold the pointer back.
+                if let Some(cursor) = welcomed.then(|| feed.take_cursor()).flatten() {
+                    pace.busy = Instant::now();
+                    pending = Some(PendingWrite::cursor(cursor));
+                    continue;
+                }
+                let next = out_rx.try_recv();
+                if next.is_ok() {
+                    pace.busy = Instant::now();
+                }
+                match next {
+                    Ok(Out::Msg(bytes)) => {
+                        welcomed |= proto::is_welcome(&bytes);
+                        pending = Some(PendingWrite::new(bytes));
+                    }
                     Ok(Out::Video(bytes)) => pending = Some(PendingWrite::video(bytes, (self.clock)())),
                     Ok(Out::Clipboard(text)) => {
                         if clipboard {
@@ -994,9 +1072,19 @@ impl SessionCtx {
                 }
             }
             let reading = Instant::now();
-            while let Some((ty, payload)) = read_message(&mut stream, &mut inbox, &mut buf, pending.is_some()).map_err(|e| e.to_string())? {
+            if pending.is_some() {
+                pace.busy = reading;
+            }
+            let turn = pace.turn(reading);
+            if turn != read_timeout {
+                stream.set_read_timeout(Some(turn)).map_err(|e| e.to_string())?;
+                read_timeout = turn;
+            }
+            while let Some((ty, payload)) = read_message(&mut stream, &mut inbox, &mut buf, pending.is_some(), &mut last_heard).map_err(|e| e.to_string())? {
                 let msg = ClientMsg::decode(ty, &payload).map_err(|e| e.to_string())?;
-                last_heard = Instant::now();
+                if !matches!(msg, ClientMsg::Ping { .. }) {
+                    pace.busy = last_heard;
+                }
                 let control = match msg {
                     ClientMsg::Ping { client_ns } => {
                         // A pong must never split a partial message. Keep only the
@@ -1059,6 +1147,28 @@ impl SessionCtx {
 mod write_tests {
     use super::*;
     use std::io::{self, ErrorKind, Write};
+
+    /// A session writes the newest cursor, once and whole.
+    #[test]
+    fn the_newest_cursor_is_written_once() {
+        let feed = Feed::new(false);
+        assert_eq!(feed.take_cursor(), None);
+        let mut wire = Vec::new();
+        for x in 0..100 {
+            feed.set_cursor(7, 7, 7, false);
+            feed.set_cursor(x, 65535 - x, 3, x % 2 == 0);
+            let mut packet = PendingWrite::cursor(feed.take_cursor().unwrap());
+            assert!(packet.resume(&mut wire, || false).unwrap());
+            assert!(feed.take_cursor().is_none());
+        }
+        let mut inbox = proto::Inbox::default();
+        inbox.feed(&wire);
+        for x in 0..100 {
+            let (ty, payload) = inbox.next().unwrap().unwrap();
+            assert_eq!(ServerMsg::decode(ty, &payload).unwrap(), ServerMsg::Cursor { x, y: 65535 - x, shape: 3, visible: x % 2 == 0 });
+        }
+        assert!(inbox.next().unwrap().is_none());
+    }
 
     #[derive(Default)]
     struct ShortWriter {
@@ -1126,6 +1236,24 @@ mod write_tests {
         assert!(resume(&mut writer, false));
         assert_eq!((writer.writes, writer.flushes), (writes, 2));
         assert_eq!(writer.bytes, picture(33));
+    }
+}
+
+#[cfg(test)]
+mod pace_tests {
+    use super::*;
+
+    #[test]
+    fn a_session_rests_when_nothing_flows_and_wakes_with_the_first_message() {
+        let start = Instant::now();
+        let mut pace = Pace { busy: start };
+        assert_eq!(pace.turn(start), IO_TURN);
+        assert_eq!(pace.turn(start + REST_AFTER - Duration::from_millis(1)), IO_TURN);
+        let rest = start + REST_AFTER;
+        assert_eq!(pace.turn(rest), REST_TURN);
+        pace.busy = rest;
+        assert_eq!(pace.turn(rest), IO_TURN);
+        assert!(REST_TURN < Duration::from_millis(1000) / 60, "a frame after a rest is written within one 60 Hz refresh");
     }
 }
 
@@ -1243,6 +1371,16 @@ mod feed_tests {
         queued(&a, BACKLOG + 1);
         assert!(hold([&a]));
         assert!(!a.skipping());
+    }
+
+    #[test]
+    fn a_picture_long_on_the_wire_holds_the_capture_but_lets_no_viewer_go() {
+        let (a, b) = (Feed::new(false), Feed::new(false));
+        queued(&a, 1);
+        assert!(!hold([&a]));
+        a.slow.store(true, Ordering::Release);
+        assert!(hold([&a]));
+        assert!(!hold([&a, &b]) && !a.skipping());
     }
 
     #[test]

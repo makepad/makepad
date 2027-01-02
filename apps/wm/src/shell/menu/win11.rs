@@ -11,10 +11,10 @@ pub(in crate::shell) fn draw_win11_flyout(
     let tint = if dark { rgb(32, 32, 32) } else { rgb(243, 243, 243) };
     let edge = if dark { 1.0 } else { 0.0 };
     let vars = &mut glass.draw_bg.draw_vars;
-    vars.set_dyn_instance(cx, live_id!(tint_color), &[tint.x, tint.y, tint.z, 1.0]);
-    vars.set_dyn_instance(cx, live_id!(fallback_color), &[tint.x, tint.y, tint.z, 1.0]);
-    vars.set_dyn_instance(cx, live_id!(border_color), &[edge, edge, edge, 1.0]);
-    vars.set_dyn_instance(cx, live_id!(border_alpha), &[if dark { 0.10 } else { 0.14 }]);
+    vars.set_dyn_instance(cx, id!(tint_color), &[tint.x, tint.y, tint.z, 1.0]);
+    vars.set_dyn_instance(cx, id!(fallback_color), &[tint.x, tint.y, tint.z, 1.0]);
+    vars.set_dyn_instance(cx, id!(border_color), &[edge, edge, edge, 1.0]);
+    vars.set_dyn_instance(cx, id!(border_alpha), &[if dark { 0.10 } else { 0.14 }]);
     glass.draw_surface_with_backdrop(cx, card, snapshot, 1.0);
 }
 

@@ -289,9 +289,9 @@ impl PhoneSurface {
         self.d.text_bold.text_style=if ios {self.ios_bold.clone()}else{self.android_bold.clone()};
     }
     pub fn draw_wallpaper(&mut self, cx: &mut Cx2d, screen: Rect, style: DesktopStyle, dark: bool, phase: f64) {
-        self.wallpaper.draw_vars.set_dyn_instance(cx, live_id!(android), &[if style==DesktopStyle::Android {1.0}else{0.0}]);
-        self.wallpaper.draw_vars.set_dyn_instance(cx, live_id!(dark), &[if dark {1.0}else{0.0}]);
-        self.wallpaper.draw_vars.set_dyn_instance(cx, live_id!(phase), &[phase as f32]);
+        self.wallpaper.draw_vars.set_dyn_instance(cx, id!(android), &[if style==DesktopStyle::Android {1.0}else{0.0}]);
+        self.wallpaper.draw_vars.set_dyn_instance(cx, id!(dark), &[if dark {1.0}else{0.0}]);
+        self.wallpaper.draw_vars.set_dyn_instance(cx, id!(phase), &[phase as f32]);
         self.wallpaper.draw_abs(cx,screen);
     }
     /// The dock: 6 above what the bottom reserves (the fake indicator
@@ -637,7 +637,7 @@ impl PhoneSurface {
         }
         // The JIT cache
         if crate::jit_cache::available() {
-            self.d.label_elided(cx,rect(x,y,w,20.0),false,13.0,soft,HAlign::Left,"JIT cache");
+            self.d.label_elided(cx,rect(x,y,w,20.0),false,13.0,soft,HAlign::Left,"Relax cache");
             y+=26.0;
             let box_r=rect(x,y,w,if phone.settings==2 {150.0} else {104.0});
             self.rounded(cx,box_r,16.0,card);
@@ -667,7 +667,7 @@ impl PhoneSurface {
                 self.hits.push((b,PhoneHit::Restart));
             } else {
                 self.rounded(cx,b,21.0,alpha(accent,0.16));
-                self.label(cx,b,"Clear JIT cache",14.0,true,accent);
+                self.label(cx,b,"Clear Relax cache",14.0,true,accent);
                 self.hits.push((b,PhoneHit::ClearCache));
             }
         }

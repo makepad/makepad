@@ -24,12 +24,18 @@ pub fn note(text: &str) {
 mod file_log {
     use makepad_widgets::makepad_platform::thread::ThreadOptions;
     use std::io::Write;
+    use std::path::{Path, PathBuf};
     use std::sync::{mpsc, RwLock};
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
 
     // The UI, encoder and sessions all log. Only startup and shutdown replace
     // the sender. A slow disk can miss file entries, never the console copy.
     const QUEUE: usize = super::settings::MAX_FPS as usize;
+    // MakepadOS stores a file whole at every close, so an append costs the file's length: lines
+    // gather for a while there, and a long log goes on in a new file (the last one is kept).
+    const GATHER: Duration = if cfg!(makepad_os) { Duration::from_secs(10) } else { Duration::ZERO };
+    const LONGEST: u64 = if cfg!(makepad_os) { 256 << 10 } else { u64::MAX };
     static LOG: RwLock<Option<mpsc::SyncSender<String>>> = RwLock::new(None);
     static MISSED: AtomicUsize = AtomicUsize::new(0);
 
@@ -59,17 +65,32 @@ mod file_log {
     }
 
     fn write(rx: mpsc::Receiver<String>) {
-        let path = crate::theme::makepad_home().join("wm/desk-link.log");
+        append(rx, &crate::theme::makepad_home().join("wm/desk-link.log"), GATHER, LONGEST);
+    }
+
+    pub(super) fn last(path: &Path) -> PathBuf {
+        path.with_extension("last.log")
+    }
+
+    /// Appends the lines until the senders are gone and returns how many appends that took.
+    pub(super) fn append(rx: mpsc::Receiver<String>, path: &Path, gather: Duration, longest: u64) -> usize {
         let mut failed = false;
+        let mut appends = 0;
         while let Ok(mut lines) = rx.recv() {
-            for line in rx.try_iter().take(QUEUE - 1) {
+            let until = Instant::now() + gather;
+            while lines.len() < 64 << 10 {
+                let Ok(line) = rx.recv_timeout(until.saturating_duration_since(Instant::now())) else { break };
                 lines.push_str(&line);
             }
             let missed = MISSED.swap(0, Ordering::Relaxed);
             if missed != 0 {
                 makepad_widgets::log!("wm: desk link file log behind, {missed} entries on console only");
             }
-            let result = std::fs::OpenOptions::new().create(true).append(true).open(&path)
+            if std::fs::metadata(path).is_ok_and(|m| m.len() > longest) {
+                let _ = std::fs::rename(path, last(path));
+            }
+            appends += 1;
+            let result = std::fs::OpenOptions::new().create(true).append(true).open(path)
                 .and_then(|mut file| file.write_all(lines.as_bytes()));
             if let Err(e) = result {
                 if !failed {
@@ -80,6 +101,43 @@ mod file_log {
                 failed = false;
             }
         }
+        appends
+    }
+}
+
+#[cfg(all(test, not(all(target_arch = "wasm32", target_feature = "atomics"))))]
+#[path = "../../../../platform/src/test_alloc.rs"]
+mod test_alloc;
+
+#[cfg(test)]
+mod file_log_tests {
+    use super::file_log::{append, last};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    #[test]
+    fn a_stream_of_lines_costs_few_appends_and_a_long_log_goes_on_in_a_new_file() {
+        let dir = std::env::temp_dir().join(format!("mk-desk-link-log-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = &dir.join("desk-link.log");
+        let run = |lines: std::ops::Range<u32>, longest| {
+            let (tx, rx) = mpsc::sync_channel(8);
+            let sender = std::thread::spawn(move || for i in lines {
+                tx.send(format!("{i}\n")).unwrap();
+                std::thread::sleep(Duration::from_millis(1));
+            });
+            let appends = append(rx, path, Duration::from_secs(5), longest);
+            sender.join().unwrap();
+            appends
+        };
+        let text = |lines: std::ops::Range<u32>| lines.map(|i| format!("{i}\n")).collect::<String>();
+        // The senders' end cuts the wait short and loses nothing.
+        assert_eq!(run(0..60, 100), 1);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), text(0..60));
+        assert_eq!(run(60..90, 100), 1);
+        assert_eq!(std::fs::read_to_string(last(path)).unwrap(), text(0..60));
+        assert_eq!(std::fs::read_to_string(path).unwrap(), text(60..90));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
 
@@ -193,7 +251,7 @@ mod native {
         fn pointer(&mut self, x: u16, y: u16) {
             let desktop = self.desktop_px.load(Ordering::Relaxed);
             let (px, py) = (pointer_px(x, (desktop >> 32) as u32), pointer_px(y, desktop as u32));
-            // SAFETY: host C-ABI symbol registered by `jit_host` on `cfg(makepad_os)`.
+            // SAFETY: host C-ABI symbol registered by `relax_host` on `cfg(makepad_os)`.
             unsafe {
                 mkp_input_inject(3, 0, px); // EV_ABS, ABS_X
                 mkp_input_inject(3, 1, py); // EV_ABS, ABS_Y
@@ -207,7 +265,7 @@ mod native {
             if px == 0 && py == 0 {
                 return;
             }
-            // SAFETY: host C-ABI symbol registered by `jit_host` on `cfg(makepad_os)`.
+            // SAFETY: host C-ABI symbol registered by `relax_host` on `cfg(makepad_os)`.
             unsafe {
                 if px != 0 {
                     mkp_input_inject(2, 0, px); // EV_REL, REL_X
@@ -227,7 +285,7 @@ mod native {
                     proto::button::MIDDLE => 2,
                     _ => return,
                 };
-            // SAFETY: host C-ABI symbol registered by `jit_host` on `cfg(makepad_os)`.
+            // SAFETY: host C-ABI symbol registered by `relax_host` on `cfg(makepad_os)`.
             unsafe {
                 mkp_input_inject(1, code, i32::from(down)); // EV_KEY
                 mkp_input_inject(0, 0, 0);
@@ -241,7 +299,7 @@ mod native {
             let ny = self.wheel[1] / 120;
             self.wheel[0] -= nx * 120;
             self.wheel[1] -= ny * 120;
-            // SAFETY: host C-ABI symbol registered by `jit_host` on `cfg(makepad_os)`.
+            // SAFETY: host C-ABI symbol registered by `relax_host` on `cfg(makepad_os)`.
             unsafe {
                 if nx != 0 {
                     mkp_input_inject(2, 6, nx); // EV_REL, REL_HWHEEL
@@ -259,7 +317,7 @@ mod native {
             let Some(code) = crate::wayland_view::evdev_of(makepad_widgets::KeyCode::from_index(keycode)) else {
                 return;
             };
-            // SAFETY: host C-ABI symbol registered by `jit_host` on `cfg(makepad_os)`.
+            // SAFETY: host C-ABI symbol registered by `relax_host` on `cfg(makepad_os)`.
             unsafe {
                 mkp_input_inject(1, code, i32::from(down)); // EV_KEY
                 mkp_input_inject(0, 0, 0);
@@ -385,6 +443,38 @@ mod native {
         }
     }
 
+    /// The cursor's name in the wire's table (`proto::CURSOR_SHAPES`, which has more).
+    fn cursor_name(cursor: MouseCursor) -> &'static str {
+        match cursor {
+            MouseCursor::Hidden => "Hidden",
+            MouseCursor::Default => "Default",
+            MouseCursor::Crosshair => "Crosshair",
+            MouseCursor::Hand => "Hand",
+            MouseCursor::Arrow => "Arrow",
+            MouseCursor::Move => "Move",
+            MouseCursor::Text => "Text",
+            MouseCursor::Wait => "Wait",
+            MouseCursor::Help => "Help",
+            MouseCursor::NotAllowed => "NotAllowed",
+            MouseCursor::Grab => "Grab",
+            MouseCursor::Grabbing => "Grabbing",
+            MouseCursor::NResize => "NResize",
+            MouseCursor::NeResize => "NeResize",
+            MouseCursor::EResize => "EResize",
+            MouseCursor::SeResize => "SeResize",
+            MouseCursor::SResize => "SResize",
+            MouseCursor::SwResize => "SwResize",
+            MouseCursor::WResize => "WResize",
+            MouseCursor::NwResize => "NwResize",
+            MouseCursor::NsResize => "NsResize",
+            MouseCursor::NeswResize => "NeswResize",
+            MouseCursor::EwResize => "EwResize",
+            MouseCursor::NwseResize => "NwseResize",
+            MouseCursor::ColResize => "ColResize",
+            MouseCursor::RowResize => "RowResize",
+        }
+    }
+
     #[derive(Default)]
     pub struct DeskLink {
         settings: Option<DeskLinkSettings>,
@@ -404,6 +494,10 @@ mod native {
         export_next: NextFrame,
         congested: bool,
         cursor: Option<(u16, u16, u8, bool)>,
+        /// The streamed screen's rect (x, y, width, height), with the desktop size and the screen
+        /// choice it was read for: a pointer move reads this, not the display inventory.
+        /// `Event::LinuxDisplays` clears it.
+        streamed_rect: Option<(([u32; 2], usize), [u32; 4])>,
         pointer: Vec2d,
         session_seq: u32,
         /// The dump viewer (the settings' `dump`): it leaves when its file is written.
@@ -412,6 +506,8 @@ mod native {
         owed_next: NextFrame,
         /// Fires when the desktop held still after its last picture: the refinement.
         refine_timer: Timer,
+        /// The last look of `refine_due` found pictures on their way.
+        refine_waits: bool,
         /// The server did not start but a later try can work: when to try again, and whether
         /// the wait is logged.
         server_retry: Timer,
@@ -1163,6 +1259,23 @@ mod native {
             // still for REFINE_AFTER s: the same picture again, near lossless
             cx.stop_timer(self.refine_timer);
             self.refine_timer = cx.start_timeout(REFINE_AFTER);
+            self.refine_waits = false;
+        }
+
+        /// The still timer fired: whether the desktop held still. A picture can take longer than
+        /// the timer to leave the GPU and the encoder, and the next frame is drawn only then: the
+        /// wait starts again until a whole one passed with nothing on its way.
+        fn refine_due(&mut self, cx: &mut Cx) -> bool {
+            let st = cx.global::<CaptureState>();
+            if st.want.is_none() {
+                return false;
+            }
+            let waits = !st.settled();
+            if std::mem::replace(&mut self.refine_waits, waits) || waits {
+                self.refine_timer = cx.start_timeout(REFINE_AFTER);
+                return false;
+            }
+            true
         }
 
         /// The desktop held still since the last picture: the picture again at a near-lossless
@@ -1193,10 +1306,12 @@ mod native {
         }
 
         fn send_all(&self, msg: &ServerMsg) {
+            let Some((last, others)) = self.viewers.split_last() else { return };
             let bytes = msg.encode();
-            for v in &self.viewers {
+            for v in others {
                 let _ = v.out.send(Out::Msg(bytes.clone()));
             }
+            let _ = last.out.send(Out::Msg(bytes));
         }
 
         fn sync_subscribers(&self) {
@@ -1388,23 +1503,36 @@ mod native {
             }
         }
 
+        /// The streamed screen's rect in desktop pixels, read from the inventory once.
+        fn streamed_rect(&mut self, cx: &mut Cx) -> Option<[u32; 4]> {
+            let of = (cx.global::<CaptureState>().desktop_px, self.screen);
+            if let Some((_, rect)) = self.streamed_rect.filter(|(was, _)| *was == of) {
+                return Some(rect);
+            }
+            let (screens, _) = self.screens(cx);
+            let rect = self.streamed(&screens).map(|(_, s)| [s.x, s.y, s.width, s.height])?;
+            self.streamed_rect = Some((of, rect));
+            Some(rect)
+        }
+
         /// The cursor, apart from the video: position over the stream picture and shape.
         fn cursor_update(&mut self, cx: &mut Cx) {
             if self.viewers.is_empty() {
                 return;
             }
-            let (screens, _) = self.screens(cx);
-            let Some((_, s)) = self.streamed(&screens) else { return };
+            let Some([x, y, width, height]) = self.streamed_rect(cx) else { return };
             let dpi = cx.global::<CaptureState>().dpi.max(0.1);
             let px = self.pointer * dpi;
-            let nx = (px.x - s.x as f64) / s.width.max(1) as f64;
-            let ny = (px.y - s.y as f64) / s.height.max(1) as f64;
+            let nx = (px.x - x as f64) / width.max(1) as f64;
+            let ny = (px.y - y as f64) / height.max(1) as f64;
             let inside = (0.0..=1.0).contains(&nx) && (0.0..=1.0).contains(&ny);
-            let shape = proto::cursor_index(&format!("{:?}", cx.mouse_cursor()));
+            let shape = proto::cursor_index(cursor_name(cx.mouse_cursor()));
             let now = ((nx.clamp(0.0, 1.0) * 65535.0) as u16, (ny.clamp(0.0, 1.0) * 65535.0) as u16, shape, inside);
             if self.cursor != Some(now) {
                 self.cursor = Some(now);
-                self.send_all(&ServerMsg::Cursor { x: now.0, y: now.1, shape: now.2, visible: now.3 });
+                for v in &self.viewers {
+                    v.feed.set_cursor(now.0, now.1, now.2, now.3);
+                }
             }
         }
 
@@ -1441,6 +1569,8 @@ mod native {
         pub fn handle_event(&mut self, cx: &mut Cx, event: &Event) {
             match event {
                 Event::Startup => self.start(cx),
+                #[cfg(target_os = "linux")]
+                Event::LinuxDisplays => self.streamed_rect = None,
                 Event::Clipboard(e) => {
                     for v in &mut self.viewers {
                         for bytes in v.clipboard_acks.answered(e.request) {
@@ -1515,7 +1645,7 @@ mod native {
             if !self.viewers.is_empty() && matches!(event, Event::Draw(_)) {
                 self.update_capture(cx);
             }
-            if self.refine_timer.is_event(event).is_some() {
+            if self.refine_timer.is_event(event).is_some() && self.refine_due(cx) {
                 self.refine(cx);
             }
             if self.server_retry.is_event(event).is_some() && self.server.is_none() {
@@ -1541,7 +1671,8 @@ mod native {
             if self.owed_next.is_event(event).is_some() || (matches!(event, Event::Draw(_)) && cx.global::<CaptureState>().owed) {
                 let st = cx.global::<CaptureState>();
                 if st.owed && st.want.is_some() {
-                    let due = cx.seconds_since_app_start() - cx.global::<CaptureState>().last_picture >= cx.global::<CaptureState>().interval * 0.9;
+                    let now = cx.seconds_since_app_start();
+                    let due = !cx.global::<CaptureState>().too_soon(now);
                     if due && !matches!(event, Event::Draw(_)) {
                         cx.redraw_all();
                     } else {
@@ -1702,7 +1833,7 @@ mod native {
 
         #[test]
         fn the_pointer_lands_on_the_pixel_it_was_at_in_both_modes() {
-            for extent in [640, 1080, 1366, 1440, 1920, 2160, 2560, 3440, 3840, 5120, 7680, 16384] {
+            for extent in [640, 784, 1080, 1116, 1366, 1440, 1920, 2160, 2560, 3440, 3840, 5120, 7680, 16384] {
                 for px in 0..extent {
                     let at = (px as f64 / extent as f64 * 65535.0).round() as u16;
                     assert_eq!(pointer_px(at, extent), px as i32, "{px} of {extent}");
@@ -1710,6 +1841,14 @@ mod native {
                 assert_eq!(pointer_px(u16::MAX, extent), extent as i32 - 1);
             }
             assert_eq!(pointer_px(u16::MAX, 0), 0, "no desktop drawn yet");
+            // A desktop drawn smaller than the viewer's window: the pixel under the pointer.
+            for (window, drawn) in [(2236, 1116), (1570, 784)] {
+                for px in 0..window {
+                    let at = (px as f64 / window as f64 * 65535.0).round() as u16;
+                    let under = px as f64 * drawn as f64 / window as f64;
+                    assert!((f64::from(pointer_px(at, drawn)) - under).abs() < 0.51, "{px} of {window} on {drawn}");
+                }
+            }
         }
 
         #[test]
@@ -1764,6 +1903,129 @@ mod native {
             assert!(scanout(&mut link, &mut cx, dvec2(900.0, 100.0), true), "off it: the drawn cursor goes");
             assert!(!scanout(&mut link, &mut cx, dvec2(950.0, 120.0), true), "elsewhere: nothing to encode");
             assert!(!scanout(&mut link, &mut cx, dvec2(100.0, 100.0), false), "a cursor not drawn into the picture");
+        }
+
+        /// A move over the streamed screen reaches every viewer's session as the cursor's wire
+        /// message, and one past its corner sends nothing: neither costs an allocation.
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "atomics")))]
+        #[test]
+        fn a_cursor_update_allocates_nothing() {
+            for viewers in 1..=2 {
+                let mut cx = Cx::new(Box::new(|_, _| {}));
+                let st = cx.global::<CaptureState>();
+                st.desktop_px = [640, 480];
+                st.dpi = 1.0;
+                let (watching, sent): (Vec<_>, Vec<_>) = (1..=viewers).map(|n| viewer(n, DEFAULT_FPS as u16)).unzip();
+                let mut link = DeskLink { viewers: watching, ..Default::default() };
+                link.pointer_moved(&mut cx, dvec2(900.0, 700.0), false);
+                assert_eq!(link.cursor, Some((65535, 65535, 1, false)), "past the desktop's corner");
+                assert!(link.viewers.iter().all(|v| v.feed.take_cursor().is_some()));
+                let mut last = None;
+                let allocations = crate::desk_link::test_alloc::measured(|| {
+                    for i in 0..100 {
+                        link.pointer_moved(&mut cx, dvec2(100.0 + i as f64, 100.0 + i as f64), false);
+                        let (x, y, shape, visible) = link.cursor.unwrap();
+                        assert!(visible && last != Some((x, y)));
+                        last = Some((x, y));
+                        for v in &link.viewers {
+                            assert_eq!(v.feed.take_cursor(), Some(proto::cursor_message(x, y, shape, visible)));
+                        }
+                    }
+                    link.pointer_moved(&mut cx, dvec2(900.0, 700.0), false);
+                    assert!(link.viewers.iter().all(|v| v.feed.take_cursor().is_some()), "it left the screen");
+                    for i in 0..100 {
+                        link.pointer_moved(&mut cx, dvec2(900.0 + i as f64, 700.0), false);
+                    }
+                });
+                assert_eq!(allocations, 0, "{viewers} viewers");
+                assert!(link.viewers.iter().all(|v| v.feed.take_cursor().is_none()), "nothing changed for the viewers");
+                assert!(sent.iter().all(|sent| sent.try_recv().is_err()), "a cursor never queues");
+            }
+        }
+
+        /// The cursor's place follows the desktop's size, its dpi, the screen choice and monitors
+        /// that changed places on a desktop of one size.
+        #[test]
+        fn the_cursor_follows_the_streamed_screens_place() {
+            let mut cx = Cx::new(Box::new(|_, _| {}));
+            let st = cx.global::<CaptureState>();
+            st.desktop_px = [640, 480];
+            st.dpi = 1.0;
+            let mut link = DeskLink { viewers: vec![viewer(1, DEFAULT_FPS as u16).0], ..Default::default() };
+            let x = |link: &mut DeskLink, cx: &mut Cx| {
+                link.pointer_moved(cx, dvec2(480.0, 240.0), false);
+                link.cursor.map(|(x, _, _, visible)| (x, visible))
+            };
+            // The right half of the desktop, as an inventory of two monitors gives it.
+            let right_half = |link: &mut DeskLink| {
+                link.screen = 1;
+                link.streamed_rect = Some((([640, 480], 1), [320, 0, 320, 480]));
+            };
+            right_half(&mut link);
+            assert_eq!(x(&mut link, &mut cx), Some((32767, true)), "over the second monitor");
+            link.screen = 0;
+            assert_eq!(x(&mut link, &mut cx), Some((49151, true)), "another screen was chosen");
+            #[cfg(target_os = "linux")]
+            {
+                right_half(&mut link);
+                assert_eq!(x(&mut link, &mut cx), Some((32767, true)));
+                link.handle_event(&mut cx, &Event::LinuxDisplays);
+                assert_eq!(x(&mut link, &mut cx), Some((49151, true)), "the monitors changed, the desktop's size did not");
+            }
+            cx.global::<CaptureState>().dpi = 0.5;
+            assert_eq!(x(&mut link, &mut cx), Some((24575, true)), "half the pixels a point");
+            cx.global::<CaptureState>().desktop_px = [1280, 960];
+            assert_eq!(x(&mut link, &mut cx), Some((12287, true)), "the desktop grew");
+        }
+
+        #[test]
+        fn cursor_names_are_in_the_wire_table() {
+            use MouseCursor::*;
+            let all = [
+                Hidden, MouseCursor::Default, Crosshair, Hand, Arrow, Move, Text, Wait, Help, NotAllowed, Grab, Grabbing, NResize, NeResize, EResize,
+                SeResize, SResize, SwResize, WResize, NwResize, NsResize, NeswResize, EwResize, NwseResize, ColResize, RowResize,
+            ];
+            for cursor in all {
+                let name = cursor_name(cursor);
+                assert_eq!(name, format!("{cursor:?}"));
+                assert_eq!(proto::CURSOR_SHAPES[proto::cursor_index(name) as usize], name);
+            }
+        }
+
+        /// A desktop frame that takes several still timers on the GPU gets no refinement, nor does
+        /// the moment between it and the next frame; a desktop that is still gets one.
+        #[test]
+        fn a_refinement_waits_until_nothing_is_on_its_way() {
+            let mut cx = Cx::new(Box::new(|_, _| {}));
+            let mut link = DeskLink::default();
+            assert!(!link.refine_due(&mut cx), "nobody watches");
+            assert!(link.refine_timer.is_empty());
+            cx.global::<CaptureState>().want = Some(Want {
+                screen_px: [0, 0, 640, 480], stream: [640, 480], full_chroma: false,
+                plan: TilePlan::WHOLE, hevc: false, sharp: false,
+            });
+            // Whether the timer refines, or else is running again.
+            let due = |link: &mut DeskLink, cx: &mut Cx| {
+                let was = link.refine_timer.0;
+                let due = link.refine_due(cx);
+                assert_eq!(due, link.refine_timer.0 == was, "a refinement put off is looked at again");
+                due
+            };
+            let encoding = cx.global::<CaptureState>().hold_last();
+            for _ in 0..3 {
+                assert!(!due(&mut link, &mut cx), "a picture is in flight");
+            }
+            drop(encoding);
+            assert!(!due(&mut link, &mut cx), "it ended only just now: the next frame may follow");
+            cx.global::<CaptureState>().request_scanout(1);
+            assert!(!due(&mut link, &mut cx), "a scanout is to be taken");
+            cx.global::<CaptureState>().capture_scanout(1, 1.0);
+            cx.global::<CaptureState>().owed = true;
+            assert!(!due(&mut link, &mut cx), "a picture is owed");
+            cx.global::<CaptureState>().owed = false;
+            assert!(!due(&mut link, &mut cx));
+            assert!(due(&mut link, &mut cx), "a whole wait with nothing on its way");
+            assert!(due(&mut link, &mut cx), "a still desktop after a quick picture waits once");
         }
 
         #[test]

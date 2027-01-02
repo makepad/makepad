@@ -299,3 +299,79 @@ fn a_captured_pointer_is_told_driven_and_let_go() {
     drop(older);
     assert!(matches!(next(), ToUi::Closed { .. }));
 }
+
+#[cfg(not(all(target_arch = "wasm32", target_feature = "atomics")))]
+#[path = "../../../platform/src/test_alloc.rs"]
+mod test_alloc;
+
+/// A cursor set before the Welcome waits for it, a later one reaches the viewer as it is, and
+/// handing one to its session costs no allocation.
+#[test]
+fn the_cursor_follows_the_welcome() {
+    let (server, admin, _log) = input_server(0);
+    let mut viewer = connect(server.addr, &admin, 0);
+    viewer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let ToUi::Opened { out, feed, .. } = server.rx.recv_timeout(Duration::from_secs(5)).expect("session event") else { panic!("expected an open session") };
+    let mut inbox = proto::Inbox::default();
+    feed.set_cursor(1, 2, 3, true);
+    std::thread::sleep(Duration::from_millis(50));
+    out.send(Out::Msg(welcome(1).encode())).unwrap();
+    assert!(matches!(read(&mut viewer, &mut inbox), ServerMsg::Welcome { .. }));
+    assert_eq!(read(&mut viewer, &mut inbox), ServerMsg::Cursor { x: 1, y: 2, shape: 3, visible: true });
+    for x in [40000, 40001] {
+        feed.set_cursor(x, 65535, 255, false);
+        assert_eq!(read(&mut viewer, &mut inbox), ServerMsg::Cursor { x, y: 65535, shape: 255, visible: false });
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "atomics")))]
+    {
+        let feed = proto::server::Feed::new(false);
+        let mut wire = Vec::with_capacity(100 * proto::CURSOR_MESSAGE);
+        let allocations = test_alloc::measured(|| {
+            for x in 0..100 {
+                feed.set_cursor(x, x, 1, true);
+                proto::write_all(&mut wire, &feed.take_cursor().unwrap()).unwrap();
+            }
+        });
+        assert_eq!((allocations, wire.len()), (0, 100 * proto::CURSOR_MESSAGE));
+    }
+}
+
+#[test]
+fn a_slow_link_with_a_large_picture_and_half_a_message_keeps_its_session() {
+    use std::sync::atomic::Ordering;
+
+    let (server, admin, log) = input_server(0);
+    let mut viewer = connect(server.addr, &admin, 0);
+    viewer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    proto::write_all(&mut viewer, &ClientMsg::Resume.encode()).unwrap();
+    let next = || server.rx.recv_timeout(Duration::from_secs(5)).expect("session event");
+    let ToUi::Opened { out, feed, .. } = next() else { panic!("expected an open session") };
+    assert!(matches!(next(), ToUi::Control { control: Control::Resume, .. }));
+    feed.paused.store(false, Ordering::Release);
+
+    let picture = proto::encode_video(9, true, 1, 2, 0, (0, 1, 0, 0), proto::pref::H264, &vec![0xa5; 8 << 20]);
+    feed.backlog.fetch_add(1, Ordering::Release);
+    out.send(Out::Video(picture.clone())).unwrap();
+    // One message trickles in over longer than the silence limit, beside a trickle of picture.
+    let message = ClientMsg::Clipboard { text: "x".repeat(64) }.encode();
+    let mut received = vec![0; picture.len()];
+    let mut got = 0;
+    let started = Instant::now();
+    for part in message.chunks(message.len().div_ceil(14)) {
+        proto::write_all(&mut viewer, part).unwrap();
+        viewer.read_exact(&mut received[got..got + 1000]).unwrap();
+        got += 1000;
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(feed.late(), "one large picture on a slow link holds the capture");
+        assert!(proto::server::hold([&*feed]));
+    }
+    assert!(started.elapsed() > Duration::from_secs(6));
+    viewer.read_exact(&mut received[got..]).unwrap();
+    assert!(received == picture);
+    proto::write_all(&mut viewer, &ClientMsg::Key { down: true, keycode: 7, mods: 0 }.encode()).unwrap();
+    assert_eq!(wait_for(&log, &["key 7 down"], Duration::from_secs(5)), ["key 7 down"]);
+    assert_eq!(feed.backlog.load(Ordering::Acquire), 0);
+    assert!(!feed.late(), "written: the next picture may come");
+    assert!(server.rx.try_recv().is_err(), "the session goes on");
+}

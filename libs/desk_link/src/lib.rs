@@ -613,6 +613,21 @@ impl ClientMsg {
     }
 }
 
+/// A whole [`ServerMsg::Cursor`] on the wire: its size is fixed, so a pointer move needs no heap.
+pub fn cursor_message(x: u16, y: u16, shape: u8, visible: bool) -> [u8; CURSOR_MESSAGE] {
+    let ([x0, x1], [y0, y1]) = (x.to_le_bytes(), y.to_le_bytes());
+    [tag::CURSOR, 6, 0, 0, 0, x0, x1, y0, y1, shape, visible as u8]
+}
+
+/// The bytes of a [`cursor_message`]: type, payload length, payload.
+pub const CURSOR_MESSAGE: usize = 11;
+
+/// Whether `message` (a whole one) is the `Welcome`.
+#[cfg(feature = "server")]
+pub(crate) fn is_welcome(message: &[u8]) -> bool {
+    message.first() == Some(&tag::WELCOME)
+}
+
 impl ServerMsg {
     pub fn encode(&self) -> Vec<u8> {
         use tag::*;
@@ -643,11 +658,7 @@ impl ServerMsg {
                 packet.extend_from_slice(data);
                 packet
             }
-            ServerMsg::Cursor { x, y, shape, visible } => {
-                let mut o = Out::new(CURSOR);
-                o.u16(*x).u16(*y).u8(*shape).u8(*visible as u8);
-                o.done()
-            }
+            ServerMsg::Cursor { x, y, shape, visible } => cursor_message(*x, *y, *shape, *visible).to_vec(),
             ServerMsg::Pong { client_ns, server_ns } => {
                 let mut o = Out::new(PONG);
                 o.u64(*client_ns).u64(*server_ns);

@@ -97,17 +97,14 @@ pub struct CaptureState {
     /// display that just followed its viewer) is not the picture the encoder was asked for.
     #[cfg(any(makepad_os, test))]
     pub(super) want_desktop: [u32; 2],
-    /// Pacing: at most one picture per `interval` s. A desktop change drawn sooner draws C
-    /// alone and leaves the picture `owed`. When due, the WM redraws or uses the latest scanout.
-    pub interval: f64,
-    /// The streamed screen's frames per picture (its refresh over the stream rate, at least
-    /// 1): a picture may follow the last one after this many frames whatever the clock says
-    /// (frame times jitter around the interval; at a stream rate equal to the refresh every
-    /// frame is a picture).
-    pub every: u32,
-    /// Frames drawn since the last picture.
-    pub since: u32,
-    pub last_picture: f64,
+    /// Pacing: one picture per `interval` s, of the desktop frame nearest each beat. A desktop
+    /// change drawn sooner draws C alone and leaves the picture `owed`. When due, the WM redraws
+    /// or uses the latest scanout.
+    interval: f64,
+    /// Half a frame of the streamed screen: how early before its beat a frame is its picture.
+    slack: f64,
+    /// The next picture's beat.
+    due: f64,
     pub owed: bool,
     /// A viewer is behind on pictures (its socket backlog): pictures are held back, the
     /// capture itself stays (its texture, the encoder's registration, no new key frame).
@@ -124,9 +121,10 @@ pub struct CaptureState {
     pub held_encoder: u64,
 }
 
-/// Direct scanout tracks outstanding GPU fences, not ownership of the
-/// desktop's two capture textures. Two compositor frames may be on the GPU
-/// while the encoder consumes the previously presented surface.
+/// Direct scanout tracks outstanding pictures, not ownership of the desktop's two capture
+/// textures: the one or two (pipelined) the encoder has started, and the one waiting for it.
+/// A single encoder keeps two at most: a new picture replaces the waiting one
+/// (`encode::queue_job`), so the third place is only the newcomer's.
 #[cfg(any(makepad_os, test))]
 fn scanout_has_room(in_flight: &[Arc<AtomicUsize>; 2]) -> bool {
     let count = in_flight.iter().map(|n| n.load(Ordering::Acquire)).sum::<usize>();
@@ -152,8 +150,28 @@ impl Drop for InFlight {
 impl CaptureState {
     /// Pictures at `fps` from a screen drawn `refresh` times a second (None: as often).
     pub(super) fn pace(&mut self, fps: u32, refresh: Option<f64>) {
-        self.interval = 1.0 / fps as f64;
-        self.every = ((refresh.unwrap_or(fps as f64) / fps as f64).round() as u32).max(1);
+        let fps = fps as f64;
+        let refresh = refresh.unwrap_or(fps);
+        // A stream at (a whole fraction of) the refresh keeps the screen's own clock, 59.94 Hz
+        // for 60: no picture is skipped or doubled as two clocks drift apart.
+        let every = (refresh / fps).round().max(1.0);
+        let locked = (refresh / fps / every - 1.0).abs() < 0.01;
+        self.interval = if locked { every / refresh } else { 1.0 / fps };
+        self.slack = 0.5 / refresh.max(fps);
+    }
+
+    /// The next picture's beat is still more than half a desktop frame away.
+    pub(super) fn too_soon(&self, now: f64) -> bool {
+        now < self.due - self.slack
+    }
+
+    /// A picture is taken: the next is due one interval after this one's beat, so the rate holds
+    /// whatever the desktop draws at. The beat follows the frames slowly (frame times jitter
+    /// around the display's clock), and starts anew after a pause.
+    fn took(&mut self, now: f64) {
+        let off = now - self.due;
+        let beat = if off >= -self.slack && off < self.interval { self.due + off / 64.0 } else { now };
+        self.due = beat + self.interval;
     }
 
     /// The desktop was last drawn at the size `want` was chosen for (its points times a
@@ -198,19 +216,14 @@ impl CaptureState {
         if self.want.is_none() || (!changed && !self.owed) {
             return;
         }
-        // A retry can use the latest scanout without redrawing. Only actual repaints
-        // advance the frame-based pacing allowance and the timeline's held counts.
-        if changed {
-            self.since = self.since.saturating_add(1);
-        }
         if !self.at_wanted_size() {
             self.owed = true;
             return;
         }
         let behind = self.hold || !scanout_has_room(&self.in_flight);
-        let too_soon = now - self.last_picture < self.interval * 0.9 && self.since < self.every.max(1);
-        if self.drawn > 0 && (behind || too_soon) {
+        if self.drawn > 0 && (behind || self.too_soon(now)) {
             self.owed = true;
+            // A retry can use the latest scanout without redrawing: only repaints are counted.
             if changed {
                 self.held += 1;
                 self.held_behind += behind as u64;
@@ -218,12 +231,21 @@ impl CaptureState {
             }
             return;
         }
-        self.last_picture = now;
-        self.since = 0;
+        self.took(now);
         self.owed = false;
         self.painted = Some(InFlight::new(&self.in_flight[self.next]));
         self.next = 1 - self.next;
         self.drawn += 1;
+    }
+
+    /// Nothing of the desktop is on its way to the viewers: no picture waits for its GPU frame or
+    /// its encode, and none is still to be taken.
+    pub(super) fn settled(&self) -> bool {
+        #[cfg(any(makepad_os, test))]
+        if self.scanout_pending.is_some() {
+            return false;
+        }
+        !self.owed && self.painted.is_none() && self.in_flight.iter().all(|n| n.load(Ordering::Acquire) == 0)
     }
 
     /// The texture of the last picture (shared, for the encoder).
@@ -311,9 +333,7 @@ impl Widget for DeskCapture {
         let now = cx.seconds_since_app_start();
         // the first picture is drawn whatever is behind (nothing is encoded before it)
         let behind = !resized && st.drawn > 0 && (st.hold || st.in_flight[slot].load(Ordering::Acquire) > 0);
-        st.since = st.since.saturating_add(1);
-        let too_soon = now - st.last_picture < st.interval * 0.9 && st.since < st.every.max(1);
-        let hold = behind || !resized && st.drawn > 0 && too_soon;
+        let hold = behind || !resized && st.drawn > 0 && st.too_soon(now);
         if hold {
             // too soon for a picture: the desktop alone, C a child of the window pass
             frame.begin(cx, Rect { pos: dvec2(0.0, 0.0), size: root });
@@ -330,8 +350,7 @@ impl Widget for DeskCapture {
             *cx.global::<CaptureState>() = st;
             return DrawStep::done();
         }
-        st.last_picture = now;
-        st.since = 0;
+        st.took(now);
         st.owed = false;
         picture.begin(cx, clear);
         frame.begin(cx, Rect { pos: dvec2(0.0, 0.0), size: root });
@@ -426,8 +445,7 @@ mod tests {
     #[test]
     fn last_cursor_scanout_waits_for_pacing_and_pressure_without_another_repaint() {
         let mut st = scanout();
-        st.interval = 0.1;
-        st.every = 2;
+        st.pace(10, Some(20.0));
         st.request_scanout(1);
         st.capture_scanout(2, 1.0);
         let first = st.painted.take().unwrap();
@@ -436,7 +454,7 @@ mod tests {
         assert_eq!((st.drawn, st.held, st.owed), (1, 1, true));
         st.request_scanout(3);
         st.capture_scanout(3, 1.02);
-        assert_eq!((st.since, st.drawn), (1, 1));
+        assert_eq!((st.drawn, st.held), (1, 1), "a retry is no new frame");
         st.hold = true;
         st.request_scanout(3);
         st.capture_scanout(3, 1.2);
@@ -503,22 +521,41 @@ mod tests {
         }
     }
 
+    /// The pictures of `frames` desktop frames drawn `drawn` times a second, each up to `jitter`
+    /// of a frame early or late, on a screen of `refresh` Hz streamed at `fps`.
+    fn pictures(drawn: f64, refresh: Option<f64>, fps: u32, frames: u32, jitter: f64) -> u32 {
+        let mut st = scanout();
+        st.pace(fps, refresh);
+        (0..frames).filter(|&n| {
+            let at = 1.0 + (n as f64 + [0.0, jitter, -jitter][n as usize % 3]) / drawn;
+            st.request_scanout(n as u64);
+            st.capture_scanout(n as u64 + 1, at);
+            st.painted.take().is_some()
+        }).count() as u32
+    }
+
     /// A second of a desktop that changes every frame, at the rates monitors and viewers have.
     #[test]
     fn pictures_keep_the_stream_rate_up_to_240_hz() {
-        let pictures = |refresh: u32, fps: u32| {
-            let mut st = scanout();
-            st.pace(fps, Some(refresh as f64));
-            // a frame comes up to 5% of a refresh early or late
-            let at = |n: u32| 1.0 + (n as f64 + [0.0, 0.05, -0.05][n as usize % 3]) / refresh as f64;
-            (0..refresh).filter(|&n| {
-                st.request_scanout(n as u64);
-                st.capture_scanout(n as u64 + 1, at(n));
-                st.painted.take().is_some()
-            }).count() as u32
-        };
-        for (refresh, fps) in [(60, 60), (120, 60), (120, 120), (240, 60), (240, 120), (240, 240)] {
-            assert_eq!(pictures(refresh, fps), fps, "{fps} a second of a {refresh} Hz desktop");
+        for (refresh, fps) in [(60, 60), (75, 60), (120, 60), (120, 120), (144, 60), (240, 60), (240, 120), (240, 240)] {
+            assert_eq!(pictures(refresh as f64, Some(refresh as f64), fps, refresh, 0.05), fps, "{fps} a second of a {refresh} Hz desktop");
+        }
+    }
+
+    /// A desktop drawn faster than its screen's refresh still streams at the stream's rate.
+    #[test]
+    fn a_desktop_drawn_faster_than_its_screen_is_paced_to_the_stream() {
+        for drawn in [91, 100, 120] {
+            let ten_seconds = pictures(drawn as f64, Some(60.0), 60, drawn * 10, 0.05);
+            assert!((600..=606).contains(&ten_seconds), "{ten_seconds} pictures of 10 s at {drawn} a second");
+        }
+    }
+
+    /// Ten minutes at a monitor's true rate, with frames up to a fifth of a refresh off.
+    #[test]
+    fn every_vsync_frame_of_a_60_hz_screen_is_a_picture() {
+        for hz in [59.94, 59.993, 60.0, 60.05] {
+            assert_eq!(pictures(hz, Some(hz), 60, 36_000, 0.2), 36_000, "{hz} Hz");
         }
     }
 

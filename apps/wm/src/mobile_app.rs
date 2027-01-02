@@ -3,7 +3,6 @@ use crate::{mobile::*, mobile_surface::PhoneSurface, mobile_tiles::{self, Face, 
 use makepad_widgets::makepad_platform::storage::{StorageResponse, StorageResult};
 use makepad_widgets::hosted_view::{HostedFace, HostedTransition};
 use makepad_widgets::makepad_platform::ime::{HostedKeyboard, InputMode};
-use makepad_widgets::widget_async::{enter_isolate, leave_isolate};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PhonePointerPhase { Down, Move, Up, Scroll }
@@ -136,11 +135,7 @@ impl App {
     fn send_face(&mut self, cx: &mut Cx, client: ClientId, face: Face, viewport: Vec2d, transition: Option<HostedTransition>) -> bool {
         let json = HostedFace { mode: face.mode(), transition }.to_json();
         if self.module_host.is_module(client) {
-            if let Some((root, vm_id)) = self.module_host.get(client).map(|i| (i.root.clone(), i.vm_id)) {
-                let entry = enter_isolate(cx, vm_id);
-                root.handle_event(cx, &Event::Custom(json), &mut Scope::empty());
-                leave_isolate(cx, entry);
-            }
+            self.module_host.send_event(cx, client, &Event::Custom(json));
             // A module draws inside the desk's own capture at exactly the
             // rect asked for: the face is confirmed the moment it is sent.
             let tiles = &mut self.state_mut().phone.tiles;
@@ -574,14 +569,10 @@ impl App {
         let keyboard=HostedKeyboard {height,dismiss};
         if self.module_host.is_module(client) {
             if dismiss {cx.text_ime_was_dismissed();}
-            if let Some((root,vm_id))=self.module_host.get(client).map(|i|(i.root.clone(),i.vm_id)) {
-                let time=cx.seconds_since_app_start();
-                let event=if height>0.0 {VirtualKeyboardEvent::WillShow{time,height,duration:0.22,ease:makepad_platform::event::Ease::OutCubic}}
-                    else{VirtualKeyboardEvent::WillHide{time,height:0.0,duration:0.22,ease:makepad_platform::event::Ease::OutCubic}};
-                let entry=enter_isolate(cx,vm_id);
-                root.handle_event(cx,&Event::VirtualKeyboard(event),&mut Scope::empty());
-                leave_isolate(cx,entry);
-            }
+            let time=cx.seconds_since_app_start();
+            let event=if height>0.0 {VirtualKeyboardEvent::WillShow{time,height,duration:0.22,ease:makepad_platform::event::Ease::OutCubic}}
+                else{VirtualKeyboardEvent::WillHide{time,height:0.0,duration:0.22,ease:makepad_platform::event::Ease::OutCubic}};
+            self.module_host.send_event(cx,client,&Event::VirtualKeyboard(event));
         }else if let Some(sender)=self.state_mut().clients.get(&client).and_then(|s|s.sender.as_ref()) {
             send_to_app(sender,vec![StudioToApp::Custom(keyboard.to_json())]);
         }
@@ -680,11 +671,8 @@ impl App {
             return;
         }
         let Some(client)=self.state_mut().phone.client else{return};
-        if let Some((root,vm_id))=self.module_host.get(client).map(|i|(i.root.clone(),i.vm_id)) {
-            let event=Event::BackPressed{handled:std::cell::Cell::new(false)};
-            let entry=enter_isolate(cx,vm_id);
-            root.handle_event(cx,&event,&mut Scope::empty());
-            leave_isolate(cx,entry);
+        let event=Event::BackPressed{handled:std::cell::Cell::new(false)};
+        if self.module_host.send_event(cx,client,&event) {
             if matches!(event,Event::BackPressed{handled} if !handled.get()) {self.state_mut().phone.navigate(PhoneScreen::Home);}
         }else if let Some(sender)=self.state_mut().clients.get(&client).and_then(|s|s.sender.as_ref()) {
             send_to_app(sender,vec![StudioToApp::Custom(makepad_platform::ime::HostedBack::default().to_json())]);
@@ -710,12 +698,8 @@ impl App {
         }
         let Some(client)=self.state_mut().phone.foreground() else{return};
         if self.module_host.is_module(client) {
-            if let Some((root,vm_id))=self.module_host.get(client).map(|i|(i.root.clone(),i.vm_id)) {
-                let entry=enter_isolate(cx,vm_id);
-                root.handle_event(cx,&event,&mut Scope::empty());
-                if let Event::KeyDown(key)=event {root.handle_event(cx,&Event::KeyUp(key),&mut Scope::empty());}
-                leave_isolate(cx,entry);
-            }
+            self.module_host.send_event(cx,client,&event);
+            if let Event::KeyDown(key)=event {self.module_host.send_event(cx,client,&Event::KeyUp(key));}
         }else if let Some(slot)=self.state_mut().clients.get(&client) {
             let mut messages = Vec::new();
             let by = cx.injected_by();

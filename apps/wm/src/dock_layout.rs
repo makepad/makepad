@@ -32,6 +32,20 @@ impl Default for DockSettings {
 }
 
 impl DockSettings {
+    /// The dock before anyone changed it, for a build that can start `apps` (ids in menu order):
+    /// the default pins it has. An image packs only some of them; its other apps take the places
+    /// of the rest, so a small image's dock shows what it can start.
+    pub fn for_apps<'a>(apps: impl Iterator<Item = &'a str> + Clone) -> Self {
+        let mut dock = Self::default();
+        let places = dock.dock_pinned.len();
+        dock.dock_pinned.retain(|id| apps.clone().any(|app| app == id));
+        for app in apps {
+            if dock.dock_pinned.len() == places { break; }
+            if !dock.dock_pinned.iter().any(|id| id == app) { dock.dock_pinned.push(app.to_string()); }
+        }
+        dock
+    }
+
     pub fn from_document(bytes: &[u8]) -> Option<Self> {
         let mut dock = Self::deserialize_json(std::str::from_utf8(bytes).ok()?).ok()?;
         if !dock.dock_icon_size.is_finite() { return None; }
@@ -175,6 +189,22 @@ mod tests {
         for id in &dock.dock_pinned {
             assert!(makepad_app_registry::find(id).is_some_and(|app| app.wm_launchable), "{id}");
         }
+    }
+
+    #[test]
+    fn an_images_dock_holds_the_apps_it_packs() {
+        let pins = |apps: &[&'static str]| DockSettings::for_apps(apps.iter().copied()).dock_pinned;
+        // An instrument's image: one default pin, and the rest of what it can start after it.
+        assert_eq!(pins(&["codedb", "browser", "settings", "dso"]), ["browser", "codedb", "settings", "dso"]);
+        assert!(pins(&[]).is_empty());
+        // A build with every default pin has the default dock, whatever else it starts.
+        let defaults = DockSettings::default().dock_pinned;
+        let all: Vec<&str> = ["sheets", "settings"].into_iter().chain(defaults.iter().map(String::as_str)).chain(["fab"]).collect();
+        assert_eq!(DockSettings::for_apps(all.iter().copied()).dock_pinned, defaults);
+        // One missing pin frees one place.
+        let apps: Vec<&str> = all.iter().copied().filter(|id| *id != "mail").collect();
+        let dock = DockSettings::for_apps(apps.iter().copied()).dock_pinned;
+        assert_eq!((dock.len(), dock.last().map(String::as_str)), (defaults.len(), Some("sheets")));
     }
 
     #[test]

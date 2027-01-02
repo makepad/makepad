@@ -105,7 +105,7 @@ const SECTIONS: &[Section] = &[
     },
     Section {
         title: "Panels",
-        body: "Bar flyouts: clock (560 wide), audio, power, monitor (380), the Relax JIT (360) mid-way through an O3 pre-warm. Card on [popups] with a 2px border, 14px padding, anchored under its module.",
+        body: "Bar flyouts: clock (560 wide), audio, power, monitor (380), the Relax Compiler (360) mid-way through an O3 pre-warm. Card on [popups] with a 2px border, 14px padding, anchored under its module.",
         height: PANEL_ROWS[0] + PANEL_ROWS[1] + PANEL_ROWS[2] + 16.0,
     },
     Section {
@@ -761,7 +761,7 @@ impl ShellGalleryHost {
             });
             WidgetRef::script_from_value(vm, value)
         });
-        cx.widget_tree_insert_child(self.uid, live_id!(shell_gallery), gallery.clone());
+        cx.widget_tree_insert_child(self.uid, id!(shell_gallery), gallery.clone());
         self.gallery = Some(gallery);
         cx.redraw_all();
     }

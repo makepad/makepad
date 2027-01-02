@@ -39,6 +39,9 @@ use super::{alpha, darker, rgb, CtrlState, ShellTokens};
 #[cfg(target_os = "linux")]
 #[path = "panels_linux.rs"]
 mod linux;
+#[cfg(target_os = "linux")]
+#[path = "panels_built_in.rs"]
+mod built_in;
 
 /// The restart row's words and its confirm step's, by what happens to the apps: a keeping WM's
 /// restart leaves them open and the new WM takes them back (`adopt::leaves_apps`); a WM that keeps
@@ -535,6 +538,9 @@ enum Hit {
     /// The panels' switch while virtual: `false` Mirror (scaled), `true` Off.
     #[cfg(target_os = "linux")]
     VirtualPanels(bool),
+    /// The built-in screen's switch (`panels_built_in`).
+    #[cfg(target_os = "linux")]
+    BuiltInScreen(bool),
     /// Keep or revert the change being tried.
     #[cfg(target_os = "linux")]
     TrialKeep,
@@ -1394,8 +1400,12 @@ impl ShellPanel {
         #[cfg(target_os = "linux")]
         let (wifi, wifi_on) = {
             let snap = &self.wifi.snapshot;
-            let available = self.wifi.have_snapshot && snap.unavailable.is_none() && snap.radio != RadioState::NoDevice;
-            (if available { Hit::Wifi(WifiHit::Power) } else { network }, available && snap.radio == RadioState::On)
+            match snap.usable_radio().filter(|_| self.wifi.have_snapshot) {
+                Some(on) if snap.can_power => (Hit::Wifi(WifiHit::Power), on),
+                // Nothing to switch: the tile shows the connection and opens the list.
+                Some(_) => (network, snap.connected.is_some()),
+                None => (network, false),
+            }
         };
         #[cfg(not(target_os = "linux"))]
         let (wifi, wifi_on) = (network, self.data.network.as_deref() == Some("Connected"));
@@ -2375,7 +2385,7 @@ impl ShellPanel {
 
     fn hotspot_height(&self) -> f64 {
         let snap = &self.wifi.snapshot;
-        if snap.unavailable.is_some() || !self.wifi.have_snapshot {
+        if !self.wifi.hotspot_shown() {
             return 0.0;
         }
         let h = &snap.hotspot;
@@ -2392,7 +2402,7 @@ impl ShellPanel {
 
     fn draw_hotspot(&mut self, cx: &mut Cx2d, rest: Rect) {
         let snap = self.wifi.snapshot.clone();
-        if snap.unavailable.is_some() || !self.wifi.have_snapshot {
+        if !self.wifi.hotspot_shown() {
             return;
         }
         let tok = self.tokens;
@@ -2619,7 +2629,7 @@ impl ShellPanel {
         // ---- hero: the glyph, "Wi-Fi", the state line, the radio switch
         let (hero, rest) = cut_top(body, 40.0);
         let mut trailing = 0.0;
-        if usable && snap.radio != RadioState::NoDevice {
+        if usable && snap.can_power && snap.radio != RadioState::NoDevice {
             let switch = self.d.toggle_switch(
                 cx,
                 dvec2(
@@ -2639,7 +2649,7 @@ impl ShellPanel {
             "Starting".to_string()
         } else {
             match snap.radio {
-                RadioState::NoDevice => "No Wi-Fi device".to_string(),
+                RadioState::NoDevice => "No Wi-Fi adapter".to_string(),
                 RadioState::Off => "Off".to_string(),
                 RadioState::On if snap.hotspot.ap_mode => format!("Hotspot {}", if snap.hotspot.started { "on" } else { "starting\u{2026}" }),
                 RadioState::On => match snap.state {
@@ -2675,7 +2685,7 @@ impl ShellPanel {
         if snap.addresses.is_empty() {
             let (row, next) = cut_top(rest, WIFI_ADDR_ROW_H);
             rest = next;
-            self.unavailable(cx, row, "No IPv4 address on any interface");
+            self.unavailable(cx, row, if snap.is_unmanaged() { "Not reported" } else { "No IPv4 address on any interface" });
         }
         for a in &snap.addresses {
             let (row, next) = cut_top(rest, WIFI_ADDR_ROW_H);
@@ -2708,10 +2718,10 @@ impl ShellPanel {
         let status_line: Option<String> = if let Some(reason) = &snap.unavailable {
             Some(reason.clone())
         } else if !self.wifi.have_snapshot {
-            Some("Waiting for iwd\u{2026}".to_string())
+            Some("Starting\u{2026}".to_string())
         } else {
             match snap.radio {
-                RadioState::NoDevice => Some("No Wi-Fi device found".to_string()),
+                RadioState::NoDevice => Some("No Wi-Fi adapter found".to_string()),
                 RadioState::Off => Some("Wi-Fi is off".to_string()),
                 RadioState::On if snap.hotspot.ap_mode => Some("Wi-Fi is off while the hotspot is on".to_string()),
                 RadioState::On if snap.networks.is_empty() => Some(
@@ -2761,7 +2771,7 @@ impl ShellPanel {
                         self.d.icon_centered(cx, Ico::Lock, r, 11.0, dim);
                         right -= 16.0;
                     }
-                    Security::Enterprise | Security::Wep | Security::Unknown => {
+                    Security::Enterprise | Security::Wep | Security::Unsupported | Security::OutOfRange | Security::Unknown => {
                         let label = net.security.label();
                         let w = self.d.measure(cx, false, tok.font.caption, label);
                         self.d.label(
@@ -2776,6 +2786,12 @@ impl ShellPanel {
                         right -= w + 6.0;
                     }
                     Security::Open => {}
+                }
+                if net.known.is_some() && !net.connected && net.security != Security::OutOfRange {
+                    let w = self.d.measure(cx, false, tok.font.caption, "Saved");
+                    let r = rect(right - w, row.pos.y, w, row.size.y);
+                    self.d.label(cx, r, false, tok.font.caption, dim, super::ui::HAlign::Right, "Saved");
+                    right -= w + 6.0;
                 }
                 let name_x = row.pos.x + 4.0 + 18.0 + 8.0;
                 self.d.label_elided(
@@ -3249,7 +3265,7 @@ impl Widget for ShellPanel {
                     Some(hit @ (Hit::DevicePicker(_) | Hit::Device(_, _) | Hit::InputMute
                         | Hit::DisplayOptimise(_) | Hit::DisplayMakeMain | Hit::DisplayMoveTo(_) | Hit::OutputResolution | Hit::OutputRate
                         | Hit::DisplayApply | Hit::DisplayDiscard | Hit::ChooserItem(_) | Hit::TrialKeep | Hit::TrialRevert | Hit::PacePicker | Hit::PaceItem(_)
-                        | Hit::Desktop(_) | Hit::VirtualSizePicker | Hit::VirtualSizeItem(_) | Hit::VirtualCustom(..) | Hit::VirtualPanels(_)
+                        | Hit::Desktop(_) | Hit::VirtualSizePicker | Hit::VirtualSizeItem(_) | Hit::VirtualCustom(..) | Hit::VirtualPanels(_) | Hit::BuiltInScreen(_)
                         | Hit::RestartDesktop | Hit::RestartConfirm | Hit::RestartCancel
                         | Hit::GpuPicker
                         | Hit::Gpu(_) | Hit::PointerSettings | Hit::NaturalScroll(_))) => self.system_press(cx, hit),

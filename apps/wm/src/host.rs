@@ -143,17 +143,6 @@ pub fn persist_dock_autohide(cx: &mut Cx, on: bool) {
     let _ = cx.storage(STORAGE).set(cx, DOCK_AUTOHIDE_KEY, text.as_bytes().to_vec());
 }
 
-/// The saved dock auto-hide choice (native; off when nothing was saved).
-pub fn load_dock_autohide() -> bool {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        return std::fs::read_to_string(crate::theme::themes_dir().join("../current-dock-autohide"))
-            .is_ok_and(|text| text.trim() == "on");
-    }
-    #[cfg(target_arch = "wasm32")]
-    false
-}
-
 /// The file beside the theme's state that keeps a device class's natural scrolling choice.
 #[cfg(not(target_arch = "wasm32"))]
 fn natural_scroll_file(touchpad: bool) -> std::path::PathBuf {

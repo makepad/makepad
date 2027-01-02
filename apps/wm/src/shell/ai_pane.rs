@@ -238,7 +238,7 @@ impl ShellAiPane {
         });
         match overlay {
             Some(overlay) => {
-                cx.widget_tree_insert_child(self.widget_uid(), live_id!(overlay), overlay.clone());
+                cx.widget_tree_insert_child(self.widget_uid(), id!(overlay), overlay.clone());
                 self.overlay = Some(overlay);
                 true
             }
@@ -256,7 +256,7 @@ impl ShellAiPane {
             WidgetRef::script_from_value(vm, value)
         });
         if let Some(mut view) = overlay.borrow_mut::<MpDomainView>() { view.set_client(client); }
-        cx.widget_tree_insert_child(self.widget_uid(), live_id!(overlay), overlay.clone());
+        cx.widget_tree_insert_child(self.widget_uid(), id!(overlay), overlay.clone());
         self.overlay = Some(overlay);
         self.client = Some(client);
     }

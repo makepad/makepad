@@ -489,6 +489,7 @@ impl ShellPanel {
                 self.close_display_lists();
                 self.system_action(cx, ControlAction::VirtualPanels(if off { VirtualPanels::Off } else { VirtualPanels::Mirror }));
             }
+            Hit::BuiltInScreen(on) => self.built_in_pressed(on),
             Hit::TrialKeep => self.system_action(cx, ControlAction::DisplayKeep),
             Hit::TrialRevert => self.system_action(cx, ControlAction::DisplayRevert),
             Hit::RestartDesktop => {
@@ -627,7 +628,7 @@ impl ShellPanel {
         let Some((_, r)) = self.hits.iter().find(|(h, _)| *h == Hit::DpiScaleSlider).copied() else { return };
         // The same usable track as `slider_value`.
         let track = inset(r, 6.0);
-        let dpi = self.dpi_hundredths() as f64 / 100.0;
+        let dpi = self.window_dpi();
         let start = self.dpi_hundredths();
         self.dragging = Some(Hit::DpiScaleSlider);
         self.dpi_drag = Some(DpiDrag { start, x0: (track.pos.x + 6.0) * dpi, width: (track.size.x - 12.0) * dpi, last: start });
@@ -637,7 +638,7 @@ impl ShellPanel {
     /// The pointer moved during a scale drag: a new value applies live.
     pub(super) fn dpi_drag_to(&mut self, cx: &mut Cx, p: Vec2d) {
         let Some(mut drag) = self.dpi_drag else { return };
-        let dpi = self.dpi_hundredths() as f64 / 100.0;
+        let dpi = self.window_dpi();
         let value = dpi_at(p.x * dpi, drag.x0, drag.width);
         if value != drag.last {
             drag.last = value;
@@ -659,14 +660,20 @@ impl ShellPanel {
         self.dpi_drag.is_some()
     }
 
-    /// The window's actual scale in hundredths, or the launch default until
-    /// the platform has reported one.
-    fn dpi_hundredths(&self) -> u32 {
+    /// The window's actual scale, or the launch default until the platform
+    /// has reported one. A display's own scale can be finer than the hundredths
+    /// the slider sets: pointer positions go by this one.
+    fn window_dpi(&self) -> f64 {
         if self.current_dpi.is_finite() && self.current_dpi > 0.0 {
-            (self.current_dpi * 100.0).round().clamp(1.0, u32::MAX as f64) as u32
+            self.current_dpi
         } else {
-            DPI_FALLBACK_HUNDREDTHS
+            DPI_FALLBACK_HUNDREDTHS as f64 / 100.0
         }
+    }
+
+    /// [`Self::window_dpi`] in hundredths.
+    fn dpi_hundredths(&self) -> u32 {
+        (self.window_dpi() * 100.0).round().clamp(1.0, u32::MAX as f64) as u32
     }
 
     /// How many screens make up the desktop, as the renderer reports them.
@@ -904,7 +911,7 @@ impl ShellPanel {
         } else {
             h += SCREEN_LINE_H * if self.panels_line().is_some() { 2.0 } else { 1.0 };
         }
-        h += self.apply_height() + SEP_H + self.desktop_height() + self.pace_height() + PICKER_ROW_H;
+        h += self.apply_height() + SEP_H + self.desktop_height() + self.built_in_height() + self.pace_height() + PICKER_ROW_H;
         h += self.gpu_items() as f64 * LIST_ITEM_H;
         if self.gpu_status_shown() {
             h += GPU_STATUS_H;
@@ -1017,6 +1024,7 @@ impl ShellPanel {
             self.virtual_size_open = false;
             self.virtual_size_targets.clear();
         }
+        rest = self.draw_built_in(cx, rest);
         if self.pace_shown() {
             let (area, next) = cut_top(rest, self.pace_height() - SEP_H);
             rest = next;
@@ -2517,5 +2525,64 @@ mod tests {
         cx.end_pass_sized_turtle();
         list.end(&mut cx);
         cx.end_pass(&pass);
+    }
+
+    /// Without a sound server, iwd or a system worker (MakepadOS), every tray flyout opens at once
+    /// on a card inside the screen, and the Display one has its scale to turn.
+    #[test]
+    fn tray_flyouts_open_without_system_services() {
+        use crate::shell::wifi_linux::{RadioState, WifiEvent, WifiSnapshot};
+        use crate::display_output::tests::published;
+        use makepad_widgets::makepad_draw::cx_draw::CxDraw;
+        use makepad_widgets::makepad_platform::linux_display::VirtualDisplay;
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut panel = cx.with_vm(ShellPanel::script_new);
+        let size = dvec2(1536.0, 1080.0);
+        let viewer = VirtualDisplay { width: 1536, height: 1080, refresh_mhz: 60_000, panels: VirtualPanels::Off };
+        let displays = [
+            LinuxDisplaySnapshot::default(),
+            LinuxDisplaySnapshot { direct: true, ..Default::default() },
+            published("HDMI-A-1", (1024, 600, 60.0), Some(viewer)),
+        ];
+        panel.wifi.apply(WifiEvent::Snapshot(WifiSnapshot::unmanaged()));
+        let pass = DrawPass::new(&mut cx);
+        pass.set_size(&mut cx, size);
+        let mut list = DrawList2d::new(&mut cx);
+        let mut frame = |cx: &mut Cx, panel: &mut ShellPanel| {
+            cx.new_draw_event = DrawEvent::default();
+            let event = DrawEvent::default();
+            let mut draw = CxDraw::new(cx, &event);
+            let mut cx = Cx2d::new(&mut draw);
+            cx.begin_pass(&pass, Some(1.0));
+            list.begin_always(&mut cx);
+            cx.begin_root_turtle(size, Layout::flow_overlay());
+            panel.draw_walk_all(&mut cx, &mut Scope::empty(), Walk::fill());
+            cx.end_pass_sized_turtle();
+            list.end(&mut cx);
+            cx.end_pass(&pass);
+        };
+        frame(&mut cx, &mut panel);
+        for (at, snapshot) in displays.into_iter().enumerate() {
+            panel.display_snapshot = snapshot;
+            if at == 2 {
+                // MakepadOS's Wi-Fi: a radio with neither a switch nor a hotspot.
+                panel.wifi.apply(WifiEvent::Snapshot(WifiSnapshot {
+                    radio: RadioState::On, can_power: false, hotspot: Default::default(), ..WifiSnapshot::fixture()
+                }));
+            }
+            for kind in [PanelKind::Monitor, PanelKind::Audio, PanelKind::Network, PanelKind::Bluetooth, PanelKind::DeskLink, PanelKind::Jit, PanelKind::ControlCenter] {
+                panel.toggle(&mut cx, kind, rect(1200.0, 0.0, 24.0, 24.0));
+                assert!(cx.new_draw_event.will_redraw(), "{kind:?}: the press draws it");
+                frame(&mut cx, &mut panel);
+                let card = panel.card;
+                assert!(card.size.x > 100.0 && card.size.y > 60.0, "{kind:?}: {card:?}");
+                assert!(card.pos.x >= 0.0 && card.pos.x + card.size.x <= size.x && card.pos.y + card.size.y <= size.y, "{kind:?}: {card:?}");
+                assert_eq!(panel.hits.iter().any(|(hit, _)| *hit == Hit::DpiScaleSlider), kind == PanelKind::Monitor, "{kind:?}");
+                assert!(!panel.hits.iter().any(|(hit, _)| matches!(hit, Hit::Wifi(WifiHit::Power | WifiHit::HotspotToggle))), "{kind:?}");
+                panel.toggle(&mut cx, kind, card);
+                assert!(panel.open.is_none());
+                frame(&mut cx, &mut panel);
+            }
+        }
     }
 }

@@ -686,7 +686,7 @@ impl AiBus {
             ))
             .with_tool(ToolDef::new(
                 "prewarm_o3",
-                "Pre-warm the MakepadOS Relax JIT full-O3 cache for an app (`all`, `wm`, or comma-separated app ids), or query/pause/resume/cancel background pre-warming.",
+                "Pre-warm the MakepadOS Relax full-O3 cache for an app (`all`, `wm`, or comma-separated app ids), or query/pause/resume/cancel background pre-warming.",
                 r#"{"type":"object","properties":{"action":{"type":"string","description":"start, status, pause, resume, or cancel"},"app":{"type":"string","description":"all, wm, or comma-separated MakepadOS app ids"}}}"#,
                 Risk::Act,
             ))

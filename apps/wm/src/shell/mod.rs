@@ -42,6 +42,9 @@ pub mod voice_hud;
 /// no other platform compiles or references it.
 #[cfg(target_os = "linux")]
 pub mod wifi_linux;
+/// The same dropdown's backend on MakepadOS: the system's own Wi-Fi.
+#[cfg(target_os = "linux")]
+pub mod wifi_makepados;
 /// The Wi-Fi panel's hotspot mode (logic) and the QR encoder its join code
 /// uses; same gating as the Wi-Fi backend.
 #[cfg(target_os = "linux")]

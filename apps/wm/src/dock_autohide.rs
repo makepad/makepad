@@ -189,6 +189,13 @@ mod tests {
     }
 
     #[test]
+    fn a_hidden_dock_is_wholly_off_the_screen() {
+        use crate::{desktop::DOCK_SLIDE_TRAVEL, dock_layout};
+        assert!(DOCK_SLIDE_TRAVEL >= dock_layout::dock_height(72.0) + dock_layout::MARGIN, "at its largest icons");
+        assert_eq!(on().reserve(88.0), 0.0, "a maximised window has the bottom edge");
+    }
+
+    #[test]
     fn the_edge_reveals_after_a_short_delay_and_slides_in() {
         let mut d = on();
         d.update(2.0, true, false);

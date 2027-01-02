@@ -50,7 +50,7 @@ pub enum HudHit {
 }
 
 /// Where the pill goes on `screen`: centred, a margin above what the screen
-/// keeps at the bottom (dock, taskbar), and never up into the menu bar.
+/// keeps at the bottom (dock, taskbar), and never up into a top bar.
 pub fn pill_rect(screen: Rect, top: f64, bottom: f64, card: bool) -> Rect {
     let w = WIDTH.min(screen.size.x - PAD * 2.0).max(0.0);
     let h = if card { CARD_HEIGHT } else { HEIGHT };
@@ -162,11 +162,11 @@ impl ShellVoiceHud {
         {
             let edge = if dark { 1.0 } else { 0.0 };
             let vars = &mut glass.draw_bg.draw_vars;
-            vars.set_dyn_instance(cx, live_id!(tint_color), &[tint.x, tint.y, tint.z, 1.0]);
-            vars.set_dyn_instance(cx, live_id!(fallback_color), &[tint.x, tint.y, tint.z, 1.0]);
-            vars.set_dyn_instance(cx, live_id!(border_color), &[edge, edge, edge, 1.0]);
-            vars.set_dyn_instance(cx, live_id!(border_alpha), &[if dark { 0.14 } else { 0.12 }]);
-            vars.set_uniform(cx, live_id!(tint_alpha), &[if dark { 0.78 } else { 0.76 }]);
+            vars.set_dyn_instance(cx, id!(tint_color), &[tint.x, tint.y, tint.z, 1.0]);
+            vars.set_dyn_instance(cx, id!(fallback_color), &[tint.x, tint.y, tint.z, 1.0]);
+            vars.set_dyn_instance(cx, id!(border_color), &[edge, edge, edge, 1.0]);
+            vars.set_dyn_instance(cx, id!(border_alpha), &[if dark { 0.14 } else { 0.12 }]);
+            vars.set_uniform(cx, id!(tint_alpha), &[if dark { 0.78 } else { 0.76 }]);
             glass.draw_surface_with_backdrop(cx, r, Some(snapshot), 1.0);
             return;
         }
@@ -312,10 +312,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_pill_clears_the_menu_bar_and_the_taskbar() {
+    fn the_pill_clears_the_bar_and_the_taskbar() {
         let screen = rect(0.0, 0.0, 1280.0, 800.0);
         for card in [false, true] {
-            // macOS: the menu bar above, the dock below; Windows 11: the taskbar
+            // the Waybar above and a dock below; Windows 11: the taskbar
             for (top, bottom) in [(26.0, 80.0), (0.0, 48.0)] {
                 let r = pill_rect(screen, top, bottom, card);
                 assert!(r.pos.y >= top, "{r:?}");
@@ -323,7 +323,7 @@ mod tests {
                 assert_eq!(r.pos.x + r.size.x * 0.5, 640.0);
             }
         }
-        // a short screen keeps the menu bar clear first, and a narrow one fits
+        // a short screen keeps the bar clear first, and a narrow one fits
         let small = pill_rect(rect(0.0, 0.0, 400.0, 150.0), 26.0, 80.0, false);
         assert!(small.pos.y >= 26.0 && small.size.x <= 400.0);
     }

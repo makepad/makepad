@@ -1,4 +1,4 @@
-//! The macOS Control Center: a frosted card under the menu bar's switches,
+//! The macOS Control Center: a frosted card under the corner overlay's switches,
 //! with connectivity, the quick toggles, the Display and Sound sliders, the
 //! services and the way into System Settings. It is a face of the shell
 //! panel: the same hit list, the same actions, the same glass backdrop as
@@ -30,7 +30,7 @@ impl Layout {
     pub const WIDTH: f64 = 336.0;
     pub const HEIGHT: f64 = 540.0;
 
-    /// Under its menu bar item, or at the screen's top right without one.
+    /// Under its item in the corner overlay, or at the screen's top right without one.
     pub fn card_rect(mut anchor: Rect, screen: Rect) -> Rect {
         if anchor.size.x <= 0.0 {
             anchor = rect(screen.pos.x + screen.size.x - 1.0, screen.pos.y, 1.0, 28.0);
@@ -116,15 +116,7 @@ impl ShellPanel {
         let link = self.data.network.clone().unwrap_or_else(|| "Unavailable".into());
         let connected = self.data.network.as_deref().is_some_and(|n| n != "Not connected");
         #[cfg(target_os = "linux")]
-        let (wifi, wifi_on, wifi_detail) = {
-            let snap = &self.wifi.snapshot;
-            if self.wifi.have_snapshot && snap.unavailable.is_none() && snap.radio != RadioState::NoDevice {
-                let on = snap.radio == RadioState::On;
-                (Hit::Wifi(WifiHit::Power), on, if on { "On".to_string() } else { "Off".to_string() })
-            } else {
-                (network, connected, link)
-            }
-        };
+        let (wifi, wifi_on, wifi_detail) = wifi_row_state(self.wifi.have_snapshot, &self.wifi.snapshot, network, connected, link);
         #[cfg(not(target_os = "linux"))]
         let (wifi, wifi_on, wifi_detail) = (network, connected, link);
         let bluetooth = Hit::Quick(QuickAction::Panel(PanelKind::Bluetooth));
@@ -221,11 +213,11 @@ impl ShellPanel {
         if let (Some(snapshot), Some(mut glass)) = (backdrop, self.control_glass.borrow_mut::<gauss_view::GaussRoundedView>()) {
             let edge = if dark { 1.0 } else { 0.0 };
             let vars = &mut glass.draw_bg.draw_vars;
-            vars.set_dyn_instance(cx, live_id!(tint_color), &[tint.x, tint.y, tint.z, 1.0]);
-            vars.set_dyn_instance(cx, live_id!(fallback_color), &[tint.x, tint.y, tint.z, 1.0]);
-            vars.set_dyn_instance(cx, live_id!(border_color), &[edge, edge, edge, 1.0]);
-            vars.set_dyn_instance(cx, live_id!(border_alpha), &[if dark { 0.14 } else { 0.12 }]);
-            vars.set_uniform(cx, live_id!(tint_alpha), &[if dark { 0.70 } else { 0.66 }]);
+            vars.set_dyn_instance(cx, id!(tint_color), &[tint.x, tint.y, tint.z, 1.0]);
+            vars.set_dyn_instance(cx, id!(fallback_color), &[tint.x, tint.y, tint.z, 1.0]);
+            vars.set_dyn_instance(cx, id!(border_color), &[edge, edge, edge, 1.0]);
+            vars.set_dyn_instance(cx, id!(border_alpha), &[if dark { 0.14 } else { 0.12 }]);
+            vars.set_uniform(cx, id!(tint_alpha), &[if dark { 0.70 } else { 0.66 }]);
             glass.draw_surface_with_backdrop(cx, card, Some(snapshot), 1.0);
             return;
         }
@@ -320,9 +312,71 @@ impl ShellPanel {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn wifi_row_state(
+    have_snapshot: bool,
+    snap: &crate::shell::wifi_linux::WifiSnapshot,
+    network: Hit,
+    connected: bool,
+    link: String,
+) -> (Hit, bool, String) {
+    if !have_snapshot || snap.is_unmanaged() {
+        return (network, connected, link);
+    }
+    match snap.usable_radio() {
+        Some(on) if snap.can_power => (
+            Hit::Wifi(WifiHit::Power),
+            on,
+            if on { "On".to_string() } else { "Off".to_string() },
+        ),
+        // A radio without a switch: which network it is on.
+        Some(_) => (
+            network,
+            snap.connected.is_some(),
+            snap.connected_name().unwrap_or("Not connected").to_string(),
+        ),
+        None => {
+            let detail = if snap.unavailable.is_none()
+                && snap.radio == crate::shell::wifi_linux::RadioState::NoDevice
+            {
+                "No adapter"
+            } else {
+                "Unavailable"
+            };
+            (network, false, detail.to_string())
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unavailable_wifi_does_not_show_ethernet_as_lit_wifi() {
+        use crate::shell::wifi_linux::{RadioState, WifiSnapshot};
+        let network = Hit::Quick(QuickAction::Panel(PanelKind::Network));
+        let no_adapter = WifiSnapshot { radio: RadioState::NoDevice, ..Default::default() };
+        assert_eq!(
+            wifi_row_state(true, &no_adapter, network, true, "Connected".into()),
+            (network, false, "No adapter".into()),
+        );
+        let missing_fw = WifiSnapshot {
+            unavailable: Some("Missing firmware".into()),
+            radio: RadioState::NoDevice,
+            ..Default::default()
+        };
+        assert_eq!(
+            wifi_row_state(true, &missing_fw, network, true, "Connected".into()),
+            (network, false, "Unavailable".into()),
+        );
+        let unmanaged = WifiSnapshot::unmanaged();
+        assert_eq!(
+            wifi_row_state(true, &unmanaged, network, true, "Connected".into()),
+            (network, true, "Connected".into()),
+        );
+    }
 
     #[test]
     fn the_card_hangs_under_its_item_and_its_parts_stay_inside() {

@@ -1022,6 +1022,15 @@ impl ScreenSet {
         true
     }
 
+    /// The live screen whose edges pull at a window of screen `home` dragged to `r`: a moved
+    /// one goes where its centre is when it drops, a resized one stays on `home`.
+    pub fn pulling_screen(&self, home: usize, r: LRect, resize: bool) -> usize {
+        if resize { return home; }
+        let rects: Vec<LRect> = self.screens[..self.live_count()].iter().map(|s| s.rect).collect();
+        let (x, y) = r.center();
+        screen_at(&rects, x, y).unwrap_or(home)
+    }
+
     /// A drag dropped `c` (a float or desktop-style window) over live
     /// screen `to`: it moves there where it already is (no offset, only
     /// fitted into `to`'s area), onto `to`'s active workspace, and `to`
@@ -1312,6 +1321,27 @@ mod tests {
     fn screen_at_empty_is_none() {
         let rects: Vec<LRect> = vec![];
         assert_eq!(screen_at(&rects, 0.0, 0.0), None);
+    }
+
+    /// A window dragged to another screen lands flush on that screen's edges, and the drop
+    /// leaves it there.
+    #[test]
+    fn a_window_dragged_across_screens_is_pulled_to_the_edges_it_lands_on() {
+        let mut set = two_screens();
+        let land = |set: &ScreenSet, x: f64, y: f64| {
+            let r = LRect::new(x, y, 400.0, 300.0);
+            crate::desktop_layout::pull_to_edges(r, set.area(set.pulling_screen(1, r, false), RB, GO), None)
+        };
+        // B's window near A's left edge and bottom, then on either side of the seam
+        assert_eq!(land(&set, 5.0, 776.0), LRect::new(0.0, 780.0, 400.0, 300.0));
+        assert_eq!(land(&set, 1516.0, 100.0).x, 1520.0);
+        assert_eq!(land(&set, 1925.0, 100.0).x, 1920.0);
+        let r = land(&set, 5.0, 776.0);
+        set.screens[1].layout.set_float_rect(13, r);
+        assert!(set.drop_on_screen(13, 0, GAP, RB, GO));
+        assert_eq!(set.screens[0].layout.float_rect(13), Some(r));
+        // a resize past the seam still belongs to the window's own screen
+        assert_eq!(set.pulling_screen(1, r, true), 1);
     }
 
     // --- screen_area --------------------------------------------------------

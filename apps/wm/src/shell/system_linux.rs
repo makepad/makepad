@@ -574,7 +574,8 @@ impl Default for SystemSnapshot {
             gpu_env: None,
             pointer_speeds: [None, None],
             input_settings_loaded: false,
-            audio: AudioState::unavailable("not sampled yet".into(), false),
+            // (nothing samples it on MakepadOS)
+            audio: AudioState::unavailable(if cfg!(makepad_os) { "No sound controls on MakepadOS" } else { "not sampled yet" }.into(), false),
             power: PowerState {
                 capability: PowerCapability::NoBattery,
                 batteries: Vec::new(),

@@ -10,7 +10,7 @@ use crate::ai_bus::AiBus;
 use crate::binds::match_bind_armed;
 use crate::shell::ai_pane::ShellAiPane;
 use crate::shell::voice_hud::{HudHit, HudLook, HudModel, ShellVoiceHud};
-use crate::{super_chord, App};
+use crate::{super_chord, App, DesktopStyle};
 use makepad_ai_hub::speech::{
     LocalAgreement2, PcmSpscRing, RtMonoDecimator, SpeechReach, SttConfig, SttEvent, SttEvents, SttHandle,
     SttSession,
@@ -579,8 +579,8 @@ pub struct Voice {
 const TURN_SECS: f64 = 60.0;
 /// How long the pill stays with a notice.
 const NOTICE_SECS: f64 = 4.0;
-/// The menu bar's strip, which the pill never covers.
-const MENU_BAR: f64 = 26.0;
+/// The Waybar's strip, which the pill never covers.
+const TOP_BAR: f64 = 26.0;
 
 /// The voice keys' Super: the Logo key alone, or the Ctrl+Alt spelling where
 /// the host keeps Logo chords. Logo+Alt is the SUPER+ALT layer's.
@@ -612,7 +612,7 @@ impl App {
         let reserved = state.style.reserved_height();
         let look = HudLook {
             dark: state.style.dark,
-            top: if reserved > 0.0 { 0.0 } else { MENU_BAR },
+            top: if state.style.target == DesktopStyle::Omarchy { TOP_BAR } else { 0.0 },
             bottom: reserved + state.shelf_reserve(),
         };
         let mut model = self.voice.hud.clone();

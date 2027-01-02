@@ -1,4 +1,7 @@
-//! The macOS menu bar and Omarchy Waybar.
+//! The macOS style's corner overlay and the Omarchy Waybar.
+//!
+//! The macOS desktop has no bar: its status icons and clock sit in a small inset
+//! hanging from the screen's top right corner, over the windows ([`corner_layout`]).
 //!
 //! The Waybar module list and its order are `config/omarchy/shell.json`:
 //! left `[menu, workspaces]`, center `[indicators, clock, keyboard-layout,
@@ -39,7 +42,6 @@ use super::ui::HAlign;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BarModule {
     Menu,
-    AppMenu(AppMenu),
     ControlCenter,
     /// The theme button: opens the Theme dropdown.
     Style,
@@ -75,29 +77,6 @@ pub enum BarModule {
     WindowMin,
     WindowMax,
     WindowClose,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum AppMenu {
-    Application,
-    File,
-    Edit,
-    View,
-    Window,
-    Help,
-}
-
-impl AppMenu {
-    fn title(self, data: &BarData) -> &str {
-        match self {
-            Self::Application => data.active_window.as_deref().filter(|s| !s.is_empty()).unwrap_or("MakepadOS"),
-            Self::File => "File",
-            Self::Edit => "Edit",
-            Self::View => "View",
-            Self::Window => "Window",
-            Self::Help => "Help",
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -142,19 +121,28 @@ pub struct BarPlacement {
     /// What every screen not covered by a span reserves at its top for
     /// the bar floating over it (`ScreenSet::bar_top`).
     pub reserved_top: f64,
+    /// The height the bar draws in, 0 while it is hidden.
+    pub height: f64,
 }
 
 /// One segment (or none) keeps the bar a strip above the desk, as it
 /// always was; per-screen segments float it over the top of the scene,
 /// where each screen reserves its height and a span can cover it. A
-/// hidden bar takes nothing either way.
+/// hidden bar takes nothing either way, and neither does the macOS corner
+/// overlay, which lies over the windows.
 pub fn bar_placement(style: DesktopStyle, segmented: bool, visible: bool, chrome: f64) -> BarPlacement {
-    let visible = visible && (style.has_top_bar() || style.mobile());
-    let height = chrome.max(if style == DesktopStyle::Macos { 28.0 } else { 26.0 });
-    match (visible, segmented) {
-        (false, _) => BarPlacement { strip: None, reserved_top: 0.0 },
-        (true, false) => BarPlacement { strip: Some(height), reserved_top: 0.0 },
-        (true, true) => BarPlacement { strip: None, reserved_top: height },
+    let height = if !visible || !(style.has_top_bar() || style.mobile()) {
+        0.0
+    } else if style == DesktopStyle::Macos {
+        CORNER_HEIGHT
+    } else {
+        chrome.max(26.0)
+    };
+    let strip = height > 0.0 && style != DesktopStyle::Macos;
+    BarPlacement {
+        strip: (strip && !segmented).then_some(height),
+        reserved_top: if strip && segmented { height } else { 0.0 },
+        height,
     }
 }
 
@@ -483,15 +471,20 @@ pub struct LocalTime {
 /// fork+exec of a process with the WM's address space cost about 5% of a
 /// core and showed up in every swipe profile as `execve`.
 pub fn local_now() -> Option<LocalTime> {
-    let now = makepad_civil_time::local(makepad_civil_time::now_secs())?;
-    Some(LocalTime {
-        year: now.year as i64,
-        month: now.month,
-        day: now.day,
-        hour: now.hour,
-        minute: now.minute,
-        weekday: now.weekday(),
-    })
+    Some(makepad_civil_time::local(makepad_civil_time::now_secs())?.into())
+}
+
+impl From<makepad_civil_time::LocalDateTime> for LocalTime {
+    fn from(now: makepad_civil_time::LocalDateTime) -> Self {
+        LocalTime {
+            year: now.year as i64,
+            month: now.month,
+            day: now.day,
+            hour: now.hour,
+            minute: now.minute,
+            weekday: now.weekday(),
+        }
+    }
 }
 
 /// English full weekday names, Monday first — `date`'s `%A`.
@@ -500,7 +493,10 @@ const WEEKDAY_FULL: [&str; 7] =
 
 /// `%A %H:%M` — omarchy's `dddd HH:mm`; `alt` is `%-d %B W%V %Y`.
 pub fn sample_clock(alt: bool) -> String {
-    let Some(now) = local_now() else { return String::new() };
+    local_now().map(|now| clock_text(&now, alt)).unwrap_or_default()
+}
+
+pub fn clock_text(now: &LocalTime, alt: bool) -> String {
     if alt {
         format!(
             "{} {} W{:02} {}",
@@ -787,29 +783,113 @@ script_mod! {
     use mod.prelude.widgets_internal.*
     use mod.widgets.*
 
+    set_type_default() do #(DrawCorner::script_shader(vm)) {
+        ..mod.draw.DrawQuad
+        color: #1c1c20
+        rim: #ffffff
+        shade: 0.3
+        pixel: fn() {
+            // the overlay's left tip and height within the quad (CORNER_SHADOW, CORNER_WING,
+            // CORNER_HEIGHT)
+            let p = self.pos * self.rect_size - vec2(14.0, 0.0)
+            let t = clamp(p.x / 30.0, 0.0, 1.0)
+            let depth = 28.0 * t * t * (3.0 - 2.0 * t)
+            let slope = 28.0 * 6.0 * t * (1.0 - t) / 30.0
+            // the distance to the curve, negative inside
+            let d = (p.y - depth) / sqrt(1.0 + slope * slope)
+            let px = 1.0 / max(self.draw_pass.dpi_factor, 0.5)
+            let inside = clamp(0.5 - d / px, 0.0, 1.0)
+            // the hairline and the shadow fade in from the tip, where the overlay has no depth
+            let body = clamp(depth / 6.0, 0.0, 1.0)
+            let line = clamp(0.5 + (d + 1.0) / px, 0.0, 1.0) * inside * body
+            let away = clamp(1.0 - max(d, 0.0) / 14.0, 0.0, 1.0)
+            let shadow = self.shade * away * away * away * body * (1.0 - inside)
+            let fill = Pal.premul(self.color) * inside
+            let edge = Pal.premul(self.rim) * line
+            return fill * (1.0 - edge.a) + edge + vec4(0.0, 0.0, 0.0, shadow)
+        }
+    }
+
     mod.widgets.ShellBarBase = #(ShellBar::register_widget(vm))
     mod.widgets.ShellBar = set_type_default() do mod.widgets.ShellBarBase {
         width: Fill
         height: 26
+        clip_y: false
         align: Align{y: 0.5}
         draw_bg +: {}
         d +: {}
-        emblem +: {}
+        corner +: {}
         switches +: {}
-        glass: GlassPanel{
-            draw_bg +: {
-                // The strip runs to the screen edges, without a rounded rim.
-                blur_level: 4.5
-                shadow_radius: 0.0
-                shadow_offset: vec2(0.0, 0.0)
-                pixel: fn() {
-                    let p = self.rect_pos2 + self.pos * self.rect_size3
-                    let frost = self.sample_gauss(p / max(self.source_size, vec2(1.0)))
-                    return vec4(frost.rgb.mix(self.tint_color.rgb, self.tint_alpha), 1.0)
-                }
-            }
-        }
     }
+}
+
+/// The corner overlay's height.
+pub const CORNER_HEIGHT: f64 = 28.0;
+/// The width of its sloped left side.
+const CORNER_WING: f64 = 30.0;
+/// How far the first item reaches into the slope, where it is already deep enough.
+const CORNER_TUCK: f64 = 8.0;
+/// An icon's slot, and the clock's margins (the right one runs to the screen's edge).
+const CORNER_SLOT: f64 = 27.0;
+const CORNER_CLOCK: (f64, f64) = (7.0, 12.0);
+/// How far the overlay's shadow reaches.
+const CORNER_SHADOW: f64 = 14.0;
+
+/// How deep the overlay hangs `x` points from its left tip: the slope leaves the screen's top
+/// edge and runs into the flat bottom without a corner. The shader draws the same curve.
+fn corner_depth(x: f64) -> f64 {
+    let t = (x / CORNER_WING).clamp(0.0, 1.0);
+    CORNER_HEIGHT * t * t * (3.0 - 2.0 * t)
+}
+
+/// `p` is on the overlay drawn in `r`, its slope included; beside or under it, the window
+/// below has the pointer.
+pub fn corner_contains(r: Rect, p: Vec2d) -> bool {
+    contains(r, p) && p.y - r.pos.y <= corner_depth(p.x - r.pos.x)
+}
+
+/// The overlay in the top right corner of `screen` around items `widths` wide, left to right,
+/// and each item's cell. The first `kept` items always have theirs; where the screen is too
+/// narrow for all, the first of the others get none.
+pub fn corner_layout(screen: Rect, widths: &[f64], kept: usize) -> (Rect, Vec<Option<Rect>>) {
+    let lead = CORNER_WING - CORNER_TUCK;
+    let end = screen.pos.x + screen.size.x;
+    let reserved = lead + widths[..kept].iter().sum::<f64>();
+    let mut left = end;
+    let mut cells = vec![None; widths.len()];
+    let mut full = false;
+    for (i, width) in widths.iter().enumerate().rev() {
+        full |= i >= kept && left - width - reserved < screen.pos.x;
+        if full && i >= kept { continue; }
+        left -= width;
+        cells[i] = Some(rect(left, screen.pos.y, *width, CORNER_HEIGHT));
+    }
+    let left = (left - lead).max(screen.pos.x);
+    (rect(left, screen.pos.y, end - left, CORNER_HEIGHT), cells)
+}
+
+/// What the overlay shows, left to right.
+#[derive(Clone, Copy, PartialEq)]
+enum CornerItem {
+    Mic,
+    Status(BarModule, Ico),
+    Clock,
+}
+
+/// The corner overlay's surface: its fill, the hairline along its slope and bottom, and the
+/// shadow under it, in one quad `CORNER_SHADOW` larger to the left and below.
+#[derive(Script, ScriptHook)]
+#[repr(C)]
+pub struct DrawCorner {
+    #[deref]
+    draw_super: DrawQuad,
+    #[live]
+    color: Vec4f,
+    #[live]
+    rim: Vec4f,
+    /// The shadow's strength.
+    #[live]
+    shade: f32,
 }
 
 fn centered(cell: Rect, width: f64, height: f64) -> Rect {
@@ -928,9 +1008,9 @@ fn status_icons(data: &BarData, style: DesktopStyle) -> Vec<(BarModule, Ico)> {
     icons.push((BarModule::Network, if data.network == Some(false) { Ico::WifiOff } else { Ico::Wifi }));
     icons.push((BarModule::Audio, volume_icon(data.volume, data.muted)));
     if data.battery.is_some() { icons.push((BarModule::Power, Ico::Battery)); }
+    // Display menu (Virtual / Physical output, resolution, scale, arrangement)
+    icons.push((BarModule::Monitor, Ico::Monitor));
     if style == DesktopStyle::Macos {
-        // the Display menu (Virtual / Physical output, arrangement) next to Control Center
-        icons.push((BarModule::Monitor, Ico::Monitor));
         icons.push((BarModule::ControlCenter, Ico::Monitor));
     }
     icons.retain(|(module, _)| data.shows(*module, style));
@@ -1120,17 +1200,14 @@ pub struct ShellBar {
     walk: Walk,
     #[layout]
     layout: Layout,
-    #[redraw]
     #[live]
     draw_bg: DrawShellFill,
     #[live]
     d: ShellDraw,
     #[live]
-    emblem: DrawSvg,
+    corner: DrawCorner,
     #[live]
     switches: DrawSvg,
-    #[live]
-    glass: WidgetRef,
     #[live]
     tokens: ShellTokens,
     #[rust]
@@ -1142,6 +1219,9 @@ pub struct ShellBar {
     /// Content starts here, so the OS window buttons stay clear.
     #[rust]
     pub pad_left: f64,
+    /// The whole strip, in every style: only the Waybar draws `draw_bg`.
+    #[redraw]
+    #[area]
     #[rust]
     area: Area,
     /// The rect the bar was last drawn into — the gallery drives these
@@ -1160,6 +1240,9 @@ pub struct ShellBar {
     hover: Option<(usize, BarModule)>,
     #[rust]
     hover_time: f64,
+    /// The hovered module was pressed: what it opens takes the tooltip's place.
+    #[rust]
+    hover_pressed: bool,
     #[rust]
     next_frame: NextFrame,
     #[rust]
@@ -1340,10 +1423,10 @@ impl ShellBar {
     /// or more `segments` each screen's share of it. Hit rects are recorded
     /// for the next event pass.
     pub fn draw_bar(&mut self, cx: &mut Cx2d, r: Rect) {
-        self.draw_segments(cx, r, None);
+        self.draw_segments(cx, r);
     }
 
-    fn draw_segments(&mut self, cx: &mut Cx2d, r: Rect, backdrop: Option<gauss_view::GaussBlurSnapshot>) {
+    fn draw_segments(&mut self, cx: &mut Cx2d, r: Rect) {
         self.hits.clear();
         self.screen = r;
         let segments = std::mem::take(&mut self.segments);
@@ -1356,20 +1439,25 @@ impl ShellBar {
             segments.iter().map(|s| s.data.clone()).collect()
         };
         let last = rects.len() - 1;
+        self.drawn.clear();
         for &(i, sr) in &drawn {
             // One segment is the whole bar and always the active one.
             let active = last == 0 || segments[i].active;
             match self.style {
-                DesktopStyle::Macos => self.draw_macos_menu_bar(cx, i, &datas[i], sr, backdrop.clone()),
+                DesktopStyle::Macos => {
+                    let overlay = self.draw_corner(cx, i, &datas[i], sr);
+                    self.drawn.push(overlay);
+                    continue;
+                }
                 DesktopStyle::Omarchy => self.draw_omarchy_waybar(cx, i, &datas[i], sr, i == 0, i == last, active),
                 _ => {}
             }
+            self.drawn.push(sr);
         }
-        self.drawn = drawn.iter().map(|(_, r)| *r).collect();
         // The hover tooltip, once the pointer has rested 400ms, over
         // everything else.
         if let Some((seg, module)) = self.hover {
-            if self.hover_time >= TOOLTIP_DELAY {
+            if self.hover_time >= TOOLTIP_DELAY && !self.hover_pressed {
                 if let (Some(sr), Some(data)) = (rects.get(seg), datas.get(seg)) {
                     if drawn.iter().any(|(i, _)| *i == seg) {
                         self.draw_tooltip(cx, *sr, data, seg, module);
@@ -1381,56 +1469,61 @@ impl ShellBar {
         self.segments = segments;
     }
 
-    fn draw_macos_menu_bar(&mut self, cx: &mut Cx2d, seg: usize, data: &BarData, r: Rect, backdrop: Option<gauss_view::GaussBlurSnapshot>) {
+    /// The macOS style's status icons and clock, in the overlay at the top right corner of `r`;
+    /// returns the overlay's rect.
+    fn draw_corner(&mut self, cx: &mut Cx2d, seg: usize, data: &BarData, r: Rect) -> Rect {
         let dark = self.tokens.is_dark > 0.5;
         let fg = self.tokens.bar.text;
-        let (tint, opacity) = if dark { (super::rgb(28, 28, 32), 0.72) } else { (super::rgb(246, 246, 248), 0.78) };
-        if let (Some(snapshot), Some(mut glass)) = (backdrop, self.glass.borrow_mut::<gauss_view::GaussRoundedView>()) {
-            let vars = &mut glass.draw_bg.draw_vars;
-            vars.set_dyn_instance(cx, live_id!(tint_color), &[tint.x, tint.y, tint.z, 1.0]);
-            vars.set_uniform(cx, live_id!(tint_alpha), &[opacity]);
-            glass.draw_surface_with_backdrop(cx, r, Some(snapshot), 1.0);
-        } else {
-            self.d.solid(cx, r, alpha(tint, opacity));
-        }
-        let edge = rect(r.pos.x, r.pos.y + r.size.y - 1.0, r.size.x, 1.0);
-        self.d.solid(cx, edge, alpha(fg, if dark { 0.15 } else { 0.11 }));
-
-        let mut x = r.pos.x + if seg == 0 { self.pad_left.max(6.0) } else { 6.0 };
-        let menu = rect(x, r.pos.y, 36.0, r.size.y);
-        self.menu_cell(cx, seg, data, BarModule::Menu, menu);
-        if self.emblem.svg_doc.is_none() {
-            self.emblem.load_from_str(r#"<svg viewBox="0 0 30 18"><path d="M5 9L10 0L15 9Z M15 9L20 0L25 9Z M0 18L5 9L10 18Z M5 9H15L10 18Z M15 9H25L20 18Z M20 18L25 9L30 18Z"/></svg>"#);
-        }
-        self.emblem.color = fg;
-        self.emblem.draw_abs(cx, centered(menu, 21.0, 13.0));
-        x += menu.size.x;
-
-        let mut right = r.pos.x + r.size.x - 6.0;
         let clock = menu_clock(&data.clock);
-        let width = self.d.measure(cx, false, 13.0, &clock) + 18.0;
-        if right - x >= width {
-            right -= width;
-            let cell = rect(right, r.pos.y, width, r.size.y);
-            self.menu_cell(cx, seg, data, BarModule::Clock, cell);
-            self.d.label(cx, cell, false, 13.0, fg, HAlign::Center, &clock);
-        }
-        if data.mic_live {
-            right -= MIC_DOT_SLOT;
-            mic_dot(cx, &mut self.d, rect(right, r.pos.y, MIC_DOT_SLOT, r.size.y));
-        }
-        let modules = status_icons(data, DesktopStyle::Macos);
-        let pitch = ((right - x) / modules.len() as f64).clamp(20.0, 32.0).floor();
-        for (module, icon) in modules.into_iter().rev() {
-            // a pill without the room for it shows as the chip
-            let pill = data.jit_pill().filter(|_| module == BarModule::Jit)
-                .map(|badge| (badge, jit_pill_width(cx, &mut self.d, badge)))
-                .filter(|(_, width)| right - x >= *width);
-            let width = pill.map_or(pitch, |(_, width)| width);
-            if right - x < width { break; }
-            right -= width;
-            let cell = rect(right, r.pos.y, width, r.size.y);
-            if let Some((badge, _)) = pill {
+        let clock_width = self.d.measure(cx, false, 13.0, &clock).ceil();
+        let mut items = Vec::new();
+        // the privacy dot is never the item a narrow screen leaves out
+        let kept = data.mic_live as usize;
+        if data.mic_live { items.push(CornerItem::Mic); }
+        items.extend(status_icons(data, DesktopStyle::Macos).into_iter().map(|(module, icon)| CornerItem::Status(module, icon)));
+        items.push(CornerItem::Clock);
+        let pill = data.jit_pill().map(|badge| (badge, jit_pill_width(cx, &mut self.d, badge)));
+        let widths = |pill: Option<f64>| -> Vec<f64> {
+            items.iter().map(|item| match item {
+                CornerItem::Mic => MIC_DOT_SLOT,
+                CornerItem::Status(BarModule::Jit, _) => pill.unwrap_or(CORNER_SLOT),
+                CornerItem::Status(..) => CORNER_SLOT,
+                CornerItem::Clock => clock_width + CORNER_CLOCK.0 + CORNER_CLOCK.1,
+            }).collect()
+        };
+        // a pill that would push an item off the screen shows as the chip
+        let wide = widths(pill.as_ref().map(|(_, width)| *width));
+        let (mut overlay, mut cells) = corner_layout(r, &wide, kept);
+        let pill = pill.filter(|_| cells.iter().all(Option::is_some));
+        if pill.is_none() { (overlay, cells) = corner_layout(r, &widths(None), kept); }
+
+        let (fill, rim) = if dark {
+            (alpha(super::rgb(24, 24, 28), 0.88), alpha(super::rgb(255, 255, 255), 0.18))
+        } else {
+            (alpha(super::rgb(244, 244, 247), 0.90), alpha(super::rgb(0, 0, 0), 0.14))
+        };
+        self.corner.color = fill;
+        self.corner.rim = rim;
+        self.corner.shade = if dark { 0.34 } else { 0.18 };
+        self.corner.draw_abs(cx, rect(overlay.pos.x - CORNER_SHADOW, overlay.pos.y,
+            overlay.size.x + CORNER_SHADOW, overlay.size.y + CORNER_SHADOW));
+
+        for (item, cell) in items.into_iter().zip(cells) {
+            let Some(cell) = cell else { continue };
+            let (module, icon) = match item {
+                CornerItem::Mic => {
+                    mic_dot(cx, &mut self.d, cell);
+                    continue;
+                }
+                CornerItem::Clock => {
+                    self.menu_cell(cx, seg, data, BarModule::Clock, cell);
+                    let label = rect(cell.pos.x + CORNER_CLOCK.0, cell.pos.y, clock_width, cell.size.y);
+                    self.d.label(cx, label, false, 13.0, fg, HAlign::Center, &clock);
+                    continue;
+                }
+                CornerItem::Status(module, icon) => (module, icon),
+            };
+            if let (BarModule::Jit, Some((badge, _))) = (module, &pill) {
                 let hot = self.hover == Some((seg, module)) || data.open_panel == Some(module);
                 draw_jit_pill(cx, &mut self.d, badge, cell, hot, fg, super::rgb(10, 132, 255));
                 self.hits.push((seg, module, cell));
@@ -1444,39 +1537,10 @@ impl ShellBar {
                 self.switches.color = fg;
                 self.switches.draw_abs(cx, centered(cell, 16.0, 14.0));
             } else {
-                status_icon(cx, &mut self.d, data, module, icon, cell, 17.0, fg);
+                status_icon(cx, &mut self.d, data, module, icon, cell, 16.0, fg);
             }
         }
-        if data.workspaces.len() > 1 {
-            right -= 6.0;
-            for (i, ws) in data.workspaces.iter().enumerate().rev() {
-                let w = 22.0;
-                if right - x < w + 36.0 { break; }
-                right -= w + 2.0;
-                let cell = rect(right, r.pos.y, w, r.size.y);
-                let pill = rect(cell.pos.x + 1.0, cell.pos.y + 4.0, cell.size.x - 2.0, cell.size.y - 8.0);
-                if ws.focused {
-                    self.d.rounded(cx, pill, alpha(fg, if dark { 0.18 } else { 0.14 }), 5.0);
-                } else if self.hover == Some((seg, BarModule::Space(i))) {
-                    self.d.rounded(cx, pill, alpha(fg, 0.10), 5.0);
-                }
-                self.hits.push((seg, BarModule::Space(i), cell));
-                let color = if ws.focused { fg } else { alpha(fg, 0.62) };
-                self.d.label(cx, cell, ws.focused, 12.0, color, HAlign::Center, &ws.label);
-            }
-        }
-        for item in [AppMenu::Application, AppMenu::File, AppMenu::Edit, AppMenu::View, AppMenu::Window, AppMenu::Help] {
-            let name = item.title(data);
-            let bold = item == AppMenu::Application;
-            let width = self.d.measure(cx, bold, 13.0, name) + 19.0;
-            let room = right - x;
-            if room < 36.0 || (!bold && width > room) { break; }
-            let cell = rect(x, r.pos.y, width.min(room).min(200.0), r.size.y);
-            self.menu_cell(cx, seg, data, BarModule::AppMenu(item), cell);
-            let label = rect(x + 9.0, cell.pos.y, cell.size.x - 18.0, cell.size.y);
-            self.d.label_elided(cx, label, bold, 13.0, fg, HAlign::Center, name);
-            x += cell.size.x;
-        }
+        overlay
     }
 
     fn menu_cell(&mut self, cx: &mut Cx2d, seg: usize, data: &BarData, module: BarModule, cell: Rect) {
@@ -1793,7 +1857,6 @@ impl ShellBar {
     /// The tooltip a module shows after 400ms of hover.
     fn tooltip_for(data: &BarData, module: BarModule) -> String {
         match module {
-            BarModule::AppMenu(menu) => menu.title(data).into(),
             BarModule::ControlCenter => "Control Center".into(),
             BarModule::Jit => data.jit.as_ref().map(|b| b.tooltip.clone()).unwrap_or_default(),
             BarModule::Style => "Theme".into(),
@@ -1883,9 +1946,10 @@ impl ShellBar {
 
     /// `p` is on the bar as last drawn: inside a painted segment (the
     /// whole strip on one screen), not where a hidden one lets a span's
-    /// window show through.
+    /// window show through; in the macOS style, on a corner overlay.
     pub fn covers(&self, p: Vec2d) -> bool {
-        self.drawn.iter().any(|r| contains(*r, p))
+        let on: fn(Rect, Vec2d) -> bool = if self.style == DesktopStyle::Macos { corner_contains } else { contains };
+        self.drawn.iter().any(|r| on(*r, p))
     }
 
     pub fn module_at(&self, p: Vec2d) -> Option<BarModule> {
@@ -1894,7 +1958,7 @@ impl ShellBar {
 
     /// The segment and module under `p`.
     pub fn hit_at(&self, p: Vec2d) -> Option<(usize, BarModule)> {
-        hit_at_in(&self.hits, p)
+        hit_at_in(&self.hits, p).filter(|_| self.covers(p))
     }
 
     /// Translate the last draw's target to the indices the WM consumes now.
@@ -1978,12 +2042,11 @@ impl Widget for ShellBar {
         ActionResult::Handled
     }
 
-    fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
+    fn draw_walk(&mut self, cx: &mut Cx2d, _scope: &mut Scope, walk: Walk) -> DrawStep {
         self.dpi = cx.current_dpi_factor();
         cx.begin_turtle(walk, self.layout);
         let r = cx.turtle().rect();
-        let backdrop = scope.data.get_mut::<crate::WmState>().and_then(|state| state.dock_backdrop.clone());
-        self.draw_segments(cx, r, backdrop);
+        self.draw_segments(cx, r);
         cx.end_turtle_with_area(&mut self.area);
         DrawStep::done()
     }
@@ -2022,12 +2085,14 @@ impl Widget for ShellBar {
                 if module != self.hover || reveal != self.reveal_indicators {
                     self.hover = module;
                     self.hover_time = 0.0;
+                    self.hover_pressed = false;
                     self.last_time = 0.0;
                     if module.is_some() {
                         self.next_frame = cx.new_next_frame();
                     }
                     self.reveal_indicators = reveal;
-                    if over {
+                    // the corner overlay's sloped tip has nothing to press
+                    if module.is_some() || over && self.style != DesktopStyle::Macos {
                         cx.set_cursor(MouseCursor::Hand);
                     }
                     self.redraw(cx);
@@ -2035,6 +2100,10 @@ impl Widget for ShellBar {
             }
             Event::MouseDown(e) => {
                 if let Some((seg, module)) = self.hit_at(e.abs) {
+                    // under an open popover the pointer came here without a move the bar saw
+                    self.hover = Some((seg, module));
+                    self.hover_pressed = true;
+                    self.redraw(cx);
                     cx.widget_action(self.uid, press_action(seg, module, e.button));
                 }
             }
@@ -2190,16 +2259,14 @@ mod tests {
     }
 
     #[test]
-    fn top_bar_module_rect_opens_flyouts_below_the_strip() {
+    fn top_bar_module_rect_opens_flyouts_below_the_bar() {
         use super::super::panels::panel_card_rect;
         let screen = rect(0.0, 0.0, 1280.0, 800.0);
         let host = BarHost::new();
         let mut bar = host.bar.borrow_mut::<ShellBar>().unwrap();
         let module = BarModule::Tray(0);
         for (style, height) in [(DesktopStyle::Macos, 28.0), (DesktopStyle::Omarchy, 26.0)] {
-            let placed = bar_placement(style, false, true, 26.0);
-            assert_eq!(placed.strip, Some(height));
-            assert_eq!(bar_placement(style, true, true, 26.0).reserved_top, height);
+            assert_eq!(bar_placement(style, false, true, 26.0).height, height);
             bar.hits = vec![(0, module, rect(1080.0, 0.0, 28.0, height))];
             let anchor = bar.module_rect(0, module).unwrap();
             let card = panel_card_rect(anchor, screen, 360.0, 470.0, 8.0, height);
@@ -2240,6 +2307,40 @@ mod tests {
                 assert_eq!(t.notifications.countdown.to_u32(), accent);
             }
         });
+    }
+
+    /// Only the Waybar draws `draw_bg`: the clock has to repaint the bar in every style.
+    #[test]
+    fn the_minute_redraws_the_bar_in_every_style() {
+        use makepad_widgets::makepad_draw::cx_draw::CxDraw;
+        for style in [DesktopStyle::Macos, DesktopStyle::Windows, DesktopStyle::Windows2000, DesktopStyle::Omarchy] {
+            let mut host = BarHost::new();
+            let size = dvec2(1536.0, 32.0);
+            let pass = DrawPass::new(&mut host.cx);
+            pass.set_size(&mut host.cx, size);
+            let mut list = DrawList2d::new(&mut host.cx);
+            let at = |clock: &str| BarData { clock: clock.into(), ..BarData::fixture() };
+            let show = |host: &mut BarHost, clock: &str| {
+                host.cx.new_draw_event = DrawEvent::default();
+                let changed = host.bar.borrow_mut::<ShellBar>().unwrap().show(&mut host.cx, at(clock), Vec::new(), true, style);
+                (changed, host.cx.new_draw_event.will_redraw())
+            };
+            show(&mut host, "Thursday 09:41");
+            let event = DrawEvent::default();
+            let mut draw = CxDraw::new(&mut host.cx, &event);
+            let mut cx = Cx2d::new(&mut draw);
+            cx.begin_pass(&pass, Some(1.0));
+            list.begin_always(&mut cx);
+            cx.begin_root_turtle(size, Layout::flow_overlay());
+            host.bar.draw_walk_all(&mut cx, &mut Scope::empty(), Walk::fill());
+            cx.end_pass_sized_turtle();
+            list.end(&mut cx);
+            cx.end_pass(&pass);
+            drop(cx);
+            drop(draw);
+            assert_eq!(show(&mut host, "Thursday 09:41"), (false, false), "{style:?}: within the minute");
+            assert_eq!(show(&mut host, "Thursday 09:42"), (true, true), "{style:?}: at the minute");
+        }
     }
 
     #[test]
@@ -2433,7 +2534,7 @@ mod tests {
         use super::super::temps::{Badge, Heat};
         let with = |level: f32, tooltip: &str| BarData {
             temps: Some(Badge { heat: Heat::Normal, level, tooltip: tooltip.into() }),
-            tray: vec![BarTray { id: TrayId::Off(1), glyph: None, tooltip: "devhub · 0 JITs".into() }],
+            tray: vec![BarTray { id: TrayId::Off(1), glyph: None, tooltip: "devhub · 0 Relax apps".into() }],
             ..BarData::default()
         };
         // a 40 px icon (16 px at 2.5x): its column moves one pixel per 1/19.5 of the level
@@ -2451,7 +2552,7 @@ mod tests {
         assert_ne!(column(held, 0.48), held, "a move of a pixel and more shows");
         assert_ne!(key(&with(0.400, "CPU 53°C"), Some(BarModule::Temps)), key(&with(0.400, "CPU 52°C"), Some(BarModule::Temps)), "hovered, its tooltip shows");
         let mut tray = with(0.400, "CPU 52°C");
-        tray.tray[0].tooltip = "devhub · 1 JITs".into();
+        tray.tray[0].tooltip = "devhub · 1 Relax apps".into();
         assert_eq!(key(&tray, None), idle, "a tray's tooltip shows only hovered");
         assert_ne!(key(&tray, Some(BarModule::Tray(0))), key(&with(0.400, "CPU 52°C"), Some(BarModule::Tray(0))));
         let mut clock = with(0.400, "CPU 52°C");
@@ -2663,11 +2764,11 @@ mod tests {
     fn one_screen_keeps_the_strip_above_the_desk() {
         assert_eq!(
             bar_placement(DesktopStyle::Omarchy, false, true, 26.0),
-            BarPlacement { strip: Some(26.0), reserved_top: 0.0 }
+            BarPlacement { strip: Some(26.0), reserved_top: 0.0, height: 26.0 }
         );
         assert_eq!(
             bar_placement(DesktopStyle::Omarchy, false, true, 38.0),
-            BarPlacement { strip: Some(38.0), reserved_top: 0.0 }
+            BarPlacement { strip: Some(38.0), reserved_top: 0.0, height: 38.0 }
         );
         assert_eq!(bar_placement(DesktopStyle::Omarchy, false, false, 26.0).strip, None);
         assert_eq!(bar_placement(DesktopStyle::Omarchy, false, false, 26.0).reserved_top, 0.0);
@@ -2680,12 +2781,146 @@ mod tests {
     fn segments_float_over_the_scene() {
         assert_eq!(
             bar_placement(DesktopStyle::Omarchy, true, true, 26.0),
-            BarPlacement { strip: None, reserved_top: 26.0 }
+            BarPlacement { strip: None, reserved_top: 26.0, height: 26.0 }
         );
         assert_eq!(
             bar_placement(DesktopStyle::Omarchy, true, false, 26.0),
-            BarPlacement { strip: None, reserved_top: 0.0 }
+            BarPlacement { strip: None, reserved_top: 0.0, height: 0.0 }
         );
+    }
+
+    /// The macOS overlay takes nothing from the desk, on one screen or several, whatever the
+    /// height of the OS window's own buttons.
+    #[test]
+    fn the_corner_overlay_reserves_no_room() {
+        for (segmented, chrome) in [(false, 26.0), (true, 26.0), (false, 38.0)] {
+            assert_eq!(bar_placement(DesktopStyle::Macos, segmented, true, chrome), BarPlacement { strip: None, reserved_top: 0.0, height: CORNER_HEIGHT });
+            assert_eq!(bar_placement(DesktopStyle::Macos, segmented, false, chrome).height, 0.0);
+        }
+    }
+
+    #[test]
+    fn the_corner_overlay_hugs_its_items_and_leaves_the_rest_to_the_windows() {
+        let screen = rect(1920.0, 0.0, 1920.0, 1080.0);
+        let (r, cells) = corner_layout(screen, &[27.0, 27.0, 90.0], 0);
+        let cells: Vec<Rect> = cells.into_iter().flatten().collect();
+        assert_eq!(r, rect(3840.0 - 144.0 - CORNER_WING + CORNER_TUCK, 0.0, 144.0 + CORNER_WING - CORNER_TUCK, CORNER_HEIGHT));
+        assert_eq!((cells[0].pos.x, cells[1].pos.x, cells[2].pos.x + cells[2].size.x), (3696.0, 3723.0, 3840.0));
+        // on it: the screen's corner pixel, and its flat bottom from the slope's foot on
+        assert!(corner_contains(r, dvec2(3839.5, 0.0)));
+        assert!(corner_contains(r, dvec2(r.pos.x + CORNER_WING + 1.0, 27.5)));
+        // the windows': left of it, below it, and under its slope
+        for p in [dvec2(r.pos.x - 1.0, 0.0), dvec2(1930.0, 5.0), dvec2(2880.0, 5.0), dvec2(3839.0, 28.0), dvec2(r.pos.x + 4.0, 20.0)] {
+            assert!(!corner_contains(r, p), "{p:?}");
+        }
+        let mut last = 0.0;
+        for x in 0..=30 {
+            assert!(corner_depth(x as f64) >= last);
+            last = corner_depth(x as f64);
+        }
+        assert_eq!((corner_depth(0.0), last), (0.0, CORNER_HEIGHT));
+        // the first icon, 16 points in its slot, is inside the slope with room to its edge
+        assert!(corner_contains(r, cells[0].pos + dvec2(5.5, 22.0 + 1.0)));
+        // no room for all: the clock stays
+        let (narrow, cells) = corner_layout(rect(0.0, 0.0, 150.0, 400.0), &[27.0, 27.0, 90.0], 0);
+        assert_eq!(cells.iter().map(Option::is_some).collect::<Vec<_>>(), [false, true, true]);
+        assert!(narrow.pos.x >= 0.0);
+    }
+
+    /// The live microphone's dot has its room before any other item, however narrow the screen.
+    #[test]
+    fn the_microphone_dot_survives_every_width() {
+        let widths = [MIC_DOT_SLOT, 27.0, 27.0, 90.0];
+        let mut most = 0;
+        for w in 40..=300 {
+            let (overlay, cells) = corner_layout(rect(10.0, 0.0, w as f64, 400.0), &widths, 1);
+            let mic = cells[0].expect("the dot");
+            assert!(mic.size.x == MIC_DOT_SLOT && mic.pos.x >= overlay.pos.x && overlay.pos.x >= 10.0, "{w}: {mic:?} in {overlay:?}");
+            // the items beside it, from the clock leftwards, with no hole between them
+            let shown: Vec<Rect> = cells.into_iter().flatten().collect();
+            assert!(shown.windows(2).all(|p| p[0].pos.x + p[0].size.x == p[1].pos.x));
+            assert_eq!(shown.last().unwrap().pos.x + shown.last().unwrap().size.x, 10.0 + w as f64);
+            assert!(shown.len() >= most);
+            most = shown.len();
+        }
+        assert_eq!(most, widths.len());
+        // one icon gives way to the dot, not the dot to the icon
+        let (_, cells) = corner_layout(rect(0.0, 0.0, 175.0, 400.0), &widths, 1);
+        assert_eq!(cells.iter().map(Option::is_some).collect::<Vec<_>>(), [true, false, true, true]);
+    }
+
+    /// Drawn: every item is inside the overlay, the old bar's left side is gone, and only the
+    /// overlay has the pointer.
+    #[test]
+    fn the_drawn_corner_overlay_takes_presses_on_its_items_alone() {
+        use makepad_widgets::makepad_draw::cx_draw::CxDraw;
+        let mut host = BarHost::new();
+        let size = dvec2(1920.0, CORNER_HEIGHT);
+        let pass = DrawPass::new(&mut host.cx);
+        pass.set_size(&mut host.cx, size);
+        let mut list = DrawList2d::new(&mut host.cx);
+        let data = BarData { mic_live: true, clock: "Thursday 12:22".into(), ..BarData::fixture() };
+        host.bar.borrow_mut::<ShellBar>().unwrap().show(&mut host.cx, data, Vec::new(), false, DesktopStyle::Macos);
+        {
+            let event = DrawEvent::default();
+            let mut draw = CxDraw::new(&mut host.cx, &event);
+            let mut cx = Cx2d::new(&mut draw);
+            cx.begin_pass(&pass, Some(1.0));
+            list.begin_always(&mut cx);
+            cx.begin_root_turtle(size, Layout::flow_overlay());
+            host.bar.draw_walk_all(&mut cx, &mut Scope::empty(), Walk::fill());
+            cx.end_pass_sized_turtle();
+            list.end(&mut cx);
+            cx.end_pass(&pass);
+        }
+        let mut bar = host.bar.borrow_mut::<ShellBar>().unwrap();
+        let [overlay] = bar.drawn[..] else { panic!("one overlay: {:?}", bar.drawn) };
+        assert_eq!((overlay.pos.y, overlay.pos.x + overlay.size.x), (0.0, size.x));
+        assert!(overlay.size.x < 340.0, "{overlay:?}");
+        assert!(bar.hits.iter().all(|(_, _, r)| r.pos.x >= overlay.pos.x && r.size.y == CORNER_HEIGHT));
+        let shown: Vec<BarModule> = bar.hits.iter().map(|(_, m, _)| *m).collect();
+        for module in [BarModule::Network, BarModule::Monitor, BarModule::ControlCenter, BarModule::Clock] {
+            assert!(shown.contains(&module), "{module:?} in {shown:?}");
+        }
+        assert!(!shown.iter().any(|m| matches!(m, BarModule::Menu | BarModule::Space(_) | BarModule::ActiveWindow)));
+        assert_eq!(bar.module_at(dvec2(size.x - 0.5, 0.0)), Some(BarModule::Clock));
+        for x in [0.0, 20.0, 960.0, overlay.pos.x - 1.0] {
+            assert!(!bar.covers(dvec2(x, 4.0)) && bar.module_at(dvec2(x, 4.0)).is_none());
+        }
+        assert!(!bar.covers(dvec2(size.x - 5.0, CORNER_HEIGHT)));
+        // the empty tip of the slope is on the overlay, and no button
+        let mut over = |bar: &mut ShellBar, abs| {
+            host.cx.set_cursor(MouseCursor::Default);
+            let (window_id, modifiers, time) = (CxWindowPool::id_zero(), KeyModifiers::default(), 0.0);
+            let event = Event::MouseMove(MouseMoveEvent { abs, lock_delta: Vec2d::default(), window_id, modifiers, handled: Default::default(), time });
+            bar.handle_event(&mut host.cx, &event, &mut Scope::empty());
+            host.cx.mouse_cursor()
+        };
+        let clock = bar.module_rect(0, BarModule::Clock).unwrap().center();
+        let tip = overlay.pos + dvec2(CORNER_WING - CORNER_TUCK - 2.0, 0.5);
+        assert!(bar.covers(tip) && bar.module_at(tip).is_none());
+        assert_eq!(over(&mut bar, clock), MouseCursor::Hand);
+        assert_eq!(over(&mut bar, tip), MouseCursor::Default);
+        // a press ends the hover's tooltip, which would cover what the press opens; the next item has its own
+        let mut pointer = |bar: &mut ShellBar, module, press| {
+            let abs = bar.module_rect(0, module).unwrap().center();
+            let (window_id, modifiers, time) = (CxWindowPool::id_zero(), KeyModifiers::default(), 0.0);
+            let event = if press {
+                Event::MouseDown(MouseDownEvent { abs, button: MouseButton::PRIMARY, window_id, modifiers, handled: Default::default(), time })
+            } else {
+                Event::MouseMove(MouseMoveEvent { abs, lock_delta: Vec2d::default(), window_id, modifiers, handled: Default::default(), time })
+            };
+            bar.handle_event(&mut host.cx, &event, &mut Scope::empty());
+        };
+        pointer(&mut bar, BarModule::Clock, false);
+        assert!(bar.hover == Some((0, BarModule::Clock)) && !bar.hover_pressed);
+        pointer(&mut bar, BarModule::Clock, true);
+        pointer(&mut bar, BarModule::Clock, false);
+        assert!(bar.hover_pressed);
+        pointer(&mut bar, BarModule::ControlCenter, false);
+        assert!(!bar.hover_pressed);
+        pointer(&mut bar, BarModule::Network, true);
+        assert_eq!(bar.hover, Some((0, BarModule::Network)));
     }
 
     #[test]

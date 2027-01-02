@@ -51,7 +51,7 @@ fn icon_for(id: &str) -> Option<Ico> {
         "terminal" => Ico::Keyboard,
         "browser" | "scope" => Ico::Search,
         "files" | "applications" => Ico::Menu,
-        "task" | "finance" | "dso" | "flow" => Ico::Pulse,
+        "task" | "finance" | "dso" | "flow" | "maths" => Ico::Pulse,
         "sheets" | "calendar" | "clock" => Ico::Calendar,
         "score" | "reminders" => Ico::Bell,
         "image" | "xrbridge" | "desklink" => Ico::Monitor,
